@@ -2,14 +2,17 @@
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <sstream>
 
+#include "common/constants.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
+#include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/vectorized_chunk_compactor.hpp"
 
 namespace tinylamb {
@@ -1232,38 +1235,12 @@ void PipelineExecutor::RenderStageTree(size_t stage_idx, std::ostream& out,
     } else {
       src->Explain(src_oss, 0);
     }
-    const std::string text = src_oss.str();
-    size_t pos = 0;
-    while (pos < text.size()) {
-      const size_t nl = text.find('\n', pos);
-      const size_t len =
-          (nl == std::string::npos) ? (text.size() - pos) : (nl - pos);
-      out << pad(cur_indent) << std::string_view(text.data() + pos, len);
-      out << '\n';
-      if (nl != std::string::npos) {
-        pos = nl + 1;
-      } else {
-        break;
-      }
-    }
+    WriteIndentedLines(out, cur_indent, src_oss.str());
     return;
   }
   if (stage_idx < stage_source_dumps_.size() &&
       !stage_source_dumps_[stage_idx].empty()) {
-    const std::string& text = stage_source_dumps_[stage_idx];
-    size_t pos = 0;
-    while (pos < text.size()) {
-      const size_t nl = text.find('\n', pos);
-      const size_t len =
-          (nl == std::string::npos) ? (text.size() - pos) : (nl - pos);
-      out << pad(cur_indent) << std::string_view(text.data() + pos, len)
-          << '\n';
-      if (nl != std::string::npos) {
-        pos = nl + 1;
-      } else {
-        break;
-      }
-    }
+    WriteIndentedLines(out, cur_indent, stage_source_dumps_[stage_idx]);
   }
 }
 
@@ -1313,6 +1290,301 @@ void PipelineExecutor::Explain(std::ostream& output, int indent) const {
     return;
   }
   Dump(output, indent);
+}
+
+void DropSpillSegments(SpillStore* store,
+                       std::vector<SpillSegmentId>* segs) noexcept {
+  if (store != nullptr && segs != nullptr) {
+    for (SpillSegmentId seg : *segs) {
+      if (seg != kInvalidSpillSegmentId) {
+        store->DropSegment(seg);
+      }
+    }
+    segs->clear();
+  }
+}
+
+void WriteIndentedLines(std::ostream& out, int indent, std::string_view text) {
+  if (text.empty()) {
+    return;
+  }
+  const std::string prefix(static_cast<size_t>(std::max(0, indent)), ' ');
+  size_t pos = 0;
+  while (pos < text.size()) {
+    const size_t nl = text.find('\n', pos);
+    const size_t len =
+        (nl == std::string::npos) ? (text.size() - pos) : (nl - pos);
+    out << prefix << text.substr(pos, len) << '\n';
+    if (nl == std::string::npos) {
+      break;
+    }
+    pos = nl + 1;
+  }
+}
+
+Status OpenStreamChain(
+    PipelineContext* ctx, const std::shared_ptr<PipelineSource>& src,
+    const std::vector<std::shared_ptr<PipelineOperator>>& ops) {
+  if (src != nullptr) {
+    RETURN_IF_FAIL(src->Open(ctx));
+  }
+  for (const auto& op : ops) {
+    RETURN_IF_FAIL(op->Open(ctx));
+  }
+  return Status::kSuccess;
+}
+
+StatusOr<bool> PullStreamChunk(
+    PipelineContext* ctx, PipelineSource* src,
+    const std::vector<std::shared_ptr<PipelineOperator>>& ops, DataChunk* out,
+    size_t max_rows, bool* stream_eof,
+    std::optional<size_t> parallel_worker_id) {
+  out->Reset();
+  if (*stream_eof || src == nullptr) {
+    *stream_eof = true;
+    return false;
+  }
+  while (true) {
+    RETURN_IF_FAIL(CheckOocCancel(ctx));
+    DataChunk cur;
+    ASSIGN_OR_RETURN(
+        bool, got,
+        parallel_worker_id.has_value()
+            ? src->NextBatchParallel(ctx, *parallel_worker_id, &cur, max_rows)
+            : src->NextBatch(ctx, &cur, max_rows));
+    if (!got || cur.Empty()) {
+      *stream_eof = true;
+      return false;
+    }
+    DataChunk next;
+    for (const auto& op : ops) {
+      if (cur.Empty()) {
+        break;
+      }
+      if (op->IsPassThrough()) {
+        continue;
+      }
+      next.Reset();
+      bool op_exhausted = false;
+      bool passed_through = false;
+      RETURN_IF_FAIL(op->ProcessPassThrough(ctx, cur, &next, &op_exhausted,
+                                            &passed_through));
+      if (!passed_through) {
+        std::swap(cur, next);
+      }
+      if (op_exhausted) {
+        *stream_eof = true;
+      }
+    }
+    if (!cur.Empty()) {
+      *out = std::move(cur);
+      return true;
+    }
+    if (*stream_eof) {
+      return false;
+    }
+  }
+}
+
+void DumpStreamChain(
+    std::ostream& out, int indent, bool is_dump,
+    const std::shared_ptr<const PipelineSource>& src,
+    const std::vector<std::shared_ptr<PipelineOperator>>& ops) {
+  for (const auto& op : std::views::reverse(ops)) {
+    if (is_dump) {
+      op->DumpExplain(out, indent);
+    } else {
+      op->Explain(out, indent);
+    }
+  }
+  if (src != nullptr) {
+    if (is_dump) {
+      src->DumpExplain(out, indent);
+    } else {
+      src->Explain(out, indent);
+    }
+  }
+}
+
+void CaptureSourceDumpSnapshot(const std::weak_ptr<PipelineSource>& weak_src,
+                               std::string* snapshot_out) {
+  if (snapshot_out == nullptr) {
+    return;
+  }
+  if (const std::shared_ptr<PipelineSource> src = weak_src.lock()) {
+    std::ostringstream oss;
+    src->DumpExplain(oss, 0);
+    *snapshot_out = oss.str();
+  }
+}
+
+void RenderSourceOrSnapshot(std::ostream& out, int indent, bool is_dump,
+                            const std::weak_ptr<PipelineSource>& weak_src,
+                            std::string_view snapshot,
+                            const std::shared_ptr<PipelineSource>& direct_src) {
+  const std::shared_ptr<PipelineSource> src =
+      direct_src != nullptr ? direct_src : weak_src.lock();
+  if (src != nullptr) {
+    std::ostringstream oss;
+    if (is_dump) {
+      src->DumpExplain(oss, 0);
+    } else {
+      src->Explain(oss, 0);
+    }
+    WriteIndentedLines(out, indent, oss.str());
+    return;
+  }
+  WriteIndentedLines(out, indent, snapshot);
+}
+
+void RenderStreamTreeDirect(
+    std::ostream& out, int indent, bool is_dump,
+    const std::vector<std::shared_ptr<PipelineOperator>>& ops,
+    const std::weak_ptr<PipelineSource>& weak_src, std::string_view snapshot,
+    const std::shared_ptr<PipelineSource>& direct_src) {
+  int cur = indent;
+  for (size_t i = ops.size(); i > 0; --i) {
+    if (is_dump) {
+      ops[i - 1]->DumpExplain(out, cur);
+    } else {
+      ops[i - 1]->Explain(out, cur);
+    }
+    cur += 2;
+  }
+  RenderSourceOrSnapshot(out, cur, is_dump, weak_src, snapshot, direct_src);
+}
+
+void AppendCombinedRowToChunk(DataChunk* out, const Row& left, const Row& right,
+                              const RowPosition& pos) {
+  const size_t left_cols = left.Count();
+  const size_t right_cols = right.Count();
+  const size_t total_cols = left_cols + right_cols;
+  if (out->Empty() || out->ColumnCount() != total_cols) {
+    out->Append(left + right, pos);
+    return;
+  }
+  const size_t row_idx = out->Size();
+  for (size_t i = 0; i < left_cols; ++i) {
+    const Value& v = left[i];
+    out->ColumnAt(i).Append(v);
+    out->MutableZoneMapAt(i)->Add(v);
+  }
+  for (size_t i = 0; i < right_cols; ++i) {
+    const Value& v = right[i];
+    out->ColumnAt(left_cols + i).Append(v);
+    out->MutableZoneMapAt(left_cols + i)->Add(v);
+  }
+  out->CommitBatchAppend(1);
+  out->SetPositionAt(row_idx, pos);
+}
+
+void AppendNullPaddedRowToChunk(DataChunk* out, const Row& present,
+                                size_t null_width, bool null_on_left,
+                                const RowPosition& pos) {
+  const size_t total_cols = present.Count() + null_width;
+  if (out->Empty() || out->ColumnCount() != total_cols) {
+    const Row nulls{std::vector<Value>(null_width)};
+    out->Append(null_on_left ? (nulls + present) : (present + nulls), pos);
+    return;
+  }
+  const size_t row_idx = out->Size();
+  const Value null_val;
+  const size_t present_offset = null_on_left ? null_width : 0;
+  const size_t null_offset = null_on_left ? 0 : present.Count();
+  for (size_t i = 0; i < null_width; ++i) {
+    out->ColumnAt(null_offset + i).Append(null_val);
+    out->MutableZoneMapAt(null_offset + i)->Add(null_val);
+  }
+  for (size_t i = 0; i < present.Count(); ++i) {
+    const Value& v = present[i];
+    out->ColumnAt(present_offset + i).Append(v);
+    out->MutableZoneMapAt(present_offset + i)->Add(v);
+  }
+  out->CommitBatchAppend(1);
+  out->SetPositionAt(row_idx, pos);
+}
+
+void PackRowSpanToDataChunk(const Schema& output_schema, std::span<Row> slice,
+                            DataChunk* out) {
+  const size_t count = slice.size();
+  out->Initialize(output_schema, count);
+  std::array<int64_t, kDefaultVectorSize> int_buf{};
+  std::array<double, kDefaultVectorSize> dbl_buf{};
+  std::array<uint8_t, kDefaultVectorSize> null_buf{};
+  const size_t ncols = output_schema.ColumnCount();
+  for (size_t c = 0; c < ncols; ++c) {
+    ColumnVector& dst = out->ColumnAt(c);
+    ZoneMap* zm = out->MutableZoneMapAt(c);
+    const ValueType dst_t = dst.Type();
+    if ((dst_t == ValueType::kInt64 && !dst.IsUnsigned()) ||
+        dst_t == ValueType::kDate) {
+      bool all_match = true;
+      bool any_valid = false;
+      bool any_null = false;
+      for (size_t i = 0; i < count; ++i) {
+        const Value& v = slice[i][c];
+        if (v.IsNull()) {
+          null_buf[i] = 1U;
+          int_buf[i] = 0;
+          any_null = true;
+        } else if (v.type == dst_t && !v.IsUnsigned()) {
+          null_buf[i] = 0U;
+          int_buf[i] = v.value.int_value;
+          any_valid = true;
+        } else {
+          all_match = false;
+          break;
+        }
+      }
+      if (all_match) {
+        if (!any_valid) {
+          dst.AppendNullBatch(count, zm);
+        } else {
+          dst.AppendIntBatch(dst_t, false, int_buf.data(),
+                             any_null ? null_buf.data() : nullptr, count, zm);
+        }
+        continue;
+      }
+    } else if (dst_t == ValueType::kDouble) {
+      bool all_match = true;
+      bool any_valid = false;
+      bool any_null = false;
+      for (size_t i = 0; i < count; ++i) {
+        const Value& v = slice[i][c];
+        if (v.IsNull()) {
+          null_buf[i] = 1U;
+          dbl_buf[i] = 0.0;
+          any_null = true;
+        } else if (v.type == ValueType::kDouble) {
+          null_buf[i] = 0U;
+          dbl_buf[i] = v.value.double_value;
+          any_valid = true;
+        } else {
+          all_match = false;
+          break;
+        }
+      }
+      if (all_match) {
+        if (!any_valid) {
+          dst.AppendNullBatch(count, zm);
+        } else {
+          dst.AppendDoubleBatch(
+              dbl_buf.data(), any_null ? null_buf.data() : nullptr, count, zm);
+        }
+        continue;
+      }
+    }
+    for (size_t i = 0; i < count; ++i) {
+      const Value& v = slice[i][c];
+      if (v.IsNull()) {
+        zm->AddNull();
+      } else {
+        zm->Add(v);
+      }
+      dst.Append(std::move(slice[i].values_[c]));
+    }
+  }
+  out->CommitBatchAppend(count);
 }
 
 }  // namespace tinylamb

@@ -16,35 +16,30 @@
 namespace tinylamb {
 namespace {
 
+constexpr size_t kNpos = std::string_view::npos;
+
 bool ParseLocation(std::string& label, size_t* start, size_t* end) {
-  // A location is at least " [n-m]" (six bytes); keep the length check here
-  // so label.size() - 2 below can never wrap on a truncated dump.
+  // Minimum " [n-m]" is 6 bytes; guards label.size() - 2 against underflow.
   if (label.size() < 6 || label.back() != ']') {
     return false;
   }
   const size_t open = label.rfind(" [");
-  if (open == std::string::npos) {
-    return false;
-  }
-  // The end offset follows the LAST '-' in the location range.
   const size_t dash = label.rfind('-', label.size() - 2);
-  if (dash == std::string::npos || dash < open + 2) {
+  if (open == kNpos || dash == kNpos || dash < open + 2) {
     return false;
   }
   const char* first = label.data() + open + 2;
-  const char* middle = label.data() + dash;
+  const char* mid = label.data() + dash;
   const char* last = label.data() + label.size() - 1;
-  size_t parsed_start = 0;
-  size_t parsed_end = 0;
-  const auto start_result = std::from_chars(first, middle, parsed_start);
-  const auto end_result = std::from_chars(middle + 1, last, parsed_end);
-  if (start_result.ec != std::errc() || start_result.ptr != middle ||
-      end_result.ec != std::errc() || end_result.ptr != last ||
-      parsed_end < parsed_start) {
+  size_t s = 0, e = 0;
+  const auto sr = std::from_chars(first, mid, s);
+  const auto er = std::from_chars(mid + 1, last, e);
+  if (sr.ec != std::errc() || sr.ptr != mid || er.ec != std::errc() ||
+      er.ptr != last || e < s) {
     return false;
   }
-  *start = parsed_start;
-  *end = parsed_end;
+  *start = s;
+  *end = e;
   label.resize(open);
   return true;
 }
@@ -53,10 +48,8 @@ std::unique_ptr<GoogleSqlAstNode> ParseNode(std::string label) {
   auto node = std::make_unique<GoogleSqlAstNode>();
   ParseLocation(label, &node->start, &node->end);
   const size_t open = label.find('(');
-  if (open != std::string::npos && label.back() == ')') {
+  if (open != kNpos && label.back() == ')') {
     node->kind = label.substr(0, open);
-    // Attribute-style labels separate the name from the detail with a
-    // space ("WithClause (recursive)"); trim so kind equality keeps working.
     while (!node->kind.empty() &&
            (node->kind.back() == ' ' || node->kind.back() == '\t')) {
       node->kind.pop_back();
@@ -68,11 +61,11 @@ std::unique_ptr<GoogleSqlAstNode> ParseNode(std::string label) {
   return node;
 }
 
-// Literal contents may contain parentheses and text resembling a location.
-// Find their SQL closing quote before interpreting the dump's suffix.
+// True when a dump line is split mid-literal or has unbalanced structural
+// parentheses (skipping quoted spans such as backticked `a(`).
 bool LabelContinues(std::string_view label) {
   const size_t first = label.find_first_not_of(' ');
-  if (first == std::string_view::npos) {
+  if (first == kNpos) {
     return false;
   }
   label.remove_prefix(first);
@@ -80,69 +73,43 @@ bool LabelContinues(std::string_view label) {
       label.starts_with("StringLiteralComponent(") ||
       label.starts_with("BytesLiteral(") ||
       label.starts_with("BytesLiteralComponent(")) {
-    size_t cursor = label.find('(') + 1;
-    // Only r/R makes a literal raw. b/B (bytes) still processes backslash
-    // escapes, so treating it as raw skips escaped quotes and can mistake a
-    // `b'''a\''` line for a closed triple-quoted literal.
-    bool raw_prefix = false;
-    while (cursor < label.size() &&
-           (label[cursor] == 'r' || label[cursor] == 'R' ||
-            label[cursor] == 'b' || label[cursor] == 'B')) {
-      raw_prefix = raw_prefix || label[cursor] == 'r' || label[cursor] == 'R';
-      ++cursor;
+    size_t i = label.find('(') + 1;
+    bool raw = false;  // Only r/R is raw; b/B still interprets escapes.
+    while (i < label.size() && (label[i] == 'r' || label[i] == 'R' ||
+                                label[i] == 'b' || label[i] == 'B')) {
+      raw = raw || label[i] == 'r' || label[i] == 'R';
+      ++i;
     }
-    if (cursor >= label.size()) {
+    if (i >= label.size()) {
       return true;
     }
-    const bool raw = raw_prefix;
-    const char quote = label[cursor];
-    if (quote != '\'' && quote != '"') {
+    const char q = label[i];
+    if (q != '\'' && q != '"') {
       return false;
     }
-    const bool triple = cursor + 2 < label.size() &&
-                        label[cursor + 1] == quote &&
-                        label[cursor + 2] == quote;
-    const size_t quote_size = triple ? 3 : 1;
-    cursor += quote_size;
-    for (; cursor < label.size(); ++cursor) {
-      if (!raw && label[cursor] == '\\') {
-        ++cursor;
-      } else if (label[cursor] == quote &&
-                 (!triple ||
-                  (cursor + 2 < label.size() && label[cursor + 1] == quote &&
-                   label[cursor + 2] == quote))) {
+    const bool triple =
+        i + 2 < label.size() && label[i + 1] == q && label[i + 2] == q;
+    for (i += triple ? 3 : 1; i < label.size(); ++i) {
+      if (!raw && label[i] == '\\') {
+        ++i;
+      } else if (label[i] == q &&
+                 (!triple || (i + 2 < label.size() && label[i + 1] == q &&
+                              label[i + 2] == q))) {
         return false;
       }
     }
     return true;
   }
-  // Only structural parentheses count. A quoted detail — most notably a
-  // backtick identifier such as `a(` — may itself contain an unbalanced '(';
-  // counting it makes a complete line like "Identifier(`a(`) [7-11]" look
-  // unfinished, so the join loop below absorbs every following line and
-  // silently truncates the tree. Skip quoted spans before counting. (The
-  // StringLiteral/BytesLiteral spellings above need their own handling because
-  // their detail can be cut at a newline before the closing quote.)
-  size_t open = 0;
-  size_t close = 0;
+  size_t open = 0, close = 0;
   for (size_t i = 0; i < label.size(); ++i) {
     const char c = label[i];
     if (c == '\'' || c == '"' || c == '`') {
-      const char quote = c;
-      ++i;
-      while (i < label.size()) {
+      for (++i; i < label.size() && label[i] != c; ++i) {
         if (label[i] == '\\') {
-          i += 2;  // escaped character inside the quoted span
-          continue;
+          ++i;
         }
-        if (label[i] == quote) {
-          break;
-        }
-        ++i;
       }
-      continue;
-    }
-    if (c == '(') {
+    } else if (c == '(') {
       ++open;
     } else if (c == ')') {
       ++close;
@@ -151,21 +118,27 @@ bool LabelContinues(std::string_view label) {
   return open > close;
 }
 
+std::string_view NextLine(std::string_view dump, size_t* cursor) {
+  size_t end = dump.find('\n', *cursor);
+  if (end == kNpos) {
+    end = dump.size();
+  }
+  std::string_view line = dump.substr(*cursor, end - *cursor);
+  if (!line.empty() && line.back() == '\r') {
+    line.remove_suffix(1);
+  }
+  *cursor = end + 1;
+  return line;
+}
+
 }  // namespace
 
 const GoogleSqlAstNode* GoogleSqlAstNode::Child(std::string_view child_kind,
                                                 size_t occurrence) const {
   for (const auto& child : children) {
-    if (child->kind != child_kind) {
-      continue;
-    }
-    // Stop at the requested occurrence without decrementing past zero: a
-    // post-decrement on every match would eventually wrap a size_t counter
-    // and return the wrong child for huge occurrence values.
-    if (occurrence == 0) {
+    if (child->kind == child_kind && occurrence-- == 0) {
       return child.get();
     }
-    --occurrence;
   }
   return nullptr;
 }
@@ -186,45 +159,22 @@ StatusOr<std::unique_ptr<GoogleSqlAstNode>> GoogleSqlAstParser::Parse(
     std::string_view dump) {
   std::unique_ptr<GoogleSqlAstNode> root;
   std::vector<GoogleSqlAstNode*> parents;
-  size_t previous_depth = 0;
-  size_t cursor = 0;
+  size_t prev_depth = 0, cursor = 0;
   while (cursor < dump.size()) {
-    size_t line_end = dump.find('\n', cursor);
-    if (line_end == std::string_view::npos) {
-      line_end = dump.size();
-    }
-    std::string full_line = std::string(dump.substr(cursor, line_end - cursor));
-    if (!full_line.empty() && full_line.back() == '\r') {
-      full_line.pop_back();
-    }
-    cursor = line_end + 1;
-    if (full_line.empty()) {
+    std::string line(NextLine(dump, &cursor));
+    if (line.empty()) {
       continue;
     }
-
-    while (LabelContinues(full_line) && cursor < dump.size()) {
-      size_t next_line_end = dump.find('\n', cursor);
-      if (next_line_end == std::string_view::npos) {
-        next_line_end = dump.size();
-      }
-      std::string_view next_line = dump.substr(cursor, next_line_end - cursor);
-      if (!next_line.empty() && next_line.back() == '\r') {
-        next_line.remove_suffix(1);
-      }
-      cursor = next_line_end + 1;
-      full_line.push_back('\n');
-      full_line.append(next_line);
+    while (LabelContinues(line) && cursor < dump.size()) {
+      line.push_back('\n');
+      line.append(NextLine(dump, &cursor));
     }
-    if (LabelContinues(full_line)) {
+    if (LabelContinues(line)) {
       return StatusError(StatusCode::kInvalidArgument,
                          "malformed AST dump: unterminated continued line");
     }
-
-    size_t spaces = 0;
-    while (spaces < full_line.size() && full_line[spaces] == ' ') {
-      ++spaces;
-    }
-    if (spaces % 2 != 0 || spaces == full_line.size()) {
+    const size_t spaces = line.find_first_not_of(' ');
+    if (spaces == kNpos || spaces % 2 != 0) {
       return StatusError(StatusCode::kInvalidArgument,
                          "malformed AST dump indentation");
     }
@@ -233,7 +183,7 @@ StatusOr<std::unique_ptr<GoogleSqlAstNode>> GoogleSqlAstParser::Parse(
       return StatusError(StatusCode::kInvalidArgument,
                          "GoogleSQL AST depth limit exceeded");
     }
-    auto node = ParseNode(full_line.substr(spaces));
+    auto node = ParseNode(line.substr(spaces));
     GoogleSqlAstNode* raw = node.get();
     if (depth == 0) {
       if (root) {
@@ -242,11 +192,7 @@ StatusOr<std::unique_ptr<GoogleSqlAstNode>> GoogleSqlAstParser::Parse(
       }
       root = std::move(node);
     } else {
-      // A child may descend only one level per line.  Attaching at
-      // parents[depth - 1] without that bound lets a malformed jump (e.g.
-      // depths 0,1,2,1,3) graft the node onto a stale ancestor two levels
-      // up, silently producing a corrupted tree instead of kUnknown.
-      if (depth > parents.size() || depth > previous_depth + 1) {
+      if (depth > parents.size() || depth > prev_depth + 1) {
         return StatusError(StatusCode::kInvalidArgument,
                            "malformed AST dump: depth jump");
       }
@@ -256,7 +202,7 @@ StatusOr<std::unique_ptr<GoogleSqlAstNode>> GoogleSqlAstParser::Parse(
       parents.resize(depth + 1);
     }
     parents[depth] = raw;
-    previous_depth = depth;
+    prev_depth = depth;
   }
   if (!root) {
     return StatusError(StatusCode::kInvalidArgument,

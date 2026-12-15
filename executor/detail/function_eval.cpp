@@ -46,87 +46,55 @@ struct CivilTime {
 };
 
 bool ParseFixedCivilTime(std::string_view s, CivilTime* ct) noexcept {
-  // Fixed-width civil text is common in stored columns. Recognize only a
-  // canonical subset here; the general parser in expression retains all other
-  // input forms, fractional seconds and leap-second normalization.
   const bool date_only = s.size() == 10;
   const bool fixed_datetime =
       s.size() == 19 || (s.size() == 22 && s.substr(19) == "+00");
-  if ((date_only || fixed_datetime) && s[4] == '-' && s[7] == '-' &&
-      (date_only ||
-       ((s[10] == ' ' || s[10] == 'T') && s[13] == ':' && s[16] == ':'))) {
-    const auto digits = [&](size_t offset, size_t count) {
-      int value = 0;
-      for (size_t i = offset; i < offset + count; ++i) {
-        if (s[i] < '0' || s[i] > '9') {
-          return -1;
-        }
-        value = (value * 10) + (s[i] - '0');
-      }
-      return value;
-    };
-    const int year = digits(0, 4);
-    const int month = digits(5, 2);
-    const int day = digits(8, 2);
-    const int hour = date_only ? 0 : digits(11, 2);
-    const int minute = date_only ? 0 : digits(14, 2);
-    const int second = date_only ? 0 : digits(17, 2);
-    if (year >= 1 && month >= 1 && month <= 12 && day >= 1 && day <= 31 &&
-        hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 &&
-        second <= 59 &&
-        std::chrono::year_month_day{
-            std::chrono::year{year},
-            std::chrono::month{static_cast<unsigned>(month)},
-            std::chrono::day{static_cast<unsigned>(day)}}
-            .ok()) {
-      *ct = {.year = year,
-             .month = month,
-             .day = day,
-             .hour = hour,
-             .minute = minute,
-             .second = second,
-             .subsecond_nanos = 0};
-      return true;
-    }
+  if ((!date_only && !fixed_datetime) || s[4] != '-' || s[7] != '-' ||
+      (!date_only &&
+       ((s[10] != ' ' && s[10] != 'T') || s[13] != ':' || s[16] != ':'))) {
+    return false;
   }
-  return false;
+  const auto digits = [&](size_t offset, size_t count) {
+    int value = 0;
+    for (size_t i = offset; i < offset + count; ++i) {
+      if (s[i] < '0' || s[i] > '9') {
+        return -1;
+      }
+      value = (value * 10) + (s[i] - '0');
+    }
+    return value;
+  };
+  const CivilTime parsed{
+      .year = digits(0, 4),
+      .month = digits(5, 2),
+      .day = digits(8, 2),
+      .hour = date_only ? 0 : digits(11, 2),
+      .minute = date_only ? 0 : digits(14, 2),
+      .second = date_only ? 0 : digits(17, 2),
+      .subsecond_nanos = 0,
+  };
+  if (parsed.year < 1 || parsed.month < 1 || parsed.month > 12 ||
+      parsed.day < 1 || parsed.day > 31 || parsed.hour < 0 ||
+      parsed.hour > 23 || parsed.minute < 0 || parsed.minute > 59 ||
+      parsed.second < 0 || parsed.second > 59 ||
+      !std::chrono::year_month_day{
+          std::chrono::year{parsed.year},
+          std::chrono::month{static_cast<unsigned>(parsed.month)},
+          std::chrono::day{static_cast<unsigned>(parsed.day)}}
+           .ok()) {
+    return false;
+  }
+  *ct = parsed;
+  return true;
 }
 
 std::string FormatCivilTime(const CivilTime& ct) {
   std::array<char, 64> buf{};
-  if (ct.year >= 1 && ct.year <= 9999 && ct.month >= 1 && ct.month <= 12 &&
-      ct.day >= 1 && ct.day <= 31 && ct.hour >= 0 && ct.hour <= 23 &&
-      ct.minute >= 0 && ct.minute <= 59 && ct.second >= 0 && ct.second <= 60) {
-    std::array<char, 19> text{};
-    const auto pair = [&](size_t offset, int value) {
-      text[offset] = static_cast<char>('0' + (value / 10));
-      text[offset + 1] = static_cast<char>('0' + (value % 10));
-    };
-    pair(0, ct.year / 100);
-    pair(2, ct.year % 100);
-    text[4] = '-';
-    pair(5, ct.month);
-    text[7] = '-';
-    pair(8, ct.day);
-    text[10] = ' ';
-    pair(11, ct.hour);
-    text[13] = ':';
-    pair(14, ct.minute);
-    text[16] = ':';
-    pair(17, ct.second);
-    return {text.data(), text.size()};
-  }
   (void)snprintf(buf.data(), buf.size(), "%04d-%02d-%02d %02d:%02d:%02d",
                  ct.year, ct.month, ct.day, ct.hour, ct.minute, ct.second);
   return {buf.data()};
 }
 
-// Mutual recursion with Evaluate above; expression trees are the intended
-// shape here.
-// Error bridge: subquery,
-// aggregate and lambda internals may still throw via throwing wrappers;
-// error-free functions (IFERROR/ISERROR/NULLIFERROR) must observe those
-// failures as Status instead of unwinding past them.
 StatusOr<Value> TryEvaluateProtected(  // NOLINT(misc-no-recursion)
     const Expression& expression, const Scope& scope,
     const AggregateResultMap* aggregates, TransactionContext& context,
@@ -138,42 +106,46 @@ StatusOr<Value> TryEvaluateProtected(  // NOLINT(misc-no-recursion)
   }
 }
 
+}  // namespace
+
+TypeTag ResolveTypeTagInScope(const ExpressionBase& expr, const Scope& scope) {
+  static const Schema kEmptySchema;
+  const Schema& inner = scope.schema != nullptr ? *scope.schema : kEmptySchema;
+  const Scope* first = scope.outer;
+  while (first != nullptr && first->schema == nullptr) {
+    first = first->outer;
+  }
+  if (first == nullptr) {
+    return expr.ResultType(inner).GetType();
+  }
+  const Scope* second = first->outer;
+  while (second != nullptr && second->schema == nullptr) {
+    second = second->outer;
+  }
+  if (second == nullptr) {
+    return expr.ResultType(inner, *first->schema).GetType();
+  }
+  std::vector<Column> outer_cols;
+  for (const Scope* cur = first; cur != nullptr; cur = cur->outer) {
+    if (cur->schema == nullptr) {
+      continue;
+    }
+    for (size_t i = 0; i < cur->schema->ColumnCount(); ++i) {
+      outer_cols.push_back(cur->schema->GetColumn(i));
+    }
+  }
+  return expr.ResultType(inner, Schema("", std::move(outer_cols))).GetType();
+}
+
 TypeTag PromotedBranchType(const Scope& scope,
                            const std::vector<Expression>& exprs) {
-  auto resolve_scope_type = [&](const Expression& branch) -> Type {
-    static const Schema kEmptySchema;
-    const Schema& inner =
-        scope.schema != nullptr ? *scope.schema : kEmptySchema;
-    const Scope* first_outer = scope.outer;
-    while (first_outer != nullptr && first_outer->schema == nullptr) {
-      first_outer = first_outer->outer;
-    }
-    if (first_outer == nullptr) {
-      return branch->ResultType(inner);
-    }
-    const Scope* second_outer = first_outer->outer;
-    while (second_outer != nullptr && second_outer->schema == nullptr) {
-      second_outer = second_outer->outer;
-    }
-    if (second_outer == nullptr) {
-      return branch->ResultType(inner, *first_outer->schema);
-    }
-    std::vector<Column> outer_cols;
-    for (const Scope* cur = first_outer; cur != nullptr; cur = cur->outer) {
-      if (cur->schema == nullptr) {
-        continue;
-      }
-      for (size_t i = 0; i < cur->schema->ColumnCount(); ++i) {
-        outer_cols.push_back(cur->schema->GetColumn(i));
-      }
-    }
-    const Schema combined_outer("", std::move(outer_cols));
-    return branch->ResultType(inner, combined_outer);
-  };
   bool saw_numeric = false;
   for (const Expression& branch : exprs) {
+    if (!branch) {
+      continue;
+    }
     try {
-      const TypeTag tag = resolve_scope_type(branch).GetType();
+      const TypeTag tag = ResolveTypeTagInScope(*branch, scope);
       if (tag == TypeTag::kDouble) {
         return TypeTag::kDouble;
       }
@@ -181,8 +153,6 @@ TypeTag PromotedBranchType(const Scope& scope,
         saw_numeric = true;
       }
     } catch (const std::exception&) {
-      // Static types are unavailable for subqueries/aggregates; the runtime
-      // value types then stand on their own.
       continue;
     }
   }
@@ -213,8 +183,6 @@ Value NormalizeBranchValue(Value value, TypeTag target) {
   return value;
 }
 
-}  // namespace
-
 std::optional<UtcTimestampTruncUnit> CompileUtcTimestampTrunc(
     const FunctionCallExpression& call) {
   if (!IdentifierEquals(call.FuncName(), "timestamp_trunc") ||
@@ -228,36 +196,41 @@ std::optional<UtcTimestampTruncUnit> CompileUtcTimestampTrunc(
     if (!zone || zone->Type() != TypeTag::kConstantValue) {
       return std::nullopt;
     }
-    const Value& value = zone->AsConstantValue().GetValue();
-    if (value.type != ValueType::kVarChar || value.IsInterval() ||
-        value.AsStringView() != "UTC") {
+    const Value& v = zone->AsConstantValue().GetValue();
+    if (v.type != ValueType::kVarChar || v.IsInterval() ||
+        v.AsStringView() != "UTC") {
       return std::nullopt;
     }
   }
-  const auto& argument = call.Args()[1];
+  const auto& arg = call.Args()[1];
   std::string_view unit;
-  if (argument->Type() == TypeTag::kColumnValue) {
-    unit = argument->AsColumnValue().GetColumnName().name;
-  } else if (argument->Type() == TypeTag::kConstantValue) {
-    const Value& value = argument->AsConstantValue().GetValue();
-    if (value.type != ValueType::kVarChar || value.IsInterval()) {
+  if (arg->Type() == TypeTag::kColumnValue) {
+    unit = arg->AsColumnValue().GetColumnName().name;
+  } else if (arg->Type() == TypeTag::kConstantValue) {
+    const Value& v = arg->AsConstantValue().GetValue();
+    if (v.type != ValueType::kVarChar || v.IsInterval()) {
       return std::nullopt;
     }
-    unit = value.AsStringView();
+    unit = v.AsStringView();
   } else {
     return std::nullopt;
   }
-  if (IdentifierEquals(unit, "second") || IdentifierEquals(unit, "seconds")) {
-    return UtcTimestampTruncUnit::kSecond;
-  }
-  if (IdentifierEquals(unit, "minute") || IdentifierEquals(unit, "minutes")) {
-    return UtcTimestampTruncUnit::kMinute;
-  }
-  if (IdentifierEquals(unit, "hour") || IdentifierEquals(unit, "hours")) {
-    return UtcTimestampTruncUnit::kHour;
-  }
-  if (IdentifierEquals(unit, "day") || IdentifierEquals(unit, "days")) {
-    return UtcTimestampTruncUnit::kDay;
+  static constexpr std::array<
+      std::pair<std::string_view, UtcTimestampTruncUnit>, 8>
+      kUnits = {{
+          {"second", UtcTimestampTruncUnit::kSecond},
+          {"seconds", UtcTimestampTruncUnit::kSecond},
+          {"minute", UtcTimestampTruncUnit::kMinute},
+          {"minutes", UtcTimestampTruncUnit::kMinute},
+          {"hour", UtcTimestampTruncUnit::kHour},
+          {"hours", UtcTimestampTruncUnit::kHour},
+          {"day", UtcTimestampTruncUnit::kDay},
+          {"days", UtcTimestampTruncUnit::kDay},
+      }};
+  for (const auto& [name, val] : kUnits) {
+    if (IdentifierEquals(unit, name)) {
+      return val;
+    }
   }
   return std::nullopt;
 }
@@ -366,27 +339,17 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
 
   switch (fn_id) {
     case ScalarFunctionId::kProtoRepeatedGuard: {
-      const auto& args = call.Args();
-      if (args.size() != 2) {
+      if (call.Args().size() != 2) {
         return StatusError(StatusCode::kInvalidArgument,
                            "$proto_repeated_guard requires 2 arguments");
       }
       ASSIGN_OR_RETURN(
-          Value, arr, (TryEvaluate(args[0], scope, aggregates, context, ctes)));
-      if (arr.IsArray()) {
-        for (const Value& element : arr.ArrayElements()) {
-          if (element.IsNull()) {
-            return StatusError(
-                StatusCode::kInvalidArgument,
-                "Cannot encode a null value in a repeated protocol message "
-                "field");
-          }
-        }
-      } else if (!arr.IsNull()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "repeated proto field requires an array");
-      }
-      return TryEvaluate(args[1], scope, aggregates, context, ctes);
+          Value, arr,
+          (TryEvaluate(call.Args()[0], scope, aggregates, context, ctes)));
+      ASSIGN_OR_RETURN(Value, arg1_or_check,
+                       (ExecuteFunction(name, {std::move(arr), Value(true)})));
+      (void)arg1_or_check;
+      return TryEvaluate(call.Args()[1], scope, aggregates, context, ctes);
     }
     case ScalarFunctionId::kProtoFieldGuard:
     case ScalarFunctionId::kProtoEnumGuard: {
@@ -404,23 +367,15 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
         ASSIGN_OR_RETURN(
             Value, type_value,
             (TryEvaluate(args[1], scope, aggregates, context, ctes)));
-        const std::string enum_type =
-            type_value.type == ValueType::kVarChar
-                ? std::string(type_value.value.varchar_value)
-                : (type_value.IsNull() ? std::string()
-                                       : std::string(type_value.AsString()));
-        Row dummy_row;
-        Schema dummy_schema;
-        Expression checked =
-            CastExpressionExp(ConstantValueExp(value), enum_type, false);
-        ASSIGN_OR_RETURN(Value, validated,
-                         (checked->TryEvaluate(dummy_row, dummy_schema)));
-        (void)validated;
+        std::vector<Value> check_args{value, std::move(type_value)};
+        if (expected == 3) {
+          check_args.emplace_back();
+        }
+        RETURN_IF_FAIL(ExecuteFunction(name, check_args).GetStatus());
       }
-      if (expected == 3) {
-        return TryEvaluate(args[2], scope, aggregates, context, ctes);
-      }
-      return value;
+      return expected == 3
+                 ? TryEvaluate(args[2], scope, aggregates, context, ctes)
+                 : StatusOr<Value>(std::move(value));
     }
     case ScalarFunctionId::kTimeAdd:
     case ScalarFunctionId::kTimeSub:

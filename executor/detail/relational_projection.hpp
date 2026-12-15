@@ -8,19 +8,18 @@ namespace tinylamb::relational_detail {
 
 void RefineProjectionTypes(const Relation& output,
                            std::vector<Column>& columns);
-
 bool IsKeyOnlyHavingConjunct(const Expression& conjunct,
                              const SelectStatement& resolved);
-
 Expression InlineHavingAliases(const SelectStatement& statement,
                                const Schema& schema);
-
 Expression ReplaceSubExpressions(
     const Expression& expression,
     const std::function<std::optional<Expression>(const Expression&)>& replace);
-
 bool StatementIsAggregated(const SelectStatement& statement);
-
+Status ValidateGroupedColumns(const SelectStatement& stmt,
+                              const Expression& having_expr,
+                              const std::vector<Expression>& resolved_order,
+                              const Schema& schema);
 StatusOr<Relation> ExecuteWindowOverAggregate(
     TransactionContext& context, const SelectStatement& statement,
     Relation input, const Scope* outer, const CteMap& ctes, bool apply_where,

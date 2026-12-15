@@ -19,10 +19,11 @@
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/apply.hpp"
-#include "executor/constant_executor.hpp"
+#include "executor/pipeline_lowering.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/expression.hpp"
+#include "plan/apply_plan.hpp"
+#include "plan/values_plan.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
 #include "type/column.hpp"
@@ -694,23 +695,29 @@ TEST_F(SqlBugfixRegressionTest,
        ApplyCompiledInnerRouteEvaluatesOnCombinedSchema) {
   Schema left_schema("l", {Column("k", ValueType::kInt64)});
   Schema right_schema("r", {Column("k", ValueType::kInt64)});
-  auto outer = std::make_shared<ConstantExecutor>(
+  Plan outer = std::make_shared<ValuesPlan>(
+      left_schema,
       std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})})});
-  auto inner = std::make_shared<ConstantExecutor>(
+  Plan inner = std::make_shared<ValuesPlan>(
+      right_schema,
       std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{3})})});
   Expression predicate = BinaryExpressionExp(
       ColumnValueExp(ColumnName("l", "k")), BinaryOperation::kEquals,
       ColumnValueExp(ColumnName("r", "k")));
-  ApplyExecutor apply(*context_, left_schema, std::move(outer), nullptr, "",
-                      std::move(inner), std::move(predicate), JoinKind::kInner,
-                      left_schema + right_schema, right_schema);
+  Plan apply_plan = std::make_shared<ApplyPlan>(
+      std::move(outer), std::move(inner), std::move(predicate),
+      JoinKind::kInner, left_schema + right_schema);
+  StatusOr<Executor> apply_or =
+      PipelineLowering::LowerToExecutor(apply_plan, *context_);
+  ASSERT_TRUE(apply_or.HasValue()) << apply_or.GetStatus();
+  Executor apply = apply_or.MoveValue();
   std::vector<Row> out;
   Row row;
-  while (apply.Next(&row)) {
+  while (apply->Next(&row)) {
     out.push_back(row);
     row = Row();
   }
-  ASSERT_EQ(apply.GetStatus(), Status::kSuccess) << apply.GetStatus();
+  ASSERT_EQ(apply->GetStatus(), Status::kSuccess) << apply->GetStatus();
   ASSERT_EQ(out.size(), 1);
   EXPECT_EQ(out[0][0].value.int_value, 1);
 }

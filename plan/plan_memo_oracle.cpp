@@ -2,7 +2,7 @@
 #include "plan/plan_memo_oracle.hpp"
 
 #include <algorithm>
-#include <sstream>
+#include <exception>
 #include <unordered_set>
 #include <utility>
 
@@ -16,252 +16,241 @@
 namespace tinylamb {
 namespace {
 
-Expression FilterConjunct(std::mt19937& rng, const std::string& relation,
-                          int index) {
-  // tN.c{0,1} = <small const>; keeps the value domain tiny so fingerprints
-  // stay readable in diagnostics.
-  const std::string column =
-      relation + ".c" + std::to_string(index % 2 == 0 ? 0 : 1);
-  const int value = static_cast<int>(rng() % 3);
-  return BinaryExpressionExp(
-      ColumnValueExp(column), BinaryOperation::kEquals,
-      ConstantValueExp(Value(static_cast<int64_t>(value))));
+using BO = BinaryOperation;
+using LE = cascades::LogicalExpression;
+using Op = cascades::LogicalOperator;
+using UO = UnaryOperation;
+
+Expression ColEq(const std::string& l, const std::string& r) {
+  return BinaryExpressionExp(ColumnValueExp(l), BO::kEquals, ColumnValueExp(r));
 }
 
-cascades::ConjunctInfo JoinConjunct(const std::string& left,
-                                    const std::string& right) {
-  Expression predicate = BinaryExpressionExp(ColumnValueExp(left + ".c0"),
-                                             BinaryOperation::kEquals,
-                                             ColumnValueExp(right + ".c0"));
-  return {.conjunct = std::move(predicate), .relations = {left, right}};
+Expression ColInt(const std::string& c, BO op, int64_t v) {
+  return BinaryExpressionExp(ColumnValueExp(c), op, ConstantValueExp(Value(v)));
 }
 
-std::string Describe(const GeneratedJoinGraph& graph) {
-  std::ostringstream out;
-  out << "relations{";
-  for (size_t i = 0; i < graph.relations.size(); ++i) {
-    if (i > 0) {
-      out << ',';
-    }
-    out << graph.relations[i];
+std::string PredText(const std::optional<Expression>& p) {
+  return (!p.has_value() || !(*p)) ? "<null>" : (*p)->ToString();
+}
+
+bool MasksPartition(uint64_t parent, uint64_t l, uint64_t r) {
+  return l != 0 && r != 0 && (l & r) == 0 && (l | r) == parent;
+}
+
+void FillRandomGraph(std::mt19937& rng, int min_r, int max_r, int max_c,
+                     bool complex, std::vector<std::string>* rels,
+                     std::vector<cascades::ConjunctInfo>* conjs) {
+  const int span = std::max(1, max_r - min_r + 1);
+  const int n = min_r + static_cast<int>(rng() % static_cast<uint32_t>(span));
+  for (int i = 0; i < n; ++i) {
+    rels->push_back("t" + std::to_string(i));
   }
-  out << "} conjuncts{";
-  for (size_t i = 0; i < graph.conjuncts.size(); ++i) {
-    if (i > 0) {
-      out << ';';
-    }
-    out << graph.conjuncts[i].conjunct->ToString() << " over[";
-    for (size_t j = 0; j < graph.conjuncts[i].relations.size(); ++j) {
-      if (j > 0) {
-        out << ',';
+  const int nc = static_cast<int>(rng() % static_cast<uint32_t>(max_c + 1));
+  for (int i = 0; i < nc; ++i) {
+    if (n >= 2 && rng() % 2 == 0) {
+      const size_t li = static_cast<size_t>(rng()) % rels->size();
+      size_t ri = static_cast<size_t>(rng()) % (rels->size() - 1);
+      if (ri >= li) {
+        ++ri;
       }
-      out << graph.conjuncts[i].relations[j];
+      const char* lc = complex ? ((rng() % 2 == 0) ? ".c0" : ".c1") : ".c0";
+      const char* rc = complex ? ((rng() % 2 == 0) ? ".c3" : ".c1") : ".c0";
+      const std::string& l = (*rels)[li];
+      const std::string& r = (*rels)[ri];
+      conjs->push_back({ColEq(l + lc, r + rc), {l, r}});
+      continue;
     }
-    out << ']';
-  }
-  out << '}';
-  return out.str();
-}
-
-// True when `child_masks` are pairwise disjoint and union to `parent_mask`.
-bool MasksPartition(uint64_t parent_mask,
-                    const std::vector<uint64_t>& child_masks) {
-  uint64_t union_mask = 0;
-  for (uint64_t mask : child_masks) {
-    if (mask == 0 || (union_mask & mask) != 0) {
-      return false;
+    const std::string& rel = (*rels)[static_cast<size_t>(rng()) % rels->size()];
+    Expression pred;
+    if (!complex) {
+      pred = ColInt(rel + (i % 2 == 0 ? ".c0" : ".c1"), BO::kEquals,
+                    static_cast<int64_t>(rng() % 3));
+    } else if (const uint32_t k = rng() % 4; k < 2) {
+      pred = k == 0 ? ColInt(rel + ".c1", BO::kEquals,
+                             static_cast<int64_t>(rng() % 5))
+                    : ColInt(rel + ".c0", BO::kGreaterThan, 0);
+    } else {
+      pred = UnaryExpressionExp(ColumnValueExp(rel + (k == 2 ? ".c2" : ".c3")),
+                                k == 2 ? UO::kIsNotNull : UO::kIsNull);
     }
-    union_mask |= mask;
+    conjs->push_back({std::move(pred), {rel}});
   }
-  return union_mask == parent_mask;
 }
 
-std::string PredicateText(const std::optional<Expression>& predicate) {
-  if (!predicate.has_value() || !(*predicate)) {
-    return "<null>";
+std::string JoinCsv(const std::vector<std::string>& items) {
+  std::string out;
+  for (size_t i = 0; i < items.size(); ++i) {
+    out += (i > 0 ? "," : "") + items[i];
   }
-  return (*predicate)->ToString();
+  return out;
 }
 
-// NOLINTNEXTLINE(performance-unnecessary-value-param)
-size_t ExploreRootCount(GeneratedJoinGraph graph,
-                        const cascades::RuleSet& rules) {
-  cascades::Memo memo;
-  const cascades::GroupId root = memo.Build(graph.relations, graph.conjuncts);
+std::string Describe(const GeneratedJoinGraph& g) {
+  std::string out = "relations{" + JoinCsv(g.relations) + "} conjuncts{";
+  for (size_t i = 0; i < g.conjuncts.size(); ++i) {
+    out += (i > 0 ? ";" : "") + g.conjuncts[i].conjunct->ToString() + " over[" +
+           JoinCsv(g.conjuncts[i].relations) + "]";
+  }
+  return out + "}";
+}
+
+struct ExploreStats {
+  size_t roots{0};
+  size_t groups{0};
+  bool degraded{false};
+  std::string err;
+};
+
+template <typename Builder>
+ExploreStats RunExplore(Builder&& build, const cascades::RuleSet& rules,
+                        std::optional<size_t> cap, bool check) {
+  cascades::Memo memo = cap ? cascades::Memo(*cap) : cascades::Memo();
+  const cascades::GroupId root = build(memo);
   cascades::SearchEngine search(std::move(memo), rules);
   search.Explore(root);
-  return search.GetMemo().ExpressionCount(root);
+  const auto& m = search.GetMemo();
+  return {m.ExpressionCount(root), m.GroupCount(), m.Degraded(),
+          check ? CheckMemoInvariants(m, false) : std::string{}};
+}
+
+template <typename Builder>
+std::string CheckOracle(Builder&& build, size_t n_rels,
+                        const std::string& where, std::optional<size_t> cap,
+                        bool check_fresh, bool strict_mono) {
+  {
+    cascades::Memo memo = cap ? cascades::Memo(*cap) : cascades::Memo();
+    cascades::GroupId root = 0;
+    try {
+      root = build(memo);
+    } catch (const std::exception& e) {
+      return "build threw for " + where + ": " + e.what();
+    }
+    if (auto err = CheckMemoInvariants(memo, check_fresh); !err.empty()) {
+      return "fresh-build invariant failed for " + where + ": " + err;
+    }
+    if (memo.Get(root).relations.size() != n_rels) {
+      return "root covers wrong relation set for " + where;
+    }
+  }
+  const auto& defs = cascades::RuleSet::Default();
+  const ExploreStats a = RunExplore(build, defs, cap, true);
+  if (!a.err.empty() || a.roots == 0) {
+    return (a.err.empty()
+                ? "explore left root empty for " + where
+                : "post-explore invariant failed for " + where + ": " + a.err);
+  }
+  const ExploreStats b = RunExplore(build, defs, cap, false);
+  if (b.roots != a.roots || b.groups != a.groups) {
+    return "determinism failed for " + where;
+  }
+  cascades::RuleSet reduced = defs;
+  reduced.Remove("join_associativity_left");
+  reduced.Remove("join_associativity_right");
+  const ExploreStats r = RunExplore(build, reduced, cap, strict_mono);
+  if (strict_mono) {
+    if (!r.err.empty()) {
+      return "subset-explore invariant failed for " + where + ": " + r.err;
+    }
+    if (!a.degraded && !r.degraded && r.roots > a.roots) {
+      return "rule-subset monotonicity failed for " + where;
+    }
+  } else if (r.roots == 0 || (r.roots == 1 && a.roots > 1)) {
+    return "reduced rule set collapsed for " + where;
+  }
+  return "";
 }
 
 }  // namespace
 
 GeneratedJoinGraph GenerateJoinGraph(std::mt19937& rng,
                                      const PlanMemoGenConfig& config) {
-  const int span = std::max(1, config.max_relations - config.min_relations + 1);
-  const int relation_count =
-      config.min_relations +
-      static_cast<int>(rng() % static_cast<uint32_t>(span));
-  GeneratedJoinGraph graph;
-  for (int i = 0; i < relation_count; ++i) {
-    graph.relations.push_back("t" + std::to_string(i));
-  }
-  const int conjunct_count =
-      static_cast<int>(rng() % static_cast<uint32_t>(config.max_conjuncts + 1));
-  for (int i = 0; i < conjunct_count; ++i) {
-    if (relation_count >= 2 && rng() % 2 == 0) {
-      // Two-relation equality join between distinct relations.
-      const size_t left_idx =
-          static_cast<size_t>(rng()) % graph.relations.size();
-      size_t right_idx =
-          static_cast<size_t>(rng()) % (graph.relations.size() - 1);
-      if (right_idx >= left_idx) {
-        ++right_idx;
-      }
-      graph.conjuncts.push_back(
-          JoinConjunct(graph.relations[left_idx], graph.relations[right_idx]));
-    } else {
-      // Single-relation filter on a random relation.
-      const size_t idx = static_cast<size_t>(rng()) % graph.relations.size();
-      Expression predicate = FilterConjunct(rng, graph.relations[idx], i);
-      graph.conjuncts.push_back({std::move(predicate), {graph.relations[idx]}});
-    }
-  }
-  return graph;
+  GeneratedJoinGraph g;
+  FillRandomGraph(rng, config.min_relations, config.max_relations,
+                  config.max_conjuncts, false, &g.relations, &g.conjuncts);
+  return g;
 }
 
 std::string CheckMemoInvariants(const cascades::Memo& memo,
                                 bool check_conjunct_attachment) {
-  for (size_t group_id = 0; group_id < memo.GroupCount(); ++group_id) {
-    const cascades::Group& group = memo.Get(group_id);
-    if (group.relations.empty()) {
-      return "group " + std::to_string(group_id) + " has no relations";
+  for (size_t id = 0; id < memo.GroupCount(); ++id) {
+    const auto& g = memo.Get(id);
+    const std::string gid = "group " + std::to_string(id);
+    const std::unordered_set<std::string> seen(g.relations.begin(),
+                                               g.relations.end());
+    if (g.relations.empty() || seen.size() != g.relations.size()) {
+      return gid + (g.relations.empty() ? " has no relations"
+                                        : " has duplicate relations");
     }
-    // Relation sets must be unique (memo keys on the normalized set).
-    std::unordered_set<std::string> seen(group.relations.begin(),
-                                         group.relations.end());
-    if (seen.size() != group.relations.size()) {
-      return "group " + std::to_string(group_id) + " has duplicate relations";
+    if (!memo.ContainsRelation(g.relations)) {
+      return gid + " references relations outside the join graph";
     }
-    if (!memo.ContainsRelation(group.relations)) {
-      return "group " + std::to_string(group_id) +
-             " references relations outside the join graph";
+    if (g.relation_mask != memo.RelationMask(g.relations)) {
+      return gid + " mask mismatch";
     }
-    const uint64_t expected_mask = memo.RelationMask(group.relations);
-    if (group.relation_mask != expected_mask) {
-      return "group " + std::to_string(group_id) + " mask mismatch";
-    }
-    // Fingerprints must be unique within a group (D1: distinct payloads do
-    // not collapse).
-    std::unordered_set<std::string> fingerprints;
-    for (const cascades::LogicalExpression& expression : group.expressions) {
-      const std::string fingerprint = expression.Fingerprint();
-      if (!fingerprints.insert(fingerprint).second) {
-        return "group " + std::to_string(group_id) +
-               " has duplicate expression fingerprint: " + fingerprint;
+    std::unordered_set<std::string> fps;
+    for (const LE& e : g.expressions) {
+      if (const std::string fp = e.Fingerprint(); !fps.insert(fp).second) {
+        return gid + " has duplicate expression fingerprint: " + fp;
       }
-      for (cascades::GroupId child : expression.children) {
-        if (child >= memo.GroupCount()) {
-          return "group " + std::to_string(group_id) +
-                 " references unknown child group " + std::to_string(child);
+      for (cascades::GroupId ch : e.children) {
+        if (ch >= memo.GroupCount()) {
+          return gid + " references unknown child group " + std::to_string(ch);
         }
       }
-      using Op = cascades::LogicalOperator;
-      switch (expression.operation) {
-        case Op::kScan: {
-          if (!expression.children.empty()) {
-            return "scan in group " + std::to_string(group_id) +
-                   " must not have children";
-          }
-          if (group.relations.size() != 1) {
-            return "scan in group " + std::to_string(group_id) +
-                   " must sit in a single-relation group";
+      switch (e.operation) {
+        case Op::kScan:
+          if (!e.children.empty() || g.relations.size() != 1) {
+            return "scan in " + gid + " has invalid arity or relation count";
           }
           break;
-        }
         case Op::kJoin:
         case Op::kCrossJoin:
-        case Op::kOuterJoin: {
-          if (expression.children.size() != 2) {
-            return "join in group " + std::to_string(group_id) +
-                   " must have two children";
-          }
-          const uint64_t left = memo.Get(expression.children[0]).relation_mask;
-          const uint64_t right = memo.Get(expression.children[1]).relation_mask;
-          if (!MasksPartition(group.relation_mask, {left, right})) {
-            return "join in group " + std::to_string(group_id) +
-                   " does not partition the parent relation set";
-          }
-          if (check_conjunct_attachment && expression.operation == Op::kJoin) {
-            const std::string want = PredicateText(
-                memo.JoinConditionFor(memo.Get(expression.children[0]),
-                                      memo.Get(expression.children[1])));
-            if (PredicateText(expression.predicate) != want) {
-              return "join in group " + std::to_string(group_id) +
-                     " condition diverges from stored conjuncts: got " +
-                     PredicateText(expression.predicate) + " want " + want;
-            }
-          }
-          break;
-        }
+        case Op::kOuterJoin:
         case Op::kSemiJoin:
         case Op::kAntiJoin: {
-          if (expression.children.size() != 2) {
-            return "semi/anti join in group " + std::to_string(group_id) +
-                   " must have two children";
+          const bool semi =
+              e.operation == Op::kSemiJoin || e.operation == Op::kAntiJoin;
+          const std::string tag =
+              (semi ? "semi/anti join in " : "join in ") + gid;
+          if (e.children.size() != 2) {
+            return tag + " must have two children";
           }
-          const uint64_t left = memo.Get(expression.children[0]).relation_mask;
-          const uint64_t right = memo.Get(expression.children[1]).relation_mask;
-          // Neither side may be empty: the left side is the rows the operator
-          // returns and the right side supplies existence. Check both even
-          // when they equal a (possibly empty) parent mask, otherwise the
-          // branch below could skip the check entirely.
-          if (left == 0) {
-            return "semi/anti join in group " + std::to_string(group_id) +
-                   " has an empty left relation set";
-          }
-          if (right == 0) {
-            return "semi/anti join in group " + std::to_string(group_id) +
-                   " has an empty right relation set";
-          }
-          // A semi/anti join's right side only supplies existence, so its
-          // relations are not necessarily part of the parent group's relation
-          // set: e.g. semi_join_commutativity builds (R semi T) semi S where
-          // the parent covers R|T and the right side S is outside it. Hence
-          // MasksPartition cannot be required when `left` covers the whole
-          // parent. The two sides must still be disjoint, though: a bogus
-          // (R semi R) would otherwise bypass partition validation altogether.
-          if (left == group.relation_mask) {
-            if ((left & right) != 0) {
-              return "semi/anti join in group " + std::to_string(group_id) +
-                     " has overlapping left and right relation sets";
+          const auto& lg = memo.Get(e.children[0]);
+          const auto& rg = memo.Get(e.children[1]);
+          const uint64_t l = lg.relation_mask, r = rg.relation_mask;
+          if (semi) {
+            if (l == 0 || r == 0) {
+              return tag + " has an empty " + (l == 0 ? "left" : "right") +
+                     " relation set";
             }
-          } else if (!MasksPartition(group.relation_mask, {left, right})) {
-            return "semi/anti join in group " + std::to_string(group_id) +
-                   " does not match parent relation set";
-          }
-          break;
-        }
-        default: {
-          // Single-child logical operators preserve the relation set.
-          if (expression.children.size() == 1) {
-            const uint64_t child =
-                memo.Get(expression.children[0]).relation_mask;
-            if (child != group.relation_mask) {
-              return "unary operator in group " + std::to_string(group_id) +
-                     " changes the relation set";
+            if (l == g.relation_mask ? (l & r) != 0
+                                     : !MasksPartition(g.relation_mask, l, r)) {
+              return tag + " does not match parent relation set";
+            }
+          } else if (!MasksPartition(g.relation_mask, l, r)) {
+            return tag + " does not partition the parent relation set";
+          } else if (check_conjunct_attachment && e.operation == Op::kJoin) {
+            const std::string want = PredText(memo.JoinConditionFor(lg, rg));
+            if (PredText(e.predicate) != want) {
+              return tag + " condition diverges: got " + PredText(e.predicate) +
+                     " want " + want;
             }
           }
           break;
         }
+        default:
+          if (e.children.size() == 1 &&
+              memo.Get(e.children[0]).relation_mask != g.relation_mask) {
+            return "unary operator in " + gid + " changes the relation set";
+          }
+          break;
       }
     }
-    if (check_conjunct_attachment && group.relations.size() == 1 &&
-        group.tag.empty()) {
-      const std::string want = PredicateText(memo.ScanFilterFor(group));
-      if (PredicateText(group.filter) != want) {
-        return "scan filter in group " + std::to_string(group_id) +
-               " diverges from stored conjuncts: got " +
-               PredicateText(group.filter) + " want " + want;
+    if (check_conjunct_attachment && g.relations.size() == 1 && g.tag.empty()) {
+      const std::string want = PredText(memo.ScanFilterFor(g));
+      if (PredText(g.filter) != want) {
+        return "scan filter in " + gid + " diverges: got " +
+               PredText(g.filter) + " want " + want;
       }
     }
   }
@@ -269,83 +258,16 @@ std::string CheckMemoInvariants(const cascades::Memo& memo,
 }
 
 std::string CheckExploreEquivalence(const GeneratedJoinGraph& graph) {
-  const std::string where = Describe(graph);
-  // 1. Fresh-build invariants (conjunct attachment must hold exactly).
-  {
-    cascades::Memo memo;
-    cascades::GroupId root = 0;
-    try {
-      root = memo.Build(graph.relations, graph.conjuncts);
-    } catch (const std::exception& e) {
-      return "build threw for " + where + ": " + e.what();
-    }
-    if (const std::string problem = CheckMemoInvariants(memo, true);
-        !problem.empty()) {
-      return "fresh-build invariant failed for " + where + ": " + problem;
-    }
-    if (memo.Get(root).relations.size() != graph.relations.size()) {
-      return "root covers wrong relation set for " + where;
-    }
-  }
-  // 2. Post-explore structural invariants (filters may legitimately grow via
-  // pushdown, so conjunct attachment is not re-checked here).
-  size_t explored_root_count = 0;
-  size_t explored_groups = 0;
-  {
-    cascades::Memo memo;
-    const cascades::GroupId root = memo.Build(graph.relations, graph.conjuncts);
-    cascades::SearchEngine search(std::move(memo),
-                                  cascades::RuleSet::Default());
-    search.Explore(root);
-    if (const std::string problem =
-            CheckMemoInvariants(search.GetMemo(), false);
-        !problem.empty()) {
-      return "post-explore invariant failed for " + where + ": " + problem;
-    }
-    if (search.GetMemo().ExpressionCount(root) == 0) {
-      return "explore left root empty for " + where;
-    }
-    explored_root_count = search.GetMemo().ExpressionCount(root);
-    explored_groups = search.GetMemo().GroupCount();
-  }
-  // 3. Determinism: rebuild + re-explore reproduces the shape.
-  {
-    cascades::Memo memo;
-    const cascades::GroupId root = memo.Build(graph.relations, graph.conjuncts);
-    cascades::SearchEngine search(std::move(memo),
-                                  cascades::RuleSet::Default());
-    search.Explore(root);
-    if (search.GetMemo().ExpressionCount(root) != explored_root_count ||
-        search.GetMemo().GroupCount() != explored_groups) {
-      return "re-explore diverged for " + where;
-    }
-  }
-  // 4. Reduced-rule-set sanity: removing the two associativity rules must not
-  // break exploration. We deliberately do NOT compare counts in general: rule
-  // interactions can change derived-group tags/reachability, and the expression
-  // cap can trip during one exploration but not the other, so a subset may
-  // legitimately yield more alternatives. A total collapse to a single root
-  // alternative while the full set enumerates many is not a benign count
-  // difference, though -- it means a rule lost reachability.
-  {
-    cascades::RuleSet reduced = cascades::RuleSet::Default();
-    reduced.Remove("join_associativity_left");
-    reduced.Remove("join_associativity_right");
-    const size_t reduced_count = ExploreRootCount(graph, reduced);
-    if (reduced_count == 0) {
-      return "reduced rule set left root empty for " + where;
-    }
-    if (reduced_count == 1 && explored_root_count > 1) {
-      return "reduced rule set collapsed to one alternative for " + where +
-             ": reduced=1 full=" + std::to_string(explored_root_count);
-    }
-  }
-  return "";
+  return CheckOracle(
+      [&](cascades::Memo& m) {
+        return m.Build(graph.relations, graph.conjuncts);
+      },
+      graph.relations.size(), Describe(graph), std::nullopt, true, false);
 }
 
 GeneratedJoinGraph ShrinkJoinGraph(const GeneratedJoinGraph& graph) {
-  return ShrinkJoinGraph(graph, [](const GeneratedJoinGraph& candidate) {
-    return !CheckExploreEquivalence(candidate).empty();
+  return ShrinkJoinGraph(graph, [](const GeneratedJoinGraph& c) {
+    return !CheckExploreEquivalence(c).empty();
   });
 }
 
@@ -354,385 +276,142 @@ GeneratedJoinGraph ShrinkJoinGraph(const GeneratedJoinGraph& graph,
   if (!is_mismatch(graph)) {
     return graph;
   }
-  GeneratedJoinGraph current = graph;
-  // Drop conjuncts one at a time while the mismatch is preserved.
-  for (size_t i = 0; i < current.conjuncts.size();) {
-    GeneratedJoinGraph candidate = current;
-    candidate.conjuncts.erase(candidate.conjuncts.begin() +
-                              static_cast<ptrdiff_t>(i));
-    if (is_mismatch(candidate)) {
-      current = std::move(candidate);
+  GeneratedJoinGraph cur = graph;
+  auto try_step = [&](GeneratedJoinGraph cand, size_t* i) {
+    if (is_mismatch(cand)) {
+      cur = std::move(cand);
     } else {
-      ++i;
+      ++(*i);
     }
+  };
+  for (size_t i = 0; i < cur.conjuncts.size();) {
+    GeneratedJoinGraph cand = cur;
+    cand.conjuncts.erase(cand.conjuncts.begin() + static_cast<ptrdiff_t>(i));
+    try_step(std::move(cand), &i);
   }
-  // Drop relations (with conjuncts touching them) while the mismatch and at
-  // least two relations are preserved.
-  for (size_t i = 0; i < current.relations.size();) {
-    if (current.relations.size() <= 2) {
-      break;
-    }
-    GeneratedJoinGraph candidate = current;
-    const std::string dropped = candidate.relations[i];
-    candidate.relations.erase(candidate.relations.begin() +
-                              static_cast<ptrdiff_t>(i));
-    candidate.conjuncts.erase(
-        std::remove_if(candidate.conjuncts.begin(), candidate.conjuncts.end(),
-                       [&](const cascades::ConjunctInfo& info) {
-                         return std::find(info.relations.begin(),
-                                          info.relations.end(),
-                                          dropped) != info.relations.end();
-                       }),
-        candidate.conjuncts.end());
-    if (is_mismatch(candidate)) {
-      current = std::move(candidate);
-    } else {
-      ++i;
-    }
+  for (size_t i = 0; i < cur.relations.size() && cur.relations.size() > 2;) {
+    GeneratedJoinGraph cand = cur;
+    const std::string dropped = cand.relations[i];
+    cand.relations.erase(cand.relations.begin() + static_cast<ptrdiff_t>(i));
+    std::erase_if(cand.conjuncts, [&](const cascades::ConjunctInfo& ci) {
+      return std::ranges::find(ci.relations, dropped) != ci.relations.end();
+    });
+    try_step(std::move(cand), &i);
   }
-  return current;
+  return cur;
 }
 
 GeneratedComplexMemo GenerateComplexMemo(std::mt19937& rng,
                                          const ComplexMemoGenConfig& config) {
-  const int span = std::max(1, config.max_relations - config.min_relations + 1);
-  const int relation_count =
-      config.min_relations +
-      static_cast<int>(rng() % static_cast<uint32_t>(span));
-
   GeneratedComplexMemo gen;
-  for (int i = 0; i < relation_count; ++i) {
-    const std::string rel = "t" + std::to_string(i);
-    gen.relations.push_back(rel);
-    std::vector<Column> cols;
-    cols.emplace_back("c0", ValueType::kInt64,
-                      Constraint(Constraint::kPrimaryKey));
-    cols.emplace_back("c1", ValueType::kInt64, Constraint(Constraint::kUnique));
-    cols.emplace_back("c2", ValueType::kInt64,
-                      Constraint(Constraint::kNotNull));
-    cols.emplace_back("c3", ValueType::kInt64,
-                      Constraint(Constraint::kNothing));
-    gen.schemas.emplace(rel, Schema(rel, std::move(cols)));
+  FillRandomGraph(rng, config.min_relations, config.max_relations,
+                  config.max_conjuncts, true, &gen.relations, &gen.conjuncts);
+  for (const std::string& rel : gen.relations) {
+    using C = Constraint;
+    gen.schemas.emplace(
+        rel, Schema(rel, {Column("c0", ValueType::kInt64, C(C::kPrimaryKey)),
+                          Column("c1", ValueType::kInt64, C(C::kUnique)),
+                          Column("c2", ValueType::kInt64, C(C::kNotNull)),
+                          Column("c3", ValueType::kInt64, C(C::kNothing))}));
   }
-
-  const int conjunct_count =
-      static_cast<int>(rng() % static_cast<uint32_t>(config.max_conjuncts + 1));
-  for (int i = 0; i < conjunct_count; ++i) {
-    if (relation_count >= 2 && rng() % 2 == 0) {
-      const size_t left_idx = static_cast<size_t>(rng()) % gen.relations.size();
-      size_t right_idx =
-          static_cast<size_t>(rng()) % (gen.relations.size() - 1);
-      if (right_idx >= left_idx) {
-        ++right_idx;
-      }
-      const std::string& left = gen.relations[left_idx];
-      const std::string& right = gen.relations[right_idx];
-      const std::string left_col = (rng() % 2 == 0) ? ".c0" : ".c1";
-      const std::string right_col = (rng() % 2 == 0) ? ".c3" : ".c1";
-      Expression pred = BinaryExpressionExp(ColumnValueExp(left + left_col),
-                                            BinaryOperation::kEquals,
-                                            ColumnValueExp(right + right_col));
-      gen.conjuncts.push_back({std::move(pred), {left, right}});
-    } else {
-      const size_t idx = static_cast<size_t>(rng()) % gen.relations.size();
-      const std::string& rel = gen.relations[idx];
-      Expression pred;
-      const int pred_kind = static_cast<int>(rng() % 4);
-      if (pred_kind == 0) {
-        pred = BinaryExpressionExp(
-            ColumnValueExp(rel + ".c1"), BinaryOperation::kEquals,
-            ConstantValueExp(Value(static_cast<int64_t>(rng() % 5))));
-      } else if (pred_kind == 1) {
-        pred = BinaryExpressionExp(ColumnValueExp(rel + ".c0"),
-                                   BinaryOperation::kGreaterThan,
-                                   ConstantValueExp(Value(int64_t{0})));
-      } else if (pred_kind == 2) {
-        pred = UnaryExpressionExp(ColumnValueExp(rel + ".c2"),
-                                  UnaryOperation::kIsNotNull);
-      } else {
-        pred = UnaryExpressionExp(ColumnValueExp(rel + ".c3"),
-                                  UnaryOperation::kIsNull);
-      }
-      gen.conjuncts.push_back({std::move(pred), {rel}});
-    }
-  }
-
   const int depth =
       1 + static_cast<int>(rng() % static_cast<uint32_t>(
                                        std::max(1, config.max_operator_depth)));
-  std::vector<int> op_choices;
-  op_choices.reserve(static_cast<size_t>(depth));
-  for (int d = 0; d < depth; ++d) {
-    op_choices.push_back(static_cast<int>(rng() % 9));
+  std::vector<int> ops(static_cast<size_t>(depth));
+  gen.description =
+      "relations{" + std::to_string(gen.relations.size()) + "} ops[";
+  for (int& op : ops) {
+    op = static_cast<int>(rng() % 9);
+    gen.description += std::to_string(op) + ",";
   }
-  const bool use_outer_join_root = (relation_count >= 2 && rng() % 3 == 0);
-  const auto outer_join_type = static_cast<uint8_t>(rng() % 3);
+  const bool outer_root = gen.relations.size() >= 2 && rng() % 3 == 0;
+  const auto outer_type = static_cast<uint8_t>(rng() % 3);
+  gen.description += "] outer_root=" + std::to_string(outer_root ? 1 : 0);
 
-  std::ostringstream desc;
-  desc << "relations{" << gen.relations.size() << "} ops[";
-  for (int op : op_choices) {
-    desc << op << ",";
-  }
-  desc << "] outer_root=" << use_outer_join_root;
-  gen.description = desc.str();
-
-  gen.builder = [relations = gen.relations, conjuncts = gen.conjuncts,
-                 schemas = gen.schemas, op_choices, use_outer_join_root,
-                 outer_join_type](cascades::Memo& memo) -> cascades::GroupId {
+  gen.builder = [rels = gen.relations, conjs = gen.conjuncts,
+                 schemas = gen.schemas, ops = std::move(ops), outer_root,
+                 outer_type](cascades::Memo& memo) -> cascades::GroupId {
     memo.SetTableSchemas(schemas);
-    cascades::GroupId current = memo.Build(relations, conjuncts);
-    if (use_outer_join_root && relations.size() >= 2) {
-      const std::vector<std::string> left_rels = {relations[0]};
-      std::vector<std::string> right_rels(relations.begin() + 1,
-                                          relations.end());
-      const cascades::GroupId left_group = memo.EnsureGroup(left_rels);
-      const cascades::GroupId right_group = memo.EnsureGroup(right_rels);
-      current = memo.EnsureDerivedGroup(relations, "root_outer_join");
-      Expression join_cond = BinaryExpressionExp(
-          ColumnValueExp(left_rels[0] + ".c0"), BinaryOperation::kEquals,
-          ColumnValueExp(right_rels[0] + ".c3"));
-      memo.AddExpression(current,
-                         cascades::LogicalExpression{
-                             .operation = cascades::LogicalOperator::kOuterJoin,
-                             .children = {left_group, right_group},
-                             .predicate = std::move(join_cond),
-                             .join_type = outer_join_type});
+    cascades::GroupId cur = memo.Build(rels, conjs);
+    if (outer_root && rels.size() >= 2) {
+      const auto lg = memo.EnsureGroup({rels[0]});
+      const auto rg = memo.EnsureGroup({rels.begin() + 1, rels.end()});
+      cur = memo.EnsureDerivedGroup(rels, "root_outer_join");
+      memo.AddExpression(
+          cur, LE{.operation = Op::kOuterJoin,
+                  .children = {lg, rg},
+                  .predicate = ColEq(rels[0] + ".c0", rels[1] + ".c3"),
+                  .join_type = outer_type});
     }
-
+    const std::string c0 = rels[0] + ".c0", c1 = rels[0] + ".c1";
     int step = 0;
-    for (int op : op_choices) {
+    for (int op : ops) {
       const std::string tag = "op_" + std::to_string(step++) + "_";
-      const std::string& rel0 = relations[0];
+      auto push = [&](const char* suffix, LE e) {
+        e.children = {cur};
+        cur = memo.EnsureDerivedGroup(rels, tag + suffix);
+        memo.AddExpression(cur, std::move(e));
+      };
       switch (op) {
-        case 0: {  // Selection
-          const cascades::GroupId sel_group =
-              memo.EnsureDerivedGroup(relations, tag + "selection");
-          Expression p;
-          if (relations.size() >= 2 && step % 2 == 0) {
-            p = BinaryExpressionExp(
-                BinaryExpressionExp(ColumnValueExp(relations[0] + ".c1"),
-                                    BinaryOperation::kEquals,
-                                    ConstantValueExp(Value(int64_t{1}))),
-                BinaryOperation::kOr,
-                BinaryExpressionExp(ColumnValueExp(relations[1] + ".c1"),
-                                    BinaryOperation::kEquals,
-                                    ConstantValueExp(Value(int64_t{2}))));
-          } else {
-            p = BinaryExpressionExp(ColumnValueExp(rel0 + ".c1"),
-                                    BinaryOperation::kGreaterThan,
-                                    ConstantValueExp(Value(int64_t{0})));
+        case 0:
+          push("selection",
+               {.operation = Op::kSelection,
+                .predicate = (rels.size() >= 2 && step % 2 == 0)
+                                 ? BinaryExpressionExp(
+                                       ColInt(c1, BO::kEquals, 1), BO::kOr,
+                                       ColInt(rels[1] + ".c1", BO::kEquals, 2))
+                                 : ColInt(c1, BO::kGreaterThan, 0)});
+          break;
+        case 1:
+          push("projection",
+               {.operation = Op::kProjection,
+                .target_list = {NamedExpression(c0), NamedExpression(c1)}});
+          break;
+        case 2:
+          push("aggregation",
+               {.operation = Op::kAggregation,
+                .target_list = {
+                    NamedExpression(c0),
+                    NamedExpression(
+                        "cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                      ColumnValueExp(c1)))},
+                .grouping_sets = {ColumnValueExp(c0)}});
+          break;
+        case 3:
+          push("distinct", {.operation = Op::kDistinct});
+          break;
+        case 4:
+        case 7: {
+          LE e{.operation = op == 4 ? Op::kSort : Op::kTopN,
+               .target_list = {NamedExpression(c0)},
+               .sort_ascending = {true},
+               .sort_nulls_first = {std::nullopt}};
+          if (op == 7) {
+            e.limit_count = 5;
           }
-          memo.AddExpression(
-              sel_group, cascades::LogicalExpression{
-                             .operation = cascades::LogicalOperator::kSelection,
-                             .children = {current},
-                             .predicate = std::move(p)});
-          current = sel_group;
+          push(op == 4 ? "sort" : "topn", std::move(e));
           break;
         }
-        case 1: {  // Projection
-          const cascades::GroupId proj_group =
-              memo.EnsureDerivedGroup(relations, tag + "projection");
-          memo.AddExpression(
-              proj_group,
-              cascades::LogicalExpression{
-                  .operation = cascades::LogicalOperator::kProjection,
-                  .children = {current},
-                  .target_list = {NamedExpression(rel0 + ".c0"),
-                                  NamedExpression(rel0 + ".c1")}});
-          current = proj_group;
+        case 5:
+          push("limit", {.operation = Op::kLimit, .limit_count = 5});
           break;
-        }
-        case 2: {  // Aggregation
-          const cascades::GroupId agg_group =
-              memo.EnsureDerivedGroup(relations, tag + "aggregation");
-          memo.AddExpression(
-              agg_group,
-              cascades::LogicalExpression{
-                  .operation = cascades::LogicalOperator::kAggregation,
-                  .children = {current},
-                  .target_list = {NamedExpression(rel0 + ".c0"),
-                                  NamedExpression(
-                                      "cnt",
-                                      AggregateExpressionExp(
-                                          AggregationType::kCount,
-                                          ColumnValueExp(rel0 + ".c1")))},
-                  .grouping_sets = {ColumnValueExp(rel0 + ".c0")}});
-          current = agg_group;
+        case 6:
+          push("window", {.operation = Op::kWindow,
+                          .partition_by = {ColumnValueExp(c0)}});
           break;
-        }
-        case 3: {  // Distinct
-          const cascades::GroupId dist_group =
-              memo.EnsureDerivedGroup(relations, tag + "distinct");
-          memo.AddExpression(
-              dist_group, cascades::LogicalExpression{
-                              .operation = cascades::LogicalOperator::kDistinct,
-                              .children = {current}});
-          current = dist_group;
+        default:
+          push("unnest", {.operation = Op::kUnnest, .unnest_alias = "elem"});
           break;
-        }
-        case 4: {  // Sort
-          const cascades::GroupId sort_group =
-              memo.EnsureDerivedGroup(relations, tag + "sort");
-          memo.AddExpression(sort_group,
-                             cascades::LogicalExpression{
-                                 .operation = cascades::LogicalOperator::kSort,
-                                 .children = {current},
-                                 .target_list = {NamedExpression(rel0 + ".c0")},
-                                 .sort_ascending = {true},
-                                 .sort_nulls_first = {std::nullopt}});
-          current = sort_group;
-          break;
-        }
-        case 5: {  // Limit
-          const cascades::GroupId limit_group =
-              memo.EnsureDerivedGroup(relations, tag + "limit");
-          memo.AddExpression(limit_group,
-                             cascades::LogicalExpression{
-                                 .operation = cascades::LogicalOperator::kLimit,
-                                 .children = {current},
-                                 .limit_count = 5,
-                                 .limit_offset = 0});
-          current = limit_group;
-          break;
-        }
-        case 6: {  // Window
-          const cascades::GroupId win_group =
-              memo.EnsureDerivedGroup(relations, tag + "window");
-          memo.AddExpression(
-              win_group, cascades::LogicalExpression{
-                             .operation = cascades::LogicalOperator::kWindow,
-                             .children = {current},
-                             .partition_by = {ColumnValueExp(rel0 + ".c0")}});
-          current = win_group;
-          break;
-        }
-        case 7: {  // TopN
-          const cascades::GroupId topn_group =
-              memo.EnsureDerivedGroup(relations, tag + "topn");
-          memo.AddExpression(topn_group,
-                             cascades::LogicalExpression{
-                                 .operation = cascades::LogicalOperator::kTopN,
-                                 .children = {current},
-                                 .target_list = {NamedExpression(rel0 + ".c0")},
-                                 .sort_ascending = {true},
-                                 .sort_nulls_first = {std::nullopt},
-                                 .limit_count = 5,
-                                 .limit_offset = 0});
-          current = topn_group;
-          break;
-        }
-
-        default: {  // Unnest
-          const cascades::GroupId unnest_group =
-              memo.EnsureDerivedGroup(relations, tag + "unnest");
-          memo.AddExpression(
-              unnest_group, cascades::LogicalExpression{
-                                .operation = cascades::LogicalOperator::kUnnest,
-                                .children = {current},
-                                .unnest_alias = "elem"});
-          current = unnest_group;
-          break;
-        }
       }
     }
-    return current;
+    return cur;
   };
-
   return gen;
 }
 
 std::string CheckComplexMemoEquivalence(const GeneratedComplexMemo& gen) {
-  constexpr size_t kFuzzCap = 128;
-  // 1. Fresh-build invariants
-  size_t explored_root_count = 0;
-  size_t explored_groups = 0;
-  bool explored_degraded = false;
-  {
-    cascades::Memo memo(kFuzzCap);
-    cascades::GroupId root = 0;
-    try {
-      root = gen.builder(memo);
-    } catch (const std::exception& e) {
-      return "builder threw for " + gen.description + ": " + e.what();
-    }
-    if (const std::string problem = CheckMemoInvariants(memo, false);
-        !problem.empty()) {
-      return "fresh-build invariant failed for " + gen.description + ": " +
-             problem;
-    }
-    if (memo.Get(root).relations.size() != gen.relations.size()) {
-      return "root covers wrong relation set for " + gen.description;
-    }
-  }
-
-  // 2. Exploration with the default transformation rule set
-  {
-    cascades::Memo memo(kFuzzCap);
-    const cascades::GroupId root = gen.builder(memo);
-    cascades::SearchEngine search(std::move(memo),
-                                  cascades::RuleSet::Default());
-    search.Explore(root);
-    if (const std::string problem =
-            CheckMemoInvariants(search.GetMemo(), false);
-        !problem.empty()) {
-      return "post-explore invariant failed for " + gen.description + ": " +
-             problem;
-    }
-    if (search.GetMemo().ExpressionCount(root) == 0) {
-      return "explore left root empty for " + gen.description;
-    }
-    explored_root_count = search.GetMemo().ExpressionCount(root);
-    explored_groups = search.GetMemo().GroupCount();
-    explored_degraded = search.GetMemo().Degraded();
-  }
-
-  // 3. Determinism: rebuild + re-explore gives identical counts
-  {
-    cascades::Memo memo(kFuzzCap);
-    const cascades::GroupId root = gen.builder(memo);
-    cascades::SearchEngine search(std::move(memo),
-                                  cascades::RuleSet::Default());
-    search.Explore(root);
-    if (search.GetMemo().ExpressionCount(root) != explored_root_count ||
-        search.GetMemo().GroupCount() != explored_groups) {
-      return "determinism failed for " + gen.description + ": first(" +
-             std::to_string(explored_root_count) + "," +
-             std::to_string(explored_groups) + ") second(" +
-             std::to_string(search.GetMemo().ExpressionCount(root)) + "," +
-             std::to_string(search.GetMemo().GroupCount()) + ")";
-    }
-  }
-
-  // 4. Rule-subset monotonicity
-  {
-    cascades::RuleSet reduced = cascades::RuleSet::Default();
-    reduced.Remove("join_associativity_left");
-    reduced.Remove("join_associativity_right");
-    cascades::Memo memo(kFuzzCap);
-    const cascades::GroupId root = gen.builder(memo);
-    cascades::SearchEngine search(std::move(memo), reduced);
-    search.Explore(root);
-    if (const std::string problem =
-            CheckMemoInvariants(search.GetMemo(), false);
-        !problem.empty()) {
-      return "subset-explore invariant failed for " + gen.description + ": " +
-             problem;
-    }
-    // When either exploration hits kFuzzCap, the reduced rule set may
-    // legitimately avoid the cap and retain more root alternatives (see
-    // CheckExploreEquivalence above). Only assert strict monotonicity when
-    // neither side degraded.
-    if (!explored_degraded && !search.GetMemo().Degraded() &&
-        search.GetMemo().ExpressionCount(root) > explored_root_count) {
-      return "rule-subset monotonicity failed for " + gen.description +
-             ": reduced=" +
-             std::to_string(search.GetMemo().ExpressionCount(root)) +
-             " full=" + std::to_string(explored_root_count);
-    }
-  }
-
-  return "";
+  return CheckOracle(gen.builder, gen.relations.size(), gen.description, 128,
+                     false, true);
 }
 
 }  // namespace tinylamb

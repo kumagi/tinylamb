@@ -2,6 +2,7 @@
 #include "executor/pipeline_lowering.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -21,7 +22,6 @@
 #include "executor/detail/polar_adaptive_router.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/full_scan.hpp"
-#include "executor/hash_join.hpp"
 #include "executor/index_only_scan.hpp"
 #include "executor/index_scan.hpp"
 #include "executor/late_materialization_join.hpp"
@@ -80,6 +80,8 @@
 
 namespace tinylamb {
 namespace {
+
+std::atomic<size_t> g_semi_reduction_max_domain_keys{size_t{1} << 20};
 
 struct RptLoweringTracker {
   struct JoinBuildRecord {
@@ -2774,6 +2776,10 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       out->schema = agg_schema;
       return Status::kSuccess;
     }
+    if (!agg->GroupKeys().empty()) {
+      return StatusError(StatusCode::kNotImplemented,
+                         "Unsupported grouped aggregate expression shape");
+    }
   }
 
   // 11. Equi Hash Join (`ProductPlan` with non-empty join keys and non-lookup
@@ -2802,7 +2808,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       spec.semi_reduction = prod->PrefersSemiReduction();
       if (spec.semi_reduction) {
         spec.semi_reduction_max_domain_keys =
-            HashJoin::SemiReductionMaxDomainKeysForTest();
+            PipelineLowering::SemiReductionMaxDomainKeysForTest();
       }
       const bool any_null_safe =
           std::ranges::any_of(spec.key_null_safe, [](bool s) { return s; });
@@ -2981,10 +2987,20 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     }
 
     // 11b. Non-equi / Cross Join / Block Nested Loop (`ProductPlan` with empty
-    // join keys and no lookup seek).
-    if (prod->Right() != nullptr && !prod->Lookup().has_value() &&
-        prod->Kind() != JoinKind::kMark && prod->LeftKeys().empty() &&
-        prod->RightKeys().empty()) {
+    // join keys and no lookup seek), plus keyed `kSingle`/`kMark` via residual.
+    const bool empty_key_cross =
+        prod->Right() != nullptr && !prod->Lookup().has_value() &&
+        prod->LeftKeys().empty() && prod->RightKeys().empty();
+    const bool keyed_single_or_mark =
+        prod->Right() != nullptr && !prod->Lookup().has_value() &&
+        (prod->Kind() == JoinKind::kSingle ||
+         prod->Kind() == JoinKind::kMark) &&
+        !prod->LeftKeys().empty() && !prod->RightKeys().empty();
+    if (empty_key_cross || keyed_single_or_mark) {
+      if (prod->Kind() == JoinKind::kNullAwareAnti && empty_key_cross) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "Cross/BNL join does not support NullAwareAnti");
+      }
       LoweredStream left_stream;
       RETURN_IF_FAIL(
           LowerNode(prod->Left(), ctx, custom_hook, graph, &left_stream));
@@ -3001,7 +3017,27 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       cross_ctx->combined_schema =
           cross_ctx->left_schema + cross_ctx->right_schema;
       cross_ctx->output_schema = prod->GetSchema();
-      cross_ctx->residual = prod->ResidualNote();
+      Expression combined_residual = prod->ResidualNote();
+      if (keyed_single_or_mark) {
+        if (prod->LeftKeys().size() != prod->RightKeys().size()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "Mismatched ProductPlan join key count");
+        }
+        for (size_t i = 0; i < prod->LeftKeys().size(); ++i) {
+          const bool null_safe =
+              i < prod->KeyNullSafe().size() && prod->KeyNullSafe()[i];
+          const Expression eq = BinaryExpressionExp(
+              ColumnValueExp(prod->LeftKeys()[i]),
+              null_safe ? BinaryOperation::kIsNotDistinctFrom
+                        : BinaryOperation::kEquals,
+              ColumnValueExp(prod->RightKeys()[i]));
+          combined_residual =
+              combined_residual ? BinaryExpressionExp(eq, BinaryOperation::kAnd,
+                                                      combined_residual)
+                                : eq;
+        }
+      }
+      cross_ctx->residual = std::move(combined_residual);
       cross_ctx->residual_conjuncts = SplitConjuncts(cross_ctx->residual);
       cross_ctx->prefer_bnl = prod->PrefersBatchNestedLoop() ||
                               cross_ctx->residual != nullptr ||
@@ -3043,8 +3079,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       return Status::kSuccess;
     }
 
-    // 11c. Index Nested Loop / Lookup (`ProductPlan` with `Lookup()`).
-    if (prod->RightTable() != nullptr && prod->RightIndex() != nullptr) {
+    // 11c. Index Nested Loop / Lookup (`ProductPlan` with `Lookup()`),
+    // or full-scan hash/cross fallback over `RightTable()`.
+    if (prod->RightTable() != nullptr) {
       std::vector<slot_t> lkeys;
       std::vector<slot_t> rkeys;
       const bool ok_keys = ResolveKeyOffsets(prod->Left()->GetSchema(),
@@ -3053,7 +3090,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                                              prod->RightKeys(), &rkeys);
       const bool any_null_safe =
           std::ranges::any_of(prod->KeyNullSafe(), [](bool s) { return s; });
-      if (ok_keys &&
+      if (prod->RightIndex() != nullptr && ok_keys &&
           !ctx.txn_.IndexKeysMayBeStale(prod->RightIndex()->Root()) &&
           !any_null_safe && prod->Lookup().has_value()) {
         // Resolve lookup probe offsets BEFORE lowering prod->Left() so a failed
@@ -3170,7 +3207,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           return Status::kSuccess;
         }
       }
-      if (ok_keys) {
+      if (ok_keys && !lkeys.empty()) {
         // Fallback for stale/null-safe/degenerate Lookup: OOC Hash Join over
         // FullScan(RightTable).
         OocHashJoinSpec spec;
@@ -3212,7 +3249,11 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         out->scan_origin.reset();
         return Status::kSuccess;
       }
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Unresolved ProductPlan right-table join keys");
     }
+    return StatusError(StatusCode::kInvalidArgument,
+                       "Unsupported ProductPlan join shape");
   }
 
   // 12. Window functions (`WindowPlan`).
@@ -3502,6 +3543,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       out->scan_origin.reset();
       return Status::kSuccess;
     }
+    return StatusError(StatusCode::kInvalidArgument,
+                       "Unresolved MergeJoin keys");
   }
 
   // 17. BandJoin (`BandJoinPlan`).
@@ -3534,6 +3577,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       out->scan_origin.reset();
       return Status::kSuccess;
     }
+    return StatusError(StatusCode::kInvalidArgument, "Invalid BandJoin keys");
   }
 
   // 18. RecursiveCTE (`RecursiveCtePlan`).
@@ -3772,6 +3816,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       out->scan_origin.reset();
       return Status::kSuccess;
     }
+    return StatusError(StatusCode::kInvalidArgument,
+                       "LateMaterializationJoinPlan missing right table");
   }
 
   if (base->NodeKind() == PlanKind::kZigZagJoin) {
@@ -3841,6 +3887,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       out->scan_origin.reset();
       return Status::kSuccess;
     }
+    return StatusError(StatusCode::kInvalidArgument,
+                       "Unresolved ZigZagJoin keys");
   }
 
   // 21. Sample (`SamplePlan`).
@@ -4285,6 +4333,14 @@ StatusOr<Executor> PipelineLowering::LowerToExecutor(
     const PipelineLoweringOptions& options) {
   ASSIGN_OR_RETURN(PipelineGraph, graph, Lower(plan, ctx, options));
   return Executor(std::make_shared<PipelineExecutor>(&ctx, std::move(graph)));
+}
+
+void PipelineLowering::SetSemiReductionMaxDomainKeysForTest(size_t keys) {
+  g_semi_reduction_max_domain_keys.store(keys, std::memory_order_relaxed);
+}
+
+size_t PipelineLowering::SemiReductionMaxDomainKeysForTest() {
+  return g_semi_reduction_max_domain_keys.load(std::memory_order_relaxed);
 }
 
 }  // namespace tinylamb

@@ -1,6 +1,4 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "query/select_rewrites.hpp"
-
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -29,6 +27,7 @@
 #include "query/googlesql_frontend.hpp"
 #include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
+#include "query/sql_normalizer.hpp"
 #include "query/statement.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"

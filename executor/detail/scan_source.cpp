@@ -1,26 +1,17 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
-#include "common/container_util.hpp"
-#include "common/exception_status.hpp"
 #include "common/fulltext_analyzer.hpp"
 #include "common/hash.hpp"
 #include "common/parallel_work.hpp"
@@ -37,47 +28,115 @@
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
-#include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
-#include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/proto_text.hpp"
-#include "expression/rewrite.hpp"
 #include "index/index_scan_iterator.hpp"
 #include "page/page_manager.hpp"
-#include "table/full_scan_iterator.hpp"
-#include "table/iterator.hpp"
 #include "table/lstable_bridge.hpp"
 #include "table/search_index.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column_name.hpp"
 #include "type/schema.hpp"
-#include "type/type.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
 
 namespace tinylamb::relational_detail {
 
-Relation UnnestValueToRelation(const SelectSource& source,
-                               const Value& array_val) {
-  auto trim_part = [](std::string_view text) {
-    size_t begin = text.find_first_not_of(" \t");
-    if (begin == std::string_view::npos) {
+namespace {
+
+std::vector<std::pair<std::string, std::string>> ParseDeclaredStructFields(
+    std::string_view elem_sql_type) {
+  std::vector<std::pair<std::string, std::string>> out;
+  const size_t open = elem_sql_type.find('<');
+  if (elem_sql_type.empty() || elem_sql_type.back() != '>' ||
+      open == std::string_view::npos) {
+    return out;
+  }
+  const auto trim = [](std::string_view s) {
+    const size_t b = s.find_first_not_of(" \t");
+    if (b == std::string_view::npos) {
       return std::string();
     }
-    size_t end = text.find_last_not_of(" \t");
-    return std::string(text.substr(begin, end - begin + 1));
+    return std::string(s.substr(b, s.find_last_not_of(" \t") - b + 1));
   };
+  int bracket = 0;
+  std::string current;
+  current.reserve(elem_sql_type.size() - open - 1);
+  const auto flush_part = [&]() {
+    const std::string t = trim(current);
+    current.clear();
+    if (t.empty()) {
+      return;
+    }
+    const size_t sp = t.find_first_of(" \t");
+    if (sp == std::string::npos) {
+      out.emplace_back(std::string(), t);
+    } else {
+      out.emplace_back(t.substr(0, sp),
+                       trim(std::string_view(t).substr(sp + 1)));
+    }
+  };
+  for (size_t i = open + 1; i < elem_sql_type.size(); ++i) {
+    const char c = elem_sql_type[i];
+    if (c == '<' || c == '(') {
+      ++bracket;
+    } else if (c == '>' || c == ')') {
+      if (--bracket < 0) {
+        break;
+      }
+    } else if (c == ',' && bracket == 0) {
+      flush_part();
+      continue;
+    }
+    current.push_back(c);
+  }
+  flush_part();
+  return out;
+}
+
+Value CoerceUnnestJsonMember(const std::string& member_text,
+                             std::string_view declared_type) {
+  Value parsed;
+  if (!JsonTextToValue(member_text, &parsed)) {
+    char* end = nullptr;
+    const double number = std::strtod(member_text.c_str(), &end);
+    parsed = (end != member_text.c_str() && *end == '\0')
+                 ? Value(number)
+                 : Value(std::string(member_text));
+  }
+  if (!declared_type.empty() && parsed.type == ValueType::kVarChar) {
+    std::string text(parsed.value.varchar_value);
+    int y = 0, m = 0, d = 0;
+    const bool has_ymd = [&] {
+      // NOLINTNEXTLINE(cert-err34-c)
+      return sscanf(text.c_str(), "%d-%d-%d", &y, &m, &d) == 3;
+    }();
+    if ((declared_type == "DATE" || declared_type == "date") && has_ymd) {
+      if (StatusOr<Value> date_val = Value::TryDate(text);
+          date_val.HasValue()) {
+        return date_val.MoveValue();
+      }
+    } else if ((declared_type == "TIMESTAMP" || declared_type == "timestamp" ||
+                declared_type == "DATETIME") &&
+               has_ymd) {
+      return Value(std::move(text));
+    }
+  }
+  return parsed;
+}
+
+}  // namespace
+
+Relation UnnestValueToRelation(const SelectSource& source,
+                               const Value& array_val) {
   Relation result;
-  std::string col_name = source.alias.empty() ? "unnest" : source.alias;
+  const std::string col_name = source.alias.empty() ? "unnest" : source.alias;
   ValueType elem_type = ValueType::kNull;
   std::vector<Value> elements;
   if (array_val.IsArray()) {
     elements = array_val.ArrayElements();
-    // Infer from the first NON-NULL element: a leading NULL would pin the
-    // column to kNull while later rows carry real types — the per-row type
-    // flip vectorized consumers reject.
     for (const Value& element : elements) {
       if (!element.IsNull()) {
         elem_type = element.type;
@@ -99,61 +158,52 @@ Relation UnnestValueToRelation(const SelectSource& source,
         continue;
       }
       std::vector<ProtoTextEntry> parsed;
-      const std::string text(element.value.varchar_value);
-      if (!ParseProtoTextEntries(text, &parsed)) {
+      if (!ParseProtoTextEntries(std::string(element.value.varchar_value),
+                                 &parsed)) {
         continue;
       }
       for (const ProtoTextEntry& entry : parsed) {
-        if (std::ranges::none_of(field_names, [&](const std::string& name) {
-              return name == entry.name;
-            })) {
+        if (std::ranges::find(field_names, entry.name) == field_names.end()) {
           field_names.push_back(entry.name);
         }
       }
     }
     std::vector<std::vector<Value>> field_values(
         elements.size(), std::vector<Value>(field_names.size()));
-    for (size_t field_idx = 0; field_idx < field_names.size(); ++field_idx) {
-      std::string qualified_name = col_name + "." + field_names[field_idx];
+    for (size_t f = 0; f < field_names.size(); ++f) {
       ValueType type = ValueType::kNull;
-      for (size_t row_idx = 0; row_idx < elements.size(); ++row_idx) {
-        if (elements[row_idx].IsNull() ||
-            elements[row_idx].type != ValueType::kVarChar) {
+      for (size_t r = 0; r < elements.size(); ++r) {
+        if (elements[r].IsNull() || elements[r].type != ValueType::kVarChar) {
           continue;
         }
         Value field;
-        if (ProtoTextExtractField(elements[row_idx].value.varchar_value,
-                                  field_names[field_idx], &field)) {
-          field_values[row_idx][field_idx] = field;
+        if (ProtoTextExtractField(elements[r].value.varchar_value,
+                                  field_names[f], &field)) {
+          field_values[r][f] = field;
           if (!field.IsNull()) {
             type = field.type;
           }
         }
       }
-      cols.emplace_back(std::move(qualified_name), type);
+      cols.emplace_back(col_name + "." + field_names[f], type);
     }
     if (!source.offset_alias.empty()) {
       cols.emplace_back(source.offset_alias, ValueType::kInt64);
     }
     result.schema = Schema("", std::move(cols));
-    for (size_t row_idx = 0; row_idx < elements.size(); ++row_idx) {
+    for (size_t r = 0; r < elements.size(); ++r) {
       std::vector<Value> row_vals;
-      row_vals.push_back(std::move(elements[row_idx]));
-      for (auto& fv : field_values[row_idx]) {
+      row_vals.push_back(std::move(elements[r]));
+      for (auto& fv : field_values[r]) {
         row_vals.push_back(std::move(fv));
       }
       if (!source.offset_alias.empty()) {
-        row_vals.emplace_back(static_cast<int64_t>(row_idx));
+        row_vals.emplace_back(static_cast<int64_t>(r));
       }
       result.AddRow(Row(std::move(row_vals)));
     }
     return result;
   }
-  // GoogleSQL UNNEST over an ARRAY<STRUCT> flattens one structural level:
-  // the struct's fields become top-level columns (`FROM UNNEST([STRUCT(1 AS
-  // y, 2 AS x)])` exposes y and x).  Field names come from the first
-  // non-NULL element's encoded JSON keys; NULL elements and later rows with
-  // fewer members NULL-fill to the initialized width.
   const bool declared_struct = elem_sql_type.starts_with("STRUCT");
   bool object_shaped = false;
   if (!declared_struct && (elem_sql_type.empty() || elem_sql_type == "INT64")) {
@@ -164,251 +214,125 @@ Relation UnnestValueToRelation(const SelectSource& source,
       if (element.type == ValueType::kStruct) {
         object_shaped = true;
       } else if (element.type == ValueType::kVarChar) {
-        const std::string_view text(element.value.varchar_value);
-        object_shaped =
-            text.size() >= 2 && text.front() == '{' && text.back() == '}';
+        const std::string_view t(element.value.varchar_value);
+        object_shaped = t.size() >= 2 && t.front() == '{' && t.back() == '}';
       }
       break;
     }
   }
   if (declared_struct || object_shaped) {
-    // An explicitly aliased UNNEST (`t.struct_arrcol elem`) keeps the whole
-    // element reachable under its alias (a NULL element stays NULL); the
-    // flattened member columns sit beside it.  An unaliased UNNEST exposes
-    // only the member columns.
     const bool keep_element_column =
         !source.alias.empty() && source.alias != "unnest";
+    const auto declared_fields =
+        declared_struct ? ParseDeclaredStructFields(elem_sql_type)
+                        : std::vector<std::pair<std::string, std::string>>{};
+    const bool declared_named =
+        declared_struct && !declared_fields.empty() &&
+        std::ranges::none_of(declared_fields,
+                             [](const auto& f) { return f.first.empty(); });
     std::vector<std::pair<std::string, ValueType>> fields;
-    // Declared element types (`ARRAY<STRUCT<start_day DATE, ...>>`) name
-    // fields even when the encoded members use anonymous fN keys, and let
-    // textual members coerce back to their declared runtime type.
-    std::vector<std::pair<std::string, std::string>> declared_fields;
-    if (declared_struct && elem_sql_type.back() == '>' &&
-        elem_sql_type.find('<') != std::string::npos) {
-      const size_t open = elem_sql_type.find('<');
-      std::vector<std::string> parts;
-      int bracket = 0;
-      std::string current;
-      current.reserve(elem_sql_type.size() - open - 1);
-      for (size_t i = open + 1; i < elem_sql_type.size(); ++i) {
-        const char c = elem_sql_type[i];
-        if (c == '<' || c == '(') {
-          ++bracket;
-        }
-        if (c == '>' || c == ')') {
-          --bracket;
-          if (bracket < 0) {
-            break;
-          }
-        }
-        if (c == ',' && bracket == 0) {
-          parts.push_back(current);
-          current.clear();
-          continue;
-        }
-        current.push_back(c);
-      }
-      if (!current.empty()) {
-        parts.push_back(current);
-      }
-      for (std::string& part : parts) {
-        const std::string trimmed = trim_part(part);
-        if (trimmed.empty()) {
-          continue;
-        }
-        const size_t space = trimmed.find_first_of(" \t");
-        if (space == std::string::npos) {
-          declared_fields.emplace_back(std::string(), trimmed);
-        } else {
-          declared_fields.emplace_back(trimmed.substr(0, space),
-                                       trim_part(trimmed.substr(space + 1)));
-        }
-      }
-    }
     struct ParsedElement {
       std::vector<std::pair<size_t, Value>> cells;
       bool null_row{false};
     };
-    // Name-aligned flattening: when the declared struct names every field
-    // AND the encoded members carry those names, each member is placed at
-    // its declared position (a JSON document may serialize members in any
-    // order). Anonymous fN encodings and positional members keep the
-    // serialized-order behavior.
-    const bool declared_named =
-        declared_struct && !declared_fields.empty() &&
-        std::ranges::none_of(declared_fields,
-                             [](const std::pair<std::string, std::string>& f) {
-                               return f.first.empty();
-                             });
-    // Flattening mode, decided from the first parsed element: 1 = place
-    // members by declared name, 0 = keep serialized order.
     int align_mode = -1;
     std::vector<ParsedElement> parsed_rows(elements.size());
-    for (size_t row_idx = 0; row_idx < elements.size(); ++row_idx) {
-      const Value& element = elements[row_idx];
+    const auto resolve_alignment = [&](const auto& member_pairs) {
+      const bool row_named =
+          declared_named &&
+          std::ranges::all_of(member_pairs, [&](const auto& member) {
+            return std::ranges::any_of(declared_fields, [&](const auto& field) {
+              return field.first == member.first;
+            });
+          });
+      if (align_mode < 0) {
+        align_mode = row_named ? 1 : 0;
+      }
+      return (align_mode == 1) && row_named;
+    };
+    const auto find_declared = [&](const std::string& key) {
+      return static_cast<size_t>(
+          std::ranges::find(declared_fields, key,
+                            [](const auto& f) { return f.first; }) -
+          declared_fields.begin());
+    };
+    const auto init_fields_from = [&](const auto& member_pairs) {
+      if (align_mode == 1 || !fields.empty()) {
+        return;
+      }
+      for (const auto& [key, unused_val] : member_pairs) {
+        (void)unused_val;
+        fields.emplace_back(key, ValueType::kNull);
+      }
+      if (declared_fields.size() == fields.size()) {
+        for (size_t i = 0; i < declared_fields.size(); ++i) {
+          if (!declared_fields[i].first.empty()) {
+            fields[i].first = declared_fields[i].first;
+          }
+        }
+      }
+    };
+    for (size_t r = 0; r < elements.size(); ++r) {
+      const Value& element = elements[r];
       if (element.IsNull()) {
-        parsed_rows[row_idx].null_row = true;
+        parsed_rows[r].null_row = true;
         continue;
       }
       if (element.type == ValueType::kStruct) {
         const auto& sfields = element.StructFields();
-        const bool row_named =
-            declared_named &&
-            std::ranges::all_of(
-                sfields, [&](const std::pair<std::string, Value>& member) {
-                  return std::ranges::any_of(
-                      declared_fields,
-                      [&](const std::pair<std::string, std::string>& field) {
-                        return field.first == member.first;
-                      });
-                });
-        if (align_mode < 0) {
-          align_mode = row_named ? 1 : 0;
-        }
-        const bool aligned = (align_mode == 1) && row_named;
+        const bool aligned = resolve_alignment(sfields);
         for (const auto& [key, val] : sfields) {
-          size_t cell_index = parsed_rows[row_idx].cells.size();
-          if (aligned) {
-            const auto fit = std::ranges::find(
-                declared_fields, key,
-                [](const std::pair<std::string, std::string>& f) {
-                  return f.first;
-                });
-            cell_index = static_cast<size_t>(fit - declared_fields.begin());
-          }
-          parsed_rows[row_idx].cells.emplace_back(cell_index, val);
+          const size_t idx =
+              aligned ? find_declared(key) : parsed_rows[r].cells.size();
+          parsed_rows[r].cells.emplace_back(idx, val);
         }
-        if (align_mode != 1 && fields.empty()) {
-          for (const auto& [key, val] : sfields) {
-            (void)val;
-            fields.emplace_back(key, ValueType::kNull);
-          }
-          if (declared_fields.size() == fields.size()) {
-            for (size_t i = 0; i < declared_fields.size(); ++i) {
-              if (!declared_fields[i].first.empty()) {
-                fields[i].first = declared_fields[i].first;
-              }
-            }
-          }
-        }
+        init_fields_from(sfields);
         continue;
       }
       if (element.type != ValueType::kVarChar) {
-        parsed_rows[row_idx].null_row = true;
+        parsed_rows[r].null_row = true;
         continue;
       }
       const std::string text(element.value.varchar_value);
       if (text.size() < 2 || text.front() != '{' || text.back() != '}') {
-        parsed_rows[row_idx].null_row = true;
+        parsed_rows[r].null_row = true;
         continue;
       }
       const auto members =
           SplitJsonObjectMembers(text.substr(1, text.size() - 2));
-      const bool row_named =
-          declared_named &&
-          std::ranges::all_of(
-              members, [&](const std::pair<std::string, std::string>& member) {
-                return std::ranges::any_of(
-                    declared_fields,
-                    [&](const std::pair<std::string, std::string>& field) {
-                      return field.first == member.first;
-                    });
-              });
-      if (align_mode < 0) {
-        align_mode = row_named ? 1 : 0;
-      }
-      const bool aligned = (align_mode == 1) && row_named;
+      const bool aligned = resolve_alignment(members);
       for (const auto& [key, member_text] : members) {
-        Value parsed;
-        if (!JsonTextToValue(member_text, &parsed)) {
-          // Non-JSON scalars (e.g. `inf`, `nan` doubles) fall back to
-          // numeric then textual interpretation.
-          char* parse_end = nullptr;
-          const double number = std::strtod(member_text.c_str(), &parse_end);
-          if (parse_end != member_text.c_str() && *parse_end == '\0') {
-            parsed = Value(number);
-          } else {
-            parsed = Value(std::string(member_text));
-          }
-        }
-        size_t cell_index = parsed_rows[row_idx].cells.size();
-        std::string declared_type;
+        size_t idx = parsed_rows[r].cells.size();
+        std::string decl_type;
         if (aligned) {
-          const auto fit = std::ranges::find(
-              declared_fields, key,
-              [](const std::pair<std::string, std::string>& f) {
-                return f.first;
-              });
-          cell_index = static_cast<size_t>(fit - declared_fields.begin());
-          declared_type = fit->second;
+          idx = find_declared(key);
+          decl_type = declared_fields[idx].second;
         } else if (declared_fields.size() == members.size()) {
-          declared_type = declared_fields[cell_index].second;
+          decl_type = declared_fields[idx].second;
         }
-        // Coerce textual members back to declared runtime types: struct
-        // serialization stores DATE/TIMESTAMP cells as plain text.
-        if (!declared_type.empty() && parsed.type == ValueType::kVarChar) {
-          std::string declared_text(parsed.value.varchar_value);
-          if ((declared_type == "DATE" || declared_type == "date")) {
-            int y = 0, m = 0, d = 0;
-            if (sscanf(  // NOLINT(cert-err34-c) - conversion count is checked.
-                    declared_text.c_str(), "%d-%d-%d", &y, &m, &d) == 3) {
-              if (StatusOr<Value> date_val = Value::TryDate(declared_text);
-                  date_val.HasValue()) {
-                parsed = date_val.MoveValue();
-              }
-            }
-          } else if (declared_type == "TIMESTAMP" ||
-                     declared_type == "timestamp" ||
-                     declared_type == "DATETIME") {
-            int y = 0, mo = 0, d = 0;
-            if (sscanf(  // NOLINT(cert-err34-c) - conversion count is checked.
-                    declared_text.c_str(), "%d-%d-%d", &y, &mo, &d) == 3) {
-              parsed =
-                  Value(std::move(declared_text));  // keep canonical text form
-            }
-          }
-        }
-        parsed_rows[row_idx].cells.emplace_back(cell_index, std::move(parsed));
+        parsed_rows[r].cells.emplace_back(
+            idx, CoerceUnnestJsonMember(member_text, decl_type));
       }
-      if (align_mode == 1) {
-        // Declared names drive the field list; no per-row key discovery.
-        continue;
-      }
-      if (fields.empty()) {
-        for (const auto& [key, member_text] : members) {
-          fields.emplace_back(key, ValueType::kNull);
-        }
-        // Prefer declared field names when the arity matches: anonymous
-        // tuple literals encode members as f1..fN under a declared type.
-        if (declared_fields.size() == fields.size()) {
-          for (size_t i = 0; i < declared_fields.size(); ++i) {
-            if (!declared_fields[i].first.empty()) {
-              fields[i].first = declared_fields[i].first;
-            }
-          }
-        }
-      }
+      init_fields_from(members);
     }
     if (align_mode == 1) {
       for (const auto& declared : declared_fields) {
         fields.emplace_back(declared.first, ValueType::kNull);
       }
     }
-    // Fix up column types from the flattened cells (first non-NULL value
-    // wins, matching the previous representative-row treatment).
-    for (const ParsedElement& parsed_row : parsed_rows) {
-      for (const auto& [cell_index, cell_value] : parsed_row.cells) {
-        if (cell_index < fields.size() && !cell_value.IsNull() &&
-            fields[cell_index].second == ValueType::kNull) {
-          fields[cell_index].second = cell_value.type;
+    for (const ParsedElement& pr : parsed_rows) {
+      for (const auto& [idx, val] : pr.cells) {
+        if (idx < fields.size() && !val.IsNull() &&
+            fields[idx].second == ValueType::kNull) {
+          fields[idx].second = val.type;
         }
       }
     }
     std::vector<Column> unnest_cols;
     unnest_cols.reserve(fields.size() + (keep_element_column ? 1 : 0) +
                         (!source.offset_alias.empty() ? 1 : 0));
-    for (const auto& [field_name, field_type] : fields) {
-      unnest_cols.emplace_back(field_name, field_type);
+    for (const auto& [fname, ftype] : fields) {
+      unnest_cols.emplace_back(fname, ftype);
     }
     if (keep_element_column) {
       unnest_cols.emplace_back(col_name, elem_type == ValueType::kStruct
@@ -419,56 +343,245 @@ Relation UnnestValueToRelation(const SelectSource& source,
       unnest_cols.emplace_back(source.offset_alias, ValueType::kInt64);
     }
     result.schema = Schema("", std::move(unnest_cols));
-    for (size_t row_idx = 0; row_idx < parsed_rows.size(); ++row_idx) {
+    for (size_t r = 0; r < parsed_rows.size(); ++r) {
       std::vector<Value> row_vals(fields.size(), Value());
-      if (!parsed_rows[row_idx].null_row) {
-        for (const auto& [cell_index, cell_value] :
-             parsed_rows[row_idx].cells) {
-          if (cell_index < fields.size()) {
-            row_vals[cell_index] = cell_value;
+      if (!parsed_rows[r].null_row) {
+        for (const auto& [idx, val] : parsed_rows[r].cells) {
+          if (idx < fields.size()) {
+            row_vals[idx] = val;
           }
         }
       }
       if (keep_element_column) {
-        row_vals.push_back(elements[row_idx]);
+        row_vals.push_back(elements[r]);
       }
       if (!source.offset_alias.empty()) {
-        row_vals.emplace_back(static_cast<int64_t>(row_idx));
+        row_vals.emplace_back(static_cast<int64_t>(r));
       }
       result.AddRow(Row(std::move(row_vals)));
     }
     return result;
   }
-  // Scalar / untyped elements stay in their single encoded column instead:
-  // a NULL element surfaces as a NULL value, and field access resolves via
-  // Lookup's dotted-path traversal of the encoding.
   std::vector<Column> unnest_cols;
   unnest_cols.emplace_back(col_name, elem_type);
   if (!source.offset_alias.empty()) {
     unnest_cols.emplace_back(source.offset_alias, ValueType::kInt64);
   }
   result.schema = Schema("", std::move(unnest_cols));
-  for (size_t row_idx = 0; row_idx < elements.size(); ++row_idx) {
+  for (size_t r = 0; r < elements.size(); ++r) {
     if (!source.offset_alias.empty()) {
-      result.AddRow(Row({std::move(elements[row_idx]),
-                         Value(static_cast<int64_t>(row_idx))}));
+      result.AddRow(
+          Row({std::move(elements[r]), Value(static_cast<int64_t>(r))}));
     } else {
-      result.AddRow(Row({std::move(elements[row_idx])}));
+      result.AddRow(Row({std::move(elements[r])}));
     }
   }
   return result;
 }
 
 namespace {
-// Forward declaration: defined with the subquery-fold helpers below.
+
 bool ContainsReentrantQueryIn(const Expression& expression,
                               std::string_view table);
-}  // namespace
 
-namespace {
+bool RejectByRuntimeFilter(const ScanRuntimeFilter* rf, const Row& row,
+                           ExecutionRuntime* counter_rt, bool check_primary,
+                           bool check_extra) {
+  if (rf == nullptr || !rf->enabled()) {
+    return false;
+  }
+  if (check_primary && rf->column < row.Count()) {
+    const Value& key = row[rf->column];
+    if (rf->Reject(static_cast<int8_t>(key.type), key.IsNull(),
+                   key.value.int_value)) {
+      if (counter_rt != nullptr) {
+        ++counter_rt->key_filter_rejected;
+        if (key.IsNull()) {
+          ++counter_rt->key_filter_null_rejected;
+        }
+      }
+      return true;
+    }
+  }
+  if (check_extra) {
+    for (const ScanRuntimeFilter& ext : rf->extra) {
+      if (!ext.enabled() || ext.column >= row.Count()) {
+        continue;
+      }
+      const Value& ek = row[ext.column];
+      if (ext.Reject(static_cast<int8_t>(ek.type), ek.IsNull(),
+                     ek.value.int_value)) {
+        if (counter_rt != nullptr) {
+          ++counter_rt->key_filter_rejected;
+        }
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+Status PopulatePageOrdinalMap(TransactionContext& context, const Table& table,
+                              const size_t* bytes, size_t max_bytes,
+                              std::unordered_map<page_id_t, size_t>* out,
+                              bool* overflow) {
+  Status morsel_status = Status::kSuccess;
+  const auto morsels = table.BuildScanMorsels(context.txn_, 8, &morsel_status);
+  RETURN_IF_FAIL(morsel_status);
+  size_t ordinal = 0;
+  for (const auto& morsel : morsels) {
+    for (page_id_t page : morsel) {
+      if (overflow != nullptr && (out->size() * 64) + *bytes > max_bytes) {
+        *overflow = true;
+        return Status::kSuccess;
+      }
+      out->emplace(page, ordinal++);
+    }
+  }
+  return Status::kSuccess;
+}
+
+bool ComputeIndexRangeFraction(const Index& index, const Schema& table_schema,
+                               const TableStatistics& statistics,
+                               const Schema& filter_schema,
+                               const std::vector<slot_t>* projection,
+                               const CompiledScanFilter& filter,
+                               double* out_fraction,
+                               std::vector<Value>* out_begin,
+                               std::vector<Value>* out_end) {
+  double fraction = 1.0;
+  bool has_bound = false;
+  for (unsigned short key_col : index.sc_.key_) {
+    const Column& col_def = table_schema.GetColumn(key_col);
+    if (col_def.IsUnsigned() ||
+        (col_def.Type() != ValueType::kInt64 &&
+         col_def.Type() != ValueType::kDate) ||
+        key_col >= statistics.Columns()) {
+      break;
+    }
+    std::optional<Value> lower, upper;
+    for (const auto& predicate : filter.simple) {
+      if (predicate.column_payload ||
+          predicate.column >= filter_schema.ColumnCount()) {
+        continue;
+      }
+      const slot_t full_column = (projection != nullptr)
+                                     ? (*projection)[predicate.column]
+                                     : predicate.column;
+      if (full_column != key_col || predicate.constant.IsNull() ||
+          predicate.constant.type != col_def.Type() ||
+          predicate.constant.IsUnsigned()) {
+        continue;
+      }
+      const auto op = predicate.op;
+      if ((op == BinaryOperation::kEquals ||
+           op == BinaryOperation::kGreaterThan ||
+           op == BinaryOperation::kGreaterThanEquals) &&
+          (!lower ||
+           predicate.constant.value.int_value > lower->value.int_value)) {
+        lower = predicate.constant;
+      }
+      if ((op == BinaryOperation::kEquals || op == BinaryOperation::kLessThan ||
+           op == BinaryOperation::kLessThanEquals) &&
+          (!upper ||
+           predicate.constant.value.int_value < upper->value.int_value)) {
+        upper = predicate.constant;
+      }
+    }
+    if (!lower && !upper) {
+      break;
+    }
+    has_bound = true;
+    const double col_frac =
+        statistics.Column(key_col).EstimateRange(lower, true, upper, true) /
+        static_cast<double>(statistics.Rows());
+    if (col_frac < 0) {
+      return false;
+    }
+    fraction *= std::clamp(col_frac, 0.0, 1.0);
+    if (lower && upper && lower->value.int_value == upper->value.int_value) {
+      if (out_begin != nullptr) {
+        out_begin->push_back(*lower);
+      }
+      if (out_end != nullptr) {
+        out_end->push_back(*upper);
+      }
+      continue;
+    }
+    if (out_begin != nullptr && lower) {
+      out_begin->push_back(*lower);
+    }
+    if (out_end != nullptr && upper) {
+      out_end->push_back(*upper);
+    }
+    break;
+  }
+  *out_fraction = fraction;
+  return has_bound;
+}
 // A selective numeric range supplies an enclosure of the visible rows. Keep
 // physical table order so floating-point aggregates and stable ties retain
 // the full-scan contract. Estimates choose this path, never bound its answer.
+struct PositionedRow {
+  Row row;
+  size_t page_ordinal{0};
+  RowPosition position{};
+};
+
+StatusOr<Row> ProjectRowChecked(const Row& src,
+                                const std::vector<slot_t>& projection,
+                                const char* out_of_bounds_msg) {
+  std::vector<Value> vals;
+  vals.reserve(projection.size());
+  for (const slot_t slot : projection) {
+    if (slot >= src.Count()) {
+      return StatusError(StatusCode::kCorrupt, out_of_bounds_msg);
+    }
+    vals.push_back(src[slot]);
+  }
+  return Row(std::move(vals));
+}
+
+void SortPositionedRows(std::vector<PositionedRow>& rows) {
+  std::stable_sort(rows.begin(), rows.end(),
+                   [](const PositionedRow& a, const PositionedRow& b) {
+                     return a.page_ordinal != b.page_ordinal
+                                ? a.page_ordinal < b.page_ordinal
+                                : a.position.slot < b.position.slot;
+                   });
+}
+
+void RecordScanRow(ExecutionRuntime* rt, size_t avail, size_t decoded) {
+  if (rt != nullptr) {
+    ++rt->scan_rows;
+    rt->scan_values_available += avail;
+    rt->scan_values_decoded += decoded;
+  }
+}
+
+template <typename Pred>
+Status FilterRelationByPredicate(ExecutionRuntime* rt, Relation& rel,
+                                 Pred&& keep) {
+  RETURN_IF_FAIL(rel.FinishSpill());
+  RETURN_IF_FAIL(rel.GetStatus());
+  Relation filtered(rt);
+  filtered.schema = rel.schema;
+  CopyExecutionStats(&filtered, rel);
+  RETURN_IF_FAIL(rel.ForEachRow([&](const Row& row) {
+    if (keep(row)) {
+      filtered.AddRow(row);
+    }
+  }));
+  RETURN_IF_FAIL(filtered.FinishSpill());
+  RETURN_IF_FAIL(filtered.GetStatus());
+  rel = std::move(filtered);
+  return Status::kSuccess;
+}
+
+Schema QualifyIfNonEmpty(const Schema& schema, const std::string& qual) {
+  return qual.empty() ? schema : QualifySchema(schema, qual);
+}
+
 StatusOr<bool> TrySelectiveIndexSource(
     TransactionContext& context, const Table& table,
     const TableStatistics& statistics, const Schema& filter_schema,
@@ -591,76 +704,11 @@ StatusOr<bool> TrySelectiveIndexSource(
     if (!safe_range) {
       continue;
     }
-    std::vector<Value> cand_begin;
-    std::vector<Value> cand_end;
+    std::vector<Value> cand_begin, cand_end;
     double fraction = 1.0;
-    bool has_bound = false;
-    for (unsigned short key_col : index.sc_.key_) {
-      const Column& col_def = schema.GetColumn(key_col);
-      if (col_def.IsUnsigned() ||
-          (col_def.Type() != ValueType::kInt64 &&
-           col_def.Type() != ValueType::kDate) ||
-          key_col >= statistics.Columns()) {
-        break;
-      }
-      std::optional<Value> lower, upper;
-      for (const auto& predicate : filter.simple) {
-        if (predicate.column_payload ||
-            predicate.column >= filter_schema.ColumnCount()) {
-          continue;
-        }
-        const slot_t full_column = (projection != nullptr)
-                                       ? (*projection)[predicate.column]
-                                       : predicate.column;
-        if (full_column != key_col || predicate.constant.IsNull() ||
-            predicate.constant.type != col_def.Type() ||
-            predicate.constant.IsUnsigned()) {
-          continue;
-        }
-        const auto op = predicate.op;
-        if (op == BinaryOperation::kEquals ||
-            op == BinaryOperation::kGreaterThan ||
-            op == BinaryOperation::kGreaterThanEquals) {
-          if (!lower ||
-              predicate.constant.value.int_value > lower->value.int_value) {
-            lower = predicate.constant;
-          }
-        }
-        if (op == BinaryOperation::kEquals ||
-            op == BinaryOperation::kLessThan ||
-            op == BinaryOperation::kLessThanEquals) {
-          if (!upper ||
-              predicate.constant.value.int_value < upper->value.int_value) {
-            upper = predicate.constant;
-          }
-        }
-      }
-      if (!lower && !upper) {
-        break;
-      }
-      has_bound = true;
-      const double col_frac =
-          statistics.Column(key_col).EstimateRange(lower, true, upper, true) /
-          static_cast<double>(statistics.Rows());
-      if (col_frac < 0) {
-        has_bound = false;
-        break;
-      }
-      fraction *= std::clamp(col_frac, 0.0, 1.0);
-      if (lower && upper && lower->value.int_value == upper->value.int_value) {
-        cand_begin.push_back(*lower);
-        cand_end.push_back(*upper);
-        continue;
-      }
-      if (lower) {
-        cand_begin.push_back(*lower);
-      }
-      if (upper) {
-        cand_end.push_back(*upper);
-      }
-      break;
-    }
-    if (!has_bound) {
+    if (!ComputeIndexRangeFraction(index, schema, statistics, filter_schema,
+                                   projection, filter, &fraction, &cand_begin,
+                                   &cand_end)) {
       continue;
     }
     if (fraction >= 0 && fraction < best) {
@@ -702,12 +750,7 @@ StatusOr<bool> TrySelectiveIndexSource(
       }
     }
   }
-  struct SourceRow {
-    RowPosition position;
-    Row row;
-    size_t page_ordinal{0};
-  };
-  std::vector<SourceRow> rows;
+  std::vector<PositionedRow> rows;
   rows.reserve(kMaxRows);
   size_t bytes = 0, visited = 0;
   const size_t scans = (selected_keys != nullptr) ? selected_keys->size() : 1;
@@ -740,14 +783,11 @@ StatusOr<bool> TrySelectiveIndexSource(
       }
       Row projected_row;
       if (manual_project) {
-        projected_row.values_.reserve(projection->size());
-        for (const slot_t slot : *projection) {
-          if (slot >= raw_row.Count()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "indexed source projection out of bounds");
-          }
-          projected_row.values_.push_back(raw_row[slot]);
-        }
+        ASSIGN_OR_RETURN(
+            Row, proj,
+            ProjectRowChecked(raw_row, *projection,
+                              "indexed source projection out of bounds"));
+        projected_row = std::move(proj);
       }
       const Row& full_row = manual_project ? projected_row : raw_row;
       if (full_row.Count() != filter_schema.ColumnCount()) {
@@ -794,25 +834,9 @@ StatusOr<bool> TrySelectiveIndexSource(
           matches = false;
         }
       }
-      if (matches && (runtime_filter != nullptr) && runtime_filter->enabled()) {
-        if (runtime_filter->column < row.Count()) {
-          const Value& key = row[runtime_filter->column];
-          matches = !runtime_filter->Reject(static_cast<int8_t>(key.type),
-                                            key.IsNull(), key.value.int_value);
-        }
-        if (matches) {
-          for (const ScanRuntimeFilter& ext : runtime_filter->extra) {
-            if (!ext.enabled() || ext.column >= row.Count()) {
-              continue;
-            }
-            const Value& ek = row[ext.column];
-            if (ext.Reject(static_cast<int8_t>(ek.type), ek.IsNull(),
-                           ek.value.int_value)) {
-              matches = false;
-              break;
-            }
-          }
-        }
+      if (matches &&
+          RejectByRuntimeFilter(runtime_filter, row, nullptr, true, true)) {
+        matches = false;
       }
       if (matches) {
         bytes += (row.values_.capacity() * sizeof(Value)) +
@@ -825,10 +849,11 @@ StatusOr<bool> TrySelectiveIndexSource(
         if (bytes > kBytes / 2) {
           return false;
         }
-        rows.push_back(
-            {iterator.Position(),
-             manual_project ? std::move(projected_row) : std::move(*iterator),
-             0});
+        rows.push_back(PositionedRow{.row = manual_project
+                                                ? std::move(projected_row)
+                                                : std::move(*iterator),
+                                     .page_ordinal = 0,
+                                     .position = iterator.Position()});
       }
       ++iterator;
     }
@@ -836,28 +861,17 @@ StatusOr<bool> TrySelectiveIndexSource(
   }
   if (rows.size() > 1) {
     const page_id_t first_page = rows.front().position.page_id;
-    const bool all_same_page = std::ranges::all_of(
-        rows,
-        [&](const SourceRow& r) { return r.position.page_id == first_page; });
-    if (all_same_page) {
-      std::stable_sort(rows.begin(), rows.end(),
-                       [](const auto& a, const auto& b) {
-                         return a.position.slot < b.position.slot;
-                       });
-    } else {
+    const bool all_same_page =
+        std::ranges::all_of(rows, [&](const PositionedRow& r) {
+          return r.position.page_id == first_page;
+        });
+    if (!all_same_page) {
       std::unordered_map<page_id_t, size_t> page_order;
-      Status morsel_status = Status::kSuccess;
-      const auto morsels =
-          table.BuildScanMorsels(context.txn_, 8, &morsel_status);
-      RETURN_IF_FAIL(morsel_status);
-      size_t ordinal = 0;
-      for (const auto& morsel : morsels) {
-        for (page_id_t page : morsel) {
-          if ((page_order.size() * 64) + bytes > kBytes) {
-            return false;
-          }
-          page_order.emplace(page, ordinal++);
-        }
+      bool overflow = false;
+      RETURN_IF_FAIL(PopulatePageOrdinalMap(context, table, &bytes, kBytes,
+                                            &page_order, &overflow));
+      if (overflow) {
+        return false;
       }
       for (auto& row : rows) {
         const auto found = page_order.find(row.position.page_id);
@@ -866,13 +880,8 @@ StatusOr<bool> TrySelectiveIndexSource(
         }
         row.page_ordinal = found->second;
       }
-      std::stable_sort(rows.begin(), rows.end(),
-                       [](const auto& a, const auto& b) {
-                         return a.page_ordinal != b.page_ordinal
-                                    ? a.page_ordinal < b.page_ordinal
-                                    : a.position.slot < b.position.slot;
-                       });
     }
+    SortPositionedRows(rows);
   }
   // The auxiliary reservation remains held until its buffers are destroyed;
   // Relation independently charges (and can spill) the transferred rows.
@@ -1010,12 +1019,7 @@ StatusOr<bool> TrySearchIndexSource(
     }
     return false;
   }
-  struct SourceRow {
-    Row row;
-    size_t page_ordinal{0};
-    slot_t slot{0};
-  };
-  std::vector<SourceRow> rows_out;
+  std::vector<PositionedRow> rows_out;
   // Heap order and chain membership. A posting can outlive its page's
   // membership in the table, so candidates off the chain are skipped before
   // the read rather than decoded as foreign rows. The table's cached page
@@ -1027,16 +1031,9 @@ StatusOr<bool> TrySearchIndexSource(
   std::unordered_map<page_id_t, size_t> snapshot_order;
   const std::unordered_map<page_id_t, size_t>* page_order = &snapshot_order;
   const auto build_snapshot_order = [&]() -> Status {
-    Status morsel_status = Status::kSuccess;
-    const auto morsels =
-        table.BuildScanMorsels(context.txn_, 8, &morsel_status);
-    RETURN_IF_FAIL(morsel_status);
-    size_t ordinal = 0;
-    for (const auto& morsel : morsels) {
-      for (page_id_t page : morsel) {
-        snapshot_order.emplace(page, ordinal++);
-      }
-    }
+    size_t dummy_bytes = 0;
+    RETURN_IF_FAIL(PopulatePageOrdinalMap(context, table, &dummy_bytes, 0,
+                                          &snapshot_order, nullptr));
     page_order = &snapshot_order;
     return Status::kSuccess;
   };
@@ -1096,14 +1093,11 @@ StatusOr<bool> TrySearchIndexSource(
       }
       Row row;
       if (projection != nullptr) {
-        row.values_.reserve(projection->size());
-        for (const slot_t slot : *projection) {
-          if (slot >= full.Count()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "search index source projection out of bounds");
-          }
-          row.values_.push_back(std::move(full.values_[slot]));
-        }
+        ASSIGN_OR_RETURN(
+            Row, proj,
+            ProjectRowChecked(full, *projection,
+                              "search index source projection out of bounds"));
+        row = std::move(proj);
       } else {
         row = std::move(full);
       }
@@ -1117,16 +1111,13 @@ StatusOr<bool> TrySearchIndexSource(
         continue;
       }
       RETURN_IF_FAIL(eval_error);
-      rows_out.push_back({std::move(row), chain_page->second, pos.slot});
+      rows_out.push_back(PositionedRow{.row = std::move(row),
+                                       .page_ordinal = chain_page->second,
+                                       .position = pos});
     }
   } while (restart);
-  std::stable_sort(rows_out.begin(), rows_out.end(),
-                   [](const SourceRow& a, const SourceRow& b) {
-                     return a.page_ordinal != b.page_ordinal
-                                ? a.page_ordinal < b.page_ordinal
-                                : a.slot < b.slot;
-                   });
-  for (SourceRow& row : rows_out) {
+  SortPositionedRows(rows_out);
+  for (PositionedRow& row : rows_out) {
     result->AddRow(std::move(row.row));
   }
   RETURN_IF_FAIL(result->GetStatus());
@@ -1171,65 +1162,10 @@ bool HasSelectiveIndexRange(TransactionContext& context, const Table& table,
       continue;
     }
     double fraction = 1.0;
-    bool has_bound = false;
-    for (unsigned short key_col : index.sc_.key_) {
-      const Column& col_def = schema.GetColumn(key_col);
-      if (col_def.IsUnsigned() ||
-          (col_def.Type() != ValueType::kInt64 &&
-           col_def.Type() != ValueType::kDate) ||
-          key_col >= statistics.Columns()) {
-        break;
-      }
-      std::optional<Value> lower, upper;
-      for (const auto& predicate : filter.simple) {
-        if (predicate.column_payload ||
-            predicate.column >= filter_schema.ColumnCount()) {
-          continue;
-        }
-        const slot_t full_column = (projection != nullptr)
-                                       ? (*projection)[predicate.column]
-                                       : predicate.column;
-        if (full_column != key_col || predicate.constant.IsNull() ||
-            predicate.constant.type != col_def.Type() ||
-            predicate.constant.IsUnsigned()) {
-          continue;
-        }
-        const auto op = predicate.op;
-        if (op == BinaryOperation::kEquals ||
-            op == BinaryOperation::kGreaterThan ||
-            op == BinaryOperation::kGreaterThanEquals) {
-          if (!lower ||
-              predicate.constant.value.int_value > lower->value.int_value) {
-            lower = predicate.constant;
-          }
-        }
-        if (op == BinaryOperation::kEquals ||
-            op == BinaryOperation::kLessThan ||
-            op == BinaryOperation::kLessThanEquals) {
-          if (!upper ||
-              predicate.constant.value.int_value < upper->value.int_value) {
-            upper = predicate.constant;
-          }
-        }
-      }
-      if (!lower && !upper) {
-        break;
-      }
-      has_bound = true;
-      const double col_frac =
-          statistics.Column(key_col).EstimateRange(lower, true, upper, true) /
-          static_cast<double>(statistics.Rows());
-      if (col_frac < 0) {
-        has_bound = false;
-        break;
-      }
-      fraction *= std::clamp(col_frac, 0.0, 1.0);
-      if (!lower || !upper ||
-          lower->value.int_value != upper->value.int_value) {
-        break;
-      }
-    }
-    if (has_bound && fraction >= 0 && fraction < kThreshold) {
+    if (ComputeIndexRangeFraction(index, schema, statistics, filter_schema,
+                                  projection, filter, &fraction, nullptr,
+                                  nullptr) &&
+        fraction >= 0 && fraction < kThreshold) {
       return true;
     }
   }
@@ -1486,23 +1422,19 @@ bool TryFilterArenaCache(
       key_null_rejected.fetch_add(local_key_null_rej,
                                   std::memory_order_relaxed);
     });
-    if (timed_out.load(std::memory_order_relaxed)) {
-      if (error != nullptr && error->ok()) {
-        *error = Transaction::CheckThreadStatementTimeout();
-      }
-      return true;
-    }
-    if (error_ex != Status::kSuccess) {
-      if (error != nullptr && error->ok()) {
-        *error = error_ex;
-      }
-      return true;
-    }
     const auto record_error = [&](Status status) {
       if (error != nullptr && error->ok() && status != Status::kSuccess) {
         *error = std::move(status);
       }
     };
+    if (timed_out.load(std::memory_order_relaxed)) {
+      record_error(Transaction::CheckThreadStatementTimeout());
+      return true;
+    }
+    if (error_ex != Status::kSuccess) {
+      record_error(error_ex);
+      return true;
+    }
     // Main-thread merge in worker order; deferred rows take the contextual
     // MatchScanFilter path so error semantics are bit-identical to serial,
     // and are reinserted at their source position via preceding_rows.
@@ -1582,6 +1514,224 @@ bool TryFilterArenaCache(
   return true;
 }
 
+namespace {
+
+const BaseRelationArena* FindUnboxedArena(ExecutionRuntime* runtime,
+                                          const Relation& cached_relation,
+                                          const std::string& cache_key) {
+  if (runtime == nullptr || !cached_relation.rows.empty() ||
+      cached_relation.HasSpill() || cached_relation.HasSharedRowsOnly()) {
+    return nullptr;
+  }
+  const auto it = runtime->base_relation_arenas.find(cache_key);
+  if (it != runtime->base_relation_arenas.end() && it->second != nullptr &&
+      it->second->rows > 0 && it->second->published_rowsless &&
+      !it->second->rows_boxed) {
+    return it->second.get();
+  }
+  return nullptr;
+}
+
+Status EnsureCachedRelationRows(const BaseRelationArena* unboxed_arena,
+                                const std::string& cache_key,
+                                Relation* cached_relation,
+                                ExecutionRuntime* runtime) {
+  if (unboxed_arena != nullptr && unboxed_arena->rows >= 32768) {
+    return MaterializeCacheRowsParallel(cache_key, cached_relation, runtime);
+  }
+  MaterializeCacheRowsIfNeeded(cache_key, cached_relation, runtime);
+  return Status::kSuccess;
+}
+
+Status LoadFromCachedBase(TransactionContext& context,
+                          const SelectSource& source, const Scope* outer,
+                          const CteMap& ctes,
+                          const std::vector<Expression>* scan_predicates,
+                          const ScanRuntimeFilter* int_runtime_filter,
+                          const std::string& cache_key,
+                          const std::string& load_qualifier,
+                          Relation* cached_entry, Relation* result) {
+  ExecutionRuntime* runtime = context.execution_runtime();
+  Relation& cached_relation = *cached_entry;
+  result->schema = cached_relation.schema;
+  RETURN_IF_FAIL(cached_relation.FinishSpill());
+  RETURN_IF_FAIL(cached_relation.GetStatus());
+  const BaseRelationArena* unboxed_arena =
+      FindUnboxedArena(runtime, cached_relation, cache_key);
+  const bool rf_active =
+      int_runtime_filter != nullptr && int_runtime_filter->enabled();
+  if (scan_predicates == nullptr || scan_predicates->empty()) {
+    Status key_error{Status::kSuccess};
+    if (cached_relation.HasColumnarOnly() && !rf_active) {
+      result->SetColumnarTable(cached_relation.columnar,
+                               cached_relation.uniform_cell_types);
+    } else if (cached_relation.HasSharedRowsOnly() && !rf_active) {
+      result->SetSharedRows(cached_relation.shared_rows,
+                            cached_relation.uniform_cell_types);
+    } else if (unboxed_arena != nullptr && rf_active &&
+               TryFilterArenaCache(context, *unboxed_arena,
+                                   cached_relation.schema, nullptr, nullptr,
+                                   outer, ctes, int_runtime_filter, result,
+                                   &key_error)) {
+      RETURN_IF_FAIL(key_error);
+    } else {
+      RETURN_IF_FAIL(EnsureCachedRelationRows(unboxed_arena, cache_key,
+                                              &cached_relation, runtime));
+      RETURN_IF_FAIL(cached_relation.ForEachRow([&](const Row& row) {
+        if (!RejectByRuntimeFilter(int_runtime_filter, row, runtime, true,
+                                   true)) {
+          result->AddRow(row);
+        }
+      }));
+    }
+    ++runtime->base_scan_cache_hits;
+    return Status::kSuccess;
+  }
+  const auto filter_begin = std::chrono::steady_clock::now();
+  const std::vector<Expression> folded_scan_preds =
+      FoldRowIndependentSubqueries(context, *scan_predicates, outer, ctes);
+  if (unboxed_arena != nullptr && unboxed_arena->rows_boxed) {
+    unboxed_arena = nullptr;
+  }
+  const std::vector<Expression>& effective_preds =
+      folded_scan_preds.empty() ? *scan_predicates : folded_scan_preds;
+  const Schema filter_view =
+      QualifyIfNonEmpty(cached_relation.schema, load_qualifier);
+  const FilterCompileEnv compile_env{
+      .context = &context,
+      .outer = outer,
+      .ctes = &ctes,
+      .input_rows = unboxed_arena != nullptr ? unboxed_arena->rows
+                                             : cached_relation.TotalRows()};
+  const CompiledScanFilter scan_filter =
+      CompileScanFilter(effective_preds, filter_view, &compile_env);
+  Status eval_error{Status::kSuccess};
+  const bool needs_snapshot =
+      std::ranges::any_of(*scan_predicates, [&](const Expression& predicate) {
+        return ContainsReentrantQueryIn(predicate, source.table);
+      });
+  if (!needs_snapshot && unboxed_arena != nullptr &&
+      TryFilterArenaCache(context, *unboxed_arena, cached_relation.schema,
+                          &scan_filter, &filter_view, outer, ctes,
+                          int_runtime_filter, result, &eval_error)) {
+    RETURN_IF_FAIL(eval_error);
+  } else {
+    RETURN_IF_FAIL(EnsureCachedRelationRows(unboxed_arena, cache_key,
+                                            &cached_relation, runtime));
+    auto emit_filtered = [&](const Relation& source_rel) -> Status {
+      Status iteration = source_rel.ForEachRow([&](const Row& row) {
+        if (!eval_error.ok()) {
+          return;
+        }
+        if (RejectByRuntimeFilter(int_runtime_filter, row, runtime, true,
+                                  true)) {
+          return;
+        }
+        if (MatchScanFilter(row, filter_view, scan_filter, outer, context, ctes,
+                            &eval_error)) {
+          result->AddRow(row);
+        }
+      });
+      return iteration != Status::kSuccess ? iteration : source_rel.GetStatus();
+    };
+    if (needs_snapshot) {
+      ASSIGN_OR_RETURN(Relation, snapshot,
+                       MaterializeRelation(cached_relation));
+      RETURN_IF_FAIL(snapshot.FinishSpill());
+      RETURN_IF_FAIL(snapshot.GetStatus());
+      RETURN_IF_FAIL(emit_filtered(snapshot));
+    } else {
+      RETURN_IF_FAIL(emit_filtered(cached_relation));
+    }
+    RETURN_IF_FAIL(eval_error);
+  }
+  runtime->filter_ms += ElapsedMs(filter_begin);
+  ++runtime->base_scan_cache_hits;
+  return Status::kSuccess;
+}
+
+std::string MakeKeyedCacheKey(const std::string& table_name,
+                              slot_t full_key_col, ValueType filter_type,
+                              const RuntimeFilterGroup& fg) {
+  const std::vector<int64_t>& exact_keys = *fg.ExactKeys();
+  uint64_t h_sum = 0, h_xor = 0;
+  for (int64_t k : exact_keys) {
+    const uint64_t m = SplitMix64(static_cast<uint64_t>(k));
+    h_sum += m;
+    h_xor ^= m;
+  }
+  std::string key = "__keyed__:" + table_name + ":";
+  for (int64_t v :
+       {static_cast<int64_t>(full_key_col), static_cast<int64_t>(filter_type),
+        static_cast<int64_t>(exact_keys.size()), fg.Lo(), fg.Hi()}) {
+    AppendInteger(key, v);
+    key.push_back(':');
+  }
+  AppendInteger(key, h_sum);
+  key.push_back(':');
+  AppendInteger(key, h_xor);
+  std::vector<int64_t> sorted_keys(exact_keys);
+  std::sort(sorted_keys.begin(), sorted_keys.end());
+  ::tinylamb::ReserveGeometric(key, sorted_keys.size() * sizeof(int64_t));
+  for (int64_t k : sorted_keys) {
+    std::array<char, sizeof(k)> k_bytes{};
+    std::memcpy(k_bytes.data(), &k, sizeof(k));
+    key.append(k_bytes.data(), k_bytes.size());
+  }
+  return key;
+}
+
+bool TryReadKeyedCache(ExecutionRuntime* runtime, const std::string& cache_key,
+                       const SelectSource& source, Relation* result) {
+  const auto k_it = runtime->base_relations.find(cache_key);
+  if (k_it == runtime->base_relations.end() || k_it->second == nullptr ||
+      k_it->second->HasSpill()) {
+    return false;
+  }
+  const Relation& cached_k = *k_it->second;
+  std::vector<slot_t> col_map;
+  col_map.reserve(result->schema.ColumnCount());
+  for (size_t ci = 0; ci < result->schema.ColumnCount(); ++ci) {
+    const Column& wcol = result->schema.GetColumn(ci);
+    std::optional<slot_t> found_ci;
+    for (size_t cci = 0; cci < cached_k.schema.ColumnCount(); ++cci) {
+      const Column& ccol = cached_k.schema.GetColumn(cci);
+      if (ccol.Name().name == wcol.Name().name && ccol.Type() == wcol.Type()) {
+        found_ci = static_cast<slot_t>(cci);
+        break;
+      }
+    }
+    if (!found_ci.has_value()) {
+      return false;
+    }
+    col_map.push_back(*found_ci);
+  }
+  const std::span<const Row> cached_rows = cached_k.InMemoryRows();
+  result->rows.reserve(cached_rows.size());
+  const size_t ncols = col_map.size();
+  for (const Row& src_row : cached_rows) {
+    Row dst_row;
+    dst_row.values_.resize(ncols);
+    for (size_t ci = 0; ci < ncols; ++ci) {
+      dst_row.values_[ci] = src_row[col_map[ci]];
+      if (result->schema.GetColumn(ci).IsUnsigned() &&
+          dst_row.values_[ci].type == ValueType::kInt64) {
+        dst_row.values_[ci].SetUnsigned();
+      }
+    }
+    result->AddRow(std::move(dst_row));
+  }
+  ++runtime->base_scan_cache_hits;
+  const std::string& qualifier =
+      source.alias.empty() ? source.table : source.alias;
+  if (!qualifier.empty()) {
+    result->schema = QualifySchema(result->schema, qualifier);
+  }
+  return true;
+}
+
+}  // namespace
+
 StatusOr<Relation> LoadSource(TransactionContext& context,
                               const SelectSource& source, const Scope* outer,
                               const CteMap& ctes,
@@ -1595,7 +1745,6 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
   if (pushed_projection_applied != nullptr) {
     *pushed_projection_applied = false;
   }
-  bool pushed_proj_applied = false;
   const std::vector<Expression>* saved_scan_predicates = scan_predicates;
   if (int_runtime_filter != nullptr && !int_runtime_filter->enabled()) {
     int_runtime_filter = nullptr;
@@ -1752,183 +1901,9 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
     const bool filter_during_scan =
         !reusable && scan_predicates != nullptr && !scan_predicates->empty();
     if (cached_entry) {
-      // Materialize only rows that survive this alias's local predicates so
-      // we never deep-copy a multi-million-row cache and filter afterwards.
-      Relation& cached_relation = *cached_entry;
-      result.schema = cached_relation.schema;
-      RETURN_IF_FAIL(cached_relation.FinishSpill());
-      RETURN_IF_FAIL(cached_relation.GetStatus());
-      const BaseRelationArena* unboxed_arena = nullptr;
-      if (cached_relation.rows.empty() && !cached_relation.HasSpill() &&
-          !cached_relation.HasSharedRowsOnly() &&
-          context.execution_runtime() != nullptr) {
-        const auto arena_it =
-            context.execution_runtime()->base_relation_arenas.find(cache_key);
-        if (arena_it !=
-                context.execution_runtime()->base_relation_arenas.end() &&
-            arena_it->second != nullptr && arena_it->second->rows > 0 &&
-            arena_it->second->published_rowsless &&
-            !arena_it->second->rows_boxed) {
-          unboxed_arena = arena_it->second.get();
-        }
-      }
-      if (scan_predicates == nullptr || scan_predicates->empty()) {
-        Status key_error{Status::kSuccess};
-        if (cached_relation.HasColumnarOnly() &&
-            (int_runtime_filter == nullptr || !int_runtime_filter->enabled())) {
-          result.SetColumnarTable(cached_relation.columnar,
-                                  cached_relation.uniform_cell_types);
-        } else if (cached_relation.HasSharedRowsOnly() &&
-                   (int_runtime_filter == nullptr ||
-                    !int_runtime_filter->enabled())) {
-          result.SetSharedRows(cached_relation.shared_rows,
-                               cached_relation.uniform_cell_types);
-        } else if (unboxed_arena != nullptr &&
-                   (int_runtime_filter != nullptr &&
-                    int_runtime_filter->enabled()) &&
-                   TryFilterArenaCache(context, *unboxed_arena,
-                                       cached_relation.schema, nullptr, nullptr,
-                                       outer, ctes, int_runtime_filter, &result,
-                                       &key_error)) {
-          RETURN_IF_FAIL(key_error);
-        } else {
-          if (unboxed_arena != nullptr && unboxed_arena->rows >= 32768) {
-            RETURN_IF_FAIL(MaterializeCacheRowsParallel(
-                cache_key, &cached_relation, context.execution_runtime()));
-          } else {
-            MaterializeCacheRowsIfNeeded(cache_key, &cached_relation,
-                                         context.execution_runtime());
-          }
-          Status iteration = cached_relation.ForEachRow([&](const Row& row) {
-            if (int_runtime_filter != nullptr &&
-                int_runtime_filter->enabled() &&
-                int_runtime_filter->column < row.Count()) {
-              const Value& key = row[int_runtime_filter->column];
-              if (int_runtime_filter->Reject(static_cast<int8_t>(key.type),
-                                             key.IsNull(),
-                                             key.value.int_value)) {
-                if (context.execution_runtime() != nullptr) {
-                  ++context.execution_runtime()->key_filter_rejected;
-                  if (key.IsNull()) {
-                    ++context.execution_runtime()->key_filter_null_rejected;
-                  }
-                }
-                return;
-              }
-              for (const ScanRuntimeFilter& ext : int_runtime_filter->extra) {
-                if (!ext.enabled() || ext.column >= row.Count()) {
-                  continue;
-                }
-                const Value& ek = row[ext.column];
-                if (ext.Reject(static_cast<int8_t>(ek.type), ek.IsNull(),
-                               ek.value.int_value)) {
-                  if (context.execution_runtime() != nullptr) {
-                    ++context.execution_runtime()->key_filter_rejected;
-                  }
-                  return;
-                }
-              }
-            }
-            result.AddRow(row);
-          });
-          RETURN_IF_FAIL(iteration);
-        }
-      } else {
-        const auto filter_begin = std::chrono::steady_clock::now();
-        const std::vector<Expression> folded_scan_preds =
-            FoldRowIndependentSubqueries(context, *scan_predicates, outer,
-                                         ctes);
-        if (unboxed_arena != nullptr && unboxed_arena->rows_boxed) {
-          unboxed_arena = nullptr;
-        }
-        const std::vector<Expression>& effective_scan_preds =
-            folded_scan_preds.empty() ? *scan_predicates : folded_scan_preds;
-        const Schema filter_view = filter_view_of(cached_relation.schema);
-        const FilterCompileEnv compile_env{
-            .context = &context,
-            .outer = outer,
-            .ctes = &ctes,
-            .input_rows = unboxed_arena != nullptr
-                              ? unboxed_arena->rows
-                              : cached_relation.TotalRows()};
-        const CompiledScanFilter scan_filter =
-            CompileScanFilter(effective_scan_preds, filter_view, &compile_env);
-        Status eval_error{Status::kSuccess};
-        const bool needs_snapshot = std::ranges::any_of(
-            *scan_predicates, [&](const Expression& predicate) {
-              return ContainsReentrantQueryIn(predicate, source.table);
-            });
-        if (!needs_snapshot && unboxed_arena != nullptr &&
-            TryFilterArenaCache(context, *unboxed_arena, cached_relation.schema,
-                                &scan_filter, &filter_view, outer, ctes,
-                                int_runtime_filter, &result, &eval_error)) {
-          RETURN_IF_FAIL(eval_error);
-        } else {
-          if (unboxed_arena != nullptr && unboxed_arena->rows >= 32768) {
-            RETURN_IF_FAIL(MaterializeCacheRowsParallel(
-                cache_key, &cached_relation, context.execution_runtime()));
-          } else {
-            MaterializeCacheRowsIfNeeded(cache_key, &cached_relation,
-                                         context.execution_runtime());
-          }
-          auto emit_filtered = [&](const Relation& source_rel) -> Status {
-            Status iteration = source_rel.ForEachRow([&](const Row& row) {
-              if (!eval_error.ok()) {
-                return;
-              }
-              if (int_runtime_filter != nullptr &&
-                  int_runtime_filter->enabled() &&
-                  int_runtime_filter->column < row.Count()) {
-                const Value& key = row[int_runtime_filter->column];
-                if (int_runtime_filter->Reject(static_cast<int8_t>(key.type),
-                                               key.IsNull(),
-                                               key.value.int_value)) {
-                  if (context.execution_runtime() != nullptr) {
-                    ++context.execution_runtime()->key_filter_rejected;
-                    if (key.IsNull()) {
-                      ++context.execution_runtime()->key_filter_null_rejected;
-                    }
-                  }
-                  return;
-                }
-                for (const ScanRuntimeFilter& ext : int_runtime_filter->extra) {
-                  if (!ext.enabled() || ext.column >= row.Count()) {
-                    continue;
-                  }
-                  const Value& ek = row[ext.column];
-                  if (ext.Reject(static_cast<int8_t>(ek.type), ek.IsNull(),
-                                 ek.value.int_value)) {
-                    if (context.execution_runtime() != nullptr) {
-                      ++context.execution_runtime()->key_filter_rejected;
-                    }
-                    return;
-                  }
-                }
-              }
-              if (MatchScanFilter(row, filter_view, scan_filter, outer, context,
-                                  ctes, &eval_error)) {
-                result.AddRow(row);
-              }
-            });
-            if (iteration != Status::kSuccess) {
-              return iteration;
-            }
-            return source_rel.GetStatus();
-          };
-          if (needs_snapshot) {
-            ASSIGN_OR_RETURN(Relation, snapshot,
-                             MaterializeRelation(cached_relation));
-            RETURN_IF_FAIL(snapshot.FinishSpill());
-            RETURN_IF_FAIL(snapshot.GetStatus());
-            RETURN_IF_FAIL(emit_filtered(snapshot));
-          } else {
-            RETURN_IF_FAIL(emit_filtered(cached_relation));
-          }
-          RETURN_IF_FAIL(eval_error);
-        }
-        context.execution_runtime()->filter_ms += ElapsedMs(filter_begin);
-      }
-      ++context.execution_runtime()->base_scan_cache_hits;
+      RETURN_IF_FAIL(LoadFromCachedBase(
+          context, source, outer, ctes, scan_predicates, int_runtime_filter,
+          cache_key, load_qualifier, cached_entry.get(), &result));
     } else {
       StatusOr<std::shared_ptr<Table>> table = context.GetTable(source.table);
       if (!table.HasValue()) {
@@ -1975,32 +1950,24 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
           table_input_rows = st.Value()->Rows();
         }
       }
-      const Schema filter_view = filter_view_of(result.schema);
+      const Schema filter_view =
+          QualifyIfNonEmpty(result.schema, load_qualifier);
       CompiledScanFilter scan_filter;
       if (filter_during_scan) {
-        const std::vector<Expression> folded_scan_preds =
-            FoldRowIndependentSubqueries(context, *scan_predicates, outer,
-                                         ctes);
-        const std::vector<Expression>& effective_scan_preds =
-            folded_scan_preds.empty() ? *scan_predicates : folded_scan_preds;
         const FilterCompileEnv compile_env{.context = &context,
                                            .outer = outer,
                                            .ctes = &ctes,
                                            .input_rows = table_input_rows};
         scan_filter =
-            CompileScanFilter(effective_scan_preds, filter_view, &compile_env);
+            CompileScanFilter(*scan_predicates, filter_view, &compile_env);
       }
       const auto scan_begin = std::chrono::steady_clock::now();
-      const auto filter_begin = scan_begin;
-      // Prefer skipping full-row decode when a dynamic join filter is active.
       std::optional<slot_t> full_key_column;
       if (int_runtime_filter != nullptr && int_runtime_filter->enabled()) {
-        if (projection != nullptr) {
-          if (int_runtime_filter->column < projection->size()) {
-            full_key_column = (*projection)[int_runtime_filter->column];
-          }
-        } else {
+        if (projection == nullptr) {
           full_key_column = int_runtime_filter->column;
+        } else if (int_runtime_filter->column < projection->size()) {
+          full_key_column = (*projection)[int_runtime_filter->column];
         }
       }
       std::string keyed_cache_key;
@@ -2013,95 +1980,12 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
           int_runtime_filter->group != nullptr &&
           int_runtime_filter->group->ExactKeys() != nullptr &&
           int_runtime_filter->group->ExactKeys()->size() <= 8192) {
-        const RuntimeFilterGroup& fg = *int_runtime_filter->group;
-        const std::vector<int64_t>& exact_keys = *fg.ExactKeys();
-        uint64_t h_sum = 0;
-        uint64_t h_xor = 0;
-        for (int64_t k : exact_keys) {
-          const uint64_t m = SplitMix64(static_cast<uint64_t>(k));
-          h_sum += m;
-          h_xor ^= m;
-        }
-        keyed_cache_key = "__keyed__:" + source.table + ":";
-        AppendInteger(keyed_cache_key, *full_key_column);
-        keyed_cache_key.push_back(':');
-        AppendInteger(keyed_cache_key,
-                      static_cast<int>(int_runtime_filter->type));
-        keyed_cache_key.push_back(':');
-        AppendInteger(keyed_cache_key, exact_keys.size());
-        keyed_cache_key.push_back(':');
-        AppendInteger(keyed_cache_key, fg.Lo());
-        keyed_cache_key.push_back(':');
-        AppendInteger(keyed_cache_key, fg.Hi());
-        keyed_cache_key.push_back(':');
-        AppendInteger(keyed_cache_key, h_sum);
-        keyed_cache_key.push_back(':');
-        AppendInteger(keyed_cache_key, h_xor);
-        // The 64-bit digest can collide across different key sets; embed the
-        // key bytes so a cache hit can only mean an identical key set.  Sort
-        // first so build order does not split equivalent probes.
-        std::vector<int64_t> sorted_keys(exact_keys);
-        std::sort(sorted_keys.begin(), sorted_keys.end());
-        ::tinylamb::ReserveGeometric(keyed_cache_key,
-                                     sorted_keys.size() * sizeof(int64_t));
-        for (int64_t k : sorted_keys) {
-          // Copy the object representation explicitly instead of treating the
-          // int64 object as a char array: a cache key only needs stable bytes
-          // within this process, and memcpy keeps the aliasing/alignment
-          // contract unambiguous.
-          std::array<char, sizeof(k)> k_bytes{};
-          std::memcpy(k_bytes.data(), &k, sizeof(k));
-          keyed_cache_key.append(k_bytes.data(), k_bytes.size());
-        }
-        const auto k_it =
-            context.execution_runtime()->base_relations.find(keyed_cache_key);
-        if (k_it != context.execution_runtime()->base_relations.end() &&
-            k_it->second != nullptr && !k_it->second->HasSpill()) {
-          const Relation& cached_k = *k_it->second;
-          std::vector<slot_t> col_map;
-          col_map.reserve(result.schema.ColumnCount());
-          bool all_found = true;
-          for (size_t ci = 0; ci < result.schema.ColumnCount(); ++ci) {
-            const Column& wcol = result.schema.GetColumn(ci);
-            std::optional<slot_t> found_ci;
-            for (size_t cci = 0; cci < cached_k.schema.ColumnCount(); ++cci) {
-              const Column& ccol = cached_k.schema.GetColumn(cci);
-              if (ccol.Name().name == wcol.Name().name &&
-                  ccol.Type() == wcol.Type()) {
-                found_ci = static_cast<slot_t>(cci);
-                break;
-              }
-            }
-            if (!found_ci.has_value()) {
-              all_found = false;
-              break;
-            }
-            col_map.push_back(*found_ci);
-          }
-          if (all_found) {
-            const std::span<const Row> cached_rows = cached_k.InMemoryRows();
-            result.rows.reserve(cached_rows.size());
-            const size_t ncols = col_map.size();
-            for (const Row& src_row : cached_rows) {
-              Row dst_row;
-              dst_row.values_.resize(ncols);
-              for (size_t ci = 0; ci < ncols; ++ci) {
-                dst_row.values_[ci] = src_row[col_map[ci]];
-                if (result.schema.GetColumn(ci).IsUnsigned() &&
-                    dst_row.values_[ci].type == ValueType::kInt64) {
-                  dst_row.values_[ci].SetUnsigned();
-                }
-              }
-              result.AddRow(std::move(dst_row));
-            }
-            ++context.execution_runtime()->base_scan_cache_hits;
-            if (!source.alias.empty()) {
-              result.schema = QualifySchema(result.schema, source.alias);
-            } else if (!source.table.empty()) {
-              result.schema = QualifySchema(result.schema, source.table);
-            }
-            return result;
-          }
+        keyed_cache_key = MakeKeyedCacheKey(source.table, *full_key_column,
+                                            int_runtime_filter->type,
+                                            *int_runtime_filter->group);
+        if (TryReadKeyedCache(context.execution_runtime(), keyed_cache_key,
+                              source, &result)) {
+          return result;
         }
       }
       // The low-level iterator rejects key-filter misses before row decode;
@@ -2117,70 +2001,42 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
                                         : ValueType::kNull;
       Status eval_error{Status::kSuccess};
       bool indexed_ok = false;
+      auto statistics =
+          (!reusable && (filter_during_scan || int_runtime_filter != nullptr))
+              ? context.GetStats(source.table)
+              : StatusOr<std::shared_ptr<TableStatistics>>(Status::kNotExists);
       if (!reusable && filter_during_scan && int_runtime_filter == nullptr &&
           tuple_filter == nullptr) {
-        auto statistics = context.GetStats(source.table);
-        const std::vector<Expression> folded_scan_preds =
-            FoldRowIndependentSubqueries(context, *scan_predicates, outer,
-                                         ctes);
         ASSIGN_OR_RETURN(
             bool, used_search,
             TrySearchIndexSource(
                 context, *table.Value(),
                 statistics.HasValue() ? statistics.Value().get() : nullptr,
-                filter_view, projection,
-                folded_scan_preds.empty() ? *scan_predicates
-                                          : folded_scan_preds,
-                scan_filter, outer, ctes, &result));
+                filter_view, projection, *scan_predicates, scan_filter, outer,
+                ctes, &result));
         indexed_ok = used_search;
       }
-      if (!indexed_ok && !reusable &&
-          (filter_during_scan || int_runtime_filter != nullptr)) {
-        auto statistics = context.GetStats(source.table);
-        if (statistics.HasValue()) {
-          ASSIGN_OR_RETURN(bool, used_index,
-                           TrySelectiveIndexSource(
-                               context, *table.Value(), *statistics.Value(),
-                               filter_view, projection, scan_filter,
-                               int_runtime_filter, outer, ctes, &result));
-          indexed_ok = used_index;
-        }
+      if (!indexed_ok && statistics.HasValue()) {
+        ASSIGN_OR_RETURN(bool, used_index,
+                         TrySelectiveIndexSource(
+                             context, *table.Value(), *statistics.Value(),
+                             filter_view, projection, scan_filter,
+                             int_runtime_filter, outer, ctes, &result));
+        indexed_ok = used_index;
       }
       bool effective_filter_during_scan = filter_during_scan;
       if (int_runtime_filter != nullptr && !int_runtime_filter->extra.empty()) {
         if (indexed_ok) {
           const auto keep_row = [&](const Row& row) {
-            return std::ranges::none_of(
-                int_runtime_filter->extra, [&](const ScanRuntimeFilter& ext) {
-                  if (!ext.enabled() || ext.column >= row.Count()) {
-                    return false;
-                  }
-                  const Value& key = row[ext.column];
-                  return ext.Reject(static_cast<int8_t>(key.type), key.IsNull(),
-                                    key.value.int_value);
-                });
+            return !RejectByRuntimeFilter(int_runtime_filter, row, nullptr,
+                                          false, true);
           };
           if (result.HasSpill()) {
-            RETURN_IF_FAIL(result.FinishSpill());
-            Relation filtered(context.execution_runtime());
-            filtered.schema = result.schema;
-            RETURN_IF_FAIL(result.ForEachRow([&](const Row& row) {
-              if (keep_row(row)) filtered.AddRow(row);
-            }));
-            RETURN_IF_FAIL(filtered.FinishSpill());
-            CopyExecutionStats(&filtered, result);
-            result = std::move(filtered);
+            RETURN_IF_FAIL(FilterRelationByPredicate(
+                context.execution_runtime(), result, keep_row));
           } else {
-            size_t out = 0;
-            for (size_t i = 0; i < result.rows.size(); ++i) {
-              if (keep_row(result.rows[i])) {
-                if (out != i) {
-                  result.rows[out] = std::move(result.rows[i]);
-                }
-                ++out;
-              }
-            }
-            result.rows.resize(out);
+            std::erase_if(result.rows,
+                          [&](const Row& r) { return !keep_row(r); });
           }
         } else {
           for (const ScanRuntimeFilter& ext : int_runtime_filter->extra) {
@@ -2233,24 +2089,11 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
                 projected_row = Row(std::move(vals));
                 row_ptr = &projected_row;
               }
-              if (context.execution_runtime() != nullptr) {
-                ++context.execution_runtime()->scan_rows;
-                context.execution_runtime()->scan_values_available +=
-                    table_schema.ColumnCount();
-                context.execution_runtime()->scan_values_decoded +=
-                    result.schema.ColumnCount();
-              }
-              bool matches = true;
-              if (int_runtime_filter != nullptr &&
-                  int_runtime_filter->enabled() &&
-                  int_runtime_filter->column < row_ptr->Count()) {
-                const Value& key = (*row_ptr)[int_runtime_filter->column];
-                if (int_runtime_filter->Reject(static_cast<int8_t>(key.type),
-                                               key.IsNull(),
-                                               key.value.int_value)) {
-                  matches = false;
-                }
-              }
+              RecordScanRow(context.execution_runtime(),
+                            table_schema.ColumnCount(),
+                            result.schema.ColumnCount());
+              bool matches = !RejectByRuntimeFilter(
+                  int_runtime_filter, *row_ptr, nullptr, true, false);
               if (matches) {
                 matches = MatchScanFilter(*row_ptr, filter_view, scan_filter,
                                           outer, context, ctes, &eval_error);
@@ -2288,43 +2131,23 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
         }
         Iterator iterator = table.Value()->BeginFullScan(context.txn_, options);
         while (iterator.IsValid()) {
-          if (context.execution_runtime() != nullptr) {
-            ++context.execution_runtime()->scan_rows;
-            context.execution_runtime()->scan_values_available +=
-                table_schema.ColumnCount();
-            context.execution_runtime()->scan_values_decoded +=
-                result.schema.ColumnCount();
-          }
-          bool matches = true;
-          if (!iterator_handles_key_filter && int_runtime_filter != nullptr &&
-              int_runtime_filter->enabled() &&
-              int_runtime_filter->column < iterator->Count()) {
-            const Value& key = (*iterator)[int_runtime_filter->column];
-            if (int_runtime_filter->Reject(static_cast<int8_t>(key.type),
-                                           key.IsNull(), key.value.int_value)) {
-              matches = false;
-              if (context.execution_runtime() != nullptr) {
-                ++context.execution_runtime()->key_filter_rejected;
-                if (key.IsNull()) {
-                  ++context.execution_runtime()->key_filter_null_rejected;
-                }
-              }
-            }
-          }
-          if (matches && effective_filter_during_scan) {
-            matches = MatchScanFilter(*iterator, filter_view, scan_filter,
-                                      outer, context, ctes, &eval_error);
+          RecordScanRow(context.execution_runtime(), table_schema.ColumnCount(),
+                        result.schema.ColumnCount());
+          const bool rejected =
+              !iterator_handles_key_filter &&
+              RejectByRuntimeFilter(int_runtime_filter, *iterator,
+                                    context.execution_runtime(), true, false);
+          if (!rejected &&
+              (!effective_filter_during_scan ||
+               MatchScanFilter(*iterator, filter_view, scan_filter, outer,
+                               context, ctes, &eval_error))) {
             RETURN_IF_FAIL(eval_error);
-          }
-          if (matches) {
-            // Move the iterator's row in: all reads of the row happened
-            // above, and ++ re-deserializes into a fresh row anyway.  A
-            // copy here materialized every scanned row twice.
             result.AddRow(std::move(*iterator));
             if (context.execution_runtime() != nullptr) {
               ++context.execution_runtime()->scan_output_rows;
             }
           }
+          RETURN_IF_FAIL(eval_error);
           ++iterator;
         }
         RETURN_IF_FAIL(iterator.GetStatus());
@@ -2332,35 +2155,32 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
       }
       RETURN_IF_FAIL(result.FinishSpill());
       RETURN_IF_FAIL(result.GetStatus());
-      if (context.execution_runtime() != nullptr) {
-        context.execution_runtime()->scan_ms += ElapsedMs(scan_begin);
+      if (auto* rt = context.execution_runtime()) {
+        const double elapsed = ElapsedMs(scan_begin);
+        rt->scan_ms += elapsed;
         if (filter_during_scan) {
-          context.execution_runtime()->filter_ms += ElapsedMs(filter_begin);
+          rt->filter_ms += elapsed;
         }
         if (reusable && int_runtime_filter == nullptr) {
+          auto publish = [&](const RelationPtr& cached) {
+            rt->base_relations.emplace(cache_key, cached);
+            if (shared_base_guard.active && shared_cache != nullptr) {
+              shared_cache->PublishBase(cache_key, cached);
+              shared_base_guard.active = false;
+            }
+          };
           if (result.HasColumnarOnly()) {
             auto cached = std::make_shared<Relation>(nullptr);
             cached->schema = result.schema;
             cached->SetColumnarTable(result.columnar,
                                      result.uniform_cell_types);
-            context.execution_runtime()->base_relations.emplace(cache_key,
-                                                                cached);
-            if (shared_base_guard.active && shared_cache != nullptr) {
-              shared_cache->PublishBase(cache_key, cached);
-              shared_base_guard.active = false;
-            }
+            publish(cached);
           } else {
             result.FreezeSharedRows();
             auto cached = std::make_shared<Relation>(std::move(result));
-            context.execution_runtime()->base_relations.emplace(cache_key,
-                                                                cached);
-            if (shared_base_guard.active && shared_cache != nullptr) {
-              shared_cache->PublishBase(cache_key, cached);
-              shared_base_guard.active = false;
-            }
-            ASSIGN_OR_RETURN(Relation, cached_copy,
-                             MaterializeRelation(*cached));
-            result = std::move(cached_copy);
+            publish(cached);
+            ASSIGN_OR_RETURN(Relation, copy, MaterializeRelation(*cached));
+            result = std::move(copy);
           }
         } else if (!keyed_cache_key.empty() && !result.HasSpill() &&
                    !result.HasColumnarOnly() &&
@@ -2423,19 +2243,8 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
     CopyExecutionStats(&normalized, result);
     result = std::move(normalized);
   }
-  if (!pushed_proj_applied) {
-    const std::string qualifier =
-        source.alias.empty() ? source.table : source.alias;
-    // Unnest outputs carry the alias as qualifier too: bare element refs still
-    // match by column name, while alias-qualified and alias-as-row references
-    // (`s.field`, `SELECT s`) resolve uniformly with table sources.
-    if (!qualifier.empty()) {
-      result.schema = QualifySchema(result.schema, qualifier);
-    }
-  }
-  if (pushed_projection_applied != nullptr) {
-    *pushed_projection_applied = pushed_proj_applied;
-  }
+  result.schema = QualifyIfNonEmpty(
+      result.schema, source.alias.empty() ? source.table : source.alias);
   if (source.sample) {
     RETURN_IF_FAIL(result.EnsureRowsMaterialized());
     ASSIGN_OR_RETURN(Relation, sampled,
@@ -2447,32 +2256,16 @@ StatusOr<Relation> LoadSource(TransactionContext& context,
     }
     if (saved_int_runtime_filter != nullptr &&
         saved_int_runtime_filter->enabled()) {
-      const slot_t filter_column = saved_int_runtime_filter->column;
-      if (filter_column >= result.schema.ColumnCount()) {
+      if (saved_int_runtime_filter->column >= result.schema.ColumnCount()) {
         return StatusError(StatusCode::kInvalidArgument,
                            "TABLESAMPLE key filter column is out of range");
       }
-      Relation filtered(context.execution_runtime());
-      filtered.schema = result.schema;
-      CopyExecutionStats(&filtered, result);
-      RETURN_IF_FAIL(result.FinishSpill());
-      RETURN_IF_FAIL(result.GetStatus());
-      RETURN_IF_FAIL(result.ForEachRow([&](const Row& row) {
-        const Value& key = row[filter_column];
-        if (!saved_int_runtime_filter->Reject(static_cast<int8_t>(key.type),
-                                              key.IsNull(),
-                                              key.value.int_value)) {
-          filtered.AddRow(row);
-        } else if (context.execution_runtime() != nullptr) {
-          ++context.execution_runtime()->key_filter_rejected;
-          if (key.IsNull()) {
-            ++context.execution_runtime()->key_filter_null_rejected;
-          }
-        }
-      }));
-      RETURN_IF_FAIL(filtered.FinishSpill());
-      RETURN_IF_FAIL(filtered.GetStatus());
-      result = std::move(filtered);
+      RETURN_IF_FAIL(FilterRelationByPredicate(
+          context.execution_runtime(), result, [&](const Row& row) {
+            return !RejectByRuntimeFilter(saved_int_runtime_filter, row,
+                                          context.execution_runtime(), true,
+                                          false);
+          }));
     }
   }
   if (!columnar_output && result.HasColumnarOnly()) {
@@ -2666,45 +2459,29 @@ Status FilterRelation(TransactionContext& context, Relation* relation,
       CompileScanFilter(effective_predicates, relation->schema, &compile_env);
   RETURN_IF_FAIL(relation->FinishSpill());
   RETURN_IF_FAIL(relation->GetStatus());
-  if (scan_filter.compile_decided_reject) {
-    Relation filtered(context.execution_runtime());
-    filtered.schema = relation->schema;
-    CopyExecutionStats(&filtered, *relation);
-    RETURN_IF_FAIL(filtered.FinishSpill());
-    RETURN_IF_FAIL(filtered.GetStatus());
-    *relation = std::move(filtered);
-    if (context.execution_runtime() != nullptr) {
-      context.execution_runtime()->filter_ms += ElapsedMs(filter_begin);
-    }
-    return Status::kSuccess;
-  }
-  RETURN_IF_FAIL(relation->EnsureRowsMaterialized());
   Relation filtered(context.execution_runtime());
   filtered.schema = relation->schema;
   CopyExecutionStats(&filtered, *relation);
-  ColumnLookupCache lookup_cache;
-  Status eval_error{Status::kSuccess};
-  Status iteration;
-  {
-    // Register the relation being filtered so a correlated-subquery build
-    // triggered by one of the predicates can prune itself to this
-    // pipeline's outer key domain (the loop below presents every outer
-    // value the probes will ever see).
-    ScopedCorrelatedOuter correlated_outer(context, *relation);
-    iteration = relation->ForEachRow([&](const Row& row) {
-      if (!eval_error.ok()) {
-        return;
-      }
-      if (MatchScanFilter(row, relation->schema, scan_filter, outer, context,
-                          ctes, &eval_error, &lookup_cache)) {
-        filtered.AddRow(row);
-      }
-    });
+  if (!scan_filter.compile_decided_reject) {
+    RETURN_IF_FAIL(relation->EnsureRowsMaterialized());
+    ColumnLookupCache lookup_cache;
+    Status eval_error{Status::kSuccess};
+    Status iteration;
+    {
+      ScopedCorrelatedOuter correlated_outer(context, *relation);
+      iteration = relation->ForEachRow([&](const Row& row) {
+        if (!eval_error.ok()) {
+          return;
+        }
+        if (MatchScanFilter(row, relation->schema, scan_filter, outer, context,
+                            ctes, &eval_error, &lookup_cache)) {
+          filtered.AddRow(row);
+        }
+      });
+    }
+    RETURN_IF_FAIL(iteration);
+    RETURN_IF_FAIL(eval_error);
   }
-  if (iteration != Status::kSuccess) {
-    return iteration;
-  }
-  RETURN_IF_FAIL(eval_error);
   RETURN_IF_FAIL(filtered.FinishSpill());
   RETURN_IF_FAIL(filtered.GetStatus());
   *relation = std::move(filtered);

@@ -15,8 +15,6 @@
 #include "executor/aggregation.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/executor_base.hpp"
-#include "executor/grouped_aggregate.hpp"
-#include "executor/merge_append.hpp"
 #include "executor/query_memory.hpp"
 #include "executor/sort.hpp"
 #include "expression/expression.hpp"
@@ -215,28 +213,10 @@ TEST(ExecutorDumpCountersTest, DistinctCountersRenderOnlyAfterDrain) {
 
 TEST(ExecutorDumpCountersTest, AggregateDumpsHideUnexecutedCounters) {
   const Schema schema("t", {Column("k", ValueType::kInt64)});
-  const Expression k = ColumnValueExp("k");
   const Expression count =
       AggregateExpressionExp(AggregationType::kCount, nullptr);
 
-  HashAggregateExecutor hash(
-      std::make_shared<FakeSource>(Rows({Value(1), Value(1), Value(2)})),
-      schema, {NamedExpression{"k", k}}, {NamedExpression{"n", count}});
-  std::ostringstream plain;
-  hash.Dump(plain, 0);
-  EXPECT_EQ(plain.str().find("groups="), std::string::npos) << plain.str();
-  EXPECT_EQ(plain.str().find("spill="), std::string::npos) << plain.str();
-  EXPECT_NE(plain.str().find("HashAggregate (budget="), std::string::npos)
-      << plain.str();
   Row r;
-  while (hash.Next(&r, nullptr)) {
-  }
-  std::ostringstream analyzed;
-  hash.Dump(analyzed, 0);
-  EXPECT_NE(analyzed.str().find("HashAggregate (groups=2, input_rows=3"),
-            std::string::npos)
-      << analyzed.str();
-
   AggregationExecutor scalar(
       std::make_shared<FakeSource>(Rows({Value(1), Value(1), Value(2)})),
       schema, {NamedExpression{"n", count}});
@@ -250,19 +230,6 @@ TEST(ExecutorDumpCountersTest, AggregateDumpsHideUnexecutedCounters) {
   scalar.Dump(s_analyzed, 0);
   EXPECT_NE(s_analyzed.str().find("(input_rows=3)"), std::string::npos)
       << s_analyzed.str();
-
-  MergeAppendExecutor append(
-      {std::make_shared<FakeSource>(Rows({Value(1), Value(2)}))}, {schema},
-      schema, {SortExecutor::Key{.expression = k}});
-  std::ostringstream m_plain;
-  append.Dump(m_plain, 0);
-  EXPECT_EQ(m_plain.str().find(" rows="), std::string::npos) << m_plain.str();
-  while (append.Next(&r, nullptr)) {
-  }
-  std::ostringstream m_analyzed;
-  append.Dump(m_analyzed, 0);
-  EXPECT_NE(m_analyzed.str().find(" rows=2"), std::string::npos)
-      << m_analyzed.str();
 }
 
 TEST(DistinctExecutorTest, RespectsQueryMemoryBudgetAndFoldsCaseInsensitive) {

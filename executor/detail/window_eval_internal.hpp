@@ -8,10 +8,8 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "common/hash.hpp"
@@ -35,10 +33,6 @@ namespace tinylamb::relational_detail {
 
 struct alignas(64) PaddedAtomicBool {
   std::atomic<bool> value{false};
-};
-
-struct alignas(64) PaddedAtomicSize {
-  std::atomic<size_t> value{0};
 };
 
 struct NeumaierSum {
@@ -355,65 +349,5 @@ struct WindowColTypeSummary {
     }
   }
 };
-
-enum class PrefixFrameMode { kWholePartition, kRows, kPeer };
-enum class PrefixOp { kCount, kSum, kAvg, kMin, kMax };
-
-PrefixFrameMode ClassifyPrefixFrame(const WindowFunctionCallExpression& window);
-PrefixOp ClassifyPrefixOp(const std::string& fn);
-
-bool IsPrefixWindowEligible(const WindowFunctionCallExpression& window,
-                            const Schema& schema,
-                            std::optional<size_t>* slot_out);
-
-std::string WindowLayoutKey(const WindowFunctionCallExpression& window);
-
-bool WindowLayoutNeedsOrderValues(const WindowFunctionCallExpression& window,
-                                  bool* need_peer_end);
-
-StatusOr<WindowOrderLayout> BuildWindowOrderLayout(
-    const WindowFunctionCallExpression& window, std::vector<Row>& rows,
-    const WindowRuntime& runtime,
-    std::optional<size_t> rank_bound = std::nullopt,
-    bool need_order_values = true, bool need_peer_end = true);
-
-StatusOr<bool> TryComputeColumnPrefixWithSummary(
-    const WindowFunctionCallExpression& window, const std::vector<Row>& rows,
-    size_t slot, std::span<const size_t> ordered,
-    const std::vector<size_t>& peer_end, const Schema& schema,
-    bool uniform_cell_types, std::vector<Value>& computed,
-    WindowColTypeSummary& summary);
-
-// Evaluates every window call in `win_nodes` via the fused single-layout
-// prefix engine when all calls share one layout and prefix-window shape.
-// When `computed != nullptr`, stores results into `(*computed)[w][row]`;
-// otherwise appends computed values directly onto `rows[row].values_`.
-// Sets `*fused_done = true` on success. When unhandled, caches any built layout
-// into `layouts` so the caller can reuse it across fallback evaluations.
-Status TryRunFusedPrefixWindows(
-    TransactionContext& context,
-    std::span<const WindowFunctionCallExpression* const> win_nodes,
-    std::vector<Row>& rows, const Schema& base_schema, const Scope* outer,
-    const CteMap& ctes, bool uniform_cell_types,
-    std::unordered_map<std::string, WindowOrderLayout>& layouts,
-    std::vector<WindowColTypeSummary>& final_types,
-    std::vector<std::vector<Value>>* computed, bool* fused_done,
-    QueryMemoryCharge* working_charge = nullptr);
-
-Status ComputeOneWindowImpl(TransactionContext& context,
-                            const WindowFunctionCallExpression& window,
-                            std::vector<Row>& rows, const Schema& schema,
-                            const Scope* outer, const CteMap& ctes,
-                            std::vector<Value>* out,
-                            const WindowOrderLayout* cached_layout = nullptr,
-                            bool uniform_cell_types = false);
-
-StatusOr<Relation> ExtendColumnarRelationWithWindowsImpl(
-    TransactionContext& context, Relation&& input,
-    std::span<const WindowFunctionCallExpression* const> win_nodes,
-    std::span<const std::string> win_names, const Scope* outer,
-    const CteMap& ctes,
-    std::optional<std::span<const size_t>> keep_base_slots = std::nullopt,
-    bool record_window_timer = false);
 
 }  // namespace tinylamb::relational_detail

@@ -762,58 +762,6 @@ TEST_F(ExecutorTest, AggregationUsesJitForLargeIntegerSumBatches) {
   }
 }
 
-TEST_F(ExecutorTest, BasicJoin) {
-  // Arrange
-  TransactionContext ctx = rs_->BeginContext();
-  const StatusOr<std::shared_ptr<Table>> tbl_status = ctx.GetTable(kTableName);
-  ASSERT_EQ(tbl_status.GetStatus(), Status::kSuccess);
-  const std::shared_ptr<Table>& tbl = tbl_status.Value();
-  ASSIGN_OR_ASSERT_FAIL(
-      Table, right_tbl,
-      rs_->CreateTable(ctx, Schema{"RightTable",
-                                   {Column("key2", ValueType::kInt64),
-                                    Column("score2", ValueType::kDouble),
-                                    Column("name2", ValueType::kVarChar)}}));
-  BulkInsert(ctx.txn_, right_tbl,
-             {{Row({Value(9), Value(1.2), Value("troop")})},
-              {Row({Value(7), Value(3.9), Value("arise")})},
-              {Row({Value(1), Value(4.9), Value("probe")})},
-              {Row({Value(3), Value(12.4), Value("ought")})},
-              {Row({Value(3), Value(99.9), Value("extra")})},
-              {Row({Value(232), Value(40.9), Value("out")})},
-              {Row({Value(0), Value(9.2), Value("arise")})}});
-  HashJoin hj(std::make_shared<FullScan>(ctx.txn_, *tbl), {0},
-              std::make_shared<FullScan>(ctx.txn_, right_tbl), {0});
-  DumpLog(hj);
-  std::unordered_set expected({Row({Value(0), Value("hello"), Value(1.2),
-                                    Value(0), Value(9.2), Value("arise")}),
-                               Row({Value(3), Value("piyo"), Value(12.2),
-                                    Value(3), Value(12.4), Value("ought")}),
-                               Row({Value(3), Value("piyo"), Value(12.2),
-                                    Value(3), Value(99.9), Value("extra")}),
-                               Row({Value(1), Value("world"), Value(4.9),
-                                    Value(1), Value(4.9), Value("probe")})});
-  Row got;
-
-  // Act -- iterate HashJoin cursor through all matched pairs
-  ASSERT_TRUE(hj.Next(&got, nullptr));
-  ASSERT_NE(expected.find(got), expected.end());
-  ASSERT_TRUE(expected.erase(got));
-  ASSERT_TRUE(hj.Next(&got, nullptr));
-  ASSERT_NE(expected.find(got), expected.end());
-  ASSERT_TRUE(expected.erase(got));
-  ASSERT_TRUE(hj.Next(&got, nullptr));
-  ASSERT_NE(expected.find(got), expected.end());
-  ASSERT_TRUE(expected.erase(got));
-  ASSERT_TRUE(hj.Next(&got, nullptr));
-  ASSERT_NE(expected.find(got), expected.end());
-  ASSERT_TRUE(expected.erase(got));
-
-  // Assert -- cursor exhausted and all matched pairs consumed
-  ASSERT_FALSE(hj.Next(&got, nullptr));
-  ASSERT_TRUE(expected.empty());
-}
-
 TEST_F(ExecutorTest, LookupJoin) {
   // Arrange
   TransactionContext ctx = rs_->BeginContext();

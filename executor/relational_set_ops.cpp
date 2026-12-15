@@ -8,199 +8,436 @@
 #include <cmath>
 #include <optional>
 #include <unordered_map>
-#include <vector>
 
 #include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "executor/detail/columnar_table.hpp"
-#include "executor/distinct.hpp"
-#include "executor/set_operation.hpp"
 #include "transaction/transaction.hpp"
+#include "type/collation.hpp"
+#include "type/interval.hpp"
 
 namespace tinylamb::relational_detail {
+namespace {
+namespace R = std::ranges;
+using VT = ValueType;
+using Enc = ColumnarColumn::Encoding;
+using SOK = SetOperationKind;
+using RowPair = std::pair<uint32_t, uint32_t>;
+using std::optional;
+using std::span;
+using std::vector;
 
-// Transfer set-operation rows when coercion needs no extra allocation.
-// Inspect actual values: NULL-leading or mixed numeric branches can have
-// incomplete inferred schemas. The general set operator handles text/date
-// coercion and spill paths.
-bool NormalizeMovableSetRelations(std::span<Relation*> inputs) {
-  for (const Relation* input : inputs) {
-    if (input->HasColumnarOnly() &&
-        !QueryMemoryBudget::Global().CanReserve(input->TotalRows() * 128)) {
-      return false;
+constexpr size_t kMaxSetValueDepth = 64;
+constexpr uint64_t kNullCellHash = 0x9e3779b97f4a7c15ULL;
+
+inline uint64_t MixSetHash(uint64_t h) noexcept {
+  h = SplitMix64Finalizer(h);
+  return h == 0 ? 1 : h;
+}
+size_t SetValueHash(const Value& v,
+                    size_t d = 0) {  // NOLINT(misc-no-recursion)
+  if (v.IsNull() || d >= kMaxSetValueDepth) {
+    return v.IsNull() ? kNullCellHash : std::hash<Value>{}(v);
+  }
+  if (v.type == VT::kVarChar) {
+    if (!v.IsInterval()) {
+      return HashFoldedForCollation(v.value.varchar_value);
+    }
+    if (const auto p = IntervalValue::TryParse(v.value.varchar_value);
+        p.HasValue()) {
+      size_t s = 0;
+      for (int64_t x : {p.Value().months, p.Value().days, p.Value().nanos}) {
+        s = HashCombine64(s, std::hash<int64_t>{}(x));
+      }
+      return s;
+    }
+    return std::hash<Value>{}(v);
+  }
+  if (v.type == VT::kArray) {
+    size_t s = std::hash<Value>{}(Value::Array({}, v.ArrayElementSqlType()));
+    for (const Value& el : v.ArrayElements()) {
+      s = HashCombine64(s, SetValueHash(el, d + 1));
+    }
+    return s;
+  }
+  if (v.type == VT::kStruct) {
+    size_t s = 0x517cc1b727220a95ULL ^ v.StructFields().size();
+    for (const auto& f : v.StructFields()) {
+      s = HashCombine64(s, SetValueHash(f.second, d + 1));
+    }
+    return s;
+  }
+  return std::hash<Value>{}(v);
+}
+bool SetValueEqual(const Value& a, const Value& b,  // NOLINT(misc-no-recursion)
+                   size_t d = 0) {
+  if (a.IsNull() || b.IsNull() || d >= kMaxSetValueDepth) {
+    return (a.IsNull() || b.IsNull()) ? (a.IsNull() && b.IsNull())
+                                      : (CompareForOrderBy(a, b) == 0);
+  }
+  if (a.type == VT::kStruct && b.type == VT::kStruct) {
+    return R::equal(a.StructFields(), b.StructFields(),
+                    [&](const auto& x, const auto& y) {
+                      return SetValueEqual(x.second, y.second, d + 1);
+                    });
+  }
+  if (a.type == VT::kArray && b.type == VT::kArray) {
+    return Value::Array({}, a.ArrayElementSqlType()) ==
+               Value::Array({}, b.ArrayElementSqlType()) &&
+           R::equal(a.ArrayElements(), b.ArrayElements(),
+                    [&](const Value& x, const Value& y) {
+                      return SetValueEqual(x, y, d + 1);
+                    });
+  }
+  return EqualUnderCollation(a, b);
+}
+uint64_t HashSetRow(const Row& row) {
+  size_t s = row.values_.size();
+  for (const Value& v : row.values_) {
+    s = HashCombine64(s, SetValueHash(v));
+  }
+  return MixSetHash(s);
+}
+bool SetRowsEqual(const Row& a, const Row& b) {
+  return R::equal(a.values_, b.values_, [](const Value& x, const Value& y) {
+    return x.type == y.type && SetValueEqual(x, y);
+  });
+}
+optional<size_t> SetChargeBytes(size_t rows) {
+  return rows > (SIZE_MAX - 1024) / 64 ? std::nullopt
+                                       : optional<size_t>((rows * 64) + 1024);
+}
+bool IsUnsafeSetCell(const Value& v) {
+  return v.type == VT::kArray || v.type == VT::kStruct ||
+         v.type == VT::kNumeric || v.IsCaseInsensitive();
+}
+Status RunTasks(size_t n, auto&& fn) {
+  if (n <= 1) {
+    fn(size_t{0});
+    return Status::kSuccess;
+  }
+  return RunParallelTasks(n, fn);
+}
+bool RunPartitionTasks(size_t n, auto&& fn) {
+  return RunTasks(n, fn) == Status::kSuccess;
+}
+Status FilterResidentRows(Relation& left, span<const Row> right_rows,
+                          bool inter, bool all, bool check_timeout) {
+  using Ref = std::pair<size_t, uint64_t>;
+  struct Slot {
+    size_t row{SIZE_MAX}, count{0};
+    uint64_t hash{0};
+    uint8_t emitted{0};
+  };
+  const size_t nl = left.rows.size(), total_in = nl + right_rows.size();
+  const size_t workers =
+      total_in >= 16384 ? ParallelWorkerCount(total_in / 16384) : 1;
+  const size_t parts =
+      workers > 1 ? std::min<size_t>(
+                        64, std::bit_ceil(std::max<size_t>(2, workers * 4)))
+                  : 1;
+  vector<vector<Ref>> lb(workers * parts), rb(workers * parts);
+  for (auto& b : lb) {
+    b.reserve(std::max<size_t>(8, nl / lb.size()));
+  }
+  std::atomic<bool> timed{false};
+  auto check_to = [&]() {
+    const bool bad =
+        check_timeout &&
+        Transaction::CheckThreadStatementTimeout() != Status::kSuccess;
+    if (bad) {
+      timed.store(true, std::memory_order_relaxed);
+    }
+    return bad;
+  };
+  auto run_checked = [&](auto&& fn) -> Status {
+    RETURN_IF_FAIL(RunTasks(workers, fn));
+    return timed.load(std::memory_order_relaxed)
+               ? Transaction::CheckThreadStatementTimeout()
+               : Status::kSuccess;
+  };
+  auto scatter = [&](span<const Row> rows, size_t w, vector<vector<Ref>>& b) {
+    const size_t beg = rows.size() * w / workers;
+    const size_t end = rows.size() * (w + 1) / workers;
+    for (size_t i = beg; i < end && (((i - beg) & 4095U) != 0U || !check_to());
+         ++i) {
+      const uint64_t h = HashSetRow(rows[i]);
+      b[(w * parts) + ((h >> 32) & (parts - 1))].emplace_back(i, h);
+    }
+  };
+  RETURN_IF_FAIL(run_checked([&](size_t w) {
+    scatter(right_rows, w, rb);
+    scatter(left.rows, w, lb);
+  }));
+  vector<uint8_t> keep(nl, 0);
+  std::atomic<size_t> next_p{0};
+  RETURN_IF_FAIL(run_checked([&](size_t) {
+    vector<Slot> slots;
+    for (size_t p = next_p.fetch_add(1, std::memory_order_relaxed);
+         p < parts && !check_to();
+         p = next_p.fetch_add(1, std::memory_order_relaxed)) {
+      size_t tl = 0, tr = 0;
+      for (size_t w = 0; w < workers; ++w) {
+        tl += lb[(w * parts) + p].size();
+        tr += rb[(w * parts) + p].size();
+      }
+      auto each = [&](const auto& bs, auto fn) {
+        for (size_t w = 0; w < workers; ++w) {
+          for (const Ref& it : bs[(w * parts) + p]) {
+            fn(it);
+          }
+        }
+      };
+      if (tl == 0 || (tr == 0 && inter)) {
+        continue;
+      }
+      if (tr == 0 && all) {
+        each(lb, [&](const Ref& it) { keep[it.first] = 1; });
+        continue;
+      }
+      const size_t cap = std::bit_ceil(
+          std::max<size_t>(8, (tr + ((!all && !inter) ? tl : 0)) * 2));
+      slots.assign(cap, Slot{});
+      auto probe = [&](uint64_t h, auto eq) -> Slot& {
+        size_t pos = h & (cap - 1);
+        while (slots[pos].row != SIZE_MAX &&
+               !(slots[pos].hash == h && eq(slots[pos]))) {
+          pos = (pos + 1) & (cap - 1);
+        }
+        return slots[pos];
+      };
+      each(rb, [&](const Ref& it) {
+        Slot& s = probe(it.second, [&](const Slot& x) {
+          return SetRowsEqual(right_rows[x.row], right_rows[it.first]);
+        });
+        s = (s.row == SIZE_MAX) ? Slot{it.first, 1, it.second, 0}
+                                : Slot{s.row, s.count + 1, s.hash, 0};
+      });
+      each(lb, [&](const Ref& it) {
+        Slot& s = probe(it.second, [&](const Slot& x) {
+          const Row& ex = (x.emitted && x.count == 0) ? left.rows[x.row]
+                                                      : right_rows[x.row];
+          return SetRowsEqual(ex, left.rows[it.first]);
+        });
+        if (inter) {
+          if (s.row != SIZE_MAX && s.count != 0 && (all || !s.emitted)) {
+            all ? --s.count : (s.emitted = 1);
+            keep[it.first] = 1;
+          }
+        } else if (s.row == SIZE_MAX) {
+          s = all ? s : Slot{it.first, 0, it.second, 1};
+          keep[it.first] = 1;
+        } else if (all) {
+          s.count == 0 ? (keep[it.first] = 1) : --s.count;
+        }
+      });
+    }
+  }));
+  size_t out = 0;
+  for (size_t i = 0; i < nl; ++i) {
+    if (keep[i] != 0U && out++ != i) {
+      left.rows[out - 1] = std::move(left.rows[i]);
     }
   }
-  for (Relation* input : inputs) {
-    // T4539: materialization failure -> refuse the move-optimization route.
-    if (!input->EnsureRowsMaterialized().ok()) {
+  left.rows.resize(out);
+  return Status::kSuccess;
+}
+void NormalizeSetSchemaTypes(Relation* target, span<const VT> ct,
+                             span<const uint8_t> cu = {},
+                             span<const uint8_t> ci = {}, bool keep_meta = true,
+                             bool promote_double = false) {
+  const size_t n = target->schema.ColumnCount();
+  vector<Column> updated;
+  updated.reserve(n);
+  bool changed = false;
+  for (size_t c = 0; c < n; ++c) {
+    Column col = target->schema.GetColumn(c);
+    const bool upd =
+        c < ct.size() &&
+        (promote_double ? ct[c] == VT::kDouble
+                        : (col.Type() == VT::kNull && ct[c] != VT::kNull));
+    if (upd) {
+      keep_meta ? col.SetType(ct[c])
+                : static_cast<void>(
+                      col = Column(col.Name(), ct[c], col.GetConstraint()));
+      col.SetUnsigned(!cu.empty() && cu[c] != 0);
+      if (!ci.empty()) {
+        col.SetInterval(ci[c] != 0);
+      }
+      changed = true;
+    }
+    updated.push_back(std::move(col));
+  }
+  if (changed) {
+    target->schema = keep_meta
+                         ? Schema(target->schema.Name(), std::move(updated),
+                                  target->schema.KeyColumnIndex(),
+                                  target->schema.SchemaVersion())
+                         : Schema(target->schema.Name(), std::move(updated));
+  }
+}
+bool InspectSetTable(const ColumnarTable* tbl, size_t ncols, span<VT> ct,
+                     span<uint8_t> cu, span<uint8_t> ci, span<uint8_t> seen,
+                     span<uint8_t> all_null, size_t* out_rows, bool all_types) {
+  for (size_t k = 0; tbl != nullptr && k < tbl->chunks.size(); ++k) {
+    const ColumnarChunk& ch = tbl->chunks[k];
+    if (ch.rows == 0) {
+      continue;
+    }
+    if (ch.columns.size() != ncols) {
       return false;
     }
+    if (out_rows != nullptr) {
+      *out_rows += ch.rows;
+    }
+    for (size_t c = 0; c < ncols; ++c) {
+      const ColumnarColumn& col = ch.columns[c];
+      if (!col.is_uniform ||
+          (!all_types && (col.is_interval ||
+                          (col.type != VT::kNull && col.type != VT::kInt64 &&
+                           col.type != VT::kDate && col.type != VT::kDouble &&
+                           col.type != VT::kVarChar)))) {
+        return false;
+      }
+      if ((col.encoding == Enc::kConstant && col.const_is_null) ||
+          (!all_types && col.type == VT::kNull)) {
+        continue;
+      }
+      if (!all_null.empty()) {
+        all_null[c] = 0;
+      }
+      if (!(all_types ? (seen[c] != 0) : (ct[c] != VT::kNull))) {
+        ct[c] = col.type;
+        cu[c] = col.is_unsigned ? 1 : 0;
+        if (all_types) {
+          seen[c] = 1;
+          ci[c] = col.is_interval ? 1 : 0;
+        }
+      } else if (ct[c] != col.type || (cu[c] != 0) != col.is_unsigned ||
+                 (all_types && (ci[c] != 0) != col.is_interval)) {
+        return false;
+      }
+    }
   }
-  if (std::ranges::any_of(
-          inputs, [](const Relation* input) { return input->HasSpill(); })) {
+  return true;
+}
+}  // namespace
+
+bool NormalizeMovableSetRelations(span<Relation*> inputs) {
+  if (R::any_of(inputs,
+                [](const Relation* in) {
+                  return in->HasColumnarOnly() &&
+                         !QueryMemoryBudget::Global().CanReserve(
+                             in->TotalRows() * 128);
+                }) ||
+      R::any_of(inputs, [](Relation* in) {
+        return !in->EnsureRowsMaterialized().ok() || in->HasSpill();
+      })) {
     return false;
   }
-  size_t row_count = 0;
-  size_t width = 0;
-  for (const Relation* input : inputs) {
-    if (row_count == 0 && !input->rows.empty()) {
-      width = input->rows.front().Count();
-    }
-    row_count += input->rows.size();
+  size_t rows = 0, width = 0;
+  for (const Relation* in : inputs) {
+    width = (rows == 0 && !in->rows.empty()) ? in->rows.front().Count() : width;
+    rows += in->rows.size();
   }
-  if (row_count == 0) {
+  bool uniform =
+      width > 0 && R::all_of(inputs, [width](const Relation* in) {
+        return in->uniform_cell_types && in->schema.ColumnCount() == width;
+      });
+  for (size_t i = 0; uniform && i < width; ++i) {
+    const VT t = inputs[0]->schema.GetColumn(i).Type();
+    uniform = t != VT::kNull && R::all_of(inputs, [i, t](const Relation* in) {
+                const Column& c = in->schema.GetColumn(i);
+                return c.Type() == t && (t != VT::kDouble || !c.IsUnsigned());
+              });
+  }
+  if (rows == 0 || uniform) {
     return true;
   }
-  bool all_uniform = width > 0;
-  for (const Relation* input : inputs) {
-    if (!input->uniform_cell_types || input->schema.ColumnCount() != width) {
-      all_uniform = false;
-      break;
-    }
-  }
-  if (all_uniform) {
-    for (size_t i = 0; i < width; ++i) {
-      const Column& c0 = inputs[0]->schema.GetColumn(i);
-      const ValueType t = c0.Type();
-      if (t == ValueType::kNull ||
-          (t == ValueType::kDouble && c0.IsUnsigned())) {
-        all_uniform = false;
-        break;
-      }
-      for (size_t j = 1; j < inputs.size(); ++j) {
-        const Column& cj = inputs[j]->schema.GetColumn(i);
-        if (cj.Type() != t || (t == ValueType::kDouble && cj.IsUnsigned())) {
-          all_uniform = false;
-          break;
-        }
-      }
-      if (!all_uniform) {
-        break;
-      }
-    }
-    if (all_uniform) {
-      return true;
-    }
-  }
-  struct TypeSummary {
-    std::vector<ValueType> types;
-    bool promote{false};
-    bool valid{true};
+  struct Summary {
+    vector<VT> types;
+    bool promote{false}, valid{true};
   };
-  const auto merge_type = [](TypeSummary& summary, size_t i, ValueType type) {
-    auto& common = summary.types[i];
-    if (type == ValueType::kNull || type == common) {
+  auto merge = [](Summary& s, size_t i, VT t) {
+    VT& cm = s.types[i];
+    if (t == VT::kNull || t == cm) {
       return;
     }
-    if (common == ValueType::kNull) {
-      common = type;
-    } else if ((common == ValueType::kInt64 && type == ValueType::kDouble) ||
-               (common == ValueType::kDouble && type == ValueType::kInt64)) {
-      common = ValueType::kDouble;
-      summary.promote = true;
+    if (cm == VT::kNull) {
+      cm = t;
+    } else if ((cm == VT::kInt64 && t == VT::kDouble) ||
+               (cm == VT::kDouble && t == VT::kInt64)) {
+      cm = VT::kDouble;
+      s.promote = true;
     } else {
-      summary.valid = false;
+      s.valid = false;
     }
   };
-  const size_t workers = ParallelWorkerCount(row_count / 32768);
-  std::vector<TypeSummary> summaries(workers);
-  for (auto& summary : summaries) {
-    summary.types.assign(width, ValueType::kNull);
-  }
-  // Infer from every actual cell, but inspect disjoint row ranges in parallel.
-  // Schemas alone are insufficient for NULL-leading and mixed-type branches.
-  const auto inspect = [&](size_t w) {
-    auto& summary = summaries[w];
-    for (const Relation* input : inputs) {
-      const size_t begin = input->rows.size() * w / workers;
-      const size_t end = input->rows.size() * (w + 1) / workers;
-      for (size_t r = begin; r < end; ++r) {
-        const Row& row = input->rows[r];
-        if (row.Count() != width) {
-          summary.valid = false;
-          return;
-        }
-        for (size_t i = 0; i < width; ++i) {
-          merge_type(summary, i, row[i].type);
-        }
-        if (!summary.valid) {
+  const size_t workers = ParallelWorkerCount(rows / 32768);
+  vector<Summary> sums(workers, {.types = vector<VT>(width, VT::kNull)});
+  auto for_slice = [&](size_t w, auto fn) {
+    for (Relation* in : inputs) {
+      const size_t end = in->rows.size() * (w + 1) / workers;
+      for (size_t r = in->rows.size() * w / workers; r < end; ++r) {
+        if (!fn(in->rows[r])) {
           return;
         }
       }
     }
   };
-  if (!RunParallelTasks(workers, inspect).ok()) {
+  if (!RunParallelTasks(workers, [&](size_t w) {
+         auto& s = sums[w];
+         for_slice(w, [&](const Row& row) {
+           s.valid = s.valid && row.Count() == width;
+           for (size_t i = 0; s.valid && i < width; ++i) {
+             merge(s, i, row[i].type);
+           }
+           return s.valid;
+         });
+       }).ok()) {
     return false;
   }
-  TypeSummary combined{.types =
-                           std::vector<ValueType>(width, ValueType::kNull)};
-  for (const auto& summary : summaries) {
-    if (!summary.valid) {
-      return false;
-    }
-    combined.promote |= summary.promote;
-    for (size_t i = 0; i < width; ++i) {
-      merge_type(combined, i, summary.types[i]);
+  Summary comb{.types = vector<VT>(width, VT::kNull)};
+  for (const auto& s : sums) {
+    comb.valid = comb.valid && s.valid;
+    comb.promote |= s.promote;
+    for (size_t i = 0; comb.valid && i < width; ++i) {
+      merge(comb, i, s.types[i]);
     }
   }
-  if (!combined.valid) {
+  if (!comb.valid) {
     return false;
   }
-  const auto& types = combined.types;
-  if (combined.promote) {
-    const auto promote = [&](size_t w) {
-      for (Relation* input : inputs) {
-        const size_t begin = input->rows.size() * w / workers;
-        const size_t end = input->rows.size() * (w + 1) / workers;
-        for (size_t r = begin; r < end; ++r) {
-          Row& row = input->rows[r];
-          for (size_t i = 0; i < width; ++i) {
-            if (types[i] == ValueType::kDouble &&
-                row[i].type == ValueType::kInt64 && !row[i].IsNull()) {
-              row[i] = Value(row[i].IsUnsigned()
-                                 ? static_cast<double>(static_cast<uint64_t>(
-                                       row[i].value.int_value))
-                                 : static_cast<double>(row[i].value.int_value));
-            }
-          }
-        }
-      }
-    };
-    if (!RunParallelTasks(workers, promote).ok()) {
+  const auto& types = comb.types;
+  if (comb.promote) {
+    if (!RunParallelTasks(workers, [&](size_t w) {
+           for_slice(w, [&](Row& row) {
+             for (size_t i = 0; i < width; ++i) {
+               if (types[i] == VT::kDouble && row[i].type == VT::kInt64 &&
+                   !row[i].IsNull()) {
+                 const int64_t iv = row[i].value.int_value;
+                 row[i] =
+                     Value(row[i].IsUnsigned()
+                               ? static_cast<double>(static_cast<uint64_t>(iv))
+                               : static_cast<double>(iv));
+               }
+             }
+             return true;
+           });
+         }).ok()) {
       return false;
     }
-    for (Relation* input : inputs) {
-      // Typed operators above the append compile against this schema. A
-      // promoted DOUBLE cell must never be read with an INT64 kernel.
-      std::vector<Column> columns;
-      columns.reserve(input->schema.ColumnCount());
-      for (size_t i = 0; i < input->schema.ColumnCount(); ++i) {
-        columns.push_back(input->schema.GetColumn(i));
-        if (i < types.size() && types[i] == ValueType::kDouble) {
-          columns.back().SetType(ValueType::kDouble);
-          columns.back().SetUnsigned(false);
-        }
-      }
-      input->schema =
-          Schema(input->schema.Name(), std::move(columns),
-                 input->schema.KeyColumnIndex(), input->schema.SchemaVersion());
+    for (Relation* in : inputs) {
+      NormalizeSetSchemaTypes(in, types, {}, {}, true, true);
     }
   }
-  if (std::ranges::all_of(types,
-                          [](ValueType t) { return t != ValueType::kNull; })) {
-    for (Relation* input : inputs) {
-      if (!input->HasSpill() && input->schema.ColumnCount() == width) {
-        bool schema_matches = true;
-        for (size_t i = 0; i < width; ++i) {
-          if (input->schema.GetColumn(i).Type() != types[i]) {
-            schema_matches = false;
-            break;
-          }
-        }
-        if (schema_matches) {
-          input->uniform_cell_types = true;
-        }
+  if (R::all_of(types, [](VT t) { return t != VT::kNull; })) {
+    for (Relation* in : inputs) {
+      bool ok = !in->HasSpill() && in->schema.ColumnCount() == width;
+      for (size_t i = 0; ok && i < width; ++i) {
+        ok = in->schema.GetColumn(i).Type() == types[i];
       }
+      in->uniform_cell_types = in->uniform_cell_types || ok;
     }
   }
   return true;
@@ -211,490 +448,83 @@ bool NormalizeMovableSetInputs(Relation& left, Relation& right) {
   return NormalizeMovableSetRelations(inputs);
 }
 
-// A UNION DISTINCT over resident scalar rows can deduplicate by row index.
-// No hash-table copy of the Value payload is needed, and compaction runs only
-// after the index has finished reading its immutable row storage.
-std::optional<QueryMemoryCharge> ResidentSetCharge(const Relation& left,
-                                                   const Relation& right) {
-  if (left.TotalRows() > SIZE_MAX - right.TotalRows()) {
+optional<QueryMemoryCharge> ResidentSetCharge(const Relation& left,
+                                              const Relation& right) {
+  const auto bytes = left.TotalRows() <= SIZE_MAX - right.TotalRows()
+                         ? SetChargeBytes(left.TotalRows() + right.TotalRows())
+                         : std::nullopt;
+  if (!bytes || !QueryMemoryBudget::Global().CanReserve(*bytes)) {
     return std::nullopt;
   }
-  const size_t rows = left.TotalRows() + right.TotalRows();
-  if (rows > (SIZE_MAX - 1024) / 64) {
-    return std::nullopt;
-  }
-  const size_t bytes = (rows * 64) + 1024;
-  if (!QueryMemoryBudget::Global().CanReserve(bytes)) {
-    return std::nullopt;
-  }
-  auto unsafe_cols_for = [](const Relation& rel) -> std::vector<size_t> {
-    std::vector<size_t> cols;
-    cols.reserve(rel.schema.ColumnCount());
-    if (!rel.uniform_cell_types) {
-      return cols;
-    }
-    for (size_t c = 0; c < rel.schema.ColumnCount(); ++c) {
-      const ValueType t = rel.schema.GetColumn(c).Type();
-      if (t == ValueType::kVarChar || t == ValueType::kArray ||
-          t == ValueType::kStruct || t == ValueType::kNumeric ||
-          t == ValueType::kNull) {
+  for (const Relation* rel : {&left, &right}) {
+    vector<size_t> cols;
+    for (size_t c = 0; rel->uniform_cell_types && c < rel->schema.ColumnCount();
+         ++c) {
+      const VT t = rel->schema.GetColumn(c).Type();
+      if (t == VT::kVarChar || t == VT::kArray || t == VT::kStruct ||
+          t == VT::kNumeric || t == VT::kNull) {
         cols.push_back(c);
       }
     }
-    return cols;
-  };
-  auto has_unsafe_cell = [&](const Relation* rel, size_t begin, size_t end,
-                             const std::vector<size_t>* restricted_cols) {
-    if (restricted_cols != nullptr) {
-      for (size_t r = begin; r < end; ++r) {
-        const Row& row = rel->rows[r];
-        for (const size_t c : *restricted_cols) {
-          if (c < row.values_.size()) {
-            const Value& value = row.values_[c];
-            if (value.type == ValueType::kArray ||
-                value.type == ValueType::kStruct ||
-                value.type == ValueType::kNumeric ||
-                value.IsCaseInsensitive()) {
-              return true;
-            }
-          }
-        }
-      }
-      return false;
-    }
-    for (size_t r = begin; r < end; ++r) {
-      for (const auto& value : rel->rows[r].values_) {
-        if (value.type == ValueType::kArray ||
-            value.type == ValueType::kStruct ||
-            value.type == ValueType::kNumeric || value.IsCaseInsensitive()) {
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-  for (const Relation* relation : {&left, &right}) {
-    if (relation->rows.empty()) {
+    if (rel->rows.empty() || (rel->uniform_cell_types && cols.empty())) {
       continue;
     }
-    const std::vector<size_t> restricted = unsafe_cols_for(*relation);
-    if (relation->uniform_cell_types && restricted.empty()) {
-      continue;
-    }
-    const std::vector<size_t>* restricted_ptr =
-        relation->uniform_cell_types ? &restricted : nullptr;
-    if (left.rows.size() + right.rows.size() >= 16384) {
-      const size_t workers = ParallelWorkerCount(
-          std::max<size_t>(1, relation->rows.size() / 16384));
-      if (workers <= 1) {
-        if (has_unsafe_cell(relation, 0, relation->rows.size(),
-                            restricted_ptr)) {
-          return std::nullopt;
-        }
-        continue;
-      }
-      std::atomic<bool> unsafe{false};
-      const Status st = RunParallelTasks(workers, [&](size_t w) {
-        const size_t begin = relation->rows.size() * w / workers;
-        const size_t end = relation->rows.size() * (w + 1) / workers;
-        if (unsafe.load(std::memory_order_relaxed)) {
-          return;
-        }
-        if (has_unsafe_cell(relation, begin, end, restricted_ptr)) {
+    const size_t workers =
+        (left.rows.size() + right.rows.size() >= 16384)
+            ? ParallelWorkerCount(std::max<size_t>(1, rel->rows.size() / 16384))
+            : 1;
+    std::atomic<bool> unsafe{false};
+    const bool ok = RunPartitionTasks(workers, [&](size_t w) {
+      const size_t end = rel->rows.size() * (w + 1) / workers;
+      for (size_t r = rel->rows.size() * w / workers;
+           r < end && !unsafe.load(std::memory_order_relaxed); ++r) {
+        const auto& vs = rel->rows[r].values_;
+        auto col_bad = [&](size_t c) {
+          return c < vs.size() && IsUnsafeSetCell(vs[c]);
+        };
+        if (rel->uniform_cell_types ? R::any_of(cols, col_bad)
+                                    : R::any_of(vs, IsUnsafeSetCell)) {
           unsafe.store(true, std::memory_order_relaxed);
         }
-      });
-      if (!st.ok() || unsafe.load(std::memory_order_relaxed)) {
-        return std::nullopt;
       }
-    } else {
-      if (has_unsafe_cell(relation, 0, relation->rows.size(), restricted_ptr)) {
-        return std::nullopt;
-      }
+    });
+    if (!ok || unsafe.load(std::memory_order_relaxed)) {
+      return std::nullopt;
     }
   }
-  return std::optional<QueryMemoryCharge>(std::in_place, bytes);
+  return optional<QueryMemoryCharge>(std::in_place, *bytes);
 }
-
-namespace {
-inline uint64_t MixSetHash(uint64_t h) noexcept {
-  h = SplitMix64Finalizer(h);
-  return h == 0 ? 1 : h;
-}
-}  // namespace
 
 Status DistinctResidentRows(Relation& relation) {
-  const size_t n = relation.rows.size();
-  if (n <= 1) {
-    return Status::kSuccess;
-  }
-  const size_t workers = n >= 16384 ? ParallelWorkerCount(n / 16384) : 1;
-  if (workers <= 1) {
-    auto hash = [&](size_t index) {
-      return MixSetHash(DistinctRowHash{}(relation.rows[index]));
-    };
-    auto equal = [&](size_t left, size_t right) {
-      return SetOperationRowEqual{}(relation.rows[left], relation.rows[right]);
-    };
-    std::unordered_set<size_t, decltype(hash), decltype(equal)> seen(0, hash,
-                                                                     equal);
-    seen.reserve(n);
-    std::vector<unsigned char> keep(n);
-    for (size_t i = 0; i < n; ++i) {
-      if ((i & 4095U) == 0U) {
-        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-      }
-      keep[i] = seen.insert(i).second ? 1 : 0;
-    }
-    seen.clear();
-    size_t output = 0;
-    for (size_t i = 0; i < n; ++i) {
-      if (keep[i] == 0) {
-        continue;
-      }
-      if (output != i) {
-        relation.rows[output] = std::move(relation.rows[i]);
-      }
-      ++output;
-    }
-    relation.rows.resize(output);
-    return Status::kSuccess;
-  }
-
-  struct HashedRowRef {
-    size_t row;
-    uint64_t hash;
-  };
-  const size_t partitions =
-      std::min<size_t>(64, std::bit_ceil(std::max<size_t>(2, workers * 4)));
-  const size_t p_mask = partitions - 1;
-  std::vector<std::vector<HashedRowRef>> buckets(workers * partitions);
-  const size_t est_per_bucket = std::max<size_t>(8, n / (workers * partitions));
-  for (auto& b : buckets) {
-    b.reserve(est_per_bucket);
-  }
-  std::atomic<bool> timed_out{false};
-  const Status part_st = RunParallelTasks(workers, [&](size_t w) {
-    const size_t begin = n * w / workers;
-    const size_t end = n * (w + 1) / workers;
-    const size_t base = w * partitions;
-    for (size_t i = begin; i < end; ++i) {
-      if (((i - begin) & 4095U) == 0U &&
-          Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
-        timed_out.store(true, std::memory_order_relaxed);
-        return;
-      }
-      const uint64_t h = MixSetHash(DistinctRowHash{}(relation.rows[i]));
-      buckets[base + ((h >> 32) & p_mask)].push_back(
-          HashedRowRef{.row = i, .hash = h});
-    }
-  });
-  RETURN_IF_FAIL(part_st);
-  if (timed_out.load(std::memory_order_relaxed)) {
-    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-  }
-
-  std::vector<uint8_t> keep(n, 0);
-  std::atomic<size_t> next_p{0};
-  const Status dedup_st = RunParallelTasks(workers, [&](size_t) {
-    SetOperationRowEqual eq;
-    std::vector<HashedRowRef> slots;
-    for (size_t p = next_p.fetch_add(1, std::memory_order_relaxed);
-         p < partitions; p = next_p.fetch_add(1, std::memory_order_relaxed)) {
-      if (Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
-        timed_out.store(true, std::memory_order_relaxed);
-        return;
-      }
-      size_t total = 0;
-      for (size_t w = 0; w < workers; ++w) {
-        total += buckets[(w * partitions) + p].size();
-      }
-      if (total == 0) {
-        continue;
-      }
-      const size_t cap = std::bit_ceil(std::max<size_t>(8, total * 2));
-      const size_t s_mask = cap - 1;
-      slots.assign(cap, HashedRowRef{.row = SIZE_MAX, .hash = 0});
-      for (size_t w = 0; w < workers; ++w) {
-        for (const HashedRowRef& item : buckets[(w * partitions) + p]) {
-          size_t pos = item.hash & s_mask;
-          while (slots[pos].row != SIZE_MAX) {
-            if (slots[pos].hash == item.hash &&
-                eq(relation.rows[slots[pos].row], relation.rows[item.row])) {
-              break;
-            }
-            pos = (pos + 1) & s_mask;
-          }
-          if (slots[pos].row == SIZE_MAX) {
-            slots[pos] = item;
-            keep[item.row] = 1;
-          }
-        }
-      }
-    }
-  });
-  RETURN_IF_FAIL(dedup_st);
-  if (timed_out.load(std::memory_order_relaxed)) {
-    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-  }
-  size_t output = 0;
-  for (size_t i = 0; i < n; ++i) {
-    if (keep[i] == 0) {
-      continue;
-    }
-    if (output != i) {
-      relation.rows[output] = std::move(relation.rows[i]);
-    }
-    ++output;
-  }
-  relation.rows.resize(output);
-  return Status::kSuccess;
+  return relation.rows.size() <= 1
+             ? Status::kSuccess
+             : FilterResidentRows(relation, {}, false, false, true);
 }
 
-// Keep hash keys in their original relations until all membership and
-// multiplicity decisions are complete; moving a row earlier invalidates keys.
 Status ReduceResidentRows(Relation& left, const Relation& right,
                           SetOperationKind operation) {
-  const bool all = operation == SetOperationKind::kIntersectAll ||
-                   operation == SetOperationKind::kExceptAll;
-  const bool intersection = operation == SetOperationKind::kIntersect ||
-                            operation == SetOperationKind::kIntersectAll;
-  const size_t nl = left.rows.size();
-  const size_t nr = right.rows.size();
-  if (nl == 0) {
+  const bool all =
+      operation == SOK::kIntersectAll || operation == SOK::kExceptAll;
+  const bool inter =
+      operation == SOK::kIntersect || operation == SOK::kIntersectAll;
+  if (left.rows.empty() || (right.rows.empty() && !inter && all)) {
     return Status::kSuccess;
   }
-  if (nr == 0) {
-    if (intersection) {
-      left.rows.clear();
-    } else if (!all) {
-      RETURN_IF_FAIL(DistinctResidentRows(left));
-    }
+  if (right.rows.empty() && inter) {
+    left.rows.clear();
     return Status::kSuccess;
   }
-  const size_t workers =
-      (nl + nr) >= 16384 ? ParallelWorkerCount((nl + nr) / 16384) : 1;
-  if (workers <= 1) {
-    auto hash = [](const Row* row) {
-      return MixSetHash(DistinctRowHash{}(*row));
-    };
-    auto equal = [](const Row* a, const Row* b) {
-      return SetOperationRowEqual{}(*a, *b);
-    };
-    std::unordered_map<const Row*, size_t, decltype(hash), decltype(equal)>
-        remaining(0, hash, equal);
-    remaining.reserve(nr);
-    for (const auto& row : right.rows) {
-      ++remaining[&row];
-    }
-    std::unordered_set<const Row*, decltype(hash), decltype(equal)> seen(
-        0, hash, equal);
-    if (!all) {
-      seen.reserve(nl);
-    }
-    std::vector<unsigned char> keep(nl);
-    for (size_t i = 0; i < nl; ++i) {
-      const Row* row = &left.rows[i];
-      const auto found = remaining.find(row);
-      const bool present = found != remaining.end() && found->second != 0;
-      if (all && present) {
-        --found->second;
-      }
-      if (present == intersection && (all || seen.insert(row).second)) {
-        keep[i] = 1;
-      }
-    }
-    remaining.clear();
-    seen.clear();
-    size_t output = 0;
-    for (size_t i = 0; i < nl; ++i) {
-      if (keep[i] != 0) {
-        if (output != i) {
-          left.rows[output] = std::move(left.rows[i]);
-        }
-        ++output;
-      }
-    }
-    left.rows.resize(output);
-    return Status::kSuccess;
-  }
-
-  struct HashedRowRef {
-    size_t row;
-    uint64_t hash;
-  };
-  struct RightSlot {
-    size_t row{SIZE_MAX};
-    uint64_t hash{0};
-    size_t count{0};
-    uint8_t emitted{0};
-  };
-  const size_t partitions =
-      std::min<size_t>(64, std::bit_ceil(std::max<size_t>(2, workers * 4)));
-  const size_t p_mask = partitions - 1;
-  std::vector<std::vector<HashedRowRef>> right_buckets(workers * partitions);
-  std::vector<std::vector<HashedRowRef>> left_buckets(workers * partitions);
-  const Status part_st = RunParallelTasks(workers, [&](size_t w) {
-    const size_t r_begin = nr * w / workers;
-    const size_t r_end = nr * (w + 1) / workers;
-    const size_t l_begin = nl * w / workers;
-    const size_t l_end = nl * (w + 1) / workers;
-    const size_t base = w * partitions;
-    for (size_t i = r_begin; i < r_end; ++i) {
-      const uint64_t h = MixSetHash(DistinctRowHash{}(right.rows[i]));
-      right_buckets[base + ((h >> 32) & p_mask)].push_back(
-          HashedRowRef{.row = i, .hash = h});
-    }
-    for (size_t i = l_begin; i < l_end; ++i) {
-      const uint64_t h = MixSetHash(DistinctRowHash{}(left.rows[i]));
-      left_buckets[base + ((h >> 32) & p_mask)].push_back(
-          HashedRowRef{.row = i, .hash = h});
-    }
-  });
-  RETURN_IF_FAIL(part_st);
-
-  std::vector<uint8_t> keep(nl, 0);
-  std::atomic<size_t> next_p{0};
-  const Status reduce_st = RunParallelTasks(workers, [&](size_t) {
-    SetOperationRowEqual eq;
-    std::vector<RightSlot> slots;
-    for (size_t p = next_p.fetch_add(1, std::memory_order_relaxed);
-         p < partitions; p = next_p.fetch_add(1, std::memory_order_relaxed)) {
-      size_t total_left = 0;
-      size_t total_right = 0;
-      for (size_t w = 0; w < workers; ++w) {
-        total_left += left_buckets[(w * partitions) + p].size();
-        total_right += right_buckets[(w * partitions) + p].size();
-      }
-      if (total_left == 0) {
-        continue;
-      }
-      if (total_right == 0) {
-        if (intersection) {
-          continue;
-        }
-        if (all) {
-          for (size_t w = 0; w < workers; ++w) {
-            for (const HashedRowRef& item :
-                 left_buckets[(w * partitions) + p]) {
-              keep[item.row] = 1;
-            }
-          }
-          continue;
-        }
-        const size_t cap = std::bit_ceil(std::max<size_t>(8, total_left * 2));
-        const size_t s_mask = cap - 1;
-        slots.assign(cap, RightSlot{});
-        for (size_t w = 0; w < workers; ++w) {
-          for (const HashedRowRef& item : left_buckets[(w * partitions) + p]) {
-            size_t pos = item.hash & s_mask;
-            while (slots[pos].row != SIZE_MAX) {
-              if (slots[pos].hash == item.hash &&
-                  eq(left.rows[slots[pos].row], left.rows[item.row])) {
-                break;
-              }
-              pos = (pos + 1) & s_mask;
-            }
-            if (slots[pos].row == SIZE_MAX) {
-              slots[pos] = RightSlot{
-                  .row = item.row, .hash = item.hash, .count = 0, .emitted = 1};
-              keep[item.row] = 1;
-            }
-          }
-        }
-        continue;
-      }
-      const size_t max_entries =
-          total_right + ((!all && !intersection) ? total_left : 0);
-      const size_t cap = std::bit_ceil(std::max<size_t>(8, max_entries * 2));
-      const size_t s_mask = cap - 1;
-      slots.assign(cap, RightSlot{});
-      for (size_t w = 0; w < workers; ++w) {
-        for (const HashedRowRef& item : right_buckets[(w * partitions) + p]) {
-          size_t pos = item.hash & s_mask;
-          while (slots[pos].row != SIZE_MAX) {
-            if (slots[pos].hash == item.hash &&
-                eq(right.rows[slots[pos].row], right.rows[item.row])) {
-              ++slots[pos].count;
-              break;
-            }
-            pos = (pos + 1) & s_mask;
-          }
-          if (slots[pos].row == SIZE_MAX) {
-            slots[pos] = RightSlot{
-                .row = item.row, .hash = item.hash, .count = 1, .emitted = 0};
-          }
-        }
-      }
-      for (size_t w = 0; w < workers; ++w) {
-        for (const HashedRowRef& item : left_buckets[(w * partitions) + p]) {
-          size_t pos = item.hash & s_mask;
-          while (slots[pos].row != SIZE_MAX) {
-            const Row& existing =
-                slots[pos].emitted != 0 && slots[pos].count == 0
-                    ? left.rows[slots[pos].row]
-                    : right.rows[slots[pos].row];
-            if (slots[pos].hash == item.hash &&
-                eq(existing, left.rows[item.row])) {
-              break;
-            }
-            pos = (pos + 1) & s_mask;
-          }
-          if (intersection) {
-            if (slots[pos].row != SIZE_MAX && slots[pos].count != 0) {
-              if (all) {
-                --slots[pos].count;
-                keep[item.row] = 1;
-              } else if (slots[pos].emitted == 0) {
-                slots[pos].emitted = 1;
-                keep[item.row] = 1;
-              }
-            }
-          } else {
-            if (slots[pos].row == SIZE_MAX) {
-              if (!all) {
-                slots[pos] = RightSlot{.row = item.row,
-                                       .hash = item.hash,
-                                       .count = 0,
-                                       .emitted = 1};
-              }
-              keep[item.row] = 1;
-            } else if (all && slots[pos].count == 0) {
-              keep[item.row] = 1;
-            } else if (all && slots[pos].count > 0) {
-              --slots[pos].count;
-            }
-          }
-        }
-      }
-    }
-  });
-  RETURN_IF_FAIL(reduce_st);
-  size_t output = 0;
-  for (size_t i = 0; i < nl; ++i) {
-    if (keep[i] != 0) {
-      if (output != i) {
-        left.rows[output] = std::move(left.rows[i]);
-      }
-      ++output;
-    }
-  }
-  left.rows.resize(output);
-  return Status::kSuccess;
+  return FilterResidentRows(left, right.rows, inter, all, right.rows.empty());
 }
 
 bool TryConcatenateColumnarUnionAll(Relation& left, Relation& right) {
-  if (left.HasSpill() || right.HasSpill() ||
-      left.schema.ColumnCount() != right.schema.ColumnCount()) {
-    return false;
-  }
   const size_t ncols = left.schema.ColumnCount();
-  const size_t left_rows = left.TotalRows();
-  const size_t right_rows = right.TotalRows();
-  if (!left.HasColumnarOnly() && !right.HasColumnarOnly()) {
+  if (left.HasSpill() || right.HasSpill() ||
+      right.schema.ColumnCount() != ncols ||
+      (!left.HasColumnarOnly() && !right.HasColumnarOnly())) {
     return false;
   }
-  const auto merge_counters = [&]() {
+  auto merge_counters = [&]() {
     left.hash_joins += right.hash_joins;
     left.hybrid_hash_joins += right.hybrid_hash_joins;
     left.in_memory_hash_joins += right.in_memory_hash_joins;
@@ -702,2001 +532,766 @@ bool TryConcatenateColumnarUnionAll(Relation& left, Relation& right) {
     left.join_comparisons += right.join_comparisons;
     left.peak_intermediate_rows =
         std::max(left.peak_intermediate_rows, right.peak_intermediate_rows);
-  };
-  if (right_rows == 0) {
-    if (!left.HasColumnarOnly()) {
-      return false;
-    }
-    merge_counters();
     return true;
+  };
+  if (right.TotalRows() == 0) {
+    return left.HasColumnarOnly() && merge_counters();
   }
-  if (left_rows == 0 && right.HasColumnarOnly()) {
-    std::vector<Column> updated_cols;
-    updated_cols.reserve(ncols);
-    bool schema_changed = false;
+  if (left.TotalRows() == 0 && right.HasColumnarOnly()) {
+    vector<VT> ct(ncols);
+    vector<uint8_t> cu(ncols), ci(ncols);
     for (size_t c = 0; c < ncols; ++c) {
-      Column lcol = left.schema.GetColumn(c);
-      const Column& rcol = right.schema.GetColumn(c);
-      if (lcol.Type() == ValueType::kNull && rcol.Type() != ValueType::kNull) {
-        lcol = Column(lcol.Name(), rcol.Type(), lcol.GetConstraint());
-        lcol.SetUnsigned(rcol.IsUnsigned());
-        lcol.SetInterval(rcol.IsInterval());
-        schema_changed = true;
-      } else if ((lcol.Type() != rcol.Type() ||
-                  lcol.IsUnsigned() != rcol.IsUnsigned() ||
-                  lcol.IsInterval() != rcol.IsInterval()) &&
-                 rcol.Type() != ValueType::kNull) {
+      const Column& lc = left.schema.GetColumn(c);
+      const Column& rc = right.schema.GetColumn(c);
+      if (rc.Type() != VT::kNull && lc.Type() != VT::kNull &&
+          (lc.Type() != rc.Type() || lc.IsUnsigned() != rc.IsUnsigned() ||
+           lc.IsInterval() != rc.IsInterval())) {
         return false;
       }
-      updated_cols.push_back(std::move(lcol));
+      ct[c] = rc.Type();
+      cu[c] = rc.IsUnsigned() ? 1 : 0;
+      ci[c] = rc.IsInterval() ? 1 : 0;
     }
-    if (schema_changed) {
-      left.schema = Schema(left.schema.Name(), std::move(updated_cols));
-    }
+    NormalizeSetSchemaTypes(&left, ct, cu, ci, false);
     left.SetColumnarTable(std::move(right.columnar), right.uniform_cell_types);
-    merge_counters();
-    return true;
+    return merge_counters();
   }
   if (!left.HasColumnarOnly() || !right.HasColumnarOnly()) {
     return false;
   }
-  struct ColMeta {
-    bool set{false};
-    ValueType type{ValueType::kNull};
-    bool is_unsigned{false};
-    bool is_interval{false};
-  };
-  std::vector<ColMeta> expected(ncols);
-  const auto inspect_table = [&](const relational_detail::ColumnarTable& tbl) {
-    for (const auto& chunk : tbl.chunks) {
-      if (chunk.rows == 0) {
-        continue;
-      }
-      if (chunk.columns.size() != ncols) {
-        return false;
-      }
-      for (size_t c = 0; c < ncols; ++c) {
-        const auto& col = chunk.columns[c];
-        if (!col.is_uniform) {
-          return false;
-        }
-        if (col.encoding ==
-                relational_detail::ColumnarColumn::Encoding::kConstant &&
-            col.const_is_null) {
-          continue;
-        }
-        if (!expected[c].set) {
-          expected[c] = {.set = true,
-                         .type = col.type,
-                         .is_unsigned = col.is_unsigned,
-                         .is_interval = col.is_interval};
-        } else if (expected[c].type != col.type ||
-                   expected[c].is_unsigned != col.is_unsigned ||
-                   expected[c].is_interval != col.is_interval) {
-          return false;
-        }
-      }
-    }
-    return true;
-  };
-  if (!inspect_table(*left.columnar) || !inspect_table(*right.columnar)) {
+  vector<VT> ct(ncols, VT::kNull);
+  vector<uint8_t> cu(ncols, 0), ci(ncols, 0), seen(ncols, 0);
+  if (!InspectSetTable(left.columnar.get(), ncols, ct, cu, ci, seen, {},
+                       nullptr, true) ||
+      !InspectSetTable(right.columnar.get(), ncols, ct, cu, ci, seen, {},
+                       nullptr, true)) {
     return false;
   }
-  auto merged = std::make_shared<relational_detail::ColumnarTable>();
+  auto merged = std::make_shared<ColumnarTable>();
   merged->chunks.reserve(left.columnar->chunks.size() +
                          right.columnar->chunks.size());
   merged->keepalives.reserve(left.columnar->keepalives.size() +
                              right.columnar->keepalives.size());
-  const auto append_copy =
-      [&](const relational_detail::ColumnarTable& src) -> bool {
-    for (const auto& owner : src.keepalives) {
-      if (owner != nullptr) merged->keepalives.push_back(owner);
+  for (const ColumnarTable* src : {left.columnar.get(), right.columnar.get()}) {
+    for (const auto& owner : src->keepalives) {
+      if (owner != nullptr) {
+        merged->keepalives.push_back(owner);
+      }
     }
-    for (const auto& chunk : src.chunks) {
-      if (chunk.rows == 0) continue;
-      relational_detail::ColumnarChunk dst = chunk;
+    for (const auto& ch : src->chunks) {
+      if (ch.rows == 0) {
+        continue;
+      }
+      ColumnarChunk dst = ch;
       for (size_t c = 0; c < ncols; ++c) {
         auto& col = dst.columns[c];
-        if (expected[c].set &&
-            col.encoding ==
-                relational_detail::ColumnarColumn::Encoding::kConstant &&
+        if (seen[c] != 0U && col.encoding == Enc::kConstant &&
             col.const_is_null &&
-            (col.type != expected[c].type ||
-             col.is_unsigned != expected[c].is_unsigned ||
-             col.is_interval != expected[c].is_interval)) {
-          col.type = expected[c].type;
-          col.is_unsigned = expected[c].is_unsigned;
-          col.is_interval = expected[c].is_interval;
-          col.has_null = (expected[c].type != ValueType::kNull);
+            (col.type != ct[c] || col.is_unsigned != (cu[c] != 0) ||
+             col.is_interval != (ci[c] != 0))) {
+          col.type = ct[c];
+          col.is_unsigned = cu[c] != 0;
+          col.is_interval = ci[c] != 0;
+          col.has_null = (ct[c] != VT::kNull);
         }
       }
-      if (!merged->TryAppendChunk(std::move(dst))) return false;
+      if (!merged->TryAppendChunk(std::move(dst))) {
+        return false;
+      }
     }
-    return true;
-  };
-  if (!append_copy(*left.columnar) || !append_copy(*right.columnar))
-    return false;
-  std::vector<Column> merged_cols;
-  merged_cols.reserve(ncols);
-  bool schema_changed = false;
-  for (size_t c = 0; c < ncols; ++c) {
-    Column col = left.schema.GetColumn(c);
-    if (expected[c].set && col.Type() == ValueType::kNull &&
-        expected[c].type != ValueType::kNull) {
-      col = Column(col.Name(), expected[c].type, col.GetConstraint());
-      col.SetUnsigned(expected[c].is_unsigned);
-      col.SetInterval(expected[c].is_interval);
-      schema_changed = true;
-    }
-    merged_cols.push_back(std::move(col));
   }
-  if (schema_changed) {
-    left.schema = Schema(left.schema.Name(), std::move(merged_cols));
-  }
+  NormalizeSetSchemaTypes(&left, ct, cu, ci, false);
   left.SetColumnarTable(std::move(merged), true);
-  merge_counters();
-  return true;
+  return merge_counters();
 }
 
 namespace {
-
-// Resolves kGathered and checks SQL NULL for zero-copy set-operation hashing
-// and equality. Returns true iff the leaf cell is non-NULL.
-inline bool ResolveNonNullSetLeaf(const ColumnarColumn* col, size_t row_idx,
-                                  const ColumnarColumn** out_leaf,
-                                  size_t* out_row) noexcept {
-  if (col->encoding == ColumnarColumn::Encoding::kGathered) {
-    return col->ResolveLeaf(row_idx, out_leaf, out_row);
-  }
-  if (col->IsNull(row_idx)) {
-    return false;
-  }
-  *out_leaf = col;
-  *out_row = row_idx;
-  return true;
+inline uint64_t HashInt(int64_t v) noexcept {
+  return MixSetHash(static_cast<uint64_t>(v) ^ 0x243f6a8885a308d3ULL);
 }
-
-inline int64_t ReadSetIntLeaf(const ColumnarColumn* leaf,
-                              size_t row_idx) noexcept {
-  switch (leaf->encoding) {
-    case ColumnarColumn::Encoding::kFlat:
-      return leaf->ints[row_idx];
-    case ColumnarColumn::Encoding::kConstant:
-      return leaf->const_int;
-    case ColumnarColumn::Encoding::kDictionary:
-      return leaf->dict != nullptr
-                 ? leaf->dict->IntEntryAt(leaf->DictCodeAt(row_idx))
-                 : 0;
-    case ColumnarColumn::Encoding::kFrameOfReference:
-      return leaf->ForIntAt(row_idx);
-    default:
-      return 0;
-  }
+inline uint64_t HashDouble(double d) noexcept {
+  return MixSetHash((std::isnan(d)
+                         ? 0x7ff8000000000000ULL
+                         : (d == 0.0 ? 0ULL : std::bit_cast<uint64_t>(d))) ^
+                    0x13198a2e03707344ULL);
 }
-
-inline double ReadSetDoubleLeaf(const ColumnarColumn* leaf,
-                                size_t row_idx) noexcept {
-  switch (leaf->encoding) {
-    case ColumnarColumn::Encoding::kFlat:
-      return leaf->doubles[row_idx];
-    case ColumnarColumn::Encoding::kConstant:
-      return leaf->const_double;
-    case ColumnarColumn::Encoding::kDictionary:
-      return leaf->dict != nullptr
-                 ? leaf->dict->DoubleEntries()[leaf->DictCodeAt(row_idx)]
-                 : 0.0;
-    case ColumnarColumn::Encoding::kFrameOfReference:
-      return static_cast<double>(leaf->ForIntAt(row_idx));
-    default:
-      return 0.0;
-  }
+inline uint64_t HashStr(std::string_view sv) noexcept {
+  return MixSetHash(std::hash<std::string_view>{}(sv) ^ 0x517cc1b727220a95ULL);
 }
-
-inline std::string_view ReadSetStringLeaf(const ColumnarColumn* leaf,
-                                          size_t row_idx) noexcept {
-  switch (leaf->encoding) {
-    case ColumnarColumn::Encoding::kFlat:
-      return leaf->strings[row_idx];
-    case ColumnarColumn::Encoding::kConstant:
-      return leaf->const_string;
-    case ColumnarColumn::Encoding::kDictionary:
-      return leaf->dict != nullptr
-                 ? leaf->dict->StringEntryAt(leaf->DictCodeAt(row_idx))
-                 : std::string_view{};
-    default:
-      return {};
-  }
+inline uint64_t MixCellHash(uint64_t h, uint64_t ch) noexcept {
+  return MixSetHash(h ^ (ch + kNullCellHash + (h << 6U) + (h >> 2U)));
 }
-
-struct SetDictHashCache {
-  struct CacheKey {
-    const LSTableColumnDictionary* dict{nullptr};
-    ValueType vt{ValueType::kNull};
-
-    bool operator==(const CacheKey& o) const noexcept {
-      return dict == o.dict && vt == o.vt;
+inline bool IsConstNullCol(const ColumnarColumn& c) noexcept {
+  return c.type == VT::kNull ||
+         (c.encoding == Enc::kConstant && c.const_is_null);
+}
+inline bool ResolveNonNull(const ColumnarColumn& col, size_t r,
+                           const ColumnarColumn** leaf, size_t* lr) noexcept {
+  if (col.encoding == Enc::kGathered) {
+    return col.ResolveLeaf(r, leaf, lr) && (*leaf)->type != VT::kNull;
+  }
+  *leaf = &col;
+  *lr = r;
+  return col.type != VT::kNull && !col.NonGatheredIsNull(r);
+}
+struct DictHashCache {
+  struct Key {
+    const LSTableColumnDictionary* d{nullptr};
+    VT vt{VT::kNull};
+    bool operator==(const Key&) const noexcept = default;
+  };
+  struct Hash {
+    size_t operator()(const Key& k) const noexcept {
+      return reinterpret_cast<uintptr_t>(k.d) ^
+             (static_cast<size_t>(k.vt) * kNullCellHash);
     }
   };
-
-  struct KeyHash {
-    size_t operator()(const CacheKey& k) const noexcept {
-      return reinterpret_cast<uintptr_t>(k.dict) ^
-             (static_cast<size_t>(k.vt) * 0x9e3779b97f4a7c15ULL);
+  std::unordered_map<Key, vector<uint64_t>, Hash> map;
+  Key last_k{};
+  const vector<uint64_t>* last{nullptr};
+  const vector<uint64_t>& Get(const LSTableColumnDictionary* d, VT vt) {
+    const Key k{.d = d, .vt = vt};
+    if (k == last_k && last != nullptr) [[likely]] {
+      return *last;
     }
-  };
-
-  std::unordered_map<CacheKey, std::vector<uint64_t>, KeyHash> hashes_by_dict;
-  const LSTableColumnDictionary* last_dict{nullptr};
-  ValueType last_vt{ValueType::kNull};
-  const std::vector<uint64_t>* last_hashes{nullptr};
-
-  const std::vector<uint64_t>& GetOrBuild(const LSTableColumnDictionary* dict) {
-    return GetOrBuildForType(dict, ValueType::kVarChar);
-  }
-
-  const std::vector<uint64_t>& GetOrBuildForType(
-      const LSTableColumnDictionary* dict, ValueType vt) {
-    if (dict == last_dict && vt == last_vt && last_hashes != nullptr)
-        [[likely]] {
-      return *last_hashes;
-    }
-    const CacheKey key{.dict = dict, .vt = vt};
-    auto it = hashes_by_dict.find(key);
-    if (it == hashes_by_dict.end()) {
-      std::vector<uint64_t> hashes;
-      if (vt == ValueType::kVarChar) {
-        const size_t n = dict->StringEntryCount();
-        hashes.resize(n);
+    auto it = map.find(k);
+    if (it == map.end()) {
+      vector<uint64_t> hs;
+      auto fill = [&](size_t n, auto fn) {
+        hs.resize(n);
         for (size_t i = 0; i < n; ++i) {
-          const std::string_view sv = dict->StringEntryAt(i);
-          hashes[i] = MixSetHash(std::hash<std::string_view>{}(sv) ^
-                                 0x517cc1b727220a95ULL);
+          hs[i] = fn(i);
         }
-      } else if (vt == ValueType::kDouble) {
-        const auto entries = dict->DoubleEntries();
-        hashes.resize(entries.size());
-        for (size_t i = 0; i < entries.size(); ++i) {
-          const double d = entries[i];
-          const uint64_t bits =
-              std::isnan(d) ? 0x7ff8000000000000ULL
-                            : (d == 0.0 ? 0ULL : std::bit_cast<uint64_t>(d));
-          hashes[i] = MixSetHash(bits ^ 0x13198a2e03707344ULL);
-        }
+      };
+      if (vt == VT::kVarChar) {
+        fill(d->StringEntryCount(),
+             [&](size_t i) { return HashStr(d->StringEntryAt(i)); });
+      } else if (vt == VT::kDouble) {
+        const auto es = d->DoubleEntries();
+        fill(es.size(), [&](size_t i) { return HashDouble(es[i]); });
       } else {
-        const auto entries = dict->IntEntries();
-        hashes.resize(entries.size());
-        for (size_t i = 0; i < entries.size(); ++i) {
-          hashes[i] = MixSetHash(static_cast<uint64_t>(entries[i]) ^
-                                 0x243f6a8885a308d3ULL);
-        }
+        const auto es = d->IntEntries();
+        fill(es.size(), [&](size_t i) { return HashInt(es[i]); });
       }
-      it = hashes_by_dict.emplace(key, std::move(hashes)).first;
+      it = map.emplace(k, std::move(hs)).first;
     }
-    last_dict = dict;
-    last_vt = vt;
-    last_hashes = &it->second;
-    return it->second;
+    last_k = k;
+    return *(last = &it->second);
   }
 };
-
-struct SetGatherSlot {
-  const ChunkGatherIndex* gi{nullptr};
-  uint32_t row_idx{0};
-  uint32_t tc{0};
-  uint32_t tr{0};
-};
-
-inline bool ResolveNonNullSetLeafCached(const ColumnarColumn* col,
-                                        size_t row_idx, SetGatherSlot* cache,
-                                        size_t* cache_len,
-                                        const ColumnarColumn** out_leaf,
-                                        size_t* out_row) noexcept {
-  const ColumnarColumn* cur = col;
-  size_t r = row_idx;
-  while (cur->encoding == ColumnarColumn::Encoding::kGathered) {
-    const ChunkGatherIndex* gi = cur->gather_index.get();
-    if (gi == nullptr || gi->source_table == nullptr ||
-        r >= gi->src_rows.size() || r >= gi->src_chunks.size()) {
-      return false;
-    }
-    const auto r32 = static_cast<uint32_t>(r);
-    uint32_t tc = 0;
-    uint32_t tr = ChunkGatherIndex::kNullRow;
-    bool found = false;
-    for (size_t i = 0; i < *cache_len; ++i) {
-      if (cache[i].gi == gi && cache[i].row_idx == r32) {
-        tc = cache[i].tc;
-        tr = cache[i].tr;
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
-      tc = gi->src_chunks[r];
-      tr = gi->src_rows[r];
-      if (*cache_len < 8) {
-        cache[(*cache_len)++] =
-            SetGatherSlot{.gi = gi, .row_idx = r32, .tc = tc, .tr = tr};
-      }
-    }
-    if (tr == ChunkGatherIndex::kNullRow ||
-        tc >= gi->source_table->chunks.size()) {
-      return false;
-    }
-    const ColumnarChunk& sc = gi->source_table->chunks[tc];
-    if (cur->gather_col >= sc.columns.size() || tr >= sc.rows) {
-      return false;
-    }
-    cur = &sc.columns[cur->gather_col];
-    r = tr;
-  }
-  if (cur->type == ValueType::kNull || cur->NonGatheredIsNull(r)) {
-    return false;
-  }
-  *out_leaf = cur;
-  *out_row = r;
-  return true;
-}
-
-inline bool EqualSetCellResolved(const ColumnarColumn* la, size_t lra,
-                                 const ColumnarColumn* lb, size_t lrb,
-                                 ValueType vt) noexcept {
-  if (la->encoding == ColumnarColumn::Encoding::kDictionary &&
-      lb->encoding == ColumnarColumn::Encoding::kDictionary &&
-      la->dict != nullptr && la->dict == lb->dict) {
-    const uint32_t ca = la->DictCodeAt(lra);
-    const uint32_t cb = lb->DictCodeAt(lrb);
-    if (ca == cb) {
+inline bool EqualCell(const ColumnarColumn* a, size_t ra,
+                      const ColumnarColumn* b, size_t rb, VT vt) noexcept {
+  if (a->encoding == Enc::kDictionary && b->encoding == Enc::kDictionary &&
+      a->dict != nullptr && a->dict == b->dict) {
+    if (a->DictCodeAt(ra) == b->DictCodeAt(rb)) {
       return true;
     }
-    if (vt == ValueType::kVarChar && la->dict->bytewise_equality) {
+    if (vt == VT::kVarChar && a->dict->bytewise_equality) {
       return false;
     }
   }
-  switch (vt) {
-    case ValueType::kInt64:
-    case ValueType::kDate:
-      return ReadSetIntLeaf(la, lra) == ReadSetIntLeaf(lb, lrb);
-    case ValueType::kDouble: {
-      const double da = ReadSetDoubleLeaf(la, lra);
-      const double db = ReadSetDoubleLeaf(lb, lrb);
-      return (da == db) || (std::isnan(da) && std::isnan(db));
-    }
-    case ValueType::kVarChar:
-      return ReadSetStringLeaf(la, lra) == ReadSetStringLeaf(lb, lrb);
-    default:
-      return true;
+  if (vt == VT::kInt64 || vt == VT::kDate) {
+    return a->IntAt(ra) == b->IntAt(rb);
   }
+  if (vt == VT::kDouble) {
+    const double da = a->DoubleAt(ra), db = b->DoubleAt(rb);
+    return da == db || (std::isnan(da) && std::isnan(db));
+  }
+  return vt != VT::kVarChar || a->StringAt(ra) == b->StringAt(rb);
 }
-
-struct SetColumnMetadata {
-  std::vector<ValueType> canon_types;
-  std::vector<uint8_t> canon_unsigned;
-  std::vector<uint8_t> left_all_null;
-  std::vector<uint8_t> right_all_null;
-  std::vector<bool> left_may_null;
-  std::vector<bool> right_may_null;
-  size_t ncols{0};
-  size_t left_rows{0};
-  size_t right_rows{0};
+struct ColumnarSetMeta {
+  size_t ncols{0}, total_chunks{0}, total_rows{0};
+  vector<VT> ct;
+  vector<uint8_t> cu, all_null;
+  vector<size_t> rows;
 };
-
-bool InspectSetTableSide(const std::shared_ptr<const ColumnarTable>& tbl,
-                         size_t ncols, std::span<ValueType> canon_types,
-                         std::span<uint8_t> canon_unsigned,
-                         std::vector<uint8_t>* side_all_null,
-                         std::vector<bool>* side_may_null, size_t* out_rows) {
-  if (!tbl) {
-    return true;
-  }
-  for (const ColumnarChunk& chunk : tbl->chunks) {
-    if (chunk.rows == 0) {
-      continue;
-    }
-    if (chunk.columns.size() != ncols) {
+bool InspectColumnarInputs(span<Relation*> inputs, ColumnarSetMeta* m) {
+  m->ncols = inputs.empty() ? 0 : inputs[0]->schema.ColumnCount();
+  m->ct.assign(m->ncols, VT::kNull);
+  m->cu.assign(m->ncols, 0);
+  m->all_null.assign(inputs.size() * m->ncols, 1);
+  m->rows.assign(inputs.size(), 0);
+  for (size_t i = 0; m->ncols > 0 && i < inputs.size(); ++i) {
+    const Relation* rel = inputs[i];
+    const size_t nc = rel->columnar ? rel->columnar->chunks.size() : 0;
+    if (rel->HasSpill() || !rel->rows.empty() || rel->HasSharedRowsOnly() ||
+        rel->schema.ColumnCount() != m->ncols ||
+        m->total_chunks > (1U << 31) - 1 - nc ||
+        !InspectSetTable(rel->columnar.get(), m->ncols, m->ct, m->cu, {}, {},
+                         {m->all_null.data() + (i * m->ncols), m->ncols},
+                         &m->rows[i], false) ||
+        m->total_rows > SIZE_MAX - m->rows[i]) {
       return false;
     }
-    *out_rows += chunk.rows;
-    for (size_t c = 0; c < ncols; ++c) {
-      const ColumnarColumn& col = chunk.columns[c];
-      if (!col.is_uniform || col.is_interval) {
-        return false;
-      }
-      switch (col.type) {
-        case ValueType::kNull:
-        case ValueType::kInt64:
-        case ValueType::kDate:
-        case ValueType::kDouble:
-        case ValueType::kVarChar:
-          break;
-        default:
-          return false;
-      }
-      const bool chunk_all_null =
-          (col.type == ValueType::kNull) ||
-          (col.encoding == ColumnarColumn::Encoding::kConstant &&
-           col.const_is_null);
-      if (!chunk_all_null) {
-        (*side_all_null)[c] = 0;
-        if (canon_types[c] == ValueType::kNull) {
-          canon_types[c] = col.type;
-          canon_unsigned[c] = col.is_unsigned ? 1 : 0;
-        } else if (canon_types[c] != col.type ||
-                   (canon_unsigned[c] != 0) != col.is_unsigned) {
-          return false;
-        }
-      }
-      if (side_may_null != nullptr && (chunk_all_null || col.has_null)) {
-        (*side_may_null)[c] = true;
-      }
-    }
+    m->total_chunks += nc;
+    m->total_rows += m->rows[i];
   }
-  return true;
+  return m->ncols > 0;
 }
-
-bool InspectColumnarSetInputs(const Relation& left, const Relation& right,
-                              SetColumnMetadata* meta) {
-  if (left.HasSpill() || right.HasSpill() || !left.rows.empty() ||
-      !right.rows.empty() || left.HasSharedRowsOnly() ||
-      right.HasSharedRowsOnly()) {
-    return false;
-  }
-  const size_t ncols = left.schema.ColumnCount();
-  if (ncols == 0 || right.schema.ColumnCount() != ncols) {
-    return false;
-  }
-  const size_t total_chunks =
-      (left.columnar ? left.columnar->chunks.size() : 0) +
-      (right.columnar ? right.columnar->chunks.size() : 0);
-  if (total_chunks >= (1U << 31)) {
-    return false;
-  }
-  meta->ncols = ncols;
-  meta->canon_types.assign(ncols, ValueType::kNull);
-  meta->canon_unsigned.assign(ncols, 0);
-  meta->left_all_null.assign(ncols, 1);
-  meta->right_all_null.assign(ncols, 1);
-  meta->left_may_null.assign(ncols, false);
-  meta->right_may_null.assign(ncols, false);
-  meta->left_rows = 0;
-  meta->right_rows = 0;
-
-  return InspectSetTableSide(left.columnar, ncols, meta->canon_types,
-                             meta->canon_unsigned, &meta->left_all_null,
-                             &meta->left_may_null, &meta->left_rows) &&
-         InspectSetTableSide(right.columnar, ncols, meta->canon_types,
-                             meta->canon_unsigned, &meta->right_all_null,
-                             &meta->right_may_null, &meta->right_rows);
-}
-
-void NormalizeSetSchemaTypes(Relation* target,
-                             std::span<const ValueType> canon_types,
-                             std::span<const uint8_t> canon_unsigned) {
-  const size_t ncols = canon_types.size();
-  std::vector<Column> updated_cols;
-  updated_cols.reserve(ncols);
-  bool changed = false;
-  for (size_t c = 0; c < ncols; ++c) {
-    Column col = target->schema.GetColumn(c);
-    if (col.Type() == ValueType::kNull && canon_types[c] != ValueType::kNull) {
-      col.SetType(canon_types[c]);
-      col.SetUnsigned(canon_unsigned[c] != 0);
-      changed = true;
-    }
-    updated_cols.push_back(std::move(col));
-  }
-  if (changed) {
-    target->schema =
-        Schema(target->schema.Name(), std::move(updated_cols),
-               target->schema.KeyColumnIndex(), target->schema.SchemaVersion());
-  }
-}
-
-void NormalizeSetResultSchema(Relation* left, const SetColumnMetadata& meta) {
-  NormalizeSetSchemaTypes(left, meta.canon_types, meta.canon_unsigned);
-}
-
-// Compact zero-copy hash table mapping a (global_chunk_idx, row_idx) exemplar
-// to a multiplicity counter using cache-friendly 8-byte open-addressed slots.
 class ColumnarSetHashTable {
  public:
   struct Ref {
     uint64_t hash;
-    uint32_t chunk_idx;
-    uint32_t row_idx;
+    uint32_t ci, ri;
   };
-
   struct Entry {
     uint64_t hash;
-    uint32_t chunk_idx;
-    uint32_t row_idx;
-    uint32_t count;
+    uint32_t ci, ri, count;
   };
-
   struct Slot {
-    uint32_t hash_hi{0};
-    uint32_t entry_plus_one{0};
+    uint32_t hi{0}, ep1{0};
   };
-
-  ColumnarSetHashTable(std::span<const ColumnarChunk* const> all_chunks,
-                       std::span<const ValueType> canon_types,
-                       size_t expected_entries)
-      : all_chunks_(all_chunks), canon_types_(canon_types) {
-    size_t cap = 16;
-    const size_t min_cap = (expected_entries * 2) + 8;
-    while (cap < min_cap) {
-      cap <<= 1U;
-    }
-    slots_.resize(cap);
-    entries_.reserve(expected_entries);
+  ColumnarSetHashTable(span<const ColumnarChunk* const> chunks,
+                       span<const VT> ct, size_t expected)
+      : chunks_(chunks), ct_(ct) {
+    slots_.resize(std::bit_ceil(std::max<size_t>(16, (expected * 2) + 8)));
+    entries_.reserve(expected);
   }
-
-  Entry* FindOrInsert(const Ref& ref, bool* inserted) {
+  std::pair<Entry*, bool> Insert(const Ref& ref) {
     if (entries_.size() * 2 >= slots_.size()) {
-      Rehash(slots_.size() * 2);
-    }
-    const size_t mask = slots_.size() - 1;
-    const uint32_t tag = HashHi(ref.hash);
-    size_t idx = ProbeStart(ref.hash, mask);
-    while (true) {
-      const Slot& s = slots_[idx];
-      if (s.entry_plus_one == 0) {
-        const auto entry_idx = static_cast<uint32_t>(entries_.size());
-        entries_.push_back(Entry{.hash = ref.hash,
-                                 .chunk_idx = ref.chunk_idx,
-                                 .row_idx = ref.row_idx,
-                                 .count = 1});
-        slots_[idx] = Slot{.hash_hi = tag, .entry_plus_one = entry_idx + 1};
-        *inserted = true;
-        return &entries_[entry_idx];
-      }
-      if (s.hash_hi == tag) {
-        Entry& e = entries_[s.entry_plus_one - 1];
-        if (e.hash == ref.hash &&
-            RowsEqual(ref.chunk_idx, ref.row_idx, e.chunk_idx, e.row_idx)) {
-          *inserted = false;
-          return &e;
+      vector<Slot> next(slots_.size() * 2);
+      const size_t mask = next.size() - 1;
+      for (const Slot& s : slots_) {
+        if (s.ep1 != 0) {
+          size_t idx = Probe(entries_[s.ep1 - 1].hash, mask);
+          while (next[idx].ep1 != 0) {
+            idx = (idx + 1) & mask;
+          }
+          next[idx] = s;
         }
       }
-      idx = (idx + 1) & mask;
+      slots_ = std::move(next);
     }
+    const size_t idx = FindSlot(ref);
+    if (slots_[idx].ep1 != 0) {
+      return {&entries_[slots_[idx].ep1 - 1], false};
+    }
+    const auto ei = static_cast<uint32_t>(entries_.size());
+    entries_.push_back({ref.hash, ref.ci, ref.ri, 1});
+    slots_[idx] = {.hi = static_cast<uint32_t>(ref.hash >> 32U), .ep1 = ei + 1};
+    return {&entries_[ei], true};
   }
-
   Entry* Find(const Ref& ref) {
-    const size_t mask = slots_.size() - 1;
-    const uint32_t tag = HashHi(ref.hash);
-    size_t idx = ProbeStart(ref.hash, mask);
-    while (true) {
-      const Slot& s = slots_[idx];
-      if (s.entry_plus_one == 0) {
-        return nullptr;
-      }
-      if (s.hash_hi == tag) {
-        Entry& e = entries_[s.entry_plus_one - 1];
-        if (e.hash == ref.hash &&
-            RowsEqual(ref.chunk_idx, ref.row_idx, e.chunk_idx, e.row_idx)) {
-          return &e;
-        }
-      }
-      idx = (idx + 1) & mask;
-    }
+    const uint32_t ep1 = slots_[FindSlot(ref)].ep1;
+    return ep1 == 0 ? nullptr : &entries_[ep1 - 1];
   }
 
  private:
-  [[nodiscard]] static constexpr uint32_t HashHi(uint64_t hash) noexcept {
-    return static_cast<uint32_t>(hash >> 32U);
+  static size_t Probe(uint64_t h, size_t mask) noexcept {
+    return static_cast<size_t>((h >> 6U) ^ (h >> 32U) ^ h) & mask;
   }
-
-  [[nodiscard]] static size_t ProbeStart(uint64_t hash, size_t mask) noexcept {
-    return static_cast<size_t>((hash >> 6U) ^ (hash >> 32U) ^ hash) & mask;
+  [[nodiscard]] size_t FindSlot(const Ref& ref) const noexcept {
+    const size_t mask = slots_.size() - 1;
+    const auto tag = static_cast<uint32_t>(ref.hash >> 32U);
+    size_t idx = Probe(ref.hash, mask);
+    while (slots_[idx].ep1 != 0) {
+      const Entry& e = entries_[slots_[idx].ep1 - 1];
+      if (slots_[idx].hi == tag && e.hash == ref.hash &&
+          RowsEqual(ref.ci, ref.ri, e.ci, e.ri)) {
+        break;
+      }
+      idx = (idx + 1) & mask;
+    }
+    return idx;
   }
-
-  [[nodiscard]] bool RowsEqual(uint32_t chunk_a, uint32_t ra, uint32_t chunk_b,
+  [[nodiscard]] bool RowsEqual(uint32_t ca, uint32_t ra, uint32_t cb,
                                uint32_t rb) const noexcept {
-    const ColumnarChunk& ca = *all_chunks_[chunk_a];
-    const ColumnarChunk& cb = *all_chunks_[chunk_b];
-    const size_t ncols = canon_types_.size();
-    std::array<SetGatherSlot, 8> ga_cache{};
-    size_t ga_len = 0;
-    std::array<SetGatherSlot, 8> gb_cache{};
-    size_t gb_len = 0;
-    for (size_t c = 0; c < ncols; ++c) {
-      if (canon_types_[c] == ValueType::kNull) {
+    for (size_t c = 0; c < ct_.size(); ++c) {
+      if (ct_[c] == VT::kNull) {
         continue;
       }
-      const ColumnarColumn* la = nullptr;
-      const ColumnarColumn* lb = nullptr;
-      size_t lra = 0;
-      size_t lrb = 0;
-      const bool na = !ResolveNonNullSetLeafCached(
-          &ca.columns[c], ra, ga_cache.data(), &ga_len, &la, &lra);
-      const bool nb = !ResolveNonNullSetLeafCached(
-          &cb.columns[c], rb, gb_cache.data(), &gb_len, &lb, &lrb);
-      if (na || nb) {
-        if (na != nb) {
-          return false;
-        }
-        continue;
-      }
-      if (!EqualSetCellResolved(la, lra, lb, lrb, canon_types_[c])) {
+      const ColumnarColumn *la = nullptr, *lb = nullptr;
+      size_t lra = 0, lrb = 0;
+      const bool na = !ResolveNonNull(chunks_[ca]->columns[c], ra, &la, &lra);
+      const bool nb = !ResolveNonNull(chunks_[cb]->columns[c], rb, &lb, &lrb);
+      if (na != nb || (!na && !EqualCell(la, lra, lb, lrb, ct_[c]))) {
         return false;
       }
     }
     return true;
   }
-
-  void Rehash(size_t new_cap) {
-    std::vector<Slot> new_slots(new_cap);
-    const size_t mask = new_cap - 1;
-    for (const Slot& s : slots_) {
-      if (s.entry_plus_one == 0) {
-        continue;
-      }
-      const uint64_t h = entries_[s.entry_plus_one - 1].hash;
-      size_t idx = ProbeStart(h, mask);
-      while (new_slots[idx].entry_plus_one != 0) {
-        idx = (idx + 1) & mask;
-      }
-      new_slots[idx] = s;
-    }
-    slots_ = std::move(new_slots);
-  }
-
-  std::span<const ColumnarChunk* const> all_chunks_;
-  std::span<const ValueType> canon_types_;
-  std::vector<Slot> slots_;
-  std::vector<Entry> entries_;
+  span<const ColumnarChunk* const> chunks_;
+  span<const VT> ct_;
+  vector<Slot> slots_;
+  vector<Entry> entries_;
 };
-
-inline uint64_t HashSetCellResolved(const ColumnarColumn* leaf, size_t lr,
-                                    ValueType vt,
-                                    SetDictHashCache* dict_cache) {
-  switch (vt) {
-    case ValueType::kInt64:
-    case ValueType::kDate:
-      if (leaf->encoding == ColumnarColumn::Encoding::kDictionary &&
-          leaf->dict != nullptr) {
-        const uint32_t code = leaf->DictCodeAt(lr);
-        const auto& hashes = dict_cache->GetOrBuildForType(leaf->dict, vt);
-        if (code < hashes.size()) [[likely]] {
-          return hashes[code];
-        }
-      }
-      return MixSetHash(static_cast<uint64_t>(ReadSetIntLeaf(leaf, lr)) ^
-                        0x243f6a8885a308d3ULL);
-    case ValueType::kDouble: {
-      if (leaf->encoding == ColumnarColumn::Encoding::kDictionary &&
-          leaf->dict != nullptr) {
-        const uint32_t code = leaf->DictCodeAt(lr);
-        const auto& hashes = dict_cache->GetOrBuildForType(leaf->dict, vt);
-        if (code < hashes.size()) [[likely]] {
-          return hashes[code];
-        }
-      }
-      const double d = ReadSetDoubleLeaf(leaf, lr);
-      const uint64_t bits =
-          std::isnan(d) ? 0x7ff8000000000000ULL
-                        : (d == 0.0 ? 0ULL : std::bit_cast<uint64_t>(d));
-      return MixSetHash(bits ^ 0x13198a2e03707344ULL);
+inline uint64_t HashCell(const ColumnarColumn* leaf, size_t lr, VT vt,
+                         DictHashCache* dc) {
+  if (leaf->encoding == Enc::kDictionary && leaf->dict != nullptr &&
+      (vt == VT::kInt64 || vt == VT::kDate || vt == VT::kDouble ||
+       vt == VT::kVarChar)) {
+    const uint32_t code = leaf->DictCodeAt(lr);
+    const auto& hs = dc->Get(leaf->dict, vt);
+    if (code < hs.size()) [[likely]] {
+      return hs[code];
     }
-    case ValueType::kVarChar: {
-      if (leaf->encoding == ColumnarColumn::Encoding::kDictionary &&
-          leaf->dict != nullptr) {
-        const uint32_t code = leaf->DictCodeAt(lr);
-        const auto& hashes = dict_cache->GetOrBuildForType(leaf->dict, vt);
-        if (code < hashes.size()) [[likely]] {
-          return hashes[code];
-        }
-      }
-      const std::string_view sv = ReadSetStringLeaf(leaf, lr);
-      return MixSetHash(std::hash<std::string_view>{}(sv) ^
-                        0x517cc1b727220a95ULL);
-    }
-    default:
-      return 0x9e3779b97f4a7c15ULL;
   }
+  return (vt == VT::kInt64 || vt == VT::kDate)
+             ? HashInt(leaf->IntAt(lr))
+             : (vt == VT::kDouble
+                    ? HashDouble(leaf->DoubleAt(lr))
+                    : (vt == VT::kVarChar ? HashStr(leaf->StringAt(lr))
+                                          : kNullCellHash));
 }
-
-void HashColumnarSetSlice(const ColumnarChunk& chunk, uint32_t row_begin,
-                          uint32_t row_end,
-                          std::span<const ValueType> canon_types,
-                          SetDictHashCache* dict_cache,
-                          std::vector<uint64_t>* row_hashes) {
-  constexpr uint64_t kNullCellHash = 0x9e3779b97f4a7c15ULL;
-  auto mix_one = [](uint64_t h, uint64_t ch) noexcept {
-    return MixSetHash(h ^ (ch + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U)));
-  };
-  const size_t n = row_end - row_begin;
+void HashColumnarSlice(const ColumnarChunk& chunk, uint32_t begin, uint32_t end,
+                       span<const VT> ct, DictHashCache* dc,
+                       vector<uint64_t>* row_hashes) {
+  const size_t n = end - begin;
   row_hashes->assign(n, kNullCellHash);
   uint64_t* hr = row_hashes->data();
-  const size_t ncols = canon_types.size();
-
-  for (size_t c = 0; c < ncols; ++c) {
-    const ValueType vt = canon_types[c];
-    if (vt == ValueType::kNull) {
+  for (size_t c = 0; c < ct.size(); ++c) {
+    const VT vt = ct[c];
+    if (vt == VT::kNull) {
       for (size_t i = 0; i < n; ++i) {
         hr[i] = MixSetHash(hr[i] ^ kNullCellHash);
       }
       continue;
     }
     const ColumnarColumn& col = chunk.columns[c];
-    if (col.type == ValueType::kNull ||
-        (col.encoding == ColumnarColumn::Encoding::kConstant &&
-         col.const_is_null)) {
+    const uint8_t* nulls = (col.has_null && !col.nulls.empty())
+                               ? col.nulls.data() + begin
+                               : nullptr;
+    auto mix = [&](auto fn) {
       for (size_t i = 0; i < n; ++i) {
-        hr[i] = mix_one(hr[i], kNullCellHash);
+        hr[i] = MixCellHash(hr[i], fn(i));
       }
-      continue;
-    }
-    if (col.encoding == ColumnarColumn::Encoding::kConstant) {
-      uint64_t ch = kNullCellHash;
-      switch (vt) {
-        case ValueType::kInt64:
-        case ValueType::kDate:
-          ch = MixSetHash(static_cast<uint64_t>(col.const_int) ^
-                          0x243f6a8885a308d3ULL);
-          break;
-        case ValueType::kDouble: {
-          const double d = col.const_double;
-          const uint64_t bits =
-              std::isnan(d) ? 0x7ff8000000000000ULL
-                            : (d == 0.0 ? 0ULL : std::bit_cast<uint64_t>(d));
-          ch = MixSetHash(bits ^ 0x13198a2e03707344ULL);
-          break;
-        }
-        case ValueType::kVarChar:
-          ch = MixSetHash(std::hash<std::string_view>{}(col.const_string) ^
-                          0x517cc1b727220a95ULL);
-          break;
-        default:
-          break;
-      }
-      for (size_t i = 0; i < n; ++i) {
-        hr[i] = mix_one(hr[i], ch);
-      }
-      continue;
-    }
-    if (col.encoding == ColumnarColumn::Encoding::kFlat) {
-      const bool check_null = col.has_null && !col.nulls.empty();
-      const uint8_t* nulls =
-          check_null ? col.nulls.data() + row_begin : nullptr;
-      switch (vt) {
-        case ValueType::kInt64:
-        case ValueType::kDate: {
-          const int64_t* vals = col.ints.data() + row_begin;
-          if (!check_null) {
-            for (size_t i = 0; i < n; ++i) {
-              const uint64_t ch = MixSetHash(static_cast<uint64_t>(vals[i]) ^
-                                             0x243f6a8885a308d3ULL);
-              hr[i] = mix_one(hr[i], ch);
-            }
-          } else {
-            for (size_t i = 0; i < n; ++i) {
-              const uint64_t ch =
-                  nulls[i] != 0 ? kNullCellHash
-                                : MixSetHash(static_cast<uint64_t>(vals[i]) ^
-                                             0x243f6a8885a308d3ULL);
-              hr[i] = mix_one(hr[i], ch);
-            }
-          }
-          break;
-        }
-        case ValueType::kDouble: {
-          const double* vals = col.doubles.data() + row_begin;
-          if (!check_null) {
-            for (size_t i = 0; i < n; ++i) {
-              const double d = vals[i];
-              const uint64_t bits =
-                  std::isnan(d)
-                      ? 0x7ff8000000000000ULL
-                      : (d == 0.0 ? 0ULL : std::bit_cast<uint64_t>(d));
-              const uint64_t ch = MixSetHash(bits ^ 0x13198a2e03707344ULL);
-              hr[i] = mix_one(hr[i], ch);
-            }
-          } else {
-            for (size_t i = 0; i < n; ++i) {
-              uint64_t ch = kNullCellHash;
-              if (nulls[i] == 0) {
-                const double d = vals[i];
-                const uint64_t bits =
-                    std::isnan(d)
-                        ? 0x7ff8000000000000ULL
-                        : (d == 0.0 ? 0ULL : std::bit_cast<uint64_t>(d));
-                ch = MixSetHash(bits ^ 0x13198a2e03707344ULL);
-              }
-              hr[i] = mix_one(hr[i], ch);
-            }
-          }
-          break;
-        }
-        case ValueType::kVarChar: {
-          const std::string_view* vals = col.strings.data() + row_begin;
-          if (!check_null) {
-            for (size_t i = 0; i < n; ++i) {
-              const uint64_t ch =
-                  MixSetHash(std::hash<std::string_view>{}(vals[i]) ^
-                             0x517cc1b727220a95ULL);
-              hr[i] = mix_one(hr[i], ch);
-            }
-          } else {
-            for (size_t i = 0; i < n; ++i) {
-              const uint64_t ch =
-                  nulls[i] != 0
-                      ? kNullCellHash
-                      : MixSetHash(std::hash<std::string_view>{}(vals[i]) ^
-                                   0x517cc1b727220a95ULL);
-              hr[i] = mix_one(hr[i], ch);
-            }
-          }
-          break;
-        }
-        default:
-          break;
-      }
-      continue;
-    }
-    if (col.encoding == ColumnarColumn::Encoding::kDictionary &&
-        col.dict != nullptr) {
-      const auto& hashes = dict_cache->GetOrBuildForType(col.dict, vt);
-      const size_t nhashes = hashes.size();
-      const bool check_null = col.has_null && !col.nulls.empty();
-      const uint8_t* nulls =
-          check_null ? col.nulls.data() + row_begin : nullptr;
-      if (!check_null) {
-        for (size_t i = 0; i < n; ++i) {
-          const uint32_t code = col.DictCodeAt(row_begin + i);
-          const uint64_t ch =
-              (code != ColumnarColumn::kNullDictCode && code < nhashes)
-                  ? hashes[code]
-                  : kNullCellHash;
-          hr[i] = mix_one(hr[i], ch);
-        }
+    };
+    auto mix_n = [&](auto fn) {
+      if (nulls == nullptr) {
+        mix(fn);
       } else {
-        for (size_t i = 0; i < n; ++i) {
-          uint64_t ch = kNullCellHash;
-          if (nulls[i] == 0) {
-            const uint32_t code = col.DictCodeAt(row_begin + i);
-            if (code != ColumnarColumn::kNullDictCode && code < nhashes) {
-              ch = hashes[code];
-            }
-          }
-          hr[i] = mix_one(hr[i], ch);
-        }
+        mix([&](size_t i) { return nulls[i] ? kNullCellHash : fn(i); });
       }
-      continue;
-    }
-    if (col.encoding == ColumnarColumn::Encoding::kGathered) {
-      const ChunkGatherIndex* gi = col.gather_index.get();
-      if (gi == nullptr || gi->source_table == nullptr ||
-          row_end > gi->src_rows.size() || row_end > gi->src_chunks.size()) {
-        for (size_t i = 0; i < n; ++i) {
-          hr[i] = mix_one(hr[i], kNullCellHash);
-        }
-        continue;
-      }
-      const uint32_t* tc_ptr = gi->src_chunks.data() + row_begin;
-      const uint32_t* tr_ptr = gi->src_rows.data() + row_begin;
-      const ColumnarChunk* src_chunks = gi->source_table->chunks.data();
-      const size_t num_src_chunks = gi->source_table->chunks.size();
-      const uint32_t gcol = col.gather_col;
-      for (size_t i = 0; i < n; ++i) {
-        const uint32_t tc = tc_ptr[i];
-        const uint32_t tr = tr_ptr[i];
-        uint64_t ch = kNullCellHash;
-        if (tr != ChunkGatherIndex::kNullRow && tc < num_src_chunks)
-            [[likely]] {
-          const ColumnarChunk& sc = src_chunks[tc];
-          if (gcol < sc.columns.size() && tr < sc.rows) [[likely]] {
-            const ColumnarColumn* leaf = &sc.columns[gcol];
-            size_t lr = tr;
-            while (leaf->encoding == ColumnarColumn::Encoding::kGathered)
-                [[unlikely]] {
-              const ChunkGatherIndex* ngi = leaf->gather_index.get();
-              if (ngi == nullptr || ngi->source_table == nullptr ||
-                  lr >= ngi->src_rows.size() || lr >= ngi->src_chunks.size()) {
-                leaf = nullptr;
-                break;
-              }
-              const uint32_t ntc = ngi->src_chunks[lr];
-              const uint32_t ntr = ngi->src_rows[lr];
-              if (ntr == ChunkGatherIndex::kNullRow ||
-                  ntc >= ngi->source_table->chunks.size()) {
-                leaf = nullptr;
-                break;
-              }
-              const ColumnarChunk& nsc = ngi->source_table->chunks[ntc];
-              if (leaf->gather_col >= nsc.columns.size() || ntr >= nsc.rows) {
-                leaf = nullptr;
-                break;
-              }
-              leaf = &nsc.columns[leaf->gather_col];
-              lr = ntr;
-            }
-            if (leaf != nullptr && leaf->type != ValueType::kNull &&
-                !leaf->NonGatheredIsNull(lr)) {
-              ch = HashSetCellResolved(leaf, lr, vt, dict_cache);
-            }
-          }
-        }
-        hr[i] = mix_one(hr[i], ch);
-      }
-      continue;
-    }
-    for (size_t i = 0; i < n; ++i) {
-      const ColumnarColumn* leaf = nullptr;
-      size_t lr = 0;
-      const uint64_t ch = ResolveNonNullSetLeaf(&col, row_begin + i, &leaf, &lr)
-                              ? HashSetCellResolved(leaf, lr, vt, dict_cache)
-                              : kNullCellHash;
-      hr[i] = mix_one(hr[i], ch);
+    };
+    if (IsConstNullCol(col) || col.encoding == Enc::kConstant) {
+      const uint64_t ch =
+          IsConstNullCol(col) ? kNullCellHash : HashCell(&col, 0, vt, dc);
+      mix([ch](size_t) { return ch; });
+    } else if (col.encoding == Enc::kFlat &&
+               (vt == VT::kInt64 || vt == VT::kDate)) {
+      const int64_t* v = col.ints.data() + begin;
+      mix_n([v](size_t i) { return HashInt(v[i]); });
+    } else if (col.encoding == Enc::kFlat && vt == VT::kDouble) {
+      const double* v = col.doubles.data() + begin;
+      mix_n([v](size_t i) { return HashDouble(v[i]); });
+    } else if (col.encoding == Enc::kFlat && vt == VT::kVarChar) {
+      const std::string_view* v = col.strings.data() + begin;
+      mix_n([v](size_t i) { return HashStr(v[i]); });
+    } else if (col.encoding == Enc::kDictionary && col.dict != nullptr) {
+      const auto& hs = dc->Get(col.dict, vt);
+      mix_n([&](size_t i) {
+        const uint32_t code = col.DictCodeAt(begin + i);
+        return (code != ColumnarColumn::kNullDictCode && code < hs.size())
+                   ? hs[code]
+                   : kNullCellHash;
+      });
+    } else {
+      mix([&](size_t i) {
+        const ColumnarColumn* leaf = nullptr;
+        size_t lr = 0;
+        return ResolveNonNull(col, begin + i, &leaf, &lr)
+                   ? HashCell(leaf, lr, vt, dc)
+                   : kNullCellHash;
+      });
     }
   }
 }
 
-// Precomputed per-column fast-gather mode for MaterializeSetChunk:
-// 0 = general tile-cached path, 1 = flat non-null, 2 = flat nullable,
-// 3 = 1-hop kGathered -> kFlat uniform,
-// 4 = flat or 1..2-hop kGathered -> kFlat uniform.
-std::vector<uint8_t> ClassifySetMaterializeColumns(
-    const ColumnarTable& src_tbl, std::span<const uint8_t> side_all_null,
-    std::span<const ValueType> canon_types) {
-  const size_t ncols = canon_types.size();
-  std::vector<uint8_t> modes(ncols, 0);
-  const auto& chunks = src_tbl.chunks;
-  if (chunks.empty()) {
-    return modes;
+template <auto Vec, auto At>
+void FillMaterializedColumn(const vector<ColumnarChunk>& chunks, size_t c,
+                            span<const RowPair> refs, uint8_t mode,
+                            ColumnarColumn& dst) {
+  auto& vec = dst.*Vec;
+  using T = typename std::remove_reference_t<decltype(vec)>::value_type;
+  vec.resize(refs.size());
+  T* __restrict__ out = vec.data();
+  if (mode == 1) {
+    for (size_t i = 0; i < refs.size(); ++i) {
+      out[i] = (chunks[refs[i].first].columns[c].*Vec)[refs[i].second];
+    }
+    return;
   }
-  for (size_t c = 0; c < ncols; ++c) {
-    if (side_all_null[c] != 0) {
+  auto mark_null = [&](size_t i) {
+    if (!dst.has_null) {
+      dst.has_null = true;
+      dst.nulls.assign(refs.size(), 0);
+    }
+    dst.nulls[i] = 1;
+    out[i] = T{};
+  };
+  for (size_t i = 0; i < refs.size(); ++i) {
+    const auto [ci, ri] = refs[i];
+    const ColumnarColumn& sc = chunks[ci].columns[c];
+    if (mode == 2) {
+      if (sc.has_null && !sc.nulls.empty() && sc.nulls[ri] != 0) [[unlikely]] {
+        mark_null(i);
+      } else {
+        out[i] = (sc.*Vec)[ri];
+      }
+    } else {
+      const ColumnarColumn* leaf = nullptr;
+      size_t lr = 0;
+      if (ResolveNonNull(sc, ri, &leaf, &lr)) [[likely]] {
+        out[i] = (leaf->*At)(lr);
+      } else {
+        mark_null(i);
+      }
+    }
+  }
+}
+bool AppendMaterializedSide(const std::shared_ptr<const ColumnarTable>& src_tbl,
+                            vector<vector<RowPair>>& part_refs,
+                            span<const uint8_t> all_null, span<const VT> ct,
+                            span<const uint8_t> cu, ColumnarTable* out_table) {
+  size_t total = 0;
+  for (const auto& r : part_refs) {
+    total += r.size();
+  }
+  if (total == 0) {
+    return true;
+  }
+  vector<RowPair> flat;
+  flat.reserve(total);
+  for (auto& r : part_refs) {
+    flat.insert(flat.end(), r.begin(), r.end());
+    vector<RowPair>{}.swap(r);
+  }
+  // 0 = ResolveNonNull + *At, 1 = flat non-null, 2 = flat nullable.
+  vector<uint8_t> modes(ct.size(), 0);
+  for (size_t c = 0; !src_tbl->chunks.empty() && c < ct.size(); ++c) {
+    const VT vt = ct[c];
+    if (all_null[c] != 0U || vt == VT::kNull) {
       continue;
     }
-    const ValueType vt = canon_types[c];
-    if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
-        vt != ValueType::kDouble) {
-      continue;
-    }
-    bool all_flat = true;
-    bool any_null = false;
-    bool all_1hop = true;
-    bool all_2hop_or_less = true;
-    struct LeafColKey {
-      const ColumnarTable* table{nullptr};
-      size_t col{0};
-      bool operator==(const LeafColKey&) const = default;
-    };
-    struct LeafColKeyHash {
-      size_t operator()(const LeafColKey& k) const noexcept {
-        return std::hash<const ColumnarTable*>{}(k.table) ^
-               (std::hash<size_t>{}(k.col) * 0x9e3779b97f4a7c15ULL);
-      }
-    };
-    std::unordered_map<LeafColKey, bool, LeafColKeyHash> verified_leaf_cols;
-    std::unordered_map<LeafColKey, bool, LeafColKeyHash> verified_mid_cols;
-    auto verify_flat_table_col = [&](const ColumnarTable* tbl,
-                                     size_t col) -> bool {
-      const LeafColKey key{.table = tbl, .col = col};
-      if (const auto it = verified_leaf_cols.find(key);
-          it != verified_leaf_cols.end()) {
-        return it->second;
-      }
-      bool ok = true;
-      for (const ColumnarChunk& sch : tbl->chunks) {
-        if (sch.rows == 0) {
-          continue;
-        }
-        if (col >= sch.columns.size()) {
-          ok = false;
-          break;
-        }
-        const ColumnarColumn& leaf = sch.columns[col];
-        if (!leaf.IsFlat() || !leaf.is_uniform || leaf.type != vt) {
-          ok = false;
-          break;
-        }
-      }
-      verified_leaf_cols.emplace(key, ok);
-      return ok;
-    };
-    for (const ColumnarChunk& ch : chunks) {
+    bool ok = true, nulls = false;
+    for (const ColumnarChunk& ch : src_tbl->chunks) {
       if (ch.rows == 0) {
         continue;
       }
       const ColumnarColumn& sc = ch.columns[c];
-      if (all_flat) {
-        if (!sc.IsFlat() || !sc.is_uniform || sc.type != vt) {
-          all_flat = false;
-        } else if (sc.has_null) {
-          any_null = true;
-        }
-      }
-      if (all_1hop) {
-        if (sc.encoding != ColumnarColumn::Encoding::kGathered ||
-            sc.gather_index == nullptr ||
-            sc.gather_index->source_table == nullptr ||
-            sc.gather_index->src_rows.size() < ch.rows ||
-            sc.gather_index->src_chunks.size() < ch.rows) {
-          all_1hop = false;
-        } else {
-          if (!verify_flat_table_col(sc.gather_index->source_table.get(),
-                                     sc.gather_col)) {
-            all_1hop = false;
-          }
-        }
-      }
-      if (all_2hop_or_less) {
-        if (sc.IsFlat() && sc.is_uniform && sc.type == vt) {
-          // ok
-        } else if (sc.encoding == ColumnarColumn::Encoding::kGathered &&
-                   sc.gather_index != nullptr &&
-                   sc.gather_index->source_table != nullptr &&
-                   sc.gather_index->src_rows.size() >= ch.rows &&
-                   sc.gather_index->src_chunks.size() >= ch.rows) {
-          const ColumnarTable* mtbl = sc.gather_index->source_table.get();
-          const size_t mcol = sc.gather_col;
-          const LeafColKey mkey{.table = mtbl, .col = mcol};
-          if (const auto mit = verified_mid_cols.find(mkey);
-              mit != verified_mid_cols.end()) {
-            if (!mit->second) {
-              all_2hop_or_less = false;
-            }
-          } else {
-            bool mid_ok = true;
-            for (const ColumnarChunk& mch : mtbl->chunks) {
-              if (mch.rows == 0) {
-                continue;
-              }
-              if (mcol >= mch.columns.size()) {
-                mid_ok = false;
-                break;
-              }
-              const ColumnarColumn& mc = mch.columns[mcol];
-              if (mc.IsFlat() && mc.is_uniform && mc.type == vt) {
-                continue;
-              }
-              if (mc.encoding == ColumnarColumn::Encoding::kGathered &&
-                  mc.gather_index != nullptr &&
-                  mc.gather_index->source_table != nullptr &&
-                  mc.gather_index->src_rows.size() >= mch.rows &&
-                  mc.gather_index->src_chunks.size() >= mch.rows &&
-                  verify_flat_table_col(mc.gather_index->source_table.get(),
-                                        mc.gather_col)) {
-                continue;
-              }
-              mid_ok = false;
-              break;
-            }
-            verified_mid_cols.emplace(mkey, mid_ok);
-            if (!mid_ok) {
-              all_2hop_or_less = false;
-            }
-          }
-        } else {
-          all_2hop_or_less = false;
-        }
-      }
-      if (!all_flat && !all_1hop && !all_2hop_or_less) {
+      if (!sc.IsFlat() || !sc.is_uniform || sc.type != vt) {
+        ok = false;
         break;
       }
+      nulls |= sc.has_null;
     }
-    if (all_flat) {
-      modes[c] = any_null ? 2 : 1;
-    } else if (all_1hop) {
-      modes[c] = 3;
-    } else if (all_2hop_or_less) {
-      modes[c] = 4;
-    }
+    modes[c] = ok ? (nulls ? 2 : 1) : 0;
   }
-  return modes;
-}
-
-ColumnarChunk MaterializeSetChunk(
-    const std::shared_ptr<const ColumnarTable>& src_tbl,
-    std::span<const std::pair<uint32_t, uint32_t>> refs,
-    std::span<const uint8_t> side_all_null,
-    std::span<const ValueType> canon_types,
-    std::span<const uint8_t> canon_unsigned, std::span<const uint8_t> col_modes,
-    bool* used_varchar) {
-  const size_t count = refs.size();
-  const size_t ncols = canon_types.size();
-  ColumnarChunk out_chunk;
-  out_chunk.rows = count;
-  out_chunk.columns.resize(ncols);
-  const auto& chunks = src_tbl->chunks;
-  bool any_varchar = false;
-
-  std::vector<uint8_t> skip_col(ncols, 0);
-  std::vector<uint8_t> col_has_null(ncols, 0);
-  for (size_t c = 0; c < ncols; ++c) {
-    const ValueType vt = canon_types[c];
-    ColumnarColumn& dst = out_chunk.columns[c];
-    if (side_all_null[c] != 0 || vt == ValueType::kNull) {
-      dst.SetConstantNull(vt, canon_unsigned[c] != 0, false, count);
-      skip_col[c] = 1;
-      continue;
-    }
-    dst.Init(vt, canon_unsigned[c] != 0, false, 0);
-    switch (vt) {
-      case ValueType::kInt64:
-      case ValueType::kDate:
-        dst.ints.resize(count);
-        break;
-      case ValueType::kDouble:
-        dst.doubles.resize(count);
-        break;
-      case ValueType::kVarChar:
-        any_varchar = true;
-        dst.strings.resize(count);
-        break;
-      default:
-        skip_col[c] = 1;
-        break;
-    }
-  }
-
-  // Fast direct gather using precomputed per-column modes (avoids per-cell
-  // ResolveNonNullSetLeafCached + tile-cache search in large UNION DISTINCT
-  // materialization such as TPC-DS Q75).
-  bool any_remaining_col = false;
-  for (size_t c = 0; c < ncols; ++c) {
-    if (skip_col[c] != 0) {
-      continue;
-    }
-    const uint8_t mode = c < col_modes.size() ? col_modes[c] : uint8_t{0};
-    if (mode == 0) {
-      any_remaining_col = true;
-      continue;
-    }
-    const ValueType vt = canon_types[c];
-    ColumnarColumn& dst = out_chunk.columns[c];
-    auto mark_null_fast = [&](size_t i) {
-      if (col_has_null[c] == 0) {
-        dst.has_null = true;
-        dst.nulls.assign(count, 0);
-        col_has_null[c] = 1;
-      }
-      dst.nulls[i] = 1;
-    };
-    if (mode == 1 || mode == 2) {
-      if (vt == ValueType::kInt64 || vt == ValueType::kDate) {
-        int64_t* __restrict__ out_ptr = dst.ints.data();
-        if (mode == 1) {
-          for (size_t i = 0; i < count; ++i) {
-            const auto [ci, ri] = refs[i];
-            out_ptr[i] = chunks[ci].columns[c].ints[ri];
-          }
-        } else {
-          for (size_t i = 0; i < count; ++i) {
-            const auto [ci, ri] = refs[i];
-            const ColumnarColumn& sc = chunks[ci].columns[c];
-            if (sc.has_null && sc.nulls[ri] != 0) [[unlikely]] {
-              mark_null_fast(i);
-              out_ptr[i] = 0;
-            } else {
-              out_ptr[i] = sc.ints[ri];
-            }
-          }
-        }
-      } else {
-        double* __restrict__ out_ptr = dst.doubles.data();
-        if (mode == 1) {
-          for (size_t i = 0; i < count; ++i) {
-            const auto [ci, ri] = refs[i];
-            out_ptr[i] = chunks[ci].columns[c].doubles[ri];
-          }
-        } else {
-          for (size_t i = 0; i < count; ++i) {
-            const auto [ci, ri] = refs[i];
-            const ColumnarColumn& sc = chunks[ci].columns[c];
-            if (sc.has_null && sc.nulls[ri] != 0) [[unlikely]] {
-              mark_null_fast(i);
-              out_ptr[i] = 0.0;
-            } else {
-              out_ptr[i] = sc.doubles[ri];
-            }
-          }
-        }
-      }
-    } else if (mode == 3) {
-      if (vt == ValueType::kInt64 || vt == ValueType::kDate) {
-        int64_t* __restrict__ out_ptr = dst.ints.data();
-        for (size_t i = 0; i < count; ++i) {
-          const auto [ci, ri] = refs[i];
-          const ColumnarColumn& sc = chunks[ci].columns[c];
-          const ChunkGatherIndex* gi = sc.gather_index.get();
-          if (ri >= gi->src_rows.size() || ri >= gi->src_chunks.size())
-              [[unlikely]] {
-            mark_null_fast(i);
-            out_ptr[i] = 0;
-            continue;
-          }
-          const uint32_t tr = gi->src_rows[ri];
-          if (tr == ChunkGatherIndex::kNullRow ||
-              gi->src_chunks[ri] >= gi->source_table->chunks.size())
-              [[unlikely]] {
-            mark_null_fast(i);
-            out_ptr[i] = 0;
-            continue;
-          }
-          const ColumnarColumn& leaf =
-              gi->source_table->chunks[gi->src_chunks[ri]]
-                  .columns[sc.gather_col];
-          if (leaf.has_null && leaf.nulls[tr] != 0) [[unlikely]] {
-            mark_null_fast(i);
-            out_ptr[i] = 0;
-          } else {
-            out_ptr[i] = leaf.ints[tr];
-          }
-        }
-      } else {
-        double* __restrict__ out_ptr = dst.doubles.data();
-        for (size_t i = 0; i < count; ++i) {
-          const auto [ci, ri] = refs[i];
-          const ColumnarColumn& sc = chunks[ci].columns[c];
-          const ChunkGatherIndex* gi = sc.gather_index.get();
-          if (ri >= gi->src_rows.size() || ri >= gi->src_chunks.size())
-              [[unlikely]] {
-            mark_null_fast(i);
-            out_ptr[i] = 0.0;
-            continue;
-          }
-          const uint32_t tr = gi->src_rows[ri];
-          if (tr == ChunkGatherIndex::kNullRow ||
-              gi->src_chunks[ri] >= gi->source_table->chunks.size())
-              [[unlikely]] {
-            mark_null_fast(i);
-            out_ptr[i] = 0.0;
-            continue;
-          }
-          const ColumnarColumn& leaf =
-              gi->source_table->chunks[gi->src_chunks[ri]]
-                  .columns[sc.gather_col];
-          if (leaf.has_null && leaf.nulls[tr] != 0) [[unlikely]] {
-            mark_null_fast(i);
-            out_ptr[i] = 0.0;
-          } else {
-            out_ptr[i] = leaf.doubles[tr];
-          }
-        }
-      }
-    } else if (mode == 4) {
-      auto resolve_2hop = [&](uint32_t ci, uint32_t ri,
-                              const ColumnarColumn** leaf_out,
-                              uint32_t* lr_out) noexcept -> bool {
-        const ColumnarColumn* cur = &chunks[ci].columns[c];
-        uint32_t r = ri;
-        if (cur->encoding == ColumnarColumn::Encoding::kGathered) {
-          const ChunkGatherIndex* gi = cur->gather_index.get();
-          if (r >= gi->src_rows.size() || r >= gi->src_chunks.size())
-              [[unlikely]] {
-            return false;
-          }
-          const uint32_t tr = gi->src_rows[r];
-          const uint32_t tc = gi->src_chunks[r];
-          if (tr == ChunkGatherIndex::kNullRow ||
-              tc >= gi->source_table->chunks.size()) [[unlikely]] {
-            return false;
-          }
-          cur = &gi->source_table->chunks[tc].columns[cur->gather_col];
-          r = tr;
-          if (cur->encoding == ColumnarColumn::Encoding::kGathered) {
-            const ChunkGatherIndex* gi2 = cur->gather_index.get();
-            if (r >= gi2->src_rows.size() || r >= gi2->src_chunks.size())
-                [[unlikely]] {
-              return false;
-            }
-            const uint32_t tr2 = gi2->src_rows[r];
-            const uint32_t tc2 = gi2->src_chunks[r];
-            if (tr2 == ChunkGatherIndex::kNullRow ||
-                tc2 >= gi2->source_table->chunks.size()) [[unlikely]] {
-              return false;
-            }
-            cur = &gi2->source_table->chunks[tc2].columns[cur->gather_col];
-            r = tr2;
-          }
-        }
-        if (cur->has_null && cur->nulls[r] != 0) [[unlikely]] {
-          return false;
-        }
-        *leaf_out = cur;
-        *lr_out = r;
-        return true;
-      };
-      if (vt == ValueType::kInt64 || vt == ValueType::kDate) {
-        int64_t* __restrict__ out_ptr = dst.ints.data();
-        for (size_t i = 0; i < count; ++i) {
-          const auto [ci, ri] = refs[i];
-          const ColumnarColumn* leaf = nullptr;
-          uint32_t lr = 0;
-          if (!resolve_2hop(ci, ri, &leaf, &lr)) [[unlikely]] {
-            mark_null_fast(i);
-            out_ptr[i] = 0;
-          } else {
-            out_ptr[i] = leaf->ints[lr];
-          }
-        }
-      } else {
-        double* __restrict__ out_ptr = dst.doubles.data();
-        for (size_t i = 0; i < count; ++i) {
-          const auto [ci, ri] = refs[i];
-          const ColumnarColumn* leaf = nullptr;
-          uint32_t lr = 0;
-          if (!resolve_2hop(ci, ri, &leaf, &lr)) [[unlikely]] {
-            mark_null_fast(i);
-            out_ptr[i] = 0.0;
-          } else {
-            out_ptr[i] = leaf->doubles[lr];
-          }
-        }
-      }
-    }
-    skip_col[c] = 1;
-  }
-
-  constexpr size_t kTileRows = 64;
-  for (size_t base = 0; any_remaining_col && base < count; base += kTileRows) {
-    const size_t tile_n = std::min(kTileRows, count - base);
-    std::array<std::array<SetGatherSlot, 8>, kTileRows> tile_caches{};
-    std::array<uint8_t, kTileRows> tile_cache_lens{};
-    for (size_t c = 0; c < ncols; ++c) {
-      if (skip_col[c] != 0) {
+  const size_t nchunks =
+      (flat.size() + kColumnarChunkRows - 1) / kColumnarChunkRows;
+  vector<ColumnarChunk> out_chunks(nchunks);
+  std::atomic<bool> any_vc{false};
+  auto fill = [&](size_t bi) {
+    const size_t off = bi * kColumnarChunkRows;
+    const span<const RowPair> refs(
+        flat.data() + off, std::min(kColumnarChunkRows, flat.size() - off));
+    ColumnarChunk out;
+    out.rows = refs.size();
+    out.columns.resize(ct.size());
+    bool vc = false;
+    for (size_t c = 0; c < ct.size(); ++c) {
+      const VT vt = ct[c];
+      ColumnarColumn& dst = out.columns[c];
+      if (all_null[c] != 0U || vt == VT::kNull) {
+        dst.SetConstantNull(vt, cu[c] != 0, false, refs.size());
         continue;
       }
-      const ValueType vt = canon_types[c];
-      ColumnarColumn& dst = out_chunk.columns[c];
-      auto mark_null = [&](size_t i) {
-        if (col_has_null[c] == 0) {
-          dst.has_null = true;
-          dst.nulls.assign(count, 0);
-          col_has_null[c] = 1;
-        }
-        dst.nulls[i] = 1;
-      };
-      switch (vt) {
-        case ValueType::kInt64:
-        case ValueType::kDate: {
-          int64_t* out_ptr = dst.ints.data() + base;
-          for (size_t k = 0; k < tile_n; ++k) {
-            const auto [ci, ri] = refs[base + k];
-            const ColumnarColumn& src = chunks[ci].columns[c];
-            const ColumnarColumn* leaf = nullptr;
-            size_t lr = 0;
-            size_t clen = tile_cache_lens[k];
-            const bool ok = ResolveNonNullSetLeafCached(
-                &src, ri, tile_caches[k].data(), &clen, &leaf, &lr);
-            tile_cache_lens[k] = static_cast<uint8_t>(clen);
-            if (!ok) [[unlikely]] {
-              mark_null(base + k);
-              out_ptr[k] = 0;
-            } else {
-              out_ptr[k] =
-                  leaf->is_uniform ? ReadSetIntLeaf(leaf, lr) : leaf->IntAt(lr);
-            }
-          }
-          break;
-        }
-        case ValueType::kDouble: {
-          double* out_ptr = dst.doubles.data() + base;
-          for (size_t k = 0; k < tile_n; ++k) {
-            const auto [ci, ri] = refs[base + k];
-            const ColumnarColumn& src = chunks[ci].columns[c];
-            const ColumnarColumn* leaf = nullptr;
-            size_t lr = 0;
-            size_t clen = tile_cache_lens[k];
-            const bool ok = ResolveNonNullSetLeafCached(
-                &src, ri, tile_caches[k].data(), &clen, &leaf, &lr);
-            tile_cache_lens[k] = static_cast<uint8_t>(clen);
-            if (!ok) [[unlikely]] {
-              mark_null(base + k);
-              out_ptr[k] = 0.0;
-            } else {
-              out_ptr[k] = leaf->is_uniform ? ReadSetDoubleLeaf(leaf, lr)
-                                            : leaf->DoubleAt(lr);
-            }
-          }
-          break;
-        }
-        case ValueType::kVarChar: {
-          std::string_view* out_ptr = dst.strings.data() + base;
-          for (size_t k = 0; k < tile_n; ++k) {
-            const auto [ci, ri] = refs[base + k];
-            const ColumnarColumn& src = chunks[ci].columns[c];
-            const ColumnarColumn* leaf = nullptr;
-            size_t lr = 0;
-            size_t clen = tile_cache_lens[k];
-            const bool ok = ResolveNonNullSetLeafCached(
-                &src, ri, tile_caches[k].data(), &clen, &leaf, &lr);
-            tile_cache_lens[k] = static_cast<uint8_t>(clen);
-            if (!ok) [[unlikely]] {
-              mark_null(base + k);
-              out_ptr[k] = std::string_view{};
-            } else {
-              out_ptr[k] = leaf->is_uniform ? ReadSetStringLeaf(leaf, lr)
-                                            : leaf->StringAt(lr);
-            }
-          }
-          break;
-        }
-        default:
-          break;
+      dst.Init(vt, cu[c] != 0, false, 0);
+      if (vt == VT::kInt64 || vt == VT::kDate) {
+        FillMaterializedColumn<&ColumnarColumn::ints, &ColumnarColumn::IntAt>(
+            src_tbl->chunks, c, refs, modes[c], dst);
+      } else if (vt == VT::kDouble) {
+        FillMaterializedColumn<&ColumnarColumn::doubles,
+                               &ColumnarColumn::DoubleAt>(src_tbl->chunks, c,
+                                                          refs, modes[c], dst);
+      } else if (vt == VT::kVarChar) {
+        vc = true;
+        FillMaterializedColumn<&ColumnarColumn::strings,
+                               &ColumnarColumn::StringAt>(src_tbl->chunks, c,
+                                                          refs, modes[c], dst);
       }
     }
-  }
-  if (any_varchar) {
-    out_chunk.keepalives.push_back(src_tbl);
-    *used_varchar = true;
-  }
-  return out_chunk;
-}
-
-bool AppendSetMaterializedSide(
-    const std::shared_ptr<const ColumnarTable>& src_tbl,
-    std::vector<std::vector<std::pair<uint32_t, uint32_t>>>& part_refs,
-    std::span<const uint8_t> side_all_null,
-    std::span<const ValueType> canon_types,
-    std::span<const uint8_t> canon_unsigned, ColumnarTable* out_table) {
-  size_t total_refs = 0;
-  for (const auto& refs : part_refs) {
-    total_refs += refs.size();
-  }
-  if (total_refs == 0) return true;
-
-  std::vector<std::pair<uint32_t, uint32_t>> flat_refs;
-  struct ChunkRange {
-    const std::pair<uint32_t, uint32_t>* ptr{nullptr};
-    size_t count{0};
-  };
-  std::vector<ChunkRange> ranges;
-
-  const bool parallel_build = total_refs >= 4096;
-  flat_refs.reserve(total_refs);
-  for (auto& refs : part_refs) {
-    flat_refs.insert(flat_refs.end(), refs.begin(), refs.end());
-    std::vector<std::pair<uint32_t, uint32_t>>{}.swap(refs);
-  }
-  for (size_t off = 0; off < flat_refs.size(); off += kColumnarChunkRows) {
-    ranges.push_back(ChunkRange{
-        .ptr = flat_refs.data() + off,
-        .count = std::min(kColumnarChunkRows, flat_refs.size() - off)});
-  }
-
-  const std::vector<uint8_t> col_modes =
-      ClassifySetMaterializeColumns(*src_tbl, side_all_null, canon_types);
-  std::vector<ColumnarChunk> out_chunks(ranges.size());
-  std::atomic<bool> any_varchar{false};
-  auto fill_range = [&](size_t bi) {
-    bool local_varchar = false;
-    out_chunks[bi] = MaterializeSetChunk(
-        src_tbl, {ranges[bi].ptr, ranges[bi].count}, side_all_null, canon_types,
-        canon_unsigned, col_modes, &local_varchar);
-    if (local_varchar) {
-      any_varchar.store(true, std::memory_order_relaxed);
+    if (vc) {
+      out.keepalives.push_back(src_tbl);
+      any_vc.store(true, std::memory_order_relaxed);
     }
+    out_chunks[bi] = std::move(out);
   };
-  if (parallel_build && ranges.size() > 1) {
-    if (!RunParallelTasks(ranges.size(), fill_range).ok()) {
-      // A worker that never started leaves out_chunks[bi] empty. Redo every
-      // range serially rather than emitting partially materialized chunks or
-      // silently dropping the thread-creation failure.
-      any_varchar.store(false, std::memory_order_relaxed);
-      for (size_t bi = 0; bi < ranges.size(); ++bi) fill_range(bi);
+  if (total < 4096 || nchunks <= 1 || !RunParallelTasks(nchunks, fill).ok()) {
+    any_vc.store(false, std::memory_order_relaxed);
+    for (size_t bi = 0; bi < nchunks; ++bi) {
+      fill(bi);
     }
-  } else {
-    for (size_t bi = 0; bi < ranges.size(); ++bi) fill_range(bi);
   }
-  if (any_varchar.load(std::memory_order_relaxed)) {
+  if (any_vc.load(std::memory_order_relaxed)) {
     out_table->AppendKeepalive(src_tbl);
   }
   for (ColumnarChunk& ch : out_chunks) {
-    if (!out_table->TryAppendChunk(std::move(ch))) return false;
+    if (!out_table->TryAppendChunk(std::move(ch))) {
+      return false;
+    }
   }
   return true;
 }
-
-struct PartitionedSetWorkerBuckets {
-  std::vector<std::vector<ColumnarSetHashTable::Ref>> group0;
-  std::vector<std::vector<ColumnarSetHashTable::Ref>> group1;
+struct WorkerBuckets {
+  vector<vector<ColumnarSetHashTable::Ref>> g0, g1;
 };
-
-bool HashAllChunksIntoPartitions(
-    std::span<const ColumnarChunk* const> all_chunks, size_t split_chunk_idx,
-    std::span<const ValueType> canon_types, size_t num_partitions,
-    std::vector<PartitionedSetWorkerBuckets>* out_workers,
-    bool union_distinct = false) {
-  struct ChunkSlice {
-    uint32_t chunk_idx{0};
-    uint32_t row_begin{0};
-    uint32_t row_end{0};
+bool HashIntoPartitions(span<const ColumnarChunk* const> chunks,
+                        size_t split_idx, span<const VT> ct, size_t num_parts,
+                        vector<WorkerBuckets>* workers,
+                        bool union_distinct = false) {
+  struct Slice {
+    uint32_t ci, begin, end;
   };
-  constexpr uint32_t kMaxSliceRows = 4096;
-  std::vector<ChunkSlice> slices;
-  slices.reserve(all_chunks.size());
-  for (uint32_t ci = 0; ci < all_chunks.size(); ++ci) {
-    const auto n = static_cast<uint32_t>(all_chunks[ci]->rows);
-    for (uint32_t begin = 0; begin < n; begin += kMaxSliceRows) {
-      slices.push_back(
-          ChunkSlice{.chunk_idx = ci,
-                     .row_begin = begin,
-                     .row_end = std::min(begin + kMaxSliceRows, n)});
+  constexpr uint32_t kMaxSlice = 4096;
+  vector<Slice> slices;
+  slices.reserve(chunks.size());
+  for (uint32_t ci = 0; ci < chunks.size(); ++ci) {
+    const auto n = static_cast<uint32_t>(chunks[ci]->rows);
+    for (uint32_t b = 0; b < n; b += kMaxSlice) {
+      slices.push_back({ci, b, std::min(b + kMaxSlice, n)});
     }
   }
-
-  const size_t part_mask = num_partitions - 1;
-  const size_t num_workers =
-      num_partitions == 1
-          ? 1
-          : std::max<size_t>(1, ParallelWorkerCount(slices.size()));
-  out_workers->assign(num_workers, PartitionedSetWorkerBuckets{});
-  // Size both groups even when the right side has no chunks (an empty right
-  // relation): the partition pass reads group1[p] unconditionally, and an
-  // unsized group1 was an out-of-bounds read (EXCEPT over an empty right).
-  for (PartitionedSetWorkerBuckets& wb : *out_workers) {
-    wb.group0.resize(num_partitions);
-    wb.group1.resize(num_partitions);
+  const size_t mask = num_parts - 1;
+  const size_t nw =
+      num_parts == 1 ? 1
+                     : std::max<size_t>(1, ParallelWorkerCount(slices.size()));
+  workers->assign(nw, {});
+  // Size both groups unconditionally (empty right relation still reads g1[p]).
+  for (auto& wb : *workers) {
+    wb.g0.resize(num_parts);
+    wb.g1.resize(num_parts);
   }
-
-  auto process_worker_slices = [&](size_t worker_id) {
-    SetDictHashCache dict_cache;
-    PartitionedSetWorkerBuckets& wb = (*out_workers)[worker_id];
-    std::vector<uint64_t> slice_hashes;
-    slice_hashes.reserve(kMaxSliceRows);
-    for (size_t s = worker_id; s < slices.size(); s += num_workers) {
-      const ChunkSlice& slice = slices[s];
-      const ColumnarChunk& chunk = *all_chunks[slice.chunk_idx];
-      HashColumnarSetSlice(chunk, slice.row_begin, slice.row_end, canon_types,
-                           &dict_cache, &slice_hashes);
-      auto& target_parts =
-          slice.chunk_idx < split_chunk_idx ? wb.group0 : wb.group1;
-      const uint32_t count = slice.row_end - slice.row_begin;
-      // UNION DISTINCT alone is insensitive to local multiplicity. A
-      // 64-bucket sample of 64 distinct keys fills about 41 buckets.
-      // Deduplicate a slice only for much lower occupancy. Hash collisions
-      // can affect the decision but never replace canonical row equality.
-      std::optional<ColumnarSetHashTable> local;
-      if (union_distinct && count >= 256) {
-        uint64_t occupied = 0;
-        for (size_t sample = 0; sample < 64; ++sample) {
-          occupied |= uint64_t{1} << (slice_hashes[sample * count / 64] & 63);
+  return RunPartitionTasks(nw, [&](size_t wid) {
+    DictHashCache dc;
+    auto& wb = (*workers)[wid];
+    vector<uint64_t> hs;
+    hs.reserve(kMaxSlice);
+    for (size_t s = wid; s < slices.size(); s += nw) {
+      const Slice& sl = slices[s];
+      HashColumnarSlice(*chunks[sl.ci], sl.begin, sl.end, ct, &dc, &hs);
+      auto& dst = sl.ci < split_idx ? wb.g0 : wb.g1;
+      const uint32_t cnt = sl.end - sl.begin;
+      optional<ColumnarSetHashTable> local;
+      if (union_distinct && cnt >= 256) {
+        uint64_t occ = 0;
+        for (size_t i = 0; i < 64; ++i) {
+          occ |= uint64_t{1} << (hs[i * cnt / 64] & 63);
         }
-        if (std::popcount(occupied) <= 24) {
-          local.emplace(all_chunks, canon_types, 64);
+        if (std::popcount(occ) <= 24) {
+          local.emplace(chunks, ct, 64);
         }
       }
-      for (uint32_t i = 0; i < count; ++i) {
-        const ColumnarSetHashTable::Ref ref{.hash = slice_hashes[i],
-                                            .chunk_idx = slice.chunk_idx,
-                                            .row_idx = slice.row_begin + i};
-        if (local) {
-          bool inserted = false;
-          local->FindOrInsert(ref, &inserted);
-          if (!inserted) {
-            continue;
-          }
+      for (uint32_t i = 0; i < cnt; ++i) {
+        const ColumnarSetHashTable::Ref ref{
+            .hash = hs[i], .ci = sl.ci, .ri = sl.begin + i};
+        if (!local || local->Insert(ref).second) {
+          dst[ref.hash & mask].push_back(ref);
         }
-        target_parts[ref.hash & part_mask].push_back(ref);
       }
     }
-  };
-  if (num_workers <= 1) {
-    process_worker_slices(0);
+  });
+}
+bool AcquireSetCharge(size_t total_rows, optional<QueryMemoryCharge>* out) {
+  if (total_rows == 0) {
     return true;
   }
-  return RunParallelTasks(num_workers, process_worker_slices) ==
-         Status::kSuccess;
+  const auto bytes = SetChargeBytes(total_rows);
+  if (!bytes) {
+    return false;
+  }
+  if (QueryMemoryBudget::Global().CanReserve(*bytes)) {
+    out->emplace(*bytes);
+    return true;
+  }
+  return Relation::HasAmpleMemoryBudget();
 }
-
+bool FinishColumnarSet(span<Relation*> inputs, const ColumnarSetMeta& m,
+                       std::shared_ptr<ColumnarTable> out,
+                       bool replace = true) {
+  Relation* head = inputs[0];
+  for (size_t i = 1; i < inputs.size(); ++i) {
+    CopyExecutionStats(head, *inputs[i]);
+  }
+  NormalizeSetSchemaTypes(head, m.ct, m.cu);
+  head->using_columns.reset();
+  if (replace) {
+    head->SetColumnarTable(std::move(out), true);
+  } else {
+    head->uniform_cell_types = true;
+  }
+  for (size_t i = 1; i < inputs.size(); ++i) {
+    inputs[i]->ReleaseCharge();
+  }
+  return true;
+}
+bool MaterializeAndFinish(span<Relation*> inputs, const ColumnarSetMeta& m,
+                          vector<vector<vector<RowPair>>>& by_in) {
+  auto out = std::make_shared<ColumnarTable>();
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    if (inputs[i]->columnar &&
+        !AppendMaterializedSide(inputs[i]->columnar, by_in[i],
+                                {m.all_null.data() + (i * m.ncols), m.ncols},
+                                m.ct, m.cu, out.get())) {
+      return false;
+    }
+  }
+  return FinishColumnarSet(inputs, m, std::move(out));
+}
 }  // namespace
 
 bool TryColumnarSetOperation(Relation& left, Relation& right,
                              SetOperationKind operation) {
-  SetColumnMetadata meta;
-  if (!InspectColumnarSetInputs(left, right, &meta)) {
+  std::array<Relation*, 2> pair{&left, &right};
+  if (operation == SOK::kUnion) {
+    return TryColumnarMultiUnion(pair);
+  }
+  ColumnarSetMeta m;
+  optional<QueryMemoryCharge> charge;
+  if (!InspectColumnarInputs(pair, &m) ||
+      !AcquireSetCharge(m.total_rows, &charge)) {
     return false;
   }
-  const size_t total_input_rows = meta.left_rows + meta.right_rows;
-  auto set_charge = ResidentSetCharge(left, right);
-  if (!set_charge && total_input_rows > 0 &&
-      !Relation::HasAmpleMemoryBudget()) {
+  const bool inter =
+      operation == SOK::kIntersect || operation == SOK::kIntersectAll;
+  const bool exc = operation == SOK::kExcept || operation == SOK::kExceptAll;
+  const bool all =
+      operation == SOK::kIntersectAll || operation == SOK::kExceptAll;
+  if ((inter && (m.rows[0] == 0 || m.rows[1] == 0)) ||
+      (exc && m.rows[0] == 0)) {
+    return FinishColumnarSet(pair, m, std::make_shared<ColumnarTable>());
+  }
+  if (exc && all && m.rows[1] == 0) {
+    return FinishColumnarSet(pair, m, nullptr, false);
+  }
+  const uint32_t lcn =
+      left.columnar ? static_cast<uint32_t>(left.columnar->chunks.size()) : 0U;
+  vector<const ColumnarChunk*> chunks;
+  chunks.reserve(m.total_chunks);
+  for (Relation* rel : pair) {
+    if (rel->columnar) {
+      for (const ColumnarChunk& ch : rel->columnar->chunks) {
+        chunks.push_back(&ch);
+      }
+    }
+  }
+  const size_t np = m.total_rows >= 8192 ? 64 : 1;
+  vector<WorkerBuckets> workers;
+  if (!HashIntoPartitions(chunks, lcn, m.ct, np, &workers)) {
     return false;
   }
-
-  auto finish_with_table = [&](std::shared_ptr<ColumnarTable> out_table) {
-    CopyExecutionStats(&left, right);
-    NormalizeSetResultSchema(&left, meta);
-    left.using_columns.reset();
-    left.SetColumnarTable(std::move(out_table), true);
-    right.ReleaseCharge();
-    return true;
-  };
-
-  // Handle trivial zero-row set operations before allocating hash state.
-  if (operation == SetOperationKind::kIntersect ||
-      operation == SetOperationKind::kIntersectAll) {
-    if (meta.left_rows == 0 || meta.right_rows == 0) {
-      return finish_with_table(std::make_shared<ColumnarTable>());
-    }
-  } else if (operation == SetOperationKind::kExcept) {
-    if (meta.left_rows == 0) {
-      return finish_with_table(std::make_shared<ColumnarTable>());
-    }
-  } else if (operation == SetOperationKind::kExceptAll) {
-    if (meta.left_rows == 0) {
-      return finish_with_table(std::make_shared<ColumnarTable>());
-    }
-    if (meta.right_rows == 0) {
-      CopyExecutionStats(&left, right);
-      NormalizeSetResultSchema(&left, meta);
-      left.using_columns.reset();
-      left.uniform_cell_types = true;
-      right.ReleaseCharge();
-      return true;
-    }
-  } else if (operation == SetOperationKind::kUnion && total_input_rows == 0) {
-    return finish_with_table(std::make_shared<ColumnarTable>());
-  }
-
-  const ColumnarTable* left_tbl = left.columnar.get();
-  const ColumnarTable* right_tbl = right.columnar.get();
-  const uint32_t left_chunks_n =
-      left_tbl != nullptr ? static_cast<uint32_t>(left_tbl->chunks.size()) : 0U;
-  std::vector<const ColumnarChunk*> all_chunks;
-  all_chunks.reserve(left_chunks_n +
-                     (right_tbl != nullptr ? right_tbl->chunks.size() : 0));
-  if (left_tbl != nullptr) {
-    for (const ColumnarChunk& c : left_tbl->chunks) {
-      all_chunks.push_back(&c);
-    }
-  }
-  if (right_tbl != nullptr) {
-    for (const ColumnarChunk& c : right_tbl->chunks) {
-      all_chunks.push_back(&c);
-    }
-  }
-
   using Ref = ColumnarSetHashTable::Ref;
-  using Entry = ColumnarSetHashTable::Entry;
-
-  constexpr size_t kParallelThreshold = 8192;
-  constexpr size_t kNumPartitions = 64;
-  const size_t num_partitions =
-      total_input_rows >= kParallelThreshold ? kNumPartitions : 1;
-
-  std::vector<PartitionedSetWorkerBuckets> workers;
-  if (!HashAllChunksIntoPartitions(all_chunks, left_chunks_n, meta.canon_types,
-                                   num_partitions, &workers)) {
-    return false;
-  }
-
-  std::vector<std::vector<std::pair<uint32_t, uint32_t>>> out_left(
-      num_partitions);
-  std::vector<std::vector<std::pair<uint32_t, uint32_t>>> out_right(
-      num_partitions);
-
-  auto process_partition = [&](size_t p) {
-    size_t pl_count = 0;
-    size_t pr_count = 0;
-    for (const PartitionedSetWorkerBuckets& wb : workers) {
-      pl_count += wb.group0[p].size();
-      pr_count += wb.group1[p].size();
-    }
-    auto for_each_side = [&](bool right_side, auto&& fn) {
-      for (const PartitionedSetWorkerBuckets& wb : workers) {
-        const auto& vec = right_side ? wb.group1[p] : wb.group0[p];
-        for (const Ref& ref : vec) {
-          fn(ref);
+  vector<vector<vector<RowPair>>> by_in(2, vector<vector<RowPair>>(np));
+  if (!RunPartitionTasks(np, [&](size_t p) {
+        size_t pl = 0, pr = 0;
+        for (const auto& wb : workers) {
+          pl += wb.g0[p].size();
+          pr += wb.g1[p].size();
         }
-      }
-    };
-    auto& ol = out_left[p];
-    auto& oright = out_right[p];
-
-    switch (operation) {
-      case SetOperationKind::kUnion: {
-        ColumnarSetHashTable ht(all_chunks, meta.canon_types,
-                                pl_count + pr_count);
-        for_each_side(false, [&](const Ref& ref) {
-          bool inserted = false;
-          ht.FindOrInsert(ref, &inserted);
-          if (inserted) {
-            ol.emplace_back(ref.chunk_idx, ref.row_idx);
+        auto each = [&](bool rs, auto&& fn) {
+          for (const auto& wb : workers) {
+            for (const Ref& ref : (rs ? wb.g1[p] : wb.g0[p])) {
+              fn(ref);
+            }
           }
-        });
-        for_each_side(true, [&](const Ref& ref) {
-          bool inserted = false;
-          ht.FindOrInsert(ref, &inserted);
-          if (inserted) {
-            oright.emplace_back(ref.chunk_idx - left_chunks_n, ref.row_idx);
-          }
-        });
-        break;
-      }
-      case SetOperationKind::kIntersect: {
-        if (pl_count == 0 || pr_count == 0) {
-          break;
+        };
+        auto& ol = by_in[0][p];
+        if (!inter && !exc) {
+          LOG(ERROR) << "TryColumnarSetOperation called with kUnionAll";
+          return;
         }
-        const bool build_right = pr_count < pl_count;
-        const size_t build_count = build_right ? pr_count : pl_count;
-        ColumnarSetHashTable ht(all_chunks, meta.canon_types, build_count);
-        for_each_side(build_right, [&](const Ref& ref) {
-          bool inserted = false;
-          Entry* e = ht.FindOrInsert(ref, &inserted);
-          if (inserted) {
-            e->count = 0;
-          }
-        });
-        auto& out_probe = build_right ? ol : oright;
-        const uint32_t sub = build_right ? 0U : left_chunks_n;
-        for_each_side(!build_right, [&](const Ref& ref) {
-          Entry* e = ht.Find(ref);
-          if (e != nullptr && e->count == 0) {
-            e->count = 1;
-            out_probe.emplace_back(ref.chunk_idx - sub, ref.row_idx);
-          }
-        });
-        break;
-      }
-      case SetOperationKind::kIntersectAll: {
-        if (pl_count == 0 || pr_count == 0) {
-          break;
+        if (pl == 0 || (inter && pr == 0)) {
+          return;
         }
-        const bool build_right = pr_count < pl_count;
-        const size_t build_count = build_right ? pr_count : pl_count;
-        ColumnarSetHashTable ht(all_chunks, meta.canon_types, build_count);
-        for_each_side(build_right, [&](const Ref& ref) {
-          bool inserted = false;
-          Entry* e = ht.FindOrInsert(ref, &inserted);
-          if (!inserted) {
+        if (exc && all && pr == 0) {
+          ol.reserve(pl);
+          each(false, [&](const Ref& r) { ol.emplace_back(r.ci, r.ri); });
+          return;
+        }
+        const bool br = inter ? (pr < pl) : true;
+        ColumnarSetHashTable ht(chunks, m.ct,
+                                inter ? (br ? pr : pl) : (all ? pr : pr + pl));
+        each(br, [&](const Ref& ref) {
+          if (const auto [e, ins] = ht.Insert(ref); !ins && all) {
             ++e->count;
           }
         });
-        auto& out_probe = build_right ? ol : oright;
-        const uint32_t sub = build_right ? 0U : left_chunks_n;
-        for_each_side(!build_right, [&](const Ref& ref) {
-          Entry* e = ht.Find(ref);
-          if (e != nullptr && e->count > 0) {
+        auto& dst = (inter && !br) ? by_in[1][p] : ol;
+        const uint32_t sub = (inter && !br) ? lcn : 0U;
+        each(!br, [&](const Ref& ref) {
+          if (exc && !all) {
+            if (ht.Insert(ref).second) {
+              dst.emplace_back(ref.ci, ref.ri);
+            }
+          } else if (auto* e = ht.Find(ref); e != nullptr && e->count > 0) {
             --e->count;
-            out_probe.emplace_back(ref.chunk_idx - sub, ref.row_idx);
+            if (inter) {
+              dst.emplace_back(ref.ci - sub, ref.ri);
+            }
+          } else if (exc) {
+            dst.emplace_back(ref.ci, ref.ri);
           }
         });
-        break;
-      }
-      case SetOperationKind::kExcept: {
-        if (pl_count == 0) {
-          break;
-        }
-        ColumnarSetHashTable ht(all_chunks, meta.canon_types,
-                                pr_count + pl_count);
-        for_each_side(true, [&](const Ref& ref) {
-          bool inserted = false;
-          ht.FindOrInsert(ref, &inserted);
-        });
-        for_each_side(false, [&](const Ref& ref) {
-          bool inserted = false;
-          ht.FindOrInsert(ref, &inserted);
-          if (inserted) {
-            ol.emplace_back(ref.chunk_idx, ref.row_idx);
-          }
-        });
-        break;
-      }
-      case SetOperationKind::kExceptAll: {
-        if (pl_count == 0) {
-          break;
-        }
-        if (pr_count == 0) {
-          ol.reserve(pl_count);
-          for_each_side(false, [&](const Ref& ref) {
-            ol.emplace_back(ref.chunk_idx, ref.row_idx);
-          });
-          break;
-        }
-        ColumnarSetHashTable ht(all_chunks, meta.canon_types, pr_count);
-        for_each_side(true, [&](const Ref& ref) {
-          bool inserted = false;
-          Entry* e = ht.FindOrInsert(ref, &inserted);
-          if (!inserted) {
-            ++e->count;
-          }
-        });
-        for_each_side(false, [&](const Ref& ref) {
-          Entry* e = ht.Find(ref);
-          if (e == nullptr || e->count == 0) {
-            ol.emplace_back(ref.chunk_idx, ref.row_idx);
-          } else {
-            --e->count;
-          }
-        });
-        break;
-      }
-      case SetOperationKind::kUnionAll:
-        // UNION ALL needs no dedup and must never reach this routine: callers
-        // gate on `operation != kUnionAll`. Falling through used to return an
-        // empty table, silently dropping every input row.
-        LOG(ERROR) << "TryColumnarSetOperation called with kUnionAll";
-        break;
-    }
-  };
-
-  if (num_partitions <= 1) {
-    process_partition(0);
-  } else {
-    if (RunParallelTasks(num_partitions, process_partition) !=
-        Status::kSuccess) {
-      return false;
-    }
-  }
-  std::vector<PartitionedSetWorkerBuckets>{}.swap(workers);
-
-  auto out_table = std::make_shared<ColumnarTable>();
-  if (left.columnar &&
-      !AppendSetMaterializedSide(left.columnar, out_left, meta.left_all_null,
-                                 meta.canon_types, meta.canon_unsigned,
-                                 out_table.get())) {
+      })) {
     return false;
   }
-  if (right.columnar &&
-      !AppendSetMaterializedSide(right.columnar, out_right, meta.right_all_null,
-                                 meta.canon_types, meta.canon_unsigned,
-                                 out_table.get())) {
-    return false;
-  }
-  return finish_with_table(std::move(out_table));
+  vector<WorkerBuckets>{}.swap(workers);
+  return MaterializeAndFinish(pair, m, by_in);
 }
 
-bool TryColumnarMultiUnion(std::span<Relation*> inputs) {
-  if (inputs.size() < 2) {
+bool TryColumnarMultiUnion(span<Relation*> inputs) {
+  ColumnarSetMeta m;
+  optional<QueryMemoryCharge> charge;
+  if (inputs.size() < 2 || !InspectColumnarInputs(inputs, &m) ||
+      !AcquireSetCharge(m.total_rows, &charge)) {
     return false;
   }
-  const size_t ncols = inputs[0]->schema.ColumnCount();
-  if (ncols == 0) {
-    return false;
+  if (m.total_rows == 0) {
+    return FinishColumnarSet(inputs, m, std::make_shared<ColumnarTable>());
   }
-  size_t total_chunks = 0;
-  size_t total_input_rows = 0;
-  std::vector<ValueType> canon_types(ncols, ValueType::kNull);
-  std::vector<uint8_t> canon_unsigned(ncols, 0);
-  std::vector<uint8_t> per_input_all_null(inputs.size() * ncols, 1);
-
-  for (size_t idx = 0; idx < inputs.size(); ++idx) {
-    const Relation* rel = inputs[idx];
-    if (rel->HasSpill() || !rel->rows.empty() || rel->HasSharedRowsOnly() ||
-        rel->schema.ColumnCount() != ncols) {
-      return false;
-    }
-    if (rel->columnar) {
-      if (total_chunks > (1U << 31) - 1 - rel->columnar->chunks.size()) {
-        return false;
+  vector<const ColumnarChunk*> chunks;
+  vector<uint32_t> owner, local;
+  chunks.reserve(m.total_chunks);
+  owner.reserve(m.total_chunks);
+  local.reserve(m.total_chunks);
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const ColumnarTable* tbl = inputs[i]->columnar.get();
+    for (uint32_t ci = 0; tbl != nullptr && ci < tbl->chunks.size(); ++ci) {
+      if (tbl->chunks[ci].rows != 0) {
+        chunks.push_back(&tbl->chunks[ci]);
+        owner.push_back(static_cast<uint32_t>(i));
+        local.push_back(ci);
       }
-      total_chunks += rel->columnar->chunks.size();
-    }
-    std::vector<uint8_t> side_all_null(ncols, 1);
-    size_t side_rows = 0;
-    if (!InspectSetTableSide(rel->columnar, ncols, canon_types, canon_unsigned,
-                             &side_all_null, nullptr, &side_rows)) {
-      return false;
-    }
-    std::copy(
-        side_all_null.begin(), side_all_null.end(),
-        per_input_all_null.begin() + static_cast<std::ptrdiff_t>(idx * ncols));
-    if (total_input_rows > SIZE_MAX - side_rows) {
-      return false;
-    }
-    total_input_rows += side_rows;
-  }
-
-  std::optional<QueryMemoryCharge> set_charge;
-  if (total_input_rows > 0) {
-    if (total_input_rows > (SIZE_MAX - 1024) / 64) {
-      return false;
-    }
-    const size_t bytes = (total_input_rows * 64) + 1024;
-    if (QueryMemoryBudget::Global().CanReserve(bytes)) {
-      set_charge.emplace(bytes);
-    } else if (!Relation::HasAmpleMemoryBudget()) {
-      return false;
     }
   }
-
-  auto finish_with_table = [&](std::shared_ptr<ColumnarTable> out_table) {
-    Relation* head = inputs[0];
-    for (size_t idx = 1; idx < inputs.size(); ++idx) {
-      CopyExecutionStats(head, *inputs[idx]);
-    }
-    NormalizeSetSchemaTypes(head, canon_types, canon_unsigned);
-    head->using_columns.reset();
-    head->SetColumnarTable(std::move(out_table), true);
-    for (size_t idx = 1; idx < inputs.size(); ++idx) {
-      inputs[idx]->ReleaseCharge();
-    }
-    return true;
-  };
-
-  if (total_input_rows == 0) {
-    return finish_with_table(std::make_shared<ColumnarTable>());
-  }
-
-  std::vector<const ColumnarChunk*> all_chunks;
-  std::vector<uint32_t> chunk_input;
-  std::vector<uint32_t> chunk_local;
-  all_chunks.reserve(total_chunks);
-  chunk_input.reserve(total_chunks);
-  chunk_local.reserve(total_chunks);
-  for (size_t idx = 0; idx < inputs.size(); ++idx) {
-    const ColumnarTable* tbl = inputs[idx]->columnar.get();
-    if (tbl == nullptr) {
-      continue;
-    }
-    for (uint32_t ci = 0; ci < tbl->chunks.size(); ++ci) {
-      if (tbl->chunks[ci].rows == 0) {
-        continue;
-      }
-      all_chunks.push_back(&tbl->chunks[ci]);
-      chunk_input.push_back(static_cast<uint32_t>(idx));
-      chunk_local.push_back(ci);
-    }
-  }
-
-  constexpr size_t kParallelThreshold = 8192;
-  constexpr size_t kNumPartitions = 64;
-  const size_t num_partitions =
-      total_input_rows >= kParallelThreshold ? kNumPartitions : 1;
-
-  std::vector<PartitionedSetWorkerBuckets> workers;
-  if (!HashAllChunksIntoPartitions(all_chunks, all_chunks.size(), canon_types,
-                                   num_partitions, &workers,
-                                   /*union_distinct=*/true)) {
+  const size_t np = m.total_rows >= 8192 ? 64 : 1;
+  vector<WorkerBuckets> workers;
+  if (!HashIntoPartitions(chunks, chunks.size(), m.ct, np, &workers, true)) {
     return false;
   }
-
-  std::vector<std::vector<std::vector<std::pair<uint32_t, uint32_t>>>>
-      out_by_input(inputs.size());
-  for (auto& parts : out_by_input) {
-    parts.resize(num_partitions);
-  }
-
-  auto process_partition = [&](size_t p) {
-    size_t part_count = 0;
-    for (const PartitionedSetWorkerBuckets& wb : workers) {
-      part_count += wb.group0[p].size();
-    }
-    if (part_count == 0) {
-      return;
-    }
-    ColumnarSetHashTable ht(all_chunks, canon_types, part_count);
-    for (const PartitionedSetWorkerBuckets& wb : workers) {
-      for (const ColumnarSetHashTable::Ref& ref : wb.group0[p]) {
-        bool inserted = false;
-        ht.FindOrInsert(ref, &inserted);
-        if (inserted) {
-          const uint32_t owner = chunk_input[ref.chunk_idx];
-          const uint32_t local_ci = chunk_local[ref.chunk_idx];
-          out_by_input[owner][p].emplace_back(local_ci, ref.row_idx);
+  vector<vector<vector<RowPair>>> by_in(inputs.size(),
+                                        vector<vector<RowPair>>(np));
+  if (!RunPartitionTasks(np, [&](size_t p) {
+        size_t cnt = 0;
+        for (const auto& wb : workers) {
+          cnt += wb.g0[p].size();
         }
-      }
-    }
-  };
-
-  if (num_partitions <= 1) {
-    process_partition(0);
-  } else {
-    if (RunParallelTasks(num_partitions, process_partition) !=
-        Status::kSuccess) {
-      return false;
-    }
+        if (cnt == 0) {
+          return;
+        }
+        ColumnarSetHashTable ht(chunks, m.ct, cnt);
+        for (const auto& wb : workers) {
+          for (const auto& ref : wb.g0[p]) {
+            if (ht.Insert(ref).second) {
+              by_in[owner[ref.ci]][p].emplace_back(local[ref.ci], ref.ri);
+            }
+          }
+        }
+      })) {
+    return false;
   }
-  std::vector<PartitionedSetWorkerBuckets>{}.swap(workers);
-
-  auto out_table = std::make_shared<ColumnarTable>();
-  for (size_t idx = 0; idx < inputs.size(); ++idx) {
-    if (inputs[idx]->columnar) {
-      const std::span<const uint8_t> side_null_span(
-          per_input_all_null.data() + (idx * ncols), ncols);
-      if (!AppendSetMaterializedSide(inputs[idx]->columnar, out_by_input[idx],
-                                     side_null_span, canon_types,
-                                     canon_unsigned, out_table.get()))
-        return false;
-    }
-  }
-  return finish_with_table(std::move(out_table));
+  vector<WorkerBuckets>{}.swap(workers);
+  return MaterializeAndFinish(inputs, m, by_in);
 }
 
 }  // namespace tinylamb::relational_detail

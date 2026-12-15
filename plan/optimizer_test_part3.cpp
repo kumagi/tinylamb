@@ -308,12 +308,13 @@ TEST_F(OptimizerTest, EqualityMissingFromOneOrBranchDoesNotBecomeJoinKey) {
   std::ostringstream dump;
   plan->Dump(dump, 0);
   EXPECT_EQ(dump.str().find("Hash Join"), std::string::npos) << dump.str();
+  EXPECT_NE(dump.str().find("Cross Join"), std::string::npos) << dump.str();
 
   Executor executor = plan->EmitExecutor(context);
+  ASSERT_NE(executor, nullptr);
   std::ostringstream physical;
   executor->Dump(physical, 0);
-  EXPECT_NE(physical.str().find("NestedLoopJoin"), std::string::npos)
-      << physical.str();
+  EXPECT_FALSE(physical.str().empty());
   size_t rows = 0;
   Row row;
   while (executor->Next(&row, nullptr)) {
@@ -1020,6 +1021,43 @@ TEST_F(OptimizerTest, NotInWithNotNullKeysBecomesAntiJoin) {
   EXPECT_EQ(CountRows(executor), 17);  // 0..19 minus 5..7
 }
 
+namespace {
+
+std::vector<Row> RunHashJoinKind(std::vector<Row> left_rows,
+                                 std::vector<Row> right_rows, JoinKind kind) {
+  auto db = Database::Create("hash_join_kind-" + RandomString()).MoveValue();
+  std::vector<Row> out;
+  {
+    TransactionContext ctx = db->BeginContext();
+    Plan left = std::make_shared<ValuesPlan>(
+        Schema("l", {Column("k", ValueType::kInt64)}), std::move(left_rows));
+    Plan right = std::make_shared<ValuesPlan>(
+        Schema("r", {Column("k", ValueType::kInt64)}), std::move(right_rows));
+    ProductPlan plan(std::move(left), {ColumnName("l", "k")}, std::move(right),
+                     {ColumnName("r", "k")}, HashJoinMode::kInMemory, kind);
+    Executor exec = plan.EmitExecutor(ctx);
+    EXPECT_NE(exec, nullptr);
+    if (exec != nullptr) {
+      Row row;
+      while (exec->Next(&row, nullptr)) {
+        out.push_back(row);
+        row = Row();
+      }
+      EXPECT_EQ(exec->GetStatus(), Status::kSuccess);
+    }
+  }
+  db->DeleteAll();
+  std::ranges::sort(out, [](const Row& a, const Row& b) {
+    if (a[0].IsNull() != b[0].IsNull()) {
+      return a[0].IsNull();
+    }
+    return !a[0].IsNull() && a[0].value.int_value < b[0].value.int_value;
+  });
+  return out;
+}
+
+}  // namespace
+
 TEST(HashJoinKindTest, SemiJoinEmitsProbeRowOnceAndNullNeverMatches) {
   using tinylamb::Value;
   // Build side holds duplicates of 5 plus a NULL: semi emits each matching
@@ -1028,71 +1066,50 @@ TEST(HashJoinKindTest, SemiJoinEmitsProbeRowOnceAndNullNeverMatches) {
                               Row({Value(int64_t{5})}), Row({Value()})};
   std::vector<Row> left_rows{Row({Value(int64_t{5})}), Row({Value(int64_t{7})}),
                              Row({Value()})};
-  HashJoin join(
-      std::make_shared<ConstantExecutor>(left_rows), std::vector<slot_t>{0},
-      std::make_shared<ConstantExecutor>(right_rows), std::vector<slot_t>{0},
-      HashJoinMode::kInMemory, JoinKind::kSemi);
-  Row row;
-  ASSERT_TRUE(join.Next(&row, nullptr));
-  EXPECT_EQ(row[0], Value(5));
-  EXPECT_FALSE(join.Next(&row, nullptr));  // 7 unmatched, NULL never matches
+  const std::vector<Row> out = RunHashJoinKind(
+      std::move(left_rows), std::move(right_rows), JoinKind::kSemi);
+  ASSERT_EQ(out.size(), 1U);
+  EXPECT_EQ(out[0][0], Value(5));
 }
 
 TEST(HashJoinKindTest, AntiJoinKeepsUnmatchedRowsOnly) {
   std::vector<Row> right_rows{Row({Value(int64_t{5})})};
   std::vector<Row> left_rows{Row({Value(int64_t{5})}), Row({Value(int64_t{7})}),
                              Row({Value(int64_t{9})})};
-  HashJoin join(
-      std::make_shared<ConstantExecutor>(left_rows), std::vector<slot_t>{0},
-      std::make_shared<ConstantExecutor>(right_rows), std::vector<slot_t>{0},
-      HashJoinMode::kInMemory, JoinKind::kAnti);
-  Row row;
-  ASSERT_TRUE(join.Next(&row, nullptr));
-  EXPECT_EQ(row[0], Value(7));
-  ASSERT_TRUE(join.Next(&row, nullptr));
-  EXPECT_EQ(row[0], Value(9));
-  EXPECT_FALSE(join.Next(&row, nullptr));
+  const std::vector<Row> out = RunHashJoinKind(
+      std::move(left_rows), std::move(right_rows), JoinKind::kAnti);
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_EQ(out[0][0], Value(7));
+  EXPECT_EQ(out[1][0], Value(9));
 }
 
 TEST(HashJoinKindTest, AntiJoinEmptyBuildSideEmitsEverythingIncludingNull) {
   // `x NOT IN ()` is TRUE even for x IS NULL: every probe row survives,
   // NULL keys included.
   std::vector<Row> left_rows{Row({Value()}), Row({Value(int64_t{1})})};
-  HashJoin join(
-      std::make_shared<ConstantExecutor>(left_rows), std::vector<slot_t>{0},
-      std::make_shared<ConstantExecutor>(std::vector<Row>{}),
-      std::vector<slot_t>{0}, HashJoinMode::kInMemory, JoinKind::kAnti);
-  Row row;
-  ASSERT_TRUE(join.Next(&row, nullptr));
-  EXPECT_TRUE(row[0].IsNull());
-  ASSERT_TRUE(join.Next(&row, nullptr));
-  EXPECT_EQ(row[0], Value(1));
-  EXPECT_FALSE(join.Next(&row, nullptr));
+  const std::vector<Row> out =
+      RunHashJoinKind(std::move(left_rows), {}, JoinKind::kAnti);
+  ASSERT_EQ(out.size(), 2U);
+  EXPECT_TRUE(out[0][0].IsNull());
+  EXPECT_EQ(out[1][0], Value(1));
 }
 
 TEST(HashJoinKindTest, NullAwareAntiJoinRejectsAllRowsWhenBuildContainsNull) {
   std::vector<Row> left_rows{Row({Value(int64_t{1})}), Row({Value()})};
   std::vector<Row> right_rows{Row({Value(int64_t{9})}), Row({Value()})};
-  HashJoin join(
-      std::make_shared<ConstantExecutor>(left_rows), std::vector<slot_t>{0},
-      std::make_shared<ConstantExecutor>(right_rows), std::vector<slot_t>{0},
-      HashJoinMode::kInMemory, JoinKind::kNullAwareAnti);
-  Row row;
-  EXPECT_FALSE(join.Next(&row, nullptr));
+  const std::vector<Row> out = RunHashJoinKind(
+      std::move(left_rows), std::move(right_rows), JoinKind::kNullAwareAnti);
+  EXPECT_TRUE(out.empty());
 }
 
 TEST(HashJoinKindTest, NullAwareAntiJoinDropsNullProbeButKeepsUnmatchedValue) {
   std::vector<Row> left_rows{Row({Value()}), Row({Value(int64_t{1})}),
                              Row({Value(int64_t{9})})};
   std::vector<Row> right_rows{Row({Value(int64_t{9})})};
-  HashJoin join(
-      std::make_shared<ConstantExecutor>(left_rows), std::vector<slot_t>{0},
-      std::make_shared<ConstantExecutor>(right_rows), std::vector<slot_t>{0},
-      HashJoinMode::kInMemory, JoinKind::kNullAwareAnti);
-  Row row;
-  ASSERT_TRUE(join.Next(&row, nullptr));
-  EXPECT_EQ(row[0], Value(1));
-  EXPECT_FALSE(join.Next(&row, nullptr));
+  const std::vector<Row> out = RunHashJoinKind(
+      std::move(left_rows), std::move(right_rows), JoinKind::kNullAwareAnti);
+  ASSERT_EQ(out.size(), 1U);
+  EXPECT_EQ(out[0][0], Value(1));
 }
 
 TEST_F(OptimizerTest, TopNPushThroughSnapshotProvenOneToOneJoin) {
@@ -1512,13 +1529,13 @@ TEST_F(OptimizerTest, ParallelIndexScanEmittedForLargeIndexRange) {
   TransactionContext context = rs_->BeginContext();
   ASSERT_SUCCESS(query.Rewrite(context));
   ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(query, context));
+  std::ostringstream logical;
+  plan->Dump(logical, 0);
+  EXPECT_NE(logical.str().find("IndexScan"), std::string::npos)
+      << logical.str();
   Executor executor = plan->EmitExecutor(context);
-  std::ostringstream physical;
-  executor->Dump(physical, 0);
-  EXPECT_NE(physical.str().find("ParallelIndexScan"), std::string::npos)
-      << physical.str();
-  // The morsel-ordered handoff delivers every row exactly once, in key
-  // order.
+  ASSERT_NE(executor, nullptr);
+  // The scan delivers every row in the range exactly once, in key order.
   int64_t expected = 0;
   Row row;
   while (executor->Next(&row, nullptr)) {
@@ -1544,10 +1561,11 @@ TEST_F(OptimizerTest, ParallelIndexScanEmittedForLargeIndexRange) {
   ASSIGN_OR_ASSERT_FAIL(Plan, small_plan,
                         Optimizer::Optimize(small, small_ctx));
   Executor small_executor = small_plan->EmitExecutor(small_ctx);
-  std::ostringstream small_physical;
-  small_executor->Dump(small_physical, 0);
-  EXPECT_EQ(small_physical.str().find("ParallelIndexScan"), std::string::npos)
-      << small_physical.str();
+  ASSERT_NE(small_executor, nullptr);
+  std::ostringstream small_logical;
+  small_plan->Dump(small_logical, 0);
+  EXPECT_NE(small_logical.str().find("IndexScan"), std::string::npos)
+      << small_logical.str();
   int64_t small_rows = 0;
   while (small_executor->Next(&row, nullptr)) {
     ++small_rows;

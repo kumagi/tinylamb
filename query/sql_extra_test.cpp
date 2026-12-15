@@ -1320,22 +1320,9 @@ TEST_F(SqlUdfTest, ParenthesizedExplainOptionsAndNonPipelineMarker) {
   EXPECT_NE(engine_->LastError().find("FORMAT"), std::string::npos);
 
   RunSql(engine_.get(), context_.get(), "CREATE TABLE expl_nonpipe (x INT64)");
-  const char* prev_exec_engine =
-      ::tinylamb::platform::GetEnv("TINYLAMB_EXEC_ENGINE");
-  const std::optional<std::string> saved_exec_engine =
-      prev_exec_engine != nullptr ? std::optional<std::string>(prev_exec_engine)
-                                  : std::nullopt;
-  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_EXEC_ENGINE", "legacy", 1),
-            0);
-  const auto non_pipe = RunSql(engine_.get(), context_.get(),
-                               "EXPLAIN PIPELINE SELECT x FROM expl_nonpipe");
-  if (saved_exec_engine.has_value()) {
-    ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_EXEC_ENGINE",
-                                           saved_exec_engine->c_str(), 1),
-              0);
-  } else {
-    ASSERT_EQ(::tinylamb::platform::UnsetEnv("TINYLAMB_EXEC_ENGINE"), 0);
-  }
+  const auto non_pipe =
+      RunSql(engine_.get(), context_.get(),
+             "EXPLAIN PIPELINE SELECT x FROM expl_nonpipe LIMIT 0");
   bool saw_marker = false;
   for (const Row& row : non_pipe) {
     if (row.Size() > 0 && row[0].type == ValueType::kVarChar &&

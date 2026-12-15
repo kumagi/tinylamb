@@ -1,306 +1,176 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- * Licensed under the Apache License, Version 2.0.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "index_only_scan_plan.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <cstddef>
-#include <optional>
-#include <ostream>
 #include <span>
-#include <string>
-#include <utility>
-#include <vector>
 
-#include "database/transaction_context.hpp"
 #include "expression/column_value.hpp"
-#include "expression/expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "index/index.hpp"
-#include "index/index_schema.hpp"
 #include "table/table.hpp"
-#include "type/collation.hpp"
-#include "type/column.hpp"
-#include "type/column_name.hpp"
-#include "type/type.hpp"
-#include "type/value.hpp"
 
 namespace tinylamb {
 namespace {
 
-// memcomparable NaN sorts above every DOUBLE, while ORDER BY sorts it first.
-// Without a finite upper bound the index byte order cannot prove ORDER BY.
-bool DoubleKeyOrderIsSound(const Table& table, const Index& index,
-                           const TableStatistics& stats,
-                           const std::vector<Value>& begin_key,
-                           const std::vector<Value>& end_key,
-                           std::span<const ColumnName> provided_order) {
-  if (provided_order.empty() || index.sc_.key_.empty()) {
+using Exprs = std::vector<Expression>;
+using Bools = std::vector<bool>;
+using OptBools = std::vector<std::optional<bool>>;
+using Vals = std::vector<Value>;
+using Cols = std::vector<ColumnName>;
+
+bool IsComp(ValueType t) {
+  return t == ValueType::kArray || t == ValueType::kStruct;
+}
+bool IsCi(const Column& c) {
+  return c.GetCollation() == static_cast<uint8_t>(Collation::kCaseInsensitive);
+}
+
+bool KeyPinned(const Vals& lo, const Vals& hi, size_t k) {
+  return k < lo.size() && k < hi.size() && !lo[k].IsNull() && !hi[k].IsNull() &&
+         lo[k] == hi[k] &&
+         !(lo[k].type == ValueType::kDouble &&
+           std::isnan(lo[k].value.double_value));
+}
+
+size_t FindKeyPos(const Schema& sc, const Index& idx, const ColumnName& name) {
+  for (size_t k = 0; k < idx.sc_.key_.size(); ++k) {
+    if (sc.GetColumn(idx.sc_.key_[k]).Name() == name) {
+      return k;
+    }
+  }
+  return idx.sc_.key_.size();
+}
+
+bool ColMatches(const ColumnName& req, const ColumnName& prov,
+                std::string_view rel) {
+  const std::string_view r =
+      prov.schema.empty() ? rel : std::string_view(prov.schema);
+  return req.name == prov.name && (req.schema.empty() || req.schema == r);
+}
+
+bool KeyOrderIsSound(const Schema& sc, const Index& idx,
+                     const TableStatistics& st, const Vals& lo, const Vals& hi,
+                     std::span<const ColumnName> prov) {
+  const auto& ks = idx.sc_.key_;
+  if (prov.empty() || ks.empty()) {
     return true;
   }
-  // A lexicographic upper bound does not exclude NaN from a later
-  // component for every earlier component. Keep the sort in that case.
-  for (const ColumnName& name : provided_order.subspan(1)) {
-    const auto key = std::ranges::find_if(index.sc_.key_, [&](slot_t column) {
-      return table.GetSchema().GetColumn(column).Name() == name;
-    });
-    if (key == index.sc_.key_.end() ||
-        table.GetSchema().GetColumn(*key).Type() == ValueType::kDouble) {
+  const bool enums = HasComplianceEnumRanks();
+  const auto bin_vc = [&](size_t k) {
+    const Column& c = sc.GetColumn(ks[k]);
+    return c.Type() == ValueType::kVarChar && !c.IsInterval() && !IsCi(c) &&
+           idx.sc_.KeyCollation(k) != Collation::kCaseInsensitive;
+  };
+  for (const ColumnName& n : prov.subspan(1)) {
+    const size_t p = FindKeyPos(sc, idx, n);
+    if (p == ks.size() || sc.GetColumn(ks[p]).Type() == ValueType::kDouble ||
+        (enums && bin_vc(p))) {
       return false;
     }
   }
-  size_t key_pos = index.sc_.key_.size();
-  for (size_t k = 0; k < index.sc_.key_.size(); ++k) {
-    if (table.GetSchema().GetColumn(index.sc_.key_[k]).Name() ==
-        provided_order.front()) {
-      key_pos = k;
-      break;
-    }
-  }
-  if (key_pos == index.sc_.key_.size() ||
-      table.GetSchema().GetColumn(index.sc_.key_[key_pos]).Type() !=
-          ValueType::kDouble) {
-    return key_pos != index.sc_.key_.size();
-  }
-  bool prefix_equality_pinned = true;
-  for (size_t k = 0; k < key_pos; ++k) {
-    if (k >= begin_key.size() || k >= end_key.size() || begin_key[k].IsNull() ||
-        begin_key[k] != end_key[k] ||
-        (begin_key[k].type == ValueType::kDouble &&
-         std::isnan(begin_key[k].value.double_value))) {
-      prefix_equality_pinned = false;
-      break;
-    }
-  }
-  if (prefix_equality_pinned && end_key.size() > key_pos &&
-      end_key[key_pos].type == ValueType::kDouble &&
-      std::isfinite(end_key[key_pos].value.double_value)) {
-    return true;
-  }
-  // ANALYZE ranks NaN first; a finite lowest boundary proves absence.
-  // (An open-ended seek key must not short-circuit this proof.)
-  // `stats` is projected by IndexOnlyStats into index-output order
-  // (index.sc_.key_[0..k-1] followed by deduplicated include_ columns), so
-  // key_pos indexes the key column directly rather than its table slot.
-  if (key_pos >= stats.Columns()) {
+  const size_t kp = FindKeyPos(sc, idx, prov.front());
+  if (kp == ks.size()) {
     return false;
   }
-  const ColumnStats& col = stats.Column(key_pos);
-  if (col.Unmeasured()) {
-    return false;
+  bool pinned = true;
+  for (size_t k = 0; k < kp && pinned; ++k) {
+    pinned = KeyPinned(lo, hi, k);
   }
-  if (col.NonNullCount() == 0) {
-    return true;
-  }
-  const auto& lowest = col.LowestValues();
-  return !lowest.empty() && lowest.front().value.type == ValueType::kDouble &&
-         std::isfinite(lowest.front().value.value.double_value);
-}
-
-// Binary VARCHAR ORDER BY ranks compliance ENUM spellings by EnumRank when
-// compliance ENUM ordering is registered, while memcomparable index keys store
-// raw bytes. Without seek bounds that exclude that ENUM band, index byte order
-// cannot prove ORDER BY compatibility.
-bool VarCharKeyOrderIsSound(const Table& table, const Index& index,
-                            const std::vector<Value>& begin_key,
-                            const std::vector<Value>& end_key,
-                            std::span<const ColumnName> provided_order) {
-  if (provided_order.empty() || index.sc_.key_.empty()) {
-    return true;
-  }
-  const auto is_binary_varchar = [&](size_t k) {
-    const Column& col = table.GetSchema().GetColumn(index.sc_.key_[k]);
-    return col.Type() == ValueType::kVarChar && !col.IsInterval() &&
-           col.GetCollation() !=
-               static_cast<uint8_t>(Collation::kCaseInsensitive) &&
-           index.sc_.KeyCollation(k) != Collation::kCaseInsensitive;
-  };
-  for (const ColumnName& name : provided_order.subspan(1)) {
-    size_t pos = index.sc_.key_.size();
-    for (size_t k = 0; k < index.sc_.key_.size(); ++k) {
-      if (table.GetSchema().GetColumn(index.sc_.key_[k]).Name() == name) {
-        pos = k;
-        break;
+  if (sc.GetColumn(ks[kp]).Type() == ValueType::kDouble) {
+    const bool fin_hi = pinned && hi.size() > kp &&
+                        hi[kp].type == ValueType::kDouble &&
+                        std::isfinite(hi[kp].value.double_value);
+    if (!fin_hi) {
+      if (kp >= st.Columns() || st.Column(kp).Unmeasured()) {
+        return false;
+      }
+      const auto& col = st.Column(kp);
+      const auto& low = col.LowestValues();
+      if (col.NonNullCount() > 0 &&
+          (low.empty() || low.front().value.type != ValueType::kDouble ||
+           !std::isfinite(low.front().value.value.double_value))) {
+        return false;
       }
     }
-    if (pos == index.sc_.key_.size() ||
-        (HasComplianceEnumRanks() && is_binary_varchar(pos))) {
-      return false;
-    }
   }
-  size_t key_pos = index.sc_.key_.size();
-  for (size_t k = 0; k < index.sc_.key_.size(); ++k) {
-    if (table.GetSchema().GetColumn(index.sc_.key_[k]).Name() ==
-        provided_order.front()) {
-      key_pos = k;
-      break;
-    }
-  }
-  if (key_pos == index.sc_.key_.size()) {
-    return false;
-  }
-  if (!HasComplianceEnumRanks() || !is_binary_varchar(key_pos)) {
-    return true;
-  }
-  for (size_t k = 0; k < key_pos; ++k) {
-    if (k >= begin_key.size() || k >= end_key.size() || begin_key[k].IsNull() ||
-        begin_key[k] != end_key[k] ||
-        (begin_key[k].type == ValueType::kDouble &&
-         std::isnan(begin_key[k].value.double_value))) {
-      return false;
-    }
-  }
-  const bool has_lower = begin_key.size() > key_pos &&
-                         begin_key[key_pos].type == ValueType::kVarChar &&
-                         !begin_key[key_pos].IsInterval();
-  const bool has_upper = end_key.size() > key_pos &&
-                         end_key[key_pos].type == ValueType::kVarChar &&
-                         !end_key[key_pos].IsInterval();
-  return !VarCharBandMayContainComplianceEnum(
-      has_lower ? begin_key[key_pos].AsStringView() : std::string_view{},
-      has_lower,
-      has_upper ? end_key[key_pos].AsStringView() : std::string_view{},
-      has_upper);
-}
-
-bool OrderMatches(const std::vector<ColumnName>& provided, bool scan_ascending,
-                  const std::vector<Expression>& expressions,
-                  const std::vector<bool>& ascending,
-                  const std::vector<std::optional<bool>>& nulls_first,
-                  std::string_view scan_relation) {
-  if (provided.empty() || expressions.empty() ||
-      expressions.size() != ascending.size() ||
-      expressions.size() > provided.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < expressions.size(); ++i) {
-    // Index keys use memcomparable byte order with NULL encoded smallest.
-    const bool requested = i < nulls_first.size()
-                               ? nulls_first[i].value_or(ascending[i])
-                               : ascending[i];
-    if (requested != scan_ascending) {
-      return false;
-    }
-    // NULL placement alone does not determine the value direction: a
-    // memcomparable forward scan yields NULLS FIRST + ascending values, while
-    // a reverse scan yields descending values + NULLS LAST.  An explicit
-    // `ASC NULLS LAST` therefore matches a reverse scan's NULL position but
-    // not its value order; likewise `DESC NULLS FIRST` cannot be served by a
-    // forward scan.  IndexScanPlan::OrderMatches re-checks this as well.
-    if (ascending[i] != scan_ascending) {
-      return false;
-    }
-    if (!expressions[i] || expressions[i]->Type() != TypeTag::kColumnValue) {
-      return false;
-    }
-    const ColumnName& requested_column =
-        expressions[i]->AsColumnValue().GetColumnName();
-    if (requested_column.name != provided[i].name) {
-      return false;
-    }
-    // Same qualifier contract as IndexScanPlan::OrderMatches: an
-    // unqualified provided name belongs to the scanned relation, so a
-    // request qualified with any other relation must not match on the bare
-    // name alone.
-    const std::string_view provided_relation =
-        provided[i].schema.empty() ? scan_relation
-                                   : std::string_view(provided[i].schema);
-    if (!requested_column.schema.empty() &&
-        requested_column.schema != provided_relation) {
-      return false;
-    }
+  if (enums && bin_vc(kp)) {
+    const auto vc = [&](const Vals& v) {
+      return v.size() > kp && v[kp].type == ValueType::kVarChar &&
+             !v[kp].IsInterval();
+    };
+    const bool has_lo = vc(lo);
+    const bool has_hi = vc(hi);
+    return pinned &&
+           !VarCharBandMayContainComplianceEnum(
+               has_lo ? lo[kp].AsStringView() : std::string_view{}, has_lo,
+               has_hi ? hi[kp].AsStringView() : std::string_view{}, has_hi);
   }
   return true;
 }
 
-TableStatistics IndexRangeStats(const TableStatistics& source,
-                                const Index& index,
-                                const std::vector<Value>& begin_key,
-                                const std::vector<Value>& end_key) {
-  TableStatistics result = source;
-  size_t equality_rows = result.Rows();
-  size_t equality_keys = 0;
-  const size_t key_count = std::max(begin_key.size(), end_key.size());
-  for (size_t i = 0; i < key_count; ++i) {
-    if (i >= index.sc_.key_.size()) {
-      break;
-    }
-    const Value lower = i < begin_key.size() ? begin_key[i] : Value();
-    const Value upper = i < end_key.size() ? end_key[i] : Value();
-    result =
-        result.TransformBy(static_cast<int>(index.sc_.key_[i]), lower, upper);
-    if (!lower.IsNull() && !upper.IsNull() && lower == upper) {
-      equality_rows = result.Rows();
-      ++equality_keys;
+template <typename Fn>
+void ForEachSlot(const Index& idx, Fn&& fn) {
+  for (const slot_t s : idx.sc_.key_) {
+    fn(s);
+  }
+  for (const slot_t s : idx.sc_.include_) {
+    if (std::ranges::find(idx.sc_.key_, s) == idx.sc_.key_.end()) {
+      fn(s);
     }
   }
-  // Correlation damping applies only after an equality prefix. Mirror
-  // IndexRangeStats: a deeper range key may round above the equality anchor,
-  // in which case cap it at the anchor so the estimate stays monotone in
-  // transform order (and the damping subtraction can never underflow).
-  if (equality_keys != 0) {
-    if (result.Rows() < equality_rows) {
-      const size_t difference = equality_rows - result.Rows();
-      const size_t estimate =
-          equality_rows - (difference / 2) - (difference % 2);
-      result = result.ScaleCardinality(estimate);
-    } else if (result.Rows() > equality_rows) {
-      result = result.ScaleCardinality(equality_rows);
-    }
-  }
-  return result;
 }
 
-TableStatistics IndexOnlyStats(const TableStatistics& source,
-                               const Schema& table_schema, const Index& index) {
-  std::vector<ColumnStats> columns;
-  columns.reserve(index.sc_.key_.size() + index.sc_.include_.size());
-  for (const slot_t slot : index.sc_.key_) {
-    if (slot < table_schema.ColumnCount() && slot < source.Columns()) {
-      columns.push_back(source.Column(slot));
-    } else if (slot < table_schema.ColumnCount()) {
-      columns.emplace_back(table_schema.GetColumn(slot).Type());
-    } else {
-      columns.emplace_back(ValueType::kNull);
+TableStatistics IndexRangeStats(const TableStatistics& src, const Index& idx,
+                                const Vals& beg, const Vals& end) {
+  TableStatistics res = src;
+  size_t eq_rows = res.Rows();
+  size_t eq_keys = 0;
+  const size_t n =
+      std::min(idx.sc_.key_.size(), std::max(beg.size(), end.size()));
+  for (size_t i = 0; i < n; ++i) {
+    const Value lo = i < beg.size() ? beg[i] : Value();
+    const Value hi = i < end.size() ? end[i] : Value();
+    res = res.TransformBy(static_cast<int>(idx.sc_.key_[i]), lo, hi);
+    if (!lo.IsNull() && !hi.IsNull() && lo == hi) {
+      eq_rows = res.Rows();
+      ++eq_keys;
     }
   }
-  for (const slot_t slot : index.sc_.include_) {
-    // Match OutputSchema(): a slot present in both key_ and include_ appears
-    // only once so stats_ stays 1:1 with output_schema_.
-    if (std::ranges::find(index.sc_.key_, slot) != index.sc_.key_.end()) {
-      continue;
-    }
-    if (slot < table_schema.ColumnCount() && slot < source.Columns()) {
-      columns.push_back(source.Column(slot));
-    } else if (slot < table_schema.ColumnCount()) {
-      columns.emplace_back(table_schema.GetColumn(slot).Type());
-    } else {
-      columns.emplace_back(ValueType::kNull);
-    }
+  if (eq_keys != 0 && res.Rows() != eq_rows) {
+    const size_t d = res.Rows() < eq_rows ? eq_rows - res.Rows() : 0;
+    res = res.ScaleCardinality(d > 0 ? eq_rows - (d / 2) - (d % 2) : eq_rows);
   }
-  TableStatistics result(Schema("", {}));
-  result.Assign(source.Rows(), std::move(columns));
-  return result;
+  return res;
 }
 
-bool IsUniquePointLookup(const Index& index,
-                         const std::vector<Value>& begin_key,
-                         const std::vector<Value>& end_key) {
-  return index.IsUnique() && !begin_key.empty() && begin_key == end_key &&
-         begin_key.size() == index.sc_.key_.size();
+TableStatistics IndexOnlyStats(const TableStatistics& src, const Schema& sc,
+                               const Index& idx) {
+  std::vector<ColumnStats> cols;
+  cols.reserve(idx.sc_.key_.size() + idx.sc_.include_.size());
+  ForEachSlot(idx, [&](slot_t s) {
+    const bool in_sc = s < sc.ColumnCount();
+    cols.push_back(
+        (in_sc && s < src.Columns())
+            ? src.Column(s)
+            : ColumnStats(in_sc ? sc.GetColumn(s).Type() : ValueType::kNull));
+  });
+  TableStatistics res(Schema("", {}));
+  res.Assign(src.Rows(), std::move(cols));
+  return res;
+}
+
+bool IsUniquePoint(const Index& idx, const Vals& beg, const Vals& end) {
+  return idx.IsUnique() && !beg.empty() && beg == end &&
+         beg.size() == idx.sc_.key_.size();
 }
 
 }  // namespace
 
 IndexOnlyScanPlan::IndexOnlyScanPlan(const Table& table, const Index& index,
-                                     const TableStatistics& ts,
-                                     std::vector<Value> begin_key,
-                                     std::vector<Value> end_key, bool ascending,
-                                     Expression where,
-                                     std::vector<ColumnName> provided_order)
+                                     const TableStatistics& ts, Vals begin_key,
+                                     Vals end_key, bool ascending,
+                                     Expression where, Cols provided_order)
     : table_(table),
       index_(index),
       stats_(
@@ -314,155 +184,96 @@ IndexOnlyScanPlan::IndexOnlyScanPlan(const Table& table, const Index& index,
       where_(std::move(where)),
       output_schema_(OutputSchema()),
       provided_order_(std::move(provided_order)) {
-  if (IsUniquePointLookup(index_, begin_key_, end_key_)) {
+  if (IsUniquePoint(index_, begin_key_, end_key_)) {
     stats_ = stats_.ScaleCardinality(1);
   }
 }
 
 Schema IndexOnlyScanPlan::OutputSchema() const {
-  const Schema& table_schema = table_.GetSchema();
+  const Schema& sc = table_.GetSchema();
   std::vector<Column> cols;
   cols.reserve(index_.sc_.key_.size() + index_.sc_.include_.size());
-  for (const auto& key : index_.sc_.key_) {
-    if (key < table_schema.ColumnCount()) {
-      cols.push_back(table_schema.GetColumn(key));
+  ForEachSlot(index_, [&](slot_t s) {
+    if (s < sc.ColumnCount()) {
+      cols.push_back(sc.GetColumn(s));
     }
-  }
-  for (const auto& included : index_.sc_.include_) {
-    if (included >= table_schema.ColumnCount()) {
-      continue;
-    }
-    // A slot present in both key_ and include_ must appear only once.
-    bool duplicate = false;
-    for (const auto& key : index_.sc_.key_) {
-      if (key == included) {
-        duplicate = true;
-        break;
-      }
-    }
-    if (!duplicate) {
-      cols.push_back(table_schema.GetColumn(included));
-    }
-  }
+  });
   return {"", std::move(cols)};
 }
 
-// EmitExecutor lives in the relational factory
-// (executor/relational_factory.cpp).
-
 size_t IndexOnlyScanPlan::AccessRowCount() const { return EmitRowCount(); }
-
 size_t IndexOnlyScanPlan::EmitRowCount() const {
-  if (IsUniquePointLookup(index_, begin_key_, end_key_)) {
-    return 1;
-  }
-  return stats_.Rows();
+  return IsUniquePoint(index_, begin_key_, end_key_) ? 1 : stats_.Rows();
 }
 
-bool IndexOnlyScanPlan::IsOrderedBy(const std::vector<Expression>& expressions,
-                                    const std::vector<bool>& ascending) const {
-  return IsOrderedBy(expressions, ascending, {});
+bool IndexOnlyScanPlan::IsOrderedBy(const Exprs& e, const Bools& a) const {
+  return IsOrderedBy(e, a, {});
 }
 
-bool IndexOnlyScanPlan::IsOrderedBy(
-    const std::vector<Expression>& expressions,
-    const std::vector<bool>& ascending,
-    const std::vector<std::optional<bool>>& nulls_first) const {
-  if (expressions.empty() || expressions.size() != ascending.size()) {
+bool IndexOnlyScanPlan::IsOrderedBy(const Exprs& exprs, const Bools& asc,
+                                    const OptBools& nf) const {
+  if (exprs.empty() || exprs.size() != asc.size()) {
     return false;
   }
+  const Schema& sc = table_.GetSchema();
+  const std::string_view rel = sc.Name();
   size_t skip = 0;
   if (!begin_key_.empty() && !end_key_.empty()) {
-    const Schema& table_schema = table_.GetSchema();
-    const std::string_view scan_relation = table_schema.Name();
-    std::vector<ColumnName> pinned_prefix;
-    const size_t max_prefix =
+    Cols pinned;
+    const size_t n =
         std::min({index_.sc_.key_.size(), begin_key_.size(), end_key_.size()});
-    for (size_t k = 0; k < max_prefix; ++k) {
-      if (begin_key_[k].IsNull() || end_key_[k].IsNull() ||
-          begin_key_[k] != end_key_[k] ||
-          (begin_key_[k].type == ValueType::kDouble &&
-           std::isnan(begin_key_[k].value.double_value))) {
+    for (size_t k = 0; k < n && KeyPinned(begin_key_, end_key_, k); ++k) {
+      const Column& c = sc.GetColumn(index_.sc_.key_[k]);
+      if (index_.sc_.KeyCollation(k) == Collation::kCaseInsensitive ||
+          IsComp(c.Type()) || IsCi(c)) {
         break;
       }
-      if (index_.sc_.KeyCollation(k) == Collation::kCaseInsensitive) {
-        break;
-      }
-      const Column& col = table_schema.GetColumn(index_.sc_.key_[k]);
-      if (col.Type() == ValueType::kArray || col.Type() == ValueType::kStruct ||
-          col.GetCollation() ==
-              static_cast<uint8_t>(Collation::kCaseInsensitive)) {
-        break;
-      }
-      pinned_prefix.push_back(col.Name());
+      pinned.push_back(c.Name());
     }
-    while (skip < expressions.size() && !pinned_prefix.empty()) {
-      const Expression& expr = expressions[skip];
-      if (!expr || expr->Type() != TypeTag::kColumnValue) {
-        break;
-      }
-      const ColumnName& col = expr->AsColumnValue().GetColumnName();
-      const bool matched =
-          std::ranges::any_of(pinned_prefix, [&](const ColumnName& pinned) {
-            const std::string_view pinned_rel =
-                pinned.schema.empty() ? scan_relation
-                                      : std::string_view(pinned.schema);
-            return col.name == pinned.name &&
-                   (col.schema.empty() || col.schema == pinned_rel);
-          });
-      if (!matched) {
-        break;
-      }
+    while (skip < exprs.size() && !pinned.empty() && exprs[skip] &&
+           exprs[skip]->Type() == TypeTag::kColumnValue &&
+           std::ranges::any_of(
+               pinned,
+               [&](const ColumnName& p) {
+                 return ColMatches(exprs[skip]->AsColumnValue().GetColumnName(),
+                                   p, rel);
+               })) {
       ++skip;
     }
-    if (skip == expressions.size()) {
+    if (skip == exprs.size()) {
       return true;
     }
   }
-  const std::vector<Expression> rem_exprs(
-      expressions.begin() + static_cast<std::ptrdiff_t>(skip),
-      expressions.end());
-  const std::vector<bool> rem_asc(
-      ascending.begin() + static_cast<std::ptrdiff_t>(skip), ascending.end());
-  std::vector<std::optional<bool>> rem_nf;
-  if (skip < nulls_first.size()) {
-    rem_nf.assign(nulls_first.begin() + static_cast<std::ptrdiff_t>(skip),
-                  nulls_first.end());
-  }
-  if (!OrderMatches(provided_order_, ascending_, rem_exprs, rem_asc, rem_nf,
-                    table_.GetSchema().Name()) ||
-      !DoubleKeyOrderIsSound(
-          table_, index_, stats_, begin_key_, end_key_,
-          std::span{provided_order_}.first(rem_exprs.size())) ||
-      !VarCharKeyOrderIsSound(
-          table_, index_, begin_key_, end_key_,
-          std::span{provided_order_}.first(rem_exprs.size()))) {
+  const size_t rem = exprs.size() - skip;
+  if (provided_order_.empty() || rem > provided_order_.size()) {
     return false;
   }
-  // ARRAY/STRUCT memcomparable keys are count/name-first whereas ORDER BY is
-  // lexicographic.
-  for (size_t i = 0; i < rem_exprs.size(); ++i) {
-    const int off = table_.GetSchema().Offset(provided_order_[i]);
-    if (off >= 0) {
-      const ValueType col_type = table_.GetSchema().GetColumn(off).Type();
-      if (col_type == ValueType::kArray || col_type == ValueType::kStruct) {
-        return false;
-      }
+  for (size_t i = 0; i < rem; ++i) {
+    const size_t j = skip + i;
+    const bool rnf = j < nf.size() ? nf[j].value_or(asc[j]) : asc[j];
+    const int off = sc.Offset(provided_order_[i]);
+    if (rnf != ascending_ || asc[j] != ascending_ || !exprs[j] ||
+        exprs[j]->Type() != TypeTag::kColumnValue ||
+        !ColMatches(exprs[j]->AsColumnValue().GetColumnName(),
+                    provided_order_[i], rel) ||
+        (off >= 0 && IsComp(sc.GetColumn(off).Type()))) {
+      return false;
     }
   }
-  return true;
+  return KeyOrderIsSound(sc, index_, stats_, begin_key_, end_key_,
+                         std::span{provided_order_}.first(rem));
 }
 
 Collation IndexOnlyScanPlan::OrderCollation() const {
-  for (const ColumnName& col_name : provided_order_) {
-    const int off = table_.GetSchema().Offset(col_name);
-    if (off >= 0 &&
-        table_.GetSchema().GetColumn(static_cast<size_t>(off)).GetCollation() ==
-            static_cast<uint8_t>(Collation::kCaseInsensitive)) {
-      return Collation::kCaseInsensitive;
-    }
-  }
-  return Collation::kNone;
+  const Schema& sc = table_.GetSchema();
+  return std::ranges::any_of(
+             provided_order_,
+             [&](const ColumnName& c) {
+               const int o = sc.Offset(c);
+               return o >= 0 && IsCi(sc.GetColumn(static_cast<size_t>(o)));
+             })
+             ? Collation::kCaseInsensitive
+             : Collation::kNone;
 }
 
 void IndexOnlyScanPlan::Dump(std::ostream& o, int /*indent*/) const {
@@ -479,10 +290,9 @@ std::string IndexOnlyScanPlan::ToString() const {
 bool IndexOnlyScanPlan::ContainsParameterSlots() const {
   return ContainsParameterSlot(where_);
 }
-
-bool IndexOnlyScanPlan::InstallParameterSlots(
-    const std::vector<Value>& /*parameters*/, size_t* /*cursor*/,
-    std::vector<Expression>* slots) {
+bool IndexOnlyScanPlan::InstallParameterSlots(const Vals& /*params*/,
+                                              size_t* /*cursor*/,
+                                              Exprs* slots) {
   return CollectParameterSlots(&where_, slots);
 }
 

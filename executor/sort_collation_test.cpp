@@ -20,8 +20,6 @@
 #include "common/status_or.hpp"
 #include "executor/constant_executor.hpp"
 #include "executor/executor_base.hpp"
-#include "executor/incremental_sort.hpp"
-#include "executor/merge_append.hpp"
 #include "executor/pdqsort.hpp"
 #include "executor/query_memory.hpp"
 #include "executor/sort.hpp"
@@ -694,40 +692,6 @@ TEST(SortCollationTest, PdqSortFoldsACollatedKey) {
             (std::vector<std::string>{"apple", "APPLE", "Banana", "Cherry"}));
 }
 
-TEST(SortCollationTest, IncrementalSortTreatsFoldedPeersAsOneRun) {
-  // The input is already ordered on the *collated* name prefix, so every row
-  // is one run and the suffix key decides the order inside it. A binary
-  // prefix would have split "APPLE" from "apple" into two runs and left the
-  // suffix unsorted (3, 1, 2, 4).
-  const std::vector<Row> rows{
-      Row({Value(3), Value("APPLE")}), Row({Value(1), Value("apple")}),
-      Row({Value(2), Value("banana")}), Row({Value(4), Value("Banana")})};
-  auto sort = std::make_shared<IncrementalSortExecutor>(
-      std::make_shared<ConstantExecutor>(rows), TextSchema(),
-      CiSortKeys(CiName()), CiSortKeys(Key()));
-  EXPECT_EQ(DrainKeys(sort), (std::vector<int64_t>{1, 3, 2, 4}));
-  auto binary_prefix = std::make_shared<IncrementalSortExecutor>(
-      std::make_shared<ConstantExecutor>(rows), TextSchema(), SortKeys(Name()),
-      CiSortKeys(Key()));
-  EXPECT_EQ(DrainKeys(binary_prefix), (std::vector<int64_t>{3, 1, 2, 4}));
-}
-
-TEST(SortCollationTest, MergeAppendFoldsACollatedKey) {
-  // The output schema must name the same (unnamed) relation as the children
-  // for MergeAppend's column binding, as executor/merge_append_test.cpp does.
-  const Schema schema("", {Column("name", ValueType::kVarChar)});
-  const std::vector<Executor> children{
-      std::make_shared<ConstantExecutor>(
-          std::vector<Row>{Row({Value("Banana")}), Row({Value("date")})}),
-      std::make_shared<ConstantExecutor>(
-          std::vector<Row>{Row({Value("apple")}), Row({Value("Cherry")})})};
-  auto merge = std::make_shared<MergeAppendExecutor>(
-      children, std::vector<Schema>{schema, schema}, schema,
-      CiSortKeys(Collate(Name(), "und:ci")));
-  EXPECT_EQ(DrainNames(merge),
-            (std::vector<std::string>{"apple", "Banana", "Cherry", "date"}));
-}
-
 TEST(SortCollationTest, SortExecutorOrdersUntaggedEnumStringsByEnumRank) {
   const ScopedComplianceEnumOrdering enum_scope;
   const std::vector<Row> rows{Row({Value("TESTENUM0")}),
@@ -743,7 +707,7 @@ TEST(SortCollationTest, SortExecutorOrdersUntaggedEnumStringsByEnumRank) {
                                              "TESTENUM1"}));
 }
 
-TEST(SortCollationTest, SortAndIncrementalSortPollStatementDeadline) {
+TEST(SortCollationTest, SortPollsStatementDeadline) {
   std::vector<Row> rows;
   rows.reserve(16);
   for (int64_t i = 0; i < 16; ++i) {
@@ -751,16 +715,11 @@ TEST(SortCollationTest, SortAndIncrementalSortPollStatementDeadline) {
   }
   auto sort = std::make_shared<SortExecutor>(
       std::make_shared<ConstantExecutor>(rows), TextSchema(), SortKeys(Key()));
-  auto inc_sort = std::make_shared<IncrementalSortExecutor>(
-      std::make_shared<ConstantExecutor>(rows), TextSchema(), SortKeys(Name()),
-      SortKeys(Key()));
 
   const Transaction::ScopedThreadStatementDeadline expired(1);
   DataChunk chunk;
   EXPECT_EQ(sort->NextBatch(&chunk), 0U);
   EXPECT_EQ(sort->GetStatus(), Status::kQueryCanceled);
-  EXPECT_EQ(inc_sort->NextBatch(&chunk), 0U);
-  EXPECT_EQ(inc_sort->GetStatus(), Status::kQueryCanceled);
 }
 
 }  // namespace tinylamb

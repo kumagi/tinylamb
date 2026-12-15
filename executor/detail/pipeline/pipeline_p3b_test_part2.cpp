@@ -33,7 +33,6 @@
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/pipeline_p3b_test.hpp"
 #include "executor/full_scan.hpp"
-#include "executor/hash_join.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "executor/values.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -1664,11 +1663,44 @@ TEST(PipelineP3bTest, HashJoinDynamicFilterDoesNotPushBelowLimitOp) {
   });
   Executor probe_exec =
       std::make_shared<PipelineExecutor>(&rctx, std::move(limited_probe_graph));
-  Executor build_exec = std::make_shared<FullScan>(rctx.txn_, d);
-  HashJoin join(std::move(build_exec), {slot_t{0}}, std::move(probe_exec),
-                {slot_t{0}}, HashJoinMode::kInMemory, JoinKind::kInner,
-                /*worker_count=*/1, /*right_width=*/1, /*left_width=*/1);
-  join.EnableDynamicFilter(/*build_left=*/true);
+  auto probe_src = std::make_shared<StreamingExecutorSource>(
+      std::move(probe_exec), "LimitedProbePipeline");
+  OocHashJoinSpec spec;
+  spec.left_cols = {slot_t{0}};
+  spec.right_cols = {slot_t{0}};
+  spec.left_schema = d_schema;
+  spec.right_schema = t_schema;
+  spec.kind = JoinKind::kInner;
+  spec.build_left = true;
+  spec.dynamic_filter = true;
+  spec.runtime_filter_probe_target = probe_src;
+  spec.runtime_filter_probe_col = 0;
+  spec.runtime_filter_probe_type = ValueType::kInt64;
+  auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+  auto build_sink = std::make_shared<OocHashBuildSink>(jctx, "HashBuildLeft");
+
+  PipelineGraph join_graph;
+  join_graph.output_schema = d_schema + t_schema;
+  join_graph.stages.push_back(PipelineStage{
+      .id = 0,
+      .name = "HashBuildLeft",
+      .source = std::make_shared<StreamingExecutorSource>(
+          std::make_shared<FullScan>(rctx.txn_, d), "FullScan(d)"),
+      .operators = {},
+      .sink = std::move(build_sink),
+      .output_binding = nullptr,
+  });
+  join_graph.stages.push_back(PipelineStage{
+      .id = 1,
+      .name = "HashJoin",
+      .source = std::make_shared<OocAdaptiveHashProbeSource>(
+          std::move(jctx), std::move(probe_src),
+          std::vector<std::shared_ptr<PipelineOperator>>{}, "HashJoin"),
+      .operators = {},
+      .sink = nullptr,
+      .output_binding = nullptr,
+  });
+  PipelineExecutor join(&rctx, std::move(join_graph));
 
   const std::vector<Row> rows = DrainExecutor(&join);
 

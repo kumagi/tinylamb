@@ -1,7 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- * Licensed under the Apache License, Version 2.0.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "query/googlesql_frontend.hpp"
 
@@ -11,25 +8,14 @@
 
 #ifdef TINYLAMB_OS_POSIX
 #include <fcntl.h>
-#include <poll.h>
 // NOLINTNEXTLINE(modernize-deprecated-headers) POSIX sigset_t APIs
 #include <signal.h>
-#include <spawn.h>
-#include <sys/poll.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #elif defined(TINYLAMB_OS_WINDOWS)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #include <windows.h>
 #endif
 
@@ -45,10 +31,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <functional>
+#include <initializer_list>
+#include <limits>
 #include <list>
 #include <mutex>
-#include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -57,342 +44,274 @@
 #include <utility>
 #include <vector>
 
+#include "common/hash.hpp"
 #include "common/memory_budget.hpp"
+#include "common/string_util.hpp"
 #include "common/unwind_guard.hpp"
 #include "transaction/transaction.hpp"
+
+#if defined(TINYLAMB_GOOGLESQL_EXECUTABLE) && \
+    (defined(TINYLAMB_OS_POSIX) || defined(TINYLAMB_OS_WINDOWS))
+#define GOOGLESQL_FRONTEND_ENABLED 1
+#else
+#define GOOGLESQL_FRONTEND_ENABLED 0
+#endif
 
 namespace tinylamb {
 namespace {
 
-// Everything in this anonymous namespace is only reachable when the external
-// GoogleSQL parser is wired in.
-#if defined(TINYLAMB_GOOGLESQL_EXECUTABLE) && \
-    (defined(TINYLAMB_OS_POSIX) || defined(TINYLAMB_OS_WINDOWS))
+using std::string;
+using std::string_view;
+constexpr size_t kNpos = string_view::npos;
 
-GoogleSqlParseResult RetryableParserFailure(std::string error) {
-  return {.ok = false,
-          .ast = {},
-          .source_sql = {},
-          .error = std::move(error),
-          .retryable = true};
+template <typename Fn>
+void ForEachLine(string_view text, Fn&& fn) {
+  for (size_t start = 0; start < text.size();) {
+    const size_t nl = text.find('\n', start);
+    const size_t end = nl == kNpos ? text.size() : nl;
+    if (!fn(text.substr(start, end - start), start, end) || nl == kNpos) {
+      return;
+    }
+    start = nl + 1;
+  }
 }
 
-// Child stdout and stderr share one pipe; a stderr warning can precede the
-// parser's "ERROR:" line, so a leading-only check would misclassify an error
-// as a successful AST. A successful dump, however, echoes literal contents
-// verbatim: a multi-line literal can hold a line starting with "ERROR:".
-// Treat only diagnostics before the AST dump begins as parse errors.
-std::string_view ParserErrorLine(std::string_view output) {
-  size_t line_start = 0;
-  while (line_start < output.size()) {
-    const size_t newline = output.find('\n', line_start);
-    const size_t line_end =
-        newline == std::string_view::npos ? output.size() : newline;
-    std::string_view line = output.substr(line_start, line_end - line_start);
-    const size_t first = line.find_first_not_of(" \t\r");
-    line.remove_prefix(first == std::string_view::npos ? line.size() : first);
-    if (line.starts_with("ERROR:") || line.starts_with("Syntax error:")) {
-      return line;
-    }
-    if (!line.empty() && !line.starts_with("WARNING:") &&
-        !line.starts_with("INFO:")) {
-      // The first non-diagnostic line is the root node of the AST dump.
-      break;
-    }
-    if (newline == std::string_view::npos) {
-      break;
-    }
-    line_start = newline + 1;
-  }
-  return {};
+size_t LineIndentAt(string_view text, size_t pos) noexcept {
+  const size_t nl = text.rfind('\n', pos);
+  const size_t start = nl == kNpos ? 0 : nl + 1;
+  return std::min(text.find_first_not_of(' ', start), text.size()) - start;
 }
 
-// Strip execute_query CLI usage banners ("Usage: ...", "Pass --help ...") from
-// parser error output so user-facing diagnostics never leak tool flags.
-std::string SanitizeParserError(std::string_view output) {
-  auto is_cli_banner = [](std::string_view trimmed) {
-    return trimmed.starts_with("Usage:") || trimmed.starts_with("Pass --help");
-  };
-  if (!ParserErrorLine(output).empty()) {
-    std::string cleaned;
-    size_t line_start = 0;
-    while (line_start < output.size()) {
-      const size_t newline = output.find('\n', line_start);
-      const size_t line_end =
-          newline == std::string_view::npos ? output.size() : newline;
-      std::string_view line = output.substr(line_start, line_end - line_start);
-      std::string_view trimmed = line;
-      const size_t first = trimmed.find_first_not_of(" \t\r");
-      trimmed.remove_prefix(first == std::string_view::npos ? trimmed.size()
-                                                            : first);
-      if (!is_cli_banner(trimmed)) {
-        if (!cleaned.empty()) {
-          cleaned.push_back('\n');
-        }
-        cleaned.append(line);
-      }
-      if (newline == std::string_view::npos) {
-        break;
-      }
-      line_start = newline + 1;
-    }
-    return cleaned;
-  }
-  size_t line_start = 0;
-  while (line_start < output.size()) {
-    const size_t newline = output.find('\n', line_start);
-    const size_t line_end =
-        newline == std::string_view::npos ? output.size() : newline;
-    std::string_view line = output.substr(line_start, line_end - line_start);
-    const size_t first = line.find_first_not_of(" \t\r");
-    line.remove_prefix(first == std::string_view::npos ? line.size() : first);
-    while (!line.empty() &&
-           (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) {
-      line.remove_suffix(1);
-    }
-    if (!line.empty() && !is_cli_banner(line)) {
-      return std::string(line);
-    }
-    if (newline == std::string_view::npos) {
-      break;
-    }
-    line_start = newline + 1;
-  }
-  return "GoogleSQL parser failed";
-}
+#if GOOGLESQL_FRONTEND_ENABLED
 
-// Returns true when `output` contains at least one non-empty, non-diagnostic
-// line (i.e. an actual AST node line rather than whitespace/WARNING/INFO only).
-bool HasAstContent(std::string_view output) {
-  size_t line_start = 0;
-  while (line_start < output.size()) {
-    const size_t newline = output.find('\n', line_start);
-    const size_t line_end =
-        newline == std::string_view::npos ? output.size() : newline;
-    std::string_view line = output.substr(line_start, line_end - line_start);
-    const size_t first = line.find_first_not_of(" \t\r");
-    line.remove_prefix(first == std::string_view::npos ? line.size() : first);
-    if (!line.empty() && !line.starts_with("WARNING:") &&
-        !line.starts_with("INFO:")) {
-      return true;
-    }
-    if (newline == std::string_view::npos) {
-      break;
-    }
-    line_start = newline + 1;
-  }
-  return false;
-}
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+using TimePoint = Clock::time_point;
+using std::chrono::milliseconds;
+using std::chrono::seconds;
+using Result = GoogleSqlParseResult;
 
+constexpr string_view kAsciiWs = " \t\n\r\f\v";
+constexpr string_view kSqlWs = " \t\n\r";
 constexpr size_t kParseCacheShards = 16;
-constexpr size_t kMaxCachedStatements = 1024;
-constexpr size_t kMaxCachedStatementsPerShard =
-    kMaxCachedStatements / kParseCacheShards;
-// Bound cache memory as well as entry count: keys hold the full SQL text and
-// values hold the AST dump (up to kMaxChildOutputBytes) plus rewritten SQL, so
-// a stream of large queries or large ASTs could otherwise pin gigabytes while
-// staying under the count limit.
+constexpr size_t kMaxCachedStatementsPerShard = 1024 / kParseCacheShards;
 constexpr size_t kMaxParseCacheBytesPerShard = 4ULL << 20;
 constexpr size_t kMaxParseCacheKeyBytesPerShard = 4ULL << 20;
-// Failed parses are remembered briefly so retries of the same broken SQL do
-// not fork one parser process per attempt.
-constexpr std::chrono::seconds kNegativeCacheTtl{1};
-// Hard bound for one parse round trip; a stuck or flooded child is killed
-// instead of blocking the worker forever.
-constexpr std::chrono::seconds kParseTimeout{5};
+constexpr seconds kNegativeCacheTtl{1};
+constexpr seconds kParseTimeout{5};
+constexpr size_t kMaxChildOutputBytes = 64U << 20;
+constexpr size_t kChildReadBufferBytes = size_t{64} * 1024;
+constexpr size_t kMaxDistinctOnDepth = 32;
 
+Result Fail(string error, bool retryable = false, bool not_impl = false) {
+  Result r;
+  r.error = std::move(error);
+  r.retryable = retryable;
+  r.not_implemented = not_impl;
+  return r;
+}
+Result RetryableFail(string error) { return Fail(std::move(error), true); }
+
+size_t SkipChars(string_view s, size_t p, string_view chars = kAsciiWs,
+                 size_t limit = kNpos) noexcept {
+  const size_t end = std::min(s.size(), limit);
+  return p >= end ? end : std::min(s.find_first_not_of(chars, p), end);
+}
+size_t SkipCharsBack(string_view s, size_t p,
+                     string_view chars = kAsciiWs) noexcept {
+  const size_t r = s.substr(0, p).find_last_not_of(chars);
+  return r == kNpos ? 0 : r + 1;
+}
+string_view TrimLeftLine(string_view line) noexcept {
+  return line.substr(SkipChars(line, 0, " \t\r"));
+}
+bool IsCliBanner(string_view s) noexcept {
+  return s.starts_with("Usage:") || s.starts_with("Pass --help");
+}
+
+// Stdout and stderr share one pipe; return the first non-empty line that is
+// not WARNING:/INFO: (either an error line or the AST root, so multi-line
+// literals containing "ERROR:" are never misclassified as parse failures).
+string_view FirstNonInfoLine(string_view output) {
+  string_view found;
+  ForEachLine(output, [&](string_view raw, size_t, size_t) {
+    const string_view l = TrimLeftLine(raw);
+    if (!l.empty() && !l.starts_with("WARNING:") && !l.starts_with("INFO:")) {
+      found = l;
+      return false;
+    }
+    return true;
+  });
+  return found;
+}
+string_view ParserErrorLine(string_view output) {
+  const string_view l = FirstNonInfoLine(output);
+  return (l.starts_with("ERROR:") || l.starts_with("Syntax error:"))
+             ? l
+             : string_view{};
+}
+
+// Strip execute_query CLI usage banners so diagnostics never leak tool flags.
+string SanitizeParserError(string_view output) {
+  string out;
+  const bool has_err = !ParserErrorLine(output).empty();
+  ForEachLine(output, [&](string_view raw, size_t, size_t) {
+    const string_view line =
+        has_err ? TrimLeftLine(raw) : TrimAsciiWhitespace(raw);
+    if (IsCliBanner(line)) {
+      return true;
+    }
+    if (has_err) {
+      out.append(out.empty() ? "" : "\n").append(raw);
+      return true;
+    }
+    if (!line.empty()) {
+      out.assign(line);
+      return false;
+    }
+    return true;
+  });
+  return (!has_err && out.empty()) ? "GoogleSQL parser failed" : out;
+}
+
+// T1811: only whitespace-only SQL may legitimately exit 0 with no AST output.
+Result FinalizeParserOutput(string_view sql, string output, bool truncated,
+                            bool nonzero_exit, bool check_exit_first = false) {
+  if ((check_exit_first && nonzero_exit) ||
+      (!truncated && (nonzero_exit || !ParserErrorLine(output).empty()))) {
+    return Fail(SanitizeParserError(output));
+  }
+  if (truncated) {
+    return Fail("GoogleSQL parser output exceeds the size limit");
+  }
+  if (FirstNonInfoLine(output).empty() &&
+      sql.find_first_not_of(kAsciiWs) != kNpos) {
+    return Fail("GoogleSQL parser exited 0 without output for non-empty SQL");
+  }
+  return {.ok = true, .ast = std::move(output), .source_sql = {}, .error = {}};
+}
+
+const char* NonEmptyEnv(const char* name) {
+  const char* env = platform::GetEnv(name);
+  return (env != nullptr && *env != '\0') ? env : nullptr;
+}
 size_t ParseMaxCachedStatementsPerShard(const char* env) noexcept {
   if (env == nullptr || env[0] < '0' || env[0] > '9') {
     return kMaxCachedStatementsPerShard;
   }
-  char* end = nullptr;
-  errno = 0;
-  const unsigned long long val = std::strtoull(env, &end, 10);
-  if (errno != 0 || end == env || *end != '\0') {
-    return kMaxCachedStatementsPerShard;
-  }
-  const auto per_shard = val / kParseCacheShards;
-  // Keep the default if the requested capacity cannot be represented.
-  if (per_shard == 0 || !std::in_range<size_t>(per_shard)) {
-    return kMaxCachedStatementsPerShard;
-  }
-  return static_cast<size_t>(per_shard);
+  const auto val = platform::ParseUnsignedSizeEnv(env);
+  return (val && *val >= kParseCacheShards) ? *val / kParseCacheShards
+                                            : kMaxCachedStatementsPerShard;
 }
 
-// Read once on first parse (process-startup configuration) so the hot
-// cache-hit path avoids repeated getenv calls and env-mutation races.
-size_t MaxCachedStatementsPerShard() {
-  static const size_t kPerShard = ParseMaxCachedStatementsPerShard(
-      ::tinylamb::platform::GetEnv("TINYLAMB_PARSE_CACHE_SIZE"));
-  return kPerShard;
-}
-
-std::chrono::seconds NegativeCacheTtlSeconds() {
-  static const std::chrono::seconds kTtl = []() {
-    if (const char* env =
-            ::tinylamb::platform::GetEnv("TINYLAMB_NEGATIVE_CACHE_TTL_SEC")) {
-      char* end = nullptr;
-      errno = 0;
-      const long val = std::strtol(env, &end, 10);
-      if (errno == 0 && val > 0 && end != nullptr && end != env &&
-          *end == '\0') {
-        return std::chrono::seconds(val);
-      }
-    }
-    return kNegativeCacheTtl;
-  }();
-  return kTtl;
-}
-
-// Tests that exercise EINTR retry on multi-MB inputs under sanitizer
-// slowdown need a larger round-trip budget than the production default.
-std::chrono::seconds ParseTimeoutSeconds() {
-  if (const char* env =
-          ::tinylamb::platform::GetEnv("TINYLAMB_PARSE_TIMEOUT_SEC")) {
+seconds ParsePositiveSecondsEnv(
+    const char* name, seconds fallback,
+    long max_val = std::numeric_limits<long>::max()) {
+  if (const char* env = platform::GetEnv(name)) {
     char* end = nullptr;
     errno = 0;
-    const long value = std::strtol(env, &end, 10);
-    // Cap well below the point where adding seconds to a nanosecond
-    // steady_clock time_point would overflow its signed rep.
-    constexpr long kMaxParseTimeoutSec = 30LL * 24 * 3600;  // 30 days
-    if (errno == 0 && value > 0 && value <= kMaxParseTimeoutSec && end != env &&
-        *end == '\0') {
-      return std::chrono::seconds(value);
+    const long val = std::strtol(env, &end, 10);
+    if (errno == 0 && val > 0 && val <= max_val && end != env && *end == '\0') {
+      return seconds(val);
     }
   }
-  return kParseTimeout;
+  return fallback;
 }
 
-constexpr size_t kMaxChildOutputBytes = 64U << 20;
-constexpr size_t kChildReadBufferBytes = 64U * 1024U;
-constexpr size_t kMaxDistinctOnDepth = 32;
+// Re-read per parse so tests can raise it; cap at 30d to avoid ns overflow.
+seconds ParseTimeoutSeconds() {
+  return ParsePositiveSecondsEnv("TINYLAMB_PARSE_TIMEOUT_SEC", kParseTimeout,
+                                 30L * 24 * 3600);
+}
 
-std::optional<std::chrono::steady_clock::time_point>
-ThreadStatementDeadline() noexcept {
-  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
-  if (deadline_ns <= 0) {
-    return std::nullopt;
+std::optional<TimePoint> ThreadStatementDeadline() noexcept {
+  const int64_t ns = Transaction::ThreadStatementDeadlineNs();
+  return ns > 0 ? std::optional(TimePoint(std::chrono::nanoseconds(ns)))
+                : std::nullopt;
+}
+TimePoint EffectiveParseDeadline(TimePoint base) noexcept {
+  const auto stmt = ThreadStatementDeadline();
+  return stmt ? std::min(base, *stmt) : base;
+}
+bool IsStatementTimedOut(TimePoint now) noexcept {
+  const auto stmt = ThreadStatementDeadline();
+  return stmt.has_value() && now >= *stmt;
+}
+Result TimeoutFailure(TimePoint now) {
+  return IsStatementTimedOut(now) ? Fail("statement timeout exceeded")
+                                  : RetryableFail("GoogleSQL parser timed out");
+}
+
+template <typename Pred>
+bool WaitWithDeadline(std::condition_variable& cv,
+                      std::unique_lock<std::mutex>& lock,
+                      std::optional<TimePoint> deadline, Pred&& pred) {
+  if (deadline) {
+    return cv.wait_until(lock, *deadline, std::forward<Pred>(pred));
   }
-  return std::chrono::steady_clock::time_point(
-      std::chrono::nanoseconds(deadline_ns));
+  cv.wait(lock, std::forward<Pred>(pred));
+  return true;
 }
 
-std::chrono::steady_clock::time_point EffectiveParseDeadline(
-    std::chrono::steady_clock::time_point base_deadline) noexcept {
-  if (const auto stmt_deadline = ThreadStatementDeadline();
-      stmt_deadline.has_value()) {
-    return std::min(base_deadline, *stmt_deadline);
-  }
-  return base_deadline;
-}
-
-bool IsStatementTimedOut(std::chrono::steady_clock::time_point now) noexcept {
-  const auto stmt_deadline = ThreadStatementDeadline();
-  return stmt_deadline.has_value() && now >= *stmt_deadline;
-}
-
-GoogleSqlParseResult TimeoutFailure(std::chrono::steady_clock::time_point now) {
-  if (IsStatementTimedOut(now)) {
-    return {.ok = false,
-            .ast = {},
-            .source_sql = {},
-            .error = "statement timeout exceeded",
-            .retryable = false};
-  }
-  return RetryableParserFailure("GoogleSQL parser timed out");
-}
-
-struct ParseCacheKey {
-  std::string bin_id;
-  std::string sql;
-
+template <typename S>
+struct CacheKey {
+  S bin_id;
+  S sql;
   [[nodiscard]] size_t ByteSize() const noexcept {
     return bin_id.size() + 1U + sql.size();
   }
 };
-
-struct ParseCacheKeyView {
-  std::string_view bin_id;
-  std::string_view sql;
-
-  [[nodiscard]] size_t ByteSize() const noexcept {
-    return bin_id.size() + 1U + sql.size();
-  }
-};
+using ParseCacheKey = CacheKey<string>;
+using ParseCacheKeyView = CacheKey<string_view>;
 
 struct ParseCacheKeyHash {
   using is_transparent = void;
-
-  static size_t HashParts(std::string_view bin_id,
-                          std::string_view sql) noexcept {
-    const size_t h1 = std::hash<std::string_view>{}(bin_id);
-    const size_t h2 = std::hash<std::string_view>{}(sql);
-    return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U));
-  }
-
-  size_t operator()(const ParseCacheKey& key) const noexcept {
-    return HashParts(key.bin_id, key.sql);
-  }
-  size_t operator()(const ParseCacheKeyView& key) const noexcept {
-    return HashParts(key.bin_id, key.sql);
+  size_t operator()(const auto& k) const noexcept {
+    return static_cast<size_t>(HashCombine64(std::hash<string_view>{}(k.bin_id),
+                                             std::hash<string_view>{}(k.sql)));
   }
 };
-
 struct ParseCacheKeyEqual {
   using is_transparent = void;
-
-  bool operator()(const ParseCacheKey& a,
-                  const ParseCacheKey& b) const noexcept {
-    return a.bin_id == b.bin_id && a.sql == b.sql;
-  }
-  bool operator()(const ParseCacheKey& a,
-                  const ParseCacheKeyView& b) const noexcept {
-    return a.bin_id == b.bin_id && a.sql == b.sql;
-  }
-  bool operator()(const ParseCacheKeyView& a,
-                  const ParseCacheKey& b) const noexcept {
-    return a.bin_id == b.bin_id && a.sql == b.sql;
-  }
-  bool operator()(const ParseCacheKeyView& a,
-                  const ParseCacheKeyView& b) const noexcept {
+  bool operator()(const auto& a, const auto& b) const noexcept {
     return a.bin_id == b.bin_id && a.sql == b.sql;
   }
 };
-
-struct CachedParseEntry {
-  std::string ast;
-  std::string source_sql;
-};
-
 struct PositiveCacheEntry {
   ParseCacheKey key;
-  CachedParseEntry entry;
+  string ast;
+  string source_sql;
+  size_t charged_bytes{0};
+};
+struct NegativeCacheEntry {
+  TimePoint failed_at;
   size_t charged_bytes{0};
 };
 
-struct NegativeCacheEntry {
-  std::chrono::steady_clock::time_point failed_at;
-  size_t charged_bytes{0};
-};
+using NegativeCacheMap =
+    std::unordered_map<ParseCacheKey, NegativeCacheEntry, ParseCacheKeyHash,
+                       ParseCacheKeyEqual>;
 
 struct alignas(64) ParseShard {
   std::mutex mutex;
   std::condition_variable parse_finished;
   std::unordered_set<ParseCacheKey, ParseCacheKeyHash, ParseCacheKeyEqual>
       pending;
-  // Front = most recently used. `positive_index` holds string_views backed by
-  // list nodes; always erase from `positive_index` before erasing from
-  // `positive_lru`.
+  // Front = MRU. Erase from `positive_index` before `positive_lru`.
   std::list<PositiveCacheEntry> positive_lru;
   std::unordered_map<ParseCacheKeyView, std::list<PositiveCacheEntry>::iterator,
                      ParseCacheKeyHash, ParseCacheKeyEqual>
       positive_index;
   size_t cached_bytes{0};
-  std::unordered_map<ParseCacheKey, NegativeCacheEntry, ParseCacheKeyHash,
-                     ParseCacheKeyEqual>
-      negative_cache;
+  NegativeCacheMap negative_cache;
   size_t negative_key_bytes{0};
 };
+
+size_t ReleaseBudget(size_t& counter, size_t bytes) noexcept {
+  counter -= std::min(counter, bytes);
+  ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar, bytes);
+  return bytes;
+}
 
 class ParseCacheState {
  public:
@@ -400,7 +319,6 @@ class ParseCacheState {
     static ParseCacheState state;
     return state;
   }
-
   ParseCacheState(const ParseCacheState&) = delete;
   ParseCacheState& operator=(const ParseCacheState&) = delete;
   ParseCacheState(ParseCacheState&&) = delete;
@@ -410,84 +328,61 @@ class ParseCacheState {
     return shards_[ParseCacheKeyHash{}(key) % kParseCacheShards];
   }
 
-  static void EvictPositiveVictimLocked(
-      ParseShard& shard,
-      std::list<PositiveCacheEntry>::iterator victim) noexcept {
-    const ParseCacheKeyView victim_view{.bin_id = victim->key.bin_id,
-                                        .sql = victim->key.sql};
-    if (auto idx_it = shard.positive_index.find(victim_view);
-        idx_it != shard.positive_index.end()) {
-      shard.positive_index.erase(idx_it);
-    }
-    const size_t victim_bytes = victim->charged_bytes;
-    shard.positive_lru.erase(victim);
-    shard.cached_bytes -= std::min(shard.cached_bytes, victim_bytes);
-    ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                          victim_bytes);
+  static size_t EvictPositiveLocked(
+      ParseShard& s, std::list<PositiveCacheEntry>::iterator it) noexcept {
+    s.positive_index.erase({it->key.bin_id, it->key.sql});
+    const size_t bytes = it->charged_bytes;
+    s.positive_lru.erase(it);
+    return ReleaseBudget(s.cached_bytes, bytes);
   }
 
-  size_t Reclaim(size_t target_bytes) noexcept {
-    if (target_bytes == 0) {
-      return 0;
-    }
+  static size_t EvictNegativeLocked(ParseShard& s,
+                                    NegativeCacheMap::iterator it) noexcept {
+    const size_t bytes = it->second.charged_bytes;
+    s.negative_cache.erase(it);
+    return ReleaseBudget(s.negative_key_bytes, bytes);
+  }
+
+  size_t Reclaim(size_t target) noexcept {
     size_t freed = 0;
     const size_t start =
-        reclaim_cursor_.fetch_add(1, std::memory_order_relaxed) %
-        kParseCacheShards;
-    for (size_t i = 0; i < kParseCacheShards && freed < target_bytes; ++i) {
-      ParseShard& shard = shards_[(start + i) % kParseCacheShards];
-      std::unique_lock<std::mutex> lock(shard.mutex, std::try_to_lock);
+        target == 0 ? 0
+                    : reclaim_cursor_.fetch_add(1, std::memory_order_relaxed) %
+                          kParseCacheShards;
+    for (size_t i = 0; i < kParseCacheShards && freed < target; ++i) {
+      ParseShard& s = shards_[(start + i) % kParseCacheShards];
+      std::unique_lock lock(s.mutex, std::try_to_lock);
       if (!lock.owns_lock()) {
         continue;
       }
-      while (!shard.positive_lru.empty() && freed < target_bytes) {
-        auto victim = std::prev(shard.positive_lru.end());
-        const size_t victim_bytes = victim->charged_bytes;
-        EvictPositiveVictimLocked(shard, victim);
-        freed += victim_bytes;
+      while (!s.positive_lru.empty() && freed < target) {
+        freed += EvictPositiveLocked(s, std::prev(s.positive_lru.end()));
       }
-      while (!shard.negative_cache.empty() && freed < target_bytes) {
-        auto victim = shard.negative_cache.begin();
-        const size_t victim_bytes = victim->second.charged_bytes;
-        shard.negative_cache.erase(victim);
-        shard.negative_key_bytes -=
-            std::min(shard.negative_key_bytes, victim_bytes);
-        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                              victim_bytes);
-        freed += victim_bytes;
+      while (!s.negative_cache.empty() && freed < target) {
+        freed += EvictNegativeLocked(s, s.negative_cache.begin());
       }
     }
     return freed;
   }
 
   void Clear() {
-    for (ParseShard& shard : shards_) {
-      std::scoped_lock lock(shard.mutex);
-      const size_t total_bytes = shard.cached_bytes + shard.negative_key_bytes;
-      shard.positive_index.clear();
-      shard.positive_lru.clear();
-      shard.negative_cache.clear();
-      shard.cached_bytes = 0;
-      shard.negative_key_bytes = 0;
-      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                            total_bytes);
+    for (ParseShard& s : shards_) {
+      std::scoped_lock lock(s.mutex);
+      const size_t total = s.cached_bytes + s.negative_key_bytes;
+      s.positive_index.clear();
+      s.positive_lru.clear();
+      s.negative_cache.clear();
+      s.cached_bytes = s.negative_key_bytes = 0;
+      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar, total);
     }
   }
 
-  [[nodiscard]] size_t CachedStatementCount() {
+  template <typename Fn>
+  [[nodiscard]] size_t SumShards(Fn&& fn) {
     size_t total = 0;
-    for (ParseShard& shard : shards_) {
-      std::scoped_lock lock(shard.mutex);
-      total += shard.positive_lru.size();
-    }
-    return total;
-  }
-
-  [[nodiscard]] size_t CachedBytes() {
-    size_t total = 0;
-    for (ParseShard& shard : shards_) {
-      std::scoped_lock lock(shard.mutex);
-      total += shard.cached_bytes + shard.negative_key_bytes;
+    for (ParseShard& s : shards_) {
+      std::scoped_lock lock(s.mutex);
+      total += fn(s);
     }
     return total;
   }
@@ -495,388 +390,374 @@ class ParseCacheState {
  private:
   ParseCacheState()
       : reclaim_hook_(ReclaimStage::kColumnar,
-                      [this](size_t target_bytes) -> size_t {
-                        return Reclaim(target_bytes);
-                      }) {}
-
+                      [this](size_t n) { return Reclaim(n); }) {}
   ~ParseCacheState() {
     reclaim_hook_.Reset();
     Clear();
   }
-
   std::array<ParseShard, kParseCacheShards> shards_{};
   std::atomic<size_t> reclaim_cursor_{0};
   ScopedReclaimHook reclaim_hook_;
 };
 
-// Bound child concurrency independently of the cache shard a statement hashes
-// to. A slow parse leaves both cache hits and other keys free to proceed.
-class ParseProcessSlots {
- public:
-  [[nodiscard]] bool TryAcquire(
-      std::optional<std::chrono::steady_clock::time_point> deadline) {
-    std::unique_lock lock(mutex_);
-    if (deadline.has_value()) {
-      if (!ready_.wait_until(lock, *deadline,
-                             [this] { return running_ < kParseCacheShards; })) {
-        return false;
-      }
-    } else {
-      ready_.wait(lock, [this] { return running_ < kParseCacheShards; });
+// Bounds child concurrency independently of cache shard hashing.
+struct ParseProcessSlots {
+  std::mutex mutex;
+  std::condition_variable ready;
+  size_t running{0};
+
+  [[nodiscard]] bool TryAcquire(std::optional<TimePoint> deadline) {
+    std::unique_lock lock(mutex);
+    if (!WaitWithDeadline(ready, lock, deadline,
+                          [this] { return running < kParseCacheShards; })) {
+      return false;
     }
-    ++running_;
+    ++running;
     return true;
   }
-
   void Release() {
     {
-      std::scoped_lock lock(mutex_);
-      --running_;
+      std::scoped_lock lock(mutex);
+      --running;
     }
-    ready_.notify_one();
+    ready.notify_one();
   }
+} parse_process_slots;
 
- private:
-  std::mutex mutex_;
-  std::condition_variable ready_;
-  size_t running_{0};
-};
-
-ParseProcessSlots parse_process_slots;
-
-class ScopedParseSlot {
- public:
-  explicit ScopedParseSlot(
-      std::optional<std::chrono::steady_clock::time_point> deadline)
-      : acquired_(parse_process_slots.TryAcquire(deadline)) {}
-  ~ScopedParseSlot() {
-    if (acquired_) {
-      parse_process_slots.Release();
-    }
-  }
-  ScopedParseSlot(const ScopedParseSlot&) = delete;
-  ScopedParseSlot& operator=(const ScopedParseSlot&) = delete;
-  ScopedParseSlot(ScopedParseSlot&&) = delete;
-  ScopedParseSlot& operator=(ScopedParseSlot&&) = delete;
-
-  [[nodiscard]] bool Acquired() const noexcept { return acquired_; }
-
- private:
-  bool acquired_{false};
-};
-
-#ifdef TINYLAMB_OS_POSIX
-// Give an unresponsive zygote time to recover while new requests use spawn.
-constexpr std::chrono::seconds kZygoteRetryDelay{5};
-std::atomic<std::chrono::steady_clock::time_point> zygote_retry_after{
-    std::chrono::steady_clock::time_point::min()};
-#endif
-
-ParseShard& ShardFor(const ParseCacheKeyView& key) {
-  return ParseCacheState::Instance().ShardFor(key);
-}
-
-std::filesystem::path ResolveGoogleSqlExecutable() {
-  if (const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_BIN");
-      env != nullptr && *env != '\0') {
-    return {env};
-  }
-  std::filesystem::path configured(TINYLAMB_GOOGLESQL_EXECUTABLE);
+fs::path ResolveDefaultGoogleSqlExecutable() {
+  fs::path configured(TINYLAMB_GOOGLESQL_EXECUTABLE);
   std::error_code ec;
-  if (std::filesystem::exists(configured, ec)) {
+  if (fs::exists(configured, ec)) {
     return configured;
   }
-  const std::filesystem::path exe_dir =
-      platform::CurrentExecutablePath().parent_path();
-  if (!exe_dir.empty()) {
+  const fs::path exe_dir = platform::CurrentExecutablePath().parent_path();
 #ifdef TINYLAMB_OS_WINDOWS
-    const std::filesystem::path sibling = exe_dir / "execute_query.exe";
+  constexpr const char* kSibling = "execute_query.exe";
 #else
-    const std::filesystem::path sibling = exe_dir / "execute_query";
+  constexpr const char* kSibling = "execute_query";
 #endif
-    if (std::filesystem::exists(sibling, ec)) {
-      return sibling;
-    }
+  if (!exe_dir.empty() && fs::exists(exe_dir / kSibling, ec)) {
+    return exe_dir / kSibling;
   }
   return configured;
 }
 
-std::string BuildParserBinaryIdentity(const std::filesystem::path& exe_path) {
-  std::string id = exe_path.string();
+fs::path ResolveGoogleSqlExecutable() {
+  const char* env = NonEmptyEnv("TINYLAMB_GOOGLESQL_BIN");
+  return env != nullptr ? fs::path(env) : ResolveDefaultGoogleSqlExecutable();
+}
+
+string BuildParserBinaryIdentity(const fs::path& exe_path) {
+  string id = exe_path.string();
+  auto append = [&](char sep, auto v) {
+    id.push_back(sep);
+    AppendInteger(id, v);
+  };
 #ifdef TINYLAMB_OS_POSIX
   struct stat st{};
   if (::stat(id.c_str(), &st) == 0) {
-    id.push_back('\0');
-    id.append(std::to_string(static_cast<uint64_t>(st.st_dev)));
-    id.push_back(':');
-    id.append(std::to_string(static_cast<uint64_t>(st.st_ino)));
-    id.push_back(':');
-    id.append(std::to_string(static_cast<uint64_t>(st.st_size)));
-    id.push_back(':');
-    id.append(std::to_string(static_cast<int64_t>(st.st_mtime)));
+    append('\0', static_cast<uint64_t>(st.st_dev));
+    append(':', static_cast<uint64_t>(st.st_ino));
+    append(':', static_cast<uint64_t>(st.st_size));
+    append(':', static_cast<int64_t>(st.st_mtime));
 #ifdef __linux__
-    id.push_back('.');
-    id.append(std::to_string(static_cast<int64_t>(st.st_mtim.tv_nsec)));
+    append('.', static_cast<int64_t>(st.st_mtim.tv_nsec));
 #endif
   }
 #elif defined(TINYLAMB_OS_WINDOWS)
   std::error_code ec;
-  const auto sz = std::filesystem::file_size(exe_path, ec);
-  if (!ec) {
-    id.push_back('\0');
-    id.append(std::to_string(sz));
+  if (const auto sz = fs::file_size(exe_path, ec); !ec) {
+    append('\0', sz);
   }
   ec.clear();
-  const auto mtime = std::filesystem::last_write_time(exe_path, ec);
-  if (!ec) {
-    id.push_back(':');
-    id.append(std::to_string(mtime.time_since_epoch().count()));
+  if (const auto mt = fs::last_write_time(exe_path, ec); !ec) {
+    append(':', mt.time_since_epoch().count());
   }
 #endif
   return id;
 }
 
-// Single-stat computation of the default binary identity (cached process-wide
-// so cache-hit lookups incur zero stat() syscalls and zero allocations).
-const std::string& DefaultParserBinaryIdentity() {
-  static const std::string kIdentity = []() {
-#ifdef TINYLAMB_OS_POSIX
-    std::filesystem::path chosen(TINYLAMB_GOOGLESQL_EXECUTABLE);
-    struct stat st{};
-    if (::stat(chosen.c_str(), &st) != 0) {
-      const std::filesystem::path exe_dir =
-          platform::CurrentExecutablePath().parent_path();
-      if (!exe_dir.empty()) {
-        const std::filesystem::path sibling = exe_dir / "execute_query";
-        if (::stat(sibling.c_str(), &st) == 0) {
-          chosen = sibling;
-        }
-      }
-    }
-    return BuildParserBinaryIdentity(chosen);
-#else
-    return BuildParserBinaryIdentity(ResolveGoogleSqlExecutable());
-#endif
-  }();
-  return kIdentity;
-}
-
-// Returns a stable string_view to the active parser binary identity without
-// performing stat() on the cache-hit fast path. When TINYLAMB_GOOGLESQL_BIN is
-// set, caches the stat identity per thread for the active path string and
-// re-stats only if the env path changes (or when force_refresh is requested on
-// a cache miss).
-std::string_view CachedParserBinaryIdentityView(bool force_refresh = false) {
-  const char* env = ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_BIN");
-  if (env == nullptr || *env == '\0') {
-    return DefaultParserBinaryIdentity();
+// Stable view of the active parser binary identity without stat() on cache
+// hits.
+string_view CachedParserBinaryIdentityView() {
+  const char* env = NonEmptyEnv("TINYLAMB_GOOGLESQL_BIN");
+  if (env == nullptr) {
+    static const string kDefault =
+        BuildParserBinaryIdentity(ResolveDefaultGoogleSqlExecutable());
+    return kDefault;
   }
-  thread_local std::string tl_env_path;
-  thread_local std::string tl_identity;
-  const std::string_view env_view(env);
-  if (force_refresh || tl_env_path != env_view || tl_identity.empty()) {
-    tl_env_path.assign(env_view);
-    tl_identity = BuildParserBinaryIdentity(std::filesystem::path(tl_env_path));
+  thread_local string tl_path;
+  thread_local string tl_id;
+  if (tl_path != env || tl_id.empty()) {
+    tl_path.assign(env);
+    tl_id = BuildParserBinaryIdentity(fs::path(tl_path));
   }
-  return tl_identity;
+  return tl_id;
 }
 
 #ifdef TINYLAMB_OS_WINDOWS
 
-GoogleSqlParseResult ParseRawSubprocess(std::string_view sql) {
-  const std::filesystem::path exe_path = ResolveGoogleSqlExecutable();
+Result ParseRawSubprocess(string_view sql) {
   struct ScopedHandle {
     HANDLE h = INVALID_HANDLE_VALUE;
     ~ScopedHandle() { Reset(); }
     void Reset() {
       if (h != INVALID_HANDLE_VALUE && h != nullptr) {
-        ::CloseHandle(h);
-        h = INVALID_HANDLE_VALUE;
+        ::CloseHandle(std::exchange(h, INVALID_HANDLE_VALUE));
       }
     }
-    HANDLE Release() {
-      HANDLE out = h;
-      h = INVALID_HANDLE_VALUE;
-      return out;
-    }
+    HANDLE Release() { return std::exchange(h, INVALID_HANDLE_VALUE); }
   };
-
+  const fs::path exe_path = ResolveGoogleSqlExecutable();
   std::wstring cmdline = L"\"" + exe_path.wstring() + L"\" --mode=parse -";
-
-  SECURITY_ATTRIBUTES sa{};
-  sa.nLength = sizeof(sa);
-  sa.bInheritHandle = TRUE;
-  sa.lpSecurityDescriptor = nullptr;
-
-  ScopedHandle stdin_read;
-  ScopedHandle stdin_write;
-  if (!::CreatePipe(&stdin_read.h, &stdin_write.h, &sa, 0)) {
-    return RetryableParserFailure("cannot create GoogleSQL pipe");
+  SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+  ScopedHandle in_r, in_w, out_r, out_w;
+  if (!::CreatePipe(&in_r.h, &in_w.h, &sa, 0) ||
+      !::CreatePipe(&out_r.h, &out_w.h, &sa, 0)) {
+    return RetryableFail("cannot create GoogleSQL pipe");
   }
-  (void)::SetHandleInformation(stdin_write.h, HANDLE_FLAG_INHERIT, 0);
-
-  ScopedHandle stdout_read;
-  ScopedHandle stdout_write;
-  if (!::CreatePipe(&stdout_read.h, &stdout_write.h, &sa, 0)) {
-    return RetryableParserFailure("cannot create GoogleSQL pipe");
+  (void)::SetHandleInformation(in_w.h, HANDLE_FLAG_INHERIT, 0);
+  if (!::SetHandleInformation(out_r.h, HANDLE_FLAG_INHERIT, 0)) {
+    return RetryableFail("cannot clear inherit flag on GoogleSQL stdout pipe");
   }
-  if (!::SetHandleInformation(stdout_read.h, HANDLE_FLAG_INHERIT, 0)) {
-    return RetryableParserFailure(
-        "cannot clear inherit flag on GoogleSQL stdout pipe");
-  }
-
   STARTUPINFOW si{};
   si.cb = sizeof(si);
   si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdInput = stdin_read.h;
-  si.hStdOutput = stdout_write.h;
-  si.hStdError = stdout_write.h;
-
+  si.hStdInput = in_r.h;
+  si.hStdOutput = si.hStdError = out_w.h;
   PROCESS_INFORMATION pi{};
   const BOOL started =
       ::CreateProcessW(exe_path.c_str(), cmdline.data(), nullptr, nullptr, TRUE,
                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-  stdin_read.Reset();
-  stdout_write.Reset();
+  in_r.Reset();
+  out_w.Reset();
   if (!started) {
-    return RetryableParserFailure("cannot start GoogleSQL");
+    return RetryableFail("cannot start GoogleSQL");
   }
-
-  std::string output;
-  bool output_truncated = false;
+  const UnwindGuard close_proc([&] {
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+  });
+  auto terminate = [&] {
+    (void)::TerminateProcess(pi.hProcess, 1);
+    (void)::WaitForSingleObject(pi.hProcess, INFINITE);
+  };
+  string output;
+  bool truncated = false;
   std::thread writer;
   std::thread reader;
   try {
-    const HANDLE stdin_write_raw = stdin_write.h;
-    writer = std::thread([stdin_write_raw, sql]() {
-      size_t written = 0;
-      while (written < sql.size()) {
-        const DWORD chunk = static_cast<DWORD>(
-            std::min<size_t>(sql.size() - written, 64U * 1024U));
+    const HANDLE in_raw = in_w.h;
+    writer = std::thread([in_raw, sql] {
+      for (size_t off = 0; off < sql.size();) {
+        const auto chunk = static_cast<DWORD>(
+            std::min<size_t>(sql.size() - off, kChildReadBufferBytes));
         DWORD n = 0;
-        if (!::WriteFile(stdin_write_raw, sql.data() + written, chunk, &n,
-                         nullptr)) {
+        if (!::WriteFile(in_raw, sql.data() + off, chunk, &n, nullptr)) {
           break;
         }
-        written += n;
+        off += n;
       }
-      ::CloseHandle(stdin_write_raw);
+      ::CloseHandle(in_raw);
     });
-    (void)stdin_write.Release();
-
-    const HANDLE stdout_read_raw = stdout_read.h;
-    reader = std::thread([stdout_read_raw, &output, &output_truncated]() {
-      std::array<char, kChildReadBufferBytes> buffer{};
-      for (;;) {
-        DWORD n = 0;
-        if (!::ReadFile(stdout_read_raw, buffer.data(),
-                        static_cast<DWORD>(buffer.size()), &n, nullptr) ||
-            n == 0) {
-          break;
-        }
-        output.append(buffer.data(), n);
+    (void)in_w.Release();
+    const HANDLE out_raw = out_r.h;
+    reader = std::thread([out_raw, &output, &truncated] {
+      std::array<char, kChildReadBufferBytes> buf{};
+      DWORD n = 0;
+      while (::ReadFile(out_raw, buf.data(), static_cast<DWORD>(buf.size()), &n,
+                        nullptr) &&
+             n != 0) {
+        output.append(buf.data(), n);
         if (output.size() > kMaxChildOutputBytes) {
-          output_truncated = true;
+          truncated = true;
           break;
         }
       }
-      ::CloseHandle(stdout_read_raw);
+      ::CloseHandle(out_raw);
     });
-    (void)stdout_read.Release();
-
+    (void)out_r.Release();
   } catch (...) {
-    (void)::TerminateProcess(pi.hProcess, 1);
-    (void)::WaitForSingleObject(pi.hProcess, INFINITE);
+    terminate();
     if (writer.joinable()) {
       writer.join();
     }
-    ::CloseHandle(pi.hThread);
-    ::CloseHandle(pi.hProcess);
-    return RetryableParserFailure("cannot start parser pipe workers");
+    return RetryableFail("cannot start parser pipe workers");
   }
-
-  const auto now_before_wait = std::chrono::steady_clock::now();
-  const auto deadline =
-      EffectiveParseDeadline(now_before_wait + ParseTimeoutSeconds());
-  const auto remaining_ms =
-      deadline <= now_before_wait
-          ? std::chrono::milliseconds(0)
-          : std::chrono::duration_cast<std::chrono::milliseconds>(
-                deadline - now_before_wait);
-  const auto timeout_ms = static_cast<DWORD>(remaining_ms.count());
-  const DWORD wait_rc = ::WaitForSingleObject(pi.hProcess, timeout_ms);
-  bool timed_out = false;
-  if (wait_rc == WAIT_TIMEOUT) {
-    timed_out = true;
-    (void)::TerminateProcess(pi.hProcess, 1);
-    (void)::WaitForSingleObject(pi.hProcess, INFINITE);
+  const auto now = Clock::now();
+  const auto deadline = EffectiveParseDeadline(now + ParseTimeoutSeconds());
+  const auto rem_ms =
+      deadline <= now
+          ? 0LL
+          : std::chrono::duration_cast<milliseconds>(deadline - now).count();
+  const bool timed_out =
+      ::WaitForSingleObject(pi.hProcess, static_cast<DWORD>(rem_ms)) ==
+      WAIT_TIMEOUT;
+  if (timed_out) {
+    terminate();
   }
   writer.join();
   reader.join();
-
   DWORD exit_code = 1;
   (void)::GetExitCodeProcess(pi.hProcess, &exit_code);
-  ::CloseHandle(pi.hThread);
-  ::CloseHandle(pi.hProcess);
-
-  if (timed_out) {
-    return TimeoutFailure(std::chrono::steady_clock::now());
-  }
-  if (output_truncated) {
-    return {.ok = false,
-            .ast = {},
-            .error = "GoogleSQL parser output exceeds the size limit"};
-  }
-  if (exit_code != 0 || !ParserErrorLine(output).empty()) {
-    return {.ok = false, .ast = {}, .error = SanitizeParserError(output)};
-  }
-  // T1811: exit 0 with zero bytes of output was accepted unconditionally,
-  // so a bogus TINYLAMB_GOOGLESQL_BIN (any silent exit-0 binary, a stub, a
-  // wrong --mode) was indistinguishable from a successful empty parse: all
-  // statements became "ok, empty AST" no-ops downstream.  Only whitespace
-  // input legitimately parses to nothing; real SQL must produce an AST.
-  if (!HasAstContent(output) &&
-      std::any_of(sql.begin(), sql.end(),
-                  [](unsigned char c) { return std::isspace(c) == 0; })) {
-    return {.ok = false,
-            .ast = {},
-            .error =
-                "GoogleSQL parser exited 0 without output for non-empty "
-                "SQL"};
-  }
-  return {.ok = true, .ast = std::move(output), .error = {}};
+  return timed_out ? TimeoutFailure(Clock::now())
+                   : FinalizeParserOutput(sql, std::move(output), truncated,
+                                          exit_code != 0);
 }
 
 #else  // TINYLAMB_OS_POSIX
 
-void CloseAll(std::array<int, 2>& pipes) {
-  ::close(pipes[0]);
-  ::close(pipes[1]);
+constexpr seconds kZygoteRetryDelay{5};
+std::atomic<TimePoint> zygote_retry_after{TimePoint::min()};
+
+bool IsZygoteInCooldown() noexcept {
+  const auto t = zygote_retry_after.load(std::memory_order_relaxed);
+  return t != TimePoint::min() && Clock::now() < t;
+}
+void RecordZygoteCooldown(TimePoint now = Clock::now()) noexcept {
+  zygote_retry_after.store(now + kZygoteRetryDelay, std::memory_order_relaxed);
+}
+bool IsWouldBlock(int e) noexcept { return e == EAGAIN || e == EWOULDBLOCK; }
+bool IsTransient(int e) noexcept { return e == EINTR || IsWouldBlock(e); }
+void CloseFd(int& fd) noexcept {
+  if (fd >= 0) {
+    ::close(std::exchange(fd, -1));
+  }
+}
+void SetNonBlocking(int fd) noexcept {
+  if (const int flags = ::fcntl(fd, F_GETFL, 0); flags >= 0) {
+    (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  }
+}
+int PollTimeoutMs(TimePoint deadline, int cap_ms = 100) noexcept {
+  const auto rem = deadline - Clock::now();
+  const int64_t ms =
+      rem <= Clock::duration::zero()
+          ? 1
+          : std::chrono::duration_cast<milliseconds>(rem).count();
+  return std::max(1, static_cast<int>(std::min<int64_t>(ms, cap_ms)));
+}
+bool WaitForPoll(int fd, short events, TimePoint deadline, int cap_ms = 100) {
+  while (Clock::now() < deadline) {
+    pollfd pfd{.fd = fd, .events = events, .revents = 0};
+    const int r = ::poll(&pfd, 1, PollTimeoutMs(deadline, cap_ms));
+    if (r != 0 && (r > 0 || errno != EINTR)) {
+      return r > 0;
+    }
+  }
+  return false;
+}
+void KillAndReap(pid_t child) noexcept {
+  ::kill(child, SIGKILL);
+  int st = 0;
+  while (::waitpid(child, &st, 0) < 0 && errno == EINTR) {
+  }
+}
+void TerminateAndReap(pid_t child) {
+  ::kill(child, SIGTERM);
+  for (int i = 0; i < 25; ++i) {
+    int st = 0;
+    const pid_t w = ::waitpid(child, &st, WNOHANG);
+    if (w == child || (w < 0 && errno == ECHILD)) {
+      return;
+    }
+    std::this_thread::sleep_for(milliseconds(2));
+  }
+  KillAndReap(child);
+}
+void RemoveSockAndDir(const string& sock, const string& dir) noexcept {
+  if (!sock.empty()) {
+    ::unlink(sock.c_str());
+  }
+  if (!dir.empty()) {
+    ::rmdir(dir.c_str());
+  }
+}
+bool FillUnixAddr(const char* path, sockaddr_un* addr) noexcept {
+  if (std::strlen(path) >= sizeof(addr->sun_path)) {
+    return false;
+  }
+  addr->sun_family = AF_UNIX;
+  std::strncpy(addr->sun_path, path, sizeof(addr->sun_path) - 1);
+  return true;
 }
 
-// Writing to a pipe whose reader already died raises SIGPIPE, which stays
-// queued while blocked and would terminate the thread as soon as the mask
-// is restored. Drain any SIGPIPE generated inside this scope before restoring
-// the caller's signal mask.
+int ConnectUnixAddr(const sockaddr_un& addr, TimePoint deadline, int cap_ms,
+                    bool retry, bool* open_failed = nullptr) {
+  const int sock =
+      platform::OpenSocket(AF_UNIX, SOCK_STREAM, 0, {.nonblocking = true});
+  if (sock < 0) {
+    if (open_failed != nullptr) {
+      *open_failed = true;
+    }
+    return -1;
+  }
+  bool ok = ::connect(sock, reinterpret_cast<const sockaddr*>(&addr),
+                      sizeof(addr)) == 0;
+  if (!ok && (errno == EINPROGRESS || IsWouldBlock(errno))) {
+    pollfd pfd{.fd = sock, .events = POLLOUT, .revents = 0};
+    const bool ready =
+        retry ? WaitForPoll(sock, POLLOUT, deadline, cap_ms)
+              : (::poll(&pfd, 1, PollTimeoutMs(deadline, cap_ms)) > 0 &&
+                 (pfd.revents & POLLOUT) != 0);
+    int so_err = 0;
+    socklen_t len = sizeof(so_err);
+    ok = ready &&
+         ::getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 &&
+         so_err == 0;
+  }
+  if (!ok) {
+    ::close(sock);
+    return -1;
+  }
+  return sock;
+}
+
+// Spawns via posix_spawn (never multithreaded fork). Redirects stdio to
+// /dev/null when `in_fd < 0`, otherwise dup2s `in_fd` -> 0 and `out_fd` -> 1,2.
+int SpawnProcess(const char* exe, char* const* argv, int in_fd, int out_fd,
+                 pid_t* child) {
+  posix_spawn_file_actions_t act{};
+  if (const int err = posix_spawn_file_actions_init(&act); err != 0) {
+    return err;
+  }
+  const UnwindGuard free_act([&] { posix_spawn_file_actions_destroy(&act); });
+  for (const int dst : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
+    const bool is_in = dst == STDIN_FILENO;
+    const int err =
+        in_fd < 0 ? posix_spawn_file_actions_addopen(
+                        &act, dst, "/dev/null", is_in ? O_RDONLY : O_WRONLY, 0)
+                  : posix_spawn_file_actions_adddup2(
+                        &act, is_in ? in_fd : out_fd, dst);
+    if (err != 0) {
+      return err;
+    }
+  }
+  posix_spawnattr_t attr{};
+  if (const int err = platform::InitSpawnAttributes(&attr); err != 0) {
+    return err;
+  }
+  const UnwindGuard free_attr([&] { posix_spawnattr_destroy(&attr); });
+  return posix_spawn(child, exe, &act, &attr, argv, platform::Environment());
+}
+
+// Blocks SIGPIPE for the scope and drains any newly queued SIGPIPE on exit.
 class BlockedSigPipe {
  public:
   BlockedSigPipe() {
     sigemptyset(&set_);
     sigaddset(&set_, SIGPIPE);
-    sigset_t pending_before{};
-    if (::sigpending(&pending_before) == 0 &&
-        sigismember(&pending_before, SIGPIPE) > 0) {
-      had_pending_ = true;
-    }
+    sigset_t before{};
+    had_pending_ =
+        ::sigpending(&before) == 0 && sigismember(&before, SIGPIPE) > 0;
     pthread_sigmask(SIG_BLOCK, &set_, &old_);
   }
   ~BlockedSigPipe() {
-    if (!had_pending_ && sigismember(&old_, SIGPIPE) == 0) {
-      sigset_t pending{};
-      if (::sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) > 0) {
-        int sig = 0;
-        (void)::sigwait(&set_, &sig);
-      }
+    sigset_t pending{};
+    if (!had_pending_ && sigismember(&old_, SIGPIPE) == 0 &&
+        ::sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) > 0) {
+      int sig = 0;
+      (void)::sigwait(&set_, &sig);
     }
     pthread_sigmask(SIG_SETMASK, &old_, nullptr);
   }
@@ -891,239 +772,99 @@ class BlockedSigPipe {
   bool had_pending_{false};
 };
 
-// Lazily spawns a per-process persistent GoogleSQL parser daemon on first
-// un-overridden parse when the configured binary supports `--zygote_sock=...`.
-// Fork-safe (`owner_pid_ != getpid()` resets child tracking without reaping
-// the parent's daemon) and gracefully falls back to per-query spawn if the
-// configured binary is stock upstream `execute_query`.
-class
-    AutoZygoteManager {  // NOLINT(cppcoreguidelines-special-member-functions):
-                         // scope-owned cleanup.
-
+// Fork-safe per-process persistent GoogleSQL parser daemon (`--zygote_sock=`).
+// Falls back to per-query posix_spawn for stock `execute_query`.
+// NOLINTNEXTLINE(cppcoreguidelines-special-member-functions)
+class AutoZygoteManager {
  public:
   static AutoZygoteManager& Instance() {
     static AutoZygoteManager instance;
     return instance;
   }
+  ~AutoZygoteManager() { Shutdown(true); }
 
-  ~AutoZygoteManager() { Shutdown(/*permanent=*/true); }
-
-  std::string EnsureSocketPath(std::chrono::steady_clock::time_point deadline) {
-    const auto retry_after = zygote_retry_after.load(std::memory_order_relaxed);
-    if (retry_after != std::chrono::steady_clock::time_point::min() &&
-        std::chrono::steady_clock::now() < retry_after) {
-      return {};
-    }
-    if (const char* env_sock =
-            ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
-        env_sock != nullptr && *env_sock != '\0') {
-      return {};
-    }
-    if (const char* disable =
-            ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_AUTO_ZYGOTE");
-        disable != nullptr && std::strcmp(disable, "1") == 0) {
-      return {};
-    }
-    if (const char* bin =
-            ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_BIN");
-        bin != nullptr && *bin != '\0') {
+  string EnsureSocketPath(TimePoint deadline) {
+    const char* disable = platform::GetEnv("TINYLAMB_DISABLE_AUTO_ZYGOTE");
+    if (IsZygoteInCooldown() ||
+        NonEmptyEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK") != nullptr ||
+        NonEmptyEnv("TINYLAMB_GOOGLESQL_BIN") != nullptr ||
+        (disable != nullptr && std::strcmp(disable, "1") == 0)) {
       return {};
     }
     std::scoped_lock lk(mu_);
     const pid_t self = ::getpid();
     if (owner_pid_ != 0 && owner_pid_ != self) {
-      pid_ = -1;
-      owner_pid_ = 0;
-      sock_path_.clear();
-      dir_path_.clear();
-      disabled_ = false;
-      consecutive_connect_failures_.store(0, std::memory_order_relaxed);
+      ResetLocked(/*remove_files=*/false, /*clear_disabled=*/true);
     }
-    if (disabled_) {
-      return {};
+    if (disabled_ || (pid_ > 0 && !sock_path_.empty())) {
+      return disabled_ ? string{} : sock_path_;
     }
-    if (pid_ > 0 && !sock_path_.empty()) {
-      return sock_path_;
-    }
-
-    const std::string exe = ResolveGoogleSqlExecutable().string();
+    const string exe = ResolveGoogleSqlExecutable().string();
     std::error_code ec;
-    if (exe.empty() || !std::filesystem::exists(exe, ec)) {
+    if (exe.empty() || !fs::exists(exe, ec)) {
       disabled_ = true;
       return {};
     }
-
-    std::string dir = frontend_detail::CreateAutoZygoteTempDir();
+    // Transient mkdtemp failure must not permanently disable auto-zygote.
+    string dir = frontend_detail::CreateAutoZygoteTempDir();
     if (dir.empty()) {
-      // Transient directory creation failure must not permanently disable the
-      // auto-zygote fast path.
       return {};
     }
-    std::string sock = dir + "/z.sock";
-    struct sockaddr_un probe_addr{};
-    if (sock.size() >= sizeof(probe_addr.sun_path)) {
-      ::rmdir(dir.c_str());
+    string sock = dir + "/z.sock";
+    UnwindGuard cleanup_tmp([&] { RemoveSockAndDir(sock, dir); });
+    sockaddr_un addr{};
+    if (!FillUnixAddr(sock.c_str(), &addr)) {
       disabled_ = true;
       return {};
     }
-    probe_addr.sun_family = AF_UNIX;
-    std::strncpy(probe_addr.sun_path, sock.c_str(),
-                 sizeof(probe_addr.sun_path) - 1);
-
     pid_t child = -1;
-    int spawn_err = 0;
-    {
-      std::string arg0 = exe;
-      std::string arg1 = "--zygote_sock=" + sock;
-      std::array<char*, 3> argv = {arg0.data(), arg1.data(), nullptr};
-      // Always use posix_spawn (never multithreaded ::fork()) so spawning the
-      // auto-zygote from a large buffer-pool process never duplicates page
-      // tables or risks fork-in-multithreaded-process deadlocks.
-      posix_spawn_file_actions_t actions{};
-      spawn_err = posix_spawn_file_actions_init(&actions);
-      if (spawn_err == 0) {
-        spawn_err = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO,
-                                                     "/dev/null", O_RDONLY, 0);
-        if (spawn_err == 0) {
-          spawn_err = posix_spawn_file_actions_addopen(
-              &actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-        }
-        if (spawn_err == 0) {
-          spawn_err = posix_spawn_file_actions_addopen(
-              &actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-        }
-        if (spawn_err == 0) {
-          posix_spawnattr_t attributes{};
-          spawn_err = platform::InitSpawnAttributes(&attributes);
-          if (spawn_err == 0) {
-            spawn_err = posix_spawn(&child, exe.c_str(), &actions, &attributes,
-                                    argv.data(), platform::Environment());
-            posix_spawnattr_destroy(&attributes);
-          }
-        }
-        posix_spawn_file_actions_destroy(&actions);
-      }
-    }
-    if (spawn_err != 0 || child <= 0) {
-      ::rmdir(dir.c_str());
-      if (spawn_err == ENOENT || spawn_err == EACCES || spawn_err == ENOEXEC ||
-          spawn_err == ENOTDIR) {
-        disabled_ = true;
-      }
+    string arg0 = exe;
+    string arg1 = "--zygote_sock=" + sock;
+    std::array<char*, 3> argv = {arg0.data(), arg1.data(), nullptr};
+    const int err = SpawnProcess(exe.c_str(), argv.data(), -1, -1, &child);
+    if (err != 0 || child <= 0) {
+      disabled_ =
+          err == ENOENT || err == EACCES || err == ENOEXEC || err == ENOTDIR;
       return {};
     }
-
-    bool caller_timed_out = false;
-    {
-      for (int iter = 0; iter < 100; ++iter) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
-          caller_timed_out = true;
-          break;
-        }
-        int st = 0;
-        const pid_t w = ::waitpid(child, &st, WNOHANG);
-        if (w == child) {
-          ::unlink(sock.c_str());
-          ::rmdir(dir.c_str());
-          // Only permanently disable when the child exited with a non-zero
-          // status (e.g., binary does not support --zygote_sock). Clean exit
-          // or signal may be transient and should fall back without disabling
-          // the fast path permanently.
-          if (WIFEXITED(st) && WEXITSTATUS(st) != 0) {
-            disabled_ = true;
-          }
-          return {};
-        }
-        if (w < 0 && errno != EINTR) {
-          // ECHILD (e.g., SIGCHLD=SIG_IGN or external reaper) is not proof
-          // that the zygote binary is unsupported; fall back transiently.
-          ::unlink(sock.c_str());
-          ::rmdir(dir.c_str());
-          return {};
-        }
-        const int probe_fd = platform::OpenSocket(AF_UNIX, SOCK_STREAM, 0,
-                                                  {.nonblocking = true});
-        if (probe_fd >= 0) {
-          bool connected = false;
-          const int rc = ::connect(
-              probe_fd, reinterpret_cast<const struct sockaddr*>(&probe_addr),
-              sizeof(probe_addr));
-          if (rc == 0) {
-            connected = true;
-          } else if (errno == EINPROGRESS || errno == EAGAIN ||
-                     errno == EWOULDBLOCK) {
-            pollfd pfd{.fd = probe_fd, .events = POLLOUT, .revents = 0};
-            const auto rem = deadline - std::chrono::steady_clock::now();
-            const int poll_ms =
-                rem <= std::chrono::steady_clock::duration::zero()
-                    ? 1
-                    : std::max(1, static_cast<int>(
-                                      std::min<std::chrono::milliseconds>(
-                                          std::chrono::duration_cast<
-                                              std::chrono::milliseconds>(rem),
-                                          std::chrono::milliseconds(10))
-                                          .count()));
-            if (::poll(&pfd, 1, poll_ms) > 0 && (pfd.revents & POLLOUT) != 0) {
-              int so_err = 0;
-              socklen_t so_len = sizeof(so_err);
-              if (::getsockopt(probe_fd, SOL_SOCKET, SO_ERROR, &so_err,
-                               &so_len) == 0 &&
-                  so_err == 0) {
-                connected = true;
-              }
-            }
-          }
-          ::close(probe_fd);
-          if (connected) {
-            pid_ = child;
-            owner_pid_ = self;
-            sock_path_ = std::move(sock);
-            dir_path_ = std::move(dir);
-            consecutive_connect_failures_.store(0, std::memory_order_relaxed);
-            static std::once_flag atexit_once;
-            std::call_once(atexit_once, []() {
-              // Process cleanup registration is best effort.
-              // NOLINTNEXTLINE(cert-err33-c)
-              std::atexit(
-                  []() { AutoZygoteManager::Instance().Shutdown(true); });
-            });
-            return sock_path_;
-          }
-        }
-        const auto sleep_rem = deadline - std::chrono::steady_clock::now();
-        if (sleep_rem <= std::chrono::steady_clock::duration::zero()) {
-          caller_timed_out = true;
-          break;
-        }
-        std::this_thread::sleep_for(
-            std::min<std::chrono::steady_clock::duration>(
-                std::chrono::milliseconds(2), sleep_rem));
+    bool timed_out = false;
+    for (int iter = 0; iter < 100; ++iter) {
+      if (Clock::now() >= deadline) {
+        timed_out = true;
+        break;
       }
-
-      ::kill(child, SIGTERM);
-      bool reaped = false;
-      for (int i = 0; i < 25; ++i) {
-        int st = 0;
-        const pid_t w = ::waitpid(child, &st, WNOHANG);
-        if (w == child || (w < 0 && errno == ECHILD)) {
-          reaped = true;
-          break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      int st = 0;
+      const pid_t w = ::waitpid(child, &st, WNOHANG);
+      if (w == child || (w < 0 && errno != EINTR)) {
+        // Disable permanently only on non-zero exit (unsupported flag).
+        disabled_ = w == child && WIFEXITED(st) && WEXITSTATUS(st) != 0;
+        return {};
       }
-      if (!reaped) {
-        ::kill(child, SIGKILL);
-        int st = 0;
-        while (::waitpid(child, &st, 0) < 0 && errno == EINTR) {
-        }
+      if (const int fd = ConnectUnixAddr(addr, deadline, 10, false); fd >= 0) {
+        ::close(fd);
+        cleanup_tmp.Disarm();
+        pid_ = child;
+        owner_pid_ = self;
+        sock_path_ = std::move(sock);
+        dir_path_ = std::move(dir);
+        failures_.store(0, std::memory_order_relaxed);
+        static std::once_flag once;
+        std::call_once(once, [] {
+          // NOLINTNEXTLINE(cert-err33-c)
+          std::atexit([] { AutoZygoteManager::Instance().Shutdown(true); });
+        });
+        return sock_path_;
       }
-      ::unlink(sock.c_str());
-      ::rmdir(dir.c_str());
+      const auto rem = deadline - Clock::now();
+      if (rem <= Clock::duration::zero()) {
+        timed_out = true;
+        break;
+      }
+      std::this_thread::sleep_for(
+          std::min<Clock::duration>(milliseconds(2), rem));
     }
-    if (!caller_timed_out) {
-      disabled_ = true;
-    }
+    TerminateAndReap(child);
+    disabled_ = !timed_out;
     return {};
   }
 
@@ -1131,13 +872,11 @@ class
     std::scoped_lock lk(mu_);
     ShutdownLocked(permanent);
   }
-
   void OnConnectSuccess() noexcept {
-    if (consecutive_connect_failures_.load(std::memory_order_relaxed) != 0) {
-      consecutive_connect_failures_.store(0, std::memory_order_relaxed);
+    if (failures_.load(std::memory_order_relaxed) != 0) {
+      failures_.store(0, std::memory_order_relaxed);
     }
   }
-
   void OnConnectFailure() {
     std::scoped_lock lk(mu_);
     if (owner_pid_ != ::getpid() || pid_ <= 0) {
@@ -1146,214 +885,97 @@ class
     int st = 0;
     const pid_t w = ::waitpid(pid_, &st, WNOHANG);
     if (w == pid_ || (w < 0 && errno == ECHILD)) {
-      pid_ = -1;
-      owner_pid_ = 0;
-      disabled_ = false;
-      consecutive_connect_failures_.store(0, std::memory_order_relaxed);
-      zygote_retry_after.store(
-          std::chrono::steady_clock::now() + kZygoteRetryDelay,
-          std::memory_order_relaxed);
-      if (!sock_path_.empty()) {
-        ::unlink(sock_path_.c_str());
-        sock_path_.clear();
-      }
-      if (!dir_path_.empty()) {
-        ::rmdir(dir_path_.c_str());
-        dir_path_.clear();
-      }
-      return;
-    }
-    // Escalate consecutive connect/handoff failures on an unresponsive living
-    // zygote to a non-permanent shutdown so a hung daemon recovers cleanly.
-    const uint32_t failures =
-        consecutive_connect_failures_.fetch_add(1, std::memory_order_relaxed) +
-        1;
-    if (failures >= kMaxConsecutiveConnectFailures) {
-      consecutive_connect_failures_.store(0, std::memory_order_relaxed);
-      zygote_retry_after.store(
-          std::chrono::steady_clock::now() + kZygoteRetryDelay,
-          std::memory_order_relaxed);
-      ShutdownLocked(/*permanent=*/false);
+      RecordZygoteCooldown();
+      ResetLocked(/*remove_files=*/true, /*clear_disabled=*/true);
+    } else if (failures_.fetch_add(1, std::memory_order_relaxed) + 1 >= 3) {
+      RecordZygoteCooldown();
+      ShutdownLocked(false);
     }
   }
 
  private:
-  static constexpr uint32_t kMaxConsecutiveConnectFailures = 3;
-
-  void ShutdownLocked(bool permanent) {
-    if (permanent) {
-      disabled_ = true;
-    }
-    if (owner_pid_ != ::getpid() || pid_ <= 0) {
-      return;
-    }
-    const pid_t child = pid_;
+  void ResetLocked(bool remove_files, bool clear_disabled) {
     pid_ = -1;
     owner_pid_ = 0;
-    consecutive_connect_failures_.store(0, std::memory_order_relaxed);
-    ::kill(child, SIGTERM);
-    bool reaped = false;
-    for (int i = 0; i < 25; ++i) {
-      int st = 0;
-      const pid_t w = ::waitpid(child, &st, WNOHANG);
-      if (w == child || (w < 0 && errno == ECHILD)) {
-        reaped = true;
-        break;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    disabled_ = disabled_ && !clear_disabled;
+    failures_.store(0, std::memory_order_relaxed);
+    if (remove_files) {
+      RemoveSockAndDir(sock_path_, dir_path_);
     }
-    if (!reaped) {
-      ::kill(child, SIGKILL);
-      int st = 0;
-      while (::waitpid(child, &st, 0) < 0 && errno == EINTR) {
-      }
-    }
-    if (!sock_path_.empty()) {
-      ::unlink(sock_path_.c_str());
-      sock_path_.clear();
-    }
-    if (!dir_path_.empty()) {
-      ::rmdir(dir_path_.c_str());
-      dir_path_.clear();
+    sock_path_.clear();
+    dir_path_.clear();
+  }
+  void ShutdownLocked(bool permanent) {
+    disabled_ = disabled_ || permanent;
+    if (owner_pid_ == ::getpid() && pid_ > 0) {
+      TerminateAndReap(pid_);
+      ResetLocked(/*remove_files=*/true, /*clear_disabled=*/false);
     }
   }
 
   std::mutex mu_;
   pid_t pid_{-1};
   pid_t owner_pid_{0};
-  std::string sock_path_;
-  std::string dir_path_;
+  string sock_path_;
+  string dir_path_;
   bool disabled_{false};
-  std::atomic<uint32_t> consecutive_connect_failures_{0};
+  std::atomic<uint32_t> failures_{0};
 };
 
-// Optional Unix-domain socket fast-path for a pre-warmed GoogleSQL parser
-// zygote (TINYLAMB_GOOGLESQL_ZYGOTE_SOCK, or AutoZygoteManager). Passes
-// (stdin_fd, stdout_fd) via SCM_RIGHTS and returns the connected socket fd
-// (which will yield a 1-byte exit status when the parse finishes), or -1 to
-// fall back to posix_spawn.
-int TryConnectZygote(int stdin_fd, int stdout_fd,
-                     std::chrono::steady_clock::time_point deadline) {
-  const auto retry_after = zygote_retry_after.load(std::memory_order_relaxed);
-  if (retry_after != std::chrono::steady_clock::time_point::min() &&
-      std::chrono::steady_clock::now() < retry_after) {
+// Hands (stdin_fd, stdout_fd) to a zygote via SCM_RIGHTS; returns socket fd
+// (which yields a 1-byte exit status) or -1 to fall back to posix_spawn.
+int TryConnectZygote(int stdin_fd, int stdout_fd, TimePoint deadline) {
+  if (IsZygoteInCooldown()) {
     return -1;
   }
-  const char* sock_path =
-      ::tinylamb::platform::GetEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
-  std::string auto_sock;
-  bool using_auto = false;
-  if (sock_path == nullptr || *sock_path == '\0') {
+  const char* sock_path = NonEmptyEnv("TINYLAMB_GOOGLESQL_ZYGOTE_SOCK");
+  string auto_sock;
+  const bool using_auto = sock_path == nullptr;
+  if (using_auto) {
     auto_sock = AutoZygoteManager::Instance().EnsureSocketPath(deadline);
     if (auto_sock.empty()) {
       return -1;
     }
     sock_path = auto_sock.c_str();
-    using_auto = true;
   }
-  const int sock =
-      platform::OpenSocket(AF_UNIX, SOCK_STREAM, 0, {.nonblocking = true});
+  sockaddr_un addr{};
+  if (!FillUnixAddr(sock_path, &addr)) {
+    return -1;
+  }
+  bool open_failed = false;
+  const int sock = ConnectUnixAddr(addr, deadline, 100, true, &open_failed);
   if (sock < 0) {
-    return -1;
-  }
-  struct sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  if (std::strlen(sock_path) >= sizeof(addr.sun_path)) {
-    ::close(sock);
-    return -1;
-  }
-  std::strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
-  bool connected = false;
-  if (::connect(sock, reinterpret_cast<const struct sockaddr*>(&addr),
-                sizeof(addr)) == 0) {
-    connected = true;
-  } else if (errno == EINPROGRESS || errno == EAGAIN || errno == EWOULDBLOCK) {
-    while (std::chrono::steady_clock::now() < deadline) {
-      const auto remaining = deadline - std::chrono::steady_clock::now();
-      const int timeout_ms = std::max(
-          1, static_cast<int>(
-                 std::min<std::chrono::milliseconds>(
-                     std::chrono::duration_cast<std::chrono::milliseconds>(
-                         remaining),
-                     std::chrono::milliseconds(100))
-                     .count()));
-      pollfd pfd{.fd = sock, .events = POLLOUT, .revents = 0};
-      const int r = ::poll(&pfd, 1, timeout_ms);
-      if (r < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
-        break;
-      }
-      if (r == 0) {
-        continue;
-      }
-      int so_err = 0;
-      socklen_t so_len = sizeof(so_err);
-      if (::getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 &&
-          so_err == 0) {
-        connected = true;
-      }
-      break;
-    }
-  }
-  if (!connected) {
-    ::close(sock);
-    if (using_auto) {
+    if (using_auto && !open_failed) {
       AutoZygoteManager::Instance().OnConnectFailure();
     }
     return -1;
   }
   std::array<int, 2> pass_fds = {stdin_fd, stdout_fd};
   char payload = 'x';
-  struct iovec iov{};
-  iov.iov_base = &payload;
-  iov.iov_len = 1;
-  alignas(struct cmsghdr) std::array<char, CMSG_SPACE(sizeof(pass_fds))>
-      cmsg_buf{};
-  struct msghdr msg{};
+  iovec iov{.iov_base = &payload, .iov_len = 1};
+  alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(pass_fds))> cmsg_buf{};
+  msghdr msg{};
   msg.msg_iov = &iov;
   msg.msg_iovlen = 1;
   msg.msg_control = cmsg_buf.data();
   msg.msg_controllen = cmsg_buf.size();
-  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
   cmsg->cmsg_level = SOL_SOCKET;
   cmsg->cmsg_type = SCM_RIGHTS;
   cmsg->cmsg_len = CMSG_LEN(sizeof(pass_fds));
   std::memcpy(CMSG_DATA(cmsg), pass_fds.data(), sizeof(pass_fds));
+
   ssize_t sent = -1;
-  while (std::chrono::steady_clock::now() < deadline) {
+  while (Clock::now() < deadline) {
     sent = platform::SendMsgNoSignal(sock, &msg);
-    if (sent >= 0) {
+    if (sent >= 0 || !IsTransient(errno) ||
+        (errno != EINTR && !WaitForPoll(sock, POLLOUT, deadline))) {
       break;
     }
-    if (errno == EINTR) {
-      continue;
-    }
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-      const auto remaining = deadline - std::chrono::steady_clock::now();
-      const int timeout_ms = std::max(
-          1, static_cast<int>(
-                 std::min<std::chrono::milliseconds>(
-                     std::chrono::duration_cast<std::chrono::milliseconds>(
-                         remaining),
-                     std::chrono::milliseconds(100))
-                     .count()));
-      pollfd pfd{.fd = sock, .events = POLLOUT, .revents = 0};
-      const int r = ::poll(&pfd, 1, timeout_ms);
-      if (r < 0 && errno != EINTR) {
-        break;
-      }
-      continue;
-    }
-    break;
   }
   if (sent <= 0) {
     ::close(sock);
     if (using_auto) {
-      // The zygote accepted the connection but failed the fd hand-off; it is
-      // just as broken as a refused connect and must leave the pool, or every
-      // later parse waits on the same dead socket.
       AutoZygoteManager::Instance().OnConnectFailure();
     }
     return -1;
@@ -1364,2199 +986,1061 @@ int TryConnectZygote(int stdin_fd, int stdout_fd,
   return sock;
 }
 
-GoogleSqlParseResult ParseRawSubprocess(
-    std::string_view sql, bool allow_zygote = true,
-    std::chrono::steady_clock::time_point deadline =
-        std::chrono::steady_clock::now() + ParseTimeoutSeconds()) {
+Result ParseRawSubprocess(string_view sql, bool allow_zygote = true,
+                          TimePoint deadline = Clock::now() +
+                                               ParseTimeoutSeconds()) {
   deadline = EffectiveParseDeadline(deadline);
-  if (const auto now = std::chrono::steady_clock::now(); now >= deadline) {
+  if (const auto now = Clock::now(); now >= deadline) {
     return TimeoutFailure(now);
   }
-  std::array<int, 2> input_pipe{};
-  std::array<int, 2> output_pipe{};
-  // Close-on-exec (plus POSIX_SPAWN_CLOEXEC_DEFAULT where the platform cannot
-  // set it atomically) keeps concurrent parses' descriptors out of the child;
-  // only the dup2'd std{in,out,err} survive exec.
-  if (platform::OpenPipe(input_pipe, {}) != 0) {
-    return RetryableParserFailure(
-        std::string("cannot create GoogleSQL pipe: ") +
-        ::tinylamb::platform::StrError(errno));
+  std::array<int, 2> in_pipe{-1, -1};
+  std::array<int, 2> out_pipe{-1, -1};
+  const UnwindGuard close_pipes([&] {
+    CloseFd(in_pipe[0]);
+    CloseFd(in_pipe[1]);
+    CloseFd(out_pipe[0]);
+    CloseFd(out_pipe[1]);
+  });
+  if (platform::OpenPipe(in_pipe, {}) != 0) {
+    return RetryableFail("cannot create GoogleSQL pipe: " +
+                         platform::StrError(errno));
   }
-  if (platform::OpenPipe(output_pipe, {}) != 0) {
-    const std::string reason(errno == EMFILE || errno == ENFILE
-                                 ? std::string("too many open files")
-                                 : ::tinylamb::platform::StrError(errno));
-    CloseAll(input_pipe);
-    return RetryableParserFailure("cannot create GoogleSQL pipe: " + reason);
+  if (platform::OpenPipe(out_pipe, {}) != 0) {
+    const string reason = (errno == EMFILE || errno == ENFILE)
+                              ? "too many open files"
+                              : platform::StrError(errno);
+    return RetryableFail("cannot create GoogleSQL pipe: " + reason);
   }
 
   BlockedSigPipe blocked_sigpipe;
   const int zygote_sock =
-      allow_zygote ? TryConnectZygote(input_pipe[0], output_pipe[1], deadline)
-                   : -1;
+      allow_zygote ? TryConnectZygote(in_pipe[0], out_pipe[1], deadline) : -1;
   pid_t child = -1;
   if (zygote_sock < 0) {
-    // Ensure child pipe ends sit strictly above STDERR_FILENO so adddup2 onto
-    // 0/1/2 never aliases an existing source descriptor or leaves FD_CLOEXEC
-    // set on an identity dup2(fd, fd). This keeps spawn 100% posix_spawn-based
-    // even when standard fds were closed in the parent (no multithreaded fork).
-    auto move_above_stderr = [](int& fd) -> int {
-      if (fd > STDERR_FILENO) {
-        return 0;
-      }
-      const int moved = ::fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
-      if (moved < 0) {
-        return errno;
-      }
-      ::close(fd);
-      fd = moved;
-      return 0;
-    };
-    int spawn_err = move_above_stderr(input_pipe[0]);
-    if (spawn_err == 0) {
-      spawn_err = move_above_stderr(output_pipe[1]);
-    }
-    if (spawn_err == 0) {
-      posix_spawn_file_actions_t actions{};
-      spawn_err = posix_spawn_file_actions_init(&actions);
-      if (spawn_err == 0) {
-        spawn_err = posix_spawn_file_actions_adddup2(&actions, input_pipe[0],
-                                                     STDIN_FILENO);
-        if (spawn_err == 0) {
-          spawn_err = posix_spawn_file_actions_adddup2(&actions, output_pipe[1],
-                                                       STDOUT_FILENO);
+    // Keep child pipe ends above STDERR_FILENO so adddup2 never aliases 0/1/2
+    // or leaves FD_CLOEXEC set on an identity dup2.
+    int err = 0;
+    for (int* fd : {in_pipe.data(), &out_pipe[1]}) {
+      if (*fd <= STDERR_FILENO) {
+        const int moved = ::fcntl(*fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (moved < 0) {
+          err = errno;
+          break;
         }
-        if (spawn_err == 0) {
-          spawn_err = posix_spawn_file_actions_adddup2(&actions, output_pipe[1],
-                                                       STDERR_FILENO);
-        }
-        if (spawn_err == 0) {
-          std::string arg0 = ResolveGoogleSqlExecutable().string();
-          std::string arg1("--mode=parse");
-          std::string arg2("-");
-          std::array<char*, 4> argv = {arg0.data(), arg1.data(), arg2.data(),
-                                       nullptr};
-          posix_spawnattr_t attributes{};
-          spawn_err = platform::InitSpawnAttributes(&attributes);
-          if (spawn_err == 0) {
-            spawn_err = posix_spawn(&child, arg0.c_str(), &actions, &attributes,
-                                    argv.data(), platform::Environment());
-            posix_spawnattr_destroy(&attributes);
-          }
-        }
-        posix_spawn_file_actions_destroy(&actions);
+        ::close(std::exchange(*fd, moved));
       }
     }
-    if (spawn_err != 0) {
-      const std::string reason(::tinylamb::platform::StrError(spawn_err));
-      CloseAll(input_pipe);
-      CloseAll(output_pipe);
-      return RetryableParserFailure("cannot start GoogleSQL: " + reason);
+    if (err == 0) {
+      string arg0 = ResolveGoogleSqlExecutable().string();
+      string arg1("--mode=parse");
+      string arg2("-");
+      std::array<char*, 4> argv = {arg0.data(), arg1.data(), arg2.data(),
+                                   nullptr};
+      err = SpawnProcess(arg0.c_str(), argv.data(), in_pipe[0], out_pipe[1],
+                         &child);
+    }
+    if (err != 0) {
+      return RetryableFail("cannot start GoogleSQL: " +
+                           platform::StrError(err));
     }
   }
 
-  close(input_pipe[0]);
-  input_pipe[0] = -1;
-  close(output_pipe[1]);
-  output_pipe[1] = -1;
+  CloseFd(in_pipe[0]);
+  CloseFd(out_pipe[1]);
+  int& in_fd = in_pipe[1];
+  int& out_fd = out_pipe[0];
+  SetNonBlocking(in_fd);
+  SetNonBlocking(out_fd);
 
-  // Put the parent's pipe ends in non-blocking mode so a single write() of a
-  // multi-MB SQL buffer (or read()) can never block inside the poll loop and
-  // defeat output draining or the parse deadline.
-  if (const int flags = ::fcntl(input_pipe[1], F_GETFL, 0); flags >= 0) {
-    (void)::fcntl(input_pipe[1], F_SETFL, flags | O_NONBLOCK);
-  }
-  if (const int flags = ::fcntl(output_pipe[0], F_GETFL, 0); flags >= 0) {
-    (void)::fcntl(output_pipe[0], F_SETFL, flags | O_NONBLOCK);
-  }
-
-  bool input_open = true;
-  bool output_open = true;
+  // Interleave non-blocking writes and reads via poll to avoid pipe deadlocks.
   size_t written = 0;
-  std::string output;
-  bool output_truncated = false;
-  // Interleave writes and reads via poll: the child emits its AST while
-  // still consuming the query, so a large result cannot deadlock a parent
-  // that is stuck in write(). One syscall per readiness event keeps
-  // the blocking descriptors from stalling the loop.
-  {
-    std::array<char, kChildReadBufferBytes> buffer;
-    while (input_open || output_open) {
-      const auto remaining = deadline - std::chrono::steady_clock::now();
-      if (remaining <= std::chrono::steady_clock::duration::zero()) {
+  string output;
+  bool truncated = false;
+  std::array<char, kChildReadBufferBytes> buf{};
+  while ((in_fd >= 0 || out_fd >= 0) && Clock::now() < deadline) {
+    if (in_fd >= 0 && written >= sql.size()) {
+      CloseFd(in_fd);
+      if (out_fd < 0) {
         break;
       }
-      // Fully written (or empty) query: hand the child its EOF even when no
-      // POLLOUT event will ever fire.
-      if (input_open && written >= sql.size()) {
-        close(input_pipe[1]);
-        input_pipe[1] = -1;
-        input_open = false;
-      }
-      const int timeout_ms = std::max(
-          1, static_cast<int>(
-                 std::min<std::chrono::milliseconds>(
-                     std::chrono::duration_cast<std::chrono::milliseconds>(
-                         remaining),
-                     std::chrono::milliseconds(100))
-                     .count()));
-      // Pass fd = -1 for closed endpoints so poll() ignores them instead of
-      // returning immediately with POLLNVAL and busy-spinning in kernel space.
-      std::array<pollfd, 2> fds{};
-      fds[0] = {.fd = output_open ? output_pipe[0] : -1,
-                .events = static_cast<short>(output_open ? POLLIN : 0),
-                .revents = 0};
-      fds[1] = {.fd = (input_open && written < sql.size()) ? input_pipe[1] : -1,
-                .events = static_cast<short>(
-                    input_open && written < sql.size() ? POLLOUT : 0),
-                .revents = 0};
-      const int ready = ::poll(fds.data(), 2, timeout_ms);
-      if (ready < 0) {
-        if (errno == EINTR) {
-          continue;
+    }
+    const auto ev = [](int fd, short e) {
+      return static_cast<short>(fd >= 0 ? e : 0);
+    };
+    std::array<pollfd, 2> fds = {{
+        {.fd = out_fd, .events = ev(out_fd, POLLIN), .revents = 0},
+        {.fd = in_fd, .events = ev(in_fd, POLLOUT), .revents = 0},
+    }};
+    const int ready = ::poll(fds.data(), 2, PollTimeoutMs(deadline));
+    if (ready == 0 || (ready < 0 && errno == EINTR)) {
+      continue;
+    }
+    if (ready < 0) {
+      break;
+    }
+    constexpr short kErrMask = POLLHUP | POLLERR | POLLNVAL;
+    if (out_fd >= 0 && (fds[0].revents & (POLLIN | kErrMask)) != 0) {
+      if ((fds[0].revents & POLLNVAL) != 0) {
+        out_fd = -1;
+      } else if (const ssize_t n = ::read(out_fd, buf.data(), buf.size());
+                 n > 0) {
+        output.append(buf.data(), static_cast<size_t>(n));
+        if (output.size() > kMaxChildOutputBytes) {
+          truncated = true;
+          CloseFd(out_fd);
         }
-        break;
+      } else if (n == 0 || !IsTransient(errno)) {
+        CloseFd(out_fd);
       }
-      if (ready == 0) {
-        continue;
-      }
-
-      if (output_open &&
-          (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
-        if ((fds[0].revents & POLLNVAL) != 0) {
-          output_pipe[0] = -1;
-          output_open = false;
-        } else {
-          const ssize_t count =
-              read(output_pipe[0], buffer.data(), buffer.size());
-          if (count > 0) {
-            output.append(buffer.data(), static_cast<size_t>(count));
-            if (output.size() > kMaxChildOutputBytes) {
-              // A partial dump must never be reported as a successful parse
-              // (nor cached): the AST reader would accept a truncated token.
-              output_truncated = true;
-              close(output_pipe[0]);
-              output_pipe[0] = -1;
-              output_open = false;
-            }
-          } else if (count == 0 || (errno != EINTR && errno != EAGAIN &&
-                                    errno != EWOULDBLOCK)) {
-            close(output_pipe[0]);
-            output_pipe[0] = -1;
-            output_open = false;
-          }
-        }
-      }
-
-      if (input_open && written < sql.size() &&
-          (fds[1].revents & (POLLOUT | POLLHUP | POLLERR | POLLNVAL)) != 0) {
-        if ((fds[1].revents & POLLNVAL) != 0) {
-          input_pipe[1] = -1;
-          input_open = false;
-        } else if ((fds[1].revents & (POLLHUP | POLLERR)) != 0) {
-          close(input_pipe[1]);
-          input_pipe[1] = -1;
-          input_open = false;
-        } else {
-          const ssize_t count =
-              write(input_pipe[1], sql.data() + written, sql.size() - written);
-          if (count >= 0) {
-            written += static_cast<size_t>(count);
-          } else if (errno != EINTR && errno != EAGAIN &&
-                     errno != EWOULDBLOCK) {
-            // EPIPE: the child died early; stop feeding it.
-            close(input_pipe[1]);
-            input_pipe[1] = -1;
-            input_open = false;
-          }
-        }
+    }
+    if (in_fd >= 0 && written < sql.size() &&
+        (fds[1].revents & (POLLOUT | kErrMask)) != 0) {
+      const bool bad = (fds[1].revents & (POLLHUP | POLLERR)) != 0;
+      if ((fds[1].revents & POLLNVAL) != 0) {
+        in_fd = -1;
+      } else if (const ssize_t n = bad ? -1
+                                       : ::write(in_fd, sql.data() + written,
+                                                 sql.size() - written);
+                 n >= 0) {
+        written += static_cast<size_t>(n);
+      } else if (bad || !IsTransient(errno)) {
+        CloseFd(in_fd);
       }
     }
   }
-  if (output_open && output_pipe[0] >= 0) {
-    close(output_pipe[0]);
-  }
-  if (input_open && input_pipe[1] >= 0) {
-    close(input_pipe[1]);
-  }
+  CloseFd(out_fd);
+  CloseFd(in_fd);
 
   if (zygote_sock >= 0) {
     uint8_t exit_code = 1;
     bool got_status = false;
-    while (std::chrono::steady_clock::now() < deadline) {
-      const auto remaining = deadline - std::chrono::steady_clock::now();
-      const int timeout_ms = std::max(
-          1, static_cast<int>(
-                 std::min<std::chrono::milliseconds>(
-                     std::chrono::duration_cast<std::chrono::milliseconds>(
-                         remaining),
-                     std::chrono::milliseconds(100))
-                     .count()));
-      pollfd pfd{.fd = zygote_sock, .events = POLLIN, .revents = 0};
-      const int r = ::poll(&pfd, 1, timeout_ms);
-      if (r < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
-        break;
-      }
-      if (r == 0) {
-        continue;
-      }
+    while (WaitForPoll(zygote_sock, POLLIN, deadline)) {
       // NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection)
       const ssize_t n = ::read(zygote_sock, &exit_code, 1);
-      if (n == 1) {
-        got_status = true;
+      if (n >= 0 || errno != EINTR) {
+        got_status = n == 1;
         break;
       }
-      if (n < 0 && errno == EINTR) {
-        continue;
-      }
-      break;
     }
     ::close(zygote_sock);
-    if (!got_status) {
-      const auto now = std::chrono::steady_clock::now();
-      if (IsStatementTimedOut(now)) {
-        // Statement timeout cancelled this query; do not tear down a healthy
-        // shared zygote or stall on a spawn retry.
-        return TimeoutFailure(now);
-      }
-      // Retry this parse via spawn within the remaining original deadline
-      // (never granting a fresh full timeout on top of an already-expired one)
-      // and let subsequent requests reconnect once the cooldown expires.
-      zygote_retry_after.store(now + kZygoteRetryDelay,
-                               std::memory_order_relaxed);
-      AutoZygoteManager::Instance().Shutdown(/*permanent=*/false);
-      const auto retry_deadline = EffectiveParseDeadline(deadline);
-      if (const auto after_shutdown = std::chrono::steady_clock::now();
-          after_shutdown >= retry_deadline) {
-        return TimeoutFailure(after_shutdown);
-      }
-      return ParseRawSubprocess(sql, /*allow_zygote=*/false, retry_deadline);
+    if (got_status) {
+      return FinalizeParserOutput(sql, std::move(output), truncated,
+                                  exit_code != 0);
     }
-    if (output_truncated) {
-      GoogleSqlParseResult truncated;
-      truncated.ok = false;
-      truncated.error = "GoogleSQL parser output exceeds the size limit";
-      return truncated;
+    const auto now = Clock::now();
+    if (IsStatementTimedOut(now)) {
+      return TimeoutFailure(now);
     }
-    if (exit_code != 0 || !ParserErrorLine(output).empty()) {
-      return {.ok = false,
-              .ast = {},
-              .source_sql = {},
-              .error = SanitizeParserError(output)};
-    }
-    if (!HasAstContent(output) &&
-        std::any_of(sql.begin(), sql.end(),
-                    [](unsigned char c) { return std::isspace(c) == 0; })) {
-      return {.ok = false,
-              .ast = {},
-              .source_sql = {},
-              .error =
-                  "GoogleSQL parser exited 0 without output for non-empty SQL"};
-    }
-    return {
-        .ok = true, .ast = std::move(output), .source_sql = {}, .error = {}};
+    RecordZygoteCooldown(now);
+    AutoZygoteManager::Instance().Shutdown(false);
+    const auto retry_dl = EffectiveParseDeadline(deadline);
+    const auto after = Clock::now();
+    return after >= retry_dl ? TimeoutFailure(after)
+                             : ParseRawSubprocess(sql, false, retry_dl);
   }
 
-  // Reap the child with a deadline; escalate to SIGKILL on overrun.
+  // Reap with deadline; ECHILD means an external reaper / SIG_IGN already
+  // reaped the child, so never SIGKILL a potentially recycled PID.
   int status = 0;
   bool reaped = false;
   bool auto_reaped = false;
-  std::chrono::microseconds poll_backoff{50};
-  while (std::chrono::steady_clock::now() < deadline) {
-    const pid_t done = waitpid(
-        child, &status, WNOHANG);  // NOLINT(misc-include-cleaner) glibc macro
-    if (done == child) {
+  for (std::chrono::microseconds backoff{50}; Clock::now() < deadline;) {
+    const pid_t done = ::waitpid(child, &status, WNOHANG);
+    if (done == child || (done < 0 && errno == ECHILD)) {
       reaped = true;
+      auto_reaped = done < 0;
       break;
     }
     if (done < 0 && errno == EINTR) {
       continue;
     }
-    if (done < 0 && errno == ECHILD) {
-      // Child was already reaped (e.g. SIGCHLD=SIG_IGN or external reaper).
-      // Do not wait until the deadline or SIGKILL a potentially recycled PID.
-      reaped = true;
-      auto_reaped = true;
-      break;
-    }
-    std::this_thread::sleep_for(poll_backoff);
-    poll_backoff = std::min(poll_backoff * 2, std::chrono::microseconds(2000));
+    std::this_thread::sleep_for(backoff);
+    backoff = std::min(backoff * 2, std::chrono::microseconds(2000));
   }
   if (!reaped) {
-    const pid_t check = waitpid(
-        child, &status, WNOHANG);  // NOLINT(misc-include-cleaner) glibc macro
+    const pid_t check = ::waitpid(child, &status, WNOHANG);
     auto_reaped = check < 0 && errno == ECHILD;
     if (check != child && !auto_reaped) {
-      kill(child, SIGKILL);
-      while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
-      }
-      return TimeoutFailure(std::chrono::steady_clock::now());
+      KillAndReap(child);
+      return TimeoutFailure(Clock::now());
     }
   }
-  if (!auto_reaped &&
-      (!WIFEXITED(status) ||         // NOLINT(misc-include-cleaner) glibc macro
-       WEXITSTATUS(status) != 0)) {  // NOLINT(misc-include-cleaner) glibc macro
-    return {.ok = false,
-            .ast = {},
-            .source_sql = {},
-            .error = SanitizeParserError(output)};
-  }
-  if (output_truncated) {
-    GoogleSqlParseResult truncated;
-    truncated.ok = false;
-    truncated.error = "GoogleSQL parser output exceeds the size limit";
-    return truncated;
-  }
-  if (!ParserErrorLine(output).empty()) {
-    return {.ok = false,
-            .ast = {},
-            .source_sql = {},
-            .error = SanitizeParserError(output)};
-  }
-  // T1811: same guard as the Windows implementation above -- exit 0 with no
-  // output is only a valid "empty SQL" result for whitespace input; a broken
-  // binary that says nothing and succeeds must not masquerade as an empty AST.
-  if (!HasAstContent(output) &&
-      std::any_of(sql.begin(), sql.end(),
-                  [](unsigned char c) { return std::isspace(c) == 0; })) {
-    return {.ok = false,
-            .ast = {},
-            .source_sql = {},
-            .error =
-                "GoogleSQL parser exited 0 without output for non-empty "
-                "SQL"};
-  }
-  return {.ok = true, .ast = std::move(output), .source_sql = {}, .error = {}};
+  const bool exit_failed =
+      !auto_reaped && (!WIFEXITED(status) || WEXITSTATUS(status) != 0);
+  return FinalizeParserOutput(sql, std::move(output), truncated, exit_failed,
+                              /*check_exit_first=*/true);
 }
 
 #endif  // TINYLAMB_OS_WINDOWS
 
-std::string ToLowerCopy(std::string_view s) {
-  std::string result;
-  result.reserve(s.size());
-  for (char c : s) {
-    result.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return result;
+// --- Shared SQL lexing, masking, and token-scanning helpers -----------------
+
+bool IsIdent(char c, bool dollar = true) noexcept {
+  return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' ||
+         (dollar && c == '$');
+}
+bool IsR(char c) noexcept { return c == 'r' || c == 'R'; }
+bool IsB(char c) noexcept { return c == 'b' || c == 'B'; }
+bool IsRbPair(char a, char b) noexcept {
+  return (IsR(a) && IsB(b)) || (IsB(a) && IsR(b));
+}
+bool IsQuote(char c) noexcept { return c == '\'' || c == '"'; }
+bool IsTriple(string_view s, size_t p, char q) noexcept {
+  return p + 2 < s.size() && s[p] == q && s[p + 1] == q && s[p + 2] == q;
 }
 
-// Returns a same-length copy of `sql` with every byte inside a comment
-// replaced by spaces, and -- when `mask_literals` is true (the default) --
-// every byte inside a string literal (single/double/triple-quoted, including
-// raw/bytes variants) or a backtick identifier replaced by spaces as well.
-// With `mask_literals=true`, keyword searches on the mask cannot match inside
-// literals, identifiers or comments; positions found in the mask index the
-// original text identically.  Pass `mask_literals=false` only when callers
-// need comments blanked while preserving literal/backtick tokens verbatim.
-// Pre-rewrites that ignored this masking corrupted queries such as
-// SELECT 'with ties' (the rewrite deleted bytes from inside the literal).
-std::string MaskLiteralsAndComments(std::string_view sql,
-                                    bool mask_literals = true) {
-  std::string masked(sql);
-  const auto blank = [&masked](size_t begin, size_t end) {
-    for (size_t k = begin; k < end && k < masked.size(); ++k) {
-      masked[k] = ' ';
+size_t LiteralPrefixLenBefore(string_view sql, size_t pos, bool require_raw,
+                              bool dollar) noexcept {
+  if (pos >= 2 && IsRbPair(sql[pos - 2], sql[pos - 1]) &&
+      (pos == 2 || !IsIdent(sql[pos - 3], dollar))) {
+    return 2;
+  }
+  if (pos >= 1 && (IsR(sql[pos - 1]) || (!require_raw && IsB(sql[pos - 1]))) &&
+      (pos == 1 || !IsIdent(sql[pos - 2], dollar))) {
+    return 1;
+  }
+  return 0;
+}
+
+// Returns one-past-the-closing-quote of a literal starting at `pos`, or kNpos.
+size_t ScanQuotedEnd(string_view s, size_t pos, bool raw,
+                     bool allow_triple) noexcept {
+  const char q = s[pos];
+  const bool triple = allow_triple && IsTriple(s, pos, q);
+  const size_t qlen = triple ? 3 : 1;
+  for (size_t i = pos + qlen; i < s.size(); ++i) {
+    if (triple ? IsTriple(s, i, q) : s[i] == q) {
+      return i + qlen;
     }
-  };
-  const auto has_raw_prefix = [&](size_t quote_pos) {
-    auto is_ident = [](char ch) {
-      const auto u = static_cast<unsigned char>(ch);
-      return std::isalnum(u) != 0 || ch == '_';
-    };
-    auto is_r = [](char ch) { return ch == 'r' || ch == 'R'; };
-    auto is_b = [](char ch) { return ch == 'b' || ch == 'B'; };
-    if (quote_pos >= 1 && is_r(sql[quote_pos - 1]) &&
-        (quote_pos == 1 || !is_ident(sql[quote_pos - 2]))) {
-      return true;
+    if (!raw && s[i] == '\\') {
+      ++i;
     }
-    if (quote_pos >= 2 &&
-        ((is_r(sql[quote_pos - 2]) && is_b(sql[quote_pos - 1])) ||
-         (is_b(sql[quote_pos - 2]) && is_r(sql[quote_pos - 1]))) &&
-        (quote_pos == 2 || !is_ident(sql[quote_pos - 3]))) {
-      return true;
+  }
+  return kNpos;
+}
+
+size_t ScanIdentEnd(string_view s, size_t p, bool dollar = true) noexcept {
+  while (p < s.size() && IsIdent(s[p], dollar)) {
+    ++p;
+  }
+  return p;
+}
+string_view ReadWordBack(string_view s, size_t end,
+                         size_t* out_begin = nullptr) noexcept {
+  size_t begin = end;
+  while (begin > 0 && IsIdent(s[begin - 1])) {
+    --begin;
+  }
+  if (out_begin != nullptr) {
+    *out_begin = begin;
+  }
+  return s.substr(begin, end - begin);
+}
+size_t ReadWord(string_view s, size_t p, string_view* out) noexcept {
+  p = SkipChars(s, p, kSqlWs);
+  if (p >= s.size() || !IsIdent(s[p])) {
+    return kNpos;
+  }
+  const size_t end = ScanIdentEnd(s, p);
+  *out = s.substr(p, end - p);
+  return end;
+}
+bool MatchWordAt(string_view s, size_t pos, string_view word,
+                 bool dollar = true, bool no_dq = false) noexcept {
+  const size_t end = pos + word.size();
+  return end <= s.size() && s.compare(pos, word.size(), word) == 0 &&
+         (pos == 0 ||
+          (!IsIdent(s[pos - 1], dollar) && (!no_dq || s[pos - 1] != '"'))) &&
+         (end >= s.size() || !IsIdent(s[end], dollar));
+}
+
+// Matches whitespace-separated lowercase `words` in `lower` starting at `pos`,
+// skipping whitespace in `ws_src` (use `comment_mask` to reject literals).
+size_t MatchPhrase(string_view lower, string_view ws_src, size_t pos,
+                   std::initializer_list<string_view> words,
+                   string_view ws = kAsciiWs, bool dollar = true,
+                   bool no_dq = false) noexcept {
+  size_t cur = pos;
+  for (const string_view w : words) {
+    if (w.empty()) {
+      continue;
     }
-    return false;
-  };
-  size_t i = 0;
-  while (i < sql.size()) {
+    const size_t next = cur == pos ? cur : SkipChars(ws_src, cur, ws);
+    if ((cur != pos && next == cur) ||
+        !MatchWordAt(lower, next, w, dollar, no_dq)) {
+      return kNpos;
+    }
+    cur = next + w.size();
+  }
+  return cur == pos ? kNpos : cur;
+}
+
+bool InWordList(string_view word, std::span<const string_view> list) noexcept {
+  return std::any_of(list.begin(), list.end(), [word](string_view kw) {
+    return IdentifierEquals(word, kw);
+  });
+}
+
+// `mask` blanks literal/comment bytes to ' ', so matching non-space delimiters
+// on `mask` ignores delimiters inside literals and comments.
+size_t ScanBalanced(string_view mask, size_t start, char open, char close,
+                    bool forward = true) noexcept {
+  size_t depth = 0;
+  for (size_t k = start; k < mask.size(); forward ? ++k : --k) {
+    if (mask[k] == (forward ? open : close)) {
+      ++depth;
+    } else if (mask[k] == (forward ? close : open) && --depth == 0) {
+      return forward ? k + 1 : k;
+    }
+    if (!forward && k == 0) {
+      break;
+    }
+  }
+  return kNpos;
+}
+
+size_t ScanMatchingCaseEnd(string_view sql, string_view mask, size_t pos,
+                           bool forward) noexcept {
+  size_t depth = 1;
+  while (forward ? pos < mask.size() : pos > 0) {
+    if (!IsIdent(mask[forward ? pos : pos - 1])) {
+      pos = forward ? pos + 1 : pos - 1;
+      continue;
+    }
+    size_t wb = pos;
+    size_t we = pos;
+    if (forward) {
+      pos = we = ScanIdentEnd(mask, pos);
+    } else {
+      (void)ReadWordBack(mask, pos, &wb);
+      pos = wb;
+    }
+    const string_view kw = sql.substr(wb, we - wb);
+    if (IdentifierEquals(kw, forward ? "CASE" : "END")) {
+      ++depth;
+    } else if (IdentifierEquals(kw, forward ? "END" : "CASE") && --depth == 0) {
+      return pos;
+    }
+  }
+  return kNpos;
+}
+
+// Same-length copy of `sql` with comments (and, if `mask_literals`, string /
+// bytes / dollar-quoted literals and backtick idents) blanked to spaces.
+string MaskLiteralsAndComments(string_view sql, bool mask_literals = true) {
+  string masked(sql);
+  for (size_t i = 0; i < sql.size();) {
     const char c = sql[i];
-    if (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-') {
-      const size_t begin = i;
-      while (i < sql.size() && sql[i] != '\n') {
-        ++i;
+    size_t end = i + 1;
+    bool do_blank = false;
+    if (c == '#' || (c == '-' && i + 1 < sql.size() && sql[i + 1] == '-')) {
+      end = std::min(sql.find('\n', i), sql.size());
+      do_blank = true;
+    } else if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+      const size_t close = sql.find("*/", i + 2);
+      end = close == kNpos ? sql.size() : close + 2;
+      do_blank = true;
+    } else if (IsQuote(c) || c == '`') {
+      const bool triple = c != '`' && IsTriple(sql, i, c);
+      const bool raw =
+          triple && LiteralPrefixLenBefore(sql, i, true, false) > 0;
+      end = std::min(ScanQuotedEnd(sql, i, raw, triple), sql.size());
+      do_blank = mask_literals;
+    } else if (c == '$') {
+      if (const size_t j = ScanIdentEnd(sql, i + 1, false);
+          j < sql.size() && sql[j] == '$') {
+        const string_view tag = sql.substr(i, j - i + 1);
+        const size_t close = sql.find(tag, j + 1);
+        end = close == kNpos ? sql.size() : close + tag.size();
+        do_blank = mask_literals;
       }
-      blank(begin, i);
-      continue;
     }
-    if (c == '#') {
-      const size_t begin = i;
-      while (i < sql.size() && sql[i] != '\n') {
-        ++i;
-      }
-      blank(begin, i);
-      continue;
+    if (do_blank) {
+      std::fill_n(masked.data() + i, end - i, ' ');
     }
-    if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
-      const size_t begin = i;
-      i += 2;
-      while (i + 1 < sql.size() && (sql[i] != '*' || sql[i + 1] != '/')) {
-        ++i;
-      }
-      i = std::min(sql.size(), i + 2);
-      blank(begin, i);
-      continue;
-    }
-    if ((c == '\'' || c == '"') && i + 2 < sql.size() && sql[i + 1] == c &&
-        sql[i + 2] == c) {
-      const bool raw = has_raw_prefix(i);
-      const size_t begin = i;
-      const char quote = c;
-      i += 3;
-      while (i < sql.size()) {
-        if (sql[i] == quote && i + 2 < sql.size() && sql[i + 1] == quote &&
-            sql[i + 2] == quote) {
-          i += 3;
-          break;
-        }
-        if (!raw && sql[i] == '\\' && i + 1 < sql.size()) {
-          ++i;
-        }
-        ++i;
-      }
-      if (mask_literals) {
-        blank(begin, std::min(i, sql.size()));
-      }
-      continue;
-    }
-    if (c == '\'' || c == '"') {
-      const size_t begin = i;
-      const char quote = c;
-      ++i;
-      while (i < sql.size() && sql[i] != quote) {
-        if (sql[i] == '\\' && i + 1 < sql.size()) {
-          i += 2;
-          continue;
-        }
-        ++i;
-      }
-      i = std::min(sql.size(), i + 1);
-      if (mask_literals) {
-        blank(begin, i);
-      }
-      continue;
-    }
-    if (c == '$') {
-      // Dollar-quoted string: $tag$ ... $tag$ with an optional identifier
-      // tag.  GoogleSQL literals can legitimately contain quotes and
-      // keyword-bearing text, so they must be masked like the quoted forms.
-      const size_t begin = i;
-      size_t j = i + 1;
-      while (j < sql.size() &&
-             (std::isalnum(static_cast<unsigned char>(sql[j])) != 0 ||
-              sql[j] == '_')) {
-        ++j;
-      }
-      if (j < sql.size() && sql[j] == '$') {
-        const std::string tag(sql.substr(i, j - i + 1));
-        const size_t end = sql.find(tag, j + 1);
-        i = end == std::string_view::npos ? sql.size() : end + tag.size();
-        if (mask_literals) {
-          blank(begin, std::min(i, sql.size()));
-        }
-        continue;
-      }
-      // Not a dollar quote (parameter placeholder or similar); leave the
-      // byte in place.
-      ++i;
-      continue;
-    }
-    if (c == '`') {
-      const size_t begin = i;
-      ++i;
-      while (i < sql.size() && sql[i] != '`') {
-        if (sql[i] == '\\' && i + 1 < sql.size()) {
-          i += 2;
-          continue;
-        }
-        ++i;
-      }
-      i = std::min(sql.size(), i + 1);
-      if (mask_literals) {
-        blank(begin, i);
-      }
-      continue;
-    }
-    ++i;
+    i = end;
   }
   return masked;
 }
 
-bool ExtractDistinctOn(std::string_view sql, size_t* out_start, size_t* out_end,
-                       std::string* out_exprs) {
-  std::string lower = ToLowerCopy(sql);
-  // Search a literal/comment-masked copy: "distinct on (" inside a string
-  // literal, backtick identifier or comment must never trigger the rewrite.
-  const std::string mask = ToLowerCopy(MaskLiteralsAndComments(sql));
-  size_t pos = 0;
-  while (pos < lower.size()) {
-    size_t found = mask.find("distinct", pos);
-    if (found == std::string::npos) {
-      break;
-    }
-    // The boundary check must read the masked copy: a literal that ends just
-    // before "distinct" is blanked there, while the raw text still has an
-    // alphanumeric quote-adjacent byte and would reject a valid rewrite.
-    if (found > 0 &&
-        ((std::isalnum(static_cast<unsigned char>(mask[found - 1])) != 0) ||
-         mask[found - 1] == '_' || mask[found - 1] == '$')) {
-      pos = found + 8;
-      continue;
-    }
-    // Symmetric trailing boundary: "distinctx" is an identifier, not the
-    // DISTINCT keyword (FindOuterKeyword checks both sides already).
-    if (found + 8 < mask.size() &&
-        ((std::isalnum(static_cast<unsigned char>(mask[found + 8])) != 0) ||
-         mask[found + 8] == '_' || mask[found + 8] == '$')) {
-      pos = found + 8;
-      continue;
-    }
-    // Scan tokens on the masked copy: a comment between DISTINCT and ON (or
-    // ON and '(') is replaced by spaces there, while raw `lower` still has
-    // '/' and '*' and would make the rewrite silently no-op.
-    size_t after_dist = found + 8;
-    while (after_dist < mask.size() &&
-           (std::isspace(static_cast<unsigned char>(mask[after_dist])) != 0)) {
-      ++after_dist;
-    }
-    if (mask.compare(after_dist, 2, "on") == 0) {
-      size_t after_on = after_dist + 2;
-      if (after_on < mask.size() &&
-          ((std::isalnum(static_cast<unsigned char>(mask[after_on])) != 0) ||
-           mask[after_on] == '_' || mask[after_on] == '$')) {
-        pos = after_on;
-        continue;
-      }
-      while (after_on < mask.size() &&
-             (std::isspace(static_cast<unsigned char>(mask[after_on])) != 0)) {
-        ++after_on;
-      }
-      if (after_on < mask.size() && mask[after_on] == '(') {
-        // Depth-count on the literal-masked copy: mask and sql share
-        // positions 1:1, and counting on raw text would let an unbalanced
-        // parenthesis inside a string literal (e.g. ON ('a)')) corrupt the
-        // slice.
-        size_t open_paren = after_on;
-        int depth = 1;
-        size_t close_paren = open_paren + 1;
-        while (close_paren < mask.size() && depth > 0) {
-          if (mask[close_paren] == '(') {
-            ++depth;
-          } else if (mask[close_paren] == ')') {
-            --depth;
-          }
-          ++close_paren;
-        }
-        if (depth == 0) {
-          *out_start = found;
-          *out_end = close_paren;
-          *out_exprs = std::string(
-              sql.substr(open_paren + 1, close_paren - 1 - open_paren - 1));
-          return true;
-        }
+struct SqlMasks {
+  string mask;
+  string comment_mask;
+  string lower_mask;
+  explicit SqlMasks(string_view sql) { Rebuild(sql); }
+  void Rebuild(string_view sql) {
+    mask = MaskLiteralsAndComments(sql, true);
+    comment_mask = MaskLiteralsAndComments(sql, false);
+    lower_mask = AsciiToLower(mask);
+  }
+};
+
+// --- SQL syntax prepasses ---------------------------------------------------
+
+bool ExtractDistinctOn(string_view sql, size_t* out_start, size_t* out_end,
+                       string* out_exprs) {
+  const string mask = AsciiToLower(MaskLiteralsAndComments(sql));
+  for (size_t pos = 0; (pos = mask.find("distinct", pos)) != kNpos; pos += 8) {
+    const size_t after_on = MatchPhrase(mask, mask, pos, {"distinct", "on"});
+    const size_t open = after_on == kNpos ? kNpos : SkipChars(mask, after_on);
+    if (open < mask.size() && mask[open] == '(') {
+      if (const size_t close = ScanBalanced(mask, open, '(', ')');
+          close != kNpos) {
+        *out_start = pos;
+        *out_end = close;
+        *out_exprs = string(sql.substr(open + 1, close - open - 2));
+        return true;
       }
     }
-    pos = found + 8;
   }
   return false;
 }
 
-// Prepasses may only rewrite a whole keyword (or whitespace-separated keyword
-// phrase) at the outer query level. Literal/comment bytes have already been
-// blanked by the caller.
-std::pair<size_t, size_t> FindOuterKeywordSpan(std::string_view mask,
-                                               std::string_view keyword,
-                                               size_t from = 0) {
-  const auto identifier = [](char c) {
-    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' ||
-           c == '$';
-  };
-  const auto is_space = [](char c) {
-    return std::isspace(static_cast<unsigned char>(c)) != 0;
-  };
-  std::vector<std::string_view> words;
-  for (size_t pos = 0; pos < keyword.size();) {
-    while (pos < keyword.size() && is_space(keyword[pos])) {
-      ++pos;
-    }
-    const size_t start = pos;
-    while (pos < keyword.size() && !is_space(keyword[pos])) {
-      ++pos;
-    }
-    if (pos > start) {
-      words.push_back(keyword.substr(start, pos - start));
-    }
-  }
-  if (words.empty()) {
-    return {std::string_view::npos, 0};
-  }
+std::pair<size_t, size_t> FindOuterPhrase(
+    string_view mask, std::initializer_list<string_view> words,
+    size_t from = 0) noexcept {
   size_t depth = 0;
   for (size_t i = 0; i < mask.size(); ++i) {
     if (mask[i] == '(') {
       ++depth;
-      continue;
-    }
-    if (mask[i] == ')') {
-      if (depth > 0) {
-        --depth;
+    } else if (mask[i] == ')') {
+      depth -= depth > 0 ? 1 : 0;
+    } else if (depth == 0 && i >= from) {
+      if (const size_t end = MatchPhrase(mask, mask, i, words); end != kNpos) {
+        return {i, end - i};
       }
-      continue;
-    }
-    if (depth != 0 || i < from || (i != 0 && identifier(mask[i - 1]))) {
-      continue;
-    }
-    if (!mask.substr(i).starts_with(words[0])) {
-      continue;
-    }
-    size_t cur = i + words[0].size();
-    if (cur < mask.size() && identifier(mask[cur])) {
-      continue;
-    }
-    bool matched = true;
-    for (size_t w = 1; w < words.size(); ++w) {
-      const size_t ws_start = cur;
-      while (cur < mask.size() && is_space(mask[cur])) {
-        ++cur;
-      }
-      if (cur == ws_start || !mask.substr(cur).starts_with(words[w])) {
-        matched = false;
-        break;
-      }
-      cur += words[w].size();
-      if (cur < mask.size() && identifier(mask[cur])) {
-        matched = false;
-        break;
-      }
-    }
-    if (matched) {
-      return {i, cur - i};
     }
   }
-  return {std::string_view::npos, 0};
+  return {kNpos, 0};
 }
 
-size_t FindOuterKeyword(std::string_view mask, std::string_view keyword,
-                        size_t from = 0) {
-  return FindOuterKeywordSpan(mask, keyword, from).first;
+size_t MatchRowOrRows(string_view mask, size_t pos) noexcept {
+  return MatchWordAt(mask, pos, "rows")
+             ? pos + 4
+             : (MatchWordAt(mask, pos, "row") ? pos + 3 : kNpos);
 }
 
-bool ExtractFetchWithTies(std::string_view sql, std::string* out_rewritten,
+bool ExtractFetchWithTies(string_view sql, string* out_rewritten,
                           bool* out_with_ties) {
-  // Keyword positions come from the literal/comment mask so that a "with
-  // ties" / "fetch first" inside a string literal or comment is ignored.
-  const std::string mask = ToLowerCopy(MaskLiteralsAndComments(sql));
-  std::string lower = ToLowerCopy(sql);
-  // The numeric argument scan below runs over the original text; skip block
-  // and line comments together with whitespace so a comment between the
-  // keyword and the number does not collapse LIMIT to its "1" fallback.
-  const auto skip_space_and_comments = [&](size_t cur, size_t end) {
-    while (cur < end) {
-      if (std::isspace(static_cast<unsigned char>(lower[cur])) != 0) {
-        ++cur;
-      } else if (lower.compare(cur, 2, "/*") == 0) {
-        const size_t close = lower.find("*/", cur + 2);
-        cur = close == std::string::npos ? end : close + 2;
-      } else if (lower.compare(cur, 2, "--") == 0) {
-        const size_t eol = lower.find('\n', cur + 2);
-        cur = eol == std::string::npos ? end : eol + 1;
-      } else {
-        break;
-      }
+  const string mask = AsciiToLower(MaskLiteralsAndComments(sql));
+  const string cmask = MaskLiteralsAndComments(sql, false);
+  const size_t limit_pos = FindOuterPhrase(mask, {"limit"}).first;
+  auto [fetch_pos, fetch_len] = FindOuterPhrase(mask, {"fetch", "first"});
+  if (fetch_pos == kNpos) {
+    std::tie(fetch_pos, fetch_len) = FindOuterPhrase(mask, {"fetch", "next"});
+  }
+  // `WITH ties AS (...)` is a CTE; require WITH TIES after FETCH or LIMIT.
+  const size_t bound = fetch_pos != kNpos ? fetch_pos : limit_pos;
+  const auto [ties_pos, ties_len] =
+      bound == kNpos ? std::pair<size_t, size_t>{kNpos, 0}
+                     : FindOuterPhrase(mask, {"with", "ties"}, bound);
+  *out_with_ties = ties_pos != kNpos;
+
+  if (fetch_pos == kNpos) {
+    if (*out_with_ties) {
+      out_rewritten->assign(sql).erase(ties_pos, ties_len);
+    }
+    return *out_with_ties;
+  }
+
+  auto arg_end = [&](size_t cur, size_t end) {
+    while (cur < end && sql[cur] != ';' && MatchRowOrRows(mask, cur) == kNpos) {
+      ++cur;
     }
     return cur;
   };
-  *out_with_ties = false;
-  const size_t limit_pos = FindOuterKeyword(mask, "limit");
-  auto [fetch_pos, fetch_kw_len] = FindOuterKeywordSpan(mask, "fetch first");
-  if (fetch_pos == std::string::npos) {
-    std::tie(fetch_pos, fetch_kw_len) =
-        FindOuterKeywordSpan(mask, "fetch next");
+  auto trim_arg = [&](size_t from, size_t end) {
+    from = SkipChars(sql, from, kAsciiWs, end);
+    const size_t back = SkipCharsBack(sql.substr(0, end), end);
+    return back > from ? string(sql.substr(from, back - from)) : string{};
+  };
+  auto parse_offset = [&](size_t pos) -> std::optional<string> {
+    if (const size_t prev = SkipCharsBack(mask, pos); prev > 0) {
+      static constexpr std::array<string_view, 14> kBadPrev = {
+          "select", "distinct", "all", "as",     "from",    "join", "on",
+          "using",  "where",    "by",  "having", "qualify", "and",  "or"};
+      const char ch = mask[prev - 1];
+      if (string_view(".,(=<>+-*/").find(ch) != kNpos ||
+          (IsIdent(ch) && InWordList(ReadWordBack(mask, prev), kBadPrev))) {
+        return std::nullopt;
+      }
+    }
+    const size_t cur = SkipChars(cmask, pos + 6, kAsciiWs, fetch_pos);
+    const size_t end = arg_end(cur, fetch_pos);
+    string cand = trim_arg(cur, end);
+    if (cand.empty()) {
+      return std::nullopt;
+    }
+    if (end < fetch_pos) {
+      const size_t after = MatchRowOrRows(mask, end);
+      return (after != kNpos &&
+              SkipChars(cmask, after, kAsciiWs, fetch_pos) == fetch_pos)
+                 ? std::optional(std::move(cand))
+                 : std::nullopt;
+    }
+    static constexpr std::array<string_view, 15> kClauses = {
+        "from",    "where",     "group",  "having", "order",
+        "qualify", "window",    "asc",    "desc",   "nulls",
+        "union",   "intersect", "except", "as",     "join"};
+    const string_view span = string_view(mask).substr(cur, fetch_pos - cur);
+    if ((cur < mask.size() && string_view("=!<>,").find(mask[cur]) != kNpos) ||
+        std::any_of(kClauses.begin(), kClauses.end(), [span](string_view kw) {
+          return FindOuterPhrase(span, {kw}).first != kNpos;
+        })) {
+      return std::nullopt;
+    }
+    return cand;
+  };
+
+  size_t offset_pos = kNpos;
+  string offset_val;
+  for (size_t from = 0; from < fetch_pos;) {
+    const size_t cand = FindOuterPhrase(mask, {"offset"}, from).first;
+    if (cand >= fetch_pos) {
+      break;
+    }
+    if (auto val = parse_offset(cand)) {
+      offset_pos = cand;
+      offset_val = std::move(*val);
+    }
+    from = cand + 6;
   }
 
-  // WITH ties AS (...) names a CTE, not a row-limit modifier. A ties
-  // marker must follow the clause whose behavior it changes.
-  const size_t bound_pos =
-      fetch_pos != std::string::npos ? fetch_pos : limit_pos;
-  const auto [ties_pos, ties_len] =
-      bound_pos == std::string::npos
-          ? std::pair<size_t, size_t>{std::string::npos, 0}
-          : FindOuterKeywordSpan(mask, "with ties", bound_pos);
-  const bool with_ties = ties_pos != std::string::npos;
-  *out_with_ties = with_ties;
-
-  if (fetch_pos != std::string::npos) {
-    // LIMIT/OFFSET operands are constant expressions and the engine folds
-    // them (OFFSET 5-1 == 4, FETCH FIRST 2+1 == 3). Keeping only leading
-    // digits silently dropped the tail and returned the wrong rows.
-    const auto is_ident = [](char c) {
-      return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' ||
-             c == '$';
-    };
-    // ROW/ROWS terminates the argument. Search the masked text so a keyword
-    // inside a literal or comment cannot end the expression early.
-    const auto argument_end = [&](size_t from, size_t end) {
-      size_t cur = from;
-      while (cur < end && lower[cur] != ';') {
-        const bool word_start = cur == 0 || !is_ident(mask[cur - 1]);
-        if (word_start &&
-            ((mask.compare(cur, 4, "rows") == 0 &&
-              (cur + 4 >= mask.size() || !is_ident(mask[cur + 4]))) ||
-             (mask.compare(cur, 3, "row") == 0 &&
-              (cur + 3 >= mask.size() || !is_ident(mask[cur + 3]))))) {
-          break;
-        }
-        ++cur;
-      }
-      return cur;
-    };
-    const auto argument = [&](size_t from, size_t end) {
-      while (from < end &&
-             std::isspace(static_cast<unsigned char>(lower[from])) != 0) {
-        ++from;
-      }
-      while (end > from &&
-             std::isspace(static_cast<unsigned char>(lower[end - 1])) != 0) {
-        --end;
-      }
-      return std::string(sql.substr(from, end - from));
-    };
-
-    // An OFFSET clause preceding FETCH must be the clause immediately before
-    // FETCH (not an identifier like `SELECT offset FROM t` or `t.offset`).
-    // Scan all outer `offset` tokens before `fetch_pos` and keep the last one
-    // that parses as a valid `OFFSET <expr> [ROW|ROWS]` directly before FETCH.
-    auto is_offset_clause = [&](size_t pos, std::string* out_val) {
-      // Reject member access (`t.offset`) and clause-introducer predecessors
-      // (`SELECT offset`, `WHERE offset = 1`, `ORDER BY offset DESC`, etc.).
-      size_t prev = pos;
-      while (prev > 0 &&
-             std::isspace(static_cast<unsigned char>(mask[prev - 1])) != 0) {
-        --prev;
-      }
-      if (prev > 0) {
-        const char prev_ch = mask[prev - 1];
-        if (prev_ch == '.' || prev_ch == ',' || prev_ch == '(' ||
-            prev_ch == '=' || prev_ch == '<' || prev_ch == '>' ||
-            prev_ch == '+' || prev_ch == '-' || prev_ch == '*' ||
-            prev_ch == '/') {
-          return false;
-        }
-        if (is_ident(prev_ch)) {
-          size_t word_start = prev;
-          while (word_start > 0 && is_ident(mask[word_start - 1])) {
-            --word_start;
-          }
-          const std::string_view prev_word =
-              std::string_view(mask).substr(word_start, prev - word_start);
-          static constexpr std::array<std::string_view, 14> kBadPrev = {
-              "select", "distinct", "all", "as",     "from",    "join", "on",
-              "using",  "where",    "by",  "having", "qualify", "and",  "or"};
-          if (std::ranges::find(kBadPrev, prev_word) != kBadPrev.end()) {
-            return false;
-          }
-        }
-      }
-
-      const size_t cur = skip_space_and_comments(pos + 6, fetch_pos);
-      const size_t arg_end = argument_end(cur, fetch_pos);
-      std::string candidate = argument(cur, arg_end);
-      if (candidate.empty()) {
-        return false;
-      }
-      if (arg_end < fetch_pos) {
-        // Must be followed by ROW or ROWS and then only whitespace/comments
-        // until fetch_pos.
-        size_t after_row = arg_end;
-        if (mask.compare(after_row, 4, "rows") == 0 &&
-            (after_row + 4 >= mask.size() || !is_ident(mask[after_row + 4]))) {
-          after_row += 4;
-        } else if (mask.compare(after_row, 3, "row") == 0 &&
-                   (after_row + 3 >= mask.size() ||
-                    !is_ident(mask[after_row + 3]))) {
-          after_row += 3;
-        } else {
-          return false;
-        }
-        if (skip_space_and_comments(after_row, fetch_pos) != fetch_pos) {
-          return false;
-        }
-      } else {
-        // Bare `OFFSET <expr> FETCH ...` (no ROW/ROWS): reject if the span
-        // starts with an operator or contains a depth-0 SQL clause keyword
-        // (such as `FROM`, `DESC`, `WHERE`).
-        if (cur < mask.size()) {
-          const char first = mask[cur];
-          if (first == '=' || first == '!' || first == '<' || first == '>' ||
-              first == ',') {
-            return false;
-          }
-        }
-        const std::string_view span =
-            std::string_view(mask).substr(cur, fetch_pos - cur);
-        static constexpr std::array<std::string_view, 15> kClauseWords = {
-            "from",    "where",     "group",  "having", "order",
-            "qualify", "window",    "asc",    "desc",   "nulls",
-            "union",   "intersect", "except", "as",     "join"};
-        for (std::string_view kw : kClauseWords) {
-          if (FindOuterKeyword(span, kw) != std::string::npos) {
-            return false;
-          }
-        }
-      }
-      *out_val = std::move(candidate);
-      return true;
-    };
-
-    size_t offset_pos = std::string::npos;
-    std::string offset_val;
-    for (size_t search_from = 0; search_from < fetch_pos;) {
-      const size_t cand = FindOuterKeyword(mask, "offset", search_from);
-      if (cand == std::string::npos || cand >= fetch_pos) {
-        break;
-      }
-      std::string cand_val;
-      if (is_offset_clause(cand, &cand_val)) {
-        offset_pos = cand;
-        offset_val = std::move(cand_val);
-      }
-      search_from = cand + 6;
+  const size_t cnt_start = SkipChars(cmask, fetch_pos + fetch_len);
+  const size_t cnt_end = arg_end(cnt_start, sql.size());
+  string cnt_val = trim_arg(cnt_start, cnt_end);
+  size_t tail = cnt_end;
+  if (tail < mask.size()) {
+    if (const size_t r = MatchRowOrRows(mask, tail); r != kNpos) {
+      tail = r;
     }
-
-    const size_t count_start =
-        skip_space_and_comments(fetch_pos + fetch_kw_len, lower.size());
-    const size_t count_end = argument_end(count_start, lower.size());
-    std::string count_val = argument(count_start, count_end);
-    if (count_val.empty()) {
-      count_val = "1";
-    }
-
-    // Advance past ROW/ROWS and trailing ONLY / WITH TIES so any subsequent
-    // clauses (e.g. FOR UPDATE or trailing comments/semicolon) are preserved.
-    size_t tail_pos = count_end;
-    if (tail_pos < mask.size()) {
-      if (mask.compare(tail_pos, 4, "rows") == 0 &&
-          (tail_pos + 4 >= mask.size() || !is_ident(mask[tail_pos + 4]))) {
-        tail_pos += 4;
-      } else if (mask.compare(tail_pos, 3, "row") == 0 &&
-                 (tail_pos + 3 >= mask.size() ||
-                  !is_ident(mask[tail_pos + 3]))) {
-        tail_pos += 3;
-      }
-      const size_t after_row = skip_space_and_comments(tail_pos, lower.size());
-      if (after_row < mask.size() && mask.compare(after_row, 4, "only") == 0 &&
-          (after_row + 4 >= mask.size() || !is_ident(mask[after_row + 4]))) {
-        tail_pos = after_row + 4;
-      } else if (with_ties && ties_pos >= tail_pos) {
-        tail_pos = ties_pos + ties_len;
-      }
-    }
-
-    size_t cut_pos = (offset_pos != std::string::npos && offset_pos < fetch_pos)
-                         ? offset_pos
-                         : fetch_pos;
-    std::string base = std::string(sql.substr(0, cut_pos));
-    base += "LIMIT " + count_val;
-    if (!offset_val.empty()) {
-      base += " OFFSET " + offset_val;
-    }
-    if (tail_pos < sql.size()) {
-      base += sql.substr(tail_pos);
-    }
-    *out_rewritten = base;
-    return true;
-  }
-
-  if (with_ties) {
-    std::string modified = std::string(sql);
-    if (ties_pos != std::string::npos) {
-      modified.erase(ties_pos, ties_len);
-      *out_rewritten = modified;
-      return true;
+    const size_t after = SkipChars(cmask, tail);
+    if (MatchWordAt(mask, after, "only")) {
+      tail = after + 4;
+    } else if (*out_with_ties && ties_pos >= tail) {
+      tail = ties_pos + ties_len;
     }
   }
-
-  return false;
+  string base(sql.substr(0, offset_pos != kNpos ? offset_pos : fetch_pos));
+  base += "LIMIT " + (cnt_val.empty() ? string("1") : cnt_val);
+  if (!offset_val.empty()) {
+    base += " OFFSET " + offset_val;
+  }
+  base += sql.substr(std::min(tail, sql.size()));
+  *out_rewritten = std::move(base);
+  return true;
 }
 
-std::string NormalizeGroupByDistinct(std::string_view sql) {
-  std::string lower = ToLowerCopy(sql);
-  // The mask keeps a "group by distinct" inside a literal/comment from
-  // being rewritten into invalid SQL.  Comments are blanked to spaces, so
-  // the keyword sequence is matched with arbitrary whitespace between the
-  // words — a literal find() misses `GROUP /*c*/ BY DISTINCT`.
-  const std::string mask = ToLowerCopy(MaskLiteralsAndComments(sql));
-  auto skip_ws = [&](size_t i) {
-    while (i < mask.size() &&
-           std::isspace(static_cast<unsigned char>(mask[i])) != 0) {
-      ++i;
-    }
-    return i;
-  };
-  auto ident_char = [](char c) {
-    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' ||
-           c == '$';
-  };
-  std::string result;
+string NormalizeGroupByDistinct(string_view sql) {
+  const string lower = AsciiToLower(sql);
+  const string mask = AsciiToLower(MaskLiteralsAndComments(sql));
+  string out;
   size_t copied = 0;
-  for (size_t pos = mask.find("group"); pos != std::string::npos;) {
-    if (pos > 0 && ident_char(mask[pos - 1])) {
-      pos = mask.find("group", pos + 1);
-      continue;  // "mygroup": not the GROUP keyword.
-    }
-    size_t p = skip_ws(pos + 5);
-    if (p + 2 > mask.size() || mask.compare(p, 2, "by") != 0 ||
-        (p + 2 < mask.size() && ident_char(mask[p + 2]))) {
+  for (size_t pos = mask.find("group"); pos != kNpos;) {
+    const size_t dist_end =
+        MatchPhrase(mask, mask, pos, {"group", "by", "distinct"});
+    if (dist_end == kNpos ||
+        (dist_end < lower.size() && IsIdent(lower[dist_end]))) {
       pos = mask.find("group", pos + 1);
       continue;
-    }
-    p = skip_ws(p + 2);
-    if (p + 8 > mask.size() || mask.compare(p, 8, "distinct") != 0) {
-      pos = mask.find("group", pos + 1);
-      continue;
-    }
-    const size_t distinct_end = p + 8;
-    // `distinct_1` is an ordinary identifier, not the GROUP BY DISTINCT
-    // modifier.  Rewriting it would remove the identifier prefix and turn
-    // the query into the invalid token `GROUP BY_1`.
-    if (distinct_end < lower.size() && ident_char(lower[distinct_end])) {
-      pos = mask.find("group", pos + 1);
-      continue;
-    }
-    size_t after = distinct_end;
-    while (after < lower.size() &&
-           (std::isspace(static_cast<unsigned char>(lower[after])) != 0)) {
-      ++after;
     }
     if (copied == 0) {
-      result.reserve(sql.size());
+      out.reserve(sql.size());
     }
-    result.append(sql.substr(copied, pos - copied));
-    // `all` must be a whole word: `GROUP BY DISTINCT allocate` names a column,
-    // and matching its "all" prefix would rewrite it into `GROUP BY ALLOCATE`.
-    if (lower.compare(after, 3, "all") == 0 &&
-        (after + 3 >= lower.size() || !ident_char(lower[after + 3]))) {
-      result += "GROUP BY ALL";
-      copied = after + 3;
-    } else {
-      result += "GROUP BY";
-      copied = distinct_end;
-    }
+    out.append(sql.substr(copied, pos - copied));
+    const size_t after = SkipChars(lower, dist_end);
+    const bool has_all = MatchWordAt(lower, after, "all");
+    out += has_all ? "GROUP BY ALL" : "GROUP BY";
+    copied = has_all ? after + 3 : dist_end;
     pos = mask.find("group", copied);
   }
-  if (copied == 0) {
-    return std::string(sql);
-  }
-  result.append(sql.substr(copied));
-  return result;
+  return copied == 0 ? string(sql) : out.append(sql.substr(copied));
 }
 
-namespace {
-
-// The pinned parser has no ILIKE token, so `x [NOT] ILIKE y` is rewritten to
-// the equivalent `LOWER(x) [NOT] LIKE LOWER(y)` before parsing. Every extent
-// check is conservative: when an operand boundary cannot be proven the
-// rewrite bails and the statement fails to parse loudly — never rewritten
-// into different semantics.
-bool IsIdentChar(char c) {
-  return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' ||
-         c == '$';
-}
-
-bool IsSqlSpace(char c) {
-  return c == ' ' || c == '\t' || c == '\n' || c == '\r';
-}
-
-// Keywords that may legally sit immediately before a comparison operand.
-// An identifier-shaped atom whose predecessor is a different identifier (or
-// nothing on this list) means the "atom" is actually part of a larger
-// construction the rewrite does not understand.
-bool BoundaryKeywordBeforeOperand(std::string_view word) {
-  static constexpr std::array<std::string_view, 16> kKeywords = {
+bool BoundaryKeywordBeforeOperand(string_view word) noexcept {
+  static constexpr std::array<string_view, 16> kKeywords = {
       "SELECT", "WHERE", "AND",     "OR",   "NOT",  "HAVING",   "BY",  "WHEN",
       "THEN",   "ON",    "QUALIFY", "CASE", "ELSE", "DISTINCT", "ALL", "ANY"};
-  return std::ranges::any_of(
-      kKeywords, [word](std::string_view keyword) { return word == keyword; });
+  return InWordList(word, kKeywords);
 }
 
-// Scans backward from `pos` (exclusive) over the atom ending there and
-// returns the atom start, or std::string::npos when the text before `pos`
-// is not an operand this rewrite understands. Literal interiors are
-// detected through the position-preserving mask (blanked).
-size_t LikeOperandBegin(std::string_view sql, std::string_view mask,
-                        std::string_view comment_mask, size_t pos) {
-  auto scan_backward_balanced = [&](size_t close_pos, char open,
-                                    char close) -> size_t {
-    size_t depth = 0;
-    size_t k = close_pos;
-    while (true) {
-      if (mask[k] == sql[k]) {
-        if (sql[k] == close) {
-          ++depth;
-        } else if (sql[k] == open) {
-          --depth;
-          if (depth == 0) {
-            return k;
-          }
-        }
-      }
-      if (k == 0) {
-        return std::string::npos;
-      }
-      --k;
+bool HasValidLeftBoundary(string_view sql, string_view cmask, size_t pos,
+                          string_view ops,
+                          std::span<const string_view> extra = {}) noexcept {
+  const size_t before = SkipCharsBack(cmask, pos, kSqlWs);
+  if (before == 0 || ops.find(sql[before - 1]) != kNpos) {
+    return true;
+  }
+  const string_view word = ReadWordBack(sql, before);
+  return !word.empty() &&
+         (BoundaryKeywordBeforeOperand(word) || InWordList(word, extra));
+}
+
+// Scans backward from `pos` (exclusive) over a comparison operand atom.
+size_t LikeOperandBegin(string_view sql, const SqlMasks& m, size_t pos) {
+  size_t j = SkipCharsBack(m.comment_mask, pos, kSqlWs);
+  bool compound = false;
+  auto consume_dot = [&](size_t start) {
+    const size_t dot = SkipCharsBack(m.comment_mask, start, kSqlWs);
+    if (dot > 0 && m.mask[dot - 1] == '.') {
+      compound = true;
+      j = SkipCharsBack(m.comment_mask, dot - 1, kSqlWs);
+      return true;
     }
+    return false;
   };
-  size_t j = pos;
-  while (j > 0 && IsSqlSpace(comment_mask[j - 1])) {
-    --j;
-  }
-  if (j == 0) {
-    return std::string::npos;
-  }
-  size_t atom_begin = 0;
-  bool literal_atom = false;
-  bool compound_atom = false;
-  while (true) {
-    if (j == 0) {
-      return std::string::npos;
-    }
-    if (sql[j - 1] == ']' && mask[j - 1] == ']') {
-      const size_t open = scan_backward_balanced(j - 1, '[', ']');
-      if (open == std::string::npos) {
-        return std::string::npos;
+  while (j > 0) {
+    const char ch = sql[j - 1];
+    if (m.mask[j - 1] == ']') {
+      const size_t open = ScanBalanced(m.mask, j - 1, '[', ']', false);
+      if (open == kNpos) {
+        return kNpos;
       }
-      compound_atom = true;
-      j = open;
-      while (j > 0 && IsSqlSpace(comment_mask[j - 1])) {
-        --j;
-      }
+      compound = true;
+      j = SkipCharsBack(m.comment_mask, open, kSqlWs);
       continue;
     }
-    if (sql[j - 1] == '\'' || sql[j - 1] == '"' || sql[j - 1] == '`') {
-      // Scan backward over the quoted literal itself rather than comparing
-      // against `mask`: MaskLiteralsAndComments blanks interior spaces too, so
-      // `mask[k] != sql[k]` would stop at the first space inside `'a b'`.
-      const char quote = sql[j - 1];
-      const bool triple =
-          quote != '`' && j >= 3 && sql[j - 2] == quote && sql[j - 3] == quote;
-      size_t k = triple ? j - 3 : j - 1;
-      bool found_open = false;
-      while (k > 0) {
-        --k;
-        if (triple) {
-          if (k >= 2 && sql[k] == quote && sql[k - 1] == quote &&
-              sql[k - 2] == quote) {
-            atom_begin = k - 2;
-            found_open = true;
-            break;
-          }
-        } else if (sql[k] == quote) {
-          size_t backslashes = 0;
-          size_t b = k;
-          while (b > 0 && sql[b - 1] == '\\') {
-            ++backslashes;
-            --b;
-          }
-          if (quote == '`' || (backslashes % 2) == 0) {
-            atom_begin = k;
-            found_open = true;
-            break;
-          }
+    if (IsQuote(ch) || ch == '`') {
+      // Scan raw text directly: `mask` also blanks spaces inside literals.
+      const bool triple = ch != '`' && j >= 3 && IsTriple(sql, j - 3, ch);
+      size_t found = kNpos;
+      for (size_t k = triple ? j - 3 : j - 1; k-- > 0;) {
+        const bool hit =
+            triple
+                ? (k >= 2 && IsTriple(sql, k - 2, ch))
+                : (sql[k] == ch &&
+                   (ch == '`' || (k - SkipCharsBack(sql, k, "\\")) % 2 == 0));
+        if (hit) {
+          found = triple ? k - 2 : k;
+          break;
         }
       }
-      if (!found_open) {
-        return std::string::npos;
+      if (found == kNpos) {
+        return kNpos;
       }
-      if (quote != '`') {
-        auto is_r = [](char ch) { return ch == 'r' || ch == 'R'; };
-        auto is_b = [](char ch) { return ch == 'b' || ch == 'B'; };
-        if (atom_begin >= 2 &&
-            ((is_r(sql[atom_begin - 2]) && is_b(sql[atom_begin - 1])) ||
-             (is_b(sql[atom_begin - 2]) && is_r(sql[atom_begin - 1]))) &&
-            (atom_begin == 2 || !IsIdentChar(sql[atom_begin - 3]))) {
-          atom_begin -= 2;
-        } else if (atom_begin >= 1 &&
-                   (is_r(sql[atom_begin - 1]) || is_b(sql[atom_begin - 1])) &&
-                   (atom_begin == 1 || !IsIdentChar(sql[atom_begin - 2]))) {
-          atom_begin -= 1;
-        }
-        literal_atom = true;
-        break;
+      if (ch != '`') {
+        return found - LiteralPrefixLenBefore(sql, found, false, true);
       }
-      size_t dot_probe = atom_begin;
-      while (dot_probe > 0 && IsSqlSpace(comment_mask[dot_probe - 1])) {
-        --dot_probe;
-      }
-      if (dot_probe > 0 && sql[dot_probe - 1] == '.' &&
-          mask[dot_probe - 1] == '.') {
-        compound_atom = true;
-        j = dot_probe - 1;
-        while (j > 0 && IsSqlSpace(comment_mask[j - 1])) {
-          --j;
-        }
+      if (consume_dot(found)) {
         continue;
       }
-      literal_atom = true;
-      break;
+      return found;
     }
-    if (sql[j - 1] == ')' && mask[j - 1] == ')') {
-      // Parenthesized expression (or call tail): match backward.
-      const size_t open = scan_backward_balanced(j - 1, '(', ')');
-      if (open == std::string::npos) {
-        return std::string::npos;
+    if (m.mask[j - 1] == ')') {
+      size_t ab = ScanBalanced(m.mask, j - 1, '(', ')', false);
+      if (ab == kNpos) {
+        return kNpos;
       }
-      compound_atom = true;
-      atom_begin = open;
-      // Function-call tail: absorb the callee name and its dotted path.
-      while (atom_begin > 0 &&
-             (IsIdentChar(sql[atom_begin - 1]) || sql[atom_begin - 1] == '.')) {
-        --atom_begin;
+      compound = true;
+      while (ab > 0 && (IsIdent(sql[ab - 1]) || sql[ab - 1] == '.')) {
+        --ab;
       }
-      size_t dot_probe = atom_begin;
-      while (dot_probe > 0 && IsSqlSpace(comment_mask[dot_probe - 1])) {
-        --dot_probe;
-      }
-      if (dot_probe > 0 && sql[dot_probe - 1] == '.' &&
-          mask[dot_probe - 1] == '.') {
-        j = dot_probe - 1;
-        while (j > 0 && IsSqlSpace(comment_mask[j - 1])) {
-          --j;
-        }
+      if (consume_dot(ab)) {
         continue;
       }
-      break;
+      return ab;
     }
-    if (IsIdentChar(sql[j - 1])) {
-      atom_begin = j - 1;
-      while (atom_begin > 0 && IsIdentChar(sql[atom_begin - 1])) {
-        --atom_begin;
-      }
-      size_t dot_probe = atom_begin;
-      while (dot_probe > 0 && IsSqlSpace(comment_mask[dot_probe - 1])) {
-        --dot_probe;
-      }
-      if (dot_probe > 0 && sql[dot_probe - 1] == '.' &&
-          mask[dot_probe - 1] == '.') {
-        compound_atom = true;
-        j = dot_probe - 1;
-        while (j > 0 && IsSqlSpace(comment_mask[j - 1])) {
-          --j;
-        }
-        continue;
-      }
-      std::string_view word(sql.data() + atom_begin, j - atom_begin);
-      std::string upper;
-      upper.reserve(word.size());
-      for (const char c : word) {
-        upper.push_back(
-            static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
-      }
-      if (upper == "END") {
-        // CASE ... END expression ending at `END`: scan backward for the
-        // matching CASE keyword outside literals and comments.
-        size_t depth = 1;
-        size_t k = atom_begin;
-        size_t found_case = std::string::npos;
-        while (k > 0) {
-          --k;
-          if (!IsIdentChar(mask[k])) {
-            continue;
-          }
-          const size_t w_end = k + 1;
-          while (k > 0 && IsIdentChar(mask[k - 1])) {
-            --k;
-          }
-          std::string kw(sql.substr(k, w_end - k));
-          for (char& ch : kw) {
-            ch =
-                static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-          }
-          if (kw == "END") {
-            ++depth;
-          } else if (kw == "CASE") {
-            --depth;
-            if (depth == 0) {
-              found_case = k;
-              break;
-            }
-          }
-        }
-        if (found_case == std::string::npos) {
-          return std::string::npos;
-        }
-        atom_begin = found_case;
-        compound_atom = true;
-        break;
-      }
-      // The atom must not be a bare keyword (SELECT ilike ... would otherwise
-      // rewrite "SELECT"); literal and compound atoms are exempt.
-      if (!compound_atom && BoundaryKeywordBeforeOperand(upper)) {
-        return std::string::npos;
-      }
-      break;
+    size_t ab = 0;
+    const string_view word = ReadWordBack(sql, j, &ab);
+    if (word.empty()) {
+      return kNpos;
     }
-    return std::string::npos;
+    if (consume_dot(ab)) {
+      continue;
+    }
+    if (IdentifierEquals(word, "END")) {
+      return ScanMatchingCaseEnd(sql, m.mask, ab, false);
+    }
+    return (!compound && BoundaryKeywordBeforeOperand(word)) ? kNpos : ab;
   }
-  if (!literal_atom && !compound_atom && !IsIdentChar(sql[atom_begin])) {
-    return std::string::npos;
-  }
-  return atom_begin;
+  return kNpos;
 }
 
-// Scans forward from `pos` (inclusive) over the atom starting there and
-// returns one-past-the-end, or npos when the shape is not understood.
-size_t LikeOperandEnd(std::string_view sql, std::string_view mask,
-                      std::string_view comment_mask, size_t pos) {
-  const size_t size = sql.size();
-  size_t j = pos;
-  while (j < size && IsSqlSpace(comment_mask[j])) {
-    ++j;
+// Scans forward from `pos` (inclusive) over a comparison operand atom.
+size_t LikeOperandEnd(string_view sql, const SqlMasks& m, size_t pos) {
+  const size_t n = sql.size();
+  const size_t j = SkipChars(m.comment_mask, pos, kSqlWs);
+  if (j >= n) {
+    return kNpos;
   }
-  if (j >= size) {
-    return std::string::npos;
-  }
-  auto is_r = [](char ch) { return ch == 'r' || ch == 'R'; };
-  auto is_b = [](char ch) { return ch == 'b' || ch == 'B'; };
-  size_t lit_pos = j;
+  size_t lit = j;
   bool raw = false;
-  if (j + 2 < size &&
-      ((is_r(sql[j]) && is_b(sql[j + 1])) ||
-       (is_b(sql[j]) && is_r(sql[j + 1]))) &&
-      (sql[j + 2] == '\'' || sql[j + 2] == '"')) {
-    lit_pos = j + 2;
+  if (j + 2 < n && IsRbPair(sql[j], sql[j + 1]) && IsQuote(sql[j + 2])) {
+    lit = j + 2;
     raw = true;
-  } else if (j + 1 < size && (is_r(sql[j]) || is_b(sql[j])) &&
-             (sql[j + 1] == '\'' || sql[j + 1] == '"')) {
-    lit_pos = j + 1;
-    raw = is_r(sql[j]);
+  } else if (j + 1 < n && (IsR(sql[j]) || IsB(sql[j])) && IsQuote(sql[j + 1])) {
+    lit = j + 1;
+    raw = IsR(sql[j]);
   }
-  const char c = sql[lit_pos];
-  auto scan_balanced = [&](size_t start, char open, char close) -> size_t {
-    size_t depth = 0;
-    size_t k = start;
-    while (k < size) {
-      if (mask[k] == sql[k]) {  // outside literals and comments
-        if (sql[k] == open) {
-          ++depth;
-        } else if (sql[k] == close) {
-          --depth;
-          if (depth == 0) {
-            return k + 1;
-          }
-        }
-      }
-      ++k;
-    }
-    return std::string::npos;
-  };
-  auto consume_postfix = [&](size_t end) -> size_t {
-    // Postfix chain: array/JSON subscript (`[...]`), dotted field access
-    // (`.field`), and function-call argument list (`(...)`). Whitespace and
-    // comments are allowed before `[` and around `.` (as the pinned parser
-    // allows `t . col` and `arr [1]`).
-    while (end < size) {
-      size_t next = end;
-      while (next < size && IsSqlSpace(comment_mask[next])) {
-        ++next;
-      }
-      if (next < size && sql[next] == '[' && mask[next] == '[') {
-        end = scan_balanced(next, '[', ']');
-        if (end == std::string::npos) {
-          return std::string::npos;
-        }
-      } else if (next < size && sql[next] == '.' && mask[next] == '.') {
-        size_t field = next + 1;
-        while (field < size && IsSqlSpace(comment_mask[field])) {
-          ++field;
-        }
-        if (field < size && IsIdentChar(sql[field])) {
-          end = field + 1;
-          while (end < size && IsIdentChar(sql[end])) {
-            ++end;
-          }
-        } else if (field < size && sql[field] == '`') {
-          end = field + 1;
-          while (end < size && sql[end] != '`') {
-            ++end;
-          }
-          if (end >= size) {
-            return std::string::npos;
-          }
-          ++end;
+  auto postfix = [&](size_t end) -> size_t {
+    while (end < n) {
+      const size_t next = SkipChars(m.comment_mask, end, kSqlWs);
+      if (next < n && m.mask[next] == '[') {
+        end = ScanBalanced(m.mask, next, '[', ']');
+      } else if (next < n && m.mask[next] == '.') {
+        const size_t f = SkipChars(m.comment_mask, next + 1, kSqlWs);
+        if (f < n && IsIdent(sql[f])) {
+          end = ScanIdentEnd(sql, f + 1);
+        } else if (f < n && sql[f] == '`') {
+          const size_t close = sql.find('`', f + 1);
+          end = close == kNpos ? kNpos : close + 1;
         } else {
           break;
         }
-      } else if (sql[end] == '(' && mask[end] == '(') {
-        end = scan_balanced(end, '(', ')');
-        if (end == std::string::npos) {
-          return std::string::npos;
-        }
+      } else if (m.mask[end] == '(') {
+        end = ScanBalanced(m.mask, end, '(', ')');
       } else {
         break;
       }
     }
     return end;
   };
-  if (c == '\'' || c == '"' || (lit_pos == j && c == '`')) {
-    // Scan the literal itself with its quoting rules. Comparing against the
-    // mask (mask[j] != sql[j]) stopped at the first space *inside* a literal
-    // such as 'a b%': MaskLiteralsAndComments blanks those bytes too, so the
-    // right operand was truncated and LOWER(...) was left unbalanced. Match
-    // the quote handling used by MaskLiteralsAndComments instead.
-    j = lit_pos;
-    const char quote = c;
-    const bool triple = quote != '`' && j + 2 < size && sql[j + 1] == quote &&
-                        sql[j + 2] == quote;
-    j += triple ? 3 : 1;
-    while (j < size) {
-      if (triple && sql[j] == quote && j + 2 < size && sql[j + 1] == quote &&
-          sql[j + 2] == quote) {
-        return j + 3;
-      }
-      if (!triple && sql[j] == quote) {
-        return quote == '`' ? consume_postfix(j + 1) : j + 1;
-      }
-      if (!raw && sql[j] == '\\' && j + 1 < size) {
-        ++j;
-      }
-      ++j;
-    }
-    return std::string::npos;
+  const char c = sql[lit];
+  if (IsQuote(c) || (lit == j && c == '`')) {
+    const size_t end = ScanQuotedEnd(sql, lit, raw, c != '`');
+    return c == '`' ? postfix(end) : end;
   }
   if (c == '(') {
-    const size_t end = scan_balanced(j, '(', ')');
-    return end == std::string::npos ? std::string::npos : consume_postfix(end);
+    return postfix(ScanBalanced(m.mask, j, '(', ')'));
   }
-  if (IsIdentChar(c)) {
-    const size_t word_start = j;
-    while (j < size && IsIdentChar(sql[j])) {
-      ++j;
-    }
-    std::string upper(sql.substr(word_start, j - word_start));
-    for (char& ch : upper) {
-      ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    }
-    if (upper == "CASE") {
-      // Scan forward for the matching END keyword outside literals/comments.
-      size_t depth = 1;
-      size_t k = j;
-      while (k < size) {
-        if (!IsIdentChar(mask[k])) {
-          ++k;
-          continue;
-        }
-        const size_t w_start = k;
-        while (k < size && IsIdentChar(mask[k])) {
-          ++k;
-        }
-        std::string kw(sql.substr(w_start, k - w_start));
-        for (char& ch : kw) {
-          ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-        }
-        if (kw == "CASE") {
-          ++depth;
-        } else if (kw == "END") {
-          --depth;
-          if (depth == 0) {
-            return consume_postfix(k);
-          }
-        }
-      }
-      return std::string::npos;
-    }
-    return consume_postfix(j);
+  if (!IsIdent(c)) {
+    return kNpos;
   }
-  return std::string::npos;
+  size_t end = ScanIdentEnd(sql, j);
+  if (IdentifierEquals(sql.substr(j, end - j), "CASE")) {
+    end = ScanMatchingCaseEnd(sql, m.mask, end, true);
+  }
+  return postfix(end);
 }
 
-std::string NormalizeCaseInsensitiveLike(std::string_view sql) {
-  std::string result(sql);
-  std::string mask;
-  std::string comment_mask;
-  std::string lower_mask;
-  auto rebuild_masks = [&]() {
-    mask = MaskLiteralsAndComments(result);
-    comment_mask = MaskLiteralsAndComments(result, /*mask_literals=*/false);
-    lower_mask = mask;
-    for (char& c : lower_mask) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-  };
-  rebuild_masks();
-
-  auto find_last_ilike = [&](size_t limit) -> size_t {
-    size_t last = std::string::npos;
-    for (size_t pos = lower_mask.find("ilike");
-         pos != std::string::npos && pos < limit;
-         pos = lower_mask.find("ilike", pos + 1)) {
-      // Word-bounded on both sides (mask and result agree at these positions).
-      if (pos > 0 && (IsIdentChar(mask[pos - 1]) || mask[pos - 1] == '"')) {
-        continue;
-      }
-      if (pos + 5 < mask.size() && IsIdentChar(mask[pos + 5])) {
-        continue;
-      }
-      last = pos;
-    }
-    return last;
-  };
-
-  size_t search_limit = result.size();
-  while (true) {
-    const size_t ilike_pos = find_last_ilike(search_limit);
-    if (ilike_pos == std::string::npos) {
-      break;
-    }
-    size_t operand_end = ilike_pos;
-    bool negated = false;
-    {
-      // Optional NOT immediately before the left operand.
-      size_t k = ilike_pos;
-      while (k > 0 && IsSqlSpace(comment_mask[k - 1])) {
-        --k;
-      }
-      if (k >= 3) {
-        std::string word(result.substr(k - 3, 3));
-        for (char& c : word) {
-          c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        }
-        const bool word_not = word == "NOT";
-        const bool bounded_left =
-            k == 3 || (!IsIdentChar(result[k - 4]) && result[k - 4] != '"' &&
-                       result[k - 4] != '\'');
-        if (word_not && bounded_left) {
-          negated = true;
-          operand_end = k - 3;
-        }
+// Rewrites `x [NOT] ILIKE y` -> `LOWER(x) [NOT] LIKE LOWER(y)` conservatively.
+string NormalizeCaseInsensitiveLike(string_view sql) {
+  string res(sql);
+  SqlMasks m(res);
+  static constexpr std::array<string_view, 18> kFollowers = {
+      "AND",   "OR",     "NOT",     "GROUP",     "ORDER",  "HAVING",
+      "LIMIT", "OFFSET", "QUALIFY", "WINDOW",    "THEN",   "ELSE",
+      "END",   "WHEN",   "UNION",   "INTERSECT", "EXCEPT", "AS"};
+  for (size_t limit = res.size();;) {
+    size_t pos = kNpos;
+    for (size_t p = m.lower_mask.find("ilike"); p < limit;
+         p = m.lower_mask.find("ilike", p + 1)) {
+      if (MatchWordAt(m.lower_mask, p, "ilike", true, true)) {
+        pos = p;
       }
     }
-    size_t left_begin =
-        LikeOperandBegin(result, mask, comment_mask, operand_end);
-    // `||` (string concatenation) binds tighter than LIKE/ILIKE, so absorb any
-    // preceding `|| <operand>` chain into the left operand.
-    while (left_begin != std::string::npos) {
-      size_t probe = left_begin;
-      while (probe > 0 && IsSqlSpace(comment_mask[probe - 1])) {
-        --probe;
-      }
-      if (probe >= 2 && result[probe - 1] == '|' && result[probe - 2] == '|' &&
-          mask[probe - 1] == '|' && mask[probe - 2] == '|') {
-        left_begin = LikeOperandBegin(result, mask, comment_mask, probe - 2);
-        continue;
-      }
-      break;
+    if (pos == kNpos) {
+      return res;
     }
-    if (left_begin == std::string::npos) {
-      search_limit = ilike_pos;
+    limit = pos;
+    const size_t k = SkipCharsBack(m.comment_mask, pos, kSqlWs);
+    const bool neg =
+        k >= 3 && IdentifierEquals(string_view(res).substr(k - 3, 3), "NOT") &&
+        (k == 3 || (!IsIdent(res[k - 4]) && !IsQuote(res[k - 4])));
+    const size_t op_end = neg ? k - 3 : pos;
+    // `||` binds tighter than LIKE/ILIKE; absorb concatenation chains.
+    size_t lb = LikeOperandBegin(res, m, op_end);
+    while (lb != kNpos) {
+      const size_t p = SkipCharsBack(m.comment_mask, lb, kSqlWs);
+      if (p < 2 || m.mask[p - 1] != '|' || m.mask[p - 2] != '|') {
+        break;
+      }
+      lb = LikeOperandBegin(res, m, p - 2);
+    }
+    if (lb == kNpos ||
+        !HasValidLeftBoundary(res, m.comment_mask, lb, "(,=<>!+-*/")) {
       continue;
     }
-    // The char before the left atom must be a structural boundary.
-    size_t before = left_begin;
-    while (before > 0 && IsSqlSpace(comment_mask[before - 1])) {
-      --before;
+    const size_t rb = pos + 5;
+    size_t re = LikeOperandEnd(res, m, rb);
+    while (re != kNpos) {
+      const size_t p = SkipChars(m.comment_mask, re, kSqlWs);
+      if (p + 1 >= res.size() || m.mask[p] != '|' || m.mask[p + 1] != '|') {
+        break;
+      }
+      re = LikeOperandEnd(res, m, p + 2);
     }
-    if (before > 0) {
-      const char b = result[before - 1];
-      const bool operator_boundary =
-          b == '(' || b == ',' || b == '=' || b == '<' || b == '>' ||
-          b == '!' || b == '+' || b == '-' || b == '*' || b == '/';
-      bool keyword_boundary = false;
-      if (IsIdentChar(b)) {
-        size_t word_end = before;
-        size_t word_begin = before;
-        while (word_begin > 0 && IsIdentChar(result[word_begin - 1])) {
-          --word_begin;
-        }
-        std::string word(result.substr(word_begin, word_end - word_begin));
-        for (char& c : word) {
-          c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        }
-        keyword_boundary = BoundaryKeywordBeforeOperand(word);
-      }
-      if (!operator_boundary && !keyword_boundary) {
-        search_limit = ilike_pos;
-        continue;
-      }
-    }
-    const size_t right_begin = ilike_pos + 5;
-    size_t right_end = LikeOperandEnd(result, mask, comment_mask, right_begin);
-    while (right_end != std::string::npos) {
-      size_t probe = right_end;
-      while (probe < result.size() && IsSqlSpace(comment_mask[probe])) {
-        ++probe;
-      }
-      if (probe + 1 < result.size() && result[probe] == '|' &&
-          result[probe + 1] == '|' && mask[probe] == '|' &&
-          mask[probe + 1] == '|') {
-        right_end = LikeOperandEnd(result, mask, comment_mask, probe + 2);
-        continue;
-      }
-      break;
-    }
-    if (right_end == std::string::npos) {
-      search_limit = ilike_pos;
+    if (re == kNpos) {
       continue;
     }
-    // After the right atom the statement must continue at a structural
-    // boundary (end, `;`, `,`, depth-0 close, or a clause keyword).
-    size_t after = right_end;
-    while (after < result.size() && IsSqlSpace(comment_mask[after])) {
-      ++after;
-    }
-    if (after < result.size()) {
-      const char a = result[after];
-      bool structural = a == ';' || a == ',' || a == ')' || a == ']';
-      if (!structural && IsIdentChar(a)) {
-        size_t word_end = after;
-        while (word_end < result.size() && IsIdentChar(result[word_end])) {
-          ++word_end;
-        }
-        static constexpr std::array<std::string_view, 18> kFollowers = {
-            "AND",   "OR",     "NOT",     "GROUP",     "ORDER",  "HAVING",
-            "LIMIT", "OFFSET", "QUALIFY", "WINDOW",    "THEN",   "ELSE",
-            "END",   "WHEN",   "UNION",   "INTERSECT", "EXCEPT", "AS"};
-        std::string word(result.substr(after, word_end - after));
-        for (char& c : word) {
-          c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        }
-        for (const std::string_view follower : kFollowers) {
-          if (word == follower) {
-            structural = true;
-            break;
-          }
-        }
-      }
-      if (!structural) {
-        search_limit = ilike_pos;
+    if (const size_t after = SkipChars(m.comment_mask, re, kSqlWs);
+        after < res.size()) {
+      const char a = res[after];
+      const bool ok = string_view(";,)]").find(a) != kNpos ||
+                      (IsIdent(a) &&
+                       InWordList(string_view(res).substr(
+                                      after, ScanIdentEnd(res, after) - after),
+                                  kFollowers));
+      if (!ok) {
         continue;
       }
     }
-    const std::string left =
-        result.substr(left_begin, operand_end - left_begin);
-    const std::string right =
-        result.substr(right_begin, right_end - right_begin);
-    std::string rewritten = result.substr(0, left_begin);
-    constexpr std::string_view kLowerPrefix = "LOWER(";
-    rewritten += kLowerPrefix;
-    rewritten += left;
-    rewritten += ")";
-    rewritten += negated ? " NOT LIKE" : " LIKE";
-    rewritten += " LOWER(";
-    rewritten += right;
-    rewritten += ")";
-    rewritten += result.substr(right_end);
-    result = std::move(rewritten);
-    // Recompute masks against the rewritten string so any outer or nested
-    // ILIKE sees accurate operand spans. `operand_end + kLowerPrefix.size()`
-    // sits right after `LOWER(<left>`, preserving any ILIKE inside `left`
-    // while excluding the newly emitted LIKE.
-    search_limit = operand_end + kLowerPrefix.size();
-    rebuild_masks();
+    constexpr string_view kPrefix = "LOWER(";
+    string repl(kPrefix);
+    repl.append(res, lb, op_end - lb)
+        .append(neg ? ") NOT LIKE LOWER(" : ") LIKE LOWER(")
+        .append(res, rb, re - rb)
+        .push_back(')');
+    res.replace(lb, re - lb, repl);
+    limit = op_end + kPrefix.size();
+    m.Rebuild(res);
   }
-  return result;
 }
 
-// Rewrites standalone `<expr> AT TIME ZONE <zone>` expressions (outside
-// `EXTRACT(... FROM ... AT TIME ZONE ...)` and `CAST(... FORMAT ... AT TIME
-// ZONE ...)`, which GoogleSQL parses natively) into
-// `EXTRACT(DATETIME FROM (<expr>) AT TIME ZONE (<zone>))`.
-std::string NormalizeAtTimeZone(std::string_view sql) {
-  std::string result(sql);
-  std::string mask;
-  std::string comment_mask;
-  std::string lower_mask;
-  auto rebuild_masks = [&]() {
-    mask = MaskLiteralsAndComments(result);
-    comment_mask = MaskLiteralsAndComments(result, /*mask_literals=*/false);
-    lower_mask = mask;
-    for (char& c : lower_mask) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-  };
-  rebuild_masks();
-
-  auto is_word_at = [&](size_t pos, std::string_view word) -> bool {
-    if (pos + word.size() > lower_mask.size()) {
-      return false;
-    }
-    if (lower_mask.compare(pos, word.size(), word) != 0) {
-      return false;
-    }
-    if (pos > 0 && (IsIdentChar(mask[pos - 1]) || mask[pos - 1] == '"')) {
-      return false;
-    }
-    if (pos + word.size() < mask.size() &&
-        IsIdentChar(mask[pos + word.size()])) {
-      return false;
-    }
-    return true;
-  };
-
-  auto find_next_at_time_zone = [&](size_t from, size_t* out_at_pos,
-                                    size_t* out_zone_end) -> bool {
-    for (size_t pos = lower_mask.find("at", from); pos != std::string::npos;
-         pos = lower_mask.find("at", pos + 1)) {
-      if (!is_word_at(pos, "at")) {
-        continue;
-      }
-      size_t p = pos + 2;
-      if (p >= lower_mask.size() || !IsSqlSpace(comment_mask[p])) {
-        continue;
-      }
-      while (p < lower_mask.size() && IsSqlSpace(comment_mask[p])) {
-        ++p;
-      }
-      if (!is_word_at(p, "time")) {
-        continue;
-      }
-      p += 4;
-      if (p >= lower_mask.size() || !IsSqlSpace(comment_mask[p])) {
-        continue;
-      }
-      while (p < lower_mask.size() && IsSqlSpace(comment_mask[p])) {
-        ++p;
-      }
-      if (!is_word_at(p, "zone")) {
-        continue;
-      }
-      *out_at_pos = pos;
-      *out_zone_end = p + 4;
-      return true;
-    }
-    return false;
-  };
-
-  auto inside_native_at_time_zone = [&](size_t at_pos) -> bool {
+// Rewrites standalone `<expr> AT TIME ZONE <zone>` (outside native EXTRACT /
+// CAST / SAFE_CAST) into `EXTRACT(DATETIME FROM (<expr>) AT TIME ZONE
+// (<zone>))`.
+string NormalizeAtTimeZone(string_view sql) {
+  string res(sql);
+  SqlMasks m(res);
+  static constexpr std::array<string_view, 3> kNative = {"EXTRACT", "CAST",
+                                                         "SAFE_CAST"};
+  static constexpr std::array<string_view, 4> kTemporal = {
+      "TIMESTAMP", "DATETIME", "DATE", "TIME"};
+  static constexpr std::array<string_view, 3> kExtraLeft = {"SET", "VALUES",
+                                                            "RETURN"};
+  auto inside_native = [&](size_t at_pos) {
     size_t depth = 0;
-    size_t k = at_pos;
-    while (k > 0) {
-      --k;
-      if (mask[k] != result[k]) {
-        continue;
-      }
-      if (result[k] == ')') {
+    for (size_t k = at_pos; k-- > 0;) {
+      if (m.mask[k] == ')') {
         ++depth;
-      } else if (result[k] == '(') {
-        if (depth > 0) {
-          --depth;
-        } else {
-          size_t end = k;
-          while (end > 0 && IsSqlSpace(comment_mask[end - 1])) {
-            --end;
-          }
-          size_t begin = end;
-          while (begin > 0 && IsIdentChar(result[begin - 1])) {
-            --begin;
-          }
-          std::string callee(result.substr(begin, end - begin));
-          for (char& c : callee) {
-            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-          }
-          return callee == "EXTRACT" || callee == "CAST" ||
-                 callee == "SAFE_CAST";
-        }
+      } else if (m.mask[k] == '(' && depth-- == 0) {
+        return InWordList(
+            ReadWordBack(res, SkipCharsBack(m.comment_mask, k, kSqlWs)),
+            kNative);
       }
     }
     return false;
   };
-
-  size_t search_from = 0;
-  while (search_from < result.size()) {
-    size_t at_pos = 0;
-    size_t zone_end = 0;
-    if (!find_next_at_time_zone(search_from, &at_pos, &zone_end)) {
-      break;
-    }
-    if (inside_native_at_time_zone(at_pos)) {
-      search_from = zone_end;
-      continue;
-    }
-    size_t left_begin = LikeOperandBegin(result, mask, comment_mask, at_pos);
-    if (left_begin == std::string::npos) {
-      search_from = zone_end;
-      continue;
-    }
-    // Absorb a typed temporal literal keyword (`TIMESTAMP '...'`,
-    // `DATETIME '...'`, `DATE '...'`, `TIME '...'`) immediately before a
-    // quoted literal operand.
-    if (result[left_begin] == '\'' || result[left_begin] == '"' ||
-        ((result[left_begin] == 'r' || result[left_begin] == 'R' ||
-          result[left_begin] == 'b' || result[left_begin] == 'B') &&
-         left_begin + 1 < result.size() &&
-         (result[left_begin + 1] == '\'' || result[left_begin + 1] == '"'))) {
-      size_t kw_end = left_begin;
-      while (kw_end > 0 && IsSqlSpace(comment_mask[kw_end - 1])) {
-        --kw_end;
-      }
-      size_t kw_begin = kw_end;
-      while (kw_begin > 0 && IsIdentChar(result[kw_begin - 1])) {
-        --kw_begin;
-      }
-      if (kw_begin < kw_end) {
-        std::string kw(result.substr(kw_begin, kw_end - kw_begin));
-        for (char& c : kw) {
-          c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        }
-        if (kw == "TIMESTAMP" || kw == "DATETIME" || kw == "DATE" ||
-            kw == "TIME") {
-          left_begin = kw_begin;
-        }
-      }
-    }
-    size_t before = left_begin;
-    while (before > 0 && IsSqlSpace(comment_mask[before - 1])) {
-      --before;
-    }
-    if (before > 0) {
-      const char b = result[before - 1];
-      const bool operator_boundary = b == '(' || b == ',' || b == '=' ||
-                                     b == '<' || b == '>' || b == '!' ||
-                                     b == '+' || b == '-' || b == '*' ||
-                                     b == '/' || b == '[' || b == '|';
-      bool keyword_boundary = false;
-      if (IsIdentChar(b)) {
-        size_t word_end = before;
-        size_t word_begin = before;
-        while (word_begin > 0 && IsIdentChar(result[word_begin - 1])) {
-          --word_begin;
-        }
-        std::string word(result.substr(word_begin, word_end - word_begin));
-        for (char& c : word) {
-          c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        }
-        keyword_boundary = BoundaryKeywordBeforeOperand(word) ||
-                           word == "SET" || word == "VALUES" ||
-                           word == "RETURN";
-      }
-      if (!operator_boundary && !keyword_boundary) {
-        search_from = zone_end;
-        continue;
-      }
-    }
-    const size_t right_end =
-        LikeOperandEnd(result, mask, comment_mask, zone_end);
-    if (right_end == std::string::npos) {
-      search_from = zone_end;
-      continue;
-    }
-    const std::string left = result.substr(left_begin, at_pos - left_begin);
-    const std::string right = result.substr(zone_end, right_end - zone_end);
-    std::string replacement = "EXTRACT(DATETIME FROM (";
-    replacement += left;
-    replacement += ") AT TIME ZONE (";
-    replacement += right;
-    replacement += "))";
-    std::string rewritten = result.substr(0, left_begin);
-    rewritten += replacement;
-    rewritten += result.substr(right_end);
-    result = std::move(rewritten);
-    search_from = left_begin + replacement.size();
-    rebuild_masks();
-  }
-  return result;
-}
-
-std::string NormalizeCreateTableEngine(std::string_view sql) {
-  const std::string mask = MaskLiteralsAndComments(sql);
-  const std::string comment_mask =
-      MaskLiteralsAndComments(sql, /*mask_literals=*/false);
-  const std::string lower_mask = ToLowerCopy(mask);
-  const size_t n = lower_mask.size();
-  auto skip_ws = [&](size_t p) {
-    while (p < n && IsSqlSpace(lower_mask[p])) {
-      ++p;
-    }
-    return p;
-  };
-  auto read_word = [&](size_t p, std::string_view* out_word) -> size_t {
-    p = skip_ws(p);
-    if (p >= n || !IsIdentChar(lower_mask[p])) {
-      return std::string::npos;
-    }
-    const size_t start = p;
-    while (p < n && IsIdentChar(lower_mask[p])) {
-      ++p;
-    }
-    *out_word = std::string_view(lower_mask.data() + start, p - start);
-    return p;
-  };
-
-  size_t pos = 0;
-  std::string_view word;
-  pos = read_word(pos, &word);
-  if (pos == std::string::npos || word != "create") {
-    return std::string(sql);
-  }
-  while (true) {
-    size_t next = read_word(pos, &word);
-    if (next == std::string::npos) {
-      return std::string(sql);
-    }
-    pos = next;
-    if (word == "or" || word == "replace" || word == "temp" ||
-        word == "temporary") {
-      continue;
-    }
-    break;
-  }
-  if (word != "table") {
-    return std::string(sql);
-  }
-  // Skip optional IF NOT EXISTS and table name path.
-  pos = skip_ws(pos);
-  {
-    size_t probe = pos;
-    std::string_view w1;
-    std::string_view w2;
-    std::string_view w3;
-    size_t p1 = read_word(probe, &w1);
-    if (p1 != std::string::npos && w1 == "function") {
-      return std::string(sql);
-    }
-    if (p1 != std::string::npos && w1 == "if") {
-      size_t p2 = read_word(p1, &w2);
-      size_t p3 =
-          p2 != std::string::npos ? read_word(p2, &w3) : std::string::npos;
-      if (p3 != std::string::npos && w2 == "not" && w3 == "exists") {
-        pos = p3;
-      }
-    }
-  }
-  pos = skip_ws(pos);
-  // Advance past table path (ident, backtick-quoted ident, or dotted path).
-  while (pos < n) {
-    if (sql[pos] == '`') {
-      ++pos;
-      while (pos < n && sql[pos] != '`') {
-        ++pos;
-      }
-      if (pos < n) {
-        ++pos;
-      }
-    } else if (IsIdentChar(lower_mask[pos])) {
-      while (pos < n && IsIdentChar(lower_mask[pos])) {
-        ++pos;
-      }
-    } else {
-      break;
-    }
-    pos = skip_ws(pos);
-    if (pos < n && lower_mask[pos] == '.') {
-      ++pos;
-      pos = skip_ws(pos);
-      continue;
-    }
-    break;
-  }
-  pos = skip_ws(pos);
-  // Optional column definition list `(...)`.
-  if (pos < n && lower_mask[pos] == '(') {
-    int depth = 0;
-    while (pos < n) {
-      if (lower_mask[pos] == '(') {
-        ++depth;
-      } else if (lower_mask[pos] == ')') {
-        --depth;
-        if (depth == 0) {
-          ++pos;
-          break;
-        }
-      }
-      ++pos;
-    }
-  }
-  pos = skip_ws(pos);
-  if (pos >= n) {
-    return std::string(sql);
-  }
-
-  auto extract_token_value = [&](size_t p, std::string* out_val,
-                                 size_t* out_end) -> bool {
-    while (p < n && IsSqlSpace(comment_mask[p])) {
-      ++p;
-    }
-    if (p >= n) {
-      return false;
-    }
-    if (sql[p] == '\'' || sql[p] == '"') {
-      const char quote = sql[p];
-      const size_t val_start = p + 1;
-      ++p;
-      while (p < n && sql[p] != quote) {
-        if (sql[p] == '\\' && p + 1 < n) {
-          p += 2;
-          continue;
-        }
-        ++p;
-      }
-      if (p >= n) {
-        return false;
-      }
-      *out_val = std::string(sql.substr(val_start, p - val_start));
-      *out_end = p + 1;
-      return true;
-    }
-    if (IsIdentChar(sql[p])) {
-      const size_t val_start = p;
-      while (p < n && IsIdentChar(sql[p])) {
-        ++p;
-      }
-      *out_val = std::string(sql.substr(val_start, p - val_start));
-      *out_end = p;
-      return true;
-    }
-    return false;
-  };
-
-  const size_t clause_start = pos;
-  std::string_view kw;
-  const size_t after_kw = read_word(pos, &kw);
-  if (after_kw == std::string::npos) {
-    return std::string(sql);
-  }
-  if (kw == "using") {
-    std::string engine_val;
-    size_t clause_end = 0;
-    if (extract_token_value(after_kw, &engine_val, &clause_end)) {
-      std::string out(sql.substr(0, clause_start));
-      out += "OPTIONS (engine = '";
-      out += engine_val;
-      out += "')";
-      out += sql.substr(clause_end);
-      return out;
-    }
-  } else if (kw == "engine" || kw == "storage_engine") {
-    size_t p = skip_ws(after_kw);
-    if (p < n && lower_mask[p] == '=') {
-      ++p;
-    }
-    std::string engine_val;
-    size_t clause_end = 0;
-    if (extract_token_value(p, &engine_val, &clause_end)) {
-      std::string out(sql.substr(0, clause_start));
-      out += "OPTIONS (engine = '";
-      out += engine_val;
-      out += "')";
-      out += sql.substr(clause_end);
-      return out;
-    }
-  } else if (kw == "with" || kw == "options") {
-    size_t p = skip_ws(after_kw);
-    if (p < n && lower_mask[p] == '(') {
-      ++p;
-      std::string_view opt_key;
-      size_t after_key = read_word(p, &opt_key);
-      if (after_key != std::string::npos &&
-          (opt_key == "engine" || opt_key == "storage_engine")) {
-        size_t eq_pos = skip_ws(after_key);
-        if (eq_pos < n && lower_mask[eq_pos] == '=') {
-          ++eq_pos;
-          std::string engine_val;
-          // `clause_end` = end of the value token, same name as in the
-          // `using` / `engine` arms above.
-          size_t clause_end = 0;
-          if (extract_token_value(eq_pos, &engine_val, &clause_end)) {
-            // Skip only whitespace and comments, not string literals (which
-            // lower_mask blanks), so adjacent concatenated literals such as
-            // `'inno' 'db'` or doubled quotes `'inno''db'` are never dropped.
-            size_t close_pos = clause_end;
-            while (close_pos < n && IsSqlSpace(comment_mask[close_pos])) {
-              ++close_pos;
-            }
-            if (close_pos < n && lower_mask[close_pos] == ')') {
-              std::string out(sql.substr(0, clause_start));
-              out += "OPTIONS (engine = '";
-              out += engine_val;
-              out += "')";
-              out += sql.substr(close_pos + 1);
-              return out;
-            }
-          }
-        }
-      }
-    }
-  }
-  return std::string(sql);
-}
-
-}  // namespace
-
-struct WindowFrameExcludeSite {
-  size_t start{0};
-  size_t end{0};
-  std::string mode;
-};
-
-bool IsFrontendIdentChar(char c) {
-  const auto u = static_cast<unsigned char>(c);
-  return std::isalnum(u) != 0 || c == '_';
-}
-
-bool ContainsAsciiCaseInsensitive(std::string_view haystack,
-                                  std::string_view lower_needle) noexcept {
-  if (lower_needle.empty() || haystack.size() < lower_needle.size()) {
-    return false;
-  }
-  const auto first = static_cast<unsigned char>(lower_needle[0]);
-  const size_t limit = haystack.size() - lower_needle.size();
-  for (size_t i = 0; i <= limit; ++i) {
-    const auto c = static_cast<unsigned char>(haystack[i]);
-    const unsigned char cl =
-        (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c - 'A' + 'a') : c;
-    if (cl != first) {
-      continue;
-    }
-    bool match = true;
-    for (size_t j = 1; j < lower_needle.size(); ++j) {
-      const auto h = static_cast<unsigned char>(haystack[i + j]);
-      const unsigned char hl = (h >= 'A' && h <= 'Z')
-                                   ? static_cast<unsigned char>(h - 'A' + 'a')
-                                   : h;
-      if (hl != static_cast<unsigned char>(lower_needle[j])) {
-        match = false;
+  for (size_t from = 0; from < res.size();) {
+    size_t at = kNpos;
+    size_t zend = kNpos;
+    for (size_t p = m.lower_mask.find("at", from); p != kNpos;
+         p = m.lower_mask.find("at", p + 1)) {
+      if (const size_t e =
+              MatchPhrase(m.lower_mask, m.comment_mask, p,
+                          {"at", "time", "zone"}, kSqlWs, true, true);
+          e != kNpos) {
+        at = p;
+        zend = e;
         break;
       }
     }
-    if (match) {
-      return true;
+    if (at == kNpos) {
+      break;
     }
+    from = zend;
+    if (inside_native(at)) {
+      continue;
+    }
+    size_t lb = LikeOperandBegin(res, m, at);
+    if (lb == kNpos) {
+      continue;
+    }
+    if (IsQuote(res[lb]) || ((IsR(res[lb]) || IsB(res[lb])) &&
+                             lb + 1 < res.size() && IsQuote(res[lb + 1]))) {
+      size_t kb = 0;
+      const string_view kw =
+          ReadWordBack(res, SkipCharsBack(m.comment_mask, lb, kSqlWs), &kb);
+      if (!kw.empty() && InWordList(kw, kTemporal)) {
+        lb = kb;
+      }
+    }
+    if (!HasValidLeftBoundary(res, m.comment_mask, lb, "(,=<>!+-*/[|",
+                              kExtraLeft)) {
+      continue;
+    }
+    const size_t re = LikeOperandEnd(res, m, zend);
+    if (re == kNpos) {
+      continue;
+    }
+    string repl = "EXTRACT(DATETIME FROM (";
+    repl.append(res, lb, at - lb)
+        .append(") AT TIME ZONE (")
+        .append(res, zend, re - zend)
+        .append("))");
+    res.replace(lb, re - lb, repl);
+    from = lb + repl.size();
+    m.Rebuild(res);
   }
-  return false;
+  return res;
 }
 
-bool ContainsJsonTableCall(std::string_view sql) {
-  constexpr std::string_view kNeedle = "json_table";
-  if (!ContainsAsciiCaseInsensitive(sql, kNeedle)) {
+string NormalizeCreateTableEngine(string_view sql) {
+  const SqlMasks m(sql);
+  const string_view lm = m.lower_mask;
+  const size_t n = lm.size();
+  string_view word;
+  size_t pos = ReadWord(lm, 0, &word);
+  if (pos == kNpos || word != "create") {
+    return string(sql);
+  }
+  do {
+    pos = ReadWord(lm, pos, &word);
+    if (pos == kNpos) {
+      return string(sql);
+    }
+  } while (word == "or" || word == "replace" || word == "temp" ||
+           word == "temporary");
+  pos = SkipChars(lm, pos, kSqlWs);
+  if (word != "table" || MatchWordAt(lm, pos, "function")) {
+    return string(sql);
+  }
+  if (const size_t ine =
+          MatchPhrase(lm, lm, pos, {"if", "not", "exists"}, kSqlWs);
+      ine != kNpos) {
+    pos = ine;
+  }
+  for (pos = SkipChars(lm, pos, kSqlWs); pos < n;) {
+    if (sql[pos] == '`') {
+      const size_t close = sql.find('`', pos + 1);
+      pos = close == kNpos ? n : close + 1;
+    } else if (IsIdent(lm[pos])) {
+      pos = ScanIdentEnd(lm, pos);
+    } else {
+      break;
+    }
+    pos = SkipChars(lm, pos, kSqlWs);
+    if (pos >= n || lm[pos] != '.') {
+      break;
+    }
+    pos = SkipChars(lm, pos + 1, kSqlWs);
+  }
+  if (pos < n && lm[pos] == '(') {
+    pos = std::min(ScanBalanced(lm, pos, '(', ')'), n);
+  }
+  pos = SkipChars(lm, pos, kSqlWs);
+  string_view kw;
+  const size_t after_kw = ReadWord(lm, pos, &kw);
+  if (after_kw == kNpos) {
+    return string(sql);
+  }
+  auto extract_val = [&](size_t p, string_view* val) -> size_t {
+    p = SkipChars(m.comment_mask, p, kSqlWs);
+    if (p < n && IsQuote(sql[p])) {
+      const size_t end = ScanQuotedEnd(sql, p, false, false);
+      if (end != kNpos) {
+        *val = sql.substr(p + 1, end - p - 2);
+      }
+      return end;
+    }
+    if (p < n && IsIdent(sql[p])) {
+      const size_t end = ScanIdentEnd(sql, p);
+      *val = sql.substr(p, end - p);
+      return end;
+    }
+    return kNpos;
+  };
+  auto is_engine_kw = [](string_view w) {
+    return w == "engine" || w == "storage_engine";
+  };
+  string_view val;
+  size_t tail = kNpos;
+  if (kw == "using" || is_engine_kw(kw)) {
+    size_t p = kw == "using" ? after_kw : SkipChars(lm, after_kw, kSqlWs);
+    p += (kw != "using" && p < n && lm[p] == '=') ? 1 : 0;
+    tail = extract_val(p, &val);
+  } else if (kw == "with" || kw == "options") {
+    const size_t open = SkipChars(lm, after_kw, kSqlWs);
+    string_view key;
+    const size_t ak =
+        (open < n && lm[open] == '(') ? ReadWord(lm, open + 1, &key) : kNpos;
+    const size_t eq =
+        (ak != kNpos && is_engine_kw(key)) ? SkipChars(lm, ak, kSqlWs) : kNpos;
+    const size_t ve =
+        (eq < n && lm[eq] == '=') ? extract_val(eq + 1, &val) : kNpos;
+    // Use comment_mask so adjacent/doubled literals are not dropped.
+    const size_t close =
+        ve == kNpos ? kNpos : SkipChars(m.comment_mask, ve, kSqlWs);
+    tail = (close < n && lm[close] == ')') ? close + 1 : kNpos;
+  }
+  if (tail == kNpos) {
+    return string(sql);
+  }
+  string out(sql.substr(0, pos));
+  return out.append("OPTIONS (engine = '")
+      .append(val)
+      .append("')")
+      .append(sql.substr(tail));
+}
+
+bool ContainsJsonTableCall(string_view sql) {
+  constexpr string_view kNeedle = "json_table";
+  if (std::search(sql.begin(), sql.end(), kNeedle.begin(), kNeedle.end(),
+                  [](char a, char b) { return AsciiToLower(a) == b; }) ==
+      sql.end()) {
     return false;
   }
-  const std::string mask = ToLowerCopy(MaskLiteralsAndComments(sql));
-  size_t pos = 0;
-  while ((pos = mask.find(kNeedle, pos)) != std::string::npos) {
-    const bool boundary_before =
-        pos == 0 ||
-        (!IsFrontendIdentChar(mask[pos - 1]) && mask[pos - 1] != '.');
-    size_t after = pos + kNeedle.size();
-    const bool boundary_after =
-        after >= mask.size() || !IsFrontendIdentChar(mask[after]);
-    if (boundary_before && boundary_after) {
-      while (after < mask.size() &&
-             std::isspace(static_cast<unsigned char>(mask[after])) != 0) {
-        ++after;
-      }
+  const string mask = AsciiToLower(MaskLiteralsAndComments(sql));
+  for (size_t p = 0; (p = mask.find(kNeedle, p)) != kNpos;
+       p += kNeedle.size()) {
+    if ((p == 0 || mask[p - 1] != '.') &&
+        MatchWordAt(mask, p, kNeedle, false)) {
+      const size_t after = SkipChars(mask, p + kNeedle.size());
       if (after < mask.size() && mask[after] == '(') {
         return true;
       }
     }
-    pos += kNeedle.size();
   }
   return false;
 }
 
-bool ExtractWindowFrameExclusions(std::string_view sql,
-                                  std::string* out_rewritten,
-                                  std::string* out_mask,
-                                  std::vector<WindowFrameExcludeSite>* sites) {
-  const std::string mask = ToLowerCopy(MaskLiteralsAndComments(sql));
-  constexpr std::string_view kExclude = "exclude";
-  const auto match_word = [&mask](size_t pos, std::string_view word) -> size_t {
-    if (pos + word.size() > mask.size() ||
-        mask.compare(pos, word.size(), word) != 0) {
-      return std::string::npos;
-    }
-    const size_t end = pos + word.size();
-    if (end < mask.size() && IsFrontendIdentChar(mask[end])) {
-      return std::string::npos;
-    }
-    return end;
-  };
-  const auto skip_ws = [&mask](size_t p) {
-    while (p < mask.size() &&
-           std::isspace(static_cast<unsigned char>(mask[p])) != 0) {
-      ++p;
-    }
-    return p;
-  };
+struct WindowFrameExcludeSite {
+  size_t start{0};
+  size_t end{0};
+  string_view mode;
+};
 
+bool ExtractWindowFrameExclusions(string_view sql, string* out_rewritten,
+                                  string* out_mask,
+                                  std::vector<WindowFrameExcludeSite>* sites) {
+  static constexpr std::array<std::array<string_view, 3>, 4> kModes = {{
+      {"current", "row", "CURRENT ROW"},
+      {"group", "", "GROUP"},
+      {"ties", "", "TIES"},
+      {"no", "others", "NO OTHERS"},
+  }};
+  const string mask = AsciiToLower(MaskLiteralsAndComments(sql));
   sites->clear();
-  size_t pos = 0;
-  while ((pos = mask.find(kExclude, pos)) != std::string::npos) {
-    if (pos > 0 && IsFrontendIdentChar(mask[pos - 1])) {
-      pos += kExclude.size();
+  for (size_t pos = 0; (pos = mask.find("exclude", pos)) != kNpos;) {
+    const size_t after = pos + 7;
+    if (!MatchWordAt(mask, pos, "exclude", false)) {
+      pos = after;
       continue;
     }
-    const size_t after_exclude = match_word(pos, kExclude);
-    if (after_exclude == std::string::npos) {
-      pos += kExclude.size();
-      continue;
-    }
-    const size_t mode_start = skip_ws(after_exclude);
-    size_t mode_end = std::string::npos;
-    std::string mode;
-    if (const size_t after_cur = match_word(mode_start, "current");
-        after_cur != std::string::npos) {
-      const size_t row_start = skip_ws(after_cur);
-      if (const size_t after_row = match_word(row_start, "row");
-          after_row != std::string::npos) {
-        mode_end = after_row;
-        mode = "CURRENT ROW";
-      }
-    } else if (const size_t after_grp = match_word(mode_start, "group");
-               after_grp != std::string::npos) {
-      mode_end = after_grp;
-      mode = "GROUP";
-    } else if (const size_t after_ties = match_word(mode_start, "ties");
-               after_ties != std::string::npos) {
-      mode_end = after_ties;
-      mode = "TIES";
-    } else if (const size_t after_no = match_word(mode_start, "no");
-               after_no != std::string::npos) {
-      const size_t others_start = skip_ws(after_no);
-      if (const size_t after_others = match_word(others_start, "others");
-          after_others != std::string::npos) {
-        mode_end = after_others;
-        mode = "NO OTHERS";
+    const size_t ms = SkipChars(mask, after);
+    size_t me = kNpos;
+    string_view mode;
+    for (const auto& [w1, w2, canon] : kModes) {
+      if (const size_t e =
+              MatchPhrase(mask, mask, ms, {w1, w2}, kAsciiWs, false);
+          e != kNpos) {
+        me = e;
+        mode = canon;
+        break;
       }
     }
-    if (mode_end == std::string::npos) {
-      pos = after_exclude;
-      continue;
+    if (me != kNpos) {
+      if (const size_t rp = SkipChars(mask, me);
+          rp < mask.size() && mask[rp] == ')') {
+        sites->push_back({.start = pos, .end = me, .mode = mode});
+      }
     }
-    const size_t after_mode = skip_ws(mode_end);
-    if (after_mode < mask.size() && mask[after_mode] == ')') {
-      sites->push_back(WindowFrameExcludeSite{
-          .start = pos, .end = mode_end, .mode = std::move(mode)});
-      pos = mode_end;
-      continue;
-    }
-    pos = mode_end;
+    pos = me == kNpos ? after : me;
   }
   if (sites->empty()) {
     return false;
   }
-  *out_rewritten = std::string(sql);
-  for (const WindowFrameExcludeSite& site : *sites) {
-    for (size_t i = site.start; i < site.end; ++i) {
-      (*out_rewritten)[i] = ' ';
-    }
+  out_rewritten->assign(sql);
+  for (const auto& s : *sites) {
+    std::fill_n(out_rewritten->data() + s.start, s.end - s.start, ' ');
   }
   *out_mask = mask;
   return true;
 }
 
 bool InjectWindowFrameExclusions(
-    std::string& ast, std::string_view mask,
+    string& ast, string_view mask,
     const std::vector<WindowFrameExcludeSite>& sites) {
   struct FrameNode {
     size_t line_end{0};
@@ -3565,74 +2049,51 @@ bool InjectWindowFrameExclusions(
     bool used{false};
   };
   std::vector<FrameNode> frames;
-  size_t line_start = 0;
-  while (line_start < ast.size()) {
-    const size_t line_end = ast.find('\n', line_start);
-    const size_t end = line_end == std::string::npos ? ast.size() : line_end;
-    const size_t indent_pos = ast.find_first_not_of(' ', line_start);
-    if (indent_pos < end) {
-      const std::string_view line(ast.data() + indent_pos, end - indent_pos);
-      if (line.starts_with("WindowFrame") &&
-          (line.size() == 11 || line[11] == '(' || line[11] == ' ')) {
-        const size_t open = line.rfind(" [");
-        if (open != std::string_view::npos && line.back() == ']') {
-          const size_t dash = line.rfind('-', line.size() - 2);
-          if (dash != std::string_view::npos && dash > open + 2) {
-            size_t parsed_end = 0;
-            const char* first = line.data() + dash + 1;
-            const char* last = line.data() + line.size() - 1;
-            const auto res = std::from_chars(first, last, parsed_end);
-            if (res.ec == std::errc() && res.ptr == last) {
-              frames.push_back(FrameNode{.line_end = end,
-                                         .indent = indent_pos - line_start,
-                                         .f_end = parsed_end,
-                                         .used = false});
-            }
-          }
-        }
+  ForEachLine(ast, [&](string_view raw, size_t, size_t end) {
+    const size_t indent = raw.find_first_not_of(' ');
+    if (indent == kNpos) {
+      return true;
+    }
+    const string_view line = raw.substr(indent);
+    const size_t open = line.rfind(" [");
+    if (!line.starts_with("WindowFrame") ||
+        (line.size() != 11 && line[11] != '(' && line[11] != ' ') ||
+        open == kNpos || line.back() != ']') {
+      return true;
+    }
+    const size_t dash = line.rfind('-', line.size() - 2);
+    size_t f_end = 0;
+    const char* last = line.data() + line.size() - 1;
+    if (dash != kNpos && dash > open + 2) {
+      const auto r = std::from_chars(line.data() + dash + 1, last, f_end);
+      if (r.ec == std::errc() && r.ptr == last) {
+        frames.push_back({end, indent, f_end, false});
       }
     }
-    if (line_end == std::string::npos) {
-      break;
-    }
-    line_start = line_end + 1;
-  }
+    return true;
+  });
 
-  std::vector<std::pair<size_t, std::string>> insertions;
-  insertions.reserve(sites.size());
-  for (const WindowFrameExcludeSite& site : sites) {
-    FrameNode* matched = nullptr;
-    for (FrameNode& frame : frames) {
-      if (frame.used || frame.f_end > site.start) {
-        continue;
-      }
-      bool only_ws = true;
-      for (size_t i = frame.f_end; i < site.start; ++i) {
-        if (std::isspace(static_cast<unsigned char>(mask[i])) == 0) {
-          only_ws = false;
-          break;
-        }
-      }
-      if (only_ws) {
-        matched = &frame;
-        break;
-      }
-    }
-    if (matched == nullptr) {
+  std::vector<std::pair<size_t, string>> ins;
+  ins.reserve(sites.size());
+  for (const auto& site : sites) {
+    auto it =
+        std::find_if(frames.begin(), frames.end(), [&](const FrameNode& f) {
+          return !f.used && f.f_end <= site.start &&
+                 SkipChars(mask, f.f_end, kAsciiWs, site.start) == site.start;
+        });
+    if (it == frames.end()) {
       return false;
     }
-    matched->used = true;
-    insertions.emplace_back(matched->line_end,
-                            std::string(matched->indent + 2, ' ') +
-                                "WindowFrameExclusion(" + site.mode + ")\n");
+    it->used = true;
+    string node(it->indent + 2, ' ');
+    node.append("WindowFrameExclusion(").append(site.mode).append(")\n");
+    ins.emplace_back(it->line_end, std::move(node));
   }
-  std::sort(
-      insertions.begin(), insertions.end(),
-      [](const auto& lhs, const auto& rhs) { return lhs.first > rhs.first; });
-  for (const auto& [pos, text] : insertions) {
+  std::sort(ins.begin(), ins.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+  for (const auto& [pos, text] : ins) {
     if (pos == ast.size()) {
-      ast.push_back('\n');
-      ast.append(text);
+      ast.append(1, '\n').append(text);
     } else {
       ast.insert(pos + 1, text);
     }
@@ -3640,94 +2101,119 @@ bool InjectWindowFrameExclusions(
   return true;
 }
 
-GoogleSqlParseResult ParseRawSubprocessWithWindowExclude(std::string_view sql) {
-  std::string rewritten;
-  std::string mask;
+Result ParseRawWithWindowExclude(string_view sql) {
+  string rewritten;
+  string mask;
   std::vector<WindowFrameExcludeSite> sites;
   if (!ExtractWindowFrameExclusions(sql, &rewritten, &mask, &sites)) {
     return ParseRawSubprocess(sql);
   }
-  GoogleSqlParseResult res = ParseRawSubprocess(rewritten);
-  if (!res.ok) {
-    return res;
-  }
-  if (!InjectWindowFrameExclusions(res.ast, mask, sites)) {
-    return {.ok = false,
-            .ast = {},
-            .source_sql = {},
-            .error =
-                "ERROR: Syntax error: Window frame EXCLUDE requires a window "
-                "frame",
-            .retryable = false};
+  Result res = ParseRawSubprocess(rewritten);
+  if (res.ok && !InjectWindowFrameExclusions(res.ast, mask, sites)) {
+    return Fail(
+        "ERROR: Syntax error: Window frame EXCLUDE requires a window frame");
   }
   return res;
 }
 
-GoogleSqlParseResult ParseViaSubprocess(  // NOLINT(misc-no-recursion)
-    std::string_view sql, size_t depth = 0) {
-  if (depth > kMaxDistinctOnDepth) {
-    return {.ok = false,
-            .ast = {},
-            .source_sql = {},
-            .error = "ERROR: DISTINCT ON nesting depth exceeds limit",
-            .retryable = false};
+// Attaches `WithTies` to the shallowest real `LimitOffset` node, skipping
+// continuation lines of multiline string/bytes literals.
+void InjectWithTies(string& ast) {
+  auto next_line = [&](size_t from) {
+    const size_t nl = ast.find('\n', from);
+    return nl == kNpos ? ast.size() : nl + 1;
+  };
+  auto skip_literal = [&](size_t start, size_t end) -> size_t {
+    const size_t first = SkipChars(ast, start, " ", end);
+    const string_view label(ast.data() + first, end - first);
+    if (!label.starts_with("StringLiteral(") &&
+        !label.starts_with("StringLiteralComponent(") &&
+        !label.starts_with("BytesLiteral(") &&
+        !label.starts_with("BytesLiteralComponent(")) {
+      return kNpos;
+    }
+    size_t cur = first + label.find('(') + 1;
+    bool raw = false;
+    while (cur < end && (IsR(ast[cur]) || IsB(ast[cur]))) {
+      raw = raw || IsR(ast[cur]);
+      ++cur;
+    }
+    if (cur == end) {
+      return end >= ast.size() ? ast.size() : next_line(end + 1);
+    }
+    if (!IsQuote(ast[cur])) {
+      return kNpos;
+    }
+    const size_t close = ScanQuotedEnd(ast, cur, raw, true);
+    return close == kNpos ? ast.size()
+                          : (close <= end ? kNpos : next_line(close));
+  };
+  size_t limit_pos = kNpos;
+  size_t limit_indent = std::numeric_limits<size_t>::max();
+  for (size_t start = 0; start < ast.size();) {
+    const size_t nl = ast.find('\n', start);
+    const size_t end = nl == kNpos ? ast.size() : nl;
+    if (const size_t next = skip_literal(start, end); next != kNpos) {
+      start = next;
+      continue;
+    }
+    const size_t ind = SkipChars(ast, start, " ", end);
+    if (ind < end && ind > start && ast.compare(ind, 11, "LimitOffset") == 0 &&
+        (ind + 11 == end || ast[ind + 11] == ' ') &&
+        ind - start < limit_indent) {
+      limit_pos = ind;
+      limit_indent = ind - start;
+    }
+    start = nl == kNpos ? ast.size() : nl + 1;
   }
-  if (const auto now = std::chrono::steady_clock::now();
-      IsStatementTimedOut(now)) {
+  if (const size_t nl = limit_pos == kNpos ? kNpos : ast.find('\n', limit_pos);
+      nl != kNpos) {
+    ast.insert(nl + 1, string(limit_indent + 2, ' ') + "WithTies\n");
+  }
+}
+
+Result ParseViaSubprocess(string_view sql, size_t depth = 0) {
+  constexpr const char* kDepthErr =
+      "ERROR: DISTINCT ON nesting depth exceeds limit";
+  if (depth > kMaxDistinctOnDepth) {
+    return Fail(kDepthErr);
+  }
+  if (const auto now = Clock::now(); IsStatementTimedOut(now)) {
     return TimeoutFailure(now);
   }
-  std::string current_sql = NormalizeAtTimeZone(NormalizeCreateTableEngine(
+  string cur = NormalizeAtTimeZone(NormalizeCreateTableEngine(
       NormalizeCaseInsensitiveLike(NormalizeGroupByDistinct(sql))));
 
-  size_t dist_start = 0;
-  size_t dist_end = 0;
-  std::string distinct_keys;
-  if (ExtractDistinctOn(current_sql, &dist_start, &dist_end, &distinct_keys)) {
+  size_t ds = 0;
+  size_t de = 0;
+  string keys;
+  if (ExtractDistinctOn(cur, &ds, &de, &keys)) {
     if (depth >= kMaxDistinctOnDepth) {
-      return {.ok = false,
-              .ast = {},
-              .source_sql = {},
-              .error = "ERROR: DISTINCT ON nesting depth exceeds limit",
-              .retryable = false};
+      return Fail(kDepthErr);
     }
-    std::string main_sql = current_sql.substr(0, dist_start) + "DISTINCT " +
-                           current_sql.substr(dist_end);
-    GoogleSqlParseResult main_res = ParseViaSubprocess(main_sql, depth + 1);
+    string main_sql = cur.substr(0, ds) + "DISTINCT " + cur.substr(de);
+    Result main_res = ParseViaSubprocess(main_sql, depth + 1);
     if (!main_res.ok) {
       return main_res;
     }
-    if (const auto now = std::chrono::steady_clock::now();
-        IsStatementTimedOut(now)) {
+    if (const auto now = Clock::now(); IsStatementTimedOut(now)) {
       return TimeoutFailure(now);
     }
-    GoogleSqlParseResult keys_res =
-        ParseViaSubprocess("SELECT " + distinct_keys + ";", depth + 1);
+    Result keys_res = ParseViaSubprocess("SELECT " + keys + ";", depth + 1);
     if (!keys_res.ok) {
-      // A malformed DISTINCT ON key list is a parse error, not a silent
-      // downgrade to plain DISTINCT (which would run different semantics).
       return keys_res;
     }
-
-    // Locate the SELECT keyword that owns this DISTINCT ON (the text before
-    // dist_start is unchanged in main_sql, so its offset matches the dump
-    // span of the owning Select node even when it is nested).
-    std::optional<size_t> owner_select;
-    {
-      const std::string mask = ToLowerCopy(MaskLiteralsAndComments(main_sql));
-      size_t p = dist_start;
-      while (p > 0 &&
-             std::isspace(static_cast<unsigned char>(mask[p - 1])) != 0) {
-        --p;
-      }
-      if (p >= 6 && mask.compare(p - 6, 6, "select") == 0 &&
-          (p == 6 ||
-           (std::isalnum(static_cast<unsigned char>(mask[p - 7])) == 0 &&
-            mask[p - 7] != '_'))) {
-        owner_select = p - 6;
-      }
-    }
+    // Text before `ds` is unchanged, so the owning SELECT offset matches the
+    // AST dump span even for nested DISTINCT ON.
+    const string mask = AsciiToLower(MaskLiteralsAndComments(main_sql));
+    const size_t p = SkipCharsBack(mask, ds);
+    const std::optional<size_t> owner =
+        (p >= 6 && mask.compare(p - 6, 6, "select") == 0 &&
+         (p == 6 || !IsIdent(mask[p - 7], false)))
+            ? std::optional<size_t>(p - 6)
+            : std::nullopt;
     if (!frontend_detail::InjectDistinctOnKeys(main_res.ast, keys_res.ast,
-                                               owner_select)) {
+                                               owner)) {
       main_res.ok = false;
       main_res.ast.clear();
       main_res.error = "cannot preserve DISTINCT ON: unrecognized parser AST";
@@ -3735,483 +2221,266 @@ GoogleSqlParseResult ParseViaSubprocess(  // NOLINT(misc-no-recursion)
     return main_res;
   }
 
-  std::string rewritten_fetch;
+  string rewritten;
   bool with_ties = false;
-  if (ExtractFetchWithTies(current_sql, &rewritten_fetch, &with_ties)) {
-    GoogleSqlParseResult res =
-        ParseRawSubprocessWithWindowExclude(rewritten_fetch);
-    if (!res.ok) {
-      return res;
-    }
-    if (with_ties) {
-      // The FETCH prepass rewrites only the outer clause. The AST dump is
-      // depth-first, so its last LimitOffset can belong to a nested query.
-      // Choose the shallowest real LimitOffset node, skipping continuation
-      // lines of multiline string/bytes literals so literal text like a
-      // column-0 `LimitOffset` line cannot impersonate an AST node.
-      auto ast_literal_continues = [](std::string_view label) {
-        const size_t first = label.find_first_not_of(' ');
-        if (first == std::string_view::npos) {
-          return false;
-        }
-        label.remove_prefix(first);
-        if (!label.starts_with("StringLiteral(") &&
-            !label.starts_with("StringLiteralComponent(") &&
-            !label.starts_with("BytesLiteral(") &&
-            !label.starts_with("BytesLiteralComponent(")) {
-          return false;
-        }
-        size_t cursor = label.find('(') + 1;
-        bool raw_prefix = false;
-        while (cursor < label.size() &&
-               (label[cursor] == 'r' || label[cursor] == 'R' ||
-                label[cursor] == 'b' || label[cursor] == 'B')) {
-          raw_prefix =
-              raw_prefix || label[cursor] == 'r' || label[cursor] == 'R';
-          ++cursor;
-        }
-        if (cursor >= label.size()) {
-          return true;
-        }
-        const char quote = label[cursor];
-        if (quote != '\'' && quote != '"') {
-          return false;
-        }
-        const bool triple = cursor + 2 < label.size() &&
-                            label[cursor + 1] == quote &&
-                            label[cursor + 2] == quote;
-        cursor += triple ? 3 : 1;
-        for (; cursor < label.size(); ++cursor) {
-          if (!raw_prefix && label[cursor] == '\\') {
-            ++cursor;
-          } else if (label[cursor] == quote &&
-                     (!triple || (cursor + 2 < label.size() &&
-                                  label[cursor + 1] == quote &&
-                                  label[cursor + 2] == quote))) {
-            return false;
-          }
-        }
-        return true;
-      };
-      size_t limit_pos = std::string::npos;
-      size_t limit_indent = std::numeric_limits<size_t>::max();
-      size_t line_start = 0;
-      while (line_start < res.ast.size()) {
-        const size_t line_end = res.ast.find('\n', line_start);
-        const size_t end =
-            line_end == std::string::npos ? res.ast.size() : line_end;
-        std::string_view line(res.ast.data() + line_start, end - line_start);
-        if (ast_literal_continues(line)) {
-          std::string logical(line);
-          size_t next_start =
-              line_end == std::string::npos ? res.ast.size() : line_end + 1;
-          while (ast_literal_continues(logical) &&
-                 next_start < res.ast.size()) {
-            const size_t next_end = res.ast.find('\n', next_start);
-            const size_t seg_end =
-                next_end == std::string::npos ? res.ast.size() : next_end;
-            logical.push_back('\n');
-            logical.append(res.ast.data() + next_start, seg_end - next_start);
-            next_start =
-                next_end == std::string::npos ? res.ast.size() : next_end + 1;
-          }
-          line_start = next_start;
-          continue;
-        }
-        const size_t indent = res.ast.find_first_not_of(' ', line_start);
-        const bool is_limit_offset =
-            indent < end && indent > line_start &&
-            res.ast.compare(indent, 11, "LimitOffset") == 0 &&
-            (indent + 11 == end || res.ast[indent + 11] == ' ');
-        if (is_limit_offset && indent - line_start < limit_indent) {
-          limit_pos = indent;
-          limit_indent = indent - line_start;
-        }
-        if (line_end == std::string::npos) {
-          break;
-        }
-        line_start = line_end + 1;
-      }
-      if (limit_pos != std::string::npos) {
-        size_t limit_line_end = res.ast.find('\n', limit_pos);
-        if (limit_line_end != std::string::npos) {
-          res.ast.insert(limit_line_end + 1,
-                         std::string(limit_indent + 2, ' ') + "WithTies\n");
-        }
-      }
-    }
-    res.source_sql = std::move(rewritten_fetch);
-    return res;
-  }
-
-  GoogleSqlParseResult res = ParseRawSubprocessWithWindowExclude(current_sql);
+  const bool is_fetch = ExtractFetchWithTies(cur, &rewritten, &with_ties);
+  string& target = is_fetch ? rewritten : cur;
+  Result res = ParseRawWithWindowExclude(target);
   if (res.ok) {
-    res.source_sql = std::move(current_sql);
+    if (is_fetch && with_ties) {
+      InjectWithTies(res.ast);
+    }
+    res.source_sql = std::move(target);
   }
   return res;
 }
 
-#endif  // TINYLAMB_GOOGLESQL_EXECUTABLE
+#endif  // GOOGLESQL_FRONTEND_ENABLED
 
 }  // namespace
 
-size_t GoogleSqlFrontend::CachedStatementCountForTest() {
-#if defined(TINYLAMB_GOOGLESQL_EXECUTABLE) && \
-    (defined(TINYLAMB_OS_POSIX) || defined(TINYLAMB_OS_WINDOWS))
-  return ParseCacheState::Instance().CachedStatementCount();
-#else
-  return 0;
-#endif
-}
-
-size_t GoogleSqlFrontend::CachedBytesForTest() {
-#if defined(TINYLAMB_GOOGLESQL_EXECUTABLE) && \
-    (defined(TINYLAMB_OS_POSIX) || defined(TINYLAMB_OS_WINDOWS))
-  return ParseCacheState::Instance().CachedBytes();
-#else
-  return 0;
-#endif
-}
-
-void GoogleSqlFrontend::ClearParseCacheForTest() {
-#if defined(TINYLAMB_GOOGLESQL_EXECUTABLE) && \
-    (defined(TINYLAMB_OS_POSIX) || defined(TINYLAMB_OS_WINDOWS))
-  ParseCacheState::Instance().Clear();
-#endif
-}
-
 std::string frontend_detail::CreateAutoZygoteTempDir() {
 #ifdef TINYLAMB_OS_POSIX
-  std::string tmpl = "/tmp/tinylamb-gsql-" + std::to_string(::getuid()) + "-" +
-                     std::to_string(::getpid()) + "-XXXXXX";
-  if (::mkdtemp(tmpl.data()) == nullptr) {
-    return {};
-  }
-  return tmpl;
+  string tmpl = "/tmp/tinylamb-gsql-" + std::to_string(::getuid()) + "-" +
+                std::to_string(::getpid()) + "-XXXXXX";
+  return ::mkdtemp(tmpl.data()) == nullptr ? string{} : tmpl;
 #else
   return {};
-#endif
-}
-
-size_t GoogleSqlFrontend::ParseCachePerShardLimitForTest(const char* env) {
-#if defined(TINYLAMB_GOOGLESQL_EXECUTABLE) && \
-    (defined(TINYLAMB_OS_POSIX) || defined(TINYLAMB_OS_WINDOWS))
-  return ParseMaxCachedStatementsPerShard(env);
-#else
-  (void)env;
-  return 0;
 #endif
 }
 
 bool frontend_detail::InjectDistinctOnKeys(
     std::string& ast, const std::string& keys_ast,
     std::optional<size_t> select_offset) {
-  size_t select_pos = std::string::npos;
+  size_t sel_pos = kNpos;
   if (select_offset.has_value()) {
-    // Nested DISTINCT ON (derived table, CTE body, UNION branch): attach the
-    // keys to exactly the Select whose source span starts at the owning
-    // SELECT keyword, never to whichever Select the dump lists first.
-    // Dump lines look like "Select [s-e]" or "Select(distinct=true) [s-e]".
-    const std::string span = " [" + std::to_string(*select_offset) + "-";
-    for (size_t at = ast.find(span); at != std::string::npos;
-         at = ast.find(span, at + 1)) {
-      size_t line_start = ast.rfind('\n', at);
-      line_start = line_start == std::string::npos ? 0 : line_start + 1;
-      while (line_start < at && ast[line_start] == ' ') {
-        ++line_start;
-      }
-      const std::string_view head(ast.data() + line_start, at - line_start);
+    const string span = " [" + std::to_string(*select_offset) + "-";
+    for (size_t at = ast.find(span); at != kNpos; at = ast.find(span, at + 1)) {
+      const size_t nl = ast.rfind('\n', at);
+      const size_t start =
+          std::min(ast.find_first_not_of(' ', nl == kNpos ? 0 : nl + 1), at);
+      const string_view head(ast.data() + start, at - start);
       if (head == "Select" ||
-          (head.starts_with("Select(") && head.ends_with(")"))) {
-        select_pos = line_start;
+          (head.starts_with("Select(") && head.ends_with(')'))) {
+        sel_pos = start;
         break;
       }
     }
-    if (select_pos == std::string::npos) {
-      return false;
-    }
-  }
-  for (const char* pattern : {"Select(", "Select [", "Select\n", "Select "}) {
-    if (select_pos != std::string::npos) {
-      break;
-    }
-    size_t found = ast.find(pattern);
-    if (found != std::string::npos) {
-      select_pos = found;
-      break;
-    }
-  }
-  if (select_pos != std::string::npos) {
-    size_t sel_line_start = ast.rfind('\n', select_pos);
-    sel_line_start =
-        (sel_line_start == std::string::npos) ? 0 : sel_line_start + 1;
-    size_t select_indent = 0;
-    while (sel_line_start + select_indent < ast.size() &&
-           ast[sel_line_start + select_indent] == ' ') {
-      ++select_indent;
-    }
-
-    bool has_key = false;
-    std::string distinct_on_block =
-        std::string(select_indent + 2, ' ') + "DistinctOn\n";
-    size_t select_list_pos = keys_ast.find("SelectList");
-    if (select_list_pos != std::string::npos) {
-      size_t sl_line_start = keys_ast.rfind('\n', select_list_pos);
-      sl_line_start =
-          (sl_line_start == std::string::npos) ? 0 : sl_line_start + 1;
-      size_t sl_indent = 0;
-      while (sl_line_start + sl_indent < keys_ast.size() &&
-             keys_ast[sl_line_start + sl_indent] == ' ') {
-        ++sl_indent;
-      }
-
-      size_t next_line = keys_ast.find('\n', select_list_pos);
-      if (next_line != std::string::npos) {
-        ++next_line;
-        while (next_line < keys_ast.size()) {
-          size_t cur_end = keys_ast.find('\n', next_line);
-          if (cur_end == std::string::npos) {
-            cur_end = keys_ast.size();
-          }
-          std::string line = keys_ast.substr(next_line, cur_end - next_line);
-          size_t sp = 0;
-          while (sp < line.size() && line[sp] == ' ') {
-            ++sp;
-          }
-          if (sp <= sl_indent && !line.empty()) {
-            break;
-          }
-          if (!line.empty()) {
-            has_key = true;
-            size_t rel = sp - sl_indent;
-            distinct_on_block += std::string(select_indent + 2 + rel, ' ') +
-                                 line.substr(sp) + "\n";
-          }
-          next_line = cur_end + 1;
-        }
+  } else {
+    for (const char* pat : {"Select(", "Select [", "Select\n", "Select "}) {
+      if (const size_t found = ast.find(pat); found != kNpos) {
+        sel_pos = found;
+        break;
       }
     }
-
-    size_t select_line_end = ast.find('\n', select_pos);
-    if (select_line_end != std::string::npos && has_key) {
-      ast.insert(select_line_end + 1, distinct_on_block);
+  }
+  const size_t sel_nl = sel_pos == kNpos ? kNpos : ast.find('\n', sel_pos);
+  const size_t sl_pos = keys_ast.find("SelectList");
+  const size_t sl_nl = sl_pos == kNpos ? kNpos : keys_ast.find('\n', sl_pos);
+  if (sel_nl == kNpos || sl_nl == kNpos) {
+    return false;
+  }
+  const size_t sel_indent = LineIndentAt(ast, sel_pos);
+  const size_t sl_indent = LineIndentAt(keys_ast, sl_pos);
+  string block = string(sel_indent + 2, ' ') + "DistinctOn\n";
+  bool has_key = false;
+  ForEachLine(string_view(keys_ast).substr(sl_nl + 1), [&](string_view line,
+                                                           size_t, size_t) {
+    if (line.empty()) {
       return true;
     }
+    const size_t sp = std::min(line.find_first_not_of(' '), line.size());
+    if (sp <= sl_indent) {
+      return false;
+    }
+    has_key = true;
+    block.append(sel_indent + 2 + (sp - sl_indent), ' ')
+        .append(line.substr(sp))
+        .push_back('\n');
+    return true;
+  });
+  if (!has_key) {
+    return false;
   }
-  return false;
+  ast.insert(sel_nl + 1, block);
+  return true;
 }
 
+#if GOOGLESQL_FRONTEND_ENABLED
+
+size_t GoogleSqlFrontend::CachedStatementCountForTest() {
+  return ParseCacheState::Instance().SumShards(
+      [](const ParseShard& s) { return s.positive_lru.size(); });
+}
+size_t GoogleSqlFrontend::CachedBytesForTest() {
+  return ParseCacheState::Instance().SumShards([](const ParseShard& s) {
+    return s.cached_bytes + s.negative_key_bytes;
+  });
+}
+void GoogleSqlFrontend::ClearParseCacheForTest() {
+  ParseCacheState::Instance().Clear();
+}
+size_t GoogleSqlFrontend::ParseCachePerShardLimitForTest(const char* env) {
+  return ParseMaxCachedStatementsPerShard(env);
+}
 bool GoogleSqlFrontend::Available() {
-#if defined(TINYLAMB_GOOGLESQL_EXECUTABLE) && defined(TINYLAMB_OS_POSIX)
-  // Use the same runtime-resolved path as spawns (env override / installed
-  // binary); the compile-time default may not exist in the current tree.
-  return access(ResolveGoogleSqlExecutable().c_str(), X_OK) == 0;
-#elif defined(TINYLAMB_GOOGLESQL_EXECUTABLE) && defined(TINYLAMB_OS_WINDOWS)
-  std::error_code ec;
-  return std::filesystem::exists(ResolveGoogleSqlExecutable(), ec);
+#ifdef TINYLAMB_OS_POSIX
+  return ::access(ResolveGoogleSqlExecutable().c_str(), X_OK) == 0;
 #else
-  return false;
+  std::error_code ec;
+  return fs::exists(ResolveGoogleSqlExecutable(), ec);
 #endif
 }
 
 GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
-#if defined(TINYLAMB_GOOGLESQL_EXECUTABLE) && \
-    (defined(TINYLAMB_OS_POSIX) || defined(TINYLAMB_OS_WINDOWS))
-  // Zero-copy, zero-stat lookup path: probe the sharded cache using a
-  // string_view pair before running any SQL copy, JSON_TABLE scan, or stat().
-  std::string_view bin_id = CachedParserBinaryIdentityView();
-  ParseCacheKeyView key_view{.bin_id = bin_id, .sql = sql};
-  ParseShard& shard = ShardFor(key_view);
-  std::unique_lock cache_lock(shard.mutex);
-  const auto stmt_deadline = ThreadStatementDeadline();
-  if (stmt_deadline.has_value()) {
-    if (!shard.parse_finished.wait_until(cache_lock, *stmt_deadline, [&] {
-          return !shard.pending.contains(key_view);
-        })) {
-      return TimeoutFailure(std::chrono::steady_clock::now());
-    }
-  } else {
-    shard.parse_finished.wait(
-        cache_lock, [&] { return !shard.pending.contains(key_view); });
+  // Zero-copy, zero-stat lookup path before any SQL copy or JSON_TABLE scan.
+  const string_view bin_id = CachedParserBinaryIdentityView();
+  const ParseCacheKeyView key_view{bin_id, sql};
+  ParseShard& shard = ParseCacheState::Instance().ShardFor(key_view);
+  std::unique_lock lock(shard.mutex);
+  const auto stmt_dl = ThreadStatementDeadline();
+  if (!WaitWithDeadline(shard.parse_finished, lock, stmt_dl,
+                        [&] { return !shard.pending.contains(key_view); })) {
+    return TimeoutFailure(Clock::now());
   }
-  const size_t max_per_shard = MaxCachedStatementsPerShard();
-  const auto neg_ttl = NegativeCacheTtlSeconds();
-  const auto now = std::chrono::steady_clock::now();
-  {
-    const auto cached = shard.positive_index.find(key_view);
-    if (cached != shard.positive_index.end()) {
-      shard.positive_lru.splice(shard.positive_lru.begin(), shard.positive_lru,
-                                cached->second);
-      return {.ok = true,
-              .ast = cached->second->entry.ast,
-              .source_sql = cached->second->entry.source_sql,
-              .error = {}};
-    }
-    const auto failed = shard.negative_cache.find(key_view);
-    if (failed != shard.negative_cache.end()) {
-      if (now - failed->second.failed_at < neg_ttl) {
-        return {.ok = false,
-                .ast = {},
-                .source_sql = {},
-                .error = "GoogleSQL parse failed (recently cached)"};
-      }
-      const size_t expired_bytes = failed->second.charged_bytes;
-      shard.negative_key_bytes -=
-          std::min(shard.negative_key_bytes, expired_bytes);
-      shard.negative_cache.erase(failed);
-      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                            expired_bytes);
-    }
+  static const size_t kMaxPerShard = ParseMaxCachedStatementsPerShard(
+      platform::GetEnv("TINYLAMB_PARSE_CACHE_SIZE"));
+  static const seconds kNegTtl = ParsePositiveSecondsEnv(
+      "TINYLAMB_NEGATIVE_CACHE_TTL_SEC", kNegativeCacheTtl);
+  const auto now = Clock::now();
+  if (const auto it = shard.positive_index.find(key_view);
+      it != shard.positive_index.end()) {
+    shard.positive_lru.splice(shard.positive_lru.begin(), shard.positive_lru,
+                              it->second);
+    return {.ok = true,
+            .ast = it->second->ast,
+            .source_sql = it->second->source_sql,
+            .error = {}};
   }
-
-  // Cache miss: reject unsupported JSON_TABLE before spawning a parser child
-  // (fast zero-alloc case-insensitive precheck inside ContainsJsonTableCall).
+  if (const auto it = shard.negative_cache.find(key_view);
+      it != shard.negative_cache.end()) {
+    if (now - it->second.failed_at < kNegTtl) {
+      return Fail("GoogleSQL parse failed (recently cached)");
+    }
+    ParseCacheState::EvictNegativeLocked(shard, it);
+  }
   if (ContainsJsonTableCall(sql)) {
-    return {.ok = false,
-            .ast = {},
-            .source_sql = {},
-            .error = "JSON_TABLE is not implemented",
-            .retryable = false,
-            .not_implemented = true};
+    return Fail("JSON_TABLE is not implemented", false, true);
   }
   if (IsStatementTimedOut(now)) {
     return TimeoutFailure(now);
   }
 
-  // Materialize an owning key only on cache miss and erase from pending on
-  // scope exit, including when parsing or cache insertion throws.
-  ParseCacheKey cache_key{.bin_id = std::string(bin_id),
-                          .sql = std::string(sql)};
-  shard.pending.insert(cache_key);
-  const UnwindGuard finish_parse([&] {
-    if (!cache_lock.owns_lock()) {
-      cache_lock.lock();
+  ParseCacheKey key{string(bin_id), string(sql)};
+  shard.pending.insert(key);
+  const UnwindGuard finish([&] {
+    if (!lock.owns_lock()) {
+      lock.lock();
     }
-    shard.pending.erase(cache_key);
-    cache_lock.unlock();
+    shard.pending.erase(key);
+    lock.unlock();
     shard.parse_finished.notify_all();
   });
-  cache_lock.unlock();
-  GoogleSqlParseResult parsed;
+  lock.unlock();
+
+  Result parsed;
   {
-    ScopedParseSlot process_slot(stmt_deadline);
-    if (!process_slot.Acquired()) {
-      return TimeoutFailure(std::chrono::steady_clock::now());
+    if (!parse_process_slots.TryAcquire(stmt_dl)) {
+      return TimeoutFailure(Clock::now());
     }
+    const UnwindGuard release_slot([] { parse_process_slots.Release(); });
     parsed = ParseViaSubprocess(sql);
   }
-  const ParseCacheKeyView cache_key_view{.bin_id = cache_key.bin_id,
-                                         .sql = cache_key.sql};
+
+  const ParseCacheKeyView kv{key.bin_id, key.sql};
+  auto& budget = ProcessMemoryBudget::Global();
+  auto evict_and_reserve = [&](const auto& c, const size_t& used, size_t cap,
+                               size_t bytes, auto&& evict) {
+    while (!c.empty() && (c.size() >= kMaxPerShard || used > cap - bytes)) {
+      evict();
+    }
+    return budget.TryReserveNoFault(MemoryPoolKind::kColumnar, bytes);
+  };
   if (parsed.ok) {
-    const size_t entry_bytes =
-        cache_key.ByteSize() + parsed.ast.size() + parsed.source_sql.size();
-    if (entry_bytes > kMaxParseCacheBytesPerShard) {
+    const size_t bytes =
+        key.ByteSize() + parsed.ast.size() + parsed.source_sql.size();
+    if (bytes > kMaxParseCacheBytesPerShard) {
       return parsed;
     }
-    cache_lock.lock();
-    if (shard.positive_index.find(cache_key_view) !=
-        shard.positive_index.end()) {
-      return parsed;
-    }
-    const size_t spare = kMaxParseCacheBytesPerShard - entry_bytes;
-    while (!shard.positive_lru.empty() &&
-           (shard.positive_lru.size() >= max_per_shard ||
-            shard.cached_bytes > spare)) {
-      ParseCacheState::EvictPositiveVictimLocked(
-          shard, std::prev(shard.positive_lru.end()));
-    }
-    // Budget cache growth against ProcessMemoryBudget::Global() (kColumnar);
-    // never fail Parse() when memory is tight — just return uncached.
-    if (!ProcessMemoryBudget::Global().TryReserveNoFault(
-            MemoryPoolKind::kColumnar, entry_bytes)) {
+    lock.lock();
+    if (shard.positive_index.contains(kv) ||
+        !evict_and_reserve(shard.positive_lru, shard.cached_bytes,
+                           kMaxParseCacheBytesPerShard, bytes, [&] {
+                             ParseCacheState::EvictPositiveLocked(
+                                 shard, std::prev(shard.positive_lru.end()));
+                           })) {
       return parsed;
     }
     bool pushed = false;
-    try {
-      shard.positive_lru.push_front(PositiveCacheEntry{
-          .key = cache_key,
-          .entry = CachedParseEntry{.ast = parsed.ast,
-                                    .source_sql = parsed.source_sql},
-          .charged_bytes = entry_bytes});
-      pushed = true;
-      const auto entry_it = shard.positive_lru.begin();
-      const ParseCacheKeyView stored_view{.bin_id = entry_it->key.bin_id,
-                                          .sql = entry_it->key.sql};
-      shard.positive_index.emplace(stored_view, entry_it);
-    } catch (...) {
+    UnwindGuard rollback([&] {
       if (pushed) {
         shard.positive_lru.pop_front();
       }
-      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                            entry_bytes);
-      throw;
-    }
-    shard.cached_bytes += entry_bytes;
-  } else {
-    const size_t key_bytes = cache_key.ByteSize();
-    if (key_bytes > kMaxParseCacheKeyBytesPerShard) {
-      return parsed;
-    }
-    cache_lock.lock();
-    // Negative-cache the parser's explicit syntax verdict. A diagnostic about
-    // a resource failure may also start with "ERROR:" and need an immediate
-    // retry after the resource becomes available.
-    const std::string_view diagnostic = ParserErrorLine(parsed.error);
-    if (!parsed.retryable &&
-        (diagnostic.starts_with("ERROR: INVALID_ARGUMENT: Syntax error:") ||
-         diagnostic.starts_with("ERROR: Syntax error:") ||
-         diagnostic.starts_with("Syntax error:"))) {
-      const auto failed_at = std::chrono::steady_clock::now();
-      if (const auto existing = shard.negative_cache.find(cache_key_view);
-          existing != shard.negative_cache.end()) {
-        existing->second.failed_at = failed_at;
-        return parsed;
-      }
-      const size_t spare = kMaxParseCacheKeyBytesPerShard - key_bytes;
-      while (!shard.negative_cache.empty() &&
-             (shard.negative_cache.size() >= max_per_shard ||
-              shard.negative_key_bytes > spare)) {
-        const auto victim = shard.negative_cache.begin();
-        const size_t victim_bytes = victim->second.charged_bytes;
-        shard.negative_cache.erase(victim);
-        shard.negative_key_bytes -=
-            std::min(shard.negative_key_bytes, victim_bytes);
-        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                              victim_bytes);
-      }
-      if (!ProcessMemoryBudget::Global().TryReserveNoFault(
-              MemoryPoolKind::kColumnar, key_bytes)) {
-        return parsed;
-      }
-      bool inserted = false;
-      try {
-        const auto [it, ok_ins] = shard.negative_cache.emplace(
-            cache_key, NegativeCacheEntry{.failed_at = failed_at,
-                                          .charged_bytes = key_bytes});
-        inserted = ok_ins;
-        if (!ok_ins) {
-          it->second.failed_at = failed_at;
-        }
-      } catch (...) {
-        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                              key_bytes);
-        throw;
-      }
-      if (inserted) {
-        shard.negative_key_bytes += key_bytes;
-      } else {
-        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                              key_bytes);
-      }
-    }
+      budget.Release(MemoryPoolKind::kColumnar, bytes);
+    });
+    shard.positive_lru.push_front({key, parsed.ast, parsed.source_sql, bytes});
+    pushed = true;
+    const auto it = shard.positive_lru.begin();
+    shard.positive_index.emplace(ParseCacheKeyView{it->key.bin_id, it->key.sql},
+                                 it);
+    rollback.Disarm();
+    shard.cached_bytes += bytes;
+    return parsed;
   }
+
+  const size_t bytes = key.ByteSize();
+  // Negative-cache only explicit syntax verdicts, not transient errors.
+  const string_view diag = ParserErrorLine(parsed.error);
+  if (bytes > kMaxParseCacheKeyBytesPerShard || parsed.retryable ||
+      (!diag.starts_with("ERROR: INVALID_ARGUMENT: Syntax error:") &&
+       !diag.starts_with("ERROR: Syntax error:") &&
+       !diag.starts_with("Syntax error:"))) {
+    return parsed;
+  }
+  lock.lock();
+  const auto failed_at = Clock::now();
+  if (const auto it = shard.negative_cache.find(kv);
+      it != shard.negative_cache.end()) {
+    it->second.failed_at = failed_at;
+    return parsed;
+  }
+  if (!evict_and_reserve(shard.negative_cache, shard.negative_key_bytes,
+                         kMaxParseCacheKeyBytesPerShard, bytes, [&] {
+                           ParseCacheState::EvictNegativeLocked(
+                               shard, shard.negative_cache.begin());
+                         })) {
+    return parsed;
+  }
+  UnwindGuard release(
+      [&] { budget.Release(MemoryPoolKind::kColumnar, bytes); });
+  shard.negative_cache.emplace(
+      key, NegativeCacheEntry{.failed_at = failed_at, .charged_bytes = bytes});
+  release.Disarm();
+  shard.negative_key_bytes += bytes;
   return parsed;
-#else
-  (void)sql;
+}
+
+#else  // !GOOGLESQL_FRONTEND_ENABLED
+
+size_t GoogleSqlFrontend::CachedStatementCountForTest() { return 0; }
+size_t GoogleSqlFrontend::CachedBytesForTest() { return 0; }
+void GoogleSqlFrontend::ClearParseCacheForTest() {}
+size_t GoogleSqlFrontend::ParseCachePerShardLimitForTest(const char*) {
+  return 0;
+}
+bool GoogleSqlFrontend::Available() { return false; }
+GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view) {
   return {.ok = false,
           .ast = {},
+          .source_sql = {},
           .error = "GoogleSQL AST support is unavailable on this platform"};
-#endif
 }
+
+#endif  // GOOGLESQL_FRONTEND_ENABLED
 
 }  // namespace tinylamb

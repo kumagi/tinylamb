@@ -184,136 +184,11 @@ struct Relation {
   }
 
   template <typename Fn>
-  Status ForEachRow(Fn&& fn) {
-    Status first{Status::kSuccess};
-    if (HasColumnarOnly()) {
-      Row scratch;
-      for (const ColumnarChunk& chunk : columnar->chunks) {
-        for (size_t r = 0; r < chunk.rows; ++r) {
-          chunk.MaterializeRowInto(r, &scratch);
-          fn(scratch);
-        }
-      }
-      if (spill_error_ != Status::kSuccess) {
-        first = spill_error_;
-      }
-      return first;
-    }
-    if (HasSharedRowsOnly()) {
-      for (const Row& row : shared_rows->rows) {
-        fn(row);
-      }
-      if (spill_error_ != Status::kSuccess) {
-        first = spill_error_;
-      }
-      return first;
-    }
-    if (spill) {
-      const Status st = spill->ForEachRow(fn);
-      if (st != Status::kSuccess) {
-        first = st;
-      }
-    }
-    for (const auto& extra : extra_spills) {
-      if (extra) {
-        const Status st = extra->ForEachRow(fn);
-        if (st != Status::kSuccess && first == Status::kSuccess) {
-          first = st;
-        }
-      }
-    }
-    if (spill_tail_) {
-      // SpillFile stores its count only after FinishWriting; flush the tail
-      // before reading or appended-but-unfinished rows are silently lost.
-      const Status fs = FinishSpill();
-      if (fs != Status::kSuccess && first == Status::kSuccess) {
-        first = fs;
-      }
-      if (spill_tail_) {
-        const Status st = spill_tail_->ForEachRow(fn);
-        if (st != Status::kSuccess && first == Status::kSuccess) {
-          first = st;
-        }
-      }
-    }
-    for (const Row& row : rows) {
-      fn(row);
-    }
-    if (first == Status::kSuccess && spill_error_ != Status::kSuccess) {
-      first = spill_error_;
-    }
-    return first;
+  Status ForEachRow(Fn&& fn) const {
+    return ForEachRowBounded(std::numeric_limits<size_t>::max(),
+                             std::forward<Fn>(fn));
   }
 
-  // NOTE: SpillFile::ForEachRow advances a single internal read cursor and is
-  // non-const; the const_cast calls below mean a shared spilled Relation must
-  // not be traversed concurrently without external synchronization.
-  template <typename Fn>
-  [[nodiscard]] Status ForEachRow(Fn&& fn) const {
-    Status first{Status::kSuccess};
-    if (HasColumnarOnly()) {
-      Row scratch;
-      for (const ColumnarChunk& chunk : columnar->chunks) {
-        for (size_t r = 0; r < chunk.rows; ++r) {
-          chunk.MaterializeRowInto(r, &scratch);
-          fn(scratch);
-        }
-      }
-      if (spill_error_ != Status::kSuccess) {
-        first = spill_error_;
-      }
-      return first;
-    }
-    if (HasSharedRowsOnly()) {
-      for (const Row& row : shared_rows->rows) {
-        fn(row);
-      }
-      if (spill_error_ != Status::kSuccess) {
-        first = spill_error_;
-      }
-      return first;
-    }
-    if (spill) {
-      const Status st = const_cast<SpillFile*>(spill.get())->ForEachRow(fn);
-      if (st != Status::kSuccess) {
-        first = st;
-      }
-    }
-    for (const auto& extra : extra_spills) {
-      if (extra) {
-        const Status st = const_cast<SpillFile*>(extra.get())->ForEachRow(fn);
-        if (st != Status::kSuccess && first == Status::kSuccess) {
-          first = st;
-        }
-      }
-    }
-    if (spill_tail_) {
-      // FinishSpill finalizes the tail spill file (a one-way state change);
-      // the only mutation in this const path. Callers sharing a spilled
-      // Relation across threads must provide external synchronization.
-      const Status fs = const_cast<Relation*>(this)->FinishSpill();
-      if (fs != Status::kSuccess && first == Status::kSuccess) {
-        first = fs;
-      }
-      const Status st =
-          const_cast<SpillFile*>(spill_tail_.get())->ForEachRow(fn);
-      if (st != Status::kSuccess && first == Status::kSuccess) {
-        first = st;
-      }
-    }
-    for (const Row& row : rows) {
-      fn(row);
-    }
-    if (first == Status::kSuccess && spill_error_ != Status::kSuccess) {
-      first = spill_error_;
-    }
-    return first;
-  }
-
-  // Visit rows in ForEachRow() order. Stop after `max_rows` rows or when
-  // a visitor returning bool returns false.
-  // Spilled parts stream through independent buffered RowReaders so a
-  // sampling caller bounds the decode instead of paying a full pass.
   template <typename Fn>
   [[nodiscard]] Status ForEachRowBounded(size_t max_rows, Fn&& fn) const {
     Status first{Status::kSuccess};
@@ -345,6 +220,11 @@ struct Relation {
       }
       return Status::kSuccess;
     };
+    auto latch = [&](Status st) {
+      if (st != Status::kSuccess && first == Status::kSuccess) {
+        first = std::move(st);
+      }
+    };
     if (HasColumnarOnly()) {
       Row scratch;
       for (const ColumnarChunk& chunk : columnar->chunks) {
@@ -353,9 +233,7 @@ struct Relation {
           visit(scratch);
         }
       }
-      if (spill_error_ != Status::kSuccess) {
-        first = spill_error_;
-      }
+      latch(spill_error_);
       return first;
     }
     if (HasSharedRowsOnly()) {
@@ -365,36 +243,18 @@ struct Relation {
         }
         visit(row);
       }
-      if (spill_error_ != Status::kSuccess) {
-        first = spill_error_;
-      }
+      latch(spill_error_);
       return first;
     }
-    if (const Status st = drain(spill); st != Status::kSuccess) {
-      first = st;
-    }
+    latch(drain(spill));
     for (const auto& extra : extra_spills) {
-      if (const Status st = drain(extra);
-          st != Status::kSuccess && first == Status::kSuccess) {
-        first = st;
-      }
+      latch(drain(extra));
     }
     if (spill_tail_ && seen < max_rows) {
-      // FinishSpill finalises the tail spill file (a one-way state change);
-      // the only mutation in this const path. Only do it when the tail is
-      // actually about to be read: finalising on an early exit (caller stopped
-      // before max_rows, or an earlier spill already filled the budget) would
-      // make any later Append fail with "Append after FinishWriting".
-      // Callers sharing a spilled Relation across threads must provide external
-      // synchronization.
-      const Status fs = const_cast<Relation*>(this)->FinishSpill();
-      if (fs != Status::kSuccess && first == Status::kSuccess) {
-        first = fs;
-      }
-      if (const Status st = drain(spill_tail_);
-          st != Status::kSuccess && first == Status::kSuccess) {
-        first = st;
-      }
+      // Finalize tail spill lazily only when read so an early exit does not
+      // fail future appends.
+      latch(const_cast<Relation*>(this)->FinishSpill());
+      latch(drain(spill_tail_));
     }
     for (const Row& row : rows) {
       if (seen >= max_rows) {
@@ -402,9 +262,7 @@ struct Relation {
       }
       visit(row);
     }
-    if (first == Status::kSuccess && spill_error_ != Status::kSuccess) {
-      first = spill_error_;
-    }
+    latch(spill_error_);
     return first;
   }
 
@@ -454,18 +312,16 @@ struct Relation {
   }
 
  private:
-  // Apply the per-relation pending charge to the global budget.  AddRow
-  // charges in bounded batches (never concurrently: parallel operators merge
-  // separately built Relations) so the shared atomic stops being the
-  // serialization point of every parallel scan/join row append.
   [[nodiscard]] bool FlushPendingCharge();
   Status SealSpillTail();
   void AddRowSlowWithBytes(Row row, size_t bytes, size_t flush_granularity);
+  void MoveScalarStateFrom(Relation& other) noexcept;
+  void LatchSpillError(const Status& st);
+  Status MaterializeIfBacked();
+  void ClearRowBuffer() noexcept;
 
   ExecutionRuntime* runtime_{nullptr};
   Status spill_error_{Status::kSuccess};
-  // charged_bytes_ = total estimate owned by this Relation; pending_charge_
-  // is the not-yet-applied suffix of it.
   size_t pending_charge_{0};
   size_t local_spills_{0};
 };

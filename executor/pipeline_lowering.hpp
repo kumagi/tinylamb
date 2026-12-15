@@ -112,6 +112,9 @@ class PipelineLowering {
                               const std::string& stage_name,
                               const Schema& out_schema,
                               bool preserve_scan_origin = false);
+
+  static void SetSemiReductionMaxDomainKeysForTest(size_t keys);
+  [[nodiscard]] static size_t SemiReductionMaxDomainKeysForTest();
 };
 
 }  // namespace tinylamb

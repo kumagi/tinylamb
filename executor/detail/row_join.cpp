@@ -5,15 +5,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -22,24 +17,16 @@
 #include "common/constants.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
-#include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/row_join_internal.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "expression/column_value.hpp"
 #include "expression/expression.hpp"
-#include "expression/jit.hpp"
-#include "expression/query_expression.hpp"
-#include "expression/rewrite.hpp"
-#include "table/table.hpp"
-#include "table/table_statistics.hpp"
 #include "type/column_name.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
@@ -48,13 +35,10 @@
 
 namespace tinylamb::relational_detail {
 using namespace row_join_detail;
+
 StatusOr<Relation> Join(TransactionContext& context, Relation left,
                         Relation right, const SelectSource& source,
                         const Scope* outer, const CteMap& ctes) {
-  // An outer join elsewhere in the statement fixes the surrounding join
-  // tree, not the build side of an inner edge. Reuse the inner operator's
-  // smaller-build selection while retaining left-then-right column order.
-  // USING metadata belongs to the ordered operator and stays on that path.
   if (source.join_type == JoinType::kInner && source.using_columns.empty() &&
       left.using_columns == nullptr && right.using_columns == nullptr &&
       right.TotalRows() >= kFlipMinBuildRows &&
@@ -100,13 +84,10 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
   std::vector<std::string> retained_using;
   retained_using.reserve(merged_using.size());
   for (const std::string& name : merged_using) {
-    const bool declared_now = ContainsIdentifier(source.using_columns, name);
-    const bool right_collision =
-        !MatchingColumnOffsets(right.schema, name).empty();
-    if (!declared_now && right_collision) {
-      continue;
+    if (ContainsIdentifier(source.using_columns, name) ||
+        MatchingColumnOffsets(right.schema, name).empty()) {
+      retained_using.push_back(name);
     }
-    retained_using.push_back(name);
   }
   if (!retained_using.empty()) {
     result.using_columns = std::make_shared<const std::vector<std::string>>(
@@ -120,10 +101,8 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
   RETURN_IF_FAIL(right.FinishSpill());
   RETURN_IF_FAIL(left.GetStatus());
   RETURN_IF_FAIL(right.GetStatus());
-  const std::vector<Expression> predicates =
-      SplitConjuncts(source.join_condition);
+  const auto predicates = SplitConjuncts(source.join_condition);
   std::vector<Expression> ordinary_predicates;
-  ordinary_predicates.reserve(predicates.size());
   for (const Expression& predicate : predicates) {
     if (!IsDeclaredUsingEquality(predicate, source.using_columns)) {
       ordinary_predicates.push_back(predicate);
@@ -139,37 +118,26 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
     std::vector<size_t> right_columns;
   };
   std::vector<UsingJoinKey> using_residuals;
-  using_residuals.reserve(source.using_columns.size());
   for (const std::string& name : source.using_columns) {
-    std::vector<size_t> left_columns = MatchingColumnOffsets(left.schema, name);
-    std::vector<size_t> right_columns =
-        MatchingColumnOffsets(right.schema, name);
+    auto left_columns = MatchingColumnOffsets(left.schema, name);
+    auto right_columns = MatchingColumnOffsets(right.schema, name);
     if (left_columns.empty() || right_columns.empty()) {
       continue;
     }
-    if (left_columns.size() > 1 &&
-        (left.using_columns == nullptr ||
-         !ContainsIdentifier(*left.using_columns, name))) {
+    if ((left_columns.size() > 1 &&
+         (left.using_columns == nullptr ||
+          !ContainsIdentifier(*left.using_columns, name))) ||
+        (right_columns.size() > 1 &&
+         (right.using_columns == nullptr ||
+          !ContainsIdentifier(*right.using_columns, name)))) {
       return StatusError(StatusCode::kAmbiguousQuery,
                          "ambiguous USING column: " + name);
     }
-    if (right_columns.size() > 1 &&
-        (right.using_columns == nullptr ||
-         !ContainsIdentifier(*right.using_columns, name))) {
-      return StatusError(StatusCode::kAmbiguousQuery,
-                         "ambiguous USING column: " + name);
-    }
-    // USING columns with the same ValueType but different unsigned tags do
-    // NOT compare equal under the canonical `=` (-1 INT64 vs UINT64_MAX).
-    // Only fold into a raw equality key when both sides share the tag;
-    // otherwise keep a residual that rechecks with TryEvaluateBinary.
-    const bool same_single_type =
-        left_columns.size() == 1 && right_columns.size() == 1 &&
+    if (left_columns.size() == 1 && right_columns.size() == 1 &&
         left.schema.GetColumn(left_columns.front()).Type() ==
             right.schema.GetColumn(right_columns.front()).Type() &&
         left.schema.GetColumn(left_columns.front()).IsUnsigned() ==
-            right.schema.GetColumn(right_columns.front()).IsUnsigned();
-    if (same_single_type) {
+            right.schema.GetColumn(right_columns.front()).IsUnsigned()) {
       const EqualityKey key{.left = left_columns.front(),
                             .right = right_columns.front(),
                             .null_safe = false};
@@ -197,36 +165,32 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
                                                          : nullptr;
   Status residual_error{Status::kSuccess};
   auto matches = [&](const Row& combined) {
-    const auto merged_value = [&](const std::vector<size_t>& columns,
-                                  const size_t offset) -> const Value* {
-      for (const size_t column : columns) {
-        const Value& value = combined[column + offset];
-        if (!value.IsNull()) {
-          return &value;
+    auto merged_val = [&](const std::vector<size_t>& cols,
+                          size_t off) -> const Value* {
+      for (size_t c : cols) {
+        if (!combined[c + off].IsNull()) {
+          return &combined[c + off];
         }
       }
       return nullptr;
     };
     for (const UsingJoinKey& key : using_residuals) {
-      const Value* left_value = merged_value(key.left_columns, 0);
-      const Value* right_value =
-          merged_value(key.right_columns, left.schema.ColumnCount());
-      if (left_value == nullptr || right_value == nullptr) {
+      const Value* lv = merged_val(key.left_columns, 0);
+      const Value* rv =
+          merged_val(key.right_columns, left.schema.ColumnCount());
+      if (lv == nullptr || rv == nullptr ||
+          (lv->type == ValueType::kDouble &&
+           std::isnan(lv->value.double_value)) ||
+          (rv->type == ValueType::kDouble &&
+           std::isnan(rv->value.double_value))) {
         return false;
       }
-      if ((left_value->type == ValueType::kDouble &&
-           std::isnan(left_value->value.double_value)) ||
-          (right_value->type == ValueType::kDouble &&
-           std::isnan(right_value->value.double_value))) {
+      StatusOr<Value> eq = TryBinary(BinaryOperation::kEquals, *lv, *rv);
+      if (!eq.HasValue()) {
+        residual_error = eq.GetStatus();
         return false;
       }
-      StatusOr<Value> equal =
-          TryBinary(BinaryOperation::kEquals, *left_value, *right_value);
-      if (!equal.HasValue()) {
-        residual_error = equal.GetStatus();
-        return false;
-      }
-      if (!Truthy(equal.Value())) {
+      if (!Truthy(eq.Value())) {
         return false;
       }
     }
@@ -235,62 +199,24 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
     }
     Scope scope{.row = &combined, .schema = &result.schema, .outer = outer};
     scope.using_columns = result.using_columns.get();
-    return std::ranges::all_of(residual, [&](const Expression& predicate) {
+    return std::ranges::all_of(residual, [&](const Expression& pred) {
       if (residual_error != Status::kSuccess) {
         return false;
       }
-      StatusOr<Value> value =
-          TryEvaluate(predicate, scope, nullptr, context, ctes);
-      if (!value.HasValue()) {
-        residual_error = value.GetStatus();
+      auto val = TryEvaluate(pred, scope, nullptr, context, ctes);
+      if (!val.HasValue()) {
+        residual_error = val.GetStatus();
         return false;
       }
-      return Truthy(value.Value());
+      return Truthy(val.Value());
     });
   };
   auto emit_unmatched = [&](const Row& left_row) {
     if (!want_left_nulls) {
       return;
     }
-    std::vector<Value> nulls(right.schema.ColumnCount());
-    result.AddRow(ConcatRows(left_row, Row(std::move(nulls))));
-  };
-  const auto validate_residual_if_unevaluated =
-      [&](const Relation& target) -> Status {
-    if (residual_error != Status::kSuccess) {
-      return residual_error;
-    }
-    if (target.join_comparisons != initial_join_comparisons ||
-        residual.empty()) {
-      return Status::kSuccess;
-    }
-    Row dummy_row(std::vector<Value>(target.schema.ColumnCount()));
-    Scope scope{.row = &dummy_row, .schema = &target.schema, .outer = outer};
-    scope.using_columns = target.using_columns.get();
-    const auto validate_columns = [&](const auto& self,
-                                      const Expression& expr) -> Status {
-      if (!expr || expr->Type() == TypeTag::kQueryExp) {
-        return Status::kSuccess;
-      }
-      if (expr->Type() == TypeTag::kColumnValue) {
-        const ColumnName& col = expr->AsColumnValue().GetColumnName();
-        if (col.name != "*") {
-          StatusOr<Value> val = TryLookup(col, scope);
-          if (!val.HasValue()) {
-            return val.GetStatus();
-          }
-        }
-        return Status::kSuccess;
-      }
-      for (const Expression& child : ExpressionChildren(expr)) {
-        RETURN_IF_FAIL(self(self, child));
-      }
-      return Status::kSuccess;
-    };
-    for (const Expression& predicate : residual) {
-      RETURN_IF_FAIL(validate_columns(validate_columns, predicate));
-    }
-    return Status::kSuccess;
+    result.AddRow(ConcatRows(
+        left_row, Row(std::vector<Value>(right.schema.ColumnCount()))));
   };
 
   if (equality_keys.empty()) {
@@ -301,84 +227,75 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
     }
     std::vector<char> right_matched(want_right_nulls ? right.TotalRows() : 0,
                                     0);
-    Row combined_scratch{std::vector<Value>{}};
-    auto probe_row = [&](const Row& left_row, const Row& right_row,
-                         size_t right_idx, bool* matched) {
+    Row scratch{std::vector<Value>{}};
+    auto probe_row = [&](const Row& lrow, const Row& rrow, size_t ridx,
+                         bool* matched) {
       ++result.join_comparisons;
-      ConcatRowsInto(&combined_scratch, left_row, right_row);
-      if (matches(combined_scratch)) {
-        if (want_right_nulls && right_idx < right_matched.size()) {
-          right_matched[right_idx] = 1;
+      ConcatRowsInto(&scratch, lrow, rrow);
+      if (matches(scratch)) {
+        if (want_right_nulls && ridx < right_matched.size()) {
+          right_matched[ridx] = 1;
         }
-        result.AddRow(Row(combined_scratch));
+        result.AddRow(Row(scratch));
         *matched = true;
       }
     };
     if (!right.HasSpill()) {
-      RETURN_IF_FAIL(left.ForEachRow([&](const Row& left_row) {
+      RETURN_IF_FAIL(left.ForEachRow([&](const Row& lrow) {
         bool matched = false;
-        size_t right_idx = 0;
-        const Status st = right.ForEachRow([&](const Row& right_row) {
-          probe_row(left_row, right_row, right_idx, &matched);
-          ++right_idx;
-        });
+        size_t ridx = 0;
+        const Status st = right.ForEachRow(
+            [&](const Row& rrow) { probe_row(lrow, rrow, ridx++, &matched); });
         if (st != Status::kSuccess && residual_error == Status::kSuccess) {
           residual_error = st;
         }
         if (!matched) {
-          emit_unmatched(left_row);
+          emit_unmatched(lrow);
         }
       }));
     } else {
-      // A spilled inner would otherwise be re-read from disk once per
-      // outer row.  Stream it once in budget-bounded chunks and re-scan
-      // the outer per chunk (block nested loop).
       std::vector<char> left_matched(want_left_nulls ? left.TotalRows() : 0, 0);
       const Status chunked = ForEachRowChunk(
           right, NestedLoopInnerChunkBytes(),
           [&](const std::vector<Row>& inner_rows, size_t inner_base) -> Status {
-            size_t left_idx = 0;
-            return left.ForEachRow([&](const Row& left_row) {
+            size_t lidx = 0;
+            return left.ForEachRow([&](const Row& lrow) {
               bool matched = false;
-              size_t right_idx = inner_base;
-              for (const Row& right_row : inner_rows) {
-                probe_row(left_row, right_row, right_idx, &matched);
-                ++right_idx;
+              size_t ridx = inner_base;
+              for (const Row& rrow : inner_rows) {
+                probe_row(lrow, rrow, ridx++, &matched);
               }
-              if (matched && left_idx < left_matched.size()) {
-                left_matched[left_idx] = 1;
+              if (matched && lidx < left_matched.size()) {
+                left_matched[lidx] = 1;
               }
-              ++left_idx;
+              ++lidx;
             });
           });
       if (chunked != Status::kSuccess && residual_error == Status::kSuccess) {
         residual_error = chunked;
       }
       if (want_left_nulls) {
-        size_t left_idx = 0;
-        RETURN_IF_FAIL(left.ForEachRow([&](const Row& left_row) {
-          if (left_idx >= left_matched.size() || left_matched[left_idx] == 0) {
-            emit_unmatched(left_row);
+        size_t lidx = 0;
+        RETURN_IF_FAIL(left.ForEachRow([&](const Row& lrow) {
+          if (lidx >= left_matched.size() || left_matched[lidx] == 0) {
+            emit_unmatched(lrow);
           }
-          ++left_idx;
+          ++lidx;
         }));
       }
     }
     if (want_right_nulls) {
       size_t index = 0;
-      RETURN_IF_FAIL(right.ForEachRow([&](const Row& right_row) {
+      RETURN_IF_FAIL(right.ForEachRow([&](const Row& rrow) {
         if (index < right_matched.size() && right_matched[index] == 0) {
-          std::vector<Value> nulls(left.schema.ColumnCount());
-          result.AddRow(ConcatRows(Row(std::move(nulls)), right_row));
+          result.AddRow(ConcatRows(
+              Row(std::vector<Value>(left.schema.ColumnCount())), rrow));
         }
         ++index;
       }));
     }
   } else {
     ++result.hash_joins;
-    // The output vector otherwise doubles and moves every Row. A full outer
-    // join emits about one row per input side; an inner join emits at least
-    // the build matches. This only reserves the shell, not the cell storage.
     if (!left.HasSpill() && !right.HasSpill()) {
       const size_t hint = left.InMemoryRows().size() +
                           (want_right_nulls ? right.InMemoryRows().size() : 0);
@@ -386,58 +303,40 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
         result.rows.reserve(hint);
       }
     }
-    // D8 (docs/design.md): the hybrid operator now implements null-safe
-    // keys and LEFT/RIGHT/FULL outer with full partition reprocessing.
     const bool has_null_safe_key = std::ranges::any_of(
-        equality_keys, [](const EqualityKey& key) { return key.null_safe; });
-    const bool flip_disabled =
-        ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_JOIN_FLIP");
-    const bool flip = !flip_disabled && !has_null_safe_key &&
-                      using_residuals.empty() && source.using_columns.empty() &&
-                      (source.join_type == JoinType::kFull ||
-                       source.join_type == JoinType::kRight ||
-                       source.join_type == JoinType::kLeft ||
-                       source.join_type == JoinType::kInner) &&
-                      right.TotalRows() >= kFlipMinBuildRows &&
-                      right.TotalRows() > left.TotalRows() * kFlipRatio &&
-                      !left.HasSpill();
+        equality_keys, [](const EqualityKey& k) { return k.null_safe; });
+    const bool flip =
+        !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_JOIN_FLIP") &&
+        !has_null_safe_key && using_residuals.empty() &&
+        source.using_columns.empty() &&
+        (source.join_type == JoinType::kFull ||
+         source.join_type == JoinType::kRight ||
+         source.join_type == JoinType::kLeft ||
+         source.join_type == JoinType::kInner) &&
+        right.TotalRows() >= kFlipMinBuildRows &&
+        right.TotalRows() > left.TotalRows() * kFlipRatio && !left.HasSpill();
     Relation* build_side_mut = flip ? &left : &right;
     const Relation& build_side = *build_side_mut;
     Relation& probe_side = flip ? right : left;
     const bool hybrid = ShouldHybridJoin(probe_side, build_side);
-    // Biased keys (`col = col +/- constant`) ride only the in-memory int and
-    // memcomparable key paths; the hybrid spilling operator and null-safe
-    // encoding cannot bias, so those entries degrade back to residuals
-    // (semantics unchanged, the residual verifier keeps them exact).
     if (std::ranges::any_of(equality_keys,
-                            [](const EqualityKey& key) {
-                              return key.left_offset != 0 ||
-                                     key.right_offset != 0;
+                            [](const EqualityKey& k) {
+                              return k.left_offset != 0 || k.right_offset != 0;
                             }) &&
         (has_null_safe_key || hybrid)) {
-      std::vector<EqualityKey> plain_keys;
-      plain_keys.reserve(equality_keys.size());
-      for (const EqualityKey& key : equality_keys) {
-        if (key.left_offset == 0 && key.right_offset == 0) {
-          plain_keys.push_back(key);
-        }
-      }
-      equality_keys = std::move(plain_keys);
+      std::erase_if(equality_keys, [](const EqualityKey& k) {
+        return k.left_offset != 0 || k.right_offset != 0;
+      });
     }
-    std::vector<slot_t> left_columns;
-    std::vector<slot_t> right_columns;
-    std::vector<int64_t> left_key_offsets;
-    left_key_offsets.reserve(equality_keys.size());
-    std::vector<int64_t> right_key_offsets;
-    left_columns.reserve(equality_keys.size());
-    right_columns.reserve(equality_keys.size());
+    std::vector<slot_t> left_columns, right_columns;
+    std::vector<int64_t> left_key_offsets, right_key_offsets;
     for (const EqualityKey& key : equality_keys) {
       left_columns.push_back(static_cast<slot_t>(key.left));
       right_columns.push_back(static_cast<slot_t>(key.right));
       left_key_offsets.push_back(key.left_offset);
       right_key_offsets.push_back(key.right_offset);
     }
-    if (hybrid) {
+    auto run_hybrid = [&]() -> StatusOr<Relation> {
       ++result.hybrid_hash_joins;
       ASSIGN_OR_RETURN(
           Relation, joined,
@@ -445,17 +344,14 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
                           right_columns, matches, want_left_nulls,
                           &result.join_comparisons, has_null_safe_key,
                           want_right_nulls)));
-      joined.hash_joins = result.hash_joins;
-      joined.hybrid_hash_joins = result.hybrid_hash_joins;
-      joined.in_memory_hash_joins = result.in_memory_hash_joins;
-      joined.nested_loop_joins = result.nested_loop_joins;
-      joined.join_comparisons = result.join_comparisons;
       joined.using_columns = result.using_columns;
-      if (context.execution_runtime() != nullptr) {
-        context.execution_runtime()->join_ms += ElapsedMs(join_begin);
-      }
-      RETURN_IF_FAIL(validate_residual_if_unevaluated(joined));
+      RecordJoinStatsAndTime(result, joined, context, join_begin);
+      RETURN_IF_FAIL(ValidateResidualIfUnevaluated(
+          joined, initial_join_comparisons, residual, residual_error, outer));
       return joined;
+    };
+    if (hybrid) {
+      return run_hybrid();
     }
     ++result.in_memory_hash_joins;
     if (build_side_mut->HasColumnarOnly()) {
@@ -464,24 +360,7 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
         if (result.in_memory_hash_joins > 0) {
           --result.in_memory_hash_joins;
         }
-        ++result.hybrid_hash_joins;
-        ASSIGN_OR_RETURN(
-            Relation, joined,
-            (HybridHashJoin(std::move(left), std::move(right), left_columns,
-                            right_columns, matches, want_left_nulls,
-                            &result.join_comparisons, has_null_safe_key,
-                            want_right_nulls)));
-        joined.hash_joins = result.hash_joins;
-        joined.hybrid_hash_joins = result.hybrid_hash_joins;
-        joined.in_memory_hash_joins = result.in_memory_hash_joins;
-        joined.nested_loop_joins = result.nested_loop_joins;
-        joined.join_comparisons = result.join_comparisons;
-        joined.using_columns = result.using_columns;
-        if (context.execution_runtime() != nullptr) {
-          context.execution_runtime()->join_ms += ElapsedMs(join_begin);
-        }
-        RETURN_IF_FAIL(validate_residual_if_unevaluated(joined));
-        return joined;
+        return run_hybrid();
       }
     }
     if (probe_side.HasColumnarOnly() &&
@@ -491,14 +370,10 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
     const bool stream_is_left = !flip;
     const bool probe_outer_emit = flip ? want_right_nulls : want_left_nulls;
     const bool want_build_nulls = flip ? want_left_nulls : want_right_nulls;
-    const std::vector<slot_t>& build_columns =
-        flip ? left_columns : right_columns;
-    const std::vector<slot_t>& probe_columns =
-        flip ? right_columns : left_columns;
-    const std::vector<int64_t>& build_key_offsets =
-        flip ? left_key_offsets : right_key_offsets;
-    const std::vector<int64_t>& probe_key_offsets =
-        flip ? right_key_offsets : left_key_offsets;
+    const auto& build_columns = flip ? left_columns : right_columns;
+    const auto& probe_columns = flip ? right_columns : left_columns;
+    const auto& build_key_offsets = flip ? left_key_offsets : right_key_offsets;
+    const auto& probe_key_offsets = flip ? right_key_offsets : left_key_offsets;
     const std::span<const Row> build_rows = build_side.InMemoryRows();
     const Row* build_base = build_rows.empty() ? nullptr : build_rows.data();
     std::vector<char> build_matched(
@@ -507,9 +382,9 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
       if (!want_build_nulls || build_base == nullptr) {
         return;
       }
-      const auto index = static_cast<size_t>(&build_row - build_base);
-      if (index < build_matched.size()) {
-        build_matched[index] = 1;
+      const auto idx = static_cast<size_t>(&build_row - build_base);
+      if (idx < build_matched.size()) {
+        build_matched[idx] = 1;
       }
     };
     auto emit_unmatched_probe = [&](const Row& probe_row) {
@@ -517,21 +392,15 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
         return;
       }
       if (stream_is_left) {
-        std::vector<Value> nulls(right.schema.ColumnCount());
-        result.AddRow(ConcatRows(probe_row, Row(std::move(nulls))));
+        result.AddRow(ConcatRows(
+            probe_row, Row(std::vector<Value>(right.schema.ColumnCount()))));
       } else {
-        std::vector<Value> nulls(left.schema.ColumnCount());
-        result.AddRow(ConcatRows(Row(std::move(nulls)), probe_row));
+        result.AddRow(ConcatRows(
+            Row(std::vector<Value>(left.schema.ColumnCount())), probe_row));
       }
     };
-    // Parallel chunked probe (see ParallelHashProbe): needs a pure row
-    // decision (no residual re-entering TryEvaluate) and a probe side big
-    // enough to amortize the threads. Unmatched build rows use private
-    // per-worker bitmaps merged after probing.
-    const bool probe_disabled =
-        ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_PROBE");
     bool can_parallelize =
-        !probe_disabled &&
+        !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_PROBE") &&
         (residual.empty() || compiled_residuals.has_value()) &&
         using_residuals.empty() && !has_null_safe_key &&
         !probe_side.HasSpill() &&
@@ -550,181 +419,14 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
     auto* matched_bits_ptr = want_build_nulls ? &build_matched_bits : nullptr;
     const size_t fixed_row_bytes =
         FixedJoinRowBytes(left, right, result.schema);
-    const bool integer_key = !has_null_safe_key &&
-                             SingleIntegerJoinKey(left.schema, left_columns) &&
-                             SingleIntegerJoinKey(right.schema, right_columns);
-    if (integer_key) {
-      RETURN_IF_FAIL(ExecuteFlatBucketJoin<int64_t>(
-          build_side, probe_side, probe_columns, probe_outer_emit,
-          stream_is_left, build_base, matched_ptr, matched_bits_ptr,
-          fixed_row_bytes, can_parallelize, probe_workers, probe_residuals,
-          &result, &residual_error,
-          [&](const Row& row) { return HasNullKey(row, build_columns); },
-          [&](const Row& row) {
-            return AddJoinKeyBias(IntegerJoinKey(row, build_columns[0]),
-                                  build_key_offsets[0]);
-          },
-          [&](const Row& row) { return HasNullKey(row, probe_columns); },
-          [&](const Row& row) {
-            return AddJoinKeyBias(IntegerJoinKey(row, probe_columns[0]),
-                                  probe_key_offsets[0]);
-          },
-          matches, mark_build, emit_unmatched_probe));
-    } else if (!has_null_safe_key &&
-               CompositeIntJoinKey(left.schema, left_columns, right.schema,
-                                   right_columns)) {
-      constexpr auto kInvalidPacked2x32 = static_cast<int64_t>(
-          (static_cast<uint64_t>(0x80000000ULL) << 32) | 0x80000000ULL);
-      auto fits_i32 = [](int64_t v) noexcept {
-        return v >= static_cast<int64_t>(std::numeric_limits<int32_t>::min()) &&
-               v <= static_cast<int64_t>(std::numeric_limits<int32_t>::max());
-      };
-      auto pack_2x32 = [](int64_t k0, int64_t k1) noexcept -> int64_t {
-        return static_cast<int64_t>(
-            (static_cast<uint64_t>(
-                 static_cast<uint32_t>(static_cast<int32_t>(k0)))
-             << 32) |
-            static_cast<uint64_t>(
-                static_cast<uint32_t>(static_cast<int32_t>(k1))));
-      };
-      const auto packed =
-          BuildPackedJoinRanges(build_side, build_columns, build_key_offsets);
-      if (packed) {
-        RETURN_IF_FAIL(ExecuteFlatBucketJoin<int64_t>(
-            build_side, probe_side, probe_columns, probe_outer_emit,
-            stream_is_left, build_base, matched_ptr, matched_bits_ptr,
-            fixed_row_bytes, can_parallelize, probe_workers, probe_residuals,
-            &result, &residual_error,
-            [&](const Row& row) { return HasNullKey(row, build_columns); },
-            [&](const Row& row) {
-              return packed->Encode(row, build_columns, build_key_offsets);
-            },
-            [&](const Row& row) { return HasNullKey(row, probe_columns); },
-            [&](const Row& row) {
-              return packed->Encode(row, probe_columns, probe_key_offsets);
-            },
-            matches, mark_build, emit_unmatched_probe));
-      } else {
-        bool can_pack_2x32 = (build_columns.size() == 2);
-        if (can_pack_2x32) {
-          for (const Row& row : build_rows) {
-            if (HasNullKey(row, build_columns)) {
-              continue;
-            }
-            const int64_t k0 = AddJoinKeyBias(
-                IntegerJoinKey(row, build_columns[0]), build_key_offsets[0]);
-            const int64_t k1 = AddJoinKeyBias(
-                IntegerJoinKey(row, build_columns[1]), build_key_offsets[1]);
-            if (!fits_i32(k0) || !fits_i32(k1) ||
-                pack_2x32(k0, k1) == kInvalidPacked2x32) {
-              can_pack_2x32 = false;
-              break;
-            }
-          }
-        }
-        if (can_pack_2x32) {
-          RETURN_IF_FAIL(ExecuteFlatBucketJoin<int64_t>(
-              build_side, probe_side, probe_columns, probe_outer_emit,
-              stream_is_left, build_base, matched_ptr, matched_bits_ptr,
-              fixed_row_bytes, can_parallelize, probe_workers, probe_residuals,
-              &result, &residual_error,
-              [&](const Row& row) { return HasNullKey(row, build_columns); },
-              [&](const Row& row) {
-                const int64_t k0 =
-                    AddJoinKeyBias(IntegerJoinKey(row, build_columns[0]),
-                                   build_key_offsets[0]);
-                const int64_t k1 =
-                    AddJoinKeyBias(IntegerJoinKey(row, build_columns[1]),
-                                   build_key_offsets[1]);
-                return pack_2x32(k0, k1);
-              },
-              [&](const Row& row) { return HasNullKey(row, probe_columns); },
-              [&](const Row& row) noexcept -> int64_t {
-                const int64_t k0 =
-                    AddJoinKeyBias(IntegerJoinKey(row, probe_columns[0]),
-                                   probe_key_offsets[0]);
-                const int64_t k1 =
-                    AddJoinKeyBias(IntegerJoinKey(row, probe_columns[1]),
-                                   probe_key_offsets[1]);
-                if (!fits_i32(k0) || !fits_i32(k1)) {
-                  return kInvalidPacked2x32;
-                }
-                return pack_2x32(k0, k1);
-              },
-              matches, mark_build, emit_unmatched_probe));
-        } else {
-          RETURN_IF_FAIL(
-              (ExecuteFlatBucketJoin<CompositeIntKey, CompositeIntKeyHash>(
-                  build_side, probe_side, probe_columns, probe_outer_emit,
-                  stream_is_left, build_base, matched_ptr, matched_bits_ptr,
-                  fixed_row_bytes, can_parallelize, probe_workers,
-                  probe_residuals, &result, &residual_error,
-                  [&](const Row& row) {
-                    return HasNullKey(row, build_columns);
-                  },
-                  [&](const Row& row) {
-                    return EncodeCompositeIntKey(row, build_columns,
-                                                 &build_key_offsets);
-                  },
-                  [&](const Row& row) {
-                    return HasNullKey(row, probe_columns);
-                  },
-                  [&](const Row& row) {
-                    return EncodeCompositeIntKey(row, probe_columns,
-                                                 &probe_key_offsets);
-                  },
-                  matches, mark_build, emit_unmatched_probe)));
-        }
-      }
-    } else if (!has_null_safe_key &&
-               CanBorrowJoinKeys(build_side, probe_side, build_columns,
-                                 probe_columns, build_key_offsets,
-                                 probe_key_offsets)) {
-      RETURN_IF_FAIL(
-          (ExecuteFlatBucketJoin<BorrowedJoinKey, BorrowedJoinKeyHash>(
-              build_side, probe_side, probe_columns, probe_outer_emit,
-              stream_is_left, build_base, matched_ptr, matched_bits_ptr,
-              fixed_row_bytes, can_parallelize, probe_workers, probe_residuals,
-              &result, &residual_error,
-              [&](const Row& row) { return HasNullKey(row, build_columns); },
-              [&](const Row& row) {
-                return BorrowedJoinKey{.row = &row,
-                                       .columns = &build_columns,
-                                       .biases = &build_key_offsets};
-              },
-              [&](const Row& row) { return HasNullKey(row, probe_columns); },
-              [&](const Row& row) {
-                return BorrowedJoinKey{.row = &row,
-                                       .columns = &probe_columns,
-                                       .biases = &probe_key_offsets};
-              },
-              matches, mark_build, emit_unmatched_probe)));
-    } else {
-      RETURN_IF_FAIL(ExecuteFlatBucketJoin<std::string>(
-          build_side, probe_side, probe_columns, probe_outer_emit,
-          stream_is_left, build_base, matched_ptr, matched_bits_ptr,
-          fixed_row_bytes, can_parallelize, probe_workers, probe_residuals,
-          &result, &residual_error,
-          [&](const Row& row) {
-            return !has_null_safe_key && HasNullKey(row, build_columns);
-          },
-          [&](const Row& row) {
-            return has_null_safe_key
-                       ? EncodeNullSafeJoinKey(row, build_columns)
-                       : EncodeJoinKey(row, build_columns, &build_key_offsets);
-          },
-          [&](const Row& row) {
-            return !has_null_safe_key && HasNullKey(row, probe_columns);
-          },
-          [&](const Row& row) {
-            return has_null_safe_key
-                       ? EncodeNullSafeJoinKey(row, probe_columns)
-                       : EncodeJoinKey(row, probe_columns, &probe_key_offsets);
-          },
-          matches, mark_build, emit_unmatched_probe));
-    }
-    // Emit unmatched build-side rows (RIGHT/FULL without flip -> right;
-    // LEFT/FULL with flip -> left), moving cells directly on the hot path.
+    RETURN_IF_FAIL(DispatchInMemoryHashJoin(
+        left, right, build_side, probe_side, left_columns, right_columns,
+        build_columns, probe_columns, build_key_offsets, probe_key_offsets,
+        has_null_safe_key, probe_outer_emit, stream_is_left, build_base,
+        matched_ptr, matched_bits_ptr, fixed_row_bytes, can_parallelize,
+        probe_workers, probe_residuals, &result, &residual_error, true, matches,
+        mark_build, emit_unmatched_probe));
+
     if (want_build_nulls) {
       const size_t pad_cols =
           flip ? right.schema.ColumnCount() : left.schema.ColumnCount();
@@ -740,72 +442,37 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
           shards[w].schema = result.schema;
         }
         const size_t flush_granularity = Relation::ChargeFlushGranularity();
-        auto emit_unmatched_row = [&](Relation& local, size_t i) {
-          Row& build_row = build_side_mut->rows[i];
-          if (flip) {
-            Row out = std::move(build_row);
-            out.values_.resize(out.values_.size() + pad_cols);
-            if (fixed_row_bytes != 0) {
-              local.AddRowWithKnownBytes(std::move(out), fixed_row_bytes,
-                                         flush_granularity);
-            } else {
-              local.AddRow(std::move(out));
-            }
-          } else if (build_row.values_.capacity() >=
-                     pad_cols + build_row.Count()) {
-            const size_t bw = build_row.Count();
-            build_row.values_.resize(pad_cols + bw);
-            std::move_backward(
-                build_row.values_.begin(),
-                build_row.values_.begin() + static_cast<std::ptrdiff_t>(bw),
-                build_row.values_.end());
-            std::fill_n(build_row.values_.begin(), pad_cols, Value());
-            if (fixed_row_bytes != 0) {
-              local.AddRowWithKnownBytes(std::move(build_row), fixed_row_bytes,
-                                         flush_granularity);
-            } else {
-              local.AddRow(std::move(build_row));
-            }
-          } else {
-            Row out(std::vector<Value>(pad_cols + build_row.Count()));
-            std::move(
-                build_row.values_.begin(), build_row.values_.end(),
-                out.values_.begin() + static_cast<std::ptrdiff_t>(pad_cols));
-            std::vector<Value>().swap(build_row.values_);
-            if (fixed_row_bytes != 0) {
-              local.AddRowWithKnownBytes(std::move(out), fixed_row_bytes,
-                                         flush_granularity);
-            } else {
-              local.AddRow(std::move(out));
-            }
-          }
-        };
         RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
           Relation& local = shards[w];
+          auto emit_row = [&](size_t i) {
+            AppendRowWithFixedHint(
+                local,
+                PadMutableRowNulls(build_side_mut->rows[i], pad_cols, flip),
+                fixed_row_bytes, flush_granularity);
+          };
           if (!build_matched_bits.empty()) {
             const size_t total_words = build_matched_bits.size();
-            const size_t word_begin = (total_words * w) / workers;
-            const size_t word_end = (total_words * (w + 1)) / workers;
-            size_t unmatched_count = 0;
-            for (size_t k = word_begin; k < word_end; ++k) {
+            const size_t w_beg = (total_words * w) / workers;
+            const size_t w_end = (total_words * (w + 1)) / workers;
+            size_t unmatched = 0;
+            auto mask_for = [&](size_t k) {
               uint64_t inv = ~build_matched_bits[k];
               if (k + 1 == total_words && (total_build & 63) != 0) {
                 inv &= (uint64_t{1} << (total_build & 63)) - 1;
               }
-              unmatched_count += static_cast<size_t>(std::popcount(inv));
+              return inv;
+            };
+            for (size_t k = w_beg; k < w_end; ++k) {
+              unmatched += static_cast<size_t>(std::popcount(mask_for(k)));
             }
-            if (unmatched_count > 0 && Relation::HasAmpleMemoryBudget()) {
-              local.rows.reserve(std::min<size_t>(unmatched_count, 65536));
+            if (unmatched > 0 && Relation::HasAmpleMemoryBudget()) {
+              local.rows.reserve(std::min<size_t>(unmatched, 65536));
             }
-            for (size_t k = word_begin; k < word_end; ++k) {
-              uint64_t inv = ~build_matched_bits[k];
-              if (k + 1 == total_words && (total_build & 63) != 0) {
-                inv &= (uint64_t{1} << (total_build & 63)) - 1;
-              }
+            for (size_t k = w_beg; k < w_end; ++k) {
+              uint64_t inv = mask_for(k);
               const size_t base_i = k * 64;
               while (inv != 0) {
-                const auto bit = static_cast<size_t>(std::countr_zero(inv));
-                emit_unmatched_row(local, base_i + bit);
+                emit_row(base_i + static_cast<size_t>(std::countr_zero(inv)));
                 inv &= (inv - 1);
               }
             }
@@ -813,20 +480,19 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
           }
           const size_t begin = (total_build * w) / workers;
           const size_t end = (total_build * (w + 1)) / workers;
-          size_t unmatched_count = 0;
+          size_t unmatched = 0;
           for (size_t i = begin; i < end; ++i) {
             if (i >= build_matched.size() || build_matched[i] == 0) {
-              ++unmatched_count;
+              ++unmatched;
             }
           }
-          if (unmatched_count > 0 && Relation::HasAmpleMemoryBudget()) {
-            local.rows.reserve(std::min<size_t>(unmatched_count, 65536));
+          if (unmatched > 0 && Relation::HasAmpleMemoryBudget()) {
+            local.rows.reserve(std::min<size_t>(unmatched, 65536));
           }
           for (size_t i = begin; i < end; ++i) {
-            if (i < build_matched.size() && build_matched[i] != 0) {
-              continue;
+            if (i >= build_matched.size() || build_matched[i] == 0) {
+              emit_row(i);
             }
-            emit_unmatched_row(local, i);
           }
         }));
         if (result.runtime() != nullptr) {
@@ -866,14 +532,15 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
   if (context.execution_runtime() != nullptr) {
     context.execution_runtime()->join_ms += ElapsedMs(join_begin);
   }
-  RETURN_IF_FAIL(validate_residual_if_unevaluated(result));
+  RETURN_IF_FAIL(ValidateResidualIfUnevaluated(
+      result, initial_join_comparisons, residual, residual_error, outer));
   return result;
 }
 
 bool IsSubset(const std::unordered_set<size_t>& values,
               const std::unordered_set<size_t>& superset) {
-  return std::ranges::all_of(
-      values, [&](size_t value) { return superset.contains(value); });
+  return std::ranges::all_of(values,
+                             [&](size_t v) { return superset.contains(v); });
 }
 
 std::vector<SelectSource> ReduceOuterJoinsToInner(
@@ -888,28 +555,18 @@ std::vector<SelectSource> ReduceOuterJoinsToInner(
   if (!where) {
     return reduced;
   }
-  const std::vector<PredicateInfo> predicates =
-      AnalyzePredicates(where, schemas);
-  const bool resolved =
-      std::ranges::all_of(predicates, [](const PredicateInfo& predicate) {
-        return predicate.resolved && !predicate.contains_query;
-      });
-  if (!resolved) {
+  const auto predicates = AnalyzePredicates(where, schemas);
+  if (!std::ranges::all_of(predicates, [](const PredicateInfo& p) {
+        return p.resolved && !p.contains_query;
+      })) {
     return reduced;
   }
-  // Resolve bare names against the same schemas used by predicate analysis.
-  // A qualifier-only check misses valid null rejection in ordinary SQL such
-  // as `WHERE return_reason = reason_key` after a LEFT JOIN.
-  // ExpressionRejectsNullsWhere calls its matcher once per (outer join, WHERE
-  // node); resolving a column with a fresh linear, case-insensitive schema
-  // walk on every call made this quadratic in the number of joins. Resolve
-  // each column touched by WHERE once up front and reuse the result.
   std::unordered_map<ColumnName, std::vector<size_t>> where_column_sources;
   for (const ColumnName& column : where->TouchedColumns()) {
     auto& sources = where_column_sources[column];
-    for (size_t source = 0; source < schemas.size(); ++source) {
-      if (LocalColumnOffset(schemas[source].schema, column)) {
-        sources.push_back(source);
+    for (size_t s = 0; s < schemas.size(); ++s) {
+      if (LocalColumnOffset(schemas[s].schema, column)) {
+        sources.push_back(s);
       }
     }
   }
@@ -918,39 +575,31 @@ std::vector<SelectSource> ReduceOuterJoinsToInner(
         where,
         [&](const ColumnName& column) {
           const auto found = where_column_sources.find(column);
-          if (found == where_column_sources.end()) {
-            return false;
-          }
-          return std::ranges::any_of(found->second, [&](size_t source) {
-            return source >= begin && source < end;
-          });
+          return found != where_column_sources.end() &&
+                 std::ranges::any_of(found->second, [&](size_t s) {
+                   return s >= begin && s < end;
+                 });
         },
-        /*bare_column_rejects_null=*/true);
+        true);
   };
-  bool any_outer = false;
-  bool all_reducible = true;
-  for (size_t index = 1; index < reduced.size(); ++index) {
-    const JoinType type = reduced[index].join_type;
+  bool any_outer = false, all_reducible = true;
+  for (size_t i = 1; i < reduced.size(); ++i) {
+    const JoinType type = reduced[i].join_type;
     if (type != JoinType::kLeft && type != JoinType::kRight &&
         type != JoinType::kFull) {
       continue;
     }
     any_outer = true;
-    if (reduced[index].query || reduced[index].unnest ||
-        reduced[index].from_nested_join) {
+    if (reduced[i].query || reduced[i].unnest || reduced[i].from_nested_join) {
       all_reducible = false;
       continue;
     }
-    bool rejects = false;
-    if (type == JoinType::kLeft) {
-      rejects = rejects_side(index, index + 1);
-    } else if (type == JoinType::kRight) {
-      rejects = rejects_side(0, index);
-    } else {
-      rejects = rejects_side(0, index) && rejects_side(index, index + 1);
-    }
+    const bool rejects = type == JoinType::kLeft ? rejects_side(i, i + 1)
+                         : type == JoinType::kRight
+                             ? rejects_side(0, i)
+                             : (rejects_side(0, i) && rejects_side(i, i + 1));
     if (rejects) {
-      reduced[index].join_type = JoinType::kInner;
+      reduced[i].join_type = JoinType::kInner;
     } else {
       all_reducible = false;
     }

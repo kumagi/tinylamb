@@ -19,6 +19,7 @@
 #include "common/status_or.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/aggregate_expression.hpp"
+#include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "query/statement.hpp"
@@ -357,12 +358,22 @@ struct AggregateAccumulator {
   }
 };
 
-// Keep AggregateAccumulator compact (<= 192 B, 3 cache lines) so std::deque
-// packs multiple elements per 512-byte chunk instead of allocating 1 per slot,
-// and high-cardinality GROUP BY state tables stay lean.
+// Keep AggregateAccumulator compact (<= 192 B, 3 cache lines) for std::deque.
 static_assert(sizeof(AggregateAccumulator) <= 192,
               "AggregateAccumulator regressed above 192 bytes; move rare "
               "fields into AggregateAccumulator::ColdState");
+
+[[nodiscard]] inline bool IsCountStar(const AggregateExpression& aggregate) {
+  return aggregate.GetType() == AggregationType::kCount &&
+         (!aggregate.Child() ||
+          (aggregate.Child()->Type() == TypeTag::kColumnValue &&
+           aggregate.Child()->AsColumnValue().GetColumnName().name == "*"));
+}
+
+TypeTag ResolveTypeTagInScope(const ExpressionBase& expr, const Scope& scope);
+TypeTag PromotedBranchType(const Scope& scope,
+                           const std::vector<Expression>& exprs);
+Value NormalizeBranchValue(Value value, TypeTag target);
 
 bool DecodeSketch(std::string_view bytes, int* typecode, int64_t* precision,
                   std::vector<std::string>* entries);

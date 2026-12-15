@@ -1,33 +1,23 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #pragma once
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
-#include <cctype>
 #include <chrono>
-#include <cmath>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <deque>
 #include <functional>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <type_traits>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -35,43 +25,22 @@
 #include "common/container_util.hpp"
 #include "common/hash.hpp"
 #include "common/parallel_work.hpp"
-#include "common/platform/endian.hpp"
-#include "common/platform/hash.hpp"
-#include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
-#include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/detail/expression_eval.hpp"
-#include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
-#include "expression/case_expression.hpp"
-#include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
-#include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
-#include "expression/function_call_expression.hpp"
-#include "expression/in_expression.hpp"
-#include "expression/jit.hpp"
-#include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
-#include "expression/query_expression.hpp"
-#include "expression/rewrite.hpp"
-#include "expression/unary_expression.hpp"
-#include "table/lstable_bridge.hpp"
-#include "table/table.hpp"
-#include "table/table_statistics.hpp"
-#include "type/collation.hpp"
 #include "type/column_name.hpp"
-#include "type/date.hpp"
+#include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
@@ -91,7 +60,6 @@ class FlatJoinValueBuckets {
     const_iterator() = default;
     const_iterator(const FlatJoinValueBuckets* buckets, uint32_t index)
         : buckets_(buckets), index_(index) {}
-
     const Entry& operator*() const { return buckets_->entries_[index_]; }
     const Entry* operator->() const { return &buckets_->entries_[index_]; }
     const_iterator& operator++() {
@@ -131,7 +99,6 @@ class FlatJoinValueBuckets {
     EnsureBuckets();
     return emplace_bucket(std::forward<KeyLike>(key), value, BucketIndex(key));
   }
-
   template <typename KeyLike>
   bool emplace_hashed(KeyLike&& key, Mapped value, uint64_t hash) {
     EnsureBuckets();
@@ -141,38 +108,25 @@ class FlatJoinValueBuckets {
 
   [[nodiscard]] std::pair<const_iterator, const_iterator> equal_range(
       const Key& key) const {
-    if (buckets_.empty()) {
-      return {const_iterator(this, kNoEntry), const_iterator(this, kNoEntry)};
-    }
-    const size_t bucket = BucketIndex(key);
-    return {const_iterator(this, FindHead(key, bucket)),
-            const_iterator(this, kNoEntry)};
+    return buckets_.empty() ? EmptyRange() : RangeFor(key, BucketIndex(key));
   }
-
   [[nodiscard]] std::pair<const_iterator, const_iterator> equal_range_hashed(
       const Key& key, uint64_t hash) const {
-    if (buckets_.empty()) {
-      return {const_iterator(this, kNoEntry), const_iterator(this, kNoEntry)};
-    }
-    const size_t bucket = static_cast<size_t>(hash) & (buckets_.size() - 1);
-    return {const_iterator(this, FindHead(key, bucket)),
-            const_iterator(this, kNoEntry)};
+    return buckets_.empty() ? EmptyRange()
+                            : RangeFor(key, static_cast<size_t>(hash) &
+                                                (buckets_.size() - 1));
   }
-
   void PrefetchBucket(const Key& key) const {
-    if (buckets_.empty()) {
-      return;
+    if (!buckets_.empty()) {
+      __builtin_prefetch(
+          static_cast<const uint32_t*>(&buckets_[BucketIndex(key)]));
     }
-    __builtin_prefetch(
-        static_cast<const uint32_t*>(&buckets_[BucketIndex(key)]));
   }
-
   void PrefetchBucketHashed(uint64_t hash) const {
-    if (buckets_.empty()) {
-      return;
+    if (!buckets_.empty()) {
+      __builtin_prefetch(static_cast<const uint32_t*>(
+          &buckets_[static_cast<size_t>(hash) & (buckets_.size() - 1)]));
     }
-    __builtin_prefetch(static_cast<const uint32_t*>(
-        &buckets_[static_cast<size_t>(hash) & (buckets_.size() - 1)]));
   }
 
  private:
@@ -182,13 +136,19 @@ class FlatJoinValueBuckets {
     uint32_t duplicate_next;
     uint32_t collision_next;
   };
-
+  [[nodiscard]] std::pair<const_iterator, const_iterator> EmptyRange() const {
+    return {const_iterator(this, kNoEntry), const_iterator(this, kNoEntry)};
+  }
+  [[nodiscard]] std::pair<const_iterator, const_iterator> RangeFor(
+      const Key& key, size_t bucket) const {
+    return {const_iterator(this, FindHead(key, bucket)),
+            const_iterator(this, kNoEntry)};
+  }
   void EnsureBuckets() {
     if (buckets_.empty()) {
       buckets_.assign(8, kNoEntry);
     }
   }
-
   template <typename KeyLike>
   bool emplace_bucket(KeyLike&& key, Mapped value, size_t bucket) {
     const uint32_t head = FindHead(key, bucket);
@@ -198,10 +158,9 @@ class FlatJoinValueBuckets {
     buckets_[bucket] = index;
     return head == kNoEntry;
   }
-
   [[nodiscard]] size_t BucketIndex(const Key& key) const {
     if (buckets_.empty()) {
-      return 0;  // callers guard empty tables before dereferencing
+      return 0;
     }
     if constexpr (std::is_same_v<Key, int64_t>) {
       return static_cast<size_t>(
@@ -211,7 +170,6 @@ class FlatJoinValueBuckets {
       return hash_(key) & (buckets_.size() - 1);
     }
   }
-
   [[nodiscard]] uint32_t FindHead(const Key& key, size_t bucket) const {
     for (uint32_t index = buckets_[bucket]; index != kNoEntry;
          index = entries_[index].collision_next) {
@@ -274,21 +232,22 @@ class ShardedFlatJoinValueBuckets {
     };
     workers = std::max<size_t>(1, std::min(workers, total));
     std::vector<std::array<std::vector<Item>, kShards>> worker_parts(workers);
-    const size_t approx_per_shard =
+    const size_t approx =
         std::max<size_t>(4, ((total / workers) / kShards) + 4);
     for (auto& parts : worker_parts) {
       for (auto& vec : parts) {
-        vec.reserve(approx_per_shard);
+        vec.reserve(approx);
       }
     }
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
-      const size_t begin = (total * w) / workers;
       const size_t end = (total * (w + 1)) / workers;
       auto& local = worker_parts[w];
-      for (size_t i = begin; i < end; ++i) {
+      for (size_t i = (total * w) / workers; i < end; ++i) {
         Key k;
         Mapped val;
-        if (!fill_fn(i, &k, &val)) continue;
+        if (!fill_fn(i, &k, &val)) {
+          continue;
+        }
         const uint64_t h = HashKey(k);
         local[static_cast<size_t>(h >> 58)].push_back(
             Item{std::move(k), val, h});
@@ -315,9 +274,8 @@ class ShardedFlatJoinValueBuckets {
         }
       } catch (const std::exception& e) {
         std::scoped_lock lock(error_mutex);
-        if (error.ok()) {
+        if (error.ok())
           error = StatusError(StatusCode::kRuntimeError, e.what());
-        }
       }
     }));
     return error;
@@ -330,22 +288,18 @@ class ShardedFlatJoinValueBuckets {
       return Fmix64(static_cast<uint64_t>(hash_(key)));
     }
   }
-
   [[nodiscard]] std::pair<const_iterator, const_iterator> equal_range(
       const Key& key) const {
     return equal_range_hashed(key, HashKey(key));
   }
-
   [[nodiscard]] std::pair<const_iterator, const_iterator> equal_range_hashed(
       const Key& key, uint64_t hash) const {
     return shards_[static_cast<size_t>(hash >> 58)].equal_range_hashed(key,
                                                                        hash);
   }
-
   void PrefetchBucket(const Key& key) const {
     PrefetchBucketHashed(HashKey(key));
   }
-
   void PrefetchBucketHashed(uint64_t hash) const {
     shards_[static_cast<size_t>(hash >> 58)].PrefetchBucketHashed(hash);
   }
@@ -368,18 +322,10 @@ using ShardedFlatJoinIdxBuckets =
 }  // namespace tinylamb::relational_detail
 
 namespace tinylamb::relational_detail::row_join_detail {
-// Parallel probe for large in-memory hash joins. Workers own statically
-// interleaved chunks and accumulate private Relations; worker-order merging is
-// deterministic for a fixed worker count, but differs from serial probe order.
-// Each Relation observes the query memory budget and can spill. Build buckets
-// are read-only; RIGHT/FULL match tracking uses private worker bitmaps merged
-// after the probe. Residuals must be pure positional programs; callers exclude
-// null-safe keys.
+
 constexpr size_t kParallelProbeMinLeftRows = 16384;
 constexpr size_t kParallelProbeChunk = 512;
 
-// A row-only residual can run on probe workers without entering the shared
-// transaction/evaluator context. Preserve conjunct order and short circuiting.
 inline std::vector<size_t> MatchingColumnOffsets(const Schema& schema,
                                                  const std::string& name) {
   std::vector<size_t> offsets;
@@ -414,9 +360,10 @@ inline bool IsDeclaredUsingEquality(
 
 inline std::optional<std::vector<BytecodeProgram>> CompileProbeResiduals(
     const std::vector<Expression>& predicates, const Schema& schema) {
-  const bool disabled = ::tinylamb::platform::EnvTruthy(
-      "TINYLAMB_DISABLE_PARALLEL_JOIN_RESIDUAL");
-  if (predicates.empty() || disabled || !BytecodeEnabled()) {
+  if (predicates.empty() ||
+      ::tinylamb::platform::EnvTruthy(
+          "TINYLAMB_DISABLE_PARALLEL_JOIN_RESIDUAL") ||
+      !BytecodeEnabled()) {
     return std::nullopt;
   }
   std::vector<BytecodeProgram> programs;
@@ -435,6 +382,68 @@ inline std::optional<std::vector<BytecodeProgram>> CompileProbeResiduals(
     programs.push_back(std::move(*program));
   }
   return programs;
+}
+
+inline void AppendRowWithFixedHint(Relation& target, Row&& row,
+                                   size_t fixed_row_bytes,
+                                   size_t flush_granularity) {
+  if (fixed_row_bytes != 0) {
+    target.AddRowWithKnownBytes(std::move(row), fixed_row_bytes,
+                                flush_granularity);
+  } else {
+    target.AddRow(std::move(row));
+  }
+}
+
+inline Row PadMutableRowNulls(Row& src, size_t pad_cols, bool src_on_left) {
+  if (src_on_left) {
+    src.values_.resize(src.values_.size() + pad_cols);
+    return std::move(src);
+  }
+  const size_t width = src.Count();
+  if (src.values_.capacity() >= pad_cols + width) {
+    src.values_.resize(pad_cols + width);
+    std::move_backward(src.values_.begin(),
+                       src.values_.begin() + static_cast<std::ptrdiff_t>(width),
+                       src.values_.end());
+    std::fill_n(src.values_.begin(), pad_cols, Value());
+    return std::move(src);
+  }
+  std::vector<Value> padded(pad_cols + width);
+  std::move(src.values_.begin(), src.values_.end(),
+            padded.begin() + static_cast<std::ptrdiff_t>(pad_cols));
+  std::vector<Value>().swap(src.values_);
+  return Row(std::move(padded));
+}
+
+inline Row CombineMutableWithBuildRow(Row& mut_probe, const Row& build_row,
+                                      bool stream_is_left) {
+  auto& values = mut_probe.values_;
+  const size_t build_w = build_row.values_.size();
+  if (stream_is_left) {
+    ::tinylamb::ReserveGeometric(values, build_w);
+    values.insert(values.end(), build_row.values_.begin(),
+                  build_row.values_.end());
+    return std::move(mut_probe);
+  }
+  const size_t probe_w = values.size();
+  if (values.capacity() >= build_w + probe_w) {
+    values.resize(build_w + probe_w);
+    std::move_backward(values.begin(),
+                       values.begin() + static_cast<std::ptrdiff_t>(probe_w),
+                       values.end());
+    std::copy(build_row.values_.begin(), build_row.values_.end(),
+              values.begin());
+    return std::move(mut_probe);
+  }
+  std::vector<Value> combined;
+  combined.reserve(build_w + probe_w);
+  combined.insert(combined.end(), build_row.values_.begin(),
+                  build_row.values_.end());
+  combined.insert(combined.end(), std::make_move_iterator(values.begin()),
+                  std::make_move_iterator(values.end()));
+  std::vector<Value>().swap(values);
+  return Row(std::move(combined));
 }
 
 template <typename Buckets, typename KeyOfRow>
@@ -461,8 +470,6 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
     shards[w].set_runtime(&shard_runtimes[w]);
     shards[w].schema = result->schema;
   }
-  // Cache-line padded: every worker bumps its own counter once per emitted
-  // match, so adjacent unpadded slots would false-share on the hot line.
   struct alignas(64) PaddedComparison {
     size_t value{0};
   };
@@ -478,32 +485,19 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
       (bits_bytes == 0 || bits_charge.TryAdd(bits_bytes));
   std::vector<std::vector<uint64_t>> worker_bits;
   if (use_private_bits && bitset_words > 0) {
-    worker_bits.resize(worker_count);
-    for (size_t w = 0; w < worker_count; ++w) {
-      worker_bits[w].assign(bitset_words, 0);
-    }
+    worker_bits.assign(worker_count, std::vector<uint64_t>(bitset_words, 0));
   }
   const size_t flush_granularity = Relation::ChargeFlushGranularity();
-  const auto emit_local_row = [&](Relation& local, Row&& out_row) {
-    if (fixed_row_bytes != 0) {
-      local.AddRowWithKnownBytes(std::move(out_row), fixed_row_bytes,
-                                 flush_granularity);
-    } else {
-      local.AddRow(std::move(out_row));
-    }
-  };
   if (Relation::HasAmpleMemoryBudget() && worker_count > 0) {
     const size_t per_worker = (total + worker_count - 1) / worker_count;
-    const size_t est_per_shard = left_outer_emit
-                                     ? std::min<size_t>(per_worker, 65536)
-                                     : std::min<size_t>(per_worker, 2048);
+    const size_t est = left_outer_emit ? std::min<size_t>(per_worker, 65536)
+                                       : std::min<size_t>(per_worker, 2048);
     for (Relation& shard : shards) {
-      shard.rows.reserve(est_per_shard);
+      shard.rows.reserve(est);
     }
   }
   std::mutex error_mutex;
   Status first_error{Status::kSuccess};
-
   constexpr bool kHasHashedLookup =
       requires(const Buckets& b, const decltype(key_of_row(left_rows[0]))& k) {
         b.HashKey(k);
@@ -522,15 +516,13 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
       const auto idx = static_cast<size_t>(build_row - build_base);
       if (local_bits != nullptr) {
         local_bits[idx >> 6] |= (uint64_t{1} << (idx & 63));
-        return;
-      }
-      if (worker_count <= 1) {
+      } else if (worker_count <= 1) {
         (*build_matched)[idx] = 1;
-        return;
-      }
-      std::atomic_ref<char> flag((*build_matched)[idx]);
-      if (flag.load(std::memory_order_relaxed) == 0) {
-        flag.store(1, std::memory_order_relaxed);
+      } else {
+        std::atomic_ref<char> flag((*build_matched)[idx]);
+        if (flag.load(std::memory_order_relaxed) == 0) {
+          flag.store(1, std::memory_order_relaxed);
+        }
       }
     };
     const size_t begin = (total * worker_id) / worker_count;
@@ -542,43 +534,18 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
       const auto emit_unmatched_probe = [&](size_t row_idx) {
         if (!can_move_left) {
           const Row& probe_row = left_rows[row_idx];
-          if (stream_is_left) {
-            std::vector<Value> padded;
-            padded.reserve(probe_row.Count() + right_width);
-            padded.insert(padded.end(), probe_row.values_.begin(),
-                          probe_row.values_.end());
-            padded.resize(probe_row.Count() + right_width);
-            emit_local_row(local, Row(std::move(padded)));
-          } else {
-            std::vector<Value> padded(right_width + probe_row.Count());
-            std::copy(
-                probe_row.values_.begin(), probe_row.values_.end(),
-                padded.begin() + static_cast<std::ptrdiff_t>(right_width));
-            emit_local_row(local, Row(std::move(padded)));
-          }
+          std::vector<Value> nulls(right_width);
+          AppendRowWithFixedHint(
+              local,
+              stream_is_left ? ConcatRows(probe_row, Row(std::move(nulls)))
+                             : ConcatRows(Row(std::move(nulls)), probe_row),
+              fixed_row_bytes, flush_granularity);
           return;
         }
-        Row& probe_row = left.rows[row_idx];
-        if (stream_is_left) {
-          probe_row.values_.resize(probe_row.Count() + right_width);
-          emit_local_row(local, std::move(probe_row));
-        } else if (probe_row.values_.capacity() >=
-                   right_width + probe_row.Count()) {
-          const size_t probe_width = probe_row.Count();
-          probe_row.values_.resize(right_width + probe_width);
-          std::move_backward(probe_row.values_.begin(),
-                             probe_row.values_.begin() +
-                                 static_cast<std::ptrdiff_t>(probe_width),
-                             probe_row.values_.end());
-          std::fill_n(probe_row.values_.begin(), right_width, Value());
-          emit_local_row(local, std::move(probe_row));
-        } else {
-          std::vector<Value> padded(right_width + probe_row.Count());
-          std::move(probe_row.values_.begin(), probe_row.values_.end(),
-                    padded.begin() + static_cast<std::ptrdiff_t>(right_width));
-          std::vector<Value>().swap(probe_row.values_);
-          emit_local_row(local, Row(std::move(padded)));
-        }
+        AppendRowWithFixedHint(
+            local,
+            PadMutableRowNulls(left.rows[row_idx], right_width, stream_is_left),
+            fixed_row_bytes, flush_granularity);
       };
       constexpr size_t kBatch = 16;
       using KeyType = std::decay_t<decltype(key_of_row(left_rows[begin]))>;
@@ -652,7 +619,8 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
               }
               matched = true;
               mark_build_match(build_row);
-              emit_local_row(local, std::move(combined));
+              AppendRowWithFixedHint(local, std::move(combined),
+                                     fixed_row_bytes, flush_granularity);
             }
             if (!matched && left_outer_emit) {
               emit_unmatched_probe(chunk + j);
@@ -661,55 +629,26 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
           }
           for (auto iter = eq_begin; iter != eq_end;) {
             const Row* build_row = iter->second;
-            // Advance while a borrowed probe key still has its original row.
-            // Only the last match may consume the input buffer.
             ++iter;
             ++comparisons[worker_id].value;
             mark_build_match(build_row);
             if (iter == eq_end && can_move_left) {
-              Row& mut_left = left.rows[chunk + j];
-              auto& values = mut_left.values_;
-              if (stream_is_left) {
-                ::tinylamb::ReserveGeometric(values, build_row->values_.size());
-                values.insert(values.end(), build_row->values_.begin(),
-                              build_row->values_.end());
-                emit_local_row(local, std::move(mut_left));
-              } else if (values.capacity() >=
-                         build_row->values_.size() + values.size()) {
-                const size_t probe_width = values.size();
-                const size_t build_w = build_row->values_.size();
-                values.resize(build_w + probe_width);
-                std::move_backward(
-                    values.begin(),
-                    values.begin() + static_cast<std::ptrdiff_t>(probe_width),
-                    values.end());
-                std::copy(build_row->values_.begin(), build_row->values_.end(),
-                          values.begin());
-                emit_local_row(local, std::move(mut_left));
-              } else {
-                std::vector<Value> combined;
-                combined.reserve(build_row->values_.size() + values.size());
-                combined.insert(combined.end(), build_row->values_.begin(),
-                                build_row->values_.end());
-                combined.insert(combined.end(),
-                                std::make_move_iterator(values.begin()),
-                                std::make_move_iterator(values.end()));
-                std::vector<Value>().swap(values);
-                emit_local_row(local, Row(std::move(combined)));
-              }
+              AppendRowWithFixedHint(
+                  local,
+                  CombineMutableWithBuildRow(left.rows[chunk + j], *build_row,
+                                             stream_is_left),
+                  fixed_row_bytes, flush_granularity);
               break;
             }
-            emit_local_row(local, stream_is_left
-                                      ? ConcatRows(left_row, *build_row)
-                                      : ConcatRows(*build_row, left_row));
+            AppendRowWithFixedHint(local,
+                                   stream_is_left
+                                       ? ConcatRows(left_row, *build_row)
+                                       : ConcatRows(*build_row, left_row),
+                                   fixed_row_bytes, flush_granularity);
           }
         }
       }
       if (!release_disabled && can_move_left) {
-        // Every probe key in this chunk has been consumed. Accepted rows
-        // own their cells; rejected/copy-only rows no longer feed a probe.
-        // Release those buffers on their current workers while still hot,
-        // avoiding a serial coordinator pass over the rejected payloads.
         for (size_t i = begin; i < end; ++i) {
           if (!left.rows[i].values_.empty()) {
             std::vector<Value>().swap(left.rows[i].values_);
@@ -721,14 +660,12 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
       if (first_error.ok()) {
         first_error = StatusError(StatusCode::kRuntimeError, error.what());
       }
-      return;
     } catch (...) {
       std::scoped_lock error_lock(error_mutex);
       if (first_error.ok()) {
         first_error =
             StatusError(StatusCode::kRuntimeError, "parallel probe failed");
       }
-      return;
     }
   };
 
@@ -749,9 +686,6 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
         for (size_t w = 0; w < worker_count; ++w) {
           word |= worker_bits[w][k];
         }
-        if (word == 0) {
-          continue;
-        }
         const size_t base_idx = k * 64;
         while (word != 0) {
           const auto bit = static_cast<size_t>(std::countr_zero(word));
@@ -764,16 +698,16 @@ Status ParallelHashProbe(  // NOLINT(misc-use-anonymous-namespace)
     }
   }
   if (result->runtime() != nullptr) {
-    for (const auto& runtime : shard_runtimes) {
-      result->runtime()->relation_spills += runtime.relation_spills;
+    for (const auto& rt : shard_runtimes) {
+      result->runtime()->relation_spills += rt.relation_spills;
     }
   }
   const Status merge_status = Relation::MergeShardsInto(shards, result);
   if (first_error.ok() && merge_status != Status::kSuccess) {
     first_error = merge_status;
   }
-  for (const PaddedComparison& count : comparisons) {
-    *join_comparisons += count.value;
+  for (const PaddedComparison& c : comparisons) {
+    *join_comparisons += c.value;
   }
   return first_error;
 }
@@ -796,8 +730,7 @@ inline size_t FixedJoinRowBytes(const Relation& left, const Relation& right,
 
 template <typename Key, typename Hash = std::hash<Key>, typename SkipBuild,
           typename BuildKey, typename SkipProbe, typename ProbeKey,
-          typename MatchFn, typename MarkBuildFn,
-          typename UnmatchedProbeFn>
+          typename MatchFn, typename MarkBuildFn, typename UnmatchedProbeFn>
 Status ExecuteFlatBucketJoin(  // NOLINT(misc-use-anonymous-namespace)
     const Relation& build_side, Relation& probe_side,
     const std::vector<slot_t>& probe_columns, bool probe_outer_emit,
@@ -821,20 +754,15 @@ Status ExecuteFlatBucketJoin(  // NOLINT(misc-use-anonymous-namespace)
     return probe_side.ForEachRow([&](const Row& probe_row) {
       bool matched = false;
       if (!skip_probe(probe_row)) {
-        const auto key = probe_key(probe_row);
-        const auto [begin, end] = buckets.equal_range(key);
+        const auto [begin, end] = buckets.equal_range(probe_key(probe_row));
         for (auto iter = begin; iter != end; ++iter) {
           ++result->join_comparisons;
           Row combined = stream_is_left ? ConcatRows(probe_row, *iter->second)
                                         : ConcatRows(*iter->second, probe_row);
           if (matches(combined)) {
             mark_build(*iter->second);
-            if (fixed_row_bytes != 0) {
-              result->AddRowWithKnownBytes(std::move(combined), fixed_row_bytes,
-                                           flush_granularity);
-            } else {
-              result->AddRow(std::move(combined));
-            }
+            AppendRowWithFixedHint(*result, std::move(combined),
+                                   fixed_row_bytes, flush_granularity);
             matched = true;
           }
         }
@@ -865,9 +793,222 @@ Status ExecuteFlatBucketJoin(  // NOLINT(misc-use-anonymous-namespace)
   return probe_with(buckets);
 }
 
-// Bytes of inner rows one nested-loop chunk may hold: a bounded share of
-// the query memory budget, mirroring partition_budget_bytes() in
-// planning_heuristics.cpp.
+inline Status ValidateResidualIfUnevaluated(
+    const Relation& target, size_t initial_comparisons,
+    const std::vector<Expression>& residual, Status residual_error,
+    const Scope* outer, bool skip = false) {
+  if (residual_error != Status::kSuccess) {
+    return residual_error;
+  }
+  if (skip || target.join_comparisons != initial_comparisons ||
+      residual.empty()) {
+    return Status::kSuccess;
+  }
+  Row dummy_row(std::vector<Value>(target.schema.ColumnCount()));
+  Scope scope{.row = &dummy_row, .schema = &target.schema, .outer = outer};
+  scope.using_columns = target.using_columns.get();
+  const auto validate_cols = [&](const auto& self,
+                                 const Expression& expr) -> Status {
+    if (!expr || expr->Type() == TypeTag::kQueryExp) {
+      return Status::kSuccess;
+    }
+    if (expr->Type() == TypeTag::kColumnValue) {
+      const ColumnName& col = expr->AsColumnValue().GetColumnName();
+      if (col.name != "*") {
+        RETURN_IF_FAIL(TryLookup(col, scope).GetStatus());
+      }
+      return Status::kSuccess;
+    }
+    for (const Expression& child : ExpressionChildren(expr)) {
+      RETURN_IF_FAIL(self(self, child));
+    }
+    return Status::kSuccess;
+  };
+  for (const Expression& predicate : residual) {
+    RETURN_IF_FAIL(validate_cols(validate_cols, predicate));
+  }
+  return Status::kSuccess;
+}
+
+inline void RecordJoinStatsAndTime(
+    const Relation& stats_src, Relation& joined, TransactionContext& context,
+    std::chrono::steady_clock::time_point join_begin) {
+  joined.hash_joins = stats_src.hash_joins;
+  joined.hybrid_hash_joins = stats_src.hybrid_hash_joins;
+  joined.in_memory_hash_joins = stats_src.in_memory_hash_joins;
+  joined.nested_loop_joins = stats_src.nested_loop_joins;
+  joined.join_comparisons = stats_src.join_comparisons;
+  if (context.execution_runtime() != nullptr) {
+    context.execution_runtime()->join_ms += ElapsedMs(join_begin);
+  }
+}
+
+template <typename MatchFn, typename MarkBuildFn, typename UnmatchedProbeFn>
+Status DispatchInMemoryHashJoin(  // NOLINT(misc-use-anonymous-namespace)
+    const Relation& left, const Relation& right, const Relation& build_side,
+    Relation& probe_side, const std::vector<slot_t>& left_columns,
+    const std::vector<slot_t>& right_columns,
+    const std::vector<slot_t>& build_columns,
+    const std::vector<slot_t>& probe_columns,
+    const std::vector<int64_t>& build_key_offsets,
+    const std::vector<int64_t>& probe_key_offsets, bool has_null_safe_key,
+    bool probe_outer_emit, bool stream_is_left, const Row* build_base,
+    std::vector<char>* matched_ptr, std::vector<uint64_t>* matched_bits_ptr,
+    size_t fixed_row_bytes, bool can_parallelize, size_t probe_workers,
+    const std::vector<BytecodeProgram>* probe_residuals, Relation* result,
+    Status* residual_error, bool allow_packed_ranges, MatchFn matches,
+    MarkBuildFn mark_build, UnmatchedProbeFn emit_unmatched_probe) {
+  if (!has_null_safe_key && SingleIntegerJoinKey(left.schema, left_columns) &&
+      SingleIntegerJoinKey(right.schema, right_columns)) {
+    return ExecuteFlatBucketJoin<int64_t>(
+        build_side, probe_side, probe_columns, probe_outer_emit, stream_is_left,
+        build_base, matched_ptr, matched_bits_ptr, fixed_row_bytes,
+        can_parallelize, probe_workers, probe_residuals, result, residual_error,
+        [&](const Row& r) { return HasNullKey(r, build_columns); },
+        [&](const Row& r) {
+          return AddJoinKeyBias(IntegerJoinKey(r, build_columns[0]),
+                                build_key_offsets[0]);
+        },
+        [&](const Row& r) { return HasNullKey(r, probe_columns); },
+        [&](const Row& r) {
+          return AddJoinKeyBias(IntegerJoinKey(r, probe_columns[0]),
+                                probe_key_offsets[0]);
+        },
+        matches, mark_build, emit_unmatched_probe);
+  }
+  if (!has_null_safe_key && CompositeIntJoinKey(left.schema, left_columns,
+                                                right.schema, right_columns)) {
+    if (allow_packed_ranges) {
+      if (const auto packed = BuildPackedJoinRanges(build_side, build_columns,
+                                                    build_key_offsets)) {
+        return ExecuteFlatBucketJoin<int64_t>(
+            build_side, probe_side, probe_columns, probe_outer_emit,
+            stream_is_left, build_base, matched_ptr, matched_bits_ptr,
+            fixed_row_bytes, can_parallelize, probe_workers, probe_residuals,
+            result, residual_error,
+            [&](const Row& r) { return HasNullKey(r, build_columns); },
+            [&](const Row& r) {
+              return packed->Encode(r, build_columns, build_key_offsets);
+            },
+            [&](const Row& r) { return HasNullKey(r, probe_columns); },
+            [&](const Row& r) {
+              return packed->Encode(r, probe_columns, probe_key_offsets);
+            },
+            matches, mark_build, emit_unmatched_probe);
+      }
+    }
+    constexpr auto kInvalidPacked = static_cast<int64_t>(
+        (static_cast<uint64_t>(0x80000000ULL) << 32) | 0x80000000ULL);
+    auto fits_i32 = [](int64_t v) noexcept {
+      return v >= static_cast<int64_t>(std::numeric_limits<int32_t>::min()) &&
+             v <= static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+    };
+    auto pack_2x32 = [](int64_t k0, int64_t k1) noexcept -> int64_t {
+      return static_cast<int64_t>((static_cast<uint64_t>(static_cast<uint32_t>(
+                                       static_cast<int32_t>(k0)))
+                                   << 32) |
+                                  static_cast<uint64_t>(static_cast<uint32_t>(
+                                      static_cast<int32_t>(k1))));
+    };
+    bool can_pack = (build_columns.size() == 2);
+    if (can_pack) {
+      for (const Row& row : build_side.InMemoryRows()) {
+        if (HasNullKey(row, build_columns)) {
+          continue;
+        }
+        const int64_t k0 = AddJoinKeyBias(IntegerJoinKey(row, build_columns[0]),
+                                          build_key_offsets[0]);
+        const int64_t k1 = AddJoinKeyBias(IntegerJoinKey(row, build_columns[1]),
+                                          build_key_offsets[1]);
+        if (!fits_i32(k0) || !fits_i32(k1) ||
+            pack_2x32(k0, k1) == kInvalidPacked) {
+          can_pack = false;
+          break;
+        }
+      }
+    }
+    if (can_pack) {
+      return ExecuteFlatBucketJoin<int64_t>(
+          build_side, probe_side, probe_columns, probe_outer_emit,
+          stream_is_left, build_base, matched_ptr, matched_bits_ptr,
+          fixed_row_bytes, can_parallelize, probe_workers, probe_residuals,
+          result, residual_error,
+          [&](const Row& r) { return HasNullKey(r, build_columns); },
+          [&](const Row& r) {
+            return pack_2x32(AddJoinKeyBias(IntegerJoinKey(r, build_columns[0]),
+                                            build_key_offsets[0]),
+                             AddJoinKeyBias(IntegerJoinKey(r, build_columns[1]),
+                                            build_key_offsets[1]));
+          },
+          [&](const Row& r) { return HasNullKey(r, probe_columns); },
+          [&](const Row& r) noexcept -> int64_t {
+            const int64_t k0 = AddJoinKeyBias(
+                IntegerJoinKey(r, probe_columns[0]), probe_key_offsets[0]);
+            const int64_t k1 = AddJoinKeyBias(
+                IntegerJoinKey(r, probe_columns[1]), probe_key_offsets[1]);
+            return (!fits_i32(k0) || !fits_i32(k1)) ? kInvalidPacked
+                                                    : pack_2x32(k0, k1);
+          },
+          matches, mark_build, emit_unmatched_probe);
+    }
+    return ExecuteFlatBucketJoin<CompositeIntKey, CompositeIntKeyHash>(
+        build_side, probe_side, probe_columns, probe_outer_emit, stream_is_left,
+        build_base, matched_ptr, matched_bits_ptr, fixed_row_bytes,
+        can_parallelize, probe_workers, probe_residuals, result, residual_error,
+        [&](const Row& r) { return HasNullKey(r, build_columns); },
+        [&](const Row& r) {
+          return EncodeCompositeIntKey(r, build_columns, &build_key_offsets);
+        },
+        [&](const Row& r) { return HasNullKey(r, probe_columns); },
+        [&](const Row& r) {
+          return EncodeCompositeIntKey(r, probe_columns, &probe_key_offsets);
+        },
+        matches, mark_build, emit_unmatched_probe);
+  }
+  if (!has_null_safe_key &&
+      CanBorrowJoinKeys(build_side, probe_side, build_columns, probe_columns,
+                        build_key_offsets, probe_key_offsets)) {
+    return ExecuteFlatBucketJoin<BorrowedJoinKey, BorrowedJoinKeyHash>(
+        build_side, probe_side, probe_columns, probe_outer_emit, stream_is_left,
+        build_base, matched_ptr, matched_bits_ptr, fixed_row_bytes,
+        can_parallelize, probe_workers, probe_residuals, result, residual_error,
+        [&](const Row& r) { return HasNullKey(r, build_columns); },
+        [&](const Row& r) {
+          return BorrowedJoinKey{.row = &r,
+                                 .columns = &build_columns,
+                                 .biases = &build_key_offsets};
+        },
+        [&](const Row& r) { return HasNullKey(r, probe_columns); },
+        [&](const Row& r) {
+          return BorrowedJoinKey{.row = &r,
+                                 .columns = &probe_columns,
+                                 .biases = &probe_key_offsets};
+        },
+        matches, mark_build, emit_unmatched_probe);
+  }
+  return ExecuteFlatBucketJoin<std::string>(
+      build_side, probe_side, probe_columns, probe_outer_emit, stream_is_left,
+      build_base, matched_ptr, matched_bits_ptr, fixed_row_bytes,
+      can_parallelize, probe_workers, probe_residuals, result, residual_error,
+      [&](const Row& r) {
+        return !has_null_safe_key && HasNullKey(r, build_columns);
+      },
+      [&](const Row& r) {
+        return has_null_safe_key
+                   ? EncodeNullSafeJoinKey(r, build_columns)
+                   : EncodeJoinKey(r, build_columns, &build_key_offsets);
+      },
+      [&](const Row& r) {
+        return !has_null_safe_key && HasNullKey(r, probe_columns);
+      },
+      [&](const Row& r) {
+        return has_null_safe_key
+                   ? EncodeNullSafeJoinKey(r, probe_columns)
+                   : EncodeJoinKey(r, probe_columns, &probe_key_offsets);
+      },
+      matches, mark_build, emit_unmatched_probe);
+}
+
 inline size_t NestedLoopInnerChunkBytes() {
   const QueryMemoryBudget& budget = QueryMemoryBudget::Global();
   if (budget.Unlimited()) {
@@ -879,10 +1020,6 @@ inline size_t NestedLoopInnerChunkBytes() {
                           std::min(budget.Remaining() / 2, budget.Limit() / 4));
 }
 
-// Streams `rel` exactly once, invoking `fn(chunk, first_row_index)` per
-// `chunk_bytes`-bounded run of rows.  A nested-loop join over a spilled
-// inner uses it to re-scan the outer side per chunk instead of re-reading
-// the inner's spill files once per outer row.
 template <typename Fn>
 Status ForEachRowChunk(Relation& rel, size_t chunk_bytes, Fn&& fn) {
   std::vector<Row> chunk;
@@ -917,8 +1054,6 @@ Status ForEachRowChunk(Relation& rel, size_t chunk_bytes, Fn&& fn) {
         return;
       }
       if (!charge.TryAdd(bytes)) {
-        // Admit one oversized row and flush immediately so tight budgets
-        // never stall single-row progress.
         chunk.push_back(row);
         flush();
         return;

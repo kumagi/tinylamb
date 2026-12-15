@@ -6,24 +6,18 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <deque>
 #include <exception>
 #include <functional>
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <sstream>
-#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -31,21 +25,18 @@
 
 #include "common/constants.hpp"
 #include "common/container_util.hpp"
-#include "common/exc_shim.hpp"
 #include "common/hash.hpp"
 #include "common/parallel_work.hpp"
-#include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/runtime_filter.hpp"
+#include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/aggregation.hpp"
 #include "executor/detail/explain_format.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
-#include "executor/detail/grouped_numeric_hash.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/relational_fast_paths.hpp"
@@ -53,20 +44,13 @@
 #include "executor/detail/relational_set_ops.hpp"
 #include "executor/detail/relational_sort_limit.hpp"
 #include "executor/detail/scan_filter.hpp"
-#include "executor/detail/scan_tuple_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "executor/detail/work_table_index.hpp"
-#include "executor/full_scan.hpp"
 #include "executor/query_memory.hpp"
-#include "executor/set_operation.hpp"
 #include "executor/spill_file.hpp"
-#include "executor/table_sample.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
-#include "expression/bytecode.hpp"
-#include "expression/case_expression.hpp"
-#include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -80,16 +64,12 @@
 #include "expression/unary_expression.hpp"
 #include "plan/plan.hpp"
 #include "query/statement.hpp"
-#include "table/full_scan_iterator.hpp"
 #include "table/iterator.hpp"
-#include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
-#include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
-#include "type/collation.hpp"
 #include "type/column.hpp"
-#include "type/type.hpp"
+#include "type/interval.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
 
@@ -124,18 +104,10 @@ std::optional<SelectStatement> GroupDistinctSetInput(
   return grouped;
 }
 
-// Recursive-union column contract.  The set-operation metadata names the
-// column-match mode per term: `BY NAME` / `STRICT CORRESPONDING` demand the
-// same column names on both sides, plain `CORRESPONDING` keeps only the
-// columns both sides produce (GoogleSQL's INNER default), and an ON/BY
-// column list restricts either mode to the listed columns.  Positional
-// unions keep the anchor's column order and require the same width.
 bool NameMatchedUnion(const SetOperationMatch& match) {
   return match.by_name || match.corresponding || !match.columns.empty();
 }
 
-// Column names a term writes, as the author spelled them.  nullopt when the
-// width is only known after execution (an unexpanded `*`).
 std::optional<std::vector<std::string>> StaticTermNames(
     const SelectStatement& statement) {
   std::vector<std::string> names;
@@ -151,51 +123,46 @@ std::optional<std::vector<std::string>> StaticTermNames(
 
 bool ContainsColumnName(const std::vector<std::string>& names,
                         std::string_view wanted) {
-  return std::any_of(names.begin(), names.end(),
-                     [&](const std::string& candidate) {
-                       return IdentifierEquals(candidate, wanted);
-                     });
+  return std::ranges::any_of(names, [&](const std::string& candidate) {
+    return IdentifierEquals(candidate, wanted);
+  });
 }
 
-// Maps `targets` (the working table's columns, in output order) onto `source`
-// by name.  `strict` also rejects a source column the working table does not
-// name, which is what BY NAME / STRICT CORRESPONDING require.
 StatusOr<std::vector<size_t>> ResolveNameAlignment(
     const std::vector<std::string>& targets, const Schema& source, bool strict,
     const std::string& context) {
   std::vector<size_t> alignment;
   alignment.reserve(targets.size());
+  const auto align_err = [&](std::string_view a, std::string_view b,
+                             std::string_view c = {}) {
+    std::string msg = context;
+    msg.append(a);
+    msg.append(b);
+    msg.append(c);
+    return StatusError(StatusCode::kInvalidArgument, std::move(msg));
+  };
   for (const std::string& wanted : targets) {
     size_t found = source.ColumnCount();
-    for (slot_t index = 0; index < source.ColumnCount(); ++index) {
-      if (!IdentifierEquals(source.GetColumn(index).Name().name, wanted)) {
+    for (slot_t i = 0; i < source.ColumnCount(); ++i) {
+      if (!IdentifierEquals(source.GetColumn(i).Name().name, wanted)) {
         continue;
       }
       if (found != source.ColumnCount()) {
-        std::string msg = context;
-        msg += " produces duplicate column ";
-        msg += wanted;
-        return StatusError(StatusCode::kInvalidArgument, std::move(msg));
+        return align_err(" produces duplicate column ", wanted);
       }
-      found = index;
+      found = i;
     }
     if (found == source.ColumnCount()) {
-      std::string msg = context;
-      msg += " has no column named ";
-      msg += wanted;
-      return StatusError(StatusCode::kInvalidArgument, std::move(msg));
+      return align_err(" has no column named ", wanted);
     }
     alignment.push_back(found);
   }
   if (strict) {
-    for (slot_t index = 0; index < source.ColumnCount(); ++index) {
-      const std::string& name = source.GetColumn(index).Name().name;
+    for (slot_t i = 0; i < source.ColumnCount(); ++i) {
+      const std::string& name = source.GetColumn(i).Name().name;
       if (!ContainsColumnName(targets, name)) {
-        std::string msg = context;
-        msg += " produces column ";
-        msg += name;
-        msg += " that the working table does not name";
-        return StatusError(StatusCode::kInvalidArgument, std::move(msg));
+        return align_err(" produces column ", name,
+                         " that the working table does not name");
       }
     }
   }
@@ -275,51 +242,90 @@ bool StatementReferencesCte(  // NOLINT(misc-no-recursion)
       }
     }
   }
-  for (const SelectSource& src : stmt.Sources()) {
-    if (src.query != nullptr) {
-      if (StatementReferencesCte(*src.query, cte_name)) {
-        return true;
-      }
-    } else if (!src.table.empty() && IdentifierEquals(src.table, cte_name)) {
-      return true;
-    }
-    if (ExpressionReferencesCte(src.join_condition, cte_name) ||
-        ExpressionReferencesCte(src.unnest, cte_name)) {
-      return true;
-    }
-  }
-  if (ExpressionReferencesCte(stmt.WhereClause(), cte_name) ||
-      ExpressionReferencesCte(stmt.Having(), cte_name) ||
-      ExpressionReferencesCte(stmt.Qualify(), cte_name)) {
-    return true;
-  }
-  for (const NamedExpression& item : stmt.SelectList()) {
-    if (ExpressionReferencesCte(item.expression, cte_name)) {
-      return true;
-    }
-  }
-  for (const Expression& expr : stmt.GroupBy()) {
-    if (ExpressionReferencesCte(expr, cte_name)) {
-      return true;
-    }
-  }
-  for (const Expression& expr : stmt.DistinctOn()) {
-    if (ExpressionReferencesCte(expr, cte_name)) {
-      return true;
-    }
-  }
-  for (const auto& term : stmt.OrderBy()) {
-    if (ExpressionReferencesCte(term.expression, cte_name)) {
-      return true;
-    }
-  }
-  for (const auto& branch : stmt.UnionAll()) {
-    if (branch != nullptr && StatementReferencesCte(*branch, cte_name)) {
-      return true;
-    }
-  }
-  return SetOpNodeReferencesCte(stmt.GetSetOperationTree().get(), &stmt,
+  const auto ref_e = [&](const Expression& e) {
+    return ExpressionReferencesCte(e, cte_name);
+  };
+  const auto ref_item = [&](const auto& x) { return ref_e(x.expression); };
+  const auto ref_stmt = [&](const auto& s) {
+    return s != nullptr && StatementReferencesCte(*s, cte_name);
+  };
+  return std::ranges::any_of(
+             stmt.Sources(),
+             [&](const SelectSource& src) {
+               return (src.query != nullptr
+                           ? StatementReferencesCte(*src.query, cte_name)
+                           : (!src.table.empty() &&
+                              IdentifierEquals(src.table, cte_name))) ||
+                      ref_e(src.join_condition) || ref_e(src.unnest);
+             }) ||
+         ref_e(stmt.WhereClause()) || ref_e(stmt.Having()) ||
+         ref_e(stmt.Qualify()) ||
+         std::ranges::any_of(stmt.SelectList(), ref_item) ||
+         std::ranges::any_of(stmt.GroupBy(), ref_e) ||
+         std::ranges::any_of(stmt.DistinctOn(), ref_e) ||
+         std::ranges::any_of(stmt.OrderBy(), ref_item) ||
+         std::ranges::any_of(stmt.UnionAll(), ref_stmt) ||
+         SetOpNodeReferencesCte(stmt.GetSetOperationTree().get(), &stmt,
                                 cte_name);
+}
+
+std::vector<const SelectStatement*> PrepareSetTerms(
+    const SelectStatement& head,
+    const std::vector<std::shared_ptr<SelectStatement>>& branches,
+    bool distinct_inputs, std::deque<SelectStatement>* owned) {
+  std::vector<const SelectStatement*> ptrs;
+  ptrs.reserve(1 + branches.size());
+  auto add = [&](const SelectStatement& part) {
+    if (distinct_inputs) {
+      if (auto grouped = GroupDistinctSetInput(part)) {
+        owned->push_back(std::move(*grouped));
+        ptrs.push_back(&owned->back());
+        return;
+      }
+    }
+    ptrs.push_back(&part);
+  };
+  add(head);
+  for (const auto& b : branches) {
+    add(*b);
+  }
+  return ptrs;
+}
+
+void EnsureSharedBaseCache(ExecutionRuntime* rt, const SelectStatement& stmt) {
+  if (rt != nullptr && !rt->shared_base_cache &&
+      (!rt->reusable_base_relations.empty() || !stmt.WithQueries().empty() ||
+       !stmt.UnionAll().empty() || stmt.GetSetOperationTree() != nullptr)) {
+    rt->shared_base_cache = std::make_shared<SharedBaseRelationCache>();
+  }
+}
+
+Status TryCoerceCell(Value& value, ValueType target, bool allow_varchar,
+                     bool* invalid_date) {
+  *invalid_date = false;
+  if (target == ValueType::kDouble && value.type == ValueType::kInt64) {
+    value = Value(
+        value.IsUnsigned()
+            ? static_cast<double>(static_cast<uint64_t>(value.value.int_value))
+            : static_cast<double>(value.value.int_value));
+    return Status::kSuccess;
+  }
+  if (target == ValueType::kDate && value.type == ValueType::kVarChar) {
+    StatusOr<Value> dv = Value::TryDate(value.value.varchar_value);
+    if (!dv.HasValue()) {
+      *invalid_date = true;
+      return dv.GetStatus();
+    }
+    value = dv.MoveValue();
+    return Status::kSuccess;
+  }
+  if (allow_varchar && target == ValueType::kVarChar &&
+      (value.type == ValueType::kInt64 || value.type == ValueType::kDouble ||
+       value.type == ValueType::kDate)) {
+    value = Value(value.AsString());
+    return Status::kSuccess;
+  }
+  return Status::kInvalidArgument;
 }
 
 }  // namespace
@@ -336,25 +342,18 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
       (depth_spec == nullptr && !StatementReferencesCte(body, name))) {
     return ExecuteQuery(context, body, outer, inherited_ctes);
   }
+  const auto cte_err = [&](std::string_view suffix) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "recursive CTE " + name + std::string(suffix));
+  };
+  const auto& tree = body.GetSetOperationTree();
+  const bool use_grouped_tree = tree != nullptr && tree->grouped &&
+                                tree->first != nullptr &&
+                                !StatementReferencesCte(*tree->first, name);
+  const auto& union_branches =
+      use_grouped_tree ? tree->branches : body.UnionAll();
 
-  // Evaluate the non-recursive head once, then bind the CTE name to only the
-  // previous round's delta while evaluating each recursive branch.  This is
-  // the work-table contract that the old merge omitted entirely.
-  // When the recursive CTE body has a parenthesized non-recursive set-op
-  // anchor (e.g. `(SELECT 1 UNION ALL SELECT 20) UNION ALL SELECT ... FROM
-  // q1`), evaluate `tree->first` intact as the anchor and take the top-level
-  // `tree->branches` as the remaining terms so parenthesized set-op semantics
-  // are preserved and inner anchor branches are not re-evaluated.
-  const bool use_grouped_tree =
-      body.GetSetOperationTree() != nullptr &&
-      body.GetSetOperationTree()->grouped &&
-      body.GetSetOperationTree()->first != nullptr &&
-      !StatementReferencesCte(*body.GetSetOperationTree()->first, name);
-  const std::vector<std::shared_ptr<SelectStatement>>& union_branches =
-      use_grouped_tree ? body.GetSetOperationTree()->branches : body.UnionAll();
-
-  SelectStatement anchor =
-      use_grouped_tree ? *body.GetSetOperationTree()->first : body;
+  SelectStatement anchor = use_grouped_tree ? *tree->first : body;
   if (!use_grouped_tree) {
     anchor.ClearUnionAll();
     anchor.SetOrderBy({});
@@ -366,126 +365,90 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
   RETURN_IF_FAIL(anchor_result.FinishSpill());
 
   const bool track_depth = depth_spec != nullptr;
-  const std::vector<SetOperationKind>& raw_kinds =
-      use_grouped_tree ? body.GetSetOperationTree()->kinds
-                       : body.SetOperationKinds();
+  const auto depth_in_range = [&](int64_t d) {
+    return !track_depth || (depth_spec->lower <= d && d <= depth_spec->upper);
+  };
+  const auto& raw_kinds =
+      use_grouped_tree ? tree->kinds : body.SetOperationKinds();
   const SetOperationKind default_kind = body.UnionDistinct()
                                             ? SetOperationKind::kUnion
                                             : SetOperationKind::kUnionAll;
-  bool any_union_distinct = body.UnionDistinct();
-  for (size_t index = 0; index < union_branches.size(); ++index) {
+  bool distinct = body.UnionDistinct();
+  for (size_t i = 0; i < union_branches.size(); ++i) {
     const SetOperationKind kind =
-        index < raw_kinds.size() ? raw_kinds[index] : default_kind;
+        i < raw_kinds.size() ? raw_kinds[i] : default_kind;
     if (kind != SetOperationKind::kUnionAll &&
         kind != SetOperationKind::kUnion) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "recursive CTE " + name +
-                             " only supports UNION ALL and UNION DISTINCT");
+      return cte_err(" only supports UNION ALL and UNION DISTINCT");
     }
-    if (kind == SetOperationKind::kUnion) {
-      any_union_distinct = true;
-    }
+    distinct |= kind == SetOperationKind::kUnion;
   }
-  const bool distinct = any_union_distinct;
-  // Per-term column matching: the set-operation metadata is per pair, so one
-  // body may mix positional and BY NAME pairs.
   std::vector<SetOperationMatch> term_matches;
   term_matches.reserve(union_branches.size());
-  for (size_t index = 0; index < union_branches.size(); ++index) {
-    if (use_grouped_tree) {
-      const auto& tree_matches = body.GetSetOperationTree()->matches;
-      if (index < tree_matches.size() &&
-          (body.HasExplicitMatches() || tree_matches[index].by_name ||
-           tree_matches[index].corresponding ||
-           !tree_matches[index].columns.empty())) {
-        term_matches.push_back(tree_matches[index]);
-      } else {
-        SetOperationMatch fallback;
-        fallback.by_name = body.UnionByName();
-        term_matches.push_back(fallback);
-      }
+  for (size_t i = 0; i < union_branches.size(); ++i) {
+    if (!use_grouped_tree) {
+      term_matches.push_back(body.MatchFor(i));
+      continue;
+    }
+    const auto& tm = tree->matches;
+    if (i < tm.size() && (body.HasExplicitMatches() || tm[i].by_name ||
+                          tm[i].corresponding || !tm[i].columns.empty())) {
+      term_matches.push_back(tm[i]);
     } else {
-      term_matches.push_back(body.MatchFor(index));
+      SetOperationMatch fallback;
+      fallback.by_name = body.UnionByName();
+      term_matches.push_back(fallback);
     }
   }
-  const bool any_name_matching =
-      std::ranges::any_of(term_matches, NameMatchedUnion);
 
-  // Working-table schema.  A recursive CTE fixes its shape from the anchor
-  // term: every round must produce the anchor's columns, so `SELECT *` over
-  // the CTE keeps those names.  Name matching (BY NAME / STRICT
-  // CORRESPONDING / CORRESPONDING) changes how a term's values bind to them,
-  // never which columns the CTE has, and an anchor column the term cannot
-  // produce is an error instead of a NULL-filled cell.
   std::vector<std::string> working_names;
   working_names.reserve(anchor_result.schema.ColumnCount());
-  for (slot_t index = 0; index < anchor_result.schema.ColumnCount(); ++index) {
-    working_names.push_back(anchor_result.schema.GetColumn(index).Name().name);
+  for (slot_t i = 0; i < anchor_result.schema.ColumnCount(); ++i) {
+    working_names.push_back(anchor_result.schema.GetColumn(i).Name().name);
   }
-  if (any_name_matching) {
-    for (size_t index = 0; index < term_matches.size(); ++index) {
-      const SetOperationMatch& match = term_matches[index];
+  if (std::ranges::any_of(term_matches, NameMatchedUnion)) {
+    for (size_t i = 0; i < term_matches.size(); ++i) {
+      const SetOperationMatch& match = term_matches[i];
       if (!NameMatchedUnion(match)) {
         continue;
       }
-      std::optional<std::vector<std::string>> term_names;
-      if (union_branches[index] != nullptr) {
-        term_names = StaticTermNames(*union_branches[index]);
-      }
+      const auto term_names = union_branches[i] != nullptr
+                                  ? StaticTermNames(*union_branches[i])
+                                  : std::nullopt;
       for (const std::string& listed : match.columns) {
         if (!ContainsColumnName(working_names, listed)) {
-          std::string msg = "recursive CTE ";
-          msg += name;
-          msg += " has no column ";
-          msg += listed;
-          msg += " to match by name";
-          return StatusError(StatusCode::kInvalidArgument, std::move(msg));
+          return cte_err(" has no column " + listed + " to match by name");
         }
       }
       for (const std::string& wanted : working_names) {
         if (wanted.empty()) {
-          return StatusError(
-              StatusCode::kInvalidArgument,
-              "recursive CTE " + name + " needs named columns for BY NAME");
+          return cte_err(" needs named columns for BY NAME");
         }
         if (!match.columns.empty() &&
             !ContainsColumnName(match.columns, wanted)) {
-          std::string msg = "recursive CTE ";
-          msg += name;
-          msg += " cannot drop column ";
-          msg += wanted;
-          msg += " in a name-matched recursive term";
-          return StatusError(StatusCode::kInvalidArgument, std::move(msg));
+          return cte_err(" cannot drop column " + wanted +
+                         " in a name-matched recursive term");
         }
         if (term_names.has_value() &&
             !ContainsColumnName(*term_names, wanted)) {
-          std::string msg = "recursive CTE ";
-          msg += name;
-          msg += " term has no column ";
-          msg += wanted;
-          return StatusError(StatusCode::kInvalidArgument, std::move(msg));
+          return cte_err(" term has no column " + wanted);
         }
       }
       if (match.by_name && term_names.has_value()) {
-        for (const std::string& candidate : *term_names) {
-          if (candidate.empty() ||
-              !ContainsColumnName(working_names, candidate)) {
-            return StatusError(
-                StatusCode::kInvalidArgument,
-                "recursive CTE " + name +
-                    " term produces a column the anchor does not name: " +
-                    (candidate.empty() ? std::string("<unnamed>") : candidate));
+        for (const std::string& cand : *term_names) {
+          if (cand.empty() || !ContainsColumnName(working_names, cand)) {
+            return cte_err(
+                " term produces a column the anchor does not name: " +
+                (cand.empty() ? std::string("<unnamed>") : cand));
           }
         }
       }
     }
-    for (size_t left = 0; left < working_names.size(); ++left) {
-      for (size_t right = left + 1; right < working_names.size(); ++right) {
-        if (IdentifierEquals(working_names[left], working_names[right])) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "recursive CTE " + name +
-                                 " cannot match duplicate column " +
-                                 working_names[left] + " by name");
+    for (size_t l = 0; l < working_names.size(); ++l) {
+      for (size_t r = l + 1; r < working_names.size(); ++r) {
+        if (IdentifierEquals(working_names[l], working_names[r])) {
+          return cte_err(" cannot match duplicate column " + working_names[l] +
+                         " by name");
         }
       }
     }
@@ -499,10 +462,9 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
   }
   Relation delta(context.execution_runtime());
   delta.schema = result.schema;
-  std::vector<ValueType> column_types;
-  column_types.reserve(working_names.size());
+  std::vector<ValueType> column_types(working_names.size());
   for (size_t i = 0; i < working_names.size(); ++i) {
-    column_types.push_back(result.schema.GetColumn(i).Type());
+    column_types[i] = result.schema.GetColumn(i).Type();
   }
   auto adopt_column_type = [&](size_t col_idx, ValueType resolved) {
     column_types[col_idx] = resolved;
@@ -515,55 +477,40 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
       }
       cols.push_back(std::move(col));
     }
-    Schema updated(result.schema.Name(), std::move(cols));
-    result.schema = updated;
-    delta.schema = std::move(updated);
+    delta.schema = result.schema =
+        Schema(result.schema.Name(), std::move(cols));
   };
 
-  // UNION (DISTINCT) has to drop a row any earlier round already produced.
-  // The working-table index answers that with one lookup; the linear scan it
-  // replaces was quadratic (a 320k-row recursion spent minutes in it).  It
-  // counts here (and only here) so a test can see the loop consult it.
   WorkTableIndex seen(/*count_stats=*/true);
-  auto already_seen = [&](const Row& row) {
-    return distinct && !seen.Insert(row);
+  auto emit_row = [&](Row payload, int64_t row_depth, Relation* target_delta,
+                      bool also_append_result) {
+    if (distinct && !seen.Insert(payload)) {
+      return;
+    }
+    if (track_depth) {
+      payload.values_.emplace_back(row_depth);
+    }
+    target_delta->AddRow(payload);
+    if (also_append_result && depth_in_range(row_depth)) {
+      result.AddRow(std::move(payload));
+    }
   };
-  auto add_anchor = [&](const Row& row) {
+  RETURN_IF_FAIL(anchor_result.ForEachRow([&](const Row& row) {
     for (size_t i = 0; i < column_types.size() && i < row.values_.size(); ++i) {
       if (column_types[i] == ValueType::kNull && !row.values_[i].IsNull()) {
         adopt_column_type(i, row.values_[i].type);
       }
     }
-    if (already_seen(row)) {
-      return;
-    }
-    Row stored = row;
-    if (track_depth) {
-      stored.values_.emplace_back(int64_t{0});
-    }
-    delta.AddRow(stored);
-    if (!track_depth || (depth_spec->lower <= 0 && 0 <= depth_spec->upper)) {
-      result.AddRow(std::move(stored));
-    }
-  };
-  RETURN_IF_FAIL(anchor_result.ForEachRow(add_anchor));
+    emit_row(row, 0, &delta, true);
+  }));
 
-  // Partition UNION branches into non-recursive (anchor) terms and recursive
-  // terms. Non-recursive branches evaluate once at depth 0 alongside the head
-  // anchor rather than re-emitting on every fixpoint iteration.
-  std::vector<size_t> anchor_branch_indices;
-  std::vector<size_t> recursive_branch_indices;
-  for (size_t term_index = 0; term_index < union_branches.size();
-       ++term_index) {
-    const std::shared_ptr<SelectStatement>& branch_statement =
-        union_branches[term_index];
-    if (!branch_statement) {
-      continue;
-    }
-    if (StatementReferencesCte(*branch_statement, name)) {
-      recursive_branch_indices.push_back(term_index);
-    } else {
-      anchor_branch_indices.push_back(term_index);
+  std::vector<size_t> anchor_branches;
+  std::vector<size_t> recursive_branches;
+  for (size_t i = 0; i < union_branches.size(); ++i) {
+    if (union_branches[i]) {
+      (StatementReferencesCte(*union_branches[i], name) ? recursive_branches
+                                                        : anchor_branches)
+          .push_back(i);
     }
   }
 
@@ -571,157 +518,109 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
                            int64_t row_depth, Relation* target_delta,
                            bool also_append_result) -> Status {
     const SetOperationMatch& match = term_matches[term_index];
+    const bool name_matched = NameMatchedUnion(match);
     std::vector<size_t> alignment;
-    if (NameMatchedUnion(match)) {
+    if (name_matched) {
       ASSIGN_OR_RETURN(
-          std::vector<size_t>, resolved_alignment,
+          std::vector<size_t>, resolved,
           (ResolveNameAlignment(working_names, branch.schema,
                                 match.by_name && match.columns.empty(),
                                 "recursive CTE " + name + " term")));
-      alignment = std::move(resolved_alignment);
+      alignment = std::move(resolved);
     } else {
-      for (size_t index = 0; index < working_names.size(); ++index) {
-        alignment.push_back(index);
+      alignment.resize(working_names.size());
+      for (size_t i = 0; i < working_names.size(); ++i) {
+        alignment[i] = i;
       }
     }
-    const bool name_matched = NameMatchedUnion(match);
     size_t required_width = 0;
-    for (size_t index : alignment) {
-      required_width = std::max(required_width, index + 1);
+    for (size_t i : alignment) {
+      required_width = std::max(required_width, i + 1);
     }
     Status row_status = Status::kSuccess;
     RETURN_IF_FAIL(branch.ForEachRow([&](const Row& row) {
-      if (row_status != Status::kSuccess) {
+      if (!row_status.ok()) {
         return;
       }
       if (name_matched ? row.values_.size() < required_width
                        : row.values_.size() != working_names.size()) {
-        row_status = StatusError(
-            StatusCode::kInvalidArgument,
-            "recursive CTE " + name + " term produces " +
-                std::to_string(row.values_.size()) +
-                " columns but the working table reads " +
-                std::to_string(name_matched ? required_width
-                                            : working_names.size()));
+        row_status =
+            cte_err(" term produces " + std::to_string(row.values_.size()) +
+                    " columns but the working table reads " +
+                    std::to_string(name_matched ? required_width
+                                                : working_names.size()));
         return;
       }
       Row payload;
       payload.values_.reserve(working_names.size() + (track_depth ? 1U : 0U));
-      for (size_t out_col = 0; out_col < alignment.size(); ++out_col) {
-        Value cell = row.values_[alignment[out_col]];
+      for (size_t c = 0; c < alignment.size(); ++c) {
+        Value cell = row.values_[alignment[c]];
         if (!cell.IsNull()) {
-          const ValueType target_type = column_types[out_col];
-          if (target_type == ValueType::kNull) {
-            adopt_column_type(out_col, cell.type);
+          const ValueType target = column_types[c];
+          if (target == ValueType::kNull) {
+            adopt_column_type(c, cell.type);
             target_delta->schema = result.schema;
-          } else if (cell.type != target_type) {
-            if (target_type == ValueType::kDouble &&
-                cell.type == ValueType::kInt64) {
-              cell = Value(cell.IsUnsigned()
-                               ? static_cast<double>(static_cast<uint64_t>(
-                                     cell.value.int_value))
-                               : static_cast<double>(cell.value.int_value));
-            } else if (target_type == ValueType::kDate &&
-                       cell.type == ValueType::kVarChar) {
-              StatusOr<Value> date_val =
-                  Value::TryDate(cell.value.varchar_value);
-              if (!date_val.HasValue()) {
-                row_status = date_val.GetStatus();
-                return;
-              }
-              cell = date_val.MoveValue();
-            } else if (target_type == ValueType::kVarChar &&
-                       (cell.type == ValueType::kInt64 ||
-                        cell.type == ValueType::kDouble ||
-                        cell.type == ValueType::kDate)) {
-              cell = Value(cell.AsString());
-            } else {
-              row_status = StatusError(
-                  StatusCode::kInvalidArgument,
-                  "recursive CTE " + name + " column " +
-                      working_names[out_col] +
-                      " type mismatch: cannot coerce recursive term value "
-                      "to anchor type");
+          } else if (cell.type != target) {
+            bool bad_date = false;
+            if (Status cst = TryCoerceCell(cell, target, true, &bad_date);
+                !cst.ok()) {
+              row_status =
+                  bad_date
+                      ? cst
+                      : cte_err(" column " + working_names[c] +
+                                " type mismatch: cannot coerce recursive term "
+                                "value to anchor type");
               return;
             }
           }
         }
         payload.values_.push_back(std::move(cell));
       }
-      if (already_seen(payload)) {
-        return;
-      }
-      if (track_depth) {
-        payload.values_.emplace_back(row_depth);
-      }
-      target_delta->AddRow(payload);
-      if (also_append_result &&
-          (!track_depth || (depth_spec->lower <= row_depth &&
-                            row_depth <= depth_spec->upper))) {
-        result.AddRow(std::move(payload));
-      }
+      emit_row(std::move(payload), row_depth, target_delta, also_append_result);
     }));
     return row_status;
   };
 
-  for (const size_t term_index : anchor_branch_indices) {
-    const std::shared_ptr<SelectStatement>& branch_statement =
-        union_branches[term_index];
+  for (size_t i : anchor_branches) {
     ASSIGN_OR_RETURN(
         Relation, branch,
-        (ExecuteQuery(context, *branch_statement, outer, inherited_ctes)));
-    RETURN_IF_FAIL(ingest_branch(term_index, branch, /*row_depth=*/0, &delta,
-                                 /*also_append_result=*/true));
+        (ExecuteQuery(context, *union_branches[i], outer, inherited_ctes)));
+    RETURN_IF_FAIL(ingest_branch(i, branch, 0, &delta, true));
   }
   RETURN_IF_FAIL(delta.FinishSpill());
 
-  bool converged = recursive_branch_indices.empty();
-  for (size_t iteration = 0; !converged && iteration < kMaxIterations;
-       ++iteration) {
+  bool converged = recursive_branches.empty();
+  for (size_t iter = 0; !converged && iter < kMaxIterations; ++iter) {
     RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-    if (delta.TotalRows() == 0) {
-      converged = true;
-      break;
-    }
-    const int64_t row_depth = static_cast<int64_t>(iteration) + 1;
-    if (track_depth && row_depth > depth_spec->upper) {
+    const int64_t row_depth = static_cast<int64_t>(iter) + 1;
+    if (delta.TotalRows() == 0 ||
+        (track_depth && row_depth > depth_spec->upper)) {
       converged = true;
       break;
     }
     CteMap loop_ctes = inherited_ctes;
     delta.FreezeSharedRows();
-    ASSIGN_OR_RETURN(Relation, materialized_delta, MaterializeRelation(delta));
-    loop_ctes[name] = std::make_shared<Relation>(std::move(materialized_delta));
-    if (auto* runtime = context.execution_runtime()) {
-      // Every round rebinds this CTE name to a fresh working Relation while
-      // the recursive branch statements keep the same ASTs and addresses.
-      // The uncorrelated-subquery caches (pointer fast path, memoized
-      // structural key, and the node-keyed scalar/membership caches) would
-      // otherwise hand the new round the PREVIOUS round's value for a
-      // subquery that reads this CTE. Drop the CTE-dependent entries so this
-      // round evaluates against the new working table. base_relations holds
-      // reusable source-scan materializations; keep it separate from these
-      // per-round subquery results.
-      runtime->uncorrelated_results.clear();
-      runtime->uncorrelated_results_by_fingerprint.clear();
-      runtime->cte_subquery_results.clear();
-      runtime->uncorrelated_key_memo.clear();
-      runtime->uncorrelated_membership_by_node.clear();
-      runtime->uncorrelated_scalar_by_node.clear();
-      runtime->shared_exists_builds.clear();
-      runtime->shared_exists_retained_rows = 0;
-      runtime->correlated_indexes.clear();
+    ASSIGN_OR_RETURN(Relation, mat_delta, MaterializeRelation(delta));
+    loop_ctes[name] = std::make_shared<Relation>(std::move(mat_delta));
+    if (auto* rt = context.execution_runtime()) {
+      // Clear CTE-dependent subquery caches; keep reusable base_relations.
+      rt->uncorrelated_results.clear();
+      rt->uncorrelated_results_by_fingerprint.clear();
+      rt->cte_subquery_results.clear();
+      rt->uncorrelated_key_memo.clear();
+      rt->uncorrelated_membership_by_node.clear();
+      rt->uncorrelated_scalar_by_node.clear();
+      rt->shared_exists_builds.clear();
+      rt->shared_exists_retained_rows = 0;
+      rt->correlated_indexes.clear();
     }
     Relation next(context.execution_runtime());
     next.schema = result.schema;
-    for (const size_t term_index : recursive_branch_indices) {
-      const std::shared_ptr<SelectStatement>& branch_statement =
-          union_branches[term_index];
+    for (size_t i : recursive_branches) {
       ASSIGN_OR_RETURN(
           Relation, branch,
-          (ExecuteQuery(context, *branch_statement, outer, loop_ctes)));
-      RETURN_IF_FAIL(ingest_branch(term_index, branch, row_depth, &next,
-                                   /*also_append_result=*/false));
+          (ExecuteQuery(context, *union_branches[i], outer, loop_ctes)));
+      RETURN_IF_FAIL(ingest_branch(i, branch, row_depth, &next, false));
     }
     RETURN_IF_FAIL(next.FinishSpill());
     RETURN_IF_FAIL(next.GetStatus());
@@ -730,17 +629,12 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
       break;
     }
     if (result.TotalRows() + next.TotalRows() > kMaxRows) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "recursive CTE " + name + " exceeded the row budget");
+      return cte_err(" exceeded the row budget");
     }
-    if (!track_depth ||
-        (row_depth >= depth_spec->lower && row_depth <= depth_spec->upper)) {
+    if (depth_in_range(row_depth)) {
       RETURN_IF_FAIL(
           next.ForEachRow([&](const Row& row) { result.AddRow(row); }));
     }
-    // `result` keeps growing across rounds: finishing its spill writer here
-    // made the next round's AddRow fail with "Append after FinishWriting"
-    // once the accumulated rows spilled under a small budget.
     RETURN_IF_FAIL(result.GetStatus());
     delta = std::move(next);
     if (track_depth && row_depth >= depth_spec->upper) {
@@ -749,18 +643,13 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
     }
   }
   if (!converged) {
+    std::string suffix = " exceeded maximum iteration limit (" +
+                         std::to_string(kMaxIterations) + ")";
     if (track_depth) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "recursive CTE " + name +
-                             " exceeded maximum iteration limit (" +
-                             std::to_string(kMaxIterations) +
-                             "); requested WITH DEPTH upper bound is " +
-                             std::to_string(depth_spec->upper));
+      suffix += "; requested WITH DEPTH upper bound is " +
+                std::to_string(depth_spec->upper);
     }
-    return StatusError(StatusCode::kInvalidArgument,
-                       "recursive CTE " + name +
-                           " exceeded maximum iteration limit (" +
-                           std::to_string(kMaxIterations) + ")");
+    return cte_err(suffix);
   }
   RETURN_IF_FAIL(result.FinishSpill());
   RETURN_IF_FAIL(result.GetStatus());
@@ -776,41 +665,31 @@ StatusOr<Relation> ExecuteRecursiveCte(TransactionContext& context,
 
 namespace {
 
+bool SourceReachesRows(TransactionContext& context, const SelectSource& source,
+                       const CteMap& ctes, uint64_t min_rows) {
+  if (const auto cte = ctes.find(source.table); cte != ctes.end()) {
+    return cte->second != nullptr && cte->second->TotalRows() >= min_rows;
+  }
+  if (auto st = context.GetStats(source.table);
+      st.HasValue() && st.Value()->Rows() >= min_rows) {
+    return true;
+  }
+  auto tbl = context.GetTable(source.table);
+  return tbl.HasValue() && tbl.Value()->BackingColumnarRowCount() >= min_rows;
+}
+
 bool BranchHasLargeDataScan(TransactionContext& context,
                             const SelectStatement& stmt, const CteMap& ctes) {
-  constexpr uint64_t kLargeParallelScanRows = 65536;
   for (const SelectSource& source : stmt.Sources()) {
-    if (source.query) {
-      if (BranchHasLargeDataScan(context, *source.query, ctes)) {
-        return true;
-      }
-      continue;
-    }
-    if (const auto cte = ctes.find(source.table); cte != ctes.end()) {
-      if (cte->second != nullptr &&
-          cte->second->TotalRows() >= kLargeParallelScanRows) {
-        return true;
-      }
-      continue;
-    }
-    if (auto st = context.GetStats(source.table);
-        st.HasValue() && st.Value()->Rows() >= kLargeParallelScanRows) {
-      return true;
-    }
-    if (auto tbl = context.GetTable(source.table); tbl.HasValue()) {
-      if (tbl.Value()->BackingColumnarRowCount() >= kLargeParallelScanRows) {
-        return true;
-      }
-    }
-  }
-  for (const auto& [name, cte_stmt] : stmt.WithQueries()) {
-    (void)name;
-    if (cte_stmt != nullptr &&
-        BranchHasLargeDataScan(context, *cte_stmt, ctes)) {
+    if (source.query ? BranchHasLargeDataScan(context, *source.query, ctes)
+                     : SourceReachesRows(context, source, ctes, 65536)) {
       return true;
     }
   }
-  return false;
+  return std::ranges::any_of(stmt.WithQueries(), [&](const auto& entry) {
+    return entry.second != nullptr &&
+           BranchHasLargeDataScan(context, *entry.second, ctes);
+  });
 }
 
 bool BranchLooksNonTrivial(TransactionContext& context,
@@ -821,140 +700,104 @@ bool BranchLooksNonTrivial(TransactionContext& context,
       (stmt.WhereClause() && ContainsQuery(stmt.WhereClause()))) {
     return true;
   }
-  for (const SelectSource& source : stmt.Sources()) {
-    if (source.query) {
-      if (BranchLooksNonTrivial(context, *source.query, ctes)) {
-        return true;
-      }
-      return true;
-    }
-    if (const auto cte = ctes.find(source.table); cte != ctes.end()) {
-      if (cte->second != nullptr && cte->second->TotalRows() >= 256) {
-        return true;
-      }
-      continue;
-    }
-    if (auto st = context.GetStats(source.table);
-        st.HasValue() && st.Value()->Rows() >= 256) {
-      return true;
-    }
-    if (auto tbl = context.GetTable(source.table); tbl.HasValue()) {
-      if (tbl.Value()->BackingColumnarRowCount() >= 256) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return std::ranges::any_of(stmt.Sources(), [&](const SelectSource& source) {
+    return source.query != nullptr ||
+           SourceReachesRows(context, source, ctes, 256);
+  });
 }
 
-void InitWorkerRuntime(const ExecutionRuntime& parent,
-                       ExecutionRuntime* worker) {
-  worker->root_statement = parent.root_statement;
-  worker->reusable_base_relations = parent.reusable_base_relations;
-  worker->reusable_projections = parent.reusable_projections;
-  worker->grouping_rank_limit = parent.grouping_rank_limit;
-  worker->shared_base_cache = parent.shared_base_cache;
-  // Deliberately do not copy cte_subquery_results (or the other uncorrelated
-  // caches): a worker runtime is created fresh for each parallel dispatch,
-  // so inheriting a prior round's CTE bindings would be the stale-state bug.
-  // An empty cache here is what keeps recursive rounds isolated.
-}
+constexpr auto kRuntimeSizeCounters = std::to_array<size_t ExecutionRuntime::*>(
+    {&ExecutionRuntime::shared_exists_build_reuses,
+     &ExecutionRuntime::correlated_index_builds,
+     &ExecutionRuntime::prebuilt_exists_index_builds,
+     &ExecutionRuntime::prebuilt_exists_index_rows,
+     &ExecutionRuntime::prebuilt_exists_keys,
+     &ExecutionRuntime::correlated_index_probes,
+     &ExecutionRuntime::correlated_result_cache_hits,
+     &ExecutionRuntime::uncorrelated_cache_hits,
+     &ExecutionRuntime::uncorrelated_hash_builds,
+     &ExecutionRuntime::uncorrelated_hash_probes,
+     &ExecutionRuntime::exists_short_circuit_queries,
+     &ExecutionRuntime::topn_finish_uses,
+     &ExecutionRuntime::topn_finish_input_rows,
+     &ExecutionRuntime::base_scan_cache_hits,
+     &ExecutionRuntime::aggregate_input_rows,
+     &ExecutionRuntime::aggregate_groups,
+     &ExecutionRuntime::aggregate_updates,
+     &ExecutionRuntime::partitioned_aggregate_merges,
+     &ExecutionRuntime::partitioned_numeric_aggregations,
+     &ExecutionRuntime::dictionary_aggregations,
+     &ExecutionRuntime::dictionary_summary_aggregations,
+     &ExecutionRuntime::dictionary_aggregate_rows,
+     &ExecutionRuntime::partitioned_dictionary_aggregations,
+     &ExecutionRuntime::typed_parallel_aggregations,
+     &ExecutionRuntime::grouped_join_fusions,
+     &ExecutionRuntime::pushed_group_rows,
+     &ExecutionRuntime::pushed_group_joins,
+     &ExecutionRuntime::transfer_seed_rows,
+     &ExecutionRuntime::transfer_scan_tested,
+     &ExecutionRuntime::transfer_scan_rejected,
+     &ExecutionRuntime::streamed_grouped_joins,
+     &ExecutionRuntime::selective_index_scans,
+     &ExecutionRuntime::selective_index_rows,
+     &ExecutionRuntime::search_index_scans,
+     &ExecutionRuntime::search_index_candidates,
+     &ExecutionRuntime::search_index_fallbacks,
+     &ExecutionRuntime::search_index_postings,
+     &ExecutionRuntime::relation_spills,
+     &ExecutionRuntime::window_input_rows,
+     &ExecutionRuntime::rank_bounds,
+     &ExecutionRuntime::scan_rows,
+     &ExecutionRuntime::scan_output_rows,
+     &ExecutionRuntime::scan_values_decoded,
+     &ExecutionRuntime::scan_values_available,
+     &ExecutionRuntime::inner_hash_build_rows,
+     &ExecutionRuntime::inner_hash_index_estimate_bytes,
+     &ExecutionRuntime::inner_hash_left_builds,
+     &ExecutionRuntime::inner_hash_spilled_probe_rows,
+     &ExecutionRuntime::key_filter_scans,
+     &ExecutionRuntime::key_filter_keys,
+     &ExecutionRuntime::key_filter_rejected,
+     &ExecutionRuntime::key_filter_null_rejected,
+     &ExecutionRuntime::key_filter_minmax,
+     &ExecutionRuntime::key_filter_bloom,
+     &ExecutionRuntime::key_filter_bytes,
+     &ExecutionRuntime::correlated_domain_filter_builds});
+
+constexpr auto kRuntimeDoubleCounters =
+    std::to_array<double ExecutionRuntime::*>(
+        {&ExecutionRuntime::search_index_posting_ms,
+         &ExecutionRuntime::search_index_fetch_ms, &ExecutionRuntime::scan_ms,
+         &ExecutionRuntime::filter_ms, &ExecutionRuntime::join_ms,
+         &ExecutionRuntime::project_ms, &ExecutionRuntime::sort_ms,
+         &ExecutionRuntime::boundary_ms, &ExecutionRuntime::build_input_ms,
+         &ExecutionRuntime::window_ms, &ExecutionRuntime::window_layout_ms,
+         &ExecutionRuntime::deferred_materialize_ms,
+         &ExecutionRuntime::aggregate_ms, &ExecutionRuntime::planning_ms,
+         &ExecutionRuntime::join_estimate_ms});
 
 void MergeWorkerRuntimeIntoParent(ExecutionRuntime& worker,
                                   ExecutionRuntime* parent) {
   if (parent == nullptr) {
     return;
   }
-  parent->retained_scan_stores.insert(
-      parent->retained_scan_stores.end(),
-      std::make_move_iterator(worker.retained_scan_stores.begin()),
-      std::make_move_iterator(worker.retained_scan_stores.end()));
-  parent->retained_statements.insert(
-      parent->retained_statements.end(),
-      std::make_move_iterator(worker.retained_statements.begin()),
-      std::make_move_iterator(worker.retained_statements.end()));
+  const auto append_vec = [](auto& dst, auto& src) {
+    dst.insert(dst.end(), std::make_move_iterator(src.begin()),
+               std::make_move_iterator(src.end()));
+  };
+  append_vec(parent->retained_scan_stores, worker.retained_scan_stores);
+  append_vec(parent->retained_statements, worker.retained_statements);
   for (auto& [k, arena] : worker.base_relation_arenas) {
     parent->base_relation_arenas.emplace(k, std::move(arena));
   }
-  parent->shared_exists_build_reuses += worker.shared_exists_build_reuses;
-  parent->correlated_index_builds += worker.correlated_index_builds;
-  parent->prebuilt_exists_index_builds += worker.prebuilt_exists_index_builds;
-  parent->prebuilt_exists_index_rows += worker.prebuilt_exists_index_rows;
-  parent->prebuilt_exists_keys += worker.prebuilt_exists_keys;
-  parent->correlated_index_probes += worker.correlated_index_probes;
-  parent->correlated_result_cache_hits += worker.correlated_result_cache_hits;
-  parent->uncorrelated_cache_hits += worker.uncorrelated_cache_hits;
-  parent->uncorrelated_hash_builds += worker.uncorrelated_hash_builds;
-  parent->uncorrelated_hash_probes += worker.uncorrelated_hash_probes;
-  parent->exists_short_circuit_queries += worker.exists_short_circuit_queries;
-  parent->scan_ms += worker.scan_ms;
-  parent->filter_ms += worker.filter_ms;
-  parent->join_ms += worker.join_ms;
-  parent->project_ms += worker.project_ms;
-  parent->sort_ms += worker.sort_ms;
-  parent->boundary_ms += worker.boundary_ms;
-  parent->build_input_ms += worker.build_input_ms;
-  parent->window_ms += worker.window_ms;
-  parent->window_layout_ms += worker.window_layout_ms;
-  parent->deferred_materialize_ms += worker.deferred_materialize_ms;
-  parent->window_input_rows += worker.window_input_rows;
-  parent->rank_bounds += worker.rank_bounds;
-  parent->topn_finish_uses += worker.topn_finish_uses;
+  for (auto m : kRuntimeSizeCounters) {
+    parent->*m += worker.*m;
+  }
+  for (auto m : kRuntimeDoubleCounters) {
+    parent->*m += worker.*m;
+  }
   parent->topn_finish_capacity =
       std::max(parent->topn_finish_capacity, worker.topn_finish_capacity);
-  parent->topn_finish_input_rows += worker.topn_finish_input_rows;
-  parent->base_scan_cache_hits += worker.base_scan_cache_hits;
-  parent->aggregate_input_rows += worker.aggregate_input_rows;
-  parent->aggregate_groups += worker.aggregate_groups;
-  parent->aggregate_updates += worker.aggregate_updates;
-  parent->aggregate_ms += worker.aggregate_ms;
-  parent->planning_ms += worker.planning_ms;
-  parent->join_estimate_ms += worker.join_estimate_ms;
-  parent->partitioned_aggregate_merges += worker.partitioned_aggregate_merges;
-  parent->partitioned_numeric_aggregations +=
-      worker.partitioned_numeric_aggregations;
-  parent->dictionary_aggregations += worker.dictionary_aggregations;
-  parent->dictionary_summary_aggregations +=
-      worker.dictionary_summary_aggregations;
-  parent->dictionary_aggregate_rows += worker.dictionary_aggregate_rows;
-  parent->partitioned_dictionary_aggregations +=
-      worker.partitioned_dictionary_aggregations;
-  parent->typed_parallel_aggregations += worker.typed_parallel_aggregations;
-  parent->grouped_join_fusions += worker.grouped_join_fusions;
-  parent->pushed_group_rows += worker.pushed_group_rows;
-  parent->pushed_group_joins += worker.pushed_group_joins;
-  parent->transfer_seed_rows += worker.transfer_seed_rows;
-  parent->transfer_scan_tested += worker.transfer_scan_tested;
-  parent->transfer_scan_rejected += worker.transfer_scan_rejected;
-  parent->streamed_grouped_joins += worker.streamed_grouped_joins;
-  parent->selective_index_scans += worker.selective_index_scans;
-  parent->selective_index_rows += worker.selective_index_rows;
-  parent->search_index_scans += worker.search_index_scans;
-  parent->search_index_candidates += worker.search_index_candidates;
-  parent->search_index_fallbacks += worker.search_index_fallbacks;
-  parent->search_index_postings += worker.search_index_postings;
-  parent->search_index_posting_ms += worker.search_index_posting_ms;
-  parent->search_index_fetch_ms += worker.search_index_fetch_ms;
-  parent->scan_rows += worker.scan_rows;
-  parent->scan_output_rows += worker.scan_output_rows;
-  parent->scan_values_decoded += worker.scan_values_decoded;
-  parent->scan_values_available += worker.scan_values_available;
-  parent->relation_spills += worker.relation_spills;
-  parent->inner_hash_build_rows += worker.inner_hash_build_rows;
-  parent->inner_hash_index_estimate_bytes +=
-      worker.inner_hash_index_estimate_bytes;
-  parent->inner_hash_left_builds += worker.inner_hash_left_builds;
-  parent->inner_hash_spilled_probe_rows += worker.inner_hash_spilled_probe_rows;
-  parent->key_filter_scans += worker.key_filter_scans;
-  parent->key_filter_keys += worker.key_filter_keys;
-  parent->key_filter_rejected += worker.key_filter_rejected;
-  parent->key_filter_null_rejected += worker.key_filter_null_rejected;
-  parent->key_filter_minmax += worker.key_filter_minmax;
-  parent->key_filter_bloom += worker.key_filter_bloom;
-  parent->key_filter_bytes += worker.key_filter_bytes;
-  parent->correlated_outer_serials += worker.correlated_outer_serials;
-  parent->correlated_domain_filter_builds +=
-      worker.correlated_domain_filter_builds;
   parent->empty_build_short_circuit |= worker.empty_build_short_circuit;
   parent->null_aware_anti_build_contains_null |=
       worker.null_aware_anti_build_contains_null;
@@ -964,33 +807,50 @@ bool BranchContainsForUpdate(const SelectStatement& stmt) {
   if (stmt.ForUpdate()) {
     return true;
   }
-  for (const SelectSource& source : stmt.Sources()) {
-    if (source.query && BranchContainsForUpdate(*source.query)) {
-      return true;
+  const auto has_fu = [](const std::shared_ptr<SelectStatement>& s) {
+    return s != nullptr && BranchContainsForUpdate(*s);
+  };
+  const auto& tree = stmt.GetSetOperationTree();
+  return std::ranges::any_of(stmt.Sources(),
+                             [&](const auto& s) { return has_fu(s.query); }) ||
+         std::ranges::any_of(stmt.WithQueries(),
+                             [&](const auto& e) { return has_fu(e.second); }) ||
+         std::ranges::any_of(stmt.UnionAll(), has_fu) ||
+         (tree != nullptr &&
+          (has_fu(tree->first) || std::ranges::any_of(tree->branches, has_fu)));
+}
+
+Status FirstFailedStatus(std::span<const Status> statuses) {
+  for (const Status& st : statuses) {
+    if (!st.ok()) {
+      return st;
     }
   }
-  for (const auto& [name, cte_stmt] : stmt.WithQueries()) {
-    (void)name;
-    if (cte_stmt && BranchContainsForUpdate(*cte_stmt)) {
-      return true;
-    }
-  }
-  for (const auto& branch : stmt.UnionAll()) {
-    if (branch && BranchContainsForUpdate(*branch)) {
-      return true;
-    }
-  }
-  if (const auto& tree = stmt.GetSetOperationTree()) {
-    if (tree->first && BranchContainsForUpdate(*tree->first)) {
-      return true;
-    }
-    for (const auto& branch : tree->branches) {
-      if (branch && BranchContainsForUpdate(*branch)) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return Status::kSuccess;
+}
+
+Status TickTimeout(size_t& iter) {
+  return (iter++ & 4095U) == 0 ? Transaction::CheckThreadStatementTimeout()
+                               : Status(Status::kSuccess);
+}
+
+bool IsPlainBaseSource(const SelectSource& src, const CteMap& ctes) {
+  return !src.query && !src.unnest && !src.sample && !ctes.contains(src.table);
+}
+
+std::string SourceQual(const SelectSource& src) {
+  return src.alias.empty() ? src.table : src.alias;
+}
+
+bool AllInnerOrCross(const SelectStatement& stmt) {
+  return std::ranges::all_of(stmt.Sources(), [](const SelectSource& s) {
+    return s.join_type == JoinType::kInner || s.join_type == JoinType::kCross;
+  });
+}
+
+bool IsSignedIntOrDate(const Column& col) {
+  return !col.IsUnsigned() &&
+         (col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate);
 }
 
 }  // namespace
@@ -1039,9 +899,12 @@ StatusOr<std::optional<std::vector<Relation>>> TryExecuteBranchesParallel(
       parent_runtime->shared_base_cache =
           std::make_shared<SharedBaseRelationCache>();
     }
-    for (size_t i = 0; i < count; ++i) {
-      InitWorkerRuntime(*parent_runtime, &worker_runtimes[i]);
-      worker_runtimes[i].shared_base_cache = parent_runtime->shared_base_cache;
+    for (auto& wr : worker_runtimes) {
+      wr.root_statement = parent_runtime->root_statement;
+      wr.reusable_base_relations = parent_runtime->reusable_base_relations;
+      wr.reusable_projections = parent_runtime->reusable_projections;
+      wr.grouping_rank_limit = parent_runtime->grouping_rank_limit;
+      wr.shared_base_cache = parent_runtime->shared_base_cache;
     }
   }
   std::vector<std::optional<Relation>> results(count);
@@ -1112,11 +975,7 @@ StatusOr<std::optional<std::vector<Relation>>> TryExecuteBranchesParallel(
 
   RETURN_IF_FAIL(RunParallelTasks(team_size, [&](size_t) { run_worker(); }));
 
-  for (size_t b = 0; b < count; ++b) {
-    if (!statuses[b].ok()) {
-      return statuses[b];
-    }
-  }
+  RETURN_IF_FAIL(FirstFailedStatus(statuses));
   std::vector<Relation> output;
   output.reserve(count);
   for (size_t b = 0; b < count; ++b) {
@@ -1134,6 +993,602 @@ StatusOr<std::optional<std::vector<Relation>>> TryExecuteBranchesParallel(
 }
 
 namespace {
+
+constexpr size_t kSetFoldBasePartitions = 32;
+constexpr size_t kSetFoldValueDepthLimit = 64;
+
+size_t SetFoldValueHash(const Value& value, size_t depth = 0) {
+  if (value.IsNull()) {
+    return 0x9e3779b97f4a7c15ULL;
+  }
+  if (depth >= kSetFoldValueDepthLimit) {
+    return std::hash<Value>{}(value);
+  }
+  if (value.type == ValueType::kVarChar) {
+    if (value.IsInterval()) {
+      if (const auto parsed =
+              IntervalValue::TryParse(value.value.varchar_value);
+          parsed.HasValue()) {
+        size_t seed = 0;
+        for (const int64_t part : {parsed.Value().months, parsed.Value().days,
+                                   parsed.Value().nanos}) {
+          seed = HashCombine64(seed, std::hash<int64_t>{}(part));
+        }
+        return seed;
+      }
+      return std::hash<Value>{}(value);
+    }
+    return HashFoldedForCollation(value.value.varchar_value);
+  }
+  if (value.type == ValueType::kArray) {
+    size_t seed =
+        std::hash<Value>{}(Value::Array({}, value.ArrayElementSqlType()));
+    for (const Value& element : value.ArrayElements()) {
+      seed = HashCombine64(seed, SetFoldValueHash(element, depth + 1));
+    }
+    return seed;
+  }
+  if (value.type == ValueType::kStruct) {
+    size_t seed = 0x517cc1b727220a95ULL ^ value.StructFields().size();
+    for (const auto& [name, field] : value.StructFields()) {
+      (void)name;
+      seed = HashCombine64(seed, SetFoldValueHash(field, depth + 1));
+    }
+    return seed;
+  }
+  return std::hash<Value>{}(value);
+}
+
+bool SetFoldValueEqual(const Value& left, const Value& right,
+                       size_t depth = 0) {
+  if (left.IsNull() || right.IsNull()) {
+    return left.IsNull() && right.IsNull();
+  }
+  if (depth >= kSetFoldValueDepthLimit) {
+    return CompareForOrderBy(left, right) == 0;
+  }
+  if (left.type == ValueType::kStruct && right.type == ValueType::kStruct) {
+    const auto& lf = left.StructFields();
+    const auto& rf = right.StructFields();
+    if (lf.size() != rf.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < lf.size(); ++i) {
+      if (!SetFoldValueEqual(lf[i].second, rf[i].second, depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (left.type == ValueType::kArray && right.type == ValueType::kArray) {
+    if (Value::Array({}, left.ArrayElementSqlType()) !=
+        Value::Array({}, right.ArrayElementSqlType())) {
+      return false;
+    }
+    const auto& le = left.ArrayElements();
+    const auto& re = right.ArrayElements();
+    if (le.size() != re.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < le.size(); ++i) {
+      if (!SetFoldValueEqual(le[i], re[i], depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return EqualUnderCollation(left, right);
+}
+
+uint64_t SetFoldRowHash(const Row& row) {
+  size_t seed = row.values_.size();
+  for (const Value& value : row.values_) {
+    seed = HashCombine64(seed, SetFoldValueHash(value));
+  }
+  return seed;
+}
+
+bool SetFoldRowEqual(const Row& left, const Row& right) {
+  if (left.values_.size() != right.values_.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < left.values_.size(); ++i) {
+    if (left.values_[i].type != right.values_[i].type ||
+        !SetFoldValueEqual(left.values_[i], right.values_[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct SetFoldRowRef {
+  SetFoldRowRef(const Row* r, uint64_t h) : row(r), hash(h) {}
+  const Row* row{nullptr};
+  uint64_t hash{0};
+};
+
+struct SetFoldRowRefHash {
+  size_t operator()(const SetFoldRowRef& ref) const { return ref.hash; }
+};
+
+struct SetFoldRowRefEqual {
+  bool operator()(const SetFoldRowRef& a, const SetFoldRowRef& b) const {
+    return a.hash == b.hash && SetFoldRowEqual(*a.row, *b.row);
+  }
+};
+
+using SetFoldRefSet =
+    std::unordered_set<SetFoldRowRef, SetFoldRowRefHash, SetFoldRowRefEqual>;
+using SetFoldRefMap = std::unordered_map<SetFoldRowRef, size_t,
+                                         SetFoldRowRefHash, SetFoldRowRefEqual>;
+
+StatusOr<ValueType> CommonSetFoldType(ValueType left, ValueType right) {
+  if (left == ValueType::kNull) {
+    return right;
+  }
+  if (right == ValueType::kNull || left == right) {
+    return left;
+  }
+  if ((left == ValueType::kInt64 && right == ValueType::kDouble) ||
+      (left == ValueType::kDouble && right == ValueType::kInt64)) {
+    return ValueType::kDouble;
+  }
+  if ((left == ValueType::kDate && right == ValueType::kVarChar) ||
+      (right == ValueType::kDate && left == ValueType::kVarChar)) {
+    return ValueType::kDate;
+  }
+  return StatusError(StatusCode::kInvalidArgument,
+                     "set operation inputs have incompatible types");
+}
+
+Status CoerceSetFoldRow(Row& row, std::span<const ValueType> common_types) {
+  for (size_t col = 0; col < row.values_.size(); ++col) {
+    Value& value = row.values_[col];
+    if (value.IsNull() || value.type == common_types[col]) {
+      continue;
+    }
+    bool bad_date = false;
+    if (Status st = TryCoerceCell(value, common_types[col], false, &bad_date);
+        !st.ok()) {
+      return bad_date ? st
+                      : StatusError(StatusCode::kInvalidArgument,
+                                    "set operation value cannot be coerced to "
+                                    "common type");
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status ReduceSetPartitionRows(std::vector<std::vector<Row>>& sources,
+                              SetOperationKind op, std::vector<Row>* out) {
+  if (sources.empty()) {
+    return Status::kSuccess;
+  }
+  size_t iter = 0;
+  const auto tick = [&]() { return TickTimeout(iter); };
+  if (op == SetOperationKind::kUnionAll) {
+    for (auto& src : sources) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      out->insert(out->end(), std::make_move_iterator(src.begin()),
+                  std::make_move_iterator(src.end()));
+    }
+    return Status::kSuccess;
+  }
+  if (op == SetOperationKind::kUnion) {
+    SetFoldRefSet seen;
+    for (const auto& src : sources) {
+      for (const Row& row : src) {
+        RETURN_IF_FAIL(tick());
+        if (seen.insert(SetFoldRowRef{&row, SetFoldRowHash(row)}).second) {
+          out->push_back(row);
+        }
+      }
+    }
+    return Status::kSuccess;
+  }
+  if (sources[0].empty()) {
+    return Status::kSuccess;
+  }
+  const bool intersect = (op == SetOperationKind::kIntersect ||
+                          op == SetOperationKind::kIntersectAll);
+  const bool all = (op == SetOperationKind::kIntersectAll ||
+                    op == SetOperationKind::kExceptAll);
+  SetFoldRefMap ref_counts;
+  if (intersect) {
+    for (const Row& row : sources[0]) {
+      RETURN_IF_FAIL(tick());
+      ++ref_counts[SetFoldRowRef{&row, SetFoldRowHash(row)}];
+    }
+    for (size_t s = 1; s < sources.size() && !ref_counts.empty(); ++s) {
+      if (sources[s].empty()) {
+        return Status::kSuccess;
+      }
+      SetFoldRefMap cur;
+      for (const Row& row : sources[s]) {
+        RETURN_IF_FAIL(tick());
+        const SetFoldRowRef ref{&row, SetFoldRowHash(row)};
+        if (ref_counts.contains(ref)) {
+          ++cur[ref];
+        }
+      }
+      for (auto it = ref_counts.begin(); it != ref_counts.end();) {
+        RETURN_IF_FAIL(tick());
+        const auto found = cur.find(it->first);
+        if (found == cur.end()) {
+          it = ref_counts.erase(it);
+        } else {
+          it->second = std::min(it->second, found->second);
+          ++it;
+        }
+      }
+    }
+  } else {
+    for (size_t s = 1; s < sources.size(); ++s) {
+      for (const Row& row : sources[s]) {
+        RETURN_IF_FAIL(tick());
+        ++ref_counts[SetFoldRowRef{&row, SetFoldRowHash(row)}];
+      }
+    }
+  }
+  SetFoldRefSet emitted;
+  std::vector<size_t> picks;
+  for (size_t i = 0; i < sources[0].size(); ++i) {
+    RETURN_IF_FAIL(tick());
+    const SetFoldRowRef ref{&sources[0][i], SetFoldRowHash(sources[0][i])};
+    const auto found = ref_counts.find(ref);
+    if (intersect) {
+      if (found == ref_counts.end() || found->second == 0 ||
+          (!all && !emitted.insert(ref).second)) {
+        continue;
+      }
+      --found->second;
+    } else {
+      if (found != ref_counts.end() && found->second != 0) {
+        if (all && --found->second == 0) {
+          ref_counts.erase(found);
+        }
+        continue;
+      }
+      if (!all && !emitted.insert(ref).second) {
+        continue;
+      }
+    }
+    picks.push_back(i);
+  }
+  for (size_t i : picks) {
+    out->push_back(std::move(sources[0][i]));
+  }
+  return Status::kSuccess;
+}
+
+template <typename Fn>
+Status ForEachSpillRowTimed(SpillFile& file, Fn&& fn) {
+  Status err = Status::kSuccess;
+  size_t iter = 0;
+  RETURN_IF_FAIL(file.ForEachRow([&](Row& row) {
+    if (!err.ok()) {
+      return;
+    }
+    err = TickTimeout(iter);
+    if (err.ok()) {
+      err = fn(row);
+    }
+  }));
+  return err;
+}
+
+template <typename Container>
+Status EmitRowsTimed(Container&& rows, Relation& result) {
+  size_t iter = 0;
+  for (Row& row : rows) {
+    RETURN_IF_FAIL(TickTimeout(iter));
+    result.AddRow(std::move(row));
+  }
+  return result.GetStatus();
+}
+
+std::vector<std::vector<SpillFile>> MakeSpillGrid(size_t count,
+                                                  size_t partitions) {
+  std::vector<std::vector<SpillFile>> grid(count);
+  for (auto& src : grid) {
+    src.resize(partitions);
+  }
+  return grid;
+}
+
+Status FoldSetRelations(std::span<Relation*> inputs, SetOperationKind operation,
+                        Relation& result) {
+  if (inputs.empty()) {
+    return Status::kInvalidArgument;
+  }
+  try {
+    result.schema = inputs.front()->schema;
+    size_t total_rows = 0;
+    for (Relation* in : inputs) {
+      RETURN_IF_FAIL(in->FinishSpill());
+      total_rows += in->TotalRows();
+    }
+    size_t partitions = kSetFoldBasePartitions;
+    while (partitions < 512 && total_rows / partitions > 200000) {
+      partitions *= 2;
+    }
+    std::optional<size_t> width;
+    std::vector<ValueType> common_types;
+    bool needs_coercion = false;
+    const auto observe = [&](const Row& row) -> Status {
+      if (!width) {
+        width = row.values_.size();
+        common_types.assign(*width, ValueType::kNull);
+      }
+      if (row.values_.size() != *width) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            "set operation inputs must have the same column count");
+      }
+      for (size_t c = 0; c < *width; ++c) {
+        ASSIGN_OR_RETURN(
+            ValueType, common,
+            CommonSetFoldType(common_types[c], row.values_[c].type));
+        needs_coercion |= common_types[c] != ValueType::kNull &&
+                          !row.values_[c].IsNull() &&
+                          common_types[c] != row.values_[c].type;
+        common_types[c] = common;
+      }
+      return Status::kSuccess;
+    };
+    const size_t count = inputs.size();
+    std::vector<std::vector<Row>> rows(count);
+    std::vector<std::vector<SpillFile>> spills;
+    QueryMemoryCharge charge;
+    bool spilling = false;
+    const auto begin_spill = [&]() -> Status {
+      spilling = true;
+      spills = MakeSpillGrid(count, partitions);
+      size_t iter = 0;
+      for (size_t s = 0; s < count; ++s) {
+        for (const Row& row : rows[s]) {
+          RETURN_IF_FAIL(TickTimeout(iter));
+          RETURN_IF_FAIL(
+              spills[s][SetFoldRowHash(row) % partitions].Append(row));
+        }
+        std::vector<Row>{}.swap(rows[s]);
+      }
+      charge.ReleaseAll();
+      return Status::kSuccess;
+    };
+    if (std::ranges::any_of(inputs,
+                            [](const auto* in) { return in->HasSpill(); })) {
+      RETURN_IF_FAIL(begin_spill());
+    }
+    size_t ingest_iter = 0;
+    for (size_t s = 0; s < count; ++s) {
+      Status cb_err = Status::kSuccess;
+      RETURN_IF_FAIL(inputs[s]->ForEachRow([&](const Row& row) {
+        if (!cb_err.ok()) {
+          return;
+        }
+        cb_err = TickTimeout(ingest_iter);
+        if (cb_err.ok()) {
+          cb_err = observe(row);
+        }
+        if (cb_err.ok() && !spilling && !charge.TryAdd(EstimateRowBytes(row))) {
+          cb_err = begin_spill();
+        }
+        if (!cb_err.ok()) {
+          return;
+        }
+        if (spilling) {
+          cb_err = spills[s][SetFoldRowHash(row) % partitions].Append(row);
+        } else {
+          rows[s].push_back(row);
+        }
+      }));
+      RETURN_IF_FAIL(cb_err);
+      inputs[s]->ResetContents();
+    }
+    if (!spilling) {
+      if (needs_coercion && width) {
+        for (auto& src : rows) {
+          for (Row& row : src) {
+            RETURN_IF_FAIL(CoerceSetFoldRow(row, common_types));
+          }
+        }
+      }
+      if (operation != SetOperationKind::kUnionAll && total_rows >= 16384) {
+        constexpr size_t kShards = 64;
+        const size_t workers = ParallelWorkerCount(total_rows / 4096);
+        std::vector<std::vector<std::vector<Row>>> sharded(
+            kShards, std::vector<std::vector<Row>>(count));
+        for (size_t s = 0; s < count; ++s) {
+          for (Row& row : rows[s]) {
+            sharded[SetFoldRowHash(row) % kShards][s].push_back(std::move(row));
+          }
+          std::vector<Row>{}.swap(rows[s]);
+        }
+        std::vector<std::vector<Row>> shard_outs(kShards);
+        std::vector<Status> errs(workers, Status::kSuccess);
+        RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+          for (size_t sh = w; sh < kShards && errs[w] == Status::kSuccess;
+               sh += workers) {
+            errs[w] =
+                ReduceSetPartitionRows(sharded[sh], operation, &shard_outs[sh]);
+            sharded[sh].clear();
+          }
+        }));
+        RETURN_IF_FAIL(FirstFailedStatus(errs));
+        for (auto& part : shard_outs) {
+          RETURN_IF_FAIL(EmitRowsTimed(part, result));
+          std::vector<Row>{}.swap(part);
+        }
+      } else {
+        std::vector<Row> out_rows;
+        RETURN_IF_FAIL(ReduceSetPartitionRows(rows, operation, &out_rows));
+        RETURN_IF_FAIL(EmitRowsTimed(out_rows, result));
+      }
+      RETURN_IF_FAIL(result.FinishSpill());
+      return result.GetStatus();
+    }
+    const auto finish_all = [&](auto& files) -> Status {
+      for (auto& src : files) {
+        for (SpillFile& part : src) {
+          RETURN_IF_FAIL(part.FinishWriting());
+        }
+      }
+      return Status::kSuccess;
+    };
+    RETURN_IF_FAIL(finish_all(spills));
+    if (needs_coercion && width) {
+      auto normalized = MakeSpillGrid(count, partitions);
+      for (size_t s = 0; s < count; ++s) {
+        for (SpillFile& raw : spills[s]) {
+          RETURN_IF_FAIL(ForEachSpillRowTimed(raw, [&](Row& row) -> Status {
+            if (row.values_.size() != *width) {
+              return StatusError(
+                  StatusCode::kInvalidArgument,
+                  "set operation inputs must have the same column count");
+            }
+            RETURN_IF_FAIL(CoerceSetFoldRow(row, common_types));
+            return normalized[s][SetFoldRowHash(row) % partitions].Append(row);
+          }));
+        }
+      }
+      spills = std::move(normalized);
+      RETURN_IF_FAIL(finish_all(spills));
+    }
+    if (operation == SetOperationKind::kUnion) {
+      size_t max_part_rows = 0;
+      for (size_t p = 0; p < partitions; ++p) {
+        size_t n = 0;
+        for (const auto& src : spills) {
+          n += src[p].Count();
+        }
+        max_part_rows = std::max(max_part_rows, n);
+      }
+      const size_t row_bytes =
+          sizeof(Row) + 64 + (width.value_or(0) * sizeof(Value));
+      size_t workers = ParallelWorkerCount(partitions);
+      const size_t rem = QueryMemoryBudget::Global().Remaining();
+      while (workers > 1 && max_part_rows > rem / workers / row_bytes) {
+        workers /= 2;
+      }
+      std::vector<Relation> shards;
+      shards.reserve(workers);
+      for (size_t w = 0; w < workers; ++w) {
+        shards.emplace_back(result.runtime());
+      }
+      std::vector<Status> statuses(workers, Status::kSuccess);
+      RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+        Relation& shard = shards[w];
+        for (size_t p = partitions * w / workers;
+             p < partitions * (w + 1) / workers; ++p) {
+          std::deque<Row> keys;
+          SetFoldRefSet seen;
+          for (auto& src : spills) {
+            SpillFile file = std::move(src[p]);
+            statuses[w] = ForEachSpillRowTimed(file, [&](Row& row) {
+              const uint64_t h = SetFoldRowHash(row);
+              if (!seen.contains(SetFoldRowRef{&row, h})) {
+                keys.push_back(std::move(row));
+                seen.insert(SetFoldRowRef{&keys.back(), h});
+              }
+              return Status::kSuccess;
+            });
+            if (statuses[w] != Status::kSuccess) {
+              return;
+            }
+          }
+          seen.clear();
+          statuses[w] = EmitRowsTimed(keys, shard);
+          if (statuses[w] != Status::kSuccess) {
+            return;
+          }
+          if (!shard.HasSpill() && !shard.rows.empty()) {
+            shard.EnsureSpill();
+          }
+          statuses[w] = shard.GetStatus();
+          if (statuses[w] != Status::kSuccess) {
+            return;
+          }
+        }
+        statuses[w] = shard.FinishSpill();
+      }));
+      RETURN_IF_FAIL(FirstFailedStatus(statuses));
+      RETURN_IF_FAIL(Relation::MergeShardsInto(shards, &result));
+      return result.FinishSpill();
+    }
+    for (size_t p = 0; p < partitions; ++p) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      std::vector<std::vector<Row>> part_rows(count);
+      for (size_t s = 0; s < count; ++s) {
+        SpillFile file = std::move(spills[s][p]);
+        part_rows[s].reserve(file.Count());
+        RETURN_IF_FAIL(ForEachSpillRowTimed(file, [&](Row& row) {
+          part_rows[s].push_back(std::move(row));
+          return Status::kSuccess;
+        }));
+      }
+      std::vector<Row> part_out;
+      RETURN_IF_FAIL(ReduceSetPartitionRows(part_rows, operation, &part_out));
+      RETURN_IF_FAIL(EmitRowsTimed(part_out, result));
+    }
+    RETURN_IF_FAIL(result.FinishSpill());
+    return result.GetStatus();
+  } catch (const std::bad_alloc&) {
+    return Status::kMemoryLimitExceeded;
+  } catch (const std::exception& e) {
+    return StatusError(StatusCode::kRuntimeError, e.what());
+  }
+}
+
+StatusOr<Relation> ApplySetPair(Relation left, Relation right,
+                                SetOperationKind operation,
+                                TransactionContext& context) {
+  if (operation == SetOperationKind::kUnionAll &&
+      TryConcatenateColumnarUnionAll(left, right)) {
+    return left;
+  }
+  if (operation != SetOperationKind::kUnionAll &&
+      TryColumnarSetOperation(left, right, operation)) {
+    return left;
+  }
+  RETURN_IF_FAIL(left.EnsureRowsMaterialized());
+  RETURN_IF_FAIL(right.EnsureRowsMaterialized());
+  if ((operation == SetOperationKind::kUnionAll ||
+       operation == SetOperationKind::kUnion) &&
+      NormalizeMovableSetInputs(left, right)) {
+    auto charge = operation == SetOperationKind::kUnion
+                      ? ResidentSetCharge(left, right)
+                      : std::nullopt;
+    if (operation == SetOperationKind::kUnionAll || charge) {
+      RETURN_IF_FAIL(left.GetStatus());
+      RETURN_IF_FAIL(right.GetStatus());
+      left.MergeInMemoryShard(std::move(right));
+      right = Relation(context.execution_runtime());
+      if (operation == SetOperationKind::kUnion && !left.HasSpill()) {
+        RETURN_IF_FAIL(DistinctResidentRows(left));
+      }
+      RETURN_IF_FAIL(left.FinishSpill());
+      RETURN_IF_FAIL(left.GetStatus());
+      if (operation == SetOperationKind::kUnionAll || !left.HasSpill()) {
+        return left;
+      }
+    }
+  }
+  if (operation != SetOperationKind::kUnionAll &&
+      operation != SetOperationKind::kUnion &&
+      NormalizeMovableSetInputs(left, right)) {
+    if (auto charge = ResidentSetCharge(left, right)) {
+      RETURN_IF_FAIL(left.GetStatus());
+      RETURN_IF_FAIL(right.GetStatus());
+      RETURN_IF_FAIL(ReduceResidentRows(left, right, operation));
+      return left;
+    }
+  }
+  Relation folded(context.execution_runtime());
+  std::array inputs{&left, &right};
+  RETURN_IF_FAIL(FoldSetRelations(inputs, operation, folded));
+  return folded;
+}
 
 template <typename ApplyPairFn>
 StatusOr<Relation> FoldLowPrecedenceSetTerms(
@@ -1164,8 +1619,8 @@ StatusOr<Relation> FoldLowPrecedenceSetTerms(
         // Partition the entire UNION DISTINCT chain once, without writing
         // or reading an intermediate union for each additional branch.
         Relation folded(combined.runtime());
-        RETURN_IF_FAIL(SetOperationExecutor::FoldRelations(
-            batch, SetOperationKind::kUnion, folded));
+        RETURN_IF_FAIL(
+            FoldSetRelations(batch, SetOperationKind::kUnion, folded));
         combined = std::move(folded);
         j = run_end + 1;
         continue;
@@ -1275,15 +1730,13 @@ std::shared_ptr<SelectStatement> TryRestrictGroupedCteByPeerEquijoinDomain(
 
   auto resolve_consumer_source =
       [&](const ColumnName& col) -> std::optional<size_t> {
-    if (!col.schema.empty()) {
-      for (size_t si = 0; si < consumer.Sources().size(); ++si) {
-        const auto& s = consumer.Sources()[si];
-        const std::string al = s.alias.empty() ? s.table : s.alias;
-        if (IdentifierEquals(col.schema, al)) {
-          return si;
-        }
-      }
+    if (col.schema.empty()) {
       return std::nullopt;
+    }
+    for (size_t si = 0; si < consumer.Sources().size(); ++si) {
+      if (IdentifierEquals(col.schema, SourceQual(consumer.Sources()[si]))) {
+        return si;
+      }
     }
     return std::nullopt;
   };
@@ -1309,21 +1762,15 @@ std::shared_ptr<SelectStatement> TryRestrictGroupedCteByPeerEquijoinDomain(
     if (!s_lhs.has_value() || !s_rhs.has_value() || *s_lhs == *s_rhs) {
       continue;
     }
-    size_t peer_si = 0;
-    ColumnName my_col;
-    ColumnName peer_col;
-    if (*s_lhs == *my_src_idx) {
-      peer_si = *s_rhs;
-      my_col = lhs;
-      peer_col = rhs;
-    } else if (*s_rhs == *my_src_idx) {
-      peer_si = *s_lhs;
-      my_col = rhs;
-      peer_col = lhs;
-    } else {
+    if (*s_rhs == *my_src_idx) {
+      std::swap(s_lhs, s_rhs);
+      std::swap(lhs, rhs);
+    } else if (*s_lhs != *my_src_idx) {
       continue;
     }
-    const SelectSource& peer_src = consumer.Sources()[peer_si];
+    const SelectSource& peer_src = consumer.Sources()[*s_rhs];
+    const ColumnName& my_col = lhs;
+    const ColumnName& peer_col = rhs;
     if (peer_src.query) {
       continue;
     }
@@ -1384,130 +1831,77 @@ std::shared_ptr<SelectStatement> TryRestrictGroupedCteByPeerEquijoinDomain(
     return nullptr;
   }
 
+  const auto visit_peer_cells = [&](ValueType expected,
+                                    auto&& handle_value) -> bool {
+    if (best_peer_rel->columnar != nullptr) {
+      for (const ColumnarChunk& ch : best_peer_rel->columnar->chunks) {
+        if (best_peer_slot >= ch.columns.size()) {
+          return false;
+        }
+        const ColumnarColumn& cc = ch.columns[best_peer_slot];
+        if (cc.is_uniform &&
+            cc.encoding != ColumnarColumn::Encoding::kGathered &&
+            cc.type != ValueType::kNull &&
+            (cc.type != expected ||
+             (expected == ValueType::kVarChar ? cc.is_interval
+                                              : cc.is_unsigned))) {
+          return false;
+        }
+        for (size_t r = 0; r < ch.rows; ++r) {
+          const Value v = cc.ValueAt(r);
+          if (!v.IsNull() && !handle_value(v)) {
+            return false;
+          }
+        }
+      }
+    } else {
+      for (const Row& row : best_peer_rel->InMemoryRows()) {
+        if (best_peer_slot < row.Size() && !row[best_peer_slot].IsNull() &&
+            !handle_value(row[best_peer_slot])) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
   const ValueType pvt = best_peer_rel->schema.GetColumn(best_peer_slot).Type();
   std::vector<Expression> in_items;
   if (pvt == ValueType::kVarChar) {
     std::unordered_set<std::string> seen;
     seen.reserve(best_peer_rel->TotalRows());
-    bool ok = true;
-    auto collect_str = [&](std::string_view sv) {
-      if (!PlainStringComparable(sv)) {
-        ok = false;
-        return;
-      }
-      if (seen.emplace(sv).second) {
-        in_items.push_back(
-            std::make_shared<ConstantValue>(Value(std::string(sv))));
-      }
-    };
-    if (best_peer_rel->columnar != nullptr) {
-      for (const ColumnarChunk& ch : best_peer_rel->columnar->chunks) {
-        if (best_peer_slot >= ch.columns.size()) {
-          ok = false;
-          break;
-        }
-        const ColumnarColumn& cc = ch.columns[best_peer_slot];
-        if (cc.is_uniform &&
-            cc.encoding != ColumnarColumn::Encoding::kGathered) {
-          if (cc.type != ValueType::kNull &&
-              (cc.type != ValueType::kVarChar || cc.is_interval)) {
-            ok = false;
-            break;
+    if (!visit_peer_cells(ValueType::kVarChar, [&](const Value& v) {
+          if (v.type != ValueType::kVarChar || v.Collation() != 0 ||
+              !PlainStringComparable(v.AsStringView())) {
+            return false;
           }
-          for (size_t r = 0; r < ch.rows && ok; ++r) {
-            if (!cc.IsNull(r)) {
-              collect_str(cc.StringAt(r));
-            }
+          const std::string_view sv = v.AsStringView();
+          if (seen.emplace(sv).second) {
+            in_items.push_back(
+                std::make_shared<ConstantValue>(Value(std::string(sv))));
           }
-        } else {
-          for (size_t r = 0; r < ch.rows && ok; ++r) {
-            const Value v = cc.ValueAt(r);
-            if (!v.IsNull()) {
-              if (v.type != ValueType::kVarChar || v.Collation() != 0) {
-                ok = false;
-                break;
-              }
-              collect_str(v.AsStringView());
-            }
-          }
-        }
-      }
-    } else {
-      for (const Row& row : best_peer_rel->InMemoryRows()) {
-        if (best_peer_slot < row.Size() && !row[best_peer_slot].IsNull()) {
-          if (row[best_peer_slot].type != ValueType::kVarChar ||
-              row[best_peer_slot].Collation() != 0) {
-            ok = false;
-            break;
-          }
-          collect_str(row[best_peer_slot].AsStringView());
-        }
-      }
-    }
-    if (!ok) {
+          return true;
+        })) {
       return nullptr;
     }
   } else {
     FlatIntKeyMap<uint8_t> seen;
     seen.Reserve(best_peer_rel->TotalRows());
-    bool ok = true;
-    auto collect_int = [&](int64_t iv) {
-      bool emplaced = false;
-      uint8_t* slot = seen.TryEmplace(iv, &emplaced);
-      if (emplaced) {
-        *slot = 1;
-        Value v = (pvt == ValueType::kDate)
-                      ? Value::DateFromDays(static_cast<int32_t>(iv))
-                      : Value(iv);
-        in_items.push_back(std::make_shared<ConstantValue>(std::move(v)));
-      }
-    };
-    if (best_peer_rel->columnar != nullptr) {
-      for (const ColumnarChunk& ch : best_peer_rel->columnar->chunks) {
-        if (best_peer_slot >= ch.columns.size()) {
-          ok = false;
-          break;
-        }
-        const ColumnarColumn& cc = ch.columns[best_peer_slot];
-        if (cc.is_uniform &&
-            cc.encoding != ColumnarColumn::Encoding::kGathered) {
-          if (cc.type != ValueType::kNull &&
-              (cc.type != pvt || cc.is_unsigned)) {
-            ok = false;
-            break;
+    if (!visit_peer_cells(pvt, [&](const Value& v) {
+          if (v.type != pvt || v.IsUnsigned() || v.Collation() != 0) {
+            return false;
           }
-          for (size_t r = 0; r < ch.rows && ok; ++r) {
-            if (!cc.IsNull(r)) {
-              collect_int(cc.IntAt(r));
-            }
+          const int64_t iv = v.value.int_value;
+          bool emplaced = false;
+          uint8_t* slot = seen.TryEmplace(iv, &emplaced);
+          if (emplaced) {
+            *slot = 1;
+            Value c = (pvt == ValueType::kDate)
+                          ? Value::DateFromDays(static_cast<int32_t>(iv))
+                          : Value(iv);
+            in_items.push_back(std::make_shared<ConstantValue>(std::move(c)));
           }
-        } else {
-          for (size_t r = 0; r < ch.rows && ok; ++r) {
-            const Value v = cc.ValueAt(r);
-            if (!v.IsNull()) {
-              if (v.type != pvt || v.IsUnsigned() || v.Collation() != 0) {
-                ok = false;
-                break;
-              }
-              collect_int(v.value.int_value);
-            }
-          }
-        }
-      }
-    } else {
-      for (const Row& row : best_peer_rel->InMemoryRows()) {
-        if (best_peer_slot < row.Size() && !row[best_peer_slot].IsNull()) {
-          if (row[best_peer_slot].type != pvt ||
-              row[best_peer_slot].IsUnsigned() ||
-              row[best_peer_slot].Collation() != 0) {
-            ok = false;
-            break;
-          }
-          collect_int(row[best_peer_slot].value.int_value);
-        }
-      }
-    }
-    if (!ok) {
+          return true;
+        })) {
       return nullptr;
     }
   }
@@ -1534,383 +1928,62 @@ std::shared_ptr<SelectStatement> TryRestrictGroupedCteByPeerEquijoinDomain(
   return rewritten;
 }
 
-bool IsUniqueNotNullKey(const Column& col) {
-  const Constraint::ConstraintType ctype = col.GetConstraint().ctype;
-  return ctype == Constraint::kPrimaryKey ||
-         (ctype == Constraint::kUnique && col.IsNotNull());
-}
-
-Status ValidateGroupedColumns(
+Status ValidateGroupedColumnExistence(
     const SelectStatement& statement, const Expression& having_expr,
     const std::vector<Expression>& resolved_order_expressions,
-    const Schema& input_schema, const Scope* outer) {
-  const auto resolve_select_alias = [&](std::string_view name) -> Expression {
-    for (const NamedExpression& proj : statement.SelectList()) {
-      if (!proj.name.empty() && IdentifierEquals(proj.name, name) &&
-          proj.expression) {
-        return proj.expression;
-      }
-    }
-    return nullptr;
-  };
-  const auto canonicalize_expr = [&](const Expression& expr) -> std::string {
-    if (!expr) {
-      return {};
-    }
-    Expression normalized = ReplaceSubExpressions(
-        expr, [&](const Expression& node) -> std::optional<Expression> {
-          if (!node || node->Type() != TypeTag::kColumnValue) {
-            return std::nullopt;
-          }
-          const ColumnName& col = node->AsColumnValue().GetColumnName();
-          if (col.name.empty() || col.name == "*") {
-            return std::nullopt;
-          }
-          if (std::optional<slot_t> slot = LocalColumnOffset(input_schema, col);
-              slot.has_value()) {
-            return ColumnValueExp(
-                ColumnName("", "$slot_" + std::to_string(*slot)));
-          }
-          return ColumnValueExp(
-              ColumnName(AsciiToLower(col.schema), AsciiToLower(col.name)));
-        });
-    return normalized ? normalized->ToString() : expr->ToString();
-  };
-  const std::function<Expression(const Expression&,
-                                 std::unordered_set<std::string>&)>
-      substitute_order_aliases =
-          [&](const Expression& expr,
-              std::unordered_set<std::string>& visited) -> Expression {
-    if (!expr || expr->Type() == TypeTag::kAggregateExp ||
-        expr->Type() == TypeTag::kQueryExp) {
-      return expr;
-    }
-    if (expr->Type() == TypeTag::kColumnValue) {
-      const ColumnName& col = expr->AsColumnValue().GetColumnName();
-      if (col.schema.empty()) {
-        const std::string lower = AsciiToLower(col.name);
-        if (!visited.contains(lower)) {
-          if (Expression alias_expr = resolve_select_alias(col.name)) {
-            visited.insert(lower);
-            Expression replaced = substitute_order_aliases(alias_expr, visited);
-            visited.erase(lower);
-            return replaced;
-          }
-        }
-      }
-      return expr;
-    }
-    std::vector<Expression> children = ExpressionChildren(expr);
-    if (children.empty()) {
-      return expr;
-    }
-    bool changed = false;
-    for (Expression& child : children) {
-      Expression next = substitute_order_aliases(child, visited);
-      if (next.get() != child.get()) {
-        changed = true;
-        child = std::move(next);
-      }
-    }
-    return changed ? WithExpressionChildren(expr, std::move(children)) : expr;
-  };
-
-  std::unordered_set<slot_t> grouped_slots;
-  std::unordered_set<std::string> grouped_expr_strings;
-  std::unordered_set<std::string> pk_grouped_relations;
-
-  const std::function<void(const Expression&)> register_group_expr =
-      [&](const Expression& g) {
-        if (!g) {
-          return;
-        }
-        grouped_expr_strings.insert(g->ToString());
-        grouped_expr_strings.insert(canonicalize_expr(g));
-        if (g->Type() == TypeTag::kFunctionCallExp) {
-          const FunctionCallExpression& call = g->AsFunctionCallExpression();
-          if (IdentifierEquals(call.FuncName(), "collate") &&
-              call.Args().size() == 2 && call.Args()[0]) {
-            register_group_expr(call.Args()[0]);
-          }
-        }
-        if (g->Type() == TypeTag::kColumnValue) {
-          const ColumnName& gcol = g->AsColumnValue().GetColumnName();
-          if (std::optional<slot_t> slot =
-                  LocalColumnOffset(input_schema, gcol);
-              slot.has_value()) {
-            grouped_slots.insert(*slot);
-            const Column& col_meta = input_schema.GetColumn(*slot);
-            if (IsUniqueNotNullKey(col_meta)) {
-              pk_grouped_relations.insert(AsciiToLower(col_meta.Name().schema));
-            }
-          } else if (gcol.schema.empty()) {
-            const bool is_using_col = std::ranges::any_of(
-                statement.Sources(), [&](const SelectSource& src) {
-                  return std::ranges::any_of(
-                      src.using_columns, [&](const std::string& uc) {
-                        return IdentifierEquals(uc, gcol.name);
-                      });
-                });
-            if (is_using_col) {
-              for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
-                if (IdentifierEquals(input_schema.GetColumn(i).Name().name,
-                                     gcol.name)) {
-                  grouped_slots.insert(i);
-                }
-              }
-            }
-            for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
-              if (IdentifierEquals(input_schema.GetColumn(i).Name().schema,
-                                   gcol.name)) {
-                pk_grouped_relations.insert(AsciiToLower(gcol.name));
-                break;
-              }
-            }
-          }
-        }
-      };
-
-  const auto unwrap_star = [](const Expression& expr) -> Expression {
-    if (expr && expr->Type() == TypeTag::kFunctionCallExp) {
-      const auto& call = expr->AsFunctionCallExpression();
-      if ((call.FuncName() == "__value_table_value" ||
-           call.FuncName() == "__proto_new") &&
-          call.Args().size() == 1 && call.Args()[0] &&
-          call.Args()[0]->Type() == TypeTag::kColumnValue &&
-          call.Args()[0]->AsColumnValue().GetColumnName().name == "*") {
-        return call.Args()[0];
-      }
-    }
-    return expr;
-  };
-  if (!statement.IsGroupAll()) {
-    for (const Expression& g : statement.GroupBy()) {
-      if (!g) {
-        continue;
-      }
-      register_group_expr(g);
-      Expression unwrapped = g;
-      while (unwrapped && unwrapped->Type() == TypeTag::kFunctionCallExp) {
-        const FunctionCallExpression& call =
-            unwrapped->AsFunctionCallExpression();
-        if (IdentifierEquals(call.FuncName(), "collate") &&
-            call.Args().size() == 2 && call.Args()[0]) {
-          unwrapped = call.Args()[0];
-        } else {
-          break;
-        }
-      }
-      if (unwrapped && unwrapped->Type() == TypeTag::kColumnValue) {
-        const ColumnName& gcol = unwrapped->AsColumnValue().GetColumnName();
-        if (gcol.schema.empty()) {
-          if (Expression alias_expr = resolve_select_alias(gcol.name)) {
-            register_group_expr(alias_expr);
-          }
-        }
-      }
-    }
-    if (statement.IsGroupByAll()) {
-      for (const NamedExpression& proj : statement.SelectList()) {
-        if (!proj.expression || ContainsAggregate(proj.expression) ||
-            proj.expression->Type() == TypeTag::kWindowFunctionExp) {
-          continue;
-        }
-        const Expression star_expr = unwrap_star(proj.expression);
-        if (star_expr->Type() == TypeTag::kColumnValue &&
-            star_expr->AsColumnValue().GetColumnName().name == "*") {
-          const std::string& qual =
-              star_expr->AsColumnValue().GetColumnName().schema;
-          for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
-            if (qual.empty() ||
-                IdentifierEquals(input_schema.GetColumn(i).Name().schema,
-                                 qual)) {
-              grouped_slots.insert(i);
-            }
-          }
-        } else {
-          register_group_expr(proj.expression);
-        }
-      }
-    }
-  }
-
-  const std::function<Status(const Expression&, std::string_view,
-                             const StarModifiers*)>
-      validate_expr = [&](const Expression& expr, std::string_view clause_name,
-                          const StarModifiers* star_mods) -> Status {
-    if (!expr || expr->Type() == TypeTag::kAggregateExp) {
-      return Status::kSuccess;
-    }
-    if (expr->Type() == TypeTag::kWindowFunctionExp) {
-      const auto& window = expr->AsWindowFunctionCallExpression();
-      for (const Expression& arg : window.args) {
-        if (arg && arg->Type() == TypeTag::kColumnValue &&
-            arg->AsColumnValue().GetColumnName().name == "*") {
-          continue;
-        }
-        RETURN_IF_FAIL(validate_expr(arg, clause_name, nullptr));
-      }
-      RETURN_IF_FAIL(validate_expr(window.where_filter, clause_name, nullptr));
-      for (const auto& term : window.inner_order_by) {
-        RETURN_IF_FAIL(validate_expr(term.expression, clause_name, nullptr));
-      }
-      for (const Expression& p : window.partition_by) {
-        RETURN_IF_FAIL(validate_expr(p, clause_name, nullptr));
-      }
-      for (const auto& term : window.order_by) {
-        RETURN_IF_FAIL(validate_expr(term.expression, clause_name, nullptr));
-      }
-      RETURN_IF_FAIL(
-          validate_expr(window.frame_start.offset, clause_name, nullptr));
-      RETURN_IF_FAIL(
-          validate_expr(window.frame_end.offset, clause_name, nullptr));
-      return Status::kSuccess;
-    }
-    if (expr->Type() == TypeTag::kQueryExp) {
-      return validate_expr(expr->AsQueryExpression().Test(), clause_name,
-                           nullptr);
-    }
-    if (grouped_expr_strings.contains(expr->ToString()) ||
-        grouped_expr_strings.contains(canonicalize_expr(expr))) {
-      return Status::kSuccess;
-    }
-    const Expression check_expr = unwrap_star(expr);
-    if (check_expr->Type() == TypeTag::kColumnValue) {
-      const ColumnName& col = check_expr->AsColumnValue().GetColumnName();
-      if (col.name.empty()) {
-        return Status::kSuccess;
-      }
-      if (col.name == "*") {
-        for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
-          const Column& c = input_schema.GetColumn(i);
-          if (!col.schema.empty() &&
-              !IdentifierEquals(c.Name().schema, col.schema)) {
-            continue;
-          }
-          if (star_mods != nullptr) {
-            const bool excluded = std::ranges::any_of(
-                star_mods->except_columns, [&](const std::string& ex) {
-                  return IdentifierEquals(ex, c.Name().name);
-                });
-            if (excluded) {
-              continue;
-            }
-          }
-          if (!grouped_slots.contains(i) &&
-              !pk_grouped_relations.contains(AsciiToLower(c.Name().schema))) {
-            return StatusError(
-                StatusCode::kInvalidArgument,
-                std::string(clause_name) + " expression references column " +
-                    c.Name().name + " which is neither grouped nor aggregated");
-          }
-        }
-        return Status::kSuccess;
-      }
-      const std::optional<slot_t> slot = LocalColumnOffset(input_schema, col);
-      if (!slot.has_value()) {
-        return Status::kSuccess;
-      }
-      if (grouped_slots.contains(*slot) ||
-          pk_grouped_relations.contains(
-              AsciiToLower(input_schema.GetColumn(*slot).Name().schema))) {
-        return Status::kSuccess;
-      }
-      const std::string col_display =
-          col.schema.empty() ? col.name : (col.schema + "." + col.name);
-      return StatusError(StatusCode::kInvalidArgument,
-                         std::string(clause_name) +
-                             " expression references column " + col_display +
-                             " which is neither grouped nor aggregated");
-    }
-    for (const Expression& child : ExpressionChildren(expr)) {
-      RETURN_IF_FAIL(validate_expr(child, clause_name, nullptr));
-    }
-    return Status::kSuccess;
-  };
-
-  auto column_exists =
-      [&](const ColumnName& col, bool allow_select_alias,
-          const std::unordered_set<std::string>& lambda_params) -> bool {
-    if (col.name.empty() || col.name == "*") {
+    const Schema& input_schema) {
+  std::unordered_set<std::string> lambda_params;
+  const auto column_exists = [&](const ColumnName& col,
+                                 bool allow_select_alias) -> bool {
+    if (col.name.empty() || col.name == "*" ||
+        LocalColumnOffset(input_schema, col).has_value()) {
       return true;
-    }
-    if (LocalColumnOffset(input_schema, col).has_value()) {
-      return true;
-    }
-    for (const Scope* s = outer; s != nullptr; s = s->outer) {
-      if (s->schema != nullptr &&
-          LocalColumnOffset(*s->schema, col).has_value()) {
-        return true;
-      }
     }
     if (!col.schema.empty()) {
-      // Allow STRUCT field access (`s.field` or `t.s.field`) when the leading
-      // column exists in `input_schema` or an outer scope.
       const size_t dot = col.schema.find('.');
       const std::string lead =
           dot == std::string::npos ? col.schema : col.schema.substr(0, dot);
-      const ColumnName bare_lead("", lead);
-      if (LocalColumnOffset(input_schema, bare_lead).has_value()) {
+      if (LocalColumnOffset(input_schema, ColumnName("", lead)).has_value()) {
         return true;
       }
-      if (dot != std::string::npos) {
-        const ColumnName qual_lead(lead, col.schema.substr(dot + 1));
-        if (LocalColumnOffset(input_schema, qual_lead).has_value()) {
-          return true;
-        }
-      }
-      for (const Scope* s = outer; s != nullptr; s = s->outer) {
-        if (s->schema != nullptr &&
-            LocalColumnOffset(*s->schema, bare_lead).has_value()) {
-          return true;
-        }
-      }
-      return false;
+      return dot != std::string::npos &&
+             LocalColumnOffset(input_schema,
+                               ColumnName(lead, col.schema.substr(dot + 1)))
+                 .has_value();
     }
     if (lambda_params.contains(AsciiToLower(col.name))) {
       return true;
     }
-    if (allow_select_alias && resolve_select_alias(col.name)) {
+    if (allow_select_alias &&
+        std::ranges::any_of(statement.SelectList(),
+                            [&](const NamedExpression& proj) {
+                              return !proj.name.empty() && proj.expression &&
+                                     IdentifierEquals(proj.name, col.name);
+                            })) {
       return true;
     }
-    for (const SelectSource& src : statement.Sources()) {
-      for (const std::string& uc : src.using_columns) {
-        if (IdentifierEquals(uc, col.name)) {
-          return true;
-        }
-      }
-      if ((!src.alias.empty() && IdentifierEquals(src.alias, col.name)) ||
-          (!src.table.empty() && IdentifierEquals(src.table, col.name))) {
-        return true;
-      }
+    if (std::ranges::any_of(statement.Sources(), [&](const SelectSource& src) {
+          return ContainsIdentifier(src.using_columns, col.name) ||
+                 (!src.alias.empty() &&
+                  IdentifierEquals(src.alias, col.name)) ||
+                 (!src.table.empty() && IdentifierEquals(src.table, col.name));
+        })) {
+      return true;
     }
     for (size_t i = 0; i < input_schema.ColumnCount(); ++i) {
       if (IdentifierEquals(input_schema.GetColumn(i).Name().schema, col.name)) {
         return true;
       }
     }
-    for (const Scope* s = outer; s != nullptr; s = s->outer) {
-      if (s->schema == nullptr) {
-        continue;
-      }
-      for (size_t i = 0; i < s->schema->ColumnCount(); ++i) {
-        if (IdentifierEquals(s->schema->GetColumn(i).Name().schema, col.name)) {
-          return true;
-        }
-      }
-    }
     return false;
   };
-
-  std::unordered_set<std::string> lambda_params;
-  const std::function<Status(const Expression&, bool)> validate_existence =
+  const std::function<Status(const Expression&, bool)> validate =
       [&](const Expression& expr, bool allow_select_alias) -> Status {
     if (!expr) {
       return Status::kSuccess;
     }
     if (expr->Type() == TypeTag::kQueryExp) {
-      return validate_existence(expr->AsQueryExpression().Test(),
-                                allow_select_alias);
+      return validate(expr->AsQueryExpression().Test(), allow_select_alias);
     }
     if (expr->Type() == TypeTag::kLambdaExp) {
       const auto& lam = expr->AsLambdaExpression();
@@ -1921,7 +1994,7 @@ Status ValidateGroupedColumns(
           inserted.push_back(std::move(lower));
         }
       }
-      const Status st = validate_existence(lam.Body(), allow_select_alias);
+      const Status st = validate(lam.Body(), allow_select_alias);
       for (const std::string& p : inserted) {
         lambda_params.erase(p);
       }
@@ -1929,88 +2002,1124 @@ Status ValidateGroupedColumns(
     }
     if (expr->Type() == TypeTag::kAggregateExp) {
       const auto& agg = expr->AsAggregateExpression();
-      RETURN_IF_FAIL(validate_existence(agg.Child(), false));
-      RETURN_IF_FAIL(validate_existence(agg.SecondaryArg(), false));
-      RETURN_IF_FAIL(validate_existence(agg.HavingCondition(), false));
-      RETURN_IF_FAIL(validate_existence(agg.WhereFilter(), false));
+      for (const Expression& e : {agg.Child(), agg.SecondaryArg(),
+                                  agg.HavingCondition(), agg.WhereFilter()}) {
+        RETURN_IF_FAIL(validate(e, false));
+      }
       for (const Expression& extra : agg.ExtraArgs()) {
-        RETURN_IF_FAIL(validate_existence(extra, false));
+        RETURN_IF_FAIL(validate(extra, false));
       }
       for (const auto& term : agg.InnerOrderBy()) {
-        RETURN_IF_FAIL(validate_existence(term.expression, false));
+        RETURN_IF_FAIL(validate(term.expression, false));
       }
       return Status::kSuccess;
     }
     if (expr->Type() == TypeTag::kWindowFunctionExp) {
-      const auto& window = expr->AsWindowFunctionCallExpression();
-      for (const Expression& arg : window.args) {
-        RETURN_IF_FAIL(validate_existence(arg, allow_select_alias));
+      const auto& w = expr->AsWindowFunctionCallExpression();
+      for (const Expression& arg : w.args) {
+        RETURN_IF_FAIL(validate(arg, allow_select_alias));
       }
-      RETURN_IF_FAIL(validate_existence(window.where_filter, false));
-      for (const auto& term : window.inner_order_by) {
-        RETURN_IF_FAIL(validate_existence(term.expression, false));
+      RETURN_IF_FAIL(validate(w.where_filter, false));
+      for (const auto& term : w.inner_order_by) {
+        RETURN_IF_FAIL(validate(term.expression, false));
       }
-      for (const Expression& p : window.partition_by) {
-        RETURN_IF_FAIL(validate_existence(p, allow_select_alias));
+      for (const Expression& p : w.partition_by) {
+        RETURN_IF_FAIL(validate(p, allow_select_alias));
       }
-      for (const auto& term : window.order_by) {
-        RETURN_IF_FAIL(validate_existence(term.expression, allow_select_alias));
+      for (const auto& term : w.order_by) {
+        RETURN_IF_FAIL(validate(term.expression, allow_select_alias));
       }
-      RETURN_IF_FAIL(
-          validate_existence(window.frame_start.offset, allow_select_alias));
-      RETURN_IF_FAIL(
-          validate_existence(window.frame_end.offset, allow_select_alias));
-      return Status::kSuccess;
+      RETURN_IF_FAIL(validate(w.frame_start.offset, allow_select_alias));
+      return validate(w.frame_end.offset, allow_select_alias);
     }
-    const Expression check_expr = unwrap_star(expr);
-    if (check_expr->Type() == TypeTag::kColumnValue) {
-      const ColumnName& col = check_expr->AsColumnValue().GetColumnName();
-      if (!column_exists(col, allow_select_alias, lambda_params)) {
-        const std::string col_display =
+    if (expr->Type() == TypeTag::kColumnValue) {
+      const ColumnName& col = expr->AsColumnValue().GetColumnName();
+      if (!column_exists(col, allow_select_alias)) {
+        const std::string display =
             col.schema.empty() ? col.name : (col.schema + "." + col.name);
         return StatusError(StatusCode::kInvalidArgument,
-                           "column " + col_display + " not found");
+                           "column " + display + " not found");
       }
       return Status::kSuccess;
     }
     for (const Expression& child : ExpressionChildren(expr)) {
-      RETURN_IF_FAIL(validate_existence(child, allow_select_alias));
+      RETURN_IF_FAIL(validate(child, allow_select_alias));
+    }
+    return Status::kSuccess;
+  };
+  for (const Expression& g : statement.GroupBy()) {
+    RETURN_IF_FAIL(validate(g, true));
+  }
+  for (const NamedExpression& proj : statement.SelectList()) {
+    RETURN_IF_FAIL(validate(proj.expression, false));
+  }
+  RETURN_IF_FAIL(validate(having_expr, true));
+  RETURN_IF_FAIL(validate(statement.Qualify(), true));
+  for (const Expression& order_expression : resolved_order_expressions) {
+    RETURN_IF_FAIL(validate(order_expression, true));
+  }
+  return Status::kSuccess;
+}
+
+std::shared_ptr<SelectStatement> RestrictCteBody(
+    TransactionContext& context, const SelectStatement& statement,
+    const std::string& name, const CteMap& ctes, bool push_join_domains) {
+  auto restricted = PushSingleUseCtePredicates(context, statement, name);
+  if (!restricted) {
+    restricted = PushSharedGroupedCtePredicates(context, statement, name);
+  }
+  if (!restricted && push_join_domains) {
+    restricted = PushGroupedCteJoinDomains(context, statement, name, ctes);
+  }
+  if (!restricted) {
+    restricted = GroupPresenceOnlyCte(statement, name, &context);
+  }
+  if (restricted && context.execution_runtime() != nullptr) {
+    context.execution_runtime()->retained_statements.push_back(restricted);
+  }
+  return restricted;
+}
+
+StatusOr<Relation> ApplyByNameAlignment(const Schema& target_schema,
+                                        Relation branch,
+                                        TransactionContext& context) {
+  std::vector<std::string> target_names;
+  target_names.reserve(target_schema.ColumnCount());
+  for (size_t c = 0; c < target_schema.ColumnCount(); ++c) {
+    target_names.push_back(target_schema.GetColumn(c).Name().name);
+  }
+  ASSIGN_OR_RETURN(
+      std::vector<size_t>, alignment,
+      ResolveNameAlignment(target_names, branch.schema, /*strict=*/true,
+                           "BY NAME set operation"));
+  RETURN_IF_FAIL(branch.FinishSpill());
+  RETURN_IF_FAIL(branch.EnsureRowsMaterialized());
+  std::vector<Column> aligned_cols;
+  aligned_cols.reserve(alignment.size());
+  for (const size_t idx : alignment) {
+    aligned_cols.push_back(branch.schema.GetColumn(static_cast<slot_t>(idx)));
+  }
+  Relation aligned(context.execution_runtime());
+  aligned.schema = Schema(branch.schema.Name(), std::move(aligned_cols));
+  RETURN_IF_FAIL(branch.ForEachRow([&](const Row& r) {
+    std::vector<Value> reordered;
+    reordered.reserve(alignment.size());
+    for (const size_t idx : alignment) {
+      reordered.push_back(r[idx]);
+    }
+    aligned.AddRow(Row(std::move(reordered)));
+  }));
+  RETURN_IF_FAIL(aligned.FinishSpill());
+  RETURN_IF_FAIL(aligned.GetStatus());
+  return aligned;
+}
+
+template <typename GetTermFn, typename MatchAtFn, typename KindAtFn>
+StatusOr<Relation> FoldSetOperationBranches(
+    TransactionContext& context, Relation first_term, size_t branch_count,
+    GetTermFn&& get_term, MatchAtFn&& match_at, KindAtFn&& kind_at) {
+  const auto apply_pair = [&](Relation left, Relation right,
+                              SetOperationKind op) -> StatusOr<Relation> {
+    return ApplySetPair(std::move(left), std::move(right), op, context);
+  };
+  std::vector<Relation> terms;
+  terms.push_back(std::move(first_term));
+  std::vector<SetOperationKind> low_ops;
+  for (size_t i = 0; i < branch_count; ++i) {
+    ASSIGN_OR_RETURN(Relation, branch, get_term(i));
+    const SetOperationMatch match = match_at(i);
+    if (match.corresponding || !match.columns.empty()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "CORRESPONDING/ON set operation match is not "
+                         "supported in relational execution");
+    }
+    const SetOperationKind op = kind_at(i);
+    const bool intersects = op == SetOperationKind::kIntersect ||
+                            op == SetOperationKind::kIntersectAll;
+    if (match.by_name) {
+      const Schema& target_schema =
+          intersects ? terms.back().schema : terms.front().schema;
+      ASSIGN_OR_RETURN(
+          Relation, aligned,
+          ApplyByNameAlignment(target_schema, std::move(branch), context));
+      branch = std::move(aligned);
+    }
+    if (intersects) {
+      ASSIGN_OR_RETURN(
+          Relation, folded_pair,
+          (apply_pair(std::move(terms.back()), std::move(branch), op)));
+      terms.back() = std::move(folded_pair);
+    } else {
+      low_ops.push_back(op);
+      terms.push_back(std::move(branch));
+    }
+  }
+  return FoldLowPrecedenceSetTerms(terms, low_ops, apply_pair);
+}
+
+StatusOr<Relation> FinalizeQueryOutput(Relation rel, bool columnar_output) {
+  RETURN_IF_FAIL(rel.FinishSpill());
+  RETURN_IF_FAIL(rel.GetStatus());
+  if (!columnar_output && rel.HasColumnarOnly()) {
+    RETURN_IF_FAIL(rel.EnsureRowsMaterialized());
+  }
+  return rel;
+}
+
+StatusOr<Relation> FinishCombinedSetResult(TransactionContext& context,
+                                           const SelectStatement& statement,
+                                           const Scope* outer,
+                                           const CteMap& ctes,
+                                           Relation combined,
+                                           bool columnar_output) {
+  RETURN_IF_FAIL(combined.FinishSpill());
+  RETURN_IF_FAIL(combined.GetStatus());
+  if (!statement.OrderBy().empty()) {
+    RETURN_IF_FAIL(ApplyOrderBy(context, statement, &combined, outer, ctes));
+  }
+  ASSIGN_OR_RETURN(
+      Relation, limited,
+      (LimitedRows(statement, std::move(combined), &context, outer, &ctes)));
+  if (!columnar_output && limited.HasColumnarOnly()) {
+    RETURN_IF_FAIL(limited.EnsureRowsMaterialized());
+  }
+  return limited;
+}
+
+std::optional<uint64_t> HashIntTuple(const ColumnarChunk& ch, size_t r,
+                                     std::span<const size_t> slots) noexcept {
+  uint64_t h = 0xcbf29ce484222325ULL;
+  for (size_t s : slots) {
+    if (s >= ch.columns.size() || !ch.columns[s].is_uniform) {
+      return std::nullopt;
+    }
+    const ColumnarColumn& col = ch.columns[s];
+    uint64_t v = 0;
+    if (col.has_null && col.IsNull(r)) {
+      v = 0x5555aaaa5555aaaaULL;
+    } else if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
+      v = static_cast<uint64_t>(col.IntAt(r));
+    } else {
+      return std::nullopt;
+    }
+    h = (h * 0x100000001b3ULL) ^ SplitMix64(v);
+  }
+  return h;
+}
+
+// Project surviving dimension attributes from `seed` back to dimension PKs as a
+// sound runtime-filter superset for `next_stmt`'s large fact scan.
+std::optional<ExecutionRuntime::ScopedExtraTableRf> BuildIntersectSemiRf(
+    TransactionContext& context, const CteMap& ctes, const Relation& seed,
+    const SelectStatement& next_stmt) {
+  if (!seed.HasColumnarOnly() || seed.columnar == nullptr ||
+      seed.TotalRows() == 0 || seed.TotalRows() > 250000 ||
+      next_stmt.Sources().size() < 2 || !next_stmt.WhereClause() ||
+      !AllInnerOrCross(next_stmt)) {
+    return std::nullopt;
+  }
+  if (std::ranges::any_of(next_stmt.SelectList(), [](const auto& item) {
+        return item.expression &&
+               item.expression->Type() == TypeTag::kColumnValue &&
+               item.expression->AsColumnValue().GetColumnName().name == "*";
+      })) {
+    return std::nullopt;
+  }
+  struct FactRef {
+    std::string table;
+    std::string alias;
+    std::string fk_col;
+    slot_t dim_pk{0};
+  };
+  const auto match_base_fact =
+      [&](const SelectSource& src,
+          const ColumnName& cn) -> std::optional<FactRef> {
+    if (!IsPlainBaseSource(src, ctes)) {
+      return std::nullopt;
+    }
+    std::string qual = SourceQual(src);
+    if (!cn.schema.empty() && cn.schema != qual) {
+      return std::nullopt;
+    }
+    auto st = context.GetStats(src.table);
+    auto tbl = context.GetTable(src.table);
+    if (!st.HasValue() || !tbl.HasValue() || st.Value()->Rows() < 1000000 ||
+        !LocalColumnOffset(tbl.Value()->GetSchema(), ColumnName("", cn.name))
+             .has_value()) {
+      return std::nullopt;
+    }
+    return FactRef{.table = src.table,
+                   .alias = std::move(qual),
+                   .fk_col = cn.name,
+                   .dim_pk = 0};
+  };
+  const auto& sources = next_stmt.Sources();
+  for (size_t di = 0; di < sources.size(); ++di) {
+    const auto& dsrc = sources[di];
+    if (!IsPlainBaseSource(dsrc, ctes)) {
+      continue;
+    }
+    auto dstats = context.GetStats(dsrc.table);
+    auto dtbl = context.GetTable(dsrc.table);
+    if (!dstats.HasValue() || !dtbl.HasValue() || dstats.Value()->Rows() == 0 ||
+        dstats.Value()->Rows() > 2000000) {
+      continue;
+    }
+    const Schema& dschema = dtbl.Value()->GetSchema();
+    const Schema qdschema = QualifySchema(dschema, SourceQual(dsrc));
+    std::vector<size_t> seed_slots;
+    std::vector<slot_t> dim_cols;
+    for (size_t oi = 0; oi < next_stmt.SelectList().size(); ++oi) {
+      const Expression& ex = next_stmt.SelectList()[oi].expression;
+      if (!ex || ex->Type() != TypeTag::kColumnValue) {
+        continue;
+      }
+      const auto off =
+          LocalColumnOffset(qdschema, ex->AsColumnValue().GetColumnName());
+      if (!off.has_value()) {
+        continue;
+      }
+      const ValueType vt = dschema.GetColumn(static_cast<size_t>(*off)).Type();
+      if ((vt != ValueType::kInt64 && vt != ValueType::kDate) ||
+          oi >= seed.schema.ColumnCount() ||
+          seed.schema.GetColumn(oi).Type() != vt) {
+        seed_slots.clear();
+        break;
+      }
+      seed_slots.push_back(oi);
+      dim_cols.push_back(*off);
+    }
+    if (seed_slots.empty()) {
+      continue;
+    }
+    std::optional<FactRef> fact;
+    for (const Expression& conj : SplitConjuncts(next_stmt.WhereClause())) {
+      if (!conj || conj->Type() != TypeTag::kBinaryExp || fact.has_value()) {
+        continue;
+      }
+      const auto& bin = conj->AsBinaryExpression();
+      if (bin.Op() != BinaryOperation::kEquals || !bin.Left() || !bin.Right() ||
+          bin.Left()->Type() != TypeTag::kColumnValue ||
+          bin.Right()->Type() != TypeTag::kColumnValue) {
+        continue;
+      }
+      const ColumnName& ln = bin.Left()->AsColumnValue().GetColumnName();
+      const ColumnName& rn = bin.Right()->AsColumnValue().GetColumnName();
+      const auto loff = LocalColumnOffset(qdschema, ln);
+      const auto roff = LocalColumnOffset(qdschema, rn);
+      if (loff.has_value() == roff.has_value()) {
+        continue;
+      }
+      const slot_t dslot = loff.has_value() ? *loff : *roff;
+      const ColumnName& other_cn = loff.has_value() ? rn : ln;
+      if (!IsSignedIntOrDate(dschema.GetColumn(static_cast<size_t>(dslot)))) {
+        continue;
+      }
+      for (size_t fi = 0; fi < sources.size() && !fact.has_value(); ++fi) {
+        if (fi == di) {
+          continue;
+        }
+        const auto& fsrc = sources[fi];
+        if (!other_cn.schema.empty() && other_cn.schema != SourceQual(fsrc)) {
+          continue;
+        }
+        if (auto direct = match_base_fact(fsrc, other_cn)) {
+          fact = std::move(direct);
+        } else if (fsrc.query && AllInnerOrCross(*fsrc.query)) {
+          const SelectStatement& sub = *fsrc.query;
+          for (const auto& sitem : sub.SelectList()) {
+            if (fact.has_value() || sitem.name != other_cn.name ||
+                !sitem.expression ||
+                sitem.expression->Type() != TypeTag::kColumnValue) {
+              continue;
+            }
+            const ColumnName& inner_cn =
+                sitem.expression->AsColumnValue().GetColumnName();
+            for (const auto& isrc : sub.Sources()) {
+              if (auto nested = match_base_fact(isrc, inner_cn)) {
+                fact = std::move(nested);
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (fact.has_value()) {
+        fact->dim_pk = dslot;
+      }
+    }
+    if (!fact.has_value()) {
+      continue;
+    }
+    FlatIntSet seed_hashes;
+    seed_hashes.Reserve(seed.TotalRows());
+    bool seed_ok = true;
+    for (const ColumnarChunk& ch : seed.columnar->chunks) {
+      for (size_t r = 0; r < ch.rows; ++r) {
+        auto h = HashIntTuple(ch, r, seed_slots);
+        if (!h.has_value()) {
+          seed_ok = false;
+          break;
+        }
+        seed_hashes.Insert(std::bit_cast<int64_t>(*h));
+      }
+      if (!seed_ok) {
+        break;
+      }
+    }
+    if (!seed_ok || seed_hashes.Empty()) {
+      continue;
+    }
+    std::vector<slot_t> dproj = dim_cols;
+    dproj.push_back(fact->dim_pk);
+    std::ranges::sort(dproj);
+    dproj.erase(std::ranges::unique(dproj).begin(), dproj.end());
+    auto pos_of = [&](slot_t s) {
+      return static_cast<size_t>(
+          std::distance(dproj.begin(), std::ranges::lower_bound(dproj, s)));
+    };
+    const size_t pk_pos = pos_of(fact->dim_pk);
+    std::vector<size_t> attr_pos;
+    attr_pos.reserve(dim_cols.size());
+    for (slot_t dc : dim_cols) {
+      attr_pos.push_back(pos_of(dc));
+    }
+    StatusOr<Relation> drel_or =
+        LoadSource(context, dsrc, nullptr, ctes, &dproj, nullptr, nullptr,
+                   nullptr, /*columnar_output=*/true);
+    if (!drel_or.HasValue() || !drel_or.Value().GetStatus().ok() ||
+        !drel_or.Value().HasColumnarOnly() ||
+        drel_or.Value().columnar == nullptr) {
+      continue;
+    }
+    const Relation& drel = drel_or.Value();
+    const size_t d_nchunks = drel.columnar->chunks.size();
+    const size_t d_workers =
+        drel.TotalRows() >= 32768
+            ? ParallelWorkerCount(std::max<size_t>(1, d_nchunks))
+            : 1;
+    std::vector<std::vector<int64_t>> worker_pks(d_workers);
+    std::atomic<bool> scan_failed{false};
+    auto scan_worker = [&](size_t w) {
+      const size_t cbegin = (d_nchunks * w) / d_workers;
+      const size_t cend = (d_nchunks * (w + 1)) / d_workers;
+      auto& out_pks = worker_pks[w];
+      for (size_t ci = cbegin; ci < cend; ++ci) {
+        if (scan_failed.load(std::memory_order_relaxed)) {
+          return;
+        }
+        const ColumnarChunk& ch = drel.columnar->chunks[ci];
+        if (pk_pos >= ch.columns.size() || !ch.columns[pk_pos].is_uniform) {
+          scan_failed.store(true, std::memory_order_relaxed);
+          return;
+        }
+        const ColumnarColumn& pkc = ch.columns[pk_pos];
+        for (size_t r = 0; r < ch.rows; ++r) {
+          if (pkc.has_null && pkc.IsNull(r)) {
+            continue;
+          }
+          auto h = HashIntTuple(ch, r, attr_pos);
+          if (!h.has_value()) {
+            scan_failed.store(true, std::memory_order_relaxed);
+            return;
+          }
+          if (seed_hashes.Contains(std::bit_cast<int64_t>(*h))) {
+            out_pks.push_back(pkc.IntAt(r));
+          }
+        }
+      }
+    };
+    if (d_workers > 1 && !RunParallelTasks(d_workers, scan_worker).ok()) {
+      continue;
+    }
+    if (d_workers == 1) {
+      scan_worker(0);
+    }
+    if (scan_failed.load(std::memory_order_relaxed)) {
+      continue;
+    }
+    size_t matched_pks = 0;
+    for (const auto& vp : worker_pks) {
+      matched_pks += vp.size();
+    }
+    if (matched_pks == 0 || matched_pks * 10 > drel.TotalRows() * 7) {
+      continue;
+    }
+    RuntimeFilterBuilder rfb;
+    for (const auto& vp : worker_pks) {
+      for (int64_t pk : vp) {
+        rfb.Observe(pk);
+      }
+    }
+    if (auto grp = rfb.Build(false)) {
+      return ExecutionRuntime::ScopedExtraTableRf{
+          .table_name = std::move(fact->table),
+          .source_alias = std::move(fact->alias),
+          .column_name = std::move(fact->fk_col),
+          .group = std::move(grp),
+      };
+    }
+  }
+  return std::nullopt;
+}
+
+StatusOr<Relation> ExecuteIntersectDistinctFast(
+    TransactionContext& context, const CteMap& ctes,
+    const std::vector<const SelectStatement*>& ptrs) {
+  std::function<size_t(const SelectStatement&)> max_base_rows =
+      [&](const SelectStatement& s) -> size_t {
+    size_t best = 0;
+    for (const auto& src : s.Sources()) {
+      if (src.query) {
+        best = std::max(best, max_base_rows(*src.query));
+      } else if (IsPlainBaseSource(src, ctes)) {
+        if (auto st = context.GetStats(src.table); st.HasValue()) {
+          best = std::max(best, st.Value()->Rows());
+        }
+      }
+    }
+    return best;
+  };
+  std::vector<size_t> order(ptrs.size());
+  std::vector<size_t> branch_sizes(ptrs.size(), 0);
+  for (size_t i = 0; i < ptrs.size(); ++i) {
+    order[i] = i;
+    branch_sizes[i] = max_base_rows(*ptrs[i]);
+  }
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return branch_sizes[a] < branch_sizes[b];
+  });
+  ASSIGN_OR_RETURN(
+      Relation, combined,
+      (ExecuteQuery(context, *ptrs[order[0]], nullptr, ctes, nullptr, true)));
+  std::vector<ColumnName> head_names;
+  for (size_t oi = 1; oi < order.size(); ++oi) {
+    const SelectStatement& next_stmt = *ptrs[order[oi]];
+    auto semi_rf = BuildIntersectSemiRf(context, ctes, combined, next_stmt);
+    struct ScopedRfPop {  // NOLINT(cppcoreguidelines-special-member-functions)
+      ExecutionRuntime* r{nullptr};
+      ~ScopedRfPop() {
+        if (r != nullptr) {
+          r->scoped_extra_table_rfs.pop_back();
+        }
+      }
+    } pop_guard;
+    if (semi_rf.has_value() && context.execution_runtime() != nullptr) {
+      pop_guard.r = context.execution_runtime();
+      pop_guard.r->scoped_extra_table_rfs.push_back(std::move(*semi_rf));
+    }
+    ASSIGN_OR_RETURN(
+        Relation, branch,
+        (ExecuteQuery(context, next_stmt, nullptr, ctes, nullptr, true)));
+    RETURN_IF_FAIL(combined.GetStatus());
+    RETURN_IF_FAIL(branch.GetStatus());
+    if (branch.schema.ColumnCount() != combined.schema.ColumnCount()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "INTERSECT input column counts differ");
+    }
+    if (order[oi] == 0) {
+      head_names.reserve(branch.schema.ColumnCount());
+      for (size_t c = 0; c < branch.schema.ColumnCount(); ++c) {
+        head_names.push_back(branch.schema.GetColumn(c).Name());
+      }
+    }
+    ASSIGN_OR_RETURN(Relation, folded,
+                     (ApplySetPair(std::move(combined), std::move(branch),
+                                   SetOperationKind::kIntersect, context)));
+    combined = std::move(folded);
+  }
+  if (order[0] != 0) {
+    if (head_names.size() != combined.schema.ColumnCount()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "INTERSECT result column counts differ");
+    }
+    std::vector<Column> renamed;
+    renamed.reserve(head_names.size());
+    for (size_t c = 0; c < head_names.size(); ++c) {
+      Column col = combined.schema.GetColumn(c);
+      col.Name() = std::move(head_names[c]);
+      renamed.push_back(std::move(col));
+    }
+    combined.schema = Schema("", std::move(renamed));
+  }
+  return combined;
+}
+
+Expression BindSelectListAggregates(const SelectStatement& stmt,
+                                    const Expression& expr) {
+  if (!expr) {
+    return expr;
+  }
+  return ReplaceSubExpressions(
+      expr, [&stmt](const Expression& node) -> std::optional<Expression> {
+        if (!node || node->Type() != TypeTag::kAggregateExp) {
+          return std::nullopt;
+        }
+        const std::string needle = node->ToString();
+        for (const NamedExpression& item : stmt.SelectList()) {
+          if (item.expression &&
+              item.expression->Type() == TypeTag::kAggregateExp &&
+              item.expression->ToString() == needle) {
+            return item.expression;
+          }
+        }
+        return std::nullopt;
+      });
+}
+
+void RecordScanCounters(ExecutionRuntime* rt, const Schema& table_schema,
+                        const Schema& scan_schema) {
+  if (rt != nullptr) {
+    ++rt->scan_rows;
+    rt->scan_values_available += table_schema.ColumnCount();
+    rt->scan_values_decoded += scan_schema.ColumnCount();
+  }
+}
+
+Iterator BeginProjectedScan(Table& table, Transaction& txn,
+                            const std::vector<slot_t>& projection,
+                            const std::vector<IntegerPeekCompare>* peek_ptr) {
+  if (peek_ptr != nullptr) {
+    return projection.empty() ? table.BeginFullScan(txn, peek_ptr)
+                              : table.BeginFullScan(txn, projection, peek_ptr);
+  }
+  return projection.empty() ? table.BeginFullScan(txn)
+                            : table.BeginFullScan(txn, projection);
+}
+
+StatusOr<std::shared_ptr<Relation>> EnsureReusableBaseCache(
+    TransactionContext& context, Table& table, const std::string& table_name,
+    const std::vector<slot_t>& projection, const Schema& table_schema,
+    const Schema& scan_schema) {
+  ExecutionRuntime* rt = context.execution_runtime();
+  const std::string cache_key = BaseRelationCacheKey(
+      table_name, projection.empty() ? nullptr : &projection);
+  if (auto cached = rt->base_relations.find(cache_key);
+      cached != rt->base_relations.end()) {
+    ++rt->base_scan_cache_hits;
+    MaterializeCacheRowsIfNeeded(cache_key, cached->second.get(), rt);
+    return cached->second;
+  }
+  Relation cache_rel(rt);
+  cache_rel.schema = scan_schema;
+  std::shared_ptr<BaseRelationArena> arena;
+  if (!::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_AGG_ARENA") &&
+      scan_schema.ColumnCount() > 0) {
+    bool all_fixed = true;
+    for (slot_t i = 0; i < scan_schema.ColumnCount(); ++i) {
+      if (!IsSignedIntOrDate(scan_schema.GetColumn(i))) {
+        all_fixed = false;
+        break;
+      }
+    }
+    if (all_fixed) {
+      arena = std::make_shared<BaseRelationArena>();
+      arena->stride = scan_schema.ColumnCount();
+      arena->null_bits.resize(arena->stride);
+    }
+  }
+  std::vector<int64_t> cell_buf;
+  std::vector<uint8_t> null_buf;
+  if (arena != nullptr) {
+    cell_buf.resize(arena->stride);
+    null_buf.resize(arena->stride);
+  }
+  Iterator it = BeginProjectedScan(table, context.txn_, projection, nullptr);
+  while (it.IsValid()) {
+    Row& row = *it;
+    RETURN_IF_FAIL(it.GetStatus());
+    RecordScanCounters(rt, table_schema, scan_schema);
+    if (arena != nullptr) {
+      if (row.values_.size() != arena->stride) {
+        arena.reset();
+      } else {
+        for (size_t c = 0; c < arena->stride; ++c) {
+          const Value& v = row.values_[c];
+          cell_buf[c] = v.value.int_value;
+          null_buf[c] = v.IsNull() ? 1 : 0;
+        }
+        arena->AppendRun(cell_buf.data(), null_buf.data(), 1);
+      }
+    }
+    cache_rel.AddRow(std::move(row));
+    ++it;
+  }
+  RETURN_IF_FAIL(it.GetStatus());
+  RETURN_IF_FAIL(cache_rel.FinishSpill());
+  cache_rel.FreezeSharedRows();
+  auto rel_ptr = std::make_shared<Relation>(std::move(cache_rel));
+  rt->base_relations.emplace(cache_key, rel_ptr);
+  if (arena != nullptr && arena->rows == rel_ptr->InMemoryRows().size()) {
+    rt->base_relation_arenas.emplace(cache_key, std::move(arena));
+  }
+  return rel_ptr;
+}
+
+StatusOr<Relation> ExecuteStreamAggregate(TransactionContext& context,
+                                          const SelectStatement& statement,
+                                          const CteMap& ctes) {
+  const SelectSource& source = statement.Sources()[0];
+  ExecutionRuntime* rt = context.execution_runtime();
+  const bool reusable =
+      rt != nullptr && rt->reusable_base_relations.contains(source.table);
+  StatusOr<std::shared_ptr<Table>> table = context.GetTable(source.table);
+  if (!table.HasValue()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "table " + source.table + " not found");
+  }
+  const Schema& table_schema = table.Value()->GetSchema();
+  const std::string qualifier = SourceQual(source);
+  const Schema qualified_table_schema =
+      qualifier.empty() ? table_schema : QualifySchema(table_schema, qualifier);
+  std::shared_ptr<SelectStatement> resolved =
+      ResolveGroupingAliases(statement, qualified_table_schema);
+  const SelectStatement& stmt = resolved != nullptr ? *resolved : statement;
+  std::vector<slot_t> projection =
+      RequiredColumns(stmt, qualified_table_schema);
+  if (const auto* shared = ReusableProjection(context, source.table)) {
+    ::tinylamb::ReserveGeometric(projection, shared->size());
+    projection.insert(projection.end(), shared->begin(), shared->end());
+    std::ranges::sort(projection);
+    projection.erase(std::ranges::unique(projection).begin(), projection.end());
+  }
+  const Schema scan_schema = projection.empty()
+                                 ? Schema("", std::vector<Column>{})
+                                 : ProjectSchema(table_schema, projection);
+  const Schema qualified_schema =
+      qualifier.empty() ? scan_schema : QualifySchema(scan_schema, qualifier);
+  std::vector<Expression> scan_predicates = SplitConjuncts(stmt.WhereClause());
+
+  Expression having_expr = InlineHavingAliases(statement, qualified_schema);
+  if (having_expr && ContainsQuery(having_expr)) {
+    auto folded =
+        FoldRowIndependentSubqueries(context, {having_expr}, nullptr, ctes);
+    if (folded.size() == 1) {
+      having_expr = std::move(folded[0]);
+    }
+  }
+  Expression having_residual = having_expr;
+  if (having_expr && !stmt.IsGroupAll() && !stmt.GroupBy().empty()) {
+    std::vector<Expression> lifted;
+    std::vector<Expression> residual;
+    for (const Expression& conj : SplitConjuncts(having_expr)) {
+      if (IsKeyOnlyHavingConjunct(conj, stmt)) {
+        lifted.push_back(conj);
+      } else {
+        residual.push_back(conj);
+      }
+    }
+    if (!lifted.empty()) {
+      ::tinylamb::ReserveGeometric(scan_predicates, lifted.size());
+      scan_predicates.insert(scan_predicates.end(), lifted.begin(),
+                             lifted.end());
+      having_residual =
+          residual.empty() ? Expression{} : CombineConjuncts(residual);
+    }
+  }
+  CompiledScanFilter scan_filter =
+      CompileScanFilter(scan_predicates, qualified_schema);
+  having_residual = BindSelectListAggregates(stmt, having_residual);
+
+  std::vector<const AggregateExpression*> aggregates;
+  std::unordered_set<const AggregateExpression*> seen_aggs;
+  for (const NamedExpression& item : stmt.SelectList()) {
+    CollectAggregates(item.expression, &aggregates, &seen_aggs);
+  }
+  CollectAggregates(having_residual, &aggregates, &seen_aggs);
+  std::vector<Expression> resolved_order_keys;
+  resolved_order_keys.reserve(stmt.OrderBy().size());
+  for (const auto& term : stmt.OrderBy()) {
+    Expression expr = term.expression;
+    if (expr && expr->Type() == TypeTag::kColumnValue) {
+      const ColumnName& name = expr->AsColumnValue().GetColumnName();
+      if (name.schema.empty()) {
+        for (const NamedExpression& item : stmt.SelectList()) {
+          if (!item.name.empty() && IdentifierEquals(item.name, name.name)) {
+            expr = item.expression;
+            break;
+          }
+        }
+      }
+    }
+    expr = BindSelectListAggregates(stmt, expr);
+    CollectAggregates(expr, &aggregates, &seen_aggs);
+    resolved_order_keys.push_back(std::move(expr));
+  }
+  RETURN_IF_FAIL(ValidateGroupedColumnExistence(
+      stmt, having_expr, resolved_order_keys, qualified_table_schema));
+  RETURN_IF_FAIL(ValidateGroupedColumns(stmt, having_expr, resolved_order_keys,
+                                        qualified_table_schema));
+
+  struct GroupState {
+    Row representative;
+    size_t accumulator_offset{0};
+  };
+  std::deque<AggregateAccumulator> aggregate_states;
+  std::vector<GroupState> groups;
+  GroupKeyMap offsets;
+  relational_detail::FlatIntKeyMap<size_t> int_offsets;
+  std::vector<std::optional<slot_t>> group_offsets;
+  group_offsets.reserve(stmt.GroupBy().size());
+  bool group_keys_are_columns = true;
+  for (const Expression& key : stmt.GroupBy()) {
+    std::optional<slot_t> off;
+    if (key->Type() == TypeTag::kColumnValue) {
+      off = LocalColumnOffset(qualified_schema,
+                              key->AsColumnValue().GetColumnName());
+    }
+    group_keys_are_columns &= off.has_value();
+    group_offsets.push_back(off);
+  }
+  bool single_int_key = false;
+  slot_t int_key_col = 0;
+  ValueType int_key_type = ValueType::kNull;
+  if (group_keys_are_columns && group_offsets.size() == 1 &&
+      *group_offsets[0] < qualified_schema.ColumnCount()) {
+    const ValueType kt = qualified_schema.GetColumn(*group_offsets[0]).Type();
+    if (kt == ValueType::kInt64 || kt == ValueType::kDate) {
+      single_int_key = true;
+      int_key_col = *group_offsets[0];
+      int_key_type = kt;
+    }
+  }
+  std::vector<std::optional<slot_t>> agg_child_offsets;
+  std::vector<bool> is_count_star;
+  agg_child_offsets.reserve(aggregates.size());
+  is_count_star.reserve(aggregates.size());
+  for (const AggregateExpression* agg : aggregates) {
+    const bool cs = IsCountStar(*agg);
+    is_count_star.push_back(cs);
+    if (!cs && agg->Child()->Type() == TypeTag::kColumnValue) {
+      agg_child_offsets.emplace_back(LocalColumnOffset(
+          qualified_schema, agg->Child()->AsColumnValue().GetColumnName()));
+    } else {
+      agg_child_offsets.emplace_back(std::nullopt);
+    }
+  }
+
+  std::vector<Value> key_values;
+  key_values.reserve(stmt.GroupBy().size());
+  auto find_or_insert_key = [&](size_t* group_index, bool* inserted) {
+    if (auto found = offsets.find(key_values); found != offsets.end()) {
+      *group_index = found->second;
+    } else {
+      *inserted = true;
+      offsets.emplace(Row(key_values), *group_index);
+    }
+  };
+  auto accumulate_row = [&](const Row& row) -> Status {
+    if (rt != nullptr) {
+      ++rt->scan_output_rows;
+    }
+    Scope scope{.row = &row, .schema = &qualified_schema};
+    size_t group_index = groups.size();
+    bool inserted = false;
+    if (single_int_key) {
+      const Value& kv = row[int_key_col];
+      if (!kv.IsNull() && kv.type == int_key_type &&
+          (!kv.IsUnsigned() || kv.value.int_value >= 0)) {
+        size_t* slot = int_offsets.TryEmplace(kv.value.int_value, &inserted);
+        if (inserted) {
+          *slot = groups.size();
+        }
+        group_index = *slot;
+      } else {
+        key_values.clear();
+        key_values.push_back(CanonicalDistinctValue(kv));
+        find_or_insert_key(&group_index, &inserted);
+      }
+    } else {
+      key_values.clear();
+      if (group_keys_are_columns) {
+        for (const auto& off : group_offsets) {
+          key_values.push_back(CanonicalDistinctValue(row[*off]));
+        }
+      } else {
+        for (const Expression& key : stmt.GroupBy()) {
+          ASSIGN_OR_RETURN(Value, kv,
+                           TryEvaluate(key, scope, nullptr, context, ctes));
+          key_values.push_back(CanonicalDistinctValue(kv));
+        }
+      }
+      find_or_insert_key(&group_index, &inserted);
+    }
+    if (inserted) {
+      const size_t acc_off = aggregate_states.size();
+      for (const AggregateExpression* agg : aggregates) {
+        aggregate_states.emplace_back(agg, &qualified_schema);
+      }
+      groups.push_back(
+          GroupState{.representative = row, .accumulator_offset = acc_off});
+    }
+    const size_t base_off = groups[group_index].accumulator_offset;
+    for (size_t i = 0; i < aggregates.size(); ++i) {
+      AggregateAccumulator& acc = aggregate_states[base_off + i];
+      const AggregateExpression& agg = *aggregates[i];
+      if (agg.WhereFilter()) {
+        ASSIGN_OR_RETURN(
+            Value, passes,
+            TryEvaluate(agg.WhereFilter(), scope, nullptr, context, ctes));
+        if (!Truthy(passes)) {
+          continue;
+        }
+      }
+      if (is_count_star[i]) {
+        RETURN_IF_FAIL(acc.Add(Value(1)));
+      } else if (agg_child_offsets[i] && !agg.NeedsGroupContext() &&
+                 agg.Having() == AggregateHavingModifier::kNone) {
+        RETURN_IF_FAIL(acc.Add(row[*agg_child_offsets[i]]));
+      } else {
+        AggregateInput in;
+        ASSIGN_OR_RETURN(
+            Value, arg,
+            TryEvaluate(agg.Child(), scope, nullptr, context, ctes));
+        in.value = std::move(arg);
+        if (agg.Having() != AggregateHavingModifier::kNone &&
+            agg.HavingCondition()) {
+          ASSIGN_OR_RETURN(Value, cond,
+                           TryEvaluate(agg.HavingCondition(), scope, nullptr,
+                                       context, ctes));
+          in.condition = std::move(cond);
+        }
+        for (const auto& term : agg.InnerOrderBy()) {
+          ASSIGN_OR_RETURN(
+              Value, ok,
+              TryEvaluate(term.expression, scope, nullptr, context, ctes));
+          in.order_keys.push_back(std::move(ok));
+        }
+        if (agg.GetType() == AggregationType::kStringAgg &&
+            agg.SecondaryArg()) {
+          ASSIGN_OR_RETURN(
+              Value, aux,
+              TryEvaluate(agg.SecondaryArg(), scope, nullptr, context, ctes));
+          in.auxiliary = std::move(aux);
+        }
+        for (const Expression& extra : agg.TrailingArgs()) {
+          if (extra) {
+            ASSIGN_OR_RETURN(Value, tv,
+                             TryEvaluate(extra, scope, nullptr, context, ctes));
+            in.trailing_values.push_back(std::move(tv));
+          }
+        }
+        RETURN_IF_FAIL(acc.Add(std::move(in)));
+      }
+      if (rt != nullptr) {
+        ++rt->aggregate_updates;
+      }
+    }
+    if (rt != nullptr) {
+      ++rt->aggregate_input_rows;
     }
     return Status::kSuccess;
   };
 
-  for (const Expression& g : statement.GroupBy()) {
-    RETURN_IF_FAIL(validate_existence(g, true));
+  const auto scan_begin = std::chrono::steady_clock::now();
+  if (reusable) {
+    ASSIGN_OR_RETURN(
+        std::shared_ptr<Relation>, cached_rel,
+        EnsureReusableBaseCache(context, *table.Value(), source.table,
+                                projection, table_schema, scan_schema));
+    Status err = cached_rel->FinishSpill();
+    Status iter_st = cached_rel->ForEachRow([&](const Row& row) {
+      if (!err.ok() || !MatchScanFilter(row, qualified_schema, scan_filter,
+                                        nullptr, context, ctes, &err)) {
+        return;
+      }
+      if (Status st = accumulate_row(row); !st.ok() && err.ok()) {
+        err = st;
+      }
+    });
+    RETURN_IF_FAIL(err);
+    RETURN_IF_FAIL(iter_st);
+  } else {
+    bool used_split = false;
+    CosineRangeFilter vrf;
+    if (statement.WhereClause() != nullptr &&
+        !::tinylamb::platform::EnvTruthy(
+            "TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN") &&
+        TryExtractCosineRangeFilter(statement.WhereClause(), table_schema,
+                                    &vrf)) {
+      std::vector<Row> split_rows;
+      ASSIGN_OR_RETURN(bool, split_ok,
+                       table.Value()->TrySplitVectorRangeScan(
+                           context.txn_, vrf.schema_col, vrf.query,
+                           vrf.threshold, vrf.strict_less, &split_rows));
+      if (split_ok) {
+        used_split = true;
+        Status err{Status::kSuccess};
+        for (const Row& full_row : split_rows) {
+          Row proj_row;
+          const Row* rp = &full_row;
+          if (!projection.empty()) {
+            std::vector<Value> vals;
+            vals.reserve(projection.size());
+            for (const slot_t s : projection) {
+              vals.push_back(full_row[s]);
+            }
+            proj_row = Row(std::move(vals));
+            rp = &proj_row;
+          }
+          if (MatchScanFilter(*rp, qualified_schema, scan_filter, nullptr,
+                              context, ctes, &err)) {
+            RecordScanCounters(rt, table_schema, scan_schema);
+            RETURN_IF_FAIL(accumulate_row(*rp));
+          }
+          RETURN_IF_FAIL(err);
+        }
+      }
+    }
+    if (!used_split) {
+      const auto* proj_ptr = projection.empty() ? nullptr : &projection;
+      const auto peeks = BuildIntegerPeeks(scan_filter, proj_ptr, table_schema);
+      Iterator it = BeginProjectedScan(*table.Value(), context.txn_, projection,
+                                       peeks.empty() ? nullptr : &peeks);
+      Status err{Status::kSuccess};
+      while (it.IsValid()) {
+        const Row& row = *it;
+        RETURN_IF_FAIL(it.GetStatus());
+        if (MatchScanFilter(row, qualified_schema, scan_filter, nullptr,
+                            context, ctes, &err)) {
+          RecordScanCounters(rt, table_schema, scan_schema);
+          RETURN_IF_FAIL(accumulate_row(row));
+        }
+        RETURN_IF_FAIL(err);
+        ++it;
+      }
+      RETURN_IF_FAIL(it.GetStatus());
+    }
   }
-  for (const NamedExpression& proj : statement.SelectList()) {
-    RETURN_IF_FAIL(validate_existence(proj.expression, false));
+  if (rt != nullptr) {
+    const double elapsed = ElapsedMs(scan_begin);
+    rt->scan_ms += elapsed;
+    rt->filter_ms += elapsed;
+    rt->aggregate_groups += groups.size();
   }
-  RETURN_IF_FAIL(validate_existence(having_expr, true));
-  if (statement.Qualify()) {
-    RETURN_IF_FAIL(validate_existence(statement.Qualify(), true));
-  }
-  for (const Expression& order_expression : resolved_order_expressions) {
-    RETURN_IF_FAIL(validate_existence(order_expression, true));
+  if (groups.empty() && (stmt.GroupBy().empty() || stmt.IsGroupAll())) {
+    const size_t acc_off = aggregate_states.size();
+    for (const AggregateExpression* agg : aggregates) {
+      aggregate_states.emplace_back(agg, &qualified_schema);
+    }
+    groups.push_back(GroupState{.representative = Row(std::vector<Value>(
+                                    qualified_schema.ColumnCount(), Value())),
+                                .accumulator_offset = acc_off});
   }
 
-  for (const NamedExpression& proj : statement.SelectList()) {
-    RETURN_IF_FAIL(validate_expr(proj.expression, "SELECT list",
-                                 proj.star_modifiers.get()));
+  Relation output(rt);
+  std::vector<Column> output_columns;
+  output_columns.reserve(stmt.SelectList().size());
+  for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
+    output_columns.emplace_back(ProjectionName(stmt.SelectList()[i], i),
+                                ValueType::kNull);
   }
-  RETURN_IF_FAIL(validate_expr(having_expr, "HAVING", nullptr));
-  if (statement.Qualify()) {
-    std::unordered_set<std::string> visited;
-    Expression qualify_resolved =
-        substitute_order_aliases(statement.Qualify(), visited);
-    RETURN_IF_FAIL(validate_expr(qualify_resolved, "QUALIFY", nullptr));
+  const Schema initial_output_schema("", output_columns);
+  std::vector<SortKeyOrder> order_specs;
+  order_specs.reserve(stmt.OrderBy().size());
+  for (const auto& term : stmt.OrderBy()) {
+    order_specs.emplace_back(term.ascending, term.nulls_first,
+                             CollationOfExpression(term.expression));
   }
-  for (const Expression& order_expression : resolved_order_expressions) {
-    std::unordered_set<std::string> visited;
-    Expression substituted =
-        substitute_order_aliases(order_expression, visited);
-    RETURN_IF_FAIL(validate_expr(substituted, "ORDER BY", nullptr));
+  const bool bounded =
+      !stmt.Distinct() && stmt.HasLimit() && !stmt.WithTies() &&
+      stmt.Offset() <= std::numeric_limits<size_t>::max() - stmt.Limit();
+  const size_t topn_capacity = bounded ? stmt.Offset() + stmt.Limit() : 0;
+  const bool top1_with_ties = !stmt.Distinct() && stmt.HasLimit() &&
+                              stmt.WithTies() && stmt.Limit() == 1 &&
+                              stmt.Offset() == 0;
+  ExternalKeyedSorter sorter(order_specs, bounded, topn_capacity,
+                             top1_with_ties);
+  AggregateResultMap aggregate_results;
+  aggregate_results.reserve(aggregates.size());
+  std::vector<Value*> aggregate_slots;
+  aggregate_slots.reserve(aggregates.size());
+  for (const AggregateExpression* agg : aggregates) {
+    aggregate_slots.push_back(
+        &aggregate_results.emplace(agg, Value()).first->second);
   }
-  return Status::kSuccess;
+  for (const GroupState& group : groups) {
+    for (size_t i = 0; i < aggregates.size(); ++i) {
+      ASSIGN_OR_RETURN(
+          Value, finished,
+          aggregate_states[group.accumulator_offset + i].TryFinish());
+      *aggregate_slots[i] = std::move(finished);
+    }
+    Scope scope{.row = &group.representative,
+                .schema = &qualified_schema,
+                .aggregates = &aggregate_results};
+    if (having_residual) {
+      ASSIGN_OR_RETURN(Value, passes,
+                       TryEvaluate(having_residual, scope, &aggregate_results,
+                                   context, ctes));
+      if (!Truthy(passes)) {
+        continue;
+      }
+    }
+    std::vector<Value> values;
+    values.reserve(stmt.SelectList().size());
+    for (const NamedExpression& item : stmt.SelectList()) {
+      ASSIGN_OR_RETURN(Value, v,
+                       TryEvaluate(item.expression, scope, &aggregate_results,
+                                   context, ctes));
+      values.push_back(std::move(v));
+    }
+    Row output_row(std::move(values));
+    if (!stmt.OrderBy().empty()) {
+      Scope base_scope{.row = &group.representative,
+                       .schema = &qualified_schema,
+                       .no_row_alias = true};
+      Scope proj_scope{.row = &output_row,
+                       .schema = &initial_output_schema,
+                       .outer = &base_scope,
+                       .no_row_alias = true};
+      std::vector<Value> keys;
+      keys.reserve(resolved_order_keys.size());
+      for (const Expression& key : resolved_order_keys) {
+        ASSIGN_OR_RETURN(
+            Value, kv,
+            TryEvaluate(key, proj_scope, &aggregate_results, context, ctes));
+        keys.push_back(std::move(kv));
+      }
+      RETURN_IF_FAIL(sorter.Add(
+          KeyedRow{.keys = std::move(keys), .row = std::move(output_row)}));
+    } else {
+      output.AddRow(std::move(output_row));
+    }
+  }
+  if (sorter.UsedBoundedHeap() && rt != nullptr) {
+    ++rt->topn_finish_uses;
+    rt->topn_finish_capacity = topn_capacity;
+    rt->topn_finish_input_rows = sorter.TotalInputRows();
+  }
+  const bool with_ties =
+      !stmt.OrderBy().empty() && statement.WithTies() && !stmt.Distinct();
+  if (!sorter.Empty()) {
+    const auto sort_begin = std::chrono::steady_clock::now();
+    auto emit = [&](Row&& r) {
+      output.AddRow(std::move(r));
+      return Status::kSuccess;
+    };
+    RETURN_IF_FAIL(with_ties ? sorter.EmitSortedWithTies(
+                                   statement.Offset(), statement.Limit(),
+                                   statement.HasLimit(), emit)
+                             : sorter.EmitSorted(emit));
+    if (rt != nullptr) {
+      rt->sort_ms += ElapsedMs(sort_begin);
+    }
+  }
+  RefineProjectionTypes(output, output_columns);
+  output.schema = Schema("", std::move(output_columns));
+  RETURN_IF_FAIL(output.FinishSpill());
+  if (stmt.Distinct()) {
+    ASSIGN_OR_RETURN(
+        Relation, distinct_of,
+        (stmt.HasDistinctOn() ? DistinctOf(std::move(output), stmt.DistinctOn(),
+                                           &context, nullptr, &ctes)
+                              : DistinctOf(std::move(output))));
+    output = std::move(distinct_of);
+  }
+  if (with_ties) {
+    return output;
+  }
+  return LimitedRows(statement, std::move(output), &context, nullptr, &ctes);
 }
 
 }  // namespace
@@ -2021,13 +3130,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     GroupedOutputSink* output_sink, bool columnar_output) {
   EnsureReusableProjections(context, context.execution_runtime());
   if (outer == nullptr) {
-    if (ExecutionRuntime* runtime = context.execution_runtime();
-        runtime != nullptr && !runtime->shared_base_cache &&
-        (!runtime->reusable_base_relations.empty() ||
-         !statement.WithQueries().empty() || !statement.UnionAll().empty() ||
-         statement.GetSetOperationTree() != nullptr)) {
-      runtime->shared_base_cache = std::make_shared<SharedBaseRelationCache>();
-    }
+    EnsureSharedBaseCache(context.execution_runtime(), statement);
   }
   if (outer == nullptr && output_sink == nullptr) {
     if (const auto& prefix = statement.OrderedPrefixTrial();
@@ -2106,21 +3209,8 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
           continue;
         }
         const SelectStatement& query = *statement.WithQueries().at(name);
-        auto restricted = PushSingleUseCtePredicates(context, statement, name);
-        if (!restricted) {
-          restricted = PushSharedGroupedCtePredicates(context, statement, name);
-        }
-        if (!restricted) {
-          restricted =
-              PushGroupedCteJoinDomains(context, statement, name, ctes);
-        }
-        if (!restricted) {
-          restricted = GroupPresenceOnlyCte(statement, name, &context);
-        }
-        if (restricted && context.execution_runtime() != nullptr) {
-          context.execution_runtime()->retained_statements.push_back(
-              restricted);
-        }
+        auto restricted = RestrictCteBody(context, statement, name, ctes,
+                                          /*push_join_domains=*/true);
         parallel_batch.push_back(
             PreparedCte{.name = name,
                         .body = restricted ? restricted.get() : &query,
@@ -2144,79 +3234,56 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
             pending.erase(parallel_batch[i].name);
           }
           parallel_batch.clear();
+        } else {
+          std::ranges::stable_sort(
+              parallel_batch, [&](const PreparedCte& a, const PreparedCte& b) {
+                return EstimateBranchMaxScanRows(context, *a.body, ctes) <
+                       EstimateBranchMaxScanRows(context, *b.body, ctes);
+              });
         }
       }
-      if (parallel_batch.size() >= 2) {
-        std::ranges::stable_sort(
-            parallel_batch, [&](const PreparedCte& a, const PreparedCte& b) {
-              return EstimateBranchMaxScanRows(context, *a.body, ctes) <
-                     EstimateBranchMaxScanRows(context, *b.body, ctes);
-            });
-      }
+      auto commit_cte = [&](const std::string& cte_name, Relation rel) {
+        rel.FreezeSharedRows();
+        ctes[cte_name] = std::make_shared<Relation>(std::move(rel));
+        pending.erase(cte_name);
+      };
       for (size_t bi = 0; bi < parallel_batch.size(); ++bi) {
         auto& item = parallel_batch[bi];
         if (bi > 0 && outer == nullptr) {
           if (!item.restricted) {
             item.restricted =
                 PushGroupedCteJoinDomains(context, statement, item.name, ctes);
-            if (item.restricted) {
-              item.body = item.restricted.get();
-              if (context.execution_runtime() != nullptr) {
-                context.execution_runtime()->retained_statements.push_back(
-                    item.restricted);
-              }
-            }
           }
-          if (auto peer_restricted = TryRestrictGroupedCteByPeerEquijoinDomain(
-                  statement, item.name, *item.body, ctes)) {
-            item.restricted = std::move(peer_restricted);
+          if (!item.restricted) {
+            item.restricted = TryRestrictGroupedCteByPeerEquijoinDomain(
+                statement, item.name, *item.body, ctes);
+          }
+          if (item.restricted) {
             item.body = item.restricted.get();
-            if (context.execution_runtime() != nullptr) {
-              context.execution_runtime()->retained_statements.push_back(
-                  item.restricted);
+            if (auto* rt = context.execution_runtime()) {
+              rt->retained_statements.push_back(item.restricted);
             }
           }
         }
         ASSIGN_OR_RETURN(
-            Relation, cte_relation,
+            Relation, cte_rel,
             (ExecuteQuery(context, *item.body, outer, ctes, nullptr, true)));
-        cte_relation.FreezeSharedRows();
-        ctes[item.name] = std::make_shared<Relation>(std::move(cte_relation));
-        pending.erase(item.name);
+        commit_cte(item.name, std::move(cte_rel));
       }
       for (const std::string& name : serial_batch) {
         const SelectStatement& query = *statement.WithQueries().at(name);
         const bool recursive = statement.IsRecursiveWith(name);
         auto restricted =
-            outer == nullptr && !recursive
-                ? PushSingleUseCtePredicates(context, statement, name)
+            (outer == nullptr && !recursive)
+                ? RestrictCteBody(context, statement, name, ctes, true)
                 : nullptr;
-        if (!restricted && outer == nullptr && !recursive) {
-          restricted = PushSharedGroupedCtePredicates(context, statement, name);
-        }
-        if (!restricted && outer == nullptr && !recursive) {
-          restricted =
-              PushGroupedCteJoinDomains(context, statement, name, ctes);
-        }
-        if (!restricted && outer == nullptr && !recursive) {
-          restricted = GroupPresenceOnlyCte(statement, name, &context);
-        }
-        if (restricted && context.execution_runtime() != nullptr) {
-          context.execution_runtime()->retained_statements.push_back(
-              restricted);
-        }
-        StatusOr<Relation> cte_relation =
-            recursive ? ExecuteRecursiveCte(context, name, query, outer, ctes,
-                                            statement.RecursiveDepthOf(name))
-                      : ExecuteQuery(context, restricted ? *restricted : query,
-                                     outer, ctes, nullptr, true);
-        if (!cte_relation.HasValue()) {
-          return cte_relation.GetStatus();
-        }
-        Relation cte_rel = cte_relation.MoveValue();
-        cte_rel.FreezeSharedRows();
-        ctes[name] = std::make_shared<Relation>(std::move(cte_rel));
-        pending.erase(name);
+        ASSIGN_OR_RETURN(
+            Relation, cte_rel,
+            (recursive ? ExecuteRecursiveCte(context, name, query, outer, ctes,
+                                             statement.RecursiveDepthOf(name))
+                       : ExecuteQuery(context, restricted ? *restricted : query,
+                                      outer, ctes, nullptr, true)));
+        commit_cte(name, std::move(cte_rel));
       }
     }
   }
@@ -2239,178 +3306,42 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                            "grouped set operation tree has null branch");
       }
     }
-    auto apply_pair = [&](Relation left, Relation right,
-                          SetOperationKind operation) -> StatusOr<Relation> {
-      if (operation == SetOperationKind::kUnionAll &&
-          TryConcatenateColumnarUnionAll(left, right)) {
-        return left;
-      }
-      if (operation != SetOperationKind::kUnionAll &&
-          TryColumnarSetOperation(left, right, operation)) {
-        return left;
-      }
-      RETURN_IF_FAIL(left.EnsureRowsMaterialized());
-      RETURN_IF_FAIL(right.EnsureRowsMaterialized());
-      if ((operation == SetOperationKind::kUnionAll ||
-           operation == SetOperationKind::kUnion) &&
-          NormalizeMovableSetInputs(left, right)) {
-        auto charge = operation == SetOperationKind::kUnion
-                          ? ResidentSetCharge(left, right)
-                          : std::nullopt;
-        if (operation == SetOperationKind::kUnionAll || charge) {
-          RETURN_IF_FAIL(left.GetStatus());
-          RETURN_IF_FAIL(right.GetStatus());
-          left.MergeInMemoryShard(std::move(right));
-          right = Relation(context.execution_runtime());
-          if (operation == SetOperationKind::kUnion && !left.HasSpill()) {
-            RETURN_IF_FAIL(DistinctResidentRows(left));
-          }
-          RETURN_IF_FAIL(left.FinishSpill());
-          RETURN_IF_FAIL(left.GetStatus());
-          if (operation == SetOperationKind::kUnionAll || !left.HasSpill()) {
-            return left;
-          }
-          // A pending memory charge can trigger spilling during the merge.
-          // The general UNION below deduplicates this concatenation plus an
-          // empty right input, preserving its spill-capable implementation.
-        }
-      }
-      if (operation != SetOperationKind::kUnionAll &&
-          operation != SetOperationKind::kUnion &&
-          NormalizeMovableSetInputs(left, right)) {
-        if (auto charge = ResidentSetCharge(left, right)) {
-          RETURN_IF_FAIL(left.GetStatus());
-          RETURN_IF_FAIL(right.GetStatus());
-          RETURN_IF_FAIL(ReduceResidentRows(left, right, operation));
-          return left;
-        }
-      }
-      Relation folded(context.execution_runtime());
-      RETURN_IF_FAIL(
-          SetOperationExecutor::FoldRelations(left, right, operation, folded));
-      return folded;
-    };
-
-    // When every set operator is DISTINCT, each operand contributes presence
-    // only. Group projected join keys before materializing repeated matches.
-    // Any ALL operator keeps the original multiplicities of every input.
     const bool distinct_inputs =
         !tree.kinds.empty() && tree.kinds.size() == tree.branches.size() &&
         std::ranges::all_of(tree.kinds, IsPresenceOnlySetOperation);
     std::deque<SelectStatement> grouped_owned;
-    std::vector<const SelectStatement*> term_ptrs;
-    term_ptrs.reserve(1 + tree.branches.size());
-    auto prepare_term = [&](const SelectStatement& stmt) {
-      if (distinct_inputs) {
-        if (auto grouped = GroupDistinctSetInput(stmt)) {
-          grouped_owned.push_back(std::move(*grouped));
-          term_ptrs.push_back(&grouped_owned.back());
-          return;
-        }
-      }
-      term_ptrs.push_back(&stmt);
-    };
-    prepare_term(*tree.first);
-    for (const auto& branch_ptr : tree.branches) {
-      prepare_term(*branch_ptr);
-    }
-
-    const bool branch_columnar_tree = true;
+    auto term_ptrs = PrepareSetTerms(*tree.first, tree.branches,
+                                     distinct_inputs, &grouped_owned);
     std::optional<std::vector<Relation>> parallel_terms;
     if (outer == nullptr && term_ptrs.size() >= 2) {
-      ASSIGN_OR_RETURN(std::optional<std::vector<Relation>>, executed,
-                       (TryExecuteBranchesParallel(context, term_ptrs, ctes,
-                                                   branch_columnar_tree)));
+      ASSIGN_OR_RETURN(
+          std::optional<std::vector<Relation>>, executed,
+          (TryExecuteBranchesParallel(context, term_ptrs, ctes, true)));
       parallel_terms = std::move(executed);
     }
-
-    auto take_term = [&](size_t idx) -> StatusOr<Relation> {
+    const auto take_term = [&](size_t idx) -> StatusOr<Relation> {
       if (parallel_terms.has_value()) {
         return std::move((*parallel_terms)[idx]);
       }
-      return ExecuteQuery(context, *term_ptrs[idx], outer, ctes, nullptr,
-                          branch_columnar_tree);
+      return ExecuteQuery(context, *term_ptrs[idx], outer, ctes, nullptr, true);
     };
-    ASSIGN_OR_RETURN(Relation, combined, take_term(0));
-    // PRODUCTION FIX: honor per-pair kinds with operator precedence
-    // (INTERSECT binds tighter than UNION/EXCEPT).  The previous flat left
-    // fold evaluated `1 UNION ALL 2 INTERSECT 2` as `(1 UNION ALL 2)
-    // INTERSECT 2` and dropped the INTERSECT entirely.
-    std::vector<Relation> terms;
-    terms.push_back(std::move(combined));
-    std::vector<SetOperationKind> low_ops;
-    for (size_t i = 0; i < tree.branches.size(); ++i) {
-      ASSIGN_OR_RETURN(Relation, branch, take_term(i + 1));
-      const SetOperationMatch match =
-          i < tree.matches.size() ? tree.matches[i] : statement.MatchFor(i);
-      if (match.corresponding || !match.columns.empty()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "CORRESPONDING/ON set operation match is not "
-                           "supported in relational execution");
-      }
-      const SetOperationKind operation =
-          i < tree.kinds.size() ? tree.kinds[i] : SetOperationKind::kUnionAll;
-      const bool intersects = operation == SetOperationKind::kIntersect ||
-                              operation == SetOperationKind::kIntersectAll;
-      if (match.by_name) {
-        const Schema& target_schema =
-            intersects ? terms.back().schema : terms.front().schema;
-        std::vector<std::string> target_names;
-        target_names.reserve(target_schema.ColumnCount());
-        for (size_t c = 0; c < target_schema.ColumnCount(); ++c) {
-          target_names.push_back(target_schema.GetColumn(c).Name().name);
-        }
-        ASSIGN_OR_RETURN(
-            std::vector<size_t>, alignment,
-            ResolveNameAlignment(target_names, branch.schema,
-                                 /*strict=*/true, "BY NAME set operation"));
-        RETURN_IF_FAIL(branch.FinishSpill());
-        RETURN_IF_FAIL(branch.EnsureRowsMaterialized());
-        std::vector<Column> aligned_cols;
-        aligned_cols.reserve(alignment.size());
-        for (const size_t idx : alignment) {
-          aligned_cols.push_back(
-              branch.schema.GetColumn(static_cast<slot_t>(idx)));
-        }
-        Relation aligned(context.execution_runtime());
-        aligned.schema = Schema(branch.schema.Name(), std::move(aligned_cols));
-        RETURN_IF_FAIL(branch.ForEachRow([&](const Row& r) {
-          std::vector<Value> reordered;
-          reordered.reserve(alignment.size());
-          for (const size_t idx : alignment) {
-            reordered.push_back(r[idx]);
-          }
-          aligned.AddRow(Row(std::move(reordered)));
-        }));
-        RETURN_IF_FAIL(aligned.FinishSpill());
-        RETURN_IF_FAIL(aligned.GetStatus());
-        branch = std::move(aligned);
-      }
-      if (intersects) {
-        ASSIGN_OR_RETURN(Relation, folded_pair,
-                         (apply_pair(std::move(terms.back()), std::move(branch),
-                                     operation)));
-        terms.back() = std::move(folded_pair);
-      } else {
-        low_ops.push_back(operation);
-        terms.push_back(std::move(branch));
-      }
-    }
-    ASSIGN_OR_RETURN(Relation, combined_folded,
-                     (FoldLowPrecedenceSetTerms(terms, low_ops, apply_pair)));
-    combined = std::move(combined_folded);
-    RETURN_IF_FAIL(combined.FinishSpill());
-    RETURN_IF_FAIL(combined.GetStatus());
-    if (!statement.OrderBy().empty()) {
-      RETURN_IF_FAIL(ApplyOrderBy(context, statement, &combined, outer, ctes));
-    }
-    ASSIGN_OR_RETURN(
-        Relation, limited,
-        (LimitedRows(statement, std::move(combined), &context, outer, &ctes)));
-    if (!columnar_output && limited.HasColumnarOnly()) {
-      RETURN_IF_FAIL(limited.EnsureRowsMaterialized());
-    }
-    return limited;
+    ASSIGN_OR_RETURN(Relation, first_term, take_term(0));
+    ASSIGN_OR_RETURN(Relation, combined,
+                     (FoldSetOperationBranches(
+                         context, std::move(first_term), tree.branches.size(),
+                         [&](size_t i) { return take_term(i + 1); },
+                         [&](size_t i) {
+                           return i < tree.matches.size()
+                                      ? tree.matches[i]
+                                      : statement.MatchFor(i);
+                         },
+                         [&](size_t i) {
+                           return i < tree.kinds.size()
+                                      ? tree.kinds[i]
+                                      : SetOperationKind::kUnionAll;
+                         })));
+    return FinishCombinedSetResult(context, statement, outer, ctes,
+                                   std::move(combined), columnar_output);
   }
 
   if (!statement.UnionAll().empty()) {
@@ -2507,69 +3438,36 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                                       nullptr, ctes));
         shared_where_applied = true;
       }
-      RETURN_IF_FAIL(input.FinishSpill());
-      RETURN_IF_FAIL(input.GetStatus());
-      if (input.HasColumnarOnly()) {
-        RETURN_IF_FAIL(input.EnsureRowsMaterialized());
-      }
-      shared_input.emplace(std::move(input));
+      ASSIGN_OR_RETURN(Relation, finalized,
+                       FinalizeQueryOutput(std::move(input), false));
+      shared_input.emplace(std::move(finalized));
     }
     const bool distinct_inputs =
         statement.SetOperationKinds().size() == statement.UnionAll().size() &&
         std::ranges::all_of(statement.SetOperationKinds(),
                             IsPresenceOnlySetOperation);
-    // The fast path reorders branches and may evaluate a branch more than
-    // once (once to build the semi-filter seed, once for the real INTERSECT).
-    // Sampling and volatile functions are not repeatable, so such a query
-    // must take the ordinary single-evaluation set-operation path; the
-    // helper also covers TABLESAMPLE nested in sources/subqueries.
-    const auto branches_are_repeatable = [&]() -> bool {
-      if (StatementContainsVolatileFunction(head)) {
-        return false;
-      }
-      return std::ranges::all_of(statement.UnionAll(), [](const auto& branch) {
-        return branch != nullptr && !StatementContainsVolatileFunction(*branch);
-      });
-    };
     const bool all_intersect_distinct =
-        !shared_input && outer == nullptr && !statement.UnionAll().empty() &&
-        !statement.UnionByName() &&
+        !shared_input && outer == nullptr && !statement.UnionByName() &&
         statement.SetOperationKinds().size() == statement.UnionAll().size() &&
         std::ranges::all_of(statement.SetOperationKinds(),
                             [](SetOperationKind k) {
                               return k == SetOperationKind::kIntersect;
                             }) &&
-        std::ranges::all_of(statement.Matches(),
-                            [](const SetOperationMatch& m) {
-                              return !m.by_name && !m.corresponding &&
-                                     m.columns.empty();
-                            }) &&
-        branches_are_repeatable();
+        std::ranges::none_of(statement.Matches(), NameMatchedUnion) &&
+        !StatementContainsVolatileFunction(head) &&
+        std::ranges::all_of(statement.UnionAll(), [](const auto& b) {
+          return b != nullptr && !StatementContainsVolatileFunction(*b);
+        });
     std::deque<SelectStatement> union_grouped_owned;
     std::vector<const SelectStatement*> unshared_ptrs;
     std::optional<std::vector<Relation>> union_parallel_terms;
-    const bool branch_columnar_flat = true;
-    if (!shared_input && outer == nullptr && !statement.UnionAll().empty()) {
-      unshared_ptrs.reserve(1 + statement.UnionAll().size());
-      auto prepare_union_term = [&](const SelectStatement& part) {
-        if (distinct_inputs) {
-          if (auto grouped = GroupDistinctSetInput(part)) {
-            union_grouped_owned.push_back(std::move(*grouped));
-            unshared_ptrs.push_back(&union_grouped_owned.back());
-            return;
-          }
-        }
-        unshared_ptrs.push_back(&part);
-      };
-      prepare_union_term(head);
-      for (const auto& union_stmt : statement.UnionAll()) {
-        prepare_union_term(*union_stmt);
-      }
+    if (!shared_input && outer == nullptr) {
+      unshared_ptrs = PrepareSetTerms(head, statement.UnionAll(),
+                                      distinct_inputs, &union_grouped_owned);
       if (!all_intersect_distinct) {
         ASSIGN_OR_RETURN(
             std::optional<std::vector<Relation>>, executed,
-            (TryExecuteBranchesParallel(context, unshared_ptrs, ctes,
-                                        branch_columnar_flat)));
+            (TryExecuteBranchesParallel(context, unshared_ptrs, ctes, true)));
         union_parallel_terms = std::move(executed);
       }
     }
@@ -2582,18 +3480,14 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         return std::move((*union_parallel_terms)[term_idx]);
       }
       if (!shared_input) {
-        if (!unshared_ptrs.empty() && term_idx < unshared_ptrs.size()) {
+        if (term_idx < unshared_ptrs.size()) {
           return ExecuteQuery(context, *unshared_ptrs[term_idx], outer, ctes,
-                              nullptr, branch_columnar_flat);
+                              nullptr, true);
         }
-        if (distinct_inputs) {
-          if (auto grouped = GroupDistinctSetInput(part)) {
-            return ExecuteQuery(context, *grouped, outer, ctes, nullptr,
-                                branch_columnar_flat);
-          }
-        }
-        return ExecuteQuery(context, part, outer, ctes, nullptr,
-                            branch_columnar_flat);
+        auto grouped =
+            distinct_inputs ? GroupDistinctSetInput(part) : std::nullopt;
+        return ExecuteQuery(context, grouped ? *grouped : part, outer, ctes,
+                            nullptr, true);
       }
       auto resolved = ResolveGroupingAliases(part, shared_input->schema);
       const auto& effective = resolved ? *resolved : part;
@@ -2606,627 +3500,30 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
       return FinishQuery(context, effective, std::move(input), nullptr, ctes,
                          !shared_where_applied, 0);
     };
-    // PRODUCTION FIX: apply per-pair kinds with operator precedence
-    // (INTERSECT binds tighter than UNION/EXCEPT).  The previous flat left
-    // fold computed `1 UNION ALL 2 INTERSECT 2` as `(1 UNION ALL 2)
-    // INTERSECT 2` and returned the wrong rows.
-    auto apply_pair = [&](Relation left, Relation right,
-                          SetOperationKind operation) -> StatusOr<Relation> {
-      if (operation == SetOperationKind::kUnionAll &&
-          TryConcatenateColumnarUnionAll(left, right)) {
-        return left;
-      }
-      if (operation != SetOperationKind::kUnionAll &&
-          TryColumnarSetOperation(left, right, operation)) {
-        return left;
-      }
-      RETURN_IF_FAIL(left.EnsureRowsMaterialized());
-      RETURN_IF_FAIL(right.EnsureRowsMaterialized());
-      if ((operation == SetOperationKind::kUnionAll ||
-           operation == SetOperationKind::kUnion) &&
-          NormalizeMovableSetInputs(left, right)) {
-        auto charge = operation == SetOperationKind::kUnion
-                          ? ResidentSetCharge(left, right)
-                          : std::nullopt;
-        if (operation == SetOperationKind::kUnionAll || charge) {
-          RETURN_IF_FAIL(left.GetStatus());
-          RETURN_IF_FAIL(right.GetStatus());
-          left.MergeInMemoryShard(std::move(right));
-          right = Relation(context.execution_runtime());
-          if (operation == SetOperationKind::kUnion && !left.HasSpill()) {
-            RETURN_IF_FAIL(DistinctResidentRows(left));
-          }
-          RETURN_IF_FAIL(left.FinishSpill());
-          RETURN_IF_FAIL(left.GetStatus());
-          if (operation == SetOperationKind::kUnionAll || !left.HasSpill()) {
-            return left;
-          }
-          // A pending memory charge can trigger spilling during the merge.
-          // The general UNION below deduplicates this concatenation plus an
-          // empty right input, preserving its spill-capable implementation.
-        }
-      }
-      if (operation != SetOperationKind::kUnionAll &&
-          operation != SetOperationKind::kUnion &&
-          NormalizeMovableSetInputs(left, right)) {
-        if (auto charge = ResidentSetCharge(left, right)) {
-          RETURN_IF_FAIL(left.GetStatus());
-          RETURN_IF_FAIL(right.GetStatus());
-          RETURN_IF_FAIL(ReduceResidentRows(left, right, operation));
-          return left;
-        }
-      }
-      Relation folded(context.execution_runtime());
-      RETURN_IF_FAIL(
-          SetOperationExecutor::FoldRelations(left, right, operation, folded));
-      return folded;
-    };
-    Relation combined(context.execution_runtime());
-    bool handled_intersect_fast = false;
     if (all_intersect_distinct && unshared_ptrs.size() >= 2 &&
         context.execution_runtime() != nullptr) {
-      // INTERSECT DISTINCT is commutative & associative (Lean proof:
-      // lean/TinylambOpt/VectorizedJoinAndPruning.lean
-      // intersect_dim_key_semifilter_sound). Evaluate the smallest-fact branch
-      // first, then project its surviving dimension attribute tuples back to
-      // matching dimension PKs as an exact runtime filter for each subsequent
-      // branch's fact scan.
-      std::function<size_t(const SelectStatement&)> max_base_rows =
-          [&](const SelectStatement& s) -> size_t {
-        size_t best = 0;
-        for (const auto& src : s.Sources()) {
-          if (src.query) {
-            best = std::max(best, max_base_rows(*src.query));
-          } else if (!src.unnest && !src.sample && !ctes.contains(src.table)) {
-            if (auto st = context.GetStats(src.table); st.HasValue()) {
-              best = std::max(best, st.Value()->Rows());
-            }
-          }
-        }
-        return best;
-      };
-      std::vector<size_t> order(unshared_ptrs.size());
-      for (size_t idx = 0; idx < order.size(); ++idx) {
-        order[idx] = idx;
-      }
-      std::vector<size_t> branch_sizes(unshared_ptrs.size(), 0);
-      for (size_t idx = 0; idx < unshared_ptrs.size(); ++idx) {
-        branch_sizes[idx] = max_base_rows(*unshared_ptrs[idx]);
-      }
-      std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        return branch_sizes[a] < branch_sizes[b];
-      });
-      auto try_build_semi_rf = [&](const Relation& seed,
-                                   const SelectStatement& next_stmt)
-          -> std::optional<ExecutionRuntime::ScopedExtraTableRf> {
-        if (!seed.HasColumnarOnly() || seed.columnar == nullptr ||
-            seed.TotalRows() == 0 || seed.TotalRows() > 250000 ||
-            next_stmt.Sources().size() < 2 || !next_stmt.WhereClause()) {
-          return std::nullopt;
-        }
-        // A star can contribute several output slots. In that case the
-        // select-list index cannot be used to address the seed columns.
-        if (std::ranges::any_of(next_stmt.SelectList(), [](const auto& item) {
-              return item.expression &&
-                     item.expression->Type() == TypeTag::kColumnValue &&
-                     item.expression->AsColumnValue().GetColumnName().name ==
-                         "*";
-            })) {
-          return std::nullopt;
-        }
-        // An outer join can emit preserved-side rows whose NULL-extended
-        // attributes still satisfy the INTERSECT seed (NULLs hash to a
-        // distinct tag), so filtering the fact scan could drop rows that
-        // must survive. Only inner/cross joins keep every emitted row
-        // determined by the fact key.
-        for (const auto& s : next_stmt.Sources()) {
-          if (s.join_type != JoinType::kInner &&
-              s.join_type != JoinType::kCross) {
-            return std::nullopt;
-          }
-        }
-        // Locate a dimension base source D whose attributes appear in
-        // next_stmt.SelectList(), and a large fact table F joined to D.pk
-        // either directly or through a 1-level derived table (e.g.
-        // __tpcds_sk_pre).
-        const auto& sources = next_stmt.Sources();
-        for (size_t di = 0; di < sources.size(); ++di) {
-          const auto& dsrc = sources[di];
-          if (dsrc.query || dsrc.unnest || dsrc.sample ||
-              ctes.contains(dsrc.table)) {
-            continue;
-          }
-          auto dstats = context.GetStats(dsrc.table);
-          auto dtbl = context.GetTable(dsrc.table);
-          if (!dstats.HasValue() || !dtbl.HasValue() ||
-              dstats.Value()->Rows() == 0 || dstats.Value()->Rows() > 2000000) {
-            continue;
-          }
-          const Schema& dschema = dtbl.Value()->GetSchema();
-          const std::string dqual =
-              dsrc.alias.empty() ? dsrc.table : dsrc.alias;
-          const Schema qdschema = QualifySchema(dschema, dqual);
-
-          // Collect (out_idx, dim_col_slot) pairs projected from D.
-          std::vector<std::pair<size_t, slot_t>> dim_out_pairs;
-          for (size_t oi = 0; oi < next_stmt.SelectList().size(); ++oi) {
-            const Expression& ex = next_stmt.SelectList()[oi].expression;
-            if (!ex || ex->Type() != TypeTag::kColumnValue) {
-              continue;
-            }
-            const auto off = LocalColumnOffset(
-                qdschema, ex->AsColumnValue().GetColumnName());
-            if (!off.has_value()) {
-              continue;
-            }
-            const ValueType vt =
-                dschema.GetColumn(static_cast<size_t>(*off)).Type();
-            // The semi-filter hashes raw columnar cells with std::hash.
-            // A VARCHAR cell does not carry its Value collation tag, so a
-            // case-insensitive 'ABC' and 'abc' would hash differently and
-            // the filter would reject a row that INTERSECT considers equal.
-            // Keep the fast path to collation-free scalar keys only.
-            if (vt != ValueType::kInt64 && vt != ValueType::kDate) {
-              dim_out_pairs.clear();
-              break;
-            }
-            if (oi >= seed.schema.ColumnCount() ||
-                seed.schema.GetColumn(oi).Type() != vt) {
-              dim_out_pairs.clear();
-              break;
-            }
-            dim_out_pairs.emplace_back(oi, *off);
-          }
-          if (dim_out_pairs.empty()) {
-            continue;
-          }
-          // Find equality predicate D.pk = other.fk.
-          std::string fact_table;
-          std::string fact_alias;
-          std::string fact_fk_col;
-          slot_t dim_pk_slot = 0;
-          bool found_join = false;
-          for (const Expression& conj :
-               SplitConjuncts(next_stmt.WhereClause())) {
-            if (!conj || conj->Type() != TypeTag::kBinaryExp) {
-              continue;
-            }
-            const auto& bin = conj->AsBinaryExpression();
-            if (bin.Op() != BinaryOperation::kEquals || !bin.Left() ||
-                !bin.Right() || bin.Left()->Type() != TypeTag::kColumnValue ||
-                bin.Right()->Type() != TypeTag::kColumnValue) {
-              continue;
-            }
-            const ColumnName& ln = bin.Left()->AsColumnValue().GetColumnName();
-            const ColumnName& rn = bin.Right()->AsColumnValue().GetColumnName();
-            const auto loff = LocalColumnOffset(qdschema, ln);
-            const auto roff = LocalColumnOffset(qdschema, rn);
-            if (loff.has_value() == roff.has_value()) {
-              continue;
-            }
-            const slot_t dslot = loff.has_value() ? *loff : *roff;
-            const ColumnName& other_cn = loff.has_value() ? rn : ln;
-            const Column& pk_col =
-                dschema.GetColumn(static_cast<size_t>(dslot));
-            if (pk_col.IsUnsigned() || (pk_col.Type() != ValueType::kInt64 &&
-                                        pk_col.Type() != ValueType::kDate)) {
-              continue;
-            }
-            // Resolve other_cn against another source in next_stmt.
-            for (size_t fi = 0; fi < sources.size(); ++fi) {
-              if (fi == di) {
-                continue;
-              }
-              const auto& fsrc = sources[fi];
-              const std::string fqual =
-                  fsrc.alias.empty() ? fsrc.table : fsrc.alias;
-              if (!other_cn.schema.empty() && other_cn.schema != fqual) {
-                continue;
-              }
-              if (!fsrc.query && !fsrc.unnest && !fsrc.sample &&
-                  !ctes.contains(fsrc.table)) {
-                auto fstats = context.GetStats(fsrc.table);
-                auto ftbl = context.GetTable(fsrc.table);
-                if (fstats.HasValue() && ftbl.HasValue() &&
-                    fstats.Value()->Rows() >= 1000000) {
-                  if (LocalColumnOffset(ftbl.Value()->GetSchema(),
-                                        ColumnName("", other_cn.name))
-                          .has_value()) {
-                    fact_table = fsrc.table;
-                    fact_alias = fqual;
-                    fact_fk_col = other_cn.name;
-                    dim_pk_slot = dslot;
-                    found_join = true;
-                    break;
-                  }
-                }
-              } else if (fsrc.query) {
-                const SelectStatement& sub = *fsrc.query;
-                // Same outer-join hazard one level down: the runtime
-                // filter lands on isrc's base-table scan inside sub.
-                bool sub_outer = false;
-                for (const auto& ss : sub.Sources()) {
-                  if (ss.join_type != JoinType::kInner &&
-                      ss.join_type != JoinType::kCross) {
-                    sub_outer = true;
-                    break;
-                  }
-                }
-                if (sub_outer) {
-                  continue;
-                }
-                for (const auto& sitem : sub.SelectList()) {
-                  if (sitem.name == other_cn.name && sitem.expression &&
-                      sitem.expression->Type() == TypeTag::kColumnValue) {
-                    const ColumnName& inner_cn =
-                        sitem.expression->AsColumnValue().GetColumnName();
-                    for (const auto& isrc : sub.Sources()) {
-                      if (isrc.query || isrc.unnest || isrc.sample ||
-                          ctes.contains(isrc.table)) {
-                        continue;
-                      }
-                      const std::string iqual =
-                          isrc.alias.empty() ? isrc.table : isrc.alias;
-                      if (!inner_cn.schema.empty() &&
-                          inner_cn.schema != iqual) {
-                        continue;
-                      }
-                      auto istats = context.GetStats(isrc.table);
-                      auto itbl = context.GetTable(isrc.table);
-                      if (istats.HasValue() && itbl.HasValue() &&
-                          istats.Value()->Rows() >= 1000000 &&
-                          LocalColumnOffset(itbl.Value()->GetSchema(),
-                                            ColumnName("", inner_cn.name))
-                              .has_value()) {
-                        fact_table = isrc.table;
-                        fact_alias = iqual;
-                        fact_fk_col = inner_cn.name;
-                        dim_pk_slot = dslot;
-                        found_join = true;
-                        break;
-                      }
-                    }
-                    if (found_join) {
-                      break;
-                    }
-                  }
-                }
-                if (found_join) {
-                  break;
-                }
-              }
-            }
-            if (found_join) {
-              break;
-            }
-          }
-          if (!found_join) {
-            continue;
-          }
-          // Build 64-bit hash set of seed's dim_out_pairs (IS NOT DISTINCT
-          // FROM: NULLs hash to a distinct tag). A 64-bit hash match is a sound
-          // superset for a runtime filter (false positives are harmlessly
-          // filtered by the exact INTERSECT; false negatives are impossible).
-          // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
-          //   (intersect_dim_key_semifilter_sound)
-          auto hash_mix = [](uint64_t h, uint64_t v) noexcept -> uint64_t {
-            return (h * 0x100000001b3ULL) ^ SplitMix64(v);
-          };
-          auto hash_col_cell = [&](uint64_t h, const ColumnarColumn& col,
-                                   size_t r, bool* ok) noexcept -> uint64_t {
-            if (!col.is_uniform) {
-              *ok = false;
-              return h;
-            }
-            if (col.has_null && col.IsNull(r)) {
-              return hash_mix(h, 0x5555aaaa5555aaaaULL);
-            }
-            if (col.type == ValueType::kVarChar) {
-              const std::string_view sv = col.StringAt(r);
-              const uint64_t sh = std::hash<std::string_view>{}(sv);
-              return hash_mix(hash_mix(h, static_cast<uint64_t>(sv.size())),
-                              sh);
-            }
-            if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
-              return hash_mix(h, static_cast<uint64_t>(col.IntAt(r)));
-            }
-            *ok = false;
-            return h;
-          };
-          FlatIntSet seed_hashes;
-          seed_hashes.Reserve(seed.TotalRows());
-          bool seed_ok = true;
-          for (const ColumnarChunk& ch : seed.columnar->chunks) {
-            for (size_t r = 0; r < ch.rows; ++r) {
-              uint64_t h = 0xcbf29ce484222325ULL;
-              for (const auto& [oi, _] : dim_out_pairs) {
-                if (oi >= ch.columns.size()) {
-                  seed_ok = false;
-                  break;
-                }
-                h = hash_col_cell(h, ch.columns[oi], r, &seed_ok);
-                if (!seed_ok) {
-                  break;
-                }
-              }
-              if (!seed_ok) {
-                break;
-              }
-              seed_hashes.Insert(std::bit_cast<int64_t>(h));
-            }
-            if (!seed_ok) {
-              break;
-            }
-          }
-          if (!seed_ok || seed_hashes.Empty()) {
-            continue;
-          }
-          // Scan D (projected to pk + dim_out_pairs) in parallel and collect
-          // all D.pk whose hashed attribute tuple belongs to seed_hashes.
-          std::vector<slot_t> dproj;
-          dproj.push_back(dim_pk_slot);
-          for (const auto& [_, dcol] : dim_out_pairs) {
-            dproj.push_back(dcol);
-          }
-          std::ranges::sort(dproj);
-          dproj.erase(std::ranges::unique(dproj).begin(), dproj.end());
-          const auto pk_pos = static_cast<size_t>(std::distance(
-              dproj.begin(), std::ranges::lower_bound(dproj, dim_pk_slot)));
-          std::vector<size_t> attr_pos;
-          attr_pos.reserve(dim_out_pairs.size());
-          for (const auto& [_, dcol] : dim_out_pairs) {
-            attr_pos.push_back(static_cast<size_t>(std::distance(
-                dproj.begin(), std::ranges::lower_bound(dproj, dcol))));
-          }
-          StatusOr<Relation> drel_or = LoadSource(
-              context, dsrc, nullptr, ctes, &dproj, nullptr, nullptr, nullptr,
-              /*columnar_output=*/true);
-          if (!drel_or.HasValue() || !drel_or.Value().GetStatus().ok() ||
-              !drel_or.Value().HasColumnarOnly() ||
-              drel_or.Value().columnar == nullptr) {
-            continue;
-          }
-          const Relation& drel = drel_or.Value();
-          const size_t d_nchunks = drel.columnar->chunks.size();
-          const size_t d_workers =
-              drel.TotalRows() >= 32768
-                  ? ParallelWorkerCount(std::max<size_t>(1, d_nchunks))
-                  : 1;
-          std::vector<std::vector<int64_t>> worker_pks(d_workers);
-          std::atomic<bool> scan_failed{false};
-          auto scan_worker = [&](size_t w) {
-            const size_t cbegin = (d_nchunks * w) / d_workers;
-            const size_t cend = (d_nchunks * (w + 1)) / d_workers;
-            auto& out_pks = worker_pks[w];
-            for (size_t ci = cbegin; ci < cend; ++ci) {
-              if (scan_failed.load(std::memory_order_relaxed)) {
-                return;
-              }
-              const ColumnarChunk& ch = drel.columnar->chunks[ci];
-              if (pk_pos >= ch.columns.size() ||
-                  !ch.columns[pk_pos].is_uniform) {
-                scan_failed.store(true, std::memory_order_relaxed);
-                return;
-              }
-              const ColumnarColumn& pkc = ch.columns[pk_pos];
-              for (size_t r = 0; r < ch.rows; ++r) {
-                if (pkc.has_null && pkc.IsNull(r)) {
-                  continue;
-                }
-                uint64_t h = 0xcbf29ce484222325ULL;
-                bool ok = true;
-                for (size_t ap : attr_pos) {
-                  if (ap >= ch.columns.size()) {
-                    ok = false;
-                    break;
-                  }
-                  h = hash_col_cell(h, ch.columns[ap], r, &ok);
-                  if (!ok) {
-                    break;
-                  }
-                }
-                if (!ok) {
-                  scan_failed.store(true, std::memory_order_relaxed);
-                  return;
-                }
-                if (seed_hashes.Contains(std::bit_cast<int64_t>(h))) {
-                  out_pks.push_back(pkc.IntAt(r));
-                }
-              }
-            }
-          };
-          if (d_workers > 1) {
-            // A failed task can leave its key list incomplete. Discard
-            // the candidate filter so it cannot reject a matching row.
-            if (!RunParallelTasks(d_workers, scan_worker).ok()) {
-              continue;
-            }
-          } else {
-            scan_worker(0);
-          }
-          if (scan_failed.load(std::memory_order_relaxed)) {
-            continue;
-          }
-          size_t matched_pks = 0;
-          for (const auto& vp : worker_pks) {
-            matched_pks += vp.size();
-          }
-          if (matched_pks == 0 || matched_pks * 10 > drel.TotalRows() * 7) {
-            continue;
-          }
-          RuntimeFilterBuilder rfb;
-          for (const auto& vp : worker_pks) {
-            for (int64_t pk : vp) {
-              rfb.Observe(pk);
-            }
-          }
-          auto grp = rfb.Build(false);
-          if (grp == nullptr) {
-            continue;
-          }
-          return ExecutionRuntime::ScopedExtraTableRf{
-              .table_name = std::move(fact_table),
-              .source_alias = std::move(fact_alias),
-              .column_name = std::move(fact_fk_col),
-              .group = std::move(grp),
-          };
-        }
-        return std::nullopt;
-      };
-
-      ASSIGN_OR_RETURN(Relation, first_rel,
-                       (ExecuteQuery(context, *unshared_ptrs[order[0]], outer,
-                                     ctes, nullptr, branch_columnar_flat)));
-      combined = std::move(first_rel);
-      // The head branch's executed schema carries the authoritative output
-      // names (star items never appear in SelectList() 1:1). Capture them
-      // when the fold reaches the head so the post-loop rename below does
-      // not depend on SelectList().size() matching the schema width.
-      std::vector<ColumnName> head_column_names;
-      for (size_t oi = 1; oi < order.size(); ++oi) {
-        const SelectStatement& next_stmt = *unshared_ptrs[order[oi]];
-        auto semi_rf = try_build_semi_rf(combined, next_stmt);
-        auto* rt = context.execution_runtime();
-        struct
-            ScopedRfPop {  // NOLINT(cppcoreguidelines-special-member-functions):
-                           // scope-owned cleanup.
-          ExecutionRuntime* r{nullptr};
-          ~ScopedRfPop() {
-            if (r != nullptr) {
-              r->scoped_extra_table_rfs.pop_back();
-            }
-          }
-        } pop_guard;
-        if (semi_rf.has_value() && rt != nullptr) {
-          rt->scoped_extra_table_rfs.push_back(std::move(*semi_rf));
-          pop_guard.r = rt;
-        }
-        ASSIGN_OR_RETURN(Relation, branch,
-                         (ExecuteQuery(context, next_stmt, outer, ctes, nullptr,
-                                       branch_columnar_flat)));
-        RETURN_IF_FAIL(combined.GetStatus());
-        RETURN_IF_FAIL(branch.GetStatus());
-        if (branch.schema.ColumnCount() != combined.schema.ColumnCount()) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "INTERSECT input column counts differ");
-        }
-        if (order[oi] == 0) {
-          head_column_names.reserve(branch.schema.ColumnCount());
-          for (size_t hc = 0; hc < branch.schema.ColumnCount(); ++hc) {
-            head_column_names.push_back(branch.schema.GetColumn(hc).Name());
-          }
-        }
-        ASSIGN_OR_RETURN(Relation, folded_pair,
-                         (apply_pair(std::move(combined), std::move(branch),
-                                     SetOperationKind::kIntersect)));
-        combined = std::move(folded_pair);
-      }
-      // The branch fold checks input widths. Keep its resolved types and
-      // attributes, and restore names from the original leftmost branch.
-      if (order[0] != 0) {
-        if (head_column_names.size() != combined.schema.ColumnCount()) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "INTERSECT result column counts differ");
-        }
-        std::vector<Column> renamed;
-        renamed.reserve(combined.schema.ColumnCount());
-        for (size_t ci = 0; ci < combined.schema.ColumnCount(); ++ci) {
-          Column col = combined.schema.GetColumn(ci);
-          col.Name() = std::move(head_column_names[ci]);
-          renamed.push_back(std::move(col));
-        }
-        combined.schema = Schema("", std::move(renamed));
-      }
-      handled_intersect_fast = true;
+      ASSIGN_OR_RETURN(
+          Relation, combined,
+          ExecuteIntersectDistinctFast(context, ctes, unshared_ptrs));
+      return FinishCombinedSetResult(context, statement, outer, ctes,
+                                     std::move(combined), columnar_output);
     }
-    if (!handled_intersect_fast) {
-      ASSIGN_OR_RETURN(Relation, first_combined, run_shared_term(head));
-      combined = std::move(first_combined);
-      std::vector<Relation> terms;
-      terms.push_back(std::move(combined));
-      std::vector<SetOperationKind> low_ops;
-      for (size_t i = 0; i < statement.UnionAll().size(); ++i) {
-        const auto& union_stmt = statement.UnionAll()[i];
-        ASSIGN_OR_RETURN(Relation, branch, run_shared_term(*union_stmt));
-        const SetOperationMatch match = statement.MatchFor(i);
-        if (match.corresponding || !match.columns.empty()) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "CORRESPONDING/ON set operation match is not "
-                             "supported in relational execution");
-        }
-        const SetOperationKind operation =
-            i < statement.SetOperationKinds().size()
-                ? statement.SetOperationKinds()[i]
-                : SetOperationKind::kUnionAll;
-        const bool intersects = operation == SetOperationKind::kIntersect ||
-                                operation == SetOperationKind::kIntersectAll;
-        if (match.by_name) {
-          const Schema& target_schema =
-              intersects ? terms.back().schema : terms.front().schema;
-          std::vector<std::string> target_names;
-          target_names.reserve(target_schema.ColumnCount());
-          for (size_t c = 0; c < target_schema.ColumnCount(); ++c) {
-            target_names.push_back(target_schema.GetColumn(c).Name().name);
-          }
-          ASSIGN_OR_RETURN(
-              std::vector<size_t>, alignment,
-              ResolveNameAlignment(target_names, branch.schema,
-                                   /*strict=*/true, "BY NAME set operation"));
-          RETURN_IF_FAIL(branch.FinishSpill());
-          RETURN_IF_FAIL(branch.EnsureRowsMaterialized());
-          std::vector<Column> aligned_cols;
-          aligned_cols.reserve(alignment.size());
-          for (const size_t idx : alignment) {
-            aligned_cols.push_back(
-                branch.schema.GetColumn(static_cast<slot_t>(idx)));
-          }
-          Relation aligned(context.execution_runtime());
-          aligned.schema =
-              Schema(branch.schema.Name(), std::move(aligned_cols));
-          RETURN_IF_FAIL(branch.ForEachRow([&](const Row& r) {
-            std::vector<Value> reordered;
-            reordered.reserve(alignment.size());
-            for (const size_t idx : alignment) {
-              reordered.push_back(r[idx]);
-            }
-            aligned.AddRow(Row(std::move(reordered)));
-          }));
-          RETURN_IF_FAIL(aligned.FinishSpill());
-          RETURN_IF_FAIL(aligned.GetStatus());
-          branch = std::move(aligned);
-        }
-        if (intersects) {
-          ASSIGN_OR_RETURN(Relation, folded_pair,
-                           (apply_pair(std::move(terms.back()),
-                                       std::move(branch), operation)));
-          terms.back() = std::move(folded_pair);
-        } else {
-          low_ops.push_back(operation);
-          terms.push_back(std::move(branch));
-        }
-      }
-      ASSIGN_OR_RETURN(Relation, combined_folded,
-                       (FoldLowPrecedenceSetTerms(terms, low_ops, apply_pair)));
-      combined = std::move(combined_folded);
-    }
-    RETURN_IF_FAIL(combined.FinishSpill());
-    RETURN_IF_FAIL(combined.GetStatus());
-    if (!statement.OrderBy().empty()) {
-      RETURN_IF_FAIL(ApplyOrderBy(context, statement, &combined, outer, ctes));
-    }
+    ASSIGN_OR_RETURN(Relation, first_combined, run_shared_term(head));
     ASSIGN_OR_RETURN(
-        Relation, limited,
-        (LimitedRows(statement, std::move(combined), &context, outer, &ctes)));
-    if (!columnar_output && limited.HasColumnarOnly()) {
-      RETURN_IF_FAIL(limited.EnsureRowsMaterialized());
-    }
-    return limited;
+        Relation, combined,
+        (FoldSetOperationBranches(
+            context, std::move(first_combined), statement.UnionAll().size(),
+            [&](size_t i) { return run_shared_term(*statement.UnionAll()[i]); },
+            [&](size_t i) { return statement.MatchFor(i); },
+            [&](size_t i) {
+              return i < statement.SetOperationKinds().size()
+                         ? statement.SetOperationKinds()[i]
+                         : SetOperationKind::kUnionAll;
+            })));
+    return FinishCombinedSetResult(context, statement, outer, ctes,
+                                   std::move(combined), columnar_output);
   }
 
-  // An uncorrelated predicate subquery is an InitPlan. Fold its result once
-  // before choosing the scan/aggregate route, so the outer aggregate need not
-  // materialize a filtered copy of the whole table. Failed or correlated
-  // folds retain query nodes and keep their original evaluation route.
   if (outer == nullptr && statement.WithQueries().empty() &&
       statement.Sources().size() == 1 && !statement.Sources()[0].query &&
       !statement.Sources()[0].unnest && !statement.Sources()[0].sample &&
@@ -3315,829 +3612,13 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     }
   }
   if (::tinylamb::platform::EnvTruthy("TINYLAMB_DEBUG_GS")) {
-    (void)fprintf(stderr,
-                  "[ROUTE] stream_agg=%d sources=%zu groupby=%zu "
-                  "groupall=%d\n",
-                  (int)stream_agg, statement.Sources().size(),
-                  statement.GroupBy().size(), (int)statement.IsGroupAll());
+    (void)fprintf(
+        stderr, "[ROUTE] stream_agg=%d sources=%zu groupby=%zu groupall=%d\n",
+        static_cast<int>(stream_agg), statement.Sources().size(),
+        statement.GroupBy().size(), static_cast<int>(statement.IsGroupAll()));
   }
   if (stream_agg) {
-    const SelectSource& source = statement.Sources()[0];
-    const bool reusable =
-        context.execution_runtime() != nullptr &&
-        context.execution_runtime()->reusable_base_relations.contains(
-            source.table);
-    StatusOr<std::shared_ptr<Table>> table = context.GetTable(source.table);
-    if (!table.HasValue()) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "table " + source.table + " not found");
-    }
-    const Schema& table_schema = table.Value()->GetSchema();
-    const std::string qualifier =
-        source.alias.empty() ? source.table : source.alias;
-    // Alias/ordinal resolution needs the qualified column names the grouping
-    // expressions see; offsets are identical in the raw table schema.
-    std::shared_ptr<SelectStatement> resolved_statement =
-        ResolveGroupingAliases(statement,
-                               qualifier.empty()
-                                   ? table_schema
-                                   : QualifySchema(table_schema, qualifier));
-    const SelectStatement& stmt =
-        resolved_statement != nullptr ? *resolved_statement : statement;
-    // RequiredColumns must run against the qualified names the statement
-    // references (`t4.array_val`); QualifySchema preserves column order so
-    // the resulting offsets index the raw table scan unchanged.
-    const Schema qualified_table_schema =
-        qualifier.empty() ? table_schema
-                          : QualifySchema(table_schema, qualifier);
-    std::vector<slot_t> projection =
-        RequiredColumns(stmt, qualified_table_schema);
-    if (const std::vector<slot_t>* shared =
-            ReusableProjection(context, source.table)) {
-      // The shared layout was derived from the raw table schema; never let
-      // it drop columns this statement's own (possibly alias-qualified)
-      // references need.
-      for (const slot_t slot : *shared) {
-        if (std::find(projection.begin(), projection.end(), slot) ==
-            projection.end()) {
-          projection.push_back(slot);
-        }
-      }
-      std::sort(projection.begin(), projection.end());
-    }
-    Schema scan_schema = projection.empty()
-                             ? Schema("", std::vector<Column>{})
-                             : ProjectSchema(table_schema, projection);
-    Schema qualified_schema =
-        qualifier.empty() ? scan_schema : QualifySchema(scan_schema, qualifier);
-
-    std::vector<Expression> scan_predicates =
-        SplitConjuncts(stmt.WhereClause());
-
-    Relation input;
-    input.schema = qualified_schema;
-    // Project aggregates against the qualified schema; feed rows one at a time
-    // without retaining them in input.rows.
-    Expression having_expr = InlineHavingAliases(statement, input.schema);
-    if (having_expr && ContainsQuery(having_expr)) {
-      auto folded =
-          FoldRowIndependentSubqueries(context, {having_expr}, outer, ctes);
-      if (folded.size() == 1) {
-        having_expr = std::move(folded[0]);
-      }
-    }
-
-    // HAVING transpose (aggregate <-> filter): within a grouping every row of
-    // a group carries the same key values, so a conjunct that touches only
-    // bare grouping-key columns (and no aggregate / subquery) is a row-level
-    // fact for the whole group.  Moving it into the scan filter drops the
-    // rows of doomed groups before groups form; the aggregate-referencing
-    // remainder stays post-aggregate, where the prepared aggregate results
-    // are available.  A group-all aggregation is exempt: it yields one group
-    // even over a completely rejected input, so a branch-constant conjunct
-    // lifted pre-aggregate would wrongly resurrect that group.
-    Expression having_residual = having_expr;
-    {
-      std::vector<Expression> lifted_conjuncts;
-      std::vector<Expression> residual_conjuncts;
-      const std::vector<Expression> having_conjuncts =
-          having_expr ? SplitConjuncts(having_expr) : std::vector<Expression>{};
-      for (const Expression& conjunct : having_conjuncts) {
-        if (!stmt.IsGroupAll() && !stmt.GroupBy().empty() &&
-            IsKeyOnlyHavingConjunct(conjunct, stmt)) {
-          lifted_conjuncts.push_back(conjunct);
-        } else {
-          residual_conjuncts.push_back(conjunct);
-        }
-      }
-      if (!lifted_conjuncts.empty()) {
-        ::tinylamb::ReserveGeometric(scan_predicates, lifted_conjuncts.size());
-        scan_predicates.insert(scan_predicates.end(), lifted_conjuncts.begin(),
-                               lifted_conjuncts.end());
-        having_residual = residual_conjuncts.empty()
-                              ? Expression{}
-                              : CombineConjuncts(residual_conjuncts);
-      }
-    }
-
-    // The predicates name alias-qualified columns (`x0.b`); compile and
-    // evaluate them against the qualified view of the scan row, or a residual
-    // conjunct (function call, CASE, ...) cannot resolve its columns.
-    CompiledScanFilter scan_filter =
-        CompileScanFilter(scan_predicates, qualified_schema);
-
-    if (having_residual) {
-      having_residual = ReplaceSubExpressions(
-          having_residual,
-          [&stmt](const Expression& node) -> std::optional<Expression> {
-            if (!node || node->Type() != TypeTag::kAggregateExp) {
-              return std::nullopt;
-            }
-            for (const NamedExpression& select_item : stmt.SelectList()) {
-              if (select_item.expression &&
-                  select_item.expression->Type() == TypeTag::kAggregateExp &&
-                  select_item.expression->ToString() == node->ToString()) {
-                return select_item.expression;
-              }
-            }
-            return std::nullopt;
-          });
-    }
-    std::vector<const AggregateExpression*> aggregate_expressions;
-    std::unordered_set<const AggregateExpression*> seen_aggregates;
-    for (const NamedExpression& projection_item : stmt.SelectList()) {
-      CollectAggregates(projection_item.expression, &aggregate_expressions,
-                        &seen_aggregates);
-    }
-    CollectAggregates(having_residual, &aggregate_expressions,
-                      &seen_aggregates);
-    // ORDER BY terms may reference select aliases or spell out an aggregate
-    // ("ORDER BY SUM(v) DESC").  The AggregateResultMap is keyed by node
-    // pointer, so aggregate subtrees dedupe onto the identical select-list
-    // node (mirroring the grouped path); without this the ORDER BY instance
-    // is never prepared and the sort fails with "aggregate was not prepared".
-    std::vector<Expression> resolved_order_keys;
-    resolved_order_keys.reserve(stmt.OrderBy().size());
-    for (const auto& term : stmt.OrderBy()) {
-      Expression expression = term.expression;
-      if (expression && expression->Type() == TypeTag::kColumnValue) {
-        const ColumnName& name = expression->AsColumnValue().GetColumnName();
-        if (name.schema.empty()) {
-          for (const NamedExpression& select_item : stmt.SelectList()) {
-            if (!select_item.name.empty() &&
-                select_item.name.size() == name.name.size() &&
-                std::equal(
-                    select_item.name.begin(), select_item.name.end(),
-                    name.name.begin(), [](char left, char right) {
-                      return std::tolower(static_cast<unsigned char>(left)) ==
-                             std::tolower(static_cast<unsigned char>(right));
-                    })) {
-              expression = select_item.expression;
-              break;
-            }
-          }
-        }
-      }
-      expression = ReplaceSubExpressions(
-          expression,
-          [&stmt](const Expression& node) -> std::optional<Expression> {
-            if (!node || node->Type() != TypeTag::kAggregateExp) {
-              return std::nullopt;
-            }
-            for (const NamedExpression& select_item : stmt.SelectList()) {
-              if (select_item.expression &&
-                  select_item.expression->Type() == TypeTag::kAggregateExp &&
-                  select_item.expression->ToString() == node->ToString()) {
-                return select_item.expression;
-              }
-            }
-            return std::nullopt;
-          });
-      resolved_order_keys.push_back(std::move(expression));
-    }
-    for (const Expression& order_expression : resolved_order_keys) {
-      CollectAggregates(order_expression, &aggregate_expressions,
-                        &seen_aggregates);
-    }
-    RETURN_IF_FAIL(ValidateGroupedColumns(
-        stmt, having_expr, resolved_order_keys, qualified_table_schema, outer));
-
-    struct GroupState {
-      Row representative;
-      size_t accumulator_offset{0};
-    };
-    std::deque<AggregateAccumulator> aggregate_states;
-    std::vector<GroupState> groups;
-    GroupKeyMap offsets;
-    // Single INT64/DATE column group keys index groups by the raw value:
-    // probing an int map skips the per-row Value copies of the generic key
-    // path.  NULL keys fall through to the row-keyed index (mirroring
-    // TypedWorkerGroups), so NULL stays its own group.
-    // Flat open addressing (one cache line per probe) instead of a node-based
-    // unordered_map: the generic grouped loop's single-int-key path serves
-    // the multi-hundred-thousand-group shapes (Q3's l_orderkey), where the
-    // node chase per probe dominated the fold.
-    relational_detail::FlatIntKeyMap<size_t> int_offsets;
-    bool single_int_key = false;
-    slot_t int_key_column{0};
-    ValueType int_key_type{ValueType::kNull};
-
-    std::vector<std::optional<slot_t>> group_offsets;
-    group_offsets.reserve(stmt.GroupBy().size());
-    bool group_keys_are_columns = true;
-    for (const Expression& key : stmt.GroupBy()) {
-      if (key->Type() != TypeTag::kColumnValue) {
-        group_keys_are_columns = false;
-        group_offsets.emplace_back(std::nullopt);
-        continue;
-      }
-      group_offsets.emplace_back(LocalColumnOffset(
-          input.schema, key->AsColumnValue().GetColumnName()));
-      if (!group_offsets.back()) {
-        group_keys_are_columns = false;
-      }
-    }
-    if (group_keys_are_columns && group_offsets.size() == 1) {
-      const std::optional<slot_t>& first_key = group_offsets.front();
-      if (first_key.has_value() && *first_key < input.schema.ColumnCount()) {
-        const ValueType key_type = input.schema.GetColumn(*first_key).Type();
-        single_int_key =
-            key_type == ValueType::kInt64 || key_type == ValueType::kDate;
-        if (single_int_key) {
-          int_key_column = *first_key;
-          int_key_type = key_type;
-        }
-      }
-    }
-    std::vector<std::optional<slot_t>> aggregate_child_offsets;
-    aggregate_child_offsets.reserve(aggregate_expressions.size());
-    for (const AggregateExpression* aggregate : aggregate_expressions) {
-      if (IsCountStar(*aggregate)) {
-        aggregate_child_offsets.emplace_back(
-            std::nullopt);  // sentinel via count*
-        continue;
-      }
-      if (aggregate->Child()->Type() == TypeTag::kColumnValue) {
-        aggregate_child_offsets.emplace_back(LocalColumnOffset(
-            input.schema, aggregate->Child()->AsColumnValue().GetColumnName()));
-      } else {
-        aggregate_child_offsets.emplace_back(std::nullopt);
-      }
-    }
-    const size_t count_star_flags_size = aggregate_expressions.size();
-    std::vector<bool> is_count_star(count_star_flags_size, false);
-    for (size_t i = 0; i < aggregate_expressions.size(); ++i) {
-      is_count_star[i] = IsCountStar(*aggregate_expressions[i]);
-    }
-
-    const auto scan_begin = std::chrono::steady_clock::now();
-    // Reused key scratch: most rows land in an existing group, so probe the
-    // index heterogeneously (no per-row Row/vector allocation) and only
-    // materialize a key Row when a group is actually new.
-    std::vector<Value> key_values;
-    key_values.reserve(stmt.GroupBy().size());
-    // const-ref parameter: ForEachRow invokes with an lvalue, so a by-value
-    // Row here deep-copied every scanned row (values_ vector + all cells).
-    auto accumulate_row =
-        [&](const Row& row, int64_t repetitions = 1,
-            const Value* prepared_key = nullptr,
-            const std::vector<AggregateAccumulator>* prepared_states =
-                nullptr) -> Status {
-      if (context.execution_runtime() != nullptr) {
-        context.execution_runtime()->scan_output_rows += repetitions;
-      }
-      Scope scope{.row = &row,
-                  .schema = &input.schema,
-                  .outer = outer,
-                  .using_columns = input.using_columns.get()};
-      size_t group_index = groups.size();
-      bool inserted = false;
-      if (single_int_key) {
-        const Value& key_value = row[int_key_column];
-        if (!key_value.IsNull() && key_value.type == int_key_type &&
-            (!key_value.IsUnsigned() || key_value.value.int_value >= 0)) {
-          bool emplaced = false;
-          size_t* slot =
-              int_offsets.TryEmplace(key_value.value.int_value, &emplaced);
-          if (emplaced) {
-            // Claim the index the new group below will occupy.
-            *slot = groups.size();
-          }
-          group_index = *slot;
-          inserted = emplaced;
-        } else {
-          // NULL and unsigned values >= 2^63 (which share raw bit patterns
-          // with negative signed int64s) route through the row-keyed index.
-          key_values.clear();
-          key_values.push_back(CanonicalDistinctValue(key_value));
-          auto found = offsets.find(key_values);
-          if (found != offsets.end()) {
-            group_index = found->second;
-          } else {
-            inserted = true;
-            offsets.emplace(Row(key_values), group_index);
-          }
-        }
-      } else {
-        key_values.clear();
-        if (prepared_key != nullptr) {
-          key_values.push_back(CanonicalDistinctValue(*prepared_key));
-        } else if (group_keys_are_columns) {
-          for (const auto& offset : group_offsets) {
-            key_values.push_back(CanonicalDistinctValue(row[*offset]));
-          }
-        } else {
-          for (const Expression& key : stmt.GroupBy()) {
-            ASSIGN_OR_RETURN(Value, hv81838_0,
-                             (TryEvaluate(key, scope, nullptr, context, ctes)));
-            key_values.push_back(CanonicalDistinctValue(hv81838_0));
-          }
-        }
-        if (auto found = offsets.find(key_values); found != offsets.end()) {
-          group_index = found->second;
-        } else {
-          inserted = true;
-          offsets.emplace(Row(key_values), group_index);
-        }
-      }
-      if (inserted) {
-        GroupState group;
-        group.accumulator_offset = aggregate_states.size();
-        for (const AggregateExpression* aggregate : aggregate_expressions) {
-          aggregate_states.emplace_back(aggregate, &input.schema);
-        }
-        group.representative = row;
-        groups.push_back(std::move(group));
-      }
-      GroupState& group = groups[group_index];
-      for (size_t i = 0; i < aggregate_expressions.size(); ++i) {
-        AggregateAccumulator& accumulator =
-            aggregate_states[group.accumulator_offset + i];
-        const AggregateExpression& aggregate = *aggregate_expressions[i];
-        if (aggregate.WhereFilter()) {
-          ASSIGN_OR_RETURN(Value, passes,
-                           TryEvaluate(aggregate.WhereFilter(), scope, nullptr,
-                                       context, ctes));
-          if (!Truthy(passes)) {
-            continue;
-          }
-        }
-        if (prepared_states != nullptr) {
-          RETURN_IF_FAIL(accumulator.Merge((*prepared_states)[i]));
-        } else if (repetitions > 1) {
-          // Only TryFoldDictionaryAggregateRows supplies multiplicities. It
-          // proves the restricted aggregate shape and the exact AVG bound.
-          ASSIGN_OR_RETURN(
-              Value, value,
-              (is_count_star[i] ? StatusOr<Value>(Value(1))
-                                : TryEvaluate(aggregate.Child(), scope, nullptr,
-                                              context, ctes)));
-          if (!value.IsNull()) {
-            switch (aggregate.GetType()) {
-              case AggregationType::kCount:
-                accumulator.count += repetitions;
-                break;
-              case AggregationType::kAvg:
-                accumulator.count += repetitions;
-                accumulator.total +=
-                    (value.type == ValueType::kDouble
-                         ? value.value.double_value
-                         : static_cast<double>(value.value.int_value)) *
-                    static_cast<double>(repetitions);
-                break;
-              default:
-                RETURN_IF_FAIL(accumulator.Add(value));
-                break;
-            }
-          }
-        } else if (is_count_star[i]) {
-          RETURN_IF_FAIL(accumulator.Add(Value(1)));
-        } else if (aggregate_child_offsets[i] &&
-                   !aggregate.NeedsGroupContext() &&
-                   aggregate.Having() == AggregateHavingModifier::kNone) {
-          RETURN_IF_FAIL(accumulator.Add(row[*aggregate_child_offsets[i]]));
-        } else {
-          AggregateInput aggregate_input;
-          ASSIGN_OR_RETURN(
-              Value, argument,
-              TryEvaluate(aggregate.Child(), scope, nullptr, context, ctes));
-          aggregate_input.value = std::move(argument);
-          if (aggregate.Having() != AggregateHavingModifier::kNone &&
-              aggregate.HavingCondition()) {
-            ASSIGN_OR_RETURN(Value, hv83481_0,
-                             (TryEvaluate(aggregate.HavingCondition(), scope,
-                                          nullptr, context, ctes)));
-            aggregate_input.condition = std::move(hv83481_0);
-          }
-          for (const auto& term : aggregate.InnerOrderBy()) {
-            ASSIGN_OR_RETURN(
-                Value, hv83714_0,
-                (TryEvaluate(term.expression, scope, nullptr, context, ctes)));
-            aggregate_input.order_keys.push_back(std::move(hv83714_0));
-          }
-          if (aggregate.GetType() == AggregationType::kStringAgg &&
-              aggregate.SecondaryArg()) {
-            ASSIGN_OR_RETURN(Value, hv83961_0,
-                             (TryEvaluate(aggregate.SecondaryArg(), scope,
-                                          nullptr, context, ctes)));
-            aggregate_input.auxiliary = std::move(hv83961_0);
-          }
-          for (const Expression& extra : aggregate.TrailingArgs()) {
-            if (extra) {
-              ASSIGN_OR_RETURN(
-                  Value, hv84223_0,
-                  (TryEvaluate(extra, scope, nullptr, context, ctes)));
-              aggregate_input.trailing_values.push_back(std::move(hv84223_0));
-            }
-          }
-          RETURN_IF_FAIL(accumulator.Add(std::move(aggregate_input)));
-        }
-        if (context.execution_runtime() != nullptr) {
-          context.execution_runtime()->aggregate_updates += repetitions;
-        }
-      }
-      if (context.execution_runtime() != nullptr) {
-        context.execution_runtime()->aggregate_input_rows += repetitions;
-      }
-      return Status::kSuccess;
-    };
-
-    const std::vector<slot_t>* proj_ptr =
-        projection.empty() ? nullptr : &projection;
-    const std::vector<IntegerPeekCompare> peek_compares =
-        BuildIntegerPeeks(scan_filter, proj_ptr, table_schema);
-    const std::vector<IntegerPeekCompare>* peek_ptr =
-        peek_compares.empty() ? nullptr : &peek_compares;
-
-    if (reusable) {
-      const std::string cache_key = BaseRelationCacheKey(
-          source.table, projection.empty() ? nullptr : &projection);
-      auto cached = context.execution_runtime()->base_relations.find(cache_key);
-      if (cached == context.execution_runtime()->base_relations.end()) {
-        Relation cache_rel(context.execution_runtime());
-        cache_rel.schema = scan_schema;
-        // Fixed-width cache fill also mirrors the rows into an int64 arena
-        // (same append order) so the typed fold's cache-hit pass can stream
-        // cells; eligibility mirrors the typed route's fill-side check.
-        std::shared_ptr<BaseRelationArena> generic_arena;
-        const bool generic_arena_disabled =
-            ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_AGG_ARENA");
-        if (!generic_arena_disabled && scan_schema.ColumnCount() > 0) {
-          bool all_fixed = true;
-          for (slot_t i = 0; i < scan_schema.ColumnCount(); ++i) {
-            const ValueType type = scan_schema.GetColumn(i).Type();
-            if ((type != ValueType::kInt64 && type != ValueType::kDate) ||
-                scan_schema.GetColumn(i).IsUnsigned()) {
-              all_fixed = false;
-              break;
-            }
-          }
-          if (all_fixed) {
-            generic_arena = std::make_shared<BaseRelationArena>();
-            generic_arena->stride = scan_schema.ColumnCount();
-            generic_arena->null_bits.resize(generic_arena->stride);
-          }
-        }
-        std::array<int64_t, 16> generic_cells{};
-        std::array<uint8_t, 16> generic_nulls{};
-        std::vector<int64_t> generic_cell_buffer;
-        std::vector<uint8_t> generic_null_buffer;
-        if (generic_arena != nullptr &&
-            generic_arena->stride > static_cast<size_t>(16)) {
-          generic_cell_buffer.resize(generic_arena->stride);
-          generic_null_buffer.resize(generic_arena->stride);
-        }
-        // Fill the shared cache with UNFILTERED rows: the cache key carries no
-        // predicates (and no stashed key filters are applied here), so every
-        // consumer applies its own filters while reading below.
-        Iterator iterator =
-            projection.empty()
-                ? table.Value()->BeginFullScan(context.txn_)
-                : table.Value()->BeginFullScan(context.txn_, projection);
-        while (iterator.IsValid()) {
-          if (context.execution_runtime() != nullptr) {
-            ++context.execution_runtime()->scan_rows;
-            context.execution_runtime()->scan_values_available +=
-                table_schema.ColumnCount();
-            context.execution_runtime()->scan_values_decoded +=
-                scan_schema.ColumnCount();
-          }
-          if (generic_arena != nullptr) {
-            if ((*iterator).values_.size() != generic_arena->stride) {
-              generic_arena.reset();
-            } else {
-              const size_t width = generic_arena->stride;
-              int64_t* cells = width <= 16 ? generic_cells.data()
-                                           : generic_cell_buffer.data();
-              uint8_t* nulls = width <= 16 ? generic_nulls.data()
-                                           : generic_null_buffer.data();
-              for (size_t c = 0; c < width; ++c) {
-                const Value& value = (*iterator).values_[c];
-                cells[c] = value.value.int_value;
-                nulls[c] = value.IsNull() ? 1 : 0;
-              }
-              generic_arena->AppendRun(cells, nulls, 1);
-            }
-          }
-          cache_rel.AddRow(std::move(*iterator));
-          ++iterator;
-        }
-        // IsValid() turns false on EOF *and* on a failed page read (e.g. an
-        // evicted page whose spill read fails); never cache or aggregate a
-        // silently truncated scan.
-        RETURN_IF_FAIL(iterator.GetStatus());
-        // AddRow() is void: a spill-write failure is latched as a sticky
-        // first-error on the Relation. Never publish a truncated relation into
-        // the shared cache, or every later cache hit reports the partial rows
-        // as the complete answer.
-        RETURN_IF_FAIL(cache_rel.FinishSpill());
-        cache_rel.FreezeSharedRows();
-        cached = context.execution_runtime()
-                     ->base_relations
-                     .emplace(cache_key,
-                              std::make_shared<Relation>(std::move(cache_rel)))
-                     .first;
-        if (generic_arena != nullptr &&
-            generic_arena->rows == cached->second->InMemoryRows().size()) {
-          context.execution_runtime()->base_relation_arenas.emplace(
-              cache_key, std::move(generic_arena));
-        }
-      } else {
-        ++context.execution_runtime()->base_scan_cache_hits;
-        // A typed fill publishes the arena without Rows: box the rows back
-        // (once) before the generic consumer iterates them.
-        MaterializeCacheRowsIfNeeded(cache_key, cached->second.get(),
-                                     context.execution_runtime());
-      }
-      // Aggregation always reads through the shared cache so the first user
-      // and later users see exactly the same rows.
-      Status scan_accumulate_error{Status::kSuccess};
-      const Status cache_finish_status = cached->second->FinishSpill();
-      if (cache_finish_status != Status::kSuccess) {
-        scan_accumulate_error = cache_finish_status;
-      }
-      Status scan_iterated = cached->second->ForEachRow([&](const Row& row) {
-        if (!scan_accumulate_error.ok()) {
-          return;
-        }
-        if (!MatchScanFilter(row, qualified_schema, scan_filter, outer, context,
-                             ctes, &scan_accumulate_error)) {
-          return;
-        }
-        if (Status st_acc = accumulate_row(row);
-            st_acc != Status::kSuccess &&
-            scan_accumulate_error == Status::kSuccess) {
-          scan_accumulate_error = st_acc;
-        }
-      });
-      if (scan_iterated != Status::kSuccess &&
-          scan_accumulate_error == Status::kSuccess) {
-        scan_accumulate_error = scan_iterated;
-      }
-      RETURN_IF_FAIL(scan_accumulate_error);
-    } else {
-      bool handled_by_split_vector = false;
-      if (statement.WhereClause() != nullptr &&
-          !::tinylamb::platform::EnvTruthy(
-              "TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN")) {
-        CosineRangeFilter vrf;
-        if (TryExtractCosineRangeFilter(statement.WhereClause(), table_schema,
-                                        &vrf)) {
-          std::vector<Row> split_rows;
-          ASSIGN_OR_RETURN(bool, used_split,
-                           table.Value()->TrySplitVectorRangeScan(
-                               context.txn_, vrf.schema_col, vrf.query,
-                               vrf.threshold, vrf.strict_less, &split_rows));
-          if (used_split) {
-            handled_by_split_vector = true;
-            Status scan_filter_error{Status::kSuccess};
-            for (const Row& full_row : split_rows) {
-              Row projected_row;
-              const Row* row_ptr = &full_row;
-              if (!projection.empty()) {
-                std::vector<Value> vals;
-                vals.reserve(projection.size());
-                for (const slot_t s : projection) {
-                  vals.push_back(full_row[s]);
-                }
-                projected_row = Row(std::move(vals));
-                row_ptr = &projected_row;
-              }
-              if (!MatchScanFilter(*row_ptr, qualified_schema, scan_filter,
-                                   outer, context, ctes, &scan_filter_error)) {
-                RETURN_IF_FAIL(scan_filter_error);
-                continue;
-              }
-              if (context.execution_runtime() != nullptr) {
-                ++context.execution_runtime()->scan_rows;
-                context.execution_runtime()->scan_values_available +=
-                    table_schema.ColumnCount();
-                context.execution_runtime()->scan_values_decoded +=
-                    scan_schema.ColumnCount();
-              }
-              RETURN_IF_FAIL(accumulate_row(*row_ptr));
-            }
-            RETURN_IF_FAIL(scan_filter_error);
-          }
-        }
-      }
-      if (!handled_by_split_vector) {
-        // Stashed key filters are intentionally not applied here: they belong
-        // to the statement that derived them, not to this aggregation.
-        Iterator iterator = [&] {
-          if (peek_ptr != nullptr) {
-            if (projection.empty()) {
-              return table.Value()->BeginFullScan(context.txn_, peek_ptr);
-            }
-            return table.Value()->BeginFullScan(context.txn_, projection,
-                                                peek_ptr);
-          }
-          if (projection.empty()) {
-            return table.Value()->BeginFullScan(context.txn_);
-          }
-          return table.Value()->BeginFullScan(context.txn_, projection);
-        }();
-        Status scan_filter_error{Status::kSuccess};
-        while (iterator.IsValid()) {
-          if (!MatchScanFilter(*iterator, qualified_schema, scan_filter, outer,
-                               context, ctes, &scan_filter_error)) {
-            RETURN_IF_FAIL(scan_filter_error);
-            ++iterator;
-            continue;
-          }
-          if (context.execution_runtime() != nullptr) {
-            ++context.execution_runtime()->scan_rows;
-            context.execution_runtime()->scan_values_available +=
-                table_schema.ColumnCount();
-            context.execution_runtime()->scan_values_decoded +=
-                scan_schema.ColumnCount();
-          }
-          RETURN_IF_FAIL(accumulate_row(*iterator));
-          ++iterator;
-        }
-        RETURN_IF_FAIL(scan_filter_error);
-        RETURN_IF_FAIL(iterator.GetStatus());
-      }
-    }
-    if (context.execution_runtime() != nullptr) {
-      context.execution_runtime()->scan_ms += ElapsedMs(scan_begin);
-      // filter_ms intentionally includes the same interval: filtering happened
-      // inline with the scan, so both counters cover this phase.
-      context.execution_runtime()->filter_ms += ElapsedMs(scan_begin);
-      context.execution_runtime()->aggregate_groups += groups.size();
-    }
-    // A group-all statement (GROUP BY (), GROUPING SETS whose sets reduce
-    // to the grand total) aggregates over even an empty input into one row.
-    if (groups.empty() && (stmt.GroupBy().empty() || stmt.IsGroupAll())) {
-      GroupState group;
-      group.representative =
-          Row(std::vector<Value>(input.schema.ColumnCount(), Value()));
-      group.accumulator_offset = aggregate_states.size();
-      for (const AggregateExpression* aggregate : aggregate_expressions) {
-        aggregate_states.emplace_back(aggregate, &input.schema);
-      }
-      groups.push_back(std::move(group));
-    }
-
-    Relation output(context.execution_runtime());
-    output.schema = input.schema;
-    std::vector<Column> output_columns;
-    for (size_t i = 0; i < stmt.SelectList().size(); ++i) {
-      const NamedExpression& projection_item = stmt.SelectList()[i];
-      output_columns.emplace_back(ProjectionName(projection_item, i),
-                                  ValueType::kNull);
-    }
-    // Inline ORDER BY handling: keys may reference select aliases (output
-    // schema), grouping base columns (representative row) or outer scopes.
-    const Schema initial_output_schema("", output_columns);
-    // Same ordering contract as the non-grouped relational path above: NULL
-    // placement, direction and the key's collation all come from
-    // SortKeyOrder, so a grouped ORDER BY folds exactly like an ungrouped one.
-    std::vector<SortKeyOrder> order_specs;
-    order_specs.reserve(stmt.OrderBy().size());
-    for (const SelectStatement::OrderByTerm& term : stmt.OrderBy()) {
-      order_specs.emplace_back(term.ascending, term.nulls_first,
-                               CollationOfExpression(term.expression));
-    }
-    bool bounded = false;
-    size_t topn_capacity = 0;
-    if (!stmt.Distinct() && stmt.HasLimit() && !stmt.WithTies() &&
-        stmt.Offset() <= std::numeric_limits<size_t>::max() - stmt.Limit()) {
-      bounded = true;
-      topn_capacity = stmt.Offset() + stmt.Limit();
-    }
-    const bool top1_with_ties = !stmt.Distinct() && stmt.HasLimit() &&
-                                stmt.WithTies() && stmt.Limit() == 1 &&
-                                stmt.Offset() == 0;
-    ExternalKeyedSorter sorter(order_specs, bounded, topn_capacity,
-                               top1_with_ties);
-    // Aggregate expression identities are fixed across groups. Reuse their
-    // map nodes, while still finishing every aggregate before testing HAVING
-    // so errors in a discarded group remain observable.
-    AggregateResultMap aggregate_results;
-    aggregate_results.reserve(aggregate_expressions.size());
-    std::vector<Value*> aggregate_slots;
-    aggregate_slots.reserve(aggregate_expressions.size());
-    for (const AggregateExpression* aggregate : aggregate_expressions) {
-      auto [slot, inserted] = aggregate_results.emplace(aggregate, Value());
-      aggregate_slots.push_back(&slot->second);
-    }
-    for (const GroupState& group : groups) {
-      for (size_t i = 0; i < aggregate_expressions.size(); ++i) {
-        ASSIGN_OR_RETURN(
-            Value, finished,
-            aggregate_states[group.accumulator_offset + i].TryFinish());
-        *aggregate_slots[i] = std::move(finished);
-      }
-      Scope scope{.row = &group.representative,
-                  .schema = &input.schema,
-                  .outer = outer,
-                  .using_columns = input.using_columns.get()};
-      // Correlated subqueries in HAVING / SELECT resolve aggregate aliases
-      // against this group's values through the scope chain.
-      scope.aggregates = &aggregate_results;
-      if (having_residual) {
-        ASSIGN_OR_RETURN(Value, passes,
-                         TryEvaluate(having_residual, scope, &aggregate_results,
-                                     context, ctes));
-        if (!Truthy(passes)) {
-          continue;
-        }
-      }
-      std::vector<Value> values;
-      values.reserve(stmt.SelectList().size());
-      for (const NamedExpression& projection_item : stmt.SelectList()) {
-        ASSIGN_OR_RETURN(Value, hv90851_0,
-                         (TryEvaluate(projection_item.expression, scope,
-                                      &aggregate_results, context, ctes)));
-        values.push_back(std::move(hv90851_0));
-      }
-      Row output_row(std::move(values));
-      // Sort keys may reference base columns of the grouped relation
-      // (`ORDER BY str_val` where str_val is a grouping key); chain the
-      // projected row to the group's representative row so those resolve.
-      if (!stmt.OrderBy().empty()) {
-        // The grouped ORDER BY key may reference output columns, aliases,
-        // aggregates and group-key base columns -- never a relation alias
-        // denoting a whole row (the query is grouped by parts of that row),
-        // so the row-alias fallback is suppressed on both scopes.
-        Scope base_scope{.row = &group.representative,
-                         .schema = &input.schema,
-                         .outer = outer,
-                         .using_columns = input.using_columns.get(),
-                         .no_row_alias = true};
-        Scope proj_scope{.row = &output_row,
-                         .schema = &initial_output_schema,
-                         .outer = &base_scope,
-                         .no_row_alias = true};
-        std::vector<Value> keys;
-        keys.reserve(stmt.OrderBy().size());
-        for (const Expression& key : resolved_order_keys) {
-          ASSIGN_OR_RETURN(Value, hv91721_0,
-                           (TryEvaluate(key, proj_scope, &aggregate_results,
-                                        context, ctes)));
-          keys.push_back(std::move(hv91721_0));
-        }
-        RETURN_IF_FAIL(sorter.Add(
-            KeyedRow{.keys = std::move(keys), .row = std::move(output_row)}));
-      } else {
-        output.AddRow(std::move(output_row));
-      }
-    }
-    if (sorter.UsedBoundedHeap() && context.execution_runtime() != nullptr) {
-      ++context.execution_runtime()->topn_finish_uses;
-      context.execution_runtime()->topn_finish_capacity = topn_capacity;
-      context.execution_runtime()->topn_finish_input_rows =
-          sorter.TotalInputRows();
-    }
-    bool limit_applied = false;
-    if (!stmt.OrderBy().empty() && statement.WithTies() && !stmt.Distinct()) {
-      if (!sorter.Empty()) {
-        const auto sort_begin = std::chrono::steady_clock::now();
-        RETURN_IF_FAIL(sorter.EmitSortedWithTies(
-            statement.Offset(), statement.Limit(), statement.HasLimit(),
-            [&](Row&& sorted_row) {
-              output.AddRow(std::move(sorted_row));
-              return Status::kSuccess;
-            }));
-        if (context.execution_runtime() != nullptr) {
-          context.execution_runtime()->sort_ms += ElapsedMs(sort_begin);
-        }
-      }
-      limit_applied = true;
-    } else if (!sorter.Empty()) {
-      const auto sort_begin = std::chrono::steady_clock::now();
-      RETURN_IF_FAIL(sorter.EmitSorted([&](Row&& sorted_row) {
-        output.AddRow(std::move(sorted_row));
-        return Status::kSuccess;
-      }));
-      if (context.execution_runtime() != nullptr) {
-        context.execution_runtime()->sort_ms += ElapsedMs(sort_begin);
-      }
-    }
-    RefineProjectionTypes(output, output_columns);
-    output.schema = Schema("", std::move(output_columns));
-    RETURN_IF_FAIL(output.FinishSpill());
-    // DISTINCT / LIMIT without running Project again; ORDER BY was applied
-    // inline above (its keys may reference grouping base columns that are no
-    // longer reachable from the projected output alone), and DistinctOf
-    // preserves row order.
-    if (stmt.Distinct()) {
-      if (stmt.HasDistinctOn()) {
-        ASSIGN_OR_RETURN(Relation, distinct_of,
-                         (DistinctOf(std::move(output), stmt.DistinctOn(),
-                                     &context, outer, &ctes)));
-        output = std::move(distinct_of);
-      } else {
-        ASSIGN_OR_RETURN(Relation, distinct_of,
-                         (DistinctOf(std::move(output))));
-        output = std::move(distinct_of);
-      }
-    }
-    if (limit_applied) {
-      return output;
-    }
-    return LimitedRows(statement, std::move(output), &context, outer, &ctes);
+    return ExecuteStreamAggregate(context, statement, ctes);
   }
 
   if (HasWindowFunctions(statement) && StatementIsAggregated(statement)) {
@@ -4254,20 +3735,13 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
   }
   if (HasWindowFunctions(*effective)) {
     if (StatementIsAggregated(*effective)) {
-      // Window functions over a grouped statement evaluate in a second pass
-      // above the grouping (SQL semantics), including aggregate-of-aggregate
-      // calls like avg(sum(x)) OVER (PARTITION BY ...).
       ASSIGN_OR_RETURN(
           Relation, window_over_aggregate,
           (ExecuteWindowOverAggregate(context, *effective, std::move(input),
                                       outer, ctes, !where_fully_applied, false,
                                       columnar_output || outer == nullptr)));
-      RETURN_IF_FAIL(window_over_aggregate.FinishSpill());
-      RETURN_IF_FAIL(window_over_aggregate.GetStatus());
-      if (!columnar_output && window_over_aggregate.HasColumnarOnly()) {
-        RETURN_IF_FAIL(window_over_aggregate.EnsureRowsMaterialized());
-      }
-      return window_over_aggregate;
+      return FinalizeQueryOutput(std::move(window_over_aggregate),
+                                 columnar_output);
     }
     ASSIGN_OR_RETURN(
         WindowedInput, windowed,
@@ -4283,12 +3757,7 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
   ASSIGN_OR_RETURN(Relation, result,
                    (FinishQuery(context, *effective, std::move(input), outer,
                                 ctes, !where_fully_applied, hidden_columns)));
-  RETURN_IF_FAIL(result.FinishSpill());
-  RETURN_IF_FAIL(result.GetStatus());
-  if (!columnar_output && result.HasColumnarOnly()) {
-    RETURN_IF_FAIL(result.EnsureRowsMaterialized());
-  }
-  return result;
+  return FinalizeQueryOutput(std::move(result), columnar_output);
 }
 
 }  // namespace tinylamb::relational_detail
@@ -4419,10 +3888,6 @@ Status StreamRelationNextBatch(
         destination->CommitBatchAppend(take);
       }
       *columnar_row_in_chunk += take;
-      if (*columnar_row_in_chunk >= chunk.rows) {
-        ++(*columnar_chunk_idx);
-        *columnar_row_in_chunk = 0;
-      }
     }
     return Status::kSuccess;
   }
@@ -4455,9 +3920,32 @@ Status StreamRelationNextBatch(
   return Status::kSuccess;
 }
 
-// Lazily materializes the Cascades-optimized core plan and runs the grouped
-// finish pipeline (see EmitGroupedFinishExecutor).  Same lifetime contract as
-// RelationalExecutor: the executor must not outlive its TransactionContext.
+Status AttachRelationResult(
+    Relation& result, Schema* output_schema, size_t* total_rows,
+    std::shared_ptr<const relational_detail::ColumnarTable>* columnar,
+    std::vector<Row>* rows,
+    std::vector<std::shared_ptr<SpillFile>>* spill_files) {
+  RETURN_IF_FAIL(result.FinishSpill());
+  *output_schema = result.schema;
+  *total_rows = result.TotalRows();
+  if (result.HasColumnarOnly()) {
+    *columnar = std::move(result.columnar);
+    return Status::kSuccess;
+  }
+  return result.TakeRowAndSpillBacking(rows, spill_files);
+}
+
+void PrintTopNFinish(std::ostream& output, const SelectStatement* stmt,
+                     int indent) {
+  if (stmt != nullptr && !stmt->OrderBy().empty() && stmt->HasLimit() &&
+      !stmt->WithTies() && !stmt->Distinct() &&
+      stmt->Offset() <= std::numeric_limits<size_t>::max() - stmt->Limit()) {
+    output << std::string(static_cast<size_t>(indent), ' ')
+           << "TopNFinish limit=" << stmt->Limit()
+           << " capacity=" << (stmt->Offset() + stmt->Limit()) << "\n";
+  }
+}
+
 class GroupedFinishExecutor final : public ExecutorBase {
  public:
   GroupedFinishExecutor(TransactionContext* context,
@@ -4496,16 +3984,7 @@ class GroupedFinishExecutor final : public ExecutorBase {
            << "GroupByFinish (rows=" << total_rows_
            << ", group_keys=" << (statement_ ? statement_->GroupBy().size() : 0)
            << ")\n";
-    if (statement_ && !statement_->OrderBy().empty() &&
-        statement_->HasLimit() && !statement_->WithTies() &&
-        !statement_->Distinct() &&
-        statement_->Offset() <=
-            std::numeric_limits<size_t>::max() - statement_->Limit()) {
-      output << std::string(static_cast<size_t>(indent), ' ')
-             << "TopNFinish limit=" << statement_->Limit()
-             << " capacity=" << (statement_->Offset() + statement_->Limit())
-             << "\n";
-    }
+    PrintTopNFinish(output, statement_.get(), indent);
     if (initialized_ && core_executor_) {
       core_executor_->Dump(output, indent + 2);
       // Compatibility: the relational path reports `hash_joins`,
@@ -4545,16 +4024,7 @@ class GroupedFinishExecutor final : public ExecutorBase {
     output << std::string(static_cast<size_t>(indent), ' ')
            << "GroupByFinish (group_keys="
            << (statement_ ? statement_->GroupBy().size() : 0) << ")\n";
-    if (statement_ && !statement_->OrderBy().empty() &&
-        statement_->HasLimit() && !statement_->WithTies() &&
-        !statement_->Distinct() &&
-        statement_->Offset() <=
-            std::numeric_limits<size_t>::max() - statement_->Limit()) {
-      output << std::string(static_cast<size_t>(indent + 2), ' ')
-             << "TopNFinish limit=" << statement_->Limit()
-             << " capacity=" << (statement_->Offset() + statement_->Limit())
-             << "\n";
-    }
+    PrintTopNFinish(output, statement_.get(), indent + 2);
     output << std::string(static_cast<size_t>(indent + 2), ' ')
            << "Relational Physical Plan (heuristic estimate; not selected)\n";
     WriteEstimatedPhysicalPlan(*context_, *statement_, output, indent + 2);
@@ -4580,24 +4050,11 @@ class GroupedFinishExecutor final : public ExecutorBase {
       return core_executor_->GetStatus();
     }
     RETURN_IF_FAIL(input.FinishSpill());
-    // apply_where=false: the WHERE clause is already applied inside the
-    // optimized core plan (scan filters, join conditions, residual
-    // selection), so re-evaluating it here would only re-run work.
-    StatusOr<Relation> finished = FinishQuery(
-        *context_, *statement_, std::move(input), nullptr, {}, false);
-    if (!finished.HasValue()) {
-      return finished.GetStatus();
-    }
-    Relation result = finished.MoveValue();
-    RETURN_IF_FAIL(result.FinishSpill());
-    output_schema_ = result.schema;
-    total_rows_ = result.TotalRows();
-    if (result.HasColumnarOnly()) {
-      columnar_ = std::move(result.columnar);
-    } else {
-      RETURN_IF_FAIL(result.TakeRowAndSpillBacking(&rows_, &spill_files_));
-    }
-    return Status::kSuccess;
+    ASSIGN_OR_RETURN(Relation, result,
+                     (FinishQuery(*context_, *statement_, std::move(input),
+                                  nullptr, {}, false)));
+    return AttachRelationResult(result, &output_schema_, &total_rows_,
+                                &columnar_, &rows_, &spill_files_);
   }
 
   TransactionContext* context_;
@@ -4675,10 +4132,10 @@ Status RelationalExecutor::Initialize() {
       runtime.reusable_base_relations.insert(table);
     }
   }
-  if (!runtime.shared_base_cache &&
-      (!runtime.reusable_base_relations.empty() ||
-       !statement_->WithQueries().empty() || !statement_->UnionAll().empty() ||
-       statement_->GetSetOperationTree() != nullptr)) {
+  if (const auto& st = *statement_;
+      !runtime.shared_base_cache &&
+      (!runtime.reusable_base_relations.empty() || !st.WithQueries().empty() ||
+       !st.UnionAll().empty() || st.GetSetOperationTree() != nullptr)) {
     runtime.shared_base_cache =
         std::make_shared<relational_detail::SharedBaseRelationCache>();
   }
@@ -4693,7 +4150,6 @@ Status RelationalExecutor::Initialize() {
   runtime.execute_ms += relational_detail::ElapsedMs(execute_begin);
   RETURN_IF_FAIL(executed.GetStatus());
   Relation result = executed.MoveValue();
-  RETURN_IF_FAIL(result.FinishSpill());
   rows_.clear();
   columnar_.reset();
   spill_files_.clear();
@@ -4702,26 +4158,15 @@ Status RelationalExecutor::Initialize() {
   columnar_chunk_idx_ = 0;
   columnar_row_in_chunk_ = 0;
   offset_ = 0;
-  output_schema_ = result.schema;
-  total_row_count_ = result.TotalRows();
-  if (result.HasColumnarOnly()) {
-    columnar_ = std::move(result.columnar);
-  } else {
-    RETURN_IF_FAIL(result.TakeRowAndSpillBacking(&rows_, &spill_files_));
-  }
+  RETURN_IF_FAIL(AttachRelationResult(result, &output_schema_,
+                                      &total_row_count_, &columnar_, &rows_,
+                                      &spill_files_));
   hash_joins_ = result.hash_joins;
   hybrid_hash_joins_ = result.hybrid_hash_joins;
   in_memory_hash_joins_ = result.in_memory_hash_joins;
   nested_loop_joins_ = result.nested_loop_joins;
   join_comparisons_ = result.join_comparisons;
   peak_intermediate_rows_ = result.peak_intermediate_rows;
-  correlated_index_builds_ = runtime.correlated_index_builds;
-  prebuilt_exists_index_builds_ = runtime.prebuilt_exists_index_builds;
-  prebuilt_exists_index_rows_ = runtime.prebuilt_exists_index_rows;
-  prebuilt_exists_keys_ = runtime.prebuilt_exists_keys;
-  correlated_index_probes_ = runtime.correlated_index_probes;
-  correlated_result_cache_hits_ = runtime.correlated_result_cache_hits;
-  shared_exists_build_reuses_ = runtime.shared_exists_build_reuses;
   correlated_distinct_keys_ = 0;
   for (const auto& [query, index] : runtime.correlated_indexes) {
     (void)query;
@@ -4732,65 +4177,11 @@ Status RelationalExecutor::Initialize() {
                                    (index->null_parameter_seen ? 1 : 0);
     }
   }
-  uncorrelated_cache_hits_ = runtime.uncorrelated_cache_hits;
-  grouped_join_fusions_ = runtime.grouped_join_fusions;
-  pushed_group_rows_ = runtime.pushed_group_rows;
-  pushed_group_joins_ = runtime.pushed_group_joins;
-  transfer_seed_rows_ = runtime.transfer_seed_rows;
-  transfer_scan_tested_ = runtime.transfer_scan_tested;
-  transfer_scan_rejected_ = runtime.transfer_scan_rejected;
-  streamed_grouped_joins_ = runtime.streamed_grouped_joins;
-  selective_index_scans_ = runtime.selective_index_scans;
-  selective_index_rows_ = runtime.selective_index_rows;
-  search_index_scans_ = runtime.search_index_scans;
-  search_index_candidates_ = runtime.search_index_candidates;
-  search_index_fallbacks_ = runtime.search_index_fallbacks;
-  search_index_postings_ = runtime.search_index_postings;
-  search_index_posting_ms_ = runtime.search_index_posting_ms;
-  search_index_fetch_ms_ = runtime.search_index_fetch_ms;
-  uncorrelated_hash_builds_ = runtime.uncorrelated_hash_builds;
-  uncorrelated_hash_probes_ = runtime.uncorrelated_hash_probes;
-  exists_short_circuit_queries_ = runtime.exists_short_circuit_queries;
-  correlated_domain_filter_builds_ = runtime.correlated_domain_filter_builds;
-  scan_ms_ = runtime.scan_ms;
-  filter_ms_ = runtime.filter_ms;
-  join_ms_ = runtime.join_ms;
-  project_ms_ = runtime.project_ms;
-  sort_ms_ = runtime.sort_ms;
-  topn_finish_uses_ = runtime.topn_finish_uses;
-  topn_finish_capacity_ = runtime.topn_finish_capacity;
-  topn_finish_input_rows_ = runtime.topn_finish_input_rows;
-  planning_ms_ = runtime.planning_ms;
-  join_estimate_ms_ = runtime.join_estimate_ms;
-  aggregate_ms_ = runtime.aggregate_ms;
-  base_scan_cache_hits_ = runtime.base_scan_cache_hits;
-  aggregate_input_rows_ = runtime.aggregate_input_rows;
-  aggregate_groups_ = runtime.aggregate_groups;
-  aggregate_updates_ = runtime.aggregate_updates;
-  scan_rows_ = runtime.scan_rows;
-  scan_output_rows_ = runtime.scan_output_rows;
-  scan_values_decoded_ = runtime.scan_values_decoded;
-  scan_values_available_ = runtime.scan_values_available;
-  key_filter_scans_ = runtime.key_filter_scans;
-  key_filter_keys_ = runtime.key_filter_keys;
-  key_filter_rejected_ = runtime.key_filter_rejected;
-  key_filter_null_rejected_ = runtime.key_filter_null_rejected;
-  key_filter_minmax_ = runtime.key_filter_minmax;
-  key_filter_bloom_ = runtime.key_filter_bloom;
-  key_filter_bytes_ = runtime.key_filter_bytes;
-  empty_build_short_circuit_ = runtime.empty_build_short_circuit;
-  null_aware_anti_build_contains_null_ =
-      runtime.null_aware_anti_build_contains_null;
-  relation_spills_ = runtime.relation_spills;
   initialized_ = true;
   return Status::kSuccess;
 }
 
 RelationalExecutor::~RelationalExecutor() {
-  // A statement path that threw through Initialize() can leave the context
-  // pointing at this executor's runtime; drop that stale pointer before the
-  // unique_ptr frees the object, so the next query on the same context reads
-  // nullptr instead of freed memory.
   if (context_->execution_runtime() == runtime_keep_.get()) {
     context_->set_execution_runtime(nullptr);
   }
@@ -4821,12 +4212,12 @@ size_t RelationalExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
 }
 
 void RelationalExecutor::Dump(std::ostream& output, int /*indent*/) const {
-  // Dump never triggers execution: running a whole query from a debug print
-  // would be surprising and breaks const expectations.
   if (!initialized_) {
     output << "RelationalExecutor(not executed)";
     return;
   }
+  const ExecutionRuntime empty_rt;
+  const ExecutionRuntime& rt = runtime_keep_ ? *runtime_keep_ : empty_rt;
   output << "RelationalExecutor(materialized=" << total_row_count_
          << ", hash_joins=" << hash_joins_
          << ", hybrid_hash_joins=" << hybrid_hash_joins_
@@ -4834,106 +4225,92 @@ void RelationalExecutor::Dump(std::ostream& output, int /*indent*/) const {
          << ", nested_loop_joins=" << nested_loop_joins_
          << ", join_comparisons=" << join_comparisons_
          << ", peak_intermediate_rows=" << peak_intermediate_rows_
-         << ", relation_spills=" << relation_spills_
-         << ", correlated_index_builds=" << correlated_index_builds_
-         << ", prebuilt_exists_index_builds=" << prebuilt_exists_index_builds_
-         << ", prebuilt_exists_index_rows=" << prebuilt_exists_index_rows_
-         << ", prebuilt_exists_keys=" << prebuilt_exists_keys_
-         << ", correlated_index_probes=" << correlated_index_probes_
-         << ", correlated_result_cache_hits=" << correlated_result_cache_hits_
-         << ", shared_exists_build_reuses=" << shared_exists_build_reuses_
+         << ", relation_spills=" << rt.relation_spills
+         << ", correlated_index_builds=" << rt.correlated_index_builds
+         << ", prebuilt_exists_index_builds=" << rt.prebuilt_exists_index_builds
+         << ", prebuilt_exists_index_rows=" << rt.prebuilt_exists_index_rows
+         << ", prebuilt_exists_keys=" << rt.prebuilt_exists_keys
+         << ", correlated_index_probes=" << rt.correlated_index_probes
+         << ", correlated_result_cache_hits=" << rt.correlated_result_cache_hits
+         << ", shared_exists_build_reuses=" << rt.shared_exists_build_reuses
          << ", correlated_distinct_keys=" << correlated_distinct_keys_
-         << ", uncorrelated_cache_hits=" << uncorrelated_cache_hits_
-         << ", uncorrelated_hash_builds=" << uncorrelated_hash_builds_
-         << ", uncorrelated_hash_probes=" << uncorrelated_hash_probes_
-         << ", exists_short_circuit_queries=" << exists_short_circuit_queries_
+         << ", uncorrelated_cache_hits=" << rt.uncorrelated_cache_hits
+         << ", uncorrelated_hash_builds=" << rt.uncorrelated_hash_builds
+         << ", uncorrelated_hash_probes=" << rt.uncorrelated_hash_probes
+         << ", exists_short_circuit_queries=" << rt.exists_short_circuit_queries
          << ", correlated_domain_filter_builds="
-         << correlated_domain_filter_builds_ << ", scan_ms=" << scan_ms_
-         << ", filter_ms=" << filter_ms_ << ", join_ms=" << join_ms_
-         << ", project_ms=" << project_ms_ << ", sort_ms=" << sort_ms_
-         << ", topn_finish_uses=" << topn_finish_uses_
-         << ", topn_finish_capacity=" << topn_finish_capacity_
-         << ", topn_finish_input_rows=" << topn_finish_input_rows_
-         << ", planning_ms=" << planning_ms_
-         << ", join_estimate_ms=" << join_estimate_ms_
-         << ", dictionary_aggregations="
-         << (runtime_keep_ ? runtime_keep_->dictionary_aggregations : 0)
+         << rt.correlated_domain_filter_builds << ", scan_ms=" << rt.scan_ms
+         << ", filter_ms=" << rt.filter_ms << ", join_ms=" << rt.join_ms
+         << ", project_ms=" << rt.project_ms << ", sort_ms=" << rt.sort_ms
+         << ", topn_finish_uses=" << rt.topn_finish_uses
+         << ", topn_finish_capacity=" << rt.topn_finish_capacity
+         << ", topn_finish_input_rows=" << rt.topn_finish_input_rows
+         << ", planning_ms=" << rt.planning_ms
+         << ", join_estimate_ms=" << rt.join_estimate_ms
+         << ", dictionary_aggregations=" << rt.dictionary_aggregations
          << ", dictionary_summary_aggregations="
-         << (runtime_keep_ ? runtime_keep_->dictionary_summary_aggregations : 0)
-         << ", dictionary_aggregate_rows="
-         << (runtime_keep_ ? runtime_keep_->dictionary_aggregate_rows : 0)
+         << rt.dictionary_summary_aggregations
+         << ", dictionary_aggregate_rows=" << rt.dictionary_aggregate_rows
          << ", partitioned_dictionary_aggregations="
-         << (runtime_keep_ ? runtime_keep_->partitioned_dictionary_aggregations
-                           : 0)
+         << rt.partitioned_dictionary_aggregations
          << ", partitioned_numeric_aggregations="
-         << (runtime_keep_ ? runtime_keep_->partitioned_numeric_aggregations
-                           : 0)
-         << ", aggregate_ms=" << aggregate_ms_
-         << ", grouped_join_fusions=" << grouped_join_fusions_
-         << ", pushed_group_rows=" << pushed_group_rows_
-         << ", pushed_group_joins=" << pushed_group_joins_
-         << ", transfer_seed_rows=" << transfer_seed_rows_
-         << ", transfer_scan_tested=" << transfer_scan_tested_
-         << ", transfer_scan_rejected=" << transfer_scan_rejected_
-         << ", streamed_grouped_joins=" << streamed_grouped_joins_
-         << ", selective_index_scans=" << selective_index_scans_
-         << ", selective_index_rows=" << selective_index_rows_
-         << ", search_index_scans=" << search_index_scans_
-         << ", search_index_candidates=" << search_index_candidates_
-         << ", search_index_fallbacks=" << search_index_fallbacks_
-         << ", search_index_postings=" << search_index_postings_
-         << ", search_index_posting_ms=" << search_index_posting_ms_
-         << ", search_index_fetch_ms=" << search_index_fetch_ms_
-         << ", base_scan_cache_hits=" << base_scan_cache_hits_
-         << ", aggregate_input_rows=" << aggregate_input_rows_
-         << ", aggregate_groups=" << aggregate_groups_
-         << ", aggregate_updates=" << aggregate_updates_
-         << ", scan_rows=" << scan_rows_
-         << ", scan_output_rows=" << scan_output_rows_
-         << ", execute_ms=" << (runtime_keep_ ? runtime_keep_->execute_ms : 0)
-         << ", boundary_ms=" << (runtime_keep_ ? runtime_keep_->boundary_ms : 0)
-         << ", build_input_ms="
-         << (runtime_keep_ ? runtime_keep_->build_input_ms : 0)
-         << ", window_ms=" << (runtime_keep_ ? runtime_keep_->window_ms : 0)
-         << ", window_layout_ms="
-         << (runtime_keep_ ? runtime_keep_->window_layout_ms : 0)
-         << ", window_input_rows="
-         << (runtime_keep_ ? runtime_keep_->window_input_rows : 0)
-         << ", rank_bounds=" << (runtime_keep_ ? runtime_keep_->rank_bounds : 0)
-         << ", deferred_materialize_ms="
-         << (runtime_keep_ ? runtime_keep_->deferred_materialize_ms : 0)
-         << ", scan_values_decoded=" << scan_values_decoded_
-         << ", scan_values_available=" << scan_values_available_ << ")";
-  if (key_filter_keys_ != 0) {
-    // Composition of the published dynamic filters (Phase 2 "Dynamic Filter
-    // Join / SIP / Bloom"): `exact_set` for the information-passing shape,
-    // plus `min_max` / `bloom` when the build domain outgrew the exact set.
-    output << "\nRuntimeFilter type=";
-    if (key_filter_minmax_ != 0 && key_filter_bloom_ != 0) {
-      output << "min_max+bloom";
-    } else if (key_filter_minmax_ != 0) {
-      output << "min_max";
-    } else if (key_filter_bloom_ != 0) {
-      output << "bloom";
-    } else {
-      output << "exact_set";
-    }
-    output << " keys=" << key_filter_keys_ << " bytes=" << key_filter_bytes_
-           << " scans=" << key_filter_scans_
-           << "\nprobe_rows_rejected=" << key_filter_rejected_
-           << "\nprobe_rows_null_rejected=" << key_filter_null_rejected_;
+         << rt.partitioned_numeric_aggregations
+         << ", aggregate_ms=" << rt.aggregate_ms
+         << ", grouped_join_fusions=" << rt.grouped_join_fusions
+         << ", pushed_group_rows=" << rt.pushed_group_rows
+         << ", pushed_group_joins=" << rt.pushed_group_joins
+         << ", transfer_seed_rows=" << rt.transfer_seed_rows
+         << ", transfer_scan_tested=" << rt.transfer_scan_tested
+         << ", transfer_scan_rejected=" << rt.transfer_scan_rejected
+         << ", streamed_grouped_joins=" << rt.streamed_grouped_joins
+         << ", selective_index_scans=" << rt.selective_index_scans
+         << ", selective_index_rows=" << rt.selective_index_rows
+         << ", search_index_scans=" << rt.search_index_scans
+         << ", search_index_candidates=" << rt.search_index_candidates
+         << ", search_index_fallbacks=" << rt.search_index_fallbacks
+         << ", search_index_postings=" << rt.search_index_postings
+         << ", search_index_posting_ms=" << rt.search_index_posting_ms
+         << ", search_index_fetch_ms=" << rt.search_index_fetch_ms
+         << ", base_scan_cache_hits=" << rt.base_scan_cache_hits
+         << ", aggregate_input_rows=" << rt.aggregate_input_rows
+         << ", aggregate_groups=" << rt.aggregate_groups
+         << ", aggregate_updates=" << rt.aggregate_updates
+         << ", scan_rows=" << rt.scan_rows
+         << ", scan_output_rows=" << rt.scan_output_rows
+         << ", execute_ms=" << rt.execute_ms
+         << ", boundary_ms=" << rt.boundary_ms
+         << ", build_input_ms=" << rt.build_input_ms
+         << ", window_ms=" << rt.window_ms
+         << ", window_layout_ms=" << rt.window_layout_ms
+         << ", window_input_rows=" << rt.window_input_rows
+         << ", rank_bounds=" << rt.rank_bounds
+         << ", deferred_materialize_ms=" << rt.deferred_materialize_ms
+         << ", scan_values_decoded=" << rt.scan_values_decoded
+         << ", scan_values_available=" << rt.scan_values_available << ")";
+  if (rt.key_filter_keys != 0) {
+    const char* rf_type =
+        (rt.key_filter_minmax != 0 && rt.key_filter_bloom != 0)
+            ? "min_max+bloom"
+            : (rt.key_filter_minmax != 0
+                   ? "min_max"
+                   : (rt.key_filter_bloom != 0 ? "bloom" : "exact_set"));
+    output << "\nRuntimeFilter type=" << rf_type
+           << " keys=" << rt.key_filter_keys << " bytes=" << rt.key_filter_bytes
+           << " scans=" << rt.key_filter_scans
+           << "\nprobe_rows_rejected=" << rt.key_filter_rejected
+           << "\nprobe_rows_null_rejected=" << rt.key_filter_null_rejected;
   }
-  if (aggregate_input_rows_ != 0) {
-    output << "\nAggregate input_rows=" << aggregate_input_rows_
-           << " groups=" << aggregate_groups_
-           << " updates=" << aggregate_updates_;
+  if (rt.aggregate_input_rows != 0) {
+    output << "\nAggregate input_rows=" << rt.aggregate_input_rows
+           << " groups=" << rt.aggregate_groups
+           << " updates=" << rt.aggregate_updates;
   }
   output << "\nMemoryPeak rows=" << peak_intermediate_rows_
-         << " relation_spills=" << relation_spills_;
-  if (empty_build_short_circuit_) {
+         << " relation_spills=" << rt.relation_spills;
+  if (rt.empty_build_short_circuit) {
     output << "\nEmptyBuildShortCircuit probe_opened=false";
   }
-  if (null_aware_anti_build_contains_null_) {
+  if (rt.null_aware_anti_build_contains_null) {
     output << "\nAntiHashJoin early_termination=build_contains_null";
   }
 }
@@ -5022,21 +4399,19 @@ void RelationalExecutor::Explain(std::ostream& output, int /*indent*/) const {
                                            union_branches_before);
             }
           }
-        } else if (inner_where_after.size() > inner_where_before.size()) {
-          for (size_t i = inner_where_before.size();
-               i < inner_where_after.size(); ++i) {
-            std::string text = clean_predicate(inner_where_after[i]);
-            if (!text.empty()) {
-              pushed_derived_predicates.push_back(std::move(text));
+        } else {
+          auto append_tail = [&](const std::vector<Expression>& after,
+                                 size_t start) {
+            for (size_t i = start; i < after.size(); ++i) {
+              if (std::string text = clean_predicate(after[i]); !text.empty()) {
+                pushed_derived_predicates.push_back(std::move(text));
+              }
             }
-          }
-        } else if (inner_qualify_after.size() > inner_qualify_before.size()) {
-          for (size_t i = inner_qualify_before.size();
-               i < inner_qualify_after.size(); ++i) {
-            std::string text = clean_predicate(inner_qualify_after[i]);
-            if (!text.empty()) {
-              pushed_derived_predicates.push_back(std::move(text));
-            }
+          };
+          if (inner_where_after.size() > inner_where_before.size()) {
+            append_tail(inner_where_after, inner_where_before.size());
+          } else if (inner_qualify_after.size() > inner_qualify_before.size()) {
+            append_tail(inner_qualify_after, inner_qualify_before.size());
           }
         }
       }
@@ -5069,34 +4444,33 @@ void RelationalExecutor::Explain(std::ostream& output, int /*indent*/) const {
            << "  " << predicate << " below Subquery\n";
   }
   if (initialized_) {
+    const ExecutionRuntime empty_rt;
+    const ExecutionRuntime& rt = runtime_keep_ ? *runtime_keep_ : empty_rt;
     output << "Actual Joins: hybrid_hash_joins=" << hybrid_hash_joins_
            << " in_memory_hash_joins=" << in_memory_hash_joins_
            << " nested_loop_joins=" << nested_loop_joins_
-           << " relation_spills=" << relation_spills_ << '\n';
-    if (runtime_keep_ && runtime_keep_->inner_hash_build_rows != 0) {
-      output << "InnerHashBuild rows=" << runtime_keep_->inner_hash_build_rows
-             << " index_estimate_bytes="
-             << runtime_keep_->inner_hash_index_estimate_bytes
-             << " left_builds=" << runtime_keep_->inner_hash_left_builds
-             << " spilled_probe_rows="
-             << runtime_keep_->inner_hash_spilled_probe_rows << '\n';
+           << " relation_spills=" << rt.relation_spills << '\n';
+    if (rt.inner_hash_build_rows != 0) {
+      output << "InnerHashBuild rows=" << rt.inner_hash_build_rows
+             << " index_estimate_bytes=" << rt.inner_hash_index_estimate_bytes
+             << " left_builds=" << rt.inner_hash_left_builds
+             << " spilled_probe_rows=" << rt.inner_hash_spilled_probe_rows
+             << '\n';
     }
-    if (uncorrelated_cache_hits_ > 0) {
+    if (rt.uncorrelated_cache_hits > 0) {
       output << "ScalarSubquery executions=1 cache_hits="
-             << uncorrelated_cache_hits_ << '\n';
+             << rt.uncorrelated_cache_hits << '\n';
     }
-    if (correlated_index_probes_ > 0 && correlated_distinct_keys_ > 0) {
+    if (rt.correlated_index_probes > 0 && correlated_distinct_keys_ > 0) {
       const size_t duplicate_parameter_probes =
-          correlated_index_probes_ > correlated_distinct_keys_
-              ? correlated_index_probes_ - correlated_distinct_keys_
+          rt.correlated_index_probes > correlated_distinct_keys_
+              ? rt.correlated_index_probes - correlated_distinct_keys_
               : 0;
-      // `hits` counts repeat parameter tuples (`probes - distinct_keys`);
-      // `result_cache_hits` reports the exact `correlated_result_cache_hits_`
-      // counter from Dump() (probes answered from the cached correlated index).
       output << "CorrelatedCache distinct_keys=" << correlated_distinct_keys_
-             << " probes=" << correlated_index_probes_
+             << " probes=" << rt.correlated_index_probes
              << " hits=" << duplicate_parameter_probes
-             << " result_cache_hits=" << correlated_result_cache_hits_ << '\n';
+             << " result_cache_hits=" << rt.correlated_result_cache_hits
+             << '\n';
     }
   }
 }

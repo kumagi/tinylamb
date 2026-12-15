@@ -27,37 +27,24 @@
 #include "common/set_operation.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/aggregation.hpp"
-#include "executor/apply.hpp"
-#include "executor/band_join.hpp"
-#include "executor/batch_nested_loop_join.hpp"
 #include "executor/bitmap_scan.hpp"
 #include "executor/constant_executor.hpp"
-#include "executor/cross_join.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/distinct.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/full_scan.hpp"
-#include "executor/grouped_aggregate.hpp"
-#include "executor/hash_join.hpp"
-#include "executor/incremental_sort.hpp"
+#include "executor/hash_join_mode.hpp"
 #include "executor/index_only_scan.hpp"
 #include "executor/index_scan.hpp"
 #include "executor/late_materialization_join.hpp"
 #include "executor/limit.hpp"
 #include "executor/lookup_join.hpp"
-#include "executor/merge_append.hpp"
-#include "executor/merge_join.hpp"
-#include "executor/minmax_index.hpp"
 #include "executor/multi_index_covering_scan.hpp"
-#include "executor/parallel_aggregation.hpp"
-#include "executor/parallel_hash_join.hpp"
-#include "executor/parallel_index_scan.hpp"
-#include "executor/parallel_merge_join.hpp"
 #include "executor/parallel_scan.hpp"
+#include "executor/pipeline_lowering.hpp"
 #include "executor/projection.hpp"
 #include "executor/query_memory.hpp"
-#include "executor/recursive_cte.hpp"
 #include "executor/relational.hpp"
 #include "executor/selection.hpp"
 #include "executor/set_operation.hpp"
@@ -67,7 +54,6 @@
 #include "executor/topn.hpp"
 #include "executor/unnest.hpp"
 #include "executor/values.hpp"
-#include "executor/window.hpp"
 #include "executor/zigzag_join.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
@@ -138,6 +124,22 @@ class FailedScanExecutor final : public ExecutorBase {
  private:
   Status status_;
 };
+
+// Routes retired physical Plan nodes through the unified P3b pipeline engine.
+// Uses a non-owning aliasing `Plan` handle because `PipelineLowering::Lower`
+// never stores root `plan` beyond returning `PipelineGraph`.
+Executor EmitViaPipeline(const PlanBase& node, TransactionContext& ctx) {
+  const Plan non_owning(std::shared_ptr<PlanBase>{},
+                        const_cast<PlanBase*>(&node));
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+  StatusOr<Executor> res =
+      PipelineLowering::LowerToExecutor(non_owning, ctx, opts);
+  if (!res.HasValue()) {
+    return std::make_shared<FailedScanExecutor>(res.GetStatus());
+  }
+  return res.MoveValue();
+}
 }  // namespace
 
 Executor RelationalPlan::EmitExecutor(TransactionContext& context) const {
@@ -159,32 +161,15 @@ Executor UnnestPlan::EmitExecutor(TransactionContext& ctx) const {
 }
 
 Executor ApplyPlan::EmitExecutor(TransactionContext& ctx) const {
-  Schema child_schema = child_ ? child_->GetSchema() : Schema();
-  Executor child_exec =
-      child_ ? child_->EmitExecutor(ctx)
-             : std::make_shared<ValuesExecutor>(std::vector<Row>{Row({})});
-  Executor inner_exec =
-      inner_child_ ? inner_child_->EmitExecutor(ctx) : nullptr;
-  return std::make_shared<ApplyExecutor>(
-      ctx, std::move(child_schema), std::move(child_exec), inner_query_, alias_,
-      std::move(inner_exec), predicate_, kind_, schema_,
-      inner_child_ ? inner_child_->GetSchema() : Schema());
+  return EmitViaPipeline(*this, ctx);
 }
 
 Executor RecursiveCtePlan::EmitExecutor(TransactionContext& ctx) const {
-  return std::make_shared<RecursiveCteExecutor>(ctx, cte_name_, body_,
-                                                depth_spec_, schema_);
+  return EmitViaPipeline(*this, ctx);
 }
 
 Executor WindowPlan::EmitExecutor(TransactionContext& ctx) const {
-  Executor child_exec =
-      child_ ? child_->EmitExecutor(ctx)
-             : std::make_shared<ValuesExecutor>(std::vector<Row>{Row({})});
-  return std::make_shared<WindowExecutor>(
-      ctx, std::move(child_exec), GetSchema(), WindowOutputs(),
-      WindowExecutor::Options{
-          .memory_budget_bytes = Memory().memory_budget_bytes,
-          .spill_partition_count = Memory().spill_partition_count});
+  return EmitViaPipeline(*this, ctx);
 }
 
 // Streaming pass-through that surfaces a relation rename in EXPLAIN/Dump
@@ -348,16 +333,8 @@ Executor ProjectionPlan::EmitExecutor(TransactionContext& ctx) const {
 }
 
 Executor LimitPlan::EmitExecutor(TransactionContext& ctx) const {
-  Executor src = src_->EmitExecutor(ctx);
-  size_t effective_offset = limit_offset_;
-  if (effective_offset > 0) {
-    if (auto* inc_sort = dynamic_cast<IncrementalSortExecutor*>(src.get());
-        inc_sort != nullptr && inc_sort->TryPushOffset(effective_offset)) {
-      effective_offset = 0;
-    }
-  }
-  return std::make_shared<LimitExecutor>(std::move(src), limit_count_,
-                                         effective_offset);
+  return std::make_shared<LimitExecutor>(src_->EmitExecutor(ctx), limit_count_,
+                                         limit_offset_);
 }
 
 Executor SamplePlan::EmitExecutor(TransactionContext& ctx) const {
@@ -421,35 +398,7 @@ SortExecutor::Options SortExecutorOptions(const SortPlan& plan) {
       .spill_threshold_rows = 0};
 }
 
-// The physical options a plan's logical memory policy (AggregateMemoryPolicy)
-// resolves to. Shared by the three grouped shapes so they cannot disagree about
-// the memory contract they were planned with.
-GroupedAggregateOptions GroupedAggregateOptionsFor(
-    const AggregationPlan& plan) {
-  const AggregateMemoryPolicy& memory = plan.Memory();
-  GroupedAggregateOptions options;
-  options.memory_budget_bytes = memory.memory_budget_bytes;
-  options.spill_partition_count = AggregateSpillPartitionCount(memory);
-  options.merge_window_rows = memory.merge_window_rows;
-  return options;
-}
-
-// Workers the hash shape may use. Same threshold and worker cap as the scalar
-// parallel aggregation, so one rule decides "is this big enough to fan out" for
-// every aggregation shape.
-size_t GroupedAggregateWorkers(size_t child_rows) {
-  if (child_rows < kParallelAggregationMinRows) {
-    return 1;
-  }
-  return ParallelWorkerCount(
-      std::max<size_t>(1, child_rows / kParallelAggregationMinRows));
-}
-
-// The no-GROUP-BY-KEYS path, shared by all three shapes: the historical serial
-// accumulator with its typed batch fast path, promoted to the parallel
-// accumulator above the threshold. A payload without keys has exactly one
-// group, so every shape routes here and the no-key behavior cannot differ
-// between them.
+// The no-GROUP-BY-KEYS scalar path, shared by all aggregation shapes.
 Executor EmitScalarAggregation(const AggregationPlan& plan,
                                TransactionContext& ctx) {
   std::vector<NamedExpression> aggregates = plan.Aggregates();
@@ -518,7 +467,6 @@ Executor EmitScalarAggregation(const AggregationPlan& plan,
         }
       });
   Plan input = plan.Child();
-  bool lstable_distinct_fold = false;
   {
     const auto* outer_proj = dynamic_cast<const ProjectionPlan*>(input.get());
     const Plan& after_proj =
@@ -640,7 +588,7 @@ Executor EmitScalarAggregation(const AggregationPlan& plan,
                                                        outer_proj->Columns());
           }
           input = std::move(rebuilt);
-          lstable_distinct_fold = is_distinct_fold;
+          (void)is_distinct_fold;
         }
       }
     }
@@ -756,45 +704,6 @@ Executor EmitScalarAggregation(const AggregationPlan& plan,
           std::make_shared<FullScanPlan>(*base, std::vector<slot_t>{cheapest});
     }
   }
-  // Integer column folds are cheaper than handing every batch around a
-  // round-robin condition variable. The scan itself still decodes in parallel;
-  // the serial typed accumulator consumes its batches without 16-way wakeups.
-  const auto* input_projection =
-      dynamic_cast<const ProjectionPlan*>(input.get());
-  const Plan& unprojected_input =
-      input_projection != nullptr ? input_projection->GetSource() : input;
-  const auto* input_selection =
-      dynamic_cast<const SelectionPlan*>(unprojected_input.get());
-  const Plan& leaf_input =
-      input_selection != nullptr ? input_selection->Src() : unprojected_input;
-  const bool scan_input =
-      dynamic_cast<const FullScanPlan*>(leaf_input.get()) != nullptr ||
-      dynamic_cast<const IndexOnlyScanPlan*>(leaf_input.get()) != nullptr;
-  const bool integer_columns =
-      lstable_distinct_fold ||
-      (scan_input && simple_columns &&
-       std::ranges::all_of(aggregates, [&](const NamedExpression& named) {
-         const auto& aggregate = named.expression->AsAggregateExpression();
-         if (aggregate.Distinct()) {
-           return false;
-         }
-         if (IsCountStar(aggregate)) {
-           return true;
-         }
-         const int offset = input->GetSchema().Offset(
-             aggregate.Child()->AsColumnValue().GetColumnName());
-         return offset >= 0 &&
-                input->GetSchema()
-                        .GetColumn(static_cast<size_t>(offset))
-                        .Type() == ValueType::kInt64 &&
-                !input->GetSchema()
-                     .GetColumn(static_cast<size_t>(offset))
-                     .IsUnsigned() &&
-                (aggregate.GetType() == AggregationType::kCount ||
-                 aggregate.GetType() == AggregationType::kSum ||
-                 aggregate.GetType() == AggregationType::kMin ||
-                 aggregate.GetType() == AggregationType::kMax);
-       }));
   Executor source;
   const auto* projected = dynamic_cast<const ProjectionPlan*>(input.get());
   bool positional_identity =
@@ -846,7 +755,6 @@ Executor EmitScalarAggregation(const AggregationPlan& plan,
   // so do not expand the list into rows and then hash every duplicate. The
   // ordinary accumulator still handles NULL, equality and collation. A stale
   // snapshot's EmitExecutor fallback is not an IndexOnlyScan and stays intact.
-  bool deduplicated_covering_keys = false;
   if (simple_columns && aggregates.size() == 1 &&
       source_schema.ColumnCount() == 1) {
     const auto& aggregate = aggregates[0].expression->AsAggregateExpression();
@@ -857,48 +765,9 @@ Executor EmitScalarAggregation(const AggregationPlan& plan,
             aggregate.Child()->AsColumnValue().GetColumnName()) == 0) {
       auto covering = std::dynamic_pointer_cast<IndexOnlyScan>(source);
       if (covering) {
-        deduplicated_covering_keys = covering->TryEnableKeyDeduplication();
+        (void)covering->TryEnableKeyDeduplication();
       }
     }
-  }
-  const auto* parallel_scan = dynamic_cast<const ParallelScan*>(source.get());
-  const size_t effective_rows =
-      parallel_scan != nullptr
-          ? std::max(input->EmitRowCount(),
-                     parallel_scan->MorselCount() * kParallelAggregationMinRows)
-          : input->EmitRowCount();
-  const bool block_columns =
-      parallel_scan != nullptr && simple_columns &&
-      std::ranges::all_of(aggregates, [&](const NamedExpression& named) {
-        const auto& aggregate = named.expression->AsAggregateExpression();
-        if (!aggregate.Child() || aggregate.HasWhereFilter() ||
-            aggregate.NeedsGroupContext()) {
-          return false;
-        }
-        const int offset = source_schema.Offset(
-            aggregate.Child()->AsColumnValue().GetColumnName());
-        if (offset < 0) {
-          return false;
-        }
-        const auto type =
-            source_schema.GetColumn(static_cast<size_t>(offset)).Type();
-        return (aggregates.size() == 1 && aggregate.Distinct() &&
-                aggregate.GetType() == AggregationType::kCount &&
-                (type == ValueType::kInt64 || type == ValueType::kDate ||
-                 type == ValueType::kVarChar)) ||
-               (type == ValueType::kDate && !aggregate.Distinct() &&
-                (aggregate.GetType() == AggregationType::kMin ||
-                 aggregate.GetType() == AggregationType::kMax));
-      });
-  const bool affine_sums =
-      AggregationExecutor::CanFoldAffineSums(source_schema, aggregates);
-  if (parallel_safe && !counts_only && !integer_columns && !affine_sums &&
-      !block_columns && !deduplicated_covering_keys &&
-      effective_rows >= kParallelAggregationMinRows) {
-    const size_t workers = ParallelWorkerCount(
-        std::max<size_t>(1, effective_rows / kParallelAggregationMinRows));
-    return std::make_shared<ParallelAggregationExecutor>(
-        std::move(source), source_schema, aggregates, workers);
   }
   return std::make_shared<AggregationExecutor>(std::move(source), source_schema,
                                                aggregates);
@@ -1033,38 +902,24 @@ Executor SortDistinctPlan::EmitExecutor(TransactionContext& ctx) const {
 }
 
 Executor MinMaxIndexPlan::EmitExecutor(TransactionContext& ctx) const {
-  return std::make_shared<MinMaxIndexExecutor>(child_->EmitExecutor(ctx),
-                                               ValueSlot(), Reverse());
+  return EmitViaPipeline(*this, ctx);
 }
 
 Executor IncrementalSortPlan::EmitExecutor(TransactionContext& ctx) const {
-  std::vector<SortExecutor::Key> prefix;
-  std::vector<SortExecutor::Key> suffix;
-  prefix.reserve(prefix_keys_.size());
-  suffix.reserve(suffix_keys_.size());
-  for (const SortKey& key : prefix_keys_) {
-    prefix.push_back(SortExecutor::Key{.expression = key.expression,
-                                       .ascending = key.ascending,
-                                       .nulls_first = key.nulls_first,
-                                       .collation = key.collation});
-  }
-  for (const SortKey& key : suffix_keys_) {
-    suffix.push_back(SortExecutor::Key{.expression = key.expression,
-                                       .ascending = key.ascending,
-                                       .nulls_first = key.nulls_first,
-                                       .collation = key.collation});
-  }
-  return std::make_shared<IncrementalSortExecutor>(
-      child_->EmitExecutor(ctx), child_->GetSchema(), std::move(prefix),
-      std::move(suffix));
+  return EmitViaPipeline(*this, ctx);
 }
 
 Executor SetOperationPlan::EmitExecutor(TransactionContext& ctx) const {
+  if (!OrderKeys().empty() && Operation() == SetOperationKind::kUnionAll) {
+    return EmitViaPipeline(*this, ctx);
+  }
   std::vector<Executor> children;
   children.reserve(Children().size());
   for (const Plan& child : Children()) {
     children.push_back(child->EmitExecutor(ctx));
   }
+  auto set_op =
+      std::make_shared<SetOperationExecutor>(std::move(children), Operation());
   if (!OrderKeys().empty()) {
     std::vector<SortExecutor::Key> keys;
     keys.reserve(OrderKeys().size());
@@ -1074,39 +929,10 @@ Executor SetOperationPlan::EmitExecutor(TransactionContext& ctx) const {
                                        .nulls_first = key.nulls_first,
                                        .collation = key.collation});
     }
-    if (Operation() == SetOperationKind::kUnionAll) {
-      std::vector<Expression> order_exprs;
-      std::vector<bool> order_asc;
-      std::vector<std::optional<bool>> order_nulls;
-      order_exprs.reserve(OrderKeys().size());
-      order_asc.reserve(OrderKeys().size());
-      order_nulls.reserve(OrderKeys().size());
-      for (const SortKey& key : OrderKeys()) {
-        order_exprs.push_back(key.expression);
-        order_asc.push_back(key.ascending);
-        order_nulls.push_back(key.nulls_first);
-      }
-      std::vector<Schema> schemas;
-      schemas.reserve(Children().size());
-      for (size_t i = 0; i < Children().size(); ++i) {
-        const Plan& child = Children()[i];
-        schemas.push_back(child->GetSchema());
-        if (!child->IsOrderedBy(order_exprs, order_asc, order_nulls)) {
-          children[i] = std::make_shared<SortExecutor>(
-              std::move(children[i]), child->GetSchema(), keys);
-        }
-      }
-      return std::make_shared<MergeAppendExecutor>(
-          std::move(children), std::move(schemas), GetSchema(),
-          std::move(keys));
-    }
-    auto set_op = std::make_shared<SetOperationExecutor>(std::move(children),
-                                                         Operation());
     return std::make_shared<SortExecutor>(std::move(set_op), GetSchema(),
                                           std::move(keys));
   }
-  return std::make_shared<SetOperationExecutor>(std::move(children),
-                                                Operation());
+  return set_op;
 }
 
 Executor AggregationPlan::EmitExecutor(TransactionContext& ctx) const {
@@ -1117,41 +943,21 @@ Executor HashAggregatePlan::EmitExecutor(TransactionContext& ctx) const {
   if (GroupKeys().empty()) {
     return EmitScalarAggregation(*this, ctx);
   }
-  // Hash table over the group keys. Workers are only asked for above the
-  // parallel-aggregation threshold, and the operator itself refuses them when
-  // the payload is not positionally foldable.
-  GroupedAggregateOptions options = GroupedAggregateOptionsFor(*this);
-  options.worker_count = GroupedAggregateWorkers(Child()->EmitRowCount());
-  return std::make_shared<HashAggregateExecutor>(
-      Child()->EmitExecutor(ctx), Child()->GetSchema(), GroupKeys(),
-      Aggregates(), Having(), options);
+  return EmitViaPipeline(*this, ctx);
 }
 
 Executor SortAggregatePlan::EmitExecutor(TransactionContext& ctx) const {
   if (GroupKeys().empty()) {
     return EmitScalarAggregation(*this, ctx);
   }
-  // Sorted runs over the group keys, then one pass over the equal runs. The
-  // run threshold is the shape's memory contract, so the sort plans its own
-  // spill instead of discovering one.
-  GroupedAggregateOptions options = GroupedAggregateOptionsFor(*this);
-  options.spill_threshold_rows = SpillThresholdRows();
-  return std::make_shared<SortAggregateExecutor>(
-      Child()->EmitExecutor(ctx), Child()->GetSchema(), GroupKeys(),
-      Aggregates(), Having(), options);
+  return EmitViaPipeline(*this, ctx);
 }
 
 Executor StreamAggregatePlan::EmitExecutor(TransactionContext& ctx) const {
   if (GroupKeys().empty()) {
     return EmitScalarAggregation(*this, ctx);
   }
-  // One group resident, no hash table and no sort — valid only over an input
-  // that already arrives in group-key order, which the shape verifies itself.
-  GroupedAggregateOptions options = GroupedAggregateOptionsFor(*this);
-  options.require_ordered_input = true;
-  return std::make_shared<StreamAggregateExecutor>(
-      Child()->EmitExecutor(ctx), Child()->GetSchema(), GroupKeys(),
-      Aggregates(), Having(), options);
+  return EmitViaPipeline(*this, ctx);
 }
 
 Executor IndexScanPlan::EmitExecutor(TransactionContext& txn) const {
@@ -1243,31 +1049,6 @@ Executor IndexScanPlan::EmitExecutor(TransactionContext& txn) const {
                                        ascending_, where_, GetSchema(),
                                        lock_rows_, wait_for_write_intent_,
                                        std::move(index_read_guard), prefetch);
-  }
-  // ParallelIndexScan: a large ascending single-range
-  // scan partitions at LSM key-range partition boundaries and scans the
-  // partitions in parallel.  The morsel-ordered handoff keeps the key order, so
-  // the plan's ordering claims stay valid; the residual predicate rides a
-  // Selection above the scan because AST evaluation is single-threaded.  DML
-  // source scans (lock_rows_) stay serial.
-  // Read per call like TINYLAMB_DISABLE_PARALLEL_SCAN so interactive A/B and
-  // regression tests can toggle the hatch after warm-up.
-  if (!::tinylamb::platform::EnvTruthy(
-          "TINYLAMB_DISABLE_PARALLEL_INDEX_SCAN") &&
-      ascending_ && !lock_rows_ &&
-      LimitHint() == std::numeric_limits<size_t>::max() &&
-      EmitRowCount() >= kParallelIndexScanMinRows) {
-    constexpr size_t kLeavesPerIndexMorsel = 8;
-    const size_t workers = ParallelWorkerCount(
-        std::max<size_t>(1, EmitRowCount() / kParallelIndexScanMinRows));
-    Executor scan = std::make_shared<ParallelIndexScan>(
-        txn.txn_, table_, index_, begin_key, end_key, ascending_, workers,
-        kLeavesPerIndexMorsel, std::move(index_read_guard));
-    if (where_) {
-      scan = std::make_shared<Selection>(where_, table_.GetSchema(),
-                                         std::move(scan));
-    }
-    return scan;
   }
   return std::make_shared<IndexScan>(
       txn.txn_, table_, index_, begin_key, end_key, ascending_, where_,
@@ -1595,53 +1376,11 @@ const Index* ZigZagIndex(const Plan& plan) {
 }  // namespace
 
 Executor MergeJoinPlan::EmitExecutor(TransactionContext& ctx) const {
-  std::vector<slot_t> left;
-  std::vector<slot_t> right;
-  BuildKeyOffsets(Left()->GetSchema(), LeftKeys(), &left);
-  BuildKeyOffsets(Right()->GetSchema(), RightKeys(), &right);
-  // The residual is evaluated on concatenated rows, so it always sees the
-  // combined schema even when the join output keeps only the probe side
-  // (semi/anti).
-  Schema residual_schema =
-      Residual() ? Left()->GetSchema() + Right()->GetSchema() : Schema();
-  // Inner equi merge joins without residuals go parallel past
-  // kParallelMergeJoinMinRows: the steering partitioner needs enough rows
-  // to amortize thread startup. Outer/semi/anti and residual shapes keep
-  // the proven sequential executor.
-  if (Kind() == JoinKind::kInner && !Residual() &&
-      Left()->EmitRowCount() + Right()->EmitRowCount() >=
-          kParallelMergeJoinMinRows) {
-    const size_t total_rows = Left()->EmitRowCount() + Right()->EmitRowCount();
-    const size_t workers =
-        ParallelWorkerCount(std::max<size_t>(1, (total_rows + 16383) / 16384));
-    return std::make_shared<ParallelMergeJoin>(
-        Left()->EmitExecutor(ctx), std::move(left), Right()->EmitExecutor(ctx),
-        std::move(right), workers, Kind(), Residual(), residual_schema,
-        Right()->GetSchema().ColumnCount(), Left()->GetSchema().ColumnCount());
-  }
-  return std::make_shared<MergeJoin>(
-      Left()->EmitExecutor(ctx), std::move(left), Right()->EmitExecutor(ctx),
-      std::move(right), Kind(), Left()->GetSchema().ColumnCount(),
-      Right()->GetSchema().ColumnCount(), Residual(),
-      std::move(residual_schema));
+  return EmitViaPipeline(*this, ctx);
 }
 
 Executor BandJoinPlan::EmitExecutor(TransactionContext& ctx) const {
-  std::vector<slot_t> left;
-  std::vector<slot_t> right;
-  BuildKeyOffsets(Left()->GetSchema(), LeftKeys(), &left);
-  BuildKeyOffsets(Right()->GetSchema(), RightKeys(), &right);
-  const Schema combined = Left()->GetSchema() + Right()->GetSchema();
-  const Schema output_schema = IsSemiJoinKind(Kind()) ||
-                                       IsAntiJoinKind(Kind()) ||
-                                       IsNullAwareAntiJoinKind(Kind())
-                                   ? Left()->GetSchema()
-                                   : combined;
-  return std::make_shared<BandJoin>(
-      Left()->EmitExecutor(ctx), std::move(left), Right()->EmitExecutor(ctx),
-      std::move(right), Comparison(), Predicate(), combined, Kind(),
-      Left()->GetSchema().ColumnCount(), Right()->GetSchema().ColumnCount(),
-      output_schema);
+  return EmitViaPipeline(*this, ctx);
 }
 
 Executor LateMaterializationJoinPlan::EmitExecutor(
@@ -1651,60 +1390,27 @@ Executor LateMaterializationJoinPlan::EmitExecutor(
   const Schema& right_physical = RightTable()->GetSchema();
   CHECK_MSG(GetSchema().ColumnCount() > Left()->GetSchema().ColumnCount(),
             "LateMaterializationJoinPlan requires a right payload schema");
-  std::vector<Column> right_columns;
-  right_columns.reserve(GetSchema().ColumnCount() -
-                        Left()->GetSchema().ColumnCount());
-  for (size_t i = Left()->GetSchema().ColumnCount();
-       i < GetSchema().ColumnCount(); ++i) {
-    right_columns.push_back(GetSchema().GetColumn(i));
-  }
-  const Schema right_output("", std::move(right_columns));
-  CHECK_MSG(RightProjection().size() == right_output.ColumnCount(),
+  CHECK_MSG(RightProjection().size() ==
+                GetSchema().ColumnCount() - Left()->GetSchema().ColumnCount(),
             "LateMaterializationJoinPlan payload width mismatch");
-  const auto fallback = [&] {
-    Executor right = std::make_shared<FullScan>(ctx.txn_, *RightTable());
-    bool identity_projection =
-        RightProjection().size() == right_physical.ColumnCount();
-    for (size_t i = 0; identity_projection && i < RightProjection().size();
-         ++i) {
-      identity_projection = RightProjection()[i] == static_cast<slot_t>(i);
-    }
-    if (!identity_projection) {
-      std::vector<NamedExpression> items;
-      items.reserve(right_output.ColumnCount());
-      for (size_t i = 0; i < right_output.ColumnCount(); ++i) {
-        const slot_t source = RightProjection()[i];
-        items.emplace_back(
-            right_output.GetColumn(i).Name().ToString(),
-            ColumnValueExp(right_physical.GetColumn(source).Name()));
-      }
-      right = std::make_shared<Projection>(std::move(items), right_physical,
-                                           std::move(right));
-    }
-    return std::make_shared<BatchNestedLoopJoin>(
-        Left()->EmitExecutor(ctx), Left()->GetSchema(), std::move(right),
-        right_output, Predicate());
-  };
   if (Identity() == LateMaterializationIdentity::kRowId) {
     return std::make_shared<LateMaterializationJoin>(
         ctx.txn_, Left()->EmitExecutor(ctx), *RightTable(), GetSchema(),
         RowId(), RightProjection(), Predicate());
   }
-  if (RightIndex() == nullptr) {
-    return fallback();
+  if (RightIndex() == nullptr ||
+      ctx.txn_.IndexKeysMayBeStale(RightIndex()->Root())) {
+    return EmitViaPipeline(*this, ctx);
   }
   std::vector<slot_t> left;
   std::vector<slot_t> right;
   BuildKeyOffsets(Left()->GetSchema(), LeftKeys(), &left);
   BuildKeyOffsets(right_physical, RightKeys(), &right);
-  if (ctx.txn_.IndexKeysMayBeStale(RightIndex()->Root())) {
-    return fallback();
-  }
   auto guard = ctx.txn_.AcquireIndexReadGuard(RightIndex()->Root());
   if (!guard.HoldsLock() ||
       ctx.txn_.IndexKeysMayBeStale(RightIndex()->Root())) {
     guard = TransactionManager::IndexReadGuard{};
-    return fallback();
+    return EmitViaPipeline(*this, ctx);
   }
   return std::make_shared<LateMaterializationJoin>(
       ctx.txn_, Left()->EmitExecutor(ctx), std::move(left), *RightTable(),
@@ -1724,9 +1430,7 @@ Executor ZigZagJoinPlan::EmitExecutor(TransactionContext& ctx) const {
        ctx.txn_.IndexKeysMayBeStale(left_index->Root())) ||
       (right_index != nullptr &&
        ctx.txn_.IndexKeysMayBeStale(right_index->Root()))) {
-    return std::make_shared<BatchNestedLoopJoin>(
-        Left()->EmitExecutor(ctx), Left()->GetSchema(),
-        Right()->EmitExecutor(ctx), Right()->GetSchema(), Predicate());
+    return EmitViaPipeline(*this, ctx);
   }
 
   Executor left_executor = Left()->EmitExecutor(ctx);
@@ -1735,9 +1439,9 @@ Executor ZigZagJoinPlan::EmitExecutor(TransactionContext& ctx) const {
        ctx.txn_.IndexKeysMayBeStale(left_index->Root())) ||
       (right_index != nullptr &&
        ctx.txn_.IndexKeysMayBeStale(right_index->Root()))) {
-    return std::make_shared<BatchNestedLoopJoin>(
-        std::move(left_executor), Left()->GetSchema(),
-        std::move(right_executor), Right()->GetSchema(), Predicate());
+    left_executor.reset();
+    right_executor.reset();
+    return EmitViaPipeline(*this, ctx);
   }
   const Schema residual = Left()->GetSchema() + Right()->GetSchema();
   return std::make_shared<ZigZagJoin>(
@@ -1746,197 +1450,52 @@ Executor ZigZagJoinPlan::EmitExecutor(TransactionContext& ctx) const {
 }
 
 Executor ProductPlan::EmitExecutor(TransactionContext& ctx) const {
-  if (left_cols_.empty() && right_cols_.empty()) {
-    if (kind_ == JoinKind::kInner && !residual_note_) {
-      // Unfiltered inner cross product.
-      return std::make_shared<CrossJoin>(left_src_->EmitExecutor(ctx),
-                                         right_src_->EmitExecutor(ctx));
-    }
-    // Non-inner kinds (outer/semi/anti) and filtered products lower to
-    // BatchNestedLoopJoin, which preserves join-kind semantics and reports
-    // unsupported kinds (e.g. Mark/Single/NullAwareAnti) via Status rather
-    // than silently dropping semantics or aborting.
-    return std::make_shared<BatchNestedLoopJoin>(
-        left_src_->EmitExecutor(ctx), left_src_->GetSchema(),
-        right_src_->EmitExecutor(ctx), right_src_->GetSchema(), residual_note_,
-        kind_);
-  }
-  std::vector<slot_t> left;
-  std::vector<slot_t> right;
-  BuildKeyOffsets(left_src_->GetSchema(), left_cols_, &left);
-  const Schema& right_schema =
-      right_tbl_ != nullptr ? right_tbl_->GetSchema() : right_src_->GetSchema();
-  BuildKeyOffsets(right_schema, right_cols_, &right);
-  // 1824: MaterializeHybrid must spill with the same partition count the
-  // planner's HybridHashJoin cost model evaluated from the build estimate.
-  // An index-side build (right_tbl_ without a right plan) has no estimate,
-  // and HybridPartitionCount(0) keeps the historical 32.
-  const size_t hybrid_partitions = HybridPartitionCount(
-      (right_src_ != nullptr ? right_src_->EmitRowCount() : 0) *
-      kHashJoinRowBytesEstimate);
-  if (right_tbl_ != nullptr) {
-    Executor left_executor = left_src_->EmitExecutor(ctx);
-    auto index_read_guard = ctx.txn_.AcquireIndexReadGuard(right_idx_->Root());
+  const std::optional<LookupSeek>& lookup_opt = Lookup();
+  if (right_tbl_ != nullptr && right_idx_ != nullptr &&
+      lookup_opt.has_value()) {
+    const LookupSeek& seek = *lookup_opt;
+    const Schema& right_schema = right_tbl_->GetSchema();
     const bool any_null_safe =
         std::ranges::any_of(key_null_safe_, [](bool safe) { return safe; });
-    // Index nested loop: the probe columns are resolved in the index's key
-    // order, so the seek key is a real prefix of the stored key image even when
-    // only some of a composite index's key columns are join keys.
-    //
-    // Four shapes have no index probe and lower to the hash join over a full
-    // scan of the right table instead: a missing/failed index read guard, a
-    // stale index read set, NULL-safe equi keys (the index seek has no
-    // NULL-key path), and an absent derived probe (no leading index key column
-    // is a join key, so there is no point lookup to perform in the first
-    // place).
-    const auto hash_over_full_scan = [&] {
-      const size_t workers =
-          ParallelWorkerCount(std::numeric_limits<size_t>::max());
-      auto join = std::make_shared<HashJoin>(
-          std::move(left_executor), left,
-          std::make_shared<FullScan>(ctx.txn_, *right_tbl_), right, hash_mode_,
-          kind_, workers, right_schema.ColumnCount(),
-          left_src_->GetSchema().ColumnCount(), hybrid_partitions);
-      join->SetJoinAnnotations(key_null_safe_, residual_note_);
-      if (residual_note_) {
-        join->SetJoinResidual(residual_note_,
-                              left_src_->GetSchema() + right_schema);
+    auto index_read_guard = ctx.txn_.AcquireIndexReadGuard(right_idx_->Root());
+    if (index_read_guard.HoldsLock() &&
+        !ctx.txn_.IndexKeysMayBeStale(right_idx_->Root()) && !any_null_safe) {
+      Executor left_executor = left_src_->EmitExecutor(ctx);
+      std::vector<slot_t> probe_left;
+      std::vector<slot_t> probe_right;
+      probe_left.reserve(seek.left_columns.size());
+      probe_right.reserve(seek.right_columns.size());
+      for (const ColumnName& column : seek.left_columns) {
+        std::vector<slot_t> offset;
+        BuildKeyOffsets(left_src_->GetSchema(), {column}, &offset);
+        probe_left.push_back(offset.front());
       }
-      return join;
-    };
-    if (!index_read_guard.HoldsLock() ||
-        ctx.txn_.IndexKeysMayBeStale(right_idx_->Root()) || any_null_safe ||
-        !Lookup()) {
-      return hash_over_full_scan();
+      for (const ColumnName& column : seek.right_columns) {
+        std::vector<slot_t> offset;
+        BuildKeyOffsets(right_schema, {column}, &offset);
+        probe_right.push_back(offset.front());
+      }
+      std::optional<slot_t> second_range_column;
+      if (seek.second_range_left_column) {
+        std::vector<slot_t> offset;
+        BuildKeyOffsets(left_src_->GetSchema(),
+                        {*seek.second_range_left_column}, &offset);
+        second_range_column = offset.front();
+      }
+      Executor lookup = std::make_shared<LookupJoin>(
+          ctx.txn_, std::move(left_executor), std::move(probe_left),
+          *right_tbl_, *right_idx_, std::move(probe_right), seek.range_position,
+          seek.range_operation, second_range_column,
+          seek.second_range_operation, std::move(index_read_guard));
+      if (residual_note_) {
+        return std::make_shared<Selection>(
+            residual_note_, left_src_->GetSchema() + right_schema,
+            std::move(lookup));
+      }
+      return lookup;
     }
-    const LookupSeek& seek = *Lookup();
-    std::vector<slot_t> probe_left;
-    std::vector<slot_t> probe_right;
-    probe_left.reserve(seek.left_columns.size());
-    probe_right.reserve(seek.right_columns.size());
-    for (const ColumnName& column : seek.left_columns) {
-      std::vector<slot_t> offset;
-      BuildKeyOffsets(left_src_->GetSchema(), {column}, &offset);
-      probe_left.push_back(offset.front());
-    }
-    for (const ColumnName& column : seek.right_columns) {
-      std::vector<slot_t> offset;
-      BuildKeyOffsets(right_schema, {column}, &offset);
-      probe_right.push_back(offset.front());
-    }
-    // Interval probe: the second bound's value comes from a left column that
-    // is not part of the seek key vectors, so it is resolved separately.
-    std::optional<slot_t> second_range_column;
-    if (seek.second_range_left_column) {
-      std::vector<slot_t> offset;
-      BuildKeyOffsets(left_src_->GetSchema(), {*seek.second_range_left_column},
-                      &offset);
-      second_range_column = offset.front();
-    }
-    Executor lookup = std::make_shared<LookupJoin>(
-        ctx.txn_, std::move(left_executor), std::move(probe_left), *right_tbl_,
-        *right_idx_, std::move(probe_right), seek.range_position,
-        seek.range_operation, second_range_column, seek.second_range_operation,
-        std::move(index_read_guard));
-    if (residual_note_) {
-      return std::make_shared<Selection>(residual_note_,
-                                         left_src_->GetSchema() + right_schema,
-                                         std::move(lookup));
-    }
-    return lookup;
   }
-  if (kind_ != JoinKind::kInner) {
-    // Semi/anti and outer hash joins retain the logical join kind.  Widths
-    // are explicit because one side may be empty, in which case the executor
-    // cannot infer the number of NULL padding columns from a row.
-    const size_t workers =
-        ParallelWorkerCount(std::numeric_limits<size_t>::max());
-    auto join = std::make_shared<HashJoin>(
-        left_src_->EmitExecutor(ctx), left, right_src_->EmitExecutor(ctx),
-        right, hash_mode_, kind_, workers, right_schema.ColumnCount(),
-        left_src_->GetSchema().ColumnCount(), hybrid_partitions);
-    join->SetJoinAnnotations(key_null_safe_, residual_note_);
-    if (semi_reduction_) {
-      // Phase 2 "Hash Semi Reduction": a semi/anti join emits only the probe
-      // side, so its hash build is a pure membership test and the executor may
-      // shrink it. Every other kind ignores the marker.
-      join->EnableSemiReduction();
-    }
-    if (residual_note_ &&
-        (kind_ == JoinKind::kLeftOuter || kind_ == JoinKind::kRightOuter ||
-         kind_ == JoinKind::kFullOuter)) {
-      join->SetJoinResidual(residual_note_,
-                            left_src_->GetSchema() + right_schema);
-    }
-    return join;
-  }
-  // Dynamic filter pushdown (Phase 2 "Dynamic Filter Join / SIP / Bloom"):
-  // the sequential executor below can order its intake build-side-first and
-  // publish a sound filter over the build keys to the probe scan, which then
-  // rejects non-members before row decode. It needs the sequential executor
-  // (the shared-build parallel join has no filter contract), so the dynamic
-  // filter shape and the parallel shape are mutually exclusive.
-  const bool dynamic_filter = PrefersDynamicFilter();
-  // Inner equi hash joins go parallel past the threshold: workers share one
-  // concurrent build table, then probe concurrently.
-  // The threshold mirrors the scan/aggregation ones (thread startup only
-  // pays past ~8k rows). Semi/anti/outer shapes return above and keep their
-  // sequential executors. Null-safe keys (IS NOT DISTINCT FROM) stay
-  // sequential too: the parallel executor has no null-safe key encoding.
-  const bool any_null_safe =
-      std::ranges::any_of(key_null_safe_, [](bool safe) { return safe; });
-  // The shared-build parallel join keeps both inputs, the shared table and
-  // the output resident and has no spill path; the sequential HashJoin
-  // reacts to the query memory budget by partitioning to disk. Under a
-  // bounded budget that the inputs are estimated to exceed, prefer the
-  // spilling executor over an unbounded RSS climb / allocation failure.
-  const auto estimated_input_bytes = [&]() -> size_t {
-    constexpr size_t kBytesPerCell = 24;
-    const auto side = [&](const Plan& src) {
-      const size_t rows = src->EmitRowCount();
-      const size_t width = std::max<size_t>(1, src->GetSchema().ColumnCount());
-      return rows > SIZE_MAX / (width * kBytesPerCell)
-                 ? SIZE_MAX
-                 : rows * width * kBytesPerCell;
-    };
-    const size_t l = side(left_src_);
-    const size_t r = side(right_src_);
-    return l > SIZE_MAX - r ? SIZE_MAX : l + r;
-  };
-  const QueryMemoryBudget& budget = QueryMemoryBudget::Global();
-  const bool fits_budget =
-      budget.Unlimited() || estimated_input_bytes() <= budget.Remaining();
-  if (!dynamic_filter && !any_null_safe && fits_budget &&
-      left_src_->EmitRowCount() + right_src_->EmitRowCount() >=
-          kParallelHashJoinMinRows) {
-    const size_t total_rows =
-        left_src_->EmitRowCount() + right_src_->EmitRowCount();
-    const size_t workers =
-        ParallelWorkerCount(std::max<size_t>(1, (total_rows + 16383) / 16384));
-    auto join = std::make_shared<SharedBuildParallelHashJoin>(
-        left_src_->EmitExecutor(ctx), left, right_src_->EmitExecutor(ctx),
-        right, workers, JoinKind::kInner,
-        right_src_->GetSchema().ColumnCount());
-    if (residual_note_) {
-      join->SetJoinResidual(residual_note_,
-                            left_src_->GetSchema() + right_schema);
-    }
-    return join;
-  }
-  const size_t seq_workers =
-      ParallelWorkerCount(std::numeric_limits<size_t>::max());
-  auto join = std::make_shared<HashJoin>(
-      left_src_->EmitExecutor(ctx), left, right_src_->EmitExecutor(ctx), right,
-      hash_mode_, seq_workers, hybrid_partitions);
-  join->SetJoinAnnotations(key_null_safe_, residual_note_);
-  if (residual_note_) {
-    join->SetJoinResidual(residual_note_,
-                          left_src_->GetSchema() + right_schema);
-  }
-  if (dynamic_filter) {
-    join->EnableDynamicFilter(DynamicFilterBuildsLeft());
-  }
-  return join;
+  return EmitViaPipeline(*this, ctx);
 }
 
 namespace relational_detail {

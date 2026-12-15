@@ -646,8 +646,6 @@ tinylamb_add_layer(tinylamb_executor
         executor/parallel_scan.cpp
         executor/projection.cpp
         executor/aggregation.cpp
-        executor/grouped_aggregate.cpp
-        executor/parallel_aggregation.cpp
         executor/zone_map.cpp
         executor/query_memory.cpp
         executor/spill_file.cpp
@@ -655,12 +653,7 @@ tinylamb_add_layer(tinylamb_executor
         executor/executor_base.cpp
         executor/selection.cpp
         executor/detail/polar_adaptive_router.cpp
-        executor/hash_join.cpp
-        executor/band_join.cpp
         executor/zigzag_join.cpp
-        executor/merge_join.cpp
-        executor/merge_append.cpp
-        executor/cross_join.cpp
         executor/insert.cpp
         executor/update.cpp
         executor/delete.cpp
@@ -669,14 +662,10 @@ tinylamb_add_layer(tinylamb_executor
         executor/topn.cpp
         executor/limit.cpp
         executor/table_sample.cpp
-        executor/minmax_index.cpp
         executor/set_operation.cpp
         executor/distinct.cpp
         executor/values.cpp
         executor/unnest.cpp
-        executor/apply.cpp
-        executor/recursive_cte.cpp
-        executor/window.cpp
         executor/relational.cpp
         executor/relational_derived.cpp
         executor/relational_set_ops.cpp
@@ -714,18 +703,13 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/pipeline/ooc_join_cte_sources.cpp
         executor/index_scan.cpp
         executor/index_only_scan.cpp
-        executor/parallel_index_scan.cpp
         executor/lookup_join.cpp
         executor/late_materialization_join.cpp
         executor/bitmap_scan.cpp
         executor/multi_index_covering_scan.cpp
         executor/selection_vector.cpp
-        executor/parallel_hash_join.cpp
-        executor/parallel_merge_join.cpp
         executor/simd_comparison.cpp
-        executor/batch_nested_loop_join.cpp
         executor/pdqsort.cpp
-        executor/incremental_sort.cpp
         executor/skip_scan_distinct.cpp
         executor/constant_executor.cpp
         plan/full_scan_plan.cpp
@@ -814,7 +798,7 @@ add_library(tinylamb_sql
         query/sql_engine.cpp
         query/sql_engine_statements.cpp
         query/grouped_pipeline_lowering.cpp
-        query/select_rewrites.cpp
+        query/sql_normalizer.cpp
         query/join_reduction.cpp
 )
 add_library(tinylamb::sql ALIAS tinylamb_sql)
@@ -1420,7 +1404,6 @@ add_simple_test(executor/executor_test_part1.cpp
         executor/executor_test_part3.cpp
         executor/executor_test_part4.cpp
         executor/executor_test_part5.cpp)
-add_simple_test(executor/parallel_index_scan_test.cpp)
 add_simple_test(executor/relational_regression_test_part1.cpp
         TARGET relational_regression_test
         SOURCES
@@ -1441,7 +1424,6 @@ add_simple_test(executor/polar_adaptive_router_test.cpp)
 add_simple_test(executor/distinct_test.cpp)
 add_simple_test(executor/sort_collation_test.cpp)
 add_simple_test(executor/sort_shape_executor_test.cpp)
-add_simple_test(executor/grouped_aggregate_test.cpp)
 add_simple_test(executor/window_spill_test.cpp)
 add_simple_test(executor/window_coeval_test.cpp)
 add_simple_test(executor/detail/flat_int_key_map_test.cpp)
@@ -1450,7 +1432,6 @@ add_simple_test(executor/detail/work_table_index_test.cpp)
 add_simple_test(executor/detail/scan_filter_test.cpp)
 add_simple_test(executor/detail/planning_heuristics_test.cpp)
 add_simple_test(executor/vectorized_chunk_compactor_test.cpp)
-add_simple_test(executor/merge_append_test.cpp)
 add_simple_test(expression/function_call_test.cpp)
 add_simple_test(expression/json_text_test.cpp)
 add_simple_test(query/join_reduction_test.cpp)

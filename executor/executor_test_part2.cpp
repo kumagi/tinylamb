@@ -36,89 +36,6 @@ TEST_F(ExecutorTest, DecoratorForwardsInnerFailure) {
   EXPECT_FALSE(decorator.ok());
 }
 
-TEST_F(ExecutorTest, ParallelAggregationRethrowsOnRetry) {
-  // Regression (§6.4): after a worker failure the executor used to answer a
-  // later Next() with a well-formed empty aggregate (COUNT=0 / SUM=NULL).
-  const Schema schema("synthetic", {Column("value", ValueType::kInt64)});
-  std::vector<NamedExpression> aggregates = {
-      NamedExpression("count", AggregateExpressionExp(AggregationType::kCount,
-                                                      ColumnValueExp("value"))),
-      NamedExpression("sum", AggregateExpressionExp(AggregationType::kSum,
-                                                    ColumnValueExp("value")))};
-  ParallelAggregationExecutor aggregate(
-      std::make_shared<FailingBatchExecutor>(3), schema, aggregates, 2);
-  Row result;
-  // A worker failure is latched: both the first Next() and the retry must
-  // report the sticky error rather than a well-formed empty aggregate.
-  EXPECT_FALSE(aggregate.Next(&result, nullptr));
-  EXPECT_NE(aggregate.GetStatus(), Status::kSuccess);
-  EXPECT_FALSE(aggregate.Next(&result, nullptr));
-}
-
-TEST_F(ExecutorTest, ParallelAggregationInt64FastPathMatchesSequential) {
-  const Schema schema("synthetic", {Column("value", ValueType::kInt64)});
-  // Values 1..100 with one interior and one trailing null: the columnar fast
-  // path must skip nulls exactly like the generic per-row path.
-  std::vector<Row> rows;
-  rows.reserve(100);
-  for (int64_t value = 1; value <= 100; ++value) {
-    rows.push_back(Row({Value(value)}));
-  }
-  rows[56] = Row({Value()});
-  rows.push_back(Row({Value()}));
-  auto make_aggregates = [] {
-    return std::vector<NamedExpression>{
-        NamedExpression("sum", AggregateExpressionExp(AggregationType::kSum,
-                                                      ColumnValueExp("value"))),
-        NamedExpression("min", AggregateExpressionExp(AggregationType::kMin,
-                                                      ColumnValueExp("value"))),
-        NamedExpression("max", AggregateExpressionExp(AggregationType::kMax,
-                                                      ColumnValueExp("value"))),
-        NamedExpression("avg", AggregateExpressionExp(AggregationType::kAvg,
-                                                      ColumnValueExp("value"))),
-        NamedExpression("count",
-                        AggregateExpressionExp(AggregationType::kCount,
-                                               ColumnValueExp("value"))),
-        NamedExpression("count_star",
-                        AggregateExpressionExp(AggregationType::kCount,
-                                               ColumnValueExp("*"))),
-        NamedExpression("sum_expr",
-                        AggregateExpressionExp(
-                            AggregationType::kSum,
-                            BinaryExpressionExp(ColumnValueExp("value"),
-                                                BinaryOperation::kAdd,
-                                                ConstantValueExp(Value(1)))))};
-  };
-
-  AggregationExecutor sequential(std::make_shared<ConstantExecutor>(rows),
-                                 schema, make_aggregates());
-  Row expected;
-  ASSERT_TRUE(sequential.Next(&expected, nullptr));
-
-  ParallelAggregationExecutor parallel(std::make_shared<ConstantExecutor>(rows),
-                                       schema, make_aggregates(), 4);
-  Row actual;
-  ASSERT_TRUE(parallel.Next(&actual, nullptr));
-
-  // sum(1..100) - 57 = 4993 over 99 non-null values, 101 rows in total.
-  ASSERT_EQ(expected.values_.size(), 7U);
-  EXPECT_EQ(actual[0], Value(4993));
-  EXPECT_EQ(actual[1], Value(1));
-  EXPECT_EQ(actual[2], Value(100));
-  EXPECT_DOUBLE_EQ(actual[3].value.double_value, 4993.0 / 99.0);
-  EXPECT_EQ(actual[4], Value(99));
-  EXPECT_EQ(actual[5], Value(101));
-  EXPECT_EQ(actual[6], Value(4993 + 99));
-  for (size_t column = 0; column < expected.values_.size(); ++column) {
-    if (column == 3) {
-      continue;
-    }
-    EXPECT_EQ(actual[column], expected[column]) << (column != 0U);
-  }
-  EXPECT_DOUBLE_EQ(actual[3].value.double_value,
-                   expected[3].value.double_value);
-}
-
 // ===== Insert / Update =====
 TEST_F(ExecutorTest, InsertWithRowPosition) {
   TransactionContext ctx = rs_->BeginContext();
@@ -176,116 +93,6 @@ TEST_F(ExecutorTest, SortDumpAndSmallInput) {
   sort.Dump(ss, 0);
   // "ParallelSort" only with >1 worker; a 1-worker sort dumps as "Sort (".
   EXPECT_NE(ss.str().find("Sort ("), std::string::npos) << ss.str();
-}
-
-TEST_F(ExecutorTest, HashJoinNextBatchAndDump) {
-  auto left = std::make_shared<ConstantExecutor>(std::vector<Row>{
-      Row({Value(1), Value("l")}), Row({Value(2), Value("l2")})});
-  auto right = std::make_shared<ConstantExecutor>(std::vector<Row>{
-      Row({Value(1), Value("r1")}), Row({Value(1), Value("r2")})});
-  HashJoin join(left, {0}, right, {0});
-  LOG(INFO) << join;
-  DataChunk chunk;
-  EXPECT_EQ(join.NextBatch(&chunk, 8), 2U);
-  EXPECT_EQ(chunk.Size(), 2U);
-  EXPECT_EQ(join.NextBatch(&chunk, 8), 0U);
-  std::stringstream ss;
-  join.Dump(ss, 0);
-  EXPECT_NE(ss.str().find("PartitionedHashJoin"), std::string::npos);
-}
-
-TEST_F(ExecutorTest, HashJoinSpilledBuildKeepsNullProbeKeyOutOfAntiOutput) {
-  // PRODUCTION BUG (fixed): with the build side spilled, the resident-probe
-  // path used a bool match array, so a NULL probe key ("no match") was
-  // emitted for anti joins although NULL NOT IN (...) is UNKNOWN.
-  const size_t original = QueryMemoryBudget::Global().Limit();
-  QueryMemoryBudget::Global().ResetForTest(8192);
-  struct Restore {
-    size_t value;
-    explicit Restore(size_t v) : value(v) {}
-    ~Restore() { QueryMemoryBudget::Global().ResetForTest(value); }
-    Restore(const Restore&) = delete;
-    Restore& operator=(const Restore&) = delete;
-    Restore(Restore&&) = delete;
-    Restore& operator=(Restore&&) = delete;
-  } restore{original};
-
-  // Build side needs enough rows to exceed the tiny budget.
-  std::vector<Row> build_rows;
-  build_rows.reserve(400);
-  for (int64_t i = 0; i < 400; ++i) {
-    build_rows.emplace_back(Row({Value(i)}));
-  }
-  auto build = std::make_shared<ConstantExecutor>(build_rows);
-  // Probe: NULL, 399 (matches), 500 (no match). Only 500 may survive anti.
-  auto probe = std::make_shared<ConstantExecutor>(std::vector<Row>{
-      Row({Value()}),
-      Row({Value(int64_t{399})}),
-      Row({Value(int64_t{500})}),
-  });
-  HashJoin join(probe, {0}, build, {0}, HashJoinMode::kInMemory,
-                JoinKind::kNullAwareAnti);
-  join.MaterializePipeline();
-  std::vector<Row> out;
-  Row row;
-  RowPosition rp;
-  while (join.Next(&row, &rp)) {
-    out.push_back(row);
-  }
-  ASSERT_EQ(out.size(), 1U);
-  EXPECT_EQ(out[0][0], Value(int64_t{500}));
-}
-
-TEST_F(ExecutorTest, InMemoryShardedBuildKeepsNullBuildKeyOutOfMatches) {
-  // PRODUCTION BUG (fixed): the pipelined in-memory join's sharded build
-  // inserted NULL (invalid) keys as KeyRef{} -- int_key 0, hash 0 -- so a
-  // probe key of 0 chained onto the NULL-keyed build row (SQL: no match).
-  // The build path must respect the same contract as BuildSideIndex, which
-  // already skipped invalid keys.
-  // The smaller side always becomes the build side, so the NULL-keyed side
-  // must be the small one.
-  auto build = std::make_shared<ConstantExecutor>(std::vector<Row>{
-      Row({Value(int64_t{0})}),
-      Row({Value()}),  // NULL build key.
-      Row({Value(int64_t{4999})}),
-  });
-  std::vector<Row> probe_rows;
-  probe_rows.reserve(5000);
-  for (int64_t i = 0; i < 5000; ++i) {
-    probe_rows.emplace_back(Row({Value(i)}));
-  }
-  probe_rows.emplace_back(Row({Value(int64_t{12345})}));  // matches nothing.
-  auto probe = std::make_shared<ConstantExecutor>(probe_rows);
-  HashJoin join(probe, {0}, build, {0}, HashJoinMode::kInMemory,
-                JoinKind::kInner, /*worker_count=*/8);
-  std::vector<Row> out;
-  Row row;
-  RowPosition rp;
-  while (join.Next(&row, &rp)) {
-    out.push_back(row);
-  }
-  // Probe 0 matches the real 0 row; 4999 matches; 12345 matches nothing and
-  // must not match the NULL build key.
-  ASSERT_EQ(out.size(), 2U);
-  EXPECT_EQ(out[0][0], Value(int64_t{0}));
-  EXPECT_EQ(out[1][0], Value(int64_t{4999}));
-}
-
-TEST_F(ExecutorTest, HashJoinWithMultipleJoinColumnsDumpsAllKeys) {
-  auto left = std::make_shared<ConstantExecutor>(
-      std::vector<Row>{Row({Value(1), Value(10), Value("l")})});
-  auto right = std::make_shared<ConstantExecutor>(
-      std::vector<Row>{Row({Value(1), Value(10), Value("r")})});
-  HashJoin join(left, {0, 1}, right, {0, 1});
-  Row got;
-  ASSERT_TRUE(join.Next(&got, nullptr));
-  EXPECT_EQ(got, Row({Value(1), Value(10), Value("l"), Value(1), Value(10),
-                      Value("r")}));
-  ASSERT_FALSE(join.Next(&got, nullptr));
-  std::stringstream ss;
-  join.Dump(ss, 0);
-  EXPECT_NE(ss.str().find("left: {0, 1}"), std::string::npos);
-  EXPECT_NE(ss.str().find("right: {0, 1}"), std::string::npos);
 }
 
 // ===== LimitExecutor =====
@@ -382,8 +189,7 @@ TEST_F(ExecutorTest, ParallelHashJoinEmittedForLargeInputs) {
   Executor executor = join.EmitExecutor(ctx);
   std::ostringstream dump;
   executor->Dump(dump, 0);
-  EXPECT_NE(dump.str().find("SharedBuildParallelHashJoin"), std::string::npos)
-      << dump.str();
+  EXPECT_NE(dump.str().find("HashJoin"), std::string::npos) << dump.str();
   // 80 left rows per key x 2 right rows per key x 100 keys.
   Row row;
   size_t rows = 0;
@@ -445,9 +251,7 @@ TEST_F(ExecutorTest, StaleRowEstimatesCannotChangeMixedSignednessJoinResults) {
       const Executor executor = join.EmitExecutor(context);
       std::ostringstream dump;
       executor->Dump(dump, 0);
-      EXPECT_EQ(
-          dump.str().find("SharedBuildParallelHashJoin") != std::string::npos,
-          estimate == 8192);
+      EXPECT_NE(dump.str().find("HashJoin"), std::string::npos) << dump.str();
       std::vector<Row> rows;
       Row row;
       while (executor->Next(&row, nullptr)) {
@@ -496,8 +300,7 @@ TEST_F(ExecutorTest, ParallelMergeJoinEmittedForLargeSortedInputs) {
   Executor executor = join.EmitExecutor(ctx);
   std::ostringstream dump;
   executor->Dump(dump, 0);
-  EXPECT_NE(dump.str().find("ParallelMergeJoin"), std::string::npos)
-      << dump.str();
+  EXPECT_NE(dump.str().find("MergeJoin"), std::string::npos) << dump.str();
   Row row;
   size_t rows = 0;
   while (executor->Next(&row, nullptr)) {

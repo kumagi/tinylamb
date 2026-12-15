@@ -422,13 +422,6 @@ TEST_F(ExecutorTest, MinMaxWithNaNIsNaNAcrossPaths) {
   ASSERT_TRUE(serial.Next(&serial_result, nullptr));
   EXPECT_TRUE(std::isnan(serial_result[0].value.double_value));
   EXPECT_TRUE(std::isnan(serial_result[1].value.double_value));
-
-  ParallelAggregationExecutor parallel(make_src(), schema, make_aggregates(),
-                                       2);
-  Row parallel_result;
-  ASSERT_TRUE(parallel.Next(&parallel_result, nullptr));
-  EXPECT_TRUE(std::isnan(parallel_result[0].value.double_value));
-  EXPECT_TRUE(std::isnan(parallel_result[1].value.double_value));
 }
 
 TEST_F(ExecutorTest, VectorizedScanFilterProjectAggregatePipeline) {
@@ -832,37 +825,6 @@ TEST_F(ExecutorTest, MorselDrivenParallelScanSurfacesDeferredRowErrors) {
   EXPECT_EQ(tinylamb::Status::kSuccess, reader.txn_.PreCommit());
 }
 
-TEST_F(ExecutorTest, ThreadLocalAggregationMergesPartialAndDistinctStates) {
-  const Schema schema("synthetic", {Column("value", ValueType::kInt64)});
-  auto input = std::make_shared<SyntheticBatchExecutor>(10000);
-  std::vector<NamedExpression> aggregates = {
-      NamedExpression("count", AggregateExpressionExp(AggregationType::kCount,
-                                                      ColumnValueExp("value"))),
-      NamedExpression("sum", AggregateExpressionExp(AggregationType::kSum,
-                                                    ColumnValueExp("value"))),
-      NamedExpression("avg", AggregateExpressionExp(AggregationType::kAvg,
-                                                    ColumnValueExp("value"))),
-      NamedExpression("min", AggregateExpressionExp(AggregationType::kMin,
-                                                    ColumnValueExp("value"))),
-      NamedExpression("max", AggregateExpressionExp(AggregationType::kMax,
-                                                    ColumnValueExp("value"))),
-      NamedExpression("distinct_count",
-                      AggregateExpressionExp(AggregationType::kCount,
-                                             ColumnValueExp("value"), true))};
-  ParallelAggregationExecutor aggregate(input, schema, std::move(aggregates),
-                                        4);
-
-  Row result;
-  ASSERT_TRUE(aggregate.Next(&result, nullptr));
-  EXPECT_EQ(result[0], Value(10000));
-  EXPECT_EQ(result[1], Value(495000));
-  EXPECT_EQ(result[2], Value(49.5));
-  EXPECT_EQ(result[3], Value(0));
-  EXPECT_EQ(result[4], Value(99));
-  EXPECT_EQ(result[5], Value(100));
-  EXPECT_FALSE(aggregate.Next(&result, nullptr));
-}
-
 TEST_F(ExecutorTest, ParallelSortPreservesOrderAndStableTies) {
   const Schema schema("synthetic", {Column("value", ValueType::kInt64)});
   auto input = std::make_shared<SyntheticBatchExecutor>(10000);
@@ -1010,58 +972,6 @@ TEST_F(ExecutorTest, DistinctOverFullScanPreservesRowsAndPositions) {
   std::stringstream ss;
   distinct.Dump(ss, 0);
   EXPECT_NE(ss.str().find("Distinct"), std::string::npos);
-}
-
-// ===== CrossJoin =====
-TEST_F(ExecutorTest, CrossJoinProducesCartesianProduct) {
-  auto left = std::make_shared<ConstantExecutor>(
-      std::vector<Row>{Row({Value(1)}), Row({Value(2)})});
-  auto right = std::make_shared<ConstantExecutor>(
-      std::vector<Row>{Row({Value("a")}), Row({Value("b")})});
-  CrossJoin join(left, right);
-  std::unordered_set<Row> expected(
-      {Row({Value(1), Value("a")}), Row({Value(1), Value("b")}),
-       Row({Value(2), Value("a")}), Row({Value(2), Value("b")})});
-  Row got;
-  RowPosition pos;
-  size_t count = 0;
-  while (join.Next(&got, &pos)) {
-    ASSERT_NE(expected.find(got), expected.end());
-    ++count;
-  }
-  EXPECT_EQ(count, 4U);
-  std::stringstream ss;
-  join.Dump(ss, 0);
-  EXPECT_NE(ss.str().find("CrossJoin"), std::string::npos);
-}
-
-TEST_F(ExecutorTest, CrossJoinEmptyRightSideYieldsNoRows) {
-  auto left = std::make_shared<ConstantExecutor>(
-      std::vector<Row>{Row({Value(1)}), Row({Value(2)})});
-  auto right = std::make_shared<ConstantExecutor>(std::vector<Row>{});
-  CrossJoin join(left, right);
-  Row got;
-  RowPosition pos;
-  ASSERT_FALSE(join.Next(&got, &pos));
-}
-
-TEST_F(ExecutorTest, CrossJoinEmptyLeftSideYieldsNoRows) {
-  auto left = std::make_shared<ConstantExecutor>(std::vector<Row>{});
-  auto right = std::make_shared<ConstantExecutor>(
-      std::vector<Row>{Row({Value("a")}), Row({Value("b")})});
-  CrossJoin join(left, right);
-  Row got;
-  ASSERT_FALSE(join.Next(&got, nullptr));
-}
-
-TEST_F(ExecutorTest, CrossJoinBothSidesEmptyYieldsNoRows) {
-  auto left = std::make_shared<ConstantExecutor>(std::vector<Row>{});
-  auto right = std::make_shared<ConstantExecutor>(std::vector<Row>{});
-  CrossJoin join(left, right);
-  Row got;
-  DataChunk chunk;
-  ASSERT_FALSE(join.Next(&got, nullptr));
-  EXPECT_EQ(join.NextBatch(&chunk, 8), 0U);
 }
 
 // ===== DeleteExecutor =====
@@ -1409,93 +1319,6 @@ TEST_F(ExecutorTest, ParallelScanSplitsLargeChunksWhenAskedSmallBatches) {
   EXPECT_EQ(total, static_cast<size_t>(kRows));
   EXPECT_GT(batches, 10U);
   ASSERT_SUCCESS(reader.txn_.PreCommit());
-}
-
-// ===== ParallelAggregationExecutor =====
-TEST_F(ExecutorTest, ParallelAggregationCountStarAndExpressionChild) {
-  const Schema schema("synthetic", {Column("value", ValueType::kInt64)});
-  auto input = std::make_shared<SyntheticBatchExecutor>(100);
-  std::vector<NamedExpression> aggregates = {
-      NamedExpression(
-          "count_star",
-          AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*"))),
-      NamedExpression("sum_plus_one",
-                      AggregateExpressionExp(
-                          AggregationType::kSum,
-                          BinaryExpressionExp(ColumnValueExp("value"),
-                                              BinaryOperation::kAdd,
-                                              ConstantValueExp(Value(1)))))};
-  ParallelAggregationExecutor aggregate(input, schema, std::move(aggregates),
-                                        2);
-  Row result;
-  ASSERT_TRUE(aggregate.Next(&result, nullptr));
-  EXPECT_EQ(result[0], Value(100));
-  EXPECT_EQ(result[1], Value(5050));
-  EXPECT_FALSE(aggregate.Next(&result, nullptr));
-}
-
-TEST_F(ExecutorTest, ParallelAggregationRespectsWhereFilter) {
-  // PRODUCTION BUG (fixed): the typed fast paths (row count / column scan)
-  // ignored an aggregate's FILTER(WHERE) predicate, so a pushed-down filter
-  // silently over-counted. The generic path must apply it.
-  const Schema schema("synthetic", {Column("value", ValueType::kInt64)});
-  auto input = std::make_shared<SyntheticBatchExecutor>(100);  // values 0..99
-  auto sum = std::make_shared<AggregateExpression>(AggregationType::kSum,
-                                                   ColumnValueExp("value"));
-  sum->SetWhereFilter(BinaryExpressionExp(ColumnValueExp("value"),
-                                          BinaryOperation::kGreaterThan,
-                                          ConstantValueExp(Value(50))));
-  std::vector<NamedExpression> aggregates = {
-      NamedExpression("sum_gt_50", std::move(sum))};
-  ParallelAggregationExecutor aggregate(input, schema, std::move(aggregates),
-                                        2);
-  Row result;
-  ASSERT_TRUE(aggregate.Next(&result, nullptr));
-  // SyntheticBatchExecutor yields 0..99; value > 50 keeps 51..99 = 3675
-  // (the unfiltered sum would be 4950).
-  EXPECT_EQ(result[0], Value(3675));
-}
-
-TEST_F(ExecutorTest, ParallelAggregationAverageOverEmptyInput) {
-  const Schema schema("synthetic", {Column("value", ValueType::kInt64)});
-  auto input = std::make_shared<ConstantExecutor>(std::vector<Row>{});
-  std::vector<NamedExpression> aggregates = {NamedExpression(
-      "avg",
-      AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("value")))};
-  ParallelAggregationExecutor aggregate(input, schema, std::move(aggregates),
-                                        2);
-  Row result;
-  ASSERT_TRUE(aggregate.Next(&result, nullptr));
-  EXPECT_TRUE(result[0].IsNull());
-}
-
-TEST_F(ExecutorTest, ParallelAggregationNextBatchAndDump) {
-  const Schema schema("synthetic", {Column("value", ValueType::kInt64)});
-  auto input = std::make_shared<SyntheticBatchExecutor>(50);
-  std::vector<NamedExpression> aggregates = {NamedExpression(
-      "count", AggregateExpressionExp(AggregationType::kCount,
-                                      ColumnValueExp("value")))};
-  ParallelAggregationExecutor aggregate(input, schema, std::move(aggregates),
-                                        3);
-  LOG(INFO) << aggregate;
-  DataChunk chunk;
-  EXPECT_EQ(aggregate.NextBatch(&chunk, 8), 1U);
-  EXPECT_EQ(chunk.RowAt(0)[0], Value(50));
-  EXPECT_EQ(aggregate.NextBatch(&chunk, 8), 0U);
-}
-
-TEST_F(ExecutorTest, ParallelAggregationMissingColumnThrows) {
-  const Schema schema("synthetic", {Column("value", ValueType::kInt64)});
-  auto input =
-      std::make_shared<ConstantExecutor>(std::vector<Row>{Row({Value(2)})});
-  std::vector<NamedExpression> aggregates = {NamedExpression(
-      "sum_missing", AggregateExpressionExp(AggregationType::kSum,
-                                            ColumnValueExp("missing")))};
-  ParallelAggregationExecutor aggregate(input, schema, std::move(aggregates),
-                                        2);
-  Row result;
-  EXPECT_FALSE(aggregate.Next(&result, nullptr));
-  EXPECT_NE(aggregate.GetStatus(), Status::kSuccess);
 }
 
 }  // namespace tinylamb

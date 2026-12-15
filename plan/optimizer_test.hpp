@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/join_kind.hpp"
 #include "common/log_message.hpp"
 #include "common/platform/random.hpp"
 #include "common/random_string.hpp"
@@ -41,7 +42,7 @@
 #include "executor/constant_executor.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/executor_base.hpp"
-#include "executor/hash_join.hpp"
+#include "executor/hash_join_mode.hpp"
 #include "executor/update.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"

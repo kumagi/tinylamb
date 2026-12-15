@@ -1,30 +1,17 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- * Licensed under the Apache License, Version 2.0.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "index_scan_plan.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <limits>
-#include <optional>
 #include <ostream>
+#include <ranges>
 #include <sstream>
-#include <string>
 #include <string_view>
 #include <unordered_map>
-#include <utility>
-#include <vector>
 
-#include "common/constants.hpp"
-#include "database/transaction_context.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
-#include "expression/expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
@@ -32,591 +19,412 @@
 #include "index/index.hpp"
 #include "plan/index_skip_scan_plan.hpp"
 #include "table/table.hpp"
-#include "type/collation.hpp"
-#include "type/column_name.hpp"
-#include "type/type.hpp"
-#include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
 
-bool IntConstant(const Expression& expression, int64_t* value) {
-  if (!expression || expression->Type() != TypeTag::kConstantValue) {
-    return false;
-  }
-  const Value constant = expression->AsConstantValue().GetValue();
-  if (constant.type != ValueType::kInt64) {
-    return false;
-  }
-  *value = constant.value.int_value;
-  return true;
+namespace rg = std::ranges;
+using BO = BinaryOperation;
+using Bools = std::vector<bool>;
+using CN = ColumnName;
+using Cols = std::vector<CN>;
+using Expr = Expression;
+using Exprs = std::vector<Expr>;
+using OptBools = std::vector<std::optional<bool>>;
+using TT = TypeTag;
+using Vals = std::vector<Value>;
+using KeyRange = std::pair<Vals, Vals>;
+using VT = ValueType;
+
+constexpr auto kCi = static_cast<uint8_t>(Collation::kCaseInsensitive);
+constexpr auto kBin = static_cast<uint8_t>(Collation::kBinary);
+double ToD(auto x) { return static_cast<double>(x); }
+size_t ToSz(auto x) { return static_cast<size_t>(x); }
+slot_t ToSlot(auto x) { return static_cast<slot_t>(x); }
+bool IsComp(VT t) { return t == VT::kArray || t == VT::kStruct; }
+bool IsCi(const Column& c) { return c.GetCollation() == kCi; }
+bool IsCol(const Expr& e) { return e && e->Type() == TT::kColumnValue; }
+const CN& AsCol(const Expr& e) { return e->AsColumnValue().GetColumnName(); }
+const Value* BoundConst(const Expr& e) {
+  return (e && e->Type() == TT::kConstantValue)
+             ? &e->AsConstantValue().GetValue()
+             : nullptr;
+}
+bool IsBinVc(const Schema& sc, const Index& idx, size_t k) {
+  const Column& c = sc.GetColumn(idx.sc_.key_[k]);
+  return c.Type() == VT::kVarChar && !c.IsInterval() && !IsCi(c) &&
+         idx.sc_.KeyCollation(k) != Collation::kCaseInsensitive;
+}
+bool KeyPinned(const Vals& lo, const Vals& hi, size_t k) {
+  return k < lo.size() && k < hi.size() && !lo[k].IsNull() && !hi[k].IsNull() &&
+         lo[k] == hi[k] &&
+         !(lo[k].type == VT::kDouble && std::isnan(lo[k].value.double_value));
+}
+bool PrefixPinned(const Vals& lo, const Vals& hi, size_t n) {
+  return rg::all_of(std::views::iota(size_t{0}, n),
+                    [&](size_t k) { return KeyPinned(lo, hi, k); });
+}
+size_t FindKeyPos(const Schema& sc, const Index& idx, const CN& name) {
+  const auto& ks = idx.sc_.key_;
+  const auto it =
+      rg::find_if(ks, [&](slot_t s) { return sc.GetColumn(s).Name() == name; });
+  return ToSz(it - ks.begin());
+}
+bool ColMatches(const CN& req, const CN& prov, std::string_view rel) {
+  const std::string_view r = prov.schema.empty() ? rel : prov.schema;
+  return req.name == prov.name && (req.schema.empty() || req.schema == r);
+}
+bool AllUniquePts(const Index& idx, const std::vector<KeyRange>& rs) {
+  return idx.IsUnique() && rg::all_of(rs, [&](const auto& r) {
+           return r.first.size() == idx.sc_.key_.size() && r.first == r.second;
+         });
 }
 
-bool AffineColumn(const Expression& expression, const ColumnName& target,
-                  int64_t* multiplier) {  // NOLINT(misc-no-recursion)
-  if (!expression) {
-    return false;
-  }
-  if (expression->Type() == TypeTag::kColumnValue) {
-    const ColumnName& column = expression->AsColumnValue().GetColumnName();
-    if (multiplier != nullptr) {
-      *multiplier = 1;  // bare column leaves the affine multiplier at 1
+bool AffineCol(const Expr& e, const CN& tgt, int64_t* mult) {
+  if (IsCol(e)) {
+    if (mult != nullptr) {
+      *mult = 1;
     }
-    return !(column.name != target.name || column.schema != target.schema);
+    return AsCol(e) == tgt;
   }
-  if (expression->Type() != TypeTag::kBinaryExp) {
+  if (!e || e->Type() != TT::kBinaryExp) {
     return false;
   }
-  const auto& binary = expression->AsBinaryExpression();
-  int64_t constant = 0;
-  // `k + c` / `k - c` would need an overflow-proof ordered mapping. The
-  // constant used to be read and discarded, so a wrapped value could be
-  // treated as still index-ordered; decline the shortcut and keep the sort.
-  if (binary.Op() == BinaryOperation::kAdd ||
-      binary.Op() == BinaryOperation::kSubtract) {
-    return false;
-  }
-  if (binary.Op() == BinaryOperation::kMultiply &&
-      IntConstant(binary.Right(), &constant)) {
-    if (!AffineColumn(binary.Left(), target, multiplier)) {
-      return false;
-    }
-    return !__builtin_mul_overflow(*multiplier, constant, multiplier);
-  }
-  return false;
+  const auto& b = e->AsBinaryExpression();
+  const Value* rhs = b.Op() == BO::kMultiply ? BoundConst(b.Right()) : nullptr;
+  return rhs && rhs->type == VT::kInt64 && AffineCol(b.Left(), tgt, mult) &&
+         !__builtin_mul_overflow(*mult, rhs->value.int_value, mult);
 }
 
-bool OrderMatches(const std::vector<ColumnName>& provided, bool scan_ascending,
-                  const std::vector<Expression>& expressions,
-                  const std::vector<bool>& ascending,
-                  const std::vector<std::optional<bool>>& nulls_first,
-                  const Schema& schema) {
-  const std::string_view scan_relation = schema.Name();
-  if (provided.empty() || expressions.empty() ||
-      expressions.size() != ascending.size() ||
-      expressions.size() > provided.size()) {
+bool OrderMatches(const Cols& prov, bool sasc, const Exprs& exprs,
+                  const Bools& asc, const OptBools& nf, size_t skip,
+                  const Schema& sc) {
+  const size_t rem = exprs.size() - skip;
+  if (prov.empty() || rem == 0 || rem > prov.size()) {
     return false;
   }
-  for (size_t i = 0; i < expressions.size(); ++i) {
-    if (expressions[i] == nullptr) {
+  for (size_t i = 0; i < rem; ++i) {
+    const size_t j = skip + i;
+    const bool rnf = j < nf.size() ? nf[j].value_or(asc[j]) : asc[j];
+    if (!exprs[j] || rnf != sasc) {
       return false;
     }
-    // Index keys use memcomparable byte order with NULL encoded smallest, so
-    // a forward scan yields NULLS FIRST and a reverse scan NULLS LAST
-    // (affine post-projection moves values but not the NULL position).
-    const bool requested = i < nulls_first.size()
-                               ? nulls_first[i].value_or(ascending[i])
-                               : ascending[i];
-    if (requested != scan_ascending) {
-      return false;
-    }
-    if (expressions[i]->Type() == TypeTag::kColumnValue) {
-      const ColumnName& column =
-          expressions[i]->AsColumnValue().GetColumnName();
-      // `provided[i]` names a column of the scanned table; when it is
-      // unqualified the scan's own relation is implied. A request naming a
-      // different relation's column with the same bare name is *not* in
-      // index order, even though the names match. An unqualified request is
-      // resolved to the scanned table, so only reject when the request names
-      // a relation and it is not the provided (or implied scan) relation.
-      const std::string_view provided_relation =
-          provided[i].schema.empty() ? scan_relation
-                                     : std::string_view(provided[i].schema);
-      if (column.name != provided[i].name ||
-          (!column.schema.empty() && column.schema != provided_relation) ||
-          ascending[i] != scan_ascending) {
+    if (exprs[j]->Type() == TT::kColumnValue) {
+      if (asc[j] != sasc || !ColMatches(AsCol(exprs[j]), prov[i], sc.Name())) {
         return false;
       }
       continue;
     }
-    // A pure scaling expression (`k * c`) with a non-zero right-hand integer
-    // constant multiplier preserves index order (or reverses it when negative),
-    // but only when the underlying column is numeric (STRING/DATE/etc. fail
-    // multiplication at evaluation time and must not elide the sort).
-    // Unary negation (`-k`) and additive offsets (`k + c` / `k - c`) are
-    // rejected in AffineColumn (the latter because signed overflow can wrap
-    // and break order).
-    const int col_offset = schema.Offset(provided[i]);
-    if (col_offset < 0) {
-      return false;
-    }
-    const ValueType col_type = schema.GetColumn(col_offset).Type();
-    if (col_type != ValueType::kInt64 && col_type != ValueType::kDouble) {
-      return false;
-    }
-    int64_t multiplier = 1;
-    if (!AffineColumn(expressions[i], provided[i], &multiplier) ||
-        multiplier == 0) {
-      return false;
-    }
-    // Integer multiplication (`k * c` for c != 1, including `k * -1` on
-    // INT64_MIN) can raise an overflow error at evaluation time; eliding the
-    // sort would suppress that error.
-    if (col_type == ValueType::kInt64 && multiplier != 1) {
-      return false;
-    }
-    const bool expression_ascending =
-        multiplier > 0 ? scan_ascending : !scan_ascending;
-    if (ascending[i] != expression_ascending) {
+    const int off = sc.Offset(prov[i]);
+    const VT t = off >= 0 ? sc.GetColumn(off).Type() : VT::kNull;
+    int64_t m = 1;
+    if ((t != VT::kInt64 && t != VT::kDouble) ||
+        !AffineCol(exprs[j], prov[i], &m) || m == 0 ||
+        (t == VT::kInt64 && m != 1) || asc[j] != (m > 0 ? sasc : !sasc)) {
       return false;
     }
   }
   return true;
 }
 
-TableStatistics IndexRangeStats(const TableStatistics& source,
-                                const Index& index,
-                                const std::vector<Value>& begin_key,
-                                const std::vector<Value>& end_key) {
-  TableStatistics result = source;
-  size_t equality_rows = result.Rows();
-  size_t equality_keys = 0;
-  const size_t key_count = std::max(begin_key.size(), end_key.size());
-  for (size_t i = 0; i < key_count; ++i) {
-    if (i >= index.sc_.key_.size()) {
-      break;
-    }
-    const Value lower = i < begin_key.size() ? begin_key[i] : Value();
-    const Value upper = i < end_key.size() ? end_key[i] : Value();
-    const size_t before_rows = result.Rows();
-    result =
-        result.TransformBy(static_cast<int>(index.sc_.key_[i]), lower, upper);
-    if (lower.IsNull() && !upper.IsNull() &&
-        static_cast<size_t>(index.sc_.key_[i]) < source.Columns() &&
-        source.Rows() > 0) {
-      const ColumnStats& col_stats = source.Column(index.sc_.key_[i]);
-      if (!col_stats.Unmeasured() && col_stats.NullCount() > 0) {
-        // Memcomparable index keys place NULLs first, so an unbounded-low
-        // seek [..upper] also visits NULL entries on this key column.
-        const double null_fraction =
-            static_cast<double>(col_stats.NullCount()) /
-            static_cast<double>(source.Rows());
-        const auto null_rows = static_cast<size_t>(
-            std::ceil(static_cast<double>(before_rows) * null_fraction));
-        const size_t total_rows =
-            std::min(before_rows, result.Rows() + null_rows);
-        if (total_rows > result.Rows()) {
-          result = result.ScaleCardinality(total_rows);
-        }
+TableStatistics IndexRangeStats(const TableStatistics& src, const Index& idx,
+                                const Vals& beg, const Vals& end) {
+  TableStatistics res = src;
+  size_t eq_rows = res.Rows(), eq_keys = 0;
+  const size_t n =
+      std::min(idx.sc_.key_.size(), std::max(beg.size(), end.size()));
+  for (size_t i = 0; i < n; ++i) {
+    const slot_t s = idx.sc_.key_[i];
+    const Value lo = i < beg.size() ? beg[i] : Value();
+    const Value hi = i < end.size() ? end[i] : Value();
+    const size_t before = res.Rows();
+    res = res.TransformBy(static_cast<int>(s), lo, hi);
+    if (lo.IsNull() && !hi.IsNull() && ToSz(s) < src.Columns() &&
+        src.Rows() > 0 && !src.Column(s).Unmeasured() &&
+        src.Column(s).NullCount() > 0) {
+      const size_t nulls = ToSz(std::ceil(
+          ToD(before) * (ToD(src.Column(s).NullCount()) / ToD(src.Rows()))));
+      if (const size_t tot = std::min(before, res.Rows() + nulls);
+          tot > res.Rows()) {
+        res = res.ScaleCardinality(tot);
       }
     }
-    if (!lower.IsNull() && !upper.IsNull() && lower == upper) {
-      equality_rows = result.Rows();
-      ++equality_keys;
+    if (!lo.IsNull() && !hi.IsNull() && lo == hi) {
+      eq_rows = res.Rows();
+      ++eq_keys;
     }
   }
-  // The halfway blend corrects a key AFTER an equality prefix: the prefix
-  // already pinned the row count its own NDV implies, and the deeper key's
-  // independent-range transform under-counts those rows. A LEADING range key
-  // has no such anchor -- blending toward the source row count just halves
-  // the range's real selectivity (e.g. a 30% range read as 60%) and wrongly
-  // prices the index out against a full scan.
-  if (equality_keys != 0) {
-    if (result.Rows() < equality_rows) {
-      const size_t difference = equality_rows - result.Rows();
-      const size_t estimate =
-          equality_rows - (difference / 2) - (difference % 2);
-      result = result.ScaleCardinality(estimate);
-    } else if (result.Rows() > equality_rows) {
-      // A range key *after* an equality prefix can round the estimate above
-      // its own anchor. Such a range cannot actually match more rows than the
-      // pinned prefix, so cap it instead of letting the cost depend on the
-      // order the selectivity heuristic visited the keys.
-      result = result.ScaleCardinality(equality_rows);
-    }
+  if (eq_keys != 0 && res.Rows() != eq_rows) {
+    const size_t d = res.Rows() < eq_rows ? eq_rows - res.Rows() : 0;
+    res = res.ScaleCardinality(d > 0 ? eq_rows - (d / 2) - (d % 2) : eq_rows);
   }
-  return result;
+  return res;
 }
 
-double PrefixFrequency(const TableStatistics& statistics, const Index& index,
-                       const std::vector<Value>& key) {
-  if (statistics.Rows() == 0 || key.empty()) {
+double PrefixFreq(const TableStatistics& st, const Index& idx, const Vals& k) {
+  if (st.Rows() == 0 || k.empty()) {
     return 0.0;
   }
-  auto rows = static_cast<double>(statistics.Rows());
-  const size_t prefix_size = std::min(key.size(), index.sc_.key_.size());
-  for (size_t i = 0; i < prefix_size; ++i) {
-    const slot_t slot = index.sc_.key_[i];
-    if (slot >= statistics.Columns() || key[i].IsNull()) {
+  double rows = ToD(st.Rows());
+  for (size_t i = 0; i < std::min(k.size(), idx.sc_.key_.size()); ++i) {
+    const slot_t s = idx.sc_.key_[i];
+    if (s >= st.Columns() || k[i].IsNull() ||
+        st.Column(s).NonNullCount() == 0) {
       return 0.0;
     }
-    const ColumnStats& column = statistics.Column(slot);
-    if (column.NonNullCount() == 0) {
-      rows = 0.0;
-      break;
-    }
-    const double frequency = column.EstimateEqual(key[i]);
-    const double selectivity =
-        frequency / static_cast<double>(column.NonNullCount());
-    rows *= std::clamp(selectivity, 0.0, 1.0);
+    const auto& c = st.Column(s);
+    rows *= std::clamp(c.EstimateEqual(k[i]) / ToD(c.NonNullCount()), 0.0, 1.0);
   }
-  return std::min(rows, static_cast<double>(statistics.Rows()));
+  return std::min(rows, ToD(st.Rows()));
 }
 
-size_t PointUnionRows(
-    const TableStatistics& statistics, const Index& index,
-    const std::vector<std::pair<std::vector<Value>, std::vector<Value>>>&
-        ranges) {
-  if (statistics.Rows() == 0 || ranges.empty()) {
-    return 0;
-  }
-  // One row per range is only justified for *point* ranges. A full-key range
-  // produced by another source may be a genuine interval on a unique index
-  // (identity is keyed by the whole key, not by the range width), so fall back
-  // to the frequency estimate unless begin == end for every range.
-  if (index.IsUnique() &&
-      std::ranges::all_of(ranges, [&index](const auto& range) {
-        return range.first.size() == index.sc_.key_.size() &&
-               range.first == range.second;
-      })) {
-    return ranges.size();
+size_t PointUnionRows(const TableStatistics& st, const Index& idx,
+                      const std::vector<KeyRange>& rs) {
+  if (st.Rows() == 0 || rs.empty() || AllUniquePts(idx, rs)) {
+    return (st.Rows() == 0 || rs.empty()) ? 0 : rs.size();
   }
   double rows = 0.0;
-  for (const auto& range : ranges) {
-    rows += PrefixFrequency(statistics, index, range.first);
+  for (const auto& r : rs) {
+    rows += PrefixFreq(st, idx, r.first);
   }
-  return static_cast<size_t>(std::ceil(rows));
+  return ToSz(std::ceil(rows));
 }
 
-TableStatistics PointUnionStats(
-    const TableStatistics& statistics, const Index& index,
-    const std::vector<std::pair<std::vector<Value>, std::vector<Value>>>&
-        ranges) {
-  return statistics.ScaleCardinality(PointUnionRows(statistics, index, ranges));
-}
-
-}  // namespace
-
-IndexScanPlan::IndexScanPlan(
-    const Table& table, const Index& index, const TableStatistics& ts,
-    std::vector<Value> begin_key, std::vector<Value> end_key, bool ascending,
-    Expression where, std::vector<ColumnName> provided_order, bool lock_rows,
-    bool wait_for_write_intent, size_t limit_hint)
-    : table_(table),
-      index_(index),
-      stats_(begin_key.empty() && end_key.empty()
-                 ? ts
-                 : IndexRangeStats(ts, index, begin_key, end_key)),
-      begin_key_(std::move(begin_key)),
-      end_key_(std::move(end_key)),
-      ascending_(ascending),
-      lock_rows_(lock_rows),
-      wait_for_write_intent_(wait_for_write_intent),
-      limit_hint_(limit_hint),
-      where_(std::move(where)),
-      provided_order_(std::move(provided_order)) {}
-
-IndexScanPlan::IndexScanPlan(
-    const Table& table, const Index& index, const TableStatistics& ts,
-    std::vector<std::pair<std::vector<Value>, std::vector<Value>>> ranges,
-    bool ascending, Expression where, std::vector<ColumnName> provided_order,
-    bool lock_rows, bool wait_for_write_intent)
-    : table_(table),
-      index_(index),
-      stats_(PointUnionStats(ts, index, ranges)),
-      begin_key_(),
-      end_key_(),
-      point_ranges_(std::move(ranges)),
-      ascending_(ascending),
-      lock_rows_(lock_rows),
-      wait_for_write_intent_(wait_for_write_intent),
-      where_(std::move(where)),
-      provided_order_(std::move(provided_order)) {}
-
-// EmitExecutor lives in the relational factory
-// (executor/relational_factory.cpp).
-
-const Schema& IndexScanPlan::GetSchema() const { return table_.GetSchema(); }
-
-size_t IndexScanPlan::AccessRowCount() const { return EmitRowCount(); }
-
-size_t IndexScanPlan::EmitRowCount() const {
-  if (!point_ranges_.empty()) {
-    if (index_.IsUnique() && begin_key_.empty() &&
-        std::ranges::all_of(point_ranges_, [this](const auto& range) {
-          return range.first.size() == index_.sc_.key_.size() &&
-                 range.first == range.second;
-        })) {
-      return point_ranges_.size();
-    }
-    return stats_.Rows();
-  }
-  if (index_.IsUnique() && begin_key_ == end_key_ &&
-      begin_key_.size() == index_.sc_.key_.size()) {
-    return 1;
-  }
-  return stats_.Rows();
-}
-
-bool IndexScanPlan::DoubleKeyOrderIsSound() const noexcept {
-  if (provided_order_.empty() || index_.sc_.key_.empty()) {
-    return true;
-  }
-  // The NaN-freedom checks below only inspect the FIRST order key. With a
-  // composite ORDER BY, a NaN in a later DOUBLE key would break the
-  // canonical (NaN-before-numbers) order even when this key is bounded;
-  // stay conservative and let the parent keep its Sort.
-  if (provided_order_.size() > 1) {
-    return false;
-  }
-  size_t key_pos = index_.sc_.key_.size();
-  for (size_t k = 0; k < index_.sc_.key_.size(); ++k) {
-    if (table_.GetSchema().GetColumn(index_.sc_.key_[k]).Name() ==
-        provided_order_.front()) {
-      key_pos = k;
-      break;
-    }
-  }
-  if (key_pos == index_.sc_.key_.size()) {
-    return false;
-  }
-  if (table_.GetSchema().GetColumn(index_.sc_.key_[key_pos]).Type() !=
-      ValueType::kDouble) {
-    return true;
-  }
-  // A finite upper bound on that key excludes NaN: memcomparable NaN sorts
-  // above every finite value and +inf, so an unbounded scan (or a bound that
-  // could itself be NaN) must not advertise ORDER BY compatibility.
-  const auto finite_bound = [&](const std::vector<Value>& key) {
-    return key.size() > key_pos && key[key_pos].type == ValueType::kDouble &&
-           std::isfinite(key[key_pos].value.double_value);
-  };
-  bool prefix_equality_pinned = true;
-  for (size_t k = 0; k < key_pos; ++k) {
-    if (k >= begin_key_.size() || k >= end_key_.size() ||
-        begin_key_[k].IsNull() || begin_key_[k] != end_key_[k] ||
-        (begin_key_[k].type == ValueType::kDouble &&
-         std::isnan(begin_key_[k].value.double_value))) {
-      prefix_equality_pinned = false;
-      break;
-    }
-  }
-  if (prefix_equality_pinned && !end_key_.empty() && finite_bound(end_key_)) {
-    return true;
-  }
-  const auto range_pinned = [&](const auto& r) {
-    for (size_t k = 0; k < key_pos; ++k) {
-      if (k >= r.first.size() || k >= r.second.size() || r.first[k].IsNull() ||
-          r.first[k] != r.second[k] ||
-          (r.first[k].type == ValueType::kDouble &&
-           std::isnan(r.first[k].value.double_value))) {
-        return false;
-      }
-    }
-    return finite_bound(r.second);
-  };
-  if (!point_ranges_.empty() &&
-      std::ranges::all_of(point_ranges_, range_pinned)) {
-    return true;
-  }
-  // ANALYZE ranks NaN before every number, so a finite lowest boundary value
-  // proves the column has no NaN. TableStatistics is generation-gated, so a
-  // later row mutation invalidates the proof with the cached stats.
-  // Statistics may be older than a newly added index key column: never prove
-  // an order from a column the snapshot does not describe.
-  if (static_cast<size_t>(index_.sc_.key_[key_pos]) >= stats_.Columns()) {
-    return false;
-  }
-  const ColumnStats& col = stats_.Column(index_.sc_.key_[key_pos]);
-  if (col.Unmeasured()) {
-    return false;
-  }
-  if (col.NonNullCount() == 0) {
-    return true;
-  }
-  const auto& lowest = col.LowestValues();
-  return !lowest.empty() && lowest.front().value.type == ValueType::kDouble &&
-         std::isfinite(lowest.front().value.value.double_value);
-}
-
-bool IndexScanPlan::VarCharKeyOrderIsSound(size_t expr_count) const noexcept {
-  if (provided_order_.empty() || index_.sc_.key_.empty() || expr_count == 0) {
-    return true;
-  }
-  const auto is_binary_varchar = [&](size_t k) {
-    const Column& col = table_.GetSchema().GetColumn(index_.sc_.key_[k]);
-    return col.Type() == ValueType::kVarChar && !col.IsInterval() &&
-           col.GetCollation() !=
-               static_cast<uint8_t>(Collation::kCaseInsensitive) &&
-           index_.sc_.KeyCollation(k) != Collation::kCaseInsensitive;
-  };
-  const size_t checked = std::min(expr_count, provided_order_.size());
-  for (size_t i = 1; i < checked; ++i) {
-    size_t pos = index_.sc_.key_.size();
-    for (size_t k = 0; k < index_.sc_.key_.size(); ++k) {
-      if (table_.GetSchema().GetColumn(index_.sc_.key_[k]).Name() ==
-          provided_order_[i]) {
-        pos = k;
-        break;
-      }
-    }
-    if (pos == index_.sc_.key_.size() ||
-        (HasComplianceEnumRanks() && is_binary_varchar(pos))) {
-      return false;
-    }
-  }
-  size_t key_pos = index_.sc_.key_.size();
-  for (size_t k = 0; k < index_.sc_.key_.size(); ++k) {
-    if (table_.GetSchema().GetColumn(index_.sc_.key_[k]).Name() ==
-        provided_order_.front()) {
-      key_pos = k;
-      break;
-    }
-  }
-  if (key_pos == index_.sc_.key_.size()) {
-    return false;
-  }
-  if (!HasComplianceEnumRanks() || !is_binary_varchar(key_pos)) {
-    return true;
-  }
-  const auto range_excludes_enum_band = [&](const std::vector<Value>& begin_k,
-                                            const std::vector<Value>& end_k) {
-    for (size_t k = 0; k < key_pos; ++k) {
-      if (k >= begin_k.size() || k >= end_k.size() || begin_k[k].IsNull() ||
-          begin_k[k] != end_k[k] ||
-          (begin_k[k].type == ValueType::kDouble &&
-           std::isnan(begin_k[k].value.double_value))) {
-        return false;
-      }
-    }
-    const bool has_lower = begin_k.size() > key_pos &&
-                           begin_k[key_pos].type == ValueType::kVarChar &&
-                           !begin_k[key_pos].IsInterval();
-    const bool has_upper = end_k.size() > key_pos &&
-                           end_k[key_pos].type == ValueType::kVarChar &&
-                           !end_k[key_pos].IsInterval();
-    return !VarCharBandMayContainComplianceEnum(
-        has_lower ? begin_k[key_pos].AsStringView() : std::string_view{},
-        has_lower,
-        has_upper ? end_k[key_pos].AsStringView() : std::string_view{},
-        has_upper);
-  };
-  if (!point_ranges_.empty()) {
-    return std::ranges::all_of(point_ranges_, [&](const auto& r) {
-      return range_excludes_enum_band(r.first, r.second);
-    });
-  }
-  return range_excludes_enum_band(begin_key_, end_key_);
-}
-
-bool IndexScanPlan::IsOrderedBy(const std::vector<Expression>& expressions,
-                                const std::vector<bool>& ascending) const {
-  return IsOrderedBy(expressions, ascending, {});
-}
-
-bool IndexScanPlan::IsOrderedBy(
-    const std::vector<Expression>& expressions,
-    const std::vector<bool>& ascending,
-    const std::vector<std::optional<bool>>& nulls_first) const {
-  if (expressions.empty() || expressions.size() != ascending.size()) {
-    return false;
-  }
-  size_t skip = 0;
-  if (point_ranges_.empty() && !begin_key_.empty() && !end_key_.empty()) {
-    const Schema& table_schema = table_.GetSchema();
-    const std::string_view scan_relation = table_schema.Name();
-    std::vector<ColumnName> pinned_prefix;
-    const size_t max_prefix =
-        std::min({index_.sc_.key_.size(), begin_key_.size(), end_key_.size()});
-    for (size_t k = 0; k < max_prefix; ++k) {
-      if (begin_key_[k].IsNull() || end_key_[k].IsNull() ||
-          begin_key_[k] != end_key_[k] ||
-          (begin_key_[k].type == ValueType::kDouble &&
-           std::isnan(begin_key_[k].value.double_value))) {
-        break;
-      }
-      if (index_.sc_.KeyCollation(k) == Collation::kCaseInsensitive) {
-        break;
-      }
-      const Column& col = table_schema.GetColumn(index_.sc_.key_[k]);
-      if (col.Type() == ValueType::kArray || col.Type() == ValueType::kStruct ||
-          col.GetCollation() ==
-              static_cast<uint8_t>(Collation::kCaseInsensitive)) {
-        break;
-      }
-      pinned_prefix.push_back(col.Name());
-    }
-    while (skip < expressions.size() && !pinned_prefix.empty()) {
-      const Expression& expr = expressions[skip];
-      if (!expr || expr->Type() != TypeTag::kColumnValue) {
-        break;
-      }
-      const ColumnName& col = expr->AsColumnValue().GetColumnName();
-      const bool matched =
-          std::ranges::any_of(pinned_prefix, [&](const ColumnName& pinned) {
-            const std::string_view pinned_rel =
-                pinned.schema.empty() ? scan_relation
-                                      : std::string_view(pinned.schema);
-            return col.name == pinned.name &&
-                   (col.schema.empty() || col.schema == pinned_rel);
-          });
-      if (!matched) {
-        break;
-      }
-      ++skip;
-    }
-    if (skip == expressions.size()) {
-      return true;
-    }
-  }
-  const std::vector<Expression> rem_exprs(
-      expressions.begin() + static_cast<std::ptrdiff_t>(skip),
-      expressions.end());
-  const std::vector<bool> rem_asc(
-      ascending.begin() + static_cast<std::ptrdiff_t>(skip), ascending.end());
-  std::vector<std::optional<bool>> rem_nf;
-  if (skip < nulls_first.size()) {
-    rem_nf.assign(nulls_first.begin() + static_cast<std::ptrdiff_t>(skip),
-                  nulls_first.end());
-  }
-  if (!OrderMatches(provided_order_, ascending_, rem_exprs, rem_asc, rem_nf,
-                    table_.GetSchema()) ||
-      !DoubleKeyOrderIsSound() || !VarCharKeyOrderIsSound(rem_exprs.size())) {
-    return false;
-  }
-  for (size_t i = 0; i < rem_exprs.size(); ++i) {
-    const int off = table_.GetSchema().Offset(provided_order_[i]);
-    if (off >= 0) {
-      const ValueType col_type = table_.GetSchema().GetColumn(off).Type();
-      if (col_type == ValueType::kArray || col_type == ValueType::kStruct) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-Collation IndexScanPlan::OrderCollation() const {
-  for (const ColumnName& col_name : provided_order_) {
-    const int off = table_.GetSchema().Offset(col_name);
-    if (off >= 0 &&
-        table_.GetSchema().GetColumn(static_cast<size_t>(off)).GetCollation() ==
-            static_cast<uint8_t>(Collation::kCaseInsensitive)) {
-      return Collation::kCaseInsensitive;
-    }
-  }
-  return Collation::kNone;
-}
-
-namespace {
-
-void WriteIndexKeyTuple(std::ostream& o, const std::vector<Value>& key) {
-  if (key.size() == 1) {
-    o << key.front();
+void WriteKey(std::ostream& o, const Vals& k, std::string_view empty) {
+  if (k.size() <= 1) {
+    k.empty() ? (o << empty) : (o << k.front());
     return;
   }
   o << "(";
-  for (size_t i = 0; i < key.size(); ++i) {
-    if (i > 0) {
-      o << ", ";
-    }
-    o << key[i];
+  for (size_t i = 0; i < k.size(); ++i) {
+    o << (i > 0 ? ", " : "") << k[i];
   }
   o << ")";
 }
 
+struct BoundRange {
+  std::optional<Value> min, max;
+  [[nodiscard]] bool IsEq() const { return min && max && *min == *max; }
+  void TMin(const Value& v, bool inc = false) {
+    min = (!min || (inc ? *min <= v : *min < v)) ? v : min;
+  }
+  void TMax(const Value& v, bool inc = false) {
+    max = (!max || (inc ? v <= *max : v < *max)) ? v : max;
+  }
+  void Update(BO op, const Value& v, bool rhs) {
+    if (v.IsNull() || v.IsCaseInsensitive() || IsComp(v.type)) {
+      return;
+    }
+    const bool lt = op == BO::kLessThan || op == BO::kLessThanEquals;
+    const bool inc = op == BO::kLessThanEquals || op == BO::kGreaterThanEquals;
+    if (op == BO::kEquals) {
+      min = max = v;
+    } else if (lt || op == BO::kGreaterThan || op == BO::kGreaterThanEquals) {
+      (rhs == lt) ? TMax(v, inc) : TMin(v, inc);
+    }
+  }
+};
+std::optional<Value> BoundForCol(const Column& c, const Value& v) {
+  const bool ci = IsCi(c);
+  if (v.IsNull() || v.type != c.Type() || v.IsUnsigned() != c.IsUnsigned() ||
+      IsComp(c.Type()) ||
+      (ci ? v.Collation() == kBin : v.IsCaseInsensitive())) {
+    return std::nullopt;
+  }
+  return (ci && v.type == VT::kVarChar && !v.IsInterval())
+             ? Value(FoldCaseForCollation(v.value.varchar_value))
+             : v;
+}
+std::optional<std::pair<std::string, std::string>> LikeBounds(
+    std::string_view pat, bool ci) {
+  const auto raw = pat.substr(0, pat.find_first_of("%_\\"));
+  if (raw.empty() || rg::any_of(raw, [](char b) {
+        return static_cast<unsigned char>(b) >= 0x80;
+      })) {
+    return std::nullopt;
+  }
+  std::string lo = ci ? FoldCaseForCollation(raw) : std::string(raw);
+  if (static_cast<unsigned char>(lo.back()) == 0x7f) {
+    return std::nullopt;
+  }
+  std::string hi = lo;
+  ++hi.back();
+  return std::pair{std::move(lo), std::move(hi)};
+}
+std::optional<Value> MinNonNull(const Column& c) {
+  constexpr auto kMin = std::numeric_limits<int64_t>::min();
+  const VT t = c.Type();
+  return t == VT::kInt64
+             ? (c.IsUnsigned() ? Value(int64_t{0}).WithUnsigned() : Value(kMin))
+         : t == VT::kDate    ? Value::DateFromDays(kMin)
+         : t == VT::kVarChar ? Value(std::string())
+         : t == VT::kBytes   ? Value::Bytes(std::string())
+         : t == VT::kDouble  ? Value(-std::numeric_limits<double>::infinity())
+                             : std::optional<Value>{};
+}
+
 }  // namespace
+
+IndexScanPlan::IndexScanPlan(const Table& tbl, const Index& idx,
+                             const TableStatistics& ts, Vals beg, Vals end,
+                             bool asc, Expr where, Cols ord, bool lock,
+                             bool wait, size_t lim)
+    : table_(tbl),
+      index_(idx),
+      stats_(beg.empty() && end.empty() ? ts
+                                        : IndexRangeStats(ts, idx, beg, end)),
+      begin_key_(std::move(beg)),
+      end_key_(std::move(end)),
+      ascending_(asc),
+      lock_rows_(lock),
+      wait_for_write_intent_(wait),
+      limit_hint_(lim),
+      where_(std::move(where)),
+      provided_order_(std::move(ord)) {}
+IndexScanPlan::IndexScanPlan(const Table& tbl, const Index& idx,
+                             const TableStatistics& ts,
+                             std::vector<KeyRange> rs, bool asc, Expr where,
+                             Cols ord, bool lock, bool wait)
+    : table_(tbl),
+      index_(idx),
+      stats_(ts.ScaleCardinality(PointUnionRows(ts, idx, rs))),
+      point_ranges_(std::move(rs)),
+      ascending_(asc),
+      lock_rows_(lock),
+      wait_for_write_intent_(wait),
+      where_(std::move(where)),
+      provided_order_(std::move(ord)) {}
+
+const Schema& IndexScanPlan::GetSchema() const { return table_.GetSchema(); }
+size_t IndexScanPlan::AccessRowCount() const { return EmitRowCount(); }
+size_t IndexScanPlan::EmitRowCount() const {
+  if (!point_ranges_.empty()) {
+    return (begin_key_.empty() && AllUniquePts(index_, point_ranges_))
+               ? point_ranges_.size()
+               : stats_.Rows();
+  }
+  return (index_.IsUnique() && begin_key_ == end_key_ &&
+          begin_key_.size() == index_.sc_.key_.size())
+             ? 1
+             : stats_.Rows();
+}
+
+bool IndexScanPlan::DoubleKeyOrderIsSound() const noexcept {
+  const auto& ks = index_.sc_.key_;
+  if (provided_order_.empty() || ks.empty()) {
+    return true;
+  }
+  const Schema& sc = table_.GetSchema();
+  const size_t kp = provided_order_.size() == 1
+                        ? FindKeyPos(sc, index_, provided_order_.front())
+                        : ks.size();
+  if (kp == ks.size() || sc.GetColumn(ks[kp]).Type() != VT::kDouble) {
+    return kp != ks.size();
+  }
+  const slot_t s = ks[kp];
+  const auto fin = [&](const Vals& lo, const Vals& hi) {
+    return PrefixPinned(lo, hi, kp) && hi.size() > kp &&
+           hi[kp].type == VT::kDouble &&
+           std::isfinite(hi[kp].value.double_value);
+  };
+  if ((!end_key_.empty() && fin(begin_key_, end_key_)) ||
+      (!point_ranges_.empty() && rg::all_of(point_ranges_, [&](const auto& r) {
+        return fin(r.first, r.second);
+      }))) {
+    return true;
+  }
+  if (ToSz(s) >= stats_.Columns() || stats_.Column(s).Unmeasured()) {
+    return false;
+  }
+  const auto& col = stats_.Column(s);
+  const auto& lo = col.LowestValues();
+  return col.NonNullCount() == 0 ||
+         (!lo.empty() && lo.front().value.type == VT::kDouble &&
+          std::isfinite(lo.front().value.value.double_value));
+}
+
+bool IndexScanPlan::VarCharKeyOrderIsSound(size_t n) const noexcept {
+  const auto& ks = index_.sc_.key_;
+  if (provided_order_.empty() || ks.empty() || n == 0) {
+    return true;
+  }
+  const Schema& sc = table_.GetSchema();
+  const bool enums = HasComplianceEnumRanks();
+  const size_t lim = std::min(n, provided_order_.size());
+  if (!rg::all_of(std::views::iota(size_t{1}, lim), [&](size_t i) {
+        const size_t p = FindKeyPos(sc, index_, provided_order_[i]);
+        return p < ks.size() && !(enums && IsBinVc(sc, index_, p));
+      })) {
+    return false;
+  }
+  const size_t kp = FindKeyPos(sc, index_, provided_order_.front());
+  if (kp == ks.size() || !enums || !IsBinVc(sc, index_, kp)) {
+    return kp != ks.size();
+  }
+  const auto ok = [&](const Vals& lk, const Vals& hk) {
+    const auto vc = [&](const Vals& k) {
+      return k.size() > kp && k[kp].type == VT::kVarChar && !k[kp].IsInterval();
+    };
+    const bool lo = vc(lk), hi = vc(hk);
+    return PrefixPinned(lk, hk, kp) &&
+           !VarCharBandMayContainComplianceEnum(
+               lo ? lk[kp].AsStringView() : std::string_view{}, lo,
+               hi ? hk[kp].AsStringView() : std::string_view{}, hi);
+  };
+  return !point_ranges_.empty()
+             ? rg::all_of(point_ranges_,
+                          [&](const auto& r) { return ok(r.first, r.second); })
+             : ok(begin_key_, end_key_);
+}
+
+bool IndexScanPlan::IsOrderedBy(const Exprs& e, const Bools& a) const {
+  return IsOrderedBy(e, a, {});
+}
+bool IndexScanPlan::IsOrderedBy(const Exprs& exprs, const Bools& asc,
+                                const OptBools& nf) const {
+  if (exprs.empty() || exprs.size() != asc.size()) {
+    return false;
+  }
+  const Schema& sc = table_.GetSchema();
+  size_t skip = 0;
+  if (point_ranges_.empty() && !begin_key_.empty() && !end_key_.empty()) {
+    Cols pinned;
+    const size_t n =
+        std::min({index_.sc_.key_.size(), begin_key_.size(), end_key_.size()});
+    for (size_t k = 0; k < n && KeyPinned(begin_key_, end_key_, k); ++k) {
+      const Column& c = sc.GetColumn(index_.sc_.key_[k]);
+      if (index_.sc_.KeyCollation(k) == Collation::kCaseInsensitive ||
+          IsComp(c.Type()) || IsCi(c)) {
+        break;
+      }
+      pinned.push_back(c.Name());
+    }
+    const auto pin = [&](const CN& p) {
+      return ColMatches(AsCol(exprs[skip]), p, sc.Name());
+    };
+    while (skip < exprs.size() && IsCol(exprs[skip]) &&
+           rg::any_of(pinned, pin)) {
+      ++skip;
+    }
+  }
+  const size_t rem = exprs.size() - skip;
+  return rem == 0 ||
+         (OrderMatches(provided_order_, ascending_, exprs, asc, nf, skip, sc) &&
+          DoubleKeyOrderIsSound() && VarCharKeyOrderIsSound(rem) &&
+          rg::none_of(std::views::iota(size_t{0}, rem), [&](size_t i) {
+            const int off = sc.Offset(provided_order_[i]);
+            return off >= 0 && IsComp(sc.GetColumn(off).Type());
+          }));
+}
+
+Collation IndexScanPlan::OrderCollation() const {
+  const Schema& sc = table_.GetSchema();
+  const bool ci = rg::any_of(provided_order_, [&](const CN& c) {
+    const int o = sc.Offset(c);
+    return o >= 0 && IsCi(sc.GetColumn(ToSz(o)));
+  });
+  return ci ? Collation::kCaseInsensitive : Collation::kNone;
+}
 
 void IndexScanPlan::Dump(std::ostream& o, int /*indent*/) const {
   o << "IndexScan: " << table_.GetSchema().Name();
@@ -624,397 +432,161 @@ void IndexScanPlan::Dump(std::ostream& o, int /*indent*/) const {
     o << " x" << point_ranges_.size() << " points";
   } else if (!begin_key_.empty() || !end_key_.empty()) {
     o << " [";
-    if (!begin_key_.empty()) {
-      WriteIndexKeyTuple(o, begin_key_);
-    } else {
-      o << "-inf";
-    }
+    WriteKey(o, begin_key_, "-inf");
     o << "..";
-    if (!end_key_.empty()) {
-      WriteIndexKeyTuple(o, end_key_);
-    } else {
-      o << "+inf";
-    }
+    WriteKey(o, end_key_, "+inf");
     o << "]";
   }
-  if (!ascending_) {
-    o << " reverse";
-  }
-  o << " (estimated rows: " << AccessRowCount() << ")";
+  o << (ascending_ ? "" : " reverse")
+    << " (estimated rows: " << AccessRowCount() << ")";
 }
-
 std::string IndexScanPlan::ToString() const {
   std::ostringstream oss;
   Dump(oss, 0);
   return oss.str();
 }
-
 void IndexSkipScanPlan::Dump(std::ostream& o, int indent) const {
-  o << Indent(static_cast<size_t>(indent)) << "IndexSkipScan\n";
+  o << Indent(ToSz(indent)) << "IndexSkipScan\n";
   DumpChild(o, *inner_, indent + 2);
 }
-
 std::string IndexSkipScanPlan::ToString() const { return "IndexSkipScan"; }
-
 bool IndexScanPlan::ContainsParameterSlots() const {
   return ContainsParameterSlot(where_);
 }
-
-bool IndexScanPlan::InstallParameterSlots(
-    const std::vector<Value>& /*parameters*/, size_t* /*cursor*/,
-    std::vector<Expression>* slots) {
+bool IndexScanPlan::InstallParameterSlots(const Vals&, size_t*, Exprs* slots) {
   return CollectParameterSlots(&where_, slots);
 }
 
-namespace {
-
-struct BoundRange {
-  std::optional<Value> min;
-  std::optional<Value> max;
-
-  enum class Direction : bool { kRight, kLeft };
-
-  void Update(BinaryOperation operation, const Value& value,
-              Direction direction) {
-    if (value.IsNull() || value.IsCaseInsensitive() ||
-        value.type == ValueType::kArray || value.type == ValueType::kStruct) {
-      return;
-    }
-    switch (operation) {
-      case BinaryOperation::kEquals:
-        min = max = value;
-        return;
-      case BinaryOperation::kNotEquals:
-        // A single [min,max] envelope cannot represent the hole a != v cuts
-        // out of it. Splitting it would have to discard one side and would
-        // change which rows the seek visits, so keep the envelope and let the
-        // residual predicate reject v. The only cost is a deliberately
-        // conservative row estimate (the scan recheck is authoritative).
-        return;
-      case BinaryOperation::kLessThan:
-      case BinaryOperation::kGreaterThan: {
-        const bool upper = (direction == Direction::kRight &&
-                            operation == BinaryOperation::kLessThan) ||
-                           (direction == Direction::kLeft &&
-                            operation == BinaryOperation::kGreaterThan);
-        if (upper) {
-          if (!max || value < *max) {
-            max = value;
-          }
-        } else if (!min || *min < value) {
-          min = value;
-        }
-        return;
-      }
-      case BinaryOperation::kLessThanEquals:
-      case BinaryOperation::kGreaterThanEquals: {
-        const bool upper = (direction == Direction::kRight &&
-                            operation == BinaryOperation::kLessThanEquals) ||
-                           (direction == Direction::kLeft &&
-                            operation == BinaryOperation::kGreaterThanEquals);
-        if (upper) {
-          if (!max || value <= *max) {
-            max = value;
-          }
-        } else if (!min || *min <= value) {
-          min = value;
-        }
-        return;
-      }
-      default:
-        return;
-    }
-  }
-};
-
-const Value* BoundConstant(const Expression& expression) {
-  if (!expression || expression->Type() != TypeTag::kConstantValue) {
-    return nullptr;
-  }
-  return &expression->AsConstantValue().GetValue();
-}
-
-std::optional<Value> IndexBoundConstantForColumn(const Column& col,
-                                                 const Value& constant) {
-  if (constant.IsNull() || constant.type != col.Type() ||
-      constant.IsUnsigned() != col.IsUnsigned() ||
-      col.Type() == ValueType::kArray || col.Type() == ValueType::kStruct) {
-    return std::nullopt;
-  }
-  if (col.GetCollation() == static_cast<uint8_t>(Collation::kCaseInsensitive)) {
-    if (constant.Collation() == static_cast<uint8_t>(Collation::kBinary)) {
-      return std::nullopt;
-    }
-    if (constant.type == ValueType::kVarChar && !constant.IsInterval()) {
-      return Value(FoldCaseForCollation(constant.value.varchar_value));
-    }
-    return constant;
-  }
-  if (constant.IsCaseInsensitive()) {
-    return std::nullopt;
-  }
-  return constant;
-}
-
-std::optional<std::pair<std::string, std::string>> LikePrefixBounds(
-    std::string_view pattern, bool case_insensitive = false) {
-  if (pattern.empty()) {
-    return std::nullopt;
-  }
-  const size_t first_wildcard = pattern.find_first_of("%_\\");
-  const std::string_view raw_prefix = first_wildcard == std::string_view::npos
-                                          ? pattern
-                                          : pattern.substr(0, first_wildcard);
-  if (raw_prefix.empty()) {
-    return std::nullopt;
-  }
-  for (const char byte : raw_prefix) {
-    if (static_cast<unsigned char>(byte) >= 0x80) {
-      return std::nullopt;
-    }
-  }
-  std::string lower = case_insensitive ? FoldCaseForCollation(raw_prefix)
-                                       : std::string(raw_prefix);
-  if (static_cast<unsigned char>(lower.back()) == 0x7f) {
-    return std::nullopt;
-  }
-  std::string upper = lower;
-  ++upper.back();
-  return std::pair{std::move(lower), std::move(upper)};
-}
-
-std::optional<Value> MinNonNullValueForColumn(const Column& col) {
-  switch (col.Type()) {
-    case ValueType::kInt64:
-      if (col.IsUnsigned()) {
-        return Value(int64_t{0}).WithUnsigned();
-      }
-      return Value(std::numeric_limits<int64_t>::min());
-    case ValueType::kDate:
-      return Value::DateFromDays(std::numeric_limits<int64_t>::min());
-    case ValueType::kVarChar:
-      return Value(std::string());
-    case ValueType::kBytes:
-      return Value::Bytes(std::string());
-    case ValueType::kDouble:
-      return Value(-std::numeric_limits<double>::infinity());
-    case ValueType::kNull:
-    case ValueType::kArray:
-    case ValueType::kStruct:
-    case ValueType::kNumeric:
-      return std::nullopt;
-  }
-  return std::nullopt;
-}
-
-}  // namespace
-
-ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expression& predicate,
-                                               const Schema& schema,
-                                               const Index& index,
+ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expr& pred,
+                                               const Schema& sc,
+                                               const Index& idx,
                                                bool want_points) {
   ReboundIndexKeys keys;
-  if (!predicate) {
+  if (!pred) {
     return keys;
   }
+  const auto coff = [&](const Expr& e) {
+    return IsCol(e) ? sc.Offset(AsCol(e)) : -1;
+  };
   std::unordered_map<slot_t, BoundRange> ranges;
-  std::unordered_map<slot_t, std::vector<Value>> point_sets;
-  for (const Expression& conjunct : SplitConjuncts(predicate)) {
-    if (!conjunct) {
+  std::unordered_map<slot_t, Vals> pts_map;
+  for (const Expr& conj : SplitConjuncts(pred)) {
+    if (!conj) {
       continue;
     }
-    if (conjunct->Type() == TypeTag::kInExp) {
-      const auto& in = conjunct->AsInExpression();
-      if (in.child_ == nullptr || in.child_->Type() != TypeTag::kColumnValue ||
-          in.list_.empty()) {
+    if (conj->Type() == TT::kInExp) {
+      const auto& in = conj->AsInExpression();
+      const int off = in.list_.empty() ? -1 : coff(in.child_);
+      if (off < 0) {
         continue;
       }
-      const int offset =
-          schema.Offset(in.child_->AsColumnValue().GetColumnName());
-      if (offset < 0) {
-        continue;
-      }
-      const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-      std::vector<Value> points;
-      points.reserve(in.list_.size());
-      bool indexable = true;
-      for (const Expression& item : in.list_) {
-        const Value* point = BoundConstant(item);
-        if (point == nullptr || point->IsNull()) {
+      const Column& col = sc.GetColumn(ToSz(off));
+      Vals pts;
+      bool ok = true;
+      for (const Expr& item : in.list_) {
+        const Value* pt = BoundConst(item);
+        if (!pt || pt->IsNull()) {
           continue;
         }
-        const auto bound = IndexBoundConstantForColumn(col, *point);
-        if (!bound) {
-          indexable = false;
+        const auto b = BoundForCol(col, *pt);
+        if (!b) {
+          ok = false;
           break;
         }
-        points.push_back(*bound);
+        pts.push_back(*b);
       }
-      if (indexable && !points.empty()) {
-        auto& bucket = point_sets[static_cast<slot_t>(offset)];
-        bucket.insert(bucket.end(), points.begin(), points.end());
+      if (ok && !pts.empty()) {
+        auto& dst = pts_map[ToSlot(off)];
+        dst.insert(dst.end(), pts.begin(), pts.end());
       }
-      continue;
-    }
-    if (conjunct->Type() == TypeTag::kUnaryExp) {
-      const auto& unary = conjunct->AsUnaryExpression();
-      if (unary.Op() == UnaryOperation::kIsNull && unary.Child() &&
-          unary.Child()->Type() == TypeTag::kColumnValue) {
-        const int offset =
-            schema.Offset(unary.Child()->AsColumnValue().GetColumnName());
-        if (offset >= 0) {
-          const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-          if (const auto bound = MinNonNullValueForColumn(col)) {
-            BoundRange& range = ranges[static_cast<slot_t>(offset)];
-            if (!range.max || *bound < *range.max) {
-              range.max = *bound;
-            }
-          }
+    } else if (conj->Type() == TT::kUnaryExp) {
+      const auto& u = conj->AsUnaryExpression();
+      const int off = u.Op() == UnaryOperation::kIsNull ? coff(u.Child()) : -1;
+      if (const auto b =
+              off >= 0 ? MinNonNull(sc.GetColumn(ToSz(off))) : std::nullopt) {
+        ranges[ToSlot(off)].TMax(*b);
+      }
+    } else if (conj->Type() == TT::kBinaryExp) {
+      const auto& bin = conj->AsBinaryExpression();
+      if (bin.Op() == BO::kLike) {
+        const int off = coff(bin.Left());
+        const Value* pat = BoundConst(bin.Right());
+        if (off < 0 || !pat || pat->IsNull() || pat->type != VT::kVarChar) {
+          continue;
         }
-      }
-      continue;
-    }
-    if (conjunct->Type() != TypeTag::kBinaryExp) {
-      continue;
-    }
-    const auto& binary = conjunct->AsBinaryExpression();
-    if (binary.Op() == BinaryOperation::kLike && binary.Left() &&
-        binary.Right() && binary.Left()->Type() == TypeTag::kColumnValue) {
-      const Value* pattern = BoundConstant(binary.Right());
-      const int offset =
-          schema.Offset(binary.Left()->AsColumnValue().GetColumnName());
-      if (offset >= 0 && pattern != nullptr && !pattern->IsNull() &&
-          pattern->type == ValueType::kVarChar) {
-        const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-        const bool col_ci = col.GetCollation() ==
-                            static_cast<uint8_t>(Collation::kCaseInsensitive);
-        const bool pattern_ok =
-            col_ci ? pattern->Collation() !=
-                         static_cast<uint8_t>(Collation::kBinary)
-                   : !pattern->IsCaseInsensitive();
-        if (col.Type() == ValueType::kVarChar && pattern_ok) {
-          if (const auto bounds =
-                  LikePrefixBounds(pattern->value.varchar_value, col_ci)) {
-            BoundRange& range = ranges[static_cast<slot_t>(offset)];
-            const Value lower(std::string(bounds->first));
-            const Value upper(std::string(bounds->second));
-            if (!range.min || *range.min < lower) {
-              range.min = lower;
-            }
-            if (!range.max || upper < *range.max) {
-              range.max = upper;
-            }
-          }
+        const Column& col = sc.GetColumn(ToSz(off));
+        const bool ci = IsCi(col);
+        const bool ok =
+            col.Type() == VT::kVarChar &&
+            (ci ? pat->Collation() != kBin : !pat->IsCaseInsensitive());
+        const auto b =
+            ok ? LikeBounds(pat->value.varchar_value, ci) : std::nullopt;
+        if (b) {
+          ranges[ToSlot(off)].TMin(Value(std::string(b->first)));
+          ranges[ToSlot(off)].TMax(Value(std::string(b->second)));
         }
+        continue;
       }
-      continue;
-    }
-    if (!IsComparison(binary.Op()) || !binary.Left() || !binary.Right()) {
-      continue;
-    }
-    const ColumnValue* column = nullptr;
-    const Value* constant = nullptr;
-    BoundRange::Direction direction = BoundRange::Direction::kRight;
-    if (binary.Left()->Type() == TypeTag::kColumnValue) {
-      constant = BoundConstant(binary.Right());
-      if (constant != nullptr) {
-        column = &binary.Left()->AsColumnValue();
+      if (!IsComparison(bin.Op()) || !bin.Left() || !bin.Right()) {
+        continue;
       }
-    }
-    if (column == nullptr && binary.Right()->Type() == TypeTag::kColumnValue) {
-      constant = BoundConstant(binary.Left());
-      if (constant != nullptr) {
-        column = &binary.Right()->AsColumnValue();
-        direction = BoundRange::Direction::kLeft;
+      const Value* rc = BoundConst(bin.Right());
+      const bool on_r = IsCol(bin.Left()) && rc != nullptr;
+      const Value* c =
+          on_r ? rc : (IsCol(bin.Right()) ? BoundConst(bin.Left()) : nullptr);
+      const int off = c ? coff(on_r ? bin.Left() : bin.Right()) : -1;
+      if (const auto b = (off >= 0 && !c->IsNull())
+                             ? BoundForCol(sc.GetColumn(ToSz(off)), *c)
+                             : std::nullopt) {
+        ranges[ToSlot(off)].Update(bin.Op(), *b, on_r);
       }
     }
-    if (column == nullptr || constant == nullptr || constant->IsNull()) {
-      continue;
-    }
-    const int offset = schema.Offset(column->GetColumnName());
-    if (offset < 0) {
-      continue;
-    }
-    const Column& col = schema.GetColumn(static_cast<size_t>(offset));
-    const auto bound = IndexBoundConstantForColumn(col, *constant);
-    if (!bound) {
-      continue;
-    }
-    ranges[static_cast<slot_t>(offset)].Update(binary.Op(), *bound, direction);
   }
-
+  const auto& ks = idx.sc_.key_;
   if (want_points) {
-    size_t point_key_offset = 0;
-    std::vector<Value> equality_prefix;
-    equality_prefix.reserve(index.sc_.key_.size());
-    while (point_key_offset < index.sc_.key_.size()) {
-      const slot_t slot = index.sc_.key_[point_key_offset];
-      if (point_sets.contains(slot)) {
-        break;
-      }
-      const auto range = ranges.find(slot);
-      if (range == ranges.end() || !range->second.min || !range->second.max ||
-          *range->second.min != *range->second.max) {
-        point_key_offset = index.sc_.key_.size();
-        break;
-      }
-      equality_prefix.push_back(
-          *range->second.min);  // NOLINT(bugprone-unchecked-optional-access)
-      ++point_key_offset;
-    }
-    if (point_key_offset < index.sc_.key_.size()) {
-      const auto points = point_sets.find(index.sc_.key_[point_key_offset]);
-      if (points != point_sets.end() &&
-          !ranges.contains(index.sc_.key_[point_key_offset])) {
-        std::vector<Value> values = points->second;
-        std::ranges::sort(values, [](const Value& a, const Value& b) {
-          return CompareForOrderBy(a, b) < 0;
-        });
-        values.erase(std::ranges::unique(values,
-                                         [](const Value& a, const Value& b) {
-                                           return CompareForOrderBy(a, b) == 0;
-                                         })
-                         .begin(),
-                     values.end());
-        keys.point_ranges.reserve(values.size());
-        for (const Value& value : values) {
-          std::vector<Value> key;
-          key.reserve(equality_prefix.size() + 1);
-          key.insert(key.end(), equality_prefix.begin(), equality_prefix.end());
-          key.push_back(value);
-          std::vector<Value> end_key = key;
-          keys.point_ranges.emplace_back(std::move(key), std::move(end_key));
-        }
+    Vals prefix;
+    size_t pos = 0;
+    for (; pos < ks.size() && !pts_map.contains(ks[pos]); ++pos) {
+      const auto it = ranges.find(ks[pos]);
+      if (it == ranges.end() || !it->second.IsEq()) {
         return keys;
       }
+      prefix.push_back(*it->second.min);
+    }
+    if (pos >= ks.size() || ranges.contains(ks[pos])) {
+      return keys;
+    }
+    Vals vals = pts_map.at(ks[pos]);
+    rg::sort(vals, [](const auto& a, const auto& b) {
+      return CompareForOrderBy(a, b) < 0;
+    });
+    vals.erase(rg::unique(vals,
+                          [](const auto& a, const auto& b) {
+                            return CompareForOrderBy(a, b) == 0;
+                          })
+                   .begin(),
+               vals.end());
+    for (const Value& v : vals) {
+      Vals k = prefix;
+      k.push_back(v);
+      keys.point_ranges.emplace_back(k, k);
     }
     return keys;
   }
-
-  for (slot_t slot : index.sc_.key_) {
-    const auto range = ranges.find(slot);
-    if (range == ranges.end()) {
+  for (const slot_t s : ks) {
+    const auto it = ranges.find(s);
+    if (it == ranges.end()) {
       break;
     }
-    const bool equality = range->second.min && range->second.max &&
-                          *range->second.min == *range->second.max;
-    if (equality) {
-      keys.begin_key.push_back(*range->second.min);
-      keys.end_key.push_back(*range->second.max);
-      continue;
+    if (it->second.min) {
+      keys.begin_key.push_back(*it->second.min);
     }
-    if (range->second.min) {
-      keys.begin_key.push_back(*range->second.min);
-      if (range->second.max) {
-        keys.end_key.push_back(*range->second.max);
-      }
-    } else if (range->second.max) {
-      // Empty begin is the unbounded lower endpoint, matching the optimizer's
-      // first-key upper-only range. Rebinding must not widen it to a full
-      // index walk on every cache hit.
-      keys.end_key.push_back(*range->second.max);
+    if (it->second.max) {
+      keys.end_key.push_back(*it->second.max);
     }
-    break;
+    if (!it->second.IsEq()) {
+      break;
+    }
   }
   return keys;
 }

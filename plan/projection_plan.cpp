@@ -1,352 +1,217 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "plan/projection_plan.hpp"
 
-#include <cstddef>
+#include <algorithm>
+#include <array>
 #include <exception>
-#include <optional>
 #include <ostream>
-#include <string>
-#include <unordered_set>
-#include <utility>
-#include <vector>
 
-#include "common/constants.hpp"
 #include "expression/column_value.hpp"
-#include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
-#include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
-#include "plan.hpp"
-#include "type/column.hpp"
-#include "type/column_name.hpp"
-#include "type/schema.hpp"
-#include "type/type.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {
 
-// Best-effort static result type for a projection expression.  Fails soft
-// (kNull): dynamic evaluation stays the authority, and the declared type is
-// only metadata for downstream planners.
-ValueType StaticResultValueType(const Expression& expression,
-                                const Schema& schema) {
+using Exprs = std::vector<Expression>;
+using Bools = std::vector<bool>;
+using OptBools = std::vector<std::optional<bool>>;
+
+ValueType StaticResultValueType(const Expression& expr, const Schema& sc) {
+  using TT = TypeTag;
+  using VT = ValueType;
+  static constexpr auto kMap =
+      std::to_array<std::pair<TT, VT>>({{TT::kInteger, VT::kInt64},
+                                        {TT::kBigInt, VT::kInt64},
+                                        {TT::kDouble, VT::kDouble},
+                                        {TT::kNumeric, VT::kNumeric},
+                                        {TT::kVarChar, VT::kVarChar},
+                                        {TT::kBytes, VT::kBytes},
+                                        {TT::kDate, VT::kDate},
+                                        {TT::kArray, VT::kArray}});
   try {
-    if (expression && expression->Type() == TypeTag::kFunctionCallExp) {
-      const auto& fn = expression->AsFunctionCallExpression();
+    if (expr && expr->Type() == TT::kFunctionCallExp) {
+      const auto& fn = expr->AsFunctionCallExpression();
       if (fn.FuncName() == "collate" && !fn.Args().empty() && fn.Args()[0]) {
-        return StaticResultValueType(fn.Args()[0], schema);
+        return StaticResultValueType(fn.Args()[0], sc);
       }
     }
-    const Type type = expression->ResultType(schema);
-    switch (type.GetType()) {
-      case TypeTag::kInteger:
-      case TypeTag::kBigInt:
-        return ValueType::kInt64;
-      case TypeTag::kDouble:
-        return ValueType::kDouble;
-      case TypeTag::kNumeric:
-        return ValueType::kNumeric;
-      case TypeTag::kVarChar:
-        return ValueType::kVarChar;
-      case TypeTag::kBytes:
-        return ValueType::kBytes;
-      case TypeTag::kDate:
-        return ValueType::kDate;
-      case TypeTag::kArray:
-        return ValueType::kArray;
-      default:
-        return ValueType::kNull;
-    }
+    const auto it = std::ranges::find(kMap, expr->ResultType(sc).GetType(),
+                                      &std::pair<TT, VT>::first);
+    return it != kMap.end() ? it->second : VT::kNull;
   } catch (const std::exception&) {
-    return ValueType::kNull;
+    return VT::kNull;
   }
 }
 
-TableStatistics ProjectedStats(const TableStatistics& source,
-                               const Schema& source_schema,
+int ColOffset(const Expression& e, const Schema& sc) {
+  return (e && e->Type() == TypeTag::kColumnValue)
+             ? sc.Offset(e->AsColumnValue().GetColumnName())
+             : -1;
+}
+TableStatistics ProjectedStats(const TableStatistics& src, const Schema& src_sc,
                                const std::vector<NamedExpression>& targets,
-                               const Schema& output_schema) {
-  std::vector<ColumnStats> columns;
-  columns.reserve(targets.size());
+                               const Schema& out_sc) {
+  std::vector<ColumnStats> cols;
+  cols.reserve(targets.size());
   for (size_t i = 0; i < targets.size(); ++i) {
-    const Expression& expression = targets[i].expression;
-    const int source_offset =
-        expression && expression->Type() == TypeTag::kColumnValue
-            ? source_schema.Offset(expression->AsColumnValue().GetColumnName())
-            : -1;
-    if (source_offset >= 0 &&
-        static_cast<size_t>(source_offset) < source.Columns()) {
-      columns.push_back(source.Column(static_cast<size_t>(source_offset)));
+    const Expression& e = targets[i].expression;
+    if (const int off = ColOffset(e, src_sc);
+        off >= 0 && static_cast<size_t>(off) < src.Columns()) {
+      cols.push_back(src.Column(static_cast<size_t>(off)));
       continue;
     }
-    // A computed expression loses the source column's per-value stats, but a
-    // transform of a single column that keeps its result type (UPPER(x),
-    // x || 's', CAST-preserving arithmetic) still describes the same row mass
-    // and an upper bound on distinct values. Carrying that prior keeps a
-    // Selection above the projection from collapsing to "estimated rows: 0".
-    // Type-changing transforms (EXTRACT(year FROM d)) and multi-column
-    // expressions fall through to the neutral unmeasured column: a wrong
-    // domain's histogram would fabricate selectivities instead of guessing.
-    if (expression) {
-      const std::unordered_set<ColumnName> touched =
-          expression->TouchedColumns();
-      if (touched.size() == 1) {
-        const int touched_offset = source_schema.Offset(*touched.begin());
-        if (touched_offset >= 0 &&
-            static_cast<size_t>(touched_offset) < source.Columns() &&
-            StaticResultValueType(expression, source_schema) ==
-                source_schema.GetColumn(static_cast<size_t>(touched_offset))
-                    .Type()) {
-          columns.push_back(source.Column(static_cast<size_t>(touched_offset))
-                                .UntransformedPrior());
-          continue;
-        }
+    if (e) {
+      const auto touched = e->TouchedColumns();
+      const int toff =
+          touched.size() == 1 ? src_sc.Offset(*touched.begin()) : -1;
+      if (toff >= 0 && static_cast<size_t>(toff) < src.Columns() &&
+          StaticResultValueType(e, src_sc) ==
+              src_sc.GetColumn(static_cast<size_t>(toff)).Type()) {
+        cols.push_back(
+            src.Column(static_cast<size_t>(toff)).UntransformedPrior());
+        continue;
       }
     }
-    if (i < output_schema.ColumnCount()) {
-      columns.emplace_back(output_schema.GetColumn(i).Type());
-    } else {
-      columns.emplace_back();
-    }
+    cols.push_back(i < out_sc.ColumnCount()
+                       ? ColumnStats(out_sc.GetColumn(i).Type())
+                       : ColumnStats());
   }
-  TableStatistics result(output_schema);
-  result.Assign(source.Rows(), std::move(columns));
-  return result;
+  TableStatistics res(out_sc);
+  res.Assign(src.Rows(), std::move(cols));
+  return res;
 }
 
 }  // namespace
 
-ProjectionPlan::ProjectionPlan(Plan src,
-                               std::vector<NamedExpression> project_columns)
+ProjectionPlan::ProjectionPlan(Plan src, std::vector<NamedExpression> cols)
     : src_(std::move(src)),
-      columns_(std::move(project_columns)),
+      columns_(std::move(cols)),
       output_schema_(CalcSchema()),
       stats_(ProjectedStats(src_->GetStats(), src_->GetSchema(), columns_,
                             output_schema_)) {}
-
-ProjectionPlan::ProjectionPlan(Plan src,
-                               const std::vector<ColumnName>& project_columns)
-    : src_(std::move(src)), output_schema_(), stats_(output_schema_) {
-  columns_.reserve(project_columns.size());
-  for (const auto& col : project_columns) {
-    columns_.emplace_back(col);
-  }
-  output_schema_ = CalcSchema();
-  stats_ = ProjectedStats(src_->GetStats(), src_->GetSchema(), columns_,
-                          output_schema_);
-}
+ProjectionPlan::ProjectionPlan(Plan src, const std::vector<ColumnName>& cols)
+    : ProjectionPlan(std::move(src),
+                     std::vector<NamedExpression>(cols.begin(), cols.end())) {}
 
 Schema ProjectionPlan::CalcSchema() const {
-  Schema original_schema = src_->GetSchema();
-
+  const Schema& orig = src_->GetSchema();
   std::vector<Column> cols;
   cols.reserve(columns_.size());
   for (size_t i = 0; i < columns_.size(); ++i) {
-    const NamedExpression& item = columns_[i];
-    // A column reference keeps the source column verbatim (type, unsigned
-    // flag and constraints) under its output name.  Dropping the type here
-    // made every projected column kNull, and downstream consumers that
-    // specialize on the declared type (set-operation schemas, typed
-    // aggregates, planning heuristics) silently took their generic path.
-    const bool is_column_ref =
-        item.expression && item.expression->Type() == TypeTag::kColumnValue;
-    const ColumnName column_name =
-        is_column_ref ? item.expression->AsColumnValue().GetColumnName()
-                      : ColumnName();
-    const int source_offset =
-        is_column_ref ? original_schema.Offset(column_name) : -1;
-    if (item.name.empty() && 0 <= source_offset) {
-      cols.emplace_back(
-          original_schema.GetColumn(static_cast<size_t>(source_offset)));
+    const auto& item = columns_[i];
+    const auto& e = item.expression;
+    const int off = ColOffset(e, orig);
+    if (item.name.empty() && e && e->Type() == TypeTag::kColumnValue) {
+      cols.push_back(off >= 0 ? orig.GetColumn(static_cast<size_t>(off))
+                              : Column(e->AsColumnValue().GetColumnName()));
       continue;
     }
-    if (!item.name.empty()) {
-      Column out(item.name);
-      if (0 <= source_offset) {
-        const Column& source =
-            original_schema.GetColumn(static_cast<size_t>(source_offset));
-        out.SetType(source.Type());
-        out.SetUnsigned(source.IsUnsigned());
-      } else if (item.expression) {
-        out.SetType(StaticResultValueType(item.expression, original_schema));
-      }
-      cols.emplace_back(std::move(out));
-      continue;
+    Column out(item.name.empty() ? "$col" + std::to_string(i) : item.name);
+    if (off >= 0) {
+      const Column& s = orig.GetColumn(static_cast<size_t>(off));
+      out.SetType(s.Type());
+      out.SetUnsigned(s.IsUnsigned());
+    } else if (e) {
+      out.SetType(StaticResultValueType(e, orig));
     }
-    if (is_column_ref) {
-      if (0 <= source_offset) {
-        Column source =
-            original_schema.GetColumn(static_cast<size_t>(source_offset));
-        source.Name() = column_name;
-        cols.emplace_back(std::move(source));
-        continue;
-      }
-      cols.emplace_back(column_name);
-      continue;
-    }
-    Column fallback("$col" + std::to_string(i));
-    if (item.expression) {
-      fallback.SetType(StaticResultValueType(item.expression, original_schema));
-    }
-    cols.emplace_back(std::move(fallback));
+    cols.emplace_back(std::move(out));
   }
   return {"", cols};
 }
 
-// EmitExecutor lives in the relational factory
-// (executor/relational_factory.cpp).
-
 const Schema& ProjectionPlan::GetSchema() const { return output_schema_; }
-
 size_t ProjectionPlan::AccessRowCount() const { return src_->AccessRowCount(); }
-
 size_t ProjectionPlan::EmitRowCount() const { return src_->EmitRowCount(); }
 
-bool ProjectionPlan::IsOrderedBy(const std::vector<Expression>& expressions,
-                                 const std::vector<bool>& ascending) const {
-  return IsOrderedBy(expressions, ascending, {});
+bool ProjectionPlan::IsOrderedBy(const Exprs& e, const Bools& a) const {
+  return IsOrderedBy(e, a, {});
 }
-
-bool ProjectionPlan::IsOrderedBy(
-    const std::vector<Expression>& expressions,
-    const std::vector<bool>& ascending,
-    const std::vector<std::optional<bool>>& nulls_first) const {
-  if (expressions.size() != ascending.size() ||
-      (!nulls_first.empty() && nulls_first.size() != expressions.size())) {
+bool ProjectionPlan::IsOrderedBy(const Exprs& exprs, const Bools& asc,
+                                 const OptBools& nf) const {
+  if (exprs.size() != asc.size() ||
+      (!nf.empty() && nf.size() != exprs.size())) {
     return false;
   }
-  const std::string_view src_relation = src_->GetSchema().Name();
-  const auto column_matches_name = [&](const ColumnName& requested,
-                                       const ColumnName& candidate,
-                                       bool allow_src_relation_fallback) {
-    if (requested.schema.empty()) {
-      return candidate.name == requested.name;
-    }
-    if (!candidate.schema.empty()) {
-      return candidate.schema == requested.schema &&
-             candidate.name == requested.name;
-    }
-    return allow_src_relation_fallback && !src_relation.empty() &&
-           src_relation == requested.schema && candidate.name == requested.name;
+  const std::string_view src_rel = src_->GetSchema().Name();
+  const auto eq = [&](const ColumnName& req, const ColumnName& cand, bool fb) {
+    return cand.name == req.name &&
+           (req.schema.empty() ||
+            (!cand.schema.empty()
+                 ? cand.schema == req.schema
+                 : (fb && !src_rel.empty() && src_rel == req.schema)));
   };
-  std::vector<Expression> child_expressions;
-  child_expressions.reserve(expressions.size());
-  for (const Expression& expression : expressions) {
-    if (!expression || expression->Type() != TypeTag::kColumnValue) {
+  Exprs child_exprs;
+  child_exprs.reserve(exprs.size());
+  for (const Expression& expr : exprs) {
+    if (!expr || expr->Type() != TypeTag::kColumnValue) {
       return false;
     }
-    Expression translated = expression;
-    const ColumnName& requested = expression->AsColumnValue().GetColumnName();
-    bool matched = false;
-    bool any_output_has_name = false;
-    for (size_t i = 0; i < columns_.size(); ++i) {
-      const ColumnName& out_name = output_schema_.GetColumn(i).Name();
-      if (out_name.name == requested.name) {
-        any_output_has_name = true;
-      }
-      if (column_matches_name(requested, out_name, columns_[i].name.empty())) {
+    const ColumnName& req = expr->AsColumnValue().GetColumnName();
+    Expression translated = expr;
+    bool matched = false, shadowed = false;
+    const auto rec = [&](const ColumnName& c, bool fb, const Expression& t) {
+      if (eq(req, c, fb)) {
         if (matched) {
           return false;
         }
         matched = true;
-        translated = columns_[i].expression;
+        translated = t;
+      }
+      return true;
+    };
+    for (size_t i = 0; i < columns_.size(); ++i) {
+      const ColumnName& out_n = output_schema_.GetColumn(i).Name();
+      shadowed = shadowed || out_n.name == req.name;
+      if (!rec(out_n, columns_[i].name.empty(), columns_[i].expression)) {
+        return false;
       }
     }
-    if (!matched) {
-      // Allow ORDER BY referencing an aliased source column (e.g.
-      // `SELECT Sc1.c1 AS key ORDER BY Sc1.c1`) or an unprojected,
-      // unshadowed source column (e.g. `SELECT c1, c2 ORDER BY c3`).
-      for (const auto& column : columns_) {
-        if (!column.expression ||
-            column.expression->Type() != TypeTag::kColumnValue) {
-          continue;
-        }
-        const ColumnName& expr_col =
-            column.expression->AsColumnValue().GetColumnName();
-        if (column_matches_name(requested, expr_col, true)) {
-          if (matched) {
-            return false;
-          }
-          matched = true;
-          translated = column.expression;
-        }
-      }
-    }
-    if (!matched && !any_output_has_name &&
-        src_->GetSchema().Offset(requested) >= 0) {
-      matched = true;
-    }
-    if (!matched) {
+    if (!matched && !std::ranges::all_of(columns_, [&](const auto& c) {
+          const auto& e = c.expression;
+          return !e || e->Type() != TypeTag::kColumnValue ||
+                 rec(e->AsColumnValue().GetColumnName(), true, e);
+        })) {
       return false;
     }
-    child_expressions.push_back(std::move(translated));
+    if (!matched && (shadowed || src_->GetSchema().Offset(req) < 0)) {
+      return false;
+    }
+    child_exprs.push_back(std::move(translated));
   }
-  if (nulls_first.empty()) {
-    return src_->IsOrderedBy(child_expressions, ascending);
-  }
-  // Renaming outputs never moves NULLs, so null placement passes through
-  // positionally alongside the translated keys.
-  return src_->IsOrderedBy(child_expressions, ascending, nulls_first);
+  return nf.empty() ? src_->IsOrderedBy(child_exprs, asc)
+                    : src_->IsOrderedBy(child_exprs, asc, nf);
 }
 
 void ProjectionPlan::Dump(std::ostream& o, int indent) const {
-  o << Indent(indent > 0 ? static_cast<size_t>(indent) : size_t{0})
-    << "Project: {";
+  o << Indent(static_cast<size_t>(std::max(indent, 0))) << "Project: {";
   for (size_t i = 0; i < columns_.size(); ++i) {
-    if (0 < i) {
-      o << ", ";
-    }
-    o << columns_[i];
+    o << (i > 0 ? ", " : "") << columns_[i];
   }
   o << "} (estimated rows: " << EmitRowCount() << ")\n";
   DumpChild(o, *src_, indent + 2);
 }
-
 std::string ProjectionPlan::ToString() const {
   std::string s = "Project: {";
   for (size_t i = 0; i < columns_.size(); ++i) {
-    if (0 < i) {
-      s += ", ";
-    }
-    s += columns_[i].name;
+    s += (i > 0 ? ", " : "") + columns_[i].name;
   }
-  s += "} (estimated rows: " + std::to_string(EmitRowCount()) + ")";
-  return s;
+  return s + "} (estimated rows: " + std::to_string(EmitRowCount()) + ")";
 }
 
 bool ProjectionPlan::ContainsParameterSlots() const {
-  if (src_->ContainsParameterSlots()) {
-    return true;
-  }
-  return std::ranges::any_of(columns_, [](const NamedExpression& column) {
-    return ContainsParameterSlot(column.expression);
-  });
+  return src_->ContainsParameterSlots() ||
+         std::ranges::any_of(columns_, [](const auto& c) {
+           return ContainsParameterSlot(c.expression);
+         });
+}
+bool ProjectionPlan::InstallParameterSlots(const std::vector<Value>& params,
+                                           size_t* cursor, Exprs* slots) {
+  const auto collect = [&](auto& c) {
+    return CollectParameterSlots(&c.expression, slots);
+  };
+  return std::ranges::all_of(columns_, collect) &&
+         src_->InstallParameterSlots(params, cursor, slots);
 }
 
-bool ProjectionPlan::InstallParameterSlots(const std::vector<Value>& parameters,
-                                           size_t* cursor,
-                                           std::vector<Expression>* slots) {
-  for (NamedExpression& column : columns_) {
-    if (!CollectParameterSlots(&column.expression, slots)) {
-      return false;
-    }
-  }
-  return src_->InstallParameterSlots(parameters, cursor, slots);
-}
 }  // namespace tinylamb

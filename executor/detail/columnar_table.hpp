@@ -30,16 +30,11 @@
 
 namespace tinylamb::relational_detail {
 
-// Maximum target rows per Structure-of-Arrays chunk so column slices fit L1/L2
-// cache and worker shards concatenate in O(chunks) without row copies.
 inline constexpr size_t kColumnarChunkRows = 2048;
 
 // Append-only slab arena owning computed/copied VARCHAR payloads inside a
-// chunk. Using deque slabs ensures existing string_views remain stable across
-// appends. A slab is raw storage: it is allocated uninitialized
-// (make_unique_for_overwrite) because Store() immediately overwrites the bytes
-// it hands out -- a value-initialized `std::vector<char>(cap)` slab wrote the
-// whole 16 KiB block twice (memset, then memcpy).
+// chunk. Slabs are uninitialized (make_unique_for_overwrite) because Store()
+// immediately overwrites allocated bytes.
 struct ChunkStringArena {
   static constexpr size_t kDefaultSlabBytes = 16384;
   struct Slab {
@@ -51,9 +46,7 @@ struct ChunkStringArena {
   size_t tail_used{0};
   size_t allocated_bytes{0};
 
-  // Move-only (Slab owns a unique_ptr): without an explicit noexcept move,
-  // std::vector<ChunkStringArena>::resize selects the copy path through
-  // move_if_noexcept and fails inside deque's copy constructor.
+  // Explicit noexcept move so vector::resize selects move over copy.
   ChunkStringArena() = default;
   ChunkStringArena(ChunkStringArena&&) noexcept = default;
   ChunkStringArena& operator=(ChunkStringArena&&) noexcept = default;
@@ -61,35 +54,13 @@ struct ChunkStringArena {
   ChunkStringArena& operator=(const ChunkStringArena&) = delete;
   ~ChunkStringArena() = default;
 
-  [[nodiscard]] std::string_view Store(std::string_view text) {
-    if (text.empty()) {
-      return {""};
-    }
-    if (!slabs.empty() && tail_used + text.size() <= slabs.back().capacity) {
-      char* dst = slabs.back().data.get() + tail_used;
-      std::memcpy(dst, text.data(), text.size());
-      tail_used += text.size();
-      return {dst, text.size()};
-    }
-    const size_t cap = std::max(kDefaultSlabBytes, text.size());
-    // NOLINTNEXTLINE(modernize-avoid-c-arrays) dynamically sized slab
-    slabs.push_back(Slab{.data = std::make_unique_for_overwrite<char[]>(cap),
-                         .capacity = cap});
-    allocated_bytes += cap;
-    char* dst = slabs.back().data.get();
-    std::memcpy(dst, text.data(), text.size());
-    tail_used = text.size();
-    return {dst, text.size()};
-  }
+  [[nodiscard]] std::string_view Store(std::string_view text);
 };
 
 struct ColumnarTable;
 
-// Shared per-chunk gather index for late-materialization pointer columns
-// produced by joins and zero-copy filters over ColumnarTables. Keeps the
-// referenced ColumnarTable alive and maps each chunk row r to
-// (src_chunks[r], src_rows[r]), using kNullRow when outer-join padding yields
-// SQL NULL.
+// Shared per-chunk gather index for late-materialization pointer columns; maps
+// row r to (src_chunks[r], src_rows[r]) or kNullRow for SQL NULL.
 struct ChunkGatherIndex {
   static constexpr uint32_t kNullRow = UINT32_MAX;
   std::shared_ptr<const ColumnarTable> source_table;
@@ -98,11 +69,8 @@ struct ChunkGatherIndex {
   bool has_null{false};
 };
 
-// One contiguous column within a ColumnarChunk. Scalar uniform columns store
-// either flat typed vectors (Encoding::kFlat) or zero-copy compressed /
-// dictionary / Frame-of-Reference / constant / late-row-ID representations.
-// Heterogeneous, collated, or array columns cleanly fall back to a per-chunk
-// Value vector.
+// One contiguous column within a ColumnarChunk (SoA flat, constant, dict,
+// frame-of-reference, gathered, or heterogeneous fallback Values).
 struct ColumnarColumn {
   enum class Encoding : uint8_t {
     kFlat = 0,
@@ -121,129 +89,48 @@ struct ColumnarColumn {
   bool has_null{false};
   Encoding encoding{Encoding::kFlat};
 
-  // Flat representation (used when encoding == Encoding::kFlat).
   std::vector<uint8_t> nulls;
   std::vector<int64_t> ints;
   std::vector<double> doubles;
   std::vector<std::string_view> strings;
   std::vector<Value> fallback;
 
-  // Keeps borrowed immutable buffers (LSTableStore, synthesized dictionaries)
-  // and column-local arenas alive even when a ColumnarColumn is sliced or
-  // moved.
   std::shared_ptr<const void> encoding_owner;
   std::vector<std::shared_ptr<const void>> extra_owners;
   std::shared_ptr<ChunkStringArena> local_arena;
 
-  // Encoding::kConstant state.
   size_t const_rows{0};
   bool const_is_null{true};
   int64_t const_int{0};
   double const_double{0.0};
   std::string_view const_string;
 
-  // Encoding::kDictionary state.
   const LSTableColumnDictionary* dict{nullptr};
   const uint8_t* borrowed_dict_u8{nullptr};
   const uint8_t* borrowed_nulls{nullptr};
   size_t borrowed_count{0};
   std::vector<uint32_t> dict_codes;
 
-  // Encoding::kFrameOfReference / raw borrowed integer slice state.
   uint8_t for_width{0};
   int64_t for_base{0};
   const uint8_t* for_bytes{nullptr};
 
-  // Encoding::kGathered late-materialization pointer state.
   std::shared_ptr<const ChunkGatherIndex> gather_index;
   size_t gather_col{0};
 
-  void ResetEncodingState() noexcept {
-    encoding = Encoding::kFlat;
-    encoding_owner.reset();
-    extra_owners.clear();
-    local_arena.reset();
-    const_rows = 0;
-    const_is_null = true;
-    const_int = 0;
-    const_double = 0.0;
-    const_string = {};
-    dict = nullptr;
-    borrowed_dict_u8 = nullptr;
-    borrowed_nulls = nullptr;
-    borrowed_count = 0;
-    dict_codes.clear();
-    for_width = 0;
-    for_base = 0;
-    for_bytes = nullptr;
-    gather_index.reset();
-    gather_col = 0;
-  }
-
-  void ClearFlatVectors() noexcept {
-    nulls.clear();
-    ints.clear();
-    doubles.clear();
-    strings.clear();
-    fallback.clear();
-  }
+  void ResetEncodingState() noexcept;
+  void ClearFlatVectors() noexcept;
 
   [[nodiscard]] bool IsFlat() const noexcept {
     return encoding == Encoding::kFlat;
   }
-
   [[nodiscard]] bool IsEncoded() const noexcept {
     return encoding != Encoding::kFlat;
   }
 
   void Init(ValueType value_type, bool unsigned_flag = false,
-            bool interval_flag = false, size_t reserve_rows = 0) {
-    type = value_type;
-    is_unsigned = unsigned_flag;
-    is_interval = interval_flag;
-    has_null = false;
-    ResetEncodingState();
-    ClearFlatVectors();
-    if (value_type == ValueType::kArray || value_type == ValueType::kStruct ||
-        value_type == ValueType::kNumeric) {
-      is_uniform = false;
-      fallback.reserve(reserve_rows);
-      return;
-    }
-    is_uniform = true;
-    if (reserve_rows == 0) {
-      return;
-    }
-    switch (value_type) {
-      case ValueType::kInt64:
-      case ValueType::kDate:
-        ints.reserve(reserve_rows);
-        break;
-      case ValueType::kDouble:
-        doubles.reserve(reserve_rows);
-        break;
-      case ValueType::kVarChar:
-        strings.reserve(reserve_rows);
-        break;
-      case ValueType::kNull:
-      default:
-        break;
-    }
-  }
-
-  void InitEmptyLike(const ColumnarColumn& proto, size_t reserve_rows = 0) {
-    const size_t flat_reserve = proto.IsFlat() ? reserve_rows : 0;
-    Init(proto.type, proto.is_unsigned, proto.is_interval, flat_reserve);
-    if (!proto.is_uniform) {
-      is_uniform = false;
-      ints.clear();
-      doubles.clear();
-      strings.clear();
-      if (flat_reserve > 0) {
-        fallback.reserve(flat_reserve);
-      }
-    }
-  }
+            bool interval_flag = false, size_t reserve_rows = 0);
+  void InitEmptyLike(const ColumnarColumn& proto, size_t reserve_rows = 0);
 
   [[nodiscard]] size_t DictEntryCount() const noexcept {
     if (dict == nullptr) {
@@ -285,21 +172,23 @@ struct ColumnarColumn {
   }
 
   [[nodiscard]] int64_t ForIntAt(size_t row_idx) const noexcept {
+    const auto add_base = [this](uint64_t delta) {
+      return static_cast<int64_t>(static_cast<uint64_t>(for_base) + delta);
+    };
     switch (for_width) {
       case 0:
         return for_base;
       case 1:
-        return static_cast<int64_t>(static_cast<uint64_t>(for_base) +
-                                    for_bytes[row_idx]);
+        return add_base(for_bytes[row_idx]);
       case 2: {
         uint16_t v = 0;
         std::memcpy(&v, for_bytes + (row_idx * sizeof(v)), sizeof(v));
-        return static_cast<int64_t>(static_cast<uint64_t>(for_base) + v);
+        return add_base(v);
       }
       case 4: {
         uint32_t v = 0;
         std::memcpy(&v, for_bytes + (row_idx * sizeof(v)), sizeof(v));
-        return static_cast<int64_t>(static_cast<uint64_t>(for_base) + v);
+        return add_base(v);
       }
       case 8: {
         int64_t v = 0;
@@ -311,7 +200,6 @@ struct ColumnarColumn {
     }
   }
 
-  // Resolves kGathered indirection to the leaf ColumnarColumn and row index.
   [[nodiscard]] [[gnu::always_inline]] bool NonGatheredIsNull(
       size_t row_idx) const noexcept {
     switch (encoding) {
@@ -319,10 +207,7 @@ struct ColumnarColumn {
         if (!is_uniform) {
           return fallback[row_idx].IsNull();
         }
-        if (type == ValueType::kNull) {
-          return true;
-        }
-        return has_null && nulls[row_idx] != 0;
+        return type == ValueType::kNull || (has_null && nulls[row_idx] != 0);
       case Encoding::kConstant:
         return const_is_null || type == ValueType::kNull;
       case Encoding::kDictionary:
@@ -336,57 +221,21 @@ struct ColumnarColumn {
     return true;
   }
 
-  // Returns false if the resolved value is NULL or out of range.
   [[nodiscard]] inline bool ResolveLeaf(size_t row_idx,
                                         const ColumnarColumn** out_col,
                                         size_t* out_row) const noexcept;
 
   [[nodiscard]] [[gnu::always_inline]] bool TryReadNonNullInt(
       size_t row_idx, int64_t* out) const noexcept {
-    const ColumnarColumn* cur = this;
-    size_t r = row_idx;
-    if (cur->encoding == Encoding::kGathered) [[unlikely]] {
-      if (!ResolveLeaf(row_idx, &cur, &r)) {
-        return false;
-      }
-    }
-    if (cur->NonGatheredIsNull(r)) {
-      return false;
-    }
-    *out = cur->IntAt(r);
-    return true;
+    return TryReadNonNull<&ColumnarColumn::IntAt>(row_idx, out);
   }
-
   [[nodiscard]] [[gnu::always_inline]] bool TryReadNonNullDouble(
       size_t row_idx, double* out) const noexcept {
-    const ColumnarColumn* cur = this;
-    size_t r = row_idx;
-    if (cur->encoding == Encoding::kGathered) [[unlikely]] {
-      if (!ResolveLeaf(row_idx, &cur, &r)) {
-        return false;
-      }
-    }
-    if (cur->NonGatheredIsNull(r)) {
-      return false;
-    }
-    *out = cur->DoubleAt(r);
-    return true;
+    return TryReadNonNull<&ColumnarColumn::DoubleAt>(row_idx, out);
   }
-
   [[nodiscard]] [[gnu::always_inline]] bool TryReadNonNullString(
       size_t row_idx, std::string_view* out) const noexcept {
-    const ColumnarColumn* cur = this;
-    size_t r = row_idx;
-    if (cur->encoding == Encoding::kGathered) [[unlikely]] {
-      if (!ResolveLeaf(row_idx, &cur, &r)) {
-        return false;
-      }
-    }
-    if (cur->NonGatheredIsNull(r)) {
-      return false;
-    }
-    *out = cur->StringAt(r);
-    return true;
+    return TryReadNonNull<&ColumnarColumn::StringAt>(row_idx, out);
   }
 
   [[nodiscard]] bool IsNull(size_t row_idx) const noexcept {
@@ -403,10 +252,9 @@ struct ColumnarColumn {
   [[nodiscard]] int64_t IntAt(size_t row_idx) const noexcept {
     const ColumnarColumn* cur = this;
     size_t r = row_idx;
-    if (cur->encoding == Encoding::kGathered) {
-      if (!ResolveLeaf(row_idx, &cur, &r)) {
-        return 0;
-      }
+    if (cur->encoding == Encoding::kGathered &&
+        !ResolveLeaf(row_idx, &cur, &r)) {
+      return 0;
     }
     switch (cur->encoding) {
       case Encoding::kFlat:
@@ -429,10 +277,9 @@ struct ColumnarColumn {
   [[nodiscard]] double DoubleAt(size_t row_idx) const noexcept {
     const ColumnarColumn* cur = this;
     size_t r = row_idx;
-    if (cur->encoding == Encoding::kGathered) {
-      if (!ResolveLeaf(row_idx, &cur, &r)) {
-        return 0.0;
-      }
+    if (cur->encoding == Encoding::kGathered &&
+        !ResolveLeaf(row_idx, &cur, &r)) {
+      return 0.0;
     }
     switch (cur->encoding) {
       case Encoding::kFlat:
@@ -455,10 +302,9 @@ struct ColumnarColumn {
   [[nodiscard]] std::string_view StringAt(size_t row_idx) const noexcept {
     const ColumnarColumn* cur = this;
     size_t r = row_idx;
-    if (cur->encoding == Encoding::kGathered) {
-      if (!ResolveLeaf(row_idx, &cur, &r)) {
-        return {};
-      }
+    if (cur->encoding == Encoding::kGathered &&
+        !ResolveLeaf(row_idx, &cur, &r)) {
+      return {};
     }
     switch (cur->encoding) {
       case Encoding::kFlat:
@@ -494,7 +340,6 @@ struct ColumnarColumn {
     const_is_null = true;
     const_rows = count;
   }
-
   void SetConstantInt(ValueType vt, bool unsigned_flag, int64_t val,
                       size_t count) {
     Init(vt, unsigned_flag, false, 0);
@@ -504,7 +349,6 @@ struct ColumnarColumn {
     const_int = val;
     const_rows = count;
   }
-
   void SetConstantDouble(double val, size_t count) {
     Init(ValueType::kDouble, false, false, 0);
     encoding = Encoding::kConstant;
@@ -513,7 +357,6 @@ struct ColumnarColumn {
     const_double = val;
     const_rows = count;
   }
-
   void SetConstantString(std::string_view val, bool interval_flag, size_t count,
                          std::shared_ptr<const void> owner = nullptr) {
     Init(ValueType::kVarChar, false, interval_flag, 0);
@@ -571,42 +414,8 @@ struct ColumnarColumn {
     return local_arena.get();
   }
 
-  void RetainOwner(std::shared_ptr<const void> owner) {
-    if (owner == nullptr) {
-      return;
-    }
-    if (encoding_owner == nullptr) {
-      encoding_owner = std::move(owner);
-      return;
-    }
-    if (encoding_owner.get() == owner.get()) {
-      return;
-    }
-    for (const auto& existing : extra_owners) {
-      if (existing.get() == owner.get()) {
-        return;
-      }
-    }
-    extra_owners.push_back(std::move(owner));
-  }
-
-  void RetainOwnersFrom(const ColumnarColumn& src) {
-    if (this == &src) {
-      return;
-    }
-    if (src.encoding_owner != nullptr) {
-      RetainOwner(src.encoding_owner);
-    }
-    for (const auto& owner : src.extra_owners) {
-      RetainOwner(owner);
-    }
-    if (src.local_arena != nullptr) {
-      RetainOwner(src.local_arena);
-    }
-    if (src.encoding == Encoding::kGathered && src.gather_index != nullptr) {
-      RetainOwner(src.gather_index);
-    }
-  }
+  void RetainOwner(std::shared_ptr<const void> owner);
+  void RetainOwnersFrom(const ColumnarColumn& src);
 
   void SetGathered(std::shared_ptr<const ChunkGatherIndex> idx, size_t col_idx,
                    ValueType vt, bool unsigned_flag, bool interval_flag,
@@ -627,92 +436,8 @@ struct ColumnarColumn {
   }
 
   bool UpgradeNullTo(ValueType value_type, bool unsigned_flag,
-                     bool interval_flag, size_t prev_rows) {
-    if (encoding == Encoding::kConstant && const_is_null &&
-        type == ValueType::kNull && value_type != ValueType::kArray &&
-        value_type != ValueType::kStruct && value_type != ValueType::kNumeric &&
-        value_type != ValueType::kNull) {
-      type = value_type;
-      is_unsigned = unsigned_flag;
-      is_interval = interval_flag;
-      has_null = (prev_rows > 0);
-      return true;
-    }
-    if (encoding != Encoding::kFlat) {
-      return false;
-    }
-    if (!is_uniform || type != ValueType::kNull ||
-        value_type == ValueType::kArray || value_type == ValueType::kStruct ||
-        value_type == ValueType::kNumeric || value_type == ValueType::kNull) {
-      return false;
-    }
-    Init(value_type, unsigned_flag, interval_flag, prev_rows + 1);
-    if (prev_rows > 0) {
-      has_null = true;
-      nulls.assign(prev_rows, 1);
-      switch (type) {
-        case ValueType::kInt64:
-        case ValueType::kDate:
-          ints.assign(prev_rows, 0);
-          break;
-        case ValueType::kDouble:
-          doubles.assign(prev_rows, 0.0);
-          break;
-        case ValueType::kVarChar:
-          strings.assign(prev_rows, std::string_view{});
-          break;
-        default:
-          break;
-      }
-    }
-    return true;
-  }
-
-  void AppendNull(size_t prev_rows) {
-    if (encoding == Encoding::kConstant) {
-      if (const_is_null || type == ValueType::kNull) {
-        const_rows = std::max(const_rows, prev_rows);
-        ++const_rows;
-        if (type != ValueType::kNull) {
-          has_null = true;
-        }
-        return;
-      }
-      MaterializeToFlat(prev_rows);
-    } else if (encoding == Encoding::kDictionary) {
-      if (borrowed_dict_u8 != nullptr) {
-        MaterializeDictCodes(prev_rows);
-      }
-      has_null = true;
-      dict_codes.push_back(kNullDictCode);
-      return;
-    } else if (encoding != Encoding::kFlat) {
-      MaterializeToFlat(prev_rows);
-    }
-    if (!is_uniform) {
-      fallback.emplace_back();
-      return;
-    }
-    if (type == ValueType::kNull) {
-      return;
-    }
-    EnsureNullBitmap(prev_rows);
-    nulls.push_back(1);
-    switch (type) {
-      case ValueType::kInt64:
-      case ValueType::kDate:
-        ints.push_back(0);
-        break;
-      case ValueType::kDouble:
-        doubles.push_back(0.0);
-        break;
-      case ValueType::kVarChar:
-        strings.emplace_back();
-        break;
-      default:
-        break;
-    }
-  }
+                     bool interval_flag, size_t prev_rows);
+  void AppendNull(size_t prev_rows);
 
   void AppendInt(int64_t v) {
     if (has_null) {
@@ -720,14 +445,12 @@ struct ColumnarColumn {
     }
     ints.push_back(v);
   }
-
   void AppendDouble(double v) {
     if (has_null) {
       nulls.push_back(0);
     }
     doubles.push_back(v);
   }
-
   void AppendString(std::string_view sv) {
     if (has_null) {
       nulls.push_back(0);
@@ -735,123 +458,14 @@ struct ColumnarColumn {
     strings.push_back(sv);
   }
 
-  // Keep the logical type available to schema consumers while storing each
-  // cell with its own runtime type.
   void InitFallback(ValueType logical_type, size_t reserve_rows) {
     Init(logical_type);
     DemoteToFallback(0);
     fallback.reserve(reserve_rows);
   }
 
-  void DemoteToFallback(size_t prev_rows) {
-    if (encoding != Encoding::kFlat) {
-      MaterializeToFlat(prev_rows);
-    }
-    if (!is_uniform) {
-      return;
-    }
-    std::vector<Value> out;
-    out.reserve(prev_rows);
-    for (size_t r = 0; r < prev_rows; ++r) {
-      Value v = ValueAt(r);
-      EnsureFallbackValueOwned(v);
-      out.push_back(std::move(v));
-    }
-    is_uniform = false;
-    has_null = false;
-    std::vector<uint8_t>().swap(nulls);
-    std::vector<int64_t>().swap(ints);
-    std::vector<double>().swap(doubles);
-    std::vector<std::string_view>().swap(strings);
-    fallback = std::move(out);
-  }
-
-  void AppendValue(const Value& v, ChunkStringArena* arena, size_t prev_rows) {
-    if (encoding != Encoding::kFlat) {
-      if (encoding == Encoding::kConstant) {
-        if (v.IsNull()) {
-          if (const_is_null || type == ValueType::kNull) {
-            const_rows = std::max(const_rows, prev_rows);
-            ++const_rows;
-            if (type != ValueType::kNull) {
-              has_null = true;
-            }
-            return;
-          }
-        } else if (!const_is_null && v.type == type &&
-                   v.IsUnsigned() == is_unsigned &&
-                   v.IsInterval() == is_interval && v.Collation() == 0) {
-          const bool matches =
-              (type == ValueType::kInt64 || type == ValueType::kDate)
-                  ? (v.value.int_value == const_int)
-              : (type == ValueType::kDouble)
-                  ? (std::bit_cast<uint64_t>(v.value.double_value) ==
-                     std::bit_cast<uint64_t>(const_double))
-              : (type == ValueType::kVarChar)
-                  ? (v.value.varchar_value == const_string)
-                  : false;
-          if (matches) {
-            const_rows = std::max(const_rows, prev_rows);
-            ++const_rows;
-            return;
-          }
-        }
-      }
-      MaterializeToFlat(prev_rows, arena);
-    }
-    if (!is_uniform) {
-      fallback.push_back(v);
-      return;
-    }
-    if (v.IsNull()) {
-      AppendNull(prev_rows);
-      return;
-    }
-    if (type == ValueType::kNull && v.type != ValueType::kArray &&
-        v.type != ValueType::kStruct && v.type != ValueType::kNumeric &&
-        !v.IsCaseInsensitive() &&
-        (v.type == ValueType::kVarChar
-             ? (v.Collation() == 0 || v.IsInterval())
-             : (v.Collation() == 0 || v.IsUnsigned()))) {
-      UpgradeNullTo(v.type, v.IsUnsigned(), v.IsInterval(), prev_rows);
-    }
-    if (v.type == ValueType::kArray || v.type == ValueType::kStruct ||
-        v.type == ValueType::kNumeric || v.type != type ||
-        (v.type == ValueType::kInt64 &&
-         ((is_unsigned && !v.IsUnsigned()) ||
-          (!is_unsigned && v.Collation() != 0))) ||
-        (v.type == ValueType::kVarChar &&
-         ((is_interval && !v.IsInterval()) ||
-          (!is_interval && v.Collation() != 0))) ||
-        ((v.type == ValueType::kDate || v.type == ValueType::kDouble) &&
-         v.Collation() != 0)) {
-      DemoteToFallback(prev_rows);
-      fallback.push_back(v);
-      return;
-    }
-    if (has_null) {
-      nulls.push_back(0);
-    }
-    switch (type) {
-      case ValueType::kInt64:
-      case ValueType::kDate:
-        ints.push_back(v.value.int_value);
-        break;
-      case ValueType::kDouble:
-        doubles.push_back(v.value.double_value);
-        break;
-      case ValueType::kVarChar: {
-        ChunkStringArena* target_arena =
-            arena != nullptr ? arena : EnsureLocalArena();
-        strings.push_back(target_arena->Store(v.value.varchar_value));
-        break;
-      }
-      default:
-        DemoteToFallback(prev_rows);
-        fallback.push_back(v);
-        break;
-    }
-  }
+  void DemoteToFallback(size_t prev_rows);
+  void AppendValue(const Value& v, ChunkStringArena* arena, size_t prev_rows);
 
   [[gnu::always_inline]] void NonGatheredWriteValueInto(size_t r,
                                                         Value* dst) const {
@@ -860,30 +474,7 @@ struct ColumnarColumn {
         dst->SetNull();
         return;
       }
-      switch (type) {
-        case ValueType::kInt64:
-          dst->SetInt64(const_int);
-          if (is_unsigned) {
-            dst->SetUnsigned();
-          }
-          break;
-        case ValueType::kDate:
-          dst->SetInt64(const_int);
-          dst->type = ValueType::kDate;
-          break;
-        case ValueType::kDouble:
-          dst->SetDouble(const_double);
-          break;
-        case ValueType::kVarChar:
-          dst->CopyFromStringView(const_string);
-          if (is_interval) {
-            dst->SetInterval();
-          }
-          break;
-        default:
-          dst->SetNull();
-          break;
-      }
+      AssignTypedScalar(const_int, const_double, const_string, dst);
       return;
     }
     if (encoding == Encoding::kDictionary) {
@@ -894,29 +485,19 @@ struct ColumnarColumn {
       }
       switch (type) {
         case ValueType::kVarChar:
-          dst->CopyFromStringView(dict->StringEntryAt(code));
-          if (is_interval) {
-            dst->SetInterval();
-          }
-          break;
+          AssignTypedScalar(0, 0.0, dict->StringEntryAt(code), dst);
+          return;
         case ValueType::kInt64:
-          dst->SetInt64(dict->IntEntryAt(code));
-          if (is_unsigned) {
-            dst->SetUnsigned();
-          }
-          break;
         case ValueType::kDate:
-          dst->SetInt64(dict->IntEntryAt(code));
-          dst->type = ValueType::kDate;
-          break;
+          AssignTypedScalar(dict->IntEntryAt(code), 0.0, {}, dst);
+          return;
         case ValueType::kDouble:
-          dst->SetDouble(dict->DoubleEntries()[code]);
-          break;
+          AssignTypedScalar(0, dict->DoubleEntries()[code], {}, dst);
+          return;
         default:
           dst->SetNull();
-          break;
+          return;
       }
-      return;
     }
     if (encoding == Encoding::kFrameOfReference) {
       if (has_null && borrowed_nulls != nullptr && borrowed_nulls[r] != 0) {
@@ -933,11 +514,7 @@ struct ColumnarColumn {
     }
     if (!is_uniform) {
       *dst = fallback[r];
-      if (dst->type == ValueType::kVarChar && dst->owned_data.empty() &&
-          !dst->value.varchar_value.empty()) {
-        dst->owned_data.assign(dst->value.varchar_value);
-        dst->value.varchar_value = dst->owned_data;
-      }
+      EnsureFallbackValueOwned(*dst);
       return;
     }
     if (NonGatheredIsNull(r)) {
@@ -946,28 +523,18 @@ struct ColumnarColumn {
     }
     switch (type) {
       case ValueType::kInt64:
-        dst->SetInt64(ints[r]);
-        if (is_unsigned) {
-          dst->SetUnsigned();
-        }
-        break;
       case ValueType::kDate:
-        dst->SetInt64(ints[r]);
-        dst->type = ValueType::kDate;
-        break;
+        AssignTypedScalar(ints[r], 0.0, {}, dst);
+        return;
       case ValueType::kDouble:
-        dst->SetDouble(doubles[r]);
-        break;
-      case ValueType::kVarChar: {
-        dst->CopyFromStringView(strings[r]);
-        if (is_interval) {
-          dst->SetInterval();
-        }
-        break;
-      }
+        AssignTypedScalar(0, doubles[r], {}, dst);
+        return;
+      case ValueType::kVarChar:
+        AssignTypedScalar(0, 0.0, strings[r], dst);
+        return;
       default:
         dst->SetNull();
-        break;
+        return;
     }
   }
 
@@ -1030,21 +597,7 @@ struct ColumnarColumn {
   }
 
   void SyncFromBytecodeSink(const BytecodeColumnSink& sink,
-                            ChunkStringArena* arena, size_t added_rows) {
-    type = sink.type;
-    is_uniform = sink.is_uniform;
-    has_null = sink.has_null;
-    if (sink.may_borrow_constant_strings && is_uniform &&
-        type == ValueType::kVarChar && arena != nullptr &&
-        added_rows <= strings.size()) {
-      const size_t start = strings.size() - added_rows;
-      for (size_t i = start; i < strings.size(); ++i) {
-        if (!has_null || nulls[i] == 0) {
-          strings[i] = arena->Store(strings[i]);
-        }
-      }
-    }
-  }
+                            ChunkStringArena* arena, size_t added_rows);
 
   [[nodiscard]] Value ValueAt(size_t r) const {
     Value v;
@@ -1070,11 +623,55 @@ struct ColumnarColumn {
            (dict_codes.size() * sizeof(uint32_t)) +
            (local_arena != nullptr ? local_arena->allocated_bytes : 0);
   }
+
+ private:
+  template <auto Reader, typename T>
+  [[nodiscard]] [[gnu::always_inline]] bool TryReadNonNull(
+      size_t row_idx, T* out) const noexcept {
+    const ColumnarColumn* cur = this;
+    size_t r = row_idx;
+    if (cur->encoding == Encoding::kGathered) [[unlikely]] {
+      if (!ResolveLeaf(row_idx, &cur, &r)) {
+        return false;
+      }
+    }
+    if (cur->NonGatheredIsNull(r)) {
+      return false;
+    }
+    *out = (cur->*Reader)(r);
+    return true;
+  }
+
+  [[gnu::always_inline]] void AssignTypedScalar(int64_t i_val, double d_val,
+                                                std::string_view s_val,
+                                                Value* dst) const {
+    switch (type) {
+      case ValueType::kInt64:
+        dst->SetInt64(i_val);
+        if (is_unsigned) {
+          dst->SetUnsigned();
+        }
+        break;
+      case ValueType::kDate:
+        dst->SetInt64(i_val);
+        dst->type = ValueType::kDate;
+        break;
+      case ValueType::kDouble:
+        dst->SetDouble(d_val);
+        break;
+      case ValueType::kVarChar:
+        dst->CopyFromStringView(s_val);
+        if (is_interval) {
+          dst->SetInterval();
+        }
+        break;
+      default:
+        dst->SetNull();
+        break;
+    }
+  }
 };
 
-// One horizontal batch of up to kColumnarChunkRows stored in
-// Structure-of-Arrays layout, carrying shared ownership of any borrowed backing
-// slabs.
 struct ColumnarChunk {
   size_t rows{0};
   std::vector<ColumnarColumn> columns;
@@ -1088,64 +685,10 @@ struct ColumnarChunk {
     return string_arena.get();
   }
 
-  void AppendKeepaliveUnique(std::shared_ptr<const void> owner) {
-    if (owner == nullptr) {
-      return;
-    }
-    for (const auto& existing : keepalives) {
-      if (existing.get() == owner.get()) {
-        return;
-      }
-    }
-    keepalives.push_back(std::move(owner));
-  }
-
-  void RetainColumnOwners(const ColumnarColumn& sc) {
-    if (sc.encoding_owner != nullptr) {
-      AppendKeepaliveUnique(sc.encoding_owner);
-    }
-    for (const auto& owner : sc.extra_owners) {
-      AppendKeepaliveUnique(owner);
-    }
-    if (sc.local_arena != nullptr) {
-      AppendKeepaliveUnique(sc.local_arena);
-    }
-    if (sc.gather_index != nullptr) {
-      AppendKeepaliveUnique(sc.gather_index);
-    }
-  }
-
-  void InitFromSchema(const Schema& schema, size_t reserve_rows = 0) {
-    rows = 0;
-    const size_t cols = schema.ColumnCount();
-    columns.resize(cols);
-    for (size_t c = 0; c < cols; ++c) {
-      const Column& col = schema.GetColumn(c);
-      columns[c].Init(col.Type(), col.IsUnsigned(), col.IsInterval(),
-                      reserve_rows);
-    }
-  }
-
-  void AppendRow(const Row& row) {
-    const size_t cols = columns.size();
-    ChunkStringArena* arena = string_arena.get();
-    for (size_t c = 0; c < cols; ++c) {
-      if (c < row.Count()) {
-        const Value& v = row[c];
-        if (!v.IsNull() && v.type == ValueType::kVarChar &&
-            columns[c].is_uniform &&
-            (columns[c].type == ValueType::kVarChar ||
-             columns[c].type == ValueType::kNull) &&
-            arena == nullptr) {
-          arena = EnsureArena();
-        }
-        columns[c].AppendValue(v, arena, rows);
-      } else {
-        columns[c].AppendNull(rows);
-      }
-    }
-    ++rows;
-  }
+  void AppendKeepaliveUnique(std::shared_ptr<const void> owner);
+  void RetainColumnOwners(const ColumnarColumn& sc);
+  void InitFromSchema(const Schema& schema, size_t reserve_rows = 0);
+  void AppendRow(const Row& row);
 
   void MaterializeRowInto(size_t r, Row* dst) const {
     const size_t cols = columns.size();
@@ -1161,140 +704,37 @@ struct ColumnarChunk {
     return dst;
   }
 
-  [[nodiscard]] size_t EstimatedBytes() const {
-    size_t bytes = string_arena ? string_arena->allocated_bytes : 0;
-    std::array<const ChunkGatherIndex*, 8> inline_gi{};
-    size_t inline_count = 0;
-    std::vector<const ChunkGatherIndex*> overflow_gi;
-    for (const ColumnarColumn& col : columns) {
-      bytes += col.EstimatedBytes();
-      if (col.gather_index != nullptr) {
-        const ChunkGatherIndex* gi = col.gather_index.get();
-        bool found = false;
-        for (size_t i = 0; i < inline_count; ++i) {
-          if (inline_gi[i] == gi) {
-            found = true;
-            break;
-          }
-        }
-        if (!found && !overflow_gi.empty()) {
-          for (const ChunkGatherIndex* prev : overflow_gi) {
-            if (prev == gi) {
-              found = true;
-              break;
-            }
-          }
-        }
-        if (!found) {
-          if (inline_count < inline_gi.size()) {
-            inline_gi[inline_count++] = gi;
-          } else {
-            overflow_gi.push_back(gi);
-          }
-          bytes +=
-              (gi->src_chunks.size() + gi->src_rows.size()) * sizeof(uint32_t);
-        }
-      }
-    }
-    return bytes;
-  }
+  [[nodiscard]] size_t EstimatedBytes() const;
 };
 
-// Whole-relation Structure-of-Arrays container composed of L2-friendly
-// ColumnarChunks plus shared immutable backing owners (e.g. LSTableStore).
 struct ColumnarTable {
   size_t total_rows{0};
   std::vector<ColumnarChunk> chunks;
   std::vector<std::shared_ptr<const void>> keepalives;
   std::shared_ptr<QueryMemoryCharge> memory_charge;
 
-  [[nodiscard]] bool TryAppendChunk(ColumnarChunk&& chunk) {
-    if (chunk.rows == 0) {
-      return true;
-    }
-    const size_t added_bytes = chunk.EstimatedBytes();
-    if (added_bytes > 0) {
-      auto target_charge = memory_charge != nullptr
-                               ? memory_charge
-                               : std::make_shared<QueryMemoryCharge>();
-      if (!target_charge->TryAdd(added_bytes)) {
-        return false;
-      }
-      memory_charge = std::move(target_charge);
-    }
-    total_rows += chunk.rows;
-    chunks.push_back(std::move(chunk));
-    return true;
-  }
-
+  [[nodiscard]] bool TryAppendChunk(ColumnarChunk&& chunk);
   [[nodiscard]] Status TryAppendChunkStatus(
       ColumnarChunk&& chunk,
       const char* oom_msg = "columnar table exceeds memory budget") {
-    if (!TryAppendChunk(std::move(chunk))) {
-      return StatusError(StatusCode::kMemoryLimitExceeded, oom_msg);
-    }
-    return Status::kSuccess;
+    return TryAppendChunk(std::move(chunk))
+               ? Status::kSuccess
+               : StatusError(StatusCode::kMemoryLimitExceeded, oom_msg);
   }
-
   void AppendChunk(ColumnarChunk&& chunk) {
     if (!TryAppendChunk(std::move(chunk))) {
       throw std::bad_alloc();
     }
   }
 
-  [[nodiscard]] bool TryAppendTable(ColumnarTable&& other) {
-    if (other.total_rows == 0 && other.chunks.empty()) {
-      other.memory_charge.reset();
-      return true;
-    }
-    const size_t fallback_bytes = other.EstimatedBytes();
-    const bool adopt_unique =
-        other.memory_charge != nullptr && other.memory_charge.use_count() == 1;
-    if (!adopt_unique && fallback_bytes > 0) {
-      auto target_charge = memory_charge != nullptr
-                               ? memory_charge
-                               : std::make_shared<QueryMemoryCharge>();
-      if (!target_charge->TryAdd(fallback_bytes)) {
-        return false;
-      }
-      memory_charge = std::move(target_charge);
-    }
-    for (auto& owner : other.keepalives) {
-      if (owner != nullptr) {
-        keepalives.push_back(std::move(owner));
-      }
-    }
-    total_rows += other.total_rows;
-    ReserveGeometric(chunks, other.chunks.size());
-    for (ColumnarChunk& chunk : other.chunks) {
-      if (chunk.rows > 0) {
-        chunks.push_back(std::move(chunk));
-      }
-    }
-    if (adopt_unique) {
-      if (memory_charge == nullptr) {
-        memory_charge = std::move(other.memory_charge);
-      } else {
-        memory_charge->Adopt(other.memory_charge->DetachBytes());
-        other.memory_charge.reset();
-      }
-    } else {
-      other.memory_charge.reset();
-    }
-    other.total_rows = 0;
-    other.chunks.clear();
-    return true;
-  }
-
+  [[nodiscard]] bool TryAppendTable(ColumnarTable&& other);
   [[nodiscard]] Status TryAppendTableStatus(
       ColumnarTable&& other,
       const char* oom_msg = "columnar table exceeds memory budget") {
-    if (!TryAppendTable(std::move(other))) {
-      return StatusError(StatusCode::kMemoryLimitExceeded, oom_msg);
-    }
-    return Status::kSuccess;
+    return TryAppendTable(std::move(other))
+               ? Status::kSuccess
+               : StatusError(StatusCode::kMemoryLimitExceeded, oom_msg);
   }
-
   void AppendTable(ColumnarTable&& other) {
     if (!TryAppendTable(std::move(other))) {
       throw std::bad_alloc();
@@ -1306,14 +746,7 @@ struct ColumnarTable {
       keepalives.push_back(std::move(owner));
     }
   }
-
-  [[nodiscard]] size_t EstimatedBytes() const {
-    size_t bytes = 0;
-    for (const ColumnarChunk& chunk : chunks) {
-      bytes += chunk.EstimatedBytes();
-    }
-    return bytes;
-  }
+  [[nodiscard]] size_t EstimatedBytes() const;
 };
 
 inline bool ColumnarColumn::ResolveLeaf(size_t row_idx,
@@ -1347,30 +780,22 @@ inline bool ColumnarColumn::ResolveLeaf(size_t row_idx,
   return !cur->NonGatheredIsNull(r);
 }
 
-// Case-insensitive SQL column resolution in schema.
 [[nodiscard]] std::optional<size_t> LocalColumnOffset(const Schema& schema,
                                                       const ColumnName& name);
 
-// Scalar-only SQL column resolution (excludes whole-row alias matches).
 [[nodiscard]] std::optional<size_t> ResolveScalarColumnOffset(
     const Schema& schema, const ColumnName& name);
 
-// Specification for pushing SELECT projection into scan/producer SoA sink.
 struct PushedScanProjection {
   std::vector<Expression> expressions;
   Schema output_schema;
 };
 
-// Computes zero-copy UTF-8 substring slice matching AST SUBSTR/SUBSTRING rules
-// (`start > 0`: 1-based, `start < 0`: from end, `start == 0`: from start;
-// caller must ensure `length >= 0` when `has_length`).
 [[nodiscard]] std::string_view SliceUtf8SubstringView(std::string_view s,
                                                       int64_t start,
                                                       int64_t length,
                                                       bool has_length) noexcept;
 
-// Precompiled projection over an SoA input schema (columnar chunks or
-// LSTablePageBlock views).
 struct CompiledColumnarProjection {
   enum class Kind : uint8_t {
     kPassThrough,
@@ -1400,30 +825,22 @@ struct CompiledColumnarProjection {
       Schema out_schema);
 };
 
-// Evaluates a context-free CompiledColumnarProjection over `input`, returning
-// std::nullopt if any chunk requires contextual AST fallback
-// (`Kind::kFallback`) or an error Status on SQL evaluation error.
 [[nodiscard]] StatusOr<std::optional<std::shared_ptr<ColumnarTable>>>
 TryProjectColumnarTable(
     const CompiledColumnarProjection& plan, const ColumnarTable& input,
     std::shared_ptr<const ColumnarTable>* mutable_input = nullptr);
 
-// Slices `[begin, begin + count)` from `input` preserving zero-copy chunk
-// references and string lifetimes, returning kMemoryLimitExceeded on OOM.
 [[nodiscard]] StatusOr<std::shared_ptr<ColumnarTable>> TrySliceColumnarTable(
     const ColumnarTable& input, size_t begin, size_t count);
 
 [[nodiscard]] std::shared_ptr<ColumnarTable> SliceColumnarTable(
     const ColumnarTable& input, size_t begin, size_t count);
 
-// Materializes a ColumnarTable into row-oriented storage (parallel when large).
 [[nodiscard]] Status MaterializeColumnarTableToRows(const ColumnarTable& table,
                                                     const Schema& schema,
                                                     std::vector<Row>* out_rows,
                                                     bool* uniform_ok);
 
-// Converts row-oriented storage into SoA ColumnarChunks when interoperating
-// with row-emitting producers (parallel when large).
 [[nodiscard]] StatusOr<std::shared_ptr<ColumnarTable>>
 TryProjectColumnarTableBySlots(const ColumnarTable& input,
                                std::span<const slot_t> slots,

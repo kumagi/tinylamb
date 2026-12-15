@@ -1666,17 +1666,23 @@ TEST_F(SqlEngineExtraTest, UpdateFromMultiMatchReportsUpdateNotMerge) {
 TEST_F(SqlEngineExtraTest, PlanOptToggleBitsTrackExecEngineAndSiblingFusion) {
   ScopedEnvVar restore_engine("TINYLAMB_EXEC_ENGINE", nullptr);
   ScopedEnvVar restore_fuse("TINYLAMB_FUSE_SIBLING_AGG", nullptr);
+  ScopedEnvVar restore_split("TINYLAMB_DISABLE_SPLIT_JOIN", nullptr);
   const uint64_t baseline = CurrentPlanOptToggleBits();
 
+  // TINYLAMB_EXEC_ENGINE=legacy is retired; pipeline execution is always used.
   ::tinylamb::platform::SetEnv("TINYLAMB_EXEC_ENGINE", "legacy", 1);
   const uint64_t with_legacy = CurrentPlanOptToggleBits();
   ::tinylamb::platform::UnsetEnv("TINYLAMB_EXEC_ENGINE");
   ::tinylamb::platform::SetEnv("TINYLAMB_FUSE_SIBLING_AGG", "0", 1);
   const uint64_t with_no_fuse = CurrentPlanOptToggleBits();
+  ::tinylamb::platform::UnsetEnv("TINYLAMB_FUSE_SIBLING_AGG");
+  ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_SPLIT_JOIN", "1", 1);
+  const uint64_t with_no_split = CurrentPlanOptToggleBits();
 
-  EXPECT_NE(with_legacy, baseline);
+  EXPECT_EQ(with_legacy, baseline);
   EXPECT_NE(with_no_fuse, baseline);
-  EXPECT_NE(with_legacy, with_no_fuse);
+  EXPECT_NE(with_no_split, baseline);
+  EXPECT_NE(with_no_fuse, with_no_split);
 }
 
 TEST_F(SqlEngineExtraTest, SessionLocalDefinitionsBypassPlanAndTemplateCaches) {
