@@ -13,7 +13,6 @@
 #include "common/status_or.hpp"
 
 namespace tinylamb {
-
 namespace {
 
 namespace sc = std::chrono;
@@ -33,10 +32,8 @@ sc::sys_days DaysToSysDays(int64_t days) noexcept {
   return sc::sys_days{sc::days{static_cast<int>(days)}};
 }
 
-// Floor division/modulo so negative offsets map into the previous year.
 std::pair<int64_t, int64_t> FloorDivMod(int64_t a, int64_t b) noexcept {
-  int64_t q = a / b;
-  int64_t r = a % b;
+  int64_t q = a / b, r = a % b;
   if (r != 0 && ((r < 0) != (b < 0))) {
     --q;
     r += b;
@@ -44,8 +41,6 @@ std::pair<int64_t, int64_t> FloorDivMod(int64_t a, int64_t b) noexcept {
   return {q, r};
 }
 
-// Shift `base` in int64 (chrono::months/years truncate at int), clamping
-// day-of-month overflows to month end per SQL interval semantics.
 StatusOr<int64_t> ShiftYMDClamped(int64_t base_days, int64_t add_years,
                                   int64_t add_months) {
   const sc::year_month_day base{DaysToSysDays(base_days)};
@@ -53,8 +48,7 @@ StatusOr<int64_t> ShiftYMDClamped(int64_t base_days, int64_t add_years,
       FloorDivMod(static_cast<int64_t>(static_cast<unsigned>(base.month())) -
                       1 + add_months,
                   12);
-  int64_t stepped_year = 0;
-  int64_t new_year = 0;
+  int64_t stepped_year = 0, new_year = 0;
   if (__builtin_add_overflow(
           static_cast<int64_t>(static_cast<int>(base.year())), add_years,
           &stepped_year) ||
@@ -136,13 +130,11 @@ StatusOr<int> TryTimeZoneOffsetAtLocalTime(std::string_view zone, int year,
   if (offset.front() == '+' || offset.front() == '-') {
     const int sign = offset.front() == '-' ? -1 : 1;
     offset.remove_prefix(1);
-    int m = 0;
-    int s = 0;
+    int m = 0, s = 0;
     std::string_view h_sv = offset;
     if (const size_t c1 = offset.find(':'); c1 != std::string_view::npos) {
       h_sv = offset.substr(0, c1);
       std::string_view rest = offset.substr(c1 + 1);
-      // Accept ±HH:MM:SS so FormatTimeZoneOffset's LMT offsets round-trip.
       if (const size_t c2 = rest.find(':'); c2 != std::string_view::npos) {
         s = ParseBoundedDigits(rest.substr(c2 + 1), 2, 2);
         rest = rest.substr(0, c2);
@@ -168,7 +160,6 @@ StatusOr<int> TryTimeZoneOffsetAtLocalTime(std::string_view zone, int year,
 }
 
 StatusOr<int64_t> TryParseDateDays(std::string_view date) {
-  // Strict "Y-M-D" scan: bounded decimal fields separated by '-', no extras.
   const size_t d1 = date.find('-');
   const size_t d2 = d1 == std::string_view::npos ? d1 : date.find('-', d1 + 1);
   const int y = d2 == std::string_view::npos
@@ -189,11 +180,11 @@ StatusOr<int64_t> TryParseDateDays(std::string_view date) {
 }
 
 StatusOr<std::string> TryFormatDateDays(int64_t days) {
-  return FormatYmdString(days, /*allow_bc=*/false);
+  return FormatYmdString(days, false);
 }
 
 std::string FormatDateDaysForDisplay(int64_t days) {
-  if (auto s = FormatYmdString(days, /*allow_bc=*/true); s.HasValue()) {
+  if (auto s = FormatYmdString(days, true); s.HasValue()) {
     return s.MoveValue();
   }
   return "DATE(" + std::to_string(days) + ")";
@@ -208,8 +199,7 @@ StatusOr<int64_t> TryAddDateIntervalDays(int64_t days, int64_t amount,
   }
   if (base == "day" || base == "week") {
     const int64_t scale = base == "week" ? 7 : 1;
-    int64_t delta = 0;
-    int64_t result = 0;
+    int64_t delta = 0, result = 0;
     if (__builtin_mul_overflow(amount, scale, &delta) ||
         __builtin_add_overflow(checked, delta, &result)) {
       return DateErr("DATE computation out of range");
@@ -230,7 +220,6 @@ StatusOr<int64_t> TryAddDateIntervalDays(int64_t days, int64_t amount,
 void SetDefaultTimeZone(std::string_view tz) {
   tls_default_time_zone = tz.empty() ? "UTC" : std::string(tz);
 }
-
 std::string GetDefaultTimeZone() {
   return tls_default_time_zone.empty() ? "UTC" : tls_default_time_zone;
 }

@@ -1,6 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_EXPRESSION_PROTO_SCHEMA_HPP
 #define TINYLAMB_EXPRESSION_PROTO_SCHEMA_HPP
 

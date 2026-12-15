@@ -1,22 +1,9 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_TYPE_VALUE_TYPE_HPP
 #define TINYLAMB_TYPE_VALUE_TYPE_HPP
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string_view>
@@ -35,56 +22,44 @@ enum class ValueType : uint8_t {
   kNumeric,
 };
 
-// Title-case display labels, pinned by value_test.cpp. Deliberately different
-// from Type::ToString's uppercase SQL spellings (type/type.cpp) — these are
-// UI/diagnostic names, not SQL type names.
+// Title-case diagnostic names (distinct from SQL names in Type::ToString).
 inline std::string_view ValueTypeToString(ValueType type) {
-  switch (type) {
-    case ValueType::kNull:
-      return "(null)";
-    case ValueType::kInt64:
-      return "Integer";
-    case ValueType::kVarChar:
-      return "Varchar";
-    case ValueType::kDouble:
-      return "Double";
-    case ValueType::kDate:
-      return "Date";
-    case ValueType::kArray:
-      return "Array";
-    case ValueType::kBytes:
-      return "Bytes";
-    case ValueType::kStruct:
-      return "Struct";
-    case ValueType::kNumeric:
-      return "Numeric";
-  }
-  return "unknown value type";
+  static constexpr std::array<std::string_view, 9> kNames = {
+      "(null)", "Integer", "Varchar", "Double", "Date",
+      "Array",  "Bytes",   "Struct",  "Numeric"};
+  const auto i = static_cast<size_t>(type);
+  return i < kNames.size() ? kNames[i] : "unknown value type";
 }
 
-// SQL type name for a stored value's tag, used to infer an array's declared
-// element type from its runtime elements. BOOL folds into kInt64, so a
-// predicate-produced element still reports INT64 here — the frontend tags
-// those arrays statically. Returns "" for tags with no scalar SQL name.
+// SQL type name for a runtime tag; returns "" for tags without a scalar name.
 inline std::string_view ElementSqlTypeName(ValueType type) {
-  switch (type) {
-    case ValueType::kInt64:
-      return "INT64";
-    case ValueType::kDouble:
-      return "FLOAT64";
-    case ValueType::kVarChar:
-      return "STRING";
-    case ValueType::kDate:
-      return "DATE";
-    case ValueType::kBytes:
-      return "BYTES";
-    case ValueType::kStruct:
-      return "STRUCT";
-    case ValueType::kNumeric:
-      return "NUMERIC";
-    default:
-      return {};
+  static constexpr std::array<std::string_view, 9> kSql = {
+      "", "INT64", "STRING", "FLOAT64", "DATE",
+      "", "BYTES", "STRUCT", "NUMERIC"};
+  const auto i = static_cast<size_t>(type);
+  return i < kSql.size() ? kSql[i] : std::string_view{};
+}
+
+// Packs ValueType (0..15) and collation (0..5) into one byte; bit 3 rides in
+// 0x40 so ValueTypes 0..7 stay unchanged (0x80 reserved).
+inline uint8_t EncodeValueTag(ValueType type, uint8_t collation) noexcept {
+  const auto raw = static_cast<uint8_t>(type);
+  return static_cast<uint8_t>((raw & 0x07U) | ((collation & 0x07U) << 3U) |
+                              ((raw & 0x08U) << 3U));
+}
+
+inline bool DecodeValueTag(uint8_t encoded, ValueType* out_type,
+                           uint8_t* out_collation) noexcept {
+  const auto raw =
+      static_cast<uint8_t>((encoded & 0x07U) | ((encoded & 0x40U) >> 3U));
+  const auto coll = static_cast<uint8_t>((encoded >> 3U) & 0x07U);
+  if ((encoded & 0x80U) != 0U ||
+      raw > static_cast<uint8_t>(ValueType::kNumeric) || coll > 5) {
+    return false;
   }
+  *out_type = static_cast<ValueType>(raw);
+  *out_collation = coll;
+  return true;
 }
 
 }  // namespace tinylamb

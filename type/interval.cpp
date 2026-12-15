@@ -17,8 +17,8 @@
 #include "common/string_util.hpp"
 
 namespace tinylamb {
-
 namespace {
+
 constexpr std::string_view kSpaces = " \t\n\r\v\f";
 constexpr double kInt64MinAsDouble = -9223372036854775808.0;
 constexpr double kInt64MaxExclusive = 9223372036854775808.0;
@@ -29,7 +29,6 @@ bool FitsInt64Double(double v) noexcept {
   return std::isfinite(v) && v >= kInt64MinAsDouble && v < kInt64MaxExclusive;
 }
 
-// Locale-independent parser using std::from_chars (always '.' decimal point).
 template <typename T>
 bool ParseNumber(std::string_view sv, T* out, bool allow_sign = true) noexcept {
   if (sv.empty() || (!allow_sign && (sv.front() < '0' || sv.front() > '9'))) {
@@ -61,10 +60,8 @@ bool ParseTimeComponent(std::string_view sv, bool allow_two_field,
   }
   const size_t c2 = sv.find(':', c1 + 1);
   if (c2 != std::string_view::npos) {
-    if (sv.find(':', c2 + 1) != std::string_view::npos) {
-      return false;
-    }
-    return ParseNumber(sv.substr(0, c1), hours) &&
+    return sv.find(':', c2 + 1) == std::string_view::npos &&
+           ParseNumber(sv.substr(0, c1), hours) &&
            ParseNumber(sv.substr(c1 + 1, c2 - c1 - 1), minutes) &&
            ParseNumber(sv.substr(c2 + 1), seconds);
   }
@@ -109,7 +106,6 @@ constexpr std::array<IntervalUnitSpec, 11> kIntervalUnitSpecs = {{
 }};
 
 const IntervalUnitSpec* FindIntervalUnitSpec(std::string_view unit) noexcept {
-  // Strip at most one trailing 's' so "monthss" stays rejected.
   if (unit.size() > 1 && unit.back() == 's') {
     unit.remove_suffix(1);
   }
@@ -142,8 +138,7 @@ int64_t& FieldRef(IntervalValue& iv, IntervalField field) noexcept {
 }
 
 StatusOr<int64_t> CheckedScaleAdd(int64_t a, int64_t scale, int64_t b) {
-  int64_t prod = 0;
-  int64_t sum = 0;
+  int64_t prod = 0, sum = 0;
   if (__builtin_mul_overflow(a, scale, &prod) ||
       __builtin_add_overflow(prod, b, &sum)) {
     return StatusError(StatusCode::kInvalidArgument,
@@ -159,7 +154,6 @@ std::string_view TrimView(std::string_view s) noexcept {
              : s.substr(a, s.find_last_not_of(kSpaces) - a + 1);
 }
 
-// Keyed by session scope so shared event-loop threads isolate constants.
 struct SessionConstantState {
   uint64_t scope{0};
   std::unordered_map<uint64_t, std::unordered_map<std::string, std::string>>
@@ -216,7 +210,7 @@ struct IntervalParseState {
     return overflowed ? StatusOr<IntervalValue>(FailRange()) : v;
   }
 
-  // Returns 0 on success, -1 on syntax mismatch, 1 on numeric range overflow.
+  // Returns 0 on success, -1 on syntax mismatch, 1 on numeric overflow.
   int AccumulateTime(IntervalValue* iv, std::string_view p,
                      bool allow_two_field, bool minute_to_second) noexcept {
     int64_t sign = 1;
@@ -224,8 +218,7 @@ struct IntervalParseState {
       sign = -1;
       p.remove_prefix(1);
     }
-    int64_t th = 0;
-    int64_t tm = 0;
+    int64_t th = 0, tm = 0;
     double ts = 0.0;
     if (!ParseTimeComponent(p, allow_two_field, minute_to_second, &th, &tm,
                             &ts)) {
@@ -238,8 +231,6 @@ struct IntervalParseState {
     const auto sub_ns = static_cast<int64_t>(
         std::round((ts - static_cast<double>(s_int)) * 1e9));
     const int64_t day_seconds = Add(Mul(th, 3600), Add(Mul(tm, 60), s_int));
-    // Apply sign before combining whole-second and sub-second nanos for
-    // INT64_MIN safety.
     iv->nanos = Add(iv->nanos, Add(Mul(Mul(day_seconds, sign), 1000000000LL),
                                    Mul(sub_ns, sign)));
     return 0;
@@ -338,28 +329,23 @@ std::vector<std::string_view> SplitWhitespace(std::string_view sv) {
 void SetSessionConstantScope(uint64_t scope) {
   SessionConstantStateForThread().scope = scope;
 }
-
 void SetSessionConstant(std::string_view name, std::string_view value) {
   SessionConstantState& state = SessionConstantStateForThread();
   state.constants[state.scope][AsciiToLower(name)] = std::string(value);
 }
-
 std::string GetSessionConstant(std::string_view name) {
   const std::string* v = LookupSessionConstant(name);
   return v != nullptr ? *v : "";
 }
-
 bool HasSessionConstant(std::string_view name) {
   return LookupSessionConstant(name) != nullptr;
 }
-
 void ClearSessionConstants() {
   SessionConstantState& state = SessionConstantStateForThread();
   state.constants.erase(state.scope);
 }
 
 StatusOr<IntervalValue> IntervalValue::TryJustifyHours() const {
-  // Normalize hours into [-23, 23], carrying whole days into `days`.
   ASSIGN_OR_RETURN(int64_t, total_nanos,
                    CheckedScaleAdd(days, kDayNanos, nanos));
   return IntervalValue{.months = months,
@@ -368,7 +354,6 @@ StatusOr<IntervalValue> IntervalValue::TryJustifyHours() const {
 }
 
 StatusOr<IntervalValue> IntervalValue::TryJustifyDays() const {
-  // Normalize days into [-29, 29], carrying whole 30-day months into `months`.
   ASSIGN_OR_RETURN(int64_t, total_days, CheckedScaleAdd(months, 30, days));
   return IntervalValue{
       .months = total_days / 30, .days = total_days % 30, .nanos = nanos};
@@ -437,7 +422,6 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
     if (u.empty()) {
       return IntervalValue{};
     }
-    // Validate the unit even on an empty amount (e.g. TryParse("", "BOGUS")).
     s = "0";
   }
 
@@ -453,7 +437,6 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
   const int range_hi =
       has_to ? RangeUnitIndex(std::string_view(u).substr(to_pos + 4)) : -1;
 
-  // Single unit conversions.
   if (!u.empty() && !has_to) {
     const IntervalUnitSpec* spec = FindIntervalUnitSpec(u);
     IntervalValue iv;
@@ -479,7 +462,6 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
     return st.FailComponent("Unsupported INTERVAL unit", u);
   }
 
-  // Composite literal.
   const bool bare_negative =
       s[0] == '-' && s.find('-', 1) == std::string_view::npos;
   if (u.empty() && s.find(':') == std::string_view::npos &&
@@ -489,7 +471,6 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
   }
   const std::vector<std::string_view> parts = SplitWhitespace(s);
 
-  // Explicit unit ranges ("month to hour", "day to second", ...).
   if (has_to && range_lo >= 0 && range_hi >= range_lo &&
       static_cast<int>(parts.size()) == (range_hi - range_lo + 1)) {
     IntervalValue iv;
@@ -542,8 +523,7 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
       const int64_t sign = p.front() == '-' ? -1 : 1;
       const std::string_view ym = sign < 0 ? p.substr(1) : p;
       const size_t dash = ym.find('-');
-      int64_t y = 0;
-      int64_t m = 0;
+      int64_t y = 0, m = 0;
       if (dash == std::string_view::npos ||
           !ParseNumber(ym.substr(0, dash), &y, false) ||
           !ParseNumber(ym.substr(dash + 1), &m, false)) {

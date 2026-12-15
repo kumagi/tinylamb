@@ -1,19 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "type/vector.hpp"
 
 #include <algorithm>
@@ -217,7 +202,6 @@ Status FilterSplitRange(const Block& b, int fd, uint64_t lo_off, FSpan q,
   if (std::isnan(thr)) {
     return SC::kSuccess;
   }
-  // q.size() <= UINT16_MAX: float^2 sum in double stays < 1e82 iff all finite.
   double q_sq = 0.0;
   for (const float v : q) {
     q_sq += static_cast<double>(v) * v;
@@ -361,7 +345,7 @@ Status EncodeVectorPgBinary(SV payload, std::string* out) {
   RETURN_IF_FAIL(DecodeVectorPayload(payload, &dim, &elems));
   out->resize(4 + (size_t{dim} * 4U));
   char* dst = out->data();
-  Store(dst, htobe32(uint32_t{dim} << 16U));  // [dim BE][unused=0 BE]
+  Store(dst, htobe32(uint32_t{dim} << 16U));
   for (size_t i = 0; i < dim; ++i) {
     Store(dst + 4 + (i * 4), htobe32(std::bit_cast<uint32_t>(elems[i])));
   }
@@ -393,7 +377,6 @@ StatusOr<double> VectorCosineDistanceRaw(FSpan a, FSpan b) {
                   " and " + std::to_string(b.size()));
   }
   RETURN_IF_FAIL(ReqArg(!a.empty(), "vector dimension must be positive"));
-  // pgvector reference kernel: float accumulation, double fallback on overflow.
   const auto [dot, na, nb] = AccumCosine<float>(a, b);
   auto num = static_cast<double>(dot);
   double denom = std::sqrt(static_cast<double>(na) * static_cast<double>(nb));
@@ -453,7 +436,6 @@ StatusOr<Block> Block::Build(uint16_t dim,
     }
     const double nrm = std::sqrt(norm_sq);
     blk.err_bound[r] = std::sqrt(err_sq) * (1.0 + 1e-9);
-    // Leave norm_lo = 0 on FP32 norm underflow/overflow for exact fallback.
     const bool safe = std::isfinite(norm_sq_f) && norm_sq_f >= kMinSafeFloatSq;
     blk.norm_lo[r] = safe ? std::max(0.0, nrm * (1.0 - rel_margin)) : 0.0;
     blk.norm_hi[r] = safe ? nrm * (1.0 + rel_margin) : nrm;
@@ -492,7 +474,6 @@ bool Block::CosineDistanceInterval(uint32_t row_idx, FSpan q, double q_norm,
       !std::isfinite(h_dot_q)) {
     return false;
   }
-  // Cauchy-Schwarz error + conservative FP32 rounding and subnormal slack.
   const double margin = (eb * q_norm) + (((dim + 8) * kFltEps * n_hi * q_norm) +
                                          ((dim + 4) * kFltMin));
   const double dot_lo = h_dot_q - margin, dot_hi = h_dot_q + margin;
@@ -609,7 +590,6 @@ StatusOr<Reader> Reader::Open(const std::string& path) {
   const int fd = reader.fd_;
   const uint32_t n = hdr.row_count;
   const uint64_t hi_row = uint64_t{hdr.dim} * sizeof(uint16_t);
-  // dim <= 16000 and row_count <= UINT32_MAX, so n * per_row < 2^48.
   RETURN_IF_FAIL(ReqOk(
       sizeof(hdr) + (uint64_t{n} * (kRowMetaBytes + hi_row)) == hdr.lo_offset,
       "split vector file lo_offset mismatch"));
@@ -658,13 +638,11 @@ StatusOr<Reader> Reader::Open(const std::string& path) {
     RETURN_IF_FAIL(ReqOk(std::isfinite(h_sq),
                          "non-finite hi_stream element in split vector file"));
     const double hn = std::sqrt(h_sq);
-    // Triangle inequality: [norm_lo, norm_hi] must enclose ||v||.
     RETURN_IF_FAIL(ReqOk(
         n_lo <= ((hn + eb) * (1.0 + 1e-6)) + 1e-12 &&
             n_hi + eb >= hn * (1.0 - 1e-6),
         "split vector norm bounds inconsistent with hi_stream and err_bound"));
   }
-  // lo_stream stays on disk and is pread per boundary row inside FilterRange().
   return reader;
 }
 

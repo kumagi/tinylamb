@@ -41,12 +41,6 @@ values identical to AST values — it is not a divergence from the reference.
   kernels); runs target-aware LLVM O3 middle-end (`TINYLAMB_JIT_DISABLE_OPT=1`
   disables, `TINYLAMB_JIT_DUMP_DIR` dumps IR/object files) under
   `JitCacheRegistry` budgeted singleflight caches.
-- `pax_jit.{hpp,cpp}` (`PaxCompressedJit`) — compressed-domain LLVM ORC kernels
-  over the 11 core `PaxChunk::Scheme`s (`kPlain`..`kChimp128`) and
-  `PaxNativeGrid` (`SupportsColumnType` covers
-  `kInt64`/`kDate`/`kDouble`/`kVarChar`/`kBytes` and fails closed on
-  `kStruct`/`kArray`/`kNumeric`/`kNull`; `FusedTpchQ1`, `FilterRowIndices`, and
-  `FusedDoubleFilterAggregateNativeGrid`).
 - `collation.{hpp,cpp}` — the *static* collation an expression asks for:
   `CollationOfExpression` (a `COLLATE(x, 'spec')` call; everything else is
   kNone) and `CollationOfOrdering` (one collated key makes the whole ORDER BY

@@ -1,19 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "schema.hpp"
 
 #include <algorithm>
@@ -26,7 +11,6 @@
 #include "common/string_util.hpp"
 
 namespace tinylamb {
-
 namespace {
 std::atomic<std::uint64_t> next_lookup_identity{1};
 }  // namespace
@@ -35,20 +19,22 @@ std::uint64_t Schema::NextLookupIdentity() {
   return next_lookup_identity.fetch_add(1, std::memory_order_relaxed);
 }
 
+void Schema::CopyMetaFrom(const Schema& other) noexcept {
+  identity_ = NextLookupIdentity();
+  key_column_index_ = other.key_column_index_;
+  schema_version_ = other.schema_version_;
+  all_fixed_cache_ = other.all_fixed_cache_;
+}
+
 Schema::Schema() : identity_(NextLookupIdentity()) {}
-
 Schema::Schema(const Schema& other) : Schema() { *this = other; }
-
 Schema::Schema(Schema&& other) noexcept : Schema() { *this = std::move(other); }
 
 Schema& Schema::operator=(const Schema& other) {
   if (this != &other) {
     name_ = other.name_;
     columns_ = other.columns_;
-    identity_ = NextLookupIdentity();
-    key_column_index_ = other.key_column_index_;
-    schema_version_ = other.schema_version_;
-    all_fixed_cache_ = other.all_fixed_cache_;
+    CopyMetaFrom(other);
   }
   return *this;
 }
@@ -57,10 +43,7 @@ Schema& Schema::operator=(Schema&& other) noexcept {
   if (this != &other) {
     name_ = std::move(other.name_);
     columns_ = std::move(other.columns_);
-    identity_ = NextLookupIdentity();
-    key_column_index_ = other.key_column_index_;
-    schema_version_ = other.schema_version_;
-    all_fixed_cache_ = other.all_fixed_cache_;
+    CopyMetaFrom(other);
   }
   return *this;
 }
@@ -89,7 +72,6 @@ void Schema::RefreshDerived() {
 }
 
 bool Schema::operator==(const Schema& rhs) const {
-  // Deliberately only name + columns: operator<< does not carry key/version.
   return name_ == rhs.name_ && columns_ == rhs.columns_;
 }
 
@@ -98,7 +80,6 @@ std::unordered_set<ColumnName> Schema::ColumnSet() const {
   ret.reserve(columns_.size());
   for (const auto& c : columns_) {
     const auto& cn = c.Name();
-    // Unnamed columns are registered as (schema, "") by contract.
     ret.emplace(cn.name.empty() ? ColumnName(Name(), "") : cn);
   }
   return ret;
@@ -151,14 +132,11 @@ std::ostream& operator<<(std::ostream& o, const Schema& s) {
   return o << " ]";
 }
 
-// Catalog records carry no magic/version; readers detect trailing extensions
-// with Decoder::AtEnd().
 Encoder& operator<<(Encoder& a, const Schema& sc) {
   return a << sc.name_ << sc.columns_;
 }
 
 Decoder& operator>>(Decoder& e, Schema& sc) {
-  // Wire format omits key_column_index_/schema_version_; reset identity too.
   sc = Schema();
   e >> sc.name_;
   e.ReadVector(sc.columns_, Schema::kMaxColumns);

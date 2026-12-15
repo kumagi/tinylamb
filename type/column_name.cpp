@@ -1,19 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "type/column_name.hpp"
 
 #include <cstdint>
@@ -28,16 +13,13 @@
 
 namespace tinylamb {
 std::ostream& operator<<(std::ostream& o, const ColumnName& c) {
-  o << c.ToString();
-  return o;
+  return o << c.ToString();
 }
 
 std::string ColumnName::ToString() const {
   if (schema.empty()) {
     return name;
   }
-  // `schema + "." + name` builds a "schema." temporary and then reallocates
-  // for the append; reserve once and append in place instead.
   std::string out;
   out.reserve(schema.size() + 1 + name.size());
   out.append(schema);
@@ -51,19 +33,17 @@ bool ColumnName::operator<(const ColumnName& rhs) const {
 }
 
 Encoder& operator<<(Encoder& a, const ColumnName& c) {
-  a << c.schema << c.name;
-  return a;
+  return a << c.schema << c.name;
 }
 
 Decoder& operator>>(Decoder& e, ColumnName& c) {
-  e >> c.schema >> c.name;
-  return e;
+  return e >> c.schema >> c.name;
 }
 }  // namespace tinylamb
+
 uint64_t std::hash<tinylamb::ColumnName>::operator()(
     const tinylamb::ColumnName& c) const noexcept {
   uint64_t result = std::hash<std::string_view>()(c.schema);
-  // Order-sensitive combine: += would make ("a","b") and ("b","a") collide.
   result ^= std::hash<std::string_view>()(c.name) + 0x9e3779b97f4a7c15ULL +
             (result << 6) + (result >> 2);
   return result;

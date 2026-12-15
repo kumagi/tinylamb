@@ -38,15 +38,6 @@
 
 namespace tinylamb::jit_detail {
 
-// Global monotonic eviction epoch for bounded TLS cache invalidation.
-inline std::atomic<uint64_t>& JitEvictionEpoch() noexcept {
-  static std::atomic<uint64_t> epoch{1};
-  return epoch;
-}
-inline void BumpJitEvictionEpoch() noexcept {
-  JitEvictionEpoch().fetch_add(1, std::memory_order_release);
-}
-
 // Set by std::atexit to skip ResourceTracker::remove() during static teardown.
 inline std::atomic<bool>& JitProcessExitingFlag() noexcept {
   static std::atomic<bool> exiting{false};
@@ -313,7 +304,6 @@ class SingleflightJitCache {
   static void FinishEviction(std::vector<ValuePtr>* evicted,
                              bool enforce_budget) noexcept {
     if (!evicted->empty()) {
-      BumpJitEvictionEpoch();
       evicted->clear();
     }
     if (enforce_budget) {
@@ -326,44 +316,6 @@ class SingleflightJitCache {
   std::unordered_map<Key, ListIter, Hash, KeyEqual> map_;
   std::unordered_map<Key, std::shared_ptr<InFlight>, Hash, KeyEqual> in_flight_;
   size_t cached_bytes_{0}, max_entries_, max_bytes_;
-};
-
-// Bounded TLS lookup cache invalidated on JitEvictionEpoch() advance.
-template <typename Key, typename ValuePtr, size_t kMaxEntries = 64,
-          typename Hash = std::hash<Key>,
-          typename KeyEqual = std::equal_to<Key>>
-class BoundedTlsJitCache {
- public:
-  ValuePtr Lookup(const Key& key) {
-    if (RefreshEpoch()) {
-      return ValuePtr{};
-    }
-    const auto it = entries_.find(key);
-    return it == entries_.end() ? ValuePtr{} : it->second;
-  }
-  void Insert(const Key& key, const ValuePtr& value) {
-    if (!value) {
-      return;
-    }
-    (void)RefreshEpoch();
-    if (entries_.size() >= kMaxEntries && !entries_.contains(key)) {
-      entries_.erase(entries_.begin());
-    }
-    entries_[key] = value;
-  }
-
- private:
-  bool RefreshEpoch() {
-    const uint64_t cur = JitEvictionEpoch().load(std::memory_order_acquire);
-    if (seen_epoch_ == cur) {
-      return false;
-    }
-    entries_.clear();
-    seen_epoch_ = cur;
-    return true;
-  }
-  uint64_t seen_epoch_{0};
-  std::unordered_map<Key, ValuePtr, Hash, KeyEqual> entries_;
 };
 
 #ifdef TINYLAMB_HAS_LLVM
@@ -451,7 +403,7 @@ struct IrUnit {
   std::unique_ptr<llvm::LLVMContext> ctx;
   std::unique_ptr<llvm::Module> mod;
   llvm::IRBuilder<> b;
-  llvm::Type *i1, *i8, *i16, *i32, *i64, *i128, *f64, *ptr, *void_ty;
+  llvm::Type *i1, *i8, *i16, *i32, *i64, *i128, *ptr, *void_ty;
 
   explicit IrUnit(llvm::StringRef module_name)
       : ctx(std::make_unique<llvm::LLVMContext>()),
@@ -463,7 +415,6 @@ struct IrUnit {
         i32(b.getInt32Ty()),
         i64(b.getInt64Ty()),
         i128(b.getInt128Ty()),
-        f64(b.getDoubleTy()),
         ptr(llvm::PointerType::getUnqual(*ctx)),
         void_ty(b.getVoidTy()) {
     mod->setDataLayout(SharedOrcJitEngine::Global().HostDataLayout());
@@ -503,11 +454,8 @@ struct IrUnit {
   }
   llvm::ConstantInt* I32(uint32_t v) { return b.getInt32(v); }
   llvm::ConstantInt* I64(uint64_t v) { return b.getInt64(v); }
-  V PtrAt(T ty, V p, V idx) { return b.CreateInBoundsGEP(ty, p, idx); }
-  V PtrByte(V p, V idx) { return b.CreateInBoundsGEP(i8, p, idx); }
   V Z8(V v) { return b.CreateZExt(v, i8); }
   V Z64(V v) { return b.CreateZExt(v, i64); }
-  V S128(V v) { return b.CreateSExt(v, i128); }
   V Add(V x, V y) { return b.CreateAdd(x, y); }
   V Sub(V x, V y) { return b.CreateSub(x, y); }
   V Mul(V x, V y) { return b.CreateMul(x, y); }
@@ -525,17 +473,10 @@ struct IrUnit {
   V Sgt(V x, V y) { return b.CreateICmpSGT(x, y); }
   V Sel(V c, V t, V f) { return b.CreateSelect(c, t, f); }
   V Store(V v, V p) { return b.CreateStore(v, p); }
-  V Call1(llvm::Intrinsic::ID id, V v) {
-    return b.CreateCall(Intrinsic(id, {v->getType()}), {v});
-  }
-  V BSwap(V v) { return Call1(llvm::Intrinsic::bswap, v); }
-  V Ctpop(V v) { return Call1(llvm::Intrinsic::ctpop, v); }
-  V BitRev(V v) { return Call1(llvm::Intrinsic::bitreverse, v); }
   V Cttz(V v) {
     return b.CreateCall(Intrinsic(llvm::Intrinsic::cttz, {v->getType()}),
                         {v, b.getTrue()});
   }
-  V NWords(V n) { return LShr(Add(n, I64(63)), I64(6)); }
   V InRangeU(V v, V lo, V span) { return b.CreateICmpULE(Sub(v, lo), span); }
   llvm::LoadInst* Load(T ty, V p, unsigned align = 0) {
     auto* ld = b.CreateLoad(ty, p);
@@ -582,10 +523,9 @@ struct IrUnit {
     b.SetInsertPoint(mb);
     return Phi2(vt->getType(), vt, te, vf, fe);
   }
-  template <typename CondFn, typename BodyFn, typename StepFn>
-  std::vector<V> WhileLoop(F fn, V start, llvm::ArrayRef<V> inits, B done_bb,
-                           const std::string& tag, CondFn&& cond_fn,
-                           BodyFn&& body, StepFn&& step_fn) {
+  template <typename BodyFn>
+  std::vector<V> ForLoop(F fn, V start, V end, V step, llvm::ArrayRef<V> inits,
+                         B done_bb, const std::string& tag, BodyFn&& body) {
     auto* pred = b.GetInsertBlock();
     auto *hdr = BB(fn, tag + ".h"), *body_bb = BB(fn, tag + ".b");
     const bool own_done = (done_bb == nullptr);
@@ -604,11 +544,11 @@ struct IrUnit {
       phis.push_back(p);
       out.push_back(p);
     }
-    b.CreateCondBr(cond_fn(cur), body_bb, done_bb);
+    b.CreateCondBr(Ult(cur, end), body_bb, done_bb);
     b.SetInsertPoint(body_bb);
     auto next_vals = body(cur, phis);
     auto* latch = b.GetInsertBlock();
-    cur->addIncoming(step_fn(cur), latch);
+    cur->addIncoming(Add(cur, step), latch);
     for (size_t i = 0; i < phis.size(); ++i) {
       phis[i]->addIncoming(next_vals[i], latch);
     }
@@ -617,21 +557,6 @@ struct IrUnit {
       b.SetInsertPoint(done_bb);
     }
     return out;
-  }
-  template <typename BodyFn>
-  std::vector<V> ForLoop(F fn, V start, V end, V step, llvm::ArrayRef<V> inits,
-                         B done_bb, const std::string& tag, BodyFn&& body) {
-    return WhileLoop(
-        fn, start, inits, done_bb, tag, [&](V i) { return Ult(i, end); }, body,
-        [&](V i) { return Add(i, step); });
-  }
-  template <typename BodyFn>
-  std::vector<V> BitLoop(F fn, V init_w, llvm::ArrayRef<V> inits, B done_bb,
-                         const std::string& tag, BodyFn&& body) {
-    return WhileLoop(
-        fn, init_w, inits, done_bb, tag, [&](V w) { return Ne(w, I64(0)); },
-        [&](V w, const auto& ps) { return body(Cttz(w), ps); },
-        [&](V w) { return And(w, Sub(w, I64(1))); });
   }
   std::shared_ptr<const CompiledModuleHandle> Compile(
       std::string_view dump_tag = {}) {

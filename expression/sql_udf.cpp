@@ -23,6 +23,7 @@
 
 #include "common/string_util.hpp"
 #include "expression/expression.hpp"
+#include "expression/json_text.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/value.hpp"
@@ -230,25 +231,6 @@ StatusOr<SqlUdfBinding> FillUdfBinding(const SqlScalarFunction& fn,
                        .schema = Schema("", std::move(columns))};
 }
 
-void AppendJsonQuoted(std::string& out, std::string_view text) {
-  static constexpr std::string_view kHex = "0123456789abcdef";
-  out.push_back('"');
-  for (const char c : text) {
-    const auto uc = static_cast<unsigned char>(c);
-    if (c == '"' || c == '\\') {
-      out.push_back('\\');
-      out.push_back(c);
-    } else if (uc < 0x20) {
-      out.append("\\u00", 4);
-      out.push_back(kHex[uc >> 4U]);
-      out.push_back(kHex[uc & 0x0FU]);
-    } else {
-      out.push_back(c);
-    }
-  }
-  out.push_back('"');
-}
-
 void AppendStructJsonValue(  // NOLINT(misc-no-recursion)
     std::string& out, const Value& value) {
   if (value.IsNull()) {
@@ -274,16 +256,17 @@ void AppendStructJsonValue(  // NOLINT(misc-no-recursion)
       return;
     case ValueType::kVarChar:
       if (value.IsCaseInsensitive()) {
-        AppendJsonQuoted(out, FoldCaseForCollation(value.value.varchar_value));
+        json_text::AppendJsonString(
+            out, FoldCaseForCollation(value.value.varchar_value));
       } else {
-        AppendJsonQuoted(out, value.value.varchar_value);
+        json_text::AppendJsonString(out, value.value.varchar_value);
       }
       return;
     case ValueType::kBytes:
-      AppendJsonQuoted(out, value.value.varchar_value);
+      json_text::AppendJsonString(out, value.value.varchar_value);
       return;
     case ValueType::kDate:
-      AppendJsonQuoted(out, value.AsString());
+      json_text::AppendJsonString(out, value.AsString());
       return;
     case ValueType::kInt64:
       if (value.IsUnsigned()) {
@@ -427,7 +410,7 @@ std::string EncodeStructJson(
       json_out += ',';
     }
     first = false;
-    AppendJsonQuoted(json_out, name);
+    json_text::AppendJsonString(json_out, name);
     json_out += ':';
     AppendStructJsonValue(json_out, value);
   }

@@ -114,8 +114,7 @@ void ReserveCapped(Vec* v, uint32_t count, const DecodeBudget& b) {
   const size_t rem = b.limit == 0 ? kMaxSize : b.limit - b.used;
   const size_t n = std::min({size_t{count}, size_t{kReserveCap},
                              (rem / sizeof(typename Vec::value_type)) + 1});
-  const size_t cur = v->size();
-  const size_t cap = v->capacity();
+  const size_t cur = v->size(), cap = v->capacity();
   if (n <= kMaxSize - cur && cur + n > cap) {
     v->reserve(std::max(cur + n, cap <= kMaxSize / 2 ? cap * 2U : kMaxSize));
   }
@@ -126,10 +125,7 @@ Status EncodeVal(const Value& val, std::string* dst, int depth) {
       depth <= 0) {
     return TooBig("nesting depth > limit");
   }
-  const auto vt = static_cast<uint8_t>(val.type);
-  AppendPod(static_cast<uint8_t>((vt & 7U) | ((val.Collation() & 7U) << 3) |
-                                 ((vt & 8U) << 3)),
-            dst);
+  AppendPod(EncodeValueTag(val.type, val.Collation()), dst);
   switch (val.type) {
     case ValueType::kNull:
       break;
@@ -140,12 +136,9 @@ Status EncodeVal(const Value& val, std::string* dst, int depth) {
     case ValueType::kDouble:
       AppendPod(val.value.double_value, dst);
       break;
-    case ValueType::kNumeric: {
-      std::array<char, Numeric128::kSerializedSize> buf{};
-      val.value.numeric_value.SerializeTo(buf.data());
-      dst->append(buf.data(), buf.size());
+    case ValueType::kNumeric:
+      val.value.numeric_value.Serialize(dst);
       break;
-    }
     case ValueType::kVarChar:
     case ValueType::kBytes:
       return AppendBytes(val.value.varchar_value, "str > 4G", dst);
@@ -186,11 +179,9 @@ Status DecodeVal(ByteSource<IsStream>* src, int d, DecodeBudget* b,
                  Value* out) {
   uint8_t tag = 0;
   RETURN_IF_FAIL(src->ReadPod(&tag));
-  const auto raw_vt = static_cast<uint8_t>((tag & 7U) | ((tag & 0x40U) >> 3));
-  const auto vt = static_cast<ValueType>(raw_vt);
-  const uint8_t coll = (tag >> 3U) & 0x07U;
-  if ((tag & 0x80U) != 0U || coll > 5 ||
-      raw_vt > static_cast<uint8_t>(ValueType::kNumeric)) {
+  ValueType vt = ValueType::kNull;
+  uint8_t coll = 0;
+  if (!DecodeValueTag(tag, &vt, &coll)) {
     return Corrupt("invalid spill value tag");
   }
   if ((vt == ValueType::kArray || vt == ValueType::kStruct) && d <= 0) {

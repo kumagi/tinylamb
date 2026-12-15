@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_EXPRESSION_HPP
 #define TINYLAMB_EXPRESSION_HPP
@@ -66,14 +52,9 @@ class ExpressionBase {
   ExpressionBase(ExpressionBase&&) = delete;
   ExpressionBase& operator=(const ExpressionBase&) = delete;
   ExpressionBase& operator=(ExpressionBase&&) = delete;
-  // Issue 1314: the expression NODE KIND (kBinaryExp / kColumnValue / ...),
-  // not the SQL data type of the value this expression produces -- that is
-  // ResultType()'s job (it returns a tinylamb::Type).  TypeTag deliberately
-  // encodes both domains in one enum; see the note in type/type.hpp.
+  // Issue 1314: expression node kind (TypeTag encodes both node kinds and data
+  // types); ResultType() returns the SQL data type.
   [[nodiscard]] virtual TypeTag NodeKind() const = 0;
-  // Deprecated alias for NodeKind() kept because the dispatch idiom
-  // `expr->Type()` is used engine-wide; new code should spell NodeKind()
-  // (or ResultType() when the DATA type is wanted).
   [[nodiscard]] TypeTag Type() const { return NodeKind(); }
   [[nodiscard]] const ColumnValue& AsColumnValue() const;
   [[nodiscard]] ColumnValue& AsColumnValue();
@@ -95,30 +76,18 @@ class ExpressionBase {
   [[nodiscard]] virtual std::unordered_set<ColumnName> TouchedColumns() const;
   [[nodiscard]] virtual Value Evaluate(const Row& row,
                                        const Schema& schema) const = 0;
-  // Nodes that have not migrated to the two-row overload are evaluated on
-  // the left row, matching the context-aware default below. Throwing here
-  // would let an exception escape across a Status boundary.
+  // Fallback two-row/context overloads delegate safely instead of throwing
+  // across Status boundaries.
   [[nodiscard]] virtual Value Evaluate(const Row* left, const Schema& schema,
                                        const Row* /*unused*/,
                                        const Schema& /*unused*/) const {
     return left == nullptr ? Value() : Evaluate(*left, schema);
   }
-  // Context-aware evaluation: subqueries and aggregates
-  // are resolved through the abstract EvaluationContext instead of database
-  // types.  The default keeps unmigrated node types working by ignoring the
-  // context; nodes override it in the recommended migration order
-  // QueryExpression -> Binary/Case/In -> FunctionCall, so nested subqueries
-  // route through the abstract interface as soon as every ancestor on their
-  // path propagates it.
   [[nodiscard]] virtual Value Evaluate(const Row& row, const Schema& schema,
                                        EvaluationContext& /*unused*/) const {
     return Evaluate(row, schema);
   }
 
-  // No-exception evaluation contract: nodes override TryEvaluate and route
-  // their Evaluate through the EXC-SHIM wrapper; the default here adapts the
-  // throwing Evaluate into StatusOr via try/catch. TryEvaluate is the
-  // interface callers should use for Status-based error handling.
   [[nodiscard]] virtual StatusOr<Value> TryEvaluate(
       const Row& row, const Schema& schema) const {
     try {
@@ -146,8 +115,6 @@ class ExpressionBase {
                          "context-aware Evaluate threw");
     }
   }
-  // Report an unknown type instead of throwing across planning/Status
-  // boundaries; concrete nodes override this with their real static type.
   [[nodiscard]] virtual tinylamb::Type ResultType(
       const Schema& /*unused*/) const {
     return {TypeTag::kInvalid};
@@ -156,9 +123,6 @@ class ExpressionBase {
       const Schema& /*unused*/, const Schema& /*unused*/) const {
     return {TypeTag::kInvalid};
   }
-  // Validates the expression against the schema, resolving function
-  // signatures through EvaluationContext (the database
-  // type stays behind the context boundary).
   virtual Status Validate(EvaluationContext& /*unused*/,
                           const Schema& /*unused*/) const {
     return Status::kSuccess;

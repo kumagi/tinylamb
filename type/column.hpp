@@ -1,19 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_COLUMN_HPP
 #define TINYLAMB_COLUMN_HPP
 
@@ -21,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "common/status_or.hpp"
@@ -40,11 +26,8 @@ enum class AccessHint : uint8_t {
   kSortKey,
 };
 
-// STRING and TIMESTAMP share VARCHAR storage. Existing schemas may lack
-// the logical type, in which case the domain is unspecified.
 enum class TextDomain : uint8_t { kUnspecified, kString, kTimestamp };
 
-// Declared SQL numeric/float subtype for columns physically stored as kDouble.
 enum class DeclaredNumericKind : uint8_t {
   kNone = 0,
   kFloat32 = 1,
@@ -59,7 +42,6 @@ class Column {
   Column() = default;
   explicit Column(ColumnName name, ValueType type = ValueType::kNull,
                   Constraint cst = Constraint(), uint8_t scale = 0);
-
   explicit Column(std::string_view name, ValueType type = ValueType::kNull,
                   Constraint cst = Constraint(), uint8_t scale = 0);
 
@@ -122,7 +104,6 @@ class Column {
                      : 0;
   }
   [[nodiscard]] uint8_t IntegerBits() const { return integer_bits_; }
-  // Width of the declared integer domain: 8, 16, 32, or 64.
   void SetIntegerBits(uint8_t bits) {
     integer_bits_ =
         type_ == ValueType::kInt64 && (bits == 8 || bits == 16 || bits == 32)
@@ -149,7 +130,6 @@ class Column {
       integer_bits_ = 64;
     }
   }
-
   [[nodiscard]] DeclaredNumericKind GetDeclaredNumericKind() const {
     return numeric_kind_;
   }
@@ -186,49 +166,27 @@ class Column {
     return numeric_scale_ != kUnspecifiedNumericScale;
   }
   void SetNumericParameters(uint8_t precision, uint8_t scale) {
-    if (type_ != ValueType::kDouble && type_ != ValueType::kNumeric) {
-      numeric_precision_ = 0;
-      numeric_scale_ = kUnspecifiedNumericScale;
-      return;
-    }
-    bool valid = false;
-    if (numeric_kind_ == DeclaredNumericKind::kNumeric) {
-      const bool bare = precision == 0 && scale == kUnspecifiedNumericScale;
-      const bool parameterized =
-          precision >= 1 && precision <= 38 && scale <= 9 && scale <= precision;
-      valid = bare || parameterized;
-    } else if (numeric_kind_ == DeclaredNumericKind::kBigNumeric) {
-      const bool bare = precision == 0 && scale == kUnspecifiedNumericScale;
-      const bool max_prec = precision == 0 && scale <= 38;
-      const bool parameterized = precision >= 1 && precision <= 76 &&
-                                 scale <= 38 && scale <= precision;
-      valid = bare || max_prec || parameterized;
-    }
-    if (!valid) {
-      numeric_precision_ = 0;
-      numeric_scale_ = kUnspecifiedNumericScale;
-      return;
-    }
-    numeric_precision_ = precision;
-    numeric_scale_ = scale;
+    const bool big = numeric_kind_ == DeclaredNumericKind::kBigNumeric;
+    const bool is_num = numeric_kind_ == DeclaredNumericKind::kNumeric || big;
+    const uint8_t max_p = big ? 76 : 38, max_s = big ? 38 : 9;
+    const bool valid =
+        (type_ == ValueType::kDouble || type_ == ValueType::kNumeric) &&
+        is_num &&
+        ((precision == 0 && scale == kUnspecifiedNumericScale) ||
+         (big && precision == 0 && scale <= max_s) ||
+         (precision >= 1 && precision <= max_p && scale <= max_s &&
+          scale <= precision));
+    numeric_precision_ = valid ? precision : 0;
+    numeric_scale_ = valid ? scale : kUnspecifiedNumericScale;
   }
 
   [[nodiscard]] bool NeedsWriteValidation() const {
-    if (type_ == ValueType::kInt64 && (unsigned_ || integer_bits_ != 64)) {
-      return true;
-    }
-    if (type_ == ValueType::kNumeric) {
-      return true;
-    }
-    if (type_ == ValueType::kDouble &&
-        numeric_kind_ != DeclaredNumericKind::kNone) {
-      return true;
-    }
-    if ((type_ == ValueType::kVarChar || type_ == ValueType::kBytes) &&
-        max_length_ > 0) {
-      return true;
-    }
-    return false;
+    return (type_ == ValueType::kInt64 && (unsigned_ || integer_bits_ != 64)) ||
+           type_ == ValueType::kNumeric ||
+           (type_ == ValueType::kDouble &&
+            numeric_kind_ != DeclaredNumericKind::kNone) ||
+           ((type_ == ValueType::kVarChar || type_ == ValueType::kBytes) &&
+            max_length_ > 0);
   }
   [[nodiscard]] std::string CastTargetTypeName() const;
   [[nodiscard]] Status ValidateAndCoerceValue(Value* value) const;
@@ -278,7 +236,6 @@ class Column {
       default_value_.reset();
     }
   }
-
   [[nodiscard]] Constraint GetConstraint() const { return constraint_; }
   [[nodiscard]] Column WithConstraint(Constraint cst) const {
     Column copy = *this;
@@ -290,28 +247,21 @@ class Column {
   [[nodiscard]] uint8_t Scale() const { return scale_; }
   void SetScale(uint8_t s) { scale_ = s; }
 
-  // hint_ is a runtime access hint and scale_ is a runtime-only decimal
-  // annotation; neither is persisted by Encoder/Decoder, so both are
-  // excluded from equality to keep round-trips value-stable.
-  bool operator==(const Column& rhs) const {
-    return type_ == rhs.type_ && unsigned_ == rhs.unsigned_ &&
-           is_bool_ == rhs.is_bool_ && interval_ == rhs.interval_ &&
-           is_vector_ == rhs.is_vector_ && col_name_ == rhs.col_name_ &&
-           constraint_ == rhs.constraint_ && not_null_ == rhs.not_null_ &&
-           default_value_ == rhs.default_value_ &&
-           integer_bits_ == rhs.integer_bits_ &&
-           text_domain_ == rhs.text_domain_ && collation_ == rhs.collation_ &&
-           numeric_kind_ == rhs.numeric_kind_ &&
-           max_length_ == rhs.max_length_ &&
-           numeric_precision_ == rhs.numeric_precision_ &&
-           numeric_scale_ == rhs.numeric_scale_;
-  }
+  // Runtime-only hint_ and scale_ are excluded from persistence and equality.
+  bool operator==(const Column& rhs) const;
   friend std::ostream& operator<<(std::ostream& o, const Column& c);
   friend Encoder& operator<<(Encoder& a, const Column& c);
   friend Decoder& operator>>(Decoder& e, Column& c);
   friend Decoder& DecodeLegacyColumn(Decoder& e, Column& c);
 
  private:
+  [[nodiscard]] auto Key() const {
+    return std::tie(type_, unsigned_, is_bool_, interval_, is_vector_,
+                    col_name_, constraint_, not_null_, default_value_,
+                    integer_bits_, text_domain_, collation_, numeric_kind_,
+                    max_length_, numeric_precision_, numeric_scale_);
+  }
+
   ColumnName col_name_;
   ValueType type_{};
   bool unsigned_{false};
@@ -332,12 +282,16 @@ class Column {
   uint8_t scale_{0};
 };
 
+inline bool Column::operator==(const Column& rhs) const {
+  return Key() == rhs.Key();
+}
+
 }  // namespace tinylamb
 
 template <>
 struct std::hash<tinylamb::Column> {
  public:
   uint64_t operator()(const tinylamb::Column& c) const noexcept;
-};  // namespace std
+};
 
 #endif  // TINYLAMB_COLUMN_HPP

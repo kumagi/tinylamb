@@ -1,7 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- * Licensed under the Apache License, Version 2.0.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_PARAMETER_SLOT_HPP
 #define TINYLAMB_PARAMETER_SLOT_HPP

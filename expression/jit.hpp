@@ -40,11 +40,8 @@ struct JitColumnEncodingSpec {
       default;
 };
 
-// Contiguous unit-stride or compressed column view for branchless JIT kernels.
-// When `has_nulls` is true, `nulls` points to `count` 0/1 bytes (1 = IS NULL);
-// when `has_nulls` is false, `nulls` may be nullptr and the kernel skips all
-// null-flag memory loads. When `has_bounds` is true, every non-null cell in
-// the column lies in `[min_value, max_value]` (e.g. from ZoneMap).
+// Contiguous or compressed column view (`nulls` are 0/1 bytes when
+// `has_nulls` is true).
 struct JitColumnInput {
   const int64_t* values{nullptr};
   const uint8_t* nulls{nullptr};
@@ -60,15 +57,10 @@ struct JitColumnInput {
   uint64_t dict_size{0};
 };
 
-// Unpacks a bit-packed `ColumnVector::NullBitmap()` (`1ULL << (i % 64)` at
-// word `i / 64`) into unit-stride `0/1` bytes so LLVM LoopVectorize emits
-// contiguous vector loads instead of scalar/gather bit-shifts.
+// Unpacks bit-packed null bitmap into unit-stride 0/1 bytes for vector loads.
 void UnpackNullBitmapToBytes(std::span<const uint64_t> bitmap, size_t count,
                              uint8_t* out_bytes) noexcept;
 
-// Default row-count thresholds for promoting scalar/bytecode execution to
-// LLVM JIT kernels, overridable via `TINYLAMB_JIT_THRESHOLD_ROWS` (default
-// 65536) and `TINYLAMB_JIT_EARLY_PROMOTION_ROWS` (default 16384).
 [[nodiscard]] size_t JitDefaultThresholdRows() noexcept;
 [[nodiscard]] size_t JitEarlyPromotionRows() noexcept;
 
@@ -139,10 +131,8 @@ class JitInt64Kernels {
   JitInt64Kernels& operator=(JitInt64Kernels&&) noexcept;
   ~JitInt64Kernels();
 
-  // Lifetime contract: the returned function pointers point into code owned
-  // by process-lifetime caches inside the JIT; they remain valid as long as
-  // no cache eviction is introduced and must not be called during/after
-  // process shutdown.
+  // Lifetime contract: pointers remain valid for process lifetime (no cache
+  // eviction); do not call during/after shutdown.
   void Filter(const int64_t* input, uint8_t* output, size_t count,
               int64_t constant) const;
   void Project(const int64_t* input, int64_t* output, size_t count,
@@ -254,15 +244,10 @@ class JitBranchlessProgram {
                             size_t count, uint8_t* out_keep,
                             bool* out_used_unchecked = nullptr) const;
 
-  // Earliest-match predicate path (`LIMIT 1` / `EXISTS`): scans in 64-lane
-  // slices and stops at the first matching row before any fault.
-  // Lean proof:
+  // Earliest-match predicate path (`LIMIT 1` / `EXISTS`), stopping at first
+  // hit. Lean proof:
   //   lean/TinylambOpt/ResearchProofs/JitFrontiers/PredicateBallots_All.lean
   //     (Conjunction/Disjunction/Coalesce: LimitBeforeFault, TrapBallot)
-  // On success returns `true` and sets `*out_match_row` to the first matching
-  // row index in `[0, count)`, or `count` if no row matched. Returns `false`
-  // if any slice encountered an error at or before the first match (caller
-  // falls back to scalar evaluation from the failing slice or batch start).
   [[nodiscard]] bool FilterFirstMatch(std::span<const JitColumnInput> columns,
                                       size_t count, size_t* out_match_row,
                                       bool* out_used_unchecked = nullptr) const;
@@ -315,16 +300,8 @@ struct JitStageAggState {
   int64_t max_prefix{0};  // max running SUM prefix seen on this worker
 };
 
-// Stage-wide fused LLVM ORC JIT module compiling a whole pipeline stage into a
-// single LLVM Module / ORC function with a single fused inner loop optimized
-// together by O3, supporting compressed `JitColumnInput` (`kFlat`, `kConstant`,
-// `kForBitPack`, `kDictInt64`) seamlessly:
-//   - Mode 1 (`CompileFilterProject`): optional predicate + 1..N INT64 output
-//     expressions evaluated strictly on surviving rows (preserving SQL
-//     selected-row error semantics).
-//   - Mode 2 (`CompileFilterAggregate`): optional predicate + 1..N scalar
-//     aggregates (`COUNT(*)`, `COUNT(expr)`, `SUM(expr)`, `MIN(expr)`,
-//     `MAX(expr)`) updated in SSA registers with checked INT64 SUM overflow.
+// Stage-wide fused LLVM ORC JIT module (Mode 1: FilterProject, Mode 2:
+// FilterAggregate) over `JitColumnInput` encodings.
 class JitStageProgram {
  public:
   struct Impl;
@@ -369,25 +346,13 @@ class JitStageProgram {
   [[nodiscard]] double CompileMilliseconds() const noexcept;
 
   // Runs Mode 1 (Filter + Multi-Expression Project) over `count` rows.
-  // `out_values` and `out_nulls` must each have size `OutputCount()`, with
-  // each buffer holding at least `count` slots. `out_any_nulls` (if non-empty,
-  // size `OutputCount()`) receives 0/1 flags indicating whether any surviving
-  // row wrote NULL to that output column.
-  // Returns `true` and writes surviving row count to `*out_count` on success;
-  // returns `false` if any predicate/surviving-row expression error or dict
-  // OOB occurred (caller should fall back to report exact SQL Status).
   [[nodiscard]] bool ExecuteFilterProject(
       std::span<const JitColumnInput> columns, size_t count,
       std::span<int64_t* const> out_values, std::span<uint8_t* const> out_nulls,
       size_t* out_count, std::span<uint8_t> out_any_nulls = {},
       uint32_t* out_selected_indices = nullptr) const;
 
-  // Runs Mode 2 (Filter + Scalar Aggregate) over `count` rows, updating
-  // `states` (size `OutputCount()`) in place.
-  // Returns `true` on success. Returns `false` if any predicate error,
-  // surviving-row expression error, dict OOB, or checked INT64 SUM overflow
-  // occurred; on error `states[a].value`/`count` are left unchanged (while
-  // `states[a].overflow` is set to 1 if SUM overflowed).
+  // Runs Mode 2 (Filter + Scalar Aggregate), updating `states` in place.
   [[nodiscard]] bool ExecuteFilterAggregate(
       std::span<const JitColumnInput> columns, size_t count,
       std::span<JitStageAggState> states,

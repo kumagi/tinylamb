@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "expression/function_call_expression.hpp"
 
@@ -94,73 +80,6 @@
 namespace tinylamb {
 
 namespace {
-// EXPR-02: Thread-local 64-entry LRU cache of compiled std::regex objects so
-// repeated REGEXP_* evaluations do not recompile the NFA on every row.
-class ThreadLocalRegexCache {
- public:
-  static constexpr size_t kMaxEntries = 64;
-  static constexpr size_t kMaxCachedPatternBytes = 4096;
-  StatusOr<const std::regex*> GetOrCompile(
-      std::string_view pattern, bool byte_mode,
-      std::optional<std::regex>* uncached_storage) {
-    auto compile = [&]() {
-      return byte_mode ? CompileCheckedRegex(std::string(pattern))
-                       : CompileCheckedUtf8Regex(std::string(pattern));
-    };
-    if (pattern.size() > kMaxCachedPatternBytes) {
-      ASSIGN_OR_RETURN(std::regex, compiled, compile());
-      uncached_storage->emplace(std::move(compiled));
-      return &(**uncached_storage);
-    }
-    const LookupKey lookup{.pattern = pattern, .byte_mode = byte_mode};
-    if (auto it = index_.find(lookup); it != index_.end()) {
-      if (it->second != lru_.begin()) {
-        lru_.splice(lru_.begin(), lru_, it->second);
-      }
-      return &it->second->regex;
-    }
-    ASSIGN_OR_RETURN(std::regex, compiled, compile());
-    if (lru_.size() >= kMaxEntries) {
-      index_.erase(LookupKey{.pattern = lru_.back().pattern,
-                             .byte_mode = lru_.back().byte_mode});
-      lru_.pop_back();
-    }
-    lru_.push_front(Entry{.pattern = std::string(pattern),
-                          .byte_mode = byte_mode,
-                          .regex = std::move(compiled)});
-    auto front = lru_.begin();
-    index_.emplace(
-        LookupKey{.pattern = front->pattern, .byte_mode = front->byte_mode},
-        front);
-    return &front->regex;
-  }
-
- private:
-  struct Entry {
-    std::string pattern;
-    bool byte_mode{false};
-    std::regex regex;
-  };
-  struct LookupKey {
-    std::string_view pattern;
-    bool byte_mode{false};
-    bool operator==(const LookupKey&) const noexcept = default;
-  };
-  struct LookupHash {
-    size_t operator()(const LookupKey& k) const noexcept {
-      return std::hash<std::string_view>{}(k.pattern) ^
-             (static_cast<size_t>(k.byte_mode) * 0x9e3779b97f4a7c15ULL);
-    }
-  };
-  std::list<Entry> lru_;
-  std::unordered_map<LookupKey, std::list<Entry>::iterator, LookupHash> index_;
-};
-StatusOr<const std::regex*> GetCachedRegex(
-    std::string_view pattern, bool byte_mode,
-    std::optional<std::regex>* uncached_storage) {
-  thread_local ThreadLocalRegexCache cache;
-  return cache.GetOrCompile(pattern, byte_mode, uncached_storage);
-}
 using SF = ScalarFunctionId;
 using VT = ValueType;
 using TT = TypeTag;
@@ -205,6 +124,10 @@ inline Status ErrArg(string msg) {
 }
 inline Status ErrInf(string msg) {
   return StatusError(StatusCode::kIsInfinity, std::move(msg));
+}
+inline Status ReqArg(bool ok, SV lbl, SV what) {
+  return ok ? Status::kSuccess
+            : ErrArg(string(lbl) + " requires " + string(what));
 }
 #define RET_IF(cond, ...) \
   do {                    \
@@ -287,19 +210,17 @@ inline bool IsLastDay(const Ymd& ymd) noexcept {
 vector<SV> SplitDelimViews(SV s, SV delim) {
   vector<SV> parts;
   if (delim.empty()) {
-    parts.push_back(s);
-    return parts;
+    return {s};
   }
-  for (size_t start = 0;;) {
-    const size_t pos = s.find(delim, start);
+  for (size_t st = 0;;) {
+    const size_t pos = s.find(delim, st);
     if (pos == kNpos) {
-      parts.push_back(s.substr(start));
-      break;
+      parts.push_back(s.substr(st));
+      return parts;
     }
-    parts.push_back(s.substr(start, pos - start));
-    start = pos + delim.size();
+    parts.push_back(s.substr(st, pos - st));
+    st = pos + delim.size();
   }
-  return parts;
 }
 inline StatusOr<IntervalValue> ParseOptInterval(const Value& v) {
   const string t = Raw(v);
@@ -381,6 +302,62 @@ string FormatDoubleShort(double d, const char* nan_s, const char* inf_s,
     TRY(CheckArityRange(av, (lo), (hi), (lbl))); \
     NULL_IF(HasNull(av));                        \
   } while (false)
+// Thread-local 64-entry LRU cache of compiled std::regex objects.
+class ThreadLocalRegexCache {
+ public:
+  StatusOr<const regex*> GetOrCompile(SV pat, bool bmode,
+                                      optional<regex>* uncached) {
+    auto compile = [&] {
+      return bmode ? CompileCheckedRegex(string(pat))
+                   : CompileCheckedUtf8Regex(string(pat));
+    };
+    if (pat.size() > 4096) {
+      LET(regex, r, compile());
+      uncached->emplace(std::move(r));
+      return &(**uncached);
+    }
+    const Key k{.pat = pat, .bmode = bmode};
+    if (auto it = idx_.find(k); it != idx_.end()) {
+      if (it->second != lru_.begin()) {
+        lru_.splice(lru_.begin(), lru_, it->second);
+      }
+      return &it->second->re;
+    }
+    LET(regex, r, compile());
+    if (lru_.size() >= 64) {
+      idx_.erase(Key{.pat = lru_.back().pat, .bmode = lru_.back().bmode});
+      lru_.pop_back();
+    }
+    lru_.push_front({string(pat), bmode, std::move(r)});
+    auto it = lru_.begin();
+    idx_.emplace(Key{.pat = it->pat, .bmode = it->bmode}, it);
+    return &it->re;
+  }
+
+ private:
+  struct Entry {
+    string pat;
+    bool bmode{false};
+    regex re;
+  };
+  struct Key {
+    SV pat;
+    bool bmode{false};
+    bool operator==(const Key&) const noexcept = default;
+  };
+  struct KeyHash {
+    size_t operator()(const Key& k) const noexcept {
+      return std::hash<SV>{}(k.pat) ^ (ToSz(k.bmode) * 0x9e3779b97f4a7c15ULL);
+    }
+  };
+  std::list<Entry> lru_;
+  std::unordered_map<Key, std::list<Entry>::iterator, KeyHash> idx_;
+};
+StatusOr<const regex*> GetCachedRegex(SV pat, bool bmode,
+                                      optional<regex>* uncached) {
+  thread_local ThreadLocalRegexCache cache;
+  return cache.GetOrCompile(pat, bmode, uncached);
+}
 constexpr bool IsUtf8Cont(char c) noexcept {
   return (ToUc(c) & 0xC0U) == 0x80U;
 }
@@ -418,24 +395,25 @@ string TruncateUtf8CodePoints(SV s, size_t max_cps) {
 }
 Type GetFieldResultType(const vector<Expression>& args) {
   if (!args.empty() && args[0]) {
+    const auto t0 = args[0]->Type();
     RET_IF(
-        args[0]->Type() == TT::kFunctionCallExp &&
+        t0 == TT::kFunctionCallExp &&
             args[0]->AsFunctionCallExpression().FuncName() == "__struct_json__",
         {TT::kVarChar});
-    if (args[0]->Type() == TT::kConstantValue) {
+    if (t0 == TT::kConstantValue) {
       const Value& base = args[0]->AsConstantValue().GetValue();
       RET_IF(IsStr(base) && !Sv(base).empty() && Sv(base).front() == '{',
              {TT::kVarChar});
     }
   }
   if (args.size() > 1 && args[1] && args[1]->Type() == TT::kConstantValue) {
-    const Value& field = args[1]->AsConstantValue().GetValue();
-    if (IsStr(field) && !In(Sv(field), "id", "value", "date", "where")) {
-      if (const auto schema = FindUniqueProtoField(Sv(field))) {
-        RET_IF(schema->repeated, {TT::kArray});
-        RET_IF(!schema->is_message && !schema->is_enum &&
-                   In(SV(schema->type_name), "int32", "int64", "uint32",
-                      "uint64", "bool"),
+    const Value& f = args[1]->AsConstantValue().GetValue();
+    if (IsStr(f) && !In(Sv(f), "id", "value", "date", "where")) {
+      if (const auto s = FindUniqueProtoField(Sv(f))) {
+        RET_IF(s->repeated, {TT::kArray});
+        RET_IF(!s->is_message && !s->is_enum &&
+                   In(SV(s->type_name), "int32", "int64", "uint32", "uint64",
+                      "bool"),
                {TT::kBigInt});
       }
     }
@@ -471,8 +449,8 @@ void SetCivilDate(CT* ct, SD sd) {
   ct->month = ToInt(ToU(ymd.month()));
   ct->day = ToInt(ToU(ymd.day()));
 }
-bool ValidateCivilDateTime(const CT& ct, int max_year = 9999) {
-  RET_IF(ct.year < 1 || ct.year > max_year || ct.month < 1 || ct.month > 12 ||
+bool ValidateCivilDateTime(const CT& ct, int max_y = 9999) {
+  RET_IF(ct.year < 1 || ct.year > max_y || ct.month < 1 || ct.month > 12 ||
              ct.day < 1 || ct.day > 31 || ct.hour < 0 || ct.hour > 23 ||
              ct.minute < 0 || ct.minute > 59 || ct.second < 0 ||
              ct.second > 60 || ct.ns < 0 || ct.ns > 999999999,
@@ -481,38 +459,37 @@ bool ValidateCivilDateTime(const CT& ct, int max_year = 9999) {
              chrono::day{ToU(ct.day)}}
       .ok();
 }
-bool NormLeapSec(CT* ct, int max_year = 9999) {
-  RET_IF(!ValidateCivilDateTime(*ct, max_year), false);
+bool NormLeapSec(CT* ct, int max_y = 9999) {
+  RET_IF(!ValidateCivilDateTime(*ct, max_y), false);
   if (ct->second == 60) {
     ct->second = 0;
     if (++ct->minute == 60) {
       ct->minute = 0;
       if (++ct->hour >= 24) {
-        const int extra_days = ct->hour / 24;
+        const int extra = ct->hour / 24;
         ct->hour %= 24;
-        SetCivilDate(ct, CivilSd(*ct) + chrono::days{extra_days});
-        RET_IF(ct->year < 1 || ct->year > max_year, false);
+        SetCivilDate(ct, CivilSd(*ct) + chrono::days{extra});
+        RET_IF(ct->year < 1 || ct->year > max_y, false);
       }
     }
   }
   return true;
 }
-bool ParseSubsec(SV s, size_t* pos, bool reject_over_9, int64_t* out_nanos) {
+bool ParseSubsec(SV s, size_t* pos, bool cap9, int64_t* out_ns) {
   RET_IF(*pos >= s.size() || s[*pos] != '.', true);
-  size_t i = *pos + 1, digits = 0;
-  int64_t nanos = 0;
-  while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
-    if (digits < 9) {
-      nanos = (nanos * 10) + (s[i] - '0');
+  size_t i = *pos + 1, dig = 0;
+  int64_t ns = 0;
+  while (i < s.size() && IsDig(s[i])) {
+    if (dig++ < 9) {
+      ns = (ns * 10) + (s[i] - '0');
     }
-    ++digits;
     ++i;
   }
-  RET_IF(digits == 0 || (reject_over_9 && digits > 9), false);
-  for (size_t d = digits; d < 9; ++d) {
-    nanos *= 10;
+  RET_IF(dig == 0 || (cap9 && dig > 9), false);
+  for (; dig < 9; ++dig) {
+    ns *= 10;
   }
-  *out_nanos = nanos;
+  *out_ns = ns;
   *pos = i;
   return true;
 }
@@ -520,10 +497,10 @@ bool ParseCivilTime(SV s, CT* ct) {
   RET_IF(s.empty() || s.find('\0') != kNpos, false);
   const string input(s);
   const char* cs = input.c_str();
-  int Y = 0, M = 0, D = 0, h = 0, m = 0, sec = 0, consumed = 0;
-  bool matched = false, has_time = false;
-  // Width-9 caps avoid C11 sscanf overflow UB; clear h/m/sec before shorter
-  // forms so partial matches don't leak into fields.
+  int Y = 0, M = 0, D = 0, h = 0, m = 0, sec = 0, end_pos = 0;
+  bool matched = false, has_t = false;
+  // Width-9 caps avoid C11 sscanf overflow UB; reset fields before shorter
+  // forms so partial matches don't leak.
 #define SCAN_DT(exp, fmt, ...)                                \
   ([&]() {                                                    \
     Y = 1970;                                                 \
@@ -531,7 +508,7 @@ bool ParseCivilTime(SV s, CT* ct) {
     h = m = sec = 0;                                          \
     int n = 0;                                                \
     if (sscanf(cs, fmt, __VA_ARGS__, &n) == (exp) && n > 0) { \
-      consumed = n;                                           \
+      end_pos = n;                                            \
       return true;                                            \
     }                                                         \
     return false;                                             \
@@ -544,7 +521,7 @@ bool ParseCivilTime(SV s, CT* ct) {
       SCAN_DT(5, "%9d-%9d-%9dT%9d:%9d%n", &Y, &M, &D, &h, &m) ||
       SCAN_DT(5, "%9d-%9d-%9dt%9d:%9d%n", &Y, &M, &D, &h, &m) ||
       SCAN_DT(3, "%9d:%9d:%9d%n", &h, &m, &sec)) {
-    has_time = matched = true;
+    has_t = matched = true;
   } else if (SCAN_DT(3, "%9d-%9d-%9d%n", &Y, &M, &D)) {
     matched = true;
   }
@@ -552,52 +529,49 @@ bool ParseCivilTime(SV s, CT* ct) {
 #undef SCAN_DT
   RET_IF(!matched, false);
   *ct = CT(Y, M, D, h, m, sec);
-  auto pos = ToSz(consumed);
-  RET_IF(has_time && !ParseSubsec(s, &pos, true, &ct->ns), false);
-  auto skip_ws = [&]() {
-    while (pos < s.size() && In(s[pos], ' ', '\t', '\r', '\n')) {
-      ++pos;
+  auto p = ToSz(end_pos);
+  RET_IF(has_t && !ParseSubsec(s, &p, true, &ct->ns), false);
+  auto skip_ws = [&] {
+    while (p < s.size() && In(s[p], ' ', '\t', '\r', '\n')) {
+      ++p;
     }
   };
   skip_ws();
-  if (has_time && pos < s.size()) {
-    auto parse_pair = [&](int limit) {
-      RET_IF(pos + 2 > s.size() || !IsDig(s[pos]) || !IsDig(s[pos + 1]), false);
-      int v = ((s[pos] - '0') * 10) + (s[pos + 1] - '0');
-      pos += 2;
-      return v <= limit;
+  if (has_t && p < s.size()) {
+    auto pair2 = [&](int lim) {
+      RET_IF(p + 2 > s.size() || !IsDig(s[p]) || !IsDig(s[p + 1]), false);
+      int v = ((s[p] - '0') * 10) + (s[p + 1] - '0');
+      p += 2;
+      return v <= lim;
     };
-    if (s[pos] == 'Z' || s[pos] == 'z') {
-      ++pos;
-      if (pos + 3 <= s.size() && (s[pos] == '+' || s[pos] == '-') &&
-          s[pos + 1] == '0' && s[pos + 2] == '0') {
-        pos += (pos + 6 <= s.size() && s[pos + 3] == ':' && s[pos + 4] == '0' &&
-                s[pos + 5] == '0')
-                   ? 6
-                   : (pos + 3 == s.size() ? 3 : 0);
-      }
-    } else if (pos + 3 <= s.size() &&
-               In(s.substr(pos, 3), "UTC", "utc", "GMT", "gmt")) {
-      pos += 3;
-    } else if ((s[pos] == '+' || s[pos] == '-') && pos + 3 <= s.size() &&
-               IsDig(s[pos + 1]) && IsDig(s[pos + 2])) {
-      ++pos;
-      RET_IF(!parse_pair(23), false);
-      if (pos < s.size() && s[pos] == ':') {
-        ++pos;
-        RET_IF(!parse_pair(59), false);
-        if (pos < s.size() && s[pos] == ':') {
-          ++pos;
-          RET_IF(!parse_pair(59), false);
+    const SV rem = s.substr(p);
+    if (In(rem[0], 'Z', 'z')) {
+      ++p;
+      const SV zr = s.substr(p);
+      p += (zr.starts_with("+00:00") || zr.starts_with("-00:00"))
+               ? 6
+               : ((zr == "+00" || zr == "-00") ? 3 : 0);
+    } else if (rem.size() >= 3 &&
+               In(rem.substr(0, 3), "UTC", "utc", "GMT", "gmt")) {
+      p += 3;
+    } else if (In(rem[0], '+', '-') && rem.size() >= 3 && IsDig(rem[1]) &&
+               IsDig(rem[2])) {
+      ++p;
+      RET_IF(!pair2(23), false);
+      if (p < s.size() && s[p] == ':') {
+        ++p;
+        RET_IF(!pair2(59), false);
+        if (p < s.size() && s[p] == ':') {
+          ++p;
+          RET_IF(!pair2(59), false);
         }
-      } else if (pos + 2 <= s.size() && IsDig(s[pos]) && IsDig(s[pos + 1]) &&
-                 !parse_pair(59)) {
-        return false;
+      } else if (p + 2 <= s.size() && IsDig(s[p]) && IsDig(s[p + 1])) {
+        RET_IF(!pair2(59), false);
       }
     }
     skip_ws();
   }
-  return pos == s.size() && NormLeapSec(ct, 9999);
+  return p == s.size() && NormLeapSec(ct, 9999);
 }
 StatusOr<int> TzOff(SV zone, const CT* ct = nullptr, bool at_utc = false) {
   return TryTimeZoneOffsetAtLocalTime(
@@ -658,13 +632,16 @@ enum class TemporalUnit {
   kSecond,
   kMillisecond,
   kMicrosecond,
-  kNanosecond
+  kNanosecond,
+  kIsoYear,
+  kIsoWeek,
 };
 using TU = TemporalUnit;
 TU ParseUnit(SV unit) noexcept {
-  static constexpr array<SV, 11> kUnits = {
-      "year",   "quarter", "month",       "week",        "day",       "hour",
-      "minute", "second",  "millisecond", "microsecond", "nanosecond"};
+  static constexpr array<SV, 13> kUnits = {
+      "year",       "quarter", "month",  "week",        "day",
+      "hour",       "minute",  "second", "millisecond", "microsecond",
+      "nanosecond", "isoyear", "isoweek"};
   for (size_t i = 0; i < kUnits.size(); ++i) {
     const SV b = kUnits[i];
     RET_IF(unit == b || (unit.size() == b.size() + 1 && unit.back() == 's' &&
@@ -676,7 +653,7 @@ TU ParseUnit(SV unit) noexcept {
 int64_t UnitNs(TU u) noexcept {
   static constexpr auto kNs = std::to_array<int64_t>(
       {0, 0, 0, 0, 604800LL * kSecNs, kDayNanos, 3600LL * kSecNs, 60LL * kSecNs,
-       kSecNs, 1'000'000LL, 1'000LL, 1LL});
+       kSecNs, 1'000'000LL, 1'000LL, 1LL, 0, 604800LL * kSecNs});
   const auto idx = ToSz(u);
   return idx < kNs.size() ? kNs[idx] : 0;
 }
@@ -756,11 +733,11 @@ bool ParseStrictCivilTimeWithZone(SV s, CT* ct, SV* zone,
   s = TrimAsciiWhitespace(s);
   *ct = CT{};
   *zone = {};
-  auto number = [&s](int* out, size_t max_d) {
+  auto num = [&s](int* out, size_t max_d) {
     size_t d = 0;
     int r = 0;
-    while (d < s.size() && d < max_d && s[d] >= '0' && s[d] <= '9') {
-      r = (r * 10) + (s[d++] - '0');
+    for (; d < s.size() && d < max_d && IsDig(s[d]); ++d) {
+      r = (r * 10) + (s[d] - '0');
     }
     s.remove_prefix(d);
     *out = r;
@@ -773,17 +750,17 @@ bool ParseStrictCivilTimeWithZone(SV s, CT* ct, SV* zone,
   };
   int first = 0;
   const size_t before_y = s.size();
-  RET_IF(!number(&first, 5), false);
-  const size_t y_digits = before_y - s.size();
-  bool has_clock = false;
-  if (take('-')) {
-    RET_IF(y_digits < 4 || y_digits > 5 || s.size() < 5 || s[2] != '-' ||
+  RET_IF(!num(&first, 5), false);
+  const size_t y_dig = before_y - s.size();
+  bool has_clock = !take('-');
+  if (!has_clock) {
+    RET_IF(y_dig < 4 || y_dig > 5 || s.size() < 5 || s[2] != '-' ||
                !IsDig(s[0]) || !IsDig(s[1]) || !IsDig(s[3]) || !IsDig(s[4]),
            false);
     int mon = 0, day = 0;
-    RET_IF(first < 1 || first > ToInt(chrono::year::max()) ||
-               !number(&mon, 2) || !take('-') || !number(&day, 2) || mon < 1 ||
-               mon > 12 || day < 1 || day > 31,
+    RET_IF(first < 1 || first > ToInt(chrono::year::max()) || !num(&mon, 2) ||
+               !take('-') || !num(&day, 2) || mon < 1 || mon > 12 || day < 1 ||
+               day > 31,
            false);
     ct->year = first;
     ct->month = mon;
@@ -791,24 +768,21 @@ bool ParseStrictCivilTimeWithZone(SV s, CT* ct, SV* zone,
     if (!s.empty()) {
       RET_IF(!take('T') && !take('t') && !take(' '), false);
       s = TrimAsciiWhitespace(s);
-      RET_IF(!number(&ct->hour, 2) || !take(':'), false);
+      RET_IF(!num(&ct->hour, 2) || !take(':'), false);
       has_clock = true;
     }
   } else {
     RET_IF(!allow_time_only || !take(':'), false);
     ct->hour = first;
-    has_clock = true;
   }
   if (has_clock) {
-    RET_IF(!number(&ct->minute, 2) || !take(':') || !number(&ct->second, 2),
-           false);
-    size_t frac_pos = 0;
-    RET_IF(!ParseSubsec(s, &frac_pos, false, &ct->ns), false);
-    s.remove_prefix(frac_pos);
+    RET_IF(!num(&ct->minute, 2) || !take(':') || !num(&ct->second, 2), false);
+    size_t fpos = 0;
+    RET_IF(!ParseSubsec(s, &fpos, false, &ct->ns), false);
+    s.remove_prefix(fpos);
     if (!s.empty()) {
-      const bool zulu = (s == "Z" || s == "z");
-      const bool num_off = s.front() == '+' || s.front() == '-';
-      RET_IF(!zulu && !num_off && std::isspace(ToUc(s.front())) == 0, false);
+      const bool num_off = In(s.front(), '+', '-');
+      RET_IF(s != "Z" && s != "z" && !num_off && !IsSp(s.front()), false);
       if (num_off) {
         for (size_t i = 1; i < s.size(); ++i) {
           RET_IF(!IsDig(s[i]) && s[i] != ':' && !IsSp(s[i]), false);
@@ -868,77 +842,63 @@ string FmtCivil(const CT& ct, bool with_date = true) {
   if (ct.ns != 0 && n > 0 && ToSz(n) < buf.size()) {
     char* p = buf.data() + n;
     const size_t rem = buf.size() - ToSz(n);
-    if (ct.ns % 1000000 == 0) {
-      snprintf(p, rem, ".%03ld", static_cast<long>(ct.ns / 1000000));
-    } else if (ct.ns % 1000 == 0) {
-      snprintf(p, rem, ".%06ld", static_cast<long>(ct.ns / 1000));
-    } else {
-      snprintf(p, rem, ".%09ld", static_cast<long>(ct.ns));
-    }
+    const bool ms = ct.ns % 1000000 == 0, us = !ms && ct.ns % 1000 == 0;
+    snprintf(
+        p, rem, ms ? ".%03ld" : (us ? ".%06ld" : ".%09ld"),
+        static_cast<long>(ms ? ct.ns / 1000000 : (us ? ct.ns / 1000 : ct.ns)));
   }
   // NOLINTEND(cert-err33-c)
   return string{buf.data()};
 }
-ValOr AddOrSubTimeIntervalNanos(SV func_name, const Value& base,
-                                I128 delta_nanos) {
+ValOr AddOrSubTimeNs(SV fn, const Value& base, I128 delta_ns) {
   LET(CT, ct, (ToCivil(base)));
-  delta_nanos = func_name == "time_sub" ? -delta_nanos : delta_nanos;
-  const I128 day_ns{kDayNanos};
   const I128 base_ns =
       (I128{(ct.hour * 3600LL) + (ct.minute * 60LL) + ct.second} * kSecNs) +
       ct.ns;
-  I128 wrapped = (base_ns + delta_nanos) % day_ns;
-  wrapped += wrapped < 0 ? day_ns : 0;
-  const auto ns = ToI64(wrapped);
+  I128 w = (base_ns + (fn == "time_sub" ? -delta_ns : delta_ns)) % kDayNanos;
+  const auto ns = ToI64(w < 0 ? w + kDayNanos : w);
   return Value(FmtCivil(CivilFromDaySec(0, ns / kSecNs, ns % kSecNs), false));
 }
-StatusOr<I128> TimeIntervalUnitScaleNanos(SV func_name, SV unit) {
-  const TU u = ParseUnit(unit);
-  RET_IF(u >= TU::kHour && u <= TU::kMicrosecond, I128{UnitNs(u)});
-  return ErrArg(string(func_name) +
-                " unsupported interval part: " + string(unit));
-}
 template <typename EvalFn>
-ValOr EvaluateTimeAddOrSub(SV func_name, const vector<Expression>& args,
+ValOr EvaluateTimeAddOrSub(SV fn, const vector<Expression>& args,
                            EvalFn&& eval_arg) {
   FAIL_IF(args.size() != 2 || !args[0] || !args[1],
           "TIME_ADD/TIME_SUB requires TIME and INTERVAL");
-  auto run = [&](const I128 delta) -> ValOr {
-    LET(Value, base, (eval_arg(args[0])));
-    return base.IsNull() ? ValOr(Value())
-                         : AddOrSubTimeIntervalNanos(func_name, base, delta);
+  auto scale_ns = [&](SV unit) -> StatusOr<I128> {
+    const TU u = ParseUnit(unit);
+    RET_IF(u >= TU::kHour && u <= TU::kMicrosecond, I128{UnitNs(u)});
+    return ErrArg(string(fn) + " unsupported interval part: " + string(unit));
   };
   if (args[1]->Type() == TT::kIntervalExp) {
     const auto& iv = args[1]->AsIntervalExpression();
-    LET(I128, scale,
-        (TimeIntervalUnitScaleNanos(func_name, AsciiToLower(iv.Unit()))));
-    const I128 delta = !iv.RawAmount().empty()
-                           ? I128{iv.GetIntervalValue().nanos}
-                           : I128{iv.Amount()} * scale;
-    return run(delta);
+    LET(I128, sc, scale_ns(AsciiToLower(iv.Unit())));
+    LET(Value, base, eval_arg(args[0]));
+    RET_IF(base.IsNull(), Value());
+    const I128 d = !iv.RawAmount().empty() ? I128{iv.GetIntervalValue().nanos}
+                                           : I128{iv.Amount()} * sc;
+    return AddOrSubTimeNs(fn, base, d);
   }
   if (args[1]->Type() == TT::kFunctionCallExp &&
       args[1]->AsFunctionCallExpression().FuncName() == "make_interval" &&
       args[1]->AsFunctionCallExpression().Args().size() == 2) {
     const auto& mi = args[1]->AsFunctionCallExpression().Args();
-    LET(Value, base, (eval_arg(args[0])));
-    LET(Value, amt, (eval_arg(mi[0])));
-    LET(Value, uval, (eval_arg(mi[1])));
+    LET(Value, base, eval_arg(args[0]));
+    LET(Value, amt, eval_arg(mi[0]));
+    LET(Value, uval, eval_arg(mi[1]));
     FAIL_IF(uval.IsNull(), "TIME_ADD/TIME_SUB requires interval part");
-    const string unit = AsciiToLower(IsStr(uval) ? SV(Sv(uval)) : SV{});
-    LET(I128, scale, (TimeIntervalUnitScaleNanos(func_name, unit)));
+    LET(I128, sc, scale_ns(AsciiToLower(IsStr(uval) ? SV(Sv(uval)) : SV{})));
     NULL_IF(base.IsNull() || amt.IsNull());
     FAIL_IF(!IsInt(amt) || (amt.IsUnsigned() && Iv(amt) < 0),
             "TIME_ADD/TIME_SUB interval amount must be INT64");
-    return AddOrSubTimeIntervalNanos(func_name, base, I128{Iv(amt)} * scale);
+    return AddOrSubTimeNs(fn, base, I128{Iv(amt)} * sc);
   }
   return ErrArg("TIME_ADD/TIME_SUB requires TIME and INTERVAL");
 }
-string FormatTimeZoneOffset(int tz_offset_sec) {
+string FormatTimeZoneOffset(int off_sec) {
   array<char, 16> buf{};
-  const int64_t a = std::abs(int64_t{tz_offset_sec});
+  const int64_t a = std::abs(int64_t{off_sec});
   const int h = ToInt(a / 3600), m = ToInt((a % 3600) / 60), s = ToInt(a % 60);
-  const char sign = tz_offset_sec < 0 ? '-' : '+';
+  const char sign = off_sec < 0 ? '-' : '+';
   // NOLINTBEGIN(cert-err33-c)
   if (m == 0 && s == 0) {
     snprintf(buf.data(), buf.size(), "%c%02d", sign, h);
@@ -967,27 +927,24 @@ size_t MatchEpochOrZoneSpec(SV fmt, size_t i, char target,
 }
 Status ExpandFormatTokens(string& fmt, const CT& ct, int tz_off,
                           int64_t epoch_sec) {
-  string out;
+  string out, epoch_str;
   out.reserve(fmt.size());
   const int64_t mag = std::abs(int64_t{tz_off});
   const char sign = tz_off < 0 ? '-' : '+';
-  string epoch_str;
-  auto fmt_frac = [&](int width, bool trim) -> string {
-    array<char, 16> buf{};
+  auto fmt_frac = [&](int w, bool trim) -> string {
+    array<char, 16> b{};
     (void)snprintf(
-        buf.data(), buf.size(), "%09lld",
+        b.data(), b.size(), "%09lld",
         static_cast<long long>(std::clamp<int64_t>(ct.ns, 0, 999999999)));
-    string frac(buf.data(), 9);
+    string f(b.data(), 9);
     if (trim) {
-      while (!frac.empty() && frac.back() == '0') {
-        frac.pop_back();
+      while (!f.empty() && f.back() == '0') {
+        f.pop_back();
       }
-      return frac;
+      return f;
     }
-    RET_IF(width <= 0, {});
-    RET_IF(width <= 9, frac.substr(0, ToSz(width)));
-    frac.append(ToSz(width - 9), '0');
-    return frac;
+    RET_IF(w <= 0, {});
+    return w <= 9 ? f.substr(0, ToSz(w)) : f.append(ToSz(w - 9), '0');
   };
   for (size_t i = 0; i < fmt.size(); ++i) {
     if (fmt[i] != '%' || i + 1 >= fmt.size()) {
@@ -995,7 +952,7 @@ Status ExpandFormatTokens(string& fmt, const CT& ct, int tz_off,
       continue;
     }
     if (fmt[i + 1] == '%') {
-      out.append("%%");
+      out += "%%";
       ++i;
       continue;
     }
@@ -1005,15 +962,12 @@ Status ExpandFormatTokens(string& fmt, const CT& ct, int tz_off,
       (void)snprintf(off.data(), off.size(), "%c%02lld%s%02lld", sign,
                      static_cast<long long>(mag / 3600), mod == 'E' ? ":" : "",
                      static_cast<long long>((mag / 60) % 60));
-      out.append(off.data());
+      out += off.data();
       i += len - 1;
       continue;
     }
     if (const size_t len = MatchEpochOrZoneSpec(fmt, i, 's')) {
-      if (epoch_str.empty()) {
-        epoch_str = to_string(epoch_sec);
-      }
-      out.append(epoch_str);
+      out += epoch_str.empty() ? (epoch_str = to_string(epoch_sec)) : epoch_str;
       i += len - 1;
       continue;
     }
@@ -1031,66 +985,65 @@ Status ExpandFormatTokens(string& fmt, const CT& ct, int tz_off,
     if (next == '4' && i + 3 < fmt.size() && fmt[i + 3] == 'Y') {
       array<char, 16> yb{};
       (void)snprintf(yb.data(), yb.size(), ct.year < 0 ? "-%04d" : "%04d",
-                     ct.year < 0 ? -ct.year : ct.year);
-      out.append(yb.data());
+                     std::abs(ct.year));
+      out += yb.data();
       i += 3;
       continue;
     }
     size_t pos = i + 2;
-    bool star = false;
+    const bool star = fmt[pos] == '*';
     int width = -1;
-    if (fmt[pos] == '*') {
-      star = true;
+    if (star) {
       ++pos;
     } else if (IsDig(fmt[pos])) {
-      width = 0;
-      while (pos < fmt.size() && IsDig(fmt[pos])) {
+      for (width = 0; pos < fmt.size() && IsDig(fmt[pos]); ++pos) {
         width = width < 100 ? (width * 10) + (fmt[pos] - '0') : width;
-        ++pos;
       }
     }
     if (pos < fmt.size() && (star || (width >= 0 && width <= 12)) &&
-        (fmt[pos] == 'S' || fmt[pos] == 'f')) {
+        In(fmt[pos], 'S', 'f')) {
       const string frac = fmt_frac(width, star);
       if (fmt[pos] == 'S') {
         array<char, 8> sb{};
         (void)snprintf(sb.data(), sb.size(), "%02d", ct.second);
-        out.append(sb.data());
-        if (!frac.empty()) {
-          out.push_back('.');
-          out.append(frac);
-        }
-      } else {
-        out.append(frac);
+        out += sb.data();
+        out += frac.empty() ? "" : ".";
       }
+      out += frac;
       i = pos;
       continue;
     }
-    const size_t ep = pos < fmt.size() ? pos + 1 : fmt.size();
-    return ErrArg("unsupported format specifier: " + fmt.substr(i, ep - i));
+    return ErrArg("unsupported format specifier: " +
+                  fmt.substr(i, std::min(pos + 1, fmt.size()) - i));
   }
   fmt = std::move(out);
   return Status::kSuccess;
 }
 const char* ParseTimeWithUtcEpoch(const char* input, const char* format,
-                                  struct tm* tm, bool* saw_epoch) {
+                                  struct tm* tm, bool* saw_epoch,
+                                  int64_t* out_ns = nullptr) {
   if (saw_epoch != nullptr) {
     *saw_epoch = false;
   }
   const SV fmt_sv(format);
-  bool has_epoch = false;
-  for (size_t i = 0; i + 1 < fmt_sv.size(); ++i) {
-    if (fmt_sv[i] != '%') {
-      continue;
-    }
-    if (fmt_sv[i + 1] == '%') {
-      ++i;
-    } else if (MatchEpochOrZoneSpec(fmt_sv, i, 's') > 0) {
-      has_epoch = true;
-      break;
+  auto is_esub = [&](size_t i) {
+    return out_ns != nullptr && i + 3 < fmt_sv.size() && fmt_sv[i] == '%' &&
+           fmt_sv[i + 1] == 'E' &&
+           (fmt_sv[i + 2] == '*' ||
+            (fmt_sv[i + 2] >= '1' && fmt_sv[i + 2] <= '9')) &&
+           fmt_sv[i + 3] == 'S';
+  };
+  bool special = false;
+  for (size_t i = 0; i + 1 < fmt_sv.size() && !special; ++i) {
+    if (fmt_sv[i] == '%') {
+      if (fmt_sv[i + 1] == '%') {
+        ++i;
+      } else {
+        special = MatchEpochOrZoneSpec(fmt_sv, i, 's') > 0 || is_esub(i);
+      }
     }
   }
-  RET_IF(!has_epoch, platform::ParseTime(input, format, tm));
+  RET_IF(!special, platform::ParseTime(input, format, tm));
   string piece;
   const char* rp = input;
   bool parsed_epoch = false;
@@ -1102,33 +1055,46 @@ const char* ParseTimeWithUtcEpoch(const char* input, const char* format,
     return rp != nullptr;
   };
   for (size_t i = 0; i < fmt_sv.size(); ++i) {
-    if (fmt_sv[i] != '%' || i + 1 >= fmt_sv.size()) {
-      piece.push_back(fmt_sv[i]);
-      continue;
-    }
-    if (fmt_sv[i + 1] == '%') {
-      piece.append("%%");
-      ++i;
-      continue;
-    }
-    if (const size_t len = MatchEpochOrZoneSpec(fmt_sv, i, 's'); len > 0) {
-      RET_IF(!flush(), nullptr);
-      while (*rp != '\0' && IsSp(*rp)) {
-        ++rp;
+    if (fmt_sv[i] == '%' && i + 1 < fmt_sv.size()) {
+      if (fmt_sv[i + 1] == '%') {
+        piece += "%%";
+        ++i;
+        continue;
       }
-      rp += (*rp == '+' && IsDig(rp[1])) ? 1 : 0;
-      const auto [end, ec] =
-          std::from_chars(rp, rp + std::strlen(rp), epoch_sec);
-      RET_IF(ec != std::errc{}, nullptr);
-      rp = end;
-      parsed_epoch = true;
-      i += len - 1;
-      continue;
+      if (const size_t len = MatchEpochOrZoneSpec(fmt_sv, i, 's'); len > 0) {
+        RET_IF(!flush(), nullptr);
+        while (*rp != '\0' && IsSp(*rp)) {
+          ++rp;
+        }
+        rp += (*rp == '+' && IsDig(rp[1])) ? 1 : 0;
+        const auto [end, ec] =
+            std::from_chars(rp, rp + std::strlen(rp), epoch_sec);
+        RET_IF(ec != std::errc{}, nullptr);
+        rp = end;
+        parsed_epoch = true;
+        if (out_ns != nullptr) {
+          platform::GmTime(epoch_sec, tm);
+          RET_IF(tm->tm_mday == 0, nullptr);
+        }
+        i += len - 1;
+        continue;
+      }
+      if (is_esub(i)) {
+        RET_IF(!flush() || !IsDig(rp[0]), nullptr);
+        int sec = *rp++ - '0';
+        sec = IsDig(*rp) ? (sec * 10) + (*rp++ - '0') : sec;
+        tm->tm_sec = sec;
+        size_t fpos = 0;
+        RET_IF(!ParseSubsec(SV(rp), &fpos, true, out_ns), nullptr);
+        rp += fpos;
+        i += 3;
+        continue;
+      }
     }
     piece.push_back(fmt_sv[i]);
   }
   RET_IF(!flush(), nullptr);
-  if (parsed_epoch) {
+  if (parsed_epoch && out_ns == nullptr) {
     platform::GmTime(epoch_sec, tm);
     RET_IF(tm->tm_mday == 0, nullptr);
     if (saw_epoch != nullptr) {
@@ -1249,31 +1215,28 @@ ValOr AddOrSubInterval(const string& func_name, const Value& date,
   LET(string, text, TryFormatDateDays(result));
   return Value(std::move(text));
 }
-ValOr AddOrSubDatetimeOrTimestampInterval(SF id, const string& func_name,
-                                          const Value& base,
+ValOr AddOrSubDatetimeOrTimestampInterval(SF id, const Value& base,
                                           const IntervalExpression& interval) {
-  (void)func_name;
   const bool is_sub = (id == SF::kDatetimeSub || id == SF::kTimestampSub);
-  int64_t raw_amount = 0;
+  int64_t raw_amt = 0;
   string unit;
-  TU u_kind = TU::kUnknown;
-  UnpackIntervalAmountAndUnit(interval, true, &raw_amount, &unit, &u_kind);
+  TU uk = TU::kUnknown;
+  UnpackIntervalAmountAndUnit(interval, true, &raw_amt, &unit, &uk);
   LET(CT, ct, (ToCivil(base)));
-  const string base_s = Raw(base);
-  const bool is_ts = (base_s.find('+') != kNpos || base_s.find('Z') != kNpos ||
-                      base_s.find('z') != kNpos);
+  const string bs = Raw(base);
+  const bool is_ts = bs.find_first_of("+Zz") != kNpos;
   int tz_off = 0;
   if (is_ts) {
-    LET(int, parsed_off, (TzOff(DefTz(), &ct, true)));
-    tz_off = parsed_off;
+    LET(int, off, (TzOff(DefTz(), &ct, true)));
+    tz_off = off;
     ct = ShiftSec(ct, int64_t{tz_off});
   }
-  if (u_kind >= TU::kYear && u_kind <= TU::kMonth) {
-    const I128 amount = is_sub ? -To128(raw_amount) : raw_amount;
-    const I128 total_m = ((To128(ct.year) * 12) + (ct.month - 1)) +
-                         (amount * MonthScale(u_kind));
-    FAIL_INF_IF(total_m < 12 || total_m >= 120000, kDtOor);
-    int ty = ToInt(total_m / 12), tm = ToInt((total_m % 12) + 1);
+  const I128 amt = is_sub ? -To128(raw_amt) : raw_amt;
+  if (uk >= TU::kYear && uk <= TU::kMonth) {
+    const I128 tm_tot =
+        ((To128(ct.year) * 12) + (ct.month - 1)) + (amt * MonthScale(uk));
+    FAIL_INF_IF(tm_tot < 12 || tm_tot >= 120000, kDtOor);
+    int ty = ToInt(tm_tot / 12), tm = ToInt((tm_tot % 12) + 1);
     if (tm <= 0) {
       tm += 12;
       --ty;
@@ -1283,19 +1246,17 @@ ValOr AddOrSubDatetimeOrTimestampInterval(SF id, const string& func_name,
     ct.day = ToInt(std::min(ToU(ct.day), MonthLastDay(ty, tm)));
     FAIL_INF_IF(ct.year < 1 || ct.year > 9999, kDtOor);
     if (is_ts) {
-      LET(int, back_off, (TzOff(DefTz(), &ct)));
-      return Value(FmtCivil(ShiftSec(ct, -int64_t{back_off})) + "+00");
+      LET(int, back, (TzOff(DefTz(), &ct)));
+      return Value(FmtCivil(ShiftSec(ct, -int64_t{back})) + "+00");
     }
     return Value(FmtCivil(ct));
   }
-  FAIL_INF_IF(raw_amount == kI64Min && u_kind != TU::kNanosecond, kDtOor);
-  const int64_t u_ns = UnitNs(u_kind);
+  FAIL_INF_IF(raw_amt == kI64Min && uk != TU::kNanosecond, kDtOor);
+  const int64_t u_ns = UnitNs(uk);
   FAIL_IF(u_ns == 0, "unsupported interval unit " + unit);
-  const I128 amt = is_sub ? -To128(raw_amount) : To128(raw_amount);
   const I128 tot_ns = CivilToNs(ct) + (amt * u_ns);
-  const I128 target_days = FloorDiv<I128>(tot_ns, kDayNanos);
-  FAIL_INF_IF(target_days < kMinCivilDays || target_days > kMaxCivilDays,
-              kDtOor);
+  const I128 td = FloorDiv<I128>(tot_ns, kDayNanos);
+  FAIL_INF_IF(td < kMinCivilDays || td > kMaxCivilDays, kDtOor);
   const CT res = NsToCivil(tot_ns);
   FAIL_INF_IF(res.year < 1 || res.year > 9999, kDtOor);
   return Value(is_ts ? FmtCivil(ShiftSec(res, -int64_t{tz_off})) + "+00"
@@ -1308,17 +1269,17 @@ ValOr EvaluateTemporalBucket(SF id, const string& name,
   LET(Value, d, eval_fn(eval_ctx, args[0]));
   NULL_IF(d.IsNull());
   LET(CT, d_ct, (ToCivil(d)));
-  const bool d_has_tz = !ZoneSuffix(Raw(d)).empty();
-  bool is_ts = (id == SF::kTimestampBucket || d_has_tz);
+  const bool d_tz = !ZoneSuffix(Raw(d)).empty();
+  bool is_ts = (id == SF::kTimestampBucket || d_tz), has_orig = false,
+       orig_tz = false;
   CT orig_ct;
-  bool has_orig = false, orig_has_tz = false;
   if (args.size() == 3) {
     LET(Value, orig, eval_fn(eval_ctx, args[2]));
     NULL_IF(orig.IsNull());
     LET(CT, oct, (ToCivil(orig)));
     orig_ct = oct;
-    orig_has_tz = !ZoneSuffix(Raw(orig)).empty();
-    is_ts |= orig_has_tz;
+    orig_tz = !ZoneSuffix(Raw(orig)).empty();
+    is_ts |= orig_tz;
     has_orig = true;
   }
   FAIL_IF(!args[1] || args[1]->Type() != TT::kIntervalExp,
@@ -1326,47 +1287,38 @@ ValOr EvaluateTemporalBucket(SF id, const string& name,
   const auto& iv = args[1]->AsIntervalExpression();
   int64_t amount = 0;
   string unit;
-  TU u_kind = TU::kUnknown;
-  UnpackIntervalAmountAndUnit(iv, false, &amount, &unit, &u_kind);
-  double sec_amt = 0.0;
-  bool is_frac_s = false;
-  if (u_kind == TU::kSecond && iv.RawAmount().find('.') != kNpos) {
-    LET(double, parsed, ParseDoubleStrict(iv.RawAmount()));
-    sec_amt = parsed;
-    is_frac_s = true;
-  }
+  TU uk = TU::kUnknown;
+  UnpackIntervalAmountAndUnit(iv, false, &amount, &unit, &uk);
   FAIL_IF(amount == 0, name + ": interval must not be zero");
-  auto fmt_bucket = [&](const CT& res_ct) -> Value {
+  auto fmt_b = [&](const CT& r) -> Value {
     RET_IF(IsDat(d) && id == SF::kDateBucket,
-           Value::DateFromDays(EpochDays(CivilSd(res_ct))));
-    return Value(is_ts ? FmtCivil(res_ct) + "+00" : FmtCivil(res_ct));
+           Value::DateFromDays(EpochDays(CivilSd(r))));
+    return Value(is_ts ? FmtCivil(r) + "+00" : FmtCivil(r));
   };
-  if (u_kind >= TU::kYear && u_kind <= TU::kMonth) {
-    const int64_t mscale = MonthScale(u_kind);
+  if (uk >= TU::kYear && uk <= TU::kMonth) {
     int64_t step_m = 0;
-    FAIL_IF(__builtin_mul_overflow(amount, mscale, &step_m),
+    FAIL_IF(__builtin_mul_overflow(amount, MonthScale(uk), &step_m),
             name + ": interval width out of range");
     const int64_t om = (ToI64(orig_ct.year) * 12) + orig_ct.month - 1;
     const int64_t dm = (ToI64(d_ct.year) * 12) + d_ct.month - 1 - om;
-    const auto total_m = om + (To128(FloorDiv<int64_t>(dm, step_m)) * step_m);
-    FAIL_IF(total_m < 12 || total_m >= To128(120000),
+    const auto tot_m = om + (To128(FloorDiv<int64_t>(dm, step_m)) * step_m);
+    FAIL_IF(tot_m < 12 || tot_m >= To128(120000),
             name + ": bucket start out of range");
-    CT res = orig_ct;
-    res.year = ToInt(total_m) / 12;
-    res.month = (ToInt(total_m) % 12) + 1;
-    return fmt_bucket(res);
+    orig_ct.year = ToInt(tot_m) / 12;
+    orig_ct.month = (ToInt(tot_m) % 12) + 1;
+    return fmt_b(orig_ct);
   }
   int64_t step_ns = 0;
-  if (is_frac_s) {
-    const double r = std::round(sec_amt * 1000000000.0);
+  if (uk == TU::kSecond && iv.RawAmount().find('.') != kNpos) {
+    LET(double, sec_amt, ParseDoubleStrict(iv.RawAmount()));
+    const double r = std::round(sec_amt * 1e9);
     FAIL_IF(!isfinite(r) || r < -0x1p63 || r >= 0x1p63,
             name + ": interval width out of range");
     step_ns = ToI64(r);
-  } else if (const int64_t u_ns = UnitNs(u_kind); u_ns > 0) {
+  } else if (const int64_t u_ns = UnitNs(uk); u_ns > 0) {
     FAIL_IF(__builtin_mul_overflow(amount, u_ns, &step_ns),
             name + ": interval width out of range");
-    if (!has_orig &&
-        (u_kind == TU::kWeek || (u_kind == TU::kDay && amount % 7 == 0))) {
+    if (!has_orig && (uk == TU::kWeek || (uk == TU::kDay && amount % 7 == 0))) {
       orig_ct.year = 1970;
       orig_ct.month = 1;
       orig_ct.day = 4;  // Sunday
@@ -1375,18 +1327,18 @@ ValOr EvaluateTemporalBucket(SF id, const string& name,
     return ErrArg("unsupported interval unit in " + name + ": " + unit);
   }
   FAIL_IF(step_ns == 0, name + ": interval must not be zero");
-  auto to_utc_ns = [&](CT& ct, bool adjust) -> StatusOr<I128> {
+  auto to_utc_ns = [&](CT& ct, bool adj) -> StatusOr<I128> {
     I128 ns = CivilToNs(ct);
-    if (adjust) {
+    if (adj) {
       LET(int, tz_sec, (TzOff(DefTz(), &ct)));
-      ns -= To128(tz_sec) * 1000000000;
+      ns -= To128(tz_sec) * kSecNs;
     }
     return ns;
   };
-  LET(I128, d_ns, to_utc_ns(d_ct, is_ts && !d_has_tz));
-  LET(I128, orig_ns, to_utc_ns(orig_ct, is_ts && (!has_orig || !orig_has_tz)));
-  return fmt_bucket(
-      NsToCivil(orig_ns + (FloorDiv<I128>(d_ns - orig_ns, step_ns) * step_ns)));
+  LET(I128, d_ns, to_utc_ns(d_ct, is_ts && !d_tz));
+  LET(I128, o_ns, to_utc_ns(orig_ct, is_ts && (!has_orig || !orig_tz)));
+  return fmt_b(
+      NsToCivil(o_ns + (FloorDiv<I128>(d_ns - o_ns, step_ns) * step_ns)));
 }
 string InferArraySqlElementType(const Value& v) {
   RET_IF(IsInt(v), v.IsUnsigned() ? "UINT64" : "INT64");
@@ -1424,20 +1376,20 @@ StatusOr<bool> ProtoTextExtractFieldShim(SV text, SV key, Value* out) {
   }
   Vals matches;
   size_t i = 0;
-  auto skip_ws = [&]() {
+  auto skip_ws = [&] {
     while (i < text.size() && IsSp(text[i])) {
       ++i;
     }
   };
-  while (true) {
-    skip_ws();
-    if (i >= text.size()) {
-      break;
+  auto skip_q = [&](size_t p) {
+    for (++p; p < text.size() && text[p] != '"'; ++p) {
+      p += (text[p] == '\\' && p + 1 < text.size()) ? 1 : 0;
     }
+    return std::min(text.size(), p + 1);
+  };
+  for (skip_ws(); i < text.size(); skip_ws()) {
     if (text[i] == '#') {
-      while (i < text.size() && text[i] != '\n') {
-        ++i;
-      }
+      i = std::min(text.size(), text.find('\n', i));
       continue;
     }
     if (text[i] == '{' || text[i] == '}') {
@@ -1453,26 +1405,18 @@ StatusOr<bool> ProtoTextExtractFieldShim(SV text, SV key, Value* out) {
     skip_ws();
     if (i < text.size() && text[i] == '{') {
       int nest = 1;
-      bool in_str = false;
       size_t j = i + 1;
-      for (; j < text.size(); ++j) {
-        if (in_str) {
-          if (text[j] == '\\' && j + 1 < text.size()) {
-            ++j;
-          } else if (text[j] == '"') {
-            in_str = false;
-          }
-        } else if (text[j] == '"') {
-          in_str = true;
-        } else if (text[j] == '{') {
-          ++nest;
-        } else if (text[j] == '}' && --nest == 0) {
-          break;
+      for (; j < text.size() && nest > 0; ++j) {
+        if (text[j] == '"') {
+          j = skip_q(j) - 1;
+        } else {
+          nest += text[j] == '{' ? 1 : (text[j] == '}' ? -1 : 0);
         }
       }
-      const SV body =
-          TrimAsciiWhitespace(text.substr(i + 1, j > i + 1 ? j - i - 1 : 0));
-      i = j < text.size() ? j + 1 : text.size();
+      const size_t end_b = nest == 0 ? j - 1 : j;
+      const SV body = TrimAsciiWhitespace(
+          text.substr(i + 1, end_b > i ? end_b - i - 1 : 0));
+      i = j;
       if (IdentifierEquals(fname, key)) {
         matches.emplace_back(string(body));
       }
@@ -1485,11 +1429,7 @@ StatusOr<bool> ProtoTextExtractFieldShim(SV text, SV key, Value* out) {
     skip_ws();
     const size_t v0 = i;
     if (i < text.size() && text[i] == '"') {
-      ++i;
-      while (i < text.size() && text[i] != '"') {
-        i += (text[i] == '\\' && i + 1 < text.size()) ? 2 : 1;
-      }
-      i = std::min(text.size(), i + 1);
+      i = skip_q(i);
     } else {
       while (i < text.size() && !IsSp(text[i])) {
         ++i;
@@ -1505,9 +1445,8 @@ StatusOr<bool> ProtoTextExtractFieldShim(SV text, SV key, Value* out) {
     *out = std::move(matches[0]);
     return true;
   }
-  string elem_type = FirstElemType(matches, false);
-  *out = Value::Array(std::move(matches),
-                      elem_type.empty() ? "INT64" : std::move(elem_type));
+  string et = FirstElemType(matches, false);
+  *out = Value::Array(std::move(matches), et.empty() ? "INT64" : std::move(et));
   return true;
 }
 struct DecodedUtf8 {
@@ -1623,40 +1562,6 @@ string ConvertUnicodeCase(SV value, UnicodeCaseMode mode, SV delimiters,
   }
   return result;
 }
-string FormatFloatingForPrintfImpl(double value, char specifier, int precision,
-                                   bool alternate_form) {
-  int prec = precision < 0 ? 6 : precision;
-  char conversion = specifier;
-  if (conversion != 'f' && conversion != 'F' && conversion != 'e' &&
-      conversion != 'E') {
-    prec = std::max(prec, 1);
-    conversion = (specifier == 'G') ? 'G' : 'g';
-  }
-  auto format_value = [=](char* buf, size_t sz) {
-#define FMT_DBL_CASE(ch, alt_lit, std_lit)                               \
-  case ch:                                                               \
-    return alternate_form ? std::snprintf(buf, sz, alt_lit, prec, value) \
-                          : std::snprintf(buf, sz, std_lit, prec, value)
-    switch (conversion) {
-      FMT_DBL_CASE('f', "%#.*f", "%.*f");
-      FMT_DBL_CASE('F', "%#.*F", "%.*F");
-      FMT_DBL_CASE('e', "%#.*e", "%.*e");
-      FMT_DBL_CASE('E', "%#.*E", "%.*E");
-      FMT_DBL_CASE('G', "%#.*G", "%.*G");
-      default:
-        return alternate_form ? std::snprintf(buf, sz, "%#.*g", prec, value)
-                              : std::snprintf(buf, sz, "%.*g", prec, value);
-    }
-#undef FMT_DBL_CASE
-  };
-  array<char, 512> small{};
-  const int written = format_value(small.data(), small.size());
-  RET_IF(written < 0, {});
-  RET_IF(ToSz(written) < small.size(), {small.data(), ToSz(written)});
-  vector<char> big(ToSz(written) + 1);
-  format_value(big.data(), big.size());
-  return {big.data(), ToSz(written)};
-}
 size_t ZeroPadStart(const string& text) {
   const size_t i = (!text.empty() && In(text[0], '-', '+', ' ')) ? 1 : 0;
   return i +
@@ -1692,9 +1597,9 @@ StatusOr<string> FormatIntSpec(char spec, bool hash_flag, const Value& arg,
   FAIL_IF(!is_u && iv < 0 && spec != 'd' && spec != 'i',
           "FORMAT: negative INT64 for unsigned specifier");
   *is_zero = (iv == 0);
-  RET_IF(
-      spec == 'd' || spec == 'i' || spec == 'u',
-      (spec == 'u' || is_u) ? IntegerToString(ToU64(iv)) : IntegerToString(iv));
+  RET_IF(In(spec, 'd', 'i', 'u'), (spec == 'u' || is_u)
+                                      ? IntegerToString(ToU64(iv))
+                                      : IntegerToString(iv));
   array<char, 32> buf{};
   const auto uv = static_cast<unsigned long>(iv);
   // NOLINTBEGIN(cert-err33-c)
@@ -1709,13 +1614,11 @@ StatusOr<string> FormatIntSpec(char spec, bool hash_flag, const Value& arg,
   return string(buf.data());
 }
 void ApplyIntGrouping(string& item) {
-  if (item.empty()) {
+  const size_t b = ZeroPadStart(item);
+  if (item.empty() || item.size() - b <= 3) {
     return;
   }
-  const size_t b = ZeroPadStart(item), digits = item.size() - b;
-  if (digits <= 3) {
-    return;
-  }
+  const size_t digits = item.size() - b;
   string g;
   g.reserve(digits + (digits / 3));
   for (size_t k = 0; k < digits; ++k) {
@@ -1726,7 +1629,6 @@ void ApplyIntGrouping(string& item) {
   }
   item.replace(b, digits, g);
 }
-
 ValOr FormatFunction(const string& name, const Vals& av) {
   (void)name;
   FAIL_IF(av.empty(), "FORMAT requires at least 1 argument");
@@ -1743,8 +1645,8 @@ ValOr FormatFunction(const string& name, const Vals& av) {
     res.append(piece);
     return Status::kSuccess;
   };
-  auto next_dyn_int = [&](const char* kind, bool allow_neg,
-                          int64_t* out) -> Status {
+  auto next_dyn = [&](const char* kind, bool allow_neg,
+                      int64_t* out) -> Status {
     FAIL_IF(ai >= av.size(), "FORMAT: not enough arguments for format string");
     const Value& v = av[ai++];
     if (v.IsNull()) {
@@ -1752,10 +1654,9 @@ ValOr FormatFunction(const string& name, const Vals& av) {
     } else if (!IsInt(v)) {
       return ErrArg(string("FORMAT: dynamic ") + kind + " must be an integer");
     }
-    const bool over = v.IsUnsigned()
-                          ? Uv(v) > ToU64(kMaxW)
-                          : ((allow_neg && Iv(v) < -kMaxW) || Iv(v) > kMaxW);
-    FAIL_IF(over, string("FORMAT: ") + kind + " exceeds maximum allowed size");
+    FAIL_IF(v.IsUnsigned() ? Uv(v) > ToU64(kMaxW)
+                           : ((allow_neg && Iv(v) < -kMaxW) || Iv(v) > kMaxW),
+            string("FORMAT: ") + kind + " exceeds maximum allowed size");
     *out = (!allow_neg && Iv(v) < 0) ? -1 : Iv(v);
     return Status::kSuccess;
   };
@@ -1769,29 +1670,22 @@ ValOr FormatFunction(const string& name, const Vals& av) {
       TRY(emit("%"));
       continue;
     }
-    constexpr SV kFlags = "-+ #0'";
     unsigned fmask = 0;
-    for (; i < fmt.size(); ++i) {
-      const size_t fp = kFlags.find(fmt[i]);
-      if (fp == kNpos) {
-        break;
-      }
+    for (size_t fp = 0;
+         i < fmt.size() && (fp = SV("-+ #0'").find(fmt[i])) != kNpos; ++i) {
       fmask |= 1U << fp;
     }
-    const bool left_f = (fmask & 1U) != 0, plus_f = (fmask & 2U) != 0,
-               space_f = (fmask & 4U) != 0, hash_f = (fmask & 8U) != 0,
-               zero_f = (fmask & 16U) != 0, group_f = (fmask & 32U) != 0;
-    auto scan_wp = [&](const char* kind, bool allow_neg, int64_t* out,
-                       bool reset_if_static) -> Status {
+    auto scan_wp = [&](const char* kind, bool neg, int64_t* out,
+                       bool rst) -> Status {
       if (i < fmt.size() && fmt[i] == '*') {
-        TRY(next_dyn_int(kind, allow_neg, out));
+        TRY(next_dyn(kind, neg, out));
         ++i;
-      } else if (reset_if_static) {
+      } else if (rst) {
         *out = 0;
       }
       while (i < fmt.size() && IsDig(fmt[i])) {
-        *out = ((reset_if_static ? std::max<int64_t>(*out, 0) : *out) * 10) +
-               (fmt[i++] - '0');
+        *out =
+            ((rst ? std::max<int64_t>(*out, 0) : *out) * 10) + (fmt[i++] - '0');
         FAIL_IF(*out > kMaxW,
                 string("FORMAT: ") + kind + " exceeds maximum allowed size");
       }
@@ -1807,11 +1701,12 @@ ValOr FormatFunction(const string& name, const Vals& av) {
     const char spec = fmt[i];
     FAIL_IF(ai >= av.size(), "FORMAT: not enough arguments for format string");
     const Value& arg = av[ai++];
-    const bool int_spec = SV("diuxXo").find(spec) != kNpos;
-    const bool float_spec = SV("fFeEgG").find(spec) != kNpos;
-    FAIL_IF(
-        spec != 't' && spec != 'T' && spec != 's' && !int_spec && !float_spec,
-        "FORMAT: unsupported format specifier");
+    const bool int_sp = SV("diuxXo").find(spec) != kNpos,
+               flt_sp = SV("fFeEgG").find(spec) != kNpos,
+               txt_sp = In(spec, 't', 'T', 's');
+    FAIL_IF(!txt_sp && !int_sp && !flt_sp,
+            "FORMAT: unsupported format specifier");
+    const bool hash_f = (fmask & 8U) != 0;
     string item;
     bool int_zero = false;
     if (arg.IsNull()) {
@@ -1820,7 +1715,7 @@ ValOr FormatFunction(const string& name, const Vals& av) {
       item = FormatTValue(arg, spec == 'T');
     } else if (spec == 's') {
       item = Raw(arg);
-    } else if (int_spec) {
+    } else if (int_sp) {
       LET(string, formatted, FormatIntSpec(spec, hash_f, arg, &int_zero));
       item = std::move(formatted);
     } else if (IsNumeric(arg)) {
@@ -1828,38 +1723,34 @@ ValOr FormatFunction(const string& name, const Vals& av) {
     } else {
       return ErrArg("FORMAT: invalid argument type for float specifier");
     }
-    if (prec >= 0 && (spec == 't' || spec == 'T' || spec == 's')) {
+    if (prec >= 0 && txt_sp) {
       item = TruncateUtf8CodePoints(item, ToSz(prec));
     }
-    if (prec >= 0 && int_spec && item != "NULL") {
-      if (prec == 0 && int_zero &&
-          (!hash_f || spec == 'd' || spec == 'i' || spec == 'u')) {
+    if (prec >= 0 && int_sp && item != "NULL") {
+      if (prec == 0 && int_zero && (!hash_f || In(spec, 'd', 'i', 'u'))) {
         item.clear();
-      } else {
-        const size_t pb = ZeroPadStart(item);
-        if (std::cmp_less(item.size() - pb, prec)) {
-          item.insert(pb, ToSz(prec) - (item.size() - pb), '0');
-        }
+      } else if (const size_t pb = ZeroPadStart(item);
+                 std::cmp_less(item.size() - pb, prec)) {
+        item.insert(pb, ToSz(prec) - (item.size() - pb), '0');
       }
     }
     if (item != "NULL" && !saw_null) {
-      if (group_f && int_spec) {
+      if ((fmask & 32U) != 0 && int_sp) {
         ApplyIntGrouping(item);
       }
-      if ((plus_f || space_f) &&
-          (spec == 'd' || spec == 'i' || spec == 'u' || float_spec) &&
-          (item.empty() || (item[0] != '-' && item[0] != '+'))) {
-        item.insert(item.begin(), plus_f ? '+' : ' ');
+      if ((fmask & 6U) != 0 && (In(spec, 'd', 'i', 'u') || flt_sp) &&
+          (item.empty() || !In(item[0], '-', '+'))) {
+        item.insert(item.begin(), (fmask & 2U) != 0 ? '+' : ' ');
       }
     }
-    const size_t fw = ToSz(width < 0 ? -width : width);
-    const size_t fc = CountCodePointsNoAlloc(item);
+    const size_t fw = ToSz(width < 0 ? -width : width),
+                 fc = CountCodePointsNoAlloc(item);
     if (fc < fw) {
       const size_t pad = fw - fc;
-      if (left_f || width < 0) {
+      if ((fmask & 1U) != 0 || width < 0) {
         item.append(pad, ' ');
       } else {
-        const bool pz = zero_f && ((int_spec && prec < 0) || float_spec);
+        const bool pz = (fmask & 16U) != 0 && ((int_sp && prec < 0) || flt_sp);
         item.insert(pz ? ZeroPadStart(item) : 0, pad, pz ? '0' : ' ');
       }
     }
@@ -1980,17 +1871,23 @@ Status CheckRegexArgs(const Vals& arg_values, size_t count, SV upper_label,
   return Status::kSuccess;
 }
 template <typename Fn>
-ValOr WithCachedRegex(SV pat, bool byte_mode, Fn&& fn) {
+ValOr RunRegexChecked(SV pat, Fn&& fn) {
   try {
-    optional<regex> uncached;
-    LET(const regex*, re, GetCachedRegex(pat, byte_mode, &uncached));
-    return fn(*re);
+    return fn();
   } catch (const std::bad_alloc&) {
     return StatusError(StatusCode::kMemoryLimitExceeded,
                        "out of memory evaluating regular expression");
   } catch (...) {
     return ErrArg("invalid regular expression: " + string(pat));
   }
+}
+template <typename Fn>
+ValOr WithCachedRegex(SV pat, bool bmode, Fn&& fn) {
+  return RunRegexChecked(pat, [&]() -> ValOr {
+    optional<regex> uncached;
+    LET(const regex*, re, GetCachedRegex(pat, bmode, &uncached));
+    return fn(*re);
+  });
 }
 SV RawV(const Value& value, string& storage) {
   RET_IF(IsTextArg(value), Sv(value));
@@ -2051,45 +1948,29 @@ ValOr ApplyRoundOrTrunc(const Vals& av, const string& label, bool truncate) {
         av[1].IsUnsigned() ? SaturatingUnsignedToInt64(Uv(av[1])) : Iv(av[1]);
   }
   if (IsInt(av[0])) {
+    if (!av[0].IsUnsigned()) {
+      int64_t out = 0;
+      FAIL_INF_IF(!TryRoundSignedInt64(Iv(av[0]), digits, truncate, &out),
+                  "integer overflow in " + label);
+      return Value(out);
+    }
     RET_IF(digits >= 0, av[0]);
-    const bool is_u = av[0].IsUnsigned();
     const uint64_t trunc_digits =
         digits == kI64Min ? ToU64(kI64Max) : uint64_t{0} - ToU64(digits);
-    const uint64_t max_scale = is_u ? kU64Max : ToU64(kI64Max);
     uint64_t scale = 1;
     for (uint64_t i = 0; i < trunc_digits; ++i) {
-      if (scale > max_scale / 10) {
-        if (!is_u && !truncate && trunc_digits == 19) {
-          const int64_t v = Iv(av[0]);
-          const uint64_t mag = v < 0 ? ToU64(-(v + 1)) + 1 : ToU64(v);
-          FAIL_INF_IF(mag >= 5'000'000'000'000'000'000ULL,
-                      "integer overflow in " + label);
-        }
-        Value z(int64_t{0});
-        return is_u ? z.WithUnsigned() : z;
+      if (scale > kU64Max / 10) {
+        return Value(int64_t{0}).WithUnsigned();
       }
       scale *= 10;
     }
-    if (is_u) {
-      const auto v = Uv(av[0]);
-      uint64_t q = v / scale;
-      q += (!truncate && (v % scale) >= (scale / 2)) ? 1 : 0;
-      uint64_t res = 0;
-      FAIL_INF_IF(!truncate && __builtin_mul_overflow(q, scale, &res),
-                  "integer overflow in " + label);
-      return Value(ToI64(truncate ? q * scale : res)).WithUnsigned();
-    }
-    const int64_t s = ToI64(scale), v = Iv(av[0]);
-    int64_t q = v / s;
-    if (!truncate) {
-      const int64_t rem = v % s;
-      q += (v < 0 ? -rem : rem) >= (s / 2) ? (v < 0 ? -1 : 1) : 0;
-      int64_t res = 0;
-      FAIL_INF_IF(__builtin_mul_overflow(q, s, &res),
-                  "integer overflow in " + label);
-      return Value(res);
-    }
-    return Value(q * s);
+    const auto v = Uv(av[0]);
+    uint64_t q = v / scale;
+    q += (!truncate && (v % scale) >= (scale / 2)) ? 1 : 0;
+    uint64_t res = 0;
+    FAIL_INF_IF(!truncate && __builtin_mul_overflow(q, scale, &res),
+                "integer overflow in " + label);
+    return Value(ToI64(truncate ? q * scale : res)).WithUnsigned();
   }
   if (IsNum(av[0])) {
     LET(N128, r,
@@ -2106,10 +1987,8 @@ ValOr ApplyRoundOrTrunc(const Vals& av, const string& label, bool truncate) {
   }
   return ErrArg(label + " requires numeric argument");
 }
-StatusOr<int64_t> ClampInt128ToInt64(I128 q) noexcept {
-  constexpr auto kMax = To128(kI64Max);
-  constexpr auto kMin = To128(kI64Min);
-  return ToI64(std::clamp(q, kMin, kMax));
+int64_t ClampI128(I128 q) noexcept {
+  return ToI64(std::clamp(q, To128(kI64Min), To128(kI64Max)));
 }
 StatusOr<bool> ResolveCurrentLocalTm(const Vals& av, SV fn_label,
                                      struct tm* out_tm) {
@@ -2136,6 +2015,23 @@ StatusOr<int64_t> ArgDateDays(const Value& val, bool allow_int) {
 }
 StatusOr<int64_t> ArgI64Strict(const Value& arg) {
   return IsInt(arg) ? StatusOr<int64_t>(Iv(arg)) : ParseI64Strict(Raw(arg));
+}
+template <size_t N>
+Status ParseBoundedInts(const Vals& av, const array<int, N>& lo,
+                        const array<int, N>& hi, const char* msg,
+                        const char* sub_msg, array<int, N>* out,
+                        int64_t* out_ns) {
+  for (size_t i = 0; i < N; ++i) {
+    LET(int64_t, v, ArgI64Strict(av[i]));
+    FAIL_IF(v < lo[i] || v > hi[i], msg);
+    (*out)[i] = ToInt(v);
+  }
+  if (av.size() == N + 1) {
+    LET(int64_t, sub, ArgI64Strict(av[N]));
+    FAIL_IF(sub < 0 || sub >= kSecNs, sub_msg);
+    *out_ns = sub;
+  }
+  return Status::kSuccess;
 }
 int64_t SysDaysFromTm(const struct tm& t) {
   return SysDaysCount(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
@@ -2213,7 +2109,7 @@ ValOr EvalCastVector(const string& name, const Vals& av, bool safe) {
   FAIL_IF(av[1].IsNull() || !IsInt(av[1]),
           name + " requires integer dimension");
   const uint64_t udim = Uv(av[1]);
-  FAIL_IF((!av[1].IsUnsigned() && Iv(av[1]) < 1) || udim < 1 ||
+  FAIL_IF(IsNegInt(av[1]) || udim < 1 ||
               std::cmp_greater(udim, kMaxVectorDimension),
           "VECTOR dimension out of range");
   const auto dim = static_cast<uint16_t>(udim);
@@ -2234,24 +2130,22 @@ ValOr EvalCastVector(const string& name, const Vals& av, bool safe) {
     return actual != dim ? mismatch(actual) : ValOr(val);
   }
   if (val.IsArray()) {
-    const auto& elems = Elems(val);
-    RET_IF(elems.size() != dim, mismatch(elems.size()));
-    vector<float> floats;
-    floats.reserve(dim);
-    for (const Value& el : elems) {
+    const auto& els = Elems(val);
+    RET_IF(els.size() != dim, mismatch(els.size()));
+    vector<float> flts;
+    flts.reserve(dim);
+    for (const Value& el : els) {
       RET_IF(el.IsNull(), fail(ErrArg("VECTOR elements cannot be NULL")));
       RET_IF(!IsInt(el) && !IsDbl(el),
              fail(ErrArg("VECTOR array elements must be numeric")));
       RET_IF(IsDbl(el) && !isfinite(Dv(el)),
              fail(ErrArg("VECTOR elements must be finite")));
-      const float f = IsInt(el) ? (el.IsUnsigned() ? static_cast<float>(Uv(el))
-                                                   : static_cast<float>(Iv(el)))
-                                : static_cast<float>(Dv(el));
+      const auto f = static_cast<float>(AsDbl(el));
       RET_IF(!isfinite(f), fail(ErrInf("VECTOR element overflows float32")));
-      floats.push_back(f);
+      flts.push_back(f);
     }
     string payload;
-    return enc(EncodeVectorPayload(floats, &payload), payload);
+    return enc(EncodeVectorPayload(flts, &payload), payload);
   }
   if (IsStr(val) && !val.IsInterval()) {
     string payload;
@@ -2262,8 +2156,11 @@ ValOr EvalCastVector(const string& name, const Vals& av, bool safe) {
 ValOr EvalGreatestOrLeast(const string& name, const Vals& av, bool find_max) {
   FAIL_IF(av.empty(), name + " requires at least 1 argument");
   NULL_IF(HasNull(av));
+  bool has_dbl = false, has_num = false;
   for (const auto& v : av) {
     RET_IF(IsDbl(v) && isnan(Dv(v)), Value(kNan));
+    has_dbl |= IsDbl(v);
+    has_num |= IsNum(v);
   }
   const Value* best = av.data();
   for (size_t i = 1; i < av.size(); ++i) {
@@ -2272,7 +2169,7 @@ ValOr EvalGreatestOrLeast(const string& name, const Vals& av, bool find_max) {
       LET(Value, cmp,
           EvalBin(find_max ? BO::kGreaterThan : BO::kLessThan, av[i], *best));
       takes = !cmp.IsNull() && cmp.Truthy();
-    } else if (best->type == VT::kInt64 && IsInt(av[i])) {
+    } else if (IsInt(*best) && IsInt(av[i])) {
       takes = find_max ? (av[i] > *best) : (av[i] < *best);
     } else if (IsNumeric(*best) && IsNumeric(av[i])) {
       takes = find_max ? (AsDbl(av[i]) > AsDbl(*best))
@@ -2283,14 +2180,8 @@ ValOr EvalGreatestOrLeast(const string& name, const Vals& av, bool find_max) {
     }
     best = takes ? &av[i] : best;
   }
-  bool has_dbl = false, has_num = false;
-  for (const auto& v : av) {
-    has_dbl |= (IsDbl(v));
-    has_num |= (IsNum(v));
-  }
-  RET_IF(has_dbl && (best->type == VT::kInt64 || best->type == VT::kNumeric),
-         Value(AsDbl(*best)));
-  RET_IF(has_num && best->type == VT::kInt64, Value::Numeric(ToN128(*best)));
+  RET_IF(has_dbl && (IsInt(*best) || IsNum(*best)), Value(AsDbl(*best)));
+  RET_IF(has_num && IsInt(*best), Value::Numeric(ToN128(*best)));
   return *best;
 }
 ValOr EvalConcat(const Vals& av) {
@@ -2311,50 +2202,34 @@ ValOr EvalConcat(const Vals& av) {
             "arguments");
     NULL_IF(any_null);
     Vals combined;
-    string elem_type;
+    string et;
     for (const auto& v : av) {
-      const string cur = AsciiToUpper(v.ArrayElementSqlType());
-      if (!cur.empty()) {
-        if (elem_type.empty()) {
-          elem_type = cur;
-        } else if (elem_type != cur) {
-          return ErrArg(
-              "No matching signature for CONCAT/|| with mismatched ARRAY "
-              "element types");
-        }
+      if (const string cur = AsciiToUpper(v.ArrayElementSqlType());
+          !cur.empty()) {
+        FAIL_IF(!et.empty() && et != cur,
+                "No matching signature for CONCAT/|| with mismatched ARRAY "
+                "element types");
+        et = cur;
       }
-      const auto& elems = Elems(v);
-      combined.insert(combined.end(), elems.begin(), elems.end());
+      const auto& els = Elems(v);
+      combined.insert(combined.end(), els.begin(), els.end());
     }
-    return Value::Array(std::move(combined), std::move(elem_type));
+    return Value::Array(std::move(combined), std::move(et));
   }
   FAIL_IF(any_bytes && any_non_bytes,
           "No matching signature for CONCAT/|| with BYTES and non-BYTES "
           "arguments");
   NULL_IF(any_null);
-  vector<string> owned;
-  vector<SV> parts;
-  owned.reserve(av.size());
-  parts.reserve(av.size());
-  size_t total = 0;
-  for (const auto& v : av) {
-    if (IsTextArg(v)) {
-      parts.push_back(Sv(v));
-    } else {
-      owned.push_back(v.AsString());
-      parts.push_back(owned.back());
-    }
-    RET_IF(__builtin_add_overflow(total, parts.back().size(), &total),
-           StatusError(StatusCode::kTooBigData, "CONCAT result too large"));
-  }
   string out;
-  out.reserve(total);
-  for (SV p : parts) {
-    out.append(p);
+  for (const auto& v : av) {
+    const string s = IsTextArg(v) ? string(Sv(v)) : v.AsString();
+    size_t next = 0;
+    RET_IF(__builtin_add_overflow(out.size(), s.size(), &next),
+           StatusError(StatusCode::kTooBigData, "CONCAT result too large"));
+    out.append(s);
   }
   return MakeTextVal(std::move(out), any_bytes);
 }
-
 ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
                                   bool* handled) {
   *handled = true;
@@ -2366,8 +2241,8 @@ ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
                 "Cannot encode a null value in a repeated protocol message "
                 "field");
       }
-    } else if (!av[0].IsNull()) {
-      return ErrArg("repeated proto field requires an array");
+    } else {
+      FAIL_IF(!av[0].IsNull(), "repeated proto field requires an array");
     }
     return av[1];
   }
@@ -2377,9 +2252,9 @@ ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
     if (!av[0].IsNull()) {
       Row r;
       Schema s;
-      Expression checked =
-          CastExpressionExp(ConstantValueExp(av[0]), Raw(av[1]), false);
-      TRY(checked->TryEvaluate(r, s).GetStatus());
+      TRY(CastExpressionExp(ConstantValueExp(av[0]), Raw(av[1]), false)
+              ->TryEvaluate(r, s)
+              .GetStatus());
     }
     return exp == 3 ? av[2] : av[0];
   }
@@ -2398,10 +2273,8 @@ ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
       const string t = Raw(el);
       Value a, b;
       for (const auto& [k, m] : SplitJsonObjectMembers(
-               t.size() >= 2 && t.front() == '{' ? t.substr(1, t.size() - 2)
-                                                 : t)) {
-        Value parsed;
-        if (JsonTextToValue(m, &parsed)) {
+               IsWrapped(t, '{', '}') ? t.substr(1, t.size() - 2) : t)) {
+        if (Value parsed; JsonTextToValue(m, &parsed)) {
           if (IdentifierEquals(k, "a")) {
             a = std::move(parsed);
           } else if (IdentifierEquals(k, "b")) {
@@ -2416,10 +2289,10 @@ ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
     });
     string out;
     for (size_t i = 0; i < pairs.size(); ++i) {
-      if (i != 0) {
-        out += sep;
-      }
-      out.append(pairs[i].first).append(1, ',').append(pairs[i].second);
+      out.append(i != 0 ? sep : "")
+          .append(pairs[i].first)
+          .append(1, ',')
+          .append(pairs[i].second);
     }
     return Value(std::move(out));
   }
@@ -2432,8 +2305,7 @@ ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
   if (id == SF::kGetField) {
     TRY(CheckArity(av, 2, "get_field"));
     NULL_IF(av[0].IsNull());
-    const string field = Raw(av[1]);
-    RET_IF(!av[0].IsArray(), GetStructOrJsonField(av[0], field, false));
+    RET_IF(!av[0].IsArray(), GetStructOrJsonField(av[0], Raw(av[1]), false));
     Vals flat;
     string et;
     bool nested = false;
@@ -2447,13 +2319,9 @@ ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
       LET(Value, sub, ExecuteFunction("get_field", {el, av[1]}));
       if (sub.IsNull()) {
         pending.emplace_back(nullopt);
-        continue;
-      }
-      if (sub.IsArray()) {
+      } else if (sub.IsArray()) {
         nested = true;
-        if (et.empty()) {
-          et = sub.ArrayElementSqlType();
-        }
+        et = et.empty() ? sub.ArrayElementSqlType() : et;
         for (const Value& in : Elems(sub)) {
           if (et.empty() && !in.IsNull()) {
             et = InferArraySqlElementType(in);
@@ -2461,17 +2329,13 @@ ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
           pending.emplace_back(in);
         }
       } else {
-        if (et.empty()) {
-          et = InferArraySqlElementType(sub);
-        }
+        et = et.empty() ? InferArraySqlElementType(sub) : et;
         pending.emplace_back(std::move(sub));
       }
     }
     for (auto& it : pending) {
-      if (it.has_value()) {
-        flat.push_back(std::move(*it));
-      } else if (!nested) {
-        flat.emplace_back();
+      if (it.has_value() || !nested) {
+        flat.push_back(it ? std::move(*it) : Value());
       }
     }
     return Value::Array(std::move(flat), std::move(et));
@@ -2513,8 +2377,7 @@ ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
     PREP(2, "COLLATE");
     const string spec_text = Raw(av[1]);
     const auto spec = CollationOfSpec(spec_text);
-    FAIL_IF(!spec.has_value(),
-            "COLLATE unsupported collation spec: " + spec_text);
+    FAIL_IF(!spec, "COLLATE unsupported collation spec: " + spec_text);
     return av[0].WithCollation(static_cast<uint8_t>(*spec));
   }
   if (id == SF::kInternalBoolTag) {
@@ -2561,9 +2424,8 @@ ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
                                  id == SF::kInternalValueTableProtoExisting));
   if (id == SF::kInternalProtoSet) {
     TRY(CheckArity(av, 3, "__proto_set"));
-    const string joined = Raw(av[1]);
     vector<string> path;
-    for (SV seg : SplitDelimViews(joined, ".")) {
+    for (SV seg : SplitDelimViews(Raw(av[1]), ".")) {
       path.emplace_back(seg);
     }
     const string tname =
@@ -2572,9 +2434,9 @@ ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
                                 (tname.empty() ? string("PROTO") : tname) +
                                 "`");
     const string payload = Raw(av[0]);
-    LET(optional<string>, rewritten,
+    LET(optional<string>, rew,
         TryProtoTextSetField(payload, path, av[2], tname));
-    return Value(rewritten.value_or(payload));
+    return Value(rew.value_or(payload));
   }
   if (id == SF::kInternalGetExtension) {
     TRY(CheckArity(av, 2, "__get_extension"));
@@ -2608,13 +2470,13 @@ ValOr EvalSafeArith(const string& name, const Vals& av, SF id) {
   }
   if (IsInt(av[0]) && IsInt(av[1])) {
     if (av[0].IsUnsigned() != av[1].IsUnsigned() &&
-        ((IsNegInt(av[0])) || (IsNegInt(av[1])) ||
+        (IsNegInt(av[0]) || IsNegInt(av[1]) ||
          (id == SF::kSafeSubtract && av[1].IsUnsigned()))) {
-      const BO op =
+      auto res = av[0].TryArithmetic(
+          av[1],
           id == SF::kSafeAdd
               ? BO::kAdd
-              : (id == SF::kSafeSubtract ? BO::kSubtract : BO::kMultiply);
-      auto res = av[0].TryArithmetic(av[1], op);
+              : (id == SF::kSafeSubtract ? BO::kSubtract : BO::kMultiply));
       return res.HasValue() ? res.Value() : Value();
     }
     auto safe_i = [&](auto lv, auto rv) -> Value {
@@ -2642,73 +2504,75 @@ ValOr EvalUnaryMathTable(const string& name, const Vals& av, SF id,
   struct Entry {
     SF id;
     const char* lbl;
-    double (*raw_op)(double);
-    bool check_ovf;
-    constexpr Entry(SF i, const char* l, double (*f)(double), bool c) noexcept
-        : id(i), lbl(l), raw_op(f), check_ovf(c) {}
+    double (*op)(double);
+    bool ovf;
   };
   static constexpr double kDeg = M_PI / 180.0, kRad = 180.0 / M_PI;
   static constexpr array<Entry, 11> kSimple{{
-      {SF::kCbrt, "CBRT", AccurateCbrt, false},
-      {SF::kExp, "EXP", std::exp, true},
-      {SF::kCos, "COS", std::cos, false},
-      {SF::kSin, "SIN", std::sin, false},
-      {SF::kTan, "TAN", std::tan, false},
-      {SF::kAtan, "ATAN", std::atan, false},
-      {SF::kRadians, "RADIANS", [](double v) { return v * kDeg; }, false},
-      {SF::kDegrees, "DEGREES", [](double v) { return v * kRad; }, false},
-      {SF::kCosh, "COSH", std::cosh, true},
-      {SF::kSinh, "SINH", std::sinh, true},
-      {SF::kTanh, "TANH", std::tanh, false},
+      {.id = SF::kCbrt, .lbl = "CBRT", .op = AccurateCbrt, .ovf = false},
+      {.id = SF::kExp, .lbl = "EXP", .op = std::exp, .ovf = true},
+      {.id = SF::kCos, .lbl = "COS", .op = std::cos, .ovf = false},
+      {.id = SF::kSin, .lbl = "SIN", .op = std::sin, .ovf = false},
+      {.id = SF::kTan, .lbl = "TAN", .op = std::tan, .ovf = false},
+      {.id = SF::kAtan, .lbl = "ATAN", .op = std::atan, .ovf = false},
+      {.id = SF::kRadians,
+       .lbl = "RADIANS",
+       .op = [](double v) { return v * kDeg; },
+       .ovf = false},
+      {.id = SF::kDegrees,
+       .lbl = "DEGREES",
+       .op = [](double v) { return v * kRad; },
+       .ovf = false},
+      {.id = SF::kCosh, .lbl = "COSH", .op = std::cosh, .ovf = true},
+      {.id = SF::kSinh, .lbl = "SINH", .op = std::sinh, .ovf = true},
+      {.id = SF::kTanh, .lbl = "TANH", .op = std::tanh, .ovf = false},
   }};
   *found = true;
   for (const auto& e : kSimple) {
     RET_IF(e.id == id, EvalUnaryDouble(av, e.lbl, [&](double v) {
-             const double r = e.raw_op(v);
-             return e.check_ovf ? CheckFpOverflow(v, r, e.lbl)
-                                : ValOr(Value(r));
+             const double r = e.op(v);
+             return e.ovf ? CheckFpOverflow(v, r, e.lbl) : ValOr(Value(r));
            }));
   }
-  RET_IF(id == SF::kSqrt, EvalUnaryDouble(av, "SQRT", [](double v) -> ValOr {
-           return v < 0.0 ? ErrArg("SQRT of negative number")
-                          : ValOr(Value(std::sqrt(v)));
-         }));
-  RET_IF(id == SF::kLn, EvalUnaryDouble(av, "LN", [](double v) -> ValOr {
-           return v <= 0.0 ? ErrArg("LN of non-positive number")
-                           : ValOr(Value(std::log(v)));
-         }));
-  if (id == SF::kAcos || id == SF::kAsin) {
-    const char* lbl = id == SF::kAcos ? "ACOS" : "ASIN";
-    return EvalUnaryDouble(av, lbl, [lbl, id](double v) -> ValOr {
-      FAIL_IF(v < -1.0 || v > 1.0,
-              string(lbl) + " argument out of domain [-1, 1]");
-      return Value(id == SF::kAcos ? std::acos(v) : std::asin(v));
-    });
+  if (!In(id, SF::kSqrt, SF::kLn, SF::kAcos, SF::kAsin, SF::kCsc, SF::kSec,
+          SF::kCot, SF::kSech, SF::kCsch, SF::kCoth)) {
+    *found = false;
+    return Value();
   }
-  RET_IF(
-      id == SF::kCsc || id == SF::kSec || id == SF::kCot,
-      EvalUnaryDouble(av, name, [id](double v) -> ValOr {
-        const double denom = id == SF::kSec ? std::cos(v) : std::sin(v);
-        return denom == 0.0
-                   ? ErrInf("division by zero")
-                   : ValOr(Value((id == SF::kCot ? std::cos(v) : 1.0) / denom));
-      }));
-  RET_IF(id == SF::kSech || id == SF::kCsch || id == SF::kCoth,
-         EvalUnaryDouble(av, name, [id](double v) -> ValOr {
-           if (id == SF::kCoth) {
-             return v == 0.0 ? ErrInf("division by zero")
-                             : ValOr(Value(1.0 / std::tanh(v)));
-           }
-           const double h = id == SF::kSech ? std::cosh(v) : std::sinh(v);
-           FAIL_INF_IF(h == 0.0, "division by zero");
-           RET_IF(isinf(h),
-                  Value(id == SF::kCsch && std::signbit(v) ? -0.0 : 0.0));
-           return Value(1.0 / h);
-         }));
-  *found = false;
-  return Value();
+  const SV lbl = id == SF::kSqrt   ? SV("SQRT")
+                 : id == SF::kLn   ? SV("LN")
+                 : id == SF::kAcos ? SV("ACOS")
+                 : id == SF::kAsin ? SV("ASIN")
+                                   : SV(name);
+  PREP(1, lbl);
+  LET(double, v, ToDblChk(av[0], lbl));
+  if (id == SF::kSqrt) {
+    FAIL_IF(v < 0.0, "SQRT of negative number");
+    return Value(std::sqrt(v));
+  }
+  if (id == SF::kLn) {
+    FAIL_IF(v <= 0.0, "LN of non-positive number");
+    return Value(std::log(v));
+  }
+  if (In(id, SF::kAcos, SF::kAsin)) {
+    FAIL_IF(v < -1.0 || v > 1.0,
+            string(lbl) + " argument out of domain [-1, 1]");
+    return Value(id == SF::kAcos ? std::acos(v) : std::asin(v));
+  }
+  if (In(id, SF::kCsc, SF::kSec, SF::kCot)) {
+    const double den = id == SF::kSec ? std::cos(v) : std::sin(v);
+    FAIL_INF_IF(den == 0.0, "division by zero");
+    return Value((id == SF::kCot ? std::cos(v) : 1.0) / den);
+  }
+  if (id == SF::kCoth) {
+    FAIL_INF_IF(v == 0.0, "division by zero");
+    return Value(1.0 / std::tanh(v));
+  }
+  const double h = id == SF::kSech ? std::cosh(v) : std::sinh(v);
+  FAIL_INF_IF(h == 0.0, "division by zero");
+  return Value(isinf(h) ? (id == SF::kCsch && std::signbit(v) ? -0.0 : 0.0)
+                        : 1.0 / h);
 }
-
 ValOr EvalMathBuiltin(const string& name, const Vals& av, SF id,
                       bool* handled) {
   *handled = true;
@@ -2718,21 +2582,20 @@ ValOr EvalMathBuiltin(const string& name, const Vals& av, SF id,
   if (In(id, SF::kInternalBitAnd, SF::kInternalBitOr, SF::kInternalBitXor,
          SF::kInternalShiftLeft, SF::kInternalShiftRight)) {
     PREP(2, name);
-    FAIL_IF(!IsInt(av[0]) || !IsInt(av[1]),
-            name + " requires integer arguments");
+    TRY(ReqArg(IsInt(av[0]) && IsInt(av[1]), name, "integer arguments"));
     const int64_t lhs = Iv(av[0]), rhs = Iv(av[1]);
-    auto with_u = [&](const Value& v) {
-      return av[0].IsUnsigned() ? v.WithUnsigned() : v;
+    auto with_u = [&](int64_t r) {
+      return av[0].IsUnsigned() ? Value(r).WithUnsigned() : Value(r);
     };
-    RET_IF(id == SF::kInternalBitAnd, with_u(Value(lhs & rhs)));
-    RET_IF(id == SF::kInternalBitOr, with_u(Value(lhs | rhs)));
-    RET_IF(id == SF::kInternalBitXor, with_u(Value(lhs ^ rhs)));
+    RET_IF(id == SF::kInternalBitAnd, with_u(lhs & rhs));
+    RET_IF(id == SF::kInternalBitOr, with_u(lhs | rhs));
+    RET_IF(id == SF::kInternalBitXor, with_u(lhs ^ rhs));
     FAIL_IF(!av[1].IsUnsigned() && rhs < 0,
             "Bitwise shift by negative offset.");
     const auto sh = ToU64(rhs), ul = ToU64(lhs);
-    RET_IF(sh >= 64, with_u(Value(int64_t{0})));
-    return with_u(
-        Value(ToI64(id == SF::kInternalShiftLeft ? (ul << sh) : (ul >> sh))));
+    return with_u(sh >= 64 ? 0
+                           : ToI64(id == SF::kInternalShiftLeft ? (ul << sh)
+                                                                : (ul >> sh)));
   }
   RET_IF(id == SF::kRound, ApplyRoundOrTrunc(av, "ROUND", false));
   RET_IF(In(id, SF::kTrunc, SF::kTruncate), ApplyRoundOrTrunc(av, name, true));
@@ -2740,45 +2603,40 @@ ValOr EvalMathBuiltin(const string& name, const Vals& av, SF id,
     PREP(1, "ABS");
     if (IsInt(av[0])) {
       RET_IF(av[0].IsUnsigned(), av[0]);
-      return Iv(av[0]) == kI64Min ? ErrInf("integer overflow in ABS")
-                                  : ValOr(Value(std::abs(Iv(av[0]))));
+      FAIL_INF_IF(Iv(av[0]) == kI64Min, "integer overflow in ABS");
+      return Value(std::abs(Iv(av[0])));
     }
     RET_IF(IsDbl(av[0]), Value(std::abs(Dv(av[0]))));
-    if (IsNum(av[0])) {
-      LET(N128, a, av[0].AsNumeric().Abs());
-      return Value::Numeric(a);
-    }
-    return ErrArg("ABS requires numeric argument");
+    FAIL_IF(!IsNum(av[0]), "ABS requires numeric argument");
+    LET(N128, a, av[0].AsNumeric().Abs());
+    return Value::Numeric(a);
   }
   if (id == SF::kSign) {
     PREP(1, "SIGN");
     if (IsInt(av[0])) {
-      RET_IF(av[0].IsUnsigned(),
-             Value(Iv(av[0]) != 0 ? int64_t{1} : int64_t{0}));
       const int64_t v = Iv(av[0]);
-      return Value(v > 0 ? int64_t{1} : (v < 0 ? int64_t{-1} : int64_t{0}));
+      return Value(av[0].IsUnsigned()
+                       ? int64_t{v != 0}
+                       : int64_t{(v > 0 ? 1 : 0) - (v < 0 ? 1 : 0)});
     }
     if (IsDbl(av[0])) {
       const double v = Dv(av[0]);
-      return Value(isnan(v) ? v : (v > 0.0 ? 1.0 : (v < 0.0 ? -1.0 : 0.0)));
+      return Value(isnan(v) ? v : ToDbl((v > 0.0 ? 1 : 0) - (v < 0.0 ? 1 : 0)));
     }
     RET_IF(IsNum(av[0]),
            Value::Numeric(N128::FromInt64(av[0].AsNumeric().Sign(), 0)));
     return ErrArg("SIGN requires numeric argument");
   }
   if (In(id, SF::kCeil, SF::kCeiling, SF::kFloor)) {
-    const string lbl = id == SF::kFloor ? "FLOOR" : name;
+    const bool fl = id == SF::kFloor;
+    const string lbl = fl ? "FLOOR" : name;
     PREP(1, lbl);
     RET_IF(IsInt(av[0]), av[0]);
-    RET_IF(IsDbl(av[0]), Value(id == SF::kFloor ? std::floor(Dv(av[0]))
-                                                : std::ceil(Dv(av[0]))));
-    if (IsNum(av[0])) {
-      LET(N128, r,
-          id == SF::kFloor ? av[0].AsNumeric().Floor()
-                           : av[0].AsNumeric().Ceil());
-      return Value::Numeric(r);
-    }
-    return ErrArg(lbl + " requires numeric argument");
+    RET_IF(IsDbl(av[0]),
+           Value(fl ? std::floor(Dv(av[0])) : std::ceil(Dv(av[0]))));
+    FAIL_IF(!IsNum(av[0]), lbl + " requires numeric argument");
+    LET(N128, r, fl ? av[0].AsNumeric().Floor() : av[0].AsNumeric().Ceil());
+    return Value::Numeric(r);
   }
   if (In(id, SF::kMod, SF::kDiv)) {
     const bool is_div = (id == SF::kDiv);
@@ -2804,8 +2662,8 @@ ValOr EvalMathBuiltin(const string& name, const Vals& av, SF id,
     FAIL_IF(!is_div && IsDbl(av[0]) && IsDbl(av[1]),
             "unsupported binary operation");
     RET_IF((!IsDbl(av[0]) && !IsInt(av[0])) || (!IsDbl(av[1]) && !IsInt(av[1])),
-           is_div ? ErrArg("DIV requires numeric argument")
-                  : ErrArg("unsupported argument type for MOD"));
+           ErrArg(is_div ? "DIV requires numeric argument"
+                         : "unsupported argument type for MOD"));
     const double r = AsDbl(av[1]);
     FAIL_INF_IF(r == 0.0,
                 is_div ? "division by zero in DIV" : "division by zero");
@@ -2839,8 +2697,8 @@ ValOr EvalMathBuiltin(const string& name, const Vals& av, SF id,
                                      : ErrArg("LOG base must not be 1"));
     RET_IF(v == 1.0 && isinf(base), Value(kNan));
     FAIL_IF(v <= 0.0, "LOG of non-positive number");
-    return base <= 0.0 ? ErrArg("LOG base must be positive")
-                       : ValOr(Value(std::log(v) / std::log(base)));
+    FAIL_IF(base <= 0.0, "LOG base must be positive");
+    return Value(std::log(v) / std::log(base));
   }
   if (id == SF::kAtan2) {
     PREP(2, "ATAN2");
@@ -2868,8 +2726,8 @@ ValOr EvalMathBuiltin(const string& name, const Vals& av, SF id,
   }
   if (id == SF::kBitCount) {
     PREP(1, "BIT_COUNT");
-    return !IsInt(av[0]) ? ErrArg("BIT_COUNT requires an INT64 argument")
-                         : ValOr(Value(ToI64(std::popcount(Uv(av[0])))));
+    TRY(ReqArg(IsInt(av[0]), "BIT_COUNT", "an INT64 argument"));
+    return Value(ToI64(std::popcount(Uv(av[0]))));
   }
   RET_IF(In(id, SF::kSafeAdd, SF::kSafeSubtract, SF::kSafeMultiply),
          EvalSafeArith(name, av, id));
@@ -2886,14 +2744,14 @@ ValOr EvalMathBuiltin(const string& name, const Vals& av, SF id,
   if (In(id, SF::kIsInf, SF::kIsNan)) {
     PREP(1, name);
     RET_IF(IsInt(av[0]) || IsNum(av[0]), Value(int64_t{0}));
-    FAIL_IF(!IsDbl(av[0]), name + " requires a FLOAT64 argument");
-    return Value(int64_t{
-        (id == SF::kIsInf ? isinf(Dv(av[0])) : isnan(Dv(av[0]))) ? 1 : 0});
+    TRY(ReqArg(IsDbl(av[0]), name, "a FLOAT64 argument"));
+    return Value(
+        int64_t{id == SF::kIsInf ? isinf(Dv(av[0])) : isnan(Dv(av[0]))});
   }
   if (id == SF::kCosineDistance) {
     PREP(2, "COSINE_DISTANCE");
-    FAIL_IF(!av[0].IsVector() || !av[1].IsVector(),
-            "COSINE_DISTANCE requires VECTOR arguments");
+    TRY(ReqArg(av[0].IsVector() && av[1].IsVector(), "COSINE_DISTANCE",
+               "VECTOR arguments"));
     LET(double, dist, VectorCosineDistance(Sv(av[0]), Sv(av[1])));
     return Value(dist);
   }
@@ -2903,14 +2761,13 @@ ValOr EvalMathBuiltin(const string& name, const Vals& av, SF id,
                            0.0, 1.0)(SharedThreadRng()))));
   if (In(id, SF::kBitCastToInt64, SF::kBitCastToUint64)) {
     PREP(1, name);
-    const Value& in = av[0];
     uint64_t bits = 0;
-    if (IsInt(in)) {
-      bits = Uv(in);
-    } else if (IsDbl(in)) {
-      std::memcpy(&bits, &in.value.double_value, sizeof(bits));
-    } else if (IsTextArg(in)) {
-      const string bytes = Raw(in);
+    if (IsInt(av[0])) {
+      bits = Uv(av[0]);
+    } else if (IsDbl(av[0])) {
+      std::memcpy(&bits, &av[0].value.double_value, sizeof(bits));
+    } else if (IsTextArg(av[0])) {
+      const string bytes = Raw(av[0]);
       FAIL_IF(bytes.size() > 8, "BIT_CAST requires at most 8 bytes");
       for (size_t i = 0; i < bytes.size(); ++i) {
         bits |= ToU64(ToUc(bytes[i])) << (8 * i);
@@ -2932,56 +2789,56 @@ inline optional<size_t> Utf8ByteStart1Based(SV s, int64_t pos_1,
   return Utf8ByteOff(s, ToSz(pos_1 - 1));
 }
 size_t Utf8Len(SV s) noexcept { return ToSz(Utf8CodePointCountSwar(s)); }
-int64_t EvalInstrSearch(SV source, SV target, int64_t position,
-                        int64_t occurrence) {
-  const size_t t_cps = Utf8Len(target);
-  RET_IF(t_cps == 0,
-         InstrEmptyTargetPosition(Utf8Len(source), position, occurrence));
-  RET_IF(IsUtf8Cont(target.front()), 0);
-  const bool fwd = position > 0;
-  size_t prev_byte = 0, prev_cp = 0;
+inline Status CheckTextKind(const Value& v, SV lbl, bool byte_only,
+                            bool utf8_only) {
+  if (byte_only) {
+    return ReqArg(IsByt(v), lbl, "a BYTES argument");
+  }
+  return ReqArg(utf8_only ? IsStr(v) : IsTextArg(v), lbl,
+                utf8_only ? "a STRING argument" : "a STRING or BYTES argument");
+}
+int64_t EvalInstrSearch(SV src, SV tgt, int64_t pos_1, int64_t occ) {
+  const size_t t_cps = Utf8Len(tgt);
+  RET_IF(t_cps == 0, InstrEmptyTargetPosition(Utf8Len(src), pos_1, occ));
+  RET_IF(IsUtf8Cont(tgt.front()), 0);
+  const bool fwd = pos_1 > 0;
+  size_t prev_cp = 0;
   if (fwd) {
-    prev_cp = ToSz(position - 1);
+    prev_cp = ToSz(pos_1 - 1);
   } else {
-    const size_t s_cps = Utf8Len(source);
-    const uint64_t nmag = uint64_t{0} - ToU64(position);
+    const size_t s_cps = Utf8Len(src);
+    const uint64_t nmag = uint64_t{0} - ToU64(pos_1);
     RET_IF(nmag > s_cps || t_cps > s_cps, 0);
     prev_cp = std::min(s_cps - ToSz(nmag), s_cps - t_cps);
   }
-  const auto off = Utf8ByteOff(source, prev_cp);
-  RET_IF(!off || *off >= source.size(), 0);
-  prev_byte = *off;
-  size_t sp = prev_byte, hits = 0;
-  while (true) {
-    RET_IF(fwd && (sp > source.size() || target.size() > source.size() - sp),
-           0);
-    const size_t pos = fwd ? source.find(target, sp) : source.rfind(target, sp);
+  const auto off = Utf8ByteOff(src, prev_cp);
+  RET_IF(!off || *off >= src.size(), 0);
+  for (size_t prev_b = *off, sp = prev_b, hits = 0;;) {
+    RET_IF(fwd && (sp > src.size() || tgt.size() > src.size() - sp), 0);
+    const size_t pos = fwd ? src.find(tgt, sp) : src.rfind(tgt, sp);
     RET_IF(pos == kNpos, 0);
-    const size_t mend = pos + target.size();
-    if (mend == source.size() || !IsUtf8Cont(source[mend])) {
-      prev_cp =
-          fwd ? prev_cp + Utf8Len(source.substr(prev_byte, pos - prev_byte))
-              : prev_cp - Utf8Len(source.substr(pos, prev_byte - pos));
-      prev_byte = pos;
-      RET_IF(std::cmp_equal(++hits, occurrence), ToI64(prev_cp + 1));
+    const size_t mend = pos + tgt.size();
+    if (mend == src.size() || !IsUtf8Cont(src[mend])) {
+      prev_cp = fwd ? prev_cp + Utf8Len(src.substr(prev_b, pos - prev_b))
+                    : prev_cp - Utf8Len(src.substr(pos, prev_b - pos));
+      prev_b = pos;
+      RET_IF(std::cmp_equal(++hits, occ), ToI64(prev_cp + 1));
     }
     RET_IF(!fwd && pos == 0, 0);
     sp = fwd ? pos + 1 : pos - 1;
   }
 }
 Status CheckSingleRegexGroup(const regex& re, SV fn_name) {
-  return re.mark_count() > 1
-             ? ErrArg(string(fn_name) +
-                      ": regular expression contains more than 1 capturing "
-                      "group")
-             : Status::kSuccess;
+  FAIL_IF(re.mark_count() > 1,
+          string(fn_name) +
+              ": regular expression contains more than 1 capturing group");
+  return Status::kSuccess;
 }
 bool RunIcuNorm(const icu::Normalizer2* norm, SV src, string* out) {
   UErrorCode err = U_ZERO_ERROR;
   icu::UnicodeString dst;
-  norm->normalize(icu::UnicodeString::fromUTF8(icu::StringPiece(
-                      src.data(), static_cast<int32_t>(src.size()))),
-                  dst, err);
+  norm->normalize(icu::UnicodeString::fromUTF8(icu::StringPiece(src)), dst,
+                  err);
   RET_IF(U_FAILURE(err) != 0, false);
   dst.toUTF8String(*out);
   return true;
@@ -2991,53 +2848,45 @@ string NfkcCaseFold(SV input) {
   UErrorCode err = U_ZERO_ERROR;
   const icu::Normalizer2* norm = icu::Normalizer2::getNFKCCasefoldInstance(err);
   string out;
-  RET_IF(U_FAILURE(err) != 0 || norm == nullptr ||
-             input.size() > ToSz(kI32Max) || !RunIcuNorm(norm, input, &out),
+  RET_IF(U_FAILURE(err) != 0 || !norm || input.size() > ToSz(kI32Max) ||
+             !RunIcuNorm(norm, input, &out),
          UnicodeCaseFold(input));
   return out;
 }
 ValOr EvalArrayToString(const Vals& av) {
-  TRY(CheckArityRange(av, 2, 3, "ARRAY_TO_STRING"));
-  FAIL_IF(!av[0].IsNull() && !av[0].IsArray(),
-          "ARRAY_TO_STRING requires an array");
-  NULL_IF(HasNull(av));
+  PREPR(2, 3, "ARRAY_TO_STRING");
+  TRY(ReqArg(av[0].IsArray(), "ARRAY_TO_STRING", "an array"));
   const string delim = Raw(av[1]);
-  const bool has_null_txt = av.size() == 3;
-  const string null_txt = has_null_txt ? Raw(av[2]) : "";
-  auto elem_txt = [](const Value& el) -> StatusOr<string> {
-    RET_IF(IsDbl(el), FormatDoubleShort(Dv(el), "nan", "inf", "-inf"));
-    FAIL_IF(el.IsArray(), "ARRAY_TO_STRING cannot format nested arrays");
-    FAIL_IF(!IsInt(el) && !IsStr(el) && !IsDat(el) && !IsNum(el),
-            "cannot format array element");
-    return IsDat(el) ? TryFormatDateDays(Iv(el)) : StatusOr<string>(Raw(el));
-  };
+  const bool has_nt = av.size() == 3;
+  const string nt = has_nt ? Raw(av[2]) : "";
   string out;
   out.reserve(Elems(av[0]).size());
   bool first = true;
   for (const Value& el : Elems(av[0])) {
-    string piece_buf;
-    SV piece;
+    string buf;
     if (el.IsNull()) {
-      if (!has_null_txt) {
+      if (!has_nt) {
         continue;
       }
-      piece = null_txt;
+      buf = nt;
+    } else if (IsDbl(el)) {
+      buf = FormatDoubleShort(Dv(el), "nan", "inf", "-inf");
     } else {
-      LET(string, txt, elem_txt(el));
-      piece_buf = std::move(txt);
-      piece = piece_buf;
+      FAIL_IF(el.IsArray(), "ARRAY_TO_STRING cannot format nested arrays");
+      FAIL_IF(!IsInt(el) && !IsStr(el) && !IsDat(el) && !IsNum(el),
+              "cannot format array element");
+      LET(string, txt,
+          IsDat(el) ? TryFormatDateDays(Iv(el)) : StatusOr<string>(Raw(el)));
+      buf = std::move(txt);
     }
-    if (!first) {
-      out += delim;
-    }
-    out += piece;
+    out += (first ? "" : delim) + buf;
     first = false;
   }
   return Value(std::move(out));
 }
 ValOr EvalNormalize(const string& name, const Vals& av, bool casefold) {
   PREPR(1, 2, name);
-  FAIL_IF(!IsStr(av[0]), name + " requires a STRING argument");
+  TRY(CheckTextKind(av[0], name, false, true));
   string mode = "NFC";
   if (av.size() == 2) {
     FAIL_IF(!IsStr(av[1]), name + " normalization mode must be a STRING");
@@ -3046,61 +2895,51 @@ ValOr EvalNormalize(const string& name, const Vals& av, bool casefold) {
   const SV in = Sv(av[0]);
   FAIL_IF(in.size() > ToSz(kI32Max), name + " input string too large");
   UErrorCode err = U_ZERO_ERROR;
-  const icu::Normalizer2* norm = nullptr;
-  bool nfkc_cf = false;
-  if (mode == "NFC") {
-    norm = icu::Normalizer2::getNFCInstance(err);
-  } else if (mode == "NFKC") {
-    norm = casefold ? icu::Normalizer2::getNFKCCasefoldInstance(err)
-                    : icu::Normalizer2::getNFKCInstance(err);
-    nfkc_cf = casefold;
-  } else if (mode == "NFD") {
-    norm = icu::Normalizer2::getNFDInstance(err);
-  } else if (mode == "NFKD") {
-    norm = icu::Normalizer2::getNFKDInstance(err);
-  } else {
-    return ErrArg(name + " invalid normalization mode: " + mode);
-  }
+  const bool nfkc_cf = mode == "NFKC" && casefold;
+  const icu::Normalizer2* norm =
+      mode == "NFC"    ? icu::Normalizer2::getNFCInstance(err)
+      : mode == "NFD"  ? icu::Normalizer2::getNFDInstance(err)
+      : mode == "NFKD" ? icu::Normalizer2::getNFKDInstance(err)
+      : mode == "NFKC"
+          ? (casefold ? icu::Normalizer2::getNFKCCasefoldInstance(err)
+                      : icu::Normalizer2::getNFKCInstance(err))
+          : nullptr;
+  FAIL_IF(!norm && !In(SV(mode), "NFC", "NFKC", "NFD", "NFKD"),
+          name + " invalid normalization mode: " + mode);
   FAIL_IF(U_FAILURE(err) != 0 || !norm,
           name + " failed to initialize ICU normalizer");
   RET_IF(in.empty(), Value(string()));
-  string folded, out;
-  SV src = in;
-  if (casefold && !nfkc_cf) {
-    folded = UnicodeCaseFold(in);
-    src = folded;
-  }
-  FAIL_IF(!RunIcuNorm(norm, src, &out), name + " ICU normalization failed");
+  const string folded = (casefold && !nfkc_cf) ? UnicodeCaseFold(in) : "";
+  string out;
+  FAIL_IF(!RunIcuNorm(norm, (casefold && !nfkc_cf) ? SV(folded) : in, &out),
+          name + " ICU normalization failed");
   return Value(std::move(out));
 }
 ValOr EvalSubstr(const Vals& av, bool byte_fn) {
   const char* lbl = byte_fn ? "BYTE_SUBSTR" : "SUBSTR";
   PREP_RANGE(2, 3, string(lbl) + " requires two or three arguments");
-  const bool valid_t = byte_fn ? (IsByt(av[0])) : IsTextArg(av[0]);
-  FAIL_IF(!valid_t || !IsInt(av[1]) || (av.size() == 3 && !IsInt(av[2])),
+  FAIL_IF(!(byte_fn ? IsByt(av[0]) : IsTextArg(av[0])) || !IsInt(av[1]) ||
+              (av.size() == 3 && !IsInt(av[2])),
           string(lbl) + " argument type mismatch");
-  const bool is_bytes = byte_fn || IsByt(av[0]);
+  const bool is_b = byte_fn || IsByt(av[0]);
   const string in = Raw(av[0]);
   const int64_t start = byte_fn ? SatI64(av[1], 0) : Iv(av[1]);
   int64_t len = 0;
   if (av.size() == 3) {
     len = SatI64(av[2], 0);
     FAIL_IF(len < 0, string(lbl) + " length cannot be negative");
-    RET_IF(len == 0, MakeTextVal({}, is_bytes));
+    RET_IF(len == 0, MakeTextVal({}, is_b));
   }
-  const size_t total = is_bytes ? in.size() : Utf8Len(in);
-  int64_t pos = 0;
-  if (start > 0) {
-    pos = start - 1;
-  } else if (start < 0) {
-    const uint64_t nmag = uint64_t{0} - ToU64(start);
-    pos = nmag >= total ? 0 : ToI64(total - nmag);
+  const size_t total = is_b ? in.size() : Utf8Len(in);
+  int64_t pos = start > 0 ? start - 1 : 0;
+  if (start < 0) {
+    const uint64_t nm = uint64_t{0} - ToU64(start);
+    pos = nm >= total ? 0 : ToI64(total - nm);
   }
-  RET_IF(std::cmp_greater_equal(pos, total), MakeTextVal({}, is_bytes));
+  RET_IF(std::cmp_greater_equal(pos, total), MakeTextVal({}, is_b));
   const size_t cnt = av.size() == 3 ? ToSz(len) : total;
   return MakeTextVal(
-      is_bytes ? in.substr(ToSz(pos), cnt) : Utf8Substr(in, ToSz(pos), cnt),
-      is_bytes);
+      is_b ? in.substr(ToSz(pos), cnt) : Utf8Substr(in, ToSz(pos), cnt), is_b);
 }
 ValOr EvalLpadRpad(const string& name, const Vals& av, bool is_lpad) {
   PREPR(2, 3, name);
@@ -3110,64 +2949,58 @@ ValOr EvalLpadRpad(const string& name, const Vals& av, bool is_lpad) {
           "Second argument (output size) for LPAD/RPAD cannot be negative");
   FAIL_IF(tlen > 1000000,
           "Output of LPAD/RPAD exceeds max allowed output size of 1MB");
-  const bool is_bytes = (IsByt(av[0]));
-  RET_IF(tlen == 0, MakeTextVal({}, is_bytes));
+  const bool is_b = IsByt(av[0]);
+  RET_IF(tlen == 0, MakeTextVal({}, is_b));
   const string pad = av.size() == 3 ? Raw(av[2]) : " ";
   FAIL_IF(pad.empty(), "Pattern in LPAD/RPAD cannot be empty");
-  const size_t total = is_bytes ? s.size() : Utf8Len(s);
+  const size_t total = is_b ? s.size() : Utf8Len(s);
   auto sub = [&](SV x, size_t n) {
-    return is_bytes ? string(x.substr(0, n)) : Utf8Substr(x, 0, n);
+    return is_b ? string(x.substr(0, n)) : Utf8Substr(x, 0, n);
   };
   RET_IF(std::cmp_less_equal(tlen, total),
-         MakeTextVal(sub(s, ToSz(tlen)), is_bytes));
-  const size_t pad_u = is_bytes ? pad.size() : Utf8Len(pad);
+         MakeTextVal(sub(s, ToSz(tlen)), is_b));
+  const size_t pad_u = is_b ? pad.size() : Utf8Len(pad);
   FAIL_IF(pad_u == 0, "Pattern in LPAD/RPAD contains no characters");
   const size_t need = ToSz(tlen) - total, full = need / pad_u,
                rem = need % pad_u;
   const string tail = rem != 0 ? sub(pad, rem) : "";
-  FAIL_IF(
-      !is_bytes && (s.size() > kMaxGen || tail.size() > kMaxGen - s.size() ||
+  FAIL_IF(!is_b && (s.size() > kMaxGen || tail.size() > kMaxGen - s.size() ||
                     (full > 0 &&
                      pad.size() > (kMaxGen - s.size() - tail.size()) / full)),
-      "Output of LPAD/RPAD exceeds max allowed output size of 1MB");
+          "Output of LPAD/RPAD exceeds max allowed output size of 1MB");
   string p;
   p.reserve((full * pad.size()) + tail.size());
   for (size_t i = 0; i < full; ++i) {
     p += pad;
   }
   p += tail;
-  return MakeTextVal(is_lpad ? p + s : s + p, is_bytes);
+  return MakeTextVal(is_lpad ? p + s : s + p, is_b);
 }
 ValOr EvalTranslate(const Vals& av) {
   PREP(3, "TRANSLATE");
   string sb, srb, db;
-  const SV s = RawV(av[0], sb), src = RawV(av[1], srb);
-  const SV dst = RawV(av[2], db);
-  constexpr size_t kInlineCap = 16;
-  array<pair<SV, SV>, kInlineCap> imap;
-  size_t icount = 0, spos = 0, dpos = 0;
+  const SV s = RawV(av[0], sb), src = RawV(av[1], srb), dst = RawV(av[2], db);
+  constexpr size_t kCap = 16;
+  array<pair<SV, SV>, kCap> imap;
+  size_t ic = 0, sp = 0, dp = 0;
   std::unordered_map<SV, SV> omap;
-  bool use_ovf = false;
-  while (true) {
-    const auto sc = NextUtf8Span(src, &spos);
-    if (sc.empty()) {
-      break;
-    }
-    const auto dc = NextUtf8Span(dst, &dpos);
-    if (!use_ovf) {
-      for (size_t i = 0; i < icount; ++i) {
+  bool ovf = false;
+  for (SV sc; !(sc = NextUtf8Span(src, &sp)).empty();) {
+    const SV dc = NextUtf8Span(dst, &dp);
+    if (!ovf) {
+      for (size_t i = 0; i < ic; ++i) {
         FAIL_IF(imap[i].first == sc,
                 "TRANSLATE source contains duplicate characters");
       }
-      if (icount < kInlineCap) {
-        imap[icount++] = {sc, dc};
+      if (ic < kCap) {
+        imap[ic++] = {sc, dc};
         continue;
       }
-      omap.reserve(kInlineCap * 2);
-      for (size_t i = 0; i < icount; ++i) {
-        omap.emplace(imap[i].first, imap[i].second);
+      omap.reserve(kCap * 2);
+      for (size_t i = 0; i < ic; ++i) {
+        omap.emplace(imap[i]);
       }
-      use_ovf = true;
+      ovf = true;
     }
     FAIL_IF(!omap.emplace(sc, dc).second,
             "TRANSLATE source contains duplicate characters");
@@ -3175,34 +3008,27 @@ ValOr EvalTranslate(const Vals& av) {
   string res;
   res.reserve(s.size());
   for (size_t p = 0;;) {
-    const auto ch = NextUtf8Span(s, &p);
-    if (ch.empty()) {
-      break;
-    }
-    if (!use_ovf) {
-      bool hit = false;
-      for (size_t i = 0; i < icount && !hit; ++i) {
+    const SV ch = NextUtf8Span(s, &p);
+    RET_IF(ch.empty(), Value(std::move(res)));
+    SV rep = ch;
+    if (!ovf) {
+      for (size_t i = 0; i < ic; ++i) {
         if (imap[i].first == ch) {
-          res.append(imap[i].second);
-          hit = true;
+          rep = imap[i].second;
+          break;
         }
       }
-      if (!hit) {
-        res.append(ch);
-      }
     } else if (const auto it = omap.find(ch); it != omap.end()) {
-      res.append(it->second);
-    } else {
-      res.append(ch);
+      rep = it->second;
     }
+    res.append(rep);
   }
-  return Value(std::move(res));
 }
 ValOr EvalRegexpExtractGroups(const Vals& av) {
   PREPR(2, 4, "REGEXP_EXTRACT_GROUPS");
   const string s = Raw(av[0]), pat = Raw(av[1]);
-  const int64_t pos_arg = ArgI64(av, 2, 1), occ_arg = ArgI64(av, 3, 0);
-  FAIL_IF(pos_arg <= 0 || occ_arg < 0,
+  const int64_t pos_a = ArgI64(av, 2, 1), occ_a = ArgI64(av, 3, 0);
+  FAIL_IF(pos_a <= 0 || occ_a < 0,
           "REGEXP_EXTRACT_GROUPS position must be positive and occurrence "
           "non-negative");
   string plain;
@@ -3214,43 +3040,36 @@ ValOr EvalRegexpExtractGroups(const Vals& av) {
     if (pat[i] == '\\' && i + 1 < pat.size()) {
       plain.append(pat, i, 2);
       i += 2;
-    } else if (pat[i] == '[') {
-      in_cls = true;
+    } else if (pat[i] == '[' || in_cls) {
+      in_cls = pat[i] != ']';
       plain.push_back(pat[i++]);
-    } else if (in_cls) {
-      in_cls = (pat[i] != ']');
-      plain.push_back(pat[i++]);
-    } else if (pat[i] == '(') {
-      const bool re_n = pat.compare(i, 4, "(?P<") == 0;
-      const bool ec_n = !re_n && pat.compare(i, 3, "(?<") == 0 &&
-                        pat.size() > i + 3 && pat[i + 3] != '=' &&
-                        pat[i + 3] != '!';
-      if (re_n || ec_n) {
-        const size_t gt = pat.find('>', re_n ? i + 4 : i + 3);
-        FAIL_IF(gt == kNpos, "invalid regular expression: " + pat);
-        named.push_back(++gcnt);
-        plain.push_back('(');
-        i = gt + 1;
-      } else {
-        gcnt += (pat.size() <= i + 1 || pat[i + 1] != '?') ? 1 : 0;
-        plain.push_back(pat[i++]);
-      }
+    } else if (pat[i] == '(' &&
+               (pat.compare(i, 4, "(?P<") == 0 ||
+                (pat.compare(i, 3, "(?<") == 0 && pat.size() > i + 3 &&
+                 !In(pat[i + 3], '=', '!')))) {
+      const size_t gt = pat.find('>', i + (pat[i + 2] == 'P' ? 4 : 3));
+      FAIL_IF(gt == kNpos, "invalid regular expression: " + pat);
+      named.push_back(++gcnt);
+      plain.push_back('(');
+      i = gt + 1;
     } else {
+      gcnt +=
+          (pat[i] == '(' && (pat.size() <= i + 1 || pat[i + 1] != '?')) ? 1 : 0;
       plain.push_back(pat[i++]);
     }
   }
   FAIL_IF(named.empty(),
           "REGEXP_EXTRACT_GROUPS requires at least one named capture group");
-  const auto bstart = Utf8ByteOff(s, ToSz(pos_arg - 1));
+  const auto bstart = Utf8ByteOff(s, ToSz(pos_a - 1));
   RET_IF(!bstart, Value::Array({}, "ARRAY<STRING>"));
   return WithCachedRegex(plain, false, [&](const regex& re) -> ValOr {
     Vals out;
-    int64_t cur_occ = 0;
+    int64_t cur = 0;
     for (std::sregex_iterator
              it(s.cbegin() + static_cast<ptrdiff_t>(*bstart), s.cend(), re),
          end;
          it != end; ++it) {
-      if (occ_arg != 0 && ++cur_occ != occ_arg) {
+      if (occ_a != 0 && ++cur != occ_a) {
         continue;
       }
       Vals entry;
@@ -3261,7 +3080,7 @@ ValOr EvalRegexpExtractGroups(const Vals& av) {
                                : Value());
       }
       out.push_back(Value::Array(std::move(entry), "STRING"));
-      if (occ_arg != 0) {
+      if (occ_a != 0) {
         break;
       }
     }
@@ -3275,59 +3094,50 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
   if (In(id, SF::kLength, SF::kCharLength, SF::kCharacterLength,
          SF::kOctetLength, SF::kByteLength)) {
     PREP(1, name);
-    string storage;
+    string buf;
     SV in;
     if (IsDat(av[0])) {
       LET(string, dfmt, TryFormatDateDays(av[0].DateDays()));
-      storage = std::move(dfmt);
-      in = storage;
+      in = buf = std::move(dfmt);
     } else {
-      in = RawV(av[0], storage);
+      in = RawV(av[0], buf);
     }
-    return (In(id, SF::kOctetLength, SF::kByteLength) || IsByt(av[0]))
-               ? Value(ToI64(in.size()))
-               : Value(Utf8CodePointCountSwar(in));
+    return Value((In(id, SF::kOctetLength, SF::kByteLength) || IsByt(av[0]))
+                     ? ToI64(in.size())
+                     : Utf8CodePointCountSwar(in));
   }
   if (In(id, SF::kLeft, SF::kByteLeft, SF::kUtf8Left, SF::kRight,
          SF::kByteRight, SF::kUtf8Right)) {
-    const bool is_left = In(id, SF::kLeft, SF::kByteLeft, SF::kUtf8Left);
-    const bool byte_only = In(id, SF::kByteLeft, SF::kByteRight);
-    const bool utf8_only = In(id, SF::kUtf8Left, SF::kUtf8Right);
-    const char* lbl = byte_only
-                          ? (is_left ? "BYTE_LEFT" : "BYTE_RIGHT")
-                          : (utf8_only ? (is_left ? "UTF8_LEFT" : "UTF8_RIGHT")
-                                       : (is_left ? "LEFT" : "RIGHT"));
+    const bool is_l = In(id, SF::kLeft, SF::kByteLeft, SF::kUtf8Left),
+               b_only = In(id, SF::kByteLeft, SF::kByteRight),
+               u_only = In(id, SF::kUtf8Left, SF::kUtf8Right);
+    const char* lbl = b_only ? (is_l ? "BYTE_LEFT" : "BYTE_RIGHT")
+                             : (u_only ? (is_l ? "UTF8_LEFT" : "UTF8_RIGHT")
+                                       : (is_l ? "LEFT" : "RIGHT"));
     PREP(2, lbl);
-    FAIL_IF(
-        byte_only ? !IsByt(av[0])
-                  : (utf8_only ? !IsStr(av[0]) : !IsTextArg(av[0])),
-        string(lbl) +
-            (byte_only ? " requires a BYTES argument"
-                       : (utf8_only ? " requires a STRING argument"
-                                    : " requires a STRING or BYTES argument")));
+    TRY(CheckTextKind(av[0], lbl, b_only, u_only));
     const SV s = Sv(av[0]);
     const int64_t len = SatI64(av[1], 0);
     FAIL_INF_IF(len < 0,
                 "Second argument in " + string(lbl) + "() cannot be negative");
-    const bool is_bytes = byte_only || IsByt(av[0]);
-    RET_IF(len == 0, MakeTextVal({}, is_bytes));
+    const bool is_b = b_only || IsByt(av[0]);
+    RET_IF(len == 0, MakeTextVal({}, is_b));
     const auto ulen = ToSz(len);
-    RET_IF(is_bytes,
-           Value::Bytes(
-               is_left ? s.substr(0, ulen)
-                       : s.substr(s.size() >= ulen ? s.size() - ulen : 0)));
-    const size_t total = is_left ? 0 : Utf8Len(s);
-    return Value(
-        Utf8Substr(s, is_left ? 0 : (total >= ulen ? total - ulen : 0), ulen));
+    if (is_b) {
+      return Value::Bytes(
+          is_l ? s.substr(0, ulen)
+               : s.substr(s.size() >= ulen ? s.size() - ulen : 0));
+    }
+    const size_t tot = is_l ? 0 : Utf8Len(s);
+    return Value(Utf8Substr(s, is_l || tot < ulen ? 0 : tot - ulen, ulen));
   }
   if (In(id, SF::kUpper, SF::kLower)) {
-    const bool up = (id == SF::kUpper);
+    const bool up = id == SF::kUpper;
     const char* lbl = up ? "UPPER" : "LOWER";
     PREP(1, lbl);
     RET_IF(IsByt(av[0]), Value::Bytes(up ? AsciiToUpper(Sv(av[0]))
                                          : AsciiToLower(Sv(av[0]))));
-    FAIL_IF(!IsStr(av[0]),
-            string(lbl) + " requires a STRING or BYTES argument");
+    TRY(CheckTextKind(av[0], lbl, false, false));
     return Value(up ? UnicodeUpper(Raw(av[0])) : UnicodeLower(Raw(av[0])));
   }
   RET_IF(In(id, SF::kNormalizeAndCasefold, SF::kNormalize),
@@ -3335,20 +3145,21 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
   RET_IF(In(id, SF::kSubstr, SF::kSubstring, SF::kByteSubstr),
          EvalSubstr(av, id == SF::kByteSubstr));
   if (In(id, SF::kStrpos, SF::kByteStrpos)) {
-    const bool byte_fn = (id == SF::kByteStrpos);
-    PREP(2, byte_fn ? "BYTE_STRPOS" : "STRPOS");
-    TRY(CheckRegexArgs(av, 2, "STRPOS", byte_fn));
+    const bool bfn = id == SF::kByteStrpos;
+    PREP(2, bfn ? "BYTE_STRPOS" : "STRPOS");
+    TRY(CheckRegexArgs(av, 2, "STRPOS", bfn));
     const string hay = Raw(av[0]), needle = Raw(av[1]);
     RET_IF(needle.empty(), Value(int64_t{1}));
     size_t pos = hay.find(needle);
-    RET_IF(byte_fn || IsByt(av[0]),
-           Value(pos == kNpos ? int64_t{0} : ToI64(pos + 1)));
-    while (pos != kNpos && pos > 0 && IsUtf8Cont(hay[pos])) {
+    const bool is_b = bfn || IsByt(av[0]);
+    while (!is_b && pos != kNpos && pos > 0 && IsUtf8Cont(hay[pos])) {
       pos = hay.find(needle, pos + 1);
     }
     return Value(pos == kNpos
                      ? int64_t{0}
-                     : Utf8CodePointCountSwar(SV(hay).substr(0, pos)) + 1);
+                     : (is_b ? ToI64(pos)
+                             : Utf8CodePointCountSwar(SV(hay).substr(0, pos))) +
+                           1);
   }
   if (id == SF::kInstr) {
     PREPR(2, 4, "INSTR");
@@ -3367,11 +3178,11 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
     FAIL_IF(av.size() == 2 && av[0].type != av[1].type,
             string(lbl) + " requires matching STRING or BYTES arguments");
     const bool lead = id != SF::kRtrim, trail = id != SF::kLtrim;
-    const SV s = Sv(av[0]);
-    const SV cut = av.size() == 2 ? Sv(av[1]) : kDefaultTrimCutset;
+    const SV s = Sv(av[0]),
+             cut = av.size() == 2 ? Sv(av[1]) : kDefaultTrimCutset;
     if (IsByt(av[0])) {
-      const size_t st = lead ? std::min(s.find_first_not_of(cut), s.size()) : 0;
-      const size_t en = trail ? s.find_last_not_of(cut) : s.size() - 1;
+      const size_t st = lead ? std::min(s.find_first_not_of(cut), s.size()) : 0,
+                   en = trail ? s.find_last_not_of(cut) : s.size() - 1;
       return Value::Bytes((st >= s.size() || en == kNpos || en < st)
                               ? SV{}
                               : s.substr(st, en - st + 1));
@@ -3381,16 +3192,14 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
   if (id == SF::kReplace) {
     PREP(3, "REPLACE");
     TRY(CheckRegexArgs(av, 3, "REPLACE", false));
-    const bool is_bytes = (IsByt(av[0]));
+    const bool is_b = IsByt(av[0]);
     string s = Raw(av[0]);
     const SV from = Sv(av[1]), to = Sv(av[2]);
-    if (!from.empty()) {
-      for (size_t pos = 0; (pos = s.find(from, pos)) != kNpos;
-           pos += to.size()) {
-        s.replace(pos, from.size(), to);
-      }
+    for (size_t pos = 0; !from.empty() && (pos = s.find(from, pos)) != kNpos;
+         pos += to.size()) {
+      s.replace(pos, from.size(), to);
     }
-    return MakeTextVal(std::move(s), is_bytes);
+    return MakeTextVal(std::move(s), is_b);
   }
   if (id == SF::kContainsSubstr) {
     PREPR(2, 3, "CONTAINS_SUBSTR");
@@ -3410,27 +3219,23 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
   }
   if (id == SF::kSearchSubstring) {
     PREP(2, "SEARCH_SUBSTRING");
-    FAIL_IF(!IsStr(av[0]) || !IsStr(av[1]),
-            "SEARCH_SUBSTRING requires STRING arguments");
+    TRY(ReqArg(IsStr(av[0]) && IsStr(av[1]), "SEARCH_SUBSTRING",
+               "STRING arguments"));
     return Value(fulltext::MatchesAllTerms(Sv(av[0]), Sv(av[1])));
   }
   if (In(id, SF::kStartsWith, SF::kEndsWith)) {
     const char* lbl = id == SF::kStartsWith ? "STARTS_WITH" : "ENDS_WITH";
     PREP(2, lbl);
     TRY(CheckRegexArgs(av, 2, lbl, false));
-    FAIL_IF(av[0].type != av[1].type,
-            string(lbl) + " requires matching argument types");
-    const SV a = Sv(av[0]), b = Sv(av[1]);
-    return Value(id == SF::kStartsWith ? a.starts_with(b) : a.ends_with(b));
+    TRY(ReqArg(av[0].type == av[1].type, lbl, "matching argument types"));
+    return Value(id == SF::kStartsWith ? Sv(av[0]).starts_with(Sv(av[1]))
+                                       : Sv(av[0]).ends_with(Sv(av[1])));
   }
   if (In(id, SF::kReverse, SF::kByteReverse)) {
-    const bool byte_fn = (id == SF::kByteReverse);
-    const char* lbl = byte_fn ? "BYTE_REVERSE" : "REVERSE";
-    PREP(1, lbl);
-    FAIL_IF(byte_fn ? !IsByt(av[0]) : !IsTextArg(av[0]),
-            string(lbl) + (byte_fn ? " requires a BYTES argument"
-                                   : " requires a STRING or BYTES argument"));
-    if (byte_fn || IsByt(av[0])) {
+    const bool bfn = id == SF::kByteReverse;
+    PREP(1, bfn ? "BYTE_REVERSE" : "REVERSE");
+    TRY(CheckTextKind(av[0], bfn ? "BYTE_REVERSE" : "REVERSE", bfn, false));
+    if (bfn || IsByt(av[0])) {
       string s = Raw(av[0]);
       std::ranges::reverse(s);
       return Value::Bytes(std::move(s));
@@ -3452,8 +3257,8 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
     const int64_t n = SatI64(av[1], 0);
     FAIL_IF(n < 0,
             "Second argument (repeat count) for REPEAT cannot be negative");
-    const bool is_bytes = (IsByt(av[0]));
-    RET_IF(n == 0 || s.empty(), MakeTextVal({}, is_bytes));
+    const bool is_b = IsByt(av[0]);
+    RET_IF(n == 0 || s.empty(), MakeTextVal({}, is_b));
     uint64_t tb = 0;
     FAIL_IF(__builtin_mul_overflow(s.size(), ToU64(n), &tb) || tb > 1000000,
             "Output of REPEAT exceeds max allowed output size of 1MB");
@@ -3462,47 +3267,43 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
     for (int64_t i = 0; i < n; ++i) {
       res += s;
     }
-    return MakeTextVal(std::move(res), is_bytes);
+    return MakeTextVal(std::move(res), is_b);
   }
   if (In(id, SF::kAscii, SF::kUnicode)) {
-    const bool is_ascii = (id == SF::kAscii);
-    PREP(1, is_ascii ? "ASCII" : "UNICODE");
+    const bool is_a = id == SF::kAscii;
+    const char* lbl = is_a ? "ASCII" : "UNICODE";
+    PREP(1, lbl);
     const SV sv = Sv(av[0]);
-    RET_IF(is_ascii && IsByt(av[0]),
+    RET_IF(is_a && IsByt(av[0]),
            Value(sv.empty() ? int64_t{0} : ToI64(ToUc(sv[0]))));
-    FAIL_IF(!IsStr(av[0]), string(is_ascii ? "ASCII" : "UNICODE") +
-                               " requires a STRING argument");
-    if (is_ascii) {
+    TRY(CheckTextKind(av[0], lbl, false, true));
+    if (is_a) {
       RET_IF(sv.empty(), Value(int64_t{0}));
-      const auto b = ToUc(sv[0]);
-      return b > 0x7F
-                 ? ErrArg(
-                       "Argument to ASCII is not a structurally valid ASCII "
-                       "string")
-                 : ValOr(Value(ToI64(b)));
+      FAIL_IF(ToUc(sv[0]) > 0x7F,
+              "Argument to ASCII is not a structurally valid ASCII string");
+      return Value(ToI64(ToUc(sv[0])));
     }
-    // Lead-mask decoding preserves UNICODE("\xC3(") == 232.
     size_t i = 0;
     while (i < sv.size() && IsUtf8Cont(sv[i])) {
       ++i;
     }
     RET_IF(i >= sv.size(), Value(int64_t{0}));
     const auto lead = ToUc(sv[i]);
-    size_t seq_len = (lead & 0xE0) == 0xC0   ? 2
-                     : (lead & 0xF0) == 0xE0 ? 3
-                     : (lead & 0xF8) == 0xF0 ? 4
-                                             : 1;
-    seq_len = i + seq_len > sv.size() ? 1 : seq_len;
-    static constexpr array<uint8_t, 5> kLeadMask = {0, 0xFF, 0x1F, 0x0F, 0x07};
-    uint32_t code = lead & kLeadMask[seq_len];
-    for (size_t k = 1; k < seq_len; ++k) {
+    size_t slen = (lead & 0xE0) == 0xC0   ? 2
+                  : (lead & 0xF0) == 0xE0 ? 3
+                  : (lead & 0xF8) == 0xF0 ? 4
+                                          : 1;
+    slen = i + slen > sv.size() ? 1 : slen;
+    static constexpr array<uint8_t, 5> kMask = {0, 0xFF, 0x1F, 0x0F, 0x07};
+    uint32_t code = lead & kMask[slen];
+    for (size_t k = 1; k < slen; ++k) {
       code = (code << 6U) | (ToUc(sv[i + k]) & 0x3FU);
     }
     return Value(ToI64(code));
   }
   if (id == SF::kChr) {
     PREP(1, "CHR");
-    FAIL_IF(!IsInt(av[0]), "CHR requires an integer argument");
+    TRY(ReqArg(IsInt(av[0]), "CHR", "an integer argument"));
     FAIL_IF(IsNegInt(av[0]) || !ValidCp(Uv(av[0])),
             "CHR argument out of range: " + IntToStr(av[0]));
     string res;
@@ -3511,25 +3312,24 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
   }
   if (id == SF::kToCodePoints) {
     PREP(1, "TO_CODE_POINTS");
-    FAIL_IF(!IsTextArg(av[0]),
-            "TO_CODE_POINTS requires a STRING or BYTES argument");
-    Vals elems;
-    elems.reserve(Sv(av[0]).size());
+    TRY(CheckTextKind(av[0], "TO_CODE_POINTS", false, false));
+    Vals els;
+    els.reserve(Sv(av[0]).size());
     if (IsByt(av[0])) {
       for (char ch : Sv(av[0])) {
-        elems.emplace_back(ToI64(ToUc(ch)));
+        els.emplace_back(ToI64(ToUc(ch)));
       }
     } else {
       for (uint32_t cp : CodePointsOf(Sv(av[0]))) {
-        elems.emplace_back(ToI64(cp));
+        els.emplace_back(ToI64(cp));
       }
     }
-    return Value::Array(std::move(elems), "INT64");
+    return Value::Array(std::move(els), "INT64");
   }
   if (id == SF::kEditDistance) {
     PREPR(2, 3, "EDIT_DISTANCE");
-    FAIL_IF(!IsStr(av[0]) || !IsStr(av[1]),
-            "EDIT_DISTANCE requires STRING arguments");
+    TRY(ReqArg(IsStr(av[0]) && IsStr(av[1]), "EDIT_DISTANCE",
+               "STRING arguments"));
     uint64_t max_d = kU64Max;
     if (av.size() == 3) {
       FAIL_IF(!IsInt(av[2]), "EDIT_DISTANCE max_distance must be an integer");
@@ -3540,15 +3340,15 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
     return Value(std::cmp_greater(d, max_d) ? ToI64(max_d + 1) : d);
   }
   if (In(id, SF::kCodePointsToString, SF::kCodePointsToBytes)) {
-    const bool to_b = (id == SF::kCodePointsToBytes);
+    const bool to_b = id == SF::kCodePointsToBytes;
     const char* lbl = to_b ? "CODE_POINTS_TO_BYTES" : "CODE_POINTS_TO_STRING";
     PREP(1, lbl);
-    FAIL_IF(!av[0].IsArray(), string(lbl) + " requires an ARRAY<INT64>");
+    TRY(ReqArg(av[0].IsArray(), lbl, "an ARRAY<INT64>"));
     string res;
     res.reserve(Elems(av[0]).size());
     for (const Value& el : Elems(av[0])) {
       NULL_IF(el.IsNull());
-      FAIL_IF(!IsInt(el), string(lbl) + " requires INT64 elements");
+      TRY(ReqArg(IsInt(el), lbl, "INT64 elements"));
       const uint64_t u = Uv(el);
       FAIL_IF(IsNegInt(el) || (to_b ? u > 255ULL : !ValidCp(u)),
               string(to_b ? "invalid byte for " : "invalid code point for ") +
@@ -3581,19 +3381,15 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
       return (u >= 'A' && u <= 'Z') ? kM[ToSz(u - 'A')] : '0';
     };
     string res(1, AsciiToUpper(s[first]));
-    char prev = sdx(res[0]);
-    prev = (prev == 'V' || prev == 'H') ? '0' : prev;
+    char prev = In(sdx(res[0]), 'V', 'H') ? '0' : sdx(res[0]);
     for (size_t i = first + 1; i < s.size() && res.size() < 4; ++i) {
       if (!IsAlp(s[i])) {
         continue;
       }
       const char code = sdx(s[i]);
-      if (code == 'H') {
-        continue;
-      }
       if (code == 'V' || code == '0') {
         prev = '0';
-      } else if (code != prev) {
+      } else if (code != 'H' && code != prev) {
         res.push_back(code);
         prev = code;
       }
@@ -3602,28 +3398,22 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
     return Value(std::move(res));
   }
   if (id == SF::kSplit) {
-    TRY(CheckArityRange(av, 1, 2, "SPLIT"));
-    NULL_IF(av[0].IsNull());
-    const bool is_bytes = (IsByt(av[0]));
-    FAIL_IF(is_bytes && (av.size() != 2 || (!av[1].IsNull() && !IsByt(av[1]))),
+    PREPR(1, 2, "SPLIT");
+    const bool is_b = IsByt(av[0]);
+    FAIL_IF(is_b && (av.size() != 2 || !IsByt(av[1])),
             "SPLIT on BYTES requires a BYTES delimiter");
-    if (av.size() == 2) {
-      NULL_IF(av[1].IsNull());
-      FAIL_IF(!is_bytes && IsByt(av[1]),
-              "SPLIT delimiter must be STRING when input is STRING");
-    }
+    FAIL_IF(!is_b && av.size() == 2 && IsByt(av[1]),
+            "SPLIT delimiter must be STRING when input is STRING");
     const string s = Raw(av[0]), delim = av.size() == 2 ? Raw(av[1]) : ",";
-    Vals elems;
-    auto push = [&](SV p) {
-      elems.push_back(MakeTextVal(string(p), is_bytes));
-    };
+    Vals els;
+    auto push = [&](SV p) { els.push_back(MakeTextVal(string(p), is_b)); };
     if (s.empty()) {
       push("");
     } else if (delim.empty()) {
-      elems.reserve(is_bytes ? s.size() : 0);
+      els.reserve(is_b ? s.size() : 0);
       size_t st = 0;
       for (size_t i = 1; i < s.size(); ++i) {
-        if (is_bytes || !IsUtf8Cont(s[i])) {
+        if (is_b || !IsUtf8Cont(s[i])) {
           push(SV(s).substr(st, i - st));
           st = i;
         }
@@ -3634,29 +3424,27 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
         push(p);
       }
     }
-    return Value::Array(std::move(elems), is_bytes ? "BYTES" : "STRING");
+    return Value::Array(std::move(els), is_b ? "BYTES" : "STRING");
   }
   if (id == SF::kSplitSubstr) {
     PREPR(2, 4, "SPLIT_SUBSTR");
     const string str = Raw(av[0]), delim = Raw(av[1]);
     const int64_t occ = ArgI64(av, 2, 1);
     const auto parts = SplitDelimViews(str, delim);
-    const int64_t len =
-        av.size() == 4 ? SatI64(av[3], 1)
-                       : ((occ == 0 || occ == 1) ? ToI64(parts.size()) : 1);
+    const int64_t len = av.size() == 4
+                            ? SatI64(av[3], 1)
+                            : (In(occ, 0, 1) ? ToI64(parts.size()) : 1);
     RET_IF(len <= 0, Value(string()));
-    int64_t st = 0;
-    if (occ > 0) {
-      st = occ - 1;
-      RET_IF(std::cmp_greater_equal(st, parts.size()), Value(string()));
-    } else if (occ < 0) {
-      st = std::max<int64_t>(ToI64(parts.size()) + occ, 0);
-    }
+    const int64_t st =
+        occ > 0
+            ? occ - 1
+            : (occ < 0 ? std::max<int64_t>(ToI64(parts.size()) + occ, 0) : 0);
+    RET_IF(occ > 0 && std::cmp_greater_equal(st, parts.size()),
+           Value(string()));
     const int64_t en = st + std::min(len, ToI64(parts.size()) - st);
     string res(parts[ToSz(st)]);
     for (int64_t i = st + 1; i < en; ++i) {
-      res += delim;
-      res.append(parts[ToSz(i)]);
+      res.append(delim).append(parts[ToSz(i)]);
     }
     return Value(std::move(res));
   }
@@ -3668,30 +3456,30 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
   }
   if (In(id, SF::kRegexpMatch, SF::kByteRegexpMatch)) {
     PREP(2, "REGEXP_MATCH");
-    const bool byte_fn = (id == SF::kByteRegexpMatch);
-    TRY(CheckRegexArgs(av, 2, "REGEXP_MATCH", byte_fn));
+    const bool bfn = id == SF::kByteRegexpMatch;
+    TRY(CheckRegexArgs(av, 2, "REGEXP_MATCH", bfn));
     const SV s = Sv(av[0]);
     return WithCachedRegex(
-        Sv(av[1]), byte_fn || IsByt(av[0]), [&](const regex& re) {
+        Sv(av[1]), bfn || IsByt(av[0]), [&](const regex& re) {
           return Value(std::regex_match(s.data(), s.data() + s.size(), re));
         });
   }
   if (In(id, SF::kRegexpInstr, SF::kByteRegexpInstr)) {
     PREPR(2, 5, "REGEXP_INSTR");
-    const bool byte_fn = (id == SF::kByteRegexpInstr);
-    TRY(CheckRegexArgs(av, 2, "REGEXP_INSTR", byte_fn));
+    const bool bfn = id == SF::kByteRegexpInstr;
+    TRY(CheckRegexArgs(av, 2, "REGEXP_INSTR", bfn));
     LET(int64_t, m,
         CheckedRegexPosition(Raw(av[0]), Raw(av[1]), ArgI64(av, 2, 1),
                              ArgI64(av, 3, 1), ArgI64(av, 4, 0),
-                             byte_fn || IsByt(av[0])));
+                             bfn || IsByt(av[0])));
     return Value(m);
   }
   if (In(id, SF::kRegexpExtractAll, SF::kByteRegexpExtractAll)) {
     PREP(2, "REGEXP_EXTRACT_ALL");
-    const bool byte_fn = (id == SF::kByteRegexpExtractAll);
-    TRY(CheckRegexArgs(av, 2, "REGEXP_EXTRACT_ALL", byte_fn));
+    const bool bfn = id == SF::kByteRegexpExtractAll;
+    TRY(CheckRegexArgs(av, 2, "REGEXP_EXTRACT_ALL", bfn));
     const SV s = Sv(av[0]);
-    const bool is_b = (byte_fn || IsByt(av[0]));
+    const bool is_b = bfn || IsByt(av[0]);
     return WithCachedRegex(Sv(av[1]), is_b, [&](const regex& re) -> ValOr {
       TRY(CheckSingleRegexGroup(re, "REGEXP_EXTRACT_ALL"));
       Vals res;
@@ -3709,13 +3497,13 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
   }
   if (In(id, SF::kRegexpExtract, SF::kRegexpSubstr, SF::kByteRegexpExtract)) {
     PREPR(2, 4, "REGEXP_EXTRACT");
-    const bool byte_fn = (id == SF::kByteRegexpExtract);
-    TRY(CheckRegexArgs(av, 2, "REGEXP_EXTRACT", byte_fn));
+    const bool bfn = id == SF::kByteRegexpExtract;
+    TRY(CheckRegexArgs(av, 2, "REGEXP_EXTRACT", bfn));
     const SV s = Sv(av[0]);
     const int64_t pos_a = ArgI64(av, 2, 1), occ_a = ArgI64(av, 3, 1);
     FAIL_IF(pos_a <= 0 || occ_a <= 0,
             "REGEXP_EXTRACT position and occurrence must be positive");
-    const bool bmode = (byte_fn || IsByt(av[0]));
+    const bool bmode = bfn || IsByt(av[0]);
     const auto bstart = Utf8ByteStart1Based(s, pos_a, bmode);
     NULL_IF(!bstart);
     return WithCachedRegex(Sv(av[1]), bmode, [&](const regex& re) -> ValOr {
@@ -3735,19 +3523,14 @@ ValOr EvalStringAndRegexBuiltin(const string& name, const Vals& av, SF id,
   RET_IF(id == SF::kRegexpExtractGroups, EvalRegexpExtractGroups(av));
   if (In(id, SF::kRegexpReplace, SF::kByteRegexpReplace)) {
     PREP(3, "REGEXP_REPLACE");
-    const bool byte_fn = (id == SF::kByteRegexpReplace);
-    TRY(CheckRegexArgs(av, 3, "REGEXP_REPLACE", byte_fn));
-    try {
-      const bool bmode = (byte_fn || IsByt(av[0]));
+    const bool bfn = id == SF::kByteRegexpReplace;
+    TRY(CheckRegexArgs(av, 3, "REGEXP_REPLACE", bfn));
+    const bool bmode = bfn || IsByt(av[0]);
+    return RunRegexChecked(Sv(av[1]), [&]() -> ValOr {
       LET(string, rep,
           ReplaceCheckedRegex(Sv(av[0]), Sv(av[1]), Sv(av[2]), bmode));
       return MakeTextVal(std::move(rep), bmode);
-    } catch (const std::bad_alloc&) {
-      return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "out of memory evaluating regular expression");
-    } catch (...) {
-      return ErrArg("invalid regular expression: " + string(Sv(av[1])));
-    }
+    });
   }
   *handled = false;
   return Value();
@@ -3767,29 +3550,26 @@ SD TruncWeek(SD sd, int start_iso) noexcept {
   return sd - chrono::days{(wd - start_iso + 7) % 7};
 }
 ValOr EvalFormatTemporal(SF id, const string& name, const Vals& av) {
-  const bool is_time = (id == SF::kFormatTime);
+  const bool is_time = id == SF::kFormatTime;
   PREP_RANGE(2, is_time ? 2 : 3,
              is_time ? "FORMAT_TIME requires 2 arguments"
                      : name + " takes 2 or 3 arguments");
   string fmt = Raw(av[0]);
   LET(CT, ct, ToCivil(av[1]));
-  const bool is_instant = (id == SF::kFormatTimestamp) ||
-                          (IsStr(av[1]) && !ZoneSuffix(Sv(av[1])).empty());
+  const bool inst = id == SF::kFormatTimestamp ||
+                    (IsStr(av[1]) && !ZoneSuffix(Sv(av[1])).empty());
   int tz_off = 0;
-  if (av.size() == 3 || is_instant) {
-    const string tz = av.size() == 3 ? Raw(av[2]) : DefTz();
-    LET(int, off, (TzOff(tz, &ct, is_instant)));
+  if (av.size() == 3 || inst) {
+    LET(int, off, (TzOff(av.size() == 3 ? Raw(av[2]) : DefTz(), &ct, inst)));
     tz_off = off;
+    ct = inst ? ShiftSec(ct, tz_off) : ct;
   }
-  ct = is_instant ? ShiftSec(ct, tz_off) : ct;
   std::tm tm = CivilToTm(ct);
-  const int64_t epoch_sec = platform::TimeGm(&tm);
-  TRY(ExpandFormatTokens(fmt, ct, tz_off,
-                         is_instant ? (epoch_sec - tz_off) : epoch_sec));
+  const int64_t ep = platform::TimeGm(&tm);
+  TRY(ExpandFormatTokens(fmt, ct, tz_off, inst ? (ep - tz_off) : ep));
   RET_IF(fmt.empty(), Value(string{}));
   constexpr size_t kMaxBuf = size_t{1024} * 1024;
-  vector<char> buf(std::min(std::max<size_t>(128, fmt.size() + 64), kMaxBuf));
-  while (true) {
+  for (vector<char> buf(std::clamp<size_t>(fmt.size() + 64, 128, kMaxBuf));;) {
     if (const size_t n =
             platform::FormatTime(buf.data(), buf.size(), fmt.c_str(), &tm);
         n > 0) {
@@ -3804,20 +3584,24 @@ ValOr EvalParseTsOrDt(const Vals& av, bool is_ts) {
   const char* lbl = is_ts ? "PARSE_TIMESTAMP" : "PARSE_DATETIME";
   PREPR(2, is_ts ? 3 : 2, lbl);
   string fmt = Raw(av[0]);
+  bool has_z = false;
   if (is_ts) {
     string norm;
     norm.reserve(fmt.size());
     for (size_t i = 0; i < fmt.size(); ++i) {
-      if (fmt[i] == '%' && i + 1 < fmt.size() && fmt[i + 1] == '%') {
-        norm += "%%";
+      if (fmt[i] == '%' && i + 1 < fmt.size()) {
+        if (fmt[i + 1] == 'E' && i + 2 < fmt.size() && fmt[i + 2] == 'z') {
+          norm += "%z";
+          has_z = true;
+          i += 2;
+          continue;
+        }
+        has_z |= (fmt[i + 1] == 'z');
+        norm.append(fmt, i, 2);
         ++i;
-      } else if (fmt[i] == '%' && i + 2 < fmt.size() && fmt[i + 1] == 'E' &&
-                 fmt[i + 2] == 'z') {
-        norm += "%z";
-        i += 2;
-      } else {
-        norm.push_back(fmt[i]);
+        continue;
       }
+      norm.push_back(fmt[i]);
     }
     fmt = std::move(norm);
   }
@@ -3829,15 +3613,6 @@ ValOr EvalParseTsOrDt(const Vals& av, bool is_ts) {
                                lbl));
   int tz_off = 0;
   if (is_ts) {
-    bool has_z = false;
-    for (size_t i = 0; i + 1 < fmt.size(); ++i) {
-      if (fmt[i] == '%') {
-        if (fmt[++i] == 'z') {
-          has_z = true;
-          break;
-        }
-      }
-    }
     if (saw_epoch) {
       if (av.size() == 3) {
         LET(int, u, (TzOff(Raw(av[2]), &ct)));
@@ -3846,8 +3621,7 @@ ValOr EvalParseTsOrDt(const Vals& av, bool is_ts) {
     } else if (has_z) {
       tz_off = ToInt(platform::TmGmtoff(&tm));
     } else {
-      const string tz = av.size() == 3 ? Raw(av[2]) : DefTz();
-      LET(int, p, (TzOff(tz, &ct)));
+      LET(int, p, (TzOff(av.size() == 3 ? Raw(av[2]) : DefTz(), &ct)));
       tz_off = p;
     }
   }
@@ -3855,9 +3629,7 @@ ValOr EvalParseTsOrDt(const Vals& av, bool is_ts) {
     ct.second = 59;
     ct = ShiftSec(ct, 1);
   }
-  if (tz_off != 0) {
-    ct = ShiftSec(ct, -int64_t{tz_off});
-  }
+  ct = tz_off != 0 ? ShiftSec(ct, -int64_t{tz_off}) : ct;
   FAIL_IF(ct.year < 1 || ct.year > 9999,
           string(lbl) + " result out of range for: " + in);
   return Value(is_ts ? FmtCivil(ct) + "+00" : FmtCivil(ct));
@@ -3869,54 +3641,14 @@ ValOr EvalParseTime(const Vals& av) {
   tm.tm_year = 70;
   tm.tm_mday = 1;
   int64_t sub_ns = 0;
-  string piece;
-  const char* rp = in.c_str();
-  auto flush = [&]() {
-    if (!piece.empty()) {
-      rp = ParseTimeWithUtcEpoch(rp, piece.c_str(), &tm, nullptr);
-      piece.clear();
-    }
-    return rp != nullptr;
-  };
-  bool parse_ok = true;
-  for (size_t i = 0; i < fmt.size() && parse_ok; ++i) {
-    if (fmt[i] == '%' && i + 1 < fmt.size() && fmt[i + 1] == '%') {
-      piece.append("%%");
-      ++i;
-      continue;
-    }
-    if (fmt[i] == '%' && i + 3 < fmt.size() && fmt[i + 1] == 'E' &&
-        (fmt[i + 2] == '*' || (fmt[i + 2] >= '1' && fmt[i + 2] <= '9')) &&
-        fmt[i + 3] == 'S') {
-      if (!flush() || !IsDig(rp[0])) {
-        parse_ok = false;
-        break;
-      }
-      int sec = *rp++ - '0';
-      if (IsDig(*rp)) {
-        sec = (sec * 10) + (*rp++ - '0');
-      }
-      tm.tm_sec = sec;
-      size_t fpos = 0;
-      if (!ParseSubsec(SV(rp), &fpos, true, &sub_ns)) {
-        parse_ok = false;
-        break;
-      }
-      rp += fpos;
-      i += 3;
-      continue;
-    }
-    piece.push_back(fmt[i]);
-  }
-  FAIL_IF(!parse_ok || !flush() || rp == nullptr || *rp != '\0' ||
-              tm.tm_hour < 0 || tm.tm_hour > 23 || tm.tm_min < 0 ||
-              tm.tm_min > 59 || tm.tm_sec < 0 || tm.tm_sec > 60,
+  const char* rp =
+      ParseTimeWithUtcEpoch(in.c_str(), fmt.c_str(), &tm, nullptr, &sub_ns);
+  FAIL_IF(!rp || *rp != '\0' || tm.tm_hour < 0 || tm.tm_hour > 23 ||
+              tm.tm_min < 0 || tm.tm_min > 59 || tm.tm_sec < 0 ||
+              tm.tm_sec > 60,
           "PARSE_TIME failed for: " + in);
   CT ct(1970, 1, 1, tm.tm_hour, tm.tm_min, tm.tm_sec, sub_ns);
-  if (ct.second == 60) {
-    ct.second = 59;
-    ct = ShiftSec(ct, 1);
-  }
+  (void)NormLeapSec(&ct);
   return Value(FmtCivil(ct, false));
 }
 ValOr EvalGenerateDateArray(const Vals& av) {
@@ -3928,40 +3660,31 @@ ValOr EvalGenerateDateArray(const Vals& av) {
   int64_t step_d = 1, step_m = 0;
   if (av.size() == 3) {
     const Value& step = av[2];
-    if (IsInt(step)) {
-      if (step.IsUnsigned()) {
-        const auto u = Uv(step);
-        FAIL_IF(u == 0, "Sequence step cannot be 0.");
-        RET_IF(sd > ed, Value::Array({}, "DATE"));
-        RET_IF(u > ToU64(kI64Max),
-               Value::Array({Value::DateFromDays(sd)}, "DATE"));
-        step_d = ToI64(u);
-      } else {
-        step_d = Iv(step);
-      }
+    if (IsInt(step) && step.IsUnsigned()) {
+      const auto u = Uv(step);
+      FAIL_IF(u == 0, "Sequence step cannot be 0.");
+      RET_IF(sd > ed, Value::Array({}, "DATE"));
+      RET_IF(u > ToU64(kI64Max),
+             Value::Array({Value::DateFromDays(sd)}, "DATE"));
+      step_d = ToI64(u);
+    } else if (IsInt(step)) {
+      step_d = Iv(step);
     } else {
       LET(IntervalValue, iv, ParseOptInterval(step));
       FAIL_IF(iv.nanos != 0 || (iv.months != 0 && iv.days != 0),
               "unsupported GENERATE_DATE_ARRAY step unit: the step must be a "
               "whole number of days or of months");
-      if (iv.months != 0) {
-        step_m = iv.months;
-        step_d = 0;
-      } else {
-        step_d = iv.days;
-      }
+      step_m = iv.months;
+      step_d = iv.months != 0 ? 0 : iv.days;
     }
   }
   FAIL_IF(step_d == 0 && step_m == 0, "Sequence step cannot be 0.");
-  RET_IF((step_d >= 0 && step_m >= 0 && sd > ed) ||
-             (step_d <= 0 && step_m <= 0 && sd < ed),
-         Value::Array({}, "DATE"));
-  Vals elems;
-  for (int64_t d = sd; step_m != 0 ? (step_m > 0 ? d <= ed : d >= ed)
-                                   : (step_d > 0 ? d <= ed : d >= ed);) {
-    RET_IF(elems.size() == kMaxGen, TooMany("GENERATE_DATE_ARRAY"));
+  const bool fwd = (step_m != 0 ? step_m : step_d) > 0;
+  Vals els;
+  for (int64_t d = sd; fwd ? d <= ed : d >= ed;) {
+    RET_IF(els.size() == kMaxGen, TooMany("GENERATE_DATE_ARRAY"));
     FAIL_IF(BadDate(d), kDateOor);
-    elems.push_back(Value::DateFromDays(d));
+    els.push_back(Value::DateFromDays(d));
     if (step_m != 0) {
       LET(int64_t, nxt, (TryAddDateIntervalDays(d, step_m, "month")));
       if (nxt == d) {
@@ -3972,36 +3695,38 @@ ValOr EvalGenerateDateArray(const Vals& av) {
       break;
     }
   }
-  return Value::Array(std::move(elems), "DATE");
+  return Value::Array(std::move(els), "DATE");
 }
 ValOr EvalGenerateTimestampArray(const Vals& av) {
   PREPR(2, 3, "GENERATE_TIMESTAMP_ARRAY");
   constexpr int64_t kDayUs = int64_t{86400} * 1000000;
-  auto d2us = [&](int64_t days) -> StatusOr<int64_t> {
-    int64_t us = 0;
-    return __builtin_mul_overflow(days, kDayUs, &us)
-               ? ErrArg("TIMESTAMP value out of range")
-               : StatusOr<int64_t>(us);
-  };
   auto to_us = [&](const Value& v) -> StatusOr<int64_t> {
-    RET_IF(IsDat(v), d2us(v.DateDays()));
-    FAIL_IF(!IsStr(v), "TIMESTAMP value required");
-    const string raw(Sv(v));
-    if (raw.size() == 10) {
-      if (auto d = TryParseDateDays(raw); d.HasValue()) {
-        return d2us(d.Value());
+    int64_t days = 0, us = 0;
+    if (IsDat(v)) {
+      days = v.DateDays();
+    } else {
+      FAIL_IF(!IsStr(v), "TIMESTAMP value required");
+      const string raw(Sv(v));
+      if (auto d = raw.size() == 10 ? TryParseDateDays(raw)
+                                    : StatusOr<int64_t>(ErrArg(""));
+          d.HasValue()) {
+        days = d.Value();
+      } else {
+        const auto ns = ParseTimestampTextNanos(raw);
+        FAIL_IF(!ns, "invalid TIMESTAMP: " + raw);
+        return ToI64(FloorDiv<I128>(*ns, 1000));
       }
     }
-    const auto ns = ParseTimestampTextNanos(raw);
-    FAIL_IF(!ns, "invalid TIMESTAMP: " + raw);
-    return ToI64(FloorDiv<I128>(*ns, 1000));
+    FAIL_IF(__builtin_mul_overflow(days, kDayUs, &us),
+            "TIMESTAMP value out of range");
+    return us;
   };
   LET(int64_t, s_us, to_us(av[0]));
   LET(int64_t, e_us, to_us(av[1]));
-  auto guard = [](int64_t us) {
+  auto bad_us = [](int64_t us) {
     return us >= int64_t{11000001} * kDayUs || us < -int64_t{11000000} * kDayUs;
   };
-  FAIL_IF(guard(s_us) || guard(e_us), "TIMESTAMP value out of range");
+  FAIL_IF(bad_us(s_us) || bad_us(e_us), "TIMESTAMP value out of range");
   I128 step_us = kDayUs;
   if (av.size() == 3) {
     const Value& step = av[2];
@@ -4018,35 +3743,34 @@ ValOr EvalGenerateTimestampArray(const Vals& av) {
     }
   }
   FAIL_IF(step_us == 0, "Sequence step cannot be 0.");
-  Vals elems;
+  Vals els;
   for (int64_t t = s_us; step_us > 0 ? t <= e_us : t >= e_us;) {
-    RET_IF(elems.size() == kMaxGen, TooMany("GENERATE_TIMESTAMP_ARRAY"));
+    RET_IF(els.size() == kMaxGen, TooMany("GENERATE_TIMESTAMP_ARRAY"));
     const int64_t secs = FloorDiv<int64_t>(t, 1000000),
                   frac = t - (secs * 1000000);
     LET(string, text, FmtUtcSec(secs, "TIMESTAMP value out of range"));
     if (frac != 0) {
-      array<char, 12> digits{};
-      const int w = std::snprintf(digits.data(), digits.size(), ".%06lld",
+      array<char, 12> dig{};
+      const int w = std::snprintf(dig.data(), dig.size(), ".%06lld",
                                   static_cast<long long>(frac));
-      FAIL_IF(w < 0 || ToSz(w) >= digits.size(),
+      FAIL_IF(w < 0 || ToSz(w) >= dig.size(),
               "TIMESTAMP fractional seconds out of range");
-      text += digits.data();
+      text += dig.data();
     }
-    elems.emplace_back(text + "+00");
+    els.emplace_back(text + "+00");
     const I128 nxt = To128(t) + step_us;
     if (nxt < kI64Min || nxt > kI64Max) {
       break;
     }
     t = ToI64(nxt);
   }
-  return Value::Array(std::move(elems), "TIMESTAMP");
+  return Value::Array(std::move(els), "TIMESTAMP");
 }
 ValOr EvalExtractTemporal(SF id, SV name_view, const Vals& av) {
   RET_IF(!av.empty() && av[0].IsInterval(),
          av.size() != 1 ? ErrArg("EXTRACT from INTERVAL requires one argument")
                         : EvaluateExtractInterval(id, av[0]));
-  if ((id == SF::kExtractYear || id == SF::kExtractMonth ||
-       id == SF::kExtractDay) &&
+  if (In(id, SF::kExtractYear, SF::kExtractMonth, SF::kExtractDay) &&
       av.size() == 1) {
     NULL_IF(av[0].IsNull());
     FAIL_IF(!IsDat(av[0]) && !IsStr(av[0]), "EXTRACT requires DATE or STRING");
@@ -4054,25 +3778,23 @@ ValOr EvalExtractTemporal(SF id, SV name_view, const Vals& av) {
       return Value(ToI64(
           id == SF::kExtractYear ? y : (id == SF::kExtractMonth ? m : d)));
     };
-    auto pick_days = [&](int64_t days) {
+    auto pick_d = [&](int64_t days) {
       const Ymd ymd{MakeSd(days)};
-      return pick(int(ymd.year()), int(unsigned(ymd.month())),
-                  int(unsigned(ymd.day())));
+      return pick(ToInt(ymd.year()), ToInt(ToU(ymd.month())),
+                  ToInt(ToU(ymd.day())));
     };
     if (IsDat(av[0])) {
-      const int64_t days = av[0].DateDays();
-      FAIL_IF(BadDate(days), kDateOor);
-      return pick_days(days);
+      FAIL_IF(BadDate(av[0].DateDays()), kDateOor);
+      return pick_d(av[0].DateDays());
     }
     const SV txt = TrimAsciiWhitespace(Sv(av[0]));
     if (auto d_or = TryParseDateDays(txt); d_or.HasValue()) {
-      return pick_days(d_or.Value());
+      return pick_d(d_or.Value());
     }
-    if (txt.find_first_of(" Tt") != kNpos) {
-      LET(CT, ct, ToCivil(av[0]));
-      return pick(ct.year, ct.month, ct.day);
-    }
-    return ErrArg("invalid DATE value: " + string(Sv(av[0])));
+    FAIL_IF(txt.find_first_of(" Tt") == kNpos,
+            "invalid DATE value: " + string(Sv(av[0])));
+    LET(CT, ct, ToCivil(av[0]));
+    return pick(ct.year, ct.month, ct.day);
   }
   PREPR(1, 2, "EXTRACT");
   LET(CT, ct, ToCivil(av[0]));
@@ -4096,25 +3818,22 @@ ValOr EvalExtractTemporal(SF id, SV name_view, const Vals& av) {
   RET_IF(id == SF::kExtractMicrosecond, Value(ToI64(ct.ns / 1'000LL)));
   RET_IF(id == SF::kExtractNanosecond, Value(ct.ns));
   if (In(id, SF::kExtractWeek, SF::kExtractWeekWithParam)) {
-    int start_iso = 7;
+    int st_iso = 7;
     if (id == SF::kExtractWeekWithParam) {
       const auto wd =
           name_view.substr(sizeof("extract_week(") - 1,
                            name_view.size() - sizeof("extract_week("));
-      start_iso = WeekStartIso("week(" + string(wd) + ")");
-      FAIL_IF(start_iso < 0, "unsupported EXTRACT part " + string(name_view));
+      st_iso = WeekStartIso("week(" + string(wd) + ")");
+      FAIL_IF(st_iso < 0, "unsupported EXTRACT part " + string(name_view));
     }
     const SD ys{chrono::days{SysDaysCount(ct.year, 1, 1)}};
-    const int jan1_iso = IsoWd(ys);
-    const int first_start = (start_iso - jan1_iso + 7) % 7;
-    const int yday = ToInt((sd - ys).count());
-    return Value(
-        ToI64(yday < first_start ? 0 : (((yday - first_start) / 7) + 1)));
+    const int first = (st_iso - IsoWd(ys) + 7) % 7,
+              yday = ToInt((sd - ys).count());
+    return Value(ToI64(yday < first ? 0 : (((yday - first) / 7) + 1)));
   }
   RET_IF(id == SF::kExtractDayofweek,
          Value(ToI64(chrono::weekday{sd}.c_encoding() + 1)));
-  RET_IF(id == SF::kExtractWeekday,
-         Value(ToI64(chrono::weekday{sd}.iso_encoding())));
+  RET_IF(id == SF::kExtractWeekday, Value(ToI64(IsoWd(sd))));
   RET_IF(id == SF::kExtractDayofyear,
          Value(EpochDays(sd) - SysDaysCount(ct.year, 1, 1) + 1));
   if (In(id, SF::kExtractIsoyear, SF::kExtractIsoweek)) {
@@ -4130,39 +3849,41 @@ ValOr EvalDatetimeOrTimestampDiff(const string& name, const Vals& av) {
   TRY(CheckArity(av, 3, name));
   NULL_IF(av[0].IsNull() || av[1].IsNull());
   const string unit = av[2].IsNull() ? "day" : AsciiToLower(Raw(av[2]));
-  LET(CT, p1, ToCivil(av[0]));
-  LET(CT, p2, ToCivil(av[1]));
-  LET(CT, ct1, (ZoneToDef(Raw(av[0]), p1)));
-  LET(CT, ct2, (ZoneToDef(Raw(av[1]), p2)));
-  RET_IF(unit == "year" || unit == "years", Value(ToI64(ct1.year - ct2.year)));
-  RET_IF(unit == "quarter" || unit == "quarters",
-         Value(ToI64(((ct1.year - ct2.year) * 4) +
-                     ((ct1.month - 1) / 3 - (ct2.month - 1) / 3))));
-  RET_IF(unit == "month" || unit == "months",
-         Value(ToI64(((ct1.year - ct2.year) * 12) + (ct1.month - ct2.month))));
-  if (unit == "isoyear" || unit == "isoyears") {
+  const TU u = ParseUnit(unit);
+  auto civ_def = [&](const Value& v) -> StatusOr<CT> {
+    LET(CT, p, ToCivil(v));
+    return ZoneToDef(Raw(v), p);
+  };
+  LET(CT, c1, civ_def(av[0]));
+  LET(CT, c2, civ_def(av[1]));
+  RET_IF(u == TU::kYear, Value(ToI64(c1.year - c2.year)));
+  RET_IF(u == TU::kQuarter,
+         Value(ToI64(((c1.year - c2.year) * 4) +
+                     (((c1.month - 1) / 3) - ((c2.month - 1) / 3)))));
+  RET_IF(u == TU::kMonth,
+         Value(ToI64(((c1.year - c2.year) * 12) + (c1.month - c2.month))));
+  if (u == TU::kIsoYear) {
     int iy1 = 0, iy2 = 0;
-    (void)IsoYearMon(CivilSd(ct1), &iy1);
-    (void)IsoYearMon(CivilSd(ct2), &iy2);
+    (void)IsoYearMon(CivilSd(c1), &iy1);
+    (void)IsoYearMon(CivilSd(c2), &iy2);
     return Value(ToI64(iy1 - iy2));
   }
-  const bool is_wk = unit == "week" || unit == "weeks" || unit == "isoweek" ||
-                     unit == "isoweeks" ||
+  const bool is_wk = u == TU::kWeek || u == TU::kIsoWeek ||
                      (unit.starts_with("week(") && unit.ends_with(")"));
   auto trunc_u = [&](CT ct) -> CT {
     if (is_wk) {
       const int raw = WeekStartIso(unit);
       SetCivilDate(&ct, TruncWeek(CivilSd(ct), raw > 0 ? raw : 7));
       ZeroTime(&ct);
-    } else if (unit == "day" || unit == "days") {
+    } else if (u == TU::kDay) {
       ZeroTime(&ct);
     } else {
       (void)TruncSubDay(&ct, unit);
     }
     return ct;
   };
-  const I128 diff_ns = CivilToNs(trunc_u(ct1)) - CivilToNs(trunc_u(ct2));
-  const int64_t scale_ns = is_wk ? UnitNs(TU::kWeek) : UnitNs(ParseUnit(unit));
+  const I128 diff_ns = CivilToNs(trunc_u(c1)) - CivilToNs(trunc_u(c2));
+  const int64_t scale_ns = UnitNs(is_wk ? TU::kWeek : u);
   FAIL_IF(scale_ns == 0, "unsupported unit in " + name + ": " + unit);
   FAIL_INF_IF(scale_ns == 1 && (diff_ns < kI64Min || diff_ns > kI64Max),
               "nanosecond diff out of int64 range");
@@ -4173,38 +3894,37 @@ ValOr EvalTemporalTrunc(SF id, const string& name, const Vals& av) {
   const Value& d = av[0];
   NULL_IF(d.IsNull() || (av.size() == 3 && av[2].IsNull()));
   const string unit = av[1].IsNull() ? "day" : AsciiToLower(Raw(av[1]));
+  const TU u = ParseUnit(unit);
   const bool has_tz = !ZoneSuffix(Raw(d)).empty();
-  const bool is_ts = (id == SF::kTimestampTrunc || has_tz);
   const string trunc_tz = av.size() == 3 ? Raw(av[2]) : DefTz();
   auto apply_trunc = [&](CT& tgt) -> Status {
-    if (unit == "year" || unit == "years") {
+    if (u == TU::kYear) {
       tgt.month = tgt.day = 1;
     } else if (unit == "isoyear") {
       SetCivilDate(&tgt, IsoYearMon(CivilSd(tgt), nullptr));
-    } else if (unit == "quarter" || unit == "quarters") {
+    } else if (u == TU::kQuarter) {
       tgt.month = (((tgt.month - 1) / 3) * 3) + 1;
       tgt.day = 1;
-    } else if (unit == "month" || unit == "months") {
+    } else if (u == TU::kMonth) {
       tgt.day = 1;
     } else if (const int wk = unit == "isoweeks" ? -1 : WeekStartIso(unit);
                wk > 0) {
       SetCivilDate(&tgt, TruncWeek(CivilSd(tgt), wk));
-    } else if (unit != "day" && unit != "days") {
-      return TruncSubDay(&tgt, unit)
-                 ? Status::kSuccess
-                 : ErrArg("unsupported unit in " + name + ": " + unit);
+    } else if (u != TU::kDay) {
+      RET_IF(!TruncSubDay(&tgt, unit),
+             ErrArg("unsupported unit in " + name + ": " + unit));
+      return Status::kSuccess;
     }
     ZeroTime(&tgt);
     return Status::kSuccess;
   };
   LET(CT, ct, ToCivil(d));
-  if (is_ts) {
-    CT utc_ct = ct;
+  if (id == SF::kTimestampTrunc || has_tz) {
     if (!has_tz) {
       LET(CT, sh, ShiftTz(ct, DefTz(), false, true));
-      utc_ct = sh;
+      ct = sh;
     }
-    LET(CT, loc, ShiftTz(utc_ct, trunc_tz, true));
+    LET(CT, loc, ShiftTz(ct, trunc_tz, true));
     TRY(apply_trunc(loc));
     LET(CT, res_utc, ShiftTz(loc, trunc_tz, false, true));
     return Value(FmtCivil(res_utc) + "+00");
@@ -4217,10 +3937,8 @@ ValOr EvalTemporalTrunc(SF id, const string& name, const Vals& av) {
 ValOr EvalParseDate(const Vals& av) {
   PREP(2, "PARSE_DATE");
   const string fmt = Raw(av[0]), val = Raw(av[1]);
-  for (char c : val) {
-    FAIL_IF(c == '\r' || c == '\n' || c == '\0',
-            "invalid character in PARSE_DATE: " + val);
-  }
+  FAIL_IF(val.find_first_of(SV("\r\n\0", 3)) != kNpos,
+          "invalid character in PARSE_DATE: " + val);
   FAIL_IF(fmt.find(' ') == kNpos && val.find(' ') != kNpos,
           "unexpected whitespace in PARSE_DATE: " + val);
   for (size_t i = 0; i + 1 < fmt.size(); ++i) {
@@ -4233,8 +3951,7 @@ ValOr EvalParseDate(const Vals& av) {
     }
     if ((spec == 'E' || spec == 'O') && i + 1 < fmt.size()) {
       ++i;
-      while (i + 1 < fmt.size() &&
-             (fmt[i] == '*' || (fmt[i] >= '0' && fmt[i] <= '9'))) {
+      while (i + 1 < fmt.size() && (fmt[i] == '*' || IsDig(fmt[i]))) {
         ++i;
       }
       spec = fmt[i];
@@ -4254,9 +3971,7 @@ ValOr EvalParseDate(const Vals& av) {
     const SD j1{chrono::days{SysDaysCount(y < 69 ? 2000 + y : 1900 + y, 1, 1)}};
     const int j1w = IsoWd(j1);
     return Value::DateFromDays(
-        (j1 + chrono::days{(j1w == 1 ? 0 : 8 - j1w) + ((w - 1) * 7)})
-            .time_since_epoch()
-            .count());
+        EpochDays(j1 + chrono::days{(j1w == 1 ? 0 : 8 - j1w) + ((w - 1) * 7)}));
   }
   std::tm tm{};
   tm.tm_year = 70;
@@ -4271,32 +3986,31 @@ ValOr EvalParseDate(const Vals& av) {
 }
 ValOr EvalDateMonthOps(SF id, const string& name, const Vals& av) {
   auto ymd_of = [](int64_t d) { return Ymd{MakeSd(d)}; };
+  auto date_ymd = [](int y, int m, int d) {
+    return Value::DateFromDays(SysDaysCount(y, m, d));
+  };
   if (id == SF::kLastDay) {
     PREP_RANGE(1, 2, "LAST_DAY takes 1 or 2 arguments");
     LET(int64_t, days, ArgDateDays(av[0], true));
     const string part = av.size() == 2 ? AsciiToLower(Raw(av[1])) : "month";
+    const TU u = ParseUnit(part);
     const auto ymd = ymd_of(days);
-    const int y = int(ymd.year());
-    const unsigned m = unsigned(ymd.month());
-    RET_IF(part == "year" || part == "years",
-           Value::DateFromDays(SysDaysCount(y, 12, 31)));
-    RET_IF(part == "month" || part == "months",
-           Value::DateFromDays(
-               SysDaysCount(y, ToInt(m), ToInt(MonthLastDay(y, ToInt(m))))));
-    if (part == "quarter" || part == "quarters") {
-      const int ql = ToInt(((m - 1) / 3 + 1) * 3);
-      return Value::DateFromDays(
-          SysDaysCount(y, ql, ToInt(MonthLastDay(y, ql))));
+    const int y = ToInt(ymd.year()), m = ToInt(ToU(ymd.month()));
+    RET_IF(u == TU::kYear, date_ymd(y, 12, 31));
+    RET_IF(u == TU::kMonth, date_ymd(y, m, ToInt(MonthLastDay(y, m))));
+    if (u == TU::kQuarter) {
+      const int ql = (((m - 1) / 3) + 1) * 3;
+      return date_ymd(y, ql, ToInt(MonthLastDay(y, ql)));
     }
     if (const int st = part == "isoweeks" ? -1 : WeekStartIso(part); st > 0) {
-      const int last = st == 1 ? 7 : st - 1, cur = IsoWd(days);
-      return Value::DateFromDays(days + ((last - cur + 7) % 7));
+      return Value::DateFromDays(
+          days + (((st == 1 ? 7 : st - 1) - IsoWd(days) + 7) % 7));
     }
     if (part == "isoyear") {
       const SD d31{chrono::days{SysDaysCount(y, 12, 31)}};
       const int wd = IsoWd(d31);
-      const int delta = (wd == 7) ? 0 : (wd >= 4 ? 7 - wd : -wd);
-      return Value::DateFromDays(EpochDays(d31 + chrono::days{delta}));
+      return Value::DateFromDays(EpochDays(
+          d31 + chrono::days{wd == 7 ? 0 : (wd >= 4 ? 7 - wd : -wd)}));
     }
     return ErrArg("unsupported LAST_DAY date_part " + part);
   }
@@ -4305,15 +4019,14 @@ ValOr EvalDateMonthOps(SF id, const string& name, const Vals& av) {
   const auto ymd = ymd_of(days);
   if (id == SF::kAddMonths) {
     LET(int64_t, n, ArgI64Strict(av[1]));
-    const bool is_last = IsLastDay(ymd);
     const int64_t tot_m =
-        (ToI64(int(ymd.year())) * 12) + unsigned(ymd.month()) - 1 + n;
+        (ToI64(ToInt(ymd.year())) * 12) + ToU(ymd.month()) - 1 + n;
     const auto ty64 = FloorDiv<int64_t>(tot_m, 12);
     FAIL_INF_IF(ty64 < 1 || ty64 > 9999, kDateOor);
     const int ty = ToInt(ty64), tm = ToInt(tot_m - (int64_t{ty} * 12) + 1);
     const unsigned lday = MonthLastDay(ty, tm);
     const int64_t rdays = SysDaysCount(
-        ty, tm, ToInt(is_last ? lday : std::min(unsigned(ymd.day()), lday)));
+        ty, tm, ToInt(IsLastDay(ymd) ? lday : std::min(ToU(ymd.day()), lday)));
     FAIL_INF_IF(rdays < kMinCivilDays || rdays > kMaxCivilDays, kDateOor);
     if (!IsDat(av[0])) {
       if (const string s0 = Raw(av[0]); s0.size() > 10) {
@@ -4328,14 +4041,12 @@ ValOr EvalDateMonthOps(SF id, const string& name, const Vals& av) {
                                       "thursday", "friday",  "saturday",
                                       "sunday"};
     int tgt = 0;
-    for (int wi = 0; wi < 7; ++wi) {
-      if (td == kWd[ToSz(wi)] || td == kWd[ToSz(wi)].substr(0, 3)) {
-        tgt = wi + 1;
-        break;
-      }
+    for (int wi = 0; wi < 7 && tgt == 0; ++wi) {
+      tgt = (td == kWd[ToSz(wi)] || td == kWd[ToSz(wi)].substr(0, 3)) ? wi + 1
+                                                                      : 0;
     }
     FAIL_IF(tgt == 0, "invalid day name in NEXT_DAY: " + td);
-    const int cur = IsoWd(days), diff = tgt - cur;
+    const int diff = tgt - IsoWd(days);
     const int64_t rdays = days + (diff > 0 ? diff : diff + 7);
     FAIL_INF_IF(rdays < kMinCivilDays || rdays > kMaxCivilDays, kDateOor);
     return Value::DateFromDays(rdays);
@@ -4343,9 +4054,9 @@ ValOr EvalDateMonthOps(SF id, const string& name, const Vals& av) {
   LET(int64_t, days2, ArgDateDays(av[1], true));
   const auto ymd2 = ymd_of(days2);
   const auto full_m =
-      ToDbl(((int(ymd.year()) - int(ymd2.year())) * 12) +
-            (ToInt(unsigned(ymd.month())) - ToInt(unsigned(ymd2.month()))));
-  const int d1 = ToInt(unsigned(ymd.day())), d2 = ToInt(unsigned(ymd2.day()));
+      ToDbl(((ToInt(ymd.year()) - ToInt(ymd2.year())) * 12) +
+            (ToInt(ToU(ymd.month())) - ToInt(ToU(ymd2.month()))));
+  const int d1 = ToInt(ToU(ymd.day())), d2 = ToInt(ToU(ymd2.day()));
   RET_IF(d1 == d2 || (IsLastDay(ymd) && IsLastDay(ymd2)), Value(full_m));
   auto tfrac = [](const Value& v) {
     const string s = Raw(v);
@@ -4363,15 +4074,8 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
                           bool* handled) {
   const SV name_view(name);
   *handled = true;
-  if (In(id, SF::kExtractDate, SF::kExtractDatetime, SF::kExtractDay,
-         SF::kExtractDayofweek, SF::kExtractDayofyear, SF::kExtractHour,
-         SF::kExtractIsoweek, SF::kExtractIsoyear, SF::kExtractMicrosecond,
-         SF::kExtractMillisecond, SF::kExtractMinute, SF::kExtractMonth,
-         SF::kExtractNanosecond, SF::kExtractQuarter, SF::kExtractSecond,
-         SF::kExtractTime, SF::kExtractWeek, SF::kExtractWeekday,
-         SF::kExtractYear, SF::kExtractWeekWithParam, SF::kExtractOther)) {
-    return EvalExtractTemporal(id, name_view, av);
-  }
+  RET_IF(id >= SF::kExtractDate && id <= SF::kExtractOther,
+         EvalExtractTemporal(id, name_view, av));
   if (id == SF::kCurrentTimestamp) {
     FAIL_IF(!av.empty(), "CURRENT_TIMESTAMP takes no arguments");
     const auto now =
@@ -4434,13 +4138,14 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
     LET(CT, c1, ToCivil(av[0]));
     LET(CT, c2, ToCivil(av[1]));
     const string u = AsciiToLower(Raw(av[2]));
-    const int64_t s1 = (c1.hour * 3600LL) + (c1.minute * 60LL) + c1.second,
-                  s2 = (c2.hour * 3600LL) + (c2.minute * 60LL) + c2.second;
     const int64_t uns = UnitNs(ParseUnit(u));
     FAIL_IF(uns <= 1 || uns > 3600LL * kSecNs,
             "TIME_DIFF unsupported part: " + u);
-    return Value((((s1 * kSecNs) + c1.ns) / uns) -
-                 (((s2 * kSecNs) + c2.ns) / uns));
+    auto tns = [](const CT& c) {
+      return (((c.hour * 3600LL) + (c.minute * 60LL) + c.second) * kSecNs) +
+             c.ns;
+    };
+    return Value((tns(c1) / uns) - (tns(c2) / uns));
   }
   if (In(id, SF::kUnixSeconds, SF::kUnixMillis, SF::kUnixMicros,
          SF::kUnixDate)) {
@@ -4449,8 +4154,8 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
     if (id == SF::kUnixDate) {
       RET_IF(IsDat(av[0]), Value(av[0].DateDays()));
       if (IsStr(av[0])) {
-        const SV sv = Sv(av[0]);
-        if (sv.size() == 10 && sv[4] == '-' && sv[7] == '-') {
+        if (const SV sv = Sv(av[0]);
+            sv.size() == 10 && sv[4] == '-' && sv[7] == '-') {
           LET(int64_t, days, TryParseDateDays(sv));
           return Value(days);
         }
@@ -4461,12 +4166,11 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
     FAIL_IF(!ns, "invalid TIMESTAMP: " + ts);
     const int64_t div =
         id == SF::kUnixDate
-            ? 86400000000000LL
+            ? kDayNanos
             : (id == SF::kUnixSeconds
                    ? kSecNs
                    : (id == SF::kUnixMillis ? 1000000LL : 1000LL));
-    LET(int64_t, clamped, ClampInt128ToInt64(FloorDiv<I128>(*ns, div)));
-    return Value(clamped);
+    return Value(ClampI128(FloorDiv<I128>(*ns, div)));
   }
   if (id == SF::kMakeInterval) {
     PREP(2, "make_interval");
@@ -4528,45 +4232,28 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
     }
     if (av.size() == 2) {
       const string a1 = Raw(av[1]);
-      if (a1.find(':') != kNpos && a1.size() <= 8 && a1[0] != '+' &&
-          a1[0] != '-') {
-        string d = Raw(av[0]);
-        d.resize(std::min<size_t>(d.size(), 10));
-        return Value(d + " " + a1);
+      if (a1.find(':') != kNpos && a1.size() <= 8 && !In(a1[0], '+', '-')) {
+        return Value(Raw(av[0]).substr(0, 10) + " " + a1);
       }
       LET(CT, base, ToCivil(av[0]));
       LET(CT, ct, ShiftTz(base, a1, true));
       return Value(FmtCivil(ct));
     }
     if (av.size() == 3) {
-      string comp = Raw(av[0]);
-      comp.resize(std::min<size_t>(comp.size(), 10));
-      comp.push_back(' ');
-      comp.append(Raw(av[1]));
+      const string comp = Raw(av[0]).substr(0, 10) + " " + Raw(av[1]);
       CT ct;
       FAIL_IF(!ParseCivilTime(comp, &ct),
               "invalid DATETIME components: " + comp);
       return Value(FmtCivil(ct));
     }
     if (av.size() >= 6) {
-      array<int64_t, 6> p{};
-      for (size_t i = 0; i < 6; ++i) {
-        LET(int64_t, v, ArgI64Strict(av[i]));
-        p[i] = v;
-      }
-      FAIL_IF(p[0] < 1 || p[0] > 9999 || p[1] < 1 || p[1] > 12 || p[2] < 1 ||
-                  p[2] > 31 || p[3] < 0 || p[3] > 23 || p[4] < 0 || p[4] > 59 ||
-                  p[5] < 0 || p[5] > 59,
-              "DATETIME field out of range");
-      CT ct(ToInt(p[0]), ToInt(p[1]), ToInt(p[2]), ToInt(p[3]), ToInt(p[4]),
-            ToInt(p[5]));
-      if (av.size() == 7) {
-        LET(int64_t, sub, ArgI64Strict(av[6]));
-        FAIL_IF(sub < 0 || sub >= kSecNs,
-                "DATETIME subsecond field out of range");
-        ct.ns = sub;
-      }
-      string fmted = FmtCivil(ct);
+      array<int, 6> p{};
+      int64_t ns = 0;
+      TRY(ParseBoundedInts<6>(
+          av, {1, 1, 1, 0, 0, 0}, {9999, 12, 31, 23, 59, 59},
+          "DATETIME field out of range",
+          "DATETIME subsecond field out of range", &p, &ns));
+      string fmted = FmtCivil(CT(p[0], p[1], p[2], p[3], p[4], p[5], ns));
       CT val_ct;
       FAIL_IF(!ParseCivilTime(fmted, &val_ct), "invalid DATETIME: " + fmted);
       return Value(std::move(fmted));
@@ -4623,23 +4310,18 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
       LET(CT, ct, ShiftTz(base, Raw(av[1]), true));
       return Value(FmtCivil(ct, false));
     }
-    array<int64_t, 3> p{};
-    for (size_t i = 0; i < 3; ++i) {
-      LET(int64_t, v, ArgI64Strict(av[i]));
-      p[i] = v;
-    }
-    FAIL_IF(
-        p[0] < 0 || p[0] > 23 || p[1] < 0 || p[1] > 59 || p[2] < 0 || p[2] > 59,
-        "TIME field out of range");
+    array<int, 3> p{};
+    int64_t sub = 0;
+    TRY(ParseBoundedInts<3>(av, {0, 0, 0}, {23, 59, 59},
+                            "TIME field out of range",
+                            "TIME subsecond field out of range", &p, &sub));
     array<char, 64> buf{};
     if (av.size() == 4) {
-      LET(int64_t, sub, ArgI64Strict(av[3]));
-      FAIL_IF(sub < 0 || sub >= kSecNs, "TIME subsecond field out of range");
-      (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d.%09d", ToInt(p[0]),
-                     ToInt(p[1]), ToInt(p[2]), ToInt(sub));
+      (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d.%09d", p[0], p[1],
+                     p[2], ToInt(sub));
     } else {
-      (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d", ToInt(p[0]),
-                     ToInt(p[1]), ToInt(p[2]));
+      (void)snprintf(buf.data(), buf.size(), "%02d:%02d:%02d", p[0], p[1],
+                     p[2]);
     }
     return Value(string(buf.data()));
   }
@@ -4663,12 +4345,12 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
             : (id == SF::kJustifyDays ? "JUSTIFY_DAYS" : "JUSTIFY_INTERVAL");
     PREP(1, lbl);
     LET(IntervalValue, iv, IntervalValue::TryParse(Raw(av[0])));
-    LET(IntervalValue, justified,
+    LET(IntervalValue, j,
         id == SF::kJustifyHours
             ? iv.TryJustifyHours()
             : (id == SF::kJustifyDays ? iv.TryJustifyDays()
                                       : iv.TryJustifyInterval()));
-    LET(string, txt, justified.TryToString());
+    LET(string, txt, j.TryToString());
     return Value(std::move(txt)).WithInterval();
   }
   *handled = false;
@@ -4678,8 +4360,7 @@ ValOr EvalGenerateArrayOrSeries(const Vals& av, bool is_series) {
   const char* lbl = is_series ? "GENERATE_SERIES" : "GENERATE_ARRAY";
   PREPR(2, 3, lbl);
   for (const auto& v : av) {
-    FAIL_IF(!IsInt(v) && !IsDbl(v),
-            string(lbl) + " requires numeric arguments");
+    TRY(ReqArg(IsInt(v) || IsDbl(v), lbl, "numeric arguments"));
   }
   const bool all_int =
       std::ranges::all_of(av, [](const Value& v) { return IsInt(v); });
@@ -4702,10 +4383,8 @@ ValOr EvalGenerateArrayOrSeries(const Vals& av, bool is_series) {
   FAIL_IF(is_series && Uv(step) == 0, "GENERATE_SERIES step must be non-zero");
   const bool desc = IsNegInt(step);
   if (std::ranges::any_of(av, [](const Value& v) { return v.IsUnsigned(); })) {
-    for (size_t i = 0; i < 2; ++i) {
-      FAIL_IF(IsNegInt(av[i]),
-              string(lbl) + " UINT64 bounds must be nonnegative");
-    }
+    FAIL_IF(IsNegInt(av[0]) || IsNegInt(av[1]),
+            string(lbl) + " UINT64 bounds must be nonnegative");
     return GenerateIntegralSequence(Uv(av[0]), Uv(av[1]), Uv(step), desc,
                                     "UINT64", lbl, false);
   }
@@ -4714,30 +4393,35 @@ ValOr EvalGenerateArrayOrSeries(const Vals& av, bool is_series) {
 }
 ValOr EvalInternalQuantified(const Vals& av) {
   TRY(CheckArity(av, 4, "quantified comparison"));
-  const Value& lhs = av[0];
-  Value arr = av[1];
+  Value test_v = av[0], arr = av[1];
   const string op = Raw(av[2]), mode = Raw(av[3]);
-  RET_IF(arr.IsNull(),
-         Value(int64_t{(mode == "ANY" || mode == "SOME") ? 0 : 1}));
+  const bool is_any = (mode == "ANY" || mode == "SOME");
+  RET_IF(arr.IsNull(), Value(int64_t{is_any ? 0 : 1}));
   if (!arr.IsArray()) {
     const string et(ElementSqlTypeName(arr.type));
     arr = Value::Array({std::move(arr)}, et.empty() ? "INT64" : et);
   }
-  const optional<BO> bop = op == "="                ? optional<BO>{BO::kEquals}
-                           : In(SV(op), "!=", "<>") ? BO::kNotEquals
-                           : op == "<"              ? BO::kLessThan
-                           : op == "<="             ? BO::kLessThanEquals
-                           : op == ">"              ? BO::kGreaterThan
-                           : op == ">=" ? optional<BO>{BO::kGreaterThanEquals}
-                                        : nullopt;
+  static constexpr array<pair<SV, BO>, 7> kOps{
+      {{"=", BO::kEquals},
+       {"!=", BO::kNotEquals},
+       {"<>", BO::kNotEquals},
+       {"<", BO::kLessThan},
+       {"<=", BO::kLessThanEquals},
+       {">", BO::kGreaterThan},
+       {">=", BO::kGreaterThanEquals}}};
+  optional<BO> bop;
+  for (const auto& [k, v] : kOps) {
+    if (op == k) {
+      bop = v;
+      break;
+    }
+  }
   FAIL_IF(!bop, "quantified comparison: unsupported operator " + op);
-  const bool is_any = (mode == "ANY" || mode == "SOME");
-  const bool any_ci = lhs.IsCaseInsensitive() ||
+  const bool any_ci = test_v.IsCaseInsensitive() ||
                       std::ranges::any_of(Elems(arr), [](const Value& e) {
                         return e.IsCaseInsensitive();
                       });
-  Value test_v = lhs;
-  if (any_ci && IsStr(lhs)) {
+  if (any_ci && IsStr(test_v)) {
     auto fold = [](const Value& x) {
       return IsStr(x) ? Value(FoldCase(Sv(x))).WithCollation(x.Collation()) : x;
     };
@@ -4747,15 +4431,15 @@ ValOr EvalInternalQuantified(const Vals& av) {
       folded.push_back(fold(el));
     }
     arr = Value::Array(std::move(folded), arr.ArrayElementSqlType());
-    test_v = fold(lhs);
+    test_v = fold(test_v);
   }
   bool saw_true = false, saw_null = false;
   for (const Value& el : Elems(arr)) {
     bool is_null = false, matched = false;
-    if (*bop == BO::kEquals || *bop == BO::kNotEquals) {
+    if (In(*bop, BO::kEquals, BO::kNotEquals)) {
       LET(int, tri, ThreeValuedEqualsBuiltin(test_v, el));
-      is_null = (tri < 0);
-      matched = (*bop == BO::kEquals ? tri == 1 : tri == 0);
+      is_null = tri < 0;
+      matched = *bop == BO::kEquals ? tri == 1 : tri == 0;
     } else {
       auto r = EvalBin(*bop, test_v, el);
       RET_IF(!r.HasValue(), ToString(r.GetStatus()).find("Cannot do ") != kNpos
@@ -4795,26 +4479,24 @@ ValOr EvalArrayConcat(const Vals& av) {
   bool has_type = false;
   for (const Value& arr : av) {
     NULL_IF(arr.IsNull());
-    FAIL_IF(!arr.IsArray(), "ARRAY_CONCAT requires ARRAY arguments");
-    const auto& elems = Elems(arr);
+    TRY(ReqArg(arr.IsArray(), "ARRAY_CONCAT", "ARRAY arguments"));
+    const auto& els = Elems(arr);
     string at = arr.ArrayElementSqlType();
-    if (at.empty()) {
-      at = FirstElemType(elems, true);
-    }
-    if (!elems.empty() && !at.empty()) {
+    at = at.empty() ? FirstElemType(els, true) : std::move(at);
+    if (!els.empty() && !at.empty()) {
       string ac = canon_type(at);
       if (!has_type) {
         elem_type = at;
         canon = std::move(ac);
         has_type = true;
-      } else if (canon != ac) {
-        return ErrArg(
-            "ARRAY_CONCAT arguments must have matching element types");
+      } else {
+        FAIL_IF(canon != ac,
+                "ARRAY_CONCAT arguments must have matching element types");
       }
     } else if (!has_type && elem_type.empty() && !at.empty()) {
       elem_type = at;
     }
-    merged.insert(merged.end(), elems.begin(), elems.end());
+    merged.insert(merged.end(), els.begin(), els.end());
   }
   return Value::Array(std::move(merged), std::move(elem_type));
 }
@@ -4848,7 +4530,7 @@ ValOr EvalFromBase(const Vals& av, bool b64) {
                                                     : -1;
     FAIL_IF(d < 0, string(lbl) + ": invalid character in input");
     ++data_c;
-    buf = (buf << step) | static_cast<uint32_t>(d);
+    buf = (buf << step) | ToU(d);
     bits += step;
     if (bits >= 8) {
       bits -= 8;
@@ -4866,7 +4548,7 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
   if (In(id, SF::kMd5, SF::kSha1, SF::kSha256, SF::kSha512,
          SF::kFarmFingerprint)) {
     PREP(1, name);
-    FAIL_IF(!IsTextArg(av[0]), name + " requires a STRING or BYTES argument");
+    TRY(CheckTextKind(av[0], name, false, false));
     const SV in = Sv(av[0]);
     RET_IF(id == SF::kFarmFingerprint,
            Value(ToI64(digest::FarmFingerprint64(in))));
@@ -4892,7 +4574,7 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
     FAIL_IF(!av.empty(), "USER takes no arguments");
     static const string kUser = [] {
       const char* u = ::tinylamb::platform::GetEnv("USER");
-      u = (u != nullptr && *u != '\0') ? u : platform::GetEnv("LOGNAME");
+      u = (u && *u) ? u : platform::GetEnv("LOGNAME");
       return (u && *u) ? string(u) : string("tinylamb");
     }();
     return Value(string(kUser));
@@ -4901,9 +4583,8 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
     PREP(1, name);
     if (id == SF::kParseJson) {
       FAIL_IF(!IsStr(av[0]), "PARSE_JSON requires a string argument");
-      const SV t = Sv(av[0]);
-      FAIL_IF(!json_text::IsValid(t), "Parsed JSON is invalid");
-      return Value(string(t)).WithJson();
+      FAIL_IF(!json_text::IsValid(Sv(av[0])), "Parsed JSON is invalid");
+      return Value(string(Sv(av[0]))).WithJson();
     }
     LET(string, out, json_text::TryToJsonText(av[0]));
     return Value(std::move(out)).WithJson();
@@ -4925,8 +4606,7 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
                     : "generic::out_of_range: " + Raw(av[0])));
   if (id == SF::kSafeConvertBytesToString) {
     PREP(1, "SAFE_CONVERT_BYTES_TO_STRING");
-    FAIL_IF(!IsByt(av[0]),
-            "SAFE_CONVERT_BYTES_TO_STRING requires a BYTES argument");
+    TRY(CheckTextKind(av[0], "SAFE_CONVERT_BYTES_TO_STRING", true, false));
     const SV in = Sv(av[0]);
     string out;
     out.reserve(in.size());
@@ -4944,27 +4624,23 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
   RET_IF(id == SF::kInternalQuantified, EvalInternalQuantified(av));
   if (In(id, SF::kArrayElementOffset, SF::kArrayElementOrdinal,
          SF::kArrayElementSafeOffset, SF::kArrayElementSafeOrdinal)) {
-    TRY(CheckArity(av, 2, "array element access"));
-    const bool safe =
-        id == SF::kArrayElementSafeOffset || id == SF::kArrayElementSafeOrdinal;
-    const bool ord =
-        id == SF::kArrayElementOrdinal || id == SF::kArrayElementSafeOrdinal;
-    NULL_IF(av[0].IsNull());
-    FAIL_IF(!av[0].IsArray(), "array element access requires an array");
-    NULL_IF(av[1].IsNull());
+    PREP(2, "array element access");
+    TRY(ReqArg(av[0].IsArray(), "array element access", "an array"));
     FAIL_IF(!IsInt(av[1]) || av[1].IsUnsigned(), "array index requires INT64");
     const auto& els = Elems(av[0]);
+    const bool ord =
+        In(id, SF::kArrayElementOrdinal, SF::kArrayElementSafeOrdinal);
     const int64_t req = Iv(av[1]), idx = ord ? (req > 0 ? req - 1 : -1) : req;
     RET_IF(idx < 0 || std::cmp_greater_equal(idx, els.size()),
-           safe
+           In(id, SF::kArrayElementSafeOffset, SF::kArrayElementSafeOrdinal)
                ? ValOr(Value())
                : ErrArg("Array index " + to_string(req) + " is out of bounds"));
     return els[ToSz(idx)];
   }
   if (id == SF::kArrayLength) {
     PREP(1, "ARRAY_LENGTH");
-    return !av[0].IsArray() ? ErrArg("ARRAY_LENGTH requires an array")
-                            : ValOr(Value(ToI64(Elems(av[0]).size())));
+    TRY(ReqArg(av[0].IsArray(), "ARRAY_LENGTH", "an array"));
+    return Value(ToI64(Elems(av[0]).size()));
   }
   if (In(id, SF::kOffset, SF::kOrdinal)) {
     NULL_IF(av.size() != 1 || av[0].IsNull());
@@ -4975,7 +4651,7 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
   RET_IF(id == SF::kArrayConcat, EvalArrayConcat(av));
   if (In(id, SF::kArrayFirst, SF::kArrayLast)) {
     PREP(1, name);
-    FAIL_IF(!av[0].IsArray(), name + " requires an array");
+    TRY(ReqArg(av[0].IsArray(), name, "an array"));
     const auto& els = Elems(av[0]);
     FAIL_IF(els.empty(),
             id == SF::kArrayFirst
@@ -5001,30 +4677,24 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
     const int64_t e =
         std::min<int64_t>(ToI64(std::min<I128>(To128(b) + sz, n)), n);
     b = std::max<int64_t>(b, 0);
-    Vals picked;
-    picked.reserve(ToSz(std::max<int64_t>(0, e - b)));
-    for (int64_t i = b; i < e; ++i) {
-      picked.push_back(els[ToSz(i)]);
-    }
-    return Value::Array(std::move(picked), arr.ArrayElementSqlType());
+    return Value::Array(b < e ? Vals(els.begin() + b, els.begin() + e) : Vals{},
+                        arr.ArrayElementSqlType());
   }
   if (id == SF::kArrayIsDistinct) {
     PREP(1, "ARRAY_IS_DISTINCT");
-    FAIL_IF(!av[0].IsArray(), "ARRAY_IS_DISTINCT requires an array");
+    TRY(ReqArg(av[0].IsArray(), "ARRAY_IS_DISTINCT", "an array"));
     const auto& els = Elems(av[0]);
     for (size_t i = 0; i < els.size(); ++i) {
       for (size_t j = i + 1; j < els.size(); ++j) {
         const Value &a = els[i], &b = els[j];
-        bool same = false;
         if (a.IsNull() || b.IsNull()) {
-          same = a.IsNull() && b.IsNull();
+          RET_IF(a.IsNull() && b.IsNull(), Value(int64_t{0}));
         } else if (IsDbl(a) && IsDbl(b) && isnan(Dv(a)) && isnan(Dv(b))) {
-          same = true;
+          return Value(int64_t{0});
         } else {
           LET(Value, cmp, EvalBin(BO::kEquals, a, b));
-          same = cmp.Truthy();
+          RET_IF(cmp.Truthy(), Value(int64_t{0}));
         }
-        RET_IF(same, Value(int64_t{0}));
       }
     }
     return Value(int64_t{1});
@@ -5032,13 +4702,13 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
   if (In(id, SF::kArrayIncludes, SF::kArrayIncludesAny,
          SF::kArrayIncludesAll)) {
     PREP(2, name);
-    FAIL_IF(!av[0].IsArray() || (id != SF::kArrayIncludes && !av[1].IsArray()),
-            name + " requires ARRAY arguments");
+    TRY(ReqArg(av[0].IsArray() && (id == SF::kArrayIncludes || av[1].IsArray()),
+               name, "ARRAY arguments"));
     const auto& hay = Elems(av[0]);
-    auto has = [&](const Value& wanted) -> StatusOr<bool> {
+    auto has = [&](const Value& w) -> StatusOr<bool> {
       for (const Value& el : hay) {
         if (!el.IsNull()) {
-          LET(Value, cmp, EvalBin(BO::kEquals, el, wanted));
+          LET(Value, cmp, EvalBin(BO::kEquals, el, w));
           RET_IF(cmp.Truthy(), true);
         }
       }
@@ -5048,15 +4718,15 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
       LET(bool, f, has(av[1]));
       return Value(f);
     }
-    const bool any_m = (id == SF::kArrayIncludesAny);
+    const bool any_m = id == SF::kArrayIncludesAny;
     bool matched = !any_m;
     for (const Value& w : Elems(av[1])) {
       if (w.IsNull()) {
         matched &= any_m;
-        continue;
+      } else {
+        LET(bool, f, has(w));
+        RET_IF(any_m ? f : !f, Value(any_m));
       }
-      LET(bool, f, has(w));
-      RET_IF(any_m ? f : !f, Value(any_m));
     }
     return Value(matched);
   }
@@ -5096,8 +4766,7 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
       buf = (buf << 8) | ToUc(c);
       bits += 8;
       while (bits >= 5) {
-        bits -= 5;
-        out.push_back(kAlpha[(buf >> bits) & 0x1F]);
+        out.push_back(kAlpha[(buf >> (bits -= 5)) & 0x1F]);
       }
     }
     if (bits > 0) {
@@ -5112,9 +4781,9 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
     string out;
     out.reserve(t.size() / 2);
     auto nib = [](char c) -> int {
-      RET_IF(c >= '0' && c <= '9', c - '0');
-      RET_IF(c >= 'a' && c <= 'f', c - 'a' + 10);
-      return (c >= 'A' && c <= 'F') ? (c - 'A' + 10) : -1;
+      const int lc = ToUc(c) | 32;
+      return IsDig(c) ? c - '0'
+                      : ((lc >= 'a' && lc <= 'f') ? lc - 'a' + 10 : -1);
     };
     auto bad = [&](size_t off) {
       return ErrArg("FROM_HEX: invalid hex character at offset " +
@@ -5137,14 +4806,14 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
   }
   if (id == SF::kArrayReverse) {
     PREP(1, "ARRAY_REVERSE");
-    FAIL_IF(!av[0].IsArray(), "ARRAY_REVERSE requires an ARRAY argument");
+    TRY(ReqArg(av[0].IsArray(), "ARRAY_REVERSE", "an ARRAY argument"));
     return Value::Array(Vals(Elems(av[0]).rbegin(), Elems(av[0]).rend()),
                         av[0].ArrayElementSqlType());
   }
   if (id == SF::kEuclideanDistance) {
     PREP(2, "EUCLIDEAN_DISTANCE");
-    FAIL_IF(!av[0].IsArray() || !av[1].IsArray(),
-            "EUCLIDEAN_DISTANCE requires ARRAY arguments");
+    TRY(ReqArg(av[0].IsArray() && av[1].IsArray(), "EUCLIDEAN_DISTANCE",
+               "ARRAY arguments"));
     const auto &a = Elems(av[0]), &b = Elems(av[1]);
     FAIL_IF(a.size() != b.size(),
             "EUCLIDEAN_DISTANCE arrays must have equal sizes");
@@ -5157,15 +4826,13 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
       if (v.type == VT::kStruct && !v.StructFields().empty()) {
         RET_IF(auto n = as_num(v.StructFields().back().second), *n);
       }
-      if (IsStr(v)) {
-        const string t(Sv(v));
-        if (IsWrapped(t, '{', '}')) {
-          const auto ms = SplitJsonObjectMembers(t.substr(1, t.size() - 2));
-          Value parsed;
-          if (!ms.empty() && JsonTextToValue(ms.back().second, &parsed) &&
-              !parsed.IsNull()) {
-            RET_IF(auto n = as_num(parsed), *n);
-          }
+      if (IsStr(v) && IsWrapped(Sv(v), '{', '}')) {
+        const auto ms =
+            SplitJsonObjectMembers(string(Sv(v).substr(1, Sv(v).size() - 2)));
+        Value parsed;
+        if (!ms.empty() && JsonTextToValue(ms.back().second, &parsed) &&
+            !parsed.IsNull()) {
+          RET_IF(auto n = as_num(parsed), *n);
         }
       }
       return ErrArg("EUCLIDEAN_DISTANCE requires numeric array elements");
@@ -5174,14 +4841,13 @@ ValOr EvalArrayAndEncodingBuiltin(const string& name, const Vals& av, SF id,
     for (size_t i = 0; i < a.size(); ++i) {
       LET(double, ca, coord(a[i]));
       LET(double, cb, coord(b[i]));
-      const double d = ca - cb;
-      tot += d * d;
+      tot += (ca - cb) * (ca - cb);
     }
     return Value(std::sqrt(tot));
   }
   if (id == SF::kElement) {
     PREP(1, "ELEMENT");
-    FAIL_IF(!av[0].IsArray(), "ELEMENT requires an ARRAY argument");
+    TRY(ReqArg(av[0].IsArray(), "ELEMENT", "an ARRAY argument"));
     const auto& els = Elems(av[0]);
     FAIL_IF(els.empty(), "ELEMENT requires a non-empty array");
     FAIL_IF(els.size() != 1, "ELEMENT requires exactly one array element");
@@ -5233,7 +4899,7 @@ ValOr EvaluateTemporalIntervalFunction(const FunctionCallExpression& call,
     NULL_IF(base.IsNull());
     RET_IF(In(id, SF::kDateAdd, SF::kDateSub),
            AddOrSubInterval(name, base, args[1]->AsIntervalExpression()));
-    return AddOrSubDatetimeOrTimestampInterval(id, name, base,
+    return AddOrSubDatetimeOrTimestampInterval(id, base,
                                                args[1]->AsIntervalExpression());
   }
   RET_IF(In(id, SF::kDateBucket, SF::kDatetimeBucket, SF::kTimestampBucket),
@@ -5291,8 +4957,69 @@ string UnicodeInitcap(SV value, SV delimiters, bool has_delimiters) {
 }
 string FormatFloatingForPrintf(double value, char specifier, int precision,
                                bool alternate_form) {
-  return FormatFloatingForPrintfImpl(value, specifier, precision,
-                                     alternate_form);
+  int prec = precision < 0 ? 6 : precision;
+  char conversion = specifier;
+  if (!In(conversion, 'f', 'F', 'e', 'E')) {
+    prec = std::max(prec, 1);
+    conversion = (specifier == 'G') ? 'G' : 'g';
+  }
+  auto fmt_v = [=](char* buf, size_t sz) {
+#define FMT_DBL_CASE(ch, alt_lit, std_lit)                               \
+  case ch:                                                               \
+    return alternate_form ? std::snprintf(buf, sz, alt_lit, prec, value) \
+                          : std::snprintf(buf, sz, std_lit, prec, value)
+    switch (conversion) {
+      FMT_DBL_CASE('f', "%#.*f", "%.*f");
+      FMT_DBL_CASE('F', "%#.*F", "%.*F");
+      FMT_DBL_CASE('e', "%#.*e", "%.*e");
+      FMT_DBL_CASE('E', "%#.*E", "%.*E");
+      FMT_DBL_CASE('G', "%#.*G", "%.*G");
+      default:
+        return alternate_form ? std::snprintf(buf, sz, "%#.*g", prec, value)
+                              : std::snprintf(buf, sz, "%.*g", prec, value);
+    }
+#undef FMT_DBL_CASE
+  };
+  array<char, 512> small{};
+  const int w = fmt_v(small.data(), small.size());
+  RET_IF(w < 0, {});
+  RET_IF(ToSz(w) < small.size(), {small.data(), ToSz(w)});
+  vector<char> big(ToSz(w) + 1);
+  fmt_v(big.data(), big.size());
+  return {big.data(), ToSz(w)};
+}
+bool TryRoundSignedInt64(int64_t v, int64_t digits, bool truncate,
+                         int64_t* out) noexcept {
+  if (digits >= 0) {
+    *out = v;
+    return true;
+  }
+  const uint64_t trunc_digits =
+      digits == kI64Min ? ToU64(kI64Max) : uint64_t{0} - ToU64(digits);
+  int64_t scale = 1;
+  for (uint64_t i = 0; i < trunc_digits; ++i) {
+    if (scale > kI64Max / 10) {
+      if (!truncate && trunc_digits == 19) {
+        const uint64_t mag = v < 0 ? ToU64(-(v + 1)) + 1 : ToU64(v);
+        if (mag >= 5'000'000'000'000'000'000ULL) {
+          return false;
+        }
+      }
+      *out = 0;
+      return true;
+    }
+    scale *= 10;
+  }
+  const int64_t rem = v % scale;
+  int64_t q = v / scale;
+  if (!truncate) {
+    if ((v < 0 ? -rem : rem) >= scale / 2) {
+      q += v < 0 ? -1 : 1;
+    }
+    return !__builtin_mul_overflow(q, scale, out);
+  }
+  *out = q * scale;
+  return true;
 }
 
 namespace {
@@ -5324,51 +5051,36 @@ bool StepJsonDelimScan(SV s, size_t& i, int& depth, bool& in_str, char& quote,
   return false;
 }
 inline string EscapeJsonText(SV text) { return EscapeQuoted(text, true); }
-template <typename T, typename ParseFn>
-bool TryParseSto(const string& tok, ParseFn&& fn, T* out) {
+template <typename Fn>
+bool TrySto(const string& tok, Fn&& fn, Value* out) {
   try {
     size_t n = 0;
-    const T v = fn(tok, &n);
-    if (n == tok.size()) {
-      *out = v;
-      return true;
-    }
+    const auto v = fn(tok, &n);
+    RET_IF(n != tok.size(), false);
+    *out = Value(v);
+    return true;
   } catch (const std::exception&) {
     return false;
   }
-  return false;
 }
-bool TryParseJsonUint64(SV tok, Value* out) {
+bool TryJsonU64(SV tok, Value* out) {
   RET_IF(tok.empty() || !std::ranges::all_of(tok, IsDig), false);
   uint64_t v = 0;
-  const auto [ptr, ec] =
-      std::from_chars(tok.data(), tok.data() + tok.size(), v);
-  if (ec == std::errc{} && ptr == tok.data() + tok.size()) {
-    *out = Value(ToI64(v)).WithUnsigned();
-    return true;
-  }
-  return false;
+  const auto [p, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), v);
+  RET_IF(ec != std::errc{} || p != tok.data() + tok.size(), false);
+  *out = Value(ToI64(v)).WithUnsigned();
+  return true;
 }
-bool TryParseJsonNumber(SV sv, bool prefer_uint64, Value* out) {
+bool TryParseJsonNumber(SV sv, bool prefer_u64, Value* out) {
   RET_IF(sv.empty(), false);
-  RET_IF(prefer_uint64 && TryParseJsonUint64(sv, out), true);
+  RET_IF(prefer_u64 && TryJsonU64(sv, out), true);
   const string tok(sv);
-  int64_t iv = 0;
-  if (TryParseSto<int64_t>(
-          tok, [](const string& s, size_t* n) { return std::stoll(s, n); },
-          &iv)) {
-    *out = Value(iv);
-    return true;
-  }
-  RET_IF(!prefer_uint64 && TryParseJsonUint64(sv, out), true);
-  double dv = 0.0;
-  if (TryParseSto<double>(
-          tok, [](const string& s, size_t* n) { return std::stod(s, n); },
-          &dv)) {
-    *out = Value(dv);
-    return true;
-  }
-  return false;
+  RET_IF(
+      TrySto(
+          tok, [](auto& s, size_t* n) { return ToI64(std::stoll(s, n)); }, out),
+      true);
+  RET_IF(!prefer_u64 && TryJsonU64(sv, out), true);
+  return TrySto(tok, [](auto& s, size_t* n) { return std::stod(s, n); }, out);
 }
 bool SplitTopLevelCsv(SV body, bool fail_unclosed, vector<SV>* out,
                       bool single_q = false, bool track_paren = true) {
@@ -5445,36 +5157,33 @@ bool JsonTextToValue(SV text, Value* parsed) {
     return set(Value(std::move(unescaped)));
   }
   RET_IF(TryParseJsonNumber(trimmed, false, parsed), true);
-  if (trimmed.starts_with("ARRAY<") && trimmed.back() == ']') {
-    if (const size_t type_end = trimmed.find(">["); type_end != kNpos) {
-      const string element_type(trimmed.substr(6, type_end - 6));
-      const SV body =
-          trimmed.substr(type_end + 2, trimmed.size() - type_end - 3);
-      RET_IF(TrimJson(body).empty(), set(Value::Array({}, element_type)));
-      vector<SV> items;
-      RET_IF(!SplitTopLevelCsv(body, true, &items), false);
-      Vals elements;
-      elements.reserve(items.size());
-      for (const SV item : items) {
-        Value elem;
-        if (item.empty() || item == "NULL" || item == "null") {
-          elements.emplace_back();
-        } else if (IsWrapped(item, '"', '"')) {
-          auto s = json_text::DecodeJsonString(item);
-          RET_IF(!s, false);
-          elements.emplace_back(std::move(*s));
-        } else if (element_type == "DATE") {
-          ValOr dv = Value::TryDate(item);
-          elements.emplace_back(dv.HasValue() ? dv.MoveValue()
-                                              : Value(string(item)));
-        } else if (TryParseJsonNumber(item, element_type == "UINT64", &elem)) {
-          elements.push_back(std::move(elem));
-        } else {
-          elements.emplace_back(string(item));
-        }
+  if (const size_t te = trimmed.find(">[");
+      trimmed.starts_with("ARRAY<") && trimmed.back() == ']' && te != kNpos) {
+    const string et(trimmed.substr(6, te - 6));
+    const SV body = trimmed.substr(te + 2, trimmed.size() - te - 3);
+    RET_IF(TrimJson(body).empty(), set(Value::Array({}, et)));
+    vector<SV> items;
+    RET_IF(!SplitTopLevelCsv(body, true, &items), false);
+    Vals els;
+    els.reserve(items.size());
+    for (const SV item : items) {
+      Value el;
+      if (item.empty() || item == "NULL" || item == "null") {
+        els.emplace_back();
+      } else if (IsWrapped(item, '"', '"')) {
+        auto s = json_text::DecodeJsonString(item);
+        RET_IF(!s, false);
+        els.emplace_back(std::move(*s));
+      } else if (et == "DATE") {
+        ValOr dv = Value::TryDate(item);
+        els.emplace_back(dv.HasValue() ? dv.MoveValue() : Value(string(item)));
+      } else {
+        els.push_back(TryParseJsonNumber(item, et == "UINT64", &el)
+                          ? std::move(el)
+                          : Value(string(item)));
       }
-      return set(Value::Array(std::move(elements), element_type));
     }
+    return set(Value::Array(std::move(els), et));
   }
   if (IsWrapped(trimmed, '[', ']')) {
     const SV body = trimmed.substr(1, trimmed.size() - 2);
@@ -5517,84 +5226,72 @@ StatusOr<string> TryEncodeStructMemberJson(const Value& value) {
 }
 
 namespace {
-constexpr size_t kMaxStructPathDepth = 64;
-pair<string, string> SplitStructPathHeadRest(const string& path) {
-  const size_t dot = path.find('.');
-  RET_IF(dot == kNpos, {path, {}});
-  return {path.substr(0, dot), path.substr(dot + 1)};
-}
-ValOr TryStructSetFieldDepth(const Value& json, const string& path,
-                             const Value& new_value, size_t depth) {
+ValOr StructSetAt(const Value& json, const string& path, const Value& new_val,
+                  size_t depth) {
   RET_IF(json.IsNull(), json);
-  FAIL_IF(depth >= kMaxStructPathDepth, "struct field path exceeds " +
-                                            to_string(kMaxStructPathDepth) +
-                                            " segments");
-  const auto [head, rest] = SplitStructPathHeadRest(path);
-  auto assign_or_descend = [&](const Value& base) -> ValOr {
-    return rest.empty()
-               ? ValOr(new_value)
-               : TryStructSetFieldDepth(base, rest, new_value, depth + 1);
+  FAIL_IF(depth >= 64, "struct field path exceeds 64 segments");
+  const size_t dot = path.find('.');
+  const string head = path.substr(0, dot),
+               rest = dot == kNpos ? string() : path.substr(dot + 1);
+  auto assign_or = [&](const Value& base) -> ValOr {
+    return rest.empty() ? ValOr(new_val)
+                        : StructSetAt(base, rest, new_val, depth + 1);
   };
   if (json.type == VT::kStruct) {
-    vector<pair<string, Value>> fields = json.StructFields();
+    auto fields = json.StructFields();
     bool replaced = false;
-    for (auto& [key, val] : fields) {
-      if (IdentifierEquals(key, head)) {
+    for (auto& [k, v] : fields) {
+      if (IdentifierEquals(k, head)) {
         replaced = true;
-        LET(Value, updated, assign_or_descend(val));
-        val = std::move(updated);
+        LET(Value, u, assign_or(v));
+        v = std::move(u);
         break;
       }
     }
     if (!replaced) {
-      LET(Value, added, assign_or_descend(Value::Struct({})));
-      fields.emplace_back(head, std::move(added));
+      LET(Value, a, assign_or(Value::Struct({})));
+      fields.emplace_back(head, std::move(a));
     }
     return Value::Struct(std::move(fields));
   }
   FAIL_IF(!IsStr(json) || !IsWrapped(Sv(json), '{', '}'),
           "struct field assignment requires a STRUCT");
   const string text(Sv(json));
-  const auto members = SplitJsonObjectMembers(text.substr(1, text.size() - 2));
-  auto encode_target = [&](const string& raw_existing,
-                           bool has_existing) -> StatusOr<string> {
-    RET_IF(rest.empty(), TryEncodeStructMemberJson(new_value));
+  auto enc_tgt = [&](const string& raw_ex, bool has_ex) -> StatusOr<string> {
+    RET_IF(rest.empty(), TryEncodeStructMemberJson(new_val));
     Value nested(string("{}"));
-    FAIL_IF(has_existing && !JsonTextToValue(raw_existing, &nested),
+    FAIL_IF(has_ex && !JsonTextToValue(raw_ex, &nested),
             "invalid nested STRUCT member JSON");
-    LET(Value, sub, assign_or_descend(nested));
+    LET(Value, sub, assign_or(nested));
     return TryEncodeStructMemberJson(sub);
   };
-  string rebuilt = "{";
+  string out = "{";
   bool first = true, replaced = false;
   auto emit = [&](SV k, SV v) {
-    if (!first) {
-      rebuilt.push_back(',');
-    }
+    out += (first ? "" : ",") + ("\"" + EscapeJsonText(k) + "\":");
     first = false;
-    rebuilt += "\"" + EscapeJsonText(k) + "\":";
-    rebuilt.append(v);
+    out.append(v);
   };
-  for (const auto& [key, value_text] : members) {
-    if (IdentifierEquals(key, head)) {
+  for (const auto& [k, vt] :
+       SplitJsonObjectMembers(text.substr(1, text.size() - 2))) {
+    if (IdentifierEquals(k, head)) {
       replaced = true;
-      LET(string, encoded, encode_target(value_text, true));
-      emit(key, encoded);
+      LET(string, enc, enc_tgt(vt, true));
+      emit(k, enc);
     } else {
-      emit(key, value_text);
+      emit(k, vt);
     }
   }
   if (!replaced) {
-    LET(string, encoded, encode_target("", false));
-    emit(head, encoded);
+    LET(string, enc, enc_tgt("", false));
+    emit(head, enc);
   }
-  rebuilt += "}";
-  return Value(std::move(rebuilt));
+  return Value(out + "}");
 }
 }  // namespace
 ValOr TryStructSetField(const Value& json, const string& path,
                         const Value& new_value) {
-  return TryStructSetFieldDepth(json, path, new_value, 0);
+  return StructSetAt(json, path, new_value, 0);
 }
 // EXC-SHIM: throwing wrappers (common/exc_shim.hpp) retained for callers that
 // still use them; query/executor layers prefer the Try* forms.
@@ -5673,105 +5370,95 @@ ValOr EvaluateRowStructLiteral(const vector<Expression>& args, const Row& row,
           "__row_struct requires an alias literal");
   return EvaluateRowStruct(args[0]->AsConstantValue().GetValue(), row, schema);
 }
-template <typename EvalArgFn, typename EvalRowStructFn, typename CoalesceFn,
-          typename IfPromotedFn>
-ValOr EvaluateFunctionCallImpl(const FunctionCallExpression& call,
-                               EvalArgFn&& eval_arg,
-                               EvalRowStructFn&& eval_row_struct,
-                               CoalesceFn&& coalesce_type,
-                               IfPromotedFn&& if_promoted_type,
-                               EvaluationContext* context) {
+template <typename EvalArgFn, typename EvalRowStructFn>
+ValOr EvalCall(const FunctionCallExpression& call, EvalArgFn&& eval_arg,
+               EvalRowStructFn&& eval_rs, const Schema& schema,
+               const Schema* right, EvaluationContext* ctx) {
   const SF id = call.FuncId();
-  const auto& args = call.Args();
+  const auto& a = call.Args();
   if (In(id, SF::kDateAdd, SF::kDateSub, SF::kDatetimeAdd, SF::kDatetimeSub,
          SF::kTimestampAdd, SF::kTimestampSub, SF::kTimeAdd, SF::kTimeSub,
          SF::kDateBucket, SF::kDatetimeBucket, SF::kTimestampBucket)) {
     return EvaluateTemporalIntervalFunction(call, eval_arg);
   }
-  RET_IF(id == SF::kInternalRowStruct, eval_row_struct());
+  RET_IF(id == SF::kInternalRowStruct, eval_rs());
+  auto prom = [&](size_t s) {
+    return IfBranchesPromotedType(a, schema, s, right);
+  };
   if (id == SF::kIf) {
-    FAIL_IF(args.size() != 3, "IF requires 3 arguments");
-    LET(Value, condition, eval_arg(args[0]));
-    LET(Value, taken, eval_arg(args[condition.Truthy() ? 1 : 2]));
-    return NormalizeIfBranch(std::move(taken), if_promoted_type(1));
+    FAIL_IF(a.size() != 3, "IF requires 3 arguments");
+    LET(Value, cond, eval_arg(a[0]));
+    LET(Value, taken, eval_arg(a[cond.Truthy() ? 1 : 2]));
+    return NormalizeIfBranch(std::move(taken), prom(1));
   }
   if (id == SF::kIferror) {
-    FAIL_IF(args.size() != 2, "IFERROR requires 2 arguments");
-    Value taken;
-    if (auto attempt = eval_arg(args[0]); attempt.HasValue()) {
-      taken = attempt.MoveValue();
-    } else {
-      LET(Value, fallback, eval_arg(args[1]));
-      taken = std::move(fallback);
+    FAIL_IF(a.size() != 2, "IFERROR requires 2 arguments");
+    auto att = eval_arg(a[0]);
+    if (!att.HasValue()) {
+      LET(Value, fb, eval_arg(a[1]));
+      return NormalizeIfBranch(std::move(fb), prom(0));
     }
-    return NormalizeIfBranch(std::move(taken), if_promoted_type(0));
+    return NormalizeIfBranch(att.MoveValue(), prom(0));
   }
   if (id == SF::kIserror) {
-    FAIL_IF(args.size() != 1, "ISERROR requires 1 argument");
-    return Value(eval_arg(args[0]).HasValue() ? int64_t{0} : int64_t{1});
+    FAIL_IF(a.size() != 1, "ISERROR requires 1 argument");
+    return Value(ToI64(eval_arg(a[0]).HasValue() ? 0 : 1));
   }
   if (id == SF::kNulliferror) {
-    FAIL_IF(args.size() != 1, "NULLIFERROR requires 1 argument");
-    auto result = eval_arg(args[0]);
-    return result.HasValue() ? std::move(result) : ValOr(Value());
+    FAIL_IF(a.size() != 1, "NULLIFERROR requires 1 argument");
+    auto r = eval_arg(a[0]);
+    return r.HasValue() ? std::move(r) : ValOr(Value());
   }
   if (In(id, SF::kIfnull, SF::kCoalesce)) {
-    FAIL_IF(id == SF::kIfnull && args.size() != 2,
-            "IFNULL requires 2 arguments");
-    LET(TT, common, coalesce_type());
-    for (const auto& arg : args) {
-      LET(Value, value, eval_arg(arg));
-      RET_IF(!value.IsNull(), NormalizeIfBranch(std::move(value), common));
+    FAIL_IF(id == SF::kIfnull && a.size() != 2, "IFNULL requires 2 arguments");
+    LET(TT, common, call.CoalesceType(schema, right));
+    for (const auto& arg : a) {
+      LET(Value, val, eval_arg(arg));
+      RET_IF(!val.IsNull(), NormalizeIfBranch(std::move(val), common));
     }
     return Value();
   }
   if (id == SF::kInternalBetween) {
-    FAIL_IF(args.size() != 3, "__between requires 3 arguments");
-    LET(Value, lhs, eval_arg(args[0]));
-    LET(Value, lo, eval_arg(args[1]));
-    LET(Value, lower, EvalBin(BO::kGreaterThanEquals, lhs, lo));
-    RET_IF(!lower.IsNull() && IsInt(lower) && Iv(lower) == 0,
-           Value(int64_t{0}));
-    LET(Value, hi, eval_arg(args[2]));
-    LET(Value, upper, EvalBin(BO::kLessThanEquals, lhs, hi));
-    return EvalBin(BO::kAnd, lower, upper);
+    FAIL_IF(a.size() != 3, "__between requires 3 arguments");
+    LET(Value, lhs, eval_arg(a[0]));
+    LET(Value, lo, eval_arg(a[1]));
+    LET(Value, low, EvalBin(BO::kGreaterThanEquals, lhs, lo));
+    RET_IF(!low.IsNull() && IsInt(low) && Iv(low) == 0, Value(int64_t{0}));
+    LET(Value, hi, eval_arg(a[2]));
+    LET(Value, up, EvalBin(BO::kLessThanEquals, lhs, hi));
+    return EvalBin(BO::kAnd, low, up);
   }
-  const bool truncates_part =
-      In(id, SF::kDateTrunc, SF::kDatetimeTrunc, SF::kTimestampTrunc,
-         SF::kTimeTrunc, SF::kLastDay);
-  const bool diffs_part = In(id, SF::kDateDiff, SF::kDatetimeDiff,
-                             SF::kTimestampDiff, SF::kTimeDiff);
-  Vals values;
-  values.reserve(args.size());
-  for (const auto& arg : args) {
-    if (((truncates_part && values.size() == 1) ||
-         (diffs_part && values.size() == 2)) &&
-        arg != nullptr && arg->Type() == TT::kColumnValue) {
-      values.emplace_back(string(arg->AsColumnValue().GetColumnName().name));
+  const bool tp = In(id, SF::kDateTrunc, SF::kDatetimeTrunc,
+                     SF::kTimestampTrunc, SF::kTimeTrunc, SF::kLastDay);
+  const bool dp = In(id, SF::kDateDiff, SF::kDatetimeDiff, SF::kTimestampDiff,
+                     SF::kTimeDiff);
+  Vals vals;
+  vals.reserve(a.size());
+  for (const auto& arg : a) {
+    if (((tp && vals.size() == 1) || (dp && vals.size() == 2)) && arg &&
+        arg->Type() == TT::kColumnValue) {
+      vals.emplace_back(string(arg->AsColumnValue().GetColumnName().name));
       continue;
     }
-    LET(Value, value, eval_arg(arg));
-    values.push_back(std::move(value));
+    LET(Value, val, eval_arg(arg));
+    vals.push_back(std::move(val));
   }
-  return ExecuteBuiltin(call.FuncName(), values, id, context);
+  return ExecuteBuiltin(call.FuncName(), vals, id, ctx);
 }
-template <typename ArgTypeFn, typename CoalesceFn, typename IfPromotedFn>
-Type ResolveFunctionResultType(const string& func_name, SF id,
-                               const vector<Expression>& args,
-                               ArgTypeFn&& eval_arg_type,
-                               CoalesceFn&& coalesce_type,
-                               IfPromotedFn&& if_promoted_type) {
-  auto try_arg_type = [&](const Expression& arg) -> Type {
+template <typename ArgTypeFn>
+Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
+                 const Schema& schema, const Schema* right = nullptr) {
+  const SF id = call.FuncId();
+  const auto& a = call.Args();
+  auto try_t = [&](const Expression& arg) -> Type {
     RET_IF(!arg, {TT::kInvalid});
     try {
-      return eval_arg_type(arg);
+      return eval_arg_t(arg);
     } catch (const std::exception&) {
       return {TT::kInvalid};
     }
   };
-  auto first_arg_type = [&]() -> Type {
-    return args.empty() ? Type{TT::kInvalid} : try_arg_type(args[0]);
-  };
+  auto first_t = [&] { return a.empty() ? Type{TT::kInvalid} : try_t(a[0]); };
   static constexpr array<TT, 7> kKindTag{TT::kVarChar, TT::kBigInt, TT::kDouble,
                                          TT::kDate,    TT::kArray,  TT::kBytes,
                                          TT::kInvalid};
@@ -5781,169 +5468,141 @@ Type ResolveFunctionResultType(const string& func_name, SF id,
   }
   if (In(id, SF::kAbs, SF::kSign, SF::kRound, SF::kTrunc, SF::kTruncate,
          SF::kCeil, SF::kCeiling, SF::kFloor, SF::kSafeNegate)) {
-    return args.empty() ? Type{TT::kBigInt} : first_arg_type();
+    return a.empty() ? Type{TT::kBigInt} : first_t();
   }
   if (In(id, SF::kGreatest, SF::kLeast, SF::kSafeAdd, SF::kSafeSubtract,
          SF::kSafeMultiply, SF::kMod, SF::kSafeDivide)) {
-    const bool is_ext = In(id, SF::kGreatest, SF::kLeast);
-    RET_IF(!is_ext && id != SF::kSafeDivide && args.empty(), {TT::kBigInt});
-    Type first_valid{TT::kInvalid};
-    bool saw_numeric = false;
-    for (const auto& arg : args) {
-      const Type t = try_arg_type(arg);
+    const bool ext = In(id, SF::kGreatest, SF::kLeast);
+    RET_IF(!ext && id != SF::kSafeDivide && a.empty(), {TT::kBigInt});
+    Type fv{TT::kInvalid};
+    bool num = false;
+    for (const auto& arg : a) {
+      const Type t = try_t(arg);
       RET_IF(t.GetType() == TT::kDouble, {TT::kDouble});
-      saw_numeric |= (t.GetType() == TT::kNumeric);
-      if (first_valid.GetType() == TT::kInvalid &&
-          t.GetType() != TT::kInvalid) {
-        first_valid = t;
+      num |= (t.GetType() == TT::kNumeric);
+      if (fv.GetType() == TT::kInvalid && t.GetType() != TT::kInvalid) {
+        fv = t;
       }
     }
-    RET_IF(saw_numeric, {TT::kNumeric});
-    return is_ext
-               ? first_valid
-               : (id == SF::kSafeDivide ? Type{TT::kDouble} : first_arg_type());
+    RET_IF(num, {TT::kNumeric});
+    return ext ? fv : (id == SF::kSafeDivide ? Type{TT::kDouble} : first_t());
   }
   RET_IF(In(id, SF::kInternalGetFieldSafe, SF::kGetField),
-         GetFieldResultType(args));
+         GetFieldResultType(a));
   if (In(id, SF::kCoalesce, SF::kIfnull)) {
-    const auto common = coalesce_type();
-    return common.HasValue() ? common.Value() : TT::kInvalid;
+    const auto c = call.CoalesceType(schema, right);
+    return c.HasValue() ? c.Value() : TT::kInvalid;
   }
   if (id == SF::kNullif) {
-    const Type first = first_arg_type();
-    RET_IF(first.GetType() != TT::kInvalid || args.size() < 2, first);
-    return try_arg_type(args[1]);
+    const Type f = first_t();
+    return (f.GetType() != TT::kInvalid || a.size() < 2) ? f : try_t(a[1]);
   }
   if (In(id, SF::kIf, SF::kIferror)) {
-    const size_t start = id == SF::kIf ? 1 : 0;
-    RET_IF(args.size() <= start, {TT::kInvalid});
-    if (const TT promoted = if_promoted_type(start); promoted != TT::kInvalid) {
-      return {promoted};
+    const size_t st = id == SF::kIf ? 1 : 0;
+    RET_IF(a.size() <= st, {TT::kInvalid});
+    if (const TT p = IfBranchesPromotedType(a, schema, st, right);
+        p != TT::kInvalid) {
+      return {p};
     }
-    for (size_t i = start; i < args.size(); ++i) {
-      if (const Type t = try_arg_type(args[i]); t.GetType() != TT::kInvalid) {
+    for (size_t i = st; i < a.size(); ++i) {
+      if (const Type t = try_t(a[i]); t.GetType() != TT::kInvalid) {
         return t;
       }
     }
     return {TT::kInvalid};
   }
-  RET_IF(In(id, SF::kNulliferror, SF::kDateAdd, SF::kDateSub),
-         first_arg_type());
+  RET_IF(In(id, SF::kNulliferror, SF::kDateAdd, SF::kDateSub), first_t());
   if (id == SF::kConcat) {
-    for (const Expression& arg : args) {
-      RET_IF(try_arg_type(arg).GetType() == TT::kArray, {TT::kArray});
+    for (const Expression& arg : a) {
+      RET_IF(try_t(arg).GetType() == TT::kArray, {TT::kArray});
     }
     return {TT::kVarChar};
   }
-  return func_name.starts_with("unix_") ? Type{TT::kBigInt}
-                                        : Type{TT::kVarChar};
+  return call.FuncName().starts_with("unix_") ? Type{TT::kBigInt}
+                                              : Type{TT::kVarChar};
 }
 }  // namespace
 
+constexpr const char* kEvalFnName = "FunctionCallExpression::Evaluate";
 ValOr FunctionCallExpression::TryEvaluate(const Row& row,
                                           const Schema& schema) const {
-  return EvaluateFunctionCallImpl(
-      *this,
-      [&](const Expression& arg) { return arg->TryEvaluate(row, schema); },
-      [&]() { return EvaluateRowStructLiteral(args_, row, schema); },
-      [&]() { return CoalesceType(schema); },
-      [&](size_t start) {
-        return IfBranchesPromotedType(args_, schema, start);
-      },
-      nullptr);
+  return EvalCall(
+      *this, [&](const Expression& e) { return e->TryEvaluate(row, schema); },
+      [&] { return EvaluateRowStructLiteral(args_, row, schema); }, schema,
+      nullptr, nullptr);
 }
 string FunctionCallExpression::ToString() const {
   std::stringstream ss;
   ss << func_name_ << "(";
   for (size_t i = 0; i < args_.size(); ++i) {
     ss << (i != 0 ? ", " : "");
-    if (args_[i] != nullptr) {
+    if (args_[i]) {
       ss << *args_[i];
     } else {
       ss << "<null>";
     }
   }
-  ss << ")";
-  return ss.str();
+  return ss.str() + ")";
 }
 void FunctionCallExpression::Dump(std::ostream& o) const { o << ToString(); }
 ValOr FunctionCallExpression::TryEvaluate(const Row* left,
                                           const Schema& left_schema,
                                           const Row* right,
                                           const Schema& right_schema) const {
-  return EvaluateFunctionCallImpl(
+  return EvalCall(
       *this,
-      [&](const Expression& arg) {
-        return arg->TryEvaluate(left, left_schema, right, right_schema);
+      [&](const Expression& e) {
+        return e->TryEvaluate(left, left_schema, right, right_schema);
       },
-      [&]() {
-        const Row combined = (left != nullptr ? *left : Row()) +
-                             (right != nullptr ? *right : Row());
-        return EvaluateRowStructLiteral(args_, combined,
-                                        left_schema + right_schema);
+      [&] {
+        return EvaluateRowStructLiteral(
+            args_, (left ? *left : Row()) + (right ? *right : Row()),
+            left_schema + right_schema);
       },
-      [&]() { return CoalesceType(left_schema, &right_schema); },
-      [&](size_t start) {
-        return IfBranchesPromotedType(args_, left_schema, start, &right_schema);
-      },
-      nullptr);
+      left_schema, &right_schema, nullptr);
 }
-
 ValOr FunctionCallExpression::TryEvaluate(const Row& row, const Schema& schema,
                                           EvaluationContext& context) const {
-  return EvaluateFunctionCallImpl(
+  return EvalCall(
       *this,
-      [&](const Expression& arg) {
-        return arg->TryEvaluate(row, schema, context);
-      },
+      [&](const Expression& e) { return e->TryEvaluate(row, schema, context); },
       [&]() -> ValOr {
-        FAIL_IF(args_.size() != 1 || args_[0] == nullptr,
+        FAIL_IF(args_.size() != 1 || !args_[0],
                 "__row_struct requires an alias argument");
-        LET(Value, alias_value, args_[0]->TryEvaluate(row, schema, context));
-        return EvaluateRowStruct(alias_value, row, schema);
+        LET(Value, al, args_[0]->TryEvaluate(row, schema, context));
+        return EvaluateRowStruct(al, row, schema);
       },
-      [&]() { return CoalesceType(schema); },
-      [&](size_t start) {
-        return IfBranchesPromotedType(args_, schema, start);
-      },
-      &context);
+      schema, nullptr, &context);
 }
 // EXC-SHIM: deprecated throwing wrappers (common/exc_shim.hpp).
 Value FunctionCallExpression::Evaluate(const Row& row,
                                        const Schema& schema) const {
-  return ExcShimUnwrap(TryEvaluate(row, schema),
-                       "FunctionCallExpression::Evaluate");
+  return ExcShimUnwrap(TryEvaluate(row, schema), kEvalFnName);
 }
 Value FunctionCallExpression::Evaluate(const Row* left,
                                        const Schema& left_schema,
                                        const Row* right,
                                        const Schema& right_schema) const {
   return ExcShimUnwrap(TryEvaluate(left, left_schema, right, right_schema),
-                       "FunctionCallExpression::Evaluate");
+                       kEvalFnName);
 }
 Value FunctionCallExpression::Evaluate(const Row& row, const Schema& schema,
                                        EvaluationContext& context) const {
-  return ExcShimUnwrap(TryEvaluate(row, schema, context),
-                       "FunctionCallExpression::Evaluate");
+  return ExcShimUnwrap(TryEvaluate(row, schema, context), kEvalFnName);
 }
 Type FunctionCallExpression::ResultType(const Schema& schema) const {
-  return ResolveFunctionResultType(
-      func_name_, func_id_, args_,
-      [&](const Expression& arg) { return arg->ResultType(schema); },
-      [&]() { return CoalesceType(schema); },
-      [&](size_t start) {
-        return IfBranchesPromotedType(args_, schema, start);
-      });
+  return ResolveType(
+      *this, [&](const Expression& e) { return e->ResultType(schema); },
+      schema);
 }
-Type FunctionCallExpression::ResultType(const Schema& left,
-                                        const Schema& right) const {
-  return ResolveFunctionResultType(
-      func_name_, func_id_, args_,
-      [&](const Expression& arg) { return arg->ResultType(left, right); },
-      [&]() { return CoalesceType(left, &right); },
-      [&](size_t start) {
-        return IfBranchesPromotedType(args_, left, start, &right);
-      });
+Type FunctionCallExpression::ResultType(const Schema& left_schema,
+                                        const Schema& right_schema) const {
+  return ResolveType(
+      *this,
+      [&](const Expression& e) {
+        return e->ResultType(left_schema, right_schema);
+      },
+      left_schema, &right_schema);
 }
 StatusOr<TT> FunctionCallExpression::CoalesceType(const Schema& schema,
                                                   const Schema* right) const {

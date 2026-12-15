@@ -1,19 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "type/numeric.hpp"
 
 #include <algorithm>
@@ -32,7 +17,6 @@
 #include "common/platform/endian.hpp"
 
 namespace tinylamb {
-
 namespace {
 
 __extension__ using i128 = __int128;
@@ -48,21 +32,20 @@ constexpr auto kPow10U128 = [] {
   return t;
 }();
 constexpr u128 kMaxUnscaledBound = kPow10U128[Numeric128::kMaxPrecision];
+constexpr uint16_t kPgNumericPos = 0x0000;
+constexpr uint16_t kPgNumericNeg = 0x4000;
 
 inline u128 Pow10(int exp) noexcept {
   return kPow10U128[static_cast<size_t>(exp)];
 }
-
 inline i128 ToI128(const Numeric128& v) noexcept {
   return static_cast<i128>(
       (static_cast<u128>(static_cast<uint64_t>(v.RawHi())) << 64) | v.RawLo());
 }
-
 inline u128 AbsU128(const Numeric128& v) noexcept {
   const i128 raw = ToI128(v);
   return raw < 0 ? -static_cast<u128>(raw) : static_cast<u128>(raw);
 }
-
 inline Numeric128 FromSignedU128(bool neg, u128 mag, uint8_t scale) noexcept {
   if (mag == 0) {
     return Numeric128::Zero(scale);
@@ -71,41 +54,30 @@ inline Numeric128 FromSignedU128(bool neg, u128 mag, uint8_t scale) noexcept {
   return Numeric128::FromRaw(static_cast<int64_t>(u >> 64),
                              static_cast<uint64_t>(u), scale);
 }
-
 inline Status InvArg(std::string msg) {
   return StatusError(StatusCode::kInvalidArgument, std::move(msg));
 }
-
 inline Status Corrupt(std::string msg) {
   return StatusError(StatusCode::kCorrupt, std::move(msg));
 }
-
 inline std::string NumSpec(uint8_t p, uint8_t s) {
   return "NUMERIC(" + std::to_string(p) + ", " + std::to_string(s) + ")";
 }
-
 inline Status ValidatePrecisionScale(uint8_t p, uint8_t s) {
   if (p == 0 || p > Numeric128::kMaxPrecision || s > p) {
     return InvArg("Invalid NUMERIC precision/scale: " + NumSpec(p, s));
   }
   return Status::kSuccess;
 }
-
 inline Status OutOfRange(uint8_t p, uint8_t s, std::string_view text) {
   return InvArg(NumSpec(p, s) + " out of range: " + std::string(text));
 }
-
 inline Status NumericOverflow(const char* op) {
   return InvArg(std::string("NUMERIC overflow in ") + op);
 }
 
-constexpr uint16_t kPgNumericPos = 0x0000;
-constexpr uint16_t kPgNumericNeg = 0x4000;
-
-// 256-bit unsigned integer (high/low 128-bit halves).
 struct UInt256 {
-  u128 hi{0};
-  u128 lo{0};
+  u128 hi{0}, lo{0};
   constexpr UInt256() noexcept = default;
   constexpr UInt256(u128 h, u128 l) noexcept : hi(h), lo(l) {}
   auto operator<=>(const UInt256&) const = default;
@@ -115,8 +87,6 @@ constexpr UInt256 operator+(const UInt256& a, const UInt256& b) noexcept {
   const u128 lo = a.lo + b.lo;
   return {a.hi + b.hi + (lo < a.lo ? u128{1} : u128{0}), lo};
 }
-
-// Precondition: a >= b.
 constexpr UInt256 operator-(const UInt256& a, const UInt256& b) noexcept {
   return {a.hi - b.hi - (a.lo < b.lo ? u128{1} : u128{0}), a.lo - b.lo};
 }
@@ -129,7 +99,6 @@ int BitLength256(const UInt256& a) noexcept {
                   : std::bit_width(static_cast<uint64_t>(w)));
 }
 
-// Precondition: 0 <= shift < 256.
 UInt256 ShiftLeft256(const UInt256& a, int shift) noexcept {
   return shift <= 0 ? a
                     : (shift >= 128
@@ -148,7 +117,6 @@ UInt256 MulU128To256(u128 a, u128 b) noexcept {
           static_cast<uint64_t>(p00) | (mid << 64)};
 }
 
-// Precondition: 0 < d < 2^255.
 std::pair<UInt256, UInt256> DivMod256(const UInt256& n,
                                       const UInt256& d) noexcept {
   if (n.hi == 0 && d.hi == 0) {
@@ -310,7 +278,6 @@ inline void AppendBe16(std::string* out, uint16_t v) {
   const auto bytes = std::bit_cast<std::array<char, 2>>(htobe16(v));
   out->append(bytes.data(), bytes.size());
 }
-
 inline uint16_t ReadBe16(const char* src) noexcept {
   uint16_t be = 0;
   std::memcpy(&be, src, sizeof(be));
@@ -340,16 +307,13 @@ StatusOr<Numeric128> IntToNumeric(IntT v, uint8_t precision, uint8_t scale,
 Numeric128 Numeric128::FromInt64(int64_t v, uint8_t scale) {
   return IntToNumeric(v, kMaxPrecision, scale, false).MoveValue();
 }
-
 Numeric128 Numeric128::FromUint64(uint64_t v, uint8_t scale) {
   return IntToNumeric(v, kMaxPrecision, scale, false).MoveValue();
 }
-
 StatusOr<Numeric128> Numeric128::TryFromInt64(int64_t v, uint8_t precision,
                                               uint8_t scale) {
   return IntToNumeric(v, precision, scale, true);
 }
-
 StatusOr<Numeric128> Numeric128::TryFromUint64(uint64_t v, uint8_t precision,
                                                uint8_t scale) {
   return IntToNumeric(v, precision, scale, true);
@@ -418,7 +382,6 @@ StatusOr<Numeric128> Numeric128::Parse(std::string_view text, uint8_t precision,
   if (digits.empty()) {
     return Zero(scale);
   }
-
   int64_t shift = exp_val - frac_digits + static_cast<int64_t>(scale);
   while (digits.back() == '0') {
     digits.pop_back();
@@ -463,12 +426,11 @@ StatusOr<Numeric128> Numeric128::Rescale(uint8_t precision,
 
 StatusOr<Numeric128> Numeric128::Add(const Numeric128& lhs,
                                      const Numeric128& rhs) {
-  return AddSubImpl(lhs, rhs, /*negate_rhs=*/false, "addition");
+  return AddSubImpl(lhs, rhs, false, "addition");
 }
-
 StatusOr<Numeric128> Numeric128::Subtract(const Numeric128& lhs,
                                           const Numeric128& rhs) {
-  return AddSubImpl(lhs, rhs, /*negate_rhs=*/true, "subtraction");
+  return AddSubImpl(lhs, rhs, true, "subtraction");
 }
 
 StatusOr<Numeric128> Numeric128::Multiply(const Numeric128& lhs,
@@ -526,37 +488,30 @@ StatusOr<Numeric128> Numeric128::Divide(const Numeric128& lhs,
 
 StatusOr<Numeric128> Numeric128::IntDiv(const Numeric128& lhs,
                                         const Numeric128& rhs) {
-  return DivModNumeric(lhs, rhs, /*is_mod=*/false);
+  return DivModNumeric(lhs, rhs, false);
 }
-
 StatusOr<Numeric128> Numeric128::Mod(const Numeric128& lhs,
                                      const Numeric128& rhs) {
-  return DivModNumeric(lhs, rhs, /*is_mod=*/true);
+  return DivModNumeric(lhs, rhs, true);
 }
-
 StatusOr<Numeric128> Numeric128::Negate() const {
   return CheckedU256Result(!IsNegative(), {0, AbsU128(*this)}, scale_,
                            "negation");
 }
-
 StatusOr<Numeric128> Numeric128::Abs() const {
   return !IsNegative() ? StatusOr<Numeric128>(*this) : Negate();
 }
-
 StatusOr<Numeric128> Numeric128::Floor() const {
-  return FloorOrCeil(*this, /*ceil_mode=*/false);
+  return FloorOrCeil(*this, false);
 }
-
 StatusOr<Numeric128> Numeric128::Ceil() const {
-  return FloorOrCeil(*this, /*ceil_mode=*/true);
+  return FloorOrCeil(*this, true);
 }
-
 StatusOr<Numeric128> Numeric128::Trunc(int64_t digits) const {
-  return TruncOrRound(*this, digits, /*round=*/false);
+  return TruncOrRound(*this, digits, false);
 }
-
 StatusOr<Numeric128> Numeric128::Round(int64_t digits) const {
-  return TruncOrRound(*this, digits, /*round=*/true);
+  return TruncOrRound(*this, digits, true);
 }
 
 int Numeric128::Compare(const Numeric128& lhs, const Numeric128& rhs) noexcept {
@@ -576,14 +531,13 @@ int Numeric128::Compare(const Numeric128& lhs, const Numeric128& rhs) noexcept {
 int Numeric128::CompareWithInt64(int64_t v) const noexcept {
   return Compare(*this, FromInt64(v, 0));
 }
-
 int Numeric128::CompareWithUint64(uint64_t v) const noexcept {
   return Compare(*this, FromUint64(v, 0));
 }
 
 int Numeric128::CompareWithDouble(double d) const noexcept {
   if (std::isnan(d) || std::isinf(d)) {
-    return std::isnan(d) || d < 0 ? 1 : -1;  // NaN sorts before all numbers.
+    return std::isnan(d) || d < 0 ? 1 : -1;
   }
   const int my_sign = Sign(), d_sign = d > 0.0 ? 1 : (d < 0.0 ? -1 : 0);
   if (my_sign != d_sign || d_sign == 0) {
@@ -624,11 +578,10 @@ uint64_t Numeric128::Hash() const noexcept {
 }
 
 std::string Numeric128::ToString() const {
-  return FormatNumericDecimal(*this, /*keep_zeros=*/false);
+  return FormatNumericDecimal(*this, false);
 }
-
 std::string Numeric128::ToPgText() const {
-  return FormatNumericDecimal(*this, /*keep_zeros=*/true);
+  return FormatNumericDecimal(*this, true);
 }
 
 double Numeric128::ToDouble() const {
@@ -642,16 +595,14 @@ double Numeric128::ToDouble() const {
 }
 
 StatusOr<int64_t> Numeric128::TryToInt64() const {
-  if (const auto v = NumericToInt64Impl(*this, /*exact=*/false)) {
+  if (const auto v = NumericToInt64Impl(*this, false)) {
     return *v;
   }
   return InvArg("NUMERIC out of range for INT64: " + ToString());
 }
-
 std::optional<int64_t> Numeric128::TryToExactInt64() const noexcept {
-  return NumericToInt64Impl(*this, /*exact=*/true);
+  return NumericToInt64Impl(*this, true);
 }
-
 std::optional<uint64_t> Numeric128::TryToExactUint64() const noexcept {
   const auto mag = IsNegative() ? std::nullopt : ScaleToWholeU128(*this, true);
   if (!mag.has_value() || *mag > std::numeric_limits<uint64_t>::max()) {
@@ -666,7 +617,6 @@ void Numeric128::SerializeTo(char* dst) const noexcept {
   std::memcpy(dst, raw.data(), sizeof(raw));
   dst[16] = static_cast<char>(scale_);
 }
-
 void Numeric128::Serialize(std::string* out) const {
   const size_t old_size = out->size();
   out->resize(old_size + kSerializedSize);

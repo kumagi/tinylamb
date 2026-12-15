@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_FUNCTION_CALL_EXPRESSION_HPP
 #define TINYLAMB_FUNCTION_CALL_EXPRESSION_HPP
@@ -34,41 +20,22 @@ class EvaluationContext;
 
 std::string UnicodeUpper(std::string_view value);
 std::string UnicodeLower(std::string_view value);
-// Comparison-oriented full case folding (NORMALIZE_AND_CASEFOLD): diverges
-// from lowercase for the sharp-s/final-sigma/micro-sign/ligature entries and
-// falls back to lowercase everywhere else.
 std::string UnicodeCaseFold(std::string_view value);
-// True when `value` contains a combining diacritical mark (U+0300..U+036F),
-// i.e. text that NFC/NFKC would have to compose.  NORMALIZE uses it to
-// reject decomposed input instead of returning silently mis-normalized text.
 bool UnicodeContainsCombiningDiacritical(std::string_view value);
 std::string UnicodeInitcap(std::string_view value, std::string_view delimiters,
                            bool has_delimiters);
 std::string FormatFloatingForPrintf(double value, char specifier, int precision,
                                     bool alternate_form = false);
-
-// Splits a JSON object body into top-level key / raw-value-text pairs.
+bool TryRoundSignedInt64(int64_t v, int64_t digits, bool truncate,
+                         int64_t* out) noexcept;
 std::vector<std::pair<std::string, std::string>> SplitJsonObjectMembers(
     const std::string& body);
-
-// Parses one JSON scalar/object/array token into a Value.
 bool JsonTextToValue(std::string_view text, Value* parsed);
-
-// Encodes an evaluated value as struct-member JSON text (strings quoted and
-// escaped, numbers bare, nested objects/arrays embedded verbatim).
 [[nodiscard]] StatusOr<std::string> TryEncodeStructMemberJson(
     const Value& value);
-// EXC-SHIM: deprecated throwing wrapper (common/exc_shim.hpp).
 std::string EncodeStructMemberJson(const Value& value);
 
-// Builtin dispatch over already-evaluated arguments. AST evaluation is the
-// semantic reference; plan-layer constant folds and delegated builtins in the
-// executor's detail evaluator call here, though executor/detail still keeps
-// separate copies of several builtins (e.g. FormatTimeZoneOffset,
-// __struct_set, safe_add/safe_subtract/safe_multiply, timezone shifts) that
-// must be kept in sync manually.
 class FunctionCallExpression;
-
 [[nodiscard]] StatusOr<Value> ExecuteFunction(const std::string& name,
                                               const std::vector<Value>& values);
 
@@ -86,13 +53,9 @@ template <typename EvalFn>
       });
 }
 
-// Sets a (possibly dotted) field on a struct-typed JSON text value and
-// returns the rewritten JSON. Missing intermediates are created; a NULL base
-// stays NULL.
 [[nodiscard]] StatusOr<Value> TryStructSetField(const Value& json,
                                                 const std::string& path,
                                                 const Value& new_value);
-// EXC-SHIM: deprecated throwing wrapper (common/exc_shim.hpp).
 Value StructSetField(const Value& json, const std::string& path,
                      const Value& new_value);
 

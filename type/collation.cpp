@@ -92,7 +92,6 @@ constexpr int Cmp3(T a, T b) noexcept {
   return static_cast<int>(a > b) - static_cast<int>(a < b);
 }
 
-// T4487: 8-byte SWAR ASCII-only case-folded comparison (unsigned byte order).
 int CompareAsciiCi(std::string_view left, std::string_view right) noexcept {
   const size_t n = std::min(left.size(), right.size());
   size_t i = 0;
@@ -131,7 +130,6 @@ void RegisterComplianceEnumRanks(EnumSpan ranked_members) {
   (void)InstallEnumRanks(ranked_members);
 }
 void ClearComplianceEnumRanks() { (void)InstallEnumRanks({}); }
-
 ScopedComplianceEnumRanks::ScopedComplianceEnumRanks(EnumSpan ranked_members)
     : previous_(InstallEnumRanks(ranked_members)) {}
 ScopedComplianceEnumRanks::~ScopedComplianceEnumRanks() {
@@ -176,7 +174,6 @@ std::string_view CollationName(Collation collation) {
 }
 
 Collation CollationFromName(std::string_view spec) {
-  // Physical-property names are lenient: unknown non-empty specs fold (CI).
   return spec.empty()
              ? Collation::kNone
              : CollationOfSpec(spec).value_or(Collation::kCaseInsensitive);
@@ -192,7 +189,6 @@ std::optional<Collation> CollationOfSpec(std::string_view spec) {
 Collation ResolveCollation(const Value& left, const Value& right) {
   return ResolveCollation(CollationOf(left), CollationOf(right));
 }
-// ASCII-only case fold (A-Z -> a-z); non-ASCII bytes keep UTF-8 byte order.
 std::string FoldCaseForCollation(std::string_view s) { return AsciiToLower(s); }
 
 Value ApplyCollation(const Value& value, Collation collation) {
@@ -220,7 +216,6 @@ int CompareVarCharForOrderBy(std::string_view left, std::string_view right,
       return Cmp3(lr, rr);
     }
     if (lr >= 0 || rr >= 0) {
-      // Compare synthetic key (prefix + rank byte) vs raw bytes without alloc.
       const int rank = lr >= 0 ? lr : rr;
       assert(rank >= 0 && rank <= 127);
       const std::string_view raw = lr >= 0 ? right : left, pfx = t->prefix;
@@ -260,7 +255,7 @@ bool EqualUnderCollation(const Value& left, const Value& right) {
     const std::string_view r = right.value.varchar_value;
     return l.size() == r.size() && CompareAsciiCi(l, r) == 0;
   }
-  return left == right;  // Canonicalizes FLOAT64 NaN and -0.0/+0.0.
+  return left == right;
 }
 
 Status SortKeyOrder::Observe(const Value& value) {

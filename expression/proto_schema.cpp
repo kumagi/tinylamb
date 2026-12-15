@@ -1,6 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "expression/proto_schema.hpp"
 
 #include <algorithm>

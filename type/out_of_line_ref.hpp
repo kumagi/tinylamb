@@ -1,19 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_OUT_OF_LINE_REF_HPP
 #define TINYLAMB_OUT_OF_LINE_REF_HPP
 
@@ -33,10 +18,7 @@
 
 namespace tinylamb {
 
-// Immutable 128-bit identifier for an out-of-line BYTES/VARCHAR value stored
-// in the DB's chunked blob store. No file offset, segment ID, or generation
-// number is embedded in the ID; physical placement is resolved via the store's
-// generation directory.
+// 128-bit identifier for an out-of-line BYTES/VARCHAR value in the blob store.
 struct OutOfLineValueId {
   static constexpr size_t kByteSize = 16;
 
@@ -45,11 +27,9 @@ struct OutOfLineValueId {
   [[nodiscard]] bool IsZero() const noexcept {
     return std::ranges::all_of(bytes, [](uint8_t byte) { return byte == 0; });
   }
-
   [[nodiscard]] std::string ToRawBytes() const {
     return {reinterpret_cast<const char*>(bytes.data()), kByteSize};
   }
-
   [[nodiscard]] static bool FromRawBytes(std::string_view raw,
                                          OutOfLineValueId* out) noexcept {
     if (raw.size() != kByteSize || out == nullptr) {
@@ -58,7 +38,6 @@ struct OutOfLineValueId {
     std::memcpy(out->bytes.data(), raw.data(), kByteSize);
     return true;
   }
-
   [[nodiscard]] std::string ToHex() const {
     static constexpr std::string_view kHex = "0123456789abcdef";
     std::string out(kByteSize * 2, '0');
@@ -75,8 +54,7 @@ struct OutOfLineValueId {
 
 struct OutOfLineValueIdHash {
   size_t operator()(const OutOfLineValueId& id) const noexcept {
-    uint64_t lo = 0;
-    uint64_t hi = 0;
+    uint64_t lo = 0, hi = 0;
     std::memcpy(&lo, id.bytes.data(), sizeof(lo));
     std::memcpy(&hi, id.bytes.data() + sizeof(lo), sizeof(hi));
     return static_cast<size_t>(SplitMix64Finalizer(
@@ -84,9 +62,7 @@ struct OutOfLineValueIdHash {
   }
 };
 
-// One entry in a row image's out-of-line reference table.
-// On-disk wire format (26 bytes, big-endian integers):
-//   [column: u16][id: 16B][logical_length: u64]
+// Wire format (26B): [column: u16][id: 16B][logical_length: u64].
 struct OutOfLineRef {
   static constexpr size_t kWireBytes =
       sizeof(slot_t) + OutOfLineValueId::kByteSize + sizeof(uint64_t);
@@ -98,21 +74,8 @@ struct OutOfLineRef {
   bool operator==(const OutOfLineRef&) const = default;
 };
 
-// Row format extension constants.
-//
-// Normative invariant for kRowExtHeaderSentinel (0x8000):
-//   Inline v1 row header (2B BE slot_t):
-//     bit 15 (0x8000): kRowNullBitmapFlag (null bitmap present).
-//     bits 0..14 (0x7FFF): column_count in [0, 32767].
-//   Valid table schemas require 1 <= column_count < 0x8000 (32,767 max
-//   columns, i.e., column_count <= kRowColumnCountMask). Because a 0-column
-//   row can never contain a NULL column, the header word
-//   (kRowNullBitmapFlag | 0) == 0x8000 never occurs in any v1 inline row
-//   image (an empty 0-column inline row encodes as 0x0000).
-//   Therefore 0x8000 is unambiguously reserved as the versioned extended-row
-//   header sentinel:
-//     [0x8000: u16][ext_version: u8 = 1][encoded_count: u16][optional nullmap]
-//     [ref_count: u16][ref_count * OutOfLineRef][inline payloads...]
+// 0x8000 is unambiguous as the extended-row sentinel because valid schemas have
+// >= 1 column (and a 0-column row has no NULL bitmap).
 inline constexpr slot_t kRowNullBitmapFlag = slot_t{1} << 15;
 inline constexpr slot_t kRowColumnCountMask =
     static_cast<slot_t>(~kRowNullBitmapFlag);
@@ -123,16 +86,12 @@ static_assert(kRowColumnCountMask == 0x7FFF);
 static_assert(kRowExtHeaderSentinel == 0x8000);
 static_assert((kRowExtHeaderSentinel & kRowColumnCountMask) == 0);
 
-// Inline 16-bit length prefix ceiling (65,535 bytes).
 inline constexpr size_t kOutOfLineInlineMaxBytes =
     std::numeric_limits<bin_size_t>::max();
-// Initial single-value logical ceiling for out-of-line BYTES/VARCHAR (64 MiB).
 inline constexpr size_t kMaxOutOfLineValueBytes = size_t{64} << 20;
-// Default chunk target size (16 KiB).
 inline constexpr uint32_t kOutOfLineDefaultChunkBytes = 16384;
 
-// Abstract read-only resolver passed down into Row deserializers so type/
-// stays independent of page/ and transaction/ (preserving the layer DAG).
+// Abstract read-only resolver so type/ stays independent of page/transaction.
 class OutOfLineResolver {
  public:
   virtual ~OutOfLineResolver() = default;

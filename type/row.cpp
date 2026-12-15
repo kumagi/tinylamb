@@ -1,19 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "type/row.hpp"
 
 #include <algorithm>
@@ -95,7 +80,6 @@ size_t WriteRowHdr(const std::vector<Value>& vs, char* dst, bool check_ext) {
 inline bool IsNullBit(const char* bmp, size_t col) noexcept {
   return (bmp[col / 8] & static_cast<char>(1U << (col % 8))) != 0;
 }
-
 inline void ClearSlot(Value& v) {
   if (!v.IsNull()) {
     v = Value{};
@@ -375,13 +359,12 @@ Status PeekVal(const char* s, size_t max, size_t& off, VT vt, size_t d = 0) {
       continue;
     }
     RETURN_IF_FAIL(Need(max - off, 1, "truncated type byte"));
-    const auto enc = static_cast<uint8_t>(s[off++]);
-    const auto rvt = static_cast<uint8_t>((enc & 7U) | ((enc & 0x40U) >> 3));
-    if ((enc & 0x80U) != 0U || ((enc >> 3U) & 7U) > 5 ||
-        rvt > static_cast<uint8_t>(VT::kNumeric)) {
+    VT rvt = VT::kNull;
+    uint8_t coll = 0;
+    if (!DecodeValueTag(static_cast<uint8_t>(s[off++]), &rvt, &coll)) {
       return Corrupt("invalid container element tag");
     }
-    RETURN_IF_FAIL(PeekVal(s, max, off, static_cast<VT>(rvt), d + 1));
+    RETURN_IF_FAIL(PeekVal(s, max, off, rvt, d + 1));
   }
   return Status::kSuccess;
 }
@@ -619,19 +602,16 @@ Status Row::CheckSerializable() const { return CheckSer(values_, nullptr); }
 Status Row::CheckLogicalSerializable(const Schema& sc) const {
   return CheckSer(values_, &sc);
 }
-
 bool Row::HasOutOfLineRefs(std::string_view image) noexcept {
   const char* p = image.data();
   return image.size() >= sizeof(slot_t) && ReadSlot(p) == kRowExtHeaderSentinel;
 }
-
 StatusOr<std::vector<OutOfLineRef>> Row::ExtractOutOfLineRefs(
     std::string_view image, const Schema& sc) {
   RowHdr h;
   RETURN_IF_FAIL(ParseBoundedHdr(image, &sc, nullptr, &h));
   return std::move(h.refs);
 }
-
 size_t Row::SizeWithOutOfLine(const std::vector<OutOfLineRef>& refs) const {
   if (refs.empty()) {
     return Size();
@@ -669,39 +649,32 @@ StatusOr<size_t> Row::TryDeserializeWithResolver(
     std::string_view src, const Schema& sc, const OutOfLineResolver* resolver) {
   return DecRes<kFull>(src, values_, &sc, nullptr, nullptr, resolver);
 }
-
 StatusOr<size_t> Row::TryDeserializeProjectedWithResolver(
     std::string_view src, const Schema& sc, const std::vector<slot_t>& columns,
     const OutOfLineResolver* resolver) {
   return DecRes<kProj>(src, values_, &sc, nullptr, &columns, resolver);
 }
-
 StatusOr<size_t> Row::TryDeserializeSparseWithResolver(
     std::string_view src, const Schema& sc, const std::vector<slot_t>& columns,
     const OutOfLineResolver* resolver) {
   return DecRes<kSparse>(src, values_, &sc, nullptr, &columns, resolver);
 }
-
 StatusOr<size_t> Row::TryDeserializePlannedWithResolver(
     std::string_view src, const RowDecodePlan& plan,
     const OutOfLineResolver* resolver) {
   return DecRes<kPlan>(src, values_, nullptr, &plan, nullptr, resolver);
 }
-
 StatusOr<size_t> Row::TryDeserialize(const char* src, const Schema& sc) {
   return DecRow<kFull>(src, 0, values_, &sc);
 }
-
 StatusOr<size_t> Row::TryDeserializeProjected(
     const char* src, const Schema& sc, const std::vector<slot_t>& columns) {
   return DecRow<kProj>(src, 0, values_, &sc, nullptr, &columns);
 }
-
 StatusOr<size_t> Row::TryDeserializeSparse(const char* src, const Schema& sc,
                                            const std::vector<slot_t>& columns) {
   return DecRow<kSparse>(src, 0, values_, &sc, nullptr, &columns);
 }
-
 StatusOr<size_t> Row::TryDeserializePlanned(const char* src,
                                             const RowDecodePlan& plan) {
   return DecRow<kPlan>(src, 0, values_, nullptr, &plan);

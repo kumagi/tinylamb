@@ -1,19 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_TYPE_HPP
 #define TINYLAMB_TYPE_HPP
 
@@ -25,15 +10,8 @@
 
 namespace tinylamb {
 
-// Issue 1314: TypeTag carries TWO domains in one enum.  The first entries
-// (kInvalid .. kArray) plus kBytes and kNumeric (appended after kLambdaExp to
-// preserve persisted enum values) are SQL TYPE tags -- what
-// tinylamb::Type::GetType() reports.  The k*Exp entries (kBinaryExp ..
-// kLambdaExp) are EXPRESSION NODE KINDS -- what ExpressionBase::NodeKind()
-// (legacy alias Type()) reports.  The value domain of an expression is a
-// ValueType (type/value.hpp), and ExpressionBase::ResultType() returns a
-// tinylamb::Type.  When dispatching, pick the accessor by intent: NodeKind()
-// for tree shape, ResultType() / ValueType for data types.
+// Holds SQL type tags (kInvalid..kArray, kBytes, kNumeric) and expression
+// node kinds (kBinaryExp..kLambdaExp).
 enum class TypeTag : uint8_t {
   kInvalid,
   kInteger,
@@ -74,8 +52,7 @@ class Type {
   [[nodiscard]] std::string ToString() const;
 
   friend Encoder& operator<<(Encoder& e, const Type& t) {
-    e << static_cast<uint8_t>(t.type_);
-    return e;
+    return e << static_cast<uint8_t>(t.type_);
   }
 
   friend Decoder& operator>>(Decoder& d, Type& t) {
