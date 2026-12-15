@@ -71,13 +71,16 @@ Namespace `relational_detail`. Promotion to a real layer is an open item.
   `IncrementalSortSource`, `OocMergeJoinSource`, `OocBandJoinSource`,
   `OocRecursiveCteSource`, `OocApplySource`, etc.).
 - `radix_pack_helpers.hpp` — radix/pack helpers for columnar batch processing.
+- `query_memory.{hpp,cpp}`, `spill_file.{hpp,cpp}`, `hash_join_mode.hpp` —
+  legacy `QueryMemoryBudget`, per-operator `SpillFile`, and `HashJoinMode` enum
+  (moved from `executor/` in Wave 10 so `plan/` and `executor/detail/` access
+  them without upward edges).
 
 ## Layering notes
 
-- `executor/detail/* -> executor/*` (detail → executor body) is allowlisted
-  — do not add new edges; put shared code here, not in `executor/`
-  headers.
-- `executor/detail/* -> query/statement.hpp` is V3' debt: the statement IR
-  lives above its readers. Read-only use only.
+- `executor/detail/* -> executor/*` (detail → executor body) is allowlisted (3
+  remaining edges) — do not add new edges; put shared code here, not in
+  `executor/` headers. (Former V3' `executor/detail/* -> query/statement.hpp`
+  debt was resolved in Wave 10 when `statement.hpp` moved to `expression/`.)
 
 Test via: `./build/relational_regression_test`, `relational_extra_test`.

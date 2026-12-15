@@ -28,11 +28,12 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   `InjectWindowFrameExclusions`) syntax.
 - `googlesql_ast.{hpp,cpp}` + `googlesql_ast_visitor.{hpp,cpp}` — AST dump to
   Statement IR. Missing set-operation text is recovered from source byte ranges.
-- `statement.hpp` — statement types and `SelectStatement`, `SelectSource`,
-  `JoinType`, `SetOperationTree`. No `kExplain`: **EXPLAIN [ANALYZE] is a
-  Prepare-level string prefix for SELECT/WITH and DML
-  (INSERT/UPDATE/DELETE/MERGE)**, rejected for other statements without
-  executing them.
+- `../expression/statement.hpp` — statement types and `SelectStatement`,
+  `SelectSource`, `JoinType`, `SetOperationTree` (moved from `query/` in
+  Wave 10 so `plan/` and `executor/` depend downward without layering debt). No
+  `kExplain`: **EXPLAIN [ANALYZE] is a Prepare-level string prefix for
+  SELECT/WITH and DML (INSERT/UPDATE/DELETE/MERGE)**, rejected for other
+  statements without executing them.
 - `plan_cache.hpp`, `sql_template.{hpp,cpp}` — fingerprint/literal binding.
   SELECT/UPDATE/DELETE retain parameter slots and rebind on replay. A SELECT
   replay slower than 50 ms and eight times its first replay is replanned.
@@ -42,8 +43,8 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   from the compiled-plan cache. Plans based on measured
   clustered order (`AnyResolvedTableHasClusteredOrder`) must not be cached:
   row mutation can invalidate the order proof and any folded LIMIT/sort.
-- `query_data.{hpp,cpp}` — optimizer input, compiled into `tinylamb_executor`
-  for the plan → query_data edge. `join_reduction.*` simplifies joins.
+- `../plan/query_data.{hpp,cpp}` — optimizer input, moved from `query/` into
+  `plan/` (`tinylamb_executor`) in Wave 10. `join_reduction.*` simplifies joins.
 - **Template-cache contract.** The parsed-tree cache (`FindTemplate` /
   `RememberTemplate` in `sql_engine.cpp`, keyed by the literal-free
   fingerprint) replays through `SqlTemplate::BindSelect`, which must rebuild
@@ -70,10 +71,9 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
 
 ## Before adding syntax
 
-New syntax = frontend parse + `statement.hpp` shape + engine route (+ plan
-node if it needs optimizing). Watch the V3' debt: readers of
-`query/statement.hpp` from `plan/`+`executor/` are allowlisted, not a pattern
-to copy.
+New syntax = frontend parse + `expression/statement.hpp` shape + engine route
+(+ plan node if it needs optimizing). V3' debt was resolved in Wave 10 when
+`statement.hpp` moved to `expression/statement.hpp`.
 
 ## DML contracts
 
@@ -130,7 +130,7 @@ ordinal (`ORDER BY 1 COLLATE 'spec'`) keeps its collator across the deferred
 ordinal resolution. Without that the clause parsed but silently ordered binary,
 and an unresolved ordinal left a constant key that ordered nothing.
 
-`query/statement.hpp` records set-operation column matching per pair: the
+`expression/statement.hpp` records set-operation column matching per pair: the
 visitor turns `BY NAME` / `STRICT CORRESPONDING` into `SetOperationMatch::by_name`,
 plain `CORRESPONDING` into `corresponding`, and an `ON/BY (col_list)` into
 `columns`, then hands the match to the `AddSetOperation` that introduces the

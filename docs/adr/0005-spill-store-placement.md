@@ -6,7 +6,7 @@ Status: accepted（2026-11-16 決定、2026-11-17 P2 実装済み: `common/spill
 
 ## 背景
 
-- 現行の `SpillFile`（`executor/spill_file.hpp`）は 1 インスタンスにつき 1 ファイルを開き、
+- 現行の `SpillFile`（`executor/detail/spill_file.hpp`）は 1 インスタンスにつき 1 ファイルを開き、
   行（`Row`）単位で読み書きする。ランやパーティションが増えるとファイル記述子が足りなくなる。
 - 元の設計（`ooca.md`）はスピル管理を `executor/detail/` に置いたが、同じ設計で
   `transaction/`（書き込みセット、未コミットページ）、`table/`、`page/`（LSM のコンパクション）

@@ -2,7 +2,8 @@
 
 Memo + transformation/implementation rules. `plan/` holds logical plan info;
 concrete `EmitExecutor` bodies live in `executor/relational_factory.cpp`
-(V4 split — see `executor/AGENTS.md`).
+(see `executor/AGENTS.md`; `hash_join_mode.hpp` moved to `executor/detail/` in
+Wave 10, resolving V4 layering debt).
 
 ## Key files
 
@@ -107,7 +108,7 @@ concrete `EmitExecutor` bodies live in `executor/relational_factory.cpp`
   thresholding uses `QueryMemoryBudget::Global().Limit()` and
   `RuleContext::operator_memory_budget_bytes` (`ShouldUseHybridHashJoinForPlan`),
   avoiding non-deterministic `Used()` heuristics while retaining only the
-  `HashJoinMode` enum from `executor/hash_join_mode.hpp`.
+  `HashJoinMode` enum from `executor/detail/hash_join_mode.hpp`.
 - `rpt_transfer_pass.{hpp,cpp}` — RPT semi-join transfer pass dispatches over
   `PlanBase::NodeKind()` across all 35 `PlanKind`s, guards `Interval` /
   `Collation` / `TextDomain` compatibility, and uses `ProductPlan::BuildLeft()`.
@@ -172,8 +173,9 @@ concrete `EmitExecutor` bodies live in `executor/relational_factory.cpp`
   `product_plan.cpp`, so both never disagree). Neither layer names a filter or
   reduction shape — that is an executor decision.
 - `optimizer.{hpp,cpp}` (`Optimizer/OptimizerOptions`) — entry point; reads
-  `query/query_data` and (read-only, allowlisted V3') `query/statement.hpp`
-  for decorrelation analysis. Execution stays in `subquery_runtime`.
+  `plan/query_data.{hpp,cpp}` (moved from `query/` in Wave 10) and
+  `expression/statement.hpp` for decorrelation analysis. Execution stays in
+  `subquery_runtime`.
 
 ## Normative doc
 
@@ -186,13 +188,11 @@ Execution note: `SqlEngine` lowers non-grouped physical `Plan`s via
 routes); retired physical `Plan` nodes calling `PlanBase::EmitExecutor` in
 `executor/relational_factory.cpp` likewise delegate through `EmitViaPipeline`.
 
-Remaining allowlisted edges: `plan/* -> query/query_data.hpp` (same CMake
-target), `plan/{product_plan,implementation_rules}.cpp ->
-executor/hash_join_mode.hpp` (`HashJoinMode` enum), and `plan/* ->
-query/statement.hpp`; `plan/implementation_rules.cpp ->
-executor/detail/scan_filter.hpp` is a legal downward plan-to-relational
-dependency, not an allowlisted violation. `JoinKind` lives in
-`common/join_kind.hpp`.
+Layering status (Wave 10): **zero** allowlisted upward edges remain from
+`plan/`. `plan/query_data.hpp` (same layer), `executor/detail/hash_join_mode.hpp`
+(`HashJoinMode` enum), `expression/statement.hpp`, and
+`executor/detail/scan_filter.hpp` are all intra-layer or downward dependencies.
+`JoinKind` lives in `common/join_kind.hpp`.
 
 Test: `./build/plan_test`, `optimizer_test` (`optimizer_test_part*.cpp`),
 `cascades_test` (`cascades_test_part*.cpp`),

@@ -5,8 +5,8 @@ serializes through here; depends only on `common/`.
 
 ## Key files
 
-- `value.{hpp,cpp}` (+ `value_type.hpp`, zero-dependency enum header
-  also included from `common/`) — `ValueType{kNull/kInt64/kVarChar/kDouble/
+- `value.{hpp,cpp}` (+ `common/value_type.hpp`, zero-dependency enum header
+  moved from `type/` in Wave 10) — `ValueType{kNull/kInt64/kVarChar/kDouble/
   kDate/kArray/kBytes/kStruct/kNumeric}`, bounded `OwnedValuePayload` / `Value::IsVector()`, type-safe operators, `Serialize` / memcomparable encoding
   (index-key ordering), `CompareForOrderBy` (the ORDER BY total order).
 - `numeric.{hpp,cpp}` — exact decimal `INT128` numeric representation and arithmetic.

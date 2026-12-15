@@ -10,10 +10,11 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   `FORBIDDEN_PATTERNS` edges (currently `expression/* -> database/*`)
   regardless of rank or allowlist. Exempts `build*`, `benchmark/`,
   `main.cpp`, `*_test*`/`*_fuzzer*`/`*_benchmark.*` — except the nine fuzzer
-  harnesses in `PRODUCTION_FUZZERS`, which CMake builds into `tinylamb_sql`.
-  Accepted debt lives in
-  `DEFAULT_ALLOWLIST` (V3'/V4 markers + structural edges) — **pay it down
-  by deleting lines, never extend it without rethinking placement**.
+  harnesses in `PRODUCTION_FUZZERS` (built into `tinylamb_fuzz_lib` in
+  `CMakeLists.txt`). Accepted debt lives in
+  `DEFAULT_ALLOWLIST` (13 remaining structural edges; V3'/V4 debt resolved in
+  Wave 10) — **pay it down by deleting lines, never extend it without
+  rethinking placement**.
   Options: `--root DIR`, `--allowlist FILE`.
 - `check_ooc_invariants.py` — OOC static invariant lint. Enforces allowlists on
   forced memory reservations (`ReserveForced`/`AddForced`), unconditional

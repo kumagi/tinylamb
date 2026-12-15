@@ -265,8 +265,8 @@ physical plans into a DAG of Out-of-Core spillable pipeline stages via
 [`ooca-v2.md`](ooca-v2.md) and
 [`docs/environment_variables.md`](docs/environment_variables.md).
 
-**Statement AST:** SQL DML/SELECT shapes live in `query/statement.hpp`
-(executor-side code includes it directly).
+**Statement AST:** SQL DML/SELECT shapes live in `expression/statement.hpp`
+(moved from `query/` in Wave 10 so planner and executor layers depend downward).
 
 **Layer libraries:** `tinylamb_core` is an INTERFACE aggregate over
 `tinylamb_common` → … → `tinylamb_executor` (see `CMakeLists.txt`). Production

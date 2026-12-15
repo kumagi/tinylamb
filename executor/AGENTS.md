@@ -13,9 +13,12 @@ Callers that mix row-at-a-time and batch fetching on one executor must use
 `NextBatchDraining()`, which drains the `Next()` buffer first so buffered rows
 are never skipped. Morsel-driven parallel scans/joins/aggregations with disk
 spilling.
-CMake target `tinylamb_executor` also covers `plan/`, `executor/detail/`, and
-`query/query_data.cpp` — cross-include inside that set is build-free, but
-`check_layering.py` still ranks them.
+CMake target `tinylamb_executor` covers `plan/`, `executor/detail/`, and
+`executor/` (including `plan/query_data.cpp`) — cross-include inside that set
+is build-free, but `check_layering.py` still ranks them. `data_chunk`,
+`selection_vector`, and `zone_map` moved to `expression/` (`tinylamb_expression`),
+and `query_memory`, `spill_file`, and `hash_join_mode.hpp` moved to
+`executor/detail/` in Wave 10.
 
 ## Key files
 
@@ -32,8 +35,8 @@ CMake target `tinylamb_executor` also covers `plan/`, `executor/detail/`, and
   in Wave 9b).
 - `foreign_key.{hpp,cpp}` — foreign-key constraint enforcement (including
   OOC `ExternalSorter` verification for bulk DML).
-- Scans: `full_scan`, `index_scan`, `index_only_scan`, `zone_map`,
-  `constant_executor`. The serial `IndexScan` prefetches its upcoming heap pages
+- Scans: `full_scan`, `index_scan`, `index_only_scan`, `constant_executor`
+  (`zone_map` lives in `expression/`). The serial `IndexScan` prefetches its upcoming heap pages
   with a look-ahead cursor (`TINYLAMB_DISABLE_INDEX_SCAN_PREFETCH`); the
   index-only visibility map is `IndexScanIterator::TryReadIndexOnly`. Parallel,
   bitmap, min-max index, and multi-index covering scans lower through
@@ -42,7 +45,7 @@ CMake target `tinylamb_executor` also covers `plan/`, `executor/detail/`, and
   `bitmap_scan`, `multi_index_covering_scan`, `minmax_index` were retired in
   Wave 9b).
 - Joins: `lookup_join`, `late_materialization_join`, `zigzag_join`,
-  `hash_join_mode.hpp` (cost helper). `lookup_join` short-circuits a **point
+  `detail/hash_join_mode.hpp` (cost helper). `lookup_join` short-circuits a **point
   probe on a complete single-value unique key** (`!range_position_`,
   `Index::StoresSingleValue()`, `left_cols.size() == key.size()`): a matching
   candidate is the only row that key can name, so it steps the outer cursor
@@ -58,8 +61,8 @@ CMake target `tinylamb_executor` also covers `plan/`, `executor/detail/`, and
   `parallel_hash_join`, `merge_join`, `parallel_merge_join`,
   `batch_nested_loop_join`, `cross_join`, `apply` were retired in Wave 9b, and
   `JoinKind` lives in `common/join_kind.hpp`).
-- Sort/agg/window/distinct/setop: `skip_scan_distinct`, `spill_file` remain in
-  `executor/`; `SortPlan`, `TopNPlan`, `IncrementalSortPlan`, `AggregationPlan`,
+- Sort/agg/window/distinct/setop: `skip_scan_distinct` remains in `executor/`
+  (`spill_file` moved to `executor/detail/`); `SortPlan`, `TopNPlan`, `IncrementalSortPlan`, `AggregationPlan`,
   grouped aggregates, `DistinctPlan`, `WindowPlan` (backed by
   `detail/window_eval`), and `SetOperationPlan` all lower through
   `PipelineLowering` onto `executor/detail/pipeline/ooc_*.cpp` +
@@ -93,8 +96,9 @@ CMake target `tinylamb_executor` also covers `plan/`, `executor/detail/`, and
   relational route. Regressions: `QueryTest.SqlEngineRecursiveCteNameMatching*`,
   `SqlEngineRecursiveCteJoinUsingFeedsNameMatching`,
   `SqlEngineRecursiveCteReadsSiblingCteInDependencyOrder`.
-- Infra: `data_chunk` (+ `selection_vector`), `query_memory`,
-  `simd_comparison`.
+- Infra: `simd_comparison` (`data_chunk`, `selection_vector`, `zone_map` live in
+  `expression/`; `query_memory`, `spill_file`, `hash_join_mode.hpp` live in
+  `executor/detail/`).
 
 ## Rules for new operators
 
@@ -103,8 +107,6 @@ CMake target `tinylamb_executor` also covers `plan/`, `executor/detail/`, and
    `relational_factory.cpp` (delegating via `EmitViaPipeline` unless implementing
    a streaming scan/source leaf).
 3. Pure batch execution: implement `NextBatch(DataChunk*, size_t)` only (`Next` is a non-virtual row-at-a-time sink adapter on `ExecutorBase` and must not be overridden or called between operators; code that must mix `Next()` and `NextBatch()` uses `NextBatchDraining()`).
-4. `executor/relational.cpp -> query/statement.hpp` is V3' debt — read-only, do
-   not widen.
 
 Test: `./build/executor_test` (`executor_test_part*.cpp`),
 `executor_feature_test` (`executor_feature_test_part*.cpp`),

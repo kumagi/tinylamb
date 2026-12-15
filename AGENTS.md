@@ -19,8 +19,9 @@ contains machine-specific rules and local workflows for this environment.
 Upper layers may include lower layers, never the reverse. Enforced by
 `scripts/check_layering.py` (include-lint). The DAG is **not strict**:
 accepted debt lives in `DEFAULT_ALLOWLIST` inside that script
-(V3'/V4 markers). Shrinking that list is how layering debt gets paid
-off — do not add new allowlist entries without rethinking placement.
+(13 remaining structural edges; V3'/V4 debt was resolved in Wave 10).
+Shrinking that list is how layering debt gets paid off — do not add new
+allowlist entries without rethinking placement.
 
 ```
 common -> type -> storage(page/ + recovery/ + transaction/) -> index
@@ -33,9 +34,10 @@ CMake mapping (`CMakeLists.txt`): `tinylamb_common` … `tinylamb_executor` are
 declared with `tinylamb_add_layer`: `tinylamb_common`, `tinylamb_type`,
 `tinylamb_page` (page+recovery+transaction, one rank), `tinylamb_index`,
 `tinylamb_table` (**includes `index/index_scan_iterator.cpp`** to avoid a
-table<->index cycle), `tinylamb_database`, `tinylamb_expression`,
-`tinylamb_executor` (**plan/ + executor/ + executor/detail/ +
-`query/query_data.cpp`**); `tinylamb_sql` and `tinylamb_postgres_server` are
+table<->index cycle), `tinylamb_database`, `tinylamb_expression` (includes
+`expression/statement.hpp`, `data_chunk`, `selection_vector`, `zone_map`),
+`tinylamb_executor` (**`plan/` + `executor/` + `executor/detail/`**, including
+`plan/query_data.cpp`); `tinylamb_sql` and `tinylamb_postgres_server` are
 plain `add_library` targets.
 
 判定に迷ったら: **下位に置けるものは下位に置く**。詳しくは

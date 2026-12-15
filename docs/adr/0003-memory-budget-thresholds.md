@@ -13,7 +13,7 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
 - RSS による打ち切り: `M` の 87.5%
 - `kStorage` の上限 `min(4 GiB, M/4)`、`kColumnar` の上限 `min(8 GiB, M/2)`（ただし `TINYLAMB_MEMORY_LIMIT_BYTES=auto` で自動スケールされた場合は 4 GiB / 8 GiB キャップを外し、それぞれ `M/4`・`M/2` を使う）、`kQuery` は上限なし
 
-これとは別に `QueryMemoryBudget`（`executor/query_memory.hpp`）がプロセス全体の
+これとは別に `QueryMemoryBudget`（`executor/detail/query_memory.hpp`）がプロセス全体の
 シングルトンとして実行用の上限を持つ。上限が 2 か所にあり、プール間で回収する仕組みが無い。
 強制予約（確保した後で加算する）が非テストコードに 7 箇所ある。
 

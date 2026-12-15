@@ -1,8 +1,7 @@
 # `common/` — Layer 1 foundation (no tinylamb deps)
 
 Generic building blocks for the whole engine. Must not include any upper
-layer (`check_layering.py` enforces; sole exception is the zero-dependency
-enum header `type/value_type.hpp`, allowlisted).
+layer (`check_layering.py` enforces with zero allowlisted edges).
 
 ## Key files
 
@@ -34,7 +33,8 @@ enum header `type/value_type.hpp`, allowlisted).
   primitives, big-endian fixed. Persistence base for WAL, pages, index keys.
 - `log_message.hpp` — `LOG(INFO/WARN/FATAL)` with file:line:func.
 - `crc32c.hpp` — WAL/page checksums.
-- `join_kind.hpp`, `set_operation.hpp`, `byte_stream_fuzzer_util.hpp`.
+- `join_kind.hpp`, `set_operation.hpp`, `value_type.hpp` (zero-dependency enum
+  header moved from `type/` in Wave 10), `byte_stream_fuzzer_util.hpp`.
 - `runtime_filter.{hpp,cpp}` — sound runtime ("dynamic") join filters over one
   INT64/DATE key domain: `ExactSetRuntimeFilter` (information passing),
   `MinMaxRuntimeFilter` (SIP range half), `BloomRuntimeFilter` (SIP membership

@@ -55,14 +55,18 @@ values identical to AST values — it is not a divergence from the reference.
   comparison canonicalization), `proto_text.*`/`proto_schema.*`
   (serialization + `ScopedComplianceEnumOrdering`), `expr_simplify_oracle.*`
   (fuzz oracle).
+- `statement.hpp` — SQL `Statement` / `SelectStatement` / `JoinType` /
+  `SetOperationTree` IR (moved from `query/` in Wave 10 so `plan/` and
+  `executor/` read it downward without layering debt).
+- `data_chunk.{hpp,cpp}`, `selection_vector.{hpp,cpp}`, `zone_map.{hpp,cpp}` —
+  batch chunk representation, validity/selection masks, and block zone maps
+  (moved from `executor/` into `expression/` / `tinylamb_expression` in
+  Wave 10 so `BytecodeColumnView`/`BytecodeColumnSink`, `table/`, and `plan/`
+  depend downward cleanly with zero allowlisted edges).
 
 ## Rules for new operators
 
 AST first, then Bytecode, then (only if INT64-narrow) JIT. Run
 `differential_test`, `bytecode_test`, `jit_test`, `rewrite_test`,
-`expression_test`, `function_call_test`.
-
-Note: `expression/bytecode.* -> executor/data_chunk.hpp` is an allowlisted
-edge. `BytecodeColumnView`/`BytecodeColumnSink` are currently coupled to `DataChunk`'s
-types, so this is a live dependency rather than a merely hypothetical one; it
-remains a separation candidate for a future refactor. Do not add more.
+`expression_test`, `function_call_test` (and `executor/data_chunk_test.cpp`
+for `DataChunk` / `SelectionVector` / `ZoneMap`).
