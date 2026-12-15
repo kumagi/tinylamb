@@ -172,7 +172,7 @@ SQL の結果順は `ORDER BY` がなければ保証されない。それでも�
 
 各演算子は計画木を表示する `Dump` / `Explain` を持つ。説明出力は結果計算とは独立しており、子の構造、結合種別、利用索引、整列キー、推定行数などを観察するためのものになる。
 
-推定行数と実測行数のずれは q-error（q 誤差）で表せる。現在、`EXPLAIN ANALYZE`（`query/sql_engine_statements.cpp`）と `PipelineExecutionMetrics` / `PipelineContext`（`executor/detail/pipeline/pipeline_ir.hpp`）が `Planning Time`、`Actual Rows`、`Execution Time`、`Buffer Pool`（hits/misses）、`Memory`（プール別使用量・RSS 差分）、`OOC`（`op_peak`・`spill_bytes`・`spill_ops`・`max_depth`・`skew_fallbacks`・`reclaim_calls`）、`effective_dop`、`PaxJit` 要約を記録・出力している（物理計画木の各演算子ノード単体ごとの実測行数プローブは一部に留まる）。推定行数と `Actual Rows` による物理アルゴリズム選択の検証には次の式を使える。
+推定行数と実測行数のずれは q-error（q 誤差）で表せる。現在、`EXPLAIN ANALYZE`（`query/sql_engine_statements.cpp`）と `PipelineExecutionMetrics` / `PipelineContext`（`executor/detail/pipeline/pipeline_ir.hpp`）が `Planning Time`、`Actual Rows`、`Execution Time`、`Buffer Pool`（hits/misses）、`Memory`（プール別使用量・RSS 差分）、`OOC`（`op_peak`・`spill_bytes`・`spill_ops`・`max_depth`・`skew_fallbacks`・`reclaim_calls`）、`effective_dop` を記録・出力している（物理計画木の各演算子ノード単体ごとの実測行数プローブは一部に留まる）。推定行数と `Actual Rows` による物理アルゴリズム選択の検証には次の式を使える。
 
 ```text
 q-error = max(actual, estimated) / min(actual, estimated), when both are positive.
@@ -181,10 +181,9 @@ If both are zero, q-error = 1; if exactly one is zero, q-error is unbounded.
 
 1 に近いほど推定が良く、大きいほど過大・過小推定が深刻である。
 
-## 12. パイプライン実行と OOC シンク（現在の既定経路）
+## 12. パイプライン実行と OOC シンク（現在の統合実行経路）
 
-`TINYLAMB_EXEC_ENGINE` が未設定または `!= legacy` の場合、`SqlEngine` は旧 `PlanBase::EmitExecutor` 木（Volcano プル型）を直接組み立てる代わりに、以下の 2 系統の既定経路を使用する（最上位は引き続き `ExecutorBase::NextBatch` 互換のプルカーソルとして公開される）。
+`SqlEngine` は（旧 `TINYLAMB_EXEC_ENGINE=legacy` の Volcano プル型演算子群および `ColumnarTlcsScanExecutor` は Wave 9b で削除済みのため）以下のパイプライン実行経路を使用する（最上位は引き続き `ExecutorBase::NextBatch` 互換のプルカーソルとして公開され、`executor/relational_factory.cpp` の旧物理 `Plan::EmitExecutor` も `EmitViaPipeline` 経由で `PipelineLowering::LowerToExecutor` に合流する）。
 
-- **パイプライン低下 (`PipelineLowering` / `TryLowerGroupedStatementToPipeline`（grouped 低下の入口関数）)**: `executor/pipeline_lowering.hpp` と `query/grouped_pipeline_lowering.hpp` が物理 `Plan` 木を `PipelineGraph`（`executor/detail/pipeline/pipeline_ir.hpp`）のステージ DAG へ変換する。ストリーミング葉（`FullScan`、`IndexScan` 等）は `StreamingExecutorSource` としてバッファなしで供給し、ブロッキング演算子は `executor/detail/pipeline/ooc_*.cpp` の OOC シンク/ソース（`OocSortSink`, `OocDistinctSink`, `OocHashBuildSink`, `OocGroupAggSink`, `OocWindowSink`, `OocSetOpInputSink`, `IncrementalSortSource`, `OocMergeJoinSource`, `OocBandJoinSource`, `OocRecursiveCteSource`, `OocApplySource` 等）へ低下する。
-- **直接 TLCS カラムナ高速経路 (`ColumnarTlcsScanExecutor`)**: 永続 TLCS ファイル上の単純スキャン・選択・Top-N に対して、行変換や一般実行器木を省いた直接スキャンを行う。
-- **`TINYLAMB_EXEC_ENGINE=legacy`**: §1〜§4 で述べた従来の `ExecutorBase` 演算子木（`relational_factory.cpp`）へ切り替える A/B 退避スイッチ。
+- **パイプライン低下 (`PipelineLowering` / `TryLowerGroupedStatementToPipeline`)**: `executor/pipeline_lowering.hpp` と `query/grouped_pipeline_lowering.hpp` が物理 `Plan` 木を `PipelineGraph`（`executor/detail/pipeline/pipeline_ir.hpp`）のステージ DAG へ変換する。ストリーミング葉（`FullScan`、`IndexScan` 等）は `StreamingExecutorSource` としてバッファなしで供給し、ブロッキング演算子は `executor/detail/pipeline/ooc_*.cpp` の OOC シンク/ソース（`OocSortSink`, `OocDistinctSink`, `OocHashBuildSink`, `OocGroupAggSink`, `OocWindowSink`, `OocSetOpInputSink`, `IncrementalSortSource`, `OocMergeJoinSource`, `OocBandJoinSource`, `OocRecursiveCteSource`, `OocApplySource` 等）へ低下する。
+- **関係代数・グループ実行経路**: 対象外の grouped 文や代表行依存がある場合は `RelationalExecutor`（`executor/relational.hpp` / `RelationalPlan` / `GroupByPlan`）へフォールバックする。

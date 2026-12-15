@@ -177,17 +177,18 @@ them, so scan/join expressions skip the rule without running its pattern.
 Setting `TINYLAMB_RULE_STATS` (any present value) logs per-rule attempt counts during `Explore`
 (planning-cost attribution; zero cost when unset).
 
-**Execution lowering note:** By default (`TINYLAMB_EXEC_ENGINE` unset or `!= legacy`),
-`SqlEngine` lowers non-grouped physical `Plan`s through `PipelineLowering`
-(`executor/pipeline_lowering.hpp`) onto OOC spillable pipelines rather than
-calling `PlanBase::EmitExecutor` directly, with two bypasses: inside the
-pipeline branch it first tries `TryCreateDirectColumnarScanOrTopNExecutor`
-(returning a direct TLCS columnar executor when eligible), and `WITH TIES`
-queries with a `LIMIT` skip the pipeline branch and fall through to
-`EmitExecutor`. For grouped statements, the relational route is default and
-`TryLowerGroupedStatementToPipeline` (`query/grouped_pipeline_lowering.hpp`)
-runs only when `force_ooc_pipeline` is active (e.g. `TINYLAMB_GROUPED_ROUTE=cascades`
-or constrained process/operator memory budgets or always-spill). Notice also that planner shape policies
+**Execution lowering note:** `SqlEngine` always lowers non-grouped physical `Plan`s
+through `PipelineLowering` (`executor/pipeline_lowering.hpp`) onto OOC
+spillable pipelines (the historical `TINYLAMB_EXEC_ENGINE=legacy`,
+`TryCreateDirectColumnarScanOrTopNExecutor`, and `WITH TIES` bypasses have been
+retired, and `PlanBase::EmitExecutor` on retired physical `Plan` nodes in
+`executor/relational_factory.cpp` likewise routes through `EmitViaPipeline`).
+For grouped statements, `SqlEngine` routes supported single-table queries (and
+Cascades/OOC-pressure routes controlled by `TINYLAMB_GROUPED_ROUTE` and memory
+budgets) through `TryLowerGroupedStatementToPipeline`
+(`query/grouped_pipeline_lowering.hpp`) when eligible, and uses the relational
+route (`RelationalPlan` / `GroupByPlan` in `executor/relational_factory.cpp`)
+otherwise. Notice also that planner shape policies
 (`kSortDefaultMemoryBudgetBytes`, `kWindowDefaultMemoryBudgetBytes`,
 `kAggregateDefaultMemoryBudgetBytes` = 64 MiB) still use static defaults for cost
 modeling independently of dynamic runtime `QueryMemoryGrant` admission.

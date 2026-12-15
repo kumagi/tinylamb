@@ -80,7 +80,6 @@ ROTATION=(
   "memcmp_fuzzer:180"
   "schema_fuzzer:180"
   "lsm_merge_fuzzer:180"
-  "memtable_model_fuzzer:180"
   "nullmap_varchar_fuzzer:180"
   "region_scheme_fuzzer:180"
   "expression_fuzzer:180"

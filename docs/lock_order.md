@@ -114,12 +114,12 @@ waiting on an outer one.
    table lock or `checkpoint_mu_` while holding `chain_mu_` (registry cleanup
    happens after the mutex is released).
 9. Expression & JIT compilation caches (`expression/jit_runtime.hpp`,
-   `expression/jit.cpp`, `expression/pax_jit.cpp`, `expression/sql_udf.cpp`):
+   `expression/jit.cpp`, `expression/sql_udf.cpp`):
    - `JitCacheRegistry::mu_` (short `reclaim_fns_` registration in
      `RegisterCache` and non-blocking `std::try_to_lock` snapshot in
      `Reclaim`; released before invoking each cache's `ReclaimTryLock`).
-   - Per-kernel `SingleflightJitCache::mu_` (used in both `expression/jit.cpp`
-     and `expression/pax_jit.cpp`) and `SingleflightJitCache::InFlight::m`:
+   - Per-kernel `SingleflightJitCache::mu_` (`expression/jit.cpp`) and
+     `SingleflightJitCache::InFlight::m`:
      `mu_` is held only for O(1) map/LRU/`in_flight_` updates (and via
      `std::try_to_lock` in `ReclaimTryLock`). `compile_fn()`, `InFlight::m`
      waits/publications (never nested with `mu_`), evicted `ValuePtr`
@@ -172,12 +172,7 @@ waiting on an outer one.
         never nested across shards and never held across storage/page locks or
         `TryReserveWithReclaim`.
       - Per-operator instance locks — `ExecutorBase::status_mu_` (sticky status
-        across workers), `FullScan::state_mutex_` (`executor/full_scan.hpp`),
-        `ParallelScan::deferred_mutex_` / `mutex_` (`executor/parallel_scan.hpp`),
-        `ParallelIndexScan::mutex_` (`executor/parallel_index_scan.hpp`),
-        `ParallelHashJoin`'s worker `mutex` / `output_mu_`
-        (`executor/parallel_hash_join.hpp`), and
-        `ParallelMergeJoin::residual_error_mutex_` (`executor/parallel_merge_join.hpp`)
+        across workers) and `FullScan::state_mutex_` (`executor/full_scan.hpp`)
         — are operator-local leaves ordered strictly below pipeline/source
         scheduling and never nested with storage latches (`PageRef`,
         `BlockShard::mu`).

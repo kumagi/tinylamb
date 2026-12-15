@@ -7,7 +7,7 @@
   - `expression/jit.cpp` の `OptimizeAndCompileModule` は `TINYLAMB_JIT_DUMP_DIR` 指定時に `<dump_tag>-<seq>.ll` と `.o` をダンプする。
   - 調査時点（`74ce9a35`）の `expression/pax_jit.cpp` の `CompileModuleO3` は IR ダンプに未対応だったため、当時の実行経路はソースコードでも確認した。後述の P0 で `TINYLAMB_JIT_DUMP_DIR` による `.ll` と `.o` の出力に対応した。
 
-> **注記（Wave 7 以降のアーカイブ扱い）**: 本ドキュメントは `74ce9a35` 時点の調査・実装記録である。記載の `executor/detail/typed_stream_aggregate_dict.cpp`・`executor/detail/typed_stream_aggregate_direct.cpp`・`executor/detail/analytics_factorized_join.{hpp,cpp}` および対応 JIT カーネルは Wave 7 で廃止・削除された。
+> **注記（Wave 7 / Wave 9b 以降のアーカイブ扱い）**: 本ドキュメントは `74ce9a35` 時点の調査・実装記録である。記載の `executor/detail/typed_stream_aggregate_dict.cpp`・`executor/detail/typed_stream_aggregate_direct.cpp`・`executor/detail/analytics_factorized_join.{hpp,cpp}` および対応 JIT カーネルは Wave 7 で、`expression/pax_jit.{hpp,cpp}`・`expression/pax_jit_test.cpp` は Wave 9b でそれぞれ廃止・削除された。
 
 ## SF=100 ベースライン比較（参考）
 
@@ -32,7 +32,7 @@ ORDER BY total DESC
 ```
 
 ### 観測結果（SF=1 / `TINYLAMB_JIT_DUMP_DIR`）
-- **出力された LLVM-IR (`.ll`)**: **0 件**（`TINYLAMB_JIT_THRESHOLD_ROWS=1` でも 0 件）。`expression/jit.cpp` も `expression/pax_jit.cpp` も呼ばれない。
+- **出力された LLVM-IR (`.ll`)**: **0 件**（`TINYLAMB_JIT_THRESHOLD_ROWS=1` でも 0 件）。`expression/jit.cpp` も `expression/pax_jit.cpp`（Wave 9b で削除済み）も呼ばれない。
 - **SF=1 `EXPLAIN ANALYZE` 要約**:
   - `dictionary_aggregations=1`, `dictionary_aggregate_rows=150000`, `aggregate_groups=19646`
   - `aggregate_ms=1.149 ms`, `execute_ms=2.773 ms`, `scan_values_decoded=0`
@@ -62,7 +62,7 @@ ORDER BY total DESC
 
 ### 最適化された LLVM-IR を出力するための設計案
 
-`expression/jit.cpp`（または `expression/pax_jit.cpp`）に `JitDictAggregate` カーネルを追加し、`TryDictionaryAggregate` から `(code_bytes, has_filters, agg_kind, use_partitioned)` をキーにキャッシュ・呼び出しする。
+`expression/jit.cpp`（または Wave 9b で削除済みの `expression/pax_jit.cpp`）に `JitDictAggregate` カーネルを追加し、`TryDictionaryAggregate` から `(code_bytes, has_filters, agg_kind, use_partitioned)` をキーにキャッシュ・呼び出しする。
 
 - **特化パラメータ（IR 生成時の定数）**:
   - `code_bytes ∈ {1, 2, 4}` → `load i8/i16/i32, ptr %codes_i` + `zext` を直接発行（分岐ゼロ）。
@@ -91,7 +91,7 @@ ORDER BY r DESC
 ```
 
 ### 観測結果（SF=1 / `TINYLAMB_JIT_DUMP_DIR`）
-- **出力された LLVM-IR (`.ll`)**: **0 件**（`TINYLAMB_JIT_THRESHOLD_ROWS=1` でも 0 件）。`expression/jit.cpp` も `expression/pax_jit.cpp` も呼ばれない。
+- **出力された LLVM-IR (`.ll`)**: **0 件**（`TINYLAMB_JIT_THRESHOLD_ROWS=1` でも 0 件）。`expression/jit.cpp` も `expression/pax_jit.cpp`（Wave 9b で削除済み）も呼ばれない。
 - **SF=1 `EXPLAIN ANALYZE` / `TINYLAMB_FUSION_DEBUG=1` 要約**:
   - `[fusion] greedy hook: eligible=1 fully_applied=1 last=1 residual=0 next=uservisits left_rows=11826 right_rows=150000`
   - `[fusion] try: eligible=1 join_type=1 left_rows=150000`（直後の `[fusion] join_keys=` が出ない＝`TryCollapsedRightGroupedJoin` で即リターン）
@@ -171,7 +171,7 @@ ORDER BY total DESC
 ```
 
 ### 観測結果（SF=1 / `TINYLAMB_JIT_DUMP_DIR` / `TINYLAMB_FUSION_DEBUG=1`）
-- **出力された LLVM-IR (`.ll`)**: **0 件**（`TINYLAMB_JIT_THRESHOLD_ROWS=1` でも 0 件）。`expression/jit.cpp` の JIT も `expression/pax_jit.cpp` のスタージョイン直接集約 JIT (`Star2DimAggSpec`) も一切発火しない。
+- **出力された LLVM-IR (`.ll`)**: **0 件**（`TINYLAMB_JIT_THRESHOLD_ROWS=1` でも 0 件）。`expression/jit.cpp` の JIT も `expression/pax_jit.cpp`（Wave 9b で削除済み）のスタージョイン直接集約 JIT (`Star2DimAggSpec`) も一切発火しない。
 - **SF=100 での深刻な性能差**: TL Compact `197.3 ms` vs DuckDB `36.7 ms`（**5.38 倍遅い**）、TL Insert `250.3 ms` vs DuckDB `36.0 ms`（6.95 倍遅い）。プロファイルでは `join_ms = 180.1 ms` / 全体 `224.3 ms`（約 80% が結合処理）。
 - **SF=1 観測トレース**:
   - `[afj] gate1 skip star=0 elig=1 fired=0 plain=0 star_sel=0 where=1 n=4 aggs=1 res=3`
@@ -207,7 +207,7 @@ ORDER BY total DESC
 
 ### 最適化された LLVM-IR を出力するための設計案
 
-既存の `PaxCompressedJit::Star2DimAggSpec`（`expression/pax_jit.cpp`）と `TrySmallDimStarDirectTlcsAggregate`（`analytics_factorized_join.cpp`）を拡張し、さらにインメモリ `ColumnChunk` にも同じ LLVM カーネルを適用できるようにする。
+既存の `PaxCompressedJit::Star2DimAggSpec`（`expression/pax_jit.cpp`、Wave 9b で削除済み）と `TrySmallDimStarDirectTlcsAggregate`（`analytics_factorized_join.cpp`）を拡張し、さらにインメモリ `ColumnChunk` にも同じ LLVM カーネルを適用できるようにする。
 
 - **ゲート解除と拡張ポイント**:
   1. `TrySmallDimStarDirectTlcsAggregate`（`analytics_factorized_join.cpp:7502-7522`）で、`fact_ar` 側の GROUP BY キーを許可する。特に `has_local_range` で閉区間 `[local_lo, local_hi]` が小さく抑えられている場合（例: `span <= 4096`）は、ファクト列自体を仮想次元 `code = yr - local_lo`（基数 `local_hi - local_lo + 1`）として既存の密グループ ID 計算にそのまま組み込む。
@@ -308,7 +308,7 @@ WHERE search_word LIKE '%data%' OR country_code = 'US'
 
 ### 最適化された LLVM-IR を出力するための設計案
 
-`expression/pax_jit.cpp`（または `expression/jit.cpp`）に **圧縮ドメイン OR 辞書フィルタ融合スカラ集約カーネル (`JitDictDisjScalarAgg`)** を追加し、TLCS ブロックおよび `LSTableStore` チャンクの両方から直接呼び出す。
+`expression/pax_jit.cpp`（Wave 9b で削除済み）（または `expression/jit.cpp`）に **圧縮ドメイン OR 辞書フィルタ融合スカラ集約カーネル (`JitDictDisjScalarAgg`)** を追加し、TLCS ブロックおよび `LSTableStore` チャンクの両方から直接呼び出す。
 
 - **ゲート解除ポイント**:
   1. `typed_stream_aggregate_dict.cpp` / `typed_stream_aggregate_direct.cpp` で、`HasPostAggItem(plan)` が `COALESCE` / 算術等の純粋な post-agg 式であっても、スキャン＋集約フェーズまでは高速パスを通し、最終出力の 1 行（またはグループ）構築時のみ `post_agg` を適用するよう分離する。
@@ -358,7 +358,7 @@ ORDER BY yr
 ```
 
 ### 観測結果（SF=1 / `TINYLAMB_JIT_DUMP_DIR` / `TINYLAMB_FUSION_DEBUG=1`）
-- **出力された LLVM-IR (`.ll`)**: **0 件**（`TINYLAMB_JIT_THRESHOLD_ROWS=1` でも 0 件）。`expression/jit.cpp` も `expression/pax_jit.cpp` も呼ばれない。
+- **出力された LLVM-IR (`.ll`)**: **0 件**（`TINYLAMB_JIT_THRESHOLD_ROWS=1` でも 0 件）。`expression/jit.cpp` も `expression/pax_jit.cpp`（Wave 9b で削除済み）も呼ばれない。
 - **SF=100 での性能差**: TL Compact `73.5 ms` vs DuckDB `19.6 ms`（**3.75 倍遅い**）、TL Insert `76.1 ms` vs DuckDB `19.2 ms`（3.96 倍遅い）。プロファイルでは `grouped_join_fusions=1`, `scan_ms=18.6 ms`, `planning_ms=74.5 ms`（`BuildInput` 全体の時間。`TryCollapsedRightGroupedJoin` 実行時間を含む）, `join_comparisons=14,527,040`。
 - **SF=1 観測トレース（ウォーム実行 `0.420 ms`、コールド初回は `LSTableStore` 構築込み `18.35 ms`）**:
   - `[fusion] spec: sources=2 group_by=1 distinct=0 having=0 order=1`（サブクエリ `priced` は正しく平坦化されている）
@@ -442,7 +442,7 @@ B3 で拡張する `TrySmallDimStarDirectTlcsAggregate` / `PaxCompressedJit` の
 
 | 優先度 | 状態 | 対象 | 施策（LLVM-IR / ゲート改修） | 主な最適化観点 | SF=100 期待効果 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **P0 (前提)** | **完了** | 全体 | `expression/pax_jit.cpp` の `CompileModuleO3` に `TINYLAMB_JIT_DUMP_DIR` ダンプ機能を追加 | 可観測性・IR 検証基盤 | IR 生成確認と退行防止の土台 |
+| **P0 (前提)** | **完了** | 全体 | `expression/pax_jit.cpp`（Wave 9b で削除済み）の `CompileModuleO3` に `TINYLAMB_JIT_DUMP_DIR` ダンプ機能を追加 | 可観測性・IR 検証基盤 | IR 生成確認と退行防止の土台 |
 | **P1 (最優先)** | **完了** | **B4** | `FusedDictDisjScalarAggChunk` 追加＋`HasPostAggItem` のスキャン分離＋`OR` 辞書事前評価ビットセット化（Insert / Compact 両対応） | ループフュージョン・定数化・ブランチレス SIMD | **309.5 ms → 5〜12 ms**（最大 14x 差を逆転） |
 | **P2 (最優先)** | **完了** | **B3 & B5** | `TrySmallDimStarDirectTlcsAggregate` / `TrySmallDimStarDirectLsStoreAggregate` + `PaxCompressedJit` (`pax_star_join_agg`) を **(a) ファクト列 GROUP BY キー対応、(b) `active_cnt >= 2` (1次元) 対応、(c) Semi-Join 専用次元の 1-bit ビットセット化、(d) インメモリ `LSTableStore` (`kFlatI64`) 対応** へ拡張 | ループフュージョン・定数化・L1/L2 タイリング・遅延デコード | **B3: 197.3 ms → 15〜30 ms**<br>**B5: 73.5 ms → 8〜15 ms** |
 | **P3** | **完了** | **B1** | `DictGroupAggDirectChunk` + `DictRadixCountChunk` / `DictRadixScatterChunk` / `DictGroupAggPartitionChunk`（Radix Partitioning による L2 タイリング＋16B AoS 融合＋非アトミック化＋`llvm.prefetch`） | タイリング・ループフュージョン・定数化 | SF=100 の L3 スラッシングと atomic 競合を解消（12万ドメインで **3.4x** 改善確認） |
@@ -453,7 +453,7 @@ B3 で拡張する `TrySmallDimStarDirectTlcsAggregate` / `PaxCompressedJit` の
 ## 実装・検証結果（P0〜P4 完了）
 
 ### P0: `pax_jit.cpp` の `TINYLAMB_JIT_DUMP_DIR` ダンプ対応
-- **変更箇所**: `expression/pax_jit.cpp` (`CompileModuleO3`)
+- **変更箇所**: `expression/pax_jit.cpp` (`CompileModuleO3`, Wave 9b で削除済み)
 - **内容**: `TINYLAMB_JIT_DUMP_DIR` 指定時に、O3 最適化後の LLVM-IR (`.ll`) および ARM64 オブジェクトファイル (`.o`) を `<tag>-<seq>.ll` / `.o` としてダンプする機能を追加。これにより `pax_dict_disj_scalar_agg`・`pax_star_join_agg` の生成 IR を直接検証可能になった。
 
 ### P1: B4 向け OR 辞書フィルタ融合スカラ集約 JIT（Insert / Compact 両対応）

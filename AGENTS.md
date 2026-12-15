@@ -178,7 +178,7 @@ python3 scripts/check_tlaplus.py           # must exit 0
   `common/memory_budget.*` or `page/page_manager.*`, run it long. Workflow
   (signatures, filing a finding, promoting a fixed one to a regression test):
   [`docs/ooc_fuzzing.md`](docs/ooc_fuzzing.md).
-- Pipeline & OOC execution default: `SqlEngine` lowers SELECT queries through `PipelineLowering` (`executor/pipeline_lowering.hpp`) + OOC spillable sinks (`executor/detail/pipeline/`) unless `TINYLAMB_EXEC_ENGINE=legacy`; grouped queries also use `TryLowerGroupedStatementToPipeline` (`query/grouped_pipeline_lowering.hpp`). See [`docs/environment_variables.md`](docs/environment_variables.md) and [`ooca-v2.md`](ooca-v2.md).
+- Pipeline & OOC execution: `SqlEngine` lowers SELECT queries through `PipelineLowering` (`executor/pipeline_lowering.hpp`) + OOC spillable sinks (`executor/detail/pipeline/`) (`TINYLAMB_EXEC_ENGINE=legacy` was retired in Wave 9b); grouped queries also use `TryLowerGroupedStatementToPipeline` (`query/grouped_pipeline_lowering.hpp`). See [`docs/environment_variables.md`](docs/environment_variables.md) and [`ooca-v2.md`](ooca-v2.md).
 
 ## 4. Guidelines for Making Changes
 

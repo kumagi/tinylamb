@@ -14,7 +14,7 @@
 
 浮動小数点では、内部表現の異なるすべての `NaN` を一つの同値キーへ正規化し、`-0.0` と `+0.0` も同値にする。配列は要素の辞書式順序で比較する。符号なし整数は符号付き整数へ変換せず、本来の数値領域で比較する。
 
-`NaN` と通常値の相対位置もすべての経路で統一されている。`SortExecutor` の `SortKeyEncoder`（`executor/sort.cpp`）と `CompareForOrderBy`（`type/value.cpp`）、および `SortKeyOrder` を使う `TopNExecutor`・`PdqSort`・`MergeAppendExecutor` はいずれも昇順で `NULL < NaN < その他のすべての非 NULL 値`（降順はその逆）を実装しており、物理方式が違っても `NaN` を含む入力の相対順は一致する。
+`NaN` と通常値の相対位置もすべての経路で統一されている。`ExternalSorter`（`executor/detail/ooc/external_sorter.cpp`）・`OocSortSink`（`executor/detail/pipeline/ooc_sort_distinct_sink.cpp`）・`OocMergeAppendSource`（`executor/detail/pipeline/ooc_setop_incsort_sink.cpp`）は `SortKeyOrder`（`type/collation.hpp`）を、値の比較は `CompareForOrderBy`（`type/value.cpp`）を使っており、いずれも昇順で `NULL < NaN < その他のすべての非 NULL 値`（降順はその逆）を実装しているため、物理方式が違っても `NaN` を含む入力の相対順は一致する（旧 `executor/sort.cpp` の `SortExecutor` や `TopNExecutor`・`PdqSort`・`MergeAppendExecutor` は Wave 9b で削除済み）。
 
 ## 1.1 照合順序（collation）
 
@@ -60,11 +60,11 @@ optimizer 側は同じ契約を `PhysicalProperties::collation`（空文字が�
 
 全入力を処理した後、各整列済み列から最大 `merge_window_rows` 行（既定 128 行）を先読みする。各列の先頭キーを最小ヒープへ入れ、k 路マージ（k-way merge）する。同じキーでは番号の小さい列を先に選び、元の入力順に由来する安定性を保つ。行数ヘッダの不整合、復号、キーの再評価、I/O のいずれかに失敗すると、問い合わせ全体を失敗させる。
 
-旧経路（`TINYLAMB_EXEC_ENGINE=legacy` の `SortExecutor`）では最後にマージした結果を再びメモリ上の出力配列へ保存していたため、最終出力全体を保持するメモリが必要だった。現行の既定パイプライン経路（`PipelineLowering` → `OocSortSink` ＋ `ExternalSorter`）では最終マージ段がカーソルから逐次バッチを返すため、出力全体を RAM に溜め直さない。
+旧経路（Wave 9b で削除済みの `SortExecutor`）では最後にマージした結果を再びメモリ上の出力配列へ保存していたため、最終出力全体を保持するメモリが必要だった。現行のパイプライン経路（`PipelineLowering` → `OocSortSink` ＋ `ExternalSorter`）では最終マージ段がカーソルから逐次バッチを返すため、出力全体を RAM に溜め直さない。
 
 ### 2.4 形の選択（spill mode）
 
-どの形を使うかは optimizer が決める（`BufferedSortPlan` / `ExternalMergeSortPlan`、`plan/sort_plan.hpp`）。実行器は `SortExecutor::Options` としてそれを受け取る。
+どの形を使うかは optimizer が決める（`BufferedSortPlan` / `ExternalMergeSortPlan`、`plan/sort_plan.hpp`）。
 
 - `kBuffered`（既定の 4 引数構築子ではなく、buffered 形が明示指定した場合）: spill を**計画しない**。形状のメモリ予算（`memory_budget_bytes`）かプロセス予算のどちらか一方でも超える場合に限り、この節の内部 spill 選択へ落ちる。行数推定を誤っても答えは変えないための安全弁である。
 - `kExternalMerge`: `spill_threshold_rows` 行に達したら整列済み列を書き出し、入力の末尾の列も必ず書いてからマージ経路に入る。したがって入力がどれほど大きくても作業集合は予算で上限される。`spill_threshold_rows = 0` なら行数ではなくメモリ予算だけで run の大きさを決める。

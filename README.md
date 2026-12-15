@@ -257,11 +257,10 @@ and extension examples.
 predicates, constructs a Cascades `SearchEngine`, and delegates join/order
 enumeration to `plan/cascades.cpp` via `RuleSet` / `ImplementationRuleSet`.
 There is no second standalone DP optimizer; `optimizer.cpp` is the façade and
-post-processing layer (aggregates, residual predicates). By default (`TINYLAMB_EXEC_ENGINE`
-unset or `!= legacy`), `SqlEngine` lowers physical plans into a DAG of
-Out-of-Core spillable pipeline stages via `PipelineLowering`
-(`executor/pipeline_lowering.hpp`, sinks in `executor/detail/pipeline/`) or the
-direct `ColumnarTlcsScanExecutor` fast path; grouped queries also route through
+post-processing layer (aggregates, residual predicates). `SqlEngine` lowers
+physical plans into a DAG of Out-of-Core spillable pipeline stages via
+`PipelineLowering` (`executor/pipeline_lowering.hpp`, sinks in
+`executor/detail/pipeline/`); grouped queries also route through
 `TryLowerGroupedStatementToPipeline` (`query/grouped_pipeline_lowering.hpp`). See
 [`ooca-v2.md`](ooca-v2.md) and
 [`docs/environment_variables.md`](docs/environment_variables.md).

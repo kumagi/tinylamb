@@ -216,9 +216,8 @@ DEFAULT_ALLOWLIST = (
     "expression/bytecode.cpp -> executor/data_chunk.hpp",
 
     # relational(executor/detail) から executor 本体への上向き。A5 で解消予定。
-    # Expanded from wildcard 'executor/detail/* -> executor/*' (23 edges).
+    # Expanded from wildcard 'executor/detail/* -> executor/*' (22 edges).
     # Exact edges only: a wildcard silently allows future regressions.
-    "executor/detail/columnar_table.hpp -> executor/query_memory.hpp",
     "executor/detail/explain_format.cpp -> executor/hash_join_mode.hpp",
     "executor/detail/explain_format.cpp -> executor/query_memory.hpp",
     "executor/detail/ooc/chunk_codec.hpp -> executor/data_chunk.hpp",

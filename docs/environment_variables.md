@@ -85,7 +85,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_JOIN_FLIP` | Hash-join build/probe flip. |
 | `TINYLAMB_DISABLE_ORDERED_INNER_FLIP` | Presence-based A/B hatch: disable smaller-build inner join flip in `executor/detail/row_join.cpp`. |
 | `TINYLAMB_DISABLE_DISTINCT_ON_TOP1` | Disable the ordered-winner fast path for `DISTINCT ON`; enabled when the value starts with `1`. |
-| `TINYLAMB_DISABLE_BLOCK_KLEENE` | Disable block Kleene predicate evaluation in parallel scans when the value starts with `1` (matched by both `executor/parallel_scan.cpp` and `query/plan_cache.hpp`). |
+| `TINYLAMB_DISABLE_BLOCK_KLEENE` | Disable block Kleene predicate evaluation when the value starts with `1` (`query/plan_cache.hpp`; historical `executor/parallel_scan.cpp` retired). |
 | `TINYLAMB_DISABLE_FAST_LIKE` | Disable the literal-pattern LIKE fast path when the value starts with `1`; re-read by the explicit runtime reload helper. |
 | `TINYLAMB_DISABLE_FAST_REGEX` | Disable the fast regex search path when the value starts with `1`; re-read by the explicit runtime reload helper. |
 | `TINYLAMB_DISABLE_OUTER_JOIN_COUNTS` | Disable the grouped outer-join count-to-histogram rewrite; enabled when the value is nonempty and does not start with `0`. |
@@ -145,7 +145,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 
 | Variable | Meaning |
 | --- | --- |
-| `TINYLAMB_EXEC_ENGINE` | Select execution engine: default (unset or `!= legacy`) lowers SELECT queries through `PipelineLowering` (`executor/pipeline_lowering.hpp`) with OOC spillable sinks; `=legacy` selects the historical `EmitExecutor` tree. |
+| `TINYLAMB_EXEC_ENGINE` | **Retired in Wave 9b.** Historically selected `=legacy` for the old Volcano `EmitExecutor` tree; SELECT queries now always lower through `PipelineLowering` (`executor/pipeline_lowering.hpp`) with OOC spillable sinks (still referenced in legacy test suites; `=legacy` is no longer supported). |
 | `TINYLAMB_DISABLE_GROUPED_PIPELINE` | A/B hatch (`query/sql_engine.cpp`, `GroupedPipelineDisabled`): when set to a nonempty value other than `"0"`, disables the default grouped pipeline route (`TryLowerGroupedStatementToPipeline`); unset, empty, or `"0"` keeps it enabled. |
 | `TINYLAMB_ENABLE_GROUPED_PIPELINE` | A/B hatch (`query/sql_engine.cpp`, `GroupedPipelineForced`): when set to a nonempty value other than `"0"`, forces the grouped pipeline route (`TryLowerGroupedStatementToPipeline`) even when it would otherwise not be selected; unset, empty, or `"0"` leaves selection to default heuristics. |
 | `TINYLAMB_LEGACY_PLANNER` | Pre-Cascades planning heuristics. |
@@ -272,7 +272,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_LOCAL_DICT_TWO_STAGE_AGG` | Presence-based A/B hatch: disable local-dictionary two-stage aggregation fast path. |
 | `TINYLAMB_DISABLE_NTH_NON_NULL_FRAME` | Disable rank-indexed `NTH_VALUE ... IGNORE NULLS` frame evaluation when set to a nonempty value not starting with `0` (`executor/detail/window_eval.cpp`); unset, empty, or `0`-prefixed keeps it enabled. |
 | `TINYLAMB_DISABLE_ORDERED_FETCH` | Presence-based A/B hatch: disable ordered-fetch fast path. |
-| `TINYLAMB_DISABLE_PACKED_ORDER_KEY` | Disable packed order-key encoding when set to a nonempty value not starting with `0` (`executor/detail/ooc/external_sorter.cpp`, `executor/sort.cpp`); unset, empty, or `0`-prefixed keeps it enabled. |
+| `TINYLAMB_DISABLE_PACKED_ORDER_KEY` | Disable packed order-key encoding when set to a nonempty value not starting with `0` (`executor/detail/ooc/external_sorter.cpp`; historical `executor/sort.cpp` retired); unset, empty, or `0`-prefixed keeps it enabled. |
 | `TINYLAMB_DISABLE_POST_JOIN_DEAD_COL_PRUNE` | Presence-based A/B hatch: disable post-join dead-column pruning in `executor/detail/build_input.cpp`. |
 | `TINYLAMB_DISABLE_PROMO_RETURN_THRESHOLD` | Presence-based A/B hatch: disable promo-return threshold fast path. |
 | `TINYLAMB_DISABLE_QUANTIFIED_RANGE_SUMMARY` | Disable correlated `ANY`/`ALL` range-summary rewrite when set to a non-empty value not starting with `0` (e.g. `1`); unset, empty, or `0` keeps it enabled. |

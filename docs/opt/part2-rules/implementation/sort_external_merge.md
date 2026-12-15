@@ -3,8 +3,11 @@
 - 状態: draft / 更新基準: `9ce7837` 上の作業ツリー (2026-10-06)
 - 定義位置: `plan/implementation_rules.cpp` の `DefaultImplementationRules()`
   (`ImplementExternalMergeSort`)
-- 実行器: `executor/relational_factory.cpp` 経由
-  (`ExternalMergeSortPlan::EmitExecutor`、`executor/sort.cpp`)
+- 実行器: `PipelineLowering` 経由の `OocSortSink` / `ExternalSorter`
+  （`executor/detail/pipeline/ooc_sort_distinct_sink.cpp`,
+  `executor/detail/ooc/external_sorter.cpp`; `executor/relational_factory.cpp` の
+  `ExternalMergeSortPlan::EmitExecutor` も `EmitViaPipeline` で同経路に合流。旧
+  `executor/sort.cpp` の `SortExecutor` は Wave 9b で削除済み）
 
 ## 概要
 
@@ -38,9 +41,11 @@ spill 選択が残るため、形の選択は答えを変えません。
 
 ## 実装の詳細
 
-`SortExecutor::Options{spill_mode = kExternalMerge, memory_budget_bytes,
-merge_window_rows, spill_threshold_rows}` が物理形です。キー構築と
-collation 認識の省略判定は `PrepareSortShape` を `sort` と共有します
+プラン上の形は `ExternalMergeSortPlan`（`plan/sort_plan.hpp`）と `SortMemoryPolicy`
+で表され（歴史的な `SortExecutor::Options{spill_mode = kExternalMerge, ...}`
+構造に対応）、実行時は `PipelineLowering` が `OocSortSink` と `ExternalSorter`
+（メモリ予算超過時に sorted run をスピルして k-way マージする外部整列器）へ低下します。
+キー構築と collation 認識の省略判定は `PrepareSortShape` を `sort` と共有します
 (整列済み子の省略はバッファ側ルールのみが行い、同じ plan が2つの
 rule 名の下に現れないことが Memo の不変条件)。
 
@@ -57,5 +62,6 @@ rule 名の下に現れないことが Memo の不変条件)。
 
 ## 検証テスト
 
-`sort_shape_test` (プラン形の選択)、`executor/sort.cpp` の spill 経路は
-`spill_file_test` と `sort_shape_executor_test` が守ります。
+`sort_shape_test` (プラン形の選択)、OOC 外部整列および spill 経路は
+`spill_file_test`, `ooc_primitives_test`, `pipeline_p3a_test` が守ります
+（旧 `executor/sort.cpp` と `sort_shape_executor_test` は Wave 9b で削除済み）。

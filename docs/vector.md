@@ -29,7 +29,7 @@ ORDER BY COSINE_DISTANCE(embedding, @q), id LIMIT 10;
 有限かつ非ゼロの格納値を v、上位だけで復元した値を h、検索値を q とする。行ごとに元のノルムを囲む区間と、E ≥ ‖v−h‖ を用意する。Cauchy–Schwarz より内積は h·q ± E‖q‖ の範囲にある。正の分母 ‖v‖‖q‖ の区間で割り、コサイン距離の区間 [L,U] に変換する。実装では保存・積算・除算と参照評価の丸めまで外側に含める。下限がゼロをまたぐ分母など、安全な区間を作れない場合は参照評価する。
 
 - `distance <= r` なら U ≤ r で採用、L > r で棄却、残りは下位を読んで参照評価。距離そのものを投影する場合は参照値を返す。
-- 厳密 top-k は既存のフィルタと TopN を基準とする。ヒープが埋まった後の下限による枝刈りでは同距離と二次ソートキーを保存する。古い snapshot、書き込み中の行、要約の世代が一致しない部分も可視な行形式から評価できるようにする。[TopN](../executor/topn.cpp)・[値の格納](value_storage.md)
+- 厳密 top-k は既存のフィルタと TopN を基準とする。ヒープが埋まった後の下限による枝刈りでは同距離と二次ソートキーを保存する。古い snapshot、書き込み中の行、要約の世代が一致しない部分も可視な行形式から評価できるようにする。[TopN / OocSortSink](../executor/detail/pipeline/ooc_sort_distinct_sink.cpp)・[値の格納](value_storage.md)
 
 ## e-means と列統計
 

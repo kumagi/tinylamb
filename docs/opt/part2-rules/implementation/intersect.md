@@ -39,7 +39,7 @@ if (children.size() < 2) {
 
 本規則の意味論保存の核心は、共通行判定における重複排除の保証です。
 
-`SetOperationPlan::EnforcesDistinct()` は `kIntersect` に対して真を返します（`plan/set_operation_plan.hpp`）。物理実行器 `SetOperationExecutor::AppendIntersection`（`executor/set_operation.cpp`）は、入力行の頻度マップを構築して全入力に共通する要素を抽出し、フラグ `all = false` に基づいて重複行を削ぎ落とします。
+`SetOperationPlan::EnforcesDistinct()` は `kIntersect` に対して真を返します（`plan/set_operation_plan.hpp`）。`SetOperationPlan` は `PipelineLowering`（`executor/relational_factory.cpp` の `SetOperationPlan::EmitExecutor` も `EmitViaPipeline` 経由で同経路に合流）によって `OocSetOpCoordinator` / `OocSetOpInputSink`（`executor/detail/pipeline/ooc_setop_incsort_sink.cpp`）へ低下され、`ComputeSetOpEmitCount` が全入力の出現回数の最小値 `m > 0` に対してちょうど 1 回のみ出力する重複排除積集合を実装します。
 
 入力が左 `{2, 2}`、右 `{2, 2}` の場合、多重度を保持する `INTERSECT ALL` は `{2, 2}` を出力しますが、`INTERSECT` は重複を排除して `{2}` を出力します。ALL の有無で出力行数と多重度が変わるため、別の物理演算として扱う必要があります。
 

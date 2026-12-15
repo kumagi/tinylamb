@@ -56,7 +56,6 @@ SMALL_FUZZ_TARGETS=(
   encode_agree_fuzzer
   schema_fuzzer
   lsm_merge_fuzzer
-  memtable_model_fuzzer
   nullmap_varchar_fuzzer
   region_scheme_fuzzer
   expression_fuzzer
