@@ -369,14 +369,13 @@ inline double FuzzDoubleWithSpecials(size_t index, double fallback) {
 
 // `shape` steers the adaptive encoder so different scheme families become
 // feasible:
-//   bit0 arithmetic ramp on qty/score (kArith / kPla / kPfor territory)
-//   bit1 monotone low-entropy tail on flag (kOpRle / kRleIdx / kInterp)
-//   bit2 two-valued flag (kBitmap / kWah -- they gate on exactly 2 distinct)
-//   bit3 keep the nulls even in ramp mode (kSparse needs a nullable column)
+//   bit0 sequential ramp on qty/score (kDeltaFp / kBitWeave territory)
+//   bit1 monotone low-entropy tail on flag (kRle / kDict territory)
+//   bit2 two-valued flag
+//   bit3 keep the nulls even in ramp mode (nullable column coverage)
 //   bit4 constant flag (kConst needs exactly 1 distinct value, which no other
 //      bit produces: every other flag shape varies by construction)
-//   bit7 bare round-robin qty (kMod needs a wrapped affine sequence whose
-//      on-model values are the bare residues)
+//   bit7 modulo pattern on qty
 inline std::vector<Row> MakeStorageRows(uint8_t shape) {
   const bool ramp = (shape & 1) != 0;
   const bool monotone = (shape & 2) != 0;
@@ -741,10 +740,6 @@ inline void HammerChunk(const PaxChunk& chunk, const Schema& sc,
     double dsum = 0;
     (void)Chimp128ColumnCountSum(chunk, 0, PaxChunk::CompareOp::kLe, 1.0, &cnt,
                                  &dsum, &sc);
-    (void)AlpRdTansColumnCountSum(chunk, 0, PaxChunk::CompareOp::kLe, 1.0, &cnt,
-                                  &dsum, &sc);
-    (void)PatasColumnCountSum(chunk, 0, PaxChunk::CompareOp::kLe, 1.0, &cnt,
-                              &dsum, &sc);
   }
   static_cast<void>(throws);
 }

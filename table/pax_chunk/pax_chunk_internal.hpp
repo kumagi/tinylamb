@@ -254,75 +254,7 @@ inline uint64_t UnpackBitAt(const char* base, uint64_t bit_off, int w) {
   }
   return v;
 }
-struct RleBpRegion {
-  const char* values{nullptr};
-  const char* lengths{nullptr};
-  uint32_t n{0};
-  uint32_t runs{0};
-  uint32_t value_width{0};
-  uint32_t length_width{0};
-  int64_t base{0};
-};
-constexpr uint32_t kRleIdxRestartStride = 16;
-struct RleIdxRegion {
-  const char* values{nullptr};   // FOR-BA value stream
-  const char* lengths{nullptr};  // FOR-BA length stream
-  const char* restart{nullptr};  // nidx entries, u32 BE
-  uint32_t n{0};
-  uint32_t runs{0};
-  uint32_t nidx{0};
-  uint32_t value_bpv{0};
-  uint32_t length_bpv{0};
-  int64_t value_base{0};
-  int64_t length_base{0};
-};
-constexpr uint32_t kStreamVBytePerCtrl = 4;   // values per control byte
-constexpr uint32_t kStreamVByteMaxWidth = 4;  // bytes per value
-constexpr uint32_t kStreamVByteBlock = 16;    // values per block-index entry
-struct StreamVByteRegion {
-  const uint8_t* block_off{nullptr};
-  const uint8_t* ctrl{nullptr};
-  const uint8_t* payload{nullptr};
-  uint32_t n{0};
-  uint32_t stream_len{0};
-  uint32_t nblk{0};
-  uint32_t ctrl_len{0};
-};
-struct RleDeltaRun {
-  uint32_t start;
-  uint32_t length;
-  int64_t value;
-};
-struct RleDeltaRegion {
-  uint32_t n{0};
-  uint32_t run_count{0};
-  uint32_t value_width{0};
-  uint32_t length_width{0};
-  std::array<RleDeltaRun, PaxChunk::kRowGroupSize> runs{};
-};
 constexpr uint32_t kDeltaCheckpointEvery = 128;
-constexpr uint64_t kWahSpan = 63;
-constexpr uint64_t kWahMask63 = (1ULL << kWahSpan) - 1;
-constexpr uint64_t kWahLenMask = (1ULL << 62) - 1;
-constexpr uint32_t kBp128BlockRows = 128;
-constexpr uint32_t kBp128MaxBlocks = PaxChunk::kRowGroupSize / kBp128BlockRows;
-constexpr size_t kBp128MetadataBytes = 33;
-struct Bp128Block {
-  const char* packed{nullptr};
-  const char* packed_end{nullptr};
-  uint32_t rows{0};
-  uint32_t width{0};
-  int64_t minimum{0};
-  int64_t maximum{0};
-  platform::Int128 sum{0};
-};
-struct Bp128Region {
-  std::array<Bp128Block, kBp128MaxBlocks> blocks{};
-  uint32_t n{0};
-  uint32_t block_count{0};
-  size_t encoded_size{0};
-};
-constexpr uint64_t kRiceQMax = 65535;
 constexpr size_t kMaxModeKeys = 4096;
 constexpr size_t kMaxIdxDistinct = 64;
 // Splitmix64 finalizer shared by the profiler (bloom/HLL), the Xor cell
@@ -817,209 +749,6 @@ struct Chimp128Region {
   uint32_t block_count{0};
   size_t encoded_size{0};
 };
-constexpr uint32_t kAlpRdTansBlockRows = 128;
-constexpr uint32_t kAlpRdTansMaxBlocks =
-    PaxChunk::kRowGroupSize / kAlpRdTansBlockRows;
-constexpr size_t kAlpRdTansHeaderBytes = 12;
-constexpr size_t kAlpRdTansDescriptorBytes = 64;
-constexpr uint32_t kAlpRdTansM = 256;
-constexpr uint32_t kAlpRdTansStateBits = 9;
-struct AlpRdTansModel {
-  std::array<uint8_t, 256> symbols{};
-  std::array<uint16_t, 256> frequencies{};
-  std::array<uint16_t, 256> cumulative{};
-  uint16_t count = 0;
-};
-struct AlpRdTansBlock {
-  const char* descriptor{nullptr};
-  const char* stream{nullptr};
-  uint32_t rows{0};
-  uint8_t flags{0};
-  uint8_t leaf_id{0};
-  uint32_t leaf_param{0};
-  uint32_t raw_len{0};
-  uint32_t stream_len{0};
-  uint32_t stream_bits{0};
-  uint64_t first{0};
-  uint64_t minimum{0};
-  uint64_t maximum{0};
-  uint64_t sum{0};
-};
-struct AlpRdTansRegion {
-  std::array<AlpRdTansBlock, kAlpRdTansMaxBlocks> blocks{};
-  AlpRdTansModel model{};
-  std::array<uint16_t, 8> fronts{};
-  uint32_t n{0};
-  uint32_t block_count{0};
-  uint32_t right_width{0};
-  uint32_t dict_count{0};
-  size_t encoded_size{0};
-  const char* streams{nullptr};
-};
-constexpr uint32_t kPatasBlockRows = 128;
-constexpr uint32_t kPatasMaxBlocks = PaxChunk::kRowGroupSize / kPatasBlockRows;
-constexpr size_t kPatasHeaderBytes = 13;
-constexpr size_t kPatasDescriptorBytes = 64;
-constexpr uint32_t kPatasMaxAge = 127;
-constexpr uint64_t kPatasMaxSpan = 71;
-enum PatasMode : uint8_t {
-  kPatasRepeat = 0x00,
-  kPatasPrev = 0x01,
-  kPatasHist = 0x02,
-  kPatasWindow = 0x03,
-};
-struct PatasBlock {
-  const char* meta{nullptr};
-  const char* meta_end{nullptr};
-  const char* payload{nullptr};
-  const char* payload_end{nullptr};
-  uint32_t rows{0};
-  uint8_t flags{0};
-  uint64_t first{0};
-  uint64_t minimum{0};
-  uint64_t maximum{0};
-  uint64_t sum{0};
-};
-struct PatasRegion {
-  std::array<PatasBlock, kPatasMaxBlocks> blocks{};
-  uint32_t n{0};
-  uint32_t block_count{0};
-  size_t encoded_size{0};
-};
-class PatasHistory {
- public:
-  void Reset() {
-    head_ = 0;
-    generation_ = 0;
-  }
-  void Push(uint64_t value) {
-    ++generation_;
-    values_[head_] = value;
-    stamps_[head_] = generation_;
-    head_ = (head_ + 1U) & (kPatasBlockRows - 1U);
-  }
-  [[nodiscard]] uint64_t At(uint32_t position) const {
-    return values_[position & (kPatasBlockRows - 1U)];
-  }
-  [[nodiscard]] bool Holds(uint32_t position) const {
-    return stamps_[position & (kPatasBlockRows - 1U)] == position + 1U;
-  }
-
- private:
-  std::array<uint64_t, kPatasBlockRows> values_{};
-  std::array<uint32_t, kPatasBlockRows> stamps_{};
-  uint32_t head_{0};
-  uint32_t generation_{0};
-};
-constexpr uint32_t kFastPforBlockRows = 128;
-constexpr uint32_t kFastPforMaxBlocks =
-    PaxChunk::kRowGroupSize / kFastPforBlockRows;
-constexpr size_t kFastPforMetaBytes = 35;
-struct FastPforBlock {
-  const char* bmp{nullptr};  // ceil(rows/8) bytes, MSB-first, set = exception
-  const char* packed{nullptr};  // rows*w bits, MSB-first BE (all rows)
-  const char* exc{nullptr};     // nexc x 8B BE full values, row order
-  uint32_t rows{0};
-  uint32_t w{0};
-  uint32_t nexc{0};
-  int64_t minimum{0};
-  int64_t maximum{0};
-  platform::Int128 sum{0};
-};
-struct FastPforRegion {
-  uint32_t n{0};
-  uint32_t block_count{0};
-  std::array<FastPforBlock, kFastPforMaxBlocks> blocks{};
-  size_t encoded_size{0};
-};
-struct FastPforBitmap {
-  std::array<uint64_t, 2> w{0, 0};
-};
-constexpr uint32_t kDeltaFastPforBlockRows = 128;
-constexpr uint32_t kDeltaFastPforMaxBlocks =
-    PaxChunk::kRowGroupSize / kDeltaFastPforBlockRows;
-constexpr size_t kDeltaFastPforMetaBytes = 51;
-struct DeltaFastPforBlock {
-  const char* bmp{
-      nullptr};  // ceil((rows-1)/8) B, MSB-first, set = exception delta
-  const char* packed{nullptr};  // (rows-1)*w bits, MSB-first BE (all deltas)
-  const char* exc{nullptr};     // nexc x 8B BE full deltas, row order
-  uint32_t rows{0};
-  uint32_t w{0};
-  uint32_t nexc{0};
-  int64_t base{0};     // value at the block's first row (the replay seed)
-  int64_t minimum{0};  // TRUE value brackets over the block, base row included
-  int64_t maximum{0};
-  platform::Int128 sum{0};
-  uint64_t dmin{0};  // minimum delta in SIGNED order, as its uint64 bit pattern
-};
-struct DeltaFastPforRegion {
-  uint32_t n{0};
-  uint32_t block_count{0};
-  std::array<DeltaFastPforBlock, kDeltaFastPforMaxBlocks> blocks{};
-  size_t encoded_size{0};
-};
-struct DeltaFastPforBitmap {
-  std::array<uint64_t, 2> w{0, 0};
-};
-struct PlaRegion {
-  uint32_t nseg{0};
-  const char* segs{nullptr};  // nseg x (first i64 BE, d i64 BE, end u32 BE)
-  const char* hdr{nullptr};   // [ischeme u8][iparam u32 BE][nexc u16 BE]
-  const char* bmp{nullptr};   // ceil(n/8) bytes MSB-first
-};
-struct ModRegion {
-  uint64_t a{0};
-  uint64_t b{0};
-  uint64_t m{0};
-  const char* hdr{nullptr};  // [ischeme u8][iparam u32 BE][nexc u16 BE]
-  const char* bmp{nullptr};  // ceil(n/8) bytes MSB-first
-};
-struct LaneRegion {
-  uint32_t nd{0};
-  const char* base{nullptr};  // nd x (base 8B][step 8B] BE, wrapped
-  uint8_t ischeme{0};
-  uint32_t iparam{0};
-  uint32_t nexc{0};
-  const char* bmp{nullptr};  // ceil(n/8) bytes MSB-first, set = on-model
-};
-constexpr uint32_t kTemplateMaxSegments = 8;
-constexpr uint32_t kTemplateMaxWidth = 18;
-struct TemplateRegion {
-  uint32_t n{0};
-  uint32_t nseg{0};
-  uint32_t nexc{0};
-  std::array<uint32_t, kTemplateMaxSegments> widths{};
-  // Literals: base pointers into the region (not NUL-terminated).
-  std::array<const char*, kTemplateMaxSegments + 1> lit{};
-  std::array<uint32_t, kTemplateMaxSegments + 1> lit_len{};
-  const uint8_t* bmp{nullptr};
-  // Per digit segment: the self-contained inner region and its end.
-  std::array<const char*, kTemplateMaxSegments> seg{};
-  std::array<Scheme, kTemplateMaxSegments> seg_scheme{};
-  std::array<uint32_t, kTemplateMaxSegments> seg_param{};
-  std::array<const char*, kTemplateMaxSegments> seg_end{};
-  const char* exc{nullptr};  // first exception entry
-  uint32_t nconf{0};         // == n - nexc
-};
-constexpr uint32_t kDStreamRestart = 16;      // rows per restart-table entry
-constexpr uint32_t kDStreamMaxSymbols = 255;  // code 0 is the escape
-constexpr uint32_t kDStreamMaxSymbolLen = 8;
-struct DStreamRegion {
-  uint32_t n{0};
-  uint32_t nexc{0};
-  uint32_t nconf{0};  // == n - nexc
-  uint32_t nsym{0};
-  uint32_t ndir{0};
-  uint32_t stream_len{0};
-  // Symbol table: code c (1-based) is sym[c - 1] for sym_len[c - 1] bytes.
-  std::array<const char*, kDStreamMaxSymbols> sym{};
-  std::array<uint8_t, kDStreamMaxSymbols> sym_len{};
-  const uint8_t* bmp{nullptr};
-  const char* dir{nullptr};     // ndir x u32 BE stream offsets
-  const char* stream{nullptr};  // nconf x (u8 clen + clen code bytes)
-  const char* exc{nullptr};     // first exception entry
-};
 struct EncodedCol {
   std::vector<char> buf;
   Scheme scheme{Scheme::kPlain};
@@ -1204,45 +933,11 @@ inline void DictSelectedCodeHistogramRun(const uint8_t* src, uint32_t n,
   }
 }
 
-bool ParseRleBpRegion(const char* r, uint32_t n, uint32_t param,
-                      const char* end, RleBpRegion* out);
-int64_t RleBpValueAt(const RleBpRegion& p, uint32_t run);
-uint32_t RleBpLengthAt(const RleBpRegion& p, uint32_t run);
-uint64_t RleIdxForBaOff(const char* p, uint32_t bpv);
-bool ParseRleIdxRegion(const char* r, uint32_t n, uint32_t param,
-                       const char* end, RleIdxRegion* out);
-int64_t RleIdxValueAt(const RleIdxRegion& p, uint32_t run);
-uint32_t RleIdxLengthAt(const RleIdxRegion& p, uint32_t run);
-uint32_t RleIdxRowBefore(const RleIdxRegion& p, uint32_t run);
-uint32_t RleIdxRunAt(const RleIdxRegion& p, uint32_t row);
-uint32_t RleIdxLowerBound(const RleIdxRegion& p, int64_t key);
-uint32_t RleIdxUpperBound(const RleIdxRegion& p, int64_t key);
-bool RleIdxPassingWindow(const RleIdxRegion& p, PaxChunk::CompareOp op,
-                         int64_t lit, uint32_t* first, uint32_t* last);
-uint64_t StreamVByteZigZag(int64_t v);
-int64_t StreamVByteUnZigZag(uint64_t z);
-uint32_t StreamVByteWidth(const StreamVByteRegion& v, uint32_t i);
-int64_t StreamVByteLoad(const StreamVByteRegion& v, uint32_t off, uint32_t w);
-uint32_t StreamVByteOffset(const StreamVByteRegion& v, uint32_t i);
-int64_t StreamVByteValueAt(const StreamVByteRegion& v, uint32_t i);
-bool ParseStreamVByteRegion(const char* r, uint32_t n, uint32_t param,
-                            const char* end, StreamVByteRegion* out);
-void DecodeStreamVByteAll(const StreamVByteRegion& v, int64_t* out);
-uint32_t StreamVByteLowerBound(const StreamVByteRegion& v, int64_t key);
 uint64_t EncodeZigZag64(uint64_t value);
 uint64_t DecodeZigZag64(uint64_t value);
 uint8_t ReverseByte(uint8_t value);
-bool ParseRleDeltaRegion(const char* r, uint32_t n, uint32_t param,
-                         const char* end, RleDeltaRegion* out);
-int64_t RleDeltaValueAt(const RleDeltaRegion& region, uint32_t index);
-bool DecodeRleDeltaAll(const char* r, uint32_t n, uint32_t param,
-                       const char* end, int64_t* out);
 size_t CountRuns(const std::vector<int64_t>& vals);
-uint64_t BitRev64(uint64_t x);
-uint64_t SelectFromWord(uint64_t word, uint64_t k);
 uint64_t HistogramBin(int64_t v, int64_t mn, int64_t mx, uint64_t B);
-uint32_t PopcountBits(const char* b, uint32_t p);
-uint32_t TopKSentinelCount(uint64_t w);
 double Chimp128Double(uint64_t bits);
 uint64_t Chimp128Bits(double value);
 uint64_t Chimp128CanonicalBits(double value);
@@ -1250,128 +945,20 @@ bool ParseChimp128Region(const char* region, uint32_t n, uint32_t param,
                          const char* end, Chimp128Region* out);
 bool DecodeChimp128Block(const Chimp128Block& block, uint64_t* output);
 bool Chimp128MetadataMatches(const Chimp128Region& region);
-uint64_t AlpRdTansBits(double value);
-double AlpRdTansDouble(uint64_t bits);
-uint64_t AlpRdTansCanonicalBits(double value);
-bool AlpRdTansComputeMetadata(const uint64_t* values, uint32_t rows,
-                              uint64_t* first, uint64_t* minimum,
-                              uint64_t* maximum, uint64_t* sum, bool* numeric);
-std::vector<char> AlpRdTansPackBits(const std::vector<uint8_t>& bits);
-bool AlpRdTansBuildModel(const std::vector<std::vector<uint8_t>>& payloads,
-                         AlpRdTansModel* model);
-bool AlpRdTansEncode(const std::vector<uint8_t>& payload,
-                     const AlpRdTansModel& model, std::vector<char>* stream,
-                     uint32_t* stream_bits);
-bool AlpRdTansDecode(const char* stream, size_t stream_len,
-                     uint32_t stream_bits, const AlpRdTansModel& model,
-                     size_t max_output, std::vector<uint8_t>* output);
-bool AlpRdTansDecodePfor(const char* leaf, size_t leaf_len, uint32_t raw_len,
-                         uint32_t width, std::vector<int64_t>* values);
-bool AlpRdTansDecodeBp128(const char* leaf, size_t leaf_len, uint32_t raw_len,
-                          uint32_t leaf_param, std::vector<int64_t>* values);
-// Decodes at most `out.size()` values into a caller-provided buffer; returns
-// false if the block is corrupt or needs more rows than the buffer holds.
-// `rows_out`, when non-null, receives the decoded row count. The fixed-capacity
-// form is what row-at-a-time random access uses to avoid a heap allocation per
-// probe.
-bool AlpRdTansDecodeBlock(const AlpRdTansRegion& region, uint32_t block,
-                          std::span<uint64_t> out,
-                          uint32_t* rows_out = nullptr);
-bool AlpRdTansDecodeBlock(const AlpRdTansRegion& region, uint32_t block,
-                          std::vector<uint64_t>* values);
-bool ParseAlpRdTansRegion(const char* region, uint32_t n, uint32_t param,
-                          const char* end, AlpRdTansRegion* out);
-bool AlpRdTansMetadataMatches(const AlpRdTansRegion& region);
-double PatasDouble(uint64_t bits);
-uint64_t PatasCanonicalBits(double value);
-uint32_t PatasTrailingZeros(uint64_t value);
-uint32_t PatasPayloadBytes(uint64_t value);
-bool PatasComputeMetadata(const uint64_t* values, uint32_t rows,
-                          uint64_t* first, uint64_t* minimum, uint64_t* maximum,
-                          uint64_t* sum, bool* numeric);
-bool PatasReadXor(const char*& cursor, const char* end, uint32_t length,
-                  uint32_t tz, uint64_t* out);
-bool ParsePatasRegion(const char* region, uint32_t n, uint32_t param,
-                      const char* end, PatasRegion* out);
-bool DecodePatasBlock(const PatasBlock& block, uint64_t* output);
-bool PatasMetadataMatches(const PatasRegion& region);
 double AlpFactorOf(int exp);
 bool InnerSchemeOk(uint8_t s);
-bool ParseBp128Region(const char* region, uint32_t n, uint32_t param,
-                      const char* end, Bp128Region* out);
-platform::Int128 Bp128BlockSum(const Bp128Block& block);
-int64_t Bp128ValueAt(const Bp128Region& region, uint32_t index);
-void DecodeBp128Block64(const Bp128Block& decoded, int64_t* output);
-void DecodeBp128Block(const Bp128Region& region, uint32_t block,
-                      int64_t* output);
-void DecodeBp128All(const Bp128Region& region, int64_t* output);
-bool Bp128MetadataMatches(const Bp128Region& region);
-FastPforBitmap FastPforBitmapLoad(const FastPforBlock& blk);
-bool FastPforBitIsException(const FastPforBitmap& bmp, uint32_t t);
-uint32_t FastPforExceptionRank(const FastPforBitmap& bmp, uint32_t t);
-uint64_t FastPforWalk(const char* r, uint32_t n, uint32_t nblk, const char* end,
-                      FastPforRegion* out);
-bool ParseFastPforRegion(const char* r, uint32_t n, uint32_t param,
-                         const char* end, FastPforRegion* out);
-int64_t FastPforValueAt(const FastPforRegion& p, uint32_t idx);
-void FastPforDecodeBlock(const FastPforBlock& blk, int64_t* dst);
-void DecodeFastPforAll(const FastPforRegion& p, int64_t* out);
-bool FastPforMetadataMatches(const FastPforRegion& p);
-DeltaFastPforBitmap DeltaFastPforBitmapLoad(const DeltaFastPforBlock& blk);
-bool DeltaFastPforBitIsException(const DeltaFastPforBitmap& bmp, uint32_t t);
-uint32_t DeltaFastPforExceptionRank(const DeltaFastPforBitmap& bmp, uint32_t t);
-uint64_t DeltaFastPforWalk(const char* r, uint32_t n, uint32_t nblk,
-                           const char* end, DeltaFastPforRegion* out);
-bool ParseDeltaFastPforRegion(const char* r, uint32_t n, uint32_t param,
-                              const char* end, DeltaFastPforRegion* out);
-void DeltaFastPforDecodeBlock(const DeltaFastPforBlock& blk, int64_t* dst);
-void DecodeDeltaFastPforAll(const DeltaFastPforRegion& p, int64_t* out);
-int64_t DeltaFastPforValueAt(const DeltaFastPforRegion& p, uint32_t idx);
-bool DeltaFastPforMetadataMatches(const DeltaFastPforRegion& p);
 int64_t Int64AtPlain(const char* r, uint32_t /*unused*/, uint32_t /*unused*/,
-                     uint32_t idx, const char* region_end,
-                     const uint32_t* /*unused*/);
+                     uint32_t idx, const char* region_end);
 int64_t Int64AtConst(const char* r, uint32_t /*unused*/, uint32_t /*unused*/,
-                     uint32_t /*unused*/, const char* region_end,
-                     const uint32_t* /*unused*/);
+                     uint32_t /*unused*/, const char* region_end);
 int64_t Int64AtForBp(const char* r, uint32_t param, uint32_t /*unused*/,
-                     uint32_t idx, const char* region_end,
-                     const uint32_t* /*unused*/);
+                     uint32_t idx, const char* region_end);
 int64_t Int64AtBitWeave(const char* r, uint32_t /*unused*/, uint32_t /*unused*/,
-                        uint32_t idx, const char* region_end,
-                        const uint32_t* /*unused*/);
-int64_t Int64AtEliasFano(const char* r, uint32_t /*unused*/, uint32_t n,
-                         uint32_t idx, const char* region_end,
-                         const uint32_t* ef_dir);
-bool ParsePlaRegion(const char* r, uint32_t n, uint32_t param,
-                    const char* region_end, PlaRegion* out);
-int64_t PlaSegmentValueAt(const PlaRegion& p, uint32_t j, uint32_t start,
-                          uint32_t idx);
-int64_t Int64AtArith(const char* r, uint32_t param, uint32_t n, uint32_t idx,
-                     const char* region_end, const uint32_t* /*unused*/);
-int64_t Int64AtPla(const char* r, uint32_t param, uint32_t n, uint32_t idx,
-                   const char* region_end, const uint32_t* /*unused*/);
-bool ParseModRegion(const char* r, uint32_t n, uint32_t param,
-                    const char* region_end, ModRegion* out);
-int64_t ModValueAt(const ModRegion& p, uint32_t idx);
-platform::UInt128 ModFloorSum(platform::UInt128 n, platform::UInt128 a,
-                              platform::UInt128 b, platform::UInt128 m);
-uint64_t ModGcd(uint64_t x, uint64_t y);
-uint64_t ModInv(uint64_t u, uint64_t q);
-int64_t Int64AtMod(const char* r, uint32_t param, uint32_t n, uint32_t idx,
-                   const char* region_end, const uint32_t* /*unused*/);
-size_t LaneHeaderBytes(uint32_t nd);
-bool ParseLaneRegion(const char* r, uint32_t n, uint32_t param,
-                     const char* region_end, LaneRegion* out);
-int64_t LaneValueAt(const LaneRegion& p, uint32_t idx);
-int64_t Int64AtLane(const char* r, uint32_t param, uint32_t n, uint32_t idx,
-                    const char* region_end, const uint32_t* /*unused*/);
+                        uint32_t idx, const char* region_end);
 int64_t Int64AtFast(const char* r, Scheme s, uint32_t param, uint32_t n,
-                    uint32_t idx, const char* region_end,
-                    const uint32_t* ef_dir);
+                    uint32_t idx, const char* region_end);
 int64_t Int64RegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
-                      uint32_t idx, const char* region_end,
-                      const uint32_t* ef_dir = nullptr);
+                      uint32_t idx, const char* region_end);
 bool CellIsNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c,
                 uint32_t local);
 bool RgColHasNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c);
@@ -1393,48 +980,15 @@ uint64_t SelNonNullCount(const PaxSelectionVector& sel, const uint8_t* nulls,
                          uint32_t start, uint32_t end);
 Value VarcharRegionAtFsstFallback(const char* r, uint32_t n, uint32_t idx,
                                   const char* region_end);
-bool DecodeFrontCodeAtInto(const char* r, uint32_t param, uint32_t n,
-                           uint32_t idx, const char* region_end,
-                           std::string* out);
-bool ParseTemplateRegion(const char* r, uint32_t n, uint32_t param,
-                         const char* region_end, TemplateRegion* out);
-bool TemplateConforms(const TemplateRegion& t, uint32_t idx);
-uint32_t TemplateSetBefore(const TemplateRegion& t, uint32_t idx);
-bool TemplateSegmentBulk(const char* r, Scheme s, uint32_t param, uint32_t cnt,
-                         const char* end, int64_t* out);
-bool TemplateValueAt(const TemplateRegion& t, uint32_t idx, std::string* out);
-bool ParseDStreamRegion(const char* r, uint32_t n, uint32_t param,
-                        const char* region_end, DStreamRegion* out);
-bool DStreamConforms(const DStreamRegion& t, uint32_t idx);
-uint32_t DStreamSetBefore(const DStreamRegion& t, uint32_t idx);
-bool DStreamRecordAt(const DStreamRegion& t, uint32_t rank, const char** codes,
-                     uint32_t* clen);
-bool DStreamValueAt(const DStreamRegion& t, uint32_t idx, std::string* out);
-bool DStreamEncodeNeedle(const DStreamRegion& t, std::string_view s,
-                         std::string* out);
 Value VarcharRegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
                       uint32_t idx, const char* region_end,
                       const FsstDecodeView* fsst_view = nullptr);
 bool RegionLowerBound(const char* r, Scheme s, uint32_t param, uint32_t n,
-                      int64_t key, uint32_t* pos, const char* region_end,
-                      const uint32_t* ef_dir = nullptr);
+                      int64_t key, uint32_t* pos, const char* region_end);
 bool ForcePlain();
 EncodedCol EncConstI64(int64_t v);
 EncodedCol EncRleI64(const std::vector<int64_t>& vals,
                      size_t budget = kNoEncodeBudget);
-EncodedCol EncRleBpI64(const std::vector<int64_t>& vals,
-                       size_t budget = kNoEncodeBudget, int known_distinct = 0);
-void AppendForBaStream(std::vector<char>& buf, uint64_t base,
-                       const std::vector<uint64_t>& offs, uint32_t bpv);
-uint32_t ForBaStreamWidth(uint64_t max_offset);
-EncodedCol EncRleIdxI64(const std::vector<int64_t>& vals,
-                        size_t budget = kNoEncodeBudget);
-EncodedCol EncStreamVByteI64(const std::vector<int64_t>& vals,
-                             size_t budget = kNoEncodeBudget);
-EncodedCol EncRleDeltaI64(const std::vector<int64_t>& vals,
-                          size_t budget = kNoEncodeBudget);
-bool RleDeltaAdaptiveApplicable(const std::vector<int64_t>& vals,
-                                const EncodedCol& encoded);
 EncodedCol EncForBA(const std::vector<int64_t>& vals,
                     size_t budget = kNoEncodeBudget);
 EncodedCol EncDictI64(const std::vector<int64_t>& vals,
@@ -1442,63 +996,14 @@ EncodedCol EncDictI64(const std::vector<int64_t>& vals,
 EncodedCol EncOpDictI64(const std::vector<int64_t>& vals,
                         size_t budget = kNoEncodeBudget,
                         int known_distinct = 0);
-EncodedCol EncRleDictI64(const std::vector<int64_t>& vals,
-                         size_t budget = kNoEncodeBudget,
-                         int known_distinct = 0);
-EncodedCol EncOpRleI64(const std::vector<int64_t>& vals,
-                       size_t budget = kNoEncodeBudget, int known_distinct = 0);
 EncodedCol EncDeltaFp(const std::vector<int64_t>& vals,
                       size_t budget = kNoEncodeBudget);
-EncodedCol EncBitmap(const std::vector<int64_t>& vals,
-                     size_t budget = kNoEncodeBudget);
 EncodedCol EncOpDictStr(const std::vector<std::string_view>& sv);
 EncodedCol EncFsstStr(const std::vector<std::string_view>& sv);
-EncodedCol EncFrontCodeStr(const std::vector<std::string_view>& sv,
-                           uint32_t restart_every = 16);
 EncodedCol EncBitWeaveI64(const std::vector<int64_t>& vals,
                           size_t budget = kNoEncodeBudget);
-EncodedCol EncBp128I64(const std::vector<int64_t>& vals,
-                       size_t budget = kNoEncodeBudget);
-EncodedCol EncodeInnerI64(const std::vector<int64_t>& vals,
-                          size_t budget = kNoEncodeBudget);
-EncodedCol EncFreqI64(const std::vector<int64_t>& vals,
-                      size_t budget = kNoEncodeBudget);
-EncodedCol EncTopKI64(const std::vector<int64_t>& vals,
-                      size_t budget = kNoEncodeBudget);
-EncodedCol EncArithI64(const std::vector<int64_t>& vals,
-                       size_t budget = kNoEncodeBudget);
-EncodedCol EncPlaI64(const std::vector<int64_t>& vals,
-                     size_t budget = kNoEncodeBudget);
-EncodedCol EncModI64(const std::vector<int64_t>& vals,
-                     size_t budget = kNoEncodeBudget);
-EncodedCol EncLaneI64(const std::vector<int64_t>& vals,
-                      size_t budget = kNoEncodeBudget);
-EncodedCol EncSparseI64(const std::vector<int64_t>& vals,
-                        const std::vector<uint8_t>& null_bmp,
-                        size_t budget = kNoEncodeBudget);
-EncodedCol EncDictXI64(const std::vector<int64_t>& vals,
-                       size_t budget = kNoEncodeBudget, int known_distinct = 0);
-EncodedCol EncDictXStr(const std::vector<std::string_view>& sv);
-EncodedCol EncTemplateStr(const std::vector<std::string_view>& sv);
-EncodedCol EncDStreamStr(const std::vector<std::string_view>& sv);
-EncodedCol EncPforI64(const std::vector<int64_t>& vals,
-                      size_t budget = kNoEncodeBudget);
-EncodedCol EncFastPforI64(const std::vector<int64_t>& vals,
-                          size_t budget = kNoEncodeBudget);
-bool DeltaFastPforStationaryDeltas(const std::vector<int64_t>& vals);
-EncodedCol EncDeltaFastPforI64(const std::vector<int64_t>& vals,
-                               size_t budget = kNoEncodeBudget);
-EncodedCol EncEliasFanoI64(const std::vector<int64_t>& vals,
-                           size_t budget = kNoEncodeBudget);
-uint64_t SelectBit(const char* hbmp, uint64_t len, uint64_t idx);
-uint64_t SelectBitDir(const char* hbmp, uint64_t len, uint64_t idx,
-                      const uint32_t* dir);
 EncodedCol EncChimp128F64(const std::vector<uint64_t>& bits);
 EncodedCol EncAlpF64(const std::vector<uint64_t>& bits);
-EncodedCol EncAlpRdTansF64(const std::vector<uint64_t>& bits);
-EncodedCol EncPatasF64(const std::vector<uint64_t>& bits);
-EncodedCol EncPatasF64WithBudget(const std::vector<uint64_t>& bits,
-                                 size_t budget);
 void BuildCellsInto(const SortedRun::Entry& e, const std::vector<char>& blob,
                     const Schema& sc, const std::vector<ValueType>& col_types,
                     size_t row_idx, RgCells* out);
@@ -1540,33 +1045,6 @@ inline bool IsSignedInt64PushdownColumn(const Schema& sc, slot_t column) {
 void OpDictWindowForValue(const char* region, uint32_t n, uint32_t param,
                           PaxChunk::CompareOp op, int64_t lit, uint64_t* lo,
                           uint64_t* span, bool* clamp_pass);
-bool RleDictMatch(PaxChunk::CompareOp op, int64_t v, int64_t lit);
-bool TopKRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                        const char* region_end, PaxChunk::CompareOp op,
-                        int64_t lit, uint64_t* count_out, int64_t* sum_out);
-bool Bp128RegionCountSumParsed(const Bp128Region& parsed,
-                               PaxChunk::CompareOp op, int64_t literal,
-                               uint64_t* count_out, int64_t* sum_out);
-bool FastPforRegionCountSumParsed(const FastPforRegion& parsed,
-                                  PaxChunk::CompareOp op, int64_t literal,
-                                  uint64_t* count_out, int64_t* sum_out);
-bool FastPforRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                            const char* region_end, PaxChunk::CompareOp op,
-                            int64_t literal, uint64_t* count_out,
-                            int64_t* sum_out);
-bool DeltaFastPforRegionCountSumParsed(const DeltaFastPforRegion& parsed,
-                                       PaxChunk::CompareOp op, int64_t literal,
-                                       uint64_t* count_out, int64_t* sum_out);
-bool DeltaFastPforRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                                 const char* region_end, PaxChunk::CompareOp op,
-                                 int64_t literal, uint64_t* count_out,
-                                 int64_t* sum_out);
-bool RleDeltaSelectedSum(const char* region, uint32_t n, uint32_t param,
-                         const char* region_end, const uint8_t* null_bmp,
-                         const uint64_t* selected, platform::Int128* sum_out);
-bool OpRleRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                         const char* region_end, PaxChunk::CompareOp op,
-                         int64_t lit, uint64_t* count_out, int64_t* sum_out);
 
 // Adds coefficient * subtotal if both the product and result fit in signed
 // 128 bits. On overflow, returns false and leaves *total unchanged.

@@ -36,20 +36,20 @@ values identical to AST values — it is not a divergence from the reference.
   flagging wrapped lanes for AST-identical overflow errors),
   `JitBytesKernels` (`CompileEqualsConst`/`CompileByteLength`/`FilterEquals`/
   `ComputeByteLength`), as well as specialized kernels (`JitLiteralSearch`,
-  `JitDelimitedCapture`, `JitGroupHash`, `JitDatePartHash`,
-  `JitStringFingerprint`, `JitBranchlessProgram`, `JitDenseSplitRadixAgg`,
-  `JitPacked2x32HashProbe`, `JitPacked2x32RadixDedup`, `JitRadixKeyDoubleAgg`);
+  `JitDelimitedCapture`, `JitBranchlessProgram`, `JitStageProgram`,
+  `JitPacked2x32HashProbe`);
   runs target-aware LLVM O3 middle-end (`TINYLAMB_JIT_DISABLE_OPT=1` disables,
-  `TINYLAMB_JIT_DUMP_DIR` dumps IR/object files); process-lifetime
-  function-pointer cache (TPDE ARM64 arena gated by `TINYLAMB_ENABLE_TPDE_JIT`
-  charges RWX slabs to `ProcessMemoryBudget::Global()`).
+  `TINYLAMB_JIT_DUMP_DIR` dumps IR/object files) under `JitCacheRegistry`
+  budgeted singleflight caches.
 - `pax_jit.{hpp,cpp}` (`PaxCompressedJit`) — compressed-domain LLVM ORC kernels
-  over `PaxChunk` and `PaxNativeGrid` (`SupportsColumnType` fails closed on
+  over the 11 core `PaxChunk::Scheme`s (`kPlain`..`kChimp128`) and
+  `PaxNativeGrid` (`SupportsColumnType` fails closed on
   `kStruct`/`kArray`/`kNumeric`, `FusedDoubleFilterAggregate`, `FusedTpchQ1`,
-  `FusedTpchQ1Double`, `FilterRowIndices`, `FilterDenseBitsetNativeBlock`,
-  `FilterRangeNativeBlock`, `FilterBytesInNativeBlock`, plus AArch64 NEON
-  symmetry; the 10 legacy `FilterCountSum*`/`FilterMask*`/`FusedFilterAggregate`/
-  `GetCollapsedProbeAggKernel` APIs were pruned).
+  `FusedTpchQ1Double`, `FilterRowIndices`, `FusedDoubleFilterAggregateNativeGrid`,
+  `FilterRowIndicesNativeGrid`, `FilterDenseBitsetNativeBlock`,
+  `FilterRangeNativeBlock`, `FilterBytesInNativeBlock`, `CompiledContainsDfa`,
+  `GroupedVarCharContainsCountBlock`, `MatchPaxNativeVarCharBlock`,
+  `FusedDictDisjScalarAggChunk`).
 - `collation.{hpp,cpp}` — the *static* collation an expression asks for:
   `CollationOfExpression` (a `COLLATE(x, 'spec')` call; everything else is
   kNone) and `CollationOfOrdering` (one collated key makes the whole ORDER BY

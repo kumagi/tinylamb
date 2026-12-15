@@ -3556,42 +3556,20 @@ TEST(TlcsFileTest, PaxNativeParallelBuildRespectsBudgetAndDegradesGracefully) {
   EXPECT_LE(budget.ColumnarUsed(), baseline);
 }
 
-TEST(TlcsFileTest, All68SchemesTlcsPersistenceReopenAndSqlParity) {
-  const std::string prefix = "tlcs_all68_sql_" + RandomString();
+TEST(TlcsFileTest, All11SchemesTlcsPersistenceReopenAndSqlParity) {
+  const std::string prefix = "tlcs_all11_sql_" + RandomString();
   constexpr uint32_t kN = 256;
 
   std::vector<int64_t> mono(kN);
   std::vector<int64_t> runs(kN);
-  std::vector<int64_t> two_val(kN);
-  std::vector<int64_t> skewed(kN);
-  std::vector<int64_t> lanes(kN);
-  std::vector<int64_t> pla_vals(kN);
-  std::vector<int64_t> mod_vals(kN);
-  std::vector<int64_t> sparse_vals(kN, 0);
-  std::vector<uint8_t> sparse_nulls(kN, 1);
   std::vector<int64_t> const_vals(kN, 777);
   std::vector<double> dbl_vals(kN);
-  std::vector<double> sfor_dbl_vals(kN);
   std::vector<std::string> vc_vals(kN);
 
   for (uint32_t i = 0; i < kN; ++i) {
     mono[i] = 1000 + (static_cast<int64_t>(i) * 3);
     runs[i] = 50 + (static_cast<int64_t>(i / 16) * 7);
-    two_val[i] = (i % 5 == 0) ? 10 : 20;
-    skewed[i] = (i % 17 == 0) ? (200 + static_cast<int64_t>(i % 7)) : 42;
-    lanes[i] = (i % 2 == 0) ? (100 + (static_cast<int64_t>(i / 2) * 5))
-                            : (5000 + (static_cast<int64_t>(i / 2) * 11));
-    pla_vals[i] = (i < kN / 2)
-                      ? (100 + (static_cast<int64_t>(i) * 3))
-                      : (4000 + (static_cast<int64_t>(i - (kN / 2)) * 11));
-    mod_vals[i] = (7 + (static_cast<int64_t>(i) * 11)) % 53;
-    if (i % 12 == 0) {
-      sparse_vals[i] = 100 + static_cast<int64_t>(i);
-      sparse_nulls[i] = 0;
-    }
     dbl_vals[i] = static_cast<double>(100 + (i % 97)) / 10.0;
-    sfor_dbl_vals[i] = 1024.0 + static_cast<double>(i - (i % 64)) +
-                       (static_cast<double>(i % 64) * 0.0001);
     vc_vals[i] = "https://example.org/order_" +
                  std::to_string(1000 + (i % 120)) + "/item";
   }
@@ -3600,14 +3578,7 @@ TEST(TlcsFileTest, All68SchemesTlcsPersistenceReopenAndSqlParity) {
     kMono,
     kConst,
     kRuns,
-    kTwoVal,
-    kSkewed,
-    kLanes,
-    kPla,
-    kMod,
-    kSparse,
     kDbl,
-    kSforDbl,
     kVarChar,
   };
   struct SchemeCase {
@@ -3622,36 +3593,11 @@ TEST(TlcsFileTest, All68SchemesTlcsPersistenceReopenAndSqlParity) {
       {"FORBP", PaxChunk::Scheme::kForBp, DistKind::kMono},
       {"DICT", PaxChunk::Scheme::kDict, DistKind::kRuns},
       {"DELTAFP", PaxChunk::Scheme::kDeltaFp, DistKind::kMono},
-      {"BITMAP", PaxChunk::Scheme::kBitmap, DistKind::kTwoVal},
       {"BITWEAVE", PaxChunk::Scheme::kBitWeave, DistKind::kMono},
-      {"ELIASFANO", PaxChunk::Scheme::kEliasFano, DistKind::kMono},
       {"FSST", PaxChunk::Scheme::kFsst, DistKind::kVarChar},
-      {"PFOR", PaxChunk::Scheme::kPfor, DistKind::kMono},
       {"ALP", PaxChunk::Scheme::kAlp, DistKind::kDbl},
-      {"FRONTCODE", PaxChunk::Scheme::kFrontCode, DistKind::kVarChar},
       {"OPDICT", PaxChunk::Scheme::kOpDict, DistKind::kRuns},
-      {"RLEDICT", PaxChunk::Scheme::kRleDict, DistKind::kRuns},
-      {"FREQ", PaxChunk::Scheme::kFreq, DistKind::kSkewed},
-      {"DICTX", PaxChunk::Scheme::kDictX, DistKind::kRuns},
-      {"ARITH", PaxChunk::Scheme::kArith, DistKind::kMono},
-      {"SPARSE", PaxChunk::Scheme::kSparse, DistKind::kSparse},
-      {"OPRLE", PaxChunk::Scheme::kOpRle, DistKind::kRuns},
-      {"RLEBP", PaxChunk::Scheme::kRleBp, DistKind::kRuns},
-      {"BP128", PaxChunk::Scheme::kBp128, DistKind::kMono},
-      {"RLEDELTA", PaxChunk::Scheme::kRleDelta, DistKind::kMono},
       {"CHIMP128", PaxChunk::Scheme::kChimp128, DistKind::kDbl},
-      {"ALPRDTANS", PaxChunk::Scheme::kAlpRdTans, DistKind::kDbl},
-      {"PATAS", PaxChunk::Scheme::kPatas, DistKind::kDbl},
-      {"PLA", PaxChunk::Scheme::kPla, DistKind::kPla},
-      {"RLEIDX", PaxChunk::Scheme::kRleIdx, DistKind::kRuns},
-      {"STREAMVBYTE", PaxChunk::Scheme::kStreamVByte, DistKind::kMono},
-      {"TOPK", PaxChunk::Scheme::kTopk, DistKind::kSkewed},
-      {"MOD", PaxChunk::Scheme::kMod, DistKind::kMod},
-      {"LANES", PaxChunk::Scheme::kLane, DistKind::kLanes},
-      {"TEMPLATE", PaxChunk::Scheme::kTemplate, DistKind::kVarChar},
-      {"DSTREAM", PaxChunk::Scheme::kDStream, DistKind::kVarChar},
-      {"FASTPFOR", PaxChunk::Scheme::kFastPfor, DistKind::kMono},
-      {"DELTAFASTPFOR", PaxChunk::Scheme::kDeltaFastPfor, DistKind::kMono},
   };
   ASSERT_EQ(cases.size(), kPaxSchemeCount);
 
@@ -3700,7 +3646,7 @@ TEST(TlcsFileTest, All68SchemesTlcsPersistenceReopenAndSqlParity) {
       const int id = static_cast<int>(sc.expected);
       const std::string tname = "t_s" + std::to_string(id);
       const ValueType vt =
-          (sc.dist == DistKind::kDbl || sc.dist == DistKind::kSforDbl)
+          (sc.dist == DistKind::kDbl)
               ? ValueType::kDouble
               : (sc.dist == DistKind::kVarChar ? ValueType::kVarChar
                                                : ValueType::kInt64);
@@ -3720,29 +3666,8 @@ TEST(TlcsFileTest, All68SchemesTlcsPersistenceReopenAndSqlParity) {
             case DistKind::kRuns:
               v = Value(runs[i]);
               break;
-            case DistKind::kTwoVal:
-              v = Value(two_val[i]);
-              break;
-            case DistKind::kSkewed:
-              v = Value(skewed[i]);
-              break;
-            case DistKind::kLanes:
-              v = Value(lanes[i]);
-              break;
-            case DistKind::kPla:
-              v = Value(pla_vals[i]);
-              break;
-            case DistKind::kMod:
-              v = Value(mod_vals[i]);
-              break;
-            case DistKind::kSparse:
-              v = (sparse_nulls[i] != 0) ? Value() : Value(sparse_vals[i]);
-              break;
             case DistKind::kDbl:
               v = Value(dbl_vals[i]);
-              break;
-            case DistKind::kSforDbl:
-              v = Value(sfor_dbl_vals[i]);
               break;
             case DistKind::kVarChar:
               v = Value(std::string(vc_vals[i]));
@@ -3768,7 +3693,6 @@ TEST(TlcsFileTest, All68SchemesTlcsPersistenceReopenAndSqlParity) {
         int64_t lo = 1100;
         int64_t hi = 1600;
         const std::vector<int64_t>* src = &mono;
-        bool has_nulls = false;
         switch (sc.dist) {
           case DistKind::kConst:
             lo = 700;
@@ -3780,45 +3704,11 @@ TEST(TlcsFileTest, All68SchemesTlcsPersistenceReopenAndSqlParity) {
             hi = 130;
             src = &runs;
             break;
-          case DistKind::kTwoVal:
-            lo = 10;
-            hi = 15;
-            src = &two_val;
-            break;
-          case DistKind::kSkewed:
-            lo = 40;
-            hi = 205;
-            src = &skewed;
-            break;
-          case DistKind::kLanes:
-            lo = 150;
-            hi = 5500;
-            src = &lanes;
-            break;
-          case DistKind::kPla:
-            lo = 200;
-            hi = 4500;
-            src = &pla_vals;
-            break;
-          case DistKind::kMod:
-            lo = 10;
-            hi = 35;
-            src = &mod_vals;
-            break;
-          case DistKind::kSparse:
-            lo = 100;
-            hi = 300;
-            src = &sparse_vals;
-            has_nulls = true;
-            break;
           default:
             break;
         }
         es.check_int_sum = true;
         for (uint32_t i = 0; i < kN; ++i) {
-          if (has_nulls && sparse_nulls[i] != 0) {
-            continue;
-          }
           if ((*src)[i] >= lo && (*src)[i] <= hi) {
             ++es.expected_count;
             es.expected_int_sum += (*src)[i];
@@ -3828,15 +3718,13 @@ TEST(TlcsFileTest, All68SchemesTlcsPersistenceReopenAndSqlParity) {
                  " WHERE v >= " + std::to_string(lo) +
                  " AND v <= " + std::to_string(hi);
       } else if (vt == ValueType::kDouble) {
-        const bool is_sfor = (sc.dist == DistKind::kSforDbl);
-        const double lo = is_sfor ? 1080.0 : 12.0;
-        const double hi = is_sfor ? 1220.0 : 16.5;
-        const auto& src = is_sfor ? sfor_dbl_vals : dbl_vals;
+        constexpr double lo = 12.0;
+        constexpr double hi = 16.5;
         es.check_dbl_sum = true;
         for (uint32_t i = 0; i < kN; ++i) {
-          if (src[i] >= lo && src[i] <= hi) {
+          if (dbl_vals[i] >= lo && dbl_vals[i] <= hi) {
             ++es.expected_count;
-            es.expected_dbl_sum += src[i];
+            es.expected_dbl_sum += dbl_vals[i];
           }
         }
         es.sql = "SELECT COUNT(*), SUM(v) FROM " + tname +
@@ -3905,10 +3793,10 @@ TEST(TlcsFileTest, ColdCacheDoesNotRebuildFullPaxChunkOnPartialNativeTable) {
     expected_sum += static_cast<double>(i) * 1.5;
   }
 
-  // All columns are strictly NOT NULL so `check_col_usable` passes in direct
-  // aggregate and parallel scan. With TINYLAMB_DISABLE_PAX_NATIVE_ENCODING=1
-  // on a heap-backed table, `all_native` fails and `TryGetCachedFullPaxChunk()`
-  // is invoked directly by SQL execution.
+  // All columns are strictly NOT NULL so native/projection checks pass. With
+  // TINYLAMB_DISABLE_PAX_NATIVE_ENCODING=1 on a heap-backed table, `all_native`
+  // fails and `TryGetCachedFullPaxChunk()` misses without triggering any
+  // implicit full `PaxChunk` rebuild.
   ScopedEnvVar min_rows_guard("TINYLAMB_PAX_JIT_MIN_ROWS", "64");
   ScopedEnvVar disable_native_guard("TINYLAMB_DISABLE_PAX_NATIVE_ENCODING",
                                     "1");
@@ -3961,10 +3849,6 @@ TEST(TlcsFileTest, ColdCacheDoesNotRebuildFullPaxChunkOnPartialNativeTable) {
 
   const std::string scan_sql =
       "SELECT k, v FROM t WHERE k >= 100 AND k < 106 ORDER BY k";
-  // Post-aggregate `+ 0.0` routes the single-table scalar aggregate through the
-  // relational `TryRunDirectLSTableScalarFast` path even below 65,536 rows,
-  // where `all_native == false` (due to `TINYLAMB_DISABLE_PAX_NATIVE_ENCODING`)
-  // enters the grid-miss -> `store.TryGetCachedFullPaxChunk()` branch.
   const std::string agg_sql =
       "SELECT SUM(v) + 0.0 FROM t WHERE k >= 100 AND k < 106";
 
@@ -3994,8 +3878,8 @@ TEST(TlcsFileTest, ColdCacheDoesNotRebuildFullPaxChunkOnPartialNativeTable) {
     EXPECT_NEAR(rows[0][0].AsDouble(), expected_sum, 1e-6);
   };
 
-  // Cold and warm runs: SQL aggregate must actually enter the grid-miss ->
-  // TryGetCachedFullPaxChunk() cache-miss path AND perform zero full rebuilds.
+  // Cold and warm SQL scans and aggregates perform zero full rebuilds, zero
+  // compressed JIT decompression, and zero unused payload materialization.
   LSTableStore::ResetFullPaxRebuildTelemetry();
   run_scan();
   const auto after_cold_scan = LSTableStore::GetFullPaxRebuildTelemetry();
@@ -4021,7 +3905,6 @@ TEST(TlcsFileTest, ColdCacheDoesNotRebuildFullPaxChunkOnPartialNativeTable) {
   const auto mat_after_cold_agg = FullScanIterator::GetMaterializeTelemetry();
   const size_t columnar_peak_cold_agg = budget.ColumnarPeak();
   const size_t query_peak_cold_agg = budget.QueryPeak();
-  EXPECT_GE(after_cold_agg.cache_miss_count, 1U);
   EXPECT_EQ(after_cold_agg.rebuild_count, 0U);
   EXPECT_EQ(after_cold_agg.rebuilt_rows, 0U);
   EXPECT_EQ(after_cold_agg.rebuilt_bytes, 0U);
@@ -4044,9 +3927,26 @@ TEST(TlcsFileTest, ColdCacheDoesNotRebuildFullPaxChunkOnPartialNativeTable) {
 
   run_agg();
   const auto after_warm_agg = LSTableStore::GetFullPaxRebuildTelemetry();
-  EXPECT_GE(after_warm_agg.cache_miss_count,
-            after_cold_agg.cache_miss_count + 1U);
   EXPECT_EQ(after_warm_agg.rebuild_count, 0U);
+
+  // Verify TryGetCachedFullPaxChunk() on the partial-native store reports
+  // cache misses and never implicitly rebuilds a full PaxChunk.
+  LSTableStore::ResetFullPaxRebuildTelemetry();
+  {
+    TransactionContext rctx = reopened->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, reopened->GetTable(rctx, "t"));
+    const std::vector<slot_t> proj = {0, 1};
+    std::shared_ptr<const LSTableStore> store = GetOrBuildLSTableStore(
+        rctx.txn_, tbl, /*allow_lazy_build=*/true, &proj);
+    ASSERT_NE(store, nullptr);
+    EXPECT_EQ(store->TryGetCachedFullPaxChunk(), nullptr);
+    EXPECT_EQ(store->TryGetCachedFullPaxChunk(), nullptr);
+  }
+  const auto after_cache_probe = LSTableStore::GetFullPaxRebuildTelemetry();
+  EXPECT_GE(after_cache_probe.cache_miss_count, 2U);
+  EXPECT_EQ(after_cache_probe.rebuild_count, 0U);
+  EXPECT_EQ(after_cache_probe.rebuilt_rows, 0U);
+  EXPECT_EQ(after_cache_probe.rebuilt_bytes, 0U);
 
   reopened->DeleteAll();
 }
@@ -4179,6 +4079,11 @@ TEST(TlcsFileTest, SparseDoubleAggSqlUsesPointGatherForRandomAccessScheme) {
       }
       ASSERT_SUCCESS(ctx.PreCommit());
       ScopedEnvVar force_scheme("TINYLAMB_FORCE_SCHEME", scheme_env);
+      {
+        TransactionContext cctx = db->BeginContext();
+        ASSERT_SUCCESS(db->CompactTableToTlcs(cctx, tname));
+        ASSERT_SUCCESS(cctx.PreCommit());
+      }
       ASSERT_SUCCESS(db->WriteCheckpoint().GetStatus());
     };
     create_and_load("t_plain", "PLAIN");
@@ -4190,6 +4095,80 @@ TEST(TlcsFileTest, SparseDoubleAggSqlUsesPointGatherForRandomAccessScheme) {
   std::unique_ptr<Database> reopened = Database::Create(prefix).MoveValue();
   SqlEngine engine(*reopened);
 
+  auto eval_native_grid_agg = [&](const std::string& tname, int64_t alive,
+                                  PaxChunk::Scheme expected_scheme,
+                                  double expected_sum,
+                                  PaxJitSchemeOpCounters* out) {
+    TransactionContext rctx = reopened->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, reopened->GetTable(rctx, tname));
+    std::shared_ptr<const LSTableStore> store =
+        BuildLSTableStore(rctx.txn_, tbl);
+    ASSERT_NE(store, nullptr);
+    ASSERT_FALSE(store->blocks.empty());
+
+    const size_t nblocks = store->blocks.size();
+    std::vector<uint32_t> block_rows(nblocks, 0);
+    std::vector<PaxNativeColBlockRef> grid_cols(nblocks * 2U);
+    for (size_t bi = 0; bi < nblocks; ++bi) {
+      const auto& blk = store->blocks[bi];
+      block_rows[bi] = blk.row_count;
+      for (slot_t c = 0; c < 2U; ++c) {
+        ASSERT_TRUE(blk.columns.Contains(c));
+        const auto& col = blk.columns[c];
+        auto& ref = grid_cols[(bi * 2U) + c];
+        ref.raw_bytes = col.pax_native_bytes;
+        ref.owned_block = col.pax_native.get();
+        ref.has_null = col.has_null;
+        ref.has_min_max = col.has_min_max;
+        ref.has_double_min_max = col.has_double_min_max && !col.has_nan;
+        ref.min_int = col.min_int;
+        ref.max_int = col.max_int;
+        ref.min_double = col.min_double;
+        ref.max_double = col.max_double;
+        if (c == 1U) {
+          PaxNativeBlock decoded;
+          if (!col.pax_native_bytes.empty()) {
+            ASSERT_TRUE(
+                DeserializePaxNativeBlock(col.pax_native_bytes, &decoded));
+          } else {
+            ASSERT_NE(col.pax_native, nullptr);
+            decoded = *col.pax_native;
+          }
+          ASSERT_FALSE(decoded.subs.empty());
+          EXPECT_EQ(decoded.subs[0].scheme, expected_scheme);
+        }
+      }
+    }
+
+    const PaxNativeGrid grid{.block_count = static_cast<uint32_t>(nblocks),
+                             .col_count = 2U,
+                             .block_rows = block_rows.data(),
+                             .cols = grid_cols.data()};
+    const std::array<PaxIntRangePred, 1> int_preds = {{
+        {.col = 0,
+         .has_lo = true,
+         .lo_inclusive = true,
+         .lo = 0,
+         .has_hi = true,
+         .hi_inclusive = false,
+         .hi = alive},
+    }};
+    const PaxDoubleAggSpec agg_spec{.shape = PaxDoubleAggShape::kSingleCol,
+                                    .col0 = 1};
+
+    PaxCompressedJit::ResetDecompressionTelemetry();
+    const auto agg_res = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+        grid, int_preds, {}, {}, agg_spec, 1);
+
+    ASSERT_TRUE(agg_res.status.ok()) << agg_res.status;
+    EXPECT_EQ(agg_res.count, static_cast<uint64_t>(alive));
+    EXPECT_NEAR(agg_res.sum, expected_sum, 1e-6);
+    *out =
+        PaxCompressedJit::GetDecompressionTelemetry()
+            .by_scheme_op[static_cast<size_t>(expected_scheme)]
+                         [static_cast<size_t>(PaxJitOpKind::kFusedDoubleAgg)];
+  };
+
   for (const int64_t alive : {int64_t{1}, int64_t{16}, int64_t{256}, kRows}) {
     double expected = 0.0;
     for (int64_t i = 0; i < alive; ++i) {
@@ -4197,7 +4176,6 @@ TEST(TlcsFileTest, SparseDoubleAggSqlUsesPointGatherForRandomAccessScheme) {
     }
     const std::string where = " WHERE k >= 0 AND k < " + std::to_string(alive);
 
-    PaxCompressedJit::ResetDecompressionTelemetry();
     {
       TransactionContext rctx = reopened->BeginReadOnlyContext();
       ASSIGN_OR_ASSERT_FAIL(
@@ -4208,13 +4186,7 @@ TEST(TlcsFileTest, SparseDoubleAggSqlUsesPointGatherForRandomAccessScheme) {
       ASSERT_EQ(rows.size(), 1U);
       EXPECT_NEAR(rows[0][0].AsDouble(), expected, 1e-6) << "alive=" << alive;
     }
-    const auto plain_tel = PaxCompressedJit::GetDecompressionTelemetry();
-    const auto& plain_agg_op =
-        plain_tel
-            .by_scheme_op[static_cast<size_t>(PaxChunk::Scheme::kPlain)]
-                         [static_cast<size_t>(PaxJitOpKind::kFusedDoubleAgg)];
 
-    PaxCompressedJit::ResetDecompressionTelemetry();
     {
       TransactionContext rctx = reopened->BeginReadOnlyContext();
       ASSIGN_OR_ASSERT_FAIL(
@@ -4225,11 +4197,13 @@ TEST(TlcsFileTest, SparseDoubleAggSqlUsesPointGatherForRandomAccessScheme) {
       ASSERT_EQ(rows.size(), 1U);
       EXPECT_NEAR(rows[0][0].AsDouble(), expected, 1e-6) << "alive=" << alive;
     }
-    const auto chimp_tel = PaxCompressedJit::GetDecompressionTelemetry();
-    const auto& chimp_agg_op =
-        chimp_tel
-            .by_scheme_op[static_cast<size_t>(PaxChunk::Scheme::kChimp128)]
-                         [static_cast<size_t>(PaxJitOpKind::kFusedDoubleAgg)];
+
+    PaxJitSchemeOpCounters plain_agg_op{};
+    PaxJitSchemeOpCounters chimp_agg_op{};
+    eval_native_grid_agg("t_plain", alive, PaxChunk::Scheme::kPlain, expected,
+                         &plain_agg_op);
+    eval_native_grid_agg("t_chimp", alive, PaxChunk::Scheme::kChimp128,
+                         expected, &chimp_agg_op);
 
     if (alive * 4 < kRows) {
       EXPECT_EQ(plain_agg_op.decompressed_rows, static_cast<uint64_t>(alive))

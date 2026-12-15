@@ -112,588 +112,45 @@ class PaxChunk final {
   // smallest encoding, so PLAIN remains the fallback.
   enum class Scheme : uint8_t {
     kPlain = 0,
-    kConst = 1,    // single value for the whole region
-    kRle = 2,      // [runs u32][{value 8B}{len u32}]x      param=runs
-    kForBp = 3,    // [base 8B][bpv-byte LE offsets]      param=bpv(1..8)
-                   // (scheme ID reuses the historical "FOR-BP" name; the
-                   // layout is byte-aligned FOR-BA, not bit-packed)
-    kDict = 4,     // int: [n u16][codes w bits][dict 8B*n]
-                   // str: [n u16][codes w bits][len-prefixed strings]
-                   //                                             param=n
-    kDeltaFp = 5,  // sorted ints: [first 8B][checkpoints][deltas w bits]
-                   //                                      param=w
-    kBitmap = 6,  // two-valued: [true 8B][false 8B][bitmap ceil(n/8) MSB-first]
-                  //                                      param=unused(0)
-    kBitWeave = 7,   // ints: [base 8B][w u8][bitpacked v-base, w bits] (true
-                     // column bit-packing; bpv need not be a whole byte)
-                     //                                      param=w
-    kEliasFano = 8,  // monotonic ints: [base 8B][maxd 8B][l u8]
-                     // [high bitmap (n+maxd>>l) bits][low bits (n*l bits)]
-                     //                                      param=l
-    kFsst = 9,       // varchar: DuckDB's FSST (Fast Static Symbol Table).
-                     // [nsym u16][symbols][n u32 offsets][code stream]; code 0
-                     // = 1 literal byte, codes 1..nsym = symbol strings.
-                     // param=nsym.
-    kPfor = 10,      // ints: patched FOR. [base 8B BE][w u8][nexc u16 BE]
-                     // [packed low-w offsets: n*w bits MSB-first]
-                     // [exc_pos u16 BE x nexc][exc_val 8B BE x nexc].
-                     // Packed part holds (v-base) & ((1<<w)-1); exception
-                     // positions overwrite with full values. param=w.
-    kAlp = 11,  // doubles: ALP (Adaptive Lossless floating-Point, SIGMOD'24).
-                // Exact decimal factorization v == (double)m / 10^e with m an
-                // int64; the mantissa vector is compressed by a composed
-                // integer backend. Layout:
-                // [exp u8][backend u8][nexc u16]
-                // [exc (pos u16 + val 8B) x nexc][inner region]
-                // backend = inner scheme ID (kConst / kRle / kDict /
-                // kBitWeave); the inner region is that scheme's ordinary
-                // self-contained region. param unused (inner headers rule).
-                // Values that do not factor exactly (incl. -0.0 / NaN /
-                // huge magnitudes) become PFOR-style exceptions carrying
-                // full 8B values.
-    kFrontCode = 12,  // varchar: front coding (incremental/prefix encoding;
-                      // Parquet DELTA_BYTE_ARRAY, LevelDB restart points).
-                      // [nrestart u16 BE][stream_len u32 BE]
-                      // [restart u32 BE x nrestart][entry stream]
-                      // Each entry is [plen u16 BE][slen u16 BE][suffix],
-                      // value_i = prev_value[0..plen) + suffix; every
-                      // restart_every-th entry restarts the chain (plen=0,
-                      // full string) and its stream offset sits in the
-                      // restart table. param = restart_every, bit 15 set
-                      // when the sequence is non-decreasing -- the flag
-                      // lets the predicate kernels answer EQ/order counts
-                      // by compressed-domain binary search without
-                      // materializing any row.
-    kOpDict = 13,     // order-preserving dictionary: byte-identical layout to
-                      // kDict ([n u16][codes w bits][entries]) with the
-                      // dictionary stored ASCENDING (int64 numeric order;
-                      // varchar unsigned-byte lexicographic order) and each
-                      // code = the rank of its value in that order. Value order
-                      // therefore equals code order, so equality AND range
-                      // predicates evaluate directly on the packed code stream
-                      // as a code window [lo, hi) -- no per-query dictionary
-                      // evaluation, pass table, or decode. param=n.
-    kRleDict = 14,    // int64: run-length over dictionary codes (Parquet
-                      // RLE_DICTIONARY hybrid). [d u16 BE][dict d x 8B BE]
-                      // [runs u32 BE][{code ceil(cw/8) B BE}{len u32 BE}] x
-                      // runs, cw = BitsNeeded(d-1). The predicate is evaluated
-                      // ONCE per dictionary entry into a pass table, then
-                      // folds per RUN: count = sum(pass[c]*len), SUM =
-                      // sum(dict[c]*pass[c]*len) -- no per-row decode, and
-                      // 5-6B per run instead of kRle's 12B. param=runs.
-    kFreq = 15,       // frequency encoding (DB2 BLU / BtrBlocks "FREQUENCY"):
-                      // one dominant value plus exceptions.
-                      // [top i64 BE][inner_scheme u8][inner_param u32 BE]
-                      // [nexc u16 BE][bitmap ceil(n/8) B MSB-first,
-                      //   bit i = 1 iff row i == top]
-                      // [inner region: the nexc exception values in row
-                      //   order, any leaf scheme]
-                      // Equality COUNT against `top` is a popcount; the
-                      // exception substream is itself a self-contained
-                      // region, so decode cost scales with nexc not n.
-                      // param = nexc.
-    kDictX = 16,      // cascaded dictionary (BtrBlocks Dict+FSST family):
-                      // the code stream is a self-contained inner int64
-                      // region and the dictionary itself is pluggable.
-                      // [d u16 BE][code_scheme u8][code_param u32 BE]
-                      // [clen u32 BE][codes region: n entries][pool_scheme
-                      //   u8][dictionary]
-                      // int64: pool_scheme=0, dictionary = d x 8B BE.
-                      // varchar: pool_scheme=0 -> d x [len u32][bytes]
-                      // (same entry list as kDict); pool_scheme=15 -> an
-                      // FSST region whose `d` "rows" decode to the
-                      // dictionary entries.
-                      // Codes >= d decode as 0/"" exactly like kDict.
-                      // param = d.
-    kArith = 17,      // exact arithmetic-progression model (LECO-family
-                      // linear model with exact-model enforcement): the row
-                      // values follow v_i = a + i*d (two's-complement wrap
-                      // arithmetic) except for a u16-capped exception list.
-                      // [a i64 BE][d i64 BE][inner_scheme u8][inner_param
-                      //   u32 BE][nexc u16 BE]
-                      // [bitmap ceil(n/8) B MSB-first, bit i = 1 iff row i
-                      //   is ON the line (v_i == a + i*d)]
-                      // [inner region: the nexc exception values in row
-                      //   order, any leaf scheme; omitted when nexc == 0]
-                      // On-line rows answer predicates as a closed-form
-                      // INDEX WINDOW (monotone in i), EQ as a single
-                      // candidate index, and SUM as n*a + d*n(n-1)/2 minus
-                      // exception patches -- no per-row decode. d == 0 is
-                      // rejected (kFreq/kConst territory, and kArith would
-                      // be 8B larger for the same bytes). param = nexc.
-    kSparse = 18,     // sparse null-majority encoding: only the non-null
-                      // rows are stored, as a position list plus a dense
-                      // inner-encoded value list; unlisted rows decode as
-                      // raw 0 exactly like the null-as-0 convention.
-                      // [vscheme u8][vparam u32 BE][vlen u32 BE]
-                      // [pos_bpv u8][nnz u32 BE]
-                      // [positions region: FOR-BA layout, nnz entries
-                      //   (base i64 BE + nnz x pos_bpv LE offsets),
-                      //   strictly increasing row indices]
-                      // [values region: vlen bytes, a leaf-scheme inner
-                      //   region of nnz entries in position order]
-                      // Row i is non-null iff i is in the position list;
-                      // its value is values[rank(i)]. Point access is a
-                      // binary search (O(log nnz)), batch decode and SUM
-                      // are O(nnz). param = nnz.
-    kOpRle = 19,      // int64: kRleDict's byte layout with a SORTED
-                      // (rank-ordered) dictionary -- the order-preserving
-                      // run/dictionary hybrid. Codes order like values, so
-                      // range predicates fold to a code window and the run
-                      // stream still compresses sorted/low-cardinality
-                      // columns; predicate and SUM paths are O(runs)
-                      // without a pass table.
-                      // [d u16][dict d x 8B BE, ascending][runs u32]
-                      // [{code cb B BE}{len u32}] x runs; param = runs.
-    kRleBp = 20,
-    kBp128 = 21,
-    kRleDelta = 22,
-    kChimp128 = 23,
-    kAlpRdTans = 24,
-    kPatas = 25,
-    kPla = 26,     // int64: piecewise-linear exact model -- variable-length
-                   // segmentation, one arithmetic line per segment (the
-                   // multi-segment generalization of kArith's single global
-                   // line; the LECO piecewise family). Every ON-LINE row of
-                   // segment j satisfies v_i = first_j + (i - start_j) * d_j
-                   // exactly (two's-complement wrap); rows off every line fall
-                   // to a u16-capped exception list (kArith's bitmap + inner
-                   // region, reused verbatim). Segmentation = greedy maximal
-                   // equal-step runs, runs shorter than 3 rows absorbed into
-                   // the preceding segment as exceptions, adjacent collinear
-                   // segments merged -- without the merge a noisy ramp splits
-                   // at every outlier and nseg explodes. d == 0 segments are
-                   // allowed (plateaus); nseg == 1 is rejected (kArith's
-                   // niche), so the two never race on the same input.
-                   // [nseg u16 BE][nseg x (first i64 BE, d i64 BE, end u32 BE)]
-                   // [ischeme u8][iparam u32 BE][nexc u16 BE]
-                   // [bitmap ceil(n/8) B MSB-first, bit i = 1 iff row i is
-                   //   on-line]
-                   // [inner region: nexc exception values in row order;
-                   //   omitted at nexc == 0]
-                   // param = nseg; ends are exclusive, strictly increasing and
-                   // tile [0, n] (end covers exception rows too -- the bitmap,
-                   // not the segment table, decides on-line).
-                   // Per-segment closed forms: a range predicate folds to ONE
-                   // index window per segment plus <= u16 exception patches
-                   // (O(nseg + nexc), no per-row evaluation), unpredicated SUM
-                   // folds as sum_j len*first + d*len*(len-1)/2 minus exception
-                   // patches, and random access is a binary search over `end`
-                   // + one FMA.
-    kRleIdx = 27,  // ints: MONOTONE run-length with a 16-run restart index.
-                   // The run family (kRle/kRleBp/kRleDict) is
-                   // value-agnostic and locates a row only by walking every
-                   // run; this scheme gates on NON-DECREASING input, which
-                   // sorts the run values, and adds a restart table, so a
-                   // query becomes a bisection plus a <= 15-run walk:
-                   // [runs u32 BE][nidx u32 BE]
-                   // [values:  FOR-BA region over the run values, `runs`
-                   //           entries: base 8B BE, bpv u8, then `runs`
-                   //           little-endian bpv-byte offsets]
-                   // [lengths: FOR-BA region over the run lengths, `runs`
-                   //           entries: the same layout]
-                   // [restart: nidx x u32 BE]  nidx == ceil(runs/16) and
-                   //           entry e is the row index of run 16*e, so
-                   //           row -> run is a binary search over the table
-                   //           plus a bounded walk, and row_before(run) is
-                   //           O(1). So RegionLowerBound is O(log runs)
-                   //           rather than the O(runs) walk of every other
-                   //           run scheme, and a value window maps to ONE
-                   //           run window by bisecting the sorted run
-                   //           values: range COUNT is the index difference
-                   //           row_before(hi_run) - row_before(lo_run) and
-                   //           range SUM folds sum(v*len) over that window
-                   //           alone (the TPC-H "sorted date column, SUM
-                   //           over a date range" shape, no row
-                   //           materialized). Costs 8 + 4*ceil(runs/16)
-                   //           bytes over the equivalent kRleBp layout,
-                   //           which the cost model prices against the
-                   //           run-walk decode tier. param = runs.
-    kStreamVByte = 28,  // ints: byte-aligned variable-byte ("group varint",
-                        // StreamVByte) over 1..4-byte values -- the engine's
-                        // first BYTE-ADDRESSABLE int64 codec. Every other
-                        // 2-4-byte int codec (kForBp, kBitWeave, kEliasFano,
-                        // kSimple8b, kRle8, kPfor) bit-packs, so one value
-                        // straddles byte boundaries and every reader must
-                        // reproduce the engine's exact bit order; here each
-                        // value is whole little-endian bytes and a value read
-                        // is a plain unaligned load plus a zigzag, which is
-                        // the shape the WASM pushdown surface and any
-                        // byte-oriented consumer wants.
-                        // [stream_len u32 BE][nblk u16 BE]
-                        // [block_off: nblk x u16 BE]
-                        // [ctrl: ceil(n/4) bytes][payload: stream_len bytes]
-                        // ctrl byte c carries the 2-bit width selectors of
-                        // values 4c..4c+3, MSB-first (selector s => (s+1)
-                        // bytes); the payload is the values back to back,
-                        // each its width little-endian. A value is
-                        // zigzag(value) truncated to its width, so a column
-                        // with any sign works and the encoder bails when some
-                        // value falls outside the int32 range (the exact
-                        // zigzag fit, INT32_MIN included: zigzag(INT32_MIN) is
-                        // 2^32-1) -- past which a fixed-width 8B codec is no
-                        // longer competitive anyway.
-                        // block_off[b] is the payload offset of value
-                        // b*16, nblk == ceil(n/16): the control plane alone
-                        // cannot place a value (its offset is the prefix sum of
-                        // ALL preceding widths, so reading it is O(n)), and
-                        // this table is what turns a probe into one lookup plus
-                        // a <= 15-width walk. That is the difference from
-                        // kSimple8b, the nearest rival in size, whose probe
-                        // replays up to 240 rows of words from the region head;
-                        // it costs 2 bytes per 16 values. Stream len is also
-                        // the exact cell extent (the width sum is a function of
-                        // n alone), so ValidateWalk pins it -- and every
-                        // block_off -- against the walked total and the WASM
-                        // parse_footer derives the same number. It wins the
-                        // size race against kForBp / kBitWeave exactly when the
-                        // widths are MIXED, since those pad every row to the
-                        // maximum width while this pays the sum of the actual
-                        // widths; on uniform widths kForBp is cheaper and wins.
-                        // param = stream_len (payload bytes).
-    kTopk = 29,  // int64: TOP-K FREQUENCY encoding -- kFreq generalized from
-                 // ONE dominant value to the K=15 most frequent (BtrBlocks
-                 // "Frequency" proper: the two most frequent values take a
-                 // 1-bit code, the next eight a 3-bit code, the next sixteen
-                 // a 4-bit code and the rest are exceptions, SIGMOD'23; this
-                 // region keeps the flat 4-bit form -- one NIBBLE per row,
-                 // byte-aligned, no cross-row bit carry -- and drops the
-                 // per-row exception flag bit by reserving code 15 as the
-                 // exception SENTINEL, which is also why the hot set is 15
-                 // and not 16). The niche is the shape every other
-                 // dictionary-family scheme misses: DISTINCT counts far too
-                 // high for any d-entry dictionary (kDict/kOpDict/kHuffDict
-                 // pay 8B + 2B per entry, so d >= ~100 already costs more
-                 // than the whole PLAIN column) with a HOT head -- the top-15
-                 // of a zipf(s >= 1.5) tail with d in the hundreds covers
-                 // 90%+ of the rows, and those rows cost 4 bits each while
-                 // the cold tail lives in a self-contained inner region of
-                 // nexc values. kFreq is the K=1 special case and loses here:
-                 // its single dominant value leaves the whole mid-skew head
-                 // as exceptions at 8B each. There is NO exception bitmap:
-                 // code 15 marks the exception rows, so the nibble stream
-                 // alone decides which rows are hot -- the one O(1)-ish
-                 // random access the scheme needs (an exception's rank is a
-                 // SWAR popcount of sentinel nibbles) and the thing that
-                 // makes the per-row flag of the original bit-packed form
-                 // redundant.
-                 //
-                 // The compressed-domain headline is the inline EXACT
-                 // frequency table (kHuffDict's trick at dict size): hot
-                 // values are stored ASCENDING with code = rank, so any
-                 // CompareOp predicate folds over the 15 hot entries as ONE
-                 // code window -- COUNT = sum(freq[c] in window) and filtered
-                 // SUM = sum(hot[c]*freq[c] in window) -- with ZERO nibble
-                 // reads, and the unpredicated SUM / MIN / MAX fold the same
-                 // way plus one inner-region pass over the nexc tail.
-                 // [d u16 BE][nexc u16 BE]
-                 // [hot: 15 x 8B BE ascending, slots >= d zero]
-                 // [freq: 15 x u16 BE, freq[c] >= 1 for c < d, 0 above]
-                 // [inner scheme u8][inner param u32 BE]
-                 // [nibbles ceil(n/2) B: byte j = code(2j)<<4 |
-                 //   code(2j+1), codes 0..d-1 = hot[d], 15 = exception,
-                 //   d..14 never emitted]
-                 // [inner region: nexc exception values in row order, leaf
-                 //   allowlist; omitted when nexc == 0]
-                 // param = nexc (echoed in the header, kFreq-style).
-                 // Applicability gate mirrors the family: d == 1 is kConst's
-                 // (rejected), and the encoder bails when the top-15 head
-                 // covers less than TWO THIRDS of the block -- a uniform-30
-                 // column sits near 52% and would emit dead nibbles plus a
-                 // tail the range folds must walk row by row, i.e. exception
-                 // payload with a dead hot table; the dictionary family wins
-                 // size AND range on every such column.
-    kMod = 30,   // int64: MODULAR AFFINE model -- the wrapped generalization
-                 // of kArith. Every on-model row of an n-row region satisfies
-                 // v_i = (a + b*i) mod m exactly, with a,b < m <= 2^63 and
-                 // every value non-negative; rows off the model fall to the
-                 // kArith exception envelope (bitmap + inner region, reused
-                 // verbatim). This completes the exact-model family along the
-                 // axis the linear models cannot express: sequences that
-                 // WRAP -- i % N round-robin keys, (c*i) mod N synthetic
-                 // fillers, clock/timestamp fields (second-of-minute,
-                 // day-of-week), wrapped sequence counters -- where kArith
-                 // pays one exception per wrap and kPla splits into
-                 // per-wrap segments. The stored (a, b, m) make the region
-                 // itself an exact arithmetic progression in Z/mZ, which is
-                 // what the compressed-domain kernels exploit: EQ folds to
-                 // the residue class of k -- i = (k-a)/g * (b/g)^-1 mod q,
-                 // g = gcd(b,m), q = m/g -- an arithmetic progression
-                 // stepping q, patched per exception (range predicates have
-                 // no closed-form POSITION set, so they ride the generic
-                 // path); an unpredicated SUM folds as the un-modded
-                 // arithmetic sum minus m * floor sum
-                 // S(n,a,b,m) = sum floor((a+b*i)/m), computed by the
-                 // Euclidean descent (O(log), no per-row evaluation, no
-                 // decode, no memory traffic beyond the 31B header), patched
-                 // per exception. Full decode is one running add-and-wrap per
-                 // row (b < m, so a single conditional subtract steps the
-                 // model).
-                 // [a u64 BE][b u64 BE][m u64 BE]
-                 // [ischeme u8][iparam u32 BE][nexc u16 BE]
-                 // [bitmap ceil(n/8) B MSB-first, bit i = 1 iff row i is
-                 //   on-model]
-                 // [inner region: nexc exception values in row order;
-                 //   omitted at nexc == 0]
-                 // param = nexc (kArith convention). Encoder gate: n >= 8,
-                 // all values non-negative, a candidate modulus m in
-                 // [2, 2^63] derived from the first wrap-consistent break
-                 // pair (m divides b0 - d for the pair's signed delta d, and
-                 // the actual difference of two residues is b or b - m, so
-                 // the first break yields |m| exactly on either sign),
-                 // verification with the fewest exceptions wins, nexc*2 < n
-                 // (kArith's majority-on-model gate), and at least one
-                 // ON-MODEL wrap inside the window -- a wrap-free window is
-                 // exactly kArith's affine sequence and must stay its niche.
-    kLane = 31,  // int64: K INTERLEAVED ARITHMETIC LANES -- the striping
-    // member of the exact-model family (kArith's a + i*d, kPla's segment
-    // lines, kMod's Z/mZ affine). The column is the row-major INTERLEAVING
-    // of K independent arithmetic progressions: v(i) = base[i % K] +
-    // step[i % K] * (i / K), all arithmetic wrapped (bit-exact for every
-    // int64 input, the kArith/kMod contract). The shape this owns is the
-    // SHARDED SEQUENCE / round-robin multi-stream measurement: K sensors,
-    // shards or logical clocks sampled in rotation produce exactly this
-    // column, and nothing else in the file fits it -- kArith/kPla need the
-    // ramp contiguous in row order (interleaving breaks their line), kMod
-    // needs ONE global modulus (K lanes are K independent phases), and the
-    // delta family stores the shape small but pays the cumulative-codec
-    // penalties (a serial replay from a checkpoint for ANY predicate or
-    // SUM). The lane model is what buys the compressed-domain kernels: a
-    // range predicate folds to one closed-form index window PER LANE (K
-    // windows, the kPla fold), an unpredicated SUM is the sum of K
-    // closed-form lane sums minus exception patches (O(K + nexc), no row
-    // decode), and a point probe is one lane model eval plus a popcount
-    // exception rank -- the same envelope discipline as kMod (bitmap set =
-    // on-model row, exceptions live in an inner region). Wire (all extents
-    // derived from (n, nd)):
-    // [nd u8 BE]  -- lane count, 2 <= nd <= 16; nd == 1 is kArith's niche
-    //   and is never emitted; nd > 16 cannot win the header race.
-    // [nd x (base 8B BE][step 8B BE)] -- wrapped lane params; lane l's
-    //   first row is l and its value there is base[l].
-    // [ischeme u8][iparam u32 BE][nexc u16 BE] -- the kArith exception
-    //   envelope header (param pins nexc).
-    // [bitmap ceil(n/8) B MSB-first] -- set = on-model row (the kMod
-    //   convention), ALWAYS present; a bitmap whose popcount disagrees
-    //   with n - nexc fails the walk.
-    // [inner region: nexc exception values, no bytes at nexc == 0].
-    // Encoder gates: n >= 16, nd <= 16, nd <= n / 4 (every lane carries at
-    // least 4 rows so the 16-bytes-per-lane header amortizes), and
-    // nexc * 2 < n (kArith's majority-on-model rule; below that the flat
-    // bit-packers own the column). Candidate lane counts 2..min(16, n/4)
-    // are each verified by one wrapped walk with an early abort once the
-    // live exception count can no longer win; the smallest WIRE wins.
-    // ValidateWalk case 62 pins nd, the param echo, and the bitmap
-    // consistency door check. Not handled by the WASM module (gated with
-    // the other post-15 schemes behind TINYLAMB_NO_NEW_SCHEMES for stale
-    // readers).
-    kTemplate = 32,  // varchar: TEMPLATE SPLIT -- structured strings stored as
-    // a row-invariant literal skeleton plus fixed-width DIGIT RUNS stored as
-    // ordinary int64 leaf regions. The shape nothing else in the file can
-    // hold: strings that share a template ("GET /api/v2/users/000042 200",
-    // "2026-10-07T12:34:56Z", "SKU-0042") but whose FULL-STRING cardinality
-    // is far past any dictionary's reach (kDict/kOpDict cap at 1024 codes of
-    // 8B+/entry; the varchar dict caps at 256) and whose repeated substrings
-    // are longer than FSST's symbol table can price -- today those columns
-    // fall to FSST or PLAIN, and EVERY predicate decodes strings row by row.
-    // The template is what buys the compressed-domain processing: a row is
-    // reconstructed as lit[0] + digits(v_0) + lit[1] + ... + digits(v_{nseg-1})
-    // + lit[nseg], so an EQ predicate that parses against the template folds
-    // to one int64 equality PER SEGMENT over the digit planes -- the count
-    // never materializes a single string byte (and the literals are stored
-    // once, not per row), while a needle whose structure misses the template
-    // (a different literal, the wrong digit width) eliminates every
-    // conforming row without reading a digit. Other ops (LT/LE/GT/GE and the
-    // range form) decline to the generic decode path -- with equal digit
-    // widths byte order equals numeric order per segment, but the composite
-    // lexicographic fold across segments is left as future work rather than
-    // shipped half-correct.
-    // Digit runs must be ASCII '0'..'9' runs of a FIXED width 1..18 (18
-    // bounds the int64 value domain; leading zeros are preserved by the
-    // stored width, so "0042" and "42" are different rows' honest bytes).
-    // Variable-width ids ("u0".."u1023") decline: per-row widths would cost
-    // a byte per segment per row and erase the win. Rows that deviate from
-    // the template in any byte (including NULL cells, which arrive as "")
-    // fall to a u16-capped exception list stored as plain length-prefixed
-    // strings in row order -- the kArith envelope with the exceptions as
-    // strings. Wire (all extents derived from (n, the header); nexc echoed
-    // in the footer param, the kArith convention):
-    // [nseg u8]  -- 1 <= nseg <= 8
-    // [nexc u16 BE]  -- exception count, param must equal it
-    // [widths: nseg x u8]  -- digit width per segment, 1..18
-    // [literals: (nseg+1) x (u16 len BE + bytes)]  -- the skeleton, stored
-    //   ONCE; a zero-length literal is legal at any slot
-    // [bmp ceil(n/8) B MSB-first]  -- bit i set = row i conforms
-    //   (the kArith on-model convention); popcount(bmp) == n - nexc
-    // [per segment: ischeme u8][iparam u32 BE][vlen u32 BE][inner region:
-    //   vlen bytes, the n - nexc conforming values in row order, any
-    //   allowlisted int64 leaf scheme (EncodeInnerI64's best-of)]
-    // [exceptions: nexc x (u32 len BE + bytes)]  -- row order, the kPlain
-    //   varchar layout
-    // Encoder gates: n >= 8; the template inferred from row 0 has 1..8 digit
-    // runs each of width 1..18; at least THREE QUARTERS of the rows conform
-    // (nexc * 4 <= n, kArith's majority rule); and the column's full-string
-    // distinct count is >= 97 -- below that the dictionary family stores the
-    // same strings smaller AND already answers EQ from its pass table, so
-    // the fence keeps kDict/kOpDict's home turf (the same pin-protection
-    // role as kTileDict's all-constant-tile decline). ValidateWalk case 64
-    // walks the whole region: widths, literal bounds, the bitmap popcount,
-    // every inner extent (the shared inner_extent helper, so a hostile
-    // footer cannot relocate a segment's bytes), and the exception chain
-    // must tile [0, region_end) exactly. Not handled by the WASM module
-    // (gated with the other post-15 schemes behind TINYLAMB_NO_NEW_SCHEMES
-    // for stale readers).
-    kDStream = 33,  // varchar: D-STREAM -- mined symbol dictionary (single
-    // bytes through 8-byte substrings, the FSST candidate pool plus single
-    // bytes) with greedy longest-match codes stored as LENGTH-DELIMITED
-    // records instead of FSST's 4B-per-row offset table: each conforming row
-    // costs one u8 code length + its code bytes, with a 16-row u32 restart
-    // table for bounded replay. Code 0 is the escape (raw byte follows), so
-    // every string encodes; a row whose code length passes 255 (u8 cap)
-    // falls to a plain-string exception list behind the kArith conformance
-    // bitmap. The shape this owns over FSST: HIGH-ENTROPY short/mid strings
-    // -- UUIDs, hashes-as-strings, random tokens -- where symbol mining has
-    // no multi-byte grip and the per-row index bytes dominate the race, and
-    // every EQ predicate on FSST materializes and expands the row while this
-    // scheme's EQ/NE count is a memcmp over the code records: the needle is
-    // encoded once through the stored table (greedy longest match is a
-    // deterministic function of (table, bytes), so equal strings always
-    // produce equal code sequences and the memcmp is exact), then each row
-    // costs one u8 load and a first-byte-rejected compare. The needle never
-    // materializes a conforming string byte; only exception rows are compared
-    // as strings. Prefix counts use a separate bytewise fold; ordered
-    // comparisons (LT/LE/GT/GE, the range form) decline to the generic decode
-    // path because codes are not
-    // order-preserving, and a byte-prefix of a string may encode differently
-    // than the prefix encoded standalone (a symbol may cross the boundary),
-    // so a sound prefix fold needs its own op first. Wire (nexc echoed in
-    // the footer param, the kArith convention):
-    // [nsym u8]  -- 1 <= nsym <= 255; code 0 is the escape, codes 1..nsym
-    //   address the symbol table in stored order
-    // [symbols: nsym x (u8 len + bytes)]  -- each 1..8 bytes, distinct
-    // [ndir u16 BE]  -- restart count, == (n - nexc + 15) / 16
-    // [stream_len u32 BE]
-    // [restarts: ndir x u32 BE]  -- stream offsets; [0] == 0, strictly
-    //   increasing, each < stream_len (records end the last block there)
-    // [stream: (n - nexc) x (u8 clen + clen code bytes)]  -- conforming rows
-    //   in row order; clen 0 is the legal empty string
-    // [bmp ceil(n/8) B MSB-first]  -- bit i set = row i conforms
-    //   (the kArith on-model convention); popcount(bmp) == n - nexc
-    // [exceptions: nexc x (u32 len BE + bytes)]  -- row order, the kPlain
-    //   varchar layout, tiling the region tail exactly
-    // Encoder gates: n >= 8; full-string distinct count >= 97 (the dictionary
-    // family stores repeated strings smaller AND answers EQ from its pass
-    // table -- the same home-turf fence as kTemplate's); and fewer than one
-    // quarter of the rows may overflow the 255-code-length cap (nexc * 4 <=
-    // n, kArith's majority rule -- only pathological >255-code-length rows
-    // can land there, so the gate rarely bites). ValidateWalk case 65 walks
-    // the whole region byte-independently: symbol bounds, the restart table
-    // shape, every record of every block replayed to the recorded next
-    // offset, the bitmap popcount pinned to n - nexc, and the exception
-    // chain tiling the tail -- so the memcmp fold can trust clen and the
-    // restarts without re-checking them per query. Not handled by the WASM
-    // module (gated with the other post-15 schemes behind
-    // TINYLAMB_NO_NEW_SCHEMES for stale readers).
-    kFastPfor = 34,  // int64: SIMD PATCHED FRAME-OF-REFERENCE -- the empty
-    // cell of the (locality x patching) table. kPfor (16) patches but its
-    // width/base are GLOBAL -- one outlier per row group inflates every row;
-    // kBp128 (40) localizes the frame to 128-row blocks but has NO patching
-    // -- one outlier per block inflates the whole block's width. This scheme
-    // pairs the two: per 128-row block, a frame-of-reference base plus the
-    // narrowest width w whose REGULAR offsets all fit, with the offsets that
-    // overflow 2^w stored as exceptions (position bitmap + full values). A
-    // sensor/ledger column whose per-block range is a few bits but which
-    // carries a handful of spikes is the shape: kPfor pays the global width
-    // on every row, kBp128 pays the spike on every row of its block, this
-    // pays w bits + ~8B per spike.
-    //
-    // Wire (every extent derived from the metadata walk -- the kS4/Bp128
-    // convention, no count field a hostile footer can under-state; the block
-    // count is echoed in the footer param):
-    // per block b (nblk == ceil(n / 128), rows = min(128, n - b*128)):
-    //   [min 8B BE]    block minimum (the FOR base; offsets are v - min)
-    //   [max 8B BE]    block maximum
-    //   [sum 16B BE]   exact block sum (unsigned __int128 as two BE words)
-    //   [w u8]         packed width 0..64: REGULAR offsets are < 2^w
-    //   [nexc u16 BE]  exception count, == popcount of this block's bitmap
-    // then the payloads, blocks in order, each byte-aligned:
-    //   [bmp ceil(rows/8) B MSB-first]  bit set = exception row
-    //   [packed (rows*w+7)/8 B]  low w bits of (v - min) for ALL rows
-    //     (exception rows carry their low bits too -- garbage for value
-    //     decode, overwritten by the exception list; keeping the lanes dense
-    //     is what lets the bulk decode reuse kBp128's AVX2 unpack kernels)
-    //   [exceptions: nexc x 8B BE]  full values, row order
-    //
-    // Compressed-domain surface: the block min/max brackets prune whole
-    // blocks on any CompareOp (zero lane reads), the stored block sums answer
-    // a fully-selected block's SUM without decoding (the kBp128 metadata
-    // arm), and only boundary blocks pay a lane decode plus a bitmap-aware
-    // exception correction (an in-lane match on an exception row's low bits
-    // is NOT a value match, so the mask kernel excludes bitmap bits and
-    // evaluates exception values separately). Random access is one metadata
-    // walk (<= 8 blocks per row group), one lane extraction, and a popcount
-    // rank into the exception list. int64 only; NULL cells are raw 0 (the
-    // region family convention). ValidateWalk case 66 replays every block:
-    // bitmap popcount == nexc, regular offsets < 2^w, exception values exact,
-    // and min/max/sum metadata matching the replay -- the entitlement behind
-    // the bracket kernels. Not handled by the WASM module (native-only, the
-    // post-55 convention; TINYLAMB_NO_NEW_SCHEMES=1 also stops the encoder
-    // from emitting it).
-    //
-    // kDeltaFastPfor (67) fills the one cell this scheme leaves in the
-    // (transform x locality x patching) table: the frame-of-reference runs
-    // over FIRST DIFFERENCES, not raw values. On a cumulative series (a
-    // counter climbing a few units per row, telemetries' default shape) the
-    // raw offsets this scheme packs span the block's whole climb while the
-    // first differences stay one spike-width wide -- kS4 (55) already
-    // transformed, but its width has NO patch, so one huge increment (a
-    // stall, a retry burst, an outage gap) re-widens every delta of its
-    // 64-row block, and it carries no brackets or sums for the predicate
-    // kernels. This pairs the transform with kPfor-style patching AND the
-    // kBp128/FastPFOR envelope: block-local delta frames, exceptions as
-    // (position bitmap + full delta), block value min/max/sum brackets.
-    //
-    // Wire (every extent derived from the metadata walk -- the kS4/Bp128/
-    // FastPFOR convention, no count field a hostile footer can under-state;
-    // the block count is echoed in the footer param):
-    // per block b (nblk == ceil(n / 128), rows = min(128, n - b*128),
-    // deltas = rows - 1 first differences within the block):
-    //   [base 8B BE]   v at the block's first row (the replay seed)
-    //   [min 8B BE]    true block value minimum (bracket; base row included)
-    //   [max 8B BE]    true block value maximum (bracket)
-    //   [sum 16B BE]   exact block sum (unsigned __int128 as two BE words)
-    //   [w u8]         packed width 0..64: REGULAR (d - dmin) fit 2^w
-    //   [nexc u16 BE]  exception count, == popcount of this block's bitmap
-    //   [dmin 8B BE]   block's minimum delta (SIGNED order; stored as its
-    //                  uint64 bit pattern -- the unsigned-wrapping subtract
-    //                  d - dmin then lands every regular delta in
-    //                  [0, max-min], the kS4 convention)
-    // then the payloads, blocks in order, each byte-aligned:
-    //   [bmp ceil((rows-1)/8) B MSB-first]  bit t set = delta t is an
-    //     exception (row t+1's first difference)
-    //   [packed ((rows-1)*w+7)/8 B]  (d - dmin) at w bits for ALL deltas
-    //     (exception deltas carry low bits too -- garbage for replay,
-    //     overwritten by the exception list; dense lanes are what lets the
-    //     bulk decode reuse kBp128's AVX2 unpack kernels for the deltas)
-    //   [exceptions: nexc x 8B BE]  full delta values, row order
-    //
-    // Replay: v_0 = base, v_t = v_{t-1} + (exception delta t-1, else
-    // dmin + lane), all unsigned-wrapping -- a column visiting both int64
-    // extremes round-trips bit for bit (the kS4/D2PFOR convention).
-    //
-    // Compressed-domain surface: the stored value brackets prune whole
-    // blocks on any CompareOp (zero lane reads), the stored block sums
-    // answer a fully-selected block's SUM without decoding (the kBp128/
-    // FastPFOR metadata arm), and only boundary blocks pay a lane decode
-    // plus the sequential in-block replay the delta chain requires. Random
-    // access is one metadata walk (<= 8 blocks per row group) plus a <= 127
-    // step replay -- the probe tier FastPFOR prices at 2.20. int64 only;
-    // NULL cells are raw 0 (the region family convention). ValidateWalk
-    // case 67 replays every block: bitmap popcount == nexc, regular
-    // offsets < 2^w, and min/max/sum metadata matching the replay -- the
-    // entitlement behind the bracket kernels. Not handled by the WASM
-    // module (native-only, the post-55 convention; TINYLAMB_NO_NEW_SCHEMES=1
-    // also stops the encoder from emitting it).
-    kDeltaFastPfor = 35,
+    kConst = 1,     // single value for the whole region
+    kRle = 2,       // [runs u32][{value 8B}{len u32}]x      param=runs
+    kForBp = 3,     // [base 8B][bpv-byte LE offsets]      param=bpv(1..8)
+                    // (scheme ID reuses the historical "FOR-BP" name; the
+                    // layout is byte-aligned FOR-BA, not bit-packed)
+    kDict = 4,      // int: [n u16][codes w bits][dict 8B*n]
+                    // str: [n u16][codes w bits][len-prefixed strings]
+                    //                                             param=n
+    kDeltaFp = 5,   // sorted ints: [first 8B][checkpoints][deltas w bits]
+                    //                                      param=w
+    kBitWeave = 6,  // ints: [base 8B][w u8][bitpacked v-base, w bits] (true
+                    // column bit-packing; bpv need not be a whole byte)
+                    //                                      param=w
+    kFsst = 7,      // varchar: DuckDB's FSST (Fast Static Symbol Table).
+                    // [nsym u16][symbols][n u32 offsets][code stream]; code 0
+                    // = 1 literal byte, codes 1..nsym = symbol strings.
+                    // param=nsym.
+    kAlp = 8,     // doubles: ALP (Adaptive Lossless floating-Point, SIGMOD'24).
+                  // Exact decimal factorization v == (double)m / 10^e with m an
+                  // int64; the mantissa vector is compressed by a composed
+                  // integer backend. Layout:
+                  // [exp u8][backend u8][nexc u16]
+                  // [exc (pos u16 + val 8B) x nexc][inner region]
+                  // backend = inner scheme ID (kConst / kRle / kDict /
+                  // kBitWeave); the inner region is that scheme's ordinary
+                  // self-contained region. param unused (inner headers rule).
+                  // Values that do not factor exactly (incl. -0.0 / NaN /
+                  // huge magnitudes) become PFOR-style exceptions carrying
+                  // full 8B values.
+    kOpDict = 9,  // order-preserving dictionary: byte-identical layout to
+                  // kDict ([n u16][codes w bits][entries]) with the
+                  // dictionary stored ASCENDING (int64 numeric order;
+                  // varchar unsigned-byte lexicographic order) and each
+                  // code = the rank of its value in that order. Value order
+                  // therefore equals code order, so equality AND range
+                  // predicates evaluate directly on the packed code stream
+                  // as a code window [lo, hi) -- no per-query dictionary
+                  // evaluation, pass table, or decode. param=n.
+    kChimp128 = 10,  // doubles: Chimp-128 block-compressed IEEE-754 bitstream.
   };
 
   struct Footer {
@@ -726,9 +183,10 @@ class PaxChunk final {
     std::vector<int64_t> group_min_keys;
     std::vector<int64_t> group_max_keys;
     // Footer v4 compression catalog: scheme id + one parameter word per
-    // (row_group, column) cell. Params: RLE=run count, kForBp/kDeltaFp/kXorFor
-    // = bit width, kDict = code count. Region payload starts at the matching
-    // column_offsets entry and is self-contained big-endian.
+    // (row_group, column) cell. Params: RLE=run count, kForBp/kDeltaFp
+    // = bit width, kDict/kOpDict = code count, kFsst = symbol count. Region
+    // payload starts at the matching column_offsets entry and is self-contained
+    // big-endian.
     std::vector<uint8_t> encodings;
     std::vector<uint32_t> params;
     // Footer v5: per-column scalar statistics computed at build time.
@@ -903,7 +361,6 @@ class PaxChunk final {
       : data_(std::move(data)), footer_(std::move(footer)) {
     BuildRowCountPrefix();
     BuildNullBitmapSummary();
-    BuildEfSelectDirs();
     BuildFsstDirs();
   }
   // Construct from a plaintext (scannable) buffer plus its compressed wire
@@ -918,7 +375,6 @@ class PaxChunk final {
         footer_(std::move(footer)) {
     BuildRowCountPrefix();
     BuildNullBitmapSummary();
-    BuildEfSelectDirs();
     BuildFsstDirs();
   }
   PaxChunk(const PaxChunk&) = default;
@@ -955,34 +411,8 @@ class PaxChunk final {
     return data_.size() - footer - 4;
   }
   [[nodiscard]] const Footer& GetFooter() const { return footer_; }
-  [[nodiscard]] bool HasValidatedBp128Metadata() const {
-    return bp128_metadata_trusted_;
-  }
   [[nodiscard]] bool HasValidatedChimp128Metadata() const {
     return chimp128_metadata_trusted_;
-  }
-  [[nodiscard]] bool HasValidatedAlpRdTansMetadata() const {
-    return alp_rd_tans_metadata_trusted_;
-  }
-  [[nodiscard]] bool HasValidatedPatasMetadata() const {
-    return patas_metadata_trusted_;
-  }
-  [[nodiscard]] bool HasValidatedFastPforMetadata() const {
-    return fastpfor_metadata_trusted_;
-  }
-  [[nodiscard]] bool HasValidatedDeltaFastPforMetadata() const {
-    return deltafastpfor_metadata_trusted_;
-  }
-  // Decode-side acceleration (see BuildEfSelectDirs): the per-cell EF select
-  // directory, or nullptr when this cell has none.
-  [[nodiscard]] const uint32_t* EfSelectDirAt(size_t off_idx) const {
-    if (off_idx + 1 >= ef_sel_off_.size()) {
-      return nullptr;
-    }
-    if (ef_sel_off_[off_idx] == ef_sel_off_[off_idx + 1]) {
-      return nullptr;
-    }
-    return ef_sel_flat_.data() + ef_sel_off_[off_idx];
   }
   [[nodiscard]] FsstDecodeView FsstViewAt(size_t off_idx) const {
     FsstDecodeView view;
@@ -1032,10 +462,9 @@ class PaxChunk final {
                      Row* row_out) const;
   // Sequential-scan variant of ReadRowInto: `cache` (owned by the reader,
   // e.g. FullScanIterator) holds one row group of decoded varchar values per
-  // column, so restart-chain schemes (kFrontCode) decode each entry once per
-  // sweep instead of replaying its restart block for every row. On any
-  // decode anomaly the cache stays invalid and rows fall back to the
-  // per-row decoder (fail closed).
+  // column, so per-row reads avoid redundant cell setup. On any decode
+  // anomaly the cache stays invalid and rows fall back to the per-row decoder
+  // (fail closed).
   struct VarcharGroupCache {
     uint32_t group = static_cast<uint32_t>(-1);
     bool valid = false;      // by_col holds the decoded values of `group`
@@ -1067,9 +496,8 @@ class PaxChunk final {
       const char* region_end = nullptr;    // kinds 2/3
       Scheme scheme{};                     // kinds 2/3
       uint32_t prm = 0;                    // kinds 2/3
-      size_t off_idx = 0;                // kinds 2/3: cell index (Ef/Fsst dirs)
-      const uint32_t* ef_dir = nullptr;  // kind 2: EF select directory
-      FsstDecodeView fsst;               // kind 3: FSST symbol directory
+      size_t off_idx = 0;                  // kinds 2/3: cell index (Fsst dirs)
+      FsstDecodeView fsst;                 // kind 3: FSST symbol directory
     };
     bool seq_ready = false;  // seq_cols resolved for seq_group
     // Single not-taken branch per row while any deferred fill is still
@@ -1252,12 +680,7 @@ class PaxChunk final {
   // measurable.
   std::vector<char> compressed_;
   bool is_compressed_{false};
-  bool bp128_metadata_trusted_{false};
   bool chimp128_metadata_trusted_{false};
-  bool alp_rd_tans_metadata_trusted_{false};
-  bool patas_metadata_trusted_{false};
-  bool fastpfor_metadata_trusted_{false};
-  bool deltafastpfor_metadata_trusted_{false};
   Footer footer_;
   // Cumulative row counts: rg_prefix_[i] = rows before row group i, with
   // rg_prefix_.back() = total row count. Populated once per construction
@@ -1268,16 +691,6 @@ class PaxChunk final {
   // read paths then report kCorruption exactly as before.
   void BuildRowCountPrefix();
   void BuildNullBitmapSummary();
-  // Decode-side select directory for Elias-Fano regions, built once per
-  // construction (chunks are immutable afterwards) and never serialized. For
-  // every (row group, column) cell encoded kEliasFano it stores the bit
-  // position of every 8th set bit of that region's upper bitmap, so the
-  // per-row decode jumps straight to the sample instead of re-scanning the
-  // bitmap from word 0 on every access (SelectBit was O(bitmap words) per
-  // cell and dominated full-scan profiles). Cells without a directory (not
-  // Elias-Fano, zero rows, or bounds that cannot be established for a
-  // hand-built footer) fall back to the stateless SelectBit.
-  void BuildEfSelectDirs();
   void BuildFsstDirs();
   [[nodiscard]] std::span<const int64_t> DecodedIntCell(slot_t col,
                                                         uint32_t group) const;
@@ -1295,11 +708,6 @@ class PaxChunk final {
   // footer's bitmap layout cannot be proven consistent; CellNullBits then
   // falls back to the stateless RgColNullBits walk.
   std::vector<uint64_t> null_rg_offsets_;
-  // Flat select-sample storage: ef_sel_flat_[ef_sel_off_[i] ..
-  // ef_sel_off_[i+1]) holds the samples of cell i (empty span = no
-  // directory). Sample j of a cell is the position of its (8j)-th set bit.
-  std::vector<uint32_t> ef_sel_off_;
-  std::vector<uint32_t> ef_sel_flat_;
   std::vector<uint32_t> fsst_meta_index_;
   std::vector<FsstDecodeMeta> fsst_meta_;
   std::vector<uint32_t> fsst_symbol_offsets_;
@@ -1449,27 +857,17 @@ bool Chimp128ColumnCountSum(const PaxChunk& chunk, slot_t col,
                             uint64_t* count_out, double* sum_out,
                             const Schema* sc = nullptr);
 
-bool AlpRdTansColumnCountSum(const PaxChunk& chunk, slot_t col,
-                             PaxChunk::CompareOp op, double literal,
-                             uint64_t* count_out, double* sum_out,
-                             const Schema* sc = nullptr);
-
-bool PatasColumnCountSum(const PaxChunk& chunk, slot_t col,
-                         PaxChunk::CompareOp op, double literal,
-                         uint64_t* count_out, double* sum_out,
-                         const Schema* sc = nullptr);
-
-// Dispatches a DOUBLE predicate count/sum to Chimp128ColumnCountSum,
-// AlpRdTansColumnCountSum, or PatasColumnCountSum when the column uses one of
-// those schemes. Returns false if none of the column's row groups uses them.
+// Dispatches a DOUBLE predicate count/sum to Chimp128ColumnCountSum when the
+// column uses kChimp128. Returns false if none of the column's row groups uses
+// it.
 bool TryFastDoubleColumnCountSum(const PaxChunk& chunk, slot_t col,
                                  PaxChunk::CompareOp op, double literal,
                                  uint64_t* count_out, double* sum_out,
                                  const Schema* sc = nullptr);
 
 // Compressed-domain block-metadata count/sum for a single DOUBLE sub-region
-// encoded with kChimp128, kAlpRdTans, or kPatas under IEEE-754 range bounds.
-// Returns false when the scheme is unsupported or the region is malformed.
+// encoded with kChimp128 under IEEE-754 range bounds. Returns false when the
+// scheme is unsupported or the region is malformed.
 bool TryFastDoubleRegionRangeCountSum(const char* region, size_t region_size,
                                       PaxChunk::Scheme scheme, uint32_t param,
                                       uint32_t rows, bool has_lo,
@@ -1503,46 +901,6 @@ bool DictColumnSum(const char* region, uint32_t n, uint32_t param,
 bool OpDictRegionCountSum(const char* region, uint32_t n, uint32_t param,
                           const char* region_end, PaxChunk::CompareOp op,
                           int64_t lit, uint64_t* count_out, int64_t* sum_out);
-
-// Run-length over dictionary codes (kRleDict) compressed-domain predicate
-// fold. Evaluates `lit OP` once per dictionary entry into a pass table, then
-// folds the RUN stream: each run contributes its length (count) and
-// dict[code] * length (sum) without materializing any row. Corrupt high
-// codes decode as raw 0 like every reader, so they participate exactly when
-// 0 satisfies the predicate (decided once per call); rows past the run walk
-// decode as raw 0 too and are folded the same way. Returns false when the
-// region is not a validated int64 RLE-DICT cell (wrong header, truncated
-// dict/run table) so callers can fall back to the generic decode path.
-bool RleDictRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                           const char* region_end, PaxChunk::CompareOp op,
-                           int64_t lit, uint64_t* count_out, int64_t* sum_out);
-
-bool RleBpRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                         const char* region_end, PaxChunk::CompareOp op,
-                         int64_t lit, uint64_t* count_out, int64_t* sum_out);
-
-bool RleDeltaRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                            const char* region_end, PaxChunk::CompareOp op,
-                            int64_t literal, uint64_t* count_out,
-                            int64_t* sum_out);
-
-// kRleIdx (scheme 27) compressed-domain predicate fold. The encoder gates on
-// NON-DECREASING input, so the run values are sorted and every comparison maps
-// to ONE contiguous run window whose endpoints are two bisections over those
-// values (EQ is [lower_bound(lit), upper_bound(lit))). No run outside the
-// window is touched: `count_out` is the restart-index difference
-// row_before(last) - row_before(first), and `sum_out` (nullable) folds
-// value*length over the window only. Returns false when the region is not a
-// validated int64 RLE-IDX cell (bad run count, hostile restart table).
-bool RleIdxRegionCountSum(const char* region, uint32_t n, uint32_t param,
-                          const char* region_end, PaxChunk::CompareOp op,
-                          int64_t literal, uint64_t* count_out,
-                          int64_t* sum_out);
-
-bool Bp128RegionCountSum(const char* region, uint32_t n, uint32_t param,
-                         const char* region_end, PaxChunk::CompareOp op,
-                         int64_t literal, uint64_t* count_out,
-                         int64_t* sum_out);
 
 // Single-key GROUP BY SUM+COUNT over a whole chunk (both columns decoded as
 // int64; pass `sc` to gate on declared int64 types, else an empty vector).
@@ -1695,14 +1053,6 @@ struct PaxSelectionVector {
 // The ROW-EXTRACTION surface of the varchar predicates: the same predicate,
 // answered as a selection mask over the chunk's rows instead of a count.
 //
-// The count kernels stay in the compressed domain (a Front-Code sorted
-// region answers a range COUNT with two binary searches and never
-// materializes a string). The selection path has to NAME the rows, so it
-// enumerates them: the Front-Code sorted region still answers in the
-// compressed domain (the matching rows are the contiguous index range the
-// two binary searches bracket), and the other schemes walk the region's
-// values.
-//
 // The mask is over the CHUNK's rows (row groups in order), the same space
 // `ReadColumnValue` and `ReadRow` index. A NULL cell decodes as the EMPTY
 // string, exactly like the count path, so it participates in the
@@ -1728,9 +1078,9 @@ PaxSelectionVector BuildSelectionVector(const PaxChunk& chunk,
                                         const std::vector<Predicate>& preds,
                                         uint32_t g, bool all_inside = false);
 
-// Block-level LSTable-native 68-scheme adaptive column encoding/decoding.
+// Block-level LSTable-native 11-scheme adaptive column encoding/decoding.
 // Splits arbitrary-sized column blocks into <= PaxChunk::kRowGroupSize (1024)
-// sub-regions and invokes PaxChunk's full adaptive codec selector (all 68
+// sub-regions and invokes PaxChunk's full adaptive codec selector (all 11
 // PaxChunk::Scheme codecs for INT64/DATE, DOUBLE, and VARCHAR). Used by both
 // persistent `.tlcs` files (`TlcsColumnEncoding::kPaxNative*`) and in-memory
 // `LSTableStore` blocks.
@@ -1760,13 +1110,13 @@ struct PaxNativeBlock {
 };
 
 inline constexpr size_t kPaxSchemeCount =
-    static_cast<size_t>(PaxChunk::Scheme::kDeltaFastPfor) + 1;
+    static_cast<size_t>(PaxChunk::Scheme::kChimp128) + 1;
 
 // Per-column sampled adaptive scheme cache (BtrBlocks-style): block 0 and every
-// kProbeInterval sub-regions run full 36-scheme adaptive selection;
+// kProbeInterval sub-regions run full 11-scheme adaptive selection;
 // intermediate sub-regions try the column's winning scheme directly (1 codec
-// instead of ~45), falling back to full adaptive selection if infeasible or if
-// size regresses.
+// instead of all candidates), falling back to full adaptive selection if
+// infeasible or if size regresses.
 struct PaxColumnSchemeHint {
   bool valid{false};
   PaxChunk::Scheme scheme{PaxChunk::Scheme::kPlain};
@@ -1799,9 +1149,9 @@ struct PaxColumnSchemeHint {
 // Sparse O(|rows|) compressed-domain gather over serialized `kPaxNativeNumeric`
 // bytes for sorted ascending row indices `rows`. Skips unhit sub-regions
 // without reading their payload and uses O(1) random access for random-access
-// schemes (kAlp, kBitWeave, kForBp, kDict, kOpDict, kConst, kArith, kLane,
-// kRleBp, kPlain, etc.), falling back to single-subregion decode only for dense
-// hits or sequential-only schemes.
+// schemes (kAlp, kBitWeave, kForBp, kDict, kOpDict, kConst, kPlain, etc.),
+// falling back to single-subregion decode only for dense hits or
+// sequential-only schemes.
 [[nodiscard]] bool GatherPaxNativeNumericBytes(
     std::span<const uint8_t> raw, uint32_t expected_rows,
     std::span<const uint32_t> rows, int64_t* dst,
@@ -1821,7 +1171,7 @@ struct PaxColumnSchemeHint {
     bool* selected_rows_applied = nullptr);
 
 // Direct single-subregion decoders used by PaxCompressedJit for universal
-// 68-scheme compressed-domain execution (both PaxChunk and PaxNativeBlock).
+// 11-scheme compressed-domain execution (both PaxChunk and PaxNativeBlock).
 // Returns true when `scheme` supports O(1) random-access point lookup without
 // sequentially decoding the full sub-region.
 [[nodiscard]] bool IsPaxSchemeFastRandomAccess(

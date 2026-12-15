@@ -77,10 +77,9 @@ std::string DecodeVarcharAt(const EncodedBlock& block, uint32_t index);
 
 uint32_t LowerBoundVarchar(const EncodedBlock& block, std::string_view value);
 
-// Sequential compressed-domain range fold for PLAIN, FSST, and Front-Code
-// varchar blocks.  It reuses one decode buffer per block and optionally ORs
-// matches into a segment-wide mask, avoiding O(n * restart_interval) random
-// decoding for the unsorted baseline.
+// Sequential compressed-domain range fold for PLAIN and FSST varchar blocks.
+// It reuses one decode buffer per block and optionally ORs matches into a
+// segment-wide mask, avoiding random decoding for the unsorted baseline.
 bool VarcharRangeFold(const EncodedBlock& block, std::string_view low,
                       std::string_view high, uint32_t row_offset,
                       std::span<uint64_t> output_mask, uint64_t* count_out);

@@ -244,20 +244,21 @@ struct PaxJitQ1Result {
 // Unlike JitInt64Kernels (which require materialized `const int64_t*` arrays),
 // PaxCompressedJit compiles scheme- and bit-width-specialized LLVM IR kernels
 // that operate directly on PaxChunk's compressed byte streams:
-//   - BitWeave (width-specialized compressed offset comparison & unpack)
-//   - ForBp    (byte-width-specialized SIMD offset comparison & sparse gather)
+//   - BitWeave  (width-specialized compressed offset comparison & unpack)
+//   - ForBp     (byte-width-specialized SIMD offset comparison & sparse gather)
 //   - Dict / OpDict (code-width-specialized bitmask filtering & direct lookup)
-//   - EliasFano (low-bit-width-specialized ctlz walk with monotone early exit)
-//   - Lane     (lane-count-specialized register arithmetic, zero payload reads)
-//   - Arith    (O(1) closed-form range & arithmetic series fold)
-//   - Const    (O(1) zero-loop fold)
-//   - Plain    (SIMD bswap64 comparison & sum)
+//   - DeltaFp   (sorted delta compression)
+//   - Rle       (run-length encoding)
+//   - Const     (O(1) zero-loop fold)
+//   - Plain     (SIMD bswap64 comparison & sum)
+//   - Alp / Chimp128 (DOUBLE encoding + compressed mantissa domain)
+//   - Fsst      (VARCHAR symbol-table compression)
 //   - OpDict VARCHAR (zero-decode code-domain IN/EQ filter & direct GROUP BY)
 //
 // Nullable cells apply the column's non-null validity bitmap after compressed
 // mask evaluation; any unsupported scheme or truncated bitmap safely falls back
-// to PaxChunk's verified decoder so results are always exact across all 68
-// schemes.
+// to PaxChunk's verified decoder so results are always exact across all 11
+// retained schemes.
 class FsstLikePattern;
 
 class PaxCompressedJit {
@@ -340,119 +341,10 @@ class PaxCompressedJit {
       const PaxVarcharInPred& pred, bool and_mode, uint64_t* mask_words,
       uint32_t* alive_out, PaxJitStats* stats = nullptr);
 
-  // Zero-copy reference to a single compressed numeric column block
-  // (`kPaxNativeNumeric`, `kFor`, or `kNarrowDict`) for compressed-domain
-  // star-join + grouped aggregation without full-table materialization.
-  struct CompressedColRef {
-    enum class Kind : uint8_t {
-      kPaxNative = 0,
-      kFor = 1,
-      kNarrowDict = 2,
-      kFlatI64 = 3,
-    };
-    Kind kind{Kind::kPaxNative};
-    std::span<const uint8_t> raw_bytes;
-    std::span<const uint8_t> nulls_bytes;
-    const int64_t* dict_entries{nullptr};
-    size_t dict_size{0};
-    int64_t for_base{0};
-    uint8_t for_width{0};
-    uint8_t const_code{0};
-    bool is_const_code{false};
-    bool has_null{false};
-  };
-
-  struct Star2DimAggSpec {
-    static constexpr uint32_t kAbsentSlot = 0xFFFFFFFFU;
-    static constexpr size_t kMaxAggs = 4;
-    static constexpr size_t kMaxExtraDims = 3;
-
-    struct ExtraDimRef {
-      CompressedColRef fk;
-      int64_t min_pk{0};
-      uint64_t span{0};
-      // Exactly one of `lut` (when dimension contributes group keys) or
-      // `bits` (semi-filter-only dimension, 1 bit/PK) is non-null.
-      const uint32_t* lut{nullptr};
-      const uint64_t* bits{nullptr};
-    };
-
-    // Dimension 0: `lut0[fk0 - min0]` holds pre-scaled group offset or
-    // kAbsentSlot; or if `lut0 == nullptr`, `bits0` is a dense bitset (hit ->
-    // group offset 0).
-    CompressedColRef fk0;
-    int64_t min0{0};
-    uint64_t span0{0};
-    const uint32_t* lut0{nullptr};
-    const uint64_t* bits0{nullptr};
-    // Dimension 1: `lut1` or `bits1`. When `has_dim1` is false, executes a
-    // 1-dimension star join (`fk0` only; `num_extra_dims` must be 0).
-    bool has_dim1{true};
-    CompressedColRef fk1;
-    int64_t min1{0};
-    uint64_t span1{0};
-    const uint32_t* lut1{nullptr};
-    const uint64_t* bits1{nullptr};
-    // Optional extra dimensions (2..4, total up to 5 dims = 6-table star).
-    uint32_t num_extra_dims{0};
-    std::array<ExtraDimRef, kMaxExtraDims> extra_dims{};
-    // Optional local closed-range predicate on an INT64 column.
-    bool has_local_range{false};
-    bool local_range_same_as_agg0{false};
-    CompressedColRef local_range_col;
-    int64_t local_lo{0};
-    int64_t local_hi{0};
-    // Optional dense INT64/DATE fact-column GROUP BY key: contributes
-    // `(val - fact_gkey_min) * fact_gkey_stride` to the group ID. When
-    // `fact_gkey_same_as_local_range` is true, `local_range_col` / `[local_lo,
-    // local_hi]` serves as both local range filter and fact group key.
-    bool has_fact_gkey{false};
-    bool fact_gkey_same_as_local_range{false};
-    CompressedColRef fact_gkey_col;
-    int64_t fact_gkey_min{0};
-    uint64_t fact_gkey_span{0};
-    uint32_t fact_gkey_stride{1};
-    // 1..4 aggregates: 0=COUNT(*), 1=COUNT(col), 2=SUM/AVG(INT64),
-    // 3=SUM/AVG(DOUBLE).
-    uint32_t num_aggs{0};
-    std::array<uint8_t, kMaxAggs> agg_kind{0, 0, 0, 0};
-    std::array<CompressedColRef, kMaxAggs> agg_cols{};
-    uint32_t dense_groups{0};
-    bool sum_needs_i128{false};
-  };
-
-  struct Star2DimAggState {
-    __extension__ using Int128 = __int128;
-    struct CntSumI64 {
-      uint64_t cnt{0};
-      int64_t sum{0};
-    };
-    uint8_t* seen{nullptr};
-    std::array<uint64_t*, Star2DimAggSpec::kMaxAggs> cnt{};
-    std::array<Int128*, Star2DimAggSpec::kMaxAggs> sum_i{};
-    std::array<Int128*, Star2DimAggSpec::kMaxAggs> pos_i{};
-    std::array<Int128*, Star2DimAggSpec::kMaxAggs> neg_i{};
-    // Optional AoS 64-bit fast-path accumulator for SUM/AVG(INT64) when the
-    // caller proves total sum fits in int64_t (or [-2^53, 2^53] for AVG) so
-    // pos_i/neg_i and i128 arithmetic can be omitted. When non-null for agg
-    // `a`, takes precedence over `cnt[a]`/`sum_i[a]`/`pos_i[a]`/`neg_i[a]`.
-    std::array<CntSumI64*, Star2DimAggSpec::kMaxAggs> cnt_sum_i64{};
-    std::array<double*, Star2DimAggSpec::kMaxAggs> sum_d{};
-    uint64_t matched_rows{0};
-  };
-
-  // Fuses 2..5-dim dense LUT/bitset star-join + optional local INT64 range
-  // filter + 1..4 COUNT/SUM/AVG (including ALP compressed-mantissa DOUBLE)
-  // directly over compressed TLCS column blocks. Returns false if non-finite
-  // DOUBLE or malformed input requires fallback.
-  [[nodiscard]] static bool FusedStar2DimAggBlock(uint32_t row_count,
-                                                  const Star2DimAggSpec& spec,
-                                                  Star2DimAggState* state);
-
   // Precomputed bit-parallel Shift-And automaton for compressed-domain
   // substring / LIKE `%...%` search (literals + optional `_` single-char
   // wildcards, 1 <= len <= 63) directly over `kPaxNativeVarChar` blocks
-  // (`kDStream`, `kDict`, `kOpDict`, `kConst`).
+  // (`kFsst`, `kDict`, `kOpDict`, `kConst`).
   struct CompiledContainsDfa {
     std::string pattern;
     uint32_t len{0};
@@ -480,100 +372,6 @@ class PaxCompressedJit {
       std::span<const uint8_t> raw_bytes, std::span<const uint8_t> nulls_bytes,
       bool has_null, uint32_t row_count, const CompiledContainsDfa& dfa,
       void* emit_ctx, VarCharGroupEmitFn emit_fn);
-
-  // Peeks the `PaxChunk::Scheme` of the first sub-region in a serialized
-  // `kPaxNativeNumeric` / `kPaxNativeVarChar` block (returns `kPlain` if empty
-  // or malformed).
-  [[nodiscard]] static PaxChunk::Scheme PeekFirstSubRegionScheme(
-      std::span<const uint8_t> raw_bytes, uint32_t row_count);
-
-  // Spec & state for compressed-domain 2-key grouped DOUBLE SUM/AVG where:
-  //   - Key 0 is a low-cardinality VARCHAR column (`kNarrowDict` or
-  //     `kPaxNativeVarChar` with `kDict`/`kOpDict`/`kDictX`/`kConst`)
-  //   - Key 1 is a `kPaxNativeVarChar` `kTemplate` (scheme 64) column with 1
-  //     fixed-width digit plane (`nseg == 1`, `nexc == 0`, `width <= 4`)
-  //   - Optional closed-range INT64/DATE filter (`kArith` O(1) slice or
-  //     general compressed fallback)
-  //   - Aggregate is `SUM(DOUBLE)` / `AVG(DOUBLE)` (`kAlp` compressed-mantissa
-  //     integer accumulation directly into dense `gid = k0 * sym_span + k1`!)
-  struct TemplateTwoKeyAggSpec {
-    // Key 0: either `kNarrowDict` (`k0_is_pax_native == false`) or
-    // `kPaxNativeVarChar` (`k0_is_pax_native == true`).
-    std::span<const uint8_t> k0_bytes;
-    std::span<const uint8_t> k0_nulls;
-    uint8_t k0_const_code{0};
-    bool k0_is_const{false};
-    bool k0_is_pax_native{false};
-    bool k0_has_null{false};
-    uint32_t k0_dict_size{0};
-    // Key 1: kPaxNativeVarChar (`kTemplate`, 1 digit segment).
-    std::span<const uint8_t> k1_bytes;
-    std::span<const uint8_t> k1_nulls;
-    bool k1_has_null{false};
-    // Optional INT64/DATE closed-range filter.
-    bool has_filter{false};
-    CompressedColRef filter_col;
-    int64_t filter_lo{0};
-    int64_t filter_hi{0};
-    // DOUBLE aggregate column (`kPaxNativeNumeric`, e.g. `kAlp`).
-    CompressedColRef agg_col;
-  };
-
-  struct TemplateTwoKeyAggState {
-    bool skeleton_initialized{false};
-    std::string lit0;
-    std::string lit1;
-    uint32_t width{0};
-    uint32_t sym_span{0};  // 10^width (<= 10000)
-    uint32_t dict0_size{0};
-    std::vector<std::string> dict0_strings;
-    std::vector<uint64_t> cnt;
-    std::vector<double> sum_d;
-    uint64_t matched_rows{0};
-  };
-
-  [[nodiscard]] static bool FusedTemplateTwoKeyDoubleAggBlock(
-      uint32_t row_count, const TemplateTwoKeyAggSpec& spec,
-      TemplateTwoKeyAggState* state);
-
-  // Spec & state for compressed-domain single-key grouped aggregation where:
-  //   - Key 0 is a `kPaxNativeVarChar` `kTemplate` (scheme 64) column with 1
-  //     digit plane (`nseg == 1`, `nexc == 0`, fixed width `1..6` or variable
-  //     width `width == 0`, integer values in `0..262143`).
-  //   - Optional INT64/DATE closed-range filter.
-  //   - Aggregate is `COUNT(*)`, `SUM(INT64)`, `SUM(DOUBLE)`, or `AVG(DOUBLE)`.
-  struct TemplateSingleKeyAggSpec {
-    enum class AggKind : uint8_t {
-      kCountStar = 0,
-      kSumInt64 = 1,
-      kSumDouble = 2,
-      kAvgDouble = 3,
-    };
-    std::span<const uint8_t> k0_bytes;
-    std::span<const uint8_t> k0_nulls;
-    bool k0_has_null{false};
-    bool has_filter{false};
-    CompressedColRef filter_col;
-    int64_t filter_lo{0};
-    int64_t filter_hi{0};
-    AggKind agg_kind{AggKind::kCountStar};
-    CompressedColRef agg_col;
-  };
-
-  struct TemplateSingleKeyAggState {
-    bool skeleton_initialized{false};
-    std::string lit0;
-    std::string lit1;
-    uint32_t width{0};
-    std::vector<uint64_t> cnt;
-    std::vector<int64_t> sum_i64;
-    std::vector<double> sum_d;
-    uint64_t matched_rows{0};
-  };
-
-  [[nodiscard]] static bool FusedTemplateSingleKeyAggBlock(
-      uint32_t row_count, const TemplateSingleKeyAggSpec& spec,
-      TemplateSingleKeyAggState* state);
 
   // Zero-copy descriptor for one OR-branch dictionary predicate evaluated
   // directly in the dictionary code domain (`uint8_t`, `uint16_t`, or
@@ -638,177 +436,15 @@ class PaxCompressedJit {
       DictDisjScalarAggResult* out);
 
   // Evaluates a VARCHAR predicate directly over a serialized
-  // `kPaxNativeVarChar` block (`kConst`, `kDict`, `kOpDict`, `kPlain`,
-  // `kDStream`) without materializing full-block row strings, writing 0/1 per
-  // row into `mask_out` (sized to `row_count`). If `contains_dfa != nullptr`,
-  // `kDStream` sub-regions use the lifted compressed-domain Shift-And DFA
-  // without expanding strings.
+  // `kPaxNativeVarChar` block (`kConst`, `kDict`, `kOpDict`, `kPlain`, `kFsst`)
+  // without materializing full-block row strings, writing 0/1 per row into
+  // `mask_out` (sized to `row_count`).
   using VarCharMatchFn = bool (*)(const void* ctx, std::string_view sv);
   [[nodiscard]] static bool MatchPaxNativeVarCharBlock(
       std::span<const uint8_t> raw_bytes, uint32_t row_count,
       const void* match_ctx, VarCharMatchFn match_fn,
       const CompiledContainsDfa* contains_dfa, std::vector<uint8_t>* mask_out,
       const FsstLikePattern* fsst_like = nullptr);
-
-  // AoS 16-byte accumulator slot for dictionary-encoded GROUP BY aggregation
-  // (keeps `sum` and `count` in the same cache line to halve random L3/TLB
-  // misses on large dictionary domains).
-  struct DictGroupAggSlot {
-    int64_t sum{0};
-    uint64_t count{0};
-  };
-  static_assert(sizeof(DictGroupAggSlot) == 16);
-
-  struct DictGroupAggSpec {
-    uint8_t code_bytes{4};  // 1, 2, or 4 bytes per input dictionary code
-    bool has_val{true};  // true = COUNT(*) + SUM(int64), false = COUNT(*) only
-    bool has_allowed{false};   // true = check `allowed[code] != 0`
-    bool emit_prefetch{true};  // true = emit llvm.prefetch 16 rows ahead
-    uint32_t null_code{0};     // codes >= null_code clamp to null_code
-    uint32_t partition_bits{
-        0};  // 0 for direct agg; 1..8 (P = 1 << bits) for radix
-    uint32_t partition_shift{
-        0};  // part = code >> shift; local = code & ((1<<shift)-1)
-    uint8_t local_code_bytes{
-        2};  // 2 (uint16_t) or 4 (uint32_t) for radix scatter/part
-  };
-
-  // Non-atomic AoS LLVM-JIT dictionary GROUP BY aggregation over `row_count`
-  // rows. `slots` must have length >= `spec.null_code + 1`.
-  [[nodiscard]] static bool DictGroupAggDirectChunk(
-      uint32_t row_count, const DictGroupAggSpec& spec, const uint8_t* codes,
-      const int64_t* vals, const uint8_t* allowed, DictGroupAggSlot* slots);
-
-  // Radix Partitioning Pass 1a (Count): counts rows per partition
-  // `p = min(code, null_code) >> spec.partition_shift` into `counts[P]`.
-  [[nodiscard]] static bool DictRadixCountChunk(uint32_t row_count,
-                                                const DictGroupAggSpec& spec,
-                                                const uint8_t* codes,
-                                                const uint8_t* allowed,
-                                                uint32_t* counts);
-
-  // Radix Partitioning Pass 1b (Scatter): scatters `(local_code, val)` into
-  // partition buffers using `offsets[P]` (incremented in place).
-  [[nodiscard]] static bool DictRadixScatterChunk(
-      uint32_t row_count, const DictGroupAggSpec& spec, const uint8_t* codes,
-      const int64_t* vals, const uint8_t* allowed, uint32_t* offsets,
-      uint8_t* dst_local_codes, int64_t* dst_vals);
-
-  // Radix Partitioning Pass 2 (L2-resident non-atomic partition aggregation):
-  // aggregates `row_count` scattered `(local_code, val)` pairs into
-  // `local_slots` (AoS, non-atomic, with software prefetch).
-  [[nodiscard]] static bool DictGroupAggPartitionChunk(
-      uint32_t row_count, const DictGroupAggSpec& spec,
-      const uint8_t* local_codes, const int64_t* part_vals,
-      DictGroupAggSlot* local_slots);
-
-  // 64-byte cache-line-aligned accumulator slot for P4 collapsed probe-side
-  // factorized join + GROUP BY aggregation (e.g. BigBench B2).
-  // `neg_i128` accumulates signed negative products (<= 0), matching
-  // `AggSlotState` / `FinishAggSlot` overflow-soundness checks.
-  struct alignas(16) CollapsedProbeAggSlot {
-    uint64_t count_star{0};
-    uint64_t agg_count{0};
-    __extension__ __int128 sum_i128{0};
-    __extension__ __int128 pos_i128{0};
-    __extension__ __int128 neg_i128{0};
-  };
-  static_assert(sizeof(CollapsedProbeAggSlot) == 64);
-  static_assert(offsetof(CollapsedProbeAggSlot, count_star) == 0);
-  static_assert(offsetof(CollapsedProbeAggSlot, agg_count) == 8);
-  static_assert(offsetof(CollapsedProbeAggSlot, sum_i128) == 16);
-  static_assert(offsetof(CollapsedProbeAggSlot, pos_i128) == 32);
-  static_assert(offsetof(CollapsedProbeAggSlot, neg_i128) == 48);
-
-  // 32-byte fast-path accumulator slot when caller proves SUM cannot overflow
-  // int64 across the entire query (`sum_needs_i128 == false`).
-  // `count_star` and `sum_i64` sit adjacent in the first 16 bytes so ARM64
-  // can fuse loads/stores into a single `ldp`/`stp` pair.
-  struct alignas(16) CollapsedProbeAggSlot64 {
-    uint64_t count_star{0};
-    int64_t sum_i64{0};
-    uint64_t agg_count{0};
-    uint64_t reserved{0};
-  };
-  static_assert(sizeof(CollapsedProbeAggSlot64) == 32);
-  static_assert(offsetof(CollapsedProbeAggSlot64, count_star) == 0);
-  static_assert(offsetof(CollapsedProbeAggSlot64, sum_i64) == 8);
-  static_assert(offsetof(CollapsedProbeAggSlot64, agg_count) == 16);
-
-  struct CollapsedProbeAggSpec {
-    enum class CodeEncoding : uint8_t {
-      kU8Borrowed = 0,
-      kU32Vec = 1,
-    };
-    enum class ValEncoding : uint8_t {
-      kNone = 0,
-      kFlatI64 = 1,
-      kForI64 = 2,
-      kDictI64U8 = 3,
-      kDictI64U32 = 4,
-      kConstI64 = 5,
-    };
-
-    CodeEncoding join_code_enc{CodeEncoding::kU32Vec};
-    bool join_has_null{false};
-    bool join_has_null_bitmap{false};
-    bool assume_join_codes_in_bounds{false};
-
-    CodeEncoding group_code_enc{CodeEncoding::kU8Borrowed};
-    bool group_has_null{false};
-    bool group_has_null_bitmap{false};
-    bool group_has_remap{false};
-    bool assume_group_codes_in_bounds{false};
-
-    ValEncoding val_enc{ValEncoding::kNone};
-    uint8_t val_for_width{0};  // 0, 1, 2, 4, or 8 when val_enc == kForI64
-    bool val_has_null{false};
-    bool val_has_null_bitmap{false};
-
-    bool has_count_star{true};
-    bool has_sum{false};
-    bool track_agg_count{false};
-    bool sum_needs_i128{true};  // false -> use 64-bit `slots64` fast path
-    // When `has_sum && !sum_needs_i128`, guard each matched non-null value
-    // against `|v| <= sum_abs_lim` (`(uint64_t)v + lim <= 2 * lim`) in-loop
-    // without a separate pre-scan; sets `*out_overflow = 1` and returns early
-    // if any value exceeds the bound.
-    bool sum_check_bound{false};
-
-    uint32_t prefetch_dist{16};  // 0 disables llvm.prefetch
-
-    bool operator==(const CollapsedProbeAggSpec&) const noexcept = default;
-  };
-
-  struct CollapsedProbeAggArgs {
-    const void* join_codes{nullptr};
-    const uint8_t* join_nulls{nullptr};
-    const uint64_t* dict_weights{nullptr};
-    uint32_t join_dict_n{0};
-
-    const void* group_codes{nullptr};
-    const uint8_t* group_nulls{nullptr};
-    const uint32_t* group_remap{nullptr};
-    uint32_t group_dict_n{0};
-    uint32_t null_gid{0};
-
-    const void* val_data{nullptr};
-    const uint8_t* val_nulls{nullptr};
-    const int64_t* val_dict_ints{nullptr};
-    int64_t val_for_base_or_const{0};
-    uint32_t val_dict_n{0};
-
-    size_t row_count{0};
-    CollapsedProbeAggSlot* slots{nullptr};
-    CollapsedProbeAggSlot64* slots64{nullptr};
-    uint64_t sum_abs_lim{0};
-    uint8_t* out_overflow{nullptr};
-  };
-
-  // Validates `args` against `spec`, acquires a lifetime-pinned kernel lease,
-  // and executes the fused collapsed probe-side aggregation kernel.
-  [[nodiscard]] static bool CollapsedProbeAggChunk(
-      const CollapsedProbeAggSpec& spec, const CollapsedProbeAggArgs& args);
 
   [[nodiscard]] static PaxJitDecompressionTelemetry
   GetDecompressionTelemetry() noexcept;

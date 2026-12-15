@@ -292,11 +292,12 @@ TEST(PaxStorageFuzzerTest, ForceSchemeRestoresPreviousValue) {
                "ORIGINAL");
 }
 
-TEST(PaxStorageFuzzerTest, MalformedArithRegionCountFoldReturnsCorrupt) {
-  const std::array<char, 8> truncated{};
+TEST(PaxStorageFuzzerTest, EmptyRegionCountFoldReturnsCorrupt) {
+  const std::array<char, 8> empty{};
   const auto bad = PaxChunk::ByteSliceNullAwareCount(
-      truncated.data(), PaxChunk::Scheme::kArith, 0, 8, nullptr,
-      PaxChunk::CompareOp::kEq, /*lit=*/2, truncated.data() + truncated.size());
+      empty.data(), PaxChunk::Scheme::kPlain, 0, 8, nullptr,
+      PaxChunk::CompareOp::kEq, /*lit=*/2, empty.data());
+
   ASSERT_FALSE(bad.HasValue());
   EXPECT_EQ(bad.GetStatus().GetCode(), StatusCode::kCorrupt);
 }

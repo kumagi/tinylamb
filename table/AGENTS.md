@@ -60,8 +60,8 @@ and removed).
   / paged `Pread` + bounded LRU cache, `DecodeBlockColumnsWithOptions`
   defaulting `allow_zero_copy_cache = true` — callers should read via
   `.Column(i)` rather than direct `.columns[i]`, `MemTable`, `SkipList`,
-  `SortedRun`, `PaxChunk` with 36 retained codecs `kPlain` (0)..`kDeltaFastPfor`
-  (35), `kPaxSchemeCount == 36`, after retiring 32 dominated codecs), plus
+  `SortedRun`, `PaxChunk` with 11 core codecs `kPlain` (0)..`kChimp128`
+  (10), `kPaxSchemeCount == 11`, after retiring 25 dominated codecs), plus
   persistent `.hnsw.<first_pid>.<hex_lower_name>` HNSW vector index sidecars
   (`table/table.cpp`, `database/database_files.cpp`), and 13 libFuzzer storage
   harnesses (`row_codec_fuzzer`, `memcmp_fuzzer`, `pax_mutate_fuzzer`,

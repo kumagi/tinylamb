@@ -72,66 +72,16 @@ const char* SchemeName(PaxChunk::Scheme s) {
       return "Dict";
     case PaxChunk::Scheme::kDeltaFp:
       return "DeltaFp";
-    case PaxChunk::Scheme::kBitmap:
-      return "Bitmap";
     case PaxChunk::Scheme::kBitWeave:
       return "BitWeave";
-    case PaxChunk::Scheme::kEliasFano:
-      return "EliasFano";
     case PaxChunk::Scheme::kFsst:
       return "Fsst";
-    case PaxChunk::Scheme::kPfor:
-      return "Pfor";
     case PaxChunk::Scheme::kAlp:
       return "Alp";
-    case PaxChunk::Scheme::kFrontCode:
-      return "FrontCode";
     case PaxChunk::Scheme::kOpDict:
       return "OpDict";
-    case PaxChunk::Scheme::kRleDict:
-      return "RleDict";
-    case PaxChunk::Scheme::kFreq:
-      return "Freq";
-    case PaxChunk::Scheme::kDictX:
-      return "DictX";
-    case PaxChunk::Scheme::kArith:
-      return "Arith";
-    case PaxChunk::Scheme::kSparse:
-      return "Sparse";
-    case PaxChunk::Scheme::kOpRle:
-      return "OpRle";
-    case PaxChunk::Scheme::kRleBp:
-      return "RleBp";
-    case PaxChunk::Scheme::kBp128:
-      return "Bp128";
-    case PaxChunk::Scheme::kRleDelta:
-      return "RleDelta";
     case PaxChunk::Scheme::kChimp128:
       return "Chimp128";
-    case PaxChunk::Scheme::kAlpRdTans:
-      return "AlpRdTans";
-    case PaxChunk::Scheme::kPatas:
-      return "Patas";
-    case PaxChunk::Scheme::kPla:
-      return "Pla";
-    case PaxChunk::Scheme::kRleIdx:
-      return "RleIdx";
-    case PaxChunk::Scheme::kStreamVByte:
-      return "StreamVByte";
-    case PaxChunk::Scheme::kTopk:
-      return "Topk";
-    case PaxChunk::Scheme::kMod:
-      return "Mod";
-    case PaxChunk::Scheme::kLane:
-      return "Lane";
-    case PaxChunk::Scheme::kTemplate:
-      return "Template";
-    case PaxChunk::Scheme::kDStream:
-      return "DStream";
-    case PaxChunk::Scheme::kFastPfor:
-      return "FastPfor";
-    case PaxChunk::Scheme::kDeltaFastPfor:
-      return "DeltaFastPfor";
   }
   return "Unknown";
 }

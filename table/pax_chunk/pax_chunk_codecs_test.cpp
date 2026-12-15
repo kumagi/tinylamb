@@ -237,8 +237,7 @@ TEST(PaxChunkCodecsTest, ForByteRandomAccessHandlesTheLastOffset) {
   }
   const char* end = region.data() + region.size();
   for (uint32_t i : {0U, 5U}) {
-    EXPECT_EQ(Int64AtFast(region.data(), Scheme::kForBp, 2, 6, i, end, nullptr),
-              364);
+    EXPECT_EQ(Int64AtFast(region.data(), Scheme::kForBp, 2, 6, i, end), 364);
     EXPECT_EQ(Int64RegionAt(region.data(), Scheme::kForBp, 2, 6, i, end), 364);
   }
   EXPECT_EQ(Int64RegionAt(region.data(), Scheme::kForBp, 2, 6, 5, end - 1), 0);
@@ -247,25 +246,23 @@ TEST(PaxChunkCodecsTest, ForByteRandomAccessHandlesTheLastOffset) {
 TEST(PaxChunkCodecsTest, BulkCascadeZerosOutputOnTruncatedInnerRuns) {
   using namespace pax_detail;
   constexpr uint32_t kRows = 2;
-  std::vector<char> region;
-  AppendBE64(region, 37);
-  region.push_back(static_cast<char>(Scheme::kRle));
-  AppendBE32(region, 1);
-  AppendBE16(region, 1);
-  region.push_back(static_cast<char>(0x80));  // First row uses the top value.
-  AppendBE32(region, 1);
-  const char* end = region.data() + region.size();
+  const std::vector<uint64_t> bits{Chimp128Bits(1.5), Chimp128Bits(2.5)};
+  const EncodedCol encoded = EncChimp128F64(bits);
+  ASSERT_GT(encoded.buf.size(), 1U);
   std::array<int64_t, kRows> result{4, 5};
-  ASSERT_TRUE(DecodeCascadeI64All(region.data(), Scheme::kFreq, 0, kRows, end,
-                                  result.data()));
+
+  ASSERT_TRUE(DecodeCascadeI64All(
+      encoded.buf.data(), Scheme::kChimp128, encoded.param, kRows,
+      encoded.buf.data() + encoded.buf.size() - 1, result.data()));
+
   EXPECT_EQ(result, (std::array<int64_t, kRows>{0, 0}));
 
-  AppendBE64(region, 41);
-  AppendBE32(region, 1);
-  ASSERT_TRUE(DecodeCascadeI64All(region.data(), Scheme::kFreq, 0, kRows,
-                                  region.data() + region.size(),
-                                  result.data()));
-  EXPECT_EQ(result, (std::array<int64_t, kRows>{37, 41}));
+  ASSERT_TRUE(DecodeCascadeI64All(
+      encoded.buf.data(), Scheme::kChimp128, encoded.param, kRows,
+      encoded.buf.data() + encoded.buf.size(), result.data()));
+
+  EXPECT_EQ(static_cast<uint64_t>(result[0]), bits[0]);
+  EXPECT_EQ(static_cast<uint64_t>(result[1]), bits[1]);
 }
 
 TEST(PaxChunkCodecsTest, AuditBuilderRejectsCorruptRowsAndUnsortedKeys) {
@@ -390,7 +387,7 @@ TEST(PaxChunkCodecsTest, ScanAggregateChecksProductsAndPartialSums) {
 TEST(PaxChunkCodecsTest, AuditReduceRejectsScaledOverflowAcrossSchemes) {
   const std::vector<int64_t> values(1024, INT64_MAX);
   for (Scheme scheme :
-       {Scheme::kPlain, Scheme::kConst, Scheme::kRle, Scheme::kBp128}) {
+       {Scheme::kPlain, Scheme::kConst, Scheme::kRle, Scheme::kBitWeave}) {
     auto encoded = codec_benchmark::EncodeInt64Block(scheme, values);
     if (!encoded.has_value()) {
       ADD_FAILURE() << "integer block encoding failed";
@@ -444,39 +441,9 @@ TEST(PaxChunkCodecsTest, AuditNonStatusKernelsFailClosedOnHostileOffset) {
   double total = 0.0;
   EXPECT_FALSE(Chimp128ColumnCountSum(chunk, 0, PaxChunk::CompareOp::kLe, 1.0,
                                       &count, &total));
-  EXPECT_FALSE(AlpRdTansColumnCountSum(chunk, 0, PaxChunk::CompareOp::kLe, 1.0,
-                                       &count, &total));
-  EXPECT_FALSE(PatasColumnCountSum(chunk, 0, PaxChunk::CompareOp::kLe, 1.0,
-                                   &count, &total));
   const auto grouped = GroupBySumColumn(chunk, 0, 0);
   ASSERT_TRUE(grouped.HasValue());
   EXPECT_TRUE(grouped.Value().empty());
-}
-
-// With kLane, row l + nd*t belongs to lane l. A predicate whose window is
-// empty for one real lane must not leave `all_full` set: otherwise the
-// full-select shortcut admits that lane's rows too.
-TEST(PaxChunkCodecsTest, AuditLanePredicateWithEmptyLaneKeepsOtherLaneOnly) {
-  constexpr uint32_t kRows = 64;
-  std::vector<int64_t> values(kRows);
-  for (uint32_t i = 0; i < kRows; ++i) {
-    values[i] = (i % 2 == 0) ? 1 : 50;  // lane 0: constant 1, lane 1: 50
-  }
-  auto encoded = codec_benchmark::EncodeInt64Block(Scheme::kLane, values);
-  ASSERT_TRUE(encoded.has_value());
-  // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-  const auto& encoded_block = *encoded;
-  ASSERT_EQ(encoded_block.scheme, Scheme::kLane);
-  auto chunk = AuditSingleColumnChunk(Scheme::kLane, kRows, encoded_block.bytes,
-                                      encoded_block.param);
-
-  ReducePlan plan;
-  plan.op = AggOp::kCount;
-  plan.col = 0;
-  plan.preds.push_back(Predicate{.col = 0, .op = ScanOp::kEq, .lit = 50});
-  const auto result = ReduceColumn(chunk, plan);
-  ASSERT_TRUE(result.valid);
-  EXPECT_EQ(result.count, kRows / 2);
 }
 
 TEST(PaxChunkCodecsTest, AuditPartialZoneMapsCannotProveWholeColumnBounds) {
@@ -521,8 +488,6 @@ TEST(PaxChunkCodecsTest, AuditCodecBenchmarkRejectsOversizedBlock) {
   const std::vector<uint64_t> bits(65536, 0);
   EXPECT_TRUE(codec_benchmark::EncodeDoubleBitsBlock(Scheme::kPlain, bits));
   const std::vector<std::string> strings(65536, "a");
-  EXPECT_FALSE(
-      codec_benchmark::EncodeVarcharBlock(Scheme::kFrontCode, strings));
   EXPECT_TRUE(codec_benchmark::EncodeVarcharBlock(Scheme::kPlain, strings));
 }
 
@@ -738,10 +703,6 @@ TEST(PaxChunkCodecsTest, AuditDoubleAggregatesRejectOversizedFallback) {
   double sum = 99;
   EXPECT_FALSE(Chimp128ColumnCountSum(chunk, 0, PaxChunk::CompareOp::kEq, 0,
                                       &count, &sum));
-  EXPECT_FALSE(AlpRdTansColumnCountSum(chunk, 0, PaxChunk::CompareOp::kEq, 0,
-                                       &count, &sum));
-  EXPECT_FALSE(
-      PatasColumnCountSum(chunk, 0, PaxChunk::CompareOp::kEq, 0, &count, &sum));
   EXPECT_EQ(count, 99U);
   EXPECT_EQ(sum, 99);
 }
@@ -765,22 +726,6 @@ TEST(PaxChunkCodecsTest, AuditOpDictClampComparesDecodedEmptyString) {
   }
   EXPECT_EQ(VarcharFilterCount(chunk, 0, StrScanOp::kEq, ""), 1U);
   EXPECT_EQ(VarcharFilterCount(chunk, 0, StrScanOp::kEq, "abc"), 1U);
-}
-
-TEST(PaxChunkCodecsTest, AuditBp128FullWidthRoundTrip) {
-  std::vector<int64_t> values(257);
-  for (size_t i = 0; i < values.size(); ++i) {
-    values[i] = i % 2 == 0 ? std::numeric_limits<int64_t>::min()
-                           : std::numeric_limits<int64_t>::max();
-  }
-  const EncodedCol encoded = EncBp128I64(values);
-  Bp128Region region{};
-  ASSERT_TRUE(ParseBp128Region(
-      encoded.buf.data(), static_cast<uint32_t>(values.size()), encoded.param,
-      encoded.buf.data() + encoded.buf.size(), &region));
-  std::vector<int64_t> decoded(values.size());
-  DecodeBp128All(region, decoded.data());
-  EXPECT_EQ(decoded, values);
 }
 
 TEST(PaxChunkCodecsTest, ScaledSumChecksProductAndAdditionBounds) {
@@ -964,14 +909,12 @@ TEST(PaxChunkCodecsTest, ZigZagEncodingRoundTrip) {
                                        INT64_MIN,
                                        INT64_MAX};
   for (int64_t v : inputs) {
-    const uint64_t zz = StreamVByteZigZag(v);
-    EXPECT_EQ(StreamVByteUnZigZag(zz), v);
     const uint64_t zz64 = EncodeZigZag64(static_cast<uint64_t>(v));
     EXPECT_EQ(static_cast<int64_t>(DecodeZigZag64(zz64)), v);
   }
 }
 
-TEST(PaxChunkCodecsTest, ConstAndRleAndRleBpAndRleIdxRoundTrip) {
+TEST(PaxChunkCodecsTest, ConstAndRleRoundTrip) {
   // 1. kConst
   const EncodedCol c = EncConstI64(777);
   EXPECT_EQ(c.scheme, Scheme::kConst);
@@ -979,7 +922,7 @@ TEST(PaxChunkCodecsTest, ConstAndRleAndRleBpAndRleIdxRoundTrip) {
                           c.buf.data() + c.buf.size()),
             777);
 
-  // 2. Sorted runs for kRle / kRleBp / kRleIdx
+  // 2. Sorted runs for kRle
   std::vector<int64_t> runs;
   runs.reserve(16);
   for (int r = 0; r < 16; ++r) {
@@ -996,132 +939,6 @@ TEST(PaxChunkCodecsTest, ConstAndRleAndRleBpAndRleIdxRoundTrip) {
                             rle.buf.data() + rle.buf.size()),
               runs[i]);
   }
-
-  const EncodedCol rle_bp = EncRleBpI64(runs);
-  ASSERT_FALSE(rle_bp.buf.empty());
-  RleBpRegion parsed_bp{};
-  ASSERT_TRUE(ParseRleBpRegion(rle_bp.buf.data(), n, rle_bp.param,
-                               rle_bp.buf.data() + rle_bp.buf.size(),
-                               &parsed_bp));
-  EXPECT_EQ(RleBpValueAt(parsed_bp, 0), 100);
-  EXPECT_EQ(RleBpLengthAt(parsed_bp, 0), 20U);
-
-  const EncodedCol rle_idx = EncRleIdxI64(runs);
-  ASSERT_FALSE(rle_idx.buf.empty());
-  RleIdxRegion parsed_idx{};
-  ASSERT_TRUE(ParseRleIdxRegion(rle_idx.buf.data(), n, rle_idx.param,
-                                rle_idx.buf.data() + rle_idx.buf.size(),
-                                &parsed_idx));
-  EXPECT_EQ(RleIdxLowerBound(parsed_idx, 150), 5U);
-  EXPECT_EQ(RleIdxUpperBound(parsed_idx, 150), 6U);
-  EXPECT_EQ(RleIdxRowBefore(parsed_idx, 5U), 100U);
-}
-
-TEST(PaxChunkCodecsTest, StreamVByteAndRleDeltaRoundTrip) {
-  std::vector<int64_t> vals(256);
-  for (size_t i = 0; i < vals.size(); ++i) {
-    vals[i] = static_cast<int64_t>((i * 3) - 50);
-  }
-  const auto n = static_cast<uint32_t>(vals.size());
-
-  // StreamVByte
-  const EncodedCol svb = EncStreamVByteI64(vals);
-  ASSERT_FALSE(svb.buf.empty());
-  StreamVByteRegion svb_reg{};
-  ASSERT_TRUE(ParseStreamVByteRegion(
-      svb.buf.data(), n, svb.param, svb.buf.data() + svb.buf.size(), &svb_reg));
-  std::vector<int64_t> decoded_svb(n);
-  DecodeStreamVByteAll(svb_reg, decoded_svb.data());
-  EXPECT_EQ(decoded_svb, vals);
-  EXPECT_EQ(StreamVByteLowerBound(svb_reg, vals[100]), 100U);
-
-  // RleDelta
-  const EncodedCol rle_delta = EncRleDeltaI64(vals);
-  ASSERT_FALSE(rle_delta.buf.empty());
-  std::vector<int64_t> decoded_rd(n);
-  ASSERT_TRUE(DecodeRleDeltaAll(rle_delta.buf.data(), n, rle_delta.param,
-                                rle_delta.buf.data() + rle_delta.buf.size(),
-                                decoded_rd.data()));
-  EXPECT_EQ(decoded_rd, vals);
-}
-
-TEST(PaxChunkCodecsTest, Bp128AndFastPforAndDeltaFastPforRoundTrip) {
-  std::vector<int64_t> vals(300);
-  for (size_t i = 0; i < vals.size(); ++i) {
-    vals[i] = 1000 + static_cast<int64_t>((i * 5) + (i % 7));
-  }
-  // Inject a couple of outliers for PFOR exception lanes
-  vals[33] = 500000;
-  vals[177] = 900000;
-  const auto n = static_cast<uint32_t>(vals.size());
-
-  // Bp128
-  const EncodedCol bp128 = EncBp128I64(vals);
-  ASSERT_FALSE(bp128.buf.empty());
-  Bp128Region bp_reg{};
-  ASSERT_TRUE(ParseBp128Region(bp128.buf.data(), n, bp128.param,
-                               bp128.buf.data() + bp128.buf.size(), &bp_reg));
-  std::vector<int64_t> dec_bp(n);
-  DecodeBp128All(bp_reg, dec_bp.data());
-  EXPECT_EQ(dec_bp, vals);
-  uint64_t bp_cnt = 0;
-  int64_t bp_sum = 0;
-  ASSERT_TRUE(Bp128RegionCountSumParsed(bp_reg, PaxChunk::CompareOp::kGe, 0,
-                                        &bp_cnt, &bp_sum));
-  EXPECT_EQ(bp_cnt, n);
-
-  // FastPfor
-  const EncodedCol fpfor = EncFastPforI64(vals);
-  ASSERT_FALSE(fpfor.buf.empty());
-  FastPforRegion fp_reg{};
-  ASSERT_TRUE(ParseFastPforRegion(fpfor.buf.data(), n, fpfor.param,
-                                  fpfor.buf.data() + fpfor.buf.size(),
-                                  &fp_reg));
-  std::vector<int64_t> dec_fp(n);
-  DecodeFastPforAll(fp_reg, dec_fp.data());
-  EXPECT_EQ(dec_fp, vals);
-
-  // DeltaFastPfor on stationary deltas
-  std::vector<int64_t> delta_vals(300);
-  int64_t cur = 1000;
-  for (size_t i = 0; i < delta_vals.size(); ++i) {
-    cur += static_cast<int64_t>(5 + (i % 4));
-    if (i == 70) {
-      cur += 50000;
-    }
-    delta_vals[i] = cur;
-  }
-  const EncodedCol dfpfor = EncDeltaFastPforI64(delta_vals);
-  ASSERT_FALSE(dfpfor.buf.empty());
-  DeltaFastPforRegion dfp_reg{};
-  ASSERT_TRUE(ParseDeltaFastPforRegion(dfpfor.buf.data(), n, dfpfor.param,
-                                       dfpfor.buf.data() + dfpfor.buf.size(),
-                                       &dfp_reg));
-  std::vector<int64_t> dec_dfp(n);
-  DecodeDeltaFastPforAll(dfp_reg, dec_dfp.data());
-  EXPECT_EQ(dec_dfp, delta_vals);
-}
-
-TEST(PaxChunkCodecsTest, EliasFanoRoundTrip) {
-  std::vector<int64_t> mono(200);
-  for (size_t i = 0; i < mono.size(); ++i) {
-    mono[i] = static_cast<int64_t>((i * 11) + 50);
-  }
-  const auto n = static_cast<uint32_t>(mono.size());
-
-  // EliasFano
-  const EncodedCol ef = EncEliasFanoI64(mono);
-  ASSERT_FALSE(ef.buf.empty());
-  for (uint32_t i = 0; i < n; i += 19) {
-    EXPECT_EQ(Int64AtEliasFano(ef.buf.data(), ef.param, n, i,
-                               ef.buf.data() + ef.buf.size(), nullptr),
-              mono[i]);
-  }
-  uint32_t lb_pos = 0;
-  ASSERT_TRUE(RegionLowerBound(ef.buf.data(), ef.scheme, ef.param, n, mono[45],
-                               &lb_pos, ef.buf.data() + ef.buf.size(),
-                               nullptr));
-  EXPECT_EQ(lb_pos, 45U);
 }
 
 TEST(PaxChunkCodecsTest, Float64AndVarcharCodecsRoundTrip) {
@@ -1152,27 +969,7 @@ TEST(PaxChunkCodecsTest, Float64AndVarcharCodecsRoundTrip) {
     EXPECT_EQ(decoded, fbits);
   }
 
-  const EncodedCol patas = EncPatasF64(fbits);
-  ASSERT_FALSE(patas.buf.empty());
-  PatasRegion patas_reg{};
-  ASSERT_TRUE(ParsePatasRegion(patas.buf.data(), fn, patas.param,
-                               patas.buf.data() + patas.buf.size(),
-                               &patas_reg));
-  EXPECT_TRUE(PatasMetadataMatches(patas_reg));
-  {
-    std::vector<uint64_t> decoded(fbits.size());
-    size_t offset = 0;
-    for (uint32_t i = 0; i < patas_reg.block_count; ++i) {
-      const auto& block = patas_reg.blocks[i];
-      ASSERT_LE(offset + block.rows, decoded.size());
-      ASSERT_TRUE(DecodePatasBlock(block, decoded.data() + offset));
-      offset += block.rows;
-    }
-    ASSERT_EQ(offset, fbits.size());
-    EXPECT_EQ(decoded, fbits);
-  }
-
-  // Varchar codecs: FrontCode, OpDict
+  // Varchar codec: OpDict
   std::vector<std::string> strs;
   std::vector<std::string_view> svs;
   strs.reserve(64);
@@ -1193,21 +990,12 @@ TEST(PaxChunkCodecsTest, Float64AndVarcharCodecsRoundTrip) {
                         i, op_dict.buf.data() + op_dict.buf.size());
     EXPECT_EQ(v.value.varchar_value, svs[i]);
   }
-
-  const EncodedCol fc = EncFrontCodeStr(svs);
-  ASSERT_FALSE(fc.buf.empty());
-  for (uint32_t i = 0; i < sn; i += 9) {
-    std::string out;
-    ASSERT_TRUE(DecodeFrontCodeAtInto(fc.buf.data(), fc.param, sn, i,
-                                      fc.buf.data() + fc.buf.size(), &out));
-    EXPECT_EQ(out, svs[i]);
-  }
 }
 
 TEST(PaxChunkCodecsTest, ReadRowIntoRejectsVarcharColumnWithIntScheme) {
   const Schema schema("t", {Column("v", ValueType::kVarChar)});
   auto chunk =
-      AuditSingleColumnChunk(Scheme::kBp128, 1, std::vector<char>{'x'}, 0);
+      AuditSingleColumnChunk(Scheme::kRle, 1, std::vector<char>{'x'}, 0);
   Row row;
   EXPECT_EQ(chunk.ReadRowInto(0, schema, &row), Status::kCorruption);
 }
@@ -1407,19 +1195,10 @@ TEST_P(PaxIntegerScanTest, FilteredSumAndGroupSumPreserveRowMultiplicity) {
 
 INSTANTIATE_TEST_SUITE_P(
     Encodings, PaxIntegerScanTest,
-    ::testing::Values(
-        ScanCodec<EncRleI64>("Rle"), DictionaryScanCodec<EncRleBpI64>("RleBp"),
-        ScanCodec<EncRleIdxI64>("RleIdx"),
-        ScanCodec<EncStreamVByteI64>("StreamVByte"),
-        ScanCodec<EncRleDeltaI64>("RleDelta"), ScanCodec<EncForBA>("ForBA"),
-        DictionaryScanCodec<EncDictI64>("Dict"),
-        DictionaryScanCodec<EncOpDictI64>("OpDict"),
-        DictionaryScanCodec<EncRleDictI64>("RleDict"),
-        DictionaryScanCodec<EncOpRleI64>("OpRle"),
-        ScanCodec<EncFreqI64>("Freq"), ScanCodec<EncTopKI64>("TopK"),
-        ScanCodec<EncBitWeaveI64>("BitWeave"), ScanCodec<EncBp128I64>("Bp128"),
-        ScanCodec<EncFastPforI64>("FastPfor"),
-        ScanCodec<EncEliasFanoI64>("EliasFano")),
+    ::testing::Values(ScanCodec<EncRleI64>("Rle"), ScanCodec<EncForBA>("ForBA"),
+                      DictionaryScanCodec<EncDictI64>("Dict"),
+                      DictionaryScanCodec<EncOpDictI64>("OpDict"),
+                      ScanCodec<EncBitWeaveI64>("BitWeave")),
     [](const ::testing::TestParamInfo<IntegerScanCodec>& info) {
       return info.param.name;
     });
@@ -1506,147 +1285,10 @@ TEST_P(PaxDoubleScanTest, FiniteComparisonsMixFullSkippedAndPartialBlocks) {
 
 INSTANTIATE_TEST_SUITE_P(
     Encodings, PaxDoubleScanTest,
-    ::testing::Values(
-        DoubleScanCodec{"Chimp128", EncChimp128F64, Chimp128ColumnCountSum},
-        DoubleScanCodec{"AlpRdTans", EncAlpRdTansF64, AlpRdTansColumnCountSum},
-        DoubleScanCodec{"Patas", EncPatasF64, PatasColumnCountSum}),
+    ::testing::Values(DoubleScanCodec{"Chimp128", EncChimp128F64,
+                                      Chimp128ColumnCountSum}),
     [](const ::testing::TestParamInfo<DoubleScanCodec>& info) {
       return info.param.name;
-    });
-
-struct GeneratedScanCodec {
-  IntegerScanCodec codec;
-  int64_t (*value_at)(int64_t);
-  int64_t boundary;
-};
-
-class PaxGeneratedScanTest
-    : public ::testing::TestWithParam<GeneratedScanCodec> {
- protected:
-  void SetUp() override {
-    const auto& spec = GetParam();
-    for (int64_t i = 0; i < 259; ++i) {
-      values_.push_back(spec.value_at(i));
-    }
-    auto encoded = spec.codec.encode(values_);
-    ASSERT_FALSE(encoded.buf.empty()) << spec.codec.name;
-    chunk_ = AuditSingleColumnChunk(encoded.scheme,
-                                    static_cast<uint16_t>(values_.size()),
-                                    std::move(encoded.buf), encoded.param);
-  }
-
-  const Schema schema_{"generated_scan", {Column("v", ValueType::kInt64)}};
-  std::vector<int64_t> values_;
-  PaxChunk chunk_;
-};
-
-TEST_P(PaxGeneratedScanTest, FullReductionPreservesExceptionsAndTail) {
-  AggResult expected;
-  for (int64_t value : values_) {
-    expected.sum += static_cast<__int128>(-3) * value;
-    ++expected.count;
-  }
-
-  const auto reduced = ReduceColumn(
-      chunk_, {.op = AggOp::kSum, .col = 0, .coeff = -3, .preds = {}}, false, 0,
-      1, &schema_);
-
-  ASSERT_TRUE(reduced.valid);
-  EXPECT_EQ(reduced.sum, expected.sum);
-  EXPECT_EQ(reduced.count, expected.count);
-}
-
-TEST_P(PaxGeneratedScanTest, ComparisonScansMatchTheGeneratedValues) {
-  const int64_t pivot = GetParam().boundary;
-  const std::array ops{ScanOp::kEq, ScanOp::kLt, ScanOp::kLe, ScanOp::kGt,
-                       ScanOp::kGe};
-  std::array<ScanResult, ops.size()> expected{};
-  for (int64_t v : values_) {
-    const std::array<bool, ops.size()> matches{
-        v == pivot, (v < pivot), v <= pivot, (v > pivot), v >= pivot};
-    for (size_t i = 0; i < ops.size(); ++i) {
-      if (matches[i]) {
-        ++expected[i].hit_count;
-        expected[i].hit_sum += v;
-      }
-    }
-  }
-
-  std::vector<StatusOr<ScanResult>> scans;
-  std::vector<ReduceResult> reductions;
-  for (auto op : ops) {
-    scans.push_back(
-        VectorizedScanColumn(chunk_, 0, op, pivot, false, 0, 1, &schema_));
-    reductions.push_back(ReduceColumn(
-        chunk_,
-        {.op = AggOp::kSum, .col = 0, .coeff = 1, .preds = {{0, op, pivot}}},
-        false, 0, 1, &schema_));
-  }
-
-  for (size_t i = 0; i < ops.size(); ++i) {
-    ASSERT_TRUE(scans[i].HasValue()) << scans[i].GetStatus();
-    EXPECT_EQ(scans[i].Value().hit_sum, expected[i].hit_sum) << i;
-    EXPECT_EQ(scans[i].Value().hit_count, expected[i].hit_count) << i;
-    EXPECT_EQ(reductions[i].sum, expected[i].hit_sum) << i;
-    EXPECT_EQ(reductions[i].count, expected[i].hit_count) << i;
-  }
-}
-
-TEST_P(PaxGeneratedScanTest, FilteredProductsMatchTheGeneratedValues) {
-  const int64_t pivot = GetParam().boundary;
-  const AggPlan plan{.preds = {{0, ScanOp::kGe, pivot}},
-                     .terms = {{-2, {0, 0}}}};
-  AggResult expected;
-  for (int64_t value : values_) {
-    if (value >= pivot) {
-      expected.sum += static_cast<__int128>(-2) * value * value;
-      ++expected.count;
-    }
-  }
-
-  const auto result =
-      PaxChunk::ScanAggregate(chunk_, plan, false, 0, 1, &schema_);
-
-  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  EXPECT_EQ(result.Value().sum, expected.sum);
-  EXPECT_EQ(result.Value().count, expected.count);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    Encodings, PaxGeneratedScanTest,
-    ::testing::Values(
-        GeneratedScanCodec{
-            ScanCodec<EncArithI64>("Arith"),
-            [](int64_t i) { return i == 17 ? int64_t{-35} : (5 * i) - 700; },
-            -35},
-        GeneratedScanCodec{ScanCodec<EncPlaI64>("Pla"),
-                           [](int64_t i) {
-                             return i == 199  ? int64_t{-7}
-                                    : i < 120 ? (4 * i) - 600
-                                              : (5 * i) - 700;
-                           },
-                           -7},
-        GeneratedScanCodec{
-            ScanCodec<EncModI64>("Mod"),
-            [](int64_t i) { return i == 129 ? 75 : (3 + 5 * i) % 23; }, 8},
-        GeneratedScanCodec{ScanCodec<EncLaneI64>("Lane"),
-                           [](int64_t i) {
-                             return i == 135     ? int64_t{-4}
-                                    : i % 2 == 0 ? ((i / 2) * 3) - 120
-                                                 : 240 - ((i / 2) * 4);
-                           },
-                           -4},
-        GeneratedScanCodec{ScanCodec<EncBitmap>("Bitmap"),
-                           [](int64_t i) {
-                             return i < 137 || i % 3 == 0 ? int64_t{-4}
-                                                          : int64_t{9};
-                           },
-                           -4},
-        GeneratedScanCodec{ScanCodec<EncDeltaFastPforI64>("DeltaFastPfor"),
-                           [](int64_t i) { return (4 * i) + (i / 5) - 450; },
-                           -30}),
-    [](const ::testing::TestParamInfo<GeneratedScanCodec>& info) {
-      return info.param.codec.name;
     });
 
 TEST(PaxChunkCodecsTest, NullableByteSliceNullAwareCountKeepsRealZeros) {
@@ -1671,8 +1313,7 @@ TEST(PaxChunkCodecsTest, NullableByteSliceNullAwareCountKeepsRealZeros) {
     expected[3] += static_cast<uint32_t>(value >= 0);
     expected[4] += static_cast<uint32_t>(value > 0);
   }
-  const std::array encodings{EncForBA(raw), EncOpDictI64(raw),
-                             EncBp128I64(raw)};
+  const std::array encodings{EncForBA(raw), EncOpDictI64(raw)};
 
   std::vector<std::vector<StatusOr<uint32_t>>> counts;
   for (const auto& encoded : encodings) {
@@ -1691,34 +1332,6 @@ TEST(PaxChunkCodecsTest, NullableByteSliceNullAwareCountKeepsRealZeros) {
       EXPECT_EQ(counts[e][p].Value(), expected[p]) << e << ", " << p;
     }
   }
-}
-
-TEST(PaxChunkCodecsTest, ModularReductionKeepsTheLargestSupportedModulus) {
-  constexpr uint64_t kModulus = UINT64_C(1) << 63;
-  constexpr uint64_t kStep = (kModulus / 2) + 1;
-  constexpr uint16_t kRows = 259;
-  uint64_t phase = 3;
-  std::vector<int64_t> values;
-  platform::Int128 expected = 0;
-  for (uint16_t i = 0; i < kRows; ++i) {
-    values.push_back(static_cast<int64_t>(phase));
-    expected += values.back();
-    phase = (phase + kStep) % kModulus;
-  }
-  auto encoded = EncModI64(values);
-  ASSERT_GE(encoded.buf.size(), 24U);
-  ASSERT_EQ(ReadBE64(encoded.buf.data() + 16), kModulus);
-  const auto chunk = AuditSingleColumnChunk(
-      encoded.scheme, kRows, std::move(encoded.buf), encoded.param);
-  const Schema schema("mod", {Column("v", ValueType::kInt64)});
-
-  const auto result = ReduceColumn(
-      chunk, {.op = AggOp::kSum, .col = 0, .coeff = 1, .preds = {}}, false, 0,
-      1, &schema);
-
-  ASSERT_TRUE(result.valid);
-  EXPECT_EQ(result.count, kRows);
-  EXPECT_EQ(result.sum, expected);
 }
 
 TEST(PaxChunkCodecsTest, ParallelScanMergesFullSkippedAndPartialGroups) {
@@ -1871,61 +1484,6 @@ TEST(PaxChunkCodecsTest, RangeMetadataRequiresWholeDisjointVisibleChunks) {
 }
 
 TEST(PaxChunkCodecsTest,
-     TemplateAndDStreamNeCountMatchesSelectionWithExceptions) {
-  std::vector<std::string> tpl_owned;
-  tpl_owned.reserve(113);
-  for (int i = 0; i < 110; ++i) {
-    tpl_owned.push_back("ORD-" + std::to_string(1000 + i));
-  }
-  tpl_owned.emplace_back("EXC-ALPHA");
-  tpl_owned.emplace_back("EXC-BETA");
-  tpl_owned.emplace_back("EXC-ALPHA");
-  std::vector<std::string_view> tpl_views(tpl_owned.begin(), tpl_owned.end());
-  const EncodedCol tpl_enc = EncTemplateStr(tpl_views);
-  ASSERT_FALSE(tpl_enc.buf.empty());
-  ASSERT_EQ(tpl_enc.param, 3U);
-  const PaxChunk tpl_chunk = AuditSingleColumnChunk(
-      Scheme::kTemplate, static_cast<uint16_t>(tpl_views.size()), tpl_enc.buf,
-      tpl_enc.param);
-
-  for (const StrScanOp op : {StrScanOp::kEq, StrScanOp::kNe}) {
-    for (const std::string_view needle :
-         {"ORD-1005", "EXC-ALPHA", "EXC-BETA", "MISSING"}) {
-      EXPECT_EQ(VarcharFilterCount(tpl_chunk, 0, op, needle),
-                VarcharFilterSelection(tpl_chunk, 0, op, needle).count);
-    }
-  }
-
-  std::vector<std::string> ds_owned;
-  ds_owned.reserve(102);
-  for (int i = 0; i < 100; ++i) {
-    ds_owned.push_back("item-" + std::to_string(100 + i));
-  }
-  const std::string exc_a(2600, 'A');
-  const std::string exc_b(2600, 'B');
-  ds_owned.push_back(exc_a);
-  ds_owned.push_back(exc_b);
-  std::vector<std::string_view> ds_views(ds_owned.begin(), ds_owned.end());
-  const EncodedCol ds_enc = EncDStreamStr(ds_views);
-  ASSERT_FALSE(ds_enc.buf.empty());
-  ASSERT_EQ(ds_enc.param, 2U);
-  const PaxChunk ds_chunk = AuditSingleColumnChunk(
-      Scheme::kDStream, static_cast<uint16_t>(ds_views.size()), ds_enc.buf,
-      ds_enc.param);
-
-  for (const StrScanOp op :
-       {StrScanOp::kEq, StrScanOp::kNe, StrScanOp::kPrefix}) {
-    for (const std::string_view needle :
-         {std::string_view("item-142"), std::string_view("item-"),
-          std::string_view(exc_a), std::string_view("AAA"),
-          std::string_view("MISSING")}) {
-      EXPECT_EQ(VarcharFilterCount(ds_chunk, 0, op, needle),
-                VarcharFilterSelection(ds_chunk, 0, op, needle).count);
-    }
-  }
-}
-
-TEST(PaxChunkCodecsTest,
      MetadataRangeAggregateIgnoresTrailingRowCountsEntries) {
   const Schema schema("ranges", {Column("k", ValueType::kInt64),
                                  Column("v", ValueType::kInt64)});
@@ -2029,9 +1587,6 @@ TEST(PaxChunkCodecsTest, GatherPaxSubRegionNumericRejectsMalformedRegions) {
   EXPECT_FALSE(GatherPaxSubRegionNumeric(short_buf.data(), short_buf.size(),
                                          Scheme::kBitWeave, 8, 4, rows,
                                          out.data()));
-  EXPECT_FALSE(GatherPaxSubRegionNumeric(short_buf.data(), short_buf.size(),
-                                         Scheme::kPfor, 8, 4, rows,
-                                         out.data()));
 }
 
 TEST(PaxChunkCodecsTest, ForcePlainZeroIsPresenceConsistentAcrossEncode) {
@@ -2096,9 +1651,7 @@ TEST(PaxChunkCodecsTest, PaxNativeDecodeRejectsNumericVarcharTypeConfusion) {
   EXPECT_FALSE(DecodePaxNativeNumericBytes(str_raw, 4, out_nums.data()));
 }
 
-TEST(PaxChunkCodecsTest, PaxNativeNumericRejectsTruncatedRleDeltaSubRegion) {
-  // Craft a PaxNativeNumeric payload with 1 sub-region of scheme kRleDelta
-  // (row_count=4) whose body is truncated to 2 bytes.
+TEST(PaxChunkCodecsTest, PaxNativeNumericRejectsTruncatedForBpSubRegion) {
   std::vector<uint8_t> raw;
   raw.push_back(1U);                                       // version
   raw.push_back(static_cast<uint8_t>(ValueType::kInt64));  // value_type
@@ -2108,9 +1661,10 @@ TEST(PaxChunkCodecsTest, PaxNativeNumericRejectsTruncatedRleDeltaSubRegion) {
   raw.push_back(0U);
   raw.push_back(0U);
   raw.push_back(0U);  // total_rows = 4
-  raw.push_back(static_cast<uint8_t>(PaxChunk::Scheme::kRleDelta));
-  for (int i = 0; i < 4; ++i) {
-    raw.push_back(0U);  // param = 0
+  raw.push_back(static_cast<uint8_t>(PaxChunk::Scheme::kForBp));
+  raw.push_back(1U);
+  for (int i = 0; i < 3; ++i) {
+    raw.push_back(0U);  // param = 1
   }
   raw.push_back(4U);
   raw.push_back(0U);
@@ -2230,197 +1784,19 @@ TEST(PaxChunkCodecsTest, UncompressedRegionSizeDoesNotWrapOnLargeFooterSize) {
   EXPECT_EQ(wrap_chunk.UncompressedRegionSize(), 0U);
 }
 
-TEST(PaxChunkCodecsTest, UnparsableRleBpDoesNotFallThroughToDict) {
-  const Schema schema("bad_scheme", {Column("k", ValueType::kInt64)});
-  auto make_be64 = [](uint64_t v, std::vector<char>* out) {
-    for (int shift = 56; shift >= 0; shift -= 8) {
-      out->push_back(static_cast<char>((v >> shift) & 0xFFU));
-    }
-  };
-
-  for (const PaxChunk::Scheme scheme : {PaxChunk::Scheme::kRleBp}) {
-    // Bytes start with BE16(1) so a stray DICT arm sees ncodes=1, followed by
-    // 1 byte of zero codes (for rc=4, cw=0) and BE64(777) as dict[0].
-    // ParseRleBpRegion (param=99 != runs) rejects these bytes, so canonical
-    // Int64RegionAt decodes every row as 0.
-    std::vector<char> region;
-    region.push_back(0x00);
-    region.push_back(0x01);  // BE16(1)
-    make_be64(777ULL, &region);
-    region.resize(32, '\0');
-
-    PaxChunk::Footer f;
-    f.row_group_count = 1;
-    f.column_count = 1;
-    f.row_counts = {4};
-    f.column_offsets = {0};
-    f.encodings = {static_cast<uint8_t>(scheme)};
-    f.params = {99};
-    f.footer_size = 0;
-
-    std::vector<char> data = region;
-    data.resize(data.size() + 4, '\0');
-    const PaxChunk chunk(std::move(data), f);
-
-    const ReducePlan sum_plan{.op = AggOp::kSum, .col = 0, .preds = {}};
-    const ReducePlan max_plan{.op = AggOp::kMax, .col = 0, .preds = {}};
-    const ReduceResult sum_res =
-        ReduceColumn(chunk, sum_plan, false, 0, 1, &schema);
-    const ReduceResult max_res =
-        ReduceColumn(chunk, max_plan, false, 0, 1, &schema);
-
-    ASSERT_TRUE(sum_res.valid);
-    EXPECT_EQ(sum_res.sum, 0);
-    ASSERT_TRUE(max_res.valid);
-    EXPECT_EQ(max_res.max_val, 0);
-  }
-}
-
-TEST(PaxChunkCodecsTest, ClosedFormSumValidatesExceptionBitmapPopcount) {
-  const Schema schema("over_bmp", {Column("k", ValueType::kInt64)});
-  auto push_be16 = [](uint16_t v, std::vector<char>* out) {
-    out->push_back(static_cast<char>((v >> 8) & 0xFFU));
-    out->push_back(static_cast<char>(v & 0xFFU));
-  };
-  auto push_be32 = [](uint32_t v, std::vector<char>* out) {
-    for (int shift = 24; shift >= 0; shift -= 8) {
-      out->push_back(static_cast<char>((v >> shift) & 0xFFU));
-    }
-  };
-  auto push_be64 = [](uint64_t v, std::vector<char>* out) {
-    for (int shift = 56; shift >= 0; shift -= 8) {
-      out->push_back(static_cast<char>((v >> shift) & 0xFFU));
-    }
-  };
-  auto check_sum_matches_row_decoder = [&](PaxChunk::Scheme scheme, uint16_t rc,
-                                           uint32_t param,
-                                           std::vector<char> region) {
-    PaxChunk::Footer f;
-    f.row_group_count = 1;
-    f.column_count = 1;
-    f.row_counts = {rc};
-    f.column_offsets = {0};
-    f.encodings = {static_cast<uint8_t>(scheme)};
-    f.params = {param};
-    f.footer_size = 0;
-
-    std::vector<char> data = std::move(region);
-    data.resize(data.size() + 4, '\0');
-    const PaxChunk chunk(std::move(data), f);
-
-    platform::Int128 expected = 0;
-    for (uint32_t r = 0; r < rc; ++r) {
-      expected += chunk.ReadColumnValue(r, 0, schema).Value().AsInt64();
-    }
-    const ReducePlan sum_plan{.op = AggOp::kSum, .col = 0, .preds = {}};
-    const ReduceResult got =
-        ReduceColumn(chunk, sum_plan, false, 0, 1, &schema);
-    ASSERT_TRUE(got.valid);
-    EXPECT_EQ(got.sum, expected);
-  };
-
-  // kArith: rc=4, a=10, d=1, nexc=0, but bitmap has 2 cleared bits
-  // (0b11000000).
-  {
-    std::vector<char> reg;
-    push_be64(10, &reg);
-    push_be64(1, &reg);
-    reg.push_back(0);  // ischeme
-    push_be32(0, &reg);
-    push_be16(0, &reg);  // nexc = 0
-    reg.push_back(
-        static_cast<char>(0xC0));  // rows 0,1 on-model; rows 2,3 clear
-    check_sum_matches_row_decoder(PaxChunk::Scheme::kArith, 4, 0,
-                                  std::move(reg));
-  }
-
-  // kPla: rc=4, 1 segment [0,4) first=10, d=1, nexc=0, bitmap 0b11000000.
-  {
-    std::vector<char> reg;
-    push_be16(1, &reg);  // nseg = 1
-    push_be64(10, &reg);
-    push_be64(1, &reg);
-    push_be32(4, &reg);  // seg_end = 4
-    reg.push_back(0);    // ischeme
-    push_be32(0, &reg);
-    push_be16(0, &reg);  // nexc = 0
-    reg.push_back(static_cast<char>(0xC0));
-    check_sum_matches_row_decoder(PaxChunk::Scheme::kPla, 4, 1, std::move(reg));
-  }
-
-  // kMod: rc=4, a=1, b=2, m=10, nexc=0, bitmap 0b11000000.
-  {
-    std::vector<char> reg;
-    push_be64(1, &reg);
-    push_be64(2, &reg);
-    push_be64(10, &reg);
-    reg.push_back(0);  // ischeme
-    push_be32(0, &reg);
-    push_be16(0, &reg);  // nexc = 0
-    reg.push_back(static_cast<char>(0xC0));
-    check_sum_matches_row_decoder(PaxChunk::Scheme::kMod, 4, 0, std::move(reg));
-  }
-
-  // kLane: rc=4, nd=2, lane0=(10,1), lane1=(20,1), nexc=0, bitmap 0b11000000.
-  {
-    std::vector<char> reg;
-    reg.push_back(2);  // nd = 2
-    push_be64(10, &reg);
-    push_be64(1, &reg);
-    push_be64(20, &reg);
-    push_be64(1, &reg);
-    reg.push_back(0);  // ischeme
-    push_be32(0, &reg);
-    push_be16(0, &reg);  // nexc = 0
-    reg.push_back(static_cast<char>(0xC0));
-    check_sum_matches_row_decoder(PaxChunk::Scheme::kLane, 4, 0,
-                                  std::move(reg));
-  }
-}
-
 TEST(PaxChunkCodecsTest, BitWeaveZeroWidthIsRejectedWithoutShiftUb) {
   std::vector<char> reg(24, '\0');
   reg[7] = 42;
   reg[8] = 0;  // hostile w == 0
 
   const int64_t fast_val =
-      Int64AtBitWeave(reg.data(), 0, 4, 0, reg.data() + reg.size(), nullptr);
+      Int64AtBitWeave(reg.data(), 0, 4, 0, reg.data() + reg.size());
   const int64_t region_val =
       Int64RegionAt(reg.data(), PaxChunk::Scheme::kBitWeave, 0, 4, 0,
                     reg.data() + reg.size());
 
   EXPECT_EQ(fast_val, 0);
   EXPECT_EQ(region_val, 0);
-}
-
-TEST(PaxChunkCodecsTest, BlockEncodersDeclineOverRowGroupSize) {
-  std::vector<int64_t> mono(2000);
-  for (size_t i = 0; i < mono.size(); ++i) {
-    mono[i] = static_cast<int64_t>(i * 3);
-  }
-  std::vector<int64_t> skew(2000);
-  for (size_t i = 0; i < skew.size(); ++i) {
-    skew[i] = static_cast<int64_t>(i % 5);
-  }
-  EXPECT_FALSE(
-      codec_benchmark::EncodeInt64Block(Scheme::kRleBp, skew).has_value());
-  EXPECT_FALSE(
-      codec_benchmark::EncodeInt64Block(Scheme::kFastPfor, mono).has_value());
-  EXPECT_FALSE(codec_benchmark::EncodeInt64Block(Scheme::kDeltaFastPfor, mono)
-                   .has_value());
-  EXPECT_FALSE(
-      codec_benchmark::EncodeInt64Block(Scheme::kTopk, skew).has_value());
-
-  std::vector<std::string> owned_strs;
-  owned_strs.reserve(2000);
-  for (size_t i = 0; i < 2000; ++i) {
-    owned_strs.push_back("REC-" + std::to_string(100000 + i) + "-END");
-  }
-  EXPECT_FALSE(
-      codec_benchmark::EncodeVarcharBlock(Scheme::kTemplate, owned_strs)
-          .has_value());
-  EXPECT_FALSE(codec_benchmark::EncodeVarcharBlock(Scheme::kDStream, owned_strs)
-                   .has_value());
 }
 
 TEST(PaxChunkCodecsTest, DeserializeRejectsCorruptedDeltaFpCheckpoint) {

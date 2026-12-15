@@ -1208,30 +1208,21 @@ bool ForceSchemeMatchesColumnType(const char* forced_scheme, ValueType type) {
     return false;
   }
   const std::string_view name(forced_scheme);
-  if (name == "FSST" || name == "FRONTCODE" || name == "TEMPLATE" ||
-      name == "DSTREAM") {
+  if (name == "FSST") {
     return IsByteStringType(type);
   }
   if (name == "CONST" || name == "DICT" || name == "OPDICT" ||
-      name == "DICTX" || name == "PLAIN") {
+      name == "PLAIN") {
     return IsByteStringType(type) || type == ValueType::kInt64 ||
            type == ValueType::kDate || type == ValueType::kDouble;
   }
-  if (name == "ALP" || name == "CHIMP128" || name == "ALPRDTANS" ||
-      name == "PATAS") {
+  if (name == "ALP" || name == "CHIMP128") {
     return type == ValueType::kDouble;
   }
-  if (name == "DELTAFP" || name == "BITWEAVE" || name == "ELIASFANO" ||
-      name == "PFOR" || name == "FASTPFOR" || name == "DELTAFASTPFOR" ||
-      name == "ARITH" || name == "PLA" || name == "MOD" || name == "LANE" ||
-      name == "LANES" || name == "BP128" || name == "STREAMVBYTE" ||
-      name == "RLEIDX" || name == "RLEDELTA" || name == "RLE_DELTA" ||
-      name == "TOPK" || name == "OPRLE") {
+  if (name == "DELTAFP" || name == "BITWEAVE") {
     return type == ValueType::kInt64 || type == ValueType::kDate;
   }
-  if (name == "RLE" || name == "FORBP" || name == "FOR_BP" || name == "FORBA" ||
-      name == "RLEBP" || name == "RLE_BP" || name == "RLEDICT" ||
-      name == "FREQ" || name == "BITMAP" || name == "SPARSE") {
+  if (name == "RLE" || name == "FORBP" || name == "FOR_BP" || name == "FORBA") {
     return type == ValueType::kInt64 || type == ValueType::kDate ||
            type == ValueType::kDouble;
   }
@@ -4754,8 +4745,10 @@ TlcsFile::GetOrComputeVarcharBlockBounds(slot_t col_idx,
   }
   const size_t reserve_bytes =
       static_cast<size_t>(block_count_) * sizeof(VarcharBlockBound);
-  if (!ProcessMemoryBudget::Global().TryReserve(MemoryPoolKind::kColumnar,
-                                                reserve_bytes)) {
+  // Reserve outside varchar_bounds_mu_: reclaim may invoke
+  // EvictDecodedCacheForReclaim which acquires varchar_bounds_mu_.
+  if (!ProcessMemoryBudget::Global().TryReserveWithReclaim(
+          MemoryPoolKind::kColumnar, reserve_bytes)) {
     return std::shared_ptr<const std::vector<VarcharBlockBound>>{};
   }
   UnwindGuard release_reservation([reserve_bytes] {

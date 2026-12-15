@@ -527,6 +527,9 @@ class BytecodeProgram {
 
  private:
   friend class BytecodeCompiler;
+  template <typename LoadColumnFn>
+  [[nodiscard]] Status EvaluateCanonicalRow(std::vector<Value>* stack,
+                                            LoadColumnFn&& load_col) const;
   [[nodiscard]] bool TryEvaluateBatchVectorized(const DataChunk& input,
                                                 ColumnVector* out) const;
   std::vector<BytecodeInstruction> instructions_;
