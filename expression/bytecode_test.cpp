@@ -3795,4 +3795,51 @@ TEST(BytecodeTest, EnvDisabledAcceptsFalsyValuesAndStackClearsOnError) {
   EXPECT_EQ(ok.Value(), Value(int64_t{7}));
 }
 
+TEST(BytecodeTest, ExplicitCollationOverridesImplicitSchemaCollation) {
+  Column ci_col("name", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema schema("users", {ci_col});
+  const Expression expr =
+      BinaryExpressionExp(ColumnValueExp("name"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("Alice").WithCollation(
+                              static_cast<uint8_t>(Collation::kBinary))));
+  const std::optional<BytecodeProgram> compiled =
+      BytecodeCompiler::Compile(expr, schema);
+  const std::optional<BytecodeProgram> cached =
+      BytecodeCompiler::CompileRowCached(expr, schema);
+  ASSERT_TRUE(compiled.has_value());
+  ASSERT_TRUE(cached.has_value());
+  const Row alice_row({Value("Alice").WithCollation(2)});
+  const Row upper_row({Value("ALICE").WithCollation(2)});
+  const Row null_row({Value()});
+  DataChunk chunk;
+  chunk.Initialize(schema);
+  chunk.Append(alice_row);
+  chunk.Append(upper_row);
+  chunk.Append(null_row);
+
+  const StatusOr<Value> vm_alice = compiled->TryEvaluateRow(alice_row);
+  const StatusOr<Value> vm_upper = compiled->TryEvaluateRow(upper_row);
+  const StatusOr<Value> vm_null = compiled->TryEvaluateRow(null_row);
+  const StatusOr<Value> auto_alice = TryEvaluateRowAuto(*cached, alice_row);
+  const StatusOr<Value> auto_upper = TryEvaluateRowAuto(*cached, upper_row);
+  const StatusOr<ColumnVector> batch = compiled->TryEvaluateBatch(chunk);
+
+  ASSERT_TRUE(vm_alice.HasValue()) << vm_alice.GetStatus();
+  EXPECT_EQ(vm_alice.Value(), Value(true));
+  ASSERT_TRUE(vm_upper.HasValue()) << vm_upper.GetStatus();
+  EXPECT_EQ(vm_upper.Value(), Value(false));
+  ASSERT_TRUE(vm_null.HasValue()) << vm_null.GetStatus();
+  EXPECT_TRUE(vm_null.Value().IsNull());
+  ASSERT_TRUE(auto_alice.HasValue()) << auto_alice.GetStatus();
+  EXPECT_EQ(auto_alice.Value(), Value(true));
+  ASSERT_TRUE(auto_upper.HasValue()) << auto_upper.GetStatus();
+  EXPECT_EQ(auto_upper.Value(), Value(false));
+  ASSERT_TRUE(batch.HasValue()) << batch.GetStatus();
+  ASSERT_EQ(batch.Value().Size(), 3U);
+  EXPECT_EQ(batch.Value().ValueAt(0), Value(true));
+  EXPECT_EQ(batch.Value().ValueAt(1), Value(false));
+  EXPECT_TRUE(batch.Value().ValueAt(2).IsNull());
+}
+
 }  // namespace tinylamb

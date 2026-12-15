@@ -28,6 +28,24 @@ namespace tinylamb {
 
 class EvaluationContext;
 
+[[nodiscard]] constexpr bool IsComparisonBinaryOp(BinaryOperation op) noexcept {
+  switch (op) {
+    case BinaryOperation::kEquals:
+    case BinaryOperation::kNotEquals:
+    case BinaryOperation::kLessThan:
+    case BinaryOperation::kLessThanEquals:
+    case BinaryOperation::kGreaterThan:
+    case BinaryOperation::kGreaterThanEquals:
+    case BinaryOperation::kLike:
+    case BinaryOperation::kNotLike:
+    case BinaryOperation::kIsDistinctFrom:
+    case BinaryOperation::kIsNotDistinctFrom:
+      return true;
+    default:
+      return false;
+  }
+}
+
 // Core binary semantics with StatusOr propagation. EvaluateBinary is the
 // throwing wrapper kept for planner/executor const-folding callers.
 [[nodiscard]] StatusOr<Value> TryEvaluateBinary(BinaryOperation operation,

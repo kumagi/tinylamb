@@ -33,6 +33,7 @@
 
 #include "common/constants.hpp"
 #include "common/platform/process.hpp"
+#include "database/transaction_context.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "expression/binary_expression.hpp"
@@ -45,7 +46,6 @@
 #include "expression/in_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
-#include "query/evaluation_context_impl.hpp"
 #include "type/column.hpp"
 #include "type/interval.hpp"
 #include "type/row.hpp"

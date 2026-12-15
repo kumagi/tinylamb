@@ -549,33 +549,6 @@ bool ParseCivilTime(std::string_view s, CivilTime* ct) {
   return false;
 }
 
-CivilTime ShiftCivilTimeHours(const CivilTime& ct, int offset_hours) {
-  CivilTime res = ct;
-  int total_hours = res.hour + offset_hours;
-  int day_diff = 0;
-  if (total_hours >= 0) {
-    day_diff = total_hours / 24;
-    res.hour = total_hours % 24;
-  } else {
-    day_diff = (total_hours - 23) / 24;
-    res.hour = (total_hours % 24 + 24) % 24;
-  }
-  if (day_diff != 0) {
-    std::chrono::year_month_day ymd{
-        std::chrono::year{res.year},
-        std::chrono::month{static_cast<unsigned>(res.month)},
-        std::chrono::day{static_cast<unsigned>(res.day)}};
-    int64_t days =
-        std::chrono::sys_days{ymd}.time_since_epoch().count() + day_diff;
-    std::chrono::sys_days new_sd{std::chrono::days{days}};
-    std::chrono::year_month_day new_ymd{new_sd};
-    res.year = int(new_ymd.year());
-    res.month = static_cast<int>(static_cast<unsigned>(new_ymd.month()));
-    res.day = static_cast<int>(static_cast<unsigned>(new_ymd.day()));
-  }
-  return res;
-}
-
 StatusOr<int> ParseTimeZoneOffset(std::string_view zone,
                                   const CivilTime* ct = nullptr,
                                   bool at_utc = false) {
@@ -616,6 +589,104 @@ CivilTime ShiftCivilTimeSeconds(const CivilTime& ct, int64_t delta_seconds) {
   out.minute = static_cast<int>((day_secs % 3600) / 60);
   out.second = static_cast<int>(day_secs % 60);
   return out;
+}
+
+std::chrono::sys_days CivilTimeToSysDays(const CivilTime& ct) {
+  return std::chrono::sys_days{std::chrono::year_month_day{
+      std::chrono::year{ct.year},
+      std::chrono::month{static_cast<unsigned>(ct.month)},
+      std::chrono::day{static_cast<unsigned>(ct.day)}}};
+}
+
+void SetCivilDateFromSysDays(CivilTime* ct, std::chrono::sys_days sd) {
+  const std::chrono::year_month_day ymd{sd};
+  ct->year = static_cast<int>(ymd.year());
+  ct->month = static_cast<int>(static_cast<unsigned>(ymd.month()));
+  ct->day = static_cast<int>(static_cast<unsigned>(ymd.day()));
+}
+
+bool ValidateCivilDateTime(const CivilTime& ct) {
+  if (ct.year < 1 || ct.year > 9999 || ct.month < 1 || ct.month > 12 ||
+      ct.day < 1 || ct.day > 31 || ct.hour < 0 || ct.hour > 23 ||
+      ct.minute < 0 || ct.minute > 59 || ct.second < 0 || ct.second > 60) {
+    return false;
+  }
+  return std::chrono::year_month_day{
+      std::chrono::year{ct.year},
+      std::chrono::month{static_cast<unsigned>(ct.month)},
+      std::chrono::day{static_cast<unsigned>(ct.day)}}
+      .ok();
+}
+
+int ResolveWeekStartIso(std::string_view unit) {
+  if (unit == "week" || unit == "weeks" || unit == "week(sunday)") {
+    return 7;
+  }
+  if (unit == "isoweek" || unit == "isoweeks" || unit == "week(monday)") {
+    return 1;
+  }
+  static constexpr std::array<std::pair<std::string_view, int>, 5> kDays = {{
+      {"week(tuesday)", 2},
+      {"week(wednesday)", 3},
+      {"week(thursday)", 4},
+      {"week(friday)", 5},
+      {"week(saturday)", 6},
+  }};
+  for (const auto& [name, iso] : kDays) {
+    if (unit == name) {
+      return iso;
+    }
+  }
+  return -1;
+}
+
+std::chrono::sys_days IsoYearFirstMonday(std::chrono::sys_days sd,
+                                         int* out_isoyear) {
+  const int iso_wd = static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
+  const std::chrono::sys_days thu = sd + std::chrono::days{4 - iso_wd};
+  const std::chrono::year_month_day thu_ymd{thu};
+  if (out_isoyear != nullptr) {
+    *out_isoyear = static_cast<int>(thu_ymd.year());
+  }
+  const std::chrono::sys_days jan4{std::chrono::year_month_day{
+      thu_ymd.year(), std::chrono::month{1}, std::chrono::day{4}}};
+  const int jan4_wd =
+      static_cast<int>(std::chrono::weekday{jan4}.iso_encoding());
+  return jan4 - std::chrono::days{jan4_wd - 1};
+}
+
+void ResetCivilTimeBelowDay(CivilTime* ct) {
+  ct->hour = 0;
+  ct->minute = 0;
+  ct->second = 0;
+  ct->subsecond_nanos = 0;
+}
+
+bool TruncateCivilSubDay(CivilTime* ct, std::string_view unit) {
+  if (unit == "hour" || unit == "hours") {
+    ct->minute = 0;
+    ct->second = 0;
+    ct->subsecond_nanos = 0;
+    return true;
+  }
+  if (unit == "minute" || unit == "minutes") {
+    ct->second = 0;
+    ct->subsecond_nanos = 0;
+    return true;
+  }
+  if (unit == "second" || unit == "seconds") {
+    ct->subsecond_nanos = 0;
+    return true;
+  }
+  if (unit == "millisecond" || unit == "milliseconds") {
+    ct->subsecond_nanos = (ct->subsecond_nanos / 1'000'000LL) * 1'000'000LL;
+    return true;
+  }
+  if (unit == "microsecond" || unit == "microseconds") {
+    ct->subsecond_nanos = (ct->subsecond_nanos / 1'000LL) * 1'000LL;
+    return true;
+  }
+  return unit == "nanosecond" || unit == "nanoseconds";
 }
 
 // Skip the two date separators before looking for an explicit UTC offset or
@@ -1466,6 +1537,143 @@ const char* ParseTimeWithUtcEpoch(const char* input, const char* format,
   return rp;
 }
 
+Status ParseCivilDateTimeFields(const std::string& input,
+                                const std::string& fmt, CivilTime* out_ct,
+                                struct tm* out_tm, bool* out_saw_epoch,
+                                std::string_view fn_label) {
+  *out_tm = {};
+  out_tm->tm_year = 70;
+  out_tm->tm_mon = 0;
+  out_tm->tm_mday = 1;
+  const char* parsed_end =
+      ParseTimeWithUtcEpoch(input.c_str(), fmt.c_str(), out_tm, out_saw_epoch);
+  if (parsed_end == nullptr || *parsed_end != '\0') {
+    return StatusError(StatusCode::kInvalidArgument,
+                       std::string(fn_label) + " failed for: " + input);
+  }
+  *out_ct = {.year = out_tm->tm_year + 1900,
+             .month = out_tm->tm_mon + 1,
+             .day = out_tm->tm_mday,
+             .hour = out_tm->tm_hour,
+             .minute = out_tm->tm_min,
+             .second = out_tm->tm_sec};
+  if (!ValidateCivilDateTime(*out_ct)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       std::string(fn_label) + " failed for: " + input);
+  }
+  return Status::kSuccess;
+}
+
+template <typename Integer>
+StatusOr<Value> GenerateIntegralSequence(Integer current, Integer stop,
+                                         Integer stride, bool descending,
+                                         const std::string& element_type,
+                                         std::string_view fn_label,
+                                         bool check_end_past) {
+  constexpr size_t kMaxGeneratedElements = 1'000'000;
+  if ((descending ? current >= stop : current <= stop) && stride != 0) {
+    if constexpr (std::is_unsigned_v<Integer>) {
+      const uint64_t diff = descending ? (current - stop) : (stop - current);
+      const uint64_t abs_stride =
+          descending ? (uint64_t{0} - stride) : static_cast<uint64_t>(stride);
+      if (abs_stride != 0 && diff / abs_stride >= kMaxGeneratedElements) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            std::string(fn_label) + " generated too many elements");
+      }
+    } else {
+      const platform::Int128 diff =
+          descending ? (static_cast<platform::Int128>(current) -
+                        static_cast<platform::Int128>(stop))
+                     : (static_cast<platform::Int128>(stop) -
+                        static_cast<platform::Int128>(current));
+      const platform::Int128 abs_stride =
+          descending ? -static_cast<platform::Int128>(stride)
+                     : static_cast<platform::Int128>(stride);
+      if (abs_stride > 0 && diff / abs_stride >= static_cast<platform::Int128>(
+                                                     kMaxGeneratedElements)) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            std::string(fn_label) + " generated too many elements");
+      }
+    }
+  }
+  std::vector<Value> elements;
+  while (descending ? current >= stop : current <= stop) {
+    if (elements.size() == kMaxGeneratedElements) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          std::string(fn_label) + " generated too many elements");
+    }
+    Value element(static_cast<int64_t>(current));
+    if (std::is_unsigned_v<Integer>) {
+      element.SetUnsigned();
+    }
+    elements.push_back(std::move(element));
+    if (current == stop) {
+      break;
+    }
+    Integer next = 0;
+    bool overflow = false;
+    if constexpr (std::is_unsigned_v<Integer>) {
+      overflow = descending ? __builtin_sub_overflow(current,
+                                                     Integer{0} - stride, &next)
+                            : __builtin_add_overflow(current, stride, &next);
+    } else {
+      overflow = __builtin_add_overflow(current, stride, &next);
+    }
+    if (overflow) {
+      break;
+    }
+    current = next;
+    if (check_end_past && (descending ? current < stop : current > stop)) {
+      break;
+    }
+  }
+  return Value::Array(std::move(elements), element_type);
+}
+
+StatusOr<Value> GenerateDoubleSequence(double start, double end, double step,
+                                       std::string_view fn_label,
+                                       bool check_approx_steps,
+                                       bool stop_on_stall) {
+  constexpr size_t kMaxGeneratedElements = 1'000'000;
+  if ((step > 0 && start > end) || (step < 0 && start < end)) {
+    return Value::Array({}, "DOUBLE");
+  }
+  if (std::isfinite(start) && std::isfinite(end) && std::isfinite(step)) {
+    if (start != end && (start + step) == start) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          std::string(fn_label) + " generated too many elements");
+    }
+    if (check_approx_steps) {
+      const double approx_steps = (end - start) / step;
+      if (std::isfinite(approx_steps) &&
+          approx_steps > static_cast<double>(kMaxGeneratedElements) * 2.0) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            std::string(fn_label) + " generated too many elements");
+      }
+    }
+  }
+  std::vector<Value> elements;
+  for (double value = start; (step > 0 ? value <= end : value >= end);
+       value += step) {  // NOLINT(cert-flp30-c)
+    if (elements.size() == kMaxGeneratedElements) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          std::string(fn_label) + " generated too many elements");
+    }
+    elements.emplace_back(value);
+    if (value == end || !std::isfinite(value + step) ||
+        (stop_on_stall && (value + step) == value)) {
+      break;
+    }
+  }
+  return Value::Array(std::move(elements), "DOUBLE");
+}
+
 StatusOr<Value> AddOrSubInterval(const std::string& func_name,
                                  const Value& date,
                                  const IntervalExpression& interval) {
@@ -1549,10 +1757,7 @@ StatusOr<Value> AddOrSubDatetimeOrTimestampInterval(
         int, parsed_offset,
         (ParseTimeZoneOffset(GetDefaultTimeZone(), &ct, /*at_utc=*/true)));
     timestamp_offset_sec = parsed_offset;
-    platform::Int128 ns =
-        CivilTimeToNanos(ct) +
-        (static_cast<platform::Int128>(timestamp_offset_sec) * 1000000000);
-    ct = NanosToCivilTime(ns);
+    ct = ShiftCivilTimeSeconds(ct, int64_t{timestamp_offset_sec});
   }
 
   if (unit == "year" || unit == "years" || unit == "quarter" ||
@@ -1594,11 +1799,9 @@ StatusOr<Value> AddOrSubDatetimeOrTimestampInterval(
     if (is_timestamp) {
       ASSIGN_OR_RETURN(int, tz_offset_sec,
                        (ParseTimeZoneOffset(GetDefaultTimeZone(), &ct)));
-      platform::Int128 ns =
-          CivilTimeToNanos(ct) -
-          (static_cast<platform::Int128>(tz_offset_sec) * 1000000000);
-      CivilTime utc_ct = NanosToCivilTime(ns);
-      return Value(FormatCivilTime(utc_ct) + "+00");
+      return Value(
+          FormatCivilTime(ShiftCivilTimeSeconds(ct, -int64_t{tz_offset_sec})) +
+          "+00");
     }
     return Value(FormatCivilTime(ct));
   }
@@ -1695,11 +1898,9 @@ StatusOr<Value> AddOrSubDatetimeOrTimestampInterval(
     return StatusError(StatusCode::kIsInfinity, "DATETIME out of range");
   }
   if (is_timestamp) {
-    platform::Int128 ns =
-        CivilTimeToNanos(res_ct) -
-        (static_cast<platform::Int128>(timestamp_offset_sec) * 1000000000);
-    CivilTime utc_ct = NanosToCivilTime(ns);
-    return Value(FormatCivilTime(utc_ct) + "+00");
+    return Value(FormatCivilTime(ShiftCivilTimeSeconds(
+                     res_ct, -int64_t{timestamp_offset_sec})) +
+                 "+00");
   }
   return Value(FormatCivilTime(res_ct));
 }
@@ -2860,6 +3061,198 @@ Status MergeCoalesceType(TypeTag candidate, TypeTag* common) {
                      "COALESCE arguments have no common supertype");
 }
 
+Numeric128 ValueToNumeric128(const Value& v) {
+  if (v.type == ValueType::kNumeric) {
+    return v.AsNumeric();
+  }
+  return v.IsUnsigned() ? Numeric128::FromUint64(
+                              static_cast<uint64_t>(v.value.int_value), 0)
+                        : Numeric128::FromInt64(v.value.int_value, 0);
+}
+
+bool TryExtractNumeric128Pair(const Value& lhs, const Value& rhs,
+                              bool reject_double, Numeric128* out_l,
+                              Numeric128* out_r) {
+  if (reject_double &&
+      (lhs.type == ValueType::kDouble || rhs.type == ValueType::kDouble)) {
+    return false;
+  }
+  if ((lhs.type != ValueType::kNumeric && rhs.type != ValueType::kNumeric) ||
+      (lhs.type != ValueType::kNumeric && lhs.type != ValueType::kInt64) ||
+      (rhs.type != ValueType::kNumeric && rhs.type != ValueType::kInt64)) {
+    return false;
+  }
+  *out_l = ValueToNumeric128(lhs);
+  *out_r = ValueToNumeric128(rhs);
+  return true;
+}
+
+double ValueAsDouble(const Value& v) {
+  if (v.type == ValueType::kDouble) {
+    return v.value.double_value;
+  }
+  if (v.type == ValueType::kNumeric) {
+    return v.AsNumeric().ToDouble();
+  }
+  return v.IsUnsigned()
+             ? static_cast<double>(static_cast<uint64_t>(v.value.int_value))
+             : static_cast<double>(v.value.int_value);
+}
+
+StatusOr<Value> GetStructOrJsonField(const Value& base, std::string_view field,
+                                     bool safe_mode) {
+  if (base.type == ValueType::kStruct) {
+    const auto& fields = base.StructFields();
+    bool has_named = false;
+    for (const auto& [key, val] : fields) {
+      if (!key.empty()) {
+        has_named = true;
+      }
+      if (IdentifierEquals(key, field)) {
+        return val;
+      }
+    }
+    if (fields.size() == 1 && fields.front().first.empty()) {
+      return fields.front().second;
+    }
+    if (!safe_mode) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "field not found: " + std::string(field));
+    }
+    if (has_named) {
+      bool is_positional_1 = !fields.empty();
+      bool is_positional_0 = !fields.empty();
+      for (size_t idx = 0; idx < fields.size(); ++idx) {
+        if (fields[idx].first != "f" + std::to_string(idx + 1)) {
+          is_positional_1 = false;
+        }
+        if (fields[idx].first != "f" + std::to_string(idx)) {
+          is_positional_0 = false;
+        }
+      }
+      if (!is_positional_1 && !is_positional_0) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "field not found: " + std::string(field));
+      }
+    }
+    return Value();
+  }
+  const std::string object = ValueRawStr(base);
+  Value proto_val;
+  auto proto_hit = TryReadProtoTextField(object, field, &proto_val);
+  if (!proto_hit.HasValue()) {
+    return proto_hit.GetStatus();
+  }
+  if (proto_hit.Value()) {
+    return proto_val;
+  }
+  const bool is_json_obj =
+      object.size() >= 2 && object.front() == '{' && object.back() == '}';
+  if (!safe_mode && !is_json_obj) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "get_field requires a STRUCT");
+  }
+  if (is_json_obj) {
+    const auto members =
+        SplitJsonObjectMembers(object.substr(1, object.size() - 2));
+    bool has_named_json_member = false;
+    for (const auto& [key, text] : members) {
+      if (!key.empty() && !text.empty()) {
+        has_named_json_member = true;
+      }
+      if (IdentifierEquals(key, field)) {
+        Value parsed;
+        if (!JsonTextToValue(text, &parsed)) {
+          return safe_mode ? StatusOr<Value>(Value())
+                           : StatusError(StatusCode::kInvalidArgument,
+                                         "get_field: malformed member value");
+        }
+        return parsed;
+      }
+    }
+    if (members.size() == 1 && members.front().first.empty() &&
+        !members.front().second.empty()) {
+      Value parsed;
+      if (!JsonTextToValue(members.front().second, &parsed)) {
+        return safe_mode ? StatusOr<Value>(Value())
+                         : StatusError(StatusCode::kInvalidArgument,
+                                       "get_field: malformed member value");
+      }
+      return parsed;
+    }
+    if (!safe_mode) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "field not found: " + std::string(field));
+    }
+    if (has_named_json_member) {
+      bool is_positional_tuple = !members.empty();
+      for (size_t idx = 0; idx < members.size(); ++idx) {
+        if (members[idx].first != "f" + std::to_string(idx + 1)) {
+          is_positional_tuple = false;
+          break;
+        }
+      }
+      if (!is_positional_tuple) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "field not found: " + std::string(field));
+      }
+    }
+  }
+  if (safe_mode) {
+    ASSIGN_OR_RETURN(bool, extracted,
+                     ProtoTextExtractFieldShim(object, field, &proto_val));
+    if (extracted) {
+      return proto_val;
+    }
+    return Value();
+  }
+  return StatusError(StatusCode::kInvalidArgument,
+                     "field not found: " + std::string(field));
+}
+
+Status ValidateRegexTextArgs(const std::vector<Value>& arg_values, size_t count,
+                             std::string_view upper_label, bool bytes_fn) {
+  if (bytes_fn) {
+    bool ok = arg_values[0].type == ValueType::kBytes;
+    for (size_t i = 1; i < count && ok; ++i) {
+      ok = arg_values[i].type == ValueType::kBytes ||
+           arg_values[i].type == ValueType::kVarChar;
+    }
+    if (!ok) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "BYTE_" + std::string(upper_label) + " requires a BYTES argument");
+    }
+    return Status::kSuccess;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    if (arg_values[i].type != ValueType::kVarChar &&
+        arg_values[i].type != ValueType::kBytes) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          std::string(upper_label) + " requires STRING or BYTES arguments");
+    }
+  }
+  return Status::kSuccess;
+}
+
+template <typename Fn>
+StatusOr<Value> EvalWithCachedRegex(std::string_view pat, bool byte_mode,
+                                    Fn&& fn) {
+  try {
+    std::optional<std::regex> uncached;
+    ASSIGN_OR_RETURN(const std::regex*, re,
+                     GetCachedRegex(pat, byte_mode, &uncached));
+    return fn(*re);
+  } catch (const std::bad_alloc&) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "out of memory evaluating regular expression");
+  } catch (...) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid regular expression: " + std::string(pat));
+  }
+}
+
 StatusOr<Value> ExecuteBuiltin(const std::string& name,
                                const std::vector<Value>& values,
                                ScalarFunctionId fn_id,
@@ -2955,25 +3348,6 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     return std::string(s.substr(byte_start, byte_end - byte_start));
   };
-  // Proto-field guards emitted by the GoogleSQL frontend: NEW constructors
-  // and SELECT AS <proto> route non-constant repeated-field arrays and enum
-  // values through them so invalid data fails execution instead of being
-  // silently dropped from the text-format representation.
-
-  // NOTE: `__struct_set` / `get_field` are handled by the earlier blocks
-  // above, which return on every path; the copies that used to sit here were
-  // unreachable merge artifacts and have been removed.
-  // NULLIF / IFNULL / GREATEST / LEAST: the AST ground truth must implement
-  // every scalar the scope-based relational evaluator supports
-  // (executor/detail/expression_eval.cpp), or a plan-shape change that routes
-  // the predicate through this evaluator turns a working query into "not yet
-  // executable". Semantics mirror the relational path exactly: NULLIF
-  // returns the first argument when either side is NULL and otherwise
-  // compares with TryEvaluateBinary(kEquals), so mismatched-type pairs
-  // propagate that error rather than silently comparing false;
-  // GREATEST/LEAST return NULL if any argument is NULL and NaN if any is
-  // NaN (before the comparison loop); the remaining values are promoted
-  // numerically when INT64 and DOUBLE are mixed.
   auto to_numeric_double = [](const Value& val,
                               const std::string& fname) -> StatusOr<double> {
     if (val.type == ValueType::kInt64) {
@@ -2990,6 +3364,28 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     return StatusError(StatusCode::kInvalidArgument,
                        fname + " requires numeric argument");
+  };
+  auto eval_unary_double = [&](std::string_view label,
+                               auto&& compute) -> StatusOr<Value> {
+    if (values.size() != 1) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         std::string(label) + " requires 1 argument");
+    }
+    if (values[0].IsNull()) {
+      return Value();
+    }
+    ASSIGN_OR_RETURN(double, v,
+                     to_numeric_double(values[0], std::string(label)));
+    return compute(v);
+  };
+  auto check_fp_overflow = [](double input_val, double result_val,
+                              std::string_view label) -> StatusOr<Value> {
+    if (std::isinf(result_val) && !std::isinf(input_val)) {
+      return StatusError(
+          StatusCode::kIsInfinity,
+          "Floating point overflow in function: " + std::string(label));
+    }
+    return Value(result_val);
   };
   // T2245: GoogleSQL reciprocal trig functions. Singularities raise the
   // engine's standard division-by-zero error (SAFE.* wrapping is a separate
@@ -3490,60 +3886,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         }
         return Value::Array(std::move(flattened), std::move(elem_type));
       }
-      if (values[0].type == ValueType::kStruct) {
-        const auto& fields = values[0].StructFields();
-        for (const auto& [key, val] : fields) {
-          if (IdentifierEquals(key, field)) {
-            return val;
-          }
-        }
-        if (fields.size() == 1 && fields.front().first.empty()) {
-          return fields.front().second;
-        }
-        return StatusError(StatusCode::kInvalidArgument,
-                           "field not found: " + field);
-      }
-      const std::string object = raw_str(values[0]);
-      // Proto TEXT payloads resolve through the shared extractor (defaults,
-      // has_ bits, repeated arrays) instead of the JSON member scan.
-      Value proto_value;
-      auto proto_hit = TryReadProtoTextField(object, field, &proto_value);
-      if (!proto_hit.HasValue()) {
-        return proto_hit.GetStatus();
-      }
-      if (proto_hit.Value()) {
-        return proto_value;
-      }
-      if (object.size() < 2 || object.front() != '{' || object.back() != '}') {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "get_field requires a STRUCT");
-      }
-      const auto members =
-          SplitJsonObjectMembers(object.substr(1, object.size() - 2));
-      for (const auto& [key, text] : members) {
-        if (IdentifierEquals(key, field)) {
-          Value parsed;
-          if (!JsonTextToValue(text, &parsed)) {
-            return StatusError(StatusCode::kInvalidArgument,
-                               "get_field: malformed member value");
-          }
-          return parsed;
-        }
-      }
-      // Truly anonymous single-member objects (empty key, e.g. STRUCT(2) ->
-      // {"": 2}) expose their only value positionally, matching GoogleSQL
-      // supertype coercion in `[STRUCT(1 AS x), STRUCT(2)]` lambdas.
-      if (members.size() == 1 && members.front().first.empty() &&
-          !members.front().second.empty()) {
-        Value parsed;
-        if (!JsonTextToValue(members.front().second, &parsed)) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "get_field: malformed member value");
-        }
-        return parsed;
-      }
-      return StatusError(StatusCode::kInvalidArgument,
-                         "field not found: " + field);
+      return GetStructOrJsonField(values[0], field, /*safe_mode=*/false);
     }
     case ScalarFunctionId::kInternalBetween: {
       // X BETWEEN lo AND hi with every operand evaluated exactly once (the
@@ -3576,108 +3919,8 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       if (values[0].IsNull()) {
         return Value();
       }
-      const std::string field = raw_str(values[1]);
-      if (values[0].type == ValueType::kStruct) {
-        const auto& fields = values[0].StructFields();
-        bool has_named = false;
-        for (const auto& [key, val] : fields) {
-          if (!key.empty()) {
-            has_named = true;
-          }
-          if (IdentifierEquals(key, field)) {
-            return val;
-          }
-        }
-        if (fields.size() == 1 && fields.front().first.empty()) {
-          return fields.front().second;
-        }
-        if (has_named) {
-          // Anonymous positional tuples (`(20, NULL)` -> `f1..fN` or
-          // `f0..fN-1`) use synthetic positional keys rather than user-declared
-          // field names; keep NULL-tolerant lookup for them (e.g. DML WHERE
-          // predicates over UNION ALL tables mixing named structs and anonymous
-          // tuples).
-          bool is_positional_1 = !fields.empty();
-          bool is_positional_0 = !fields.empty();
-          for (size_t idx = 0; idx < fields.size(); ++idx) {
-            if (fields[idx].first != "f" + std::to_string(idx + 1)) {
-              is_positional_1 = false;
-            }
-            if (fields[idx].first != "f" + std::to_string(idx)) {
-              is_positional_0 = false;
-            }
-          }
-          if (!is_positional_1 && !is_positional_0) {
-            return StatusError(StatusCode::kInvalidArgument,
-                               "field not found: " + field);
-          }
-        }
-        return Value();
-      }
-      const std::string object = raw_str(values[0]);
-      // Proto field reads need scalar defaults even when an empty proto is
-      // represented by an empty text payload.
-      Value proto_field;
-      auto proto_field_hit = TryReadProtoTextField(object, field, &proto_field);
-      if (!proto_field_hit.HasValue()) {
-        return proto_field_hit.GetStatus();
-      }
-      if (proto_field_hit.Value()) {
-        return proto_field;
-      }
-      if (object.size() >= 2 && object.front() == '{' && object.back() == '}') {
-        const auto members =
-            SplitJsonObjectMembers(object.substr(1, object.size() - 2));
-        bool has_named_json_member = false;
-        for (const auto& [key, text] : members) {
-          if (!key.empty() && !text.empty()) {
-            has_named_json_member = true;
-          }
-          if (IdentifierEquals(key, field)) {
-            Value parsed;
-            if (!JsonTextToValue(text, &parsed)) {
-              return Value();
-            }
-            return parsed;
-          }
-        }
-        // Truly anonymous single-member objects (empty key) expose their only
-        // value positionally; named single-member structs must not match typos
-        // or missing field names.
-        if (members.size() == 1 && members.front().first.empty() &&
-            !members.front().second.empty()) {
-          Value parsed;
-          if (!JsonTextToValue(members.front().second, &parsed)) {
-            return Value();
-          }
-          return parsed;
-        }
-        if (has_named_json_member) {
-          // Anonymous positional tuples (`(20, NULL)` -> `{"f1":20,"f2":null}`)
-          // use synthetic `f1..fN` keys rather than user-declared field names;
-          // keep NULL-tolerant lookup for them (e.g. DML WHERE predicates over
-          // UNION ALL tables mixing named structs and anonymous tuples).
-          bool is_positional_tuple = !members.empty();
-          for (size_t idx = 0; idx < members.size(); ++idx) {
-            if (members[idx].first != "f" + std::to_string(idx + 1)) {
-              is_positional_tuple = false;
-              break;
-            }
-          }
-          if (!is_positional_tuple) {
-            return StatusError(StatusCode::kInvalidArgument,
-                               "field not found: " + field);
-          }
-        }
-      }
-      // Proto text-format cells (`i1: 5 i2: 5`) carry the same field
-      // semantics: extract the first (or repeated) occurrence of `field`.
-      ASSIGN_OR_RETURN(bool, extracted,
-                       ProtoTextExtractFieldShim(object, field, &proto_field));
-      if (extracted) {
-        return proto_field;
-      }
-      return Value();
+      return GetStructOrJsonField(values[0], raw_str(values[1]),
+                                  /*safe_mode=*/true);
     }
     case ScalarFunctionId::kRand: {
       if (!values.empty()) {
@@ -3692,11 +3935,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                                                                          1.0);
       return Value(uniform(rng));
     }
+    case ScalarFunctionId::kIfnull:
     case ScalarFunctionId::kCoalesce: {
-      // Match the AST reference (TryEvaluate on an empty args_ loop): a
-      // degenerate zero-argument COALESCE is NULL, not an error. SQL syntax
-      // requires at least one argument, so only direct API/constant-fold
-      // callers can reach this form; all evaluation paths must agree.
+      if (fn_id == ScalarFunctionId::kIfnull && values.size() != 2) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "IFNULL requires 2 arguments");
+      }
       TypeTag common = TypeTag::kInvalid;
       for (const Value& argument : values) {
         RETURN_IF_FAIL(MergeCoalesceType(
@@ -3720,31 +3964,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       ASSIGN_OR_RETURN(
           Value, eq,
           TryEvaluateBinary(BinaryOperation::kEquals, values[0], values[1]));
-      if (eq.Truthy()) {
-        return Value();
-      }
-      return values[0];
-    }
-    case ScalarFunctionId::kIfnull: {
-      if (values.size() != 2) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "IFNULL requires 2 arguments");
-      }
-      TypeTag common = TypeTag::kInvalid;
-      for (const Value& argument : values) {
-        if (argument.IsNull()) {
-          continue;
-        }
-        RETURN_IF_FAIL(MergeCoalesceType(
-            ConstantValue::TypeForValue(argument.type).GetType(), &common));
-      }
-      if (!values[0].IsNull()) {
-        return NormalizeIfBranch(values[0], common);
-      }
-      if (!values[1].IsNull()) {
-        return NormalizeIfBranch(values[1], common);
-      }
-      return Value();
+      return eq.Truthy() ? Value() : values[0];
     }
     case ScalarFunctionId::kGreatest:
     case ScalarFunctionId::kLeast: {
@@ -4258,31 +4478,13 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                          name + " requires numeric argument");
     }
     case ScalarFunctionId::kCeil:
-    case ScalarFunctionId::kCeiling: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           name + " requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      if (values[0].type == ValueType::kInt64) {
-        return values[0];
-      }
-      if (values[0].type == ValueType::kDouble) {
-        return Value(std::ceil(values[0].value.double_value));
-      }
-      if (values[0].type == ValueType::kNumeric) {
-        ASSIGN_OR_RETURN(Numeric128, c, values[0].AsNumeric().Ceil());
-        return Value::Numeric(c);
-      }
-      return StatusError(StatusCode::kInvalidArgument,
-                         name + " requires numeric argument");
-    }
+    case ScalarFunctionId::kCeiling:
     case ScalarFunctionId::kFloor: {
+      const std::string label =
+          fn_id == ScalarFunctionId::kFloor ? "FLOOR" : name;
       if (values.size() != 1) {
         return StatusError(StatusCode::kInvalidArgument,
-                           "FLOOR requires 1 argument");
+                           label + " requires 1 argument");
       }
       if (values[0].IsNull()) {
         return Value();
@@ -4291,14 +4493,19 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         return values[0];
       }
       if (values[0].type == ValueType::kDouble) {
-        return Value(std::floor(values[0].value.double_value));
+        const double d = values[0].value.double_value;
+        return Value(fn_id == ScalarFunctionId::kFloor ? std::floor(d)
+                                                       : std::ceil(d));
       }
       if (values[0].type == ValueType::kNumeric) {
-        ASSIGN_OR_RETURN(Numeric128, f, values[0].AsNumeric().Floor());
-        return Value::Numeric(f);
+        ASSIGN_OR_RETURN(Numeric128, r,
+                         fn_id == ScalarFunctionId::kFloor
+                             ? values[0].AsNumeric().Floor()
+                             : values[0].AsNumeric().Ceil());
+        return Value::Numeric(r);
       }
       return StatusError(StatusCode::kInvalidArgument,
-                         "FLOOR requires numeric argument");
+                         label + " requires numeric argument");
     }
     case ScalarFunctionId::kMod: {
       if (values.size() != 2) {
@@ -4308,28 +4515,14 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       if (values[0].IsNull() || values[1].IsNull()) {
         return Value();
       }
-      if ((values[0].type == ValueType::kNumeric ||
-           values[1].type == ValueType::kNumeric) &&
-          (values[0].type == ValueType::kNumeric ||
-           values[0].type == ValueType::kInt64) &&
-          (values[1].type == ValueType::kNumeric ||
-           values[1].type == ValueType::kInt64)) {
-        const auto to_num = [](const Value& v) {
-          if (v.type == ValueType::kNumeric) {
-            return v.AsNumeric();
-          }
-          return v.IsUnsigned()
-                     ? Numeric128::FromUint64(
-                           static_cast<uint64_t>(v.value.int_value), 0)
-                     : Numeric128::FromInt64(v.value.int_value, 0);
-        };
-        const Numeric128 l = to_num(values[0]);
-        const Numeric128 r = to_num(values[1]);
-        if (r.IsZero()) {
+      Numeric128 nl, nr;
+      if (TryExtractNumeric128Pair(values[0], values[1],
+                                   /*reject_double=*/true, &nl, &nr)) {
+        if (nr.IsZero()) {
           return StatusError(StatusCode::kIsInfinity,
                              "division by zero in MOD");
         }
-        ASSIGN_OR_RETURN(Numeric128, rem, Numeric128::Mod(l, r));
+        ASSIGN_OR_RETURN(Numeric128, rem, Numeric128::Mod(nl, nr));
         return Value::Numeric(rem);
       }
       if (values[0].type == ValueType::kInt64 &&
@@ -4340,8 +4533,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                 StatusCode::kInvalidArgument,
                 "MOD with a negative divisor and UINT64 is invalid");
           }
-          const auto r = static_cast<uint64_t>(values[1].value.int_value);
-          if (r == 0) {
+          if (static_cast<uint64_t>(values[1].value.int_value) == 0) {
             return StatusError(StatusCode::kIsInfinity,
                                "division by zero in MOD");
           }
@@ -4364,30 +4556,16 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         return StatusError(StatusCode::kInvalidArgument,
                            "unsupported binary operation");
       }
-      if (!left_double && values[0].type != ValueType::kInt64) {
+      if ((!left_double && values[0].type != ValueType::kInt64) ||
+          (!right_double && values[1].type != ValueType::kInt64)) {
         return StatusError(StatusCode::kInvalidArgument,
                            "unsupported argument type for MOD");
       }
-      if (!right_double && values[1].type != ValueType::kInt64) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "unsupported argument type for MOD");
-      }
-      const double l =
-          left_double ? values[0].value.double_value
-                      : (values[0].IsUnsigned()
-                             ? static_cast<double>(static_cast<uint64_t>(
-                                   values[0].value.int_value))
-                             : static_cast<double>(values[0].value.int_value));
-      const double r =
-          right_double ? values[1].value.double_value
-                       : (values[1].IsUnsigned()
-                              ? static_cast<double>(static_cast<uint64_t>(
-                                    values[1].value.int_value))
-                              : static_cast<double>(values[1].value.int_value));
+      const double r = ValueAsDouble(values[1]);
       if (r == 0.0) {
         return StatusError(StatusCode::kIsInfinity, "division by zero");
       }
-      return Value(std::fmod(l, r));
+      return Value(std::fmod(ValueAsDouble(values[0]), r));
     }
     case ScalarFunctionId::kPow:
     case ScalarFunctionId::kPower: {
@@ -4421,49 +4599,27 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
       return Value(res);
     }
-    case ScalarFunctionId::kSqrt: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "SQRT requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, v, to_numeric_double(values[0], "SQRT"));
-      if (v < 0.0) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "SQRT of negative number");
-      }
-      return Value(std::sqrt(v));
-    }
-    case ScalarFunctionId::kCbrt: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "CBRT requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, v, to_numeric_double(values[0], "CBRT"));
-      return Value(AccurateCbrt(v));
-    }
-    case ScalarFunctionId::kLn: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "LN requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, v, to_numeric_double(values[0], "LN"));
-      if (v <= 0.0) {
-        // T3885: mirror of the engine-side LN guard (AST is the ground
-        // truth): GoogleSQL LN errors on x <= 0, SAFE_LN returns NULL.
-        return StatusError(StatusCode::kInvalidArgument,
-                           "LN of non-positive number");
-      }
-      return Value(std::log(v));
-    }
+    case ScalarFunctionId::kSqrt:
+      return eval_unary_double("SQRT", [](double v) -> StatusOr<Value> {
+        if (v < 0.0) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "SQRT of negative number");
+        }
+        return Value(std::sqrt(v));
+      });
+    case ScalarFunctionId::kCbrt:
+      return eval_unary_double("CBRT", [](double v) -> StatusOr<Value> {
+        return Value(AccurateCbrt(v));
+      });
+    case ScalarFunctionId::kLn:
+      return eval_unary_double("LN", [](double v) -> StatusOr<Value> {
+        if (v <= 0.0) {
+          // T3885: GoogleSQL LN errors on x <= 0, SAFE_LN returns NULL.
+          return StatusError(StatusCode::kInvalidArgument,
+                             "LN of non-positive number");
+        }
+        return Value(std::log(v));
+      });
     case ScalarFunctionId::kLog:
     case ScalarFunctionId::kLog10: {
       if (fn_id == ScalarFunctionId::kLog10
@@ -4520,96 +4676,40 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
       return Value(std::log(v) / std::log(base));
     }
-    case ScalarFunctionId::kExp: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "EXP requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, v, to_numeric_double(values[0], "EXP"));
-      const double res = std::exp(v);
-      if (std::isinf(res) && !std::isinf(v)) {
-        return StatusError(StatusCode::kIsInfinity,
-                           "Floating point overflow in function: EXP");
-      }
-      return Value(res);
-    }
-    case ScalarFunctionId::kCos: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "COS requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, v, to_numeric_double(values[0], "COS"));
-      return Value(std::cos(v));
-    }
-    case ScalarFunctionId::kSin: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "SIN requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, v, to_numeric_double(values[0], "SIN"));
-      return Value(std::sin(v));
-    }
-    case ScalarFunctionId::kTan: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "TAN requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, v, to_numeric_double(values[0], "TAN"));
-      return Value(std::tan(v));
-    }
-    case ScalarFunctionId::kAcos: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "ACOS requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, v, to_numeric_double(values[0], "ACOS"));
-      if (v < -1.0 || v > 1.0) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "ACOS argument out of domain [-1, 1]");
-      }
-      return Value(std::acos(v));
-    }
+    case ScalarFunctionId::kExp:
+      return eval_unary_double("EXP", [&](double v) {
+        return check_fp_overflow(v, std::exp(v), "EXP");
+      });
+    case ScalarFunctionId::kCos:
+      return eval_unary_double("COS", [](double v) -> StatusOr<Value> {
+        return Value(std::cos(v));
+      });
+    case ScalarFunctionId::kSin:
+      return eval_unary_double("SIN", [](double v) -> StatusOr<Value> {
+        return Value(std::sin(v));
+      });
+    case ScalarFunctionId::kTan:
+      return eval_unary_double("TAN", [](double v) -> StatusOr<Value> {
+        return Value(std::tan(v));
+      });
+    case ScalarFunctionId::kAcos:
     case ScalarFunctionId::kAsin: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "ASIN requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, v, to_numeric_double(values[0], "ASIN"));
-      if (v < -1.0 || v > 1.0) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "ASIN argument out of domain [-1, 1]");
-      }
-      return Value(std::asin(v));
+      const char* label = fn_id == ScalarFunctionId::kAcos ? "ACOS" : "ASIN";
+      return eval_unary_double(
+          label, [label, fn_id](double v) -> StatusOr<Value> {
+            if (v < -1.0 || v > 1.0) {
+              return StatusError(
+                  StatusCode::kInvalidArgument,
+                  std::string(label) + " argument out of domain [-1, 1]");
+            }
+            return Value(fn_id == ScalarFunctionId::kAcos ? std::acos(v)
+                                                          : std::asin(v));
+          });
     }
-    case ScalarFunctionId::kAtan: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "ATAN requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, v, to_numeric_double(values[0], "ATAN"));
-      return Value(std::atan(v));
-    }
+    case ScalarFunctionId::kAtan:
+      return eval_unary_double("ATAN", [](double v) -> StatusOr<Value> {
+        return Value(std::atan(v));
+      });
     case ScalarFunctionId::kAtan2: {
       if (values.size() != 2) {
         return StatusError(StatusCode::kInvalidArgument,
@@ -4629,132 +4729,59 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
       return Value(M_PI);
     }
-    case ScalarFunctionId::kRadians: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "RADIANS requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, r0, to_numeric_double(values[0], "RADIANS"));
-      return Value(r0 * (M_PI / 180.0));
-    }
-    case ScalarFunctionId::kDegrees: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "DEGREES requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, r0, to_numeric_double(values[0], "DEGREES"));
-      return Value(r0 * (180.0 / M_PI));
-    }
-    case ScalarFunctionId::kCosh: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "COSH requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, v, to_numeric_double(values[0], "COSH"));
-      const double res = std::cosh(v);
-      if (std::isinf(res) && !std::isinf(v)) {
-        return StatusError(StatusCode::kIsInfinity,
-                           "Floating point overflow in function: COSH");
-      }
-      return Value(res);
-    }
-    case ScalarFunctionId::kSinh: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "SINH requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, v, to_numeric_double(values[0], "SINH"));
-      const double res = std::sinh(v);
-      if (std::isinf(res) && !std::isinf(v)) {
-        return StatusError(StatusCode::kIsInfinity,
-                           "Floating point overflow in function: SINH");
-      }
-      return Value(res);
-    }
+    case ScalarFunctionId::kRadians:
+      return eval_unary_double("RADIANS", [](double v) -> StatusOr<Value> {
+        return Value(v * (M_PI / 180.0));
+      });
+    case ScalarFunctionId::kDegrees:
+      return eval_unary_double("DEGREES", [](double v) -> StatusOr<Value> {
+        return Value(v * (180.0 / M_PI));
+      });
+    case ScalarFunctionId::kCosh:
+      return eval_unary_double("COSH", [&](double v) {
+        return check_fp_overflow(v, std::cosh(v), "COSH");
+      });
+    case ScalarFunctionId::kSinh:
+      return eval_unary_double("SINH", [&](double v) {
+        return check_fp_overflow(v, std::sinh(v), "SINH");
+      });
     case ScalarFunctionId::kCsc:
     case ScalarFunctionId::kSec:
-    case ScalarFunctionId::kCot: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           std::string(name_view) + " requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, v,
-                       to_numeric_double(values[0], std::string(name_view)));
-      if (fn_id == ScalarFunctionId::kCsc) {
-        const double s = std::sin(v);
-        if (s == 0.0) {
+    case ScalarFunctionId::kCot:
+      return eval_unary_double(name_view, [fn_id](double v) -> StatusOr<Value> {
+        const double denom =
+            fn_id == ScalarFunctionId::kSec ? std::cos(v) : std::sin(v);
+        if (denom == 0.0) {
           return StatusError(StatusCode::kIsInfinity, "division by zero");
         }
-        return Value(1.0 / s);
-      }
-      if (fn_id == ScalarFunctionId::kSec) {
-        const double c = std::cos(v);
-        if (c == 0.0) {
-          return StatusError(StatusCode::kIsInfinity, "division by zero");
-        }
-        return Value(1.0 / c);
-      }
-      const double s = std::sin(v);
-      if (s == 0.0) {
-        return StatusError(StatusCode::kIsInfinity, "division by zero");
-      }
-      return Value(std::cos(v) / s);
-    }
+        return Value((fn_id == ScalarFunctionId::kCot ? std::cos(v) : 1.0) /
+                     denom);
+      });
     case ScalarFunctionId::kSech:
     case ScalarFunctionId::kCsch:
-    case ScalarFunctionId::kCoth: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           std::string(name_view) + " requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, v,
-                       to_numeric_double(values[0], std::string(name_view)));
-      if (fn_id == ScalarFunctionId::kCoth) {
-        if (v == 0.0) {
+    case ScalarFunctionId::kCoth:
+      return eval_unary_double(name_view, [fn_id](double v) -> StatusOr<Value> {
+        if (fn_id == ScalarFunctionId::kCoth) {
+          if (v == 0.0) {
+            return StatusError(StatusCode::kIsInfinity, "division by zero");
+          }
+          return Value(1.0 / std::tanh(v));
+        }
+        const double h =
+            fn_id == ScalarFunctionId::kSech ? std::cosh(v) : std::sinh(v);
+        if (h == 0.0) {
           return StatusError(StatusCode::kIsInfinity, "division by zero");
         }
-        return Value(1.0 / std::tanh(v));
-      }
-      const double h =
-          fn_id == ScalarFunctionId::kSech ? std::cosh(v) : std::sinh(v);
-      if (h == 0.0) {
-        return StatusError(StatusCode::kIsInfinity, "division by zero");
-      }
-      if (std::isinf(h)) {
-        return Value(fn_id == ScalarFunctionId::kCsch && std::signbit(v) ? -0.0
-                                                                         : 0.0);
-      }
-      return Value(1.0 / h);
-    }
-    case ScalarFunctionId::kTanh: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "TANH requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      ASSIGN_OR_RETURN(double, v, to_numeric_double(values[0], "TANH"));
-      return Value(std::tanh(v));
-    }
+        if (std::isinf(h)) {
+          return Value(
+              fn_id == ScalarFunctionId::kCsch && std::signbit(v) ? -0.0 : 0.0);
+        }
+        return Value(1.0 / h);
+      });
+    case ScalarFunctionId::kTanh:
+      return eval_unary_double("TANH", [](double v) -> StatusOr<Value> {
+        return Value(std::tanh(v));
+      });
     case ScalarFunctionId::kDiv: {
       if (values.size() != 2) {
         return StatusError(StatusCode::kInvalidArgument,
@@ -4771,8 +4798,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                 StatusCode::kInvalidArgument,
                 "DIV with a negative divisor and UINT64 is invalid");
           }
-          const auto r = static_cast<uint64_t>(values[1].value.int_value);
-          if (r == 0) {
+          if (static_cast<uint64_t>(values[1].value.int_value) == 0) {
             return StatusError(StatusCode::kIsInfinity,
                                "division by zero in DIV");
           }
@@ -4789,28 +4815,14 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         }
         return Value(values[0].value.int_value / values[1].value.int_value);
       }
-      if ((values[0].type == ValueType::kNumeric ||
-           values[1].type == ValueType::kNumeric) &&
-          (values[0].type == ValueType::kNumeric ||
-           values[0].type == ValueType::kInt64) &&
-          (values[1].type == ValueType::kNumeric ||
-           values[1].type == ValueType::kInt64)) {
-        const auto to_num = [](const Value& v) {
-          if (v.type == ValueType::kNumeric) {
-            return v.AsNumeric();
-          }
-          return v.IsUnsigned()
-                     ? Numeric128::FromUint64(
-                           static_cast<uint64_t>(v.value.int_value), 0)
-                     : Numeric128::FromInt64(v.value.int_value, 0);
-        };
-        const Numeric128 l = to_num(values[0]);
-        const Numeric128 r = to_num(values[1]);
-        if (r.IsZero()) {
+      Numeric128 nl, nr;
+      if (TryExtractNumeric128Pair(values[0], values[1],
+                                   /*reject_double=*/true, &nl, &nr)) {
+        if (nr.IsZero()) {
           return StatusError(StatusCode::kIsInfinity,
                              "division by zero in DIV");
         }
-        ASSIGN_OR_RETURN(Numeric128, qt, Numeric128::IntDiv(l, r));
+        ASSIGN_OR_RETURN(Numeric128, qt, Numeric128::IntDiv(nl, nr));
         return Value::Numeric(qt);
       }
       ASSIGN_OR_RETURN(double, l, to_numeric_double(values[0], "DIV"));
@@ -4837,28 +4849,14 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       if (values[0].IsNull() || values[1].IsNull()) {
         return Value();
       }
+      Numeric128 nl, nr;
       if (fn_id == ScalarFunctionId::kSafeDivide &&
-          (values[0].type == ValueType::kNumeric ||
-           values[1].type == ValueType::kNumeric) &&
-          (values[0].type == ValueType::kNumeric ||
-           values[0].type == ValueType::kInt64) &&
-          (values[1].type == ValueType::kNumeric ||
-           values[1].type == ValueType::kInt64)) {
-        const auto to_num = [](const Value& v) {
-          if (v.type == ValueType::kNumeric) {
-            return v.AsNumeric();
-          }
-          return v.IsUnsigned()
-                     ? Numeric128::FromUint64(
-                           static_cast<uint64_t>(v.value.int_value), 0)
-                     : Numeric128::FromInt64(v.value.int_value, 0);
-        };
-        const Numeric128 l = to_num(values[0]);
-        const Numeric128 r = to_num(values[1]);
-        if (r.IsZero()) {
+          TryExtractNumeric128Pair(values[0], values[1],
+                                   /*reject_double=*/true, &nl, &nr)) {
+        if (nr.IsZero()) {
           return Value();
         }
-        auto q = Numeric128::Divide(l, r);
+        auto q = Numeric128::Divide(nl, nr);
         return q.HasValue() ? Value::Numeric(q.MoveValue()) : Value();
       }
       ASSIGN_OR_RETURN(double, l, to_numeric_double(values[0], name));
@@ -4867,9 +4865,6 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         return fn_id == ScalarFunctionId::kSafeDivide ? Value() : Value(l / r);
       }
       const double res = l / r;
-      // SAFE_DIVIDE suppresses the errors DIVIDE raises: division by zero and
-      // overflow of finite operands (1e308 / 1e-308). A non-finite input keeps
-      // its IEEE result (SAFE_DIVIDE(0, NaN) is NaN), matching GoogleSQL.
       if (fn_id == ScalarFunctionId::kSafeDivide && !std::isfinite(res) &&
           std::isfinite(l) && std::isfinite(r)) {
         return Value();
@@ -4877,40 +4872,46 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return Value(res);
     }
     case ScalarFunctionId::kSubstr:
-    case ScalarFunctionId::kSubstring: {
+    case ScalarFunctionId::kSubstring:
+    case ScalarFunctionId::kByteSubstr: {
+      const bool is_byte_fn = (fn_id == ScalarFunctionId::kByteSubstr);
+      const char* fn_label = is_byte_fn ? "BYTE_SUBSTR" : "SUBSTR";
       if (values.size() < 2 || values.size() > 3) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "SUBSTR requires two or three arguments");
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            std::string(fn_label) + " requires two or three arguments");
       }
       if (values[0].IsNull() || values[1].IsNull() ||
           (values.size() == 3 && values[2].IsNull())) {
         return Value();
       }
-      if ((values[0].type != ValueType::kVarChar &&
-           values[0].type != ValueType::kBytes) ||
-          values[1].type != ValueType::kInt64 ||
+      const bool valid_text_arg =
+          is_byte_fn ? (values[0].type == ValueType::kBytes)
+                     : (values[0].type == ValueType::kVarChar ||
+                        values[0].type == ValueType::kBytes);
+      if (!valid_text_arg || values[1].type != ValueType::kInt64 ||
           (values.size() == 3 && values[2].type != ValueType::kInt64)) {
         return StatusError(StatusCode::kInvalidArgument,
-                           "SUBSTR argument type mismatch");
+                           std::string(fn_label) + " argument type mismatch");
       }
-      const bool is_bytes = (values[0].type == ValueType::kBytes);
+      const bool is_bytes = is_byte_fn || (values[0].type == ValueType::kBytes);
       const std::string input = raw_str(values[0]);
-      // The argument is kInt64 (unsigned values share that tag): keep the raw
-      // bit pattern so a UINT64 start near 2^64 remains a negative
-      // end-relative offset instead of saturating to INT64_MAX / empty string.
-      const int64_t start = values[1].value.int_value;
+      // Preserve raw UINT64 start bit pattern in SUBSTR, saturate in
+      // BYTE_SUBSTR.
+      const int64_t start =
+          is_byte_fn ? to_i64(values[1], 0) : values[1].value.int_value;
       int64_t len = 0;
       if (values.size() == 3) {
         len = to_i64(values[2], 0);
         if (len < 0) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "SUBSTR length cannot be negative");
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              std::string(fn_label) + " length cannot be negative");
         }
         if (len == 0) {
           return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
         }
       }
-
       const size_t total_units = is_bytes ? input.size() : utf8_len(input);
       int64_t actual_start = 0;
       if (start > 0) {
@@ -4920,16 +4921,10 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         actual_start = neg_mag >= total_units
                            ? 0
                            : static_cast<int64_t>(total_units - neg_mag);
-      } else {
-        actual_start = 0;
       }
-      actual_start = std::max<int64_t>(actual_start, 0);
       if (std::cmp_greater_equal(actual_start, total_units)) {
         return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
       }
-
-      // Reuse the already-validated length; parsing a VARCHAR length twice is
-      // pure overhead on a per-row hot path.
       const size_t length =
           values.size() == 3 ? static_cast<size_t>(len) : total_units;
       if (is_bytes) {
@@ -4938,62 +4933,6 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
       return Value(
           utf8_substr(input, static_cast<size_t>(actual_start), length));
-    }
-    case ScalarFunctionId::kByteSubstr: {
-      if (values.size() < 2 || values.size() > 3) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "BYTE_SUBSTR requires two or three arguments");
-      }
-      if (values[0].IsNull() || values[1].IsNull() ||
-          (values.size() == 3 && values[2].IsNull())) {
-        return Value();
-      }
-      if (values[0].type != ValueType::kBytes ||
-          values[1].type != ValueType::kInt64 ||
-          (values.size() == 3 && values[2].type != ValueType::kInt64)) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "BYTE_SUBSTR argument type mismatch");
-      }
-      const std::string input = raw_str(values[0]);
-      // Saturate large UINT64 start positions to INT64_MAX so they land past
-      // the end of the input (returning "") rather than wrapping negative,
-      // matching executor/detail/function_eval.cpp.
-      const int64_t start = to_i64(values[1], 0);
-      int64_t len = 0;
-      if (values.size() == 3) {
-        len = to_i64(values[2], 0);
-        if (len < 0) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "BYTE_SUBSTR length cannot be negative");
-        }
-        if (len == 0) {
-          return Value::Bytes(std::string());
-        }
-      }
-
-      const size_t total_bytes = input.size();
-      int64_t actual_start = 0;
-      if (start > 0) {
-        actual_start = start - 1;
-      } else if (start < 0) {
-        const uint64_t neg_mag = uint64_t{0} - static_cast<uint64_t>(start);
-        actual_start = neg_mag >= total_bytes
-                           ? 0
-                           : static_cast<int64_t>(total_bytes - neg_mag);
-      } else {
-        actual_start = 0;
-      }
-      actual_start = std::max<int64_t>(actual_start, 0);
-      if (std::cmp_greater_equal(actual_start, total_bytes)) {
-        return Value::Bytes(std::string());
-      }
-
-      // Reuse the validated length instead of converting it a second time.
-      const size_t length = values.size() == 3
-                                ? static_cast<size_t>(std::max(int64_t{0}, len))
-                                : total_bytes;
-      return Value::Bytes(
-          input.substr(static_cast<size_t>(actual_start), length));
     }
     case ScalarFunctionId::kLength:
     case ScalarFunctionId::kCharLength:
@@ -5273,120 +5212,56 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return Value(fn_id == ScalarFunctionId::kLpad ? pad_str + s
                                                     : s + pad_str);
     }
-    case ScalarFunctionId::kTrim: {
+    case ScalarFunctionId::kTrim:
+    case ScalarFunctionId::kLtrim:
+    case ScalarFunctionId::kRtrim: {
+      const char* fn_label =
+          fn_id == ScalarFunctionId::kTrim
+              ? "TRIM"
+              : (fn_id == ScalarFunctionId::kLtrim ? "LTRIM" : "RTRIM");
       if (values.empty() || values.size() > 2) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "TRIM requires 1 or 2 arguments");
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            std::string(fn_label) + " requires 1 or 2 arguments");
       }
       if (values[0].IsNull() || (values.size() == 2 && values[1].IsNull())) {
         return Value();
       }
-      if (values[0].type != ValueType::kVarChar &&
-          values[0].type != ValueType::kBytes) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "TRIM requires STRING or BYTES arguments");
-      }
-      if (values.size() == 2 && values[1].type != ValueType::kVarChar &&
-          values[1].type != ValueType::kBytes) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "TRIM requires STRING or BYTES arguments");
+      if ((values[0].type != ValueType::kVarChar &&
+           values[0].type != ValueType::kBytes) ||
+          (values.size() == 2 && values[1].type != ValueType::kVarChar &&
+           values[1].type != ValueType::kBytes)) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            std::string(fn_label) + " requires STRING or BYTES arguments");
       }
       if (values.size() == 2 && values[0].type != values[1].type) {
         return StatusError(StatusCode::kInvalidArgument,
-                           "TRIM requires matching STRING or BYTES arguments");
+                           std::string(fn_label) +
+                               " requires matching STRING or BYTES arguments");
       }
+      const bool leading = fn_id != ScalarFunctionId::kRtrim;
+      const bool trailing = fn_id != ScalarFunctionId::kLtrim;
       const std::string s = raw_str(values[0]);
       const std::string cutset =
           values.size() == 2 ? raw_str(values[1]) : kDefaultTrimCutset;
       if (values[0].type == ValueType::kBytes) {
         size_t start = 0;
-        while (start < s.size() && cutset.find(s[start]) != std::string::npos) {
-          ++start;
+        if (leading) {
+          while (start < s.size() &&
+                 cutset.find(s[start]) != std::string::npos) {
+            ++start;
+          }
         }
         size_t end = s.size();
-        while (end > start && cutset.find(s[end - 1]) != std::string::npos) {
-          --end;
+        if (trailing) {
+          while (end > start && cutset.find(s[end - 1]) != std::string::npos) {
+            --end;
+          }
         }
         return Value::Bytes(s.substr(start, end - start));
       }
-      // Code-point matching (see TrimCodePoints): byte-set matching cuts
-      // multi-byte characters apart.
-      return Value(std::string(TrimCodePoints(s, cutset, /*leading=*/true,
-                                              /*trailing=*/true)));
-    }
-    case ScalarFunctionId::kLtrim: {
-      if (values.empty() || values.size() > 2) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "LTRIM requires 1 or 2 arguments");
-      }
-      if (values[0].IsNull() || (values.size() == 2 && values[1].IsNull())) {
-        return Value();
-      }
-      if (values[0].type != ValueType::kVarChar &&
-          values[0].type != ValueType::kBytes) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "LTRIM requires STRING or BYTES arguments");
-      }
-      if (values.size() == 2 && values[1].type != ValueType::kVarChar &&
-          values[1].type != ValueType::kBytes) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "LTRIM requires STRING or BYTES arguments");
-      }
-      if (values.size() == 2 && values[0].type != values[1].type) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "LTRIM requires matching STRING or BYTES arguments");
-      }
-      const std::string s = raw_str(values[0]);
-      const std::string cutset =
-          values.size() == 2 ? raw_str(values[1]) : kDefaultTrimCutset;
-      if (values[0].type == ValueType::kBytes) {
-        size_t start = 0;
-        while (start < s.size() && cutset.find(s[start]) != std::string::npos) {
-          ++start;
-        }
-        return Value::Bytes(s.substr(start));
-      }
-      // Code-point matching (see TrimCodePoints): byte-set matching cuts
-      // multi-byte characters apart.
-      return Value(std::string(TrimCodePoints(s, cutset, /*leading=*/true,
-                                              /*trailing=*/false)));
-    }
-    case ScalarFunctionId::kRtrim: {
-      if (values.empty() || values.size() > 2) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "RTRIM requires 1 or 2 arguments");
-      }
-      if (values[0].IsNull() || (values.size() == 2 && values[1].IsNull())) {
-        return Value();
-      }
-      if (values[0].type != ValueType::kVarChar &&
-          values[0].type != ValueType::kBytes) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "RTRIM requires STRING or BYTES arguments");
-      }
-      if (values.size() == 2 && values[1].type != ValueType::kVarChar &&
-          values[1].type != ValueType::kBytes) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "RTRIM requires STRING or BYTES arguments");
-      }
-      if (values.size() == 2 && values[0].type != values[1].type) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "RTRIM requires matching STRING or BYTES arguments");
-      }
-      const std::string s = raw_str(values[0]);
-      const std::string cutset =
-          values.size() == 2 ? raw_str(values[1]) : kDefaultTrimCutset;
-      if (values[0].type == ValueType::kBytes) {
-        size_t end = s.size();
-        while (end > 0 && cutset.find(s[end - 1]) != std::string::npos) {
-          --end;
-        }
-        return Value::Bytes(s.substr(0, end));
-      }
-      // Code-point matching (see TrimCodePoints): byte-set matching cuts
-      // multi-byte characters apart.
-      return Value(std::string(TrimCodePoints(s, cutset, /*leading=*/false,
-                                              /*trailing=*/true)));
+      return Value(std::string(TrimCodePoints(s, cutset, leading, trailing)));
     }
     case ScalarFunctionId::kReplace: {
       if (values.size() != 3) {
@@ -5507,62 +5382,56 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       return Value(
           fulltext::MatchesAllTerms(raw_str(values[0]), raw_str(values[1])));
     }
-    case ScalarFunctionId::kStartsWith: {
-      if (values.size() != 2) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "STARTS_WITH requires 2 arguments");
-      }
-      if (values[0].IsNull() || values[1].IsNull()) {
-        return Value();
-      }
-      for (const auto& value : values) {
-        if (value.type != ValueType::kVarChar &&
-            value.type != ValueType::kBytes) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "STARTS_WITH requires STRING or BYTES arguments");
-        }
-      }
-      if (values[0].type != values[1].type) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "STARTS_WITH requires matching argument types");
-      }
-      return Value(raw_str(values[0]).starts_with(raw_str(values[1])));
-    }
+    case ScalarFunctionId::kStartsWith:
     case ScalarFunctionId::kEndsWith: {
+      const char* fn_label =
+          fn_id == ScalarFunctionId::kStartsWith ? "STARTS_WITH" : "ENDS_WITH";
       if (values.size() != 2) {
         return StatusError(StatusCode::kInvalidArgument,
-                           "ENDS_WITH requires 2 arguments");
+                           std::string(fn_label) + " requires 2 arguments");
       }
       if (values[0].IsNull() || values[1].IsNull()) {
         return Value();
       }
-      for (const auto& value : values) {
-        if (value.type != ValueType::kVarChar &&
-            value.type != ValueType::kBytes) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "ENDS_WITH requires STRING or BYTES arguments");
-        }
+      if ((values[0].type != ValueType::kVarChar &&
+           values[0].type != ValueType::kBytes) ||
+          (values[1].type != ValueType::kVarChar &&
+           values[1].type != ValueType::kBytes)) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            std::string(fn_label) + " requires STRING or BYTES arguments");
       }
       if (values[0].type != values[1].type) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "ENDS_WITH requires matching argument types");
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            std::string(fn_label) + " requires matching argument types");
       }
-      return Value(raw_str(values[0]).ends_with(raw_str(values[1])));
+      const std::string a = raw_str(values[0]);
+      const std::string b = raw_str(values[1]);
+      return Value(fn_id == ScalarFunctionId::kStartsWith ? a.starts_with(b)
+                                                          : a.ends_with(b));
     }
-    case ScalarFunctionId::kReverse: {
+    case ScalarFunctionId::kReverse:
+    case ScalarFunctionId::kByteReverse: {
+      const bool byte_fn = (fn_id == ScalarFunctionId::kByteReverse);
+      const char* fn_label = byte_fn ? "BYTE_REVERSE" : "REVERSE";
       if (values.size() != 1) {
         return StatusError(StatusCode::kInvalidArgument,
-                           "REVERSE requires 1 argument");
+                           std::string(fn_label) + " requires 1 argument");
       }
       if (values[0].IsNull()) {
         return Value();
       }
-      if (values[0].type != ValueType::kVarChar &&
-          values[0].type != ValueType::kBytes) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "REVERSE requires a STRING or BYTES argument");
+      if (byte_fn ? values[0].type != ValueType::kBytes
+                  : (values[0].type != ValueType::kVarChar &&
+                     values[0].type != ValueType::kBytes)) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            std::string(fn_label) +
+                (byte_fn ? " requires a BYTES argument"
+                         : " requires a STRING or BYTES argument"));
       }
-      if (values[0].type == ValueType::kBytes) {
+      if (byte_fn || values[0].type == ValueType::kBytes) {
         std::string s = raw_str(values[0]);
         std::reverse(s.begin(), s.end());
         return Value::Bytes(std::move(s));
@@ -5573,28 +5442,11 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       size_t end = s.size();
       for (size_t i = s.size(); i > 0; --i) {
         if ((static_cast<unsigned char>(s[i - 1]) & 0xC0U) != 0x80U) {
-          const size_t start = i - 1;
-          res.append(s.data() + start, end - start);
-          end = start;
+          res.append(s.data() + i - 1, end - (i - 1));
+          end = i - 1;
         }
       }
       return Value(std::move(res));
-    }
-    case ScalarFunctionId::kByteReverse: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "BYTE_REVERSE requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      if (values[0].type != ValueType::kBytes) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "BYTE_REVERSE requires a BYTES argument");
-      }
-      std::string s = raw_str(values[0]);
-      std::reverse(s.begin(), s.end());
-      return Value::Bytes(std::move(s));
     }
     case ScalarFunctionId::kArrayToString: {
       if (values.size() != 2 && values.size() != 3) {
@@ -5724,59 +5576,21 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
     }
     case ScalarFunctionId::kLeft:
     case ScalarFunctionId::kByteLeft:
-    case ScalarFunctionId::kUtf8Left: {
-      const char* fn_label =
-          fn_id == ScalarFunctionId::kByteLeft
-              ? "BYTE_LEFT"
-              : (fn_id == ScalarFunctionId::kUtf8Left ? "UTF8_LEFT" : "LEFT");
-      if (values.size() != 2) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           std::string(fn_label) + " requires 2 arguments");
-      }
-      if (values[0].IsNull() || values[1].IsNull()) {
-        return Value();
-      }
-      if (fn_id == ScalarFunctionId::kByteLeft) {
-        if (values[0].type != ValueType::kBytes) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "BYTE_LEFT requires a BYTES argument");
-        }
-      } else if (fn_id == ScalarFunctionId::kUtf8Left) {
-        if (values[0].type != ValueType::kVarChar) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "UTF8_LEFT requires a STRING argument");
-        }
-      } else if (values[0].type != ValueType::kVarChar &&
-                 values[0].type != ValueType::kBytes) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "LEFT requires a STRING or BYTES argument");
-      }
-      const std::string s = raw_str(values[0]);
-      const int64_t len = to_i64(values[1], 0);
-      if (len < 0) {
-        return StatusError(StatusCode::kIsInfinity,
-                           "Second argument in " + std::string(fn_label) +
-                               "() cannot be negative");
-      }
-      const bool is_bytes = (fn_id == ScalarFunctionId::kByteLeft ||
-                             (fn_id == ScalarFunctionId::kLeft &&
-                              values[0].type == ValueType::kBytes));
-      if (len == 0) {
-        return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
-      }
-      if (is_bytes) {
-        return Value::Bytes(s.substr(0, static_cast<size_t>(len)));
-      }
-      return Value(utf8_substr(s, 0, static_cast<size_t>(len)));
-    }
+    case ScalarFunctionId::kUtf8Left:
     case ScalarFunctionId::kRight:
     case ScalarFunctionId::kByteRight:
     case ScalarFunctionId::kUtf8Right: {
+      const bool is_left = fn_id == ScalarFunctionId::kLeft ||
+                           fn_id == ScalarFunctionId::kByteLeft ||
+                           fn_id == ScalarFunctionId::kUtf8Left;
+      const bool byte_only = fn_id == ScalarFunctionId::kByteLeft ||
+                             fn_id == ScalarFunctionId::kByteRight;
+      const bool utf8_only = fn_id == ScalarFunctionId::kUtf8Left ||
+                             fn_id == ScalarFunctionId::kUtf8Right;
       const char* fn_label =
-          fn_id == ScalarFunctionId::kByteRight
-              ? "BYTE_RIGHT"
-              : (fn_id == ScalarFunctionId::kUtf8Right ? "UTF8_RIGHT"
-                                                       : "RIGHT");
+          byte_only ? (is_left ? "BYTE_LEFT" : "BYTE_RIGHT")
+                    : (utf8_only ? (is_left ? "UTF8_LEFT" : "UTF8_RIGHT")
+                                 : (is_left ? "LEFT" : "RIGHT"));
       if (values.size() != 2) {
         return StatusError(StatusCode::kInvalidArgument,
                            std::string(fn_label) + " requires 2 arguments");
@@ -5784,20 +5598,17 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       if (values[0].IsNull() || values[1].IsNull()) {
         return Value();
       }
-      if (fn_id == ScalarFunctionId::kByteRight) {
-        if (values[0].type != ValueType::kBytes) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "BYTE_RIGHT requires a BYTES argument");
-        }
-      } else if (fn_id == ScalarFunctionId::kUtf8Right) {
-        if (values[0].type != ValueType::kVarChar) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "UTF8_RIGHT requires a STRING argument");
-        }
-      } else if (values[0].type != ValueType::kVarChar &&
-                 values[0].type != ValueType::kBytes) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "RIGHT requires a STRING or BYTES argument");
+      if (byte_only ? values[0].type != ValueType::kBytes
+                    : (utf8_only ? values[0].type != ValueType::kVarChar
+                                 : (values[0].type != ValueType::kVarChar &&
+                                    values[0].type != ValueType::kBytes))) {
+        return StatusError(
+            StatusCode::kInvalidArgument,
+            std::string(fn_label) +
+                (byte_only
+                     ? " requires a BYTES argument"
+                     : (utf8_only ? " requires a STRING argument"
+                                  : " requires a STRING or BYTES argument")));
       }
       const std::string s = raw_str(values[0]);
       const int64_t len = to_i64(values[1], 0);
@@ -5806,24 +5617,24 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                            "Second argument in " + std::string(fn_label) +
                                "() cannot be negative");
       }
-      const bool is_bytes = (fn_id == ScalarFunctionId::kByteRight ||
-                             (fn_id == ScalarFunctionId::kRight &&
-                              values[0].type == ValueType::kBytes));
+      const bool is_bytes =
+          byte_only || (!utf8_only && values[0].type == ValueType::kBytes);
       if (len == 0) {
         return is_bytes ? Value::Bytes(std::string()) : Value(std::string());
       }
+      const auto ulen = static_cast<size_t>(len);
       if (is_bytes) {
-        const size_t start = s.size() >= static_cast<size_t>(len)
-                                 ? s.size() - static_cast<size_t>(len)
-                                 : 0;
-        return Value::Bytes(s.substr(start));
+        if (is_left) {
+          return Value::Bytes(s.substr(0, ulen));
+        }
+        return Value::Bytes(s.substr(s.size() >= ulen ? s.size() - ulen : 0));
+      }
+      if (is_left) {
+        return Value(utf8_substr(s, 0, ulen));
       }
       const size_t total_cps = utf8_len(s);
-      const size_t start_cp =
-          std::cmp_greater_equal(total_cps, static_cast<size_t>(len))
-              ? total_cps - static_cast<size_t>(len)
-              : 0;
-      return Value(utf8_substr(s, start_cp, static_cast<size_t>(len)));
+      return Value(
+          utf8_substr(s, total_cps >= ulen ? total_cps - ulen : 0, ulen));
     }
     case ScalarFunctionId::kAscii:
     case ScalarFunctionId::kUnicode: {
@@ -6020,69 +5831,14 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
       return Value(distance);
     }
-    case ScalarFunctionId::kCodePointsToString: {
-      if (values.size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "CODE_POINTS_TO_STRING requires 1 argument");
-      }
-      if (values[0].IsNull()) {
-        return Value();
-      }
-      const Value& arr = values[0];
-      if (arr.type != ValueType::kArray) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "CODE_POINTS_TO_STRING requires an ARRAY<INT64>");
-      }
-      std::string res;
-      res.reserve(arr.ArrayElements().size());
-      for (const Value& elem : arr.ArrayElements()) {
-        if (elem.IsNull()) {
-          return Value();
-        }
-        if (elem.type != ValueType::kInt64) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "CODE_POINTS_TO_STRING requires INT64 elements");
-        }
-        int64_t cp = elem.value.int_value;
-        if (elem.IsUnsigned()) {
-          // UINT64 elements keep the kInt64 tag; diagnose by the true value
-          // instead of letting >= 2^63 surface as a negative code point.
-          const auto u = static_cast<uint64_t>(cp);
-          if (u > 0x10FFFF || (u >= 0xD800 && u <= 0xDFFF)) {
-            return StatusError(
-                StatusCode::kInvalidArgument,
-                "invalid code point for CODE_POINTS_TO_STRING: " +
-                    std::to_string(u));
-          }
-          cp = static_cast<int64_t>(u);
-        }
-        if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "invalid code point for CODE_POINTS_TO_STRING: " +
-                                 std::to_string(cp));
-        }
-        if (cp <= 0x7F) {
-          res.push_back(static_cast<char>(cp));
-        } else if (cp <= 0x7FF) {
-          res.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
-          res.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else if (cp <= 0xFFFF) {
-          res.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
-          res.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-          res.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else {
-          res.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
-          res.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-          res.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-          res.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        }
-      }
-      return Value(std::move(res));
-    }
+    case ScalarFunctionId::kCodePointsToString:
     case ScalarFunctionId::kCodePointsToBytes: {
+      const bool to_bytes = (fn_id == ScalarFunctionId::kCodePointsToBytes);
+      const char* fn_label =
+          to_bytes ? "CODE_POINTS_TO_BYTES" : "CODE_POINTS_TO_STRING";
       if (values.size() != 1) {
         return StatusError(StatusCode::kInvalidArgument,
-                           "CODE_POINTS_TO_BYTES requires 1 argument");
+                           std::string(fn_label) + " requires 1 argument");
       }
       if (values[0].IsNull()) {
         return Value();
@@ -6090,7 +5846,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       const Value& arr = values[0];
       if (arr.type != ValueType::kArray) {
         return StatusError(StatusCode::kInvalidArgument,
-                           "CODE_POINTS_TO_BYTES requires an ARRAY<INT64>");
+                           std::string(fn_label) + " requires an ARRAY<INT64>");
       }
       std::string res;
       res.reserve(arr.ArrayElements().size());
@@ -6099,29 +5855,33 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           return Value();
         }
         if (elem.type != ValueType::kInt64) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "CODE_POINTS_TO_BYTES requires INT64 elements");
-        }
-        int64_t b = elem.value.int_value;
-        if (elem.IsUnsigned()) {
-          // UINT64 elements keep the kInt64 tag; diagnose by the true value
-          // instead of letting >= 2^63 surface as a negative byte.
-          const auto u = static_cast<uint64_t>(b);
-          if (u > 255) {
-            return StatusError(
-                StatusCode::kInvalidArgument,
-                "invalid byte for CODE_POINTS_TO_BYTES: " + std::to_string(u));
-          }
-          b = static_cast<int64_t>(u);
-        }
-        if (b < 0 || b > 255) {
           return StatusError(
               StatusCode::kInvalidArgument,
-              "invalid byte for CODE_POINTS_TO_BYTES: " + std::to_string(b));
+              std::string(fn_label) + " requires INT64 elements");
         }
-        res.push_back(static_cast<char>(b));
+        const uint64_t limit = to_bytes ? 255ULL : 0x10FFFFULL;
+        const bool is_u = elem.IsUnsigned();
+        const int64_t s = elem.value.int_value;
+        const auto u = static_cast<uint64_t>(s);
+        const bool bad =
+            is_u ? (u > limit || (!to_bytes && u >= 0xD800 && u <= 0xDFFF))
+                 : (s < 0 || u > limit ||
+                    (!to_bytes && s >= 0xD800 && s <= 0xDFFF));
+        if (bad) {
+          return StatusError(
+              StatusCode::kInvalidArgument,
+              std::string(to_bytes ? "invalid byte for "
+                                   : "invalid code point for ") +
+                  fn_label + ": " +
+                  (is_u ? std::to_string(u) : std::to_string(s)));
+        }
+        if (to_bytes) {
+          res.push_back(static_cast<char>(s));
+        } else {
+          AppendUtf8(&res, static_cast<uint32_t>(s));
+        }
       }
-      return Value::Bytes(std::move(res));
+      return to_bytes ? Value::Bytes(std::move(res)) : Value(std::move(res));
     }
     case ScalarFunctionId::kInitcap: {
       if (values.empty() || values.size() > 2) {
@@ -6488,36 +6248,16 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       if (values[0].IsNull() || values[1].IsNull()) {
         return Value();
       }
-      if (fn_id == ScalarFunctionId::kByteRegexpMatch) {
-        if (values[0].type != ValueType::kBytes ||
-            (values[1].type != ValueType::kBytes &&
-             values[1].type != ValueType::kVarChar)) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "BYTE_REGEXP_MATCH requires a BYTES argument");
-        }
-      } else if ((values[0].type != ValueType::kVarChar &&
-                  values[0].type != ValueType::kBytes) ||
-                 (values[1].type != ValueType::kVarChar &&
-                  values[1].type != ValueType::kBytes)) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "REGEXP_MATCH requires STRING or BYTES arguments");
-      }
+      RETURN_IF_FAIL(
+          ValidateRegexTextArgs(values, 2, "REGEXP_MATCH",
+                                fn_id == ScalarFunctionId::kByteRegexpMatch));
       const std::string_view s = values[0].value.varchar_value;
       const std::string_view pat = values[1].value.varchar_value;
       const bool byte_mode = (fn_id == ScalarFunctionId::kByteRegexpMatch ||
                               values[0].type == ValueType::kBytes);
-      try {
-        std::optional<std::regex> uncached;
-        ASSIGN_OR_RETURN(const std::regex*, re,
-                         GetCachedRegex(pat, byte_mode, &uncached));
-        return Value(std::regex_match(s.data(), s.data() + s.size(), *re));
-      } catch (const std::bad_alloc&) {
-        return StatusError(StatusCode::kMemoryLimitExceeded,
-                           "out of memory evaluating regular expression");
-      } catch (...) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "invalid regular expression: " + std::string(pat));
-      }
+      return EvalWithCachedRegex(pat, byte_mode, [&](const std::regex& re) {
+        return Value(std::regex_match(s.data(), s.data() + s.size(), re));
+      });
     }
     case ScalarFunctionId::kRegexpInstr:
     case ScalarFunctionId::kByteRegexpInstr: {
@@ -6531,20 +6271,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           (values.size() == 5 && values[4].IsNull())) {
         return Value();
       }
-      if (fn_id == ScalarFunctionId::kByteRegexpInstr) {
-        if (values[0].type != ValueType::kBytes ||
-            (values[1].type != ValueType::kBytes &&
-             values[1].type != ValueType::kVarChar)) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "BYTE_REGEXP_INSTR requires a BYTES argument");
-        }
-      } else if ((values[0].type != ValueType::kVarChar &&
-                  values[0].type != ValueType::kBytes) ||
-                 (values[1].type != ValueType::kVarChar &&
-                  values[1].type != ValueType::kBytes)) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "REGEXP_INSTR requires STRING or BYTES arguments");
-      }
+      RETURN_IF_FAIL(
+          ValidateRegexTextArgs(values, 2, "REGEXP_INSTR",
+                                fn_id == ScalarFunctionId::kByteRegexpInstr));
       const int64_t position = values.size() >= 3 ? to_i64(values[2], 1) : 1;
       const int64_t occurrence = values.size() >= 4 ? to_i64(values[3], 1) : 1;
       const int64_t occurrence_position =
@@ -6566,62 +6295,41 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       if (values[0].IsNull() || values[1].IsNull()) {
         return Value();
       }
-      if (fn_id == ScalarFunctionId::kByteRegexpExtractAll) {
-        if (values[0].type != ValueType::kBytes ||
-            (values[1].type != ValueType::kBytes &&
-             values[1].type != ValueType::kVarChar)) {
-          return StatusError(
-              StatusCode::kInvalidArgument,
-              "BYTE_REGEXP_EXTRACT_ALL requires a BYTES argument");
-        }
-      } else if ((values[0].type != ValueType::kVarChar &&
-                  values[0].type != ValueType::kBytes) ||
-                 (values[1].type != ValueType::kVarChar &&
-                  values[1].type != ValueType::kBytes)) {
-        return StatusError(
-            StatusCode::kInvalidArgument,
-            "REGEXP_EXTRACT_ALL requires STRING or BYTES arguments");
-      }
+      RETURN_IF_FAIL(ValidateRegexTextArgs(
+          values, 2, "REGEXP_EXTRACT_ALL",
+          fn_id == ScalarFunctionId::kByteRegexpExtractAll));
       const std::string_view s = values[0].value.varchar_value;
       const std::string_view pat = values[1].value.varchar_value;
       const bool is_bytes = (fn_id == ScalarFunctionId::kByteRegexpExtractAll ||
                              values[0].type == ValueType::kBytes);
-      try {
-        std::optional<std::regex> uncached;
-        ASSIGN_OR_RETURN(const std::regex*, re,
-                         GetCachedRegex(pat, is_bytes, &uncached));
-        if (re->mark_count() > 1) {
-          return StatusError(
-              StatusCode::kInvalidArgument,
-              "REGEXP_EXTRACT_ALL: regular expression contains more than 1 "
-              "capturing group");
-        }
-        std::vector<Value> results;
-        std::cregex_iterator it(s.data(), s.data() + s.size(), *re);
-        std::cregex_iterator end;
-        while (it != end) {
-          if (it->length(0) == 0 &&
-              it->position() == static_cast<ptrdiff_t>(s.size())) {
-            break;
-          }
-          std::string matched = it->size() > 1 ? it->str(1) : it->str(0);
-          results.push_back(is_bytes ? Value::Bytes(std::move(matched))
-                                     : Value(std::move(matched)));
-          ++it;
-        }
-        return Value::Array(std::move(results), is_bytes ? "BYTES" : "STRING");
-      } catch (const std::bad_alloc&) {
-        return StatusError(StatusCode::kMemoryLimitExceeded,
-                           "out of memory evaluating regular expression");
-      } catch (...) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "invalid regular expression: " + std::string(pat));
-      }
+      return EvalWithCachedRegex(
+          pat, is_bytes, [&](const std::regex& re) -> StatusOr<Value> {
+            if (re.mark_count() > 1) {
+              return StatusError(
+                  StatusCode::kInvalidArgument,
+                  "REGEXP_EXTRACT_ALL: regular expression contains more than 1 "
+                  "capturing group");
+            }
+            std::vector<Value> results;
+            std::cregex_iterator it(s.data(), s.data() + s.size(), re);
+            std::cregex_iterator end;
+            while (it != end) {
+              if (it->length(0) == 0 &&
+                  it->position() == static_cast<ptrdiff_t>(s.size())) {
+                break;
+              }
+              std::string matched = it->size() > 1 ? it->str(1) : it->str(0);
+              results.push_back(is_bytes ? Value::Bytes(std::move(matched))
+                                         : Value(std::move(matched)));
+              ++it;
+            }
+            return Value::Array(std::move(results),
+                                is_bytes ? "BYTES" : "STRING");
+          });
     }
     case ScalarFunctionId::kRegexpExtract:
     case ScalarFunctionId::kRegexpSubstr:
     case ScalarFunctionId::kByteRegexpExtract: {
-      // T2235: REGEXP_SUBSTR is the GoogleSQL synonym of REGEXP_EXTRACT.
       if (values.size() < 2 || values.size() > 4) {
         return StatusError(StatusCode::kInvalidArgument,
                            "REGEXP_EXTRACT requires 2 to 4 arguments");
@@ -6631,20 +6339,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           (values.size() == 4 && values[3].IsNull())) {
         return Value();
       }
-      if (fn_id == ScalarFunctionId::kByteRegexpExtract) {
-        if (values[0].type != ValueType::kBytes ||
-            (values[1].type != ValueType::kBytes &&
-             values[1].type != ValueType::kVarChar)) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "BYTE_REGEXP_EXTRACT requires a BYTES argument");
-        }
-      } else if ((values[0].type != ValueType::kVarChar &&
-                  values[0].type != ValueType::kBytes) ||
-                 (values[1].type != ValueType::kVarChar &&
-                  values[1].type != ValueType::kBytes)) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "REGEXP_EXTRACT requires STRING or BYTES arguments");
-      }
+      RETURN_IF_FAIL(
+          ValidateRegexTextArgs(values, 2, "REGEXP_EXTRACT",
+                                fn_id == ScalarFunctionId::kByteRegexpExtract));
       const std::string_view s = values[0].value.varchar_value;
       const std::string_view pat = values[1].value.varchar_value;
       const int64_t pos_arg = values.size() >= 3 ? to_i64(values[2], 1) : 1;
@@ -6670,40 +6367,31 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         }
         byte_start = *off;
       }
-      try {
-        std::optional<std::regex> uncached;
-        ASSIGN_OR_RETURN(const std::regex*, re,
-                         GetCachedRegex(pat, byte_mode, &uncached));
-        if (re->mark_count() > 1) {
-          return StatusError(
-              StatusCode::kInvalidArgument,
-              "REGEXP_EXTRACT: regular expression contains more than 1 "
-              "capturing group");
-        }
-        std::cregex_iterator it(s.data() + byte_start, s.data() + s.size(),
-                                *re);
-        std::cregex_iterator end;
-        for (int64_t current_occ = 1; it != end; ++it, ++current_occ) {
-          if (current_occ == occ_arg) {
-            if (it->size() > 1) {
-              // GoogleSQL: a capture group that did not participate in the
-              // match is NULL, not an empty string.
-              if (!(*it)[1].matched) {
-                return Value();
-              }
-              return byte_mode ? Value::Bytes(it->str(1)) : Value(it->str(1));
+      return EvalWithCachedRegex(
+          pat, byte_mode, [&](const std::regex& re) -> StatusOr<Value> {
+            if (re.mark_count() > 1) {
+              return StatusError(
+                  StatusCode::kInvalidArgument,
+                  "REGEXP_EXTRACT: regular expression contains more than 1 "
+                  "capturing group");
             }
-            return byte_mode ? Value::Bytes(it->str(0)) : Value(it->str(0));
-          }
-        }
-        return Value();
-      } catch (const std::bad_alloc&) {
-        return StatusError(StatusCode::kMemoryLimitExceeded,
-                           "out of memory evaluating regular expression");
-      } catch (...) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "invalid regular expression: " + std::string(pat));
-      }
+            std::cregex_iterator it(s.data() + byte_start, s.data() + s.size(),
+                                    re);
+            std::cregex_iterator end;
+            for (int64_t current_occ = 1; it != end; ++it, ++current_occ) {
+              if (current_occ == occ_arg) {
+                if (it->size() > 1) {
+                  if (!(*it)[1].matched) {
+                    return Value();
+                  }
+                  return byte_mode ? Value::Bytes(it->str(1))
+                                   : Value(it->str(1));
+                }
+                return byte_mode ? Value::Bytes(it->str(0)) : Value(it->str(0));
+              }
+            }
+            return Value();
+          });
     }
     case ScalarFunctionId::kRegexpExtractGroups: {
       // T2236: REGEXP_EXTRACT_GROUPS(value, regexp[, position[, occurrence]])
@@ -6799,44 +6487,36 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         return Value::Array({}, "ARRAY<STRING>");
       }
       const size_t byte_start = *byte_start_opt;
-      try {
-        std::optional<std::regex> uncached;
-        ASSIGN_OR_RETURN(const std::regex*, re,
-                         GetCachedRegex(plain, /*byte_mode=*/false, &uncached));
-        // Iterate the tail in place (see REGEXP_EXTRACT above).
-        std::sregex_iterator it(
-            s.cbegin() + static_cast<std::ptrdiff_t>(byte_start), s.cend(),
-            *re);
-        std::sregex_iterator end;
-        std::vector<Value> out;
-        int64_t current_occ = 0;
-        for (; it != end; ++it) {
-          ++current_occ;
-          if (occ_arg != 0 && current_occ != occ_arg) {
-            continue;
-          }
-          std::vector<Value> entry;
-          entry.reserve(named_index.size());
-          for (const size_t gi : named_index) {
-            if (gi < it->size() && (*it)[gi].matched) {
-              entry.emplace_back(it->str(gi));  // NOLINT(modernize-use-emplace)
-            } else {
-              entry.push_back(Value());  // NOLINT(modernize-use-emplace)
+      return EvalWithCachedRegex(
+          plain, /*byte_mode=*/false,
+          [&](const std::regex& re) -> StatusOr<Value> {
+            std::sregex_iterator it(
+                s.cbegin() + static_cast<std::ptrdiff_t>(byte_start), s.cend(),
+                re);
+            std::sregex_iterator end;
+            std::vector<Value> out;
+            int64_t current_occ = 0;
+            for (; it != end; ++it) {
+              ++current_occ;
+              if (occ_arg != 0 && current_occ != occ_arg) {
+                continue;
+              }
+              std::vector<Value> entry;
+              entry.reserve(named_index.size());
+              for (const size_t gi : named_index) {
+                if (gi < it->size() && (*it)[gi].matched) {
+                  entry.emplace_back(it->str(gi));
+                } else {
+                  entry.emplace_back();
+                }
+              }
+              out.push_back(Value::Array(std::move(entry), "STRING"));
+              if (occ_arg != 0) {
+                break;
+              }
             }
-          }
-          out.push_back(Value::Array(std::move(entry), "STRING"));
-          if (occ_arg != 0) {
-            break;
-          }
-        }
-        return Value::Array(std::move(out), "ARRAY<STRING>");
-      } catch (const std::bad_alloc&) {
-        return StatusError(StatusCode::kMemoryLimitExceeded,
-                           "out of memory evaluating regular expression");
-      } catch (...) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "invalid regular expression: " + pat);
-      }
+            return Value::Array(std::move(out), "ARRAY<STRING>");
+          });
     }
     case ScalarFunctionId::kRegexpReplace:
     case ScalarFunctionId::kByteRegexpReplace: {
@@ -6847,24 +6527,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       if (values[0].IsNull() || values[1].IsNull() || values[2].IsNull()) {
         return Value();
       }
-      if (fn_id == ScalarFunctionId::kByteRegexpReplace) {
-        if (values[0].type != ValueType::kBytes ||
-            (values[1].type != ValueType::kBytes &&
-             values[1].type != ValueType::kVarChar) ||
-            (values[2].type != ValueType::kBytes &&
-             values[2].type != ValueType::kVarChar)) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "BYTE_REGEXP_REPLACE requires a BYTES argument");
-        }
-      } else if ((values[0].type != ValueType::kVarChar &&
-                  values[0].type != ValueType::kBytes) ||
-                 (values[1].type != ValueType::kVarChar &&
-                  values[1].type != ValueType::kBytes) ||
-                 (values[2].type != ValueType::kVarChar &&
-                  values[2].type != ValueType::kBytes)) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "REGEXP_REPLACE requires STRING or BYTES arguments");
-      }
+      RETURN_IF_FAIL(
+          ValidateRegexTextArgs(values, 3, "REGEXP_REPLACE",
+                                fn_id == ScalarFunctionId::kByteRegexpReplace));
       std::array<std::string, 3> owned;
       std::array<std::string_view, 3> views;
       for (size_t i = 0; i < views.size(); ++i) {
@@ -6967,27 +6632,15 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         return StatusError(StatusCode::kInvalidArgument,
                            name + " requires numeric arguments");
       }
-      if ((values[0].type == ValueType::kNumeric ||
-           values[1].type == ValueType::kNumeric) &&
-          values[0].type != ValueType::kDouble &&
-          values[1].type != ValueType::kDouble) {
-        const auto to_num = [](const Value& v) {
-          if (v.type == ValueType::kNumeric) {
-            return v.AsNumeric();
-          }
-          return v.IsUnsigned()
-                     ? Numeric128::FromUint64(
-                           static_cast<uint64_t>(v.value.int_value), 0)
-                     : Numeric128::FromInt64(v.value.int_value, 0);
-        };
-        const Numeric128 l = to_num(values[0]);
-        const Numeric128 r = to_num(values[1]);
+      Numeric128 nl, nr;
+      if (TryExtractNumeric128Pair(values[0], values[1],
+                                   /*reject_double=*/true, &nl, &nr)) {
         StatusOr<Numeric128> res =
             fn_id == ScalarFunctionId::kSafeAdd
-                ? Numeric128::Add(l, r)
+                ? Numeric128::Add(nl, nr)
                 : (fn_id == ScalarFunctionId::kSafeSubtract
-                       ? Numeric128::Subtract(l, r)
-                       : Numeric128::Multiply(l, r));
+                       ? Numeric128::Subtract(nl, nr)
+                       : Numeric128::Multiply(nl, nr));
         return res.HasValue() ? Value::Numeric(res.MoveValue()) : Value();
       }
       if (values[0].type == ValueType::kInt64 &&
@@ -7004,85 +6657,35 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                          ? BinaryOperation::kSubtract
                          : BinaryOperation::kMultiply);
           auto res = values[0].TryArithmetic(values[1], arith_op);
-          if (!res.HasValue()) {
+          return res.HasValue() ? res.Value() : Value();
+        }
+        auto safe_int_arith = [&](auto lv, auto rv) -> Value {
+          decltype(lv) out = 0;
+          const bool ovf = fn_id == ScalarFunctionId::kSafeAdd
+                               ? __builtin_add_overflow(lv, rv, &out)
+                               : (fn_id == ScalarFunctionId::kSafeSubtract
+                                      ? __builtin_sub_overflow(lv, rv, &out)
+                                      : __builtin_mul_overflow(lv, rv, &out));
+          if (ovf) {
             return Value();
           }
-          return res.Value();
-        }
+          Value v(static_cast<int64_t>(out));
+          return std::is_unsigned_v<decltype(lv)> ? v.WithUnsigned() : v;
+        };
         if (values[0].IsUnsigned() || values[1].IsUnsigned()) {
-          const auto l = static_cast<uint64_t>(values[0].value.int_value);
-          const auto r = static_cast<uint64_t>(values[1].value.int_value);
-          uint64_t res = 0;
-          if (fn_id == ScalarFunctionId::kSafeAdd) {
-            if (__builtin_add_overflow(l, r, &res)) {
-              return Value();
-            }
-            return Value(static_cast<int64_t>(res)).WithUnsigned();
-          }
-          if (fn_id == ScalarFunctionId::kSafeSubtract) {
-            if (__builtin_sub_overflow(l, r, &res)) {
-              return Value();
-            }
-            return Value(static_cast<int64_t>(res)).WithUnsigned();
-          }
-          if (fn_id == ScalarFunctionId::kSafeMultiply) {
-            if (__builtin_mul_overflow(l, r, &res)) {
-              return Value();
-            }
-            return Value(static_cast<int64_t>(res)).WithUnsigned();
-          }
+          return safe_int_arith(
+              static_cast<uint64_t>(values[0].value.int_value),
+              static_cast<uint64_t>(values[1].value.int_value));
         }
-        const int64_t l = values[0].value.int_value;
-        const int64_t r = values[1].value.int_value;
-        if (fn_id == ScalarFunctionId::kSafeAdd) {
-          int64_t res = 0;
-          if (__builtin_add_overflow(l, r, &res)) {
-            return Value();
-          }
-          return Value(res);
-        }
-        if (fn_id == ScalarFunctionId::kSafeSubtract) {
-          int64_t res = 0;
-          if (__builtin_sub_overflow(l, r, &res)) {
-            return Value();
-          }
-          return Value(res);
-        }
-        if (fn_id == ScalarFunctionId::kSafeMultiply) {
-          int64_t res = 0;
-          if (__builtin_mul_overflow(l, r, &res)) {
-            return Value();
-          }
-          return Value(res);
-        }
+        return safe_int_arith(values[0].value.int_value,
+                              values[1].value.int_value);
       }
-      const double l =
-          values[0].type == ValueType::kNumeric
-              ? values[0].AsNumeric().ToDouble()
-              : (values[0].type == ValueType::kInt64
-                     ? (values[0].IsUnsigned()
-                            ? static_cast<double>(static_cast<uint64_t>(
-                                  values[0].value.int_value))
-                            : static_cast<double>(values[0].value.int_value))
-                     : values[0].value.double_value);
-      const double r =
-          values[1].type == ValueType::kNumeric
-              ? values[1].AsNumeric().ToDouble()
-              : (values[1].type == ValueType::kInt64
-                     ? (values[1].IsUnsigned()
-                            ? static_cast<double>(static_cast<uint64_t>(
-                                  values[1].value.int_value))
-                            : static_cast<double>(values[1].value.int_value))
-                     : values[1].value.double_value);
+      const double l = ValueAsDouble(values[0]);
+      const double r = ValueAsDouble(values[1]);
       const double checked =
           fn_id == ScalarFunctionId::kSafeAdd
               ? l + r
               : (fn_id == ScalarFunctionId::kSafeSubtract ? l - r : l * r);
-      // SAFE_* suppresses the overflow error (finite inputs producing inf), but
-      // must not swallow a NaN/Inf that was already in an input: IEEE
-      // propagation is the answer, not an error to mask (SAFE_ADD(NaN, 1) is
-      // NaN). Mirror the finite-inputs + non-finite-result gate of
-      // TryEvaluateBinary.
       if (std::isfinite(l) && std::isfinite(r) && !std::isfinite(checked)) {
         return Value();
       }
@@ -7386,142 +6989,61 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         return StatusError(StatusCode::kInvalidArgument,
                            "PARSE_TIMESTAMP requires 2 or 3 arguments");
       }
-      if (values[0].IsNull() || values[1].IsNull()) {
-        return Value();
-      }
-      if (values.size() == 3 && values[2].IsNull()) {
+      if (values[0].IsNull() || values[1].IsNull() ||
+          (values.size() == 3 && values[2].IsNull())) {
         return Value();
       }
       std::string fmt = raw_str(values[0]);
-      // T3929: "%Ez" is a glibc-only alias of "%z"; the portable fallback
-      // parser in common/platform/time_format.cpp does not interpret it, so
-      // tm_gmtoff would silently stay 0 there and the third-argument zone
-      // would be overridden only on glibc builds.  Fold "%Ez" into "%z"
-      // before parsing to make the input-offset precedence uniform.
-      {
-        std::string normalized;
-        normalized.reserve(fmt.size());
-        for (size_t i = 0; i < fmt.size(); ++i) {
-          if (fmt[i] != '%') {
-            normalized += fmt[i];
-            continue;
-          }
-          if (i + 1 < fmt.size() && fmt[i + 1] == '%') {
-            normalized += "%%";
-            ++i;
-            continue;
-          }
-          if (i + 2 < fmt.size() && fmt[i + 1] == 'E' && fmt[i + 2] == 'z') {
-            normalized += "%z";
-            i += 2;
-            continue;
-          }
+      // Fold glibc-only "%Ez" into "%z" for uniform offset parsing.
+      std::string normalized;
+      normalized.reserve(fmt.size());
+      for (size_t i = 0; i < fmt.size(); ++i) {
+        if (fmt[i] == '%' && i + 1 < fmt.size() && fmt[i + 1] == '%') {
+          normalized += "%%";
+          ++i;
+        } else if (fmt[i] == '%' && i + 2 < fmt.size() && fmt[i + 1] == 'E' &&
+                   fmt[i + 2] == 'z') {
+          normalized += "%z";
+          i += 2;
+        } else {
           normalized += fmt[i];
         }
-        fmt = std::move(normalized);
       }
-      std::string input = raw_str(values[1]);
+      fmt = std::move(normalized);
+      const std::string input = raw_str(values[1]);
       struct tm tm = {};
-      tm.tm_year = 70;  // BigQuery: unspecified fields start at 1970-01-01.
-      tm.tm_mon = 0;
-      tm.tm_mday = 1;
+      CivilTime ct;
       bool saw_epoch = false;
-      const char* parsed_end =
-          ParseTimeWithUtcEpoch(input.c_str(), fmt.c_str(), &tm, &saw_epoch);
-      // Every input byte must have a matching format element; trailing garbage
-      // is an error, not a silently accepted parse (matches PARSE_DATE).
-      if (parsed_end == nullptr || *parsed_end != '\0') {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "PARSE_TIMESTAMP failed for: " + input);
-      }
-      // A "%z" specifier (and its "%Ez" alias, already folded above by
-      // T3929) records the input's own offset in tm_gmtoff; use it instead
-      // of the default/third-argument zone, matching the TIMESTAMP literal
-      // route and GoogleSQL.
+      RETURN_IF_FAIL(ParseCivilDateTimeFields(input, fmt, &ct, &tm, &saw_epoch,
+                                              "PARSE_TIMESTAMP"));
       bool has_zone_directive = false;
       for (size_t i = 0; i + 1 < fmt.size(); ++i) {
-        if (fmt[i] == '%') {
-          if (fmt[++i] == 'z') {
-            has_zone_directive = true;
-            break;
-          }
+        if (fmt[i] == '%' && fmt[++i] == 'z') {
+          has_zone_directive = true;
+          break;
         }
       }
-      CivilTime ct;
-      ct.year = tm.tm_year + 1900;
-      ct.month = tm.tm_mon + 1;
-      ct.day = tm.tm_mday;
-      ct.hour = tm.tm_hour;
-      ct.minute = tm.tm_min;
-      ct.second = tm.tm_sec;
-      if (ct.year < 1 || ct.year > 9999 || ct.month < 1 || ct.month > 12 ||
-          ct.day < 1 || ct.day > 31 || ct.hour < 0 || ct.hour > 23 ||
-          ct.minute < 0 || ct.minute > 59 || ct.second < 0 || ct.second > 60) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "PARSE_TIMESTAMP failed for: " + input);
-      }
-      const std::chrono::year_month_day parsed_ymd{
-          std::chrono::year{ct.year},
-          std::chrono::month{static_cast<unsigned>(ct.month)},
-          std::chrono::day{static_cast<unsigned>(ct.day)}};
-      if (!parsed_ymd.ok()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "PARSE_TIMESTAMP failed for: " + input);
-      }
-      // Resolve the zone offset AT the parsed civil time. Passing nullptr made
-      // ParseTimeZoneOffset assume 2000-01-01, so a DST-observing zone applied
-      // standard time to a summer date and UTC conversion was off by an hour.
       int tz_offset_sec = 0;
       if (saw_epoch) {
         if (values.size() == 3) {
-          // Validate the explicit timezone argument even though %s denotes a
-          // timezone-independent UTC instant.
-          ASSIGN_OR_RETURN(int, parsed_zone_offset,
+          ASSIGN_OR_RETURN(int, unused_tz,
                            (ParseTimeZoneOffset(raw_str(values[2]), &ct)));
-          (void)parsed_zone_offset;
+          (void)unused_tz;
         }
-        tz_offset_sec = 0;
       } else if (has_zone_directive) {
         tz_offset_sec = static_cast<int>(platform::TmGmtoff(&tm));
-      } else if (values.size() == 3) {
-        ASSIGN_OR_RETURN(int, parsed_zone_offset,
-                         (ParseTimeZoneOffset(raw_str(values[2]), &ct)));
-        tz_offset_sec = parsed_zone_offset;
       } else {
-        ASSIGN_OR_RETURN(int, parsed_zone_offset,
-                         (ParseTimeZoneOffset(GetDefaultTimeZone(), &ct)));
-        tz_offset_sec = parsed_zone_offset;
-      }
-      ct = ShiftCivilTimeHours(ct, -tz_offset_sec / 3600);
-      int rem_mins = (tz_offset_sec % 3600) / 60;
-      const int rem_secs = tz_offset_sec % 60;
-      if (rem_secs != 0) {
-        int total_s = ct.second - rem_secs;
-        if (total_s < 0) {
-          ct.second = total_s + 60;
-          --ct.minute;
-        } else if (total_s >= 60) {
-          ct.second = total_s - 60;
-          ++ct.minute;
-        } else {
-          ct.second = total_s;
-        }
-      }
-      if (rem_mins != 0 || ct.minute < 0 || ct.minute >= 60) {
-        int total_m = ct.minute - rem_mins;
-        if (total_m >= 60) {
-          ct.minute = total_m - 60;
-          ct = ShiftCivilTimeHours(ct, 1);
-        } else if (total_m < 0) {
-          ct.minute = total_m + 60;
-          ct = ShiftCivilTimeHours(ct, -1);
-        } else {
-          ct.minute = total_m;
-        }
+        const std::string tz_str =
+            values.size() == 3 ? raw_str(values[2]) : GetDefaultTimeZone();
+        ASSIGN_OR_RETURN(int, parsed_tz, (ParseTimeZoneOffset(tz_str, &ct)));
+        tz_offset_sec = parsed_tz;
       }
       if (ct.second == 60) {
         ct.second = 59;
         ct = ShiftCivilTimeSeconds(ct, 1);
+      }
+      if (tz_offset_sec != 0) {
+        ct = ShiftCivilTimeSeconds(ct, -int64_t{tz_offset_sec});
       }
       if (ct.year < 1 || ct.year > 9999) {
         return StatusError(StatusCode::kInvalidArgument,
@@ -7537,41 +7059,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       if (values[0].IsNull() || values[1].IsNull()) {
         return Value();
       }
-      std::string fmt = raw_str(values[0]);
-      std::string input = raw_str(values[1]);
+      const std::string fmt = raw_str(values[0]);
+      const std::string input = raw_str(values[1]);
       struct tm tm = {};
-      tm.tm_year = 70;  // BigQuery: unspecified fields start at 1970-01-01.
-      tm.tm_mon = 0;
-      tm.tm_mday = 1;
-      const char* parsed_end =
-          ParseTimeWithUtcEpoch(input.c_str(), fmt.c_str(), &tm, nullptr);
-      // Every input byte must have a matching format element; trailing
-      // garbage is an error (matches PARSE_DATE / PARSE_TIMESTAMP).
-      if (parsed_end == nullptr || *parsed_end != '\0') {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "PARSE_DATETIME failed for: " + input);
-      }
       CivilTime ct;
-      ct.year = tm.tm_year + 1900;
-      ct.month = tm.tm_mon + 1;
-      ct.day = tm.tm_mday;
-      ct.hour = tm.tm_hour;
-      ct.minute = tm.tm_min;
-      ct.second = tm.tm_sec;
-      if (ct.year < 1 || ct.year > 9999 || ct.month < 1 || ct.month > 12 ||
-          ct.day < 1 || ct.day > 31 || ct.hour < 0 || ct.hour > 23 ||
-          ct.minute < 0 || ct.minute > 59 || ct.second < 0 || ct.second > 60) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "PARSE_DATETIME failed for: " + input);
-      }
-      const std::chrono::year_month_day parsed_ymd{
-          std::chrono::year{ct.year},
-          std::chrono::month{static_cast<unsigned>(ct.month)},
-          std::chrono::day{static_cast<unsigned>(ct.day)}};
-      if (!parsed_ymd.ok()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "PARSE_DATETIME failed for: " + input);
-      }
+      RETURN_IF_FAIL(ParseCivilDateTimeFields(input, fmt, &ct, &tm, nullptr,
+                                              "PARSE_DATETIME"));
       if (ct.second == 60) {
         ct.second = 59;
         ct = ShiftCivilTimeSeconds(ct, 1);
@@ -7707,24 +7200,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                            "TIME_TRUNC requires a non-null part");
       }
       ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(values[0])));
-      std::string unit = raw_str(values[1]);
-      for (char& c : unit) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      }
-      if (unit == "hour" || unit == "hours") {
-        ct.minute = 0;
-        ct.second = 0;
-        ct.subsecond_nanos = 0;
-      } else if (unit == "minute" || unit == "minutes") {
-        ct.second = 0;
-        ct.subsecond_nanos = 0;
-      } else if (unit == "second" || unit == "seconds") {
-        ct.subsecond_nanos = 0;
-      } else if (unit == "millisecond" || unit == "milliseconds") {
-        ct.subsecond_nanos = (ct.subsecond_nanos / 1'000'000) * 1'000'000;
-      } else if (unit == "microsecond" || unit == "microseconds") {
-        ct.subsecond_nanos = (ct.subsecond_nanos / 1'000) * 1'000;
-      } else {
+      const std::string unit = AsciiToLower(raw_str(values[1]));
+      if (!TruncateCivilSubDay(&ct, unit) || unit == "nanosecond" ||
+          unit == "nanoseconds") {
         return StatusError(StatusCode::kInvalidArgument,
                            "TIME_TRUNC unsupported part: " + unit);
       }
@@ -8187,21 +7665,14 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         return Value();
       }
       auto numeric = [](const Value& v) -> StatusOr<double> {
-        if (v.type == ValueType::kInt64) {
-          if (v.IsUnsigned()) {
-            return static_cast<double>(
-                static_cast<uint64_t>(v.value.int_value));
-          }
-          return static_cast<double>(v.value.int_value);
+        if (v.type != ValueType::kInt64 && v.type != ValueType::kDouble) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "GENERATE_ARRAY requires numeric arguments");
         }
-        if (v.type == ValueType::kDouble) {
-          return v.value.double_value;
-        }
-        return StatusError(StatusCode::kInvalidArgument,
-                           "GENERATE_ARRAY requires numeric arguments");
+        return ValueAsDouble(v);
       };
-      ASSIGN_OR_RETURN(double, start, (numeric(values[0])));
-      ASSIGN_OR_RETURN(double, end, (numeric(values[1])));
+      ASSIGN_OR_RETURN(double, start, numeric(values[0]));
+      ASSIGN_OR_RETURN(double, end, numeric(values[1]));
       ASSIGN_OR_RETURN(
           double, step,
           (values.size() == 3 ? numeric(values[2]) : StatusOr<double>(1.0)));
@@ -8217,86 +7688,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           values[0].type == ValueType::kDouble ||
           values[1].type == ValueType::kDouble ||
           (values.size() == 3 && values[2].type == ValueType::kDouble);
-      bool saw_uint = false;
-      for (const Value& v : values) {
-        if (v.IsUnsigned()) {
-          saw_uint = true;
-        }
-      }
-      constexpr size_t kMaxGeneratedElements = 1'000'000;
+      const bool saw_uint = std::ranges::any_of(
+          values, [](const Value& v) { return v.IsUnsigned(); });
       if (!saw_double) {
         const Value step_value = values.size() == 3 ? values[2] : Value(1);
         const bool descending =
             !step_value.IsUnsigned() && step_value.value.int_value < 0;
-        const std::string element_type = saw_uint ? "UINT64" : "INT64";
-        // A double loses integer precision above 2^53 and can round INT64_MAX
-        // or UINT64_MAX out of range. Keep every integer operation exact and
-        // stop when the next step would leave the representable domain.
-        const auto generate = [&](auto current, auto stop,
-                                  auto stride) -> StatusOr<Value> {
-          using Integer = decltype(current);
-          if ((descending ? current >= stop : current <= stop) && stride != 0) {
-            if constexpr (std::is_unsigned_v<Integer>) {
-              const uint64_t diff =
-                  descending ? (current - stop) : (stop - current);
-              const uint64_t abs_stride = descending
-                                              ? (uint64_t{0} - stride)
-                                              : static_cast<uint64_t>(stride);
-              if (abs_stride != 0 &&
-                  diff / abs_stride >= kMaxGeneratedElements) {
-                return StatusError(
-                    StatusCode::kInvalidArgument,
-                    "GENERATE_ARRAY generated too many elements");
-              }
-            } else {
-              const platform::Int128 diff =
-                  descending ? (static_cast<platform::Int128>(current) -
-                                static_cast<platform::Int128>(stop))
-                             : (static_cast<platform::Int128>(stop) -
-                                static_cast<platform::Int128>(current));
-              const platform::Int128 abs_stride =
-                  descending ? -static_cast<platform::Int128>(stride)
-                             : static_cast<platform::Int128>(stride);
-              if (abs_stride > 0 &&
-                  diff / abs_stride >=
-                      static_cast<platform::Int128>(kMaxGeneratedElements)) {
-                return StatusError(
-                    StatusCode::kInvalidArgument,
-                    "GENERATE_ARRAY generated too many elements");
-              }
-            }
-          }
-          std::vector<Value> elements;
-          while (descending ? current >= stop : current <= stop) {
-            if (elements.size() == kMaxGeneratedElements) {
-              return StatusError(StatusCode::kInvalidArgument,
-                                 "GENERATE_ARRAY generated too many elements");
-            }
-            Value element(static_cast<int64_t>(current));
-            if (saw_uint) {
-              element.SetUnsigned();
-            }
-            elements.push_back(std::move(element));
-            if (current == stop) {
-              break;
-            }
-            Integer next = 0;
-            bool overflow = false;
-            if constexpr (std::is_unsigned_v<Integer>) {
-              overflow = descending
-                             ? __builtin_sub_overflow(
-                                   current, Integer{0} - stride, &next)
-                             : __builtin_add_overflow(current, stride, &next);
-            } else {
-              overflow = __builtin_add_overflow(current, stride, &next);
-            }
-            if (overflow) {
-              break;
-            }
-            current = next;
-          }
-          return Value::Array(std::move(elements), element_type);
-        };
         if (saw_uint) {
           for (size_t i = 0; i < 2; ++i) {
             if (!values[i].IsUnsigned() && values[i].value.int_value < 0) {
@@ -8305,45 +7702,20 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                   "GENERATE_ARRAY UINT64 bounds must be nonnegative");
             }
           }
-          return generate(static_cast<uint64_t>(values[0].value.int_value),
-                          static_cast<uint64_t>(values[1].value.int_value),
-                          static_cast<uint64_t>(step_value.value.int_value));
+          return GenerateIntegralSequence(
+              static_cast<uint64_t>(values[0].value.int_value),
+              static_cast<uint64_t>(values[1].value.int_value),
+              static_cast<uint64_t>(step_value.value.int_value), descending,
+              "UINT64", "GENERATE_ARRAY", /*check_end_past=*/false);
         }
-        return generate(values[0].value.int_value, values[1].value.int_value,
-                        step_value.value.int_value);
+        return GenerateIntegralSequence(
+            values[0].value.int_value, values[1].value.int_value,
+            step_value.value.int_value, descending, "INT64", "GENERATE_ARRAY",
+            /*check_end_past=*/false);
       }
-
-      if ((step > 0 && start > end) || (step < 0 && start < end)) {
-        return Value::Array({}, "DOUBLE");
-      }
-      if (std::isfinite(start) && std::isfinite(end) && std::isfinite(step)) {
-        if (start != end && (start + step) == start) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "GENERATE_ARRAY generated too many elements");
-        }
-        const double approx_steps = (end - start) / step;
-        if (std::isfinite(approx_steps) &&
-            approx_steps > static_cast<double>(kMaxGeneratedElements) * 2.0) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "GENERATE_ARRAY generated too many elements");
-        }
-      }
-
-      std::vector<Value> elements;
-      // Repeated addition (not start + i*step) is the observable contract:
-      // an integer-bound rewrite changes accumulated FP results element-wise.
-      for (double value = start; (step > 0 ? value <= end : value >= end);
-           value += step) {  // NOLINT(cert-flp30-c)
-        if (elements.size() == kMaxGeneratedElements) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "GENERATE_ARRAY generated too many elements");
-        }
-        elements.emplace_back(value);
-        if (value == end || !std::isfinite(value + step)) {
-          break;
-        }
-      }
-      return Value::Array(std::move(elements), "DOUBLE");
+      return GenerateDoubleSequence(start, end, step, "GENERATE_ARRAY",
+                                    /*check_approx_steps=*/true,
+                                    /*stop_on_stall=*/false);
     }
     case ScalarFunctionId::kGenerateSeries: {
       if (values.size() < 2 || values.size() > 3) {
@@ -8369,17 +7741,16 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                            "GENERATE_SERIES requires numeric arguments");
       }
       if (integral) {
-        constexpr size_t kMaxGeneratedElements = 1'000'000;
-        bool saw_uint = false;
-        for (const Value& v : values) {
-          if (v.IsUnsigned()) {
-            saw_uint = true;
-          }
+        const bool saw_uint = std::ranges::any_of(
+            values, [](const Value& v) { return v.IsUnsigned(); });
+        const Value step_val = values.size() == 3 ? values[2] : Value(1);
+        const auto step_raw = static_cast<uint64_t>(step_val.value.int_value);
+        if (step_raw == 0) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "GENERATE_SERIES step must be non-zero");
         }
-        // UINT64 bounds must keep their unsigned bit pattern; reinterpreting
-        // them as int64 produced [-1] for 2^64-1 (the sister GENERATE_ARRAY
-        // already handles this). Mirror that arm exactly, including exact
-        // uint64 stepping and the UINT64 element type.
+        const bool descending =
+            !step_val.IsUnsigned() && step_val.value.int_value < 0;
         if (saw_uint) {
           for (size_t i = 0; i < 2; ++i) {
             if (!values[i].IsUnsigned() && values[i].value.int_value < 0) {
@@ -8388,112 +7759,20 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                   "GENERATE_SERIES UINT64 bounds must be nonnegative");
             }
           }
-          const Value step_val = values.size() == 3 ? values[2] : Value(1);
-          const bool descending =
-              !step_val.IsUnsigned() && step_val.value.int_value < 0;
-          const auto begin = static_cast<uint64_t>(values[0].value.int_value);
-          const auto end = static_cast<uint64_t>(values[1].value.int_value);
-          const auto step = static_cast<uint64_t>(step_val.value.int_value);
-          if (step == 0) {
-            return StatusError(StatusCode::kInvalidArgument,
-                               "GENERATE_SERIES step must be non-zero");
-          }
-          if ((!descending && begin > end) || (descending && begin < end)) {
-            return Value::Array({}, "UINT64");
-          }
-          const uint64_t diff = descending ? (begin - end) : (end - begin);
-          const uint64_t abs_step = descending ? (uint64_t{0} - step) : step;
-          if (abs_step != 0 && diff / abs_step >= kMaxGeneratedElements) {
-            return StatusError(StatusCode::kInvalidArgument,
-                               "GENERATE_SERIES generated too many elements");
-          }
-          std::vector<Value> elements;
-          uint64_t current = begin;
-          while (descending ? current >= end : current <= end) {
-            if (elements.size() == kMaxGeneratedElements) {
-              return StatusError(StatusCode::kInvalidArgument,
-                                 "GENERATE_SERIES generated too many elements");
-            }
-            Value element(static_cast<int64_t>(current));
-            element.SetUnsigned();
-            elements.push_back(std::move(element));
-            if (current == end) {
-              break;
-            }
-            uint64_t next = 0;
-            const bool overflow =
-                descending ? __builtin_sub_overflow(current, abs_step, &next)
-                           : __builtin_add_overflow(current, step, &next);
-            if (overflow) {
-              break;
-            }
-            current = next;
-          }
-          return Value::Array(std::move(elements), "UINT64");
+          return GenerateIntegralSequence(
+              static_cast<uint64_t>(values[0].value.int_value),
+              static_cast<uint64_t>(values[1].value.int_value), step_raw,
+              descending, "UINT64", "GENERATE_SERIES",
+              /*check_end_past=*/false);
         }
-        // Keep integer stepping exact near INT64 boundaries (the double loop
-        // loses precision well below them).
-        const int64_t begin = values[0].value.int_value;
-        const int64_t end = values[1].value.int_value;
-        const int64_t step =
-            values.size() == 3 ? values[2].value.int_value : int64_t{1};
-        if (step == 0) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "GENERATE_SERIES step must be non-zero");
-        }
-        if ((step > 0 && begin > end) || (step < 0 && begin < end)) {
-          return Value::Array({}, "INT64");
-        }
-        const platform::Int128 diff =
-            step > 0 ? (static_cast<platform::Int128>(end) -
-                        static_cast<platform::Int128>(begin))
-                     : (static_cast<platform::Int128>(begin) -
-                        static_cast<platform::Int128>(end));
-        const platform::Int128 abs_step =
-            step > 0 ? static_cast<platform::Int128>(step)
-                     : -static_cast<platform::Int128>(step);
-        if (abs_step > 0 && diff / abs_step >= static_cast<platform::Int128>(
-                                                   kMaxGeneratedElements)) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "GENERATE_SERIES generated too many elements");
-        }
-        std::vector<Value> elements;
-        elements.reserve(static_cast<size_t>(diff / abs_step) + 1);
-        for (int64_t current = begin;;) {
-          if (elements.size() == kMaxGeneratedElements) {
-            return StatusError(StatusCode::kInvalidArgument,
-                               "GENERATE_SERIES generated too many elements");
-          }
-          elements.emplace_back(current);
-          if (current == end) {
-            break;
-          }
-          int64_t next = 0;
-          if (__builtin_add_overflow(current, step, &next)) {
-            break;
-          }
-          current = next;
-          if ((step > 0 && current > end) || (step < 0 && current < end)) {
-            break;
-          }
-        }
-        return Value::Array(std::move(elements), "INT64");
+        return GenerateIntegralSequence(
+            values[0].value.int_value, values[1].value.int_value,
+            step_val.value.int_value, descending, "INT64", "GENERATE_SERIES",
+            /*check_end_past=*/true);
       }
-      const auto number = [](const Value& value) {
-        if (value.type == ValueType::kDouble) {
-          return value.value.double_value;
-        }
-        // An unsigned INT64 shares the signed bit pattern; read it as uint64
-        // so UINT64_MAX becomes ~1.8e19 rather than -1.0.
-        if (value.IsUnsigned()) {
-          return static_cast<double>(
-              static_cast<uint64_t>(value.value.int_value));
-        }
-        return static_cast<double>(value.value.int_value);
-      };
-      const double begin = number(values[0]);
-      const double end = number(values[1]);
-      const double step = values.size() == 3 ? number(values[2]) : 1.0;
+      const double begin = ValueAsDouble(values[0]);
+      const double end = ValueAsDouble(values[1]);
+      const double step = values.size() == 3 ? ValueAsDouble(values[2]) : 1.0;
       if (!std::isfinite(begin) || !std::isfinite(end) ||
           !std::isfinite(step) || step == 0.0) {
         return StatusError(
@@ -8501,30 +7780,9 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
             "GENERATE_SERIES step and bounds must be finite; step must be "
             "non-zero");
       }
-      if ((step > 0 && begin > end) || (step < 0 && begin < end)) {
-        return Value::Array({}, "DOUBLE");
-      }
-      constexpr size_t kMaxGeneratedElements = 1'000'000;
-      if (begin != end && (begin + step) == begin) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "GENERATE_SERIES generated too many elements");
-      }
-      std::vector<Value> elements;
-      // Repeated addition (not start + i*step) is the observable contract;
-      // an integer-bound rewrite changes accumulated FP results.
-      for (double current = begin; (step > 0 ? current <= end : current >= end);
-           current += step) {  // NOLINT(cert-flp30-c) - float semantics pinned
-        if (elements.size() == kMaxGeneratedElements) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "GENERATE_SERIES generated too many elements");
-        }
-        elements.emplace_back(current);
-        if (current == end || !std::isfinite(current + step) ||
-            (current + step) == current) {
-          break;
-        }
-      }
-      return Value::Array(std::move(elements), "DOUBLE");
+      return GenerateDoubleSequence(begin, end, step, "GENERATE_SERIES",
+                                    /*check_approx_steps=*/false,
+                                    /*stop_on_stall=*/true);
     }
     case ScalarFunctionId::kGenerateDateArray: {
       if (values.size() < 2 || values.size() > 3) {
@@ -9100,114 +8358,60 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         if (fn_id == ScalarFunctionId::kExtractNanosecond) {
           return Value(ct.subsecond_nanos);
         }
-        if (fn_id == ScalarFunctionId::kExtractWeek) {
-          const std::chrono::year_month_day ymd{
-              std::chrono::year{ct.year},
-              std::chrono::month{static_cast<unsigned>(ct.month)},
-              std::chrono::day{static_cast<unsigned>(ct.day)}};
-          const std::chrono::sys_days sd{ymd};
-          const std::chrono::year_month_day year_start{
-              std::chrono::year{ct.year}, std::chrono::month{1},
-              std::chrono::day{1}};
-          const int start_wd = static_cast<int>(std::chrono::weekday{
-              std::chrono::sys_days{year_start}}.c_encoding());
-          const int yday = static_cast<int>(
-              (sd - std::chrono::sys_days{year_start}).count());
-          const int first_sunday = (7 - start_wd) % 7;
-          const int week_num =
-              yday < first_sunday ? 0 : (((yday - first_sunday) / 7) + 1);
-          return Value(static_cast<int64_t>(week_num));
-        }
-        if (fn_id == ScalarFunctionId::kExtractWeekWithParam) {
-          static const std::unordered_map<std::string_view, int>
-              kIsoWeekdayByName = {{"sunday", 7},   {"monday", 1},
-                                   {"tuesday", 2},  {"wednesday", 3},
-                                   {"thursday", 4}, {"friday", 5},
-                                   {"saturday", 6}};
-          const std::string_view weekday =
-              name_view.substr(sizeof("extract_week(") - 1,
-                               name_view.size() - sizeof("extract_week("));
-          const auto iso = kIsoWeekdayByName.find(weekday);
-          if (iso == kIsoWeekdayByName.end()) {
-            return StatusError(
-                StatusCode::kInvalidArgument,
-                "unsupported EXTRACT part " + std::string(name_view));
+        if (fn_id == ScalarFunctionId::kExtractWeek ||
+            fn_id == ScalarFunctionId::kExtractWeekWithParam) {
+          int start_iso = 7;
+          if (fn_id == ScalarFunctionId::kExtractWeekWithParam) {
+            const std::string_view weekday =
+                name_view.substr(sizeof("extract_week(") - 1,
+                                 name_view.size() - sizeof("extract_week("));
+            start_iso =
+                ResolveWeekStartIso("week(" + std::string(weekday) + ")");
+            if (start_iso < 0) {
+              return StatusError(
+                  StatusCode::kInvalidArgument,
+                  "unsupported EXTRACT part " + std::string(name_view));
+            }
           }
-          const std::chrono::year_month_day ymd{
-              std::chrono::year{ct.year},
-              std::chrono::month{static_cast<unsigned>(ct.month)},
-              std::chrono::day{static_cast<unsigned>(ct.day)}};
-          const std::chrono::sys_days sd{ymd};
-          const std::chrono::year_month_day year_start{
+          const std::chrono::sys_days sd = CivilTimeToSysDays(ct);
+          const std::chrono::sys_days year_start{std::chrono::year_month_day{
               std::chrono::year{ct.year}, std::chrono::month{1},
-              std::chrono::day{1}};
-          const int jan1_iso = static_cast<int>(std::chrono::weekday{
-              std::chrono::sys_days{year_start}}.iso_encoding());
-          const int first_start = (iso->second - jan1_iso + 7) % 7;
-          const int yday = static_cast<int>(
-              (sd - std::chrono::sys_days{year_start}).count());
-          const int week_num =
-              yday < first_start ? 0 : (((yday - first_start) / 7) + 1);
-          return Value(static_cast<int64_t>(week_num));
+              std::chrono::day{1}}};
+          const int jan1_iso =
+              static_cast<int>(std::chrono::weekday{year_start}.iso_encoding());
+          const int first_start = (start_iso - jan1_iso + 7) % 7;
+          const int yday = static_cast<int>((sd - year_start).count());
+          return Value(static_cast<int64_t>(
+              yday < first_start ? 0 : (((yday - first_start) / 7) + 1)));
         }
         if (fn_id == ScalarFunctionId::kExtractDayofweek) {
-          const std::chrono::year_month_day ymd{
-              std::chrono::year{ct.year},
-              std::chrono::month{static_cast<unsigned>(ct.month)},
-              std::chrono::day{static_cast<unsigned>(ct.day)}};
           const int wd = static_cast<int>(
-              std::chrono::weekday{std::chrono::sys_days{ymd}}.c_encoding());
+              std::chrono::weekday{CivilTimeToSysDays(ct)}.c_encoding());
           return Value(static_cast<int64_t>(wd + 1));
         }
         if (fn_id == ScalarFunctionId::kExtractWeekday) {
-          const std::chrono::year_month_day ymd{
-              std::chrono::year{ct.year},
-              std::chrono::month{static_cast<unsigned>(ct.month)},
-              std::chrono::day{static_cast<unsigned>(ct.day)}};
           const int wd = static_cast<int>(
-              std::chrono::weekday{std::chrono::sys_days{ymd}}.iso_encoding());
+              std::chrono::weekday{CivilTimeToSysDays(ct)}.iso_encoding());
           return Value(static_cast<int64_t>(wd));
         }
         if (fn_id == ScalarFunctionId::kExtractDayofyear) {
-          const std::chrono::year_month_day ymd{
-              std::chrono::year{ct.year},
-              std::chrono::month{static_cast<unsigned>(ct.month)},
-              std::chrono::day{static_cast<unsigned>(ct.day)}};
-          const std::chrono::year_month_day year_start{
+          const std::chrono::sys_days year_start{std::chrono::year_month_day{
               std::chrono::year{ct.year}, std::chrono::month{1},
-              std::chrono::day{1}};
-          const int yday = static_cast<int>((std::chrono::sys_days{ymd} -
-                                             std::chrono::sys_days{year_start})
-                                                .count()) +
-                           1;
-          return Value(static_cast<int64_t>(yday));
+              std::chrono::day{1}}};
+          return Value(static_cast<int64_t>(
+              (CivilTimeToSysDays(ct) - year_start).count() + 1));
         }
         if (fn_id == ScalarFunctionId::kExtractIsoyear ||
             fn_id == ScalarFunctionId::kExtractIsoweek) {
-          const std::chrono::year_month_day ymd{
-              std::chrono::year{ct.year},
-              std::chrono::month{static_cast<unsigned>(ct.month)},
-              std::chrono::day{static_cast<unsigned>(ct.day)}};
-          const std::chrono::sys_days sd{ymd};
-          const int iso_wd =
-              static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
-          const std::chrono::sys_days thu = sd + std::chrono::days{4 - iso_wd};
-          const std::chrono::year_month_day thu_ymd{thu};
-          const int isoyear = int(thu_ymd.year());
+          const std::chrono::sys_days sd = CivilTimeToSysDays(ct);
+          int isoyear = 0;
+          const std::chrono::sys_days first_mon =
+              IsoYearFirstMonday(sd, &isoyear);
           if (fn_id == ScalarFunctionId::kExtractIsoyear) {
             return Value(static_cast<int64_t>(isoyear));
           }
-          const std::chrono::year_month_day iso_start{
-              std::chrono::year{isoyear}, std::chrono::month{1},
-              std::chrono::day{4}};
-          const int start_iso_wd = static_cast<int>(std::chrono::weekday{
-              std::chrono::sys_days{iso_start}}.iso_encoding());
-          const std::chrono::sys_days first_mon =
-              std::chrono::sys_days{iso_start} -
-              std::chrono::days{start_iso_wd - 1};
-          const int isoweek =
-              (static_cast<int>((sd - first_mon).count()) / 7) + 1;
-          return Value(static_cast<int64_t>(isoweek));
+          return Value(
+              static_cast<int64_t>(((sd - first_mon).count() / 7) + 1));
         }
         std::string field(name_view.substr(sizeof("extract_") - 1));
         for (char& ch : field) {
@@ -9321,10 +8525,19 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                                (ParseTimeZoneOffset(zone, &ct_parsed)));
               tz_offset_sec = parsed_tz;
             }
-            if (values.size() == 2) {
-              std::string tz2 = raw_str(values[1]);
-              ASSIGN_OR_RETURN(int, tz2_sec,
-                               (ParseTimeZoneOffset(tz2, &ct_parsed)));
+            if (values.size() == 2 || has_tz) {
+              int target_tz_sec = 0;
+              if (values.size() == 2) {
+                ASSIGN_OR_RETURN(
+                    int, tz2_sec,
+                    (ParseTimeZoneOffset(raw_str(values[1]), &ct_parsed)));
+                target_tz_sec = tz2_sec;
+              } else {
+                ASSIGN_OR_RETURN(
+                    int, default_tz_sec,
+                    (ParseTimeZoneOffset(GetDefaultTimeZone(), &ct_parsed)));
+                target_tz_sec = default_tz_sec;
+              }
               struct tm t = {};
               t.tm_year = Y - 1900;
               t.tm_mon = M - 1;
@@ -9333,37 +8546,17 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
               t.tm_min = m;
               t.tm_sec = static_cast<int>(sec);
               const int64_t epoch =
-                  platform::TimeGm(&t) - tz_offset_sec + tz2_sec;
+                  platform::TimeGm(&t) - tz_offset_sec + target_tz_sec;
               struct tm target = {};
               platform::GmTime(epoch, &target);
-              std::chrono::year_month_day ymd{
-                  std::chrono::year{target.tm_year + 1900},
-                  std::chrono::month{static_cast<unsigned>(target.tm_mon + 1)},
-                  std::chrono::day{static_cast<unsigned>(target.tm_mday)}};
-              return Value::DateFromDays(
-                  std::chrono::sys_days{ymd}.time_since_epoch().count());
-            }
-            if (has_tz) {
-              ASSIGN_OR_RETURN(
-                  int, default_tz_sec,
-                  (ParseTimeZoneOffset(GetDefaultTimeZone(), &ct_parsed)));
-              struct tm t = {};
-              t.tm_year = Y - 1900;
-              t.tm_mon = M - 1;
-              t.tm_mday = D;
-              t.tm_hour = h;
-              t.tm_min = m;
-              t.tm_sec = static_cast<int>(sec);
-              const int64_t epoch =
-                  platform::TimeGm(&t) - tz_offset_sec + default_tz_sec;
-              struct tm target = {};
-              platform::GmTime(epoch, &target);
-              std::chrono::year_month_day ymd{
-                  std::chrono::year{target.tm_year + 1900},
-                  std::chrono::month{static_cast<unsigned>(target.tm_mon + 1)},
-                  std::chrono::day{static_cast<unsigned>(target.tm_mday)}};
-              return Value::DateFromDays(
-                  std::chrono::sys_days{ymd}.time_since_epoch().count());
+              return Value::DateFromDays(std::chrono::sys_days{
+                  std::chrono::year_month_day{
+                      std::chrono::year{target.tm_year + 1900},
+                      std::chrono::month{
+                          static_cast<unsigned>(target.tm_mon + 1)},
+                      std::chrono::day{static_cast<unsigned>(target.tm_mday)}}}
+                                             .time_since_epoch()
+                                             .count());
             }
           }
         }
@@ -9403,10 +8596,7 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         ASSIGN_OR_RETURN(int, tz_offset_sec,
                          (ParseTimeZoneOffset(arg1_str, &ct, /*at_utc=*/true)));
         if (tz_offset_sec != 0) {
-          platform::Int128 ns =
-              CivilTimeToNanos(ct) +
-              (static_cast<platform::Int128>(tz_offset_sec) * 1000000000);
-          ct = NanosToCivilTime(ns);
+          ct = ShiftCivilTimeSeconds(ct, int64_t{tz_offset_sec});
         }
         return Value(FormatCivilTime(ct));
       }
@@ -9554,14 +8744,11 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
       }
       if (values.size() == 2) {
         ASSIGN_OR_RETURN(CivilTime, ct, (TryValueToCivilTime(values[0])));
-        std::string tz_str = raw_str(values[1]);
-        ASSIGN_OR_RETURN(int, tz_offset_sec,
-                         (ParseTimeZoneOffset(tz_str, &ct, /*at_utc=*/true)));
+        ASSIGN_OR_RETURN(
+            int, tz_offset_sec,
+            (ParseTimeZoneOffset(raw_str(values[1]), &ct, /*at_utc=*/true)));
         if (tz_offset_sec != 0) {
-          platform::Int128 ns =
-              CivilTimeToNanos(ct) +
-              (static_cast<platform::Int128>(tz_offset_sec) * 1000000000);
-          ct = NanosToCivilTime(ns);
+          ct = ShiftCivilTimeSeconds(ct, int64_t{tz_offset_sec});
         }
         return Value(FormatCivilTimeOfDay(ct));
       }
@@ -9808,89 +8995,26 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
                                           (ct1.month - ct2.month)));
       }
       if (unit == "isoyear" || unit == "isoyears") {
-        const auto iso_year_of = [](const CivilTime& ct) {
-          std::chrono::year_month_day ymd{
-              std::chrono::year{ct.year},
-              std::chrono::month{static_cast<unsigned>(ct.month)},
-              std::chrono::day{static_cast<unsigned>(ct.day)}};
-          const std::chrono::sys_days sd{ymd};
-          const int wd =
-              static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
-          const std::chrono::sys_days thu = sd + std::chrono::days{4 - wd};
-          return static_cast<int>(std::chrono::year_month_day{thu}.year());
-        };
-        return Value(static_cast<int64_t>(iso_year_of(ct1) - iso_year_of(ct2)));
+        int iy1 = 0, iy2 = 0;
+        (void)IsoYearFirstMonday(CivilTimeToSysDays(ct1), &iy1);
+        (void)IsoYearFirstMonday(CivilTimeToSysDays(ct2), &iy2);
+        return Value(static_cast<int64_t>(iy1 - iy2));
       }
       auto trunc_to_unit = [](CivilTime ct, std::string_view u) -> CivilTime {
-        if (u == "week" || u == "weeks") {
-          std::chrono::year_month_day ymd{
-              std::chrono::year{ct.year},
-              std::chrono::month{static_cast<unsigned>(ct.month)},
-              std::chrono::day{static_cast<unsigned>(ct.day)}};
-          std::chrono::sys_days sd{ymd};
-          int wd = static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
-          int days_back = (wd == 7) ? 0 : wd;
-          std::chrono::sys_days week_start = sd - std::chrono::days{days_back};
-          std::chrono::year_month_day res_ymd{week_start};
-          ct.year = int(res_ymd.year());
-          ct.month = static_cast<int>(static_cast<unsigned>(res_ymd.month()));
-          ct.day = static_cast<int>(static_cast<unsigned>(res_ymd.day()));
-          ct.hour = 0;
-          ct.minute = 0;
-          ct.second = 0;
-          ct.subsecond_nanos = 0;
-        } else if (u == "isoweek" || u == "isoweeks" ||
-                   (u.starts_with("week(") && u.ends_with(")"))) {
-          int start_iso = 7;
-          if (u == "isoweek" || u == "isoweeks" || u == "week(monday)") {
-            start_iso = 1;
-          } else if (u == "week(tuesday)") {
-            start_iso = 2;
-          } else if (u == "week(wednesday)") {
-            start_iso = 3;
-          } else if (u == "week(thursday)") {
-            start_iso = 4;
-          } else if (u == "week(friday)") {
-            start_iso = 5;
-          } else if (u == "week(saturday)") {
-            start_iso = 6;
-          }
-          std::chrono::year_month_day ymd{
-              std::chrono::year{ct.year},
-              std::chrono::month{static_cast<unsigned>(ct.month)},
-              std::chrono::day{static_cast<unsigned>(ct.day)}};
-          const std::chrono::sys_days sd{ymd};
+        if (u == "week" || u == "weeks" || u == "isoweek" || u == "isoweeks" ||
+            (u.starts_with("week(") && u.ends_with(")"))) {
+          const int raw_iso = ResolveWeekStartIso(u);
+          const int start_iso = raw_iso > 0 ? raw_iso : 7;
+          const std::chrono::sys_days sd = CivilTimeToSysDays(ct);
           const int cur_iso =
               static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
-          const int days_back = (cur_iso - start_iso + 7) % 7;
-          const std::chrono::sys_days week_start =
-              sd - std::chrono::days{days_back};
-          const std::chrono::year_month_day res_ymd{week_start};
-          ct.year = int(res_ymd.year());
-          ct.month = static_cast<int>(static_cast<unsigned>(res_ymd.month()));
-          ct.day = static_cast<int>(static_cast<unsigned>(res_ymd.day()));
-          ct.hour = 0;
-          ct.minute = 0;
-          ct.second = 0;
-          ct.subsecond_nanos = 0;
+          SetCivilDateFromSysDays(
+              &ct, sd - std::chrono::days{(cur_iso - start_iso + 7) % 7});
+          ResetCivilTimeBelowDay(&ct);
         } else if (u == "day" || u == "days") {
-          ct.hour = 0;
-          ct.minute = 0;
-          ct.second = 0;
-          ct.subsecond_nanos = 0;
-        } else if (u == "hour" || u == "hours") {
-          ct.minute = 0;
-          ct.second = 0;
-          ct.subsecond_nanos = 0;
-        } else if (u == "minute" || u == "minutes") {
-          ct.second = 0;
-          ct.subsecond_nanos = 0;
-        } else if (u == "second" || u == "seconds") {
-          ct.subsecond_nanos = 0;
-        } else if (u == "millisecond" || u == "milliseconds") {
-          ct.subsecond_nanos = (ct.subsecond_nanos / 1000000LL) * 1000000LL;
-        } else if (u == "microsecond" || u == "microseconds") {
-          ct.subsecond_nanos = (ct.subsecond_nanos / 1000LL) * 1000LL;
+          ResetCivilTimeBelowDay(&ct);
+        } else {
+          (void)TruncateCivilSubDay(&ct, u);
         }
         return ct;
       };
@@ -9965,127 +9089,42 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         if (unit == "year" || unit == "years") {
           target.month = 1;
           target.day = 1;
-          target.hour = 0;
-          target.minute = 0;
-          target.second = 0;
-          target.subsecond_nanos = 0;
+          ResetCivilTimeBelowDay(&target);
           return Status::kSuccess;
         }
         if (unit == "isoyear") {
-          std::chrono::year_month_day ymd{
-              std::chrono::year{target.year},
-              std::chrono::month{static_cast<unsigned>(target.month)},
-              std::chrono::day{static_cast<unsigned>(target.day)}};
-          std::chrono::sys_days sd{ymd};
-          const int wd =
-              static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
-          const std::chrono::sys_days thu = sd + std::chrono::days{4 - wd};
-          const std::chrono::year_month_day thu_ymd{thu};
-          const std::chrono::year_month_day jan4{
-              thu_ymd.year(), std::chrono::month{1}, std::chrono::day{4}};
-          const std::chrono::sys_days jan4_sd{jan4};
-          const int jan4_wd =
-              static_cast<int>(std::chrono::weekday{jan4_sd}.iso_encoding());
-          const std::chrono::sys_days iso_year_start =
-              jan4_sd - std::chrono::days{jan4_wd - 1};
-          const std::chrono::year_month_day res_ymd{iso_year_start};
-          target.year = int(res_ymd.year());
-          target.month =
-              static_cast<int>(static_cast<unsigned>(res_ymd.month()));
-          target.day = static_cast<int>(static_cast<unsigned>(res_ymd.day()));
-          target.hour = 0;
-          target.minute = 0;
-          target.second = 0;
-          target.subsecond_nanos = 0;
+          SetCivilDateFromSysDays(
+              &target, IsoYearFirstMonday(CivilTimeToSysDays(target), nullptr));
+          ResetCivilTimeBelowDay(&target);
           return Status::kSuccess;
         }
         if (unit == "quarter" || unit == "quarters") {
           target.month = (((target.month - 1) / 3) * 3) + 1;
           target.day = 1;
-          target.hour = 0;
-          target.minute = 0;
-          target.second = 0;
-          target.subsecond_nanos = 0;
+          ResetCivilTimeBelowDay(&target);
           return Status::kSuccess;
         }
         if (unit == "month" || unit == "months") {
           target.day = 1;
-          target.hour = 0;
-          target.minute = 0;
-          target.second = 0;
-          target.subsecond_nanos = 0;
+          ResetCivilTimeBelowDay(&target);
           return Status::kSuccess;
         }
-        int week_start_iso = 0;
-        if (unit == "week" || unit == "weeks" || unit == "week(sunday)") {
-          week_start_iso = 7;
-        } else if (unit == "isoweek" || unit == "week(monday)") {
-          week_start_iso = 1;
-        } else if (unit == "week(tuesday)") {
-          week_start_iso = 2;
-        } else if (unit == "week(wednesday)") {
-          week_start_iso = 3;
-        } else if (unit == "week(thursday)") {
-          week_start_iso = 4;
-        } else if (unit == "week(friday)") {
-          week_start_iso = 5;
-        } else if (unit == "week(saturday)") {
-          week_start_iso = 6;
-        }
-        if (week_start_iso > 0) {
-          std::chrono::year_month_day ymd{
-              std::chrono::year{target.year},
-              std::chrono::month{static_cast<unsigned>(target.month)},
-              std::chrono::day{static_cast<unsigned>(target.day)}};
-          std::chrono::sys_days sd{ymd};
+        if (const int week_start_iso =
+                unit == "isoweeks" ? -1 : ResolveWeekStartIso(unit);
+            week_start_iso > 0) {
+          const std::chrono::sys_days sd = CivilTimeToSysDays(target);
           const int wd =
               static_cast<int>(std::chrono::weekday{sd}.iso_encoding());
-          const int days_back = (wd - week_start_iso + 7) % 7;
-          const std::chrono::sys_days week_start =
-              sd - std::chrono::days{days_back};
-          const std::chrono::year_month_day res_ymd{week_start};
-          target.year = int(res_ymd.year());
-          target.month =
-              static_cast<int>(static_cast<unsigned>(res_ymd.month()));
-          target.day = static_cast<int>(static_cast<unsigned>(res_ymd.day()));
-          target.hour = 0;
-          target.minute = 0;
-          target.second = 0;
-          target.subsecond_nanos = 0;
+          SetCivilDateFromSysDays(
+              &target, sd - std::chrono::days{(wd - week_start_iso + 7) % 7});
+          ResetCivilTimeBelowDay(&target);
           return Status::kSuccess;
         }
         if (unit == "day" || unit == "days") {
-          target.hour = 0;
-          target.minute = 0;
-          target.second = 0;
-          target.subsecond_nanos = 0;
+          ResetCivilTimeBelowDay(&target);
           return Status::kSuccess;
         }
-        if (unit == "hour" || unit == "hours") {
-          target.minute = 0;
-          target.second = 0;
-          target.subsecond_nanos = 0;
-          return Status::kSuccess;
-        }
-        if (unit == "minute" || unit == "minutes") {
-          target.second = 0;
-          target.subsecond_nanos = 0;
-          return Status::kSuccess;
-        }
-        if (unit == "second" || unit == "seconds") {
-          target.subsecond_nanos = 0;
-          return Status::kSuccess;
-        }
-        if (unit == "millisecond" || unit == "milliseconds") {
-          target.subsecond_nanos =
-              (target.subsecond_nanos / 1000000LL) * 1000000LL;
-          return Status::kSuccess;
-        }
-        if (unit == "microsecond" || unit == "microseconds") {
-          target.subsecond_nanos = (target.subsecond_nanos / 1000LL) * 1000LL;
-          return Status::kSuccess;
-        }
-        if (unit == "nanosecond" || unit == "nanoseconds") {
+        if (TruncateCivilSubDay(&target, unit)) {
           return Status::kSuccess;
         }
         return StatusError(StatusCode::kInvalidArgument,
@@ -10098,40 +9137,30 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           ASSIGN_OR_RETURN(int, parse_tz_sec,
                            (ParseTimeZoneOffset(GetDefaultTimeZone(), &ct)));
           if (parse_tz_sec != 0) {
-            utc_ct = NanosToCivilTime(
-                CivilTimeToNanos(ct) -
-                (static_cast<platform::Int128>(parse_tz_sec) * 1000000000));
+            utc_ct = ShiftCivilTimeSeconds(ct, -int64_t{parse_tz_sec});
           }
         }
         ASSIGN_OR_RETURN(
             int, trunc_tz_sec,
             (ParseTimeZoneOffset(trunc_tz, &utc_ct, /*at_utc=*/true)));
-        CivilTime trunc_local_ct = utc_ct;
-        if (trunc_tz_sec != 0) {
-          trunc_local_ct = NanosToCivilTime(
-              CivilTimeToNanos(utc_ct) +
-              (static_cast<platform::Int128>(trunc_tz_sec) * 1000000000));
-        }
+        CivilTime trunc_local_ct =
+            trunc_tz_sec != 0
+                ? ShiftCivilTimeSeconds(utc_ct, int64_t{trunc_tz_sec})
+                : utc_ct;
         RETURN_IF_FAIL(apply_trunc(trunc_local_ct));
         ASSIGN_OR_RETURN(int, new_trunc_tz_sec,
                          (ParseTimeZoneOffset(trunc_tz, &trunc_local_ct)));
-        CivilTime res_utc_ct = trunc_local_ct;
-        if (new_trunc_tz_sec != 0) {
-          const platform::Int128 res_utc_ns =
-              CivilTimeToNanos(trunc_local_ct) -
-              (static_cast<platform::Int128>(new_trunc_tz_sec) * 1000000000);
-          res_utc_ct = NanosToCivilTime(res_utc_ns);
-        }
+        const CivilTime res_utc_ct =
+            new_trunc_tz_sec != 0
+                ? ShiftCivilTimeSeconds(trunc_local_ct,
+                                        -int64_t{new_trunc_tz_sec})
+                : trunc_local_ct;
         return Value(FormatCivilTime(res_utc_ct) + "+00");
       }
       RETURN_IF_FAIL(apply_trunc(ct));
       if (d.type == ValueType::kDate && fn_id == ScalarFunctionId::kDateTrunc) {
-        std::chrono::year_month_day ymd{
-            std::chrono::year{ct.year},
-            std::chrono::month{static_cast<unsigned>(ct.month)},
-            std::chrono::day{static_cast<unsigned>(ct.day)}};
         return Value::DateFromDays(
-            std::chrono::sys_days{ymd}.time_since_epoch().count());
+            CivilTimeToSysDays(ct).time_since_epoch().count());
       }
       return Value(FormatCivilTime(ct));
     }
@@ -10287,33 +9316,17 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           return Value::DateFromDays(
               sys_days{last_ymd}.time_since_epoch().count());
         }
-        if (part == "week" || part == "weeks" || part == "isoweek" ||
-            part.starts_with("week(")) {
-          int last_day_iso = -1;
-          if (part == "week" || part == "weeks" || part == "week(sunday)") {
-            last_day_iso = 6;
-          } else if (part == "week(monday)" || part == "isoweek") {
-            last_day_iso = 7;
-          } else if (part == "week(tuesday)") {
-            last_day_iso = 1;
-          } else if (part == "week(wednesday)") {
-            last_day_iso = 2;
-          } else if (part == "week(thursday)") {
-            last_day_iso = 3;
-          } else if (part == "week(friday)") {
-            last_day_iso = 4;
-          } else if (part == "week(saturday)") {
-            last_day_iso = 5;
-          }
-          if (last_day_iso >= 0) {
-            std::chrono::sys_days cur_days{std::chrono::days{days}};
-            int cur_iso =
-                static_cast<int>(std::chrono::weekday{cur_days}.iso_encoding());
-            int add_days = (last_day_iso >= cur_iso)
-                               ? (last_day_iso - cur_iso)
-                               : (7 + last_day_iso - cur_iso);
-            return Value::DateFromDays(days + add_days);
-          }
+        if (const int start_iso =
+                part == "isoweeks" ? -1 : ResolveWeekStartIso(part);
+            start_iso > 0) {
+          const int last_day_iso = start_iso == 1 ? 7 : start_iso - 1;
+          const std::chrono::sys_days cur_days{std::chrono::days{days}};
+          const int cur_iso =
+              static_cast<int>(std::chrono::weekday{cur_days}.iso_encoding());
+          const int add_days = last_day_iso >= cur_iso
+                                   ? (last_day_iso - cur_iso)
+                                   : (7 + last_day_iso - cur_iso);
+          return Value::DateFromDays(days + add_days);
         }
         if (part == "isoyear") {
           year_month_day dec31{year{y}, month{12}, day{31}};
@@ -11189,34 +10202,27 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
         return StatusError(StatusCode::kInvalidArgument,
                            "EUCLIDEAN_DISTANCE arrays must have equal sizes");
       }
-      auto coordinate = [](const Value& v) -> StatusOr<double> {
-        if (v.IsNull()) {
+      auto as_num = [](const Value& x) -> std::optional<double> {
+        if (x.IsNull()) {
           return 0.0;
         }
-        if (v.type == ValueType::kDouble) {
-          return v.value.double_value;
+        if (x.type == ValueType::kDouble) {
+          return x.value.double_value;
         }
-        if (v.type == ValueType::kInt64) {
-          return v.IsUnsigned() ? static_cast<double>(
-                                      static_cast<uint64_t>(v.value.int_value))
-                                : static_cast<double>(v.value.int_value);
+        if (x.type == ValueType::kInt64) {
+          return x.IsUnsigned() ? static_cast<double>(
+                                      static_cast<uint64_t>(x.value.int_value))
+                                : static_cast<double>(x.value.int_value);
         }
-        if (v.type == ValueType::kStruct) {
-          const auto& sfields = v.StructFields();
-          if (!sfields.empty()) {
-            const Value& payload = sfields.back().second;
-            if (payload.IsNull()) {
-              return 0.0;
-            }
-            if (payload.type == ValueType::kDouble) {
-              return payload.value.double_value;
-            }
-            if (payload.type == ValueType::kInt64) {
-              return payload.IsUnsigned()
-                         ? static_cast<double>(
-                               static_cast<uint64_t>(payload.value.int_value))
-                         : static_cast<double>(payload.value.int_value);
-            }
+        return std::nullopt;
+      };
+      auto coordinate = [&](const Value& v) -> StatusOr<double> {
+        if (auto n = as_num(v)) {
+          return *n;
+        }
+        if (v.type == ValueType::kStruct && !v.StructFields().empty()) {
+          if (auto n = as_num(v.StructFields().back().second)) {
+            return *n;
           }
         }
         if (v.type == ValueType::kVarChar) {
@@ -11224,15 +10230,12 @@ StatusOr<Value> ExecuteBuiltin(const std::string& name,
           if (text.size() >= 2 && text.front() == '{' && text.back() == '}') {
             const auto members =
                 SplitJsonObjectMembers(text.substr(1, text.size() - 2));
-            if (!members.empty()) {
-              Value parsed;
-              if (JsonTextToValue(members.back().second, &parsed)) {
-                if (parsed.type == ValueType::kDouble) {
-                  return parsed.value.double_value;
-                }
-                if (parsed.type == ValueType::kInt64) {
-                  return static_cast<double>(parsed.value.int_value);
-                }
+            Value parsed;
+            if (!members.empty() &&
+                JsonTextToValue(members.back().second, &parsed) &&
+                !parsed.IsNull()) {
+              if (auto n = as_num(parsed)) {
+                return *n;
               }
             }
           }
@@ -11310,18 +10313,7 @@ StatusOr<Value> EvaluateTemporalIntervalFunction(
         return eval_fn(eval_ctx, arg);
       });
     case ScalarFunctionId::kDateAdd:
-    case ScalarFunctionId::kDateSub: {
-      if (args.size() != 2 || args[1] == nullptr ||
-          args[1]->Type() != TypeTag::kIntervalExp) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "DATE_ADD/DATE_SUB arity");
-      }
-      ASSIGN_OR_RETURN(Value, date, eval_fn(eval_ctx, args[0]));
-      if (date.IsNull()) {
-        return Value();
-      }
-      return AddOrSubInterval(name, date, args[1]->AsIntervalExpression());
-    }
+    case ScalarFunctionId::kDateSub:
     case ScalarFunctionId::kDatetimeAdd:
     case ScalarFunctionId::kDatetimeSub:
     case ScalarFunctionId::kTimestampAdd:
@@ -11334,6 +10326,10 @@ StatusOr<Value> EvaluateTemporalIntervalFunction(
       ASSIGN_OR_RETURN(Value, base, eval_fn(eval_ctx, args[0]));
       if (base.IsNull()) {
         return Value();
+      }
+      if (id == ScalarFunctionId::kDateAdd ||
+          id == ScalarFunctionId::kDateSub) {
+        return AddOrSubInterval(name, base, args[1]->AsIntervalExpression());
       }
       return AddOrSubDatetimeOrTimestampInterval(
           id, name, base, args[1]->AsIntervalExpression());
@@ -11348,64 +10344,54 @@ StatusOr<Value> EvaluateTemporalIntervalFunction(
   }
 }
 
-std::string UnicodeUpper(std::string_view value) {
+namespace {
+template <typename Fn>
+std::string RunIcuCaseMap(std::string_view value, UnicodeCaseMode fallback_mode,
+                          Fn&& icu_fn) {
   if (value.empty()) {
     return {};
   }
   if (value.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-    return ConvertUnicodeCase(value, UnicodeCaseMode::kUpper, {}, false);
+    return ConvertUnicodeCase(value, fallback_mode, {}, false);
   }
   std::string out;
   out.reserve(value.size());
   icu::StringByteSink<std::string> sink(&out);
   UErrorCode err = U_ZERO_ERROR;
-  icu::CaseMap::utf8ToUpper(
-      "", 0, icu::StringPiece(value.data(), static_cast<int32_t>(value.size())),
-      sink, nullptr, err);
+  icu_fn(icu::StringPiece(value.data(), static_cast<int32_t>(value.size())),
+         sink, err);
   if (U_FAILURE(err) != 0) {
-    return ConvertUnicodeCase(value, UnicodeCaseMode::kUpper, {}, false);
+    return ConvertUnicodeCase(value, fallback_mode, {}, false);
   }
   return out;
+}
+}  // namespace
+
+std::string UnicodeUpper(std::string_view value) {
+  return RunIcuCaseMap(
+      value, UnicodeCaseMode::kUpper,
+      [](icu::StringPiece src, icu::StringByteSink<std::string>& sink,
+         UErrorCode& err) {
+        icu::CaseMap::utf8ToUpper("", 0, src, sink, nullptr, err);
+      });
 }
 
 std::string UnicodeLower(std::string_view value) {
-  if (value.empty()) {
-    return {};
-  }
-  if (value.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-    return ConvertUnicodeCase(value, UnicodeCaseMode::kLower, {}, false);
-  }
-  std::string out;
-  out.reserve(value.size());
-  icu::StringByteSink<std::string> sink(&out);
-  UErrorCode err = U_ZERO_ERROR;
-  icu::CaseMap::utf8ToLower(
-      "", 0, icu::StringPiece(value.data(), static_cast<int32_t>(value.size())),
-      sink, nullptr, err);
-  if (U_FAILURE(err) != 0) {
-    return ConvertUnicodeCase(value, UnicodeCaseMode::kLower, {}, false);
-  }
-  return out;
+  return RunIcuCaseMap(
+      value, UnicodeCaseMode::kLower,
+      [](icu::StringPiece src, icu::StringByteSink<std::string>& sink,
+         UErrorCode& err) {
+        icu::CaseMap::utf8ToLower("", 0, src, sink, nullptr, err);
+      });
 }
 
 std::string UnicodeCaseFold(std::string_view value) {
-  if (value.empty()) {
-    return {};
-  }
-  if (value.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-    return ConvertUnicodeCase(value, UnicodeCaseMode::kLower, {}, false);
-  }
-  std::string out;
-  out.reserve(value.size());
-  icu::StringByteSink<std::string> sink(&out);
-  UErrorCode err = U_ZERO_ERROR;
-  icu::CaseMap::utf8Fold(
-      0, icu::StringPiece(value.data(), static_cast<int32_t>(value.size())),
-      sink, nullptr, err);
-  if (U_FAILURE(err) != 0) {
-    return ConvertUnicodeCase(value, UnicodeCaseMode::kLower, {}, false);
-  }
-  return out;
+  return RunIcuCaseMap(
+      value, UnicodeCaseMode::kLower,
+      [](icu::StringPiece src, icu::StringByteSink<std::string>& sink,
+         UErrorCode& err) {
+        icu::CaseMap::utf8Fold(0, src, sink, nullptr, err);
+      });
 }
 
 bool UnicodeContainsCombiningDiacritical(std::string_view value) {
@@ -11648,6 +10634,52 @@ bool JsonTextToValue(std::string_view text, Value* parsed) {
     }
     return false;
   };
+  auto try_parse_uint64 = [](std::string_view token_sv, Value* out) -> bool {
+    if (token_sv.empty() ||
+        !std::ranges::all_of(token_sv, [](unsigned char ch) {
+          return ch >= '0' && ch <= '9';
+        })) {
+      return false;
+    }
+    uint64_t as_uint = 0;
+    const auto [ptr, ec] = std::from_chars(
+        token_sv.data(), token_sv.data() + token_sv.size(), as_uint);
+    if (ec == std::errc{} && ptr == token_sv.data() + token_sv.size()) {
+      *out = Value(static_cast<int64_t>(as_uint)).WithUnsigned();
+      return true;
+    }
+    return false;
+  };
+  auto split_top_level_csv = [](std::string_view body, bool fail_unclosed,
+                                std::vector<std::string_view>* out) -> bool {
+    int depth = 0;
+    bool quoted = false;
+    bool escaped = false;
+    size_t start = 0;
+    for (size_t i = 0; i <= body.size(); ++i) {
+      const bool at_end = i == body.size();
+      const char c = at_end ? ',' : body[i];
+      if (at_end && fail_unclosed && (quoted || depth != 0)) {
+        return false;
+      }
+      if (quoted && !at_end && escaped) {
+        escaped = false;
+      } else if (quoted && !at_end && c == '\\') {
+        escaped = true;
+      } else if (!at_end && c == '"') {
+        quoted = !quoted;
+      } else if (!quoted && !at_end && (c == '[' || c == '{' || c == '(')) {
+        ++depth;
+      } else if (!quoted && !at_end && (c == ']' || c == '}' || c == ')')) {
+        --depth;
+      }
+      if (at_end || (!quoted && depth == 0 && c == ',')) {
+        out->push_back(TrimJson(body.substr(start, i - start)));
+        start = i + 1;
+      }
+    }
+    return true;
+  };
   if (!trimmed.empty()) {
     const std::string token(trimmed);
     int64_t as_int = 0;
@@ -11655,18 +10687,8 @@ bool JsonTextToValue(std::string_view text, Value* parsed) {
       *parsed = Value(as_int);
       return true;
     }
-    // Unsigned 64-bit integers above INT64_MAX fail stoll with out_of_range;
-    // parse pure-digit tokens as UINT64 before falling back to double, which
-    // would silently round values > 2^53.
-    if (std::ranges::all_of(
-            trimmed, [](unsigned char ch) { return ch >= '0' && ch <= '9'; })) {
-      uint64_t as_uint = 0;
-      const auto [ptr, ec] = std::from_chars(
-          trimmed.data(), trimmed.data() + trimmed.size(), as_uint);
-      if (ec == std::errc{} && ptr == trimmed.data() + trimmed.size()) {
-        *parsed = Value(static_cast<int64_t>(as_uint)).WithUnsigned();
-        return true;
-      }
+    if (try_parse_uint64(trimmed, parsed)) {
+      return true;
     }
     double as_double = 0.0;
     if (try_parse_double(token, &as_double)) {
@@ -11674,107 +10696,52 @@ bool JsonTextToValue(std::string_view text, Value* parsed) {
       return true;
     }
   }
-  // Struct values encode nested arrays using Value::AsString(), for example
-  // `ARRAY<INT64>[3, 5]`.  Decode that representation here rather than
-  // leaving it as a STRING: field traversal followed by UNNEST must observe
-  // the original array value.
   if (trimmed.starts_with("ARRAY<") && trimmed.back() == ']') {
     const size_t type_end = trimmed.find(">[");
     if (type_end != std::string::npos) {
       const std::string element_type(trimmed.substr(6, type_end - 6));
       const std::string_view body =
           trimmed.substr(type_end + 2, trimmed.size() - type_end - 3);
-      std::vector<Value> elements;
-      size_t start = 0;
-      int depth = 0;
-      bool quoted = false;
-      bool escaped = false;
       if (TrimJson(body).empty()) {
         *parsed = Value::Array({}, element_type);
         return true;
       }
-      for (size_t i = 0; i <= body.size(); ++i) {
-        const bool at_end = i == body.size();
-        const char c = at_end ? ',' : body[i];
-        if (at_end && (quoted || depth != 0)) {
-          return false;
-        }
-        if (quoted && !at_end && escaped) {
-          escaped = false;
-        } else if (quoted && !at_end && c == '\\') {
-          escaped = true;
-        } else if (!at_end && c == '"') {
-          quoted = !quoted;
-        } else if (!quoted && !at_end && (c == '[' || c == '{' || c == '(')) {
-          ++depth;
-        } else if (!quoted && !at_end && (c == ']' || c == '}' || c == ')')) {
-          --depth;
-        }
-        if (at_end || (!quoted && depth == 0 && c == ',')) {
-          const std::string_view item = TrimJson(body.substr(start, i - start));
-          if (item.empty() || item == "NULL" || item == "null") {
-            elements.emplace_back();
-          } else if (item.front() == '"' && item.back() == '"' &&
-                     item.size() >= 2) {
-            auto string = json_text::DecodeJsonString(item);
-            if (!string) {
-              return false;
-            }
-            elements.emplace_back(std::move(*string));
-          } else if (element_type == "DATE") {
-            StatusOr<Value> date_element = Value::TryDate(item);
-            if (date_element.HasValue()) {
-              elements.push_back(date_element.MoveValue());
-            } else {
-              // Unparsable DATE element: mirror the sibling fallback that
-              // keeps the raw text instead of throwing through a bool API.
-              elements.emplace_back(std::string(item));
-            }
-          } else if (element_type == "UINT64" && !item.empty() &&
-                     std::ranges::all_of(item, [](unsigned char ch) {
-                       return ch >= '0' && ch <= '9';
-                     })) {
-            uint64_t as_uint = 0;
-            const auto [ptr, ec] = std::from_chars(
-                item.data(), item.data() + item.size(), as_uint);
-            if (ec == std::errc{} && ptr == item.data() + item.size()) {
-              elements.emplace_back(
-                  Value(static_cast<int64_t>(as_uint)).WithUnsigned());
-            } else {
-              elements.emplace_back(std::string(item));
-            }
-          } else {
-            bool parsed_num = false;
-            int64_t integer = 0;
-            if (try_parse_int64(std::string(item), &integer)) {
-              elements.emplace_back(integer);
-              parsed_num = true;
-            }
-            if (!parsed_num && !item.empty() &&
-                std::ranges::all_of(item, [](unsigned char ch) {
-                  return ch >= '0' && ch <= '9';
-                })) {
-              uint64_t as_uint = 0;
-              const auto [ptr, ec] = std::from_chars(
-                  item.data(), item.data() + item.size(), as_uint);
-              if (ec == std::errc{} && ptr == item.data() + item.size()) {
-                elements.emplace_back(
-                    Value(static_cast<int64_t>(as_uint)).WithUnsigned());
-                parsed_num = true;
-              }
-            }
-            if (!parsed_num) {
-              double real = 0.0;
-              if (try_parse_double(std::string(item), &real)) {
-                elements.emplace_back(real);
-                parsed_num = true;
-              }
-            }
-            if (!parsed_num) {
-              elements.emplace_back(std::string(item));
-            }
+      std::vector<std::string_view> items;
+      if (!split_top_level_csv(body, /*fail_unclosed=*/true, &items)) {
+        return false;
+      }
+      std::vector<Value> elements;
+      elements.reserve(items.size());
+      for (const std::string_view item : items) {
+        Value uval;
+        if (item.empty() || item == "NULL" || item == "null") {
+          elements.emplace_back();
+        } else if (item.front() == '"' && item.back() == '"' &&
+                   item.size() >= 2) {
+          auto string = json_text::DecodeJsonString(item);
+          if (!string) {
+            return false;
           }
-          start = i + 1;
+          elements.emplace_back(std::move(*string));
+        } else if (element_type == "DATE") {
+          StatusOr<Value> date_element = Value::TryDate(item);
+          elements.emplace_back(date_element.HasValue()
+                                    ? date_element.MoveValue()
+                                    : Value(std::string(item)));
+        } else if (element_type == "UINT64" && try_parse_uint64(item, &uval)) {
+          elements.push_back(std::move(uval));
+        } else {
+          int64_t integer = 0;
+          double real = 0.0;
+          if (try_parse_int64(std::string(item), &integer)) {
+            elements.emplace_back(integer);
+          } else if (try_parse_uint64(item, &uval)) {
+            elements.push_back(std::move(uval));
+          } else if (try_parse_double(std::string(item), &real)) {
+            elements.emplace_back(real);
+          } else {
+            elements.emplace_back(std::string(item));
+          }
         }
       }
       *parsed = Value::Array(std::move(elements), element_type);
@@ -11789,12 +10756,13 @@ bool JsonTextToValue(std::string_view text, Value* parsed) {
     }
   }
   if (trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']') {
-    // JSON array member: struct cells store ARRAY fields as JSON arrays
-    // (TryEncodeStructMemberJson).  Bare `[...]` cannot be a quoted STRING
-    // (writers quote strings), so decode it as an array.  Elements reuse
-    // this same decoder recursively; the declared element type is inferred
-    // from the first non-null element like array literals do.
     const std::string_view body = trimmed.substr(1, trimmed.size() - 2);
+    if (TrimJson(body).empty()) {
+      *parsed = Value::Array({}, "STRING");
+      return true;
+    }
+    std::vector<std::string_view> items;
+    split_top_level_csv(body, /*fail_unclosed=*/false, &items);
     std::vector<Value> elements;
     std::string element_type;
     auto note_type = [&](const Value& v) {
@@ -11809,40 +10777,9 @@ bool JsonTextToValue(std::string_view text, Value* parsed) {
         element_type = "UINT64";
         return;
       }
-      const std::string_view name = ElementSqlTypeName(v.type);
-      element_type = name.empty() ? "STRING" : std::string(name);
+      const std::string_view ename = ElementSqlTypeName(v.type);
+      element_type = ename.empty() ? "STRING" : std::string(ename);
     };
-    if (TrimJson(body).empty()) {
-      *parsed = Value::Array({}, "STRING");
-      return true;
-    }
-    // Split on top-level commas: quotes and nested brackets shield theirs.
-    std::vector<std::string_view> items;
-    {
-      int depth = 0;
-      bool quoted = false;
-      bool escaped = false;
-      size_t start = 0;
-      for (size_t i = 0; i <= body.size(); ++i) {
-        const bool at_end = i == body.size();
-        const char c = at_end ? ',' : body[i];
-        if (quoted && !at_end && escaped) {
-          escaped = false;
-        } else if (quoted && !at_end && c == '\\') {
-          escaped = true;
-        } else if (!at_end && c == '"') {
-          quoted = !quoted;
-        } else if (!quoted && !at_end && (c == '[' || c == '{' || c == '(')) {
-          ++depth;
-        } else if (!quoted && !at_end && (c == ']' || c == '}' || c == ')')) {
-          --depth;
-        }
-        if (at_end || (!quoted && depth == 0 && c == ',')) {
-          items.push_back(TrimJson(body.substr(start, i - start)));
-          start = i + 1;
-        }
-      }
-    }
     for (const std::string_view item : items) {
       Value element;
       if (item == "null") {
@@ -12086,20 +11023,16 @@ std::unordered_set<ColumnName> FunctionCallExpression::TouchedColumns() const {
 }
 
 namespace {
-// IF/IFERROR branch results are normalized to the common supertype of every
-// branch (int64 results promote to double when any branch is double) so
-// downstream comparisons and sort keys stay type-consistent.  Shared by all
-// three TryEvaluate overloads so the join/context forms cannot diverge from
-// the plain one.
-TypeTag IfBranchesPromotedType(const std::vector<Expression>& args,
-                               const Schema& schema, const size_t from) {
+template <typename EvalTypeFn>
+TypeTag IfBranchesPromotedTypeImpl(const std::vector<Expression>& args,
+                                   const size_t from, EvalTypeFn&& eval_type) {
   bool saw_numeric = false;
   for (size_t i = from; i < args.size(); ++i) {
     if (!args[i]) {
       continue;
     }
     try {
-      const TypeTag tag = args[i]->ResultType(schema).GetType();
+      const TypeTag tag = eval_type(args[i]).GetType();
       if (tag == TypeTag::kDouble) {
         return TypeTag::kDouble;
       }
@@ -12114,26 +11047,18 @@ TypeTag IfBranchesPromotedType(const std::vector<Expression>& args,
 }
 
 TypeTag IfBranchesPromotedType(const std::vector<Expression>& args,
+                               const Schema& schema, const size_t from) {
+  return IfBranchesPromotedTypeImpl(args, from, [&](const Expression& arg) {
+    return arg->ResultType(schema);
+  });
+}
+
+TypeTag IfBranchesPromotedType(const std::vector<Expression>& args,
                                const Schema& left, const Schema& right,
                                const size_t from) {
-  bool saw_numeric = false;
-  for (size_t i = from; i < args.size(); ++i) {
-    if (!args[i]) {
-      continue;
-    }
-    try {
-      const TypeTag tag = args[i]->ResultType(left, right).GetType();
-      if (tag == TypeTag::kDouble) {
-        return TypeTag::kDouble;
-      }
-      if (tag == TypeTag::kNumeric) {
-        saw_numeric = true;
-      }
-    } catch (const std::runtime_error&) {
-      continue;
-    }
-  }
-  return saw_numeric ? TypeTag::kNumeric : TypeTag::kInvalid;
+  return IfBranchesPromotedTypeImpl(args, from, [&](const Expression& arg) {
+    return arg->ResultType(left, right);
+  });
 }
 
 // Bare alias row reference ("SELECT s FROM t s"): encodes the columns
@@ -12529,60 +11454,6 @@ Type ResolveFunctionResultType(const std::string& func_name,
     case ScalarFunctionId::kExtractDate:
     case ScalarFunctionId::kCurrentDate:
       return {TypeTag::kDate};
-    case ScalarFunctionId::kJsonType:
-    case ScalarFunctionId::kJsonArray:
-    case ScalarFunctionId::kJsonObject:
-    case ScalarFunctionId::kJsonSet:
-    case ScalarFunctionId::kJsonInsert:
-    case ScalarFunctionId::kJsonReplace:
-    case ScalarFunctionId::kJsonRemove:
-    case ScalarFunctionId::kLaxString:
-    case ScalarFunctionId::kCurrentTimestamp:
-    case ScalarFunctionId::kFormat:
-    case ScalarFunctionId::kSubstr:
-    case ScalarFunctionId::kSubstring:
-    case ScalarFunctionId::kUpper:
-    case ScalarFunctionId::kLower:
-    case ScalarFunctionId::kTrim:
-    case ScalarFunctionId::kLtrim:
-    case ScalarFunctionId::kRtrim:
-    case ScalarFunctionId::kReplace:
-    case ScalarFunctionId::kRepeat:
-    case ScalarFunctionId::kReverse:
-    case ScalarFunctionId::kSplitSubstr:
-    case ScalarFunctionId::kByteSubstr:
-    case ScalarFunctionId::kByteReverse:
-    case ScalarFunctionId::kCodePointsToString:
-    case ScalarFunctionId::kCodePointsToBytes:
-    case ScalarFunctionId::kLeft:
-    case ScalarFunctionId::kRight:
-    case ScalarFunctionId::kUtf8Left:
-    case ScalarFunctionId::kUtf8Right:
-    case ScalarFunctionId::kLpad:
-    case ScalarFunctionId::kRpad:
-    case ScalarFunctionId::kInitcap:
-    case ScalarFunctionId::kChr:
-    case ScalarFunctionId::kSoundex:
-    case ScalarFunctionId::kTranslate:
-    case ScalarFunctionId::kRegexpExtract:
-    case ScalarFunctionId::kByteRegexpExtract:
-    case ScalarFunctionId::kRegexpSubstr:
-    case ScalarFunctionId::kRegexpReplace:
-    case ScalarFunctionId::kByteRegexpReplace:
-    case ScalarFunctionId::kJsonExtract:
-    case ScalarFunctionId::kJsonExtractScalar:
-    case ScalarFunctionId::kJsonQuery:
-    case ScalarFunctionId::kJsonValue:
-    case ScalarFunctionId::kToJsonString:
-    case ScalarFunctionId::kExtractTime:
-    case ScalarFunctionId::kExtractDatetime:
-    case ScalarFunctionId::kTimeAdd:
-    case ScalarFunctionId::kTimeSub:
-    case ScalarFunctionId::kTimeTrunc:
-    case ScalarFunctionId::kFormatTime:
-    case ScalarFunctionId::kParseTime:
-    case ScalarFunctionId::kSafeConvertBytesToString:
-      return {TypeTag::kVarChar};
     case ScalarFunctionId::kConcat: {
       for (const Expression& arg : args) {
         if (!arg) {
@@ -12601,8 +11472,9 @@ Type ResolveFunctionResultType(const std::string& func_name,
     case ScalarFunctionId::kSafeAdd:
     case ScalarFunctionId::kSafeSubtract:
     case ScalarFunctionId::kSafeMultiply:
-    case ScalarFunctionId::kMod: {
-      if (args.empty()) {
+    case ScalarFunctionId::kMod:
+    case ScalarFunctionId::kSafeDivide: {
+      if (func_id != ScalarFunctionId::kSafeDivide && args.empty()) {
         return {TypeTag::kBigInt};
       }
       bool saw_numeric = false;
@@ -12625,7 +11497,9 @@ Type ResolveFunctionResultType(const std::string& func_name,
       if (saw_numeric) {
         return {TypeTag::kNumeric};
       }
-      return first_arg_type();
+      return func_id == ScalarFunctionId::kSafeDivide
+                 ? tinylamb::Type(TypeTag::kDouble)
+                 : first_arg_type();
     }
     case ScalarFunctionId::kAbs:
     case ScalarFunctionId::kSign:
@@ -12636,34 +11510,10 @@ Type ResolveFunctionResultType(const std::string& func_name,
     case ScalarFunctionId::kCeiling:
     case ScalarFunctionId::kFloor:
     case ScalarFunctionId::kSafeNegate:
-      if (args.empty()) {
-        return {TypeTag::kBigInt};
-      }
-      return first_arg_type();
+      return args.empty() ? tinylamb::Type{TypeTag::kBigInt} : first_arg_type();
     case ScalarFunctionId::kInternalCastVector:
     case ScalarFunctionId::kInternalSafeCastVector:
       return {TypeTag::kBytes};
-    case ScalarFunctionId::kSafeDivide: {
-      bool saw_numeric = false;
-      for (const auto& arg : args) {
-        if (!arg) {
-          continue;
-        }
-        try {
-          const TypeTag tag = eval_arg_type(arg).GetType();
-          if (tag == TypeTag::kDouble) {
-            return {TypeTag::kDouble};
-          }
-          if (tag == TypeTag::kNumeric) {
-            saw_numeric = true;
-          }
-        } catch (const std::exception&) {
-          continue;
-        }
-      }
-      return saw_numeric ? tinylamb::Type(TypeTag::kNumeric)
-                         : tinylamb::Type(TypeTag::kDouble);
-    }
     case ScalarFunctionId::kLaxFloat64:
     case ScalarFunctionId::kFloat64:
     case ScalarFunctionId::kPow:

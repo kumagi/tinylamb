@@ -122,15 +122,6 @@ struct PaxIntRangePred {
   int64_t hi{0};
 };
 
-// Dense bitset membership predicate (e.g. join RuntimeFilterGroup):
-// value `v` matches iff `(uint64_t)(v - lo) < span` and bit `v - lo` is set
-// in `bits`.
-struct PaxDenseBitsetPred {
-  int64_t lo{0};
-  uint64_t span{0};
-  const uint64_t* bits{nullptr};
-};
-
 // Equality / IN-list predicate on a VARCHAR column (evaluated in the
 // compressed OpDict/Dict code domain with zero string decoding per row).
 struct PaxVarcharInPred {
@@ -170,23 +161,6 @@ struct PaxDoubleAggSpec {
 struct PaxJitDoubleAggResult {
   uint64_t count{0};
   double sum{0.0};
-  PaxJitStats stats;
-  Status status{Status::kSuccess};
-};
-
-struct PaxJitQ1DoubleGroup {
-  std::string returnflag;
-  std::string linestatus;
-  double sum_qty{0.0};
-  double sum_base_price{0.0};
-  double sum_disc_price{0.0};  // SUM(ext * (1.0 - disc))
-  double sum_charge{0.0};      // SUM(ext * (1.0 - disc) * (1.0 + tax))
-  double sum_disc{0.0};
-  uint64_t count_order{0};
-};
-
-struct PaxJitQ1DoubleResult {
-  std::vector<PaxJitQ1DoubleGroup> groups;
   PaxJitStats stats;
   Status status{Status::kSuccess};
 };
@@ -259,8 +233,6 @@ struct PaxJitQ1Result {
 // mask evaluation; any unsupported scheme or truncated bitmap safely falls back
 // to PaxChunk's verified decoder so results are always exact across all 11
 // retained schemes.
-class FsstLikePattern;
-
 class PaxCompressedJit {
  public:
   // Returns true if LLVM ORC JIT is compiled in and available.
@@ -278,27 +250,10 @@ class PaxCompressedJit {
       slot_t col_returnflag, slot_t col_linestatus, slot_t col_quantity,
       slot_t col_extendedprice, slot_t col_discount, slot_t col_tax);
 
-  // Production SQL DOUBLE-domain fused filter + scalar aggregate (supports
-  // INT64/DATE, DOUBLE (ALP compressed mantissa), and VARCHAR OpDict preds,
-  // with multi-threaded row-group parallelism).
-  [[nodiscard]] static PaxJitDoubleAggResult FusedDoubleFilterAggregate(
-      const PaxChunk& chunk, std::span<const PaxIntRangePred> int_preds,
-      std::span<const PaxDoubleRangePred> dbl_preds,
-      std::span<const PaxVarcharInPred> str_preds, const PaxDoubleAggSpec& agg,
-      int threads = 1);
-
-  // Production SQL DOUBLE-domain TPC-H Q1 fused filter + OpDict GROUP BY +
-  // ALP compressed-domain 6-aggregate accumulation (multi-threaded).
-  [[nodiscard]] static PaxJitQ1DoubleResult FusedTpchQ1Double(
-      const PaxChunk& chunk, slot_t col_shipdate, int64_t shipdate_le,
-      slot_t col_returnflag, slot_t col_linestatus, slot_t col_quantity,
-      slot_t col_extendedprice, slot_t col_discount, slot_t col_tax,
-      int threads = 1);
-
-  // Compressed-domain parallel row-index prefilter for JOIN probe / general
-  // table scans. Evaluates INT64/DATE, DOUBLE (ALP), and VARCHAR (OpDict/Dict)
-  // predicates directly on compressed encodings and returns sorted ascending
-  // global row indices of surviving rows.
+  // Compressed-domain parallel row-index prefilter for general table scans.
+  // Evaluates INT64/DATE, DOUBLE (ALP), and VARCHAR (OpDict/Dict) predicates
+  // directly on compressed encodings and returns sorted ascending global row
+  // indices of surviving rows.
   [[nodiscard]] static PaxJitFilterRowsResult FilterRowIndices(
       const PaxChunk& chunk, std::span<const PaxIntRangePred> int_preds,
       std::span<const PaxDoubleRangePred> dbl_preds,
@@ -312,139 +267,6 @@ class PaxCompressedJit {
       std::span<const PaxDoubleRangePred> dbl_preds,
       std::span<const PaxVarcharInPred> str_preds, const PaxDoubleAggSpec& agg,
       int threads = 1);
-
-  [[nodiscard]] static PaxJitFilterRowsResult FilterRowIndicesNativeGrid(
-      const PaxNativeGrid& grid, std::span<const PaxIntRangePred> int_preds,
-      std::span<const PaxDoubleRangePred> dbl_preds,
-      std::span<const PaxVarcharInPred> str_preds, int threads = 1);
-
-  // Direct compressed-domain evaluation over a single serialized
-  // `kPaxNativeNumeric` block (e.g. `.tlcs` mmap bytes), writing/ANDing the
-  // per-row bitmask into `mask_words` (`(row_count + 63) / 64` words) without
-  // full column decompression. Returns false only if `raw_bytes` is malformed.
-  [[nodiscard]] static bool FilterDenseBitsetNativeBlock(
-      std::span<const uint8_t> raw_bytes, uint32_t row_count,
-      const PaxDenseBitsetPred& pred, bool and_mode, uint64_t* mask_words,
-      uint32_t* alive_out, PaxJitStats* stats = nullptr);
-
-  [[nodiscard]] static bool FilterRangeNativeBlock(
-      std::span<const uint8_t> raw_bytes, uint32_t row_count,
-      const PaxIntRangePred& pred, bool and_mode, uint64_t* mask_words,
-      uint32_t* alive_out, PaxJitStats* stats = nullptr);
-
-  // Evaluates a byte-exact IN/EQ membership predicate over a serialized
-  // `kBytes` or `kVarChar` native block, failing closed (`false`) on
-  // unsupported types
-  // (`kStruct`, `kArray`, integers, doubles) or malformed inputs.
-  [[nodiscard]] static bool FilterBytesInNativeBlock(
-      std::span<const uint8_t> raw_bytes, uint32_t row_count,
-      const PaxVarcharInPred& pred, bool and_mode, uint64_t* mask_words,
-      uint32_t* alive_out, PaxJitStats* stats = nullptr);
-
-  // Precomputed bit-parallel Shift-And automaton for compressed-domain
-  // substring / LIKE `%...%` search (literals + optional `_` single-char
-  // wildcards, 1 <= len <= 63) directly over `kPaxNativeVarChar` blocks
-  // (`kFsst`, `kDict`, `kOpDict`, `kConst`).
-  struct CompiledContainsDfa {
-    std::string pattern;
-    uint32_t len{0};
-    bool has_wildcard{false};
-    uint64_t win_bit{0};
-    // `char_mask[byte]` has bit `i` set iff `pattern[i] == byte` or
-    // (`has_wildcard && pattern[i] == '_'`).
-    std::array<uint64_t, 256> char_mask{};
-
-    // Compiles a plain substring (`allow_underscore_wildcard=false`) or an
-    // unescaped LIKE body from `%body%` (`allow_underscore_wildcard=true`,
-    // rejecting patterns containing `%` or `\`).
-    [[nodiscard]] static std::optional<CompiledContainsDfa> Compile(
-        std::string_view body, bool allow_underscore_wildcard = false);
-  };
-
-  using VarCharGroupEmitFn = void (*)(void* ctx, std::string_view key,
-                                      uint64_t count);
-
-  // Evaluates `WHERE col LIKE '%needle%'` + `GROUP BY col, COUNT(*)` directly
-  // on a `kPaxNativeVarChar` block without decompressing non-matching rows.
-  // Returns false if an unsupported scheme or malformed block requires
-  // fallback.
-  [[nodiscard]] static bool GroupedVarCharContainsCountBlock(
-      std::span<const uint8_t> raw_bytes, std::span<const uint8_t> nulls_bytes,
-      bool has_null, uint32_t row_count, const CompiledContainsDfa& dfa,
-      void* emit_ctx, VarCharGroupEmitFn emit_fn);
-
-  // Zero-copy descriptor for one OR-branch dictionary predicate evaluated
-  // directly in the dictionary code domain (`uint8_t`, `uint16_t`, or
-  // `uint32_t` codes).
-  //
-  // Row `i` matches this branch iff:
-  //   - not NULL (`nulls == nullptr || nulls[i] == 0`) and
-  //     (`!has_null_code || code != null_code`), AND
-  //   - for `kEqCode`: `code == eq_code`,
-  //   - for `kBitset`: `code < dict_size` and bit `code` of `bits` is 1.
-  // NULL rows evaluate this branch to `false` (SQL 3-valued logic for `=`,
-  // `IN`, `LIKE`, `NOT LIKE`; OR combines branches with logical OR).
-  struct DictDisjBranchRef {
-    enum class MatchKind : uint8_t { kEqCode = 0, kBitset = 1 };
-    MatchKind match_kind{MatchKind::kEqCode};
-    uint8_t code_bytes{1};  // 1, 2, or 4
-    bool has_null_code{false};
-    uint32_t null_code{0};
-    uint32_t eq_code{0};
-    uint32_t dict_size{0};
-    const uint8_t* codes{nullptr};
-    const uint8_t* nulls{nullptr};  // optional byte-per-row (non-zero = NULL)
-    const uint64_t* bits{nullptr};  // for kBitset: ceil(dict_size / 64) words
-  };
-
-  struct DictDisjScalarAggSpec {
-    static constexpr size_t kMaxBranches = 4;
-    enum class ValEncoding : uint8_t {
-      kNone = 0,           // COUNT(*) only
-      kFlatI64 = 1,        // int64_t[row_count]
-      kForU8 = 2,          // val_base + uint8_t[row_count]
-      kForU16 = 3,         // val_base + uint16_t[row_count]
-      kForU32 = 4,         // val_base + uint32_t[row_count]
-      kConstI64 = 5,       // constant val_base for all rows
-      kNarrowDictI64 = 6,  // val_dict[uint8_t[row_count]]
-    };
-
-    uint32_t num_branches{0};
-    std::array<DictDisjBranchRef, kMaxBranches> branches{};
-    ValEncoding val_encoding{ValEncoding::kNone};
-    int64_t val_base{0};
-    const uint8_t* val_ptr{
-        nullptr};  // flat i64, FoR u8/u16/u32, or narrow dict codes
-    const uint8_t* val_nulls{
-        nullptr};  // optional byte-per-row (non-zero = NULL)
-    const int64_t* val_dict{nullptr};  // for kNarrowDictI64
-    uint32_t val_dict_size{0};         // for kNarrowDictI64
-    bool sum_needs_i128{false};        // true if sum may overflow signed int64
-  };
-
-  struct DictDisjScalarAggResult {
-    uint64_t matched_rows{0};       // COUNT(*)
-    uint64_t non_null_values{0};    // COUNT(val); 0 means SUM(val) is NULL
-    __extension__ __int128 sum{0};  // SUM(val)
-  };
-
-  // Evaluates `OR` of 1..4 dictionary-encoded branch predicates fused with
-  // scalar `COUNT(*)` and optional `SUM(INT64)` in a single branchless
-  // LLVM-JIT pass. Returns false if `spec` is invalid or JIT is unavailable.
-  [[nodiscard]] static bool FusedDictDisjScalarAggChunk(
-      uint32_t row_count, const DictDisjScalarAggSpec& spec,
-      DictDisjScalarAggResult* out);
-
-  // Evaluates a VARCHAR predicate directly over a serialized
-  // `kPaxNativeVarChar` block (`kConst`, `kDict`, `kOpDict`, `kPlain`, `kFsst`)
-  // without materializing full-block row strings, writing 0/1 per row into
-  // `mask_out` (sized to `row_count`).
-  using VarCharMatchFn = bool (*)(const void* ctx, std::string_view sv);
-  [[nodiscard]] static bool MatchPaxNativeVarCharBlock(
-      std::span<const uint8_t> raw_bytes, uint32_t row_count,
-      const void* match_ctx, VarCharMatchFn match_fn,
-      const CompiledContainsDfa* contains_dfa, std::vector<uint8_t>* mask_out,
-      const FsstLikePattern* fsst_like = nullptr);
 
   [[nodiscard]] static PaxJitDecompressionTelemetry
   GetDecompressionTelemetry() noexcept;

@@ -20,7 +20,6 @@ namespace tinylamb {
 
 class BytecodeProgram;
 class Schema;
-struct DelimitedRegexCapture;
 
 // Physical column encoding consumed directly in-register by
 // `JitBranchlessProgram` without flat int64 materialization.
@@ -72,71 +71,6 @@ void UnpackNullBitmapToBytes(std::span<const uint64_t> bitmap, size_t count,
 // 65536) and `TINYLAMB_JIT_EARLY_PROMOTION_ROWS` (default 16384).
 [[nodiscard]] size_t JitDefaultThresholdRows() noexcept;
 [[nodiscard]] size_t JitEarlyPromotionRows() noexcept;
-
-class JitLiteralSearch {
- public:
-  [[nodiscard]] static std::optional<JitLiteralSearch> Compile(
-      std::string_view needle);
-
-  // Return the first matching byte offset, or bytes.size() on a miss.
-  [[nodiscard]] size_t Find(std::span<const uint8_t> bytes) const noexcept;
-
- private:
-  using FindFn = uint64_t (*)(const uint8_t*, uint64_t);
-  JitLiteralSearch(FindFn find, size_t length,
-                   std::shared_ptr<const void> owner = {})
-      : find_(find), length_(length), owner_(std::move(owner)) {}
-  FindFn find_;
-  size_t length_;
-  std::shared_ptr<const void> owner_;
-};
-
-class JitDelimitedCapture {
- public:
-  [[nodiscard]] static std::optional<JitDelimitedCapture> Compile(
-      const DelimitedRegexCapture& capture);
-  [[nodiscard]] std::string_view Replace(std::string_view input) const noexcept;
-
- private:
-  using CaptureFn = uint64_t (*)(const char*, uint64_t);
-  explicit JitDelimitedCapture(CaptureFn capture,
-                               std::shared_ptr<const void> owner = {})
-      : capture_(capture), owner_(std::move(owner)) {}
-  CaptureFn capture_;
-  std::shared_ptr<const void> owner_;
-};
-
-// LLVM ORC JIT kernels for variable-length `BYTES` / binary column slices
-// (`bytes[starts[i] .. ends[i])` with optional `0/1` `nulls`). Out-of-bounds
-// or inverted spans (`start > end || end > byte_count`) fail closed without
-// reading past `bytes`.
-class JitBytesKernels {
- public:
-  [[nodiscard]] static std::optional<JitBytesKernels> CompileEqualsConst();
-  [[nodiscard]] static std::optional<JitBytesKernels> CompileByteLength();
-
-  void FilterEquals(const char* bytes, size_t byte_count,
-                    const uint32_t* starts, const uint32_t* ends,
-                    const uint8_t* nulls, const char* needle, size_t needle_len,
-                    size_t count, uint8_t* out_keep) const noexcept;
-  void ComputeByteLength(size_t byte_count, const uint32_t* starts,
-                         const uint32_t* ends, const uint8_t* nulls,
-                         size_t count, int64_t* out_lengths,
-                         uint8_t* out_nulls) const noexcept;
-
- private:
-  using FilterEqFn = void (*)(const char*, uint64_t, const uint32_t*,
-                              const uint32_t*, const uint8_t*, const char*,
-                              uint64_t, uint64_t, uint8_t*);
-  using ByteLenFn = void (*)(uint64_t, const uint32_t*, const uint32_t*,
-                             const uint8_t*, uint64_t, int64_t*, uint8_t*);
-  JitBytesKernels(FilterEqFn filter_eq, ByteLenFn byte_len,
-                  std::shared_ptr<const void> owner = {}) noexcept
-      : filter_eq_(filter_eq), byte_len_(byte_len), owner_(std::move(owner)) {}
-  FilterEqFn filter_eq_{nullptr};
-  ByteLenFn byte_len_{nullptr};
-  std::shared_ptr<const void> owner_;
-};
 
 class JitInt64Kernels {
  public:
@@ -464,128 +398,6 @@ class JitStageProgram {
                   std::vector<uint16_t> referenced_columns);
   std::shared_ptr<Impl> impl_;
   std::vector<uint16_t> referenced_columns_;
-};
-
-// Shared SplitMix64 finalizer for packed 2x32 keys so C++ hash-table/radix
-// builders and LLVM ORC JIT kernels always agree on slot and bloom bits.
-[[nodiscard]] inline uint64_t HashPacked2x32Key(uint64_t k) noexcept {
-  return SplitMix64Finalizer(k);
-}
-
-// Lean proof:
-//   lean/TinylambOpt/ResearchProofs/JitFrontiers/PackedKeys/
-//     (Goal_OrderBiased_Recover, Goal_OrderBiased_ReuseForSort,
-//      Goal_MixedDirection_Recover, Goal_MixedDirection_ReverseTie,
-//      Goal_CorrelatedDelta_Recover, Goal_CorrelatedDelta_GuardRange)
-// Order-preserving 64-bit packed composite key codecs for 2-column ASC/ASC,
-// ASC/DESC, and correlated (48-bit non-negative base + 16-bit signed delta).
-[[nodiscard]] inline bool TryPackOrderBiased2x32(int64_t hi, int64_t lo,
-                                                 uint64_t* out) noexcept {
-  constexpr int64_t kMin32 = -2147483648LL;
-  constexpr int64_t kMax32 = 2147483647LL;
-  if (hi < kMin32 || hi > kMax32 || lo < kMin32 || lo > kMax32) {
-    return false;
-  }
-  const auto uhi = static_cast<uint64_t>(hi - kMin32);
-  const auto ulo = static_cast<uint64_t>(lo - kMin32);
-  *out = (uhi << 32U) | ulo;
-  return true;
-}
-
-[[nodiscard]] inline std::pair<int64_t, int64_t> UnpackOrderBiased2x32(
-    uint64_t packed) noexcept {
-  constexpr int64_t kMin32 = -2147483648LL;
-  const int64_t hi = static_cast<int64_t>(packed >> 32U) + kMin32;
-  const int64_t lo = static_cast<int64_t>(packed & 0xFFFFFFFFULL) + kMin32;
-  return {hi, lo};
-}
-
-[[nodiscard]] inline bool TryPackMixedDirection2x32(int64_t hi_asc,
-                                                    int64_t lo_desc,
-                                                    uint64_t* out) noexcept {
-  constexpr int64_t kMin32 = -2147483648LL;
-  constexpr int64_t kMax32 = 2147483647LL;
-  if (hi_asc < kMin32 || hi_asc > kMax32 || lo_desc < kMin32 ||
-      lo_desc > kMax32) {
-    return false;
-  }
-  const auto uhi = static_cast<uint64_t>(hi_asc - kMin32);
-  const auto ulo = static_cast<uint64_t>(kMax32 - lo_desc);
-  *out = (uhi << 32U) | ulo;
-  return true;
-}
-
-[[nodiscard]] inline std::pair<int64_t, int64_t> UnpackMixedDirection2x32(
-    uint64_t packed) noexcept {
-  constexpr int64_t kMin32 = -2147483648LL;
-  constexpr int64_t kMax32 = 2147483647LL;
-  const int64_t hi = static_cast<int64_t>(packed >> 32U) + kMin32;
-  const int64_t lo = kMax32 - static_cast<int64_t>(packed & 0xFFFFFFFFULL);
-  return {hi, lo};
-}
-
-[[nodiscard]] inline bool TryPackCorrelatedDelta48x16(int64_t x, int64_t y,
-                                                      uint64_t* out) noexcept {
-  constexpr int64_t kMax48 = (int64_t{1} << 48) - 1;
-  constexpr int64_t kMin16 = -32768;
-  constexpr int64_t kMax16 = 32767;
-  if (x < 0 || x > kMax48) {
-    return false;
-  }
-  if (y < x + kMin16 || y > x + kMax16) {
-    return false;
-  }
-  const int64_t delta = y - x;
-  const auto uhi = static_cast<uint64_t>(x);
-  const auto ulo = static_cast<uint64_t>(delta - kMin16);
-  *out = (uhi << 16U) | ulo;
-  return true;
-}
-
-[[nodiscard]] inline std::pair<int64_t, int64_t> UnpackCorrelatedDelta48x16(
-    uint64_t packed) noexcept {
-  constexpr int64_t kMin16 = -32768;
-  const auto x = static_cast<int64_t>(packed >> 16U);
-  const int64_t delta = static_cast<int64_t>(packed & 0xFFFFULL) + kMin16;
-  return {x, x + delta};
-}
-
-inline void InsertPacked2x32Bloom(uint64_t hash, uint64_t* bloom_words,
-                                  uint64_t bloom_word_mask) noexcept {
-  const auto w0 = static_cast<size_t>((hash >> 6U) & bloom_word_mask);
-  const auto w1 = static_cast<size_t>((hash >> 30U) & bloom_word_mask);
-  bloom_words[w0] |= uint64_t{1} << (hash & 63U);
-  bloom_words[w1] |= uint64_t{1} << ((hash >> 24U) & 63U);
-}
-
-// Proof-backed LLVM ORC JIT kernel for 2-key packed int32x32 open-addressing
-// hash probing with optional L2 bloom filter and hardware prefetch (Q78/Q75).
-// Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
-//   (jit_packed2x32_hash_probe_sound)
-class JitPacked2x32HashProbe {
- public:
-  using ProbeFn = void (*)(uint32_t count, const int64_t* k0, const uint8_t* n0,
-                           const int64_t* k1, const uint8_t* n1, int64_t bias0,
-                           int64_t bias1, const uint64_t* bloom_words,
-                           uint64_t bloom_word_mask, const uint64_t* ht_keys,
-                           const uint32_t* ht_heads, uint64_t ht_mask,
-                           uint32_t* out_heads);
-
-  [[nodiscard]] static std::optional<JitPacked2x32HashProbe> Compile(
-      bool has_null0, bool has_null1, bool has_bloom, bool has_bias);
-
-  void Probe(uint32_t count, const int64_t* k0, const uint8_t* n0,
-             const int64_t* k1, const uint8_t* n1, int64_t bias0, int64_t bias1,
-             const uint64_t* bloom_words, uint64_t bloom_word_mask,
-             const uint64_t* ht_keys, const uint32_t* ht_heads,
-             uint64_t ht_mask, uint32_t* out_heads) const noexcept;
-
- private:
-  explicit JitPacked2x32HashProbe(
-      ProbeFn fn, std::shared_ptr<const void> owner = {}) noexcept
-      : fn_(fn), owner_(std::move(owner)) {}
-  ProbeFn fn_;
-  std::shared_ptr<const void> owner_;
 };
 
 }  // namespace tinylamb

@@ -44,6 +44,7 @@
 #include "common/literal_like_pattern.hpp"
 #include "common/platform/time_format.hpp"
 #include "common/string_util.hpp"
+#include "expression/collation.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "type/collation.hpp"
@@ -71,23 +72,7 @@ std::unordered_set<ColumnName> BinaryExpression::TouchedColumns() const {
 }
 namespace {
 
-bool IsComparisonOp(BinaryOperation op) {
-  switch (op) {
-    case BinaryOperation::kEquals:
-    case BinaryOperation::kNotEquals:
-    case BinaryOperation::kLessThan:
-    case BinaryOperation::kLessThanEquals:
-    case BinaryOperation::kGreaterThan:
-    case BinaryOperation::kGreaterThanEquals:
-    case BinaryOperation::kLike:
-    case BinaryOperation::kNotLike:
-    case BinaryOperation::kIsDistinctFrom:
-    case BinaryOperation::kIsNotDistinctFrom:
-      return true;
-    default:
-      return false;
-  }
-}
+bool IsComparisonOp(BinaryOperation op) { return IsComparisonBinaryOp(op); }
 
 // DATE arithmetic (GoogleSQL surface): DATE ± INTERVAL, DATE ± INT64 (days),
 // INT64 + DATE, and DATE - DATE → INT64 day difference (a DATE_DIFF-like
@@ -1567,6 +1552,40 @@ Value EvaluateBinary(BinaryOperation op, const Value& left,
 }
 
 namespace {
+void ResolveBinaryComparisonOperands(BinaryOperation op,
+                                     const ExpressionBase& left,
+                                     const ExpressionBase& right,
+                                     const Row& /*row*/, const Schema& schema,
+                                     Value* left_value, Value* right_value) {
+  if (IsComparisonOp(op)) {
+    ResolveComparisonOperandCollations(&left, &right, schema, left_value,
+                                       right_value);
+  }
+}
+
+void ResolveBinaryComparisonOperands(BinaryOperation op,
+                                     const ExpressionBase& left,
+                                     const ExpressionBase& right,
+                                     const Row& /*row*/, const Schema& schema,
+                                     EvaluationContext& /*context*/,
+                                     Value* left_value, Value* right_value) {
+  if (IsComparisonOp(op)) {
+    ResolveComparisonOperandCollations(&left, &right, schema, left_value,
+                                       right_value);
+  }
+}
+
+void ResolveBinaryComparisonOperands(
+    BinaryOperation op, const ExpressionBase& left, const ExpressionBase& right,
+    const Row* left_row, const Schema& left_schema, const Row* right_row,
+    const Schema& right_schema, Value* left_value, Value* right_value) {
+  if (IsComparisonOp(op)) {
+    ResolveComparisonOperandCollations(&left, &right, left_row != nullptr,
+                                       left_schema, right_row != nullptr,
+                                       right_schema, left_value, right_value);
+  }
+}
+
 template <typename... Args>
 StatusOr<Value> EvaluateMaybeShortCircuited(BinaryOperation op,
                                             const ExpressionBase& left,
@@ -1591,6 +1610,8 @@ StatusOr<Value> EvaluateMaybeShortCircuited(BinaryOperation op,
   }
   ASSIGN_OR_RETURN(Value, left_value, left.TryEvaluate(args...));
   ASSIGN_OR_RETURN(Value, right_value, right.TryEvaluate(args...));
+  ResolveBinaryComparisonOperands(op, left, right, args..., &left_value,
+                                  &right_value);
   return TryEvaluateBinary(op, left_value, right_value);
 }
 }  // namespace

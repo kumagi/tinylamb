@@ -3889,4 +3889,73 @@ TEST(ExpressionTest, IsDistinctFromNanRejectsIncompatibleTypes) {
   EXPECT_EQ(nan_vs_int.Value(), Value(true));
 }
 
+TEST(ExpressionTest, ExplicitCollationOverridesImplicitColumnCollation) {
+  Column ci_col("name", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column bin_col("bin_col", ValueType::kVarChar);
+  bin_col.SetCollation(static_cast<uint8_t>(Collation::kBinary));
+  const Column plain_col("plain", ValueType::kVarChar);
+  const Schema schema("users", {ci_col, bin_col, plain_col});
+  const Row alice_row({Value("Alice").WithCollation(2),
+                       Value("Alice").WithCollation(1),
+                       Value("Alice").WithCollation(1)});
+  const Row upper_row({Value("ALICE").WithCollation(2),
+                       Value("ALICE").WithCollation(1),
+                       Value("ALICE").WithCollation(1)});
+  const Expression explicit_alice =
+      ConstantValueExp(Value("Alice").WithCollation(1));
+  const Expression explicit_eq = BinaryExpressionExp(
+      ColumnValueExp("name"), BinaryOperation::kEquals, explicit_alice);
+  const Expression flipped_eq = BinaryExpressionExp(
+      explicit_alice, BinaryOperation::kEquals, ColumnValueExp("name"));
+  const Expression dynamic_collate_eq = BinaryExpressionExp(
+      ColumnValueExp("name"), BinaryOperation::kEquals,
+      FunctionCallExp("collate", {ColumnValueExp("bin_col"),
+                                  ConstantValueExp(Value("binary"))}));
+  const Expression explicit_in =
+      InExpressionExp(ColumnValueExp("name"), {explicit_alice});
+  const Expression two_explicit = BinaryExpressionExp(
+      FunctionCallExp("collate", {ColumnValueExp("name"),
+                                  ConstantValueExp(Value("und:ci"))}),
+      BinaryOperation::kEquals, explicit_alice);
+  const Expression two_columns =
+      BinaryExpressionExp(ColumnValueExp("name"), BinaryOperation::kEquals,
+                          ColumnValueExp("bin_col"));
+  const Expression untagged_runtime_conflict =
+      BinaryExpressionExp(ColumnValueExp("plain"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("Alice").WithCollation(2)));
+
+  const auto exact_res = explicit_eq->TryEvaluate(alice_row, schema);
+  const auto upper_res = explicit_eq->TryEvaluate(upper_row, schema);
+  const auto flipped_res = flipped_eq->TryEvaluate(alice_row, schema);
+  const auto dyn_res = dynamic_collate_eq->TryEvaluate(alice_row, schema);
+  const auto in_exact = explicit_in->TryEvaluate(alice_row, schema);
+  const auto in_upper = explicit_in->TryEvaluate(upper_row, schema);
+  const auto both_explicit_res = two_explicit->TryEvaluate(alice_row, schema);
+  const auto two_cols_res = two_columns->TryEvaluate(alice_row, schema);
+  const auto runtime_tag_res =
+      untagged_runtime_conflict->TryEvaluate(alice_row, schema);
+
+  ASSERT_TRUE(exact_res.HasValue()) << ToString(exact_res.GetStatus());
+  EXPECT_EQ(exact_res.Value(), Value(true));
+  ASSERT_TRUE(upper_res.HasValue()) << ToString(upper_res.GetStatus());
+  EXPECT_EQ(upper_res.Value(), Value(false));
+  ASSERT_TRUE(flipped_res.HasValue()) << ToString(flipped_res.GetStatus());
+  EXPECT_EQ(flipped_res.Value(), Value(true));
+  ASSERT_TRUE(dyn_res.HasValue()) << ToString(dyn_res.GetStatus());
+  EXPECT_EQ(dyn_res.Value(), Value(true));
+  ASSERT_TRUE(in_exact.HasValue()) << ToString(in_exact.GetStatus());
+  EXPECT_EQ(in_exact.Value(), Value(true));
+  ASSERT_TRUE(in_upper.HasValue()) << ToString(in_upper.GetStatus());
+  EXPECT_EQ(in_upper.Value(), Value(false));
+  ASSERT_FALSE(both_explicit_res.HasValue());
+  EXPECT_EQ(both_explicit_res.GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
+  ASSERT_FALSE(two_cols_res.HasValue());
+  EXPECT_EQ(two_cols_res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  ASSERT_FALSE(runtime_tag_res.HasValue());
+  EXPECT_EQ(runtime_tag_res.GetStatus().GetCode(),
+            StatusCode::kInvalidArgument);
+}
+
 }  // namespace tinylamb

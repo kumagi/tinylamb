@@ -3057,5 +3057,14 @@ TEST(FunctionCallTest, FunctionCallExpressionCachesScalarFunctionId) {
   EXPECT_FALSE(unknown_val.HasValue());
 }
 
+TEST(FunctionCallTest, UnicodeExtractsLeadMaskOnInvalidContinuation) {
+  const Value malformed(std::string("\xC3("));
+
+  const StatusOr<Value> unicode_val = ExecuteFunction("unicode", {malformed});
+
+  ASSERT_TRUE(unicode_val.HasValue()) << unicode_val.GetStatus();
+  EXPECT_EQ(unicode_val.Value(), Value(int64_t{232}));
+}
+
 }  // namespace
 }  // namespace tinylamb

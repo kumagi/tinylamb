@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXPRESSION_COLLATION_HPP
 #define TINYLAMB_EXPRESSION_COLLATION_HPP
 
+#include <cstdint>
 #include <optional>
 #include <vector>
 
@@ -66,6 +67,43 @@ struct CollatedOrdinal {
 // schema collation of bare column references.
 [[nodiscard]] Collation CollationOfOrdering(const std::vector<Expression>& keys,
                                             const Schema& schema);
+
+// True when `expression` explicitly specifies a collation (a COLLATE(...) call,
+// a constant folded from COLLATE(...), or a conditional wrapper over one).
+[[nodiscard]] bool HasExplicitCollation(const ExpressionBase* expression);
+
+// Returns the implicit schema collation carried by `expression` when it has
+// no explicit COLLATE(...) override, or Collation::kNone otherwise.
+[[nodiscard]] Collation ImplicitSchemaCollation(
+    const ExpressionBase* expression, const Schema& schema);
+[[nodiscard]] Collation ImplicitSchemaCollation(
+    const ExpressionBase* expression, bool use_left, const Schema& left_schema,
+    bool use_right, const Schema& right_schema);
+
+// Encodes which operand's implicit schema collation (if any) must be cleared
+// when the opposite comparison operand provides an explicit collation.
+[[nodiscard]] uint16_t EncodeBinaryCollationOverride(
+    const ExpressionBase* left, const ExpressionBase* right,
+    const Schema& schema);
+[[nodiscard]] uint16_t EncodeBinaryCollationOverride(
+    const ExpressionBase* left, const ExpressionBase* right, bool use_left,
+    const Schema& left_schema, bool use_right, const Schema& right_schema);
+
+// Clears an implicit schema collation when `override_spec` identifies an
+// implicit operand colliding with an explicit collation on the opposite side.
+void ApplyBinaryCollationOverride(uint16_t override_spec, Value* left,
+                                  Value* right);
+
+// Applies implicit-vs-explicit collation resolution directly for AST
+// comparison nodes (`BinaryExpression` / `InExpression`).
+void ResolveComparisonOperandCollations(const ExpressionBase* left_expr,
+                                        const ExpressionBase* right_expr,
+                                        const Schema& schema, Value* left,
+                                        Value* right);
+void ResolveComparisonOperandCollations(
+    const ExpressionBase* left_expr, const ExpressionBase* right_expr,
+    bool use_left, const Schema& left_schema, bool use_right,
+    const Schema& right_schema, Value* left, Value* right);
 
 }  // namespace tinylamb
 

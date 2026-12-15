@@ -21,8 +21,6 @@
 #include "common/platform/endian.hpp"
 #include "common/platform/process.hpp"
 #include "expression/jit_runtime.hpp"
-#include "expression/pax_jit_internal.hpp"
-#include "table/pax_chunk/fsst_like.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
 #include "table/sorted_run/sorted_run.hpp"
 #include "type/column.hpp"
@@ -104,54 +102,6 @@ std::vector<Row> GenerateRows(size_t n) {
                            Value(std::move(ls)), Value(int64_t{42})});
   }
   return rows;
-}
-
-TEST(PaxJitTest, FsstLikeFiltersWithoutExpandingRows) {
-  constexpr uint32_t n = 1024;
-  std::vector<uint8_t> bytes;
-  std::vector<uint32_t> ends;
-  for (uint32_t i = 0; i < n; ++i) {
-    const auto text =
-        "item_" + std::to_string(i) + (((i % 2) != 0U) ? "_blue" : "_green");
-    bytes.insert(bytes.end(), text.begin(), text.end());
-    ends.push_back(static_cast<uint32_t>(bytes.size()));
-  }
-  SetTestEnv("TINYLAMB_FORCE_SCHEME", "FSST");
-  const auto block = EncodePaxNativeVarcharBlock(bytes, ends, {}, n);
-  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
-  ASSERT_EQ(block.subs.at(0).scheme, PaxChunk::Scheme::kFsst);
-  std::vector<uint8_t> serialized;
-  ASSERT_TRUE(SerializePaxNativeBlock(block, &serialized));
-  FsstLikePattern pattern("item\\_%blue");
-  std::vector<uint8_t> mask;
-
-  ASSERT_TRUE(PaxCompressedJit::MatchPaxNativeVarCharBlock(
-      serialized, n, nullptr,
-      [](const void*, std::string_view) {
-        ADD_FAILURE() << "decoded FSST row";
-        return false;
-      },
-      nullptr, &mask, &pattern));
-
-  ASSERT_EQ(mask.size(), n);
-  for (uint32_t i = 0; i < n; ++i) {
-    EXPECT_EQ(mask[i], i % 2);
-  }
-}
-
-TEST(PaxCompressedJitTest, Q1CacheDistinguishesDiscountAndTaxEncodings) {
-  using enum pax_jit_detail::ColReadKind;
-  using pax_jit_detail::Q1DoubleKey;
-
-  // These two specializations collided under the former multiply-XOR key.
-  const auto a = Q1DoubleKey(1, 2, kBitWeave, 1, kBitWeave, 1, kBitWeave, 1,
-                             kConst, 0, false);
-  const auto b = Q1DoubleKey(1, 2, kBitWeave, 1, kBitWeave, 1, kBitWeave, 5,
-                             kBitWeave, 12, false);
-
-  EXPECT_NE(a, b);
-  EXPECT_NE(b, Q1DoubleKey(1, 2, kBitWeave, 1, kBitWeave, 1, kBitWeave, 5,
-                           kBitWeave, 12, true));
 }
 
 TEST(PaxCompressedJitTest, SingleColumnFilterRowIndicesMatchesScalar) {
@@ -283,124 +233,6 @@ TEST(PaxCompressedJitTest, FusedTpchQ1MatchesScalar) {
   }
 }
 
-TEST(PaxCompressedJitTest, AlpDoubleFilterAndTpchQ1ParallelMatchScalar) {
-  std::vector<Column> cols;
-  cols.emplace_back(ColumnName("__rowid"), ValueType::kInt64,
-                    Constraint(Constraint::kPrimaryKey));
-  cols.emplace_back(ColumnName("l_quantity"), ValueType::kDouble);
-  cols.emplace_back(ColumnName("l_extendedprice"), ValueType::kDouble);
-  cols.emplace_back(ColumnName("l_discount"), ValueType::kDouble);
-  cols.emplace_back(ColumnName("l_tax"), ValueType::kDouble);
-  cols.emplace_back(ColumnName("l_shipdate"), ValueType::kInt64);
-  cols.emplace_back(ColumnName("l_returnflag"), ValueType::kVarChar);
-  cols.emplace_back(ColumnName("l_linestatus"), ValueType::kVarChar);
-  const Schema sc("lineitem_dbl_test", std::move(cols), 0, 1);
-
-  static constexpr std::array<const char*, 3> kFlags = {"A", "N", "R"};
-  static constexpr std::array<const char*, 2> kStatus = {"F", "O"};
-  std::vector<Row> rows;
-  constexpr size_t kN = 20000;
-  rows.reserve(kN);
-  uint64_t rng = 0xabcdef123456789ULL;
-  for (size_t i = 0; i < kN; ++i) {
-    rng ^= rng << 13;
-    rng ^= rng >> 7;
-    rng ^= rng << 17;
-    const auto qty = static_cast<double>((rng % 50) + 1);
-    const double ext =
-        static_cast<double>(((rng >> 8) % 9000000) + 100000) / 100.0;
-    const double disc = static_cast<double>((rng >> 24) % 11) / 100.0;
-    const double tax = static_cast<double>((rng >> 32) % 9) / 100.0;
-    const int64_t sd = 8000 + static_cast<int64_t>((rng >> 40) % 2500);
-    std::string rf = kFlags[(rng >> 52) % 3];
-    std::string ls = kStatus[(rng >> 56) % 2];
-    rows.emplace_back(std::vector<Value>{
-        Value(static_cast<int64_t>(i)), Value(qty), Value(ext), Value(disc),
-        Value(tax), Value(sd), Value(std::move(rf)), Value(std::move(ls))});
-  }
-  auto chunk_or = PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, sc), sc);
-  ASSERT_TRUE(chunk_or.HasValue());
-  const PaxChunk chunk = chunk_or.MoveValue();
-
-  const std::vector<PaxIntRangePred> q6_ip = {
-      {.col = 5,
-       .has_lo = true,
-       .lo = 8766,
-       .has_hi = true,
-       .hi_inclusive = false,
-       .hi = 9131},
-  };
-  const std::vector<PaxDoubleRangePred> q6_dp = {
-      {.col = 3,
-       .has_lo = true,
-       .lo = 0.08 - 0.01,
-       .has_hi = true,
-       .hi = 0.08 + 0.01},
-      {.col = 1,
-       .has_lo = false,
-       .has_hi = true,
-       .hi_inclusive = false,
-       .hi = 25.0},
-  };
-  const PaxDoubleAggSpec q6_agg{
-      .shape = PaxDoubleAggShape::kMulTwoCols, .col0 = 2, .col1 = 3};
-
-  uint64_t exp_q6_cnt = 0;
-  double exp_q6_sum = 0.0;
-  std::map<std::pair<std::string, std::string>, PaxJitQ1DoubleGroup> exp_q1;
-  constexpr int64_t kQ1Limit = 10200;
-  for (const Row& r : rows) {
-    const double qty = r[1].value.double_value;
-    const double ext = r[2].value.double_value;
-    const double disc = r[3].value.double_value;
-    const double tax = r[4].value.double_value;
-    const int64_t sd = r[5].value.int_value;
-    if (sd >= 8766 && sd < 9131 && disc >= (0.08 - 0.01) &&
-        disc <= (0.08 + 0.01) && qty < 25.0) {
-      ++exp_q6_cnt;
-      exp_q6_sum += ext * disc;
-    }
-    if (sd <= kQ1Limit) {
-      std::string rf(r[6].value.varchar_value);
-      std::string ls(r[7].value.varchar_value);
-      auto& g = exp_q1[{rf, ls}];
-      g.returnflag = rf;
-      g.linestatus = ls;
-      g.sum_qty += qty;
-      g.sum_base_price += ext;
-      g.sum_disc_price += ext * (1.0 - disc);
-      g.sum_charge += ext * (1.0 - disc) * (1.0 + tax);
-      g.sum_disc += disc;
-      ++g.count_order;
-    }
-  }
-
-  const auto got_q6 = PaxCompressedJit::FusedDoubleFilterAggregate(
-      chunk, q6_ip, q6_dp, {}, q6_agg, /*threads=*/4);
-  const auto got_q1 = PaxCompressedJit::FusedTpchQ1Double(
-      chunk, 5, kQ1Limit, 6, 7, 1, 2, 3, 4, /*threads=*/4);
-
-  EXPECT_EQ(got_q6.count, exp_q6_cnt);
-  EXPECT_NEAR(got_q6.sum, exp_q6_sum, (std::abs(exp_q6_sum) * 1e-11) + 1e-7);
-  ASSERT_EQ(got_q1.groups.size(), exp_q1.size());
-  for (const auto& g : got_q1.groups) {
-    const auto& e = exp_q1.at({g.returnflag, g.linestatus});
-    EXPECT_EQ(g.count_order, e.count_order);
-    EXPECT_NEAR(g.sum_qty, e.sum_qty, (std::abs(e.sum_qty) * 1e-11) + 1e-7);
-    EXPECT_NEAR(g.sum_base_price, e.sum_base_price,
-                (std::abs(e.sum_base_price) * 1e-11) + 1e-7);
-    EXPECT_NEAR(g.sum_disc_price, e.sum_disc_price,
-                (std::abs(e.sum_disc_price) * 1e-11) + 1e-7);
-    EXPECT_NEAR(g.sum_charge, e.sum_charge,
-                (std::abs(e.sum_charge) * 1e-11) + 1e-7);
-    EXPECT_NEAR(g.sum_disc, e.sum_disc, (std::abs(e.sum_disc) * 1e-11) + 1e-7);
-  }
-  if (PaxCompressedJit::IsAvailable()) {
-    EXPECT_EQ(got_q6.stats.rgs_fallback, 0U);
-    EXPECT_EQ(got_q1.stats.rgs_fallback, 0U);
-  }
-}
-
 TEST(PaxCompressedJitTest, FilterRowIndicesMatchesScalarInParallel) {
   std::vector<Column> cols;
   cols.emplace_back(ColumnName("__rowid"), ValueType::kInt64,
@@ -513,14 +345,19 @@ TEST(PaxCompressedJitTest, AllRetained11SchemesDirectCompressedJitParity) {
 
     const PaxIntRangePred pred{
         .col = 0, .has_lo = true, .lo = lo, .has_hi = true, .hi = hi};
-    alignas(64) std::array<uint64_t, 16> mask{};
-    uint32_t alive = 0;
-    PaxJitStats mst;
-    ASSERT_TRUE(PaxCompressedJit::FilterRangeNativeBlock(
-        raw, kN, pred, /*and_mode=*/false, mask.data(), &alive, &mst))
-        << "mask scheme=" << name;
-    EXPECT_EQ(alive, exp_rows.size()) << "mask scheme=" << name;
-    EXPECT_EQ(mst.rgs_fallback, 0U) << "mask scheme=" << name;
+    const std::array<PaxNativeColBlockRef, 1> grid_cols = {{
+        {.raw_bytes = raw, .owned_block = nullptr},
+    }};
+    const PaxNativeGrid grid{.block_count = 1,
+                             .col_count = 1,
+                             .block_rows = block_rows.data(),
+                             .cols = grid_cols.data()};
+    const std::array<PaxIntRangePred, 1> ipreds = {pred};
+    const PaxDoubleAggSpec cnt_spec{.shape = PaxDoubleAggShape::kCountStar};
+    const auto agg_res = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+        grid, ipreds, {}, {}, cnt_spec, 1);
+    EXPECT_EQ(agg_res.count, exp_rows.size()) << "grid scheme=" << name;
+    EXPECT_EQ(agg_res.stats.rgs_fallback, 0U) << "grid scheme=" << name;
 
     const bool small_dict = [&]() {
       if (expected_scheme != PaxChunk::Scheme::kDict &&
@@ -536,27 +373,18 @@ TEST(PaxCompressedJitTest, AllRetained11SchemesDirectCompressedJitParity) {
         expected_scheme == PaxChunk::Scheme::kForBp ||
         expected_scheme == PaxChunk::Scheme::kBitWeave || small_dict;
     if (expect_direct_int) {
-      EXPECT_GT(mst.rgs_jit_direct_compressed, 0U) << "mask scheme=" << name;
-      EXPECT_EQ(mst.rgs_jit_decompressed, 0U) << "mask scheme=" << name;
+      EXPECT_GT(agg_res.stats.rgs_jit_direct_compressed, 0U)
+          << "grid scheme=" << name;
+      EXPECT_EQ(agg_res.stats.rgs_jit_decompressed, 0U)
+          << "grid scheme=" << name;
     } else {
-      EXPECT_GT(mst.rgs_jit_direct_compressed + mst.rgs_jit_decompressed +
-                    mst.rgs_pruned_empty + mst.rgs_pruned_full,
+      EXPECT_GT(agg_res.stats.rgs_jit_direct_compressed +
+                    agg_res.stats.rgs_jit_decompressed +
+                    agg_res.stats.rgs_pruned_empty +
+                    agg_res.stats.rgs_pruned_full,
                 0U)
-          << "mask scheme=" << name;
+          << "grid scheme=" << name;
     }
-
-    const std::array<PaxNativeColBlockRef, 1> grid_cols = {{
-        {.raw_bytes = raw, .owned_block = nullptr},
-    }};
-    const PaxNativeGrid grid{.block_count = 1,
-                             .col_count = 1,
-                             .block_rows = block_rows.data(),
-                             .cols = grid_cols.data()};
-    const std::array<PaxIntRangePred, 1> ipreds = {pred};
-    const auto row_res =
-        PaxCompressedJit::FilterRowIndicesNativeGrid(grid, ipreds, {}, {}, 1);
-    EXPECT_EQ(row_res.row_indices, exp_rows) << "grid scheme=" << name;
-    EXPECT_EQ(row_res.stats.rgs_fallback, 0U) << "grid scheme=" << name;
   };
 
   const std::vector<std::pair<const char*, PaxChunk::Scheme>> mono_schemes = {
@@ -627,11 +455,6 @@ TEST(PaxCompressedJitTest, AllRetained11SchemesDirectCompressedJitParity) {
                              .block_rows = block_rows.data(),
                              .cols = grid_cols.data()};
 
-    const auto row_res =
-        PaxCompressedJit::FilterRowIndicesNativeGrid(grid, {}, dpreds, {}, 1);
-    EXPECT_EQ(row_res.row_indices, exp_dbl_rows) << "dbl mask scheme=" << name;
-    EXPECT_EQ(row_res.stats.rgs_fallback, 0U) << "dbl mask scheme=" << name;
-
     const PaxDoubleAggSpec agg_spec{.shape = PaxDoubleAggShape::kSingleCol,
                                     .col0 = 0};
     const auto agg_res = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
@@ -693,15 +516,6 @@ TEST(PaxCompressedJitTest, AllRetained11SchemesDirectCompressedJitParity) {
     std::vector<uint8_t> raw;
     ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw)) << "vc scheme=" << name;
 
-    alignas(64) std::array<uint64_t, 16> mask{};
-    uint32_t alive = 0;
-    PaxJitStats mst;
-    ASSERT_TRUE(PaxCompressedJit::FilterBytesInNativeBlock(
-        raw, kN, spred, /*and_mode=*/false, mask.data(), &alive, &mst))
-        << "vc scheme=" << name;
-    EXPECT_EQ(alive, exp_vc_rows.size()) << "vc scheme=" << name;
-    EXPECT_EQ(mst.rgs_fallback, 0U) << "vc scheme=" << name;
-
     const std::array<PaxNativeColBlockRef, 1> grid_cols = {{
         {.raw_bytes = raw, .owned_block = nullptr},
     }};
@@ -710,190 +524,17 @@ TEST(PaxCompressedJitTest, AllRetained11SchemesDirectCompressedJitParity) {
                              .block_rows = block_rows.data(),
                              .cols = grid_cols.data()};
     const std::array<PaxVarcharInPred, 1> spreds = {spred};
-    const auto row_res =
-        PaxCompressedJit::FilterRowIndicesNativeGrid(grid, {}, {}, spreds, 1);
-    EXPECT_EQ(row_res.row_indices, exp_vc_rows) << "vc grid scheme=" << name;
-    EXPECT_EQ(row_res.stats.rgs_fallback, 0U) << "vc grid scheme=" << name;
+    const PaxDoubleAggSpec cnt_spec{.shape = PaxDoubleAggShape::kCountStar};
+    const auto agg_res = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+        grid, {}, {}, spreds, cnt_spec, 1);
+    EXPECT_EQ(agg_res.count, exp_vc_rows.size()) << "vc grid scheme=" << name;
+    EXPECT_EQ(agg_res.stats.rgs_fallback, 0U) << "vc grid scheme=" << name;
   }
 
   for (size_t id = 0; id < kPaxSchemeCount; ++id) {
     EXPECT_TRUE(covered_ids[id])
         << "Missing real-ID coverage for scheme " << id;
   }
-}
-
-TEST(PaxCompressedJitTest, DenseBitsetAndRangeAndSparseGatherNativeBlock) {
-  if (!PaxCompressedJit::IsAvailable()) {
-    GTEST_SKIP() << "LLVM ORC JIT not available";
-  }
-  constexpr uint32_t kN = 4096;  // 2 sub-regions
-  std::vector<int64_t> vals(kN);
-  for (uint32_t i = 0; i < kN; ++i) {
-    vals[i] = 2450815 + static_cast<int64_t>((i / 17) % 180);
-  }
-  constexpr int64_t kLo = 2450820;
-  constexpr uint64_t kSpan = 160;
-  std::array<uint64_t, 3> rf_bits{0, 0, 0};
-  for (uint64_t off = 0; off < kSpan; ++off) {
-    if ((off % 5) == 0 || (off % 11) == 0) {
-      rf_bits[off >> 6] |= (uint64_t{1} << (off & 63));
-    }
-  }
-  const PaxDenseBitsetPred rf_pred{
-      .lo = kLo, .span = kSpan, .bits = rf_bits.data()};
-  const PaxIntRangePred rng_pred{.col = 0,
-                                 .has_lo = true,
-                                 .lo_inclusive = true,
-                                 .lo = 2450850,
-                                 .has_hi = true,
-                                 .hi_inclusive = true,
-                                 .hi = 2450940};
-
-  constexpr uint32_t kWords = (kN + 63) / 64;
-  std::array<uint64_t, kWords> exp_rf{};
-  std::array<uint64_t, kWords> exp_both{};
-  uint32_t exp_rf_cnt = 0;
-  uint32_t exp_both_cnt = 0;
-  std::vector<uint32_t> sparse_rows;
-  for (uint32_t i = 0; i < kN; ++i) {
-    const uint64_t off =
-        static_cast<uint64_t>(vals[i]) - static_cast<uint64_t>(kLo);
-    const bool hit_rf =
-        off < kSpan && ((rf_bits[off >> 6] >> (off & 63)) & 1ULL) != 0;
-    const bool hit_rng = vals[i] >= rng_pred.lo && vals[i] <= rng_pred.hi;
-    if (hit_rf) {
-      exp_rf[i >> 6] |= (1ULL << (i & 63));
-      ++exp_rf_cnt;
-    }
-    if (hit_rf && hit_rng) {
-      exp_both[i >> 6] |= (1ULL << (i & 63));
-      ++exp_both_cnt;
-      if ((i % 3) == 0) {
-        sparse_rows.push_back(i);
-      }
-    }
-  }
-
-  for (const char* name : {"BITWEAVE", "FORBP", "DICT", "OPDICT", "PLAIN"}) {
-    SetTestEnv("TINYLAMB_FORCE_SCHEME", name);
-    const PaxNativeBlock blk =
-        EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, {});
-    UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
-    std::vector<uint8_t> raw;
-    ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw)) << "scheme=" << name;
-
-    std::array<uint64_t, kWords> mask{};
-    uint32_t alive = 0;
-    PaxJitStats st;
-    ASSERT_TRUE(PaxCompressedJit::FilterDenseBitsetNativeBlock(
-        raw, kN, rf_pred, false, mask.data(), &alive, &st))
-        << "scheme=" << name;
-    EXPECT_EQ(alive, exp_rf_cnt) << "scheme=" << name;
-    EXPECT_EQ(mask, exp_rf) << "scheme=" << name;
-    EXPECT_EQ(st.rgs_fallback, 0U) << "scheme=" << name;
-
-    uint32_t alive2 = 0;
-    st = PaxJitStats{};
-    ASSERT_TRUE(PaxCompressedJit::FilterRangeNativeBlock(
-        raw, kN, rng_pred, true, mask.data(), &alive2, &st))
-        << "scheme=" << name;
-    EXPECT_EQ(alive2, exp_both_cnt) << "scheme=" << name;
-    EXPECT_EQ(mask, exp_both) << "scheme=" << name;
-    EXPECT_EQ(st.rgs_fallback, 0U) << "scheme=" << name;
-
-    // Also verify AND-mode DenseBitset after Range.
-    std::array<uint64_t, kWords> mask_rev{};
-    uint32_t alive_r1 = 0;
-    uint32_t alive_r2 = 0;
-    ASSERT_TRUE(PaxCompressedJit::FilterRangeNativeBlock(
-        raw, kN, rng_pred, false, mask_rev.data(), &alive_r1))
-        << "scheme=" << name;
-    ASSERT_TRUE(PaxCompressedJit::FilterDenseBitsetNativeBlock(
-        raw, kN, rf_pred, true, mask_rev.data(), &alive_r2))
-        << "scheme=" << name;
-    EXPECT_EQ(alive_r2, exp_both_cnt) << "scheme=" << name;
-    EXPECT_EQ(mask_rev, exp_both) << "scheme=" << name;
-
-    // Verify sparse compressed-domain gather parity.
-    std::vector<int64_t> gathered(sparse_rows.size(), 0);
-    ASSERT_TRUE(
-        GatherPaxNativeNumericBytes(raw, kN, sparse_rows, gathered.data()))
-        << "scheme=" << name;
-    for (size_t j = 0; j < sparse_rows.size(); ++j) {
-      EXPECT_EQ(gathered[j], vals[sparse_rows[j]])
-          << "scheme=" << name << " j=" << j;
-    }
-  }
-
-  // Also verify ALP DOUBLE sparse gather parity (39.1% of TPC-DS blocks).
-  std::vector<int64_t> dbl_bits(kN);
-  for (uint32_t i = 0; i < kN; ++i) {
-    const double d = static_cast<double>(100 + (i % 5000)) * 0.01;
-    std::memcpy(&dbl_bits[i], &d, sizeof(double));
-  }
-  SetTestEnv("TINYLAMB_FORCE_SCHEME", "ALP");
-  const PaxNativeBlock alp_blk =
-      EncodePaxNativeNumericBlock(ValueType::kDouble, false, dbl_bits, {});
-  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
-  std::vector<uint8_t> alp_raw;
-  ASSERT_TRUE(SerializePaxNativeBlock(alp_blk, &alp_raw));
-  std::vector<int64_t> alp_gathered(sparse_rows.size(), 0);
-  ASSERT_TRUE(GatherPaxNativeNumericBytes(alp_raw, kN, sparse_rows,
-                                          alp_gathered.data()));
-  for (size_t j = 0; j < sparse_rows.size(); ++j) {
-    EXPECT_EQ(alp_gathered[j], dbl_bits[sparse_rows[j]]) << "ALP j=" << j;
-  }
-}
-
-TEST(PaxCompressedJitTest, GroupedVarCharContainsCountFsstAndDict) {
-  constexpr uint32_t kN = 4096;
-  std::vector<uint8_t> bytes;
-  std::vector<uint32_t> ends;
-  ends.reserve(kN);
-  std::unordered_map<std::string, uint64_t> exp;
-  for (uint32_t i = 0; i < kN; ++i) {
-    const std::string s =
-        "https://shop.example.org/cat_" + std::to_string(i % 60) + "/item_" +
-        std::to_string(i % 500) + "?ref=s" + std::to_string(i % 15);
-    bytes.insert(bytes.end(), s.begin(), s.end());
-    ends.push_back(static_cast<uint32_t>(bytes.size()));
-    if (s.find("cat_1") != std::string::npos) {
-      ++exp[s];
-    }
-  }
-  const PaxNativeBlock blk = EncodePaxNativeVarcharBlock(bytes, ends, {}, kN);
-  std::vector<uint8_t> raw;
-  ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw));
-  auto dfa = PaxCompressedJit::CompiledContainsDfa::Compile("cat_1");
-  if (!(dfa.has_value())) {
-    FAIL() << "Expected a value for dfa";
-  }
-  if (!dfa.has_value()) {
-    return;
-  }
-
-  std::unordered_map<std::string, uint64_t> got;
-  auto emit_cb = [](void* ctx, std::string_view key, uint64_t cnt) {
-    auto* m = static_cast<std::unordered_map<std::string, uint64_t>*>(ctx);
-    (*m)[std::string(key)] += cnt;
-  };
-  ASSERT_TRUE(PaxCompressedJit::GroupedVarCharContainsCountBlock(
-      raw, {}, false, kN, *dfa, &got, emit_cb));
-
-  EXPECT_EQ(got, exp);
-  EXPECT_GT(got.size(), 0U);
-
-  auto dfa_wc = PaxCompressedJit::CompiledContainsDfa::Compile("cat_1", true);
-  if (!(dfa_wc.has_value())) {
-    FAIL() << "Expected a value for dfa_wc";
-  }
-  if (!dfa_wc.has_value()) {
-    return;
-  }
-  std::unordered_map<std::string, uint64_t> got_wc;
-  ASSERT_TRUE(PaxCompressedJit::GroupedVarCharContainsCountBlock(
-      raw, {}, false, kN, *dfa_wc, &got_wc, emit_cb));
-  EXPECT_EQ(got_wc, exp);
 }
 
 TEST(PaxCompressedJitTest,
@@ -955,63 +596,62 @@ TEST(PaxCompressedJitTest,
   ASSERT_EQ(plain_dbl_blk.subs.size(), 1U);
   ASSERT_EQ(plain_dbl_blk.subs[0].scheme, PaxChunk::Scheme::kPlain);
 
-  std::vector<uint8_t> bw_raw;
-  std::vector<uint8_t> dfp_raw;
-  std::vector<uint8_t> dict_raw;
-  std::vector<uint8_t> fsst_raw;
-  ASSERT_TRUE(SerializePaxNativeBlock(bw_blk, &bw_raw));
-  ASSERT_TRUE(SerializePaxNativeBlock(dfp_blk, &dfp_raw));
-  ASSERT_TRUE(SerializePaxNativeBlock(dict_blk, &dict_raw));
-  ASSERT_TRUE(SerializePaxNativeBlock(fsst_blk, &fsst_raw));
+  const std::array<uint32_t, 1> block_rows = {kN};
+  const PaxDoubleAggSpec cnt_spec{.shape = PaxDoubleAggShape::kCountStar};
+  auto run_int_grid = [&](const PaxNativeBlock& blk,
+                          const PaxIntRangePred& pred) {
+    const std::array<PaxNativeColBlockRef, 1> cols = {{
+        {.raw_bytes = {}, .owned_block = &blk},
+    }};
+    const PaxNativeGrid g{.block_count = 1,
+                          .col_count = 1,
+                          .block_rows = block_rows.data(),
+                          .cols = cols.data()};
+    const std::array<PaxIntRangePred, 1> preds = {pred};
+    return PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+        g, preds, {}, {}, cnt_spec, 1);
+  };
 
   const PaxIntRangePred int_pred{
       .col = 0, .has_lo = true, .lo = 1200, .has_hi = true, .hi = 2000};
-  alignas(64) std::array<uint64_t, 16> bw_mask{};
-  alignas(64) std::array<uint64_t, 16> dfp_mask{};
-  uint32_t bw_alive = 0;
-  uint32_t dfp_alive = 0;
-  PaxJitStats bw_st;
-  PaxJitStats dfp_st;
-  ASSERT_TRUE(PaxCompressedJit::FilterRangeNativeBlock(
-      bw_raw, kN, int_pred, false, bw_mask.data(), &bw_alive, &bw_st));
-  ASSERT_TRUE(PaxCompressedJit::FilterRangeNativeBlock(
-      dfp_raw, kN, int_pred, false, dfp_mask.data(), &dfp_alive, &dfp_st));
+  const auto bw_res = run_int_grid(bw_blk, int_pred);
+  const auto dfp_res = run_int_grid(dfp_blk, int_pred);
 
-  EXPECT_EQ(bw_alive, dfp_alive);
-  EXPECT_EQ(bw_mask, dfp_mask);
-  EXPECT_EQ(bw_st.rgs_jit_direct_compressed, 1U);
-  EXPECT_EQ(bw_st.rgs_jit_decompressed, 0U);
-  EXPECT_EQ(bw_st.decompressed_rows, 0U);
-  EXPECT_EQ(dfp_st.rgs_fallback, 0U);
-  EXPECT_EQ(dfp_st.rgs_jit_direct_compressed, 0U);
-  EXPECT_EQ(dfp_st.rgs_jit_decompressed, 1U);
-  EXPECT_EQ(dfp_st.decompressed_rows, kN);
-  EXPECT_EQ(dfp_st.decompressed_bytes, kN * sizeof(int64_t));
+  EXPECT_EQ(bw_res.count, dfp_res.count);
+  EXPECT_EQ(bw_res.stats.rgs_jit_direct_compressed, 1U);
+  EXPECT_EQ(bw_res.stats.rgs_jit_decompressed, 0U);
+  EXPECT_EQ(bw_res.stats.decompressed_rows, 0U);
+  EXPECT_EQ(dfp_res.stats.rgs_fallback, 0U);
+  EXPECT_EQ(dfp_res.stats.rgs_jit_direct_compressed, 0U);
+  EXPECT_EQ(dfp_res.stats.rgs_jit_decompressed, 1U);
+  EXPECT_EQ(dfp_res.stats.decompressed_rows, kN);
+  EXPECT_EQ(dfp_res.stats.decompressed_bytes, kN * sizeof(int64_t));
 
-  alignas(64) std::array<uint64_t, 16> mask{};
-  PaxJitStats dict_st;
-  uint32_t dict_alive = 0;
   const PaxIntRangePred dict_pred{
       .col = 0, .has_lo = true, .lo = 12, .has_hi = true, .hi = 15};
-  ASSERT_TRUE(PaxCompressedJit::FilterRangeNativeBlock(
-      dict_raw, kN, dict_pred, false, mask.data(), &dict_alive, &dict_st));
-  EXPECT_EQ(dict_st.rgs_jit_direct_compressed, 1U);
-  EXPECT_EQ(dict_st.rgs_jit_decompressed, 0U);
-  EXPECT_EQ(dict_st.decompressed_rows, 0U);
+  const auto dict_res = run_int_grid(dict_blk, dict_pred);
+  EXPECT_EQ(dict_res.stats.rgs_jit_direct_compressed, 1U);
+  EXPECT_EQ(dict_res.stats.rgs_jit_decompressed, 0U);
+  EXPECT_EQ(dict_res.stats.decompressed_rows, 0U);
 
-  PaxJitStats fsst_st;
-  uint32_t fsst_alive = 0;
-  const PaxVarcharInPred str_pred{.col = 0, .values = {"prefix_item_7"}};
-  ASSERT_TRUE(PaxCompressedJit::FilterBytesInNativeBlock(
-      fsst_raw, kN, str_pred, false, mask.data(), &fsst_alive, &fsst_st));
-  EXPECT_EQ(fsst_st.rgs_fallback, 0U);
-  EXPECT_EQ(fsst_st.rgs_jit_direct_compressed, 0U);
-  EXPECT_EQ(fsst_st.rgs_jit_decompressed, 1U);
-  EXPECT_EQ(fsst_st.decompressed_rows, kN);
-  EXPECT_GT(fsst_st.decompressed_bytes, 0U);
+  const std::array<PaxNativeColBlockRef, 1> fsst_cols = {{
+      {.raw_bytes = {}, .owned_block = &fsst_blk},
+  }};
+  const PaxNativeGrid fsst_grid{.block_count = 1,
+                                .col_count = 1,
+                                .block_rows = block_rows.data(),
+                                .cols = fsst_cols.data()};
+  const std::array<PaxVarcharInPred, 1> str_preds = {
+      PaxVarcharInPred{.col = 0, .values = {"prefix_item_7"}}};
+  const auto fsst_res = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+      fsst_grid, {}, {}, str_preds, cnt_spec, 1);
+  EXPECT_EQ(fsst_res.stats.rgs_fallback, 0U);
+  EXPECT_EQ(fsst_res.stats.rgs_jit_direct_compressed, 0U);
+  EXPECT_EQ(fsst_res.stats.rgs_jit_decompressed, 1U);
+  EXPECT_EQ(fsst_res.stats.decompressed_rows, kN);
+  EXPECT_GT(fsst_res.stats.decompressed_bytes, 0U);
 
   // FusedDoubleFilterAggregateNativeGrid: ALP direct-compressed vs PLAIN decode
-  const std::array<uint32_t, 1> block_rows = {kN};
   const std::array<PaxNativeColBlockRef, 2> alp_cols = {{
       {.raw_bytes = {}, .owned_block = &bw_blk},
       {.raw_bytes = {}, .owned_block = &alp_blk},
@@ -1057,71 +697,6 @@ TEST(PaxCompressedJitTest,
                             [static_cast<size_t>(PaxJitOpKind::kFilterIntMask)]
                                 .direct_compressed_rgs,
             3U);
-}
-
-TEST(PaxCompressedJitTest,
-     VarcharInDecompressedBytesMatchesDecodedLengthAcrossSchemes) {
-  if (!PaxCompressedJit::IsAvailable()) {
-    GTEST_SKIP() << "LLVM JIT not available";
-  }
-
-  constexpr uint32_t kN = 256;
-  std::vector<uint8_t> str_bytes;
-  std::vector<uint32_t> str_ends;
-  str_ends.reserve(kN);
-  uint64_t expected_decoded_bytes = 0;
-  for (uint32_t i = 0; i < kN; ++i) {
-    const std::string s =
-        "https://example.org/catalog/item_prefix_" + std::to_string(i);
-    expected_decoded_bytes += s.size();
-    str_bytes.insert(str_bytes.end(), s.begin(), s.end());
-    str_ends.push_back(static_cast<uint32_t>(str_bytes.size()));
-  }
-
-  SetTestEnv("TINYLAMB_FORCE_SCHEME", "PLAIN");
-  const PaxNativeBlock plain_blk =
-      EncodePaxNativeVarcharBlock(str_bytes, str_ends, {}, kN);
-  SetTestEnv("TINYLAMB_FORCE_SCHEME", "FSST");
-  const PaxNativeBlock fsst_blk =
-      EncodePaxNativeVarcharBlock(str_bytes, str_ends, {}, kN);
-  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
-
-  ASSERT_EQ(plain_blk.subs.size(), 1U);
-  ASSERT_EQ(fsst_blk.subs.size(), 1U);
-  ASSERT_EQ(plain_blk.subs[0].scheme, PaxChunk::Scheme::kPlain);
-  ASSERT_EQ(fsst_blk.subs[0].scheme, PaxChunk::Scheme::kFsst);
-  ASSERT_NE(plain_blk.subs[0].bytes.size(), fsst_blk.subs[0].bytes.size());
-
-  std::vector<uint8_t> plain_raw;
-  std::vector<uint8_t> fsst_raw;
-  ASSERT_TRUE(SerializePaxNativeBlock(plain_blk, &plain_raw));
-  ASSERT_TRUE(SerializePaxNativeBlock(fsst_blk, &fsst_raw));
-
-  const PaxVarcharInPred pred{
-      .col = 0,
-      .values = {"https://example.org/catalog/item_prefix_7",
-                 "https://example.org/catalog/item_prefix_42"}};
-  alignas(64) std::array<uint64_t, 16> mask_plain{};
-  alignas(64) std::array<uint64_t, 16> mask_fsst{};
-  uint32_t alive_plain = 0;
-  uint32_t alive_fsst = 0;
-  PaxJitStats plain_st;
-  PaxJitStats fsst_st;
-
-  ASSERT_TRUE(PaxCompressedJit::FilterBytesInNativeBlock(
-      plain_raw, kN, pred, false, mask_plain.data(), &alive_plain, &plain_st));
-  ASSERT_TRUE(PaxCompressedJit::FilterBytesInNativeBlock(
-      fsst_raw, kN, pred, false, mask_fsst.data(), &alive_fsst, &fsst_st));
-
-  EXPECT_EQ(alive_plain, 2U);
-  EXPECT_EQ(alive_fsst, 2U);
-  EXPECT_EQ(plain_st.decompressed_rows, kN);
-  EXPECT_EQ(fsst_st.decompressed_rows, kN);
-  EXPECT_EQ(plain_st.decompressed_bytes, expected_decoded_bytes);
-  // kFsst's direct IN matcher early-exits once a string exceeds max_needle_len,
-  // so it decodes no more than the full column length.
-  EXPECT_GT(fsst_st.decompressed_bytes, 0U);
-  EXPECT_LE(fsst_st.decompressed_bytes, expected_decoded_bytes);
 }
 
 TEST(PaxCompressedJitTest,
@@ -1254,8 +829,9 @@ TEST(PaxCompressedJitTest, PaxChunkGenericIntMaskMatchesBlockApiTelemetry) {
                            .cols = cols.data()};
 
   PaxCompressedJit::ResetDecompressionTelemetry();
-  const auto grid_res =
-      PaxCompressedJit::FilterRowIndicesNativeGrid(grid, preds, {}, {}, 1);
+  const PaxDoubleAggSpec cnt_spec{.shape = PaxDoubleAggShape::kCountStar};
+  const auto grid_res = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+      grid, preds, {}, {}, cnt_spec, 1);
   const auto grid_tel = PaxCompressedJit::GetDecompressionTelemetry();
 
   PaxCompressedJit::ResetDecompressionTelemetry();
@@ -1263,7 +839,7 @@ TEST(PaxCompressedJitTest, PaxChunkGenericIntMaskMatchesBlockApiTelemetry) {
       PaxCompressedJit::FilterRowIndices(chunk, preds, {}, {}, 1);
   const auto chunk_tel = PaxCompressedJit::GetDecompressionTelemetry();
 
-  EXPECT_EQ(chunk_res.row_indices, grid_res.row_indices);
+  EXPECT_EQ(chunk_res.row_indices.size(), grid_res.count);
   EXPECT_EQ(chunk_res.stats.rgs_jit_decompressed,
             grid_res.stats.rgs_jit_decompressed);
   EXPECT_EQ(chunk_res.stats.decompressed_rows,
@@ -1426,8 +1002,10 @@ TEST(PaxCompressedJitTest, PaxChunkAndNativeBlockDecompressionTelemetryParity) {
                                .cols = int_grid_cols.data()};
 
   PaxCompressedJit::ResetDecompressionTelemetry();
+  const PaxDoubleAggSpec cnt_spec{.shape = PaxDoubleAggShape::kCountStar};
   const auto blk_rows_res =
-      PaxCompressedJit::FilterRowIndicesNativeGrid(int_grid, ipreds, {}, {}, 1);
+      PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+          int_grid, ipreds, {}, {}, cnt_spec, 1);
   const auto blk_tel = PaxCompressedJit::GetDecompressionTelemetry();
 
   PaxCompressedJit::ResetDecompressionTelemetry();
@@ -1435,7 +1013,7 @@ TEST(PaxCompressedJitTest, PaxChunkAndNativeBlockDecompressionTelemetryParity) {
       PaxCompressedJit::FilterRowIndices(dfp_chunk, ipreds, {}, {}, 1);
   const auto chk_tel = PaxCompressedJit::GetDecompressionTelemetry();
 
-  EXPECT_EQ(chk_rows_res.row_indices, blk_rows_res.row_indices);
+  EXPECT_EQ(chk_rows_res.row_indices.size(), blk_rows_res.count);
   EXPECT_EQ(chk_rows_res.stats.rgs_jit_executed,
             blk_rows_res.stats.rgs_jit_executed);
   EXPECT_EQ(chk_rows_res.stats.rgs_jit_decompressed,
@@ -1484,8 +1062,8 @@ TEST(PaxCompressedJitTest, PaxChunkAndNativeBlockDecompressionTelemetryParity) {
                            .cols = grid_cols.data()};
 
   PaxCompressedJit::ResetDecompressionTelemetry();
-  const auto g_dmask =
-      PaxCompressedJit::FilterRowIndicesNativeGrid(grid, {}, dpreds, {}, 1);
+  const auto g_dmask = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+      grid, {}, dpreds, {}, cnt_spec, 1);
   const auto g_dtel = PaxCompressedJit::GetDecompressionTelemetry();
 
   PaxCompressedJit::ResetDecompressionTelemetry();
@@ -1493,7 +1071,7 @@ TEST(PaxCompressedJitTest, PaxChunkAndNativeBlockDecompressionTelemetryParity) {
       PaxCompressedJit::FilterRowIndices(patas_chunk, {}, dpreds, {}, 1);
   const auto c_dtel = PaxCompressedJit::GetDecompressionTelemetry();
 
-  EXPECT_EQ(c_dmask.row_indices, g_dmask.row_indices);
+  EXPECT_EQ(c_dmask.row_indices.size(), g_dmask.count);
   EXPECT_EQ(c_dmask.stats.decompressed_rows, kN);
   EXPECT_EQ(c_dmask.stats.decompressed_bytes, kN * sizeof(double));
   EXPECT_EQ(
@@ -1509,94 +1087,23 @@ TEST(PaxCompressedJitTest, PaxChunkAndNativeBlockDecompressionTelemetryParity) {
   const PaxDoubleAggSpec agg_spec{
       .shape = PaxDoubleAggShape::kMulTwoCols, .col0 = 2, .col1 = 3};
   PaxCompressedJit::ResetDecompressionTelemetry();
-  const auto c_agg = PaxCompressedJit::FusedDoubleFilterAggregate(
-      patas_chunk, {}, dpreds, {}, agg_spec, 1);
-  const auto c_agg_tel = PaxCompressedJit::GetDecompressionTelemetry();
-  EXPECT_GT(c_agg.count, 0U);
-  EXPECT_EQ(c_agg.stats.rgs_fallback, 1U);
+  const auto g_agg = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+      grid, ipreds, {}, {}, agg_spec, 1);
+  const auto g_agg_tel = PaxCompressedJit::GetDecompressionTelemetry();
+  EXPECT_GT(g_agg.count, 0U);
+  EXPECT_EQ(g_agg.stats.rgs_fallback, 0U);
   EXPECT_EQ(
-      c_agg_tel
+      g_agg_tel
           .by_scheme_op[static_cast<size_t>(PaxChunk::Scheme::kChimp128)]
                        [static_cast<size_t>(PaxJitOpKind::kFusedDoubleAgg)]
           .decompressed_rows,
       2U * kN);
   EXPECT_EQ(
-      c_agg_tel
+      g_agg_tel
           .by_scheme_op[static_cast<size_t>(PaxChunk::Scheme::kChimp128)]
                        [static_cast<size_t>(PaxJitOpKind::kFusedDoubleAgg)]
           .decompressed_bytes,
       size_t{2} * kN * sizeof(double));
-}
-
-TEST(PaxCompressedJitTest,
-     PaxChunkMultiColFallbackAttributesDistinctSchemesAndOrderInvariance) {
-  if (!PaxCompressedJit::IsAvailable()) {
-    GTEST_SKIP() << "LLVM JIT not available";
-  }
-
-  constexpr uint32_t kN = 128;
-  const Schema schema("t_mixed", {Column("pk", ValueType::kInt64),
-                                  Column("k", ValueType::kInt64),
-                                  Column("d_noisy", ValueType::kDouble),
-                                  Column("d_const", ValueType::kDouble)});
-  std::vector<Row> rows;
-  rows.reserve(kN);
-  double expected_sum = 0.0;
-  for (uint32_t i = 0; i < kN; ++i) {
-    // High-precision non-decimal values force a non-ALP floating-point scheme
-    // (Chimp128/Plain), while `d_const` encodes as `kConst`.
-    const double d_noisy =
-        1.23456789012345 + (static_cast<double>(i) * 0.31415926535);
-    const double d_const = 2.5;
-    if (i < 64) {
-      expected_sum += d_noisy * d_const;
-    }
-    rows.emplace_back(std::vector<Value>{Value(static_cast<int64_t>(i)),
-                                         Value(static_cast<int64_t>(i)),
-                                         Value(d_noisy), Value(d_const)});
-  }
-
-  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
-  auto chunk_or =
-      PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, schema), schema);
-  ASSERT_TRUE(chunk_or.HasValue());
-  const PaxChunk chunk = chunk_or.MoveValue();
-
-  const auto s_noisy =
-      static_cast<PaxChunk::Scheme>(chunk.GetFooter().encodings[2]);
-  const auto s_const =
-      static_cast<PaxChunk::Scheme>(chunk.GetFooter().encodings[3]);
-  ASSERT_NE(s_noisy, s_const);
-  ASSERT_EQ(s_const, PaxChunk::Scheme::kConst);
-
-  const std::array<PaxIntRangePred, 1> ipreds = {PaxIntRangePred{
-      .col = 1, .has_lo = true, .lo = 0, .has_hi = true, .hi = 63}};
-
-  for (const auto [col0, col1] :
-       std::array<std::pair<slot_t, slot_t>, 2>{{{2, 3}, {3, 2}}}) {
-    const PaxDoubleAggSpec spec{
-        .shape = PaxDoubleAggShape::kMulTwoCols, .col0 = col0, .col1 = col1};
-    PaxCompressedJit::ResetDecompressionTelemetry();
-    const auto res = PaxCompressedJit::FusedDoubleFilterAggregate(
-        chunk, ipreds, {}, {}, spec, 1);
-    const auto tel = PaxCompressedJit::GetDecompressionTelemetry();
-
-    EXPECT_EQ(res.count, 64U);
-    EXPECT_NEAR(res.sum, expected_sum, 1e-6);
-    EXPECT_EQ(res.stats.rgs_fallback, 1U);
-    EXPECT_EQ(tel.totals.fallback_rgs, 1U);
-
-    const auto& noisy_cnt =
-        tel.by_scheme_op[static_cast<size_t>(s_noisy)]
-                        [static_cast<size_t>(PaxJitOpKind::kFusedDoubleAgg)];
-    const auto& const_cnt =
-        tel.by_scheme_op[static_cast<size_t>(s_const)]
-                        [static_cast<size_t>(PaxJitOpKind::kFusedDoubleAgg)];
-    EXPECT_EQ(noisy_cnt.decompressed_rows, kN);
-    EXPECT_EQ(noisy_cnt.decompressed_bytes, kN * sizeof(double));
-    EXPECT_EQ(const_cnt.decompressed_rows, kN);
-    EXPECT_EQ(const_cnt.decompressed_bytes, kN * sizeof(double));
-  }
 }
 
 namespace {
@@ -1875,13 +1382,9 @@ TEST(PaxCompressedJitTest, NativeGridZoneMapAllPassFirstPredCountStar) {
 
   const auto agg_res = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
       grid, ipreds, {}, {}, agg_spec, 1);
-  const auto rows_res =
-      PaxCompressedJit::FilterRowIndicesNativeGrid(grid, ipreds, {}, {}, 1);
 
   EXPECT_EQ(agg_res.count, 200U);
   EXPECT_EQ(agg_res.stats.rgs_fallback, 0U);
-  EXPECT_EQ(rows_res.row_indices.size(), 200U);
-  EXPECT_EQ(rows_res.stats.rgs_fallback, 0U);
 }
 
 TEST(PaxCompressedJitTest, ForBpWideByteWidths5To7DirectJit) {
@@ -1913,23 +1416,25 @@ TEST(PaxCompressedJitTest, ForBpWideByteWidths5To7DirectJit) {
         ++exp_cnt;
       }
     }
-    const PaxIntRangePred pred{
-        .col = 0, .has_lo = true, .lo = lo, .has_hi = true, .hi = hi};
+    const std::array<PaxIntRangePred, 1> preds = {PaxIntRangePred{
+        .col = 0, .has_lo = true, .lo = lo, .has_hi = true, .hi = hi}};
+    const std::array<uint32_t, 1> block_rows = {kN};
+    const std::array<PaxNativeColBlockRef, 1> grid_cols = {{
+        {.raw_bytes = {}, .owned_block = &blk},
+    }};
+    const PaxNativeGrid grid{.block_count = 1,
+                             .col_count = 1,
+                             .block_rows = block_rows.data(),
+                             .cols = grid_cols.data()};
+    const PaxDoubleAggSpec cnt_spec{.shape = PaxDoubleAggShape::kCountStar};
+    const auto res = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+        grid, preds, {}, {}, cnt_spec, 1);
 
-    std::vector<uint8_t> raw;
-    ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw)) << "bpv=" << bpv;
-    alignas(64) std::array<uint64_t, 16> mask{};
-    uint32_t alive = 0;
-    PaxJitStats mst;
-    ASSERT_TRUE(PaxCompressedJit::FilterRangeNativeBlock(
-        raw, kN, pred, /*and_mode=*/false, mask.data(), &alive, &mst))
-        << "bpv=" << bpv;
-
-    EXPECT_EQ(alive, exp_cnt) << "bpv=" << bpv;
-    EXPECT_EQ(mst.rgs_fallback, 0U) << "bpv=" << bpv;
-    EXPECT_EQ(mst.rgs_jit_direct_compressed, 1U) << "bpv=" << bpv;
-    EXPECT_EQ(mst.rgs_jit_decompressed, 0U) << "bpv=" << bpv;
-    EXPECT_NE(mst.FormatSummary().find("direct_compressed=1"),
+    EXPECT_EQ(res.count, exp_cnt) << "bpv=" << bpv;
+    EXPECT_EQ(res.stats.rgs_fallback, 0U) << "bpv=" << bpv;
+    EXPECT_EQ(res.stats.rgs_jit_direct_compressed, 1U) << "bpv=" << bpv;
+    EXPECT_EQ(res.stats.rgs_jit_decompressed, 0U) << "bpv=" << bpv;
+    EXPECT_NE(res.stats.FormatSummary().find("direct_compressed=1"),
               std::string::npos);
   }
 }
@@ -1942,28 +1447,31 @@ TEST(PaxCompressedJitTest, PaxJitQueryScopeAggregatesAcrossCallsAndNesting) {
   }
   const PaxNativeBlock blk =
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, {});
-  std::vector<uint8_t> raw;
-  ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw));
-  const PaxIntRangePred pred{
-      .col = 0, .has_lo = true, .lo = 110, .has_hi = true, .hi = 150};
+  const std::array<uint32_t, 1> block_rows = {kN};
+  const std::array<PaxNativeColBlockRef, 1> grid_cols = {{
+      {.raw_bytes = {}, .owned_block = &blk},
+  }};
+  const PaxNativeGrid grid{.block_count = 1,
+                           .col_count = 1,
+                           .block_rows = block_rows.data(),
+                           .cols = grid_cols.data()};
+  const std::array<PaxIntRangePred, 1> preds = {PaxIntRangePred{
+      .col = 0, .has_lo = true, .lo = 110, .has_hi = true, .hi = 150}};
+  const PaxDoubleAggSpec cnt_spec{.shape = PaxDoubleAggShape::kCountStar};
 
   PaxJitStats outer_stats;
   PaxJitStats inner_stats;
   {
     PaxJitQueryScope outer(&outer_stats);
     PaxJitQueryScope dup_outer(&outer_stats);
-    alignas(64) std::array<uint64_t, 2> mask1{};
-    uint32_t alive1 = 0;
-    ASSERT_TRUE(PaxCompressedJit::FilterRangeNativeBlock(
-        raw, kN, pred, false, mask1.data(), &alive1, nullptr));
-    EXPECT_EQ(alive1, 41U);
+    const auto r1 = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+        grid, preds, {}, {}, cnt_spec, 1);
+    EXPECT_EQ(r1.count, 41U);
     {
       PaxJitQueryScope inner(&inner_stats);
-      alignas(64) std::array<uint64_t, 2> mask2{};
-      uint32_t alive2 = 0;
-      ASSERT_TRUE(PaxCompressedJit::FilterRangeNativeBlock(
-          raw, kN, pred, false, mask2.data(), &alive2, nullptr));
-      EXPECT_EQ(alive2, 41U);
+      const auto r2 = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+          grid, preds, {}, {}, cnt_spec, 1);
+      EXPECT_EQ(r2.count, 41U);
     }
   }
 
@@ -1989,6 +1497,7 @@ TEST(PaxCompressedJitTest,
     std::memcpy(&dbl_alp_bits[i], &da, sizeof(da));
   }
 
+  const std::array<uint32_t, 1> block_rows = {kN};
   auto check_direct_int = [&](const char* name, PaxChunk::Scheme expected,
                               const std::vector<int64_t>& vals, int64_t lo,
                               int64_t hi, bool require_llvm) {
@@ -2008,26 +1517,29 @@ TEST(PaxCompressedJitTest,
         ++exp_cnt;
       }
     }
-    const PaxIntRangePred pred{
-        .col = 0, .has_lo = true, .lo = lo, .has_hi = true, .hi = hi};
+    const std::array<PaxIntRangePred, 1> preds = {PaxIntRangePred{
+        .col = 0, .has_lo = true, .lo = lo, .has_hi = true, .hi = hi}};
+    const std::array<PaxNativeColBlockRef, 1> cols = {{
+        {.raw_bytes = {}, .owned_block = &blk},
+    }};
+    const PaxNativeGrid grid{.block_count = 1,
+                             .col_count = 1,
+                             .block_rows = block_rows.data(),
+                             .cols = cols.data()};
+    const PaxDoubleAggSpec cnt_spec{.shape = PaxDoubleAggShape::kCountStar};
+    const auto res = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+        grid, preds, {}, {}, cnt_spec, 1);
 
-    std::vector<uint8_t> raw;
-    ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw)) << "scheme=" << name;
-    alignas(64) std::array<uint64_t, 8> mask{};
-    uint32_t alive = 0;
-    PaxJitStats st;
-    ASSERT_TRUE(PaxCompressedJit::FilterRangeNativeBlock(
-        raw, kN, pred, /*and_mode=*/false, mask.data(), &alive, &st))
-        << "scheme=" << name;
-
-    EXPECT_EQ(alive, exp_cnt) << "scheme=" << name;
-    EXPECT_EQ(st.rgs_fallback, 0U) << "scheme=" << name;
+    EXPECT_EQ(res.count, exp_cnt) << "scheme=" << name;
+    EXPECT_EQ(res.stats.rgs_fallback, 0U) << "scheme=" << name;
     if (expected == PaxChunk::Scheme::kDict ||
         expected == PaxChunk::Scheme::kOpDict) {
-      EXPECT_EQ(st.rgs_jit_direct_compressed, 1U) << "scheme=" << name;
-      EXPECT_EQ(st.rgs_jit_decompressed, 0U) << "scheme=" << name;
+      EXPECT_EQ(res.stats.rgs_jit_direct_compressed, 1U) << "scheme=" << name;
+      EXPECT_EQ(res.stats.rgs_jit_decompressed, 0U) << "scheme=" << name;
     } else {
-      EXPECT_EQ(st.rgs_jit_direct_compressed + st.rgs_jit_decompressed, 1U)
+      EXPECT_EQ(
+          res.stats.rgs_jit_direct_compressed + res.stats.rgs_jit_decompressed,
+          1U)
           << "scheme=" << name;
     }
   };
@@ -2042,7 +1554,6 @@ TEST(PaxCompressedJitTest,
   check_direct_int("OPDICT", PaxChunk::Scheme::kOpDict, small_dict, 20, 50,
                    true);
 
-  const std::array<uint32_t, 1> block_rows = {kN};
   SetTestEnv("TINYLAMB_FORCE_SCHEME", "CONST");
   const PaxNativeBlock const_dbl_blk = EncodePaxNativeNumericBlock(
       ValueType::kDouble, false, dbl_const_bits, {});
@@ -2491,21 +2002,26 @@ TEST(PaxCompressedJitTest, Dict64AndBigOffsetFilterRangeExtremeValues) {
   }
   const PaxNativeBlock dict_blk =
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, dict_vals, {});
-  const PaxIntRangePred all_pred{.col = 0,
-                                 .has_lo = true,
-                                 .lo = std::numeric_limits<int64_t>::min(),
-                                 .has_hi = true,
-                                 .hi = std::numeric_limits<int64_t>::max()};
+  const std::array<PaxIntRangePred, 1> all_preds = {
+      PaxIntRangePred{.col = 0,
+                      .has_lo = true,
+                      .lo = std::numeric_limits<int64_t>::min(),
+                      .has_hi = true,
+                      .hi = std::numeric_limits<int64_t>::max()}};
+  const std::array<uint32_t, 1> block_rows = {kN};
+  const PaxDoubleAggSpec cnt_spec{.shape = PaxDoubleAggShape::kCountStar};
 
-  std::vector<uint8_t> dict_raw;
-  ASSERT_TRUE(SerializePaxNativeBlock(dict_blk, &dict_raw));
-  alignas(64) std::array<uint64_t, 16> dict_mask{};
-  uint32_t dict_alive = 0;
-  ASSERT_TRUE(PaxCompressedJit::FilterRangeNativeBlock(
-      dict_raw, kN, all_pred, false, dict_mask.data(), &dict_alive));
-  EXPECT_EQ(dict_alive, kN);
-
-  // Offsets whose span exceeds UINT64_MAX range risks (BitWeave / ForBp).
+  const std::array<PaxNativeColBlockRef, 1> dict_cols = {{
+      {.raw_bytes = {}, .owned_block = &dict_blk},
+  }};
+  const PaxNativeGrid dict_grid{.block_count = 1,
+                                .col_count = 1,
+                                .block_rows = block_rows.data(),
+                                .cols = dict_cols.data()};
+  EXPECT_EQ(PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+                dict_grid, all_preds, {}, {}, cnt_spec, 1)
+                .count,
+            kN);
 
   std::vector<int64_t> big_off_vals(kN);
   for (uint32_t i = 0; i < kN; ++i) {
@@ -2514,14 +2030,17 @@ TEST(PaxCompressedJitTest, Dict64AndBigOffsetFilterRangeExtremeValues) {
   }
   const PaxNativeBlock big_blk =
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, big_off_vals, {});
-
-  std::vector<uint8_t> big_raw;
-  ASSERT_TRUE(SerializePaxNativeBlock(big_blk, &big_raw));
-  alignas(64) std::array<uint64_t, 16> big_mask{};
-  uint32_t big_alive = 0;
-  ASSERT_TRUE(PaxCompressedJit::FilterRangeNativeBlock(
-      big_raw, kN, all_pred, false, big_mask.data(), &big_alive));
-  EXPECT_EQ(big_alive, kN);
+  const std::array<PaxNativeColBlockRef, 1> big_cols = {{
+      {.raw_bytes = {}, .owned_block = &big_blk},
+  }};
+  const PaxNativeGrid big_grid{.block_count = 1,
+                               .col_count = 1,
+                               .block_rows = block_rows.data(),
+                               .cols = big_cols.data()};
+  EXPECT_EQ(PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+                big_grid, all_preds, {}, {}, cnt_spec, 1)
+                .count,
+            kN);
 }
 
 TEST(PaxCompressedJitTest, VarCharDict64AllPassNoShiftUb) {
@@ -2553,23 +2072,30 @@ TEST(PaxCompressedJitTest, VarCharDict64AllPassNoShiftUb) {
 
 TEST(PaxCompressedJitTest, AlpMulConstMinusColMulConstPlusColFractionalConst) {
   constexpr uint32_t kN = 16;
-  const Schema schema(
-      "t", {Column("a", ValueType::kDouble), Column("b", ValueType::kDouble),
-            Column("c", ValueType::kDouble)});
-  std::vector<Row> rows;
-  rows.reserve(kN);
+  std::vector<int64_t> a_bits(kN);
+  std::vector<int64_t> b_bits(kN);
   double expected = 0.0;
   for (uint32_t i = 0; i < kN; ++i) {
     const double a = 100.0;
     const double b = 0.0;
-    const double c = 0.0;
-    rows.push_back(Row({Value(a), Value(b), Value(c)}));
-    expected += a * (1.005 - b) * (1.0 + c);
+    std::memcpy(&a_bits[i], &a, sizeof(a));
+    std::memcpy(&b_bits[i], &b, sizeof(b));
+    expected += a * (1.005 - b) * (1.0 + b);
   }
-  auto chunk_or =
-      PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, schema), schema);
-  ASSERT_TRUE(chunk_or.HasValue());
-  const PaxChunk chunk = chunk_or.MoveValue();
+  const PaxNativeBlock a_blk =
+      EncodePaxNativeNumericBlock(ValueType::kDouble, false, a_bits, {});
+  const PaxNativeBlock b_blk =
+      EncodePaxNativeNumericBlock(ValueType::kDouble, false, b_bits, {});
+  const std::array<uint32_t, 1> block_rows = {kN};
+  const std::array<PaxNativeColBlockRef, 3> cols = {{
+      {.raw_bytes = {}, .owned_block = &a_blk},
+      {.raw_bytes = {}, .owned_block = &b_blk},
+      {.raw_bytes = {}, .owned_block = &b_blk},
+  }};
+  const PaxNativeGrid grid{.block_count = 1,
+                           .col_count = 3,
+                           .block_rows = block_rows.data(),
+                           .cols = cols.data()};
   const PaxDoubleAggSpec spec{
       .shape = PaxDoubleAggShape::kMulConstMinusColMulConstPlusCol,
       .col0 = 0,
@@ -2578,132 +2104,11 @@ TEST(PaxCompressedJitTest, AlpMulConstMinusColMulConstPlusColFractionalConst) {
       .k0 = 1.005,
       .k1 = 1.0};
 
-  const auto res =
-      PaxCompressedJit::FusedDoubleFilterAggregate(chunk, {}, {}, {}, spec);
+  const auto res = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+      grid, {}, {}, {}, spec);
 
   EXPECT_EQ(res.count, kN);
   EXPECT_NEAR(res.sum, expected, 1e-9);
-}
-
-TEST(PaxCompressedJitTest, GroupedVarCharContainsUtf8UnderscoreWildcard) {
-  constexpr uint32_t kN = 256;
-  const std::array<std::string, 4> vals = {
-      "\xe2\x82\xac",  // "€" (1 code point, 3 bytes) -> must NOT match %__%
-      "\xe2\x82\xac\xe2\x82\xac",  // "€€" (2 code points) -> must match %__%
-      "ab",                        // 2 ASCII code points -> must match %__%
-      "a",                         // 1 ASCII code point -> must NOT match %__%
-  };
-  std::vector<uint8_t> bytes;
-  std::vector<uint32_t> ends;
-  ends.reserve(kN);
-  for (uint32_t i = 0; i < kN; ++i) {
-    const std::string& s = vals[i % vals.size()];
-    bytes.insert(bytes.end(), s.begin(), s.end());
-    ends.push_back(static_cast<uint32_t>(bytes.size()));
-  }
-  const PaxNativeBlock blk = EncodePaxNativeVarcharBlock(bytes, ends, {}, kN);
-  std::vector<uint8_t> raw;
-  ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw));
-  auto dfa = PaxCompressedJit::CompiledContainsDfa::Compile("__", true);
-  if (!(dfa.has_value())) {
-    FAIL() << "Expected a value for dfa";
-  }
-
-  std::unordered_map<std::string, uint64_t> got;
-  auto emit_cb = [](void* ctx, std::string_view key, uint64_t cnt) {
-    auto* m = static_cast<std::unordered_map<std::string, uint64_t>*>(ctx);
-    (*m)[std::string(key)] += cnt;
-  };
-  ASSERT_TRUE(PaxCompressedJit::GroupedVarCharContainsCountBlock(
-      raw, {}, false, kN, *dfa, &got, emit_cb));
-
-  EXPECT_EQ(got.count("\xe2\x82\xac"), 0U);
-  EXPECT_EQ(got.count("a"), 0U);
-  EXPECT_EQ(got["\xe2\x82\xac\xe2\x82\xac"], kN / 4U);
-  EXPECT_EQ(got["ab"], kN / 4U);
-}
-
-TEST(PaxCompressedJitTest,
-     GroupedVarCharContainsCountBlockDoesNotPartialEmitOnFailure) {
-  // Subregion 0: valid constant string matching "abc".
-  // Subregion 1: malformed kDict subregion that fails validation.
-  PaxNativeBlock blk;
-  blk.type = ValueType::kVarChar;
-  blk.total_rows = 4;
-
-  PaxNativeSubRegion sub0;
-  sub0.scheme = PaxChunk::Scheme::kConst;
-  sub0.param = 0;
-  sub0.row_count = 2;
-  const std::string s0 = "xxabcxx";
-  sub0.bytes.resize(4 + s0.size());
-  const auto s0_len = static_cast<uint32_t>(s0.size());
-  sub0.bytes[0] = static_cast<char>((s0_len >> 24U) & 0xFFU);
-  sub0.bytes[1] = static_cast<char>((s0_len >> 16U) & 0xFFU);
-  sub0.bytes[2] = static_cast<char>((s0_len >> 8U) & 0xFFU);
-  sub0.bytes[3] = static_cast<char>(s0_len & 0xFFU);
-  std::memcpy(sub0.bytes.data() + 4, s0.data(), s0.size());
-  blk.subs.push_back(std::move(sub0));
-
-  PaxNativeSubRegion sub1;
-  sub1.scheme = PaxChunk::Scheme::kDict;
-  sub1.param = 0;
-  sub1.row_count = 2;
-  sub1.bytes.assign(2, '\0');  // truncated/invalid dictionary payload
-  blk.subs.push_back(std::move(sub1));
-
-  std::vector<uint8_t> raw;
-  ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw));
-  auto dfa = PaxCompressedJit::CompiledContainsDfa::Compile("abc", false);
-  if (!(dfa.has_value())) {
-    FAIL() << "Expected a value for dfa";
-  }
-
-  size_t emit_calls = 0;
-  auto emit_cb = [](void* ctx, std::string_view /*key*/, uint64_t /*cnt*/) {
-    ++(*static_cast<size_t*>(ctx));
-  };
-
-  EXPECT_FALSE(PaxCompressedJit::GroupedVarCharContainsCountBlock(
-      raw, {}, false, 4, *dfa, &emit_calls, emit_cb));
-  EXPECT_EQ(emit_calls, 0U);
-}
-
-TEST(PaxCompressedJitTest,
-     FusedTpchQ1DoubleFallsBackWhenMantissaSumOverflowsInt64) {
-  std::vector<Column> cols;
-  cols.emplace_back(ColumnName("__rowid"), ValueType::kInt64,
-                    Constraint(Constraint::kPrimaryKey));
-  cols.emplace_back(ColumnName("l_quantity"), ValueType::kDouble);
-  cols.emplace_back(ColumnName("l_extendedprice"), ValueType::kDouble);
-  cols.emplace_back(ColumnName("l_discount"), ValueType::kDouble);
-  cols.emplace_back(ColumnName("l_tax"), ValueType::kDouble);
-  cols.emplace_back(ColumnName("l_shipdate"), ValueType::kInt64);
-  cols.emplace_back(ColumnName("l_returnflag"), ValueType::kVarChar);
-  cols.emplace_back(ColumnName("l_linestatus"), ValueType::kVarChar);
-  const Schema sc("lineitem_q1_overflow_test", std::move(cols), 0, 1);
-
-  std::vector<Row> rows;
-  constexpr size_t kN = 1024;
-  rows.reserve(kN);
-  for (size_t i = 0; i < kN; ++i) {
-    // 1e16 is exact in IEEE-754 double and encodes as ALP mantissa 10^16;
-    // summing 1024 rows exceeds INT64_MAX (~9.22e18) and must not wrap.
-    const double ext = 10000000000000000.0 + static_cast<double>(i * 2U);
-    rows.emplace_back(std::vector<Value>{
-        Value(static_cast<int64_t>(i)), Value(1.0), Value(ext), Value(0.05),
-        Value(0.02), Value(static_cast<int64_t>(9000)), Value("A"),
-        Value("F")});
-  }
-  auto chunk_or = PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, sc), sc);
-  ASSERT_TRUE(chunk_or.HasValue());
-  const PaxChunk chunk = chunk_or.MoveValue();
-
-  const auto got = PaxCompressedJit::FusedTpchQ1Double(chunk, 5, 10200, 6, 7, 1,
-                                                       2, 3, 4, /*threads=*/1);
-
-  EXPECT_EQ(got.stats.rgs_jit_executed, 0U);
-  EXPECT_EQ(got.stats.rgs_fallback, got.stats.rgs_total);
 }
 
 TEST(PaxCompressedJitTest, FusedTpchQ1FallsBackOnNullableRowGroups) {
@@ -2750,380 +2155,6 @@ TEST(PaxCompressedJitTest, FusedTpchQ1FallsBackOnNullableRowGroups) {
   EXPECT_LE(total_count, kN - 1024U);
 }
 
-TEST(PaxCompressedJitTest, FusedDictDisjScalarAggB4ShapeAllValEncodings) {
-  if (!PaxCompressedJit::IsAvailable()) {
-    GTEST_SKIP() << "LLVM JIT not available";
-  }
-  constexpr uint32_t kN = 4096;
-  constexpr uint32_t kSwDictSize = 2000;
-  constexpr uint32_t kUsCode = 2;
-
-  std::vector<uint8_t> cc_codes(kN);
-  std::vector<uint16_t> sw_codes(kN);
-  std::vector<uint64_t> sw_bits((kSwDictSize + 63) / 64, 0);
-  // Every 4th dictionary word matches LIKE '%data%'.
-  for (uint32_t c = 0; c < kSwDictSize; c += 4) {
-    sw_bits[c >> 6] |= uint64_t{1} << (c & 63);
-  }
-
-  std::vector<int64_t> flat_vals(kN);
-  std::vector<uint8_t> for8_vals(kN);
-  std::vector<uint16_t> for16_vals(kN);
-  std::vector<uint32_t> for32_vals(kN);
-  constexpr int64_t kForBase = -500;
-
-  uint64_t exp_cnt = 0;
-  __int128_t exp_flat_sum = 0;
-  __int128_t exp_for8_sum = 0;
-  __int128_t exp_for16_sum = 0;
-  __int128_t exp_for32_sum = 0;
-  for (uint32_t i = 0; i < kN; ++i) {
-    cc_codes[i] = static_cast<uint8_t>(i % 5);
-    sw_codes[i] = static_cast<uint16_t>((i * 37U) % kSwDictSize);
-    flat_vals[i] = static_cast<int64_t>((i % 997) - 300);
-    for8_vals[i] = static_cast<uint8_t>(i % 251);
-    for16_vals[i] = static_cast<uint16_t>(i % 40000);
-    for32_vals[i] = static_cast<uint32_t>(i * 1000U);
-
-    const bool hit =
-        (cc_codes[i] == kUsCode) ||
-        (((sw_bits[sw_codes[i] >> 6] >> (sw_codes[i] & 63)) & 1ULL) != 0ULL);
-    if (hit) {
-      ++exp_cnt;
-      exp_flat_sum += flat_vals[i];
-      exp_for8_sum += kForBase + for8_vals[i];
-      exp_for16_sum += kForBase + for16_vals[i];
-      exp_for32_sum += kForBase + for32_vals[i];
-    }
-  }
-
-  PaxCompressedJit::DictDisjScalarAggSpec spec{};
-  spec.num_branches = 2;
-  spec.branches[0].match_kind =
-      PaxCompressedJit::DictDisjBranchRef::MatchKind::kEqCode;
-  spec.branches[0].code_bytes = 1;
-  spec.branches[0].eq_code = kUsCode;
-  spec.branches[0].codes = cc_codes.data();
-
-  spec.branches[1].match_kind =
-      PaxCompressedJit::DictDisjBranchRef::MatchKind::kBitset;
-  spec.branches[1].code_bytes = 2;
-  spec.branches[1].dict_size = kSwDictSize;
-  spec.branches[1].codes = reinterpret_cast<const uint8_t*>(sw_codes.data());
-  spec.branches[1].bits = sw_bits.data();
-
-  PaxCompressedJit::DictDisjScalarAggResult res{};
-
-  // kNone (COUNT(*) only)
-  spec.val_encoding =
-      PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kNone;
-  ASSERT_TRUE(PaxCompressedJit::FusedDictDisjScalarAggChunk(kN, spec, &res));
-  EXPECT_EQ(res.matched_rows, exp_cnt);
-  EXPECT_EQ(res.non_null_values, 0U);
-  EXPECT_EQ(res.sum, 0);
-
-  // kFlatI64
-  spec.val_encoding =
-      PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kFlatI64;
-  spec.val_ptr = reinterpret_cast<const uint8_t*>(flat_vals.data());
-  ASSERT_TRUE(PaxCompressedJit::FusedDictDisjScalarAggChunk(kN, spec, &res));
-  EXPECT_EQ(res.matched_rows, exp_cnt);
-  EXPECT_EQ(res.non_null_values, exp_cnt);
-  EXPECT_EQ(res.sum, exp_flat_sum);
-
-  // kForU8
-  spec.val_encoding =
-      PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU8;
-  spec.val_base = kForBase;
-  spec.val_ptr = for8_vals.data();
-  ASSERT_TRUE(PaxCompressedJit::FusedDictDisjScalarAggChunk(kN, spec, &res));
-  EXPECT_EQ(res.matched_rows, exp_cnt);
-  EXPECT_EQ(res.sum, exp_for8_sum);
-
-  // kForU16
-  spec.val_encoding =
-      PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU16;
-  spec.val_ptr = reinterpret_cast<const uint8_t*>(for16_vals.data());
-  ASSERT_TRUE(PaxCompressedJit::FusedDictDisjScalarAggChunk(kN, spec, &res));
-  EXPECT_EQ(res.matched_rows, exp_cnt);
-  EXPECT_EQ(res.sum, exp_for16_sum);
-
-  // kForU32
-  spec.val_encoding =
-      PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU32;
-  spec.val_ptr = reinterpret_cast<const uint8_t*>(for32_vals.data());
-  ASSERT_TRUE(PaxCompressedJit::FusedDictDisjScalarAggChunk(kN, spec, &res));
-  EXPECT_EQ(res.matched_rows, exp_cnt);
-  EXPECT_EQ(res.sum, exp_for32_sum);
-
-  // kConstI64
-  spec.val_encoding =
-      PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kConstI64;
-  spec.val_base = 42;
-  spec.val_ptr = nullptr;
-  ASSERT_TRUE(PaxCompressedJit::FusedDictDisjScalarAggChunk(kN, spec, &res));
-  EXPECT_EQ(res.matched_rows, exp_cnt);
-  EXPECT_EQ(res.non_null_values, exp_cnt);
-  EXPECT_EQ(res.sum, static_cast<__int128_t>(exp_cnt) * 42);
-}
-
-TEST(PaxCompressedJitTest, FusedDictDisjScalarAggNullsAndInt128Overflow) {
-  if (!PaxCompressedJit::IsAvailable()) {
-    GTEST_SKIP() << "LLVM JIT not available";
-  }
-  constexpr uint32_t kN = 1024;
-  constexpr uint32_t kDictSize = 64;
-  constexpr uint32_t kNullCode = kDictSize;  // intentionally >= dict_size
-
-  std::vector<uint8_t> b0_codes(kN);
-  std::vector<uint8_t> b0_nulls(kN, 0);
-  std::vector<uint32_t> b1_codes(kN);
-  std::vector<uint64_t> b1_bits(1, 0x0F0F0F0F0F0F0F0FULL);
-  std::vector<int64_t> vals(kN);
-  std::vector<uint8_t> val_nulls(kN, 0);
-
-  uint64_t exp_cnt = 0;
-  uint64_t exp_vcnt = 0;
-  __int128_t exp_sum = 0;
-  constexpr int64_t kHuge =
-      1000000000000000000LL;  // 1e18 (1024 * 1e18 > INT64_MAX)
-  for (uint32_t i = 0; i < kN; ++i) {
-    b0_codes[i] = static_cast<uint8_t>(i % 4);
-    b0_nulls[i] = (i % 7 == 0) ? 1 : 0;
-    // Inject sentinel null_code (>= dict_size) to verify branchless bounds
-    // safety.
-    b1_codes[i] = (i % 5 == 0) ? kNullCode : (i % kDictSize);
-    vals[i] = kHuge + static_cast<int64_t>(i);
-    val_nulls[i] = (i % 11 == 0) ? 1 : 0;
-
-    const bool hit0 = (b0_nulls[i] == 0) && (b0_codes[i] == 1);
-    const bool hit1 = (b1_codes[i] < kDictSize) &&
-                      (((b1_bits[0] >> b1_codes[i]) & 1ULL) != 0ULL);
-    if (hit0 || hit1) {
-      ++exp_cnt;
-      if (val_nulls[i] == 0) {
-        ++exp_vcnt;
-        exp_sum += vals[i];
-      }
-    }
-  }
-
-  PaxCompressedJit::DictDisjScalarAggSpec spec{};
-  spec.num_branches = 2;
-  spec.branches[0].match_kind =
-      PaxCompressedJit::DictDisjBranchRef::MatchKind::kEqCode;
-  spec.branches[0].code_bytes = 1;
-  spec.branches[0].eq_code = 1;
-  spec.branches[0].codes = b0_codes.data();
-  spec.branches[0].nulls = b0_nulls.data();
-
-  spec.branches[1].match_kind =
-      PaxCompressedJit::DictDisjBranchRef::MatchKind::kBitset;
-  spec.branches[1].code_bytes = 4;
-  spec.branches[1].has_null_code = true;
-  spec.branches[1].null_code = kNullCode;
-  spec.branches[1].dict_size = kDictSize;
-  spec.branches[1].codes = reinterpret_cast<const uint8_t*>(b1_codes.data());
-  spec.branches[1].bits = b1_bits.data();
-
-  spec.val_encoding =
-      PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kFlatI64;
-  spec.val_ptr = reinterpret_cast<const uint8_t*>(vals.data());
-  spec.val_nulls = val_nulls.data();
-  spec.sum_needs_i128 = true;
-
-  PaxCompressedJit::DictDisjScalarAggResult res{};
-  ASSERT_TRUE(PaxCompressedJit::FusedDictDisjScalarAggChunk(kN, spec, &res));
-  EXPECT_EQ(res.matched_rows, exp_cnt);
-  EXPECT_EQ(res.non_null_values, exp_vcnt);
-  EXPECT_EQ(res.sum, exp_sum);
-
-  // Zero-row and all-NULL-values edge cases.
-  ASSERT_TRUE(PaxCompressedJit::FusedDictDisjScalarAggChunk(0, spec, &res));
-  EXPECT_EQ(res.matched_rows, 0U);
-  EXPECT_EQ(res.non_null_values, 0U);
-  EXPECT_EQ(res.sum, 0);
-
-  std::vector<uint8_t> all_val_nulls(kN, 1);
-  spec.val_nulls = all_val_nulls.data();
-  ASSERT_TRUE(PaxCompressedJit::FusedDictDisjScalarAggChunk(kN, spec, &res));
-  EXPECT_EQ(res.matched_rows, exp_cnt);
-  EXPECT_EQ(res.non_null_values, 0U);
-  EXPECT_EQ(res.sum, 0);
-}
-
-TEST(PaxCompressedJitTest,
-     FusedDictDisjScalarAggNarrowDictValAndPaxNativeVarChar) {
-  if (!PaxCompressedJit::IsAvailable()) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-  constexpr uint32_t kN = 4096;
-  std::vector<uint8_t> str_bytes;
-  std::vector<uint32_t> str_ends;
-  str_ends.reserve(kN);
-  std::vector<uint8_t> cc_codes(kN);
-  std::vector<int64_t> val_dict = {10, 25, 50, 100, 144};
-  std::vector<uint8_t> val_codes(kN);
-
-  static constexpr std::array<const char*, 8> kWords = {
-      "alpha_data_stream", "beta_search_term", "gamma_data_lake",
-      "delta_query_plan",  "epsilon_index",    "zeta_metadata_hub",
-      "eta_storage_node",  "theta_cache_line",
-  };
-  uint64_t exp_cnt = 0;
-  __int128_t exp_sum = 0;
-  for (uint32_t i = 0; i < kN; ++i) {
-    const std::string s =
-        std::string(kWords[i % kWords.size()]) + "_" + std::to_string(i % 23);
-    str_bytes.insert(str_bytes.end(), s.begin(), s.end());
-    str_ends.push_back(static_cast<uint32_t>(str_bytes.size()));
-    cc_codes[i] = static_cast<uint8_t>(i % 5);  // 2 == "US"
-    val_codes[i] = static_cast<uint8_t>(i % val_dict.size());
-    if (s.find("data") != std::string::npos || cc_codes[i] == 2) {
-      ++exp_cnt;
-      exp_sum += val_dict[val_codes[i]];
-    }
-  }
-
-  PaxColumnSchemeHint dict_hint{};
-  dict_hint.scheme = PaxChunk::Scheme::kDict;
-  dict_hint.valid = true;
-  const PaxNativeBlock blk =
-      EncodePaxNativeVarcharBlock(str_bytes, str_ends, {}, kN, &dict_hint);
-  std::vector<uint8_t> serialized;
-  ASSERT_TRUE(SerializePaxNativeBlock(blk, &serialized));
-
-  auto contains_data = [](const void*, std::string_view sv) -> bool {
-    return sv.find("data") != std::string_view::npos;
-  };
-  const auto dfa = PaxCompressedJit::CompiledContainsDfa::Compile(
-      "data", /*allow_underscore_wildcard=*/false);
-  if (!(dfa.has_value())) {
-    FAIL() << "Expected a value for dfa";
-  }
-  std::vector<uint8_t> mask;
-  ASSERT_TRUE(PaxCompressedJit::MatchPaxNativeVarCharBlock(
-      serialized, kN, nullptr, contains_data, &*dfa, &mask));
-
-  PaxCompressedJit::DictDisjScalarAggSpec spec{};
-  spec.num_branches = 2;
-  spec.branches[0].match_kind =
-      PaxCompressedJit::DictDisjBranchRef::MatchKind::kEqCode;
-  spec.branches[0].code_bytes = 1;
-  spec.branches[0].eq_code = 1;
-  spec.branches[0].codes = mask.data();
-
-  spec.branches[1].match_kind =
-      PaxCompressedJit::DictDisjBranchRef::MatchKind::kEqCode;
-  spec.branches[1].code_bytes = 1;
-  spec.branches[1].eq_code = 2;
-  spec.branches[1].codes = cc_codes.data();
-
-  spec.val_encoding =
-      PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kNarrowDictI64;
-  spec.val_ptr = val_codes.data();
-  spec.val_dict = val_dict.data();
-  spec.val_dict_size = static_cast<uint32_t>(val_dict.size());
-
-  PaxCompressedJit::DictDisjScalarAggResult res{};
-  ASSERT_TRUE(PaxCompressedJit::FusedDictDisjScalarAggChunk(kN, spec, &res));
-  EXPECT_EQ(res.matched_rows, exp_cnt);
-  EXPECT_EQ(res.non_null_values, exp_cnt);
-  EXPECT_EQ(res.sum, exp_sum);
-}
-
-TEST(PaxCompressedJitTest,
-     FusedDictDisjScalarAggSmallBitsetNeonPathsMatchScalar) {
-  if (!PaxCompressedJit::IsAvailable()) {
-    GTEST_SKIP() << "LLVM JIT not available";
-  }
-  constexpr uint32_t kN = 4097;
-  constexpr uint32_t kUsCode = 2;
-  std::vector<uint8_t> cc_codes(kN);
-  std::vector<uint8_t> sw_codes_u8(kN);
-  std::vector<uint16_t> sw_codes_u16(kN);
-  std::vector<int64_t> flat_vals(kN);
-  std::vector<uint8_t> for8_vals(kN);
-  for (uint32_t i = 0; i < kN; ++i) {
-    cc_codes[i] = static_cast<uint8_t>(i % 5);
-    // Include codes up to 255 to exercise out-of-bounds clamping for every
-    // size.
-    sw_codes_u8[i] = static_cast<uint8_t>((i * 29U) % 256U);
-    sw_codes_u16[i] = static_cast<uint16_t>((i * 31U) % 260U);
-    flat_vals[i] = static_cast<int64_t>((i % 997) - 300);
-    for8_vals[i] = static_cast<uint8_t>(i % 251);
-  }
-
-  for (const uint32_t dict_size : {50U, 100U, 170U, 250U}) {
-    const size_t nwords = (dict_size + 63U) / 64U;
-    std::vector<uint64_t> bits(nwords, 0);
-    for (uint32_t c = 0; c < dict_size; ++c) {
-      if ((c * 7U + 3U) % 11U < 3U) {
-        bits[c >> 6] |= uint64_t{1} << (c & 63);
-      }
-    }
-
-    // 1) u8 codes + kForU8 (pure NEON-vectorizable, zero gathers)
-    uint64_t exp_cnt = 0;
-    __int128_t exp_for8 = 0;
-    constexpr int64_t kBase = -100;
-    for (uint32_t i = 0; i < kN; ++i) {
-      const uint32_t c = sw_codes_u8[i];
-      const bool sw_hit =
-          (c < dict_size) && (((bits[c >> 6] >> (c & 63)) & 1ULL) != 0ULL);
-      if (sw_hit || cc_codes[i] == kUsCode) {
-        ++exp_cnt;
-        exp_for8 += kBase + static_cast<int64_t>(for8_vals[i]);
-      }
-    }
-    PaxCompressedJit::DictDisjScalarAggSpec spec{};
-    spec.num_branches = 2;
-    spec.branches[0].match_kind =
-        PaxCompressedJit::DictDisjBranchRef::MatchKind::kEqCode;
-    spec.branches[0].code_bytes = 1;
-    spec.branches[0].eq_code = kUsCode;
-    spec.branches[0].codes = cc_codes.data();
-    spec.branches[1].match_kind =
-        PaxCompressedJit::DictDisjBranchRef::MatchKind::kBitset;
-    spec.branches[1].code_bytes = 1;
-    spec.branches[1].dict_size = dict_size;
-    spec.branches[1].codes = sw_codes_u8.data();
-    spec.branches[1].bits = bits.data();
-    spec.val_encoding =
-        PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kForU8;
-    spec.val_ptr = for8_vals.data();
-    spec.val_base = kBase;
-
-    PaxCompressedJit::DictDisjScalarAggResult res{};
-    ASSERT_TRUE(PaxCompressedJit::FusedDictDisjScalarAggChunk(kN, spec, &res));
-    EXPECT_EQ(res.matched_rows, exp_cnt) << "dict_size=" << dict_size;
-    EXPECT_EQ(res.non_null_values, exp_cnt) << "dict_size=" << dict_size;
-    EXPECT_EQ(res.sum, exp_for8) << "dict_size=" << dict_size;
-
-    // 2) u16 codes + kFlatI64
-    uint64_t exp_cnt16 = 0;
-    __int128_t exp_flat16 = 0;
-    for (uint32_t i = 0; i < kN; ++i) {
-      const uint32_t c = sw_codes_u16[i];
-      const bool sw_hit =
-          (c < dict_size) && (((bits[c >> 6] >> (c & 63)) & 1ULL) != 0ULL);
-      if (sw_hit || cc_codes[i] == kUsCode) {
-        ++exp_cnt16;
-        exp_flat16 += flat_vals[i];
-      }
-    }
-    spec.branches[1].code_bytes = 2;
-    spec.branches[1].codes =
-        reinterpret_cast<const uint8_t*>(sw_codes_u16.data());
-    spec.val_encoding =
-        PaxCompressedJit::DictDisjScalarAggSpec::ValEncoding::kFlatI64;
-    spec.val_ptr = reinterpret_cast<const uint8_t*>(flat_vals.data());
-    ASSERT_TRUE(PaxCompressedJit::FusedDictDisjScalarAggChunk(kN, spec, &res));
-    EXPECT_EQ(res.matched_rows, exp_cnt16) << "dict_size=" << dict_size;
-    EXPECT_EQ(res.sum, exp_flat16) << "dict_size=" << dict_size;
-  }
-}
-
 TEST(PaxCompressedJitTest, ProjectRangeToOffsetOverflowNearInt64Max) {
   constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
   const std::vector<int64_t> vals = {kMax - 2, kMax, kMax - 1, kMax - 2};
@@ -3131,61 +2162,26 @@ TEST(PaxCompressedJitTest, ProjectRangeToOffsetOverflowNearInt64Max) {
       EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, {});
   ASSERT_EQ(blk.subs.size(), 1U);
 
-  PaxIntRangePred pred{};
-  pred.has_lo = true;
-  pred.lo_inclusive = true;
-  pred.lo = kMax - 2;
-  pred.has_hi = true;
-  pred.hi_inclusive = true;
-  pred.hi = kMax;
-  std::vector<uint8_t> raw;
-  ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw));
-  std::array<uint64_t, 1> mask{};
-  uint32_t alive = 0;
-  PaxJitStats stats{};
+  const std::array<PaxIntRangePred, 1> preds = {
+      PaxIntRangePred{.has_lo = true,
+                      .lo_inclusive = true,
+                      .lo = kMax - 2,
+                      .has_hi = true,
+                      .hi_inclusive = true,
+                      .hi = kMax}};
+  const std::array<uint32_t, 1> block_rows = {4};
+  const std::array<PaxNativeColBlockRef, 1> cols = {{
+      {.raw_bytes = {}, .owned_block = &blk},
+  }};
+  const PaxNativeGrid grid{.block_count = 1,
+                           .col_count = 1,
+                           .block_rows = block_rows.data(),
+                           .cols = cols.data()};
+  const PaxDoubleAggSpec cnt_spec{.shape = PaxDoubleAggShape::kCountStar};
+  const auto res = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+      grid, preds, {}, {}, cnt_spec, 1);
 
-  ASSERT_TRUE(PaxCompressedJit::FilterRangeNativeBlock(
-      raw, 4, pred, /*and_mode=*/false, mask.data(), &alive, &stats));
-
-  EXPECT_EQ(alive, 4U);
-  EXPECT_EQ(mask[0], 0xFULL);
-}
-
-TEST(PaxCompressedJitTest, DenseBitsetAndModeIgnoresPaddingBits) {
-  constexpr uint32_t kN = 70;
-  std::vector<int64_t> vals(kN);
-  for (uint32_t i = 0; i < kN; ++i) {
-    vals[i] = static_cast<int64_t>(i);
-  }
-  std::vector<uint64_t> rf_bits(2, 0);
-  uint32_t expected_alive = 0;
-  for (uint32_t i = 0; i < kN; i += 10) {
-    rf_bits[i >> 6] |= (uint64_t{1} << (i & 63));
-    ++expected_alive;
-  }
-  PaxDenseBitsetPred pred{};
-  pred.lo = 0;
-  pred.span = kN;
-  pred.bits = rf_bits.data();
-
-  for (const char* scheme : {"PLAIN", "FORBP", "BITWEAVE"}) {
-    SetTestEnv("TINYLAMB_FORCE_SCHEME", scheme);
-    PaxNativeBlock blk =
-        EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, {});
-    UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
-    std::vector<uint8_t> raw;
-    ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw)) << scheme;
-
-    std::vector<uint64_t> mask = {~0ULL, ~0ULL};
-    uint32_t alive = 0;
-    PaxJitStats stats{};
-    ASSERT_TRUE(PaxCompressedJit::FilterDenseBitsetNativeBlock(
-        raw, kN, pred, /*and_mode=*/true, mask.data(), &alive, &stats))
-        << scheme;
-
-    EXPECT_EQ(alive, expected_alive) << scheme;
-    EXPECT_EQ(mask[1] & ~((uint64_t{1} << (kN - 64)) - 1ULL), 0ULL) << scheme;
-  }
+  EXPECT_EQ(res.count, 4U);
 }
 
 TEST(PaxCompressedJitTest, UniversalIntMaskClearsStaleMaskOnDecodeFailure) {
@@ -3197,25 +2193,27 @@ TEST(PaxCompressedJitTest, UniversalIntMaskClearsStaleMaskOnDecodeFailure) {
   sub.row_count = 32;
   sub.bytes.assign(16, '\0');  // Truncated: needs 32 * 8 = 256 bytes.
   blk.subs.push_back(std::move(sub));
-  std::vector<uint8_t> raw;
-  ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw));
 
-  PaxIntRangePred pred{};
-  pred.has_lo = true;
-  pred.lo_inclusive = true;
-  pred.lo = 0;
-  pred.has_hi = true;
-  pred.hi_inclusive = true;
-  pred.hi = 100;
-  std::array<uint64_t, 1> mask{0xDEADBEEFCAFEF00DULL};
-  uint32_t alive = 32;
-  PaxJitStats stats{};
+  const std::array<PaxIntRangePred, 1> preds = {
+      PaxIntRangePred{.has_lo = true,
+                      .lo_inclusive = true,
+                      .lo = 0,
+                      .has_hi = true,
+                      .hi_inclusive = true,
+                      .hi = 100}};
+  const std::array<uint32_t, 1> block_rows = {32};
+  const std::array<PaxNativeColBlockRef, 1> cols = {{
+      {.raw_bytes = {}, .owned_block = &blk},
+  }};
+  const PaxNativeGrid grid{.block_count = 1,
+                           .col_count = 1,
+                           .block_rows = block_rows.data(),
+                           .cols = cols.data()};
+  const PaxDoubleAggSpec cnt_spec{.shape = PaxDoubleAggShape::kCountStar};
+  const auto res = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+      grid, preds, {}, {}, cnt_spec, 1);
 
-  ASSERT_TRUE(PaxCompressedJit::FilterRangeNativeBlock(
-      raw, 32, pred, /*and_mode=*/false, mask.data(), &alive, &stats));
-
-  EXPECT_EQ(alive, 0U);
-  EXPECT_EQ(mask[0], 0ULL);
+  EXPECT_EQ(res.count, 0U);
 }
 
 TEST(PaxCompressedJitTest, FusedQ1AndMonoAggI128OverflowFallbackMatchesScalar) {
@@ -3321,8 +2319,6 @@ TEST(PaxCompressedJitTest,
       {{.col = 5, .has_lo = true, .lo = 9000, .has_hi = true, .hi = 9100}}};
   const std::array<PaxIntRangePred, 1> grid_ipreds = {
       {{.col = 0, .has_lo = true, .lo = 9000, .has_hi = true, .hi = 9100}}};
-  const PaxDoubleAggSpec chunk_agg{.shape = PaxDoubleAggShape::kSingleCol,
-                                   .col0 = 2};
   const PaxDoubleAggSpec grid_agg{.shape = PaxDoubleAggShape::kSingleCol,
                                   .col0 = 1};
 
@@ -3335,24 +2331,10 @@ TEST(PaxCompressedJitTest,
   PaxCompressedJit::SetInjectParallelFailureForTest(
       StatusCode::kMemoryLimitExceeded);
 
-  const auto r1 = PaxCompressedJit::FusedDoubleFilterAggregate(
-      chunk, ipreds, {}, {}, chunk_agg, /*threads=*/2);
-  const auto r2 = PaxCompressedJit::FusedTpchQ1Double(chunk, 5, 9100, 6, 7, 1,
-                                                      2, 3, 4, /*threads=*/2);
   const auto r3 =
       PaxCompressedJit::FilterRowIndices(chunk, ipreds, {}, {}, /*threads=*/2);
   const auto r4 = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
       grid, grid_ipreds, {}, {}, grid_agg, /*threads=*/2);
-  const auto r5 = PaxCompressedJit::FilterRowIndicesNativeGrid(
-      grid, grid_ipreds, {}, {}, /*threads=*/2);
-
-  EXPECT_EQ(r1.status.GetCode(), StatusCode::kMemoryLimitExceeded);
-  EXPECT_EQ(r1.count, 0U);
-  EXPECT_DOUBLE_EQ(r1.sum, 0.0);
-
-  EXPECT_EQ(r2.status.GetCode(), StatusCode::kMemoryLimitExceeded);
-  EXPECT_TRUE(r2.groups.empty());
-  EXPECT_GT(r2.stats.rgs_fallback, 0U);
 
   EXPECT_EQ(r3.status.GetCode(), StatusCode::kMemoryLimitExceeded);
   EXPECT_TRUE(r3.row_indices.empty());
@@ -3360,9 +2342,6 @@ TEST(PaxCompressedJitTest,
   EXPECT_EQ(r4.status.GetCode(), StatusCode::kMemoryLimitExceeded);
   EXPECT_EQ(r4.count, 0U);
   EXPECT_DOUBLE_EQ(r4.sum, 0.0);
-
-  EXPECT_EQ(r5.status.GetCode(), StatusCode::kMemoryLimitExceeded);
-  EXPECT_TRUE(r5.row_indices.empty());
 }
 
 TEST(PaxCompressedJitTest, SharedLlvmConcurrentEvictionAndDynamicMorselParity) {
@@ -3394,25 +2373,45 @@ TEST(PaxCompressedJitTest, SharedLlvmConcurrentEvictionAndDynamicMorselParity) {
   auto chunk_or = PaxChunk::BuildFromSortedRun(MakeSortedRun(rows, sc), sc);
   ASSERT_TRUE(chunk_or.HasValue());
   const PaxChunk chunk = chunk_or.MoveValue();
+
+  std::vector<int64_t> sd_vals(kN);
+  std::vector<int64_t> ext_bits(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    sd_vals[i] = rows[i][5].value.int_value;
+    std::memcpy(&ext_bits[i], &rows[i][2].value.double_value, sizeof(double));
+  }
+  const PaxNativeBlock sd_blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, sd_vals, {});
+  const PaxNativeBlock ext_blk =
+      EncodePaxNativeNumericBlock(ValueType::kDouble, false, ext_bits, {});
+  const std::array<uint32_t, 1> block_rows = {kN};
+  const std::array<PaxNativeColBlockRef, 2> gcols = {{
+      {.raw_bytes = {}, .owned_block = &sd_blk},
+      {.raw_bytes = {}, .owned_block = &ext_blk},
+  }};
+  const PaxNativeGrid grid{.block_count = 1,
+                           .col_count = 2,
+                           .block_rows = block_rows.data(),
+                           .cols = gcols.data()};
+
   const std::array<PaxIntRangePred, 1> ipreds = {
       {{.col = 5, .has_lo = true, .lo = 9000, .has_hi = true, .hi = 9030}}};
-  const PaxDoubleAggSpec agg{.shape = PaxDoubleAggShape::kSingleCol, .col0 = 2};
+  const std::array<PaxIntRangePred, 1> gpreds = {
+      {{.col = 0, .has_lo = true, .lo = 9000, .has_hi = true, .hi = 9030}}};
+  const PaxDoubleAggSpec agg{.shape = PaxDoubleAggShape::kSingleCol, .col0 = 1};
 
-  const auto ref_agg = PaxCompressedJit::FusedDoubleFilterAggregate(
-      chunk, ipreds, {}, {}, agg, 1);
+  const auto ref_agg = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+      grid, gpreds, {}, {}, agg, 1);
   const auto ref_rows =
       PaxCompressedJit::FilterRowIndices(chunk, ipreds, {}, {}, 1);
-  const auto ref_q1 =
-      PaxCompressedJit::FusedTpchQ1Double(chunk, 5, 9030, 6, 7, 1, 2, 3, 4, 1);
-  const auto par_agg = PaxCompressedJit::FusedDoubleFilterAggregate(
-      chunk, ipreds, {}, {}, agg, 4);
+  const auto par_agg = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+      grid, gpreds, {}, {}, agg, 4);
   const auto par_rows =
       PaxCompressedJit::FilterRowIndices(chunk, ipreds, {}, {}, 4);
-  const auto par_q1 =
-      PaxCompressedJit::FusedTpchQ1Double(chunk, 5, 9030, 6, 7, 1, 2, 3, 4, 4);
   (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
-  const auto post_evict_agg = PaxCompressedJit::FusedDoubleFilterAggregate(
-      chunk, ipreds, {}, {}, agg, 4);
+  const auto post_evict_agg =
+      PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(grid, gpreds, {},
+                                                             {}, agg, 4);
   const auto post_evict_rows =
       PaxCompressedJit::FilterRowIndices(chunk, ipreds, {}, {}, 4);
 
@@ -3423,15 +2422,6 @@ TEST(PaxCompressedJitTest, SharedLlvmConcurrentEvictionAndDynamicMorselParity) {
   EXPECT_EQ(par_rows.row_indices, ref_rows.row_indices);
   EXPECT_TRUE(
       std::is_sorted(par_rows.row_indices.begin(), par_rows.row_indices.end()));
-  EXPECT_TRUE(par_q1.status.ok());
-  ASSERT_EQ(par_q1.groups.size(), ref_q1.groups.size());
-  for (size_t i = 0; i < ref_q1.groups.size(); ++i) {
-    EXPECT_EQ(par_q1.groups[i].returnflag, ref_q1.groups[i].returnflag);
-    EXPECT_EQ(par_q1.groups[i].linestatus, ref_q1.groups[i].linestatus);
-    EXPECT_EQ(par_q1.groups[i].count_order, ref_q1.groups[i].count_order);
-    EXPECT_NEAR(par_q1.groups[i].sum_base_price,
-                ref_q1.groups[i].sum_base_price, 1e-6);
-  }
   EXPECT_TRUE(post_evict_agg.status.ok());
   EXPECT_EQ(post_evict_agg.count, ref_agg.count);
   EXPECT_NEAR(post_evict_agg.sum, ref_agg.sum, 1e-6);
@@ -3451,80 +2441,6 @@ TEST(PaxCompressedJitTest, SupportsColumnTypeHandlesScalarAndCompositeTypes) {
   EXPECT_FALSE(PaxCompressedJit::SupportsColumnType(ValueType::kNull));
 }
 
-TEST(PaxCompressedJitTest, FilterBytesInNativeBlockBinaryExactAcrossSchemes) {
-  constexpr uint32_t kN = 128;
-  const std::string target(std::string_view("ab\0cd\xff", 6));
-  const std::string same_prefix(std::string_view("ab\0ce\xff", 6));
-  const std::string shorter(std::string_view("ab\0", 3));
-  std::vector<uint8_t> bytes;
-  std::vector<uint32_t> ends;
-  std::vector<uint8_t> const_bytes;
-  std::vector<uint32_t> const_ends;
-  uint32_t expected_hits = 0;
-
-  for (uint32_t i = 0; i < kN; ++i) {
-    const std::string& val =
-        (i % 5 == 0) ? target : ((i % 2 == 0) ? same_prefix : shorter);
-    if (i % 5 == 0) {
-      ++expected_hits;
-    }
-    bytes.insert(bytes.end(), val.begin(), val.end());
-    ends.push_back(static_cast<uint32_t>(bytes.size()));
-
-    const_bytes.insert(const_bytes.end(), target.begin(), target.end());
-    const_ends.push_back(static_cast<uint32_t>(const_bytes.size()));
-  }
-
-  for (const char* scheme : {"PLAIN", "DICT", "OPDICT"}) {
-    SetTestEnv("TINYLAMB_FORCE_SCHEME", scheme);
-    PaxNativeBlock blk = EncodePaxNativeVarcharBlock(bytes, ends, {}, kN);
-    UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
-    blk.type = ValueType::kBytes;
-    std::vector<uint8_t> raw;
-    ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw)) << scheme;
-
-    const PaxVarcharInPred pred{.col = 0, .values = {target}};
-    alignas(64) std::array<uint64_t, 2> mask{};
-    uint32_t alive = 0;
-    PaxJitStats stats{};
-    ASSERT_TRUE(PaxCompressedJit::FilterBytesInNativeBlock(
-        raw, kN, pred, /*and_mode=*/false, mask.data(), &alive, &stats))
-        << scheme;
-
-    EXPECT_EQ(alive, expected_hits) << scheme;
-    EXPECT_EQ(stats.rgs_fallback, 0U) << scheme;
-
-    std::array<uint64_t, 2> and_mask = {0x0000000000000021ULL, 0ULL};
-    uint32_t and_alive = 0;
-    ASSERT_TRUE(PaxCompressedJit::FilterBytesInNativeBlock(
-        raw, kN, pred, /*and_mode=*/true, and_mask.data(), &and_alive))
-        << scheme;
-
-    EXPECT_EQ(and_alive, 2U) << scheme;
-    EXPECT_EQ(and_mask[0], 0x0000000000000021ULL) << scheme;
-  }
-
-  SetTestEnv("TINYLAMB_FORCE_SCHEME", "CONST");
-  PaxNativeBlock const_blk =
-      EncodePaxNativeVarcharBlock(const_bytes, const_ends, {}, kN);
-  UnsetTestEnv("TINYLAMB_FORCE_SCHEME");
-  const_blk.type = ValueType::kBytes;
-  std::vector<uint8_t> const_raw;
-  ASSERT_TRUE(SerializePaxNativeBlock(const_blk, &const_raw));
-  alignas(64) std::array<uint64_t, 2> const_mask{};
-  uint32_t const_alive = 0;
-
-  ASSERT_TRUE(PaxCompressedJit::FilterBytesInNativeBlock(
-      const_raw, kN, PaxVarcharInPred{.col = 0, .values = {target}}, false,
-      const_mask.data(), &const_alive));
-  EXPECT_EQ(const_alive, kN);
-
-  ASSERT_TRUE(PaxCompressedJit::FilterBytesInNativeBlock(
-      const_raw, kN, PaxVarcharInPred{.col = 0, .values = {same_prefix}}, false,
-      const_mask.data(), &const_alive));
-  EXPECT_EQ(const_alive, 0U);
-}
-
 TEST(PaxCompressedJitTest, CompositeTypesFailClosedInNativeBlockJit) {
   constexpr uint32_t kN = 16;
   std::vector<int64_t> ivals(kN, 42);
@@ -3538,46 +2454,32 @@ TEST(PaxCompressedJitTest, CompositeTypesFailClosedInNativeBlockJit) {
   std::vector<uint8_t> array_raw = int_raw;
   array_raw[1] = static_cast<uint8_t>(ValueType::kArray);
 
-  std::array<uint64_t, 1> mask{};
-  uint32_t alive = 0;
   const PaxIntRangePred ipred{
       .col = 0, .has_lo = true, .lo = 0, .has_hi = true, .hi = 100};
   const PaxVarcharInPred spred{.col = 0, .values = {"x"}};
-  std::array<uint64_t, 1> bs_bits{1ULL};
-  const PaxDenseBitsetPred dpred{.lo = 0, .span = 64, .bits = bs_bits.data()};
-
-  EXPECT_FALSE(PaxCompressedJit::FilterBytesInNativeBlock(
-      int_raw, kN, spred, false, mask.data(), &alive));
-  EXPECT_FALSE(PaxCompressedJit::FilterBytesInNativeBlock(
-      struct_raw, kN, spred, false, mask.data(), &alive));
-  EXPECT_FALSE(PaxCompressedJit::FilterBytesInNativeBlock(
-      array_raw, kN, spred, false, mask.data(), &alive));
-  EXPECT_FALSE(PaxCompressedJit::FilterRangeNativeBlock(
-      struct_raw, kN, ipred, false, mask.data(), &alive));
-  EXPECT_FALSE(PaxCompressedJit::FilterDenseBitsetNativeBlock(
-      array_raw, kN, dpred, false, mask.data(), &alive));
-
-  std::vector<uint8_t> byte_mask;
-  EXPECT_FALSE(PaxCompressedJit::MatchPaxNativeVarCharBlock(
-      struct_raw, kN, nullptr,
-      [](const void*, std::string_view) { return true; }, nullptr, &byte_mask));
-  EXPECT_FALSE(PaxCompressedJit::MatchPaxNativeVarCharBlock(
-      int_raw, kN, nullptr, [](const void*, std::string_view) { return true; },
-      nullptr, &byte_mask));
-
   const std::array<uint32_t, 1> block_rows = {kN};
-  const std::array<PaxNativeColBlockRef, 1> grid_cols = {{
-      {.raw_bytes = struct_raw, .owned_block = nullptr},
-  }};
-  const PaxNativeGrid grid{.block_count = 1,
-                           .col_count = 1,
-                           .block_rows = block_rows.data(),
-                           .cols = grid_cols.data()};
   const std::array<PaxIntRangePred, 1> ipreds = {ipred};
-  const auto grid_res =
-      PaxCompressedJit::FilterRowIndicesNativeGrid(grid, ipreds, {}, {}, 1);
-  EXPECT_GE(grid_res.stats.rgs_fallback, 1U);
-  EXPECT_TRUE(grid_res.row_indices.empty());
+  const std::array<PaxVarcharInPred, 1> spreds = {spred};
+  const PaxDoubleAggSpec cnt_spec{.shape = PaxDoubleAggShape::kCountStar};
+
+  for (const auto& raw_ref :
+       std::array<std::span<const uint8_t>, 2>{struct_raw, array_raw}) {
+    const std::array<PaxNativeColBlockRef, 1> grid_cols = {{
+        {.raw_bytes = raw_ref, .owned_block = nullptr},
+    }};
+    const PaxNativeGrid grid{.block_count = 1,
+                             .col_count = 1,
+                             .block_rows = block_rows.data(),
+                             .cols = grid_cols.data()};
+    const auto r_int = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+        grid, ipreds, {}, {}, cnt_spec, 1);
+    EXPECT_GE(r_int.stats.rgs_fallback, 1U);
+    EXPECT_EQ(r_int.count, 0U);
+    const auto r_str = PaxCompressedJit::FusedDoubleFilterAggregateNativeGrid(
+        grid, {}, {}, spreds, cnt_spec, 1);
+    EXPECT_GE(r_str.stats.rgs_fallback, 1U);
+    EXPECT_EQ(r_str.count, 0U);
+  }
 }
 
 }  // namespace

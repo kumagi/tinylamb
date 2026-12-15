@@ -59,48 +59,6 @@ TEST(JitTest, BranchlessProgramsSurviveCacheEviction) {
   }
 }
 
-TEST(JitTest, DelimitedCaptureAgreesWithGreedyRegexReplacement) {
-  constexpr std::string_view pattern =
-      R"(^https?://(?:www\.)?([^/]+)/[\s\S]*$)";
-  constexpr std::string_view replacement = R"(\1)";
-  auto description = DescribeDelimitedRegexCapture(pattern, replacement);
-  if (!description.HasValue()) {
-    ADD_FAILURE() << description.GetStatus();
-    return;
-  }
-  const auto& maybe_capture = description.Value();
-  if (!maybe_capture.has_value()) {
-    ADD_FAILURE() << "regex capture was not recognized";
-    return;
-  }
-  const auto& capture_description = maybe_capture.value();
-  const auto jit = JitDelimitedCapture::Compile(capture_description);
-  if (!jit) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-  std::string scratch;
-  const auto compare = [&](std::string_view input) {
-    auto expected =
-        ReplaceCheckedRegexView(input, pattern, replacement, &scratch);
-    ASSERT_TRUE(expected.HasValue());
-    EXPECT_EQ(jit->Replace(input), expected.Value()) << input;
-  };
-  for (std::string_view prefix :
-       {"http://", "https://", "http://www.", "https://www.", "httpx://", ""}) {
-    for (size_t n = 0; n <= 100; ++n) {
-      std::string input(prefix);
-      input.append(n, 'a');
-      compare(input);
-      input += "/\nmore/path";
-      compare(input);
-    }
-  }
-  compare(std::string_view("http://x\0y/z", 12));
-  auto unsupported = DescribeDelimitedRegexCapture("^[^a]+$", "x");
-  ASSERT_TRUE(unsupported.HasValue());
-  EXPECT_FALSE(unsupported.Value());
-}
-
 TEST(JitTest, FusedFilterProjectSumPreservesIncomingTotalAndCardinality) {
   for (bool conditional_load : {false, true}) {
     auto kernel = JitInt64Kernels::CompileFilterProjectSum(
@@ -140,34 +98,6 @@ TEST(JitTest, FusedSumRequiresSafeMultiplyAddAndRunningPrefixes) {
                                                        1, 0, 1));
   EXPECT_FALSE(
       JitInt64Kernels::CanUseFilterProjectSum(-1, 1, 1, 0, INT64_MAX, 2));
-}
-
-TEST(JitTest, LiteralSearchMatchesScalarAtEveryVectorOffsetAndTail) {
-  if (!JitInt64Kernels::CompileFilter(BinaryOperation::kEquals)) {
-    GTEST_SKIP() << "JIT disabled";
-  }
-  for (const std::string_view needle :
-       {std::string_view("google"), std::string_view("\xff\0", 2),
-        std::string_view("abcdefghijklmnop")}) {
-    const auto kernel = JitLiteralSearch::Compile(needle);
-    if (!kernel.has_value()) {
-      ADD_FAILURE() << "literal search compilation failed";
-      return;
-    }
-    for (size_t start = 0; start < 70; ++start) {
-      std::string bytes(start, needle.front());
-      bytes.append(needle);
-      bytes.append(35, needle.back());
-      for (size_t size = 0; size <= bytes.size(); ++size) {
-        const std::string_view slice(bytes.data(), size);
-        const size_t expected = slice.find(needle);
-        EXPECT_EQ(kernel->Find(std::span(
-                      reinterpret_cast<const uint8_t*>(bytes.data()), size)),
-                  expected == std::string_view::npos ? size : expected)
-            << "start=" << start << " size=" << size;
-      }
-    }
-  }
 }
 
 TEST(JitTest, JitInt64Kernels_WhenCompiled_MatchScalarResults) {
@@ -415,86 +345,6 @@ TEST(JitTest, JitKernel_WhenInvokingWrongAccessor_ThrowsLogicError) {
                "not a projection kernel");
 }
 
-TEST(JitTest, JitPacked2x32HashProbe_ProbeBloomAndBias) {
-  auto probe_nobias =
-      JitPacked2x32HashProbe::Compile(false, false, false, false);
-  auto probe_full = JitPacked2x32HashProbe::Compile(true, true, true, true);
-  if (!probe_nobias.has_value() || !probe_full.has_value()) {
-    GTEST_SKIP() << "JIT disabled";
-  }
-
-  constexpr size_t kHtCap = 16;
-  constexpr uint64_t kHtMask = kHtCap - 1;
-  constexpr size_t kBloomWords = 4;
-  constexpr uint64_t kBloomMask = kBloomWords - 1;
-  std::vector<uint64_t> ht_keys(kHtCap, 0);
-  std::vector<uint32_t> ht_heads(kHtCap, UINT32_MAX);
-  std::vector<uint64_t> bloom(kBloomWords, 0);
-
-  const auto pack_pair = [](int32_t a, int32_t b) noexcept -> uint64_t {
-    return (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32U) |
-           static_cast<uint64_t>(static_cast<uint32_t>(b));
-  };
-  const std::vector<std::pair<int32_t, int32_t>> build_pairs{
-      {0, 0},
-      {-1, -1},
-      {std::numeric_limits<int32_t>::min(),
-       std::numeric_limits<int32_t>::max()},
-      {42, 7},
-  };
-  for (uint32_t bid = 0; bid < build_pairs.size(); ++bid) {
-    const uint64_t pk =
-        pack_pair(build_pairs[bid].first, build_pairs[bid].second);
-    const uint64_t h = HashPacked2x32Key(pk);
-    InsertPacked2x32Bloom(h, bloom.data(), kBloomMask);
-    auto slot = static_cast<size_t>(h & kHtMask);
-    while (ht_heads[slot] != UINT32_MAX) {
-      slot = (slot + 1) & kHtMask;
-    }
-    ht_keys[slot] = pk;
-    ht_heads[slot] = bid;
-  }
-
-  // Test no-bias empty + hit/miss including boundary int32 keys & out-of-int32.
-  std::vector<uint32_t> out(8, 123);
-  probe_nobias->Probe(0, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0,
-                      ht_keys.data(), ht_heads.data(), kHtMask, out.data());
-  EXPECT_EQ(out[0], 123U);
-
-  const std::vector<int64_t> p0{
-      0, -1, std::numeric_limits<int32_t>::min(), 42, int64_t{1} << 33, 99};
-  const std::vector<int64_t> p1{0, -1, std::numeric_limits<int32_t>::max(),
-                                7, 0,  99};
-  probe_nobias->Probe(static_cast<uint32_t>(p0.size()), p0.data(), nullptr,
-                      p1.data(), nullptr, 0, 0, nullptr, 0, ht_keys.data(),
-                      ht_heads.data(), kHtMask, out.data());
-  EXPECT_EQ(out[0], 0U);
-  EXPECT_EQ(out[1], 1U);
-  EXPECT_EQ(out[2], 2U);
-  EXPECT_EQ(out[3], 3U);
-  EXPECT_EQ(out[4], UINT32_MAX);
-  EXPECT_EQ(out[5], UINT32_MAX);
-
-  // Test nulls + bloom + bias (including signed int32/int64 bias + overflow).
-  const std::vector<int64_t> bp0{-10, -11, 32,
-                                 0,   0,   std::numeric_limits<int32_t>::max()};
-  const std::vector<uint8_t> bn0{0, 0, 0, 1, 0, 0};
-  const std::vector<int64_t> bp1{-5, -6, 2, 0, 0, 0};
-  const std::vector<uint8_t> bn1{0, 0, 0, 0, 1, 0};
-  // bias0 = +10, bias1 = +5 -> row 0 becomes (0,0), row 1 becomes (-1,-1),
-  // row 2 becomes (42,7), rows 3&4 are NULL, row 5 overflows int32 after bias!
-  std::vector<uint32_t> out_full(bp0.size(), 999);
-  probe_full->Probe(static_cast<uint32_t>(bp0.size()), bp0.data(), bn0.data(),
-                    bp1.data(), bn1.data(), 10, 5, bloom.data(), kBloomMask,
-                    ht_keys.data(), ht_heads.data(), kHtMask, out_full.data());
-  EXPECT_EQ(out_full[0], 0U);
-  EXPECT_EQ(out_full[1], 1U);
-  EXPECT_EQ(out_full[2], 3U);
-  EXPECT_EQ(out_full[3], UINT32_MAX);
-  EXPECT_EQ(out_full[4], UINT32_MAX);
-  EXPECT_EQ(out_full[5], UINT32_MAX);
-}
-
 //     (LimitBeforeFault, Conjunction.MaskedTruth, Conjunction.NullOutput)
 //   lean/TinylambOpt/ResearchProofs/JitFrontiers/VectorMemory/
 //     (ForwardCopy.DisjointDistance)
@@ -631,28 +481,6 @@ TEST(JitTest, JitFrontiersRelationalDeadEdgePrefixEnvelopeAndPackedKeys) {
                                                                  50, 1000));
   EXPECT_FALSE(JitInt64Kernels::CanUseUncheckedSumForInitialRange(
       -100, kMaxI64 - 5, -50, 50, 1000));
-
-  // 3. PackedKeys: OrderBiased (ASC/ASC), MixedDirection (ASC/DESC),
-  //    CorrelatedDelta (48-bit unsigned + 16-bit signed delta).
-  uint64_t p1 = 0;
-  uint64_t p2 = 0;
-  ASSERT_TRUE(TryPackOrderBiased2x32(-1, 5, &p1));
-  ASSERT_TRUE(TryPackOrderBiased2x32(0, -5, &p2));
-  EXPECT_LT(p1, p2);
-  EXPECT_EQ(UnpackOrderBiased2x32(p1), (std::pair<int64_t, int64_t>{-1, 5}));
-  EXPECT_EQ(UnpackOrderBiased2x32(p2), (std::pair<int64_t, int64_t>{0, -5}));
-  EXPECT_FALSE(TryPackOrderBiased2x32(int64_t{1} << 31, 0, &p1));
-
-  ASSERT_TRUE(TryPackMixedDirection2x32(7, 10, &p1));
-  ASSERT_TRUE(TryPackMixedDirection2x32(7, 20, &p2));
-  EXPECT_LT(p2, p1);  // DESC tie-break: 20 orders before 10!
-  EXPECT_EQ(UnpackMixedDirection2x32(p1), (std::pair<int64_t, int64_t>{7, 10}));
-
-  const int64_t big_base = (int64_t{1} << 48) - 1;
-  ASSERT_TRUE(TryPackCorrelatedDelta48x16(big_base, big_base - 123, &p1));
-  EXPECT_EQ(UnpackCorrelatedDelta48x16(p1),
-            (std::pair<int64_t, int64_t>{big_base, big_base - 123}));
-  EXPECT_FALSE(TryPackCorrelatedDelta48x16(100, 100 + 32768, &p1));
 }
 
 TEST(JitTest, BranchlessWrapsInt64MinWithoutPoisonAndRejectsDoubleInRange) {
@@ -2061,58 +1889,16 @@ TEST(JitTest, BranchlessParameterizesInRangeDivAndModConstants) {
 TEST(JitTest, DisableEnvFlagsTreatFalsyZeroAsEnabled) {
   const ScopedEnvVar fc_zero("TINYLAMB_DISABLE_FAST_COMPOSE", "0");
   EXPECT_TRUE(JitBranchlessProgram::IsFastComposeEnabled());
-  const ScopedEnvVar ls_zero("TINYLAMB_DISABLE_LITERAL_SEARCH_JIT", "false");
   const ScopedEnvVar opt_zero("TINYLAMB_JIT_DISABLE_OPT", "0");
-
-  auto ls = JitLiteralSearch::Compile("needle");
-  if (!ls.has_value()) {
+  if (!JitInt64Kernels::CompileFilter(BinaryOperation::kEquals).has_value()) {
     GTEST_SKIP() << "LLVM JIT unavailable";
   }
-  const std::string_view hay = "haystack_needle_end";
-  EXPECT_EQ(ls->Find(std::span<const uint8_t>(
-                reinterpret_cast<const uint8_t*>(hay.data()), hay.size())),
-            9U);
 
   const ScopedEnvVar fc_one("TINYLAMB_DISABLE_FAST_COMPOSE", "1");
   EXPECT_FALSE(JitBranchlessProgram::IsFastComposeEnabled());
-  const ScopedEnvVar ls_one("TINYLAMB_DISABLE_LITERAL_SEARCH_JIT", "1");
-  EXPECT_FALSE(JitLiteralSearch::Compile("needle").has_value());
 }
 
-TEST(JitTest, BytesKernelsAndUnsupportedCompositeTypesFallback) {
-  auto eq_kernel = JitBytesKernels::CompileEqualsConst();
-  auto len_kernel = JitBytesKernels::CompileByteLength();
-  auto lit_kernel = JitLiteralSearch::Compile(std::string_view("\x00\xff", 2));
-  if (!eq_kernel || !len_kernel || !lit_kernel) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
-  }
-
-  const std::string payload =
-      std::string("a\x00\xff", 3) + std::string("\x00\xff", 2) + "tail";
-  const std::array<uint32_t, 5> starts{0, 3, 5, 0, 99};
-  const std::array<uint32_t, 5> ends{3, 5, 9, 3, 105};
-  const std::array<uint8_t, 5> nulls{0, 0, 0, 1, 0};
-  std::array<uint8_t, 5> keep{};
-  std::array<int64_t, 5> lengths{};
-  std::array<uint8_t, 5> out_nulls{};
-
-  const std::string needle("\x00\xff", 2);
-  eq_kernel->FilterEquals(payload.data(), payload.size(), starts.data(),
-                          ends.data(), nulls.data(), needle.data(),
-                          needle.size(), 5, keep.data());
-  len_kernel->ComputeByteLength(payload.size(), starts.data(), ends.data(),
-                                nulls.data(), 5, lengths.data(),
-                                out_nulls.data());
-
-  EXPECT_EQ(keep, (std::array<uint8_t, 5>{0, 1, 0, 0, 0}));
-  EXPECT_EQ(lengths, (std::array<int64_t, 5>{3, 2, 4, 0, 0}));
-  EXPECT_EQ(out_nulls, (std::array<uint8_t, 5>{0, 0, 0, 1, 0}));
-
-  EXPECT_EQ(
-      lit_kernel->Find(std::span<const uint8_t>(
-          reinterpret_cast<const uint8_t*>(payload.data()), payload.size())),
-      1U);
-
+TEST(JitTest, UnsupportedCompositeTypesFallback) {
   const Schema composite_schema(
       "comp", {Column("b", ValueType::kBytes), Column("s", ValueType::kStruct),
                Column("a", ValueType::kArray)});
@@ -2125,6 +1911,74 @@ TEST(JitTest, BytesKernelsAndUnsupportedCompositeTypesFallback) {
           JitBranchlessProgram::Compile(*bc, composite_schema).has_value());
     }
   }
+}
+
+TEST(JitTest, StageCachePreservesPerQueryReferencedColumns) {
+  const Schema schema1(
+      "t1",
+      {Column("k1", ValueType::kInt64), Column("pad1", ValueType::kInt64),
+       Column("pad2", ValueType::kInt64), Column("v1", ValueType::kInt64)});
+  const Schema schema2(
+      "t2", {Column("pad0", ValueType::kInt64), Column("k2", ValueType::kInt64),
+             Column("v2", ValueType::kInt64)});
+
+  const Expression pred1 =
+      BinaryExpressionExp(ColumnValueExp("k1"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{10})));
+  const std::array<Expression, 1> outs1{ColumnValueExp("v1")};
+  const Expression pred2 =
+      BinaryExpressionExp(ColumnValueExp("k2"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{10})));
+  const std::array<Expression, 1> outs2{ColumnValueExp("v2")};
+
+  auto fp1 = JitStageProgram::TryCompileFilterProject(pred1, outs1, schema1);
+  auto fp2 = JitStageProgram::TryCompileFilterProject(pred2, outs2, schema2);
+  if (!fp1.has_value() || !fp2.has_value()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+
+  EXPECT_EQ(fp1->ReferencedColumns(), (std::vector<uint16_t>{0, 3}));
+  EXPECT_EQ(fp2->ReferencedColumns(), (std::vector<uint16_t>{1, 2}));
+
+  const std::array<int64_t, 4> k2_vals{5, 20, 3, 30};
+  const std::array<int64_t, 4> v2_vals{100, 200, 300, 400};
+  const std::array<JitColumnInput, 2> fp2_cols{
+      {{.values = k2_vals.data()}, {.values = v2_vals.data()}}};
+  std::array<int64_t, 4> out_v{};
+  std::array<uint8_t, 4> out_n{};
+  std::array<int64_t*, 1> out_vals{out_v.data()};
+  std::array<uint8_t*, 1> out_nulls{out_n.data()};
+  size_t out_cnt = 0;
+
+  ASSERT_TRUE(
+      fp2->ExecuteFilterProject(fp2_cols, 4, out_vals, out_nulls, &out_cnt));
+  ASSERT_EQ(out_cnt, 2U);
+  EXPECT_EQ(out_v[0], 200);
+  EXPECT_EQ(out_v[1], 400);
+
+  const auto pred1_bc = BytecodeCompiler::Compile(pred1, schema1);
+  const auto pred2_bc = BytecodeCompiler::Compile(pred2, schema2);
+  const auto v1_bc = BytecodeCompiler::Compile(outs1[0], schema1);
+  const auto v2_bc = BytecodeCompiler::Compile(outs2[0], schema2);
+  ASSERT_TRUE(pred1_bc.has_value() && pred2_bc.has_value() &&
+              v1_bc.has_value() && v2_bc.has_value());
+  const std::array<JitStageAggSpec, 1> agg1{
+      {{.kind = JitStageAggKind::kSumInt64, .expr = &*v1_bc}}};
+  const std::array<JitStageAggSpec, 1> agg2{
+      {{.kind = JitStageAggKind::kSumInt64, .expr = &*v2_bc}}};
+  auto fa1 = JitStageProgram::CompileFilterAggregate(&*pred1_bc, agg1, schema1);
+  auto fa2 = JitStageProgram::CompileFilterAggregate(&*pred2_bc, agg2, schema2);
+  ASSERT_TRUE(fa1.has_value() && fa2.has_value());
+
+  EXPECT_EQ(fa1->ReferencedColumns(), (std::vector<uint16_t>{0, 3}));
+  EXPECT_EQ(fa2->ReferencedColumns(), (std::vector<uint16_t>{1, 2}));
+
+  std::array<JitStageAggState, 1> states{};
+  uint64_t sel_rows = 0;
+  ASSERT_TRUE(fa2->ExecuteFilterAggregate(fp2_cols, 4, states, &sel_rows));
+  EXPECT_EQ(sel_rows, 2U);
+  EXPECT_EQ(states[0].count, 2U);
+  EXPECT_EQ(states[0].value, 600);
 }
 
 }  // namespace tinylamb

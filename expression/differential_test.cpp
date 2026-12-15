@@ -17,6 +17,7 @@
 // date_add/date_sub, extract} x {int64, double, varchar, date, bool-as-int64}
 // x {non-NULL, left NULL, right NULL, both NULL} plus exception cells
 // (division by zero, INT64_MIN/-1, int64 overflow, type mismatch).
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -35,27 +36,21 @@
 
 #include "common/constants.hpp"
 #include "common/platform/process.hpp"
-#include "executor/detail/subquery_runtime.hpp"
-#include "expression/bytecode.hpp"
-#include "expression/rewrite.hpp"
-#include "type/vector.hpp"
-// Pulls the production EvaluationContext adapter, which transitively provides
-// the concrete TransactionContext needed by the relational_detail driver
-// below while keeping this expression-directory TU free of database/
-// includes.
-#include <array>
-
+#include "database/transaction_context.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/subquery_runtime.hpp"
+#include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
+#include "expression/rewrite.hpp"
 #include "gtest/gtest.h"
-#include "query/evaluation_context_impl.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
 #include "type/value_type.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 namespace {

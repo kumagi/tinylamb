@@ -31,25 +31,22 @@ values identical to AST values — it is not a divergence from the reference.
   unsupported shapes return `nullopt`/false and fall back to AST
   (env var `TINYLAMB_DISABLE_BYTECODE` to disable).
 - `jit.{hpp,cpp}` — optional LLVM ORC (`TINYLAMB_HAS_LLVM`), covering narrow
-  non-NULL INT64 kernels (`JitInt64Kernels`: `Filter/Project/Sum` +
-  `CompileProjectionChecked` / `CompileSumChecked` overflow-checked variants
-  flagging wrapped lanes for AST-identical overflow errors),
-  `JitBytesKernels` (`CompileEqualsConst`/`CompileByteLength`/`FilterEquals`/
-  `ComputeByteLength`), as well as specialized kernels (`JitLiteralSearch`,
-  `JitDelimitedCapture`, `JitBranchlessProgram`, `JitStageProgram`,
-  `JitPacked2x32HashProbe`);
-  runs target-aware LLVM O3 middle-end (`TINYLAMB_JIT_DISABLE_OPT=1` disables,
-  `TINYLAMB_JIT_DUMP_DIR` dumps IR/object files) under `JitCacheRegistry`
-  budgeted singleflight caches.
+  non-NULL INT64 kernels (`JitInt64Kernels`: `Filter`/`Project`/`Sum`/
+  `MaskedSum`/`FilterProjectSum`/`FilterHashProbe` + `CanUse*` overflow guards
+  and `ProjectionChecked`/`SumChecked` overflow-checked variants flagging
+  wrapped lanes for AST-identical overflow errors), `JitBranchlessProgram`
+  (predicated straight-line INT64 DAG lowering with
+  `ProveOverflowFree`/`Evaluate`/`Filter`), and `JitStageProgram`
+  (`CompileFilterProject`/`CompileFilterAggregate` multi-output INT64 stage
+  kernels); runs target-aware LLVM O3 middle-end (`TINYLAMB_JIT_DISABLE_OPT=1`
+  disables, `TINYLAMB_JIT_DUMP_DIR` dumps IR/object files) under
+  `JitCacheRegistry` budgeted singleflight caches.
 - `pax_jit.{hpp,cpp}` (`PaxCompressedJit`) — compressed-domain LLVM ORC kernels
   over the 11 core `PaxChunk::Scheme`s (`kPlain`..`kChimp128`) and
-  `PaxNativeGrid` (`SupportsColumnType` fails closed on
-  `kStruct`/`kArray`/`kNumeric`, `FusedDoubleFilterAggregate`, `FusedTpchQ1`,
-  `FusedTpchQ1Double`, `FilterRowIndices`, `FusedDoubleFilterAggregateNativeGrid`,
-  `FilterRowIndicesNativeGrid`, `FilterDenseBitsetNativeBlock`,
-  `FilterRangeNativeBlock`, `FilterBytesInNativeBlock`, `CompiledContainsDfa`,
-  `GroupedVarCharContainsCountBlock`, `MatchPaxNativeVarCharBlock`,
-  `FusedDictDisjScalarAggChunk`).
+  `PaxNativeGrid` (`SupportsColumnType` covers
+  `kInt64`/`kDate`/`kDouble`/`kVarChar`/`kBytes` and fails closed on
+  `kStruct`/`kArray`/`kNumeric`/`kNull`; `FusedTpchQ1`, `FilterRowIndices`, and
+  `FusedDoubleFilterAggregateNativeGrid`).
 - `collation.{hpp,cpp}` — the *static* collation an expression asks for:
   `CollationOfExpression` (a `COLLATE(x, 'spec')` call; everything else is
   kNone) and `CollationOfOrdering` (one collated key makes the whole ORDER BY

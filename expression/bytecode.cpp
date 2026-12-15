@@ -406,6 +406,49 @@ bool StaticMayBeInterval(  // NOLINT(misc-no-recursion)
 
 namespace {
 
+bool IsStaticallyBoolForOrdering(const Expression& node) {
+  if (!node) {
+    return false;
+  }
+  if (node->Type() == TypeTag::kConstantValue) {
+    const Value& v = node->AsConstantValue().GetValue();
+    return v.IsNull() || (v.type == ValueType::kInt64 && !v.IsUnsigned() &&
+                          (v.value.int_value == 0 || v.value.int_value == 1));
+  }
+  if (node->Type() == TypeTag::kUnaryExp) {
+    const UnaryOperation cop = node->AsUnaryExpression().Op();
+    return cop == UnaryOperation::kNot || cop == UnaryOperation::kIsNull ||
+           cop == UnaryOperation::kIsNotNull ||
+           cop == UnaryOperation::kIsTrue ||
+           cop == UnaryOperation::kIsNotTrue ||
+           cop == UnaryOperation::kIsFalse ||
+           cop == UnaryOperation::kIsNotFalse;
+  }
+  if (node->Type() == TypeTag::kBinaryExp) {
+    switch (node->AsBinaryExpression().Op()) {
+      case BinaryOperation::kEquals:
+      case BinaryOperation::kNotEquals:
+      case BinaryOperation::kLessThan:
+      case BinaryOperation::kLessThanEquals:
+      case BinaryOperation::kGreaterThan:
+      case BinaryOperation::kGreaterThanEquals:
+      case BinaryOperation::kIsDistinctFrom:
+      case BinaryOperation::kIsNotDistinctFrom:
+      case BinaryOperation::kAnd:
+      case BinaryOperation::kOr:
+      case BinaryOperation::kXor:
+      case BinaryOperation::kLike:
+      case BinaryOperation::kNotLike:
+        return true;
+      default:
+        return false;
+    }
+  }
+  return node->Type() == TypeTag::kInExp ||
+         (node->Type() == TypeTag::kFunctionCallExp &&
+          node->AsFunctionCallExpression().FuncName() == "regexp_contains");
+}
+
 // Lean proof: lean/TinylambOpt/FilterEvalOrder.lean (filter_eval_order_sound)
 // Conservative error-free check: returns true only when evaluating `expr` on
 // any row conforming to `schema` cannot raise an error.
@@ -430,62 +473,13 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
         return IsErrorFreePredicateForOrdering(unary.Child(), schema,
                                                allow_volatile);
       }
-      auto is_statically_bool = [](const Expression& node) -> bool {
-        if (!node) {
-          return false;
-        }
-        if (node->Type() == TypeTag::kConstantValue) {
-          const Value& v = node->AsConstantValue().GetValue();
-          return v.IsNull() ||
-                 (v.type == ValueType::kInt64 && !v.IsUnsigned() &&
-                  (v.value.int_value == 0 || v.value.int_value == 1));
-        }
-        if (node->Type() == TypeTag::kUnaryExp) {
-          const UnaryOperation cop = node->AsUnaryExpression().Op();
-          return cop == UnaryOperation::kNot ||
-                 cop == UnaryOperation::kIsNull ||
-                 cop == UnaryOperation::kIsNotNull ||
-                 cop == UnaryOperation::kIsTrue ||
-                 cop == UnaryOperation::kIsNotTrue ||
-                 cop == UnaryOperation::kIsFalse ||
-                 cop == UnaryOperation::kIsNotFalse;
-        }
-        if (node->Type() == TypeTag::kBinaryExp) {
-          switch (node->AsBinaryExpression().Op()) {
-            case BinaryOperation::kEquals:
-            case BinaryOperation::kNotEquals:
-            case BinaryOperation::kLessThan:
-            case BinaryOperation::kLessThanEquals:
-            case BinaryOperation::kGreaterThan:
-            case BinaryOperation::kGreaterThanEquals:
-            case BinaryOperation::kIsDistinctFrom:
-            case BinaryOperation::kIsNotDistinctFrom:
-            case BinaryOperation::kAnd:
-            case BinaryOperation::kOr:
-            case BinaryOperation::kXor:
-            case BinaryOperation::kLike:
-            case BinaryOperation::kNotLike:
-              return true;
-            default:
-              return false;
-          }
-        }
-        if (node->Type() == TypeTag::kInExp) {
-          return true;
-        }
-        if (node->Type() == TypeTag::kFunctionCallExp &&
-            node->AsFunctionCallExpression().FuncName() == "regexp_contains") {
-          return true;
-        }
-        return false;
-      };
       if (unary.Op() == UnaryOperation::kNot) {
         // Logical NOT rejects non-BOOL values (DOUBLE/VARCHAR/DATE/INT64
         // outside {0, 1}), so reordering it behind a cheaper FALSE conjunct
         // can erase a "NOT requires a BOOL operand" error unless the child is
         // statically boolean-valued.
         const Expression& child = unary.Child();
-        return is_statically_bool(child) &&
+        return IsStaticallyBoolForOrdering(child) &&
                IsErrorFreePredicateForOrdering(child, schema, allow_volatile);
       }
       return false;
@@ -553,57 +547,8 @@ bool IsErrorFreePredicateForOrdering(  // NOLINT(misc-no-recursion)
         case BinaryOperation::kAnd:
         case BinaryOperation::kOr:
         case BinaryOperation::kXor: {
-          auto is_bool_expr = [](const Expression& node) -> bool {
-            if (!node) {
-              return false;
-            }
-            if (node->Type() == TypeTag::kConstantValue) {
-              const Value& v = node->AsConstantValue().GetValue();
-              return v.IsNull() ||
-                     (v.type == ValueType::kInt64 && !v.IsUnsigned() &&
-                      (v.value.int_value == 0 || v.value.int_value == 1));
-            }
-            if (node->Type() == TypeTag::kUnaryExp) {
-              const UnaryOperation cop = node->AsUnaryExpression().Op();
-              return cop == UnaryOperation::kNot ||
-                     cop == UnaryOperation::kIsNull ||
-                     cop == UnaryOperation::kIsNotNull ||
-                     cop == UnaryOperation::kIsTrue ||
-                     cop == UnaryOperation::kIsNotTrue ||
-                     cop == UnaryOperation::kIsFalse ||
-                     cop == UnaryOperation::kIsNotFalse;
-            }
-            if (node->Type() == TypeTag::kBinaryExp) {
-              switch (node->AsBinaryExpression().Op()) {
-                case BinaryOperation::kEquals:
-                case BinaryOperation::kNotEquals:
-                case BinaryOperation::kLessThan:
-                case BinaryOperation::kLessThanEquals:
-                case BinaryOperation::kGreaterThan:
-                case BinaryOperation::kGreaterThanEquals:
-                case BinaryOperation::kIsDistinctFrom:
-                case BinaryOperation::kIsNotDistinctFrom:
-                case BinaryOperation::kAnd:
-                case BinaryOperation::kOr:
-                case BinaryOperation::kXor:
-                case BinaryOperation::kLike:
-                case BinaryOperation::kNotLike:
-                  return true;
-                default:
-                  return false;
-              }
-            }
-            if (node->Type() == TypeTag::kInExp) {
-              return true;
-            }
-            if (node->Type() == TypeTag::kFunctionCallExp &&
-                node->AsFunctionCallExpression().FuncName() ==
-                    "regexp_contains") {
-              return true;
-            }
-            return false;
-          };
-          return is_bool_expr(bin.Left()) && is_bool_expr(bin.Right()) &&
+          return IsStaticallyBoolForOrdering(bin.Left()) &&
+                 IsStaticallyBoolForOrdering(bin.Right()) &&
                  IsErrorFreePredicateForOrdering(bin.Left(), schema,
                                                  allow_volatile) &&
                  IsErrorFreePredicateForOrdering(bin.Right(), schema,
@@ -1076,6 +1021,73 @@ bool TryExtractRowInMask(const InExpression& in, const Schema& schema,
   return true;
 }
 
+bool EmitNumericPromotionCast(bool target_is_double, BytecodeProgram* program) {
+  uint16_t offset = 0;
+  if (!program->AddCast(target_is_double
+                            ? CastSpec{.target_type_name = "FLOAT64",
+                                       .target_value_type = ValueType::kDouble,
+                                       .return_null_on_error = false}
+                            : CastSpec{.target_type_name = "NUMERIC",
+                                       .target_value_type = ValueType::kNumeric,
+                                       .return_null_on_error = false},
+                        &offset)) {
+    return false;
+  }
+  program->AddInstruction({.opcode = BytecodeOp::kCast, .operand = offset});
+  return true;
+}
+
+bool IsTimezoneSensitiveCastType(std::string_view target_type_name,
+                                 std::string* upper_out) {
+  upper_out->clear();
+  upper_out->reserve(target_type_name.size());
+  for (char c : target_type_name) {
+    upper_out->push_back(
+        static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+  }
+  const bool is_compound_temporal =
+      (upper_out->starts_with("STRUCT") || upper_out->starts_with("ARRAY")) &&
+      (upper_out->find("TIMESTAMP") != std::string::npos ||
+       upper_out->find("DATETIME") != std::string::npos ||
+       upper_out->find("TIME") != std::string::npos ||
+       upper_out->find("DATE") != std::string::npos);
+  return *upper_out == "TIMESTAMP" || *upper_out == "DATETIME" ||
+         *upper_out == "TIME" || is_compound_temporal;
+}
+
+bool CompileNode(  // NOLINT(misc-no-recursion)
+    const Expression& expression, const Schema& schema,
+    BytecodeProgram* program);
+
+bool TryCompileConstDivMod(const Expression& lhs, const Expression& rhs,
+                           BytecodeOp opcode, const Schema& schema,
+                           BytecodeProgram* program, bool* handled) {
+  *handled = false;
+  if (EnvDisabled("TINYLAMB_DISABLE_RECIPROCAL_DIVMOD") || !lhs || !rhs ||
+      rhs->Type() != TypeTag::kConstantValue ||
+      ValueTypeFor(lhs->ResultType(schema)) != ValueType::kInt64 ||
+      ExprMayBeUnsigned(lhs, schema)) {
+    return false;
+  }
+  const Value& dv = rhs->AsConstantValue().GetValue();
+  if (dv.IsNull() || dv.IsUnsigned() || dv.type != ValueType::kInt64 ||
+      dv.value.int_value == 0 || dv.value.int_value == 1 ||
+      dv.value.int_value == -1) {
+    return false;
+  }
+  *handled = true;
+  if (!CompileNode(lhs, schema, program)) {
+    return false;
+  }
+  uint16_t spec_idx = 0;
+  if (!program->AddReciprocal(
+          ReciprocalDivModSpec::FromDivisor(dv.value.int_value), &spec_idx)) {
+    return false;
+  }
+  program->AddInstruction({.opcode = opcode, .operand = spec_idx});
+  return true;
+}
+
 bool CompileNode(  // NOLINT(misc-no-recursion)
     const Expression& expression, const Schema& schema,
     BytecodeProgram* program) {
@@ -1267,28 +1279,13 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
                                    static_cast<int32_t>(jump_index));
         return true;
       }
-      if (binary.Op() == BinaryOperation::kModulo &&
-          !EnvDisabled("TINYLAMB_DISABLE_RECIPROCAL_DIVMOD") && binary.Left() &&
-          binary.Right() && binary.Right()->Type() == TypeTag::kConstantValue &&
-          ValueTypeFor(binary.Left()->ResultType(schema)) ==
-              ValueType::kInt64 &&
-          !ExprMayBeUnsigned(binary.Left(), schema)) {
-        const Value& dv = binary.Right()->AsConstantValue().GetValue();
-        if (!dv.IsNull() && !dv.IsUnsigned() && dv.type == ValueType::kInt64 &&
-            dv.value.int_value != 0 && dv.value.int_value != 1 &&
-            dv.value.int_value != -1) {
-          if (!CompileNode(binary.Left(), schema, program)) {
-            return false;
-          }
-          uint16_t spec_idx = 0;
-          if (!program->AddReciprocal(
-                  ReciprocalDivModSpec::FromDivisor(dv.value.int_value),
-                  &spec_idx)) {
-            return false;
-          }
-          program->AddInstruction(
-              {.opcode = BytecodeOp::kModInt64Const, .operand = spec_idx});
-          return true;
+      if (binary.Op() == BinaryOperation::kModulo) {
+        bool handled = false;
+        const bool ok = TryCompileConstDivMod(binary.Left(), binary.Right(),
+                                              BytecodeOp::kModInt64Const,
+                                              schema, program, &handled);
+        if (handled) {
+          return ok;
         }
       }
       if (!CompileNode(binary.Left(), schema, program) ||
@@ -1344,8 +1341,14 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
       if (!opcode.has_value()) {
         return false;
       }
+      const uint16_t instr_operand =
+          *opcode == BytecodeOp::kBinaryVarchar &&
+                  IsComparisonBinaryOp(binary.Op())
+              ? EncodeBinaryCollationOverride(binary.Left().get(),
+                                              binary.Right().get(), schema)
+              : 0;
       program->AddInstruction(
-          {.opcode = *opcode, .operand = 0, .binary = binary.Op()});
+          {.opcode = *opcode, .operand = instr_operand, .binary = binary.Op()});
       return true;
     }
     case TypeTag::kInExp: {
@@ -1720,20 +1723,9 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
                                      case_expression.else_clause_)) {
           return false;
         }
-        uint16_t offset = 0;
-        if (!program->AddCast(
-                target_is_double
-                    ? CastSpec{.target_type_name = "FLOAT64",
-                               .target_value_type = ValueType::kDouble,
-                               .return_null_on_error = false}
-                    : CastSpec{.target_type_name = "NUMERIC",
-                               .target_value_type = ValueType::kNumeric,
-                               .return_null_on_error = false},
-                &offset)) {
+        if (!EmitNumericPromotionCast(target_is_double, program)) {
           return false;
         }
-        program->AddInstruction(
-            {.opcode = BytecodeOp::kCast, .operand = offset});
       }
       return true;
     }
@@ -1801,31 +1793,15 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
         return true;
       }
       if ((call.FuncName() == "div" || call.FuncName() == "mod") &&
-          call.Args().size() == 2 &&
-          !EnvDisabled("TINYLAMB_DISABLE_RECIPROCAL_DIVMOD") &&
-          call.Args()[0] && call.Args()[1] &&
-          call.Args()[1]->Type() == TypeTag::kConstantValue &&
-          ValueTypeFor(call.Args()[0]->ResultType(schema)) ==
-              ValueType::kInt64 &&
-          !ExprMayBeUnsigned(call.Args()[0], schema)) {
-        const Value& dv = call.Args()[1]->AsConstantValue().GetValue();
-        if (!dv.IsNull() && !dv.IsUnsigned() && dv.type == ValueType::kInt64 &&
-            dv.value.int_value != 0 && dv.value.int_value != 1 &&
-            dv.value.int_value != -1) {
-          if (!CompileNode(call.Args()[0], schema, program)) {
-            return false;
-          }
-          uint16_t spec_idx = 0;
-          if (!program->AddReciprocal(
-                  ReciprocalDivModSpec::FromDivisor(dv.value.int_value),
-                  &spec_idx)) {
-            return false;
-          }
-          program->AddInstruction({.opcode = call.FuncName() == "div"
-                                                 ? BytecodeOp::kDivInt64Const
-                                                 : BytecodeOp::kModInt64Const,
-                                   .operand = spec_idx});
-          return true;
+          call.Args().size() == 2) {
+        bool handled = false;
+        const bool ok = TryCompileConstDivMod(call.Args()[0], call.Args()[1],
+                                              call.FuncName() == "div"
+                                                  ? BytecodeOp::kDivInt64Const
+                                                  : BytecodeOp::kModInt64Const,
+                                              schema, program, &handled);
+        if (handled) {
+          return ok;
         }
       }
       if (call.FuncName() == "abs") {
@@ -1979,20 +1955,9 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
                 return false;
               }
             }
-            uint16_t offset = 0;
-            if (!program->AddCast(
-                    target_is_double
-                        ? CastSpec{.target_type_name = "FLOAT64",
-                                   .target_value_type = ValueType::kDouble,
-                                   .return_null_on_error = false}
-                        : CastSpec{.target_type_name = "NUMERIC",
-                                   .target_value_type = ValueType::kNumeric,
-                                   .return_null_on_error = false},
-                    &offset)) {
+            if (!EmitNumericPromotionCast(target_is_double, program)) {
               return false;
             }
-            program->AddInstruction(
-                {.opcode = BytecodeOp::kCast, .operand = offset});
           }
         }
         return true;
@@ -2023,26 +1988,9 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
     }
     case TypeTag::kCastExp: {
       const CastExpression& cast = expression->AsCastExpression();
-      auto to_upper = [](std::string_view text) {
-        std::string out;
-        out.reserve(text.size());
-        for (char c : text) {
-          out.push_back(
-              static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
-        }
-        return out;
-      };
-      const std::string upper_target = to_upper(cast.TargetTypeName());
-      const bool is_compound_temporal =
-          (upper_target.starts_with("STRUCT") ||
-           upper_target.starts_with("ARRAY")) &&
-          (upper_target.find("TIMESTAMP") != std::string::npos ||
-           upper_target.find("DATETIME") != std::string::npos ||
-           upper_target.find("TIME") != std::string::npos ||
-           upper_target.find("DATE") != std::string::npos);
+      std::string upper_target;
       const bool timezone_sensitive =
-          upper_target == "TIMESTAMP" || upper_target == "DATETIME" ||
-          upper_target == "TIME" || is_compound_temporal ||
+          IsTimezoneSensitiveCastType(cast.TargetTypeName(), &upper_target) ||
           (upper_target == "DATE" &&
            (!cast.Child() || cast.Child()->Type() != TypeTag::kConstantValue ||
             (!cast.Child()->AsConstantValue().GetValue().IsNull() &&
@@ -2791,19 +2739,8 @@ bool EncodeCompileTree(const Expression& expression, Encoder* encoder,
     }
     case TypeTag::kCastExp: {
       const auto& cast = expression->AsCastExpression();
-      std::string upper_target = cast.TargetTypeName();
-      for (char& c : upper_target) {
-        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-      }
-      const bool is_compound_temporal =
-          (upper_target.starts_with("STRUCT") ||
-           upper_target.starts_with("ARRAY")) &&
-          (upper_target.find("TIMESTAMP") != std::string::npos ||
-           upper_target.find("DATETIME") != std::string::npos ||
-           upper_target.find("TIME") != std::string::npos ||
-           upper_target.find("DATE") != std::string::npos);
-      if (upper_target == "TIMESTAMP" || upper_target == "DATETIME" ||
-          upper_target == "TIME" || is_compound_temporal) {
+      std::string upper_target;
+      if (IsTimezoneSensitiveCastType(cast.TargetTypeName(), &upper_target)) {
         return false;
       }
       if (upper_target == "DATE" && cast.Child() &&
@@ -3097,6 +3034,20 @@ std::optional<BytecodeProgram> BytecodeCompiler::Compile(
 
 namespace {
 
+inline bool IsOrderedComparisonOp(BinaryOperation bop) noexcept {
+  switch (bop) {
+    case BinaryOperation::kEquals:
+    case BinaryOperation::kNotEquals:
+    case BinaryOperation::kLessThan:
+    case BinaryOperation::kLessThanEquals:
+    case BinaryOperation::kGreaterThan:
+    case BinaryOperation::kGreaterThanEquals:
+      return true;
+    default:
+      return false;
+  }
+}
+
 template <typename T>
 inline bool EvalScalarCompare(BinaryOperation bop, T l, T r,
                               bool* ok) noexcept {
@@ -3208,63 +3159,30 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         break;
       }
       case BytecodeOp::kBinaryInt64: {
-        if (depth < 2) {
+        if (depth < 2 || !(IsOrderedComparisonOp(inst.binary) ||
+                           inst.binary == BinaryOperation::kAdd ||
+                           inst.binary == BinaryOperation::kSubtract ||
+                           inst.binary == BinaryOperation::kMultiply ||
+                           inst.binary == BinaryOperation::kAnd ||
+                           inst.binary == BinaryOperation::kOr)) {
           return false;
-        }
-        switch (inst.binary) {
-          case BinaryOperation::kAdd:
-          case BinaryOperation::kSubtract:
-          case BinaryOperation::kMultiply:
-          case BinaryOperation::kEquals:
-          case BinaryOperation::kNotEquals:
-          case BinaryOperation::kLessThan:
-          case BinaryOperation::kLessThanEquals:
-          case BinaryOperation::kGreaterThan:
-          case BinaryOperation::kGreaterThanEquals:
-          case BinaryOperation::kAnd:
-          case BinaryOperation::kOr:
-            break;
-          default:
-            return false;
         }
         --depth;
         break;
       }
       case BytecodeOp::kBinaryDouble: {
-        if (depth < 2) {
+        if (depth < 2 || !(IsOrderedComparisonOp(inst.binary) ||
+                           inst.binary == BinaryOperation::kAdd ||
+                           inst.binary == BinaryOperation::kSubtract ||
+                           inst.binary == BinaryOperation::kMultiply)) {
           return false;
-        }
-        switch (inst.binary) {
-          case BinaryOperation::kAdd:
-          case BinaryOperation::kSubtract:
-          case BinaryOperation::kMultiply:
-          case BinaryOperation::kEquals:
-          case BinaryOperation::kNotEquals:
-          case BinaryOperation::kLessThan:
-          case BinaryOperation::kLessThanEquals:
-          case BinaryOperation::kGreaterThan:
-          case BinaryOperation::kGreaterThanEquals:
-            break;
-          default:
-            return false;
         }
         --depth;
         break;
       }
       case BytecodeOp::kBinaryDate: {
-        if (depth < 2) {
+        if (depth < 2 || !IsOrderedComparisonOp(inst.binary)) {
           return false;
-        }
-        switch (inst.binary) {
-          case BinaryOperation::kEquals:
-          case BinaryOperation::kNotEquals:
-          case BinaryOperation::kLessThan:
-          case BinaryOperation::kLessThanEquals:
-          case BinaryOperation::kGreaterThan:
-          case BinaryOperation::kGreaterThanEquals:
-            break;
-          default:
-            return false;
         }
         --depth;
         break;
@@ -3477,6 +3395,49 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
     }
   };
 
+  const auto validate_vec_bool = [n](const VecSlot& s) -> bool {
+    if (s.is_scalar) {
+      return s.scalar_null || (s.type == ValueType::kInt64 &&
+                               static_cast<uint64_t>(s.scalar_int) <= 1);
+    }
+    if (s.type != ValueType::kInt64) {
+      return false;
+    }
+    const int64_t* __restrict p = s.Ints();
+    uint8_t bad = 0;
+    if (s.has_null) {
+      const uint8_t* __restrict nulls = s.nulls.data();
+      for (size_t i = 0; i < n; ++i) {
+        bad |= static_cast<uint8_t>(nulls[i] == 0 &&
+                                    static_cast<uint64_t>(p[i]) > 1);
+      }
+    } else {
+      for (size_t i = 0; i < n; ++i) {
+        bad |= static_cast<uint8_t>(static_cast<uint64_t>(p[i]) > 1);
+      }
+    }
+    return bad == 0;
+  };
+  const auto dispatch_int_pair = [&](const VecSlot& l, const VecSlot& r,
+                                     auto run_fn) -> bool {
+    if (!l.is_scalar && !r.is_scalar) {
+      const int64_t* __restrict lp = l.Ints();
+      const int64_t* __restrict rp = r.Ints();
+      return run_fn([lp](size_t i) noexcept { return lp[i]; },
+                    [rp](size_t i) noexcept { return rp[i]; });
+    }
+    if (!l.is_scalar) {
+      const int64_t* __restrict lp = l.Ints();
+      const int64_t rv = r.scalar_int;
+      return run_fn([lp](size_t i) noexcept { return lp[i]; },
+                    [rv](size_t) noexcept { return rv; });
+    }
+    const int64_t lv = l.scalar_int;
+    const int64_t* __restrict rp = r.Ints();
+    return run_fn([lv](size_t) noexcept { return lv; },
+                  [rp](size_t i) noexcept { return rp[i]; });
+  };
+
   std::vector<VecSlot> stack;
   stack.reserve(instructions_.size());
   std::vector<double> left_dbl_scratch;
@@ -3540,35 +3501,9 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
       case BytecodeOp::kJumpIfTrue:
         // Validated above as pure AND/OR merge guard; if BOOL-gated, fall back
         // to the canonical row VM whenever any non-null lane is outside {0, 1}.
-        if (inst.operand != 0 && !stack.empty()) {
-          const VecSlot& top = stack.back();
-          if (top.is_scalar) {
-            if (!top.scalar_null &&
-                (top.type != ValueType::kInt64 ||
-                 static_cast<uint64_t>(top.scalar_int) > 1)) {
-              return false;
-            }
-          } else {
-            if (top.type != ValueType::kInt64) {
-              return false;
-            }
-            const int64_t* __restrict p = top.Ints();
-            uint8_t bad = 0;
-            if (top.has_null) {
-              const uint8_t* __restrict nulls = top.nulls.data();
-              for (size_t i = 0; i < n; ++i) {
-                bad |= static_cast<uint8_t>(nulls[i] == 0 &&
-                                            static_cast<uint64_t>(p[i]) > 1);
-              }
-            } else {
-              for (size_t i = 0; i < n; ++i) {
-                bad |= static_cast<uint8_t>(static_cast<uint64_t>(p[i]) > 1);
-              }
-            }
-            if (bad != 0) {
-              return false;
-            }
-          }
+        if (inst.operand != 0 && !stack.empty() &&
+            !validate_vec_bool(stack.back())) {
+          return false;
         }
         break;
       case BytecodeOp::kBinaryInt64: {
@@ -3578,30 +3513,6 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         stack.pop_back();
         const BinaryOperation bop = inst.binary;
         if (bop == BinaryOperation::kAnd || bop == BinaryOperation::kOr) {
-          auto validate_vec_bool = [n](const VecSlot& s) -> bool {
-            if (s.is_scalar) {
-              return s.scalar_null ||
-                     (s.type == ValueType::kInt64 &&
-                      static_cast<uint64_t>(s.scalar_int) <= 1);
-            }
-            if (s.type != ValueType::kInt64) {
-              return false;
-            }
-            const int64_t* __restrict p = s.Ints();
-            uint8_t bad = 0;
-            if (s.has_null) {
-              const uint8_t* __restrict nulls = s.nulls.data();
-              for (size_t i = 0; i < n; ++i) {
-                bad |= static_cast<uint8_t>(nulls[i] == 0 &&
-                                            static_cast<uint64_t>(p[i]) > 1);
-              }
-            } else {
-              for (size_t i = 0; i < n; ++i) {
-                bad |= static_cast<uint8_t>(static_cast<uint64_t>(p[i]) > 1);
-              }
-            }
-            return bad == 0;
-          };
           if (!validate_vec_bool(left) || !validate_vec_bool(right)) {
             return false;
           }
@@ -3794,24 +3705,7 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
               return EvalVectorCompare(bop, n, get_l, get_r, dst);
           }
         };
-        bool ok = false;
-        if (!left.is_scalar && !right.is_scalar) {
-          const int64_t* __restrict lp = left.Ints();
-          const int64_t* __restrict rp = right.Ints();
-          ok = run_int_op([lp](size_t i) noexcept { return lp[i]; },
-                          [rp](size_t i) noexcept { return rp[i]; });
-        } else if (!left.is_scalar) {
-          const int64_t* __restrict lp = left.Ints();
-          const int64_t rv = right.scalar_int;
-          ok = run_int_op([lp](size_t i) noexcept { return lp[i]; },
-                          [rv](size_t) noexcept { return rv; });
-        } else {
-          const int64_t lv = left.scalar_int;
-          const int64_t* __restrict rp = right.Ints();
-          ok = run_int_op([lv](size_t) noexcept { return lv; },
-                          [rp](size_t i) noexcept { return rp[i]; });
-        }
-        if (!ok) {
+        if (!dispatch_int_pair(left, right, run_int_op)) {
           return false;
         }
         stack.push_back(std::move(res));
@@ -3885,42 +3779,27 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
             res.owned_doubles.resize(n);
             double* __restrict dst = res.owned_doubles.data();
             const uint8_t* dn = res.has_null ? res.nulls.data() : nullptr;
-            uint8_t ovf = 0;
+            const auto run_dbl_arith = [&](auto op) -> bool {
+              uint8_t ovf = 0;
+              for (size_t i = 0; i < n; ++i) {
+                const double l = get_l(i);
+                const double r = get_r(i);
+                const double d = op(l, r);
+                dst[i] = d;
+                if (dn == nullptr || dn[i] == 0) {
+                  ovf |= static_cast<uint8_t>(
+                      std::isfinite(l) && std::isfinite(r) && std::isinf(d));
+                }
+              }
+              return ovf == 0;
+            };
             if (bop == BinaryOperation::kAdd) {
-              for (size_t i = 0; i < n; ++i) {
-                const double l = get_l(i);
-                const double r = get_r(i);
-                const double d = l + r;
-                dst[i] = d;
-                if (dn == nullptr || dn[i] == 0) {
-                  ovf |= static_cast<uint8_t>(
-                      std::isfinite(l) && std::isfinite(r) && std::isinf(d));
-                }
-              }
-            } else if (bop == BinaryOperation::kSubtract) {
-              for (size_t i = 0; i < n; ++i) {
-                const double l = get_l(i);
-                const double r = get_r(i);
-                const double d = l - r;
-                dst[i] = d;
-                if (dn == nullptr || dn[i] == 0) {
-                  ovf |= static_cast<uint8_t>(
-                      std::isfinite(l) && std::isfinite(r) && std::isinf(d));
-                }
-              }
-            } else {
-              for (size_t i = 0; i < n; ++i) {
-                const double l = get_l(i);
-                const double r = get_r(i);
-                const double d = l * r;
-                dst[i] = d;
-                if (dn == nullptr || dn[i] == 0) {
-                  ovf |= static_cast<uint8_t>(
-                      std::isfinite(l) && std::isfinite(r) && std::isinf(d));
-                }
-              }
+              return run_dbl_arith([](double l, double r) { return l + r; });
             }
-            return ovf == 0;
+            if (bop == BinaryOperation::kSubtract) {
+              return run_dbl_arith([](double l, double r) { return l - r; });
+            }
+            return run_dbl_arith([](double l, double r) { return l * r; });
           }
           res.type = ValueType::kInt64;
           res.owned_ints.resize(n);
@@ -3986,27 +3865,9 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         res.owned_ints.resize(n);
         combine_nulls(left, right, &res);
         int64_t* __restrict dst = res.owned_ints.data();
-        bool cmp_ok = false;
-        if (!left.is_scalar && !right.is_scalar) {
-          const int64_t* __restrict lp = left.Ints();
-          const int64_t* __restrict rp = right.Ints();
-          cmp_ok = EvalVectorCompare(
-              bop, n, [lp](size_t i) noexcept { return lp[i]; },
-              [rp](size_t i) noexcept { return rp[i]; }, dst);
-        } else if (!left.is_scalar) {
-          const int64_t* __restrict lp = left.Ints();
-          const int64_t rv = right.scalar_int;
-          cmp_ok = EvalVectorCompare(
-              bop, n, [lp](size_t i) noexcept { return lp[i]; },
-              [rv](size_t) noexcept { return rv; }, dst);
-        } else {
-          const int64_t lv = left.scalar_int;
-          const int64_t* __restrict rp = right.Ints();
-          cmp_ok = EvalVectorCompare(
-              bop, n, [lv](size_t) noexcept { return lv; },
-              [rp](size_t i) noexcept { return rp[i]; }, dst);
-        }
-        if (!cmp_ok) {
+        if (!dispatch_int_pair(left, right, [&](auto get_l, auto get_r) {
+              return EvalVectorCompare(bop, n, get_l, get_r, dst);
+            })) {
           return false;
         }
         stack.push_back(std::move(res));
@@ -4051,13 +3912,10 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
           stack.push_back(make_scalar_null());
           break;
         }
-        if (child.type != ValueType::kInt64) {
+        if (!validate_vec_bool(child)) {
           return false;
         }
         if (child.is_scalar) {
-          if (static_cast<uint64_t>(child.scalar_int) > 1) {
-            return false;
-          }
           stack.push_back(make_scalar_int(child.scalar_int ^ 1));
           break;
         }
@@ -4066,26 +3924,12 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         res.owned_ints.resize(n);
         const int64_t* __restrict cp = child.Ints();
         int64_t* __restrict dst = res.owned_ints.data();
-        uint8_t bad = 0;
         if (child.has_null) {
           res.has_null = true;
           res.nulls = std::move(child.nulls);
-          const uint8_t* __restrict cn = res.nulls.data();
-          for (size_t i = 0; i < n; ++i) {
-            const int64_t v = cp[i];
-            bad |= static_cast<uint8_t>(cn[i] == 0 &&
-                                        static_cast<uint64_t>(v) > 1);
-            dst[i] = v ^ 1;
-          }
-        } else {
-          for (size_t i = 0; i < n; ++i) {
-            const int64_t v = cp[i];
-            bad |= static_cast<uint8_t>(static_cast<uint64_t>(v) > 1);
-            dst[i] = v ^ 1;
-          }
         }
-        if (bad != 0) {
-          return false;
+        for (size_t i = 0; i < n; ++i) {
+          dst[i] = cp[i] ^ 1;
         }
         stack.push_back(std::move(res));
         break;
@@ -4174,389 +4018,31 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
   return false;
 }
 
-StatusOr<ColumnVector> BytecodeProgram::TryEvaluateBatch(
-    const DataChunk& input) const {
-  // Infer the value domain as well as the physical type: the static result
-  // type alone cannot distinguish UINT64 from INT64.
-  ColumnVector result(ValueType::kNull, input.Size());
-  if (input.Size() == 0) {
-    return result;
-  }
-  if (TryEvaluateBatchVectorized(input, &result)) {
-    return result;
-  }
-  result.Reset();
-  result.Reserve(input.Size());
-  std::vector<Value> stack;
-  stack.reserve(instructions_.size());
-  for (size_t row = 0; row < input.Size(); ++row) {
-    stack.clear();
-    // D7: a program counter (not a range-for) so the short-circuit jumps can
-    // skip the right operand; jump targets are relative to the jump itself.
-    for (size_t pc = 0; pc < instructions_.size(); ++pc) {
-      const BytecodeInstruction& instruction = instructions_[pc];
-      switch (instruction.opcode) {
-        case BytecodeOp::kLoadColumn:
-          if (instruction.operand >= input.ColumnCount()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode column operand out of range");
-          }
-          stack.push_back(input.ColumnAt(instruction.operand).ValueAt(row));
-          break;
-        case BytecodeOp::kLoadConstant:
-          if (instruction.operand >= constants_.size()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode constant operand out of range");
-          }
-          stack.push_back(constants_[instruction.operand]);
-          break;
-        case BytecodeOp::kJumpIfFalse:
-        case BytecodeOp::kJumpIfTrue: {
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          const Value& top = stack.back();
-          if (instruction.operand != 0 && !top.IsNull() &&
-              (top.type != ValueType::kInt64 || top.IsUnsigned() ||
-               top.value.int_value < 0 || top.value.int_value > 1)) {
-            return StatusError(StatusCode::kInvalidArgument,
-                               instruction.opcode == BytecodeOp::kJumpIfFalse
-                                   ? "AND requires BOOL operands"
-                                   : "OR requires BOOL operands");
-          }
-          const bool decides = instruction.opcode == BytecodeOp::kJumpIfFalse
-                                   ? (!top.IsNull() && !top.Truthy())
-                                   : (!top.IsNull() && top.Truthy());
-          if (decides) {
-            // The AST normalizes a short-circuit result to BOOLEAN
-            // (Value(op == kOr)); replace the raw truthy operand so e.g.
-            // `(-1 OR x)` yields TRUE, not -1.
-            stack.back() = Value(instruction.opcode == BytecodeOp::kJumpIfTrue);
-            const int64_t target =
-                static_cast<int64_t>(pc) +
-                static_cast<int64_t>(instruction.jump_target);
-            if (instruction.jump_target <= 0 || target < 1 ||
-                static_cast<size_t>(target) > instructions_.size()) {
-              return StatusError(StatusCode::kCorrupt, "invalid bytecode jump");
-            }
-            pc = static_cast<size_t>(target) -
-                 1;  // for-loop ++pc lands on target.
-          }
-          break;
-        }
-        case BytecodeOp::kJumpIfNotNull:
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          if (!stack.back().IsNull()) {
-            const int64_t target =
-                static_cast<int64_t>(pc) +
-                static_cast<int64_t>(instruction.jump_target);
-            if (instruction.jump_target <= 0 || target < 1 ||
-                static_cast<size_t>(target) > instructions_.size()) {
-              return StatusError(StatusCode::kCorrupt, "invalid bytecode jump");
-            }
-            pc = static_cast<size_t>(target) - 1;
-          }
-          break;
-        case BytecodeOp::kJump: {
-          const int64_t target = static_cast<int64_t>(pc) +
-                                 static_cast<int64_t>(instruction.jump_target);
-          if (instruction.jump_target <= 0 || target < 1 ||
-              static_cast<size_t>(target) > instructions_.size()) {
-            return StatusError(StatusCode::kCorrupt, "invalid bytecode jump");
-          }
-          pc = static_cast<size_t>(target) - 1;
-          break;
-        }
-        case BytecodeOp::kBinaryInt64:
-        case BytecodeOp::kBinaryDouble:
-        case BytecodeOp::kBinaryVarchar:
-        case BytecodeOp::kBinaryDate:
-        case BytecodeOp::kBinaryNumeric: {
-          // Only compiler-generated programs reach here; an empty stack means
-          // a malformed program.
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          Value right = std::move(stack.back());
-          stack.pop_back();
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          Value left = std::move(stack.back());
-          stack.pop_back();
-          ASSIGN_OR_RETURN(
-              Value, combined,
-              (TryEvaluateBinary(instruction.binary, left, right)));
-          stack.push_back(std::move(combined));
-          break;
-        }
-        case BytecodeOp::kUnaryInt64:
-        case BytecodeOp::kUnaryDouble:
-        case BytecodeOp::kUnaryNumeric: {
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          Value child = std::move(stack.back());
-          stack.pop_back();
-          ASSIGN_OR_RETURN(Value, result_value,
-                           (TryEvaluateUnary(instruction.unary, child)));
-          stack.push_back(std::move(result_value));
-          break;
-        }
-        case BytecodeOp::kExtractDatePart: {
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          Value child = std::move(stack.back());
-          stack.pop_back();
-          ASSIGN_OR_RETURN(Value, part_value,
-                           TryExtractDatePart(child, instruction.operand));
-          stack.push_back(std::move(part_value));
-          break;
-        }
-        case BytecodeOp::kByteLength: {
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          ASSIGN_OR_RETURN(Value, result_value,
-                           TryEvalByteLength(stack.back()));
-          stack.back() = std::move(result_value);
-          break;
-        }
-        case BytecodeOp::kCharLength: {
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          ASSIGN_OR_RETURN(Value, result_value,
-                           TryEvalCharLength(stack.back()));
-          stack.back() = std::move(result_value);
-          break;
-        }
-        case BytecodeOp::kAbs: {
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          ASSIGN_OR_RETURN(Value, abs_value, TryAbsValue(stack.back()));
-          stack.back() = std::move(abs_value);
-          break;
-        }
-        case BytecodeOp::kPop: {
-          if (stack.size() <= instruction.operand) {
-            return StatusError(StatusCode::kInvalidArgument,
-                               "bytecode stack index out of range");
-          }
-          stack.erase(stack.end() - 1 - instruction.operand);
-          break;
-        }
-        case BytecodeOp::kDup: {
-          if (stack.size() <= instruction.operand) {
-            return StatusError(StatusCode::kInvalidArgument,
-                               "bytecode stack index out of range");
-          }
-          stack.push_back(stack[stack.size() - 1 - instruction.operand]);
-          break;
-        }
-        case BytecodeOp::kCast: {
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          if (instruction.operand >= casts_.size()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode cast operand out of range");
-          }
-          Value child = std::move(stack.back());
-          stack.pop_back();
-          const CastSpec& spec = casts_[instruction.operand];
-          ASSIGN_OR_RETURN(
-              Value, casted,
-              TryCastValue(child, spec.target_type_name, spec.target_value_type,
-                           spec.return_null_on_error));
-          stack.push_back(std::move(casted));
-          break;
-        }
-        case BytecodeOp::kInStringSet: {
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          if (instruction.operand >= string_sets_.size()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode string set operand out of range");
-          }
-          Value child = std::move(stack.back());
-          stack.pop_back();
-          ASSIGN_OR_RETURN(Value, matched,
-                           TryEvalInStringSetCanonical(
-                               child, string_sets_[instruction.operand]));
-          stack.push_back(std::move(matched));
-          break;
-        }
-        case BytecodeOp::kInInt64Set: {
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          if (instruction.operand >= int_sets_.size() ||
-              !int_sets_[instruction.operand]) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode int set operand out of range");
-          }
-          Value child = std::move(stack.back());
-          stack.pop_back();
-          ASSIGN_OR_RETURN(Value, matched,
-                           TryEvalInInt64SetCanonical(
-                               child, *int_sets_[instruction.operand]));
-          stack.push_back(std::move(matched));
-          break;
-        }
-        case BytecodeOp::kSubstr: {
-          Value len_v;
-          const bool has_len = instruction.operand == 3;
-          if (has_len) {
-            if (stack.empty()) {
-              return StatusError(StatusCode::kCorrupt,
-                                 "bytecode stack underflow");
-            }
-            len_v = std::move(stack.back());
-            stack.pop_back();
-          }
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          Value start_v = std::move(stack.back());
-          stack.pop_back();
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          Value str_v = std::move(stack.back());
-          stack.pop_back();
-          ASSIGN_OR_RETURN(Value, sub_v,
-                           TryEvalSubstrCanonical(str_v, start_v,
-                                                  has_len ? &len_v : nullptr));
-          stack.push_back(std::move(sub_v));
-          break;
-        }
-        case BytecodeOp::kInt64InRange: {
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          if (instruction.operand >= int64_ranges_.size()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode int64-range operand out of bounds");
-          }
-          ASSIGN_OR_RETURN(
-              Value, in_range,
-              TryEvalInt64InRangeCanonical(stack.back(),
-                                           int64_ranges_[instruction.operand]));
-          stack.back() = std::move(in_range);
-          break;
-        }
-        case BytecodeOp::kDivInt64Const:
-        case BytecodeOp::kModInt64Const: {
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          if (instruction.operand >= reciprocals_.size()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode reciprocal operand out of bounds");
-          }
-          ASSIGN_OR_RETURN(
-              Value, res,
-              TryEvalReciprocalDivModCanonical(
-                  stack.back(), reciprocals_[instruction.operand],
-                  instruction.opcode == BytecodeOp::kDivInt64Const));
-          stack.back() = std::move(res);
-          break;
-        }
-        case BytecodeOp::kRowInMask: {
-          if (instruction.operand >= row_in_masks_.size()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode row-in-mask operand out of bounds");
-          }
-          const RowInMaskSpec& spec = row_in_masks_[instruction.operand];
-          const uint32_t k = spec.num_fields;
-          if (k == 0 || stack.size() < k) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          const size_t base = stack.size() - k;
-          ASSIGN_OR_RETURN(
-              Value, res,
-              TryEvalRowInMaskCanonical(
-                  std::span<const Value>(stack.data() + base, k), spec));
-          stack.resize(base);
-          stack.push_back(std::move(res));
-          break;
-        }
-        case BytecodeOp::kRound: {
-          if (stack.empty()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode stack underflow");
-          }
-          if (instruction.operand >= rounds_.size()) {
-            return StatusError(StatusCode::kCorrupt,
-                               "bytecode round operand out of bounds");
-          }
-          ASSIGN_OR_RETURN(Value, rounded,
-                           TryEvalRoundCanonical(stack.back(),
-                                                 rounds_[instruction.operand]));
-          stack.back() = std::move(rounded);
-          break;
-        }
-      }
-    }
-    if (stack.size() != 1) {
-      return StatusError(StatusCode::kRuntimeError, "invalid bytecode stack");
-    }
-    result.Append(stack.back());
-  }
-  return result;
-}
-
-ColumnVector BytecodeProgram::EvaluateBatch(const DataChunk& input) const {
-  return ExcShimUnwrap(TryEvaluateBatch(input),
-                       "BytecodeProgram::EvaluateBatch");
-}
-
-StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
-  // The interpreter has no call instruction, so evaluation cannot re-enter
-  // this function; reusing one stack per thread removes a heap allocation
-  // per row on the hot aggregation/filter paths.
-  thread_local std::vector<Value> stack;
+template <typename LoadColumnFn>
+Status BytecodeProgram::EvaluateCanonicalRow(std::vector<Value>* stack_ptr,
+                                             LoadColumnFn&& load_col) const {
+  std::vector<Value>& stack = *stack_ptr;
   stack.clear();
-  const ScopeExit stack_guard([&] { stack.clear(); });
-  stack.reserve(instructions_.size());
+  const auto apply_jump = [&](size_t* pc, int32_t offset) -> Status {
+    const int64_t target =
+        static_cast<int64_t>(*pc) + static_cast<int64_t>(offset);
+    if (offset <= 0 || target < 1 ||
+        static_cast<size_t>(target) > instructions_.size()) {
+      return StatusError(StatusCode::kCorrupt, "invalid bytecode jump");
+    }
+    *pc = static_cast<size_t>(target) - 1;  // for-loop ++pc lands on target.
+    return Status::kSuccess;
+  };
+  // D7: a program counter (not a range-for) so the short-circuit jumps can
+  // skip the right operand; jump targets are relative to the jump itself.
   for (size_t pc = 0; pc < instructions_.size(); ++pc) {
     const BytecodeInstruction& instruction = instructions_[pc];
     switch (instruction.opcode) {
-      case BytecodeOp::kLoadColumn:
-        // T1950: the fast evaluator's load_col bounds-checks the operand on
-        // every use; the canonical row interpreter indexed unchecked, so a
-        // program compiled for a wider schema (projection, residual filter)
-        // read a raw out-of-range Value from Row::operator[].  Reject like
-        // the AST ground truth would reject a missing column.
-        if (instruction.operand >= row.Count()) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "bytecode kLoadColumn operand out of row range");
-        }
-        stack.push_back(row[instruction.operand]);
+      case BytecodeOp::kLoadColumn: {
+        ASSIGN_OR_RETURN(Value, loaded, load_col(instruction.operand));
+        stack.push_back(std::move(loaded));
         break;
+      }
       case BytecodeOp::kLoadConstant:
         if (instruction.operand >= constants_.size()) {
           return StatusError(StatusCode::kCorrupt,
@@ -4582,16 +4068,14 @@ StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
                                  ? (!top.IsNull() && !top.Truthy())
                                  : (!top.IsNull() && top.Truthy());
         if (decides) {
-          // Match the AST: a short-circuit AND/OR evaluates to a normalized
-          // BOOLEAN, never the raw truthy operand value.
+          // The AST normalizes a short-circuit result to BOOLEAN
+          // (Value(op == kOr)); replace the raw truthy operand so e.g.
+          // `(-1 OR x)` yields TRUE, not -1.
           stack.back() = Value(instruction.opcode == BytecodeOp::kJumpIfTrue);
-          const int64_t target = static_cast<int64_t>(pc) +
-                                 static_cast<int64_t>(instruction.jump_target);
-          if (instruction.jump_target <= 0 || target < 1 ||
-              static_cast<size_t>(target) > instructions_.size()) {
-            return StatusError(StatusCode::kCorrupt, "invalid bytecode jump");
+          const Status jump_st = apply_jump(&pc, instruction.jump_target);
+          if (jump_st != Status::kSuccess) {
+            return jump_st;
           }
-          pc = static_cast<size_t>(target) - 1;
         }
         break;
       }
@@ -4600,23 +4084,17 @@ StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
           return StatusError(StatusCode::kCorrupt, "bytecode stack underflow");
         }
         if (!stack.back().IsNull()) {
-          const int64_t target = static_cast<int64_t>(pc) +
-                                 static_cast<int64_t>(instruction.jump_target);
-          if (instruction.jump_target <= 0 || target < 1 ||
-              static_cast<size_t>(target) > instructions_.size()) {
-            return StatusError(StatusCode::kCorrupt, "invalid bytecode jump");
+          const Status jump_st = apply_jump(&pc, instruction.jump_target);
+          if (jump_st != Status::kSuccess) {
+            return jump_st;
           }
-          pc = static_cast<size_t>(target) - 1;
         }
         break;
       case BytecodeOp::kJump: {
-        const int64_t target = static_cast<int64_t>(pc) +
-                               static_cast<int64_t>(instruction.jump_target);
-        if (instruction.jump_target <= 0 || target < 1 ||
-            static_cast<size_t>(target) > instructions_.size()) {
-          return StatusError(StatusCode::kCorrupt, "invalid bytecode jump");
+        const Status jump_st = apply_jump(&pc, instruction.jump_target);
+        if (jump_st != Status::kSuccess) {
+          return jump_st;
         }
-        pc = static_cast<size_t>(target) - 1;
         break;
       }
       case BytecodeOp::kBinaryInt64:
@@ -4624,16 +4102,17 @@ StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
       case BytecodeOp::kBinaryVarchar:
       case BytecodeOp::kBinaryDate:
       case BytecodeOp::kBinaryNumeric: {
-        if (stack.empty()) {
+        if (stack.size() < 2) {
           return StatusError(StatusCode::kCorrupt, "bytecode stack underflow");
         }
         Value right = std::move(stack.back());
         stack.pop_back();
-        if (stack.empty()) {
-          return StatusError(StatusCode::kCorrupt, "bytecode stack underflow");
-        }
         Value left = std::move(stack.back());
         stack.pop_back();
+        if (instruction.opcode == BytecodeOp::kBinaryVarchar &&
+            instruction.operand != 0) {
+          ApplyBinaryCollationOverride(instruction.operand, &left, &right);
+        }
         ASSIGN_OR_RETURN(Value, combined,
                          (TryEvaluateBinary(instruction.binary, left, right)));
         stack.push_back(std::move(combined));
@@ -4687,22 +4166,20 @@ StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
         stack.back() = std::move(abs_value);
         break;
       }
-      case BytecodeOp::kPop: {
+      case BytecodeOp::kPop:
         if (stack.size() <= instruction.operand) {
           return StatusError(StatusCode::kInvalidArgument,
                              "bytecode stack index out of range");
         }
         stack.erase(stack.end() - 1 - instruction.operand);
         break;
-      }
-      case BytecodeOp::kDup: {
+      case BytecodeOp::kDup:
         if (stack.size() <= instruction.operand) {
           return StatusError(StatusCode::kInvalidArgument,
                              "bytecode stack index out of range");
         }
         stack.push_back(stack[stack.size() - 1 - instruction.operand]);
         break;
-      }
       case BytecodeOp::kCast: {
         if (stack.empty()) {
           return StatusError(StatusCode::kCorrupt, "bytecode stack underflow");
@@ -4765,14 +4242,11 @@ StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
           len_v = std::move(stack.back());
           stack.pop_back();
         }
-        if (stack.empty()) {
+        if (stack.size() < 2) {
           return StatusError(StatusCode::kCorrupt, "bytecode stack underflow");
         }
         Value start_v = std::move(stack.back());
         stack.pop_back();
-        if (stack.empty()) {
-          return StatusError(StatusCode::kCorrupt, "bytecode stack underflow");
-        }
         Value str_v = std::move(stack.back());
         stack.pop_back();
         ASSIGN_OR_RETURN(
@@ -4848,6 +4322,67 @@ StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
   }
   if (stack.size() != 1) {
     return StatusError(StatusCode::kRuntimeError, "invalid bytecode stack");
+  }
+  return Status::kSuccess;
+}
+
+StatusOr<ColumnVector> BytecodeProgram::TryEvaluateBatch(
+    const DataChunk& input) const {
+  // Infer the value domain as well as the physical type: the static result
+  // type alone cannot distinguish UINT64 from INT64.
+  ColumnVector result(ValueType::kNull, input.Size());
+  if (input.Size() == 0) {
+    return result;
+  }
+  if (TryEvaluateBatchVectorized(input, &result)) {
+    return result;
+  }
+  result.Reset();
+  result.Reserve(input.Size());
+  std::vector<Value> stack;
+  stack.reserve(instructions_.size());
+  for (size_t row = 0; row < input.Size(); ++row) {
+    const Status st =
+        EvaluateCanonicalRow(&stack, [&](uint16_t operand) -> StatusOr<Value> {
+          if (operand >= input.ColumnCount()) {
+            return StatusError(StatusCode::kCorrupt,
+                               "bytecode column operand out of range");
+          }
+          return input.ColumnAt(operand).ValueAt(row);
+        });
+    if (st != Status::kSuccess) {
+      return st;
+    }
+    result.Append(stack.back());
+  }
+  return result;
+}
+
+ColumnVector BytecodeProgram::EvaluateBatch(const DataChunk& input) const {
+  return ExcShimUnwrap(TryEvaluateBatch(input),
+                       "BytecodeProgram::EvaluateBatch");
+}
+
+StatusOr<Value> BytecodeProgram::TryEvaluateRow(const Row& row) const {
+  // The interpreter has no call instruction, so evaluation cannot re-enter
+  // this function; reusing one stack per thread removes a heap allocation
+  // per row on the hot aggregation/filter paths.
+  thread_local std::vector<Value> stack;
+  stack.clear();
+  const ScopeExit stack_guard([&] { stack.clear(); });
+  stack.reserve(instructions_.size());
+  const Status st =
+      EvaluateCanonicalRow(&stack, [&](uint16_t operand) -> StatusOr<Value> {
+        // T1950: the fast evaluator's load_col bounds-checks the operand on
+        // every use; reject out-of-range columns like the AST evaluator.
+        if (operand >= row.Count()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "bytecode kLoadColumn operand out of row range");
+        }
+        return row[operand];
+      });
+  if (st != Status::kSuccess) {
+    return st;
   }
   return std::move(stack.back());
 }
@@ -5074,6 +4609,75 @@ inline bool EvalDoubleArithmetic(BinaryOperation op, double l, double r,
   return true;
 }
 
+template <typename Fn>
+inline void ForEachSelectedRow(const uint32_t* sel, size_t row_count, Fn&& fn) {
+  if (sel != nullptr) {
+    for (size_t i = 0; i < row_count; ++i) {
+      fn(i, static_cast<size_t>(sel[i]));
+    }
+  } else {
+    for (size_t i = 0; i < row_count; ++i) {
+      fn(i, i);
+    }
+  }
+}
+
+inline bool IsFastColumnarNumeric(const BytecodeColumnView& v,
+                                  bool allow_double) noexcept {
+  if (!v.is_uniform || v.is_unsigned || v.has_null) {
+    return false;
+  }
+  const bool valid_type = v.type == ValueType::kInt64 ||
+                          (allow_double && v.type == ValueType::kDouble);
+  if (!valid_type) {
+    return false;
+  }
+  switch (v.encoding) {
+    case BytecodeColumnView::Encoding::kFlat:
+      return v.type == ValueType::kInt64
+                 ? v.ints != nullptr
+                 : (v.doubles != nullptr || v.raw_double_bits != nullptr);
+    case BytecodeColumnView::Encoding::kConstant:
+      return !v.const_is_null;
+    case BytecodeColumnView::Encoding::kFrameOfReference:
+      return v.type == ValueType::kInt64 &&
+             (v.for_width == 0 || v.for_bytes != nullptr);
+    case BytecodeColumnView::Encoding::kDictionary:
+      return false;
+  }
+  return false;
+}
+
+inline int64_t ReadFastColumnarInt(const BytecodeColumnView& v,
+                                   size_t r) noexcept {
+  switch (v.encoding) {
+    case BytecodeColumnView::Encoding::kFlat:
+      return v.ints[r];
+    case BytecodeColumnView::Encoding::kConstant:
+      return v.const_int;
+    case BytecodeColumnView::Encoding::kFrameOfReference:
+      return v.ForIntAt(r);
+    case BytecodeColumnView::Encoding::kDictionary:
+      return 0;
+  }
+  return 0;
+}
+
+inline double ReadFastColumnarDouble(const BytecodeColumnView& v,
+                                     size_t r) noexcept {
+  if (v.type == ValueType::kInt64) {
+    return static_cast<double>(ReadFastColumnarInt(v, r));
+  }
+  if (v.encoding == BytecodeColumnView::Encoding::kConstant) {
+    return v.const_double;
+  }
+  if (v.encoding == BytecodeColumnView::Encoding::kFlat) {
+    return v.doubles != nullptr ? v.doubles[r]
+                                : std::bit_cast<double>(v.raw_double_bits[r]);
+  }
+  return 0.0;
+}
+
 template <typename Stack, typename LoadColFn>
 FastEvalStatus ExecuteFastProgramImpl(
     Stack& stack, const std::vector<BytecodeInstruction>& instructions,
@@ -5217,56 +4821,41 @@ FastEvalStatus ExecuteFastProgramImpl(
         const FastSlot left = stack.back();
         stack.pop_back();
         switch (instruction.binary) {
-          case BinaryOperation::kAnd: {
-            if ((!left.is_null && (left.type != ValueType::kInt64 ||
-                                   static_cast<uint64_t>(left.bits) > 1)) ||
-                (!right.is_null && (right.type != ValueType::kInt64 ||
-                                    static_cast<uint64_t>(right.bits) > 1))) {
-              return push_error(StatusCode::kInvalidArgument,
-                                "AND requires BOOL operands");
-            }
-            const bool lt = FastTruthy(left);
-            const bool rt = FastTruthy(right);
-            if ((!left.is_null && !lt) || (!right.is_null && !rt)) {
-              push_int(stack, 0);
-            } else if (left.is_null || right.is_null) {
-              push_null(stack);
-            } else {
-              push_int(stack, 1);
-            }
-            continue;
-          }
-          case BinaryOperation::kOr: {
-            if ((!left.is_null && (left.type != ValueType::kInt64 ||
-                                   static_cast<uint64_t>(left.bits) > 1)) ||
-                (!right.is_null && (right.type != ValueType::kInt64 ||
-                                    static_cast<uint64_t>(right.bits) > 1))) {
-              return push_error(StatusCode::kInvalidArgument,
-                                "OR requires BOOL operands");
-            }
-            const bool lt = FastTruthy(left);
-            const bool rt = FastTruthy(right);
-            if ((!left.is_null && lt) || (!right.is_null && rt)) {
-              push_int(stack, 1);
-            } else if (left.is_null || right.is_null) {
-              push_null(stack);
-            } else {
-              push_int(stack, 0);
-            }
-            continue;
-          }
+          case BinaryOperation::kAnd:
+          case BinaryOperation::kOr:
           case BinaryOperation::kXor: {
-            if ((!left.is_null && (left.type != ValueType::kInt64 ||
-                                   static_cast<uint64_t>(left.bits) > 1)) ||
-                (!right.is_null && (right.type != ValueType::kInt64 ||
-                                    static_cast<uint64_t>(right.bits) > 1))) {
-              return push_error(StatusCode::kInvalidArgument,
-                                "XOR requires BOOL operands");
+            const auto bool_ok = [](const FastSlot& s) noexcept {
+              return s.is_null || (s.type == ValueType::kInt64 &&
+                                   static_cast<uint64_t>(s.bits) <= 1);
+            };
+            if (!bool_ok(left) || !bool_ok(right)) {
+              const char* msg =
+                  instruction.binary == BinaryOperation::kAnd
+                      ? "AND requires BOOL operands"
+                      : (instruction.binary == BinaryOperation::kOr
+                             ? "OR requires BOOL operands"
+                             : "XOR requires BOOL operands");
+              return push_error(StatusCode::kInvalidArgument, msg);
             }
-            if (left.is_null || right.is_null) {
-              push_null(stack);
+            const bool lt = FastTruthy(left);
+            const bool rt = FastTruthy(right);
+            if (instruction.binary == BinaryOperation::kXor) {
+              if (left.is_null || right.is_null) {
+                push_null(stack);
+              } else {
+                push_int(stack, lt != rt ? 1 : 0);
+              }
             } else {
-              push_int(stack, FastTruthy(left) != FastTruthy(right) ? 1 : 0);
+              const bool short_truthy =
+                  instruction.binary == BinaryOperation::kOr;
+              if ((!left.is_null && lt == short_truthy) ||
+                  (!right.is_null && rt == short_truthy)) {
+                push_int(stack, static_cast<int64_t>(short_truthy));
+              } else if (left.is_null || right.is_null) {
+                push_null(stack);
+              } else {
+                push_int(stack, static_cast<int64_t>(!short_truthy));
+              }
             }
             continue;
           }
@@ -5309,25 +4898,14 @@ FastEvalStatus ExecuteFastProgramImpl(
               right.type != ValueType::kInt64) {
             return FastEvalStatus::kUnsupported;
           }
+          if (IsOrderedComparisonOp(instruction.binary)) {
+            bool cmp_ok = false;
+            push_int(stack,
+                     static_cast<int64_t>(EvalScalarCompare(
+                         instruction.binary, left.bits, right.bits, &cmp_ok)));
+            continue;
+          }
           switch (instruction.binary) {
-            case BinaryOperation::kEquals:
-              push_int(stack, static_cast<int64_t>(left.bits == right.bits));
-              continue;
-            case BinaryOperation::kNotEquals:
-              push_int(stack, static_cast<int64_t>(left.bits != right.bits));
-              continue;
-            case BinaryOperation::kLessThan:
-              push_int(stack, static_cast<int64_t>(left.bits < right.bits));
-              continue;
-            case BinaryOperation::kLessThanEquals:
-              push_int(stack, static_cast<int64_t>(left.bits <= right.bits));
-              continue;
-            case BinaryOperation::kGreaterThan:
-              push_int(stack, static_cast<int64_t>(left.bits > right.bits));
-              continue;
-            case BinaryOperation::kGreaterThanEquals:
-              push_int(stack, static_cast<int64_t>(left.bits >= right.bits));
-              continue;
             case BinaryOperation::kAdd:
             case BinaryOperation::kSubtract:
             case BinaryOperation::kMultiply: {
@@ -5368,9 +4946,15 @@ FastEvalStatus ExecuteFastProgramImpl(
         }
         if (instruction.opcode == BytecodeOp::kBinaryVarchar ||
             instruction.opcode == BytecodeOp::kBinaryDate) {
+          Value left_val = FastValueFromSlot(left);
+          Value right_val = FastValueFromSlot(right);
+          if (instruction.opcode == BytecodeOp::kBinaryVarchar &&
+              instruction.operand != 0) {
+            ApplyBinaryCollationOverride(instruction.operand, &left_val,
+                                         &right_val);
+          }
           StatusOr<Value> combined =
-              TryEvaluateBinary(instruction.binary, FastValueFromSlot(left),
-                                FastValueFromSlot(right));
+              TryEvaluateBinary(instruction.binary, left_val, right_val);
           if (!combined.HasValue()) {
             if (error != nullptr) {
               *error = combined.GetStatus();
@@ -5395,27 +4979,16 @@ FastEvalStatus ExecuteFastProgramImpl(
         double r = 0.0;
         FastSlotToDouble(left, &l);
         FastSlotToDouble(right, &r);
-        const bool l_nan = std::isnan(l);
-        const bool r_nan = std::isnan(r);
+        if (IsOrderedComparisonOp(instruction.binary)) {
+          bool cmp_ok = false;
+          const bool res =
+              (std::isnan(l) || std::isnan(r))
+                  ? (instruction.binary == BinaryOperation::kNotEquals)
+                  : EvalScalarCompare(instruction.binary, l, r, &cmp_ok);
+          push_int(stack, static_cast<int64_t>(res));
+          continue;
+        }
         switch (instruction.binary) {
-          case BinaryOperation::kEquals:
-            push_int(stack, l_nan || r_nan ? 0 : static_cast<int64_t>(l == r));
-            continue;
-          case BinaryOperation::kNotEquals:
-            push_int(stack, l_nan || r_nan ? 1 : static_cast<int64_t>(l != r));
-            continue;
-          case BinaryOperation::kLessThan:
-            push_int(stack, l_nan || r_nan ? 0 : static_cast<int64_t>(l < r));
-            continue;
-          case BinaryOperation::kLessThanEquals:
-            push_int(stack, l_nan || r_nan ? 0 : static_cast<int64_t>(l <= r));
-            continue;
-          case BinaryOperation::kGreaterThan:
-            push_int(stack, l_nan || r_nan ? 0 : static_cast<int64_t>(l > r));
-            continue;
-          case BinaryOperation::kGreaterThanEquals:
-            push_int(stack, l_nan || r_nan ? 0 : static_cast<int64_t>(l >= r));
-            continue;
           case BinaryOperation::kAdd:
           case BinaryOperation::kSubtract:
           case BinaryOperation::kMultiply:
@@ -6125,6 +5698,23 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
     }
   };
 
+  const auto fail_inf = [&](const char* msg) -> FastEval {
+    rollback();
+    if (error != nullptr) {
+      *error = StatusError(StatusCode::kIsInfinity, msg);
+    }
+    return FastEval::kError;
+  };
+  const auto alloc_uniform_dst = [&](ValueType type, auto* vec) {
+    sink->type = type;
+    if (sink->has_null && (sink->nulls != nullptr)) {
+      sink->nulls->resize(orig_nulls + row_count, 0);
+    }
+    const size_t base = vec->size();
+    vec->resize(base + row_count);
+    return vec->data() + base;
+  };
+
   // SIMD-friendly tight loop for 3-instruction scalar DOUBLE binary op
   // (`col op col`, `col op const`, `const op col`) without NULLs or errors.
   if (instructions_.size() == 3 &&
@@ -6137,28 +5727,7 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
       (sink->type == ValueType::kDouble ||
        (sink->type == ValueType::kNull && sink_rows == 0))) {
     const auto is_fast_num_col = [&](uint16_t c) noexcept {
-      if (c >= cols.size()) {
-        return false;
-      }
-      const BytecodeColumnView& v = cols[c];
-      if (!v.is_uniform || v.is_unsigned || v.has_null) {
-        return false;
-      }
-      switch (v.encoding) {
-        case BytecodeColumnView::Encoding::kFlat:
-          return (v.type == ValueType::kInt64 && v.ints != nullptr) ||
-                 (v.type == ValueType::kDouble &&
-                  (v.doubles != nullptr || v.raw_double_bits != nullptr));
-        case BytecodeColumnView::Encoding::kConstant:
-          return !v.const_is_null &&
-                 (v.type == ValueType::kInt64 || v.type == ValueType::kDouble);
-        case BytecodeColumnView::Encoding::kFrameOfReference:
-          return v.type == ValueType::kInt64 &&
-                 (v.for_width == 0 || v.for_bytes != nullptr);
-        case BytecodeColumnView::Encoding::kDictionary:
-          return false;
-      }
-      return false;
+      return c < cols.size() && IsFastColumnarNumeric(cols[c], true);
     };
     const auto is_fast_num_const = [&](uint16_t k, double* out_d) noexcept {
       const Value& cv = constants_[k];
@@ -6175,65 +5744,21 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
       }
       return false;
     };
-    const auto read_num = [](const BytecodeColumnView& v,
-                             size_t r) noexcept -> double {
-      switch (v.encoding) {
-        case BytecodeColumnView::Encoding::kFlat:
-          if (v.type == ValueType::kInt64) {
-            return static_cast<double>(v.ints[r]);
-          }
-          return v.doubles != nullptr
-                     ? v.doubles[r]
-                     : std::bit_cast<double>(v.raw_double_bits[r]);
-        case BytecodeColumnView::Encoding::kConstant:
-          return v.type == ValueType::kInt64 ? static_cast<double>(v.const_int)
-                                             : v.const_double;
-        case BytecodeColumnView::Encoding::kFrameOfReference:
-          return static_cast<double>(v.ForIntAt(r));
-        case BytecodeColumnView::Encoding::kDictionary:
-          return 0.0;
-      }
-      return 0.0;
-    };
     const BinaryOperation bop = instructions_[2].binary;
     const auto run_double_binop = [&](auto get_l, auto get_r) -> FastEval {
-      sink->type = ValueType::kDouble;
-      if (sink->has_null && sink->nulls) {
-        sink->nulls->resize(orig_nulls + row_count, 0);
-      }
-      const size_t base = sink->doubles->size();
-      sink->doubles->resize(base + row_count);
-      double* __restrict dst = sink->doubles->data() + base;
+      double* __restrict dst =
+          alloc_uniform_dst(ValueType::kDouble, sink->doubles);
       const auto run_checked = [&](auto op) -> FastEval {
         uint8_t any_bad = 0;
-        if (sel != nullptr) {
-          for (size_t i = 0; i < row_count; ++i) {
-            const uint32_t idx = sel[i];
-            const double l = get_l(idx);
-            const double r = get_r(idx);
-            const double res = op(l, r);
-            dst[i] = res;
-            any_bad |= static_cast<uint8_t>(
-                std::isfinite(l) && std::isfinite(r) && std::isinf(res));
-          }
-        } else {
-          for (size_t i = 0; i < row_count; ++i) {
-            const double l = get_l(i);
-            const double r = get_r(i);
-            const double res = op(l, r);
-            dst[i] = res;
-            any_bad |= static_cast<uint8_t>(
-                std::isfinite(l) && std::isfinite(r) && std::isinf(res));
-          }
-        }
-        if (any_bad != 0) [[unlikely]] {
-          rollback();
-          if (error != nullptr) {
-            *error = StatusError(StatusCode::kIsInfinity, "double overflow");
-          }
-          return FastEval::kError;
-        }
-        return FastEval::kDone;
+        ForEachSelectedRow(sel, row_count, [&](size_t i, size_t idx) {
+          const double l = get_l(idx);
+          const double r = get_r(idx);
+          const double res = op(l, r);
+          dst[i] = res;
+          any_bad |= static_cast<uint8_t>(std::isfinite(l) &&
+                                          std::isfinite(r) && std::isinf(res));
+        });
+        return any_bad != 0 ? fail_inf("double overflow") : FastEval::kDone;
       };
       switch (bop) {
         case BinaryOperation::kMultiply:
@@ -6244,48 +5769,25 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
           return run_checked([](double l, double r) noexcept { return l - r; });
         case BinaryOperation::kDivide: {
           uint8_t any_bad = 0;
-          if (sel != nullptr) {
-            for (size_t i = 0; i < row_count; ++i) {
-              const uint32_t idx = sel[i];
-              const double l = get_l(idx);
-              const double r = get_r(idx);
-              const double res = l / r;
-              dst[i] = res;
-              any_bad |= static_cast<uint8_t>(
-                  r == 0.0 ||
-                  (std::isfinite(l) && std::isfinite(r) && std::isinf(res)));
-            }
-          } else {
-            for (size_t i = 0; i < row_count; ++i) {
-              const double l = get_l(i);
-              const double r = get_r(i);
-              const double res = l / r;
-              dst[i] = res;
-              any_bad |= static_cast<uint8_t>(
-                  r == 0.0 ||
-                  (std::isfinite(l) && std::isfinite(r) && std::isinf(res)));
-            }
-          }
+          ForEachSelectedRow(sel, row_count, [&](size_t i, size_t idx) {
+            const double l = get_l(idx);
+            const double r = get_r(idx);
+            const double res = l / r;
+            dst[i] = res;
+            any_bad |= static_cast<uint8_t>(
+                r == 0.0 ||
+                (std::isfinite(l) && std::isfinite(r) && std::isinf(res)));
+          });
           if (any_bad != 0) [[unlikely]] {
             for (size_t i = 0; i < row_count; ++i) {
               const size_t idx = sel != nullptr ? sel[i] : i;
               const double l = get_l(idx);
               const double r = get_r(idx);
               if (r == 0.0) {
-                rollback();
-                if (error != nullptr) {
-                  *error =
-                      StatusError(StatusCode::kIsInfinity, "division by zero");
-                }
-                return FastEval::kError;
+                return fail_inf("division by zero");
               }
               if (std::isfinite(l) && std::isfinite(r) && std::isinf(dst[i])) {
-                rollback();
-                if (error != nullptr) {
-                  *error =
-                      StatusError(StatusCode::kIsInfinity, "double overflow");
-                }
-                return FastEval::kError;
+                return fail_inf("double overflow");
               }
             }
           }
@@ -6306,15 +5808,15 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
       const BytecodeColumnView lv = cols[i0.operand];
       const BytecodeColumnView rv = cols[i1.operand];
       return run_double_binop(
-          [&](size_t idx) noexcept { return read_num(lv, idx); },
-          [&](size_t idx) noexcept { return read_num(rv, idx); });
+          [&](size_t idx) noexcept { return ReadFastColumnarDouble(lv, idx); },
+          [&](size_t idx) noexcept { return ReadFastColumnarDouble(rv, idx); });
     }
     if (i0.opcode == BytecodeOp::kLoadColumn &&
         i1.opcode == BytecodeOp::kLoadConstant && is_fast_num_col(i0.operand) &&
         is_fast_num_const(i1.operand, &c1)) {
       const BytecodeColumnView lv = cols[i0.operand];
       return run_double_binop(
-          [&](size_t idx) noexcept { return read_num(lv, idx); },
+          [&](size_t idx) noexcept { return ReadFastColumnarDouble(lv, idx); },
           [&](size_t) noexcept { return c1; });
     }
     if (i0.opcode == BytecodeOp::kLoadConstant &&
@@ -6323,7 +5825,7 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
       const BytecodeColumnView rv = cols[i1.operand];
       return run_double_binop(
           [&](size_t) noexcept { return c0; },
-          [&](size_t idx) noexcept { return read_num(rv, idx); });
+          [&](size_t idx) noexcept { return ReadFastColumnarDouble(rv, idx); });
     }
   }
 
@@ -6340,57 +5842,19 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
     const bool is_arith = bop == BinaryOperation::kAdd ||
                           bop == BinaryOperation::kSubtract ||
                           bop == BinaryOperation::kMultiply;
-    const bool is_cmp = bop == BinaryOperation::kEquals ||
-                        bop == BinaryOperation::kNotEquals ||
-                        bop == BinaryOperation::kLessThan ||
-                        bop == BinaryOperation::kLessThanEquals ||
-                        bop == BinaryOperation::kGreaterThan ||
-                        bop == BinaryOperation::kGreaterThanEquals;
+    const bool is_cmp = IsOrderedComparisonOp(bop);
     const auto int_col = [&](uint16_t c) noexcept -> const int64_t* {
       if (c >= cols.size()) {
         return nullptr;
       }
       const BytecodeColumnView& v = cols[c];
-      if (!v.IsFlat() || !v.is_uniform || v.is_unsigned || v.has_null ||
-          v.type != ValueType::kInt64) {
-        return nullptr;
-      }
-      return v.ints;
+      return (v.IsFlat() && v.is_uniform && !v.is_unsigned && !v.has_null &&
+              v.type == ValueType::kInt64)
+                 ? v.ints
+                 : nullptr;
     };
     const auto is_fast_int_col = [&](uint16_t c) noexcept -> bool {
-      if (c >= cols.size()) {
-        return false;
-      }
-      const BytecodeColumnView& v = cols[c];
-      if (!v.is_uniform || v.is_unsigned || v.has_null ||
-          v.type != ValueType::kInt64) {
-        return false;
-      }
-      switch (v.encoding) {
-        case BytecodeColumnView::Encoding::kFlat:
-          return v.ints != nullptr;
-        case BytecodeColumnView::Encoding::kConstant:
-          return !v.const_is_null;
-        case BytecodeColumnView::Encoding::kFrameOfReference:
-          return v.for_width == 0 || v.for_bytes != nullptr;
-        case BytecodeColumnView::Encoding::kDictionary:
-          return false;
-      }
-      return false;
-    };
-    const auto read_int = [](const BytecodeColumnView& v,
-                             size_t r) noexcept -> int64_t {
-      switch (v.encoding) {
-        case BytecodeColumnView::Encoding::kFlat:
-          return v.ints[r];
-        case BytecodeColumnView::Encoding::kConstant:
-          return v.const_int;
-        case BytecodeColumnView::Encoding::kFrameOfReference:
-          return v.ForIntAt(r);
-        case BytecodeColumnView::Encoding::kDictionary:
-          return 0;
-      }
-      return 0;
+      return c < cols.size() && IsFastColumnarNumeric(cols[c], false);
     };
     const auto int_const = [&](uint16_t k, int64_t* out_v) noexcept {
       const Value& cv = constants_[k];
@@ -6401,49 +5865,16 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
       return true;
     };
     const auto run_int_binop = [&](auto get_l, auto get_r) -> FastEval {
-      sink->type = ValueType::kInt64;
-      if (sink->has_null && sink->nulls) {
-        sink->nulls->resize(orig_nulls + row_count, 0);
-      }
-      const size_t base = sink->ints->size();
-      sink->ints->resize(base + row_count);
-      int64_t* __restrict dst = sink->ints->data() + base;
-      const auto run_cmp = [&](auto op) {
-        if (sel != nullptr) {
-          for (size_t i = 0; i < row_count; ++i) {
-            const uint32_t idx = sel[i];
-            dst[i] = static_cast<int64_t>(op(get_l(idx), get_r(idx)));
-          }
-        } else {
-          for (size_t i = 0; i < row_count; ++i) {
-            dst[i] = static_cast<int64_t>(op(get_l(i), get_r(i)));
-          }
-        }
-      };
+      int64_t* __restrict dst =
+          alloc_uniform_dst(ValueType::kInt64, sink->ints);
       const auto run_arith = [&](auto op, const char* message) -> FastEval {
         uint8_t overflow = 0;
-        if (sel != nullptr) {
-          for (size_t i = 0; i < row_count; ++i) {
-            const uint32_t idx = sel[i];
-            int64_t res = 0;
-            overflow |= static_cast<uint8_t>(op(get_l(idx), get_r(idx), &res));
-            dst[i] = res;
-          }
-        } else {
-          for (size_t i = 0; i < row_count; ++i) {
-            int64_t res = 0;
-            overflow |= static_cast<uint8_t>(op(get_l(i), get_r(i), &res));
-            dst[i] = res;
-          }
-        }
-        if (overflow != 0) [[unlikely]] {
-          rollback();
-          if (error != nullptr) {
-            *error = StatusError(StatusCode::kIsInfinity, message);
-          }
-          return FastEval::kError;
-        }
-        return FastEval::kDone;
+        ForEachSelectedRow(sel, row_count, [&](size_t i, size_t idx) {
+          int64_t res = 0;
+          overflow |= static_cast<uint8_t>(op(get_l(idx), get_r(idx), &res));
+          dst[i] = res;
+        });
+        return overflow != 0 ? fail_inf(message) : FastEval::kDone;
       };
       switch (bop) {
         case BinaryOperation::kAdd:
@@ -6464,23 +5895,15 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
                 return __builtin_mul_overflow(l, r, o);
               },
               "integer overflow on '*'");
-        case BinaryOperation::kEquals:
-          run_cmp([](int64_t l, int64_t r) noexcept { return l == r; });
-          return FastEval::kDone;
-        case BinaryOperation::kNotEquals:
-          run_cmp([](int64_t l, int64_t r) noexcept { return l != r; });
-          return FastEval::kDone;
-        case BinaryOperation::kLessThan:
-          run_cmp([](int64_t l, int64_t r) noexcept { return l < r; });
-          return FastEval::kDone;
-        case BinaryOperation::kLessThanEquals:
-          run_cmp([](int64_t l, int64_t r) noexcept { return l <= r; });
-          return FastEval::kDone;
-        case BinaryOperation::kGreaterThan:
-          run_cmp([](int64_t l, int64_t r) noexcept { return l > r; });
-          return FastEval::kDone;
         default:
-          run_cmp([](int64_t l, int64_t r) noexcept { return l >= r; });
+          if (sel == nullptr) {
+            EvalVectorCompare(bop, row_count, get_l, get_r, dst);
+          } else {
+            EvalVectorCompare(
+                bop, row_count,
+                [&](size_t i) noexcept { return get_l(sel[i]); },
+                [&](size_t i) noexcept { return get_r(sel[i]); }, dst);
+          }
           return FastEval::kDone;
       }
     };
@@ -6491,9 +5914,8 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
       int64_t c1 = 0;
       if (i0.opcode == BytecodeOp::kLoadColumn &&
           i1.opcode == BytecodeOp::kLoadColumn) {
-        const int64_t* lp = int_col(i0.operand);
-        const int64_t* rp = int_col(i1.operand);
-        if (lp != nullptr && rp != nullptr) {
+        if (const int64_t *lp = int_col(i0.operand), *rp = int_col(i1.operand);
+            lp != nullptr && rp != nullptr) {
           return run_int_binop([lp](size_t idx) noexcept { return lp[idx]; },
                                [rp](size_t idx) noexcept { return rp[idx]; });
         }
@@ -6501,34 +5923,37 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
           const BytecodeColumnView lv = cols[i0.operand];
           const BytecodeColumnView rv = cols[i1.operand];
           return run_int_binop(
-              [&](size_t idx) noexcept { return read_int(lv, idx); },
-              [&](size_t idx) noexcept { return read_int(rv, idx); });
+              [&](size_t idx) noexcept { return ReadFastColumnarInt(lv, idx); },
+              [&](size_t idx) noexcept {
+                return ReadFastColumnarInt(rv, idx);
+              });
         }
       } else if (i0.opcode == BytecodeOp::kLoadColumn &&
-                 i1.opcode == BytecodeOp::kLoadConstant) {
-        const int64_t* lp = int_col(i0.operand);
-        if (lp != nullptr && int_const(i1.operand, &c1)) {
+                 i1.opcode == BytecodeOp::kLoadConstant &&
+                 int_const(i1.operand, &c1)) {
+        if (const int64_t* lp = int_col(i0.operand); lp != nullptr) {
           return run_int_binop([lp](size_t idx) noexcept { return lp[idx]; },
                                [c1](size_t) noexcept { return c1; });
         }
-        if (is_fast_int_col(i0.operand) && int_const(i1.operand, &c1)) {
+        if (is_fast_int_col(i0.operand)) {
           const BytecodeColumnView lv = cols[i0.operand];
           return run_int_binop(
-              [&](size_t idx) noexcept { return read_int(lv, idx); },
+              [&](size_t idx) noexcept { return ReadFastColumnarInt(lv, idx); },
               [c1](size_t) noexcept { return c1; });
         }
       } else if (i0.opcode == BytecodeOp::kLoadConstant &&
-                 i1.opcode == BytecodeOp::kLoadColumn) {
-        const int64_t* rp = int_col(i1.operand);
-        if (rp != nullptr && int_const(i0.operand, &c0)) {
+                 i1.opcode == BytecodeOp::kLoadColumn &&
+                 int_const(i0.operand, &c0)) {
+        if (const int64_t* rp = int_col(i1.operand); rp != nullptr) {
           return run_int_binop([c0](size_t) noexcept { return c0; },
                                [rp](size_t idx) noexcept { return rp[idx]; });
         }
-        if (is_fast_int_col(i1.operand) && int_const(i0.operand, &c0)) {
+        if (is_fast_int_col(i1.operand)) {
           const BytecodeColumnView rv = cols[i1.operand];
-          return run_int_binop(
-              [c0](size_t) noexcept { return c0; },
-              [&](size_t idx) noexcept { return read_int(rv, idx); });
+          return run_int_binop([c0](size_t) noexcept { return c0; },
+                               [&](size_t idx) noexcept {
+                                 return ReadFastColumnarInt(rv, idx);
+                               });
         }
       }
     }
@@ -6548,110 +5973,57 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
     const bool v_for_int =
         v.encoding == BytecodeColumnView::Encoding::kFrameOfReference &&
         (v.for_width == 0 || v.for_bytes != nullptr);
-    if (instructions_[1].opcode == BytecodeOp::kInt64InRange &&
-        instructions_[1].operand < int64_ranges_.size() && v.is_uniform &&
-        !v.is_unsigned && !v.has_null && (v_flat_int || v_for_int)) {
-      const Int64RangeSpec& spec = int64_ranges_[instructions_[1].operand];
-      if (v.type == spec.expected_type) {
-        sink->type = ValueType::kInt64;
-        if (sink->has_null && (sink->nulls != nullptr)) {
-          sink->nulls->resize(orig_nulls + row_count, 0);
-        }
-        const size_t base = sink->ints->size();
-        sink->ints->resize(base + row_count);
-        int64_t* __restrict dst = sink->ints->data() + base;
+    const BytecodeInstruction& i1 = instructions_[1];
+    if (v.is_uniform && !v.is_unsigned && !v.has_null &&
+        (v_flat_int || v_for_int)) {
+      if (i1.opcode == BytecodeOp::kInt64InRange &&
+          i1.operand < int64_ranges_.size() &&
+          v.type == int64_ranges_[i1.operand].expected_type) {
+        const Int64RangeSpec& spec = int64_ranges_[i1.operand];
+        int64_t* __restrict dst =
+            alloc_uniform_dst(ValueType::kInt64, sink->ints);
         const auto ulo = static_cast<uint64_t>(spec.lo);
         const uint64_t uwidth = static_cast<uint64_t>(spec.hi) - ulo;
+        const auto run_range = [&](auto get_src) {
+          ForEachSelectedRow(sel, row_count, [&](size_t i, size_t idx) {
+            dst[i] = static_cast<int64_t>(
+                (static_cast<uint64_t>(get_src(idx)) - ulo) <= uwidth);
+          });
+        };
         if (v_flat_int) {
           const int64_t* __restrict src = v.ints;
-          if (sel != nullptr) {
-            for (size_t i = 0; i < row_count; ++i) {
-              const uint32_t idx = sel[i];
-              dst[i] = static_cast<int64_t>(
-                  (static_cast<uint64_t>(src[idx]) - ulo) <= uwidth);
-            }
-          } else {
-            for (size_t i = 0; i < row_count; ++i) {
-              dst[i] = static_cast<int64_t>(
-                  (static_cast<uint64_t>(src[i]) - ulo) <= uwidth);
-            }
-          }
+          run_range([src](size_t r) noexcept { return src[r]; });
         } else {
-          if (sel != nullptr) {
-            for (size_t i = 0; i < row_count; ++i) {
-              dst[i] = static_cast<int64_t>(
-                  (static_cast<uint64_t>(v.ForIntAt(sel[i])) - ulo) <= uwidth);
-            }
-          } else {
-            for (size_t i = 0; i < row_count; ++i) {
-              dst[i] = static_cast<int64_t>(
-                  (static_cast<uint64_t>(v.ForIntAt(i)) - ulo) <= uwidth);
-            }
-          }
+          run_range([&](size_t r) noexcept { return v.ForIntAt(r); });
         }
         return FastEval::kDone;
       }
-    } else if ((instructions_[1].opcode == BytecodeOp::kDivInt64Const ||
-                instructions_[1].opcode == BytecodeOp::kModInt64Const) &&
-               instructions_[1].operand < reciprocals_.size() && v.is_uniform &&
-               !v.is_unsigned && !v.has_null && v.type == ValueType::kInt64 &&
-               (v_flat_int || v_for_int)) {
-      const ReciprocalDivModSpec& spec = reciprocals_[instructions_[1].operand];
-      const bool is_div = instructions_[1].opcode == BytecodeOp::kDivInt64Const;
-      sink->type = ValueType::kInt64;
-      if (sink->has_null && (sink->nulls != nullptr)) {
-        sink->nulls->resize(orig_nulls + row_count, 0);
-      }
-      const size_t base = sink->ints->size();
-      sink->ints->resize(base + row_count);
-      int64_t* __restrict dst = sink->ints->data() + base;
-      if (v_flat_int) {
-        const int64_t* __restrict src = v.ints;
-        if (is_div) {
-          if (sel != nullptr) {
-            for (size_t i = 0; i < row_count; ++i) {
-              dst[i] = spec.Div(src[sel[i]]);
-            }
+      if ((i1.opcode == BytecodeOp::kDivInt64Const ||
+           i1.opcode == BytecodeOp::kModInt64Const) &&
+          i1.operand < reciprocals_.size() && v.type == ValueType::kInt64) {
+        const ReciprocalDivModSpec& spec = reciprocals_[i1.operand];
+        const bool is_div = i1.opcode == BytecodeOp::kDivInt64Const;
+        int64_t* __restrict dst =
+            alloc_uniform_dst(ValueType::kInt64, sink->ints);
+        const auto run_divmod = [&](auto get_src) {
+          if (is_div) {
+            ForEachSelectedRow(sel, row_count, [&](size_t i, size_t idx) {
+              dst[i] = spec.Div(get_src(idx));
+            });
           } else {
-            for (size_t i = 0; i < row_count; ++i) {
-              dst[i] = spec.Div(src[i]);
-            }
+            ForEachSelectedRow(sel, row_count, [&](size_t i, size_t idx) {
+              dst[i] = spec.Mod(get_src(idx));
+            });
           }
+        };
+        if (v_flat_int) {
+          const int64_t* __restrict src = v.ints;
+          run_divmod([src](size_t r) noexcept { return src[r]; });
         } else {
-          if (sel != nullptr) {
-            for (size_t i = 0; i < row_count; ++i) {
-              dst[i] = spec.Mod(src[sel[i]]);
-            }
-          } else {
-            for (size_t i = 0; i < row_count; ++i) {
-              dst[i] = spec.Mod(src[i]);
-            }
-          }
+          run_divmod([&](size_t r) noexcept { return v.ForIntAt(r); });
         }
-      } else {
-        if (is_div) {
-          if (sel != nullptr) {
-            for (size_t i = 0; i < row_count; ++i) {
-              dst[i] = spec.Div(v.ForIntAt(sel[i]));
-            }
-          } else {
-            for (size_t i = 0; i < row_count; ++i) {
-              dst[i] = spec.Div(v.ForIntAt(i));
-            }
-          }
-        } else {
-          if (sel != nullptr) {
-            for (size_t i = 0; i < row_count; ++i) {
-              dst[i] = spec.Mod(v.ForIntAt(sel[i]));
-            }
-          } else {
-            for (size_t i = 0; i < row_count; ++i) {
-              dst[i] = spec.Mod(v.ForIntAt(i));
-            }
-          }
-        }
+        return FastEval::kDone;
       }
-      return FastEval::kDone;
     }
   }
 
@@ -6893,6 +6265,69 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
     return false;
   };
 
+  const auto append_uniform_nulls = [&](size_t count) -> bool {
+    switch (sink->type) {
+      case ValueType::kInt64:
+      case ValueType::kDate:
+        if (sink->ints == nullptr) {
+          return false;
+        }
+        sink->ints->insert(sink->ints->end(), count, 0);
+        return true;
+      case ValueType::kDouble:
+        if (sink->doubles == nullptr) {
+          return false;
+        }
+        sink->doubles->insert(sink->doubles->end(), count, 0.0);
+        return true;
+      case ValueType::kVarChar:
+        if (sink->strings == nullptr) {
+          return false;
+        }
+        sink->strings->insert(sink->strings->end(), count, std::string_view{});
+        return true;
+      default:
+        return true;
+    }
+  };
+  const auto append_uniform_nonnull = [&](const FastSlot& slot,
+                                          size_t count) -> bool {
+    switch (slot.type) {
+      case ValueType::kInt64:
+      case ValueType::kDate:
+        if (sink->ints == nullptr) {
+          return false;
+        }
+        sink->ints->insert(sink->ints->end(), count, slot.bits);
+        return true;
+      case ValueType::kDouble: {
+        if (sink->doubles == nullptr) {
+          return false;
+        }
+        double d = 0.0;
+        std::memcpy(&d, &slot.bits, sizeof(d));
+        sink->doubles->insert(sink->doubles->end(), count, d);
+        return true;
+      }
+      case ValueType::kVarChar:
+        if (sink->strings == nullptr) {
+          return false;
+        }
+        // A VARCHAR result may be a view into a program constant that lives
+        // only as long as this BytecodeProgram. The bool is the whole ownership
+        // contract: sinks that observe it copy every output string into their
+        // own arena (BytecodeColumnSink consumers call EnsureArena) before the
+        // program can be retired, so no string_view can outlive its program.
+        if (has_varchar_constant_ || has_substr_) {
+          sink->may_borrow_constant_strings = true;
+        }
+        sink->strings->insert(sink->strings->end(), count, slot.text);
+        return true;
+      default:
+        return false;
+    }
+  };
+
   const auto append_slot = [&](const FastSlot& slot) -> bool {
     if (!sink->is_uniform) {
       if (sink->fallback == nullptr) {
@@ -6904,39 +6339,16 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
     }
     if (slot.is_null) {
       if (sink->type != ValueType::kNull) {
-        if (!sink->has_null) {
-          if (sink->nulls == nullptr) {
-            return false;
-          }
-          sink->has_null = true;
-          sink->nulls->assign(sink_rows, 0);
-        }
         if (sink->nulls == nullptr) {
           return false;
         }
+        if (!sink->has_null) {
+          sink->has_null = true;
+          sink->nulls->assign(sink_rows, 0);
+        }
         sink->nulls->push_back(1);
-        switch (sink->type) {
-          case ValueType::kInt64:
-          case ValueType::kDate:
-            if (sink->ints == nullptr) {
-              return false;
-            }
-            sink->ints->push_back(0);
-            break;
-          case ValueType::kDouble:
-            if (sink->doubles == nullptr) {
-              return false;
-            }
-            sink->doubles->push_back(0.0);
-            break;
-          case ValueType::kVarChar:
-            if (sink->strings == nullptr) {
-              return false;
-            }
-            sink->strings->emplace_back();
-            break;
-          default:
-            break;
+        if (!append_uniform_nulls(1)) {
+          return false;
         }
       }
       ++sink_rows;
@@ -6954,28 +6366,8 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
         }
         sink->has_null = true;
         sink->nulls->assign(sink_rows, 1);
-        switch (sink->type) {
-          case ValueType::kInt64:
-          case ValueType::kDate:
-            if (sink->ints == nullptr) {
-              return false;
-            }
-            sink->ints->assign(sink_rows, 0);
-            break;
-          case ValueType::kDouble:
-            if (sink->doubles == nullptr) {
-              return false;
-            }
-            sink->doubles->assign(sink_rows, 0.0);
-            break;
-          case ValueType::kVarChar:
-            if (sink->strings == nullptr) {
-              return false;
-            }
-            sink->strings->assign(sink_rows, std::string_view{});
-            break;
-          default:
-            break;
+        if (!append_uniform_nulls(sink_rows)) {
+          return false;
         }
       }
     } else if (slot.type != sink->type ||
@@ -6994,44 +6386,21 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
       }
       sink->nulls->push_back(0);
     }
-    switch (slot.type) {
-      case ValueType::kInt64:
-      case ValueType::kDate:
-        if (sink->ints == nullptr) {
-          return false;
-        }
-        sink->ints->push_back(slot.bits);
-        break;
-      case ValueType::kDouble: {
-        if (sink->doubles == nullptr) {
-          return false;
-        }
-        double d = 0.0;
-        std::memcpy(&d, &slot.bits, sizeof(d));
-        sink->doubles->push_back(d);
-        break;
-      }
-      case ValueType::kVarChar:
-        if (sink->strings == nullptr) {
-          return false;
-        }
-        // A VARCHAR result may be a view into a program constant that lives
-        // only as long as this BytecodeProgram. The bool is the whole ownership
-        // contract: sinks that observe it copy every output string into their
-        // own arena (BytecodeColumnSink consumers call EnsureArena) before the
-        // program can be retired, so no string_view can outlive its program.
-        // No per-instruction provenance is needed because copying is all-or-
-        // nothing for a program that contains any borrowed string source.
-        if (has_varchar_constant_ || has_substr_) {
-          sink->may_borrow_constant_strings = true;
-        }
-        sink->strings->push_back(slot.text);
-        break;
-      default:
-        return false;
+    if (!append_uniform_nonnull(slot, 1)) {
+      return false;
     }
     ++sink_rows;
     return true;
+  };
+  const auto exec_current_row = [&](FastSlot* dst) -> FastEval {
+    const FastEval st =
+        ExecuteFastProgram(instructions_, constants_, casts_, string_sets_,
+                           int_sets_, int64_ranges_, reciprocals_,
+                           row_in_masks_, rounds_, load_col, dst, error);
+    if (st != FastEval::kDone) {
+      rollback();
+    }
+    return st;
   };
 
   // Inspect referenced column encodings to enable constant broadcast (eval
@@ -7060,12 +6429,7 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
   if (all_constant_cols) {
     current_row = sel != nullptr ? sel[0] : 0;
     FastSlot slot{};
-    const FastEval st =
-        ExecuteFastProgram(instructions_, constants_, casts_, string_sets_,
-                           int_sets_, int64_ranges_, reciprocals_,
-                           row_in_masks_, rounds_, load_col, &slot, error);
-    if (st != FastEval::kDone) {
-      rollback();
+    if (const FastEval st = exec_current_row(&slot); st != FastEval::kDone) {
       return st;
     }
     if (!append_slot(slot)) {
@@ -7075,48 +6439,23 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
     const size_t rem = row_count - 1;
     if (rem > 0) {
       if (!sink->is_uniform) {
-        const Value v = FastValueFromSlot(slot);
-        sink->fallback->insert(sink->fallback->end(), rem, v);
+        sink->fallback->insert(sink->fallback->end(), rem,
+                               FastValueFromSlot(slot));
       } else if (slot.is_null) {
         if (sink->type != ValueType::kNull) {
           sink->nulls->insert(sink->nulls->end(), rem, 1);
-          switch (sink->type) {
-            case ValueType::kInt64:
-            case ValueType::kDate:
-              sink->ints->insert(sink->ints->end(), rem, 0);
-              break;
-            case ValueType::kDouble:
-              sink->doubles->insert(sink->doubles->end(), rem, 0.0);
-              break;
-            case ValueType::kVarChar:
-              sink->strings->insert(sink->strings->end(), rem,
-                                    std::string_view{});
-              break;
-            default:
-              break;
+          if (!append_uniform_nulls(rem)) {
+            rollback();
+            return FastEval::kUnsupported;
           }
         }
       } else {
         if (sink->has_null) {
           sink->nulls->insert(sink->nulls->end(), rem, 0);
         }
-        switch (slot.type) {
-          case ValueType::kInt64:
-          case ValueType::kDate:
-            sink->ints->insert(sink->ints->end(), rem, slot.bits);
-            break;
-          case ValueType::kDouble: {
-            double d = 0.0;
-            std::memcpy(&d, &slot.bits, sizeof(d));
-            sink->doubles->insert(sink->doubles->end(), rem, d);
-            break;
-          }
-          case ValueType::kVarChar:
-            sink->strings->insert(sink->strings->end(), rem, slot.text);
-            break;
-          default:
-            rollback();
-            return FastEval::kUnsupported;
+        if (!append_uniform_nonnull(slot, rem)) {
+          rollback();
+          return FastEval::kUnsupported;
         }
       }
       sink_rows += rem;
@@ -7141,12 +6480,8 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
       FastSlot slot{};
       if (code == BytecodeColumnView::kNullDictCode) {
         if (!null_seen) {
-          const FastEval st = ExecuteFastProgram(
-              instructions_, constants_, casts_, string_sets_, int_sets_,
-              int64_ranges_, reciprocals_, row_in_masks_, rounds_, load_col,
-              &null_slot, error);
-          if (st != FastEval::kDone) {
-            rollback();
+          if (const FastEval st = exec_current_row(&null_slot);
+              st != FastEval::kDone) {
             return st;
           }
           null_seen = true;
@@ -7154,12 +6489,8 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
         slot = null_slot;
       } else {
         if (slot_seen[code] == 0) {
-          const FastEval st = ExecuteFastProgram(
-              instructions_, constants_, casts_, string_sets_, int_sets_,
-              int64_ranges_, reciprocals_, row_in_masks_, rounds_, load_col,
-              &slot_cache[code], error);
-          if (st != FastEval::kDone) {
-            rollback();
+          if (const FastEval st = exec_current_row(&slot_cache[code]);
+              st != FastEval::kDone) {
             return st;
           }
           slot_seen[code] = 1;
@@ -7175,12 +6506,7 @@ BytecodeProgram::FastEval BytecodeProgram::TryEvaluateColumnarBatch(
     for (size_t i = 0; i < row_count; ++i) {
       current_row = sel != nullptr ? sel[i] : i;
       FastSlot slot{};
-      const FastEval st =
-          ExecuteFastProgram(instructions_, constants_, casts_, string_sets_,
-                             int_sets_, int64_ranges_, reciprocals_,
-                             row_in_masks_, rounds_, load_col, &slot, error);
-      if (st != FastEval::kDone) {
-        rollback();
+      if (const FastEval st = exec_current_row(&slot); st != FastEval::kDone) {
         return st;
       }
       if (!append_slot(slot)) {

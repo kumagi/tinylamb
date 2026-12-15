@@ -34,6 +34,7 @@
 #include "common/hash.hpp"
 #include "common/platform/process.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/collation.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "type/collation.hpp"
@@ -181,6 +182,34 @@ std::shared_ptr<const CompiledInConstantSet> CompileConstantSet(
   return out;
 }
 
+void ResolveInComparisonOperands(const ExpressionBase& child,
+                                 const ExpressionBase& item, const Row& /*row*/,
+                                 const Schema& schema, Value* test_value,
+                                 Value* candidate) {
+  ResolveComparisonOperandCollations(&child, &item, schema, test_value,
+                                     candidate);
+}
+
+void ResolveInComparisonOperands(const ExpressionBase& child,
+                                 const ExpressionBase& item, const Row& /*row*/,
+                                 const Schema& schema,
+                                 EvaluationContext& /*context*/,
+                                 Value* test_value, Value* candidate) {
+  ResolveComparisonOperandCollations(&child, &item, schema, test_value,
+                                     candidate);
+}
+
+void ResolveInComparisonOperands(const ExpressionBase& child,
+                                 const ExpressionBase& item,
+                                 const Row* left_row, const Schema& left_schema,
+                                 const Row* right_row,
+                                 const Schema& right_schema, Value* test_value,
+                                 Value* candidate) {
+  ResolveComparisonOperandCollations(&child, &item, left_row != nullptr,
+                                     left_schema, right_row != nullptr,
+                                     right_schema, test_value, candidate);
+}
+
 template <typename... Args>
 StatusOr<Value> TryMembership(const ExpressionBase& child,
                               const std::vector<Expression>& list,
@@ -205,16 +234,25 @@ StatusOr<Value> TryMembership(const ExpressionBase& child,
                          "IN expression has null candidate");
     }
     ASSIGN_OR_RETURN(Value, candidate, item->TryEvaluate(args...));
+    const Value* test_ptr = &child_value;
+    Value overridden_child;
     if (!child_value.IsNull() && !candidate.IsNull() &&
         HaveConflictingCollations(child_value, candidate)) {
+      overridden_child = child_value;
+      ResolveInComparisonOperands(child, *item, args..., &overridden_child,
+                                  &candidate);
+      test_ptr = &overridden_child;
+    }
+    if (!test_ptr->IsNull() && !candidate.IsNull() &&
+        HaveConflictingCollations(*test_ptr, candidate)) {
       return StatusError(StatusCode::kInvalidArgument,
                          "Collation conflict between the IN operands");
     }
     saw_null |= candidate.IsNull();
-    if (!child_value.IsNull() && !candidate.IsNull()) {
+    if (!test_ptr->IsNull() && !candidate.IsNull()) {
       ASSIGN_OR_RETURN(
           Value, match,
-          TryEvaluateBinary(BinaryOperation::kEquals, child_value, candidate));
+          TryEvaluateBinary(BinaryOperation::kEquals, *test_ptr, candidate));
       if (match.IsNull()) {
         saw_null = true;
       } else if (match.Truthy()) {
