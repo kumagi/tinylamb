@@ -140,55 +140,8 @@ std::optional<uint64_t> VarcharRegionMatchCount(const char* r, Scheme s,
       }
       return cnt;
     }
-    case Scheme::kDict: {
-      // The 2-byte code-count header must be inside the region BEFORE the
-      // read (the kConst arm above / kFsst arm below and every sibling kDict
-      // decoder gate the same way; a 1-byte cell at the data-area end would
-      // otherwise read its ncodes from the footer's first byte).
-      if (r + 2 > region_end) {
-        return std::nullopt;
-      }
-      const uint16_t ncodes = ReadBE16(r);
-      const int cw = BitsNeeded(ncodes > 0 ? ncodes - 1 : 0);
-      const size_t dict_base =
-          2 + ((static_cast<size_t>(n) * static_cast<size_t>(cw) + 7) / 8);
-      if (r + dict_base > region_end) {
-        return std::nullopt;
-      }
-      if (ncodes == 0) {
-        // Every code decodes to "" (matches VarcharRegionAt's clamp).
-        return p.Eval(std::string_view()) ? uint64_t{n} : uint64_t{0};
-      }
-      const char* dict = r + dict_base;
-      std::vector<uint8_t> code_pass(static_cast<size_t>(ncodes) + 1, 0);
-      const char* d = dict;
-      for (uint16_t c = 0; c < ncodes; ++c) {
-        if (d + 4 > region_end) {
-          return std::nullopt;
-        }
-        const uint32_t len = ReadBE32(d);
-        if (d + 4 + len > region_end) {
-          return std::nullopt;
-        }
-        code_pass[c] = p.Eval(std::string_view(d + 4, len)) ? 1 : 0;
-        d += 4 + len;
-      }
-      // Codes >= ncodes decode to "" (clamp bucket), same as the decoder.
-      code_pass[ncodes] = p.Eval(std::string_view()) ? 1 : 0;
-      WordBitReader br(r + 2, r + dict_base);
-      uint64_t cnt = 0;
-      for (uint32_t i = 0; i < n; ++i) {
-        const uint64_t code = br.get(cw);
-        cnt += code_pass[code < ncodes ? code : ncodes];
-      }
-      return cnt;
-    }
+    case Scheme::kDict:
     case Scheme::kOpDict: {
-      // Sorted dictionary: the predicate maps to a contiguous rank window.
-      // One linear walk materializes the entry views (pointer arithmetic
-      // only -- the comparisons the kDict pass table spends above happen as
-      // 2 x log2(d) binary-search steps instead), then the rows scan as a
-      // branch-free window test. Gates mirror the kDict arm above.
       if (r + 2 > region_end) {
         return std::nullopt;
       }
@@ -200,12 +153,11 @@ std::optional<uint64_t> VarcharRegionMatchCount(const char* r, Scheme s,
         return std::nullopt;
       }
       if (ncodes == 0) {
-        // Every code decodes to "" (matches VarcharRegionAt's clamp).
         return p.Eval(std::string_view()) ? uint64_t{n} : uint64_t{0};
       }
+      const char* d = r + dict_base;
       std::vector<std::string_view> entries;
       entries.reserve(ncodes);
-      const char* d = r + dict_base;
       for (uint16_t c = 0; c < ncodes; ++c) {
         if (d + 4 > region_end) {
           return std::nullopt;
@@ -217,36 +169,32 @@ std::optional<uint64_t> VarcharRegionMatchCount(const char* r, Scheme s,
         entries.emplace_back(d + 4, len);
         d += 4 + len;
       }
-      // lb/ub over the ascending entries (char_traits compares unsigned
-      // bytes, the same order StrPredicate and the encoder sort in).
-      auto lb = [&](std::string_view key) {
-        uint16_t a = 0, b = ncodes;
-        while (a < b) {
-          const auto m = static_cast<uint16_t>(a + ((b - a) / 2));
-          if (entries[m] < key) {
-            a = static_cast<uint16_t>(m + 1);
-          } else {
-            b = m;
-          }
+      if (s == Scheme::kDict) {
+        std::vector<uint8_t> code_pass(static_cast<size_t>(ncodes) + 1, 0);
+        for (uint16_t c = 0; c < ncodes; ++c) {
+          code_pass[c] = p.Eval(entries[c]) ? 1 : 0;
         }
-        return a;
+        code_pass[ncodes] = p.Eval(std::string_view()) ? 1 : 0;
+        WordBitReader br(r + 2, r + dict_base);
+        uint64_t cnt = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+          const uint64_t code = br.get(cw);
+          cnt += code_pass[code < ncodes ? code : ncodes];
+        }
+        return cnt;
+      }
+      auto lb = [&](std::string_view key) {
+        return static_cast<uint16_t>(
+            std::lower_bound(entries.begin(), entries.end(), key) -
+            entries.begin());
       };
       auto ub = [&](std::string_view key) {
-        uint16_t a = 0, b = ncodes;
-        while (a < b) {
-          const auto m = static_cast<uint16_t>(a + ((b - a) / 2));
-          if (!(key < entries[m])) {
-            a = static_cast<uint16_t>(m + 1);
-          } else {
-            b = m;
-          }
-        }
-        return a;
+        return static_cast<uint16_t>(
+            std::upper_bound(entries.begin(), entries.end(), key) -
+            entries.begin());
       };
       uint64_t wlo = 0, whi = ncodes;
       if (p.range) {
-        // Half-open [lo, hi): codes of values >= lo start at lb(lo); values
-        // < hi end at lb(hi).
         if (p.has_lo) {
           wlo = lb(p.lo);
         }
@@ -254,10 +202,6 @@ std::optional<uint64_t> VarcharRegionMatchCount(const char* r, Scheme s,
           whi = lb(p.hi);
         }
       } else if (p.op == StrScanOp::kNe) {
-        // Complement of equality: count the rows equal to the needle and
-        // subtract. A row equals needle when its code is the needle's rank
-        // (present in the dict) or when it is a clamp code decoding to ""
-        // and the needle is "".
         const uint16_t c = lb(p.needle);
         const bool has_eq_code = c < ncodes && entries[c] == p.needle;
         const bool clamp_eq = p.needle.empty();
@@ -292,11 +236,8 @@ std::optional<uint64_t> VarcharRegionMatchCount(const char* r, Scheme s,
             wlo = ub(p.needle);
             break;
           case StrScanOp::kNe:
-            break;  // handled above
+            break;
           case StrScanOp::kPrefix: {
-            // The sorted dictionary turns a prefix into a contiguous rank
-            // window: the entries in [needle, upper) are the ones that start
-            // with the needle.
             wlo = lb(p.needle);
             std::string upper;
             whi = PrefixUpperBound(p.needle, &upper) ? lb(upper) : ncodes;
@@ -304,21 +245,15 @@ std::optional<uint64_t> VarcharRegionMatchCount(const char* r, Scheme s,
           }
         }
       }
-      // A clamp decodes to "", even if "" is absent from the dictionary.
-      // Its insertion rank can coincide with a different matching value.
       const bool clamp_pass = p.Eval(std::string_view());
       const bool exact_width = (1ULL << cw) == ncodes;
       WordBitReader br(r + 2, r + dict_base);
       uint64_t cnt = 0;
       for (uint32_t i = 0; i < n; ++i) {
         const uint64_t code = br.get(cw);
-        // Nested ternary form tripped readability-avoid-nested-conditional-
-        // operator; the folded form is equivalent: an exact code space has
-        // no clamp bucket, and in-window codes satisfy the predicate.
         const bool pass_window = exact_width || code < ncodes;
         const bool in_window = code - wlo < whi - wlo;
-        const bool ok = pass_window ? in_window : clamp_pass;
-        cnt += ok ? 1 : 0;
+        cnt += (pass_window ? in_window : clamp_pass) ? 1 : 0;
       }
       return cnt;
     }
@@ -436,18 +371,54 @@ bool VarcharRegionMatchRows(const char* r, Scheme s, uint32_t param, uint32_t n,
   return true;
 }
 
+bool ResolveVarcharCellBounds(const PaxChunk::Footer& f, slot_t col, uint32_t g,
+                              const std::vector<char>& data,
+                              const char** region, const char** reg_end,
+                              Scheme* scheme, uint32_t* prm) {
+  const uint32_t off = (g * f.column_count) + col;
+  *region = RegionStartAt(f, g, col, data, 0);
+  if (*region == nullptr) {
+    return false;
+  }
+  *reg_end = RegionEndAt(f, g, col, data);
+  if (*reg_end == nullptr || *reg_end <= *region) {
+    return false;
+  }
+  *scheme = static_cast<Scheme>(f.encodings[off]);
+  *prm = f.params[off];
+  return true;
+}
+
+bool ValidVarcharFooter(const PaxChunk::Footer& f, slot_t col) {
+  return col < f.column_count && f.row_counts.size() >= f.row_group_count &&
+         f.column_offsets.size() >=
+             static_cast<size_t>(f.row_group_count) * f.column_count &&
+         f.encodings.size() >= f.column_offsets.size() &&
+         f.params.size() >= f.column_offsets.size();
+}
+
+bool BuildRangePredicate(std::optional<std::string_view> lo,
+                         std::optional<std::string_view> hi,
+                         StrPredicate* out) {
+  if (lo.has_value() && hi.has_value() && *lo >= *hi) {
+    return false;
+  }
+  out->range = true;
+  if (lo.has_value()) {
+    out->has_lo = true;
+    out->lo = std::string(*lo);
+  }
+  if (hi.has_value()) {
+    out->has_hi = true;
+    out->hi = std::string(*hi);
+  }
+  return true;
+}
+
 uint64_t VarcharCountWith(const PaxChunk& chunk, slot_t col,
                           const StrPredicate& p) {
   const PaxChunk::Footer& f = chunk.GetFooter();
-  if (col >= f.column_count) {
-    return 0;
-  }
-  // Hand-built-footer guard, same contract as ReduceColumn/TopKColumn.
-  if (f.row_counts.size() < f.row_group_count ||
-      f.column_offsets.size() <
-          static_cast<size_t>(f.row_group_count) * f.column_count ||
-      f.encodings.size() < f.column_offsets.size() ||
-      f.params.size() < f.column_offsets.size()) {
+  if (!ValidVarcharFooter(f, col)) {
     return 0;
   }
   uint64_t total = 0;
@@ -456,26 +427,14 @@ uint64_t VarcharCountWith(const PaxChunk& chunk, slot_t col,
     if (rc == 0) {
       continue;
     }
-    const uint32_t off = (g * f.column_count) + col;
-    // Offset-VALUE validation, same contract as every sibling consumer
-    // (ReadRow / PointLookup / ReduceColumn / VectorizedScanColumn): the
-    // raw `off > data.size()` gate this used to apply admitted offsets
-    // pointing into the footer bytes, forming a wild pointer that only the
-    // differently-scoped reg_end check below caught. RegionStartAt rejects
-    // anything past the data-area end so the pointer is never formed.
-    const char* region = RegionStartAt(f, g, col, chunk.Data(), 0);
-    if (region == nullptr) {
+    const char* region = nullptr;
+    const char* reg_end = nullptr;
+    Scheme s = Scheme::kPlain;
+    uint32_t prm = 0;
+    if (!ResolveVarcharCellBounds(f, col, g, chunk.Data(), &region, &reg_end,
+                                  &s, &prm)) {
       continue;
     }
-    const char* reg_end = RegionEndAt(f, g, col, chunk.Data());
-    // An unboundable region cannot be walked safely in any path; skip it
-    // (contributes 0) rather than handing the generic decoder an unbounded
-    // extent.
-    if (reg_end == nullptr || reg_end <= region) {
-      continue;
-    }
-    const auto s = static_cast<Scheme>(f.encodings[off]);
-    const uint32_t prm = f.params[off];
     std::optional<uint64_t> c =
         VarcharRegionMatchCount(region, s, prm, rc, reg_end, p);
     if (!c.has_value()) {
@@ -515,42 +474,21 @@ uint64_t VarcharRangeCount(const PaxChunk& chunk, slot_t col,
                            std::optional<std::string_view> lo,
                            std::optional<std::string_view> hi,
                            const Schema* sc) {
-  if (VarcharGateAndRecord(chunk, col, sc) == 0U) {
-    return 0;
-  }
-  if (lo.has_value() && hi.has_value() && *lo >= *hi) {
-    return 0;
-  }
   StrPredicate p;
-  p.range = true;
-  if (lo.has_value()) {
-    p.has_lo = true;
-    p.lo = std::string(*lo);
-  }
-  if (hi.has_value()) {
-    p.has_hi = true;
-    p.hi = std::string(*hi);
+  if (VarcharGateAndRecord(chunk, col, sc) == 0U ||
+      !BuildRangePredicate(lo, hi, &p)) {
+    return 0;
   }
   return VarcharCountWith(chunk, col, p);
 }
 
 namespace {
 
-// The chunk-level selection: the same region walk the count path uses, but
-// the matching rows are collected instead of counted.
 PaxSelectionVector VarcharSelectionWith(const PaxChunk& chunk, slot_t col,
                                         const StrPredicate& p) {
   PaxSelectionVector sv;
   const PaxChunk::Footer& f = chunk.GetFooter();
-  if (col >= f.column_count) {
-    return sv;
-  }
-  // Hand-built-footer guard, same contract as the count path.
-  if (f.row_counts.size() < f.row_group_count ||
-      f.column_offsets.size() <
-          static_cast<size_t>(f.row_group_count) * f.column_count ||
-      f.encodings.size() < f.column_offsets.size() ||
-      f.params.size() < f.column_offsets.size()) {
+  if (!ValidVarcharFooter(f, col)) {
     return sv;
   }
   const size_t total_rows = chunk.TotalRowCount();
@@ -562,29 +500,21 @@ PaxSelectionVector VarcharSelectionWith(const PaxChunk& chunk, slot_t col,
     if (rc == 0) {
       continue;
     }
-    const uint32_t off = (g * f.column_count) + col;
-    const char* region = RegionStartAt(f, g, col, chunk.Data(), 0);
-    if (region == nullptr) {
+    const char* region = nullptr;
+    const char* reg_end = nullptr;
+    Scheme s = Scheme::kPlain;
+    uint32_t prm = 0;
+    if (!ResolveVarcharCellBounds(f, col, g, chunk.Data(), &region, &reg_end,
+                                  &s, &prm)) {
       base += rc;
       continue;
     }
-    const char* reg_end = RegionEndAt(f, g, col, chunk.Data());
-    if (reg_end == nullptr || reg_end <= region) {
-      base += rc;
-      continue;
-    }
-    const auto s = static_cast<Scheme>(f.encodings[off]);
-    const uint32_t prm = f.params[off];
     local.clear();
     if (!VarcharRegionMatchRows(region, s, prm, rc, reg_end, p, &local)) {
-      // A structural surprise in the fast path: re-run the region through
-      // the bounds-checked generic walk.
       local.clear();
       for (uint32_t i = 0; i < rc; ++i) {
         const Value v = VarcharRegionAt(region, s, prm, rc, i, reg_end);
-        const bool hit =
-            v.IsNull() ? p.Eval(std::string_view()) : p.Eval(v.AsStringView());
-        if (hit) {
+        if (p.Eval(v.IsNull() ? std::string_view() : v.AsStringView())) {
           local.push_back(i);
         }
       }
@@ -617,39 +547,12 @@ PaxSelectionVector VarcharRangeSelection(const PaxChunk& chunk, slot_t col,
                                          std::optional<std::string_view> lo,
                                          std::optional<std::string_view> hi,
                                          const Schema* sc) {
-  if (VarcharGateAndRecord(chunk, col, sc) == 0U) {
-    return {};
-  }
-  if (lo.has_value() && hi.has_value() && *lo >= *hi) {
-    return {};
-  }
   StrPredicate p;
-  p.range = true;
-  if (lo.has_value()) {
-    p.has_lo = true;
-    p.lo = std::string(*lo);
-  }
-  if (hi.has_value()) {
-    p.has_hi = true;
-    p.hi = std::string(*hi);
+  if (VarcharGateAndRecord(chunk, col, sc) == 0U ||
+      !BuildRangePredicate(lo, hi, &p)) {
+    return {};
   }
   return VarcharSelectionWith(chunk, col, p);
-}
-
-std::vector<uint32_t> SelectionRows(const PaxSelectionVector& sv) {
-  std::vector<uint32_t> rows;
-  rows.reserve(static_cast<size_t>(sv.count));
-  const size_t words = sv.bits.size();
-  for (size_t w = 0; w < words; ++w) {
-    uint64_t word = sv.bits[w];
-    while (word != 0) {
-      const uint64_t bit = word & (~word + 1);  // the lowest set bit
-      rows.push_back(static_cast<uint32_t>(
-          (w * 64) + static_cast<size_t>(__builtin_ctzll(bit))));
-      word ^= bit;
-    }
-  }
-  return rows;
 }
 
 }  // namespace tinylamb

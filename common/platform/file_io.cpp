@@ -406,6 +406,72 @@ ssize_t Pwrite(int fd, const void* buf, size_t count, int64_t offset) {
 #endif
 }
 
+int WriteAll(int fd, const void* buf, size_t count) {
+  const auto* p = static_cast<const char*>(buf);
+  size_t done = 0;
+  while (done < count) {
+    const ssize_t n = Write(fd, p + done, count - done);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      if (n == 0) {
+        errno = EIO;
+      }
+      return -1;
+    }
+    done += static_cast<size_t>(n);
+  }
+  return 0;
+}
+
+int PreadAll(int fd, void* buf, size_t count, int64_t offset) {
+  auto* p = static_cast<char*>(buf);
+  size_t done = 0;
+  while (done < count) {
+    const ssize_t n =
+        Pread(fd, p + done, count - done, offset + static_cast<int64_t>(done));
+    if (n == 0) {
+      return 1;
+    }
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return -1;
+    }
+    done += static_cast<size_t>(n);
+  }
+  return 0;
+}
+
+int PwriteAll(int fd, const void* buf, size_t count, int64_t offset,
+              size_t* written_out) {
+  const auto* p = static_cast<const char*>(buf);
+  size_t done = 0;
+  while (done < count) {
+    const ssize_t n =
+        Pwrite(fd, p + done, count - done, offset + static_cast<int64_t>(done));
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      if (n == 0) {
+        errno = EIO;
+      }
+      if (written_out != nullptr) {
+        *written_out = done;
+      }
+      return -1;
+    }
+    done += static_cast<size_t>(n);
+  }
+  if (written_out != nullptr) {
+    *written_out = done;
+  }
+  return 0;
+}
+
 int ClearAppend(int fd) {
 #ifdef TINYLAMB_OS_WINDOWS
   (void)fd;

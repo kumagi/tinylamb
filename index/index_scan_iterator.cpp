@@ -690,23 +690,23 @@ void IndexScanIterator::ResolveRow() const {
     }
   } index_guard_pause(txn_, index_, index_read_lock_, invalidated_, status_,
                       this);
-  StatusOr<PageRef> ref = txn_.GetPageManager()->GetPage(pos_.page_id, true);
-  if (!ref.HasValue()) {
+  const auto fail_resolve = [&](Status st) {
     // const method: record the failure through the mutable sticky status.
     // Clear the cached row as well: operator* must not re-emit the previous
     // row once resolution failed.
-    status_ = ref.GetStatus();
+    status_ = std::move(st);
     current_row_.Clear();
     const_cast<IndexScanIterator*>(this)->Clear();
     current_row_resolved_ = true;
+  };
+  StatusOr<PageRef> ref = txn_.GetPageManager()->GetPage(pos_.page_id, true);
+  if (!ref.HasValue()) {
+    fail_resolve(ref.GetStatus());
     return;
   }
   if (!ref.Value().IsValid() || ref.Value().IsNull() ||
       ref.Value()->Type() != PageType::kRowPage) {
-    status_ = Status::kCorrupt;
-    current_row_.Clear();
-    const_cast<IndexScanIterator*>(this)->Clear();
-    current_row_resolved_ = true;
+    fail_resolve(Status::kCorrupt);
     return;
   }
   const auto serve_stub = [&]() {
@@ -719,10 +719,7 @@ void IndexScanIterator::ResolveRow() const {
     std::string stub_image;
     if (const Status st = table_.ReadEncodedFromStub(pos_, &stub_image);
         st != Status::kSuccess) {
-      status_ = st;
-      current_row_.Clear();
-      const_cast<IndexScanIterator*>(this)->Clear();
-      current_row_resolved_ = true;
+      fail_resolve(st);
       return;
     }
     // Keep the page-sequence bookkeeping in step with the hydrated path:
@@ -748,26 +745,17 @@ void IndexScanIterator::ResolveRow() const {
     ref.Value().PageUnlock();
     if (const Status h = table_.EnsurePageHydratedIfStub(txn_, stub_pid);
         h != Status::kSuccess) {
-      status_ = h;
-      current_row_.Clear();
-      const_cast<IndexScanIterator*>(this)->Clear();
-      current_row_resolved_ = true;
+      fail_resolve(h);
       return;
     }
     StatusOr<PageRef> again = txn_.GetPageManager()->GetPage(stub_pid, true);
     if (!again.HasValue()) {
-      status_ = again.GetStatus();
-      current_row_.Clear();
-      const_cast<IndexScanIterator*>(this)->Clear();
-      current_row_resolved_ = true;
+      fail_resolve(again.GetStatus());
       return;
     }
     ref = again.MoveValue();
     if (ref.Value().IsNull() || ref.Value()->Type() != PageType::kRowPage) {
-      status_ = Status::kCorrupt;
-      current_row_.Clear();
-      const_cast<IndexScanIterator*>(this)->Clear();
-      current_row_resolved_ = true;
+      fail_resolve(Status::kCorrupt);
       return;
     }
     if (ref.Value()->body.row_page.IsColumnarStub()) {

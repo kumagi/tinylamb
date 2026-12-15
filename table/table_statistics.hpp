@@ -137,7 +137,8 @@ class ColumnStats {
                                            bool null_safe = false) const;
   // LpBound (SIGMOD 2025) degree-sequence norms (0.0 when unmeasured) and
   // Holder-inequality pessimistic upper bound on equijoin output cardinality:
-  //   min(||d_L||_1 * ||d_R||_inf, ||d_L||_inf * ||d_R||_1, ||d_L||_2 * ||d_R||_2).
+  //   min(||d_L||_1 * ||d_R||_inf, ||d_L||_inf * ||d_R||_1, ||d_L||_2 *
+  //   ||d_R||_2).
   [[nodiscard]] double DegreeL2Norm() const;
   [[nodiscard]] double DegreeLinfNorm() const;
   [[nodiscard]] double EstimateLpJoinUpperBound(const ColumnStats& other,
@@ -169,6 +170,8 @@ class ColumnStats {
   // the caller's job: a standalone payload probes Decoder::AtEnd(), while
   // the TableStatistics vector decode knows the record version.
   void DecodeFixedFields(Decoder& decoder);
+  void DecodeTail(Decoder& decoder, bool has_correlation, bool has_vector_stats,
+                  bool vector_has_presence_flag, bool has_degree_norms);
 
   ValueType type_{ValueType::kNull};
   size_t non_null_count_{0};

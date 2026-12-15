@@ -52,10 +52,75 @@ struct Sha512BitLength {
   }
 };
 
+template <typename Derived, size_t BlockSize>
+class BlockDigestMixin {
+ public:
+  void Update(std::string_view data) {
+    auto& self = static_cast<Derived&>(*this);
+    self.AddBytes(data.size());
+    size_t pos = 0;
+    if (!buffer_.empty()) {
+      const size_t take =
+          std::min<size_t>(BlockSize - buffer_.size(), data.size());
+      buffer_.append(data.substr(0, take));
+      pos = take;
+      if (buffer_.size() == BlockSize) {
+        self.Block(buffer_.data());
+        buffer_.clear();
+      }
+    }
+    while (pos + BlockSize <= data.size()) {
+      self.Block(data.data() + pos);
+      pos += BlockSize;
+    }
+    buffer_.append(data.substr(pos));
+  }
+
+  // Snapshot the digest without consuming the accumulated input.
+  [[nodiscard]] std::string Finalize() const {
+    Derived snapshot = static_cast<const Derived&>(*this);
+    return snapshot.FinalizeInPlace();
+  }
+
+ protected:
+  template <typename Word, size_t Words>
+  void EncodeWordsBe(const std::array<Word, Words>& state, std::string* out) {
+    out->resize(Words * sizeof(Word));
+    for (size_t w = 0; w < Words; ++w) {
+      for (size_t i = 0; i < sizeof(Word); ++i) {
+        (*out)[(w * sizeof(Word)) + i] = static_cast<char>(
+            (state[w] >> ((sizeof(Word) - 1 - i) * 8)) & 0xFF);
+      }
+    }
+  }
+
+  static uint32_t LoadBe32(const char* p) noexcept {
+    return (static_cast<uint32_t>(static_cast<uint8_t>(p[0])) << 24) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(p[1])) << 16) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(p[2])) << 8) |
+           static_cast<uint32_t>(static_cast<uint8_t>(p[3]));
+  }
+
+  void AppendBe64(uint64_t val) {
+    for (int i = 7; i >= 0; --i) {
+      buffer_.push_back(static_cast<char>((val >> (8 * i)) & 0xFF));
+    }
+  }
+
+  std::string buffer_;
+};
+
+template <typename Hasher>
+inline std::string OneShotDigest(std::string_view data) {
+  Hasher h;
+  h.Update(data);
+  return h.Finalize();
+}
+
 }  // namespace detail
 
 // ---------------------------------------------------------------- MD5 ----
-class Md5 {
+class Md5 : public detail::BlockDigestMixin<Md5, 64> {
  public:
   Md5() { Init(); }
   void Init() {
@@ -66,31 +131,10 @@ class Md5 {
     total_ = 0;
     buffer_.clear();
   }
-  void Update(std::string_view data) {
-    total_ += data.size();
-    size_t pos = 0;
-    if (!buffer_.empty()) {
-      const size_t take = std::min<size_t>(64 - buffer_.size(), data.size());
-      buffer_.append(data.substr(0, take));
-      pos = take;
-      if (buffer_.size() == 64) {
-        Block(buffer_.data());
-        buffer_.clear();
-      }
-    }
-    while (pos + 64 <= data.size()) {
-      Block(data.data() + pos);
-      pos += 64;
-    }
-    buffer_.append(data.substr(pos));
-  }
-  // Snapshot the digest without consuming the accumulated input.
-  [[nodiscard]] std::string Finalize() const {
-    Md5 snapshot = *this;
-    return snapshot.FinalizeInPlace();
-  }
 
  private:
+  friend class detail::BlockDigestMixin<Md5, 64>;
+  void AddBytes(uint64_t bytes) noexcept { total_ += bytes; }
   std::string FinalizeInPlace() {
     const uint64_t bits = total_ * 8;
     Update(detail::Padding<64, 56>(buffer_.size()));
@@ -166,78 +210,40 @@ class Md5 {
   }
   uint32_t a_{}, b_{}, c_{}, d_{};
   uint64_t total_{0};
-  std::string buffer_;
 };
 
 inline std::string Md5Digest(std::string_view data) {
-  Md5 h;
-  h.Update(data);
-  return h.Finalize();
+  return detail::OneShotDigest<Md5>(data);
 }
 
 // --------------------------------------------------------------- SHA1 ----
-class Sha1 {
+class Sha1 : public detail::BlockDigestMixin<Sha1, 64> {
  public:
   Sha1() { Init(); }
   void Init() {
-    h_[0] = 0x67452301;
-    h_[1] = 0xEFCDAB89;
-    h_[2] = 0x98BADCFE;
-    h_[3] = 0x10325476;
-    h_[4] = 0xC3D2E1F0;
+    h_ = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
     total_ = 0;
     buffer_.clear();
   }
-  void Update(std::string_view data) {
-    total_ += data.size();
-    size_t pos = 0;
-    if (!buffer_.empty()) {
-      const size_t take = std::min<size_t>(64 - buffer_.size(), data.size());
-      buffer_.append(data.substr(0, take));
-      pos = take;
-      if (buffer_.size() == 64) {
-        Block(buffer_.data());
-        buffer_.clear();
-      }
-    }
-    while (pos + 64 <= data.size()) {
-      Block(data.data() + pos);
-      pos += 64;
-    }
-    buffer_.append(data.substr(pos));
-  }
-  // Snapshot the digest without consuming the accumulated input.
-  [[nodiscard]] std::string Finalize() const {
-    Sha1 snapshot = *this;
-    return snapshot.FinalizeInPlace();
-  }
 
  private:
+  friend class detail::BlockDigestMixin<Sha1, 64>;
+  void AddBytes(uint64_t bytes) noexcept { total_ += bytes; }
   std::string FinalizeInPlace() {
     const uint64_t bits = total_ * 8;
     Update(detail::Padding<64, 56>(buffer_.size()));
-    for (int i = 7; i >= 0; --i) {
-      buffer_.push_back(static_cast<char>((bits >> (8 * i)) & 0xFF));
-    }
+    AppendBe64(bits);
     Block(buffer_.data());
     buffer_.clear();
-    std::string out(20, '\0');
-    for (size_t w = 0; w < 5; ++w) {
-      for (size_t i = 0; i < 4; ++i) {
-        out[(w * 4) + i] = static_cast<char>((h_[w] >> (24 - 8 * i)) & 0xFF);
-      }
-    }
+    std::string out;
+    EncodeWordsBe(h_, &out);
     return out;
   }
   static uint32_t Rotl(uint32_t v, int s) { return (v << s) | (v >> (32 - s)); }
   void Block(const char* p) {
     std::array<uint32_t, 80> w{};
     for (size_t i = 0; i < 16; ++i) {
-      w[i] =
-          (static_cast<uint32_t>(static_cast<uint8_t>(p[i * 4])) << 24) |
-          (static_cast<uint32_t>(static_cast<uint8_t>(p[(i * 4) + 1])) << 16) |
-          (static_cast<uint32_t>(static_cast<uint8_t>(p[(i * 4) + 2])) << 8) |
-          static_cast<uint32_t>(static_cast<uint8_t>(p[(i * 4) + 3]));
+      w[i] = LoadBe32(p + (i * 4));
     }
     for (size_t i = 16; i < 80; ++i) {
       w[i] = Rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
@@ -273,70 +279,34 @@ class Sha1 {
   }
   std::array<uint32_t, 5> h_{};
   uint64_t total_{0};
-  std::string buffer_;
 };
 
 inline std::string Sha1Digest(std::string_view data) {
-  Sha1 h;
-  h.Update(data);
-  return h.Finalize();
+  return detail::OneShotDigest<Sha1>(data);
 }
 
 // ------------------------------------------------------------- SHA256 ----
-class Sha256 {
+class Sha256 : public detail::BlockDigestMixin<Sha256, 64> {
  public:
   Sha256() { Init(); }
   void Init() {
-    h_[0] = 0x6a09e667;
-    h_[1] = 0xbb67ae85;
-    h_[2] = 0x3c6ef372;
-    h_[3] = 0xa54ff53a;
-    h_[4] = 0x510e527f;
-    h_[5] = 0x9b05688c;
-    h_[6] = 0x1f83d9ab;
-    h_[7] = 0x5be0cd19;
+    h_ = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+          0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     total_ = 0;
     buffer_.clear();
   }
-  void Update(std::string_view data) {
-    total_ += data.size();
-    size_t pos = 0;
-    if (!buffer_.empty()) {
-      const size_t take = std::min<size_t>(64 - buffer_.size(), data.size());
-      buffer_.append(data.substr(0, take));
-      pos = take;
-      if (buffer_.size() == 64) {
-        Block(buffer_.data());
-        buffer_.clear();
-      }
-    }
-    while (pos + 64 <= data.size()) {
-      Block(data.data() + pos);
-      pos += 64;
-    }
-    buffer_.append(data.substr(pos));
-  }
-  // Snapshot the digest without consuming the accumulated input.
-  [[nodiscard]] std::string Finalize() const {
-    Sha256 snapshot = *this;
-    return snapshot.FinalizeInPlace();
-  }
 
  private:
+  friend class detail::BlockDigestMixin<Sha256, 64>;
+  void AddBytes(uint64_t bytes) noexcept { total_ += bytes; }
   std::string FinalizeInPlace() {
     const uint64_t bits = total_ * 8;
     Update(detail::Padding<64, 56>(buffer_.size()));
-    for (int i = 7; i >= 0; --i) {
-      buffer_.push_back(static_cast<char>((bits >> (8 * i)) & 0xFF));
-    }
+    AppendBe64(bits);
     Block(buffer_.data());
     buffer_.clear();
-    std::string out(32, '\0');
-    for (size_t w = 0; w < 8; ++w) {
-      for (size_t i = 0; i < 4; ++i) {
-        out[(w * 4) + i] = static_cast<char>((h_[w] >> (24 - 8 * i)) & 0xFF);
-      }
-    }
+    std::string out;
+    EncodeWordsBe(h_, &out);
     return out;
   }
   static uint32_t Rotr(uint32_t v, int s) { return (v >> s) | (v << (32 - s)); }
@@ -355,11 +325,7 @@ class Sha256 {
         0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
     std::array<uint32_t, 64> w{};
     for (size_t i = 0; i < 16; ++i) {
-      w[i] =
-          (static_cast<uint32_t>(static_cast<uint8_t>(p[i * 4])) << 24) |
-          (static_cast<uint32_t>(static_cast<uint8_t>(p[(i * 4) + 1])) << 16) |
-          (static_cast<uint32_t>(static_cast<uint8_t>(p[(i * 4) + 2])) << 8) |
-          static_cast<uint32_t>(static_cast<uint8_t>(p[(i * 4) + 3]));
+      w[i] = LoadBe32(p + (i * 4));
     }
     for (size_t i = 16; i < 64; ++i) {
       const uint32_t s0 =
@@ -397,72 +363,36 @@ class Sha256 {
   }
   std::array<uint32_t, 8> h_{};
   uint64_t total_{0};
-  std::string buffer_;
 };
 
 inline std::string Sha256Digest(std::string_view data) {
-  Sha256 h;
-  h.Update(data);
-  return h.Finalize();
+  return detail::OneShotDigest<Sha256>(data);
 }
 
 // ------------------------------------------------------------- SHA512 ----
-class Sha512 {
+class Sha512 : public detail::BlockDigestMixin<Sha512, 128> {
  public:
   Sha512() { Init(); }
   void Init() {
-    h_[0] = 0x6a09e667f3bcc908ULL;
-    h_[1] = 0xbb67ae8584caa73bULL;
-    h_[2] = 0x3c6ef372fe94f82bULL;
-    h_[3] = 0xa54ff53a5f1d36f1ULL;
-    h_[4] = 0x510e527fade682d1ULL;
-    h_[5] = 0x9b05688c2b3e6c1fULL;
-    h_[6] = 0x1f83d9abfb41bd6bULL;
-    h_[7] = 0x5be0cd19137e2179ULL;
+    h_ = {0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL,
+          0xa54ff53a5f1d36f1ULL, 0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL,
+          0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL};
     bit_length_ = {};
     buffer_.clear();
   }
-  void Update(std::string_view data) {
-    bit_length_.AddBytes(data.size());
-    size_t pos = 0;
-    if (!buffer_.empty()) {
-      const size_t take = std::min<size_t>(128 - buffer_.size(), data.size());
-      buffer_.append(data.substr(0, take));
-      pos = take;
-      if (buffer_.size() == 128) {
-        Block(buffer_.data());
-        buffer_.clear();
-      }
-    }
-    while (pos + 128 <= data.size()) {
-      Block(data.data() + pos);
-      pos += 128;
-    }
-    buffer_.append(data.substr(pos));
-  }
-  // Snapshot the digest without consuming the accumulated input.
-  [[nodiscard]] std::string Finalize() const {
-    Sha512 snapshot = *this;
-    return snapshot.FinalizeInPlace();
-  }
 
  private:
+  friend class detail::BlockDigestMixin<Sha512, 128>;
+  void AddBytes(uint64_t bytes) noexcept { bit_length_.AddBytes(bytes); }
   std::string FinalizeInPlace() {
     const detail::Sha512BitLength message_length = bit_length_;
     Update(detail::Padding<128, 112>(buffer_.size()));
-    for (const uint64_t word : {message_length.high, message_length.low}) {
-      for (int i = 7; i >= 0; --i) {
-        buffer_.push_back(static_cast<char>((word >> (8 * i)) & 0xFF));
-      }
-    }
+    AppendBe64(message_length.high);
+    AppendBe64(message_length.low);
     Block(buffer_.data());
     buffer_.clear();
-    std::string out(64, '\0');
-    for (size_t w = 0; w < 8; ++w) {
-      for (size_t i = 0; i < 8; ++i) {
-        out[(w * 8) + i] = static_cast<char>((h_[w] >> (56 - 8 * i)) & 0xFF);
-      }
-    }
+    std::string out;
+    EncodeWordsBe(h_, &out);
     return out;
   }
   static uint64_t Rotr(uint64_t v, int s) { return (v >> s) | (v << (64 - s)); }
@@ -538,13 +468,10 @@ class Sha512 {
   }
   std::array<uint64_t, 8> h_{};
   detail::Sha512BitLength bit_length_;
-  std::string buffer_;
 };
 
 inline std::string Sha512Digest(std::string_view data) {
-  Sha512 h;
-  h.Update(data);
-  return h.Finalize();
+  return detail::OneShotDigest<Sha512>(data);
 }
 
 // ---------------------------------------------------- FarmHash64 (Fingerprint)

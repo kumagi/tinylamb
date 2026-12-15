@@ -112,6 +112,27 @@ bool MatchTokensUtf8(std::string_view text,
   return pi == tokens.size();
 }
 
+bool DecodeFsstSlice(const char* stream, uint32_t begin, uint32_t end,
+                     uint16_t nsym,
+                     const std::array<std::string_view, 256>& sym,
+                     std::string* out) {
+  out->clear();
+  const auto* cp = reinterpret_cast<const uint8_t*>(stream + begin);
+  const auto* cend = reinterpret_cast<const uint8_t*>(stream + end);
+  while (cp < cend) {
+    const uint8_t code = *cp++;
+    if (code == 0) {
+      if (cp >= cend) {
+        return false;
+      }
+      out->push_back(static_cast<char>(*cp++));
+    } else if (code <= nsym) {
+      out->append(sym[code - 1].data(), sym[code - 1].size());
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 bool PlainLikeMatch(std::string_view text, std::string_view pattern,
@@ -375,8 +396,7 @@ bool FsstLikeRegionMatcher::MatchMask(std::span<uint8_t> out) const {
           }
           decoded.push_back(stream_[pos++]);
         } else if (code <= nsym_) {
-          const std::string_view sym = symbols_[code - 1];
-          decoded.append(sym.data(), sym.size());
+          decoded.append(symbols_[code - 1].data(), symbols_[code - 1].size());
         } else {
           return false;
         }
@@ -421,16 +441,7 @@ bool FsstLikeRegionMatcher::MatchMask(std::span<uint8_t> out) const {
       }
     }
     if (saw_non_ascii_escape) {
-      utf8_fallback.clear();
-      for (uint32_t p = row_begin; p < end;) {
-        const auto c = static_cast<uint8_t>(stream_[p++]);
-        if (c == 0) {
-          utf8_fallback.push_back(stream_[p++]);
-        } else {
-          const std::string_view sym = symbols_[c - 1];
-          utf8_fallback.append(sym.data(), sym.size());
-        }
-      }
+      DecodeFsstSlice(stream_, row_begin, end, nsym_, symbols_, &utf8_fallback);
       out[i] = static_cast<uint8_t>(pattern_->MatchPlain(utf8_fallback));
     } else {
       out[i] = static_cast<uint8_t>(pattern_->IsAccepting(state));
@@ -452,22 +463,9 @@ bool FsstLikeRegionMatcher::MatchRow(uint32_t idx) const {
   if (code_off > next_off || next_off > stream_len_) {
     return pattern_->MatchPlain(std::string_view{});
   }
-
+  std::string decoded;
   if (!use_compressed_dfa_) {
-    std::string decoded;
-    const auto* cp = reinterpret_cast<const uint8_t*>(stream_ + code_off);
-    const auto* end = reinterpret_cast<const uint8_t*>(stream_ + next_off);
-    while (cp < end) {
-      const uint8_t code = *cp++;
-      if (code == 0) {
-        if (cp >= end) {
-          break;
-        }
-        decoded.push_back(static_cast<char>(*cp++));
-      } else if (code <= nsym_) {
-        decoded.append(symbols_[code - 1].data(), symbols_[code - 1].size());
-      }
-    }
+    DecodeFsstSlice(stream_, code_off, next_off, nsym_, symbols_, &decoded);
     return pattern_->MatchPlain(decoded);
   }
 
@@ -491,19 +489,7 @@ bool FsstLikeRegionMatcher::MatchRow(uint32_t idx) const {
       }
       const uint8_t lit = *cp++;
       if (check_utf8 && lit >= 0x80U) {
-        std::string decoded;
-        const auto* dp = reinterpret_cast<const uint8_t*>(stream_ + code_off);
-        while (dp < end) {
-          const uint8_t dc = *dp++;
-          if (dc == 0) {
-            if (dp >= end) {
-              break;
-            }
-            decoded.push_back(static_cast<char>(*dp++));
-          } else if (dc <= nsym_) {
-            decoded.append(symbols_[dc - 1].data(), symbols_[dc - 1].size());
-          }
-        }
+        DecodeFsstSlice(stream_, code_off, next_off, nsym_, symbols_, &decoded);
         return pattern_->MatchPlain(decoded);
       }
       state = byte_trans[(static_cast<size_t>(state) << 8) | lit];
@@ -569,20 +555,8 @@ uint64_t FsstLikeRegionMatcher::CountMatches() const {
         }
         const uint8_t lit = *cp++;
         if (check_utf8 && lit >= 0x80U) {
-          utf8_fallback.clear();
-          const auto* dp = reinterpret_cast<const uint8_t*>(stream_ + code_off);
-          while (dp < end) {
-            const uint8_t dc = *dp++;
-            if (dc == 0) {
-              if (dp >= end) {
-                break;
-              }
-              utf8_fallback.push_back(static_cast<char>(*dp++));
-            } else if (dc <= nsym_) {
-              utf8_fallback.append(symbols_[dc - 1].data(),
-                                   symbols_[dc - 1].size());
-            }
-          }
+          DecodeFsstSlice(stream_, code_off, next_off, nsym_, symbols_,
+                          &utf8_fallback);
           if (pattern_->MatchPlain(utf8_fallback)) {
             ++count;
           }
@@ -626,126 +600,6 @@ PaxSelectionVector FsstLikeRegionMatcher::MatchSelection() const {
     }
   }
   return sv;
-}
-
-uint64_t VarcharLikeCount(const PaxChunk& chunk, slot_t col,
-                          std::string_view pattern, const Schema* sc,
-                          std::optional<char> escape_char) {
-  const PaxChunk::Footer& f = chunk.GetFooter();
-  if (col >= f.column_count) {
-    return 0;
-  }
-  if (sc != nullptr) {
-    if (col >= sc->ColumnCount() ||
-        sc->GetColumn(col).Type() != ValueType::kVarChar) {
-      return 0;
-    }
-  }
-  const FsstLikePattern compiled(pattern, escape_char);
-  FsstLikeRegionMatcher matcher;
-  uint64_t total = 0;
-  const uint32_t ng = std::min<uint32_t>(
-      f.row_group_count, static_cast<uint32_t>(f.row_counts.size()));
-  for (uint32_t g = 0; g < ng; ++g) {
-    const uint32_t rc = f.row_counts[g];
-    if (rc == 0) {
-      continue;
-    }
-    const size_t off_idx =
-        (static_cast<size_t>(g) * static_cast<size_t>(f.column_count)) + col;
-    const auto scheme =
-        (off_idx < f.encodings.size())
-            ? static_cast<PaxChunk::Scheme>(f.encodings[off_idx])
-            : PaxChunk::Scheme::kPlain;
-    if (scheme == PaxChunk::Scheme::kFsst) {
-      const char* r = pax_detail::RegionStartAt(f, g, col, chunk.Data(), 0);
-      const char* rend = pax_detail::RegionEndAt(f, g, col, chunk.Data());
-      if (r != nullptr && rend != nullptr &&
-          matcher.Bind(compiled, r, rc, rend)) {
-        total += matcher.CountMatches();
-        continue;
-      }
-    }
-    for (uint32_t i = 0; i < rc; ++i) {
-      const Value v = chunk.ReadVarcharCellRg(col, g, i);
-      const std::string_view sv =
-          v.IsNull() ? std::string_view{} : v.value.varchar_value;
-      if (compiled.MatchPlain(sv)) {
-        ++total;
-      }
-    }
-  }
-  return total;
-}
-
-PaxSelectionVector VarcharLikeSelection(const PaxChunk& chunk, slot_t col,
-                                        std::string_view pattern,
-                                        const Schema* sc,
-                                        std::optional<char> escape_char) {
-  PaxSelectionVector out;
-  const PaxChunk::Footer& f = chunk.GetFooter();
-  if (col >= f.column_count) {
-    return out;
-  }
-  if (sc != nullptr) {
-    if (col >= sc->ColumnCount() ||
-        sc->GetColumn(col).Type() != ValueType::kVarChar) {
-      return out;
-    }
-  }
-  const size_t total_rows = chunk.TotalRowCount();
-  if (total_rows == 0) {
-    return out;
-  }
-  out.bits.assign((total_rows + 63U) / 64U, 0ULL);
-
-  const FsstLikePattern compiled(pattern, escape_char);
-  FsstLikeRegionMatcher matcher;
-  const uint32_t ng = std::min<uint32_t>(
-      f.row_group_count, static_cast<uint32_t>(f.row_counts.size()));
-  size_t row_base = 0;
-  for (uint32_t g = 0; g < ng; ++g) {
-    const uint32_t rc = f.row_counts[g];
-    if (rc == 0) {
-      continue;
-    }
-    const size_t off_idx =
-        (static_cast<size_t>(g) * static_cast<size_t>(f.column_count)) + col;
-    const auto scheme =
-        (off_idx < f.encodings.size())
-            ? static_cast<PaxChunk::Scheme>(f.encodings[off_idx])
-            : PaxChunk::Scheme::kPlain;
-    bool handled = false;
-    if (scheme == PaxChunk::Scheme::kFsst) {
-      const char* r = pax_detail::RegionStartAt(f, g, col, chunk.Data(), 0);
-      const char* rend = pax_detail::RegionEndAt(f, g, col, chunk.Data());
-      if (r != nullptr && rend != nullptr &&
-          matcher.Bind(compiled, r, rc, rend)) {
-        for (uint32_t i = 0; i < rc; ++i) {
-          if (matcher.MatchRow(i)) {
-            const size_t global_row = row_base + i;
-            out.bits[global_row >> 6] |= uint64_t{1} << (global_row & 63U);
-            ++out.count;
-          }
-        }
-        handled = true;
-      }
-    }
-    if (!handled) {
-      for (uint32_t i = 0; i < rc; ++i) {
-        const Value v = chunk.ReadVarcharCellRg(col, g, i);
-        const std::string_view sv =
-            v.IsNull() ? std::string_view{} : v.value.varchar_value;
-        if (compiled.MatchPlain(sv)) {
-          const size_t global_row = row_base + i;
-          out.bits[global_row >> 6] |= uint64_t{1} << (global_row & 63U);
-          ++out.count;
-        }
-      }
-    }
-    row_base += rc;
-  }
-  return out;
 }
 
 }  // namespace tinylamb

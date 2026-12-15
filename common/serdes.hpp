@@ -30,11 +30,7 @@
 
 namespace tinylamb {
 
-// Historical v1 on-disk scalar encoding helpers. All fixed-width scalars are
-// big-endian. kSerdesMagic/kSerdesVersion are legacy constants not embedded in
-// current page/WAL records (those carry their own per-format version fields).
-inline constexpr uint32_t kSerdesMagic = 0x54594231U;  // "TYB1"
-inline constexpr uint32_t kSerdesVersion = 1U;
+// Fixed-width scalars are big-endian for ordered keys/rows.
 
 // Row decode runs these per column of every scanned row, so they live inline
 // here: one bswapped load beats a cross-TU call into a byte-at-a-time loop.

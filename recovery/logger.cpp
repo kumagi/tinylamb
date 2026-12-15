@@ -77,14 +77,17 @@ StatusOr<int> CreateFile(const std::filesystem::path& path) {
 // the result: silently skipping a sync would break the durability guarantee.
 int FdataSync(int fd) { return platform::DataSync(fd); }
 
+Status ErrnoIoError(std::string_view prefix, int saved = errno) {
+  return StatusError(
+      StatusCode::kIOError,
+      std::string(prefix) + std::string(::tinylamb::platform::StrError(saved)));
+}
+
 Status SyncDirectoryOf(const std::filesystem::path& path) {
   const std::filesystem::path dir =
       path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
   if (platform::SyncDirectory(dir) != 0) {
-    const int saved = errno;
-    return StatusError(StatusCode::kIOError,
-                       "Failed to fsync directory: " + dir.string() + ": " +
-                           ::tinylamb::platform::StrError(saved));
+    return ErrnoIoError("Failed to fsync directory: " + dir.string() + ": ");
   }
   return Status::kSuccess;
 }
@@ -113,25 +116,6 @@ std::array<char, kTailSlotBytes> EncodeTail(uint64_t index, uint64_t generation,
   SerializeU64(bytes.data() + 20, end);
   SerializeU32(bytes.data() + 28, Crc32C(bytes.data(), 28));
   return bytes;
-}
-
-int PwriteAll(int fd, const char* bytes, size_t length, int64_t offset) {
-  size_t done = 0;
-  while (done < length) {
-    const ssize_t written = platform::Pwrite(
-        fd, bytes + done, length - done, offset + static_cast<int64_t>(done));
-    if (written < 0 && errno == EINTR) {
-      continue;
-    }
-    if (written <= 0) {
-      if (written == 0) {
-        errno = EIO;
-      }
-      return -1;
-    }
-    done += static_cast<size_t>(written);
-  }
-  return 0;
 }
 
 int ClearAppend(int fd) { return platform::ClearAppend(fd); }
@@ -164,17 +148,17 @@ int InitializeFixedFile(int fd, uint64_t index, size_t size, size_t end,
     const std::array<char, size_t{64} * 1024> zeros{};
     for (size_t offset = 0; offset < size; offset += zeros.size()) {
       const size_t count = std::min(zeros.size(), size - offset);
-      if (PwriteAll(fd, zeros.data(), count, static_cast<int64_t>(offset)) !=
-          0) {
+      if (platform::PwriteAll(fd, zeros.data(), count,
+                              static_cast<int64_t>(offset)) != 0) {
         return -1;
       }
     }
   }
   const auto bytes = EncodeTail(index, 0, end);
-  if (PwriteAll(fd, bytes.data(), bytes.size(), static_cast<int64_t>(size)) !=
-          0 ||
-      PwriteAll(fd, bytes.data(), bytes.size(),
-                static_cast<int64_t>(size + kTailSlotBytes)) != 0) {
+  if (platform::PwriteAll(fd, bytes.data(), bytes.size(),
+                          static_cast<int64_t>(size)) != 0 ||
+      platform::PwriteAll(fd, bytes.data(), bytes.size(),
+                          static_cast<int64_t>(size + kTailSlotBytes)) != 0) {
     return -1;
   }
   return FdataSync(fd);
@@ -533,6 +517,57 @@ bool ParseSegmentSuffix(const std::string& name, uint64_t* index) {
   return true;
 }
 
+StatusOr<uint64_t> FindSegmentExtreme(const std::filesystem::path& base,
+                                      bool find_highest, bool* any) {
+  *any = false;
+  const std::filesystem::path dir =
+      base.has_parent_path() ? base.parent_path() : std::filesystem::path(".");
+  const std::string prefix = base.filename().string() + ".";
+  std::error_code ec;
+  std::filesystem::directory_iterator it(dir, ec);
+  if (ec) {
+    return StatusError(StatusCode::kIOError,
+                       "Failed to scan " + dir.string() + ": " + ec.message());
+  }
+  // Segment 0 doubles as the base path (see SegmentPath), so an existing
+  // unsuffixed file means the series starts at 0 even when no suffixed
+  // segment exists yet.
+  uint64_t extreme = find_highest ? 0 : std::numeric_limits<uint64_t>::max();
+  if (std::filesystem::exists(base, ec) && !ec) {
+    *any = true;
+    extreme = 0;
+  }
+  ec.clear();
+  for (const std::filesystem::directory_entry& entry : it) {
+    if (ec) {
+      return StatusError(
+          StatusCode::kIOError,
+          "Failed to scan " + dir.string() + ": " + ec.message());
+    }
+    const std::string name = entry.path().filename().string();
+    if (!name.starts_with(prefix)) {
+      continue;
+    }
+    uint64_t index = 0;
+    if (!ParseSegmentSuffix(name, &index)) {
+      continue;
+    }
+    const bool regular = entry.is_regular_file(ec);
+    if (ec) {
+      return StatusError(
+          StatusCode::kIOError,
+          "Failed to inspect " + entry.path().string() + ": " + ec.message());
+    }
+    if (!regular) {
+      continue;
+    }
+    *any = true;
+    extreme =
+        find_highest ? std::max(extreme, index) : std::min(extreme, index);
+  }
+  return *any ? extreme : uint64_t{0};
+}
+
 }  // namespace
 
 std::filesystem::path Logger::SegmentPath(const std::filesystem::path& base,
@@ -553,98 +588,12 @@ std::filesystem::path Logger::SegmentPath(const std::filesystem::path& base,
 
 StatusOr<uint64_t> Logger::FindHighestSegment(const std::filesystem::path& base,
                                               bool* any) {
-  *any = false;
-  const std::filesystem::path dir =
-      base.has_parent_path() ? base.parent_path() : std::filesystem::path(".");
-  const std::string prefix = base.filename().string() + ".";
-  std::error_code ec;
-  std::filesystem::directory_iterator it(dir, ec);
-  if (ec) {
-    return StatusError(StatusCode::kIOError,
-                       "Failed to scan " + dir.string() + ": " + ec.message());
-  }
-  // Segment 0 doubles as the base path (see SegmentPath), so an existing
-  // unsuffixed file means the series starts at 0 even when no suffixed
-  // segment exists yet.
-  uint64_t highest = 0;
-  if (std::filesystem::exists(base, ec) && !ec) {
-    *any = true;
-  }
-  ec.clear();
-  for (const std::filesystem::directory_entry& entry : it) {
-    if (ec) {
-      return StatusError(
-          StatusCode::kIOError,
-          "Failed to scan " + dir.string() + ": " + ec.message());
-    }
-    const std::string name = entry.path().filename().string();
-    if (!name.starts_with(prefix)) {
-      continue;
-    }
-    uint64_t index = 0;
-    if (!ParseSegmentSuffix(name, &index)) {
-      continue;
-    }
-    const bool regular = entry.is_regular_file(ec);
-    if (ec) {
-      return StatusError(
-          StatusCode::kIOError,
-          "Failed to inspect " + entry.path().string() + ": " + ec.message());
-    }
-    if (!regular) {
-      continue;
-    }
-    *any = true;
-    highest = std::max(highest, index);
-  }
-  return highest;
+  return FindSegmentExtreme(base, /*find_highest=*/true, any);
 }
 
 StatusOr<uint64_t> Logger::FindLowestSegment(const std::filesystem::path& base,
                                              bool* any) {
-  *any = false;
-  const std::filesystem::path dir =
-      base.has_parent_path() ? base.parent_path() : std::filesystem::path(".");
-  const std::string prefix = base.filename().string() + ".";
-  std::error_code ec;
-  std::filesystem::directory_iterator it(dir, ec);
-  if (ec) {
-    return StatusError(StatusCode::kIOError,
-                       "Failed to scan " + dir.string() + ": " + ec.message());
-  }
-  uint64_t lowest = std::numeric_limits<uint64_t>::max();
-  if (std::filesystem::exists(base, ec) && !ec) {
-    *any = true;
-    lowest = 0;
-  }
-  ec.clear();
-  for (const std::filesystem::directory_entry& entry : it) {
-    if (ec) {
-      return StatusError(
-          StatusCode::kIOError,
-          "Failed to scan " + dir.string() + ": " + ec.message());
-    }
-    const std::string name = entry.path().filename().string();
-    if (!name.starts_with(prefix)) {
-      continue;
-    }
-    uint64_t index = 0;
-    if (!ParseSegmentSuffix(name, &index)) {
-      continue;
-    }
-    const bool regular = entry.is_regular_file(ec);
-    if (ec) {
-      return StatusError(
-          StatusCode::kIOError,
-          "Failed to inspect " + entry.path().string() + ": " + ec.message());
-    }
-    if (!regular) {
-      continue;
-    }
-    *any = true;
-    lowest = std::min(lowest, index);
-  }
-  return *any ? lowest : uint64_t{0};
+  return FindSegmentExtreme(base, /*find_highest=*/false, any);
 }
 
 // A database written before WAL segmentation keeps one `<name>.log` byte
@@ -706,37 +655,22 @@ Status Logger::MigrateLegacyLog(const std::filesystem::path& base,
     size_t done = 0;
     while (done < want) {
       const size_t to_read = std::min<size_t>(want - done, chunk.size());
-      ssize_t n = 0;
-      do {
-        n = platform::Pread(src, chunk.data(), to_read,
-                            static_cast<int64_t>(offset + done));
-      } while (n < 0 && errno == EINTR);
-      if (n <= 0) {
+      if (platform::PreadAll(src, chunk.data(), to_read,
+                             static_cast<int64_t>(offset + done)) != 0) {
         platform::CloseFile(dst);
         close_src();
         return StatusError(StatusCode::kIOError,
                            "Failed to read legacy log " + base.string());
       }
-      size_t written = 0;
-      const auto chunk_size = static_cast<size_t>(n);
-      while (written < chunk_size) {
-        const ssize_t w =
-            platform::Write(dst, chunk.data() + written, chunk_size - written);
-        if (w < 0) {
-          if (errno == EINTR) {
-            continue;
-          }
-          platform::CloseFile(dst);
-          close_src();
-          return StatusError(
-              StatusCode::kIOError,
-              "Failed to write WAL segment " +
-                  SegmentPath(base, index).string() + ": " +
-                  std::string(::tinylamb::platform::StrError(errno)));
-        }
-        written += static_cast<size_t>(w);
+      if (platform::WriteAll(dst, chunk.data(), to_read) != 0) {
+        const int saved = errno;
+        platform::CloseFile(dst);
+        close_src();
+        return ErrnoIoError("Failed to write WAL segment " +
+                                SegmentPath(base, index).string() + ": ",
+                            saved);
       }
-      done += static_cast<size_t>(n);
+      done += to_read;
     }
     if (FdataSync(dst) != 0) {
       platform::CloseFile(dst);
@@ -1280,9 +1214,10 @@ int Logger::WriteFixedTail(size_t logical_end) {
   }
   const uint64_t generation = footer_generation_ + 1;
   const auto bytes = EncodeTail(current_segment_, generation, logical_end);
-  if (PwriteAll(dst_, bytes.data(), bytes.size(),
-                static_cast<int64_t>(segment_size_ + ((generation % 2) *
-                                                      kTailSlotBytes))) != 0) {
+  if (platform::PwriteAll(
+          dst_, bytes.data(), bytes.size(),
+          static_cast<int64_t>(segment_size_ +
+                               ((generation % 2) * kTailSlotBytes))) != 0) {
     return -1;
   }
   footer_generation_ = generation;

@@ -3148,39 +3148,13 @@ TEST_F(TableTest, LstableBridgeTracksColumnarBudgetAndHandlesTightLimit) {
     std::shared_ptr<const LSTableStore> store =
         BuildLSTableStore(ro.txn_, *tbl);
     ASSERT_NE(store, nullptr);
-    const size_t after_store = budget.ColumnarUsed();
-    EXPECT_GT(after_store, baseline);
+    EXPECT_GT(budget.ColumnarUsed(), baseline);
 
-    std::shared_ptr<const PaxChunk> pax =
-        store->GetOrBuildFullPaxChunk(tbl->GetSchema());
-    ASSERT_NE(pax, nullptr);
-    EXPECT_GT(budget.ColumnarUsed(), after_store);
-
-    pax.reset();
     store.reset();
     tbl->SetLSTableStore(nullptr);
     tbl->SetProjectedLSTableStore(nullptr);
     static_cast<void>(tbl->EvictIdleColumnarHeadroom(size_t{1} << 30));
   }
-  EXPECT_EQ(budget.ColumnarUsed(), baseline);
-
-  std::shared_ptr<const LSTableStore> store = BuildLSTableStore(ro.txn_, *tbl);
-  ASSERT_NE(store, nullptr);
-  {
-    ScopedColumnarLimit tight(budget.ColumnarUsed() + 256);
-    std::shared_ptr<const PaxChunk> failed_pax =
-        store->GetOrBuildFullPaxChunk(tbl->GetSchema());
-    EXPECT_EQ(failed_pax, nullptr);
-  }
-  std::shared_ptr<const PaxChunk> recovered_pax =
-      store->GetOrBuildFullPaxChunk(tbl->GetSchema());
-  EXPECT_NE(recovered_pax, nullptr);
-
-  recovered_pax.reset();
-  store.reset();
-  tbl->SetLSTableStore(nullptr);
-  tbl->SetProjectedLSTableStore(nullptr);
-  static_cast<void>(tbl->EvictIdleColumnarHeadroom(size_t{1} << 30));
   EXPECT_EQ(budget.ColumnarUsed(), baseline);
 
   {
@@ -3192,6 +3166,13 @@ TEST_F(TableTest, LstableBridgeTracksColumnarBudgetAndHandlesTightLimit) {
     tbl->SetProjectedLSTableStore(nullptr);
     static_cast<void>(tbl->EvictIdleColumnarHeadroom(size_t{1} << 30));
   }
+  std::shared_ptr<const LSTableStore> recovered_store =
+      BuildLSTableStore(ro.txn_, *tbl);
+  EXPECT_NE(recovered_store, nullptr);
+  recovered_store.reset();
+  tbl->SetLSTableStore(nullptr);
+  tbl->SetProjectedLSTableStore(nullptr);
+  static_cast<void>(tbl->EvictIdleColumnarHeadroom(size_t{1} << 30));
   EXPECT_EQ(budget.ColumnarUsed(), baseline);
   ASSERT_SUCCESS(ro.PreCommit());
 }

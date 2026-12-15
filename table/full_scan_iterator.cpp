@@ -138,6 +138,104 @@ bool CanStreamStub(const Transaction& txn, const Page& page) {
          !txn.HasPageVersionChains(page.PageID());
 }
 
+Status CheckBatchTimeout(const Transaction* txn) {
+  Status ts = Status::kSuccess;
+  if (txn != nullptr && txn->HasStatementTimeout()) {
+    ts = txn->CheckStatementTimeout();
+  }
+  if (ts == Status::kSuccess) {
+    ts = Transaction::CheckThreadStatementTimeout();
+  }
+  return ts;
+}
+
+bool AppendBatchVarcharSingle(std::string_view sv,
+                              std::vector<uint8_t>& dst_bytes,
+                              std::vector<uint32_t>& dst_ends,
+                              Status* status_out) {
+  if (sv.size() > std::numeric_limits<uint32_t>::max() - dst_bytes.size()) {
+    *status_out = StatusError(StatusCode::kTooBigData,
+                              "batch varchar bytes exceed uint32 offset");
+    return false;
+  }
+  if (!sv.empty()) {
+    dst_bytes.insert(dst_bytes.end(), sv.data(), sv.data() + sv.size());
+  }
+  dst_ends.push_back(static_cast<uint32_t>(dst_bytes.size()));
+  return true;
+}
+
+bool MatchesIntRuntimeFilter(const RuntimeFilterGroup* rf,
+                             int64_t key) noexcept {
+  if (rf->has_dense_bits()) {
+    const auto lo_u = static_cast<uint64_t>(rf->Lo());
+    const uint64_t span_u = static_cast<uint64_t>(rf->Hi()) - lo_u;
+    const uint64_t off = static_cast<uint64_t>(key) - lo_u;
+    return off <= span_u &&
+           ((rf->dense_bits_data()[off >> 6] >> (off & 63)) & uint64_t{1}) != 0;
+  }
+  if (rf->IsInlineBlockedBloom()) {
+    if (rf->has_bounds() && (key < rf->Lo() || key > rf->Hi())) {
+      return false;
+    }
+    const uint64_t h = BlockedBloomRuntimeFilter::MixKey(key);
+    const uint64_t w =
+        rf->BlockedBloomWords()[(h >> 32U) & rf->BlockedBloomMask()];
+    const uint64_t m = BlockedBloomRuntimeFilter::WordMask(h);
+    return (w & m) == m;
+  }
+  return !rf->Reject(key);
+}
+
+bool AppendColumnarVarcharSpan(std::span<const uint8_t> src_bytes,
+                               std::span<const uint32_t> src_ends_all,
+                               uint32_t r0, size_t take,
+                               std::vector<uint8_t>& dst_bytes,
+                               std::vector<uint32_t>& dst_ends,
+                               Status* status_out) {
+  if (src_ends_all.size() < r0 + take) {
+    *status_out = StatusError(StatusCode::kCorrupt,
+                              "columnar VARCHAR ends are incomplete");
+    return false;
+  }
+  const uint32_t src_byte_begin = r0 == 0 ? 0U : src_ends_all[r0 - 1];
+  const uint32_t src_byte_end = src_ends_all[r0 + take - 1];
+  if (src_byte_end < src_byte_begin || src_byte_end > src_bytes.size()) {
+    *status_out = StatusError(StatusCode::kCorrupt,
+                              "columnar VARCHAR offsets are out of range");
+    return false;
+  }
+  uint32_t prev_end = src_byte_begin;
+  for (size_t r = 0; r < take; ++r) {
+    const uint32_t end_r = src_ends_all[r0 + r];
+    if (end_r < prev_end || end_r > src_byte_end) {
+      *status_out = StatusError(StatusCode::kCorrupt,
+                                "columnar VARCHAR offsets are non-monotonic");
+      return false;
+    }
+    prev_end = end_r;
+  }
+  const uint32_t copy_len = src_byte_end - src_byte_begin;
+  if (dst_bytes.size() > std::numeric_limits<uint32_t>::max() - copy_len) {
+    *status_out = StatusError(StatusCode::kTooBigData,
+                              "batch varchar bytes exceed uint32 offset");
+    return false;
+  }
+  const auto dst_base = static_cast<uint32_t>(dst_bytes.size());
+  if (copy_len > 0) {
+    dst_bytes.insert(dst_bytes.end(), src_bytes.data() + src_byte_begin,
+                     src_bytes.data() + src_byte_end);
+  }
+  const uint32_t* __restrict src_ends = src_ends_all.data() + r0;
+  const size_t old_ends = dst_ends.size();
+  dst_ends.resize(old_ends + take);
+  uint32_t* __restrict out_ends = dst_ends.data() + old_ends;
+  for (size_t r = 0; r < take; ++r) {
+    out_ends[r] = dst_base + (src_ends[r] - src_byte_begin);
+  }
+  return true;
+}
+
 }  // namespace
 
 struct FullScanIterator::StubBlockCache {
@@ -151,6 +249,10 @@ struct FullScanIterator::StubBlockCache {
   bool has_sparse_cols{false};
   const TlcsFile* read_ctx_owner{nullptr};
   TlcsFile::MmapReadContext read_ctx;
+};
+
+struct LSTableLazyTransient {
+  std::vector<std::unique_ptr<LSTableLazyDecodedBlock>> transient;
 };
 
 FullScanIterator::~FullScanIterator() {
@@ -1156,13 +1258,7 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
     // so it must check the statement budget on its own cadence (same 256-step
     // rule) instead of letting a large batch run without a timeout check.
     if ((++advance_steps_ & 255U) == 0) {
-      Status ts = Status::kSuccess;
-      if (txn_ != nullptr && txn_->HasStatementTimeout()) {
-        ts = txn_->CheckStatementTimeout();
-      }
-      if (ts == Status::kSuccess) {
-        ts = Transaction::CheckThreadStatementTimeout();
-      }
+      const Status ts = CheckBatchTimeout(txn_);
       if (ts != Status::kSuccess) {
         status_ = ts;
         pos_.page_id = ~0ULL;
@@ -1297,37 +1393,7 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
               uint64_t ebits = 0;
               std::memcpy(&ebits, row_base + e_off, sizeof(uint64_t));
               const auto ekey = static_cast<int64_t>(TINYLAMB_BSWAP64(ebits));
-              if (erf.group->has_dense_bits()) {
-                const auto lo_u = static_cast<uint64_t>(erf.group->Lo());
-                const uint64_t span_u =
-                    static_cast<uint64_t>(erf.group->Hi()) - lo_u;
-                const uint64_t off = static_cast<uint64_t>(ekey) - lo_u;
-                if (off > span_u ||
-                    ((erf.group->dense_bits_data()[off >> 6] >> (off & 63)) &
-                     uint64_t{1}) == 0) {
-                  ++erf.pending_rejected;
-                  extra_rejected = true;
-                  break;
-                }
-              } else if (erf.group->IsInlineBlockedBloom()) {
-                if (erf.group->has_bounds() &&
-                    (ekey < erf.group->Lo() || ekey > erf.group->Hi())) {
-                  ++erf.pending_rejected;
-                  extra_rejected = true;
-                  break;
-                }
-                const uint64_t h = BlockedBloomRuntimeFilter::MixKey(ekey);
-                const uint64_t w =
-                    erf.group
-                        ->BlockedBloomWords()[(h >> 32U) &
-                                              erf.group->BlockedBloomMask()];
-                const uint64_t m = BlockedBloomRuntimeFilter::WordMask(h);
-                if ((w & m) != m) {
-                  ++erf.pending_rejected;
-                  extra_rejected = true;
-                  break;
-                }
-              } else if (erf.group->Reject(ekey)) {
+              if (!MatchesIntRuntimeFilter(erf.group, ekey)) {
                 ++erf.pending_rejected;
                 extra_rejected = true;
                 break;
@@ -1752,6 +1818,7 @@ void FullScanIterator::AddExtraRuntimeFilter(const RuntimeFilterGroup* group,
   }
   extra_runtime_filters_.push_back(
       ExtraRuntimeFilter{.group = accepted, .column = column});
+  RefreshLSTableStoreForFilterColumns();
   ReseekWithRuntimeFilters();
 }
 
@@ -1828,14 +1895,20 @@ void FullScanIterator::AddVarcharRuntimeFilter(const RuntimeFilterGroup* group,
   }
   varchar_runtime_filters_.push_back(
       ExtraRuntimeFilter{.group = group, .column = column});
+  RefreshLSTableStoreForFilterColumns();
   if (EnforcesVarcharRuntimeFilters()) {
     ReseekWithRuntimeFilters();
   }
 }
 
 bool FullScanIterator::EnforcesVarcharRuntimeFilters() const noexcept {
-  return lstable_store_ != nullptr ||
-         stub_block_idx_ != LSTableStore::kInvalidBlockIndex;
+  if (lstable_store_ != nullptr) {
+    return std::ranges::all_of(varchar_runtime_filters_,
+                               [&](const ExtraRuntimeFilter& vf) {
+                                 return lstable_store_->HasColumn(vf.column);
+                               });
+  }
+  return stub_block_idx_ != LSTableStore::kInvalidBlockIndex;
 }
 
 void FullScanIterator::AddCompositeRuntimeFilter(
@@ -1863,14 +1936,22 @@ void FullScanIterator::AddCompositeRuntimeFilter(
       .columns = columns,
       .case_insensitive = case_insensitive,
   });
+  RefreshLSTableStoreForFilterColumns();
   if (EnforcesCompositeRuntimeFilters()) {
     ReseekWithRuntimeFilters();
   }
 }
 
 bool FullScanIterator::EnforcesCompositeRuntimeFilters() const noexcept {
-  return lstable_store_ != nullptr ||
-         stub_block_idx_ != LSTableStore::kInvalidBlockIndex;
+  if (lstable_store_ != nullptr) {
+    return std::ranges::all_of(
+        composite_runtime_filters_, [&](const CompositeRuntimeFilter& cf) {
+          return std::ranges::all_of(cf.columns, [&](slot_t col) {
+            return lstable_store_->HasColumn(col);
+          });
+        });
+  }
+  return stub_block_idx_ != LSTableStore::kInvalidBlockIndex;
 }
 
 void FullScanIterator::SetRuntimeFilter(const RuntimeFilterGroup* group,
@@ -1890,6 +1971,7 @@ void FullScanIterator::SetRuntimeFilter(const RuntimeFilterGroup* group,
     key_column_ = runtime_filter_column_;
     key_filter_ = nullptr;
     key_peek_built_ = false;
+    RefreshLSTableStoreForFilterColumns();
   }
   if (runtime_filter_ != nullptr || prev_filter != nullptr) {
     ReseekWithRuntimeFilters();
@@ -1912,7 +1994,7 @@ void FullScanIterator::ReseekWithRuntimeFilters() {
     return;
   }
   if (lstable_store_ != nullptr) {
-    SeekLSTableRow();
+    SeekLSTableRow(/*force_zone_maps=*/true);
     return;
   }
   if (!lock_rows_ && stub_block_idx_ != LSTableStore::kInvalidBlockIndex) {
@@ -1945,6 +2027,83 @@ void FullScanIterator::ReseekWithRuntimeFilters() {
   SeekVisibleRow();
 }
 
+std::vector<slot_t> FullScanIterator::CollectNeededLSTableColumns() const {
+  std::vector<slot_t> cols;
+  if (projection_.has_value()) {
+    cols.insert(cols.end(), projection_->begin(), projection_->end());
+  }
+  if (key_column_.has_value()) {
+    cols.push_back(*key_column_);
+  }
+  if (peek_compares_ != nullptr) {
+    for (const IntegerPeekCompare& pred : *peek_compares_) {
+      cols.push_back(pred.column);
+    }
+  }
+  for (const ExtraRuntimeFilter& filter : extra_runtime_filters_) {
+    cols.push_back(filter.column);
+  }
+  for (const ExtraRuntimeFilter& vf : varchar_runtime_filters_) {
+    cols.push_back(vf.column);
+  }
+  for (const CompositeRuntimeFilter& cf : composite_runtime_filters_) {
+    cols.insert(cols.end(), cf.columns.begin(), cf.columns.end());
+  }
+  return cols;
+}
+
+bool FullScanIterator::AllRequiredLSTableColumnsPresent(
+    const LSTableStore& store) const {
+  const slot_t col_count = table_->GetSchema().ColumnCount();
+  if (!projection_.has_value()) {
+    if (store.loaded_columns.empty()) {
+      return true;
+    }
+    for (slot_t c = 0; c < col_count; ++c) {
+      if (!store.HasColumn(c)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  for (const slot_t c : CollectNeededLSTableColumns()) {
+    if (c >= col_count || !store.HasColumn(c)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void FullScanIterator::RefreshLSTableStoreForFilterColumns() {
+  if (lstable_store_ == nullptr || table_ == nullptr || txn_ == nullptr) {
+    return;
+  }
+  if (AllRequiredLSTableColumnsPresent(*lstable_store_)) {
+    return;
+  }
+  std::vector<slot_t> req_cols = CollectNeededLSTableColumns();
+  std::shared_ptr<const LSTableStore> store =
+      GetOrBuildLSTableStore(*txn_, *table_, /*allow_lazy_build=*/false,
+                             projection_.has_value() ? &req_cols : nullptr,
+                             /*allow_block_lazy=*/true);
+  if (store == nullptr ||
+      store->layout_generation != lstable_store_->layout_generation ||
+      store->first_pid != lstable_store_->first_pid ||
+      store->blocks.size() != lstable_store_->blocks.size() ||
+      !AllRequiredLSTableColumnsPresent(*store)) {
+    return;
+  }
+  if (pages_.has_value()) {
+    for (const page_id_t pid : *pages_) {
+      if (store->FindBlock(pid) == nullptr) {
+        return;
+      }
+    }
+  }
+  lstable_store_ = std::move(store);
+  ResetLSTableLazyCache(SIZE_MAX);
+}
+
 bool FullScanIterator::TryInitLSTableScan() {
   if (table_ == nullptr || txn_ == nullptr || lock_rows_ || txn_->IsFailed() ||
       table_->RowsRewrittenInPlace()) {
@@ -1953,11 +2112,19 @@ bool FullScanIterator::TryInitLSTableScan() {
   if (projection_.has_value() && RowPlan() == nullptr) {
     return false;
   }
-  std::shared_ptr<const LSTableStore> store =
-      GetOrBuildLSTableStore(*txn_, *table_, /*allow_lazy_build=*/false);
+  std::vector<slot_t> req_cols;
+  const std::vector<slot_t>* req_proj = nullptr;
+  if (projection_.has_value()) {
+    req_cols = CollectNeededLSTableColumns();
+    req_proj = &req_cols;
+  }
+  std::shared_ptr<const LSTableStore> store = GetOrBuildLSTableStore(
+      *txn_, *table_, /*allow_lazy_build=*/false, req_proj,
+      /*allow_block_lazy=*/true);
   if (store == nullptr ||
       store->layout_generation != table_->LayoutGeneration() ||
-      store->first_pid != table_->FirstPageId()) {
+      store->first_pid != table_->FirstPageId() ||
+      !AllRequiredLSTableColumnsPresent(*store)) {
     return false;
   }
   if (store->uncommitted_owner_txn != 0) {
@@ -1989,6 +2156,8 @@ bool FullScanIterator::TryInitLSTableScan() {
   lstable_page_cursor_ = 0;
   lstable_row_cursor_ = 0;
   lstable_row_materialized_ = true;
+  lstable_lazy_cols_.assign(table_->GetSchema().ColumnCount(), nullptr);
+  ResetLSTableLazyCache(SIZE_MAX);
   SeekLSTableRow();
   return true;
 }
@@ -2009,20 +2178,28 @@ const LSTablePageBlock* FullScanIterator::CurrentLSTableBlock() const noexcept {
   return &lstable_store_->blocks[lstable_page_cursor_];
 }
 
-bool FullScanIterator::LSTableRowMatches(const LSTablePageBlock& blk,
-                                         uint32_t row) const noexcept {
+size_t FullScanIterator::FillExtraZoneMaps(
+    std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 8>* out)
+    const noexcept {
+  const size_t n_extra = std::min(extra_runtime_filters_.size(), out->size());
+  for (size_t ei = 0; ei < n_extra; ++ei) {
+    (*out)[ei] = {extra_runtime_filters_[ei].column,
+                  extra_runtime_filters_[ei].group};
+  }
+  return n_extra;
+}
+
+template <typename ColResolver>
+bool FullScanIterator::MatchColumnarRow(
+    uint32_t row, ColResolver&& resolve_col) const noexcept {
   if ((runtime_filter_ != nullptr || key_filter_ != nullptr) &&
       key_column_.has_value()) {
-    const slot_t col_idx = *key_column_;
-    if (!blk.columns.Contains(col_idx)) {
+    const auto* col = resolve_col(*key_column_);
+    if (col == nullptr || col->IsNull(row) ||
+        (col->type != ValueType::kInt64 && col->type != ValueType::kDate)) {
       return false;
     }
-    const LSTableColumnBlock& col = blk.columns[col_idx];
-    if (col.IsNull(row) ||
-        (col.type != ValueType::kInt64 && col.type != ValueType::kDate)) {
-      return false;
-    }
-    const int64_t key = col.IntAt(row);
+    const int64_t key = col->IntAt(row);
     const bool rejected = runtime_filter_ != nullptr
                               ? runtime_filter_->Reject(key)
                               : !key_filter_->contains(key);
@@ -2034,53 +2211,56 @@ bool FullScanIterator::LSTableRowMatches(const LSTablePageBlock& blk,
     }
   }
   for (const ExtraRuntimeFilter& filter : extra_runtime_filters_) {
-    if (!blk.columns.Contains(filter.column)) {
-      return false;
-    }
-    const LSTableColumnBlock& col = blk.columns[filter.column];
-    if (col.IsNull(row) ||
-        (col.type != ValueType::kInt64 && col.type != ValueType::kDate) ||
-        filter.group->Reject(col.IntAt(row))) {
+    const auto* col = resolve_col(filter.column);
+    if (col == nullptr || col->IsNull(row) ||
+        (col->type != ValueType::kInt64 && col->type != ValueType::kDate) ||
+        filter.group->Reject(col->IntAt(row))) {
       ++filter.pending_rejected;
       return false;
     }
   }
   for (const ExtraRuntimeFilter& vf : varchar_runtime_filters_) {
-    if (!blk.columns.Contains(vf.column)) {
-      return false;
+    if (lstable_store_ != nullptr && !lstable_store_->HasColumn(vf.column)) {
+      continue;
     }
-    const LSTableColumnBlock& col = blk.columns[vf.column];
-    if (col.IsNull(row) || col.type != ValueType::kVarChar ||
-        vf.group->RejectString(col.VarcharAt(row))) {
+    const auto* col = resolve_col(vf.column);
+    if (col == nullptr || col->IsNull(row) ||
+        col->type != ValueType::kVarChar ||
+        vf.group->RejectString(col->VarcharAt(row))) {
       ++vf.pending_rejected;
       return false;
     }
   }
   for (const CompositeRuntimeFilter& cf : composite_runtime_filters_) {
+    if (lstable_store_ != nullptr &&
+        !std::ranges::all_of(cf.columns, [&](slot_t col) {
+          return lstable_store_->HasColumn(col);
+        })) {
+      continue;
+    }
     composite_tuple_scratch_.clear();
     bool any_null = false;
     bool oom_fail_open = false;
     for (size_t i = 0; i < cf.columns.size(); ++i) {
-      const slot_t c = cf.columns[i];
-      if (!blk.columns.Contains(c)) {
+      const auto* col = resolve_col(cf.columns[i]);
+      if (col == nullptr) {
         ++cf.pending_rejected;
         return false;
       }
-      const LSTableColumnBlock& col = blk.columns[c];
-      if (col.IsNull(row)) {
+      if (col->IsNull(row)) {
         any_null = true;
         break;
       }
-      if (col.type != ValueType::kInt64 && col.type != ValueType::kDate &&
-          col.type != ValueType::kVarChar) {
+      if (col->type != ValueType::kInt64 && col->type != ValueType::kDate &&
+          col->type != ValueType::kVarChar) {
         ++cf.pending_rejected;
         return false;
       }
       try {
-        if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
-          AppendTupleKeyInt64(&composite_tuple_scratch_, col.IntAt(row));
+        if (col->type == ValueType::kInt64 || col->type == ValueType::kDate) {
+          AppendTupleKeyInt64(&composite_tuple_scratch_, col->IntAt(row));
         } else {
-          AppendTupleKeyString(&composite_tuple_scratch_, col.VarcharAt(row),
+          AppendTupleKeyString(&composite_tuple_scratch_, col->VarcharAt(row),
                                cf.case_insensitive[i] != 0);
         }
       } catch (...) {
@@ -2100,21 +2280,338 @@ bool FullScanIterator::LSTableRowMatches(const LSTablePageBlock& blk,
   }
   if (peek_compares_ != nullptr && !peek_compares_->empty()) {
     for (const IntegerPeekCompare& pred : *peek_compares_) {
-      if (!blk.columns.Contains(pred.column)) {
+      const auto* col = resolve_col(pred.column);
+      if (col == nullptr || col->IsNull(row) ||
+          (col->type != ValueType::kInt64 && col->type != ValueType::kDate)) {
         return false;
       }
-      const LSTableColumnBlock& col = blk.columns[pred.column];
-      if (col.IsNull(row) ||
-          (col.type != ValueType::kInt64 && col.type != ValueType::kDate)) {
-        return false;
-      }
-      if (!MatchIntegerCompare(col.IntAt(row), pred.op, pred.constant,
-                               col.is_unsigned)) {
+      if (!MatchIntegerCompare(col->IntAt(row), pred.op, pred.constant,
+                               col->is_unsigned)) {
         return false;
       }
     }
   }
   return true;
+}
+
+template <typename ColResolver>
+void FullScanIterator::MaterializeColumnarRow(std::span<const slot_t> cols,
+                                              uint32_t row,
+                                              ColResolver&& resolve_col) const {
+  current_row_.values_.resize(cols.size());
+  for (size_t k = 0; k < cols.size(); ++k) {
+    const slot_t col_idx = cols[k];
+    const auto& col = *resolve_col(col_idx);
+    if (col.IsNull(row)) {
+      current_row_.values_[k] = Value();
+      continue;
+    }
+    switch (col.type) {
+      case ValueType::kInt64:
+        current_row_.values_[k] = Value(col.IntAt(row));
+        if (col.is_unsigned) {
+          current_row_.values_[k].SetUnsigned();
+        }
+        break;
+      case ValueType::kDate:
+        current_row_.values_[k] = Value::DateFromDays(col.IntAt(row));
+        break;
+      case ValueType::kDouble: {
+        double d = 0.0;
+        const int64_t bits = col.IntAt(row);
+        std::memcpy(&d, &bits, sizeof(d));
+        current_row_.values_[k] = Value(d);
+        break;
+      }
+      case ValueType::kVarChar: {
+        const std::string_view sv = col.VarcharAt(row);
+        local_materialized_varchar_bytes_ += sv.size();
+        current_row_.values_[k] = Value(std::string(sv));
+        if (col_idx < table_->schema_.ColumnCount()) {
+          const Column& sc = table_->schema_.GetColumn(col_idx);
+          if (sc.GetCollation() != 0) {
+            current_row_.values_[k].SetCollation(sc.GetCollation());
+          } else if (sc.IsInterval()) {
+            current_row_.values_[k].SetInterval();
+          }
+        }
+        break;
+      }
+      case ValueType::kBytes: {
+        const std::string_view sv = col.VarcharAt(row);
+        local_materialized_varchar_bytes_ += sv.size();
+        current_row_.values_[k] = Value::Bytes(sv);
+        if (col_idx < table_->schema_.ColumnCount() &&
+            table_->schema_.GetColumn(col_idx).IsVector()) {
+          current_row_.values_[k].SetVector();
+        }
+        break;
+      }
+      default:
+        current_row_.values_[k] = Value();
+        break;
+    }
+  }
+  ++local_materialized_rows_;
+  if (local_materialized_rows_ >= kMaterializeFlushThreshold) {
+    FlushMaterializeTelemetry();
+  }
+}
+
+template <typename ColResolver, typename SingleByteFn>
+bool FullScanIterator::EmitColumnarDense(TypedCellBatch* batch,
+                                         size_t count_offset, uint32_t r0,
+                                         size_t take, ColResolver&& resolve_col,
+                                         SingleByteFn&& single_byte_fn) {
+  const size_t stride = batch->stride;
+  const size_t kept_count = typed_keep_slots_.size();
+  std::memset(batch->nulls.data() + (count_offset * stride), 0, take * stride);
+  for (size_t k = 0; k < kept_count; ++k) {
+    const auto& col = resolve_col(typed_keep_slots_[k]);
+    const size_t vslot = typed_varchar_slot_[k];
+    if (vslot == SIZE_MAX) {
+      if (stride == 1) {
+        col.MaterializeIntSlice(r0, take, batch->cells.data() + count_offset);
+      } else if (col.HasRawIntCells()) {
+        const int64_t* __restrict src = col.int_cells + r0;
+        int64_t* __restrict dst =
+            batch->cells.data() + (count_offset * stride) + k;
+        for (size_t r = 0; r < take; ++r) {
+          dst[r * stride] = src[r];
+        }
+      } else {
+        int64_t* __restrict dst =
+            batch->cells.data() + (count_offset * stride) + k;
+        for (size_t r = 0; r < take; ++r) {
+          dst[r * stride] = col.IntAt(r0 + r);
+        }
+      }
+      continue;
+    }
+    auto& dst_bytes = batch->varchar_bytes[vslot];
+    auto& dst_ends = batch->varchar_ends[vslot];
+    if (single_byte_fn(col, r0, take, dst_bytes, dst_ends)) {
+      if (!status_.ok()) {
+        return false;
+      }
+      continue;
+    }
+    if (col.UseRawVarCharBulk(r0 + take)) {
+      if (!AppendColumnarVarcharSpan(col.RawVarCharBytes(),
+                                     col.RawVarCharEnds(), r0, take, dst_bytes,
+                                     dst_ends, &status_)) {
+        return false;
+      }
+    } else {
+      for (size_t r = 0; r < take; ++r) {
+        if (!AppendBatchVarcharSingle(col.VarcharAt(r0 + r), dst_bytes,
+                                      dst_ends, &status_)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+template <typename ColResolver, typename SingleByteFn>
+bool FullScanIterator::EmitColumnarSparse(
+    TypedCellBatch* batch, size_t count_offset, const uint32_t* match_rows,
+    size_t n_match, ColResolver&& resolve_col, SingleByteFn&& single_byte_fn) {
+  const size_t stride = batch->stride;
+  const size_t kept_count = typed_keep_slots_.size();
+  std::memset(batch->nulls.data() + (count_offset * stride), 0,
+              n_match * stride);
+  for (size_t k = 0; k < kept_count; ++k) {
+    const auto& col = resolve_col(typed_keep_slots_[k]);
+    const size_t vslot = typed_varchar_slot_[k];
+    if (vslot == SIZE_MAX) {
+      int64_t* __restrict dst =
+          batch->cells.data() + (count_offset * stride) + k;
+      if (col.HasRawIntCells()) {
+        const int64_t* __restrict src = col.int_cells;
+        for (size_t i = 0; i < n_match; ++i) {
+          dst[i * stride] = src[match_rows[i]];
+        }
+      } else {
+        for (size_t i = 0; i < n_match; ++i) {
+          dst[i * stride] = col.IntAt(match_rows[i]);
+        }
+      }
+      continue;
+    }
+    auto& dst_bytes = batch->varchar_bytes[vslot];
+    auto& dst_ends = batch->varchar_ends[vslot];
+    if (single_byte_fn(col, match_rows, n_match, dst_bytes, dst_ends)) {
+      if (!status_.ok()) {
+        return false;
+      }
+      continue;
+    }
+    for (size_t i = 0; i < n_match; ++i) {
+      if (!AppendBatchVarcharSingle(col.VarcharAt(match_rows[i]), dst_bytes,
+                                    dst_ends, &status_)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+template <typename ColResolver, typename PosFn>
+bool FullScanIterator::EmitColumnarRowAt(TypedCellBatch* batch,
+                                         size_t count_idx, uint32_t row,
+                                         ColResolver&& resolve_col,
+                                         PosFn&& pos_fn) {
+  const size_t stride = batch->stride;
+  const size_t base = count_idx * stride;
+  std::memset(batch->nulls.data() + base, 0, stride);
+  const size_t kept_count = typed_keep_slots_.size();
+  for (size_t k = 0; k < kept_count; ++k) {
+    const auto& col = resolve_col(typed_keep_slots_[k]);
+    const size_t vslot = typed_varchar_slot_[k];
+    if (col.IsNull(row)) {
+      batch->nulls[base + k] = 1;
+      if (vslot != SIZE_MAX) {
+        batch->varchar_ends[vslot].push_back(
+            static_cast<uint32_t>(batch->varchar_bytes[vslot].size()));
+      } else {
+        batch->cells[base + k] = 0;
+      }
+      continue;
+    }
+    if (vslot == SIZE_MAX) {
+      batch->cells[base + k] = col.IntAt(row);
+    } else if (!AppendBatchVarcharSingle(
+                   col.VarcharAt(row), batch->varchar_bytes[vslot],
+                   batch->varchar_ends[vslot], &status_)) {
+      return false;
+    }
+  }
+  if (batch->capture_positions) {
+    pos_fn(batch->positions);
+  }
+  return true;
+}
+
+size_t FullScanIterator::LSTableBlockIndex(
+    const LSTablePageBlock* blk) const noexcept {
+  if (lstable_store_ == nullptr || blk == nullptr ||
+      lstable_store_->blocks.empty()) {
+    return SIZE_MAX;
+  }
+  return static_cast<size_t>(blk - lstable_store_->blocks.data());
+}
+
+void FullScanIterator::ResetLSTableLazyCache(size_t bi) const noexcept {
+  if (lstable_lazy_transient_ != nullptr) {
+    lstable_lazy_transient_->transient.clear();
+  }
+  if (lstable_store_ != nullptr && lstable_lazy_cols_.empty()) {
+    lstable_lazy_cols_.assign(table_->GetSchema().ColumnCount(), nullptr);
+  } else {
+    std::ranges::fill(lstable_lazy_cols_, nullptr);
+  }
+  lstable_lazy_block_idx_ = bi;
+}
+
+const LSTableColumnBlock* FullScanIterator::ResolveLSTableColumn(
+    size_t bi, slot_t col) const {
+  if (lstable_store_ == nullptr || bi >= lstable_store_->blocks.size() ||
+      !lstable_store_->HasColumn(col)) {
+    return nullptr;
+  }
+  const LSTablePageBlock& blk = lstable_store_->blocks[bi];
+  if (!blk.columns.Contains(col)) {
+    return nullptr;
+  }
+  if (lstable_lazy_block_idx_ != bi) {
+    ResetLSTableLazyCache(bi);
+  }
+  if (col < lstable_lazy_cols_.size() && lstable_lazy_cols_[col] != nullptr) {
+    return lstable_lazy_cols_[col];
+  }
+  const LSTableColumnBlock* resolved = nullptr;
+  if (!lstable_store_->ColumnIsLazy(col)) {
+    resolved = &blk.columns[col];
+  } else {
+    if (lstable_lazy_transient_ == nullptr) {
+      lstable_lazy_transient_ = std::make_unique<LSTableLazyTransient>();
+    }
+    bool mem_limited = false;
+    resolved = lstable_store_->ResolveBlockColumn(
+        bi, col, &lstable_lazy_transient_->transient, &mem_limited);
+    if (resolved == nullptr) {
+      status_ =
+          mem_limited
+              ? StatusError(StatusCode::kMemoryLimitExceeded,
+                            "columnar block decode memory budget exceeded")
+              : StatusError(StatusCode::kCorrupt,
+                            "lazy columnar block decode failed");
+      return nullptr;
+    }
+  }
+  if (col < lstable_lazy_cols_.size()) {
+    lstable_lazy_cols_[col] = resolved;
+  }
+  return resolved;
+}
+
+bool FullScanIterator::ResolveLSTableColumns(
+    size_t bi, std::span<const slot_t> cols) const {
+  for (const slot_t col : cols) {
+    if (ResolveLSTableColumn(bi, col) == nullptr) {
+      if (status_.ok()) {
+        status_ = StatusError(StatusCode::kRuntimeError,
+                              "missing projected columnar block column");
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+bool FullScanIterator::ResolveLSTableFilterColumns(size_t bi) const {
+  auto resolve_opt = [&](slot_t col) -> bool {
+    return ResolveLSTableColumn(bi, col) != nullptr || status_.ok();
+  };
+  if ((runtime_filter_ != nullptr || key_filter_ != nullptr) &&
+      key_column_.has_value() && !resolve_opt(*key_column_)) {
+    return false;
+  }
+  for (const ExtraRuntimeFilter& filter : extra_runtime_filters_) {
+    if (!resolve_opt(filter.column)) {
+      return false;
+    }
+  }
+  for (const ExtraRuntimeFilter& vf : varchar_runtime_filters_) {
+    if (!resolve_opt(vf.column)) {
+      return false;
+    }
+  }
+  for (const CompositeRuntimeFilter& cf : composite_runtime_filters_) {
+    for (const slot_t col : cf.columns) {
+      if (!resolve_opt(col)) {
+        return false;
+      }
+    }
+  }
+  if (peek_compares_ != nullptr) {
+    for (const IntegerPeekCompare& pred : *peek_compares_) {
+      if (!resolve_opt(pred.column)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool FullScanIterator::LSTableRowMatches(uint32_t row) const noexcept {
+  return MatchColumnarRow(
+      row, [&](slot_t col_idx) noexcept -> const LSTableColumnBlock* {
+        return col_idx < lstable_lazy_cols_.size() ? lstable_lazy_cols_[col_idx]
+                                                   : nullptr;
+      });
 }
 
 bool FullScanIterator::LSTableBlockAllRowsMatch(
@@ -2175,12 +2672,13 @@ bool FullScanIterator::LSTableBlockAllRowsMatch(
   return true;
 }
 
-void FullScanIterator::SeekLSTableRow() {
+void FullScanIterator::SeekLSTableRow(bool force_zone_maps) {
   const ScopeExit flush_rf([this] { FlushRuntimeFilterRejections(); });
   if (lstable_store_ == nullptr) {
     pos_.page_id = ~0ULL;
     current_row_.Clear();
     lstable_row_materialized_ = true;
+    ResetLSTableLazyCache(SIZE_MAX);
     return;
   }
   const size_t total_pages =
@@ -2192,25 +2690,38 @@ void FullScanIterator::SeekLSTableRow() {
       lstable_row_cursor_ = 0;
       continue;
     }
-    if (lstable_row_cursor_ == 0) {
+    if (lstable_row_cursor_ == 0 || force_zone_maps) {
+      force_zone_maps = false;
       std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 8> extra_zm{};
-      const size_t n_extra =
-          std::min(extra_runtime_filters_.size(), extra_zm.size());
-      for (size_t ei = 0; ei < n_extra; ++ei) {
-        extra_zm[ei] = {extra_runtime_filters_[ei].column,
-                        extra_runtime_filters_[ei].group};
-      }
+      const size_t n_extra = FillExtraZoneMaps(&extra_zm);
       if (!blk->MatchesZoneMaps(peek_compares_, runtime_filter_, key_column_,
                                 std::span{extra_zm.data(), n_extra})) {
         ++lstable_page_cursor_;
+        lstable_row_cursor_ = 0;
         continue;
       }
     }
-    for (; lstable_row_cursor_ < blk->row_count; ++lstable_row_cursor_) {
-      if (LSTableRowMatches(*blk, lstable_row_cursor_)) {
-        pos_ = RowPosition(blk->page_id, blk->SlotAt(lstable_row_cursor_));
-        lstable_row_materialized_ = false;
+    if (lstable_row_cursor_ < blk->row_count &&
+        LSTableBlockAllRowsMatch(*blk)) {
+      pos_ = RowPosition(blk->page_id, blk->SlotAt(lstable_row_cursor_));
+      lstable_row_materialized_ = false;
+      return;
+    }
+    if (lstable_row_cursor_ < blk->row_count) {
+      const size_t bi = LSTableBlockIndex(blk);
+      if (!ResolveLSTableFilterColumns(bi)) {
+        pos_.page_id = ~0ULL;
+        current_row_.Clear();
+        lstable_row_materialized_ = true;
+        ResetLSTableLazyCache(SIZE_MAX);
         return;
+      }
+      for (; lstable_row_cursor_ < blk->row_count; ++lstable_row_cursor_) {
+        if (LSTableRowMatches(lstable_row_cursor_)) {
+          pos_ = RowPosition(blk->page_id, blk->SlotAt(lstable_row_cursor_));
+          lstable_row_materialized_ = false;
+          return;
+        }
       }
     }
     ++lstable_page_cursor_;
@@ -2219,6 +2730,7 @@ void FullScanIterator::SeekLSTableRow() {
   pos_.page_id = ~0ULL;
   current_row_.Clear();
   lstable_row_materialized_ = true;
+  ResetLSTableLazyCache(SIZE_MAX);
 }
 
 void FullScanIterator::EnsureLSTableRowMaterialized() const {
@@ -2237,90 +2749,157 @@ void FullScanIterator::EnsureLSTableRowMaterialized() const {
     return;
   }
   const uint32_t r = lstable_row_cursor_;
-  const size_t col_count =
-      projection_.has_value() ? projection_->size() : blk->columns.size();
-  current_row_.values_.resize(col_count);
-  for (size_t k = 0; k < col_count; ++k) {
-    const slot_t col_idx =
-        projection_.has_value() ? (*projection_)[k] : static_cast<slot_t>(k);
-    const LSTableColumnBlock& col = blk->columns[col_idx];
-    if (col.IsNull(r)) {
-      current_row_.values_[k] = Value();
-      continue;
-    }
-    switch (col.type) {
-      case ValueType::kInt64:
-        current_row_.values_[k] = Value(col.IntAt(r));
-        if (col.is_unsigned) {
-          current_row_.values_[k].SetUnsigned();
-        }
-        break;
-      case ValueType::kDate:
-        current_row_.values_[k] = Value::DateFromDays(col.IntAt(r));
-        break;
-      case ValueType::kDouble: {
-        double d = 0.0;
-        const int64_t bits = col.IntAt(r);
-        std::memcpy(&d, &bits, sizeof(d));
-        current_row_.values_[k] = Value(d);
-        break;
-      }
-      case ValueType::kVarChar: {
-        const std::string_view sv = col.VarcharAt(r);
-        local_materialized_varchar_bytes_ += sv.size();
-        current_row_.values_[k] = Value(std::string(sv));
-        if (col_idx < table_->schema_.ColumnCount()) {
-          const Column& sc = table_->schema_.GetColumn(col_idx);
-          if (sc.GetCollation() != 0) {
-            current_row_.values_[k].SetCollation(sc.GetCollation());
-          } else if (sc.IsInterval()) {
-            current_row_.values_[k].SetInterval();
-          }
-        }
-        break;
-      }
-      case ValueType::kBytes: {
-        const std::string_view sv = col.VarcharAt(r);
-        local_materialized_varchar_bytes_ += sv.size();
-        current_row_.values_[k] = Value::Bytes(sv);
-        if (col_idx < table_->schema_.ColumnCount() &&
-            table_->schema_.GetColumn(col_idx).IsVector()) {
-          current_row_.values_[k].SetVector();
-        }
-        break;
-      }
-      default:
-        current_row_.values_[k] = Value();
-        break;
+  std::vector<slot_t> all_cols;
+  if (!projection_.has_value()) {
+    all_cols.resize(blk->columns.size());
+    for (size_t c = 0; c < all_cols.size(); ++c) {
+      all_cols[c] = static_cast<slot_t>(c);
     }
   }
-  ++local_materialized_rows_;
-  if (local_materialized_rows_ >= kMaterializeFlushThreshold) {
-    FlushMaterializeTelemetry();
+  const std::span<const slot_t> cols =
+      projection_.has_value() ? std::span<const slot_t>(*projection_)
+                              : std::span<const slot_t>(all_cols);
+  const size_t bi = LSTableBlockIndex(blk);
+  if (!ResolveLSTableColumns(bi, cols)) {
+    current_row_.Clear();
+    lstable_row_materialized_ = true;
+    return;
   }
+  MaterializeColumnarRow(
+      cols, r, [&](slot_t col_idx) { return lstable_lazy_cols_[col_idx]; });
   lstable_row_materialized_ = true;
 }
+
+namespace {
+
+struct LSTableColWrapper {
+  const LSTableColumnBlock& col;
+  bool IsNull(size_t r) const noexcept { return col.IsNull(r); }
+  bool HasRawIntCells() const noexcept { return col.HasRawIntCells(); }
+  int64_t IntAt(size_t r) const noexcept { return col.IntAt(r); }
+  void MaterializeIntSlice(size_t r0, size_t cnt, int64_t* dst) const noexcept {
+    col.MaterializeIntSlice(r0, cnt, dst);
+  }
+  bool UseRawVarCharBulk(size_t) const noexcept {
+    return col.dict == nullptr ||
+           (!col.dict->active && col.dict->packed_code_bits == 0 &&
+            col.dict->wide_code_bytes == 0);
+  }
+  std::span<const uint8_t> RawVarCharBytes() const noexcept {
+    return col.VarcharBytes();
+  }
+  std::span<const uint32_t> RawVarCharEnds() const noexcept {
+    return col.VarcharEnds();
+  }
+  std::string_view VarcharAt(size_t r) const noexcept {
+    return col.VarcharAt(r);
+  }
+  const int64_t* int_cells{col.int_cells.data()};
+};
+
+struct StubColWrapper {
+  const TlcsFile::DecodedColumnChunk& col;
+  bool IsNull(size_t r) const noexcept { return col.IsNull(r); }
+  bool HasRawIntCells() const noexcept { return true; }
+  int64_t IntAt(size_t r) const noexcept { return col.IntAt(r); }
+  void MaterializeIntSlice(size_t r0, size_t cnt, int64_t* dst) const noexcept {
+    col.MaterializeIntSlice(r0, cnt, dst);
+  }
+  bool UseRawVarCharBulk(size_t min_ends) const noexcept {
+    return !col.dict_encoded && col.varchar_ends.size() >= min_ends;
+  }
+  std::span<const uint8_t> RawVarCharBytes() const noexcept {
+    return col.varchar_bytes;
+  }
+  std::span<const uint32_t> RawVarCharEnds() const noexcept {
+    return col.varchar_ends;
+  }
+  std::string_view VarcharAt(size_t r) const noexcept {
+    return col.VarcharAt(r);
+  }
+  const int64_t* int_cells{col.int_cells.data()};
+};
+
+}  // namespace
 
 size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
                                                          size_t max_rows) {
   const size_t total_pages =
       pages_.has_value() ? pages_->size() : lstable_store_->blocks.size();
-  const size_t stride = batch->stride;
-  const size_t kept_count = typed_keep_slots_.size();
   size_t count = 0;
+  auto resolve = [this](slot_t c) noexcept {
+    return LSTableColWrapper{*lstable_lazy_cols_[c]};
+  };
+  auto abort_decode = [&]() -> size_t {
+    lstable_page_cursor_ = total_pages;
+    pos_.page_id = ~0ULL;
+    current_row_.Clear();
+    lstable_row_materialized_ = true;
+    ResetLSTableLazyCache(SIZE_MAX);
+    FlushRuntimeFilterRejections();
+    batch->rows = 0;
+    return 0;
+  };
+  auto single_byte_dense = [&](const LSTableColWrapper& w, uint32_t r0,
+                               size_t take, std::vector<uint8_t>& dst_bytes,
+                               std::vector<uint32_t>& dst_ends) -> bool {
+    const auto& col = w.col;
+    if (!col.all_single_byte_varchar || col.VarcharBytes().size() < r0 + take) {
+      return false;
+    }
+    if (take > std::numeric_limits<uint32_t>::max() ||
+        dst_bytes.size() > std::numeric_limits<uint32_t>::max() - take) {
+      status_ = StatusError(StatusCode::kTooBigData,
+                            "batch varchar bytes exceed uint32 offset");
+      return true;
+    }
+    const auto dst_base = static_cast<uint32_t>(dst_bytes.size());
+    const size_t old_ends = dst_ends.size();
+    const std::span<const uint8_t> src_bytes = col.VarcharBytes();
+    dst_bytes.insert(dst_bytes.end(), src_bytes.data() + r0,
+                     src_bytes.data() + r0 + take);
+    dst_ends.resize(old_ends + take);
+    uint32_t* __restrict out_ends = dst_ends.data() + old_ends;
+    for (size_t r = 0; r < take; ++r) {
+      out_ends[r] = dst_base + static_cast<uint32_t>(r + 1);
+    }
+    return true;
+  };
+  auto single_byte_sparse = [&](const LSTableColWrapper& w,
+                                const uint32_t* match_rows, size_t n_match,
+                                std::vector<uint8_t>& dst_bytes,
+                                std::vector<uint32_t>& dst_ends) -> bool {
+    const auto& col = w.col;
+    if (!col.all_single_byte_varchar || col.VarcharBytes().empty()) {
+      return false;
+    }
+    if (n_match > std::numeric_limits<uint32_t>::max() ||
+        dst_bytes.size() > std::numeric_limits<uint32_t>::max() - n_match) {
+      status_ = StatusError(StatusCode::kTooBigData,
+                            "batch varchar bytes exceed uint32 offset");
+      return true;
+    }
+    const auto dst_base = static_cast<uint32_t>(dst_bytes.size());
+    const size_t old_ends = dst_ends.size();
+    dst_bytes.resize(dst_base + n_match);
+    dst_ends.resize(old_ends + n_match);
+    const uint8_t* __restrict src_bytes = col.VarcharBytes().data();
+    uint8_t* __restrict out_bytes = dst_bytes.data() + dst_base;
+    uint32_t* __restrict out_ends = dst_ends.data() + old_ends;
+    for (size_t i = 0; i < n_match; ++i) {
+      out_bytes[i] = src_bytes[match_rows[i]];
+      out_ends[i] = dst_base + static_cast<uint32_t>(i + 1);
+    }
+    return true;
+  };
   while (count < max_rows && lstable_page_cursor_ < total_pages) {
-    Status ts = Status::kSuccess;
-    if (txn_ != nullptr && txn_->HasStatementTimeout()) {
-      ts = txn_->CheckStatementTimeout();
-    }
-    if (ts == Status::kSuccess) {
-      ts = Transaction::CheckThreadStatementTimeout();
-    }
+    const Status ts = CheckBatchTimeout(txn_);
     if (ts != Status::kSuccess) {
       status_ = ts;
       lstable_page_cursor_ = total_pages;
       pos_.page_id = ~0ULL;
       current_row_.Clear();
+      ResetLSTableLazyCache(SIZE_MAX);
       batch->rows = count;
       return count;
     }
@@ -2332,277 +2911,98 @@ size_t FullScanIterator::DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
     }
     if (lstable_row_cursor_ == 0) {
       std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 8> extra_zm{};
-      const size_t n_extra =
-          std::min(extra_runtime_filters_.size(), extra_zm.size());
-      for (size_t ei = 0; ei < n_extra; ++ei) {
-        extra_zm[ei] = {extra_runtime_filters_[ei].column,
-                        extra_runtime_filters_[ei].group};
-      }
+      const size_t n_extra = FillExtraZoneMaps(&extra_zm);
       if (!blk->MatchesZoneMaps(peek_compares_, runtime_filter_, key_column_,
                                 std::span{extra_zm.data(), n_extra})) {
         ++lstable_page_cursor_;
         continue;
       }
     }
+    if (lstable_row_cursor_ >= blk->row_count) {
+      ++lstable_page_cursor_;
+      lstable_row_cursor_ = 0;
+      ResetLSTableLazyCache(SIZE_MAX);
+      continue;
+    }
+    const size_t bi = LSTableBlockIndex(blk);
     if (!blk->has_any_null && !batch->capture_positions &&
         LSTableBlockAllRowsMatch(*blk)) {
+      if (!ResolveLSTableColumns(bi, typed_keep_slots_)) {
+        return abort_decode();
+      }
       const uint32_t r0 = lstable_row_cursor_;
       const size_t take =
           std::min<size_t>(blk->row_count - r0, max_rows - count);
-      std::memset(batch->nulls.data() + (count * stride), 0, take * stride);
-      for (size_t k = 0; k < kept_count; ++k) {
-        const slot_t col_idx = typed_keep_slots_[k];
-        const LSTableColumnBlock& col = blk->columns[col_idx];
-        const size_t vslot = typed_varchar_slot_[k];
-        if (vslot == SIZE_MAX) {
-          if (stride == 1) {
-            col.MaterializeIntSlice(r0, take, batch->cells.data() + count);
-          } else if (col.HasRawIntCells()) {
-            const int64_t* __restrict src = col.int_cells.data() + r0;
-            int64_t* __restrict dst =
-                batch->cells.data() + (count * stride) + k;
-            for (size_t r = 0; r < take; ++r) {
-              dst[r * stride] = src[r];
-            }
-          } else {
-            int64_t* __restrict dst =
-                batch->cells.data() + (count * stride) + k;
-            for (size_t r = 0; r < take; ++r) {
-              dst[r * stride] = col.IntAt(r0 + r);
-            }
-          }
-        } else if (col.all_single_byte_varchar &&
-                   col.VarcharBytes().size() >= blk->row_count) {
-          auto& dst_bytes = batch->varchar_bytes[vslot];
-          auto& dst_ends = batch->varchar_ends[vslot];
-          if (take > std::numeric_limits<uint32_t>::max() ||
-              dst_bytes.size() > std::numeric_limits<uint32_t>::max() - take) {
-            status_ = StatusError(StatusCode::kTooBigData,
-                                  "batch varchar bytes exceed uint32 offset");
-            lstable_page_cursor_ = total_pages;
-            return 0;
-          }
-          const auto dst_base = static_cast<uint32_t>(dst_bytes.size());
-          const size_t old_ends = dst_ends.size();
-          const std::span<const uint8_t> src_bytes = col.VarcharBytes();
-          dst_bytes.insert(dst_bytes.end(), src_bytes.data() + r0,
-                           src_bytes.data() + r0 + take);
-          dst_ends.resize(old_ends + take);
-          uint32_t* __restrict out_ends = dst_ends.data() + old_ends;
-          for (size_t r = 0; r < take; ++r) {
-            out_ends[r] = dst_base + static_cast<uint32_t>(r + 1);
-          }
-        } else if (col.dict != nullptr &&
-                   (col.dict->active || col.dict->packed_code_bits != 0 ||
-                    col.dict->wide_code_bytes != 0)) {
-          auto& dst_bytes = batch->varchar_bytes[vslot];
-          auto& dst_ends = batch->varchar_ends[vslot];
-          for (size_t r = 0; r < take; ++r) {
-            const std::string_view sv = col.VarcharAt(r0 + r);
-            if (sv.size() >
-                std::numeric_limits<uint32_t>::max() - dst_bytes.size()) {
-              status_ = StatusError(StatusCode::kTooBigData,
-                                    "batch varchar bytes exceed uint32 offset");
-              lstable_page_cursor_ = total_pages;
-              return 0;
-            }
-            if (!sv.empty()) {
-              dst_bytes.insert(dst_bytes.end(), sv.begin(), sv.end());
-            }
-            dst_ends.push_back(static_cast<uint32_t>(dst_bytes.size()));
-          }
-        } else {
-          auto& dst_bytes = batch->varchar_bytes[vslot];
-          auto& dst_ends = batch->varchar_ends[vslot];
-          const std::span<const uint8_t> src_bytes = col.VarcharBytes();
-          const std::span<const uint32_t> src_ends_all = col.VarcharEnds();
-          if (src_ends_all.size() < r0 + take) {
-            status_ = StatusError(StatusCode::kCorrupt,
-                                  "LSTable VARCHAR ends are incomplete");
-            lstable_page_cursor_ = total_pages;
-            return 0;
-          }
-          const uint32_t src_byte_begin = r0 == 0 ? 0U : src_ends_all[r0 - 1];
-          const uint32_t src_byte_end = src_ends_all[r0 + take - 1];
-          if (src_byte_end < src_byte_begin ||
-              src_byte_end > src_bytes.size()) {
-            status_ = StatusError(StatusCode::kCorrupt,
-                                  "LSTable VARCHAR offsets are out of range");
-            lstable_page_cursor_ = total_pages;
-            return 0;
-          }
-          uint32_t prev_end = src_byte_begin;
-          for (size_t r = 0; r < take; ++r) {
-            const uint32_t end_r = src_ends_all[r0 + r];
-            if (end_r < prev_end || end_r > src_byte_end) {
-              status_ =
-                  StatusError(StatusCode::kCorrupt,
-                              "LSTable VARCHAR offsets are non-monotonic");
-              lstable_page_cursor_ = total_pages;
-              return 0;
-            }
-            prev_end = end_r;
-          }
-          const uint32_t copy_len = src_byte_end - src_byte_begin;
-          if (dst_bytes.size() >
-              std::numeric_limits<uint32_t>::max() - copy_len) {
-            status_ = StatusError(StatusCode::kTooBigData,
-                                  "batch varchar bytes exceed uint32 offset");
-            lstable_page_cursor_ = total_pages;
-            return 0;
-          }
-          const auto dst_base = static_cast<uint32_t>(dst_bytes.size());
-          if (copy_len > 0) {
-            dst_bytes.insert(dst_bytes.end(), src_bytes.data() + src_byte_begin,
-                             src_bytes.data() + src_byte_end);
-          }
-          const uint32_t* __restrict src_ends = src_ends_all.data() + r0;
-          const size_t old_ends = dst_ends.size();
-          dst_ends.resize(old_ends + take);
-          uint32_t* __restrict out_ends = dst_ends.data() + old_ends;
-          for (size_t r = 0; r < take; ++r) {
-            out_ends[r] = dst_base + (src_ends[r] - src_byte_begin);
-          }
-        }
+      if (!EmitColumnarDense(batch, count, r0, take, resolve,
+                             single_byte_dense)) {
+        return abort_decode();
       }
       count += take;
       lstable_row_cursor_ = static_cast<uint32_t>(r0 + take);
       if (lstable_row_cursor_ >= blk->row_count) {
         ++lstable_page_cursor_;
         lstable_row_cursor_ = 0;
+        ResetLSTableLazyCache(SIZE_MAX);
       }
       continue;
     }
 
     if (!blk->has_any_null && !batch->capture_positions) {
+      if (!ResolveLSTableFilterColumns(bi)) {
+        return abort_decode();
+      }
       std::array<uint32_t, 2048> match_rows{};
       const size_t max_take = std::min<size_t>(max_rows - count, 2048);
       size_t n_match = 0;
       for (; lstable_row_cursor_ < blk->row_count && n_match < max_take;
            ++lstable_row_cursor_) {
-        if (LSTableRowMatches(*blk, lstable_row_cursor_)) {
+        if (LSTableRowMatches(lstable_row_cursor_)) {
           match_rows[n_match++] = lstable_row_cursor_;
         }
       }
       if (n_match > 0) {
-        std::memset(batch->nulls.data() + (count * stride), 0,
-                    n_match * stride);
-        for (size_t k = 0; k < kept_count; ++k) {
-          const slot_t col_idx = typed_keep_slots_[k];
-          const LSTableColumnBlock& col = blk->columns[col_idx];
-          const size_t vslot = typed_varchar_slot_[k];
-          if (vslot == SIZE_MAX) {
-            int64_t* __restrict dst =
-                batch->cells.data() + (count * stride) + k;
-            if (col.HasRawIntCells()) {
-              const int64_t* __restrict src = col.int_cells.data();
-              for (size_t i = 0; i < n_match; ++i) {
-                dst[i * stride] = src[match_rows[i]];
-              }
-            } else {
-              for (size_t i = 0; i < n_match; ++i) {
-                dst[i * stride] = col.IntAt(match_rows[i]);
-              }
-            }
-          } else if (col.all_single_byte_varchar &&
-                     col.VarcharBytes().size() >= blk->row_count) {
-            auto& dst_bytes = batch->varchar_bytes[vslot];
-            auto& dst_ends = batch->varchar_ends[vslot];
-            if (n_match > std::numeric_limits<uint32_t>::max() ||
-                dst_bytes.size() >
-                    std::numeric_limits<uint32_t>::max() - n_match) {
-              status_ = StatusError(StatusCode::kTooBigData,
-                                    "batch varchar bytes exceed uint32 offset");
-              lstable_page_cursor_ = total_pages;
-              return 0;
-            }
-            const auto dst_base = static_cast<uint32_t>(dst_bytes.size());
-            const size_t old_ends = dst_ends.size();
-            dst_bytes.resize(dst_base + n_match);
-            dst_ends.resize(old_ends + n_match);
-            const uint8_t* __restrict src_bytes = col.VarcharBytes().data();
-            uint8_t* __restrict out_bytes = dst_bytes.data() + dst_base;
-            uint32_t* __restrict out_ends = dst_ends.data() + old_ends;
-            for (size_t i = 0; i < n_match; ++i) {
-              out_bytes[i] = src_bytes[match_rows[i]];
-              out_ends[i] = dst_base + static_cast<uint32_t>(i + 1);
-            }
-          } else {
-            auto& dst_bytes = batch->varchar_bytes[vslot];
-            auto& dst_ends = batch->varchar_ends[vslot];
-            for (size_t i = 0; i < n_match; ++i) {
-              const std::string_view sv = col.VarcharAt(match_rows[i]);
-              if (sv.size() >
-                  std::numeric_limits<uint32_t>::max() - dst_bytes.size()) {
-                status_ =
-                    StatusError(StatusCode::kTooBigData,
-                                "batch varchar bytes exceed uint32 offset");
-                lstable_page_cursor_ = total_pages;
-                return 0;
-              }
-              if (!sv.empty()) {
-                dst_bytes.insert(dst_bytes.end(), sv.begin(), sv.end());
-              }
-              dst_ends.push_back(static_cast<uint32_t>(dst_bytes.size()));
-            }
-          }
+        if (!ResolveLSTableColumns(bi, typed_keep_slots_) ||
+            !EmitColumnarSparse(batch, count, match_rows.data(), n_match,
+                                resolve, single_byte_sparse)) {
+          return abort_decode();
         }
         count += n_match;
       }
       if (lstable_row_cursor_ >= blk->row_count) {
         ++lstable_page_cursor_;
         lstable_row_cursor_ = 0;
+        ResetLSTableLazyCache(SIZE_MAX);
       }
       continue;
     }
 
+    if (!ResolveLSTableFilterColumns(bi)) {
+      return abort_decode();
+    }
+    bool kept_resolved = false;
     for (; lstable_row_cursor_ < blk->row_count && count < max_rows;
          ++lstable_row_cursor_) {
       const uint32_t r = lstable_row_cursor_;
-      if (!LSTableRowMatches(*blk, r)) {
+      if (!LSTableRowMatches(r)) {
         continue;
       }
-      const size_t base = count * stride;
-      std::memset(batch->nulls.data() + base, 0, stride);
-      for (size_t k = 0; k < kept_count; ++k) {
-        const slot_t col_idx = typed_keep_slots_[k];
-        const LSTableColumnBlock& col = blk->columns[col_idx];
-        const size_t vslot = typed_varchar_slot_[k];
-        if (col.IsNull(r)) {
-          batch->nulls[base + k] = 1;
-          if (vslot != SIZE_MAX) {
-            batch->varchar_ends[vslot].push_back(
-                static_cast<uint32_t>(batch->varchar_bytes[vslot].size()));
-          } else {
-            batch->cells[base + k] = 0;
-          }
-          continue;
+      if (!kept_resolved) {
+        if (!ResolveLSTableColumns(bi, typed_keep_slots_)) {
+          return abort_decode();
         }
-        if (vslot == SIZE_MAX) {
-          batch->cells[base + k] = col.IntAt(r);
-        } else {
-          const std::string_view sv = col.VarcharAt(r);
-          auto& dst_bytes = batch->varchar_bytes[vslot];
-          if (sv.size() >
-              std::numeric_limits<uint32_t>::max() - dst_bytes.size()) {
-            status_ = StatusError(StatusCode::kTooBigData,
-                                  "batch varchar bytes exceed uint32 offset");
-            lstable_page_cursor_ = total_pages;
-            return 0;
-          }
-          dst_bytes.insert(dst_bytes.end(), sv.data(), sv.data() + sv.size());
-          batch->varchar_ends[vslot].push_back(
-              static_cast<uint32_t>(dst_bytes.size()));
-        }
+        kept_resolved = true;
       }
-      if (batch->capture_positions) {
-        batch->positions.emplace_back(blk->page_id, blk->SlotAt(r));
+      if (!EmitColumnarRowAt(batch, count, r, resolve, [&](auto& positions) {
+            positions.emplace_back(blk->page_id, blk->SlotAt(r));
+          })) {
+        return abort_decode();
       }
       ++count;
     }
     if (lstable_row_cursor_ >= blk->row_count) {
       ++lstable_page_cursor_;
       lstable_row_cursor_ = 0;
+      ResetLSTableLazyCache(SIZE_MAX);
     }
   }
   SeekLSTableRow();
@@ -2936,115 +3336,78 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
     }
   };
 
-  auto run_runtime_filter = [&](slot_t col_idx, const RuntimeFilterGroup* rf,
-                                const std::unordered_set<int64_t>* kf) {
-    const size_t before = initialized ? stub_match_rows_.size() : initial_count;
-    if (rf != nullptr && rf->RejectsAll()) {
-      stub_match_rows_.clear();
-      if (before > 0) {
-        rf->RecordRejected(before);
-      }
-      return false;
-    }
+  auto resolve_stub_col =
+      [&](slot_t col_idx,
+          bool want_varchar) -> const TlcsFile::DecodedColumnChunk* {
     if (col_idx >= stub_cache_->col_chunk_idx.size()) {
-      stub_match_rows_.clear();
-      if (rf != nullptr && before > 0) {
-        rf->RecordRejected(before);
-      }
-      return false;
+      return nullptr;
     }
     const slot_t chunk_idx = stub_cache_->col_chunk_idx[col_idx];
     if (chunk_idx >= stub_cache_->block.columns.size()) {
-      stub_match_rows_.clear();
-      if (rf != nullptr && before > 0) {
-        rf->RecordRejected(before);
-      }
-      return false;
+      return nullptr;
     }
     const TlcsFile::DecodedColumnChunk& col =
         stub_cache_->block.Column(chunk_idx);
-    if (col.type != ValueType::kInt64 && col.type != ValueType::kDate) {
+    const bool ok = want_varchar ? (col.type == ValueType::kVarChar)
+                                 : (col.type == ValueType::kInt64 ||
+                                    col.type == ValueType::kDate);
+    return ok ? &col : nullptr;
+  };
+
+  auto run_runtime_filter = [&](slot_t col_idx, const RuntimeFilterGroup* rf,
+                                const std::unordered_set<int64_t>* kf) {
+    const size_t before = initialized ? stub_match_rows_.size() : initial_count;
+    const TlcsFile::DecodedColumnChunk* col_ptr =
+        (rf != nullptr && rf->RejectsAll())
+            ? nullptr
+            : resolve_stub_col(col_idx, /*want_varchar=*/false);
+    if (col_ptr == nullptr) {
       stub_match_rows_.clear();
       if (rf != nullptr && before > 0) {
         rf->RecordRejected(before);
       }
       return false;
     }
+    const TlcsFile::DecodedColumnChunk& col = *col_ptr;
     const int64_t* cells = col.int_cells.data();
     const bool no_null = !col.has_null;
+    auto run_gated = [&](auto&& fn) {
+      if (no_null) {
+        apply_pred([cells, fn](uint32_t r) noexcept { return fn(cells[r]); });
+      } else {
+        apply_pred([&col, cells, fn](uint32_t r) noexcept {
+          return !col.IsNull(r) && fn(cells[r]);
+        });
+      }
+    };
     if (rf != nullptr && rf->has_dense_bits()) {
       const auto lo_u = static_cast<uint64_t>(rf->Lo());
       const auto span_u = static_cast<uint64_t>(rf->Hi()) - lo_u;
       const uint64_t* bits = rf->dense_bits_data();
-      if (no_null) {
-        apply_pred([cells, lo_u, span_u, bits](uint32_t r) noexcept {
-          const uint64_t off = static_cast<uint64_t>(cells[r]) - lo_u;
-          return off <= span_u &&
-                 ((bits[off >> 6] >> (off & 63)) & uint64_t{1}) != 0;
-        });
-      } else {
-        apply_pred([&col, cells, lo_u, span_u, bits](uint32_t r) noexcept {
-          if (col.IsNull(r)) {
-            return false;
-          }
-          const uint64_t off = static_cast<uint64_t>(cells[r]) - lo_u;
-          return off <= span_u &&
-                 ((bits[off >> 6] >> (off & 63)) & uint64_t{1}) != 0;
-        });
-      }
+      run_gated([lo_u, span_u, bits](int64_t v) noexcept {
+        const uint64_t off = static_cast<uint64_t>(v) - lo_u;
+        return off <= span_u &&
+               ((bits[off >> 6] >> (off & 63)) & uint64_t{1}) != 0;
+      });
     } else if (rf != nullptr && rf->IsInlineBlockedBloom()) {
       const bool has_bounds = rf->has_bounds();
       const int64_t bb_lo = rf->Lo();
       const int64_t bb_hi = rf->Hi();
       const uint64_t* const words = rf->BlockedBloomWords();
       const uint64_t mask = rf->BlockedBloomMask();
-      if (no_null) {
-        apply_pred([cells, has_bounds, bb_lo, bb_hi, words,
-                    mask](uint32_t r) noexcept {
-          const int64_t v = cells[r];
-          if (has_bounds && (v < bb_lo || v > bb_hi)) {
-            return false;
-          }
-          const uint64_t h = BlockedBloomRuntimeFilter::MixKey(v);
-          const uint64_t w = words[(h >> 32U) & mask];
-          const uint64_t m = BlockedBloomRuntimeFilter::WordMask(h);
-          return (w & m) == m;
-        });
-      } else {
-        apply_pred([&col, cells, has_bounds, bb_lo, bb_hi, words,
-                    mask](uint32_t r) noexcept {
-          if (col.IsNull(r)) {
-            return false;
-          }
-          const int64_t v = cells[r];
-          if (has_bounds && (v < bb_lo || v > bb_hi)) {
-            return false;
-          }
-          const uint64_t h = BlockedBloomRuntimeFilter::MixKey(v);
-          const uint64_t w = words[(h >> 32U) & mask];
-          const uint64_t m = BlockedBloomRuntimeFilter::WordMask(h);
-          return (w & m) == m;
-        });
-      }
+      run_gated([has_bounds, bb_lo, bb_hi, words, mask](int64_t v) noexcept {
+        if (has_bounds && (v < bb_lo || v > bb_hi)) {
+          return false;
+        }
+        const uint64_t h = BlockedBloomRuntimeFilter::MixKey(v);
+        const uint64_t w = words[(h >> 32U) & mask];
+        const uint64_t m = BlockedBloomRuntimeFilter::WordMask(h);
+        return (w & m) == m;
+      });
     } else if (rf != nullptr) {
-      if (no_null) {
-        apply_pred(
-            [cells, rf](uint32_t r) noexcept { return !rf->Reject(cells[r]); });
-      } else {
-        apply_pred([&col, cells, rf](uint32_t r) noexcept {
-          return !col.IsNull(r) && !rf->Reject(cells[r]);
-        });
-      }
+      run_gated([rf](int64_t v) noexcept { return !rf->Reject(v); });
     } else {
-      if (no_null) {
-        apply_pred([cells, kf](uint32_t r) noexcept {
-          return kf->contains(cells[r]);
-        });
-      } else {
-        apply_pred([&col, cells, kf](uint32_t r) noexcept {
-          return !col.IsNull(r) && kf->contains(cells[r]);
-        });
-      }
+      run_gated([kf](int64_t v) noexcept { return kf->contains(v); });
     }
     if (rf != nullptr && before > stub_match_rows_.size()) {
       rf->RecordRejected(before - stub_match_rows_.size());
@@ -3057,21 +3420,13 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
       return true;
     }
     for (const IntegerPeekCompare& pred : *peek_compares_) {
-      if (pred.column >= stub_cache_->col_chunk_idx.size()) {
+      const TlcsFile::DecodedColumnChunk* col_ptr =
+          resolve_stub_col(pred.column, /*want_varchar=*/false);
+      if (col_ptr == nullptr) {
         stub_match_rows_.clear();
         return false;
       }
-      const slot_t chunk_idx = stub_cache_->col_chunk_idx[pred.column];
-      if (chunk_idx >= stub_cache_->block.columns.size()) {
-        stub_match_rows_.clear();
-        return false;
-      }
-      const TlcsFile::DecodedColumnChunk& col =
-          stub_cache_->block.Column(chunk_idx);
-      if (col.type != ValueType::kInt64 && col.type != ValueType::kDate) {
-        stub_match_rows_.clear();
-        return false;
-      }
+      const TlcsFile::DecodedColumnChunk& col = *col_ptr;
       const bool no_null = !col.has_null;
       const int64_t c = pred.constant;
       // Lean proof: filter_skip_always_true.
@@ -3196,21 +3551,13 @@ void FullScanIterator::ComputeStubBlockMatches(uint32_t start_row) {
     }
   }
   for (const ExtraRuntimeFilter& vf : varchar_runtime_filters_) {
-    if (vf.column >= stub_cache_->col_chunk_idx.size()) {
+    const TlcsFile::DecodedColumnChunk* col_ptr =
+        resolve_stub_col(vf.column, /*want_varchar=*/true);
+    if (col_ptr == nullptr) {
       stub_match_rows_.clear();
       return;
     }
-    const slot_t chunk_idx = stub_cache_->col_chunk_idx[vf.column];
-    if (chunk_idx >= stub_cache_->block.columns.size()) {
-      stub_match_rows_.clear();
-      return;
-    }
-    const TlcsFile::DecodedColumnChunk& col =
-        stub_cache_->block.Column(chunk_idx);
-    if (col.type != ValueType::kVarChar) {
-      stub_match_rows_.clear();
-      return;
-    }
+    const TlcsFile::DecodedColumnChunk& col = *col_ptr;
     uint64_t vf_rejected = 0;
     apply_pred([&](uint32_t r) noexcept {
       if (col.IsNull(r) || vf.group->RejectString(col.VarcharAt(r))) {
@@ -3305,133 +3652,17 @@ bool FullScanIterator::StubRowMatches(uint32_t row) const noexcept {
   if (stub_cache_ == nullptr) {
     return false;
   }
-  if ((runtime_filter_ != nullptr || key_filter_ != nullptr) &&
-      key_column_.has_value()) {
-    const slot_t col_idx = *key_column_;
-    if (col_idx >= stub_cache_->col_chunk_idx.size()) {
-      return false;
-    }
-    const slot_t chunk_idx = stub_cache_->col_chunk_idx[col_idx];
-    if (chunk_idx >= stub_cache_->block.columns.size()) {
-      return false;
-    }
-    const TlcsFile::DecodedColumnChunk& col =
-        stub_cache_->block.Column(chunk_idx);
-    if (col.IsNull(row) ||
-        (col.type != ValueType::kInt64 && col.type != ValueType::kDate)) {
-      return false;
-    }
-    const int64_t key = col.int_cells[row];
-    const bool rejected = runtime_filter_ != nullptr
-                              ? runtime_filter_->Reject(key)
-                              : !key_filter_->contains(key);
-    if (rejected) {
-      if (runtime_filter_ != nullptr) {
-        ++pending_rf_rejected_;
-      }
-      return false;
-    }
-  }
-  for (const ExtraRuntimeFilter& filter : extra_runtime_filters_) {
-    if (filter.column >= stub_cache_->col_chunk_idx.size()) {
-      return false;
-    }
-    const slot_t chunk_idx = stub_cache_->col_chunk_idx[filter.column];
-    if (chunk_idx >= stub_cache_->block.columns.size()) {
-      return false;
-    }
-    const auto& col = stub_cache_->block.Column(chunk_idx);
-    if (col.IsNull(row) ||
-        (col.type != ValueType::kInt64 && col.type != ValueType::kDate) ||
-        filter.group->Reject(col.int_cells[row])) {
-      ++filter.pending_rejected;
-      return false;
-    }
-  }
-  for (const ExtraRuntimeFilter& vf : varchar_runtime_filters_) {
-    if (vf.column >= stub_cache_->col_chunk_idx.size()) {
-      return false;
-    }
-    const slot_t chunk_idx = stub_cache_->col_chunk_idx[vf.column];
-    if (chunk_idx >= stub_cache_->block.columns.size()) {
-      return false;
-    }
-    const auto& col = stub_cache_->block.Column(chunk_idx);
-    if (col.IsNull(row) || col.type != ValueType::kVarChar ||
-        vf.group->RejectString(col.VarcharAt(row))) {
-      ++vf.pending_rejected;
-      return false;
-    }
-  }
-  for (const CompositeRuntimeFilter& cf : composite_runtime_filters_) {
-    composite_tuple_scratch_.clear();
-    bool any_null = false;
-    bool oom_fail_open = false;
-    for (size_t i = 0; i < cf.columns.size(); ++i) {
-      const slot_t c = cf.columns[i];
-      if (c >= stub_cache_->col_chunk_idx.size()) {
-        ++cf.pending_rejected;
-        return false;
-      }
-      const slot_t chunk_idx = stub_cache_->col_chunk_idx[c];
-      if (chunk_idx >= stub_cache_->block.columns.size()) {
-        ++cf.pending_rejected;
-        return false;
-      }
-      const auto& col = stub_cache_->block.Column(chunk_idx);
-      if (col.IsNull(row)) {
-        any_null = true;
-        break;
-      }
-      if (col.type != ValueType::kInt64 && col.type != ValueType::kDate &&
-          col.type != ValueType::kVarChar) {
-        ++cf.pending_rejected;
-        return false;
-      }
-      try {
-        if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
-          AppendTupleKeyInt64(&composite_tuple_scratch_, col.int_cells[row]);
-        } else {
-          AppendTupleKeyString(&composite_tuple_scratch_, col.VarcharAt(row),
-                               cf.case_insensitive[i] != 0);
+  return MatchColumnarRow(
+      row, [&](slot_t col_idx) -> const TlcsFile::DecodedColumnChunk* {
+        if (col_idx >= stub_cache_->col_chunk_idx.size()) {
+          return nullptr;
         }
-      } catch (...) {
-        // Fail-open on OOM so the row passes to downstream join recheck rather
-        // than terminating inside noexcept.
-        oom_fail_open = true;
-        break;
-      }
-    }
-    if (oom_fail_open) {
-      continue;
-    }
-    if (any_null || cf.group->RejectString(composite_tuple_scratch_)) {
-      ++cf.pending_rejected;
-      return false;
-    }
-  }
-  if (peek_compares_ != nullptr && !peek_compares_->empty()) {
-    for (const IntegerPeekCompare& pred : *peek_compares_) {
-      if (pred.column >= stub_cache_->col_chunk_idx.size()) {
-        return false;
-      }
-      const slot_t chunk_idx = stub_cache_->col_chunk_idx[pred.column];
-      if (chunk_idx >= stub_cache_->block.columns.size()) {
-        return false;
-      }
-      const TlcsFile::DecodedColumnChunk& col =
-          stub_cache_->block.Column(chunk_idx);
-      if (col.IsNull(row) ||
-          (col.type != ValueType::kInt64 && col.type != ValueType::kDate)) {
-        return false;
-      }
-      if (!MatchIntegerCompare(col.int_cells[row], pred.op, pred.constant,
-                               col.is_unsigned)) {
-        return false;
-      }
-    }
-  }
-  return true;
+        const slot_t chunk_idx = stub_cache_->col_chunk_idx[col_idx];
+        if (chunk_idx >= stub_cache_->block.columns.size()) {
+          return nullptr;
+        }
+        return &stub_cache_->block.Column(chunk_idx);
+      });
 }
 
 void FullScanIterator::EnsureStubRowMaterialized() const {
@@ -3474,66 +3705,9 @@ void FullScanIterator::EnsureStubRowMaterialized() const {
     }
     stub_cache_->output_ready = true;
   }
-  const uint32_t r = pos_.slot;
-  current_row_.values_.resize(cols.size());
-  for (size_t k = 0; k < cols.size(); ++k) {
-    const slot_t col_idx = cols[k];
-    const slot_t chunk_idx = stub_cache_->col_chunk_idx[col_idx];
-    const TlcsFile::DecodedColumnChunk& col =
-        stub_cache_->block.Column(chunk_idx);
-    if (col.IsNull(r)) {
-      current_row_.values_[k] = Value();
-      continue;
-    }
-    switch (col.type) {
-      case ValueType::kInt64:
-        current_row_.values_[k] = Value(col.int_cells[r]);
-        if (col.is_unsigned) {
-          current_row_.values_[k].SetUnsigned();
-        }
-        break;
-      case ValueType::kDate:
-        current_row_.values_[k] = Value::DateFromDays(col.int_cells[r]);
-        break;
-      case ValueType::kDouble: {
-        double d = 0.0;
-        std::memcpy(&d, &col.int_cells[r], sizeof(d));
-        current_row_.values_[k] = Value(d);
-        break;
-      }
-      case ValueType::kVarChar: {
-        const std::string_view sv = col.VarcharAt(r);
-        local_materialized_varchar_bytes_ += sv.size();
-        current_row_.values_[k] = Value(std::string(sv));
-        if (col_idx < table_->schema_.ColumnCount()) {
-          const Column& sc = table_->schema_.GetColumn(col_idx);
-          if (sc.GetCollation() != 0) {
-            current_row_.values_[k].SetCollation(sc.GetCollation());
-          } else if (sc.IsInterval()) {
-            current_row_.values_[k].SetInterval();
-          }
-        }
-        break;
-      }
-      case ValueType::kBytes: {
-        const std::string_view sv = col.VarcharAt(r);
-        local_materialized_varchar_bytes_ += sv.size();
-        current_row_.values_[k] = Value::Bytes(sv);
-        if (col_idx < table_->schema_.ColumnCount() &&
-            table_->schema_.GetColumn(col_idx).IsVector()) {
-          current_row_.values_[k].SetVector();
-        }
-        break;
-      }
-      default:
-        current_row_.values_[k] = Value();
-        break;
-    }
-  }
-  ++local_materialized_rows_;
-  if (local_materialized_rows_ >= kMaterializeFlushThreshold) {
-    FlushMaterializeTelemetry();
-  }
+  MaterializeColumnarRow(cols, pos_.slot, [&](slot_t col_idx) {
+    return &stub_cache_->block.Column(stub_cache_->col_chunk_idx[col_idx]);
+  });
   stub_row_materialized_ = true;
 }
 
@@ -3552,12 +3726,7 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
     return 0;
   }
   std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 8> extra_zm{};
-  const size_t n_extra =
-      std::min(extra_runtime_filters_.size(), extra_zm.size());
-  for (size_t ei = 0; ei < n_extra; ++ei) {
-    extra_zm[ei] = {extra_runtime_filters_[ei].column,
-                    extra_runtime_filters_[ei].group};
-  }
+  const size_t n_extra = FillExtraZoneMaps(&extra_zm);
   if (!tlcs->BlockMatchesZoneMaps(
           stub_block_idx_, peek_compares_, runtime_filter_, key_column_,
           varchar_peek_compares_,
@@ -3607,105 +3776,32 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
       return 0;
     }
   }
-  const size_t stride = batch->stride;
   const size_t kept_count = typed_keep_slots_.size();
   bool kept_has_null = false;
   for (size_t k = 0; k < kept_count; ++k) {
     const slot_t col_idx = typed_keep_slots_[k];
-    const TlcsFile::DecodedColumnChunk& chunk =
-        stub_cache_->block.Column(stub_cache_->col_chunk_idx[col_idx]);
-    if (chunk.has_null) {
+    if (stub_cache_->block.Column(stub_cache_->col_chunk_idx[col_idx])
+            .has_null) {
       kept_has_null = true;
       break;
     }
   }
+  auto resolve = [&](slot_t col_idx) {
+    return StubColWrapper{
+        stub_cache_->block.Column(stub_cache_->col_chunk_idx[col_idx])};
+  };
+  auto no_single_byte = [](const StubColWrapper&, auto&&...) noexcept {
+    return false;
+  };
   size_t emitted = 0;
   if (!kept_has_null && !batch->capture_positions && all_match) {
     const uint32_t r0 = pos_.slot;
     const size_t take = std::min<size_t>(stub_block_row_count_ - r0, max_rows);
-    std::memset(batch->nulls.data() + (count_offset * stride), 0,
-                take * stride);
-    for (size_t k = 0; k < kept_count; ++k) {
-      const slot_t col_idx = typed_keep_slots_[k];
-      const TlcsFile::DecodedColumnChunk& col =
-          stub_cache_->block.Column(stub_cache_->col_chunk_idx[col_idx]);
-      const size_t vslot = typed_varchar_slot_[k];
-      if (vslot == SIZE_MAX) {
-        const int64_t* __restrict src = col.int_cells.data() + r0;
-        if (stride == 1) {
-          std::memcpy(batch->cells.data() + count_offset, src,
-                      take * sizeof(int64_t));
-        } else {
-          int64_t* __restrict dst =
-              batch->cells.data() + (count_offset * stride) + k;
-          for (size_t r = 0; r < take; ++r) {
-            dst[r * stride] = src[r];
-          }
-        }
-      } else if (!col.dict_encoded && col.varchar_ends.size() >= r0 + take) {
-        auto& dst_bytes = batch->varchar_bytes[vslot];
-        auto& dst_ends = batch->varchar_ends[vslot];
-        const uint32_t src_byte_begin = r0 == 0 ? 0U : col.varchar_ends[r0 - 1];
-        const uint32_t src_byte_end = col.varchar_ends[r0 + take - 1];
-        if (src_byte_end < src_byte_begin ||
-            src_byte_end > col.varchar_bytes.size()) {
-          status_ = StatusError(StatusCode::kCorrupt,
-                                "columnar VARCHAR offsets are out of range");
-          pos_.page_id = ~0ULL;
-          ClearStubBlockState();
-          return 0;
-        }
-        uint32_t prev_end = src_byte_begin;
-        for (size_t r = 0; r < take; ++r) {
-          const uint32_t end_r = col.varchar_ends[r0 + r];
-          if (end_r < prev_end || end_r > src_byte_end) {
-            status_ = StatusError(StatusCode::kCorrupt,
-                                  "columnar VARCHAR offsets are non-monotonic");
-            pos_.page_id = ~0ULL;
-            ClearStubBlockState();
-            return 0;
-          }
-          prev_end = end_r;
-        }
-        const uint32_t copy_len = src_byte_end - src_byte_begin;
-        if (dst_bytes.size() >
-            std::numeric_limits<uint32_t>::max() - copy_len) {
-          status_ = StatusError(StatusCode::kTooBigData,
-                                "batch varchar bytes exceed uint32 offset");
-          pos_.page_id = ~0ULL;
-          ClearStubBlockState();
-          return 0;
-        }
-        const auto dst_base = static_cast<uint32_t>(dst_bytes.size());
-        if (copy_len > 0) {
-          dst_bytes.insert(dst_bytes.end(),
-                           col.varchar_bytes.data() + src_byte_begin,
-                           col.varchar_bytes.data() + src_byte_end);
-        }
-        const uint32_t* __restrict src_ends = col.varchar_ends.data() + r0;
-        const size_t old_ends = dst_ends.size();
-        dst_ends.resize(old_ends + take);
-        uint32_t* __restrict out_ends = dst_ends.data() + old_ends;
-        for (size_t r = 0; r < take; ++r) {
-          out_ends[r] = dst_base + (src_ends[r] - src_byte_begin);
-        }
-      } else {
-        auto& dst_bytes = batch->varchar_bytes[vslot];
-        auto& dst_ends = batch->varchar_ends[vslot];
-        for (size_t r = 0; r < take; ++r) {
-          const std::string_view sv = col.VarcharAt(r0 + r);
-          if (sv.size() >
-              std::numeric_limits<uint32_t>::max() - dst_bytes.size()) {
-            status_ = StatusError(StatusCode::kTooBigData,
-                                  "batch varchar bytes exceed uint32 offset");
-            pos_.page_id = ~0ULL;
-            ClearStubBlockState();
-            return 0;
-          }
-          dst_bytes.insert(dst_bytes.end(), sv.data(), sv.data() + sv.size());
-          dst_ends.push_back(static_cast<uint32_t>(dst_bytes.size()));
-        }
-      }
+    if (!EmitColumnarDense(batch, count_offset, r0, take, resolve,
+                           no_single_byte)) {
+      pos_.page_id = ~0ULL;
+      ClearStubBlockState();
+      return 0;
     }
     emitted = take;
     pos_.slot = static_cast<slot_t>(r0 + take);
@@ -3718,79 +3814,23 @@ size_t FullScanIterator::DecodeStubBlockBatch(TypedCellBatch* batch,
                     ? static_cast<slot_t>(stub_match_rows_[stub_match_cursor_])
                     : static_cast<slot_t>(stub_block_row_count_);
     if (n_match > 0) {
-      std::memset(batch->nulls.data() + (count_offset * stride), 0,
-                  n_match * stride);
-      for (size_t k = 0; k < kept_count; ++k) {
-        const slot_t col_idx = typed_keep_slots_[k];
-        const TlcsFile::DecodedColumnChunk& col =
-            stub_cache_->block.Column(stub_cache_->col_chunk_idx[col_idx]);
-        const size_t vslot = typed_varchar_slot_[k];
-        if (vslot == SIZE_MAX) {
-          const int64_t* __restrict src = col.int_cells.data();
-          int64_t* __restrict dst =
-              batch->cells.data() + (count_offset * stride) + k;
-          for (size_t i = 0; i < n_match; ++i) {
-            dst[i * stride] = src[match_rows[i]];
-          }
-        } else {
-          auto& dst_bytes = batch->varchar_bytes[vslot];
-          auto& dst_ends = batch->varchar_ends[vslot];
-          for (size_t i = 0; i < n_match; ++i) {
-            const std::string_view sv = col.VarcharAt(match_rows[i]);
-            if (sv.size() >
-                std::numeric_limits<uint32_t>::max() - dst_bytes.size()) {
-              status_ = StatusError(StatusCode::kTooBigData,
-                                    "batch varchar bytes exceed uint32 offset");
-              pos_.page_id = ~0ULL;
-              ClearStubBlockState();
-              return 0;
-            }
-            dst_bytes.insert(dst_bytes.end(), sv.data(), sv.data() + sv.size());
-            dst_ends.push_back(static_cast<uint32_t>(dst_bytes.size()));
-          }
-        }
+      if (!EmitColumnarSparse(batch, count_offset, match_rows, n_match, resolve,
+                              no_single_byte)) {
+        pos_.page_id = ~0ULL;
+        ClearStubBlockState();
+        return 0;
       }
       emitted = n_match;
     }
   } else {
     auto emit_row = [&](uint32_t r) -> bool {
-      const size_t base = (count_offset + emitted) * stride;
-      std::memset(batch->nulls.data() + base, 0, stride);
-      for (size_t k = 0; k < kept_count; ++k) {
-        const slot_t col_idx = typed_keep_slots_[k];
-        const TlcsFile::DecodedColumnChunk& col =
-            stub_cache_->block.Column(stub_cache_->col_chunk_idx[col_idx]);
-        const size_t vslot = typed_varchar_slot_[k];
-        if (col.IsNull(r)) {
-          batch->nulls[base + k] = 1;
-          if (vslot != SIZE_MAX) {
-            batch->varchar_ends[vslot].push_back(
-                static_cast<uint32_t>(batch->varchar_bytes[vslot].size()));
-          } else {
-            batch->cells[base + k] = 0;
-          }
-          continue;
-        }
-        if (vslot == SIZE_MAX) {
-          batch->cells[base + k] = col.int_cells[r];
-        } else {
-          const std::string_view sv = col.VarcharAt(r);
-          auto& dst_bytes = batch->varchar_bytes[vslot];
-          if (sv.size() >
-              std::numeric_limits<uint32_t>::max() - dst_bytes.size()) {
-            status_ = StatusError(StatusCode::kTooBigData,
-                                  "batch varchar bytes exceed uint32 offset");
-            pos_.page_id = ~0ULL;
-            ClearStubBlockState();
-            return false;
-          }
-          dst_bytes.insert(dst_bytes.end(), sv.data(), sv.data() + sv.size());
-          batch->varchar_ends[vslot].push_back(
-              static_cast<uint32_t>(dst_bytes.size()));
-        }
-      }
-      if (batch->capture_positions) {
-        batch->positions.emplace_back(pos_.page_id, static_cast<slot_t>(r));
+      if (!EmitColumnarRowAt(
+              batch, count_offset + emitted, r, resolve, [&](auto& positions) {
+                positions.emplace_back(pos_.page_id, static_cast<slot_t>(r));
+              })) {
+        pos_.page_id = ~0ULL;
+        ClearStubBlockState();
+        return false;
       }
       ++emitted;
       return true;

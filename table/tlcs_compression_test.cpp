@@ -422,19 +422,10 @@ TEST(TlcsCompressionTest, CompressedVarCharContainsLengthsAndSparseDecode) {
   }
   ASSERT_FALSE(expected_hits.empty());
 
-  // 1. VarCharFrontDict: contains, lengths_only, and sparse selected_rows.
+  // 1. VarCharFrontDict: lengths_only, and sparse selected_rows.
   std::vector<uint8_t> front_enc;
   ASSERT_TRUE(
       TryEncodeVarCharFrontDict(flat, ends, nulls.data(), kRows, &front_enc));
-  std::vector<uint32_t> front_hits;
-  ASSERT_TRUE(MatchVarCharFrontDictContains(front_enc, nulls.data(), kRows,
-                                            "google", &front_hits));
-  EXPECT_EQ(front_hits, expected_hits);
-
-  std::vector<uint32_t> no_hits;
-  ASSERT_TRUE(MatchVarCharFrontDictContains(front_enc, nulls.data(), kRows,
-                                            "not-present-xyz", &no_hits));
-  EXPECT_TRUE(no_hits.empty());
 
   std::vector<uint8_t> len_bytes;
   std::vector<uint32_t> len_ends;
@@ -458,7 +449,7 @@ TEST(TlcsCompressionTest, CompressedVarCharContainsLengthsAndSparseDecode) {
         src[r]);
   }
 
-  // 2. ZstdVarChar unpacked: contains, lengths_only, and sparse selected_rows.
+  // 2. ZstdVarChar unpacked: lengths_only and sparse selected_rows.
   if (HasZstdSupport()) {
     std::vector<uint8_t> zstd_enc;
     ASSERT_TRUE(TryEncodeZstdVarChar(
@@ -471,10 +462,6 @@ TEST(TlcsCompressionTest, CompressedVarCharContainsLengthsAndSparseDecode) {
         DecompressZstdFrameScoped(zstd_enc, &tag, &subtag, &unpacked_frame));
     const std::span<const uint8_t> unpacked = unpacked_frame.payload;
     EXPECT_EQ(tag, 0U);
-    std::vector<uint32_t> zstd_hits;
-    ASSERT_TRUE(MatchZstdVarCharUnpackedContains(unpacked, nulls.data(), kRows,
-                                                 "google", &zstd_hits));
-    EXPECT_EQ(zstd_hits, expected_hits);
 
     std::vector<uint8_t> zlen_bytes;
     std::vector<uint32_t> zlen_ends;
@@ -581,7 +568,6 @@ TEST(TlcsCompressionTest, FrontDictRejectsLcpChainExpansionBomb) {
 
   std::vector<uint8_t> out_bytes;
   std::vector<uint32_t> out_ends;
-  std::vector<uint32_t> matches;
 
   EXPECT_FALSE(DecodeVarCharFrontDictBytes(zero_suffix_bomb, nullptr, kDictSize,
                                            &out_bytes, &out_ends,
@@ -589,8 +575,6 @@ TEST(TlcsCompressionTest, FrontDictRejectsLcpChainExpansionBomb) {
   EXPECT_FALSE(DecodeVarCharFrontDictBytes(zero_suffix_bomb, nullptr, kDictSize,
                                            &out_bytes, &out_ends,
                                            /*lengths_only=*/true));
-  EXPECT_FALSE(MatchVarCharFrontDictContains(zero_suffix_bomb, nullptr,
-                                             kDictSize, "a", &matches));
 
   EXPECT_FALSE(DecodeVarCharFrontDictBytes(one_byte_suffix_bomb, nullptr,
                                            kDictSize, &out_bytes, &out_ends,
@@ -598,8 +582,6 @@ TEST(TlcsCompressionTest, FrontDictRejectsLcpChainExpansionBomb) {
   EXPECT_FALSE(DecodeVarCharFrontDictBytes(one_byte_suffix_bomb, nullptr,
                                            kDictSize, &out_bytes, &out_ends,
                                            /*lengths_only=*/true));
-  EXPECT_FALSE(MatchVarCharFrontDictContains(one_byte_suffix_bomb, nullptr,
-                                             kDictSize, "a", &matches));
 }
 
 TEST(TlcsCompressionTest,
@@ -649,33 +631,6 @@ TEST(TlcsCompressionTest,
     EXPECT_TRUE(decoded.payload.empty());
   }
   EXPECT_EQ(budget.ColumnarUsed(), baseline);
-}
-
-TEST(TlcsCompressionTest,
-     MatchVarCharFrontDictContainsValidatesCodesOnCrossBoundaryHit) {
-  std::vector<char> raw_bytes;
-  std::vector<uint32_t> ends;
-  const std::array<std::string_view, 3> vocab = {"ab", "cd", "ef"};
-  constexpr uint32_t kRows = 24;
-  for (uint32_t i = 0; i < kRows; ++i) {
-    const std::string_view s = vocab[i % 3];
-    raw_bytes.insert(raw_bytes.end(), s.begin(), s.end());
-    ends.push_back(static_cast<uint32_t>(raw_bytes.size()));
-  }
-  std::vector<uint8_t> encoded;
-  ASSERT_TRUE(
-      TryEncodeVarCharFrontDict(raw_bytes, ends, nullptr, kRows, &encoded));
-
-  std::vector<uint32_t> matches;
-  ASSERT_TRUE(
-      MatchVarCharFrontDictContains(encoded, nullptr, kRows, "bc", &matches));
-  EXPECT_TRUE(matches.empty());
-
-  ASSERT_FALSE(encoded.empty());
-  encoded.back() = 0xFFU;
-
-  EXPECT_FALSE(
-      MatchVarCharFrontDictContains(encoded, nullptr, kRows, "bc", &matches));
 }
 
 }  // namespace

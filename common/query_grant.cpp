@@ -16,26 +16,7 @@ namespace tinylamb {
 namespace {
 
 size_t ReadGrantEnvU64(const char* name, size_t fallback) noexcept {
-  const char* raw = ::tinylamb::platform::GetEnv(name);
-  if (raw == nullptr || raw[0] == '\0') {
-    return fallback;
-  }
-  const char* first = raw;
-  while (*first == ' ' || *first == '\t' || *first == '\n' || *first == '\r' ||
-         *first == '\f' || *first == '\v') {
-    ++first;
-  }
-  if (*first == '-' || *first == '+') {
-    return fallback;
-  }
-  char* end = nullptr;
-  errno = 0;
-  const unsigned long long parsed = std::strtoull(raw, &end, 10);
-  if (errno != 0 || end == raw || *end != '\0' ||
-      !std::in_range<size_t>(parsed)) {
-    return fallback;
-  }
-  return static_cast<size_t>(parsed);
+  return ::tinylamb::platform::ReadEnvUnsignedSize(name, fallback);
 }
 
 void AddReclaimTarget(std::atomic<size_t>& target, size_t delta) noexcept {
@@ -50,6 +31,21 @@ void AddReclaimTarget(std::atomic<size_t>& target, size_t delta) noexcept {
     if (target.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
                                      std::memory_order_relaxed)) {
       break;
+    }
+  }
+}
+
+void ReleaseIfAlive(
+    QueryMemoryGrant* grant,
+    const std::weak_ptr<const QueryMemoryGrant::LifetimeAnchor>& alive,
+    size_t bytes) noexcept {
+  if (bytes == 0 || grant == nullptr) {
+    return;
+  }
+  if (const auto live = alive.lock()) {
+    std::shared_lock<std::shared_mutex> lk(live->mu);
+    if (live->alive) {
+      grant->ReleaseConsumed(bytes);
     }
   }
 }
@@ -204,43 +200,22 @@ void QueryMemoryGrant::LocalBatchCache::Release(size_t bytes) {
       refill_bytes_ > std::numeric_limits<size_t>::max() / 2
           ? std::numeric_limits<size_t>::max()
           : refill_bytes_ * 2;
-  if (cached_bytes_ > threshold && grant_ != nullptr) {
+  if (cached_bytes_ > threshold) {
     const size_t excess = cached_bytes_ - refill_bytes_;
     cached_bytes_ -= excess;
-    if (const auto live = alive_.lock()) {
-      std::shared_lock<std::shared_mutex> lk(live->mu);
-      if (live->alive) {
-        grant_->ReleaseConsumed(excess);
-      }
-    }
+    ReleaseIfAlive(grant_, alive_, excess);
   }
 }
 
 void QueryMemoryGrant::LocalBatchCache::FlushUnusedCache() {
-  const size_t cached = cached_bytes_;
-  cached_bytes_ = 0;
-  if (cached > 0 && grant_ != nullptr) {
-    if (const auto live = alive_.lock()) {
-      std::shared_lock<std::shared_mutex> lk(live->mu);
-      if (live->alive) {
-        grant_->ReleaseConsumed(cached);
-      }
-    }
-  }
+  const size_t cached = std::exchange(cached_bytes_, 0);
+  ReleaseIfAlive(grant_, alive_, cached);
 }
 
 void QueryMemoryGrant::LocalBatchCache::ReleaseAll() {
-  const size_t total = held_bytes_ + cached_bytes_;
-  held_bytes_ = 0;
-  cached_bytes_ = 0;
-  if (total > 0 && grant_ != nullptr) {
-    if (const auto live = alive_.lock()) {
-      std::shared_lock<std::shared_mutex> lk(live->mu);
-      if (live->alive) {
-        grant_->ReleaseConsumed(total);
-      }
-    }
-  }
+  const size_t total =
+      std::exchange(held_bytes_, 0) + std::exchange(cached_bytes_, 0);
+  ReleaseIfAlive(grant_, alive_, total);
 }
 
 QueryMemoryGrant::QueryMemoryGrant(ProcessMemoryBudget* budget,

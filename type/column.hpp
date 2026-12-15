@@ -153,12 +153,6 @@ class Column {
   [[nodiscard]] DeclaredNumericKind GetDeclaredNumericKind() const {
     return numeric_kind_;
   }
-  [[nodiscard]] bool IsNumericColumn() const {
-    return type_ == ValueType::kNumeric ||
-           (type_ == ValueType::kDouble &&
-            (numeric_kind_ == DeclaredNumericKind::kNumeric ||
-             numeric_kind_ == DeclaredNumericKind::kBigNumeric));
-  }
   [[nodiscard]] bool IsFloat32() const {
     return type_ == ValueType::kDouble &&
            numeric_kind_ == DeclaredNumericKind::kFloat32;
@@ -283,11 +277,6 @@ class Column {
     } else {
       default_value_.reset();
     }
-  }
-  [[nodiscard]] Column WithDefaultValue(Value value) const {
-    Column copy = *this;
-    copy.SetDefaultValue(std::move(value));
-    return copy;
   }
 
   [[nodiscard]] Constraint GetConstraint() const { return constraint_; }

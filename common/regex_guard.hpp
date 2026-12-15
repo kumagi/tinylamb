@@ -305,6 +305,24 @@ inline bool RegexPatternHasNestedRepetition(std::string_view pattern) {
   bool pending_ambiguous = false;
   bool elem_quantified = false;  // trailing '?' is a laziness modifier
 
+  const auto reset_pending = [&](int64_t len = 0, CharSet first = CharSet{},
+                                 bool nullable = true, bool var = false,
+                                 bool ambiguous = false) {
+    pending_len = len;
+    pending_first = first;
+    pending_nullable = nullable;
+    pending_var = var;
+    pending_ambiguous = ambiguous;
+    elem_quantified = false;
+  };
+
+  const auto push_branch = [&](Frame& f) {
+    f.branch_lens.push_back(f.cur_len);
+    f.branch_firsts.push_back(f.cur_first);
+    f.branch_nullable.push_back(f.cur_nullable);
+    f.branch_ambiguous.push_back(f.cur_ambiguous);
+  };
+
   const auto flush = [&] {
     if (!groups.empty()) {
       Frame& f = groups.back();
@@ -328,21 +346,12 @@ inline bool RegexPatternHasNestedRepetition(std::string_view pattern) {
       }
       f.cur_ambiguous = f.cur_ambiguous || pending_ambiguous;
     }
-    pending_len = 0;
-    pending_first.reset();
-    pending_nullable = true;
-    pending_var = false;
-    pending_ambiguous = false;
+    reset_pending();
   };
 
   const auto note_atom = [&](int64_t len, CharSet first, bool nullable) {
     flush();
-    pending_len = len;
-    pending_first = first;
-    pending_nullable = nullable;
-    pending_var = false;
-    pending_ambiguous = false;
-    elem_quantified = false;
+    reset_pending(len, first, nullable);
   };
 
   size_t i = 0;
@@ -357,12 +366,8 @@ inline bool RegexPatternHasNestedRepetition(std::string_view pattern) {
       // on (or around) one is rejected like any other ambiguous operand.
       if (i + 1 < n && pattern[i + 1] >= '1' && pattern[i + 1] <= '9') {
         flush();
-        pending_len = kVar;
-        pending_first = CharSet().set();
-        pending_nullable = true;
-        pending_var = true;
-        pending_ambiguous = true;
-        elem_quantified = false;
+        reset_pending(kVar, CharSet().set(), /*nullable=*/true, /*var=*/true,
+                      /*ambiguous=*/true);
         i += 2;
         continue;
       }
@@ -448,12 +453,7 @@ inline bool RegexPatternHasNestedRepetition(std::string_view pattern) {
     if (c == '(') {
       flush();
       groups.push_back(Frame{});
-      pending_len = 0;
-      pending_first.reset();
-      pending_nullable = true;
-      pending_var = false;
-      pending_ambiguous = false;
-      elem_quantified = false;
+      reset_pending();
       ++i;
       if (i < n && pattern[i] == '?') {
         // Group-type marker, not a quantifier: (?: (?= (?! (?<name> (?<=
@@ -489,10 +489,7 @@ inline bool RegexPatternHasNestedRepetition(std::string_view pattern) {
         flush();  // complete the in-progress branch's last element
         Frame f = std::move(groups.back());
         groups.pop_back();
-        f.branch_lens.push_back(f.cur_len);
-        f.branch_firsts.push_back(f.cur_first);
-        f.branch_nullable.push_back(f.cur_nullable);
-        f.branch_ambiguous.push_back(f.cur_ambiguous);
+        push_branch(f);
         bool var = false;
         for (size_t b = 0; b < f.branch_lens.size(); ++b) {
           if (f.branch_lens[b] == kVar) {
@@ -513,22 +510,14 @@ inline bool RegexPatternHasNestedRepetition(std::string_view pattern) {
         len = var ? kVar : f.branch_lens[0];
       }
       ++i;
-      pending_len = len;
-      pending_first = first;
-      pending_nullable = nullable;
-      pending_var = var_elem;
-      pending_ambiguous = ambiguous;
-      elem_quantified = false;
+      reset_pending(len, first, nullable, var_elem, ambiguous);
       continue;
     }
     if (c == '|') {
       flush();
       if (!groups.empty()) {
         Frame& f = groups.back();
-        f.branch_lens.push_back(f.cur_len);
-        f.branch_firsts.push_back(f.cur_first);
-        f.branch_nullable.push_back(f.cur_nullable);
-        f.branch_ambiguous.push_back(f.cur_ambiguous);
+        push_branch(f);
         f.cur_len = 0;
         f.cur_first.reset();
         f.first_done = false;
@@ -679,6 +668,48 @@ inline std::string Utf8PatternTransform(
   return RewriteRe2InlineFlags(original, /*utf8_dot=*/true, out_flags);
 }
 
+template <typename Entry>
+struct TlsLruCacheState {
+  std::vector<Entry> entries;
+  size_t used_bytes = 0;
+  uint64_t clock = 0;
+};
+
+template <typename Entry, typename EntryFactory>
+inline Entry* InsertTlsLruEntry(TlsLruCacheState<Entry>& state, size_t bytes,
+                                EntryFactory&& make_entry) {
+  if (bytes > kRegexTlsCacheMaxBytes || kRegexTlsCacheMaxEntries == 0) {
+    return nullptr;
+  }
+  while (!state.entries.empty() &&
+         (state.entries.size() >= kRegexTlsCacheMaxEntries ||
+          state.used_bytes + bytes > kRegexTlsCacheMaxBytes)) {
+    size_t victim = 0;
+    uint64_t oldest = state.entries[0].stamp;
+    for (size_t i = 1; i < state.entries.size(); ++i) {
+      if (state.entries[i].stamp < oldest) {
+        oldest = state.entries[i].stamp;
+        victim = i;
+      }
+    }
+    state.used_bytes -= state.entries[victim].bytes;
+    if (victim + 1 != state.entries.size()) {
+      state.entries[victim] = std::move(state.entries.back());
+    }
+    state.entries.pop_back();
+  }
+  if (state.entries.size() >= kRegexTlsCacheMaxEntries ||
+      state.used_bytes + bytes > kRegexTlsCacheMaxBytes) {
+    return nullptr;
+  }
+  Entry entry = make_entry();
+  entry.bytes = bytes;
+  entry.stamp = ++state.clock;
+  state.entries.push_back(std::move(entry));
+  state.used_bytes += bytes;
+  return &state.entries.back();
+}
+
 template <auto Transform>
 struct PatternCacheState {
   struct Entry {
@@ -687,12 +718,10 @@ struct PatternCacheState {
     size_t bytes = 0;
     uint64_t stamp = 0;
   };
-  std::vector<Entry> entries;
-  size_t used_bytes = 0;
-  uint64_t clock = 0;
+  using State = TlsLruCacheState<Entry>;
 
-  static PatternCacheState& ThreadLocal() {
-    static thread_local PatternCacheState state;
+  static State& ThreadLocal() {
+    static thread_local State state;
     return state;
   }
 };
@@ -704,7 +733,7 @@ StatusOr<std::regex> CompileCheckedPattern(const std::string& pattern) {
   // P464 / X-18: cache compiled patterns per thread under strict entry (<= 64)
   // and byte (<= 256 KiB) caps with LRU eviction; single entries larger than
   // the byte cap are compiled and returned without caching.
-  CacheState& state = CacheState::ThreadLocal();
+  auto& state = CacheState::ThreadLocal();
   try {
     for (Entry& entry : state.entries) {
       if (entry.pattern == pattern) {
@@ -765,33 +794,10 @@ StatusOr<std::regex> CompileCheckedPattern(const std::string& pattern) {
         pattern.size() <= (kRegexTlsCacheMaxBytes - kFixedBytes) / 17) {
       bytes = kFixedBytes + (pattern.size() * 17);
     }
-    if (bytes <= kRegexTlsCacheMaxBytes) {
-      while (!state.entries.empty() &&
-             (state.entries.size() >= kRegexTlsCacheMaxEntries ||
-              state.used_bytes + bytes > kRegexTlsCacheMaxBytes)) {
-        size_t victim = 0;
-        uint64_t oldest = state.entries[0].stamp;
-        for (size_t i = 1; i < state.entries.size(); ++i) {
-          if (state.entries[i].stamp < oldest) {
-            oldest = state.entries[i].stamp;
-            victim = i;
-          }
-        }
-        state.used_bytes -= state.entries[victim].bytes;
-        if (victim + 1 != state.entries.size()) {
-          state.entries[victim] = std::move(state.entries.back());
-        }
-        state.entries.pop_back();
-      }
-      if (state.entries.size() < kRegexTlsCacheMaxEntries &&
-          state.used_bytes + bytes <= kRegexTlsCacheMaxBytes) {
-        state.entries.push_back(Entry{.pattern = pattern,
-                                      .compiled = compiled,
-                                      .bytes = bytes,
-                                      .stamp = ++state.clock});
-        state.used_bytes += bytes;
-        return state.entries.back().compiled;
-      }
+    if (Entry* cached = InsertTlsLruEntry(state, bytes, [&] {
+          return Entry{.pattern = pattern, .compiled = compiled};
+        })) {
+      return cached->compiled;
     }
     return compiled;
   } catch (const std::bad_alloc&) {
@@ -892,17 +898,6 @@ StatusOr<std::string_view> ReplaceCheckedRegexView(std::string_view input,
                                                    std::string_view replacement,
                                                    std::string* scratch,
                                                    bool byte_mode = false);
-
-struct DelimitedRegexCapture {
-  std::vector<std::string> prefixes;
-  uint8_t delimiter;
-};
-
-// Describes an anchored single-capture replacement whose result is the
-// nonempty run after a literal prefix and before its first delimiter.
-// Prefixes are tried in greedy regex order. Unmatched input is unchanged.
-StatusOr<std::optional<DelimitedRegexCapture>> DescribeDelimitedRegexCapture(
-    std::string_view pattern, std::string_view replacement);
 
 }  // namespace tinylamb
 

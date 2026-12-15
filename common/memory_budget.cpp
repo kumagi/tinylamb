@@ -39,29 +39,7 @@ constexpr size_t SaturatingAdd(size_t a, size_t b) noexcept {
 thread_local bool tl_in_reclaim_hook = false;
 
 size_t ReadEnvBytes(const char* name, size_t fallback) noexcept {
-  const char* raw = ::tinylamb::platform::GetEnv(name);
-  if (raw == nullptr || raw[0] == '\0') {
-    return fallback;
-  }
-  // strtoull skips leading whitespace and accepts a leading '-', wrapping
-  // negative values to ULLONG_MAX. Reject a sign after those spaces too.
-  const char* first = raw;
-  while (*first == ' ' || *first == '\t' || *first == '\n' || *first == '\r' ||
-         *first == '\f' || *first == '\v') {
-    ++first;
-  }
-  if (*first == '-' || *first == '+') {
-    return fallback;  // signs are rejected: '-' wraps via strtoull, '+' is
-                      // inconsistent
-  }
-  char* end = nullptr;
-  errno = 0;
-  const unsigned long long parsed = std::strtoull(raw, &end, 10);
-  if (errno == ERANGE || end == raw || *end != '\0' ||
-      parsed > std::numeric_limits<size_t>::max()) {
-    return fallback;  // overflow: do not silently turn a bad value into a limit
-  }
-  return static_cast<size_t>(parsed);
+  return ::tinylamb::platform::ReadEnvUnsignedSize(name, fallback);
 }
 
 bool ReadEnvBool(const char* name) noexcept {
@@ -183,28 +161,15 @@ size_t ProcessMemoryBudget::ParseTempLimitBytes(const char* raw) noexcept {
   if (raw == nullptr || raw[0] == '\0') {
     return 0;
   }
-  const char* first = raw;
-  while (*first == ' ' || *first == '\t' || *first == '\n' || *first == '\r' ||
-         *first == '\f' || *first == '\v') {
-    ++first;
-  }
-  if (*first == '-' || *first == '+') {
+  const std::optional<size_t> parsed =
+      ::tinylamb::platform::ParseUnsignedSizeEnv(raw);
+  if (!parsed.has_value()) {
     LOG(LogLevel::kWarn) << "Malformed TINYLAMB_TEMP_LIMIT_BYTES=\"" << raw
                          << "\"; falling back to "
                          << kMalformedTempLimitFallbackBytes << " bytes";
     return kMalformedTempLimitFallbackBytes;
   }
-  char* end = nullptr;
-  errno = 0;
-  const unsigned long long parsed = std::strtoull(raw, &end, 10);
-  if (errno == ERANGE || end == raw || *end != '\0' ||
-      parsed > std::numeric_limits<size_t>::max()) {
-    LOG(LogLevel::kWarn) << "Malformed TINYLAMB_TEMP_LIMIT_BYTES=\"" << raw
-                         << "\"; falling back to "
-                         << kMalformedTempLimitFallbackBytes << " bytes";
-    return kMalformedTempLimitFallbackBytes;
-  }
-  return static_cast<size_t>(parsed);
+  return *parsed;
 }
 
 ProcessMemoryBudget::PoolBudgetConfig
@@ -314,17 +279,8 @@ void ProcessMemoryBudget::UpdatePeak(std::atomic<size_t>& peak,
 
 std::atomic<size_t>& ProcessMemoryBudget::PoolCounter(
     MemoryPoolKind pool) noexcept {
-  switch (pool) {
-    case MemoryPoolKind::kStorage:
-      return storage_used_;
-    case MemoryPoolKind::kColumnar:
-      return columnar_used_;
-    case MemoryPoolKind::kTx:
-      return tx_used_;
-    case MemoryPoolKind::kQuery:
-    default:
-      return query_used_;
-  }
+  return const_cast<std::atomic<size_t>&>(
+      static_cast<const ProcessMemoryBudget*>(this)->PoolCounter(pool));
 }
 
 const std::atomic<size_t>& ProcessMemoryBudget::PoolCounter(
@@ -520,6 +476,28 @@ void ProcessMemoryBudget::ResetPeaks() noexcept {
   peak_unaccounted_rss_bytes_.store(0, std::memory_order_release);
 }
 
+template <typename Fn>
+void NotifyTelemetry(OocQueryMetrics& global, Fn&& fn) noexcept {
+  fn(global);
+  ForEachActiveQueryMetrics(std::forward<Fn>(fn));
+}
+
+template <typename Fn>
+size_t RunReclaimHookScope(Fn&& fn, ProcessMemoryBudget& budget) noexcept {
+  if (tl_in_reclaim_hook) {
+    return 0;
+  }
+  tl_in_reclaim_hook = true;
+  UnwindGuard clear_reclaim_flag([] { tl_in_reclaim_hook = false; });
+  const size_t reclaimed = fn();
+  tl_in_reclaim_hook = false;
+  clear_reclaim_flag.Disarm();
+  if (reclaimed > 0) {
+    budget.RecordReclaim(reclaimed);
+  }
+  return reclaimed;
+}
+
 void ProcessMemoryBudget::RecordOperatorPeakBytes(size_t bytes) noexcept {
   // Called from per-row OOC sink hot paths. telemetry_ is one process-global
   // cache line: avoid the CAS unless the global peak actually moves. Query
@@ -532,26 +510,24 @@ void ProcessMemoryBudget::RecordOperatorPeakBytes(size_t bytes) noexcept {
 }
 
 void ProcessMemoryBudget::RecordSpillBytes(size_t bytes) noexcept {
-  telemetry_.RecordSpillBytes(bytes);
-  ForEachActiveQueryMetrics(
-      [&](OocQueryMetrics& m) { m.RecordSpillBytes(bytes); });
+  NotifyTelemetry(telemetry_,
+                  [bytes](OocQueryMetrics& m) { m.RecordSpillBytes(bytes); });
 }
 
 void ProcessMemoryBudget::RecordPartitionDepth(uint32_t depth) noexcept {
-  telemetry_.RecordPartitionDepth(depth);
-  ForEachActiveQueryMetrics(
-      [&](OocQueryMetrics& m) { m.RecordPartitionDepth(depth); });
+  NotifyTelemetry(telemetry_, [depth](OocQueryMetrics& m) {
+    m.RecordPartitionDepth(depth);
+  });
 }
 
 void ProcessMemoryBudget::RecordSkewFallback() noexcept {
-  telemetry_.RecordSkewFallback();
-  ForEachActiveQueryMetrics([](OocQueryMetrics& m) { m.RecordSkewFallback(); });
+  NotifyTelemetry(telemetry_,
+                  [](OocQueryMetrics& m) { m.RecordSkewFallback(); });
 }
 
 void ProcessMemoryBudget::RecordReclaim(size_t bytes) noexcept {
-  telemetry_.RecordReclaim(bytes);
-  ForEachActiveQueryMetrics(
-      [&](OocQueryMetrics& m) { m.RecordReclaim(bytes); });
+  NotifyTelemetry(telemetry_,
+                  [bytes](OocQueryMetrics& m) { m.RecordReclaim(bytes); });
 }
 
 OocTelemetrySnapshot ProcessMemoryBudget::TelemetrySnapshot() const noexcept {
@@ -900,46 +876,30 @@ size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
 
 size_t ProcessMemoryBudget::InvokeReclaimStage(ReclaimStage stage,
                                                size_t target_bytes) noexcept {
-  if (tl_in_reclaim_hook || target_bytes == 0) {
+  if (target_bytes == 0) {
     return 0;
   }
-  tl_in_reclaim_hook = true;
-  UnwindGuard clear_reclaim_flag([] { tl_in_reclaim_hook = false; });
-  const size_t reclaimed = InvokeReclaimStageUnlocked(stage, target_bytes);
-  tl_in_reclaim_hook = false;
-  clear_reclaim_flag.Disarm();
-  if (reclaimed > 0) {
-    RecordReclaim(reclaimed);
-  }
-  return reclaimed;
+  return RunReclaimHookScope(
+      [&] { return InvokeReclaimStageUnlocked(stage, target_bytes); }, *this);
 }
 
 size_t ProcessMemoryBudget::InvokeReclaimHooks(size_t target_bytes) noexcept {
-  if (tl_in_reclaim_hook) {
-    return 0;
-  }
-  tl_in_reclaim_hook = true;
-  UnwindGuard clear_reclaim_flag([] { tl_in_reclaim_hook = false; });
-  size_t reclaimed_total = 0;
-  for (ReclaimStage stage :
-       {ReclaimStage::kColumnar, ReclaimStage::kCleanStorage,
-        ReclaimStage::kSpillableQuery}) {
-    if (reclaimed_total >= target_bytes) {
-      break;
-    }
-    reclaimed_total = SaturatingAdd(
-        reclaimed_total,
-        InvokeReclaimStageUnlocked(stage, target_bytes - reclaimed_total));
-    if (reclaimed_total >= target_bytes) {
-      break;
-    }
-  }
-  tl_in_reclaim_hook = false;
-  clear_reclaim_flag.Disarm();
-  if (reclaimed_total > 0) {
-    RecordReclaim(reclaimed_total);
-  }
-  return reclaimed_total;
+  return RunReclaimHookScope(
+      [&] {
+        size_t reclaimed_total = 0;
+        for (ReclaimStage stage :
+             {ReclaimStage::kColumnar, ReclaimStage::kCleanStorage,
+              ReclaimStage::kSpillableQuery}) {
+          if (reclaimed_total >= target_bytes) {
+            break;
+          }
+          reclaimed_total = SaturatingAdd(
+              reclaimed_total, InvokeReclaimStageUnlocked(
+                                   stage, target_bytes - reclaimed_total));
+        }
+        return reclaimed_total;
+      },
+      *this);
 }
 
 void ProcessMemoryBudget::NotifyReleaseListeners() {
@@ -1269,29 +1229,23 @@ void ProcessMemoryBudget::ApplyConfigForTest(const PoolBudgetConfig& cfg,
   emergency_limit_.store(cfg.emergency_limit, std::memory_order_release);
 }
 
-bool ProcessMemoryBudget::ConsumeInjectedMemoryFailure() noexcept {
-  uint64_t cur = inject_memory_fail_countdown_.load(std::memory_order_relaxed);
+bool ConsumeInjectedCountdown(std::atomic<uint64_t>& countdown) noexcept {
+  uint64_t cur = countdown.load(std::memory_order_relaxed);
   while (cur > 0) {
-    if (inject_memory_fail_countdown_.compare_exchange_weak(
-            cur, cur - 1, std::memory_order_acq_rel,
-            std::memory_order_relaxed)) {
+    if (countdown.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
+                                        std::memory_order_relaxed)) {
       return cur == 1;
     }
   }
   return false;
 }
 
+bool ProcessMemoryBudget::ConsumeInjectedMemoryFailure() noexcept {
+  return ConsumeInjectedCountdown(inject_memory_fail_countdown_);
+}
+
 bool ProcessMemoryBudget::ConsumeInjectedSpillIoFailure() noexcept {
-  uint64_t cur =
-      inject_spill_io_fail_countdown_.load(std::memory_order_relaxed);
-  while (cur > 0) {
-    if (inject_spill_io_fail_countdown_.compare_exchange_weak(
-            cur, cur - 1, std::memory_order_acq_rel,
-            std::memory_order_relaxed)) {
-      return cur == 1;
-    }
-  }
-  return false;
+  return ConsumeInjectedCountdown(inject_spill_io_fail_countdown_);
 }
 
 void ProcessMemoryBudget::SetStoragePoolLimitForTest(size_t bytes) noexcept {

@@ -35,54 +35,47 @@
 namespace tinylamb {
 namespace {
 
-uint16_t ReadU16LE(const char* p) noexcept {
-  return static_cast<uint16_t>(
-      static_cast<unsigned char>(p[0]) |
-      (static_cast<unsigned>(static_cast<unsigned char>(p[1])) << 8U));
-}
-
-void WriteU16LE(char* p, uint16_t v) noexcept {
-  p[0] = static_cast<char>(v & 0xFFU);
-  p[1] = static_cast<char>((v >> 8U) & 0xFFU);
-}
-
-uint32_t ReadU32LE(const char* p) noexcept {
-  uint32_t v = 0;
-  for (size_t i = 0; i < 4; ++i) {
-    v |= static_cast<uint32_t>(static_cast<unsigned char>(p[i])) << (8U * i);
+template <typename UIntT, bool BigEndian>
+UIntT ReadInt(const char* p) noexcept {
+  UIntT v = 0;
+  for (size_t i = 0; i < sizeof(UIntT); ++i) {
+    const size_t shift = 8U * (BigEndian ? (sizeof(UIntT) - 1U - i) : i);
+    v |= static_cast<UIntT>(static_cast<unsigned char>(p[i])) << shift;
   }
   return v;
 }
 
-void WriteU32LE(char* p, uint32_t v) noexcept {
-  for (size_t i = 0; i < 4; ++i) {
-    p[i] = static_cast<char>((v >> (8U * i)) & 0xFFU);
+template <typename UIntT, bool BigEndian>
+void WriteInt(char* p, UIntT v) noexcept {
+  for (size_t i = 0; i < sizeof(UIntT); ++i) {
+    const size_t shift = 8U * (BigEndian ? (sizeof(UIntT) - 1U - i) : i);
+    p[i] = static_cast<char>((v >> shift) & 0xFFU);
   }
 }
 
+uint16_t ReadU16LE(const char* p) noexcept {
+  return ReadInt<uint16_t, false>(p);
+}
+void WriteU16LE(char* p, uint16_t v) noexcept {
+  WriteInt<uint16_t, false>(p, v);
+}
+uint32_t ReadU32LE(const char* p) noexcept {
+  return ReadInt<uint32_t, false>(p);
+}
+void WriteU32LE(char* p, uint32_t v) noexcept {
+  WriteInt<uint32_t, false>(p, v);
+}
 uint16_t ReadU16BE(const char* p) noexcept {
-  return static_cast<uint16_t>(
-      (static_cast<unsigned>(static_cast<unsigned char>(p[0])) << 8U) |
-      static_cast<unsigned char>(p[1]));
+  return ReadInt<uint16_t, true>(p);
 }
-
 void WriteU16BE(char* p, uint16_t v) noexcept {
-  p[0] = static_cast<char>((v >> 8U) & 0xFFU);
-  p[1] = static_cast<char>(v & 0xFFU);
+  WriteInt<uint16_t, true>(p, v);
 }
-
 uint32_t ReadU32BE(const char* p) noexcept {
-  return (static_cast<uint32_t>(static_cast<unsigned char>(p[0])) << 24U) |
-         (static_cast<uint32_t>(static_cast<unsigned char>(p[1])) << 16U) |
-         (static_cast<uint32_t>(static_cast<unsigned char>(p[2])) << 8U) |
-         static_cast<uint32_t>(static_cast<unsigned char>(p[3]));
+  return ReadInt<uint32_t, true>(p);
 }
-
 void WriteU32BE(char* p, uint32_t v) noexcept {
-  p[0] = static_cast<char>((v >> 24U) & 0xFFU);
-  p[1] = static_cast<char>((v >> 16U) & 0xFFU);
-  p[2] = static_cast<char>((v >> 8U) & 0xFFU);
-  p[3] = static_cast<char>(v & 0xFFU);
+  WriteInt<uint32_t, true>(p, v);
 }
 
 // Preserve the signed decimal and hexadecimal forms accepted by strtof,
@@ -483,24 +476,117 @@ StatusOr<SplitVectorBlock> SplitVectorBlock::Build(
   return blk;
 }
 
+namespace {
+
+void ReconstructVectorPayloadRow(uint16_t dim, const uint16_t* hi_row,
+                                 const uint16_t* lo_row,
+                                 std::string* out_payload) {
+  out_payload->resize(VectorPayloadBytes(dim));
+  char* dst = out_payload->data();
+  WriteU16LE(dst, dim);
+  dst += sizeof(uint16_t);
+  for (uint16_t j = 0; j < dim; ++j) {
+    const uint32_t hi = static_cast<uint32_t>(hi_row[j]) << 16U;
+    const uint32_t lo =
+        lo_row == nullptr ? 0U : static_cast<uint32_t>(lo_row[j]);
+    WriteU32LE(dst, hi | lo);
+    dst += sizeof(uint32_t);
+  }
+}
+
+template <typename KeyEmitFn, typename ReconstructFn>
+Status FilterSplitVectorRange(const SplitVectorBlock& block,
+                              std::span<const float> q, double threshold,
+                              bool strict_less, SplitVectorScanStats* stats,
+                              KeyEmitFn&& emit_match,
+                              ReconstructFn&& reconstruct_row) {
+  if (q.size() != block.dim) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "query vector dimension mismatch");
+  }
+  if (std::isnan(threshold)) {
+    return Status::kSuccess;
+  }
+  double q_norm_sq = 0.0;
+  for (const float v : q) {
+    if (!std::isfinite(v)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "query vector contains non-finite value");
+    }
+    q_norm_sq += static_cast<double>(v) * static_cast<double>(v);
+  }
+  const double q_norm = std::sqrt(q_norm_sq);
+
+  std::string q_payload;
+  RETURN_IF_FAIL(EncodeVectorPayload(q, &q_payload));
+  std::string recon_payload;
+  const uint64_t hi_row_bytes =
+      static_cast<uint64_t>(block.dim) * sizeof(uint16_t);
+
+  for (uint32_t r = 0; r < block.row_count; ++r) {
+    if (stats != nullptr) {
+      ++stats->rows_scanned;
+    }
+    if (block.nulls[r] != 0 || block.is_zero[r] != 0 || q_norm == 0.0) {
+      if (stats != nullptr) {
+        ++stats->null_or_zero_rows;
+      }
+      continue;
+    }
+    double lo = 0.0;
+    double hi = 2.0;
+    if (stats != nullptr) {
+      stats->hi_bytes_read += hi_row_bytes;
+    }
+    if (block.CosineDistanceInterval(r, q, q_norm, &lo, &hi)) {
+      const bool accepted = strict_less ? (hi < threshold) : (hi <= threshold);
+      const bool rejected = strict_less ? (lo >= threshold) : (lo > threshold);
+      if (accepted) {
+        emit_match(r);
+        if (stats != nullptr) {
+          ++stats->decided_by_hi_only;
+          ++stats->accepted_by_hi_only;
+        }
+        continue;
+      }
+      if (rejected) {
+        if (stats != nullptr) {
+          ++stats->decided_by_hi_only;
+          ++stats->rejected_by_hi_only;
+        }
+        continue;
+      }
+    }
+    uint64_t row_lo_read = 0;
+    RETURN_IF_FAIL(reconstruct_row(r, &recon_payload, &row_lo_read));
+    if (stats != nullptr) {
+      ++stats->reconstructed_rows;
+      stats->lo_bytes_read += row_lo_read;
+    }
+    ASSIGN_OR_RETURN(double, dist,
+                     VectorCosineDistance(recon_payload, q_payload));
+    const bool exact_match =
+        !std::isnan(dist) &&
+        (strict_less ? (dist < threshold) : (dist <= threshold));
+    if (exact_match) {
+      emit_match(r);
+    }
+  }
+  return Status::kSuccess;
+}
+
+}  // namespace
+
 Status SplitVectorBlock::ReconstructRow(uint32_t row_idx,
                                         std::string* out_payload) const {
   if (row_idx >= row_count || nulls[row_idx] != 0) {
     return StatusError(StatusCode::kInvalidArgument,
                        "cannot reconstruct NULL or out-of-range vector row");
   }
-  out_payload->resize(VectorPayloadBytes(dim));
-  char* dst = out_payload->data();
-  WriteU16LE(dst, dim);
-  dst += sizeof(uint16_t);
   const size_t base = static_cast<size_t>(row_idx) * dim;
-  for (uint16_t j = 0; j < dim; ++j) {
-    const uint32_t hi = static_cast<uint32_t>(hi_stream[base + j]) << 16U;
-    const uint32_t lo =
-        lo_all_zero ? 0U : static_cast<uint32_t>(lo_stream[base + j]);
-    WriteU32LE(dst, hi | lo);
-    dst += sizeof(uint32_t);
-  }
+  ReconstructVectorPayloadRow(dim, hi_stream.data() + base,
+                              lo_all_zero ? nullptr : lo_stream.data() + base,
+                              out_payload);
   return Status::kSuccess;
 }
 
@@ -579,120 +665,36 @@ Status SplitVectorBlock::FilterRange(std::span<const float> q, double threshold,
                                      std::vector<uint32_t>* matched_rows,
                                      SplitVectorScanStats* stats,
                                      bool strict_less) const {
-  if (q.size() != dim) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "query vector dimension mismatch");
-  }
   matched_rows->clear();
-  if (std::isnan(threshold)) {
-    return Status::kSuccess;
-  }
-  double q_norm_sq = 0.0;
-  for (const float v : q) {
-    if (!std::isfinite(v)) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "query vector contains non-finite value");
-    }
-    q_norm_sq += static_cast<double>(v) * static_cast<double>(v);
-  }
-  const double q_norm = std::sqrt(q_norm_sq);
-
-  std::string q_payload;
-  RETURN_IF_FAIL(EncodeVectorPayload(q, &q_payload));
-  std::string recon_payload;
-  const uint64_t hi_row_bytes = static_cast<uint64_t>(dim) * sizeof(uint16_t);
   const uint64_t lo_row_bytes =
       lo_all_zero ? 0ULL : static_cast<uint64_t>(dim) * sizeof(uint16_t);
-
-  for (uint32_t r = 0; r < row_count; ++r) {
-    if (stats != nullptr) {
-      ++stats->rows_scanned;
-    }
-    if (nulls[r] != 0 || is_zero[r] != 0 || q_norm == 0.0) {
-      if (stats != nullptr) {
-        ++stats->null_or_zero_rows;
-      }
-      continue;
-    }
-    double lo = 0.0;
-    double hi = 2.0;
-    if (stats != nullptr) {
-      stats->hi_bytes_read += hi_row_bytes;
-    }
-    if (CosineDistanceInterval(r, q, q_norm, &lo, &hi)) {
-      const bool accepted = strict_less ? (hi < threshold) : (hi <= threshold);
-      const bool rejected = strict_less ? (lo >= threshold) : (lo > threshold);
-      if (accepted) {
-        matched_rows->push_back(r);
-        if (stats != nullptr) {
-          ++stats->decided_by_hi_only;
-          ++stats->accepted_by_hi_only;
-        }
-        continue;
-      }
-      if (rejected) {
-        if (stats != nullptr) {
-          ++stats->decided_by_hi_only;
-          ++stats->rejected_by_hi_only;
-        }
-        continue;
-      }
-    }
-    // Boundary row or unsafe denominator: read lo_stream, reconstruct exact
-    // FP32 bits, and evaluate the exact reference cosine distance kernel.
-    RETURN_IF_FAIL(ReconstructRow(r, &recon_payload));
-    if (stats != nullptr) {
-      ++stats->reconstructed_rows;
-      stats->lo_bytes_read += lo_row_bytes;
-    }
-    ASSIGN_OR_RETURN(double, dist,
-                     VectorCosineDistance(recon_payload, q_payload));
-    const bool exact_match =
-        !std::isnan(dist) &&
-        (strict_less ? (dist < threshold) : (dist <= threshold));
-    if (exact_match) {
-      matched_rows->push_back(r);
-    }
-  }
-  return Status::kSuccess;
+  return FilterSplitVectorRange(
+      *this, q, threshold, strict_less, stats,
+      [matched_rows](uint32_t r) { matched_rows->push_back(r); },
+      [this, lo_row_bytes](uint32_t r, std::string* out, uint64_t* lo_read) {
+        *lo_read = lo_row_bytes;
+        return ReconstructRow(r, out);
+      });
 }
 
 namespace {
 
 Status WriteAllFd(int fd, const void* buf, size_t len) {
-  const auto* p = static_cast<const char*>(buf);
-  size_t off = 0;
-  while (off < len) {
-    const ssize_t n = platform::Write(fd, p + off, len - off);
-    if (n <= 0) {
-      if (n < 0 && errno == EINTR) {
-        continue;
-      }
-      return StatusError(StatusCode::kIOError,
-                         "write failed for split vector file");
-    }
-    off += static_cast<size_t>(n);
+  if (platform::WriteAll(fd, buf, len) != 0) {
+    return StatusError(StatusCode::kIOError,
+                       "write failed for split vector file");
   }
   return Status::kSuccess;
 }
 
 Status PreadAllFd(int fd, void* buf, size_t len, uint64_t offset) {
-  auto* p = static_cast<char*>(buf);
-  size_t off = 0;
-  while (off < len) {
-    const ssize_t n = platform::Pread(fd, p + off, len - off,
-                                      static_cast<int64_t>(offset + off));
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return StatusError(StatusCode::kIOError,
-                         "pread failed for split vector file");
-    }
-    if (n == 0) {
-      return StatusError(StatusCode::kCorrupt, "truncated split vector file");
-    }
-    off += static_cast<size_t>(n);
+  const int rc = platform::PreadAll(fd, buf, len, static_cast<int64_t>(offset));
+  if (rc == 1) {
+    return StatusError(StatusCode::kCorrupt, "truncated split vector file");
+  }
+  if (rc < 0) {
+    return StatusError(StatusCode::kIOError,
+                       "pread failed for split vector file");
   }
   return Status::kSuccess;
 }
@@ -752,6 +754,11 @@ Status SplitVectorBlock::WriteToFile(
   hdr.checkpoint_lsn = checkpoint_lsn;
 
   Status st = WriteAllFd(fd, &hdr, sizeof(hdr));
+  auto write_chunk = [&](const void* data, size_t len) {
+    if (st == Status::kSuccess && len > 0) {
+      st = WriteAllFd(fd, data, len);
+    }
+  };
   if (st == Status::kSuccess && row_count > 0) {
     std::string keys_buf(keys_bytes, '\0');
     char* kp = keys_buf.data();
@@ -761,28 +768,16 @@ Status SplitVectorBlock::WriteToFile(
       std::memcpy(kp, &slot, sizeof(slot));
       kp += sizeof(slot);
     }
-    st = WriteAllFd(fd, keys_buf.data(), keys_buf.size());
+    write_chunk(keys_buf.data(), keys_buf.size());
+    write_chunk(nulls.data(), nulls.size());
+    write_chunk(is_zero.data(), is_zero.size());
+    write_chunk(norm_lo.data(), norm_lo.size() * sizeof(double));
+    write_chunk(norm_hi.data(), norm_hi.size() * sizeof(double));
+    write_chunk(err_bound.data(), err_bound.size() * sizeof(double));
   }
-  if (st == Status::kSuccess && row_count > 0) {
-    st = WriteAllFd(fd, nulls.data(), nulls.size());
-  }
-  if (st == Status::kSuccess && row_count > 0) {
-    st = WriteAllFd(fd, is_zero.data(), is_zero.size());
-  }
-  if (st == Status::kSuccess && row_count > 0) {
-    st = WriteAllFd(fd, norm_lo.data(), norm_lo.size() * sizeof(double));
-  }
-  if (st == Status::kSuccess && row_count > 0) {
-    st = WriteAllFd(fd, norm_hi.data(), norm_hi.size() * sizeof(double));
-  }
-  if (st == Status::kSuccess && row_count > 0) {
-    st = WriteAllFd(fd, err_bound.data(), err_bound.size() * sizeof(double));
-  }
-  if (st == Status::kSuccess && !hi_stream.empty()) {
-    st = WriteAllFd(fd, hi_stream.data(), hi_stream.size() * sizeof(uint16_t));
-  }
-  if (st == Status::kSuccess && !lo_all_zero && !lo_stream.empty()) {
-    st = WriteAllFd(fd, lo_stream.data(), lo_stream.size() * sizeof(uint16_t));
+  write_chunk(hi_stream.data(), hi_stream.size() * sizeof(uint16_t));
+  if (!lo_all_zero) {
+    write_chunk(lo_stream.data(), lo_stream.size() * sizeof(uint16_t));
   }
   if (st == Status::kSuccess && platform::DataSync(fd) != 0) {
     st =
@@ -938,34 +933,20 @@ StatusOr<SplitVectorFileReader> SplitVectorFileReader::Open(
       reader.row_keys_[i] = {page_id, slot};
     }
 
-    reader.block_.nulls.resize(n);
-    RETURN_IF_FAIL(PreadAllFd(fd, reader.block_.nulls.data(), n, off));
-    off += n;
-
-    reader.block_.is_zero.resize(n);
-    RETURN_IF_FAIL(PreadAllFd(fd, reader.block_.is_zero.data(), n, off));
-    off += n;
-
-    reader.block_.norm_lo.resize(n);
+    auto read_vec = [&](auto& vec, size_t count) -> Status {
+      vec.resize(count);
+      const size_t bytes = count * sizeof(vec[0]);
+      RETURN_IF_FAIL(PreadAllFd(fd, vec.data(), bytes, off));
+      off += bytes;
+      return Status::kSuccess;
+    };
+    RETURN_IF_FAIL(read_vec(reader.block_.nulls, n));
+    RETURN_IF_FAIL(read_vec(reader.block_.is_zero, n));
+    RETURN_IF_FAIL(read_vec(reader.block_.norm_lo, n));
+    RETURN_IF_FAIL(read_vec(reader.block_.norm_hi, n));
+    RETURN_IF_FAIL(read_vec(reader.block_.err_bound, n));
     RETURN_IF_FAIL(
-        PreadAllFd(fd, reader.block_.norm_lo.data(), n * sizeof(double), off));
-    off += static_cast<uint64_t>(n) * sizeof(double);
-
-    reader.block_.norm_hi.resize(n);
-    RETURN_IF_FAIL(
-        PreadAllFd(fd, reader.block_.norm_hi.data(), n * sizeof(double), off));
-    off += static_cast<uint64_t>(n) * sizeof(double);
-
-    reader.block_.err_bound.resize(n);
-    RETURN_IF_FAIL(PreadAllFd(fd, reader.block_.err_bound.data(),
-                              n * sizeof(double), off));
-    off += static_cast<uint64_t>(n) * sizeof(double);
-
-    reader.block_.hi_stream.resize(static_cast<size_t>(n) * hdr.dim);
-    const size_t hi_bytes = reader.block_.hi_stream.size() * sizeof(uint16_t);
-    RETURN_IF_FAIL(
-        PreadAllFd(fd, reader.block_.hi_stream.data(), hi_bytes, off));
-    off += hi_bytes;
+        read_vec(reader.block_.hi_stream, static_cast<size_t>(n) * hdr.dim));
   }
   if (off != reader.lo_offset_) {
     return StatusError(StatusCode::kCorrupt,
@@ -1036,19 +1017,10 @@ Status SplitVectorFileReader::ReconstructRowFromDisk(
       *bytes_read += row_bytes;
     }
   }
-  out_payload->resize(VectorPayloadBytes(d));
-  char* dst = out_payload->data();
-  WriteU16LE(dst, d);
-  dst += sizeof(uint16_t);
   const size_t base = static_cast<size_t>(row_idx) * d;
-  for (uint16_t j = 0; j < d; ++j) {
-    const uint32_t hi = static_cast<uint32_t>(block_.hi_stream[base + j])
-                        << 16U;
-    const uint32_t lo =
-        block_.lo_all_zero ? 0U : static_cast<uint32_t>(lo_row[j]);
-    WriteU32LE(dst, hi | lo);
-    dst += sizeof(uint32_t);
-  }
+  ReconstructVectorPayloadRow(d, block_.hi_stream.data() + base,
+                              block_.lo_all_zero ? nullptr : lo_row.data(),
+                              out_payload);
   return Status::kSuccess;
 }
 
@@ -1056,80 +1028,15 @@ Status SplitVectorFileReader::FilterRange(
     std::span<const float> q, double threshold, bool strict_less,
     std::vector<std::pair<uint64_t, uint32_t>>* matched_keys,
     SplitVectorScanStats* stats) const {
-  if (q.size() != block_.dim) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "query vector dimension mismatch");
-  }
   matched_keys->clear();
-  if (std::isnan(threshold)) {
-    return Status::kSuccess;
-  }
-  double q_norm_sq = 0.0;
-  for (const float v : q) {
-    if (!std::isfinite(v)) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "query vector contains non-finite value");
-    }
-    q_norm_sq += static_cast<double>(v) * static_cast<double>(v);
-  }
-  const double q_norm = std::sqrt(q_norm_sq);
-
-  std::string q_payload;
-  RETURN_IF_FAIL(EncodeVectorPayload(q, &q_payload));
-  std::string recon_payload;
-  const uint64_t hi_row_bytes =
-      static_cast<uint64_t>(block_.dim) * sizeof(uint16_t);
-
-  for (uint32_t r = 0; r < block_.row_count; ++r) {
-    if (stats != nullptr) {
-      ++stats->rows_scanned;
-    }
-    if (block_.nulls[r] != 0 || block_.is_zero[r] != 0 || q_norm == 0.0) {
-      if (stats != nullptr) {
-        ++stats->null_or_zero_rows;
-      }
-      continue;
-    }
-    double lo = 0.0;
-    double hi = 2.0;
-    if (stats != nullptr) {
-      stats->hi_bytes_read += hi_row_bytes;
-    }
-    if (block_.CosineDistanceInterval(r, q, q_norm, &lo, &hi)) {
-      const bool accepted = strict_less ? (hi < threshold) : (hi <= threshold);
-      const bool rejected = strict_less ? (lo >= threshold) : (lo > threshold);
-      if (accepted) {
+  return FilterSplitVectorRange(
+      block_, q, threshold, strict_less, stats,
+      [this, matched_keys](uint32_t r) {
         matched_keys->push_back(row_keys_[r]);
-        if (stats != nullptr) {
-          ++stats->decided_by_hi_only;
-          ++stats->accepted_by_hi_only;
-        }
-        continue;
-      }
-      if (rejected) {
-        if (stats != nullptr) {
-          ++stats->decided_by_hi_only;
-          ++stats->rejected_by_hi_only;
-        }
-        continue;
-      }
-    }
-    uint64_t row_lo_read = 0;
-    RETURN_IF_FAIL(ReconstructRowFromDisk(r, &recon_payload, &row_lo_read));
-    if (stats != nullptr) {
-      ++stats->reconstructed_rows;
-      stats->lo_bytes_read += row_lo_read;
-    }
-    ASSIGN_OR_RETURN(double, dist,
-                     VectorCosineDistance(recon_payload, q_payload));
-    const bool exact_match =
-        !std::isnan(dist) &&
-        (strict_less ? (dist < threshold) : (dist <= threshold));
-    if (exact_match) {
-      matched_keys->push_back(row_keys_[r]);
-    }
-  }
-  return Status::kSuccess;
+      },
+      [this](uint32_t r, std::string* out, uint64_t* lo_read) {
+        return ReconstructRowFromDisk(r, out, lo_read);
+      });
 }
 
 }  // namespace tinylamb

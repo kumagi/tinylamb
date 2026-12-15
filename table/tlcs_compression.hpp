@@ -105,13 +105,6 @@ inline constexpr size_t kTemporalTextPackedBytes = 6;
     std::vector<uint8_t>* bytes_out, std::vector<uint32_t>* ends_out,
     bool lengths_only = false, std::span<const uint32_t> selected_rows = {});
 
-// Evaluates `row contains needle` directly over a front-coded dictionary block
-// without expanding row strings. Writes ascending matching row ordinals into
-// `matching_rows_out`. Returns false only on corrupt input.
-[[nodiscard]] bool MatchVarCharFrontDictContains(
-    std::span<const uint8_t> encoded, const uint8_t* nulls, uint32_t n,
-    std::string_view needle, std::vector<uint32_t>* matching_rows_out);
-
 // ============================================================================
 // 4. Bit-Packed Strided Frame-of-Reference
 //    (Compression/IntegerFrames.lean: sound_ForEnvelope, sound_StrideFactor,
@@ -240,12 +233,6 @@ struct ZstdDecodedFrame {
     std::span<const uint8_t> packed, const uint8_t* nulls, uint32_t n,
     std::vector<uint8_t>* bytes_out, std::vector<uint32_t>* ends_out,
     bool lengths_only = false, std::span<const uint32_t> selected_rows = {});
-
-// Evaluates `row contains needle` directly over an unpacked `(len, bytes)`
-// payload without copying row strings. Returns false only on corrupt input.
-[[nodiscard]] bool MatchZstdVarCharUnpackedContains(
-    std::span<const uint8_t> packed, const uint8_t* nulls, uint32_t n,
-    std::string_view needle, std::vector<uint32_t>* matching_rows_out);
 
 }  // namespace tinylamb::tlcs_compression
 

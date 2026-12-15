@@ -219,7 +219,7 @@ class ProcessMemoryBudget {
   // per_connection_buffer_bytes`) into the D1 `kTx` floor (ooca-v2.md §5.6).
   // Returns false on overflow, leaving existing reservations intact. Callers
   // must pair each successful `TryAddServerBufferFloorBytes(n)` with exactly
-  // one `SubServerBufferFloorBytes(n)` (or use `ScopedServerBufferFloor`).
+  // one `SubServerBufferFloorBytes(n)`.
   [[nodiscard]] bool TryAddServerBufferFloorBytes(size_t bytes) noexcept {
     size_t cur = server_tx_floor_.load(std::memory_order_acquire);
     while (bytes <= std::numeric_limits<size_t>::max() - cur) {
@@ -241,55 +241,6 @@ class ProcessMemoryBudget {
         std::memory_order_acquire)) {
     }
   }
-  // RAII guard pairing TryAddServerBufferFloorBytes / SubServerBufferFloorBytes
-  // so a rejected add never triggers a mismatched subtract on scope exit.
-  class ScopedServerBufferFloor {
-   public:
-    ScopedServerBufferFloor() noexcept = default;
-    ScopedServerBufferFloor(ProcessMemoryBudget& budget, size_t bytes) noexcept
-        : budget_(&budget),
-          reserved_(budget.TryAddServerBufferFloorBytes(bytes) ? bytes : 0),
-          acquired_(reserved_ == bytes) {}
-    ScopedServerBufferFloor(const ScopedServerBufferFloor&) = delete;
-    ScopedServerBufferFloor& operator=(const ScopedServerBufferFloor&) = delete;
-    ScopedServerBufferFloor(ScopedServerBufferFloor&& other) noexcept
-        : budget_(other.budget_),
-          reserved_(other.reserved_),
-          acquired_(other.acquired_) {
-      other.budget_ = nullptr;
-      other.reserved_ = 0;
-      other.acquired_ = false;
-    }
-    ScopedServerBufferFloor& operator=(
-        ScopedServerBufferFloor&& other) noexcept {
-      if (this != &other) {
-        Release();
-        budget_ = other.budget_;
-        reserved_ = other.reserved_;
-        acquired_ = other.acquired_;
-        other.budget_ = nullptr;
-        other.reserved_ = 0;
-        other.acquired_ = false;
-      }
-      return *this;
-    }
-    ~ScopedServerBufferFloor() { Release(); }
-    [[nodiscard]] bool ok() const noexcept { return acquired_; }
-    [[nodiscard]] size_t bytes() const noexcept { return reserved_; }
-    void Release() noexcept {
-      if (budget_ != nullptr && reserved_ > 0) {
-        budget_->SubServerBufferFloorBytes(reserved_);
-      }
-      budget_ = nullptr;
-      reserved_ = 0;
-      acquired_ = false;
-    }
-
-   private:
-    ProcessMemoryBudget* budget_{nullptr};
-    size_t reserved_{0};
-    bool acquired_{false};
-  };
   [[nodiscard]] size_t ServerBufferFloorBytes() const noexcept {
     return server_tx_floor_.load(std::memory_order_acquire);
   }

@@ -55,6 +55,51 @@ bool ForcePlain() {
   return ::tinylamb::platform::GetEnv("TINYLAMB_FORCE_PLAIN") != nullptr;
 }
 
+inline void StoreBE32At(char* p, uint32_t v) noexcept {
+  const uint32_t be = htobe32(v);
+  std::memcpy(p, &be, sizeof(be));
+}
+
+inline std::pair<int64_t, int64_t> MinMaxI64(const std::vector<int64_t>& vals) {
+  int64_t mn = vals.front();
+  int64_t mx = vals.front();
+  for (int64_t v : vals) {
+    mn = std::min(mn, v);
+    mx = std::max(mx, v);
+  }
+  return {mn, mx};
+}
+
+EncodedCol PackI64Dict(Scheme scheme, const std::vector<uint64_t>& codes,
+                       const std::vector<int64_t>& dict) {
+  const int cw = BitsNeeded(dict.size() - 1);
+  EncodedCol e;
+  e.scheme = scheme;
+  e.param = static_cast<uint32_t>(dict.size());
+  AppendBE16(e.buf, static_cast<uint16_t>(dict.size()));
+  AppendPackBits(e.buf, codes, cw);
+  for (int64_t v : dict) {
+    AppendI64(e.buf, v);
+  }
+  return e;
+}
+
+template <typename DictRange>
+EncodedCol PackStrDict(Scheme scheme, const std::vector<uint64_t>& codes,
+                       const DictRange& dict) {
+  const int cw = BitsNeeded(dict.size() - 1);
+  EncodedCol e;
+  e.scheme = scheme;
+  e.param = static_cast<uint32_t>(dict.size());
+  AppendBE16(e.buf, static_cast<uint16_t>(dict.size()));
+  AppendPackBits(e.buf, codes, cw);
+  for (std::string_view s : dict) {
+    AppendBE32(e.buf, static_cast<uint32_t>(s.size()));
+    e.buf.insert(e.buf.end(), s.begin(), s.end());
+  }
+  return e;
+}
+
 EncodedCol EncConstI64(int64_t v) {
   EncodedCol e;
   e.scheme = Scheme::kConst;
@@ -102,11 +147,7 @@ EncodedCol EncForBA(const std::vector<int64_t>& vals, size_t budget) {
   if (vals.empty()) {
     return {};
   }
-  int64_t mn = vals.front(), mx = vals.front();
-  for (int64_t v : vals) {
-    mn = std::min(mn, v);
-    mx = std::max(mx, v);
-  }
+  const auto [mn, mx] = MinMaxI64(vals);
   const uint64_t range = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
   uint32_t bpv = 1;
   while (bpv < 8 && range >> (bpv * 8) != 0) {
@@ -180,16 +221,7 @@ EncodedCol EncDictI64(const std::vector<int64_t>& vals, size_t budget,
       dict.push_back(v);
     }
   }
-  const int cw = BitsNeeded(dict.size() - 1);
-  EncodedCol e;
-  e.scheme = Scheme::kDict;
-  e.param = static_cast<uint32_t>(dict.size());
-  AppendBE16(e.buf, static_cast<uint16_t>(dict.size()));
-  AppendPackBits(e.buf, codes, cw);
-  for (int64_t v : dict) {
-    AppendI64(e.buf, v);
-  }
-  return e;
+  return PackI64Dict(Scheme::kDict, codes, dict);
 }
 
 // Order-preserving dictionary (kOpDict): byte-identical size to EncDictI64
@@ -231,16 +263,7 @@ EncodedCol EncOpDictI64(const std::vector<int64_t>& vals, size_t budget,
         std::lower_bound(distinct.begin(), distinct.end(), v) -
         distinct.begin()));
   }
-  const int cw = BitsNeeded(distinct.size() - 1);
-  EncodedCol e;
-  e.scheme = Scheme::kOpDict;
-  e.param = static_cast<uint32_t>(distinct.size());
-  AppendBE16(e.buf, static_cast<uint16_t>(distinct.size()));
-  AppendPackBits(e.buf, codes, cw);
-  for (int64_t v : distinct) {
-    AppendI64(e.buf, v);  // ascending
-  }
-  return e;
+  return PackI64Dict(Scheme::kOpDict, codes, distinct);
 }
 
 EncodedCol EncDeltaFp(const std::vector<int64_t>& vals, size_t budget) {
@@ -348,17 +371,7 @@ EncodedCol EncDictStr(std::span<const std::string_view> sv) {
     }
     codes.push_back(it->second);
   }
-  const int cw = BitsNeeded(dict.size() - 1);
-  EncodedCol e;
-  e.scheme = Scheme::kDict;
-  e.param = static_cast<uint32_t>(dict.size());
-  AppendBE16(e.buf, static_cast<uint16_t>(dict.size()));
-  AppendPackBits(e.buf, codes, cw);
-  for (const auto& s : dict) {
-    AppendBE32(e.buf, static_cast<uint32_t>(s.size()));
-    e.buf.insert(e.buf.end(), s.begin(), s.end());
-  }
-  return e;
+  return PackStrDict(Scheme::kDict, codes, dict);
 }
 
 // Order-preserving dictionary for strings: dictionary entries are sorted
@@ -383,17 +396,7 @@ EncodedCol EncOpDictStr(const std::vector<std::string_view>& sv) {
   for (std::string_view s : sv) {
     codes.push_back(rank[s]);
   }
-  const int cw = BitsNeeded(distinct.size() - 1);
-  EncodedCol e;
-  e.scheme = Scheme::kOpDict;
-  e.param = static_cast<uint32_t>(distinct.size());
-  AppendBE16(e.buf, static_cast<uint16_t>(distinct.size()));
-  AppendPackBits(e.buf, codes, cw);
-  for (std::string_view s : distinct) {  // ascending
-    AppendBE32(e.buf, static_cast<uint32_t>(s.size()));
-    e.buf.insert(e.buf.end(), s.begin(), s.end());
-  }
-  return e;
+  return PackStrDict(Scheme::kOpDict, codes, distinct);
 }
 
 // --- DuckDB FSST (Fast Static Symbol Table) varchar codec (scheme 15) --------
@@ -466,6 +469,41 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
     }
   };
 
+  auto push_cand = [&](const Candidate& cand) {
+    if (top.size() < kMaxSymbols) {
+      top.push_back(cand);
+      std::push_heap(top.begin(), top.end(), cand_better);
+      return;
+    }
+    if (cand_better(cand, top.front())) {
+      std::pop_heap(top.begin(), top.end(), cand_better);
+      top.back() = cand;
+      std::push_heap(top.begin(), top.end(), cand_better);
+    }
+  };
+  auto match_longest = [&](const char* p, size_t pos, size_t L,
+                           uint64_t* key_out, uint8_t* len_out) -> uint8_t {
+    if (active_lens_mask == 0 || L - pos < 2) {
+      return 0;
+    }
+    const size_t maxL = std::min<size_t>(8, L - pos);
+    uint64_t raw = 0;
+    std::memcpy(&raw, p + pos, maxL);
+    for (int l = static_cast<int>(maxL); l >= 2; --l) {
+      if ((active_lens_mask & static_cast<uint8_t>(1U << (l - 2))) == 0) {
+        continue;
+      }
+      const uint64_t key = l == 8 ? raw : (raw & ((1ULL << (8 * l)) - 1ULL));
+      if (const uint64_t* code =
+              code_by_len[static_cast<size_t>(l) - 2].Find(key)) {
+        *key_out = key;
+        *len_out = static_cast<uint8_t>(l);
+        return static_cast<uint8_t>(*code);
+      }
+    }
+    return 0;
+  };
+
   if (use_optfsst) {
     // Build a deterministic ~16 KiB stride sample of non-empty strings.
     constexpr size_t kSampleByteBudget = 16384;
@@ -534,26 +572,7 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
         while (pos < L) {
           uint8_t matched_len = 0;
           uint64_t matched_key = 0;
-          if (active_lens_mask != 0 && L - pos >= 2) {
-            const size_t maxL = std::min<size_t>(8, L - pos);
-            uint64_t raw = 0;
-            std::memcpy(&raw, p + pos, maxL);
-            for (int l = static_cast<int>(maxL); l >= 2; --l) {
-              if ((active_lens_mask & static_cast<uint8_t>(1U << (l - 2))) ==
-                  0) {
-                continue;
-              }
-              const uint64_t key =
-                  l == 8 ? raw : (raw & ((1ULL << (8 * l)) - 1ULL));
-              if (code_by_len[static_cast<size_t>(l) - 2].Find(key) !=
-                  nullptr) {
-                matched_len = static_cast<uint8_t>(l);
-                matched_key = key;
-                break;
-              }
-            }
-          }
-          if (matched_len == 0) {
+          if (match_longest(p, pos, L, &matched_key, &matched_len) == 0) {
             matched_len = 1;
             matched_key = static_cast<uint8_t>(p[pos]);
           }
@@ -605,16 +624,7 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
         }
         const Candidate cand{
             .key = key, .score = gross - header_cost, .len = len};
-        if (top.size() < kMaxSymbols) {
-          top.push_back(cand);
-          std::push_heap(top.begin(), top.end(), cand_better);
-          return;
-        }
-        if (cand_better(cand, top.front())) {
-          std::pop_heap(top.begin(), top.end(), cand_better);
-          top.back() = cand;
-          std::push_heap(top.begin(), top.end(), cand_better);
-        }
+        push_cand(cand);
       };
 
       for (uint32_t b = 0; b < 256; ++b) {
@@ -654,19 +664,9 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
     top.reserve(kMaxSymbols);
     for (size_t l = 2; l <= 8; ++l) {
       freq_by_len[l - 2].ForEach([&](uint64_t key, uint64_t freq) {
-        const Candidate cand{.key = key,
-                             .score = freq * static_cast<uint64_t>(l - 1),
-                             .len = static_cast<uint32_t>(l)};
-        if (top.size() < kMaxSymbols) {
-          top.push_back(cand);
-          std::push_heap(top.begin(), top.end(), cand_better);
-          return;
-        }
-        if (cand_better(cand, top.front())) {
-          std::pop_heap(top.begin(), top.end(), cand_better);
-          top.back() = cand;
-          std::push_heap(top.begin(), top.end(), cand_better);
-        }
+        push_cand(Candidate{.key = key,
+                            .score = freq * static_cast<uint64_t>(l - 1),
+                            .len = static_cast<uint32_t>(l)});
       });
     }
     if (!top.empty()) {
@@ -774,26 +774,16 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
       const size_t L = s.size();
       size_t pos = 0;
       while (pos < L) {
-        int bestL = 0;
-        const size_t maxL = std::min<size_t>(8, L - pos);
-        uint64_t raw = 0;
-        std::memcpy(&raw, p + pos, maxL);
-        for (int l = static_cast<int>(maxL); l >= 2; --l) {
-          const uint64_t key =
-              l == 8 ? raw : (raw & ((1ULL << (8 * l)) - 1ULL));
-          if (const uint64_t* code =
-                  code_by_len[static_cast<size_t>(l) - 2].Find(key)) {
-            stream.push_back(static_cast<uint8_t>(*code));
-            bestL = l;
-            break;
-          }
-        }
-        if (bestL == 0) {
+        uint8_t best_len = 0;
+        uint64_t dummy_key = 0;
+        const uint8_t code = match_longest(p, pos, L, &dummy_key, &best_len);
+        if (code != 0) {
+          stream.push_back(code);
+          pos += best_len;
+        } else {
           stream.push_back(0);  // escape
           stream.push_back(static_cast<uint8_t>(p[pos]));
           pos += 1;
-        } else {
-          pos += static_cast<size_t>(bestL);
         }
       }
       ends[i] = static_cast<uint32_t>(stream.size());
@@ -828,17 +818,11 @@ EncodedCol EncFsstStr(const std::vector<std::string_view>& sv) {
   // straight into the reserved table.
   uint32_t cur = 0;
   for (uint32_t i = 0; i < n; ++i) {
-    char* off = e.buf.data() + offset_table_off + (static_cast<size_t>(i) * 4);
-    off[0] = static_cast<char>((cur >> 24) & 0xFF);
-    off[1] = static_cast<char>((cur >> 16) & 0xFF);
-    off[2] = static_cast<char>((cur >> 8) & 0xFF);
-    off[3] = static_cast<char>(cur & 0xFF);
+    StoreBE32At(e.buf.data() + offset_table_off + (static_cast<size_t>(i) * 4),
+                cur);
     cur = ends[i];
   }
-  e.buf[tsl_off] = static_cast<char>((cur >> 24) & 0xFF);
-  e.buf[tsl_off + 1] = static_cast<char>((cur >> 16) & 0xFF);
-  e.buf[tsl_off + 2] = static_cast<char>((cur >> 8) & 0xFF);
-  e.buf[tsl_off + 3] = static_cast<char>(cur & 0xFF);
+  StoreBE32At(e.buf.data() + tsl_off, cur);
   e.param = nsym;
   return e;
 }
@@ -851,11 +835,7 @@ EncodedCol EncBitWeaveI64(const std::vector<int64_t>& vals, size_t budget) {
   if (vals.empty()) {
     return {};
   }
-  int64_t mn = vals.front(), mx = vals.front();
-  for (int64_t v : vals) {
-    mn = std::min(mn, v);
-    mx = std::max(mx, v);
-  }
+  const auto [mn, mx] = MinMaxI64(vals);
   uint64_t range = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
   int w = BitsNeeded(range);
   if (w == 0) {
@@ -1077,11 +1057,7 @@ EncodedCol EncAlpF64(const std::vector<uint64_t>& bits) {
         exc_val.push_back(bits[i]);
       }
     }
-    int64_t mn = mant.front(), mx = mant.front();
-    for (int64_t v : mant) {
-      mn = std::min(mn, v);
-      mx = std::max(mx, v);
-    }
+    const auto [mn, mx] = MinMaxI64(mant);
     const uint64_t range =
         static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
     int w = BitsNeeded(range);
@@ -1236,6 +1212,73 @@ void BuildCellsInto(const SortedRun::Entry& e, const std::vector<char>& blob,
   }
 }
 
+TINYLAMB_ALWAYS_INLINE void RecordI64NullCell(
+    uint32_t i, uint8_t* bmp, bool& has_null, uint64_t& null_count, bool& mono,
+    int64_t& prev, int64_t& emin, int64_t& emax, int64_t* vals_p,
+    uint64_t* ubits_p, FlatMapI64& xs, uint64_t zero_mix, bool& pgm_alive,
+    bool& pgm, std::vector<int64_t>& pgm_keys) {
+  bmp[i >> 3] = static_cast<uint8_t>(bmp[i >> 3] | (0x80 >> (i & 7)));
+  has_null = true;
+  ++null_count;
+  mono = mono && (i == 0 || 0 >= prev);
+  prev = 0;
+  emin = std::min<int64_t>(0, emin);
+  emax = std::max<int64_t>(0, emax);
+  vals_p[i] = 0;
+  ubits_p[i] = 0;
+  ++*xs.UpsertSlotPrehashed(0ULL, zero_mix);
+  if (pgm_alive) {
+    pgm = false;
+    pgm_keys.clear();
+    pgm_alive = false;
+  }
+}
+
+TINYLAMB_ALWAYS_INLINE void UpdateI64ModeBloomHll(
+    int64_t sv, int64_t xs_key, bool& sum_overflow, int64_t& sum, int64_t& mn,
+    int64_t& mx, ModeFrontEntry* front, FlatMapI64& fm, uint64_t& mode_cnt,
+    int64_t& mode_val, uint64_t& bloom, uint8_t* hll, FlatMapI64& xs) {
+  sum_overflow |= __builtin_add_overflow(sum, sv, &sum);
+  mn = std::min(mn, sv);
+  mx = std::max(mx, sv);
+  const uint64_t mixed = XorMix64(static_cast<uint64_t>(sv));
+  bloom |= 1ULL << (mixed & 63);
+  ModeFrontEntry& fe =
+      front[(mixed >> (64 - kModeFrontBits)) & (kModeFrontSize - 1)];
+  uint64_t mode_seen = 0;
+  if (fe.key == sv && fe.count != 0) {
+    mode_seen = ++fe.count;
+  } else {
+    if (fe.count != fe.synced) {
+      *fm.UpsertSlotPrehashed(static_cast<uint64_t>(fe.key), fe.hash) +=
+          fe.count - fe.synced;
+    }
+    if (fm.size() < kMaxModeKeys) {
+      mode_seen = ++*fm.UpsertSlotPrehashed(static_cast<uint64_t>(sv), mixed);
+      fe = {sv, mode_seen, mode_seen, mixed, 1};
+    } else if (uint64_t* const hit =
+                   fm.FindPrehashed(static_cast<uint64_t>(sv), mixed)) {
+      mode_seen = ++*hit;
+      fe = {sv, mode_seen, mode_seen, mixed, 1};
+    } else {
+      fe = {sv, 0, 0, mixed, 0};
+    }
+  }
+  if (mode_seen > mode_cnt) {
+    mode_cnt = mode_seen;
+    mode_val = sv;
+  }
+  const auto idx = static_cast<uint32_t>(mixed >> 58);
+  const uint8_t clz =
+      ((mixed << 6) != 0U)
+          ? static_cast<uint8_t>(__builtin_clzll(mixed << 6) + 1)
+          : static_cast<uint8_t>(63);
+  if (clz > hll[idx]) {
+    hll[idx] = clz;
+  }
+  ++*xs.UpsertSlotPrehashed(static_cast<uint64_t>(xs_key), mixed);
+}
+
 void ProfileRowGroup(std::span<const Row> group_rows, const Schema& sc,
                      std::vector<RgColumnProfile>& prof,
                      std::vector<FlatMapI64>& col_freq,
@@ -1344,204 +1387,49 @@ void ProfileRowGroup(std::span<const Row> group_rows, const Schema& sc,
         for (uint32_t i = 0; i < n; ++i) {
           const uint8_t t = typ[i];
           if (t == static_cast<uint8_t>(ValueType::kNull)) {
-            bmp[i >> 3] = static_cast<uint8_t>(bmp[i >> 3] | (0x80 >> (i & 7)));
-            has_null = true;
-            ++null_count;
-            mono = mono && (i == 0 || 0 >= prev);
-            prev = 0;
-            emin = 0 < emin ? 0 : emin;
-            emax = 0 > emax ? 0 : emax;
-            vals_p[i] = 0;
-            ubits_p[i] = 0;
-            ++*xs.UpsertSlotPrehashed(0ULL, zero_mix);
-            if (pgm_alive) {
-              pgm = false;
-              pgm_keys.clear();
-              pgm_alive = false;
-            }
+            RecordI64NullCell(i, bmp, has_null, null_count, mono, prev, emin,
+                              emax, vals_p, ubits_p, xs, zero_mix, pgm_alive,
+                              pgm, pgm_keys);
             continue;
           }
-          const bool cell_i64 = (t == static_cast<uint8_t>(ValueType::kInt64));
-          const auto full = static_cast<int64_t>(pay[i]);
-          if (!cell_i64) {
-            // A double cell in an int64 column leaves the stats domain
-            // through AsInt64's throw, exactly like the generic loop.
+          if (t != static_cast<uint8_t>(ValueType::kInt64)) {
             Value::ThrowAsInt64();
           }
+          const auto full = static_cast<int64_t>(pay[i]);
           mono = mono && (i == 0 || full >= prev);
           prev = full;
-          emin = full < emin ? full : emin;
-          emax = full > emax ? full : emax;
+          emin = std::min(emin, full);
+          emax = std::max(emax, full);
           vals_p[i] = full;
           ubits_p[i] = static_cast<uint64_t>(full);
-          sum_overflow |= __builtin_add_overflow(sum, full, &sum);
-          const int64_t smin = full < mn ? full : mn;
-          const int64_t smax = full > mx ? full : mx;
-          mn = smin;
-          mx = smax;
-          const uint64_t mixed = XorMix64(static_cast<uint64_t>(full));
-          bloom |= 1ULL << (mixed & 63);
-          ModeFrontEntry& fe =
-              front[(mixed >> (64 - kModeFrontBits)) & (kModeFrontSize - 1)];
-          uint64_t mode_seen = 0;
-          if (fe.key == full && fe.count != 0) {
-            // Hot-key repeat: the front cache is authoritative for this key.
-            mode_seen = ++fe.count;
-          } else {
-            if (fe.count != fe.synced) {
-              // Evict: fold the unsynced delta back into the map first.
-              *fm.UpsertSlotPrehashed(static_cast<uint64_t>(fe.key), fe.hash) +=
-                  fe.count - fe.synced;
-            }
-            if (fm.size() < kMaxModeKeys) {
-              mode_seen =
-                  ++*fm.UpsertSlotPrehashed(static_cast<uint64_t>(full), mixed);
-              fe.key = full;
-              fe.hash = mixed;
-              fe.count = mode_seen;
-              fe.synced = mode_seen;
-              fe.in_fm = 1;
-            } else {
-              uint64_t* const hit =
-                  fm.FindPrehashed(static_cast<uint64_t>(full), mixed);
-              if (hit == nullptr) {
-                mode_seen = 0U;
-                fe.key = full;
-                fe.hash = mixed;
-                fe.count = 0;
-                fe.synced = 0;
-                fe.in_fm = 0;
-              } else {
-                mode_seen = ++*hit;
-                fe.key = full;
-                fe.hash = mixed;
-                fe.count = mode_seen;
-                fe.synced = mode_seen;
-                fe.in_fm = 1;
-              }
-            }
-          }
-          if (mode_seen > mode_cnt) {
-            mode_cnt = mode_seen;
-            mode_val = full;
-          }
-          const auto idx = static_cast<uint32_t>(mixed >> 58);
-          const uint8_t clz =
-              ((mixed << 6) != 0U)
-                  ? static_cast<uint8_t>(__builtin_clzll(mixed << 6) + 1)
-                  : static_cast<uint8_t>(63);
-          const uint8_t cur = hll[idx];
-          hll[idx] = clz > cur ? clz : cur;
-          ++*xs.UpsertSlotPrehashed(static_cast<uint64_t>(full), mixed);
+          UpdateI64ModeBloomHll(full, full, sum_overflow, sum, mn, mx, front,
+                                fm, mode_cnt, mode_val, bloom, hll, xs);
         }
-        // PGM keys are exactly the encode-domain values while the walk
-        // survives: a NULL (or, in the row path, non-int64) cell kills the
-        // index for the whole chunk, so surviving to here means every cell of
-        // this group contributed vals_p[i] in order. The historical per-cell
-        // push_back carried a capacity branch per cell; one append does it.
         if (pgm_alive) {
           pgm_keys.insert(pgm_keys.end(), vals_p, vals_p + n);
         }
       } else {
-        // Previous cell's encode-domain value for the mono check: the loop
-        // below just wrote vals_p[i-1], so a register copy replaces the
-        // store-to-load round trip.
         int64_t prev = 0;
         bool pgm_alive = do_pgm;
         for (uint32_t i = 0; i < n; ++i) {
           const Value& v = group_rows[i][c];
-          const bool is_null = (v.type == ValueType::kNull);
-          if (is_null) {
-            bmp[i >> 3] = static_cast<uint8_t>(bmp[i >> 3] | (0x80 >> (i & 7)));
-            has_null = true;
-            ++null_count;
-            // Encode domain: null cells join as raw 0 (vals/ubits/emin/emax/
-            // mono see 0 exactly like the historical cmov path).
-            mono = mono && (i == 0 || 0 >= prev);
-            prev = 0;
-            emin = 0 < emin ? 0 : emin;
-            emax = 0 > emax ? 0 : emax;
-            vals_p[i] = 0;
-            ubits_p[i] = 0;
-            // Index domain: NULL joins key 0 like the decode path reports.
-            ++*xs.UpsertSlotPrehashed(0ULL, zero_mix);
-            if (pgm_alive) {
-              pgm = false;
-              pgm_keys.clear();
-              pgm_alive = false;
-            }
+          if (v.type == ValueType::kNull) {
+            RecordI64NullCell(i, bmp, has_null, null_count, mono, prev, emin,
+                              emax, vals_p, ubits_p, xs, zero_mix, pgm_alive,
+                              pgm, pgm_keys);
             continue;
           }
           const bool cell_i64 = (v.type == ValueType::kInt64);
           const int64_t full = cell_i64 ? v.AsInt64() : 0;
           mono = mono && (i == 0 || full >= prev);
           prev = full;
-          emin = full < emin ? full : emin;
-          emax = full > emax ? full : emax;
+          emin = std::min(emin, full);
+          emax = std::max(emax, full);
           vals_p[i] = full;
           ubits_p[i] = static_cast<uint64_t>(full);
-          // Stats domain: a non-int64 cell in an int64 column still throws via
-          // AsInt64 exactly like the historical expression.
           const int64_t sv = cell_i64 ? full : v.AsInt64();
-          sum_overflow |= __builtin_add_overflow(sum, sv, &sum);
-          const int64_t smin = sv < mn ? sv : mn;
-          const int64_t smax = sv > mx ? sv : mx;
-          mn = smin;
-          mx = smax;
-          // One shared mix feeds the bloom bit, the mode map and the HLL
-          // register below (identical to the fused row-major form).
-          const uint64_t mixed = XorMix64(static_cast<uint64_t>(sv));
-          bloom |= 1ULL << (mixed & 63);
-          ModeFrontEntry& fe =
-              front[(mixed >> (64 - kModeFrontBits)) & (kModeFrontSize - 1)];
-          uint64_t mode_seen = 0;
-          if (fe.key == sv && fe.count != 0) {
-            mode_seen = ++fe.count;
-          } else {
-            if (fe.count != fe.synced) {
-              *fm.UpsertSlotPrehashed(static_cast<uint64_t>(fe.key), fe.hash) +=
-                  fe.count - fe.synced;
-            }
-            if (fm.size() < kMaxModeKeys) {
-              mode_seen =
-                  ++*fm.UpsertSlotPrehashed(static_cast<uint64_t>(sv), mixed);
-              fe.key = sv;
-              fe.hash = mixed;
-              fe.count = mode_seen;
-              fe.synced = mode_seen;
-              fe.in_fm = 1;
-            } else {
-              uint64_t* const hit =
-                  fm.FindPrehashed(static_cast<uint64_t>(sv), mixed);
-              if (hit == nullptr) {
-                mode_seen = 0U;
-                fe.key = sv;
-                fe.hash = mixed;
-                fe.count = 0;
-                fe.synced = 0;
-                fe.in_fm = 0;
-              } else {
-                mode_seen = ++*hit;
-                fe.key = sv;
-                fe.hash = mixed;
-                fe.count = mode_seen;
-                fe.synced = mode_seen;
-                fe.in_fm = 1;
-              }
-            }
-          }
-          if (mode_seen > mode_cnt) {
-            mode_cnt = mode_seen;
-            mode_val = sv;
-          }
-          const auto idx = static_cast<uint32_t>(mixed >> 58);
-          const uint8_t clz =
-              ((mixed << 6) != 0U)
-                  ? static_cast<uint8_t>(__builtin_clzll(mixed << 6) + 1)
-                  : static_cast<uint8_t>(63);
-          const uint8_t cur = hll[idx];
-          hll[idx] = clz > cur ? clz : cur;
-          ++*xs.UpsertSlotPrehashed(static_cast<uint64_t>(full), mixed);
+          UpdateI64ModeBloomHll(sv, full, sum_overflow, sum, mn, mx, front, fm,
+                                mode_cnt, mode_val, bloom, hll, xs);
           if (!cell_i64) {
             tc = false;
           }
@@ -1556,102 +1444,70 @@ void ProfileRowGroup(std::span<const Row> group_rows, const Schema& sc,
       cmin = mn;
       cmax = mx;
     } else {
-      if (cells != nullptr) {
-        // Columnar fixed-width cells. Encode domain: int64 cells join as
-        // their int64 value and double cells as their bit pattern -- both
-        // are the raw payload word, so no type dispatch feeds eraw.
-        const uint64_t* const pay = cells->payload[c].data();
-        const uint8_t* const typ = cells->types[c].data();
-        int64_t prev = 0;
-        for (uint32_t i = 0; i < n; ++i) {
+      const uint64_t* const pay =
+          cells != nullptr ? cells->payload[c].data() : nullptr;
+      const uint8_t* const typ =
+          cells != nullptr ? cells->types[c].data() : nullptr;
+      const uint64_t zero_bloom_bit =
+          1ULL << (XorMix64(static_cast<uint64_t>(0)) & 63);
+      int64_t prev = 0;
+      for (uint32_t i = 0; i < n; ++i) {
+        bool is_null = false;
+        bool cell_i64 = false;
+        int64_t i64_val = 0;
+        int64_t eraw = 0;
+        if (cells != nullptr) {
           const uint8_t t = typ[i];
-          const bool is_null = (t == static_cast<uint8_t>(ValueType::kNull));
-          if (is_null) {
-            bmp[i >> 3] = static_cast<uint8_t>(bmp[i >> 3] | (0x80 >> (i & 7)));
-            has_null = true;
-          }
-          if (p_dbl) {
-            const int64_t eraw = is_null ? 0 : static_cast<int64_t>(pay[i]);
-            mono = mono && (i == 0 || eraw >= prev);
-            prev = eraw;
-            emin = eraw < emin ? eraw : emin;
-            emax = eraw > emax ? eraw : emax;
-            if (ds.Find(eraw) == nullptr) {
-              ds.InsertNew(eraw, 0);
-            }
-            vals_p[i] = eraw;
-            ubits_p[i] = static_cast<uint64_t>(eraw);
-          }
+          is_null = (t == static_cast<uint8_t>(ValueType::kNull));
+          cell_i64 = (t == static_cast<uint8_t>(ValueType::kInt64));
           if (!is_null) {
-            mn = 0 < mn ? 0 : mn;
-            mx = 0 > mx ? 0 : mx;
-            bloom |= 1ULL << (XorMix64(static_cast<uint64_t>(0)) & 63);
+            eraw = static_cast<int64_t>(pay[i]);
+            i64_val = eraw;
           }
-          if (do_pgm) {
-            if (t != static_cast<uint8_t>(ValueType::kInt64)) {
-              pgm = false;
-              pgm_keys.clear();
-              do_pgm = false;
-            } else {
-              pgm_keys.push_back(static_cast<int64_t>(pay[i]));
+        } else {
+          const Value& v = group_rows[i][c];
+          is_null = (v.type == ValueType::kNull);
+          cell_i64 = (v.type == ValueType::kInt64);
+          if (!is_null) {
+            if (cell_i64) {
+              i64_val = v.AsInt64();
+              eraw = i64_val;
+            } else if (v.type == ValueType::kDouble && p_dbl) {
+              double d = v.AsDouble();
+              std::memcpy(&eraw, &d, sizeof(double));
             }
-          }
-          if (is_key && !is_null &&
-              t != static_cast<uint8_t>(ValueType::kInt64)) {
-            tc = false;
           }
         }
-      } else {
-        int64_t prev = 0;
-        for (uint32_t i = 0; i < n; ++i) {
-          const Value& v = group_rows[i][c];
-          const bool is_null = (v.type == ValueType::kNull);
-          if (is_null) {
-            bmp[i >> 3] = static_cast<uint8_t>(bmp[i >> 3] | (0x80 >> (i & 7)));
-            has_null = true;
+        if (is_null) {
+          bmp[i >> 3] = static_cast<uint8_t>(bmp[i >> 3] | (0x80 >> (i & 7)));
+          has_null = true;
+        } else {
+          mn = std::min<int64_t>(0, mn);
+          mx = std::max<int64_t>(0, mx);
+          bloom |= zero_bloom_bit;
+        }
+        if (p_dbl) {
+          mono = mono && (i == 0 || eraw >= prev);
+          prev = eraw;
+          emin = std::min(emin, eraw);
+          emax = std::max(emax, eraw);
+          if (ds.Find(eraw) == nullptr) {
+            ds.InsertNew(eraw, 0);
           }
-          if (p_dbl) {
-            // Encode domain: int64 cells join as their int64 value, double
-            // cells as their bit pattern, everything else (incl. NULL) as 0.
-            int64_t eraw = 0;
-            if (!is_null) {
-              if (v.type == ValueType::kInt64) {
-                eraw = v.AsInt64();
-              } else if (v.type == ValueType::kDouble) {
-                double d = v.AsDouble();
-                memcpy(&eraw, &d, sizeof(double));
-              }
-            }
-            mono = mono && (i == 0 || eraw >= prev);
-            prev = eraw;
-            emin = eraw < emin ? eraw : emin;
-            emax = eraw > emax ? eraw : emax;
-            if (ds.Find(eraw) == nullptr) {
-              ds.InsertNew(eraw, 0);
-            }
-            vals_p[i] = eraw;
-            ubits_p[i] = static_cast<uint64_t>(eraw);
+          vals_p[i] = eraw;
+          ubits_p[i] = static_cast<uint64_t>(eraw);
+        }
+        if (do_pgm) {
+          if (!cell_i64) {
+            pgm = false;
+            pgm_keys.clear();
+            do_pgm = false;
+          } else {
+            pgm_keys.push_back(i64_val);
           }
-          // Stats domain: non-int64 columns accumulate the historical
-          // zero-valued stats (sum stays 0, bounds fold toward 0) and still set
-          // their bloom bit per non-null cell.
-          if (!is_null) {
-            mn = 0 < mn ? 0 : mn;
-            mx = 0 > mx ? 0 : mx;
-            bloom |= 1ULL << (XorMix64(static_cast<uint64_t>(0)) & 63);
-          }
-          if (do_pgm) {
-            if (v.type != ValueType::kInt64) {
-              pgm = false;
-              pgm_keys.clear();
-              do_pgm = false;
-            } else {
-              pgm_keys.push_back(v.AsInt64());
-            }
-          }
-          if (is_key && !is_null && v.type != ValueType::kInt64) {
-            tc = false;
-          }
+        }
+        if (is_key && !is_null && !cell_i64) {
+          tc = false;
         }
       }
     }
@@ -1795,6 +1651,25 @@ double SchemeDecodeCostInternal(PaxChunk::Scheme s) {
 }
 
 namespace {
+EncodedCol EncodeVarcharByScheme(Scheme scheme,
+                                 std::span<const std::string_view> sv,
+                                 size_t raw_bytes_hint = 0) {
+  switch (scheme) {
+    case Scheme::kPlain:
+      return EncPlainStr(sv, raw_bytes_hint);
+    case Scheme::kConst:
+      return EncConstStr(sv);
+    case Scheme::kDict:
+      return EncDictStr(sv);
+    case Scheme::kOpDict:
+      return EncOpDictStr(std::vector<std::string_view>(sv.begin(), sv.end()));
+    case Scheme::kFsst:
+      return EncFsstStr(std::vector<std::string_view>(sv.begin(), sv.end()));
+    default:
+      return {};
+  }
+}
+
 EncodedCol EncodeVarcharAdaptive(const std::vector<std::string_view>& sv,
                                  const AdaptiveEnv& env) {
   const bool kNoNewSchemes = env.no_new_schemes;
@@ -1928,36 +1803,28 @@ EncodedCol EncodeColumnAdaptive(slot_t col_idx, const Schema& sc,
     }
     best.buf.resize(total);
     char* wp = best.buf.data();
+    if (str_col) {
+      std::vector<std::string_view> sv;
+      sv.reserve(rows.size());
+      for (const auto& rw : rows) {
+        const Value& v = rw[col_idx];
+        sv.push_back(v.type == ValueType::kVarChar ? v.AsStringView()
+                                                   : std::string_view{});
+      }
+      return EncPlainStr(sv, total);
+    }
     for (const auto& rw : rows) {
       const Value& v = rw[col_idx];
-      if (str_col) {
-        std::string_view s = v.type == ValueType::kVarChar ? v.AsStringView()
-                                                           : std::string_view{};
-        const auto len = static_cast<uint32_t>(s.size());
-        const uint32_t be = htobe32(len);
-        std::memcpy(wp, &be, 4);
-        wp += 4;
-        // Skip the copy for a zero-length piece: an empty std::string_view
-        // has a null data() pointer, and memcpy(dst, nullptr, 0) is undefined
-        // even though it writes nothing. UBSan flags it whenever a chunk
-        // carries an empty string (or a non-varchar cell, which contributes an
-        // empty view here).
-        if (len != 0) {
-          std::memcpy(wp, s.data(), len);
-        }
-        wp += len;
-      } else {
-        uint64_t raw64 = 0;
-        if (v.type == ValueType::kInt64) {
-          raw64 = static_cast<uint64_t>(v.AsInt64());
-        } else if (v.type == ValueType::kDouble) {
-          double d = v.AsDouble();
-          memcpy(&raw64, &d, sizeof(double));
-        }
-        const uint64_t be = htobe64(raw64);
-        std::memcpy(wp, &be, 8);
-        wp += 8;
+      uint64_t raw64 = 0;
+      if (v.type == ValueType::kInt64) {
+        raw64 = static_cast<uint64_t>(v.AsInt64());
+      } else if (v.type == ValueType::kDouble) {
+        double d = v.AsDouble();
+        std::memcpy(&raw64, &d, sizeof(double));
       }
+      const uint64_t be = htobe64(raw64);
+      std::memcpy(wp, &be, 8);
+      wp += 8;
     }
     return best;
   }
@@ -2266,20 +2133,19 @@ std::optional<EncodedBlock> WrapEncoded(EncodedCol encoded, uint32_t n,
   if (encoded.buf.empty()) {
     return std::nullopt;
   }
-  EncodedBlock block;
-  block.bytes = std::move(encoded.buf);
-  block.scheme = encoded.scheme;
-  block.param = encoded.param;
-  block.row_count = n;
-  block.kind = kind;
-  return block;
+  return EncodedBlock{std::move(encoded.buf), encoded.scheme, encoded.param, n,
+                      kind};
 }
 
 EncodedCol PlainNumeric(std::span<const uint64_t> values) {
   EncodedCol encoded;
   encoded.scheme = Scheme::kPlain;
+  encoded.buf.resize(values.size() * 8);
+  char* wp = encoded.buf.data();
   for (uint64_t value : values) {
-    AppendBE64(encoded.buf, value);
+    const uint64_t be = htobe64(value);
+    std::memcpy(wp, &be, sizeof(be));
+    wp += sizeof(be);
   }
   return encoded;
 }
@@ -2288,29 +2154,18 @@ EncodedCol PlainNumeric(std::span<const uint64_t> values) {
 
 std::optional<EncodedBlock> EncodeInt64Block(Scheme scheme,
                                              std::span<const int64_t> values) {
-  if (values.empty() || values.size() > UINT32_MAX) {
-    return std::nullopt;
-  }
-  // These codecs were designed for physical row groups and may carry u16
-  // counts/positions internally. Until a codec certifies a wider envelope,
-  // decline large experimental blocks instead of emitting truncated headers.
-  if (values.size() > UINT16_MAX &&
-      (scheme != Scheme::kPlain && scheme != Scheme::kConst &&
-       scheme != Scheme::kRle)) {
+  if (values.empty() || values.size() > UINT32_MAX ||
+      (values.size() > UINT16_MAX && scheme != Scheme::kPlain &&
+       scheme != Scheme::kConst && scheme != Scheme::kRle)) {
     return std::nullopt;
   }
   const std::vector<int64_t> input(values.begin(), values.end());
   EncodedCol encoded;
   switch (scheme) {
-    case Scheme::kPlain: {
-      std::vector<uint64_t> raw;
-      raw.reserve(input.size());
-      for (int64_t value : input) {
-        raw.push_back(static_cast<uint64_t>(value));
-      }
-      encoded = PlainNumeric(raw);
+    case Scheme::kPlain:
+      encoded = PlainNumeric(std::span<const uint64_t>(
+          reinterpret_cast<const uint64_t*>(input.data()), input.size()));
       break;
-    }
     case Scheme::kConst:
       if (!std::all_of(input.begin(), input.end(),
                        [&](int64_t value) { return value == input.front(); })) {
@@ -2324,20 +2179,14 @@ std::optional<EncodedBlock> EncodeInt64Block(Scheme scheme,
     case Scheme::kForBp:
       encoded = EncForBA(input);
       break;
-    case Scheme::kDict: {
-      std::unordered_set<int64_t> distinct(input.begin(), input.end());
-      if (distinct.size() > UINT16_MAX) {
-        return std::nullopt;
-      }
-      encoded = EncDictI64(input);
-      break;
-    }
+    case Scheme::kDict:
     case Scheme::kOpDict: {
       std::unordered_set<int64_t> distinct(input.begin(), input.end());
       if (distinct.size() > UINT16_MAX) {
         return std::nullopt;
       }
-      encoded = EncOpDictI64(input);
+      encoded =
+          (scheme == Scheme::kDict) ? EncDictI64(input) : EncOpDictI64(input);
       break;
     }
     case Scheme::kDeltaFp:
@@ -2357,14 +2206,9 @@ std::optional<EncodedBlock> EncodeInt64Block(Scheme scheme,
 
 std::optional<EncodedBlock> EncodeDoubleBitsBlock(
     Scheme scheme, std::span<const uint64_t> values) {
-  if (values.empty() || values.size() > UINT32_MAX) {
-    return std::nullopt;
-  }
-  // These codecs were designed for physical row groups and may carry u16
-  // counts/positions internally. Until a codec certifies a wider envelope,
-  // decline large experimental blocks instead of emitting truncated headers.
-  if (values.size() > UINT16_MAX &&
-      (scheme != Scheme::kPlain && scheme != Scheme::kConst)) {
+  if (values.empty() || values.size() > UINT32_MAX ||
+      (values.size() > UINT16_MAX && scheme != Scheme::kPlain &&
+       scheme != Scheme::kConst)) {
     return std::nullopt;
   }
   const std::vector<uint64_t> input(values.begin(), values.end());
@@ -2380,14 +2224,9 @@ std::optional<EncodedBlock> EncodeDoubleBitsBlock(
       encoded = EncAlpF64(input);
       break;
     default: {
-      // Bit-pattern-compatible int64 codecs (kConst, kRle, kDict, kOpDict,
-      // kForBp, kBitWeave) operate directly on the 64-bit IEEE-754
-      // representation; delegate to EncodeInt64Block and tag the resulting
-      // block as kDoubleBits.
-      std::vector<int64_t> ints;
-      ints.reserve(input.size());
-      for (uint64_t b : input) {
-        ints.push_back(static_cast<int64_t>(b));
+      std::vector<int64_t> ints(input.size());
+      for (size_t i = 0; i < input.size(); ++i) {
+        ints[i] = static_cast<int64_t>(input[i]);
       }
       auto delegated = EncodeInt64Block(scheme, ints);
       if (delegated.has_value()) {
@@ -2402,14 +2241,9 @@ std::optional<EncodedBlock> EncodeDoubleBitsBlock(
 
 std::optional<EncodedBlock> EncodeVarcharBlock(
     Scheme scheme, std::span<const std::string> values) {
-  if (values.empty() || values.size() > UINT32_MAX) {
-    return std::nullopt;
-  }
-  // These codecs were designed for physical row groups and may carry u16
-  // counts/positions internally. Until a codec certifies a wider envelope,
-  // decline large experimental blocks instead of emitting truncated headers.
-  if (values.size() > UINT16_MAX &&
-      (scheme != Scheme::kPlain && scheme != Scheme::kConst)) {
+  if (values.empty() || values.size() > UINT32_MAX ||
+      (values.size() > UINT16_MAX && scheme != Scheme::kPlain &&
+       scheme != Scheme::kConst)) {
     return std::nullopt;
   }
   std::vector<std::string_view> views;
@@ -2417,38 +2251,8 @@ std::optional<EncodedBlock> EncodeVarcharBlock(
   for (const std::string& value : values) {
     views.push_back(value);
   }
-  EncodedCol encoded;
-  switch (scheme) {
-    case Scheme::kPlain:
-      encoded = EncPlainStr(views);
-      break;
-    case Scheme::kConst:
-      encoded = EncConstStr(views);
-      break;
-    case Scheme::kDict:
-      encoded = EncDictStr(views);
-      break;
-    case Scheme::kOpDict:
-      encoded = EncOpDictStr(views);
-      break;
-    case Scheme::kFsst:
-      encoded = EncFsstStr(views);
-      break;
-    default:
-      return std::nullopt;
-  }
-  return WrapEncoded(std::move(encoded), static_cast<uint32_t>(values.size()),
-                     ValueKind::kVarchar);
-}
-
-int64_t DecodeInt64At(const EncodedBlock& block, uint32_t index) {
-  if (block.kind == ValueKind::kVarchar || index >= block.row_count ||
-      block.bytes.empty()) {
-    return 0;
-  }
-  return Int64RegionAt(block.bytes.data(), block.scheme, block.param,
-                       block.row_count, index,
-                       block.bytes.data() + block.bytes.size());
+  return WrapEncoded(EncodeVarcharByScheme(scheme, views),
+                     static_cast<uint32_t>(values.size()), ValueKind::kVarchar);
 }
 
 void DecodeInt64All(const EncodedBlock& block, std::span<int64_t> output) {
@@ -2529,149 +2333,6 @@ void DecodeInt64All(const EncodedBlock& block, std::span<int64_t> output) {
     output[i] =
         Int64RegionAt(region, block.scheme, block.param, n, i, region_end);
   }
-}
-
-uint32_t LowerBoundInt64(const EncodedBlock& block, int64_t value) {
-  if (block.kind == ValueKind::kVarchar || block.bytes.empty()) {
-    return block.row_count;
-  }
-  uint32_t position = block.row_count;
-  (void)RegionLowerBound(block.bytes.data(), block.scheme, block.param,
-                         block.row_count, value, &position,
-                         block.bytes.data() + block.bytes.size());
-  return position;
-}
-
-std::string DecodeVarcharAt(const EncodedBlock& block, uint32_t index) {
-  if (block.kind != ValueKind::kVarchar || index >= block.row_count ||
-      block.bytes.empty()) {
-    return {};
-  }
-  Value value = VarcharRegionAt(block.bytes.data(), block.scheme, block.param,
-                                block.row_count, index,
-                                block.bytes.data() + block.bytes.size());
-  if (value.type != ValueType::kVarChar) {
-    return {};
-  }
-  return std::string(value.AsStringView());
-}
-
-uint32_t LowerBoundVarchar(const EncodedBlock& block, std::string_view value) {
-  if (block.kind != ValueKind::kVarchar) {
-    return block.row_count;
-  }
-  uint32_t low = 0;
-  uint32_t high = block.row_count;
-  while (low < high) {
-    const uint32_t middle = low + ((high - low) / 2);
-    if (DecodeVarcharAt(block, middle) < value) {
-      low = middle + 1;
-    } else {
-      high = middle;
-    }
-  }
-  return low;
-}
-
-bool VarcharRangeFold(const EncodedBlock& block, std::string_view low,
-                      std::string_view high, uint32_t row_offset,
-                      std::span<uint64_t> output_mask, uint64_t* count_out) {
-  if (count_out == nullptr || block.kind != ValueKind::kVarchar ||
-      block.bytes.empty() ||
-      (!output_mask.empty() &&
-       static_cast<uint64_t>(row_offset) + block.row_count >
-           output_mask.size() * 64ULL)) {
-    return false;
-  }
-  const char* region = block.bytes.data();
-  const char* region_end = region + block.bytes.size();
-  uint64_t count = 0;
-  const auto match = [&](uint32_t row, std::string_view value) {
-    if (value < low || value >= high) {
-      return;
-    }
-    ++count;
-    if (!output_mask.empty()) {
-      const uint64_t output_row = static_cast<uint64_t>(row_offset) + row;
-      output_mask[output_row >> 6] |= 1ULL << (output_row & 63ULL);
-    }
-  };
-
-  if (block.scheme == Scheme::kPlain) {
-    const char* cursor = region;
-    for (uint32_t row = 0; row < block.row_count; ++row) {
-      if (cursor + 4 > region_end) {
-        return false;
-      }
-      const uint32_t length = ReadBE32(cursor);
-      cursor += 4;
-      if (cursor + length > region_end) {
-        return false;
-      }
-      match(row, std::string_view(cursor, length));
-      cursor += length;
-    }
-  } else if (block.scheme == Scheme::kFsst) {
-    if (region + 6 > region_end) {
-      return false;
-    }
-    const uint16_t symbol_count = ReadBE16(region);
-    if (symbol_count > 256) {
-      return false;
-    }
-    const uint32_t stream_length = ReadBE32(region + 2);
-    const char* cursor = region + 6;
-    std::vector<std::string_view> symbols(symbol_count);
-    for (uint16_t symbol = 0; symbol < symbol_count; ++symbol) {
-      if (cursor + 1 > region_end) {
-        return false;
-      }
-      const auto length = static_cast<uint8_t>(*cursor++);
-      if (cursor + length > region_end) {
-        return false;
-      }
-      symbols[symbol] = std::string_view(cursor, length);
-      cursor += length;
-    }
-    const char* offsets = cursor;
-    if (offsets + (static_cast<size_t>(block.row_count) * 4) > region_end) {
-      return false;
-    }
-    const char* stream = offsets + (static_cast<size_t>(block.row_count) * 4);
-    if (stream + stream_length > region_end) {
-      return false;
-    }
-    std::string scratch;
-    for (uint32_t row = 0; row < block.row_count; ++row) {
-      const uint32_t begin = ReadBE32(offsets + (static_cast<size_t>(row) * 4));
-      const uint32_t end =
-          row + 1 < block.row_count
-              ? ReadBE32(offsets + ((static_cast<size_t>(row) + 1) * 4))
-              : stream_length;
-      if (begin > end || end > stream_length) {
-        return false;
-      }
-      scratch.clear();
-      const auto* code = reinterpret_cast<const uint8_t*>(stream + begin);
-      const auto* code_end = reinterpret_cast<const uint8_t*>(stream + end);
-      while (code < code_end) {
-        const uint8_t symbol = *code++;
-        if (symbol == 0) {
-          if (code >= code_end) {
-            return false;
-          }
-          scratch.push_back(static_cast<char>(*code++));
-        } else if (symbol <= symbol_count) {
-          scratch.append(symbols[symbol - 1]);
-        }
-      }
-      match(row, scratch);
-    }
-  } else {
-    return false;
-  }
-  *count_out = count;
-  return true;
 }
 
 }  // namespace codec_benchmark
@@ -2778,6 +2439,160 @@ bool ValidateFastRandomAccessNumericRegion(const char* region,
                                            PaxChunk::Scheme scheme,
                                            uint32_t param, uint32_t n) noexcept;
 
+struct PaxWireHeader {
+  ValueType type{ValueType::kNull};
+  uint16_t sub_count{0};
+  uint32_t total_rows{0};
+};
+
+struct PaxSubView {
+  PaxChunk::Scheme scheme{PaxChunk::Scheme::kPlain};
+  uint32_t param{0};
+  uint32_t row_count{0};
+  const char* region{nullptr};
+  const char* region_end{nullptr};
+};
+
+bool ReadPaxNativeHeader(std::span<const uint8_t> raw, size_t* pos,
+                         PaxWireHeader* out) noexcept {
+  uint8_t version = 0;
+  uint8_t vt_raw = 0;
+  if (!ReadLeU8(raw, pos, &version) || version != kPaxNativeWireVersion ||
+      !ReadLeU8(raw, pos, &vt_raw) || !ReadLeU16(raw, pos, &out->sub_count) ||
+      !ReadLeU32(raw, pos, &out->total_rows)) {
+    return false;
+  }
+  out->type = static_cast<ValueType>(vt_raw);
+  return true;
+}
+
+bool ReadPaxNativeSub(std::span<const uint8_t> raw, size_t* pos,
+                      uint32_t max_rows, PaxSubView* out) noexcept {
+  uint8_t scheme_raw = 0;
+  uint32_t byte_len = 0;
+  if (!ReadLeU8(raw, pos, &scheme_raw) || scheme_raw >= kPaxSchemeCount ||
+      !ReadLeU32(raw, pos, &out->param) ||
+      !ReadLeU32(raw, pos, &out->row_count) ||
+      !ReadLeU32(raw, pos, &byte_len) ||
+      out->row_count > PaxChunk::kRowGroupSize || out->row_count > max_rows ||
+      byte_len > raw.size() - *pos) {
+    return false;
+  }
+  out->scheme = static_cast<PaxChunk::Scheme>(scheme_raw);
+  out->region = reinterpret_cast<const char*>(raw.data() + *pos);
+  out->region_end = out->region + byte_len;
+  *pos += byte_len;
+  return true;
+}
+
+struct FsstParsedRegion {
+  uint16_t symbol_count{0};
+  uint32_t stream_len{0};
+  std::array<std::string_view, 256> symbols{};
+  const char* offsets{nullptr};
+  const char* stream{nullptr};
+};
+
+bool ParseFsstRegion(const char* region, const char* region_end, uint32_t n,
+                     FsstParsedRegion* out) noexcept {
+  if (region + 6 > region_end) {
+    return false;
+  }
+  out->symbol_count = pax_detail::ReadBE16(region);
+  out->stream_len = pax_detail::ReadBE32(region + 2);
+  if (out->symbol_count > 256U) {
+    return false;
+  }
+  const char* cursor = region + 6;
+  for (uint16_t s = 0; s < out->symbol_count; ++s) {
+    if (cursor >= region_end) {
+      return false;
+    }
+    const auto slen = static_cast<uint8_t>(*cursor++);
+    if (std::cmp_less(region_end - cursor, slen)) {
+      return false;
+    }
+    out->symbols[s] = std::string_view(cursor, slen);
+    cursor += slen;
+  }
+  if (static_cast<size_t>(region_end - cursor) <
+      (static_cast<size_t>(n) * 4U) + out->stream_len) {
+    return false;
+  }
+  out->offsets = cursor;
+  out->stream = cursor + (static_cast<size_t>(n) * 4U);
+  return true;
+}
+
+bool DecodeFsstRowBounded(const FsstParsedRegion& fsst, uint32_t r, uint32_t n,
+                          size_t max_len, std::string* scratch,
+                          bool* too_long) {
+  const uint32_t begin =
+      pax_detail::ReadBE32(fsst.offsets + (static_cast<size_t>(r) * 4U));
+  const uint32_t end =
+      (r + 1U < n) ? pax_detail::ReadBE32(fsst.offsets +
+                                          ((static_cast<size_t>(r) + 1U) * 4U))
+                   : fsst.stream_len;
+  if (begin > end || end > fsst.stream_len) {
+    return false;
+  }
+  scratch->clear();
+  if (too_long != nullptr) {
+    *too_long = false;
+  }
+  const auto* code = reinterpret_cast<const uint8_t*>(fsst.stream + begin);
+  const auto* code_end = reinterpret_cast<const uint8_t*>(fsst.stream + end);
+  while (code < code_end) {
+    const uint8_t sym = *code++;
+    if (sym == 0U) {
+      if (code >= code_end) {
+        return false;
+      }
+      const char ch = static_cast<char>(*code++);
+      if (scratch->size() >= max_len) {
+        if (too_long != nullptr) {
+          *too_long = true;
+        }
+        return true;
+      }
+      scratch->push_back(ch);
+    } else if (sym <= fsst.symbol_count) {
+      const std::string_view sv = fsst.symbols[sym - 1U];
+      if (scratch->size() + sv.size() > max_len) {
+        if (too_long != nullptr) {
+          *too_long = true;
+        }
+        return true;
+      }
+      scratch->append(sv);
+    }
+  }
+  return true;
+}
+
+bool ParseVarcharDictHeader(const char* region, const char* region_end,
+                            uint32_t n, uint16_t* ncodes_out, int* cw_out,
+                            const char** codes_out, const char** dict_out) {
+  if (region + 2 > region_end) {
+    return false;
+  }
+  const uint16_t ncodes = pax_detail::ReadBE16(region);
+  if (ncodes == 0) {
+    return false;
+  }
+  const int cw = pax_detail::BitsNeeded(ncodes - 1U);
+  const size_t code_bytes =
+      ((static_cast<size_t>(n) * static_cast<size_t>(cw)) + 7U) / 8U;
+  if (static_cast<size_t>(region_end - (region + 2)) < code_bytes) {
+    return false;
+  }
+  *ncodes_out = ncodes;
+  *cw_out = cw;
+  *codes_out = region + 2;
+  *dict_out = region + 2 + code_bytes;
+  return true;
+}
+
 bool DecodePaxNativeNumericSubRegion(const char* region, const char* region_end,
                                      PaxChunk::Scheme scheme, uint32_t param,
                                      uint32_t n, int64_t* output) {
@@ -2874,59 +2689,18 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
     return true;
   }
   if (scheme == PaxChunk::Scheme::kFsst) {
-    if (region + 6 > region_end) {
+    FsstParsedRegion fsst;
+    if (!ParseFsstRegion(region, region_end, n, &fsst)) {
       return false;
     }
-    const uint16_t symbol_count = ReadBE16(region);
-    const uint32_t stream_len = ReadBE32(region + 2);
-    if (symbol_count > 256) {
-      return false;
-    }
-    const char* cursor = region + 6;
-    std::array<std::string_view, 256> symbols{};
-    for (uint16_t s = 0; s < symbol_count; ++s) {
-      if (cursor >= region_end) {
-        return false;
-      }
-      const auto slen = static_cast<uint8_t>(*cursor++);
-      if (std::cmp_less(region_end - cursor, slen)) {
-        return false;
-      }
-      symbols[s] = std::string_view(cursor, slen);
-      cursor += slen;
-    }
-    if (static_cast<size_t>(region_end - cursor) <
-        (static_cast<size_t>(n) * 4) + stream_len) {
-      return false;
-    }
-    const char* offsets = cursor;
-    const char* stream = offsets + (static_cast<size_t>(n) * 4);
     std::string scratch;
     for (uint32_t i = 0; i < n; ++i) {
       if (nulls != nullptr && nulls[row_base + i] != 0) {
         (*ends_out)[row_base + i] = *cursor_len;
         continue;
       }
-      const uint32_t begin = ReadBE32(offsets + (static_cast<size_t>(i) * 4));
-      const uint32_t end =
-          (i + 1 < n) ? ReadBE32(offsets + ((static_cast<size_t>(i) + 1) * 4))
-                      : stream_len;
-      if (begin > end || end > stream_len) {
+      if (!DecodeFsstRowBounded(fsst, i, n, SIZE_MAX, &scratch, nullptr)) {
         return false;
-      }
-      scratch.clear();
-      const auto* code = reinterpret_cast<const uint8_t*>(stream + begin);
-      const auto* code_end = reinterpret_cast<const uint8_t*>(stream + end);
-      while (code < code_end) {
-        const uint8_t sym = *code++;
-        if (sym == 0) {
-          if (code >= code_end) {
-            return false;
-          }
-          scratch.push_back(static_cast<char>(*code++));
-        } else if (sym <= symbol_count) {
-          scratch.append(symbols[sym - 1]);
-        }
       }
       emit(i, scratch);
     }
@@ -2934,21 +2708,15 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
   }
   if (scheme == PaxChunk::Scheme::kDict ||
       scheme == PaxChunk::Scheme::kOpDict) {
-    if (region + 2 > region_end) {
-      return false;
-    }
-    const uint16_t ncodes = ReadBE16(region);
-    if (ncodes == 0) {
-      return false;
-    }
-    const int cw = BitsNeeded(ncodes - 1);
-    const size_t dict_base =
-        ((static_cast<size_t>(n) * static_cast<size_t>(cw)) + 7U) / 8U;
-    if (region + 2 + dict_base > region_end) {
+    uint16_t ncodes = 0;
+    int cw = 0;
+    const char* codes = nullptr;
+    const char* d = nullptr;
+    if (!ParseVarcharDictHeader(region, region_end, n, &ncodes, &cw, &codes,
+                                &d)) {
       return false;
     }
     std::vector<std::string_view> dict(ncodes);
-    const char* d = region + 2 + dict_base;
     for (uint16_t c = 0; c < ncodes; ++c) {
       if (d + 4 > region_end) {
         return false;
@@ -2960,7 +2728,6 @@ bool DecodePaxNativeVarcharSubRegion(const char* region, const char* region_end,
       dict[c] = std::string_view(d + 4, l);
       d += 4 + l;
     }
-    const char* codes = region + 2;
     for (uint32_t i = 0; i < n; ++i) {
       if (nulls != nullptr && nulls[row_base + i] != 0) {
         (*ends_out)[row_base + i] = *cursor_len;
@@ -3146,35 +2913,17 @@ PaxNativeBlock EncodePaxNativeVarcharBlock(std::span<const uint8_t> bytes,
       }
     }
     EncodedCol enc;
-    bool used_hint = false;
     if (hint != nullptr && hint->valid &&
         hint->blocks_since_probe < kProbeInterval &&
         env.forced_scheme == nullptr && !env.force_plain) {
-      switch (hint->scheme) {
-        case PaxChunk::Scheme::kPlain:
-          enc = EncPlainStr(sv, raw_bytes);
-          break;
-        case PaxChunk::Scheme::kConst:
-          enc = EncConstStr(sv);
-          break;
-        case PaxChunk::Scheme::kDict:
-          enc = EncDictStr(sv);
-          break;
-        case PaxChunk::Scheme::kOpDict:
-          enc = EncOpDictStr(sv);
-          break;
-        case PaxChunk::Scheme::kFsst:
-          enc = EncFsstStr(sv);
-          break;
-        default:
-          break;
-      }
+      enc = EncodeVarcharByScheme(hint->scheme, sv, raw_bytes);
       if (!enc.buf.empty() && enc.buf.size() <= raw_bytes) {
-        used_hint = true;
         ++hint->blocks_since_probe;
+      } else {
+        enc = {};
       }
     }
-    if (!used_hint) {
+    if (enc.buf.empty()) {
       enc = EncodeVarcharAdaptive(sv, env);
       if (hint != nullptr) {
         hint->valid = true;
@@ -3230,44 +2979,34 @@ bool DeserializePaxNativeBlock(std::span<const uint8_t> raw,
     return false;
   }
   size_t pos = 0;
-  uint8_t version = 0;
-  uint8_t vt_raw = 0;
-  uint16_t sub_count = 0;
-  uint32_t total_rows = 0;
-  if (!ReadLeU8(raw, &pos, &version) || version != kPaxNativeWireVersion ||
-      !ReadLeU8(raw, &pos, &vt_raw) || !ReadLeU16(raw, &pos, &sub_count) ||
-      !ReadLeU32(raw, &pos, &total_rows)) {
+  PaxWireHeader hdr;
+  if (!ReadPaxNativeHeader(raw, &pos, &hdr)) {
     return false;
   }
   PaxNativeBlock blk;
-  blk.type = static_cast<ValueType>(vt_raw);
-  blk.total_rows = total_rows;
-  blk.subs.reserve(sub_count);
+  blk.type = hdr.type;
+  blk.total_rows = hdr.total_rows;
+  blk.subs.reserve(hdr.sub_count);
   uint64_t sum_rows = 0;
-  for (uint16_t s = 0; s < sub_count; ++s) {
-    uint8_t scheme_raw = 0;
-    uint32_t param = 0;
-    uint32_t row_count = 0;
-    uint32_t byte_len = 0;
-    if (!ReadLeU8(raw, &pos, &scheme_raw) || scheme_raw >= kPaxSchemeCount ||
-        !ReadLeU32(raw, &pos, &param) || !ReadLeU32(raw, &pos, &row_count) ||
-        !ReadLeU32(raw, &pos, &byte_len) ||
-        row_count > PaxChunk::kRowGroupSize || byte_len > raw.size() - pos) {
+  for (uint16_t s = 0; s < hdr.sub_count; ++s) {
+    PaxSubView sub_view;
+    if (!ReadPaxNativeSub(raw, &pos, UINT32_MAX, &sub_view)) {
       return false;
     }
+    const auto byte_len =
+        static_cast<size_t>(sub_view.region_end - sub_view.region);
     PaxNativeSubRegion sub;
-    sub.scheme = static_cast<PaxChunk::Scheme>(scheme_raw);
-    sub.param = param;
-    sub.row_count = row_count;
+    sub.scheme = sub_view.scheme;
+    sub.param = sub_view.param;
+    sub.row_count = sub_view.row_count;
     sub.bytes.resize(byte_len);
     if (byte_len > 0) {
-      std::memcpy(sub.bytes.data(), raw.data() + pos, byte_len);
-      pos += byte_len;
+      std::memcpy(sub.bytes.data(), sub_view.region, byte_len);
     }
-    sum_rows += row_count;
+    sum_rows += sub.row_count;
     blk.subs.push_back(std::move(sub));
   }
-  if (pos != raw.size() || sum_rows != total_rows) {
+  if (pos != raw.size() || sum_rows != hdr.total_rows) {
     return false;
   }
   *out = std::move(blk);
@@ -3288,10 +3027,8 @@ bool DecodePaxNativeNumericBlock(const PaxNativeBlock& block,
   }
   uint32_t row_base = 0;
   for (const auto& sub : block.subs) {
-    if (sub.row_count > expected_rows - row_base) {
-      return false;
-    }
-    if (!DecodePaxNativeNumericSubRegion(
+    if (sub.row_count > expected_rows - row_base ||
+        !DecodePaxNativeNumericSubRegion(
             sub.bytes.data(), sub.bytes.data() + sub.bytes.size(), sub.scheme,
             sub.param, sub.row_count, dst + row_base)) {
       return false;
@@ -3304,45 +3041,27 @@ bool DecodePaxNativeNumericBlock(const PaxNativeBlock& block,
 bool DecodePaxNativeNumericBytes(std::span<const uint8_t> raw,
                                  uint32_t expected_rows, int64_t* dst) {
   size_t pos = 0;
-  uint8_t version = 0;
-  uint8_t vt_raw = 0;
-  uint16_t sub_count = 0;
-  uint32_t total_rows = 0;
-  if (!ReadLeU8(raw, &pos, &version) || version != kPaxNativeWireVersion ||
-      !ReadLeU8(raw, &pos, &vt_raw) ||
-      !IsNumericPaxNativeType(static_cast<ValueType>(vt_raw)) ||
-      !ReadLeU16(raw, &pos, &sub_count) || !ReadLeU32(raw, &pos, &total_rows) ||
-      total_rows != expected_rows) {
+  PaxWireHeader hdr;
+  if (!ReadPaxNativeHeader(raw, &pos, &hdr) ||
+      !IsNumericPaxNativeType(hdr.type) || hdr.total_rows != expected_rows) {
     return false;
   }
   if (expected_rows == 0) {
-    return pos == raw.size() && sub_count == 0;
+    return pos == raw.size() && hdr.sub_count == 0;
   }
   if (dst == nullptr) {
     return false;
   }
   uint32_t row_base = 0;
-  for (uint16_t s = 0; s < sub_count; ++s) {
-    uint8_t scheme_raw = 0;
-    uint32_t param = 0;
-    uint32_t row_count = 0;
-    uint32_t byte_len = 0;
-    if (!ReadLeU8(raw, &pos, &scheme_raw) || scheme_raw >= kPaxSchemeCount ||
-        !ReadLeU32(raw, &pos, &param) || !ReadLeU32(raw, &pos, &row_count) ||
-        !ReadLeU32(raw, &pos, &byte_len) ||
-        row_count > PaxChunk::kRowGroupSize ||
-        row_count > expected_rows - row_base || byte_len > raw.size() - pos) {
+  for (uint16_t s = 0; s < hdr.sub_count; ++s) {
+    PaxSubView sub;
+    if (!ReadPaxNativeSub(raw, &pos, expected_rows - row_base, &sub) ||
+        !DecodePaxNativeNumericSubRegion(sub.region, sub.region_end, sub.scheme,
+                                         sub.param, sub.row_count,
+                                         dst + row_base)) {
       return false;
     }
-    const char* region = reinterpret_cast<const char*>(raw.data() + pos);
-    pos += byte_len;
-    if (!DecodePaxNativeNumericSubRegion(
-            region, region + byte_len,
-            static_cast<PaxChunk::Scheme>(scheme_raw), param, row_count,
-            dst + row_base)) {
-      return false;
-    }
-    row_base += row_count;
+    row_base += sub.row_count;
   }
   return pos == raw.size() && row_base == expected_rows;
 }
@@ -3365,15 +3084,9 @@ bool GatherPaxNativeNumericBytes(std::span<const uint8_t> raw,
     return false;
   }
   size_t pos = 0;
-  uint8_t version = 0;
-  uint8_t vt_raw = 0;
-  uint16_t sub_count = 0;
-  uint32_t total_rows = 0;
-  if (!ReadLeU8(raw, &pos, &version) || version != kPaxNativeWireVersion ||
-      !ReadLeU8(raw, &pos, &vt_raw) ||
-      !IsNumericPaxNativeType(static_cast<ValueType>(vt_raw)) ||
-      !ReadLeU16(raw, &pos, &sub_count) || !ReadLeU32(raw, &pos, &total_rows) ||
-      total_rows != expected_rows) {
+  PaxWireHeader hdr;
+  if (!ReadPaxNativeHeader(raw, &pos, &hdr) ||
+      !IsNumericPaxNativeType(hdr.type) || hdr.total_rows != expected_rows) {
     return false;
   }
   uint32_t row_base = 0;
@@ -3381,22 +3094,13 @@ bool GatherPaxNativeNumericBytes(std::span<const uint8_t> raw,
   const size_t nrows = rows.size();
   std::array<int64_t, PaxChunk::kRowGroupSize> sub_tmp{};
   std::vector<uint32_t> local_rows;
-  for (uint16_t s = 0; s < sub_count; ++s) {
-    uint8_t scheme_raw = 0;
-    uint32_t param = 0;
-    uint32_t row_count = 0;
-    uint32_t byte_len = 0;
-    if (!ReadLeU8(raw, &pos, &scheme_raw) || scheme_raw >= kPaxSchemeCount ||
-        !ReadLeU32(raw, &pos, &param) || !ReadLeU32(raw, &pos, &row_count) ||
-        !ReadLeU32(raw, &pos, &byte_len) ||
-        row_count > PaxChunk::kRowGroupSize ||
-        row_count > expected_rows - row_base || byte_len > raw.size() - pos) {
+  for (uint16_t s = 0; s < hdr.sub_count; ++s) {
+    PaxSubView sub;
+    if (!ReadPaxNativeSub(raw, &pos, expected_rows - row_base, &sub)) {
       return false;
     }
-    const char* region = reinterpret_cast<const char*>(raw.data() + pos);
-    const char* region_end = region + byte_len;
-    pos += byte_len;
-    const uint32_t row_end = row_base + row_count;
+    const auto byte_len = static_cast<size_t>(sub.region_end - sub.region);
+    const uint32_t row_end = row_base + sub.row_count;
 
     // Skip sub-regions with zero hits in O(1) without touching payload bytes.
     if (ri >= nrows || rows[ri] >= row_end) {
@@ -3408,40 +3112,39 @@ bool GatherPaxNativeNumericBytes(std::span<const uint8_t> raw,
       ++ri_end;
     }
     const size_t hit_count = ri_end - ri;
-    const auto scheme = static_cast<PaxChunk::Scheme>(scheme_raw);
 
-    if (scheme == PaxChunk::Scheme::kConst && byte_len >= 8) {
-      const auto v = static_cast<int64_t>(pax_detail::ReadBE64(region));
-      for (size_t j = ri; j < ri_end; ++j) {
-        dst[j] = v;
-      }
+    if (sub.scheme == PaxChunk::Scheme::kConst && byte_len >= 8) {
+      const auto v = static_cast<int64_t>(pax_detail::ReadBE64(sub.region));
+      std::fill_n(dst + ri, hit_count, v);
       if (point_rows_out != nullptr) {
         *point_rows_out += hit_count;
       }
     } else if (IsPaxSubRegionFastRandomAccess(
-                   region, byte_len, scheme, row_count,
+                   sub.region, byte_len, sub.scheme, sub.row_count,
                    static_cast<uint32_t>(hit_count))) {
       local_rows.resize(hit_count);
       for (size_t j = 0; j < hit_count; ++j) {
         local_rows[j] = rows[ri + j] - row_base;
       }
-      if (!GatherPaxSubRegionNumeric(region, byte_len, scheme, param, row_count,
-                                     local_rows, dst + ri)) {
+      if (!GatherPaxSubRegionNumeric(sub.region, byte_len, sub.scheme,
+                                     sub.param, sub.row_count, local_rows,
+                                     dst + ri)) {
         return false;
       }
       if (point_rows_out != nullptr) {
         *point_rows_out += hit_count;
       }
     } else {
-      if (!DecodePaxNativeNumericSubRegion(region, region_end, scheme, param,
-                                           row_count, sub_tmp.data())) {
+      if (!DecodePaxNativeNumericSubRegion(sub.region, sub.region_end,
+                                           sub.scheme, sub.param, sub.row_count,
+                                           sub_tmp.data())) {
         return false;
       }
       for (size_t j = ri; j < ri_end; ++j) {
         dst[j] = sub_tmp[rows[j] - row_base];
       }
       if (block_rows_out != nullptr) {
-        *block_rows_out += row_count;
+        *block_rows_out += sub.row_count;
       }
     }
     ri = ri_end;
@@ -3504,15 +3207,9 @@ bool DecodePaxNativeVarcharBytes(std::span<const uint8_t> raw,
     }
   }
   size_t pos = 0;
-  uint8_t version = 0;
-  uint8_t vt_raw = 0;
-  uint16_t sub_count = 0;
-  uint32_t total_rows = 0;
-  if (!ReadLeU8(raw, &pos, &version) || version != kPaxNativeWireVersion ||
-      !ReadLeU8(raw, &pos, &vt_raw) ||
-      static_cast<ValueType>(vt_raw) != ValueType::kVarChar ||
-      !ReadLeU16(raw, &pos, &sub_count) || !ReadLeU32(raw, &pos, &total_rows) ||
-      total_rows != expected_rows) {
+  PaxWireHeader hdr;
+  if (!ReadPaxNativeHeader(raw, &pos, &hdr) ||
+      hdr.type != ValueType::kVarChar || hdr.total_rows != expected_rows) {
     return false;
   }
   if (bytes_out != nullptr) {
@@ -3520,151 +3217,118 @@ bool DecodePaxNativeVarcharBytes(std::span<const uint8_t> raw,
   }
   ends_out->assign(expected_rows, 0);
   if (expected_rows == 0) {
-    return pos == raw.size() && sub_count == 0;
-  }
-  if (!selected_rows.empty() && !lengths_only) {
-    if (selected_rows_applied != nullptr) {
-      *selected_rows_applied = true;
-    }
-    uint32_t row_base = 0;
-    uint32_t cursor_len = 0;
-    size_t ri = 0;
-    const size_t nrows = selected_rows.size();
-    std::vector<uint8_t> tmp_bytes;
-    std::vector<uint32_t> tmp_ends;
-    for (uint16_t s = 0; s < sub_count; ++s) {
-      uint8_t scheme_raw = 0;
-      uint32_t param = 0;
-      uint32_t row_count = 0;
-      uint32_t byte_len = 0;
-      if (!ReadLeU8(raw, &pos, &scheme_raw) || scheme_raw >= kPaxSchemeCount ||
-          !ReadLeU32(raw, &pos, &param) || !ReadLeU32(raw, &pos, &row_count) ||
-          !ReadLeU32(raw, &pos, &byte_len) ||
-          row_count > PaxChunk::kRowGroupSize ||
-          row_count > expected_rows - row_base || byte_len > raw.size() - pos) {
-        return false;
-      }
-      const char* region = reinterpret_cast<const char*>(raw.data() + pos);
-      const char* region_end = region + byte_len;
-      pos += byte_len;
-      const uint32_t row_end = row_base + row_count;
-      if (ri >= nrows || selected_rows[ri] >= row_end) {
-        std::fill_n(ends_out->begin() + row_base, row_count, cursor_len);
-        row_base = row_end;
-        continue;
-      }
-      size_t ri_end = ri;
-      while (ri_end < nrows && selected_rows[ri_end] < row_end) {
-        ++ri_end;
-      }
-      const auto scheme = static_cast<PaxChunk::Scheme>(scheme_raw);
-      if (!IsVarcharPaxScheme(scheme)) {
-        return false;
-      }
-      const bool point_fast = scheme == PaxChunk::Scheme::kConst ||
-                              scheme == PaxChunk::Scheme::kFsst ||
-                              scheme == PaxChunk::Scheme::kDict ||
-                              scheme == PaxChunk::Scheme::kOpDict;
-      if (point_fast) {
-        uint32_t next_row = row_base;
-        std::string_view const_sv;
-        if (scheme == PaxChunk::Scheme::kConst) {
-          if (region + 4 > region_end) {
-            return false;
-          }
-          const uint32_t clen = ReadBE32(region);
-          if (std::cmp_less(region_end - (region + 4), clen)) {
-            return false;
-          }
-          const_sv = std::string_view(region + 4, clen);
-        }
-        for (size_t j = ri; j < ri_end; ++j) {
-          const uint32_t r = selected_rows[j];
-          std::fill_n(ends_out->begin() + next_row, r - next_row, cursor_len);
-          if (nulls == nullptr || nulls[r] == 0) {
-            std::string_view sv;
-            if (scheme == PaxChunk::Scheme::kConst) {
-              sv = const_sv;
-            } else {
-              Value tv = VarcharRegionAt(region, scheme, param, row_count,
-                                         r - row_base, region_end);
-              if (tv.type != ValueType::kVarChar) {
-                return false;
-              }
-              sv = tv.AsStringView();
-            }
-            if (!sv.empty()) {
-              const auto* bp = reinterpret_cast<const uint8_t*>(sv.data());
-              bytes_out->insert(bytes_out->end(), bp, bp + sv.size());
-              cursor_len += static_cast<uint32_t>(sv.size());
-            }
-          }
-          (*ends_out)[r] = cursor_len;
-          next_row = r + 1;
-        }
-        std::fill_n(ends_out->begin() + next_row, row_end - next_row,
-                    cursor_len);
-      } else {
-        tmp_bytes.clear();
-        tmp_ends.assign(row_count, 0);
-        uint32_t tmp_cursor = 0;
-        const uint8_t* sub_nulls =
-            nulls != nullptr ? nulls + row_base : nullptr;
-        if (!DecodePaxNativeVarcharSubRegion(
-                region, region_end, scheme, param, row_count, sub_nulls, 0,
-                &tmp_bytes, &tmp_ends, /*lengths_only=*/false, &tmp_cursor)) {
-          return false;
-        }
-        uint32_t next_row = row_base;
-        for (size_t j = ri; j < ri_end; ++j) {
-          const uint32_t r = selected_rows[j];
-          const uint32_t local_r = r - row_base;
-          std::fill_n(ends_out->begin() + next_row, r - next_row, cursor_len);
-          if (nulls == nullptr || nulls[r] == 0) {
-            const uint32_t s_begin = local_r == 0 ? 0U : tmp_ends[local_r - 1];
-            const uint32_t s_end = tmp_ends[local_r];
-            if (s_end > s_begin) {
-              bytes_out->insert(bytes_out->end(), tmp_bytes.data() + s_begin,
-                                tmp_bytes.data() + s_end);
-              cursor_len += (s_end - s_begin);
-            }
-          }
-          (*ends_out)[r] = cursor_len;
-          next_row = r + 1;
-        }
-        std::fill_n(ends_out->begin() + next_row, row_end - next_row,
-                    cursor_len);
-      }
-      ri = ri_end;
-      row_base = row_end;
-    }
-    return ri == nrows && pos == raw.size() && row_base == expected_rows;
+    return pos == raw.size() && hdr.sub_count == 0;
   }
   uint32_t row_base = 0;
   uint32_t cursor_len = 0;
-  for (uint16_t s = 0; s < sub_count; ++s) {
-    uint8_t scheme_raw = 0;
-    uint32_t param = 0;
-    uint32_t row_count = 0;
-    uint32_t byte_len = 0;
-    if (!ReadLeU8(raw, &pos, &scheme_raw) || scheme_raw >= kPaxSchemeCount ||
-        !ReadLeU32(raw, &pos, &param) || !ReadLeU32(raw, &pos, &row_count) ||
-        !ReadLeU32(raw, &pos, &byte_len) ||
-        row_count > PaxChunk::kRowGroupSize ||
-        row_count > expected_rows - row_base || byte_len > raw.size() - pos) {
-      return false;
+  if (selected_rows.empty() || lengths_only) {
+    for (uint16_t s = 0; s < hdr.sub_count; ++s) {
+      PaxSubView sub;
+      if (!ReadPaxNativeSub(raw, &pos, expected_rows - row_base, &sub) ||
+          !DecodePaxNativeVarcharSubRegion(sub.region, sub.region_end,
+                                           sub.scheme, sub.param, sub.row_count,
+                                           nulls, row_base, bytes_out, ends_out,
+                                           lengths_only, &cursor_len)) {
+        return false;
+      }
+      row_base += sub.row_count;
     }
-    const char* region = reinterpret_cast<const char*>(raw.data() + pos);
-    pos += byte_len;
-    if (!DecodePaxNativeVarcharSubRegion(
-            region, region + byte_len,
-            static_cast<PaxChunk::Scheme>(scheme_raw), param, row_count, nulls,
-            row_base, bytes_out, ends_out, lengths_only, &cursor_len)) {
-      return false;
-    }
-    row_base += row_count;
+    return pos == raw.size() && row_base == expected_rows;
   }
-  return pos == raw.size() && row_base == expected_rows;
+
+  if (selected_rows_applied != nullptr) {
+    *selected_rows_applied = true;
+  }
+  size_t ri = 0;
+  const size_t nrows = selected_rows.size();
+  std::vector<uint8_t> tmp_bytes;
+  std::vector<uint32_t> tmp_ends;
+  for (uint16_t s = 0; s < hdr.sub_count; ++s) {
+    PaxSubView sub;
+    if (!ReadPaxNativeSub(raw, &pos, expected_rows - row_base, &sub)) {
+      return false;
+    }
+    const uint32_t row_end = row_base + sub.row_count;
+    if (ri >= nrows || selected_rows[ri] >= row_end) {
+      std::fill_n(ends_out->begin() + row_base, sub.row_count, cursor_len);
+      row_base = row_end;
+      continue;
+    }
+    size_t ri_end = ri;
+    while (ri_end < nrows && selected_rows[ri_end] < row_end) {
+      ++ri_end;
+    }
+    if (!IsVarcharPaxScheme(sub.scheme)) {
+      return false;
+    }
+    const bool point_fast = sub.scheme == PaxChunk::Scheme::kConst ||
+                            sub.scheme == PaxChunk::Scheme::kFsst ||
+                            sub.scheme == PaxChunk::Scheme::kDict ||
+                            sub.scheme == PaxChunk::Scheme::kOpDict;
+    std::string_view const_sv;
+    if (point_fast && sub.scheme == PaxChunk::Scheme::kConst) {
+      if (sub.region + 4 > sub.region_end) {
+        return false;
+      }
+      const uint32_t clen = ReadBE32(sub.region);
+      if (std::cmp_less(sub.region_end - (sub.region + 4), clen)) {
+        return false;
+      }
+      const_sv = std::string_view(sub.region + 4, clen);
+    } else if (!point_fast) {
+      tmp_bytes.clear();
+      tmp_ends.assign(sub.row_count, 0);
+      uint32_t tmp_cursor = 0;
+      const uint8_t* sub_nulls = nulls != nullptr ? nulls + row_base : nullptr;
+      if (!DecodePaxNativeVarcharSubRegion(
+              sub.region, sub.region_end, sub.scheme, sub.param, sub.row_count,
+              sub_nulls, 0, &tmp_bytes, &tmp_ends, /*lengths_only=*/false,
+              &tmp_cursor)) {
+        return false;
+      }
+    }
+    uint32_t next_row = row_base;
+    for (size_t j = ri; j < ri_end; ++j) {
+      const uint32_t r = selected_rows[j];
+      const uint32_t local_r = r - row_base;
+      std::fill_n(ends_out->begin() + next_row, r - next_row, cursor_len);
+      if (nulls == nullptr || nulls[r] == 0) {
+        if (point_fast) {
+          std::string_view sv;
+          Value owned;
+          if (sub.scheme == PaxChunk::Scheme::kConst) {
+            sv = const_sv;
+          } else {
+            owned = VarcharRegionAt(sub.region, sub.scheme, sub.param,
+                                    sub.row_count, local_r, sub.region_end);
+            if (owned.type != ValueType::kVarChar) {
+              return false;
+            }
+            sv = owned.AsStringView();
+          }
+          if (!sv.empty()) {
+            const auto* bp = reinterpret_cast<const uint8_t*>(sv.data());
+            bytes_out->insert(bytes_out->end(), bp, bp + sv.size());
+            cursor_len += static_cast<uint32_t>(sv.size());
+          }
+        } else {
+          const uint32_t s_begin = local_r == 0 ? 0U : tmp_ends[local_r - 1];
+          const uint32_t s_end = tmp_ends[local_r];
+          if (s_end > s_begin) {
+            bytes_out->insert(bytes_out->end(), tmp_bytes.data() + s_begin,
+                              tmp_bytes.data() + s_end);
+            cursor_len += (s_end - s_begin);
+          }
+        }
+      }
+      (*ends_out)[r] = cursor_len;
+      next_row = r + 1;
+    }
+    std::fill_n(ends_out->begin() + next_row, row_end - next_row, cursor_len);
+    ri = ri_end;
+    row_base = row_end;
+  }
+  return ri == nrows && pos == raw.size() && row_base == expected_rows;
 }
 
 bool IsPaxSchemeFastRandomAccess(PaxChunk::Scheme sc) noexcept {
@@ -4105,25 +3769,18 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
   }
   if (scheme == PaxChunk::Scheme::kDict ||
       scheme == PaxChunk::Scheme::kOpDict) {
-    if (region_len < 2U) {
+    uint16_t ncodes = 0;
+    int cw = 0;
+    const char* codes = nullptr;
+    const char* p = nullptr;
+    if (!ParseVarcharDictHeader(region, region_end, n, &ncodes, &cw, &codes,
+                                &p)) {
       return false;
     }
-    const uint32_t ncodes = pax_detail::ReadBE16(region);
-    if (ncodes == 0U) {
-      return false;
-    }
-    const int cw = pax_detail::BitsNeeded(ncodes - 1U);
-    const size_t code_bytes =
-        ((static_cast<size_t>(n) * static_cast<size_t>(cw)) + 7U) / 8U;
-    if (region_len < 2U + code_bytes) {
-      return false;
-    }
-    const char* codes = region + 2;
-    const char* p = codes + code_bytes;
     std::vector<uint8_t> code_match(ncodes, 0);
     bool any_code_matches = false;
     uint64_t dict_bytes = 0;
-    for (uint32_t c = 0; c < ncodes; ++c) {
+    for (uint16_t c = 0; c < ncodes; ++c) {
       if (p + 4 > region_end) {
         return false;
       }
@@ -4151,34 +3808,18 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
     for (uint32_t wi = 0; wi < nwords; ++wi) {
       const uint32_t base_r = wi * 64U;
       const uint32_t wlen = std::min<uint32_t>(64U, n - base_r);
+      const uint64_t full_w =
+          (wlen == 64U) ? ~0ULL : ((uint64_t{1} << wlen) - 1ULL);
+      uint64_t in_w = and_mode ? (mask_words[wi] & full_w) : full_w;
       uint64_t out_w = 0;
-      if (and_mode) {
-        uint64_t m = mask_words[wi];
-        while (m != 0U) {
-          const auto bi = static_cast<uint32_t>(std::countr_zero(m));
-          m &= m - 1U;
-          if (bi >= wlen) {
-            break;
-          }
-          const uint32_t r = base_r + bi;
-          const uint64_t code = pax_detail::UnpackBitAt(
-              codes, static_cast<uint64_t>(r) * static_cast<uint64_t>(cw), cw);
-          const bool ok =
-              (code < ncodes) ? (code_match[code] != 0U) : empty_matches;
-          if (ok) {
-            out_w |= (uint64_t{1} << bi);
-          }
-        }
-      } else {
-        for (uint32_t bi = 0; bi < wlen; ++bi) {
-          const uint32_t r = base_r + bi;
-          const uint64_t code = pax_detail::UnpackBitAt(
-              codes, static_cast<uint64_t>(r) * static_cast<uint64_t>(cw), cw);
-          const bool ok =
-              (code < ncodes) ? (code_match[code] != 0U) : empty_matches;
-          if (ok) {
-            out_w |= (uint64_t{1} << bi);
-          }
+      while (in_w != 0U) {
+        const auto bi = static_cast<uint32_t>(std::countr_zero(in_w));
+        in_w &= in_w - 1U;
+        const uint64_t code = pax_detail::UnpackBitAt(
+            codes,
+            static_cast<uint64_t>(base_r + bi) * static_cast<uint64_t>(cw), cw);
+        if ((code < ncodes) ? (code_match[code] != 0U) : empty_matches) {
+          out_w |= (uint64_t{1} << bi);
         }
       }
       mask_words[wi] = out_w;
@@ -4188,33 +3829,10 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
     return true;
   }
   if (scheme == PaxChunk::Scheme::kFsst) {
-    if (region_len < 6U) {
+    FsstParsedRegion fsst;
+    if (!ParseFsstRegion(region, region_end, n, &fsst)) {
       return false;
     }
-    const uint16_t symbol_count = pax_detail::ReadBE16(region);
-    const uint32_t stream_len = pax_detail::ReadBE32(region + 2);
-    if (symbol_count > 256U) {
-      return false;
-    }
-    const char* cursor = region + 6;
-    std::array<std::string_view, 256> symbols{};
-    for (uint16_t s = 0; s < symbol_count; ++s) {
-      if (cursor >= region_end) {
-        return false;
-      }
-      const auto slen = static_cast<uint8_t>(*cursor++);
-      if (std::cmp_less(region_end - cursor, slen)) {
-        return false;
-      }
-      symbols[s] = std::string_view(cursor, slen);
-      cursor += slen;
-    }
-    if (static_cast<size_t>(region_end - cursor) <
-        (static_cast<size_t>(n) * 4U) + stream_len) {
-      return false;
-    }
-    const char* offsets = cursor;
-    const char* stream = offsets + (static_cast<size_t>(n) * 4U);
     std::string scratch;
     scratch.reserve(std::min<size_t>(max_needle_len + 8U, 256U));
     uint32_t alive = 0;
@@ -4229,40 +3847,10 @@ bool MatchPaxSubRegionVarcharIn(const char* region, size_t region_len,
       while (in_w != 0U) {
         const auto bi = static_cast<uint32_t>(std::countr_zero(in_w));
         in_w &= in_w - 1U;
-        const uint32_t r = base_r + bi;
-        const uint32_t begin =
-            pax_detail::ReadBE32(offsets + (static_cast<size_t>(r) * 4U));
-        const uint32_t end =
-            (r + 1U < n) ? pax_detail::ReadBE32(
-                               offsets + ((static_cast<size_t>(r) + 1U) * 4U))
-                         : stream_len;
-        if (begin > end || end > stream_len) {
-          return false;
-        }
-        scratch.clear();
         bool too_long = false;
-        const auto* code = reinterpret_cast<const uint8_t*>(stream + begin);
-        const auto* code_end = reinterpret_cast<const uint8_t*>(stream + end);
-        while (code < code_end) {
-          const uint8_t sym = *code++;
-          if (sym == 0U) {
-            if (code >= code_end) {
-              return false;
-            }
-            const char ch = static_cast<char>(*code++);
-            if (scratch.size() >= max_needle_len) {
-              too_long = true;
-              break;
-            }
-            scratch.push_back(ch);
-          } else if (sym <= symbol_count) {
-            const std::string_view sv = symbols[sym - 1U];
-            if (scratch.size() + sv.size() > max_needle_len) {
-              too_long = true;
-              break;
-            }
-            scratch.append(sv);
-          }
+        if (!DecodeFsstRowBounded(fsst, base_r + bi, n, max_needle_len,
+                                  &scratch, &too_long)) {
+          return false;
         }
         decoded_bytes += scratch.size();
         if (!too_long && matches(scratch)) {

@@ -511,6 +511,23 @@ void RuntimeFilterBuilder::MaybeInitOverflowDff() {
   }
 }
 
+bool RuntimeFilterBuilder::ObserveOverflowKey(int64_t key) {
+  if (!enable_dynamic_flat_on_overflow_ || overflow_dff_saturated_) {
+    return false;
+  }
+  MaybeInitOverflowDff();
+  if (overflow_dff_ == nullptr) {
+    return false;
+  }
+  overflow_dff_->Insert(static_cast<uint64_t>(key));
+  if (overflow_dff_->Saturated()) {
+    overflow_dff_saturated_ = true;
+    overflow_dff_.reset();
+    return false;
+  }
+  return true;
+}
+
 void RuntimeFilterBuilder::Observe(int64_t key) {
   if (observations_ < std::numeric_limits<size_t>::max()) {
     ++observations_;
@@ -525,19 +542,9 @@ void RuntimeFilterBuilder::Observe(int64_t key) {
   }
   if (overflowed_ || keys_.size() >= max_tracked_keys_) {
     overflowed_ = true;
-    if (enable_dynamic_flat_on_overflow_ && !overflow_dff_saturated_) {
-      MaybeInitOverflowDff();
-      if (overflow_dff_ != nullptr) {
-        overflow_dff_->Insert(static_cast<uint64_t>(key));
-        if (overflow_dff_->Saturated()) {
-          overflow_dff_saturated_ = true;
-          overflow_dff_.reset();
-        }
-      }
-    }
+    ObserveOverflowKey(key);
     if (!keys_.empty()) {
-      keys_.clear();
-      keys_.shrink_to_fit();
+      std::vector<int64_t>().swap(keys_);
     }
     return;
   }
@@ -562,17 +569,9 @@ void RuntimeFilterBuilder::Observe(std::span<const int64_t> keys) {
   has_key_ = true;
   if (overflowed_ || keys.size() > max_tracked_keys_ - keys_.size()) {
     overflowed_ = true;
-    if (enable_dynamic_flat_on_overflow_ && !overflow_dff_saturated_) {
-      MaybeInitOverflowDff();
-      if (overflow_dff_ != nullptr) {
-        for (const int64_t k : keys) {
-          overflow_dff_->Insert(static_cast<uint64_t>(k));
-          if (overflow_dff_->Saturated()) {
-            overflow_dff_saturated_ = true;
-            overflow_dff_.reset();
-            break;
-          }
-        }
+    for (const int64_t k : keys) {
+      if (!ObserveOverflowKey(k)) {
+        break;
       }
     }
     std::vector<int64_t>().swap(keys_);

@@ -345,6 +345,21 @@ class Database final : public CatalogReader {
   void BumpCatalogEpoch() noexcept override { BumpSchemaEpoch(); }
 
  private:
+  Status EnsureNoViewOrMatViewCollision(TransactionContext& ctx,
+                                        std::string_view name);
+  Status CheckNoForeignKeyReferences(
+      TransactionContext& ctx, std::string_view action,
+      std::string_view canonical,
+      std::optional<std::string_view> column_filter = std::nullopt);
+  Status CheckNoViewsReferencing(
+      TransactionContext& ctx, std::string_view action,
+      std::string_view canonical,
+      std::optional<std::string_view> column_filter = std::nullopt);
+  Status CheckPreBuildCatalogMatches(
+      std::string_view canonical, const Table& tbl,
+      uint64_t pre_build_incarnation, size_t added_indexes, size_t added_search,
+      size_t added_vector, std::string_view retry_ctx,
+      std::optional<std::string_view> dup_check_name = std::nullopt);
   Status CompactTableImpl(TransactionContext& ctx, std::string_view schema_name,
                           bool write_checkpoint, bool refresh_statistics,
                           bool non_blocking_quiescence,

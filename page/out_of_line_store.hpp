@@ -339,6 +339,25 @@ class OutOfLineStore {
       uint32_t* out_frame_len) const;
   [[nodiscard]] std::unordered_set<uint64_t> CollectPinnedSegmentsLocked()
       const;
+  [[nodiscard]] Status SyncDirtySegmentsAndDir(
+      const std::unordered_set<uint64_t>& dirty_segments) const;
+  struct VolatileMapsDrop {
+    std::unordered_map<OutOfLineValueId, std::shared_ptr<const MemValueEntry>,
+                       OutOfLineValueIdHash>
+        committed_mem;
+    std::unordered_map<
+        txn_id_t,
+        std::unordered_map<OutOfLineValueId, std::shared_ptr<MemValueEntry>,
+                           OutOfLineValueIdHash>>
+        pending_by_txn;
+    std::unordered_map<txn_id_t, std::shared_ptr<PendingSpillFile>>
+        pending_spill_by_txn;
+    std::unordered_map<txn_id_t,
+                       std::unordered_map<OutOfLineValueId, RecoveryPending,
+                                          OutOfLineValueIdHash>>
+        recovery_staging;
+  };
+  VolatileMapsDrop DetachVolatileMapsLocked();
 
   std::string db_name_;
   std::atomic<size_t> segment_capacity_{kDefaultSegmentCapacity};

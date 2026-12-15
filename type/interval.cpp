@@ -133,67 +133,66 @@ int RangeUnitIndex(std::string_view name) {
   return -1;
 }
 
+enum class IntervalField : uint8_t { kMonths, kDays, kNanos };
+
+struct IntervalUnitSpec {
+  std::string_view singular;
+  std::string_view plural;
+  IntervalField field;
+  int64_t factor;
+  double double_f1;
+  double double_f2;
+};
+
+constexpr std::array<IntervalUnitSpec, 11> kIntervalUnitSpecs = {{
+    {"year", "years", IntervalField::kMonths, 12, 12.0, 1.0},
+    {"quarter", "quarters", IntervalField::kMonths, 3, 3.0, 1.0},
+    {"month", "months", IntervalField::kMonths, 1, 1.0, 1.0},
+    {"week", "weeks", IntervalField::kDays, 7, 7.0, 1.0},
+    {"day", "days", IntervalField::kDays, 1, 1.0, 1.0},
+    {"hour", "hours", IntervalField::kNanos, int64_t{3600} * 1000000000LL,
+     3600.0, 1e9},
+    {"minute", "minutes", IntervalField::kNanos, int64_t{60} * 1000000000LL,
+     60.0, 1e9},
+    {"second", "seconds", IntervalField::kNanos, 1000000000LL, 1.0, 1e9},
+    {"millisecond", "milliseconds", IntervalField::kNanos, 1000000LL, 1e6, 1.0},
+    {"microsecond", "microseconds", IntervalField::kNanos, 1000LL, 1e3, 1.0},
+    {"nanosecond", "nanoseconds", IntervalField::kNanos, 1, 1.0, 1.0},
+}};
+
+const IntervalUnitSpec* FindIntervalUnitSpec(std::string_view unit) noexcept {
+  for (const auto& spec : kIntervalUnitSpecs) {
+    if (unit == spec.singular || unit == spec.plural) {
+      return &spec;
+    }
+  }
+  return nullptr;
+}
+
 std::optional<StatusOr<IntervalValue>> ScaleIntegerInterval(
     int64_t amount, std::string_view unit) {
-  bool overflowed = false;
-  const auto checked_return =
-      [&](const IntervalValue& value) -> StatusOr<IntervalValue> {
-    if (overflowed) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "generic::out_of_range: INTERVAL value out of range");
-    }
-    return value;
-  };
-  const auto mul = [&](int64_t factor) -> int64_t {
-    int64_t scaled = 0;
-    overflowed |= __builtin_mul_overflow(amount, factor, &scaled);
-    return scaled;
-  };
-  if (unit == "year" || unit == "years") {
-    return checked_return(
-        IntervalValue{.months = mul(12), .days = 0, .nanos = 0});
+  const IntervalUnitSpec* spec = FindIntervalUnitSpec(unit);
+  if (spec == nullptr) {
+    return std::nullopt;
   }
-  if (unit == "quarter" || unit == "quarters") {
-    return checked_return(
-        IntervalValue{.months = mul(3), .days = 0, .nanos = 0});
+  int64_t scaled = 0;
+  if (__builtin_mul_overflow(amount, spec->factor, &scaled)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "generic::out_of_range: INTERVAL value out of range");
   }
-  if (unit == "month" || unit == "months") {
-    return checked_return(
-        IntervalValue{.months = amount, .days = 0, .nanos = 0});
+  IntervalValue out;
+  switch (spec->field) {
+    case IntervalField::kMonths:
+      out.months = scaled;
+      break;
+    case IntervalField::kDays:
+      out.days = scaled;
+      break;
+    case IntervalField::kNanos:
+      out.nanos = scaled;
+      break;
   }
-  if (unit == "week" || unit == "weeks") {
-    return checked_return(
-        IntervalValue{.months = 0, .days = mul(7), .nanos = 0});
-  }
-  if (unit == "day" || unit == "days") {
-    return checked_return(
-        IntervalValue{.months = 0, .days = amount, .nanos = 0});
-  }
-  if (unit == "hour" || unit == "hours") {
-    return checked_return(IntervalValue{
-        .months = 0, .days = 0, .nanos = mul(int64_t{3600} * 1000000000LL)});
-  }
-  if (unit == "minute" || unit == "minutes") {
-    return checked_return(IntervalValue{
-        .months = 0, .days = 0, .nanos = mul(int64_t{60} * 1000000000LL)});
-  }
-  if (unit == "second" || unit == "seconds") {
-    return checked_return(IntervalValue{
-        .months = 0, .days = 0, .nanos = mul(int64_t{1000000000LL})});
-  }
-  if (unit == "millisecond" || unit == "milliseconds") {
-    return checked_return(
-        IntervalValue{.months = 0, .days = 0, .nanos = mul(int64_t{1000000})});
-  }
-  if (unit == "microsecond" || unit == "microseconds") {
-    return checked_return(
-        IntervalValue{.months = 0, .days = 0, .nanos = mul(int64_t{1000})});
-  }
-  if (unit == "nanosecond" || unit == "nanoseconds") {
-    return checked_return(
-        IntervalValue{.months = 0, .days = 0, .nanos = amount});
-  }
-  return std::nullopt;
+  return out;
 }
 
 }  // namespace
@@ -643,49 +642,23 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
         }
         return static_cast<int64_t>(rounded);
       };
-      if (u == "year" || u == "years") {
-        return checked_return(IntervalValue{
-            .months = to_int64(dval * 12), .days = 0, .nanos = 0});
-      }
-      if (u == "quarter" || u == "quarters") {
-        return checked_return(
-            IntervalValue{.months = to_int64(dval * 3), .days = 0, .nanos = 0});
-      }
-      if (u == "month" || u == "months") {
-        return checked_return(
-            IntervalValue{.months = to_int64(dval), .days = 0, .nanos = 0});
-      }
-      if (u == "week" || u == "weeks") {
-        return checked_return(
-            IntervalValue{.months = 0, .days = to_int64(dval * 7), .nanos = 0});
-      }
-      if (u == "day" || u == "days") {
-        return checked_return(
-            IntervalValue{.months = 0, .days = to_int64(dval), .nanos = 0});
-      }
-      if (u == "hour" || u == "hours") {
-        return checked_return(IntervalValue{
-            .months = 0, .days = 0, .nanos = to_int64(dval * 3600.0 * 1e9)});
-      }
-      if (u == "minute" || u == "minutes") {
-        return checked_return(IntervalValue{
-            .months = 0, .days = 0, .nanos = to_int64(dval * 60.0 * 1e9)});
-      }
-      if (u == "second" || u == "seconds") {
-        return checked_return(IntervalValue{
-            .months = 0, .days = 0, .nanos = to_int64(dval * 1e9)});
-      }
-      if (u == "millisecond" || u == "milliseconds") {
-        return checked_return(IntervalValue{
-            .months = 0, .days = 0, .nanos = to_int64(dval * 1e6)});
-      }
-      if (u == "microsecond" || u == "microseconds") {
-        return checked_return(IntervalValue{
-            .months = 0, .days = 0, .nanos = to_int64(dval * 1e3)});
-      }
-      if (u == "nanosecond" || u == "nanoseconds") {
-        return checked_return(
-            IntervalValue{.months = 0, .days = 0, .nanos = to_int64(dval)});
+      if (const IntervalUnitSpec* spec = FindIntervalUnitSpec(u);
+          spec != nullptr) {
+        const int64_t val =
+            to_int64((dval * spec->double_f1) * spec->double_f2);
+        IntervalValue iv;
+        switch (spec->field) {
+          case IntervalField::kMonths:
+            iv.months = val;
+            break;
+          case IntervalField::kDays:
+            iv.days = val;
+            break;
+          case IntervalField::kNanos:
+            iv.nanos = val;
+            break;
+        }
+        return checked_return(iv);
       }
     }
     if (auto scaled = ScaleIntegerInterval(ival, u)) {
@@ -799,58 +772,29 @@ StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
           ok = false;
           break;
         }
-        switch (unit) {
-          case 0: {
-            int64_t years = 0;
-            if (__builtin_mul_overflow(val, 12, &years) ||
-                __builtin_add_overflow(iv.months, years, &iv.months)) {
-              ok = false;
-              break;
-            }
-            break;
-          }
-          case 1:
-            if (__builtin_add_overflow(iv.months, val, &iv.months)) {
-              ok = false;
-              break;
-            }
-            break;
-          case 2:
-            if (__builtin_add_overflow(iv.days, val, &iv.days)) {
-              ok = false;
-              break;
-            }
-            break;
-          case 3: {
-            int64_t scaled = 0;
-            if (__builtin_mul_overflow(val, 3600LL * 1000000000LL, &scaled) ||
-                __builtin_add_overflow(iv.nanos, scaled, &iv.nanos)) {
-              ok = false;
-              break;
-            }
-            break;
-          }
-          case 4: {
-            int64_t scaled = 0;
-            if (__builtin_mul_overflow(val, 60LL * 1000000000LL, &scaled) ||
-                __builtin_add_overflow(iv.nanos, scaled, &iv.nanos)) {
-              ok = false;
-              break;
-            }
-            break;
-          }
-          case 5: {
-            int64_t scaled = 0;
-            if (__builtin_mul_overflow(val, 1000000000LL, &scaled) ||
-                __builtin_add_overflow(iv.nanos, scaled, &iv.nanos)) {
-              ok = false;
-              break;
-            }
-            break;
-          }
-          default:
-            ok = false;
-            break;
+        static constexpr std::array<std::pair<IntervalField, int64_t>, 6>
+            kRangeUnits = {{
+                {IntervalField::kMonths, 12},
+                {IntervalField::kMonths, 1},
+                {IntervalField::kDays, 1},
+                {IntervalField::kNanos, 3600LL * 1000000000LL},
+                {IntervalField::kNanos, 60LL * 1000000000LL},
+                {IntervalField::kNanos, 1000000000LL},
+            }};
+        if (unit < 0 || unit >= static_cast<int>(kRangeUnits.size())) {
+          ok = false;
+          break;
+        }
+        const auto [field, factor] = kRangeUnits[static_cast<size_t>(unit)];
+        int64_t scaled = 0;
+        int64_t* target =
+            field == IntervalField::kMonths
+                ? &iv.months
+                : (field == IntervalField::kDays ? &iv.days : &iv.nanos);
+        if (__builtin_mul_overflow(val, factor, &scaled) ||
+            __builtin_add_overflow(*target, scaled, target)) {
+          ok = false;
+          break;
         }
       }
       if (ok) {

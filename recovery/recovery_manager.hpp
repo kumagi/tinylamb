@@ -192,6 +192,18 @@ class RecoveryManager {
     std::list<size_t>::iterator lru_it;
   };
   void ClearSegmentFdCache() const;
+  enum class SegmentStopReason : uint8_t {
+    kReachedSegEnd,
+    kDamaged,
+    kPaddingMissingSucc,
+    kUnavailable,
+  };
+  static Status SegmentStopError(SegmentStopReason reason, lsn_t at);
+  Status ReplayCommittedWalRange(
+      lsn_t from, lsn_t limit_lsn, lsn_t filesize,
+      const std::function<bool(txn_id_t)>& is_committed,
+      std::optional<BufferedWalReader>* reader_opt,
+      lsn_t* end_out = nullptr) const;
 
   [[nodiscard]] TailDamage ClassifyTailDamage(lsn_t valid_end,
                                               lsn_t on_disk) const;

@@ -220,24 +220,6 @@ struct ScopedTlsVectorTrim {
   }
 };
 
-inline const uint8_t* FastMemmem(const uint8_t* haystack, size_t hlen,
-                                 const void* needle, size_t nlen) noexcept {
-  if (nlen == 0) {
-    return haystack;
-  }
-  if (hlen < nlen) {
-    return nullptr;
-  }
-#ifdef __linux__
-  return static_cast<const uint8_t*>(::memmem(haystack, hlen, needle, nlen));
-#else
-  const std::string_view h(reinterpret_cast<const char*>(haystack), hlen);
-  const std::string_view n(static_cast<const char*>(needle), nlen);
-  const size_t pos = h.find(n);
-  return pos == std::string_view::npos ? nullptr : haystack + pos;
-#endif
-}
-
 class BitReader {
  public:
   BitReader(std::span<const uint8_t> in, size_t byte_pos)
@@ -609,6 +591,23 @@ bool TryEncodeTemporalText(std::span<const char> bytes,
 
 namespace {
 
+inline uint64_t ReadTemporalPackedAt(const uint8_t* src,
+                                     bool allow_wide_le) noexcept {
+  uint64_t val = 0;
+  if constexpr (std::endian::native == std::endian::little) {
+    if (allow_wide_le) {
+      std::memcpy(&val, src, sizeof(val));
+      return val & 0x0000FFFFFFFFFFFFULL;
+    }
+    std::memcpy(&val, src, kTemporalTextPackedBytes);
+    return val;
+  }
+  for (size_t b = 0; b < kTemporalTextPackedBytes; ++b) {
+    val |= static_cast<uint64_t>(src[b]) << (b * 8U);
+  }
+  return val;
+}
+
 template <typename ByteT>
 bool DecodeTemporalTextImpl(std::span<const uint8_t> encoded,
                             const uint8_t* nulls, uint32_t n,
@@ -627,12 +626,9 @@ bool DecodeTemporalTextImpl(std::span<const uint8_t> encoded,
         (*ends_out)[r] = total;
         continue;
       }
-      const uint8_t* src =
-          encoded.data() + (static_cast<size_t>(r) * kTemporalTextPackedBytes);
-      uint64_t val = 0;
-      for (size_t b = 0; b < kTemporalTextPackedBytes; ++b) {
-        val |= static_cast<uint64_t>(src[b]) << (b * 8U);
-      }
+      const uint64_t val = ReadTemporalPackedAt(
+          encoded.data() + (static_cast<size_t>(r) * kTemporalTextPackedBytes),
+          r + 1U < n);
       if (val > 99999999999999ULL) {
         return false;
       }
@@ -652,21 +648,9 @@ bool DecodeTemporalTextImpl(std::span<const uint8_t> encoded,
       ends_dst[r] = written;
       continue;
     }
-    const uint8_t* const src =
-        enc_ptr + (static_cast<size_t>(r) * kTemporalTextPackedBytes);
-    uint64_t val = 0;
-    if constexpr (std::endian::native == std::endian::little) {
-      if (r + 1U < n) {
-        std::memcpy(&val, src, sizeof(val));
-        val &= 0x0000FFFFFFFFFFFFULL;
-      } else {
-        std::memcpy(&val, src, kTemporalTextPackedBytes);
-      }
-    } else {
-      for (size_t b = 0; b < kTemporalTextPackedBytes; ++b) {
-        val |= static_cast<uint64_t>(src[b]) << (b * 8U);
-      }
-    }
+    const uint64_t val = ReadTemporalPackedAt(
+        enc_ptr + (static_cast<size_t>(r) * kTemporalTextPackedBytes),
+        r + 1U < n);
     if (val > 99999999999999ULL) {
       bytes_out->clear();
       return false;
@@ -709,10 +693,7 @@ bool DecodeTemporalTextRow(std::span<const uint8_t> encoded, uint32_t row,
   if (off + kTemporalTextPackedBytes > encoded.size()) {
     return false;
   }
-  uint64_t val = 0;
-  for (size_t b = 0; b < kTemporalTextPackedBytes; ++b) {
-    val |= static_cast<uint64_t>(encoded[off + b]) << (b * 8U);
-  }
+  const uint64_t val = ReadTemporalPackedAt(encoded.data() + off, false);
   if (val > 99999999999999ULL) {
     return false;
   }
@@ -828,11 +809,22 @@ inline bool ReadVarU32Fast(std::span<const uint8_t> in, size_t* pos,
   return ReadVarU32(in, pos, out);
 }
 
-bool DecodeFrontDictHeader(std::span<const uint8_t> encoded, uint32_t n,
-                           uint32_t* dict_size_out, unsigned* bw_out,
-                           size_t* pos_out, RawByteScratch* dict_bytes,
-                           size_t* dict_bytes_len_out,
-                           std::vector<uint32_t>* dict_ends) {
+inline bool ValidateSortedSelectedRows(std::span<const uint32_t> selected_rows,
+                                       uint32_t n) noexcept {
+  for (size_t si = 0; si < selected_rows.size(); ++si) {
+    if (selected_rows[si] >= n ||
+        (si > 0 && selected_rows[si] <= selected_rows[si - 1])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ValidateFrontDictHeader(std::span<const uint8_t> encoded, uint32_t n,
+                             uint32_t* dict_size_out, unsigned* bw_out,
+                             size_t* entries_start_out, size_t* payload_pos_out,
+                             size_t* total_dict_bytes_out,
+                             std::vector<uint32_t>* dict_lens_out) {
   size_t pos = 0;
   uint32_t dict_size = 0;
   if (!ReadU32Le(encoded, &pos, &dict_size) || pos >= encoded.size() ||
@@ -847,11 +839,13 @@ bool DecodeFrontDictHeader(std::span<const uint8_t> encoded, uint32_t n,
     return false;
   }
   const size_t entries_start = pos;
-  const uint8_t* const enc_ptr = encoded.data();
   const size_t enc_size = encoded.size();
   // Validate the front-coded dictionary and bound its expanded size BEFORE
   // allocating scratch storage so a crafted LCP chain cannot force a multi-GiB
   // allocation from a small payload.
+  if (dict_lens_out != nullptr) {
+    dict_lens_out->resize(dict_size);
+  }
   size_t total_dict_bytes = 0;
   uint32_t scan_prev_len = 0;
   for (uint32_t i = 0; i < dict_size; ++i) {
@@ -861,13 +855,9 @@ bool DecodeFrontDictHeader(std::span<const uint8_t> encoded, uint32_t n,
         !ReadVarU32Fast(encoded, &pos, &suffix_len)) {
       return false;
     }
-    if (i == 0 && lcp != 0) {
-      return false;
-    }
-    if (i > 0 && (lcp > scan_prev_len || suffix_len == 0)) {
-      return false;
-    }
-    if (suffix_len > enc_size - pos) {
+    if ((i == 0 && lcp != 0) ||
+        (i > 0 && (lcp > scan_prev_len || suffix_len == 0)) ||
+        suffix_len > enc_size - pos) {
       return false;
     }
     const size_t cur_len = static_cast<size_t>(lcp) + suffix_len;
@@ -877,12 +867,37 @@ bool DecodeFrontDictHeader(std::span<const uint8_t> encoded, uint32_t n,
     pos += suffix_len;
     scan_prev_len = static_cast<uint32_t>(cur_len);
     total_dict_bytes += cur_len;
+    if (dict_lens_out != nullptr) {
+      (*dict_lens_out)[i] = static_cast<uint32_t>(cur_len);
+    }
   }
   const size_t expected_id_bytes = (static_cast<size_t>(n) * bw + 7ULL) / 8ULL;
   if (enc_size - pos != expected_id_bytes) {
     return false;
   }
+  *dict_size_out = dict_size;
+  *bw_out = bw;
+  *entries_start_out = entries_start;
+  *payload_pos_out = pos;
+  *total_dict_bytes_out = total_dict_bytes;
+  return true;
+}
 
+bool DecodeFrontDictHeader(std::span<const uint8_t> encoded, uint32_t n,
+                           uint32_t* dict_size_out, unsigned* bw_out,
+                           size_t* pos_out, RawByteScratch* dict_bytes,
+                           size_t* dict_bytes_len_out,
+                           std::vector<uint32_t>* dict_ends) {
+  uint32_t dict_size = 0;
+  unsigned bw = 0;
+  size_t entries_start = 0;
+  size_t pos = 0;
+  size_t total_dict_bytes = 0;
+  if (!ValidateFrontDictHeader(encoded, n, &dict_size, &bw, &entries_start,
+                               &pos, &total_dict_bytes, nullptr)) {
+    return false;
+  }
+  const uint8_t* const enc_ptr = encoded.data();
   dict_ends->resize(dict_size);
   if (total_dict_bytes > 0) {
     dict_bytes->Ensure(total_dict_bytes);
@@ -923,52 +938,15 @@ bool DecodeVarCharFrontDictImpl(std::span<const uint8_t> encoded,
                                 bool lengths_only,
                                 std::span<const uint32_t> selected_rows) {
   if (lengths_only) {
-    size_t pos = 0;
-    uint32_t dict_size = 0;
-    if (!ReadU32Le(encoded, &pos, &dict_size) || pos >= encoded.size() ||
-        dict_size == 0 || dict_size > n) {
-      return false;
-    }
-    const unsigned bw = encoded[pos++];
-    const unsigned expected_bw =
-        dict_size <= 1 ? 0U
-                       : static_cast<unsigned>(std::bit_width(dict_size - 1));
-    if (bw != expected_bw || bw > 32U) {
-      return false;
-    }
     thread_local std::vector<uint32_t> dict_lens;
     const ScopedTlsVectorTrim trim_dict_lens{dict_lens};
-    dict_lens.resize(dict_size);
-    uint32_t prev_len = 0;
+    uint32_t dict_size = 0;
+    unsigned bw = 0;
+    size_t entries_start = 0;
+    size_t pos = 0;
     size_t total_dict_bytes = 0;
-    for (uint32_t i = 0; i < dict_size; ++i) {
-      uint32_t lcp = 0;
-      uint32_t suffix_len = 0;
-      if (!ReadVarU32Fast(encoded, &pos, &lcp) ||
-          !ReadVarU32Fast(encoded, &pos, &suffix_len)) {
-        return false;
-      }
-      if (i == 0 && lcp != 0) {
-        return false;
-      }
-      if (i > 0 && (lcp > prev_len || suffix_len == 0)) {
-        return false;
-      }
-      if (suffix_len > encoded.size() - pos) {
-        return false;
-      }
-      pos += suffix_len;
-      const size_t cur_len = static_cast<size_t>(lcp) + suffix_len;
-      if (cur_len > kMaxFrontDictDecodedBytes - total_dict_bytes) {
-        return false;
-      }
-      total_dict_bytes += cur_len;
-      dict_lens[i] = static_cast<uint32_t>(cur_len);
-      prev_len = static_cast<uint32_t>(cur_len);
-    }
-    const size_t expected_id_bytes =
-        (static_cast<size_t>(n) * bw + 7ULL) / 8ULL;
-    if (encoded.size() - pos != expected_id_bytes) {
+    if (!ValidateFrontDictHeader(encoded, n, &dict_size, &bw, &entries_start,
+                                 &pos, &total_dict_bytes, &dict_lens)) {
       return false;
     }
     bytes_out->clear();
@@ -1017,12 +995,9 @@ bool DecodeVarCharFrontDictImpl(std::span<const uint8_t> encoded,
   BitReader reader(encoded, pos);
 
   if (!selected_rows.empty()) {
-    for (size_t si = 0; si < selected_rows.size(); ++si) {
-      if (selected_rows[si] >= n ||
-          (si > 0 && selected_rows[si] <= selected_rows[si - 1])) {
-        dict_bytes.TrimIfLarge();
-        return false;
-      }
+    if (!ValidateSortedSelectedRows(selected_rows, n)) {
+      dict_bytes.TrimIfLarge();
+      return false;
     }
     row_ids.resize(selected_rows.size());
     size_t sel_idx = 0;
@@ -1138,108 +1113,6 @@ bool DecodeVarCharFrontDictBytes(std::span<const uint8_t> encoded,
                                  std::span<const uint32_t> selected_rows) {
   return DecodeVarCharFrontDictImpl(encoded, nulls, n, bytes_out, ends_out,
                                     lengths_only, selected_rows);
-}
-
-bool MatchVarCharFrontDictContains(std::span<const uint8_t> encoded,
-                                   const uint8_t* nulls, uint32_t n,
-                                   std::string_view needle,
-                                   std::vector<uint32_t>* matching_rows_out) {
-  matching_rows_out->clear();
-  thread_local RawByteScratch dict_bytes;
-  thread_local std::vector<uint32_t> dict_ends;
-  const ScopedTlsVectorTrim trim_dict_ends{dict_ends};
-  uint32_t dict_size = 0;
-  unsigned bw = 0;
-  size_t pos = 0;
-  size_t dict_bytes_len = 0;
-  if (!DecodeFrontDictHeader(encoded, n, &dict_size, &bw, &pos, &dict_bytes,
-                             &dict_bytes_len, &dict_ends)) {
-    dict_bytes.TrimIfLarge();
-    return false;
-  }
-  const auto validate_all_codes = [&]() -> bool {
-    BitReader reader(encoded, pos);
-    const uint64_t mask = bw > 0 ? ((uint64_t{1} << bw) - 1ULL) : 0ULL;
-    for (uint32_t r = 0; r < n; ++r) {
-      const uint32_t id = bw > 0 ? reader.ReadBits32Unchecked(bw, mask) : 0U;
-      if ((nulls == nullptr || nulls[r] == 0) && id >= dict_size) {
-        return false;
-      }
-    }
-    return true;
-  };
-  if (needle.empty()) {
-    if (!validate_all_codes()) {
-      dict_bytes.TrimIfLarge();
-      return false;
-    }
-    matching_rows_out->reserve(n);
-    for (uint32_t r = 0; r < n; ++r) {
-      if (nulls == nullptr || nulls[r] == 0) {
-        matching_rows_out->push_back(r);
-      }
-    }
-    dict_bytes.TrimIfLarge();
-    return true;
-  }
-  const uint8_t* const dict_data = dict_bytes.data.get();
-  const uint8_t* hit =
-      FastMemmem(dict_data, dict_bytes_len, needle.data(), needle.size());
-  if (hit == nullptr) {
-    const bool ok = validate_all_codes();
-    dict_bytes.TrimIfLarge();
-    return ok;
-  }
-
-  thread_local std::vector<uint8_t> dict_match;
-  const ScopedTlsVectorTrim trim_dict_match{dict_match};
-  dict_match.assign(dict_size, 0U);
-  bool any_dict_match = false;
-  const uint32_t* const dends = dict_ends.data();
-  const size_t nlen = needle.size();
-  while (hit != nullptr) {
-    const auto off = static_cast<uint32_t>(hit - dict_data);
-    const auto* const it = std::upper_bound(dends, dends + dict_size, off);
-    if (it == dends + dict_size) {
-      break;
-    }
-    const auto entry_idx = static_cast<uint32_t>(it - dends);
-    const uint32_t entry_end = *it;
-    if (off + nlen <= entry_end) {
-      dict_match[entry_idx] = 1U;
-      any_dict_match = true;
-    }
-    if (entry_end >= dict_bytes_len) {
-      break;
-    }
-    hit = FastMemmem(dict_data + entry_end, dict_bytes_len - entry_end,
-                     needle.data(), nlen);
-  }
-  if (!any_dict_match) {
-    const bool ok = validate_all_codes();
-    dict_bytes.TrimIfLarge();
-    return ok;
-  }
-
-  BitReader reader(encoded, pos);
-  const uint64_t mask = bw > 0 ? ((uint64_t{1} << bw) - 1ULL) : 0ULL;
-  const uint8_t* const dm = dict_match.data();
-  for (uint32_t r = 0; r < n; ++r) {
-    const uint32_t id = bw > 0 ? reader.ReadBits32Unchecked(bw, mask) : 0U;
-    if (nulls != nullptr && nulls[r] != 0) {
-      continue;
-    }
-    if (id >= dict_size) {
-      matching_rows_out->clear();
-      dict_bytes.TrimIfLarge();
-      return false;
-    }
-    if (dm[id] != 0U) {
-      matching_rows_out->push_back(r);
-    }
-  }
-  dict_bytes.TrimIfLarge();
-  return true;
 }
 
 // ============================================================================
@@ -1385,6 +1258,59 @@ inline void UnpackBitPackedForFast56(const uint8_t* payload,
 
 }  // namespace
 
+namespace {
+
+bool DecodeUnpackedForRange(std::span<const uint8_t> encoded,
+                            size_t payload_pos, size_t payload_bytes,
+                            uint32_t count, unsigned bw, uint64_t base_u,
+                            uint64_t stride, int64_t* out) {
+  if (bw <= 56U) {
+    const uint8_t* const payload = encoded.data() + payload_pos;
+    if (stride == 1ULL) {
+      UnpackBitPackedForFast56<true>(payload, payload_bytes, count, bw, base_u,
+                                     1ULL, out);
+    } else {
+      UnpackBitPackedForFast56<false>(payload, payload_bytes, count, bw, base_u,
+                                      stride, out);
+    }
+    return true;
+  }
+  BitReader reader(encoded, payload_pos);
+  for (uint32_t i = 0; i < count; ++i) {
+    uint64_t q = 0;
+    if (!reader.ReadBits(bw, &q)) {
+      return false;
+    }
+    out[i] = static_cast<int64_t>(base_u + (q * stride));
+  }
+  return true;
+}
+
+bool UnpackBitsScalar(const uint8_t* payload, size_t payload_size,
+                      size_t bit_pos, unsigned bw, uint64_t* out) noexcept {
+  size_t byte_pos = bit_pos >> 3U;
+  auto bit_off = static_cast<unsigned>(bit_pos & 7U);
+  uint64_t q = 0;
+  unsigned filled = 0;
+  while (filled < bw) {
+    if (byte_pos >= payload_size) {
+      return false;
+    }
+    const unsigned avail = 8U - bit_off;
+    const unsigned take = std::min(avail, bw - filled);
+    const uint64_t take_mask = (uint64_t{1} << take) - 1ULL;
+    const uint64_t bits =
+        (static_cast<uint64_t>(payload[byte_pos++]) >> bit_off) & take_mask;
+    q |= (bits << filled);
+    filled += take;
+    bit_off = 0;
+  }
+  *out = q;
+  return true;
+}
+
+}  // namespace
+
 bool DecodeBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
                         int64_t min_int, int64_t* out) {
   if (encoded.size() < 9U) {
@@ -1401,6 +1327,7 @@ bool DecodeBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
     return false;
   }
   const auto base_u = static_cast<uint64_t>(min_int);
+
   if (is_fastlanes) {
     const uint32_t full_tiles = n / fastlanes::kTileSize;
     const uint32_t rem_rows = n % fastlanes::kTileSize;
@@ -1417,29 +1344,12 @@ bool DecodeBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
           tile_ptr + (static_cast<size_t>(t) * tile_bytes), bw, base_u, stride,
           out + (static_cast<size_t>(t) * fastlanes::kTileSize));
     }
-    if (rem_rows > 0) {
-      const size_t tail_pos = pos + tiles_total_bytes;
-      int64_t* tail_out =
-          out + (static_cast<size_t>(full_tiles) * fastlanes::kTileSize);
-      if (bw <= 56U) {
-        const uint8_t* tail_payload = encoded.data() + tail_pos;
-        if (stride == 1ULL) {
-          UnpackBitPackedForFast56<true>(tail_payload, rem_bytes, rem_rows, bw,
-                                         base_u, 1ULL, tail_out);
-        } else {
-          UnpackBitPackedForFast56<false>(tail_payload, rem_bytes, rem_rows, bw,
-                                          base_u, stride, tail_out);
-        }
-      } else {
-        BitReader reader(encoded, tail_pos);
-        for (uint32_t i = 0; i < rem_rows; ++i) {
-          uint64_t q = 0;
-          if (!reader.ReadBits(bw, &q)) {
-            return false;
-          }
-          tail_out[i] = static_cast<int64_t>(base_u + (q * stride));
-        }
-      }
+    if (rem_rows > 0 &&
+        !DecodeUnpackedForRange(
+            encoded, pos + tiles_total_bytes, rem_bytes, rem_rows, bw, base_u,
+            stride,
+            out + (static_cast<size_t>(full_tiles) * fastlanes::kTileSize))) {
+      return false;
     }
     return true;
   }
@@ -1447,26 +1357,8 @@ bool DecodeBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
   if (encoded.size() - pos != expected_payload) {
     return false;
   }
-  if (bw <= 56U) {
-    const uint8_t* const payload = encoded.data() + pos;
-    if (stride == 1ULL) {
-      UnpackBitPackedForFast56<true>(payload, expected_payload, n, bw, base_u,
-                                     1ULL, out);
-    } else {
-      UnpackBitPackedForFast56<false>(payload, expected_payload, n, bw, base_u,
-                                      stride, out);
-    }
-    return true;
-  }
-  BitReader reader(encoded, pos);
-  for (uint32_t r = 0; r < n; ++r) {
-    uint64_t q = 0;
-    if (!reader.ReadBits(bw, &q)) {
-      return false;
-    }
-    out[r] = static_cast<int64_t>(base_u + (q * stride));
-  }
-  return true;
+  return DecodeUnpackedForRange(encoded, pos, expected_payload, n, bw, base_u,
+                                stride, out);
 }
 
 bool GatherBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
@@ -1512,26 +1404,10 @@ bool GatherBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
         q = fastlanes::UnpackOneFromTile1024(
             tiles_base + (static_cast<size_t>(tile_idx) * tile_bytes), bw,
             local_idx);
-      } else {
-        const uint32_t tr = r - tiled_rows;
-        const size_t bit_pos = static_cast<size_t>(tr) * bw;
-        size_t byte_pos = bit_pos >> 3U;
-        auto bit_off = static_cast<unsigned>(bit_pos & 7U);
-        unsigned filled = 0;
-        while (filled < bw) {
-          if (byte_pos >= rem_bytes) {
-            return false;
-          }
-          const unsigned avail = 8U - bit_off;
-          const unsigned take = std::min(avail, bw - filled);
-          const uint64_t take_mask = (uint64_t{1} << take) - 1ULL;
-          const uint64_t bits =
-              (static_cast<uint64_t>(tail_base[byte_pos++]) >> bit_off) &
-              take_mask;
-          q |= (bits << filled);
-          filled += take;
-          bit_off = 0;
-        }
+      } else if (!UnpackBitsScalar(tail_base, rem_bytes,
+                                   static_cast<size_t>(r - tiled_rows) * bw, bw,
+                                   &q)) {
+        return false;
       }
       out[j] = static_cast<int64_t>(base_u + (q * stride));
     }
@@ -1542,40 +1418,27 @@ bool GatherBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
     return false;
   }
   const uint8_t* const payload = encoded.data() + pos;
-  const size_t payload_size = expected_payload;
   for (size_t j = 0; j < rows.size(); ++j) {
     const uint32_t r = rows[j];
     if (r >= n) {
       return false;
     }
     const size_t bit_pos = static_cast<size_t>(r) * bw;
-    size_t byte_pos = bit_pos >> 3U;
-    auto bit_off = static_cast<unsigned>(bit_pos & 7U);
     uint64_t q = 0;
     bool unpacked = false;
     if constexpr (std::endian::native == std::endian::little) {
-      if (bit_off + bw <= 64U && byte_pos + 8U <= payload_size) {
+      const size_t byte_pos = bit_pos >> 3U;
+      const auto bit_off = static_cast<unsigned>(bit_pos & 7U);
+      if (bit_off + bw <= 64U && byte_pos + 8U <= expected_payload) {
         uint64_t word = 0;
         std::memcpy(&word, payload + byte_pos, sizeof(word));
         q = (word >> bit_off) & value_mask;
         unpacked = true;
       }
     }
-    if (!unpacked) {
-      unsigned filled = 0;
-      while (filled < bw) {
-        if (byte_pos >= payload_size) {
-          return false;
-        }
-        const unsigned avail = 8U - bit_off;
-        const unsigned take = std::min(avail, bw - filled);
-        const uint64_t take_mask = (uint64_t{1} << take) - 1ULL;
-        const uint64_t bits =
-            (static_cast<uint64_t>(payload[byte_pos++]) >> bit_off) & take_mask;
-        q |= (bits << filled);
-        filled += take;
-        bit_off = 0;
-      }
+    if (!unpacked &&
+        !UnpackBitsScalar(payload, expected_payload, bit_pos, bw, &q)) {
+      return false;
     }
     out[j] = static_cast<int64_t>(base_u + (q * stride));
   }
@@ -2341,12 +2204,7 @@ bool DecodeZstdVarCharUnpackedImpl(std::span<const uint8_t> packed,
     uint32_t total = 0;
     for (uint32_t r = 0; r < n; ++r) {
       uint32_t len = 0;
-      if (pos < packed_size && base[pos] < 0x80U) {
-        len = base[pos++];
-      } else if (!ReadVarU32(packed, &pos, &len)) {
-        return false;
-      }
-      if (len > packed_size - pos) {
+      if (!ReadVarU32Fast(packed, &pos, &len) || len > packed_size - pos) {
         return false;
       }
       if (nulls == nullptr || nulls[r] == 0) {
@@ -2359,25 +2217,16 @@ bool DecodeZstdVarCharUnpackedImpl(std::span<const uint8_t> packed,
   }
 
   if (!selected_rows.empty()) {
-    for (size_t si = 0; si < selected_rows.size(); ++si) {
-      if (selected_rows[si] >= n ||
-          (si > 0 && selected_rows[si] <= selected_rows[si - 1])) {
-        bytes_out->clear();
-        return false;
-      }
+    if (!ValidateSortedSelectedRows(selected_rows, n)) {
+      bytes_out->clear();
+      return false;
     }
     bytes_out->clear();
     size_t sel_idx = 0;
     uint32_t written = 0;
     for (uint32_t r = 0; r < n; ++r) {
       uint32_t len = 0;
-      if (pos < packed_size && base[pos] < 0x80U) {
-        len = base[pos++];
-      } else if (!ReadVarU32(packed, &pos, &len)) {
-        bytes_out->clear();
-        return false;
-      }
-      if (len > packed_size - pos) {
+      if (!ReadVarU32Fast(packed, &pos, &len) || len > packed_size - pos) {
         bytes_out->clear();
         return false;
       }
@@ -2402,13 +2251,7 @@ bool DecodeZstdVarCharUnpackedImpl(std::span<const uint8_t> packed,
   uint32_t written = 0;
   for (uint32_t r = 0; r < n; ++r) {
     uint32_t len = 0;
-    if (pos < packed_size && base[pos] < 0x80U) {
-      len = base[pos++];
-    } else if (!ReadVarU32(packed, &pos, &len)) {
-      bytes_out->clear();
-      return false;
-    }
-    if (len > packed_size - pos) {
+    if (!ReadVarU32Fast(packed, &pos, &len) || len > packed_size - pos) {
       bytes_out->clear();
       return false;
     }
@@ -2449,127 +2292,6 @@ bool DecodeZstdVarCharUnpackedBytes(std::span<const uint8_t> packed,
                                     std::span<const uint32_t> selected_rows) {
   return DecodeZstdVarCharUnpackedImpl(packed, nulls, n, bytes_out, ends_out,
                                        lengths_only, selected_rows);
-}
-
-bool MatchZstdVarCharUnpackedContains(
-    std::span<const uint8_t> packed, const uint8_t* nulls, uint32_t n,
-    std::string_view needle, std::vector<uint32_t>* matching_rows_out) {
-  matching_rows_out->clear();
-  if (needle.empty()) {
-    size_t pos = 0;
-    const uint8_t* const base = packed.data();
-    const size_t packed_size = packed.size();
-    matching_rows_out->reserve(n);
-    for (uint32_t r = 0; r < n; ++r) {
-      uint32_t len = 0;
-      if (pos < packed_size && base[pos] < 0x80U) {
-        len = base[pos++];
-      } else if (!ReadVarU32(packed, &pos, &len)) {
-        matching_rows_out->clear();
-        return false;
-      }
-      if (len > packed_size - pos) {
-        matching_rows_out->clear();
-        return false;
-      }
-      pos += len;
-      if (nulls == nullptr || nulls[r] == 0) {
-        matching_rows_out->push_back(r);
-      }
-    }
-    if (pos != packed_size) {
-      matching_rows_out->clear();
-      return false;
-    }
-    return true;
-  }
-  const uint8_t* const base = packed.data();
-  const size_t packed_size = packed.size();
-  if (base == nullptr) {
-    return packed_size == 0 && n == 0;
-  }
-  const size_t nlen = needle.size();
-  // Lean proof:
-  // lean/TinylambOpt/ResearchProofs/ClickstreamLayout/Goal_Exec_ConcatSearch.lean
-  // (sound): search the packed byte stream once per hit and jump straight to
-  // the next byte-stream occurrence, skipping FastMemmem on non-hitting rows
-  // and rejecting cross-row boundary matches via `hit_off + nlen <= row_end`.
-  const uint8_t* next_hit_ptr =
-      FastMemmem(base, packed_size, needle.data(), nlen);
-  if (next_hit_ptr == nullptr) {
-    size_t pos = 0;
-    for (uint32_t r = 0; r < n; ++r) {
-      uint32_t len = 0;
-      if (pos < packed_size && base[pos] < 0x80U) {
-        len = base[pos++];
-      } else if (!ReadVarU32(packed, &pos, &len)) {
-        return false;
-      }
-      if (len > packed_size - pos) {
-        return false;
-      }
-      pos += len;
-    }
-    return pos == packed_size;
-  }
-  auto next_hit = static_cast<size_t>(next_hit_ptr - base);
-  size_t pos = 0;
-  for (uint32_t r = 0; r < n; ++r) {
-    uint32_t len = 0;
-    if (pos < packed_size && base[pos] < 0x80U) {
-      len = base[pos++];
-    } else if (!ReadVarU32(packed, &pos, &len)) {
-      matching_rows_out->clear();
-      return false;
-    }
-    if (len > packed_size - pos) {
-      matching_rows_out->clear();
-      return false;
-    }
-    const size_t row_end = pos + len;
-    if (next_hit < row_end) {
-      while (next_hit < pos) {
-        // Previous hit started inside a length varint or spanned a prior row
-        // boundary; advance to the next occurrence at or after `pos`.
-        next_hit_ptr =
-            FastMemmem(base + pos, packed_size - pos, needle.data(), nlen);
-        if (next_hit_ptr == nullptr) {
-          next_hit = packed_size;
-          break;
-        }
-        next_hit = static_cast<size_t>(next_hit_ptr - base);
-      }
-      if (next_hit < row_end) {
-        if (next_hit + nlen <= row_end) {
-          if (nulls == nullptr || nulls[r] == 0) {
-            matching_rows_out->push_back(r);
-          }
-          if (row_end < packed_size) {
-            next_hit_ptr = FastMemmem(base + row_end, packed_size - row_end,
-                                      needle.data(), nlen);
-            next_hit = next_hit_ptr == nullptr
-                           ? packed_size
-                           : static_cast<size_t>(next_hit_ptr - base);
-          } else {
-            next_hit = packed_size;
-          }
-        } else if (next_hit + 1 < packed_size) {
-          // Cross-row match: advance past `next_hit` so a match starting
-          // later in the next row is not skipped.
-          next_hit_ptr =
-              FastMemmem(base + next_hit + 1, packed_size - (next_hit + 1),
-                         needle.data(), nlen);
-          next_hit = next_hit_ptr == nullptr
-                         ? packed_size
-                         : static_cast<size_t>(next_hit_ptr - base);
-        } else {
-          next_hit = packed_size;
-        }
-      }
-    }
-    pos = row_end;
-  }
-  return pos == packed_size;
 }
 
 }  // namespace tinylamb::tlcs_compression

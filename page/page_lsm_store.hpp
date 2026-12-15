@@ -257,6 +257,7 @@ class LsmRunCursor {
 
  private:
   Status LoadBlock(size_t bidx);
+  Status PrevNonEmptyFrom(size_t bidx);
 
   int fd_;
   std::mutex& file_mu_;

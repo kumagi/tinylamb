@@ -137,8 +137,34 @@ std::string HexEncodeLowerName(std::string_view name) {
   return out;
 }
 
+Status DeserializeRowImageWithLatch(Transaction& txn, const Schema& schema,
+                                    std::string_view read_row,
+                                    PageRef* latch_to_release, Row* out) {
+  if (Row::HasOutOfLineRefs(read_row)) {
+    // Copy the small physical row image and release the page content latch
+    // BEFORE reading chunks from OutOfLineStore (lock-order invariant).
+    const std::string owned_image(read_row);
+    const TxnOutOfLineResolver resolver = txn.MakeOutOfLineResolver();
+    if (latch_to_release != nullptr) {
+      latch_to_release->PageUnlock();
+    }
+    ASSIGN_OR_RETURN(
+        size_t, consumed,
+        out->TryDeserializeWithResolver(owned_image, schema, &resolver));
+    (void)consumed;
+    return Status::kSuccess;
+  }
+  ASSIGN_OR_RETURN(
+      size_t, consumed,
+      out->TryDeserialize(
+          read_row.data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
+          schema));
+  (void)consumed;
+  return Status::kSuccess;
+}
+
 template <typename T>
-void AppendLe(std::string* dst, T v) {
+void AppendSidecarLe(std::string* dst, T v) {
   const size_t off = dst->size();
   dst->resize(off + sizeof(T));
   if constexpr (sizeof(T) == 2) {
@@ -322,18 +348,18 @@ Status Table::WriteHnswSidecar(const std::string& path, const HnswIndex& graph,
   RETURN_IF_FAIL(graph.Serialize(&payload));
   std::string header;
   header.reserve(kHnswSidecarHeaderBytes);
-  AppendLe(&header, kHnswSidecarMagic);
-  AppendLe(&header, kHnswSidecarVersion);
-  AppendLe(&header, wal_lsn);
-  AppendLe(&header, dim);
-  AppendLe(&header, params.m);
-  AppendLe(&header, params.ef_construction);
-  AppendLe(&header, params.ef_search);
-  AppendLe(&header, params.seed);
+  AppendSidecarLe(&header, kHnswSidecarMagic);
+  AppendSidecarLe(&header, kHnswSidecarVersion);
+  AppendSidecarLe(&header, wal_lsn);
+  AppendSidecarLe(&header, dim);
+  AppendSidecarLe(&header, params.m);
+  AppendSidecarLe(&header, params.ef_construction);
+  AppendSidecarLe(&header, params.ef_search);
+  AppendSidecarLe(&header, params.seed);
   const uint64_t payload_size = payload.size();
   const uint32_t payload_crc = Crc32C(payload.data(), payload.size());
-  AppendLe(&header, payload_size);
-  AppendLe(&header, payload_crc);
+  AppendSidecarLe(&header, payload_size);
+  AppendSidecarLe(&header, payload_crc);
   const std::string tmp_path = path + ".tmp";
   const int fd = platform::OpenFile(
       tmp_path,
@@ -665,25 +691,7 @@ Status Table::CreateSearchIndex(Transaction& txn, const IndexSchema& idx) {
     return StatusError(StatusCode::kInvalidArgument,
                        "a search index requires a STRING column");
   }
-  const std::string lower_name = AsciiToLower(idx.name_);
-  for (const Index& existing : indexes_) {
-    if (AsciiToLower(existing.sc_.name_) == lower_name) {
-      return StatusError(StatusCode::kAlreadyExists,
-                         "index already exists: " + idx.name_);
-    }
-  }
-  for (const Index& existing : search_indexes_) {
-    if (AsciiToLower(existing.sc_.name_) == lower_name) {
-      return StatusError(StatusCode::kAlreadyExists,
-                         "index already exists: " + idx.name_);
-    }
-  }
-  for (const VectorIndexEntry& existing : vector_indexes_) {
-    if (AsciiToLower(existing.sc.name_) == lower_name) {
-      return StatusError(StatusCode::kAlreadyExists,
-                         "index already exists: " + idx.name_);
-    }
-  }
+  RETURN_IF_FAIL(CheckIndexNameAvailable(idx.name_));
   ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
   // Same freshness bracket as CreateIndex: a DML that commits while the
   // build scan runs is invisible to the scan, so its postings would be
@@ -777,25 +785,7 @@ Status Table::CreateVectorIndex(Transaction& txn, const IndexSchema& idx,
     return StatusError(StatusCode::kInvalidArgument,
                        "a vector index requires a VECTOR column");
   }
-  const std::string lower_name = AsciiToLower(idx.name_);
-  for (const Index& existing : indexes_) {
-    if (AsciiToLower(existing.sc_.name_) == lower_name) {
-      return StatusError(StatusCode::kAlreadyExists,
-                         "index already exists: " + idx.name_);
-    }
-  }
-  for (const Index& existing : search_indexes_) {
-    if (AsciiToLower(existing.sc_.name_) == lower_name) {
-      return StatusError(StatusCode::kAlreadyExists,
-                         "index already exists: " + idx.name_);
-    }
-  }
-  for (const VectorIndexEntry& existing : vector_indexes_) {
-    if (AsciiToLower(existing.sc.name_) == lower_name) {
-      return StatusError(StatusCode::kAlreadyExists,
-                         "index already exists: " + idx.name_);
-    }
-  }
+  RETURN_IF_FAIL(CheckIndexNameAvailable(idx.name_));
   ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
   if (incarnation_state_ != nullptr) {
     incarnation_state_->EnableVectorDeltaTracking();
@@ -2246,40 +2236,21 @@ StatusOr<RowPosition> Table::UpdateWithoutSearch(Transaction& txn,
         // instead of trusting a caller-supplied hint, so a stale or mismatched
         // hint can never cause an unchanged-column check to reuse a wrong
         // OutOfLineValueId.
-        const TxnOutOfLineResolver resolver = txn.MakeOutOfLineResolver();
-        Row actual;
-        ASSIGN_OR_RETURN(size_t, consumed,
-                         actual.TryDeserializeWithResolver(original_image,
-                                                           schema_, &resolver));
-        (void)consumed;
-        original_row = std::move(actual);
+        RETURN_IF_FAIL(DeserializeRowImageWithLatch(
+            txn, schema_, original_image, nullptr, &original_row));
       } else if (original_row.values_.empty() ||
                  original_row.values_.size() != schema_.ColumnCount() ||
                  original_row.CheckSerializable() != Status::kSuccess) {
         original_image.assign(visible_bytes.Value());
         check_page.PageUnlock();
-        Row actual;
-        ASSIGN_OR_RETURN(
-            size_t, consumed,
-            actual.TryDeserialize(
-                original_image
-                    .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
-                schema_));
-        (void)consumed;
-        original_row = std::move(actual);
+        RETURN_IF_FAIL(DeserializeRowImageWithLatch(
+            txn, schema_, original_image, nullptr, &original_row));
       } else {
         original_image.resize(original_row.Size());
         std::ignore = original_row.Serialize(original_image.data());
         if (visible_bytes.Value() != original_image) {
-          Row actual;
-          ASSIGN_OR_RETURN(
-              size_t, consumed,
-              actual.TryDeserialize(
-                  visible_bytes.Value()
-                      .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
-                  schema_));
-          (void)consumed;
-          original_row = std::move(actual);
+          RETURN_IF_FAIL(DeserializeRowImageWithLatch(
+              txn, schema_, visible_bytes.Value(), nullptr, &original_row));
           original_image.assign(visible_bytes.Value());
         }
       }
@@ -2730,21 +2701,8 @@ Status Table::Delete(Transaction& txn, RowPosition pos) {
       delete_image.assign(raw_img);
       read_page.PageUnlock();
       if (!indexes_.empty() || !search_indexes_.empty()) {
-        if (Row::HasOutOfLineRefs(delete_image)) {
-          const TxnOutOfLineResolver resolver = txn.MakeOutOfLineResolver();
-          ASSIGN_OR_RETURN(size_t, consumed,
-                           original_row.TryDeserializeWithResolver(
-                               delete_image, schema_, &resolver));
-          (void)consumed;
-        } else {
-          ASSIGN_OR_RETURN(
-              size_t, consumed,
-              original_row.TryDeserialize(
-                  delete_image
-                      .data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
-                  schema_));
-          (void)consumed;
-        }
+        RETURN_IF_FAIL(DeserializeRowImageWithLatch(txn, schema_, delete_image,
+                                                    nullptr, &original_row));
       }
     }
     if (!txn.AddWriteSet(pos, delete_image)) {
@@ -2854,29 +2812,103 @@ Status Table::Delete(Transaction& txn, RowPosition pos) {
   return Status::kSuccess;
 }
 
-StatusOr<Row> Table::Read(Transaction& txn, RowPosition pos) const {
+namespace {
+
+// Ceiling for the gate-free escalation below: once the in-gate drain budget
+// expired, the RMW re-runs without the write gate so reservation owners can
+// finish; this bounds how long one statement parks there before surfacing a
+// retryable conflict.
+constexpr std::chrono::milliseconds kIndexEscalationDrainBudget{2500};
+constexpr int kMaxIndexEscalations = 4;
+
+template <typename GuardedOp>
+Status RunIndexOpWithDrainEscalation(Transaction& txn, const Index& idx,
+                                     bool handle_wait_pos, GuardedOp&& op) {
+  const bool drain_retry_disabled =
+      (TransactionManager::ReservationBisectMode() == 5);
+  for (int escalation = 0;; ++escalation) {
+    if (!drain_retry_disabled && txn.HasForeignIndexReservations()) {
+      const Status drained =
+          txn.WaitAllIndexReservationsDrain(std::chrono::milliseconds(250));
+      if (!drained.ok() &&
+          (drained.GetCode() != StatusCode::kConflicts || txn.IsWounded())) {
+        return drained;
+      }
+    }
+    RowPosition wait_pos;
+    auto index_write_guard = txn.AcquireIndexWriteGuard(idx.Root());
+    Status status = op(&wait_pos);
+    index_write_guard.unlock();
+    if (handle_wait_pos && status == Status::kDuplicates &&
+        wait_pos.IsValid()) {
+      const Status waited = txn.WaitForRowWriteIntent(wait_pos);
+      if (waited == Status::kSuccess) {
+        --escalation;
+        continue;
+      }
+      return waited == Status::kDuplicates ? Status::kDuplicates : waited;
+    }
+    const bool drain_exhausted = txn.ConsumeIndexReservationDrainExhausted();
+    if (status == Status::kSuccess || drain_retry_disabled ||
+        !drain_exhausted || escalation >= kMaxIndexEscalations) {
+      return status;
+    }
+    const Status drained =
+        txn.WaitAllIndexReservationsDrain(kIndexEscalationDrainBudget);
+    if (drained != Status::kSuccess) {
+      return StatusError(StatusCode::kConflicts,
+                         "index-undo reservation drain timed out; retry");
+    }
+  }
+}
+
+}  // namespace
+
+Status Table::CheckIndexNameAvailable(std::string_view name) const {
+  const std::string lower_name = AsciiToLower(name);
+  for (const Index& existing : indexes_) {
+    if (AsciiToLower(existing.sc_.name_) == lower_name) {
+      return StatusError(StatusCode::kAlreadyExists,
+                         "index already exists: " + std::string(name));
+    }
+  }
+  for (const Index& existing : search_indexes_) {
+    if (AsciiToLower(existing.sc_.name_) == lower_name) {
+      return StatusError(StatusCode::kAlreadyExists,
+                         "index already exists: " + std::string(name));
+    }
+  }
+  for (const VectorIndexEntry& existing : vector_indexes_) {
+    if (AsciiToLower(existing.sc.name_) == lower_name) {
+      return StatusError(StatusCode::kAlreadyExists,
+                         "index already exists: " + std::string(name));
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status Table::AcquireReadableRowPage(Transaction& txn, RowPosition pos,
+                                     std::optional<TableLease>* lease_out,
+                                     std::optional<PageRef>* page_out,
+                                     std::optional<Row>* stub_row_out) const {
   ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
+  lease_out->emplace(std::move(lease));
   RETURN_IF_FAIL(txn.GetPageManager()->CheckTableTailPage(txn.ID(), first_pid_,
                                                           pos.page_id));
-  // Keep the PageRef alive while decoding: read_row points into the page
-  // buffer, which is only guaranteed stable while the PageRef latch is held.
-  // (The resulting Row owns its strings; Value::Deserialize copies varchar
-  // data out of the buffer.)
   ASSIGN_OR_RETURN(PageRef, page,
                    txn.GetPageManager()->GetPage(pos.page_id, true));
   if (page.IsNull()) {
     return Status::kNotExists;
   }
   // P356/426: a columnar stub carries the CURRENT TLCS image with no version
-  // chains, so it may only answer transactions that are entitled to a
-  // physical read (same predicate as FullScanIterator's fast path).  A
-  // pinned snapshot must not see rows jump forward: hydrate the page back to
-  // row layout and run the normal MVCC resolver.
+  // chains, so it may only answer transactions entitled to a physical read.
   while (page->body.row_page.IsColumnarStub()) {
     const page_id_t pid = pos.page_id;
     page.PageUnlock();
     if (txn.IsReadOnly() && !txn.HasPageVersionChains(pid)) {
-      return ReadFromStub(txn, pos);
+      ASSIGN_OR_RETURN(Row, r, ReadFromStub(txn, pos));
+      *stub_row_out = std::move(r);
+      return Status::kSuccess;
     }
     RETURN_IF_FAIL(EnsurePageHydratedIfStub(txn, pid));
     ASSIGN_OR_RETURN(PageRef, again, txn.GetPageManager()->GetPage(pid, true));
@@ -2885,60 +2917,36 @@ StatusOr<Row> Table::Read(Transaction& txn, RowPosition pos) const {
       return Status::kNotExists;
     }
   }
-  ASSIGN_OR_RETURN(std::string_view, read_row, page->Read(txn, pos.slot));
-  Row result;
-  if (Row::HasOutOfLineRefs(read_row)) {
-    // Copy the small physical row image and release the page content latch
-    // BEFORE reading chunks from OutOfLineStore (lock-order invariant).
-    const std::string owned_image(read_row);
-    const TxnOutOfLineResolver resolver = txn.MakeOutOfLineResolver();
-    page.PageUnlock();
-    ASSIGN_OR_RETURN(
-        size_t, consumed,
-        result.TryDeserializeWithResolver(owned_image, schema_, &resolver));
-    (void)consumed;
-    return result;
+  page_out->emplace(std::move(page));
+  return Status::kSuccess;
+}
+
+StatusOr<Row> Table::Read(Transaction& txn, RowPosition pos) const {
+  std::optional<TableLease> lease;
+  std::optional<PageRef> page;
+  std::optional<Row> stub_row;
+  RETURN_IF_FAIL(AcquireReadableRowPage(txn, pos, &lease, &page, &stub_row));
+  if (stub_row.has_value()) {
+    return std::move(*stub_row);
   }
-  // Length-prefixed row image from a checksummed page: consumed by offsets,
-  // never as a C string. Use the Status-returning decoder so a corrupt image
-  // becomes kCorrupt instead of throwing across this StatusOr boundary.
-  ASSIGN_OR_RETURN(
-      size_t, consumed,
-      result.TryDeserialize(
-          read_row.data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
-          schema_));
-  (void)consumed;
+  ASSIGN_OR_RETURN(std::string_view, read_row, (*page)->Read(txn, pos.slot));
+  Row result;
+  RETURN_IF_FAIL(
+      DeserializeRowImageWithLatch(txn, schema_, read_row, &*page, &result));
   return result;
 }
 
 StatusOr<Row> Table::ReadLatest(Transaction& txn, RowPosition pos) const {
-  ASSIGN_OR_RETURN(TableLease, lease, AcquireLease(txn.ID()));
-  RETURN_IF_FAIL(txn.GetPageManager()->CheckTableTailPage(txn.ID(), first_pid_,
-                                                          pos.page_id));
-  ASSIGN_OR_RETURN(PageRef, page,
-                   txn.GetPageManager()->GetPage(pos.page_id, true));
-  if (page.IsNull()) {
-    return Status::kNotExists;
-  }
-  // P356/426: same stub entitlement as Table::Read -- with any version chain
-  // on the page the head version may live in the chain, not the TLCS image,
-  // so hydrate first.
-  while (page->body.row_page.IsColumnarStub()) {
-    const page_id_t pid = pos.page_id;
-    page.PageUnlock();
-    if (txn.IsReadOnly() && !txn.HasPageVersionChains(pid)) {
-      return ReadFromStub(txn, pos);
-    }
-    RETURN_IF_FAIL(EnsurePageHydratedIfStub(txn, pid));
-    ASSIGN_OR_RETURN(PageRef, again, txn.GetPageManager()->GetPage(pid, true));
-    page = std::move(again);
-    if (page.IsNull()) {
-      return Status::kNotExists;
-    }
+  std::optional<TableLease> lease;
+  std::optional<PageRef> page;
+  std::optional<Row> stub_row;
+  RETURN_IF_FAIL(AcquireReadableRowPage(txn, pos, &lease, &page, &stub_row));
+  if (stub_row.has_value()) {
+    return std::move(*stub_row);
   }
   std::optional<std::string_view> physical;
-  if (page->body.row_page.IsSlotOccupied(pos.slot)) {
-    physical = page->body.row_page.GetRow(pos.slot);
+  if ((*page)->body.row_page.IsSlotOccupied(pos.slot)) {
+    physical = (*page)->body.row_page.GetRow(pos.slot);
   }
   ASSIGN_OR_RETURN(std::optional<std::string>, latest_version,
                    txn.ReadLatestVersion(pos, physical));
@@ -2951,25 +2959,8 @@ StatusOr<Row> Table::ReadLatest(Transaction& txn, RowPosition pos) const {
     return Status::kNotExists;
   }
   Row result;
-  if (Row::HasOutOfLineRefs(read_row)) {
-    const std::string owned_image(read_row);
-    const TxnOutOfLineResolver resolver = txn.MakeOutOfLineResolver();
-    page.PageUnlock();
-    ASSIGN_OR_RETURN(
-        size_t, consumed,
-        result.TryDeserializeWithResolver(owned_image, schema_, &resolver));
-    (void)consumed;
-    return result;
-  }
-  // MVCC version payloads come from WAL/spill replay and may be corrupt;
-  // report kCorrupt through StatusOr instead of letting the throwing decoder
-  // escape this boundary.
-  ASSIGN_OR_RETURN(
-      size_t, consumed,
-      result.TryDeserialize(
-          read_row.data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
-          schema_));
-  (void)consumed;
+  RETURN_IF_FAIL(
+      DeserializeRowImageWithLatch(txn, schema_, read_row, &*page, &result));
   return result;
 }
 
@@ -3059,72 +3050,12 @@ bool KeyHasNull(const Index& idx, const Row& row) {
 }
 }  // namespace
 
-namespace {
-// Ceiling for the gate-free escalation below: once the in-gate drain budget
-// expired, the RMW re-runs without the write gate so reservation owners can
-// finish; this bounds how long one statement parks there before surfacing a
-// retryable conflict.
-constexpr std::chrono::milliseconds kIndexEscalationDrainBudget{2500};
-constexpr int kMaxIndexEscalations = 4;
-}  // namespace
-
 Status Table::IndexInsert(Transaction& txn, const Index& idx,
                           const Row& new_row, const RowPosition& pos) const {
-  const bool drain_retry_disabled =
-      (TransactionManager::ReservationBisectMode() == 5);
-  for (int escalation = 0;; ++escalation) {
-    // Pre-drain foreign index-undo reservations BEFORE taking this index's
-    // write gate: the drain is latch/gate-free here, while inside the guarded
-    // body a slow reservation owner turns into a gate x reservation cycle
-    // (the owner's next index op needs the same gate). Best-effort: a
-    // reservation that appears after this point is handled by the short
-    // in-tree drain budget. The A/B that removed this pass (and scoped the
-    // in-tree checks to the refusing page) collapsed TPC-C throughput ~100x:
-    // the gate-free drains are part of the admission equilibrium, and
-    // releasing RMWs past unrelated reservations wedged waiters of waiters
-    // into write-intent escape-hatch timeouts.
-    if (!drain_retry_disabled && txn.HasForeignIndexReservations()) {
-      const Status drained =
-          txn.WaitAllIndexReservationsDrain(std::chrono::milliseconds(250));
-      if (!drained.ok() &&
-          (drained.GetCode() != StatusCode::kConflicts || txn.IsWounded())) {
-        return drained;
-      }
-    }
-    RowPosition wait_pos;
-    auto index_write_guard = txn.AcquireIndexWriteGuard(idx.Root());
-    Status status = IndexInsertGuarded(txn, idx, new_row, pos, &wait_pos);
-    index_write_guard.unlock();
-    if (status == Status::kDuplicates && wait_pos.IsValid()) {
-      const Status waited = txn.WaitForRowWriteIntent(wait_pos);
-      if (waited == Status::kSuccess) {
-        --escalation;
-        continue;
-      }
-      return waited == Status::kDuplicates ? Status::kDuplicates : waited;
-    }
-    const bool drain_exhausted = txn.ConsumeIndexReservationDrainExhausted();
-    if (status == Status::kSuccess || drain_retry_disabled ||
-        !drain_exhausted || escalation >= kMaxIndexEscalations) {
-      return status;
-    }
-    // The guarded body's short in-gate drain budget expired: a foreign
-    // index-undo reservation outlived it WHILE this thread held the write
-    // gate, and the returned kNoSpace is a contention artifact, not a full
-    // page. Returning it would fail the statement with a status the client
-    // cannot distinguish from real exhaustion. Instead run the RMW again
-    // with the gate released -- the release lets the owners progress, so
-    // the drain here actually drains instead of manufacturing the very
-    // cycle the short budget exists to escape. Wound-aware: our own abort
-    // releases every reservation we hold and is frequently the event the
-    // others are waiting for.
-    const Status drained =
-        txn.WaitAllIndexReservationsDrain(kIndexEscalationDrainBudget);
-    if (drained != Status::kSuccess) {
-      return StatusError(StatusCode::kConflicts,
-                         "index-undo reservation drain timed out; retry");
-    }
-  }
+  return RunIndexOpWithDrainEscalation(
+      txn, idx, /*handle_wait_pos=*/true, [&](RowPosition* wait_pos) {
+        return IndexInsertGuarded(txn, idx, new_row, pos, wait_pos);
+      });
 }
 
 Status Table::IndexInsertGuarded(Transaction& txn, const Index& idx,
@@ -3294,38 +3225,10 @@ Status Table::IndexDelete(Transaction& txn, const Index& idx,
 
 Status Table::IndexDelete(Transaction& txn, const Index& idx,
                           const RowPosition& pos, const Row& original_row) {
-  // IndexDelete carries no unique-check: unlike IndexInsert there is no
-  // read-modify-write pair that needs the gate for correctness -- the gate
-  // here only serializes structure-boundary ops against index readers.
-  // The escalation loop mirrors IndexInsert's: an in-gate drain-budget
-  // expiry re-runs the tree op gate-free instead of surfacing a bare
-  // kNoSpace for what is a contention artifact.
-  const bool drain_retry_disabled =
-      (TransactionManager::ReservationBisectMode() == 5);
-  for (int escalation = 0;; ++escalation) {
-    if (!drain_retry_disabled && txn.HasForeignIndexReservations()) {
-      const Status drained =
-          txn.WaitAllIndexReservationsDrain(std::chrono::milliseconds(250));
-      if (!drained.ok() &&
-          (drained.GetCode() != StatusCode::kConflicts || txn.IsWounded())) {
-        return drained;
-      }
-    }
-    auto index_write_guard = txn.AcquireIndexWriteGuard(idx.Root());
-    Status status = IndexDeleteGuarded(txn, idx, pos, original_row);
-    index_write_guard.unlock();
-    const bool drain_exhausted = txn.ConsumeIndexReservationDrainExhausted();
-    if (status == Status::kSuccess || drain_retry_disabled ||
-        !drain_exhausted || escalation >= kMaxIndexEscalations) {
-      return status;
-    }
-    const Status drained =
-        txn.WaitAllIndexReservationsDrain(kIndexEscalationDrainBudget);
-    if (drained != Status::kSuccess) {
-      return StatusError(StatusCode::kConflicts,
-                         "index-undo reservation drain timed out; retry");
-    }
-  }
+  return RunIndexOpWithDrainEscalation(
+      txn, idx, /*handle_wait_pos=*/false, [&](RowPosition*) {
+        return IndexDeleteGuarded(txn, idx, pos, original_row);
+      });
 }
 
 Status Table::IndexDeleteGuarded(Transaction& txn, const Index& idx,

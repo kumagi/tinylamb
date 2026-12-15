@@ -3436,27 +3436,32 @@ void ColumnStats::DecodeFixedFields(Decoder& decoder) {
   distinct_count_ = distinct;
 }
 
-Decoder& operator>>(Decoder& decoder, ColumnStats& stats) {
-  stats.DecodeFixedFields(decoder);
-  // Payloads written before the correlation field carry no trailing bytes;
-  // keep them readable with the neutral (fully clustered) default.  AtEnd
-  // is the right probe here because the ColumnStats IS the whole payload.
-  stats.correlation_ = 1.0;
-  stats.degree_l2_norm_ = 0.0;
-  stats.degree_linf_norm_ = 0.0;
-  stats.vector_stats_.reset();
-  if (!decoder.AtEnd()) {
+void ColumnStats::DecodeTail(Decoder& decoder, bool has_correlation,
+                             bool has_vector_stats,
+                             bool vector_has_presence_flag,
+                             bool has_degree_norms) {
+  correlation_ = 1.0;
+  degree_l2_norm_ = 0.0;
+  degree_linf_norm_ = 0.0;
+  vector_stats_.reset();
+  if (has_correlation && !decoder.AtEnd()) {
     double correlation = 1.0;
     decoder >> correlation;
     if (!decoder.Failed()) {
       if (!std::isfinite(correlation)) {
         decoder.Fail();
-        stats.correlation_ = 0.0;
+        correlation_ = 0.0;
       } else {
-        stats.correlation_ = std::clamp(correlation, 0.0, 1.0);
+        correlation_ = std::clamp(correlation, 0.0, 1.0);
       }
     }
-    if (!decoder.Failed() && !decoder.AtEnd()) {
+  }
+  if (has_vector_stats && !decoder.Failed() && !decoder.AtEnd()) {
+    bool present = true;
+    if (vector_has_presence_flag) {
+      decoder >> present;
+    }
+    if (!decoder.Failed() && present) {
       std::string blob;
       decoder >> blob;
       if (!decoder.Failed() && !blob.empty()) {
@@ -3465,25 +3470,36 @@ Decoder& operator>>(Decoder& decoder, ColumnStats& stats) {
         if (!vs_or.HasValue()) {
           decoder.Fail();
         } else {
-          stats.vector_stats_ = vs_or.MoveValue();
-        }
-      }
-    }
-    if (!decoder.Failed() && !decoder.AtEnd()) {
-      double l2 = 0.0;
-      double linf = 0.0;
-      decoder >> l2 >> linf;
-      if (!decoder.Failed()) {
-        if (!std::isfinite(l2) || l2 < 0.0 || !std::isfinite(linf) ||
-            linf < 0.0) {
-          decoder.Fail();
-        } else {
-          stats.degree_l2_norm_ = l2;
-          stats.degree_linf_norm_ = linf;
+          vector_stats_ = vs_or.MoveValue();
         }
       }
     }
   }
+  if (has_degree_norms && !decoder.Failed() && !decoder.AtEnd()) {
+    double l2 = 0.0;
+    double linf = 0.0;
+    decoder >> l2 >> linf;
+    if (!decoder.Failed()) {
+      if (!std::isfinite(l2) || l2 < 0.0 || !std::isfinite(linf) ||
+          linf < 0.0) {
+        decoder.Fail();
+      } else {
+        degree_l2_norm_ = l2;
+        degree_linf_norm_ = linf;
+      }
+    }
+  }
+}
+
+Decoder& operator>>(Decoder& decoder, ColumnStats& stats) {
+  stats.DecodeFixedFields(decoder);
+  // Payloads written before the correlation field carry no trailing bytes;
+  // keep them readable with the neutral (fully clustered) default.
+  const bool has_tail = !decoder.AtEnd();
+  stats.DecodeTail(decoder, /*has_correlation=*/has_tail,
+                   /*has_vector_stats=*/has_tail,
+                   /*vector_has_presence_flag=*/false,
+                   /*has_degree_norms=*/has_tail);
   return decoder;
 }
 
@@ -3542,53 +3558,8 @@ Decoder& operator>>(Decoder& decoder, TableStatistics& stats) {
     const bool has_degree_norms = version >= kStatisticsVersion;
     for (ColumnStats& column : *stats.stats_) {
       column.DecodeFixedFields(decoder);
-      column.correlation_ = 1.0;
-      column.degree_l2_norm_ = 0.0;
-      column.degree_linf_norm_ = 0.0;
-      column.vector_stats_.reset();
-      if (has_correlation) {
-        double correlation = 1.0;
-        decoder >> correlation;
-        if (!decoder.Failed()) {
-          if (!std::isfinite(correlation)) {
-            decoder.Fail();
-            column.correlation_ = 0.0;
-          } else {
-            column.correlation_ = std::clamp(correlation, 0.0, 1.0);
-          }
-        }
-      }
-      if (has_vector_stats && !decoder.Failed()) {
-        bool present = false;
-        decoder >> present;
-        if (!decoder.Failed() && present) {
-          std::string blob;
-          decoder >> blob;
-          if (!decoder.Failed()) {
-            StatusOr<VectorColumnStatistics> vs_or =
-                VectorColumnStatistics::Deserialize(blob);
-            if (!vs_or.HasValue()) {
-              decoder.Fail();
-            } else {
-              column.vector_stats_ = vs_or.MoveValue();
-            }
-          }
-        }
-      }
-      if (has_degree_norms && !decoder.Failed()) {
-        double l2 = 0.0;
-        double linf = 0.0;
-        decoder >> l2 >> linf;
-        if (!decoder.Failed()) {
-          if (!std::isfinite(l2) || l2 < 0.0 || !std::isfinite(linf) ||
-              linf < 0.0) {
-            decoder.Fail();
-          } else {
-            column.degree_l2_norm_ = l2;
-            column.degree_linf_norm_ = linf;
-          }
-        }
-      }
+      column.DecodeTail(decoder, has_correlation, has_vector_stats,
+                        /*vector_has_presence_flag=*/true, has_degree_norms);
     }
     // A v2 record predates the proof stamp; it describes whatever the chain
     // looked like in an earlier process, so it certifies nothing.

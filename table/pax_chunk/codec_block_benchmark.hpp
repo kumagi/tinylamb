@@ -56,13 +56,9 @@ std::optional<EncodedBlock> EncodeDoubleBitsBlock(
 std::optional<EncodedBlock> EncodeVarcharBlock(
     PaxChunk::Scheme scheme, std::span<const std::string> values);
 
-int64_t DecodeInt64At(const EncodedBlock& block, uint32_t index);
-
 // Decodes in logical order.  Cumulative codecs use a single-pass path so the
 // no-sort scan baseline stays O(n), rather than repeatedly replaying a prefix.
 void DecodeInt64All(const EncodedBlock& block, std::span<int64_t> output);
-
-uint32_t LowerBoundInt64(const EncodedBlock& block, int64_t value);
 
 // Evaluates low <= value < high directly on an order-preserving dictionary's
 // packed rank codes.  When output_mask is non-empty, matching rows are ORed at
@@ -72,16 +68,5 @@ uint32_t LowerBoundInt64(const EncodedBlock& block, int64_t value);
 bool OpDictRangeFold(const EncodedBlock& block, int64_t low, int64_t high,
                      uint32_t row_offset, std::span<uint64_t> output_mask,
                      uint64_t* count_out);
-
-std::string DecodeVarcharAt(const EncodedBlock& block, uint32_t index);
-
-uint32_t LowerBoundVarchar(const EncodedBlock& block, std::string_view value);
-
-// Sequential compressed-domain range fold for PLAIN and FSST varchar blocks.
-// It reuses one decode buffer per block and optionally ORs matches into a
-// segment-wide mask, avoiding random decoding for the unsorted baseline.
-bool VarcharRangeFold(const EncodedBlock& block, std::string_view low,
-                      std::string_view high, uint32_t row_offset,
-                      std::span<uint64_t> output_mask, uint64_t* count_out);
 
 }  // namespace tinylamb::codec_benchmark

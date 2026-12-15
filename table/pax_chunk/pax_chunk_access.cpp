@@ -154,19 +154,9 @@ int64_t Int64RegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
   }
   switch (s) {
     case Scheme::kPlain:
-      // region_end may be null only for callers that validated the region
-      // already; with a bound, reject a cell whose 8B payload extends past
-      // it (a hand-built footer can claim a 4B varchar-floor region).
-      if (region_end != nullptr &&
-          r + (static_cast<size_t>(idx) * 8) + 8 > region_end) {
-        return 0;
-      }
-      return static_cast<int64_t>(ReadBE64(r + (static_cast<size_t>(idx) * 8)));
+      return Int64AtPlain(r, param, n, idx, region_end);
     case Scheme::kConst:
-      if (region_end != nullptr && r + 8 > region_end) {
-        return 0;
-      }
-      return static_cast<int64_t>(ReadBE64(r));
+      return Int64AtConst(r, param, n, idx, region_end);
     case Scheme::kRle: {
       const uint32_t runs = param;
       // The run walk reads 12B per run; a hostile param (up to 2^32-1)
@@ -258,46 +248,8 @@ int64_t Int64RegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
       }
       return static_cast<int64_t>(v);
     }
-    case Scheme::kBitWeave: {
-      if (region_end != nullptr && r + 9 > region_end) {
-        return 0;
-      }
-      const auto base_v = static_cast<int64_t>(ReadBE64(r));
-      const int w = static_cast<int>(static_cast<uint8_t>(r[8]));
-      // A hostile region can carry w == 0 (word >> 64 UB in the fast path) or
-      // w > 64 (UnpackBitAt would walk idx*w + w bits deep past the region).
-      // The footer gate caps prm at 64 for validated chunks; clamp the header
-      // byte too so unvalidated decoders stay memory-safe and UB-free.
-      if (w == 0 || w > 64) {
-        return 0;
-      }
-      // Bound the packed-offset extent before UnpackBitAt: a hostile region
-      // smaller than ceil((idx+1)*w/8) must not be read past.
-      if (region_end != nullptr &&
-          r + 9 +
-                  ((static_cast<size_t>(idx) * static_cast<size_t>(w) +
-                    static_cast<size_t>(w) + 7) /
-                   8) >
-              region_end) {
-        return 0;
-      }
-      const uint64_t bit_off =
-          static_cast<uint64_t>(idx) * static_cast<uint64_t>(w);
-      const char* vp = r + 9 + (bit_off >> 3);
-      const auto sh = static_cast<uint32_t>(bit_off & 7);
-      uint64_t off = 0;
-      if (sh + static_cast<uint32_t>(w) <= 64 && region_end != nullptr &&
-          vp + 8 <= region_end) {
-        // One aligned-window load replaces the byte-assembly: same MSB-first
-        // extraction UnpackBitAt performs, without the per-byte loop.
-        const uint64_t word = ReadBE64(vp);
-        off = (word >> (64 - sh - static_cast<uint32_t>(w))) &
-              (w == 64 ? ~0ULL : ((1ULL << w) - 1));
-      } else {
-        off = UnpackBitAt(r + 9, bit_off, w);
-      }
-      return static_cast<int64_t>(static_cast<uint64_t>(base_v) + off);
-    }
+    case Scheme::kBitWeave:
+      return Int64AtBitWeave(r, param, n, idx, region_end);
     case Scheme::kChimp128: {
       Chimp128Region parsed;
       if (!ParseChimp128Region(r, n, param, region_end, &parsed)) {
@@ -373,19 +325,13 @@ int64_t Int64RegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
   return 0;
 }
 
-bool CellIsNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c,
-                uint32_t local) {
-  if (!f.null_present) {
-    return false;
-  }
-  if (f.null_summary_valid && !f.null_any) {
-    return false;
-  }
-  // A hand-built footer whose row_counts/null_bitmaps are shorter than the
-  // declared row_group_count would index OOB below: report "not null" (the
-  // region itself is validated, so reading the raw value is memory-safe;
-  // only the null claim is unavailable).
-  if (g >= f.row_counts.size() ||
+namespace {
+
+bool ComputeNullCellOffset(const PaxChunk::Footer& f, uint32_t g, uint32_t c,
+                           size_t* off_out, size_t* bytes_out) noexcept {
+  if (!f.null_present || (f.null_summary_valid && !f.null_any) ||
+      c >= f.column_count || g >= f.row_group_count ||
+      g >= f.row_counts.size() ||
       f.row_counts.size() < static_cast<size_t>(f.row_group_count)) {
     return false;
   }
@@ -399,54 +345,47 @@ bool CellIsNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c,
              static_cast<size_t>((f.row_counts[gg] + 7U) / 8U);
     }
   }
-  off +=
-      static_cast<size_t>(c) * static_cast<size_t>((f.row_counts[g] + 7U) / 8U);
-  if (off + (local >> 3) >= f.null_bitmaps.size()) {
-    // Match RgColHasNull's defensive answer: a truncated null bitmap is
-    // treated as "may contain NULL" rather than silently reading raw 0 as
-    // a real value.
-    return true;  // truncated
+  const size_t bytes = (static_cast<size_t>(f.row_counts[g]) + 7U) / 8U;
+  off += static_cast<size_t>(c) * bytes;
+  *off_out = off;
+  *bytes_out = bytes;
+  return true;
+}
+
+}  // namespace
+
+bool CellIsNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c,
+                uint32_t local) {
+  if (!f.null_present || (f.null_summary_valid && !f.null_any) ||
+      g >= f.row_counts.size() ||
+      f.row_counts.size() < static_cast<size_t>(f.row_group_count)) {
+    return false;
+  }
+  size_t off = 0;
+  size_t bytes = 0;
+  if (!ComputeNullCellOffset(f, g, c, &off, &bytes) ||
+      off + (local >> 3) >= f.null_bitmaps.size()) {
+    return c < f.column_count && g < f.row_group_count;
   }
   const uint8_t b = f.null_bitmaps[off + (local >> 3)];
   return ((b >> (7 - (local & 7))) & 1) != 0;
 }
 
-// True if column c of row group g has any NULL cell. The all-column zone
-// maps are built over NON-null values (nulls `continue` before min/max), yet
-// nulls are encoded as raw 0 and DecodeInt64ColumnRg reports them as 0 -- so
-// the "fully inside" aggregate fast path must only be taken when a group has
-// no nulls, otherwise it would count null rows the row-evaluation path (and
-// the WASM module) would reject.
 bool RgColHasNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c) {
-  if (!f.null_present) {
-    return false;
-  }
-  if (f.null_summary_valid && !f.null_any) {
-    return false;
-  }
-  const uint32_t cc = f.column_count;
-  // row_counts can be shorter than row_group_count in a hand-built footer:
-  // the offset walk below indexes row_counts[gg] for gg < g.
-  if (c >= cc || g >= f.row_group_count || g >= f.row_counts.size()) {
-    return true;  // be conservative
-  }
-  const uint32_t rc = f.row_counts[g];
-  if (rc == 0) {
+  if (!f.null_present || (f.null_summary_valid && !f.null_any)) {
     return false;
   }
   size_t off = 0;
-  if (f.null_summary_valid && g < f.null_uniform_groups) {
-    off = static_cast<size_t>(g) * static_cast<size_t>(f.null_uniform_stride);
-  } else {
-    for (uint32_t gg = 0; gg < g; ++gg) {
-      off += static_cast<size_t>(cc) *
-             static_cast<size_t>((f.row_counts[gg] + 7U) / 8U);
-    }
+  size_t bytes = 0;
+  if (!ComputeNullCellOffset(f, g, c, &off, &bytes)) {
+    return c >= f.column_count || g >= f.row_group_count ||
+           g >= f.row_counts.size();
   }
-  off += static_cast<size_t>(c) * static_cast<size_t>((rc + 7U) / 8U);
-  const auto bytes = static_cast<size_t>((rc + 7U) / 8U);
+  if (bytes == 0) {
+    return false;
+  }
   if (off + bytes > f.null_bitmaps.size()) {
-    return true;  // defensive
+    return true;
   }
   for (size_t i = 0; i < bytes; ++i) {
     if (static_cast<uint8_t>(f.null_bitmaps[off + i]) != 0) {
@@ -456,46 +395,18 @@ bool RgColHasNull(const PaxChunk::Footer& f, uint32_t g, uint32_t c) {
   return false;
 }
 
-// Null-bitmap pointer for cell (g, c), or nullptr when the cell provably
-// has no nulls (feature off or null_any == false) OR when the footer/bitmap
-// is truncated or out of range (no bitmap available). Callers that need
-// conservative NULL semantics on a malformed/truncated footer (treating
-// missing bitmap bytes as "may contain NULL") must use CellIsNull or check
-// RgColHasNull first. Replaces per-row CellIsNull calls in scan loops:
-// CellIsNull re-walks all preceding row groups for its offset, so calling
-// it per row is O(row_groups) per row.
 const uint8_t* RgColNullBits(const PaxChunk::Footer& f, uint32_t g, uint32_t c,
                              bool* truncated) {
   if (truncated != nullptr) {
     *truncated = false;
   }
-  if (!f.null_present) {
+  if (!f.null_present || (f.null_summary_valid && !f.null_any)) {
     return nullptr;
   }
-  if (f.null_summary_valid && !f.null_any) {
-    return nullptr;
-  }
-  if (c >= f.column_count || g >= f.row_group_count ||
-      g >= f.row_counts.size()) {
-    if (truncated != nullptr) {
-      *truncated = true;
-    }
-    return nullptr;
-  }
-  const uint32_t cc = f.column_count;
   size_t off = 0;
-  if (f.null_summary_valid && g < f.null_uniform_groups) {
-    off = static_cast<size_t>(g) * static_cast<size_t>(f.null_uniform_stride);
-  } else {
-    for (uint32_t gg = 0; gg < g; ++gg) {
-      off += static_cast<size_t>(cc) *
-             static_cast<size_t>((f.row_counts[gg] + 7U) / 8U);
-    }
-  }
-  off +=
-      static_cast<size_t>(c) * static_cast<size_t>((f.row_counts[g] + 7U) / 8U);
-  const auto bytes = static_cast<size_t>((f.row_counts[g] + 7U) / 8U);
-  if (off + bytes > f.null_bitmaps.size()) {
+  size_t bytes = 0;
+  if (!ComputeNullCellOffset(f, g, c, &off, &bytes) ||
+      off + bytes > f.null_bitmaps.size()) {
     if (truncated != nullptr) {
       *truncated = true;
     }
@@ -682,6 +593,40 @@ uint64_t SelNonNullCount(const PaxSelectionVector& sel, const uint8_t* nulls,
   return cnt;
 }
 
+template <typename ResolveSym>
+Value DecodeFsstRowWithOffsets(const char* otable, const char* stream,
+                               uint32_t tsl, uint32_t n, uint32_t idx,
+                               uint16_t nsym, ResolveSym&& resolve_sym) {
+  const uint32_t code_off = ReadBE32(otable + (static_cast<size_t>(idx) * 4));
+  const uint32_t next_off =
+      (idx + 1 < n) ? ReadBE32(otable + (static_cast<size_t>(idx + 1) * 4))
+                    : tsl;
+  if (code_off > next_off || next_off > tsl) {
+    return Value(std::string());
+  }
+  std::string out;
+  const auto encoded_len = static_cast<size_t>(next_off - code_off);
+  if (encoded_len > out.capacity() && encoded_len <= 65536) {
+    out.reserve(encoded_len);
+  }
+  const auto* cp = reinterpret_cast<const uint8_t*>(stream + code_off);
+  const auto* end = reinterpret_cast<const uint8_t*>(stream + next_off);
+  while (cp < end) {
+    const uint8_t code = *cp++;
+    if (code == 0) {
+      if (cp >= end) {
+        break;
+      }
+      out.push_back(static_cast<char>(*cp++));
+    } else if (code <= nsym) {
+      if (!resolve_sym(code - 1, &out)) {
+        return Value(std::string());
+      }
+    }
+  }
+  return Value(std::move(out));
+}
+
 Value VarcharRegionAtFsstFallback(const char* r, uint32_t n, uint32_t idx,
                                   const char* region_end) {
   if (r == nullptr || region_end == nullptr || region_end < r || idx >= n) {
@@ -718,33 +663,11 @@ Value VarcharRegionAtFsstFallback(const char* r, uint32_t n, uint32_t idx,
   if (tsl > region_len - pos) {
     return Value(std::string());
   }
-  const char* stream = r + pos;
-  const uint32_t code_off = ReadBE32(otable + (static_cast<size_t>(idx) * 4));
-  const uint32_t next_off =
-      (idx + 1 < n) ? ReadBE32(otable + (static_cast<size_t>(idx + 1) * 4))
-                    : tsl;
-  if (code_off > next_off || next_off > tsl) {
-    return Value(std::string());
-  }
-  std::string out;
-  const auto encoded_len = static_cast<size_t>(next_off - code_off);
-  if (encoded_len > out.capacity() && encoded_len <= 65536) {
-    out.reserve(encoded_len);
-  }
-  const auto* cp = reinterpret_cast<const uint8_t*>(stream + code_off);
-  const auto* end = reinterpret_cast<const uint8_t*>(stream + next_off);
-  while (cp < end) {
-    const uint8_t code = *cp++;
-    if (code == 0) {
-      if (cp >= end) {
-        break;
-      }
-      out.push_back(static_cast<char>(*cp++));
-    } else if (code <= nsym) {
-      out.append(symbols[code - 1].data(), symbols[code - 1].size());
-    }
-  }
-  return Value(std::move(out));
+  return DecodeFsstRowWithOffsets(
+      otable, r + pos, tsl, n, idx, nsym, [&](int sym_idx, std::string* out) {
+        out->append(symbols[sym_idx].data(), symbols[sym_idx].size());
+        return true;
+      });
 }
 
 // Varchar value at local index idx (PLAIN/CONST/DICT/OP-DICT/FSST).
@@ -828,47 +751,23 @@ Value VarcharRegionAt(const char* r, Scheme s, uint32_t /*param*/, uint32_t n,
         return VarcharRegionAtFsstFallback(r, n, idx, region_end);
       }
       const uint16_t nsym = meta->symbol_count;
-      const uint32_t tsl = meta->stream_len;
-      const char* otable = r + meta->offset_table;
-      const char* stream = r + meta->stream;
-      const uint32_t code_off =
-          ReadBE32(otable + (static_cast<size_t>(idx) * 4));
-      const uint32_t next_off =
-          (idx + 1 < n) ? ReadBE32(otable + (static_cast<size_t>(idx + 1) * 4))
-                        : tsl;
-      if (code_off > next_off || next_off > tsl) {
-        return Value(std::string());
-      }
-      std::string out;
-      const auto encoded_len = static_cast<size_t>(next_off - code_off);
-      if (encoded_len > out.capacity() && encoded_len <= 65536) {
-        out.reserve(encoded_len);
-      }
-      const auto* cp = reinterpret_cast<const uint8_t*>(stream + code_off);
-      const auto* end = reinterpret_cast<const uint8_t*>(stream + next_off);
-      while (cp < end) {
-        const uint8_t code = *cp++;
-        if (code == 0) {
-          if (cp >= end) {
-            break;
-          }
-          out.push_back(static_cast<char>(*cp++));
-        } else if (code <= nsym) {
-          if (fsst_view->symbol_offsets == nullptr ||
-              fsst_view->symbol_lengths == nullptr ||
-              std::cmp_greater_equal(code - 1, nsym)) {
-            return Value(std::string());
-          }
-          const uint32_t soff = fsst_view->symbol_offsets[code - 1];
-          const uint8_t slen = fsst_view->symbol_lengths[code - 1];
-          if (static_cast<size_t>(soff) > region_len ||
-              slen > region_len - soff) {
-            return Value(std::string());
-          }
-          out.append(r + soff, slen);
-        }
-      }
-      return Value(std::move(out));
+      return DecodeFsstRowWithOffsets(
+          r + meta->offset_table, r + meta->stream, meta->stream_len, n, idx,
+          nsym, [&](int sym_idx, std::string* out) {
+            if (fsst_view->symbol_offsets == nullptr ||
+                fsst_view->symbol_lengths == nullptr ||
+                std::cmp_greater_equal(sym_idx, nsym)) {
+              return false;
+            }
+            const uint32_t soff = fsst_view->symbol_offsets[sym_idx];
+            const uint8_t slen = fsst_view->symbol_lengths[sym_idx];
+            if (static_cast<size_t>(soff) > region_len ||
+                slen > region_len - soff) {
+              return false;
+            }
+            out->append(r + soff, slen);
+            return true;
+          });
     }
     default:
       return {};

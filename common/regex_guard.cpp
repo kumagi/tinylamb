@@ -41,13 +41,15 @@ size_t FindPosixBracketEnd(std::string_view pattern, size_t i) {
   return std::string_view::npos;
 }
 
+constexpr std::string_view kUtf8DotNoNl =
+    R"((?:[\x00-\x09\x0B\x0C\x0E-\x7F]|[\xC2-\xDF][\x80-\xBF]|[\xE0\xE1\xE3-\xEF][\x80-\xBF]{2}|\xE2[\x81-\xBF][\x80-\xBF]|\xE2\x80[\x80-\xA7\xAA-\xBF]|[\xF0-\xF4][\x80-\xBF]{3}))";
+
 std::string Utf8RegexPattern(std::string_view pattern) {
   // std::regex searches bytes. An unescaped wildcard in a STRING pattern
   // consumes a full code point; in a BYTES pattern it consumes one byte.
   // Exclude all four ECMAScript LineTerminators: LF (\x0A), CR (\x0D),
   // U+2028 (E2 80 A8), and U+2029 (E2 80 A9).
-  constexpr std::string_view dot =
-      R"((?:[\x00-\x09\x0B\x0C\x0E-\x7F]|[\xC2-\xDF][\x80-\xBF]|[\xE0\xE1\xE3-\xEF][\x80-\xBF]{2}|\xE2[\x81-\xBF][\x80-\xBF]|\xE2\x80[\x80-\xA7\xAA-\xBF]|[\xF0-\xF4][\x80-\xBF]{3}))";
+  constexpr std::string_view dot = kUtf8DotNoNl;
   std::string converted;
   // Count only the unescaped dots outside character classes that will expand.
   size_t dots = 0;
@@ -223,47 +225,6 @@ class LinearPrefixVM {
     }
     captures[0] = input;
     return true;
-  }
-
-  [[nodiscard]] std::optional<DelimitedRegexCapture> DescribeDelimitedCapture(
-      uint8_t capture) const {
-    if (!accept_prefix_ || capture == 0 || steps_.size() < 4) {
-      return std::nullopt;
-    }
-    const size_t end = steps_.size();
-    const Step& open = steps_[end - 4];
-    const Step& run = steps_[end - 3];
-    const Step& close = steps_[end - 2];
-    const Step& stop = steps_[end - 1];
-    if (open.kind != StepKind::kCaptureStart || open.capture_id != capture ||
-        run.kind != StepKind::kCharClassPlus || run.excluded_byte < 0 ||
-        close.kind != StepKind::kCaptureEnd || close.capture_id != capture ||
-        stop.kind != StepKind::kLiteral || stop.literal.size() != 1 ||
-        std::cmp_not_equal(static_cast<uint8_t>(stop.literal.front()),
-                           run.excluded_byte)) {
-      return std::nullopt;
-    }
-    DelimitedRegexCapture description{
-        .prefixes = {""}, .delimiter = static_cast<uint8_t>(run.excluded_byte)};
-    for (const Step& step : std::span(steps_).first(end - 4)) {
-      if (step.kind == StepKind::kLiteral) {
-        for (auto& prefix : description.prefixes) {
-          prefix += step.literal;
-        }
-      } else if (step.kind == StepKind::kOptLiteral &&
-                 description.prefixes.size() < 8) {
-        std::vector<std::string> alternatives;
-        alternatives.reserve(description.prefixes.size());
-        for (const auto& prefix : description.prefixes) {
-          alternatives.push_back(prefix + step.literal);
-          alternatives.push_back(prefix);
-        }
-        description.prefixes = std::move(alternatives);
-      } else {
-        return std::nullopt;
-      }
-    }
-    return description;
   }
 
  private:
@@ -938,12 +899,10 @@ struct ReplacementCacheState {
     size_t bytes = 0;
     uint64_t stamp = 0;
   };
-  std::vector<Entry> entries;
-  size_t used_bytes = 0;
-  uint64_t clock = 0;
+  using State = regex_guard_detail::TlsLruCacheState<Entry>;
 
-  static ReplacementCacheState& ThreadLocal() {
-    static thread_local ReplacementCacheState state;
+  static State& ThreadLocal() {
+    static thread_local State state;
     return state;
   }
 };
@@ -983,7 +942,7 @@ StatusOr<ReplacementProgram*> LookupOrCompileReplacement(
   // P464 / X-18: cache compiled replacement programs per thread under strict
   // entry (<= 64) and byte (<= 256 KiB) caps with LRU eviction; entries
   // exceeding the byte cap execute via `temporary` without caching.
-  ReplacementCacheState& state = ReplacementCacheState::ThreadLocal();
+  auto& state = ReplacementCacheState::ThreadLocal();
   for (ReplacementCacheState::Entry& entry : state.entries) {
     if (entry.pattern == pattern && entry.replacement == replacement &&
         entry.byte_mode == byte_mode) {
@@ -996,36 +955,14 @@ StatusOr<ReplacementProgram*> LookupOrCompileReplacement(
   ++g_replacement_full_compiles;
   const size_t bytes =
       EstimateReplacementProgramBytes(pattern, replacement, compiled);
-  if (bytes <= kRegexTlsCacheMaxBytes) {
-    while (!state.entries.empty() &&
-           (state.entries.size() >= kRegexTlsCacheMaxEntries ||
-            state.used_bytes + bytes > kRegexTlsCacheMaxBytes)) {
-      size_t victim = 0;
-      uint64_t oldest = state.entries[0].stamp;
-      for (size_t i = 1; i < state.entries.size(); ++i) {
-        if (state.entries[i].stamp < oldest) {
-          oldest = state.entries[i].stamp;
-          victim = i;
-        }
-      }
-      state.used_bytes -= state.entries[victim].bytes;
-      if (victim + 1 != state.entries.size()) {
-        state.entries[victim] = std::move(state.entries.back());
-      }
-      state.entries.pop_back();
-    }
-    if (state.entries.size() < kRegexTlsCacheMaxEntries &&
-        state.used_bytes + bytes <= kRegexTlsCacheMaxBytes) {
-      state.entries.push_back(
-          ReplacementCacheState::Entry{.pattern = std::string(pattern),
-                                       .replacement = std::string(replacement),
-                                       .byte_mode = byte_mode,
-                                       .program = std::move(compiled),
-                                       .bytes = bytes,
-                                       .stamp = ++state.clock});
-      state.used_bytes += bytes;
-      return &state.entries.back().program;
-    }
+  if (auto* cached = regex_guard_detail::InsertTlsLruEntry(state, bytes, [&] {
+        return ReplacementCacheState::Entry{
+            .pattern = std::string(pattern),
+            .replacement = std::string(replacement),
+            .byte_mode = byte_mode,
+            .program = std::move(compiled)};
+      })) {
+    return &cached->program;
   }
   return &temporary->emplace(std::move(compiled));
 }
@@ -1587,24 +1524,52 @@ struct NfaCompiler {
     return static_cast<uint8_t>(num_states++);
   }
 
+  Frag EmptyFrag() noexcept {
+    const auto s = NewState();
+    return s ? Frag{.entry = *s, .exit = *s, .ok = true} : Frag{};
+  }
+
+  Frag MakeRepeatWrapper(const FastRegexAstNode& child, bool skip_to_exit,
+                         bool loop_back) {
+    const auto entry = NewState();
+    const auto exit = NewState();
+    if (!entry || !exit) {
+      return {};
+    }
+    const Frag sub = Compile(child);
+    if (!sub.ok) {
+      return {};
+    }
+    eps_adj[*entry] |= uint64_t{1} << sub.entry;
+    if (skip_to_exit) {
+      eps_adj[*entry] |= uint64_t{1} << *exit;
+    }
+    eps_adj[sub.exit] |= uint64_t{1} << *exit;
+    if (loop_back) {
+      eps_adj[sub.exit] |= uint64_t{1} << sub.entry;
+    }
+    return {.entry = *entry, .exit = *exit, .ok = true};
+  }
+
+  Frag MakeOpt(const FastRegexAstNode& child) {
+    return MakeRepeatWrapper(child, /*skip_to_exit=*/true,
+                             /*loop_back=*/false);
+  }
+
+  Frag MakeStar(const FastRegexAstNode& child) {
+    return MakeRepeatWrapper(child, /*skip_to_exit=*/true,
+                             /*loop_back=*/true);
+  }
+
   Frag Compile(const FastRegexAstNode& node) {
     switch (node.kind) {
       case FastRegexAstNode::Kind::kAnchor:
         return {};  // anchors cannot be checked unanchored
-      case FastRegexAstNode::Kind::kEmpty: {
-        auto s = NewState();
-        if (!s) {
-          return {};
-        }
-        return {.entry = *s, .exit = *s, .ok = true};
-      }
+      case FastRegexAstNode::Kind::kEmpty:
+        return EmptyFrag();
       case FastRegexAstNode::Kind::kLiteral: {
         if (node.literal.empty()) {
-          auto s = NewState();
-          if (!s) {
-            return {};
-          }
-          return {.entry = *s, .exit = *s, .ok = true};
+          return EmptyFrag();
         }
         auto first = NewState();
         if (!first) {
@@ -1642,11 +1607,7 @@ struct NfaCompiler {
       }
       case FastRegexAstNode::Kind::kConcat: {
         if (node.children.empty()) {
-          auto s = NewState();
-          if (!s) {
-            return {};
-          }
-          return {.entry = *s, .exit = *s, .ok = true};
+          return EmptyFrag();
         }
         Frag acc = Compile(node.children[0]);
         if (!acc.ok) {
@@ -1684,62 +1645,24 @@ struct NfaCompiler {
         }
         const FastRegexAstNode& child = node.children[0];
         if (node.min_rep == 0 && node.max_rep == -1) {
-          // Star: child*
-          auto entry = NewState();
-          auto exit = NewState();
-          if (!entry || !exit) {
-            return {};
-          }
-          Frag sub = Compile(child);
-          if (!sub.ok) {
-            return {};
-          }
-          eps_adj[*entry] |=
-              (uint64_t{1} << sub.entry) | (uint64_t{1} << *exit);
-          eps_adj[sub.exit] |=
-              (uint64_t{1} << sub.entry) | (uint64_t{1} << *exit);
-          return {.entry = *entry, .exit = *exit, .ok = true};
+          return MakeStar(child);
         }
         if (node.min_rep == 1 && node.max_rep == -1) {
-          // Plus: child+
-          auto exit = NewState();
-          if (!exit) {
-            return {};
-          }
-          Frag sub = Compile(child);
-          if (!sub.ok) {
-            return {};
-          }
-          eps_adj[sub.exit] |=
-              (uint64_t{1} << sub.entry) | (uint64_t{1} << *exit);
-          return {.entry = sub.entry, .exit = *exit, .ok = true};
+          return MakeRepeatWrapper(child, /*skip_to_exit=*/false,
+                                   /*loop_back=*/true);
         }
         if (node.min_rep == 0 && node.max_rep == 1) {
-          // Opt: child?
-          auto entry = NewState();
-          auto exit = NewState();
-          if (!entry || !exit) {
-            return {};
-          }
-          Frag sub = Compile(child);
-          if (!sub.ok) {
-            return {};
-          }
-          eps_adj[*entry] |=
-              (uint64_t{1} << sub.entry) | (uint64_t{1} << *exit);
-          eps_adj[sub.exit] |= uint64_t{1} << *exit;
-          return {.entry = *entry, .exit = *exit, .ok = true};
+          return MakeOpt(child);
         }
         // Bounded {m, n} / {m,}: expand up to a modest count while < 64 states.
         const int bound = (node.max_rep >= 0) ? node.max_rep : node.min_rep + 1;
         if (bound > 8) {
           return {};
         }
-        auto start = NewState();
-        if (!start) {
+        Frag cur = EmptyFrag();
+        if (!cur.ok) {
           return {};
         }
-        Frag cur{.entry = *start, .exit = *start, .ok = true};
         for (int i = 0; i < node.min_rep; ++i) {
           Frag copy = Compile(child);
           if (!copy.ok) {
@@ -1749,39 +1672,21 @@ struct NfaCompiler {
           cur.exit = copy.exit;
         }
         if (node.max_rep < 0) {
-          // Remaining is child*
-          auto star_entry = NewState();
-          auto star_exit = NewState();
-          if (!star_entry || !star_exit) {
+          Frag star = MakeStar(child);
+          if (!star.ok) {
             return {};
           }
-          Frag sub = Compile(child);
-          if (!sub.ok) {
-            return {};
-          }
-          eps_adj[*star_entry] |=
-              (uint64_t{1} << sub.entry) | (uint64_t{1} << *star_exit);
-          eps_adj[sub.exit] |=
-              (uint64_t{1} << sub.entry) | (uint64_t{1} << *star_exit);
-          eps_adj[cur.exit] |= uint64_t{1} << *star_entry;
-          cur.exit = *star_exit;
+          eps_adj[cur.exit] |= uint64_t{1} << star.entry;
+          cur.exit = star.exit;
           return cur;
         }
         for (int i = node.min_rep; i < node.max_rep; ++i) {
-          auto opt_entry = NewState();
-          auto opt_exit = NewState();
-          if (!opt_entry || !opt_exit) {
+          Frag opt = MakeOpt(child);
+          if (!opt.ok) {
             return {};
           }
-          Frag sub = Compile(child);
-          if (!sub.ok) {
-            return {};
-          }
-          eps_adj[*opt_entry] |=
-              (uint64_t{1} << sub.entry) | (uint64_t{1} << *opt_exit);
-          eps_adj[sub.exit] |= uint64_t{1} << *opt_exit;
-          eps_adj[cur.exit] |= uint64_t{1} << *opt_entry;
-          cur.exit = *opt_exit;
+          eps_adj[cur.exit] |= uint64_t{1} << opt.entry;
+          cur.exit = opt.exit;
         }
         return cur;
       }
@@ -1832,12 +1737,10 @@ struct ContainsProgram {
 };
 
 struct ContainsCacheState {
-  std::vector<ContainsProgram> entries;
-  size_t used_bytes{0};
-  uint64_t clock{0};
+  using State = regex_guard_detail::TlsLruCacheState<ContainsProgram>;
 
-  static ContainsCacheState& ThreadLocal() {
-    static thread_local ContainsCacheState state;
+  static State& ThreadLocal() {
+    static thread_local State state;
     return state;
   }
 };
@@ -2038,8 +1941,6 @@ std::string RewriteRe2InlineFlags(
     return utf8_dot ? Utf8RegexPattern(pattern) : std::string(pattern);
   }
 
-  constexpr std::string_view kUtf8DotNoNl =
-      R"((?:[\x00-\x09\x0B\x0C\x0E-\x7F]|[\xC2-\xDF][\x80-\xBF]|[\xE0\xE1\xE3-\xEF][\x80-\xBF]{2}|\xE2[\x81-\xBF][\x80-\xBF]|\xE2\x80[\x80-\xA7\xAA-\xBF]|[\xF0-\xF4][\x80-\xBF]{3}))";
   constexpr std::string_view kUtf8DotAll =
       R"((?:[\x00-\x7F]|[\xC2-\xDF][\x80-\xBF]|[\xE0-\xEF][\x80-\xBF]{2}|[\xF0-\xF4][\x80-\xBF]{3}))";
 
@@ -2216,7 +2117,7 @@ StatusOr<bool> CheckedRegexContains(std::string_view input,
     return std::regex_search(input.begin(), input.end(), re);
   }
 
-  ContainsCacheState& state = ContainsCacheState::ThreadLocal();
+  auto& state = ContainsCacheState::ThreadLocal();
   for (ContainsProgram& slot : state.entries) {
     if (slot.pattern == pattern) {
       slot.stamp = ++state.clock;
@@ -2227,33 +2128,10 @@ StatusOr<bool> CheckedRegexContains(std::string_view input,
   ASSIGN_OR_RETURN(std::regex, re,
                    CompileCheckedUtf8Regex(std::string(pattern)));
   ContainsProgram built = BuildContainsProgram(pattern, std::move(re));
-  built.bytes = EstimateContainsProgramBytes(built);
-  if (built.bytes <= kRegexTlsCacheMaxBytes) {
-    while (!state.entries.empty() &&
-           (state.entries.size() >= kRegexTlsCacheMaxEntries ||
-            state.used_bytes + built.bytes > kRegexTlsCacheMaxBytes)) {
-      size_t victim = 0;
-      uint64_t oldest_stamp = state.entries[0].stamp;
-      for (size_t i = 1; i < state.entries.size(); ++i) {
-        if (state.entries[i].stamp < oldest_stamp) {
-          oldest_stamp = state.entries[i].stamp;
-          victim = i;
-        }
-      }
-      state.used_bytes -= state.entries[victim].bytes;
-      if (victim + 1 != state.entries.size()) {
-        state.entries[victim] = std::move(state.entries.back());
-      }
-      state.entries.pop_back();
-    }
-    if (state.entries.size() < kRegexTlsCacheMaxEntries &&
-        state.used_bytes + built.bytes <= kRegexTlsCacheMaxBytes) {
-      built.stamp = ++state.clock;
-      const size_t entry_bytes = built.bytes;
-      state.entries.push_back(std::move(built));
-      state.used_bytes += entry_bytes;
-      return ExecuteContainsProgram(state.entries.back(), input);
-    }
+  const size_t built_bytes = EstimateContainsProgramBytes(built);
+  if (ContainsProgram* cached = regex_guard_detail::InsertTlsLruEntry(
+          state, built_bytes, [&] { return std::move(built); })) {
+    return ExecuteContainsProgram(*cached, input);
   }
   return ExecuteContainsProgram(built, input);
 } catch (const std::bad_alloc&) {
@@ -2336,21 +2214,6 @@ StatusOr<int64_t> CheckedRegexPosition(std::string_view input,
                      "REGEXP_INSTR ran out of memory");
 } catch (const std::regex_error&) {
   return StatusError(StatusCode::kInvalidArgument, "REGEXP_INSTR failed");
-}
-
-StatusOr<std::optional<DelimitedRegexCapture>> DescribeDelimitedRegexCapture(
-    std::string_view pattern, std::string_view replacement) try {
-  std::optional<ReplacementProgram> temporary;
-  ASSIGN_OR_RETURN(ReplacementProgram*, program,
-                   LookupOrCompileReplacement(pattern, replacement,
-                                              /*byte_mode=*/false, &temporary));
-  if (!program->prefix_vm || !program->single_capture) {
-    return std::nullopt;
-  }
-  return program->prefix_vm->DescribeDelimitedCapture(*program->single_capture);
-} catch (const std::bad_alloc&) {
-  return StatusError(StatusCode::kMemoryLimitExceeded,
-                     "regex capture description ran out of memory");
 }
 
 StatusOr<std::string_view> ReplaceCheckedRegexView(std::string_view input,

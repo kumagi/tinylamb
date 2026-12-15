@@ -221,6 +221,19 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       return has_null && row < nulls.size() && nulls[row] != 0;
     }
 
+    [[nodiscard]] bool HasRawIntCells() const noexcept { return true; }
+
+    [[nodiscard]] int64_t IntAt(size_t row) const noexcept {
+      return int_cells[row];
+    }
+
+    void MaterializeIntSlice(size_t r0, size_t count,
+                             int64_t* __restrict dst) const noexcept {
+      if (count > 0) {
+        std::memcpy(dst, int_cells.data() + r0, count * sizeof(int64_t));
+      }
+    }
+
     [[nodiscard]] std::string_view VarcharAt(size_t row) const noexcept {
       if (dict_encoded && dict != nullptr) {
         if (row >= dict_codes.size()) {
@@ -406,9 +419,6 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] TlcsDictKind DictionaryKind(slot_t col) const noexcept {
     return col < dict_kinds_.size() ? dict_kinds_[col] : TlcsDictKind::kNone;
   }
-  // Optional exact proof over this immutable file. False means inconclusive.
-  [[nodiscard]] bool VerifyDenseIntKey(slot_t col, const Schema& schema,
-                                       const Transaction& txn) const;
 
   struct IntFrequencies {
     std::optional<int64_t> first_value;
@@ -473,42 +483,6 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       uint32_t block_idx, std::span<const slot_t> column_ids,
       std::span<const uint32_t> rows, const Schema& schema, DecodedBlock* out,
       std::vector<uint8_t>* io_scratch = nullptr) const;
-
-  // Zero-copy mmap (or scratch-backed Pread for >64 MiB paged files) view over
-  // a `kPaxNativeNumeric` or `kFor` column block so `PaxCompressedJit` can
-  // evaluate predicates directly on compressed bytes without full column
-  // decoding.
-  struct MmapPaxNativeColumn {
-    std::shared_ptr<const platform::MemoryMap> mmap_pin;
-    std::span<const uint8_t> raw_bytes;
-    std::span<const uint8_t> nulls_bytes;
-    const LSTableColumnDictionary* dict{nullptr};
-    uint32_t row_count{0};
-    ValueType type{ValueType::kNull};
-    TlcsColumnEncoding encoding{TlcsColumnEncoding::kPaxNativeNumeric};
-    int64_t for_base{0};
-    uint8_t for_width{0};
-    uint8_t const_code{0};
-    bool is_const_code{false};
-    bool is_unsigned{false};
-    bool has_null{false};
-  };
-
-  [[nodiscard]] bool TryGetMmapPaxNativeColumn(
-      uint32_t block_idx, slot_t col_id, MmapPaxNativeColumn* out,
-      std::vector<uint8_t>* data_scratch = nullptr,
-      std::vector<uint8_t>* nulls_scratch = nullptr,
-      MmapReadContext* read_ctx = nullptr) const;
-
-  // Evaluates `col contains needle` directly over a compressed VARCHAR block
-  // (`kVarCharFrontDict` or `kZstdVarChar` wrapping FrontDict/plain) without
-  // expanding row bytes. Returns true if handled (writing exact ascending
-  // matching row ordinals into `matching_rows_out` and block row count into
-  // `row_count_out`), or false if the encoding is not handled by this fast
-  // path (caller falls back to `DecodeBlockColumnsWithOptions`).
-  [[nodiscard]] StatusOr<bool> TryMatchCompressedVarCharContains(
-      uint32_t block_idx, slot_t col_id, std::string_view needle,
-      uint32_t* row_count_out, std::vector<uint32_t>* matching_rows_out) const;
 
   [[nodiscard]] uint32_t DirGroupCount() const noexcept {
     return static_cast<uint32_t>(dir_groups_.size());
@@ -785,7 +759,6 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   mutable size_t encoded_cache_bytes_{0};
   mutable std::unordered_map<slot_t, std::shared_ptr<const IntFrequencies>>
       int_frequencies_;
-  mutable std::unordered_set<slot_t> verified_dense_keys_;
 
   mutable std::mutex varchar_bounds_mu_;
   mutable std::unordered_map<
@@ -820,6 +793,11 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   [[nodiscard]] static size_t StreamBlockCacheLimitBytes() noexcept;
 
  private:
+  [[nodiscard]] std::shared_ptr<const platform::MemoryMap>
+  SnapshotResidentMmap() const noexcept;
+  [[nodiscard]] const platform::MemoryMap* ResolveMmap(
+      MmapReadContext* read_ctx,
+      std::shared_ptr<const platform::MemoryMap>* owned_pin) const noexcept;
   [[nodiscard]] size_t EffectiveStreamBlockCacheLimitBytes() const noexcept;
   void SubStreamCacheBytes(size_t delta) const noexcept;
   [[nodiscard]] static size_t EstimateDecodedChunkBytes(

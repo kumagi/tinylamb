@@ -830,6 +830,22 @@ Status TransactionManager::PreCommit(Transaction& txn,
       ForgetTransactionNoexcept(txn, "precommit-append-failure");
       return append_status;
     }
+    auto fail_mid_publication = [&](const char* tag, bool release_guards,
+                                    bool abort_ool) {
+      fail_stop_.store(true, std::memory_order_release);
+      txn.SetStatus(TransactionStatus::kCommitted);
+      if (release_guards) {
+        release_layout_guards();
+        RemoveWaitForEdgesOf(txn.ID());
+      } else {
+        RemoveWaitForEdgesOfNoexcept(txn.ID(), tag);
+      }
+      AbortVersionsNoexcept(txn, tag);
+      if (abort_ool) {
+        AbortOutOfLineValuesNoexcept(txn.ID(), tag);
+      }
+      ForgetTransactionNoexcept(txn, tag);
+    };
     try {
       for (page_id_t pid : txn.recycled_page_allocations_) {
         CommitRecycledPageAllocation(txn, pid);
@@ -852,12 +868,8 @@ Status TransactionManager::PreCommit(Transaction& txn,
         // engine must stop and SAY WHY.
         LOG(ERROR) << "PreCommit failed mid-publication for transaction "
                    << txn.ID() << ": " << published;
-        fail_stop_.store(true, std::memory_order_release);
-        txn.SetStatus(TransactionStatus::kCommitted);
-        release_layout_guards();
-        RemoveWaitForEdgesOf(txn.ID());
-        AbortVersionsNoexcept(txn, "precommit-publish-failure");
-        ForgetTransactionNoexcept(txn, "precommit-publish-failure");
+        fail_mid_publication("precommit-publish-failure",
+                             /*release_guards=*/true, /*abort_ool=*/false);
         // P2995: propagate the cause (CommitVersions' kNoSpace included);
         // flattening to kRuntimeError here stripped the reason from the
         // Status -> SQLSTATE mapping the server performs upstream.
@@ -884,24 +896,16 @@ Status TransactionManager::PreCommit(Transaction& txn,
       // line to work from.
       LOG(ERROR) << "PreCommit failed mid-publication for transaction "
                  << txn.ID() << ": " << error.what();
-      fail_stop_.store(true, std::memory_order_release);
-      txn.SetStatus(TransactionStatus::kCommitted);
-      RemoveWaitForEdgesOfNoexcept(txn.ID(), "precommit-std-exception");
-      AbortVersionsNoexcept(txn, "precommit-std-exception");
-      AbortOutOfLineValuesNoexcept(txn.ID(), "precommit-std-exception");
-      ForgetTransactionNoexcept(txn, "precommit-std-exception");
+      fail_mid_publication("precommit-std-exception",
+                           /*release_guards=*/false, /*abort_ool=*/true);
       // P2995: keep the causal code (bad_alloc -> kNoSpace) instead of
       // flattening to kRuntimeError.
       return StatusFromCurrentException("PreCommit failed mid-publication");
     } catch (...) {
       LOG(ERROR) << "PreCommit failed mid-publication for transaction "
                  << txn.ID() << " with an unknown exception";
-      fail_stop_.store(true, std::memory_order_release);
-      txn.SetStatus(TransactionStatus::kCommitted);
-      RemoveWaitForEdgesOfNoexcept(txn.ID(), "precommit-unknown-exception");
-      AbortVersionsNoexcept(txn, "precommit-unknown-exception");
-      AbortOutOfLineValuesNoexcept(txn.ID(), "precommit-unknown-exception");
-      ForgetTransactionNoexcept(txn, "precommit-unknown-exception");
+      fail_mid_publication("precommit-unknown-exception",
+                           /*release_guards=*/false, /*abort_ool=*/true);
       return StatusError(StatusCode::kRuntimeError,
                          "PreCommit failed mid-publication");
     }
@@ -1089,6 +1093,14 @@ Status TransactionManager::Abort(Transaction& txn) {
   }
   RemoveWaitForEdgesOf(txn.ID());
   Status undo_status = Status::kSuccess;
+  auto handle_abort_throw = [&](const char* tag) {
+    if (page_manager_ != nullptr && recovery_ != nullptr) {
+      fail_stop_.store(true, std::memory_order_release);
+    }
+    AbortVersionsNoexcept(txn, tag);
+    AbortOutOfLineValuesNoexcept(txn.ID(), tag);
+    txn.SetStatus(TransactionStatus::kAborted);
+  };
   try {
     txn.DebugSetPhase("abort-undo-walk");
     undo_status = ApplyTransactionAbortRecords(txn);
@@ -1125,12 +1137,7 @@ Status TransactionManager::Abort(Transaction& txn) {
   } catch (const std::exception& error) {
     LOG(ERROR) << "Abort threw mid-undo for transaction " << txn.ID() << ": "
                << error.what();
-    if (page_manager_ != nullptr && recovery_ != nullptr) {
-      fail_stop_.store(true, std::memory_order_release);
-    }
-    AbortVersionsNoexcept(txn, "abort-std-exception");
-    AbortOutOfLineValuesNoexcept(txn.ID(), "abort-std-exception");
-    txn.SetStatus(TransactionStatus::kAborted);
+    handle_abort_throw("abort-std-exception");
     undo_status = StatusError(StatusCode::kRuntimeError,
                               std::string("abort failed: ") + error.what());
   } catch (...) {
@@ -1138,12 +1145,7 @@ Status TransactionManager::Abort(Transaction& txn) {
     // state (PreCommit has the same catch-all).
     LOG(ERROR) << "Abort threw unknown exception mid-undo for transaction "
                << txn.ID();
-    if (page_manager_ != nullptr && recovery_ != nullptr) {
-      fail_stop_.store(true, std::memory_order_release);
-    }
-    AbortVersionsNoexcept(txn, "abort-unknown-exception");
-    AbortOutOfLineValuesNoexcept(txn.ID(), "abort-unknown-exception");
-    txn.SetStatus(TransactionStatus::kAborted);
+    handle_abort_throw("abort-unknown-exception");
     undo_status = StatusError(StatusCode::kRuntimeError, "abort failed");
   }
   txn.DebugSetPhase(nullptr);
@@ -1188,6 +1190,264 @@ void TransactionManager::PageChainForgotten(page_id_t pid) {
   }
   if (--found->second == 0) {
     shard.counts.erase(found);
+  }
+}
+
+namespace {
+
+void ClampDeadlineToStatement(
+    const Transaction& txn,
+    std::chrono::steady_clock::time_point* deadline) noexcept {
+  if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
+    const auto stmt_tp =
+        std::chrono::steady_clock::time_point(std::chrono::nanoseconds(sd));
+    if (stmt_tp < *deadline) {
+      *deadline = stmt_tp;
+    }
+  }
+}
+
+}  // namespace
+
+void TransactionManager::ClearTxnStagedWalState(Transaction& txn) noexcept {
+  txn.staged_records_.clear();
+  txn.staged_charge_.ReleaseAll();
+  txn.staged_bytes_ = 0;
+  txn.wal_reread_mode_ = false;
+  txn.pending_wal_state_.reset();
+}
+
+void TransactionManager::WoundOlderConflictHolder(const Transaction& txn,
+                                                  txn_id_t target_holder) {
+  if (target_holder == 0 || target_holder == txn.ID() ||
+      txn.ID() >= target_holder) {
+    return;
+  }
+  bool wounded = false;
+  {
+    std::scoped_lock registry_lock(transaction_table_lock);
+    if (auto found = active_transactions_.find(target_holder);
+        found != active_transactions_.end() && found->second != nullptr) {
+      found->second->Wound();
+      wounded = true;
+    }
+  }
+  if (wounded) {
+    for (VersionShard& other : version_shards_) {
+      if (other.waiter_count.load(std::memory_order_acquire) > 0) {
+        other.write_intent_released.notify_all();
+      }
+    }
+  }
+}
+
+Status TransactionManager::WaitForIntentReleaseLocked(
+    std::unique_lock<std::mutex>& lock, VersionShard& shard, Transaction& txn,
+    const RowPosition& rp, const char* debug_phase, DeadlockPolicy policy,
+    bool check_wait_for_cycle, bool track_wait_for_edge,
+    bool measure_conflicts) {
+  auto holder_id = [&]() -> txn_id_t {
+    const auto found = shard.versions.find(rp);
+    if (found == shard.versions.end() || !found->second.pending) {
+      return 0;
+    }
+    return found->second.pending->owner;
+  };
+  auto available = [&] {
+    if (txn.IsWounded()) {
+      return true;
+    }
+    const txn_id_t owner = holder_id();
+    return owner == 0 || owner == txn.ID();
+  };
+  auto evaluate_holder = [&](txn_id_t holder) -> Status {
+    if (holder == 0 || holder == txn.ID()) {
+      return Status::kSuccess;
+    }
+    const DeadlockPolicy active_policy =
+        check_wait_for_cycle ? GetDeadlockPolicy() : policy;
+    if (active_policy == DeadlockPolicy::kNoWait) {
+      return Status::kConflicts;
+    }
+    if (active_policy == DeadlockPolicy::kWaitDie && txn.ID() > holder) {
+      return Status::kConflicts;
+    }
+    if (active_policy == DeadlockPolicy::kWoundWait) {
+      WoundOlderConflictHolder(txn, holder);
+    }
+    if (check_wait_for_cycle) {
+      std::scoped_lock graph_lock(wait_for_mu_);
+      txn_id_t cursor = holder;
+      for (size_t hops = 0; hops <= wait_for_edges_.size() && cursor != 0;
+           ++hops) {
+        if (cursor == txn.ID()) {
+          return Status::kConflicts;
+        }
+        const auto edge = wait_for_edges_.find(cursor);
+        cursor = edge == wait_for_edges_.end() ? 0 : edge->second.holder;
+      }
+    }
+    return Status::kSuccess;
+  };
+
+  const txn_id_t initial_holder = holder_id();
+  if (const Status st = evaluate_holder(initial_holder);
+      st != Status::kSuccess) {
+    if (measure_conflicts) {
+      write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
+    }
+    txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kConflict);
+    return st;
+  }
+  if (track_wait_for_edge && initial_holder != 0 &&
+      initial_holder != txn.ID()) {
+    AddWaitForEdge(txn.ID(), initial_holder, rp);
+  }
+
+  const auto entry_wait_begin = std::chrono::steady_clock::now();
+  auto wait_begin = entry_wait_begin;
+  auto intent_wait_deadline = wait_begin + GetWriteIntentWaitLimit();
+  ClampDeadlineToStatement(txn, &intent_wait_deadline);
+  txn_id_t observed_holder = initial_holder;
+  const bool progress_reset_disabled = ProgressResetDisabledFromEnv();
+
+  txn.DebugSetPhase(debug_phase);
+  if (!available()) {
+    ShardWaiterGuard waiter_guard(shard);
+    while (!available()) {
+      const txn_id_t current = holder_id();
+      if (current != observed_holder) {
+        observed_holder = current;
+        if (current != 0 && current != txn.ID()) {
+          if (const Status st = evaluate_holder(current);
+              st != Status::kSuccess) {
+            if (track_wait_for_edge) {
+              RemoveWaitForEdge(txn.ID());
+            }
+            if (measure_conflicts) {
+              write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
+            }
+            txn.RecordIntentWaitFailure(
+                Transaction::IntentWaitFailure::kConflict);
+            txn.DebugSetPhase(nullptr);
+            return st;
+          }
+          if (track_wait_for_edge) {
+            AddWaitForEdge(txn.ID(), current, rp);
+          }
+        }
+        if (!progress_reset_disabled) {
+          wait_begin = std::chrono::steady_clock::now();
+          intent_wait_deadline = wait_begin + GetWriteIntentWaitLimit();
+          ClampDeadlineToStatement(txn, &intent_wait_deadline);
+        }
+      }
+      if (const int64_t abort_ns = AbortStartedNs(holder_id()); abort_ns != 0) {
+        const auto abort_tp = std::chrono::steady_clock::time_point(
+            std::chrono::nanoseconds(abort_ns));
+        if (std::chrono::steady_clock::now() - abort_tp >=
+            kHolderAbortGiveupDelay) {
+          if (track_wait_for_edge) {
+            RemoveWaitForEdge(txn.ID());
+          }
+          RecordHolderAbortGiveup();
+          if (measure_conflicts) {
+            write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
+          }
+          txn.RecordIntentWaitFailure(
+              Transaction::IntentWaitFailure::kHolderAborting);
+          txn.DebugSetPhase(nullptr);
+          return Status::kConflicts;
+        }
+      }
+      if (std::chrono::steady_clock::now() >= intent_wait_deadline) {
+        if (const Status st = txn.CheckStatementTimeout();
+            st != Status::kSuccess) {
+          if (track_wait_for_edge) {
+            RemoveWaitForEdge(txn.ID());
+          }
+          txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kTimeout);
+          txn.DebugSetPhase(nullptr);
+          return st;
+        }
+        if (!ExtendIntentDeadlineForDurabilityBarrier(entry_wait_begin,
+                                                      &intent_wait_deadline)) {
+          if (track_wait_for_edge) {
+            RemoveWaitForEdge(txn.ID());
+          }
+          RecordIntentWaitTimeout(txn, rp);
+          if (measure_conflicts) {
+            write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
+          }
+          txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kTimeout);
+          txn.DebugSetPhase(nullptr);
+          return Status::kConflicts;
+        }
+      }
+      ClampDeadlineToStatement(txn, &intent_wait_deadline);
+      shard.write_intent_released.wait_for(lock, kWriteIntentPollInterval);
+    }
+  }
+  if (track_wait_for_edge) {
+    RemoveWaitForEdge(txn.ID());
+  }
+  txn.DebugSetPhase(nullptr);
+  if (txn.IsWounded()) {
+    txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kWounded);
+    return Status::kConflicts;
+  }
+  return Status::kSuccess;
+}
+
+bool TransactionManager::FinishAcquireWriteIntentLocked(
+    std::unique_lock<std::mutex>& lock, VersionShard& shard, Transaction& txn,
+    const RowPosition& rp, std::optional<std::string_view> before) {
+  auto maybe_spill_after_unlock = [&](bool installed_before) {
+    if (!installed_before ||
+        version_payload_resident_bytes_.load(std::memory_order_relaxed) <=
+            EffectiveVersionSpillThresholdBytes()) {
+      return;
+    }
+    lock.unlock();
+    try {
+      MaybeSpillColdVersionPayloads();
+    } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch)
+      // Best-effort spill after intent acquisition; never enter the outer
+      // catch block without holding shard.mutex.
+    }
+  };
+  try {
+    VersionChain& chain = GetOrCreateVersionChain(shard, rp);
+    if (chain.pending) {
+      const bool ours = chain.pending->owner == txn.ID();
+      const bool installed_before =
+          (ours && before && chain.committed.empty())
+              ? InstallBaseBeforeImageLocked(&chain, before)
+              : false;
+      maybe_spill_after_unlock(installed_before);
+      return ours;
+    }
+    const bool installed_before =
+        before && chain.committed.empty()
+            ? InstallBaseBeforeImageLocked(&chain, before)
+            : false;
+    chain.pending = PendingVersion{.owner = txn.ID(),
+                                   .owner_thread = std::this_thread::get_id(),
+                                   .payload = {},
+                                   .staged = false};
+    maybe_spill_after_unlock(installed_before);
+    return true;
+  } catch (const std::bad_alloc&) {
+    if (auto found = shard.versions.find(rp); found != shard.versions.end() &&
+                                              !found->second.pending &&
+                                              found->second.committed.empty()) {
+      shard.versions.erase(found);
+      ForgetVersionChain(rp);
+    }
+    txn.RecordWriteSetFailure(
+        StatusError(StatusCode::kMemoryLimitExceeded,
+                    "out of memory acquiring write intent"));
+    return false;
   }
 }
 
@@ -1238,48 +1498,7 @@ bool TransactionManager::AcquireWriteIntent(
     const auto found = shard.versions.find(rp);
     if (found == shard.versions.end() || !found->second.pending ||
         found->second.pending->owner == txn.ID()) {
-      try {
-        VersionChain& chain = found != shard.versions.end()
-                                  ? found->second
-                                  : GetOrCreateVersionChain(shard, rp);
-        if (chain.pending) {
-          return chain.pending->owner == txn.ID();
-        }
-        const bool installed_before =
-            chain.committed.empty() && before.has_value()
-                ? InstallBaseBeforeImageLocked(&chain, before)
-                : false;
-        chain.pending =
-            PendingVersion{.owner = txn.ID(),
-                           .owner_thread = std::this_thread::get_id(),
-                           .payload = {},
-                           .staged = false};
-        const bool should_spill =
-            installed_before &&
-            version_payload_resident_bytes_.load(std::memory_order_relaxed) >
-                EffectiveVersionSpillThresholdBytes();
-        if (should_spill) {
-          lock.unlock();
-          try {
-            MaybeSpillColdVersionPayloads();
-          } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch)
-            // Best-effort spill after intent acquisition; never enter the outer
-            // catch block without holding shard.mutex.
-          }
-        }
-        return true;
-      } catch (const std::bad_alloc&) {
-        if (auto cleanup = shard.versions.find(rp);
-            cleanup != shard.versions.end() && !cleanup->second.pending &&
-            cleanup->second.committed.empty()) {
-          shard.versions.erase(cleanup);
-          ForgetVersionChain(rp);
-        }
-        txn.RecordWriteSetFailure(
-            StatusError(StatusCode::kMemoryLimitExceeded,
-                        "out of memory acquiring write intent"));
-        return false;
-      }
+      return FinishAcquireWriteIntentLocked(lock, shard, txn, rp, before);
     }
     if (measure) {
       write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
@@ -1292,84 +1511,6 @@ bool TransactionManager::AcquireWriteIntent(
     return found == shard.versions.end() || !found->second.pending ||
            found->second.pending->owner == txn.ID();
   };
-  auto holder_id = [&]() -> txn_id_t {
-    const auto found = shard.versions.find(rp);
-    if (found == shard.versions.end() || !found->second.pending) {
-      return 0;
-    }
-    return found->second.pending->owner;
-  };
-  // Wait-clock state for the loops below, with PROGRESS RESET. A contended
-  // hot row legitimately queues several waiters (TPC-C delivery: every
-  // transaction in a district deletes the SAME oldest new_order row), and a
-  // queued waiter must not hit the escape hatch just because its queue is
-  // deep: every HANDOVER of the intent -- the holder we entered on commits or
-  // aborts and someone else takes over -- is progress, so both the
-  // escape-hatch deadline and the holder-abort grace restart from the
-  // handover. A single holder that never moves still trips the hatch exactly
-  // as before, which is the latch-cycle protection the limit exists for.
-  const auto entry_wait_begin = std::chrono::steady_clock::now();
-  auto wait_begin = entry_wait_begin;
-  auto intent_wait_deadline = wait_begin + GetWriteIntentWaitLimit();
-  // Honor a shorter statement deadline so a timed-out statement does not
-  // block for the full write-intent wait limit.
-  if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
-    const auto stmt_tp =
-        std::chrono::steady_clock::time_point(std::chrono::nanoseconds(sd));
-    if (stmt_tp < intent_wait_deadline) {
-      intent_wait_deadline = stmt_tp;
-    }
-  }
-  txn_id_t observed_holder = holder_id();
-  // The holder has been unwinding for kHolderAbortGiveupDelay without
-  // finishing: a live abort releases its intents in far less time, so this
-  // abort is stuck -- typically on the page latch THIS waiter holds -- and
-  // waiting longer only rides the multi-second escape hatch. Anchor the grace
-  // window to the holder's actual abort-start timestamp (not wait_begin) so a
-  // waiter that already waited >250ms for a live holder does not abandon it the
-  // instant it begins a clean abort.
-  auto holder_abort_stuck = [&] {
-    const int64_t abort_ns = AbortStartedNs(holder_id());
-    if (abort_ns == 0) {
-      return false;
-    }
-    const auto abort_tp = std::chrono::steady_clock::time_point(
-        std::chrono::nanoseconds(abort_ns));
-    return std::chrono::steady_clock::now() - abort_tp >=
-           kHolderAbortGiveupDelay;
-  };
-  // A handover happened since we last looked: restart both clocks.
-  // TINYLAMB_INTENT_NO_PROGRESS_RESET=1 restores the entry-time deadline
-  // (diagnostic A/B: the escape hatch then counts wall clock from the first
-  // wait, aborting deep-but-moving queues).
-  const bool progress_reset_disabled = ProgressResetDisabledFromEnv();
-  auto check_holder_progress = [&]() -> bool {
-    const txn_id_t current = holder_id();
-    if (current != observed_holder) {
-      observed_holder = current;
-      if (policy == DeadlockPolicy::kDeadlockDetect && current != 0 &&
-          current != txn.ID()) {
-        AddWaitForEdge(txn.ID(), current, rp);
-      }
-      if (!progress_reset_disabled) {
-        wait_begin = std::chrono::steady_clock::now();
-        intent_wait_deadline = wait_begin + GetWriteIntentWaitLimit();
-        if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
-          const auto stmt_tp = std::chrono::steady_clock::time_point(
-              std::chrono::nanoseconds(sd));
-          if (stmt_tp < intent_wait_deadline) {
-            intent_wait_deadline = stmt_tp;
-          }
-        }
-      }
-      return true;
-    }
-    return false;
-  };
-  // Wait path: apply the configured deadlock policy.
-  // Only claim a bounded waiter slot when the intent is actually contended;
-  // if all waiter slots are occupied, fail fast to keep server worker pools
-  // from starving intent holders' COMMIT/ROLLBACK tasks.
   IntentWaiterSlotGuard waiter_slot(this, !available_for_self());
   if (!available_for_self() && !waiter_slot.Acquired()) {
     if (measure) {
@@ -1378,418 +1519,50 @@ bool TransactionManager::AcquireWriteIntent(
     txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kConflict);
     return false;
   }
-  switch (policy) {
-    case DeadlockPolicy::kLegacy: {
-      // Pre-policy behavior: wait up to 5ms, then give up. Used for
-      // benchmarks that do not want victim selection to influence results.
-      auto available = [&] {
-        const auto found = shard.versions.find(rp);
-        return found == shard.versions.end() || !found->second.pending ||
-               found->second.pending->owner == txn.ID() || txn.IsWounded();
-      };
-      if (!available()) {
-        if (const Status st = txn.CheckStatementTimeout();
-            st != Status::kSuccess) {
-          if (measure) {
-            write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
-          }
-          txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kTimeout);
-          txn.RecordWriteSetFailure(st);
-          return false;
-        }
-        ShardWaiterGuard waiter_guard(shard);
-        if (!shard.write_intent_released.wait_for(
-                lock, std::chrono::milliseconds(5), available)) {
-          if (measure) {
-            write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
-          }
-          txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kTimeout);
-          if (const Status st2 = txn.CheckStatementTimeout();
-              st2 != Status::kSuccess) {
-            txn.RecordWriteSetFailure(st2);
-          }
-          return false;
-        }
-      }
-      if (txn.IsWounded()) {
-        txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kWounded);
-        return false;
-      }
-      break;
-    }
-    case DeadlockPolicy::kWaitDie: {
-      // If we (the waiter) are younger than the holder, wait-die says we
-      // must die.  We never wound a younger holder; we just refuse to wait
-      // and let the caller abort us. This bounds wait-queue length to a
-      // single older waiter per row and is deadlock-free by construction.
-      const txn_id_t current_holder = holder_id();
-      if (current_holder != 0 && current_holder != txn.ID() &&
-          txn.ID() > current_holder) {
+  if (policy == DeadlockPolicy::kLegacy) {
+    auto available = [&] { return available_for_self() || txn.IsWounded(); };
+    if (!available()) {
+      if (const Status st = txn.CheckStatementTimeout();
+          st != Status::kSuccess) {
         if (measure) {
           write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
         }
-        txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kConflict);
+        txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kTimeout);
+        txn.RecordWriteSetFailure(st);
         return false;
       }
-      auto available = [&] {
-        if (txn.IsWounded()) {
-          return true;
+      ShardWaiterGuard waiter_guard(shard);
+      if (!shard.write_intent_released.wait_for(
+              lock, std::chrono::milliseconds(5), available)) {
+        if (measure) {
+          write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
         }
-        const auto found = shard.versions.find(rp);
-        if (found == shard.versions.end() || !found->second.pending) {
-          return true;
+        txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kTimeout);
+        if (const Status st2 = txn.CheckStatementTimeout();
+            st2 != Status::kSuccess) {
+          txn.RecordWriteSetFailure(st2);
         }
-        if (found->second.pending->owner == txn.ID()) {
-          return true;
-        }
-        return false;  // Only let the wait continue while the holder is older
-                       // (already checked) or gone. Re-check on each wake.
-      };
-      // Bounded wait: see kWriteIntentPollInterval for why a plain,
-      // unbounded wait() could sleep through a cross-shard wound forever.
-      txn.DebugSetPhase("intent-wait");
-      if (!available()) {
-        ShardWaiterGuard waiter_guard(shard);
-        while (!available()) {
-          if (check_holder_progress() && observed_holder != 0 &&
-              observed_holder != txn.ID() && txn.ID() > observed_holder) {
-            // A handover installed an older holder while we waited: re-evaluate
-            // Wait-Die so a younger waiter never waits on an older holder.
-            if (measure) {
-              write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
-            }
-            txn.RecordIntentWaitFailure(
-                Transaction::IntentWaitFailure::kConflict);
-            txn.DebugSetPhase(nullptr);
-            return false;
-          }
-          // The holder started aborting: its undo walk may need the page
-          // latch THIS waiter holds, and its write is about to roll back, so
-          // waiting is pointless and possibly a latch cycle. Give up at once.
-          // Re-derive the owner: after a release the wait would continue only
-          // against a NEW older holder, whose abort we must also catch.
-          if (holder_abort_stuck()) {
-            RecordHolderAbortGiveup();
-            if (measure) {
-              write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
-            }
-            txn.RecordIntentWaitFailure(
-                Transaction::IntentWaitFailure::kHolderAborting);
-            txn.DebugSetPhase(nullptr);
-            return false;
-          }
-          const auto now = std::chrono::steady_clock::now();
-          if (now >= intent_wait_deadline) {
-            if (const Status st = txn.CheckStatementTimeout();
-                st != Status::kSuccess) {
-              txn.RecordWriteSetFailure(st);
-              txn.RecordIntentWaitFailure(
-                  Transaction::IntentWaitFailure::kTimeout);
-              txn.DebugSetPhase(nullptr);
-              return false;
-            }
-            if (!ExtendIntentDeadlineForDurabilityBarrier(
-                    entry_wait_begin, &intent_wait_deadline)) {
-              // Latch-cycle escape hatch: the holder may be a transaction whose
-              // abort walk needs the page latch THIS waiter holds (page ops run
-              // exclusively latched). Giving up unwinds us, releases the latch,
-              // and lets the holder's AbortVersions make progress.
-              RecordIntentWaitTimeout(txn, rp);
-              if (measure) {
-                write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
-              }
-              txn.RecordIntentWaitFailure(
-                  Transaction::IntentWaitFailure::kTimeout);
-              return false;
-            }
-          }
-          if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
-            const auto stmt_tp = std::chrono::steady_clock::time_point(
-                std::chrono::nanoseconds(sd));
-            if (stmt_tp < intent_wait_deadline) {
-              intent_wait_deadline = stmt_tp;
-            }
-          }
-          shard.write_intent_released.wait_for(lock, kWriteIntentPollInterval);
-        }
-      }
-      if (txn.IsWounded()) {
-        txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kWounded);
-        txn.DebugSetPhase(nullptr);
         return false;
       }
-      break;
     }
-    case DeadlockPolicy::kWoundWait: {
-      // Older arriving transaction preempts a younger holder. We mark the
-      // younger holder as wounded; the holder's next AcquireWriteIntent will
-      // observe the wound and the executor will unwind. This is the classic
-      // preemptive scheme and is well-suited to short TPC-C critical
-      // sections where the wounded transaction has barely started.
-      auto wound_holder = [&](txn_id_t target_holder) {
-        if (target_holder == 0 || target_holder == txn.ID() ||
-            txn.ID() >= target_holder) {
-          return;
-        }
-        // Find the holder's Transaction* and wound it. The active registry
-        // is the only place that holds the live pointer.
-        bool wounded = false;
-        {
-          std::scoped_lock registry_lock(transaction_table_lock);
-          auto found = active_transactions_.find(target_holder);
-          if (found != active_transactions_.end() && found->second != nullptr) {
-            found->second->Wound();
-            wounded = true;
-          }
-        }
-        // Nudge active shard waiters after releasing transaction_table_lock.
-        if (wounded) {
-          for (VersionShard& other : version_shards_) {
-            if (other.waiter_count.load(std::memory_order_acquire) > 0) {
-              other.write_intent_released.notify_all();
-            }
-          }
-        }
-      };
-      wound_holder(holder_id());
-      auto available = [&] {
-        if (txn.IsWounded()) {
-          return true;
-        }
-        const auto found = shard.versions.find(rp);
-        if (found == shard.versions.end() || !found->second.pending) {
-          return true;
-        }
-        if (found->second.pending->owner == txn.ID()) {
-          return true;
-        }
-        return false;
-      };
-      // Bounded wait: see kWriteIntentPollInterval for why a plain,
-      // unbounded wait() could sleep through a cross-shard wound forever.
-      txn.DebugSetPhase("intent-wait");
-      if (!available()) {
-        ShardWaiterGuard waiter_guard(shard);
-        while (!available()) {
-          if (check_holder_progress()) {
-            // A handover installed a new holder while we waited: if the new
-            // holder is younger than us, wound it too so Wound-Wait stays
-            // deadlock-free across handovers.
-            wound_holder(observed_holder);
-          }
-          // Holder aborting: see the kWaitDie branch. The holder id can move
-          // while we wait only after the intent is released (which makes
-          // available() true), so checking the entry holder is sufficient.
-          if (holder_abort_stuck()) {
-            RecordHolderAbortGiveup();
-            if (measure) {
-              write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
-            }
-            txn.RecordIntentWaitFailure(
-                Transaction::IntentWaitFailure::kHolderAborting);
-            txn.DebugSetPhase(nullptr);
-            return false;
-          }
-          const auto now = std::chrono::steady_clock::now();
-          if (now >= intent_wait_deadline) {
-            if (const Status st = txn.CheckStatementTimeout();
-                st != Status::kSuccess) {
-              txn.RecordWriteSetFailure(st);
-              txn.RecordIntentWaitFailure(
-                  Transaction::IntentWaitFailure::kTimeout);
-              txn.DebugSetPhase(nullptr);
-              return false;
-            }
-            if (!ExtendIntentDeadlineForDurabilityBarrier(
-                    entry_wait_begin, &intent_wait_deadline)) {
-              // Latch-cycle escape hatch: see the kWaitDie branch.
-              RecordIntentWaitTimeout(txn, rp);
-              if (measure) {
-                write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
-              }
-              txn.RecordIntentWaitFailure(
-                  Transaction::IntentWaitFailure::kTimeout);
-              return false;
-            }
-          }
-          if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
-            const auto stmt_tp = std::chrono::steady_clock::time_point(
-                std::chrono::nanoseconds(sd));
-            if (stmt_tp < intent_wait_deadline) {
-              intent_wait_deadline = stmt_tp;
-            }
-          }
-          shard.write_intent_released.wait_for(lock, kWriteIntentPollInterval);
-        }
-      }
-      if (txn.IsWounded()) {
-        txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kWounded);
-        txn.DebugSetPhase(nullptr);
-        return false;
-      }
-      break;
+    if (txn.IsWounded()) {
+      txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kWounded);
+      return false;
     }
-    case DeadlockPolicy::kDeadlockDetect: {
-      // Bounded, detector-assisted waiting.  Register a wait-for edge so the
-      // background detector can break any cycle it finds. The detector
-      // either wounds this transaction (Wound()) or removes the edge when
-      // the holder moves on.
-      const txn_id_t current_holder = holder_id();
-      if (current_holder != 0 && current_holder != txn.ID()) {
-        // AddWaitForEdge wakes the detector under the cv mutex; a new edge
-        // may have created a cycle.
-        AddWaitForEdge(txn.ID(), current_holder, rp);
+  } else if (policy != DeadlockPolicy::kNoWait) {
+    const Status st = WaitForIntentReleaseLocked(
+        lock, shard, txn, rp, "intent-wait", policy,
+        /*check_wait_for_cycle=*/false,
+        /*track_wait_for_edge=*/policy == DeadlockPolicy::kDeadlockDetect,
+        /*measure_conflicts=*/measure);
+    if (st != Status::kSuccess) {
+      if (st != Status::kConflicts) {
+        txn.RecordWriteSetFailure(st);
       }
-      auto available = [&] {
-        if (txn.IsWounded()) {
-          return true;
-        }
-        const auto found = shard.versions.find(rp);
-        if (found == shard.versions.end() || !found->second.pending) {
-          return true;
-        }
-        if (found->second.pending->owner == txn.ID()) {
-          return true;
-        }
-        return false;
-      };
-      // Bounded wait: see kWriteIntentPollInterval for why a plain,
-      // unbounded wait() could sleep through a cross-shard wound forever.
-      txn.DebugSetPhase("intent-wait");
-      if (!available()) {
-        ShardWaiterGuard waiter_guard(shard);
-        while (!available()) {
-          check_holder_progress();
-          // Holder aborting: see the kWaitDie branch. Re-derive the owner so
-          // a chain whose intent moved to another pending writer (only after
-          // a release we would have observed) still resolves promptly. The
-          // wait-for edge registered at entry must go with us: a stale edge
-          // would let the detector build cycles out of dead waits.
-          if (holder_abort_stuck()) {
-            RemoveWaitForEdge(txn.ID());
-            RecordHolderAbortGiveup();
-            if (measure) {
-              write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
-            }
-            txn.RecordIntentWaitFailure(
-                Transaction::IntentWaitFailure::kHolderAborting);
-            txn.DebugSetPhase(nullptr);
-            return false;
-          }
-          const auto now = std::chrono::steady_clock::now();
-          if (now >= intent_wait_deadline) {
-            if (const Status st = txn.CheckStatementTimeout();
-                st != Status::kSuccess) {
-              RemoveWaitForEdge(txn.ID());
-              txn.RecordWriteSetFailure(st);
-              txn.RecordIntentWaitFailure(
-                  Transaction::IntentWaitFailure::kTimeout);
-              txn.DebugSetPhase(nullptr);
-              return false;
-            }
-            if (!ExtendIntentDeadlineForDurabilityBarrier(
-                    entry_wait_begin, &intent_wait_deadline)) {
-              // Latch-cycle escape hatch: see the kWaitDie branch. The wait-for
-              // edge is moot once we give up.
-              RemoveWaitForEdge(txn.ID());
-              RecordIntentWaitTimeout(txn, rp);
-              if (measure) {
-                write_intent_conflicts_.fetch_add(1, std::memory_order_relaxed);
-              }
-              txn.RecordIntentWaitFailure(
-                  Transaction::IntentWaitFailure::kTimeout);
-              return false;
-            }
-          }
-          if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
-            const auto stmt_tp = std::chrono::steady_clock::time_point(
-                std::chrono::nanoseconds(sd));
-            if (stmt_tp < intent_wait_deadline) {
-              intent_wait_deadline = stmt_tp;
-            }
-          }
-          shard.write_intent_released.wait_for(lock, kWriteIntentPollInterval);
-        }
-      }
-      // Whether we got the lock or were wounded, our wait-for edge is moot.
-      RemoveWaitForEdge(txn.ID());
-      if (txn.IsWounded()) {
-        txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kWounded);
-        txn.DebugSetPhase(nullptr);
-        return false;
-      }
-      break;
+      return false;
     }
-    case DeadlockPolicy::kNoWait:
-      // Unreachable: kNoWait takes the try-lock path above.
-      break;
   }
-  txn.DebugSetPhase(nullptr);
-  try {
-    VersionChain& chain = GetOrCreateVersionChain(shard, rp);
-    if (chain.pending) {
-      const bool ours = chain.pending->owner == txn.ID();
-      // The write set may have pre-reserved this intent without a
-      // before-image (TryAddWriteSet); the actual update now supplies one.
-      // Install it so concurrent snapshots keep reading the pre-update value
-      // instead of falling back to the (soon overwritten) heap image.
-      const bool installed_before =
-          (ours && before && chain.committed.empty())
-              ? InstallBaseBeforeImageLocked(&chain, before)
-              : false;
-      const bool should_spill =
-          installed_before &&
-          version_payload_resident_bytes_.load(std::memory_order_relaxed) >
-              EffectiveVersionSpillThresholdBytes();
-      if (should_spill) {
-        lock.unlock();
-        try {
-          MaybeSpillColdVersionPayloads();
-        } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch)
-          // Best-effort spill after intent acquisition; never enter the outer
-          // catch block without holding shard.mutex.
-        }
-      }
-      return ours;
-    }
-    // Strict write locking: a conflicting writer waits, then evaluates against
-    // the latest physical row after reserving its own unstaged intent. This is
-    // the TPC-C isolation behavior (T2 waits and completes), not SI's
-    // first-updater-wins abort.
-    const bool installed_before =
-        before && chain.committed.empty()
-            ? InstallBaseBeforeImageLocked(&chain, before)
-            : false;
-    chain.pending = PendingVersion{.owner = txn.ID(),
-                                   .owner_thread = std::this_thread::get_id(),
-                                   .payload = {},
-                                   .staged = false};
-    const bool should_spill =
-        installed_before &&
-        version_payload_resident_bytes_.load(std::memory_order_relaxed) >
-            EffectiveVersionSpillThresholdBytes();
-    if (should_spill) {
-      lock.unlock();
-      try {
-        MaybeSpillColdVersionPayloads();
-      } catch (const std::bad_alloc&) {  // NOLINT(bugprone-empty-catch)
-        // Best-effort spill after intent acquisition; never enter the outer
-        // catch block without holding shard.mutex.
-      }
-    }
-    return true;
-  } catch (const std::bad_alloc&) {
-    if (auto found = shard.versions.find(rp); found != shard.versions.end() &&
-                                              !found->second.pending &&
-                                              found->second.committed.empty()) {
-      shard.versions.erase(found);
-      ForgetVersionChain(rp);
-    }
-    txn.RecordWriteSetFailure(
-        StatusError(StatusCode::kMemoryLimitExceeded,
-                    "out of memory acquiring write intent"));
-    return false;
-  }
+  return FinishAcquireWriteIntentLocked(lock, shard, txn, rp, before);
 }
 
 bool TransactionManager::HasForeignWriteIntent(const Transaction& txn,
@@ -1828,21 +1601,16 @@ Status TransactionManager::WaitForRowWriteIntent(Transaction& txn,
     txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kWounded);
     return Status::kConflicts;
   }
-  if (GetDeadlockPolicy() == DeadlockPolicy::kNoWait) {
+  const DeadlockPolicy policy = GetDeadlockPolicy();
+  if (policy == DeadlockPolicy::kNoWait) {
     txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kConflict);
     return Status::kConflicts;
   }
   VersionShard& shard = version_shards_[VersionShardIndex(rp)];
   std::unique_lock lock(shard.mutex);
-  auto holder_id = [&]() -> txn_id_t {
-    const auto found = shard.versions.find(rp);
-    if (found == shard.versions.end() || !found->second.pending) {
-      return 0;
-    }
-    return found->second.pending->owner;
-  };
-  const txn_id_t initial_holder = holder_id();
-  if (initial_holder == 0 || initial_holder == txn.ID()) {
+  const auto found = shard.versions.find(rp);
+  if (found == shard.versions.end() || !found->second.pending ||
+      found->second.pending->owner == txn.ID()) {
     return Status::kSuccess;
   }
   IntentWaiterSlotGuard waiter_slot(this, true);
@@ -1850,172 +1618,14 @@ Status TransactionManager::WaitForRowWriteIntent(Transaction& txn,
     txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kConflict);
     return Status::kConflicts;
   }
-  {
-    const auto found = shard.versions.find(rp);
-    if (found != shard.versions.end() && found->second.pending &&
-        found->second.pending->owner_thread == std::this_thread::get_id()) {
-      txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kConflict);
-      return Status::kDuplicates;
-    }
-  }
-  auto wound_holder = [&](txn_id_t target_holder) {
-    if (target_holder == 0 || target_holder == txn.ID() ||
-        txn.ID() >= target_holder) {
-      return;
-    }
-    bool wounded = false;
-    {
-      std::scoped_lock registry_lock(transaction_table_lock);
-      auto found = active_transactions_.find(target_holder);
-      if (found != active_transactions_.end() && found->second != nullptr) {
-        found->second->Wound();
-        wounded = true;
-      }
-    }
-    if (wounded) {
-      for (VersionShard& other : version_shards_) {
-        if (other.waiter_count.load(std::memory_order_acquire) > 0) {
-          other.write_intent_released.notify_all();
-        }
-      }
-    }
-  };
-  auto evaluate_holder_policy_and_cycle = [&](txn_id_t holder) -> Status {
-    if (holder == 0 || holder == txn.ID()) {
-      return Status::kSuccess;
-    }
-    const DeadlockPolicy policy = GetDeadlockPolicy();
-    if (policy == DeadlockPolicy::kNoWait) {
-      return Status::kConflicts;
-    }
-    if (policy == DeadlockPolicy::kWaitDie && txn.ID() > holder) {
-      return Status::kConflicts;
-    }
-    if (policy == DeadlockPolicy::kWoundWait && txn.ID() < holder) {
-      wound_holder(holder);
-    }
-    std::scoped_lock graph_lock(wait_for_mu_);
-    txn_id_t cursor = holder;
-    for (size_t hops = 0; hops <= wait_for_edges_.size() && cursor != 0;
-         ++hops) {
-      if (cursor == txn.ID()) {
-        return Status::kConflicts;
-      }
-      const auto edge = wait_for_edges_.find(cursor);
-      cursor = edge == wait_for_edges_.end() ? 0 : edge->second.holder;
-    }
-    return Status::kSuccess;
-  };
-  if (const Status st = evaluate_holder_policy_and_cycle(initial_holder);
-      st != Status::kSuccess) {
+  if (found->second.pending->owner_thread == std::this_thread::get_id()) {
     txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kConflict);
-    return st;
+    return Status::kDuplicates;
   }
-  AddWaitForEdge(txn.ID(), initial_holder, rp);
-  const auto entry_wait_begin = std::chrono::steady_clock::now();
-  auto wait_begin = entry_wait_begin;
-  auto intent_wait_deadline = wait_begin + GetWriteIntentWaitLimit();
-  if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
-    const auto stmt_tp =
-        std::chrono::steady_clock::time_point(std::chrono::nanoseconds(sd));
-    if (stmt_tp < intent_wait_deadline) {
-      intent_wait_deadline = stmt_tp;
-    }
-  }
-  txn_id_t observed_holder = initial_holder;
-  auto available = [&] {
-    if (txn.IsWounded()) {
-      return true;
-    }
-    const auto found = shard.versions.find(rp);
-    if (found == shard.versions.end() || !found->second.pending) {
-      return true;
-    }
-    return found->second.pending->owner == txn.ID();
-  };
-  const bool progress_reset_disabled = ProgressResetDisabledFromEnv();
-  txn.DebugSetPhase("unique-intent-wait");
-  if (!available()) {
-    ShardWaiterGuard waiter_guard(shard);
-    while (!available()) {
-      const txn_id_t current = holder_id();
-      if (current != observed_holder) {
-        observed_holder = current;
-        if (current != 0 && current != txn.ID()) {
-          if (const Status st = evaluate_holder_policy_and_cycle(current);
-              st != Status::kSuccess) {
-            RemoveWaitForEdge(txn.ID());
-            txn.RecordIntentWaitFailure(
-                Transaction::IntentWaitFailure::kConflict);
-            txn.DebugSetPhase(nullptr);
-            return st;
-          }
-          AddWaitForEdge(txn.ID(), current, rp);
-        }
-        if (!progress_reset_disabled) {
-          wait_begin = std::chrono::steady_clock::now();
-          intent_wait_deadline = wait_begin + GetWriteIntentWaitLimit();
-          if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
-            const auto stmt_tp = std::chrono::steady_clock::time_point(
-                std::chrono::nanoseconds(sd));
-            if (stmt_tp < intent_wait_deadline) {
-              intent_wait_deadline = stmt_tp;
-            }
-          }
-        }
-      }
-      // Same latch-cycle escape as the AcquireWriteIntent loops: if the
-      // holder has been aborting for the grace delay (measured from when the
-      // holder actually started aborting), it is stuck on a latch this waiter
-      // holds. Give up now instead of riding the 5s/60s hatch.
-      if (const int64_t abort_ns = AbortStartedNs(holder_id()); abort_ns != 0) {
-        const auto abort_tp = std::chrono::steady_clock::time_point(
-            std::chrono::nanoseconds(abort_ns));
-        if (std::chrono::steady_clock::now() - abort_tp >=
-            kHolderAbortGiveupDelay) {
-          RecordHolderAbortGiveup();
-          RemoveWaitForEdge(txn.ID());
-          txn.RecordIntentWaitFailure(
-              Transaction::IntentWaitFailure::kHolderAborting);
-          txn.DebugSetPhase(nullptr);
-          return Status::kConflicts;
-        }
-      }
-      const auto now = std::chrono::steady_clock::now();
-      if (now >= intent_wait_deadline) {
-        if (const Status st = txn.CheckStatementTimeout();
-            st != Status::kSuccess) {
-          RemoveWaitForEdge(txn.ID());
-          txn.DebugSetPhase(nullptr);
-          txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kTimeout);
-          return st;
-        }
-        if (!ExtendIntentDeadlineForDurabilityBarrier(entry_wait_begin,
-                                                      &intent_wait_deadline)) {
-          RemoveWaitForEdge(txn.ID());
-          txn.DebugSetPhase(nullptr);
-          RecordIntentWaitTimeout(txn, rp);
-          txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kTimeout);
-          return Status::kConflicts;
-        }
-      }
-      if (const int64_t sd = txn.StatementDeadlineNs(); sd != 0) {
-        const auto stmt_tp =
-            std::chrono::steady_clock::time_point(std::chrono::nanoseconds(sd));
-        if (stmt_tp < intent_wait_deadline) {
-          intent_wait_deadline = stmt_tp;
-        }
-      }
-      shard.write_intent_released.wait_for(lock, kWriteIntentPollInterval);
-    }
-  }
-  RemoveWaitForEdge(txn.ID());
-  txn.DebugSetPhase(nullptr);
-  if (txn.IsWounded()) {
-    txn.RecordIntentWaitFailure(Transaction::IntentWaitFailure::kWounded);
-    return Status::kConflicts;
-  }
-  return Status::kSuccess;
+  return WaitForIntentReleaseLocked(
+      lock, shard, txn, rp, "unique-intent-wait", policy,
+      /*check_wait_for_cycle=*/true, /*track_wait_for_edge=*/true,
+      /*measure_conflicts=*/false);
 }
 
 Status TransactionManager::WaitForWalDurable(lsn_t lsn) {
@@ -2312,9 +1922,10 @@ TransactionRuntimeStats TransactionManager::RuntimeStats() const {
   };
 }
 
-StatusOr<std::optional<std::string>> TransactionManager::ReadVersion(
+StatusOr<std::optional<std::string>> TransactionManager::ReadVersionImpl(
     const Transaction& txn, const RowPosition& rp,
-    std::optional<std::string_view> physical, bool resolve_head) const {
+    std::optional<std::string_view> physical, bool resolve_head,
+    bool latest_only) const {
   if (fail_stop_.load(std::memory_order_acquire)) {
     return StatusError(StatusCode::kIOError,
                        "transaction manager is fail-stopped");
@@ -2323,115 +1934,6 @@ StatusOr<std::optional<std::string>> TransactionManager::ReadVersion(
   // page shard is chain-free. Read-write transactions always inspect the
   // authoritative row chain so a concurrent worker cannot miss the owner's
   // just-published pending version during the map/count update window.
-  if (txn.IsReadOnly() && physical &&
-      page_chain_counts_[PageChainShardIndex(rp.page_id)].value.load(
-          std::memory_order_acquire) == 0) {
-    return std::optional<std::string>();
-  }
-  struct SpilledReadRequest {
-    bool active{false};
-    std::shared_ptr<const SpilledVersionSegment> segment;
-    uint64_t offset{0};
-    uint32_t length{0};
-    uint32_t crc32{0};
-  };
-  auto resolve_payload = [](const VersionPayload& payload,
-                            std::unique_lock<std::mutex>* lock,
-                            SpilledReadRequest* spilled_req)
-      -> StatusOr<std::optional<std::string>> {
-    if (!payload.has_value) {
-      return Status::kNotExists;
-    }
-    if (!payload.spilled) {
-      try {
-        return std::optional<std::string>(payload.inline_data);
-      } catch (const std::bad_alloc&) {
-        return Status::kMemoryLimitExceeded;
-      }
-    }
-    spilled_req->active = true;
-    spilled_req->segment = payload.spilled_segment;
-    spilled_req->offset = payload.spill_offset;
-    spilled_req->length = payload.spill_length;
-    spilled_req->crc32 = payload.spill_crc32;
-    lock->unlock();
-    return std::optional<std::string>();
-  };
-
-  SpilledReadRequest spilled_req;
-  {
-    VersionShard& shard = version_shards_[VersionShardIndex(rp)];
-    std::unique_lock<std::mutex> lock(shard.mutex);
-    const auto found = shard.versions.find(rp);
-    if (found == shard.versions.end()) {
-      if (!physical) {
-        return Status::kNotExists;
-      }
-      // nullopt = the latched page image is the authoritative version; the
-      // caller may serve a view of it instead of copying the row body per
-      // read (a full scan of chain-bearing pages otherwise pays one string
-      // allocation + copy per row for a value equal to the image it holds).
-      return std::optional<std::string>();
-    }
-    const VersionChain& chain = found->second;
-    if (chain.pending && chain.pending->owner == txn.ID() &&
-        chain.pending->staged) {
-      auto res = resolve_payload(chain.pending->payload, &lock, &spilled_req);
-      if (!spilled_req.active) {
-        return res;
-      }
-    } else if (chain.committed.empty()) {
-      // An empty committed list means the chain carries no snapshot-relevant
-      // version: fall back to the authoritative physical heap image.
-      if (!physical) {
-        return Status::kNotExists;
-      }
-      return std::optional<std::string>();
-    } else if (resolve_head && chain.pending &&
-               chain.pending->owner == txn.ID()) {
-      const CommittedVersion& latest = chain.committed.back();
-      // D4 (docs/design.md): a writer reading a predecessor's committed
-      // result depends on that commit's durability.
-      if (latest.commit_lsn != 0) {
-        txn.RecordDurabilityDependence(latest.commit_lsn);
-      }
-      auto res = resolve_payload(latest.payload, &lock, &spilled_req);
-      if (!spilled_req.active) {
-        return res;
-      }
-    } else {
-      bool matched = false;
-      StatusOr<std::optional<std::string>> matched_res = Status::kNotExists;
-      for (const auto& version : std::ranges::reverse_view(chain.committed)) {
-        if (version.begin_ts <= txn.SnapshotTimestamp() &&
-            txn.SnapshotTimestamp() < version.end_ts) {
-          if (version.commit_lsn != 0) {
-            txn.RecordDurabilityDependence(version.commit_lsn);
-          }
-          matched_res = resolve_payload(version.payload, &lock, &spilled_req);
-          matched = true;
-          break;
-        }
-      }
-      if (!matched) {
-        return Status::kNotExists;
-      }
-      if (!spilled_req.active) {
-        return matched_res;
-      }
-    }
-  }
-  return ReadSpilledVersionPayload(spilled_req.segment, spilled_req.offset,
-                                   spilled_req.length, spilled_req.crc32);
-}
-
-StatusOr<std::optional<std::string>> TransactionManager::ReadLatestVersion(
-    const Transaction& txn, const RowPosition& rp,
-    std::optional<std::string_view> physical) const {
-  if (fail_stop_.load(std::memory_order_acquire)) {
-    return StatusError(StatusCode::kIOError,
-                       "transaction manager is fail-stopped");
-  }
   if (txn.IsReadOnly() && physical &&
       page_chain_counts_[PageChainShardIndex(rp.page_id)].value.load(
           std::memory_order_acquire) == 0) {
@@ -2456,17 +1958,32 @@ StatusOr<std::optional<std::string>> TransactionManager::ReadLatestVersion(
     if (chain.pending && chain.pending->owner == txn.ID() &&
         chain.pending->staged) {
       selected = &chain.pending->payload;
-    } else if (!chain.committed.empty()) {
+    } else if (chain.committed.empty()) {
+      if (!physical) {
+        return Status::kNotExists;
+      }
+      return std::optional<std::string>();
+    } else if (latest_only || (resolve_head && chain.pending &&
+                               chain.pending->owner == txn.ID())) {
       const CommittedVersion& latest = chain.committed.back();
       if (latest.commit_lsn != 0) {
         txn.RecordDurabilityDependence(latest.commit_lsn);
       }
       selected = &latest.payload;
     } else {
-      if (!physical) {
+      for (const auto& version : std::ranges::reverse_view(chain.committed)) {
+        if (version.begin_ts <= txn.SnapshotTimestamp() &&
+            txn.SnapshotTimestamp() < version.end_ts) {
+          if (version.commit_lsn != 0) {
+            txn.RecordDurabilityDependence(version.commit_lsn);
+          }
+          selected = &version.payload;
+          break;
+        }
+      }
+      if (selected == nullptr) {
         return Status::kNotExists;
       }
-      return std::optional<std::string>();
     }
     if (!selected->has_value) {
       return Status::kNotExists;
@@ -2485,6 +2002,20 @@ StatusOr<std::optional<std::string>> TransactionManager::ReadLatestVersion(
   }
   return ReadSpilledVersionPayload(spilled_seg, spill_offset, spill_length,
                                    spill_crc32);
+}
+
+StatusOr<std::optional<std::string>> TransactionManager::ReadVersion(
+    const Transaction& txn, const RowPosition& rp,
+    std::optional<std::string_view> physical, bool resolve_head) const {
+  return ReadVersionImpl(txn, rp, physical, resolve_head,
+                         /*latest_only=*/false);
+}
+
+StatusOr<std::optional<std::string>> TransactionManager::ReadLatestVersion(
+    const Transaction& txn, const RowPosition& rp,
+    std::optional<std::string_view> physical) const {
+  return ReadVersionImpl(txn, rp, physical, /*resolve_head=*/false,
+                         /*latest_only=*/true);
 }
 
 bool TransactionManager::HasVersionChain(const RowPosition& rp) const {
@@ -3010,6 +2541,45 @@ uint32_t* FindTlsGateCount(const std::shared_mutex* m) {
   }
   return nullptr;
 }
+
+template <size_t N, typename ShardsArray>
+struct ShardNotifyBatcher {
+  explicit ShardNotifyBatcher(ShardsArray& shards_ref) noexcept
+      : shards(shards_ref) {}
+
+  void MarkOnly(size_t shard_idx) noexcept {
+    if (shards[shard_idx].waiter_count.load(std::memory_order_relaxed) == 0) {
+      return;
+    }
+    pending.set(shard_idx);
+    any = true;
+  }
+
+  void MaybeFlushBatch() {
+    if (any && ++rows_since_notify >= 256) [[unlikely]] {
+      Flush();
+    }
+  }
+
+  void Flush() {
+    if (!any) {
+      return;
+    }
+    for (size_t i = 0; i < N; ++i) {
+      if (pending.test(i)) {
+        shards[i].write_intent_released.notify_all();
+      }
+    }
+    pending.reset();
+    any = false;
+    rows_since_notify = 0;
+  }
+
+  ShardsArray& shards;
+  std::bitset<N> pending;
+  bool any{false};
+  size_t rows_since_notify{0};
+};
 }  // namespace
 
 TransactionManager::IndexReadGuard::IndexReadGuard(std::shared_mutex& mutex)
@@ -3235,22 +2805,8 @@ Status TransactionManager::CommitVersions(Transaction& txn, lsn_t commit_lsn) {
   const uint64_t commit_ts = AllocatePendingCommit();
   const size_t entry_count = txn.write_set_.size();
   size_t next = 0;
-  std::bitset<kVersionShardCount> shards_to_notify;
-  bool any_to_notify = false;
-  size_t rows_since_notify = 0;
-  auto flush_notifications = [&] {
-    if (!any_to_notify) {
-      return;
-    }
-    for (size_t i = 0; i < kVersionShardCount; ++i) {
-      if (shards_to_notify.test(i)) {
-        version_shards_[i].write_intent_released.notify_all();
-      }
-    }
-    shards_to_notify.reset();
-    any_to_notify = false;
-    rows_since_notify = 0;
-  };
+  ShardNotifyBatcher<kVersionShardCount, decltype(version_shards_)> batcher(
+      version_shards_);
   Status iter_status = Status::kSuccess;
   try {
     iter_status = txn.write_set_.ForEach([&](const RowPosition& rp) -> Status {
@@ -3288,34 +2844,23 @@ Status TransactionManager::CommitVersions(Transaction& txn, lsn_t commit_lsn) {
               ReleaseVersionPayloadBytes(chain.pending->payload.InlineBytes());
               dropped_segment =
                   std::move(chain.pending->payload.spilled_segment);
-              chain.pending.reset();
-              if (shard.waiter_count.load(std::memory_order_relaxed) > 0)
-                  [[unlikely]] {
-                shards_to_notify.set(shard_idx);
-                any_to_notify = true;
+            } else {
+              // Pre-reserve geometrically before moving `pending->payload` so a
+              // bad_alloc retry leaves pending intact while preserving O(1)
+              // amortized growth across repeated updates to hot rows (TXN-01).
+              ReserveGeometric(chain.committed, 1);
+              if (!chain.committed.empty()) {
+                chain.committed.back().end_ts = commit_ts;
               }
-              ++next;
-              break;
+              CommittedVersion committed;
+              committed.begin_ts = commit_ts;
+              committed.end_ts = std::numeric_limits<uint64_t>::max();
+              committed.payload = std::move(chain.pending->payload);
+              committed.commit_lsn = commit_lsn;
+              chain.committed.push_back(std::move(committed));
             }
-            // Pre-reserve geometrically before moving `pending->payload` so a
-            // bad_alloc retry leaves pending intact while preserving O(1)
-            // amortized growth across repeated updates to hot rows (TXN-01).
-            ReserveGeometric(chain.committed, 1);
-            if (!chain.committed.empty()) {
-              chain.committed.back().end_ts = commit_ts;
-            }
-            CommittedVersion committed;
-            committed.begin_ts = commit_ts;
-            committed.end_ts = std::numeric_limits<uint64_t>::max();
-            committed.payload = std::move(chain.pending->payload);
-            committed.commit_lsn = commit_lsn;
-            chain.committed.push_back(std::move(committed));
             chain.pending.reset();
-            if (shard.waiter_count.load(std::memory_order_relaxed) > 0)
-                [[unlikely]] {
-              shards_to_notify.set(shard_idx);
-              any_to_notify = true;
-            }
+            batcher.MarkOnly(shard_idx);
             ++next;
             break;
           }
@@ -3328,9 +2873,7 @@ Status TransactionManager::CommitVersions(Transaction& txn, lsn_t commit_lsn) {
                      << " of " << entry_count << ", retrying";
         }
       }
-      if (any_to_notify && ++rows_since_notify >= 256) [[unlikely]] {
-        flush_notifications();
-      }
+      batcher.MaybeFlushBatch();
       return Status::kSuccess;
     });
   } catch (...) {
@@ -3341,7 +2884,7 @@ Status TransactionManager::CommitVersions(Transaction& txn, lsn_t commit_lsn) {
     iter_status =
         StatusFromCurrentException("CommitVersions write-set iteration failed");
   }
-  flush_notifications();
+  batcher.Flush();
   if (iter_status != Status::kSuccess) {
     // Undo the entries this commit already appended before failing. Publishing
     // commit_ts lets later snapshots use timestamps at or after commit_ts, so
@@ -3458,22 +3001,8 @@ void TransactionManager::AbortVersions(Transaction& txn) {
         }
         return false;
       };
-  std::bitset<kVersionShardCount> shards_to_notify;
-  bool any_to_notify = false;
-  size_t rows_since_notify = 0;
-  auto flush_notifications = [&] {
-    if (!any_to_notify) {
-      return;
-    }
-    for (size_t i = 0; i < kVersionShardCount; ++i) {
-      if (shards_to_notify.test(i)) {
-        version_shards_[i].write_intent_released.notify_all();
-      }
-    }
-    shards_to_notify.reset();
-    any_to_notify = false;
-    rows_since_notify = 0;
-  };
+  ShardNotifyBatcher<kVersionShardCount, decltype(version_shards_)> batcher(
+      version_shards_);
   const Status st = txn.write_set_.ForEach([&](const RowPosition& rp)
                                                -> Status {
     const size_t shard_idx = VersionShardIndex(rp);
@@ -3483,19 +3012,15 @@ void TransactionManager::AbortVersions(Transaction& txn) {
       std::scoped_lock lock(shard.mutex);
       const auto found = shard.versions.find(rp);
       if (found != shard.versions.end() &&
-          release_owned_pending(found->second, &deferred_drops) &&
-          shard.waiter_count.load(std::memory_order_relaxed) > 0) {
-        shards_to_notify.set(shard_idx);
-        any_to_notify = true;
+          release_owned_pending(found->second, &deferred_drops)) {
+        batcher.MarkOnly(shard_idx);
       }
     }
     deferred_drops.clear();
-    if (any_to_notify && ++rows_since_notify >= 256) [[unlikely]] {
-      flush_notifications();
-    }
+    batcher.MaybeFlushBatch();
     return Status::kSuccess;
   });
-  flush_notifications();
+  batcher.Flush();
   if (st != Status::kSuccess) {
     LOG(ERROR) << "AbortVersions failed streaming spilled write set for txn "
                << txn.ID() << ": " << st
@@ -4144,11 +3669,7 @@ bool TransactionManager::ReadWalRecordAt(lsn_t lsn, LogRecord* dst,
 
 Status TransactionManager::ApplyTransactionAbortRecords(Transaction& txn) {
   if (page_manager_ == nullptr) {
-    txn.staged_records_.clear();
-    txn.staged_charge_.ReleaseAll();
-    txn.staged_bytes_ = 0;
-    txn.wal_reread_mode_ = false;
-    txn.pending_wal_state_.reset();
+    ClearTxnStagedWalState(txn);
     return Status::kSuccess;
   }
   if (!txn.IsWalRereadMode()) {
@@ -4231,11 +3752,7 @@ Status TransactionManager::ApplyTransactionAbortRecords(Transaction& txn) {
     }
     if (callback_exception != nullptr) {
       page_manager_->FinishTransactionAbort(txn.ID());
-      txn.staged_records_.clear();
-      txn.staged_charge_.ReleaseAll();
-      txn.staged_bytes_ = 0;
-      txn.wal_reread_mode_ = false;
-      txn.pending_wal_state_.reset();
+      ClearTxnStagedWalState(txn);
       std::rethrow_exception(callback_exception);
     }
     if (!walk_finished) {
@@ -4249,11 +3766,7 @@ Status TransactionManager::ApplyTransactionAbortRecords(Transaction& txn) {
     }
   }
   page_manager_->FinishTransactionAbort(txn.ID());
-  txn.staged_records_.clear();
-  txn.staged_charge_.ReleaseAll();
-  txn.staged_bytes_ = 0;
-  txn.wal_reread_mode_ = false;
-  txn.pending_wal_state_.reset();
+  ClearTxnStagedWalState(txn);
   return first_err;
 }
 
@@ -4317,11 +3830,7 @@ Status TransactionManager::ApplyTransactionCommitRecords(Transaction& txn,
                                                          lsn_t commit_start,
                                                          lsn_t commit_end) {
   if (page_manager_ == nullptr) {
-    txn.staged_records_.clear();
-    txn.staged_charge_.ReleaseAll();
-    txn.staged_bytes_ = 0;
-    txn.wal_reread_mode_ = false;
-    txn.pending_wal_state_.reset();
+    ClearTxnStagedWalState(txn);
     return Status::kSuccess;
   }
   if (!txn.IsWalRereadMode()) {
@@ -4468,11 +3977,7 @@ Status TransactionManager::ApplyTransactionCommitRecords(Transaction& txn,
   // that does not stop on a scan/apply error would otherwise leak the staged
   // memory charge and leave wal_reread_mode_ set for the next operation.
   const Status result = scan_status != Status::kSuccess ? scan_status : applied;
-  txn.staged_records_.clear();
-  txn.staged_charge_.ReleaseAll();
-  txn.staged_bytes_ = 0;
-  txn.wal_reread_mode_ = false;
-  txn.pending_wal_state_.reset();
+  ClearTxnStagedWalState(txn);
   return result;
 }
 
@@ -4601,6 +4106,85 @@ bool Transaction::CollectMultiHashRunLsns(
   return true;
 }
 
+bool TransactionManager::CollectPendingLsmCandidateLsns(
+    const Transaction& txn, std::span<const uint64_t> sorted_hashes,
+    bool descending, lsn_t* first_lsn_out, lsn_t* cur_lsn_out,
+    lsn_t* end_lsn_out, bool* has_log_out,
+    std::vector<lsn_t>* candidate_lsns) const {
+  bool use_index = false;
+  std::vector<Transaction::SpilledLsmRun> matching_runs;
+  {
+    std::scoped_lock guard(txn.chain_mu_);
+    *cur_lsn_out = txn.PrevLSN();
+    *first_lsn_out = txn.FirstLSN();
+    *end_lsn_out = txn.PrevRecordEndLSN();
+    *has_log_out = txn.HasLogRecord();
+    const bool valid_chain =
+        *has_log_out && (!descending || *cur_lsn_out >= *first_lsn_out);
+    if (valid_chain) {
+      const Transaction::PendingWalState* pws = txn.pending_wal_state_.get();
+      if (pws != nullptr && !pws->degraded) {
+        use_index = true;
+        if (sorted_hashes.size() == 1) {
+          const uint64_t only_h = sorted_hashes[0];
+          for (const Transaction::PendingLsmSlot& slot : pws->lsm_inline) {
+            if (slot.hash64 == only_h) {
+              candidate_lsns->push_back(slot.rec_lsn);
+            }
+          }
+        } else {
+          for (const Transaction::PendingLsmSlot& slot : pws->lsm_inline) {
+            if (std::binary_search(sorted_hashes.begin(), sorted_hashes.end(),
+                                   slot.hash64)) {
+              candidate_lsns->push_back(slot.rec_lsn);
+            }
+          }
+        }
+        const uint64_t min_qh = sorted_hashes.front();
+        const uint64_t max_qh = sorted_hashes.back();
+        for (const Transaction::SpilledLsmRun& run : pws->lsm_runs) {
+          if (max_qh >= run.min_hash && min_qh <= run.max_hash) {
+            matching_runs.push_back(run);
+          }
+        }
+      }
+    }
+  }
+  if (!*has_log_out || (descending && *cur_lsn_out < *first_lsn_out)) {
+    return false;
+  }
+  if (use_index && !matching_runs.empty()) {
+    std::vector<Transaction::PendingLsmSlot> read_buf;
+    for (const Transaction::SpilledLsmRun& run : matching_runs) {
+      const bool ok = sorted_hashes.size() == 1
+                          ? Transaction::CollectSingleHashRunLsns(
+                                run, sorted_hashes[0], candidate_lsns)
+                          : Transaction::CollectMultiHashRunLsns(
+                                run, sorted_hashes, &read_buf, candidate_lsns);
+      if (!ok) {
+        use_index = false;
+        candidate_lsns->clear();
+        break;
+      }
+    }
+  }
+  if (!use_index) {
+    return false;
+  }
+  if (!candidate_lsns->empty()) {
+    if (descending) {
+      std::sort(candidate_lsns->begin(), candidate_lsns->end(),
+                std::greater<>{});
+    } else {
+      std::sort(candidate_lsns->begin(), candidate_lsns->end());
+    }
+    candidate_lsns->erase(
+        std::unique(candidate_lsns->begin(), candidate_lsns->end()),
+        candidate_lsns->end());
+  }
+  return true;
+}
+
 bool TransactionManager::FindPendingLsmWriteViaWal(const Transaction& txn,
                                                    page_id_t root,
                                                    std::string_view key,
@@ -4610,73 +4194,34 @@ bool TransactionManager::FindPendingLsmWriteViaWal(const Transaction& txn,
   lsn_t first = 0;
   lsn_t end_lsn = 0;
   bool has_log = false;
-  bool use_index = false;
   const uint64_t target_hash = Transaction::HashPendingLsmKey(root, key);
   std::vector<lsn_t> candidate_lsns;
-  std::vector<Transaction::SpilledLsmRun> matching_runs;
-  {
-    std::scoped_lock guard(txn.chain_mu_);
-    cur = txn.PrevLSN();
-    first = txn.FirstLSN();
-    end_lsn = txn.PrevRecordEndLSN();
-    has_log = txn.HasLogRecord();
-    if (has_log && cur >= first) {
-      const Transaction::PendingWalState* pws = txn.pending_wal_state_.get();
-      if (pws != nullptr && !pws->degraded) {
-        use_index = true;
-        for (const Transaction::PendingLsmSlot& slot : pws->lsm_inline) {
-          if (slot.hash64 == target_hash) {
-            candidate_lsns.push_back(slot.rec_lsn);
-          }
-        }
-        for (const Transaction::SpilledLsmRun& run : pws->lsm_runs) {
-          if (target_hash >= run.min_hash && target_hash <= run.max_hash) {
-            matching_runs.push_back(run);
-          }
-        }
-      }
-    }
-  }
+  const bool use_index = CollectPendingLsmCandidateLsns(
+      txn, std::span<const uint64_t>(&target_hash, 1), /*descending=*/true,
+      &first, &cur, &end_lsn, &has_log, &candidate_lsns);
   if (!has_log || cur < first) {
     return false;
   }
-  if (use_index) {
-    for (const Transaction::SpilledLsmRun& run : matching_runs) {
-      if (!Transaction::CollectSingleHashRunLsns(run, target_hash,
-                                                 &candidate_lsns)) {
-        use_index = false;
-        candidate_lsns.clear();
-        break;
-      }
+  auto check_match = [&](const LogRecord& record) -> bool {
+    if (record.owner == txn.ID() && record.pid == root && record.key == key &&
+        (record.type == LogType::kLsmPut ||
+         record.type == LogType::kLsmDelete)) {
+      *deleted = record.type == LogType::kLsmDelete;
+      *value = *deleted ? std::string() : record.redo_data;
+      return true;
     }
-    matching_runs.clear();
-  }
+    if (record.owner == txn.ID() && record.pid == root &&
+        record.LsmBatchContainsKey(key)) {
+      *deleted = false;
+      value->clear();
+      return true;
+    }
+    return false;
+  };
   if (use_index) {
     if (candidate_lsns.empty()) {
       return false;
     }
-    std::sort(candidate_lsns.begin(), candidate_lsns.end(), std::greater<>{});
-    candidate_lsns.erase(
-        std::unique(candidate_lsns.begin(), candidate_lsns.end()),
-        candidate_lsns.end());
-
-    auto check_match = [&](const LogRecord& record) -> bool {
-      if (record.owner == txn.ID() && record.pid == root && record.key == key &&
-          (record.type == LogType::kLsmPut ||
-           record.type == LogType::kLsmDelete)) {
-        *deleted = record.type == LogType::kLsmDelete;
-        *value = *deleted ? std::string() : record.redo_data;
-        return true;
-      }
-      if (record.owner == txn.ID() && record.pid == root &&
-          record.LsmBatchContainsKey(key)) {
-        *deleted = false;
-        value->clear();
-        return true;
-      }
-      return false;
-    };
-
     if (recovery_ != nullptr) {
       for (const lsn_t cand_lsn : candidate_lsns) {
         bool matched = false;
@@ -4714,6 +4259,24 @@ bool TransactionManager::FindPendingLsmWriteViaWal(const Transaction& txn,
     return false;
   }
 
+  auto on_backward_record =
+      [&](lsn_t rec_lsn, const LogRecord& record) -> std::optional<lsn_t> {
+    if (check_match(record)) {
+      return std::nullopt;
+    }
+    // LSN 0 is a valid first record. The transaction's explicit first LSN,
+    // not a zero predecessor, identifies the end of its chain.
+    if (rec_lsn == first) {
+      return std::nullopt;
+    }
+    if (record.prev_lsn >= rec_lsn || record.prev_lsn < first) {
+      LOG(WARN) << "WAL re-read pending-LSM scan stopped on corrupt prev_lsn "
+                << record.prev_lsn << " at LSN " << rec_lsn
+                << " (first=" << first << ") for txn " << txn.ID();
+      return std::nullopt;
+    }
+    return record.prev_lsn;
+  };
   if (recovery_ != nullptr) {
     bool found = false;
     recovery_->WalkWalRecordsBackward(
@@ -4721,35 +4284,11 @@ bool TransactionManager::FindPendingLsmWriteViaWal(const Transaction& txn,
         [&](lsn_t rec_lsn, LogRecord& record,
             size_t bytes_read) -> std::optional<lsn_t> {
           RecordWalRereadBytes(bytes_read);
-          if (record.owner == txn.ID() && record.pid == root &&
-              record.key == key &&
-              (record.type == LogType::kLsmPut ||
-               record.type == LogType::kLsmDelete)) {
-            *deleted = record.type == LogType::kLsmDelete;
-            *value = *deleted ? std::string() : record.redo_data;
+          if (check_match(record)) {
             found = true;
             return std::nullopt;
           }
-          if (record.owner == txn.ID() && record.pid == root &&
-              record.LsmBatchContainsKey(key)) {
-            *deleted = false;
-            value->clear();
-            found = true;
-            return std::nullopt;
-          }
-          // LSN 0 is a valid first record. The transaction's explicit first
-          // LSN, not a zero predecessor, identifies the end of its chain.
-          if (rec_lsn == first) {
-            return std::nullopt;
-          }
-          if (record.prev_lsn >= rec_lsn || record.prev_lsn < first) {
-            LOG(WARN) << "WAL re-read pending-LSM scan stopped on corrupt "
-                         "prev_lsn "
-                      << record.prev_lsn << " at LSN " << rec_lsn
-                      << " (first=" << first << ") for txn " << txn.ID();
-            return std::nullopt;
-          }
-          return record.prev_lsn;
+          return on_backward_record(rec_lsn, record);
         },
         logger_);
     return found;
@@ -4761,31 +4300,14 @@ bool TransactionManager::FindPendingLsmWriteViaWal(const Transaction& txn,
       return false;
     }
     RecordWalRereadBytes(bytes_read);
-    if (record.owner == txn.ID() && record.pid == root && record.key == key &&
-        (record.type == LogType::kLsmPut ||
-         record.type == LogType::kLsmDelete)) {
-      *deleted = record.type == LogType::kLsmDelete;
-      *value = *deleted ? std::string() : record.redo_data;
+    if (check_match(record)) {
       return true;
     }
-    if (record.owner == txn.ID() && record.pid == root &&
-        record.LsmBatchContainsKey(key)) {
-      *deleted = false;
-      value->clear();
-      return true;
-    }
-    // LSN 0 is a valid first record. The transaction's explicit first LSN,
-    // not a zero predecessor, identifies the end of its chain.
-    if (cur == first) {
+    const std::optional<lsn_t> next = on_backward_record(cur, record);
+    if (!next.has_value()) {
       break;
     }
-    if (record.prev_lsn >= cur || record.prev_lsn < first) {
-      LOG(WARN) << "WAL re-read pending-LSM scan stopped on corrupt prev_lsn "
-                << record.prev_lsn << " at LSN " << cur << " (first=" << first
-                << ") for txn " << txn.ID();
-      break;
-    }
-    cur = record.prev_lsn;
+    cur = *next;
   }
   return false;
 }
@@ -4816,79 +4338,34 @@ Status TransactionManager::ForEachPendingLsmWritesBatchViaWal(
   sorted_hashes.erase(std::unique(sorted_hashes.begin(), sorted_hashes.end()),
                       sorted_hashes.end());
 
+  lsn_t first = 0;
   lsn_t cur = 0;
   lsn_t end_lsn = 0;
   bool has_log = false;
-  bool use_index = false;
   std::vector<lsn_t> candidate_lsns;
-  std::vector<Transaction::SpilledLsmRun> matching_runs;
-  {
-    std::scoped_lock guard(txn.chain_mu_);
-    cur = txn.FirstLSN();
-    end_lsn = txn.PrevRecordEndLSN();
-    has_log = txn.HasLogRecord();
-    if (has_log) {
-      const Transaction::PendingWalState* pws = txn.pending_wal_state_.get();
-      if (pws != nullptr && !pws->degraded) {
-        use_index = true;
-        if (sorted_hashes.size() == 1) {
-          const uint64_t only_h = sorted_hashes[0];
-          for (const Transaction::PendingLsmSlot& slot : pws->lsm_inline) {
-            if (slot.hash64 == only_h) {
-              candidate_lsns.push_back(slot.rec_lsn);
-            }
-          }
-        } else {
-          for (const Transaction::PendingLsmSlot& slot : pws->lsm_inline) {
-            if (std::binary_search(sorted_hashes.begin(), sorted_hashes.end(),
-                                   slot.hash64)) {
-              candidate_lsns.push_back(slot.rec_lsn);
-            }
-          }
-        }
-        const uint64_t min_qh = sorted_hashes.front();
-        const uint64_t max_qh = sorted_hashes.back();
-        for (const Transaction::SpilledLsmRun& run : pws->lsm_runs) {
-          if (max_qh >= run.min_hash && min_qh <= run.max_hash) {
-            matching_runs.push_back(run);
-          }
-        }
-      }
-    }
-  }
+  const bool use_index = CollectPendingLsmCandidateLsns(
+      txn, sorted_hashes, /*descending=*/false, &first, &cur, &end_lsn,
+      &has_log, &candidate_lsns);
   if (!has_log) {
     return Status::kSuccess;
-  }
-  if (use_index && !matching_runs.empty()) {
-    std::vector<Transaction::PendingLsmSlot> read_buf;
-    for (const Transaction::SpilledLsmRun& run : matching_runs) {
-      if (!Transaction::CollectMultiHashRunLsns(run, sorted_hashes, &read_buf,
-                                                &candidate_lsns)) {
-        use_index = false;
-        candidate_lsns.clear();
-        break;
-      }
-    }
-    matching_runs.clear();
   }
   if (use_index) {
     if (candidate_lsns.empty()) {
       return Status::kSuccess;
     }
-    std::sort(candidate_lsns.begin(), candidate_lsns.end());
-    candidate_lsns.erase(
-        std::unique(candidate_lsns.begin(), candidate_lsns.end()),
-        candidate_lsns.end());
+    auto dispatch_matched = [&](lsn_t rec_lsn, LogRecord& record) {
+      if (record.owner == txn.ID()) {
+        record.record_lsn = rec_lsn;
+        matcher.DispatchRecord(root, record, fn);
+      }
+    };
     if (recovery_ != nullptr) {
       lsn_t failed_lsn = candidate_lsns.front();
       const auto step = recovery_->ReadWalRecordsAtLsns(
           candidate_lsns, end_lsn,
           [&](lsn_t rec_lsn, LogRecord& record, size_t bytes_read) {
             RecordWalRereadBytes(bytes_read);
-            if (record.owner == txn.ID()) {
-              record.record_lsn = rec_lsn;
-              matcher.DispatchRecord(root, record, fn);
-            }
+            dispatch_matched(rec_lsn, record);
             return true;
           },
           &failed_lsn, logger_);
@@ -4908,16 +4385,13 @@ Status TransactionManager::ForEachPendingLsmWritesBatchViaWal(
                                std::to_string(txn.ID()));
       }
       RecordWalRereadBytes(bytes_read);
-      if (record.owner == txn.ID()) {
-        record.record_lsn = lsn;
-        matcher.DispatchRecord(root, record, fn);
-      }
+      dispatch_matched(lsn, record);
     }
     return Status::kSuccess;
   }
 
   const bool walked = WalkWalRecordsForward(
-      txn.ID(), cur, end_lsn,
+      txn.ID(), first, end_lsn,
       [&](lsn_t rec_lsn, LogRecord& record) {
         record.record_lsn = rec_lsn;
         matcher.DispatchRecord(root, record, fn);

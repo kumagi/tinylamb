@@ -858,7 +858,28 @@ class TransactionManager {
   // wait path's drain_mu_ -> shard-mutex order has no inverse.
   mutable std::mutex reservation_drain_mu_;
   mutable std::condition_variable reservation_drain_cv_;
+  static void ClearTxnStagedWalState(Transaction& txn) noexcept;
   void ReleaseIndexUndoReservations(Transaction& txn);
+  void WoundOlderConflictHolder(const Transaction& txn, txn_id_t target_holder);
+  Status WaitForIntentReleaseLocked(
+      std::unique_lock<std::mutex>& lock, VersionShard& shard, Transaction& txn,
+      const RowPosition& rp, const char* debug_phase, DeadlockPolicy policy,
+      bool check_wait_for_cycle, bool track_wait_for_edge,
+      bool measure_conflicts);
+  bool FinishAcquireWriteIntentLocked(std::unique_lock<std::mutex>& lock,
+                                      VersionShard& shard, Transaction& txn,
+                                      const RowPosition& rp,
+                                      std::optional<std::string_view> before);
+  [[nodiscard]] StatusOr<std::optional<std::string>> ReadVersionImpl(
+      const Transaction& txn, const RowPosition& rp,
+      std::optional<std::string_view> physical, bool resolve_head,
+      bool latest_only) const;
+  bool CollectPendingLsmCandidateLsns(const Transaction& txn,
+                                      std::span<const uint64_t> sorted_hashes,
+                                      bool descending, lsn_t* first_lsn_out,
+                                      lsn_t* cur_lsn_out, lsn_t* end_lsn_out,
+                                      bool* has_log_out,
+                                      std::vector<lsn_t>* candidate_lsns) const;
   VersionChain& GetOrCreateVersionChain(VersionShard& shard,
                                         const RowPosition& rp);
   void ForgetVersionChain(const RowPosition& rp);

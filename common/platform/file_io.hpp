@@ -99,6 +99,15 @@ ssize_t Write(int fd, const void* buf, size_t count);
 ssize_t Pread(int fd, void* buf, size_t count, int64_t offset);
 ssize_t Pwrite(int fd, const void* buf, size_t count, int64_t offset);
 
+// Retries EINTR and short transfers until `count` bytes complete.
+// WriteAll / PwriteAll return 0 on success or -1 with errno set (EIO on 0-byte
+// no-progress). PreadAll returns 0 on success, 1 on unexpected EOF, or -1 with
+// errno set on syscall error.
+int WriteAll(int fd, const void* buf, size_t count);
+int PreadAll(int fd, void* buf, size_t count, int64_t offset);
+int PwriteAll(int fd, const void* buf, size_t count, int64_t offset,
+              size_t* written_out = nullptr);
+
 // Clears O_APPEND on an open descriptor (no-op on Windows where Pwrite uses
 // explicit OVERLAPPED offsets).
 int ClearAppend(int fd);

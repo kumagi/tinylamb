@@ -2057,57 +2057,6 @@ TEST(TlcsFileTest, EvictReclaimDropsResidentMmapAndSkipsOversizedMap) {
   cleanup_db->DeleteAll();
 }
 
-TEST(TlcsFileTest, DenseIntKeyProofChecksEveryBlockAndRetriesAfterDenial) {
-  TlcsBudgetResetGuard guard;
-  ScopedEnvVar force_paged("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "0");
-  auto db = Database::Create("tlcs_dense_key_" + RandomString()).MoveValue();
-  Schema schema("keys_tbl", {Column("id", ValueType::kInt64),
-                             Column("dup", ValueType::kInt64),
-                             Column("nullable", ValueType::kInt64)});
-  constexpr int64_t kRows = 40001;
-  {
-    auto ctx = db->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(ctx, schema));
-    for (int64_t i = 0; i < kRows; ++i) {
-      const int64_t key = (kRows / 2) - i;
-      // Same bounds and row count, but a duplicate across two blocks.
-      const int64_t dup = i == kRows - 2 ? kRows / 2 : key;
-      ASSERT_TRUE(table
-                      .Insert(ctx.txn_, Row({Value(key), Value(dup),
-                                             i == 10 ? Value() : Value(key)}))
-                      .HasValue());
-    }
-    ASSERT_SUCCESS(ctx.PreCommit());
-  }
-  {
-    auto ctx = db->BeginContext();
-    ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "keys_tbl"));
-    ASSERT_SUCCESS(ctx.PreCommit());
-  }
-  {
-    auto ctx = db->BeginReadOnlyContext();
-    ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(ctx, "keys_tbl"));
-    const auto file = table.GetBackingTlcsStore();
-    ASSERT_NE(file, nullptr);
-    ASSERT_GT(file->BlockCount(), 1U);
-    auto& budget = ProcessMemoryBudget::Global();
-    const auto before = budget.QueryUsed();
-
-    budget.SetTestMemoryFailCountdown(1);
-    EXPECT_FALSE(file->VerifyDenseIntKey(0, schema, ctx.txn_));
-    EXPECT_TRUE(file->VerifyDenseIntKey(0, schema, ctx.txn_));
-    const auto decodes = TlcsFile::DecodeCallsForTest();
-    EXPECT_TRUE(file->VerifyDenseIntKey(0, schema, ctx.txn_));
-    EXPECT_EQ(TlcsFile::DecodeCallsForTest(), decodes);
-
-    EXPECT_FALSE(file->VerifyDenseIntKey(1, schema, ctx.txn_));
-    EXPECT_FALSE(file->VerifyDenseIntKey(2, schema, ctx.txn_));
-    EXPECT_EQ(budget.QueryUsed(), before);
-    ASSERT_SUCCESS(ctx.PreCommit());
-  }
-  db->DeleteAll();
-}
-
 TEST(TlcsFileTest, TlcsV3PersistsColumnSynopsesAndLoadsInO1) {
   const std::string prefix = "tlcs_v3_syn_" + RandomString();
   Schema schema("v3_syn", {Column("id", ValueType::kInt64),
@@ -2975,10 +2924,6 @@ TEST(TlcsFileTest, SparseVarcharForWidthsAndPointRowDecodePaths) {
   const std::vector<slot_t> fixed_cols = {0, 1, 2, 3, 4, 5};
   (void)tlcs->TryGatherMmapFixedColumns(0, fixed_cols, sparse_rows, schema,
                                         &gathered);
-  uint32_t match_rc = 0;
-  std::vector<uint32_t> match_rows;
-  (void)tlcs->TryMatchCompressedVarCharContains(0, 7, "prefix_payload_2",
-                                                &match_rc, &match_rows);
   EXPECT_TRUE(tlcs->GetOrComputeIntFrequencies(1, schema, true).HasValue());
   EXPECT_TRUE(tlcs->GetOrComputeVarcharBlockBounds(7, schema).HasValue());
   EXPECT_GE(tlcs->EvictDecodedCacheForTest(size_t{1} << 20), 0U);
@@ -3235,15 +3180,6 @@ TEST(TlcsFileTest,
     ASSERT_SUCCESS(tlcs->CollectPageIds(&pids));
     ASSERT_FALSE(pids.empty());
 
-    uint32_t rc = 0;
-    std::vector<uint32_t> hits;
-    for (slot_t col : {slot_t{1}, slot_t{2}, slot_t{3}, slot_t{4}}) {
-      (void)tlcs->TryMatchCompressedVarCharContains(0, col, "prefix_", &rc,
-                                                    &hits);
-      (void)tlcs->TryMatchCompressedVarCharContains(0, col, "needle_hit_3", &rc,
-                                                    &hits);
-    }
-
     Row pt;
     ASSERT_SUCCESS(tlcs->ReadRowByPid(pids[0], 5, schema, &pt));
     EXPECT_EQ(pt[0].value.int_value, 5);
@@ -3402,99 +3338,6 @@ TEST(TlcsFileTest,
 
   std::unique_ptr<Database> cleanup = Database::Create(prefix).MoveValue();
   cleanup->DeleteAll();
-}
-
-TEST(TlcsFileTest, FullPaxRebuildTelemetryTracksColdVsWarmReuse) {
-  const std::string prefix = "tlcs_full_pax_tel_" + RandomString();
-  Schema schema(
-      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble),
-            Column("s", ValueType::kVarChar)});
-  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
-  constexpr int64_t kRows = 128;
-  {
-    TransactionContext ctx = db->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
-    for (int64_t i = 0; i < kRows; ++i) {
-      ASSERT_SUCCESS(
-          tbl.Insert(ctx.txn_, Row({Value(i), Value(static_cast<double>(i)),
-                                    Value("row_" + std::to_string(i))}))
-              .GetStatus());
-    }
-    ASSERT_SUCCESS(ctx.PreCommit());
-  }
-
-  LSTableStore::ResetFullPaxRebuildTelemetry();
-
-  TransactionContext rctx = db->BeginReadOnlyContext();
-  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(rctx, "t"));
-  const std::vector<slot_t> proj = {0, 1};
-  std::shared_ptr<const LSTableStore> store =
-      BuildLSTableStore(rctx.txn_, tbl, &proj);
-  ASSERT_NE(store, nullptr);
-
-  auto cold = store->GetOrBuildFullPaxChunk(schema);
-  ASSERT_NE(cold, nullptr);
-  const auto after_cold = LSTableStore::GetFullPaxRebuildTelemetry();
-  EXPECT_EQ(after_cold.rebuild_count, 1U);
-  EXPECT_EQ(after_cold.cache_hit_count, 0U);
-  EXPECT_EQ(after_cold.rebuilt_rows, static_cast<uint64_t>(kRows));
-  EXPECT_GT(after_cold.rebuilt_bytes, 0U);
-
-  auto warm = store->GetOrBuildFullPaxChunk(schema);
-  ASSERT_EQ(warm.get(), cold.get());
-  const auto after_warm = LSTableStore::GetFullPaxRebuildTelemetry();
-  EXPECT_EQ(after_warm.rebuild_count, 1U);
-  EXPECT_EQ(after_warm.cache_hit_count, 1U);
-
-  db->DeleteAll();
-}
-
-TEST(TlcsFileTest, FullPaxChunkChargesColumnarBudgetAndRespectsLimit) {
-  TlcsBudgetResetGuard budget_guard;
-  const std::string prefix = "full_pax_budget_" + RandomString();
-  const Schema schema(
-      "t", {Column("id", ValueType::kInt64), Column("x", ValueType::kDouble),
-            Column("s", ValueType::kVarChar)});
-  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
-  constexpr int64_t kRows = 128;
-  {
-    TransactionContext ctx = db->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
-    for (int64_t i = 0; i < kRows; ++i) {
-      ASSERT_SUCCESS(
-          tbl.Insert(ctx.txn_, Row({Value(i), Value(static_cast<double>(i)),
-                                    Value("row_" + std::to_string(i))}))
-              .GetStatus());
-    }
-    ASSERT_SUCCESS(ctx.PreCommit());
-  }
-
-  auto& budget = ProcessMemoryBudget::Global();
-  TransactionContext rctx = db->BeginReadOnlyContext();
-  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(rctx, "t"));
-  const std::vector<slot_t> proj = {0, 1};
-  std::shared_ptr<const LSTableStore> store =
-      BuildLSTableStore(rctx.txn_, tbl, &proj);
-  ASSERT_NE(store, nullptr);
-
-  const size_t before_declined = budget.ColumnarUsed();
-  budget.SetColumnarPoolLimitForTest(before_declined + 64);
-  EXPECT_EQ(store->GetOrBuildFullPaxChunk(schema), nullptr);
-  EXPECT_EQ(budget.ColumnarUsed(), before_declined);
-
-  budget.SetColumnarPoolLimitForTest(size_t{256} << 20);
-  const size_t before_build = budget.ColumnarUsed();
-  auto built = store->GetOrBuildFullPaxChunk(schema);
-  ASSERT_NE(built, nullptr);
-  const size_t after_build = budget.ColumnarUsed();
-  EXPECT_GE(after_build, before_build + built->Data().size());
-
-  built.reset();
-  store.reset();
-  ASSERT_SUCCESS(rctx.Abort());
-  db->DeleteAll();
-  db.reset();
-  EXPECT_LT(budget.ColumnarUsed(), after_build);
 }
 
 TEST(TlcsFileTest, PaxNativeParallelBuildRespectsBudgetAndDegradesGracefully) {
@@ -3878,18 +3721,10 @@ TEST(TlcsFileTest, ColdCacheDoesNotRebuildFullPaxChunkOnPartialNativeTable) {
     EXPECT_NEAR(rows[0][0].AsDouble(), expected_sum, 1e-6);
   };
 
-  // Cold and warm SQL scans and aggregates perform zero full rebuilds, zero
+  // Cold and warm SQL scans and aggregates perform zero
   // compressed JIT decompression, and zero unused payload materialization.
-  LSTableStore::ResetFullPaxRebuildTelemetry();
   run_scan();
-  const auto after_cold_scan = LSTableStore::GetFullPaxRebuildTelemetry();
-  EXPECT_EQ(after_cold_scan.rebuild_count, 0U);
-  EXPECT_EQ(after_cold_scan.rebuilt_rows, 0U);
-  EXPECT_EQ(after_cold_scan.rebuilt_bytes, 0U);
-
   run_scan();
-  const auto after_warm_scan = LSTableStore::GetFullPaxRebuildTelemetry();
-  EXPECT_EQ(after_warm_scan.rebuild_count, 0U);
 
   auto& budget = ProcessMemoryBudget::Global();
   budget.ResetPeaks();
@@ -3897,17 +3732,12 @@ TEST(TlcsFileTest, ColdCacheDoesNotRebuildFullPaxChunkOnPartialNativeTable) {
   const size_t query_before_cold_agg = budget.QueryUsed();
   FullScanIterator::ResetMaterializeTelemetry();
   PaxCompressedJit::ResetDecompressionTelemetry();
-  LSTableStore::ResetFullPaxRebuildTelemetry();
   run_agg();
-  const auto after_cold_agg = LSTableStore::GetFullPaxRebuildTelemetry();
   const auto decomp_after_cold_agg =
       PaxCompressedJit::GetDecompressionTelemetry();
   const auto mat_after_cold_agg = FullScanIterator::GetMaterializeTelemetry();
   const size_t columnar_peak_cold_agg = budget.ColumnarPeak();
   const size_t query_peak_cold_agg = budget.QueryPeak();
-  EXPECT_EQ(after_cold_agg.rebuild_count, 0U);
-  EXPECT_EQ(after_cold_agg.rebuilt_rows, 0U);
-  EXPECT_EQ(after_cold_agg.rebuilt_bytes, 0U);
   EXPECT_EQ(decomp_after_cold_agg.totals.decompressed_rows, 0U);
   EXPECT_EQ(decomp_after_cold_agg.totals.decompressed_bytes, 0U);
   EXPECT_EQ(mat_after_cold_agg.materialized_varchar_bytes, 0U);
@@ -3926,27 +3756,6 @@ TEST(TlcsFileTest, ColdCacheDoesNotRebuildFullPaxChunkOnPartialNativeTable) {
   EXPECT_LT(query_peak_delta, total_payload_bytes / 4U);
 
   run_agg();
-  const auto after_warm_agg = LSTableStore::GetFullPaxRebuildTelemetry();
-  EXPECT_EQ(after_warm_agg.rebuild_count, 0U);
-
-  // Verify TryGetCachedFullPaxChunk() on the partial-native store reports
-  // cache misses and never implicitly rebuilds a full PaxChunk.
-  LSTableStore::ResetFullPaxRebuildTelemetry();
-  {
-    TransactionContext rctx = reopened->BeginReadOnlyContext();
-    ASSIGN_OR_ASSERT_FAIL(Table, tbl, reopened->GetTable(rctx, "t"));
-    const std::vector<slot_t> proj = {0, 1};
-    std::shared_ptr<const LSTableStore> store = GetOrBuildLSTableStore(
-        rctx.txn_, tbl, /*allow_lazy_build=*/true, &proj);
-    ASSERT_NE(store, nullptr);
-    EXPECT_EQ(store->TryGetCachedFullPaxChunk(), nullptr);
-    EXPECT_EQ(store->TryGetCachedFullPaxChunk(), nullptr);
-  }
-  const auto after_cache_probe = LSTableStore::GetFullPaxRebuildTelemetry();
-  EXPECT_GE(after_cache_probe.cache_miss_count, 2U);
-  EXPECT_EQ(after_cache_probe.rebuild_count, 0U);
-  EXPECT_EQ(after_cache_probe.rebuilt_rows, 0U);
-  EXPECT_EQ(after_cache_probe.rebuilt_bytes, 0U);
 
   reopened->DeleteAll();
 }
@@ -4005,7 +3814,6 @@ TEST(TlcsFileTest, ColdFirstSqlAggregateDoesNotTouchUnusedPayloadColumn) {
   const size_t query_before = budget.QueryUsed();
   TlcsFile::ResetColumnAccessTelemetry();
   FullScanIterator::ResetMaterializeTelemetry();
-  LSTableStore::ResetFullPaxRebuildTelemetry();
 
   {
     TransactionContext rctx = reopened->BeginReadOnlyContext();
@@ -4035,11 +3843,6 @@ TEST(TlcsFileTest, ColdFirstSqlAggregateDoesNotTouchUnusedPayloadColumn) {
 
   const auto mat_tel = FullScanIterator::GetMaterializeTelemetry();
   EXPECT_EQ(mat_tel.materialized_varchar_bytes, 0U);
-
-  const auto pax_tel = LSTableStore::GetFullPaxRebuildTelemetry();
-  EXPECT_EQ(pax_tel.rebuild_count, 0U);
-  EXPECT_EQ(pax_tel.rebuilt_rows, 0U);
-  EXPECT_EQ(pax_tel.rebuilt_bytes, 0U);
 
   const size_t columnar_peak_delta =
       budget.ColumnarPeak() > columnar_before
@@ -4837,9 +4640,7 @@ TEST(TlcsFileTest,
   }
 }
 
-TEST(
-    TlcsFileTest,
-    GetOrBuildFullPaxChunkPreservesCollationAndStorePopulatesUnsignedAbove1024) {
+TEST(TlcsFileTest, StorePopulatesMetadataCollationAndUnsignedAbove1024) {
   const std::string prefix = "tlcs_meta_preserve_" + RandomString();
   Column u_col("uid", ValueType::kInt64);
   u_col.SetUnsigned(true);
@@ -4898,9 +4699,6 @@ TEST(
     std::shared_ptr<const LSTableStore> store =
         BuildLSTableStore(ctx.txn_, tbl);
     ASSERT_NE(store, nullptr);
-    std::shared_ptr<const PaxChunk> chunk =
-        store->GetOrBuildFullPaxChunk(tbl.GetSchema());
-    ASSERT_NE(chunk, nullptr);
     const auto& store_schema = store->lstable_schema;
     if (!store_schema.has_value()) {
       FAIL() << "Expected a persisted schema";
@@ -5076,15 +4874,6 @@ TEST(TlcsFileTest,
       EXPECT_EQ(blk0.columns[2].encoding, TlcsColumnEncoding::kZstdVarChar);
       EXPECT_LT(blk0.columns[0].data_size, raw_url_bytes / 3U);
       EXPECT_LT(blk0.columns[1].data_size, raw_title_bytes / 3U);
-
-      std::vector<uint32_t> matched;
-      uint32_t block_rows = 0;
-      auto match_or = tlcs->TryMatchCompressedVarCharContains(
-          0, 1, "Google", &block_rows, &matched);
-      ASSERT_TRUE(match_or.HasValue());
-      EXPECT_TRUE(match_or.Value());
-      EXPECT_EQ(block_rows, kRows);
-      EXPECT_EQ(matched, expected_google_rows);
     }
   }
 

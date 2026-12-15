@@ -948,21 +948,22 @@ Status LsmRunCursor::SeekToLast() {
     entry_idx_ = 0;
     return Status::kSuccess;
   }
-  size_t bidx = blocks_.size() - 1;
-  for (;;) {
+  return PrevNonEmptyFrom(blocks_.size());
+}
+
+Status LsmRunCursor::PrevNonEmptyFrom(size_t bidx) {
+  while (bidx > 0) {
+    --bidx;
     RETURN_IF_FAIL(LoadBlock(bidx));
     if (block_ != nullptr && !block_->entries.empty()) {
       entry_idx_ = block_->entries.size() - 1;
       return Status::kSuccess;
     }
-    if (bidx == 0) {
-      block_.reset();
-      block_idx_ = 0;
-      entry_idx_ = 0;
-      return Status::kSuccess;
-    }
-    --bidx;
   }
+  block_.reset();
+  block_idx_ = 0;
+  entry_idx_ = 0;
+  return Status::kSuccess;
 }
 
 Status LsmRunCursor::Seek(std::string_view key) {
@@ -1018,19 +1019,7 @@ Status LsmRunCursor::SeekForPrev(std::string_view key) {
       return Status::kSuccess;
     }
   }
-  size_t prev_bidx = bidx;
-  while (prev_bidx > 0) {
-    --prev_bidx;
-    RETURN_IF_FAIL(LoadBlock(prev_bidx));
-    if (block_ != nullptr && !block_->entries.empty()) {
-      entry_idx_ = block_->entries.size() - 1;
-      return Status::kSuccess;
-    }
-  }
-  block_.reset();
-  block_idx_ = 0;
-  entry_idx_ = 0;
-  return Status::kSuccess;
+  return PrevNonEmptyFrom(bidx);
 }
 
 Status LsmRunCursor::Next() {
@@ -1052,19 +1041,7 @@ Status LsmRunCursor::Prev() {
     --entry_idx_;
     return Status::kSuccess;
   }
-  size_t bidx = block_idx_;
-  while (bidx > 0) {
-    --bidx;
-    RETURN_IF_FAIL(LoadBlock(bidx));
-    if (block_ != nullptr && !block_->entries.empty()) {
-      entry_idx_ = block_->entries.size() - 1;
-      return Status::kSuccess;
-    }
-  }
-  block_.reset();
-  block_idx_ = 0;
-  entry_idx_ = 0;
-  return Status::kSuccess;
+  return PrevNonEmptyFrom(block_idx_);
 }
 
 Status WriteLsmRunStream(int fd, std::mutex& file_mu, uint64_t* append_offset,

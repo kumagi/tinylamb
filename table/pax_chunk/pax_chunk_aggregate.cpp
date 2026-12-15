@@ -121,6 +121,248 @@ inline void AndNotColumnNulls(uint16_t rc, const uint8_t* null_bmp,
   }
 }
 
+template <typename R, typename Fn>
+inline R DispatchScanOp(ScanOp op, Fn&& fn) {
+  switch (op) {
+    case ScanOp::kEq:
+      return fn(std::integral_constant<ScanOp, ScanOp::kEq>{});
+    case ScanOp::kLe:
+      return fn(std::integral_constant<ScanOp, ScanOp::kLe>{});
+    case ScanOp::kLt:
+      return fn(std::integral_constant<ScanOp, ScanOp::kLt>{});
+    case ScanOp::kGe:
+      return fn(std::integral_constant<ScanOp, ScanOp::kGe>{});
+    case ScanOp::kGt:
+      return fn(std::integral_constant<ScanOp, ScanOp::kGt>{});
+  }
+  return R{};
+}
+
+inline bool FooterSupportsPushdown(const PaxChunk::Footer& f) {
+  return f.row_counts.size() >= f.row_group_count &&
+         f.column_offsets.size() >=
+             static_cast<size_t>(f.row_group_count) * f.column_count &&
+         f.encodings.size() >= f.column_offsets.size() &&
+         f.params.size() >= f.column_offsets.size();
+}
+
+inline bool ValidPushdownCol(const PaxChunk::Footer& f, slot_t col,
+                             const Schema* sc) {
+  return col < f.column_count &&
+         (sc == nullptr || IsSignedInt64PushdownColumn(*sc, col));
+}
+
+inline bool BitIsSetMsb(const uint8_t* bmp, uint32_t row) {
+  return ((static_cast<unsigned>(bmp[row >> 3]) >> (7U - (row & 7U))) & 1U) !=
+         0;
+}
+
+inline uint64_t CountSetBitsMsbFull(const uint8_t* nbits, uint32_t rc) {
+  if (nbits == nullptr) {
+    return 0;
+  }
+  uint64_t nulls = 0;
+  const uint32_t full_bytes = rc >> 3;
+  for (uint32_t b = 0; b < full_bytes; ++b) {
+    nulls += static_cast<uint64_t>(std::popcount(nbits[b]));
+  }
+  const uint32_t rem = rc & 7U;
+  if (rem != 0U) {
+    const auto mask = static_cast<uint8_t>(0xFFU << (8U - rem));
+    nulls += static_cast<uint64_t>(
+        std::popcount(static_cast<uint8_t>(nbits[full_bytes] & mask)));
+  }
+  return nulls;
+}
+
+inline uint64_t CountSetBitsMsbRange(const uint8_t* bmp, uint32_t lo,
+                                     uint32_t hi) {
+  if (bmp == nullptr || lo >= hi) {
+    return 0;
+  }
+  if (lo == 0) {
+    return CountSetBitsMsbFull(bmp, hi);
+  }
+  uint64_t cnt = 0;
+  for (uint32_t i = lo; i < hi; ++i) {
+    if (BitIsSetMsb(bmp, i)) {
+      ++cnt;
+    }
+  }
+  return cnt;
+}
+
+struct ParsedI64Dict {
+  uint16_t ncodes = 0;
+  int cw = 0;
+  const char* codes = nullptr;
+  const char* dict = nullptr;
+  int64_t ValueAt(uint64_t code) const {
+    return code < ncodes ? static_cast<int64_t>(ReadBE64(dict + (code * 8)))
+                         : 0;
+  }
+};
+
+inline bool ParseI64Dict(const char* region, const char* reg_end, uint32_t rc,
+                         ParsedI64Dict* out) {
+  if (region == nullptr || reg_end == nullptr || region + 2 > reg_end) {
+    return false;
+  }
+  const uint16_t ncodes = ReadBE16(region);
+  if (ncodes == 0) {
+    return false;
+  }
+  const int cw = BitsNeeded(ncodes - 1);
+  const size_t dict_base =
+      2 + ((static_cast<size_t>(rc) * static_cast<size_t>(cw) + 7) / 8);
+  const char* dict = region + dict_base;
+  if (dict + (static_cast<size_t>(ncodes) * sizeof(int64_t)) > reg_end) {
+    return false;
+  }
+  *out = {ncodes, cw, region + 2, dict};
+  return true;
+}
+
+template <typename Fn>
+inline bool WalkRleRuns(const char* region, const char* reg_end, uint32_t runs,
+                        uint32_t rc, Fn&& fn, uint32_t* pos_out = nullptr) {
+  if (region == nullptr || reg_end == nullptr ||
+      region + 4 + (static_cast<size_t>(runs) * 12) > reg_end) {
+    return false;
+  }
+  uint32_t pos = 0;
+  const char* q = region + 4;
+  for (uint32_t r = 0; r < runs && pos < rc; ++r) {
+    const auto v = static_cast<int64_t>(ReadBE64(q));
+    const uint64_t next = static_cast<uint64_t>(pos) + ReadBE32(q + 8);
+    const uint32_t end = (next > rc) ? rc : static_cast<uint32_t>(next);
+    fn(v, pos, end);
+    pos = end;
+    q += 12;
+  }
+  if (pos_out != nullptr) {
+    *pos_out = pos;
+  }
+  return true;
+}
+
+inline int64_t AlpDecodeMantissa(int64_t m, double f10) {
+  const double back = static_cast<double>(m) / f10;
+  uint64_t b{};
+  std::memcpy(&b, &back, sizeof(b));
+  return static_cast<int64_t>(b);
+}
+
+inline bool PredicateRange(ScanOp op, int64_t lit, int64_t* plo, int64_t* phi,
+                           bool* known = nullptr) {
+  *plo = INT64_MIN;
+  *phi = INT64_MAX;
+  if (known != nullptr) {
+    *known = true;
+  }
+  switch (op) {
+    case ScanOp::kEq:
+      *plo = *phi = lit;
+      return true;
+    case ScanOp::kLe:
+      *phi = lit;
+      return true;
+    case ScanOp::kLt:
+      if (lit == INT64_MIN) {
+        return false;
+      }
+      *phi = lit - 1;
+      return true;
+    case ScanOp::kGe:
+      *plo = lit;
+      return true;
+    case ScanOp::kGt:
+      if (lit == INT64_MAX) {
+        return false;
+      }
+      *plo = lit + 1;
+      return true;
+    default:
+      if (known != nullptr) {
+        *known = false;
+      }
+      return true;
+  }
+}
+
+inline bool MatchInvertedPostings(const PaxChunk::Footer& f, uint32_t g,
+                                  slot_t col, std::span<const int64_t> lits,
+                                  ScanResult* r) {
+  const InvertedCell* cell = FindInvertedCell(f, g, col);
+  if (cell == nullptr) {
+    return false;
+  }
+  for (const int64_t lit : lits) {
+    if (const InvertedPosting* p = FindInvertedPosting(*cell, lit)) {
+      const uint64_t cnt = p->rows.size();
+      r->hit_count += cnt;
+      r->hit_sum = static_cast<int64_t>(static_cast<uint64_t>(r->hit_sum) +
+                                        (static_cast<uint64_t>(lit) * cnt));
+    }
+  }
+  return true;
+}
+
+template <typename Result, typename WorkerInit, typename RgFn,
+          typename CombineFn>
+inline Status RunParallelRgOrSeq(bool parallel, int nthreads, uint32_t rg,
+                                 uint32_t scan_sweeps, Result* total,
+                                 WorkerInit&& make_scratch, RgFn&& rg_fn,
+                                 CombineFn&& combine) {
+  if (parallel && rg > 1 && scan_sweeps > 0) {
+    if (nthreads <= 0) {
+      nthreads = static_cast<int>(ParallelWorkerCount(rg));
+    }
+    nthreads = std::clamp(nthreads, 1, static_cast<int>(rg));
+    std::vector<Result> res(static_cast<size_t>(nthreads));
+    std::vector<Status> worker_errors(static_cast<size_t>(nthreads),
+                                      Status::kSuccess);
+    RETURN_IF_FAIL(
+        RunParallelTasks(static_cast<size_t>(nthreads), [&](size_t t) {
+          try {
+            auto scratch = make_scratch();
+            for (uint32_t sw = 0; sw < scan_sweeps; ++sw) {
+              for (auto g = static_cast<uint32_t>(t); g < rg;
+                   g += static_cast<uint32_t>(nthreads)) {
+                worker_errors[t] = rg_fn(g, res[t], scratch);
+                if (worker_errors[t] != Status::kSuccess) {
+                  return;
+                }
+              }
+            }
+          } catch (...) {
+            worker_errors[t] =
+                StatusFromCurrentException("pax chunk scan worker failed");
+          }
+        }));
+    for (const Status& worker_status : worker_errors) {
+      if (worker_status != Status::kSuccess) {
+        return worker_status;
+      }
+    }
+    for (const auto& r : res) {
+      RETURN_IF_FAIL(combine(*total, r));
+    }
+  } else {
+    try {
+      auto scratch = make_scratch();
+      for (uint32_t sw = 0; sw < scan_sweeps; ++sw) {
+        for (uint32_t g = 0; g < rg; ++g) {
+          RETURN_IF_FAIL(rg_fn(g, *total, scratch));
+        }
+      }
+    } catch (...) {
+      return StatusFromCurrentException("pax chunk aggregate failed");
+    }
+  }
+  return Status::kSuccess;
+}
+
 // Vectorized form of the scalar row loop
 //   for i in [0,n): if (ScanMatch(vals[i], op, lit)) bits[i>>6] |= bit(i)
 // used by BuildSelectionVector's generic (decode-then-compare) fallback.
@@ -255,48 +497,22 @@ void FillMask(const int64_t* vals, uint32_t n, ScanOp op, int64_t lit,
 // Dispatch + op gate; false means the caller must use the scalar loop.
 bool FillPredicateMaskAvx2(const int64_t* vals, uint32_t n, ScanOp op,
                            int64_t lit, uint64_t* bits) {
-  using predicate_mask::Cmp;
-  using predicate_mask::FillMask;
+  return DispatchScanOp<bool>(op, [&](auto tag) {
+    constexpr ScanOp kOp = decltype(tag)::value;
+    constexpr auto kCmp = kOp == ScanOp::kEq   ? predicate_mask::Cmp::kEq
+                          : kOp == ScanOp::kLt ? predicate_mask::Cmp::kLt
+                          : kOp == ScanOp::kLe ? predicate_mask::Cmp::kLe
+                          : kOp == ScanOp::kGt ? predicate_mask::Cmp::kGt
+                                               : predicate_mask::Cmp::kGe;
 #ifdef __x86_64__
-  if (predicate_mask::HasAvx512()) {
-    switch (op) {
-      case ScanOp::kEq:
-        predicate_mask::FillMaskAvx512<Cmp::kEq>(vals, n, op, lit, bits);
-        return true;
-      case ScanOp::kLt:
-        predicate_mask::FillMaskAvx512<Cmp::kLt>(vals, n, op, lit, bits);
-        return true;
-      case ScanOp::kLe:
-        predicate_mask::FillMaskAvx512<Cmp::kLe>(vals, n, op, lit, bits);
-        return true;
-      case ScanOp::kGt:
-        predicate_mask::FillMaskAvx512<Cmp::kGt>(vals, n, op, lit, bits);
-        return true;
-      case ScanOp::kGe:
-        predicate_mask::FillMaskAvx512<Cmp::kGe>(vals, n, op, lit, bits);
-        return true;
+    if (predicate_mask::HasAvx512()) {
+      predicate_mask::FillMaskAvx512<kCmp>(vals, n, op, lit, bits);
+      return true;
     }
-    return false;
-  }
 #endif
-  switch (op) {
-    case ScanOp::kEq:
-      FillMask<Cmp::kEq>(vals, n, op, lit, bits);
-      return true;
-    case ScanOp::kLt:
-      FillMask<Cmp::kLt>(vals, n, op, lit, bits);
-      return true;
-    case ScanOp::kLe:
-      FillMask<Cmp::kLe>(vals, n, op, lit, bits);
-      return true;
-    case ScanOp::kGt:
-      FillMask<Cmp::kGt>(vals, n, op, lit, bits);
-      return true;
-    case ScanOp::kGe:
-      FillMask<Cmp::kGe>(vals, n, op, lit, bits);
-      return true;
-  }
-  return false;
+    predicate_mask::FillMask<kCmp>(vals, n, op, lit, bits);
+    return true;
+  });
 }
 
 struct PlainPredicateMask {
@@ -429,24 +645,16 @@ struct PlainPredicateMask {
   static bool FillPlainPredicateMaskAvx2(const char* region, uint32_t n,
                                          ScanOp op, int64_t lit,
                                          uint64_t* bits) {
-    switch (op) {
-      case ScanOp::kEq:
-        FillPlainMask<Cmp::kEq>(region, n, op, lit, bits);
-        return true;
-      case ScanOp::kLt:
-        FillPlainMask<Cmp::kLt>(region, n, op, lit, bits);
-        return true;
-      case ScanOp::kLe:
-        FillPlainMask<Cmp::kLe>(region, n, op, lit, bits);
-        return true;
-      case ScanOp::kGt:
-        FillPlainMask<Cmp::kGt>(region, n, op, lit, bits);
-        return true;
-      case ScanOp::kGe:
-        FillPlainMask<Cmp::kGe>(region, n, op, lit, bits);
-        return true;
-    }
-    return false;
+    return DispatchScanOp<bool>(op, [&](auto tag) {
+      constexpr ScanOp kOp = decltype(tag)::value;
+      constexpr Cmp kCmp = kOp == ScanOp::kEq   ? Cmp::kEq
+                           : kOp == ScanOp::kLt ? Cmp::kLt
+                           : kOp == ScanOp::kLe ? Cmp::kLe
+                           : kOp == ScanOp::kGt ? Cmp::kGt
+                                                : Cmp::kGe;
+      FillPlainMask<kCmp>(region, n, op, lit, bits);
+      return true;
+    });
   }
 };
 #elif defined(__ARM_NEON) && defined(__aarch64__)
@@ -514,25 +722,16 @@ void FillMaskNeon(const int64_t* vals, uint32_t n, ScanOp op, int64_t lit,
 bool FillPredicateMaskNeon(const int64_t* vals, uint32_t n, ScanOp op,
                            int64_t lit, uint64_t* bits) {
   using predicate_mask::Cmp;
-  using predicate_mask::FillMaskNeon;
-  switch (op) {
-    case ScanOp::kEq:
-      FillMaskNeon<Cmp::kEq>(vals, n, op, lit, bits);
-      return true;
-    case ScanOp::kLt:
-      FillMaskNeon<Cmp::kLt>(vals, n, op, lit, bits);
-      return true;
-    case ScanOp::kLe:
-      FillMaskNeon<Cmp::kLe>(vals, n, op, lit, bits);
-      return true;
-    case ScanOp::kGt:
-      FillMaskNeon<Cmp::kGt>(vals, n, op, lit, bits);
-      return true;
-    case ScanOp::kGe:
-      FillMaskNeon<Cmp::kGe>(vals, n, op, lit, bits);
-      return true;
-  }
-  return false;
+  return DispatchScanOp<bool>(op, [&](auto tag) {
+    constexpr ScanOp kOp = decltype(tag)::value;
+    constexpr Cmp kCmp = kOp == ScanOp::kEq   ? Cmp::kEq
+                         : kOp == ScanOp::kLt ? Cmp::kLt
+                         : kOp == ScanOp::kLe ? Cmp::kLe
+                         : kOp == ScanOp::kGt ? Cmp::kGt
+                                              : Cmp::kGe;
+    predicate_mask::FillMaskNeon<kCmp>(vals, n, op, lit, bits);
+    return true;
+  });
 }
 
 struct PlainPredicateMask {
@@ -597,24 +796,16 @@ struct PlainPredicateMask {
   static bool FillPlainPredicateMaskNeon(const char* region, uint32_t n,
                                          ScanOp op, int64_t lit,
                                          uint64_t* bits) {
-    switch (op) {
-      case ScanOp::kEq:
-        FillPlainMaskNeon<Cmp::kEq>(region, n, op, lit, bits);
-        return true;
-      case ScanOp::kLt:
-        FillPlainMaskNeon<Cmp::kLt>(region, n, op, lit, bits);
-        return true;
-      case ScanOp::kLe:
-        FillPlainMaskNeon<Cmp::kLe>(region, n, op, lit, bits);
-        return true;
-      case ScanOp::kGt:
-        FillPlainMaskNeon<Cmp::kGt>(region, n, op, lit, bits);
-        return true;
-      case ScanOp::kGe:
-        FillPlainMaskNeon<Cmp::kGe>(region, n, op, lit, bits);
-        return true;
-    }
-    return false;
+    return DispatchScanOp<bool>(op, [&](auto tag) {
+      constexpr ScanOp kOp = decltype(tag)::value;
+      constexpr Cmp kCmp = kOp == ScanOp::kEq   ? Cmp::kEq
+                           : kOp == ScanOp::kLt ? Cmp::kLt
+                           : kOp == ScanOp::kLe ? Cmp::kLe
+                           : kOp == ScanOp::kGt ? Cmp::kGt
+                                                : Cmp::kGe;
+      FillPlainMaskNeon<kCmp>(region, n, op, lit, bits);
+      return true;
+    });
   }
 };
 #endif
@@ -887,19 +1078,9 @@ inline __m256i ScanMatchMaskFixed(__m256i v, __m256i vlit) {
 }
 
 inline __m256i ScanMatchMask(__m256i v, ScanOp op, __m256i vlit) {
-  switch (op) {
-    case ScanOp::kEq:
-      return ScanMatchMaskFixed<ScanOp::kEq>(v, vlit);
-    case ScanOp::kLe:
-      return ScanMatchMaskFixed<ScanOp::kLe>(v, vlit);
-    case ScanOp::kLt:
-      return ScanMatchMaskFixed<ScanOp::kLt>(v, vlit);
-    case ScanOp::kGe:
-      return ScanMatchMaskFixed<ScanOp::kGe>(v, vlit);
-    case ScanOp::kGt:
-      return ScanMatchMaskFixed<ScanOp::kGt>(v, vlit);
-  }
-  return _mm256_setzero_si256();
+  return DispatchScanOp<__m256i>(op, [&](auto tag) {
+    return ScanMatchMaskFixed<decltype(tag)::value>(v, vlit);
+  });
 }
 
 bool PlainSum128Avx2(const char* region, uint32_t n,
@@ -1079,24 +1260,10 @@ bool ScanPlainCountSumAvx2Impl(const char* region, uint32_t n, ScanOp op,
 bool ScanPlainCountSumAvx2(const char* region, uint32_t n, ScanOp op,
                            int64_t lit, uint64_t* count_out,
                            uint64_t* sum_out) {
-  switch (op) {
-    case ScanOp::kEq:
-      return ScanPlainCountSumAvx2Impl<ScanOp::kEq>(region, n, op, lit,
-                                                    count_out, sum_out);
-    case ScanOp::kLe:
-      return ScanPlainCountSumAvx2Impl<ScanOp::kLe>(region, n, op, lit,
-                                                    count_out, sum_out);
-    case ScanOp::kLt:
-      return ScanPlainCountSumAvx2Impl<ScanOp::kLt>(region, n, op, lit,
-                                                    count_out, sum_out);
-    case ScanOp::kGe:
-      return ScanPlainCountSumAvx2Impl<ScanOp::kGe>(region, n, op, lit,
-                                                    count_out, sum_out);
-    case ScanOp::kGt:
-      return ScanPlainCountSumAvx2Impl<ScanOp::kGt>(region, n, op, lit,
-                                                    count_out, sum_out);
-  }
-  return false;
+  return DispatchScanOp<bool>(op, [&](auto tag) {
+    return ScanPlainCountSumAvx2Impl<decltype(tag)::value>(region, n, op, lit,
+                                                           count_out, sum_out);
+  });
 }
 #elif defined(__ARM_NEON) && defined(__aarch64__)
 template <ScanOp Op>
@@ -1115,19 +1282,9 @@ inline uint64x2_t ScanMatchMaskFixedNeon(int64x2_t v, int64x2_t vlit) {
 }
 
 inline uint64x2_t ScanMatchMaskNeon(int64x2_t v, ScanOp op, int64x2_t vlit) {
-  switch (op) {
-    case ScanOp::kEq:
-      return ScanMatchMaskFixedNeon<ScanOp::kEq>(v, vlit);
-    case ScanOp::kLe:
-      return ScanMatchMaskFixedNeon<ScanOp::kLe>(v, vlit);
-    case ScanOp::kLt:
-      return ScanMatchMaskFixedNeon<ScanOp::kLt>(v, vlit);
-    case ScanOp::kGe:
-      return ScanMatchMaskFixedNeon<ScanOp::kGe>(v, vlit);
-    case ScanOp::kGt:
-      return ScanMatchMaskFixedNeon<ScanOp::kGt>(v, vlit);
-  }
-  return vdupq_n_u64(0);
+  return DispatchScanOp<uint64x2_t>(op, [&](auto tag) {
+    return ScanMatchMaskFixedNeon<decltype(tag)::value>(v, vlit);
+  });
 }
 
 bool PlainSum128Neon(const char* region, uint32_t n,
@@ -1250,24 +1407,10 @@ bool ScanPlainCountSumNeonImpl(const char* region, uint32_t n, ScanOp op,
 bool ScanPlainCountSumNeon(const char* region, uint32_t n, ScanOp op,
                            int64_t lit, uint64_t* count_out,
                            uint64_t* sum_out) {
-  switch (op) {
-    case ScanOp::kEq:
-      return ScanPlainCountSumNeonImpl<ScanOp::kEq>(region, n, op, lit,
-                                                    count_out, sum_out);
-    case ScanOp::kLe:
-      return ScanPlainCountSumNeonImpl<ScanOp::kLe>(region, n, op, lit,
-                                                    count_out, sum_out);
-    case ScanOp::kLt:
-      return ScanPlainCountSumNeonImpl<ScanOp::kLt>(region, n, op, lit,
-                                                    count_out, sum_out);
-    case ScanOp::kGe:
-      return ScanPlainCountSumNeonImpl<ScanOp::kGe>(region, n, op, lit,
-                                                    count_out, sum_out);
-    case ScanOp::kGt:
-      return ScanPlainCountSumNeonImpl<ScanOp::kGt>(region, n, op, lit,
-                                                    count_out, sum_out);
-  }
-  return false;
+  return DispatchScanOp<bool>(op, [&](auto tag) {
+    return ScanPlainCountSumNeonImpl<decltype(tag)::value>(region, n, op, lit,
+                                                           count_out, sum_out);
+  });
 }
 #endif
 
@@ -1447,9 +1590,7 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
     }
   }
   if (s == Scheme::kAlp) {
-    // [exp u8][backend u8][nexc u16][exc 10B x nexc][inner region]. Mantissa
-    // values decode through the backend's bulk path, then exception
-    // positions patch their rows with the stored full values.
+    // [exp u8][backend u8][nexc u16][exc 10B x nexc][inner region].
     const char* alp_end = region_end;
     if (alp_end == nullptr || region + 4 > alp_end) {
       std::fill(out, out + rc, 0);
@@ -1458,117 +1599,38 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
     const int exp = static_cast<uint8_t>(region[0]);
     const auto backend = static_cast<Scheme>(static_cast<uint8_t>(region[1]));
     const uint32_t nexc = ReadBE16(region + 2);
-    if (exp > 18 || nexc > rc) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
     const char* exc = region + 4;
-    if (exc + (static_cast<size_t>(nexc) * 10) > alp_end) {
+    if (exp > 18 || nexc > rc ||
+        exc + (static_cast<size_t>(nexc) * 10) > alp_end) {
       std::fill(out, out + rc, 0);
       return;
     }
     const char* inner = exc + (static_cast<size_t>(nexc) * 10);
-    if (backend == Scheme::kBitWeave) {
-      if (inner + 9 > alp_end) {
-        std::fill(out, out + rc, 0);
-        return;
-      }
+    uint32_t inner_prm = 0;
+    bool inner_ok = false;
+    if (backend == Scheme::kBitWeave && inner + 9 <= alp_end) {
       const int w = static_cast<int>(static_cast<uint8_t>(inner[8]));
-      const size_t pack_bytes =
+      const size_t pb =
           (static_cast<size_t>(rc) * static_cast<size_t>(w) + 7) / 8;
-      if (w <= 0 || w > 64 || inner + 9 + pack_bytes > alp_end) {
-        std::fill(out, out + rc, 0);
-        return;
-      }
-      const auto base_v = static_cast<int64_t>(ReadBE64(inner));
-      for (uint32_t i = 0; i < rc; ++i) {
-        const uint64_t moff = UnpackBitAt(
-            inner + 9, static_cast<uint64_t>(i) * static_cast<uint64_t>(w), w);
-        const auto m =
-            static_cast<int64_t>(static_cast<uint64_t>(base_v) + moff);
-        const double back = static_cast<double>(m) / AlpFactorOf(exp);
-        uint64_t b{};
-        std::memcpy(&b, &back, sizeof(b));
-        out[i] = static_cast<int64_t>(b);
-      }
+      inner_ok = (w > 0 && w <= 64 && inner + 9 + pb <= alp_end);
     } else if (backend == Scheme::kConst) {
-      if (inner + 8 > alp_end) {
-        std::fill(out, out + rc, 0);
-        return;
-      }
-      const auto m = static_cast<int64_t>(ReadBE64(inner));
-      const double back = static_cast<double>(m) / AlpFactorOf(exp);
-      uint64_t b{};
-      std::memcpy(&b, &back, sizeof(b));
-      const auto v = static_cast<int64_t>(b);
-      for (uint32_t i = 0; i < rc; ++i) {
-        out[i] = v;
-      }
-    } else if (backend == Scheme::kRle) {
-      if (inner + 4 > alp_end) {
-        std::fill(out, out + rc, 0);
-        return;
-      }
-      const uint32_t runs = ReadBE32(inner);
-      if (runs == 0 || runs > rc ||
-          inner + 4 + (static_cast<size_t>(runs) * 12) > alp_end) {
-        std::fill(out, out + rc, 0);
-        return;
-      }
-      // Run expansion in region order (mirrors the kRle bulk semantics);
-      // rows past the covered extent decode as 0.
-      uint64_t acc = 0;
-      const char* q = inner + 4;
-      for (uint32_t r2 = 0; r2 < runs && acc < rc; ++r2) {
-        const auto rv = static_cast<int64_t>(ReadBE64(q));
-        const uint64_t len = ReadBE32(q + 8);
-        const uint64_t next = acc + len;
-        const uint64_t run_end = (next > rc) ? rc : next;
-        const double back = static_cast<double>(rv) / AlpFactorOf(exp);
-        uint64_t b{};
-        std::memcpy(&b, &back, sizeof(b));
-        const auto v = static_cast<int64_t>(b);
-        for (uint64_t i = acc; i < run_end; ++i) {
-          out[static_cast<size_t>(i)] = v;
-        }
-        acc = next;
-        q += 12;
-      }
-      for (uint64_t i = acc; i < rc; ++i) {
-        out[static_cast<size_t>(i)] = 0;
-      }
+      inner_ok = (inner + 8 <= alp_end);
+    } else if (backend == Scheme::kRle && inner + 4 <= alp_end) {
+      inner_prm = ReadBE32(inner);
+      inner_ok = (inner_prm > 0 && inner_prm <= rc &&
+                  inner + 4 + (static_cast<size_t>(inner_prm) * 12) <= alp_end);
     } else if (backend == Scheme::kDict) {
-      if (inner + 2 > alp_end) {
-        std::fill(out, out + rc, 0);
-        return;
-      }
-      const uint16_t ncodes = ReadBE16(inner);
-      const int cw = BitsNeeded(ncodes > 0 ? ncodes - 1 : 0);
-      const size_t dict_base =
-          2 + ((static_cast<size_t>(rc) * static_cast<size_t>(cw) + 7) / 8);
-      if (ncodes == 0 ||
-          inner + dict_base + (static_cast<size_t>(ncodes) * 8) > alp_end) {
-        std::fill(out, out + rc, 0);
-        return;
-      }
-      const char* dict = inner + dict_base;
-      for (uint32_t i = 0; i < rc; ++i) {
-        const uint64_t code = UnpackBitAt(
-            inner + 2, static_cast<uint64_t>(i) * static_cast<uint64_t>(cw),
-            cw);
-        // Codes past the dictionary decode as 0 (mirrors kDict).
-        const int64_t m = (code < ncodes)
-                              ? static_cast<int64_t>(ReadBE64(
-                                    dict + (static_cast<size_t>(code) * 8)))
-                              : 0;
-        const double back = static_cast<double>(m) / AlpFactorOf(exp);
-        uint64_t b{};
-        std::memcpy(&b, &back, sizeof(b));
-        out[i] = static_cast<int64_t>(b);
-      }
-    } else {
+      ParsedI64Dict d;
+      inner_ok = ParseI64Dict(inner, alp_end, rc, &d);
+    }
+    if (!inner_ok) {
       std::fill(out, out + rc, 0);
       return;
+    }
+    DecodeInt64RegionFast(inner, alp_end, backend, inner_prm, rc, out);
+    const double f10 = AlpFactorOf(exp);
+    for (uint32_t i = 0; i < rc; ++i) {
+      out[i] = AlpDecodeMantissa(out[i], f10);
     }
     for (uint32_t k = 0; k < nexc; ++k) {
       const uint32_t pos = ReadBE16(exc + (static_cast<size_t>(k) * 10));
@@ -1618,41 +1680,14 @@ void DecodeInt64RegionFast(const char* region, const char* region_end, Scheme s,
     return;
   }
   if (s == Scheme::kDict || s == Scheme::kOpDict) {
-    // Bit-packed dictionary codes (width cw, MSB-first). Unpack them from a
-    // 64-bit window instead of UnpackBitAt per element. kOpDict shares the
-    // byte layout (sorted dict, rank codes) and therefore the bulk path.
-    const char* reg_end = region_end;
-    if (reg_end == nullptr || region + 2 > reg_end) {
+    ParsedI64Dict d;
+    if (!ParseI64Dict(region, region_end, rc, &d)) {
       std::fill(out, out + rc, 0);
       return;
     }
-    const uint16_t ncodes = ReadBE16(region);
-    // ncodes == 0 made `ncodes - 1` wrap to 0xFFFFFFFFFFFF: cw became 64
-    // and every code read garbage. Guard like Int64RegionAt.
-    if (ncodes == 0) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    const int cw = BitsNeeded(ncodes - 1);
-    const char* packed = region + 2;
-    const size_t dict_base =
-        2 + ((static_cast<size_t>(rc) * static_cast<size_t>(cw) + 7) / 8);
-    const char* dict = region + dict_base;
-    // The validator floors the region at 4B/entry but int64 dicts need
-    // 8B/entry: a region built at the floor would read code*8 bytes past
-    // the region. Zero-fill instead (matches the clamped-code decode).
-    if (dict + (static_cast<size_t>(ncodes) * sizeof(int64_t)) > reg_end) {
-      std::fill(out, out + rc, 0);
-      return;
-    }
-    WordBitReader br(packed, dict);
+    WordBitReader br(d.codes, d.dict);
     for (uint32_t i = 0; i < rc; ++i) {
-      const uint64_t code = br.get(cw);
-      // Clamp corrupt high codes (see Int64RegionAt kDict note).
-      out[i] =
-          (code >= ncodes)
-              ? 0
-              : static_cast<int64_t>(ReadBE64(dict + (code * sizeof(int64_t))));
+      out[i] = d.ValueAt(br.get(d.cw));
     }
     return;
   }
@@ -1920,118 +1955,6 @@ bool Chimp128ColumnCountSum(const PaxChunk& chunk, slot_t col,
   return true;
 }
 
-bool TryFastDoubleColumnCountSum(const PaxChunk& chunk, slot_t col,
-                                 PaxChunk::CompareOp op, double literal,
-                                 uint64_t* count_out, double* sum_out,
-                                 const Schema* sc) {
-  if (count_out == nullptr || sum_out == nullptr) {
-    return false;
-  }
-  const PaxChunk::Footer& f = chunk.GetFooter();
-  if (col >= f.column_count || f.row_counts.size() < f.row_group_count ||
-      f.encodings.size() <
-          static_cast<size_t>(f.row_group_count) * f.column_count) {
-    return false;
-  }
-  for (uint32_t g = 0; g < f.row_group_count; ++g) {
-    if (f.row_counts[g] == 0) {
-      continue;
-    }
-    const auto s = static_cast<Scheme>(
-        f.encodings[(static_cast<size_t>(g) * f.column_count) + col]);
-    if (s == Scheme::kChimp128) {
-      return Chimp128ColumnCountSum(chunk, col, op, literal, count_out, sum_out,
-                                    sc);
-    }
-  }
-  return false;
-}
-
-bool TryFastDoubleRegionRangeCountSum(const char* region, size_t region_size,
-                                      PaxChunk::Scheme scheme, uint32_t param,
-                                      uint32_t rows, bool has_lo,
-                                      bool lo_inclusive, double lo, bool has_hi,
-                                      bool hi_inclusive, double hi,
-                                      uint64_t* count_out, double* sum_out) {
-  if (count_out == nullptr || sum_out == nullptr || region == nullptr) {
-    return false;
-  }
-  if (scheme != Scheme::kChimp128) {
-    return false;
-  }
-  if (rows == 0 || (has_lo && std::isnan(lo)) || (has_hi && std::isnan(hi))) {
-    *count_out = 0;
-    *sum_out = 0.0;
-    return true;
-  }
-  const char* end = region + region_size;
-  const auto matches = [&](double v) -> bool {
-    const bool lo_ok = !has_lo || (lo_inclusive ? v >= lo : v > lo);
-    const bool hi_ok = !has_hi || (hi_inclusive ? v <= hi : v < hi);
-    return lo_ok && hi_ok;
-  };
-  const auto none_match = [&](double mn, double mx) -> bool {
-    if (has_lo && (lo_inclusive ? mx < lo : mx <= lo)) {
-      return true;
-    }
-    if (has_hi && (hi_inclusive ? mn > hi : mn >= hi)) {
-      return true;
-    }
-    return false;
-  };
-  const auto all_match = [&](double mn, double mx) -> bool {
-    const bool lo_ok = !has_lo || (lo_inclusive ? mn >= lo : mn > lo);
-    const bool hi_ok = !has_hi || (hi_inclusive ? mx <= hi : mx < hi);
-    return lo_ok && hi_ok;
-  };
-
-  uint64_t count = 0;
-  double sum = 0.0;
-  if (scheme == Scheme::kChimp128) {
-    Chimp128Region parsed;
-    if (!ParseChimp128Region(region, rows, param, end, &parsed)) {
-      return false;
-    }
-    for (uint32_t block = 0; block < parsed.block_count; ++block) {
-      const Chimp128Block& md = parsed.blocks[block];
-      if (md.numeric_metadata) {
-        const double mn = Chimp128Double(md.minimum);
-        const double mx = Chimp128Double(md.maximum);
-        if (none_match(mn, mx)) {
-          continue;
-        }
-        if (all_match(mn, mx)) {
-          const double block_sum = Chimp128Double(md.sum);
-          // Finite floating-point reassociation across blocks is intentionally
-          // permitted per SQL SUM(FLOAT64) unordered-accumulation semantics;
-          // non-finite/NaN cases fall back to per-row decode.
-          if (!std::isinf(block_sum) && !std::isnan(block_sum) &&
-              !std::isinf(sum + block_sum)) {
-            count += md.rows;
-            sum += block_sum;
-            continue;
-          }
-        }
-      }
-      std::array<uint64_t, kChimp128BlockRows> decoded{};
-      if (!DecodeChimp128Block(md, decoded.data())) {
-        return false;
-      }
-      for (uint32_t r = 0; r < md.rows; ++r) {
-        const double v = Chimp128Double(decoded[r]);
-        if (matches(v)) {
-          ++count;
-          sum += v;
-        }
-      }
-    }
-    *count_out = count;
-    *sum_out = sum;
-    return true;
-  }
-  return false;
-}
-
 uint64_t ApproxCountDistinct(const PaxChunk& chunk, slot_t col) {
   const PaxChunk::Footer& f = chunk.GetFooter();
   if (!f.hll_present || col >= f.column_count) {
@@ -2131,36 +2054,12 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
   // way, so validate them too. With a schema supplied, additionally gate
   // every referenced column on its DECLARED type: decoding a varchar
   // region as int64 yields plausible garbage, not an error.
-  if (plan.col >= f.column_count) {
+  if (!FooterSupportsPushdown(f) || !ValidPushdownCol(f, plan.col, sc) ||
+      std::any_of(plan.preds.begin(), plan.preds.end(),
+                  [&](const Predicate& p) {
+                    return !ValidPushdownCol(f, p.col, sc);
+                  })) {
     return ReduceResult{};
-  }
-  for (const auto& p : plan.preds) {
-    if (p.col >= f.column_count) {
-      return ReduceResult{};
-    }
-  }
-  // Hand-built-footer guard: every loop below indexes row_counts[g] and the
-  // per-cell footer arrays before any validation. Declared-but-absent
-  // arrays would read out of bounds; report the chunk unusable instead.
-  if (f.row_counts.size() < f.row_group_count ||
-      f.column_offsets.size() <
-          static_cast<size_t>(f.row_group_count) * f.column_count ||
-      f.encodings.size() < f.column_offsets.size() ||
-      f.params.size() < f.column_offsets.size()) {
-    return ReduceResult{};
-  }
-  if (sc != nullptr) {
-    const auto i64 = [sc](slot_t c) {
-      return IsSignedInt64PushdownColumn(*sc, c);
-    };
-    if (!i64(plan.col)) {
-      return ReduceResult{};
-    }
-    for (const auto& p : plan.preds) {
-      if (!i64(p.col)) {
-        return ReduceResult{};
-      }
-    }
   }
 
   // APPROX_COUNT_DISTINCT: answered entirely from the footer HLL sketches
@@ -2182,26 +2081,11 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
       (plan.op == AggOp::kMin || plan.op == AggOp::kMax)) {
     int64_t mn = 0, mx = 0;
     if (chunk.ColumnMinMax(plan.col, &mn, &mx) == Status::kSuccess) {
-      const PaxChunk::Footer& f = chunk.GetFooter();
       uint64_t non_null_count = 0;
       for (uint32_t g = 0; g < f.row_group_count; ++g) {
         const uint16_t rc = f.row_counts[g];
-        const uint8_t* nbits = chunk.CellNullBits(g, plan.col);
-        if (nbits == nullptr) {
-          non_null_count += rc;
-        } else {
-          uint64_t nulls = 0;
-          const uint32_t full_bytes = rc >> 3;
-          for (uint32_t b = 0; b < full_bytes; ++b) {
-            nulls += static_cast<uint64_t>(__builtin_popcount(nbits[b]));
-          }
-          if ((rc & 7U) != 0U) {
-            const auto mask = static_cast<uint8_t>(0xFFU << (8U - (rc & 7U)));
-            nulls += static_cast<uint64_t>(
-                __builtin_popcount(nbits[full_bytes] & mask));
-          }
-          non_null_count += rc - nulls;
-        }
+        non_null_count +=
+            rc - CountSetBitsMsbFull(chunk.CellNullBits(g, plan.col), rc);
       }
       res.count = non_null_count;
       res.min_val = mn;
@@ -2397,182 +2281,111 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
           continue;
         }
         if (ts == Scheme::kRle) {
-          // Hand-built-footer guard: the run walk is bounded by the footer
-          // param; a param beyond the actual region would read into the
-          // footer. Skip this group's contributions rather than fold in
-          // garbage (the DICT block below must not see an RLE region, so
-          // this arm always continues).
-          if (treg_end != nullptr &&
-              tr + 4 + (static_cast<size_t>(f.params[toff]) * 12) <= treg_end) {
-            uint32_t pos = 0;
-            const char* q = tr + 4;
-            for (uint32_t r = 0; r < f.params[toff] && pos < rc; ++r) {
-              const auto v = static_cast<int64_t>(ReadBE64(q));
-              // u64 extent math: a hostile len wrapped pos+len in uint32,
-              // regressed `pos` and re-folded the same rows into the
-              // aggregate.
-              const uint64_t next =
-                  static_cast<uint64_t>(pos) + ReadBE32(q + 8);
-              const uint32_t end =
-                  (next > rc) ? rc : static_cast<uint32_t>(next);
-              // SUM weights count selected NON-NULL rows only: null cells
-              // decode as raw 0 and contribute nothing; MIN/MAX keep the
-              // any-selected-row gate.
-              const uint64_t w = plan.op == AggOp::kSum
-                                     ? SelNonNullCount(sel, tnulls, pos, end)
-                                     : SelPopcountRange(sel, pos, end);
-              if (w > 0) {
-                if (plan.op == AggOp::kSum) {
-                  if (!TryAccumulateScaledSum(
-                          plan.coeff, v * static_cast<platform::Int128>(w),
-                          &res.sum)) {
-                    return ReduceResult{};
-                  }
-                } else if (v != 0 ||
-                           SelNonNullCount(sel, tnulls, pos, end) > 0) {
-                  consider(v);
-                }
-              }
-              pos = end;
-              q += 12;
+          uint32_t pos = 0;
+          bool sum_overflow = false;
+          if (WalkRleRuns(
+                  tr, treg_end, f.params[toff], rc,
+                  [&](int64_t v, uint32_t p0, uint32_t p1) {
+                    const uint64_t w =
+                        plan.op == AggOp::kSum
+                            ? SelNonNullCount(sel, tnulls, p0, p1)
+                            : SelPopcountRange(sel, p0, p1);
+                    if (w > 0) {
+                      if (plan.op == AggOp::kSum) {
+                        if (!TryAccumulateScaledSum(
+                                plan.coeff,
+                                v * static_cast<platform::Int128>(w),
+                                &res.sum)) {
+                          sum_overflow = true;
+                        }
+                      } else if (v != 0 ||
+                                 SelNonNullCount(sel, tnulls, p0, p1) > 0) {
+                        consider(v);
+                      }
+                    }
+                  },
+                  &pos)) {
+            if (sum_overflow) {
+              return ReduceResult{};
             }
-            // A structurally valid region can still leave rows past the
-            // last run (runs sum < rc). The decoders answer those rows as
-            // raw 0 (Int64RegionAt kRle falls off the run walk to `return
-            // 0`) and TryFastPredicateMask / GroupBySumColumn fold the tail
-            // accordingly; MIN/MAX must too, or the compressed kernel
-            // disagrees with the generic path on the same chunk.
-            if (pos < rc && SelNonNullCount(sel, tnulls, pos, rc) > 0) {
+            if (plan.op != AggOp::kSum && pos < rc &&
+                SelNonNullCount(sel, tnulls, pos, rc) > 0) {
               consider(0);
             }
           }
           continue;
         }
-        // DICT: histogram the selected codes once, aggregate over the
-        // dictionary (LowCardinality-style). Codes past ncodes decode to 0.
-        // Gate explicitly on kDict/kOpDict so parse failures in earlier
-        // compressed-domain arms fall through to the generic decode path
-        // instead of interpreting foreign bytes as a dict.
         if (ts == Scheme::kDict || ts == Scheme::kOpDict) {
-          const uint16_t ncodes = ReadBE16(tr);
-          const size_t dict_base =
-              2 +
-              ((static_cast<size_t>(rc) * static_cast<size_t>(BitsNeeded(
-                                              ncodes > 0 ? ncodes - 1 : 0)) +
-                7) /
-               8);
-          const char* dict = tr + dict_base;
-          // The validator floors the region at 4B/entry but an int64 dict
-          // consumes 8B/entry: a region built at the floor (or a hand-built
-          // footer) would read ncodes*8 bytes past the region into the
-          // footer. Fall through to the generic decode path, which clamps
-          // every cell of this region to raw 0.
-          const bool dict_ok =
-              ncodes > 0 && treg_end != nullptr &&
-              dict + (static_cast<size_t>(ncodes) * sizeof(int64_t)) <=
-                  treg_end;
-          if (dict_ok) {
-            const int cw = BitsNeeded(ncodes - 1);
-            // The histogram is a handful of counters for the low-cardinality
-            // columns this kernel exists for, and it was a heap allocation per
-            // row group per query; keep it on the stack whenever the dictionary
-            // is small enough (the DICT validator's own kHuffDict-family
-            // ceiling is far above this, so the heap path still covers wide
-            // regions).
+          ParsedI64Dict d;
+          if (ParseI64Dict(tr, treg_end, rc, &d)) {
             std::array<uint64_t, 257> freq_stack{};
             std::vector<uint64_t> freq_heap;
-            const size_t nfreq = static_cast<size_t>(ncodes) + 1;
+            const size_t nfreq = static_cast<size_t>(d.ncodes) + 1;
             uint64_t* freq = freq_stack.data();
-            if (nfreq > sizeof(freq_stack) / sizeof(freq_stack[0])) {
+            if (nfreq > freq_stack.size()) {
               freq_heap.assign(nfreq, 0);
               freq = freq_heap.data();
             } else {
-              std::memset(freq_stack.data(), 0, nfreq * sizeof(freq_stack[0]));
+              std::memset(freq_stack.data(), 0, nfreq * sizeof(uint64_t));
             }
-            // SUM takes the specialized histogram (no lambda, so the strength
-            // reduction is uncontested); MIN/MAX keep the generic fold.
+            const auto fold_dict_sum = [&]() {
+              for (uint16_t k = 0; k < d.ncodes; ++k) {
+                if (freq[k] != 0 &&
+                    !TryAccumulateScaledSum(
+                        plan.coeff,
+                        d.ValueAt(k) * static_cast<platform::Int128>(freq[k]),
+                        &res.sum)) {
+                  return false;
+                }
+              }
+              return true;
+            };
             if (plan.op == AggOp::kSum &&
-                DictPassByteExpandable(static_cast<uint32_t>(cw))) {
-              const uint8_t* codes = reinterpret_cast<const uint8_t*>(tr) + 2;
-              switch (8U / static_cast<uint32_t>(cw)) {
+                DictPassByteExpandable(static_cast<uint32_t>(d.cw))) {
+              const auto* codes = reinterpret_cast<const uint8_t*>(d.codes);
+              switch (8U / static_cast<uint32_t>(d.cw)) {
                 case 8:
-                  DictSelectedCodeHistogramRun<8>(codes, rc, ncodes,
+                  DictSelectedCodeHistogramRun<8>(codes, rc, d.ncodes,
                                                   sel.bits.data(), freq);
                   break;
                 case 4:
-                  DictSelectedCodeHistogramRun<4>(codes, rc, ncodes,
+                  DictSelectedCodeHistogramRun<4>(codes, rc, d.ncodes,
                                                   sel.bits.data(), freq);
                   break;
                 default:
-                  DictSelectedCodeHistogramRun<2>(codes, rc, ncodes,
+                  DictSelectedCodeHistogramRun<2>(codes, rc, d.ncodes,
                                                   sel.bits.data(), freq);
                   break;
               }
-              for (uint16_t d = 0; d < ncodes; ++d) {
-                if (freq[d] == 0) {
-                  continue;
-                }
-                const auto v =
-                    static_cast<int64_t>(ReadBE64(dict + ((size_t)d * 8)));
-                if (!TryAccumulateScaledSum(
-                        plan.coeff, v * static_cast<platform::Int128>(freq[d]),
-                        &res.sum)) {
-                  return ReduceResult{};
-                }
+              if (!fold_dict_sum()) {
+                return ReduceResult{};
               }
-              // Codes past the dictionary decode to raw 0 and contribute 0 to a
-              // SUM, so the clamp bucket needs no term. COUNT comes from `sel`
-              // above, which counted it correctly.
               continue;
             }
             bool zero_nonnull = false;
-            // Histogram the selected rows' codes, then reduce that histogram
-            // against the dictionary: kMin/kMax see one value per distinct code
-            // instead of one per selected row.
             DictSelectedCodeFold(
-                tr, rc, static_cast<uint32_t>(cw), ncodes, sel.bits.data(),
+                tr, rc, static_cast<uint32_t>(d.cw), d.ncodes, sel.bits.data(),
                 [&](uint32_t row, uint32_t code) {
                   ++freq[code];
                   if (plan.op == AggOp::kSum || zero_nonnull) {
                     return;
                   }
-                  const int64_t v =
-                      code == ncodes
-                          ? 0
-                          : static_cast<int64_t>(ReadBE64(
-                                dict + (static_cast<size_t>(code) * 8)));
-                  // A selected row only counts as "a real 0 seen" when it is
-                  // not a NULL cell: the generic path skips nulls, so the
-                  // compressed fold must too.
-                  if (v == 0 && (tnulls == nullptr ||
-                                 ((static_cast<unsigned>(tnulls[row >> 3]) >>
-                                   (7U - (row & 7U))) &
-                                  1U) == 0)) {
+                  if (d.ValueAt(code) == 0 &&
+                      (tnulls == nullptr || !BitIsSetMsb(tnulls, row))) {
                     zero_nonnull = true;
                   }
                 });
             if (plan.op == AggOp::kSum) {
-              for (uint16_t d = 0; d < ncodes; ++d) {
-                if (freq[d] == 0) {
-                  continue;
-                }
-                const auto v =
-                    static_cast<int64_t>(ReadBE64(dict + ((size_t)d * 8)));
-                if (!TryAccumulateScaledSum(
-                        plan.coeff, v * static_cast<platform::Int128>(freq[d]),
-                        &res.sum)) {
-                  return ReduceResult{};
-                }
+              if (!fold_dict_sum()) {
+                return ReduceResult{};
               }
             } else {
-              for (uint16_t d = 0; d < ncodes; ++d) {
-                if (freq[d] == 0) {
-                  continue;
-                }
-                const auto v =
-                    static_cast<int64_t>(ReadBE64(dict + ((size_t)d * 8)));
-                if (v != 0) {
-                  consider(v);
+              for (uint16_t k = 0; k < d.ncodes; ++k) {
+                if (freq[k] != 0) {
+                  const int64_t v = d.ValueAt(k);
+                  if (v != 0) {
+                    consider(v);
+                  }
                 }
               }
               if (zero_nonnull) {
@@ -2580,7 +2393,7 @@ ReduceResult ReduceColumn(const PaxChunk& chunk, const ReducePlan& plan,
               }
             }
             continue;
-          }  // dict_ok: else fall through to the generic decode below
+          }  // fall through to generic decode
         }
       }
       // Scratch for the generic fold. This is the LAST resort, reached only
@@ -2712,18 +2525,7 @@ bool FastColumnSum(const PaxChunk& chunk, slot_t col, int64_t* sum_out,
       if (truncated || nbits == nullptr) {
         return false;
       }
-      uint32_t null_count = 0;
-      const size_t full_bytes = rc >> 3;
-      for (size_t bi = 0; bi < full_bytes; ++bi) {
-        null_count += static_cast<uint32_t>(std::popcount(nbits[bi]));
-      }
-      const uint32_t rem = rc & 7U;
-      if (rem != 0U) {
-        const auto tail_mask = static_cast<uint8_t>(0xFFU << (8U - rem));
-        null_count += static_cast<uint32_t>(
-            std::popcount(static_cast<uint8_t>(nbits[full_bytes] & tail_mask)));
-      }
-      non_null = rc - null_count;
+      non_null = rc - static_cast<uint32_t>(CountSetBitsMsbFull(nbits, rc));
     }
     c += non_null;
   }
@@ -2749,57 +2551,12 @@ StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
   const uint16_t cc = f.column_count;
   // Public API: col indexes col_sum_valid / column_offsets / all_zone_mins
   // below — an out-of-range col read out of bounds before any row work.
-  if (col >= cc) {
-    return ScanResult{};
-  }
-  // Hand-built-footer guard: the loops index row_counts[g] and the per-cell
-  // arrays; declared-but-absent arrays would read out of bounds.
-  if (f.row_counts.size() < f.row_group_count ||
-      f.column_offsets.size() <
-          static_cast<size_t>(f.row_group_count) * f.column_count ||
-      f.encodings.size() < f.column_offsets.size() ||
-      f.params.size() < f.column_offsets.size()) {
-    return ScanResult{};
-  }
-  // The kernel decodes the region as raw int64. When the caller supplies a
-  // schema, enforce the signed-int64 contract: a varchar/double/uint64
-  // column's region decoded as signed int64 produces wrong hit counts/sums.
-  if (sc != nullptr && !IsSignedInt64PushdownColumn(*sc, col)) {
+  if (!FooterSupportsPushdown(f) || !ValidPushdownCol(f, col, sc)) {
     return ScanResult{};
   }
 
   int64_t plo = INT64_MIN, phi = INT64_MAX;
-  bool range_empty = false;  // predicate is unsatisfiable regardless of data
-  switch (op) {
-    case ScanOp::kEq:
-      plo = phi = lit;
-      break;
-    case ScanOp::kLe:
-      phi = lit;
-      break;
-    case ScanOp::kLt:
-      // v < INT64_MIN matches nothing; avoid signed-overflow UB in lit - 1.
-      if (lit == INT64_MIN) {
-        range_empty = true;
-      } else {
-        phi = lit - 1;
-      }
-      break;
-    case ScanOp::kGe:
-      plo = lit;
-      break;
-    case ScanOp::kGt:
-      // v > INT64_MAX matches nothing; avoid signed-overflow UB in lit + 1.
-      if (lit == INT64_MAX) {
-        range_empty = true;
-      } else {
-        plo = lit + 1;
-      }
-      break;
-    default:
-      range_empty = false;  // unknown op: stay conservative (decode each row)
-      break;
-  }
+  const bool range_empty = !PredicateRange(op, lit, &plo, &phi);
 
   auto scan_rg = [&](uint32_t g, ScanResult& r) {
     if (range_empty) {
@@ -2858,16 +2615,8 @@ StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
     // sum. Complete per-cell postings make absence a proven zero (no decode,
     // no hashing). Raw semantics (nulls as 0) match the decode path below.
     if (op == ScanOp::kEq) {
-      const InvertedCell* cell = FindInvertedCell(f, g, col);
-      if (cell != nullptr) {
-        const InvertedPosting* p = FindInvertedPosting(*cell, lit);
-        if (p != nullptr) {
-          const uint64_t cnt = p->rows.size();
-          r.hit_count += cnt;
-          // Wrapping multiply: UB-free two's-complement truncation.
-          r.hit_sum = static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) +
-                                           (static_cast<uint64_t>(lit) * cnt));
-        }
+      if (MatchInvertedPostings(f, g, col, std::span<const int64_t>(&lit, 1),
+                                &r)) {
         return;
       }
       // Xor8 pre-filter: a definite "absent" skips the whole group with no
@@ -2992,61 +2741,18 @@ StatusOr<ScanResult> VectorizedScanColumn(const PaxChunk& chunk, slot_t col,
   };
 
   ScanResult total;
-  if (parallel && rg > 1 && scan_sweeps > 0) {
-    if (nthreads <= 0) {
-      nthreads = static_cast<int>(ParallelWorkerCount(rg));
-    }
-    nthreads = std::min(nthreads, static_cast<int>(rg));
-    nthreads = std::max(nthreads, 1);
-    // Persistent pool: threads are spawned ONCE and reused across all sweeps
-    // (re-spawning per sweep would dominate the cost for small row groups).
-    std::vector<ScanResult> res(static_cast<size_t>(nthreads));
-    // DecodeInt64ColumnRg throws std::out_of_range on hostile offsets; an
-    // exception escaping a std::thread invocable calls std::terminate, so
-    // park it in the worker's OWN slot (a shared exception_ptr written by
-    // two simultaneous throwers would itself be a data race) and rethrow
-    // on the caller's thread after the join.
-    std::vector<Status> worker_errors(static_cast<size_t>(nthreads),
-                                      Status::kSuccess);
-    RETURN_IF_FAIL(
-        RunParallelTasks(static_cast<size_t>(nthreads), [&](size_t t) {
-          try {
-            for (uint32_t sw = 0; sw < scan_sweeps; ++sw) {
-              for (auto g = static_cast<uint32_t>(t); g < rg;
-                   g += static_cast<uint32_t>(nthreads)) {
-                scan_rg(g, res[static_cast<size_t>(t)]);
-              }
-            }
-          } catch (...) {
-            worker_errors[static_cast<size_t>(t)] =
-                StatusFromCurrentException("pax chunk scan worker failed");
-          }
-        }));
-    for (const Status& worker_status : worker_errors) {
-      if (worker_status != Status::kSuccess) {
-        return worker_status;
-      }
-    }
-    for (auto& r : res) {
-      total.hit_count += r.hit_count;
-      // uint64 fold: hit_sum wraps by contract (two's-complement), so the
-      // cross-thread reduction must not reintroduce signed-overflow UB that
-      // the per-row-group accumulation carefully avoids.
-      total.hit_sum =
-          static_cast<int64_t>(static_cast<uint64_t>(total.hit_sum) +
-                               static_cast<uint64_t>(r.hit_sum));
-    }
-  } else {
-    try {
-      for (uint32_t sw = 0; sw < scan_sweeps; ++sw) {
-        for (uint32_t g = 0; g < rg; ++g) {
-          scan_rg(g, total);
-        }
-      }
-    } catch (...) {
-      return StatusFromCurrentException("pax chunk scan failed");
-    }
-  }
+  RETURN_IF_FAIL(RunParallelRgOrSeq(
+      parallel, nthreads, rg, scan_sweeps, &total, [] { return 0; },
+      [&](uint32_t g, ScanResult& r, int&) {
+        scan_rg(g, r);
+        return Status::kSuccess;
+      },
+      [](ScanResult& dst, const ScanResult& r) {
+        dst.hit_count += r.hit_count;
+        dst.hit_sum = static_cast<int64_t>(static_cast<uint64_t>(dst.hit_sum) +
+                                           static_cast<uint64_t>(r.hit_sum));
+        return Status::kSuccess;
+      }));
   return total;
 }
 
@@ -3058,19 +2764,7 @@ StatusOr<ScanResult> VectorizedScanColumnInList(const PaxChunk& chunk,
   const PaxChunk::Footer& f = chunk.GetFooter();
   const uint32_t rg = f.row_group_count;
   const uint16_t cc = f.column_count;
-  // Same public-API gates as VectorizedScanColumn: col indexes the per-cell
-  // arrays below; hand-built footers may declare arrays that are absent.
-  if (col >= cc) {
-    return ScanResult{};
-  }
-  if (f.row_counts.size() < f.row_group_count ||
-      f.column_offsets.size() <
-          static_cast<size_t>(f.row_group_count) * f.column_count ||
-      f.encodings.size() < f.column_offsets.size() ||
-      f.params.size() < f.column_offsets.size()) {
-    return ScanResult{};
-  }
-  if (sc != nullptr && !IsSignedInt64PushdownColumn(*sc, col)) {
+  if (!FooterSupportsPushdown(f) || !ValidPushdownCol(f, col, sc)) {
     return ScanResult{};
   }
 
@@ -3099,24 +2793,8 @@ StatusOr<ScanResult> VectorizedScanColumnInList(const PaxChunk& chunk,
     // below must split each covered range into its non-null rows (which
     // carry the stored value) and its null rows (which answer as 0).
     const uint8_t* nulls = RgColNullBits(f, g, col);
-    const auto null_count = [&](uint32_t lo, uint32_t hi) -> uint64_t {
-      if (nulls == nullptr) {
-        return 0;
-      }
-      uint64_t cnt = 0;
-      for (uint32_t i = lo; i < hi; ++i) {
-        if (((static_cast<unsigned>(nulls[i >> 3]) >> (7U - (i & 7U))) & 1U) !=
-            0) {
-          ++cnt;
-        }
-      }
-      return cnt;
-    };
     if (f.all_zm_present && zi < f.all_zone_mins.size() &&
         zi < f.all_zone_maxs.size()) {
-      // A group can match iff some literal falls inside its non-null zone
-      // or (when the group holds nulls) 0 is in the set -- null cells
-      // decode as raw 0, same as the decode path.
       const auto it =
           std::lower_bound(slits.begin(), slits.end(), f.all_zone_mins[zi]);
       const bool lit_in_zone = it != slits.end() && *it <= f.all_zone_maxs[zi];
@@ -3124,55 +2802,33 @@ StatusOr<ScanResult> VectorizedScanColumnInList(const PaxChunk& chunk,
         return;
       }
     }
-    // Inverted-index path: complete postings make absence a proven zero;
-    // one posting lookup per literal, no decode (the EQ path generalized).
-    const InvertedCell* cell = FindInvertedCell(f, g, col);
-    if (cell != nullptr) {
-      for (const int64_t lit : slits) {
-        if (const InvertedPosting* p = FindInvertedPosting(*cell, lit)) {
-          const uint64_t cnt = p->rows.size();
-          r.hit_count += cnt;
-          r.hit_sum = static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) +
-                                           (static_cast<uint64_t>(lit) * cnt));
-        }
-      }
+    if (MatchInvertedPostings(f, g, col, slits, &r)) {
       return;
     }
     const auto s = static_cast<Scheme>(f.encodings[zi]);
     const char* region = RegionStartAt(f, g, col, chunk.Data(), 0);
     const char* reg_end = RegionEndAt(f, g, col, chunk.Data());
-    // kDict/kOpDict pass table: translate the literal set into a code
-    // bitmap once per cell, then scan the packed codes once. Codes >= d
-    // decode as raw 0 and share the clamp bucket.
-    if ((s == Scheme::kDict || s == Scheme::kOpDict) && region != nullptr &&
-        reg_end != nullptr && reg_end - region >= 2) {
-      const uint16_t d = ReadBE16(region);
-      const int cw = BitsNeeded(d > 0 ? d - 1 : 0);
-      const size_t dict_base =
-          2 + ((static_cast<size_t>(rc) * static_cast<size_t>(cw) + 7) / 8);
-      const char* dict = region + dict_base;
-      if (d != 0 && d <= 1024 && d == f.params[zi] &&
-          dict + (static_cast<size_t>(d) * 8) <= reg_end) {
-        std::vector<uint8_t> pass(static_cast<size_t>(d) + 1, 0);
-        for (uint32_t e = 0; e < d; ++e) {
-          pass[e] = member(static_cast<int64_t>(
-                        ReadBE64(dict + (static_cast<size_t>(e) * 8))))
-                        ? 1
-                        : 0;
+    if (s == Scheme::kDict || s == Scheme::kOpDict) {
+      ParsedI64Dict d;
+      if (ParseI64Dict(region, reg_end, rc, &d) && d.ncodes <= 1024 &&
+          d.ncodes == f.params[zi]) {
+        std::vector<uint8_t> pass(static_cast<size_t>(d.ncodes) + 1, 0);
+        for (uint32_t e = 0; e < d.ncodes; ++e) {
+          pass[e] = member(d.ValueAt(e)) ? 1 : 0;
         }
-        pass[d] = zero_member ? 1 : 0;
-        WordBitReader br(region + 2, dict);
+        pass[d.ncodes] = zero_member ? 1 : 0;
+        WordBitReader br(d.codes, d.dict);
         uint64_t cnt = 0;
         uint64_t sm = 0;
         for (uint32_t i = 0; i < rc; ++i) {
-          const uint64_t code = br.get(cw);
-          const uint64_t cb = code < d ? code : d;
+          const uint64_t code = br.get(d.cw);
+          const uint64_t cb = code < d.ncodes ? code : d.ncodes;
           if (pass[cb] == 0) {
             continue;
           }
           ++cnt;
-          if (code < d) {
-            sm += ReadBE64(dict + (code * sizeof(int64_t)));
+          if (code < d.ncodes) {
+            sm += static_cast<uint64_t>(d.ValueAt(code));
           }
         }
         r.hit_count += cnt;
@@ -3180,12 +2836,10 @@ StatusOr<ScanResult> VectorizedScanColumnInList(const PaxChunk& chunk,
         return;
       }
     }
-    // kConst: one membership test covers the whole group.  Non-null rows
-    // carry the constant; null rows answer as raw 0 like the decode path.
     if (s == Scheme::kConst && region != nullptr && reg_end != nullptr &&
         reg_end - region >= 8) {
       const auto v = static_cast<int64_t>(ReadBE64(region));
-      const uint64_t nnull = null_count(0, rc);
+      const uint64_t nnull = CountSetBitsMsbFull(nulls, rc);
       const uint64_t nnonnull = rc - nnull;
       if (member(v)) {
         r.hit_count += nnonnull;
@@ -3193,40 +2847,32 @@ StatusOr<ScanResult> VectorizedScanColumnInList(const PaxChunk& chunk,
                                          (static_cast<uint64_t>(v) * nnonnull));
       }
       if (zero_member) {
-        r.hit_count += nnull;  // null rows decode as 0; 0 adds nothing to sum
+        r.hit_count += nnull;
       }
       return;
     }
-    // kRle run fold: one membership test per run.
     if (s == Scheme::kRle && region != nullptr && reg_end != nullptr &&
         reg_end - region >= 4) {
       const uint32_t runs = ReadBE32(region);
+      uint32_t acc = 0;
       if (runs == f.params[zi] &&
-          region + 4 + (static_cast<size_t>(runs) * 12) <= reg_end) {
-        const char* q = region + 4;
-        uint64_t acc = 0;
-        for (uint32_t i = 0; i < runs && acc < rc; ++i) {
-          const auto v = static_cast<int64_t>(ReadBE64(q));
-          const uint32_t len = ReadBE32(q + 8);
-          const uint64_t next = acc + len;
-          const uint32_t take =
-              (next > rc) ? rc - static_cast<uint32_t>(acc) : len;
-          // Null rows inside the run answer as raw 0, not as the run value.
-          const uint64_t nnull = null_count(static_cast<uint32_t>(acc),
-                                            static_cast<uint32_t>(acc) + take);
-          const uint64_t nnonnull = take - nnull;
-          if (member(v)) {
-            r.hit_count += nnonnull;
-            r.hit_sum =
-                static_cast<int64_t>(static_cast<uint64_t>(r.hit_sum) +
-                                     (static_cast<uint64_t>(v) * nnonnull));
-          }
-          if (zero_member) {
-            r.hit_count += nnull;
-          }
-          acc += take;
-          q += 12;
-        }
+          WalkRleRuns(
+              region, reg_end, runs, rc,
+              [&](int64_t v, uint32_t p0, uint32_t p1) {
+                const uint32_t take = p1 - p0;
+                const uint64_t nnull = CountSetBitsMsbRange(nulls, p0, p1);
+                const uint64_t nnonnull = take - nnull;
+                if (member(v)) {
+                  r.hit_count += nnonnull;
+                  r.hit_sum = static_cast<int64_t>(
+                      static_cast<uint64_t>(r.hit_sum) +
+                      (static_cast<uint64_t>(v) * nnonnull));
+                }
+                if (zero_member) {
+                  r.hit_count += nnull;
+                }
+              },
+              &acc)) {
         if (acc < rc && zero_member) {
           r.hit_count += rc - acc;
         }
@@ -3256,50 +2902,18 @@ StatusOr<ScanResult> VectorizedScanColumnInList(const PaxChunk& chunk,
   };
 
   ScanResult total;
-  if (parallel && rg > 1) {
-    if (nthreads <= 0) {
-      nthreads = static_cast<int>(ParallelWorkerCount(rg));
-    }
-    nthreads = std::min(nthreads, static_cast<int>(rg));
-    nthreads = std::max(nthreads, 1);
-    // Same threading contract as VectorizedScanColumn: per-worker result
-    // slots and a per-worker exception_ptr (a shared slot written by two
-    // simultaneous throwers would itself race).
-    std::vector<ScanResult> res(static_cast<size_t>(nthreads));
-    std::vector<Status> worker_errors(static_cast<size_t>(nthreads),
-                                      Status::kSuccess);
-    RETURN_IF_FAIL(
-        RunParallelTasks(static_cast<size_t>(nthreads), [&](size_t t) {
-          try {
-            for (auto g = static_cast<uint32_t>(t); g < rg;
-                 g += static_cast<uint32_t>(nthreads)) {
-              scan_rg(g, res[static_cast<size_t>(t)]);
-            }
-          } catch (...) {
-            worker_errors[static_cast<size_t>(t)] =
-                StatusFromCurrentException("pax chunk scan worker failed");
-          }
-        }));
-    for (const Status& worker_status : worker_errors) {
-      if (worker_status != Status::kSuccess) {
-        return worker_status;
-      }
-    }
-    for (auto& r : res) {
-      total.hit_count += r.hit_count;
-      total.hit_sum =
-          static_cast<int64_t>(static_cast<uint64_t>(total.hit_sum) +
-                               static_cast<uint64_t>(r.hit_sum));
-    }
-  } else {
-    try {
-      for (uint32_t g = 0; g < rg; ++g) {
-        scan_rg(g, total);
-      }
-    } catch (...) {
-      return StatusFromCurrentException("pax chunk scan failed");
-    }
-  }
+  RETURN_IF_FAIL(RunParallelRgOrSeq(
+      parallel, nthreads, rg, 1, &total, [] { return 0; },
+      [&](uint32_t g, ScanResult& r, int&) {
+        scan_rg(g, r);
+        return Status::kSuccess;
+      },
+      [](ScanResult& dst, const ScanResult& r) {
+        dst.hit_count += r.hit_count;
+        dst.hit_sum = static_cast<int64_t>(static_cast<uint64_t>(dst.hit_sum) +
+                                           static_cast<uint64_t>(r.hit_sum));
+        return Status::kSuccess;
+      }));
   return total;
 }
 
@@ -3502,6 +3116,28 @@ uint64_t SelectionMaskRange(const uint64_t* bits, uint32_t start,
 // DecodeInt64ColumnRg path would compare, keeping results identical. Returns
 // false for schemes without a compressed kernel (caller decodes normally).
 namespace {
+template <typename PredFn>
+inline void MarkMaskFromDictPass(const ParsedI64Dict& d, uint32_t rc,
+                                 uint8_t clamp_ok, uint64_t* out,
+                                 PredFn&& pred) {
+  std::array<uint8_t, 1024> pass_stack{};
+  const bool heap_pass = static_cast<size_t>(d.ncodes) + 1 > pass_stack.size();
+  std::vector<uint8_t> pass_heap(heap_pass ? static_cast<size_t>(d.ncodes) + 1
+                                           : 1U);
+  uint8_t* pass = heap_pass ? pass_heap.data() : pass_stack.data();
+  for (uint32_t k = 0; k < d.ncodes; ++k) {
+    pass[k] = pred(d.ValueAt(k)) ? 1 : 0;
+  }
+  pass[d.ncodes] = clamp_ok;
+  WordBitReader br(d.codes, d.dict);
+  for (uint32_t i = 0; i < rc; ++i) {
+    const uint64_t code = br.get(d.cw);
+    if (pass[code < d.ncodes ? code : d.ncodes] != 0) {
+      out[i >> 6] |= (1ULL << (i & 63));
+    }
+  }
+}
+
 bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
                           uint64_t* out) {
   const PaxChunk::Footer& f = chunk.GetFooter();
@@ -3549,181 +3185,74 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
     return true;
   }
   if (s == Scheme::kRle) {
-    const uint32_t runs = f.params[off_idx];
-    // The run walk is bounded by the footer param; a hand-built footer with
-    // runs beyond the actual region would read into the footer. Decline the
-    // fast path so the caller decodes via the bounds-checked generic path.
     const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    if (reg_end == nullptr ||
-        region + 4 + (static_cast<size_t>(runs) * 12) > reg_end) {
+    uint32_t idx = 0;
+    if (!WalkRleRuns(
+            region, reg_end, f.params[off_idx], rc,
+            [&](int64_t v, uint32_t pos, uint32_t end) {
+              if (ScanMatch(v, p.op, p.lit)) {
+                SvSetRangeRaw(out, pos, end);
+              }
+            },
+            &idx)) {
       return false;
     }
-    uint32_t idx = 0;
-    const char* q = region + 4;  // skip runs header
-    for (uint32_t r = 0; r < runs && idx < rc; ++r) {
-      const auto v = static_cast<int64_t>(ReadBE64(q));
-      const uint32_t len = ReadBE32(q + 8);
-      // u64 extent math: a hostile len wrapped idx+len in uint32 and set
-      // mask bits at wrong row ranges.
-      const uint64_t next = static_cast<uint64_t>(idx) + len;
-      if (ScanMatch(v, p.op, p.lit)) {
-        SvSetRangeRaw(out, idx, (next > rc) ? rc : static_cast<uint32_t>(next));
-      }
-      idx = (next > rc) ? rc : static_cast<uint32_t>(next);
-      q += 12;
-    }
-    // A truncated region covers fewer than rc rows; Int64RegionAt decodes
-    // those tail rows as raw 0 (the documented zero-participation
-    // semantics). Mask them the same way instead of silently leaving them
-    // unselected -- an `== 0` predicate missed every tail row here.
     if (idx < rc && ScanMatch(static_cast<int64_t>(0), p.op, p.lit)) {
       SvSetRangeRaw(out, idx, rc);
     }
     return true;
   }
-  if (s == Scheme::kDict) {
-    // The 2-byte code-count header precedes every extent check: a
-    // zero-length cell at the data-area end would read the next region's
-    // bytes. Gate the header like the kConst arm above.
+  if (s == Scheme::kDict || s == Scheme::kOpDict) {
     const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    if (reg_end == nullptr || region + 2 > reg_end) {
+    ParsedI64Dict d;
+    if (!ParseI64Dict(region, reg_end, rc, &d)) {
       return false;
     }
-    const uint16_t ncodes = ReadBE16(region);
-    const int cw = BitsNeeded(ncodes > 0 ? ncodes - 1 : 0);
-    const size_t dict_base =
-        2 + ((static_cast<size_t>(rc) * static_cast<size_t>(cw) + 7) / 8);
-    const char* dict = region + dict_base;
-    // The validator floors the region at 4B/entry but an int64 dict consumes
-    // 8B/entry: a region built at the floor (or a hand-built footer) would
-    // read ncodes*8 bytes past the region into the footer. Decline the fast
-    // path so the caller decodes via DecodeInt64ColumnRg, which clamps.
-    if (dict + (static_cast<size_t>(ncodes) * sizeof(int64_t)) > reg_end) {
-      return false;
-    }
-    // Pass table over the WHOLE 2^cw code space: codes >= ncodes decode to
-    // raw 0 (DecodeInt64ColumnRg's rule), so they take the same verdict as
-    // the value 0. Resolving the clamp HERE rather than per row is what lets
-    // the mask loop below drop its compare entirely.
-    if (!DictPassByteExpandable(static_cast<uint32_t>(cw))) {
-      // Not byte-expandable: a byte-indexed pass table would mis-decode a
-      // straddling cw (see DictPassByteExpandable), and a 2^cw table would
-      // not fit anyway. Keep the bit-at-a-time loop with the ncodes+1 clamp
-      // bucket the kDict arm has always carried.
-      std::array<uint8_t, 1024> pass_stack{};
-      // Sized at construction even on the stack path: a default-constructed
-      // vector's data() merges into the same `pass` phi below, and GCC's
-      // -Wstringop-overflow models that merged pointer as a write into a
-      // size-0 region in Release.
-      const bool heap_pass =
-          static_cast<size_t>(ncodes) + 1 > sizeof(pass_stack);
-      std::vector<uint8_t> pass_heap(heap_pass ? static_cast<size_t>(ncodes) + 1
-                                               : 1U);
-      uint8_t* pass = heap_pass ? pass_heap.data() : pass_stack.data();
-      for (uint32_t d = 0; d < ncodes; ++d) {
-        pass[d] = static_cast<uint8_t>(ScanMatch(
-            static_cast<int64_t>(ReadBE64(dict + (static_cast<size_t>(d) * 8))),
-            p.op, p.lit));
-      }
-      const uint8_t clamp_ok =
-          ScanMatch(static_cast<int64_t>(0), p.op, p.lit) ? 1 : 0;
-      pass[ncodes] = clamp_ok;
-      WordBitReader br(region + 2, region + dict_base);
-      for (uint32_t i = 0; i < rc; ++i) {
-        const uint64_t code = br.get(cw);
-        if (pass[code < ncodes ? code : ncodes] != 0) {
-          out[i >> 6] |= (1ULL << (i & 63));
+    if (s == Scheme::kOpDict) {
+      uint64_t lo = 0, span = 0;
+      bool clamp_pass = false;
+      OpDictWindowForValue(region, rc, d.ncodes,
+                           static_cast<PaxChunk::CompareOp>(p.op), p.lit, &lo,
+                           &span, &clamp_pass);
+      if (DictPassByteExpandable(static_cast<uint32_t>(d.cw))) {
+        std::array<uint8_t, 16> pass{};
+        for (uint32_t c = 0; c < (1U << d.cw); ++c) {
+          pass[c] =
+              (c < d.ncodes) ? ((c - lo < span) ? 1 : 0) : (clamp_pass ? 1 : 0);
         }
+        DictPassMaskByteExpanded(d.codes, rc, static_cast<uint32_t>(d.cw),
+                                 pass.data(), out);
+        return true;
       }
-      return true;
-    }
-    const auto cw32 = static_cast<uint32_t>(cw);
-    const uint32_t slots = 1U << cw32;
-    std::array<uint8_t, 16> pass{};
-    for (uint32_t d = 0; d < ncodes; ++d) {
-      pass[d] = static_cast<uint8_t>(ScanMatch(
-          static_cast<int64_t>(ReadBE64(dict + (static_cast<size_t>(d) * 8))),
-          p.op, p.lit));
-    }
-    const uint8_t clamp_ok =
-        ScanMatch(static_cast<int64_t>(0), p.op, p.lit) ? 1 : 0;
-    for (uint32_t c = ncodes; c < slots; ++c) {
-      pass[c] = clamp_ok;
-    }
-    DictPassMaskByteExpanded(region + 2, rc, cw32, pass.data(), out);
-    return true;
-  }
-  if (s == Scheme::kOpDict) {
-    // Sorted dictionary -> the predicate is a contiguous rank window. Two
-    // binary searches map `lit op` to [lo, span) once; each row is a bit
-    // unpack plus a branch-free window test. No pass table, no dictionary
-    // evaluation, no decode. Region gates mirror the kDict arm above.
-    const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
-    if (reg_end == nullptr || region + 2 > reg_end) {
-      return false;
-    }
-    const uint16_t ncodes = ReadBE16(region);
-    if (ncodes == 0) {
-      return false;
-    }
-    const int cw = BitsNeeded(ncodes - 1);
-    const size_t dict_base =
-        2 + ((static_cast<size_t>(rc) * static_cast<size_t>(cw) + 7) / 8);
-    const char* dict = region + dict_base;
-    if (dict + (static_cast<size_t>(ncodes) * sizeof(int64_t)) > reg_end) {
-      return false;
-    }
-    uint64_t lo = 0, span = 0;
-    bool clamp_pass = false;
-    OpDictWindowForValue(region, rc, ncodes,
-                         static_cast<PaxChunk::CompareOp>(p.op), p.lit, &lo,
-                         &span, &clamp_pass);
-    if (DictPassByteExpandable(static_cast<uint32_t>(cw))) {
-      // Same byte-expanded pass-table expansion as the kDict arm above; here
-      // the "pass table" is just the rank window written over the whole 2^cw
-      // code space, so the row loop needs neither the window test nor the
-      // clamp compare.
-      std::array<uint8_t, 16> pass{};
-      for (uint32_t c = 0; c < (1U << cw); ++c) {
-        uint8_t verdict = clamp_pass ? 1 : 0;
-        if (c < ncodes) {
-          verdict = (c - lo < span) ? 1 : 0;
-        }
-        pass[c] = verdict;
-      }
-      DictPassMaskByteExpanded(region + 2, rc, static_cast<uint32_t>(cw),
-                               pass.data(), out);
-      return true;
-    }
-    WordBitReader br(region + 2, region + dict_base);
-    if ((1ULL << cw) == ncodes) {
-      // Exact power-of-two code space: no clamp bucket can occur.
+      WordBitReader br(d.codes, d.dict);
+      const bool exact_pow2 = ((1ULL << d.cw) == d.ncodes);
       for (uint32_t i = 0; i < rc; ++i) {
-        const uint64_t code = br.get(cw);
-        if (code - lo < span) {
-          out[i >> 6] |= (1ULL << (i & 63));
-        }
-      }
-    } else {
-      for (uint32_t i = 0; i < rc; ++i) {
-        const uint64_t code = br.get(cw);
-        const bool ok = code < ncodes ? (code - lo < span) : clamp_pass;
+        const uint64_t code = br.get(d.cw);
+        const bool ok =
+            (exact_pow2 || code < d.ncodes) ? (code - lo < span) : clamp_pass;
         if (ok) {
           out[i >> 6] |= (1ULL << (i & 63));
         }
       }
+      return true;
     }
+    const uint8_t clamp_ok =
+        ScanMatch(static_cast<int64_t>(0), p.op, p.lit) ? 1 : 0;
+    if (DictPassByteExpandable(static_cast<uint32_t>(d.cw))) {
+      std::array<uint8_t, 16> pass{};
+      for (uint32_t k = 0; k < d.ncodes; ++k) {
+        pass[k] = static_cast<uint8_t>(ScanMatch(d.ValueAt(k), p.op, p.lit));
+      }
+      std::fill(pass.begin() + d.ncodes, pass.begin() + (1U << d.cw), clamp_ok);
+      DictPassMaskByteExpanded(d.codes, rc, static_cast<uint32_t>(d.cw),
+                               pass.data(), out);
+      return true;
+    }
+    MarkMaskFromDictPass(d, rc, clamp_ok, out,
+                         [&](int64_t v) { return ScanMatch(v, p.op, p.lit); });
     return true;
   }
   if (s == Scheme::kAlp) {
-    // ALP compressed-domain predicate: value-keyed mantissa backends
-    // (CONST/RLE/DICT) evaluate the predicate ONCE PER DISTINCT mantissa --
-    // each distinct value is reconstructed with the shared (double)m / 10^e
-    // division (bitwise round-trip verified by the encoder) and compared on
-    // its bitcast int64, so results equal the per-row decode exactly.
-    // Exception rows patch against their stored raw values (set OR clear:
-    // exception slots hold mantissa 0). BitWeave mantissas have no
-    // distinct-value structure -> fall back to the generic decode path.
     const char* reg_end = RegionEndAt(f, g, p.col, chunk.Data());
     if (reg_end == nullptr || region + 4 > reg_end) {
       return false;
@@ -3731,106 +3260,53 @@ bool TryFastPredicateMask(const PaxChunk& chunk, const Predicate& p, uint32_t g,
     const int exp = static_cast<uint8_t>(region[0]);
     const auto backend = static_cast<Scheme>(static_cast<uint8_t>(region[1]));
     const uint32_t nexc = ReadBE16(region + 2);
-    if (exp > 18 || nexc > rc) {
-      return false;
-    }
     const char* exc = region + 4;
-    if (exc + (static_cast<size_t>(nexc) * 10) > reg_end) {
+    if (exp > 18 || nexc > rc ||
+        exc + (static_cast<size_t>(nexc) * 10) > reg_end) {
       return false;
     }
+    const char* inner = exc + (static_cast<size_t>(nexc) * 10);
     const double f10 = AlpFactorOf(exp);
     const auto mantissa_match = [&](int64_t m) {
-      const double back = static_cast<double>(m) / f10;
-      uint64_t b{};
-      std::memcpy(&b, &back, sizeof(b));
-      return ScanMatch(static_cast<int64_t>(b), p.op, p.lit);
+      return ScanMatch(AlpDecodeMantissa(m, f10), p.op, p.lit);
     };
     if (backend == Scheme::kConst) {
-      const char* iconst = exc + (static_cast<size_t>(nexc) * 10);
-      if (iconst + 8 > reg_end) {
+      if (inner + 8 > reg_end) {
         return false;
       }
-      if (mantissa_match(static_cast<int64_t>(ReadBE64(iconst)))) {
+      if (mantissa_match(static_cast<int64_t>(ReadBE64(inner)))) {
         SvSetRangeRaw(out, 0, rc);
       }
     } else if (backend == Scheme::kRle) {
-      const char* inner = exc + (static_cast<size_t>(nexc) * 10);
       if (inner + 4 > reg_end) {
         return false;
       }
       const uint32_t runs = ReadBE32(inner);
+      uint32_t idx2 = 0;
       if (runs == 0 || runs > rc ||
-          inner + 4 + (static_cast<size_t>(runs) * 12) > reg_end) {
+          !WalkRleRuns(
+              inner, reg_end, runs, rc,
+              [&](int64_t m, uint32_t pos, uint32_t end) {
+                if (mantissa_match(m)) {
+                  SvSetRangeRaw(out, pos, end);
+                }
+              },
+              &idx2)) {
         return false;
       }
-      uint32_t idx2 = 0;
-      const char* q = inner + 4;
-      for (uint32_t r2 = 0; r2 < runs && idx2 < rc; ++r2) {
-        const auto m = static_cast<int64_t>(ReadBE64(q));
-        const uint64_t len = ReadBE32(q + 8);
-        const uint64_t next = static_cast<uint64_t>(idx2) + len;
-        if (mantissa_match(m)) {
-          SvSetRangeRaw(out, idx2,
-                        (next > rc) ? rc : static_cast<uint32_t>(next));
-        }
-        idx2 = (next > rc) ? rc : static_cast<uint32_t>(next);
-        q += 12;
-      }
-      // Run lengths may sum short of rc (the validator pins run count and
-      // extent, not lengths). Every decoder defines those tail rows as
-      // mantissa 0 (the per-value decoder falls off the run walk to 0; the
-      // bulk decoder zero-fills), so a predicate matching 0 must select
-      // them -- mirrors the scheme-2 arm above and the WASM twin.
       if (idx2 < rc && mantissa_match(0)) {
         SvSetRangeRaw(out, idx2, rc);
       }
     } else if (backend == Scheme::kDict) {
-      const char* inner = exc + (static_cast<size_t>(nexc) * 10);
-      if (inner + 2 > reg_end) {
+      ParsedI64Dict d;
+      if (!ParseI64Dict(inner, reg_end, rc, &d)) {
         return false;
       }
-      const uint16_t ncodes = ReadBE16(inner);
-      const int cw = BitsNeeded(ncodes > 0 ? ncodes - 1 : 0);
-      const size_t dict_base =
-          2 + ((static_cast<size_t>(rc) * static_cast<size_t>(cw) + 7) / 8);
-      const char* dict = inner + dict_base;
-      if (ncodes == 0 || dict + (static_cast<size_t>(ncodes) * 8) > reg_end) {
-        return false;
-      }
-      // Pass table over dictionary mantissas; slot ncodes is the clamp
-      // bucket (mantissa 0 -> +0.0 -> bitcast 0, mirroring the decoder).
-      std::array<uint8_t, 1024> pass_stack{};
-      // Sized at construction even on the stack path: a default-constructed
-      // vector's data() merges into the same `pass` phi below, and GCC's
-      // -Wstringop-overflow models that merged pointer as a write into a
-      // size-0 region in Release.
-      const bool heap_pass =
-          static_cast<size_t>(ncodes) + 1 > sizeof(pass_stack);
-      std::vector<uint8_t> pass_heap(heap_pass ? static_cast<size_t>(ncodes) + 1
-                                               : 1U);
-      uint8_t* pass = heap_pass ? pass_heap.data() : pass_stack.data();
-      for (uint16_t d = 0; d < ncodes; ++d) {
-        pass[d] = mantissa_match(static_cast<int64_t>(
-                      ReadBE64(dict + (static_cast<size_t>(d) * 8))))
-                      ? 1
-                      : 0;
-      }
-      pass[ncodes] = ScanMatch(0, p.op, p.lit) ? 1 : 0;
-      for (uint32_t i = 0; i < rc; ++i) {
-        const uint64_t code =
-            (cw == 0)
-                ? 0
-                : UnpackBitAt(
-                      inner + 2,
-                      static_cast<uint64_t>(i) * static_cast<uint64_t>(cw), cw);
-        if (pass[code < ncodes ? code : ncodes] != 0U) {
-          out[i >> 6] |= 1ULL << (i & 63);
-        }
-      }
+      const uint8_t clamp_ok = ScanMatch(0, p.op, p.lit) ? 1 : 0;
+      MarkMaskFromDictPass(d, rc, clamp_ok, out, mantissa_match);
     } else {
       return false;
     }
-    // Exception rows: exact compare against the stored raw value.
     for (uint32_t k = 0; k < nexc; ++k) {
       const uint32_t pos = ReadBE16(exc + (static_cast<size_t>(k) * 10));
       if (pos >= rc) {
@@ -4080,48 +3556,17 @@ StatusOr<AggResult> PaxChunk::ScanAggregate(const PaxChunk& chunk,
   const uint32_t rg = f.row_group_count;
   const uint16_t cc = f.column_count;
 
-  // Hand-built-footer guard: the group loops index row_counts[g] and the
-  // per-cell arrays; declared-but-absent arrays would read out of bounds.
-  if (f.row_counts.size() < f.row_group_count ||
-      f.column_offsets.size() <
-          static_cast<size_t>(f.row_group_count) * f.column_count ||
-      f.encodings.size() < f.column_offsets.size() ||
-      f.params.size() < f.column_offsets.size()) {
+  if (!FooterSupportsPushdown(f) ||
+      std::any_of(plan.preds.begin(), plan.preds.end(),
+                  [&](const Predicate& p) {
+                    return !ValidPushdownCol(f, p.col, sc);
+                  }) ||
+      std::any_of(plan.terms.begin(), plan.terms.end(), [&](const AggTerm& t) {
+        return std::any_of(t.cols.begin(), t.cols.end(), [&](slot_t c) {
+          return !ValidPushdownCol(f, c, sc);
+        });
+      })) {
     return AggResult{};
-  }
-  // Public API guard: predicate/term columns index all_zone_mins and the
-  // region decoder below; an out-of-range column read out of bounds.
-  for (const auto& p : plan.preds) {
-    if (p.col >= cc) {
-      return AggResult{};
-    }
-  }
-  for (const auto& t : plan.terms) {
-    for (slot_t c : t.cols) {
-      if (c >= cc) {
-        return AggResult{};
-      }
-    }
-  }
-  // With a schema supplied, enforce the int64-only decode contract on
-  // every referenced column (non-int64 regions decode to plausible
-  // garbage rather than an error).
-  if (sc != nullptr) {
-    const auto i64 = [sc](slot_t c) {
-      return IsSignedInt64PushdownColumn(*sc, c);
-    };
-    for (const auto& p : plan.preds) {
-      if (!i64(p.col)) {
-        return AggResult{};
-      }
-    }
-    for (const auto& t : plan.terms) {
-      for (slot_t c : t.cols) {
-        if (!i64(c)) {
-          return AggResult{};
-        }
-      }
-    }
   }
 
   // Metadata fast paths (no predicates): reuse footer statistics.
@@ -4226,39 +3671,13 @@ StatusOr<AggResult> PaxChunk::ScanAggregate(const PaxChunk& chunk,
     if (has_preds && f.all_zm_present) {
       for (const auto& p : plan.preds) {
         int64_t plo = INT64_MIN, phi = INT64_MAX;
-        bool range_empty = false;
-        switch (p.op) {
-          case ScanOp::kEq:
-            plo = phi = p.lit;
-            break;
-          case ScanOp::kLe:
-            phi = p.lit;
-            break;
-          case ScanOp::kLt:
-            if (p.lit == INT64_MIN) {
-              range_empty = true;  // v < INT64_MIN matches nothing
-            } else {
-              phi = p.lit - 1;
-            }
-            break;
-          case ScanOp::kGe:
-            plo = p.lit;
-            break;
-          case ScanOp::kGt:
-            if (p.lit == INT64_MAX) {
-              range_empty = true;  // v > INT64_MAX matches nothing
-            } else {
-              plo = p.lit + 1;
-            }
-            break;
-          default:
-            // Unknown op: cannot prove the range. Do not prune, and do not
-            // claim "fully inside" -- force a per-row decode + evaluation.
-            all_inside = false;
-            continue;
-        }
-        if (range_empty) {
+        bool known = true;
+        if (!PredicateRange(p.op, p.lit, &plo, &phi, &known)) {
           return Status::kSuccess;  // this predicate kills the whole group
+        }
+        if (!known) {
+          all_inside = false;
+          continue;
         }
         const size_t zi = (static_cast<size_t>(g) * cc) + p.col;
         if (zi >= f.all_zone_mins.size() || zi >= f.all_zone_maxs.size()) {
@@ -4331,7 +3750,7 @@ StatusOr<AggResult> PaxChunk::ScanAggregate(const PaxChunk& chunk,
         }
         bool any_term_null = false;
         for (const uint8_t* nb : term_nulls) {
-          if (((nb[i >> 3] >> (7 - (i & 7))) & 1) != 0) {
+          if (BitIsSetMsb(nb, i)) {
             any_term_null = true;
             break;
           }
@@ -4361,65 +3780,21 @@ StatusOr<AggResult> PaxChunk::ScanAggregate(const PaxChunk& chunk,
   };
 
   AggResult total;
-  if (parallel && rg > 1 && scan_sweeps > 0) {
-    if (nthreads <= 0) {
-      nthreads = static_cast<int>(ParallelWorkerCount(rg));
-    }
-    nthreads = std::min(nthreads, static_cast<int>(rg));
-    nthreads = std::max(nthreads, 1);
-    std::vector<AggResult> res(static_cast<size_t>(nthreads));
-    // Same contract as VectorizedScanColumn: decode errors on hostile
-    // footers surface as exceptions; catch into the worker's own slot (no
-    // shared exception_ptr: two simultaneous throwers would race) and
-    // rethrow after the join instead of letting one escape into
-    // std::terminate.
-    std::vector<Status> worker_errors(static_cast<size_t>(nthreads),
-                                      Status::kSuccess);
-    RETURN_IF_FAIL(
-        RunParallelTasks(static_cast<size_t>(nthreads), [&](size_t t) {
-          try {
-            // One decode scratch per worker: the term buffers are reused
-            // across the row groups this worker visits.
-            TermScratch scratch;
-            scratch.Prepare(plan.terms);
-            for (uint32_t sw = 0; sw < scan_sweeps; ++sw) {
-              for (auto g = static_cast<uint32_t>(t); g < rg;
-                   g += static_cast<uint32_t>(nthreads)) {
-                worker_errors[t] = agg_rg(g, res[t], scratch);
-                if (worker_errors[t] != Status::kSuccess) {
-                  return;
-                }
-              }
-            }
-          } catch (...) {
-            worker_errors[static_cast<size_t>(t)] =
-                StatusFromCurrentException("pax chunk scan worker failed");
-          }
-        }));
-    for (const Status& worker_status : worker_errors) {
-      if (worker_status != Status::kSuccess) {
-        return worker_status;
-      }
-    }
-    for (const auto& r : res) {
-      if (!checked_add(total.sum, r.sum, &total.sum)) {
-        return overflow();
-      }
-      total.count += r.count;
-    }
-  } else {
-    try {
-      TermScratch scratch;
-      scratch.Prepare(plan.terms);
-      for (uint32_t sw = 0; sw < scan_sweeps; ++sw) {
-        for (uint32_t g = 0; g < rg; ++g) {
-          RETURN_IF_FAIL(agg_rg(g, total, scratch));
+  RETURN_IF_FAIL(RunParallelRgOrSeq(
+      parallel, nthreads, rg, scan_sweeps, &total,
+      [&] {
+        TermScratch scratch;
+        scratch.Prepare(plan.terms);
+        return scratch;
+      },
+      agg_rg,
+      [&](AggResult& dst, const AggResult& r) -> Status {
+        if (!checked_add(dst.sum, r.sum, &dst.sum)) {
+          return overflow();
         }
-      }
-    } catch (...) {
-      return StatusFromCurrentException("pax chunk aggregate failed");
-    }
-  }
+        dst.count += r.count;
+        return Status::kSuccess;
+      }));
   return total;
 }
 
@@ -4430,23 +3805,9 @@ StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(const PaxChunk& chunk,
   std::vector<GroupByEntry> out;
   const PaxChunk::Footer& f = chunk.GetFooter();
   const uint16_t cc = f.column_count;
-  if (group_col >= cc || sum_col >= cc) {
+  if (!FooterSupportsPushdown(f) || !ValidPushdownCol(f, group_col, sc) ||
+      !ValidPushdownCol(f, sum_col, sc)) {
     return out;
-  }
-  if (f.row_counts.size() < f.row_group_count ||
-      f.column_offsets.size() <
-          static_cast<size_t>(f.row_group_count) * f.column_count ||
-      f.encodings.size() < f.column_offsets.size() ||
-      f.params.size() < f.column_offsets.size()) {
-    return out;
-  }
-  if (sc != nullptr) {
-    const auto i64 = [sc](slot_t c) {
-      return IsSignedInt64PushdownColumn(*sc, c);
-    };
-    if (!i64(group_col) || !i64(sum_col)) {
-      return out;
-    }
   }
   std::unordered_map<int64_t, size_t> index;
   std::vector<platform::Int128> sums;
@@ -4519,9 +3880,19 @@ StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(const PaxChunk& chunk,
     bool sum_ready = false;
     int64_t const_sum = 0;
     std::vector<std::pair<int64_t, uint32_t>> sum_runs;
-    std::vector<uint64_t> sum_freq;
-    const char* sum_dict = nullptr;
-    uint16_t sum_ncodes = 0;
+    ParsedI64Dict sdict;
+    const auto ensure_sbuf = [&]() -> bool {
+      if (sum_decoded) {
+        return true;
+      }
+      ResizeDecodeBuffer(sbuf, rc);
+      if (!TryDecodeInt64ColumnRg(chunk, sum_col, g, sbuf.data())) {
+        return false;
+      }
+      sum_decoded = true;
+      sum_ready = true;
+      return true;
+    };
     if (ss == Scheme::kConst && send != nullptr &&
         sr + static_cast<size_t>(8) <= send) {
       const_sum = static_cast<int64_t>(ReadBE64(sr));
@@ -4547,40 +3918,25 @@ StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(const PaxChunk& chunk,
         sum_runs.clear();
       }
     } else if ((ss == Scheme::kDict || ss == Scheme::kOpDict) &&
-               send != nullptr &&
-               DictCodeHistogram(sr, rc, f.params[soff], send, &sum_freq)) {
-      sum_ncodes = ReadBE16(sr);
-      const int cw = BitsNeeded(sum_ncodes - 1);
-      sum_dict = sr + 2 +
-                 ((static_cast<size_t>(rc) * static_cast<size_t>(cw) + 7) / 8);
+               ParseI64Dict(sr, send, rc, &sdict)) {
       sum_ready = true;
-    }
-    // Decode fallback for other sum schemes (or failed fast paths).
-    const bool sum_is_rle_family = (ss == Scheme::kRle);
-    if (!sum_ready && ss != Scheme::kConst && !sum_is_rle_family &&
-        ss != Scheme::kDict && ss != Scheme::kOpDict) {
-      ResizeDecodeBuffer(sbuf, rc);
-      if (!TryDecodeInt64ColumnRg(chunk, sum_col, g, sbuf.data())) {
+    } else {
+      if (!ensure_sbuf()) {
         return std::vector<GroupByEntry>{};
       }
-      sum_decoded = true;
-      sum_ready = true;
     }
 
     if (snulls == nullptr && gs == Scheme::kConst && gend != nullptr &&
         gr + 8 <= gend) {
-      // One group for the whole row group.
       const auto key = static_cast<int64_t>(ReadBE64(gr));
       if (ss == Scheme::kConst && sum_ready) {
-        // __int128 multiply like the kRle arm below: const_sum * rc wraps
-        // int64 for |const_sum| >= 2^53 with a full 1024-row group (scaled
-        // decimal data), and signed overflow is UB under UBSan.
-        const platform::Int128 s = static_cast<platform::Int128>(const_sum) *
-                                   static_cast<platform::Int128>(rc);
-        emit(key, s, rc);
+        emit(key,
+             static_cast<platform::Int128>(const_sum) *
+                 static_cast<platform::Int128>(rc),
+             rc);
         continue;
       }
-      if (sum_is_rle_family && sum_ready && !sum_runs.empty()) {
+      if (ss == Scheme::kRle && sum_ready && !sum_runs.empty()) {
         platform::Int128 s = 0;
         for (const auto& [v, len] : sum_runs) {
           s += static_cast<platform::Int128>(v) * len;
@@ -4595,11 +3951,8 @@ StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(const PaxChunk& chunk,
           continue;
         }
       }
-      if (!sum_ready || !sum_decoded) {
-        ResizeDecodeBuffer(sbuf, rc);
-        if (!TryDecodeInt64ColumnRg(chunk, sum_col, g, sbuf.data())) {
-          return std::vector<GroupByEntry>{};
-        }
+      if (!ensure_sbuf()) {
+        return std::vector<GroupByEntry>{};
       }
       platform::Int128 s = 0;
       for (int64_t v : sbuf) {
@@ -4608,45 +3961,34 @@ StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(const PaxChunk& chunk,
       emit(key, s, rc);
       continue;
     }
-    if (snulls == nullptr && (gs == Scheme::kDict || gs == Scheme::kOpDict) &&
-        gend != nullptr) {
-      // Histogram group codes once; fold the sum column per code.
-      std::vector<uint64_t> freq;
-      if (DictCodeHistogram(gr, rc, f.params[goff], gend, &freq)) {
-        const uint16_t ncodes = ReadBE16(gr);
-        const int cw = BitsNeeded(ncodes - 1);
-        const char* dict =
-            gr + 2 +
-            ((static_cast<size_t>(rc) * static_cast<size_t>(cw) + 7) / 8);
+    if (snulls == nullptr && (gs == Scheme::kDict || gs == Scheme::kOpDict)) {
+      ParsedI64Dict gdict;
+      if (ParseI64Dict(gr, gend, rc, &gdict)) {
         if (ss == Scheme::kConst && sum_ready) {
-          for (uint32_t d = 0; d <= ncodes; ++d) {
-            if (freq[d] == 0) {
-              continue;
+          std::vector<uint64_t> freq;
+          if (DictCodeHistogram(gr, rc, f.params[goff], gend, &freq)) {
+            for (uint32_t d = 0; d <= gdict.ncodes; ++d) {
+              if (freq[d] != 0) {
+                emit(gdict.ValueAt(d),
+                     static_cast<platform::Int128>(const_sum) *
+                         static_cast<platform::Int128>(freq[d]),
+                     freq[d]);
+              }
             }
-            const int64_t key = (d < ncodes)
-                                    ? static_cast<int64_t>(ReadBE64(
-                                          dict + (static_cast<size_t>(d) * 8)))
-                                    : 0;  // clamped codes decode to raw 0
-            emit(key,
-                 static_cast<platform::Int128>(const_sum) *
-                     static_cast<platform::Int128>(freq[d]),
-                 freq[d]);
+            continue;
           }
-          continue;
         }
-        // Row-major code extraction for non-constant sum columns.
-        gcodes.assign(rc, ncodes);
-        WordBitReader br(
-            gr + 2,
-            gr + 2 +
-                ((static_cast<size_t>(rc) * static_cast<size_t>(cw) + 7) / 8));
+        gcodes.assign(rc, gdict.ncodes);
+        WordBitReader br(gdict.codes, gdict.dict);
         for (uint32_t i = 0; i < rc; ++i) {
-          const uint64_t c = br.get(cw);
-          gcodes[i] = static_cast<uint32_t>(c < ncodes ? c : ncodes);
+          const uint64_t c = br.get(gdict.cw);
+          gcodes[i] =
+              static_cast<uint32_t>(c < gdict.ncodes ? c : gdict.ncodes);
         }
-        std::vector<platform::Int128> acc(static_cast<size_t>(ncodes) + 1, 0);
-        std::vector<uint64_t> cnt(static_cast<size_t>(ncodes) + 1, 0);
-        if (sum_is_rle_family && sum_ready && !sum_runs.empty()) {
+        std::vector<platform::Int128> acc(static_cast<size_t>(gdict.ncodes) + 1,
+                                          0);
+        std::vector<uint64_t> cnt(static_cast<size_t>(gdict.ncodes) + 1, 0);
+        if (ss == Scheme::kRle && sum_ready && !sum_runs.empty()) {
           uint32_t pos = 0;
           for (const auto& [v, len] : sum_runs) {
             for (uint32_t k = 0; k < len && pos < rc; ++k, ++pos) {
@@ -4656,120 +3998,63 @@ StatusOr<std::vector<GroupByEntry>> GroupBySumColumn(const PaxChunk& chunk,
           }
         } else if ((ss == Scheme::kDict || ss == Scheme::kOpDict) &&
                    sum_ready) {
-          const int scw = BitsNeeded(sum_ncodes - 1);
-          WordBitReader sbr(sr + 2, sum_dict);
+          WordBitReader sbr(sdict.codes, sdict.dict);
           for (uint32_t i = 0; i < rc; ++i) {
-            const uint64_t scode = sbr.get(scw);
-            const int64_t v =
-                (scode < sum_ncodes)
-                    ? static_cast<int64_t>(
-                          ReadBE64(sum_dict + (static_cast<size_t>(scode) * 8)))
-                    : 0;
-            acc[gcodes[i]] += v;
+            acc[gcodes[i]] += sdict.ValueAt(sbr.get(sdict.cw));
             ++cnt[gcodes[i]];
           }
         } else {
-          if (!sum_ready || !sum_decoded) {
-            ResizeDecodeBuffer(sbuf, rc);
-            if (!TryDecodeInt64ColumnRg(chunk, sum_col, g, sbuf.data())) {
-              return std::vector<GroupByEntry>{};
-            }
+          if (!ensure_sbuf()) {
+            return std::vector<GroupByEntry>{};
           }
           for (uint32_t i = 0; i < rc; ++i) {
             acc[gcodes[i]] += sbuf[i];
             ++cnt[gcodes[i]];
           }
         }
-        for (uint32_t d = 0; d <= ncodes; ++d) {
-          if (cnt[d] == 0) {
-            continue;
+        for (uint32_t d = 0; d <= gdict.ncodes; ++d) {
+          if (cnt[d] != 0) {
+            emit(gdict.ValueAt(d), acc[d], cnt[d]);
           }
-          const int64_t key =
-              (d < ncodes) ? static_cast<int64_t>(
-                                 ReadBE64(dict + (static_cast<size_t>(d) * 8)))
-                           : 0;  // clamped codes decode to raw 0
-          emit(key, acc[d], cnt[d]);
         }
         continue;
       }
-      // else fall through to generic
     }
-    if (snulls == nullptr && gs == Scheme::kRle && gend != nullptr) {
-      const uint32_t runs = f.params[goff];
-      if (gr + 4 + (static_cast<size_t>(runs) * 12) <= gend) {
-        // Expand the sum column once (runs/code passes are O(n) narrow
-        // ops), then fold per group run with zero hashing.
-        if (!sum_decoded) {
-          ResizeDecodeBuffer(sbuf, rc);
-          if (ss == Scheme::kConst && sum_ready) {
-            std::fill(sbuf.begin(), sbuf.end(), const_sum);
-          } else if (sum_is_rle_family && sum_ready && !sum_runs.empty()) {
-            uint32_t pos = 0;
-            for (const auto& [v, len] : sum_runs) {
-              for (uint32_t k = 0; k < len && pos < rc; ++k, ++pos) {
-                sbuf[pos] = v;
-              }
-            }
-          } else if ((ss == Scheme::kDict || ss == Scheme::kOpDict) &&
-                     sum_ready) {
-            const int scw = BitsNeeded(sum_ncodes - 1);
-            WordBitReader sbr(sr + 2, sum_dict);
-            for (uint32_t i = 0; i < rc; ++i) {
-              const uint64_t scode = sbr.get(scw);
-              sbuf[i] = (scode < sum_ncodes)
-                            ? static_cast<int64_t>(ReadBE64(
-                                  sum_dict + (static_cast<size_t>(scode) * 8)))
-                            : 0;
-            }
-          } else if (!TryDecodeInt64ColumnRg(chunk, sum_col, g, sbuf.data())) {
-            return std::vector<GroupByEntry>{};
-          }
-        }
-        const char* q = gr + 4;
-        uint32_t pos = 0;
-        for (uint32_t r = 0; r < runs && pos < rc; ++r) {
-          const auto key = static_cast<int64_t>(ReadBE64(q));
-          // u64 extent math: a hostile len wrapped pos+len in uint32, so
-          // `end < pos` regressed the walk and emitted a ~4-billion count.
-          const uint64_t next = static_cast<uint64_t>(pos) + ReadBE32(q + 8);
-          const uint32_t end = (next > rc) ? rc : static_cast<uint32_t>(next);
-          platform::Int128 s = 0;
-          for (uint32_t i = pos; i < end; ++i) {
-            s += sbuf[i];
-          }
-          emit(key, s, end - pos);
-          pos = end;
-          q += 12;
-        }
-        // Truncated region tail: Int64RegionAt decodes rows past the run
-        // walk as raw 0, so group them under key 0 exactly like the generic
-        // path would (they used to vanish from the group-by output).
-        for (; pos < rc; ++pos) {
-          emit(0, sbuf[pos], 1);
-        }
-        continue;
+    if (snulls == nullptr && gs == Scheme::kRle && gend != nullptr &&
+        gr + 4 + (static_cast<size_t>(f.params[goff]) * 12) <= gend) {
+      if (!ensure_sbuf()) {
+        return std::vector<GroupByEntry>{};
       }
-      // else fall through to generic
+      uint32_t pos = 0;
+      WalkRleRuns(
+          gr, gend, f.params[goff], rc,
+          [&](int64_t key, uint32_t p0, uint32_t p1) {
+            platform::Int128 s = 0;
+            for (uint32_t i = p0; i < p1; ++i) {
+              s += sbuf[i];
+            }
+            emit(key, s, p1 - p0);
+          },
+          &pos);
+      for (; pos < rc; ++pos) {
+        emit(0, sbuf[pos], 1);
+      }
+      continue;
     }
-    // Generic: decode both columns, hash on values. The decode buffers are
-    // reused across row groups: the decode overwrites every element, so a
-    // per-group allocation (and zero-fill) would be pure waste.
+    // Generic: decode both columns, hash on values.
     {
       if (gv.size() < rc) {
         gv.resize(rc);
       }
-      if (sv.size() < rc) {
-        sv.resize(rc);
-      }
       if (!TryDecodeInt64ColumnRg(chunk, group_col, g, gv.data()) ||
-          !TryDecodeInt64ColumnRg(chunk, sum_col, g, sv.data())) {
+          !ensure_sbuf()) {
         return std::vector<GroupByEntry>{};
       }
       for (uint32_t i = 0; i < rc; ++i) {
-        if (snulls != nullptr && ((snulls[i >> 3] >> (7 - (i & 7))) & 1) != 0) {
+        if (snulls != nullptr && BitIsSetMsb(snulls, i)) {
           emit_null(gv[i]);
         } else {
-          emit(gv[i], sv[i], 1);
+          emit(gv[i], sbuf[i], 1);
         }
       }
     }
@@ -4807,34 +4092,11 @@ StatusOr<std::vector<GroupByEntryN>> GroupBySumColumns(
     slot_t sum_col, const Schema* sc) try {
   std::vector<GroupByEntryN> out;
   const PaxChunk::Footer& f = chunk.GetFooter();
-  const uint16_t cc = f.column_count;
-  if (group_cols.empty() || sum_col >= cc) {
+  if (group_cols.empty() || !FooterSupportsPushdown(f) ||
+      !ValidPushdownCol(f, sum_col, sc) ||
+      std::any_of(group_cols.begin(), group_cols.end(),
+                  [&](slot_t c) { return !ValidPushdownCol(f, c, sc); })) {
     return Status::kInvalidArgument;
-  }
-  for (slot_t c : group_cols) {
-    if (c >= cc) {
-      return Status::kInvalidArgument;
-    }
-  }
-  if (f.row_counts.size() < f.row_group_count ||
-      f.column_offsets.size() <
-          static_cast<size_t>(f.row_group_count) * f.column_count ||
-      f.encodings.size() < f.column_offsets.size() ||
-      f.params.size() < f.column_offsets.size()) {
-    return Status::kInvalidArgument;
-  }
-  if (sc != nullptr) {
-    const auto i64 = [sc](slot_t c) {
-      return IsSignedInt64PushdownColumn(*sc, c);
-    };
-    for (slot_t c : group_cols) {
-      if (!i64(c)) {
-        return Status::kInvalidArgument;
-      }
-    }
-    if (!i64(sum_col)) {
-      return Status::kInvalidArgument;
-    }
   }
 
   // The composite key -> accumulator index. The entries are kept in
@@ -4846,12 +4108,6 @@ StatusOr<std::vector<GroupByEntryN>> GroupBySumColumns(
   // and every candidate under that hash is compared against the actual
   // values, so the answer stays exact while the per-row cost is a hash and
   // a short walk.
-  struct GroupEntry {
-    std::vector<int64_t> key;
-    int64_t sum = 0;
-    uint64_t count = 0;
-  };
-  std::vector<GroupEntry> entries;
   std::unordered_map<uint64_t, std::vector<uint32_t>> by_hash;
   by_hash.reserve(1024);
 
@@ -4885,36 +4141,31 @@ StatusOr<std::vector<GroupByEntryN>> GroupBySumColumns(
       }
       const uint64_t h = HashGroupKey(key);
       size_t pos = SIZE_MAX;
-      auto it = by_hash.find(h);
-      if (it != by_hash.end()) {
+      if (auto it = by_hash.find(h); it != by_hash.end()) {
         for (uint32_t cand : it->second) {
-          if (entries[cand].key == key) {
+          if (out[cand].key == key) {
             pos = cand;
             break;
           }
         }
       }
       if (pos == SIZE_MAX) {
-        pos = entries.size();
-        entries.push_back(GroupEntry{.key = key, .sum = 0, .count = 0});
+        pos = out.size();
         by_hash[h].push_back(static_cast<uint32_t>(pos));
         out.push_back(GroupByEntryN{.key = key, .sum = 0, .count = 0});
       }
       // A NULL summand still forms the group (the row belongs to it) but
       // neither adds nor counts, matching AccumulateRow: count == 0 is the
       // consumer's "SUM is NULL" flag.
-      if (snulls != nullptr && ((snulls[i >> 3] >> (7 - (i & 7))) & 1) != 0) {
+      if (snulls != nullptr && BitIsSetMsb(snulls, i)) {
         continue;
       }
       // Match row-level GoogleSQL SUM semantics: detect intermediate overflow
       // in row order rather than letting later opposite-sign values cancel it.
-      if (__builtin_add_overflow(entries[pos].sum, sbuf[i],
-                                 &entries[pos].sum)) {
+      if (__builtin_add_overflow(out[pos].sum, sbuf[i], &out[pos].sum)) {
         return StatusError(StatusCode::kIsInfinity, "integer overflow in SUM");
       }
-      entries[pos].count += 1;
-      out[pos].sum = entries[pos].sum;
-      out[pos].count = entries[pos].count;
+      out[pos].count += 1;
     }
   }
   return out;
@@ -4936,15 +4187,7 @@ std::vector<TopKEntry> TopKColumn(const PaxChunk& chunk, slot_t col, size_t k,
     return out;
   }
   const PaxChunk::Footer& f = chunk.GetFooter();
-  if (col >= f.column_count || f.row_counts.size() < f.row_group_count ||
-      f.column_offsets.size() <
-          static_cast<size_t>(f.row_group_count) * f.column_count ||
-      f.encodings.size() < f.column_offsets.size() ||
-      f.params.size() < f.column_offsets.size()) {
-    set_ok(false);
-    return out;
-  }
-  if (sc != nullptr && !IsSignedInt64PushdownColumn(*sc, col)) {
+  if (!FooterSupportsPushdown(f) || !ValidPushdownCol(f, col, sc)) {
     set_ok(false);
     return out;
   }

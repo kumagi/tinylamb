@@ -147,10 +147,6 @@ struct Row {
     return ExcShimUnwrap(TryDeserializeProjected(src, sc, columns),
                          "Row::DeserializeProjected");
   }
-  size_t DeserializePlanned(const char* src, const RowDecodePlan& plan) {
-    return ExcShimUnwrap(TryDeserializePlanned(src, plan),
-                         "Row::DeserializePlanned");
-  }
   size_t DeserializeBounded(const char* src, size_t max_len, const Schema& sc);
   [[nodiscard]] static size_t PeekSerializedSize(const char* src,
                                                  size_t max_len,
@@ -173,7 +169,6 @@ struct Row {
   }
   [[nodiscard]] std::string EncodeKeyMemcomparableFormat(
       const Schema& sc) const;
-  size_t EncodeKeyMemcomparableFormatTo(const Schema& sc, char* dst) const;
   void DecodeMemcomparableFormat(std::string_view src) {
     const Status status = TryDecodeMemcomparableFormat(src);
     if (status != Status::kSuccess) {

@@ -546,6 +546,27 @@ Status DecodeRowBlockStreamImpl(uint32_t row_count, ByteSource* src,
   return Status::kSuccess;
 }
 
+template <typename Fn, typename OnFail>
+auto CatchOomStatus(const char* op, Fn&& fn, OnFail&& on_fail) {
+  try {
+    return fn();
+  } catch (const std::bad_alloc&) {
+    on_fail();
+    return decltype(fn())(StatusError(StatusCode::kMemoryLimitExceeded,
+                                      std::string("out of memory in ") + op));
+  } catch (const std::length_error&) {
+    on_fail();
+    return decltype(fn())(
+        StatusError(StatusCode::kMemoryLimitExceeded,
+                    std::string("allocation too large in ") + op));
+  }
+}
+
+template <typename Fn>
+auto CatchOomStatus(const char* op, Fn&& fn) {
+  return CatchOomStatus(op, std::forward<Fn>(fn), [] {});
+}
+
 }  // namespace
 
 size_t EstimateValueMemoryBytes(const Value& val) noexcept {
@@ -624,21 +645,16 @@ Status EncodeSpillValue(const Value& val, std::string* dst, int max_depth) {
                        "null dst in EncodeSpillValue");
   }
   const size_t saved_size = dst->size();
-  try {
-    const Status st = EncodeValueImpl(val, dst, max_depth);
-    if (st != Status::kSuccess) {
-      dst->resize(saved_size);
-    }
-    return st;
-  } catch (const std::bad_alloc&) {
-    dst->resize(saved_size);
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "out of memory in EncodeSpillValue");
-  } catch (const std::length_error&) {
-    dst->resize(saved_size);
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "allocation too large in EncodeSpillValue");
-  }
+  return CatchOomStatus(
+      "EncodeSpillValue",
+      [&]() -> Status {
+        const Status st = EncodeValueImpl(val, dst, max_depth);
+        if (st != Status::kSuccess) {
+          dst->resize(saved_size);
+        }
+        return st;
+      },
+      [&] { dst->resize(saved_size); });
 }
 
 StatusOr<Value> DecodeSpillValue(std::string_view* src, int max_depth,
@@ -647,17 +663,11 @@ StatusOr<Value> DecodeSpillValue(std::string_view* src, int max_depth,
     return StatusError(StatusCode::kInvalidArgument,
                        "null src in DecodeSpillValue");
   }
-  try {
+  return CatchOomStatus("DecodeSpillValue", [&]() -> StatusOr<Value> {
     SpanByteSource byte_src(src);
     DecodeBudget budget{.used = 0, .limit = limits.max_memory_bytes};
     return DecodeValueImpl(&byte_src, max_depth, &budget);
-  } catch (const std::bad_alloc&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "out of memory in DecodeSpillValue");
-  } catch (const std::length_error&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "allocation too large in DecodeSpillValue");
-  }
+  });
 }
 
 Status EncodeSpillRow(const Row& row, std::string* dst) {
@@ -670,26 +680,21 @@ Status EncodeSpillRow(const Row& row, std::string* dst) {
                        "row column count exceeds spill limit");
   }
   const size_t saved_size = dst->size();
-  try {
-    AppendPod(static_cast<uint32_t>(row.values_.size()), dst);
-    for (const Value& v : row.values_) {
-      const Status st = EncodeValueImpl(
-          v, dst, static_cast<int>(Value::kMaxArrayNestingDepth));
-      if (st != Status::kSuccess) {
-        dst->resize(saved_size);
-        return st;
-      }
-    }
-    return Status::kSuccess;
-  } catch (const std::bad_alloc&) {
-    dst->resize(saved_size);
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "out of memory in EncodeSpillRow");
-  } catch (const std::length_error&) {
-    dst->resize(saved_size);
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "allocation too large in EncodeSpillRow");
-  }
+  return CatchOomStatus(
+      "EncodeSpillRow",
+      [&]() -> Status {
+        AppendPod(static_cast<uint32_t>(row.values_.size()), dst);
+        for (const Value& v : row.values_) {
+          const Status st = EncodeValueImpl(
+              v, dst, static_cast<int>(Value::kMaxArrayNestingDepth));
+          if (st != Status::kSuccess) {
+            dst->resize(saved_size);
+            return st;
+          }
+        }
+        return Status::kSuccess;
+      },
+      [&] { dst->resize(saved_size); });
 }
 
 StatusOr<Row> DecodeSpillRow(std::string_view* src, RowDecodeLimits limits) {
@@ -697,17 +702,11 @@ StatusOr<Row> DecodeSpillRow(std::string_view* src, RowDecodeLimits limits) {
     return StatusError(StatusCode::kInvalidArgument,
                        "null src in DecodeSpillRow");
   }
-  try {
+  return CatchOomStatus("DecodeSpillRow", [&]() -> StatusOr<Row> {
     SpanByteSource byte_src(src);
     DecodeBudget budget{.used = 0, .limit = limits.max_memory_bytes};
     return DecodeRowImpl(&byte_src, &budget);
-  } catch (const std::bad_alloc&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "out of memory in DecodeSpillRow");
-  } catch (const std::length_error&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "allocation too large in DecodeSpillRow");
-  }
+  });
 }
 
 Status EncodeRowBlock(std::span<const Row> rows, std::string* dst) {
@@ -722,36 +721,31 @@ Status EncodeRowBlock(std::span<const Row> rows, std::string* dst) {
   // [row_count, payload_bytes] only: no magic/version, as with OOC spill
   // frames (temporary storage, never shared across binary versions).
   const size_t header_off = dst->size();
-  try {
-    AppendPod(static_cast<uint32_t>(rows.size()), dst);
-    AppendPod(uint32_t{0}, dst);  // placeholder for payload_bytes
-    const size_t payload_start = dst->size();
-    for (const Row& row : rows) {
-      const Status status = EncodeSpillRow(row, dst);
-      if (status != Status::kSuccess) {
-        dst->resize(header_off);
-        return status;
-      }
-    }
-    const size_t payload_bytes = dst->size() - payload_start;
-    if (payload_bytes > std::numeric_limits<uint32_t>::max()) {
-      dst->resize(header_off);
-      return StatusError(StatusCode::kTooBigData,
-                         "row block payload exceeds uint32_t");
-    }
-    const auto pbytes = static_cast<uint32_t>(payload_bytes);
-    std::memcpy(dst->data() + header_off + sizeof(uint32_t), &pbytes,
-                sizeof(uint32_t));
-    return Status::kSuccess;
-  } catch (const std::bad_alloc&) {
-    dst->resize(header_off);
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "out of memory in EncodeRowBlock");
-  } catch (const std::length_error&) {
-    dst->resize(header_off);
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "allocation too large in EncodeRowBlock");
-  }
+  return CatchOomStatus(
+      "EncodeRowBlock",
+      [&]() -> Status {
+        AppendPod(static_cast<uint32_t>(rows.size()), dst);
+        AppendPod(uint32_t{0}, dst);  // placeholder for payload_bytes
+        const size_t payload_start = dst->size();
+        for (const Row& row : rows) {
+          const Status status = EncodeSpillRow(row, dst);
+          if (status != Status::kSuccess) {
+            dst->resize(header_off);
+            return status;
+          }
+        }
+        const size_t payload_bytes = dst->size() - payload_start;
+        if (payload_bytes > std::numeric_limits<uint32_t>::max()) {
+          dst->resize(header_off);
+          return StatusError(StatusCode::kTooBigData,
+                             "row block payload exceeds uint32_t");
+        }
+        const auto pbytes = static_cast<uint32_t>(payload_bytes);
+        std::memcpy(dst->data() + header_off + sizeof(uint32_t), &pbytes,
+                    sizeof(uint32_t));
+        return Status::kSuccess;
+      },
+      [&] { dst->resize(header_off); });
 }
 
 Status RowBlockCursor::Open(std::string_view frame) {
@@ -800,29 +794,26 @@ Status DecodeRowBlock(std::string_view* src, std::vector<Row>* rows_out,
                        "null argument in DecodeRowBlock");
   }
   const size_t initial_size = rows_out->size();
-  try {
-    SpanByteSource header_src(src);
-    uint32_t row_count = 0;
-    uint32_t payload_bytes = 0;
-    RETURN_IF_FAIL(header_src.ReadPod(&row_count));
-    RETURN_IF_FAIL(header_src.ReadPod(&payload_bytes));
-    if (src->size() < payload_bytes) {
-      return StatusError(StatusCode::kCorrupt, "truncated row block payload");
-    }
-    std::string_view payload = src->substr(0, payload_bytes);
-    src->remove_prefix(payload_bytes);
-    SpanByteSource payload_src(&payload);
-    DecodeBudget budget{.used = 0, .limit = limits.max_memory_bytes};
-    return DecodeRowBlockStreamImpl(row_count, &payload_src, rows_out, &budget);
-  } catch (const std::bad_alloc&) {
-    rows_out->resize(initial_size);
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "out of memory in DecodeRowBlock");
-  } catch (const std::length_error&) {
-    rows_out->resize(initial_size);
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "allocation too large in DecodeRowBlock");
-  }
+  return CatchOomStatus(
+      "DecodeRowBlock",
+      [&]() -> Status {
+        SpanByteSource header_src(src);
+        uint32_t row_count = 0;
+        uint32_t payload_bytes = 0;
+        RETURN_IF_FAIL(header_src.ReadPod(&row_count));
+        RETURN_IF_FAIL(header_src.ReadPod(&payload_bytes));
+        if (src->size() < payload_bytes) {
+          return StatusError(StatusCode::kCorrupt,
+                             "truncated row block payload");
+        }
+        std::string_view payload = src->substr(0, payload_bytes);
+        src->remove_prefix(payload_bytes);
+        SpanByteSource payload_src(&payload);
+        DecodeBudget budget{.used = 0, .limit = limits.max_memory_bytes};
+        return DecodeRowBlockStreamImpl(row_count, &payload_src, rows_out,
+                                        &budget);
+      },
+      [&] { rows_out->resize(initial_size); });
 }
 
 Status WriteRowBlock(SpillSegmentWriter* writer, std::span<const Row> rows,
@@ -831,33 +822,29 @@ Status WriteRowBlock(SpillSegmentWriter* writer, std::span<const Row> rows,
     return StatusError(StatusCode::kInvalidArgument,
                        "null writer in WriteRowBlock");
   }
-  try {
-    std::string local;
-    std::string* buf = (scratch_buffer != nullptr) ? scratch_buffer : &local;
-    buf->clear();
-    Status encoded = EncodeRowBlock(rows, buf);
-    if (encoded != Status::kSuccess) {
-      buf->clear();
-      return encoded;
-    }
-    const Status written = writer->Write(buf->data(), buf->size());
-    if (written != Status::kSuccess) {
-      buf->clear();
-    }
-    return written;
-  } catch (const std::bad_alloc&) {
-    if (scratch_buffer != nullptr) {
-      scratch_buffer->clear();
-    }
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "out of memory in WriteRowBlock");
-  } catch (const std::length_error&) {
-    if (scratch_buffer != nullptr) {
-      scratch_buffer->clear();
-    }
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "allocation too large in WriteRowBlock");
-  }
+  return CatchOomStatus(
+      "WriteRowBlock",
+      [&]() -> Status {
+        std::string local;
+        std::string* buf =
+            (scratch_buffer != nullptr) ? scratch_buffer : &local;
+        buf->clear();
+        Status encoded = EncodeRowBlock(rows, buf);
+        if (encoded != Status::kSuccess) {
+          buf->clear();
+          return encoded;
+        }
+        const Status written = writer->Write(buf->data(), buf->size());
+        if (written != Status::kSuccess) {
+          buf->clear();
+        }
+        return written;
+      },
+      [&] {
+        if (scratch_buffer != nullptr) {
+          scratch_buffer->clear();
+        }
+      });
 }
 
 StatusOr<bool> ReadRowBlock(SpillSegmentReader* reader,
@@ -874,33 +861,29 @@ StatusOr<bool> ReadRowBlock(SpillSegmentReader* reader,
                        "null argument in ReadRowBlock");
   }
   const size_t initial_size = rows_out->size();
-  try {
-    RETURN_IF_FAIL(reader->Open());
-    if (reader->Eof()) {
-      return false;
-    }
-    std::array<uint32_t, 2> header = {0, 0};
-    RETURN_IF_FAIL(reader->ReadExact(header.data(), sizeof(header)));
-    const uint32_t row_count = header[0];
-    const uint32_t payload_bytes = header[1];
-    if (payload_bytes > reader->Remaining()) {
-      return StatusError(StatusCode::kCorrupt, "truncated row block payload");
-    }
-    uint64_t remaining = payload_bytes;
-    BoundedSegmentByteSource src(reader, &remaining);
-    DecodeBudget budget{.used = 0, .limit = limits.max_memory_bytes};
-    RETURN_IF_FAIL(
-        DecodeRowBlockStreamImpl(row_count, &src, rows_out, &budget));
-    return true;
-  } catch (const std::bad_alloc&) {
-    rows_out->resize(initial_size);
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "out of memory in ReadRowBlock");
-  } catch (const std::length_error&) {
-    rows_out->resize(initial_size);
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "allocation too large in ReadRowBlock");
-  }
+  return CatchOomStatus(
+      "ReadRowBlock",
+      [&]() -> StatusOr<bool> {
+        RETURN_IF_FAIL(reader->Open());
+        if (reader->Eof()) {
+          return false;
+        }
+        std::array<uint32_t, 2> header = {0, 0};
+        RETURN_IF_FAIL(reader->ReadExact(header.data(), sizeof(header)));
+        const uint32_t row_count = header[0];
+        const uint32_t payload_bytes = header[1];
+        if (payload_bytes > reader->Remaining()) {
+          return StatusError(StatusCode::kCorrupt,
+                             "truncated row block payload");
+        }
+        uint64_t remaining = payload_bytes;
+        BoundedSegmentByteSource src(reader, &remaining);
+        DecodeBudget budget{.used = 0, .limit = limits.max_memory_bytes};
+        RETURN_IF_FAIL(
+            DecodeRowBlockStreamImpl(row_count, &src, rows_out, &budget));
+        return true;
+      },
+      [&] { rows_out->resize(initial_size); });
 }
 
 RowBlockStreamReader::RowBlockStreamReader(SpillSegmentReader* reader,
@@ -918,62 +901,80 @@ StatusOr<bool> RowBlockStreamReader::NextRow(Row* row_out) {
     return StatusError(StatusCode::kInvalidArgument,
                        "null argument in RowBlockStreamReader::NextRow");
   }
-  try {
-    while (block_rows_remaining_ == 0) {
-      if (in_block_) {
-        if (block_bytes_remaining_ != 0) {
-          return StatusError(StatusCode::kCorrupt,
-                             "trailing unconsumed bytes in row block");
+  return CatchOomStatus(
+      "RowBlockStreamReader::NextRow", [&]() -> StatusOr<bool> {
+        while (block_rows_remaining_ == 0) {
+          if (in_block_) {
+            if (block_bytes_remaining_ != 0) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "trailing unconsumed bytes in row block");
+            }
+            in_block_ = false;
+          }
+          RETURN_IF_FAIL(reader_->Open());
+          if (reader_->Eof()) {
+            return false;
+          }
+          std::array<uint32_t, 2> header = {0, 0};
+          RETURN_IF_FAIL(reader_->ReadExact(header.data(), sizeof(header)));
+          const uint32_t row_count = header[0];
+          const uint32_t payload_bytes = header[1];
+          if (payload_bytes > reader_->Remaining()) {
+            return StatusError(StatusCode::kCorrupt,
+                               "truncated row block payload");
+          }
+          if (static_cast<uint64_t>(row_count) >
+              payload_bytes / sizeof(uint32_t)) {
+            return StatusError(StatusCode::kCorrupt,
+                               "corrupt row count in row block");
+          }
+          if (row_count == 0) {
+            if (payload_bytes != 0) {
+              return StatusError(StatusCode::kCorrupt,
+                                 "trailing unconsumed bytes in row block");
+            }
+            continue;
+          }
+          block_rows_remaining_ = row_count;
+          block_bytes_remaining_ = payload_bytes;
+          in_block_ = true;
         }
-        in_block_ = false;
-      }
-      RETURN_IF_FAIL(reader_->Open());
-      if (reader_->Eof()) {
-        return false;
-      }
-      std::array<uint32_t, 2> header = {0, 0};
-      RETURN_IF_FAIL(reader_->ReadExact(header.data(), sizeof(header)));
-      const uint32_t row_count = header[0];
-      const uint32_t payload_bytes = header[1];
-      if (payload_bytes > reader_->Remaining()) {
-        return StatusError(StatusCode::kCorrupt, "truncated row block payload");
-      }
-      if (static_cast<uint64_t>(row_count) > payload_bytes / sizeof(uint32_t)) {
-        return StatusError(StatusCode::kCorrupt,
-                           "corrupt row count in row block");
-      }
-      if (row_count == 0) {
-        if (payload_bytes != 0) {
-          return StatusError(StatusCode::kCorrupt,
-                             "trailing unconsumed bytes in row block");
-        }
-        continue;
-      }
-      block_rows_remaining_ = row_count;
-      block_bytes_remaining_ = payload_bytes;
-      in_block_ = true;
-    }
 
-    BoundedSegmentByteSource src(reader_, &block_bytes_remaining_);
-    DecodeBudget budget{.used = 0, .limit = limits_.max_memory_bytes};
-    ASSIGN_OR_RETURN(Row, row, DecodeRowImpl(&src, &budget));
-    --block_rows_remaining_;
-    if (block_rows_remaining_ == 0) {
-      if (block_bytes_remaining_ != 0) {
-        return StatusError(StatusCode::kCorrupt,
-                           "trailing unconsumed bytes in row block");
-      }
-      in_block_ = false;
-    }
-    *row_out = std::move(row);
-    return true;
+        BoundedSegmentByteSource src(reader_, &block_bytes_remaining_);
+        DecodeBudget budget{.used = 0, .limit = limits_.max_memory_bytes};
+        ASSIGN_OR_RETURN(Row, row, DecodeRowImpl(&src, &budget));
+        --block_rows_remaining_;
+        if (block_rows_remaining_ == 0) {
+          if (block_bytes_remaining_ != 0) {
+            return StatusError(StatusCode::kCorrupt,
+                               "trailing unconsumed bytes in row block");
+          }
+          in_block_ = false;
+        }
+        *row_out = std::move(row);
+        return true;
+      });
+}
+
+template <typename Fn, typename OnFail>
+auto CatchOomStatus(const char* op, Fn&& fn, OnFail&& on_fail) {
+  try {
+    return fn();
   } catch (const std::bad_alloc&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "out of memory in RowBlockStreamReader::NextRow");
+    on_fail();
+    return decltype(fn())(StatusError(StatusCode::kMemoryLimitExceeded,
+                                      std::string("out of memory in ") + op));
   } catch (const std::length_error&) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "allocation too large in RowBlockStreamReader::NextRow");
+    on_fail();
+    return decltype(fn())(
+        StatusError(StatusCode::kMemoryLimitExceeded,
+                    std::string("allocation too large in ") + op));
   }
+}
+
+template <typename Fn>
+auto CatchOomStatus(const char* op, Fn&& fn) {
+  return CatchOomStatus(op, std::forward<Fn>(fn), [] {});
 }
 
 }  // namespace tinylamb

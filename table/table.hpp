@@ -72,22 +72,6 @@ struct TablePageDirectory {
   uint64_t layout_generation{0};
   page_id_t first_pid{0};
   std::vector<page_id_t> page_ids;
-  using IntBoundsVec = std::vector<std::pair<int64_t, int64_t>>;
-  mutable std::mutex zone_mu;
-  mutable std::unordered_map<slot_t, std::shared_ptr<const IntBoundsVec>>
-      col_int_bounds;
-
-  [[nodiscard]] std::shared_ptr<const IntBoundsVec> GetColIntBounds(
-      slot_t col) const {
-    std::scoped_lock lk(zone_mu);
-    auto it = col_int_bounds.find(col);
-    return it == col_int_bounds.end() ? nullptr : it->second;
-  }
-  void SetColIntBounds(slot_t col,
-                       std::shared_ptr<const IntBoundsVec> bounds) const {
-    std::scoped_lock lk(zone_mu);
-    col_int_bounds[col] = std::move(bounds);
-  }
 };
 
 struct VectorIndexEntry {
@@ -423,6 +407,10 @@ class Table {
   Status LinkReservedTableTail(Transaction& txn, page_id_t predecessor_pid,
                                PageRef& successor,
                                bool best_effort = false) const;
+  [[nodiscard]] Status CheckIndexNameAvailable(std::string_view name) const;
+  [[nodiscard]] Status AcquireReadableRowPage(
+      Transaction& txn, RowPosition pos, std::optional<TableLease>* lease_out,
+      std::optional<PageRef>* page_out, std::optional<Row>* stub_row_out) const;
   [[nodiscard]] StatusOr<Row> ReadLatest(Transaction& txn,
                                          RowPosition pos) const;
   [[nodiscard]] StatusOr<Row> ReadFromStub(Transaction& txn,

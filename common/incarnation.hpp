@@ -425,21 +425,7 @@ class TableIncarnation {
         TouchColumnarCache();
         const uint64_t tick = columnar_cache_->touch_clock;
         view.last_used = tick;
-        if (projection.empty()) {
-          for (auto& [col, slot] : columnar_cache_->columns) {
-            if (slot.generation == generation) {
-              slot.last_used = tick;
-            }
-          }
-        } else {
-          for (uint32_t col : projection) {
-            auto it = columnar_cache_->columns.find(col);
-            if (it != columnar_cache_->columns.end() &&
-                it->second.generation == generation) {
-              it->second.last_used = tick;
-            }
-          }
-        }
+        TouchProjectionColumnsLocked(generation, projection, tick);
         return view.store;
       }
     }
@@ -473,21 +459,7 @@ class TableIncarnation {
       }
       TouchColumnarCache();
       const uint64_t tick = columnar_cache_->touch_clock;
-      if (projection.empty()) {
-        for (auto& [col, slot] : columnar_cache_->columns) {
-          if (slot.generation == generation) {
-            slot.last_used = tick;
-          }
-        }
-      } else {
-        for (uint32_t col : projection) {
-          auto it = columnar_cache_->columns.find(col);
-          if (it != columnar_cache_->columns.end() &&
-              it->second.generation == generation) {
-            it->second.last_used = tick;
-          }
-        }
-      }
+      TouchProjectionColumnsLocked(generation, projection, tick);
       if (columnar_cache_->views.size() >= kMaxCachedViews) {
         size_t lru_idx = 0;
         for (size_t i = 1; i < columnar_cache_->views.size(); ++i) {
@@ -768,6 +740,25 @@ class TableIncarnation {
     const uint64_t tick = NextGlobalColumnarTouch();
     columnar_cache_->touch_clock = tick;
     columnar_cache_->recency->store(tick, std::memory_order_relaxed);
+  }
+  void TouchProjectionColumnsLocked(uint64_t generation,
+                                    const std::vector<uint32_t>& projection,
+                                    uint64_t tick) const noexcept {
+    if (projection.empty()) {
+      for (auto& [col, slot] : columnar_cache_->columns) {
+        if (slot.generation == generation) {
+          slot.last_used = tick;
+        }
+      }
+      return;
+    }
+    for (uint32_t col : projection) {
+      auto it = columnar_cache_->columns.find(col);
+      if (it != columnar_cache_->columns.end() &&
+          it->second.generation == generation) {
+        it->second.last_used = tick;
+      }
+    }
   }
 
   struct ColumnarCacheState {

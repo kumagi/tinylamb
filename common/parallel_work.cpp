@@ -814,8 +814,8 @@ Status RunParallelTasks(size_t count, const std::function<void(size_t)>& task) {
     if (scheduler.Submit(&batch)) {
       class BatchGuard {
        public:
-        explicit BatchGuard(TaskScheduler& scheduler) noexcept
-            : scheduler_(scheduler) {}
+        explicit BatchGuard(TaskScheduler& sched) noexcept
+            : scheduler_(sched) {}
         BatchGuard(const BatchGuard&) = delete;
         BatchGuard& operator=(const BatchGuard&) = delete;
         BatchGuard(BatchGuard&&) = delete;

@@ -52,41 +52,22 @@ Status ErrnoToSpillStatus(int err, const char* context) {
 
 Status PwriteAll(int fd, const uint8_t* data, size_t len, int64_t offset,
                  size_t& done) {
-  while (done < len) {
-    const ssize_t rc = platform::Pwrite(fd, data + done, len - done,
-                                        offset + static_cast<int64_t>(done));
-    if (rc < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return ErrnoToSpillStatus(errno, "spill write failed");
-    }
-    if (rc == 0) {
-      return StatusError(StatusCode::kIOError, "spill write returned 0 bytes");
-    }
-    done += static_cast<size_t>(rc);
+  if (platform::PwriteAll(fd, data, len, offset, &done) == 0) {
+    return Status::kSuccess;
   }
-  return Status::kSuccess;
+  return ErrnoToSpillStatus(errno, "spill write failed");
 }
 
 Status PreadAll(int fd, uint8_t* dst, size_t len, int64_t offset) {
-  size_t done = 0;
-  while (done < len) {
-    const ssize_t rc = platform::Pread(fd, dst + done, len - done,
-                                       offset + static_cast<int64_t>(done));
-    if (rc < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return ErrnoToSpillStatus(errno, "spill read failed");
-    }
-    if (rc == 0) {
-      return StatusError(StatusCode::kCorrupt,
-                         "unexpected EOF while reading spill segment");
-    }
-    done += static_cast<size_t>(rc);
+  const int rc = platform::PreadAll(fd, dst, len, offset);
+  if (rc == 0) {
+    return Status::kSuccess;
   }
-  return Status::kSuccess;
+  if (rc > 0) {
+    return StatusError(StatusCode::kCorrupt,
+                       "unexpected EOF while reading spill segment");
+  }
+  return ErrnoToSpillStatus(errno, "spill read failed");
 }
 
 std::filesystem::path ResolveTempDir(const SpillStoreOptions& options) {
@@ -643,6 +624,25 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
   Status io_status = Status::kSuccess;
   uint64_t written_extent = 0;
   const auto* bytes = static_cast<const uint8_t*>(data);
+  auto rollback_append_locked = [&](bool mark_extent) {
+    if (mark_extent) {
+      RecordStripePhysicalExtentLocked(stripe, written_extent);
+    }
+    ReturnBlocksLocked(stripe, newly_reserved);
+    auto it = stripe.segments.find(id);
+    if (it != stripe.segments.end()) {
+      it->second.write_in_progress = false;
+      if (it->second.pending_drop && it->second.active_reads == 0) {
+        ReturnBlocksLocked(stripe, it->second.blocks);
+        stripe.segments.erase(it);
+      }
+    }
+    MaybeTruncateWhenEmptyLocked(stripe);
+    if (--stripe.active_writes_total == 0 && stripe.active_reads_total == 0 &&
+        stripe.destroying) {
+      stripe.reads_done_cv.notify_all();
+    }
+  };
   try {
     for (const WriteRun& run : plan) {
       // T37: consume once per physical Pwrite so "fail the N-th spill I/O
@@ -683,21 +683,7 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
     // allocation failure) must still roll back the reservation and release the
     // active-write pin, or ~SpillStore would wait forever on reads_done_cv.
     std::scoped_lock lk(stripe.mu);
-    RecordStripePhysicalExtentLocked(stripe, written_extent);
-    ReturnBlocksLocked(stripe, newly_reserved);
-    auto it = stripe.segments.find(id);
-    if (it != stripe.segments.end()) {
-      it->second.write_in_progress = false;
-      if (it->second.pending_drop && it->second.active_reads == 0) {
-        ReturnBlocksLocked(stripe, it->second.blocks);
-        stripe.segments.erase(it);
-      }
-    }
-    MaybeTruncateWhenEmptyLocked(stripe);
-    if (--stripe.active_writes_total == 0 && stripe.active_reads_total == 0 &&
-        stripe.destroying) {
-      stripe.reads_done_cv.notify_all();
-    }
+    rollback_append_locked(/*mark_extent=*/true);
     return StatusFromCurrentException("exception during spill write");
   }
 
@@ -707,19 +693,7 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
     auto it = stripe.segments.find(id);
     if (io_status != Status::kSuccess || it == stripe.segments.end() ||
         it->second.pending_drop) {
-      ReturnBlocksLocked(stripe, newly_reserved);
-      if (it != stripe.segments.end()) {
-        it->second.write_in_progress = false;
-        if (it->second.pending_drop && it->second.active_reads == 0) {
-          ReturnBlocksLocked(stripe, it->second.blocks);
-          stripe.segments.erase(it);
-        }
-      }
-      MaybeTruncateWhenEmptyLocked(stripe);
-      if (--stripe.active_writes_total == 0 && stripe.active_reads_total == 0 &&
-          stripe.destroying) {
-        stripe.reads_done_cv.notify_all();
-      }
+      rollback_append_locked(/*mark_extent=*/false);
       return io_status == Status::kSuccess
                  ? StatusError(StatusCode::kNotExists,
                                "spill segment dropped concurrently")
@@ -733,13 +707,7 @@ Status SpillStore::Append(SpillSegmentId id, const void* data, size_t len) {
     } catch (const std::bad_alloc&) {
       // Data was written but cannot be tracked; release the reservation and
       // clear the in-progress flag so the segment does not wedge forever.
-      ReturnBlocksLocked(stripe, newly_reserved);
-      seg.write_in_progress = false;
-      MaybeTruncateWhenEmptyLocked(stripe);
-      if (--stripe.active_writes_total == 0 && stripe.active_reads_total == 0 &&
-          stripe.destroying) {
-        stripe.reads_done_cv.notify_all();
-      }
+      rollback_append_locked(/*mark_extent=*/false);
       return StatusError(StatusCode::kMemoryLimitExceeded,
                          "out of memory recording spill blocks");
     }

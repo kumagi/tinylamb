@@ -19,7 +19,9 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -94,6 +96,34 @@ inline bool EnvTruthy(const char* name) noexcept {
   } catch (...) {
     return false;
   }
+}
+
+// Parses a non-negative decimal integer string (leading ASCII whitespace
+// permitted, signs/trailing junk/overflow rejected).
+inline std::optional<size_t> ParseUnsignedSizeEnv(const char* raw) noexcept {
+  if (raw == nullptr || raw[0] == '\0') {
+    return std::nullopt;
+  }
+  const char* first = raw;
+  while (*first == ' ' || *first == '\t' || *first == '\n' || *first == '\r' ||
+         *first == '\f' || *first == '\v') {
+    ++first;
+  }
+  if (*first == '-' || *first == '+') {
+    return std::nullopt;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const unsigned long long parsed = std::strtoull(raw, &end, 10);
+  if (errno != 0 || end == raw || *end != '\0' ||
+      parsed > std::numeric_limits<size_t>::max()) {
+    return std::nullopt;
+  }
+  return static_cast<size_t>(parsed);
+}
+
+inline size_t ReadEnvUnsignedSize(const char* name, size_t fallback) noexcept {
+  return ParseUnsignedSizeEnv(GetEnv(name)).value_or(fallback);
 }
 
 // Returns an owned, thread-safe message for an errno value.

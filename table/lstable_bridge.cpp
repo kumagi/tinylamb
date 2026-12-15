@@ -341,6 +341,35 @@ bool TryEmplaceFlatMapKey(Map* map, const Key& key, ProcessMemoryCharge* charge,
 // Keep repeated, high-cardinality text shared across page blocks. This is a
 // data encoding, built independently of queries, with codes sorted in byte
 // order so future equality/range kernels can stay in the code domain.
+inline void WriteWideCodeBit(uint8_t* wide_codes, size_t row_idx, uint8_t bits,
+                             uint32_t code) noexcept {
+  const size_t bit = row_idx * bits;
+  auto* output = wide_codes + (bit / 8);
+  uint64_t word = 0;
+  std::memcpy(&word, output, sizeof(word));
+  word = htole64(le64toh(word) | (static_cast<uint64_t>(code) << (bit % 8)));
+  std::memcpy(output, &word, sizeof(word));
+}
+
+bool TryInitWideDictSummary(LSTableColumnDictionary* dict, size_t dict_size,
+                            uint64_t total_rows, uint64_t encoded_bytes,
+                            uint64_t source_bytes, size_t* summary_budget,
+                            ProcessMemoryCharge* scratch_charge) {
+  const uint64_t summary_bytes =
+      (dict_size + 1) * (sizeof(int64_t) + sizeof(uint64_t) + sizeof(uint32_t));
+  if (total_rows > static_cast<uint64_t>(INT64_MAX) ||
+      summary_bytes > *summary_budget ||
+      summary_bytes >= source_bytes - encoded_bytes ||
+      !scratch_charge->TryAdd(static_cast<size_t>(summary_bytes))) {
+    return false;
+  }
+  dict->code_counts.resize(dict_size + 1, 0);
+  dict->code_first_row.resize(dict_size + 1, UINT64_MAX);
+  dict->encounter_codes.reserve(dict_size + 1);
+  *summary_budget -= summary_bytes;
+  return true;
+}
+
 void BuildWideStringDictionary(LSTableStore* store, slot_t column_index,
                                size_t* summary_budget) {
   auto& dictionary = store->dictionaries[column_index];
@@ -477,19 +506,9 @@ void BuildWideStringDictionary(LSTableStore* store, slot_t column_index,
     dictionary.packed_code_bits = bits;
     dictionary.packed_code_count = static_cast<size_t>(store->total_rows);
     dictionary.wide_codes.resize(static_cast<size_t>(stream_bytes), 0);
-    const uint64_t summary_bytes =
-        (codes.size() + 1) *
-        (sizeof(int64_t) + sizeof(uint64_t) + sizeof(uint32_t));
-    keep_summary = store->total_rows <= static_cast<uint64_t>(INT64_MAX) &&
-                   summary_bytes <= *summary_budget &&
-                   summary_bytes < source_bytes - encoded_bytes &&
-                   scratch_charge.TryAdd(static_cast<size_t>(summary_bytes));
-    if (keep_summary) {
-      dictionary.code_counts.resize(codes.size() + 1, 0);
-      dictionary.code_first_row.resize(codes.size() + 1, UINT64_MAX);
-      dictionary.encounter_codes.reserve(codes.size() + 1);
-      *summary_budget -= summary_bytes;
-    }
+    keep_summary = TryInitWideDictSummary(
+        &dictionary, codes.size(), store->total_rows, encoded_bytes,
+        source_bytes, summary_budget, &scratch_charge);
   } catch (const std::bad_alloc&) {
     dictionary = LSTableColumnDictionary{};
     return;
@@ -510,13 +529,8 @@ void BuildWideStringDictionary(LSTableStore* store, slot_t column_index,
         column.min_code = std::min(column.min_code, code);
         column.max_code = std::max(column.max_code, code);
       }
-      const size_t bit = (row_offset + r) * bits;
-      auto* output = dictionary.wide_codes.data() + (bit / 8);
-      uint64_t word = 0;
-      std::memcpy(&word, output, sizeof(word));
-      word =
-          htole64(le64toh(word) | (static_cast<uint64_t>(code) << (bit % 8)));
-      std::memcpy(output, &word, sizeof(word));
+      WriteWideCodeBit(dictionary.wide_codes.data(), row_offset + r, bits,
+                       code);
     }
     column.wide_code_begin = row_offset;
     column.wide_code_count = block.row_count;
@@ -676,19 +690,9 @@ void BuildWideIntegerDictionary(LSTableStore* store, slot_t column_index,
     dictionary.packed_code_bits = bits;
     dictionary.packed_code_count = static_cast<size_t>(store->total_rows);
     dictionary.wide_codes.resize(static_cast<size_t>(stream_bytes), 0);
-    const uint64_t summary_bytes =
-        (codes.size() + 1) *
-        (sizeof(int64_t) + sizeof(uint64_t) + sizeof(uint32_t));
-    keep_summary = store->total_rows <= static_cast<uint64_t>(INT64_MAX) &&
-                   summary_bytes <= *summary_budget &&
-                   summary_bytes < raw_bytes - bytes &&
-                   scratch_charge.TryAdd(static_cast<size_t>(summary_bytes));
-    if (keep_summary) {
-      dictionary.code_counts.resize(codes.size() + 1, 0);
-      dictionary.code_first_row.resize(codes.size() + 1, UINT64_MAX);
-      dictionary.encounter_codes.reserve(codes.size() + 1);
-      *summary_budget -= summary_bytes;
-    }
+    keep_summary = TryInitWideDictSummary(&dictionary, codes.size(),
+                                          store->total_rows, bytes, raw_bytes,
+                                          summary_budget, &scratch_charge);
   } catch (const std::bad_alloc&) {
     dictionary = LSTableColumnDictionary{};
     return;
@@ -704,13 +708,8 @@ void BuildWideIntegerDictionary(LSTableStore* store, slot_t column_index,
         dictionary.code_first_row[code] = row_offset + row;
         dictionary.encounter_codes.push_back(code);
       }
-      const size_t bit = (row_offset + row) * bits;
-      auto* output = dictionary.wide_codes.data() + (bit / 8);
-      uint64_t word = 0;
-      std::memcpy(&word, output, sizeof(word));
-      word =
-          htole64(le64toh(word) | (static_cast<uint64_t>(code) << (bit % 8)));
-      std::memcpy(output, &word, sizeof(word));
+      WriteWideCodeBit(dictionary.wide_codes.data(), row_offset + row, bits,
+                       code);
     }
     column.dict = &dictionary;
     column.wide_code_begin = row_offset;
@@ -742,9 +741,7 @@ size_t EstimateDictionaryBytes(const LSTableColumnDictionary& dict) noexcept {
                  (dict.code_first_row.size() * sizeof(uint64_t)) +
                  (dict.encounter_codes.size() * sizeof(uint32_t)) +
                  (dict.int_entries.size() * sizeof(int64_t)) +
-                 (dict.double_entries.size() * sizeof(double)) +
-                 (dict.one_minus_double_entries.size() * sizeof(double)) +
-                 (dict.one_plus_double_entries.size() * sizeof(double));
+                 (dict.double_entries.size() * sizeof(double));
   for (const std::string& entry : dict.entries) {
     bytes += sizeof(std::string) + entry.size();
   }
@@ -815,8 +812,6 @@ LSTableColumnDictionary MakeDictionaryView(const LSTableColumnDictionary& src) {
   out.code_counts = src.code_counts;
   out.code_first_row = src.code_first_row;
   out.encounter_codes = src.encounter_codes;
-  out.one_minus_double_entries = src.one_minus_double_entries;
-  out.one_plus_double_entries = src.one_plus_double_entries;
   return out;
 }
 
@@ -1017,9 +1012,6 @@ bool LSTablePageBlock::MatchesZoneMaps(
           if (cmp.constant < col.min_int || cmp.constant > col.max_int) {
             return false;
           }
-          if (!col.BlockBloomMayContain(cmp.constant)) {
-            return false;
-          }
           break;
         case BinaryOperation::kNotEquals:
           if (col.min_int == cmp.constant && col.max_int == cmp.constant) {
@@ -1051,32 +1043,13 @@ bool LSTablePageBlock::MatchesZoneMaps(
       }
     }
   }
-  if (runtime_filter != nullptr && runtime_filter_column.has_value() &&
-      columns.Contains(*runtime_filter_column)) {
-    if (runtime_filter->RejectsAll()) {
-      return false;
-    }
-    const LSTableColumnBlock& col = columns[*runtime_filter_column];
-    if ((col.type == ValueType::kInt64 || col.type == ValueType::kDate) &&
-        !col.is_unsigned) {
-      if (!col.has_min_max) {
-        return false;
-      }
-      if (runtime_filter->RejectRange(col.min_int, col.max_int)) {
-        return false;
-      }
-    }
-  }
-  return std::ranges::all_of(extra_runtime_filters, [&](const auto& entry) {
-    const auto& [col_id, rf] = entry;
-    if (rf == nullptr) {
-      return true;
+  const auto rf_matches_block = [&](slot_t col_id,
+                                    const RuntimeFilterGroup* rf) -> bool {
+    if (rf == nullptr || !columns.Contains(col_id)) {
+      return rf == nullptr || !rf->RejectsAll();
     }
     if (rf->RejectsAll()) {
       return false;
-    }
-    if (!columns.Contains(col_id)) {
-      return true;
     }
     const LSTableColumnBlock& col = columns[col_id];
     if ((col.type == ValueType::kInt64 || col.type == ValueType::kDate) &&
@@ -1084,193 +1057,14 @@ bool LSTablePageBlock::MatchesZoneMaps(
       return col.has_min_max && !rf->RejectRange(col.min_int, col.max_int);
     }
     return true;
+  };
+  if (runtime_filter_column.has_value() &&
+      !rf_matches_block(*runtime_filter_column, runtime_filter)) {
+    return false;
+  }
+  return std::ranges::all_of(extra_runtime_filters, [&](const auto& entry) {
+    return rf_matches_block(entry.first, entry.second);
   });
-}
-
-std::shared_ptr<const LSTableIntegerRuns> LSTableStore::IntegerRuns(
-    slot_t column) const {
-  try {
-    std::scoped_lock lock(integer_runs_mutex_);
-    if (integer_runs_ && integer_runs_->column == column) {
-      return integer_runs_;
-    }
-    const auto keys = IntegerColumn(column);
-    if (total_rows == 0 || total_rows > UINT32_MAX ||
-        column >= column_is_monotonic.size() ||
-        (column_is_monotonic[column] == 0U) ||
-        column >= column_has_null.size() || (column_has_null[column] != 0U) ||
-        keys.size() != total_rows) {
-      return nullptr;
-    }
-    if (keys.back() < keys.front()) {
-      return nullptr;
-    }
-    const uint64_t span = static_cast<uint64_t>(keys.back()) -
-                          static_cast<uint64_t>(keys.front()) + 1;
-    constexpr size_t max_bytes = size_t{256} << 20;
-    if (span == 0 || span >= max_bytes / sizeof(uint32_t) ||
-        span > total_rows * 4) {
-      return nullptr;
-    }
-    auto index = std::make_shared<LSTableIntegerRuns>();
-    index->memory_charge =
-        std::make_shared<ProcessMemoryCharge>(MemoryPoolKind::kColumnar);
-    if (!index->memory_charge->TryAddWithReclaim(
-            ((span + 1) * sizeof(uint32_t)) + sizeof(LSTableIntegerRuns))) {
-      return nullptr;
-    }
-    index->column = column;
-    index->minimum = keys.front();
-    index->offsets.resize(span + 1);
-    size_t next = 0;
-    int64_t previous = keys.front();
-    uint32_t run_begin = 0;
-    index->run_count = 1;
-    for (uint32_t row = 0; row < total_rows; ++row) {
-      if (keys[row] < previous) {
-        return nullptr;
-      }
-      if (keys[row] != previous) {
-        ++index->run_count;
-        index->max_run_rows = std::max(index->max_run_rows, row - run_begin);
-        run_begin = row;
-      }
-      previous = keys[row];
-      const uint64_t slot = static_cast<uint64_t>(keys[row]) -
-                            static_cast<uint64_t>(index->minimum);
-      if (slot >= span) {
-        return nullptr;
-      }
-      if (slot >= next) {
-        std::fill(
-            index->offsets.begin() + static_cast<std::ptrdiff_t>(next),
-            index->offsets.begin() + static_cast<std::ptrdiff_t>(slot + 1),
-            row);
-        next = slot + 1;
-      }
-    }
-    std::fill(index->offsets.begin() + static_cast<std::ptrdiff_t>(next),
-              index->offsets.end(), static_cast<uint32_t>(total_rows));
-    index->max_run_rows = std::max(
-        index->max_run_rows, static_cast<uint32_t>(total_rows) - run_begin);
-    integer_runs_ = std::move(index);
-    return integer_runs_;
-  } catch (...) {
-    // Optional acceleration: allocation failure keeps the ordinary scan.
-    return nullptr;
-  }
-}
-
-std::shared_ptr<const LSTableIntegerRunBounds> LSTableStore::IntegerRunBounds(
-    slot_t key_column, slot_t value_column) const {
-  try {
-    const auto runs = IntegerRuns(key_column);
-    const auto cells = IntegerColumn(value_column);
-    if (!runs || cells.size() != total_rows ||
-        value_column >= column_has_null.size() ||
-        (column_has_null[value_column] != 0U)) {
-      return nullptr;
-    }
-    // IntegerRuns() took and released this same latch before returning; no
-    // second mutex is held here, so there is no nested acquisition/ordering
-    // hazard with the lock in IntegerRuns().
-    std::scoped_lock lock(integer_runs_mutex_);
-    if (integer_run_bounds_ && integer_run_bounds_->key_column == key_column &&
-        integer_run_bounds_->value_column == value_column) {
-      return integer_run_bounds_;
-    }
-    int64_t low = 0, high = 0;
-    if (value_column < column_min_int.size() &&
-        value_column < column_max_int.size() &&
-        column_min_int[value_column] <= column_max_int[value_column]) {
-      low = column_min_int[value_column];
-      high = column_max_int[value_column];
-    } else {
-      const auto extrema = std::minmax_element(cells.begin(), cells.end());
-      low = *extrema.first;
-      high = *extrema.second;
-    }
-    if (static_cast<uint64_t>(high) - static_cast<uint64_t>(low) > UINT16_MAX) {
-      return nullptr;
-    }
-    const size_t count = runs->offsets.size() - 1;
-    constexpr size_t max_bytes = size_t{256} << 20;
-    if (count > max_bytes / sizeof(uint32_t)) {
-      return nullptr;
-    }
-    const size_t occupied = runs->run_count;
-    const bool sparse = count > 4096 && occupied < count / 2;
-    const size_t words = sparse ? (count + 63) / 64 : 0;
-    const size_t packed_count = sparse ? occupied : count;
-    const size_t bytes = (packed_count * sizeof(uint32_t)) +
-                         (words * (sizeof(uint64_t) + sizeof(uint32_t)));
-    auto bounds = std::make_shared<LSTableIntegerRunBounds>();
-    bounds->memory_charge =
-        std::make_shared<ProcessMemoryCharge>(MemoryPoolKind::kColumnar);
-    // This optional synopsis must not evict the column image it accelerates
-    // or other hot tables, only to rebuild them on every following query.
-    bool coarse = false;
-    if (!bounds->memory_charge->TryAdd(bytes + sizeof(*bounds))) {
-      const size_t coarse_bytes =
-          (packed_count * sizeof(uint16_t)) +
-          (words * (sizeof(uint64_t) + sizeof(uint32_t)));
-      if (!bounds->memory_charge->TryAdd(coarse_bytes + sizeof(*bounds))) {
-        return nullptr;
-      }
-      coarse = true;
-    }
-    bounds->key_column = key_column;
-    bounds->value_column = value_column;
-    bounds->key_minimum = runs->minimum;
-    bounds->value_minimum = low;
-    bounds->value_maximum = high;
-    if (coarse) {
-      const uint64_t span =
-          static_cast<uint64_t>(high) - static_cast<uint64_t>(low);
-      bounds->coarse_shift =
-          std::bit_width(span) > 8 ? std::bit_width(span) - 8 : 0;
-      bounds->coarse.resize(packed_count);
-    } else {
-      bounds->packed.resize(packed_count);
-    }
-    bounds->key_bits.resize(words);
-    bounds->key_prefix.resize(words);
-    size_t packed_row = 0;
-    for (size_t i = 0; i < count; ++i) {
-      const uint32_t begin = runs->offsets[i], end = runs->offsets[i + 1];
-      if (begin == end) {
-        continue;
-      }
-      int64_t lo = cells[begin], hi = lo;
-      for (size_t r = begin + 1; r < end; ++r) {
-        lo = std::min(lo, cells[r]);
-        hi = std::max(hi, cells[r]);
-      }
-      const auto delta_lo = static_cast<uint32_t>(static_cast<uint64_t>(lo) -
-                                                  static_cast<uint64_t>(low));
-      const auto delta_hi = static_cast<uint32_t>(static_cast<uint64_t>(hi) -
-                                                  static_cast<uint64_t>(low));
-      const size_t offset = sparse ? packed_row++ : i;
-      if (sparse) {
-        bounds->key_bits[i >> 6] |= uint64_t{1} << (i & 63);
-      }
-      if (coarse) {
-        bounds->coarse[offset] = (delta_lo >> bounds->coarse_shift) |
-                                 ((delta_hi >> bounds->coarse_shift) << 8);
-      } else {
-        bounds->packed[offset] = delta_lo | (delta_hi << 16);
-      }
-    }
-    uint32_t prefix = 0;
-    for (size_t word = 0; word < words; ++word) {
-      bounds->key_prefix[word] = prefix;
-      prefix += std::popcount(bounds->key_bits[word]);
-    }
-    integer_run_bounds_ = std::move(bounds);
-    return integer_run_bounds_;
-  } catch (...) {
-    return nullptr;  // Optional synopsis: keep the ordinary row predicate.
-  }
 }
 
 bool LSTableStore::SupportsSchema(const Schema& schema) noexcept {
@@ -1289,374 +1083,6 @@ bool LSTableStore::SupportsSchema(const Schema& schema) noexcept {
     }
   }
   return true;
-}
-
-namespace {
-
-struct AtomicFullPaxRebuildTelemetry {
-  alignas(64) std::atomic<bool> enabled{false};
-  alignas(64) std::atomic<uint64_t> rebuild_count{0};
-  alignas(64) std::atomic<uint64_t> cache_hit_count{0};
-  alignas(64) std::atomic<uint64_t> cache_miss_count{0};
-  alignas(64) std::atomic<uint64_t> existing_pax_reuse{0};
-  alignas(64) std::atomic<uint64_t> rebuilt_rows{0};
-  alignas(64) std::atomic<uint64_t> rebuilt_bytes{0};
-};
-
-AtomicFullPaxRebuildTelemetry& FullPaxRebuildStats() noexcept {
-  static AtomicFullPaxRebuildTelemetry stats;
-  return stats;
-}
-
-}  // namespace
-
-LSTableStore::FullPaxRebuildTelemetry
-LSTableStore::GetFullPaxRebuildTelemetry() noexcept {
-  const auto& s = FullPaxRebuildStats();
-  return FullPaxRebuildTelemetry{
-      .rebuild_count = s.rebuild_count.load(std::memory_order_relaxed),
-      .cache_hit_count = s.cache_hit_count.load(std::memory_order_relaxed),
-      .cache_miss_count = s.cache_miss_count.load(std::memory_order_relaxed),
-      .existing_pax_reuse =
-          s.existing_pax_reuse.load(std::memory_order_relaxed),
-      .rebuilt_rows = s.rebuilt_rows.load(std::memory_order_relaxed),
-      .rebuilt_bytes = s.rebuilt_bytes.load(std::memory_order_relaxed),
-  };
-}
-
-void LSTableStore::ResetFullPaxRebuildTelemetry() noexcept {
-  auto& s = FullPaxRebuildStats();
-  s.enabled.store(true, std::memory_order_release);
-  s.rebuild_count.store(0, std::memory_order_relaxed);
-  s.cache_hit_count.store(0, std::memory_order_relaxed);
-  s.cache_miss_count.store(0, std::memory_order_relaxed);
-  s.existing_pax_reuse.store(0, std::memory_order_relaxed);
-  s.rebuilt_rows.store(0, std::memory_order_relaxed);
-  s.rebuilt_bytes.store(0, std::memory_order_relaxed);
-}
-
-std::shared_ptr<const PaxChunk> LSTableStore::TryGetCachedFullPaxChunk() const {
-  auto& s = FullPaxRebuildStats();
-  const bool track = s.enabled.load(std::memory_order_relaxed);
-  if (full_pax_ready_.load(std::memory_order_acquire)) {
-    if (track) [[unlikely]] {
-      if (full_pax_chunk_ != nullptr) {
-        s.cache_hit_count.fetch_add(1, std::memory_order_relaxed);
-      } else {
-        s.cache_miss_count.fetch_add(1, std::memory_order_relaxed);
-      }
-    }
-    return full_pax_chunk_;
-  }
-  if (::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") != nullptr) {
-    return nullptr;
-  }
-  if (pax_chunk != nullptr && pax_chunk->TotalRowCount() == total_rows &&
-      loaded_columns.empty() && !has_unsigned_column) {
-    if (track) [[unlikely]] {
-      s.existing_pax_reuse.fetch_add(1, std::memory_order_relaxed);
-    }
-    return pax_chunk;
-  }
-  if (track) [[unlikely]] {
-    s.cache_miss_count.fetch_add(1, std::memory_order_relaxed);
-  }
-  return nullptr;
-}
-
-std::shared_ptr<const PaxChunk> LSTableStore::GetOrBuildFullPaxChunk(
-    const Schema& table_schema) const {
-  if (auto cached = TryGetCachedFullPaxChunk()) {
-    return cached;
-  }
-  if (full_pax_ready_.load(std::memory_order_acquire) ||
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_PAX_JIT") != nullptr) {
-    return nullptr;
-  }
-  uint64_t max_full_pax_rows = 10000000;
-  if (const char* env_max =
-          ::tinylamb::platform::GetEnv("TINYLAMB_PAX_JIT_MAX_ROWS")) {
-    std::string_view text(env_max);
-    const size_t start = text.find_first_not_of(" \t\n\r\v\f");
-    if (start != std::string_view::npos) {
-      text.remove_prefix(start);
-      const size_t last = text.find_last_not_of(" \t\n\r\v\f");
-      text = text.substr(0, last + 1);
-      if (text.starts_with('+')) {
-        text.remove_prefix(1);
-      }
-      uint64_t parsed = 0;
-      const auto [end, err] =
-          std::from_chars(text.data(), text.data() + text.size(), parsed);
-      if (err == std::errc{} && end == text.data() + text.size()) {
-        max_full_pax_rows = parsed;
-      }
-    }
-  }
-  if (total_rows == 0 || total_rows > max_full_pax_rows ||
-      has_unsigned_column) {
-    return nullptr;
-  }
-  std::scoped_lock lk(full_pax_mutex_);
-  if (full_pax_ready_.load(std::memory_order_relaxed)) {
-    auto& s = FullPaxRebuildStats();
-    if (full_pax_chunk_ != nullptr && s.enabled.load(std::memory_order_relaxed))
-        [[unlikely]] {
-      s.cache_hit_count.fetch_add(1, std::memory_order_relaxed);
-    }
-    return full_pax_chunk_;
-  }
-  const auto col_count = table_schema.ColumnCount();
-  if (col_count == 0) {
-    full_pax_ready_.store(true, std::memory_order_release);
-    return nullptr;
-  }
-  // Build LSTable schema: col 0 is __rowid (PK), col c+1 mirrors table col c
-  // (unloaded columns use kInt64 placeholder filled with 0 -> kConst).
-  std::vector<Column> lst_cols;
-  lst_cols.reserve(static_cast<size_t>(col_count) + 1);
-  lst_cols.emplace_back(ColumnName("__rowid"), ValueType::kInt64,
-                        Constraint(Constraint::kPrimaryKey));
-  for (slot_t c = 0; c < col_count; ++c) {
-    const Column& col = table_schema.GetColumn(c);
-    if (col.IsUnsigned()) {
-      full_pax_ready_.store(true, std::memory_order_release);
-      return nullptr;
-    }
-    if (!HasColumn(c)) {
-      lst_cols.emplace_back(ColumnName(std::string(col.Name().name)),
-                            ValueType::kInt64);
-      continue;
-    }
-    ValueType vt = ValueType::kNull;
-    switch (col.Type()) {
-      case ValueType::kInt64:
-      case ValueType::kDate:
-        vt = ValueType::kInt64;
-        break;
-      case ValueType::kDouble:
-        vt = ValueType::kDouble;
-        break;
-      case ValueType::kVarChar:
-        vt = ValueType::kVarChar;
-        break;
-      case ValueType::kBytes:
-        vt = ValueType::kBytes;
-        break;
-      default:
-        full_pax_ready_.store(true, std::memory_order_release);
-        return nullptr;
-    }
-    Column lst_col(ColumnName(std::string(col.Name().name)), vt);
-    lst_col.SetInterval(col.IsInterval());
-    lst_col.SetCollation(col.GetCollation());
-    lst_col.SetTextDomain(col.GetTextDomain());
-    if (col.IsVector()) {
-      lst_col.SetVectorDimension(col.VectorDimension());
-    }
-    lst_cols.push_back(std::move(lst_col));
-  }
-  const Schema lst_schema(std::string(table_schema.Name()), std::move(lst_cols),
-                          0, 1);
-
-  try {
-    if (total_rows > std::numeric_limits<size_t>::max() /
-                         std::max<size_t>(32, sizeof(SortedRun::Entry)) ||
-        total_rows * 32 >
-            std::numeric_limits<size_t>::max() -
-                (static_cast<size_t>(total_rows) * sizeof(SortedRun::Entry))) {
-      full_pax_ready_.store(true, std::memory_order_release);
-      return nullptr;
-    }
-    const size_t initial_blob_bytes = static_cast<size_t>(total_rows) * 32;
-    const size_t initial_index_bytes =
-        static_cast<size_t>(total_rows) * sizeof(SortedRun::Entry);
-    ProcessMemoryCharge build_charge(MemoryPoolKind::kColumnar);
-    if (!build_charge.TryAddWithReclaim(initial_blob_bytes +
-                                        initial_index_bytes)) {
-      LOG(WARN) << "Full PaxChunk build skipped: memory budget declined "
-                << (initial_blob_bytes + initial_index_bytes) << " bytes";
-      return nullptr;
-    }
-    size_t charged_blob_bytes = initial_blob_bytes;
-    std::vector<char> blob;
-    blob.reserve(initial_blob_bytes);
-    std::vector<SortedRun::Entry> index;
-    index.reserve(static_cast<size_t>(total_rows));
-    std::vector<Value> vals;
-    vals.reserve(static_cast<size_t>(col_count) + 1);
-    std::vector<char> row_buf;
-    std::vector<slot_t> needed_cols;
-    for (slot_t c = 0; c < col_count; ++c) {
-      if (HasColumn(c)) {
-        needed_cols.push_back(c);
-      }
-    }
-    LazyBlockScratch scratch;
-    int64_t row_id = 0;
-    for (size_t bi = 0; bi < blocks.size(); ++bi) {
-      const LSTablePageBlock* blk =
-          is_block_lazy ? MaterializeBlockView(bi, &scratch, needed_cols)
-                        : &blocks[bi];
-      if (blk == nullptr) {
-        if (!scratch.memory_limited) {
-          full_pax_ready_.store(true, std::memory_order_release);
-        }
-        return nullptr;
-      }
-      for (uint32_t r = 0; r < blk->row_count; ++r) {
-        vals.clear();
-        vals.emplace_back(row_id++);
-        for (slot_t c = 0; c < col_count; ++c) {
-          if (!HasColumn(c) || !blk->columns.Contains(c)) {
-            vals.emplace_back(int64_t{0});
-            continue;
-          }
-          const LSTableColumnBlock& cb = blk->columns[c];
-          if (cb.IsNull(r)) {
-            vals.emplace_back();
-            continue;
-          }
-          switch (cb.type) {
-            case ValueType::kInt64:
-            case ValueType::kDate:
-              vals.emplace_back(cb.IntAt(r));
-              break;
-            case ValueType::kDouble: {
-              const int64_t bits = cb.IntAt(r);
-              double d = 0.0;
-              std::memcpy(&d, &bits, sizeof(d));
-              vals.emplace_back(d);
-              break;
-            }
-            case ValueType::kVarChar:
-              vals.emplace_back(std::string(cb.VarcharAt(r)));
-              break;
-            case ValueType::kBytes:
-              vals.push_back(Value::Bytes(cb.VarcharAt(r)));
-              break;
-            default:
-              vals.emplace_back();
-              break;
-          }
-        }
-        Row row(std::move(vals));
-        const std::string key = row.EncodeKeyMemcomparableFormat(lst_schema);
-        const size_t row_size = row.Size();
-        constexpr size_t kMaxBlobBytes = std::numeric_limits<uint32_t>::max();
-        if (key.size() > kMaxBlobBytes ||
-            sizeof(uint32_t) > kMaxBlobBytes - key.size() ||
-            row_size > kMaxBlobBytes - (sizeof(uint32_t) + key.size()) ||
-            blob.size() >
-                kMaxBlobBytes - (sizeof(uint32_t) + key.size() + row_size)) {
-          full_pax_ready_.store(true, std::memory_order_release);
-          return nullptr;
-        }
-        const auto key_off = static_cast<uint32_t>(blob.size());
-        const uint32_t be_len = htobe32(static_cast<uint32_t>(key.size()));
-        const size_t old_sz = blob.size();
-        const size_t needed_blob_bytes =
-            old_sz + sizeof(be_len) + key.size() + row_size;
-        if (needed_blob_bytes > blob.capacity()) {
-          const size_t cap_doubled = blob.capacity() <= kMaxBlobBytes / 2
-                                         ? blob.capacity() * 2
-                                         : kMaxBlobBytes;
-          const size_t next_cap = std::max(needed_blob_bytes, cap_doubled);
-          if (next_cap > charged_blob_bytes) {
-            const size_t delta = next_cap - charged_blob_bytes;
-            if (!build_charge.TryAddWithReclaim(delta)) {
-              LOG(WARN)
-                  << "Full PaxChunk build aborted: memory budget declined "
-                  << delta << " additional bytes";
-              return nullptr;
-            }
-            charged_blob_bytes = next_cap;
-          }
-          blob.reserve(next_cap);
-        } else if (needed_blob_bytes > charged_blob_bytes) {
-          const size_t delta = needed_blob_bytes - charged_blob_bytes;
-          if (!build_charge.TryAddWithReclaim(delta)) {
-            LOG(WARN) << "Full PaxChunk build aborted: memory budget declined "
-                      << delta << " additional bytes";
-            return nullptr;
-          }
-          charged_blob_bytes = needed_blob_bytes;
-        }
-        blob.resize(old_sz + sizeof(be_len) + key.size());
-        std::memcpy(blob.data() + old_sz, &be_len, sizeof(be_len));
-        std::memcpy(blob.data() + old_sz + sizeof(be_len), key.data(),
-                    key.size());
-        const auto row_off = static_cast<uint32_t>(blob.size());
-        row_buf.resize(row_size);
-        row.Serialize(row_buf.data());
-        vals = std::move(row.values_);
-        blob.insert(blob.end(), row_buf.begin(), row_buf.end());
-        index.emplace_back(key_off, row_off, false);
-      }
-    }
-    if (std::cmp_equal(row_id, total_rows)) {
-      const uint64_t serialized_bytes = blob.size();
-      uint64_t est_pax_work =
-          (total_rows * static_cast<uint64_t>(lst_schema.ColumnCount()) *
-           8ULL) +
-          (64ULL << 10) + (total_rows * sizeof(int64_t));
-      if (::tinylamb::platform::GetEnv("TINYLAMB_NO_HASH_IDX") == nullptr) {
-        const size_t slots_per_row =
-            ::tinylamb::platform::GetEnv("TINYLAMB_SMALL_HASH_IDX") != nullptr
-                ? 2
-                : 4;
-        const size_t hash_slots = std::bit_ceil(std::max<size_t>(
-            1, static_cast<size_t>(total_rows) * slots_per_row));
-        est_pax_work += static_cast<uint64_t>(hash_slots) * 12ULL;
-      }
-      const uint64_t peak_build_reserve =
-          std::max<uint64_t>(serialized_bytes, est_pax_work);
-      if (peak_build_reserve > std::numeric_limits<size_t>::max()) {
-        full_pax_ready_.store(true, std::memory_order_release);
-        return nullptr;
-      }
-      if (peak_build_reserve > 0 &&
-          !build_charge.TryAddWithReclaim(
-              static_cast<size_t>(peak_build_reserve))) {
-        LOG(WARN) << "Full PaxChunk build aborted: memory budget declined "
-                  << peak_build_reserve << " bytes for PaxChunk output";
-        return nullptr;
-      }
-      SortedRun run(std::move(blob), std::move(index),
-                    layout_generation.load(std::memory_order_relaxed));
-      auto chunk = PaxChunk::BuildFromSortedRun(run, lst_schema, false);
-      if (chunk.HasValue()) {
-        const size_t pax_bytes = chunk.Value().Data().size() + sizeof(PaxChunk);
-        auto keep_charge =
-            std::make_shared<ProcessMemoryCharge>(MemoryPoolKind::kColumnar);
-        const size_t xferred = build_charge.TransferTo(*keep_charge, pax_bytes);
-        if (xferred < pax_bytes &&
-            !keep_charge->TryAddWithReclaim(pax_bytes - xferred)) {
-          LOG(WARN) << "Full PaxChunk cache skipped: memory budget declined "
-                    << pax_bytes << " bytes";
-          return nullptr;
-        }
-        full_pax_chunk_ = std::make_shared<const PaxChunk>(chunk.MoveValue());
-        full_pax_memory_charge_ = std::move(keep_charge);
-        auto& s = FullPaxRebuildStats();
-        if (s.enabled.load(std::memory_order_relaxed)) [[unlikely]] {
-          s.rebuild_count.fetch_add(1, std::memory_order_relaxed);
-          s.rebuilt_rows.fetch_add(total_rows, std::memory_order_relaxed);
-          s.rebuilt_bytes.fetch_add(serialized_bytes,
-                                    std::memory_order_relaxed);
-        }
-      }
-    }
-  } catch (const std::bad_alloc&) {
-    full_pax_chunk_.reset();
-    full_pax_memory_charge_.reset();
-    return nullptr;
-  } catch (...) {
-    full_pax_chunk_.reset();
-    full_pax_memory_charge_.reset();
-  }
-  full_pax_ready_.store(true, std::memory_order_release);
-  return full_pax_chunk_;
 }
 
 std::array<uint64_t, kPaxSchemeCount> LSTableStore::PaxNativeSchemeCounts()
@@ -2425,13 +1851,9 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
         // publishes this for persisted dictionaries (P680).
         dict.bytewise_equality = true;
         dict.double_entries = std::move(distinct_vals);
-        dict.one_minus_double_entries.resize(dict.double_entries.size());
-        dict.one_plus_double_entries.resize(dict.double_entries.size());
         table_slots.fill(DoubleDictSlot{});
         for (size_t idx = 0; idx < dict.double_entries.size(); ++idx) {
           const double d = dict.double_entries[idx];
-          dict.one_minus_double_entries[idx] = 1.0 - d;
-          dict.one_plus_double_entries[idx] = 1.0 + d;
           int64_t canon_bits = 0;
           std::memcpy(&canon_bits, &d, sizeof(canon_bits));
           const uint64_t h = hash_bits(canon_bits);
@@ -3101,7 +2523,6 @@ void CopyColumnBlockView(const LSTableColumnBlock& src,
   dst->nulls_view = src.Nulls();
   dst->varchar_bytes_view = src.VarcharBytes();
   dst->varchar_ends_view = src.VarcharEnds();
-  dst->block_bloom = src.block_bloom;
   dst->pax_native = src.pax_native;
   dst->pax_native_bytes = src.pax_native_bytes;
   dst->pax_scheme = src.pax_scheme;

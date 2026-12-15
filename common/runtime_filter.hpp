@@ -847,6 +847,7 @@ class RuntimeFilterBuilder {
 
  private:
   void MaybeInitOverflowDff();
+  bool ObserveOverflowKey(int64_t key);
 
   size_t max_tracked_keys_{kMaxTrackedKeys};
   std::vector<int64_t> keys_;

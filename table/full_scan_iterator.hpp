@@ -36,6 +36,8 @@ namespace tinylamb {
 class Table;
 class TlcsFile;
 class Transaction;
+struct LSTableColumnBlock;
+struct LSTableLazyTransient;
 struct LSTablePageBlock;
 struct LSTableStore;
 
@@ -358,13 +360,46 @@ class FullScanIterator : public IteratorBase {
   [[nodiscard]] std::optional<std::string_view> NextVisibleImage();
   void SeekVisibleRow();
   void ReseekWithRuntimeFilters();
+  template <typename ColResolver>
+  [[nodiscard]] bool MatchColumnarRow(uint32_t row,
+                                      ColResolver&& resolve_col) const noexcept;
+  template <typename ColResolver>
+  void MaterializeColumnarRow(std::span<const slot_t> cols, uint32_t row,
+                              ColResolver&& resolve_col) const;
+  template <typename ColResolver, typename SingleByteFn>
+  [[nodiscard]] bool EmitColumnarDense(TypedCellBatch* batch,
+                                       size_t count_offset, uint32_t r0,
+                                       size_t take, ColResolver&& resolve_col,
+                                       SingleByteFn&& single_byte_fn);
+  template <typename ColResolver, typename SingleByteFn>
+  [[nodiscard]] bool EmitColumnarSparse(
+      TypedCellBatch* batch, size_t count_offset, const uint32_t* match_rows,
+      size_t n_match, ColResolver&& resolve_col, SingleByteFn&& single_byte_fn);
+  template <typename ColResolver, typename PosFn>
+  [[nodiscard]] bool EmitColumnarRowAt(TypedCellBatch* batch, size_t count_idx,
+                                       uint32_t row, ColResolver&& resolve_col,
+                                       PosFn&& pos_fn);
+  size_t FillExtraZoneMaps(
+      std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 8>* out)
+      const noexcept;
   [[nodiscard]] bool TryInitLSTableScan();
   [[nodiscard]] const LSTablePageBlock* CurrentLSTableBlock() const noexcept;
-  [[nodiscard]] bool LSTableRowMatches(const LSTablePageBlock& blk,
-                                       uint32_t row) const noexcept;
+  [[nodiscard]] size_t LSTableBlockIndex(
+      const LSTablePageBlock* blk) const noexcept;
+  void ResetLSTableLazyCache(size_t bi = SIZE_MAX) const noexcept;
+  [[nodiscard]] const LSTableColumnBlock* ResolveLSTableColumn(
+      size_t bi, slot_t col) const;
+  [[nodiscard]] bool ResolveLSTableColumns(size_t bi,
+                                           std::span<const slot_t> cols) const;
+  [[nodiscard]] bool ResolveLSTableFilterColumns(size_t bi) const;
+  [[nodiscard]] std::vector<slot_t> CollectNeededLSTableColumns() const;
+  [[nodiscard]] bool AllRequiredLSTableColumnsPresent(
+      const LSTableStore& store) const;
+  void RefreshLSTableStoreForFilterColumns();
+  [[nodiscard]] bool LSTableRowMatches(uint32_t row) const noexcept;
   [[nodiscard]] bool LSTableBlockAllRowsMatch(
       const LSTablePageBlock& blk) const noexcept;
-  void SeekLSTableRow();
+  void SeekLSTableRow(bool force_zone_maps = false);
   void EnsureLSTableRowMaterialized() const;
   size_t DecodeNextTypedBatchFromLSTable(TypedCellBatch* batch,
                                          size_t max_rows);
@@ -406,6 +441,9 @@ class FullScanIterator : public IteratorBase {
   size_t lstable_page_cursor_{0};
   uint32_t lstable_row_cursor_{0};
   mutable bool lstable_row_materialized_{true};
+  mutable size_t lstable_lazy_block_idx_{SIZE_MAX};
+  mutable std::vector<const LSTableColumnBlock*> lstable_lazy_cols_;
+  mutable std::unique_ptr<LSTableLazyTransient> lstable_lazy_transient_;
   // Valid only while this shared page latch remains held.
   std::optional<bool> physical_read_eligible_;
   std::optional<std::vector<slot_t>> projection_;

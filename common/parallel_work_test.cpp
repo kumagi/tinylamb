@@ -15,7 +15,6 @@
 #include "common/platform/cpu_affinity.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_parallelism.hpp"
-#include "common/scratch_arena.hpp"
 #include "common/statement_deadline.hpp"
 #include "gtest/gtest.h"
 
@@ -331,71 +330,6 @@ TEST(ParallelWorkTest, CgroupCpuQuotaParserHandlesV2AndV1EdgeCases) {
   EXPECT_EQ(ParseCgroupV1CpuQuota("  350000 \r\n", "\t100000\n"), 4U);
   EXPECT_EQ(ParseCgroupV1CpuQuota("abc", "100000"), 0U);
   EXPECT_EQ(ParseCgroupV1CpuQuota("100000", ""), 0U);
-}
-
-TEST(ParallelWorkTest, ScratchArenaAndBufferReuseAndShrinkAtHighWaterMark) {
-  constexpr size_t kHwm = size_t{64} << 10;
-  ScratchArena arena(kHwm);
-
-  auto first = arena.AllocateBytes(16ULL * 1024ULL);
-  auto typed = arena.AllocateZeroed<uint64_t>(512);
-  ASSERT_EQ(first.size(), 16ULL * 1024ULL);
-  ASSERT_EQ(typed.size(), 512U);
-  EXPECT_EQ(reinterpret_cast<uintptr_t>(typed.data()) % alignof(uint64_t), 0U);
-  for (uint64_t v : typed) {
-    EXPECT_EQ(v, 0U);
-  }
-  first[0] = 0x5A;
-  typed[511] = 0xDEADBEEFULL;
-  const uint8_t* primary_ptr = first.data();
-  const size_t warm_cap = arena.PrimaryCapacityBytes();
-  EXPECT_GT(warm_cap, 0U);
-  EXPECT_LE(warm_cap, kHwm);
-
-  // Reset retains warm primary slab <= HWM and reuses memory without realloc.
-  arena.Reset();
-  EXPECT_EQ(arena.UsedBytes(), 0U);
-  EXPECT_EQ(arena.OverflowSlabCount(), 0U);
-  EXPECT_EQ(arena.PrimaryCapacityBytes(), warm_cap);
-  auto reused = arena.AllocateBytes(16ULL * 1024ULL);
-  EXPECT_EQ(reused.data(), primary_ptr);
-
-  // Over-HWM spike uses overflow slabs while preserving earlier pointers, then
-  // shrinks back to <= HWM on ScopedReset exit.
-  {
-    ScratchArena::ScopedReset guard(arena);
-    reused[0] = 0x33;
-    auto spike = arena.Allocate<uint64_t>(32ULL * 1024ULL);  // 256 KiB > 64 KiB
-    ASSERT_EQ(spike.size(), 32ULL * 1024ULL);
-    spike[0] = 42;
-    EXPECT_EQ(reused[0], 0x33);
-    EXPECT_GE(arena.OverflowSlabCount(), 1U);
-    EXPECT_GT(arena.CapacityBytes(), kHwm);
-  }
-  EXPECT_EQ(arena.UsedBytes(), 0U);
-  EXPECT_EQ(arena.OverflowSlabCount(), 0U);
-  EXPECT_LE(arena.CapacityBytes(), kHwm);
-
-  // Release drops all slabs including primary.
-  arena.Release();
-  EXPECT_EQ(arena.CapacityBytes(), 0U);
-
-  // ScratchBuffer retains within HWM and frees spikes on Reset().
-  ScratchBuffer buf(kHwm);
-  auto small_slice = buf.AcquireBytes(16ULL * 1024ULL);
-  ASSERT_EQ(small_slice.size(), 16ULL * 1024ULL);
-  const size_t small_cap = buf.Capacity();
-  buf.Reset();
-  EXPECT_EQ(buf.Size(), 0U);
-  EXPECT_EQ(buf.Capacity(), small_cap);
-
-  auto big_typed = buf.AcquireTyped<uint64_t>(16ULL * 1024ULL);  // 128 KiB
-  ASSERT_EQ(big_typed.size(), 16ULL * 1024ULL);
-  EXPECT_GT(buf.Capacity(), kHwm);
-  buf.Reset();
-  EXPECT_EQ(buf.Size(), 0U);
-  EXPECT_EQ(buf.Capacity(), 0U);
-  EXPECT_THROW((void)arena.AllocateRaw(16, 3), std::invalid_argument);
 }
 
 TEST(ParallelWorkTest, SoloSmallBatchesReuseWarmestWorkersAfterPoolGrowth) {

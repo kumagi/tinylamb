@@ -86,8 +86,6 @@ struct LSTableColumnDictionary {
   std::vector<uint32_t> encounter_codes;
   std::vector<int64_t> int_entries;
   std::vector<double> double_entries;
-  std::vector<double> one_minus_double_entries;
-  std::vector<double> one_plus_double_entries;
   // Zero-copy views for persistent memory-mapped `.tlcs` stores.
   std::span<const uint8_t> narrow_codes_view{};
   std::span<const uint8_t> wide_codes_view{};
@@ -240,11 +238,7 @@ struct LSTableColumnBlock {
   std::span<const uint8_t> nulls_view{};
   std::span<const uint8_t> varchar_bytes_view{};
   std::span<const uint32_t> varchar_ends_view{};
-  // Reserved for per-block synopsis; no producer populates it yet, so
-  // BlockBloomMayContain() is currently always true. Store-level integer
-  // membership bloom is a different structure and does not back this field.
-  std::span<const uint64_t> block_bloom{};
-  // LSTable-native 67-scheme adaptive PAX representation for this block.
+  // LSTable-native 11-scheme adaptive PAX representation for this block.
   // `pax_native` holds owned blocks for in-memory stores; `pax_native_bytes`
   // holds a zero-copy mmap slice of serialized `kPaxNative*` bytes for `.tlcs`.
   std::shared_ptr<const PaxNativeBlock> pax_native;
@@ -346,21 +340,6 @@ struct LSTableColumnBlock {
         std::memset(dst, 0, count * sizeof(int64_t));
         return;
     }
-  }
-
-  [[nodiscard]] bool BlockBloomMayContain(int64_t key) const noexcept {
-    if (block_bloom.empty()) {
-      return true;
-    }
-    const size_t mask = (block_bloom.size() * 64) - 1;
-    auto z = static_cast<uint64_t>(key);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    z ^= z >> 31;
-    const size_t bit0 = static_cast<size_t>(z) & mask;
-    const size_t bit1 = static_cast<size_t>(z + (std::rotl(z, 32) | 1U)) & mask;
-    return (block_bloom[bit0 >> 6] & (uint64_t{1} << (bit0 & 63))) != 0 &&
-           (block_bloom[bit1 >> 6] & (uint64_t{1} << (bit1 & 63))) != 0;
   }
 
   [[nodiscard]] std::string_view VarcharAt(size_t row) const noexcept {
@@ -468,100 +447,6 @@ struct LSTablePageBlock {
       std::optional<slot_t> runtime_filter_column,
       std::span<const std::pair<slot_t, const RuntimeFilterGroup*>>
           extra_runtime_filters = {}) const noexcept;
-};
-
-// Exact row ranges over one immutable, monotonic numeric column. Gaps have
-// equal adjacent offsets. This stores physical row positions, never query
-// predicates or aggregate results, and shares the encoded store's lifetime.
-struct LSTableIntegerRuns {
-  // Exact maximum, including the final run; bounds sparse-filter output.
-  uint32_t max_run_rows{0};
-  uint32_t run_count{0};
-  slot_t column{0};
-  int64_t minimum{0};
-  std::vector<uint32_t> offsets;
-  std::shared_ptr<ProcessMemoryCharge> memory_charge;
-
-  [[nodiscard]] std::pair<uint32_t, uint32_t> Find(int64_t key) const {
-    const uint64_t off =
-        static_cast<uint64_t>(key) - static_cast<uint64_t>(minimum);
-    if (offsets.empty() || off >= offsets.size() - 1) {
-      return {0, 0};
-    }
-    return {offsets[off], offsets[off + 1]};
-  }
-};
-
-// Query-independent min/max values for each key run. Small integer domains
-// (including dates) use two 16-bit deltas from a shared signed base.
-struct LSTableIntegerRunBounds {
-  slot_t key_column{0};
-  slot_t value_column{0};
-  int64_t key_minimum{0};
-  int64_t value_minimum{0};
-  std::vector<uint32_t> packed;
-  // A budget fallback uses outward-rounded 8-bit endpoint bins. These are
-  // conservative pruning bounds; callers still evaluate each surviving row.
-  std::vector<uint16_t> coarse;
-  uint8_t coarse_shift{0};
-  int64_t value_maximum{0};
-
-  [[nodiscard]] size_t BoundsCount() const {
-    return coarse.empty() ? packed.size() : coarse.size();
-  }
-  [[nodiscard]] std::pair<int64_t, int64_t> ValueBounds(size_t offset) const {
-    if (coarse.empty()) {
-      return {value_minimum + static_cast<int64_t>(packed[offset] & 65535),
-              value_minimum + static_cast<int64_t>(packed[offset] >> 16)};
-    }
-    const uint32_t bins = coarse[offset];
-    const uint64_t low = static_cast<uint64_t>(bins & 255U) << coarse_shift;
-    const uint64_t high = std::min<uint64_t>(
-        ((static_cast<uint64_t>(bins >> 8) + 1) << coarse_shift) - 1,
-        static_cast<uint64_t>(value_maximum) -
-            static_cast<uint64_t>(value_minimum));
-    return {value_minimum + static_cast<int64_t>(low),
-            value_minimum + static_cast<int64_t>(high)};
-  }
-  // Sparse key domains keep extrema only for present runs. Prefix ranks
-  // translate domain positions without a second dense per-key array.
-  std::vector<uint64_t> key_bits;
-  std::vector<uint32_t> key_prefix;
-
-  [[nodiscard]] size_t BoundsOffset(int64_t key) const {
-    const uint64_t off =
-        static_cast<uint64_t>(key) - static_cast<uint64_t>(key_minimum);
-    const size_t count = BoundsCount();
-    if (key_bits.empty()) {
-      return off < count ? off : count;
-    }
-    const uint64_t word = off >> 6;
-    if (word >= key_bits.size()) {
-      return count;
-    }
-    const uint64_t bit = uint64_t{1} << (off & 63);
-    const uint64_t bits = key_bits[word];
-    if ((bits & bit) == 0U) {
-      return count;
-    }
-    return key_prefix[word] + std::popcount(bits & (bit - 1));
-  }
-  std::shared_ptr<ProcessMemoryCharge> memory_charge;
-
-  [[nodiscard]] bool MayOverlap(int64_t key, int64_t lower,
-                                int64_t upper) const {
-    const size_t off = BoundsOffset(key);
-    if (off >= BoundsCount() || lower > upper) {
-      return false;
-    }
-    const auto [lo, hi] = ValueBounds(off);
-    return lo <= upper && hi >= lower;
-  }
-
-  [[nodiscard]] bool MayExceed(int64_t key, int64_t threshold) const {
-    const size_t off = BoundsOffset(key);
-    return off < BoundsCount() && ValueBounds(off).second > threshold;
-  }
 };
 
 struct LSTableBlockLayout {
@@ -763,26 +648,6 @@ struct LSTableStore {
       size_t bi, LazyBlockScratch* scratch,
       std::span<const slot_t> needed_cols = {}) const;
 
-  // One lazily built, budgeted index per store. Replacing the store after a
-  // layout/snapshot change also replaces this index; outstanding readers
-  // retain their own shared reference to the old image.
-  [[nodiscard]] std::shared_ptr<const LSTableIntegerRuns> IntegerRuns(
-      slot_t column) const;
-  [[nodiscard]] std::shared_ptr<const LSTableIntegerRunBounds> IntegerRunBounds(
-      slot_t key_column, slot_t value_column) const;
-
-  // Returns an already-available full-table PaxChunk (`full_pax_chunk_` cache
-  // or whole-table `pax_chunk`) without serializing rows or rebuilding.
-  [[nodiscard]] std::shared_ptr<const PaxChunk> TryGetCachedFullPaxChunk()
-      const;
-
-  // Lazily builds and caches a full-table PaxChunk covering all `total_rows`
-  // for the columns loaded in this store (unloaded columns are stored as
-  // zero-cost kConst placeholders so column indices stay `table_col + 1`).
-  // Safe under the store's immutable snapshot / layout_generation.
-  [[nodiscard]] std::shared_ptr<const PaxChunk> GetOrBuildFullPaxChunk(
-      const Schema& table_schema) const;
-
   [[nodiscard]] const LSTablePageBlock* FindBlock(
       page_id_t pid) const noexcept {
     if (pid < flat_page_to_block.size()) {
@@ -810,27 +675,6 @@ struct LSTableStore {
   // materialized blocks in this store.
   [[nodiscard]] std::array<uint64_t, kPaxSchemeCount> PaxNativeSchemeCounts()
       const noexcept;
-
-  struct FullPaxRebuildTelemetry {
-    uint64_t rebuild_count{0};
-    uint64_t cache_hit_count{0};
-    uint64_t cache_miss_count{0};
-    uint64_t existing_pax_reuse{0};
-    uint64_t rebuilt_rows{0};
-    uint64_t rebuilt_bytes{0};
-  };
-  [[nodiscard]] static FullPaxRebuildTelemetry
-  GetFullPaxRebuildTelemetry() noexcept;
-  static void ResetFullPaxRebuildTelemetry() noexcept;
-
- private:
-  mutable std::mutex integer_runs_mutex_;
-  mutable std::shared_ptr<const LSTableIntegerRuns> integer_runs_;
-  mutable std::shared_ptr<const LSTableIntegerRunBounds> integer_run_bounds_;
-  mutable std::mutex full_pax_mutex_;
-  mutable std::atomic<bool> full_pax_ready_{false};
-  mutable std::shared_ptr<const PaxChunk> full_pax_chunk_;
-  mutable std::shared_ptr<ProcessMemoryCharge> full_pax_memory_charge_;
 };
 
 [[nodiscard]] std::shared_ptr<const LSTableStore> BuildLSTableStore(

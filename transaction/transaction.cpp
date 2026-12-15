@@ -157,23 +157,29 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
   if (error_out != nullptr) {
     *error_out = Status::kSuccess;
   }
+  const auto set_err = [&](Status st) {
+    if (error_out != nullptr) {
+      *error_out = std::move(st);
+    }
+    return false;
+  };
+  const auto no_spill_store_err = [&] {
+    return set_err(StatusError(
+        StatusCode::kMemoryLimitExceeded,
+        "transaction write-set/version payload exceeds the query memory "
+        "limit and no spill store is configured (pool=query)"));
+  };
   if (disk_spilled_) {
     if (spill_tail_.size() >= kSpillTailCapacity) {
       const Status flush_st = FlushTailToWriter(spilled_bytes_out);
       if (flush_st != Status::kSuccess) {
-        if (error_out != nullptr) {
-          *error_out = flush_st;
-        }
-        return false;
+        return set_err(flush_st);
       }
     }
     try {
       spill_tail_.push_back(value);
     } catch (const std::bad_alloc&) {
-      if (error_out != nullptr) {
-        *error_out = Status::kMemoryLimitExceeded;
-      }
-      return false;
+      return set_err(Status::kMemoryLimitExceeded);
     }
     ++total_count_;
     return true;
@@ -181,58 +187,37 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
 
   auto transition_to_disk = [&](const auto& entries) -> bool {
     if (store == nullptr) {
-      if (error_out != nullptr) {
-        *error_out = StatusError(
-            StatusCode::kMemoryLimitExceeded,
-            "transaction write-set/version payload exceeds the query memory "
-            "limit and no spill store is configured (pool=query)");
-      }
-      return false;
+      return no_spill_store_err();
     }
     // Reserve the fixed spill-buffer charge before any destructive step. The
     // buffer is allocated unconditionally below, so its charge is mandatory;
     // if the reservation fails we must still own small_/spill_ in full. A
     // return here with the in-memory entries already swapped away leaves the
-    // write set empty while commit/abort release write intents by iterating it
-    // (write_set_.ForEach), pinning every one of those intents to this txn
+    // write set empty while commit/abort release write intents by iterating
+    // it (write_set_.ForEach), pinning every one of those intents to this txn
     // forever. Use a temporary charge so a failed TryAdd cannot disturb the
     // entry charges held by mem_charge_.
     ProcessMemoryCharge spill_charge(MemoryPoolKind::kTx, 0);
     if (!spill_charge.TryAdd(
             kSpillBufferBytes + (kSpillTailCapacity * RowPosition::Size()),
             /*respect_soft_limit=*/false)) {
-      if (error_out != nullptr) {
-        *error_out = StatusError(
-            StatusCode::kMemoryLimitExceeded,
-            "cannot reserve transaction write-set spill buffer charge");
-      }
-      return false;
+      return set_err(StatusError(
+          StatusCode::kMemoryLimitExceeded,
+          "cannot reserve transaction write-set spill buffer charge"));
     }
     std::vector<RowPosition> chunk;
     try {
       chunk.reserve(kSpillTailCapacity);
-    } catch (const std::bad_alloc&) {
-      if (error_out != nullptr) {
-        *error_out = Status::kMemoryLimitExceeded;
-      }
-      return false;
-    }
-    try {
       segment_writer_ =
           std::make_unique<SpillSegmentWriter>(store.get(), kSpillBufferBytes);
     } catch (const std::bad_alloc&) {
-      if (error_out != nullptr) {
-        *error_out = Status::kMemoryLimitExceeded;
-      }
-      return false;
+      segment_writer_.reset();
+      return set_err(Status::kMemoryLimitExceeded);
     }
     const Status open_st = segment_writer_->EnsureOpen();
     if (open_st != Status::kSuccess) {
-      if (error_out != nullptr) {
-        *error_out = open_st;
-      }
       segment_writer_.reset();
-      return false;
+      return set_err(open_st);
     }
     spill_store_ = store;
     spill_segment_id_ = segment_writer_->SegmentId();
@@ -245,31 +230,24 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
       spill_store_.reset();
     };
     uint64_t written = 0;
-    for (const RowPosition& rp : entries) {
-      chunk.push_back(rp);
-      if (chunk.size() >= kSpillTailCapacity) {
-        const Status write_st =
-            WritePackedRowPositions(segment_writer_.get(), chunk, &written);
-        if (write_st != Status::kSuccess) {
-          if (error_out != nullptr) {
-            *error_out = write_st;
-          }
-          abort_writer();
-          return false;
-        }
-        chunk.clear();
-      }
-    }
-    if (!chunk.empty()) {
+    auto flush_chunk = [&]() -> bool {
       const Status write_st =
           WritePackedRowPositions(segment_writer_.get(), chunk, &written);
       if (write_st != Status::kSuccess) {
-        if (error_out != nullptr) {
-          *error_out = write_st;
-        }
         abort_writer();
+        return set_err(write_st);
+      }
+      chunk.clear();
+      return true;
+    };
+    for (const RowPosition& rp : entries) {
+      chunk.push_back(rp);
+      if (chunk.size() >= kSpillTailCapacity && !flush_chunk()) {
         return false;
       }
+    }
+    if (!chunk.empty() && !flush_chunk()) {
+      return false;
     }
     std::vector<RowPosition>().swap(small_);
     std::unordered_set<RowPosition>().swap(spill_);
@@ -284,7 +262,6 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
     if (spilled_bytes_out != nullptr) {
       *spilled_bytes_out += written;
     }
-    chunk.clear();
     chunk.push_back(value);
     spill_tail_.swap(chunk);
     ++total_count_;
@@ -303,22 +280,13 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
       return transition_to_disk(spill_);
     }
     if (!charge_ok && store == nullptr) {
-      if (error_out != nullptr) {
-        *error_out = StatusError(
-            StatusCode::kMemoryLimitExceeded,
-            "transaction write-set/version payload exceeds the query memory "
-            "limit and no spill store is configured (pool=query)");
-      }
-      return false;
+      return no_spill_store_err();
     }
     try {
       spill_.insert(value);
     } catch (const std::bad_alloc&) {
       mem_charge_.Release(kEntryChargeBytes);
-      if (error_out != nullptr) {
-        *error_out = Status::kMemoryLimitExceeded;
-      }
-      return false;
+      return set_err(Status::kMemoryLimitExceeded);
     }
     ++total_count_;
     return true;
@@ -335,10 +303,7 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
     try {
       small_.insert(position, value);
     } catch (const std::bad_alloc&) {
-      if (error_out != nullptr) {
-        *error_out = Status::kMemoryLimitExceeded;
-      }
-      return false;
+      return set_err(Status::kMemoryLimitExceeded);
     }
     ++total_count_;
     return true;
@@ -351,13 +316,7 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
     if (store != nullptr) {
       return transition_to_disk(small_);
     }
-    if (error_out != nullptr) {
-      *error_out = StatusError(
-          StatusCode::kMemoryLimitExceeded,
-          "transaction write-set/version payload exceeds the query memory "
-          "limit and no spill store is configured (pool=query)");
-    }
-    return false;
+    return no_spill_store_err();
   }
   try {
     std::unordered_set<RowPosition> replacement;
@@ -369,10 +328,7 @@ bool TransactionWriteSet::TryInsert(const value_type& value,
     spill_.swap(replacement);
   } catch (const std::bad_alloc&) {
     mem_charge_.Release(need_bytes);
-    if (error_out != nullptr) {
-      *error_out = Status::kMemoryLimitExceeded;
-    }
-    return false;
+    return set_err(Status::kMemoryLimitExceeded);
   }
   std::vector<RowPosition>().swap(small_);
   spilled_ = true;
@@ -633,28 +589,36 @@ size_t Transaction::PendingWalLsmRunsForTest() const noexcept {
                                        : 0;
 }
 
-void Transaction::ForcePendingWalDegradedForTest() noexcept {
-  std::vector<SpilledLsmRun> dropped_runs;
-  std::unique_ptr<SpillSegmentWriter> old_writer;
+namespace {
+
+template <typename WalStateT>
+void DegradePendingWalStateImpl(std::mutex& chain_mu, WalStateT* pws) noexcept {
+  if (pws == nullptr) {
+    return;
+  }
+  std::remove_reference_t<decltype(pws->lsm_runs)> dropped_runs;
+  decltype(pws->own_lsns_writer) old_writer;
   {
-    std::scoped_lock guard(chain_mu_);
-    if (pending_wal_state_ == nullptr) {
-      return;
-    }
-    pending_wal_state_->degraded = true;
-    std::vector<lsn_t>().swap(pending_wal_state_->own_lsns_inline);
-    std::vector<PendingLsmSlot>().swap(pending_wal_state_->lsm_inline);
-    dropped_runs = std::move(pending_wal_state_->lsm_runs);
-    pending_wal_state_->lsm_runs.clear();
-    old_writer = std::move(pending_wal_state_->own_lsns_writer);
+    std::scoped_lock guard(chain_mu);
+    pws->degraded = true;
+    std::vector<lsn_t>().swap(pws->own_lsns_inline);
+    decltype(pws->lsm_inline)().swap(pws->lsm_inline);
+    dropped_runs = std::move(pws->lsm_runs);
+    pws->lsm_runs.clear();
+    old_writer = std::move(pws->own_lsns_writer);
   }
   dropped_runs.clear();
   if (old_writer != nullptr) {
     old_writer->Abort();
+    old_writer.reset();
   }
-  if (pending_wal_state_ != nullptr) {
-    pending_wal_state_->mem_charge.ReleaseAll();
-  }
+  pws->mem_charge.ReleaseAll();
+}
+
+}  // namespace
+
+void Transaction::ForcePendingWalDegradedForTest() noexcept {
+  DegradePendingWalStateImpl(chain_mu_, pending_wal_state_.get());
 }
 
 uint64_t Transaction::HashPendingLsmKey(page_id_t root,
@@ -766,6 +730,32 @@ void Transaction::PendingLsmKeyMatcher::DispatchRecord(
       return;
     }
   }
+  auto unpack_sorted_prefixes = [&](auto&& on_prefix) -> bool {
+    size_t off = sizeof(uint32_t);
+    for (uint32_t i = 0; i < count; ++i) {
+      if (off + sizeof(uint16_t) > packed.size()) {
+        return false;
+      }
+      const auto length = static_cast<size_t>(
+          static_cast<unsigned char>(packed[off]) |
+          (static_cast<unsigned>(static_cast<unsigned char>(packed[off + 1]))
+           << 8U));
+      off += sizeof(uint16_t);
+      if (off + length > packed.size()) {
+        return false;
+      }
+      const std::string_view prefix = packed.substr(off, length);
+      off += length;
+      scratch_.assign(prefix);
+      scratch_.append(suffix);
+      if (i > 0 && !(prev_scratch_ < scratch_)) {
+        return false;
+      }
+      prev_scratch_.swap(scratch_);
+      on_prefix(prefix);
+    }
+    return off == packed.size();
+  };
   if (sorted_.front().key == sorted_.back().key) {
     const std::string_view target = sorted_.front().key;
     if (target.size() < suffix.size() ||
@@ -775,33 +765,13 @@ void Transaction::PendingLsmKeyMatcher::DispatchRecord(
     }
     const std::string_view wanted_prefix =
         target.substr(0, target.size() - suffix.size());
-    size_t off = sizeof(uint32_t);
     bool matched = false;
-    for (uint32_t i = 0; i < count; ++i) {
-      if (off + sizeof(uint16_t) > packed.size()) {
-        return;
-      }
-      const auto length = static_cast<size_t>(
-          static_cast<unsigned char>(packed[off]) |
-          (static_cast<unsigned>(static_cast<unsigned char>(packed[off + 1]))
-           << 8U));
-      off += sizeof(uint16_t);
-      if (off + length > packed.size()) {
-        return;
-      }
-      const std::string_view prefix = packed.substr(off, length);
-      off += length;
-      scratch_.assign(prefix);
-      scratch_.append(suffix);
-      if (i > 0 && !(prev_scratch_ < scratch_)) {
-        return;
-      }
-      prev_scratch_.swap(scratch_);
-      if (prefix == wanted_prefix) {
-        matched = true;
-      }
-    }
-    if (off != packed.size() || !matched) {
+    if (!unpack_sorted_prefixes([&](std::string_view prefix) {
+          if (prefix == wanted_prefix) {
+            matched = true;
+          }
+        }) ||
+        !matched) {
       return;
     }
     LogRecord put = LogRecord::LsmPutLogRecord(record.prev_lsn, record.owner,
@@ -815,30 +785,9 @@ void Transaction::PendingLsmKeyMatcher::DispatchRecord(
 
   batch_prefixes_scratch_.clear();
   batch_prefixes_scratch_.reserve(count);
-  size_t off = sizeof(uint32_t);
-  for (uint32_t i = 0; i < count; ++i) {
-    if (off + sizeof(uint16_t) > packed.size()) {
-      return;
-    }
-    const auto length = static_cast<size_t>(
-        static_cast<unsigned char>(packed[off]) |
-        (static_cast<unsigned>(static_cast<unsigned char>(packed[off + 1]))
-         << 8U));
-    off += sizeof(uint16_t);
-    if (off + length > packed.size()) {
-      return;
-    }
-    const std::string_view prefix = packed.substr(off, length);
-    off += length;
-    scratch_.assign(prefix);
-    scratch_.append(suffix);
-    if (i > 0 && !(prev_scratch_ < scratch_)) {
-      return;
-    }
-    prev_scratch_.swap(scratch_);
-    batch_prefixes_scratch_.push_back(prefix);
-  }
-  if (off != packed.size()) {
+  if (!unpack_sorted_prefixes([&](std::string_view prefix) {
+        batch_prefixes_scratch_.push_back(prefix);
+      })) {
     return;
   }
   for (const std::string_view prefix : batch_prefixes_scratch_) {
@@ -1073,45 +1022,27 @@ void Transaction::FlushPendingWalStateOutsideLock(
     size_t wanted_charge_bytes) noexcept {
   std::vector<SpilledLsmRun> existing_runs;
   auto degrade_all = [&]() noexcept {
-    std::vector<SpilledLsmRun> dropped_runs;
-    PendingWalState* pws = nullptr;
-    {
-      std::scoped_lock guard(chain_mu_);
-      pws = pending_wal_state_.get();
-      if (pws != nullptr) {
-        pws->degraded = true;
-        std::vector<lsn_t>().swap(pws->own_lsns_inline);
-        std::vector<PendingLsmSlot>().swap(pws->lsm_inline);
-        dropped_runs = std::move(pws->lsm_runs);
-        pws->lsm_runs.clear();
-      }
-    }
-    dropped_runs.clear();
     existing_runs.clear();
-    if (pws != nullptr) {
-      if (pws->own_lsns_writer != nullptr) {
-        pws->own_lsns_writer->Abort();
-        pws->own_lsns_writer.reset();
+    DegradePendingWalStateImpl(chain_mu_, pending_wal_state_.get());
+  };
+  auto reconcile_charge = [&](PendingWalState* pws, size_t target) noexcept {
+    if (pws == nullptr || pws->degraded) {
+      return;
+    }
+    const size_t cur = pws->mem_charge.Bytes();
+    if (target > cur) {
+      if (!pws->mem_charge.TryAdd(target - cur,
+                                  /*respect_soft_limit=*/false)) {
+        degrade_all();
       }
-      pws->mem_charge.ReleaseAll();
+    } else if (target < cur) {
+      pws->mem_charge.Release(cur - target);
     }
   };
 
   try {
     if (!need_own_flush && !need_lsm_flush) {
-      PendingWalState* pws = pending_wal_state_.get();
-      if (pws == nullptr || pws->degraded) {
-        return;
-      }
-      const size_t cur = pws->mem_charge.Bytes();
-      if (wanted_charge_bytes > cur) {
-        if (!pws->mem_charge.TryAdd(wanted_charge_bytes - cur,
-                                    /*respect_soft_limit=*/false)) {
-          degrade_all();
-        }
-      } else if (wanted_charge_bytes < cur) {
-        pws->mem_charge.Release(cur - wanted_charge_bytes);
-      }
+      reconcile_charge(pending_wal_state_.get(), wanted_charge_bytes);
       return;
     }
 
@@ -1244,18 +1175,7 @@ void Transaction::FlushPendingWalStateOutsideLock(
     dropped_runs.clear();
     existing_runs.clear();
 
-    PendingWalState* pws = pending_wal_state_.get();
-    if (pws != nullptr) {
-      const size_t cur = pws->mem_charge.Bytes();
-      if (target_charge_bytes > cur) {
-        if (!pws->mem_charge.TryAdd(target_charge_bytes - cur,
-                                    /*respect_soft_limit=*/false)) {
-          degrade_all();
-        }
-      } else if (target_charge_bytes < cur) {
-        pws->mem_charge.Release(cur - target_charge_bytes);
-      }
-    }
+    reconcile_charge(pending_wal_state_.get(), target_charge_bytes);
   } catch (...) {
     degrade_all();
   }
@@ -1664,7 +1584,8 @@ bool Transaction::TryInsertWriteSet(const RowPosition& rp, Status* error_out) {
   return ok;
 }
 
-bool Transaction::AddWriteSet(const RowPosition& rp) {
+bool Transaction::AddWriteSetImpl(const RowPosition& rp, bool wait,
+                                  std::optional<std::string_view> before) {
   write_set_failure_status_ = Status::kSuccess;
   // IsFinished() must be enforced, not just asserted: a stale caller that
   // keeps writing through a committed transaction would install a permanent
@@ -1688,115 +1609,46 @@ bool Transaction::AddWriteSet(const RowPosition& rp) {
     return false;
   }
   if (HasWriteSet(rp)) {
-    return true;
-  }
-  {
-    UnwindGuard rollback(
-        [this, &rp] { transaction_manager_->ReleaseWriteIntent(*this, rp); });
-    if (!transaction_manager_->AcquireWriteIntent(*this, rp, true)) {
-      rollback.Disarm();
-      return false;
+    if (!before) {
+      return true;
     }
-    Status insert_err = Status::kSuccess;
-    if (!TryInsertWriteSet(rp, &insert_err)) {
-      RecordWriteSetFailure(insert_err != Status::kSuccess
-                                ? std::move(insert_err)
-                                : Status::kMemoryLimitExceeded);
-      return false;
-    }
-    rollback.Disarm();
-    return true;
-  }
-}
-
-bool Transaction::AddWriteSet(const RowPosition& rp, std::string_view before) {
-  write_set_failure_status_ = Status::kSuccess;
-  if (IsFailed()) {
-    RecordWriteSetFailure(Status::kRuntimeError);
-    return false;
-  }
-  if (IsFinished() || read_only_ || transaction_manager_ == nullptr) {
-    return false;
-  }
-  if (IsWounded()) {
-    RecordIntentWaitFailure(IntentWaitFailure::kWounded);
-    return false;
-  }
-  if (transaction_manager_->FailStopped()) {
-    RecordIntentWaitFailure(IntentWaitFailure::kFailStopped);
-    RecordWriteSetFailure(StatusError(StatusCode::kIOError,
-                                      "transaction manager is fail-stopped"));
-    return false;
-  }
-  if (HasWriteSet(rp)) {
     // The write set may have pre-reserved this row without a before-image
     // (TryAddWriteSet); re-acquire so the image is recorded and concurrent
     // snapshots keep seeing the pre-update value.
     const bool acquired =
-        transaction_manager_->AcquireWriteIntent(*this, rp, true, before);
+        transaction_manager_->AcquireWriteIntent(*this, rp, wait, before);
     if (!acquired) {
       MarkFailed();
     }
     return acquired;
   }
-  {
-    UnwindGuard rollback(
-        [this, &rp] { transaction_manager_->ReleaseWriteIntent(*this, rp); });
-    if (!transaction_manager_->AcquireWriteIntent(*this, rp, true, before)) {
-      rollback.Disarm();
-      return false;
-    }
-    Status insert_err = Status::kSuccess;
-    if (!TryInsertWriteSet(rp, &insert_err)) {
-      RecordWriteSetFailure(insert_err != Status::kSuccess
-                                ? std::move(insert_err)
-                                : Status::kMemoryLimitExceeded);
-      return false;
-    }
+  UnwindGuard rollback(
+      [this, &rp] { transaction_manager_->ReleaseWriteIntent(*this, rp); });
+  if (!transaction_manager_->AcquireWriteIntent(*this, rp, wait, before)) {
     rollback.Disarm();
-    return true;
+    return false;
   }
+  Status insert_err = Status::kSuccess;
+  if (!TryInsertWriteSet(rp, &insert_err)) {
+    RecordWriteSetFailure(insert_err != Status::kSuccess
+                              ? std::move(insert_err)
+                              : Status::kMemoryLimitExceeded);
+    return false;
+  }
+  rollback.Disarm();
+  return true;
+}
+
+bool Transaction::AddWriteSet(const RowPosition& rp) {
+  return AddWriteSetImpl(rp, /*wait=*/true, std::nullopt);
+}
+
+bool Transaction::AddWriteSet(const RowPosition& rp, std::string_view before) {
+  return AddWriteSetImpl(rp, /*wait=*/true, before);
 }
 
 bool Transaction::TryAddWriteSet(const RowPosition& rp) {
-  write_set_failure_status_ = Status::kSuccess;
-  if (IsFailed()) {
-    RecordWriteSetFailure(Status::kRuntimeError);
-    return false;
-  }
-  if (IsFinished() || read_only_ || transaction_manager_ == nullptr) {
-    return false;
-  }
-  if (IsWounded()) {
-    RecordIntentWaitFailure(IntentWaitFailure::kWounded);
-    return false;
-  }
-  if (transaction_manager_->FailStopped()) {
-    RecordIntentWaitFailure(IntentWaitFailure::kFailStopped);
-    RecordWriteSetFailure(StatusError(StatusCode::kIOError,
-                                      "transaction manager is fail-stopped"));
-    return false;
-  }
-  if (HasWriteSet(rp)) {
-    return true;
-  }
-  {
-    UnwindGuard rollback(
-        [this, &rp] { transaction_manager_->ReleaseWriteIntent(*this, rp); });
-    if (!transaction_manager_->AcquireWriteIntent(*this, rp, false)) {
-      rollback.Disarm();
-      return false;
-    }
-    Status insert_err = Status::kSuccess;
-    if (!TryInsertWriteSet(rp, &insert_err)) {
-      RecordWriteSetFailure(insert_err != Status::kSuccess
-                                ? std::move(insert_err)
-                                : Status::kMemoryLimitExceeded);
-      return false;
-    }
-    rollback.Disarm();
-    return true;
-  }
+  return AddWriteSetImpl(rp, /*wait=*/false, std::nullopt);
 }
 
 bool Transaction::WriteIntentUnavailable(const RowPosition& rp) const {
@@ -2290,6 +2142,16 @@ StatusOr<lsn_t> Transaction::AppendLogImpl(LogRecord&& record) {
     staged_records_.back().record_lsn = start;
     staged_bytes_ += rec_bytes;
   } else if (is_payload) {
+    auto mark_degraded = [&](const char* phase, const char* err) {
+      LOG(WARN) << "pending WAL " << phase
+                << " fell back to degraded mode for txn " << txn_id_
+                << (err != nullptr ? ": " : "") << (err != nullptr ? err : "");
+      if (pending_wal_state_ != nullptr) {
+        pending_wal_state_->degraded = true;
+        std::vector<lsn_t>().swap(pending_wal_state_->own_lsns_inline);
+        std::vector<PendingLsmSlot>().swap(pending_wal_state_->lsm_inline);
+      }
+    };
     if (!wal_reread_mode_) {
       wal_reread_mode_ = true;
       transaction_manager_->RecordWalRereadActivation();
@@ -2310,23 +2172,9 @@ StatusOr<lsn_t> Transaction::AppendLogImpl(LogRecord&& record) {
         }
         pending_wal_state_ = std::move(pws);
       } catch (const std::exception& error) {
-        LOG(WARN) << "pending WAL activation fell back to degraded mode for "
-                     "txn "
-                  << txn_id_ << ": " << error.what();
-        if (pending_wal_state_ != nullptr) {
-          pending_wal_state_->degraded = true;
-          std::vector<lsn_t>().swap(pending_wal_state_->own_lsns_inline);
-          std::vector<PendingLsmSlot>().swap(pending_wal_state_->lsm_inline);
-        }
+        mark_degraded("activation", error.what());
       } catch (...) {
-        LOG(WARN) << "pending WAL activation fell back to degraded mode for "
-                     "txn "
-                  << txn_id_;
-        if (pending_wal_state_ != nullptr) {
-          pending_wal_state_->degraded = true;
-          std::vector<lsn_t>().swap(pending_wal_state_->own_lsns_inline);
-          std::vector<PendingLsmSlot>().swap(pending_wal_state_->lsm_inline);
-        }
+        mark_degraded("activation", nullptr);
       }
       std::vector<LogRecord>().swap(staged_records_);
       staged_charge_.ReleaseAll();
@@ -2337,17 +2185,9 @@ StatusOr<lsn_t> Transaction::AppendLogImpl(LogRecord&& record) {
         AppendRecordToPendingWalStateLocked(pending_wal_state_.get(), record,
                                             start);
       } catch (const std::exception& error) {
-        LOG(WARN) << "pending WAL append fell back to degraded mode for txn "
-                  << txn_id_ << ": " << error.what();
-        pending_wal_state_->degraded = true;
-        std::vector<lsn_t>().swap(pending_wal_state_->own_lsns_inline);
-        std::vector<PendingLsmSlot>().swap(pending_wal_state_->lsm_inline);
+        mark_degraded("append", error.what());
       } catch (...) {
-        LOG(WARN) << "pending WAL append fell back to degraded mode for txn "
-                  << txn_id_;
-        pending_wal_state_->degraded = true;
-        std::vector<lsn_t>().swap(pending_wal_state_->own_lsns_inline);
-        std::vector<PendingLsmSlot>().swap(pending_wal_state_->lsm_inline);
+        mark_degraded("append", nullptr);
       }
     }
     if (pending_wal_state_ != nullptr && !pending_wal_state_->degraded) {

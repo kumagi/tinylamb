@@ -31,6 +31,7 @@
 #include "common/crc32c.hpp"
 #include "common/log_message.hpp"
 #include "common/platform/file_io.hpp"
+#include "common/scope_exit.hpp"
 #include "common/serdes.hpp"
 
 namespace tinylamb {
@@ -194,20 +195,6 @@ int OpenBlobReadWriteCreate(const std::string& path) {
   flags.create = true;
   return platform::OpenFile(path, flags);
 }
-
-struct ScopedFd {
-  int fd{-1};
-  explicit ScopedFd(int f) : fd(f) {}
-  ~ScopedFd() {
-    if (fd >= 0) {
-      platform::CloseFile(fd);
-    }
-  }
-  ScopedFd(const ScopedFd&) = delete;
-  ScopedFd& operator=(const ScopedFd&) = delete;
-  ScopedFd(ScopedFd&&) = delete;
-  ScopedFd& operator=(ScopedFd&&) = delete;
-};
 
 struct DeferredUnlinkRegistry {
   std::mutex mu;
@@ -1041,44 +1028,36 @@ Status OutOfLineStore::SealRecoveryValue(
   // overlapping checkpoint) and extract staged chunks under dir_mu_ so all
   // verification, CRC32C, and spill I/O run outside dir_mu_.
   RecoveryPending staged_pending;
+  auto reuse_committed = [&](uint64_t ex_total, uint32_t ex_csize,
+                             uint32_t ex_ccount, uint32_t ex_crc,
+                             const char* conflict_msg) -> Status {
+    if (ex_total != total_length || ex_csize != chunk_size ||
+        ex_ccount != chunk_count || ex_crc != whole_crc32c) {
+      return StatusError(StatusCode::kCorrupt, conflict_msg);
+    }
+    if (const auto oit = recovery_staging_.find(owner);
+        oit != recovery_staging_.end()) {
+      if (const auto vit = oit->second.find(id); vit != oit->second.end()) {
+        staged_pending = std::move(vit->second);
+        oit->second.erase(vit);
+      }
+    }
+    return Status::kSuccess;
+  };
   {
     std::scoped_lock lock(dir_mu_);
     if (const auto dit = committed_disk_.find(id);
         dit != committed_disk_.end()) {
       const DiskValueEntry& existing = dit->second;
-      if (existing.total_length != total_length ||
-          existing.chunk_size != chunk_size ||
-          existing.chunk_count != chunk_count ||
-          existing.whole_crc32c != whole_crc32c) {
-        return StatusError(StatusCode::kCorrupt,
-                           "WAL ValueSeal conflicts with checkpointed value");
-      }
-      if (const auto oit = recovery_staging_.find(owner);
-          oit != recovery_staging_.end()) {
-        if (const auto vit = oit->second.find(id); vit != oit->second.end()) {
-          staged_pending = std::move(vit->second);
-          oit->second.erase(vit);
-        }
-      }
-      return Status::kSuccess;
+      return reuse_committed(existing.total_length, existing.chunk_size,
+                             existing.chunk_count, existing.whole_crc32c,
+                             "WAL ValueSeal conflicts with checkpointed value");
     }
     if (const auto mit = committed_mem_.find(id); mit != committed_mem_.end()) {
       const MemValueEntry& existing = *mit->second;
-      if (existing.total_length != total_length ||
-          existing.chunk_size != chunk_size ||
-          existing.chunk_count != chunk_count ||
-          existing.whole_crc32c != whole_crc32c) {
-        return StatusError(StatusCode::kCorrupt,
-                           "WAL ValueSeal conflicts with replayed value");
-      }
-      if (const auto oit = recovery_staging_.find(owner);
-          oit != recovery_staging_.end()) {
-        if (const auto vit = oit->second.find(id); vit != oit->second.end()) {
-          staged_pending = std::move(vit->second);
-          oit->second.erase(vit);
-        }
-      }
-      return Status::kSuccess;
+      return reuse_committed(existing.total_length, existing.chunk_size,
+                             existing.chunk_count, existing.whole_crc32c,
+                             "WAL ValueSeal conflicts with replayed value");
     }
     const auto oit = recovery_staging_.find(owner);
     if (oit == recovery_staging_.end()) {
@@ -1201,6 +1180,20 @@ void OutOfLineStore::DiscardRecoveryStaging() {
   }
 }
 
+namespace {
+
+void AppendFrameHeader(std::string* dst, const OutOfLineValueId& id,
+                       uint32_t chunk_no, uint32_t payload_len) {
+  AppendU32(dst, OutOfLineStore::kFrameMagic);
+  dst->push_back(static_cast<char>(OutOfLineStore::kFrameVersion));
+  dst->append(reinterpret_cast<const char*>(id.bytes.data()),
+              OutOfLineValueId::kByteSize);
+  AppendU32(dst, chunk_no);
+  AppendU32(dst, payload_len);
+}
+
+}  // namespace
+
 Status OutOfLineStore::AppendFrameToSegment(
     uint64_t segment_id, uint64_t offset, const OutOfLineValueId& id,
     uint32_t chunk_no, std::string_view payload, uint32_t* out_crc,
@@ -1209,12 +1202,8 @@ Status OutOfLineStore::AppendFrameToSegment(
                    GetOrOpenSegmentFd(segment_id, /*writable=*/true));
   std::string frame;
   frame.reserve(kFrameOverheadBytes + payload.size());
-  AppendU32(&frame, kFrameMagic);
-  frame.push_back(static_cast<char>(kFrameVersion));
-  frame.append(reinterpret_cast<const char*>(id.bytes.data()),
-               OutOfLineValueId::kByteSize);
-  AppendU32(&frame, chunk_no);
-  AppendU32(&frame, static_cast<uint32_t>(payload.size()));
+  AppendFrameHeader(&frame, id, chunk_no,
+                    static_cast<uint32_t>(payload.size()));
   frame.append(payload.data(), payload.size());
   const uint32_t crc = Crc32cOf(frame.data() + 4, frame.size() - 4);
   AppendU32(&frame, crc);
@@ -1249,12 +1238,7 @@ Status OutOfLineStore::AppendSpilledFrameToSegment(
       built_contiguous = false;
     }
     if (built_contiguous) {
-      AppendU32(&frame, kFrameMagic);
-      frame.push_back(static_cast<char>(kFrameVersion));
-      frame.append(reinterpret_cast<const char*>(id.bytes.data()),
-                   OutOfLineValueId::kByteSize);
-      AppendU32(&frame, chunk_no);
-      AppendU32(&frame, payload_len);
+      AppendFrameHeader(&frame, id, chunk_no, payload_len);
       const size_t payload_pos = frame.size();
       try {
         frame.resize(payload_pos + payload_len);
@@ -1287,12 +1271,7 @@ Status OutOfLineStore::AppendSpilledFrameToSegment(
   // Streaming fallback for oversized frames or tight heap conditions.
   std::string header;
   header.reserve(kFrameHeaderBytes);
-  AppendU32(&header, kFrameMagic);
-  header.push_back(static_cast<char>(kFrameVersion));
-  header.append(reinterpret_cast<const char*>(id.bytes.data()),
-                OutOfLineValueId::kByteSize);
-  AppendU32(&header, chunk_no);
-  AppendU32(&header, payload_len);
+  AppendFrameHeader(&header, id, chunk_no, payload_len);
   RETURN_IF_FAIL(WriteAllAt(seg_fd->fd, header.data(), header.size(), offset));
 
   Crc32c frame_hasher;
@@ -1324,6 +1303,33 @@ Status OutOfLineStore::AppendSpilledFrameToSegment(
   *out_crc = frame_crc;
   *out_frame_len = static_cast<uint32_t>(kFrameOverheadBytes + payload_len);
   return Status::kSuccess;
+}
+
+Status OutOfLineStore::SyncDirtySegmentsAndDir(
+    const std::unordered_set<uint64_t>& dirty_segments) const {
+  for (const uint64_t seg_id : dirty_segments) {
+    ASSIGN_OR_RETURN(std::shared_ptr<CachedSegmentFd>, seg_fd,
+                     GetOrOpenSegmentFd(seg_id, /*writable=*/true));
+    if (platform::DataSync(seg_fd->fd) != 0) {
+      return StatusError(
+          StatusCode::kIOError,
+          "failed to fsync blob segment: " + SegmentPath(seg_id));
+    }
+  }
+  return dirty_segments.empty() ? Status::kSuccess : SyncParentDirectory();
+}
+
+OutOfLineStore::VolatileMapsDrop OutOfLineStore::DetachVolatileMapsLocked() {
+  VolatileMapsDrop drops;
+  drops.committed_mem = std::move(committed_mem_);
+  drops.pending_by_txn = std::move(pending_by_txn_);
+  drops.pending_spill_by_txn = std::move(pending_spill_by_txn_);
+  drops.recovery_staging = std::move(recovery_staging_);
+  committed_mem_.clear();
+  pending_by_txn_.clear();
+  pending_spill_by_txn_.clear();
+  recovery_staging_.clear();
+  return drops;
 }
 
 Status OutOfLineStore::PackCommittedToSegments() {
@@ -1427,20 +1433,7 @@ Status OutOfLineStore::PackCommittedToSegments() {
     packed_entries.emplace_back(id, std::move(disk));
   }
 
-  // Sync every modified segment and its parent directory before publishing the
-  // directory entries so newly created segment files survive power loss.
-  for (const uint64_t seg_id : dirty_segments) {
-    ASSIGN_OR_RETURN(std::shared_ptr<CachedSegmentFd>, seg_fd,
-                     GetOrOpenSegmentFd(seg_id, /*writable=*/true));
-    if (platform::DataSync(seg_fd->fd) != 0) {
-      return StatusError(
-          StatusCode::kIOError,
-          "failed to fsync blob segment: " + SegmentPath(seg_id));
-    }
-  }
-  if (!dirty_segments.empty()) {
-    RETURN_IF_FAIL(SyncParentDirectory());
-  }
+  RETURN_IF_FAIL(SyncDirtySegmentsAndDir(dirty_segments));
 
   {
     std::scoped_lock lock(dir_mu_);
@@ -1565,13 +1558,14 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
     max_seg_id = std::max(max_seg_id, m.segment_id);
     // Validate companion segment file exists and covers committed_end.
     const std::string path = SegmentPath(m.segment_id);
-    const ScopedFd sfd(OpenBlobReadOnly(path));
-    if (sfd.fd < 0) {
+    const int sfd = OpenBlobReadOnly(path);
+    if (sfd < 0) {
       return StatusError(StatusCode::kCorrupt,
                          "missing referenced blob segment: " + path);
     }
+    ScopeExit close_sfd([sfd]() { platform::CloseFile(sfd); });
     int64_t file_size = 0;
-    if (platform::FileSize(sfd.fd, &file_size) != 0 || file_size < 0 ||
+    if (platform::FileSize(sfd, &file_size) != 0 || file_size < 0 ||
         std::cmp_less(file_size, m.committed_end)) {
       return StatusError(StatusCode::kCorrupt,
                          "truncated blob segment file: " + path);
@@ -1682,25 +1676,16 @@ Status OutOfLineStore::LoadDirectory(std::string_view data) {
   }
 
   {
-    decltype(committed_mem_) dropped_committed_mem;
-    decltype(pending_by_txn_) dropped_pending;
-    decltype(pending_spill_by_txn_) dropped_pending_spills;
-    decltype(recovery_staging_) dropped_recovery;
+    VolatileMapsDrop dropped;
     {
       std::scoped_lock lock(dir_mu_);
       next_segment_id_ = next_seg;
       active_segment_id_ = active_seg;
       segments_ = std::move(loaded_segs);
       committed_disk_ = std::move(loaded_vals);
-      dropped_committed_mem = std::move(committed_mem_);
-      dropped_pending = std::move(pending_by_txn_);
-      dropped_pending_spills = std::move(pending_spill_by_txn_);
-      dropped_recovery = std::move(recovery_staging_);
-      committed_mem_.clear();
-      pending_by_txn_.clear();
-      pending_spill_by_txn_.clear();
-      recovery_staging_.clear();
+      dropped = DetachVolatileMapsLocked();
     }
+    (void)dropped;
   }
 
   ClearFdCache();
@@ -1785,10 +1770,7 @@ void OutOfLineStore::SweepOrphanSegments() {
 void OutOfLineStore::ResetInMemory() {
   ClearFdCache();
   {
-    decltype(committed_mem_) dropped_committed_mem;
-    decltype(pending_by_txn_) dropped_pending;
-    decltype(pending_spill_by_txn_) dropped_pending_spills;
-    decltype(recovery_staging_) dropped_recovery;
+    VolatileMapsDrop dropped;
     {
       std::scoped_lock lock(dir_mu_);
       next_segment_id_ = 1;
@@ -1796,15 +1778,9 @@ void OutOfLineStore::ResetInMemory() {
       commit_epoch_ = 0;
       segments_.clear();
       committed_disk_.clear();
-      dropped_committed_mem = std::move(committed_mem_);
-      dropped_pending = std::move(pending_by_txn_);
-      dropped_pending_spills = std::move(pending_spill_by_txn_);
-      dropped_recovery = std::move(recovery_staging_);
-      committed_mem_.clear();
-      pending_by_txn_.clear();
-      pending_spill_by_txn_.clear();
-      recovery_staging_.clear();
+      dropped = DetachVolatileMapsLocked();
     }
+    (void)dropped;
   }
   auto& reg = GetDeferredUnlinkRegistry();
   std::scoped_lock lock(reg.mu);
@@ -1869,22 +1845,23 @@ StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
     next_seg = next_segment_id_;
 
     std::unordered_map<uint64_t, uint64_t> live_bytes_by_seg;
-    for (const auto& [id, entry] : committed_disk_) {
-      bool pinned_entry = false;
-      for (const ChunkLoc& loc : entry.chunks) {
-        if (pinned.contains(loc.segment_id)) {
-          pinned_entry = true;
-          break;
-        }
-      }
-      const bool protected_by_epoch = entry.commit_epoch > gc_cutoff_epoch;
-      if (!live_ids.contains(id) && !pinned_entry && !protected_by_epoch) {
+    std::vector<const std::pair<const OutOfLineValueId, DiskValueEntry>*>
+        surviving_entries;
+    surviving_entries.reserve(committed_disk_.size());
+    for (const auto& kv : committed_disk_) {
+      const bool pinned_entry = std::ranges::any_of(
+          kv.second.chunks,
+          [&](const ChunkLoc& loc) { return pinned.contains(loc.segment_id); });
+      const bool protected_by_epoch = kv.second.commit_epoch > gc_cutoff_epoch;
+      if (!live_ids.contains(kv.first) && !pinned_entry &&
+          !protected_by_epoch) {
         ++result.dead_values_removed;
-        dead_ids.push_back(id);
+        dead_ids.push_back(kv.first);
         continue;
       }
       ++result.live_values;
-      for (const ChunkLoc& loc : entry.chunks) {
+      surviving_entries.push_back(&kv);
+      for (const ChunkLoc& loc : kv.second.chunks) {
         live_bytes_by_seg[loc.segment_id] += loc.frame_length;
       }
     }
@@ -1947,24 +1924,16 @@ StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
     }
 
     if (!compact_segments.empty()) {
-      for (const auto& [id, entry] : committed_disk_) {
-        if (!live_ids.contains(id) && entry.commit_epoch <= gc_cutoff_epoch) {
-          bool pinned_entry = false;
-          for (const ChunkLoc& loc : entry.chunks) {
-            if (pinned.contains(loc.segment_id)) {
-              pinned_entry = true;
-              break;
-            }
-          }
-          if (!pinned_entry) {
-            continue;
-          }
-        }
-        for (uint32_t c = 0; c < entry.chunks.size(); ++c) {
-          const ChunkLoc& loc = entry.chunks[c];
+      for (const auto* kv : surviving_entries) {
+        for (uint32_t c = 0; c < kv->second.chunks.size(); ++c) {
+          const ChunkLoc& loc = kv->second.chunks[c];
           if (compact_segments.contains(loc.segment_id)) {
             relocate_tasks.push_back(RelocateChunkTask{
-                .id = id, .chunk_index = c, .src_loc = loc, .new_loc = {}});
+                .id = kv->first,
+                .chunk_index = c,
+                .src_loc = loc,
+                .new_loc = {},
+            });
           }
         }
       }
@@ -2009,18 +1978,7 @@ StatusOr<OutOfLineGcResult> OutOfLineStore::CompactForGc(
       dirty_segments.insert(cur_seg);
       result.bytes_relocated += written_len;
     }
-    for (const uint64_t sid : dirty_segments) {
-      ASSIGN_OR_RETURN(std::shared_ptr<CachedSegmentFd>, seg_fd,
-                       GetOrOpenSegmentFd(sid, /*writable=*/true));
-      if (platform::DataSync(seg_fd->fd) != 0) {
-        return StatusError(
-            StatusCode::kIOError,
-            "failed to fsync compacted blob segment: " + SegmentPath(sid));
-      }
-    }
-    if (!dirty_segments.empty()) {
-      RETURN_IF_FAIL(SyncParentDirectory());
-    }
+    RETURN_IF_FAIL(SyncDirtySegmentsAndDir(dirty_segments));
   }
 
   for (const uint64_t sid : dropped_segments) {

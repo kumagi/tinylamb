@@ -1470,6 +1470,181 @@ Status WriteSplitStatistics(BPlusTree& tree, Transaction& txn,
 
 }  // namespace
 
+Status Database::EnsureNoViewOrMatViewCollision(TransactionContext& ctx,
+                                                std::string_view name) {
+  const auto view = GetViewDefinition(ctx, name);
+  if (view.HasValue()) {
+    return StatusError(StatusCode::kAlreadyExists,
+                       "view " + std::string(name) + " already exists");
+  }
+  if (view.GetStatus() != Status::kNotExists) {
+    return view.GetStatus();
+  }
+  // A materialized view also owns its name in the functions store; FROM
+  // resolution checks ViewRegistry first, so shadowing it would silently hide
+  // the view.
+  const auto mv = GetMaterializedViewDefinition(ctx, name);
+  if (mv.HasValue()) {
+    return StatusError(
+        StatusCode::kAlreadyExists,
+        "materialized view " + std::string(name) + " already exists");
+  }
+  if (mv.GetStatus() != Status::kNotExists) {
+    return mv.GetStatus();
+  }
+  return Status::kSuccess;
+}
+
+Status Database::CheckNoForeignKeyReferences(
+    TransactionContext& ctx, std::string_view action,
+    std::string_view canonical, std::optional<std::string_view> column_filter) {
+  BPlusTreeIterator iter = catalog_.Begin(ctx.txn_);
+  for (; iter.IsValid(); ++iter) {
+    if (!column_filter.has_value() && action == "drop table" &&
+        EqualsIgnoreCase(iter.Key(), canonical)) {
+      continue;
+    }
+    Table other;
+    if (!Deserialize(iter.Value(), &other)) {
+      return Status::kCorrupt;
+    }
+    const Schema& other_schema = other.GetSchema();
+    for (slot_t i = 0; i < other_schema.ColumnCount(); ++i) {
+      const Constraint& constraint = other_schema.GetColumn(i).GetConstraint();
+      std::string parent_table;
+      std::vector<std::string> parent_columns;
+      if (!ParseForeignKeyReference(constraint, &parent_table,
+                                    &parent_columns) ||
+          !EqualsIgnoreCase(parent_table, canonical)) {
+        continue;
+      }
+      if (!column_filter.has_value()) {
+        return StatusError(StatusCode::kConflicts,
+                           "cannot " + std::string(action) + " " +
+                               std::string(canonical) + " because table " +
+                               std::string(other_schema.Name()) +
+                               " has a FOREIGN KEY referencing it");
+      }
+      if (parent_columns.empty() ||
+          std::ranges::any_of(parent_columns, [&](const std::string& col) {
+            return EqualsIgnoreCase(col, *column_filter);
+          })) {
+        return StatusError(StatusCode::kConflicts,
+                           "cannot " + std::string(action) + " " +
+                               std::string(*column_filter) +
+                               " because a FOREIGN KEY references it");
+      }
+    }
+  }
+  return iter.GetStatus();
+}
+
+Status Database::CheckNoViewsReferencing(
+    TransactionContext& ctx, std::string_view action,
+    std::string_view canonical, std::optional<std::string_view> column_filter) {
+  auto scan_list = [&](const StatusOr<std::vector<std::string>>& names_or,
+                       bool is_mv) -> Status {
+    RETURN_IF_FAIL(names_or.GetStatus());
+    for (const std::string& vname : names_or.Value()) {
+      if (is_mv && EqualsIgnoreCase(vname, canonical)) {
+        continue;
+      }
+      const auto def = is_mv ? GetMaterializedViewDefinition(ctx, vname)
+                             : GetViewDefinition(ctx, vname);
+      if (def.GetStatus() == Status::kNotExists) {
+        continue;
+      }
+      if (!def.HasValue()) {
+        return def.GetStatus();
+      }
+      const bool refs =
+          column_filter.has_value()
+              ? ViewSqlReferencesColumn(def.Value(), canonical, *column_filter)
+              : ViewSqlReferencesTable(def.Value(), canonical);
+      if (refs) {
+        std::string msg = "cannot ";
+        msg += action;
+        msg += ' ';
+        msg += column_filter.has_value() ? *column_filter : canonical;
+        msg += is_mv ? " because materialized view " : " because view ";
+        msg += vname;
+        msg += " references it";
+        return StatusError(StatusCode::kConflicts, std::move(msg));
+      }
+    }
+    return Status::kSuccess;
+  };
+  RETURN_IF_FAIL(scan_list(ListViewDefinitions(ctx), /*is_mv=*/false));
+  return scan_list(ListMaterializedViewDefinitions(ctx), /*is_mv=*/true);
+}
+
+Status Database::CheckPreBuildCatalogMatches(
+    std::string_view canonical, const Table& tbl,
+    uint64_t pre_build_incarnation, size_t added_indexes, size_t added_search,
+    size_t added_vector, std::string_view retry_ctx,
+    std::optional<std::string_view> dup_check_name) {
+  TransactionContext fresh_ctx = BeginReadOnlyContext();
+  StatusOr<Table> latest_or = GetTable(fresh_ctx, canonical);
+  auto matches_pre_build = [&](const Table& latest) -> bool {
+    if (latest.FirstPageId() != tbl.FirstPageId() ||
+        latest.IncarnationState() != tbl.IncarnationState() ||
+        latest.incarnation_ != pre_build_incarnation ||
+        latest.GetSchema() != tbl.GetSchema() ||
+        latest.IndexCount() + added_indexes != tbl.IndexCount() ||
+        latest.SearchIndexCount() + added_search != tbl.SearchIndexCount() ||
+        latest.VectorIndexCount() + added_vector != tbl.VectorIndexCount()) {
+      return false;
+    }
+    const size_t base_idx = latest.IndexCount();
+    const size_t base_search = latest.SearchIndexCount();
+    const size_t base_vec = latest.VectorIndexCount();
+    for (size_t i = 0; i < base_idx; ++i) {
+      if (latest.GetIndex(i).Root() != tbl.GetIndex(i).Root() ||
+          latest.GetIndex(i).sc_ != tbl.GetIndex(i).sc_) {
+        return false;
+      }
+    }
+    for (size_t i = 0; i < base_search; ++i) {
+      if (latest.GetSearchIndex(i).Root() != tbl.GetSearchIndex(i).Root() ||
+          latest.GetSearchIndex(i).sc_ != tbl.GetSearchIndex(i).sc_) {
+        return false;
+      }
+    }
+    for (size_t i = 0; i < base_vec; ++i) {
+      if (latest.GetVectorIndex(i).sc != tbl.GetVectorIndex(i).sc) {
+        return false;
+      }
+    }
+    if (dup_check_name.has_value()) {
+      const auto matches_name = [n = *dup_check_name](std::string_view cur) {
+        return EqualsIgnoreCase(cur, n);
+      };
+      for (size_t i = 0; i < base_idx; ++i) {
+        if (matches_name(latest.GetIndex(i).sc_.name_)) {
+          return false;
+        }
+      }
+      for (size_t i = 0; i < base_search; ++i) {
+        if (matches_name(latest.GetSearchIndex(i).sc_.name_)) {
+          return false;
+        }
+      }
+      for (size_t i = 0; i < base_vec; ++i) {
+        if (matches_name(latest.GetVectorIndex(i).sc.name_)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  if (!latest_or.HasValue() || !matches_pre_build(latest_or.Value())) {
+    return StatusError(StatusCode::kConflicts,
+                       "table metadata changed concurrently while creating " +
+                           std::string(retry_ctx) + "; retry");
+  }
+  return Status::kSuccess;
+}
+
 void Database::BindPendingIncarnation(
     Transaction& txn, std::string_view name,
     std::shared_ptr<TableIncarnation> incarnation) {
@@ -1607,27 +1782,7 @@ StatusOr<Table> Database::CreateTable(TransactionContext& ctx,
       return read_status;
     }
   }
-  const auto view = GetViewDefinition(ctx, schema.Name());
-  if (view.HasValue()) {
-    return StatusError(
-        StatusCode::kAlreadyExists,
-        "view " + std::string(schema.Name()) + " already exists");
-  }
-  if (view.GetStatus() != Status::kNotExists) {
-    return view.GetStatus();
-  }
-  // A materialized view also owns its name in the functions store; FROM
-  // resolution checks ViewRegistry first, so shadowing it would silently
-  // hide the view.
-  const auto mv = GetMaterializedViewDefinition(ctx, schema.Name());
-  if (mv.HasValue()) {
-    return StatusError(
-        StatusCode::kAlreadyExists,
-        "materialized view " + std::string(schema.Name()) + " already exists");
-  }
-  if (mv.GetStatus() != Status::kNotExists) {
-    return mv.GetStatus();
-  }
+  RETURN_IF_FAIL(EnsureNoViewOrMatViewCollision(ctx, schema.Name()));
   // FOREIGN KEY validation: every kForeign column must name an existing
   // parent table/column of the same type.  A self-reference resolves
   // against the schema being created (the table does not exist yet).
@@ -1842,38 +1997,7 @@ Status Database::DropTable(TransactionContext& ctx,
     std::scoped_lock lock(catalog_mu_);
     ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
     canonical = tbl.GetSchema().Name();
-    BPlusTreeIterator iter = catalog_.Begin(ctx.txn_);
-    for (; iter.IsValid(); ++iter) {
-      if (EqualsIgnoreCase(iter.Key(), canonical)) {
-        continue;
-      }
-      Table other;
-      if (!Deserialize(iter.Value(), &other)) {
-        return Status::kCorrupt;
-      }
-      const Schema& other_schema = other.GetSchema();
-      for (slot_t i = 0; i < other_schema.ColumnCount(); ++i) {
-        const Constraint& constraint =
-            other_schema.GetColumn(i).GetConstraint();
-        if (constraint.ctype != Constraint::kForeign) {
-          continue;
-        }
-        std::string parent_table;
-        std::vector<std::string> parent_columns;
-        if (!ParseForeignKeyReference(constraint, &parent_table,
-                                      &parent_columns)) {
-          continue;
-        }
-        if (EqualsIgnoreCase(parent_table, canonical)) {
-          return StatusError(StatusCode::kConflicts,
-                             "cannot drop table " + canonical +
-                                 " because table " +
-                                 std::string(other_schema.Name()) +
-                                 " has a FOREIGN KEY referencing it");
-        }
-      }
-    }
-    RETURN_IF_FAIL(iter.GetStatus());
+    RETURN_IF_FAIL(CheckNoForeignKeyReferences(ctx, "drop table", canonical));
     incarnation = tbl.incarnation_state_;
     if (incarnation == nullptr || !incarnation->BeginDrop(ctx.txn_.ID())) {
       return Status::kConflicts;
@@ -2527,101 +2651,14 @@ Status Database::RenameTable(TransactionContext& ctx,
   }
   // Views and materialized views share the object-name namespace with tables
   // during FROM resolution (ViewRegistry is consulted first).
-  const auto view = GetViewDefinition(ctx, target);
-  if (view.HasValue()) {
-    return StatusError(StatusCode::kAlreadyExists,
-                       "view " + target + " already exists");
-  }
-  if (view.GetStatus() != Status::kNotExists) {
-    return view.GetStatus();
-  }
-  const auto matview = GetMaterializedViewDefinition(ctx, target);
-  if (matview.HasValue()) {
-    return StatusError(StatusCode::kAlreadyExists,
-                       "materialized view " + target + " already exists");
-  }
-  if (matview.GetStatus() != Status::kNotExists) {
-    return matview.GetStatus();
-  }
+  RETURN_IF_FAIL(EnsureNoViewOrMatViewCollision(ctx, target));
   // A FOREIGN KEY stores its parent table name as a
   // string; renaming the parent would silently dangle it (DropTable refuses
   // for the same reason).
-  {
-    BPlusTreeIterator iter = catalog_.Begin(ctx.txn_);
-    for (; iter.IsValid(); ++iter) {
-      Table other;
-      if (!Deserialize(iter.Value(), &other)) {
-        return Status::kCorrupt;
-      }
-      const Schema& other_schema = other.GetSchema();
-      for (slot_t i = 0; i < other_schema.ColumnCount(); ++i) {
-        const Constraint& constraint =
-            other_schema.GetColumn(i).GetConstraint();
-        if (constraint.ctype != Constraint::kForeign) {
-          continue;
-        }
-        std::string parent_table;
-        std::vector<std::string> parent_columns;
-        if (!ParseForeignKeyReference(constraint, &parent_table,
-                                      &parent_columns)) {
-          continue;
-        }
-        if (EqualsIgnoreCase(parent_table, canonical)) {
-          return StatusError(StatusCode::kConflicts,
-                             "cannot rename table " + canonical +
-                                 " because table " +
-                                 std::string(other_schema.Name()) +
-                                 " has a FOREIGN KEY referencing it");
-        }
-      }
-    }
-    RETURN_IF_FAIL(iter.GetStatus());
-  }
+  RETURN_IF_FAIL(CheckNoForeignKeyReferences(ctx, "rename table", canonical));
   // Persistent views store their defining SQL text by table name; reject a
   // rename that would silently leave a view dangling (matching FK policy).
-  {
-    ASSIGN_OR_RETURN(std::vector<std::string>, view_names,
-                     ListViewDefinitions(ctx));
-    for (const std::string& view_name : view_names) {
-      const auto def = GetViewDefinition(ctx, view_name);
-      if (def.GetStatus() == Status::kNotExists) {
-        continue;
-      }
-      if (!def.HasValue()) {
-        return def.GetStatus();
-      }
-      if (ViewSqlReferencesTable(def.Value(), canonical)) {
-        std::string msg = "cannot rename table ";
-        msg += canonical;
-        msg += " because view ";
-        msg += view_name;
-        msg += " references it";
-        return StatusError(StatusCode::kConflicts, std::move(msg));
-      }
-    }
-    ASSIGN_OR_RETURN(std::vector<std::string>, mv_names,
-                     ListMaterializedViewDefinitions(ctx));
-    for (const std::string& mv_name : mv_names) {
-      if (EqualsIgnoreCase(mv_name, canonical)) {
-        continue;
-      }
-      const auto def = GetMaterializedViewDefinition(ctx, mv_name);
-      if (def.GetStatus() == Status::kNotExists) {
-        continue;
-      }
-      if (!def.HasValue()) {
-        return def.GetStatus();
-      }
-      if (ViewSqlReferencesTable(def.Value(), canonical)) {
-        std::string msg = "cannot rename table ";
-        msg += canonical;
-        msg += " because materialized view ";
-        msg += mv_name;
-        msg += " references it";
-        return StatusError(StatusCode::kConflicts, std::move(msg));
-      }
-    }
-  }
+  RETURN_IF_FAIL(CheckNoViewsReferencing(ctx, "rename table", canonical));
   Table renamed = tbl;
   renamed.schema_ = tbl.GetSchema().WithName(target);
   // Resolve statistics while the old catalog name still exists. Looking
@@ -2886,77 +2923,13 @@ Status Database::RenameColumn(TransactionContext& ctx,
     }
   }
   // Reference payloads name parent columns. Match RenameTable's policy:
-  // reject a rename that would leave another constraint dangling.
-  {
-    BPlusTreeIterator iter = catalog_.Begin(ctx.txn_);
-    for (; iter.IsValid(); ++iter) {
-      Table other;
-      if (!Deserialize(iter.Value(), &other)) {
-        return Status::kCorrupt;
-      }
-      const Schema& other_schema = other.GetSchema();
-      for (size_t i = 0; i < other_schema.ColumnCount(); ++i) {
-        const Column& column = other_schema.GetColumn(i);
-        std::string parent_table;
-        std::vector<std::string> parent_columns;
-        if (!ParseForeignKeyReference(column.GetConstraint(), &parent_table,
-                                      &parent_columns) ||
-            !EqualsIgnoreCase(parent_table, canonical)) {
-          continue;
-        }
-        if (!EqualsIgnoreCase(old_column, new_column) &&
-            (parent_columns.empty() ||
-             std::ranges::any_of(parent_columns, [&](const std::string& name) {
-               return EqualsIgnoreCase(name, old_column);
-             }))) {
-          return StatusError(StatusCode::kConflicts,
-                             "cannot rename column " + std::string(old_column) +
-                                 " because a FOREIGN KEY references it");
-        }
-      }
-    }
-    RETURN_IF_FAIL(iter.GetStatus());
-  }
-  // Persistent views store their defining SQL text by table name; reject a
-  // rename that would silently leave a view dangling (matching FK policy).
+  // reject a rename that would leave another constraint or view dangling.
   // Case-only renames preserve SQL identifier resolution and cannot dangle.
   if (!EqualsIgnoreCase(old_column, new_column)) {
-    ASSIGN_OR_RETURN(std::vector<std::string>, view_names,
-                     ListViewDefinitions(ctx));
-    for (const std::string& view_name : view_names) {
-      const auto def = GetViewDefinition(ctx, view_name);
-      if (def.GetStatus() == Status::kNotExists) {
-        continue;
-      }
-      if (!def.HasValue()) {
-        return def.GetStatus();
-      }
-      if (ViewSqlReferencesColumn(def.Value(), canonical, old_column)) {
-        return StatusError(StatusCode::kConflicts,
-                           "cannot rename column " + std::string(old_column) +
-                               " because view " + view_name + " references it");
-      }
-    }
-    ASSIGN_OR_RETURN(std::vector<std::string>, mv_names,
-                     ListMaterializedViewDefinitions(ctx));
-    for (const std::string& mv_name : mv_names) {
-      if (EqualsIgnoreCase(mv_name, canonical)) {
-        continue;
-      }
-      const auto def = GetMaterializedViewDefinition(ctx, mv_name);
-      if (def.GetStatus() == Status::kNotExists) {
-        continue;
-      }
-      if (!def.HasValue()) {
-        return def.GetStatus();
-      }
-      if (ViewSqlReferencesColumn(def.Value(), canonical, old_column)) {
-        return StatusError(StatusCode::kConflicts,
-                           "cannot rename column " + std::string(old_column) +
-                               " because materialized view " + mv_name +
-                               " references it");
-      }
-    }
+    RETURN_IF_FAIL(CheckNoForeignKeyReferences(ctx, "rename column", canonical,
+                                               old_column));
+    RETURN_IF_FAIL(
+        CheckNoViewsReferencing(ctx, "rename column", canonical, old_column));
   }
   Table renamed = tbl;
   renamed.schema_ = tbl.GetSchema().WithRenamedColumn(
@@ -3048,44 +3021,12 @@ Status Database::CreateIndex(TransactionContext& ctx,
             "catalog changed concurrently while creating index; retry");
       }
     } else {
-      TransactionContext fresh_ctx = BeginReadOnlyContext();
-      StatusOr<Table> latest_or = GetTable(fresh_ctx, canonical);
-      auto matches_pre_build = [&](const Table& latest) -> bool {
-        if (latest.FirstPageId() != tbl.FirstPageId() ||
-            latest.IncarnationState() != incarnation ||
-            latest.incarnation_ != pre_build_incarnation ||
-            latest.GetSchema() != tbl.GetSchema() ||
-            latest.VectorIndexCount() != tbl.VectorIndexCount() ||
-            latest.IndexCount() + (search ? 0U : 1U) != tbl.IndexCount() ||
-            latest.SearchIndexCount() + (search ? 1U : 0U) !=
-                tbl.SearchIndexCount() ||
-            has_duplicate_index_name(latest)) {
-          return false;
-        }
-        for (size_t i = 0; i < latest.IndexCount(); ++i) {
-          if (latest.GetIndex(i).Root() != tbl.GetIndex(i).Root() ||
-              latest.GetIndex(i).sc_ != tbl.GetIndex(i).sc_) {
-            return false;
-          }
-        }
-        for (size_t i = 0; i < latest.SearchIndexCount(); ++i) {
-          if (latest.GetSearchIndex(i).Root() != tbl.GetSearchIndex(i).Root() ||
-              latest.GetSearchIndex(i).sc_ != tbl.GetSearchIndex(i).sc_) {
-            return false;
-          }
-        }
-        for (size_t i = 0; i < latest.VectorIndexCount(); ++i) {
-          if (latest.GetVectorIndex(i).sc != tbl.GetVectorIndex(i).sc) {
-            return false;
-          }
-        }
-        return true;
-      };
-      if (!latest_or.HasValue() || !matches_pre_build(latest_or.Value())) {
+      const Status check_st = CheckPreBuildCatalogMatches(
+          canonical, tbl, pre_build_incarnation, search ? 0U : 1U,
+          search ? 1U : 0U, /*added_vector=*/0U, "index", idx.name_);
+      if (!check_st.ok()) {
         need_unwind = true;
-        failure_status = StatusError(
-            StatusCode::kConflicts,
-            "table metadata changed concurrently while creating index; retry");
+        failure_status = check_st;
       }
     }
     if (!need_unwind) {
@@ -3178,43 +3119,9 @@ Status Database::CreateVectorIndex(TransactionContext& ctx,
       // Re-read the latest committed table metadata so we never clobber a
       // concurrent DDL (CREATE/DROP INDEX, RENAME COLUMN, DROP TABLE, etc.)
       // that committed before or during the HNSW build.
-      TransactionContext fresh_ctx = BeginReadOnlyContext();
-      StatusOr<Table> latest_or = GetTable(fresh_ctx, canonical);
-      auto matches_pre_build = [&](const Table& latest) -> bool {
-        if (latest.FirstPageId() != tbl.FirstPageId() ||
-            latest.IncarnationState() != incarnation ||
-            latest.incarnation_ != pre_build_incarnation ||
-            latest.GetSchema() != tbl.GetSchema() ||
-            latest.IndexCount() != tbl.IndexCount() ||
-            latest.SearchIndexCount() != tbl.SearchIndexCount() ||
-            latest.VectorIndexCount() + 1 != tbl.VectorIndexCount()) {
-          return false;
-        }
-        for (size_t i = 0; i < tbl.IndexCount(); ++i) {
-          if (latest.GetIndex(i).Root() != tbl.GetIndex(i).Root() ||
-              latest.GetIndex(i).sc_ != tbl.GetIndex(i).sc_) {
-            return false;
-          }
-        }
-        for (size_t i = 0; i < tbl.SearchIndexCount(); ++i) {
-          if (latest.GetSearchIndex(i).Root() != tbl.GetSearchIndex(i).Root() ||
-              latest.GetSearchIndex(i).sc_ != tbl.GetSearchIndex(i).sc_) {
-            return false;
-          }
-        }
-        for (size_t i = 0; i < latest.VectorIndexCount(); ++i) {
-          if (latest.GetVectorIndex(i).sc != tbl.GetVectorIndex(i).sc) {
-            return false;
-          }
-        }
-        return true;
-      };
-      if (!latest_or.HasValue() || !matches_pre_build(latest_or.Value())) {
-        return StatusError(
-            StatusCode::kConflicts,
-            "table metadata changed concurrently while creating vector index; "
-            "retry");
-      }
+      RETURN_IF_FAIL(CheckPreBuildCatalogMatches(
+          canonical, tbl, pre_build_incarnation, /*added_indexes=*/0U,
+          /*added_search=*/0U, /*added_vector=*/1U, "vector index"));
     }
     if (incarnation != nullptr) {
       ctx.txn_.AddLiveIncarnationCheck(incarnation);

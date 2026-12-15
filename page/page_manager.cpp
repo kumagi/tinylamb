@@ -364,50 +364,62 @@ class BufferedCheckpointWriter {
     buf_.reserve(kStreamingChunkBytes);
   }
 
-  Status Append(const void* data, size_t len) {
+  [[nodiscard]] const Status& GetStatus() const noexcept { return status_; }
+
+  void Append(const void* data, size_t len) {
+    if (status_ != Status::kSuccess) {
+      return;
+    }
     const char* ptr = static_cast<const char*>(data);
     while (len > 0) {
-      const size_t space = kStreamingChunkBytes - buf_.size();
-      if (space == 0) {
-        RETURN_IF_FAIL(FlushChunk());
+      if (buf_.size() == kStreamingChunkBytes && !FlushChunk()) {
+        return;
       }
       const size_t take = std::min(len, kStreamingChunkBytes - buf_.size());
       buf_.append(ptr, take);
       ptr += take;
       len -= take;
     }
-    return Status::kSuccess;
   }
 
-  Status AppendU32(uint32_t v) { return Append(&v, sizeof(v)); }
-  Status AppendU64(uint64_t v) { return Append(&v, sizeof(v)); }
-  Status AppendString(std::string_view sv) {
-    RETURN_IF_FAIL(AppendU32(static_cast<uint32_t>(sv.size())));
-    return Append(sv.data(), sv.size());
+  void AppendU8(uint8_t v) { Append(&v, sizeof(v)); }
+  void AppendU32(uint32_t v) { Append(&v, sizeof(v)); }
+  void AppendU64(uint64_t v) { Append(&v, sizeof(v)); }
+  void AppendString(std::string_view sv) {
+    AppendU32(static_cast<uint32_t>(sv.size()));
+    Append(sv.data(), sv.size());
   }
 
   Status Finalize() {
-    RETURN_IF_FAIL(FlushChunk());
+    if (status_ != Status::kSuccess || !FlushChunk()) {
+      return status_;
+    }
     const uint32_t finalized_crc = crc_ ^ 0xffffffffU;
-    RETURN_IF_FAIL(PwriteAllFd(fd_, &finalized_crc, sizeof(finalized_crc),
-                               written_offset_));
-    written_offset_ += sizeof(crc_);
-    return Status::kSuccess;
+    status_ = PwriteAllFd(fd_, &finalized_crc, sizeof(finalized_crc),
+                          written_offset_);
+    if (status_ == Status::kSuccess) {
+      written_offset_ += sizeof(crc_);
+    }
+    return status_;
   }
 
  private:
-  Status FlushChunk() {
+  bool FlushChunk() {
     if (buf_.empty()) {
-      return Status::kSuccess;
+      return true;
     }
     crc_ = Crc32CExtend(crc_, buf_.data(), buf_.size());
-    RETURN_IF_FAIL(PwriteAllFd(fd_, buf_.data(), buf_.size(), written_offset_));
+    status_ = PwriteAllFd(fd_, buf_.data(), buf_.size(), written_offset_);
+    if (status_ != Status::kSuccess) {
+      return false;
+    }
     written_offset_ += buf_.size();
     buf_.clear();
-    return Status::kSuccess;
+    return true;
   }
 
   int fd_{-1};
+  Status status_{Status::kSuccess};
   std::string buf_;
   uint64_t written_offset_{0};
   uint32_t crc_{0xffffffffU};
@@ -655,66 +667,10 @@ struct LsmIndexEntry {
   }
 };
 
-bool TryDecodeIndexEntryList(std::string_view encoded, bool deleted,
-                             std::vector<LsmIndexEntry>* out) {
-  if (deleted) {
-    out->clear();
-    return encoded.empty();
-  }
-  constexpr size_t kPosOnlySize = RowPosition::Size() + sizeof(uint64_t);
-  if (encoded.size() < sizeof(uint64_t) + kPosOnlySize) {
-    return false;
-  }
-  uint64_t count = 0;
-  DeserializeU64(
-      encoded.data(),  // NOLINT(bugprone-suspicious-stringview-data-usage)
-      &count);
-  if (count == 0 || count > (1U << 20U) ||
-      count > (encoded.size() - sizeof(uint64_t)) / kPosOnlySize) {
-    return false;
-  }
-  const std::string_view entries = encoded.substr(sizeof(uint64_t));
-  if (count * kPosOnlySize == entries.size()) {
-    std::vector<LsmIndexEntry> parsed(static_cast<size_t>(count));
-    bool all_pos_only = true;
-    for (size_t i = 0; i < parsed.size(); ++i) {
-      const std::string_view chunk =
-          entries.substr(i * kPosOnlySize, kPosOnlySize);
-      uint64_t cols = 0;
-      DeserializeU64(chunk.data() + RowPosition::Size(), &cols);
-      if (cols != 0) {
-        all_pos_only = false;
-        break;
-      }
-      parsed[i].pos.Deserialize(
-          chunk.data());  // NOLINT(bugprone-suspicious-stringview-data-usage)
-      if (!parsed[i].pos.IsValid()) {
-        all_pos_only = false;
-        break;
-      }
-    }
-    if (all_pos_only) {
-      *out = std::move(parsed);
-      return true;
-    }
-  }
-  std::istringstream ss{std::string(encoded)};
-  Decoder dec(ss);
-  std::vector<LsmIndexEntry> parsed;
-  dec >> parsed;
-  if (!ss || !dec.AtEnd() || parsed.empty()) {
-    return false;
-  }
-  for (const LsmIndexEntry& e : parsed) {
-    if (!e.pos.IsValid() || e.include.Size() > 1024) {
-      return false;
-    }
-  }
-  *out = std::move(parsed);
-  return true;
-}
-
-bool IsValidPosOnlyIndexEntryList(std::string_view encoded) {
+bool ParsePosOnlyIndexEntryList(std::string_view encoded,
+                                std::vector<LsmIndexEntry>* parsed_out,
+                                bool* pos_only_out) {
+  *pos_only_out = false;
   constexpr size_t kPosOnlySize = RowPosition::Size() + sizeof(uint64_t);
   if (encoded.size() < sizeof(uint64_t) + kPosOnlySize) {
     return false;
@@ -731,6 +687,9 @@ bool IsValidPosOnlyIndexEntryList(std::string_view encoded) {
   if (count * kPosOnlySize != entries.size()) {
     return false;
   }
+  if (parsed_out != nullptr) {
+    parsed_out->resize(static_cast<size_t>(count));
+  }
   for (size_t i = 0; i < count; ++i) {
     const std::string_view chunk =
         entries.substr(i * kPosOnlySize, kPosOnlySize);
@@ -745,8 +704,44 @@ bool IsValidPosOnlyIndexEntryList(std::string_view encoded) {
     if (!pos.IsValid()) {
       return false;
     }
+    if (parsed_out != nullptr) {
+      (*parsed_out)[i].pos = pos;
+    }
   }
+  *pos_only_out = true;
   return true;
+}
+
+bool TryDecodeIndexEntryList(std::string_view encoded, bool deleted,
+                             std::vector<LsmIndexEntry>* out) {
+  if (deleted) {
+    out->clear();
+    return encoded.empty();
+  }
+  bool pos_only = false;
+  std::vector<LsmIndexEntry> parsed;
+  if (ParsePosOnlyIndexEntryList(encoded, &parsed, &pos_only) && pos_only) {
+    *out = std::move(parsed);
+    return true;
+  }
+  std::istringstream ss{std::string(encoded)};
+  Decoder dec(ss);
+  dec >> parsed;
+  if (!ss || !dec.AtEnd() || parsed.empty()) {
+    return false;
+  }
+  for (const LsmIndexEntry& e : parsed) {
+    if (!e.pos.IsValid() || e.include.Size() > 1024) {
+      return false;
+    }
+  }
+  *out = std::move(parsed);
+  return true;
+}
+
+bool IsValidPosOnlyIndexEntryList(std::string_view encoded) {
+  bool ok = false;
+  return ParsePosOnlyIndexEntryList(encoded, nullptr, &ok) && ok;
 }
 
 std::string EncodeIndexEntryList(const std::vector<LsmIndexEntry>& entries) {
@@ -972,6 +967,126 @@ bool TreeEligibleForFlushLocked(const LsmTreeState& tree, size_t threshold,
   return tree.committed_mem.size() >= 4 && cbytes >= limit;
 }
 
+void AdjustStoragePoolAccounting(
+    size_t delta, bool increase, size_t* local_em,
+    std::atomic<size_t>* global_em, size_t* local_untracked,
+    std::atomic<size_t>* global_untracked) noexcept {
+  if (delta == 0) {
+    return;
+  }
+  if (increase) {
+    if (!ProcessMemoryBudget::Global().TryReserveNoFault(
+            MemoryPoolKind::kStorage, delta, /*respect_soft_limit=*/false)) {
+      if (ProcessMemoryBudget::Global().ReserveEmergency(
+              MemoryPoolKind::kStorage, delta)) {
+        *local_em += delta;
+        if (global_em != nullptr) {
+          global_em->fetch_add(delta, std::memory_order_relaxed);
+        }
+      } else {
+        *local_untracked += delta;
+        if (global_untracked != nullptr) {
+          global_untracked->fetch_add(delta, std::memory_order_relaxed);
+        }
+      }
+    }
+    return;
+  }
+  const size_t em_rel = std::min(delta, *local_em);
+  if (em_rel > 0) {
+    *local_em -= em_rel;
+    if (global_em != nullptr) {
+      global_em->fetch_sub(em_rel, std::memory_order_relaxed);
+    }
+    ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
+                                                   em_rel);
+  }
+  const size_t rem_after_em = delta - em_rel;
+  const size_t untracked_rel = std::min(rem_after_em, *local_untracked);
+  if (untracked_rel > 0) {
+    *local_untracked -= untracked_rel;
+    if (global_untracked != nullptr) {
+      global_untracked->fetch_sub(untracked_rel, std::memory_order_relaxed);
+    }
+  }
+  const size_t norm_rel = rem_after_em - untracked_rel;
+  if (norm_rel > 0) {
+    ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage, norm_rel);
+  }
+}
+
+void ReleaseDirectStoragePool(size_t total, size_t em_avail,
+                              size_t untracked_avail) noexcept {
+  const size_t em_rel = std::min(total, em_avail);
+  if (em_rel > 0) {
+    ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
+                                                   em_rel);
+  }
+  const size_t rem = total > em_rel ? total - em_rel : 0;
+  const size_t untracked_rel = std::min(rem, untracked_avail);
+  const size_t norm = rem > untracked_rel ? rem - untracked_rel : 0;
+  if (norm > 0) {
+    ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage, norm);
+  }
+}
+
+template <typename HandleT, typename FdFieldT>
+Status OpenCompanionFileLocked(
+    const std::string& path, uint64_t generation, bool truncate,
+    const char* label, std::shared_ptr<const HandleT>& active_handle,
+    std::unordered_map<uint64_t, std::shared_ptr<const HandleT>>& retained_map,
+    FdFieldT& fd_field, uint64_t& gen_field, uint64_t& offset_field,
+    uint64_t* file_size_out) {
+  active_handle.reset();
+  fd_field = -1;
+  offset_field = 0;
+  auto handle = std::make_shared<HandleT>(-1, generation);
+  const int fd = platform::OpenFile(path,
+                                    {.mode = platform::OpenMode::kReadWrite,
+                                     .create = true,
+                                     .truncate = truncate},
+                                    0644);
+  if (fd < 0) {
+    return StatusError(StatusCode::kIOError,
+                       std::string("open failed on ") + label + " file " +
+                           path + ": " + ::tinylamb::platform::StrError(errno));
+  }
+  handle->fd = fd;
+  std::error_code ec;
+  const auto fsize = std::filesystem::file_size(path, ec);
+  if (ec) {
+    return StatusError(StatusCode::kIOError, std::string("stat failed on ") +
+                                                 label + " file " + path +
+                                                 ": " + ec.message());
+  }
+  retained_map[generation] = handle;
+  active_handle = std::move(handle);
+  fd_field = fd;
+  gen_field = generation;
+  offset_field = fsize;
+  if (file_size_out != nullptr) {
+    *file_size_out = fsize;
+  }
+  return Status::kSuccess;
+}
+
+template <typename MutexT>
+[[nodiscard]] std::unique_lock<MutexT> TryOrLockMutex(MutexT& mu,
+                                                      bool try_only) {
+  if (try_only) {
+    return std::unique_lock<MutexT>(mu, std::try_to_lock);
+  }
+  return std::unique_lock<MutexT>(mu);
+}
+
+[[nodiscard]] std::unique_lock<std::shared_mutex> LockPageIfNotOwned(
+    Page& page) {
+  if (page.IsExclusivelyOwnedByCurrentThread()) {
+    return {};
+  }
+  return std::unique_lock<std::shared_mutex>(*page.Latch());
+}
+
 }  // namespace
 
 size_t PageManager::EffectiveLsmWriteBufferLimit() const noexcept {
@@ -1026,37 +1141,10 @@ Status PageManager::OpenOrCreateLsmFileLocked(uint64_t generation,
     }
     return Status::kSuccess;
   }
-  active_lsm_file_.reset();
-  lsm_fd_ = -1;
-  lsm_append_offset_ = 0;
-  auto handle = std::make_shared<ManagedLsmFile>(-1, generation);
-  const std::string path = LsmFilePath(generation);
-  const int fd = platform::OpenFile(path,
-                                    {.mode = platform::OpenMode::kReadWrite,
-                                     .create = true,
-                                     .truncate = truncate},
-                                    0644);
-  if (fd < 0) {
-    return StatusError(StatusCode::kIOError,
-                       "open failed on LSM file " + path + ": " +
-                           ::tinylamb::platform::StrError(errno));
-  }
-  handle->fd = fd;
-  std::error_code ec;
-  const auto fsize = std::filesystem::file_size(path, ec);
-  if (ec) {
-    return StatusError(StatusCode::kIOError,
-                       "stat failed on LSM file " + path + ": " + ec.message());
-  }
-  retained_lsm_files_[generation] = handle;
-  active_lsm_file_ = std::move(handle);
-  lsm_fd_ = fd;
-  lsm_generation_ = generation;
-  lsm_append_offset_ = fsize;
-  if (file_size_out != nullptr) {
-    *file_size_out = fsize;
-  }
-  return Status::kSuccess;
+  return OpenCompanionFileLocked(LsmFilePath(generation), generation, truncate,
+                                 "LSM", active_lsm_file_, retained_lsm_files_,
+                                 lsm_fd_, lsm_generation_, lsm_append_offset_,
+                                 file_size_out);
 }
 
 void PageManager::AccountTreeMemoryLocked(LsmTreeState& tree) noexcept {
@@ -1078,49 +1166,17 @@ void PageManager::AccountTreeMemoryLocked(LsmTreeState& tree) noexcept {
     return;
   }
   tree.accounted_bytes = target;
-  if (target > prev) {
-    const size_t delta = target - prev;
+  const bool increase = target > prev;
+  const size_t delta = increase ? (target - prev) : (prev - target);
+  if (increase) {
     total_lsm_mem_bytes_.fetch_add(delta, std::memory_order_relaxed);
-    if (!ProcessMemoryBudget::Global().TryReserveNoFault(
-            MemoryPoolKind::kStorage, delta, /*respect_soft_limit=*/false)) {
-      // T1835: ReserveEmergency is centrally capped; a rejected reserve
-      // stays real-but-untracked, so record untracked bytes separately and
-      // never refund them to the normal pool ledger on shrink.
-      if (ProcessMemoryBudget::Global().ReserveEmergency(
-              MemoryPoolKind::kStorage, delta)) {
-        tree.accounted_emergency_bytes += delta;
-        total_lsm_mem_emergency_bytes_.fetch_add(delta,
-                                                 std::memory_order_relaxed);
-      } else {
-        tree.accounted_untracked_bytes += delta;
-        total_lsm_mem_untracked_bytes_.fetch_add(delta,
-                                                 std::memory_order_relaxed);
-      }
-    }
   } else {
-    const size_t delta = prev - target;
     total_lsm_mem_bytes_.fetch_sub(delta, std::memory_order_relaxed);
-    const size_t em_rel = std::min(delta, tree.accounted_emergency_bytes);
-    if (em_rel > 0) {
-      tree.accounted_emergency_bytes -= em_rel;
-      total_lsm_mem_emergency_bytes_.fetch_sub(em_rel,
-                                               std::memory_order_relaxed);
-      ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
-                                                     em_rel);
-    }
-    const size_t rem_after_em = delta - em_rel;
-    const size_t untracked_rel =
-        std::min(rem_after_em, tree.accounted_untracked_bytes);
-    if (untracked_rel > 0) {
-      tree.accounted_untracked_bytes -= untracked_rel;
-      total_lsm_mem_untracked_bytes_.fetch_sub(untracked_rel,
-                                               std::memory_order_relaxed);
-    }
-    const size_t norm_rel = rem_after_em - untracked_rel;
-    if (norm_rel > 0) {
-      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage, norm_rel);
-    }
   }
+  AdjustStoragePoolAccounting(delta, increase, &tree.accounted_emergency_bytes,
+                              &total_lsm_mem_emergency_bytes_,
+                              &tree.accounted_untracked_bytes,
+                              &total_lsm_mem_untracked_bytes_);
 }
 
 void PageManager::ReleaseAllTreeMemoryLocked() noexcept {
@@ -1145,46 +1201,9 @@ void PageManager::ReleaseAllTreeMemoryLocked() noexcept {
   }
 }
 
-StatusOr<bool> PageManager::LsmLookupLiveLocked(const LsmTreeState& tree,
-                                                std::string_view key,
-                                                std::string* value_out,
-                                                bool ignore_pending_destroy,
-                                                bool* touched_disk_out) const {
-  if (touched_disk_out != nullptr) {
-    *touched_disk_out = false;
-  }
-  if (tree.destroyed && !ignore_pending_destroy) {
-    return false;
-  }
-  if (auto mit = tree.memtable.find(key); mit != tree.memtable.end()) {
-    if (mit->second.deleted) {
-      return false;
-    }
-    if (value_out != nullptr) {
-      *value_out = mit->second.value;
-    }
-    return true;
-  }
-  if (auto cit = tree.committed_mem.find(key);
-      cit != tree.committed_mem.end()) {
-    if (cit->second.deleted) {
-      return false;
-    }
-    if (value_out != nullptr) {
-      *value_out = cit->second.value;
-    }
-    return true;
-  }
-  if (auto iit = tree.immutable_mem.find(key);
-      iit != tree.immutable_mem.end()) {
-    if (iit->second.deleted) {
-      return false;
-    }
-    if (value_out != nullptr) {
-      *value_out = iit->second.value;
-    }
-    return true;
-  }
+StatusOr<std::optional<LsmRunEntry>> PageManager::LsmFindInSortedRunsLocked(
+    const LsmTreeState& tree, std::string_view key,
+    bool* touched_disk_out) const {
   const size_t cache_lim = EffectiveLsmBlockCacheLimit();
   for (const auto& run : std::ranges::reverse_view(tree.runs)) {
     auto bit =
@@ -1214,14 +1233,80 @@ StatusOr<bool> PageManager::LsmLookupLiveLocked(const LsmTreeState& tree,
       return Status::kCorrupt;
     }
     if (const LsmRunEntry* e = blk_or.Value()->Find(key)) {
-      if (e->deleted) {
-        return false;
-      }
-      if (value_out != nullptr) {
-        *value_out = e->value;
-      }
-      return true;
+      return std::optional<LsmRunEntry>(*e);
     }
+  }
+  return std::optional<LsmRunEntry>{};
+}
+
+namespace {
+
+bool ApplyMemMapLookup(const auto& mem_map, std::string_view key,
+                       std::string* value_out, lsn_t* lsn_out,
+                       bool* found_or_live, bool* deleted_out = nullptr) {
+  auto it = mem_map.find(key);
+  if (it == mem_map.end()) {
+    return false;
+  }
+  if (lsn_out != nullptr) {
+    *lsn_out = it->second.committed_lsn;
+  }
+  if (deleted_out != nullptr) {
+    *deleted_out = it->second.deleted;
+    if (value_out != nullptr) {
+      *value_out = it->second.value;
+    }
+    *found_or_live = true;
+    return true;
+  }
+  if (it->second.deleted) {
+    *found_or_live = false;
+    return true;
+  }
+  if (value_out != nullptr) {
+    *value_out = it->second.value;
+  }
+  *found_or_live = true;
+  return true;
+}
+
+}  // namespace
+
+StatusOr<bool> PageManager::LsmLookupLiveLocked(const LsmTreeState& tree,
+                                                std::string_view key,
+                                                std::string* value_out,
+                                                bool ignore_pending_destroy,
+                                                bool* touched_disk_out) const {
+  if (touched_disk_out != nullptr) {
+    *touched_disk_out = false;
+  }
+  if (tree.destroyed && !ignore_pending_destroy) {
+    return false;
+  }
+  if (auto mit = tree.memtable.find(key); mit != tree.memtable.end()) {
+    if (mit->second.deleted) {
+      return false;
+    }
+    if (value_out != nullptr) {
+      *value_out = mit->second.value;
+    }
+    return true;
+  }
+  bool live = false;
+  if (ApplyMemMapLookup(tree.committed_mem, key, value_out, nullptr, &live) ||
+      ApplyMemMapLookup(tree.immutable_mem, key, value_out, nullptr, &live)) {
+    return live;
+  }
+  ASSIGN_OR_RETURN(std::optional<LsmRunEntry>, hit,
+                   LsmFindInSortedRunsLocked(tree, key, touched_disk_out));
+  if (hit.has_value()) {
+    if (hit->deleted) {
+      return false;
+    }
+    if (value_out != nullptr) {
+      *value_out = hit->value;
+    }
+    return true;
   }
   return false;
 }
@@ -1236,69 +1321,24 @@ StatusOr<bool> PageManager::LsmLookupCommittedLocked(const LsmTreeState& tree,
     }
     return false;
   }
-  if (auto cit = tree.committed_mem.find(key);
-      cit != tree.committed_mem.end()) {
+  bool live = false;
+  if (ApplyMemMapLookup(tree.committed_mem, key, value_out, lsn_out, &live) ||
+      ApplyMemMapLookup(tree.immutable_mem, key, value_out, lsn_out, &live)) {
+    return live;
+  }
+  ASSIGN_OR_RETURN(std::optional<LsmRunEntry>, hit,
+                   LsmFindInSortedRunsLocked(tree, key, nullptr));
+  if (hit.has_value()) {
     if (lsn_out != nullptr) {
-      *lsn_out = cit->second.committed_lsn;
+      *lsn_out = hit->committed_lsn;
     }
-    if (cit->second.deleted) {
+    if (hit->deleted) {
       return false;
     }
     if (value_out != nullptr) {
-      *value_out = cit->second.value;
+      *value_out = hit->value;
     }
     return true;
-  }
-  if (auto iit = tree.immutable_mem.find(key);
-      iit != tree.immutable_mem.end()) {
-    if (lsn_out != nullptr) {
-      *lsn_out = iit->second.committed_lsn;
-    }
-    if (iit->second.deleted) {
-      return false;
-    }
-    if (value_out != nullptr) {
-      *value_out = iit->second.value;
-    }
-    return true;
-  }
-  const size_t cache_lim = EffectiveLsmBlockCacheLimit();
-  for (const auto& run : std::ranges::reverse_view(tree.runs)) {
-    auto bit =
-        std::lower_bound(run.blocks.begin(), run.blocks.end(), key,
-                         [](const LsmRunBlockMeta& b, std::string_view k) {
-                           return b.last_key < k;
-                         });
-    if (bit == run.blocks.end() || !bit->MayContain(key)) {
-      continue;
-    }
-    const auto bidx =
-        static_cast<uint32_t>(std::distance(run.blocks.begin(), bit));
-    const int run_fd =
-        run.file ? run.file->fd : lsm_fd_.load(std::memory_order_acquire);
-    StatusOr<std::shared_ptr<const DecodedLsmBlock>> blk_or =
-        lsm_cache_.GetOrLoad(run_fd, lsm_file_mu_, run.run_id, bidx, *bit,
-                             cache_lim, /*populate_cache=*/true);
-    if (!blk_or.HasValue()) {
-      return blk_or.GetStatus();
-    }
-    // GetOrLoad must never publish a null value, but a cache bug must not
-    // turn a lookup into a null dereference (#10872).
-    if (blk_or.Value() == nullptr) {
-      return Status::kCorrupt;
-    }
-    if (const LsmRunEntry* e = blk_or.Value()->Find(key)) {
-      if (lsn_out != nullptr) {
-        *lsn_out = e->committed_lsn;
-      }
-      if (e->deleted) {
-        return false;
-      }
-      if (value_out != nullptr) {
-        *value_out = e->value;
-      }
-      return true;
-    }
   }
   if (lsn_out != nullptr) {
     *lsn_out = 0;
@@ -1309,64 +1349,45 @@ StatusOr<bool> PageManager::LsmLookupCommittedLocked(const LsmTreeState& tree,
 StatusOr<bool> PageManager::LsmLookupCommittedBaselineLocked(
     const LsmTreeState& tree, std::string_view key, std::string* value_out,
     bool* deleted_out) const {
-  // Mirrors the committed-source half of the merged view exposed by
-  // OpenLsmScanCursor: newest committed source wins, tombstones included.
-  if (auto cit = tree.committed_mem.find(key);
-      cit != tree.committed_mem.end()) {
+  bool found = false;
+  if (ApplyMemMapLookup(tree.committed_mem, key, value_out, nullptr, &found,
+                        deleted_out) ||
+      ApplyMemMapLookup(tree.immutable_mem, key, value_out, nullptr, &found,
+                        deleted_out)) {
+    return found;
+  }
+  ASSIGN_OR_RETURN(std::optional<LsmRunEntry>, hit,
+                   LsmFindInSortedRunsLocked(tree, key, nullptr));
+  if (hit.has_value()) {
     if (value_out != nullptr) {
-      *value_out = cit->second.value;
+      *value_out = hit->value;
     }
     if (deleted_out != nullptr) {
-      *deleted_out = cit->second.deleted;
+      *deleted_out = hit->deleted;
     }
     return true;
-  }
-  if (auto iit = tree.immutable_mem.find(key);
-      iit != tree.immutable_mem.end()) {
-    if (value_out != nullptr) {
-      *value_out = iit->second.value;
-    }
-    if (deleted_out != nullptr) {
-      *deleted_out = iit->second.deleted;
-    }
-    return true;
-  }
-  const size_t cache_lim = EffectiveLsmBlockCacheLimit();
-  for (const auto& run : std::ranges::reverse_view(tree.runs)) {
-    auto bit =
-        std::lower_bound(run.blocks.begin(), run.blocks.end(), key,
-                         [](const LsmRunBlockMeta& b, std::string_view k) {
-                           return b.last_key < k;
-                         });
-    if (bit == run.blocks.end() || !bit->MayContain(key)) {
-      continue;
-    }
-    const auto bidx =
-        static_cast<uint32_t>(std::distance(run.blocks.begin(), bit));
-    const int run_fd =
-        run.file ? run.file->fd : lsm_fd_.load(std::memory_order_acquire);
-    StatusOr<std::shared_ptr<const DecodedLsmBlock>> blk_or =
-        lsm_cache_.GetOrLoad(run_fd, lsm_file_mu_, run.run_id, bidx, *bit,
-                             cache_lim, /*populate_cache=*/true);
-    if (!blk_or.HasValue()) {
-      return blk_or.GetStatus();
-    }
-    // GetOrLoad must never publish a null value, but a cache bug must not
-    // turn a lookup into a null dereference (#10872).
-    if (blk_or.Value() == nullptr) {
-      return Status::kCorrupt;
-    }
-    if (const LsmRunEntry* e = blk_or.Value()->Find(key)) {
-      if (value_out != nullptr) {
-        *value_out = e->value;
-      }
-      if (deleted_out != nullptr) {
-        *deleted_out = e->deleted;
-      }
-      return true;
-    }
   }
   return false;
+}
+
+void PageManager::TruncateLsmAppendTailLocked(
+    uint64_t append_start,
+    const std::shared_ptr<const ManagedLsmFile>& expected_file) const noexcept {
+  const int fd = lsm_fd_.load(std::memory_order_acquire);
+  if (fd < 0 ||
+      (expected_file != nullptr && active_lsm_file_ != expected_file)) {
+    return;
+  }
+  if (append_start <=
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
+      platform::Truncate(fd, static_cast<int64_t>(append_start)) == 0) {
+    lsm_append_offset_ = append_start;
+  } else {
+    int64_t file_size = 0;
+    if (platform::FileSize(fd, &file_size) == 0 && file_size >= 0) {
+      lsm_append_offset_ = static_cast<uint64_t>(file_size);
+    }
+  }
 }
 
 Status PageManager::FlushTreeCommittedMemToDisk(page_id_t /*tree_id*/,
@@ -1392,10 +1413,7 @@ Status PageManager::FlushTreeCommittedMemToDisk(page_id_t /*tree_id*/,
     const uint64_t target_gen = lsm_generation_ == 0 ? 1 : lsm_generation_;
     open_st = OpenOrCreateLsmFileLocked(target_gen, /*truncate=*/false);
   }
-  if (open_st != Status::kSuccess) {
-    // Roll the tree back under its own mutex only: `tree->mutex` may never be
-    // acquired while `lsm_file_mu_` is held (the canonical order is
-    // tree->mutex -> lsm_file_mu_, see docs/lock_order.md).
+  auto rollback_immutable_locked = [&]() {
     std::unique_lock tree_lk(tree->mutex);
     if (tree->destroy_epoch == epoch_snap) {
       tree->RestoreImmutableToCommittedLocked();
@@ -1404,6 +1422,9 @@ Status PageManager::FlushTreeCommittedMemToDisk(page_id_t /*tree_id*/,
     }
     tree->flushing_immutable = false;
     AccountTreeMemoryLocked(*tree);
+  };
+  if (open_st != Status::kSuccess) {
+    rollback_immutable_locked();
     return open_st;
   }
 
@@ -1447,28 +1468,10 @@ Status PageManager::FlushTreeCommittedMemToDisk(page_id_t /*tree_id*/,
   if (write_st != Status::kSuccess) {
     {
       std::scoped_lock file_lk(lsm_file_mu_);
-      const int fd = lsm_fd_.load(std::memory_order_acquire);
-      if (fd >= 0 &&
-          append_start <=
-              static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
-          platform::Truncate(fd, static_cast<int64_t>(append_start)) == 0) {
-        lsm_append_offset_ = append_start;
-      } else if (fd >= 0) {
-        int64_t file_size = 0;
-        if (platform::FileSize(fd, &file_size) == 0 && file_size >= 0) {
-          lsm_append_offset_ = static_cast<uint64_t>(file_size);
-        }
-      }
+      TruncateLsmAppendTailLocked(append_start, nullptr);
     }
     append_lk.unlock();
-    std::unique_lock tree_lk(tree->mutex);
-    if (tree->destroy_epoch == epoch_snap) {
-      tree->RestoreImmutableToCommittedLocked();
-    } else {
-      tree->ClearImmutableLocked();
-    }
-    tree->flushing_immutable = false;
-    AccountTreeMemoryLocked(*tree);
+    rollback_immutable_locked();
     return write_st;
   }
   LsmSortedRun flushed{
@@ -1500,19 +1503,8 @@ Status PageManager::FlushTreeCommittedMemToDisk(page_id_t /*tree_id*/,
   }
   if (!published) {
     std::scoped_lock file_lk(lsm_file_mu_);
-    const int fd = lsm_fd_.load(std::memory_order_acquire);
-    if (fd >= 0 && run_file && active_lsm_file_ == run_file &&
-        lsm_append_offset_ > append_start) {
-      if (append_start <=
-              static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
-          platform::Truncate(fd, static_cast<int64_t>(append_start)) == 0) {
-        lsm_append_offset_ = append_start;
-      } else {
-        int64_t file_size = 0;
-        if (platform::FileSize(fd, &file_size) == 0 && file_size >= 0) {
-          lsm_append_offset_ = static_cast<uint64_t>(file_size);
-        }
-      }
+    if (lsm_append_offset_ > append_start) {
+      TruncateLsmAppendTailLocked(append_start, run_file);
     }
   }
   append_lk.unlock();
@@ -1603,18 +1595,8 @@ Status PageManager::CompactTreeRunsToDisk(page_id_t /*tree_id*/,
                                  &out_blocks, &entry_count, &has_tombstones);
   const auto truncate_discarded_tail = [&]() {
     std::scoped_lock file_lk(lsm_file_mu_);
-    const int fd = lsm_fd_.load(std::memory_order_acquire);
-    if (fd >= 0 && run_file && active_lsm_file_ == run_file &&
-        append_start <=
-            static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
-        platform::Truncate(fd, static_cast<int64_t>(append_start)) == 0) {
-      lsm_append_offset_ = append_start;
-    } else if (fd >= 0) {
-      int64_t file_size = 0;
-      if (platform::FileSize(fd, &file_size) == 0 && file_size >= 0) {
-        lsm_append_offset_ = static_cast<uint64_t>(file_size);
-      }
-    }
+    TruncateLsmAppendTailLocked(append_start,
+                                run_file ? run_file : active_lsm_file_);
   };
   if (merge_st != Status::kSuccess) {
     truncate_discarded_tail();
@@ -1873,45 +1855,17 @@ void PageManager::AccountPageMemoryLocked(Page& p) noexcept {
     return;
   }
   p.accounted_bytes_ = target;
-  if (target > prev) {
-    const size_t delta = target - prev;
+  const bool increase = target > prev;
+  const size_t delta = increase ? (target - prev) : (prev - target);
+  if (increase) {
     resident_bytes_.fetch_add(delta, std::memory_order_relaxed);
-    if (!ProcessMemoryBudget::Global().TryReserveNoFault(
-            MemoryPoolKind::kStorage, delta, /*respect_soft_limit=*/false)) {
-      // T1835: pairing flag tracks granted reserves only; rejected emergency
-      // reserves stay real-but-untracked so they are skipped on release.
-      if (ProcessMemoryBudget::Global().ReserveEmergency(
-              MemoryPoolKind::kStorage, delta)) {
-        p.accounted_emergency_bytes_ += delta;
-        resident_emergency_bytes_.fetch_add(delta, std::memory_order_relaxed);
-      } else {
-        p.accounted_untracked_bytes_ += delta;
-        resident_untracked_bytes_.fetch_add(delta, std::memory_order_relaxed);
-      }
-    }
   } else {
-    const size_t delta = prev - target;
     resident_bytes_.fetch_sub(delta, std::memory_order_relaxed);
-    const size_t em_rel = std::min(delta, p.accounted_emergency_bytes_);
-    if (em_rel > 0) {
-      p.accounted_emergency_bytes_ -= em_rel;
-      resident_emergency_bytes_.fetch_sub(em_rel, std::memory_order_relaxed);
-      ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
-                                                     em_rel);
-    }
-    const size_t rem_after_em = delta - em_rel;
-    const size_t untracked_rel =
-        std::min(rem_after_em, p.accounted_untracked_bytes_);
-    if (untracked_rel > 0) {
-      p.accounted_untracked_bytes_ -= untracked_rel;
-      resident_untracked_bytes_.fetch_sub(untracked_rel,
-                                          std::memory_order_relaxed);
-    }
-    const size_t norm_rel = rem_after_em - untracked_rel;
-    if (norm_rel > 0) {
-      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage, norm_rel);
-    }
   }
+  AdjustStoragePoolAccounting(delta, increase, &p.accounted_emergency_bytes_,
+                              &resident_emergency_bytes_,
+                              &p.accounted_untracked_bytes_,
+                              &resident_untracked_bytes_);
 }
 
 void PageManager::ReleasePageMemoryOnEraseLocked(Page& p) noexcept {
@@ -1921,97 +1875,32 @@ void PageManager::ReleasePageMemoryOnEraseLocked(Page& p) noexcept {
   }
   p.accounted_bytes_ = 0;
   resident_bytes_.fetch_sub(prev, std::memory_order_relaxed);
-  const size_t em_rel = std::min(prev, p.accounted_emergency_bytes_);
-  if (em_rel > 0) {
-    p.accounted_emergency_bytes_ -= em_rel;
-    resident_emergency_bytes_.fetch_sub(em_rel, std::memory_order_relaxed);
-    ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
-                                                   em_rel);
-  }
-  const size_t rem_after_em = prev - em_rel;
-  const size_t untracked_rel =
-      std::min(rem_after_em, p.accounted_untracked_bytes_);
-  if (untracked_rel > 0) {
-    p.accounted_untracked_bytes_ -= untracked_rel;
-    resident_untracked_bytes_.fetch_sub(untracked_rel,
-                                        std::memory_order_relaxed);
-  }
-  const size_t norm_rel = rem_after_em - untracked_rel;
-  if (norm_rel > 0) {
-    ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage, norm_rel);
-  }
+  AdjustStoragePoolAccounting(
+      prev, /*increase=*/false, &p.accounted_emergency_bytes_,
+      &resident_emergency_bytes_, &p.accounted_untracked_bytes_,
+      &resident_untracked_bytes_);
 }
 
 void PageManager::AccountEvictedDirDeltaLocked(ssize_t bytes_delta) noexcept {
-  if (bytes_delta > 0) {
-    const auto add = static_cast<size_t>(bytes_delta);
-    if (!ProcessMemoryBudget::Global().TryReserveNoFault(
-            MemoryPoolKind::kStorage, add, /*respect_soft_limit=*/false)) {
-      // T1835: pairing flag tracks granted reserves only; rejected reserves
-      // are recorded as untracked and skipped on release.
-      if (ProcessMemoryBudget::Global().ReserveEmergency(
-              MemoryPoolKind::kStorage, add)) {
-        evicted_dir_emergency_bytes_ += add;
-      } else {
-        evicted_dir_untracked_bytes_ += add;
-      }
-    }
-  } else if (bytes_delta < 0) {
-    const auto sub = static_cast<size_t>(-bytes_delta);
-    const size_t em_rel = std::min(sub, evicted_dir_emergency_bytes_);
-    if (em_rel > 0) {
-      evicted_dir_emergency_bytes_ -= em_rel;
-      ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
-                                                     em_rel);
-    }
-    const size_t rem_after_em = sub - em_rel;
-    const size_t untracked_rel =
-        std::min(rem_after_em, evicted_dir_untracked_bytes_);
-    if (untracked_rel > 0) {
-      evicted_dir_untracked_bytes_ -= untracked_rel;
-    }
-    const size_t norm_rel = rem_after_em - untracked_rel;
-    if (norm_rel > 0) {
-      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage, norm_rel);
-    }
+  if (bytes_delta == 0) {
+    return;
   }
+  const bool increase = bytes_delta > 0;
+  const auto delta = static_cast<size_t>(increase ? bytes_delta : -bytes_delta);
+  AdjustStoragePoolAccounting(delta, increase, &evicted_dir_emergency_bytes_,
+                              nullptr, &evicted_dir_untracked_bytes_, nullptr);
 }
 
 void PageManager::ReleaseAllAccountedMemory() noexcept {
   const size_t bytes = resident_bytes_.exchange(0, std::memory_order_acq_rel);
-  const size_t em_bytes = std::min(
-      bytes, resident_emergency_bytes_.exchange(0, std::memory_order_acq_rel));
-  if (em_bytes > 0) {
-    ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
-                                                   em_bytes);
-  }
-  const size_t rem_after_em = bytes > em_bytes ? bytes - em_bytes : 0;
-  const size_t untracked_bytes = std::min(
-      rem_after_em,
-      resident_untracked_bytes_.exchange(0, std::memory_order_acq_rel));
-  const size_t norm_bytes =
-      rem_after_em > untracked_bytes ? rem_after_em - untracked_bytes : 0;
-  if (norm_bytes > 0) {
-    ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage, norm_bytes);
-  }
-  const size_t dir_bytes = evicted_pages_.Bytes();
-  const size_t dir_em = std::exchange(evicted_dir_emergency_bytes_, 0);
-  const size_t dir_em_rel = std::min(dir_bytes, dir_em);
-  if (dir_em_rel > 0) {
-    ProcessMemoryBudget::Global().ReleaseEmergency(MemoryPoolKind::kStorage,
-                                                   dir_em_rel);
-  }
-  const size_t dir_rem_after_em =
-      dir_bytes > dir_em_rel ? dir_bytes - dir_em_rel : 0;
-  const size_t dir_untracked = std::exchange(evicted_dir_untracked_bytes_, 0);
-  const size_t dir_untracked_rel = std::min(dir_rem_after_em, dir_untracked);
-  const size_t dir_norm_rel = dir_rem_after_em > dir_untracked_rel
-                                  ? dir_rem_after_em - dir_untracked_rel
-                                  : 0;
-  if (dir_norm_rel > 0) {
-    ProcessMemoryBudget::Global().Release(MemoryPoolKind::kStorage,
-                                          dir_norm_rel);
-  }
+  const size_t em_bytes =
+      resident_emergency_bytes_.exchange(0, std::memory_order_acq_rel);
+  const size_t untracked_bytes =
+      resident_untracked_bytes_.exchange(0, std::memory_order_acq_rel);
+  ReleaseDirectStoragePool(bytes, em_bytes, untracked_bytes);
+  ReleaseDirectStoragePool(evicted_pages_.Bytes(),
+                           std::exchange(evicted_dir_emergency_bytes_, 0),
+                           std::exchange(evicted_dir_untracked_bytes_, 0));
   evicted_pages_.Clear();
 }
 
@@ -2046,35 +1935,10 @@ Status PageManager::OpenOrCreateBlocksFileLocked(uint64_t generation,
     }
     return Status::kSuccess;
   }
-  CloseBlocksFileLocked();
-  auto handle = std::make_shared<ManagedBlockFile>(-1, generation);
-  const std::string path = BlocksFilePath(generation);
-  const int fd = platform::OpenFile(path,
-                                    {.mode = platform::OpenMode::kReadWrite,
-                                     .create = true,
-                                     .truncate = truncate},
-                                    0644);
-  if (fd < 0) {
-    return StatusError(StatusCode::kIOError,
-                       "open failed on blocks file " + path + ": " +
-                           std::string(::tinylamb::platform::StrError(errno)));
-  }
-  handle->fd = fd;
-  std::error_code ec;
-  const auto fsize = std::filesystem::file_size(path, ec);
-  if (ec) {
-    return StatusError(StatusCode::kIOError, "stat failed on blocks file " +
-                                                 path + ": " + ec.message());
-  }
-  retained_block_files_[generation] = handle;
-  active_block_file_ = std::move(handle);
-  blocks_fd_ = fd;
-  blocks_generation_ = generation;
-  blocks_append_offset_ = fsize;
-  if (file_size_out != nullptr) {
-    *file_size_out = fsize;
-  }
-  return Status::kSuccess;
+  return OpenCompanionFileLocked(
+      BlocksFilePath(generation), generation, truncate, "blocks",
+      active_block_file_, retained_block_files_, blocks_fd_, blocks_generation_,
+      blocks_append_offset_, file_size_out);
 }
 
 void PageManager::NoteCommitReflected(lsn_t commit_end) noexcept {
@@ -2525,13 +2389,10 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
           const size_t s_idx =
               (eviction_shard_cursor_ + s_step) & kBlockShardMask;
           BlockShard& shard = block_shards_[s_idx];
-          std::unique_lock<std::mutex> lk(shard.mu, std::defer_lock);
-          if (try_locks_only) {
-            if (!lk.try_lock()) {
-              continue;
-            }
-          } else {
-            lk.lock();
+          std::unique_lock<std::mutex> lk =
+              TryOrLockMutex(shard.mu, try_locks_only);
+          if (!lk.owns_lock()) {
+            continue;
           }
           const size_t qlen = shard.eviction_fifo.size();
           size_t inspected = 0;
@@ -2576,6 +2437,17 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
       lsn_t max_batch_lsn = 0;
       size_t clean_evicted_bytes = 0;
       bool any_committed_io = false;
+      auto finalize_evict_locked = [&](BlockShard& target_shard, auto cur_it,
+                                       page_id_t evict_pid, Page& target_page,
+                                       RowPage& target_rp,
+                                       const EvictedPageDesc& desc) {
+        target_rp.EvictPayloadsLocked();
+        target_page.SetEvicted(true);
+        ReleasePageMemoryOnEraseLocked(target_page);
+        AccountEvictedDirDeltaLocked(evicted_pages_.Set(evict_pid, desc));
+        evicted_page_count_.fetch_add(1, std::memory_order_relaxed);
+        target_shard.blocks.erase(cur_it);
+      };
 
       size_t batch_idx = 0;
       for (; batch_idx < batch_pages.size(); ++batch_idx) {
@@ -2609,14 +2481,11 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
           // Snapshot RowPage::disk_* under Page::Latch() -> shard.mu
           // (docs/lock_order.md) to synchronize with WriteFuzzyCheckpoint,
           // which updates rp.disk_* under shard.mu.
-          std::unique_lock<std::mutex> lk(shard.mu, std::defer_lock);
-          if (try_locks_only) {
-            if (!lk.try_lock()) {
-              retry_later.push_back(std::move(page_sp));
-              continue;
-            }
-          } else {
-            lk.lock();
+          std::unique_lock<std::mutex> lk =
+              TryOrLockMutex(shard.mu, try_locks_only);
+          if (!lk.owns_lock()) {
+            retry_later.push_back(std::move(page_sp));
+            continue;
           }
           disk_dirty = rp.disk_dirty_;
           disk_offset = rp.disk_offset_;
@@ -2626,15 +2495,11 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
               disk_offset != RowPage::kInvalidDiskOffset) {
             // Check generation liveness in strict lock order
             // Page::Latch() -> shard.mu -> blocks_meta_mu_ -> blocks_file_mu_.
-            std::unique_lock<std::mutex> meta_lk(blocks_meta_mu_,
-                                                 std::defer_lock);
-            if (try_locks_only) {
-              if (!meta_lk.try_lock()) {
-                retry_later.push_back(std::move(page_sp));
-                continue;
-              }
-            } else {
-              meta_lk.lock();
+            std::unique_lock<std::mutex> meta_lk =
+                TryOrLockMutex(blocks_meta_mu_, try_locks_only);
+            if (!meta_lk.owns_lock()) {
+              retry_later.push_back(std::move(page_sp));
+              continue;
             }
             bool gen_check_contended = false;
             bool gen_alive = false;
@@ -2666,12 +2531,7 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
                     .disk_length = disk_length,
                     .file_gen = disk_file_gen,
                 };
-                rp.EvictPayloadsLocked();
-                page_sp->SetEvicted(true);
-                ReleasePageMemoryOnEraseLocked(*page_sp);
-                AccountEvictedDirDeltaLocked(evicted_pages_.Set(pid, desc));
-                evicted_page_count_.fetch_add(1, std::memory_order_relaxed);
-                shard.blocks.erase(cur_it);
+                finalize_evict_locked(shard, cur_it, pid, *page_sp, rp, desc);
                 clean_evicted_bytes += before_b;
               }
               continue;
@@ -2726,10 +2586,9 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
         auto requeue_one = [&](const std::shared_ptr<Page>& sp) {
           const page_id_t pid = sp->PageID();
           BlockShard& shard = BlockShardFor(pid);
-          std::unique_lock<std::mutex> lk(shard.mu, std::defer_lock);
-          const bool locked =
-              try_locks_only ? lk.try_lock() : (lk.lock(), true);
-          if (locked) {
+          std::unique_lock<std::mutex> lk =
+              TryOrLockMutex(shard.mu, try_locks_only);
+          if (lk.owns_lock()) {
             if (auto it = shard.blocks.find(pid);
                 it != shard.blocks.end() && it->second.get() == sp.get()) {
               requeue_page_locked(shard, *sp);
@@ -2914,13 +2773,8 @@ Status PageManager::EvictBatch(size_t target_bytes, bool try_locks_only) {
                           1, std::memory_order_relaxed);
                       item.uncommitted_seg_id = kInvalidSpillSegmentId;
                     }
-                    rp.EvictPayloadsLocked();
-                    item.page->SetEvicted(true);
-                    ReleasePageMemoryOnEraseLocked(*item.page);
-                    AccountEvictedDirDeltaLocked(
-                        evicted_pages_.Set(item.pid, desc));
-                    evicted_page_count_.fetch_add(1, std::memory_order_relaxed);
-                    shard.blocks.erase(cur_it);
+                    finalize_evict_locked(shard, cur_it, item.pid, *item.page,
+                                          rp, desc);
                   }
                 }
               }
@@ -4084,6 +3938,7 @@ bool LiveInMemoryLocked(const LsmTreeState& tree, std::string_view key) {
   }
   return false;
 }
+
 }  // namespace
 
 Status PageManager::LsmInsertBatch(Transaction& txn, page_id_t tree_id,
@@ -4207,17 +4062,33 @@ Status PageManager::LsmInsertBatch(Transaction& txn, page_id_t tree_id,
   return Status::kSuccess;
 }
 
-Status PageManager::LsmUpdate(Transaction& txn, page_id_t tree_id,
-                              std::string_view key, std::string_view value) {
+void PageManager::RecordLsmMemtableMutationLocked(
+    LsmTreeState& tree, std::string_view key, lsn_t lsn, txn_id_t owner,
+    std::optional<std::string_view> value) {
+  tree.MutateMemtableEntryLocked(key, [&](LsmTreeState::MemEntry& entry) {
+    if (value.has_value()) {
+      entry.value.assign(value->data(), value->size());
+      entry.deleted = false;
+    } else {
+      entry.value.clear();
+      entry.deleted = true;
+    }
+    entry.generation = tree.next_generation++;
+    entry.write_lsn = lsn;
+    entry.uncommitted_owners.push_back(owner);
+  });
+  ++tree.active_uncommitted_ops;
+  AccountTreeMemoryLocked(tree);
+}
+
+Status PageManager::LsmMutateExisting(Transaction& txn, page_id_t tree_id,
+                                      std::string_view key,
+                                      std::optional<std::string_view> new_val) {
   LsmTreeState* tree = nullptr;
   {
     std::scoped_lock lk(trees_mu_);
     tree = GetOrCreateTreeLocked(tree_id);
   }
-  // P3834/386: two-phase probe (see LsmInsert).  The WAL record embeds the
-  // pre-image, so after an epoch move the probe MUST be re-run under the
-  // exclusive latch and the WAL written from the revalidated value; the
-  // log stays inside the exclusive section exactly like the old code.
   std::string existing;
   uint64_t epoch = 0;
   {
@@ -4237,56 +4108,21 @@ Status PageManager::LsmUpdate(Transaction& txn, page_id_t tree_id,
   }
   ASSIGN_OR_RETURN(
       lsn_t, lsn,
-      txn.LsmPutLog(tree_id, key, value, existing, /*had_prev=*/true));
-  tree->MutateMemtableEntryLocked(key, [&](LsmTreeState::MemEntry& entry) {
-    entry.value.assign(value.data(), value.size());
-    entry.deleted = false;
-    entry.generation = tree->next_generation++;
-    entry.write_lsn = lsn;
-    entry.uncommitted_owners.push_back(txn.ID());
-  });
-  ++tree->active_uncommitted_ops;
-  AccountTreeMemoryLocked(*tree);
+      new_val.has_value()
+          ? txn.LsmPutLog(tree_id, key, *new_val, existing, /*had_prev=*/true)
+          : txn.LsmDeleteLog(tree_id, key, existing));
+  RecordLsmMemtableMutationLocked(*tree, key, lsn, txn.ID(), new_val);
   return Status::kSuccess;
+}
+
+Status PageManager::LsmUpdate(Transaction& txn, page_id_t tree_id,
+                              std::string_view key, std::string_view value) {
+  return LsmMutateExisting(txn, tree_id, key, value);
 }
 
 Status PageManager::LsmDelete(Transaction& txn, page_id_t tree_id,
                               std::string_view key) {
-  LsmTreeState* tree = nullptr;
-  {
-    std::scoped_lock lk(trees_mu_);
-    tree = GetOrCreateTreeLocked(tree_id);
-  }
-  // P3834/386: two-phase probe; the WAL pre-image is written from the
-  // revalidated value (see LsmUpdate).
-  std::string existing;
-  uint64_t epoch = 0;
-  {
-    std::shared_lock tree_lk(tree->mutex);
-    ASSIGN_OR_RETURN(bool, found, LsmLookupLiveLocked(*tree, key, &existing));
-    if (!found) {
-      return Status::kNotExists;
-    }
-    epoch = tree->next_generation;
-  }
-  std::unique_lock tree_lk(tree->mutex);
-  if (tree->next_generation != epoch) {
-    ASSIGN_OR_RETURN(bool, found, LsmLookupLiveLocked(*tree, key, &existing));
-    if (!found) {
-      return Status::kNotExists;
-    }
-  }
-  ASSIGN_OR_RETURN(lsn_t, lsn, txn.LsmDeleteLog(tree_id, key, existing));
-  tree->MutateMemtableEntryLocked(key, [&](LsmTreeState::MemEntry& entry) {
-    entry.value.clear();
-    entry.deleted = true;
-    entry.generation = tree->next_generation++;
-    entry.write_lsn = lsn;
-    entry.uncommitted_owners.push_back(txn.ID());
-  });
-  ++tree->active_uncommitted_ops;
-  AccountTreeMemoryLocked(*tree);
-  return Status::kSuccess;
+  return LsmMutateExisting(txn, tree_id, key, std::nullopt);
 }
 
 StatusOr<std::string> PageManager::LsmRead(page_id_t tree_id,
@@ -5047,6 +4883,72 @@ void PageManager::BeginTransactionCommit(txn_id_t txn_id) {
   }
 }
 
+Status PageManager::ApplyCommittedLsmPutOrDeleteLocked(LsmTreeState& tree,
+                                                       const LogRecord& r,
+                                                       lsn_t effective_lsn,
+                                                       bool is_replay,
+                                                       bool* applied_out) {
+  if (effective_lsn < tree.committed_destroy_lsn) {
+    return Status::kSuccess;
+  }
+  if (applied_out != nullptr) {
+    *applied_out = true;
+  }
+  const bool is_delete = r.type == LogType::kLsmDelete;
+  if (!is_delete) {
+    if (is_replay) {
+      tree.destroyed = false;
+    }
+    tree.committed_destroyed = false;
+  }
+  lsn_t existing_lsn = 0;
+  std::string committed_val;
+  ASSIGN_OR_RETURN(
+      bool, committed_found,
+      LsmLookupCommittedLocked(tree, r.key, &committed_val, &existing_lsn));
+  bool committed_del = !committed_found;
+  const bool before_del = !is_delete && !r.lsm_had_prev;
+  const std::string_view before_bytes =
+      before_del ? std::string_view{} : std::string_view(r.undo_data);
+  const std::string_view after_bytes =
+      is_delete ? std::string_view{} : std::string_view(r.redo_data);
+  if (TryApplyIndexListDelta(r.key, before_bytes, before_del, after_bytes,
+                             is_delete, &committed_val, &committed_del)) {
+    tree.SetCommittedEntryLocked(
+        r.key, LsmTreeState::CommittedEntry{
+                   .value = std::move(committed_val),
+                   .deleted = committed_del,
+                   .committed_lsn = std::max(effective_lsn, existing_lsn),
+               });
+  } else if (effective_lsn >= existing_lsn) {
+    tree.SetCommittedEntryLocked(
+        r.key, LsmTreeState::CommittedEntry{
+                   .value = is_delete ? std::string() : r.redo_data,
+                   .deleted = is_delete,
+                   .committed_lsn = effective_lsn,
+               });
+  }
+  return Status::kSuccess;
+}
+
+void PageManager::ApplyCommittedLsmDestroyLocked(LsmTreeState& tree,
+                                                 lsn_t effective_lsn,
+                                                 bool is_replay) {
+  if (effective_lsn < tree.committed_destroy_lsn) {
+    return;
+  }
+  ++tree.destroy_epoch;
+  if (is_replay) {
+    tree.destroyed = true;
+  }
+  tree.committed_destroyed = true;
+  tree.committed_destroy_lsn = effective_lsn;
+  for (const LsmSortedRun& old_r : tree.runs) {
+    lsm_cache_.InvalidateRun(old_r.run_id);
+  }
+  tree.ClearAllEntriesLocked();
+}
+
 Status PageManager::ApplyTransactionCommitRecord(
     txn_id_t txn_id, lsn_t commit_lsn, const LogRecord& r,
     TransactionCommitState* state) {
@@ -5226,27 +5128,15 @@ Status PageManager::ApplyTransactionCommitRecord(
           }));
       break;
     }
-    case LogType::kSetRowPageNext: {
-      RETURN_IF_FAIL(with_committed_page(
-          r.pid, /*track_max_pid=*/false, [&](BlockShard&, Page& page, bool) {
-            RowPage& rp = page.body.row_page;
-            if (rec_lsn >= rp.committed_link_lsn_) {
-              rp.committed_next_page_id_ = r.redo_pid;
-              rp.committed_link_lsn_ = rec_lsn;
-              rp.committed_max_lsn_ = std::max(rp.committed_max_lsn_, rec_lsn);
-              rp.disk_dirty_ = true;
-              ++rp.committed_seq_;
-            }
-            page.SetPageLSN(std::max(page.PageLSN(), rec_lsn));
-          }));
-      break;
-    }
+    case LogType::kSetRowPageNext:
     case LogType::kSetRowPagePrev: {
+      const bool is_next = r.type == LogType::kSetRowPageNext;
       RETURN_IF_FAIL(with_committed_page(
           r.pid, /*track_max_pid=*/false, [&](BlockShard&, Page& page, bool) {
             RowPage& rp = page.body.row_page;
             if (rec_lsn >= rp.committed_link_lsn_) {
-              rp.committed_prev_page_id_ = r.redo_pid;
+              (is_next ? rp.committed_next_page_id_
+                       : rp.committed_prev_page_id_) = r.redo_pid;
               rp.committed_link_lsn_ = rec_lsn;
               rp.committed_max_lsn_ = std::max(rp.committed_max_lsn_, rec_lsn);
               rp.disk_dirty_ = true;
@@ -5258,7 +5148,6 @@ Status PageManager::ApplyTransactionCommitRecord(
     }
     case LogType::kLsmPut:
     case LogType::kLsmDelete: {
-      const bool is_delete = r.type == LogType::kLsmDelete;
       LsmTreeState* tree = nullptr;
       {
         std::scoped_lock lk(trees_mu_);
@@ -5267,46 +5156,8 @@ Status PageManager::ApplyTransactionCommitRecord(
       bool applied_committed = false;
       {
         std::unique_lock tree_lk(tree->mutex);
-        if (rec_lsn >= tree->committed_destroy_lsn) {
-          applied_committed = true;
-          if (!is_delete) {
-            tree->committed_destroyed = false;
-          }
-          lsn_t existing_lsn = 0;
-          std::string committed_val;
-          ASSIGN_OR_RETURN(bool, committed_found,
-                           LsmLookupCommittedLocked(
-                               *tree, r.key, &committed_val, &existing_lsn));
-          bool committed_del = !committed_found;
-          const bool before_del = !is_delete && !r.lsm_had_prev;
-          const std::string_view before_bytes =
-              before_del ? std::string_view{} : std::string_view(r.undo_data);
-          const std::string_view after_bytes =
-              is_delete ? std::string_view{} : std::string_view(r.redo_data);
-          // Multi-value index lists can be mutated concurrently by disjoint
-          // transactions on the same secondary-index key; a later-logged
-          // transaction may commit first and advance existing_lsn above an
-          // earlier-logged transaction's rec_lsn. Always merge index-list
-          // deltas regardless of existing_lsn so out-of-order commits neither
-          // drop an insert nor leave a deleted RowPosition behind.
-          if (TryApplyIndexListDelta(r.key, before_bytes, before_del,
-                                     after_bytes, is_delete, &committed_val,
-                                     &committed_del)) {
-            tree->SetCommittedEntryLocked(
-                r.key, LsmTreeState::CommittedEntry{
-                           .value = std::move(committed_val),
-                           .deleted = committed_del,
-                           .committed_lsn = std::max(rec_lsn, existing_lsn),
-                       });
-          } else if (rec_lsn >= existing_lsn) {
-            tree->SetCommittedEntryLocked(
-                r.key, LsmTreeState::CommittedEntry{
-                           .value = is_delete ? std::string() : r.redo_data,
-                           .deleted = is_delete,
-                           .committed_lsn = rec_lsn,
-                       });
-          }
-        }
+        RETURN_IF_FAIL(ApplyCommittedLsmPutOrDeleteLocked(
+            *tree, r, rec_lsn, /*is_replay=*/false, &applied_committed));
         tree->UpdateOrEraseMemtableEntryLocked(
             r.key, [&](LsmTreeState::MemEntry& me) {
               RemoveOneOwnerFromFront(&me.uncommitted_owners, txn_id);
@@ -5331,15 +5182,7 @@ Status PageManager::ApplyTransactionCommitRecord(
       }
       if (tree != nullptr) {
         std::unique_lock tree_lk(tree->mutex);
-        if (rec_lsn >= tree->committed_destroy_lsn) {
-          ++tree->destroy_epoch;
-          tree->committed_destroyed = true;
-          tree->committed_destroy_lsn = rec_lsn;
-          for (const LsmSortedRun& old_r : tree->runs) {
-            lsm_cache_.InvalidateRun(old_r.run_id);
-          }
-          tree->ClearAllEntriesLocked();
-        }
+        ApplyCommittedLsmDestroyLocked(*tree, rec_lsn, /*is_replay=*/false);
         if (tree->destroyed_by_txn == txn_id) {
           tree->destroyed_by_txn = 0;
         }
@@ -5500,10 +5343,7 @@ Status PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
       if (p == nullptr) {
         return Status::kSuccess;
       }
-      std::unique_lock<std::shared_mutex> page_lk;
-      if (!p->IsExclusivelyOwnedByCurrentThread()) {
-        page_lk = std::unique_lock(*p->Latch());
-      }
+      std::unique_lock<std::shared_mutex> page_lk = LockPageIfNotOwned(*p);
       std::scoped_lock lk(shard.mu);
       auto bit = shard.blocks.find(pid);
       if (bit == shard.blocks.end() || bit->second != p || p->IsEvicted()) {
@@ -5532,19 +5372,15 @@ Status PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
         RestoreAbortedRow(page.body.row_page, r.slot, r.undo_data);
       });
     }
-    case LogType::kSetRowPageNext: {
-      const Status s = with_resident_page_locked(r.pid, [&](Page& page) {
-        page.body.row_page.SetNextPageImpl(r.undo_pid);
-        ++page.body.row_page.live_seq_;
-      });
-      if (s == Status::kSuccess) {
-        NoteRowChainChange();
-      }
-      return s;
-    }
+    case LogType::kSetRowPageNext:
     case LogType::kSetRowPagePrev: {
+      const bool is_next = r.type == LogType::kSetRowPageNext;
       const Status s = with_resident_page_locked(r.pid, [&](Page& page) {
-        page.body.row_page.SetPrevPageImpl(r.undo_pid);
+        if (is_next) {
+          page.body.row_page.SetNextPageImpl(r.undo_pid);
+        } else {
+          page.body.row_page.SetPrevPageImpl(r.undo_pid);
+        }
         ++page.body.row_page.live_seq_;
       });
       if (s == Status::kSuccess) {
@@ -5555,6 +5391,24 @@ Status PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
     case LogType::kSystemAllocPage: {
       uint64_t seg_to_drop = kInvalidSpillSegmentId;
       BlockShard& shard = BlockShardFor(r.pid);
+      auto finish_alloc_abort_locked = [&](bool has_resident) {
+        if (!has_resident) {
+          if (const EvictedPageDesc* found = evicted_pages_.Find(r.pid);
+              found != nullptr && !found->HasCommittedDiskBlock()) {
+            const auto [erased, dir_delta] = evicted_pages_.Erase(r.pid);
+            if (erased) {
+              evicted_page_count_.fetch_sub(1, std::memory_order_relaxed);
+              AccountEvictedDirDeltaLocked(dir_delta);
+            }
+          }
+        }
+        if (const auto uit = uncommitted_spills_.find(r.pid);
+            uit != uncommitted_spills_.end()) {
+          seg_to_drop = uit->second;
+          uncommitted_spills_.erase(uit);
+        }
+        free_ids_.Insert(r.pid);
+      };
       while (true) {
         std::shared_ptr<Page> page_sp;
         {
@@ -5565,36 +5419,23 @@ Status PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
             page_sp = bit->second;
           } else {
             std::scoped_lock meta_lk(blocks_meta_mu_);
-            if (bit != shard.blocks.end() && bit->second != nullptr) {
+            const bool has_resident =
+                bit != shard.blocks.end() && bit->second != nullptr;
+            if (has_resident) {
               if (bit->second->IsEvicted()) {
                 evicted_page_count_.fetch_sub(1, std::memory_order_relaxed);
               }
               ReleasePageMemoryOnEraseLocked(*bit->second);
               shard.blocks.erase(bit);
-            } else if (const EvictedPageDesc* found =
-                           evicted_pages_.Find(r.pid);
-                       found != nullptr && !found->HasCommittedDiskBlock()) {
-              const auto [erased, dir_delta] = evicted_pages_.Erase(r.pid);
-              if (erased) {
-                evicted_page_count_.fetch_sub(1, std::memory_order_relaxed);
-                AccountEvictedDirDeltaLocked(dir_delta);
-              }
             }
-            if (const auto uit = uncommitted_spills_.find(r.pid);
-                uit != uncommitted_spills_.end()) {
-              seg_to_drop = uit->second;
-              uncommitted_spills_.erase(uit);
-            }
-            free_ids_.Insert(r.pid);
+            finish_alloc_abort_locked(/*has_resident=*/has_resident);
             break;
           }
         }
         const bool caller_owns_page =
             page_sp->IsExclusivelyOwnedByCurrentThread();
-        std::unique_lock<std::shared_mutex> page_lk;
-        if (!caller_owns_page) {
-          page_lk = std::unique_lock(*page_sp->Latch());
-        }
+        std::unique_lock<std::shared_mutex> page_lk =
+            LockPageIfNotOwned(*page_sp);
         std::scoped_lock lk(shard.mu);
         std::scoped_lock meta_lk(blocks_meta_mu_);
         auto bit = shard.blocks.find(r.pid);
@@ -5602,7 +5443,9 @@ Status PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
             bit->second != page_sp) {
           continue;
         }
-        if (bit != shard.blocks.end() && bit->second == page_sp) {
+        const bool has_resident =
+            bit != shard.blocks.end() && bit->second == page_sp;
+        if (has_resident) {
           if (page_sp->IsEvicted()) {
             evicted_page_count_.fetch_sub(1, std::memory_order_relaxed);
           }
@@ -5611,20 +5454,8 @@ Status PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
             page_sp->SetExclusiveOwner(std::this_thread::get_id());
           }
           AccountPageMemoryLocked(*page_sp);
-        } else if (const EvictedPageDesc* found = evicted_pages_.Find(r.pid);
-                   found != nullptr && !found->HasCommittedDiskBlock()) {
-          const auto [erased, dir_delta] = evicted_pages_.Erase(r.pid);
-          if (erased) {
-            evicted_page_count_.fetch_sub(1, std::memory_order_relaxed);
-            AccountEvictedDirDeltaLocked(dir_delta);
-          }
         }
-        if (const auto uit = uncommitted_spills_.find(r.pid);
-            uit != uncommitted_spills_.end()) {
-          seg_to_drop = uit->second;
-          uncommitted_spills_.erase(uit);
-        }
-        free_ids_.Insert(r.pid);
+        finish_alloc_abort_locked(/*has_resident=*/has_resident);
         break;
       }
       DropUncommittedSpillSegment(seg_to_drop);
@@ -5641,10 +5472,7 @@ Status PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
         if (p == nullptr) {
           break;
         }
-        std::unique_lock<std::shared_mutex> page_lk;
-        if (!p->IsExclusivelyOwnedByCurrentThread()) {
-          page_lk = std::unique_lock(*p->Latch());
-        }
+        std::unique_lock<std::shared_mutex> page_lk = LockPageIfNotOwned(*p);
         std::scoped_lock lk(shard.mu);
         auto bit = shard.blocks.find(r.pid);
         if (bit == shard.blocks.end() || bit->second != p) {
@@ -6028,21 +5856,7 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
     }
   };
   bool checkpoint_committed = false;
-  struct CheckpointCleanupGuard {
-    std::function<void()> fn;
-    explicit CheckpointCleanupGuard(std::function<void()> f)
-        : fn(std::move(f)) {}
-    CheckpointCleanupGuard(const CheckpointCleanupGuard&) = delete;
-    CheckpointCleanupGuard& operator=(const CheckpointCleanupGuard&) = delete;
-    CheckpointCleanupGuard(CheckpointCleanupGuard&&) = delete;
-    CheckpointCleanupGuard& operator=(CheckpointCleanupGuard&&) = delete;
-    ~CheckpointCleanupGuard() {
-      if (fn) {
-        fn();
-      }
-    }
-  };
-  CheckpointCleanupGuard lsm_cleanup_guard([&]() {
+  ScopeExit lsm_cleanup_guard([&]() {
     if (!checkpoint_committed) {
       cleanup_compacted_lsm();
     }
@@ -6254,7 +6068,7 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
       std::filesystem::remove(BlocksFilePath(target_blocks_gen), ec);
     }
   };
-  CheckpointCleanupGuard blocks_cleanup_guard{[&]() {
+  ScopeExit blocks_cleanup_guard{[&]() {
     if (!checkpoint_committed) {
       close_compacted_on_err();
     }
@@ -6306,7 +6120,7 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
                        "open failed on checkpoint temp: " +
                            std::string(::tinylamb::platform::StrError(errno)));
   }
-  CheckpointCleanupGuard tmp_cleanup_guard{[&]() {
+  ScopeExit tmp_cleanup_guard{[&]() {
     if (!checkpoint_committed && tmp_fd >= 0) {
       platform::CloseFile(tmp_fd);
       tmp_fd = -1;
@@ -6329,48 +6143,25 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
   const uint32_t has_lsm_flag = use_lsm_disk ? 1U : 0U;
 
   BufferedCheckpointWriter writer(tmp_fd);
-  Status write_status = Status::kSuccess;
-  write_status =
-      writer.Append(kFuzzyCheckpointMagic.data(), kFuzzyCheckpointMagic.size());
-  if (write_status == Status::kSuccess) {
-    write_status = writer.AppendU32(kFuzzyCheckpointVersion);
-  }
-  if (write_status == Status::kSuccess) {
-    write_status = writer.AppendU64(replay_start_lsn);
-  }
-  if (write_status == Status::kSuccess) {
-    write_status = writer.AppendU64(persisted_max_txn);
-  }
-  if (write_status == Status::kSuccess) {
-    write_status = writer.AppendU32(has_blocks_flag);
-  }
-  if (write_status == Status::kSuccess) {
-    write_status =
-        writer.AppendU64(has_blocks_flag != 0U ? target_blocks_gen : 0ULL);
-  }
-  if (write_status == Status::kSuccess) {
-    write_status = writer.AppendU32(has_lsm_flag);
-  }
-  if (write_status == Status::kSuccess) {
-    write_status = writer.AppendU64(target_lsm_gen);
-  }
-  if (write_status == Status::kSuccess) {
-    write_status = writer.AppendU64(max_pid_snap);
-  }
-  if (write_status == Status::kSuccess) {
-    write_status =
-        writer.AppendU32(static_cast<uint32_t>(free_ranges_snap.size()));
-  }
+  writer.Append(kFuzzyCheckpointMagic.data(), kFuzzyCheckpointMagic.size());
+  writer.AppendU32(kFuzzyCheckpointVersion);
+  writer.AppendU64(replay_start_lsn);
+  writer.AppendU64(persisted_max_txn);
+  writer.AppendU32(has_blocks_flag);
+  writer.AppendU64(has_blocks_flag != 0U ? target_blocks_gen : 0ULL);
+  writer.AppendU32(has_lsm_flag);
+  writer.AppendU64(target_lsm_gen);
+  writer.AppendU64(max_pid_snap);
+  writer.AppendU32(static_cast<uint32_t>(free_ranges_snap.size()));
   for (const auto& [lo, hi] : free_ranges_snap) {
-    if (write_status != Status::kSuccess) {
+    if (writer.GetStatus() != Status::kSuccess) {
       break;
     }
-    write_status = writer.AppendU64(lo);
-    if (write_status == Status::kSuccess) {
-      write_status = writer.AppendU64(hi);
-    }
+    writer.AppendU64(lo);
+    writer.AppendU64(hi);
   }
   free_ranges_snap.clear();
+  Status write_status = writer.GetStatus();
 
   // Stream pages in bounded batches of up to 256 ascending page IDs.
   struct BatchItem {
@@ -6664,37 +6455,40 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
       return Status::kSuccess;
     };
 
+    auto append_compacted_evicted = [&](page_id_t pid,
+                                        const EvictedPageDesc& ev_desc,
+                                        bool flush_if_full) -> Status {
+      std::shared_ptr<const ManagedBlockFile> bf =
+          GetBlockFileHandle(ev_desc.file_gen);
+      if (bf == nullptr) {
+        return Status::kIOError;
+      }
+      std::string raw(ev_desc.disk_length, '\0');
+      RETURN_IF_FAIL(PreadAllFd(bf->fd, raw.data(), ev_desc.disk_length,
+                                ev_desc.disk_offset));
+      const uint64_t new_off = compacted_write_off + compacted_io_buf.size();
+      compacted_io_buf.append(raw);
+      out_records.push_back(PendingBlockWrite{
+          .pid = pid,
+          .disk_length = ev_desc.disk_length,
+          .disk_offset = new_off,
+          .has_src_desc = true,
+          .src_desc = ev_desc,
+      });
+      if (flush_if_full &&
+          compacted_io_buf.size() >= kEvictionBatchTargetBytes) {
+        return flush_compacted_buf();
+      }
+      return Status::kSuccess;
+    };
+
     for (BatchItem& item : batch) {
       if (item.is_evicted) {
         if (compacted_blocks) {
-          std::shared_ptr<const ManagedBlockFile> bf =
-              GetBlockFileHandle(item.ev_desc.file_gen);
-          if (bf == nullptr) {
-            write_status = Status::kIOError;
-            break;
-          }
-          std::string raw(item.ev_desc.disk_length, '\0');
-          write_status =
-              PreadAllFd(bf->fd, raw.data(), item.ev_desc.disk_length,
-                         item.ev_desc.disk_offset);
+          write_status = append_compacted_evicted(item.pid, item.ev_desc,
+                                                  /*flush_if_full=*/true);
           if (write_status != Status::kSuccess) {
             break;
-          }
-          const uint64_t new_off =
-              compacted_write_off + compacted_io_buf.size();
-          compacted_io_buf.append(raw);
-          out_records.push_back(PendingBlockWrite{
-              .pid = item.pid,
-              .disk_length = item.ev_desc.disk_length,
-              .disk_offset = new_off,
-              .has_src_desc = true,
-              .src_desc = item.ev_desc,
-          });
-          if (compacted_io_buf.size() >= kEvictionBatchTargetBytes) {
-            write_status = flush_compacted_buf();
-            if (write_status != Status::kSuccess) {
-              break;
-            }
           }
         } else {
           if (!use_disk_blocks) {
@@ -6873,35 +6667,13 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
           out_records.size() <= batch.size()) {
         // Handle the race branch above if item became evicted under blocks_mu_.
         if (out_records.empty() || out_records.back().pid != item.pid) {
-          if (compacted_blocks) {
-            std::shared_ptr<const ManagedBlockFile> bf =
-                GetBlockFileHandle(item.ev_desc.file_gen);
-            if (bf == nullptr) {
-              write_status = Status::kIOError;
-              break;
-            }
-            std::string raw(item.ev_desc.disk_length, '\0');
-            write_status =
-                PreadAllFd(bf->fd, raw.data(), item.ev_desc.disk_length,
-                           item.ev_desc.disk_offset);
-            if (write_status != Status::kSuccess) {
-              break;
-            }
-            const uint64_t new_off =
-                compacted_write_off + compacted_io_buf.size();
-            compacted_io_buf.append(raw);
-            out_records.push_back(PendingBlockWrite{
-                .pid = item.pid,
-                .disk_length = item.ev_desc.disk_length,
-                .disk_offset = new_off,
-                .has_src_desc = true,
-                .src_desc = item.ev_desc,
-            });
-          } else {
-            write_status = copy_evicted_to_target_gen(item.pid, item.ev_desc);
-            if (write_status != Status::kSuccess) {
-              break;
-            }
+          write_status =
+              compacted_blocks
+                  ? append_compacted_evicted(item.pid, item.ev_desc,
+                                             /*flush_if_full=*/false)
+                  : copy_evicted_to_target_gen(item.pid, item.ev_desc);
+          if (write_status != Status::kSuccess) {
+            break;
           }
         }
       }
@@ -6992,8 +6764,7 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
     }
 
     if (write_status == Status::kSuccess && !out_records.empty()) {
-      write_status =
-          writer.AppendU32(static_cast<uint32_t>(out_records.size()));
+      writer.AppendU32(static_cast<uint32_t>(out_records.size()));
       for (const PendingBlockWrite& rec : out_records) {
         if (compacted_blocks && !rec.is_stub) {
           checkpoint_disk_fixups.push_back(CheckpointDiskFixup{
@@ -7014,30 +6785,16 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
         if (write_status != Status::kSuccess) {
           break;
         }
-        write_status = writer.AppendU64(rec.pid);
-        if (write_status != Status::kSuccess) {
-          break;
-        }
+        writer.AppendU64(rec.pid);
         if (rec.is_stub) {
-          write_status =
-              writer.AppendU32(kColumnarStubSlotTag | rec.columnar_rows);
-          if (write_status == Status::kSuccess) {
-            write_status = writer.AppendU64(rec.prev_pid);
-          }
-          if (write_status == Status::kSuccess) {
-            write_status = writer.AppendU64(rec.next_pid);
-          }
-          if (write_status == Status::kSuccess) {
-            write_status = writer.AppendU64(rec.link_lsn);
-          }
+          writer.AppendU32(kColumnarStubSlotTag | rec.columnar_rows);
+          writer.AppendU64(rec.prev_pid);
+          writer.AppendU64(rec.next_pid);
+          writer.AppendU64(rec.link_lsn);
         } else if (use_disk_blocks) {
-          write_status = writer.AppendU32(kDiskBackedSlotTag);
-          if (write_status == Status::kSuccess) {
-            write_status = writer.AppendU64(rec.disk_offset);
-          }
-          if (write_status == Status::kSuccess) {
-            write_status = writer.AppendU32(rec.disk_length);
-          }
+          writer.AppendU32(kDiskBackedSlotTag);
+          writer.AppendU64(rec.disk_offset);
+          writer.AppendU32(rec.disk_length);
         } else {
           inline_page.clear();
           bool emitted_or_missing = false;
@@ -7127,14 +6884,22 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
             AppendU64(&inline_page, rec.link_lsn);
           }
           // Append may flush a full checkpoint buffer to disk.
-          write_status = writer.Append(inline_page.data(), inline_page.size());
+          writer.Append(inline_page.data(), inline_page.size());
         }
+        if (writer.GetStatus() != Status::kSuccess) {
+          write_status = writer.GetStatus();
+          break;
+        }
+      }
+      if (write_status == Status::kSuccess) {
+        write_status = writer.GetStatus();
       }
     }
   }
 
   if (write_status == Status::kSuccess) {
-    write_status = writer.AppendU32(0U);  // End-of-pages batch sentinel.
+    writer.AppendU32(0U);  // End-of-pages batch sentinel.
+    write_status = writer.GetStatus();
   }
 
   if (write_status == Status::kSuccess && compacted_blocks) {
@@ -7165,68 +6930,47 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
   }
 
   if (write_status == Status::kSuccess) {
-    write_status = writer.AppendU32(static_cast<uint32_t>(tree_ckpts.size()));
-  }
-  for (const TreeCkptState& tc : tree_ckpts) {
-    if (write_status != Status::kSuccess) {
-      break;
-    }
-    const uint8_t wire_storage_mode =
-        (tc.storage_mode == kLsmTreeStorageDisk && tc.reused_existing_run &&
-         tc.reused_file_gen != target_lsm_gen)
-            ? kLsmTreeStorageDiskGen
-            : tc.storage_mode;
-    write_status = writer.AppendU64(tc.tree_id);
-    if (write_status == Status::kSuccess) {
-      write_status =
-          writer.Append(&wire_storage_mode, sizeof(wire_storage_mode));
-    }
-    if (write_status != Status::kSuccess) {
-      break;
-    }
-    if (wire_storage_mode == kLsmTreeStorageDisk ||
-        wire_storage_mode == kLsmTreeStorageDiskGen) {
-      if (wire_storage_mode == kLsmTreeStorageDiskGen) {
-        write_status = writer.AppendU64(tc.reused_file_gen);
+    writer.AppendU32(static_cast<uint32_t>(tree_ckpts.size()));
+    for (const TreeCkptState& tc : tree_ckpts) {
+      if (writer.GetStatus() != Status::kSuccess) {
+        break;
       }
-      if (write_status == Status::kSuccess) {
-        write_status = writer.AppendU64(tc.compacted_run.entry_count);
-      }
-      if (write_status == Status::kSuccess) {
-        write_status = writer.AppendU32(
-            static_cast<uint32_t>(tc.compacted_run.blocks.size()));
-      }
-      for (const LsmRunBlockMeta& bm : tc.compacted_run.blocks) {
-        if (write_status != Status::kSuccess) {
-          break;
+      const uint8_t wire_storage_mode =
+          (tc.storage_mode == kLsmTreeStorageDisk && tc.reused_existing_run &&
+           tc.reused_file_gen != target_lsm_gen)
+              ? kLsmTreeStorageDiskGen
+              : tc.storage_mode;
+      writer.AppendU64(tc.tree_id);
+      writer.Append(&wire_storage_mode, sizeof(wire_storage_mode));
+      if (wire_storage_mode == kLsmTreeStorageDisk ||
+          wire_storage_mode == kLsmTreeStorageDiskGen) {
+        if (wire_storage_mode == kLsmTreeStorageDiskGen) {
+          writer.AppendU64(tc.reused_file_gen);
         }
-        write_status = writer.AppendU64(bm.offset);
-        if (write_status == Status::kSuccess) {
-          write_status = writer.AppendU32(bm.length);
+        writer.AppendU64(tc.compacted_run.entry_count);
+        writer.AppendU32(static_cast<uint32_t>(tc.compacted_run.blocks.size()));
+        for (const LsmRunBlockMeta& bm : tc.compacted_run.blocks) {
+          if (writer.GetStatus() != Status::kSuccess) {
+            break;
+          }
+          writer.AppendU64(bm.offset);
+          writer.AppendU32(bm.length);
+          writer.AppendU32(bm.entry_count);
+          writer.AppendString(bm.last_key);
         }
-        if (write_status == Status::kSuccess) {
-          write_status = writer.AppendU32(bm.entry_count);
-        }
-        if (write_status == Status::kSuccess) {
-          write_status = writer.AppendString(bm.last_key);
-        }
-      }
-    } else {
-      write_status =
-          writer.AppendU32(static_cast<uint32_t>(tc.inline_entries.size()));
-      for (const LsmRunEntry& e : tc.inline_entries) {
-        if (write_status != Status::kSuccess) {
-          break;
-        }
-        write_status = writer.AppendU64(e.committed_lsn);
-        if (write_status == Status::kSuccess) {
-          write_status = writer.AppendString(e.key);
-        }
-        if (write_status == Status::kSuccess) {
-          write_status = writer.AppendString(e.value);
+      } else {
+        writer.AppendU32(static_cast<uint32_t>(tc.inline_entries.size()));
+        for (const LsmRunEntry& e : tc.inline_entries) {
+          if (writer.GetStatus() != Status::kSuccess) {
+            break;
+          }
+          writer.AppendU64(e.committed_lsn);
+          writer.AppendString(e.key);
+          writer.AppendString(e.value);
         }
       }
     }
+    write_status = writer.GetStatus();
   }
 
   // Final gate: emission above is fuzzy, so commits reflected after the
@@ -7246,12 +6990,9 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
     std::string ool_dir;
     write_status = ool_store_.SerializeDirectory(&ool_dir);
     if (write_status == Status::kSuccess) {
-      write_status = writer.AppendString(ool_dir);
+      writer.AppendString(ool_dir);
+      write_status = writer.Finalize();
     }
-  }
-
-  if (write_status == Status::kSuccess) {
-    write_status = writer.Finalize();
   }
   if (write_status != Status::kSuccess) {
     cleanup_tmp(tmp_fd);
@@ -7621,6 +7362,26 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
   return Status::kSuccess;
 }
 
+void PageManager::ClearTransientStateForCheckpointLoadLocked(
+    bool close_files) noexcept {
+  lsm_cache_.Clear();
+  if (close_files) {
+    CloseBlocksFileLocked();
+    CloseLsmFileLocked();
+  }
+  ReleaseAllAccountedMemory();
+  eviction_shard_cursor_ = 0;
+  deferred_eviction_pids_.clear();
+  evicted_page_count_.store(0, std::memory_order_relaxed);
+  for (BlockShard& shard : block_shards_) {
+    shard.blocks.clear();
+    shard.eviction_fifo.clear();
+  }
+  lsm_trees_.clear();
+  ReleaseAllTreeMemoryLocked();
+  free_ids_.Clear();
+}
+
 Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
                                         bool* loaded_out) try {
   if (replay_start_lsn_out != nullptr) {
@@ -7646,19 +7407,7 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
   if (fd < 0) {
     return Status::kIOError;
   }
-  struct FdCloser {
-    int fd;
-    explicit FdCloser(int f) : fd(f) {}
-    FdCloser(const FdCloser&) = delete;
-    FdCloser& operator=(const FdCloser&) = delete;
-    FdCloser(FdCloser&&) = delete;
-    FdCloser& operator=(FdCloser&&) = delete;
-    ~FdCloser() {
-      if (fd >= 0) {
-        platform::CloseFile(fd);
-      }
-    }
-  } fd_guard(fd);
+  ScopeExit fd_guard([fd]() { platform::CloseFile(fd); });
 
   const uint64_t payload_size = fsize - sizeof(uint32_t);
   RETURN_IF_FAIL(StreamingCheckpointReader::VerifyFileCrc(fd, payload_size));
@@ -7740,21 +7489,16 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
     }
   }
   bool load_committed = false;
-  struct LoadRollbackGuard {
-    std::function<void()> fn;
-    explicit LoadRollbackGuard(std::function<void()> f) : fn(std::move(f)) {}
-    LoadRollbackGuard(const LoadRollbackGuard&) = delete;
-    LoadRollbackGuard& operator=(const LoadRollbackGuard&) = delete;
-    LoadRollbackGuard(LoadRollbackGuard&&) = delete;
-    LoadRollbackGuard& operator=(LoadRollbackGuard&&) = delete;
-    ~LoadRollbackGuard() {
-      if (fn) {
-        fn();
-      }
+  ClearTransientStateForCheckpointLoadLocked(/*close_files=*/true);
+  ScopeExit load_rollback([&]() {
+    if (!load_committed) {
+      ClearTransientStateForCheckpointLoadLocked(/*close_files=*/true);
+      max_page_id_ = 10;
+      committed_max_page_id_.store(10, std::memory_order_release);
+      max_committed_txn_id_.store(0, std::memory_order_release);
+      max_reflected_commit_end_.store(0, std::memory_order_release);
     }
-  };
-  lsm_cache_.Clear();
-  CloseBlocksFileLocked();
+  });
   if (has_blocks_file != 0) {
     RETURN_IF_FAIL(OpenOrCreateBlocksFileLocked(ckpt_blocks_gen,
                                                 /*truncate=*/false,
@@ -7762,7 +7506,6 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
   } else {
     blocks_generation_ = 0;
   }
-  CloseLsmFileLocked();
   if (has_lsm_file != 0) {
     RETURN_IF_FAIL(OpenOrCreateLsmFileLocked(ckpt_lsm_gen,
                                              /*truncate=*/false,
@@ -7770,40 +7513,6 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
   } else {
     lsm_generation_ = 0;
   }
-
-  ReleaseAllAccountedMemory();
-  eviction_shard_cursor_ = 0;
-  deferred_eviction_pids_.clear();
-  evicted_page_count_.store(0, std::memory_order_relaxed);
-  for (BlockShard& shard : block_shards_) {
-    shard.blocks.clear();
-    shard.eviction_fifo.clear();
-  }
-  lsm_trees_.clear();
-  ReleaseAllTreeMemoryLocked();
-  free_ids_.Clear();
-  LoadRollbackGuard load_rollback([&]() {
-    if (!load_committed) {
-      lsm_cache_.Clear();
-      CloseBlocksFileLocked();
-      CloseLsmFileLocked();
-      ReleaseAllAccountedMemory();
-      eviction_shard_cursor_ = 0;
-      deferred_eviction_pids_.clear();
-      evicted_page_count_.store(0, std::memory_order_relaxed);
-      for (BlockShard& shard : block_shards_) {
-        shard.blocks.clear();
-        shard.eviction_fifo.clear();
-      }
-      lsm_trees_.clear();
-      ReleaseAllTreeMemoryLocked();
-      free_ids_.Clear();
-      max_page_id_ = 10;
-      committed_max_page_id_.store(10, std::memory_order_release);
-      max_committed_txn_id_.store(0, std::memory_order_release);
-      max_reflected_commit_end_.store(0, std::memory_order_release);
-    }
-  });
   max_committed_txn_id_.store(persisted_max_txn, std::memory_order_release);
   unpersisted_committed_ops_.store(0, std::memory_order_relaxed);
   if (max_pid == std::numeric_limits<page_id_t>::max()) {
@@ -8117,6 +7826,55 @@ Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
   // Lock-order note: replay cases are mutually exclusive. Each blocks_mu_ /
   // trees_mu_ acquisition below belongs to exactly one case and is released
   // before the next record, so no two of these scopes are ever nested.
+  auto with_recovery_page = [&](page_id_t pid, bool hydrate_stub,
+                                bool create_if_missing,
+                                bool check_destroy_floor, auto&& fn) -> Status {
+    BlockShard& shard = BlockShardFor(pid);
+    while (true) {
+      if (const Status s = EnsurePidResident(pid);
+          s != Status::kSuccess && s != Status::kNotExists) {
+        return s;
+      }
+      if (hydrate_stub) {
+        bool skip = false;
+        RETURN_IF_FAIL(EnsureRecoveryStubHydrated(pid, lsn, &skip));
+        if (skip) {
+          return Status::kSuccess;
+        }
+      }
+      std::scoped_lock lk(shard.mu);
+      std::scoped_lock meta_lk(blocks_meta_mu_);
+      if (check_destroy_floor &&
+          ShouldSkipRecoveryByDestroyFloorLocked(pid, lsn)) {
+        return Status::kSuccess;
+      }
+      auto it = shard.blocks.find(pid);
+      if ((it == shard.blocks.end() || it->second == nullptr) &&
+          evicted_pages_.Contains(pid)) {
+        continue;
+      }
+      Page* page = nullptr;
+      if (create_if_missing) {
+        max_page_id_ = std::max(max_page_id_, pid);
+        AdvanceCommittedMaxPageId(pid);
+        free_ids_.Erase(pid);
+        auto& sp = shard.blocks[pid];
+        if (sp == nullptr) {
+          sp = std::make_shared<Page>(pid, PageType::kRowPage);
+        }
+        page = sp.get();
+      } else {
+        if (it == shard.blocks.end() || it->second == nullptr) {
+          return Status::kSuccess;
+        }
+        page = it->second.get();
+      }
+      fn(*page);
+      AccountPageMemoryLocked(*page);
+      NotePageTouchedLocked(shard, *page);
+      return Status::kSuccess;
+    }
+  };
   switch (r.type) {
     case LogType::kValueChunk: {
       OutOfLineValueId id;
@@ -8290,158 +8048,49 @@ Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
       // pread of the evicted image -- must abort recovery: continuing would
       // apply the redo to a new empty page and silently lose the other
       // committed rows of that page.
-      BlockShard& shard = BlockShardFor(r.pid);
-      while (true) {
-        if (const Status s = EnsurePidResident(r.pid);
-            s != Status::kSuccess && s != Status::kNotExists) {
-          return s;
-        }
-        bool skip = false;
-        RETURN_IF_FAIL(EnsureRecoveryStubHydrated(r.pid, lsn, &skip));
-        if (skip) {
-          break;
-        }
-        std::scoped_lock lk(shard.mu);
-        std::scoped_lock meta_lk(blocks_meta_mu_);
-        auto it = shard.blocks.find(r.pid);
-        if ((it == shard.blocks.end() || it->second == nullptr) &&
-            evicted_pages_.Contains(r.pid)) {
-          continue;
-        }
-        max_page_id_ = std::max(max_page_id_, r.pid);
-        AdvanceCommittedMaxPageId(r.pid);
-        free_ids_.Erase(r.pid);
-        auto& page = shard.blocks[r.pid];
-        if (page == nullptr) {
-          page = std::make_shared<Page>(r.pid, PageType::kRowPage);
-        }
-        page->type_ = PageType::kRowPage;
-        RowPage& rp = page->body.row_page;
-        if (rp.ApplyCommittedSlot(r.slot, r.redo_data, lsn)) {
-          rp.RestoreLiveSlot(r.slot, r.redo_data);
-          page->SetPageLSN(std::max(page->PageLSN(), lsn));
-        }
-        AccountPageMemoryLocked(*page);
-        NotePageTouchedLocked(shard, *page);
-        break;
-      }
+      RETURN_IF_FAIL(with_recovery_page(
+          r.pid, /*hydrate_stub=*/true, /*create_if_missing=*/true,
+          /*check_destroy_floor=*/false, [&](Page& page) {
+            page.type_ = PageType::kRowPage;
+            RowPage& rp = page.body.row_page;
+            if (rp.ApplyCommittedSlot(r.slot, r.redo_data, lsn)) {
+              rp.RestoreLiveSlot(r.slot, r.redo_data);
+              page.SetPageLSN(std::max(page.PageLSN(), lsn));
+            }
+          }));
       break;
     }
     case LogType::kDeleteRow: {
-      BlockShard& shard = BlockShardFor(r.pid);
-      while (true) {
-        if (const Status s = EnsurePidResident(r.pid);
-            s != Status::kSuccess && s != Status::kNotExists) {
-          return s;
-        }
-        bool skip = false;
-        RETURN_IF_FAIL(EnsureRecoveryStubHydrated(r.pid, lsn, &skip));
-        if (skip) {
-          break;
-        }
-        std::scoped_lock lk(shard.mu);
-        auto it = shard.blocks.find(r.pid);
-        if (it == shard.blocks.end() || it->second == nullptr) {
-          std::scoped_lock meta_lk(blocks_meta_mu_);
-          if (evicted_pages_.Contains(r.pid)) {
-            continue;
-          }
-          break;
-        }
-        Page* page = it->second.get();
-        RowPage& rp = page->body.row_page;
-        if (rp.ApplyCommittedSlot(r.slot, {}, lsn)) {
-          rp.RestoreLiveSlot(r.slot, {});
-          page->SetPageLSN(std::max(page->PageLSN(), lsn));
-        }
-        AccountPageMemoryLocked(*page);
-        NotePageTouchedLocked(shard, *page);
-        break;
-      }
+      RETURN_IF_FAIL(with_recovery_page(
+          r.pid, /*hydrate_stub=*/true, /*create_if_missing=*/false,
+          /*check_destroy_floor=*/false, [&](Page& page) {
+            RowPage& rp = page.body.row_page;
+            if (rp.ApplyCommittedSlot(r.slot, {}, lsn)) {
+              rp.RestoreLiveSlot(r.slot, {});
+              page.SetPageLSN(std::max(page.PageLSN(), lsn));
+            }
+          }));
       break;
     }
-    case LogType::kSetRowPageNext: {
-      BlockShard& shard = BlockShardFor(r.pid);
-      while (true) {
-        if (const Status s = EnsurePidResident(r.pid);
-            s != Status::kSuccess && s != Status::kNotExists) {
-          return s;
-        }
-        std::scoped_lock lk(shard.mu);
-        std::scoped_lock meta_lk(blocks_meta_mu_);
-        if (ShouldSkipRecoveryByDestroyFloorLocked(r.pid, lsn)) {
-          break;
-        }
-        auto it = shard.blocks.find(r.pid);
-        if ((it == shard.blocks.end() || it->second == nullptr) &&
-            evicted_pages_.Contains(r.pid)) {
-          continue;
-        }
-        max_page_id_ = std::max(max_page_id_, r.pid);
-        AdvanceCommittedMaxPageId(r.pid);
-        free_ids_.Erase(r.pid);
-        auto& page = shard.blocks[r.pid];
-        if (page == nullptr) {
-          page = std::make_shared<Page>(r.pid, PageType::kRowPage);
-          page->body.row_page.committed_allocated_ = true;
-        }
-        RowPage& rp = page->body.row_page;
-        if (lsn >= rp.committed_link_lsn_) {
-          rp.committed_allocated_ = true;
-          rp.next_page_id_ = r.redo_pid;
-          rp.committed_next_page_id_ = r.redo_pid;
-          rp.committed_link_lsn_ = lsn;
-          rp.committed_max_lsn_ = std::max(rp.committed_max_lsn_, lsn);
-          rp.disk_dirty_ = true;
-          ++rp.committed_seq_;
-          page->SetPageLSN(std::max(page->PageLSN(), lsn));
-        }
-        AccountPageMemoryLocked(*page);
-        NotePageTouchedLocked(shard, *page);
-        break;
-      }
-      break;
-    }
+    case LogType::kSetRowPageNext:
     case LogType::kSetRowPagePrev: {
-      BlockShard& shard = BlockShardFor(r.pid);
-      while (true) {
-        if (const Status s = EnsurePidResident(r.pid);
-            s != Status::kSuccess && s != Status::kNotExists) {
-          return s;
-        }
-        std::scoped_lock lk(shard.mu);
-        std::scoped_lock meta_lk(blocks_meta_mu_);
-        if (ShouldSkipRecoveryByDestroyFloorLocked(r.pid, lsn)) {
-          break;
-        }
-        auto it = shard.blocks.find(r.pid);
-        if ((it == shard.blocks.end() || it->second == nullptr) &&
-            evicted_pages_.Contains(r.pid)) {
-          continue;
-        }
-        max_page_id_ = std::max(max_page_id_, r.pid);
-        AdvanceCommittedMaxPageId(r.pid);
-        free_ids_.Erase(r.pid);
-        auto& page = shard.blocks[r.pid];
-        if (page == nullptr) {
-          page = std::make_shared<Page>(r.pid, PageType::kRowPage);
-          page->body.row_page.committed_allocated_ = true;
-        }
-        RowPage& rp = page->body.row_page;
-        if (lsn >= rp.committed_link_lsn_) {
-          rp.committed_allocated_ = true;
-          rp.prev_page_id_ = r.redo_pid;
-          rp.committed_prev_page_id_ = r.redo_pid;
-          rp.committed_link_lsn_ = lsn;
-          rp.committed_max_lsn_ = std::max(rp.committed_max_lsn_, lsn);
-          rp.disk_dirty_ = true;
-          ++rp.committed_seq_;
-          page->SetPageLSN(std::max(page->PageLSN(), lsn));
-        }
-        AccountPageMemoryLocked(*page);
-        NotePageTouchedLocked(shard, *page);
-        break;
-      }
+      const bool is_next = r.type == LogType::kSetRowPageNext;
+      RETURN_IF_FAIL(with_recovery_page(
+          r.pid, /*hydrate_stub=*/false, /*create_if_missing=*/true,
+          /*check_destroy_floor=*/true, [&](Page& page) {
+            RowPage& rp = page.body.row_page;
+            rp.committed_allocated_ = true;
+            if (lsn >= rp.committed_link_lsn_) {
+              (is_next ? rp.next_page_id_ : rp.prev_page_id_) = r.redo_pid;
+              (is_next ? rp.committed_next_page_id_
+                       : rp.committed_prev_page_id_) = r.redo_pid;
+              rp.committed_link_lsn_ = lsn;
+              rp.committed_max_lsn_ = std::max(rp.committed_max_lsn_, lsn);
+              rp.disk_dirty_ = true;
+              ++rp.committed_seq_;
+              page.SetPageLSN(std::max(page.PageLSN(), lsn));
+            }
+          }));
       break;
     }
     case LogType::kLsmPut:
@@ -8460,50 +8109,9 @@ Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
       bool should_maybe_flush = false;
       {
         std::unique_lock tlk(tree->mutex);
+        RETURN_IF_FAIL(ApplyCommittedLsmPutOrDeleteLocked(*tree, r, lsn,
+                                                          /*is_replay=*/true));
         if (lsn >= tree->committed_destroy_lsn) {
-          if (!is_delete) {
-            tree->destroyed = false;
-            tree->committed_destroyed = false;
-          }
-          lsn_t existing_lsn = 0;
-          std::string committed_val;
-          // LsmLookupCommittedLocked returns StatusOr<bool>: `!` on it tests
-          // "the lookup failed", not "the key is absent". That read every
-          // missing key as a live empty entry, so the delta merge below
-          // failed and the whole post-image (including positions inserted
-          // by uncommitted loser transactions) became the committed list.
-          ASSIGN_OR_RETURN(bool, committed_found,
-                           LsmLookupCommittedLocked(
-                               *tree, r.key, &committed_val, &existing_lsn));
-          bool committed_del = !committed_found;
-          const bool before_del = !is_delete && !r.lsm_had_prev;
-          const std::string_view before_bytes =
-              before_del ? std::string_view{} : std::string_view(r.undo_data);
-          const std::string_view after_bytes =
-              is_delete ? std::string_view{} : std::string_view(r.redo_data);
-          // Fuzzy checkpoints can persist a later-LSN transaction's commit on
-          // a shared index-list key while an earlier-LSN transaction commits
-          // after the checkpoint. Recovery replays in strict LSN order, so
-          // applying index-list deltas regardless of existing_lsn preserves
-          // both commits while letting any subsequent record for the same
-          // RowPosition overwrite in LSN order.
-          if (TryApplyIndexListDelta(r.key, before_bytes, before_del,
-                                     after_bytes, is_delete, &committed_val,
-                                     &committed_del)) {
-            tree->SetCommittedEntryLocked(
-                r.key, LsmTreeState::CommittedEntry{
-                           .value = std::move(committed_val),
-                           .deleted = committed_del,
-                           .committed_lsn = std::max(lsn, existing_lsn),
-                       });
-          } else if (lsn >= existing_lsn) {
-            tree->SetCommittedEntryLocked(
-                r.key, LsmTreeState::CommittedEntry{
-                           .value = is_delete ? std::string() : r.redo_data,
-                           .deleted = is_delete,
-                           .committed_lsn = lsn,
-                       });
-          }
           AccountTreeMemoryLocked(*tree);
           const size_t lsm_limit = EffectiveLsmWriteBufferLimit();
           const size_t per_tree_flush =
@@ -8527,14 +8135,7 @@ Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
       }
       std::unique_lock tlk(tree->mutex);
       if (lsn >= tree->committed_destroy_lsn) {
-        ++tree->destroy_epoch;
-        tree->destroyed = true;
-        tree->committed_destroyed = true;
-        tree->committed_destroy_lsn = lsn;
-        for (const LsmSortedRun& old_r : tree->runs) {
-          lsm_cache_.InvalidateRun(old_r.run_id);
-        }
-        tree->ClearAllEntriesLocked();
+        ApplyCommittedLsmDestroyLocked(*tree, lsn, /*is_replay=*/true);
         AccountTreeMemoryLocked(*tree);
       }
       break;
@@ -8634,25 +8235,15 @@ Status PageManager::ReserveTableTailImpl(txn_id_t owner, page_id_t first_page,
                                          page_id_t expected,
                                          const Transaction* watcher) {
   txn_id_t recorded_holder = 0;
-  struct WaitCleanup {
-    WaitCleanup(const Transaction* transaction, txn_id_t* holder)
-        : watcher(transaction), recorded_holder(holder) {}
-    WaitCleanup(const WaitCleanup&) = delete;
-    WaitCleanup& operator=(const WaitCleanup&) = delete;
-    WaitCleanup(WaitCleanup&&) = delete;
-    WaitCleanup& operator=(WaitCleanup&&) = delete;
-    const Transaction* watcher;
-    txn_id_t* recorded_holder;
-    // P144: exception-unwind fallback only. Destroyed after |lock| unlocks
-    // table_tails_mu_ because ClearWaitForHolder takes transaction-manager
-    // latches that docs/lock_order.md forbids acquiring under table_tails_mu_.
-    ~WaitCleanup() {
-      if (watcher != nullptr && *recorded_holder != 0) {
-        watcher->ClearWaitForHolder();
-        watcher->DebugSetPhase(nullptr);
-      }
+  // P144: exception-unwind fallback only; destroyed after |lock| unlocks
+  // table_tails_mu_ (transaction-manager latches are forbidden under the tail
+  // lock, docs/lock_order.md).
+  ScopeExit cleanup([watcher, &recorded_holder]() {
+    if (watcher != nullptr && recorded_holder != 0) {
+      watcher->ClearWaitForHolder();
+      watcher->DebugSetPhase(nullptr);
     }
-  } cleanup{watcher, &recorded_holder};
+  });
   std::unique_lock lock(table_tails_mu_);
   // A transaction may grow several tables (multi-table INSERT ... SELECT
   // chains, bulk loads that touch two tables before committing).  Holding
@@ -8837,25 +8428,15 @@ Status PageManager::WaitForTableTailPageImpl(txn_id_t viewer,
                                              page_id_t page_id,
                                              const Transaction* watcher) {
   txn_id_t recorded_holder = 0;
-  struct WaitCleanup {
-    WaitCleanup(const Transaction* transaction, txn_id_t* holder)
-        : watcher(transaction), recorded_holder(holder) {}
-    WaitCleanup(const WaitCleanup&) = delete;
-    WaitCleanup& operator=(const WaitCleanup&) = delete;
-    WaitCleanup(WaitCleanup&&) = delete;
-    WaitCleanup& operator=(WaitCleanup&&) = delete;
-    const Transaction* watcher;
-    txn_id_t* recorded_holder;
-    // P144: exception-unwind fallback only; destroyed after |lock| unlocks
-    // table_tails_mu_ (transaction-manager latches are forbidden under the
-    // tail lock, docs/lock_order.md).
-    ~WaitCleanup() {
-      if (watcher != nullptr && *recorded_holder != 0) {
-        watcher->ClearWaitForHolder();
-        watcher->DebugSetPhase(nullptr);
-      }
+  // P144: exception-unwind fallback only; destroyed after |lock| unlocks
+  // table_tails_mu_ (transaction-manager latches are forbidden under the tail
+  // lock, docs/lock_order.md).
+  ScopeExit cleanup([watcher, &recorded_holder]() {
+    if (watcher != nullptr && recorded_holder != 0) {
+      watcher->ClearWaitForHolder();
+      watcher->DebugSetPhase(nullptr);
     }
-  } cleanup{watcher, &recorded_holder};
+  });
   std::unique_lock lock(table_tails_mu_);
   const auto deadline =
       std::chrono::steady_clock::now() + kTableTailWaitTimeout;

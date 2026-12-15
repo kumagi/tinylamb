@@ -1021,6 +1021,8 @@ class Transaction final {
 
   Status PreCommitImpl(lsn_t* external_durability_target);
   void FinishRunningNoexcept() noexcept;
+  bool AddWriteSetImpl(const RowPosition& rp, bool wait,
+                       std::optional<std::string_view> before);
   bool TryInsertWriteSet(const RowPosition& rp, Status* error_out = nullptr);
 
   // Version cache sharded per reading thread, each with its own lock.  Scan

@@ -363,20 +363,6 @@ class PaxChunk final {
     BuildNullBitmapSummary();
     BuildFsstDirs();
   }
-  // Construct from a plaintext (scannable) buffer plus its compressed wire
-  // form. `is_compressed` records that the chunk is persisted in `compressed`
-  // so the compression layer's size win can be reported without changing the
-  // scan path (which always operates on plaintext `data_`).
-  PaxChunk(std::vector<char> data, Footer footer, std::vector<char> compressed,
-           bool is_compressed)
-      : data_(std::move(data)),
-        compressed_(std::move(compressed)),
-        is_compressed_(is_compressed),
-        footer_(std::move(footer)) {
-    BuildRowCountPrefix();
-    BuildNullBitmapSummary();
-    BuildFsstDirs();
-  }
   PaxChunk(const PaxChunk&) = default;
   PaxChunk(PaxChunk&&) = default;
   PaxChunk& operator=(const PaxChunk&) = default;
@@ -397,8 +383,6 @@ class PaxChunk final {
   // this is fail-closed against truncated, over-long, or hostile streams.
   [[nodiscard]] static StatusOr<std::vector<char>> DecompressRegionExact(
       std::string_view in, size_t uncompressed_size);
-  [[nodiscard]] bool IsCompressed() const { return is_compressed_; }
-  [[nodiscard]] size_t CompressedSize() const { return compressed_.size(); }
   [[nodiscard]] size_t UncompressedRegionSize() const {
     // Saturate: a default-constructed / footer-less chunk would wrap
     // `0 - 0 - 4` into a ~2^64 "region size" for any caller that trusts
@@ -674,12 +658,6 @@ class PaxChunk final {
 
   uint64_t instance_id_{NextInstanceId()};
   std::vector<char> data_;
-  // Compressed wire form of the column-data region (empty unless the chunk was
-  // built with compression enabled). Kept alongside the plaintext `data_` so
-  // the scan path is unchanged while the storage/IO size win is still
-  // measurable.
-  std::vector<char> compressed_;
-  bool is_compressed_{false};
   bool chimp128_metadata_trusted_{false};
   Footer footer_;
   // Cumulative row counts: rg_prefix_[i] = rows before row group i, with
@@ -856,24 +834,6 @@ bool Chimp128ColumnCountSum(const PaxChunk& chunk, slot_t col,
                             PaxChunk::CompareOp op, double literal,
                             uint64_t* count_out, double* sum_out,
                             const Schema* sc = nullptr);
-
-// Dispatches a DOUBLE predicate count/sum to Chimp128ColumnCountSum when the
-// column uses kChimp128. Returns false if none of the column's row groups uses
-// it.
-bool TryFastDoubleColumnCountSum(const PaxChunk& chunk, slot_t col,
-                                 PaxChunk::CompareOp op, double literal,
-                                 uint64_t* count_out, double* sum_out,
-                                 const Schema* sc = nullptr);
-
-// Compressed-domain block-metadata count/sum for a single DOUBLE sub-region
-// encoded with kChimp128 under IEEE-754 range bounds. Returns false when the
-// scheme is unsupported or the region is malformed.
-bool TryFastDoubleRegionRangeCountSum(const char* region, size_t region_size,
-                                      PaxChunk::Scheme scheme, uint32_t param,
-                                      uint32_t rows, bool has_lo,
-                                      bool lo_inclusive, double lo, bool has_hi,
-                                      bool hi_inclusive, double hi,
-                                      uint64_t* count_out, double* sum_out);
 
 // Dictionary code histogram over one int64 DICT region: freq[d] counts rows
 // with code d, freq[ncodes] counts clamped (corrupt high) codes. Nulls arrive
@@ -1064,11 +1024,6 @@ struct PaxSelectionVector {
 [[nodiscard]] PaxSelectionVector VarcharRangeSelection(
     const PaxChunk& chunk, slot_t col, std::optional<std::string_view> lo,
     std::optional<std::string_view> hi, const Schema* sc = nullptr);
-
-// The row indices a selection marks, in ascending order. The extraction
-// step of the "filter then project" pipeline: the mask is the compressed
-// form, this is the row list.
-[[nodiscard]] std::vector<uint32_t> SelectionRows(const PaxSelectionVector& sv);
 
 // Fuse `preds` into a single selection bitmask over row group `g`. When
 // `all_inside` is true (the caller has proven via zone maps that the whole

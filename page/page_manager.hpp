@@ -444,6 +444,12 @@ class PageManager {
   Status LsmUpdate(Transaction& txn, page_id_t tree_id, std::string_view key,
                    std::string_view value);
   Status LsmDelete(Transaction& txn, page_id_t tree_id, std::string_view key);
+  Status LsmMutateExisting(Transaction& txn, page_id_t tree_id,
+                           std::string_view key,
+                           std::optional<std::string_view> new_val);
+  void RecordLsmMemtableMutationLocked(LsmTreeState& tree, std::string_view key,
+                                       lsn_t lsn, txn_id_t owner,
+                                       std::optional<std::string_view> value);
   StatusOr<std::string> LsmRead(page_id_t tree_id, std::string_view key,
                                 const Transaction* reader = nullptr) const;
   // Lazy ascending or descending range scan: takes a one-shot visibility
@@ -619,6 +625,7 @@ class PageManager {
   Status WaitForTableTailPageImpl(txn_id_t viewer, page_id_t first_page,
                                   page_id_t page_id,
                                   const Transaction* watcher);
+  void ClearTransientStateForCheckpointLoadLocked(bool close_files) noexcept;
 
   [[nodiscard]] size_t EffectiveBufferPoolLimit() const noexcept;
   [[nodiscard]] size_t EffectiveLsmWriteBufferLimit() const noexcept;
@@ -707,6 +714,18 @@ class PageManager {
   }
   void AccountTreeMemoryLocked(LsmTreeState& tree) noexcept;
   void ReleaseAllTreeMemoryLocked() noexcept;
+  StatusOr<std::optional<LsmRunEntry>> LsmFindInSortedRunsLocked(
+      const LsmTreeState& tree, std::string_view key,
+      bool* touched_disk_out) const;
+  void TruncateLsmAppendTailLocked(uint64_t append_start,
+                                   const std::shared_ptr<const ManagedLsmFile>&
+                                       expected_file) const noexcept;
+  Status ApplyCommittedLsmPutOrDeleteLocked(LsmTreeState& tree,
+                                            const LogRecord& r,
+                                            lsn_t effective_lsn, bool is_replay,
+                                            bool* applied_out = nullptr);
+  void ApplyCommittedLsmDestroyLocked(LsmTreeState& tree, lsn_t effective_lsn,
+                                      bool is_replay);
   StatusOr<bool> LsmLookupLiveLocked(const LsmTreeState& tree,
                                      std::string_view key,
                                      std::string* value_out,

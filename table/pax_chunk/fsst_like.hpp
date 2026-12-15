@@ -139,18 +139,6 @@ class FsstLikeRegionMatcher final {
   std::vector<uint8_t> sym_trans_;
 };
 
-// Whole-chunk LIKE filter over a VARCHAR column. Uses FsstLikeRegionMatcher
-// for kFsst row groups and falls back to decoding + FsstLikePattern::MatchPlain
-// for other varchar encodings.
-[[nodiscard]] uint64_t VarcharLikeCount(const PaxChunk& chunk, slot_t col,
-                                        std::string_view pattern,
-                                        const Schema* sc = nullptr,
-                                        std::optional<char> escape_char = '\\');
-
-[[nodiscard]] PaxSelectionVector VarcharLikeSelection(
-    const PaxChunk& chunk, slot_t col, std::string_view pattern,
-    const Schema* sc = nullptr, std::optional<char> escape_char = '\\');
-
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_TABLE_PAX_CHUNK_FSST_LIKE_HPP

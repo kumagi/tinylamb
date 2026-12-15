@@ -184,15 +184,6 @@ class SplitVectorFileReader {
   [[nodiscard]] uint64_t CheckpointLSN() const noexcept {
     return checkpoint_lsn_;
   }
-  [[nodiscard]] uint64_t LoStreamTotalBytes() const noexcept {
-    return block_.lo_all_zero ? 0ULL
-                              : static_cast<uint64_t>(block_.row_count) *
-                                    block_.dim * sizeof(uint16_t);
-  }
-  [[nodiscard]] const std::vector<std::pair<uint64_t, uint32_t>>& RowKeys()
-      const noexcept {
-    return row_keys_;
-  }
 
   // Evaluates `COSINE_DISTANCE(v, q) <= threshold` (or `< threshold` if
   // `strict_less`), reading `lo_stream` from disk ONLY for boundary/unsafe

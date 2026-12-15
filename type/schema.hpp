@@ -53,13 +53,10 @@ class Schema {
   Schema(std::string_view schema_name, std::vector<Column> columns,
          uint16_t key_column_index = 0, uint64_t schema_version = 0);
   // Clamped to kMaxColumns (never exceeds columns_.size()); check
-  // HasSupportedColumnCount() or RawColumnCount() when validating untrusted
-  // schemas before serialization.
+  // HasSupportedColumnCount() when validating untrusted schemas before
+  // serialization.
   [[nodiscard]] slot_t ColumnCount() const {
     return static_cast<slot_t>(std::min<size_t>(columns_.size(), kMaxColumns));
-  }
-  [[nodiscard]] size_t RawColumnCount() const noexcept {
-    return columns_.size();
   }
   [[nodiscard]] bool HasSupportedColumnCount() const noexcept {
     return columns_.size() <= kMaxColumns;
@@ -72,18 +69,9 @@ class Schema {
   }
   [[nodiscard]] std::unordered_set<ColumnName> ColumnSet() const;
   [[nodiscard]] int Offset(const ColumnName& name) const;
-  void SetColumnHint(size_t idx, AccessHint h) {
-    // assert() vanishes under NDEBUG; keep a real bounds check so a bad
-    // catalog/file-derived index cannot write past columns_ in release.
-    if (idx >= columns_.size()) {
-      return;
-    }
-    columns_[idx].SetHint(h);
-  }
   // An empty schema has no key; index zero is its default sentinel.
   [[nodiscard]] uint16_t KeyColumnIndex() const { return key_column_index_; }
   [[nodiscard]] uint64_t SchemaVersion() const { return schema_version_; }
-  void SetSchemaVersion(uint64_t v) { schema_version_ = v; }
   [[nodiscard]] bool AllFixedWidthCells() const {
     return all_fixed_cache_ == 1;
   }
