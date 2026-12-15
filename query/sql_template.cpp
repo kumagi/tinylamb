@@ -23,9 +23,19 @@
 
 namespace tinylamb {
 namespace {
-
-using SelectPtr = std::shared_ptr<SelectStatement>;
-constexpr size_t kNpos = std::string_view::npos;
+using std::make_shared, std::nullopt, std::optional, std::to_string,
+    std::vector;
+using TT = TypeTag;
+using VT = ValueType;
+using Expr = Expression;
+using Stmt = SelectStatement;
+using Src = SelectSource;
+using NE = NamedExpression;
+using Str = std::string;
+using SV = std::string_view;
+using SelectPtr = std::shared_ptr<Stmt>;
+constexpr size_t kNpos = SV::npos;
+constexpr auto kOk = Status::kSuccess;
 
 unsigned char U8(char c) { return static_cast<unsigned char>(c); }
 bool IsSpace(char c) { return std::isspace(U8(c)) != 0; }
@@ -34,16 +44,14 @@ bool IsAlpha(char c) { return std::isalpha(U8(c)) != 0; }
 bool IsAlnum(char c) { return std::isalnum(U8(c)) != 0; }
 bool IsIdentChar(char c) { return IsAlnum(c) || c == '_' || c == '$'; }
 
-Status InvArg(std::string msg) {
-  return {Status::kInvalidArgument, std::move(msg)};
-}
-Status ParamOutOfRange(std::string_view idx, size_t have) {
-  return InvArg("parameter index $" + std::string(idx) +
-                " out of range (have " + std::to_string(have) + ")");
+Status InvArg(Str msg) { return {Status::kInvalidArgument, std::move(msg)}; }
+Status ParamOutOfRange(SV idx, size_t have) {
+  return InvArg("parameter index $" + Str(idx) + " out of range (have " +
+                to_string(have) + ")");
 }
 
-bool TryParseDouble(std::string_view tok, double* out) {
-  std::string buf(tok);
+bool TryParseDouble(SV tok, double* out) {
+  Str buf(tok);
   char* end = nullptr;
   errno = 0;
   *out = std::strtod(buf.c_str(), &end);
@@ -51,13 +59,13 @@ bool TryParseDouble(std::string_view tok, double* out) {
 }
 
 template <typename T>
-bool TryParseInt(std::string_view tok, T* out) {
+bool TryParseInt(SV tok, T* out) {
   const auto [ptr, ec] =
       std::from_chars(tok.data(), tok.data() + tok.size(), *out);
   return ec == std::errc{} && ptr == tok.data() + tok.size();
 }
 
-bool KeywordAt(std::string_view sql, size_t pos, std::string_view kw) {
+bool KeywordAt(SV sql, size_t pos, SV kw) {
   if (pos + kw.size() > sql.size() || (pos > 0 && IsIdentChar(sql[pos - 1])) ||
       (pos + kw.size() < sql.size() && IsIdentChar(sql[pos + kw.size()]))) {
     return false;
@@ -69,65 +77,62 @@ bool KeywordAt(std::string_view sql, size_t pos, std::string_view kw) {
 // Rebinds template constants strictly in SQL text order so parameter positions
 // match ExtractSqlTemplate.
 struct Binder {
-  const std::vector<Value>& params;
+  const vector<Value>& params;
   size_t index{0};
 
   [[nodiscard]] Status Underflow(bool detailed = true) const {
     return InvArg(detailed ? "SQL template parameter underflow at index " +
-                                 std::to_string(index) + " (parameters size " +
-                                 std::to_string(params.size()) + ")"
+                                 to_string(index) + " (parameters size " +
+                                 to_string(params.size()) + ")"
                            : "SQL template parameter underflow");
   }
 
-  Status Bind(Expression& expr) {
+  Status Bind(Expr& expr) {
     if (!expr) {
-      return Status::kSuccess;
+      return kOk;
     }
     const size_t saved = index;
-    StatusOr<Expression> res = BindExprImpl(expr);
+    StatusOr<Expr> res = BindExprImpl(expr);
     if (!res.HasValue()) {
       index = saved;
       return res.GetStatus();
     }
     expr = res.MoveValue();
-    return Status::kSuccess;
+    return kOk;
   }
-  Status Bind(std::optional<Expression>& expr) {
-    return expr ? Bind(*expr) : Status::kSuccess;
-  }
-  Status Bind(std::optional<TableSampleSpec>& s) {
-    return s ? Bind(s->size, s->partition_by, s->repeatable_seed)
-             : Status::kSuccess;
+  Status Bind(optional<Expr>& expr) { return expr ? Bind(*expr) : kOk; }
+  Status Bind(optional<TableSampleSpec>& s) {
+    return s ? Bind(s->size, s->partition_by, s->repeatable_seed) : kOk;
   }
   Status Bind(SelectPtr& q) {
     if (!q) {
-      return Status::kSuccess;
+      return kOk;
     }
     ASSIGN_OR_RETURN(SelectPtr, b, BindSelect(*q));
     q = std::move(b);
-    return Status::kSuccess;
+    return kOk;
   }
-  Status Bind(NamedExpression& item) {
+  Status Bind(NE& item) {
     RETURN_IF_FAIL(Bind(item.expression));
     if (item.star_modifiers) {
-      auto mods = std::make_shared<StarModifiers>(*item.star_modifiers);
+      auto mods = make_shared<StarModifiers>(*item.star_modifiers);
       for (StarReplaceItem& rep : mods->replace_items) {
         RETURN_IF_FAIL(Bind(rep.expression));
       }
       item.star_modifiers = std::move(mods);
     }
-    return Status::kSuccess;
+    return kOk;
   }
   template <typename K>
-  Status Bind(std::pair<K, Expression>& pair) {
+  Status Bind(std::pair<K, Expr>& pair) {
     return Bind(pair.second);
   }
   template <typename T>
-  Status Bind(std::vector<T>& vec) {
+  Status Bind(vector<T>& vec) {
     for (T& elem : vec) {
       RETURN_IF_FAIL(Bind(elem));
     }
-    return Status::kSuccess;
+    return kOk;
   }
   template <typename A, typename B, typename... Rest>
   Status Bind(A& a, B& b, Rest&... rest) {
@@ -135,9 +140,9 @@ struct Binder {
     return Bind(b, rest...);
   }
 
-  StatusOr<Expression> BindExprImpl(const Expression& expr) {
+  StatusOr<Expr> BindExprImpl(const Expr& expr) {
     switch (expr->Type()) {
-      case TypeTag::kConstantValue: {
+      case TT::kConstantValue: {
         const Value cur = expr->AsConstantValue().GetValue();
         if (cur.IsNull() || (!IsBindableLiteral(cur) && !cur.IsBytes())) {
           return expr;
@@ -147,11 +152,11 @@ struct Binder {
         }
         Value param = params[index++];
         // Keep DATE typed via TryDate (no exceptions across StatusOr boundary).
-        if (cur.type == ValueType::kDate && param.type == ValueType::kVarChar) {
+        if (cur.type == VT::kDate && param.type == VT::kVarChar) {
           ASSIGN_OR_RETURN(Value, d, Value::TryDate(param.value.varchar_value));
           param = std::move(d);
         }
-        if (cur.type == ValueType::kVarChar && param.type == ValueType::kDate) {
+        if (cur.type == VT::kVarChar && param.type == VT::kDate) {
           return InvArg(
               "SQL template literal type mismatch: date literal bound into a "
               "string slot");
@@ -159,48 +164,45 @@ struct Binder {
         if (cur.IsBytes() != param.IsBytes()) {
           return InvArg("SQL template literal type mismatch: bytes/non-bytes");
         }
-        const TextDomain domain = param.type == ValueType::kVarChar
+        const TextDomain domain = param.type == VT::kVarChar
                                       ? expr->AsConstantValue().GetTextDomain()
                                       : TextDomain::kUnspecified;
         if (domain == TextDomain::kTimestamp) {
-          auto norm =
-              NormalizeTimestampText(std::string(param.value.varchar_value));
+          auto norm = NormalizeTimestampText(Str(param.value.varchar_value));
           if (!norm) {
             return InvArg("SQL template invalid TIMESTAMP literal");
           }
           param = Value(std::move(*norm));
         }
-        return std::make_shared<ConstantValue>(std::move(param), domain);
+        return make_shared<ConstantValue>(std::move(param), domain);
       }
-      case TypeTag::kColumnValue:
+      case TT::kColumnValue:
         return ColumnValueExp(expr->AsColumnValue().GetColumnName());
-      case TypeTag::kBinaryExp:
-      case TypeTag::kUnaryExp:
-      case TypeTag::kCaseExp:
-      case TypeTag::kInExp:
-      case TypeTag::kArrayExp:
-      case TypeTag::kCastExp:
-      case TypeTag::kWindowFunctionExp: {
-        // ExpressionChildren/WithExpressionChildren preserve SQL text order and
-        // all node attributes for these 7 node kinds.
+      case TT::kBinaryExp:
+      case TT::kUnaryExp:
+      case TT::kCaseExp:
+      case TT::kInExp:
+      case TT::kArrayExp:
+      case TT::kCastExp:
+      case TT::kWindowFunctionExp: {
         auto children = ExpressionChildren(expr);
         RETURN_IF_FAIL(Bind(children));
         return WithExpressionChildren(expr, std::move(children));
       }
-      case TypeTag::kAggregateExp: {
-        Status err = Status::kSuccess;
+      case TT::kAggregateExp: {
+        Status err = kOk;
         bool ok = true;
-        Expression out = RebuildAggregateAttributes(
+        Expr out = RebuildAggregateAttributes(
             expr,
-            [&](Expression inner) {
+            [&](Expr inner) {
               err = Bind(inner);
               ok = err.ok();
               return inner;
             },
             &ok);
-        return ok ? StatusOr<Expression>(std::move(out)) : err;
+        return ok ? StatusOr<Expr>(std::move(out)) : err;
       }
-      case TypeTag::kFunctionCallExp: {
+      case TT::kFunctionCallExp: {
         const auto& call = expr->AsFunctionCallExpression();
         auto args = call.Args();
         const size_t w = StructJsonFieldWidth(call);
@@ -211,80 +213,74 @@ struct Binder {
         }
         return FunctionCallExp(call.FuncName(), std::move(args));
       }
-      case TypeTag::kQueryExp: {
+      case TT::kQueryExp: {
         const auto& q = expr->AsQueryExpression();
         auto test = q.Test();
         auto sub = q.Query();
         RETURN_IF_FAIL(Bind(test, sub));
-        auto bound = std::make_shared<QueryExpression>(
+        auto bound = make_shared<QueryExpression>(
             std::move(sub), std::move(test), q.Exists(), q.Negated(), q.Op(),
             q.Mode());
         bound->SetArrayResult(q.ArrayResult());
         bound->SetArrayElementSqlType(q.ArrayElementSqlType());
-        return Expression{std::move(bound)};
+        return Expr{std::move(bound)};
       }
-      case TypeTag::kIntervalExp: {
+      case TT::kIntervalExp: {
         const auto& iv = expr->AsIntervalExpression();
         return IntervalExpressionExp(iv.Amount(), iv.Unit(), iv.RawAmount());
       }
-      case TypeTag::kLambdaExp: {
+      case TT::kLambdaExp: {
         const auto& lam = expr->AsLambdaExpression();
         auto body = lam.Body();
         RETURN_IF_FAIL(Bind(body));
-        return std::make_shared<LambdaExpression>(lam.Parameters(),
-                                                  std::move(body));
+        return make_shared<LambdaExpression>(lam.Parameters(), std::move(body));
       }
       default:
         return expr;
     }
   }
 
-  Status BindOrdinal(size_t ord, const std::vector<NamedExpression>& items,
-                     const char* clause, Expression& out) {
+  Status BindOrdinal(size_t ord, const vector<NE>& items, const char* clause,
+                     Expr& out) {
     if (index >= params.size()) {
       return Underflow(false);
     }
     const Value& p = params[index++];
-    if (p.type != ValueType::kInt64 ||
-        std::cmp_not_equal(p.value.int_value, ord) || ord > items.size() ||
-        !items[ord - 1].expression) {
+    if (p.type != VT::kInt64 || std::cmp_not_equal(p.value.int_value, ord) ||
+        ord > items.size() || !items[ord - 1].expression) {
       return {Status::kNotImplemented,
-              std::string(clause) + " ordinal mismatch in SQL template"};
+              Str(clause) + " ordinal mismatch in SQL template"};
     }
     out = items[ord - 1].expression;
-    return Status::kSuccess;
+    return kOk;
   }
 
   Status BindDepthBound(bool is_literal, int64_t& val) {
     if (!is_literal) {
-      return Status::kSuccess;
+      return kOk;
     }
     if (index >= params.size()) {
       return Underflow();
     }
     const Value& p = params[index++];
-    if (p.type != ValueType::kInt64) {
+    if (p.type != VT::kInt64) {
       return InvArg("SQL template WITH DEPTH bound is not an integer");
     }
     val = p.value.int_value;
-    return Status::kSuccess;
+    return kOk;
   }
 
   // Text order: WITH (+ DEPTH) -> DISTINCT ON -> SELECT -> FROM/JOIN/SAMPLE/
   // UNNEST -> WHERE -> GROUP BY -> HAVING -> QUALIFY -> ORDER BY -> set ops.
-  StatusOr<SelectPtr> BindSelect(const SelectStatement& select) {
-    // Copy preserves scalar metadata (LIMIT/OFFSET/DISTINCT/WITH TIES/FOR
-    // UPDATE/GROUP ALL/GROUP BY ALL/AS STRUCT/aliases/union flags/complex).
-    auto result = std::make_shared<SelectStatement>(select);
+  StatusOr<SelectPtr> BindSelect(const Stmt& select) {
+    auto result = make_shared<Stmt>(select);
     result->SetOrderedPrefixTrial(nullptr);
     result->ClearWithQueries();
     result->ClearUnionAll();
 
     if (const auto& wq = select.WithQueries(); !wq.empty()) {
-      // Preserve WithQueryOrder(); sort any map-only tail deterministically.
-      std::vector<std::string> names = select.WithQueryOrder();
-      std::erase_if(names,
-                    [&](const std::string& n) { return !wq.contains(n); });
+      vector<Str> names = select.WithQueryOrder();
+      std::erase_if(names, [&](const Str& n) { return !wq.contains(n); });
       const size_t ordered = names.size();
       for (const auto& [name, _] : wq) {
         if (std::find(names.begin(), names.end(), name) == names.end()) {
@@ -293,7 +289,7 @@ struct Binder {
       }
       std::sort(names.begin() + static_cast<std::ptrdiff_t>(ordered),
                 names.end());
-      for (const std::string& name : names) {
+      for (const Str& name : names) {
         const auto it = wq.find(name);
         if (it == wq.end() || it->second == nullptr) {
           return InvArg("SQL template CTE has no body: " + name);
@@ -322,7 +318,7 @@ struct Binder {
     auto items = select.SelectList();
     RETURN_IF_FAIL(Bind(items));
     auto sources = select.Sources();
-    for (SelectSource& s : sources) {
+    for (Src& s : sources) {
       RETURN_IF_FAIL(Bind(s.query, s.sample, s.unnest, s.join_condition));
     }
     result->SetSources(std::move(sources));
@@ -373,7 +369,7 @@ struct Binder {
           std::move(br), b < matches.size() ? matches[b] : SetOperationMatch{});
     }
     if (const auto& st = select.GetSetOperationTree(); st != nullptr) {
-      auto tree = std::make_shared<SetOperationTree>(*st);
+      auto tree = make_shared<SetOperationTree>(*st);
       // Reuse already-bound UnionAll() branches when shared so literals are
       // never consumed twice; rebind `first` from the head parameter slice.
       if (st->first != nullptr && !flat.empty() && st->branches == flat) {
@@ -395,7 +391,7 @@ struct Binder {
   }
 };
 
-size_t DollarQuoteDelimiterEnd(std::string_view sql, size_t pos) {
+size_t DollarQuoteDelimiterEnd(SV sql, size_t pos) {
   if (pos + 1 >= sql.size() ||
       (sql[pos + 1] != '$' && !IsAlpha(sql[pos + 1]) && sql[pos + 1] != '_')) {
     return pos;
@@ -407,9 +403,9 @@ size_t DollarQuoteDelimiterEnd(std::string_view sql, size_t pos) {
   return j < sql.size() && sql[j] == '$' ? j + 1 : pos;
 }
 
-std::string QuoteSqlLiteral(std::string_view text, bool is_bytes) {
-  static constexpr std::string_view kHex = "0123456789abcdef";
-  std::string out(is_bytes ? "b'" : "'");
+Str QuoteSqlLiteral(SV text, bool is_bytes) {
+  static constexpr SV kHex = "0123456789abcdef";
+  Str out(is_bytes ? "b'" : "'");
   out.reserve(text.size() + 3U);
   for (const unsigned char ch : text) {
     if (ch == '\'' || ch == '\\') {
@@ -424,16 +420,16 @@ std::string QuoteSqlLiteral(std::string_view text, bool is_bytes) {
   return out;
 }
 
-std::string FormatValueAsSqlLiteral(const Value& value) {
-  if (value.IsNull() || value.type == ValueType::kNull) {
+Str FormatValueAsSqlLiteral(const Value& value) {
+  if (value.IsNull() || value.type == VT::kNull) {
     return "NULL";
   }
   switch (value.type) {
-    case ValueType::kNull:
+    case VT::kNull:
       return "NULL";
-    case ValueType::kInt64:
-      return std::to_string(value.value.int_value);
-    case ValueType::kDouble: {
+    case VT::kInt64:
+      return to_string(value.value.int_value);
+    case VT::kDouble: {
       const double d = value.value.double_value;
       if (!std::isfinite(d)) {
         return std::isnan(d) ? "CAST('NaN' AS FLOAT64)"
@@ -443,38 +439,35 @@ std::string FormatValueAsSqlLiteral(const Value& value) {
       std::array<char, 64> buf{};
       const auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(),
                                            d, std::chars_format::general);
-      std::string out =
-          ec == std::errc{} ? std::string(buf.data(), ptr) : "0.0";
+      Str out = ec == std::errc{} ? Str(buf.data(), ptr) : "0.0";
       return out.find_first_of(".eE") == kNpos ? out + ".0" : out;
     }
-    case ValueType::kVarChar:
+    case VT::kVarChar:
       return QuoteSqlLiteral(value.value.varchar_value, false);
-    case ValueType::kBytes: {
-      const std::string_view raw = value.value.varchar_value;
+    case VT::kBytes: {
+      const SV raw = value.value.varchar_value;
       if (uint16_t dim = 0;
-          value.IsVector() &&
-          PeekVectorDimension(raw, &dim) == Status::kSuccess) {
+          value.IsVector() && PeekVectorDimension(raw, &dim) == kOk) {
         if (auto fmt = FormatVectorText(raw); fmt) {
           return "CAST(" + QuoteSqlLiteral(fmt.Value(), false) + " AS VECTOR(" +
-                 std::to_string(dim) + "))";
+                 to_string(dim) + "))";
         }
       }
       return QuoteSqlLiteral(raw, true);
     }
-    case ValueType::kDate:
+    case VT::kDate:
       return "DATE '" + value.AsString() + "'";
-    case ValueType::kNumeric:
+    case VT::kNumeric:
       return "NUMERIC '" + value.AsString() + "'";
-    case ValueType::kArray: {
-      std::string out = "[";
+    case VT::kArray: {
+      Str out = "[";
       for (const Value& e : value.ArrayElements()) {
         out += (out.size() > 1 ? ", " : "") + FormatValueAsSqlLiteral(e);
       }
-      out.push_back(']');
-      return out;
+      return out + ']';
     }
-    case ValueType::kStruct: {
-      std::string out = "STRUCT(";
+    case VT::kStruct: {
+      Str out = "STRUCT(";
       for (const auto& [name, val] : value.StructFields()) {
         out += (out.size() > 7 ? ", " : "") + FormatValueAsSqlLiteral(val);
         if (!name.empty()) {
@@ -485,28 +478,27 @@ std::string FormatValueAsSqlLiteral(const Value& value) {
           out.push_back('`');
         }
       }
-      out.push_back(')');
-      return out;
+      return out + ')';
     }
   }
   return "NULL";
 }
 
 struct SqlScanner {
-  std::string_view sql;
-  const std::vector<Value>* dollar_params;
+  SV sql;
+  const vector<Value>* dollar_params;
   ParameterizedTemplatePlan out{};
   size_t i{0};
   size_t last_non_trivia_end{0};
   bool at_stmt_start{true};
 
-  void EmitRaw(std::string_view sv) {
+  void EmitRaw(SV sv) {
     if (dollar_params != nullptr) {
       out.expanded_sql.append(sv);
       out.parse_sql.append(sv);
     }
   }
-  void Emit(std::string_view sv) {
+  void Emit(SV sv) {
     out.fingerprint.append(sv);
     EmitRaw(sv);
   }
@@ -535,19 +527,18 @@ struct SqlScanner {
       }
     }
   }
-  void AppendInline(Value val, std::string_view fp) {
+  void AppendInline(Value val, SV fp) {
     out.base_parameters.push_back(std::move(val));
-    out.dollar_slot_indices.emplace_back(std::nullopt);
+    out.dollar_slot_indices.emplace_back(nullopt);
     out.fingerprint.append(fp);
   }
-  [[nodiscard]] bool EndsWithKeyword(size_t end, std::string_view kw) const {
+  [[nodiscard]] bool EndsWithKeyword(size_t end, SV kw) const {
     return kw.size() <= end && KeywordAt(sql, end - kw.size(), kw);
   }
-  [[nodiscard]] bool EndsWithAnyKeyword(
-      size_t end, std::initializer_list<std::string_view> kws) const {
-    return std::any_of(kws.begin(), kws.end(), [&](std::string_view kw) {
-      return EndsWithKeyword(end, kw);
-    });
+  [[nodiscard]] bool EndsWithAnyKeyword(size_t end,
+                                        std::initializer_list<SV> kws) const {
+    return std::any_of(kws.begin(), kws.end(),
+                       [&](SV kw) { return EndsWithKeyword(end, kw); });
   }
 
   StatusOr<bool> TryConsumeDollarParam(bool allow_slot) {
@@ -563,46 +554,45 @@ struct SqlScanner {
       return false;
     }
     size_t num = 0;
-    const std::string_view digits = sql.substr(i + 1, end - i - 1);
+    const SV digits = sql.substr(i + 1, end - i - 1);
     if (!TryParseInt(digits, &num) || num == 0) {
-      return InvArg("there is no parameter $" + std::string(digits));
+      return InvArg("there is no parameter $" + Str(digits));
     }
     if (num > dollar_params->size()) {
       return ParamOutOfRange(digits, dollar_params->size());
     }
     out.required_parameter_count = std::max(out.required_parameter_count, num);
     const Value& val = (*dollar_params)[num - 1];
-    const std::string expanded_lit = FormatValueAsSqlLiteral(val);
-    std::string_view parse_lit = expanded_lit;
-    std::string_view fp_lit = expanded_lit;
-    std::optional<Value> bind_default;
+    const Str expanded_lit = FormatValueAsSqlLiteral(val);
+    SV parse_lit = expanded_lit, fp_lit = expanded_lit;
+    optional<Value> bind_default;
     const bool can_bind =
-        allow_slot && !val.IsNull() && val.type != ValueType::kNull &&
+        allow_slot && !val.IsNull() && val.type != VT::kNull &&
         !EndsWithAnyKeyword(last_non_trivia_end,
                             {"DATETIME", "TIME", "NUMERIC", "DECIMAL",
                              "BIGNUMERIC", "BIGDECIMAL"});
     if (can_bind) {
-      if (val.type == ValueType::kInt64) {
+      if (val.type == VT::kInt64) {
         parse_lit = val.value.int_value < 0 ? "0" : parse_lit;
         fp_lit = "0";
         bind_default = Value(int64_t{0});
-      } else if (val.type == ValueType::kDouble &&
+      } else if (val.type == VT::kDouble &&
                  std::isfinite(val.value.double_value)) {
         parse_lit = std::signbit(val.value.double_value) ? "0.0" : parse_lit;
         fp_lit = "0.0";
         bind_default = Value(0.0);
-      } else if (val.type == ValueType::kVarChar) {
-        const std::string_view sv = val.value.varchar_value;
+      } else if (val.type == VT::kVarChar) {
+        const SV sv = val.value.varchar_value;
         if (sv.find('\0') == kNpos &&
             (!EndsWithKeyword(last_non_trivia_end, "TIMESTAMP") ||
-             NormalizeTimestampText(std::string(sv)).has_value())) {
+             NormalizeTimestampText(Str(sv)).has_value())) {
           fp_lit = "'?'";
-          bind_default = Value(std::string());
+          bind_default = Value(Str());
         }
-      } else if (val.type == ValueType::kBytes && !val.IsVector()) {
+      } else if (val.type == VT::kBytes && !val.IsVector()) {
         fp_lit = "'?'";
-        bind_default = Value::Bytes(std::string());
-      } else if (val.type == ValueType::kDate) {
+        bind_default = Value::Bytes(Str());
+      } else if (val.type == VT::kDate) {
         fp_lit = "DATE '?'";
         bind_default = val;
       }
@@ -614,9 +604,8 @@ struct SqlScanner {
       out.templatable = false;
     }
     out.fingerprint.append(fp_lit);
-    for (auto [dst, lit] :
-         {std::pair{&out.expanded_sql, std::string_view(expanded_lit)},
-          std::pair{&out.parse_sql, parse_lit}}) {
+    for (auto [dst, lit] : {std::pair{&out.expanded_sql, SV(expanded_lit)},
+                            std::pair{&out.parse_sql, parse_lit}}) {
       if (lit.starts_with('-') && dst->ends_with('-')) {
         dst->push_back(' ');
       }
@@ -630,7 +619,7 @@ struct SqlScanner {
     EmitSpaces();
     ASSIGN_OR_RETURN(bool, handled, TryConsumeDollarParam(false));
     if (handled) {
-      return Status::kSuccess;
+      return kOk;
     }
     const size_t start = i;
     AdvanceWhile([&](char c) {
@@ -641,13 +630,12 @@ struct SqlScanner {
       AdvanceQuoted('\'', true);
     }
     Emit(sql.substr(start, i - start));
-    return Status::kSuccess;
+    return kOk;
   }
 
   void ScanStringLiteral(bool is_triple, char quote) {
     const size_t quote_pos = i;
-    bool is_raw = false;
-    bool is_bytes = false;
+    bool is_raw = false, is_bytes = false;
     size_t p = quote_pos;
     for (; quote_pos - p < 3 && p > 0; --p) {
       const char c = AsciiToUpper(sql[p - 1]);
@@ -659,9 +647,9 @@ struct SqlScanner {
     if (p > 0 && (IsAlnum(sql[p - 1]) || sql[p - 1] == '_')) {
       is_bytes = is_raw = false;
     }
-    const std::string_view delim = sql.substr(quote_pos, is_triple ? 3 : 1);
+    const SV delim = sql.substr(quote_pos, is_triple ? 3 : 1);
     i += delim.size();
-    std::string literal;
+    Str literal;
     bool closed = false;
     while (i < sql.size()) {
       if (!is_raw && sql[i] == '\\' && i + 1 < sql.size()) {
@@ -715,9 +703,9 @@ struct SqlScanner {
            (sql[i] != '$' || DollarQuoteDelimiterEnd(sql, i) <= i + 1)) {
       ++i;
     }
-    const std::string_view raw = sql.substr(start, i - start);
+    const SV raw = sql.substr(start, i - start);
     std::array<char, 24> up_buf{};
-    std::string_view up;
+    SV up;
     if (start_ok && (i == sql.size() || !IsIdentChar(sql[i])) &&
         raw.size() <= up_buf.size()) {
       for (size_t k = 0; k < raw.size(); ++k) {
@@ -744,7 +732,7 @@ struct SqlScanner {
       out.templatable = false;
     }
     last_non_trivia_end = i;
-    return Status::kSuccess;
+    return kOk;
   }
 
   void ScanNumber() {
@@ -774,7 +762,7 @@ struct SqlScanner {
                                                                             : 1;
       AdvanceWhile(IsDigit);
     }
-    const std::string_view token = sql.substr(begin, i - begin);
+    const SV token = sql.substr(begin, i - begin);
     EmitRaw(token);
     double d = 0;
     int64_t v = 0;
@@ -795,8 +783,7 @@ struct SqlScanner {
     }
     out.templatable = true;
     while (i < sql.size()) {
-      const char ch = sql[i];
-      const char next = i + 1 < sql.size() ? sql[i + 1] : '\0';
+      const char ch = sql[i], next = i + 1 < sql.size() ? sql[i + 1] : '\0';
       if (IsSpace(ch)) {
         EmitSpaces();
         continue;
@@ -830,12 +817,12 @@ struct SqlScanner {
       if (ch == '$') {
         if (const size_t d_end = DollarQuoteDelimiterEnd(sql, i);
             d_end > i + 1) {
-          const std::string_view delim = sql.substr(i, d_end - i);
+          const SV delim = sql.substr(i, d_end - i);
           const size_t close = sql.find(delim, d_end);
           const size_t next_i =
               close == kNpos ? sql.size() : close + delim.size();
           EmitRaw(sql.substr(i, next_i - i));
-          AppendInline(Value(std::string(sql.substr(
+          AppendInline(Value(Str(sql.substr(
                            d_end, std::min(close, sql.size()) - d_end))),
                        "'?'");
           i = last_non_trivia_end = next_i;
@@ -866,7 +853,7 @@ struct SqlScanner {
 
 }  // namespace
 
-SqlTemplate ExtractSqlTemplate(std::string_view sql) {
+SqlTemplate ExtractSqlTemplate(SV sql) {
   if (auto s = SqlScanner{.sql = sql, .dollar_params = nullptr}.Run();
       s.HasValue()) {
     auto p = s.MoveValue();
@@ -878,22 +865,21 @@ SqlTemplate ExtractSqlTemplate(std::string_view sql) {
 }
 
 StatusOr<ParameterizedTemplatePlan> ExpandDollarParameters(
-    std::string_view sql, const std::vector<Value>& parameters) {
+    SV sql, const vector<Value>& parameters) {
   return SqlScanner{.sql = sql, .dollar_params = &parameters}.Run();
 }
 
-StatusOr<std::vector<Value>> BindParameterizedSlots(
-    const ParameterizedTemplatePlan& plan,
-    const std::vector<Value>& parameters) {
+StatusOr<vector<Value>> BindParameterizedSlots(
+    const ParameterizedTemplatePlan& plan, const vector<Value>& parameters) {
   if (parameters.size() < plan.required_parameter_count) {
-    return ParamOutOfRange(std::to_string(plan.required_parameter_count),
+    return ParamOutOfRange(to_string(plan.required_parameter_count),
                            parameters.size());
   }
-  std::vector<Value> bound = plan.base_parameters;
+  vector<Value> bound = plan.base_parameters;
   for (size_t i = 0; i < plan.dollar_slot_indices.size(); ++i) {
     if (const auto slot = plan.dollar_slot_indices[i]) {
       if (*slot >= parameters.size()) {
-        return InvArg("parameter index $" + std::to_string(*slot + 1) +
+        return InvArg("parameter index $" + to_string(*slot + 1) +
                       " out of range");
       }
       bound[i] = parameters[*slot];
@@ -903,15 +889,14 @@ StatusOr<std::vector<Value>> BindParameterizedSlots(
 }
 
 StatusOr<std::unique_ptr<Statement>> BindStatementLiterals(
-    const Statement& statement, const std::vector<Value>& parameters) {
+    const Statement& statement, const vector<Value>& parameters) {
   Binder binder{.params = parameters};
   std::unique_ptr<Statement> bound;
   switch (statement.Type()) {
     case StatementType::kSelect: {
-      ASSIGN_OR_RETURN(
-          SelectPtr, sel,
-          binder.BindSelect(dynamic_cast<const SelectStatement&>(statement)));
-      bound = std::make_unique<SelectStatement>(std::move(*sel));
+      ASSIGN_OR_RETURN(SelectPtr, sel,
+                       binder.BindSelect(dynamic_cast<const Stmt&>(statement)));
+      bound = std::make_unique<Stmt>(std::move(*sel));
       break;
     }
     case StatementType::kInsert: {

@@ -75,88 +75,19 @@ using Col = ColumnName;
 using StrVec = std::vector<std::string>;
 using StrSet = std::unordered_set<std::string>;
 
-template <typename T, typename... Ts>
-constexpr bool OneOf(T v, Ts... xs) {
-  return ((v == xs) || ...);
-}
-template <typename R, typename T>
-bool Has(const R& r, const T& v) {
-  return rg::find(r, v) != rg::end(r);
-}
-bool IsCol(const Expr& e) { return e && e->Type() == TT::kColumnValue; }
-bool IsConst(const Expr& e) { return e && e->Type() == TT::kConstantValue; }
-const Col& ColOf(const Expr& e) { return e->AsColumnValue().GetColumnName(); }
-const Value& ValOf(const Expr& e) { return e->AsConstantValue().GetValue(); }
-bool HasPred(const LE& e) { return e.predicate && *e.predicate; }
-std::string ExprText(const Expr& e) {
-  return e ? e->ToString() : std::string("<null>");
-}
 bool SameExpr(const Expr& a, const Expr& b) {
   return (!a && !b) ||
          (a && b && ExpressionIdentity(a) == ExpressionIdentity(b));
 }
-bool IsRangeCmp(BO op) {
-  return OneOf(op, BO::kLessThan, BO::kLessThanEquals, BO::kGreaterThan,
-               BO::kGreaterThanEquals);
-}
-bool IsOrdCmp(BO op) {
-  return op == BO::kEquals || op == BO::kNotEquals || IsRangeCmp(op);
-}
-bool IsAnyCmp(BO op) {
-  return IsOrdCmp(op) || OneOf(op, BO::kIsDistinctFrom, BO::kIsNotDistinctFrom);
-}
-BO MirrorCmp(BO op) {
-  return op == BO::kLessThan            ? BO::kGreaterThan
-         : op == BO::kGreaterThan       ? BO::kLessThan
-         : op == BO::kLessThanEquals    ? BO::kGreaterThanEquals
-         : op == BO::kGreaterThanEquals ? BO::kLessThanEquals
-                                        : op;
-}
 bool IsSetOp(LO op) {
   return OneOf(op, LO::kUnion, LO::kUnionAll, LO::kIntersect, LO::kIntersectAll,
                LO::kExcept, LO::kExceptAll);
-}
-bool GroupHasOp(const Memo& m, GroupId g, LO op) {
-  return rg::any_of(m.Get(g).expressions,
-                    [op](const LE& e) { return e.operation == op; });
-}
-std::optional<bool> NullsAt(const std::vector<std::optional<bool>>& v,
-                            size_t i) {
-  return i < v.size() ? v[i] : std::nullopt;
-}
-void AppendLen(std::string& out, std::string_view text, char sep = ':') {
-  AppendInteger(out, text.size());
-  out.push_back(sep);
-  out.append(text);
-}
-std::optional<std::pair<Col, Col>> MatchColEq(const Expr& e) {
-  if (!e || e->Type() != TT::kBinaryExp) {
-    return std::nullopt;
-  }
-  const auto& b = e->AsBinaryExpression();
-  return b.Op() == BO::kEquals && IsCol(b.Left()) && IsCol(b.Right())
-             ? std::optional(std::pair{ColOf(b.Left()), ColOf(b.Right())})
-             : std::nullopt;
 }
 bool SameColRef(const Col& a, const Col& b) {
   return (a.schema.empty() || b.schema.empty()
               ? (a.schema.empty() && b.schema.empty())
               : IdentifierEquals(a.schema, b.schema)) &&
          IdentifierEquals(a.name, b.name);
-}
-StrVec Normalize(StrVec rels) {
-  rg::sort(rels);
-  const auto [f, l] = rg::unique(rels);
-  rels.erase(f, l);
-  return rels;
-}
-StrVec UnionRels(const StrVec& l, const StrVec& r) {
-  StrVec out;
-  rg::set_union(l, r, std::back_inserter(out));
-  return out;
-}
-bool RelsDisjoint(const StrVec& a, const StrVec& b) {
-  return rg::none_of(a, [&](const std::string& r) { return Has(b, r); });
 }
 template <typename Range>
 std::string FormatIds(const Range& ids, char prefix, char suffix) {
@@ -176,16 +107,7 @@ std::string FormatIds(const Range& ids, char prefix, char suffix) {
 }
 const Column* FindCol(const Memo& m, const std::string& rel,
                       const std::string& name) {
-  if (rel.empty() || name.empty()) {
-    return nullptr;
-  }
-  const auto& schemas = m.GetTableSchemas();
-  const auto it = schemas.find(rel);
-  const int off = it == schemas.end() ? -1 : it->second.Offset(Col("", name));
-  return off < 0 ? nullptr : &it->second.GetColumn(static_cast<size_t>(off));
-}
-const Column* FindCol(const Memo& m, const Col& c) {
-  return FindCol(m, c.schema, c.name);
+  return LookupMemoCol(m, Col(rel, name));
 }
 const Schema* FindSchemaByKeyOrName(const Memo& m, const std::string& rel) {
   const auto& schemas = m.GetTableSchemas();
@@ -211,7 +133,7 @@ bool ChildrenPartitionGroup(const Group& l, const Group& r, const Group& tgt) {
 }
 uint64_t ExprPrefixHash(const LE& e) {
   uint64_t h = 14695981039346656037ULL;
-  const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
+  auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
   mix(static_cast<uint64_t>(e.operation));
   mix(e.table.size());
   for (unsigned char c : e.table) {
@@ -469,11 +391,6 @@ void PushSingleRelationConjuncts(Memo& memo, GroupId input, const Expr& pred) {
   }
 }
 
-bool OutputMatchesColumn(const NE& out, const Col& col) {
-  return (!out.name.empty() && out.name == col.ToString()) ||
-         (IsCol(out.expression) && ColOf(out.expression) == col);
-}
-
 OptExpr RewriteThroughOutputsImpl(  // NOLINT(misc-no-recursion)
     const Expr& e, const std::vector<NE>& outs, bool for_having) {
   if (!e || (for_having && e->Type() == TT::kAggregateExp)) {
@@ -518,7 +435,7 @@ Expr BuildEqualityOnAllColumns(const Memo& memo, const LE& expr, GroupId lid,
     return OneOf(t, VT::kInt64, VT::kVarChar, VT::kDate, VT::kBytes);
   };
   const auto safe = [&](const Col& c, std::optional<VT> known) {
-    if (const Column* meta = FindCol(memo, c)) {
+    if (const Column* meta = LookupMemoCol(memo, c)) {
       return !meta->IsVector() && nan_free(meta->Type());
     }
     return known && *known != VT::kNull && nan_free(*known);
@@ -830,7 +747,41 @@ class IdBuf {
     }
     return *this;
   }
-  IdBuf& Val(const Value& v);
+  IdBuf& Val(const Value& v) {
+    *this << 'v' << static_cast<int>(v.type) << ':'
+          << static_cast<unsigned>(v.Collation()) << ':'
+          << static_cast<int>(v.IsUnsigned()) << ':'
+          << static_cast<int>(v.IsInterval()) << ':';
+    switch (v.type) {
+      case VT::kNull:
+        return *this;
+      case VT::kInt64:
+      case VT::kDate:
+        return *this << v.value.int_value;
+      case VT::kDouble:
+        return *this << std::bit_cast<uint64_t>(v.value.double_value);
+      case VT::kNumeric:
+        return *this << v.value.numeric_value.RawHi() << ':'
+                     << v.value.numeric_value.RawLo() << ':'
+                     << static_cast<unsigned>(v.value.numeric_value.Scale());
+      case VT::kVarChar:
+      case VT::kBytes:
+        return Str(v.value.varchar_value);
+      case VT::kArray:
+        *this << v.ArrayElements().size() << ':';
+        for (const Value& el : v.ArrayElements()) {
+          Val(el) << ';';
+        }
+        return Str(v.ArrayElementSqlType());
+      case VT::kStruct:
+        *this << v.StructFields().size() << ':';
+        for (const auto& [name, field] : v.StructFields()) {
+          (Str(name) << '=').Val(field) << ';';
+        }
+        return *this;
+    }
+    return *this;
+  }
   IdBuf& E(const Expr& e);
   IdBuf& List(const std::vector<Expr>& list) {
     for (const Expr& e : list) {
@@ -851,48 +802,6 @@ class IdBuf {
  private:
   std::string s_;
 };
-
-IdBuf& IdBuf::Val(const Value& v) {
-  *this << 'v' << static_cast<int>(v.type) << ':'
-        << static_cast<unsigned>(v.Collation()) << ':'
-        << static_cast<int>(v.IsUnsigned()) << ':'
-        << static_cast<int>(v.IsInterval()) << ':';
-  switch (v.type) {
-    case VT::kNull:
-      break;
-    case VT::kInt64:
-    case VT::kDate:
-      *this << v.value.int_value;
-      break;
-    case VT::kDouble:
-      *this << std::bit_cast<uint64_t>(v.value.double_value);
-      break;
-    case VT::kNumeric:
-      *this << v.value.numeric_value.RawHi() << ':'
-            << v.value.numeric_value.RawLo() << ':'
-            << static_cast<unsigned>(v.value.numeric_value.Scale());
-      break;
-    case VT::kVarChar:
-    case VT::kBytes:
-      Str(v.value.varchar_value);
-      break;
-    case VT::kArray:
-      *this << v.ArrayElements().size() << ':';
-      for (const Value& el : v.ArrayElements()) {
-        Val(el) << ';';
-      }
-      Str(v.ArrayElementSqlType());
-      break;
-    case VT::kStruct:
-      *this << v.StructFields().size() << ':';
-      for (const auto& [name, field] : v.StructFields()) {
-        Str(name) << '=';
-        Val(field) << ';';
-      }
-      break;
-  }
-  return *this;
-}
 
 IdBuf& IdBuf::E(const Expr& e) {
   if (!e) {
@@ -921,14 +830,16 @@ IdBuf& IdBuf::E(const Expr& e) {
       *this << static_cast<int>(a.GetType()) << ':' << a.Distinct() << ':'
             << static_cast<int>(a.GetNullHandling()) << ':'
             << static_cast<int>(a.Having()) << ':';
-      E(a.Child()) << ':';
-      E(a.HavingCondition()) << ':';
-      E(a.SecondaryArg()) << ':';
-      List(a.TrailingArgs()) << ':';
-      E(a.WhereFilter()) << ':';
-      Str(a.ArrayElementSqlType()) << ':';
-      OptLim(a.InnerLimit()) << ':';
-      Orders(a.InnerOrderBy()) << ':';
+      (((((E(a.Child()) << ':').E(a.HavingCondition()) << ':')
+             .E(a.SecondaryArg())
+         << ':')
+            .List(a.TrailingArgs())
+        << ':')
+           .E(a.WhereFilter())
+       << ':')
+              .Str(a.ArrayElementSqlType())
+          << ':';
+      (OptLim(a.InnerLimit()) << ':').Orders(a.InnerOrderBy()) << ':';
       return List(a.InnerGroupBy());
     }
     case TT::kFunctionCallExp: {
@@ -952,17 +863,15 @@ IdBuf& IdBuf::E(const Expr& e) {
       const auto& w = e->AsWindowFunctionCallExpression();
       Str(w.function) << ':' << w.distinct << ':' << w.respect_nulls << ':'
                       << w.ignore_nulls << ':';
-      List(w.args) << ':';
-      E(w.where_filter) << ':';
-      List(w.partition_by) << ':';
+      ((List(w.args) << ':').E(w.where_filter) << ':').List(w.partition_by)
+          << ':';
       Orders(w.order_by) << ':' << static_cast<int>(w.frame_unit) << ':'
                          << static_cast<int>(w.frame_start.type) << ':';
       E(w.frame_start.offset)
           << ':' << static_cast<int>(w.frame_end.type) << ':';
       E(w.frame_end.offset)
           << ':' << w.has_frame << ':' << static_cast<int>(w.exclusion) << ':';
-      OptLim(w.inner_limit) << ':';
-      return Orders(w.inner_order_by);
+      return (OptLim(w.inner_limit) << ':').Orders(w.inner_order_by);
     }
     case TT::kCastExp: {
       const auto& c = e->AsCastExpression();
@@ -1042,9 +951,10 @@ std::string PredicateTag(const OptExpr& p) {
   return p && *p ? (*p)->ToString() : std::string("<none>");
 }
 std::shared_ptr<AggregateExpression> CloneAggregate(
-    const AggregateExpression& s, bool distinct) {
-  auto c =
-      std::make_shared<AggregateExpression>(s.GetType(), s.Child(), distinct);
+    const AggregateExpression& s, bool distinct,
+    std::optional<Expr> child_override) {
+  auto c = std::make_shared<AggregateExpression>(
+      s.GetType(), child_override.value_or(s.Child()), distinct);
   c->SetNullHandling(s.GetNullHandling());
   if (s.Having() != AggregateHavingModifier::kNone) {
     c->SetHaving(s.Having(), s.HavingCondition());
@@ -1121,13 +1031,13 @@ bool ContainsAggregate(const Expr& e) {
                rg::any_of(ExpressionChildren(e), ContainsAggregate));
 }
 bool ColumnsProvenDifferentType(const Memo& m, const Col& l, const Col& r) {
-  const Column* lc = FindCol(m, l);
-  const Column* rc = FindCol(m, r);
+  const Column* lc = LookupMemoCol(m, l);
+  const Column* rc = LookupMemoCol(m, r);
   return lc != nullptr && rc != nullptr &&
          (lc->Type() != rc->Type() || lc->GetCollation() != rc->GetCollation());
 }
 bool ColumnHasNonBinaryCollation(const Memo& m, const Col& col) {
-  const Column* c = FindCol(m, col);
+  const Column* c = LookupMemoCol(m, col);
   return c != nullptr && c->GetCollation() != 0;
 }
 bool RelationHasNonBinaryCollation(const Memo& m, const std::string& rel) {
@@ -1324,7 +1234,7 @@ StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
   if (rels.empty()) {
     return bad("empty join graph");
   }
-  const StrVec norm = Normalize(rels);
+  const StrVec norm = NormalizeRels(rels);
   if (norm.size() != rels.size()) {
     return bad("duplicate relation in join graph");
   }
@@ -1551,7 +1461,7 @@ std::vector<GroupId> Memo::DrainTouchedGroups() {
 }
 StatusOr<GroupId> Memo::TryEnsureGroup(
     StrVec relations) {  // NOLINT(misc-no-recursion)
-  const StrVec rels = Normalize(std::move(relations));
+  const StrVec rels = NormalizeRels(std::move(relations));
   if (rels.empty()) {
     return StatusError(StatusCode::kInvalidArgument, "empty memo group");
   }
@@ -1587,7 +1497,7 @@ GroupId Memo::EnsureGroup(StrVec relations) {
 }
 GroupId Memo::EnsureDerivedGroup(const StrVec& relations,
                                  std::string_view tag) {
-  const StrVec norm = Normalize(relations);
+  const StrVec norm = NormalizeRels(relations);
   std::string key(tag);
   key.push_back('|');
   key.append(GroupKey(norm));
@@ -1604,7 +1514,7 @@ GroupId Memo::EnsureDerivedGroup(const StrVec& relations,
 }
 
 StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
-  const auto bad = [](const char* msg) {
+  auto bad = [](const char* msg) {
     return StatusError(StatusCode::kInvalidArgument, msg);
   };
   if (group >= groups_.size()) {
@@ -1618,11 +1528,19 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
       !expr.partition_by.empty()) {
     expr.grouping_sets = std::move(expr.partition_by);
   }
-  const auto valid = [&](GroupId id) { return id < groups_.size(); };
+  auto valid = [&](GroupId id) { return id < groups_.size(); };
+  auto same_rels = [](const Group& a, const Group& b) {
+    return (HasExactMask(a) && HasExactMask(b))
+               ? a.relation_mask == b.relation_mask
+               : (a.relations.size() == b.relations.size() &&
+                  rg::all_of(a.relations, [&](const std::string& r) {
+                    return Has(b.relations, r);
+                  }));
+  };
   const LO op = expr.operation;
   const auto& kids = expr.children;
   if (op == LO::kScan) {
-    const auto scans = [&](const std::string& r) {
+    auto scans = [&](const std::string& r) {
       if (r == expr.table) {
         return true;
       }
@@ -1713,15 +1631,7 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
     if (!valid(kids[0])) {
       return bad("single-child logical operator child out of range");
     }
-    const Group& cg = groups_[kids[0]];
-    const bool same =
-        (HasExactMask(cg) && HasExactMask(tgt))
-            ? cg.relation_mask == tgt.relation_mask
-            : (cg.relations.size() == tgt.relations.size() &&
-               rg::all_of(cg.relations, [&](const std::string& r) {
-                 return Has(tgt.relations, r);
-               }));
-    if (!same) {
+    if (!same_rels(groups_[kids[0]], tgt)) {
       return bad("operator must preserve the group's relation set");
     }
     if (op == LO::kSelection && !HasPred(expr)) {
@@ -2209,7 +2119,7 @@ bool PlannerCmpCompat(const Memo& m, const Col& col, const Value& v) {
     return true;
   }
   if (*ct == v.type) {
-    const Column* c = v.IsInterval() ? FindCol(m, col) : nullptr;
+    const Column* c = v.IsInterval() ? LookupMemoCol(m, col) : nullptr;
     return c == nullptr || c->IsInterval();
   }
   return OneOf(*ct, VT::kInt64, VT::kDouble) &&
@@ -2356,7 +2266,7 @@ bool HavingConjunctRejectsUnmatchedGroup(const Expr& resolved) {
                                                  {"__unmatched_having__"});
 }
 std::optional<VT> ResolveMemoColumnType(const Memo& m, const Col& col) {
-  const Column* c = col.name == "*" ? nullptr : FindCol(m, col);
+  const Column* c = col.name == "*" ? nullptr : LookupMemoCol(m, col);
   return c != nullptr ? std::optional(c->Type()) : std::nullopt;
 }
 bool SafePlannerExpression(const Memo& m, const Expr& e) {
@@ -2409,38 +2319,19 @@ std::vector<Col> ExtractCols(const std::vector<Expr>& exprs) {
 bool HasColRef(const std::vector<Col>& cols, const Col& tgt) {
   return rg::any_of(cols, [&](const Col& c) { return SameColRef(tgt, c); });
 }
-LE WithKids(LE e, std::vector<GroupId> kids) {
-  e.children = std::move(kids);
-  return e;
-}
 LE MakeUnary(LO op, GroupId c) { return {.operation = op, .children = {c}}; }
 LE MakeSel(GroupId c, Expr p, std::vector<NE> tl = {}, Schema sc = {}) {
-  return {.operation = LO::kSelection,
-          .children = {c},
-          .predicate = std::move(p),
-          .target_list = std::move(tl),
-          .output_schema = std::move(sc)};
+  return MakeLE(LO::kSelection, {c}, std::move(p), std::move(tl),
+                std::move(sc));
 }
 LE MakeProj(GroupId c, std::vector<NE> tl, Schema sc = {}) {
-  return {.operation = LO::kProjection,
-          .children = {c},
-          .target_list = std::move(tl),
-          .output_schema = std::move(sc)};
+  return MakeLE(LO::kProjection, {c}, {}, std::move(tl), std::move(sc));
 }
 LE MakeLimit(GroupId c, size_t count, size_t offset = 0) {
   return {.operation = LO::kLimit,
           .children = {c},
           .limit_count = count,
           .limit_offset = offset};
-}
-LE MakeBin(LO op, GroupId l, GroupId r, OptExpr p = std::nullopt,
-           std::vector<NE> tl = {}, Schema sc = {}, uint8_t jt = 0) {
-  return {.operation = op,
-          .children = {l, r},
-          .predicate = std::move(p),
-          .target_list = std::move(tl),
-          .join_type = jt,
-          .output_schema = std::move(sc)};
 }
 LE MakeTopN(GroupId c, const LE& src, size_t count, size_t offset, bool ties,
             size_t prior = 0, Schema sc = {},
@@ -2462,38 +2353,7 @@ void AddEmptyForGroup(Memo& m, GroupId g) {
   }
 }
 
-struct Builder {
-  Memo& m;
-  GroupId g;
-  Builder(Memo& memo, GroupId group) : m(memo), g(group) {}
-  [[nodiscard]] GroupId Derive(const StrVec& rels, std::string_view tag, LE e,
-                               std::initializer_list<GroupId> forbid = {},
-                               bool inherit = false) const {
-    if (Has(e.children, kInvalidGroup)) {
-      return kInvalidGroup;
-    }
-    const GroupId id = m.EnsureDerivedGroup(rels, tag);
-    if (id == kInvalidGroup || id == g || Has(forbid, id)) {
-      return kInvalidGroup;
-    }
-    if (inherit) {
-      InheritBranchLocal(m, id, g);
-    }
-    m.AddExpression(id, std::move(e));
-    return id;
-  }
-  [[nodiscard]] GroupId DeriveSel(std::string_view pfx, GroupId c,
-                                  const Expr& p) const {
-    return Derive(m.Get(c).relations,
-                  std::string(pfx) + GroupIdsTag({c}) + p->ToString(),
-                  MakeSel(c, p), {c}, /*inherit=*/true);
-  }
-  void Emit(LE e) const {
-    if (!Has(e.children, kInvalidGroup)) {
-      m.AddExpression(g, std::move(e));
-    }
-  }
-};
+using Bld = RuleBuilder;
 
 void AppendOrderSig(const std::vector<NE>& targets,
                     const std::vector<bool>& asc,
@@ -2505,6 +2365,31 @@ void AppendOrderSig(const std::vector<NE>& targets,
     const auto nf = NullsAt(nfs, j);
     out->push_back(nf ? (*nf ? '1' : '0') : '?');
   }
+}
+
+Schema ResolveGroupSchema(const Memo& m, GroupId c) {
+  const auto& ex = m.Get(c).expressions;
+  const auto it = rg::find_if(
+      ex, [](const LE& x) { return x.output_schema.ColumnCount() != 0; });
+  Schema s = it != ex.end() ? it->output_schema : Schema();
+  const StrVec& rels = m.Get(c).relations;
+  if (s.ColumnCount() == 0 && rels.size() == 1) {
+    if (const auto si = m.GetTableSchemas().find(rels[0]);
+        si != m.GetTableSchemas().end()) {
+      s = si->second;
+    }
+  }
+  if (rels.size() != 1) {
+    return s;
+  }
+  std::vector<Column> cols;
+  cols.reserve(s.ColumnCount());
+  for (size_t i = 0; i < s.ColumnCount(); ++i) {
+    Column col = s.GetColumn(i);
+    col.Name() = Col(rels[0], col.Name().name);
+    cols.push_back(std::move(col));
+  }
+  return Schema("", std::move(cols));
 }
 
 void AddJoinAssociativity(const Bindings& b, Memo& m, GroupId g, const LE& e,
@@ -2547,7 +2432,7 @@ void RuleLimitPrefixWindow(const Bindings& b, Memo& m, GroupId g, const LE& e) {
        (sg == g || m.Get(sg).tag.starts_with("window-prefix-limit:")))) {
     return;
   }
-  const Builder bld{m, g};
+  const Bld bld{m, g};
   for (const LE& win : m.Get(wg).expressions) {
     if (win.operation != LO::kWindow || win.children.size() != 1) {
       continue;
@@ -2616,7 +2501,7 @@ void RuleSemiLeftRotate(const Bindings& b, Memo& m, GroupId g, const LE& e) {
   const GroupId t_id = b.at("t");
   const char* pfx =
       kOuterOp == LO::kJoin ? "semi_inner_reorder_rt:" : "semi_comm_rt:";
-  const Builder bld{m, g};
+  const Bld bld{m, g};
   for (const LE& semi : m.Get(in_id).expressions) {
     if (semi.operation != LO::kSemiJoin || semi.children.size() != 2 ||
         (kCheckSafe && semi.predicate && *semi.predicate &&
@@ -2629,10 +2514,8 @@ void RuleSemiLeftRotate(const Bindings& b, Memo& m, GroupId g, const LE& e) {
     if (e.predicate && *e.predicate && !TouchesOnlyTwo(*e.predicate, rr, tr)) {
       continue;
     }
-    const GroupId rt = bld.Derive(
-        UnionRels(rr, tr),
-        pfx + GroupIdsTag({r, t_id}) + PredicateTag(e.predicate),
-        MakeBin(kOuterOp, r, t_id, e.predicate), {r, t_id}, /*inherit=*/true);
+    const GroupId rt = bld.DeriveBin(UnionRels(rr, tr), pfx, kOuterOp, r, t_id,
+                                     e.predicate, {r, t_id});
     bld.Emit(MakeBin(LO::kSemiJoin, rt, s, semi.predicate, e.target_list,
                      e.output_schema));
   }
@@ -2643,7 +2526,7 @@ void RulePushFilterPastSetop(const Bindings& b, Memo& m, GroupId g,
   if (!e.predicate || !*e.predicate) {
     return;
   }
-  const auto br_outs = [&](const Group& br) -> std::optional<std::vector<NE>> {
+  auto br_outs = [&](const Group& br) -> std::optional<std::vector<NE>> {
     if (auto bo = BranchOutputColumns(m, br)) {
       return bo;
     }
@@ -2663,19 +2546,18 @@ void RulePushFilterPastSetop(const Bindings& b, Memo& m, GroupId g,
     }
     return std::nullopt;
   };
-  const auto resolves = [&](const Group& br, const Col& col) {
-    const auto has_col = [&](const std::string& rel) {
+  auto resolves = [&](const Group& br, const Col& col) {
+    auto has_col = [&](const std::string& rel) {
       const Schema* s = FindSchemaByKeyOrName(m, rel);
       return s && s->Offset(Col("", col.name)) >= 0;
     };
-    if (!col.schema.empty()) {
-      return Has(br.relations, col.schema) && has_col(col.schema);
-    }
-    return !m.GetTableSchemas().empty() &&
-           rg::count_if(br.relations, has_col) == 1;
+    return !col.schema.empty()
+               ? (Has(br.relations, col.schema) && has_col(col.schema))
+               : (!m.GetTableSchemas().empty() &&
+                  rg::count_if(br.relations, has_col) == 1);
   };
   const auto touched = (*e.predicate)->TouchedColumns();
-  const Builder bld{m, g};
+  const Bld bld{m, g};
   for (const LE& setop : m.Get(b.at("input")).expressions) {
     if (!IsSetOp(setop.operation)) {
       continue;
@@ -2723,24 +2605,22 @@ void RulePushFilterPastSetop(const Bindings& b, Memo& m, GroupId g,
           m.Get(c).relations, "setop-filter:" + std::to_string(c) + ":" +
                                   ExpressionIdentity(bpreds[i]));
       if (f == c || f == g) {
-        break;
+        return;
       }
       m.Get(f).branch_local = true;
       m.AddExpression(f, MakeSel(c, bpreds[i]));
       kids.push_back(f);
     }
-    if (kids.size() == setop.children.size()) {
-      bld.Emit(WithKids(setop, std::move(kids)));
-    }
+    bld.Emit(WithKids(setop, std::move(kids)));
   }
 }
 
 void RulePushProjThroughUnion(const Bindings& b, Memo& m, GroupId g,
                               const LE& e) {
-  const Builder bld{m, g};
-  for (const LE& setop : m.Get(b.at("input")).expressions) {
-    if (setop.operation != LO::kUnionAll || setop.children.empty()) {
-      continue;
+  const Bld bld{m, g};
+  ForEachOp(m, b.at("input"), LO::kUnionAll, 0, [&](const LE& setop) {
+    if (setop.children.empty()) {
+      return;
     }
     const auto names = UnionOutputColumnNames(m, setop);
     std::vector<GroupId> kids;
@@ -2749,19 +2629,14 @@ void RulePushProjThroughUnion(const Bindings& b, Memo& m, GroupId g,
       if (names) {
         const auto bo = BranchOutputColumns(m, m.Get(c));
         if (!bo || bo->size() != names->size()) {
-          break;
+          return;
         }
-        bool ok = true;
         for (NE& t : tl) {
           auto rm = RemapUnionExprToBranch(t.expression, *names, *bo, false);
           if (!rm) {
-            ok = false;
-            break;
+            return;
           }
           t.expression = std::move(*rm);
-        }
-        if (!ok) {
-          break;
         }
       }
       const std::string tag = "setop-projection:" + std::to_string(c) + ":" +
@@ -2769,14 +2644,12 @@ void RulePushProjThroughUnion(const Bindings& b, Memo& m, GroupId g,
       const GroupId p =
           bld.Derive(m.Get(c).relations, tag, MakeProj(c, std::move(tl)), {c});
       if (p == kInvalidGroup) {
-        break;
+        return;
       }
       kids.push_back(p);
     }
-    if (kids.size() == setop.children.size()) {
-      bld.Emit(WithKids(setop, std::move(kids)));
-    }
-  }
+    bld.Emit(WithKids(setop, std::move(kids)));
+  });
 }
 
 void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
@@ -2785,7 +2658,7 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
   if (in.tag.starts_with("join-project-join:")) {
     return;
   }
-  const Builder bld{m, g};
+  const Bld bld{m, g};
   for (const LE& j : in.expressions) {
     if (j.operation != LO::kJoin || j.children.size() != 2 ||
         m.Get(j.children[0]).tag.starts_with("join-project-left:") ||
@@ -2849,61 +2722,41 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
 
 void RuleTopNPushThroughProj(const Bindings& b, Memo& m, GroupId g,
                              const LE& e) {
-  const Builder bld{m, g};
-  for (const LE& p : m.Get(b.at("proj")).expressions) {
-    if (p.operation != LO::kProjection || p.children.size() != 1) {
-      continue;
-    }
+  const Bld bld{m, g};
+  ForEachOp(m, b.at("proj"), LO::kProjection, 1, [&](const LE& p) {
     std::vector<NE> keys;
     for (const NE& k : e.target_list) {
       auto t = RewriteThroughOutputs(k.expression, p.target_list);
       if (!t || !*t) {
-        break;
+        return;
       }
       keys.emplace_back("", *t);
     }
-    if (keys.empty() || keys.size() != e.target_list.size()) {
-      continue;
+    if (keys.empty()) {
+      return;
     }
     const GroupId in = p.children[0];
     std::string sig =
         "topn-below-proj:" + GroupIdsTag({in}) + std::to_string(e.limit_count) +
         ":" + std::to_string(e.limit_offset) +
         (e.prior_limit_offset != 0 ? ":p" + std::to_string(e.prior_limit_offset)
-                                   : "");
-    for (const auto& k : keys) {
-      sig.push_back('|');
-      AppendLen(sig, k.expression->ToString());
-    }
-    sig += "|direction:";
-    for (bool asc : e.sort_ascending) {
-      sig.push_back(asc ? '1' : '0');
-    }
-    sig += "|nulls:";
-    for (const auto nf : e.sort_nulls_first) {
-      sig.push_back(nf ? (*nf ? '1' : '0') : '?');
-    }
-    sig += e.with_ties ? "|ties:1|projection:" : "|ties:0|projection:";
-    for (const auto& t : p.target_list) {
-      AppendLen(sig, t.name, '/');
-      sig.push_back('=');
-      AppendLen(sig, t.expression ? ExpressionIdentity(t.expression)
-                                  : std::string("<null>"));
-      sig.push_back(';');
-    }
-    sig += "|schema:";
+                                   : "") +
+        "|";
+    AppendOrderSig(keys, e.sort_ascending, e.sort_nulls_first, &sig);
+    sig += (e.with_ties ? "|ties:1|p:" : "|ties:0|p:") +
+           TargetListFingerprint(p.target_list) + "|sc:";
     for (size_t i = 0; i < p.output_schema.ColumnCount(); ++i) {
       const auto& c = p.output_schema.GetColumn(i);
       AppendLen(sig, c.Name().ToString() + ":" +
                          std::to_string(static_cast<int>(c.Type())));
     }
-    const GroupId pushed =
+    bld.Emit(MakeProj(
         bld.Derive(m.Get(in).relations, sig,
                    MakeTopN(in, e, e.limit_count, e.limit_offset, e.with_ties,
                             e.prior_limit_offset, {}, std::move(keys)),
-                   {in});
-    bld.Emit(MakeProj(pushed, p.target_list, p.output_schema));
-  }
+                   {in}),
+        p.target_list, p.output_schema));
+  });
 }
 
 void RuleUnionAllPushLimit(const Bindings& b, Memo& m, GroupId g, const LE& e) {
@@ -2911,14 +2764,14 @@ void RuleUnionAllPushLimit(const Bindings& b, Memo& m, GroupId g, const LE& e) {
   size_t cap = 0;
   if (e.with_ties || e.limit_count == 0 ||
       __builtin_add_overflow(e.limit_offset, e.limit_count, &cap) ||
-      m.Get(in).tag.starts_with("union-limit-setop:")) {
+      Tagged(m, in, "union-limit-setop:")) {
     return;
   }
-  const Builder bld{m, g};
+  const Bld bld{m, g};
   const std::string cs = std::to_string(cap);
-  for (const LE& setop : m.Get(in).expressions) {
-    if (setop.operation != LO::kUnionAll || setop.children.size() < 2) {
-      continue;
+  ForEachOp(m, in, LO::kUnionAll, 0, [&](const LE& setop) {
+    if (setop.children.size() < 2) {
+      return;
     }
     std::vector<GroupId> kids;
     for (GroupId c : setop.children) {
@@ -2926,19 +2779,16 @@ void RuleUnionAllPushLimit(const Bindings& b, Memo& m, GroupId g, const LE& e) {
           m.Get(c).relations, "union-limit:" + std::to_string(c) + ":" + cs,
           MakeLimit(c, cap), {c});
       if (lim == kInvalidGroup) {
-        break;
+        return;
       }
       kids.push_back(lim);
-    }
-    if (kids.size() != setop.children.size()) {
-      continue;
     }
     const GroupId capped =
         bld.Derive(m.Get(in).relations,
                    "union-limit-setop:" + std::to_string(in) + ":" + cs,
                    WithKids(setop, std::move(kids)));
     bld.Emit(MakeLimit(capped, e.limit_count, e.limit_offset));
-  }
+  });
 }
 
 void RulePushSelThroughAgg(const Bindings& b, Memo& m, GroupId g, const LE& e) {
@@ -3050,27 +2900,26 @@ void RuleSetopEmptyIdentity(const Bindings& /*b*/, Memo& m, GroupId g,
                             const LE& e) {
   const bool is_u = OneOf(e.operation, LO::kUnionAll, LO::kUnion);
   const bool is_x = OneOf(e.operation, LO::kExcept, LO::kExceptAll);
-  const auto empty = [&](GroupId c) { return GroupHasOp(m, c, LO::kEmpty); };
+  const auto empty = [&](GroupId c) { return HasOp(m, c, LO::kEmpty); };
   if (e.children.size() < 2 || (!is_u && !is_x) ||
       !rg::any_of(e.children, empty)) {
     return;
   }
-  const auto copy = [&](GroupId c) {
-    for (const LE& alt : m.Get(c).expressions) {
-      if (!Has(alt.children, g)) {
-        m.AddExpression(g, alt);
+  const auto single = [&](GroupId c) {
+    if (OneOf(e.operation, LO::kUnionAll, LO::kExceptAll)) {
+      for (const LE& alt : m.Get(c).expressions) {
+        if (!Has(alt.children, g)) {
+          m.AddExpression(g, alt);
+        }
       }
+    } else {
+      m.AddExpression(g, MakeUnary(LO::kDistinct, c));
     }
   };
   if (is_x) {
-    if (!empty(e.children.back()) ||
-        m.Get(e.children.front()).relations != m.Get(g).relations) {
-      return;
-    }
-    if (e.operation == LO::kExceptAll) {
-      copy(e.children.front());
-    } else {
-      m.AddExpression(g, MakeUnary(LO::kDistinct, e.children.front()));
+    if (empty(e.children.back()) &&
+        m.Get(e.children.front()).relations == m.Get(g).relations) {
+      single(e.children.front());
     }
     return;
   }
@@ -3090,11 +2939,7 @@ void RuleSetopEmptyIdentity(const Bindings& /*b*/, Memo& m, GroupId g,
     return;
   }
   if (surv.size() == 1) {
-    if (e.operation == LO::kUnionAll) {
-      copy(surv[0]);
-    } else {
-      m.AddExpression(g, MakeUnary(LO::kDistinct, surv[0]));
-    }
+    single(surv[0]);
   } else if (e.operation == LO::kUnionAll) {
     m.AddExpression(
         g, LE{.operation = LO::kUnionAll, .children = std::move(surv)});
@@ -3138,7 +2983,7 @@ void RulePushFilterThroughLeftJoin(const Bindings& b, Memo& m, GroupId g,
   if (guarded.empty()) {
     return;
   }
-  const Builder bld{m, g};
+  const Bld bld{m, g};
   const GroupId fl = bld.DeriveSel("left-join-filter:", lid, pred);
   if (fl == kInvalidGroup) {
     return;
@@ -3341,7 +3186,7 @@ void RuleSetopToExistenceJoin(const Bindings& /*b*/, Memo& m, GroupId g,
       ":" +
       (e.predicate && *e.predicate ? (*e.predicate)->ToString()
                                    : std::string("null"));
-  const Builder bld{m, g};
+  const Bld bld{m, g};
   const GroupId jg =
       bld.Derive(m.Get(g).relations, tag,
                  MakeBin(inter ? LO::kSemiJoin : LO::kAntiJoin, l, r, eq,
@@ -3392,7 +3237,7 @@ void RuleDistinctGroupByInterchange(const Bindings& /*b*/, Memo& m, GroupId g,
     return;
   }
   const GroupId c = e.children[0];
-  const Builder bld{m, g};
+  const Bld bld{m, g};
   const GroupId pg =
       bld.Derive(m.Get(c).relations,
                  "distinct-group-by-proj:" + std::to_string(c) + ":" +
@@ -3446,7 +3291,7 @@ void RuleSelfJoinElim(const Bindings& b, Memo& m, GroupId g, const LE& e) {
     m.AddExpression(g, scan);
     return;
   }
-  const Builder bld{m, g};
+  const Bld bld{m, g};
   const GroupId sg = bld.Derive(
       m.Get(g).relations,
       "self_join_scan:" + t1 + ":" + ExpressionIdentity(lg.filter), scan);
@@ -3462,7 +3307,7 @@ void RuleOuterToAntiJoin(const Bindings& b, Memo& m, GroupId g, const LE& e) {
   const std::string& tag = m.Get(in).tag;
   if (in == g || tag.starts_with("outer_to_anti_base:") ||
       tag.starts_with("outer_to_anti_base_thru:") ||
-      GroupHasOp(m, in, LO::kAntiJoin)) {
+      HasOp(m, in, LO::kAntiJoin)) {
     return;
   }
   const std::vector<LE> cands = m.Get(in).expressions;
@@ -3470,7 +3315,7 @@ void RuleOuterToAntiJoin(const Bindings& b, Memo& m, GroupId g, const LE& e) {
   const Expr sp = *e.predicate;
   const auto st = e.target_list;
   const Schema ss = e.output_schema;
-  const Builder bld{m, g};
+  const Bld bld{m, g};
   for (const LE& je : cands) {
     if (je.operation != LO::kOuterJoin || je.children.size() != 2 ||
         je.join_type != 0) {
@@ -3516,31 +3361,7 @@ void RuleFullOuterDecomp(const Bindings& b, Memo& m, GroupId g, const LE& e) {
     return;
   }
   const GroupId lid = b.at("left"), rid = b.at("right");
-  const auto qschema = [&](GroupId c) {
-    const auto& ex = m.Get(c).expressions;
-    const auto it = rg::find_if(
-        ex, [](const LE& x) { return x.output_schema.ColumnCount() != 0; });
-    Schema s = it != ex.end() ? it->output_schema : Schema();
-    const StrVec& rels = m.Get(c).relations;
-    if (s.ColumnCount() == 0 && rels.size() == 1) {
-      if (const auto si = m.GetTableSchemas().find(rels[0]);
-          si != m.GetTableSchemas().end()) {
-        s = si->second;
-      }
-    }
-    if (rels.size() != 1) {
-      return s;
-    }
-    std::vector<Column> cols;
-    cols.reserve(s.ColumnCount());
-    for (size_t i = 0; i < s.ColumnCount(); ++i) {
-      Column col = s.GetColumn(i);
-      col.Name() = Col(rels[0], col.Name().name);
-      cols.push_back(std::move(col));
-    }
-    return Schema("", std::move(cols));
-  };
-  const Schema ls = qschema(lid), rs = qschema(rid);
+  const Schema ls = ResolveGroupSchema(m, lid), rs = ResolveGroupSchema(m, rid);
   if (ls.ColumnCount() == 0 || rs.ColumnCount() == 0) {
     return;
   }
@@ -3574,23 +3395,21 @@ void RuleFullOuterDecomp(const Bindings& b, Memo& m, GroupId g, const LE& e) {
 }
 
 void RuleOuterToInner(const Bindings& b, Memo& m, GroupId g, const LE& e) {
-  if (e.operation != LO::kSelection || e.children.size() != 1 || !e.predicate ||
-      !*e.predicate) {
+  if (e.operation != LO::kSelection || e.children.size() != 1 || !HasPred(e)) {
     return;
   }
   const GroupId in = b.at("input");
-  const Builder bld{m, g};
-  for (const LE& je : m.Get(in).expressions) {
-    if (je.operation != LO::kOuterJoin || je.children.size() != 2 ||
-        je.join_type > 2) {
-      continue;
+  const Bld bld{m, g};
+  ForEachOp(m, in, LO::kOuterJoin, 2, [&](const LE& je) {
+    if (je.join_type > 2) {
+      return;
     }
     const GroupId l = je.children[0], r = je.children[1];
     if ((je.join_type != 0 && !ExpressionRejectsNullsOnRelations(
                                   *e.predicate, m.Get(l).relations)) ||
         (je.join_type != 1 && !ExpressionRejectsNullsOnRelations(
                                   *e.predicate, m.Get(r).relations))) {
-      continue;
+      return;
     }
     const GroupId ig = bld.Derive(
         m.Get(in).relations,
@@ -3599,36 +3418,33 @@ void RuleOuterToInner(const Bindings& b, Memo& m, GroupId g, const LE& e) {
                 je.output_schema),
         {in});
     bld.Emit(MakeSel(ig, *e.predicate, e.target_list, e.output_schema));
-  }
+  });
 }
 
 void RuleOuterJoinAssoc(const Bindings& b, Memo& m, GroupId g, const LE& e) {
   if (e.operation != LO::kOuterJoin || e.children.size() != 2 ||
-      e.join_type != 0 || !e.predicate || !*e.predicate) {
+      e.join_type != 0 || !HasPred(e)) {
     return;
   }
   const GroupId cid = b.at("c");
-  const Builder bld{m, g};
-  for (const LE& in : m.Get(b.at("input")).expressions) {
-    if (in.operation != LO::kOuterJoin || in.children.size() != 2 ||
-        in.join_type != 0) {
-      continue;
+  const Bld bld{m, g};
+  ForEachOp(m, b.at("input"), LO::kOuterJoin, 2, [&](const LE& in) {
+    if (in.join_type != 0) {
+      return;
     }
     const GroupId aid = in.children[0], bid = in.children[1];
     const auto& br = m.Get(bid).relations;
     const auto& cr = m.Get(cid).relations;
     if (!TouchesOnlyTwo(*e.predicate, br, cr) ||
         !ExpressionRejectsNullsOnRelations(*e.predicate, br)) {
-      continue;
+      return;
     }
-    const GroupId bc = bld.Derive(
-        UnionRels(br, cr),
-        "oj_assoc_bc:" + GroupIdsTag({bid, cid}) + PredicateTag(e.predicate),
-        MakeBin(LO::kOuterJoin, bid, cid, e.predicate), {bid, cid},
-        /*inherit=*/true);
+    const GroupId bc =
+        bld.DeriveBin(UnionRels(br, cr), "oj_assoc_bc:", LO::kOuterJoin, bid,
+                      cid, e.predicate, {bid, cid});
     bld.Emit(MakeBin(LO::kOuterJoin, aid, bc, in.predicate, e.target_list,
                      e.output_schema));
-  }
+  });
 }
 
 void RulePushSelThroughWindow(const Bindings& b, Memo& m, GroupId g,
@@ -3638,11 +3454,10 @@ void RulePushSelThroughWindow(const Bindings& b, Memo& m, GroupId g,
     return;
   }
   const GroupId in = b.at("input");
-  const Builder bld{m, g};
-  for (const LE& win : m.Get(in).expressions) {
-    if (win.operation != LO::kWindow || win.children.size() != 1 ||
-        win.partition_by.empty()) {
-      continue;
+  const Bld bld{m, g};
+  ForEachOp(m, in, LO::kWindow, 1, [&](const LE& win) {
+    if (win.partition_by.empty()) {
+      return;
     }
     auto pcols = ExtractCols(win.partition_by);
     auto intersect = [&](auto& self,
@@ -3671,7 +3486,7 @@ void RulePushSelThroughWindow(const Bindings& b, Memo& m, GroupId g,
                       return true;
                     }) ||
         pcols.empty()) {
-      continue;
+      return;
     }
     std::vector<Expr> push, rem;
     for (const Expr& c : SplitConjuncts(*e.predicate)) {
@@ -3687,7 +3502,7 @@ void RulePushSelThroughWindow(const Bindings& b, Memo& m, GroupId g,
       (ok ? push : rem).push_back(c);
     }
     if (push.empty()) {
-      continue;
+      return;
     }
     const GroupId wcf = bld.DeriveSel("win_part_push:", win.children[0],
                                       CombineConjuncts(push));
@@ -3700,7 +3515,7 @@ void RulePushSelThroughWindow(const Bindings& b, Memo& m, GroupId g,
                                      WithKids(win, {wcf}), {in});
       bld.Emit(MakeSel(nwg, CombineConjuncts(rem)));
     }
-  }
+  });
 }
 
 void RuleInferFilterFromEq(const Bindings& b, Memo& m, GroupId g, const LE& e) {
@@ -3783,7 +3598,7 @@ void RulePushSemiThroughInner(const Bindings& b, Memo& m, GroupId g,
   const GroupId cid = b.at("c");
   const StrVec cr = m.Get(cid).relations;
   const std::vector<LE> joins = m.Get(b.at("inner_join")).expressions;
-  const Builder bld{m, g};
+  const Bld bld{m, g};
   for (const LE& je : joins) {
     if (je.operation != LO::kJoin || je.children.size() != 2) {
       continue;
@@ -3831,13 +3646,12 @@ void RulePushLimitThroughLeftJoin(const Bindings& b, Memo& m, GroupId g,
     return;
   }
   const GroupId in = b.at("input");
-  const Builder bld{m, g};
-  for (const LE& oj : m.Get(in).expressions) {
-    if (oj.operation != LO::kOuterJoin || oj.join_type != 0 ||
-        oj.children.size() != 2 || !HasPred(oj) ||
+  const Bld bld{m, g};
+  ForEachOp(m, in, LO::kOuterJoin, 2, [&](const LE& oj) {
+    if (oj.join_type != 0 || !HasPred(oj) ||
         !SafeToReduceEvaluationCount(*oj.predicate) ||
         !ExpressionCannotThrowForPlanner(*oj.predicate)) {
-      continue;
+      return;
     }
     const GroupId lid = oj.children[0], rid = oj.children[1];
     const auto& lr = m.Get(lid).relations;
@@ -3846,7 +3660,7 @@ void RulePushLimitThroughLeftJoin(const Bindings& b, Memo& m, GroupId g,
         rg::any_of(m.Get(lid).expressions, [&](const LE& le) {
           return le.operation == LO::kLimit && le.limit_count <= total;
         })) {
-      continue;
+      return;
     }
     StrSet rcols;
     const bool exact =
@@ -3867,7 +3681,7 @@ void RulePushLimitThroughLeftJoin(const Bindings& b, Memo& m, GroupId g,
         });
     if (!exact || rcols.empty() ||
         !m.Get(rid).logical_properties.IsUniqueOn(rcols)) {
-      continue;
+      return;
     }
     const std::string sfx = std::to_string(total) + ":" + std::to_string(lid) +
                             ":" + std::to_string(rid) + ":" +
@@ -3878,7 +3692,7 @@ void RulePushLimitThroughLeftJoin(const Bindings& b, Memo& m, GroupId g,
         bld.Derive(m.Get(in).relations, "ojoin_limited_left:" + sfx,
                    WithKids(oj, {ll, rid}), {in});
     bld.Emit(MakeLimit(noj, e.limit_count, e.limit_offset));
-  }
+  });
 }
 
 void RuleWindowHaloTopN(const Bindings& b, Memo& m, GroupId g, const LE& e) {
@@ -3900,7 +3714,7 @@ void RuleWindowHaloTopN(const Bindings& b, Memo& m, GroupId g, const LE& e) {
   // Snapshot e: bld.Emit appends to g.expressions, which may alias e.
   // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
   const LE topn = e;
-  const Builder bld{m, g};
+  const Bld bld{m, g};
   for (const LE& win : wins) {
     if (win.operation != LO::kWindow || win.children.size() != 1 ||
         !win.partition_by.empty() || win.target_list.empty()) {
@@ -4047,7 +3861,7 @@ void RulePushTopNTiesThroughLeftJoin(const Bindings& b, Memo& m, GroupId g,
     return rg::any_of(
         rels, [&](const std::string& r) { return IdentifierEquals(r, s); });
   };
-  const Builder bld{m, g};
+  const Bld bld{m, g};
   for (const LE& oj : in_exprs) {
     if (oj.operation != LO::kOuterJoin || oj.join_type != 0 ||
         oj.children.size() != 2 || !HasPred(oj) ||
@@ -4130,70 +3944,58 @@ const RuleSet& RuleSet::Default() {
     using namespace dsl;
     RuleSet built;
     using RuleFn = void (*)(const Bindings&, Memo&, GroupId, const LE&);
-    const auto add = [&](const char* n, Pattern p, RuleFn fn, LO op) {
-      built.Add(Rule(n, std::move(p), fn, op));
+    const auto add = [&](const char* n, Pattern p, RuleFn fn) {
+      built.Add(Rule(n, std::move(p), fn));
     };
     const auto add_ops = [&](const char* n, Pattern p, RuleFn fn,
                              std::initializer_list<LO> ops) {
       built.Add(Rule(n, std::move(p), fn, ops));
     };
-    add(
-        "join_enumeration", Join(),
+    add("join_enumeration", Join(),
         [](const Bindings&, Memo& m, GroupId g, const LE& e) {
           EnumerateJoinGroup(m, g, e);
-        },
-        LO::kJoin);
-    add(
-        "join_commutativity", Join(Any("left"), Any("right")),
+        });
+    add("join_commutativity", Join(Any("left"), Any("right")),
         [](const Bindings&, Memo& m, GroupId g, const LE& e) {
           if (!m.JoinEnumerationClaimed(g)) {
             m.AddExpression(g, m.NewJoin(e.children[1], e.children[0],
                                          e.predicate.value_or(Expr{})));
           }
-        },
-        LO::kJoin);
+        });
     add("join_associativity_left",
         Join(Pattern::Op(LO::kJoin, {Any("ll"), Any("lr")}, "left"),
              Any("right")),
-        RuleJoinAssoc<true>, LO::kJoin);
+        RuleJoinAssoc<true>);
     add("join_associativity_right",
         Join(Any("left"),
              Pattern::Op(LO::kJoin, {Any("rl"), Any("rr")}, "right")),
-        RuleJoinAssoc<false>, LO::kJoin);
-    add(
-        "join_to_cross_if_no_predicate", Join(Any("left"), Any("right")),
+        RuleJoinAssoc<false>);
+    add("join_to_cross_if_no_predicate", Join(Any("left"), Any("right")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
           if (!e.predicate) {
             m.AddExpression(
                 g, MakeBin(LO::kCrossJoin, b.at("left"), b.at("right")));
           }
-        },
-        LO::kJoin);
-    add(
-        "eliminate_false_selection", Selection(Any()),
+        });
+    add("eliminate_false_selection", Selection(Any()),
         [](const Bindings&, Memo& m, GroupId g, const LE& e) {
           if (EvalConstPred(e.predicate) == ConstTruth::kFalseOrNull) {
             m.AddExpression(
                 g, LE{.operation = LO::kEmpty, .children = e.children});
           }
-        },
-        LO::kSelection);
-    add(
-        "merge_selections", Selection(Selection(Any(), "inner")),
+        });
+    add("merge_selections", Selection(Selection(Any(), "inner")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
-          for (const LE& in : m.Get(b.at("inner")).expressions) {
-            if (in.operation == LO::kSelection && !in.children.empty() &&
-                in.children[0] != g) {
+          ForEachOp(m, b.at("inner"), LO::kSelection, 0, [&](const LE& in) {
+            if (!in.children.empty() && in.children[0] != g) {
               m.AddExpression(
                   g, MakeSel(in.children[0],
                              CanonicalizeConjuncts(BinaryExpressionExp(
                                  *in.predicate, BO::kAnd, *e.predicate))));
             }
-          }
-        },
-        LO::kSelection);
-    add(
-        "push_selection_into_scan", SelectionWithin(0, Scan("scan")),
+          });
+        });
+    add("push_selection_into_scan", SelectionWithin(0, Scan("scan")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
           const GroupId in = b.at("scan");
           if (m.Get(in).sample_barrier || m.Get(g).sample_barrier ||
@@ -4201,158 +4003,122 @@ const RuleSet& RuleSet::Default() {
               !m.MergeScanFilter(g, *e.predicate)) {
             return;
           }
-          for (const LE& s : m.Get(in).expressions) {
-            if (s.operation == LO::kScan) {
-              m.AddExpression(g, s);
-            }
-          }
-        },
-        LO::kSelection);
-    add(
-        "split_selection_over_join", Selection(Join(Any(), Any(), "input")),
+          ForEachOp(m, in, LO::kScan, 0,
+                    [&](const LE& s) { m.AddExpression(g, s); });
+        });
+    add("split_selection_over_join", Selection(Join(Any(), Any(), "input")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
           const GroupId in = b.at("input");
           if (HasPred(e) && SelectionMayStrengthenSharedScans(m, g) &&
-              !GroupHasOp(m, in, LO::kOuterJoin)) {
+              !HasOp(m, in, LO::kOuterJoin)) {
             PushSingleRelationConjuncts(m, in, *e.predicate);
           }
-        },
-        LO::kSelection);
+        });
     add("push_filter_past_setop", Selection(Any("input")),
-        RulePushFilterPastSetop, LO::kSelection);
-    add(
-        "push_filter_through_distinct", Selection(Distinct(Any(), "input")),
+        RulePushFilterPastSetop);
+    add("push_filter_through_distinct", Selection(Distinct(Any(), "input")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
           if (!e.predicate) {
             return;
           }
-          const Builder bld{m, g};
-          for (const LE& d : m.Get(b.at("input")).expressions) {
-            if (d.operation == LO::kDistinct && d.children.size() == 1) {
-              bld.Emit(MakeUnary(LO::kDistinct,
-                                 bld.DeriveSel("filter-before-distinct:",
-                                               d.children[0], *e.predicate)));
-            }
-          }
-        },
-        LO::kSelection);
+          const Bld bld{m, g};
+          ForEachOp(m, b.at("input"), LO::kDistinct, 1, [&](const LE& d) {
+            bld.Emit(MakeUnary(LO::kDistinct,
+                               bld.DeriveSel("filter-before-distinct:",
+                                             d.children[0], *e.predicate)));
+          });
+        });
     add("push_projection_through_union", Projection(Any("input")),
-        RulePushProjThroughUnion, LO::kProjection);
+        RulePushProjThroughUnion);
     add("push_projection_through_join", Projection(Any("input")),
-        RulePushProjThroughJoin, LO::kProjection);
-    add(
-        "merge_projections", Projection(Projection(Any(), "inner")),
+        RulePushProjThroughJoin);
+    add("merge_projections", Projection(Projection(Any(), "inner")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
-          for (const LE& in : m.Get(b.at("inner")).expressions) {
-            if (in.operation != LO::kProjection || in.children.empty() ||
-                in.children[0] == g) {
-              continue;
+          ForEachOp(m, b.at("inner"), LO::kProjection, 0, [&](const LE& in) {
+            if (in.children.empty() || in.children[0] == g) {
+              return;
             }
             std::vector<NE> comp;
             for (const NE& out : e.target_list) {
               auto rw = RewriteThroughOutputs(out.expression, in.target_list);
               if (!rw) {
-                break;
+                return;
               }
               comp.emplace_back(out.name, *rw);
             }
-            if (!comp.empty() && comp.size() == e.target_list.size()) {
+            if (!comp.empty()) {
               m.AddExpression(g, MakeProj(in.children[0], std::move(comp),
                                           e.output_schema));
             }
-          }
-        },
-        LO::kProjection);
-    add(
-        "push_selection_through_projection",
+          });
+        });
+    add("push_selection_through_projection",
         Selection(Projection(Any(), "proj")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
-          const Builder bld{m, g};
-          for (const LE& p : m.Get(b.at("proj")).expressions) {
-            if (p.operation != LO::kProjection) {
-              continue;
-            }
+          const Bld bld{m, g};
+          ForEachOp(m, b.at("proj"), LO::kProjection, 0, [&](const LE& p) {
             if (auto rw = RewriteThroughOutputs(*e.predicate, p.target_list);
                 rw && *rw) {
               bld.Emit(
                   MakeProj(bld.DeriveSel("sel-below-proj:", p.children[0], *rw),
                            p.target_list));
             }
-          }
-        },
-        LO::kSelection);
-    add(
-        "push_limit_through_projection", Limit(Projection(Any(), "proj")),
+          });
+        });
+    add("push_limit_through_projection", Limit(Projection(Any(), "proj")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
           if (e.with_ties) {
             return;
           }
-          const Builder bld{m, g};
-          for (const LE& p : m.Get(b.at("proj")).expressions) {
-            if (p.operation != LO::kProjection) {
-              continue;
-            }
+          const Bld bld{m, g};
+          ForEachOp(m, b.at("proj"), LO::kProjection, 0, [&](const LE& p) {
             const GroupId in = p.children[0];
-            const GroupId lim =
+            bld.Emit(MakeProj(
                 bld.Derive(m.Get(in).relations,
                            "lim-below-proj:" + GroupIdsTag({in}) +
                                std::to_string(e.limit_count) + ":" +
                                std::to_string(e.limit_offset) + ":no-ties",
-                           MakeLimit(in, e.limit_count, e.limit_offset), {in});
-            bld.Emit(MakeProj(lim, p.target_list, p.output_schema));
-          }
-        },
-        LO::kLimit);
+                           MakeLimit(in, e.limit_count, e.limit_offset), {in}),
+                p.target_list, p.output_schema));
+          });
+        });
     add("topn_push_through_projection", TopN(Projection(Any(), "proj")),
-        RuleTopNPushThroughProj, LO::kTopN);
-    add("union_all_push_limit", Limit(Any("input")), RuleUnionAllPushLimit,
-        LO::kLimit);
+        RuleTopNPushThroughProj);
+    add("union_all_push_limit", Limit(Any("input")), RuleUnionAllPushLimit);
     add("push_selection_through_aggregation",
-        Selection(Aggregation(Any(), "agg")), RulePushSelThroughAgg,
-        LO::kSelection);
-    add(
-        "infer_join_predicates", Join(),
+        Selection(Aggregation(Any(), "agg")), RulePushSelThroughAgg);
+    add("infer_join_predicates", Join(),
         [](const Bindings&, Memo& m, GroupId g, const LE& e) {
           if (SelectionMayStrengthenSharedScans(m, g) && e.predicate) {
             InferJoinPredicates(m, *e.predicate);
           }
-        },
-        LO::kJoin);
-    add("merge_limits", Limit(Limit(Any(), "inner")), RuleMergeLimits,
-        LO::kLimit);
+        });
+    add("merge_limits", Limit(Limit(Any(), "inner")), RuleMergeLimits);
     add("sort_merge_of_compatible_orders", Sort(Sort(Any(), "inner")),
-        RuleSortMerge, LO::kSort);
-    add(
-        "eliminate_true_selection", Selection(Any("input")),
+        RuleSortMerge);
+    add("eliminate_true_selection", Selection(Any("input")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
           if (EvalConstPred(e.predicate) == ConstTruth::kTrue) {
             CopyChildGroupAlternatives(m, g, b.at("input"));
           }
-        },
-        LO::kSelection);
+        });
     add_ops("setop_empty_simplification", Pattern::Any(),
             [](const Bindings&, Memo& m, GroupId g, const LE& e) {
               const bool inter =
                   OneOf(e.operation, LO::kIntersect, LO::kIntersectAll);
-              const bool exc = OneOf(e.operation, LO::kExcept, LO::kExceptAll);
-              if ((!inter && !exc) || e.children.size() < 2) {
-                return;
-              }
-              const bool empties =
-                  inter ? rg::any_of(e.children,
-                                     [&](GroupId c) {
-                                       return GroupHasOp(m, c, LO::kEmpty);
-                                     })
-                        : GroupHasOp(m, e.children.front(), LO::kEmpty);
-              if (empties) {
+              if (e.children.size() >= 2 &&
+                  (inter ? rg::any_of(e.children,
+                                      [&](GroupId c) {
+                                        return HasOp(m, c, LO::kEmpty);
+                                      })
+                         : HasOp(m, e.children.front(), LO::kEmpty))) {
                 AddEmptyForGroup(m, g);
               }
             },
             {LO::kIntersect, LO::kIntersectAll, LO::kExcept, LO::kExceptAll});
     add_ops("setop_empty_identity", Pattern::Any(), RuleSetopEmptyIdentity,
             {LO::kUnion, LO::kUnionAll, LO::kExcept, LO::kExceptAll});
-    add(
-        "union_to_union_all_plus_distinct", Pattern::Op(LO::kUnion, {}),
+    add("union_to_union_all_plus_distinct", Union(),
         [](const Bindings&, Memo& m, GroupId g, const LE& e) {
           const GroupId ua = m.EnsureDerivedGroup(
               m.Get(g).relations,
@@ -4360,10 +4126,8 @@ const RuleSet& RuleSet::Default() {
           m.AddExpression(
               ua, LE{.operation = LO::kUnionAll, .children = e.children});
           m.AddExpression(g, MakeUnary(LO::kDistinct, ua));
-        },
-        LO::kUnion);
-    add(
-        "union_all_merge", Pattern::Op(LO::kUnionAll, {}),
+        });
+    add("union_all_merge", UnionAll(),
         [](const Bindings&, Memo& m, GroupId g, const LE& e) {
           std::vector<GroupId> flat;
           bool changed = false;
@@ -4382,103 +4146,75 @@ const RuleSet& RuleSet::Default() {
             m.AddExpression(
                 g, LE{.operation = LO::kUnionAll, .children = std::move(flat)});
           }
-        },
-        LO::kUnionAll);
+        });
     add("push_filter_through_left_join_left_side",
         Selection(OuterJoin(Any("left"), Any("right"), "join")),
-        RulePushFilterThroughLeftJoin, LO::kSelection);
-    add(
-        "join_on_false_to_empty", Join(Any("left"), Any("right")),
+        RulePushFilterThroughLeftJoin);
+    add("join_on_false_to_empty", Join(Any("left"), Any("right")),
         [](const Bindings&, Memo& m, GroupId g, const LE& e) {
           if (EvalConstPred(e.predicate) == ConstTruth::kFalseOrNull) {
             AddEmptyForGroup(m, g);
           }
-        },
-        LO::kJoin);
+        });
     add("distinct_over_group_by", Distinct(Aggregation(Any(), "agg")),
-        RuleDistinctOverGroupBy, LO::kDistinct);
+        RuleDistinctOverGroupBy);
     add("push_projection_through_aggregation",
-        Projection(Aggregation(Any(), "agg")), RulePushProjThroughAgg,
-        LO::kProjection);
-    add(
-        "limit_push_through_sort", Limit(Sort(Any(), "sort")),
+        Projection(Aggregation(Any(), "agg")), RulePushProjThroughAgg);
+    add("limit_push_through_sort", Limit(Sort(Any(), "sort")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
           if (e.limit_count == 0 || e.limit_offset != 0) {
             return;
           }
-          for (const LE& s : m.Get(b.at("sort")).expressions) {
-            if (s.operation == LO::kSort && s.children.size() == 1 &&
-                s.children[0] != g) {
+          ForEachOp(m, b.at("sort"), LO::kSort, 1, [&](const LE& s) {
+            if (s.children[0] != g) {
               m.AddExpression(g, MakeTopN(s.children[0], s, e.limit_count, 0,
                                           e.with_ties, 0, s.output_schema));
-              return;
             }
-          }
-        },
-        LO::kLimit);
+          });
+        });
     add("limit_prefix_unordered_window", Limit(Window(Any("input"), "window")),
-        RuleLimitPrefixWindow<false>, LO::kLimit);
+        RuleLimitPrefixWindow<false>);
     add("limit_prefix_ordered_window",
         Limit(Window(Sort(Any(), "sort"), "window")),
-        RuleLimitPrefixWindow<true>, LO::kLimit);
-    add(
-        "push_filter_through_sort", Selection(Sort(Any(), "sort")),
+        RuleLimitPrefixWindow<true>);
+    add("push_filter_through_sort", Selection(Sort(Any(), "sort")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
           if (!e.predicate) {
             return;
           }
-          const Builder bld{m, g};
-          for (const LE& s : m.Get(b.at("sort")).expressions) {
-            if (s.operation != LO::kSort || s.children.empty()) {
-              continue;
+          const Bld bld{m, g};
+          ForEachOp(m, b.at("sort"), LO::kSort, 1, [&](const LE& s) {
+            if (const GroupId f = bld.DeriveSel(
+                    "filter-before-sort:", s.children[0], *e.predicate);
+                f != kInvalidGroup) {
+              m.AddExpression(g, WithKids(s, {f}));
             }
-            const GroupId f = bld.DeriveSel(
-                "filter-before-sort:", s.children[0], *e.predicate);
-            if (f != kInvalidGroup) {
-              m.AddExpression(g, LE{.operation = LO::kSort,
-                                    .children = {f},
-                                    .target_list = s.target_list,
-                                    .sort_ascending = s.sort_ascending,
-                                    .sort_nulls_first = s.sort_nulls_first,
-                                    .output_schema = s.output_schema});
-              return;
-            }
-          }
-        },
-        LO::kSelection);
+          });
+        });
     add("eliminate_sort_under_unordered_consumer",
-        Aggregation(Sort(Any(), "inner")), RuleElimSortUnderAgg,
-        LO::kAggregation);
-    add(
-        "distinct_over_distinct", Distinct(Distinct(Any(), "inner")),
+        Aggregation(Sort(Any(), "inner")), RuleElimSortUnderAgg);
+    add("distinct_over_distinct", Distinct(Distinct(Any(), "inner")),
         [](const Bindings& b, Memo& m, GroupId g, const LE&) {
-          for (const LE& in : m.Get(b.at("inner")).expressions) {
-            if (in.operation == LO::kDistinct && !in.children.empty() &&
-                in.children[0] != g) {
+          ForEachOp(m, b.at("inner"), LO::kDistinct, 1, [&](const LE& in) {
+            if (in.children[0] != g) {
               m.AddExpression(g, in);
-              return;
             }
-          }
-        },
-        LO::kDistinct);
-    add(
-        "cross_to_inner_with_predicate",
+          });
+        });
+    add("cross_to_inner_with_predicate",
         Selection(CrossJoin(Any("left"), Any("right"))),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
           if (e.predicate) {
             m.AddExpression(g, MakeBin(LO::kJoin, b.at("left"), b.at("right"),
                                        e.predicate));
           }
-        },
-        LO::kSelection);
+        });
     add_ops("join_empty_simplification", Pattern::Any(),
             [](const Bindings&, Memo& m, GroupId g, const LE& e) {
-              if (OneOf(e.operation, LO::kJoin, LO::kCrossJoin, LO::kSemiJoin,
-                        LO::kAntiJoin) &&
-                  e.children.size() >= 2 &&
-                  (GroupHasOp(m, e.children[0], LO::kEmpty) ||
+              if (e.children.size() >= 2 &&
+                  (HasOp(m, e.children[0], LO::kEmpty) ||
                    (e.operation != LO::kAntiJoin &&
-                    GroupHasOp(m, e.children[1], LO::kEmpty)))) {
+                    HasOp(m, e.children[1], LO::kEmpty)))) {
                 AddEmptyForGroup(m, g);
               }
             },
@@ -4488,9 +4224,8 @@ const RuleSet& RuleSet::Default() {
     add_ops("distinct_and_group_by_interchange", Pattern::Any(),
             RuleDistinctGroupByInterchange, {LO::kDistinct, LO::kAggregation});
     add("self_join_elimination", Join(Any("left"), Any("right")),
-        RuleSelfJoinElim, LO::kJoin);
-    add(
-        "unique_semi_to_inner", SemiJoin(Any("left"), Any("right")),
+        RuleSelfJoinElim);
+    add("unique_semi_to_inner", SemiJoin(Any("left"), Any("right")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
           if (e.operation != LO::kSemiJoin || e.children.size() != 2 ||
               !e.predicate) {
@@ -4505,12 +4240,9 @@ const RuleSet& RuleSet::Default() {
             m.AddExpression(g, MakeBin(LO::kJoin, l, r, e.predicate,
                                        e.target_list, e.output_schema));
           }
-        },
-        LO::kSemiJoin);
-    add("outer_to_anti_join", Selection(Any("input")), RuleOuterToAntiJoin,
-        LO::kSelection);
-    add(
-        "right_to_left_outer_join", OuterJoin(Any("left"), Any("right")),
+        });
+    add("outer_to_anti_join", Selection(Any("input")), RuleOuterToAntiJoin);
+    add("right_to_left_outer_join", OuterJoin(Any("left"), Any("right")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
           if (e.operation == LO::kOuterJoin && e.children.size() == 2 &&
               e.join_type == 1) {
@@ -4518,33 +4250,30 @@ const RuleSet& RuleSet::Default() {
                 g, MakeBin(LO::kOuterJoin, b.at("right"), b.at("left"),
                            e.predicate, e.target_list, e.output_schema, 0));
           }
-        },
-        LO::kOuterJoin);
+        });
     add("full_outer_join_decomposition", OuterJoin(Any("left"), Any("right")),
-        RuleFullOuterDecomp, LO::kOuterJoin);
+        RuleFullOuterDecomp);
     add("outer_to_inner_join_on_null_rejecting_filter", Selection(Any("input")),
-        RuleOuterToInner, LO::kSelection);
+        RuleOuterToInner);
     add("outer_join_associativity", OuterJoin(Any("input"), Any("c")),
-        RuleOuterJoinAssoc, LO::kOuterJoin);
+        RuleOuterJoinAssoc);
     add("semi_join_inner_join_reorder", Join(Any("semi_child"), Any("t")),
-        RuleSemiLeftRotate<LO::kJoin, true>, LO::kJoin);
+        RuleSemiLeftRotate<LO::kJoin, true>);
     add("semi_join_commutativity", SemiJoin(Any("inner_semi"), Any("t")),
-        RuleSemiLeftRotate<LO::kSemiJoin, false>, LO::kSemiJoin);
+        RuleSemiLeftRotate<LO::kSemiJoin, false>);
     add("push_selection_through_window", Selection(Any("input")),
-        RulePushSelThroughWindow, LO::kSelection);
+        RulePushSelThroughWindow);
     add("infer_filter_from_equivalence_class", Selection(Any("input")),
-        RuleInferFilterFromEq, LO::kSelection);
+        RuleInferFilterFromEq);
     add("push_semi_join_through_inner_join",
-        SemiJoin(Any("inner_join"), Any("c")), RulePushSemiThroughInner,
-        LO::kSemiJoin);
+        SemiJoin(Any("inner_join"), Any("c")), RulePushSemiThroughInner);
     add("push_limit_through_left_join", Limit(Any("input")),
-        RulePushLimitThroughLeftJoin, LO::kLimit);
-    add("window_halo_topn", TopN(Window(Any(), "window")), RuleWindowHaloTopN,
-        LO::kTopN);
+        RulePushLimitThroughLeftJoin);
+    add("window_halo_topn", TopN(Window(Any(), "window")), RuleWindowHaloTopN);
     add("push_topn_with_ties_through_left_join", TopN(Any("input")),
-        RulePushTopNTiesThroughLeftJoin, LO::kTopN);
+        RulePushTopNTiesThroughLeftJoin);
     add("merge_adjacent_windows", Window(Any("input")),
-        RuleMergeAdjacentWindows, LO::kWindow);
+        RuleMergeAdjacentWindows);
 
     rule_detail::RegisterPredicateAndJoinRules(built);
     rule_detail::RegisterAggregateAndDistinctRules(built);

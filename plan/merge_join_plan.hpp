@@ -58,8 +58,6 @@ class MergeJoinPlan final : public PlanBase {
     return right_keys_;
   }
   [[nodiscard]] JoinKind Kind() const { return kind_; }
-  // Optional inequality (or general non-equality) predicate evaluated on the
-  // concatenated left+right rows; pairs failing it are not matches.
   [[nodiscard]] const Expression& Residual() const { return residual_; }
 
  private:

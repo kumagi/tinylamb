@@ -8,6 +8,7 @@
 #include "expression/column_value.hpp"
 #include "expression/parameter_slot.hpp"
 #include "index/index.hpp"
+#include "plan/index_scan_plan.hpp"
 #include "table/table.hpp"
 
 namespace tinylamb {
@@ -22,92 +23,6 @@ using Cols = std::vector<ColumnName>;
 bool IsComp(ValueType t) {
   return t == ValueType::kArray || t == ValueType::kStruct;
 }
-bool IsCi(const Column& c) {
-  return c.GetCollation() == static_cast<uint8_t>(Collation::kCaseInsensitive);
-}
-
-bool KeyPinned(const Vals& lo, const Vals& hi, size_t k) {
-  return k < lo.size() && k < hi.size() && !lo[k].IsNull() && !hi[k].IsNull() &&
-         lo[k] == hi[k] &&
-         !(lo[k].type == ValueType::kDouble &&
-           std::isnan(lo[k].value.double_value));
-}
-
-size_t FindKeyPos(const Schema& sc, const Index& idx, const ColumnName& name) {
-  for (size_t k = 0; k < idx.sc_.key_.size(); ++k) {
-    if (sc.GetColumn(idx.sc_.key_[k]).Name() == name) {
-      return k;
-    }
-  }
-  return idx.sc_.key_.size();
-}
-
-bool ColMatches(const ColumnName& req, const ColumnName& prov,
-                std::string_view rel) {
-  const std::string_view r =
-      prov.schema.empty() ? rel : std::string_view(prov.schema);
-  return req.name == prov.name && (req.schema.empty() || req.schema == r);
-}
-
-bool KeyOrderIsSound(const Schema& sc, const Index& idx,
-                     const TableStatistics& st, const Vals& lo, const Vals& hi,
-                     std::span<const ColumnName> prov) {
-  const auto& ks = idx.sc_.key_;
-  if (prov.empty() || ks.empty()) {
-    return true;
-  }
-  const bool enums = HasComplianceEnumRanks();
-  const auto bin_vc = [&](size_t k) {
-    const Column& c = sc.GetColumn(ks[k]);
-    return c.Type() == ValueType::kVarChar && !c.IsInterval() && !IsCi(c) &&
-           idx.sc_.KeyCollation(k) != Collation::kCaseInsensitive;
-  };
-  for (const ColumnName& n : prov.subspan(1)) {
-    const size_t p = FindKeyPos(sc, idx, n);
-    if (p == ks.size() || sc.GetColumn(ks[p]).Type() == ValueType::kDouble ||
-        (enums && bin_vc(p))) {
-      return false;
-    }
-  }
-  const size_t kp = FindKeyPos(sc, idx, prov.front());
-  if (kp == ks.size()) {
-    return false;
-  }
-  bool pinned = true;
-  for (size_t k = 0; k < kp && pinned; ++k) {
-    pinned = KeyPinned(lo, hi, k);
-  }
-  if (sc.GetColumn(ks[kp]).Type() == ValueType::kDouble) {
-    const bool fin_hi = pinned && hi.size() > kp &&
-                        hi[kp].type == ValueType::kDouble &&
-                        std::isfinite(hi[kp].value.double_value);
-    if (!fin_hi) {
-      if (kp >= st.Columns() || st.Column(kp).Unmeasured()) {
-        return false;
-      }
-      const auto& col = st.Column(kp);
-      const auto& low = col.LowestValues();
-      if (col.NonNullCount() > 0 &&
-          (low.empty() || low.front().value.type != ValueType::kDouble ||
-           !std::isfinite(low.front().value.value.double_value))) {
-        return false;
-      }
-    }
-  }
-  if (enums && bin_vc(kp)) {
-    const auto vc = [&](const Vals& v) {
-      return v.size() > kp && v[kp].type == ValueType::kVarChar &&
-             !v[kp].IsInterval();
-    };
-    const bool has_lo = vc(lo);
-    const bool has_hi = vc(hi);
-    return pinned &&
-           !VarCharBandMayContainComplianceEnum(
-               has_lo ? lo[kp].AsStringView() : std::string_view{}, has_lo,
-               has_hi ? hi[kp].AsStringView() : std::string_view{}, has_hi);
-  }
-  return true;
-}
 
 template <typename Fn>
 void ForEachSlot(const Index& idx, Fn&& fn) {
@@ -119,29 +34,6 @@ void ForEachSlot(const Index& idx, Fn&& fn) {
       fn(s);
     }
   }
-}
-
-TableStatistics IndexRangeStats(const TableStatistics& src, const Index& idx,
-                                const Vals& beg, const Vals& end) {
-  TableStatistics res = src;
-  size_t eq_rows = res.Rows();
-  size_t eq_keys = 0;
-  const size_t n =
-      std::min(idx.sc_.key_.size(), std::max(beg.size(), end.size()));
-  for (size_t i = 0; i < n; ++i) {
-    const Value lo = i < beg.size() ? beg[i] : Value();
-    const Value hi = i < end.size() ? end[i] : Value();
-    res = res.TransformBy(static_cast<int>(idx.sc_.key_[i]), lo, hi);
-    if (!lo.IsNull() && !hi.IsNull() && lo == hi) {
-      eq_rows = res.Rows();
-      ++eq_keys;
-    }
-  }
-  if (eq_keys != 0 && res.Rows() != eq_rows) {
-    const size_t d = res.Rows() < eq_rows ? eq_rows - res.Rows() : 0;
-    res = res.ScaleCardinality(d > 0 ? eq_rows - (d / 2) - (d % 2) : eq_rows);
-  }
-  return res;
 }
 
 TableStatistics IndexOnlyStats(const TableStatistics& src, const Schema& sc,
@@ -173,11 +65,11 @@ IndexOnlyScanPlan::IndexOnlyScanPlan(const Table& table, const Index& index,
                                      Expression where, Cols provided_order)
     : table_(table),
       index_(index),
-      stats_(
-          IndexOnlyStats(begin_key.empty() && end_key.empty()
-                             ? ts
-                             : IndexRangeStats(ts, index, begin_key, end_key),
-                         table.GetSchema(), index)),
+      stats_(IndexOnlyStats(
+          begin_key.empty() && end_key.empty()
+              ? ts
+              : plan_detail::IndexRangeStats(ts, index, begin_key, end_key),
+          table.GetSchema(), index)),
       begin_key_(std::move(begin_key)),
       end_key_(std::move(end_key)),
       ascending_(ascending),
@@ -217,32 +109,10 @@ bool IndexOnlyScanPlan::IsOrderedBy(const Exprs& exprs, const Bools& asc,
   }
   const Schema& sc = table_.GetSchema();
   const std::string_view rel = sc.Name();
-  size_t skip = 0;
-  if (!begin_key_.empty() && !end_key_.empty()) {
-    Cols pinned;
-    const size_t n =
-        std::min({index_.sc_.key_.size(), begin_key_.size(), end_key_.size()});
-    for (size_t k = 0; k < n && KeyPinned(begin_key_, end_key_, k); ++k) {
-      const Column& c = sc.GetColumn(index_.sc_.key_[k]);
-      if (index_.sc_.KeyCollation(k) == Collation::kCaseInsensitive ||
-          IsComp(c.Type()) || IsCi(c)) {
-        break;
-      }
-      pinned.push_back(c.Name());
-    }
-    while (skip < exprs.size() && !pinned.empty() && exprs[skip] &&
-           exprs[skip]->Type() == TypeTag::kColumnValue &&
-           std::ranges::any_of(
-               pinned,
-               [&](const ColumnName& p) {
-                 return ColMatches(exprs[skip]->AsColumnValue().GetColumnName(),
-                                   p, rel);
-               })) {
-      ++skip;
-    }
-    if (skip == exprs.size()) {
-      return true;
-    }
+  const size_t skip =
+      plan_detail::IndexPinnedSkip(sc, index_, begin_key_, end_key_, exprs);
+  if (skip == exprs.size()) {
+    return true;
   }
   const size_t rem = exprs.size() - skip;
   if (provided_order_.empty() || rem > provided_order_.size()) {
@@ -254,26 +124,19 @@ bool IndexOnlyScanPlan::IsOrderedBy(const Exprs& exprs, const Bools& asc,
     const int off = sc.Offset(provided_order_[i]);
     if (rnf != ascending_ || asc[j] != ascending_ || !exprs[j] ||
         exprs[j]->Type() != TypeTag::kColumnValue ||
-        !ColMatches(exprs[j]->AsColumnValue().GetColumnName(),
-                    provided_order_[i], rel) ||
+        !plan_detail::IndexColMatches(exprs[j]->AsColumnValue().GetColumnName(),
+                                      provided_order_[i], rel) ||
         (off >= 0 && IsComp(sc.GetColumn(off).Type()))) {
       return false;
     }
   }
-  return KeyOrderIsSound(sc, index_, stats_, begin_key_, end_key_,
-                         std::span{provided_order_}.first(rem));
+  return plan_detail::IndexKeyOrderIsSound(
+      sc, index_, stats_, begin_key_, end_key_,
+      std::span{provided_order_}.first(rem));
 }
 
 Collation IndexOnlyScanPlan::OrderCollation() const {
-  const Schema& sc = table_.GetSchema();
-  return std::ranges::any_of(
-             provided_order_,
-             [&](const ColumnName& c) {
-               const int o = sc.Offset(c);
-               return o >= 0 && IsCi(sc.GetColumn(static_cast<size_t>(o)));
-             })
-             ? Collation::kCaseInsensitive
-             : Collation::kNone;
+  return plan_detail::IndexOrderCollation(table_.GetSchema(), provided_order_);
 }
 
 void IndexOnlyScanPlan::Dump(std::ostream& o, int /*indent*/) const {

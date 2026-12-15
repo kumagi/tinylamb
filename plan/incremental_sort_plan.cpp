@@ -16,28 +16,9 @@
 
 namespace tinylamb {
 
-namespace {
-
-const ExpressionBase* UnwrapCollateKey(const Expression& expr) {
-  if (expr && expr->Type() == TypeTag::kFunctionCallExp) {
-    const auto& fn = expr->AsFunctionCallExpression();
-    if (fn.FuncName() == "collate" && !fn.Args().empty() && fn.Args()[0]) {
-      return fn.Args()[0].get();
-    }
-  }
-  return expr.get();
-}
-
-}  // namespace
-
 Collation IncrementalSortPlan::OrderCollation() const {
-  Collation resolved = Collation::kNone;
-  for (const auto* keys : {&prefix_keys_, &suffix_keys_}) {
-    for (const SortKey& key : *keys) {
-      resolved = ResolveCollation(resolved, key.collation);
-    }
-  }
-  return resolved;
+  return ResolveCollation(plan_detail::OrderedKeysCollation(prefix_keys_),
+                          plan_detail::OrderedKeysCollation(suffix_keys_));
 }
 
 IncrementalSortPlan::IncrementalSortPlan(Plan child,
@@ -67,18 +48,10 @@ bool IncrementalSortPlan::IsOrderedBy(
       if (offset >= expressions.size()) {
         return true;
       }
-      if (!expressions[offset] || !sort_key.expression ||
-          UnwrapCollateKey(expressions[offset])->ToString() !=
-              UnwrapCollateKey(sort_key.expression)->ToString() ||
-          ascending[offset] != sort_key.ascending) {
-        return false;
-      }
-      const bool provided = sort_key.nulls_first.value_or(sort_key.ascending);
-      const bool requested =
-          offset < nulls_first.size()
-              ? nulls_first[offset].value_or(ascending[offset])
-              : ascending[offset];
-      if (provided != requested) {
+      if (!plan_detail::OrderedKeyMatchesAt(
+              sort_key, expressions[offset], ascending[offset],
+              offset < nulls_first.size() ? nulls_first[offset]
+                                          : std::nullopt)) {
         return false;
       }
       ++offset;

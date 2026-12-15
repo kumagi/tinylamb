@@ -1485,41 +1485,5 @@ TEST_F(RelationalRegressionTest, MoreThanEightSlimAggregatesFoldCorrectly) {
   EXPECT_EQ(RelationalRun(*rs_, wide), expected);
 }
 
-// The flat columnar window path computes a dense slot span as
-// uint64(max) - uint64(min) + 1. The full [INT64_MIN, INT64_MAX] range wraps
-// that span to 0, which used to enter the dense path with a 0/1-slot array
-// and write far out of bounds (heap corruption). It must fall back instead.
-TEST_F(RelationalRegressionTest, ColumnarWindowFullInt64PartitionRange) {
-  auto context = rs_->BeginContext();
-  const Schema schema(
-      "w", {Column("p", ValueType::kInt64), Column("k", ValueType::kInt64)});
-  std::vector<Row> rows;
-  rows.reserve(4096);
-  for (int64_t i = 0; i < 4096; ++i) {
-    const int64_t key = (i % 2 == 0) ? std::numeric_limits<int64_t>::min()
-                                     : std::numeric_limits<int64_t>::max();
-    rows.emplace_back(std::vector<Value>{Value(key), Value(i)});
-  }
-  auto table = relational_detail::BuildColumnarTableFromRows(schema, rows);
-  ASSERT_TRUE(table.HasValue());
-  relational_detail::Relation input;
-  input.schema = schema;
-  input.SetColumnarTable(table.MoveValue(), false);
-  ASSERT_TRUE(input.HasColumnarOnly());
-
-  auto window = std::make_shared<WindowFunctionCallExpression>();
-  window->function = "SUM";
-  window->args = {ColumnValueExp(ColumnName("k"))};
-  window->partition_by = {ColumnValueExp(ColumnName("p"))};
-  const std::vector<const WindowFunctionCallExpression*> windows{window.get()};
-  const std::vector<std::string> names{"$win0"};
-
-  auto result = relational_detail::ExtendColumnarRelationWithWindows(
-      context, std::move(input), windows, names, nullptr, {});
-  ASSERT_TRUE(result.HasValue()) << result.GetStatus().GetMessage();
-  EXPECT_EQ(result.Value().TotalRows(), rows.size());
-  ASSERT_SUCCESS(context.PreCommit());
-}
-
 }  // namespace
 }  // namespace tinylamb

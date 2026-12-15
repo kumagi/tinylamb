@@ -67,10 +67,8 @@ class LateMaterializationJoin final : public ExecutorBase {
   };
 
   bool NextRow(Row* destination, RowPosition* position);
-  // Validates the join contract AND finishes setup: it fills an empty
-  // right_projection_ with all payload columns and may downgrade the
-  // unique-winner strategy when the index is not single-valued. Call once
-  // from construction, never as a side-effect-free check.
+  // Validates the join contract, fills empty right_projection_, and downgrades
+  // unique_winner_ if the index is not single-valued.
   bool InitializeAndValidate();
   bool LoadNextIdentity();
   bool LoadNextEquiCandidateChunk();

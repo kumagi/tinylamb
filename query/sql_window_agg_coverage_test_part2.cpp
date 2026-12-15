@@ -25,7 +25,6 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/data_chunk.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/relational_sort_limit.hpp"
 #include "executor/detail/scan_filter.hpp"

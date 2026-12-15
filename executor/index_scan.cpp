@@ -1,22 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
-//
-// Created by kumagi on 22/06/19.
-//
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "index_scan.hpp"
 
@@ -55,46 +37,26 @@ namespace tinylamb {
 namespace {
 
 struct BatchedRejectCounts {
-  static constexpr size_t kInline = 8;
-  std::array<uint64_t, kInline> inline_counts{};
-  std::vector<uint64_t> extra_counts;
+  std::array<uint64_t, 8> counts{};
 
   void Add(size_t idx) {
-    if (idx < kInline) {
-      ++inline_counts[idx];
-    } else {
-      const size_t extra_idx = idx - kInline;
-      if (extra_counts.size() <= extra_idx) {
-        extra_counts.resize(extra_idx + 1, 0);
-      }
-      ++extra_counts[extra_idx];
+    if (idx < counts.size()) {
+      ++counts[idx];
     }
   }
 
   template <typename Entries>
   void Flush(const Entries& entries) {
-    const size_t n = std::min(entries.size(), kInline);
-    for (size_t i = 0; i < n; ++i) {
-      if (inline_counts[i] != 0) {
-        entries[i].group->RecordRejected(inline_counts[i]);
-        inline_counts[i] = 0;
-      }
-    }
-    for (size_t i = 0; i < extra_counts.size() && i + kInline < entries.size();
-         ++i) {
-      if (extra_counts[i] != 0) {
-        entries[i + kInline].group->RecordRejected(extra_counts[i]);
-        extra_counts[i] = 0;
+    for (size_t i = 0; i < entries.size() && i < counts.size(); ++i) {
+      if (counts[i] != 0) {
+        entries[i].group->RecordRejected(counts[i]);
+        counts[i] = 0;
       }
     }
   }
 };
 
-// IndexScan prefetch: how many entries the look-ahead cursor runs ahead of
-// the main iterator.  One prefetch per main step keeps the lead constant, so
-// the page the scan is about to need is fetched while the previous row is
-// still being processed -- the I/O is grouped ahead of the consumer instead
-// of interleaved one page at a time.  A/B hatch:
+// Prefetch distance ahead of `iter_`; disabled via
 // TINYLAMB_DISABLE_INDEX_SCAN_PREFETCH=1.
 inline constexpr size_t kIndexScanPrefetchDistance = 8;
 
@@ -143,36 +105,71 @@ std::optional<IntegerPeekCompare> CompileIntegerPeek(
       (value.type != ValueType::kInt64 && value.type != ValueType::kDate)) {
     return std::nullopt;
   }
-  switch (op) {
-    case BinaryOperation::kEquals:
-    case BinaryOperation::kNotEquals:
-      break;
-    case BinaryOperation::kLessThan:
-      if (flipped) {
-        op = BinaryOperation::kGreaterThan;
-      }
-      break;
-    case BinaryOperation::kLessThanEquals:
-      if (flipped) {
-        op = BinaryOperation::kGreaterThanEquals;
-      }
-      break;
-    case BinaryOperation::kGreaterThan:
-      if (flipped) {
-        op = BinaryOperation::kLessThan;
-      }
-      break;
-    case BinaryOperation::kGreaterThanEquals:
-      if (flipped) {
-        op = BinaryOperation::kLessThanEquals;
-      }
-      break;
-    default:
-      return std::nullopt;
+  if (flipped) {
+    if (op == BinaryOperation::kLessThan) {
+      op = BinaryOperation::kGreaterThan;
+    } else if (op == BinaryOperation::kLessThanEquals) {
+      op = BinaryOperation::kGreaterThanEquals;
+    } else if (op == BinaryOperation::kGreaterThan) {
+      op = BinaryOperation::kLessThan;
+    } else if (op == BinaryOperation::kGreaterThanEquals) {
+      op = BinaryOperation::kLessThanEquals;
+    }
+  }
+  if (!IsComparison(op)) {
+    return std::nullopt;
   }
   return IntegerPeekCompare{.column = static_cast<slot_t>(offset),
                             .op = op,
                             .constant = value.value.int_value};
+}
+
+std::string FormatKeyParts(const std::vector<Value>& parts) {
+  std::ostringstream ks;
+  if (parts.empty()) {
+    ks << Value();
+  } else if (parts.size() == 1) {
+    ks << parts.front();
+  } else {
+    ks << "(";
+    for (size_t i = 0; i < parts.size(); ++i) {
+      if (i > 0) {
+        ks << ", ";
+      }
+      ks << parts[i];
+    }
+    ks << ")";
+  }
+  return ks.str();
+}
+
+Status IntentLockErrorStatus(const Table& table, const Transaction& txn) {
+  Status ws_err = txn.LastWriteSetFailureStatus();
+  if (ws_err != Status::kSuccess && ws_err != Status::kConflicts) {
+    return ws_err;
+  }
+  const char* reason = "conflicting writer holds the write intent";
+  using F = Transaction::IntentWaitFailure;
+  switch (txn.LastIntentWaitFailure()) {
+    case F::kWounded:
+      reason = "aborted as a deadlock/wound victim";
+      break;
+    case F::kHolderAborting:
+      reason = "intent holder is aborting (rolled back)";
+      break;
+    case F::kTimeout:
+      reason = "wait timed out (latch-cycle escape hatch)";
+      break;
+    case F::kFailStopped:
+      reason = "engine is fail-stopped";
+      break;
+    case F::kConflict:
+    case F::kNone:
+      break;
+  }
+  return StatusError(StatusCode::kConflicts,
+                     "write intent unavailable on table " +
+                         std::string(table.GetSchema().Name()) + ": " + reason);
 }
 
 }  // namespace
@@ -241,33 +238,10 @@ IndexScan::IndexScan(
   range_count_ = ranges.size();
   if (!ranges.empty()) {
     if (range_count_ > 1) {
-      auto format_key = [](const std::vector<Value>& parts) -> std::string {
-        std::ostringstream ks;
-        if (parts.empty()) {
-          ks << Value();
-        } else if (parts.size() == 1) {
-          ks << parts.front();
-        } else {
-          ks << "(";
-          for (size_t i = 0; i < parts.size(); ++i) {
-            if (i > 0) {
-              ks << ", ";
-            }
-            ks << parts[i];
-          }
-          ks << ")";
-        }
-        return ks.str();
-      };
-      std::ostringstream bs;
-      bs << "[" << format_key(ranges.front().first) << " .. "
-         << format_key(ranges.back().second) << "]";
-      multi_range_bounds_ = bs.str();
+      multi_range_bounds_ = "[" + FormatKeyParts(ranges.front().first) +
+                            " .. " + FormatKeyParts(ranges.back().second) + "]";
     }
     CompileIntegerPeeks();
-    // Open the prefetch from the untouched first range before moving any of
-    // the remaining ranges into pending_, so a later widening of the move
-    // range cannot feed a moved-from key here.
     OpenPrefetch(ranges.front().first, ranges.front().second);
     pending_.assign(std::make_move_iterator(ranges.begin()) + 1,
                     std::make_move_iterator(ranges.end()));
@@ -355,70 +329,65 @@ void IndexScan::ReleaseIndexReadGuard() {
   index_read_guard_ = TransactionManager::IndexReadGuard();
 }
 
+std::optional<slot_t> IndexScan::ResolveFilterTableCol(slot_t out_col) const {
+  const Schema& out_schema = projected_schema_ ? *projected_schema_ : schema_;
+  if (out_col >= out_schema.ColumnCount()) {
+    return std::nullopt;
+  }
+  slot_t tcol = out_col;
+  if (projection_.has_value()) {
+    if (out_col >= projection_->size()) {
+      return std::nullopt;
+    }
+    tcol = (*projection_)[out_col];
+  }
+  if (tcol >= schema_.ColumnCount()) {
+    return std::nullopt;
+  }
+  if (sparse_projection_.has_value() &&
+      std::ranges::find(*sparse_projection_, tcol) ==
+          sparse_projection_->end()) {
+    return std::nullopt;
+  }
+  return tcol;
+}
+
 bool IndexScan::AttachRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
     ValueType type) {
   if (started_ || group == nullptr || group->empty()) {
     return false;
   }
-  const Schema& out_schema = projected_schema_ ? *projected_schema_ : schema_;
-  if (column >= out_schema.ColumnCount()) {
+  const std::optional<slot_t> tcol_opt = ResolveFilterTableCol(column);
+  if (!tcol_opt.has_value()) {
     return false;
   }
-  slot_t table_column = column;
-  if (projection_.has_value()) {
-    if (column >= projection_->size()) {
-      return false;
-    }
-    table_column = (*projection_)[column];
-  }
-  if (table_column >= schema_.ColumnCount()) {
-    return false;
-  }
-  if (sparse_projection_.has_value() &&
-      std::ranges::find(*sparse_projection_, table_column) ==
-          sparse_projection_->end()) {
-    return false;
-  }
+  const slot_t table_column = *tcol_opt;
   const ValueType declared = schema_.GetColumn(table_column).Type();
-  if (declared == ValueType::kVarChar) {
-    if (!group->HasStringFilter() && !group->RejectsAll()) {
-      return false;
-    }
-    if (type != ValueType::kNull && type != ValueType::kVarChar) {
-      return false;
-    }
-    constexpr size_t kMaxVarcharRuntimeFilters = 7;
-    if (varchar_runtime_filters_.size() >= kMaxVarcharRuntimeFilters) {
+  const bool is_varchar = declared == ValueType::kVarChar;
+  if (is_varchar) {
+    if ((!group->HasStringFilter() && !group->RejectsAll()) ||
+        (type != ValueType::kNull && type != ValueType::kVarChar) ||
+        varchar_runtime_filters_.size() >= 7) {
       return false;
     }
     varchar_runtime_filters_.push_back(
         VarcharRuntimeFilterEntry{.group = group, .output_col = column});
-    runtime_filter_rejects_all_ =
-        runtime_filter_rejects_all_ || group->RejectsAll();
-    RecordRuntimeFilterPushdown(std::string(table_.GetSchema().Name()),
-                                {table_column}, /*is_string=*/true,
-                                /*is_composite=*/false, group);
-    return true;
+  } else {
+    if ((declared != ValueType::kInt64 && declared != ValueType::kDate) ||
+        (type != ValueType::kNull && declared != type) ||
+        runtime_filters_.size() >= 8) {
+      return false;
+    }
+    runtime_filters_.push_back(IntRuntimeFilterEntry{
+        .group = group,
+        .output_col = column,
+        .type = type != ValueType::kNull ? type : declared});
   }
-  if (declared != ValueType::kInt64 && declared != ValueType::kDate) {
-    return false;
-  }
-  if (type != ValueType::kNull && declared != type) {
-    return false;
-  }
-  constexpr size_t kMaxIntRuntimeFilters = 8;
-  if (runtime_filters_.size() >= kMaxIntRuntimeFilters) {
-    return false;
-  }
-  runtime_filters_.push_back(IntRuntimeFilterEntry{
-      .group = group,
-      .output_col = column,
-      .type = type != ValueType::kNull ? type : declared});
   runtime_filter_rejects_all_ =
       runtime_filter_rejects_all_ || group->RejectsAll();
   RecordRuntimeFilterPushdown(std::string(table_.GetSchema().Name()),
-                              {table_column}, /*is_string=*/false,
+                              {table_column}, /*is_string=*/is_varchar,
                               /*is_composite=*/false, group);
   return true;
 }
@@ -429,46 +398,26 @@ bool IndexScan::AttachCompositeRuntimeFilter(
     const std::vector<bool>& case_insensitive) {
   if (started_ || group == nullptr || group->empty() || columns.size() < 2 ||
       columns.size() != types.size() ||
-      columns.size() != case_insensitive.size()) {
+      columns.size() != case_insensitive.size() ||
+      (!group->HasStringFilter() && !group->RejectsAll()) ||
+      composite_runtime_filters_.size() >= 7) {
     return false;
   }
-  if (!group->HasStringFilter() && !group->RejectsAll()) {
-    return false;
-  }
-  const Schema& out_schema = projected_schema_ ? *projected_schema_ : schema_;
   std::vector<slot_t> table_cols;
   table_cols.reserve(columns.size());
   for (size_t i = 0; i < columns.size(); ++i) {
-    const slot_t out_col = columns[i];
-    if (out_col >= out_schema.ColumnCount()) {
+    const std::optional<slot_t> tcol_opt = ResolveFilterTableCol(columns[i]);
+    if (!tcol_opt.has_value()) {
       return false;
     }
-    const slot_t tcol = projection_.has_value() ? (out_col < projection_->size()
-                                                       ? (*projection_)[out_col]
-                                                       : schema_.ColumnCount())
-                                                : out_col;
-    if (tcol >= schema_.ColumnCount()) {
-      return false;
-    }
-    if (sparse_projection_.has_value() &&
-        std::ranges::find(*sparse_projection_, tcol) ==
-            sparse_projection_->end()) {
-      return false;
-    }
-    const Column& cdef = schema_.GetColumn(tcol);
+    const Column& cdef = schema_.GetColumn(*tcol_opt);
     if (cdef.IsUnsigned() ||
         (cdef.Type() != ValueType::kInt64 && cdef.Type() != ValueType::kDate &&
-         cdef.Type() != ValueType::kVarChar)) {
+         cdef.Type() != ValueType::kVarChar) ||
+        (types[i] != ValueType::kNull && types[i] != cdef.Type())) {
       return false;
     }
-    if (types[i] != ValueType::kNull && types[i] != cdef.Type()) {
-      return false;
-    }
-    table_cols.push_back(tcol);
-  }
-  constexpr size_t kMaxCompositeRuntimeFilters = 7;
-  if (composite_runtime_filters_.size() >= kMaxCompositeRuntimeFilters) {
-    return false;
+    table_cols.push_back(*tcol_opt);
   }
   composite_runtime_filters_.push_back(CompositeRuntimeFilterEntry{
       .group = group,
@@ -494,62 +443,43 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
     }
     return 0;
   }
-  const auto check_timeout = [&]() -> bool {
-    if (const Status ts = txn_.CheckStatementTimeout();
-        ts != Status::kSuccess) {
-      ReleaseIndexReadGuard();
-      FailWith(ts);
-      destination->Reset();
-      return false;
-    }
-    if (const Status ts = Transaction::CheckThreadStatementTimeout();
-        ts != Status::kSuccess) {
-      ReleaseIndexReadGuard();
-      FailWith(ts);
-      destination->Reset();
-      return false;
-    }
-    return true;
+  const auto abort_scan = [&](const Status& st) -> size_t {
+    ReleaseIndexReadGuard();
+    FailWith(st);
+    return destination->Size();
   };
-  if (!check_timeout()) {
-    return 0;
+  if (txn_.CheckStatementTimeout() != Status::kSuccess ||
+      Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+    Status ts = txn_.CheckStatementTimeout();
+    if (ts == Status::kSuccess) {
+      ts = Transaction::CheckThreadStatementTimeout();
+    }
+    destination->Reset();
+    return abort_scan(ts);
   }
   Row dst;
   std::string tuple_buf;
-  BatchedRejectCounts int_rejected;
-  BatchedRejectCounts varchar_rejected;
-  BatchedRejectCounts composite_rejected;
-  struct RejectFlushGuard {
-    BatchedRejectCounts& ic;
-    BatchedRejectCounts& vc;
-    BatchedRejectCounts& cc;
-    const std::vector<IntRuntimeFilterEntry>& rf;
-    const std::vector<VarcharRuntimeFilterEntry>& vf;
-    const std::vector<CompositeRuntimeFilterEntry>& cf;
-    ~RejectFlushGuard() {
-      if (!rf.empty()) {
-        ic.Flush(rf);
-      }
-      if (!vf.empty()) {
-        vc.Flush(vf);
-      }
-      if (!cf.empty()) {
-        cc.Flush(cf);
-      }
+  BatchedRejectCounts int_rej, vc_rej, comp_rej;
+  struct RejectGuard {
+    BatchedRejectCounts &i, &v, &c;
+    const IndexScan& s;
+    RejectGuard(BatchedRejectCounts& ii, BatchedRejectCounts& vv,
+                BatchedRejectCounts& cc, const IndexScan& ss)
+        : i(ii), v(vv), c(cc), s(ss) {}
+    RejectGuard(const RejectGuard&) = delete;
+    RejectGuard& operator=(const RejectGuard&) = delete;
+    RejectGuard(RejectGuard&&) = delete;
+    RejectGuard& operator=(RejectGuard&&) = delete;
+    ~RejectGuard() {
+      i.Flush(s.runtime_filters_);
+      v.Flush(s.varchar_runtime_filters_);
+      c.Flush(s.composite_runtime_filters_);
     }
-  } reject_flush_guard{
-      int_rejected,     varchar_rejected,         composite_rejected,
-      runtime_filters_, varchar_runtime_filters_, composite_runtime_filters_};
+  } guard(int_rej, vc_rej, comp_rej, *this);
   while (destination->Size() < max_rows) {
     while (!iter_->IsValid()) {
-      // A range iterator that stopped early latched the reason (page-pool /
-      // IO failure) in GetStatus(); advancing to the next pending range
-      // would silently truncate the result set (table/iterator_base.hpp).
-      const Status status = iter_->GetStatus();
-      if (status != Status::kSuccess) {
-        ReleaseIndexReadGuard();
-        FailWith(status);
-        return destination->Size();
+      if (const Status st = iter_->GetStatus(); st != Status::kSuccess) {
+        return abort_scan(st);
       }
       if (pending_offset_ == pending_.size()) {
         ReleaseIndexReadGuard();
@@ -566,118 +496,74 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
                                             : txn_.TryAddWriteSet(pointed_row));
     txn_.DebugSetPhase(nullptr);
     if (!locked) {
-      const Status ws_err = txn_.LastWriteSetFailureStatus();
-      if (ws_err != Status::kSuccess && ws_err != Status::kConflicts) {
-        ReleaseIndexReadGuard();
-        FailWith(ws_err);
-        return destination->Size();
-      }
-      const char* reason = "conflicting writer holds the write intent";
-      using Failure = Transaction::IntentWaitFailure;
-      switch (txn_.LastIntentWaitFailure()) {
-        case Failure::kWounded:
-          reason = "aborted as a deadlock/wound victim";
-          break;
-        case Failure::kHolderAborting:
-          reason = "intent holder is aborting (rolled back)";
-          break;
-        case Failure::kTimeout:
-          reason = "wait timed out (latch-cycle escape hatch)";
-          break;
-        case Failure::kFailStopped:
-          reason = "engine is fail-stopped";
-          break;
-        case Failure::kConflict:
-        case Failure::kNone:
-          break;
-      }
-      ReleaseIndexReadGuard();
-      FailWith(StatusError(StatusCode::kConflicts,
-                           "write intent unavailable on table " +
-                               std::string(table_.GetSchema().Name()) + ": " +
-                               reason));
-      return destination->Size();
+      return abort_scan(IntentLockErrorStatus(table_, txn_));
     }
     ++rows_visited_;
-    if (cond_ || lock_rows_) {
-      dst = **iter_;
-    } else {
-      dst = std::move(**iter_);
-    }
+    dst = (cond_ || lock_rows_) ? **iter_ : std::move(**iter_);
     StepIterators();
-    if (!dst.IsValid()) {
-      ++rows_skipped_invalid_;
+    const auto release_intent = [&]() {
       if (lock_rows_ && !already_reserved) {
         txn_.ReleaseWriteIntent(pointed_row);
       }
+    };
+    if (!dst.IsValid()) {
+      ++rows_skipped_invalid_;
+      release_intent();
       continue;
     }
-    if (!runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
-        !composite_runtime_filters_.empty()) {
-      bool rf_rejected = false;
+    const auto matches_rf = [&]() -> bool {
       for (size_t ri = 0; ri < runtime_filters_.size(); ++ri) {
-        const IntRuntimeFilterEntry& rf = runtime_filters_[ri];
+        const auto& rf = runtime_filters_[ri];
         if (rf.output_col >= dst.Count() || dst[rf.output_col].IsNull() ||
             rf.group->RejectsAll() ||
             (dst[rf.output_col].type == rf.type &&
              !dst[rf.output_col].IsUnsigned() &&
              rf.group->Reject(dst[rf.output_col].value.int_value))) {
-          int_rejected.Add(ri);
-          rf_rejected = true;
-          break;
+          int_rej.Add(ri);
+          return false;
         }
       }
-      if (!rf_rejected) {
-        for (size_t vi = 0; vi < varchar_runtime_filters_.size(); ++vi) {
-          const VarcharRuntimeFilterEntry& vf = varchar_runtime_filters_[vi];
-          if (vf.output_col >= dst.Count() || dst[vf.output_col].IsNull() ||
-              (dst[vf.output_col].type == ValueType::kVarChar &&
-               vf.group->RejectString(
-                   dst[vf.output_col].value.varchar_value))) {
-            varchar_rejected.Add(vi);
-            rf_rejected = true;
+      for (size_t vi = 0; vi < varchar_runtime_filters_.size(); ++vi) {
+        const auto& vf = varchar_runtime_filters_[vi];
+        if (vf.output_col >= dst.Count() || dst[vf.output_col].IsNull() ||
+            (dst[vf.output_col].type == ValueType::kVarChar &&
+             vf.group->RejectString(dst[vf.output_col].value.varchar_value))) {
+          vc_rej.Add(vi);
+          return false;
+        }
+      }
+      for (size_t ci = 0; ci < composite_runtime_filters_.size(); ++ci) {
+        const auto& cf = composite_runtime_filters_[ci];
+        tuple_buf.clear();
+        bool bad = false, type_ok = true;
+        for (size_t i = 0; i < cf.output_cols.size(); ++i) {
+          const slot_t oc = cf.output_cols[i];
+          if (oc >= dst.Count() || dst[oc].IsNull()) {
+            bad = true;
+            break;
+          }
+          const Value& v = dst[oc];
+          if (v.type == ValueType::kInt64 || v.type == ValueType::kDate) {
+            AppendTupleKeyInt64(&tuple_buf, v.value.int_value);
+          } else if (v.type == ValueType::kVarChar) {
+            AppendTupleKeyString(&tuple_buf, v.value.varchar_value,
+                                 cf.case_insensitive[i]);
+          } else {
+            type_ok = false;
             break;
           }
         }
-      }
-      if (!rf_rejected && !composite_runtime_filters_.empty()) {
-        for (size_t ci = 0; ci < composite_runtime_filters_.size(); ++ci) {
-          const CompositeRuntimeFilterEntry& cf =
-              composite_runtime_filters_[ci];
-          tuple_buf.clear();
-          bool any_null = false;
-          bool type_ok = true;
-          for (size_t i = 0; i < cf.output_cols.size(); ++i) {
-            const slot_t oc = cf.output_cols[i];
-            if (oc >= dst.Count() || dst[oc].IsNull()) {
-              any_null = true;
-              break;
-            }
-            const Value& v = dst[oc];
-            if (v.type == ValueType::kInt64 || v.type == ValueType::kDate) {
-              AppendTupleKeyInt64(&tuple_buf, v.value.int_value);
-            } else if (v.type == ValueType::kVarChar) {
-              AppendTupleKeyString(&tuple_buf, v.value.varchar_value,
-                                   cf.case_insensitive[i]);
-            } else {
-              type_ok = false;
-              break;
-            }
-          }
-          if (any_null || (type_ok && cf.group->RejectString(tuple_buf))) {
-            composite_rejected.Add(ci);
-            rf_rejected = true;
-            break;
-          }
+        if (bad || (type_ok && cf.group->RejectString(tuple_buf))) {
+          comp_rej.Add(ci);
+          return false;
         }
       }
-      if (rf_rejected) {
-        ++rows_filtered_residual_;
-        if (lock_rows_ && !already_reserved) {
-          txn_.ReleaseWriteIntent(pointed_row);
-        }
-        continue;
-      }
+      return true;
+    };
+    if (!matches_rf()) {
+      ++rows_filtered_residual_;
+      release_intent();
+      continue;
     }
     if (!cond_conjuncts_.empty()) {
       StatusOr<bool> pass = relational_detail::EvaluateConjunctsTolerant(
@@ -685,18 +571,12 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
             return conjunct->TryEvaluate(dst, schema_);
           });
       if (!pass.HasValue()) {
-        if (lock_rows_ && !already_reserved) {
-          txn_.ReleaseWriteIntent(pointed_row);
-        }
-        ReleaseIndexReadGuard();
-        FailWith(pass.GetStatus());
-        return destination->Size();
+        release_intent();
+        return abort_scan(pass.GetStatus());
       }
       if (!pass.Value()) {
         ++rows_filtered_residual_;
-        if (lock_rows_ && !already_reserved) {
-          txn_.ReleaseWriteIntent(pointed_row);
-        }
+        release_intent();
         continue;
       }
     }
@@ -778,11 +658,11 @@ bool IndexScan::TrySetSparseProjection(
       return true;
     }
     for (const ColumnName& col : expr->TouchedColumns()) {
-      const int offset = schema_.Offset(col);
-      if (offset < 0 || std::cmp_greater_equal(offset, col_count)) {
+      const int off = schema_.Offset(col);
+      if (off < 0 || std::cmp_greater_equal(off, col_count)) {
         return false;
       }
-      needed.push_back(static_cast<slot_t>(offset));
+      needed.push_back(static_cast<slot_t>(off));
     }
     return true;
   };
@@ -795,16 +675,12 @@ bool IndexScan::TrySetSparseProjection(
     return false;
   }
   if (index_.RetainsDeletedEntries()) {
-    for (const slot_t key_col : index_.sc_.key_) {
-      needed.push_back(key_col);
-    }
+    needed.insert(needed.end(), index_.sc_.key_.begin(), index_.sc_.key_.end());
   }
   std::ranges::sort(needed);
   needed.erase(std::unique(needed.begin(), needed.end()), needed.end());
-  if (needed.empty() || needed.size() >= col_count) {
-    return false;
-  }
-  if (iter_->SetSparseProjection(needed) != Status::kSuccess) {
+  if (needed.empty() || needed.size() >= col_count ||
+      iter_->SetSparseProjection(needed) != Status::kSuccess) {
     return false;
   }
   sparse_projection_ = std::move(needed);

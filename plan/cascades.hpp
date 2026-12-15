@@ -65,22 +65,13 @@ enum class LogicalOperator : uint8_t {
   kRecursiveCte,
   kApply,
   kSample,
-  // Opaque relational IR (outer/semi/anti joins, subqueries and CTEs). The
-  // memo can cost/select it while its internal lowering remains specialized.
   kRelational,
-  // Pre-optimized derived subquery Plan leaf (e.g. grouped/windowed derived
-  // FROM source wrapped in RelationRenamePlan).
   kDerivedPlan,
 };
 
 inline constexpr size_t kLogicalOperatorCount =
     static_cast<size_t>(LogicalOperator::kDerivedPlan) + 1U;
 
-// One logical expression inside a memo group. `predicate` carries the
-// Selection predicate or the Join condition; `target_list` carries the
-// Projection / Aggregation outputs; the limit fields configure kLimit.
-// Scans keep their filter on the owning Group (see Group::filter) so every
-// alternative of the group stays semantically consistent.
 struct LogicalExpression {
   LogicalOperator operation{LogicalOperator::kScan};
   std::vector<GroupId> children{};
@@ -90,30 +81,15 @@ struct LogicalExpression {
   std::vector<bool> sort_ascending{};
   std::vector<std::optional<bool>> sort_nulls_first{};
   std::vector<Row> values{};
-  // Shared immutable row backing for lifted/materialized CTE kValues nodes
-  // (avoids per-reference-site deep copies across Memo and ValuesPlan).
   std::shared_ptr<const std::vector<Row>> shared_values{};
   size_t limit_count{0};
   size_t limit_offset{0};
-  // Prefix rows already skipped by a lower operator (e.g. window_halo_topn's
-  // inner TopN offset), so LimitPlan/TopNPlan skips limit_offset locally
-  // while reporting EnforcesLimit(limit_count, limit_offset +
-  // prior_limit_offset).
   size_t prior_limit_offset{0};
-  // FETCH FIRST ... WITH TIES: the TopN boundary keeps peers of the last
-  // row. Carried through costing (TopNPlan::EnforcesLimit is false for ties,
-  // so the engine remains the safety net) and ready for the Cascades
-  // migration of WITH TIES queries, which still route to the relational
-  // engine via SelectStatement::complex_.
   bool with_ties{false};
-  // Local outer-join type code for kOuterJoin (0 = LEFT, 1 = RIGHT, 2 = FULL;
-  // not a JoinKind enum value).
-  uint8_t join_type{0};
+  uint8_t join_type{0};  // 0 = LEFT, 1 = RIGHT, 2 = FULL for kOuterJoin.
   std::shared_ptr<const SelectStatement> relational_statement{};
   Plan derived_plan{};
   Schema output_schema{};
-
-  // Extended payload fields for Window / Grouping / Marker / Assertion:
   std::vector<Expression> partition_by{};
   std::vector<Expression> grouping_sets{};
   std::string unnest_alias{};
@@ -174,10 +150,7 @@ struct LogicalProperties {
   std::unordered_set<std::string> not_null_columns{};
   std::vector<std::unordered_set<std::string>> equivalence_classes{};
   bool max_1_row{false};
-  // Bare-vs-qualified name matching is only sound when a single relation is in
-  // scope; multi-relation groups require exact names so t.x and u.x are never
-  // conflated through a bare x.
-  bool single_relation{false};
+  bool single_relation{false};  // Bare names match only when single_relation.
 
   [[nodiscard]] bool IsUniqueOn(
       const std::unordered_set<std::string>& columns) const;
@@ -191,46 +164,21 @@ struct Group {
   GroupId id{kInvalidGroup};
   std::vector<std::string> relations{};
   LogicalExpressionList expressions{};
-  // Single-relation conjuncts of the query predicate, applied by every scan
-  // implementation of this group (D1: the group, not the expression, owns the
-  // scan filter so all alternatives filter identically).
   Expression filter{};
-  // Bitset over the memo-wide relation index (join-graph metadata; not
-  // design.md D5).
   uint64_t relation_mask{0};
-  // Non-empty for derived root-layer groups (Selection/Projection/
-  // Aggregation/Limit chains); distinguishes groups that share a relation set.
   std::string tag{};
-  // Probe-side join keys a dynamic ("shared information passing") filter can be
-  // built over, recorded by the `dynamic_filter_pushdown_join` rule. Purely
-  // logical: it says WHICH columns carry the join key, never which filter
-  // shape the executor should build. The derived group's tag fingerprints the
-  // key set, so this vector is always consistent with the group identity.
   std::vector<ColumnName> dynamic_filter_keys{};
-  // Probe-side join keys whose distinct values bound the build side of a
-  // semi/anti join, recorded by the `semi_reduction_pushdown_semi_join` /
-  // `semi_reduction_pushdown_anti_join` rules. Like `dynamic_filter_keys` this
-  // is purely logical: it names WHICH columns carry the join key, never how
-  // the executor should shrink the hash build.
   std::vector<ColumnName> semi_reduction_probe_keys{};
   bool sample_barrier{false};
-  // True when the Selections in this group carry a predicate that holds for
-  // only ONE branch of a set operation (an or_to_union partition, a filter
-  // pushed past a set operation) or was derived from such a predicate.  Such
-  // a predicate must never be merged into the shared single-relation scan
-  // groups: other branches read the same scans and need their rows.
   bool branch_local{false};
   LogicalProperties logical_properties{};
   std::optional<size_t> logical_properties_expression_count{};
   bool logical_properties_stale{true};
   std::vector<GroupId> logical_property_dependents{};
-  // Intrusive prefix-hash index over `expressions` (hash of operation + table
-  // + children) so Memo::AddExpression deduplicates in O(1) expected time.
   std::unordered_map<uint64_t, size_t> expr_bucket_head{};
   std::vector<size_t> expr_bucket_next{};
 };
 
-// A WHERE conjunct together with the relations it touches (D5).
 struct ConjunctInfo {
   Expression conjunct;
   std::vector<std::string> relations;
@@ -238,8 +186,6 @@ struct ConjunctInfo {
 
 class Memo {
  public:
-  // Default per-group expression bound; overriding it is meant for
-  // tests that need to hit the cap quickly.
   static constexpr size_t kDefaultExpressionCap = 4096;
 
   explicit Memo(size_t expression_cap = kDefaultExpressionCap)
@@ -250,7 +196,6 @@ class Memo {
   [[nodiscard]] StatusOr<GroupId> TryBuild(
       const std::vector<std::string>& relations,
       const std::vector<ConjunctInfo>& conjuncts);
-  // Throwing wrapper retained for callers using the throwing API.
   [[nodiscard]] GroupId Build(const std::vector<std::string>& relations) {
     return ExcShimUnwrap(TryBuild(relations), "Memo::Build");
   }
@@ -261,9 +206,6 @@ class Memo {
   [[nodiscard]] StatusOr<GroupId> TryEnsureGroup(
       std::vector<std::string> relations);
   GroupId EnsureGroup(std::vector<std::string> relations);
-  // Root-layer groups for Selection/Projection/Aggregation/Limit chains. They
-  // share the relation set with their child group but carry a distinct tag so
-  // group keys stay unique (D1).
   GroupId EnsureDerivedGroup(const std::vector<std::string>& relations,
                              std::string_view tag);
   [[nodiscard]] StatusOr<bool> TryAddExpression(GroupId group,
@@ -278,38 +220,19 @@ class Memo {
   [[nodiscard]] size_t RelationCount() const { return relation_index_.size(); }
   [[nodiscard]] size_t ExpressionCount(GroupId group) const;
 
-  // Constructs a Join expression whose condition payload is the canonical set
-  // of stored conjuncts for this (left, right) split: every conjunct covered
-  // by the union but by neither side. All default join rules must create
-  // joins through this helper; it guarantees each conjunct is applied exactly
-  // once on every root-to-leaf path.
   [[nodiscard]] LogicalExpression NewJoin(
       GroupId left, GroupId right,
       const Expression& inherited_condition = {}) const;
-  // Constructs an outer-join expression with an explicit ON predicate and
-  // join-type payload (0 = LEFT, 1 = RIGHT, 2 = FULL). Unlike NewJoin the ON
-  // condition is supplied by the caller: WHERE conjuncts must never be folded
-  // into it (for a LEFT join they filter after NULL padding, while ON filters
-  // before it). All outer-join lowering must go through this helper so the
-  // preserved/null-supplying orientation stays explicit at every call site.
   [[nodiscard]] static LogicalExpression NewOuterJoin(GroupId left,
                                                       GroupId right,
                                                       Expression on_condition,
                                                       uint8_t join_type);
-  // Merges `predicate` into a single-relation group's scan filter (used by
-  // pushdown rules); idempotent through conjunct canonicalization.
   bool MergeScanFilter(GroupId group, const Expression& predicate);
 
-  // D5 connectivity: true when some stored conjunct crosses the cut between
-  // `left_mask` and its complement within `within_mask`.
   [[nodiscard]] bool CutConnected(uint64_t left_mask,
                                   uint64_t within_mask) const;
-  // Nodes in `within` that share a conjunct with `subset` (hyperedges count
-  // as cliques). Used by join enumeration to test induced connectivity.
   [[nodiscard]] uint64_t NeighborBits(uint64_t subset, uint64_t within) const;
-  // True when the conjuncts induced by `within` connect every relation in it.
   [[nodiscard]] bool InducedSubgraphConnected(uint64_t within) const;
-  // Join enumeration partitions a group once. The first call wins.
   bool ClaimJoinEnumeration(GroupId group);
   [[nodiscard]] bool JoinEnumerationClaimed(GroupId group) const {
     return group < join_enumerated_.size() && join_enumerated_[group] != 0;
@@ -319,13 +242,6 @@ class Memo {
   [[nodiscard]] bool JoinGraphConnected() const;
   [[nodiscard]] bool HasColumnEqualityConjunct() const;
 
-  // Snapshot-proven 1:1 joins. The optimizer records a
-  // directed pair (outer, inner) when every non-NULL outer join key is
-  // observed, in the planning snapshot, to be present in the inner UNIQUE
-  // key: each outer row then matches exactly one inner row. Logical rules
-  // may only *read* this set (the snapshot I/O lives in optimizer.cpp);
-  // a declared FOREIGN KEY is the scan-free equivalent checked by the rule
-  // itself. Keys are relation identities (alias when given).
   void MarkProvenOneToOne(const std::string& outer, const std::string& inner,
                           bool from_snapshot = false) {
     proven_one_to_one_.insert(outer + '\0' + inner);
@@ -339,26 +255,17 @@ class Memo {
   }
   [[nodiscard]] bool HasSnapshotProof() const { return has_snapshot_proof_; }
 
-  // Bitset of `relations` over the memo-wide relation index.
   [[nodiscard]] StatusOr<uint64_t> TryRelationMask(
       const std::vector<std::string>& relations) const;
   [[nodiscard]] uint64_t RelationMask(
       const std::vector<std::string>& relations) const;
-
-  // True when every named relation is registered in the memo's join graph.
   [[nodiscard]] bool ContainsRelation(
       const std::vector<std::string>& relations) const;
 
-  // Groups that received new expressions since the last drain; the search
-  // engine re-enqueues them.
   std::vector<GroupId> DrainTouchedGroups();
-  // Expression cap exceeded: exploration degrades gracefully by keeping the
-  // expressions discovered so far (documented degradation path).
   [[nodiscard]] bool Degraded() const { return degraded_; }
   [[nodiscard]] size_t Revision() const { return revision_; }
 
-  // Provide table schemas so Scan expressions carry output_schema for
-  // constraint-based optimization rules.
   void SetTableSchemas(std::unordered_map<std::string, Schema> schemas) {
     table_schemas_ = std::move(schemas);
     RefreshLogicalProperties();
@@ -367,9 +274,6 @@ class Memo {
       const {
     return table_schemas_;
   }
-
-  // Filtered base cardinalities, populated before Build. They guide only
-  // the bounded large-join seed; they are never correctness proofs.
   void SetRelationRows(std::unordered_map<std::string, double> rows) {
     relation_rows_ = std::move(rows);
   }
@@ -379,18 +283,14 @@ class Memo {
   }
 
   void Dump(std::ostream& out) const;
-
-  // Conjuncts whose touched relations are exactly this group's relation.
   [[nodiscard]] Expression ScanFilterFor(const Group& group) const;
   [[nodiscard]] Expression JoinConditionFor(const Group& left,
                                             const Group& right) const;
-
   void DeriveLogicalProperties(GroupId group);
 
  private:
   void RefreshLogicalProperties();
   void InvalidateLogicalPropertyDependents(GroupId group);
-
   [[nodiscard]] static std::string GroupKey(
       const std::vector<std::string>& relations);
 
@@ -398,20 +298,13 @@ class Memo {
   std::unordered_map<std::string, GroupId> groups_by_key_;
   std::unordered_map<std::string, size_t> relation_index_;
   std::vector<Expression> conjuncts_;
-  // In-graph relation endpoints only. Connectivity queries use this mask so
-  // a conjunct with an outside (root-only) reference cannot fake edges
-  // between every pair of relations.
   std::vector<uint64_t> conjunct_masks_;
-  // Parallel flag: the conjunct references something outside the join graph
-  // and must stay at the root selection. It is never pushed into a scan or
-  // join condition and never contributes to join-graph connectivity.
   std::vector<uint8_t> conjunct_root_only_;
   std::vector<GroupId> touched_groups_;
   std::unordered_map<std::string, Schema> table_schemas_;
   std::unordered_set<std::string> proven_one_to_one_;
   bool has_snapshot_proof_{false};
   std::unordered_map<std::string, double> relation_rows_;
-  // Parallel to groups_: 1 after join_enumeration has partitioned that group.
   std::vector<uint8_t> join_enumerated_;
   const size_t expression_cap_;
   size_t revision_{0};
@@ -420,21 +313,9 @@ class Memo {
 
 using Bindings = std::unordered_map<std::string, GroupId>;
 
-// Relational rule patterns intentionally refer only to logical operators and
-// child groups. They do not include Plan, Executor, catalog, or cost classes.
 struct PayloadConstraint {
-  // The matched expression must carry a predicate (Selection / Join with a
-  // condition).
   bool requires_predicate{false};
-  // The predicate's touched relations must be a subset of the relations of
-  // this child group. Qualified column names are resolved against the child's
-  // relation set; unqualified names cannot be proven to belong to the child
-  // and therefore fail the constraint (strict interpretation).
   std::optional<size_t> predicate_within_child;
-  // The matched OuterJoin must carry this join type (0 = LEFT, 1 = RIGHT,
-  // 2 = FULL). Unset matches any type. Lets pushdown rules constrain the
-  // null-supplying side in the pattern instead of re-checking join_type in
-  // every transform lambda.
   std::optional<uint8_t> outer_join_type;
 };
 
@@ -449,9 +330,6 @@ class Pattern {
   [[nodiscard]] bool Match(const Memo& memo, GroupId group,
                            const LogicalExpression& expression,
                            Bindings* bindings) const;
-  // Root operator this pattern can match; empty for Pattern::Any(), which is
-  // deliberately open to every operator. Rules use it to prefill their target
-  // set when no explicit target was declared.
   [[nodiscard]] std::optional<LogicalOperator> RootOperation() const {
     return operation_;
   }
@@ -474,171 +352,141 @@ class Pattern {
 };
 
 namespace dsl {
-inline Pattern Any(std::string capture = {}) {
-  return Pattern::Any(std::move(capture));
+namespace detail {
+using LO = LogicalOperator;
+inline Pattern Op0(LO op, std::string c) {
+  return Pattern::Op(op, {}, std::move(c));
 }
-inline Pattern Scan(std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kScan, {}, std::move(capture));
+inline Pattern Op1(LO op, Pattern a, std::string c) {
+  return Pattern::Op(op, {std::move(a)}, std::move(c));
 }
-inline Pattern Join(Pattern left = Any(), Pattern right = Any(),
-                    std::string capture = {}) {
-  std::vector<Pattern> children;
-  children.push_back(std::move(left));
-  children.push_back(std::move(right));
-  return Pattern::Op(LogicalOperator::kJoin, std::move(children),
-                     std::move(capture));
+inline Pattern Op2(LO op, Pattern a, Pattern b, std::string c) {
+  return Pattern::Op(op, {std::move(a), std::move(b)}, std::move(c));
 }
-inline Pattern OuterJoin(Pattern left = Any(), Pattern right = Any(),
-                         std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kOuterJoin,
-                     {std::move(left), std::move(right)}, std::move(capture));
+inline Pattern Outer(uint8_t jt, Pattern a, Pattern b, std::string c) {
+  PayloadConstraint p;
+  p.outer_join_type = jt;
+  return Pattern::Op(LO::kOuterJoin, {std::move(a), std::move(b)}, std::move(c),
+                     p);
 }
-// Outer joins constrained by null-supplying side (P0): the type gate lives in
-// the pattern so rules over non-null-preserving (LEFT) vs null-preserving
-// sides cannot silently mix them up. join_type encoding: 0 = LEFT,
-// 1 = RIGHT, 2 = FULL.
-inline Pattern LeftOuterJoin(Pattern left = Any(), Pattern right = Any(),
-                             std::string capture = {}) {
-  PayloadConstraint payload;
-  payload.outer_join_type = 0;
-  return Pattern::Op(LogicalOperator::kOuterJoin,
-                     {std::move(left), std::move(right)}, std::move(capture),
-                     payload);
-}
-inline Pattern RightOuterJoin(Pattern left = Any(), Pattern right = Any(),
-                              std::string capture = {}) {
-  PayloadConstraint payload;
-  payload.outer_join_type = 1;
-  return Pattern::Op(LogicalOperator::kOuterJoin,
-                     {std::move(left), std::move(right)}, std::move(capture),
-                     payload);
-}
-inline Pattern FullOuterJoin(Pattern left = Any(), Pattern right = Any(),
-                             std::string capture = {}) {
-  PayloadConstraint payload;
-  payload.outer_join_type = 2;
-  return Pattern::Op(LogicalOperator::kOuterJoin,
-                     {std::move(left), std::move(right)}, std::move(capture),
-                     payload);
-}
-inline Pattern CrossJoin(Pattern left = Any(), Pattern right = Any(),
-                         std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kCrossJoin,
-                     {std::move(left), std::move(right)}, std::move(capture));
-}
-inline Pattern SemiJoin(Pattern left = Any(), Pattern right = Any(),
-                        std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kSemiJoin,
-                     {std::move(left), std::move(right)}, std::move(capture));
-}
-inline Pattern AntiJoin(Pattern left = Any(), Pattern right = Any(),
-                        std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kAntiJoin,
-                     {std::move(left), std::move(right)}, std::move(capture));
-}
-// Matches any Selection regardless of predicate content.
-inline Pattern Selection(Pattern child = Any(), std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kSelection, {std::move(child)},
-                     std::move(capture));
-}
-// Matches a Selection whose predicate only touches the relations of child
-// group `predicate_within_child`.
-inline Pattern SelectionWithin(size_t predicate_within_child,
-                               Pattern child = Any(),
-                               std::string capture = {}) {
-  PayloadConstraint payload;
-  payload.requires_predicate = true;
-  payload.predicate_within_child = predicate_within_child;
-  return Pattern::Op(LogicalOperator::kSelection, {std::move(child)},
-                     std::move(capture), payload);
-}
-inline Pattern Projection(Pattern child = Any(), std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kProjection, {std::move(child)},
-                     std::move(capture));
-}
-inline Pattern Aggregation(Pattern child = Any(), std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kAggregation, {std::move(child)},
-                     std::move(capture));
-}
-inline Pattern Sort(Pattern child = Any(), std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kSort, {std::move(child)},
-                     std::move(capture));
-}
-inline Pattern TopN(Pattern child = Any(), std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kTopN, {std::move(child)},
-                     std::move(capture));
-}
-inline Pattern Values(std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kValues, {}, std::move(capture));
-}
-inline Pattern DummyScan(std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kDummyScan, {}, std::move(capture));
-}
-inline Pattern Distinct(Pattern child = Any(), std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kDistinct, {std::move(child)},
-                     std::move(capture));
-}
+}  // namespace detail
 
-// Set operations intentionally accept any arity; the SQL surface commonly
-// represents a chain as a single n-ary logical expression.
-inline Pattern Union(std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kUnion, {}, std::move(capture));
+inline Pattern Any(std::string c = {}) { return Pattern::Any(std::move(c)); }
+inline Pattern Scan(std::string c = {}) {
+  return detail::Op0(detail::LO::kScan, std::move(c));
 }
-inline Pattern UnionAll(std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kUnionAll, {}, std::move(capture));
+inline Pattern Values(std::string c = {}) {
+  return detail::Op0(detail::LO::kValues, std::move(c));
 }
-inline Pattern Intersect(std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kIntersect, {}, std::move(capture));
+inline Pattern DummyScan(std::string c = {}) {
+  return detail::Op0(detail::LO::kDummyScan, std::move(c));
 }
-inline Pattern IntersectAll(std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kIntersectAll, {}, std::move(capture));
+inline Pattern Union(std::string c = {}) {
+  return detail::Op0(detail::LO::kUnion, std::move(c));
 }
-inline Pattern Except(std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kExcept, {}, std::move(capture));
+inline Pattern UnionAll(std::string c = {}) {
+  return detail::Op0(detail::LO::kUnionAll, std::move(c));
 }
-inline Pattern ExceptAll(std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kExceptAll, {}, std::move(capture));
+inline Pattern Intersect(std::string c = {}) {
+  return detail::Op0(detail::LO::kIntersect, std::move(c));
 }
-inline Pattern Empty(Pattern child = Any(), std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kEmpty, {std::move(child)},
-                     std::move(capture));
+inline Pattern IntersectAll(std::string c = {}) {
+  return detail::Op0(detail::LO::kIntersectAll, std::move(c));
 }
-inline Pattern Limit(Pattern child = Any(), std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kLimit, {std::move(child)},
-                     std::move(capture));
+inline Pattern Except(std::string c = {}) {
+  return detail::Op0(detail::LO::kExcept, std::move(c));
 }
-
-inline Pattern Window(Pattern child = Any(), std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kWindow, {std::move(child)},
-                     std::move(capture));
+inline Pattern ExceptAll(std::string c = {}) {
+  return detail::Op0(detail::LO::kExceptAll, std::move(c));
 }
-inline Pattern Unnest(Pattern child = Any(), std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kUnnest, {std::move(child)},
-                     std::move(capture));
+inline Pattern Selection(Pattern ch = Any(), std::string c = {}) {
+  return detail::Op1(detail::LO::kSelection, std::move(ch), std::move(c));
 }
-
-inline Pattern RecursiveCte(Pattern anchor = Any(), Pattern recursive = Any(),
-                            std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kRecursiveCte,
-                     {std::move(anchor), std::move(recursive)},
-                     std::move(capture));
+inline Pattern SelectionWithin(size_t child_idx, Pattern ch = Any(),
+                               std::string c = {}) {
+  PayloadConstraint p;
+  p.requires_predicate = true;
+  p.predicate_within_child = child_idx;
+  return Pattern::Op(detail::LO::kSelection, {std::move(ch)}, std::move(c), p);
 }
-
-inline Pattern UnaryApply(Pattern child = Any(), std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kApply, {std::move(child)},
-                     std::move(capture));
+inline Pattern Projection(Pattern ch = Any(), std::string c = {}) {
+  return detail::Op1(detail::LO::kProjection, std::move(ch), std::move(c));
 }
-inline Pattern Apply(Pattern left = Any(), Pattern right = Any(),
-                     std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kApply,
-                     {std::move(left), std::move(right)}, std::move(capture));
+inline Pattern Aggregation(Pattern ch = Any(), std::string c = {}) {
+  return detail::Op1(detail::LO::kAggregation, std::move(ch), std::move(c));
 }
-
-inline Pattern Sample(Pattern child = Any(), std::string capture = {}) {
-  return Pattern::Op(LogicalOperator::kSample, {std::move(child)},
-                     std::move(capture));
+inline Pattern Sort(Pattern ch = Any(), std::string c = {}) {
+  return detail::Op1(detail::LO::kSort, std::move(ch), std::move(c));
 }
-
+inline Pattern TopN(Pattern ch = Any(), std::string c = {}) {
+  return detail::Op1(detail::LO::kTopN, std::move(ch), std::move(c));
+}
+inline Pattern Distinct(Pattern ch = Any(), std::string c = {}) {
+  return detail::Op1(detail::LO::kDistinct, std::move(ch), std::move(c));
+}
+inline Pattern Empty(Pattern ch = Any(), std::string c = {}) {
+  return detail::Op1(detail::LO::kEmpty, std::move(ch), std::move(c));
+}
+inline Pattern Limit(Pattern ch = Any(), std::string c = {}) {
+  return detail::Op1(detail::LO::kLimit, std::move(ch), std::move(c));
+}
+inline Pattern Window(Pattern ch = Any(), std::string c = {}) {
+  return detail::Op1(detail::LO::kWindow, std::move(ch), std::move(c));
+}
+inline Pattern Unnest(Pattern ch = Any(), std::string c = {}) {
+  return detail::Op1(detail::LO::kUnnest, std::move(ch), std::move(c));
+}
+inline Pattern UnaryApply(Pattern ch = Any(), std::string c = {}) {
+  return detail::Op1(detail::LO::kApply, std::move(ch), std::move(c));
+}
+inline Pattern Sample(Pattern ch = Any(), std::string c = {}) {
+  return detail::Op1(detail::LO::kSample, std::move(ch), std::move(c));
+}
+inline Pattern Join(Pattern l = Any(), Pattern r = Any(), std::string c = {}) {
+  return detail::Op2(detail::LO::kJoin, std::move(l), std::move(r),
+                     std::move(c));
+}
+inline Pattern OuterJoin(Pattern l = Any(), Pattern r = Any(),
+                         std::string c = {}) {
+  return detail::Op2(detail::LO::kOuterJoin, std::move(l), std::move(r),
+                     std::move(c));
+}
+inline Pattern LeftOuterJoin(Pattern l = Any(), Pattern r = Any(),
+                             std::string c = {}) {
+  return detail::Outer(0, std::move(l), std::move(r), std::move(c));
+}
+inline Pattern RightOuterJoin(Pattern l = Any(), Pattern r = Any(),
+                              std::string c = {}) {
+  return detail::Outer(1, std::move(l), std::move(r), std::move(c));
+}
+inline Pattern FullOuterJoin(Pattern l = Any(), Pattern r = Any(),
+                             std::string c = {}) {
+  return detail::Outer(2, std::move(l), std::move(r), std::move(c));
+}
+inline Pattern CrossJoin(Pattern l = Any(), Pattern r = Any(),
+                         std::string c = {}) {
+  return detail::Op2(detail::LO::kCrossJoin, std::move(l), std::move(r),
+                     std::move(c));
+}
+inline Pattern SemiJoin(Pattern l = Any(), Pattern r = Any(),
+                        std::string c = {}) {
+  return detail::Op2(detail::LO::kSemiJoin, std::move(l), std::move(r),
+                     std::move(c));
+}
+inline Pattern AntiJoin(Pattern l = Any(), Pattern r = Any(),
+                        std::string c = {}) {
+  return detail::Op2(detail::LO::kAntiJoin, std::move(l), std::move(r),
+                     std::move(c));
+}
+inline Pattern RecursiveCte(Pattern a = Any(), Pattern r = Any(),
+                            std::string c = {}) {
+  return detail::Op2(detail::LO::kRecursiveCte, std::move(a), std::move(r),
+                     std::move(c));
+}
+inline Pattern Apply(Pattern l = Any(), Pattern r = Any(), std::string c = {}) {
+  return detail::Op2(detail::LO::kApply, std::move(l), std::move(r),
+                     std::move(c));
+}
 }  // namespace dsl
 
 class Rule {
@@ -646,9 +494,6 @@ class Rule {
   using Transform = std::function<void(const Bindings&, Memo&, GroupId,
                                        const LogicalExpression&)>;
 
-  // `target` is an applicability hint: the rule never matches
-  // expressions of other operator kinds, so join rules skip Scan/Selection
-  // nodes without running their patterns.
   Rule(std::string name, Pattern pattern, Transform transform,
        std::optional<LogicalOperator> target = std::nullopt)
       : name_(std::move(name)),
@@ -657,17 +502,10 @@ class Rule {
     if (target) {
       targets_.push_back(*target);
     } else if (auto root = pattern_.RootOperation()) {
-      // A concrete root pattern can only ever match this operator, so let the
-      // worklist prefilter on it instead of trying the rule on every node.
-      // Pattern::Any() has no root and keeps the historical "all operators"
-      // behavior; rules acting on several roots declare the full set.
       targets_.push_back(*root);
     }
   }
 
-  // Rules whose body acts on several root operator kinds (e.g. one
-  // INTERSECT/EXCEPT shape each) declare the full set so the worklist can
-  // prefilter every other expression without invoking the pattern.
   Rule(std::string name, Pattern pattern, Transform transform,
        std::initializer_list<LogicalOperator> targets)
       : name_(std::move(name)),
@@ -715,22 +553,14 @@ class RuleSet {
 
 class ImplementationRuleSet;
 
-// Explicit, immutable-per-search context handed to implementation rules
-// (D4). Replaces the former thread-local closure: no mutable shared state,
-// reentrant on one thread, safe under concurrent queries.
 struct RuleContext {
   TransactionContext* transaction{nullptr};
   const QueryData* query{nullptr};
   std::unordered_map<std::string, std::shared_ptr<Table>> tables;
   std::unordered_map<std::string, std::shared_ptr<TableStatistics>> statistics;
-  // Required columns per relation, flowing into scan implementation rules.
-  // The optimizer computes them once from the whole query.
   std::unordered_map<std::string, std::vector<NamedExpression>>
       scan_projections;
   const ImplementationRuleSet* implementation_rules{nullptr};
-  // Deterministic per-operator memory budget (B_op, ADR-0004 D2) derived at
-  // query planning start from ProcessMemoryBudget / QueryMemoryCoordinator.
-  // Zero means "unspecified" (direct unit tests keep the 64 MiB default).
   size_t operator_memory_budget_bytes{0};
 
   static const RuleContext& Empty();
@@ -745,8 +575,6 @@ struct PhysicalProperties {
   std::vector<bool> sort_ascending{};
   std::vector<std::optional<bool>> sort_nulls_first{};
   std::string collation{};
-  // Upper bound on interesting output rows (OFFSET + LIMIT) when the required
-  // ordering is delivered; enables Top-K costing on ordered scans.
   size_t limit_hint{std::numeric_limits<size_t>::max()};
   AccessMethod access_method{AccessMethod::kAny};
   bool distinct{false};
@@ -755,24 +583,11 @@ struct PhysicalProperties {
   bool operator==(const PhysicalProperties&) const = default;
 };
 
-// Whether `plan`'s delivered ordering may stand in for the ordering
-// `required` asks for. The required property states the collation its
-// consumer compares under (PhysicalProperties::collation; "" is the engine
-// default, binary byte order), and a plan only satisfies a requirement stated
-// under the collation it was actually produced under: under 'und:ci' 'a'
-// sorts before 'B' while under binary 'B' sorts before 'a', so the two orders
-// are not interchangeable even though they agree on every ASCII pair that
-// differs only in case. Scan and index orders carry the engine default, so a
-// collated ORDER BY never folds into a stored order.
 [[nodiscard]] bool SatisfiesOrderingCollation(
     const Plan& plan, const PhysicalProperties& required);
 
 enum class OperatorCostKind : uint8_t { kHashJoin, kSort };
 
-// Per-equality-key selectivities (each 1/max(NDV)) combined when the catalog
-// has no cross-column NDV. A single key returns that selectivity. Further
-// keys use exponential backoff (most selective in full, then square root,
-// fourth root, ...), between the max-NDV model and full independence.
 [[nodiscard]] double EstimateEquijoinSelectivity(
     const std::vector<double>& key_selectivities);
 
@@ -785,14 +600,9 @@ struct MemoryBudget {
 [[nodiscard]] double EstimateMemorySpillCost(OperatorCostKind kind,
                                              double input_rows,
                                              const MemoryBudget& budget = {});
-
-// Estimates per-row memory footprint in bytes from the schema's column types
-// (handling VARCHAR/BYTES/ARRAY/STRUCT/VECTOR widths) with a lower floor.
 [[nodiscard]] size_t EstimateSchemaRowBytes(const Schema& schema,
                                             size_t floor_bytes = 64);
 
-// Resolves the effective per-operator memory budget from RuleContext (or
-// falls back to `default_bytes` when RuleContext leaves it unset).
 [[nodiscard]] inline size_t EffectiveOperatorMemoryBudgetBytes(
     const RuleContext& context, size_t default_bytes) noexcept {
   return context.operator_memory_budget_bytes > 0
@@ -800,9 +610,6 @@ struct MemoryBudget {
              : default_bytes;
 }
 
-// Resolves the effective per-row byte width for memory capacity planning:
-// uses schema-derived column widths whenever B_op is wired from the optimizer,
-// and keeps `default_row_bytes` for direct RuleContext::Empty() shape tests.
 [[nodiscard]] inline size_t EffectiveEstimatedRowBytes(
     const RuleContext& context, const Schema& schema,
     size_t default_row_bytes = 64) {
@@ -811,8 +618,6 @@ struct MemoryBudget {
              : default_row_bytes;
 }
 
-// Builds a cascades::MemoryBudget pairing the effective B_op from `context`
-// with the schema-derived row width.
 [[nodiscard]] inline MemoryBudget EffectiveMemoryBudget(
     const RuleContext& context, const Schema& schema, size_t default_bytes,
     size_t floor_row_bytes = 64) {
@@ -824,20 +629,12 @@ struct MemoryBudget {
   return budget;
 }
 
-// Deterministic per-operator planner budget B_op derived from
-// ProcessMemoryBudget / QueryMemoryCoordinator without reading transient
-// Used().
 [[nodiscard]] size_t DefaultPlannerOperatorMemoryBudgetBytes() noexcept;
 
 struct PlanAlternative {
   Plan plan;
   double local_cost{0};
-  // Estimated output rows of this alternative; parents combine it
-  // into join cardinalities and sort penalties.
   double estimated_rows{0};
-  // When set, overrides the default sum of child group costs (e.g., IndexJoin
-  // and LateMaterializationJoin bypass child[1], and Limit(Sort->TopN)
-  // replaces Sort's child cost).
   std::optional<double> child_cost_override{};
   std::string rule_name{};
   PhysicalProperties required_properties{};
@@ -921,28 +718,20 @@ class SearchEngine {
   SearchEngine(Memo memo, const RuleSet&&) = delete;
 
   void Explore(GroupId root);
-  // Caps logical rule applications during Explore (0 = unlimited). See
-  // OptimizerOptions::search_step_budget.
   void SetStepBudget(size_t budget) { step_budget_ = budget; }
   [[nodiscard]] bool BudgetExhausted() const { return budget_exhausted_; }
   [[nodiscard]] bool ExploreLimitReached() const {
     return explore_limit_reached_;
   }
-  // Caps recursive OptimizeGroupImpl evaluations (0 = use default cap).
   void SetOptimizeStepLimit(size_t limit) { optimize_step_limit_ = limit; }
   [[nodiscard]] bool OptimizeLimitReached() const {
     return optimize_limit_reached_;
   }
-  // Controls exact upper-bound branch-and-bound pruning during OptimizeGroup
-  // (enabled by default for ImplementationRuleSet; toggleable for parity
-  // tests).
   void SetBranchAndBoundForTest(bool enabled) {
     branch_and_bound_override_ = enabled;
   }
   [[nodiscard]] size_t PrunedBranches() const { return pruned_branches_; }
   [[nodiscard]] size_t OptimizeSteps() const { return optimize_steps_; }
-  // Number of transformation rules that threw and were contained during the
-  // last Explore(); a non-zero value means some alternatives were skipped.
   [[nodiscard]] size_t RuleFailureCount() const { return rule_failure_count_; }
   [[nodiscard]] std::optional<BestPlan> Optimize(
       GroupId root, const PhysicalProperties& properties,
@@ -951,23 +740,17 @@ class SearchEngine {
       GroupId root, const PhysicalProperties& properties,
       const ImplementationRuleSet& implementation_rules,
       const RuleContext& context);
-  // Legacy overload without a context (empty RuleContext).
   [[nodiscard]] std::optional<BestPlan> Optimize(
       GroupId root, const PhysicalProperties& properties,
       const ImplementationRuleSet& implementation_rules);
 
   [[nodiscard]] const Memo& GetMemo() const { return memo_; }
   [[nodiscard]] Memo& GetMemo() { return memo_; }
-  // Names of logical rules that added at least one memo alternative during
-  // exploration (EXPLAIN / dump_memo diagnostics).
   [[nodiscard]] const std::unordered_set<std::string>& AppliedRuleNames()
       const {
     return applied_rules_;
   }
 
-  // D2: per-operator derivation of child requirements. Only operators that
-  // preserve row position or ordering forward those requirements; joins and
-  // aggregations drop them.
   [[nodiscard]] static std::vector<PhysicalProperties> RequiredChildProperties(
       const LogicalExpression& expression, const PhysicalProperties& required);
 
@@ -995,10 +778,7 @@ class SearchEngine {
   std::unordered_map<std::string, MemoizedBest> best_;
   std::unordered_set<std::string> applied_rules_;
   std::unordered_set<std::string> optimizing_;
-  // Diagnostics: per-rule application counts, dumped from Explore() when
-  // TINYLAMB_RULE_STATS is set (planning-cost attribution only).
   std::unordered_map<std::string, size_t> rule_attempt_counts_;
-  // Temporary profiling (TINYLAMB_RULE_STATS=1): nanoseconds per rule name.
   std::unordered_map<std::string, uint64_t> rule_attempt_nanos_;
   bool rule_stats_{false};
   size_t step_budget_{0};

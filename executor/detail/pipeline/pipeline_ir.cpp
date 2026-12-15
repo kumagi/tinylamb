@@ -35,18 +35,8 @@ size_t PipelineContext::OperatorBudgetBytes(size_t b_min) const noexcept {
   if (!grant.Unlimited()) {
     return grant.OperatorBudgetBytes(b_min);
   }
-  // An unlimited grant (e.g. a default/pre-acquired one) still has to respect
-  // ADR 0004 #5: the query pool is shared among the operators that buffer
-  // input concurrently *and* among concurrent queries. Handing each operator
-  // the whole pool lets N OOC sinks each buffer up to the entire pool, which
-  // blows past the planner's budget and can OOM. Keep the conservative
-  // 1/(4 * active consumers) slice so the per-operator budget stays a slice of
-  // the query-wide frame.
-  // b_min is a caller's hard minimum, not a soft target: an unlimited grant
-  // has no TryConsume ceiling, so honouring it here cannot advertise memory
-  // the grant would refuse. A limited grant takes the branch above, where
-  // QueryMemoryGrant::OperatorBudgetBytes() deliberately ignores b_min and
-  // returns only the fair share actually available in the grant.
+  // Unlimited grants still take a 1/(4 * active) slice of the query pool
+  // so concurrent OOC sinks cannot each buffer up to the entire pool.
   const size_t pool_max = ProcessMemoryBudget::Global().EffectivePoolMaxBytes(
       MemoryPoolKind::kQuery);
   if (pool_max > 0) {
@@ -101,24 +91,6 @@ Status StreamingExecutorSource::Reset(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
-StatusOr<bool> StreamingExecutorSource::NextBatch(PipelineContext* /*ctx*/,
-                                                  DataChunk* out,
-                                                  size_t max_rows) {
-  if (!exec_) {
-    out->Reset();
-    return StatusError(StatusCode::kRuntimeError,
-                       "StreamingExecutorSource has null executor");
-  }
-  const size_t n = exec_->NextBatch(out, max_rows);
-  if (exec_->GetStatus() != Status::kSuccess) {
-    return exec_->GetStatus();
-  }
-  if (n == 0) {
-    return false;
-  }
-  return true;
-}
-
 bool StreamingExecutorSource::AttachRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
     ValueType type) {
@@ -154,19 +126,74 @@ std::optional<uint64_t> StreamingExecutorSource::TryExactUnfilteredRowCount(
 
 namespace {
 
+using SrcPtr = std::shared_ptr<PipelineSource>;
+using OpPtr = std::shared_ptr<PipelineOperator>;
+using OpVec = std::vector<OpPtr>;
+
 alignas(64) std::atomic<uint64_t> g_compacted_flushes{0};
 alignas(64) std::atomic<bool> g_track_compacted_flushes{false};
 thread_local const PipelineExecutor* tl_render_executor = nullptr;
 
+std::string PadIndent(int indent) {
+  std::string pad(static_cast<size_t>(std::max(0, indent)), ' ');
+  return pad;
+}
+
+template <typename Node>
+void ExplainOrDump(const Node& node, std::ostream& out, int indent,
+                   bool is_dump) {
+  if (is_dump) {
+    node.DumpExplain(out, indent);
+  } else {
+    node.Explain(out, indent);
+  }
+}
+
+void RenderExecutorExplain(const Executor& exec, std::string_view label,
+                           std::ostream& out, int indent, bool is_dump) {
+  indent = std::max(0, indent);
+  if (exec) {
+    if (is_dump) {
+      exec->Dump(out, indent);
+    } else {
+      exec->Explain(out, indent);
+    }
+  } else {
+    out << PadIndent(indent) << label << "\n";
+  }
+}
+
+StatusOr<bool> PullExecutorBatch(const Executor& exec,
+                                 PipelineContext* legacy_ctx, DataChunk* out,
+                                 size_t max_rows, const char* null_err) {
+  if (!exec) {
+    out->Reset();
+    return StatusError(StatusCode::kRuntimeError, null_err);
+  }
+  const auto t0 = legacy_ctx != nullptr
+                      ? std::chrono::steady_clock::now()
+                      : std::chrono::steady_clock::time_point{};
+  const size_t n = exec->NextBatch(out, max_rows);
+  if (legacy_ctx != nullptr) {
+    const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    legacy_ctx->legacy_source_ns.fetch_add(
+        static_cast<uint64_t>(std::max<int64_t>(1, dt)),
+        std::memory_order_relaxed);
+  }
+  if (exec->GetStatus() != Status::kSuccess) {
+    return exec->GetStatus();
+  }
+  return n != 0;
+}
+
 std::string FormatStageDescription(const PipelineStage& s) {
   std::string out;
   out.reserve(96);
-  out.append("Stage ");
-  out.append(std::to_string(s.id));
+  out.append("Stage ").append(std::to_string(s.id));
   if (!s.name.empty()) {
-    out.append(" (");
-    out.append(s.name);
-    out.push_back(')');
+    out.append(" (").append(s.name).push_back(')');
   }
   out.append(": ");
   if (s.source) {
@@ -174,16 +201,10 @@ std::string FormatStageDescription(const PipelineStage& s) {
   }
   for (const auto& op : s.operators) {
     if (op) {
-      out.append(" -> ");
-      out.append(op->Describe());
+      out.append(" -> ").append(op->Describe());
     }
   }
-  if (s.sink) {
-    out.append(" -> ");
-    out.append(s.sink->Describe());
-  } else {
-    out.append(" -> Output");
-  }
+  out.append(" -> ").append(s.sink ? s.sink->Describe() : "Output");
   return out;
 }
 
@@ -203,89 +224,377 @@ class ScopedRenderExecutor {
   const PipelineExecutor* prev_{nullptr};
 };
 
+Status ApplyOperatorChain(PipelineContext* ctx, const OpVec& ops,
+                          DataChunk* chunk, DataChunk* scratch,
+                          bool* exhausted) {
+  for (const auto& op : ops) {
+    if (chunk->Empty()) {
+      break;
+    }
+    if (op->IsPassThrough()) {
+      continue;
+    }
+    if (op->SupportsSelectionInput()) {
+      bool handled = false;
+      RETURN_IF_FAIL(
+          op->ProcessInPlaceSelection(ctx, chunk, exhausted, &handled));
+      if (handled) {
+        continue;
+      }
+    }
+    if (chunk->HasSelection()) {
+      chunk->MaterializeSelection(scratch);
+    }
+    bool passed_through = false;
+    scratch->Reset();
+    RETURN_IF_FAIL(op->ProcessPassThrough(ctx, *chunk, scratch, exhausted,
+                                          &passed_through));
+    if (!passed_through) {
+      // Swap so `scratch` retains allocated column storage across calls.
+      std::swap(*chunk, *scratch);
+      scratch->Reset();
+    }
+  }
+  if (chunk->HasSelection()) {
+    if (chunk->Empty()) {
+      chunk->Reset();
+    } else {
+      chunk->MaterializeSelection(scratch);
+    }
+  }
+  return Status::kSuccess;
+}
+
+class StageBatchConsumer {
+ public:
+  StageBatchConsumer(PipelineContext* ctx, PipelineSink* sink, size_t worker_id,
+                     bool single_worker, bool enable_compaction)
+      : ctx_(ctx),
+        sink_(sink),
+        worker_id_(worker_id),
+        single_worker_(single_worker),
+        enable_compaction_(enable_compaction) {}
+
+  Status Emit(const DataChunk& chunk, bool compacted, uint64_t copy_ns) {
+    const auto t0 = enable_compaction_
+                        ? std::chrono::steady_clock::now()
+                        : std::chrono::steady_clock::time_point{};
+    RETURN_IF_FAIL(sink_->Consume(ctx_, worker_id_, chunk));
+    if (enable_compaction_) {
+      const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+      compactor_ctrl_.ObserveWindow(
+          static_cast<uint64_t>(std::max<int64_t>(1, dt)) + copy_ns,
+          chunk.Size());
+      if (compacted &&
+          g_track_compacted_flushes.load(std::memory_order_relaxed)) {
+        g_compacted_flushes.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    if (ctx_->grant.SpillRequested()) {
+      RETURN_IF_FAIL(single_worker_
+                         ? sink_->OnSpillRequested(ctx_)
+                         : sink_->OnSpillRequested(ctx_, worker_id_));
+      (void)ctx_->grant.ReleaseUnusedGrantForReclaim();
+    }
+    return Status::kSuccess;
+  }
+
+  Status Flush() {
+    if (compact_buf_.Empty()) {
+      return Status::kSuccess;
+    }
+    const Status st =
+        Emit(compact_buf_, compact_sources_ >= 2, pending_copy_ns_);
+    compact_buf_.Reset();
+    compact_sources_ = 0;
+    pending_copy_ns_ = 0;
+    return st;
+  }
+
+  Status Push(DataChunk* batch) {
+    if (!enable_compaction_) {
+      return Emit(*batch, false, 0);
+    }
+    constexpr size_t kMaxPassThroughRows = kDefaultVectorSize / 2;
+    constexpr size_t kMaxBufferedBytes = size_t{256} << 10;
+    const size_t threshold = compactor_ctrl_.CurrentThresholdRows();
+    if (threshold == 0) {
+      return Emit(*batch, false, 0);
+    }
+    auto should_flush = [&]() {
+      return compact_buf_.Size() >= threshold ||
+             EstimateChunkMemoryBytes(compact_buf_) >= kMaxBufferedBytes;
+    };
+    if (!compact_buf_.Empty() &&
+        (compact_buf_.Size() + batch->Size() > kDefaultVectorSize ||
+         EstimateChunkMemoryBytes(compact_buf_) >= kMaxBufferedBytes)) {
+      RETURN_IF_FAIL(Flush());
+    }
+    if (compact_buf_.Empty()) {
+      if (batch->Size() >= threshold || batch->Size() > kMaxPassThroughRows) {
+        return Emit(*batch, false, 0);
+      }
+      std::swap(compact_buf_, *batch);
+      compact_sources_ = 1;
+      pending_copy_ns_ = 0;
+    } else {
+      const auto ct0 = std::chrono::steady_clock::now();
+      compact_buf_.AppendChunk(*batch);
+      const auto cdt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - ct0)
+                           .count();
+      pending_copy_ns_ += static_cast<uint64_t>(std::max<int64_t>(0, cdt));
+      ++compact_sources_;
+    }
+    return should_flush() ? Flush() : Status::kSuccess;
+  }
+
+ private:
+  PipelineContext* ctx_;
+  PipelineSink* sink_;
+  size_t worker_id_;
+  bool single_worker_;
+  bool enable_compaction_;
+  DataChunk compact_buf_;
+  size_t compact_sources_{0};
+  uint64_t pending_copy_ns_{0};
+  AdaptiveCompactionController compactor_ctrl_{kDefaultVectorSize};
+};
+
+StatusOr<std::vector<OpVec>> BuildWorkerOpChains(PipelineContext* ctx,
+                                                 const OpVec& ops, size_t dop) {
+  std::vector<OpVec> worker_ops(dop);
+  for (const auto& op : ops) {
+    bool opened_shared = false;
+    for (size_t w = 0; w < dop; ++w) {
+      if (std::unique_ptr<PipelineOperator> cloned = op->CloneForWorker();
+          cloned != nullptr) {
+        OpPtr shared_clone(std::move(cloned));
+        RETURN_IF_FAIL(shared_clone->Open(ctx));
+        worker_ops[w].push_back(std::move(shared_clone));
+      } else {
+        if (!opened_shared) {
+          RETURN_IF_FAIL(op->Open(ctx));
+          opened_shared = true;
+        }
+        worker_ops[w].push_back(op);
+      }
+    }
+  }
+  return worker_ops;
+}
+
+void PlanConcurrentJoinMemory(PipelineContext* ctx,
+                              std::vector<PipelineStage>* stages) {
+  if (ProcessMemoryBudget::Global().OpMemoryOverrideBytes() != 0 ||
+      ctx->grant.Unlimited() || !JoinMemoryPlannerEnabled()) {
+    return;
+  }
+  std::vector<PipelineStage*> join_stages;
+  std::vector<JoinMemoryDemand> demands;
+  size_t other_sinks = 0;
+  bool any_unknown = false;
+  for (PipelineStage& stage : *stages) {
+    if (stage.sink == nullptr) {
+      continue;
+    }
+    if (auto demand = stage.sink->ConcurrentJoinMemoryDemand();
+        demand.has_value()) {
+      any_unknown |= (demand->build_bytes == 0);
+      join_stages.push_back(&stage);
+      demands.push_back(*demand);
+    } else {
+      ++other_sinks;
+    }
+  }
+  if (join_stages.size() < 2 || any_unknown) {
+    return;
+  }
+  const size_t granted = ctx->grant.GrantedBytes();
+  const size_t total_sinks = join_stages.size() + other_sinks;
+  const size_t join_budget =
+      other_sinks == 0 ? granted : (granted / total_sinks) * join_stages.size();
+  if (join_budget == 0) {
+    return;
+  }
+  const JoinMemoryAllocation alloc =
+      AssignConcurrentJoinMemory(demands, join_budget);
+  for (size_t k = 0; k < join_stages.size() && k < alloc.assigned_bytes.size();
+       ++k) {
+    join_stages[k]->sink->SetPlannedMemoryBudget(alloc.assigned_bytes[k]);
+  }
+}
+
+size_t ComputeStageDop(PipelineContext* ctx, const PipelineStage& stage) {
+  const bool all_ops_parallel = std::ranges::all_of(
+      stage.operators,
+      [](const auto& op) { return op != nullptr && op->IsParallelSafe(); });
+  if (ctx->permitted_dop <= 1 || !stage.sink->SupportsParallelConsume() ||
+      !all_ops_parallel) {
+    return 1;
+  }
+  const size_t min_dop_bytes =
+      std::max<size_t>(size_t{64} << 10, stage.sink->MinWorkerBudgetBytes());
+  size_t budget = ctx->OperatorBudgetBytes();
+  if (ctx->grant.GrantedBytes() > 0) {
+    const size_t rem =
+        ctx->grant.GrantedBytes() > ctx->grant.UsedBytes()
+            ? (ctx->grant.GrantedBytes() - ctx->grant.UsedBytes())
+            : 0;
+    budget = std::min(budget, rem);
+  }
+  if (stage.source != nullptr && stage.source->RequiresBufferMemoryGrant()) {
+    budget /= 2;
+  }
+  size_t dop = QueryMemoryGrant::ComputeEffectiveDop(ctx->permitted_dop, budget,
+                                                     min_dop_bytes);
+  if (dop <= 1) {
+    return dop;
+  }
+  const std::optional<size_t> max_w = stage.source->MaxParallelWorkers(ctx);
+  if (max_w.has_value()) {
+    dop = std::min(dop, std::max<size_t>(1, *max_w));
+  }
+  if (dop <= 1) {
+    return dop;
+  }
+  const std::optional<uint64_t> est_rows =
+      stage.source->EstimatedRowCount().has_value()
+          ? stage.source->EstimatedRowCount()
+          : (stage.estimated_input_rows.has_value()
+                 ? stage.estimated_input_rows
+                 : stage.source->TryExactUnfilteredRowCount(ctx));
+  if (est_rows.has_value()) {
+    // 0-row estimate with >1 morsels means missing stats, not an empty input.
+    const bool zero_est_with_parallel_work =
+        *est_rows == 0 && max_w.has_value() && *max_w > 1;
+    constexpr uint64_t kRowsPerWorker = 1024;
+    if (!zero_est_with_parallel_work &&
+        *est_rows < static_cast<uint64_t>(dop) * kRowsPerWorker) {
+      dop = std::max<size_t>(
+          1, static_cast<size_t>((*est_rows + kRowsPerWorker - 1) /
+                                 kRowsPerWorker));
+    }
+  }
+  return dop;
+}
+
+bool OperatorsAllowRuntimeFilterPushdown(const OpVec& ops) noexcept {
+  return std::ranges::none_of(ops, [](const auto& op) {
+    return op != nullptr && op->BlocksRuntimeFilterPushdown();
+  });
+}
+
+PipelineSource* RuntimeFilterTarget(const PipelineGraph& graph,
+                                    const SrcPtr& root_source,
+                                    const OpVec& root_ops) noexcept {
+  if (root_source != nullptr) {
+    return (graph.stages.size() <= 1 &&
+            OperatorsAllowRuntimeFilterPushdown(root_ops))
+               ? root_source.get()
+               : nullptr;
+  }
+  if (graph.stages.size() != 1) {
+    return nullptr;
+  }
+  const PipelineStage& only = graph.stages.front();
+  if (only.sink != nullptr || !only.source ||
+      !OperatorsAllowRuntimeFilterPushdown(only.operators)) {
+    return nullptr;
+  }
+  return only.source.get();
+}
+
 }  // namespace
+
+Status DeferredPipelineSource::RequireBound(const char* action) const {
+  if (!bound_) {
+    return StatusError(
+        StatusCode::kRuntimeError,
+        std::string("DeferredPipelineSource ") + action + " before Finalize");
+  }
+  return Status::kSuccess;
+}
+
+Status DeferredPipelineSource::Open(PipelineContext* ctx) {
+  RETURN_IF_FAIL(RequireBound("opened"));
+  return bound_->Open(ctx);
+}
+
+Status DeferredPipelineSource::Reset(PipelineContext* ctx) {
+  RETURN_IF_FAIL(RequireBound("reset"));
+  return bound_->Reset(ctx);
+}
+
+StatusOr<bool> DeferredPipelineSource::NextBatch(PipelineContext* ctx,
+                                                 DataChunk* out,
+                                                 size_t max_rows) {
+  RETURN_IF_FAIL(RequireBound("read"));
+  return bound_->NextBatch(ctx, out, max_rows);
+}
+
+Status DeferredPipelineSource::OpenParallel(PipelineContext* ctx,
+                                            size_t worker_count) {
+  RETURN_IF_FAIL(RequireBound("opened"));
+  return bound_->OpenParallel(ctx, worker_count);
+}
+
+StatusOr<bool> DeferredPipelineSource::NextBatchParallel(PipelineContext* ctx,
+                                                         size_t worker_id,
+                                                         DataChunk* out,
+                                                         size_t max_rows) {
+  RETURN_IF_FAIL(RequireBound("read"));
+  return bound_->NextBatchParallel(ctx, worker_id, out, max_rows);
+}
 
 void DeferredPipelineSource::DumpExplain(std::ostream& out, int indent) const {
   indent = std::max(0, indent);
   if (tl_render_executor != nullptr && upstream_stage_id_.has_value()) {
-    tl_render_executor->RenderStageTree(*upstream_stage_id_, out, indent,
-                                        /*is_dump=*/true);
+    tl_render_executor->RenderStageTree(*upstream_stage_id_, out, indent, true);
     return;
   }
-  out << std::string(static_cast<size_t>(indent), ' ') << Describe() << "\n";
+  out << PadIndent(indent) << Describe() << "\n";
 }
 
 void DeferredPipelineSource::Explain(std::ostream& out, int indent) const {
   indent = std::max(0, indent);
   if (tl_render_executor != nullptr && upstream_stage_id_.has_value()) {
     tl_render_executor->RenderStageTree(*upstream_stage_id_, out, indent,
-                                        /*is_dump=*/false);
+                                        false);
     return;
   }
-  out << std::string(static_cast<size_t>(indent), ' ') << Describe() << "\n";
+  out << PadIndent(indent) << Describe() << "\n";
+}
+
+StatusOr<bool> StreamingExecutorSource::NextBatch(PipelineContext* /*ctx*/,
+                                                  DataChunk* out,
+                                                  size_t max_rows) {
+  return PullExecutorBatch(exec_, nullptr, out, max_rows,
+                           "StreamingExecutorSource has null executor");
 }
 
 void StreamingExecutorSource::DumpExplain(std::ostream& out, int indent) const {
-  indent = std::max(0, indent);
-  if (exec_) {
-    exec_->Dump(out, indent);
-  } else {
-    out << std::string(static_cast<size_t>(indent), ' ') << label_ << "\n";
-  }
+  RenderExecutorExplain(exec_, label_, out, indent, true);
 }
 
 void StreamingExecutorSource::Explain(std::ostream& out, int indent) const {
-  indent = std::max(0, indent);
-  if (exec_) {
-    exec_->Explain(out, indent);
-  } else {
-    out << std::string(static_cast<size_t>(indent), ' ') << label_ << "\n";
-  }
+  RenderExecutorExplain(exec_, label_, out, indent, false);
 }
 
 StatusOr<bool> LegacySource::NextBatch(PipelineContext* ctx, DataChunk* out,
                                        size_t max_rows) {
-  if (!exec_) {
-    out->Reset();
-    return StatusError(StatusCode::kRuntimeError,
-                       "LegacySource has null executor");
-  }
-  const auto t0 = ctx != nullptr ? std::chrono::steady_clock::now()
-                                 : std::chrono::steady_clock::time_point{};
-  const size_t n = exec_->NextBatch(out, max_rows);
-  if (ctx != nullptr) {
-    const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - t0)
-                        .count();
-    ctx->legacy_source_ns.fetch_add(
-        static_cast<uint64_t>(std::max<int64_t>(1, dt)),
-        std::memory_order_relaxed);
-  }
-  if (exec_->GetStatus() != Status::kSuccess) {
-    return exec_->GetStatus();
-  }
-  if (n == 0) {
-    return false;
-  }
-  return true;
+  return PullExecutorBatch(exec_, ctx, out, max_rows,
+                           "LegacySource has null executor");
 }
 
 void LegacySource::DumpExplain(std::ostream& out, int indent) const {
-  indent = std::max(0, indent);
-  if (exec_) {
-    exec_->Dump(out, indent);
-  } else {
-    out << std::string(static_cast<size_t>(indent), ' ') << label_ << "\n";
-  }
+  RenderExecutorExplain(exec_, label_, out, indent, true);
 }
 
 void LegacySource::Explain(std::ostream& out, int indent) const {
-  indent = std::max(0, indent);
-  if (exec_) {
-    exec_->Explain(out, indent);
-  } else {
-    out << std::string(static_cast<size_t>(indent), ' ') << label_ << "\n";
-  }
+  RenderExecutorExplain(exec_, label_, out, indent, false);
 }
 
 PipelineExecutor::PipelineExecutor(
@@ -328,44 +637,7 @@ PipelineExecutor::~PipelineExecutor() {
 Status PipelineExecutor::ApplyOperators(
     const std::vector<std::shared_ptr<PipelineOperator>>& ops, DataChunk* chunk,
     bool* exhausted) {
-  for (const auto& op : ops) {
-    if (chunk->Empty()) {
-      break;
-    }
-    if (op->IsPassThrough()) {
-      continue;
-    }
-    if (op->SupportsSelectionInput()) {
-      bool handled = false;
-      RETURN_IF_FAIL(
-          op->ProcessInPlaceSelection(ctx_.get(), chunk, exhausted, &handled));
-      if (handled) {
-        continue;
-      }
-    }
-    if (chunk->HasSelection()) {
-      chunk->MaterializeSelection(&scratch_chunk_);
-    }
-    bool passed_through = false;
-    scratch_chunk_.Reset();
-    RETURN_IF_FAIL(op->ProcessPassThrough(ctx_.get(), *chunk, &scratch_chunk_,
-                                          exhausted, &passed_through));
-    if (!passed_through) {
-      // Swap rather than move so `scratch_chunk_` keeps the consumed chunk's
-      // allocated column storage for the next operator's Reset() reuse path
-      // (a move would leave it a capacity-0 husk and re-allocate every column).
-      std::swap(*chunk, scratch_chunk_);
-      scratch_chunk_.Reset();
-    }
-  }
-  if (chunk->HasSelection()) {
-    if (chunk->Empty()) {
-      chunk->Reset();
-    } else {
-      chunk->MaterializeSelection(&scratch_chunk_);
-    }
-  }
-  return Status::kSuccess;
+  return ApplyOperatorChain(ctx_.get(), ops, chunk, &scratch_chunk_, exhausted);
 }
 
 Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
@@ -375,17 +647,27 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
   }
   struct StageCleanupGuard {
     PipelineStage* stage{nullptr};
-    explicit StageCleanupGuard(PipelineStage* s) : stage(s) {}
-    StageCleanupGuard(const StageCleanupGuard&) = delete;
-    StageCleanupGuard& operator=(const StageCleanupGuard&) = delete;
-    StageCleanupGuard(StageCleanupGuard&&) = delete;
-    StageCleanupGuard& operator=(StageCleanupGuard&&) = delete;
     ~StageCleanupGuard() {
       stage->operators.clear();
       stage->source.reset();
       stage->sink.reset();
     }
-  } cleanup_guard(stage);
+  } cleanup_guard{stage};
+  auto capture_stage_explain = [&]() {
+    if (!graph_.capture_explain) {
+      return;
+    }
+    if (stage->id < stage_descriptions_.size() &&
+        stage_descriptions_[stage->id].empty()) {
+      stage_descriptions_[stage->id] = FormatStageDescription(*stage);
+    }
+    if (stage->id < stage_source_dumps_.size()) {
+      ScopedRenderExecutor render_guard(this);
+      std::ostringstream oss;
+      RenderStageTree(stage->id, oss, /*indent=*/0, /*is_dump=*/true);
+      stage_source_dumps_[stage->id] = oss.str();
+    }
+  };
   if (stage->operators.empty()) {
     if (const std::optional<uint64_t> exact_rows =
             stage->source->TryExactUnfilteredRowCount(ctx_.get());
@@ -397,127 +679,30 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
         if (stage->output_binding != nullptr) {
           stage->output_binding->Bind(std::move(fast_src));
         }
-        if (graph_.capture_explain) {
-          if (stage->id < stage_descriptions_.size() &&
-              stage_descriptions_[stage->id].empty()) {
-            stage_descriptions_[stage->id] = FormatStageDescription(*stage);
-          }
-          if (stage->id < stage_source_dumps_.size()) {
-            ScopedRenderExecutor render_guard(this);
-            std::ostringstream oss;
-            RenderStageTree(stage->id, oss, /*indent=*/0, /*is_dump=*/true);
-            stage_source_dumps_[stage->id] = oss.str();
-          }
-        }
+        capture_stage_explain();
         return Status::kSuccess;
       }
     }
   }
-  const bool all_ops_parallel_safe = std::ranges::all_of(
-      stage->operators,
-      [](const auto& op) { return op != nullptr && op->IsParallelSafe(); });
-  size_t stage_dop = 1;
-  if (ctx_->permitted_dop > 1 && stage->sink->SupportsParallelConsume() &&
-      all_ops_parallel_safe) {
-    const size_t min_dop_bytes =
-        std::max<size_t>(size_t{64} << 10, stage->sink->MinWorkerBudgetBytes());
-    size_t stage_budget = ctx_->OperatorBudgetBytes();
-    if (ctx_->grant.GrantedBytes() > 0) {
-      const size_t rem =
-          ctx_->grant.GrantedBytes() > ctx_->grant.UsedBytes()
-              ? (ctx_->grant.GrantedBytes() - ctx_->grant.UsedBytes())
-              : 0;
-      stage_budget = std::min(stage_budget, rem);
-    }
-    if (stage->source != nullptr &&
-        stage->source->RequiresBufferMemoryGrant()) {
-      stage_budget /= 2;
-    }
-    stage_dop = QueryMemoryGrant::ComputeEffectiveDop(
-        ctx_->permitted_dop, stage_budget, min_dop_bytes);
-    if (stage_dop > 1) {
-      const std::optional<size_t> max_w =
-          stage->source->MaxParallelWorkers(ctx_.get());
-      if (max_w.has_value()) {
-        stage_dop = std::min(stage_dop, std::max<size_t>(1, *max_w));
-      }
-      if (stage_dop > 1) {
-        const std::optional<uint64_t> est_rows =
-            stage->source->EstimatedRowCount().has_value()
-                ? stage->source->EstimatedRowCount()
-                : (stage->estimated_input_rows.has_value()
-                       ? stage->estimated_input_rows
-                       : stage->source->TryExactUnfilteredRowCount(ctx_.get()));
-        if (est_rows.has_value()) {
-          // A `0`-row estimate on a parallel source with >1 morsels/chunks
-          // reflects missing/stale stats, not an empty input; keep `stage_dop`
-          // scaled by `max_w` rather than collapsing to `dop=1`.
-          const bool zero_est_with_parallel_work =
-              *est_rows == 0 && max_w.has_value() && *max_w > 1;
-          if (!zero_est_with_parallel_work) {
-            constexpr uint64_t kRowsPerParallelWorker = 1024;
-            if (*est_rows <
-                static_cast<uint64_t>(stage_dop) * kRowsPerParallelWorker) {
-              stage_dop = std::max<size_t>(
-                  1,
-                  static_cast<size_t>((*est_rows + kRowsPerParallelWorker - 1) /
-                                      kRowsPerParallelWorker));
-            }
-          }
-        }
-      }
-    }
-  }
-  const size_t dop = stage_dop;
+  const size_t dop = ComputeStageDop(ctx_.get(), *stage);
   ctx_->effective_dop = std::max(ctx_->effective_dop, dop);
 
   RETURN_IF_FAIL(stage->sink->Init(ctx_.get(), dop));
   const bool parallel_pull = dop > 1 && stage->source->SupportsParallelPull();
   RETURN_IF_FAIL(parallel_pull ? stage->source->OpenParallel(ctx_.get(), dop)
                                : stage->source->Open(ctx_.get()));
-  // Compaction is opt-in (PAPER-06 / PIPE-08) and only applies when at least
-  // one stage operator can actually reduce batch cardinality.
   const bool has_selective_operator = std::ranges::any_of(
       stage->operators,
       [](const auto& op) { return op != nullptr && !op->IsRowPreserving(); });
   const bool enable_compaction =
       has_selective_operator && ChunkCompactionEnabled();
-  constexpr size_t kCompactionMaxPassThroughRows = kDefaultVectorSize / 2;
-  constexpr size_t kCompactionMaxBufferedBytes = size_t{256} << 10;
   if (dop == 1) {
     for (const auto& op : stage->operators) {
       RETURN_IF_FAIL(op->Open(ctx_.get()));
     }
-
     DataChunk batch;
-    DataChunk compact_buf;
-    size_t compact_sources = 0;
-    uint64_t pending_copy_ns = 0;
-    AdaptiveCompactionController compactor_ctrl(kDefaultVectorSize);
-    auto consume_and_spill = [&](const DataChunk& chunk, bool compacted,
-                                 uint64_t copy_ns) -> Status {
-      const auto t0 = enable_compaction
-                          ? std::chrono::steady_clock::now()
-                          : std::chrono::steady_clock::time_point{};
-      RETURN_IF_FAIL(stage->sink->Consume(ctx_.get(), 0, chunk));
-      if (enable_compaction) {
-        const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - t0)
-                            .count();
-        const uint64_t total_ns =
-            static_cast<uint64_t>(std::max<int64_t>(1, dt)) + copy_ns;
-        compactor_ctrl.ObserveWindow(total_ns, chunk.Size());
-        if (compacted &&
-            g_track_compacted_flushes.load(std::memory_order_relaxed)) {
-          g_compacted_flushes.fetch_add(1, std::memory_order_relaxed);
-        }
-      }
-      if (ctx_->grant.SpillRequested()) {
-        RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx_.get()));
-        (void)ctx_->grant.ReleaseUnusedGrantForReclaim();
-      }
-      return Status::kSuccess;
-    };
+    StageBatchConsumer consumer(ctx_.get(), stage->sink.get(), 0,
+                                /*single_worker=*/true, enable_compaction);
     bool exhausted = false;
     while (!exhausted) {
       RETURN_IF_FAIL(ctx_->CheckCancelled());
@@ -525,16 +710,9 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
       StatusOr<bool> next_or = stage->source->NextBatch(ctx_.get(), &batch);
       if (!next_or.HasValue() &&
           next_or.GetStatus().GetCode() == StatusCode::kMemoryLimitExceeded) {
-        // Cooperative intra-stage reclaim: spill buffered downstream sink state
-        // back into the shared grant so a memory-bearing upstream source (e.g.
-        // a spilled Grace hash join probe) can allocate its next slice.
-        if (!compact_buf.Empty()) {
-          RETURN_IF_FAIL(consume_and_spill(compact_buf, compact_sources >= 2,
-                                           pending_copy_ns));
-          compact_buf.Reset();
-          compact_sources = 0;
-          pending_copy_ns = 0;
-        }
+        // Cooperative intra-stage reclaim so a memory-bearing source can
+        // allocate its next slice.
+        RETURN_IF_FAIL(consumer.Flush());
         RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx_.get()));
         (void)ctx_->grant.ReleaseUnusedGrantForReclaim();
         batch.Reset();
@@ -547,87 +725,14 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
         break;
       }
       RETURN_IF_FAIL(ApplyOperators(stage->operators, &batch, &exhausted));
-      if (batch.Empty()) {
-        continue;
-      }
-      if (!enable_compaction) {
-        RETURN_IF_FAIL(consume_and_spill(batch, false, 0));
-        continue;
-      }
-      const size_t threshold = compactor_ctrl.CurrentThresholdRows();
-      if (threshold == 0 || (compact_buf.Empty() &&
-                             (batch.Size() >= threshold ||
-                              batch.Size() > kCompactionMaxPassThroughRows))) {
-        RETURN_IF_FAIL(consume_and_spill(batch, false, 0));
-        continue;
-      }
-      if (!compact_buf.Empty() &&
-          (compact_buf.Size() + batch.Size() > kDefaultVectorSize ||
-           EstimateChunkMemoryBytes(compact_buf) >=
-               kCompactionMaxBufferedBytes)) {
-        RETURN_IF_FAIL(consume_and_spill(compact_buf, compact_sources >= 2,
-                                         pending_copy_ns));
-        compact_buf.Reset();
-        compact_sources = 0;
-        pending_copy_ns = 0;
-      }
-      if (compact_buf.Empty()) {
-        if (batch.Size() >= threshold ||
-            batch.Size() > kCompactionMaxPassThroughRows) {
-          RETURN_IF_FAIL(consume_and_spill(batch, false, 0));
-          continue;
-        }
-        // Stage the first sparse chunk by swap (zero copy).
-        std::swap(compact_buf, batch);
-        compact_sources = 1;
-        pending_copy_ns = 0;
-      } else {
-        const auto ct0 = std::chrono::steady_clock::now();
-        compact_buf.AppendChunk(batch);
-        const auto cdt = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                             std::chrono::steady_clock::now() - ct0)
-                             .count();
-        pending_copy_ns += static_cast<uint64_t>(std::max<int64_t>(0, cdt));
-        ++compact_sources;
-      }
-      if (compact_buf.Size() >= threshold ||
-          EstimateChunkMemoryBytes(compact_buf) >=
-              kCompactionMaxBufferedBytes) {
-        RETURN_IF_FAIL(consume_and_spill(compact_buf, compact_sources >= 2,
-                                         pending_copy_ns));
-        compact_buf.Reset();
-        compact_sources = 0;
-        pending_copy_ns = 0;
+      if (!batch.Empty()) {
+        RETURN_IF_FAIL(consumer.Push(&batch));
       }
     }
-    if (!compact_buf.Empty()) {
-      RETURN_IF_FAIL(consume_and_spill(compact_buf, compact_sources >= 2,
-                                       pending_copy_ns));
-      compact_buf.Reset();
-    }
+    RETURN_IF_FAIL(consumer.Flush());
   } else {
-    // Prepare per-worker operator chains deterministically before spawning
-    // workers so any Open() failure surfaces cleanly and stateful scratch
-    // buffers (e.g. Selection/Projection) are never shared across threads.
-    std::vector<std::vector<std::shared_ptr<PipelineOperator>>> worker_ops(dop);
-    for (const auto& op : stage->operators) {
-      bool opened_shared = false;
-      for (size_t w = 0; w < dop; ++w) {
-        if (std::unique_ptr<PipelineOperator> cloned = op->CloneForWorker();
-            cloned != nullptr) {
-          std::shared_ptr<PipelineOperator> shared_clone(std::move(cloned));
-          RETURN_IF_FAIL(shared_clone->Open(ctx_.get()));
-          worker_ops[w].push_back(std::move(shared_clone));
-        } else {
-          if (!opened_shared) {
-            RETURN_IF_FAIL(op->Open(ctx_.get()));
-            opened_shared = true;
-          }
-          worker_ops[w].push_back(op);
-        }
-      }
-    }
-
+    ASSIGN_OR_RETURN(std::vector<OpVec>, worker_ops,
+                     BuildWorkerOpChains(ctx_.get(), stage->operators, dop));
     const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
     std::mutex source_mu;
     std::atomic<bool> stop{false};
@@ -638,202 +743,70 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
       OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics);
       DataChunk batch;
       DataChunk scratch;
-      DataChunk compact_buf;
-      size_t compact_sources = 0;
-      uint64_t pending_copy_ns = 0;
-      AdaptiveCompactionController compactor_ctrl(kDefaultVectorSize);
-      auto consume_worker = [&](const DataChunk& chunk, bool compacted,
-                                uint64_t copy_ns) -> Status {
-        const auto t0 = enable_compaction
-                            ? std::chrono::steady_clock::now()
-                            : std::chrono::steady_clock::time_point{};
-        const Status st = stage->sink->Consume(ctx_.get(), worker_id, chunk);
-        if (st.ok() && enable_compaction) {
-          const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                              std::chrono::steady_clock::now() - t0)
-                              .count();
-          const uint64_t total_ns =
-              static_cast<uint64_t>(std::max<int64_t>(1, dt)) + copy_ns;
-          compactor_ctrl.ObserveWindow(total_ns, chunk.Size());
-          if (compacted &&
-              g_track_compacted_flushes.load(std::memory_order_relaxed)) {
-            g_compacted_flushes.fetch_add(1, std::memory_order_relaxed);
-          }
-        }
-        if (st.ok() && ctx_->grant.SpillRequested()) {
-          RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx_.get(), worker_id));
-          (void)ctx_->grant.ReleaseUnusedGrantForReclaim();
-        }
-        return st;
-      };
-      auto apply_local_ops = [&](DataChunk* chunk, bool* exhausted) -> Status {
-        for (const auto& op : worker_ops[worker_id]) {
-          if (chunk->Empty()) {
-            break;
-          }
-          if (op->IsPassThrough()) {
-            continue;
-          }
-          if (op->SupportsSelectionInput()) {
-            bool handled = false;
-            RETURN_IF_FAIL(op->ProcessInPlaceSelection(ctx_.get(), chunk,
-                                                       exhausted, &handled));
-            if (handled) {
-              continue;
-            }
-          }
-          if (chunk->HasSelection()) {
-            chunk->MaterializeSelection(&scratch);
-          }
-          bool passed_through = false;
-          scratch.Reset();
-          RETURN_IF_FAIL(op->ProcessPassThrough(ctx_.get(), *chunk, &scratch,
-                                                exhausted, &passed_through));
-          if (!passed_through) {
-            std::swap(*chunk, scratch);
-            scratch.Reset();
-          }
-        }
-        if (chunk->HasSelection()) {
-          if (chunk->Empty()) {
-            chunk->Reset();
-          } else {
-            chunk->MaterializeSelection(&scratch);
-          }
-        }
-        return Status::kSuccess;
+      StageBatchConsumer consumer(ctx_.get(), stage->sink.get(), worker_id,
+                                  /*single_worker=*/false, enable_compaction);
+      auto fail_worker = [&](const Status& st) {
+        worker_statuses[worker_id] = st;
+        stop.store(true, std::memory_order_release);
       };
       const Status worker_run_st = RunExceptionSafe(
           [&]() -> Status {
             while (!stop.load(std::memory_order_acquire)) {
-              if (const Status cancel_st = ctx_->CheckCancelled();
-                  !cancel_st.ok()) {
-                worker_statuses[worker_id] = cancel_st;
-                stop.store(true, std::memory_order_release);
+              if (const Status st = ctx_->CheckCancelled(); !st.ok()) {
+                fail_worker(st);
                 break;
               }
-              bool has_batch = false;
+              StatusOr<bool> next_or = false;
               if (parallel_pull) {
                 batch.Reset();
-                StatusOr<bool> next_or = stage->source->NextBatchParallel(
-                    ctx_.get(), worker_id, &batch);
-                if (!next_or.HasValue()) {
-                  worker_statuses[worker_id] = next_or.GetStatus();
-                  stop.store(true, std::memory_order_release);
-                  break;
-                }
-                has_batch = next_or.Value();
-                if (!has_batch) {
-                  break;
-                }
+                next_or = stage->source->NextBatchParallel(ctx_.get(),
+                                                           worker_id, &batch);
               } else {
                 std::scoped_lock lock(source_mu);
                 if (stop.load(std::memory_order_acquire)) {
                   break;
                 }
                 batch.Reset();
-                StatusOr<bool> next_or =
-                    stage->source->NextBatch(ctx_.get(), &batch);
-                if (!next_or.HasValue()) {
-                  worker_statuses[worker_id] = next_or.GetStatus();
+                next_or = stage->source->NextBatch(ctx_.get(), &batch);
+              }
+              if (!next_or.HasValue()) {
+                fail_worker(next_or.GetStatus());
+                break;
+              }
+              if (!next_or.Value()) {
+                if (!parallel_pull) {
                   stop.store(true, std::memory_order_release);
-                  break;
                 }
-                has_batch = next_or.Value();
-                if (!has_batch) {
-                  stop.store(true, std::memory_order_release);
-                  break;
-                }
+                break;
               }
               bool exhausted = false;
-              const Status op_st = apply_local_ops(&batch, &exhausted);
-              if (!op_st.ok()) {
-                worker_statuses[worker_id] = op_st;
-                stop.store(true, std::memory_order_release);
+              if (const Status st =
+                      ApplyOperatorChain(ctx_.get(), worker_ops[worker_id],
+                                         &batch, &scratch, &exhausted);
+                  !st.ok()) {
+                fail_worker(st);
                 break;
               }
               if (exhausted) {
                 stop.store(true, std::memory_order_release);
               }
-              if (batch.Empty()) {
-                continue;
-              }
-              Status consume_st = Status::kSuccess;
-              if (!enable_compaction) {
-                consume_st = consume_worker(batch, false, 0);
-              } else {
-                const size_t threshold = compactor_ctrl.CurrentThresholdRows();
-                if (threshold == 0 ||
-                    (compact_buf.Empty() &&
-                     (batch.Size() >= threshold ||
-                      batch.Size() > kCompactionMaxPassThroughRows))) {
-                  consume_st = consume_worker(batch, false, 0);
-                } else {
-                  if (!compact_buf.Empty() &&
-                      (compact_buf.Size() + batch.Size() > kDefaultVectorSize ||
-                       EstimateChunkMemoryBytes(compact_buf) >=
-                           kCompactionMaxBufferedBytes)) {
-                    consume_st = consume_worker(
-                        compact_buf, compact_sources >= 2, pending_copy_ns);
-                    compact_buf.Reset();
-                    compact_sources = 0;
-                    pending_copy_ns = 0;
-                  }
-                  if (consume_st.ok()) {
-                    if (compact_buf.Empty()) {
-                      if (batch.Size() >= threshold ||
-                          batch.Size() > kCompactionMaxPassThroughRows) {
-                        consume_st = consume_worker(batch, false, 0);
-                      } else {
-                        std::swap(compact_buf, batch);
-                        compact_sources = 1;
-                        pending_copy_ns = 0;
-                      }
-                    } else {
-                      const auto ct0 = std::chrono::steady_clock::now();
-                      compact_buf.AppendChunk(batch);
-                      const auto cdt =
-                          std::chrono::duration_cast<std::chrono::nanoseconds>(
-                              std::chrono::steady_clock::now() - ct0)
-                              .count();
-                      pending_copy_ns +=
-                          static_cast<uint64_t>(std::max<int64_t>(0, cdt));
-                      ++compact_sources;
-                    }
-                    if (!compact_buf.Empty() &&
-                        (compact_buf.Size() >= threshold ||
-                         EstimateChunkMemoryBytes(compact_buf) >=
-                             kCompactionMaxBufferedBytes)) {
-                      consume_st = consume_worker(
-                          compact_buf, compact_sources >= 2, pending_copy_ns);
-                      compact_buf.Reset();
-                      compact_sources = 0;
-                      pending_copy_ns = 0;
-                    }
-                  }
+              if (!batch.Empty()) {
+                if (const Status st = consumer.Push(&batch); !st.ok()) {
+                  fail_worker(st);
+                  break;
                 }
               }
-              if (!consume_st.ok()) {
-                worker_statuses[worker_id] = consume_st;
-                stop.store(true, std::memory_order_release);
-                break;
-              }
             }
-            if (worker_statuses[worker_id].ok() && !compact_buf.Empty()) {
-              const Status flush_st = consume_worker(
-                  compact_buf, compact_sources >= 2, pending_copy_ns);
-              compact_buf.Reset();
-              if (!flush_st.ok()) {
-                worker_statuses[worker_id] = flush_st;
-                stop.store(true, std::memory_order_release);
+            if (worker_statuses[worker_id].ok()) {
+              if (const Status st = consumer.Flush(); !st.ok()) {
+                fail_worker(st);
               }
             }
             return Status::kSuccess;
           },
           "pipeline stage worker out of memory");
       if (!worker_run_st.ok()) {
-        worker_statuses[worker_id] = worker_run_st;
-        stop.store(true, std::memory_order_release);
+        fail_worker(worker_run_st);
       }
     });
     RETURN_IF_FAIL(parallel_status);
@@ -852,23 +825,7 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
   if (stage->output_binding != nullptr) {
     stage->output_binding->Bind(std::move(out_src));
   }
-  if (graph_.capture_explain) {
-    if (stage->id < stage_descriptions_.size() &&
-        stage_descriptions_[stage->id].empty()) {
-      stage_descriptions_[stage->id] = FormatStageDescription(*stage);
-    }
-    if (stage->id < stage_source_dumps_.size()) {
-      ScopedRenderExecutor render_guard(this);
-      std::ostringstream oss;
-      RenderStageTree(stage->id, oss, /*indent=*/0, /*is_dump=*/true);
-      stage_source_dumps_[stage->id] = oss.str();
-    }
-  }
-  // Release upstream operators/source immediately so completed stage memory is
-  // reclaimed before downstream stages begin.
-  stage->operators.clear();
-  stage->source.reset();
-  stage->sink.reset();
+  capture_stage_explain();
   return Status::kSuccess;
 }
 
@@ -889,12 +846,7 @@ Status PipelineExecutor::Initialize() {
     grant = std::move(acquired);
   }
 
-  // Build the context first and derive the DOP from the very budget the
-  // sinks will observe via ctx->OperatorBudgetBytes(). Using a separate
-  // 64 MiB constant for an unlimited grant here made ComputeEffectiveDop
-  // pick a worker count on a different scale from the real per-operator
-  // budget (too many workers -> each requesting the whole pool -> OOM, or
-  // too few -> lost parallelism).
+  // Derive DOP from OperatorBudgetBytes() so DOP matches sink budgets.
   ctx_ = std::make_unique<PipelineContext>(txn_, std::move(grant));
   ctx_->subquery_executor = graph_.subquery_executor;
 
@@ -933,50 +885,7 @@ Status PipelineExecutor::Initialize() {
     }
   }
 
-  // Saving Private Hash Join (PVLDB 2025, opt-in via
-  // TINYLAMB_ENABLE_JOIN_MEMORY_PLANNER=1): when 2+ concurrent hash joins share
-  // a bounded pipeline grant (and no explicit per-op override is forced),
-  // compute dynamic memory assignments A_1..A_N so smaller build sides stay
-  // resident while preserving fair shares for non-join blocking sinks and
-  // skipping static clamping if any join lacks a build-size estimate.
-  if (ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0 &&
-      !ctx_->grant.Unlimited() && JoinMemoryPlannerEnabled()) {
-    std::vector<PipelineStage*> join_stages;
-    std::vector<JoinMemoryDemand> demands;
-    size_t other_blocking_sinks = 0;
-    bool any_unknown_build_size = false;
-    for (PipelineStage& stage : graph_.stages) {
-      if (stage.sink == nullptr) {
-        continue;
-      }
-      if (auto demand = stage.sink->ConcurrentJoinMemoryDemand();
-          demand.has_value()) {
-        if (demand->build_bytes == 0) {
-          any_unknown_build_size = true;
-        }
-        join_stages.push_back(&stage);
-        demands.push_back(*demand);
-      } else {
-        ++other_blocking_sinks;
-      }
-    }
-    if (join_stages.size() >= 2 && !any_unknown_build_size) {
-      const size_t granted = ctx_->grant.GrantedBytes();
-      const size_t total_sinks = join_stages.size() + other_blocking_sinks;
-      const size_t total_join_budget =
-          other_blocking_sinks == 0
-              ? granted
-              : (granted / total_sinks) * join_stages.size();
-      if (total_join_budget > 0) {
-        const JoinMemoryAllocation alloc =
-            AssignConcurrentJoinMemory(demands, total_join_budget);
-        for (size_t k = 0;
-             k < join_stages.size() && k < alloc.assigned_bytes.size(); ++k) {
-          join_stages[k]->sink->SetPlannedMemoryBudget(alloc.assigned_bytes[k]);
-        }
-      }
-    }
-  }
+  PlanConcurrentJoinMemory(ctx_.get(), &graph_.stages);
 
   for (size_t i = 0; i + 1 < graph_.stages.size(); ++i) {
     RETURN_IF_FAIL(ExecuteBlockingStage(&graph_.stages[i]));
@@ -1082,56 +991,20 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
   return produced;
 }
 
-namespace {
-
-bool OperatorsAllowRuntimeFilterPushdown(
-    const std::vector<std::shared_ptr<PipelineOperator>>& ops) noexcept {
-  return std::ranges::none_of(ops, [](const auto& op) {
-    return op != nullptr && op->BlocksRuntimeFilterPushdown();
-  });
-}
-
-}  // namespace
-
 bool PipelineExecutor::AttachRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
     ValueType type) {
-  if (root_source_ != nullptr) {
-    return graph_.stages.size() <= 1 &&
-           OperatorsAllowRuntimeFilterPushdown(root_ops_) &&
-           root_source_->AttachRuntimeFilter(group, column, type);
-  }
-  if (graph_.stages.size() != 1) {
-    return false;
-  }
-  PipelineStage& only = graph_.stages.front();
-  if (only.sink != nullptr || !only.source ||
-      !OperatorsAllowRuntimeFilterPushdown(only.operators)) {
-    return false;
-  }
-  return only.source->AttachRuntimeFilter(group, column, type);
+  PipelineSource* target = RuntimeFilterTarget(graph_, root_source_, root_ops_);
+  return target != nullptr && target->AttachRuntimeFilter(group, column, type);
 }
 
 bool PipelineExecutor::AttachCompositeRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group,
     const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
     const std::vector<bool>& case_insensitive) {
-  if (root_source_ != nullptr) {
-    return graph_.stages.size() <= 1 &&
-           OperatorsAllowRuntimeFilterPushdown(root_ops_) &&
-           root_source_->AttachCompositeRuntimeFilter(group, columns, types,
-                                                      case_insensitive);
-  }
-  if (graph_.stages.size() != 1) {
-    return false;
-  }
-  PipelineStage& only = graph_.stages.front();
-  if (only.sink != nullptr || !only.source ||
-      !OperatorsAllowRuntimeFilterPushdown(only.operators)) {
-    return false;
-  }
-  return only.source->AttachCompositeRuntimeFilter(group, columns, types,
-                                                   case_insensitive);
+  PipelineSource* target = RuntimeFilterTarget(graph_, root_source_, root_ops_);
+  return target != nullptr && target->AttachCompositeRuntimeFilter(
+                                  group, columns, types, case_insensitive);
 }
 
 std::string PipelineExecutor::ExplainPipeline() const {
@@ -1174,42 +1047,19 @@ void PipelineExecutor::RenderStageTree(size_t stage_idx, std::ostream& out,
   if (stage_idx >= graph_.stages.size()) {
     return;
   }
-  auto pad = [](int n) {
-    return std::string(static_cast<size_t>(std::max(0, n)), ' ');
-  };
   if (is_dump && stage_idx < stage_source_dumps_.size() &&
       !stage_source_dumps_[stage_idx].empty()) {
-    const std::string& text = stage_source_dumps_[stage_idx];
-    size_t pos = 0;
-    while (pos < text.size()) {
-      const size_t nl = text.find('\n', pos);
-      const size_t len =
-          (nl == std::string::npos) ? (text.size() - pos) : (nl - pos);
-      out << pad(indent) << std::string_view(text.data() + pos, len) << '\n';
-      if (nl != std::string::npos) {
-        pos = nl + 1;
-      } else {
-        break;
-      }
-    }
+    WriteIndentedLines(out, indent, stage_source_dumps_[stage_idx]);
     return;
   }
   const PipelineStage& stage = graph_.stages[stage_idx];
   int cur_indent = indent;
   if (stage.sink != nullptr) {
-    if (is_dump) {
-      stage.sink->DumpExplain(out, cur_indent);
-    } else {
-      stage.sink->Explain(out, cur_indent);
-    }
+    ExplainOrDump(*stage.sink, out, cur_indent, is_dump);
     cur_indent += 2;
   }
   for (size_t i = stage.operators.size(); i > 0; --i) {
-    if (is_dump) {
-      stage.operators[i - 1]->DumpExplain(out, cur_indent);
-    } else {
-      stage.operators[i - 1]->Explain(out, cur_indent);
-    }
+    ExplainOrDump(*stage.operators[i - 1], out, cur_indent, is_dump);
     cur_indent += 2;
   }
   const std::shared_ptr<PipelineSource>& src =
@@ -1219,22 +1069,14 @@ void PipelineExecutor::RenderStageTree(size_t stage_idx, std::ostream& out,
           dynamic_cast<const DeferredPipelineSource*>(src.get())) {
     if (deferred->UpstreamStageId().has_value()) {
       RenderStageTree(*deferred->UpstreamStageId(), out, cur_indent, is_dump);
-      return;
-    }
-    if (is_dump) {
-      deferred->DumpExplain(out, cur_indent);
     } else {
-      deferred->Explain(out, cur_indent);
+      ExplainOrDump(*deferred, out, cur_indent, is_dump);
     }
     return;
   }
   if (src != nullptr) {
     std::ostringstream src_oss;
-    if (is_dump) {
-      src->DumpExplain(src_oss, 0);
-    } else {
-      src->Explain(src_oss, 0);
-    }
+    ExplainOrDump(*src, src_oss, 0, is_dump);
     WriteIndentedLines(out, cur_indent, src_oss.str());
     return;
   }
@@ -1344,6 +1186,7 @@ StatusOr<bool> PullStreamChunk(
     *stream_eof = true;
     return false;
   }
+  DataChunk scratch;
   while (true) {
     RETURN_IF_FAIL(CheckOocCancel(ctx));
     DataChunk cur;
@@ -1356,25 +1199,10 @@ StatusOr<bool> PullStreamChunk(
       *stream_eof = true;
       return false;
     }
-    DataChunk next;
-    for (const auto& op : ops) {
-      if (cur.Empty()) {
-        break;
-      }
-      if (op->IsPassThrough()) {
-        continue;
-      }
-      next.Reset();
-      bool op_exhausted = false;
-      bool passed_through = false;
-      RETURN_IF_FAIL(op->ProcessPassThrough(ctx, cur, &next, &op_exhausted,
-                                            &passed_through));
-      if (!passed_through) {
-        std::swap(cur, next);
-      }
-      if (op_exhausted) {
-        *stream_eof = true;
-      }
+    bool op_exhausted = false;
+    RETURN_IF_FAIL(ApplyOperatorChain(ctx, ops, &cur, &scratch, &op_exhausted));
+    if (op_exhausted) {
+      *stream_eof = true;
     }
     if (!cur.Empty()) {
       *out = std::move(cur);
@@ -1391,18 +1219,10 @@ void DumpStreamChain(
     const std::shared_ptr<const PipelineSource>& src,
     const std::vector<std::shared_ptr<PipelineOperator>>& ops) {
   for (const auto& op : std::views::reverse(ops)) {
-    if (is_dump) {
-      op->DumpExplain(out, indent);
-    } else {
-      op->Explain(out, indent);
-    }
+    ExplainOrDump(*op, out, indent, is_dump);
   }
   if (src != nullptr) {
-    if (is_dump) {
-      src->DumpExplain(out, indent);
-    } else {
-      src->Explain(out, indent);
-    }
+    ExplainOrDump(*src, out, indent, is_dump);
   }
 }
 
@@ -1426,11 +1246,7 @@ void RenderSourceOrSnapshot(std::ostream& out, int indent, bool is_dump,
       direct_src != nullptr ? direct_src : weak_src.lock();
   if (src != nullptr) {
     std::ostringstream oss;
-    if (is_dump) {
-      src->DumpExplain(oss, 0);
-    } else {
-      src->Explain(oss, 0);
-    }
+    ExplainOrDump(*src, oss, 0, is_dump);
     WriteIndentedLines(out, indent, oss.str());
     return;
   }
@@ -1444,36 +1260,78 @@ void RenderStreamTreeDirect(
     const std::shared_ptr<PipelineSource>& direct_src) {
   int cur = indent;
   for (size_t i = ops.size(); i > 0; --i) {
-    if (is_dump) {
-      ops[i - 1]->DumpExplain(out, cur);
-    } else {
-      ops[i - 1]->Explain(out, cur);
-    }
+    ExplainOrDump(*ops[i - 1], out, cur, is_dump);
     cur += 2;
   }
   RenderSourceOrSnapshot(out, cur, is_dump, weak_src, snapshot, direct_src);
 }
 
+namespace {
+
+void AppendRowValuesAt(DataChunk* out, size_t col_offset, const Row& row) {
+  for (size_t i = 0; i < row.Count(); ++i) {
+    const Value& v = row[i];
+    out->ColumnAt(col_offset + i).Append(v);
+    out->MutableZoneMapAt(col_offset + i)->Add(v);
+  }
+}
+
+bool TryPackTypedColumn(ColumnVector& dst, ZoneMap* zm, std::span<Row> slice,
+                        size_t col, int64_t* ibuf, double* dbuf,
+                        uint8_t* nbuf) {
+  const ValueType t = dst.Type();
+  const bool is_int =
+      (t == ValueType::kInt64 && !dst.IsUnsigned()) || t == ValueType::kDate;
+  if (!is_int && t != ValueType::kDouble) {
+    return false;
+  }
+  const size_t n = slice.size();
+  bool any_valid = false;
+  bool any_null = false;
+  for (size_t i = 0; i < n; ++i) {
+    const Value& v = slice[i][col];
+    if (v.IsNull()) {
+      nbuf[i] = 1U;
+      if (is_int) {
+        ibuf[i] = 0;
+      } else {
+        dbuf[i] = 0.0;
+      }
+      any_null = true;
+    } else if (v.type == t && (!is_int || !v.IsUnsigned())) {
+      nbuf[i] = 0U;
+      if (is_int) {
+        ibuf[i] = v.value.int_value;
+      } else {
+        dbuf[i] = v.value.double_value;
+      }
+      any_valid = true;
+    } else {
+      return false;
+    }
+  }
+  const uint8_t* null_ptr = any_null ? nbuf : nullptr;
+  if (!any_valid) {
+    dst.AppendNullBatch(n, zm);
+  } else if (is_int) {
+    dst.AppendIntBatch(t, false, ibuf, null_ptr, n, zm);
+  } else {
+    dst.AppendDoubleBatch(dbuf, null_ptr, n, zm);
+  }
+  return true;
+}
+
+}  // namespace
+
 void AppendCombinedRowToChunk(DataChunk* out, const Row& left, const Row& right,
                               const RowPosition& pos) {
-  const size_t left_cols = left.Count();
-  const size_t right_cols = right.Count();
-  const size_t total_cols = left_cols + right_cols;
-  if (out->Empty() || out->ColumnCount() != total_cols) {
+  if (out->Empty() || out->ColumnCount() != left.Count() + right.Count()) {
     out->Append(left + right, pos);
     return;
   }
   const size_t row_idx = out->Size();
-  for (size_t i = 0; i < left_cols; ++i) {
-    const Value& v = left[i];
-    out->ColumnAt(i).Append(v);
-    out->MutableZoneMapAt(i)->Add(v);
-  }
-  for (size_t i = 0; i < right_cols; ++i) {
-    const Value& v = right[i];
-    out->ColumnAt(left_cols + i).Append(v);
-    out->MutableZoneMapAt(left_cols + i)->Add(v);
-  }
+  AppendRowValuesAt(out, 0, left);
+  AppendRowValuesAt(out, left.Count(), right);
   out->CommitBatchAppend(1);
   out->SetPositionAt(row_idx, pos);
 }
@@ -1481,25 +1339,19 @@ void AppendCombinedRowToChunk(DataChunk* out, const Row& left, const Row& right,
 void AppendNullPaddedRowToChunk(DataChunk* out, const Row& present,
                                 size_t null_width, bool null_on_left,
                                 const RowPosition& pos) {
-  const size_t total_cols = present.Count() + null_width;
-  if (out->Empty() || out->ColumnCount() != total_cols) {
+  if (out->Empty() || out->ColumnCount() != present.Count() + null_width) {
     const Row nulls{std::vector<Value>(null_width)};
     out->Append(null_on_left ? (nulls + present) : (present + nulls), pos);
     return;
   }
   const size_t row_idx = out->Size();
   const Value null_val;
-  const size_t present_offset = null_on_left ? null_width : 0;
   const size_t null_offset = null_on_left ? 0 : present.Count();
   for (size_t i = 0; i < null_width; ++i) {
     out->ColumnAt(null_offset + i).Append(null_val);
     out->MutableZoneMapAt(null_offset + i)->Add(null_val);
   }
-  for (size_t i = 0; i < present.Count(); ++i) {
-    const Value& v = present[i];
-    out->ColumnAt(present_offset + i).Append(v);
-    out->MutableZoneMapAt(present_offset + i)->Add(v);
-  }
+  AppendRowValuesAt(out, null_on_left ? null_width : 0, present);
   out->CommitBatchAppend(1);
   out->SetPositionAt(row_idx, pos);
 }
@@ -1508,71 +1360,15 @@ void PackRowSpanToDataChunk(const Schema& output_schema, std::span<Row> slice,
                             DataChunk* out) {
   const size_t count = slice.size();
   out->Initialize(output_schema, count);
-  std::array<int64_t, kDefaultVectorSize> int_buf{};
-  std::array<double, kDefaultVectorSize> dbl_buf{};
-  std::array<uint8_t, kDefaultVectorSize> null_buf{};
-  const size_t ncols = output_schema.ColumnCount();
-  for (size_t c = 0; c < ncols; ++c) {
+  std::array<int64_t, kDefaultVectorSize> ibuf{};
+  std::array<double, kDefaultVectorSize> dbuf{};
+  std::array<uint8_t, kDefaultVectorSize> nbuf{};
+  for (size_t c = 0; c < output_schema.ColumnCount(); ++c) {
     ColumnVector& dst = out->ColumnAt(c);
     ZoneMap* zm = out->MutableZoneMapAt(c);
-    const ValueType dst_t = dst.Type();
-    if ((dst_t == ValueType::kInt64 && !dst.IsUnsigned()) ||
-        dst_t == ValueType::kDate) {
-      bool all_match = true;
-      bool any_valid = false;
-      bool any_null = false;
-      for (size_t i = 0; i < count; ++i) {
-        const Value& v = slice[i][c];
-        if (v.IsNull()) {
-          null_buf[i] = 1U;
-          int_buf[i] = 0;
-          any_null = true;
-        } else if (v.type == dst_t && !v.IsUnsigned()) {
-          null_buf[i] = 0U;
-          int_buf[i] = v.value.int_value;
-          any_valid = true;
-        } else {
-          all_match = false;
-          break;
-        }
-      }
-      if (all_match) {
-        if (!any_valid) {
-          dst.AppendNullBatch(count, zm);
-        } else {
-          dst.AppendIntBatch(dst_t, false, int_buf.data(),
-                             any_null ? null_buf.data() : nullptr, count, zm);
-        }
-        continue;
-      }
-    } else if (dst_t == ValueType::kDouble) {
-      bool all_match = true;
-      bool any_valid = false;
-      bool any_null = false;
-      for (size_t i = 0; i < count; ++i) {
-        const Value& v = slice[i][c];
-        if (v.IsNull()) {
-          null_buf[i] = 1U;
-          dbl_buf[i] = 0.0;
-          any_null = true;
-        } else if (v.type == ValueType::kDouble) {
-          null_buf[i] = 0U;
-          dbl_buf[i] = v.value.double_value;
-          any_valid = true;
-        } else {
-          all_match = false;
-          break;
-        }
-      }
-      if (all_match) {
-        if (!any_valid) {
-          dst.AppendNullBatch(count, zm);
-        } else {
-          dst.AppendDoubleBatch(
-              dbl_buf.data(), any_null ? null_buf.data() : nullptr, count, zm);
-        }
-        continue;
-      }
+    if (TryPackTypedColumn(dst, zm, slice, c, ibuf.data(), dbuf.data(),
+                           nbuf.data())) {
+      continue;
     }
     for (size_t i = 0; i < count; ++i) {
       const Value& v = slice[i][c];

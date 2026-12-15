@@ -46,7 +46,10 @@ bool JoinValueEqual(const Value& left, const Value& right) {
          result.Value().Truthy();
 }
 
-bool IsUnmatchable(const Value& value) { return value.IsNull(); }
+Status CheckScanTimeouts(Transaction& txn) {
+  RETURN_IF_FAIL(txn.CheckStatementTimeout());
+  return Transaction::CheckThreadStatementTimeout();
+}
 
 TransactionManager::IndexReadGuard AcquireReadGuard(
     Transaction& txn, const Index* index,
@@ -85,10 +88,12 @@ LateMaterializationJoin::LateMaterializationJoin(
       index_read_guard_(
           AcquireReadGuard(txn_, right_index_, std::move(index_read_guard))),
       unique_winner_(unique_winner) {
+  const auto fail = [&](StatusCode code, const char* msg) {
+    initial_status_ = StatusError(code, msg);
+  };
   if (!InitializeAndValidate() && initial_status_ == Status::kSuccess) {
-    initial_status_ = StatusError(StatusCode::kInvalidArgument,
-                                  "invalid late materialization equi-join "
-                                  "contract");
+    fail(StatusCode::kInvalidArgument,
+         "invalid late materialization equi-join contract");
   }
 }
 
@@ -106,9 +111,9 @@ LateMaterializationJoin::LateMaterializationJoin(
       identity_(LateMaterializationIdentity::kRowId),
       rowid_(rowid) {
   if (!InitializeAndValidate() && initial_status_ == Status::kSuccess) {
-    initial_status_ = StatusError(StatusCode::kInvalidArgument,
-                                  "invalid late materialization rowid-join "
-                                  "contract");
+    initial_status_ =
+        StatusError(StatusCode::kInvalidArgument,
+                    "invalid late materialization rowid-join contract");
   }
 }
 
@@ -123,19 +128,20 @@ bool LateMaterializationJoin::InitializeAndValidate() {
   if (left_ == nullptr || right_table_ == nullptr) {
     return reject("late materialization join requires both inputs");
   }
+  const Schema& rschema = right_table_->GetSchema();
   if (right_projection_.empty()) {
-    right_projection_.resize(right_table_->GetSchema().ColumnCount());
+    right_projection_.resize(rschema.ColumnCount());
     for (size_t i = 0; i < right_projection_.size(); ++i) {
       right_projection_[i] = static_cast<slot_t>(i);
     }
   }
-  for (size_t i = 0; i < right_table_->GetSchema().ColumnCount(); ++i) {
-    if (right_table_->GetSchema().GetColumn(i).Type() == ValueType::kArray) {
+  for (size_t i = 0; i < rschema.ColumnCount(); ++i) {
+    if (rschema.GetColumn(i).Type() == ValueType::kArray) {
       return reject("late materialization does not support ARRAY tables");
     }
   }
-  for (const slot_t column : right_projection_) {
-    if (column >= right_table_->GetSchema().ColumnCount()) {
+  for (const slot_t c : right_projection_) {
+    if (c >= rschema.ColumnCount()) {
       return reject("late materialization payload column is outside the table");
     }
   }
@@ -157,14 +163,12 @@ bool LateMaterializationJoin::InitializeAndValidate() {
         "late materialization does not support retained index entries");
   }
   for (size_t i = 0; i < right_columns_.size(); ++i) {
-    const slot_t column = right_columns_[i];
-    if (column >= right_table_->GetSchema().ColumnCount() ||
-        column != right_index_->sc_.key_[i]) {
+    const slot_t col = right_columns_[i];
+    if (col >= rschema.ColumnCount() || col != right_index_->sc_.key_[i]) {
       return reject("late materialization probe is not in index key order");
     }
-    const Column& index_column =
-        right_table_->GetSchema().GetColumn(right_index_->sc_.key_[i]);
-    if (!SupportsKeyType(index_column.Type()) || index_column.IsUnsigned()) {
+    const Column& icol = rschema.GetColumn(right_index_->sc_.key_[i]);
+    if (!SupportsKeyType(icol.Type()) || icol.IsUnsigned()) {
       return reject(
           "late materialization supports only signed INT64/DATE keys");
     }
@@ -187,27 +191,24 @@ StatusOr<Row> LateMaterializationJoin::ExtractLeftKey(
 }
 
 bool LateMaterializationJoin::IsLeftRowValid(const Row& left_row) const {
-  if (!left_row.IsValid()) {
-    FailWith(StatusError(StatusCode::kCorrupt,
-                         "late materialization received an invalid left row"));
+  auto fail_corrupt = [this](const char* msg) {
+    FailWith(StatusError(StatusCode::kCorrupt, msg));
     return false;
+  };
+  if (!left_row.IsValid()) {
+    return fail_corrupt("late materialization received an invalid left row");
   }
   if (identity_ == LateMaterializationIdentity::kRowId) {
     if (rowid_.page_column >= left_row.values_.size() ||
         rowid_.slot_column >= left_row.values_.size()) {
-      FailWith(StatusError(StatusCode::kCorrupt,
-                           "rowid column is outside the left row"));
-      return false;
+      return fail_corrupt("rowid column is outside the left row");
     }
     return true;
   }
-  const bool keys_in_range = std::ranges::all_of(
-      left_columns_,
-      [&](const slot_t column) { return column < left_row.values_.size(); });
-  if (!keys_in_range) {
-    FailWith(StatusError(StatusCode::kCorrupt,
-                         "equi key column is outside the left row"));
-    return false;
+  if (!std::ranges::all_of(left_columns_, [&](slot_t c) {
+        return c < left_row.values_.size();
+      })) {
+    return fail_corrupt("equi key column is outside the left row");
   }
   return true;
 }
@@ -268,6 +269,16 @@ bool LateMaterializationJoin::LoadNextEquiCandidateChunk() {
       right_columns_.size() == right_index_->sc_.key_.size() &&
       std::ranges::none_of(left_key.values_,
                            [](const Value& value) { return value.IsNull(); });
+  const auto finish_iter_or_end = [&]() -> bool {
+    if (!right_iterator_->IsValid()) {
+      const Status st = right_iterator_->GetStatus();
+      right_iterator_.reset();
+      if (st != Status::kSuccess) {
+        return FailWith(st);
+      }
+    }
+    return true;
+  };
   while (right_iterator_->IsValid() &&
          candidates_.size() < kCandidateChunkSize) {
     const Row index_key = right_iterator_->GetKey();
@@ -282,18 +293,11 @@ bool LateMaterializationJoin::LoadNextEquiCandidateChunk() {
       }
     }
     ++*right_iterator_;
-    if (!right_iterator_->IsValid() &&
-        right_iterator_->GetStatus() != Status::kSuccess) {
-      return FailWith(right_iterator_->GetStatus());
+    if (!right_iterator_->IsValid()) {
+      return finish_iter_or_end();
     }
   }
-  if (!right_iterator_->IsValid()) {
-    if (right_iterator_->GetStatus() != Status::kSuccess) {
-      return FailWith(right_iterator_->GetStatus());
-    }
-    right_iterator_.reset();
-  }
-  return true;
+  return finish_iter_or_end();
 }
 
 bool LateMaterializationJoin::LoadEquiCandidates(const Row& left_row) {
@@ -303,7 +307,7 @@ bool LateMaterializationJoin::LoadEquiCandidates(const Row& left_row) {
   }
   const Row& left_key = extracted.Value();
   for (const Value& value : left_key.values_) {
-    if (IsUnmatchable(value)) {
+    if (value.IsNull()) {
       right_iterator_.reset();
       return true;
     }
@@ -340,12 +344,7 @@ bool LateMaterializationJoin::LoadNextIdentity() {
   size_t steps = 0;
   for (;;) {
     if ((steps++ & 255U) == 0) {
-      if (const Status ts = txn_.CheckStatementTimeout();
-          ts != Status::kSuccess) {
-        return FailWith(ts);
-      }
-      if (const Status ts = Transaction::CheckThreadStatementTimeout();
-          ts != Status::kSuccess) {
+      if (const Status ts = CheckScanTimeouts(txn_); ts != Status::kSuccess) {
         return FailWith(ts);
       }
     }
@@ -417,6 +416,14 @@ bool LateMaterializationJoin::NextRow(Row* destination, RowPosition* position) {
   if (initial_status_ != Status::kSuccess) {
     return FailWith(initial_status_);
   }
+  const auto clear_left = [&]() {
+    right_iterator_.reset();
+    have_left_ = false;
+    hold_left_.Clear();
+    hold_left_position_ = RowPosition();
+    candidates_.clear();
+    candidate_offset_ = 0;
+  };
   for (;;) {
     if (!have_left_) {
       if (!LoadNextIdentity()) {
@@ -425,8 +432,8 @@ bool LateMaterializationJoin::NextRow(Row* destination, RowPosition* position) {
       continue;
     }
     if (candidate_offset_ < candidates_.size()) {
-      const Candidate candidate = std::move(candidates_[candidate_offset_++]);
-      StatusOr<Row> payload = MaterializePayload(candidate, hold_left_);
+      const Candidate cand = std::move(candidates_[candidate_offset_++]);
+      StatusOr<Row> payload = MaterializePayload(cand, hold_left_);
       if (!payload.HasValue()) {
         if (payload.GetStatus() == Status::kNotExists ||
             payload.GetStatus() == Status::kDeleted) {
@@ -467,11 +474,7 @@ bool LateMaterializationJoin::NextRow(Row* destination, RowPosition* position) {
         continue;
       }
     }
-    right_iterator_.reset();
-    have_left_ = false;
-    hold_left_.Clear();
-    hold_left_position_ = RowPosition();
-    candidates_.clear();
+    clear_left();
   }
 }
 
@@ -481,12 +484,7 @@ size_t LateMaterializationJoin::NextBatch(DataChunk* destination,
     return 0;
   }
   destination->Reset(output_schema_, max_rows);
-  if (const Status ts = txn_.CheckStatementTimeout(); ts != Status::kSuccess) {
-    FailWith(ts);
-    return 0;
-  }
-  if (const Status ts = Transaction::CheckThreadStatementTimeout();
-      ts != Status::kSuccess) {
+  if (const Status ts = CheckScanTimeouts(txn_); ts != Status::kSuccess) {
     FailWith(ts);
     return 0;
   }
@@ -511,13 +509,14 @@ void LateMaterializationJoin::Dump(std::ostream& output, int indent) const {
   if (right_index_ != nullptr) {
     output << " index=" << right_index_->sc_.name_;
   }
-  output << "\n" << Indent(static_cast<size_t>(indent) + 2);
+  const std::string pad = Indent(static_cast<size_t>(indent) + 2);
   if (left_ != nullptr) {
+    output << "\n" << pad;
     left_->Dump(output, indent + 2);
   }
   if (right_table_ != nullptr) {
     output << "\n"
-           << Indent(static_cast<size_t>(indent) + 2)
+           << pad
            << "LateMaterializePayload: " << right_table_->GetSchema().Name();
     if (right_index_ != nullptr) {
       output << " via " << right_index_->sc_.name_;

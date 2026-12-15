@@ -38,14 +38,18 @@ namespace tinylamb::relational_detail {
 
 namespace {
 
+namespace rg = std::ranges;
 using enum AggregationType;
 using enum ValueType;
-using platform::ExtendedFloat;
+using AT = AggregationType;
+using EF = platform::ExtendedFloat;
 using platform::Int128;
 using Acc = AggregateAccumulator;
-
+using SV = std::string_view;
+using VV = std::vector<Value>;
+Status Ok() { return Status::kSuccess; }
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
-constexpr std::string_view kSketchMagic = "TLHX1";
+constexpr SV kSketchMagic = "TLHX1";
 
 template <typename T, typename... Ts>
 constexpr bool OneOf(const T& v, const Ts&... xs) noexcept {
@@ -61,10 +65,9 @@ Status OverflowErr(std::string m) {
 }
 
 // Lean proof: lean/TinylambOpt/AvgMinMaxHavingDistinct.lean
-constexpr bool IsIdempotentDistinct(AggregationType t) noexcept {
+constexpr bool IsIdempotentDistinct(AT t) noexcept {
   return OneOf(t, kMin, kMax, kLogicalAnd, kLogicalOr, kBitAnd, kBitOr);
 }
-
 template <typename T>
 T& EnsurePtr(std::unique_ptr<T>& ptr) {
   if (!ptr) {
@@ -72,22 +75,17 @@ T& EnsurePtr(std::unique_ptr<T>& ptr) {
   }
   return *ptr;
 }
-
 bool OrderByLess(const Value& a, const Value& b) {
   return CompareForOrderBy(a, b) < 0;
 }
-
-const Value* FirstNonNull(const std::vector<Value>& vs) {
-  const auto it =
-      std::ranges::find_if(vs, [](const Value& v) { return !v.IsNull(); });
+const Value* FirstNonNull(const VV& vs) {
+  const auto it = rg::find_if(vs, [](const Value& v) { return !v.IsNull(); });
   return it == vs.end() ? nullptr : &*it;
 }
-
 std::string RawTextOrString(const Value& v) {
   return OneOf(v.type, kVarChar, kBytes) ? std::string(v.value.varchar_value)
                                          : v.AsString();
 }
-
 std::string RuntimeElementSqlType(const Value& v) {
   return v.IsArray() ? "ARRAY<" + v.ArrayElementSqlType() + ">"
          : (v.type == kInt64 && v.IsUnsigned()) ? "UINT64"
@@ -95,10 +93,9 @@ std::string RuntimeElementSqlType(const Value& v) {
              ? "INTERVAL"
              : std::string(ElementSqlTypeName(v.type));
 }
-
-std::string CanonicalArrayElemType(std::string_view type) {
+std::string CanonicalArrayElemType(SV type) {
   const std::string up = AsciiToUpper(type);
-  const std::string_view b = std::string_view(up).substr(0, up.find('('));
+  const SV b = SV(up).substr(0, up.find('('));
   return OneOf(b, "DOUBLE", "FLOAT", "FLOAT32", "FLOAT64", "REAL") ? "FLOAT64"
          : OneOf(b, "BIGINT", "INT64", "INT", "INTEGER", "INT32", "INT16",
                  "SMALLINT", "INT8", "TINYINT")
@@ -107,17 +104,15 @@ std::string CanonicalArrayElemType(std::string_view type) {
          : OneOf(b, "BOOLEAN", "BOOL")                   ? "BOOL"
                                                          : up;
 }
-
-bool LooksLikeZonedTimestampText(std::string_view s) {
+bool LooksLikeZonedTimestampText(SV s) {
   auto dig = [](char c) { return c >= '0' && c <= '9'; };
   static constexpr std::array<size_t, 12> kIdx = {0, 1, 2,  3,  5,  6,
                                                   8, 9, 11, 12, 14, 15};
-  const size_t z =
-      s.size() >= 20 ? s.find_first_of("+-", 17) : std::string_view::npos;
-  return z != std::string_view::npos && z + 3 <= s.size() && s[4] == '-' &&
-         s[7] == '-' && s[10] == ' ' && s[13] == ':' && s[16] == ':' &&
-         std::ranges::all_of(kIdx, [&](size_t i) { return dig(s[i]); }) &&
-         std::ranges::all_of(s.substr(z + 1), dig);
+  const size_t z = s.size() >= 20 ? s.find_first_of("+-", 17) : SV::npos;
+  return z != SV::npos && z + 3 <= s.size() && s[4] == '-' && s[7] == '-' &&
+         s[10] == ' ' && s[13] == ':' && s[16] == ':' &&
+         rg::all_of(kIdx, [&](size_t i) { return dig(s[i]); }) &&
+         rg::all_of(s.substr(z + 1), dig);
 }
 
 template <typename Out>
@@ -144,7 +139,7 @@ std::string FormatWeightDouble(double w) {
   return {buf.data(), static_cast<size_t>(ptr - buf.data())};
 }
 
-Status ParseApproxBound(const Value& num, std::string_view fn, bool range_first,
+Status ParseApproxBound(const Value& num, SV fn, bool range_first,
                         int64_t* out) {
   auto err = [&](const char* s) {
     return InvalidArg("The second argument to " + std::string(fn) + s);
@@ -171,30 +166,26 @@ Status ParseApproxBound(const Value& num, std::string_view fn, bool range_first,
     return err(n < 1 ? kPos : kMax);
   }
   *out = n;
-  return Status::kSuccess;
+  return Ok();
 }
-
 template <typename... Ts>
 void AppendPods(std::string* dst, Ts... vs) {
   (dst->append(reinterpret_cast<const char*>(&vs), sizeof(Ts)), ...);
 }
-
 template <typename T>
 std::string PackPod(T v) {
   return {reinterpret_cast<const char*>(&v), sizeof(T)};
 }
-
 template <typename T>
-T UnpackPod(std::string_view s) {
+T UnpackPod(SV s) {
   T v{};
   if (s.size() == sizeof(T)) {
     std::memcpy(&v, s.data(), s.size());
   }
   return v;
 }
-
 template <typename... Ts>
-Status ReadPods(std::string_view* src, Ts*... outs) {
+Status ReadPods(SV* src, Ts*... outs) {
   constexpr size_t kNeed = (sizeof(Ts) + ...);
   if (src->size() < kNeed) {
     return StatusError(StatusCode::kCorrupt,
@@ -203,7 +194,7 @@ Status ReadPods(std::string_view* src, Ts*... outs) {
   size_t off = 0;
   ((std::memcpy(outs, src->data() + off, sizeof(Ts)), off += sizeof(Ts)), ...);
   src->remove_prefix(kNeed);
-  return Status::kSuccess;
+  return Ok();
 }
 
 void UpdateHll(std::vector<uint8_t>& regs, const Value& canonical) {
@@ -253,11 +244,18 @@ void UpdateKllEndpoints(ApproxQuantilesKll& kll, const Value& lo,
   }
   kll.has_endpoints = true;
 }
+void CompactKllOverflow(ApproxQuantilesKll& kll) {
+  for (size_t h = 0; h < kll.levels.size(); ++h) {
+    while (kll.levels[h].size() >= KllLevelCapacity(h, kll.levels.size())) {
+      kll.CompactLevel(h);
+    }
+  }
+}
 
 template <typename SetPtr, typename Arr, typename Fn>
 void ForEachDistinct(const SetPtr& set, const Arr& arr, size_t n, Fn&& fn) {
   if (set) {
-    std::ranges::for_each(*set, fn);
+    rg::for_each(*set, fn);
   } else {
     std::for_each_n(arr.begin(), n, fn);
   }
@@ -292,9 +290,8 @@ Status AddCheckedIntSum(Acc& a, int64_t rhs) {
     return OverflowErr("integer overflow in SUM");
   }
   a.int_total = next;
-  return Status::kSuccess;
+  return Ok();
 }
-
 Status AddCheckedSum(Acc& a, bool rhs_uns, int64_t rhs_i, uint64_t rhs_u) {
   if (!a.sum_is_uint64 && !rhs_uns) {
     return AddCheckedIntSum(a, rhs_i);
@@ -307,9 +304,8 @@ Status AddCheckedSum(Acc& a, bool rhs_uns, int64_t rhs_i, uint64_t rhs_u) {
   a.sum_is_uint64 = true;
   a.uint_total = static_cast<uint64_t>(next);
   a.int_total = 0;
-  return Status::kSuccess;
+  return Ok();
 }
-
 void SetNumericTotal(Acc& a, Numeric128 val) {
   a.numeric_total = val;
   a.total_is_numeric = true;
@@ -317,13 +313,11 @@ void SetNumericTotal(Acc& a, Numeric128 val) {
   a.uint_total = 0;
   a.sum_is_uint64 = false;
 }
-
 Numeric128 AsNumericTotal(const Acc& a) {
   return a.total_is_numeric ? a.numeric_total
          : a.sum_is_uint64  ? Numeric128::FromUint64(a.uint_total, 0)
                             : Numeric128::FromInt64(a.int_total, 0);
 }
-
 void FlushNumericToDouble(Acc& a) {
   if (a.total_is_numeric) {
     a.total += a.numeric_total.ToDouble();
@@ -331,14 +325,12 @@ void FlushNumericToDouble(Acc& a) {
     a.total_is_numeric = false;
   }
 }
-
 double SumAsDouble(const Acc& a) {
   return a.total_is_numeric
              ? a.numeric_total.ToDouble()
              : a.total + (a.sum_is_uint64 ? static_cast<double>(a.uint_total)
                                           : static_cast<double>(a.int_total));
 }
-
 Status ApplySumAvg(Acc& a, bool is_avg, const Value& v) {
   if (v.type == kNumeric) {
     const Numeric128& nv = v.value.numeric_value;
@@ -375,9 +367,8 @@ Status ApplySumAvg(Acc& a, bool is_avg, const Value& v) {
     return InvalidArg("numeric value required");
   }
   ++a.count;
-  return Status::kSuccess;
+  return Ok();
 }
-
 Status MergeSumAvg(Acc& a, const Acc& b, bool is_avg) {
   if (a.total_is_numeric || b.total_is_numeric) {
     // AVG over INT64 uses `total` without setting `total_is_double`.
@@ -408,38 +399,35 @@ Status MergeSumAvg(Acc& a, const Acc& b, bool is_avg) {
     a.total += b.total;
   }
   a.count += b.count;
-  return Status::kSuccess;
+  return Ok();
 }
-
 Status UpdateExtreme(Value& cur, bool is_min, const Value& cand) {
   if (cand.IsNull()) {
-    return Status::kSuccess;
+    return Ok();
   }
   if (cur.IsNull()) {
     cur = cand;
-    return Status::kSuccess;
+    return Ok();
   }
   ASSIGN_OR_RETURN(bool, rep, is_min ? cand.TryLess(cur) : cur.TryLess(cand));
   if (rep) {
     cur = cand;
   }
-  return Status::kSuccess;
+  return Ok();
 }
-
 Status MergeExtreme(Acc& a, bool is_min, int64_t cnt, bool nan,
                     const Value& ext) {
   a.saw_nan_ = a.saw_nan_ || nan;
   a.count += cnt;
-  return a.saw_nan_ ? Status::kSuccess : UpdateExtreme(a.extreme, is_min, ext);
+  return a.saw_nan_ ? Ok() : UpdateExtreme(a.extreme, is_min, ext);
 }
-
 // Templated on private ColdState to keep helpers at shallow namespace scope.
 Status ApplyApproxTopSum(auto& cold, const Value& value, const Value* weight) {
   auto& e = cold.FindOrAddTop(value);
   if (weight == nullptr || weight->IsNull()) {
-    return Status::kSuccess;
+    return Ok();
   }
-  auto bad = [](std::string_view got) {
+  auto bad = [](SV got) {
     return OverflowErr(
         "APPROX_TOP_SUM does not support negative or NaN weights in the "
         "second argument; got " +
@@ -451,7 +439,7 @@ Status ApplyApproxTopSum(auto& cold, const Value& value, const Value* weight) {
       return bad(std::to_string(w));
     }
     if (e.is_double) {
-      e.sum += static_cast<ExtendedFloat>(w);
+      e.sum += static_cast<EF>(w);
     } else {
       int64_t next = 0;
       if (__builtin_add_overflow(e.int_sum, w, &next)) {
@@ -459,7 +447,7 @@ Status ApplyApproxTopSum(auto& cold, const Value& value, const Value* weight) {
                            " + " + std::to_string(w));
       }
       e.int_sum = next;
-      e.sum = static_cast<ExtendedFloat>(next);
+      e.sum = static_cast<EF>(next);
     }
   } else if (weight->type == kDouble) {
     const double w = weight->value.double_value;
@@ -467,15 +455,14 @@ Status ApplyApproxTopSum(auto& cold, const Value& value, const Value* weight) {
       return bad(FormatWeightDouble(w));
     }
     e.is_double = true;
-    e.sum += static_cast<ExtendedFloat>(w);
+    e.sum += static_cast<EF>(w);
   } else {
     return InvalidArg("numeric weight required");
   }
   ++e.weights;
-  return Status::kSuccess;
+  return Ok();
 }
-
-Status ApplyBit(auto& cold, AggregationType type, const Value& value) {
+Status ApplyBit(auto& cold, AT type, const Value& value) {
   if (value.type != kInt64) {
     return InvalidArg("BIT aggregate requires an integer argument");
   }
@@ -485,9 +472,8 @@ Status ApplyBit(auto& cold, AggregationType type, const Value& value) {
                   : type == kBitAnd ? (*cold.bit_acc_ & v)
                   : type == kBitOr  ? (*cold.bit_acc_ | v)
                                     : (*cold.bit_acc_ ^ v);
-  return Status::kSuccess;
+  return Ok();
 }
-
 Status ApplyArrayConcat(auto& cold, const Value& value) {
   if (!value.IsArray()) {
     return InvalidArg("ARRAY_CONCAT_AGG requires an ARRAY argument");
@@ -497,28 +483,24 @@ Status ApplyArrayConcat(auto& cold, const Value& value) {
   if (const Value* fn = at.empty() ? FirstNonNull(elems) : nullptr) {
     at = RuntimeElementSqlType(*fn);
   }
-  if (!elems.empty() && !at.empty()) {
-    if (!cold.concat_has_non_empty_type_) {
-      cold.elem_type_ = at;
-      cold.concat_has_non_empty_type_ = true;
-    } else if (CanonicalArrayElemType(cold.elem_type_) !=
-               CanonicalArrayElemType(at)) {
-      return InvalidArg(
-          "ARRAY_CONCAT_AGG arguments must have matching element types");
-    }
-  } else if (!cold.concat_has_non_empty_type_ && cold.elem_type_.empty() &&
-             !at.empty()) {
+  if (!elems.empty() && !at.empty() && cold.concat_has_non_empty_type_ &&
+      CanonicalArrayElemType(cold.elem_type_) != CanonicalArrayElemType(at)) {
+    return InvalidArg(
+        "ARRAY_CONCAT_AGG arguments must have matching element types");
+  }
+  if (!at.empty() && !cold.concat_has_non_empty_type_ &&
+      (!elems.empty() || cold.elem_type_.empty())) {
     cold.elem_type_ = at;
+    cold.concat_has_non_empty_type_ = !elems.empty();
   }
   cold.array_values_.insert(cold.array_values_.end(), elems.begin(),
                             elems.end());
   ++cold.concat_array_count_;
-  return Status::kSuccess;
+  return Ok();
 }
-
 Status ApplyPercentile(auto& cold, bool is_disc, bool respect_nulls,
-                       const Value& value, const std::vector<Value>& trailing,
-                       const std::vector<Value>& order_keys) {
+                       const Value& value, const VV& trailing,
+                       const VV& order_keys) {
   const std::string fn = is_disc ? "PERCENTILE_DISC" : "PERCENTILE_CONT";
   if (trailing.empty() && order_keys.empty()) {
     return InvalidArg(fn + " requires two arguments");
@@ -526,7 +508,7 @@ Status ApplyPercentile(auto& cold, bool is_disc, bool respect_nulls,
   const Value& val = trailing.empty() ? order_keys[0] : value;
   const Value& pct = trailing.empty() ? value : trailing[0];
   if (val.IsNull() && !respect_nulls) {
-    return Status::kSuccess;
+    return Ok();
   }
   auto p_or = TryNumericCast<double>(pct, false);
   if (!p_or.HasValue()) {
@@ -546,37 +528,34 @@ Status ApplyPercentile(auto& cold, bool is_disc, bool respect_nulls,
     ASSIGN_OR_RETURN(double, d, TryNumericCast<double>(val, false));
     cold.percentile_values_.push_back(d);
   }
-  return Status::kSuccess;
+  return Ok();
 }
-
-Status ApplyStat(auto& cold, int64_t& cnt, AggregationType t, const Value& v,
-                 const std::vector<Value>& trailing) {
+Status ApplyStat(auto& cold, int64_t& cnt, AT t, const Value& v,
+                 const VV& trailing) {
   auto& st = cold;
   if (OneOf(t, kVarSamp, kVarPop, kStddevSamp, kStddevPop)) {
-    ASSIGN_OR_RETURN(ExtendedFloat, x, TryNumericCast<ExtendedFloat>(v, true));
-    const ExtendedFloat d = x - st.sx;
+    ASSIGN_OR_RETURN(EF, x, TryNumericCast<EF>(v, true));
+    const EF d = x - st.sx;
     st.sx += d / ++cnt;
     st.sxx += d * (x - st.sx);
-    return Status::kSuccess;
+    return Ok();
   }
   if (trailing.empty()) {
     return InvalidArg(::tinylamb::ToString(t) + " requires two arguments");
   }
   if (trailing[0].IsNull()) {
-    return Status::kSuccess;
+    return Ok();
   }
-  ASSIGN_OR_RETURN(ExtendedFloat, y, TryNumericCast<ExtendedFloat>(v, true));
-  ASSIGN_OR_RETURN(ExtendedFloat, x,
-                   TryNumericCast<ExtendedFloat>(trailing[0], true));
+  ASSIGN_OR_RETURN(EF, y, TryNumericCast<EF>(v, true));
+  ASSIGN_OR_RETURN(EF, x, TryNumericCast<EF>(trailing[0], true));
   st.sy += y;
   st.syy += y * y;
   st.sx += x;
   st.sxx += x * x;
   st.sxy += x * y;
   ++cnt;
-  return Status::kSuccess;
+  return Ok();
 }
-
 StatusOr<Value> FinishPercentile(auto& cold, bool is_disc) {
   const size_t nulls = cold.percentile_null_count_;
   auto& orig = cold.percentile_originals_;
@@ -605,25 +584,22 @@ StatusOr<Value> FinishPercentile(auto& cold, bool is_disc) {
   return Value(
       f <= 0.0 ? a : ((f >= 1.0 || a == b) ? b : (a * (1.0 - f)) + (b * f)));
 }
-
-Value FinishStat(const auto& st, AggregationType t, int64_t n) {
-  auto dbl = [](ExtendedFloat x) { return Value(static_cast<double>(x)); };
+Value FinishStat(const auto& st, AT t, int64_t n) {
+  auto dbl = [](EF x) { return Value(static_cast<double>(x)); };
   if (OneOf(t, kVarPop, kVarSamp, kStddevPop, kStddevSamp)) {
     const bool samp = OneOf(t, kVarSamp, kStddevSamp);
     if (n < (samp ? 2 : 1)) {
       return {};
     }
-    const ExtendedFloat var =
-        (st.sxx < 0 ? ExtendedFloat{0} : st.sxx) / (samp ? (n - 1) : n);
+    const EF var = (st.sxx < 0 ? EF{0} : st.sxx) / (samp ? (n - 1) : n);
     return dbl(OneOf(t, kStddevPop, kStddevSamp) ? platform::Sqrt(var) : var);
   }
   if (n == 0) {
     return {};
   }
-  const ExtendedFloat mx = st.sx / n, my = st.sy / n;
-  const ExtendedFloat sxy = st.sxy - (n * mx * my);
-  const ExtendedFloat sxx = st.sxx - (n * mx * mx);
-  const ExtendedFloat syy = st.syy - (n * my * my);
+  const EF mx = st.sx / n, my = st.sy / n;
+  const EF sxy = st.sxy - (n * mx * my), sxx = st.sxx - (n * mx * mx),
+           syy = st.syy - (n * my * my);
   return t == kRegrAvgX    ? dbl(mx)
          : t == kRegrAvgY  ? dbl(my)
          : t == kRegrSxx   ? dbl(sxx)
@@ -643,22 +619,20 @@ Value FinishStat(const auto& st, AggregationType t, int64_t n) {
                                 0.0, 1.0))
              : Value();
 }
-
 Value FinishApproxTop(auto& cold, bool is_sum) {
   auto& top = cold.top_;
   if (!cold.limit_arg_ || top.empty()) {
     return {};
   }
-  const bool any_dbl = is_sum && std::ranges::any_of(top, [](const auto& w) {
-                         return w.is_double;
-                       });
+  const bool any_dbl =
+      is_sum && rg::any_of(top, [](const auto& w) { return w.is_double; });
   std::stable_sort(top.begin(), top.end(), [&](const auto& l, const auto& r) {
     return !is_sum                              ? l.int_sum > r.int_sum
            : (l.weights == 0 || r.weights == 0) ? l.weights != 0
                                                 : l.sum > r.sum;
   });
   const size_t k = std::min(top.size(), static_cast<size_t>(*cold.limit_arg_));
-  std::vector<Value> elems;
+  VV elems;
   elems.reserve(k);
   for (size_t i = 0; i < k; ++i) {
     const auto& w = top[i];
@@ -681,8 +655,7 @@ Value FinishApproxTop(auto& cold, bool is_sum) {
   }
   return Value::Array(std::move(elems), "STRING");
 }
-
-StatusOr<Value> FinishColdState(auto& cold, AggregationType type, int64_t n) {
+StatusOr<Value> FinishColdState(auto& cold, AT type, int64_t n) {
   if (OneOf(type, kArrayAgg, kStringAgg)) {
     if (cold.array_values_.empty()) {
       return Value();
@@ -699,12 +672,11 @@ StatusOr<Value> FinishColdState(auto& cold, AggregationType type, int64_t n) {
       return Value::Array(cold.array_values_,
                           et.empty() ? "INT64" : std::move(et));
     }
-    const std::string_view sep =
-        cold.delimiter_ ? std::string_view(*cold.delimiter_) : ",";
+    const SV sep = cold.delimiter_ ? SV(*cold.delimiter_) : ",";
     std::string out;
     out.reserve(cold.array_values_.size());
     for (size_t i = 0; i < cold.array_values_.size(); ++i) {
-      out += i != 0U ? sep : std::string_view{};
+      out += i != 0U ? sep : SV{};
       if (!cold.array_values_[i].IsNull()) {
         out += RawTextOrString(cold.array_values_[i]);
       }
@@ -714,8 +686,8 @@ StatusOr<Value> FinishColdState(auto& cold, AggregationType type, int64_t n) {
                : Value(std::move(out));
   }
   if (type == kMode) {
-    const auto it = std::ranges::max_element(
-        cold.mode_entries_, {}, &std::pair<Value, int64_t>::second);
+    const auto it = rg::max_element(cold.mode_entries_, {},
+                                    &std::pair<Value, int64_t>::second);
     return it == cold.mode_entries_.end() ? Value() : it->first;
   }
   if (type == kApproxQuantiles) {
@@ -723,8 +695,7 @@ StatusOr<Value> FinishColdState(auto& cold, AggregationType type, int64_t n) {
         cold.approx_quantiles_->Empty()) {
       return Value();
     }
-    std::vector<Value> picked =
-        cold.approx_quantiles_->ExtractQuantiles(*cold.limit_arg_);
+    VV picked = cold.approx_quantiles_->ExtractQuantiles(*cold.limit_arg_);
     std::string et = cold.elem_type_.empty()
                          ? cold.approx_quantiles_->InferElementTypeName()
                          : cold.elem_type_;
@@ -742,7 +713,7 @@ StatusOr<Value> FinishColdState(auto& cold, AggregationType type, int64_t n) {
       return Value();
     }
     const bool is_avg = type == kElementwiseAvg;
-    std::vector<Value> elems;
+    VV elems;
     elems.reserve(cold.ew_.size());
     for (const auto& l : cold.ew_) {
       const double s = l.double_sum + static_cast<double>(l.int_sum);
@@ -810,8 +781,7 @@ bool ContainsAggregate(const Expression& expression) {
          (OneOf(t, TypeTag::kBinaryExp, TypeTag::kUnaryExp, TypeTag::kInExp,
                 TypeTag::kCaseExp, TypeTag::kFunctionCallExp, TypeTag::kCastExp,
                 TypeTag::kArrayExp) &&
-          std::ranges::any_of(ExpressionChildren(expression),
-                              ContainsAggregate));
+          rg::any_of(ExpressionChildren(expression), ContainsAggregate));
 }
 
 void CollectAggregates(const Expression& expression,
@@ -838,7 +808,7 @@ Acc::Shape Acc::AnalyzeShape(const AggregateExpression* agg,
   if (agg == nullptr) {
     return shape;
   }
-  const AggregationType t = agg->GetType();
+  const AT t = agg->GetType();
   shape.distinct_mode =
       agg->Distinct() && (agg->NeedsGroupContext() || !IsIdempotentDistinct(t));
   shape.resolved_element_type = agg->ArrayElementSqlType();
@@ -879,7 +849,7 @@ struct Acc::DistinctValueState {
 struct Acc::ColdState {
   struct TopEntry {
     Value value;
-    ExtendedFloat sum = 0;
+    EF sum = 0;
     int64_t int_sum = 0, weights = 0;
     bool is_double = false;
   };
@@ -890,14 +860,14 @@ struct Acc::ColdState {
   };
 
   TopEntry& FindOrAddTop(const Value& v) {
-    const auto it = std::ranges::find_if(top_, [&](const TopEntry& e) {
+    const auto it = rg::find_if(top_, [&](const TopEntry& e) {
       return e.value.IsNull() == v.IsNull() && (v.IsNull() || e.value == v);
     });
     return it != top_.end() ? *it : top_.emplace_back(TopEntry{.value = v});
   }
 
   std::unique_ptr<std::vector<AggregateInput>> buffer_;
-  std::vector<Value> array_values_, percentile_originals_;
+  VV array_values_, percentile_originals_;
   std::vector<double> percentile_values_;
   std::vector<EwLane> ew_;
   std::vector<TopEntry> top_;
@@ -911,7 +881,7 @@ struct Acc::ColdState {
   std::optional<double> percentile_p_;
   // Shared by disjoint ARRAY_AGG/APPROX_QUANTILES/ARRAY_CONCAT/ELEMENTWISE_*.
   std::string elem_type_;
-  ExtendedFloat sx = 0, sxx = 0, sy = 0, syy = 0, sxy = 0;
+  EF sx = 0, sxx = 0, sy = 0, syy = 0, sxy = 0;
   size_t concat_array_count_ = 0, percentile_null_count_ = 0;
   int64_t sketch_precision_ = 0;
   int sketch_type_ = 0;
@@ -961,17 +931,18 @@ DistinctValueSet& Acc::EnsureDistinctSet() {
   return EnsurePtr(EnsurePtr(distinct_values_).set);
 }
 
-Status Acc::TryApplyCore(const Value& value, const std::vector<Value>& trailing,
-                         const std::vector<Value>& order_keys) {
-  const AggregationType t = expression->GetType();
+Status Acc::TryApplyCore(const Value& value, const VV& trailing_values,
+                         const VV& order_keys) {
+  const AT t = expression->GetType();
   if (OneOf(t, kApproxTopCount, kApproxTopSum)) {
-    RETURN_IF_FAIL(TryRecordLimitParam(trailing));
+    RETURN_IF_FAIL(TryRecordLimitParam(trailing_values));
     if (t == kApproxTopSum) {
-      return ApplyApproxTopSum(EnsureCold(), value,
-                               trailing.empty() ? nullptr : trailing.data());
+      return ApplyApproxTopSum(
+          EnsureCold(), value,
+          trailing_values.empty() ? nullptr : trailing_values.data());
     }
     ++EnsureCold().FindOrAddTop(value).int_sum;
-    return Status::kSuccess;
+    return Ok();
   }
   if (t == kArrayAgg && value.IsNull() && !expression->IgnoreNulls()) {
     ColdState& cold = EnsureCold();
@@ -979,23 +950,23 @@ Status Acc::TryApplyCore(const Value& value, const std::vector<Value>& trailing,
       cold.array_saw_null_ = true;
       cold.array_values_.push_back(value);
     }
-    return Status::kSuccess;
+    return Ok();
   }
   if (value.IsNull() && !OneOf(t, kPercentileCont, kPercentileDisc) &&
       (t != kApproxQuantiles || !expression->RespectNulls())) {
-    return Status::kSuccess;
+    return Ok();
   }
   if (distinct_mode_ &&
       !(OneOf(value.type, kInt64, kDate)
             ? InsertDistinctInt(value.value.int_value)
             : InsertDistinctValue(CanonicalDistinctValue(value)))) {
-    return Status::kSuccess;
+    return Ok();
   }
   switch (t) {
     case kCount:
     case kCountIf:
       count += (t == kCount || Truthy(value)) ? 1 : 0;
-      return Status::kSuccess;
+      return Ok();
     case kSum:
     case kAvg:
       return ApplySumAvg(*this, t == kAvg, value);
@@ -1012,22 +983,23 @@ Status Acc::TryApplyCore(const Value& value, const std::vector<Value>& trailing,
     case kLogicalAnd:
     case kLogicalOr: {
       const bool r = value.Truthy();
-      const bool res = extreme.IsNull()   ? r
-                       : t == kLogicalAnd ? (extreme.Truthy() && r)
-                                          : (extreme.Truthy() || r);
-      extreme = Value(int64_t{res ? 1 : 0});
-      return Status::kSuccess;
+      extreme = Value(int64_t{(extreme.IsNull()   ? r
+                               : t == kLogicalAnd ? (extreme.Truthy() && r)
+                                                  : (extreme.Truthy() || r))
+                                  ? 1
+                                  : 0});
+      return Ok();
     }
     case kArrayAgg:
     case kStringAgg:
       EnsureCold().array_values_.push_back(value);
-      return Status::kSuccess;
+      return Ok();
     case kAnyValue:
       if (!cold_ || !cold_->saw_any_) {
         extreme = value;
         EnsureCold().saw_any_ = true;
       }
-      return Status::kSuccess;
+      return Ok();
     case kMode: {
       ColdState& c = EnsureCold();
       const auto [it, ins] =
@@ -1037,15 +1009,15 @@ Status Acc::TryApplyCore(const Value& value, const std::vector<Value>& trailing,
       } else {
         ++c.mode_entries_[it->second].second;
       }
-      return Status::kSuccess;
+      return Ok();
     }
     case kApproxQuantiles:
-      RETURN_IF_FAIL(TryRecordQuantileParam(trailing));
+      RETURN_IF_FAIL(TryRecordQuantileParam(trailing_values));
       EnsurePtr(EnsureCold().approx_quantiles_).Add(value);
-      return Status::kSuccess;
+      return Ok();
     case kApproxCountDistinct:
       EnsurePtr(EnsureCold().approx_distinct_).Add(value);
-      return Status::kSuccess;
+      return Ok();
     default:
       return OneOf(t, kBitAnd, kBitOr, kBitXor)
                  ? ApplyBit(EnsureCold(), t, value)
@@ -1054,13 +1026,13 @@ Status Acc::TryApplyCore(const Value& value, const std::vector<Value>& trailing,
                  ? TryElementwiseApply(value)
              : OneOf(t, kPercentileCont, kPercentileDisc)
                  ? ApplyPercentile(EnsureCold(), t == kPercentileDisc,
-                                   expression->RespectNulls(), value, trailing,
-                                   order_keys)
+                                   expression->RespectNulls(), value,
+                                   trailing_values, order_keys)
              : OneOf(t, kHllInit, kKllInitInt64, kKllInitUint64, kKllInitDouble)
-                 ? SketchAdd(value, trailing)
+                 ? SketchAdd(value, trailing_values)
              : OneOf(t, kHllMerge, kHllMergePartial, kKllMergePartial)
                  ? TrySketchMerge(value)
-                 : ApplyStat(EnsureCold(), count, t, value, trailing);
+                 : ApplyStat(EnsureCold(), count, t, value, trailing_values);
   }
 }
 
@@ -1103,32 +1075,33 @@ Status Acc::TryElementwiseApply(const Value& arr) {
     }
     ++lane.count;
   }
-  return Status::kSuccess;
+  return Ok();
 }
 
-Status Acc::TryRecordQuantileParam(const std::vector<Value>& trailing) {
-  if (trailing.empty()) {
+Status Acc::TryRecordQuantileParam(const VV& trailing_values) {
+  if (trailing_values.empty()) {
     return InvalidArg("APPROX_QUANTILES requires two arguments");
   }
   int64_t n = 0;
-  RETURN_IF_FAIL(ParseApproxBound(trailing[0], "APPROX_QUANTILES", true, &n));
+  RETURN_IF_FAIL(
+      ParseApproxBound(trailing_values[0], "APPROX_QUANTILES", true, &n));
   EnsureCold().limit_arg_ = n;
-  return Status::kSuccess;
+  return Ok();
 }
 
-Status Acc::TryRecordLimitParam(const std::vector<Value>& trailing) {
-  if (trailing.empty()) {
-    return Status::kSuccess;
+Status Acc::TryRecordLimitParam(const VV& trailing_values) {
+  if (trailing_values.empty()) {
+    return Ok();
   }
   int64_t n = 0;
   const char* fn = expression->GetType() == kApproxTopSum ? "APPROX_TOP_SUM"
                                                           : "APPROX_TOP_COUNT";
-  RETURN_IF_FAIL(ParseApproxBound(trailing.back(), fn, false, &n));
+  RETURN_IF_FAIL(ParseApproxBound(trailing_values.back(), fn, false, &n));
   EnsureCold().limit_arg_ = n;
-  return Status::kSuccess;
+  return Ok();
 }
 
-bool DecodeSketch(std::string_view bytes, int* typecode, int64_t* precision,
+bool DecodeSketch(SV bytes, int* typecode, int64_t* precision,
                   std::vector<std::string>* entries) {
   if (bytes.size() % 2 != 0 || bytes.size() < 44) {
     return false;
@@ -1143,14 +1116,14 @@ bool DecodeSketch(std::string_view bytes, int* typecode, int64_t* precision,
     }
     raw[i / 2] = static_cast<char>(byte);
   }
-  std::string_view sv(raw);
+  SV sv(raw);
   if (!sv.starts_with(kSketchMagic)) {
     return false;
   }
   sv.remove_prefix(kSketchMagic.size());
   uint8_t tc = 0;
   uint64_t p_le = 0, cnt_le = 0;
-  if (ReadPods(&sv, &tc, &p_le, &cnt_le) != Status::kSuccess) {
+  if (ReadPods(&sv, &tc, &p_le, &cnt_le) != Ok()) {
     return false;
   }
   *typecode = tc;
@@ -1160,8 +1133,7 @@ bool DecodeSketch(std::string_view bytes, int* typecode, int64_t* precision,
   entries->reserve(static_cast<size_t>(std::min<uint64_t>(cnt, 1U << 20)));
   for (uint64_t i = 0; i < cnt; ++i) {
     uint32_t len_le = 0;
-    if (ReadPods(&sv, &len_le) != Status::kSuccess ||
-        le32toh(len_le) > sv.size()) {
+    if (ReadPods(&sv, &len_le) != Ok() || le32toh(len_le) > sv.size()) {
       return false;
     }
     const uint32_t len = le32toh(len_le);
@@ -1184,7 +1156,7 @@ StatusOr<Value> TryExtractSketchQuantilesStatic(const Value& sketch,
   if (!DecodeSketch(SketchBytesOf(sketch), &tc, &prec, &entries)) {
     return InvalidArg("Invalid or incompatible sketch");
   }
-  std::vector<Value> values;
+  VV values;
   values.reserve(entries.size());
   for (std::string& e : entries) {
     values.push_back(OneOf(tc, 1, 2) ? Value(UnpackPod<int64_t>(e))
@@ -1194,7 +1166,7 @@ StatusOr<Value> TryExtractSketchQuantilesStatic(const Value& sketch,
   }
   std::sort(values.begin(), values.end(), OrderByLess);
   const auto n = static_cast<int64_t>(values.size());
-  std::vector<Value> picked;
+  VV picked;
   picked.reserve(static_cast<size_t>(number) + 1);
   for (int64_t i = 0; i <= number; ++i) {
     picked.push_back(n == 0 ? Value()
@@ -1268,22 +1240,16 @@ void ApproxQuantilesKll::Add(const Value& value) {
   if (!value.IsNull()) {
     first_non_null_type = saw_non_null ? first_non_null_type : value.type;
     saw_non_null = true;
-    const std::string_view s =
-        value.type == kVarChar ? value.value.varchar_value : std::string_view{};
+    const SV s = value.type == kVarChar ? value.value.varchar_value : SV{};
     all_bool_text =
         all_bool_text && value.type == kVarChar && OneOf(s, "true", "false");
     saw_timestamp_text =
-        saw_timestamp_text ||
-        (s.size() >= 20 && s[4] == '-' && s[7] == '-' && s[10] == ' ' &&
-         s.find('+', 19) != std::string_view::npos);
+        saw_timestamp_text || (s.size() >= 20 && s[4] == '-' && s[7] == '-' &&
+                               s[10] == ' ' && s.find('+', 19) != SV::npos);
   }
   EnsureKllLevels(*this, 1);
   levels[0].push_back(value);
-  for (size_t h = 0; h < levels.size() &&
-                     levels[h].size() >= KllLevelCapacity(h, levels.size());
-       ++h) {
-    CompactLevel(h);
-  }
+  CompactKllOverflow(*this);
 }
 
 void ApproxQuantilesKll::Merge(const ApproxQuantilesKll& other) {
@@ -1306,17 +1272,13 @@ void ApproxQuantilesKll::Merge(const ApproxQuantilesKll& other) {
     levels[h].insert(levels[h].end(), other.levels[h].begin(),
                      other.levels[h].end());
   }
-  for (size_t h = 0; h < levels.size(); ++h) {
-    while (levels[h].size() >= KllLevelCapacity(h, levels.size())) {
-      CompactLevel(h);
-    }
-  }
+  CompactKllOverflow(*this);
 }
 
 void ApproxQuantilesKll::CompactLevel(size_t level) {
   // Grow before taking `cur` so reallocating `levels` cannot dangle it.
   EnsureKllLevels(*this, level + 2);
-  std::vector<Value>& cur = levels[level];
+  VV& cur = levels[level];
   std::sort(cur.begin(), cur.end(), OrderByLess);
   const size_t compact_n = cur.size() & ~size_t{1};
   const size_t off = level_parity[level] & 1U;
@@ -1338,8 +1300,9 @@ size_t ApproxQuantilesKll::RetainedItems() const noexcept {
   return n;
 }
 
-std::vector<Value> ApproxQuantilesKll::ExtractQuantiles(int64_t nq) const {
-  if (total_count == 0 || nq <= 0) {
+std::vector<Value> ApproxQuantilesKll::ExtractQuantiles(
+    int64_t num_quantiles) const {
+  if (total_count == 0 || num_quantiles <= 0) {
     return {};
   }
   std::vector<std::pair<const Value*, uint64_t>> items;
@@ -1357,12 +1320,12 @@ std::vector<Value> ApproxQuantilesKll::ExtractQuantiles(int64_t nq) const {
   for (auto& [val, w] : items) {
     w = (acc += w);
   }
-  std::vector<Value> picked;
-  picked.reserve(static_cast<size_t>(nq) + 1);
+  VV picked;
+  picked.reserve(static_cast<size_t>(num_quantiles) + 1);
   picked.push_back(min_val);
-  for (int64_t i = 1; i < nq; ++i) {
+  for (int64_t i = 1; i < num_quantiles; ++i) {
     const uint64_t target =
-        (static_cast<uint64_t>(i) * acc) / static_cast<uint64_t>(nq);
+        (static_cast<uint64_t>(i) * acc) / static_cast<uint64_t>(num_quantiles);
     const auto it = std::upper_bound(
         items.begin(), items.end(), target,
         [](uint64_t t, const auto& wv) { return t < wv.second; });
@@ -1381,17 +1344,14 @@ std::string ApproxQuantilesKll::InferElementTypeName() const {
              : "INT64";
 }
 
-Status Acc::SketchAdd(const Value& value, const std::vector<Value>& trailing) {
-  const AggregationType t = expression->GetType();
-  if (!OneOf(t, kHllInit, kKllInitInt64, kKllInitUint64, kKllInitDouble)) {
-    return Status::kSuccess;
-  }
+Status Acc::SketchAdd(const Value& value, const VV& trailing_values) {
+  const AT t = expression->GetType();
   ColdState& cold = EnsureCold();
-  if (!trailing.empty()) {
-    const Value& prec = trailing[0];
+  if (!trailing_values.empty()) {
+    const Value& prec = trailing_values[0];
     if (prec.IsNull()) {
       cold.saw_null_param_ = true;
-      return Status::kSuccess;
+      return Ok();
     }
     if (prec.type != kInt64) {
       return InvalidArg("KLL/HLL precision must be an INT64");
@@ -1423,7 +1383,7 @@ Status Acc::SketchAdd(const Value& value, const std::vector<Value>& trailing) {
                          : v.value.int_value)
       : tc == 6 ? PackPod(v.type == kDate ? v.DateDays() : v.value.int_value)
                 : SketchBytesOf(v));
-  return Status::kSuccess;
+  return Ok();
 }
 
 Status Acc::TrySketchMerge(const Value& sketch_bytes) {
@@ -1439,10 +1399,10 @@ Status Acc::TrySketchMerge(const Value& sketch_bytes) {
   }
   cold.sketch_type_ = tc;
   cold.sketch_precision_ = std::max(cold.sketch_precision_, prec);
-  for (std::string& e : entries) {
-    cold.sketch_values_.push_back(std::move(e));
-  }
-  return Status::kSuccess;
+  cold.sketch_values_.insert(cold.sketch_values_.end(),
+                             std::make_move_iterator(entries.begin()),
+                             std::make_move_iterator(entries.end()));
+  return Ok();
 }
 
 Value Acc::FinishSketch(bool extract_count) const {
@@ -1475,13 +1435,13 @@ bool Acc::IsDone() const {
 
 Status Acc::Add(AggregateInput input) {
   if (IsDone()) {
-    return Status::kSuccess;
+    return Ok();
   }
   if (!cold_ || !cold_->buffer_) {
     return TryApplyCore(input.value, input.trailing_values, input.order_keys);
   }
   cold_->buffer_->push_back(std::move(input));
-  return Status::kSuccess;
+  return Ok();
 }
 
 size_t Acc::DistinctIntCount() const {
@@ -1527,7 +1487,7 @@ bool Acc::InsertDistinctValue(Value canonical) {
 }
 
 bool Acc::CanMerge() const {
-  const AggregationType t = expression->GetType();
+  const AT t = expression->GetType();
   return (!cold_ || !cold_->buffer_) && !expression->NeedsGroupContext() &&
          OneOf(t, kCount, kSum, kAvg, kMin, kMax, kApproxCountDistinct,
                kApproxQuantiles) &&
@@ -1535,13 +1495,13 @@ bool Acc::CanMerge() const {
 }
 
 Status Acc::Merge(const Acc& other) {
-  const AggregationType t = expression->GetType();
+  const AT t = expression->GetType();
   if (t == kApproxCountDistinct) {
     if (other.cold_ && other.cold_->approx_distinct_) {
       EnsurePtr(EnsureCold().approx_distinct_)
           .Merge(*other.cold_->approx_distinct_);
     }
-    return Status::kSuccess;
+    return Ok();
   }
   if (t == kApproxQuantiles) {
     if (other.cold_ && other.cold_->limit_arg_) {
@@ -1556,12 +1516,12 @@ Status Acc::Merge(const Acc& other) {
       EnsurePtr(EnsureCold().approx_quantiles_)
           .Merge(*other.cold_->approx_quantiles_);
     }
-    return Status::kSuccess;
+    return Ok();
   }
   if (t == kCount) {
     if (!expression->Distinct()) {
       count += other.count;
-      return Status::kSuccess;
+      return Ok();
     }
     if (other.distinct_values_) {
       const auto& dv = *other.distinct_values_;
@@ -1572,7 +1532,7 @@ Status Acc::Merge(const Acc& other) {
                     other.inline_distinct_int_count,
                     [&](int64_t raw) { InsertDistinctInt(raw); });
     count = static_cast<int64_t>(DistinctIntCount() + DistinctValueCount());
-    return Status::kSuccess;
+    return Ok();
   }
   return OneOf(t, kSum, kAvg) ? MergeSumAvg(*this, other, t == kAvg)
                               : MergeExtreme(*this, t == kMin, other.count,
@@ -1593,7 +1553,7 @@ Status Acc::SerializePartialState(std::string* dst) const {
   }
   if (OneOf(core_type_, kCount, kCountIf)) {
     AppendPods(dst, count);
-    return Status::kSuccess;
+    return Ok();
   }
   if (OneOf(core_type_, kSum, kAvg)) {
     const auto flags = static_cast<uint8_t>(
@@ -1604,14 +1564,14 @@ Status Acc::SerializePartialState(std::string* dst) const {
       AppendPods(dst, numeric_total.RawHi(), numeric_total.RawLo(),
                  numeric_total.Scale());
     }
-    return Status::kSuccess;
+    return Ok();
   }
   if (OneOf(core_type_, kBitAnd, kBitOr, kBitXor)) {
     const bool saw = cold_ && cold_->bit_acc_.has_value();
     const bool uns = cold_ && cold_->bit_is_uint64_;
     AppendPods(dst, cold_ ? cold_->bit_acc_.value_or(0) : int64_t{0},
                static_cast<uint8_t>((saw ? 1U : 0U) | (uns ? 2U : 0U)));
-    return Status::kSuccess;
+    return Ok();
   }
   if (OneOf(core_type_, kMin, kMax)) {
     AppendPods(dst, count, static_cast<uint8_t>(saw_nan_ ? 1U : 0U));
@@ -1621,12 +1581,11 @@ Status Acc::SerializePartialState(std::string* dst) const {
   return EncodeSpillValue(extreme, dst);
 }
 
-Status Acc::MergeSerializedPartialState(std::string_view* src) {
+Status Acc::MergeSerializedPartialState(SV* src) {
   return MergeSerializedPartialState(src, AnalyzeShape(expression, nullptr));
 }
 
-Status Acc::MergeSerializedPartialState(std::string_view* src,
-                                        const Shape& shape) {
+Status Acc::MergeSerializedPartialState(SV* src, const Shape& shape) {
   if (src == nullptr || !CanSerializePartial()) {
     return InvalidArg("aggregate cannot merge serialized partial state");
   }
@@ -1634,7 +1593,7 @@ Status Acc::MergeSerializedPartialState(std::string_view* src,
     int64_t rhs_cnt = 0;
     RETURN_IF_FAIL(ReadPods(src, &rhs_cnt));
     count += rhs_cnt;
-    return Status::kSuccess;
+    return Ok();
   }
   if (OneOf(core_type_, kSum, kAvg)) {
     Acc tmp(expression, shape);
@@ -1659,7 +1618,7 @@ Status Acc::MergeSerializedPartialState(std::string_view* src,
     uint8_t flags = 0;
     RETURN_IF_FAIL(ReadPods(src, &rhs_acc, &flags));
     return (flags & 1U) == 0U
-               ? Status::kSuccess
+               ? Ok()
                : Add((flags & 2U) != 0U ? Value(rhs_acc).WithUnsigned()
                                         : Value(rhs_acc));
   }
@@ -1680,29 +1639,29 @@ Status Acc::MergeSerializedPartialState(std::string_view* src,
       extreme = std::move(rhs_val);
       EnsureCold().saw_any_ = true;
     }
-    return Status::kSuccess;
+    return Ok();
   }
-  return rhs_val.IsNull() ? Status::kSuccess : Add(rhs_val);
+  return rhs_val.IsNull() ? Ok() : Add(rhs_val);
 }
 
 Status Acc::Add(const Value& value) {
   if (IsDone()) {
-    return Status::kSuccess;
+    return Ok();
   }
   if (cold_ && cold_->buffer_) {
     cold_->buffer_->emplace_back().value = value;
-    return Status::kSuccess;
+    return Ok();
   }
   if (core_type_ == kCount && !distinct_mode_) {
     count += value.IsNull() ? 0 : 1;
-    return Status::kSuccess;
+    return Ok();
   }
   if (core_type_ == kSum && !distinct_mode_ && !sum_is_uint64 &&
       !total_is_numeric && value.type == kInt64 && !value.IsNull() &&
       !value.IsUnsigned()) {
     RETURN_IF_FAIL(AddCheckedIntSum(*this, value.value.int_value));
     ++count;
-    return Status::kSuccess;
+    return Ok();
   }
   return TryApplyCore(value);
 }
@@ -1727,7 +1686,7 @@ StatusOr<Value> Acc::TryFinish() {
     if (!expression->InnerOrderBy().empty()) {
       SortBufferedRows(rows, expression->InnerOrderBy());
     }
-    const AggregationType at = expression->GetType();
+    const AT at = expression->GetType();
     const bool limited = expression->InnerLimit().has_value() &&
                          OneOf(at, kArrayAgg, kStringAgg, kArrayConcatAgg);
     const size_t limit = expression->InnerLimit().value_or(0);
@@ -1750,7 +1709,7 @@ StatusOr<Value> Acc::TryFinish() {
     cold_->buffer_.reset();
   }
 
-  const AggregationType t = expression->GetType();
+  const AT t = expression->GetType();
   if (OneOf(t, kAvg, kSum)) {
     if (count == 0) {
       return Value();

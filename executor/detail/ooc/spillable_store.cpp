@@ -3,8 +3,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <new>
-#include <stdexcept>
 #include <utility>
 
 #include "common/container_util.hpp"
@@ -15,6 +13,29 @@
 #include "type/row_block_codec.hpp"
 
 namespace tinylamb {
+namespace {
+
+void ReleaseIfHeld(std::optional<QueryMemoryGrant::LocalBatchCache>* cache,
+                   size_t bytes) noexcept {
+  if (bytes > 0 && cache->has_value()) {
+    (*cache)->Release(bytes);
+  }
+}
+
+void SyncVecCapCharge(std::optional<QueryMemoryGrant::LocalBatchCache>* cache,
+                      const std::vector<DataChunk>& chunks,
+                      size_t* reserved) noexcept {
+  if (!cache->has_value()) {
+    return;
+  }
+  const size_t actual_cap = chunks.capacity() * sizeof(DataChunk);
+  if (*reserved > actual_cap) {
+    (*cache)->Release(*reserved - actual_cap);
+    *reserved = actual_cap;
+  }
+}
+
+}  // namespace
 
 SpillableStore::SpillableStore(Options options)
     : options_(options),
@@ -50,12 +71,6 @@ size_t SpillableStore::EffectiveBudgetBytes() const noexcept {
 
 size_t SpillableStore::EffectiveIoBufferBytes() const noexcept {
   const size_t budget = EffectiveBudgetBytes();
-  // EffectiveBudgetBytes() already folds in the grant's operator budget. When
-  // there is a budget, clamp the buffer to a quarter of it (4 KiB floor) so it
-  // cannot grow the reserved footprint. With no budget the caller has
-  // explicitly opted out of reservation accounting, so honor io_buffer_bytes
-  // as given: silently capping an explicit tuning value would only regress
-  // sequential spill throughput.
   if (budget > 0) {
     return std::min(options_.io_buffer_bytes,
                     std::max<size_t>(4096, budget / 4));
@@ -73,14 +88,10 @@ size_t SpillableStore::StagingFlushBytes() const noexcept {
 
 Status SpillableStore::FlushStagingChunk() {
   if (staging_chunk_.Empty()) {
-    if (staging_reserved_bytes_ > 0 && grant_cache_.has_value()) {
-      grant_cache_->Release(staging_reserved_bytes_);
-      staging_reserved_bytes_ = 0;
-    }
+    ReleaseIfHeld(&grant_cache_, staging_reserved_bytes_);
+    staging_reserved_bytes_ = 0;
     return Status::kSuccess;
   }
-  // Transfer the existing charge along with the staged rows. On I/O failure
-  // both still belong to staging and an independent consumer cannot take it.
   RETURN_IF_FAIL(
       AppendReadyChunk(std::move(staging_chunk_), staging_reserved_bytes_));
   staging_chunk_.Reset();
@@ -98,15 +109,7 @@ Status SpillableStore::SpillChunk(const DataChunk& chunk) {
   Status st = WriteDataChunk(writer_.get(), chunk, &scratch_codec_,
                              StagingFlushBytes());
   if (st != Status::kSuccess) {
-    // Release scratch capacity on failed spill so transient frame allocation
-    // does not leave residual uncharged or inflated reservation across retries.
     ReleaseCodecScratch();
-    // Abort the segment so no half-built file leaks on disk. If nothing had
-    // been written to the segment yet (empty transition followed by first-chunk
-    // failure), revert spilled_ so the caller can cleanly retry (e.g. a failed
-    // staging flush that still retains its staged rows and charge). Once prior
-    // chunks were already written, retrying into the same segment would risk
-    // corrupting it, so latch failure_status_ and release all pinned grant.
     writer_->Abort();
     writer_.reset();
     if (before == 0 && spilled_bytes_ == 0) {
@@ -131,9 +134,7 @@ Status SpillableStore::SpillChunk(const DataChunk& chunk) {
 
 void SpillableStore::ReleaseCodecScratch() noexcept {
   std::string().swap(scratch_codec_);
-  if (grant_cache_.has_value() && scratch_reserved_bytes_ > 0) {
-    grant_cache_->Release(scratch_reserved_bytes_);
-  }
+  ReleaseIfHeld(&grant_cache_, scratch_reserved_bytes_);
   scratch_reserved_bytes_ = 0;
 }
 
@@ -147,12 +148,7 @@ void SpillableStore::SyncCodecScratchCharge() noexcept {
     if (grant_cache_->Reserve(delta)) {
       scratch_reserved_bytes_ += delta;
     } else {
-      // Drop oversized scratch capacity when grant cannot back it.
-      std::string().swap(scratch_codec_);
-      if (scratch_reserved_bytes_ > 0) {
-        grant_cache_->Release(scratch_reserved_bytes_);
-        scratch_reserved_bytes_ = 0;
-      }
+      ReleaseCodecScratch();
     }
   } else if (scratch_reserved_bytes_ > cap) {
     grant_cache_->Release(scratch_reserved_bytes_ - cap);
@@ -181,43 +177,34 @@ Status SpillableStore::TransitionToSpill() {
   }
   auto writer = std::make_unique<SpillSegmentWriter>(options_.spill_store,
                                                      EffectiveIoBufferBytes());
-  // Every failure path below leaves mem_chunks_ intact and spilled_ false, so
-  // the caller may retry. Abort the half-built segment explicitly on each of
-  // them instead of relying on the local unique_ptr's destructor: the writer
-  // drops the same segment either way, but making it explicit keeps the
-  // cleanup contract true for every I/O boundary, not just Flush().
-  Status opened = writer->EnsureOpen();
-  if (opened != Status::kSuccess) {
+  auto abort_writer = [&](Status st) {
+    ReleaseCodecScratch();
     writer->Abort();
-    return opened;
+    return st;
+  };
+  if (Status st = writer->EnsureOpen(); !st.ok()) {
+    writer->Abort();
+    return st;
   }
   for (size_t i = 0; i < mem_chunks_.size(); ++i) {
     if ((i & 15U) == 0) {
-      if (const Status cancel_st = Transaction::CheckThreadStatementTimeout();
-          !cancel_st.ok()) {
-        ReleaseCodecScratch();
-        writer->Abort();
-        return cancel_st;
+      if (Status cancel = Transaction::CheckThreadStatementTimeout();
+          !cancel.ok()) {
+        return abort_writer(cancel);
       }
     }
     const Status st = WriteDataChunk(writer.get(), mem_chunks_[i],
                                      &scratch_codec_, StagingFlushBytes());
-    if (st != Status::kSuccess) {
-      ReleaseCodecScratch();
-      writer->Abort();
-      return st;
+    if (!st.ok()) {
+      return abort_writer(st);
     }
     TrimCodecScratch();
   }
-  Status flush = writer->Flush();
-  if (flush != Status::kSuccess) {
-    ReleaseCodecScratch();
-    writer->Abort();
-    return flush;
+  if (Status flush = writer->Flush(); !flush.ok()) {
+    return abort_writer(flush);
   }
   spilled_bytes_ += writer->BytesWritten();
   writer_ = std::move(writer);
-  // Swap with an empty vector to release capacity without allocating.
   std::vector<DataChunk>().swap(mem_chunks_);
   if (grant_cache_.has_value()) {
     if (staging_reserved_bytes_ == 0 && scratch_reserved_bytes_ == 0) {
@@ -242,10 +229,8 @@ Status SpillableStore::ForceSpill() {
     }
     return Status::kSuccess;
   }
-  if (!spilled_) {
-    if (!mem_chunks_.empty() || !staging_chunk_.Empty()) {
-      RETURN_IF_FAIL(TransitionToSpill());
-    }
+  if (!spilled_ && (!mem_chunks_.empty() || !staging_chunk_.Empty())) {
+    RETURN_IF_FAIL(TransitionToSpill());
   }
   if (!staging_chunk_.Empty()) {
     RETURN_IF_FAIL(FlushStagingChunk());
@@ -266,12 +251,9 @@ Status SpillableStore::AppendChunkImpl(ChunkRef&& chunk) {
                        "cannot append to sealed SpillableStore");
   }
   if (chunk.Empty()) {
-    // A zero-row batch carries no rows: do not flush staging or trigger a
-    // spill just because the pipeline produced an empty chunk after a filter.
     return Status::kSuccess;
   }
   RETURN_IF_FAIL(FlushStagingChunk());
-
   return AppendReadyChunk(std::forward<ChunkRef>(chunk), 0);
 }
 
@@ -280,9 +262,7 @@ Status SpillableStore::AppendReadyChunk(ChunkRef&& chunk, size_t reserved) {
   const size_t chunk_rows = chunk.Size();
   if (spilled_) {
     RETURN_IF_FAIL(SpillChunk(chunk));
-    if (grant_cache_) {
-      grant_cache_->Release(reserved);
-    }
+    ReleaseIfHeld(&grant_cache_, reserved);
     total_rows_ += chunk_rows;
     return Status::kSuccess;
   }
@@ -292,24 +272,22 @@ Status SpillableStore::AppendReadyChunk(ChunkRef&& chunk, size_t reserved) {
   const bool arbiter_spill = options_.grant != nullptr &&
                              options_.grant->SpillRequested() &&
                              options_.spill_store != nullptr;
-  bool need_spill = options_.force_spill ||
-                    ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
-                    arbiter_spill;
   const size_t resident_limit =
       budget == 0 ? std::numeric_limits<size_t>::max() : budget;
+  bool need_spill =
+      options_.force_spill ||
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled() || arbiter_spill ||
+      (chunk_bytes > resident_limit - std::min(mem_bytes_, resident_limit));
+
   size_t vec_cap_delta = 0;
   if (mem_chunks_.size() + 1 > mem_chunks_.capacity()) {
     const size_t doubled =
         mem_chunks_.capacity() > 0 ? mem_chunks_.capacity() * 2 : size_t{1};
-    const size_t next_cap = std::max(mem_chunks_.size() + 1, doubled);
-    const size_t next_cap_bytes = next_cap * sizeof(DataChunk);
+    const size_t next_cap_bytes =
+        std::max(mem_chunks_.size() + 1, doubled) * sizeof(DataChunk);
     if (next_cap_bytes > mem_chunks_cap_reserved_bytes_) {
       vec_cap_delta = next_cap_bytes - mem_chunks_cap_reserved_bytes_;
     }
-  }
-  if (!need_spill &&
-      chunk_bytes > resident_limit - std::min(mem_bytes_, resident_limit)) {
-    need_spill = true;
   }
   const size_t extra = chunk_bytes - std::min(reserved, chunk_bytes);
   size_t extra_reserved = 0;
@@ -327,26 +305,16 @@ Status SpillableStore::AppendReadyChunk(ChunkRef&& chunk, size_t reserved) {
   }
 
   if (need_spill) {
-    if (grant_cache_ && vec_cap_delta > 0 && extra_reserved > 0) {
-      // TransitionToSpill releases mem_chunks_cap_reserved_bytes_, so reset
-      // extra_reserved handling cleanly if TransitionToSpill fails.
-    }
     Status transition = TransitionToSpill();
-    if (transition != Status::kSuccess) {
-      if (grant_cache_ && extra_reserved > 0) {
-        grant_cache_->Release(extra_reserved);
-      }
+    if (!transition.ok()) {
+      ReleaseIfHeld(&grant_cache_, extra_reserved);
       return transition;
     }
     Status spilled = SpillChunk(chunk);
-    if (spilled != Status::kSuccess) {
-      if (grant_cache_) {
-        if (failure_status_ != Status::kSuccess) {
-          grant_cache_->Release(reserved + extra_reserved);
-        } else if (extra_reserved > 0) {
-          grant_cache_->Release(extra_reserved);
-        }
-      }
+    if (!spilled.ok()) {
+      ReleaseIfHeld(&grant_cache_, failure_status_ != Status::kSuccess
+                                       ? (reserved + extra_reserved)
+                                       : extra_reserved);
       return spilled;
     }
     if (grant_cache_) {
@@ -360,37 +328,24 @@ Status SpillableStore::AppendReadyChunk(ChunkRef&& chunk, size_t reserved) {
     return Status::kSuccess;
   }
 
-  const Status push_st = RunAllocSafeWithRollback(
+  Status push_st = RunAllocSafeWithRollback(
       [&]() -> Status {
         ReserveGeometric(mem_chunks_, 1);
         mem_chunks_.push_back(std::forward<ChunkRef>(chunk));
         return Status::kSuccess;
       },
       [&]() noexcept {
-        if (grant_cache_) {
-          if (extra_reserved > 0) {
-            grant_cache_->Release(extra_reserved);
-          }
-          const size_t actual_cap = mem_chunks_.capacity() * sizeof(DataChunk);
-          if (mem_chunks_cap_reserved_bytes_ > actual_cap) {
-            grant_cache_->Release(mem_chunks_cap_reserved_bytes_ - actual_cap);
-            mem_chunks_cap_reserved_bytes_ = actual_cap;
-          }
-        }
+        ReleaseIfHeld(&grant_cache_, extra_reserved);
+        SyncVecCapCharge(&grant_cache_, mem_chunks_,
+                         &mem_chunks_cap_reserved_bytes_);
       },
       "spillable store chunk buffer allocation failed");
   if (!push_st.ok()) {
     return push_st;
   }
-  if (grant_cache_) {
-    const size_t actual_cap = mem_chunks_.capacity() * sizeof(DataChunk);
-    if (mem_chunks_cap_reserved_bytes_ > actual_cap) {
-      grant_cache_->Release(mem_chunks_cap_reserved_bytes_ - actual_cap);
-      mem_chunks_cap_reserved_bytes_ = actual_cap;
-    }
-  }
-  if (grant_cache_ && reserved > chunk_bytes) {
-    grant_cache_->Release(reserved - chunk_bytes);
+  SyncVecCapCharge(&grant_cache_, mem_chunks_, &mem_chunks_cap_reserved_bytes_);
+  if (reserved > chunk_bytes) {
+    ReleaseIfHeld(&grant_cache_, reserved - chunk_bytes);
   }
   mem_bytes_ += chunk_bytes;
   peak_mem_bytes_ = std::max(peak_mem_bytes_, mem_bytes_);
@@ -437,8 +392,6 @@ Status SpillableStore::AppendRow(const Row& row, RowPosition pos) {
               if (!spilled_) {
                 RETURN_IF_FAIL(TransitionToSpill());
               }
-              // A row larger than the available grant must still be spillable.
-              // Do not retain it uncharged in the staging buffer between calls.
               DataChunk single;
               single.Append(row, pos);
               RETURN_IF_FAIL(SpillChunk(single));
@@ -453,21 +406,13 @@ Status SpillableStore::AppendRow(const Row& row, RowPosition pos) {
               staging_chunk_.Append(row, pos);
               return Status::kSuccess;
             },
-            [&]() noexcept {
-              if (reserved_for_row > 0 && grant_cache_.has_value()) {
-                grant_cache_->Release(reserved_for_row);
-              }
-            },
+            [&]() noexcept { ReleaseIfHeld(&grant_cache_, reserved_for_row); },
             "SpillableStore staging append out of memory"));
         staging_reserved_bytes_ += reserved_for_row;
         staging_bytes_ += row_bytes;
         const size_t budget = EffectiveBudgetBytes();
-        const size_t staging_cap =
-            budget > 0 ? std::max<size_t>(
-                             4096, std::min<size_t>(budget / 4, 256ULL << 10))
-                       : (256ULL << 10);
         if (staging_chunk_.Size() >= kDefaultVectorSize ||
-            staging_bytes_ >= staging_cap ||
+            staging_bytes_ >= StagingFlushBytes() ||
             (!spilled_ && budget > 0 &&
              staging_bytes_ >= budget - std::min(mem_bytes_, budget))) {
           RETURN_IF_FAIL(FlushStagingChunk());
@@ -524,9 +469,6 @@ Status SpillableStore::ResetCursor() {
   reader_.reset();
   ReleaseCodecScratch();
   if (spilled_ && segment_id_ != kInvalidSpillSegmentId) {
-    // The reader stores a raw SpillStore pointer. Check the liveness token
-    // captured at construction before handing it that pointer, otherwise a
-    // SpillStore destroyed ahead of this SpillableStore would be dereferenced.
     if (options_.spill_store == nullptr || spill_store_alive_.expired()) {
       return StatusError(
           StatusCode::kInvalidArgument,
@@ -541,12 +483,11 @@ Status SpillableStore::ResetCursor() {
 }
 
 StatusOr<bool> SpillableStore::NextChunk(DataChunk* chunk_out) {
-  if (failure_status_ != Status::kSuccess) {
-    return failure_status_;
-  }
-  if (chunk_out == nullptr) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "null chunk_out in SpillableStore::NextChunk");
+  if (failure_status_ != Status::kSuccess || chunk_out == nullptr) {
+    return failure_status_ != Status::kSuccess
+               ? failure_status_
+               : StatusError(StatusCode::kInvalidArgument,
+                             "null chunk_out in SpillableStore::NextChunk");
   }
   return RunAllocSafe(
       [&]() -> StatusOr<bool> {
@@ -561,10 +502,7 @@ StatusOr<bool> SpillableStore::NextChunk(DataChunk* chunk_out) {
             chunk_out->Reset();
             return false;
           }
-          // Copy, not move: ResetCursor() explicitly supports repeated
-          // sequential scans over the in-memory chunks.
-          *chunk_out = mem_chunks_[mem_cursor_idx_];
-          ++mem_cursor_idx_;
+          *chunk_out = mem_chunks_[mem_cursor_idx_++];
           return true;
         }
         if (reader_ == nullptr) {
@@ -585,12 +523,11 @@ StatusOr<bool> SpillableStore::NextChunk(DataChunk* chunk_out) {
 }
 
 StatusOr<bool> SpillableStore::NextChunkMove(DataChunk* chunk_out) {
-  if (failure_status_ != Status::kSuccess) {
-    return failure_status_;
-  }
-  if (chunk_out == nullptr) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "null chunk_out in SpillableStore::NextChunkMove");
+  if (failure_status_ != Status::kSuccess || chunk_out == nullptr) {
+    return failure_status_ != Status::kSuccess
+               ? failure_status_
+               : StatusError(StatusCode::kInvalidArgument,
+                             "null chunk_out in SpillableStore::NextChunkMove");
   }
   return RunAllocSafe(
       [&]() -> StatusOr<bool> {
@@ -609,17 +546,14 @@ StatusOr<bool> SpillableStore::NextChunkMove(DataChunk* chunk_out) {
           mem_chunks_[mem_cursor_idx_] = DataChunk{};
           moved_consumed_ = true;
           ++mem_cursor_idx_;
-          const size_t freed = EstimateChunkMemoryBytes(*chunk_out);
-          const size_t drop = std::min(freed, mem_bytes_);
+          const size_t drop =
+              std::min(EstimateChunkMemoryBytes(*chunk_out), mem_bytes_);
           mem_bytes_ -= drop;
-          if (grant_cache_.has_value() && drop > 0) {
-            grant_cache_->Release(drop);
-          }
+          ReleaseIfHeld(&grant_cache_, drop);
           if (mem_cursor_idx_ >= mem_chunks_.size()) {
             std::vector<DataChunk>().swap(mem_chunks_);
-            if (grant_cache_.has_value() &&
-                mem_chunks_cap_reserved_bytes_ > 0) {
-              grant_cache_->Release(mem_chunks_cap_reserved_bytes_);
+            if (grant_cache_.has_value()) {
+              ReleaseIfHeld(&grant_cache_, mem_chunks_cap_reserved_bytes_);
               grant_cache_->FlushUnusedCache();
             }
             mem_chunks_cap_reserved_bytes_ = 0;
@@ -651,8 +585,7 @@ StatusOr<bool> SpillableStore::NextChunkView(const DataChunk** chunk_out,
       *chunk_out = nullptr;
       return false;
     }
-    *chunk_out = &mem_chunks_[mem_cursor_idx_];
-    ++mem_cursor_idx_;
+    *chunk_out = &mem_chunks_[mem_cursor_idx_++];
     return true;
   }
   ASSIGN_OR_RETURN(bool, got, NextChunk(spill_scratch));
@@ -696,11 +629,6 @@ StatusOr<bool> SpillableStore::NextRow(Row* row_out, RowPosition* pos_out) {
 
 void SpillableStore::Reset() noexcept {
   reader_.reset();
-  // Ownership of the spill segment lives in exactly one place: the in-flight
-  // writer before Seal(), or segment_id_ afterwards (Seal() transfers the id
-  // and resets writer_). Capture and clear the member id first so the release
-  // below cannot target the same segment twice even if a Finish()-ed writer
-  // is still around -- Abort() is a no-op once finished_ is set.
   const SpillSegmentId owned = segment_id_;
   segment_id_ = kInvalidSpillSegmentId;
   if (writer_ != nullptr) {
@@ -709,9 +637,6 @@ void SpillableStore::Reset() noexcept {
   }
   SpillStore::DropSegmentIfAlive(options_.spill_store, spill_store_alive_,
                                  owned);
-  // clear() alone keeps the high-water capacity resident (and uncharged once
-  // the grant is released below). Swap with an empty container so a later
-  // reuse under a small budget starts from a genuinely small footprint.
   std::vector<DataChunk>().swap(mem_chunks_);
   staging_chunk_.Reset();
   active_read_chunk_.Reset();
@@ -730,8 +655,6 @@ void SpillableStore::Reset() noexcept {
   sealed_ = false;
   moved_consumed_ = false;
   failure_status_ = Status::kSuccess;
-  // Same high-water argument as mem_chunks_: a single oversized frame must not
-  // leave scratch_codec_'s capacity pinned across Reset()/reuse cycles.
   std::string().swap(scratch_codec_);
   if (grant_cache_.has_value()) {
     grant_cache_->ReleaseAll();

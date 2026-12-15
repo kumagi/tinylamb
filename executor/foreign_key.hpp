@@ -133,6 +133,7 @@ class ForeignKeyCounts {
       std::string_view key) const;
   void ClearSpillBlockCaches() const noexcept;
   void ReleaseSpillSegment() noexcept;
+  void MoveFrom(ForeignKeyCounts&& other) noexcept;
 
   size_t budget_bytes_{0};
   mutable bool spilled_{false};
@@ -277,6 +278,12 @@ StatusOr<bool> IsParentKeyReferenced(Table& child, Transaction& txn,
                                      size_t child_offset,
                                      const Value& parent_key,
                                      const std::vector<RowPosition>& ignore);
+
+// Removes keys from `vacated_counts` that still exist in surviving rows of
+// `target` beyond the count being vacated (for non-unique referenced columns).
+Status CancelVacatedKeysByTableScan(
+    Table& target, Transaction& txn, size_t parent_offset,
+    std::unordered_map<std::string, int64_t>* vacated_counts);
 
 }  // namespace tinylamb
 

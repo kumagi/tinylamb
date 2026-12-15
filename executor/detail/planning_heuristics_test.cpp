@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "common/platform/process.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/hash_join_mode.hpp"
 #include "executor/query_memory.hpp"
 #include "expression/binary_expression.hpp"
@@ -311,85 +310,6 @@ TEST(PlanningHeuristicsTest, SaturatingJoinEstimateHelpersPreventOverflow) {
   EXPECT_EQ(relational_detail::SaturatingMul(0U, max_sz), 0U);
   EXPECT_EQ(relational_detail::SaturatingMul(1000000000ULL, 1000000000000ULL),
             max_sz);
-}
-
-TEST(PlanningHeuristicsTest,
-     ColumnarMaterializeFlatIntoMultiHopGatheredAndNulls) {
-  const Schema schema("t", {Column(ColumnName("t", "id"), ValueType::kInt64),
-                            Column(ColumnName("t", "s"), ValueType::kVarChar)});
-  auto base_tbl = std::make_shared<relational_detail::ColumnarTable>();
-  {
-    relational_detail::ColumnarChunk ch0;
-    ch0.InitFromSchema(schema);
-    ch0.AppendRow(Row({Value(int64_t{10}), Value("ten")}));
-    ch0.AppendRow(Row({Value(int64_t{20}), Value("twenty")}));
-    base_tbl->AppendChunk(std::move(ch0));
-  }
-  {
-    relational_detail::ColumnarChunk ch1;
-    ch1.InitFromSchema(schema);
-    ch1.AppendRow(Row({Value(), Value("null_id")}));
-    ch1.AppendRow(Row({Value(int64_t{30}), Value("thirty")}));
-    base_tbl->AppendChunk(std::move(ch1));
-  }
-
-  auto hop1_idx = std::make_shared<relational_detail::ChunkGatherIndex>();
-  hop1_idx->source_table = base_tbl;
-  hop1_idx->src_chunks = {1, 0, 1};
-  hop1_idx->src_rows = {1, 0, 0};
-  hop1_idx->has_null = false;
-
-  auto hop1_tbl = std::make_shared<relational_detail::ColumnarTable>();
-  {
-    relational_detail::ColumnarChunk h1_ch;
-    h1_ch.rows = 3;
-    h1_ch.columns.resize(2);
-    h1_ch.columns[0].SetGathered(hop1_idx, 0, ValueType::kInt64, false, false,
-                                 true, true);
-    h1_ch.columns[1].SetGathered(hop1_idx, 1, ValueType::kVarChar, false, false,
-                                 true, false);
-    hop1_tbl->AppendChunk(std::move(h1_ch));
-  }
-
-  auto hop2_idx = std::make_shared<relational_detail::ChunkGatherIndex>();
-  hop2_idx->source_table = hop1_tbl;
-  hop2_idx->src_chunks = {0, 0, 0, 0};
-  hop2_idx->src_rows = {1, 0, 2, 0};
-  hop2_idx->src_rows[1] = relational_detail::ChunkGatherIndex::kNullRow;
-  hop2_idx->has_null = true;
-
-  relational_detail::ColumnarColumn g2_int;
-  g2_int.SetGathered(hop2_idx, 0, ValueType::kInt64, false, false, true, true);
-  relational_detail::ColumnarColumn g2_str;
-  g2_str.SetGathered(hop2_idx, 1, ValueType::kVarChar, false, false, true,
-                     true);
-
-  relational_detail::ColumnarColumn flat_int;
-  relational_detail::ColumnarColumn flat_str;
-  relational_detail::ChunkStringArena arena;
-  g2_int.MaterializeFlatInto(4, &flat_int, &arena);
-  g2_str.MaterializeFlatInto(4, &flat_str, &arena);
-
-  EXPECT_EQ(flat_int.encoding,
-            relational_detail::ColumnarColumn::Encoding::kFlat);
-  EXPECT_TRUE(flat_int.has_null);
-  EXPECT_FALSE(flat_int.IsNull(0));
-  EXPECT_EQ(flat_int.IntAt(0), 10);
-  EXPECT_TRUE(flat_int.IsNull(1));
-  EXPECT_TRUE(flat_int.IsNull(2));
-  EXPECT_FALSE(flat_int.IsNull(3));
-  EXPECT_EQ(flat_int.IntAt(3), 30);
-
-  EXPECT_EQ(flat_str.encoding,
-            relational_detail::ColumnarColumn::Encoding::kFlat);
-  EXPECT_TRUE(flat_str.has_null);
-  EXPECT_FALSE(flat_str.IsNull(0));
-  EXPECT_EQ(flat_str.StringAt(0), "ten");
-  EXPECT_TRUE(flat_str.IsNull(1));
-  EXPECT_FALSE(flat_str.IsNull(2));
-  EXPECT_EQ(flat_str.StringAt(2), "null_id");
-  EXPECT_FALSE(flat_str.IsNull(3));
-  EXPECT_EQ(flat_str.StringAt(3), "thirty");
 }
 
 TEST(PlanningHeuristicsTest, HybridHashJoinResidentCapHonorsUnlimitedBudget) {

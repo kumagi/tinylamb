@@ -66,14 +66,9 @@ ValueType CommonSetValueType(ValueType left, ValueType right) {
 
 template <typename Fn>
 size_t SaturatingSum(const std::vector<Plan>& children, Fn&& fn) {
-  constexpr size_t kMax = std::numeric_limits<size_t>::max();
   size_t rows = 0;
   for (const Plan& child : children) {
-    const size_t n = fn(*child);
-    if (n > kMax - rows) {
-      return kMax;
-    }
-    rows += n;
+    rows = plan_detail::SatAdd(rows, fn(*child));
   }
   return rows;
 }
@@ -132,48 +127,15 @@ bool SetOperationPlan::IsOrderedBy(const std::vector<Expression>& expressions,
 }
 
 Collation SetOperationPlan::OrderCollation() const {
-  Collation resolved = Collation::kNone;
-  for (const SortKey& key : order_keys_) {
-    resolved = ResolveCollation(resolved, key.collation);
-  }
-  return resolved;
+  return plan_detail::OrderedKeysCollation(order_keys_);
 }
 
 bool SetOperationPlan::IsOrderedBy(
     const std::vector<Expression>& expressions,
     const std::vector<bool>& ascending,
     const std::vector<std::optional<bool>>& nulls_first) const {
-  if (expressions.size() > order_keys_.size() ||
-      ascending.size() != expressions.size()) {
-    return false;
-  }
-  const auto unwrap_collate =
-      [](const Expression& expr) -> const ExpressionBase* {
-    if (expr && expr->Type() == TypeTag::kFunctionCallExp) {
-      const auto& fn = expr->AsFunctionCallExpression();
-      if (fn.FuncName() == "collate" && !fn.Args().empty() && fn.Args()[0]) {
-        return fn.Args()[0].get();
-      }
-    }
-    return expr.get();
-  };
-  for (size_t i = 0; i < expressions.size(); ++i) {
-    if (!order_keys_[i].expression || !expressions[i] ||
-        order_keys_[i].ascending != ascending[i] ||
-        unwrap_collate(order_keys_[i].expression)->ToString() !=
-            unwrap_collate(expressions[i])->ToString()) {
-      return false;
-    }
-    const bool provided =
-        order_keys_[i].nulls_first.value_or(order_keys_[i].ascending);
-    const bool requested = i < nulls_first.size()
-                               ? nulls_first[i].value_or(ascending[i])
-                               : ascending[i];
-    if (provided != requested) {
-      return false;
-    }
-  }
-  return true;
+  return plan_detail::OrderedKeysMatch(order_keys_, expressions, ascending,
+                                       nulls_first);
 }
 
 void SetOperationPlan::Dump(std::ostream& output, int indent) const {

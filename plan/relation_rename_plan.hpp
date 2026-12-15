@@ -9,16 +9,8 @@
 
 namespace tinylamb {
 
-// Presents a child plan's output under a different relation identity
-// (Phase 8 aliases/self-joins): rows stream through unchanged and positions
-// are preserved, while every column is re-qualified from the physical table
-// name to the relation key. Ordering requests are translated back down so
-// index-provided order stays visible above the rename (Top-K, sort
-// elimination).
-//
-// The streaming executor counterpart (RelationRenameExecutor) lives in the
-// relational factory (executor/relational_factory.cpp): the plan layer keeps
-// no executor types beyond the opaque Executor handle.
+// Re-qualifies a child plan's columns to a relation alias while translating
+// ordering requirements back down to the physical scan.
 class RelationRenamePlan final : public PlanBase {
  public:
   RelationRenamePlan(Plan src, std::string relation, std::string physical);

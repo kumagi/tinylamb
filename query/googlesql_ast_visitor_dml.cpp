@@ -155,20 +155,21 @@ Status RewriteGroupingSetBranchStmt(SelectStatement& branch,
                                     const ExprVec* window_inputs) {
   const GroupingSetBranchContext ctx = key_texts.ForBranch(active);
   StrSet inactive_aliases, active_aliases;
+  auto add_unqualified = [&](const Expression& k, StrSet* dst,
+                             bool only_inact) {
+    if (k && k->Type() == TypeTag::kColumnValue &&
+        k->AsColumnValue().GetColumnName().schema.empty() &&
+        (!only_inact || !ctx.active_key_texts.contains(key_texts.TextOf(k)))) {
+      dst->insert(Lower(key_texts.TextOf(k)));
+    }
+  };
   for (const auto& set : all_sets) {
     for (const Expression& k : set) {
-      if (k && k->Type() == TypeTag::kColumnValue &&
-          k->AsColumnValue().GetColumnName().schema.empty() &&
-          !ctx.active_key_texts.contains(key_texts.TextOf(k))) {
-        inactive_aliases.insert(Lower(key_texts.TextOf(k)));
-      }
+      add_unqualified(k, &inactive_aliases, true);
     }
   }
   for (const Expression& k : active) {
-    if (k && k->Type() == TypeTag::kColumnValue &&
-        k->AsColumnValue().GetColumnName().schema.empty()) {
-      active_aliases.insert(Lower(key_texts.TextOf(k)));
-    }
+    add_unqualified(k, &active_aliases, false);
   }
   const bool windowed = window_inputs != nullptr;
   NamedVec out;
@@ -386,11 +387,7 @@ StatusOr<SelectPtr> ExpandGroupingSetsWithWindowsImpl(
   wrapper_list.reserve(base.SelectList().size());
   for (size_t j = 0; j < base.SelectList().size(); ++j) {
     const NamedExpression& item = base.SelectList()[j];
-    string name = item.name;
-    if (name.empty() && item.expression &&
-        item.expression->Type() == TypeTag::kColumnValue) {
-      name = item.expression->AsColumnValue().GetColumnName().name;
-    }
+    string name = ProjectionOutputName(item);
     if (!HasWindowCall(item.expression)) {
       wrapper_list.emplace_back(
           std::move(name), ColumnValueExp(ColumnName(alias, BranchCol(j))));
@@ -448,53 +445,57 @@ struct ColumnTypeInfo {
   uint8_t numeric_scale{Column::kUnspecifiedNumericScale};
 };
 
+StatusOr<std::optional<int64_t>> ParseMaxOrIntParam(const Node& p,
+                                                    bool allow_max,
+                                                    SV invalid_msg) {
+  if (p.kind == "MaxLiteral") {
+    return allow_max ? StatusOr<std::optional<int64_t>>(std::nullopt)
+                     : AstErr(invalid_msg);
+  }
+  if (p.kind == "Identifier") {
+    ASSIGN_OR_RETURN(string, id, Identifier(p));
+    if (allow_max && Lower(id) == "max") {
+      return std::optional<int64_t>{std::nullopt};
+    }
+    return AstErr(string(invalid_msg) + ": " + id);
+  }
+  if (p.kind == "IntLiteral") {
+    ASSIGN_OR_RETURN(int64_t, val, ParseIntLiteral(p));
+    return std::optional<int64_t>{val};
+  }
+  return AstErr(invalid_msg);
+}
+
 Status ParseColumnTypeParameters(const Node& type_params, const string& type,
                                  ColumnTypeInfo* info) {
-  std::vector<const Node*> params;
-  for (const auto& c : type_params.children) {
-    if (c->kind != "Location") {
-      params.push_back(c.get());
-    }
-  }
-  const string prefix = "GoogleSQL AST: ";
+  const auto params = NonTrivia(type_params);
   if (type == "string" || type == "varchar" || type == "char" ||
       type == "bytes") {
     if (params.size() != 1) {
-      return AstStatus(prefix + type + " accepts exactly 1 length parameter");
+      return AstErr(type + " accepts exactly 1 length parameter");
     }
-    const Node& p = *params[0];
-    if (p.kind == "MaxLiteral") {
+    ASSIGN_OR_RETURN(
+        std::optional<int64_t>, len,
+        ParseMaxOrIntParam(*params[0], true,
+                           "invalid length parameter for " + type));
+    if (!len.has_value()) {
       info->max_length = 0;
       return Status::kSuccess;
     }
-    if (p.kind == "Identifier") {
-      ASSIGN_OR_RETURN(string, id, Identifier(p));
-      if (Lower(id) == "max") {
-        info->max_length = 0;
-        return Status::kSuccess;
-      }
-      return AstStatus(prefix + "invalid length parameter for " + type + ": " +
-                       id);
+    if (*len <= 0) {
+      return AstErr(type + " length parameter must be positive");
     }
-    if (p.kind == "IntLiteral") {
-      ASSIGN_OR_RETURN(int64_t, len, ParseIntLiteral(p));
-      if (len <= 0) {
-        return AstStatus(prefix + type + " length parameter must be positive");
-      }
-      info->max_length = static_cast<uint64_t>(len);
-      return Status::kSuccess;
-    }
-    return AstStatus(prefix + "invalid length parameter for " + type);
+    info->max_length = static_cast<uint64_t>(*len);
+    return Status::kSuccess;
   }
   if (type == "vector") {
     if (params.size() != 1 || params[0]->kind != "IntLiteral") {
-      return AstStatus(prefix +
-                       "vector requires a single integer dimension VECTOR(n)");
+      return AstErr("vector requires a single integer dimension VECTOR(n)");
     }
     ASSIGN_OR_RETURN(int64_t, dim, ParseIntLiteral(*params[0]));
     if (dim < 1 || std::cmp_greater(dim, kMaxVectorDimension)) {
-      return AstStatus(prefix + "vector dimension out of range (1.." +
-                       std::to_string(kMaxVectorDimension) + ")");
+      return AstErr("vector dimension out of range (1.." +
+                    std::to_string(kMaxVectorDimension) + ")");
     }
     info->vector_dimension = static_cast<uint16_t>(dim);
     return Status::kSuccess;
@@ -502,52 +503,41 @@ Status ParseColumnTypeParameters(const Node& type_params, const string& type,
   const bool is_big = type == "bignumeric" || type == "bigdecimal";
   if (is_big || type == "numeric" || type == "decimal") {
     if (params.empty() || params.size() > 2) {
-      return AstStatus(prefix + type + " accepts 1 or 2 type parameters");
+      return AstErr(type + " accepts 1 or 2 type parameters");
     }
     const int64_t max_p = is_big ? 76 : 38, max_s = is_big ? 38 : 9;
-    bool p_is_max = false;
+    ASSIGN_OR_RETURN(
+        std::optional<int64_t>, parsed_p,
+        ParseMaxOrIntParam(*params[0], is_big,
+                           "invalid precision parameter for " + type));
+    const bool p_is_max = !parsed_p.has_value();
     int64_t p_val = 0, s_val = 0;
-    const Node& p0 = *params[0];
-    if (p0.kind == "MaxLiteral" || p0.kind == "Identifier") {
-      string id = "MAX";
-      if (p0.kind == "Identifier") {
-        RETURN_IF_FAIL(SetFrom(Identifier(p0), &id));
+    if (!p_is_max) {
+      if (*parsed_p < 1 || *parsed_p > max_p) {
+        return AstErr(type + " precision out of range (1.." +
+                      std::to_string(max_p) + ")");
       }
-      if (!is_big || Lower(id) != "max") {
-        return AstStatus(prefix + "invalid precision parameter for " + type +
-                         ": " + id);
-      }
-      p_is_max = true;
-    } else if (p0.kind == "IntLiteral") {
-      ASSIGN_OR_RETURN(int64_t, parsed_p, ParseIntLiteral(p0));
-      if (parsed_p < 1 || parsed_p > max_p) {
-        return AstStatus(prefix + type + " precision out of range (1.." +
-                         std::to_string(max_p) + ")");
-      }
-      p_val = parsed_p;
-    } else {
-      return AstStatus(prefix + "invalid precision parameter for " + type);
+      p_val = *parsed_p;
     }
     if (params.size() == 2) {
       if (params[1]->kind != "IntLiteral") {
-        return AstStatus(prefix + "invalid scale parameter for " + type);
+        return AstErr("invalid scale parameter for " + type);
       }
       ASSIGN_OR_RETURN(int64_t, parsed_s, ParseIntLiteral(*params[1]));
       if (parsed_s < 0 || parsed_s > max_s) {
-        return AstStatus(prefix + type + " scale out of range (0.." +
-                         std::to_string(max_s) + ")");
+        return AstErr(type + " scale out of range (0.." +
+                      std::to_string(max_s) + ")");
       }
       s_val = parsed_s;
     }
     if (!p_is_max && s_val > p_val) {
-      return AstStatus(prefix + type + " scale cannot exceed precision");
+      return AstErr(type + " scale cannot exceed precision");
     }
     info->numeric_precision = p_is_max ? 0 : static_cast<uint8_t>(p_val);
     info->numeric_scale = static_cast<uint8_t>(s_val);
     return Status::kSuccess;
   }
-  return AstStatus(prefix + "type " + type +
-                   " does not accept type parameters");
+  return AstErr("type " + type + " does not accept type parameters");
 }
 
 StatusOr<ColumnTypeInfo> ColumnType(const Node& def) {
@@ -558,8 +548,7 @@ StatusOr<ColumnTypeInfo> ColumnType(const Node& def) {
     }
     return AstErr("column type missing");
   }
-  ASSIGN_OR_RETURN(string, raw,
-                   ReqPath(*schema, "GoogleSQL AST: column type missing"));
+  ASSIGN_OR_RETURN(string, raw, ReqPathAst(*schema, "column type missing"));
   std::erase(raw, '`');
   const string t = Lower(raw);
   if (t.starts_with("proto<") || t.find('.') != SV::npos) {
@@ -667,11 +656,9 @@ StatusOr<ForeignKeyDef> VisitForeignKeyReference(const Node& ref,
   if (!ref.detail.empty() && !HasDetail(ref, "MATCH SIMPLE")) {
     return AstErr("only MATCH SIMPLE foreign keys are supported");
   }
-  ASSIGN_OR_RETURN(
-      const Node*, cols,
-      ReqChild(ref, "ColumnList", "GoogleSQL AST: bad FOREIGN KEY"));
-  ASSIGN_OR_RETURN(string, parent,
-                   ReqPath(ref, "GoogleSQL AST: bad FOREIGN KEY"));
+  ASSIGN_OR_RETURN(const Node*, cols,
+                   ReqChildAst(ref, "ColumnList", "bad FOREIGN KEY"));
+  ASSIGN_OR_RETURN(string, parent, ReqPathAst(ref, "bad FOREIGN KEY"));
   ASSIGN_OR_RETURN(StrVec, parent_cols, CollectIdentifiers(*cols));
   if (parent_cols.size() != child_cols.size()) {
     return AstErr("FOREIGN KEY column count mismatch");
@@ -694,9 +681,9 @@ StatusOr<string> ValidateCreateTableOptions(const Node& root) {
   }
   string engine;
   for (const Node* entry : options->Children("OptionsEntry")) {
-    ASSIGN_OR_RETURN(const Node*, name_node,
-                     ReqChild(*entry, "Identifier",
-                              "GoogleSQL AST: bad CREATE TABLE option"));
+    ASSIGN_OR_RETURN(
+        const Node*, name_node,
+        ReqChildAst(*entry, "Identifier", "bad CREATE TABLE option"));
     ASSIGN_OR_RETURN(string, key, Identifier(*name_node));
     if (const string lk = Lower(key);
         lk != "engine" && lk != "storage_engine") {
@@ -732,9 +719,9 @@ StatusOr<string> ValidateCreateTableOptions(const Node& root) {
       return AstErr("unknown storage engine " + val_str);
     }
     if (!engine.empty() && engine != val_str) {
-      string msg = "GoogleSQL AST: conflicting CREATE TABLE engine options (";
+      string msg = "conflicting CREATE TABLE engine options (";
       msg.append(engine).append(" vs ").append(val_str).push_back(')');
-      return AstStatus(std::move(msg));
+      return AstErr(msg);
     }
     engine = std::move(val_str);
   }
@@ -760,8 +747,7 @@ SV DetailTokenValue(SV detail, SV key) {
 StatusOr<int64_t> AssertRowsModifiedValue(const Node& node) {
   ASSIGN_OR_RETURN(
       const Node*, lit,
-      ReqChild(node, "IntLiteral",
-               "GoogleSQL AST: ASSERT_ROWS_MODIFIED without count"));
+      ReqChildAst(node, "IntLiteral", "ASSERT_ROWS_MODIFIED without count"));
   ASSIGN_OR_RETURN(int64_t, count, ParseIntLiteral(*lit));
   if (count < 0) {
     return AstErr("ASSERT_ROWS_MODIFIED count must be non-negative");
@@ -790,7 +776,7 @@ Status ApplyAliasAndAssert(const Node& root, Stmt* stmt) {
 // Extracts the single WHERE expression child (skipping target by identity so
 // bare-column predicates like `WHERE flag` are not dropped as PathExpressions).
 StatusOr<Expression> ExtractDmlWhere(const Node& node, const Node* target,
-                                     bool skip_update_items, SV returning_err,
+                                     bool skip_update_items, SV ret_err,
                                      SV from_err, SV multi_err) {
   const Node* candidate = nullptr;
   bool multiple = false;
@@ -803,19 +789,40 @@ StatusOr<Expression> ExtractDmlWhere(const Node& node, const Node* target,
       continue;
     }
     if (k == "ReturningClause") {
-      return AstStatus(string(returning_err));
+      return AstErr(ret_err);
     }
     if (k == "FromClause") {
-      return AstStatus(string(from_err));
+      return AstErr(from_err);
     }
     multiple |= candidate != nullptr;
     candidate = child.get();
   }
   if (multiple) {
-    return AstStatus(string(multi_err));
+    return AstErr(multi_err);
   }
   return candidate != nullptr ? VisitExpression(*candidate)
                               : StatusOr<Expression>(Expression{});
+}
+
+template <typename Fn>
+Status ParseUpdateSetItems(const Node& items_node, SV bad_msg,
+                           bool require_plain_col, Fn&& emit) {
+  for (const Node* item : items_node.Children("UpdateItem")) {
+    const Node* set = item->Child("UpdateSetValue");
+    if (set == nullptr || set->children.size() < 2) {
+      return AstErr(bad_msg);
+    }
+    if (require_plain_col && set->children[0]->kind != "PathExpression") {
+      return AstErr("MERGE UPDATE SET target must be a column");
+    }
+    ASSIGN_OR_RETURN(string, col, Path(*set->children[0]));
+    if (require_plain_col && col.find('.') != SV::npos) {
+      return AstErr("MERGE UPDATE SET does not support dotted field targets");
+    }
+    ASSIGN_OR_RETURN(Expression, val, VisitExpression(*set->children[1]));
+    emit(std::move(col), std::move(val));
+  }
+  return Status::kSuccess;
 }
 
 StatusOr<std::vector<ExprVec>> ParseInsertValuesRows(const Node& row_list) {
@@ -827,7 +834,7 @@ StatusOr<std::vector<ExprVec>> ParseInsertValuesRows(const Node& row_list) {
     values.reserve(row->children.size());
     for (const auto& v : row->children) {
       if (!IsTriviaOrHint(v->kind)) {
-        RETURN_IF_FAIL(PushFrom(VisitExpression(*v), &values));
+        RETURN_IF_FAIL(VisitPush(*v, &values));
       }
     }
     rows.push_back(std::move(values));
@@ -858,15 +865,12 @@ StatusOr<OnConflictClause> ParseOnConflictClause(const Node& node) {
       if (clause.action != OnConflictAction::kDoUpdate) {
         return AstErr("ON CONFLICT DO NOTHING cannot have SET items");
       }
-      for (const Node* item : child->Children("UpdateItem")) {
-        const Node* set = item->Child("UpdateSetValue");
-        if (set == nullptr || set->children.size() != 2) {
-          return AstErr("unsupported ON CONFLICT DO UPDATE SET item");
-        }
-        ASSIGN_OR_RETURN(string, col, Path(*set->children[0]));
-        ASSIGN_OR_RETURN(Expression, val, VisitExpression(*set->children[1]));
-        clause.conflict_updates.emplace_back(std::move(col), std::move(val));
-      }
+      RETURN_IF_FAIL(ParseUpdateSetItems(
+          *child, "unsupported ON CONFLICT DO UPDATE SET item", false,
+          [&](string col, Expression val) {
+            clause.conflict_updates.emplace_back(std::move(col),
+                                                 std::move(val));
+          }));
     } else {
       extra.push_back(child.get());
     }
@@ -893,9 +897,8 @@ StatusOr<NamedVec> ParseReturningClause(const Node& node) {
   if (node.Child("Alias") != nullptr) {
     return AstErr("INSERT ... THEN RETURN WITH ACTION is not supported");
   }
-  ASSIGN_OR_RETURN(
-      const Node*, list,
-      ReqChild(node, "SelectList", "GoogleSQL AST: empty THEN RETURN clause"));
+  ASSIGN_OR_RETURN(const Node*, list,
+                   ReqChildAst(node, "SelectList", "empty THEN RETURN clause"));
   NamedVec items;
   for (const Node* col : list->Children("SelectColumn")) {
     ASSIGN_OR_RETURN(string, alias, Alias(*col));
@@ -909,8 +912,7 @@ StatusOr<NamedVec> ParseReturningClause(const Node& node) {
     } else if (expr_node->kind == "DotStar") {
       ASSIGN_OR_RETURN(
           string, prefix,
-          ReqPath(*expr_node,
-                  "GoogleSQL AST: malformed table.* in THEN RETURN"));
+          ReqPathAst(*expr_node, "malformed table.* in THEN RETURN"));
       items.emplace_back("*",
                          ColumnValueExp(ColumnName(std::move(prefix), "*")));
     } else {
@@ -939,9 +941,9 @@ StatusOr<DmlSourceResult> ParseDmlSource(const Node& container, SV stmt_name,
   DmlSourceResult out;
   out.table_node = container.Child("TablePathExpression");
   out.subquery_node = container.Child("TableSubquery");
-  const string bad_src = "GoogleSQL AST: bad " + string(stmt_name) + " source";
+  const string bad_src = "bad " + string(stmt_name) + " source";
   if (out.table_node == nullptr && out.subquery_node == nullptr) {
-    return AstStatus(bad_src);
+    return AstErr(bad_src);
   }
   if (single_from_item) {
     for (const auto& c : container.children) {
@@ -956,7 +958,7 @@ StatusOr<DmlSourceResult> ParseDmlSource(const Node& container, SV stmt_name,
       out.table_node != nullptr ? out.table_node : out.subquery_node;
   SelectSource base;
   if (out.table_node != nullptr) {
-    ASSIGN_OR_RETURN(string, name, ReqPath(*out.table_node, bad_src));
+    ASSIGN_OR_RETURN(string, name, ReqPathAst(*out.table_node, bad_src));
     ASSIGN_OR_RETURN(string, tbl_alias, Alias(*out.table_node));
     out.alias = tbl_alias.empty() ? name : std::move(tbl_alias);
     out.source = std::make_shared<SelectStatement>(
@@ -966,7 +968,7 @@ StatusOr<DmlSourceResult> ParseDmlSource(const Node& container, SV stmt_name,
   } else {
     ASSIGN_OR_RETURN(
         const Node*, qn,
-        ReqChild(*out.subquery_node, "Query", bad_src + " subquery"));
+        ReqChildAst(*out.subquery_node, "Query", bad_src + " subquery"));
     ASSIGN_OR_RETURN(SelectPtr, sq, VisitQuery(*qn));
     ASSIGN_OR_RETURN(string, sa, Alias(*out.subquery_node));
     out.source = std::move(sq);
@@ -1148,12 +1150,12 @@ StatusOr<SelectSource> ExpandPivotSource(SelectSource base, const Node& pivot) {
       })) {
     return AstStatus("PIVOT requires a subquery with explicit named columns");
   }
-  constexpr SV kBad = "GoogleSQL AST: malformed PivotClause";
+  constexpr SV kBad = "malformed PivotClause";
   ASSIGN_OR_RETURN(const Node*, expr_list,
-                   ReqChild(pivot, "PivotExpressionList", kBad));
+                   ReqChildAst(pivot, "PivotExpressionList", kBad));
   ASSIGN_OR_RETURN(const Node*, value_list,
-                   ReqChild(pivot, "PivotValueList", kBad));
-  ASSIGN_OR_RETURN(string, pivot_col, ReqPath(pivot, kBad));
+                   ReqChildAst(pivot, "PivotValueList", kBad));
+  ASSIGN_OR_RETURN(string, pivot_col, ReqPathAst(pivot, kBad));
 
   struct PivotAgg {
     string alias, func;
@@ -1288,13 +1290,13 @@ StatusOr<SelectSource> ExpandPivotSource(SelectSource base, const Node& pivot) {
 
 StatusOr<SelectSource> ExpandUnpivotSource(const SelectSource& base,
                                            const Node& unpivot) {
-  constexpr SV kBad = "GoogleSQL AST: malformed UnpivotClause";
+  constexpr SV kBad = "malformed UnpivotClause";
   ASSIGN_OR_RETURN(const Node*, val_cols,
-                   ReqChild(unpivot, "ExpressionList", kBad));
+                   ReqChildAst(unpivot, "ExpressionList", kBad));
   ASSIGN_OR_RETURN(const Node*, in_items,
-                   ReqChild(unpivot, "UnpivotInItemList", kBad));
+                   ReqChildAst(unpivot, "UnpivotInItemList", kBad));
   ASSIGN_OR_RETURN(const Node*, name_col_node,
-                   ReqChild(unpivot, "PathExpression", kBad));
+                   ReqChildAst(unpivot, "PathExpression", kBad));
   if (val_cols->children.size() > 1) {
     return AstErr("multi-column UNPIVOT value list is not supported");
   }
@@ -1392,90 +1394,84 @@ StatusOr<SelectSource> ExpandUnpivotSource(const SelectSource& base,
 }
 
 StatusOr<StmtPtr> VisitCreate(const Node& root) {
-  ASSIGN_OR_RETURN(
-      const Node*, path,
-      ReqChild(root, "PathExpression", "GoogleSQL AST: bad CREATE"));
-  const bool if_not_exists = HasDetail(root, "is_if_not_exists");
-  const bool or_replace = HasDetail(root, "is_or_replace");
+  ASSIGN_OR_RETURN(const Node*, path,
+                   ReqChildAst(root, "PathExpression", "bad CREATE"));
+  const bool ine = HasDetail(root, "is_if_not_exists");
+  const bool or_rep = HasDetail(root, "is_or_replace");
   const bool is_temp = HasDetail(root, "is_temp");
-  if (if_not_exists && or_replace) {
+  if (ine && or_rep) {
     return AstStatus(
         "CREATE TABLE cannot combine IF NOT EXISTS with OR REPLACE");
   }
   ASSIGN_OR_RETURN(string, engine, ValidateCreateTableOptions(root));
-  const Node* elements = root.Child("TableElementList");
+  const Node* elems = root.Child("TableElementList");
   const Node* query = root.Child("Query");
-  if (elements == nullptr) {
+  if (elems == nullptr) {
     if (query == nullptr) {
       return AstErr("bad CREATE");
     }
     ASSIGN_OR_RETURN(SelectPtr, sq, VisitQuery(*query));
     ASSIGN_OR_RETURN(string, tbl, Path(*path));
     auto create = std::make_unique<CreateTableStatement>(
-        std::move(tbl), std::move(sq), if_not_exists, or_replace, is_temp);
+        std::move(tbl), std::move(sq), ine, or_rep, is_temp);
     create->SetEngine(std::move(engine));
     return create;
   }
 
-  for (const auto& el : elements->children) {
-    if (el->kind != "ColumnDefinition" && el->kind != "PrimaryKey" &&
-        el->kind != "ForeignKey") {
+  for (const auto& el : elems->children) {
+    if (!In(el->kind, {"ColumnDefinition", "PrimaryKey", "ForeignKey"})) {
       return AstErr("CREATE TABLE " + el->kind + " is not supported");
     }
   }
-  std::vector<Column> columns;
-  std::vector<ForeignKeyDef> foreign_keys;
+  std::vector<Column> cols;
+  std::vector<ForeignKeyDef> fks;
   bool has_pk = false;
-  for (const Node* def : elements->Children("ColumnDefinition")) {
-    ASSIGN_OR_RETURN(
-        const Node*, name_node,
-        ReqChild(*def, "Identifier", "GoogleSQL AST: unnamed column"));
+  for (const Node* def : elems->Children("ColumnDefinition")) {
+    ASSIGN_OR_RETURN(const Node*, nn,
+                     ReqChildAst(*def, "Identifier", "unnamed column"));
     ASSIGN_OR_RETURN(ColumnTypeInfo, info, ColumnType(*def));
-    ASSIGN_OR_RETURN(string, col_name, Identifier(*name_node));
-    std::optional<Value> col_default;
-    std::optional<Collation> col_collation;
-    bool saw_default = false;
-    const Node* cs = def->Child("SimpleColumnSchema");
-    if (cs == nullptr) {
-      cs = def->Child("ArrayColumnSchema");
-    }
+    ASSIGN_OR_RETURN(string, col_name, Identifier(*nn));
+    std::optional<Value> def_val;
+    std::optional<Collation> coll;
+    bool saw_def = false;
+    const Node* cs =
+        ChildAny(*def, {"SimpleColumnSchema", "ArrayColumnSchema"});
     if (cs != nullptr) {
-      for (const auto& child : cs->children) {
-        const string& k = child->kind;
-        if (k == "PathExpression" || k == "TypeParameterList" ||
-            k == "ColumnAttributeList" || k.ends_with("ColumnSchema")) {
+      for (const auto& c : cs->children) {
+        const string& k = c->kind;
+        if (In(k, {"PathExpression", "TypeParameterList",
+                   "ColumnAttributeList"}) ||
+            k.ends_with("ColumnSchema")) {
           continue;
         }
         if (k == "Collate") {
           ASSIGN_OR_RETURN(
               const Node*, spec,
-              ReqChild(*child, "StringLiteral",
-                       "GoogleSQL AST: column COLLATE requires a string "
-                       "literal"));
-          ASSIGN_OR_RETURN(string, spec_name, DecodeString(*spec));
-          col_collation = CollationOfSpec(spec_name);
-          if (!col_collation.has_value()) {
-            return AstErr("unsupported column COLLATE spec: " + spec_name);
+              ReqChildAst(*c, "StringLiteral",
+                          "column COLLATE requires a string literal"));
+          ASSIGN_OR_RETURN(string, sname, DecodeString(*spec));
+          coll = CollationOfSpec(sname);
+          if (!coll.has_value()) {
+            return AstErr("unsupported column COLLATE spec: " + sname);
           }
           continue;
         }
         if (k == "OptionsList") {
           return AstErr("column OPTIONS are not supported");
         }
-        if (saw_default) {
+        if (saw_def) {
           return AstErr("column has more than one DEFAULT clause");
         }
-        saw_default = true;
-        ASSIGN_OR_RETURN(Expression, def_expr, VisitExpression(*child));
-        if (!SafeToReduceEvaluationCount(def_expr)) {
-          return AstStatus("column DEFAULT must be a constant expression");
-        }
-        StatusOr<Value> ev = def_expr->TryEvaluate(Row(), Schema());
+        saw_def = true;
+        ASSIGN_OR_RETURN(Expression, de, VisitExpression(*c));
+        StatusOr<Value> ev = SafeToReduceEvaluationCount(de)
+                                 ? de->TryEvaluate(Row(), Schema())
+                                 : StatusOr<Value>(Status::kInvalidArgument);
         if (!ev.HasValue()) {
           return AstStatus("column DEFAULT must be a constant expression");
         }
         if (!ev.Value().IsNull()) {
-          col_default = ev.MoveValue();
+          def_val = ev.MoveValue();
         }
       }
     }
@@ -1491,16 +1487,16 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
       col.SetVectorDimension(info.vector_dimension);
     }
     col.SetNumericParameters(info.numeric_precision, info.numeric_scale);
-    if (col_collation.has_value()) {
+    if (coll.has_value()) {
       if (col.Type() != ValueType::kVarChar || col.IsInterval()) {
         return AstErr("COLLATE is only supported on STRING columns");
       }
-      col.SetCollation(static_cast<uint8_t>(*col_collation));
+      col.SetCollation(static_cast<uint8_t>(*coll));
     }
-    if (col_default.has_value()) {
-      RETURN_IF_FAIL(col.ValidateAndCoerceValue(&*col_default));
+    if (def_val.has_value()) {
+      RETURN_IF_FAIL(col.ValidateAndCoerceValue(&*def_val));
     }
-    columns.push_back(std::move(col));
+    cols.push_back(std::move(col));
     if (const Node* attrs =
             cs != nullptr ? cs->Child("ColumnAttributeList") : nullptr) {
       if (const Node* pk = attrs->Child("PrimaryKeyColumnAttribute");
@@ -1510,46 +1506,45 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
           return AstErr("multiple PRIMARY KEY constraints");
         }
         has_pk = true;
-        columns.back() = columns.back().WithNotNull(true).WithConstraint(
+        cols.back() = cols.back().WithNotNull(true).WithConstraint(
             Constraint(Constraint::kPrimaryKey));
       }
       if (attrs->Child("NotNullColumnAttribute") != nullptr) {
-        columns.back().SetNotNull(true);
+        cols.back().SetNotNull(true);
       }
       for (const Node* attr : attrs->Children("ForeignKeyColumnAttribute")) {
-        ASSIGN_OR_RETURN(const Node*, ref,
-                         ReqChild(*attr, "ForeignKeyReference",
-                                  "GoogleSQL AST: bad FOREIGN KEY"));
+        ASSIGN_OR_RETURN(
+            const Node*, ref,
+            ReqChildAst(*attr, "ForeignKeyReference", "bad FOREIGN KEY"));
         if (!HasDetail(*attr, "NOT ENFORCED") &&
             !HasDetail(*ref, "NOT ENFORCED")) {
           RETURN_IF_FAIL(PushFrom(
-              VisitForeignKeyReference(*ref, {columns.back().Name().name}),
-              &foreign_keys));
+              VisitForeignKeyReference(*ref, {cols.back().Name().name}), &fks));
         }
       }
     }
-    if (col_default.has_value()) {
-      columns.back().SetDefaultValue(col_default);
+    if (def_val.has_value()) {
+      cols.back().SetDefaultValue(def_val);
     }
   }
 
   auto find_col = [&](SV name) {
-    return std::ranges::find_if(columns, [&](const Column& c) {
+    return std::ranges::find_if(cols, [&](const Column& c) {
       return IdentifierEquals(c.Name().name, name);
     });
   };
-  StrVec composite_pk;
-  for (const Node* pk : elements->Children("PrimaryKey")) {
+  StrVec comp_pk;
+  for (const Node* pk : elems->Children("PrimaryKey")) {
     if (HasDetail(*pk, "NOT ENFORCED")) {
       continue;
     }
-    ASSIGN_OR_RETURN(const Node*, list,
-                     ReqChild(*pk, "PrimaryKeyElementList",
-                              "GoogleSQL AST: bad PRIMARY KEY"));
+    ASSIGN_OR_RETURN(
+        const Node*, list,
+        ReqChildAst(*pk, "PrimaryKeyElementList", "bad PRIMARY KEY"));
     StrVec keys;
     for (const Node* el : list->Children("PrimaryKeyElement")) {
-      RETURN_IF_FAIL(PushFrom(
-          ReqIdent(*el, "GoogleSQL AST: bad PRIMARY KEY element"), &keys));
+      RETURN_IF_FAIL(
+          PushFrom(ReqIdentAst(*el, "bad PRIMARY KEY element"), &keys));
     }
     if (keys.empty()) {
       return AstErr("empty PRIMARY KEY");
@@ -1560,7 +1555,7 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
     has_pk = true;
     for (const string& kc : keys) {
       auto target = find_col(kc);
-      if (target == columns.end()) {
+      if (target == cols.end()) {
         return AstStatus("PRIMARY KEY column not found: " + kc);
       }
       if (keys.size() > 1) {
@@ -1581,35 +1576,34 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
       }
     }
     if (keys.size() > 1) {
-      composite_pk = std::move(keys);
+      comp_pk = std::move(keys);
     }
   }
 
-  for (const Node* fk : elements->Children("ForeignKey")) {
+  for (const Node* fk : elems->Children("ForeignKey")) {
     if (HasDetail(*fk, "NOT ENFORCED")) {
       continue;
     }
-    ASSIGN_OR_RETURN(
-        const Node*, cl,
-        ReqChild(*fk, "ColumnList", "GoogleSQL AST: bad FOREIGN KEY"));
+    ASSIGN_OR_RETURN(const Node*, cl,
+                     ReqChildAst(*fk, "ColumnList", "bad FOREIGN KEY"));
     ASSIGN_OR_RETURN(
         const Node*, ref,
-        ReqChild(*fk, "ForeignKeyReference", "GoogleSQL AST: bad FOREIGN KEY"));
+        ReqChildAst(*fk, "ForeignKeyReference", "bad FOREIGN KEY"));
     if (HasDetail(*ref, "NOT ENFORCED")) {
       continue;
     }
-    ASSIGN_OR_RETURN(StrVec, child_cols, CollectIdentifiers(*cl));
-    RETURN_IF_FAIL(PushFrom(
-        VisitForeignKeyReference(*ref, std::move(child_cols)), &foreign_keys));
+    ASSIGN_OR_RETURN(StrVec, ccols, CollectIdentifiers(*cl));
+    RETURN_IF_FAIL(
+        PushFrom(VisitForeignKeyReference(*ref, std::move(ccols)), &fks));
   }
-  for (const ForeignKeyDef& fk : foreign_keys) {
+  for (const ForeignKeyDef& fk : fks) {
     if (fk.child_columns.size() != 1) {
       return AstErr("multi-column FOREIGN KEY is not supported");
     }
-    auto target = std::ranges::find_if(columns, [&](const Column& c) {
+    auto target = std::ranges::find_if(cols, [&](const Column& c) {
       return c.Name().name == fk.child_columns[0];
     });
-    if (target == columns.end()) {
+    if (target == cols.end()) {
       return AstErr("FOREIGN KEY on unknown column " + fk.child_columns[0]);
     }
     if (target->GetConstraint().ctype == Constraint::kForeign) {
@@ -1626,7 +1620,7 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
   }
 
   StrSet seen;
-  for (const Column& col : columns) {
+  for (const Column& col : cols) {
     if (!seen.insert(Lower(col.Name().name)).second) {
       return AstErr("duplicate column name " + col.Name().name);
     }
@@ -1637,26 +1631,24 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
   }
   ASSIGN_OR_RETURN(string, tbl, Path(*path));
   auto stmt = std::make_unique<CreateTableStatement>(
-      std::move(tbl), std::move(columns), std::move(foreign_keys),
-      std::move(as_query), if_not_exists, or_replace, is_temp);
+      std::move(tbl), std::move(cols), std::move(fks), std::move(as_query), ine,
+      or_rep, is_temp);
   stmt->SetEngine(std::move(engine));
-  if (!composite_pk.empty()) {
-    stmt->SetPrimaryKeyColumns(std::move(composite_pk));
+  if (!comp_pk.empty()) {
+    stmt->SetPrimaryKeyColumns(std::move(comp_pk));
   }
   return stmt;
 }
 
 StatusOr<StmtPtr> VisitInsert(const Node& root) {
-  ASSIGN_OR_RETURN(
-      const Node*, path,
-      ReqChild(root, "PathExpression", "GoogleSQL AST: INSERT table missing"));
+  ASSIGN_OR_RETURN(const Node*, path,
+                   ReqChildAst(root, "PathExpression", "INSERT table missing"));
   StrVec columns;
   if (const Node* list = root.Child("InsertColumnList")) {
     for (const auto& c : list->children) {
       if (c->kind == "InsertColumnItem") {
         RETURN_IF_FAIL(PushFrom(
-            ReqIdent(*c, "GoogleSQL AST: unsupported INSERT column item"),
-            &columns));
+            ReqIdentAst(*c, "unsupported INSERT column item"), &columns));
       } else if (c->kind == "Identifier") {
         RETURN_IF_FAIL(PushFrom(Identifier(*c), &columns));
       }
@@ -1671,16 +1663,17 @@ StatusOr<StmtPtr> VisitInsert(const Node& root) {
   ASSIGN_OR_RETURN(string, tbl, Path(*path));
   auto stmt = std::make_unique<InsertStatement>(std::move(tbl), std::move(rows),
                                                 std::move(columns));
-  const SV mode = DetailTokenValue(root.detail, "insert_mode=");
-  stmt->SetMode(mode == "IGNORE"    ? InsertMode::kIgnore
-                : mode == "REPLACE" ? InsertMode::kReplace
-                : mode == "UPDATE"  ? InsertMode::kUpdate
-                                    : InsertMode::kDefault);
+  static constexpr std::array<std::pair<SV, InsertMode>, 3> kModes = {{
+      {"IGNORE", InsertMode::kIgnore},
+      {"REPLACE", InsertMode::kReplace},
+      {"UPDATE", InsertMode::kUpdate},
+  }};
+  stmt->SetMode(Lookup(kModes, DetailTokenValue(root.detail, "insert_mode="))
+                    .value_or(InsertMode::kDefault));
   if (const Node* oc = root.Child("OnConflictClause")) {
     if (stmt->Mode() != InsertMode::kDefault) {
       return AstErr(
-          "cannot combine INSERT OR IGNORE/UPDATE/REPLACE with "
-          "ON CONFLICT");
+          "cannot combine INSERT OR IGNORE/UPDATE/REPLACE with ON CONFLICT");
     }
     ASSIGN_OR_RETURN(OnConflictClause, parsed, ParseOnConflictClause(*oc));
     stmt->SetOnConflict(std::move(parsed));
@@ -1698,23 +1691,20 @@ StatusOr<StmtPtr> VisitInsert(const Node& root) {
 }
 
 StatusOr<StmtPtr> VisitUpdate(const Node& root) {
-  ASSIGN_OR_RETURN(
-      const Node*, path,
-      ReqChild(root, "PathExpression", "GoogleSQL AST: bad UPDATE"));
-  ASSIGN_OR_RETURN(
-      const Node*, items,
-      ReqChild(root, "UpdateItemList", "GoogleSQL AST: bad UPDATE"));
-  std::vector<std::pair<ColumnName, Expression>> assignments;
-  assignments.reserve(items->children.size());
-  std::vector<NestedDmlItem> nested_items;
-  auto parse_nested_tail = [](const Node& n, NestedDmlItem* out) -> Status {
-    RETURN_IF_FAIL(SetFrom(
-        ExtractDmlWhere(n, n.Child("PathExpression"), true,
-                        "GoogleSQL AST: nested DML RETURNING is not supported",
-                        "GoogleSQL AST: nested DML FROM is not supported",
-                        "GoogleSQL AST: multiple nested WHERE clause "
-                        "candidates"),
-        &out->predicate));
+  ASSIGN_OR_RETURN(const Node*, path,
+                   ReqChildAst(root, "PathExpression", "bad UPDATE"));
+  ASSIGN_OR_RETURN(const Node*, items,
+                   ReqChildAst(root, "UpdateItemList", "bad UPDATE"));
+  std::vector<std::pair<ColumnName, Expression>> assigns;
+  assigns.reserve(items->children.size());
+  std::vector<NestedDmlItem> nested;
+  auto parse_tail = [](const Node& n, NestedDmlItem* out) -> Status {
+    RETURN_IF_FAIL(
+        SetFrom(ExtractDmlWhere(n, n.Child("PathExpression"), true,
+                                "nested DML RETURNING is not supported",
+                                "nested DML FROM is not supported",
+                                "multiple nested WHERE clause candidates"),
+                &out->predicate));
     if (const Node* a = n.Child("AssertRowsModified")) {
       RETURN_IF_FAIL(
           SetFrom(AssertRowsModifiedValue(*a), &out->assert_rows_modified));
@@ -1727,39 +1717,36 @@ StatusOr<StmtPtr> VisitUpdate(const Node& root) {
         set != nullptr && set->children.size() == 2) {
       ASSIGN_OR_RETURN(Expression, val, VisitExpression(*set->children[1]));
       ASSIGN_OR_RETURN(string, col, Path(*set->children[0]));
-      assignments.emplace_back(ColumnName(std::move(col)), std::move(val));
+      assigns.emplace_back(ColumnName(std::move(col)), std::move(val));
       continue;
     }
     NestedDmlItem parsed;
     if (const Node* del = item->Child("DeleteStatement")) {
       parsed.kind = NestedDmlItem::Kind::kDelete;
-      RETURN_IF_FAIL(
-          SetFrom(ReqPath(*del, "GoogleSQL AST: nested DELETE without target"),
-                  &parsed.target_path));
-      RETURN_IF_FAIL(parse_nested_tail(*del, &parsed));
+      RETURN_IF_FAIL(SetFrom(ReqPathAst(*del, "nested DELETE without target"),
+                             &parsed.target_path));
+      RETURN_IF_FAIL(parse_tail(*del, &parsed));
     } else if (const Node* upd = item->Child("UpdateStatement")) {
       const Node* target = upd->Child("PathExpression");
       const Node* inner = upd->Child("UpdateItemList");
-      const auto inner_list = inner != nullptr ? inner->Children("UpdateItem")
-                                               : std::vector<const Node*>{};
-      const Node* set = inner_list.size() == 1
-                            ? inner_list.front()->Child("UpdateSetValue")
-                            : nullptr;
+      const auto ilist = inner != nullptr ? inner->Children("UpdateItem")
+                                          : std::vector<const Node*>{};
+      const Node* set =
+          ilist.size() == 1 ? ilist.front()->Child("UpdateSetValue") : nullptr;
       if (target == nullptr || set == nullptr || set->children.size() != 2) {
         return AstErr("bad nested UPDATE assignment");
       }
       parsed.kind = NestedDmlItem::Kind::kUpdate;
       RETURN_IF_FAIL(SetFrom(Path(*target), &parsed.target_path));
       RETURN_IF_FAIL(VisitInto(*set->children[1], &parsed.set_value));
-      RETURN_IF_FAIL(parse_nested_tail(*upd, &parsed));
+      RETURN_IF_FAIL(parse_tail(*upd, &parsed));
     } else if (const Node* ins = item->Child("InsertStatement")) {
       if (ins->Child("ReturningClause") != nullptr) {
         return AstErr("nested DML RETURNING is not supported");
       }
       parsed.kind = NestedDmlItem::Kind::kInsert;
-      RETURN_IF_FAIL(
-          SetFrom(ReqPath(*ins, "GoogleSQL AST: nested INSERT without target"),
-                  &parsed.target_path));
+      RETURN_IF_FAIL(SetFrom(ReqPathAst(*ins, "nested INSERT without target"),
+                             &parsed.target_path));
       if (const Node* rl = ins->Child("InsertValuesRowList")) {
         RETURN_IF_FAIL(
             SetFrom(ParseInsertValuesRows(*rl), &parsed.insert_values));
@@ -1777,29 +1764,24 @@ StatusOr<StmtPtr> VisitUpdate(const Node& root) {
     } else {
       return AstErr("bad UPDATE assignment");
     }
-    nested_items.push_back(std::move(parsed));
+    nested.push_back(std::move(parsed));
   }
 
   ASSIGN_OR_RETURN(
       Expression, where,
-      ExtractDmlWhere(root, path, true,
-                      "GoogleSQL AST: UPDATE ... RETURNING is not supported",
-                      /*from_err=*/{},
-                      "GoogleSQL AST: multiple UPDATE WHERE clause "
-                      "candidates"));
+      ExtractDmlWhere(root, path, true, "UPDATE ... RETURNING is not supported",
+                      {}, "multiple UPDATE WHERE clause candidates"));
   if (const Node* from = root.Child("FromClause")) {
     if (root.Child("Alias") != nullptr) {
       return AstErr(
           "UPDATE ... FROM with a target alias is not "
           "supported; qualify target columns with the table name");
     }
-    if (!nested_items.empty()) {
+    if (!nested.empty()) {
       return AstErr("UPDATE ... FROM does not support nested DML");
     }
     if (root.Child("AssertRowsModified") != nullptr) {
-      return AstErr(
-          "UPDATE ... FROM does not support "
-          "ASSERT_ROWS_MODIFIED");
+      return AstErr("UPDATE ... FROM does not support ASSERT_ROWS_MODIFIED");
     }
     ASSIGN_OR_RETURN(string, target, Path(*path));
     ASSIGN_OR_RETURN(DmlSourceResult, src,
@@ -1807,7 +1789,7 @@ StatusOr<StmtPtr> VisitUpdate(const Node& root) {
     MergeWhenClause matched;
     matched.match_type = MergeWhenClause::MatchType::kMatched;
     matched.action.kind = MergeActionKind::kUpdate;
-    matched.action.set_clause = std::move(assignments);
+    matched.action.set_clause = std::move(assigns);
     auto merge = std::make_unique<MergeStatement>(
         std::move(target), std::move(src.source), std::move(src.alias),
         where ? std::move(where) : ConstantValueExp(Value(true)));
@@ -1817,25 +1799,22 @@ StatusOr<StmtPtr> VisitUpdate(const Node& root) {
   }
   ASSIGN_OR_RETURN(string, tbl, Path(*path));
   auto stmt = std::make_unique<UpdateStatement>(
-      std::move(tbl), std::move(assignments), std::move(where));
-  stmt->SetNestedItems(std::move(nested_items));
+      std::move(tbl), std::move(assigns), std::move(where));
+  stmt->SetNestedItems(std::move(nested));
   RETURN_IF_FAIL(ApplyAliasAndAssert(root, stmt.get()));
   return stmt;
 }
 
 StatusOr<StmtPtr> VisitDelete(const Node& root) {
-  ASSIGN_OR_RETURN(
-      const Node*, path,
-      ReqChild(root, "PathExpression", "GoogleSQL AST: bad DELETE"));
+  ASSIGN_OR_RETURN(const Node*, path,
+                   ReqChildAst(root, "PathExpression", "bad DELETE"));
   ASSIGN_OR_RETURN(
       Expression, where,
       ExtractDmlWhere(
-          root, path, false,
-          "GoogleSQL AST: DELETE ... RETURNING is not supported",
-          "GoogleSQL AST: DELETE ... USING is not part of GoogleSQL; write the "
-          "join as a subquery (WHERE EXISTS (SELECT 1 FROM u WHERE u.k = "
-          "t.k))",
-          "GoogleSQL AST: multiple DELETE WHERE clause candidates"));
+          root, path, false, "DELETE ... RETURNING is not supported",
+          "DELETE ... USING is not part of GoogleSQL; write the join as a "
+          "subquery (WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.k))",
+          "multiple DELETE WHERE clause candidates"));
   ASSIGN_OR_RETURN(string, tbl, Path(*path));
   auto stmt =
       std::make_unique<DeleteStatement>(std::move(tbl), std::move(where));
@@ -1844,12 +1823,10 @@ StatusOr<StmtPtr> VisitDelete(const Node& root) {
 }
 
 StatusOr<StmtPtr> VisitAlterTable(const Node& root) {
-  ASSIGN_OR_RETURN(
-      const Node*, path,
-      ReqChild(root, "PathExpression", "GoogleSQL AST: bad ALTER TABLE"));
-  ASSIGN_OR_RETURN(
-      const Node*, actions,
-      ReqChild(root, "AlterActionList", "GoogleSQL AST: bad ALTER TABLE"));
+  ASSIGN_OR_RETURN(const Node*, path,
+                   ReqChildAst(root, "PathExpression", "bad ALTER TABLE"));
+  ASSIGN_OR_RETURN(const Node*, actions,
+                   ReqChildAst(root, "AlterActionList", "bad ALTER TABLE"));
   ASSIGN_OR_RETURN(string, tbl, Path(*path));
   size_t count = 0;
   AlterTableAction parsed;
@@ -1862,7 +1839,7 @@ StatusOr<StmtPtr> VisitAlterTable(const Node& root) {
       return AstErr("exactly one ALTER action is supported per statement");
     }
     if (a->kind == "RenameToClause") {
-      ASSIGN_OR_RETURN(string, nn, ReqPath(*a, "GoogleSQL AST: bad RENAME TO"));
+      ASSIGN_OR_RETURN(string, nn, ReqPathAst(*a, "bad RENAME TO"));
       parsed.kind = AlterTableAction::Kind::kRenameTo;
       parsed.new_name = std::move(nn);
     } else if (a->kind == "RenameColumnAction") {
@@ -1894,15 +1871,14 @@ StatusOr<StmtPtr> VisitAlterTable(const Node& root) {
 }
 
 StatusOr<StmtPtr> VisitMerge(const Node& root) {
-  ASSIGN_OR_RETURN(
-      const Node*, target_path,
-      ReqChild(root, "PathExpression", "GoogleSQL AST: bad MERGE target"));
+  ASSIGN_OR_RETURN(const Node*, target_path,
+                   ReqChildAst(root, "PathExpression", "bad MERGE target"));
   ASSIGN_OR_RETURN(string, target, Path(*target_path));
   ASSIGN_OR_RETURN(string, target_alias, Alias(root));
   ASSIGN_OR_RETURN(DmlSourceResult, src, ParseDmlSource(root, "MERGE", false));
-  ASSIGN_OR_RETURN(const Node*, clause_list,
-                   ReqChild(root, "MergeWhenClauseList",
-                            "GoogleSQL AST: bad MERGE clause list"));
+  ASSIGN_OR_RETURN(
+      const Node*, clause_list,
+      ReqChildAst(root, "MergeWhenClauseList", "bad MERGE clause list"));
   const Node* on_node = nullptr;
   for (const auto& c : root.children) {
     if (c.get() != target_path && c.get() != src.table_node &&
@@ -1921,20 +1897,20 @@ StatusOr<StmtPtr> VisitMerge(const Node& root) {
   const auto when_nodes = clause_list->Children("MergeWhenClause");
   std::vector<MergeWhenClause> clauses;
   clauses.reserve(when_nodes.size());
+  static constexpr std::array<std::pair<SV, MT>, 3> kMatchTypes = {{
+      {"match_type=NOT_MATCHED_BY_TARGET", MT::kNotMatchedByTarget},
+      {"match_type=NOT_MATCHED_BY_SOURCE", MT::kNotMatchedBySource},
+      {"match_type=MATCHED", MT::kMatched},
+  }};
   for (const Node* cn : when_nodes) {
     MergeWhenClause parsed;
-    if (cn->detail == "match_type=NOT_MATCHED_BY_TARGET") {
-      parsed.match_type = MT::kNotMatchedByTarget;
-    } else if (cn->detail == "match_type=NOT_MATCHED_BY_SOURCE") {
-      parsed.match_type = MT::kNotMatchedBySource;
-    } else if (cn->detail == "match_type=MATCHED") {
-      parsed.match_type = MT::kMatched;
-    } else {
+    const auto mt = Lookup(kMatchTypes, SV(cn->detail));
+    if (!mt) {
       return AstErr("unknown MERGE match type " + cn->detail);
     }
-    ASSIGN_OR_RETURN(
-        const Node*, act,
-        ReqChild(*cn, "MergeAction", "GoogleSQL AST: bad MERGE action"));
+    parsed.match_type = *mt;
+    ASSIGN_OR_RETURN(const Node*, act,
+                     ReqChildAst(*cn, "MergeAction", "bad MERGE action"));
     for (const auto& c : cn->children) {
       if (c.get() != act && !IsTriviaOrHint(c->kind) && c->kind != "Alias") {
         RETURN_IF_FAIL(VisitInto(*c, &parsed.condition));
@@ -1945,32 +1921,18 @@ StatusOr<StmtPtr> VisitMerge(const Node& root) {
                                 parsed.match_type == MT::kNotMatchedBySource;
     if (act->detail == "UPDATE") {
       if (!matched_or_src) {
-        return AstErr(
-            "MERGE WHEN [NOT] MATCHED [BY TARGET] cannot "
-            "UPDATE");
+        return AstErr("MERGE WHEN [NOT] MATCHED [BY TARGET] cannot UPDATE");
       }
       parsed.action.kind = MergeActionKind::kUpdate;
-      ASSIGN_OR_RETURN(const Node*, items,
-                       ReqChild(*act, "UpdateItemList",
-                                "GoogleSQL AST: bad MERGE UPDATE SET"));
-      for (const Node* item : items->Children("UpdateItem")) {
-        const Node* set = item->Child("UpdateSetValue");
-        if (set == nullptr || set->children.size() < 2) {
-          return AstErr("bad MERGE UPDATE SET item");
-        }
-        if (set->children[0]->kind != "PathExpression") {
-          return AstErr("MERGE UPDATE SET target must be a column");
-        }
-        ASSIGN_OR_RETURN(string, cp, Path(*set->children[0]));
-        if (cp.find('.') != SV::npos) {
-          return AstErr(
-              "MERGE UPDATE SET does not support dotted "
-              "field targets");
-        }
-        ASSIGN_OR_RETURN(Expression, val, VisitExpression(*set->children[1]));
-        parsed.action.set_clause.emplace_back(ColumnName("", cp),
-                                              std::move(val));
-      }
+      ASSIGN_OR_RETURN(
+          const Node*, items,
+          ReqChildAst(*act, "UpdateItemList", "bad MERGE UPDATE SET"));
+      RETURN_IF_FAIL(
+          ParseUpdateSetItems(*items, "bad MERGE UPDATE SET item", true,
+                              [&](const string& cp, Expression val) {
+                                parsed.action.set_clause.emplace_back(
+                                    ColumnName("", cp), std::move(val));
+                              }));
     } else if (act->detail == "DELETE") {
       if (!matched_or_src) {
         return AstErr(
@@ -1987,10 +1949,9 @@ StatusOr<StmtPtr> VisitMerge(const Node& root) {
         RETURN_IF_FAIL(
             SetFrom(CollectIdentifiers(*cols), &parsed.action.insert_columns));
       }
-      ASSIGN_OR_RETURN(
-          const Node*, row,
-          ReqChild(*act, "InsertValuesRow",
-                   "GoogleSQL AST: MERGE INSERT ... SELECT is not supported"));
+      ASSIGN_OR_RETURN(const Node*, row,
+                       ReqChildAst(*act, "InsertValuesRow",
+                                   "MERGE INSERT ... SELECT is not supported"));
       if (row->children.empty()) {
         return AstErr(
             "MERGE INSERT ROW (source-row copy) is not "

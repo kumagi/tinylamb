@@ -20,23 +20,9 @@
 namespace tinylamb {
 namespace {
 
-TableStatistics MakeStats(const Schema& schema, size_t rows) {
-  std::vector<ColumnStats> columns;
-  columns.reserve(schema.ColumnCount());
-  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    columns.emplace_back(schema.GetColumn(i).Type());
-  }
-  TableStatistics stats(schema);
-  stats.Assign(rows, std::move(columns));
-  return stats;
-}
-
 size_t EstimatedRows(const Plan& child, JoinKind kind) {
-  constexpr size_t kMaxRows = std::numeric_limits<size_t>::max();
-  const size_t multiplier = ApplyPlan::RowsPerOuterRowEstimate(kind);
-  const size_t child_rows = child ? child->EmitRowCount() : 1;
-  return child_rows > kMaxRows / multiplier ? kMaxRows
-                                            : child_rows * multiplier;
+  return plan_detail::SatMul(child ? child->EmitRowCount() : 1,
+                             ApplyPlan::RowsPerOuterRowEstimate(kind));
 }
 
 Schema BuildApplySchema(const Plan& child, const Plan& inner_child,
@@ -87,7 +73,8 @@ ApplyPlan::ApplyPlan(Plan child,
       kind_(kind),
       schema_(BuildApplySchema(child_, inner_child_, alias_, kind_,
                                std::move(schema))),
-      stats_(MakeStats(schema_, EstimatedRows(child_, kind_))) {}
+      stats_(plan_detail::MakeSchemaStats(schema_,
+                                          EstimatedRows(child_, kind_))) {}
 
 ApplyPlan::ApplyPlan(Plan child, Plan inner_child, Expression predicate,
                      JoinKind kind, Schema schema)
@@ -97,7 +84,8 @@ ApplyPlan::ApplyPlan(Plan child, Plan inner_child, Expression predicate,
       kind_(kind),
       schema_(BuildApplySchema(child_, inner_child_, alias_, kind_,
                                std::move(schema))),
-      stats_(MakeStats(schema_, EstimatedRows(child_, kind_))) {}
+      stats_(plan_detail::MakeSchemaStats(schema_,
+                                          EstimatedRows(child_, kind_))) {}
 
 ApplyPlan::ApplyPlan(Plan child, Plan inner_child,
                      std::shared_ptr<const SelectStatement> inner_query,
@@ -111,7 +99,8 @@ ApplyPlan::ApplyPlan(Plan child, Plan inner_child,
       kind_(kind),
       schema_(BuildApplySchema(child_, inner_child_, alias_, kind_,
                                std::move(schema))),
-      stats_(MakeStats(schema_, EstimatedRows(child_, kind_))) {}
+      stats_(plan_detail::MakeSchemaStats(schema_,
+                                          EstimatedRows(child_, kind_))) {}
 
 void ApplyPlan::Dump(std::ostream& output, int indent) const {
   output << Indent(static_cast<size_t>(indent))

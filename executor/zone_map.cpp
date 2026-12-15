@@ -6,7 +6,6 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -27,6 +26,37 @@
 
 namespace tinylamb {
 
+void ZoneMap::InvalidateEnvelope() {
+  has_nan_ = true;
+  envelope_untrusted_ = true;
+  minimum_.reset();
+  maximum_.reset();
+}
+
+template <typename T, typename LessFn, typename UpdateFn>
+void ZoneMap::AddTypedRange(ValueType vt, size_t count, const T& mn,
+                            const T& mx, LessFn&& less,
+                            UpdateFn&& update_extremum) {
+  if (count == 0) {
+    return;
+  }
+  initialized_ = true;
+  value_count_ += count;
+  if (envelope_untrusted_) {
+    return;
+  }
+  if ((minimum_ && minimum_->type != vt) || mx < mn) {
+    InvalidateEnvelope();
+    return;
+  }
+  if (!minimum_ || mn < less(*minimum_)) {
+    update_extremum(minimum_, mn);
+  }
+  if (!maximum_ || less(*maximum_) < mx) {
+    update_extremum(maximum_, mx);
+  }
+}
+
 void ZoneMap::Add(const Value& value) {
   initialized_ = true;
   if (value.IsNull()) {
@@ -36,15 +66,10 @@ void ZoneMap::Add(const Value& value) {
   ++value_count_;
   has_collated_values_ =
       has_collated_values_ || CollationOf(value) == Collation::kCaseInsensitive;
-  // Arrays carry no useful scalar ordering for pruning (element-wise
-  // lexicographic comparison throws across NULL/non-NULL elements), so keep
-  // them out of the min/max envelope.
   if (value.IsArray()) {
     return;
-  }  // PRODUCTION FIX: NaN fails every IEEE comparison, so a NaN that arrived
-  // first poisoned min/max into (NaN, NaN) and MayMatch then pruned batches
-  // that actually contained matching rows. Exclude NaN from the envelope and
-  // keep a flag: its presence must conservatively keep the zone eligible.
+  }
+  // Exclude NaN from the min/max envelope so a leading NaN does not poison it.
   if (value.type == ValueType::kDouble &&
       std::isnan(value.value.double_value)) {
     has_nan_ = true;
@@ -54,10 +79,7 @@ void ZoneMap::Add(const Value& value) {
     return;
   }
   if (minimum_ && minimum_->type != value.type) {
-    has_nan_ = true;
-    envelope_untrusted_ = true;
-    minimum_.reset();
-    maximum_.reset();
+    InvalidateEnvelope();
     return;
   }
   if (!minimum_ || value < *minimum_) {
@@ -68,104 +90,20 @@ void ZoneMap::Add(const Value& value) {
   }
 }
 
-void ZoneMap::AddInt(int64_t value) {
-  initialized_ = true;
-  ++value_count_;
-  if (envelope_untrusted_) {
-    return;
-  }
-  if (minimum_ && minimum_->type != ValueType::kInt64) {
-    has_nan_ = true;
-    envelope_untrusted_ = true;
-    minimum_.reset();
-    maximum_.reset();
-    return;
-  }
-  if (!minimum_ || value < minimum_->value.int_value) {
-    minimum_ = Value(value);
-  }
-  if (!maximum_ || maximum_->value.int_value < value) {
-    maximum_ = Value(value);
-  }
-}
+void ZoneMap::AddInt(int64_t value) { AddIntRange(value, value, 1); }
 
-void ZoneMap::AddDate(int64_t days) {
-  initialized_ = true;
-  ++value_count_;
-  if (envelope_untrusted_) {
-    return;
-  }
-  if (minimum_ && minimum_->type != ValueType::kDate) {
-    has_nan_ = true;
-    envelope_untrusted_ = true;
-    minimum_.reset();
-    maximum_.reset();
-    return;
-  }
-  if (!minimum_ || days < minimum_->value.int_value) {
-    minimum_ = Value::DateFromDays(days);
-  }
-  if (!maximum_ || maximum_->value.int_value < days) {
-    maximum_ = Value::DateFromDays(days);
-  }
-}
+void ZoneMap::AddDate(int64_t days) { AddDateRange(days, days, 1); }
 
 void ZoneMap::AddDouble(double value) {
-  initialized_ = true;
-  ++value_count_;
-  // Same NaN guard as ZoneMap::Add: a leading NaN poisoned the envelope.
   if (std::isnan(value)) {
-    has_nan_ = true;
+    AddDoubleRange(0.0, 0.0, false, true, 1);
     return;
   }
-  if (envelope_untrusted_) {
-    return;
-  }
-  if (minimum_ && minimum_->type != ValueType::kDouble) {
-    has_nan_ = true;
-    envelope_untrusted_ = true;
-    minimum_.reset();
-    maximum_.reset();
-    return;
-  }
-  if (!minimum_ || value < minimum_->value.double_value) {
-    minimum_ = Value(value);
-  }
-  if (!maximum_ || maximum_->value.double_value < value) {
-    maximum_ = Value(value);
-  }
+  AddDoubleRange(value, value, true, false, 1);
 }
 
 void ZoneMap::AddString(std::string_view value) {
-  initialized_ = true;
-  ++value_count_;
-  if (envelope_untrusted_) {
-    return;
-  }
-  if (minimum_ && minimum_->type != ValueType::kVarChar) {
-    has_nan_ = true;
-    envelope_untrusted_ = true;
-    minimum_.reset();
-    maximum_.reset();
-    return;
-  }
-  // T4171: an improving extremum reuses the stored Value's string buffer
-  // (CopyFromStringView assigns in place) instead of allocating a fresh owned
-  // string and dropping the old one on every new min/max.
-  if (!minimum_ || value < minimum_->value.varchar_value) {
-    if (minimum_) {
-      minimum_->CopyFromStringView(value);
-    } else {
-      minimum_ = Value(std::string(value));
-    }
-  }
-  if (!maximum_ || maximum_->value.varchar_value < value) {
-    if (maximum_) {
-      maximum_->CopyFromStringView(value);
-    } else {
-      maximum_ = Value(std::string(value));
-    }
-  }
+  AddStringRange(value, value, 1);
 }
 
 void ZoneMap::AddNull() {
@@ -182,68 +120,17 @@ void ZoneMap::AddNulls(size_t count) {
 }
 
 void ZoneMap::AddIntRange(int64_t mn, int64_t mx, size_t count) {
-  if (count == 0) {
-    return;
-  }
-  initialized_ = true;
-  value_count_ += count;
-  if (envelope_untrusted_) {
-    return;
-  }
-  if (minimum_ && minimum_->type != ValueType::kInt64) {
-    has_nan_ = true;
-    envelope_untrusted_ = true;
-    minimum_.reset();
-    maximum_.reset();
-    return;
-  }
-  // T1935: a reversed interval would make MayMatch reject every row (same
-  // contract AddDoubleRange already enforces).
-  if (mn > mx) {
-    has_nan_ = true;
-    envelope_untrusted_ = true;
-    minimum_.reset();
-    maximum_.reset();
-    return;
-  }
-  if (!minimum_ || mn < minimum_->value.int_value) {
-    minimum_ = Value(mn);
-  }
-  if (!maximum_ || maximum_->value.int_value < mx) {
-    maximum_ = Value(mx);
-  }
+  AddTypedRange(
+      ValueType::kInt64, count, mn, mx,
+      [](const Value& v) { return v.value.int_value; },
+      [](std::optional<Value>& s, int64_t v) { s = Value(v); });
 }
 
 void ZoneMap::AddDateRange(int64_t mn, int64_t mx, size_t count) {
-  if (count == 0) {
-    return;
-  }
-  initialized_ = true;
-  value_count_ += count;
-  if (envelope_untrusted_) {
-    return;
-  }
-  if (minimum_ && minimum_->type != ValueType::kDate) {
-    has_nan_ = true;
-    envelope_untrusted_ = true;
-    minimum_.reset();
-    maximum_.reset();
-    return;
-  }
-  // T1935: reversed interval -> unbounded envelope (see AddIntRange).
-  if (mn > mx) {
-    has_nan_ = true;
-    envelope_untrusted_ = true;
-    minimum_.reset();
-    maximum_.reset();
-    return;
-  }
-  if (!minimum_ || mn < minimum_->value.int_value) {
-    minimum_ = Value::DateFromDays(mn);
-  }
-  if (!maximum_ || maximum_->value.int_value < mx) {
-    maximum_ = Value::DateFromDays(mx);
-  }
+  AddTypedRange(
+      ValueType::kDate, count, mn, mx,
+      [](const Value& v) { return v.value.int_value; },
+      [](std::optional<Value>& s, int64_t v) { s = Value::DateFromDays(v); });
 }
 
 void ZoneMap::AddDoubleRange(double mn, double mx, bool has_bounds,
@@ -251,68 +138,32 @@ void ZoneMap::AddDoubleRange(double mn, double mx, bool has_bounds,
   if (count == 0) {
     return;
   }
-  initialized_ = true;
-  value_count_ += count;
   if (saw_nan) {
     has_nan_ = true;
   }
-  if (!has_bounds || envelope_untrusted_) {
+  if (!has_bounds) {
+    initialized_ = true;
+    value_count_ += count;
     return;
   }
-  if (minimum_ && minimum_->type != ValueType::kDouble) {
-    has_nan_ = true;
-    envelope_untrusted_ = true;
-    minimum_.reset();
-    maximum_.reset();
-    return;
-  }
-  // A reversed interval would make MayMatch reject every row.
-  if (mn > mx) {
-    has_nan_ = true;
-    envelope_untrusted_ = true;
-    minimum_.reset();
-    maximum_.reset();
-    return;
-  }
-  if (!minimum_ || mn < minimum_->value.double_value) {
-    minimum_ = Value(mn);
-  }
-  if (!maximum_ || maximum_->value.double_value < mx) {
-    maximum_ = Value(mx);
-  }
+  AddTypedRange(
+      ValueType::kDouble, count, mn, mx,
+      [](const Value& v) { return v.value.double_value; },
+      [](std::optional<Value>& s, double v) { s = Value(v); });
 }
 
 void ZoneMap::AddStringRange(std::string_view mn, std::string_view mx,
                              size_t count) {
-  if (count == 0) {
-    return;
-  }
-  initialized_ = true;
-  value_count_ += count;
-  if (envelope_untrusted_) {
-    return;
-  }
-  if (minimum_ && minimum_->type != ValueType::kVarChar) {
-    has_nan_ = true;
-    envelope_untrusted_ = true;
-    minimum_.reset();
-    maximum_.reset();
-    return;
-  }
-  // T1935: reversed interval -> unbounded envelope, never a false prune.
-  if (mx < mn) {
-    has_nan_ = true;
-    envelope_untrusted_ = true;
-    minimum_.reset();
-    maximum_.reset();
-    return;
-  }
-  if (!minimum_ || mn < minimum_->value.varchar_value) {
-    minimum_ = Value(std::string(mn));
-  }
-  if (!maximum_ || maximum_->value.varchar_value < mx) {
-    maximum_ = Value(std::string(mx));
-  }
+  AddTypedRange(
+      ValueType::kVarChar, count, mn, mx,
+      [](const Value& v) { return std::string_view(v.value.varchar_value); },
+      [](std::optional<Value>& s, std::string_view v) {
+        if (s) {
+          s->CopyFromStringView(v);
+        } else {
+          s = Value(std::string(v));
+        }
+      });
 }
 
 void ZoneMap::AddOpaque() {
@@ -336,10 +187,7 @@ void ZoneMap::Merge(const ZoneMap& other) {
     return;
   }
   if (minimum_ && other.minimum_ && minimum_->type != other.minimum_->type) {
-    has_nan_ = true;
-    envelope_untrusted_ = true;
-    minimum_.reset();
-    maximum_.reset();
+    InvalidateEnvelope();
     return;
   }
   if (other.minimum_ &&
@@ -410,94 +258,77 @@ bool ComputePrefixUpperBound(std::string_view prefix, std::string* upper_out) {
   return false;
 }
 
+KleeneMask EvalStringLikeRange(std::string_view mn, std::string_view mx,
+                               std::string_view pattern) {
+  std::string prefix;
+  bool has_wildcard = false;
+  if (!ExtractLikeLiteralPrefix(pattern, &prefix, &has_wildcard)) {
+    return kKleeneAll;
+  }
+  if (!has_wildcard) {
+    KleeneMask m = kKleeneNone;
+    if (mn <= prefix && prefix <= mx) {
+      m |= kKleeneT;
+    }
+    if (mn != prefix || mx != prefix) {
+      m |= kKleeneF;
+    }
+    return m;
+  }
+  if (prefix.empty()) {
+    return kKleeneAll;
+  }
+  std::string upper;
+  const bool has_upper = ComputePrefixUpperBound(prefix, &upper);
+  if (mx < prefix || (has_upper && mn >= upper)) {
+    return kKleeneF;
+  }
+  return kKleeneAll;
+}
+
 }  // namespace
 
 bool ZoneMap::MayMatch(BinaryOperation operation, const Value& constant) const {
-  // An uninitialized zone map proves nothing: the producing operator may not
-  // have maintained it, so pruning would silently drop matching rows.
   if (!initialized_) {
     return true;
   }
-  // AddDouble/AddDoubleRange keep NaN out of the finite [minimum_, maximum_]
-  // envelope and set `has_nan_ = true`. Under IEEE-754 / GoogleSQL semantics,
-  // ordered comparisons (`<`, `<=`, `>`, `>=`) and `=` with NaN are FALSE, so
-  // the finite envelope remains sound for them; however `NaN != c` is TRUE for
-  // every non-NULL `c`, so `kNotEquals` must retain any zone with `has_nan_`.
   if (constant.IsNull()) {
     return false;
   }
   if (envelope_untrusted_ || !minimum_ || !maximum_) {
-    // Non-NULL values were observed but excluded from the envelope (arrays,
-    // NaN-only zones) or the envelope was dropped as unreliable (mixed
-    // types, reversed ranges): nothing can be proven, so keep every row.
-    // value_count_ is the single authority for "a non-NULL cell was seen" --
-    // every path that sets has_nan_ has already incremented it, so the two
-    // checks were redundant. has_nan_ only describes why the envelope is
-    // empty and must not independently disable pruning.
     return value_count_ > 0;
   }
-  // Cross-type comparisons (e.g. int constant vs double zone) may match after
-  // implicit conversion; pruning them would silently drop rows.
-  if (minimum_->type != constant.type) {
-    return true;
-  }
-  // An interval-tagged constant compared against an envelope built from
-  // untagged VARCHAR values uses non-commutative TryLess semantics
-  // (untagged < tagged is always true, tagged < untagged is always false),
-  // so envelope pruning is unsound.  Keep the batch.
-  if (constant.IsInterval()) {
-    return true;
-  }
-  // A collation can change the order of values inside a byte-order range:
-  // e.g. ["Z", "a"] contains a match for COLLATE("z", "und:ci"). Until
-  // the zone carries an envelope for each collation, retain such batches.
-  if (has_collated_values_ ||
+  if (minimum_->type != constant.type || constant.IsInterval() ||
+      has_collated_values_ ||
       CollationOf(constant) == Collation::kCaseInsensitive) {
     return true;
   }
   if (operation == BinaryOperation::kLike) {
-    if (minimum_->type != ValueType::kVarChar) {
-      return true;
-    }
-    std::string prefix;
-    bool has_wildcard = false;
-    if (!ExtractLikeLiteralPrefix(constant.value.varchar_value, &prefix,
-                                  &has_wildcard)) {
-      return true;
-    }
-    if (!has_wildcard) {
-      return minimum_->value.varchar_value <= prefix &&
-             prefix <= maximum_->value.varchar_value;
-    }
-    if (prefix.empty()) {
-      return true;
-    }
-    if (maximum_->value.varchar_value < prefix) {
-      return false;
-    }
-    std::string upper;
-    return !ComputePrefixUpperBound(prefix, &upper) ||
-           minimum_->value.varchar_value < upper;
+    return minimum_->type != ValueType::kVarChar ||
+           (EvalStringLikeRange(minimum_->value.varchar_value,
+                                maximum_->value.varchar_value,
+                                constant.value.varchar_value) &
+            kKleeneT) != 0;
   }
-  // Timestamp-formatted strings compare by instant rather than raw byte order
-  // when both operands look like timestamps; keep the zone conservative.
   if (minimum_->type == ValueType::kVarChar &&
       LooksLikeTimestampText(constant.value.varchar_value)) {
     return true;
   }
+  const auto& mn = *minimum_;
+  const auto& mx = *maximum_;
   switch (operation) {
     case BinaryOperation::kEquals:
-      return *minimum_ <= constant && constant <= *maximum_;
+      return mn <= constant && constant <= mx;
     case BinaryOperation::kNotEquals:
-      return has_nan_ || !(*minimum_ == constant && *maximum_ == constant);
+      return has_nan_ || !(mn == constant && mx == constant);
     case BinaryOperation::kLessThan:
-      return *minimum_ < constant;
+      return mn < constant;
     case BinaryOperation::kLessThanEquals:
-      return *minimum_ <= constant;
+      return mn <= constant;
     case BinaryOperation::kGreaterThan:
-      return constant < *maximum_;
+      return constant < mx;
     case BinaryOperation::kGreaterThanEquals:
-      return constant <= *maximum_;
+      return constant <= mx;
     default:
       return true;
   }
@@ -507,88 +338,56 @@ namespace {
 
 enum class Val4 : uint8_t { kT = 0, kF = 1, kU = 2, kE = 3 };
 
-KleeneMask BitFor(Val4 v) noexcept {
+constexpr KleeneMask BitFor(Val4 v) noexcept {
   return static_cast<KleeneMask>(uint8_t{1} << static_cast<uint8_t>(v));
 }
 
 KleeneMask KleeneNot(KleeneMask m) noexcept {
-  KleeneMask out = kKleeneNone;
+  KleeneMask out = m & (kKleeneU | kKleeneE);
   if ((m & kKleeneT) != 0) {
     out |= kKleeneF;
   }
   if ((m & kKleeneF) != 0) {
     out |= kKleeneT;
   }
-  if ((m & kKleeneU) != 0) {
-    out |= kKleeneU;
-  }
-  if ((m & kKleeneE) != 0) {
-    out |= kKleeneE;
-  }
   return out;
 }
 
-KleeneMask KleeneAnd(KleeneMask a, KleeneMask b) noexcept {
-  // Exact 4-valued lift from `lean/TinylambOpt/BlockKleene.lean` (`val4_and`,
-  // strict error propagation).
-  if ((a & kKleeneE) != 0 || (b & kKleeneE) != 0) {
-    // If one side is definitely empty (0), result is 0; if any pair can hit E,
-    // propagate E cleanly alongside other reachable non-error values.
-    if (a == 0 || b == 0) {
-      return 0;
-    }
+// Exact 4-valued lift from `lean/TinylambOpt/BlockKleene.lean`
+// (`val4_and`/`val4_or`).
+KleeneMask KleeneCombine(KleeneMask a, KleeneMask b, bool is_and) noexcept {
+  if (a == 0 || b == 0) {
+    return kKleeneNone;
   }
   KleeneMask out = kKleeneNone;
-  const std::array<Val4, 4> vals = {Val4::kT, Val4::kF, Val4::kU, Val4::kE};
-  for (Val4 va : vals) {
+  constexpr std::array<Val4, 4> kVals = {Val4::kT, Val4::kF, Val4::kU,
+                                         Val4::kE};
+  const Val4 absorbing = is_and ? Val4::kF : Val4::kT;
+  const KleeneMask absorb_bit = is_and ? kKleeneF : kKleeneT;
+  const KleeneMask identity_bit = is_and ? kKleeneT : kKleeneF;
+  for (Val4 va : kVals) {
     if ((a & BitFor(va)) == 0) {
       continue;
     }
-    for (Val4 vb : vals) {
+    for (Val4 vb : kVals) {
       if ((b & BitFor(vb)) == 0) {
         continue;
       }
       if (va == Val4::kE || vb == Val4::kE) {
         out |= kKleeneE;
-      } else if (va == Val4::kF || vb == Val4::kF) {
-        out |= kKleeneF;
+      } else if (va == absorbing || vb == absorbing) {
+        out |= absorb_bit;
       } else if (va == Val4::kU || vb == Val4::kU) {
         out |= kKleeneU;
       } else {
-        out |= kKleeneT;
+        out |= identity_bit;
       }
     }
   }
   return out;
 }
 
-KleeneMask KleeneOr(KleeneMask a, KleeneMask b) noexcept {
-  KleeneMask out = kKleeneNone;
-  const std::array<Val4, 4> vals = {Val4::kT, Val4::kF, Val4::kU, Val4::kE};
-  for (Val4 va : vals) {
-    if ((a & BitFor(va)) == 0) {
-      continue;
-    }
-    for (Val4 vb : vals) {
-      if ((b & BitFor(vb)) == 0) {
-        continue;
-      }
-      if (va == Val4::kE || vb == Val4::kE) {
-        out |= kKleeneE;
-      } else if (va == Val4::kT || vb == Val4::kT) {
-        out |= kKleeneT;
-      } else if (va == Val4::kU || vb == Val4::kU) {
-        out |= kKleeneU;
-      } else {
-        out |= kKleeneF;
-      }
-    }
-  }
-  return out;
-}
-
-bool ExprGuaranteedBooleanOrNull(  // NOLINT(misc-no-recursion)
-    const Expression& expr, const Schema& schema) {
+bool ExprGuaranteedBooleanOrNull(const Expression& expr) {
   if (!expr) {
     return false;
   }
@@ -609,19 +408,9 @@ bool ExprGuaranteedBooleanOrNull(  // NOLINT(misc-no-recursion)
   }
   if (expr->Type() == TypeTag::kBinaryExp) {
     const auto op = expr->AsBinaryExpression().Op();
-    return op == BinaryOperation::kEquals ||
-           op == BinaryOperation::kNotEquals ||
-           op == BinaryOperation::kLessThan ||
-           op == BinaryOperation::kLessThanEquals ||
-           op == BinaryOperation::kGreaterThan ||
-           op == BinaryOperation::kGreaterThanEquals ||
-           op == BinaryOperation::kIsDistinctFrom ||
-           op == BinaryOperation::kIsNotDistinctFrom ||
-           op == BinaryOperation::kLike || op == BinaryOperation::kNotLike ||
-           op == BinaryOperation::kAnd || op == BinaryOperation::kOr ||
-           op == BinaryOperation::kXor;
+    return IsComparisonBinaryOp(op) || op == BinaryOperation::kAnd ||
+           op == BinaryOperation::kOr || op == BinaryOperation::kXor;
   }
-  (void)schema;
   return false;
 }
 
@@ -640,61 +429,61 @@ BinaryOperation FlipOp(BinaryOperation op) noexcept {
   }
 }
 
+template <typename T>
+KleeneMask EvalOrderedBounds(T mn, T mx, T c, BinaryOperation op,
+                             KleeneMask out) noexcept {
+  bool may_t = false;
+  bool may_f = false;
+  switch (op) {
+    case BinaryOperation::kEquals:
+      may_t = (mn <= c && c <= mx);
+      may_f = mn != c || mx != c;
+      break;
+    case BinaryOperation::kNotEquals:
+      may_t = mn != c || mx != c;
+      may_f = (mn <= c && c <= mx);
+      break;
+    case BinaryOperation::kLessThan:
+      may_t = (mn < c);
+      may_f = (mx >= c);
+      break;
+    case BinaryOperation::kLessThanEquals:
+      may_t = (mn <= c);
+      may_f = (mx > c);
+      break;
+    case BinaryOperation::kGreaterThan:
+      may_t = (mx > c);
+      may_f = (mn <= c);
+      break;
+    case BinaryOperation::kGreaterThanEquals:
+      may_t = (mx >= c);
+      may_f = (mn < c);
+      break;
+    default:
+      return kKleeneAll;
+  }
+  if (may_t) {
+    out |= kKleeneT;
+  }
+  if (may_f) {
+    out |= kKleeneF;
+  }
+  return out;
+}
+
 KleeneMask EvalColConstCompare(const LSTableColumnBlock& col,
                                BinaryOperation op, const Value& cval) noexcept {
   if (cval.IsNull()) {
     return kKleeneU;
   }
+  KleeneMask out = col.has_null ? kKleeneU : kKleeneNone;
   if (col.type == ValueType::kInt64 || col.type == ValueType::kDate) {
     if (col.is_unsigned || cval.IsUnsigned() || cval.type != col.type) {
       return kKleeneAll;
     }
-    KleeneMask out = col.has_null ? kKleeneU : kKleeneNone;
-    if (!col.has_min_max) {
-      // No non-NULL values contributed bounds. Preserve whether NULL rows
-      // exist; an empty block can have neither bounds nor NULLs.
-      return out;
-    }
-    const int64_t mn = col.min_int;
-    const int64_t mx = col.max_int;
-    const int64_t c = cval.value.int_value;
-    bool may_t = false;
-    bool may_f = false;
-    switch (op) {
-      case BinaryOperation::kEquals:
-        may_t = (mn <= c && c <= mx);
-        may_f = mn != c || mx != c;
-        break;
-      case BinaryOperation::kNotEquals:
-        may_t = mn != c || mx != c;
-        may_f = (mn <= c && c <= mx);
-        break;
-      case BinaryOperation::kLessThan:
-        may_t = (mn < c);
-        may_f = (mx >= c);
-        break;
-      case BinaryOperation::kLessThanEquals:
-        may_t = (mn <= c);
-        may_f = (mx > c);
-        break;
-      case BinaryOperation::kGreaterThan:
-        may_t = (mx > c);
-        may_f = (mn <= c);
-        break;
-      case BinaryOperation::kGreaterThanEquals:
-        may_t = (mx >= c);
-        may_f = (mn < c);
-        break;
-      default:
-        return kKleeneAll;
-    }
-    if (may_t) {
-      out |= kKleeneT;
-    }
-    if (may_f) {
-      out |= kKleeneF;
-    }
-    return out;
+    return col.has_min_max ? EvalOrderedBounds(col.min_int, col.max_int,
+                                               cval.value.int_value, op, out)
+                           : out;
   }
   if (col.type == ValueType::kDouble) {
     if (col.has_nan) {
@@ -711,79 +500,20 @@ KleeneMask EvalColConstCompare(const LSTableColumnBlock& col,
       return kKleeneAll;
     }
     if (std::isnan(c)) {
-      // Comparison with NaN is FALSE (or TRUE for !=) on non-NULL doubles, and
-      // NULL on NULLs.
-      KleeneMask out = col.has_null ? kKleeneU : kKleeneNone;
       if (col.has_double_min_max) {
         out |= (op == BinaryOperation::kNotEquals) ? kKleeneT : kKleeneF;
       }
       return out;
     }
-    KleeneMask out = col.has_null ? kKleeneU : kKleeneNone;
-    if (!col.has_double_min_max) {
-      return out;
-    }
-    const double mn = col.min_double;
-    const double mx = col.max_double;
-    bool may_t = false;
-    bool may_f = false;
-    switch (op) {
-      case BinaryOperation::kEquals:
-        may_t = (mn <= c && c <= mx);
-        may_f = mn != c || mx != c;
-        break;
-      case BinaryOperation::kNotEquals:
-        may_t = mn != c || mx != c;
-        may_f = (mn <= c && c <= mx);
-        break;
-      case BinaryOperation::kLessThan:
-        may_t = (mn < c);
-        may_f = (mx >= c);
-        break;
-      case BinaryOperation::kLessThanEquals:
-        may_t = (mn <= c);
-        may_f = (mx > c);
-        break;
-      case BinaryOperation::kGreaterThan:
-        may_t = (mx > c);
-        may_f = (mn <= c);
-        break;
-      case BinaryOperation::kGreaterThanEquals:
-        may_t = (mx >= c);
-        may_f = (mn < c);
-        break;
-      default:
-        return kKleeneAll;
-    }
-    if (may_t) {
-      out |= kKleeneT;
-    }
-    if (may_f) {
-      out |= kKleeneF;
-    }
-    return out;
+    return col.has_double_min_max
+               ? EvalOrderedBounds(col.min_double, col.max_double, c, op, out)
+               : out;
   }
   if (col.type == ValueType::kVarChar) {
     if (cval.type != ValueType::kVarChar || cval.IsCaseInsensitive() ||
-        cval.IsInterval()) {
-      return kKleeneAll;
-    }
-    std::string like_prefix;
-    std::string like_upper;
-    bool like_has_wildcard = false;
-    bool like_has_upper = false;
-    if (op == BinaryOperation::kLike) {
-      if (!ExtractLikeLiteralPrefix(cval.value.varchar_value, &like_prefix,
-                                    &like_has_wildcard)) {
-        return kKleeneAll;
-      }
-      if (like_has_wildcard && !like_prefix.empty()) {
-        like_has_upper = ComputePrefixUpperBound(like_prefix, &like_upper);
-      }
-    } else if (LooksLikeTimestampText(cval.value.varchar_value)) {
-      return kKleeneAll;
-    }
-    if (col.dict == nullptr) {
+        cval.IsInterval() || col.dict == nullptr ||
+        (op != BinaryOperation::kLike &&
+         LooksLikeTimestampText(cval.value.varchar_value))) {
       return kKleeneAll;
     }
     const size_t entry_count = col.dict->StringEntryCount();
@@ -792,86 +522,31 @@ KleeneMask EvalColConstCompare(const LSTableColumnBlock& col,
     if (!col.is_const_code && any_bits == 0) {
       return kKleeneAll;
     }
-    KleeneMask out = col.has_null ? kKleeneU : kKleeneNone;
-    bool may_t = false;
-    bool may_f = false;
     const std::string_view c = cval.value.varchar_value;
-    auto eval_entry = [&](std::string_view entry) {
-      if (op == BinaryOperation::kLike) {
-        if (!like_has_wildcard) {
-          if (entry == like_prefix) {
-            may_t = true;
-          } else {
-            may_f = true;
-          }
-          return;
-        }
-        if (!like_prefix.empty() &&
-            (entry < like_prefix || (like_has_upper && entry >= like_upper))) {
-          may_f = true;
-          return;
-        }
-        may_t = true;
-        may_f = true;
-        return;
-      }
-      bool matched = false;
-      switch (op) {
-        case BinaryOperation::kEquals:
-          matched = (entry == c);
-          break;
-        case BinaryOperation::kNotEquals:
-          matched = (entry != c);
-          break;
-        case BinaryOperation::kLessThan:
-          matched = (entry < c);
-          break;
-        case BinaryOperation::kLessThanEquals:
-          matched = (entry <= c);
-          break;
-        case BinaryOperation::kGreaterThan:
-          matched = (entry > c);
-          break;
-        case BinaryOperation::kGreaterThanEquals:
-          matched = (entry >= c);
-          break;
-        default:
-          may_t = true;
-          may_f = true;
-          return;
-      }
-      if (matched) {
-        may_t = true;
-      } else {
-        may_f = true;
-      }
+    const auto eval_entry = [&](std::string_view entry) {
+      return op == BinaryOperation::kLike
+                 ? EvalStringLikeRange(entry, entry, c)
+                 : EvalOrderedBounds(entry, entry, c, op, kKleeneNone);
     };
+    KleeneMask acc = kKleeneNone;
     if (col.is_const_code) {
       if (col.const_code >= entry_count) {
         return kKleeneAll;
       }
-      eval_entry(col.dict->StringEntryAt(col.const_code));
+      acc = eval_entry(col.dict->StringEntryAt(col.const_code));
     } else {
-      for (size_t word_idx = 0; word_idx < col.dict_mask.size(); ++word_idx) {
-        uint64_t mask = col.dict_mask[word_idx];
-        while (mask != 0) {
-          const auto bit = static_cast<size_t>(std::countr_zero(mask));
-          mask &= (mask - 1ULL);
-          const size_t code = (word_idx << 6U) + bit;
+      for (size_t wi = 0; wi < col.dict_mask.size(); ++wi) {
+        for (uint64_t m = col.dict_mask[wi]; m != 0; m &= m - 1ULL) {
+          const size_t code =
+              (wi << 6U) + static_cast<size_t>(std::countr_zero(m));
           if (code >= entry_count) {
             return kKleeneAll;
           }
-          eval_entry(col.dict->StringEntryAt(code));
+          acc |= eval_entry(col.dict->StringEntryAt(code));
         }
       }
     }
-    if (may_t) {
-      out |= kKleeneT;
-    }
-    if (may_f) {
-      out |= kKleeneF;
-    }
-    return out;
+    return out | acc;
   }
   return kKleeneAll;
 }
@@ -927,6 +602,94 @@ IntInterval CheckedDistanceBand(int64_t center, int64_t rad) {
                      .empty = false};
 }
 
+KleeneMask EvalIntPreimageBand(const BinaryExpression& bin,
+                               const Schema& schema,
+                               const LSTablePageBlock& blk) {
+  auto eval_band = [&](int off, const IntInterval& iv) -> KleeneMask {
+    const LSTableColumnBlock& col = blk.columns[static_cast<size_t>(off)];
+    if (col.type != ValueType::kInt64 || col.is_unsigned) {
+      return kKleeneAll;
+    }
+    KleeneMask out = col.has_null ? kKleeneU : kKleeneNone;
+    if (!col.has_min_max) {
+      return out;
+    }
+    if (iv.empty || col.max_int < iv.lo || col.min_int > iv.hi) {
+      return out | kKleeneF;
+    }
+    if (col.min_int >= iv.lo && col.max_int <= iv.hi) {
+      return out | kKleeneT;
+    }
+    return out | kKleeneT | kKleeneF;
+  };
+  auto signed_int = [](const Expression& e, int64_t* out) -> bool {
+    if (!e || e->Type() != TypeTag::kConstantValue) {
+      return false;
+    }
+    const Value& v = e->AsConstantValue().GetValue();
+    if (v.IsNull() || v.type != ValueType::kInt64 || v.IsUnsigned()) {
+      return false;
+    }
+    *out = v.value.int_value;
+    return true;
+  };
+  auto col_off = [&](const Expression& e) -> int {
+    if (!e || e->Type() != TypeTag::kColumnValue) {
+      return -1;
+    }
+    const int off = schema.Offset(e->AsColumnValue().GetColumnName());
+    return (off >= 0 && blk.columns.Contains(static_cast<size_t>(off))) ? off
+                                                                        : -1;
+  };
+  Expression lhs = bin.Left(), rhs = bin.Right();
+  BinaryOperation bop = bin.Op();
+  if (lhs && lhs->Type() == TypeTag::kConstantValue && rhs &&
+      rhs->Type() != TypeTag::kConstantValue) {
+    std::swap(lhs, rhs);
+    bop = FlipOp(bop);
+  }
+  int64_t rv = 0;
+  if (!lhs || !signed_int(rhs, &rv) ||
+      lhs->Type() != TypeTag::kFunctionCallExp) {
+    return kKleeneAll;
+  }
+  const auto& fc = lhs->AsFunctionCallExpression();
+  if ((bop == BinaryOperation::kLessThanEquals ||
+       bop == BinaryOperation::kLessThan) &&
+      (fc.FuncName() == "abs" || fc.FuncName() == "ABS") &&
+      fc.Args().size() == 1 && fc.Args()[0] &&
+      fc.Args()[0]->Type() == TypeTag::kBinaryExp &&
+      fc.Args()[0]->AsBinaryExpression().Op() == BinaryOperation::kSubtract) {
+    const auto& sub = fc.Args()[0]->AsBinaryExpression();
+    int off = col_off(sub.Left());
+    int64_t cv = 0;
+    if (off >= 0 && signed_int(sub.Right(), &cv)) {
+      const int64_t rad =
+          bop == BinaryOperation::kLessThanEquals
+              ? rv
+              : (rv == std::numeric_limits<int64_t>::min() ? -1 : rv - 1);
+      const auto& col = blk.columns[static_cast<size_t>(off)];
+      int64_t t1 = 0, t2 = 0;
+      if (col.has_min_max && !__builtin_sub_overflow(col.min_int, cv, &t1) &&
+          !__builtin_sub_overflow(col.max_int, cv, &t2) &&
+          t1 != std::numeric_limits<int64_t>::min() &&
+          t2 != std::numeric_limits<int64_t>::min()) {
+        return eval_band(off, CheckedDistanceBand(cv, rad));
+      }
+    }
+  }
+  if (bop == BinaryOperation::kEquals &&
+      (fc.FuncName() == "div" || fc.FuncName() == "DIV") &&
+      fc.Args().size() == 2) {
+    const int off = col_off(fc.Args()[0]);
+    int64_t dv = 0;
+    if (off >= 0 && signed_int(fc.Args()[1], &dv) && dv > 0) {
+      return eval_band(off, TruncBucketPreimage(dv, rv));
+    }
+  }
+  return kKleeneAll;
+}
+
 KleeneMask EvalKleeneImpl(  // NOLINT(misc-no-recursion)
     const Expression& expr, const Schema& schema, const LSTablePageBlock& blk) {
   if (!expr || blk.row_count == 0) {
@@ -935,10 +698,7 @@ KleeneMask EvalKleeneImpl(  // NOLINT(misc-no-recursion)
   switch (expr->Type()) {
     case TypeTag::kConstantValue: {
       const Value& v = expr->AsConstantValue().GetValue();
-      if (v.IsNull()) {
-        return kKleeneU;
-      }
-      return v.Truthy() ? kKleeneT : kKleeneF;
+      return v.IsNull() ? kKleeneU : (v.Truthy() ? kKleeneT : kKleeneF);
     }
     case TypeTag::kUnaryExp: {
       const UnaryExpression& u = expr->AsUnaryExpression();
@@ -953,75 +713,54 @@ KleeneMask EvalKleeneImpl(  // NOLINT(misc-no-recursion)
           return kKleeneAll;
         }
         const LSTableColumnBlock& col = blk.columns[static_cast<size_t>(off)];
-        KleeneMask is_null_mask = kKleeneNone;
+        KleeneMask m = kKleeneTF;
         if (!col.has_null) {
-          is_null_mask = kKleeneF;
+          m = kKleeneF;
         } else if (((col.type == ValueType::kInt64 ||
                      col.type == ValueType::kDate) &&
                     !col.has_min_max) ||
                    (col.type == ValueType::kDouble && !col.has_double_min_max &&
                     !col.has_nan)) {
-          is_null_mask = kKleeneT;
-        } else {
-          is_null_mask = kKleeneTF;
+          m = kKleeneT;
         }
-        return u.Op() == UnaryOperation::kIsNull ? is_null_mask
-                                                 : KleeneNot(is_null_mask);
+        return u.Op() == UnaryOperation::kIsNull ? m : KleeneNot(m);
       }
       const KleeneMask inner = EvalKleeneImpl(u.Child(), schema, blk);
       if (u.Op() == UnaryOperation::kNot) {
         return KleeneNot(inner);
       }
-      if (!ExprGuaranteedBooleanOrNull(u.Child(), schema)) {
+      if (!ExprGuaranteedBooleanOrNull(u.Child())) {
         return kKleeneAll;
       }
-      KleeneMask out = (inner & kKleeneE);
-      switch (u.Op()) {
-        case UnaryOperation::kIsTrue:
-          if ((inner & kKleeneT) != 0) {
-            out |= kKleeneT;
-          }
-          if ((inner & (kKleeneF | kKleeneU)) != 0) {
-            out |= kKleeneF;
-          }
-          return out;
-        case UnaryOperation::kIsNotTrue:
-          if ((inner & (kKleeneF | kKleeneU)) != 0) {
-            out |= kKleeneT;
-          }
-          if ((inner & kKleeneT) != 0) {
-            out |= kKleeneF;
-          }
-          return out;
-        case UnaryOperation::kIsFalse:
-          if ((inner & kKleeneF) != 0) {
-            out |= kKleeneT;
-          }
-          if ((inner & (kKleeneT | kKleeneU)) != 0) {
-            out |= kKleeneF;
-          }
-          return out;
-        case UnaryOperation::kIsNotFalse:
-          if ((inner & (kKleeneT | kKleeneU)) != 0) {
-            out |= kKleeneT;
-          }
-          if ((inner & kKleeneF) != 0) {
-            out |= kKleeneF;
-          }
-          return out;
-        default:
-          return kKleeneAll;
+      const KleeneMask true_in =
+          u.Op() == UnaryOperation::kIsTrue
+              ? kKleeneT
+              : (u.Op() == UnaryOperation::kIsNotTrue
+                     ? (kKleeneF | kKleeneU)
+                     : (u.Op() == UnaryOperation::kIsFalse
+                            ? kKleeneF
+                            : (u.Op() == UnaryOperation::kIsNotFalse
+                                   ? (kKleeneT | kKleeneU)
+                                   : 0)));
+      if (true_in == 0) {
+        return kKleeneAll;
       }
+      KleeneMask out = inner & kKleeneE;
+      if ((inner & true_in) != 0) {
+        out |= kKleeneT;
+      }
+      if ((inner & ((kKleeneT | kKleeneF | kKleeneU) ^ true_in)) != 0) {
+        out |= kKleeneF;
+      }
+      return out;
     }
     case TypeTag::kBinaryExp: {
       const BinaryExpression& bin = expr->AsBinaryExpression();
-      if (bin.Op() == BinaryOperation::kAnd) {
-        return KleeneAnd(EvalKleeneImpl(bin.Left(), schema, blk),
-                         EvalKleeneImpl(bin.Right(), schema, blk));
-      }
-      if (bin.Op() == BinaryOperation::kOr) {
-        return KleeneOr(EvalKleeneImpl(bin.Left(), schema, blk),
-                        EvalKleeneImpl(bin.Right(), schema, blk));
+      if (bin.Op() == BinaryOperation::kAnd ||
+          bin.Op() == BinaryOperation::kOr) {
+        return KleeneCombine(EvalKleeneImpl(bin.Left(), schema, blk),
+                             EvalKleeneImpl(bin.Right(), schema, blk),
+                             bin.Op() == BinaryOperation::kAnd);
       }
       Expression col_expr;
       Expression const_expr;
@@ -1038,123 +777,9 @@ KleeneMask EvalKleeneImpl(  // NOLINT(misc-no-recursion)
         op = FlipOp(op);
         flipped = true;
       } else {
-        // Lean-backed (lean/TinylambOpt/Storage/IndexPreimages.lean:
-        // CheckedDistanceBand_sound, TruncBucket_sound): derive exact integer
-        // preimage intervals for `ABS(col - center) <= rad` (or `< rad`) and
-        // `col / d = q` so zone maps prune blocks without row evaluation.
-        auto eval_int_band = [&](const ColumnName& cn,
-                                 const IntInterval& iv) -> KleeneMask {
-          const int off = schema.Offset(cn);
-          if (off < 0 || !blk.columns.Contains(static_cast<size_t>(off))) {
-            return kKleeneAll;
-          }
-          const LSTableColumnBlock& col = blk.columns[static_cast<size_t>(off)];
-          if (col.type != ValueType::kInt64 || col.is_unsigned) {
-            return kKleeneAll;
-          }
-          KleeneMask out = col.has_null ? kKleeneU : kKleeneNone;
-          if (!col.has_min_max) {
-            return out;
-          }
-          if (iv.empty || col.max_int < iv.lo || col.min_int > iv.hi) {
-            return out | kKleeneF;
-          }
-          if (col.min_int >= iv.lo && col.max_int <= iv.hi) {
-            return out | kKleeneT;
-          }
-          return out | kKleeneT | kKleeneF;
-        };
-        Expression lhs = bin.Left();
-        Expression rhs = bin.Right();
-        BinaryOperation bop = bin.Op();
-        if (lhs && lhs->Type() == TypeTag::kConstantValue && rhs &&
-            rhs->Type() != TypeTag::kConstantValue) {
-          std::swap(lhs, rhs);
-          bop = FlipOp(bop);
-        }
-        if (lhs && rhs && rhs->Type() == TypeTag::kConstantValue) {
-          const Value& rv = rhs->AsConstantValue().GetValue();
-          if (!rv.IsNull() && rv.type == ValueType::kInt64 &&
-              !rv.IsUnsigned()) {
-            // Case 1: ABS(col - center) <= rad (or < rad).
-            if ((bop == BinaryOperation::kLessThanEquals ||
-                 bop == BinaryOperation::kLessThan) &&
-                lhs->Type() == TypeTag::kFunctionCallExp) {
-              const auto& fc = lhs->AsFunctionCallExpression();
-              if ((fc.FuncName() == "abs" || fc.FuncName() == "ABS") &&
-                  fc.Args().size() == 1 && fc.Args()[0] &&
-                  fc.Args()[0]->Type() == TypeTag::kBinaryExp &&
-                  fc.Args()[0]->AsBinaryExpression().Op() ==
-                      BinaryOperation::kSubtract) {
-                const auto& sub = fc.Args()[0]->AsBinaryExpression();
-                if (sub.Left() && sub.Left()->Type() == TypeTag::kColumnValue &&
-                    sub.Right() &&
-                    sub.Right()->Type() == TypeTag::kConstantValue) {
-                  const Value& cv = sub.Right()->AsConstantValue().GetValue();
-                  if (!cv.IsNull() && cv.type == ValueType::kInt64 &&
-                      !cv.IsUnsigned()) {
-                    const int64_t rad =
-                        bop == BinaryOperation::kLessThanEquals
-                            ? rv.value.int_value
-                            : (rv.value.int_value ==
-                                       std::numeric_limits<int64_t>::min()
-                                   ? -1
-                                   : rv.value.int_value - 1);
-                    const auto iv =
-                        CheckedDistanceBand(cv.value.int_value, rad);
-                    // Guard against signed overflow in `col - center` when
-                    // min/max could overflow int64.
-                    const int off = schema.Offset(
-                        sub.Left()->AsColumnValue().GetColumnName());
-                    if (off >= 0 &&
-                        blk.columns.Contains(static_cast<size_t>(off))) {
-                      const auto& col = blk.columns[static_cast<size_t>(off)];
-                      int64_t tmp1 = 0;
-                      int64_t tmp2 = 0;
-                      if (col.has_min_max &&
-                          !__builtin_sub_overflow(col.min_int,
-                                                  cv.value.int_value, &tmp1) &&
-                          !__builtin_sub_overflow(col.max_int,
-                                                  cv.value.int_value, &tmp2) &&
-                          tmp1 != std::numeric_limits<int64_t>::min() &&
-                          tmp2 != std::numeric_limits<int64_t>::min()) {
-                        return eval_int_band(
-                            sub.Left()->AsColumnValue().GetColumnName(), iv);
-                      }
-                    }
-                  }
-                }
-              }
-            }
-            // Case 2: DIV(col, d) = q (exact integer truncation toward zero).
-            if (bop == BinaryOperation::kEquals &&
-                lhs->Type() == TypeTag::kFunctionCallExp) {
-              const auto& fc = lhs->AsFunctionCallExpression();
-              if ((fc.FuncName() == "div" || fc.FuncName() == "DIV") &&
-                  fc.Args().size() == 2 && fc.Args()[0] &&
-                  fc.Args()[0]->Type() == TypeTag::kColumnValue &&
-                  fc.Args()[1] &&
-                  fc.Args()[1]->Type() == TypeTag::kConstantValue) {
-                const Value& dv = fc.Args()[1]->AsConstantValue().GetValue();
-                if (!dv.IsNull() && dv.type == ValueType::kInt64 &&
-                    !dv.IsUnsigned() && dv.value.int_value > 0) {
-                  const auto iv = TruncBucketPreimage(dv.value.int_value,
-                                                      rv.value.int_value);
-                  return eval_int_band(
-                      fc.Args()[0]->AsColumnValue().GetColumnName(), iv);
-                }
-              }
-            }
-          }
-        }
-        return kKleeneAll;
+        return EvalIntPreimageBand(bin, schema, blk);
       }
-      if (op != BinaryOperation::kEquals && op != BinaryOperation::kNotEquals &&
-          op != BinaryOperation::kLessThan &&
-          op != BinaryOperation::kLessThanEquals &&
-          op != BinaryOperation::kGreaterThan &&
-          op != BinaryOperation::kGreaterThanEquals &&
-          (op != BinaryOperation::kLike || flipped)) {
+      if (!IsComparison(op) && (op != BinaryOperation::kLike || flipped)) {
         return kKleeneAll;
       }
       const int off = schema.Offset(col_expr->AsColumnValue().GetColumnName());
@@ -1183,9 +808,11 @@ KleeneMask EvalKleeneImpl(  // NOLINT(misc-no-recursion)
         if (!item || item->Type() != TypeTag::kConstantValue) {
           return kKleeneAll;
         }
-        acc = KleeneOr(acc,
-                       EvalColConstCompare(col, BinaryOperation::kEquals,
-                                           item->AsConstantValue().GetValue()));
+        acc = KleeneCombine(
+            acc,
+            EvalColConstCompare(col, BinaryOperation::kEquals,
+                                item->AsConstantValue().GetValue()),
+            /*is_and=*/false);
       }
       return acc;
     }
@@ -1204,19 +831,13 @@ KleeneMask EvaluateBlockKleene(const Expression& expr, const Schema& schema,
 bool CanSkipLikeBlockByTrigrams(std::string_view like_pattern,
                                 const TrigramBlockSummary& summary,
                                 char escape_char) noexcept {
-  // Parse literal runs between `%` and `_` wildcards (honoring escape_char).
-  // Any literal run of length >= 3 yields mandatory trigrams that MUST appear
-  // in every matching row (`TrigramSkip.trigram_skip_sound`).
   std::array<uint8_t, 3> win = {0, 0, 0};
   size_t run_len = 0;
   for (size_t i = 0; i < like_pattern.size(); ++i) {
     char ch = like_pattern[i];
-    if (escape_char != '\0' && ch == escape_char) {
-      if (i + 1 < like_pattern.size()) {
-        ch = like_pattern[++i];
-      } else {
-        // Trailing bare escape char: treat as literal.
-      }
+    if (escape_char != '\0' && ch == escape_char &&
+        i + 1 < like_pattern.size()) {
+      ch = like_pattern[++i];
     } else if (ch == '%' || ch == '_') {
       run_len = 0;
       continue;
@@ -1225,9 +846,7 @@ bool CanSkipLikeBlockByTrigrams(std::string_view like_pattern,
     if (run_len < 3) {
       win[run_len++] = b;
     } else {
-      win[0] = win[1];
-      win[1] = win[2];
-      win[2] = b;
+      win = {win[1], win[2], b};
     }
     if (run_len == 3 && !summary.MayContainTrigram(win[0], win[1], win[2])) {
       return true;
@@ -1239,13 +858,10 @@ bool CanSkipLikeBlockByTrigrams(std::string_view like_pattern,
 bool CanSkipBlockByBloomIntersection(const BlockBloomSignature& build_sig,
                                      const BlockBloomSignature& probe_sig,
                                      bool null_safe_eq) noexcept {
-  // (H1) Seed and bit-width must match; otherwise skipping is unsound.
   if (build_sig.seed != probe_sig.seed || build_sig.words.empty() ||
       build_sig.words.size() != probe_sig.words.size()) {
     return false;
   }
-  // `nullSafeSkip_sound`: NULL-safe equality (`IS NOT DISTINCT FROM`) matches
-  // when both sides contain NULL even if non-NULL signatures are disjoint.
   if (null_safe_eq && build_sig.has_null && probe_sig.has_null) {
     return false;
   }

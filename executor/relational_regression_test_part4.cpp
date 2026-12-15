@@ -83,9 +83,7 @@ TEST_F(RelationalRegressionTest,
           std::vector<Value>{Value(static_cast<int64_t>(k)), value});
     }
   }
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<ColumnarTable>, columns,
-                        BuildColumnarTableFromRows(input->schema, rows));
-  input->SetColumnarTable(std::move(columns), false);
+  input->rows = std::move(rows);
   const Schema outer_schema("o",
                             {Column(ColumnName("o", "k"), ValueType::kInt64)});
   for (const auto kind : {AggregationType::kMin, AggregationType::kMax}) {
@@ -294,18 +292,13 @@ TEST_F(RelationalRegressionTest, ColumnarCorrelatedFilterRetainsPayloads) {
   inner->schema = Schema(
       "d", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
             Column("unused", ValueType::kVarChar)});
-  auto inner_columns = std::make_shared<ColumnarTable>();
-  ColumnarChunk inner_chunk;
-  inner_chunk.InitFromSchema(inner->schema, 8);
   for (int i = 1; i <= 4; ++i) {
     for (int duplicate = 0; duplicate < 2; ++duplicate) {
-      inner_chunk.AppendRow(
+      inner->rows.push_back(
           Row({Value(i), i == 3 ? Value() : Value(i + duplicate),
                Value(std::string(1024, 'x'))}));
     }
   }
-  inner_columns->AppendChunk(std::move(inner_chunk));
-  inner->SetColumnarTable(std::move(inner_columns), false);
   auto subquery = std::make_shared<SelectStatement>(
       std::vector<NamedExpression>{NamedExpression(
           "m", AggregateExpressionExp(AggregationType::kMin,
@@ -330,25 +323,19 @@ TEST_F(RelationalRegressionTest, ColumnarCorrelatedFilterRetainsPayloads) {
   input.schema =
       Schema("o", {Column(ColumnName("o", "k"), ValueType::kInt64),
                    Column(ColumnName("o", "payload"), ValueType::kVarChar)});
-  auto columns = std::make_shared<ColumnarTable>();
   std::vector<Row> expected;
   expected.reserve(12);
   for (int i = 0; i < 6; ++i) {
-    ColumnarChunk chunk;
-    chunk.InitFromSchema(input.schema, 2);
-    // Separate chunks cover all-pass, all-rejected, NULL, and partial chunks.
     for (int j = 0; j < 2; ++j) {
       const int key = (i * 2 + j) % 5;
       Row row({key == 0 ? Value() : Value(key),
                Value(std::string(256, static_cast<char>('a' + (i * 2) + j)))});
-      chunk.AppendRow(row);
+      input.rows.push_back(row);
       if (key == 2 || key == 4) {
-        expected.push_back(row);
+        expected.push_back(std::move(row));
       }
     }
-    columns->AppendChunk(std::move(chunk));
   }
-  input.SetColumnarTable(std::move(columns), false);
   ASSIGN_OR_ASSERT_FAIL(Relation, output,
                         FinishQuery(ctx, statement, std::move(input), nullptr,
                                     {{"d", inner}}, true));
@@ -374,23 +361,10 @@ TEST_F(RelationalRegressionTest, CorrelationDomainReadsGatheredKeyOnly) {
                                 Row({Value(), Value("null key")}),
                                 Row({key(-3), Value("negative key")}),
                                 Row({Value(1.5), Value("foreign key type")})};
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<ColumnarTable>, base,
-                          BuildColumnarTableFromRows(schema, rows));
-    auto indices = std::make_shared<ChunkGatherIndex>();
-    indices->source_table = base;
-    indices->src_chunks.assign(6, 0);
-    indices->src_rows = {0, 2, ChunkGatherIndex::kNullRow, 1, 0, 3};
-    ColumnarChunk chunk;
-    chunk.rows = indices->src_rows.size();
-    chunk.columns.resize(2);
-    chunk.columns[0].SetGathered(indices, 0, type, false, false, false, true);
-    chunk.columns[1].SetGathered(indices, 1, ValueType::kVarChar, false, false,
-                                 true, true);
-    auto gathered = std::make_shared<ColumnarTable>();
-    gathered->AppendChunk(std::move(chunk));
     Relation domain;
     domain.schema = schema;
-    domain.SetColumnarTable(gathered, false);
+    domain.rows = {rows[0], rows[2], Row({Value(), Value()}),
+                   rows[1], rows[0], rows[3]};
     ExecutionRuntime runtime;
     runtime.correlated_outer_relation = &domain;
     const Schema source("s",
@@ -408,7 +382,7 @@ TEST_F(RelationalRegressionTest, CorrelationDomainReadsGatheredKeyOnly) {
       EXPECT_EQ(!filter_value.group->Reject(k), k == -3 || k == 2);
     }
     // A new domain must not retain keys from the previous gathered image.
-    domain.columnar.reset();
+    domain.ResetContents();
     domain.rows = {Row({key(7), Value("replacement")})};
     const auto replacement = CorrelationDomainFilter(
         source, 1, ColumnName("o", "k"), {1, 0}, runtime);
@@ -426,7 +400,7 @@ TEST_F(RelationalRegressionTest,
        ScanReloadsAggregateCacheMarkerBelowBackingThreshold) {
   RelationalRun(*rs_, "CREATE TABLE MarkerProbe(k INT64, v INT64)");
   RelationalRun(*rs_, "INSERT INTO MarkerProbe VALUES (1,10),(2,20),(3,NULL)");
-  for (bool columnar : {false, true}) {
+  {
     auto ctx = rs_->BeginReadOnlyContext();
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
                           ctx.GetTable("MarkerProbe"));
@@ -444,10 +418,9 @@ TEST_F(RelationalRegressionTest,
     const std::vector<Expression> predicates{
         BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kGreaterThan,
                             ConstantValueExp(Value(1)))};
-    ASSIGN_OR_ASSERT_FAIL(
-        relational_detail::Relation, result,
-        relational_detail::LoadSource(ctx, source, nullptr, {}, nullptr,
-                                      &predicates, nullptr, nullptr, columnar));
+    ASSIGN_OR_ASSERT_FAIL(relational_detail::Relation, result,
+                          relational_detail::LoadSource(
+                              ctx, source, nullptr, {}, nullptr, &predicates));
     std::map<int64_t, Row> actual;
     ASSERT_SUCCESS(result.ForEachRow(
         [&](const Row& row) { actual.emplace(row[0].value.int_value, row); }));

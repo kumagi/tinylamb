@@ -25,6 +25,19 @@ namespace tinylamb {
 
 namespace {
 
+enum class WordBitOp : uint8_t { kAnd, kOr, kNot };
+
+template <WordBitOp Op>
+inline uint64_t EvalScalarWord(uint64_t a, uint64_t b) {
+  if constexpr (Op == WordBitOp::kAnd) {
+    return a & b;
+  } else if constexpr (Op == WordBitOp::kOr) {
+    return a | b;
+  } else {
+    return ~a;
+  }
+}
+
 #ifdef TINYLAMB_SELVEC_X86
 bool HasAvx2() {
   static const bool supported = __builtin_cpu_supports("avx2");
@@ -37,63 +50,36 @@ bool HasAvx512Vl() {
   return supported;
 }
 
-__attribute__((target("avx2"))) void BitwiseAndWordsAvx2(const uint64_t* a,
-                                                         const uint64_t* b,
-                                                         uint64_t* dst,
-                                                         size_t count) {
-  size_t i = 0;
-  const size_t vec_end = count & ~size_t{3};
-  for (; i < vec_end; i += 4) {
-    const __m256i va =
-        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
-    const __m256i vb =
-        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
-                        _mm256_and_si256(va, vb));
-  }
-  for (; i < count; ++i) {
-    dst[i] = a[i] & b[i];
-  }
-}
-
-__attribute__((target("avx2"))) void BitwiseOrWordsAvx2(const uint64_t* a,
-                                                        const uint64_t* b,
-                                                        uint64_t* dst,
-                                                        size_t count) {
-  size_t i = 0;
-  const size_t vec_end = count & ~size_t{3};
-  for (; i < vec_end; i += 4) {
-    const __m256i va =
-        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
-    const __m256i vb =
-        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
-                        _mm256_or_si256(va, vb));
-  }
-  for (; i < count; ++i) {
-    dst[i] = a[i] | b[i];
-  }
-}
-
-__attribute__((target("avx2"))) void BitwiseNotWordsAvx2(const uint64_t* src,
-                                                         uint64_t* dst,
-                                                         size_t count) {
+template <WordBitOp Op>
+__attribute__((target("avx2"))) void BitwiseWordsAvx2(const uint64_t* a,
+                                                      const uint64_t* b,
+                                                      uint64_t* dst,
+                                                      size_t count) {
   const __m256i ones = _mm256_set1_epi64x(-1);
   size_t i = 0;
-  const size_t vec_end = count & ~size_t{3};
-  for (; i < vec_end; i += 4) {
-    const __m256i v =
-        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
-                        _mm256_xor_si256(v, ones));
+  for (; i < (count & ~size_t{3}); i += 4) {
+    const __m256i va =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
+    __m256i res;
+    if constexpr (Op == WordBitOp::kNot) {
+      res = _mm256_xor_si256(va, ones);
+    } else {
+      const __m256i vb =
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
+      res = (Op == WordBitOp::kAnd) ? _mm256_and_si256(va, vb)
+                                    : _mm256_or_si256(va, vb);
+    }
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), res);
   }
   for (; i < count; ++i) {
-    dst[i] = ~src[i];
+    dst[i] = EvalScalarWord<Op>(a[i], b ? b[i] : 0);
   }
 }
 
-__attribute__((target("avx512f,avx512vl"))) size_t ToSelectionVectorAvx512(
-    const uint64_t* words, size_t word_count, size_t size, uint32_t* out) {
+template <bool IsScatter>
+__attribute__((target("avx512f,avx512vl"))) size_t
+CompressBitsAvx512(const uint64_t* words, size_t word_count, size_t size,
+                   const uint32_t* src, uint32_t* dst) {
   const __m256i offsets = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
   size_t out_pos = 0;
   for (size_t word_idx = 0; word_idx < word_count; ++word_idx) {
@@ -110,34 +96,52 @@ __attribute__((target("avx512f,avx512vl"))) size_t ToSelectionVectorAvx512(
       continue;
     }
     if (w == ~uint64_t{0} && valid_bits == 64) {
-      const auto b = static_cast<uint32_t>(base);
-      for (uint32_t j = 0; j < 64; j += 8) {
-        const __m256i pos = _mm256_add_epi32(
-            offsets, _mm256_set1_epi32(std::bit_cast<int32_t>(b + j)));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + out_pos), pos);
-        out_pos += 8;
+      if constexpr (IsScatter) {
+        std::memcpy(dst + out_pos, src + base, 64 * sizeof(uint32_t));
+        out_pos += 64;
+      } else {
+        const auto b = static_cast<uint32_t>(base);
+        for (uint32_t j = 0; j < 64; j += 8) {
+          const __m256i pos = _mm256_add_epi32(
+              offsets, _mm256_set1_epi32(std::bit_cast<int32_t>(b + j)));
+          _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + out_pos), pos);
+          out_pos += 8;
+        }
       }
       continue;
     }
-    const auto b = static_cast<uint32_t>(base);
-    for (uint32_t j = 0; j < 64 && w != 0; j += 8, w >>= 8) {
+    size_t j = 0;
+    const size_t vec_bits = IsScatter ? (valid_bits & ~size_t{7}) : 64;
+    for (; j < vec_bits && w != 0; j += 8, w >>= 8) {
       const auto mask = static_cast<__mmask8>(w & 0xFFU);
       if (mask == 0) {
         continue;
       }
-      const __m256i pos = _mm256_add_epi32(
-          offsets, _mm256_set1_epi32(std::bit_cast<int32_t>(b + j)));
-      _mm256_mask_compressstoreu_epi32(out + out_pos, mask, pos);
+      const __m256i vals =
+          IsScatter ? _mm256_loadu_si256(
+                          reinterpret_cast<const __m256i*>(src + base + j))
+                    : _mm256_add_epi32(offsets,
+                                       _mm256_set1_epi32(std::bit_cast<int32_t>(
+                                           static_cast<uint32_t>(base + j))));
+      _mm256_mask_compressstoreu_epi32(dst + out_pos, mask, vals);
       out_pos +=
           static_cast<size_t>(std::popcount(static_cast<uint32_t>(mask)));
+    }
+    if constexpr (IsScatter) {
+      while (w != 0) {
+        dst[out_pos++] =
+            src[base + j + static_cast<size_t>(std::countr_zero(w))];
+        w &= w - 1;
+      }
     }
   }
   return out_pos;
 }
+#endif
 
-__attribute__((target("avx512f,avx512vl"))) size_t
-RankScatterAvx512(const uint64_t* words, size_t word_count, size_t size,
-                  const uint32_t* src, uint32_t* dst) {
+template <bool IsScatter>
+size_t CompressBitsScalar(const uint64_t* words, size_t word_count, size_t size,
+                          const uint32_t* src, uint32_t* dst) {
   size_t out_pos = 0;
   for (size_t word_idx = 0; word_idx < word_count; ++word_idx) {
     const size_t base = word_idx * 64;
@@ -153,99 +157,78 @@ RankScatterAvx512(const uint64_t* words, size_t word_count, size_t size,
       continue;
     }
     if (w == ~uint64_t{0} && valid_bits == 64) {
-      std::memcpy(dst + out_pos, src + base, 64 * sizeof(uint32_t));
+      if constexpr (IsScatter) {
+        std::memcpy(dst + out_pos, src + base, 64 * sizeof(uint32_t));
+      } else {
+        const auto b = static_cast<uint32_t>(base);
+        for (uint32_t i = 0; i < 64; ++i) {
+          dst[out_pos + i] = b + i;
+        }
+      }
       out_pos += 64;
       continue;
     }
-    size_t j = 0;
-    const size_t vec_bits = valid_bits & ~size_t{7};
-    for (; j < vec_bits && w != 0; j += 8, w >>= 8) {
-      const auto mask = static_cast<__mmask8>(w & 0xFFU);
-      if (mask == 0) {
-        continue;
-      }
-      const __m256i vals =
-          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + base + j));
-      _mm256_mask_compressstoreu_epi32(dst + out_pos, mask, vals);
-      out_pos +=
-          static_cast<size_t>(std::popcount(static_cast<uint32_t>(mask)));
-    }
     while (w != 0) {
-      const int bit = std::countr_zero(w);
-      dst[out_pos++] = src[base + j + static_cast<size_t>(bit)];
+      const size_t bit = base + static_cast<size_t>(std::countr_zero(w));
+      dst[out_pos++] = IsScatter ? src[bit] : static_cast<uint32_t>(bit);
       w &= w - 1;
     }
   }
   return out_pos;
 }
-#endif
 
-void BitwiseAndWords(const uint64_t* a, const uint64_t* b, uint64_t* dst,
-                     size_t count) {
+template <WordBitOp Op>
+void BitwiseWords(const uint64_t* a, const uint64_t* b, uint64_t* dst,
+                  size_t count) {
 #ifdef TINYLAMB_SELVEC_X86
   if (count >= 4 && HasAvx2()) {
-    BitwiseAndWordsAvx2(a, b, dst, count);
+    BitwiseWordsAvx2<Op>(a, b, dst, count);
     return;
   }
 #elif defined(__aarch64__)
   size_t i = 0;
-  const size_t vec_end = count & ~size_t{1};
-  for (; i < vec_end; i += 2) {
-    vst1q_u64(dst + i, vandq_u64(vld1q_u64(a + i), vld1q_u64(b + i)));
+  for (; i < (count & ~size_t{1}); i += 2) {
+    const uint64x2_t va = vld1q_u64(a + i);
+    uint64x2_t res;
+    if constexpr (Op == WordBitOp::kAnd) {
+      res = vandq_u64(va, vld1q_u64(b + i));
+    } else if constexpr (Op == WordBitOp::kOr) {
+      res = vorrq_u64(va, vld1q_u64(b + i));
+    } else {
+      res = vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(va)));
+    }
+    vst1q_u64(dst + i, res);
   }
   for (; i < count; ++i) {
-    dst[i] = a[i] & b[i];
+    dst[i] = EvalScalarWord<Op>(a[i], b ? b[i] : 0);
   }
   return;
 #endif
   for (size_t i = 0; i < count; ++i) {
-    dst[i] = a[i] & b[i];
+    dst[i] = EvalScalarWord<Op>(a[i], b ? b[i] : 0);
   }
 }
 
-void BitwiseOrWords(const uint64_t* a, const uint64_t* b, uint64_t* dst,
-                    size_t count) {
-#ifdef TINYLAMB_SELVEC_X86
-  if (count >= 4 && HasAvx2()) {
-    BitwiseOrWordsAvx2(a, b, dst, count);
-    return;
-  }
-#elif defined(__aarch64__)
-  size_t i = 0;
-  const size_t vec_end = count & ~size_t{1};
-  for (; i < vec_end; i += 2) {
-    vst1q_u64(dst + i, vorrq_u64(vld1q_u64(a + i), vld1q_u64(b + i)));
-  }
-  for (; i < count; ++i) {
-    dst[i] = a[i] | b[i];
-  }
-  return;
-#endif
-  for (size_t i = 0; i < count; ++i) {
-    dst[i] = a[i] | b[i];
-  }
-}
-
-void BitwiseNotWords(const uint64_t* src, uint64_t* dst, size_t count) {
-#ifdef TINYLAMB_SELVEC_X86
-  if (count >= 4 && HasAvx2()) {
-    BitwiseNotWordsAvx2(src, dst, count);
-    return;
-  }
-#elif defined(__aarch64__)
-  size_t i = 0;
-  const size_t vec_end = count & ~size_t{1};
-  for (; i < vec_end; i += 2) {
-    const uint32x4_t v = vreinterpretq_u32_u64(vld1q_u64(src + i));
-    vst1q_u64(dst + i, vreinterpretq_u64_u32(vmvnq_u32(v)));
-  }
-  for (; i < count; ++i) {
-    dst[i] = ~src[i];
-  }
-  return;
-#endif
-  for (size_t i = 0; i < count; ++i) {
-    dst[i] = ~src[i];
+template <typename Pred>
+void FilterIndices(const std::vector<uint32_t>& src, Pred&& pred,
+                   SelectionVector* output, bool in_place) {
+  if (in_place) {
+    uint32_t* dst = output->Data();
+    size_t write = 0;
+    for (uint32_t idx : src) {
+      if (pred(idx)) {
+        dst[write++] = idx;
+      }
+    }
+    output->Resize(write);
+  } else {
+    output->Clear();
+    output->Reserve(src.size());
+    for (uint32_t idx : src) {
+      if (pred(idx)) {
+        output->PushBack(idx);
+      }
+    }
   }
 }
 
@@ -266,19 +249,16 @@ ValidityBitmap::ValidityBitmap(std::vector<uint64_t> words, size_t count)
 
 void ValidityBitmap::Reset(size_t count, bool default_val) {
   size_ = count;
-  const size_t word_count = (count + 63) / 64;
-  words_.assign(word_count, default_val ? ~uint64_t{0} : uint64_t{0});
+  words_.assign((count + 63) / 64, default_val ? ~uint64_t{0} : uint64_t{0});
   MaskTrailingBits();
 }
 
 void ValidityBitmap::Resize(size_t count, bool default_val) {
   const size_t old_size = size_;
   const size_t old_word_count = words_.size();
-  const size_t new_word_count = (count + 63) / 64;
   size_ = count;
-  words_.resize(new_word_count, default_val ? ~uint64_t{0} : uint64_t{0});
+  words_.resize((count + 63) / 64, default_val ? ~uint64_t{0} : uint64_t{0});
   if (count > old_size && default_val && old_word_count > 0) {
-    // If the last word of old_size had unused bits masked out, fill them.
     const size_t remainder = old_size % 64;
     if (remainder != 0) {
       words_[old_word_count - 1] |= (~uint64_t{0}) << remainder;
@@ -302,27 +282,14 @@ void ValidityBitmap::MaskTrailingBits() {
   }
   const size_t remainder = size_ % 64;
   if (remainder != 0) {
-    const uint64_t mask = (1ULL << remainder) - 1ULL;
-    words_.back() &= mask;
+    words_.back() &= (1ULL << remainder) - 1ULL;
   }
 }
 
 size_t ValidityBitmap::CountValid() const {
-  size_t c0 = 0;
-  size_t c1 = 0;
-  size_t c2 = 0;
-  size_t c3 = 0;
-  const size_t n = words_.size();
-  const size_t unrolled = n & ~size_t{3};
-  for (size_t i = 0; i < unrolled; i += 4) {
-    c0 += static_cast<size_t>(std::popcount(words_[i]));
-    c1 += static_cast<size_t>(std::popcount(words_[i + 1]));
-    c2 += static_cast<size_t>(std::popcount(words_[i + 2]));
-    c3 += static_cast<size_t>(std::popcount(words_[i + 3]));
-  }
-  size_t count = (c0 + c1) + (c2 + c3);
-  for (size_t i = unrolled; i < n; ++i) {
-    count += static_cast<size_t>(std::popcount(words_[i]));
+  size_t count = 0;
+  for (uint64_t w : words_) {
+    count += static_cast<size_t>(std::popcount(w));
   }
   return count;
 }
@@ -334,11 +301,10 @@ ValidityBitmap ValidityBitmap::BitwiseAnd(const ValidityBitmap& other) const {
   const size_t available_words =
       std::min({word_count, words_.size(), other.words_.size()});
   if (available_words > 0) {
-    BitwiseAndWords(words_.data(), other.words_.data(), result.data(),
-                    available_words);
+    BitwiseWords<WordBitOp::kAnd>(words_.data(), other.words_.data(),
+                                  result.data(), available_words);
   }
-  ValidityBitmap res(std::move(result), min_size);
-  return res;
+  return ValidityBitmap(std::move(result), min_size);
 }
 
 ValidityBitmap ValidityBitmap::BitwiseOr(const ValidityBitmap& other) const {
@@ -348,24 +314,24 @@ ValidityBitmap ValidityBitmap::BitwiseOr(const ValidityBitmap& other) const {
   const size_t common =
       std::min({word_count, words_.size(), other.words_.size()});
   if (common > 0) {
-    BitwiseOrWords(words_.data(), other.words_.data(), result.data(), common);
+    BitwiseWords<WordBitOp::kOr>(words_.data(), other.words_.data(),
+                                 result.data(), common);
   }
   for (size_t i = common; i < word_count; ++i) {
     const uint64_t w1 = i < words_.size() ? words_[i] : 0;
     const uint64_t w2 = i < other.words_.size() ? other.words_[i] : 0;
     result[i] = w1 | w2;
   }
-  ValidityBitmap res(std::move(result), max_size);
-  return res;
+  return ValidityBitmap(std::move(result), max_size);
 }
 
 ValidityBitmap ValidityBitmap::BitwiseNot() const {
   std::vector<uint64_t> result(words_.size());
   if (!words_.empty()) {
-    BitwiseNotWords(words_.data(), result.data(), words_.size());
+    BitwiseWords<WordBitOp::kNot>(words_.data(), nullptr, result.data(),
+                                  words_.size());
   }
-  ValidityBitmap res(std::move(result), size_);
-  return res;
+  return ValidityBitmap(std::move(result), size_);
 }
 
 ValidityBitmap& ValidityBitmap::operator&=(const ValidityBitmap& other) {
@@ -375,8 +341,8 @@ ValidityBitmap& ValidityBitmap::operator&=(const ValidityBitmap& other) {
       std::min({word_count, words_.size(), other.words_.size()});
   words_.resize(word_count, 0);
   if (available_words > 0) {
-    BitwiseAndWords(words_.data(), other.words_.data(), words_.data(),
-                    available_words);
+    BitwiseWords<WordBitOp::kAnd>(words_.data(), other.words_.data(),
+                                  words_.data(), available_words);
   }
   for (size_t i = available_words; i < word_count; ++i) {
     words_[i] = 0;
@@ -393,7 +359,8 @@ ValidityBitmap& ValidityBitmap::operator|=(const ValidityBitmap& other) {
   words_.resize(word_count, 0);
   const size_t common = std::min({word_count, old_words, other.words_.size()});
   if (common > 0) {
-    BitwiseOrWords(words_.data(), other.words_.data(), words_.data(), common);
+    BitwiseWords<WordBitOp::kOr>(words_.data(), other.words_.data(),
+                                 words_.data(), common);
   }
   for (size_t i = common; i < word_count && i < other.words_.size(); ++i) {
     words_[i] |= other.words_[i];
@@ -417,42 +384,15 @@ void ValidityBitmap::ToSelectionVector(SelectionVector* sel) const {
   }
   sel->Resize(total_valid);
   uint32_t* out = sel->Data();
-  size_t out_pos = 0;
 #ifdef TINYLAMB_SELVEC_X86
   if (HasAvx512Vl()) {
-    out_pos = ToSelectionVectorAvx512(words_.data(), words_.size(), size_, out);
-    sel->Resize(out_pos);
+    sel->Resize(CompressBitsAvx512<false>(words_.data(), words_.size(), size_,
+                                          nullptr, out));
     return;
   }
 #endif
-  for (size_t word_idx = 0; word_idx < words_.size(); ++word_idx) {
-    const size_t base = word_idx * 64;
-    if (base >= size_) {
-      break;
-    }
-    uint64_t w = words_[word_idx];
-    const size_t valid_bits = std::min<size_t>(64, size_ - base);
-    if (valid_bits < 64) {
-      w &= (uint64_t{1} << valid_bits) - 1ULL;
-    }
-    if (w == 0) {
-      continue;
-    }
-    if (w == ~uint64_t{0} && valid_bits == 64) {
-      const auto b = static_cast<uint32_t>(base);
-      for (uint32_t i = 0; i < 64; ++i) {
-        out[out_pos + i] = b + i;
-      }
-      out_pos += 64;
-      continue;
-    }
-    while (w != 0) {
-      const int bit = std::countr_zero(w);
-      out[out_pos++] = static_cast<uint32_t>(base + static_cast<size_t>(bit));
-      w &= w - 1;  // Clear lowest set bit
-    }
-  }
-  sel->Resize(out_pos);
+  sel->Resize(CompressBitsScalar<false>(words_.data(), words_.size(), size_,
+                                        nullptr, out));
 }
 
 void ValidityBitmap::ToContiguousRanges(std::vector<RowRange>* out,
@@ -464,6 +404,13 @@ void ValidityBitmap::ToContiguousRanges(std::vector<RowRange>* out,
   if (size_ == 0 || words_.empty()) {
     return;
   }
+  auto append_range = [&](uint32_t start, uint32_t len) {
+    if (!out->empty() && out->back().start + out->back().length == start) {
+      out->back().length += len;
+    } else {
+      out->push_back(RowRange{.start = start, .length = len});
+    }
+  };
   for (size_t word_idx = 0; word_idx < words_.size(); ++word_idx) {
     const size_t word_start = word_idx * 64;
     if (word_start >= size_) {
@@ -479,12 +426,7 @@ void ValidityBitmap::ToContiguousRanges(std::vector<RowRange>* out,
       w &= (uint64_t{1} << valid_bits) - 1ULL;
     }
     if (w == ~uint64_t{0} && valid_bits == 64) {
-      if (!out->empty() &&
-          out->back().start + out->back().length == word_base) {
-        out->back().length += 64;
-      } else {
-        out->push_back(RowRange{.start = word_base, .length = 64});
-      }
+      append_range(word_base, 64);
       continue;
     }
     uint32_t bit_offset = 0;
@@ -493,13 +435,7 @@ void ValidityBitmap::ToContiguousRanges(std::vector<RowRange>* out,
       w >>= zeros;
       bit_offset += zeros;
       const auto ones = static_cast<uint32_t>(std::countr_one(w));
-      const uint32_t run_start = word_base + bit_offset;
-      if (!out->empty() &&
-          out->back().start + out->back().length == run_start) {
-        out->back().length += ones;
-      } else {
-        out->push_back(RowRange{.start = run_start, .length = ones});
-      }
+      append_range(word_base + bit_offset, ones);
       if (ones >= 64) {
         break;
       }
@@ -515,35 +451,12 @@ size_t ValidityBitmap::RankScatter(const uint32_t* src, uint32_t* dst) const {
   }
 #ifdef TINYLAMB_SELVEC_X86
   if (HasAvx512Vl()) {
-    return RankScatterAvx512(words_.data(), words_.size(), size_, src, dst);
+    return CompressBitsAvx512<true>(words_.data(), words_.size(), size_, src,
+                                    dst);
   }
 #endif
-  size_t out_pos = 0;
-  for (size_t word_idx = 0; word_idx < words_.size(); ++word_idx) {
-    const size_t base = word_idx * 64;
-    if (base >= size_) {
-      break;
-    }
-    uint64_t w = words_[word_idx];
-    const size_t valid_bits = std::min<size_t>(64, size_ - base);
-    if (valid_bits < 64) {
-      w &= (uint64_t{1} << valid_bits) - 1ULL;
-    }
-    if (w == 0) {
-      continue;
-    }
-    if (w == ~uint64_t{0} && valid_bits == 64) {
-      std::memcpy(dst + out_pos, src + base, 64 * sizeof(uint32_t));
-      out_pos += 64;
-      continue;
-    }
-    while (w != 0) {
-      const int bit = std::countr_zero(w);
-      dst[out_pos++] = src[base + static_cast<size_t>(bit)];
-      w &= w - 1;
-    }
-  }
-  return out_pos;
+  return CompressBitsScalar<true>(words_.data(), words_.size(), size_, src,
+                                  dst);
 }
 
 SelectionVector::SelectionVector(size_t capacity) {
@@ -554,7 +467,6 @@ SelectionVector::SelectionVector(std::vector<uint32_t> indices)
     : indices_(std::move(indices)) {}
 
 void SelectionVector::Initialize(size_t count) {
-  // Indices are uint32_t; a larger batch cannot be represented.
   if (count > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) + 1) {
     indices_.clear();
     return;
@@ -566,35 +478,16 @@ void SelectionVector::Initialize(size_t count) {
 void SelectionVector::Filter(const ValidityBitmap& validity,
                              SelectionVector* output) const {
   assert(output != nullptr);
-  if (output == this) {
-    std::erase_if(output->indices_, [&](uint32_t idx) {
-      return idx >= validity.Size() || !validity.Get(idx);
-    });
-    return;
-  }
-  output->Clear();
-  output->Reserve(indices_.size());
-  for (uint32_t idx : indices_) {
-    if (idx < validity.Size() && validity.Get(idx)) {
-      output->PushBack(idx);
-    }
-  }
+  FilterIndices(
+      indices_,
+      [&](uint32_t idx) { return idx < validity.Size() && validity.Get(idx); },
+      output, output == this);
 }
 
 void SelectionVector::Filter(const std::function<bool(uint32_t)>& pred,
                              SelectionVector* output) const {
   assert(output != nullptr);
-  if (output == this) {
-    std::erase_if(output->indices_, std::not_fn(std::cref(pred)));
-    return;
-  }
-  output->Clear();
-  output->Reserve(indices_.size());
-  for (uint32_t idx : indices_) {
-    if (pred(idx)) {
-      output->PushBack(idx);
-    }
-  }
+  FilterIndices(indices_, pred, output, output == this);
 }
 
 SelectionVector SelectionVector::Slice(size_t offset, size_t count) const {

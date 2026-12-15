@@ -86,9 +86,6 @@ bool IsDecimalBase(SV b) {
 bool IsStringType(SV t) { return t == "STRING" || t == "VARCHAR"; }
 bool IsAnyQuant(SV q) { return q == "ANY" || q == "SOME"; }
 bool IsTrueLit(SV s) { return s == "TRUE" || s == "true"; }
-Expr StrConst(string s) { return ConstantValueExp(Value(std::move(s))); }
-Expr NullConst() { return ConstantValueExp(Value()); }
-Expr IntConst(int64_t v) { return ConstantValueExp(Value(v)); }
 Expr MaybeNegate(Expr e, bool neg) {
   return neg ? UnaryExpressionExp(std::move(e), UnaryOperation::kNot)
              : std::move(e);
@@ -99,42 +96,6 @@ Expr MaybeSafe(Expr e, bool safe) {
 size_t ClampLimit(uint64_t v) {
   return static_cast<size_t>(std::min<uint64_t>(
       v, static_cast<uint64_t>(std::numeric_limits<size_t>::max())));
-}
-
-template <typename T, size_t N>
-constexpr std::optional<T> Lookup(const std::array<std::pair<SV, T>, N>& table,
-                                  SV key) {
-  for (const auto& [k, v] : table) {
-    if (k == key) {
-      return v;
-    }
-  }
-  return std::nullopt;
-}
-
-template <typename T>
-Status SetFrom(T& dst, StatusOr<T> src) {
-  if (!src.HasValue()) {
-    return src.GetStatus();
-  }
-  dst = src.MoveValue();
-  return Status::kSuccess;
-}
-Status VisitInto(Expr& dst, const AstNode& n) {
-  return SetFrom(dst, VisitExpression(n));
-}
-Status VisitPush(ExprVec& dst, const AstNode& n) {
-  ASSIGN_OR_RETURN(Expr, e, VisitExpression(n));
-  dst.push_back(std::move(e));
-  return Status::kSuccess;
-}
-
-const Value* ConstOf(const Expr& e, ValueType t) {
-  if (!e || e->Type() != TypeTag::kConstantValue) {
-    return nullptr;
-  }
-  const Value& v = e->AsConstantValue().GetValue();
-  return v.type == t ? &v : nullptr;
 }
 
 template <typename Range>
@@ -155,30 +116,6 @@ bool StripArrayWrapper(string& type) {
   return false;
 }
 
-std::vector<const AstNode*> NonTrivia(const AstNode& node, size_t start = 0) {
-  std::vector<const AstNode*> out;
-  if (start < node.children.size()) {
-    out.reserve(node.children.size() - start);
-  }
-  for (size_t i = start; i < node.children.size(); ++i) {
-    if (!IsAstTrivia(node.children[i]->kind)) {
-      out.push_back(node.children[i].get());
-    }
-  }
-  return out;
-}
-
-StatusOr<ExprVec> VisitChildren(const AstNode& node, bool skip_trivia = true) {
-  ExprVec out;
-  out.reserve(node.children.size());
-  for (const auto& c : node.children) {
-    if (!skip_trivia || !IsAstTrivia(c->kind)) {
-      RETURN_IF_FAIL(VisitPush(out, *c));
-    }
-  }
-  return out;
-}
-
 const AstNode* UnnestInnerExpr(const AstNode& unnest,
                                bool* malformed = nullptr) {
   const AstNode* inner = unnest.Child("ExpressionWithOptAlias");
@@ -189,22 +126,6 @@ const AstNode* UnnestInnerExpr(const AstNode& unnest,
     return nullptr;
   }
   return FirstChildExcept(*inner, {"Location", "Identifier", "Alias"});
-}
-
-string JoinParts(const StrVec& parts, size_t start = 0) {
-  size_t total = parts.size() > start ? parts.size() - start - 1 : 0;
-  for (size_t i = start; i < parts.size(); ++i) {
-    total += parts[i].size();
-  }
-  string out;
-  out.reserve(total);
-  for (size_t i = start; i < parts.size(); ++i) {
-    if (i > start) {
-      out += '.';
-    }
-    out += parts[i];
-  }
-  return out;
 }
 
 Expr MakeQuantified(Expr lhs, Expr arr, string op, string quant) {
@@ -492,12 +413,8 @@ StatusOr<BinaryOperation> BinaryOp(SV detail) {
 }
 
 ExprOr FoldBoolean(const AstNode& node, BinaryOperation op) {
-  Expr res;
-  for (const AstNode* c : NonTrivia(node)) {
-    ASSIGN_OR_RETURN(Expr, next, VisitExpression(*c));
-    res = res ? BinaryExpressionExp(std::move(res), op, std::move(next))
-              : std::move(next);
-  }
+  ASSIGN_OR_RETURN(ExprVec, parts, VisitChildren(node));
+  Expr res = FoldBinary(std::move(parts), op);
   return res ? ExprOr(std::move(res)) : AstErr("empty boolean node");
 }
 
@@ -779,11 +696,11 @@ StrOr InferArrayElementSqlType(const AstNode& n) {
     string inner;
     for (const AstNode* c : NonTrivia(n)) {
       if (c->kind == "ArrayType") {
-        RETURN_IF_FAIL(SetFrom(inner, SqlTypeFromAst(*c)));
+        RETURN_IF_FAIL(SetFrom(SqlTypeFromAst(*c), &inner));
         StripArrayWrapper(inner);
         break;
       }
-      RETURN_IF_FAIL(SetFrom(inner, InferArrayElementSqlType(*c)));
+      RETURN_IF_FAIL(SetFrom(InferArrayElementSqlType(*c), &inner));
       if (!inner.empty()) {
         break;
       }
@@ -880,7 +797,7 @@ StatusOr<LambdaBinding> BindLambdaBody(const AstNode& lambda) {
     t_udf_frames.pop_back();
     LambdaFrameStorage().pop_back();
   });
-  RETURN_IF_FAIL(VisitInto(res.body, *body));
+  RETURN_IF_FAIL(VisitInto(*body, &res.body));
   return res;
 }
 
@@ -985,7 +902,7 @@ ExprOr ExpandUdfCall(const string& name, ExprVec args) {
        i < udf.parameters.size() && i < udf.default_values.size() &&
        udf.default_values[i];
        ++i) {
-    RETURN_IF_FAIL(VisitPush(args, *udf.default_values[i]));
+    RETURN_IF_FAIL(VisitPush(*udf.default_values[i], &args));
   }
   if (args.size() != udf.parameters.size()) {
     return AstStatus("Function call arity mismatch: " + udf.name);
@@ -1014,7 +931,7 @@ ExprOr ExpandUdfCall(const string& name, ExprVec args) {
                             .arguments = &args,
                             .mask_depth = t_udf_bound_masks.size()});
     ScopeExit pop([] { t_udf_frames.pop_back(); });
-    RETURN_IF_FAIL(VisitInto(res, *udf.body));
+    RETURN_IF_FAIL(VisitInto(*udf.body, &res));
   }
   if (udf.is_aggregate && !relational_detail::ContainsAggregate(res)) {
     // Force the grouped path so an empty input still yields one group.
@@ -1030,52 +947,51 @@ ExprOr VisitNamedMakeInterval(const AstNode& node) {
   static constexpr std::array<SV, 6> kSlots = {"year", "month",  "day",
                                                "hour", "minute", "second"};
   std::array<Expr, 6> slots;
-  size_t next_pos = 0;
-  bool seen_named = false;
+  size_t pos = 0;
+  bool named = false;
   for (const AstNode* c : NonTrivia(node, 1)) {
     if (c->kind == "NamedArgument") {
-      seen_named = true;
+      named = true;
       const AstNode* nn = c->Child("Identifier");
       if (nn == nullptr) {
         return AstErr("MAKE_INTERVAL named argument without a name");
       }
-      ASSIGN_OR_RETURN(string, arg_name, Identifier(*nn));
-      const auto* slot = std::ranges::find(kSlots, SV(arg_name));
+      ASSIGN_OR_RETURN(string, an, Identifier(*nn));
+      const auto* slot = std::ranges::find(kSlots, SV(an));
       if (slot == kSlots.end()) {
-        return AstErr("MAKE_INTERVAL unknown argument name " + arg_name);
+        return AstErr("MAKE_INTERVAL unknown argument name " + an);
       }
       const auto idx = static_cast<size_t>(slot - kSlots.begin());
       if (slots[idx]) {
-        return AstErr("MAKE_INTERVAL argument " + arg_name + " given twice");
+        return AstErr("MAKE_INTERVAL argument " + an + " given twice");
       }
       const AstNode* vn = FirstChildExcept(*c, {"Location", "Identifier"});
       if (vn == nullptr) {
-        return AstErr("MAKE_INTERVAL argument " + arg_name + " has no value");
+        return AstErr("MAKE_INTERVAL argument " + an + " has no value");
       }
-      RETURN_IF_FAIL(VisitInto(slots[idx], *vn));
+      RETURN_IF_FAIL(VisitInto(*vn, &slots[idx]));
       continue;
     }
-    if (seen_named) {
+    if (named) {
       return AstErr("MAKE_INTERVAL positional argument after a named argument");
     }
-    if (next_pos >= kSlots.size()) {
+    if (pos >= kSlots.size()) {
       return AstErr("MAKE_INTERVAL takes at most 6 positional arguments");
     }
-    RETURN_IF_FAIL(VisitInto(slots[next_pos++], *c));
+    RETURN_IF_FAIL(VisitInto(*c, &slots[pos++]));
   }
-  Expr combined;
+  Expr out;
   for (size_t i = 0; i < kSlots.size(); ++i) {
     if (!slots[i]) {
       continue;
     }
-    Expr part = FunctionCallExp(
+    Expr p = FunctionCallExp(
         "make_interval", {std::move(slots[i]), StrConst(string(kSlots[i]))});
-    combined = combined
-                   ? BinaryExpressionExp(std::move(combined),
-                                         BinaryOperation::kAdd, std::move(part))
-                   : std::move(part);
+    out = out ? BinaryExpressionExp(std::move(out), BinaryOperation::kAdd,
+                                    std::move(p))
+              : std::move(p);
   }
-  return combined ? combined : IntervalExpressionExp(0, "second");
+  return out ? out : IntervalExpressionExp(0, "second");
 }
 
 struct AggSpec {
@@ -1148,37 +1064,38 @@ ExprOr VisitFunction(const AstNode& node) {
   }
   ASSIGN_OR_RETURN(string, raw_name, Path(*node.children.front()));
   string bare = Lower(raw_name);
-  const bool is_safe = bare.starts_with("safe.") && bare.size() > 5;
-  if (is_safe) {
+  const bool safe = bare.starts_with("safe.") && bare.size() > 5;
+  if (safe) {
     bare.erase(0, 5);
   }
-  const bool median_alias = bare == "median";
+  const bool is_med = bare == "median";
   if (bare == "ucase" || bare == "lcase") {
     bare = bare == "ucase" ? "upper" : "lower";
-  } else if (median_alias) {
+  } else if (is_med) {
     bare = "percentile_cont";
   }
-  const auto raw_args = NonTrivia(node, 1);
-  if (!is_safe &&
+  const auto ra = NonTrivia(node, 1);
+  if (!safe &&
       In(bare, {"array_transform", "array_filter", "array_includes"})) {
-    const AstNode* arr_arg = nullptr;
-    const AstNode* lambda = nullptr;
-    for (const AstNode* c : raw_args) {
-      if (c->kind == "Lambda" && (lambda == nullptr)) {
-        lambda = c;
-      } else if (arr_arg == nullptr) {
-        arr_arg = c;
+    const AstNode *arr = nullptr, *lam = nullptr;
+    for (const AstNode* c : ra) {
+      if (c->kind == "Lambda" && lam == nullptr) {
+        lam = c;
+      } else if (arr == nullptr) {
+        arr = c;
       }
     }
-    if ((lambda != nullptr) && (arr_arg != nullptr)) {
-      const LambdaKind kind = bare == "array_includes" ? LambdaKind::kIncludes
-                              : bare == "array_filter" ? LambdaKind::kFilter
-                                                       : LambdaKind::kTransform;
-      return RewriteLambdaCall(*arr_arg, *lambda, kind);
+    if (lam != nullptr && arr != nullptr) {
+      return RewriteLambdaCall(
+          *arr, *lam,
+          bare == "array_includes"
+              ? LambdaKind::kIncludes
+              : (bare == "array_filter" ? LambdaKind::kFilter
+                                        : LambdaKind::kTransform));
     }
   }
-  if (!is_safe && bare == "collate" &&
-      (raw_args.size() != 2 || raw_args[1]->kind != "StringLiteral")) {
+  if (!safe && bare == "collate" &&
+      (ra.size() != 2 || ra[1]->kind != "StringLiteral")) {
     return AstStatus(
         "The second argument of COLLATE() must be a string literal");
   }
@@ -1194,10 +1111,10 @@ ExprOr VisitFunction(const AstNode& node) {
     }
   }
   // One-argument date-part functions share the EXTRACT evaluator.
-  if (raw_args.size() == 1 &&
+  if (ra.size() == 1 &&
       In(bare, {"day", "dayofweek", "dayofyear", "month", "quarter", "year",
                 "isoyear", "isoweek", "week", "weekday"})) {
-    if (!is_safe && bare == "week") {
+    if (!safe && bare == "week") {
       if (auto tok = WeekdayDatePartToken(node)) {
         return StrConst(std::move(*tok));
       }
@@ -1206,32 +1123,30 @@ ExprOr VisitFunction(const AstNode& node) {
       bare = "extract_" + bare;
     }
   }
-  if (!is_safe && bare == "make_interval" &&
-      (node.Child("NamedArgument") != nullptr)) {
+  if (!safe && bare == "make_interval" &&
+      node.Child("NamedArgument") != nullptr) {
     return VisitNamedMakeInterval(node);
   }
-  const string name = is_safe ? "safe." + bare : bare;
+  const string name = safe ? "safe." + bare : bare;
   const bool truncs = In(
       bare, {"time_trunc", "date_trunc", "datetime_trunc", "timestamp_trunc"});
   const bool diffs =
       In(bare, {"time_diff", "date_diff", "datetime_diff", "timestamp_diff"});
 
   ExprVec args;
-  args.reserve(raw_args.size() + static_cast<size_t>(median_alias));
-  const AstNode* first_arg = nullptr;
-  AggregateHavingModifier having = AggregateHavingModifier::kNone;
-  Expr having_cond, where_filter;
-  std::vector<WindowOrderTerm> inner_order;
-  std::optional<size_t> inner_limit;
-  bool respect_nulls = false, ignore_nulls = false;
-  RecoverNullTreatment(node, &respect_nulls, &ignore_nulls);
+  args.reserve(ra.size() + static_cast<size_t>(is_med));
+  const AstNode* fa = nullptr;
+  AggregateHavingModifier hav = AggregateHavingModifier::kNone;
+  Expr hc, wf;
+  std::vector<WindowOrderTerm> iord;
+  std::optional<size_t> ilim;
+  bool r_nulls = false, i_nulls = false;
+  RecoverNullTreatment(node, &r_nulls, &i_nulls);
 
-  for (const AstNode* cp : raw_args) {
+  for (const AstNode* cp : ra) {
     const AstNode& c = *cp;
     if (c.kind == "WhereClause") {
-      if (!c.children.empty()) {
-        RETURN_IF_FAIL(VisitInto(where_filter, *c.children[0]));
-      }
+      RETURN_IF_FAIL(VisitFirstChild(&c, &wf));
       continue;
     }
     if (c.kind == "HavingModifier") {
@@ -1239,33 +1154,36 @@ ExprOr VisitFunction(const AstNode& node) {
       string mod = UpperCopy(c.detail);
       if (!Contains(mod, "MIN") && !Contains(mod, "MAX")) {
         const string raw = SliceSource(&c);
-        const size_t kw = UpperCopy(raw).find("HAVING");
         mod.clear();
-        if (kw != kNpos) {
+        if (const size_t kw = UpperCopy(raw).find("HAVING"); kw != kNpos) {
           size_t pos = kw + 6;
           SkipSqlTrivia(raw, &pos);
           mod = UpperCopy(raw.substr(pos, 3));
         }
       }
-      having = Contains(mod, "MIN") ? AggregateHavingModifier::kMin
-                                    : AggregateHavingModifier::kMax;
+      hav = Contains(mod, "MIN") ? AggregateHavingModifier::kMin
+                                 : AggregateHavingModifier::kMax;
       if (const AstNode* gc = FirstChildExcept(c, {"Location"})) {
-        RETURN_IF_FAIL(VisitInto(having_cond, *gc));
+        RETURN_IF_FAIL(VisitInto(*gc, &hc));
       }
       continue;
     }
     if (c.kind == "OrderBy") {
-      RETURN_IF_FAIL(SetFrom(inner_order, ParseOrderingList(&c)));
+      RETURN_IF_FAIL(SetFrom(ParseOrderingList(&c), &iord));
       continue;
     }
     if (c.kind == "LimitOffset") {
+      for (const auto& lo : c.children) {
+        if (lo && lo->kind != "Limit") {
+          return AstStatus("aggregate OFFSET is not supported");
+        }
+      }
       const AstNode* ln = c.Child("Limit");
-      const AstNode* lc = (ln != nullptr)
-                              ? FirstChildExcept(*ln, {"Location", "Hint"})
-                              : nullptr;
-      if ((lc != nullptr) && lc->kind == "IntLiteral") {
+      const AstNode* lc =
+          ln != nullptr ? FirstChildExcept(*ln, {"Location", "Hint"}) : nullptr;
+      if (lc != nullptr && lc->kind == "IntLiteral") {
         ASSIGN_OR_RETURN(uint64_t, lv, ParseUnsignedLiteral(*lc));
-        inner_limit = ClampLimit(lv);
+        ilim = ClampLimit(lv);
       } else if (lc != nullptr) {
         ASSIGN_OR_RETURN(Expr, le, VisitExpression(*lc));
         if (!le || !le->TouchedColumns().empty() ||
@@ -1278,17 +1196,12 @@ ExprOr VisitFunction(const AstNode& node) {
           return AstStatus(
               "aggregate LIMIT must be a non-negative integer constant");
         }
-        inner_limit = ClampLimit(static_cast<uint64_t>(cv.value.int_value));
-      }
-      for (const auto& lo : c.children) {
-        if (lo && lo->kind != "Limit") {
-          return AstStatus("aggregate OFFSET is not supported");
-        }
+        ilim = ClampLimit(static_cast<uint64_t>(cv.value.int_value));
       }
       continue;
     }
-    if (first_arg == nullptr) {
-      first_arg = cp;
+    if (fa == nullptr) {
+      fa = cp;
     }
     // Date-part keywords are syntax, not column references.
     if (((truncs && args.size() == 1) || (diffs && args.size() == 2)) &&
@@ -1308,13 +1221,13 @@ ExprOr VisitFunction(const AstNode& node) {
     }
     args.push_back(std::move(arg));
   }
-  if (median_alias) {
+  if (is_med) {
     args.push_back(ConstantValueExp(Value(0.5)));
   }
 
   if (name == "pipeconcat" || name == "pipeconcatsep") {
-    const size_t expected = name == "pipeconcat" ? 2 : 3;
-    if (args.size() != expected) {
+    const size_t exp_n = name == "pipeconcat" ? 2 : 3;
+    if (args.size() != exp_n) {
       return AstErr("aggregate arity");
     }
     Expr item = FunctionCallExp(
@@ -1323,7 +1236,7 @@ ExprOr VisitFunction(const AstNode& node) {
         AggregationType::kArrayAgg, std::move(item), false);
     return FunctionCallExp(
         "__pipe_concat",
-        {std::move(items), expected == 3 ? args[2] : StrConst("|")});
+        {std::move(items), exp_n == 3 ? args[2] : StrConst("|")});
   }
 
   const auto* agg_it = std::ranges::find_if(
@@ -1333,7 +1246,7 @@ ExprOr VisitFunction(const AstNode& node) {
       return AstErr("aggregate arity");
     }
     const AggregationType type = agg_it->type;
-    if ((!inner_order.empty() || inner_limit.has_value()) &&
+    if ((!iord.empty() || ilim.has_value()) &&
         type != AggregationType::kArrayAgg &&
         type != AggregationType::kStringAgg &&
         type != AggregationType::kArrayConcatAgg) {
@@ -1341,10 +1254,10 @@ ExprOr VisitFunction(const AstNode& node) {
           "ORDER BY / LIMIT inside an aggregate function is only supported "
           "for ARRAY_AGG, STRING_AGG and ARRAY_CONCAT_AGG");
     }
-    const bool is_distinct = HasDetail(node, "distinct=true");
-    if (is_distinct && !inner_order.empty()) {
-      for (const WindowOrderTerm& term : inner_order) {
-        const string tt = term.expression->ToString();
+    const bool is_dist = HasDetail(node, "distinct=true");
+    if (is_dist && !iord.empty()) {
+      for (const WindowOrderTerm& t : iord) {
+        const string tt = t.expression->ToString();
         if (std::ranges::none_of(
                 args, [&](const Expr& a) { return a->ToString() == tt; })) {
           return AstErr(
@@ -1355,14 +1268,14 @@ ExprOr VisitFunction(const AstNode& node) {
       }
     }
     auto agg = std::make_shared<AggregateExpression>(
-        type, args.empty() ? nullptr : args[0], is_distinct);
-    agg->SetHaving(having, std::move(having_cond));
-    agg->SetNullHandling(ignore_nulls    ? NullHandling::kIgnore
-                         : respect_nulls ? NullHandling::kRespect
-                                         : NullHandling::kDefault);
-    agg->SetWhereFilter(std::move(where_filter));
-    agg->SetInnerOrderBy(std::move(inner_order));
-    agg->SetInnerLimit(inner_limit);
+        type, args.empty() ? nullptr : args[0], is_dist);
+    agg->SetHaving(hav, std::move(hc));
+    agg->SetNullHandling(i_nulls   ? NullHandling::kIgnore
+                         : r_nulls ? NullHandling::kRespect
+                                   : NullHandling::kDefault);
+    agg->SetWhereFilter(std::move(wf));
+    agg->SetInnerOrderBy(std::move(iord));
+    agg->SetInnerLimit(ilim);
     if (args.size() > 1) {
       if (type == AggregationType::kStringAgg) {
         agg->SetSecondaryArg(args[1]);
@@ -1372,11 +1285,11 @@ ExprOr VisitFunction(const AstNode& node) {
         agg->SetTrailingArgs({args.begin() + 1, args.end()});
       }
     }
-    if (type == AggregationType::kArrayAgg && (first_arg != nullptr)) {
-      ASSIGN_OR_RETURN(string, et, InferAggregateArrayElementType(*first_arg));
+    if (type == AggregationType::kArrayAgg && fa != nullptr) {
+      ASSIGN_OR_RETURN(string, et, InferAggregateArrayElementType(*fa));
       agg->SetArrayElementSqlType(std::move(et));
     }
-    return MaybeSafe(std::move(agg), is_safe);
+    return MaybeSafe(std::move(agg), safe);
   }
 
   if (FindUdf(name) != nullptr) {
@@ -1386,7 +1299,7 @@ ExprOr VisitFunction(const AstNode& node) {
     }
   }
   // Desugar SAFE.<fn>(...) into NULLIFERROR(<fn>(...)), expanding UDFs first.
-  if (is_safe) {
+  if (safe) {
     if (In(bare, {"cast", "extract", "if"})) {
       return AstErr("SAFE. prefix does not apply to " + name);
     }
@@ -1416,7 +1329,7 @@ StatusOr<WindowFrameBound> ParseFrameBound(const AstNode& node) {
   b.type = prec ? WindowFrameBoundType::kOffsetPreceding
                 : WindowFrameBoundType::kOffsetFollowing;
   if (const AstNode* c = FirstChildExcept(node, {"Location"})) {
-    RETURN_IF_FAIL(VisitInto(b.offset, *c));
+    RETURN_IF_FAIL(VisitInto(*c, &b.offset));
   }
   return b;
 }
@@ -1450,13 +1363,13 @@ ExprOr VisitAnalyticFunctionCall(const AstNode& node) {
       if (c->children.empty()) {
         return AstErr("empty WhereClause in aggregate call");
       }
-      RETURN_IF_FAIL(VisitInto(win->where_filter, *c->children[0]));
+      RETURN_IF_FAIL(VisitInto(*c->children[0], &win->where_filter));
     } else if (c->kind == "OrderBy" || c->kind == "LimitOffset") {
       return AstErr(string(c->kind == "OrderBy" ? "ORDER BY" : "LIMIT") +
                     " inside an aggregate function is not allowed with "
                     "OVER (...)");
     } else {
-      RETURN_IF_FAIL(VisitPush(win->args, *c));
+      RETURN_IF_FAIL(VisitPush(*c, &win->args));
     }
   }
   if (win->function == "COUNT" && win->args.size() != 1) {
@@ -1732,18 +1645,18 @@ StatusOr<FieldSchemaVec> CollectStructFieldSchema(const AstNode& st_node) {
   for (const AstNode* f : st_node.Children("StructField")) {
     StructFieldSchema entry;
     if (const AstNode* id = f->Child("Identifier")) {
-      RETURN_IF_FAIL(SetFrom(entry.name, Identifier(*id)));
+      RETURN_IF_FAIL(SetFrom(Identifier(*id), &entry.name));
     }
     for (const auto& part : f->children) {
       if (part->kind == "StructType") {
         RETURN_IF_FAIL(
-            SetFrom(entry.subfields, CollectStructFieldSchema(*part)));
+            SetFrom(CollectStructFieldSchema(*part), &entry.subfields));
         break;
       }
       if (part->kind == "ArrayType") {
         if (const AstNode* es = part->Child("StructType")) {
           RETURN_IF_FAIL(
-              SetFrom(entry.elem_subfields, CollectStructFieldSchema(*es)));
+              SetFrom(CollectStructFieldSchema(*es), &entry.elem_subfields));
         }
         break;
       }
@@ -1904,89 +1817,86 @@ void AlignAnonymousStructFieldNames(ExprVec* elems,
 
 ExprOr VisitArrayConstructor(const AstNode& node) {
   const auto kids = NonTrivia(node);
-  string elem_type;
+  string et;
   // Infer before visiting so [TIMESTAMP '...', '...'] coerces later strings.
   for (const AstNode* c : kids) {
     if (c->kind != "ArrayType") {
-      RETURN_IF_FAIL(SetFrom(elem_type, InferArrayElementSqlType(*c)));
-      if (!elem_type.empty()) {
+      RETURN_IF_FAIL(SetFrom(InferArrayElementSqlType(*c), &et));
+      if (!et.empty()) {
         break;
       }
     }
   }
-  FieldSchemaVec struct_schema;
-  StrVec struct_names;
+  FieldSchemaVec sschema;
+  StrVec snames;
   ExprVec elems;
   elems.reserve(kids.size());
   constexpr SV kBadTs = "invalid TIMESTAMP array element";
   for (const AstNode* c : kids) {
     if (c->kind == "ArrayType") {
-      for (const auto& nested : c->children) {
-        if (nested->kind == "StructType") {
-          RETURN_IF_FAIL(
-              SetFrom(struct_schema, CollectStructFieldSchema(*nested)));
-          for (const auto& f : struct_schema) {
+      for (const auto& n : c->children) {
+        if (n->kind == "StructType") {
+          RETURN_IF_FAIL(SetFrom(CollectStructFieldSchema(*n), &sschema));
+          for (const auto& f : sschema) {
             if (!f.name.empty()) {
-              struct_names.push_back(f.name);
+              snames.push_back(f.name);
             }
           }
         }
-        ASSIGN_OR_RETURN(string, parsed, SqlTypeFromAst(*nested));
+        ASSIGN_OR_RETURN(string, parsed, SqlTypeFromAst(*n));
         if (!parsed.empty()) {
-          elem_type = std::move(parsed);
+          et = std::move(parsed);
           break;
         }
       }
       continue;
     }
-    if (UpperCopy(elem_type) == "TIMESTAMP" && c->kind == "StringLiteral") {
+    if (UpperCopy(et) == "TIMESTAMP" && c->kind == "StringLiteral") {
       ASSIGN_OR_RETURN(string, raw, DecodeString(*c));
-      ASSIGN_OR_RETURN(Expr, ts, MakeTimestampConst(raw, kBadTs));
-      elems.push_back(std::move(ts));
+      RETURN_IF_FAIL(PushFrom(MakeTimestampConst(raw, kBadTs), &elems));
     } else {
-      RETURN_IF_FAIL(VisitPush(elems, *c));
+      RETURN_IF_FAIL(VisitPush(*c, &elems));
     }
   }
-  if (elem_type.empty()) {
+  if (et.empty()) {
     for (const AstNode* c : kids) {
       const AstNode* iq =
           (c->kind == "ExpressionSubquery" && c->detail == "modifier=ARRAY")
               ? c->Child("Query")
               : nullptr;
       if (iq != nullptr) {
-        RETURN_IF_FAIL(SetFrom(elem_type, InferSubqueryArrayElementType(*iq)));
-        if (!elem_type.empty()) {
+        RETURN_IF_FAIL(SetFrom(InferSubqueryArrayElementType(*iq), &et));
+        if (!et.empty()) {
           break;
         }
       }
     }
   }
-  if (UpperCopy(elem_type) == "TIMESTAMP") {
+  if (UpperCopy(et) == "TIMESTAMP") {
     for (Expr& e : elems) {
       const Value* v = ConstOf(e, ValueType::kVarChar);
-      if ((v != nullptr) &&
+      if (v != nullptr &&
           e->AsConstantValue().GetTextDomain() != TextDomain::kTimestamp) {
         RETURN_IF_FAIL(SetFrom(
-            e, MakeTimestampConst(string(v->value.varchar_value), kBadTs)));
+            MakeTimestampConst(string(v->value.varchar_value), kBadTs), &e));
       }
     }
   }
-  // Leave undeclared elem_type empty so TryBuildArray distinguishes it from
-  // an explicit ARRAY<INT64>.
+  // Leave undeclared et empty so TryBuildArray distinguishes it from
+  // ARRAY<INT64>.
   if (elems.size() == 1 && elems[0]->Type() == TypeTag::kQueryExp) {
     const QueryExpression& q = elems[0]->AsQueryExpression();
     if (!q.Exists() && !q.Test()) {
-      return MakeArrayQuery(q.Query(), std::move(elem_type));
+      return MakeArrayQuery(q.Query(), std::move(et));
     }
   }
-  if (!struct_schema.empty()) {
+  if (!sschema.empty()) {
     for (Expr& e : elems) {
-      e = ApplySchemaToExpr(std::move(e), struct_schema);
+      e = ApplySchemaToExpr(std::move(e), sschema);
     }
   }
-  AlignAnonymousStructFieldNames(
-      &elems, struct_names.empty() ? nullptr : &struct_names);
-  return ArrayExpressionExp(std::move(elems), std::move(elem_type));
+  AlignAnonymousStructFieldNames(&elems, snames.empty() ? nullptr : &snames);
+  return ArrayExpressionExp(std::move(elems), std::move(et));
 }
 
 ExprOr VisitIntervalExpr(const AstNode& node) {
@@ -2097,6 +2007,7 @@ ExprOr VisitCastExpression(const AstNode& node) {
                              {std::move(inner), IntConst(dim)});
     }
   }
+  ASSIGN_OR_RETURN(string, type_name, SqlTypeFromAst(dst));
   // Decimal integer literals above INT64_MAX are UINT64; reject narrowing
   // casts.
   if (src.kind == "IntLiteral" && !src.detail.empty()) {
@@ -2104,8 +2015,7 @@ ExprOr VisitCastExpression(const AstNode& node) {
     uint64_t mag = 0;
     if (std::from_chars(d.data(), d.data() + d.size(), mag).ec == std::errc() &&
         mag > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-      ASSIGN_OR_RETURN(string, target, SqlTypeFromAst(dst));
-      const string ut = UpperCopy(target.empty() ? "INT64" : target);
+      const string ut = UpperCopy(type_name.empty() ? "INT64" : type_name);
       if (ut == "UINT64" && d.front() != '-') {
         return ConstantValueExp(
             Value(static_cast<int64_t>(mag)).WithUnsigned());
@@ -2117,25 +2027,18 @@ ExprOr VisitCastExpression(const AstNode& node) {
     }
   }
   const AstNode* fmt = node.Child("FormatClause");
-  string type_name;
-  if (fmt == nullptr) {
-    RETURN_IF_FAIL(SetFrom(type_name, SqlTypeFromAst(dst)));
-    if (IsStringType(UpperCopy(type_name)) && IsBytesAstNode(src)) {
-      ASSIGN_OR_RETURN(string, bytes, DecodeBytes(src));
-      if (!IsValidUtf8Text(bytes)) {
-        return fail(
-            AstStatus("Cannot cast bytes with invalid UTF-8 to STRING"));
-      }
+  if (fmt == nullptr && IsStringType(UpperCopy(type_name)) &&
+      IsBytesAstNode(src)) {
+    ASSIGN_OR_RETURN(string, bytes, DecodeBytes(src));
+    if (!IsValidUtf8Text(bytes)) {
+      return fail(AstStatus("Cannot cast bytes with invalid UTF-8 to STRING"));
     }
   }
   if (Status st = ValidateStructCastCoercibility(node); !st.ok()) {
     return fail(std::move(st));
   }
-  if (fmt != nullptr) {
-    RETURN_IF_FAIL(SetFrom(type_name, SqlTypeFromAst(dst)));
-  }
   if (type_name.empty()) {
-    RETURN_IF_FAIL(SetFrom(type_name, ResolveTypeFallback(dst, false)));
+    RETURN_IF_FAIL(SetFrom(ResolveTypeFallback(dst, false), &type_name));
   }
   if (type_name.empty()) {
     type_name = "STRING";
@@ -2192,7 +2095,7 @@ ExprOr VisitCastExpression(const AstNode& node) {
 ExprOr VisitStructConstructor(const AstNode& node) {
   FieldSchemaVec schema;
   if (const AstNode* st = node.Child("StructType")) {
-    RETURN_IF_FAIL(SetFrom(schema, CollectStructFieldSchema(*st)));
+    RETURN_IF_FAIL(SetFrom(CollectStructFieldSchema(*st), &schema));
   }
   struct FieldSpec {
     string name;
@@ -2217,7 +2120,7 @@ ExprOr VisitStructConstructor(const AstNode& node) {
           id = (al != nullptr) ? al->Child("Identifier") : nullptr;
         }
         if (id != nullptr) {
-          RETURN_IF_FAIL(SetFrom(fname, Identifier(*id)));
+          RETURN_IF_FAIL(SetFrom(Identifier(*id), &fname));
         }
       }
       if (const AstNode* in =
@@ -2291,7 +2194,7 @@ StatusOr<QuantifiedParts> ParseQuantifiedParts(const AstNode& node) {
     } else if (c->kind == "InList") {
       p.list = c;
     } else if (!p.lhs) {
-      RETURN_IF_FAIL(VisitInto(p.lhs, *c));
+      RETURN_IF_FAIL(VisitInto(*c, &p.lhs));
     } else {
       p.extra.push_back(c);
     }
@@ -2339,7 +2242,7 @@ ExprOr VisitLikeExpression(const AstNode& node) {
   ASSIGN_OR_RETURN(QuantifiedParts, p, ParseQuantifiedParts(node));
   ExprVec operands;
   for (const AstNode* c : p.extra) {
-    RETURN_IF_FAIL(VisitPush(operands, *c));
+    RETURN_IF_FAIL(VisitPush(*c, &operands));
   }
   const bool neg = Contains(UpperCopy(node.detail), "NOT");
   const bool is_any =
@@ -2366,17 +2269,13 @@ ExprOr VisitLikeExpression(const AstNode& node) {
   const BinaryOperation comb =
       (neg ? !is_any : is_any) ? BinaryOperation::kOr : BinaryOperation::kAnd;
   auto build = [&](const Expr& lhs_val) -> Expr {
-    Expr chain;
+    ExprVec terms;
+    terms.reserve(pats.size());
     for (Expr& pat : pats) {
-      Expr term = MaybeNegate(
-          BinaryExpressionExp(lhs_val, BinaryOperation::kLike, pat), neg);
-      if (chain) {
-        chain = BinaryExpressionExp(std::move(chain), comb, std::move(term));
-      } else {
-        chain = std::move(term);
-      }
+      terms.push_back(MaybeNegate(
+          BinaryExpressionExp(lhs_val, BinaryOperation::kLike, pat), neg));
     }
-    return chain;
+    return FoldBinary(std::move(terms), comb);
   };
   return (pats.size() >= 2 && NeedsSingleEval(p.lhs))
              ? WrapSingleEval(std::move(p.lhs), build)
@@ -2536,12 +2435,12 @@ ExprOr VisitCaseExpression(const AstNode& node) {
   const size_t start = has_val ? 1 : 0;
   Expr val_expr;
   if (has_val) {
-    RETURN_IF_FAIL(VisitInto(val_expr, *node.children[0]));
+    RETURN_IF_FAIL(VisitInto(*node.children[0], &val_expr));
   }
   size_t end = node.children.size();
   Expr otherwise = NullConst();
   if ((end - start) % 2 == 1) {
-    RETURN_IF_FAIL(VisitInto(otherwise, *node.children.back()));
+    RETURN_IF_FAIL(VisitInto(*node.children.back(), &otherwise));
     --end;
   }
   std::vector<std::pair<Expr, Expr>> branches;
@@ -2589,7 +2488,7 @@ ExprOr VisitInExpression(const AstNode& node) {
     }
     Expr arr;
     if (ec != nullptr) {
-      RETURN_IF_FAIL(VisitInto(arr, *ec));
+      RETURN_IF_FAIL(VisitInto(*ec, &arr));
     }
     return MaybeNegate(
         MakeQuantified(std::move(test), std::move(arr), "=", "ANY"), neg);
@@ -2616,7 +2515,7 @@ ExprOr VisitArrayElement(const AstNode& node) {
       }
     }
     if (!base) {
-      RETURN_IF_FAIL(VisitInto(base, *c));
+      RETURN_IF_FAIL(VisitInto(*c, &base));
     }
   }
   if (!base || (idx_node == nullptr)) {
@@ -2628,6 +2527,48 @@ ExprOr VisitArrayElement(const AstNode& node) {
 }
 
 }  // namespace
+
+std::vector<const GoogleSqlAstNode*> NonTrivia(const GoogleSqlAstNode& node,
+                                               size_t start) {
+  std::vector<const GoogleSqlAstNode*> out;
+  if (start < node.children.size()) {
+    out.reserve(node.children.size() - start);
+  }
+  for (size_t i = start; i < node.children.size(); ++i) {
+    if (!IsAstTrivia(node.children[i]->kind)) {
+      out.push_back(node.children[i].get());
+    }
+  }
+  return out;
+}
+
+StatusOr<ExprVec> VisitChildren(const GoogleSqlAstNode& node,
+                                bool skip_trivia) {
+  ExprVec out;
+  out.reserve(node.children.size());
+  for (const auto& c : node.children) {
+    if (!skip_trivia || !IsAstTrivia(c->kind)) {
+      RETURN_IF_FAIL(VisitPush(*c, &out));
+    }
+  }
+  return out;
+}
+
+string JoinParts(const StrVec& parts, size_t start) {
+  size_t total = parts.size() > start ? parts.size() - start - 1 : 0;
+  for (size_t i = start; i < parts.size(); ++i) {
+    total += parts[i].size();
+  }
+  string out;
+  out.reserve(total);
+  for (size_t i = start; i < parts.size(); ++i) {
+    if (i > start) {
+      out += '.';
+    }
+    out += parts[i];
+  }
+  return out;
+}
 
 // Values above INT64_MAX (decimal or 0x hex) keep their two's-complement bits.
 StatusOr<int64_t> ParseIntLiteral(const GoogleSqlAstNode& node) {
@@ -2727,7 +2668,7 @@ StatusOr<WindowOrderTerm> ParseOrderingTerm(const GoogleSqlAstNode* term) {
     } else if (c->kind == "Collate") {
       collate = c;
     } else if (!parsed.expression) {
-      RETURN_IF_FAIL(VisitInto(parsed.expression, *c));
+      RETURN_IF_FAIL(VisitInto(*c, &parsed.expression));
     }
   }
   if (!term->detail.empty()) {
@@ -2761,8 +2702,8 @@ StatusOr<WindowOrderTerm> ParseOrderingTerm(const GoogleSqlAstNode* term) {
   }
   if ((collate != nullptr) && parsed.expression) {
     RETURN_IF_FAIL(
-        SetFrom(parsed.expression,
-                MakeCollateCall(std::move(parsed.expression), *collate)));
+        SetFrom(MakeCollateCall(std::move(parsed.expression), *collate),
+                &parsed.expression));
   }
   return parsed;
 }
@@ -2960,10 +2901,10 @@ StatusOr<NamedWindowParts> ParseWindowSpecification(
     }
   }
   if (part != nullptr) {
-    RETURN_IF_FAIL(SetFrom(parts.partition_by, VisitChildren(*part)));
+    RETURN_IF_FAIL(SetFrom(VisitChildren(*part), &parts.partition_by));
   }
   if (order != nullptr) {
-    RETURN_IF_FAIL(SetFrom(parts.order_by, ParseOrderingList(order)));
+    RETURN_IF_FAIL(SetFrom(ParseOrderingList(order), &parts.order_by));
   }
   if (frame == nullptr) {
     return parts;
@@ -2977,7 +2918,7 @@ StatusOr<NamedWindowParts> ParseWindowSpecification(
     return AstErr("window frame has no bounds");
   }
   parts.has_frame = true;
-  RETURN_IF_FAIL(SetFrom(parts.frame_start, ParseFrameBound(*bounds[0])));
+  RETURN_IF_FAIL(SetFrom(ParseFrameBound(*bounds[0]), &parts.frame_start));
   if (bounds.size() == 1) {
     if (parts.frame_start.type == WindowFrameBoundType::kOffsetFollowing ||
         parts.frame_start.type == WindowFrameBoundType::kUnboundedFollowing) {
@@ -2986,7 +2927,7 @@ StatusOr<NamedWindowParts> ParseWindowSpecification(
     parts.frame_end = {.type = WindowFrameBoundType::kCurrentRow,
                        .offset = nullptr};
   } else {
-    RETURN_IF_FAIL(SetFrom(parts.frame_end, ParseFrameBound(*bounds[1])));
+    RETURN_IF_FAIL(SetFrom(ParseFrameBound(*bounds[1]), &parts.frame_end));
   }
   const auto* en = frame->Child("WindowFrameExclusion");
   if (en == nullptr) {
@@ -2998,13 +2939,14 @@ StatusOr<NamedWindowParts> ParseWindowSpecification(
                                     : string{};
   if (!et.empty()) {
     using WFE = WindowFrameExclusion;
-    static constexpr std::array<std::pair<SV, WFE>, 6> kExcl = {
-        {{"CURRENT ROW", WFE::kCurrentRow},
-         {"CURRENT_ROW", WFE::kCurrentRow},
-         {"GROUP", WFE::kGroup},
-         {"TIES", WFE::kTies},
-         {"NO OTHERS", WFE::kNone},
-         {"NO_OTHERS", WFE::kNone}}};
+    static constexpr std::array<std::pair<SV, WFE>, 6> kExcl = {{
+        {"CURRENT ROW", WFE::kCurrentRow},
+        {"CURRENT_ROW", WFE::kCurrentRow},
+        {"GROUP", WFE::kGroup},
+        {"TIES", WFE::kTies},
+        {"NO OTHERS", WFE::kNone},
+        {"NO_OTHERS", WFE::kNone},
+    }};
     const SV trimmed = TrimAsciiWhitespace(et);
     auto excl = Lookup(kExcl, trimmed);
     if (!excl) {
@@ -3058,15 +3000,11 @@ std::optional<StrVec> StructProjectionFields(const Expression& expr,
       StrVec names;
       names.reserve(q->SelectList().size());
       for (const NamedExpression& f : q->SelectList()) {
-        if (!f.name.empty()) {
-          names.push_back(f.name);
-        } else if (f.expression &&
-                   f.expression->Type() == TypeTag::kColumnValue &&
-                   f.expression->AsColumnValue().GetColumnName().name != "*") {
-          names.push_back(f.expression->AsColumnValue().GetColumnName().name);
-        } else {
+        string name = ProjectionOutputName(f);
+        if (name.empty() || name == "*") {
           return std::nullopt;
         }
+        names.push_back(std::move(name));
       }
       return names;
     }
@@ -3283,9 +3221,9 @@ StatusOr<Expression> VisitExpression(const GoogleSqlAstNode& node) {
       part = Lower(raw);
     }
     ExprVec args;
-    RETURN_IF_FAIL(VisitPush(args, *node.children[1]));
+    RETURN_IF_FAIL(VisitPush(*node.children[1], &args));
     if (node.children.size() >= 3) {
-      RETURN_IF_FAIL(VisitPush(args, *node.children[2]));
+      RETURN_IF_FAIL(VisitPush(*node.children[2], &args));
     }
     return FunctionCallExp("extract_" + part, std::move(args));
   }

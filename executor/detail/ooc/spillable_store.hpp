@@ -18,11 +18,9 @@
 
 namespace tinylamb {
 
-// Budget-bounded batch container that stays purely in RAM (0 SpillStore FDs)
-// until resident memory exceeds its budget or forced spill triggers, then
-// streams remaining batches into a single `SpillStore` segment. Reads use a
-// single sequential cursor (reader_ / mem_cursor_idx_) that ResetCursor()
-// rewinds; concurrent multiple cursors are not supported.
+// Budget-bounded batch container that stays in RAM until exceeding budget
+// or forced spill, then streams into one SpillStore segment (single sequential
+// cursor).
 class SpillableStore {
  public:
   struct Options {
@@ -47,36 +45,15 @@ class SpillableStore {
   [[nodiscard]] Status AppendRow(const Row& row,
                                  RowPosition pos = RowPosition());
 
-  // Cooperatively flushes in-memory buffered chunks and staging rows to disk
-  // and releases unused grant headroom (used by
-  // PipelineSink::OnSpillRequested).
   [[nodiscard]] Status ForceSpill();
-
-  // Finalizes appends (flushes staging buffers and seals any spill segment).
   [[nodiscard]] Status Seal();
-
-  // Rewinds sequential cursor back to row 0 (sealing first if needed).
-  // Supports repeated sequential scans over both in-memory and spilled runs.
   [[nodiscard]] Status ResetCursor();
-
-  // Streams the next DataChunk. Returns `false` at EOF.
   [[nodiscard]] StatusOr<bool> NextChunk(DataChunk* chunk_out);
-
-  // Streams the next DataChunk, moving resident chunks out (and releasing their
-  // charge) when stored in memory. Single-pass: ResetCursor() returns
-  // kInvalidArgument once a resident chunk has been moved out.
   [[nodiscard]] StatusOr<bool> NextChunkMove(DataChunk* chunk_out);
-
-  // Zero-copy view for resident chunks; when spilled, decodes the next chunk
-  // into `spill_scratch` and sets `*chunk_out = spill_scratch`.
   [[nodiscard]] StatusOr<bool> NextChunkView(const DataChunk** chunk_out,
                                              DataChunk* spill_scratch);
-
-  // Convenience row-at-a-time cursor layered over buffered chunks.
   [[nodiscard]] StatusOr<bool> NextRow(Row* row_out,
                                        RowPosition* pos_out = nullptr);
-
-  // Drops any spilled segment, frees memory, and resets state for reuse.
   void Reset() noexcept;
 
   [[nodiscard]] bool Spilled() const noexcept { return spilled_; }
@@ -100,18 +77,11 @@ class SpillableStore {
   [[nodiscard]] Status AppendReadyChunk(ChunkRef&& chunk, size_t reserved);
   [[nodiscard]] size_t EffectiveBudgetBytes() const noexcept;
   [[nodiscard]] size_t EffectiveIoBufferBytes() const noexcept;
-  // Row-batch flush cap: staging flushes and spill frames stay below this
-  // many bytes (mirrored in Options-derived budgets), so serialized frames
-  // are never a full-chunk-scale duplicate of the in-memory chunk.
   [[nodiscard]] size_t StagingFlushBytes() const noexcept;
   [[nodiscard]] Status FlushStagingChunk();
   [[nodiscard]] Status TransitionToSpill();
   [[nodiscard]] Status SpillChunk(const DataChunk& chunk);
-  // Release a scratch buffer grown by an oversized single-row frame so its
-  // high-water capacity does not stay charged against the operator budget.
   void TrimCodecScratch();
-  // Synchronizes `scratch_codec_.capacity()` against `grant_cache_` when
-  // budgeted; releases scratch capacity if reservation cannot be satisfied.
   void SyncCodecScratchCharge() noexcept;
   void ReleaseCodecScratch() noexcept;
 
@@ -134,8 +104,6 @@ class SpillableStore {
   bool spilled_{false};
   bool sealed_{false};
   bool moved_consumed_{false};
-  // Append allocation failures can leave a partially modified staging chunk;
-  // latch the failure so no partial store can later be sealed or read.
   Status failure_status_{Status::kSuccess};
   std::unique_ptr<SpillSegmentWriter> writer_;
   SpillSegmentId segment_id_{kInvalidSpillSegmentId};

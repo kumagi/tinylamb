@@ -31,7 +31,6 @@
 
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
-#include "common/sorted_distinct_runs.hpp"
 #include "common/spill/spill_store.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
@@ -139,68 +138,6 @@ void FuzzRuntimeFilter(FuzzedDataProvider& fdp) {
     assert(!bloom.Reject(42));
   } else {
     (void)bloom.Reject(fdp.ConsumeIntegral<int64_t>());
-  }
-}
-
-void FuzzSortedDistinctRuns(FuzzedDataProvider& fdp) {
-  SortedDistinctRuns runs_a;
-  SortedDistinctRuns runs_b;
-  std::set<uint64_t> model_a;
-  std::set<uint64_t> model_b;
-
-  const int batches = fdp.ConsumeIntegralInRange<int>(1, 12);
-  for (int b = 0; b < batches && fdp.remaining_bytes() > 0; ++b) {
-    const int n = fdp.ConsumeIntegralInRange<int>(0, 24);
-    std::vector<uint64_t> vals;
-    vals.reserve(static_cast<size_t>(n));
-    for (int i = 0; i < n && fdp.remaining_bytes() > 0; ++i) {
-      const int kind = fdp.ConsumeIntegralInRange<int>(0, 2);
-      uint64_t v = 0;
-      if (kind == 0) {
-        v = fdp.ConsumeIntegralInRange<uint64_t>(0, 32);
-      } else if (kind == 1) {
-        v = fdp.ConsumeIntegral<uint64_t>();
-      } else {
-        v = std::numeric_limits<uint64_t>::max();
-      }
-      vals.push_back(v);
-    }
-    std::sort(vals.begin(), vals.end());
-    vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
-
-    const bool use_a = fdp.ConsumeBool();
-    SortedDistinctRuns& target = use_a ? runs_a : runs_b;
-    std::set<uint64_t>& model = use_a ? model_a : model_b;
-
-    const bool inject_fail = fdp.ConsumeIntegralInRange<int>(0, 7) == 0;
-    if (inject_fail) {
-      target.SetFailNextMergeForTest(true);
-    }
-    Status st = target.Add(vals);
-    if (st == Status::kSuccess) {
-      model.insert(vals.begin(), vals.end());
-    }
-    target.SetFailNextMergeForTest(false);
-  }
-
-  auto verify_runs = [](SortedDistinctRuns& runs,
-                        const std::set<uint64_t>& model) {
-    std::vector<uint64_t> got;
-    assert(runs.ForEach([&](uint64_t v) { got.push_back(v); }) ==
-           Status::kSuccess);
-    std::vector<uint64_t> want(model.begin(), model.end());
-    assert(got == want);
-  };
-
-  if (fdp.ConsumeBool()) {
-    Status st = runs_a.Absorb(std::move(runs_b));
-    assert(st == Status::kSuccess);
-    model_a.insert(model_b.begin(), model_b.end());
-    model_b.clear();
-    verify_runs(runs_a, model_a);
-  } else {
-    verify_runs(runs_a, model_a);
-    verify_runs(runs_b, model_b);
   }
 }
 
@@ -350,14 +287,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   if (size < 2) {
     return 0;
   }
-  const uint8_t mode = data[0] % 4;
+  const uint8_t mode = data[0] % 3;
   if (mode == 0) {
     FuzzedDataProvider fdp(data + 1, size - 1);
     tinylamb::FuzzRuntimeFilter(fdp);
   } else if (mode == 1) {
-    FuzzedDataProvider fdp(data + 1, size - 1);
-    tinylamb::FuzzSortedDistinctRuns(fdp);
-  } else if (mode == 2) {
     tinylamb::FuzzChunkCodecCorrupt(data + 1, size - 1);
   } else {
     FuzzedDataProvider fdp(data + 1, size - 1);

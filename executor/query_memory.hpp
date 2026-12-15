@@ -40,11 +40,7 @@ class QueryMemoryBudget {
   [[nodiscard]] bool TryReserve(size_t bytes);
   void Release(size_t bytes);
 
-  // Test helper: replace the limit (0 = unlimited). By default keeps linkage
-  // to ProcessMemoryBudget::Global(); pass `isolate_from_process = true`
-  // only in standalone unit tests of QueryMemoryBudget itself.
-  // Must only be called during single-threaded test setup/teardown when no
-  // concurrent reservations or releases are in flight.
+  // Test helper: replace the limit (0 = unlimited). Call single-threadedly.
   void ResetForTest(size_t limit_bytes, bool isolate_from_process = false);
 
  private:
@@ -116,17 +112,11 @@ class QueryMemoryCharge {
   [[nodiscard]] bool TryAdd(size_t bytes);
   void Release(size_t bytes);
   void Adopt(size_t bytes) noexcept {
-    // Adopt is used with bytes that were already reserved through
-    // QueryMemoryBudget::TryReserve. Saturate instead of wrapping: a wrapped
-    // bytes_ would make ReleaseAll hand back far too little to the process
-    // budget and leak the reservation permanently (QueryMemoryBudget::Release
-    // already clamps an over-release to the current usage).
+    // Saturate rather than wrapping so ReleaseAll never under-releases.
     constexpr size_t kMax = std::numeric_limits<size_t>::max();
     bytes_ = bytes > kMax - bytes_ ? kMax : bytes_ + bytes;
   }
-  // Transfers responsibility for releasing the reservation to the caller.
-  // The global budget keeps the bytes reserved. Immediately adopt them into
-  // another QueryMemoryCharge or release them explicitly with the budget.
+  // Transfers reservation responsibility to caller without releasing.
   [[nodiscard]] size_t DetachBytes() noexcept {
     const size_t detached = bytes_;
     bytes_ = 0;

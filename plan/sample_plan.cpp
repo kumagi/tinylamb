@@ -1,3 +1,4 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "plan/sample_plan.hpp"
 
 #include <algorithm>

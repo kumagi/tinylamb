@@ -172,12 +172,9 @@ TEST_F(SqlClusteredOrderTest, ClusteredHeapElidesTheSortAndStaysOrdered) {
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
-// D-9: above the parallel-scan row threshold the clustered-order proof used
-// to be dropped (a morsel-parallel scan was assumed to hand chunks out in
-// worker-completion order).  The morsel-ordered handoff delivers stored-chain
-// order, so the proof survives: the plan keeps ParallelScan, refuses row
-// filter pushdown (deferred-row parking would reorder), and the output stays
-// ascending without a Sort node.
+// D-9: above the parallel-scan row threshold the clustered-order proof
+// survives: ParallelTableScanSource skips clustered-order scans so the plan
+// stays on FullScan with clustered order and no Sort node.
 TEST_F(SqlClusteredOrderTest, ParallelScanKeepsClusteredOrderAboveThreshold) {
   // Fill past kParallelScanMinRows (8192) in chain order.
   TransactionContext load = database_->BeginContext();
@@ -195,7 +192,8 @@ TEST_F(SqlClusteredOrderTest, ParallelScanKeepsClusteredOrderAboveThreshold) {
   const std::string plan = Explain(ctx, *database_,
                                    "EXPLAIN SELECT id, tag FROM clustered "
                                    "WHERE tag LIKE '%ag%' ORDER BY id;");
-  EXPECT_NE(plan.find("ParallelScan"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("FullScan"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("clustered order: id ASC"), std::string::npos) << plan;
   EXPECT_EQ(plan.find("Sort"), std::string::npos) << plan;
   const std::vector<int64_t> ids = IntColumn(
       RunSql(ctx, *database_,

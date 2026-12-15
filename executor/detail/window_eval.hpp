@@ -3,9 +3,8 @@
 #define TINYLAMB_WINDOW_EVAL_HPP
 
 #include <cstddef>
-#include <optional>
+#include <memory>
 #include <span>
-#include <string>
 #include <vector>
 
 #include "executor/detail/relation.hpp"
@@ -91,18 +90,6 @@ Status ComputeWindowColumns(
     std::vector<Row>& rows, const Schema& schema, const Scope* outer,
     const CteMap& ctes, std::vector<std::vector<Value>>* outputs,
     bool enable_coeval = true);
-
-// Evaluates `win_nodes` directly over a `HasColumnarOnly()` relation without
-// full row materialization, emitting a `HasColumnarOnly()` relation (or empty
-// Relation when input has 0 rows) whose columns are `keep_base_slots` (or all
-// base columns when `keep_base_slots` is `std::nullopt`) followed by `$win`
-// columns named `win_names`.
-StatusOr<Relation> ExtendColumnarRelationWithWindows(
-    TransactionContext& context, Relation&& input,
-    std::span<const WindowFunctionCallExpression* const> win_nodes,
-    std::span<const std::string> win_names, const Scope* outer,
-    const CteMap& ctes,
-    std::optional<std::span<const size_t>> keep_base_slots = std::nullopt);
 
 }  // namespace tinylamb::relational_detail
 

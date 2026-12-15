@@ -1,24 +1,15 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_INDEX_SCAN_PLAN_HPP
 #define TINYLAMB_INDEX_SCAN_PLAN_HPP
 
 #include <cstddef>
 #include <limits>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -70,14 +61,8 @@ class IndexScanPlan final : public PlanBase {
     return stats_;
   }
 
-  // NaN is encoded as the largest memcomparable DOUBLE key, while ORDER BY
-  // places it before every number. An index order on a DOUBLE key is only
-  // reusable when the seek bounds prove NaN cannot be visited.
+  // Seek bounds must exclude NaN / compliance ENUM bands for ordered scans.
   [[nodiscard]] bool DoubleKeyOrderIsSound() const noexcept;
-  // Binary VARCHAR ORDER BY ranks compliance ENUM spellings by EnumRank when
-  // compliance ENUM ordering is registered, while memcomparable index keys
-  // store raw bytes. When active, an index order on a non-CI, non-INTERVAL
-  // VARCHAR key is reusable only when seek bounds exclude that ENUM band.
   [[nodiscard]] bool VarCharKeyOrderIsSound(size_t expr_count) const noexcept;
 
   [[nodiscard]] size_t AccessRowCount() const override;
@@ -112,10 +97,6 @@ class IndexScanPlan final : public PlanBase {
   std::vector<ColumnName> provided_order_;
 };
 
-// Seek keys rebuilt from a predicate after ParameterSlot::Bind. `want_points`
-// asks for the IN-list / disjunction shape the original plan used; otherwise
-// a single begin/end range is built. Empty keys mean the caller should scan
-// without a seek and let the residual predicate filter.
 struct ReboundIndexKeys {
   std::vector<Value> begin_key;
   std::vector<Value> end_key;
@@ -125,6 +106,56 @@ struct ReboundIndexKeys {
 [[nodiscard]] ReboundIndexKeys ReboundIndexKeysFromPredicate(
     const Expression& predicate, const Schema& schema, const Index& index,
     bool want_points);
+
+namespace plan_detail {
+struct FilterRange {
+  std::optional<Value> min, max;
+  [[nodiscard]] bool IsEq() const { return min && max && *min == *max; }
+  void TightenMin(const Value& v) { min = (!min || *min < v) ? v : min; }
+  void TightenMax(const Value& v) { max = (!max || v < *max) ? v : max; }
+  void Update(BinaryOperation op, const Value& v, bool rhs);
+};
+using FilterRangeMap = std::unordered_map<slot_t, FilterRange>;
+
+[[nodiscard]] std::optional<Value> BoundForCol(const Column& c, const Value& v);
+[[nodiscard]] std::optional<std::pair<std::string, std::string>>
+LikePrefixBounds(std::string_view pat, bool ci);
+[[nodiscard]] std::optional<Value> MinNonNull(const Column& c);
+[[nodiscard]] TableStatistics IndexRangeStats(const TableStatistics& src,
+                                              const Index& idx,
+                                              const std::vector<Value>& beg,
+                                              const std::vector<Value>& end);
+FilterRangeMap ExtractFilterBounds(
+    const Expression& pred, const Schema& sc,
+    std::unordered_map<slot_t, std::vector<Value>>* pts_out = nullptr,
+    std::vector<Expression>* disjs = nullptr,
+    std::vector<Expression>* rpreds = nullptr);
+[[nodiscard]] bool IndexKeyPinned(const std::vector<Value>& lo,
+                                  const std::vector<Value>& hi, size_t k);
+[[nodiscard]] bool IndexPrefixPinned(const std::vector<Value>& lo,
+                                     const std::vector<Value>& hi, size_t n);
+[[nodiscard]] size_t FindIndexKeyPos(const Schema& sc, const Index& idx,
+                                     const ColumnName& name);
+[[nodiscard]] bool IndexColMatches(const ColumnName& req,
+                                   const ColumnName& prov,
+                                   std::string_view rel);
+[[nodiscard]] bool IndexKeyOrderIsSound(const Schema& sc, const Index& idx,
+                                        const TableStatistics& st,
+                                        const std::vector<Value>& lo,
+                                        const std::vector<Value>& hi,
+                                        std::span<const ColumnName> prov);
+[[nodiscard]] size_t IndexPinnedSkip(const Schema& sc, const Index& idx,
+                                     const std::vector<Value>& lo,
+                                     const std::vector<Value>& hi,
+                                     const std::vector<Expression>& exprs);
+[[nodiscard]] Collation IndexOrderCollation(const Schema& sc,
+                                            std::span<const ColumnName> ord);
+[[nodiscard]] std::vector<std::pair<std::vector<Value>, std::vector<Value>>>
+BuildIndexPointRanges(
+    const Index& idx, const FilterRangeMap& ranges,
+    const std::unordered_map<slot_t, std::vector<Value>>& pt_sets,
+    bool allow_range_overlap, std::vector<Value>* eq_prefix_out = nullptr);
+}  // namespace plan_detail
 
 }  // namespace tinylamb
 

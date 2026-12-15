@@ -3,6 +3,7 @@
 #define TINYLAMB_GOOGLESQL_AST_VISITOR_INTERNAL_HPP
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -16,6 +17,9 @@
 
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "query/googlesql_ast.hpp"
@@ -27,37 +31,65 @@ namespace tinylamb::ast_visitor_detail {
 // unescaping and multi-component concatenation).
 StatusOr<std::string> DecodeString(const GoogleSqlAstNode& node);
 
-inline Status AstStatus(std::string message) {
-  return StatusError(StatusCode::kInvalidArgument, std::move(message));
+inline Status AstStatus(std::string msg) {
+  return StatusError(StatusCode::kInvalidArgument, std::move(msg));
 }
-inline Status AstErr(std::string_view message) {
-  return AstStatus("GoogleSQL AST: " + std::string(message));
+inline Status AstErr(std::string_view msg) {
+  return AstStatus("GoogleSQL AST: " + std::string(msg));
 }
-inline std::string Lower(std::string_view value) { return AsciiToLower(value); }
-inline std::string UpperCopy(std::string_view text) {
-  return AsciiToUpper(text);
-}
-[[nodiscard]] inline bool Contains(std::string_view s,
-                                   std::string_view needle) {
-  return s.find(needle) != std::string_view::npos;
+inline std::string Lower(std::string_view v) { return AsciiToLower(v); }
+inline std::string UpperCopy(std::string_view t) { return AsciiToUpper(t); }
+[[nodiscard]] inline bool Contains(std::string_view s, std::string_view n) {
+  return s.find(n) != std::string_view::npos;
 }
 [[nodiscard]] inline bool In(std::string_view key,
                              std::initializer_list<std::string_view> list) {
   return std::ranges::find(list, key) != list.end();
 }
-[[nodiscard]] inline bool HasDetail(const GoogleSqlAstNode& node,
+[[nodiscard]] inline bool HasDetail(const GoogleSqlAstNode& n,
                                     std::string_view needle) {
-  return Contains(node.detail, needle);
+  return Contains(n.detail, needle);
 }
-[[nodiscard]] inline const GoogleSqlAstNode* FirstChildExcept(
+[[nodiscard]] inline const GoogleSqlAstNode* ChildAny(
     const GoogleSqlAstNode& node,
-    std::initializer_list<std::string_view> skip) {
-  for (const auto& child : node.children) {
-    if (!In(child->kind, skip)) {
-      return child.get();
+    std::initializer_list<std::string_view> kinds) {
+  for (const auto& c : node.children) {
+    if (In(c->kind, kinds)) {
+      return c.get();
     }
   }
   return nullptr;
+}
+template <typename T, size_t N>
+constexpr std::optional<T> Lookup(
+    const std::array<std::pair<std::string_view, T>, N>& table,
+    std::string_view key) {
+  for (const auto& [k, v] : table) {
+    if (k == key) {
+      return v;
+    }
+  }
+  return std::nullopt;
+}
+inline Expression StrConst(std::string s) {
+  return ConstantValueExp(Value(std::move(s)));
+}
+inline Expression NullConst() { return ConstantValueExp(Value()); }
+inline Expression IntConst(int64_t v) { return ConstantValueExp(Value(v)); }
+inline const Value* ConstOf(const Expression& e, ValueType t) {
+  if (!e || e->Type() != TypeTag::kConstantValue) {
+    return nullptr;
+  }
+  const Value& v = e->AsConstantValue().GetValue();
+  return v.type == t ? &v : nullptr;
+}
+inline std::string ProjectionOutputName(const NamedExpression& item) {
+  if (!item.name.empty()) {
+    return item.name;
+  }
+  return (item.expression && item.expression->Type() == TypeTag::kColumnValue)
+             ? item.expression->AsColumnValue().GetColumnName().name
+             : std::string{};
 }
 
 class ScopedDepthGuard {
@@ -204,16 +236,35 @@ inline StatusOr<const GoogleSqlAstNode*> ReqChild(const GoogleSqlAstNode& n,
   return c != nullptr ? StatusOr<const GoogleSqlAstNode*>(c)
                       : AstStatus(std::string(err));
 }
+inline StatusOr<const GoogleSqlAstNode*> ReqChildAst(const GoogleSqlAstNode& n,
+                                                     std::string_view kind,
+                                                     std::string_view err) {
+  const GoogleSqlAstNode* c = n.Child(kind);
+  return c != nullptr ? StatusOr<const GoogleSqlAstNode*>(c) : AstErr(err);
+}
 inline StatusOr<std::string> ReqPath(const GoogleSqlAstNode& n,
-                                     std::string_view err) {
+                                     std::string_view err,
+                                     bool ast_prefix = false) {
   ASSIGN_OR_RETURN(const GoogleSqlAstNode*, p,
-                   ReqChild(n, "PathExpression", err));
+                   ast_prefix ? ReqChildAst(n, "PathExpression", err)
+                              : ReqChild(n, "PathExpression", err));
   return Path(*p);
 }
 inline StatusOr<std::string> ReqIdent(const GoogleSqlAstNode& n,
-                                      std::string_view err) {
-  ASSIGN_OR_RETURN(const GoogleSqlAstNode*, id, ReqChild(n, "Identifier", err));
+                                      std::string_view err,
+                                      bool ast_prefix = false) {
+  ASSIGN_OR_RETURN(const GoogleSqlAstNode*, id,
+                   ast_prefix ? ReqChildAst(n, "Identifier", err)
+                              : ReqChild(n, "Identifier", err));
   return Identifier(*id);
+}
+inline StatusOr<std::string> ReqPathAst(const GoogleSqlAstNode& n,
+                                        std::string_view err) {
+  return ReqPath(n, err, true);
+}
+inline StatusOr<std::string> ReqIdentAst(const GoogleSqlAstNode& n,
+                                         std::string_view err) {
+  return ReqIdent(n, err, true);
 }
 template <typename T, typename Dst>
 inline Status SetFrom(StatusOr<T> r, Dst* out) {
@@ -231,8 +282,43 @@ inline Status PushFrom(StatusOr<T> r, std::vector<T>* out) {
   out->push_back(r.MoveValue());
   return Status::kSuccess;
 }
+[[nodiscard]] inline const GoogleSqlAstNode* FirstChildExcept(
+    const GoogleSqlAstNode& node,
+    std::initializer_list<std::string_view> skip) {
+  for (const auto& child : node.children) {
+    if (!In(child->kind, skip)) {
+      return child.get();
+    }
+  }
+  return nullptr;
+}
+
+std::vector<const GoogleSqlAstNode*> NonTrivia(const GoogleSqlAstNode& node,
+                                               size_t start = 0);
+StatusOr<std::vector<Expression>> VisitChildren(const GoogleSqlAstNode& node,
+                                                bool skip_trivia = true);
+std::string JoinParts(const std::vector<std::string>& parts, size_t start = 0);
+
 inline Status VisitInto(const GoogleSqlAstNode& n, Expression* out) {
   return SetFrom(VisitExpression(n), out);
+}
+inline Status VisitPush(const GoogleSqlAstNode& n,
+                        std::vector<Expression>* out) {
+  return PushFrom(VisitExpression(n), out);
+}
+inline Status VisitFirstChild(const GoogleSqlAstNode* clause, Expression* out) {
+  return (clause != nullptr && !clause->children.empty())
+             ? VisitInto(*clause->children[0], out)
+             : Status::kSuccess;
+}
+inline Expression FoldBinary(std::vector<Expression> parts,
+                             BinaryOperation op) {
+  Expression out;
+  for (Expression& p : parts) {
+    out = out ? BinaryExpressionExp(std::move(out), op, std::move(p))
+              : std::move(p);
+  }
+  return out;
 }
 
 struct GroupingSetBranchContext {

@@ -41,7 +41,6 @@
 #include "executor/detail/window_eval.hpp"
 #include "executor/detail/work_table_index.hpp"
 #include "executor/executor_base.hpp"
-#include "executor/parallel_scan.hpp"
 #include "executor/query_memory.hpp"
 #include "executor/spill_file.hpp"
 #include "expression/expression.hpp"

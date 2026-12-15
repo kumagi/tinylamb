@@ -43,15 +43,13 @@ struct PipelineExecutionMetrics {
   double grant_wait_ms{0.0};
   size_t granted_bytes{0};
   size_t operator_budget_bytes{0};
-  // Worker count the blocking stages are actually driven with (see
-  // PipelineContext::effective_dop), not the grant-permitted DOP.
+  // Actual worker count used by blocking stages (not permitted_dop).
   size_t effective_dop{1};
   size_t permitted_dop{1};
   OocTelemetrySnapshot ooc;
 };
 
-// Shared execution state for one compiled PipelineGraph execution (one
-// SpillStore, one admitted QueryMemoryGrant, DOP, and per-query OOC telemetry).
+// Shared execution state for one compiled PipelineGraph execution.
 class PipelineContext {
  public:
   using SubqueryExecuteFn = std::function<StatusOr<relational_detail::Relation>(
@@ -76,22 +74,15 @@ class PipelineContext {
   TransactionContext* txn{nullptr};
   SpillStore spill_store;
   QueryMemoryGrant grant;
-  // Maximum worker count actually used by blocking stages in this execution
-  // (starts at 1; updated by ExecuteBlockingStage when a parallel-capable
-  // stage runs with dop > 1). EXPLAIN reports this value so `dop=` is honest.
   size_t effective_dop{1};
-  // Upper bound the memory grant permits (ComputeEffectiveDop).
   size_t permitted_dop{1};
   OocQueryMetrics ooc_metrics;
   std::atomic<uint64_t> legacy_source_ns{0};
-  // Optional subquery/recursive-CTE branch executor injected by upper layers
-  // (e.g. SqlEngine). When unset, pipeline CTE/Apply sources fall back to
-  // relational_detail::ExecuteQuery.
+  // Optional subquery/CTE executor injected by upper layers (e.g. SqlEngine).
   SubqueryExecuteFn subquery_executor;
 };
 
-// Pull-based chunk producer starting a pipeline (scan, upstream sink output,
-// values, or fallback LegacySource).
+// Pull-based chunk producer starting a pipeline.
 class PipelineSource {
  public:
   PipelineSource() = default;
@@ -101,39 +92,29 @@ class PipelineSource {
   PipelineSource& operator=(PipelineSource&&) = delete;
   virtual ~PipelineSource() = default;
 
-  [[nodiscard]] virtual Status Open(PipelineContext* ctx) {
-    (void)ctx;
+  [[nodiscard]] virtual Status Open(PipelineContext* /*ctx*/) {
     return Status::kSuccess;
   }
   [[nodiscard]] virtual bool CanReset() const noexcept { return false; }
-  [[nodiscard]] virtual Status Reset(PipelineContext* ctx) {
-    (void)ctx;
+  [[nodiscard]] virtual Status Reset(PipelineContext* /*ctx*/) {
     return StatusError(StatusCode::kNotImplemented,
                        "PipelineSource does not support Reset");
   }
-  // The executor passes a positive max_rows, where false signals EOF.
-  // A false result from a direct zero-row request does not imply EOF.
+  // Positive max_rows: false signals EOF. Zero-row call: false is not EOF.
   [[nodiscard]] virtual StatusOr<bool> NextBatch(
       PipelineContext* ctx, DataChunk* out,
       size_t max_rows = kDefaultVectorSize) = 0;
 
   virtual bool AttachRuntimeFilter(
-      const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
-      ValueType type) {
-    (void)group;
-    (void)column;
-    (void)type;
+      const std::shared_ptr<const RuntimeFilterGroup>& /*group*/,
+      slot_t /*column*/, ValueType /*type*/) {
     return false;
   }
-
   virtual bool AttachCompositeRuntimeFilter(
-      const std::shared_ptr<const RuntimeFilterGroup>& group,
-      const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
-      const std::vector<bool>& case_insensitive) {
-    (void)group;
-    (void)columns;
-    (void)types;
-    (void)case_insensitive;
+      const std::shared_ptr<const RuntimeFilterGroup>& /*group*/,
+      const std::vector<slot_t>& /*columns*/,
+      const std::vector<ValueType>& /*types*/,
+      const std::vector<bool>& /*case_insensitive*/) {
     return false;
   }
 
@@ -141,25 +122,20 @@ class PipelineSource {
     return false;
   }
   [[nodiscard]] virtual Status OpenParallel(PipelineContext* ctx,
-                                            size_t worker_count) {
-    (void)worker_count;
+                                            size_t /*worker_count*/) {
     return Open(ctx);
   }
   [[nodiscard]] virtual StatusOr<bool> NextBatchParallel(
-      PipelineContext* ctx, size_t worker_id, DataChunk* out,
+      PipelineContext* ctx, size_t /*worker_id*/, DataChunk* out,
       size_t max_rows = kDefaultVectorSize) {
-    (void)worker_id;
     return NextBatch(ctx, out, max_rows);
   }
-  // Optional exact or estimated input row count for small-input DOP scaling.
   [[nodiscard]] virtual std::optional<uint64_t> EstimatedRowCount()
       const noexcept {
     return std::nullopt;
   }
-  // Optional upper bound on useful parallel pull workers (e.g. morsel count).
   [[nodiscard]] virtual std::optional<size_t> MaxParallelWorkers(
-      PipelineContext* ctx) {
-    (void)ctx;
+      PipelineContext* /*ctx*/) {
     return std::nullopt;
   }
   [[nodiscard]] virtual bool IsLegacy() const noexcept { return false; }
@@ -167,12 +143,10 @@ class PipelineSource {
     return false;
   }
   [[nodiscard]] virtual std::optional<uint64_t> TryExactUnfilteredRowCount(
-      PipelineContext* ctx) const {
-    (void)ctx;
+      PipelineContext* /*ctx*/) const {
     return std::nullopt;
   }
   [[nodiscard]] virtual std::string Describe() const = 0;
-  // Optional compatibility Dump/Explain delegation for EXPLAIN/test guards.
   virtual void DumpExplain(std::ostream& out, int indent) const {
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
         << Describe() << "\n";
@@ -192,21 +166,12 @@ class PipelineOperator {
   PipelineOperator& operator=(PipelineOperator&&) = delete;
   virtual ~PipelineOperator() = default;
 
-  // Prepares the operator for a fresh execution pass. Stateful operators must
-  // reset their per-execution state here so re-opening starts cleanly.
-  [[nodiscard]] virtual Status Open(PipelineContext* ctx) {
-    (void)ctx;
+  [[nodiscard]] virtual Status Open(PipelineContext* /*ctx*/) {
     return Status::kSuccess;
   }
-  // Transforms `input` into `output`. If `*exhausted` is set to true, the
-  // pipeline stops pulling further batches from its source immediately (e.g.
-  // LIMIT).
   [[nodiscard]] virtual Status Process(PipelineContext* ctx,
                                        const DataChunk& input,
                                        DataChunk* output, bool* exhausted) = 0;
-  // Zero-copy pass-through fast path: when every input row survives unchanged,
-  // an operator may set `*passed_through = true` and leave `*output` untouched
-  // so the caller retains `input` without a deep copy.
   [[nodiscard]] virtual Status ProcessPassThrough(PipelineContext* ctx,
                                                   const DataChunk& input,
                                                   DataChunk* output,
@@ -215,52 +180,28 @@ class PipelineOperator {
     *passed_through = false;
     return Process(ctx, input, output, exhausted);
   }
-  // True when this operator can consume and preserve a DataChunk with a lazy
-  // SelectionVector attached (zero-copy filtering / slicing).
   [[nodiscard]] virtual bool SupportsSelectionInput() const noexcept {
     return false;
   }
-  // Optional zero-copy in-place transform via DataChunk's lazy SelectionVector.
-  // When `*handled` is set to true, `*chunk` was updated in place without
-  // materializing columns.
-  [[nodiscard]] virtual Status ProcessInPlaceSelection(PipelineContext* ctx,
-                                                       DataChunk* chunk,
-                                                       bool* exhausted,
+  [[nodiscard]] virtual Status ProcessInPlaceSelection(PipelineContext* /*ctx*/,
+                                                       DataChunk* /*chunk*/,
+                                                       bool* /*exhausted*/,
                                                        bool* handled) {
-    (void)ctx;
-    (void)chunk;
-    (void)exhausted;
     *handled = false;
     return Status::kSuccess;
   }
   [[nodiscard]] virtual std::string Describe() const = 0;
-  // True when this operator emits exactly one output row per input row
-  // (e.g. ProjectionOp, RenameOp), allowing downstream LimitOp demand to bound
-  // upstream source batch sizes directly.
   [[nodiscard]] virtual bool IsRowPreserving() const noexcept { return false; }
-  // True when this operator is a metadata-only pass-through (e.g. RenameOp)
-  // that leaves chunk contents unchanged and can be skipped without copying.
   [[nodiscard]] virtual bool IsPassThrough() const noexcept { return false; }
-  // True when this operator can be executed concurrently across parallel
-  // worker threads (either stateless or via per-worker CloneForWorker()).
   [[nodiscard]] virtual bool IsParallelSafe() const noexcept { return false; }
-  // Fail-closed: returns true when pushing a downstream join runtime filter
-  // below this operator would violate semantics (e.g. Projection /
-  // FusedFilterProject remap slots, LimitOp changes row selection for LIMIT /
-  // OFFSET, AdjacentDistinctOp is stateful). Only slot-preserving,
-  // row-independent operators (FilterOp, RenameOp) override this to return
-  // false.
+  // Fail-closed: only slot-preserving, row-independent ops return false.
   [[nodiscard]] virtual bool BlocksRuntimeFilterPushdown() const noexcept {
     return true;
   }
-  // Optional per-worker clone for parallel-safe operators that hold mutable
-  // scratch buffers (e.g. Selection/Projection evaluators). Returning nullptr
-  // indicates the operator instance itself is re-entrant across threads.
   [[nodiscard]] virtual std::unique_ptr<PipelineOperator> CloneForWorker()
       const {
     return nullptr;
   }
-  // Optional upper bound on remaining input rows needed by this operator.
   [[nodiscard]] virtual std::optional<size_t> MaxInputDemand() const noexcept {
     return std::nullopt;
   }
@@ -273,8 +214,7 @@ class PipelineOperator {
   }
 };
 
-// Pipeline-breaking sink interface: Init -> Consume* -> Combine -> Finalize ->
-// pullable PipelineSource for downstream stages.
+// Pipeline-breaking sink: Init -> Consume* -> Combine -> Finalize -> source.
 class PipelineSink {
  public:
   PipelineSink() = default;
@@ -284,9 +224,6 @@ class PipelineSink {
   PipelineSink& operator=(PipelineSink&&) = delete;
   virtual ~PipelineSink() = default;
 
-  // True when this sink accepts concurrent Consume(ctx, worker_id, input) calls
-  // from `worker_count` distinct worker threads (each with its own `worker_id`
-  // in `[0, worker_count)`).
   [[nodiscard]] virtual bool SupportsParallelConsume() const noexcept {
     return false;
   }
@@ -294,45 +231,27 @@ class PipelineSink {
                                     size_t worker_count = 1) = 0;
   [[nodiscard]] virtual Status Consume(PipelineContext* ctx, size_t worker_id,
                                        const DataChunk& input) = 0;
-  [[nodiscard]] virtual Status Combine(PipelineContext* ctx) {
-    (void)ctx;
+  [[nodiscard]] virtual Status Combine(PipelineContext* /*ctx*/) {
     return Status::kSuccess;
   }
-  // Called at chunk boundaries when the global memory arbiter requests
-  // spillable query operators (ReclaimStage::kSpillableQuery, ADR 0003/0004)
-  // to spill buffered state and return unused grant headroom.
-  [[nodiscard]] virtual Status OnSpillRequested(PipelineContext* ctx) {
-    (void)ctx;
+  [[nodiscard]] virtual Status OnSpillRequested(PipelineContext* /*ctx*/) {
     return Status::kSuccess;
   }
-  // Worker-aware cooperative spill hook called inside parallel worker loops so
-  // each worker can flush its own thread-local state without cross-worker
-  // locking.
   [[nodiscard]] virtual Status OnSpillRequested(PipelineContext* ctx,
                                                 size_t worker_id) {
-    if (worker_id == 0) {
-      return OnSpillRequested(ctx);
-    }
-    return Status::kSuccess;
+    return worker_id == 0 ? OnSpillRequested(ctx) : Status::kSuccess;
   }
   [[nodiscard]] virtual StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) = 0;
   [[nodiscard]] virtual StatusOr<std::shared_ptr<PipelineSource>>
-  TryConsumeExactRowCount(PipelineContext* ctx, uint64_t row_count) {
-    (void)ctx;
-    (void)row_count;
+  TryConsumeExactRowCount(PipelineContext* /*ctx*/, uint64_t /*row_count*/) {
     return std::shared_ptr<PipelineSource>{};
   }
-  // Saving Private Hash Join (PVLDB 2025): optional demand hook for
-  // concurrent hash joins sharing a pipeline's memory grant.
   [[nodiscard]] virtual std::optional<JoinMemoryDemand>
   ConcurrentJoinMemoryDemand() const noexcept {
     return std::nullopt;
   }
-  virtual void SetPlannedMemoryBudget(size_t bytes) noexcept { (void)bytes; }
-  // Preferred minimum memory budget per parallel worker before
-  // ExecuteBlockingStage scales DOP down so workers do not thrash tiny I/O or
-  // hash buffers.
+  virtual void SetPlannedMemoryBudget(size_t /*bytes*/) noexcept {}
   [[nodiscard]] virtual size_t MinWorkerBudgetBytes() const noexcept {
     return size_t{64} << 10;
   }
@@ -346,8 +265,7 @@ class PipelineSink {
   }
 };
 
-// Late-bound source populated when an upstream dependency stage finishes
-// `PipelineSink::Finalize()`.
+// Late-bound source populated when an upstream stage finishes Finalize().
 class DeferredPipelineSource final : public PipelineSource {
  public:
   explicit DeferredPipelineSource(std::string label = "SinkOutput")
@@ -366,52 +284,19 @@ class DeferredPipelineSource final : public PipelineSource {
     return bound_;
   }
 
-  Status Open(PipelineContext* ctx) override {
-    if (!bound_) {
-      return StatusError(StatusCode::kRuntimeError,
-                         "DeferredPipelineSource opened before Finalize");
-    }
-    return bound_->Open(ctx);
-  }
+  Status Open(PipelineContext* ctx) override;
   [[nodiscard]] bool CanReset() const noexcept override {
     return bound_ != nullptr && bound_->CanReset();
   }
-  Status Reset(PipelineContext* ctx) override {
-    if (!bound_) {
-      return StatusError(StatusCode::kRuntimeError,
-                         "DeferredPipelineSource reset before Finalize");
-    }
-    return bound_->Reset(ctx);
-  }
-
+  Status Reset(PipelineContext* ctx) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override {
-    if (!bound_) {
-      // Reading before Finalize is a lifecycle error, not a clean EOF.
-      return StatusError(StatusCode::kRuntimeError,
-                         "DeferredPipelineSource read before Finalize");
-    }
-    return bound_->NextBatch(ctx, out, max_rows);
-  }
-
+                           size_t max_rows) override;
   [[nodiscard]] bool SupportsParallelPull() const noexcept override {
     return bound_ != nullptr && bound_->SupportsParallelPull();
   }
-  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override {
-    if (!bound_) {
-      return StatusError(StatusCode::kRuntimeError,
-                         "DeferredPipelineSource opened before Finalize");
-    }
-    return bound_->OpenParallel(ctx, worker_count);
-  }
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
   StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
-                                   DataChunk* out, size_t max_rows) override {
-    if (!bound_) {
-      return StatusError(StatusCode::kRuntimeError,
-                         "DeferredPipelineSource read before Finalize");
-    }
-    return bound_->NextBatchParallel(ctx, worker_id, out, max_rows);
-  }
+                                   DataChunk* out, size_t max_rows) override;
   [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
       const noexcept override {
     return bound_ ? bound_->EstimatedRowCount() : std::nullopt;
@@ -424,7 +309,6 @@ class DeferredPipelineSource final : public PipelineSource {
       PipelineContext* ctx) const override {
     return bound_ ? bound_->TryExactUnfilteredRowCount(ctx) : std::nullopt;
   }
-
   [[nodiscard]] std::string Describe() const override {
     return bound_ ? bound_->Describe() : label_;
   }
@@ -432,6 +316,8 @@ class DeferredPipelineSource final : public PipelineSource {
   void Explain(std::ostream& out, int indent) const override;
 
  private:
+  [[nodiscard]] Status RequireBound(const char* action) const;
+
   std::string label_;
   std::optional<size_t> upstream_stage_id_;
   std::shared_ptr<PipelineSource> bound_;
@@ -538,36 +424,19 @@ struct PipelineGraph {
   // source+operators or via its `sink->Finalize()` source).
   std::vector<PipelineStage> stages;
   Schema output_schema;
-  // Optional optimizer/plan dump text rendered in Explain() (Dump() prints
-  // only the runtime stage tree and Pipeline metrics line).
+  // Optional lazy plan dump text rendered in Explain().
   std::string plan_explain_text;
-  // Lazy producer for plan_explain_text: materialized on first Explain() so
-  // Prepare does not serialize the plan for every grouped query.
   std::function<std::string()> plan_explain_producer;
   size_t estimated_grant_bytes{0};
   size_t min_grant_bytes{0};
   size_t requested_dop{1};
-  // When true, blocking stages snapshot DumpExplain/stage descriptions before
-  // StageCleanupGuard clears stage state. When false, blocking stages skip
-  // explain string capture completely.
   bool capture_explain{true};
-  // Optional fused execution after admission. A null source declines before
-  // publishing any rows and leaves the ordinary stages ready to execute.
   std::function<StatusOr<std::shared_ptr<PipelineSource>>(PipelineContext&)>
       try_fused_root{};
   PipelineContext::SubqueryExecuteFn subquery_executor{};
 };
 
-// Preferred grant a lowering may request for one pipeline, clamped to
-// [256 KiB, max(256 KiB, per-query grant ceiling)]. The 256 KiB floor applies
-// to the request, and the coordinator enforces the configured ceiling. The
-// ceiling is the coordinator's
-// documented per-query bound (`TINYLAMB_QUERY_MEMORY_BYTES`, default 8 GiB,
-// never above the effective query-pool max); the coordinator still caps the
-// request to the pool and shrinks it toward min_grant_bytes under
-// contention, so asking for the working-set estimate is safe.  The old fixed
-// 64 MiB request cap made the configured query budget unreachable on the
-// default lane: any stage set estimated above ~2.7M rows spilled on sight.
+// Preferred grant clamped to [256 KiB, max(256 KiB, per-query ceiling)].
 inline size_t PipelineGrantRequestBytes(size_t estimated_bytes) noexcept {
   const size_t floor = size_t{256} << 10;
   size_t ceiling = QueryMemoryCoordinator::Global().MaxGrantFromEnv();

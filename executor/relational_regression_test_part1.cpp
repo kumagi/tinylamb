@@ -375,9 +375,7 @@ TEST_F(RelationalRegressionTest, StringColumnFiltersCompareTimestampInstants) {
            Value("2021-01-01T00:00:00Z")}),
       Row({Value("2021-01-01T01:00:00+02:00"), Value("2021-01-01T00:00:00Z")}),
       Row({Value("plain"), Value("plain")}), Row({Value("plain"), Value()})};
-  auto table = BuildColumnarTableFromRows(source.schema, rows);
-  ASSERT_TRUE(table.HasValue());
-  source.SetColumnarTable(table.MoveValue(), false);
+  source.rows = rows;
 
   BaseRelationArena arena;
   arena.stride = 2;
@@ -886,14 +884,6 @@ TEST_F(RelationalRegressionTest,
       expected.emplace_back(i, 10, std::nullopt);
     }
   }
-  ASSIGN_OR_ASSERT_FAIL(
-      std::shared_ptr<relational_detail::ColumnarTable>, key_columns,
-      relational_detail::BuildColumnarTableFromRows(keys->schema, keys->rows));
-  auto columnar_keys = std::make_shared<Relation>();
-  columnar_keys->schema = keys->schema;
-  columnar_keys->SetColumnarTable(std::move(key_columns), true);
-  const relational_detail::CteMap columnar_ctes{{"keys", columnar_keys},
-                                                {"optional", optional}};
   auto left_statement = statement;
   auto left_fact_source = fact_source;
   left_fact_source.join_type = JoinType::kLeft;
@@ -945,43 +935,38 @@ TEST_F(RelationalRegressionTest,
                                              /*refresh_statistics=*/false));
       ASSERT_SUCCESS(writer.PreCommit());
     }
-    for (const bool columnar : {false, true}) {
-      SCOPED_TRACE(columnar);
-      for (const bool left_join : {false, true}) {
-        SCOPED_TRACE(left_join);
-        auto reader = rs_->BeginReadOnlyContext();
-        bool where_fully_applied = false;
+    for (const bool left_join : {false, true}) {
+      SCOPED_TRACE(left_join);
+      auto reader = rs_->BeginReadOnlyContext();
+      bool where_fully_applied = false;
 
-        ASSIGN_OR_ASSERT_FAIL(
-            Relation, result,
-            relational_detail::BuildInput(
-                reader, left_join ? left_statement : statement, nullptr,
-                columnar ? columnar_ctes : ctes, &where_fully_applied, false,
-                columnar));
+      ASSIGN_OR_ASSERT_FAIL(Relation, result,
+                            relational_detail::BuildInput(
+                                reader, left_join ? left_statement : statement,
+                                nullptr, ctes, &where_fully_applied, false));
 
-        const auto payload = relational_detail::LocalColumnOffset(
-            result.schema, ColumnName("ordered_fact", "payload"));
-        const auto score = relational_detail::LocalColumnOffset(
-            result.schema, ColumnName("keys", "score"));
-        const auto tag = relational_detail::LocalColumnOffset(
-            result.schema, ColumnName("optional", "tag"));
-        ASSERT_TRUE(payload && score && tag);
-        const auto nullable_int = [](const Value& value) {
-          return value.IsNull() ? std::nullopt
-                                : std::optional<int64_t>(value.AsInt64());
-        };
-        std::vector<Match> actual;
-        ASSERT_SUCCESS(result.ForEachRow([&](const Row& row) {
-          const auto value =
-              row[*tag].IsNull()
-                  ? std::nullopt
-                  : std::optional<std::string>(row[*tag].AsStringView());
-          actual.emplace_back(nullable_int(row[*payload]),
-                              nullable_int(row[*score]), value);
-        }));
-        std::ranges::sort(actual);
-        EXPECT_EQ(actual, left_join ? expected_left : expected);
-      }
+      const auto payload = relational_detail::LocalColumnOffset(
+          result.schema, ColumnName("ordered_fact", "payload"));
+      const auto score = relational_detail::LocalColumnOffset(
+          result.schema, ColumnName("keys", "score"));
+      const auto tag = relational_detail::LocalColumnOffset(
+          result.schema, ColumnName("optional", "tag"));
+      ASSERT_TRUE(payload && score && tag);
+      const auto nullable_int = [](const Value& value) {
+        return value.IsNull() ? std::nullopt
+                              : std::optional<int64_t>(value.AsInt64());
+      };
+      std::vector<Match> actual;
+      ASSERT_SUCCESS(result.ForEachRow([&](const Row& row) {
+        const auto value =
+            row[*tag].IsNull()
+                ? std::nullopt
+                : std::optional<std::string>(row[*tag].AsStringView());
+        actual.emplace_back(nullable_int(row[*payload]),
+                            nullable_int(row[*score]), value);
+      }));
+      std::ranges::sort(actual);
+      EXPECT_EQ(actual, left_join ? expected_left : expected);
     }
   }
 }
@@ -1573,80 +1558,6 @@ TEST_F(RelationalRegressionTest,
                                 Row({Value("d"), Value(-50)})}))
         << "force_rel=" << force_rel;
   }
-}
-
-TEST_F(RelationalRegressionTest,
-       GroupedNumericHashSupportsDateAndBinaryVarcharKeys) {
-  const size_t before = QueryMemoryBudget::Global().Used();
-  {
-    relational_detail::GroupedNumericHash table({0, 1, 2, 3, 4, 5});
-    auto sink = table.Sink();
-    Schema schema(
-        "", {Column("d", ValueType::kDate), Column("s", ValueType::kVarChar),
-             Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
-             Column("k3", ValueType::kInt64), Column("k4", ValueType::kInt64),
-             Column("v", ValueType::kVarChar)});
-    auto begun = sink.begin(schema, 4, 2);
-    ASSERT_TRUE(begun.HasValue());
-    ASSERT_TRUE(begun.Value());
-
-    const std::vector<Value> row0{Value::DateFromDays(19000),
-                                  Value("Alpha"),
-                                  Value(int64_t{1}),
-                                  Value(int64_t{2}),
-                                  Value(int64_t{3}),
-                                  Value(int64_t{4}),
-                                  Value("hit0")};
-    const std::vector<Value> row1{Value::DateFromDays(19000),
-                                  Value("alpha"),
-                                  Value(int64_t{1}),
-                                  Value(int64_t{2}),
-                                  Value(int64_t{3}),
-                                  Value(int64_t{4}),
-                                  Value("lower")};
-    const std::vector<Value> row2{Value::DateFromDays(19000), Value(),
-                                  Value(int64_t{1}),          Value(int64_t{2}),
-                                  Value(int64_t{3}),          Value(int64_t{4}),
-                                  Value("null_key")};
-    const std::vector<Value> row3{Value::DateFromDays(19001), Value(""),
-                                  Value(int64_t{1}),          Value(int64_t{2}),
-                                  Value(int64_t{3}),          Value(int64_t{4}),
-                                  Value("empty_str")};
-    ASSERT_EQ(sink.push(0, 0, row0), Status::kSuccess);
-    ASSERT_EQ(sink.push(0, 1, row1), Status::kSuccess);
-    ASSERT_EQ(sink.push(1, 2, row2), Status::kSuccess);
-    ASSERT_EQ(sink.push(1, 3, row3), Status::kSuccess);
-    ASSERT_TRUE(table.Supported());
-
-    const std::array<size_t, 6> keys{0, 1, 2, 3, 4, 5};
-    std::vector<std::string> matched;
-    table.Matches(row0, keys, [&](auto row) {
-      matched.emplace_back(row[6].Get().AsStringView());
-    });
-    EXPECT_EQ(matched, std::vector<std::string>({"hit0"}));
-
-    // INT64 probe must not match a DATE key with the same numeric days value.
-    std::vector<Value> wrong_type_probe = row0;
-    wrong_type_probe[0] = Value(int64_t{19000});
-    size_t wrong_type_hits = 0;
-    table.Matches(wrong_type_probe, keys, [&](auto) { ++wrong_type_hits; });
-    EXPECT_EQ(wrong_type_hits, 0U);
-
-    // ForEachKeyRow visits the 3 non-NULL key rows.
-    size_t non_null_keys = 0;
-    table.ForEachKeyRow([&](auto) { ++non_null_keys; });
-    EXPECT_EQ(non_null_keys, 3U);
-  }
-  EXPECT_EQ(QueryMemoryBudget::Global().Used(), before);
-
-  // Case-insensitive VARCHAR key column must decline the binary fast path.
-  Column ci_col("s", ValueType::kVarChar);
-  ci_col.SetCollation(2);
-  relational_detail::GroupedNumericHash ci_hash({0});
-  auto ci_sink = ci_hash.Sink();
-  auto ci_begun = ci_sink.begin(Schema("", {ci_col}), 4, 1);
-  ASSERT_TRUE(ci_begun.HasValue());
-  EXPECT_FALSE(ci_begun.Value());
 }
 
 TEST_F(RelationalRegressionTest,

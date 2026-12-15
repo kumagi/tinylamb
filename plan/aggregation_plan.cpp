@@ -135,11 +135,6 @@ size_t AggregationPlan::AccessRowCount() const {
 size_t AggregationPlan::EmitRowCount() const { return output_stats_.Rows(); }
 
 TableStatistics AggregationPlan::GenerateOutputStats() const {
-  std::vector<ColumnStats> cols;
-  cols.reserve(schema_.ColumnCount());
-  for (size_t i = 0; i < schema_.ColumnCount(); ++i) {
-    cols.emplace_back(schema_.GetColumn(i).Type());
-  }
   const size_t in_rows = child_->EmitRowCount();
   size_t rows = 0;
   if (estimated_groups_ > 0.0) {
@@ -152,9 +147,8 @@ TableStatistics AggregationPlan::GenerateOutputStats() const {
                ? std::numeric_limits<size_t>::max()
                : static_cast<size_t>(cap);
   }
-  TableStatistics stats(schema_);
-  stats.Assign((rows == 0 && group_keys_.empty()) ? 1 : rows, std::move(cols));
-  return stats;
+  return plan_detail::MakeSchemaStats(
+      schema_, (rows == 0 && group_keys_.empty()) ? 1 : rows);
 }
 
 std::string AggregationPlan::StrategyName() const {

@@ -1201,80 +1201,6 @@ TEST(ResidentSetOperationTest,
   }
 }
 
-TEST(ResidentSetOperationTest, MultiUnionDeduplicatesFullRowsAcrossSlices) {
-  using relational_detail::Relation;
-  Schema schema(
-      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
-  std::array inputs{Relation{}, Relation{}, Relation{}};
-  std::vector<Relation*> batch;
-  for (int i = 0; i < 3; ++i) {
-    std::vector<Row> rows(4096, Row({Value(1), Value()}));
-    rows[100] = Row({Value(1), Value(i)});
-    rows.back() = Row({Value(2), Value()});
-    ASSIGN_OR_ASSERT_FAIL(
-        std::shared_ptr<relational_detail::ColumnarTable>, table,
-        relational_detail::BuildColumnarTableFromRows(schema, rows));
-    inputs[i].schema = schema;
-    inputs[i].SetColumnarTable(std::move(table), true);
-    batch.push_back(&inputs[i]);
-  }
-
-  const bool applied = relational_detail::TryColumnarMultiUnion(batch);
-
-  ASSERT_TRUE(applied);
-  ASSERT_SUCCESS(inputs[0].EnsureRowsMaterialized());
-  const std::vector<Row> expected{
-      Row({Value(1), Value()}), Row({Value(2), Value()}),
-      Row({Value(1), Value(0)}), Row({Value(1), Value(1)}),
-      Row({Value(1), Value(2)})};
-  EXPECT_TRUE(std::ranges::is_permutation(inputs[0].rows, expected));
-}
-
-TEST(ResidentSetOperationTest,
-     ColumnarSetOperationsMaterializeNullableDoubles) {
-  using relational_detail::Relation;
-  constexpr int64_t kRows = 5200;
-  const Schema schema(
-      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble)});
-  const auto make_row = [](int64_t key) {
-    return Row({Value(key), key % 3 == 0
-                                ? Value()
-                                : Value(static_cast<double>(key) * 0.5)});
-  };
-  std::vector<Row> rows;
-  rows.reserve(kRows);
-  for (int64_t key = 0; key < kRows; ++key) {
-    rows.push_back(make_row(key));
-  }
-  ASSIGN_OR_ASSERT_FAIL(
-      std::shared_ptr<relational_detail::ColumnarTable>, input,
-      relational_detail::BuildColumnarTableFromRows(schema, rows));
-  std::atomic<size_t> active{0};
-  const ScopedQueryParallelismBudget parallelism(&active, 4);
-  for (const auto op :
-       {SetOperationKind::kIntersectAll, SetOperationKind::kExceptAll}) {
-    SCOPED_TRACE(static_cast<int>(op));
-    Relation left, right;
-    left.schema = schema;
-    right.schema = schema;
-    left.SetColumnarTable(input, true);
-    const bool intersect = op == SetOperationKind::kIntersectAll;
-    if (intersect) {
-      right.SetColumnarTable(input, true);
-    }
-
-    const bool applied =
-        relational_detail::TryColumnarSetOperation(left, right, op);
-
-    ASSERT_TRUE(applied);
-    ASSERT_TRUE(left.HasColumnarOnly());
-    ASSERT_SUCCESS(left.EnsureRowsMaterialized());
-    std::ranges::sort(left.rows, {},
-                      [](const Row& row) { return row[0].AsInt64(); });
-    EXPECT_EQ(left.rows, rows);
-  }
-}
-
 TEST(ResidentSetOperationTest, ParallelDistinctKeepsFirstOccurrence) {
   constexpr int64_t kKeys = 6000;
   relational_detail::Relation relation;
@@ -1315,18 +1241,12 @@ TEST_F(RelationalRegressionTest, PackedJoinCountPreservesPairsAndWideKeys) {
                                          Row({Value(kHigh), Value(kHigh)}),
                                          Row({Value(), Value(kLow)})});
   }
-  ASSIGN_OR_ASSERT_FAIL(
-      std::shared_ptr<relational_detail::ColumnarTable>, lcols,
-      relational_detail::BuildColumnarTableFromRows(schema, left_rows));
-  ASSIGN_OR_ASSERT_FAIL(
-      std::shared_ptr<relational_detail::ColumnarTable>, rcols,
-      relational_detail::BuildColumnarTableFromRows(schema, right_rows));
   auto left = std::make_shared<Relation>();
   left->schema = schema;
-  left->SetColumnarTable(std::move(lcols), true);
+  left->rows = std::move(left_rows);
   auto right = std::make_shared<Relation>();
   right->schema = schema;
-  right->SetColumnarTable(std::move(rcols), true);
+  right->rows = right_rows;
   const relational_detail::CteMap inputs{{"l", left}, {"r", right}};
   const auto eq = [](const ColumnName& lhs, const ColumnName& rhs) {
     return BinaryExpressionExp(ColumnValueExp(lhs), BinaryOperation::kEquals,
@@ -1352,10 +1272,8 @@ TEST_F(RelationalRegressionTest, PackedJoinCountPreservesPairsAndWideKeys) {
             (std::vector<Row>{Row({Value(2 * kCopies * kCopies)})}));
 
   right_rows.back() = Row({Value(kHigh + 1), Value(0)});
-  ASSIGN_OR_ASSERT_FAIL(
-      std::shared_ptr<relational_detail::ColumnarTable>, wide_cols,
-      relational_detail::BuildColumnarTableFromRows(schema, right_rows));
-  right->SetColumnarTable(std::move(wide_cols), true);
+  right->ResetContents();
+  right->rows = std::move(right_rows);
 
   ASSIGN_OR_ASSERT_FAIL(
       Relation, wide,

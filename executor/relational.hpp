@@ -19,7 +19,6 @@ class PlanBase;
 
 namespace relational_detail {
 struct Relation;
-struct ColumnarTable;
 struct ExecutionRuntime;
 }  // namespace relational_detail
 
@@ -59,13 +58,11 @@ class RelationalExecutor : public ExecutorBase {
   std::shared_ptr<relational_detail::Relation> input_;
   std::unique_ptr<relational_detail::ExecutionRuntime> runtime_keep_;
   std::vector<Row> rows_;
-  std::shared_ptr<const relational_detail::ColumnarTable> columnar_;
   std::vector<std::shared_ptr<SpillFile>> spill_files_;
   size_t spill_file_idx_{0};
   std::optional<SpillFile::RowReader> spill_reader_;
   Schema output_schema_;
-  size_t columnar_chunk_idx_{0};
-  size_t columnar_row_in_chunk_{0};
+  size_t virtual_null_rows_{0};
   size_t offset_{0};
   size_t total_row_count_{0};
   bool initialized_{false};

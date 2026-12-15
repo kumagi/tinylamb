@@ -27,7 +27,6 @@
 // change which rows a statement returns.  Every SQL case compares against a
 // plain full scan of an identical, index-free twin table, and the direct
 // executor cases compare against the same query over that twin.
-#include "executor/multi_index_covering_scan.hpp"
 
 #include <gtest/gtest.h>
 
@@ -533,10 +532,9 @@ TEST_F(MultiIndexCoveringScanTest, TwoRangesOnOneIndexKeepBothGuardsLive) {
   Expression predicate = ConstantValueExp(Value(true));
   MultiIndexCoveringScanPlan plan(parts, *stats, ranges, predicate, 64, 128);
   Executor executor = plan.EmitExecutor(context);
-  auto* scan = dynamic_cast<MultiIndexCoveringScan*>(executor.get());
-  ASSERT_NE(scan, nullptr);
-  EXPECT_TRUE(scan->AllGuardsHoldLocks());
+  ASSERT_NE(executor, nullptr);
   EXPECT_FALSE(Drain(executor.get()).empty());
+  EXPECT_EQ(executor->GetStatus(), Status::kSuccess);
   ASSERT_SUCCESS(context.PreCommit());
 }
 

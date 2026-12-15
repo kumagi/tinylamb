@@ -13,13 +13,15 @@
 #include <vector>
 
 #include "common/status_or.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/query_memory.hpp"
 #include "executor/spill_file.hpp"
 #include "expression/bytecode.hpp"
 #include "type/collation.hpp"
+#include "type/column.hpp"
+#include "type/schema.hpp"
+#include "type/value_type.hpp"
 
 namespace tinylamb {
 class SelectStatement;
@@ -65,15 +67,6 @@ struct ColumnarTopNKey {
     return k;
   }
 };
-
-using ColumnarTopNResult = std::optional<
-    std::pair<std::shared_ptr<relational_detail::ColumnarTable>, bool>>;
-
-StatusOr<ColumnarTopNResult> TryColumnarBoundedTopN(
-    const relational_detail::ColumnarTable& src_table, const Schema& src_schema,
-    const Schema& out_schema, std::span<const TopNOutputSlot> output_slots,
-    std::span<const ColumnarTopNKey> keys,
-    std::span<const SortKeyOrder> order_specs, size_t topn_capacity);
 
 struct KeyedRow {
   std::vector<Value> keys;

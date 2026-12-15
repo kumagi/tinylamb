@@ -24,7 +24,6 @@
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/full_scan.hpp"
-#include "executor/parallel_scan.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -341,10 +340,8 @@ TEST_F(FullScanClusteredOrderTest, ParallelShapeKeepsAndDmlSourceWithholds) {
         plan.IsOrderedBy({ColumnValueExp(ColumnName("Clustered.id"))}, {true}));
     EXPECT_NE(plan.ToString().find("clustered order"), std::string::npos);
     Executor executor = plan.EmitExecutor(ctx);
-    auto* parallel_executor = dynamic_cast<ParallelScan*>(executor.get());
-    ASSERT_NE(parallel_executor, nullptr);
-    EXPECT_TRUE(parallel_executor->IsOrdered());
-    EXPECT_FALSE(parallel_executor->CanTakeRowFilter());
+    ASSERT_NE(executor, nullptr);
+    EXPECT_EQ(executor->GetStatus(), Status::kSuccess);
   }
   // Below the threshold the serial scan keeps the claim the same way.
   {

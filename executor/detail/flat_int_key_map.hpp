@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -15,33 +16,10 @@
 
 namespace tinylamb::relational_detail {
 
-// Open-addressing int64 -> T table.  Grouped builds create millions of
-// single-value groups (Q18/Q21 shapes), where a node-based unordered_map
-// spends more time in the allocator than in the aggregate math.  Slots hold
-// the mapped value inline, so a fresh group costs no allocation and an
-// accumulate is one probe.  Iteration order is hash-slot order, NOT insertion
-// order; callers that need per-group order must keep their own side arrays
-// indexed by the mapped value.
-//
-// Two slot layouts, chosen by T:
-//  - unsigned integral T (the group-index shape): a 16-byte {key, value}
-//    slot whose empty sentinel is value == std::numeric_limits<T>::max()
-//    (occupied iff value != std::numeric_limits<T>::max()).  At the shared
-//    capacity a 2.9M-group fold holds ~64 MiB of 16-byte slots vs ~96 MiB of
-//    24-byte slots (4 vs 2.67 per cache line), which shrinks both the probe
-//    traffic and the Grow() rehash pass by a third. Callers must never store
-//    std::numeric_limits<T>::max() itself (for narrow unsigned types such as
-//    uint8_t/uint16_t/uint32_t, callers must ensure group indices or bitmasks
-//    cannot reach T's max value).
-//  - any other T (including signed integers): the historical 24-byte
-//    {key, value, used} slot.
-//
-// Insert contract: TryEmplace marks the slot occupied with a provisional
-// value (zero) and the caller MUST overwrite the returned value immediately
-// (every caller does: the mapped value is the new group's index).  Until the
-// overwrite lands the slot reads as an occupied group 0, which is fine --
-// only the same key re-probing in between could observe it, and no caller
-// interleaves probes with the assignment.
+// Open-addressing int64 -> T table. Hash-slot iteration order.
+// Unsigned integral T uses 16-byte {key, value} slots with max() sentinel;
+// other T uses 24-byte {key, value, used}. TryEmplace marks slot occupied
+// provisionally so callers must immediately overwrite the returned value.
 template <typename T>
 class FlatIntKeyMap {
  public:
@@ -228,11 +206,7 @@ class FlatIntKeyMap {
     return SlotOfWithMask(key, mask_);
   }
   [[nodiscard]] size_t NextCapacity() const {
-    // Quadruple instead of double: total rehash work across a build is
-    // final_size * factor/(factor-1), so x4 pays ~1.33x the final table
-    // instead of ~2x — callgrind put the rehash passes at a visible slice of
-    // the multi-million-group folds' TryEmplace cost.
-    return Capacity() < 16 ? 16 : Capacity() * 4;
+    return Capacity() < 16 ? 16 : Capacity() * 4;  // x4 keeps rehash ~1.33x
   }
   void Grow() { GrowTo(NextCapacity()); }
   void GrowTo(size_t next) {
@@ -269,19 +243,9 @@ class FlatIntKeyMap {
   size_t mask_ = 0;
 };
 
-// Immutable open-addressing set over int64 payloads (INT64 values and DATE
-// day counts share the bit domain here).  Membership builds for
-// `x [NOT] IN (uncorrelated subquery)` stream hundreds of thousands of rows
-// into a distinct-member set (Q22 probes the 950K-row orders build, Q20 the
-// 800K-row partsupp build), where unordered_set<Value>'s per-element node
-// allocation and Value hashing dominate the build.  The set is built once
-// (Reserve + Insert) and only probed afterwards. A single writer builds the
-// hash table. Reserve avoids growth when the member count is known.
-// Duplicate keys re-probe to an occupied equal slot and are dropped.
+// Open-addressing / dense-bitmap set over int64 payloads (build-once, probe).
 class FlatIntSet {
  public:
-  // Keep exact membership in at most 16 MiB instead of allocating a
-  // multi-gigabyte hash table for a wide but compact integer domain.
   static constexpr uint64_t kMaxDenseSpan = 134'217'727ULL;
 
   [[nodiscard]] static size_t ReservationBytes(size_t members) {
@@ -307,13 +271,9 @@ class FlatIntSet {
     if (span > kMaxDenseSpan) {
       return false;
     }
-    slots_.clear();
-    mask_ = 0;
-    dense_bits_.assign(static_cast<size_t>((span >> 6) + 1), 0ULL);
-    dense_overflow_.store(false, std::memory_order_relaxed);
-    dense_mode_ = true;
-    dense_min_ = min_key;
-    dense_max_ = max_key;
+    InitDenseState(
+        min_key, max_key,
+        std::vector<uint64_t>(static_cast<size_t>((span >> 6) + 1), 0ULL));
     size_.store(0, std::memory_order_relaxed);
     ResetBounds();
     return true;
@@ -321,11 +281,6 @@ class FlatIntSet {
 
   // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
   //   (dense_compact_membership_eq)
-  // After all keys are inserted into hash mode, compact to a dense bitmap when
-  // the observed [min_key, max_key] span fits within kMaxDenseSpan and the
-  // bitmap is no larger than the hash table (or <= 2 MiB). This shrinks
-  // dense integer sets (e.g. 600K order numbers: 16 MiB hash -> 75 KiB bitmap)
-  // into L2 cache and makes ContainsAnyInRange O((hi - lo) / 64).
   bool TryCompactToDense() {
     if (dense_mode_ || !has_bounds_.load(std::memory_order_relaxed)) {
       return dense_mode_;
@@ -341,9 +296,8 @@ class FlatIntSet {
       return false;
     }
     const auto words = static_cast<size_t>((span >> 6) + 1);
-    const size_t dense_bytes = words * sizeof(uint64_t);
-    const size_t hash_bytes = slots_.size() * sizeof(Slot);
-    if (dense_bytes > std::max<size_t>(hash_bytes, size_t{2} << 20)) {
+    if (words * sizeof(uint64_t) >
+        std::max<size_t>(slots_.size() * sizeof(Slot), size_t{2} << 20)) {
       return false;
     }
     std::vector<uint64_t> bits(words, 0ULL);
@@ -354,14 +308,8 @@ class FlatIntSet {
         bits[off >> 6] |= uint64_t{1} << (off & 63);
       }
     }
-    slots_.clear();
+    InitDenseState(min_k, max_k, std::move(bits));
     slots_.shrink_to_fit();
-    mask_ = 0;
-    dense_bits_ = std::move(bits);
-    dense_min_ = min_k;
-    dense_max_ = max_k;
-    dense_mode_ = true;
-    dense_overflow_.store(false, std::memory_order_relaxed);
     return true;
   }
 
@@ -505,12 +453,9 @@ class FlatIntSet {
         }
       }
     }
-    // Writers may overlap (the dense build uses several workers).  Publish the
-    // range with atomic RMWs so concurrent inserts converge on the true
-    // [min, max] instead of losing one another's extreme key: Contains uses
-    // this range as its first gate, so a stale bound hides real members.
-    AtomicFetchMin(min_key_, key);
-    AtomicFetchMax(max_key_, key);
+    // Publish bounds via atomic RMW so concurrent dense writers converge.
+    AtomicUpdateBound<std::less<>>(min_key_, key);
+    AtomicUpdateBound<std::greater<>>(max_key_, key);
     has_bounds_.store(true, std::memory_order_relaxed);
     if (dense_mode_) {
       const uint64_t off =
@@ -564,20 +509,18 @@ class FlatIntSet {
         lo > max_k) {
       return false;
     }
+    const int64_t clamped_lo = lo > min_k ? lo : min_k;
+    const int64_t clamped_hi = hi < max_k ? hi : max_k;
+    if (clamped_lo > clamped_hi) {
+      return false;
+    }
     if (dense_mode_) {
-      const int64_t clamped_lo = lo > min_k ? lo : min_k;
-      const int64_t clamped_hi = hi < max_k ? hi : max_k;
-      if (clamped_lo > clamped_hi) {
-        return false;
-      }
       const uint64_t off_lo =
           static_cast<uint64_t>(clamped_lo) - static_cast<uint64_t>(dense_min_);
       const uint64_t off_hi =
           static_cast<uint64_t>(clamped_hi) - static_cast<uint64_t>(dense_min_);
       const auto word_lo = static_cast<size_t>(off_lo >> 6);
       const auto word_hi = static_cast<size_t>(off_hi >> 6);
-      // Dense sets keep no hash slots, so every width is answered from the
-      // bitmap; a wide range over a large bitmap stays conservative (true).
       if (word_hi - word_lo > 4096) {
         return true;
       }
@@ -598,18 +541,8 @@ class FlatIntSet {
     }
     // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
     //   (range_check_conservative_sound)
-    // Hash mode: when the query range covers the whole member domain every key
-    // is in range (O(1)). For narrow ranges (<= 64 distinct integers), probe
-    // Contains() directly in O(hi - lo). For large hash tables with wide block
-    // ranges, return true (sound conservative over-approximation) instead of
-    // linearly scanning millions of hash slots on every page block.
     if (lo <= min_k && hi >= max_k) {
       return true;
-    }
-    const int64_t clamped_lo = lo > min_k ? lo : min_k;
-    const int64_t clamped_hi = hi < max_k ? hi : max_k;
-    if (clamped_lo > clamped_hi) {
-      return false;
     }
     const uint64_t width =
         static_cast<uint64_t>(clamped_hi) - static_cast<uint64_t>(clamped_lo);
@@ -693,9 +626,16 @@ class FlatIntSet {
     return static_cast<size_t>(SplitMix64(static_cast<uint64_t>(key))) & mask_;
   }
 
-  // The bounds start at sentinels so every Insert can use an atomic RMW (C++20
-  // has no atomic fetch_min/fetch_max).  ResetBounds is a single-threaded
-  // lifecycle step; Insert and the readers below are the concurrent part.
+  void InitDenseState(int64_t min_k, int64_t max_k,
+                      std::vector<uint64_t> bits) noexcept {
+    slots_.clear();
+    mask_ = 0;
+    dense_bits_ = std::move(bits);
+    dense_min_ = min_k;
+    dense_max_ = max_k;
+    dense_mode_ = true;
+    dense_overflow_.store(false, std::memory_order_relaxed);
+  }
   void ResetBounds() noexcept {
     min_key_.store(std::numeric_limits<int64_t>::max(),
                    std::memory_order_relaxed);
@@ -703,18 +643,11 @@ class FlatIntSet {
                    std::memory_order_relaxed);
     has_bounds_.store(false, std::memory_order_relaxed);
   }
-  static void AtomicFetchMin(std::atomic<int64_t>& target,
-                             int64_t key) noexcept {
+  template <typename Comp>
+  static void AtomicUpdateBound(std::atomic<int64_t>& target,
+                                int64_t key) noexcept {
     int64_t cur = target.load(std::memory_order_relaxed);
-    while (key < cur &&
-           !target.compare_exchange_weak(cur, key, std::memory_order_relaxed,
-                                         std::memory_order_relaxed)) {
-    }
-  }
-  static void AtomicFetchMax(std::atomic<int64_t>& target,
-                             int64_t key) noexcept {
-    int64_t cur = target.load(std::memory_order_relaxed);
-    while (key > cur &&
+    while (Comp{}(key, cur) &&
            !target.compare_exchange_weak(cur, key, std::memory_order_relaxed,
                                          std::memory_order_relaxed)) {
     }

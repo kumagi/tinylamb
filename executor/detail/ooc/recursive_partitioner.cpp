@@ -4,16 +4,14 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
-#include <new>
 #include <ranges>
 #include <span>
-#include <stdexcept>
 #include <utility>
 
 #include "common/container_util.hpp"
-#include "common/exception_status.hpp"
 #include "common/hash.hpp"
 #include "common/memory_budget.hpp"
+#include "common/scope_exit.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "transaction/transaction.hpp"
 #include "type/row_block_codec.hpp"
@@ -78,6 +76,70 @@ Status WriteIndexedRowBlock(SpillSegmentWriter* writer,
       "out of memory in WriteIndexedRowBlock", StatusCode::kMemoryLimitExceeded,
       "allocation too large in WriteIndexedRowBlock");
 }
+
+template <typename Bucket>
+Status PoisonBucket(Bucket* bucket, Status st) noexcept {
+  if (bucket->writer != nullptr) {
+    bucket->writer->Abort();
+    bucket->writer.reset();
+  }
+  bucket->failed_status = st;
+  return st;
+}
+
+template <typename Bucket>
+Status FlushBucketWriterIfNeeded(Bucket* bucket, bool do_flush) {
+  if (do_flush && bucket->writer != nullptr) {
+    if (const Status wf = bucket->writer->Flush(); wf != Status::kSuccess) {
+      return PoisonBucket(bucket, wf);
+    }
+  }
+  return Status::kSuccess;
+}
+
+struct PendingBatch {
+  std::vector<size_t> indices;
+  size_t bytes{0};
+};
+
+size_t SaturatedMul(size_t a, size_t b) noexcept {
+  return (a != 0 && b > std::numeric_limits<size_t>::max() / a)
+             ? std::numeric_limits<size_t>::max()
+             : a * b;
+}
+
+void ReserveIoBudget(std::optional<QueryMemoryGrant::LocalBatchCache>* cache,
+                     size_t count, size_t buf_bytes, size_t* reserved_out,
+                     bool* unreserved_out) {
+  *unreserved_out = false;
+  if (reserved_out != nullptr) {
+    *reserved_out = 0;
+  }
+  if (!cache->has_value()) {
+    return;
+  }
+  const size_t io_budget = SaturatedMul(count, buf_bytes);
+  if (io_budget > 0) {
+    if ((*cache)->Reserve(io_budget)) {
+      if (reserved_out != nullptr) {
+        *reserved_out = io_budget;
+      }
+      (*cache)->FlushUnusedCache();
+    } else {
+      *unreserved_out = true;
+    }
+  }
+}
+
+Status CheckPartStoreAlive(SpillStore* store,
+                           const SpillStore::LifetimeTokenHandle& alive) {
+  if (store != nullptr && alive.expired()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "spill store is no longer alive");
+  }
+  return Status::kSuccess;
+}
+
 }  // namespace
 
 PartitionLeafSet::PartitionLeafSet(PartitionLeafSet&& other) noexcept
@@ -137,18 +199,18 @@ uint32_t RecursivePartitioner::ComputeFanoutBits(
     size_t budget_bytes, size_t* writer_buf_bytes_out) noexcept {
   if (budget_bytes == 0 || budget_bytes >= (8ULL << 20)) {
     *writer_buf_bytes_out = 32ULL << 10;
-    return 6;  // 64 * 32 KiB = 2 MiB <= 4 MiB
+    return 6;
   }
   if (budget_bytes >= (2ULL << 20)) {
     *writer_buf_bytes_out = 32ULL << 10;
-    return 5;  // 32 * 32 KiB = 1 MiB
+    return 5;
   }
   if (budget_bytes >= (512ULL << 10)) {
     *writer_buf_bytes_out = 16ULL << 10;
-    return 4;  // 16 * 16 KiB = 256 KiB <= 256 KiB..512 KiB
+    return 4;
   }
   *writer_buf_bytes_out = std::min<size_t>(16384, budget_bytes / 8);
-  return 2;  // 4-way minimal fanout
+  return 2;
 }
 
 uint32_t RecursivePartitioner::RadixBucketAtOffset(
@@ -158,8 +220,6 @@ uint32_t RecursivePartitioner::RadixBucketAtOffset(
   if (bit_offset <= 64U - bits) {
     return static_cast<uint32_t>((hash >> (64U - bits - bit_offset)) & mask);
   }
-  // Beyond 64 MSB bits, derive fresh well-mixed bits keyed by cumulative offset
-  // while staying purely deterministic for identical hashes.
   const uint64_t mixed = MixHashWithDepth(hash, bit_offset);
   return static_cast<uint32_t>((mixed >> (64U - bits)) & mask);
 }
@@ -261,8 +321,7 @@ void RecursivePartitioner::CleanupInternal() noexcept {
   FlushPeakMemoryMetric();
   for (BucketWriter& bw : root_writers_) {
     if (bw.writer != nullptr) {
-      bw.writer->Abort();  // NOLINT(bugprone-unused-return-value): best-effort
-                           // rollback preserves the primary error.
+      bw.writer->Abort();
     }
   }
   root_writers_.clear();
@@ -307,19 +366,11 @@ Status RecursivePartitioner::FlushBucket(BucketWriter* bucket,
   if (bucket->batch.empty()) {
     return Status::kSuccess;
   }
-  Status status = WriteRowBlock(bucket->writer.get(), bucket->batch, scratch);
+  const Status status =
+      WriteRowBlock(bucket->writer.get(), bucket->batch, scratch);
   TrimEncodeScratch(scratch, writer_buf);
   if (status != Status::kSuccess) {
-    // SpillSegmentWriter::Write may leave a partial frame inside its internal
-    // buffer on Append failure. Abort the poisoned writer and latch the error
-    // so a subsequent Flush/retry cannot persist a corrupt partial-block
-    // followed by a rewritten full block.
-    if (bucket->writer != nullptr) {
-      bucket->writer->Abort();
-      bucket->writer.reset();
-    }
-    bucket->failed_status = status;
-    return status;
+    return PoisonBucket(bucket, status);
   }
   bucket->batch.clear();
   bucket->batch_bytes = 0;
@@ -344,42 +395,21 @@ Status RecursivePartitioner::WriteRowToBucket(BucketWriter* bucket, Row&& row,
       row_reserved = est_bytes;
     } else if (!bucket->batch.empty()) {
       RETURN_IF_FAIL(FlushBucket(bucket, scratch, writer_buf));
-      if (flush_writer_if_unreserved && bucket->writer != nullptr) {
-        const Status wf = bucket->writer->Flush();
-        if (wf != Status::kSuccess) {
-          bucket->writer->Abort();
-          bucket->writer.reset();
-          bucket->failed_status = wf;
-          return wf;
-        }
-      }
+      RETURN_IF_FAIL(
+          FlushBucketWriterIfNeeded(bucket, flush_writer_if_unreserved));
       if (grant_cache_->Reserve(est_bytes)) {
         row_reserved = est_bytes;
       }
     }
     if (row_reserved == 0 && est_bytes > 0) {
-      // Cannot reserve grant headroom for batching this row; stream it
-      // directly so uncharged rows never accumulate in bucket->batch.
       const Status write_st = WriteRowBlock(
           bucket->writer.get(), std::span<const Row>(&row, 1), scratch);
       TrimEncodeScratch(scratch, writer_buf);
       if (write_st != Status::kSuccess) {
-        if (bucket->writer != nullptr) {
-          bucket->writer->Abort();
-          bucket->writer.reset();
-        }
-        bucket->failed_status = write_st;
-        return write_st;
+        return PoisonBucket(bucket, write_st);
       }
-      if (flush_writer_if_unreserved && bucket->writer != nullptr) {
-        const Status wf = bucket->writer->Flush();
-        if (wf != Status::kSuccess) {
-          bucket->writer->Abort();
-          bucket->writer.reset();
-          bucket->failed_status = wf;
-          return wf;
-        }
-      }
+      RETURN_IF_FAIL(
+          FlushBucketWriterIfNeeded(bucket, flush_writer_if_unreserved));
       bucket->estimated_bytes += est_bytes;
       ++bucket->row_count;
       return Status::kSuccess;
@@ -394,7 +424,7 @@ Status RecursivePartitioner::WriteRowToBucket(BucketWriter* bucket, Row&& row,
         bucket->batch_reserved_bytes += row_reserved;
         if (bucket->batch.size() >= kPartitionWriteBatchRows ||
             bucket->batch_bytes >= kPartitionWriteBatchBytes) {
-          const Status flush_status = FlushBucket(bucket, scratch, writer_buf);
+          Status flush_status = FlushBucket(bucket, scratch, writer_buf);
           if (flush_status != Status::kSuccess) {
             if (!bucket->batch.empty()) {
               bucket->batch.pop_back();
@@ -408,15 +438,8 @@ Status RecursivePartitioner::WriteRowToBucket(BucketWriter* bucket, Row&& row,
             }
             return flush_status;
           }
-          if (flush_writer_if_unreserved && bucket->writer != nullptr) {
-            const Status wf = bucket->writer->Flush();
-            if (wf != Status::kSuccess) {
-              bucket->writer->Abort();
-              bucket->writer.reset();
-              bucket->failed_status = wf;
-              return wf;
-            }
-          }
+          RETURN_IF_FAIL(
+              FlushBucketWriterIfNeeded(bucket, flush_writer_if_unreserved));
         }
         return Status::kSuccess;
       },
@@ -455,10 +478,6 @@ Status RecursivePartitioner::TransitionToSpill() {
           bucket.writer = std::make_unique<SpillSegmentWriter>(
               options_.spill_store, writer_buffer);
         }
-        struct PendingBatch {
-          std::vector<size_t> indices;
-          size_t bytes{0};
-        };
         std::vector<PendingBatch> pending_batches(fanout);
         std::string scratch;
         auto flush_pending_batch = [&](size_t bucket_idx) -> Status {
@@ -470,16 +489,11 @@ Status RecursivePartitioner::TransitionToSpill() {
               WriteIndexedRowBlock(pending[bucket_idx].writer.get(), mem_rows_,
                                    pb.indices, &scratch);
           TrimEncodeScratch(&scratch, writer_buffer);
-          if (st != Status::kSuccess) {
-            return st;
-          }
+          RETURN_IF_FAIL(st);
           pb.indices.clear();
           pb.bytes = 0;
           return Status::kSuccess;
         };
-        // Keep the original rows intact until every pending writer has flushed.
-        // A failed transition destroys its private segments and leaves the rows
-        // retryable without copying every Row during spill.
         FlushPeakMemoryMetric();
         for (size_t i = 0; i < mem_rows_.size(); ++i) {
           if ((i & 4095U) == 0) {
@@ -519,25 +533,14 @@ Status RecursivePartitioner::TransitionToSpill() {
         root_writers_ = std::move(pending);
         root_fanout_bits_ = fanout_bits;
         root_writer_buf_bytes_ = writer_buffer;
-        // Release the in-memory rows and free their backing capacity before
-        // returning their grant charge.
         std::vector<Row>().swap(mem_rows_);
         mem_bytes_ = 0;
         spilled_ = true;
         if (grant_cache_.has_value()) {
           grant_cache_->ReleaseAll();
-          const size_t writer_budget =
-              writer_buffer > std::numeric_limits<size_t>::max() / fanout
-                  ? std::numeric_limits<size_t>::max()
-                  : fanout * writer_buffer;
-          if (writer_budget > 0) {
-            if (grant_cache_->Reserve(writer_budget)) {
-              root_writer_reserved_bytes_ = writer_budget;
-              grant_cache_->FlushUnusedCache();
-            } else {
-              root_writers_unreserved_ = true;
-            }
-          }
+          ReserveIoBudget(&grant_cache_, fanout, writer_buffer,
+                          &root_writer_reserved_bytes_,
+                          &root_writers_unreserved_);
         }
         return Status::kSuccess;
       },
@@ -633,37 +636,13 @@ Status RecursivePartitioner::SplitOversizedPartition(
         const size_t bounded_writer_buf =
             BoundWriterBufferByGrant(fanout + 1, writer_buf);
         bool flush_writer_if_unreserved = false;
-        if (grant_cache_.has_value()) {
-          const size_t io_buf_count = fanout + 1;  // fanout writers + 1 reader
-          const size_t io_budget =
-              bounded_writer_buf >
-                      std::numeric_limits<size_t>::max() / io_buf_count
-                  ? std::numeric_limits<size_t>::max()
-                  : io_buf_count * bounded_writer_buf;
-          if (io_budget > 0) {
-            if (grant_cache_->Reserve(io_budget)) {
-              grant_cache_->FlushUnusedCache();
-            } else {
-              flush_writer_if_unreserved = true;
-            }
+        ReserveIoBudget(&grant_cache_, fanout + 1, bounded_writer_buf, nullptr,
+                        &flush_writer_if_unreserved);
+        const ScopeExit split_grant_guard([&]() noexcept {
+          if (grant_cache_.has_value()) {
+            grant_cache_->ReleaseAll();
           }
-        }
-        struct SplitGrantGuard {
-          explicit SplitGrantGuard(
-              std::optional<QueryMemoryGrant::LocalBatchCache>*
-                  cache_in) noexcept
-              : cache(cache_in) {}
-          SplitGrantGuard(const SplitGrantGuard&) = delete;
-          SplitGrantGuard& operator=(const SplitGrantGuard&) = delete;
-          SplitGrantGuard(SplitGrantGuard&&) = delete;
-          SplitGrantGuard& operator=(SplitGrantGuard&&) = delete;
-          ~SplitGrantGuard() {
-            if (cache != nullptr && cache->has_value()) {
-              (*cache)->ReleaseAll();
-            }
-          }
-          std::optional<QueryMemoryGrant::LocalBatchCache>* cache;
-        } split_grant_guard(&grant_cache_);
+        });
 
         std::vector<BucketWriter> writers(fanout);
         for (size_t i = 0; i < fanout; ++i) {
@@ -696,9 +675,6 @@ Status RecursivePartitioner::SplitOversizedPartition(
                                           flush_writer_if_unreserved));
         }
 
-        // Reserve up front: a push_back reallocation throwing bad_alloc after
-        // a writer's Finish() would orphan its segment (written but never
-        // registered).
         ReserveGeometric(*children_out, writers.size());
         for (BucketWriter& bw : writers) {
           if (bw.row_count == 0) {
@@ -733,10 +709,7 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
           return StatusError(StatusCode::kInvalidArgument,
                              "RecursivePartitioner already finalized");
         }
-        if (options_.spill_store != nullptr && store_alive_.expired()) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "spill store is no longer alive");
-        }
+        RETURN_IF_FAIL(CheckPartStoreAlive(options_.spill_store, store_alive_));
         if (!finalization_started_) {
           completed_leaves_.store_ = options_.spill_store;
           completed_leaves_.store_alive_ = store_alive_;
@@ -755,8 +728,6 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
             leaf.depth = 0;
             std::vector<Row>().swap(mem_rows_);
             if (grant_cache_.has_value()) {
-              // Keep the live in-memory rows charged until the returned leaf
-              // set drops them (DropLeaf / DropAll / destructor).
               grant_cache_->FlushUnusedCache();
               completed_leaves_.grant_cache_ = std::move(grant_cache_);
               grant_cache_.reset();
@@ -770,8 +741,6 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
           return Status::kSuccess;
         }
 
-        // Seal root buckets first so all staging buffers are released before
-        // recursive child passes allocate their own writers.
         uint64_t total_estimated_bytes = 0;
         for (const BucketWriter& bw : root_writers_) {
           total_estimated_bytes += bw.estimated_bytes;
@@ -792,17 +761,13 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
             return bw.failed_status;
           }
           if (bw.writer == nullptr) {
-            continue;  // Already transferred by an earlier attempt.
+            continue;
           }
           if (bw.row_count == 0) {
             bw.writer.reset();
             release_one_root_writer();
             continue;
           }
-          // Start with an empty writer buffer so writing the next encoded
-          // batch either buffers it in full or appends it to the segment in
-          // one call. A failed append can then leave the original batch ready
-          // to retry.
           RETURN_IF_FAIL(bw.writer->Flush());
           if (!bw.batch.empty()) {
             const Status write_st =
@@ -841,12 +806,6 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
         const size_t max_leaf_dir_bytes =
             budget > 0 ? std::max<size_t>(size_t{256} << 10, budget)
                        : std::numeric_limits<size_t>::max();
-        // The fanout is fixed at tree creation: recomputing it from the
-        // CURRENT budget would let an active-consumer change shrink or grow
-        // the split factor mid-tree, so children would no longer be
-        // refinements of the parent split and the root's leaf-size guarantee
-        // would erode (skew fallbacks spike). A budget change only re-sizes
-        // the writer buffers.
         size_t child_writer_buf = 16384;
         (void)ComputeFanoutBits(budget, &child_writer_buf);
         const uint32_t child_fanout_bits = root_fanout_bits_;
@@ -863,8 +822,6 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
 
           const bool fits_budget =
               (budget == 0) || (part.estimated_bytes <= budget);
-          // Skew / depth guard: < 20% shrink vs parent (`bytes > 0.80 *
-          // parent`), or recursion hit `max_depth`.
           const bool insufficient_shrink =
               part.parent_bytes > 0 &&
               part.estimated_bytes >
@@ -879,8 +836,7 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
                     max_leaf_dir_bytes) {
               return StatusError(StatusCode::kMemoryLimitExceeded,
                                  "RecursivePartitioner partition leaf "
-                                 "directory exceeded memory "
-                                 "budget");
+                                 "directory exceeded memory budget");
             }
             ReserveGeometric(completed_leaves_.leaves, 1);
             completed_leaves_.leaves.push_back(PartitionLeaf{
@@ -912,7 +868,6 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
             }
             return split_st;
           }
-          // Keep ownership of the parent until all children have sealed.
           pending_partitions_.pop_back();
           SpillStore::DropSegmentIfAlive(options_.spill_store, store_alive_,
                                          part.segment_id);

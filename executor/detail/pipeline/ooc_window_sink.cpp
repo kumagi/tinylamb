@@ -64,6 +64,13 @@
 namespace tinylamb {
 namespace {
 
+using VT = ValueType;
+using SC = StatusCode;
+using WFB = WindowFrameBoundType;
+using WFU = WindowFrameUnit;
+using WFE = WindowFrameExclusion;
+using ExtF = platform::ExtendedFloat;
+
 constexpr size_t kWindowBlockTargetBytes = 32768;
 constexpr size_t kMinWindowMemBudget = 16384;
 
@@ -133,7 +140,7 @@ StatusOr<Value> EvalWindowExpr(const Expression& expr, const Row& row,
     if (offset >= 0 && static_cast<size_t>(offset) < row.Count()) {
       return row[static_cast<size_t>(offset)];
     }
-    return StatusError(StatusCode::kNotExists,
+    return StatusError(SC::kNotExists,
                        "column not found in EvalWindowExpr: " + col.ToString());
   }
   return expr->TryEvaluate(row, schema);
@@ -200,13 +207,13 @@ bool IsCountStarCall(const WindowFunctionCallExpression& window) {
 }
 
 double NumericValueOf(const Value& value) noexcept {
-  if (value.type == ValueType::kDouble) {
+  if (value.type == VT::kDouble) {
     return value.value.double_value;
   }
-  if (value.type == ValueType::kNumeric) {
+  if (value.type == VT::kNumeric) {
     return value.value.numeric_value.ToDouble();
   }
-  if (value.type == ValueType::kInt64) {
+  if (value.type == VT::kInt64) {
     return value.IsUnsigned() ? static_cast<double>(static_cast<uint64_t>(
                                     value.value.int_value))
                               : static_cast<double>(value.value.int_value);
@@ -217,14 +224,13 @@ double NumericValueOf(const Value& value) noexcept {
 // Widen an INT64/UINT64 key without going through `double`, so 2^63-ish
 // values keep their exact magnitude and ordering. Mirrors window_eval's
 // FrameNumericOf (the canonical RANGE frame arithmetic).
-platform::ExtendedFloat FrameNumericOf(const Value& value) noexcept {
-  if (value.type == ValueType::kInt64) {
+ExtF FrameNumericOf(const Value& value) noexcept {
+  if (value.type == VT::kInt64) {
     return value.IsUnsigned()
-               ? static_cast<platform::ExtendedFloat>(
-                     static_cast<uint64_t>(value.value.int_value))
-               : static_cast<platform::ExtendedFloat>(value.value.int_value);
+               ? static_cast<ExtF>(static_cast<uint64_t>(value.value.int_value))
+               : static_cast<ExtF>(value.value.int_value);
   }
-  return static_cast<platform::ExtendedFloat>(NumericValueOf(value));
+  return static_cast<ExtF>(NumericValueOf(value));
 }
 
 std::string WindowOrderTermsKey(const std::vector<Expression>& partition_by,
@@ -418,7 +424,7 @@ class SegmentIndexedReader {
           blocks_.reserve(std::min<size_t>(kMaxBlockEntries, 64));
           while (!reader_.Eof()) {
             if ((block_idx & 4095U) == 0) {
-              RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+              RETURN_IF_FAIL(CheckOocCancel(nullptr));
             }
             const uint64_t off = reader_.Offset();
             uint32_t row_count = 0;
@@ -453,7 +459,7 @@ class SegmentIndexedReader {
 
   Status ReadAt(uint64_t row_idx, Row* out) {
     if (row_idx >= total_rows_) {
-      return StatusError(StatusCode::kInvalidArgument,
+      return StatusError(SC::kInvalidArgument,
                          "SegmentIndexedReader row index out of range");
     }
     if (cached_block_row_count_ > 0 && row_idx >= cached_block_first_row_ &&
@@ -464,32 +470,14 @@ class SegmentIndexedReader {
     }
     if (next_block_valid_ && row_idx == next_block_first_row_ &&
         reader_.Offset() == next_block_offset_) {
-      const uint64_t cur_first_row = next_block_first_row_;
-      InvalidateCache();
-      while (!reader_.Eof()) {
-        ASSIGN_OR_RETURN(bool, got_block,
-                         ReadRowBlock(&reader_, &cached_rows_, &scratch_));
-        if (!got_block) {
-          return StatusError(
-              StatusCode::kCorrupt,
-              "SegmentIndexedReader failed to read sequential block");
-        }
-        if (cached_rows_.empty()) {
-          continue;
-        }
-        CommitCache(cur_first_row);
-        *out = cached_rows_[0];
-        return Status::kSuccess;
-      }
-      return StatusError(StatusCode::kCorrupt,
-                         "SegmentIndexedReader sequential advance hit EOF");
+      return ReadBlockAt(next_block_first_row_, 0, out);
     }
     auto it = std::upper_bound(blocks_.begin(), blocks_.end(), row_idx,
                                [](uint64_t target, const BlockEntry& b) {
                                  return target < b.first_row;
                                });
     if (it == blocks_.begin()) {
-      return StatusError(StatusCode::kCorrupt,
+      return StatusError(SC::kCorrupt,
                          "SegmentIndexedReader block directory lookup failed");
     }
     --it;
@@ -503,34 +491,42 @@ class SegmentIndexedReader {
       RETURN_IF_FAIL(ReadBlockHeader(&row_count, &payload_bytes));
       if (row_idx < cur_first_row + row_count) {
         RETURN_IF_FAIL(reader_.Seek(cur_off));
-        InvalidateCache();
-        ASSIGN_OR_RETURN(bool, got_block,
-                         ReadRowBlock(&reader_, &cached_rows_, &scratch_));
-        if (!got_block) {
-          return StatusError(
-              StatusCode::kCorrupt,
-              "SegmentIndexedReader failed to read indexed block");
-        }
-        const auto local_idx = static_cast<size_t>(row_idx - cur_first_row);
-        if (local_idx >= cached_rows_.size()) {
-          return StatusError(StatusCode::kCorrupt,
-                             "SegmentIndexedReader block row count mismatch");
-        }
-        CommitCache(cur_first_row);
-        *out = cached_rows_[local_idx];
-        return Status::kSuccess;
+        return ReadBlockAt(cur_first_row,
+                           static_cast<size_t>(row_idx - cur_first_row), out);
       }
       cur_first_row += row_count;
       RETURN_IF_FAIL(
           reader_.Seek(cur_off + (sizeof(uint32_t) * 2) + payload_bytes));
     }
-    return StatusError(StatusCode::kCorrupt,
+    return StatusError(SC::kCorrupt,
                        "SegmentIndexedReader failed to locate target block");
   }
 
   [[nodiscard]] uint64_t TotalRows() const noexcept { return total_rows_; }
 
  private:
+  Status ReadBlockAt(uint64_t first_row, size_t local_idx, Row* out) {
+    InvalidateCache();
+    while (!reader_.Eof()) {
+      ASSIGN_OR_RETURN(bool, got_block,
+                       ReadRowBlock(&reader_, &cached_rows_, &scratch_));
+      if (!got_block) {
+        return StatusError(SC::kCorrupt,
+                           "SegmentIndexedReader failed to read row block");
+      }
+      if (cached_rows_.empty()) {
+        continue;
+      }
+      if (local_idx >= cached_rows_.size()) {
+        return StatusError(SC::kCorrupt,
+                           "SegmentIndexedReader block row count mismatch");
+      }
+      CommitCache(first_row);
+      *out = cached_rows_[local_idx];
+      return Status::kSuccess;
+    }
+    return StatusError(SC::kCorrupt, "SegmentIndexedReader block read hit EOF");
+  }
   void InvalidateCache() noexcept {
     cached_rows_.clear();
     cached_block_first_row_ = std::numeric_limits<uint64_t>::max();
@@ -551,7 +547,7 @@ class SegmentIndexedReader {
     RETURN_IF_FAIL(reader_.ReadExact(header.data(), sizeof(header)));
     if (header[1] > reader_.Remaining() ||
         header[0] > header[1] / sizeof(uint32_t)) {
-      return StatusError(StatusCode::kCorrupt, "truncated row block payload");
+      return StatusError(SC::kCorrupt, "truncated row block payload");
     }
     *row_count = header[0];
     *payload_bytes = header[1];
@@ -625,14 +621,14 @@ StatusOr<int64_t> ValidateIntOffsetValue(const Value& val,
                                          std::string_view err_negative,
                                          bool disallow_zero = false) {
   if (val.IsNull()) {
-    return StatusError(StatusCode::kInvalidArgument, std::string(err_null));
+    return StatusError(SC::kInvalidArgument, std::string(err_null));
   }
-  if (val.type != ValueType::kInt64) {
-    return StatusError(StatusCode::kInvalidArgument, std::string(err_non_int));
+  if (val.type != VT::kInt64) {
+    return StatusError(SC::kInvalidArgument, std::string(err_non_int));
   }
   const int64_t off = val.value.int_value;
   if (disallow_zero ? off <= 0 : off < 0) {
-    return StatusError(StatusCode::kInvalidArgument, std::string(err_negative));
+    return StatusError(SC::kInvalidArgument, std::string(err_negative));
   }
   return off;
 }
@@ -645,7 +641,7 @@ StatusOr<int64_t> ParseConstantIntOffset(const Expression& expr,
                                          std::string_view err_negative) {
   if (!expr ||
       (expr->Type() != TypeTag::kConstantValue && !IsStaticScalarExpr(expr))) {
-    return StatusError(StatusCode::kInvalidArgument, std::string(err_non_int));
+    return StatusError(SC::kInvalidArgument, std::string(err_non_int));
   }
   ASSIGN_OR_RETURN(Value, v, EvalStaticWindowExpr(expr, txn));
   return ValidateIntOffsetValue(v, err_null, err_non_int, err_negative);
@@ -662,48 +658,140 @@ bool IsDynamicNthCall(const WindowFunctionCallExpression& call) {
 // every candidate), so a NaN candidate must be skipped, not treated as the
 // end of the matching run.
 bool IsNaNOrderKey(const Value& value) {
-  return value.type == ValueType::kDouble &&
-         std::isnan(value.value.double_value);
+  return value.type == VT::kDouble && std::isnan(value.value.double_value);
 }
 
+Status ValidateNonNegativeFrameOffset(const Value& val, const char* type_err) {
+  if (val.IsNull()) {
+    return StatusError(
+        SC::kInvalidArgument,
+        "Window frame offset for PRECEDING or FOLLOWING cannot be NULL");
+  }
+  if (val.type != VT::kInt64 && val.type != VT::kDouble) {
+    return StatusError(SC::kInvalidArgument, type_err);
+  }
+  const ExtF off = FrameNumericOf(val);
+  if (platform::IsNaN(off)) {
+    return StatusError(
+        SC::kInvalidArgument,
+        "Window frame offset for PRECEDING or FOLLOWING cannot be NaN");
+  }
+  if (off < static_cast<ExtF>(0)) {
+    return StatusError(
+        SC::kInvalidArgument,
+        "Window frame offset for PRECEDING or FOLLOWING must be non-negative");
+  }
+  return Status::kSuccess;
+}
+
+class PeerGroupCursor {
+ public:
+  PeerGroupCursor(const SpillStore* store, SpillSegmentId id,
+                  size_t buffer_bytes, std::span<const slot_t> order_slots)
+      : reader_(store, id, buffer_bytes), order_slots_(order_slots) {}
+
+  Status Open() {
+    next_idx_ = 0;
+    ahead_valid_ = false;
+    eof_ = false;
+    ahead_row_ = Row();
+    ahead_keys_.clear();
+    return reader_.Open();
+  }
+
+  template <typename OnRow>
+  StatusOr<uint64_t> NextGroup(uint64_t* start_idx, uint64_t* end_idx,
+                               OnRow&& on_row) {
+    if (!ahead_valid_) {
+      if (eof_) {
+        return uint64_t{0};
+      }
+      ASSIGN_OR_RETURN(bool, got, reader_.Next(&ahead_row_));
+      if (!got) {
+        eof_ = true;
+        return uint64_t{0};
+      }
+      ahead_idx_ = next_idx_++;
+      ahead_keys_ = ExtractKeys(ahead_row_, order_slots_);
+      ahead_valid_ = true;
+    }
+    const uint64_t g_start = ahead_idx_;
+    uint64_t g_end = g_start;
+    const std::vector<Value> group_keys = std::move(ahead_keys_);
+    ahead_valid_ = false;
+    RETURN_IF_FAIL(on_row(ahead_row_));
+    uint64_t count = 1;
+    while (!eof_) {
+      Row nxt;
+      ASSIGN_OR_RETURN(bool, got, reader_.Next(&nxt));
+      if (!got) {
+        eof_ = true;
+        break;
+      }
+      const uint64_t cur_idx = next_idx_++;
+      std::vector<Value> nxt_keys = ExtractKeys(nxt, order_slots_);
+      if (SamePartitionTuple(group_keys, nxt_keys)) {
+        g_end = cur_idx;
+        RETURN_IF_FAIL(on_row(nxt));
+        ++count;
+      } else {
+        ahead_row_ = std::move(nxt);
+        ahead_keys_ = std::move(nxt_keys);
+        ahead_idx_ = cur_idx;
+        ahead_valid_ = true;
+        break;
+      }
+    }
+    if (start_idx != nullptr) {
+      *start_idx = g_start;
+    }
+    if (end_idx != nullptr) {
+      *end_idx = g_end;
+    }
+    return count;
+  }
+
+ private:
+  SegmentRowReader reader_;
+  std::span<const slot_t> order_slots_;
+  uint64_t next_idx_{0};
+  bool ahead_valid_{false};
+  bool eof_{false};
+  uint64_t ahead_idx_{0};
+  Row ahead_row_;
+  std::vector<Value> ahead_keys_;
+};
+
 struct RangeBoundSpec {
-  WindowFrameBoundType type{WindowFrameBoundType::kCurrentRow};
+  WindowFrameBoundType type{WFB::kCurrentRow};
   bool is_interval{false};
   IntervalValue interval;
-  platform::ExtendedFloat numeric{0};
+  ExtF numeric{0};
 };
 
 StatusOr<RangeBoundSpec> ParseRangeBoundSpec(const WindowFrameBound& bound,
                                              TransactionContext* txn) {
   RangeBoundSpec spec;
   spec.type = bound.type;
-  if (bound.type != WindowFrameBoundType::kOffsetPreceding &&
-      bound.type != WindowFrameBoundType::kOffsetFollowing) {
+  if (bound.type != WFB::kOffsetPreceding &&
+      bound.type != WFB::kOffsetFollowing) {
     return spec;
   }
   if (!bound.offset) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "RANGE offset must be numeric");
+    return StatusError(SC::kInvalidArgument, "RANGE offset must be numeric");
   }
   if (bound.offset->Type() == TypeTag::kIntervalExp) {
-    const IntervalValue& iv =
-        bound.offset->AsIntervalExpression().GetIntervalValue();
     spec.is_interval = true;
-    spec.interval = iv;
+    spec.interval = bound.offset->AsIntervalExpression().GetIntervalValue();
     return spec;
   }
   if (bound.offset->Type() != TypeTag::kConstantValue &&
       !IsStaticScalarExpr(bound.offset)) {
-    return StatusError(StatusCode::kInvalidArgument,
+    return StatusError(SC::kInvalidArgument,
                        "RANGE offset must be constant numeric");
   }
   ASSIGN_OR_RETURN(Value, off_val, EvalStaticWindowExpr(bound.offset, txn));
-  if (off_val.IsNull()) {
-    return StatusError(
-        StatusCode::kInvalidArgument,
-        "Window frame offset for PRECEDING or FOLLOWING cannot be NULL");
-  }
-  if (off_val.type == ValueType::kVarChar) {
+  if (off_val.type == VT::kVarChar) {
     if (StatusOr<IntervalValue> interval =
             IntervalValue::TryParse(off_val.value.varchar_value);
         interval.HasValue()) {
@@ -712,34 +800,21 @@ StatusOr<RangeBoundSpec> ParseRangeBoundSpec(const WindowFrameBound& bound,
       return spec;
     }
   }
-  if (off_val.type != ValueType::kInt64 && off_val.type != ValueType::kDouble) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "RANGE offset must be numeric");
-  }
-  const platform::ExtendedFloat off = FrameNumericOf(off_val);
-  if (platform::IsNaN(off)) {
-    return StatusError(
-        StatusCode::kInvalidArgument,
-        "Window frame offset for PRECEDING or FOLLOWING cannot be NaN");
-  }
-  if (off < static_cast<platform::ExtendedFloat>(0)) {
-    return StatusError(
-        StatusCode::kInvalidArgument,
-        "Window frame offset for PRECEDING or FOLLOWING must be non-negative");
-  }
-  spec.numeric = off;
+  RETURN_IF_FAIL(
+      ValidateNonNegativeFrameOffset(off_val, "RANGE offset must be numeric"));
+  spec.numeric = FrameNumericOf(off_val);
   return spec;
 }
 
 StatusOr<int64_t> RangeIntervalBoundaryDays(const Value& key, int sign,
                                             const IntervalValue& interval) {
-  if (key.type != ValueType::kDate) {
-    return StatusError(StatusCode::kInvalidArgument,
+  if (key.type != VT::kDate) {
+    return StatusError(SC::kInvalidArgument,
                        "RANGE INTERVAL offset requires a DATE order key");
   }
   if (interval.nanos != 0) {
     return StatusError(
-        StatusCode::kInvalidArgument,
+        SC::kInvalidArgument,
         "RANGE INTERVAL offset must be day-aligned for DATE keys");
   }
   int64_t days = key.value.int_value;
@@ -778,36 +853,28 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
         store_(store),
         seg_id_(seg_id),
         buffer_bytes_(buffer_bytes),
-        peer_reader_(store, seg_id, buffer_bytes),
-        lo_reader_(store, seg_id, buffer_bytes),
-        hi_reader_(store, seg_id, buffer_bytes) {}
+        peer_cursor_(store, seg_id, buffer_bytes, order_slots),
+        lo_lookahead_(store, seg_id, buffer_bytes),
+        hi_lookahead_(store, seg_id, buffer_bytes) {}
 
   Status Open() {
-    RETURN_IF_FAIL(peer_reader_.Open());
-    RETURN_IF_FAIL(lo_reader_.Open());
-    RETURN_IF_FAIL(hi_reader_.Open());
-    // NULL and NaN keys collapse offset bounds to their own peer group (see
-    // ResolveForRow), and both sort runs sit at one end of the partition.
-    // That lets a frame's lower bound restart at a LOWER position after
-    // finite rows -- and empty frames -- have already pushed it past it (DESC
-    // puts NULL/NaN last, so `15 FOLLOWING` frames of the finite run end
-    // below the NULL/NaN runs while those rows' own collapsed frames sit on
-    // top of them).  Consumers retire deque rows at a monotone floor, so
-    // record where each collapse run starts; RestartFloor() tells them the
-    // lowest position a later frame can still read.  One sequential key pass
-    // over the segment, O(1) extra memory.
+    RETURN_IF_FAIL(peer_cursor_.Open());
+    RETURN_IF_FAIL(lo_lookahead_.Open());
+    RETURN_IF_FAIL(hi_lookahead_.Open());
+    // Record NULL/NaN collapse runs so consumers keep the deque retirement
+    // floor below any collapsed peer frame (see RestartFloor()).
+    auto is_off = [](WindowFrameBoundType t) {
+      return t == WFB::kOffsetPreceding || t == WFB::kOffsetFollowing;
+    };
     if (order_slots_.size() == 1 &&
-        (start_bound_.type == WindowFrameBoundType::kOffsetPreceding ||
-         start_bound_.type == WindowFrameBoundType::kOffsetFollowing ||
-         end_bound_.type == WindowFrameBoundType::kOffsetPreceding ||
-         end_bound_.type == WindowFrameBoundType::kOffsetFollowing)) {
+        (is_off(start_bound_.type) || is_off(end_bound_.type))) {
       SegmentRowReader scan(store_, seg_id_, buffer_bytes_);
       RETURN_IF_FAIL(scan.Open());
       uint64_t idx = 0;
       bool in_run = false;
       uint64_t run_start = 0;
+      Row r;
       while (true) {
-        Row r;
         ASSIGN_OR_RETURN(bool, got, scan.Next(&r));
         if (!got) {
           break;
@@ -831,9 +898,6 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
     return Status::kSuccess;
   }
 
-  // Lowest frame lower bound any row at index >= k can resolve to, or
-  // nullopt when no NULL/NaN peer-collapse run can restart the scan from
-  // below.
   [[nodiscard]] std::optional<uint64_t> RestartFloor(uint64_t k) const {
     for (const auto& g : peer_collapse_runs_) {
       if (g.second >= k) {
@@ -849,81 +913,33 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
       *empty_out = true;
       return Status::kSuccess;
     }
-    const std::vector<Value> cur_keys = ExtractKeys(cur_row, order_slots_);
-    if (!has_peer_ || k > peer_end_) {
-      peer_start_ = k;
-      peer_keys_ = cur_keys;
-      peer_end_ = k;
-      if (peer_next_idx_ <= k) {
-        while (peer_next_idx_ <= k) {
-          Row discard;
-          ASSIGN_OR_RETURN(bool, got, peer_reader_.Next(&discard));
-          if (!got) {
-            break;
-          }
-          ++peer_next_idx_;
-        }
-      }
-      while (true) {
-        if (!peer_ahead_valid_) {
-          Row nxt;
-          ASSIGN_OR_RETURN(bool, got, peer_reader_.Next(&nxt));
-          if (!got) {
-            break;
-          }
-          peer_ahead_keys_ = ExtractKeys(nxt, order_slots_);
-          peer_ahead_idx_ = peer_next_idx_++;
-          peer_ahead_valid_ = true;
-        }
-        if (SamePartitionTuple(peer_keys_, peer_ahead_keys_)) {
-          peer_end_ = peer_ahead_idx_;
-          peer_ahead_valid_ = false;
-        } else {
-          break;
-        }
+    while (!has_peer_ || k > peer_end_) {
+      ASSIGN_OR_RETURN(
+          uint64_t, cnt,
+          peer_cursor_.NextGroup(&peer_start_, &peer_end_,
+                                 [](const Row&) { return Status::kSuccess; }));
+      if (cnt == 0) {
+        peer_start_ = k;
+        peer_end_ = k;
+        break;
       }
       has_peer_ = true;
     }
 
-    const bool key_is_null =
-        order_slots_.size() == 1 && !cur_keys.empty() && cur_keys[0].IsNull();
-    if (order_slots_.empty() || key_is_null ||
-        (start_bound_.type != WindowFrameBoundType::kOffsetPreceding &&
-         start_bound_.type != WindowFrameBoundType::kOffsetFollowing &&
-         end_bound_.type != WindowFrameBoundType::kOffsetPreceding &&
-         end_bound_.type != WindowFrameBoundType::kOffsetFollowing)) {
-      const uint64_t lo =
-          start_bound_.type == WindowFrameBoundType::kUnboundedPreceding
-              ? uint64_t{0}
-              : (start_bound_.type == WindowFrameBoundType::kUnboundedFollowing
-                     ? total_rows_ - 1
-                     : peer_start_);
-      const uint64_t hi =
-          end_bound_.type == WindowFrameBoundType::kUnboundedFollowing
-              ? total_rows_ - 1
-              : (end_bound_.type == WindowFrameBoundType::kUnboundedPreceding
-                     ? uint64_t{0}
-                     : peer_end_);
-      if (lo > hi) {
-        *empty_out = true;
-        // Publish the bounds even when the frame is empty: the deque-based
-        // window modes use `lo` as the row-retirement floor, and an empty
-        // frame whose bounds are dropped silently forces the floor to k_,
-        // which retires rows a later (non-empty) frame still reads.
-        *lo_out = lo;
-        *hi_out = hi;
-      } else {
-        *empty_out = false;
-        *lo_out = lo;
-        *hi_out = hi;
+    const Value key =
+        order_slots_.empty() ? Value() : KeyAt(cur_row, order_slots_[0]);
+    const bool collapse_offsets = order_slots_.empty() || key.IsNull();
+    auto eff_type = [collapse_offsets](WindowFrameBoundType t) {
+      if (collapse_offsets &&
+          (t == WFB::kOffsetPreceding || t == WFB::kOffsetFollowing)) {
+        return WFB::kCurrentRow;
       }
-      return Status::kSuccess;
-    }
+      return t;
+    };
 
-    const Value& key = cur_keys[0];
     const auto resolve_offset_limit = [&](const RangeBoundSpec& bound, int sign,
                                           std::optional<int64_t>* boundary,
-                                          platform::ExtendedFloat* limit,
+                                          ExtF* limit,
                                           bool check_zero) -> StatusOr<bool> {
       if (bound.is_interval) {
         ASSIGN_OR_RETURN(int64_t, b,
@@ -933,132 +949,100 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
         return check_zero && bound.interval.months == 0 &&
                bound.interval.days == 0 && bound.interval.nanos == 0;
       }
-      if (key.type != ValueType::kInt64 && key.type != ValueType::kDouble) {
-        return StatusError(StatusCode::kInvalidArgument,
+      if (key.type != VT::kInt64 && key.type != VT::kDouble) {
+        return StatusError(SC::kInvalidArgument,
                            "RANGE numeric offset requires a numeric order key");
       }
-      if (check_zero &&
-          bound.numeric == static_cast<platform::ExtendedFloat>(0)) {
-        return true;
-      }
-      if (IsNaNOrderKey(key)) {
+      if ((check_zero && bound.numeric == static_cast<ExtF>(0)) ||
+          IsNaNOrderKey(key)) {
         return true;
       }
       *limit = (ascending_ ? sign : -sign) > 0
                    ? FrameNumericOf(key) + bound.numeric
                    : FrameNumericOf(key) - bound.numeric;
       if (platform::IsNaN(*limit)) {
-        return StatusError(StatusCode::kInvalidArgument,
+        return StatusError(SC::kInvalidArgument,
                            "RANGE offset arithmetic resulted in NaN");
       }
       return false;
     };
-    const auto peek_key = [&](SegmentRowReader& reader, bool& valid,
-                              Value& akey, uint64_t& aidx,
-                              uint64_t& next_idx) -> StatusOr<bool> {
-      if (!valid) {
-        Row r;
-        ASSIGN_OR_RETURN(bool, got, reader.Next(&r));
-        if (!got) {
-          return false;
-        }
-        akey = KeyAt(r, order_slots_.front());
-        aidx = next_idx++;
-        valid = true;
-      }
-      return true;
-    };
 
     std::optional<uint64_t> lo_idx;
-    switch (start_bound_.type) {
-      case WindowFrameBoundType::kUnboundedPreceding:
+    switch (eff_type(start_bound_.type)) {
+      case WFB::kUnboundedPreceding:
         lo_idx = 0;
         break;
-      case WindowFrameBoundType::kUnboundedFollowing:
+      case WFB::kUnboundedFollowing:
         lo_idx = total_rows_ - 1;
         break;
-      case WindowFrameBoundType::kCurrentRow:
+      case WFB::kCurrentRow:
         lo_idx = peer_start_;
         break;
-      case WindowFrameBoundType::kOffsetPreceding:
-      case WindowFrameBoundType::kOffsetFollowing: {
-        const bool is_prec =
-            start_bound_.type == WindowFrameBoundType::kOffsetPreceding;
+      case WFB::kOffsetPreceding:
+      case WFB::kOffsetFollowing: {
+        const bool is_prec = start_bound_.type == WFB::kOffsetPreceding;
         std::optional<int64_t> boundary;
-        platform::ExtendedFloat limit{0};
+        ExtF limit{0};
         ASSIGN_OR_RETURN(bool, collapse,
                          resolve_offset_limit(start_bound_, is_prec ? -1 : 1,
                                               &boundary, &limit, false));
         if (collapse) {
-          // NaN collapses offset start bound to peer_start_ without draining.
           lo_idx = peer_start_;
           break;
         }
         while (true) {
-          ASSIGN_OR_RETURN(bool, has,
-                           peek_key(lo_reader_, lo_ahead_valid_, lo_ahead_key_,
-                                    lo_ahead_idx_, lo_next_idx_));
-          if (!has || (is_prec && lo_ahead_idx_ > k)) {
+          ASSIGN_OR_RETURN(bool, has, lo_lookahead_.Peek(order_slots_.front()));
+          if (!has || (is_prec && lo_lookahead_.idx > k)) {
             if (is_prec) {
               lo_idx = k;
             }
             break;
           }
-          const bool ok = boundary.has_value()
-                              ? DateWithinLimit<true>(lo_ahead_key_, *boundary)
-                              : WithinLimit<true>(lo_ahead_key_, limit);
-          if (ok) {
-            lo_idx = lo_ahead_idx_;
+          if (CandidateWithinLimit(true, lo_lookahead_.key, boundary, limit)) {
+            lo_idx = lo_lookahead_.idx;
             break;
           }
-          if (is_prec && lo_ahead_idx_ == k) {
+          if (is_prec && lo_lookahead_.idx == k) {
             lo_idx = k;
             break;
           }
-          lo_ahead_valid_ = false;
+          lo_lookahead_.valid = false;
         }
         break;
       }
     }
 
     std::optional<uint64_t> hi_idx;
-    switch (end_bound_.type) {
-      case WindowFrameBoundType::kUnboundedFollowing:
+    switch (eff_type(end_bound_.type)) {
+      case WFB::kUnboundedFollowing:
         hi_idx = total_rows_ - 1;
         break;
-      case WindowFrameBoundType::kUnboundedPreceding:
+      case WFB::kUnboundedPreceding:
         hi_idx = 0;
         break;
-      case WindowFrameBoundType::kCurrentRow:
+      case WFB::kCurrentRow:
         hi_idx = peer_end_;
         break;
-      case WindowFrameBoundType::kOffsetFollowing:
-      case WindowFrameBoundType::kOffsetPreceding: {
-        const bool is_prec =
-            end_bound_.type == WindowFrameBoundType::kOffsetPreceding;
+      case WFB::kOffsetFollowing:
+      case WFB::kOffsetPreceding: {
+        const bool is_prec = end_bound_.type == WFB::kOffsetPreceding;
         std::optional<int64_t> boundary;
-        platform::ExtendedFloat limit{0};
+        ExtF limit{0};
         ASSIGN_OR_RETURN(bool, collapse,
                          resolve_offset_limit(end_bound_, is_prec ? -1 : 1,
                                               &boundary, &limit, is_prec));
         if (collapse) {
-          // NaN or 0 PRECEDING collapses end bound to peer_end_.
           hi_idx = peer_end_;
           break;
         }
         while (true) {
-          ASSIGN_OR_RETURN(bool, has,
-                           peek_key(hi_reader_, hi_ahead_valid_, hi_ahead_key_,
-                                    hi_ahead_idx_, hi_next_idx_));
+          ASSIGN_OR_RETURN(bool, has, hi_lookahead_.Peek(order_slots_.front()));
           if (!has) {
             break;
           }
-          const bool ok = boundary.has_value()
-                              ? DateWithinLimit<false>(hi_ahead_key_, *boundary)
-                              : WithinLimit<false>(hi_ahead_key_, limit);
-          if (ok) {
-            hi_last_reached_ = hi_ahead_idx_;
-            hi_ahead_valid_ = false;
+          if (CandidateWithinLimit(false, hi_lookahead_.key, boundary, limit)) {
+            hi_last_reached_ = hi_lookahead_.idx;
+            hi_lookahead_.valid = false;
             continue;
           }
           break;
@@ -1073,9 +1057,6 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
 
     if (!lo_idx.has_value() || !hi_idx.has_value() || *lo_idx > *hi_idx) {
       *empty_out = true;
-      // Same contract as the peer-scan branch above: publish the bound the
-      // caller may retire the deque to. A bound the scan could not find sits
-      // at (or past) the last row, so retiring everything is safe there.
       *lo_out = lo_idx.value_or(total_rows_);
       *hi_out = hi_idx.value_or(total_rows_ > 0 ? total_rows_ - 1 : 0);
     } else {
@@ -1087,27 +1068,48 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
   }
 
  private:
-  template <bool kAtOrAfter>
-  [[nodiscard]] bool WithinLimit(const Value& candidate,
-                                 platform::ExtendedFloat limit) const {
+  struct KeyLookaheadReader {
+    KeyLookaheadReader(const SpillStore* store, SpillSegmentId id,
+                       size_t buffer_bytes)
+        : reader(store, id, buffer_bytes) {}
+    Status Open() { return reader.Open(); }
+    StatusOr<bool> Peek(slot_t slot) {
+      if (!valid) {
+        Row r;
+        ASSIGN_OR_RETURN(bool, got, reader.Next(&r));
+        if (!got) {
+          return false;
+        }
+        key = KeyAt(r, slot);
+        idx = next_idx++;
+        valid = true;
+      }
+      return true;
+    }
+    SegmentRowReader reader;
+    uint64_t next_idx{0};
+    bool valid{false};
+    uint64_t idx{0};
+    Value key;
+  };
+
+  [[nodiscard]] bool CandidateWithinLimit(bool at_or_after,
+                                          const Value& candidate,
+                                          std::optional<int64_t> boundary,
+                                          ExtF limit) const {
     if (candidate.IsNull()) {
-      return kAtOrAfter ? !nulls_first_ : nulls_first_;
+      return at_or_after ? !nulls_first_ : nulls_first_;
+    }
+    if (boundary.has_value()) {
+      return (at_or_after == ascending_)
+                 ? candidate.value.int_value >= *boundary
+                 : candidate.value.int_value <= *boundary;
     }
     if (IsNaNOrderKey(candidate)) {
-      return kAtOrAfter ? !ascending_ : ascending_;
+      return at_or_after ? !ascending_ : ascending_;
     }
-    const platform::ExtendedFloat cand = FrameNumericOf(candidate);
-    return (kAtOrAfter == ascending_) ? cand >= limit : cand <= limit;
-  }
-
-  template <bool kAtOrAfter>
-  [[nodiscard]] bool DateWithinLimit(const Value& candidate,
-                                     int64_t boundary) const {
-    if (candidate.IsNull()) {
-      return kAtOrAfter ? !nulls_first_ : nulls_first_;
-    }
-    return (kAtOrAfter == ascending_) ? candidate.value.int_value >= boundary
-                                      : candidate.value.int_value <= boundary;
+    const ExtF cand = FrameNumericOf(candidate);
+    return (at_or_after == ascending_) ? cand >= limit : cand <= limit;
   }
 
   uint64_t total_rows_{0};
@@ -1121,36 +1123,18 @@ class RangeFrameScanner {  // NOLINT(clang-analyzer-optin.performance.Padding)
   SpillSegmentId seg_id_;
   size_t buffer_bytes_;
 
-  // Sorted, disjoint [first,last] index runs of NULL / NaN order keys,
-  // whose offset frames peer-collapse (see Open()).
   std::vector<std::pair<uint64_t, uint64_t>> peer_collapse_runs_;
-
-  SegmentRowReader peer_reader_;
+  PeerGroupCursor peer_cursor_;
   bool has_peer_{false};
   uint64_t peer_start_{0};
   uint64_t peer_end_{0};
-  std::vector<Value> peer_keys_;
-  uint64_t peer_next_idx_{0};
-  bool peer_ahead_valid_{false};
-  uint64_t peer_ahead_idx_{0};
-  std::vector<Value> peer_ahead_keys_;
-
-  SegmentRowReader lo_reader_;
-  uint64_t lo_next_idx_{0};
-  bool lo_ahead_valid_{false};
-  uint64_t lo_ahead_idx_{0};
-  Value lo_ahead_key_;
-
-  SegmentRowReader hi_reader_;
-  uint64_t hi_next_idx_{0};
-  bool hi_ahead_valid_{false};
-  uint64_t hi_ahead_idx_{0};
-  Value hi_ahead_key_;
+  KeyLookaheadReader lo_lookahead_;
+  KeyLookaheadReader hi_lookahead_;
   std::optional<uint64_t> hi_last_reached_;
 };
 
 struct GroupsBoundSpec {
-  WindowFrameBoundType type{WindowFrameBoundType::kCurrentRow};
+  WindowFrameBoundType type{WFB::kCurrentRow};
   uint64_t offset{0};
 };
 
@@ -1159,41 +1143,24 @@ StatusOr<GroupsBoundSpec> ParseGroupsBoundSpec(const WindowFrameBound& bound,
                                                uint64_t total_rows) {
   GroupsBoundSpec spec;
   spec.type = bound.type;
-  if (bound.type != WindowFrameBoundType::kOffsetPreceding &&
-      bound.type != WindowFrameBoundType::kOffsetFollowing) {
+  if (bound.type != WFB::kOffsetPreceding &&
+      bound.type != WFB::kOffsetFollowing) {
     return spec;
   }
   if (!bound.offset) {
-    return StatusError(StatusCode::kInvalidArgument,
+    return StatusError(SC::kInvalidArgument,
                        "GROUPS offset requires a constant value");
   }
   ASSIGN_OR_RETURN(Value, val, EvalStaticWindowExpr(bound.offset, txn));
-  if (val.IsNull()) {
-    return StatusError(
-        StatusCode::kInvalidArgument,
-        "Window frame offset for PRECEDING or FOLLOWING cannot be NULL");
-  }
-  if (val.type != ValueType::kInt64 && val.type != ValueType::kDouble) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "GROUPS offset must be numeric");
-  }
-  const double num = NumericValueOf(val);
-  if (std::isnan(num)) {
-    return StatusError(
-        StatusCode::kInvalidArgument,
-        "Window frame offset for PRECEDING or FOLLOWING cannot be NaN");
-  }
-  if (num < 0) {
-    return StatusError(
-        StatusCode::kInvalidArgument,
-        "Window frame offset for PRECEDING or FOLLOWING must be non-negative");
-  }
-  if (val.type == ValueType::kInt64) {
+  RETURN_IF_FAIL(
+      ValidateNonNegativeFrameOffset(val, "GROUPS offset must be numeric"));
+  if (val.type == VT::kInt64) {
     spec.offset = static_cast<uint64_t>(val.value.int_value);
     return spec;
   }
+  const double num = val.value.double_value;
   if (!std::isfinite(num) || num != std::floor(num)) {
-    return StatusError(StatusCode::kInvalidArgument,
+    return StatusError(SC::kInvalidArgument,
                        "GROUPS offset must be an integer");
   }
   spec.offset = num >= static_cast<double>(total_rows)
@@ -1202,9 +1169,6 @@ StatusOr<GroupsBoundSpec> ParseGroupsBoundSpec(const WindowFrameBound& bound,
   return spec;
 }
 
-// Streaming peer-group frame resolver for `GROUPS` frames on skewed partitions.
-// Discovers peer-group boundaries sequentially in one forward pass and retires
-// group descriptors once they fall behind the maximum preceding offset.
 class GroupsFrameScanner {
  public:
   GroupsFrameScanner(const SpillStore* store, SpillSegmentId seg_id,
@@ -1212,20 +1176,22 @@ class GroupsFrameScanner {
                      GroupsBoundSpec start_bound, GroupsBoundSpec end_bound,
                      size_t buffer_bytes)
       : total_rows_(total_rows),
-        order_slots_(order_slots),
         start_bound_(start_bound),
         end_bound_(end_bound),
-        scan_reader_(store, seg_id, buffer_bytes) {}
+        peer_cursor_(store, seg_id, buffer_bytes, order_slots) {}
 
-  Status Open() { return scan_reader_.Open(); }
+  Status Open() { return peer_cursor_.Open(); }
 
   Status ResolveForRow(uint64_t k, bool* empty_out, uint64_t* lo_out,
                        uint64_t* hi_out) {
-    if (total_rows_ == 0) {
+    auto set_empty = [&](uint64_t lo_val, uint64_t hi_val) {
       *empty_out = true;
-      *lo_out = 0;
-      *hi_out = 0;
+      *lo_out = lo_val;
+      *hi_out = hi_val;
       return Status::kSuccess;
+    };
+    if (total_rows_ == 0) {
+      return set_empty(0, 0);
     }
     RETURN_IF_FAIL(EnsureGroupLoaded(cur_group_idx_));
     while (cur_group_idx_ < first_group_idx_ + groups_.size() &&
@@ -1234,28 +1200,25 @@ class GroupsFrameScanner {
       RETURN_IF_FAIL(EnsureGroupLoaded(cur_group_idx_));
     }
     if (cur_group_idx_ >= first_group_idx_ + groups_.size()) {
-      *empty_out = true;
-      *lo_out = total_rows_;
-      *hi_out = total_rows_;
-      return Status::kSuccess;
+      return set_empty(total_rows_, total_rows_);
     }
 
     std::optional<uint64_t> lo;
     switch (start_bound_.type) {
-      case WindowFrameBoundType::kUnboundedPreceding:
+      case WFB::kUnboundedPreceding:
         lo = 0;
         break;
-      case WindowFrameBoundType::kOffsetPreceding: {
+      case WFB::kOffsetPreceding: {
         const uint64_t sg = cur_group_idx_ > start_bound_.offset
                                 ? cur_group_idx_ - start_bound_.offset
                                 : 0;
         lo = groups_[sg - first_group_idx_].first;
         break;
       }
-      case WindowFrameBoundType::kCurrentRow:
+      case WFB::kCurrentRow:
         lo = groups_[cur_group_idx_ - first_group_idx_].first;
         break;
-      case WindowFrameBoundType::kOffsetFollowing: {
+      case WFB::kOffsetFollowing:
         if (start_bound_.offset <=
             std::numeric_limits<uint64_t>::max() - cur_group_idx_) {
           const uint64_t sg = cur_group_idx_ + start_bound_.offset;
@@ -1265,52 +1228,47 @@ class GroupsFrameScanner {
           }
         }
         break;
-      }
-      case WindowFrameBoundType::kUnboundedFollowing:
-        return StatusError(StatusCode::kInvalidArgument,
+      case WFB::kUnboundedFollowing:
+        return StatusError(SC::kInvalidArgument,
                            "Window frame start cannot be UNBOUNDED FOLLOWING");
     }
 
     std::optional<uint64_t> hi;
     switch (end_bound_.type) {
-      case WindowFrameBoundType::kUnboundedPreceding:
-        return StatusError(StatusCode::kInvalidArgument,
+      case WFB::kUnboundedPreceding:
+        return StatusError(SC::kInvalidArgument,
                            "Window frame end cannot be UNBOUNDED PRECEDING");
-      case WindowFrameBoundType::kOffsetPreceding: {
+      case WFB::kOffsetPreceding:
         if (end_bound_.offset <= cur_group_idx_) {
-          const uint64_t eg = cur_group_idx_ - end_bound_.offset;
-          hi = groups_[eg - first_group_idx_].second;
+          hi = groups_[(cur_group_idx_ - end_bound_.offset) - first_group_idx_]
+                   .second;
         }
         break;
-      }
-      case WindowFrameBoundType::kCurrentRow:
+      case WFB::kCurrentRow:
         hi = groups_[cur_group_idx_ - first_group_idx_].second;
         break;
-      case WindowFrameBoundType::kOffsetFollowing: {
+      case WFB::kOffsetFollowing:
         if (end_bound_.offset >
             std::numeric_limits<uint64_t>::max() - cur_group_idx_) {
           hi = total_rows_ - 1;
         } else {
           const uint64_t eg = cur_group_idx_ + end_bound_.offset;
           RETURN_IF_FAIL(EnsureGroupLoaded(eg));
-          if (eg >= first_group_idx_ + groups_.size()) {
-            hi = total_rows_ - 1;
-          } else {
-            hi = groups_[eg - first_group_idx_].second;
-          }
+          hi = (eg >= first_group_idx_ + groups_.size())
+                   ? total_rows_ - 1
+                   : groups_[eg - first_group_idx_].second;
         }
         break;
-      }
-      case WindowFrameBoundType::kUnboundedFollowing:
+      case WFB::kUnboundedFollowing:
         hi = total_rows_ - 1;
         break;
     }
 
     uint64_t max_prec = 0;
-    if (start_bound_.type == WindowFrameBoundType::kOffsetPreceding) {
+    if (start_bound_.type == WFB::kOffsetPreceding) {
       max_prec = std::max(max_prec, start_bound_.offset);
     }
-    if (end_bound_.type == WindowFrameBoundType::kOffsetPreceding) {
+    if (end_bound_.type == WFB::kOffsetPreceding) {
       max_prec = std::max(max_prec, end_bound_.offset);
     }
     const uint64_t keep_g =
@@ -1321,22 +1279,13 @@ class GroupsFrameScanner {
     }
 
     if (!lo.has_value()) {
-      *empty_out = true;
-      *lo_out = total_rows_;
-      *hi_out = total_rows_;
-      return Status::kSuccess;
+      return set_empty(total_rows_, total_rows_);
     }
     if (!hi.has_value()) {
-      *empty_out = true;
-      *lo_out = 0;
-      *hi_out = 0;
-      return Status::kSuccess;
+      return set_empty(0, 0);
     }
     if (*lo > *hi) {
-      *empty_out = true;
-      *lo_out = *lo;
-      *hi_out = *lo;
-      return Status::kSuccess;
+      return set_empty(*lo, *lo);
     }
     *empty_out = false;
     *lo_out = *lo;
@@ -1346,39 +1295,14 @@ class GroupsFrameScanner {
 
  private:
   Status EnsureGroupLoaded(uint64_t target_g) {
-    while (!scan_eof_ && first_group_idx_ + groups_.size() <= target_g) {
+    while (first_group_idx_ + groups_.size() <= target_g) {
       uint64_t g_start = 0;
-      std::vector<Value> g_keys;
-      if (!scan_ahead_valid_) {
-        Row r;
-        ASSIGN_OR_RETURN(bool, got, scan_reader_.Next(&r));
-        if (!got) {
-          scan_eof_ = true;
-          break;
-        }
-        g_start = scan_next_idx_++;
-        g_keys = ExtractKeys(r, order_slots_);
-      } else {
-        g_start = scan_next_idx_ - 1;
-        g_keys = std::move(scan_ahead_keys_);
-        scan_ahead_valid_ = false;
-      }
-      uint64_t g_end = g_start;
-      while (true) {
-        Row nxt;
-        ASSIGN_OR_RETURN(bool, got, scan_reader_.Next(&nxt));
-        if (!got) {
-          scan_eof_ = true;
-          break;
-        }
-        std::vector<Value> nxt_keys = ExtractKeys(nxt, order_slots_);
-        if (SamePartitionTuple(g_keys, nxt_keys)) {
-          g_end = scan_next_idx_++;
-          continue;
-        }
-        scan_ahead_keys_ = std::move(nxt_keys);
-        scan_ahead_valid_ = true;
-        ++scan_next_idx_;
+      uint64_t g_end = 0;
+      ASSIGN_OR_RETURN(uint64_t, cnt,
+                       peer_cursor_.NextGroup(&g_start, &g_end, [](const Row&) {
+                         return Status::kSuccess;
+                       }));
+      if (cnt == 0) {
         break;
       }
       groups_.emplace_back(g_start, g_end);
@@ -1387,17 +1311,61 @@ class GroupsFrameScanner {
   }
 
   uint64_t total_rows_{0};
-  std::span<const slot_t> order_slots_;
   GroupsBoundSpec start_bound_;
   GroupsBoundSpec end_bound_;
-  SegmentRowReader scan_reader_;
-  uint64_t scan_next_idx_{0};
-  bool scan_ahead_valid_{false};
-  std::vector<Value> scan_ahead_keys_;
-  bool scan_eof_{false};
+  PeerGroupCursor peer_cursor_;
   std::deque<std::pair<uint64_t, uint64_t>> groups_;
   uint64_t first_group_idx_{0};
   uint64_t cur_group_idx_{0};
+};
+
+struct BoundedGrantTracker {
+  size_t max_bytes{0};
+  size_t used_bytes{0};
+  QueryMemoryGrant::LocalBatchCache* cache{nullptr};
+  StatusCode err_code{SC::kMemoryLimitExceeded};
+  const char* oom_msg{""};
+
+  Status Reserve(size_t bytes) {
+    if (bytes == 0) {
+      return Status::kSuccess;
+    }
+    if (WillAddExceed(used_bytes, bytes, max_bytes) ||
+        (cache != nullptr && !cache->Reserve(bytes))) {
+      return StatusError(err_code, oom_msg);
+    }
+    used_bytes += bytes;
+    return Status::kSuccess;
+  }
+
+  void Release(size_t bytes) noexcept {
+    const size_t actual = std::min(used_bytes, bytes);
+    used_bytes -= actual;
+    if (cache != nullptr && actual > 0) {
+      cache->Release(actual);
+    }
+  }
+
+  Status Adjust(size_t old_bytes, size_t new_bytes) {
+    if (new_bytes > old_bytes) {
+      return Reserve(new_bytes - old_bytes);
+    }
+    Release(old_bytes - new_bytes);
+    return Status::kSuccess;
+  }
+
+  void ReleaseAll() noexcept { Release(used_bytes); }
+
+  template <typename Container, typename T>
+  Status PushBack(Container* dst, T&& item, size_t bytes) {
+    RETURN_IF_FAIL(Reserve(bytes));
+    return RunAllocSafeWithRollback(
+        [&]() -> Status {
+          dst->push_back(std::forward<T>(item));
+          return Status::kSuccess;
+        },
+        [&]() { Release(bytes); });
+  }
 };
 
 // Streaming O(1) window accumulator covering the core relational window
@@ -1444,7 +1412,7 @@ class StreamingWindowAggState {
   Status InitNthConstant() {
     if (fn_ == "NTH_VALUE") {
       if (window_.args.size() < 2) {
-        return StatusError(StatusCode::kInvalidArgument,
+        return StatusError(SC::kInvalidArgument,
                            "NTH_VALUE requires two arguments");
       }
       if (window_.args[1] != nullptr && IsStaticScalarExpr(window_.args[1])) {
@@ -1458,7 +1426,7 @@ class StreamingWindowAggState {
                 /*disallow_zero=*/true));
         nth_target_ = static_cast<size_t>(nth);
       } else {
-        return StatusError(StatusCode::kNotImplemented,
+        return StatusError(SC::kNotImplemented,
                            "Dynamic NTH_VALUE target on skewed partition "
                            "requires indexed frame resolution");
       }
@@ -1469,18 +1437,16 @@ class StreamingWindowAggState {
   void Reset() noexcept { s_ = AccState{}; }
 
   Status AddRow(const Row& row) {
-    ASSIGN_OR_RETURN(bool, keep,
-                     PassesWindowWhereFilter(window_.where_filter, row,
-                                             input_schema_, txn_));
-    if (!keep) {
+    bool skip = false;
+    Value v;
+    RETURN_IF_FAIL(EvalFilteredArg0(row, &skip, &v));
+    if (skip) {
       return Status::kSuccess;
     }
     ++s_.surviving_rows;
     if (count_star_ || window_.args.empty()) {
       return Status::kSuccess;
     }
-    ASSIGN_OR_RETURN(Value, v,
-                     EvalWindowExpr(window_.args[0], row, input_schema_, txn_));
     if (fn_ == "FIRST_VALUE" || fn_ == "LAST_VALUE" || fn_ == "NTH_VALUE") {
       if (window_.ignore_nulls && v.IsNull()) {
         return Status::kSuccess;
@@ -1501,12 +1467,9 @@ class StreamingWindowAggState {
       return Status::kSuccess;
     }
     ++s_.non_null_count;
-    if (auto handled = TryApplyInvertible(v, /*delta=*/1); handled.HasValue()) {
-      if (handled.Value()) {
-        return Status::kSuccess;
-      }
-    } else {
-      return handled.GetStatus();
+    ASSIGN_OR_RETURN(bool, handled, TryApplyInvertible(v, /*delta=*/1));
+    if (handled) {
+      return Status::kSuccess;
     }
     if (fn_ == "ANY_VALUE") {
       if (!s_.has_first) {
@@ -1520,7 +1483,7 @@ class StreamingWindowAggState {
     }
     if (fn_ == "MIN" || fn_ == "MAX") {
       if (v.IsArray()) {
-        return StatusError(StatusCode::kInvalidArgument,
+        return StatusError(SC::kInvalidArgument,
                            fn_ + " does not support ARRAY arguments");
       }
       if (IsNaNOrderKey(v)) {
@@ -1543,40 +1506,34 @@ class StreamingWindowAggState {
       return Status::kSuccess;
     }
     if (IsVarOrStddev(fn_)) {
-      if (v.type != ValueType::kDouble && v.type != ValueType::kInt64) {
-        return StatusError(StatusCode::kInvalidArgument,
+      if (v.type != VT::kDouble && v.type != VT::kInt64) {
+        return StatusError(SC::kInvalidArgument,
                            fn_ + " requires numeric arguments");
       }
       const double dv = NumericValueOf(v);
       if (!std::isfinite(dv)) {
         s_.welford_non_finite = true;
       } else if (!s_.welford_non_finite) {
-        const auto x = static_cast<platform::ExtendedFloat>(dv);
-        const platform::ExtendedFloat delta = x - s_.welford_mean;
-        s_.welford_mean +=
-            delta / static_cast<platform::ExtendedFloat>(s_.non_null_count);
+        const auto x = static_cast<ExtF>(dv);
+        const ExtF delta = x - s_.welford_mean;
+        s_.welford_mean += delta / static_cast<ExtF>(s_.non_null_count);
         s_.welford_m2 += delta * (x - s_.welford_mean);
       }
       return Status::kSuccess;
     }
-    return StatusError(StatusCode::kNotImplemented,
+    return StatusError(SC::kNotImplemented,
                        "Unsupported streaming window aggregate: " + fn_);
   }
 
   Status RemoveRow(const Row& row) {
-    ASSIGN_OR_RETURN(bool, keep,
-                     PassesWindowWhereFilter(window_.where_filter, row,
-                                             input_schema_, txn_));
-    if (!keep) {
+    bool skip = false;
+    Value v;
+    RETURN_IF_FAIL(EvalFilteredArg0(row, &skip, &v));
+    if (skip) {
       return Status::kSuccess;
     }
     --s_.surviving_rows;
-    if (count_star_ || window_.args.empty()) {
-      return Status::kSuccess;
-    }
-    ASSIGN_OR_RETURN(Value, v,
-                     EvalWindowExpr(window_.args[0], row, input_schema_, txn_));
-    if (v.IsNull()) {
+    if (count_star_ || window_.args.empty() || v.IsNull()) {
       return Status::kSuccess;
     }
     --s_.non_null_count;
@@ -1584,7 +1541,7 @@ class StreamingWindowAggState {
     if (handled) {
       return Status::kSuccess;
     }
-    return StatusError(StatusCode::kNotImplemented,
+    return StatusError(SC::kNotImplemented,
                        "Unsupported streaming window aggregate: " + fn_);
   }
 
@@ -1670,10 +1627,9 @@ class StreamingWindowAggState {
       if (s_.welford_non_finite) {
         return Value(std::numeric_limits<double>::quiet_NaN());
       }
-      const auto denom = static_cast<platform::ExtendedFloat>(
-          samp ? (s_.non_null_count - 1) : s_.non_null_count);
-      const platform::ExtendedFloat variance =
-          std::max<platform::ExtendedFloat>(0, s_.welford_m2) / denom;
+      const auto denom =
+          static_cast<ExtF>(samp ? (s_.non_null_count - 1) : s_.non_null_count);
+      const ExtF variance = std::max<ExtF>(0, s_.welford_m2) / denom;
       return Value(
           static_cast<double>(take_sqrt ? platform::Sqrt(variance) : variance));
     }
@@ -1711,8 +1667,8 @@ class StreamingWindowAggState {
     int64_t logical_trues{0};
     int64_t logical_falses{0};
     std::array<int32_t, 64> bit_ones{};
-    platform::ExtendedFloat welford_mean{0};
-    platform::ExtendedFloat welford_m2{0};
+    ExtF welford_mean{0};
+    ExtF welford_m2{0};
     bool welford_non_finite{false};
     bool any_double{false};
     bool any_numeric{false};
@@ -1722,6 +1678,24 @@ class StreamingWindowAggState {
     bool has_last{false};
     bool has_nth{false};
   };
+
+  Status EvalFilteredArg0(const Row& row, bool* skip, Value* val_out) const {
+    ASSIGN_OR_RETURN(bool, keep,
+                     PassesWindowWhereFilter(window_.where_filter, row,
+                                             input_schema_, txn_));
+    if (!keep) {
+      *skip = true;
+      return Status::kSuccess;
+    }
+    *skip = false;
+    if (count_star_ || window_.args.empty()) {
+      return Status::kSuccess;
+    }
+    ASSIGN_OR_RETURN(Value, v,
+                     EvalWindowExpr(window_.args[0], row, input_schema_, txn_));
+    *val_out = std::move(v);
+    return Status::kSuccess;
+  }
 
   [[nodiscard]] static bool IsVarOrStddev(const std::string& fn) noexcept {
     return fn == "VAR_POP" || fn == "VAR_SAMP" || fn == "VARIANCE" ||
@@ -1761,8 +1735,8 @@ class StreamingWindowAggState {
       return true;
     }
     if (fn_ == "BIT_AND" || fn_ == "BIT_OR" || fn_ == "BIT_XOR") {
-      if (v.type != ValueType::kInt64) {
-        return StatusError(StatusCode::kInvalidArgument,
+      if (v.type != VT::kInt64) {
+        return StatusError(SC::kInvalidArgument,
                            fn_ + " requires an integer argument");
       }
       if (v.IsUnsigned() && (delta > 0 || s_.bit_unsigned_count > 0)) {
@@ -1782,12 +1756,12 @@ class StreamingWindowAggState {
   }
 
   Status AddSumOrAvg(const Value& v) {
-    if (v.type != ValueType::kInt64 && v.type != ValueType::kDouble &&
-        v.type != ValueType::kNumeric) {
-      return StatusError(StatusCode::kInvalidArgument,
+    if (v.type != VT::kInt64 && v.type != VT::kDouble &&
+        v.type != VT::kNumeric) {
+      return StatusError(SC::kInvalidArgument,
                          fn_ + " requires a numeric argument");
     }
-    if (v.type == ValueType::kNumeric) {
+    if (v.type == VT::kNumeric) {
       if (s_.any_double ||
           (fn_ == "AVG" && s_.non_null_count > 1 && !s_.any_numeric)) {
         s_.double_sum += v.value.numeric_value.ToDouble();
@@ -1809,7 +1783,7 @@ class StreamingWindowAggState {
       }
       return AddNumericSum(v.value.numeric_value);
     }
-    if (v.type == ValueType::kDouble) {
+    if (v.type == VT::kDouble) {
       if (s_.any_numeric) {
         s_.double_sum += s_.numeric_sum.ToDouble();
         s_.numeric_sum = Numeric128::Zero(0);
@@ -1843,7 +1817,7 @@ class StreamingWindowAggState {
       const platform::Int128 next = prior + input;
       if (next < 0 || next > static_cast<platform::Int128>(
                                  std::numeric_limits<uint64_t>::max())) {
-        return StatusError(StatusCode::kIsInfinity, "uint64 overflow in SUM");
+        return StatusError(SC::kIsInfinity, "uint64 overflow in SUM");
       }
       s_.sum_is_uint64 = true;
       s_.uint_sum = static_cast<uint64_t>(next);
@@ -1851,7 +1825,7 @@ class StreamingWindowAggState {
       return Status::kSuccess;
     }
     if (__builtin_add_overflow(s_.int_sum, v.value.int_value, &s_.int_sum)) {
-      return StatusError(StatusCode::kIsInfinity, "integer overflow in " + fn_);
+      return StatusError(SC::kIsInfinity, "integer overflow in " + fn_);
     }
     return Status::kSuccess;
   }
@@ -1879,22 +1853,22 @@ class SlidingMinMax {
         input_schema_(input_schema),
         txn_(txn),
         is_min_(window.function == "MIN"),
-        max_bytes_(max_bytes),
-        grant_cache_(grant_cache) {}
+        tracker_{
+            .max_bytes = max_bytes,
+            .cache = grant_cache,
+            .err_code = SC::kMemoryLimitExceeded,
+            .oom_msg =
+                "Sliding window MIN/MAX state exceeds operator memory budget",
+        } {}
 
   ~SlidingMinMax() { Reset(); }
 
   void Reset() noexcept {
     q_.clear();
     nans_.clear();
-    if (grant_cache_ != nullptr && mem_bytes_ > 0) {
-      grant_cache_->Release(mem_bytes_);
-    }
-    mem_bytes_ = 0;
+    tracker_.ReleaseAll();
   }
 
-  // Feeds the frame row at absolute index `pos`, mirroring
-  // StreamingWindowAggState::AddRow's filter / NULL / NaN handling.
   Status Push(uint64_t pos, const Row& row) {
     ASSIGN_OR_RETURN(bool, keep,
                      PassesWindowWhereFilter(window_.where_filter, row,
@@ -1908,7 +1882,7 @@ class SlidingMinMax {
       return Status::kSuccess;
     }
     if (v.IsArray()) {
-      return StatusError(StatusCode::kInvalidArgument,
+      return StatusError(SC::kInvalidArgument,
                          std::string(is_min_ ? "MIN" : "MAX") +
                              " does not support ARRAY arguments");
     }
@@ -1922,26 +1896,23 @@ class SlidingMinMax {
       if (!better) {
         break;
       }
-      ReleaseBytes(q_.back().bytes);
+      tracker_.Release(q_.back().bytes);
       q_.pop_back();
     }
     return PushEntry(q_, pos, std::move(v));
   }
 
   void ExpireBefore(uint64_t lo) noexcept {
-    while (!q_.empty() && q_.front().pos < lo) {
-      ReleaseBytes(q_.front().bytes);
-      q_.pop_front();
-    }
-    while (!nans_.empty() && nans_.front().pos < lo) {
-      ReleaseBytes(nans_.front().bytes);
-      nans_.pop_front();
-    }
+    auto expire = [&](std::deque<Entry>& dq) {
+      while (!dq.empty() && dq.front().pos < lo) {
+        tracker_.Release(dq.front().bytes);
+        dq.pop_front();
+      }
+    };
+    expire(q_);
+    expire(nans_);
   }
 
-  // Matches StreamingWindowAggState::Result() for MIN/MAX: the FIRST NaN in
-  // the frame wins (a later NaN never replaces an existing best NaN), then
-  // the best value, then NULL for an all-NULL/empty frame.
   [[nodiscard]] Value Result() const {
     if (!nans_.empty()) {
       return nans_.front().v;
@@ -1958,41 +1929,15 @@ class SlidingMinMax {
 
   Status PushEntry(std::deque<Entry>& dst, uint64_t pos, Value v) {
     const size_t eb = sizeof(Entry) + EstimateValueMemoryBytes(v);
-    RETURN_IF_FAIL(ReserveBytes(eb));
-    return RunAllocSafeWithRollback(
-        [&]() -> Status {
-          dst.push_back(Entry{.pos = pos, .v = std::move(v), .bytes = eb});
-          return Status::kSuccess;
-        },
-        [&]() { ReleaseBytes(eb); });
-  }
-
-  Status ReserveBytes(size_t eb) {
-    if (WillAddExceed(mem_bytes_, eb, max_bytes_) ||
-        (grant_cache_ != nullptr && !grant_cache_->Reserve(eb))) {
-      return StatusError(
-          StatusCode::kMemoryLimitExceeded,
-          "Sliding window MIN/MAX state exceeds operator memory budget");
-    }
-    mem_bytes_ += eb;
-    return Status::kSuccess;
-  }
-
-  void ReleaseBytes(size_t eb) noexcept {
-    const size_t actual = std::min(mem_bytes_, eb);
-    mem_bytes_ -= actual;
-    if (grant_cache_ != nullptr && actual > 0) {
-      grant_cache_->Release(actual);
-    }
+    return tracker_.PushBack(
+        &dst, Entry{.pos = pos, .v = std::move(v), .bytes = eb}, eb);
   }
 
   const WindowFunctionCallExpression& window_;
   const Schema& input_schema_;
   TransactionContext* txn_;
   bool is_min_;
-  size_t max_bytes_{0};
-  QueryMemoryGrant::LocalBatchCache* grant_cache_{nullptr};
-  size_t mem_bytes_{0};
+  BoundedGrantTracker tracker_;
   std::deque<Entry> q_;
   std::deque<Entry> nans_;
 };
@@ -2010,11 +1955,11 @@ class SlidingMinMax {
 
 [[nodiscard]] std::string ElementSqlTypeForWindowArray(const Value& value) {
   switch (value.type) {
-    case ValueType::kInt64:
+    case VT::kInt64:
       return value.IsUnsigned() ? "UINT64" : "INT64";
-    case ValueType::kVarChar:
+    case VT::kVarChar:
       return value.IsInterval() ? "INTERVAL" : "STRING";
-    case ValueType::kArray:
+    case VT::kArray:
       return "ARRAY<" + value.ArrayElementSqlType() + ">";
     default:
       return std::string(ElementSqlTypeName(value.type));
@@ -2043,17 +1988,17 @@ class SlidingMinMax {
       const Column col = relational_detail::ProjectionExpressionColumn(
           "", window.args[0], input_schema);
       switch (col.Type()) {
-        case ValueType::kInt64:
+        case VT::kInt64:
           return col.IsUnsigned() ? "UINT64" : "INT64";
-        case ValueType::kDouble:
+        case VT::kDouble:
           return "FLOAT64";
-        case ValueType::kVarChar:
+        case VT::kVarChar:
           if (col.IsInterval()) {
             return "INTERVAL";
           }
           return col.GetTextDomain() == TextDomain::kTimestamp ? "TIMESTAMP"
                                                                : "STRING";
-        case ValueType::kArray:
+        case VT::kArray:
           return "ARRAY<INT64>";
         default: {
           if (const std::string_view sql_name = ElementSqlTypeName(col.Type());
@@ -2072,7 +2017,7 @@ void AppendStringAggText(const Value& element, std::string* out) {
   if (element.IsNull()) {
     return;
   }
-  if (element.type == ValueType::kVarChar) {
+  if (element.type == VT::kVarChar) {
     out->append(element.value.varchar_value);
   } else {
     out->append(element.AsString());
@@ -2082,7 +2027,7 @@ void AppendStringAggText(const Value& element, std::string* out) {
 Status ValidateStringAggDelimiter(const Value& delim, bool has_secondary_arg,
                                   std::string* out) {
   if (!delim.IsNull()) {
-    if (delim.type == ValueType::kVarChar) {
+    if (delim.type == VT::kVarChar) {
       *out = std::string(delim.value.varchar_value);
     } else {
       *out = delim.AsString();
@@ -2090,7 +2035,7 @@ Status ValidateStringAggDelimiter(const Value& delim, bool has_secondary_arg,
     return Status::kSuccess;
   }
   if (has_secondary_arg) {
-    return StatusError(StatusCode::kInvalidArgument,
+    return StatusError(SC::kInvalidArgument,
                        "STRING_AGG delimiter must not be NULL");
   }
   *out = ",";
@@ -2109,24 +2054,24 @@ Status ValidateStringAggDelimiter(const Value& delim, bool has_secondary_arg,
                            (next_cap - old_cap - 1) * sizeof(Value));
 }
 
-Status ChargeCollectionBudget(
-    bool is_string_agg, size_t budget_bytes, size_t add_bytes,
-    size_t* charged_bytes,
-    std::optional<QueryMemoryGrant::LocalBatchCache>* cache) {
-  if (add_bytes == 0) {
-    return Status::kSuccess;
+template <typename ChargeFn>
+Status AppendStringAggPiece(const Value& val, const std::string& delim,
+                            ChargeFn&& charge_bytes, std::string* out,
+                            size_t* count) {
+  std::string piece;
+  if (val.type != VT::kVarChar) {
+    piece = val.AsString();
   }
-  const size_t next = SaturatingAddSize(*charged_bytes, add_bytes);
-  if (next > budget_bytes ||
-      (cache->has_value() && !(*cache)->Reserve(add_bytes))) {
-    return StatusError(StatusCode::kTooBigData,
-                       is_string_agg
-                           ? "STRING_AGG window result exceeds operator "
-                             "memory budget"
-                           : "ARRAY_AGG window result exceeds operator "
-                             "memory budget");
+  const std::string_view text = val.type == VT::kVarChar
+                                    ? val.value.varchar_value
+                                    : std::string_view(piece);
+  const size_t sep_bytes = *count > 0 ? delim.size() : 0;
+  RETURN_IF_FAIL(charge_bytes(SaturatingAddSize(sep_bytes, text.size())));
+  if (*count > 0) {
+    out->append(delim);
   }
-  *charged_bytes = next;
+  out->append(text);
+  ++(*count);
   return Status::kSuccess;
 }
 
@@ -2152,6 +2097,15 @@ class CollectionWindowAggState {
     if (grant != nullptr) {
       grant_cache_.emplace(grant, ComputeOocGrantRefillBytes(budget_bytes_));
     }
+    tracker_ = BoundedGrantTracker{
+        .max_bytes = budget_bytes_,
+        .cache = grant_cache_.has_value() ? &*grant_cache_ : nullptr,
+        .err_code = SC::kTooBigData,
+        .oom_msg =
+            is_string_agg_
+                ? "STRING_AGG window result exceeds operator memory budget"
+                : "ARRAY_AGG window result exceeds operator memory budget",
+    };
     inner_orders_.reserve(window_.inner_order_by.size());
     for (const WindowOrderTerm& term : window_.inner_order_by) {
       inner_orders_.emplace_back(term.ascending, term.nulls_first,
@@ -2251,22 +2205,10 @@ class CollectionWindowAggState {
 
     switch (storage_mode_) {
       case StorageMode::kDirectString: {
-        std::string piece;
-        if (val.type != ValueType::kVarChar) {
-          piece = val.AsString();
-        }
-        const std::string_view text = val.type == ValueType::kVarChar
-                                          ? val.value.varchar_value
-                                          : std::string_view(piece);
-        const size_t sep_bytes =
-            direct_str_count_ > 0 ? resolved_direct_delim_.size() : 0;
-        RETURN_IF_FAIL(ChargeDelta(SaturatingAddSize(sep_bytes, text.size())));
-        if (direct_str_count_ > 0) {
-          direct_str_.append(resolved_direct_delim_);
-        }
-        direct_str_.append(text);
-        ++direct_str_count_;
-        return Status::kSuccess;
+        return AppendStringAggPiece(
+            val, resolved_direct_delim_,
+            [this](size_t bytes) { return ChargeDelta(bytes); }, &direct_str_,
+            &direct_str_count_);
       }
       case StorageMode::kDirectArray: {
         RETURN_IF_FAIL(ChargeDelta(ArrayPushGrowthBytes(direct_arr_, val)));
@@ -2494,25 +2436,10 @@ class CollectionWindowAggState {
     return bytes;
   }
 
-  Status ChargeDelta(size_t add_bytes) {
-    return ChargeCollectionBudget(is_string_agg_, budget_bytes_, add_bytes,
-                                  &charged_bytes_, &grant_cache_);
-  }
+  Status ChargeDelta(size_t add_bytes) { return tracker_.Reserve(add_bytes); }
 
   Status AdjustDelta(size_t old_bytes, size_t new_bytes) {
-    if (new_bytes > old_bytes) {
-      return ChargeDelta(new_bytes - old_bytes);
-    }
-    ReleaseDelta(old_bytes - new_bytes);
-    return Status::kSuccess;
-  }
-
-  void ReleaseDelta(size_t sub_bytes) noexcept {
-    const size_t rel = std::min(sub_bytes, charged_bytes_);
-    charged_bytes_ -= rel;
-    if (grant_cache_.has_value() && rel > 0) {
-      grant_cache_->Release(rel);
-    }
+    return tracker_.Adjust(old_bytes, new_bytes);
   }
 
   template <typename Range, typename GetVal>
@@ -2530,7 +2457,7 @@ class CollectionWindowAggState {
         AppendStringAggText(get_val(items[i]), &out);
         if (out.size() > budget_bytes_) {
           return StatusError(
-              StatusCode::kTooBigData,
+              SC::kTooBigData,
               "STRING_AGG window result exceeds operator memory budget");
         }
       }
@@ -2564,7 +2491,7 @@ class CollectionWindowAggState {
   bool reverse_order_{false};
   size_t budget_bytes_{0};
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
-  size_t charged_bytes_{0};
+  BoundedGrantTracker tracker_;
   StorageMode storage_mode_{StorageMode::kGeneral};
   std::vector<SortKeyOrder> inner_orders_;
   uint64_t next_seq_{0};
@@ -2622,7 +2549,7 @@ class SkewCallStream {
     minmax_.reset();
     ClearSliceRows();
     window_deque_.clear();
-    deque_bytes_ = 0;
+    deque_tracker_.ReleaseAll();
     if (deque_grant_cache_.has_value()) {
       deque_grant_cache_->ReleaseAll();
       deque_grant_cache_.reset();
@@ -2640,6 +2567,22 @@ class SkewCallStream {
       deque_grant_cache_.emplace(grant_,
                                  ComputeOocGrantRefillBytes(budget_bytes_));
     }
+    const size_t half_cap =
+        std::max<size_t>(kMinWindowMemBudget, budget_bytes_ / 2);
+    QueryMemoryGrant::LocalBatchCache* cache_ptr =
+        deque_grant_cache_.has_value() ? &*deque_grant_cache_ : nullptr;
+    deque_tracker_ = BoundedGrantTracker{
+        .max_bytes = half_cap,
+        .cache = cache_ptr,
+        .err_code = SC::kMemoryLimitExceeded,
+        .oom_msg = "Sliding window frame width exceeds operator memory budget",
+    };
+    slice_tracker_ = BoundedGrantTracker{
+        .max_bytes = half_cap,
+        .cache = cache_ptr,
+        .err_code = SC::kMemoryLimitExceeded,
+        .oom_msg = "Sliding window frame slice exceeds operator memory budget",
+    };
     if (total_rows_ == 0) {
       return SetConstant(Value());
     }
@@ -2661,77 +2604,22 @@ class SkewCallStream {
         return SetConstant(Value(1.0));
       }
       mode_ = Mode::kCumeDist;
-      return OpenRowReader(&peer_reader_);
+      return OpenPeerGroupCursor();
     }
     if (fn == "NTILE") {
-      if (call_.args.empty()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "NTILE requires an argument");
-      }
-      Row first_row;
-      ASSIGN_OR_RETURN(bool, got, cur_reader_.Next(&first_row));
-      if (!got) {
-        return Status::kSuccess;
-      }
-      ASSIGN_OR_RETURN(
-          Value, bv,
-          EvalWindowExpr(call_.args[0], first_row, input_schema_, txn_));
-      ASSIGN_OR_RETURN(
-          int64_t, buckets,
-          ValidateIntOffsetValue(
-              bv,
-              "The N value (number of buckets) for the NTILE function must not "
-              "be NULL",
-              "NTILE requires an integer bucket count",
-              "The N value (number of buckets) for the NTILE function must be "
-              "positive",
-              /*disallow_zero=*/true));
-      ntile_base_ = total_rows_ / static_cast<uint64_t>(buckets);
-      ntile_extra_ = total_rows_ % static_cast<uint64_t>(buckets);
-      ntile_bucket_ = 0;
-      ntile_left_in_bucket_ = 0;
-      buffered_first_row_ = std::move(first_row);
-      mode_ = Mode::kNtile;
-      return Status::kSuccess;
+      return InitNtile();
     }
     if (fn == "LAG" || fn == "LEAD") {
-      const bool is_lead = (fn == "LEAD");
-      if (call_.args.empty()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           fn + " requires at least one argument");
-      }
-      if (call_.args.size() > 1 && !IsStaticScalarExpr(call_.args[1])) {
-        lag_lead_dynamic_ = true;
-        RETURN_IF_FAIL(OpenIndexedReader(&indexed_reader_));
-        mode_ = is_lead ? Mode::kLead : Mode::kLag;
-        return Status::kSuccess;
-      }
-      int64_t off = 1;
-      if (call_.args.size() > 1) {
-        ASSIGN_OR_RETURN(int64_t, parsed_off,
-                         ParseLagLeadOffset(call_.args[1], is_lead));
-        off = parsed_off;
-      }
-      lag_lead_offset_ = static_cast<uint64_t>(off);
-      mode_ = is_lead ? Mode::kLead : Mode::kLag;
-      if (lag_lead_offset_ < total_rows_ && (is_lead || lag_lead_offset_ > 0)) {
-        RETURN_IF_FAIL(OpenRowReader(&peer_reader_));
-        if (is_lead) {
-          uint64_t skipped = 0;
-          RETURN_IF_FAIL(
-              AdvanceReaderTo(peer_reader_.get(), &skipped, lag_lead_offset_));
-        }
-      }
-      return Status::kSuccess;
+      return InitLagLead(fn == "LEAD");
     }
 
     const bool is_whole_partition =
         (!call_.has_frame && call_.order_by.empty()) ||
         (call_.has_frame &&
-         call_.frame_start.type == WindowFrameBoundType::kUnboundedPreceding &&
-         call_.frame_end.type == WindowFrameBoundType::kUnboundedFollowing);
+         call_.frame_start.type == WFB::kUnboundedPreceding &&
+         call_.frame_end.type == WFB::kUnboundedFollowing);
     const bool dynamic_nth = IsDynamicNthCall(call_);
-    const bool no_excl = (call_.exclusion == WindowFrameExclusion::kNone);
+    const bool no_excl = (call_.exclusion == WFE::kNone);
 
     if (is_whole_partition && no_excl && !call_.distinct &&
         StreamingWindowAggState::SupportsStreaming(call_) && !dynamic_nth) {
@@ -2751,159 +2639,39 @@ class SkewCallStream {
     const bool is_default_range_prefix =
         !call_.has_frame && !call_.order_by.empty();
     const bool is_explicit_unbounded_start =
-        call_.has_frame &&
-        call_.frame_start.type == WindowFrameBoundType::kUnboundedPreceding;
+        call_.has_frame && call_.frame_start.type == WFB::kUnboundedPreceding;
     const bool use_streaming_prefix =
         !call_.distinct && StreamingWindowAggState::SupportsStreaming(call_) &&
         !dynamic_nth;
     const bool use_collection_prefix = IsCollectionWindowAgg(call_);
     if ((is_default_range_prefix || is_explicit_unbounded_start) && no_excl &&
         (use_streaming_prefix || use_collection_prefix)) {
-      if (use_collection_prefix) {
-        prefix_collection_agg_ = std::make_unique<CollectionWindowAggState>(
-            call_, input_schema_, txn_, budget_bytes_, grant_,
-            /*reverse_order=*/false);
-      } else {
-        prefix_agg_ = std::make_unique<StreamingWindowAggState>(
-            call_, input_schema_, txn_);
-        RETURN_IF_FAIL(prefix_agg_->InitNthConstant());
-      }
-      if (is_default_range_prefix ||
-          ((call_.frame_unit == WindowFrameUnit::kRange ||
-            call_.frame_unit == WindowFrameUnit::kGroups) &&
-           call_.frame_end.type == WindowFrameBoundType::kCurrentRow)) {
-        if (call_.has_frame && call_.frame_unit == WindowFrameUnit::kGroups &&
-            call_.order_by.empty()) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "GROUPS frame requires an ORDER BY key");
-        }
-        if (order_slots_.empty()) {
-          if (use_collection_prefix) {
-            prefix_collection_agg_.reset();
-            ASSIGN_OR_RETURN(Value, res, EvalWholePartitionCollectionAgg());
-            return SetConstant(std::move(res));
-          }
-          RETURN_IF_FAIL(ScanAllRows(
-              [&](const Row& r) { return prefix_agg_->AddRow(r); }));
-          return SetConstant(prefix_agg_->Result());
-        }
-        RETURN_IF_FAIL(OpenRowReader(&peer_reader_));
-        mode_ = Mode::kPrefixRangePeer;
+      ASSIGN_OR_RETURN(
+          bool, handled_prefix,
+          InitPrefixMode(is_default_range_prefix, use_collection_prefix));
+      if (handled_prefix) {
         return Status::kSuccess;
-      }
-      if (call_.frame_unit == WindowFrameUnit::kRows) {
-        const WindowFrameBoundType end_t = call_.frame_end.type;
-        if (end_t == WindowFrameBoundType::kCurrentRow) {
-          mode_ = Mode::kPrefixRowsCurrent;
-          return Status::kSuccess;
-        }
-        if (end_t == WindowFrameBoundType::kOffsetPreceding ||
-            end_t == WindowFrameBoundType::kOffsetFollowing) {
-          ASSIGN_OR_RETURN(int64_t, off,
-                           ParseRowsFrameOffset(call_.frame_end.offset));
-          lag_lead_offset_ = static_cast<uint64_t>(off);
-          RETURN_IF_FAIL(OpenRowReader(&peer_reader_));
-          if (end_t == WindowFrameBoundType::kOffsetFollowing) {
-            Row ahead;
-            for (uint64_t i = 0; i < lag_lead_offset_ && i < total_rows_; ++i) {
-              ASSIGN_OR_RETURN(bool, got, peer_reader_->Next(&ahead));
-              if (!got) {
-                break;
-              }
-              RETURN_IF_FAIL(AddPrefixRow(ahead));
-              ++hi_pos_;
-            }
-            mode_ = Mode::kPrefixRowsFollowing;
-          } else {
-            mode_ = Mode::kPrefixRowsPreceding;
-          }
-          return Status::kSuccess;
-        }
       }
       prefix_agg_.reset();
       prefix_collection_agg_.reset();
     }
 
-    if (call_.has_frame &&
-        call_.frame_end.type == WindowFrameBoundType::kUnboundedFollowing &&
+    if (call_.has_frame && call_.frame_end.type == WFB::kUnboundedFollowing &&
         no_excl) {
-      if (call_.frame_unit == WindowFrameUnit::kRows &&
-          StreamingWindowAggState::SupportsInvertibleSubtract(call_)) {
-        ASSIGN_OR_RETURN(int64_t, start_delta,
-                         ParseRowsDelta(call_.frame_start, /*is_start=*/true));
-        if (call_.frame_start.type ==
-            WindowFrameBoundType::kUnboundedPreceding) {
-          start_delta = 0;
-        }
-        prefix_agg_ = std::make_unique<StreamingWindowAggState>(
-            call_, input_schema_, txn_);
-        SegmentRowReader scan(store_, seg_id_, ReaderBufBytes());
-        RETURN_IF_FAIL(scan.Open());
-        RETURN_IF_FAIL(OpenRowReader(&peer_reader_));
-        const uint64_t skip_rows =
-            start_delta > 0
-                ? std::min<uint64_t>(static_cast<uint64_t>(start_delta),
-                                     total_rows_)
-                : 0;
-        Row r;
-        for (uint64_t idx = 0; idx < skip_rows; ++idx) {
-          ASSIGN_OR_RETURN(bool, got_scan, scan.Next(&r));
-          if (!got_scan) {
-            break;
-          }
-          ASSIGN_OR_RETURN(bool, got_peer, peer_reader_->Next(&r));
-          if (!got_peer) {
-            break;
-          }
-          ++lo_pos_;
-        }
-        while (true) {
-          ASSIGN_OR_RETURN(bool, got, scan.Next(&r));
-          if (!got) {
-            break;
-          }
-          RETURN_IF_FAIL(prefix_agg_->AddRow(r));
-        }
-        sliding_start_delta_ = start_delta;
-        mode_ = Mode::kSuffixInvertibleRows;
+      ASSIGN_OR_RETURN(bool, handled_suffix, InitSuffixMode());
+      if (handled_suffix) {
         return Status::kSuccess;
-      }
-      if (IsCollectionWindowAgg(call_)) {
-        if (call_.frame_unit == WindowFrameUnit::kRows &&
-            call_.frame_start.type !=
-                WindowFrameBoundType::kUnboundedFollowing) {
-          ASSIGN_OR_RETURN(
-              int64_t, start_delta,
-              ParseRowsDelta(call_.frame_start, /*is_start=*/true));
-          RETURN_IF_FAIL(
-              RunSuffixCollectionAgg(/*range_peer=*/false, start_delta));
-          mode_ = Mode::kSuffixMaterialized;
-          return Status::kSuccess;
-        }
-        if ((call_.frame_unit == WindowFrameUnit::kRange ||
-             call_.frame_unit == WindowFrameUnit::kGroups) &&
-            call_.frame_start.type == WindowFrameBoundType::kCurrentRow) {
-          if (order_slots_.empty()) {
-            ASSIGN_OR_RETURN(Value, res, EvalWholePartitionCollectionAgg());
-            return SetConstant(std::move(res));
-          }
-          RETURN_IF_FAIL(RunSuffixCollectionAgg(/*range_peer=*/true, 0));
-          mode_ = Mode::kSuffixMaterialized;
-          return Status::kSuccess;
-        }
       }
     }
 
-    if (dynamic_nth &&
-        ((!call_.has_frame && is_whole_partition) ||
-         (call_.has_frame && call_.frame_unit == WindowFrameUnit::kRows))) {
+    if (dynamic_nth && ((!call_.has_frame && is_whole_partition) ||
+                        (call_.has_frame && call_.frame_unit == WFU::kRows))) {
       if (is_whole_partition) {
         sliding_start_delta_ = std::numeric_limits<int64_t>::min() / 2;
         sliding_end_delta_ = std::numeric_limits<int64_t>::max() / 2;
       } else {
-        if (call_.frame_start.type ==
-                WindowFrameBoundType::kUnboundedFollowing ||
-            call_.frame_end.type == WindowFrameBoundType::kUnboundedPreceding) {
+        if (call_.frame_start.type == WFB::kUnboundedFollowing ||
+            call_.frame_end.type == WFB::kUnboundedPreceding) {
           return SetConstant(Value());
         }
         ASSIGN_OR_RETURN(int64_t, sd, ParseRowsDelta(call_.frame_start, true));
@@ -2917,9 +2685,9 @@ class SkewCallStream {
       return Status::kSuccess;
     }
 
-    if (call_.has_frame && call_.frame_unit == WindowFrameUnit::kRows &&
-        call_.frame_start.type != WindowFrameBoundType::kUnboundedFollowing &&
-        call_.frame_end.type != WindowFrameBoundType::kUnboundedPreceding) {
+    if (call_.has_frame && call_.frame_unit == WFU::kRows &&
+        call_.frame_start.type != WFB::kUnboundedFollowing &&
+        call_.frame_end.type != WFB::kUnboundedPreceding) {
       ASSIGN_OR_RETURN(int64_t, sd, ParseRowsDelta(call_.frame_start, true));
       ASSIGN_OR_RETURN(int64_t, ed, ParseRowsDelta(call_.frame_end, false));
       sliding_start_delta_ = sd;
@@ -2933,84 +2701,16 @@ class SkewCallStream {
       }
     }
 
-    if (!call_.has_frame || call_.frame_unit == WindowFrameUnit::kRange) {
-      const WindowFrameBound start_b =
-          call_.has_frame
-              ? call_.frame_start
-              : WindowFrameBound{
-                    .type = WindowFrameBoundType::kUnboundedPreceding,
-                    .offset = nullptr};
-      const WindowFrameBound end_b =
-          call_.has_frame
-              ? call_.frame_end
-              : WindowFrameBound{
-                    .type = call_.order_by.empty()
-                                ? WindowFrameBoundType::kUnboundedFollowing
-                                : WindowFrameBoundType::kCurrentRow,
-                    .offset = nullptr};
-      auto is_off = [](WindowFrameBoundType t) {
-        return t == WindowFrameBoundType::kOffsetPreceding ||
-               t == WindowFrameBoundType::kOffsetFollowing;
-      };
-      if ((is_off(start_b.type) || is_off(end_b.type)) &&
-          order_slots_.size() != 1) {
-        return StatusError(
-            StatusCode::kInvalidArgument,
-            "RANGE with offset requires a single ORDER BY expression");
-      }
-      ASSIGN_OR_RETURN(RangeBoundSpec, sspec,
-                       ParseRangeBoundSpec(start_b, txn_));
-      ASSIGN_OR_RETURN(RangeBoundSpec, espec, ParseRangeBoundSpec(end_b, txn_));
-      const bool asc =
-          call_.order_by.empty() ? true : call_.order_by[0].ascending;
-      const bool nulls_first =
-          call_.order_by.empty() ? asc
-                                 : call_.order_by[0].nulls_first.value_or(asc);
-      range_scanner_ = std::make_unique<RangeFrameScanner>(
-          store_, seg_id_, total_rows_, order_slots_, asc, nulls_first, sspec,
-          espec, ReaderBufBytes());
-      RETURN_IF_FAIL(range_scanner_->Open());
-      ASSIGN_OR_RETURN(bool, ok,
-                       InitSlidingMode(dynamic_nth, /*is_range=*/true,
-                                       /*require_streamable=*/true));
-      if (ok) {
-        return Status::kSuccess;
-      }
-    }
-
-    if (call_.has_frame && call_.frame_unit == WindowFrameUnit::kGroups) {
-      if (call_.order_by.empty()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "GROUPS frame requires an ORDER BY key");
-      }
-      if (call_.frame_start.type == WindowFrameBoundType::kUnboundedFollowing) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "Window frame start cannot be UNBOUNDED FOLLOWING");
-      }
-      if (call_.frame_end.type == WindowFrameBoundType::kUnboundedPreceding) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "Window frame end cannot be UNBOUNDED PRECEDING");
-      }
-      ASSIGN_OR_RETURN(
-          GroupsBoundSpec, sspec,
-          ParseGroupsBoundSpec(call_.frame_start, txn_, total_rows_));
-      ASSIGN_OR_RETURN(
-          GroupsBoundSpec, espec,
-          ParseGroupsBoundSpec(call_.frame_end, txn_, total_rows_));
-      groups_scanner_ = std::make_unique<GroupsFrameScanner>(
-          store_, seg_id_, total_rows_, order_slots_, sspec, espec,
-          ReaderBufBytes());
-      RETURN_IF_FAIL(groups_scanner_->Open());
-      ASSIGN_OR_RETURN(bool, ok,
-                       InitSlidingMode(dynamic_nth, /*is_range=*/true,
-                                       /*require_streamable=*/true));
+    if (!call_.has_frame || call_.frame_unit == WFU::kRange ||
+        call_.frame_unit == WFU::kGroups) {
+      ASSIGN_OR_RETURN(bool, ok, InitRangeOrGroupsMode(dynamic_nth));
       if (ok) {
         return Status::kSuccess;
       }
     }
 
     return StatusError(
-        StatusCode::kMemoryLimitExceeded,
+        SC::kMemoryLimitExceeded,
         "Skewed single partition overflowed operator memory budget for "
         "non-streaming window function: " +
             call_.function);
@@ -3067,10 +2767,11 @@ class SkewCallStream {
         const bool is_cume = (mode_ == Mode::kCumeDist);
         if (k_ >= cume_peer_end_rows_read_) {
           ASSIGN_OR_RETURN(uint64_t, count_in_group,
-                           ConsumeNextPeerGroup([&](const Row& pr) -> Status {
-                             return is_cume ? Status::kSuccess
-                                            : AddPrefixRow(pr);
-                           }));
+                           peer_group_cursor_->NextGroup(
+                               nullptr, nullptr, [&](const Row& pr) -> Status {
+                                 return is_cume ? Status::kSuccess
+                                                : AddPrefixRow(pr);
+                               }));
           cume_peer_end_rows_read_ = k_ + count_in_group;
           if (!is_cume) {
             ASSIGN_OR_RETURN(Value, res, PrefixResult());
@@ -3217,6 +2918,265 @@ class SkewCallStream {
   }
 
  private:
+  Status OpenPeerGroupCursor() {
+    peer_group_cursor_ = std::make_unique<PeerGroupCursor>(
+        store_, seg_id_, ReaderBufBytes(), order_slots_);
+    return peer_group_cursor_->Open();
+  }
+
+  Status InitNtile() {
+    if (call_.args.empty()) {
+      return StatusError(SC::kInvalidArgument, "NTILE requires an argument");
+    }
+    Row first_row;
+    ASSIGN_OR_RETURN(bool, got, cur_reader_.Next(&first_row));
+    if (!got) {
+      return Status::kSuccess;
+    }
+    ASSIGN_OR_RETURN(
+        Value, bv,
+        EvalWindowExpr(call_.args[0], first_row, input_schema_, txn_));
+    ASSIGN_OR_RETURN(
+        int64_t, buckets,
+        ValidateIntOffsetValue(
+            bv,
+            "The N value (number of buckets) for the NTILE function must not "
+            "be NULL",
+            "NTILE requires an integer bucket count",
+            "The N value (number of buckets) for the NTILE function must be "
+            "positive",
+            /*disallow_zero=*/true));
+    ntile_base_ = total_rows_ / static_cast<uint64_t>(buckets);
+    ntile_extra_ = total_rows_ % static_cast<uint64_t>(buckets);
+    ntile_bucket_ = 0;
+    ntile_left_in_bucket_ = 0;
+    buffered_first_row_ = std::move(first_row);
+    mode_ = Mode::kNtile;
+    return Status::kSuccess;
+  }
+
+  Status InitLagLead(bool is_lead) {
+    if (call_.args.empty()) {
+      return StatusError(SC::kInvalidArgument,
+                         call_.function + " requires at least one argument");
+    }
+    mode_ = is_lead ? Mode::kLead : Mode::kLag;
+    if (call_.args.size() > 1 && !IsStaticScalarExpr(call_.args[1])) {
+      lag_lead_dynamic_ = true;
+      return OpenIndexedReader(&indexed_reader_);
+    }
+    int64_t off = 1;
+    if (call_.args.size() > 1) {
+      ASSIGN_OR_RETURN(int64_t, parsed_off,
+                       ParseLagLeadOffset(call_.args[1], is_lead));
+      off = parsed_off;
+    }
+    lag_lead_offset_ = static_cast<uint64_t>(off);
+    if (lag_lead_offset_ < total_rows_ && (is_lead || lag_lead_offset_ > 0)) {
+      RETURN_IF_FAIL(OpenRowReader(&peer_reader_));
+      if (is_lead) {
+        uint64_t skipped = 0;
+        RETURN_IF_FAIL(
+            AdvanceReaderTo(peer_reader_.get(), &skipped, lag_lead_offset_));
+      }
+    }
+    return Status::kSuccess;
+  }
+
+  StatusOr<bool> InitPrefixMode(bool is_default_range_prefix,
+                                bool use_collection_prefix) {
+    if (use_collection_prefix) {
+      prefix_collection_agg_ = std::make_unique<CollectionWindowAggState>(
+          call_, input_schema_, txn_, budget_bytes_, grant_,
+          /*reverse_order=*/false);
+    } else {
+      prefix_agg_ =
+          std::make_unique<StreamingWindowAggState>(call_, input_schema_, txn_);
+      RETURN_IF_FAIL(prefix_agg_->InitNthConstant());
+    }
+    if (is_default_range_prefix || ((call_.frame_unit == WFU::kRange ||
+                                     call_.frame_unit == WFU::kGroups) &&
+                                    call_.frame_end.type == WFB::kCurrentRow)) {
+      if (call_.has_frame && call_.frame_unit == WFU::kGroups &&
+          call_.order_by.empty()) {
+        return StatusError(SC::kInvalidArgument,
+                           "GROUPS frame requires an ORDER BY key");
+      }
+      if (order_slots_.empty()) {
+        if (use_collection_prefix) {
+          prefix_collection_agg_.reset();
+          ASSIGN_OR_RETURN(Value, res, EvalWholePartitionCollectionAgg());
+          RETURN_IF_FAIL(SetConstant(std::move(res)));
+          return true;
+        }
+        RETURN_IF_FAIL(
+            ScanAllRows([&](const Row& r) { return prefix_agg_->AddRow(r); }));
+        RETURN_IF_FAIL(SetConstant(prefix_agg_->Result()));
+        return true;
+      }
+      RETURN_IF_FAIL(OpenPeerGroupCursor());
+      mode_ = Mode::kPrefixRangePeer;
+      return true;
+    }
+    if (call_.frame_unit == WFU::kRows) {
+      const WindowFrameBoundType end_t = call_.frame_end.type;
+      if (end_t == WFB::kCurrentRow) {
+        mode_ = Mode::kPrefixRowsCurrent;
+        return true;
+      }
+      if (end_t == WFB::kOffsetPreceding || end_t == WFB::kOffsetFollowing) {
+        ASSIGN_OR_RETURN(int64_t, off,
+                         ParseRowsFrameOffset(call_.frame_end.offset));
+        lag_lead_offset_ = static_cast<uint64_t>(off);
+        RETURN_IF_FAIL(OpenRowReader(&peer_reader_));
+        if (end_t == WFB::kOffsetFollowing) {
+          Row ahead;
+          for (uint64_t i = 0; i < lag_lead_offset_ && i < total_rows_; ++i) {
+            ASSIGN_OR_RETURN(bool, got, peer_reader_->Next(&ahead));
+            if (!got) {
+              break;
+            }
+            RETURN_IF_FAIL(AddPrefixRow(ahead));
+            ++hi_pos_;
+          }
+          mode_ = Mode::kPrefixRowsFollowing;
+        } else {
+          mode_ = Mode::kPrefixRowsPreceding;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  StatusOr<bool> InitSuffixMode() {
+    if (call_.frame_unit == WFU::kRows &&
+        StreamingWindowAggState::SupportsInvertibleSubtract(call_)) {
+      ASSIGN_OR_RETURN(int64_t, start_delta,
+                       ParseRowsDelta(call_.frame_start, /*is_start=*/true));
+      if (call_.frame_start.type == WFB::kUnboundedPreceding) {
+        start_delta = 0;
+      }
+      prefix_agg_ =
+          std::make_unique<StreamingWindowAggState>(call_, input_schema_, txn_);
+      SegmentRowReader scan(store_, seg_id_, ReaderBufBytes());
+      RETURN_IF_FAIL(scan.Open());
+      RETURN_IF_FAIL(OpenRowReader(&peer_reader_));
+      const uint64_t skip_rows =
+          start_delta > 0 ? std::min<uint64_t>(
+                                static_cast<uint64_t>(start_delta), total_rows_)
+                          : 0;
+      Row r;
+      for (uint64_t idx = 0; idx < skip_rows; ++idx) {
+        ASSIGN_OR_RETURN(bool, got_scan, scan.Next(&r));
+        if (!got_scan) {
+          break;
+        }
+        ASSIGN_OR_RETURN(bool, got_peer, peer_reader_->Next(&r));
+        if (!got_peer) {
+          break;
+        }
+        ++lo_pos_;
+      }
+      while (true) {
+        ASSIGN_OR_RETURN(bool, got, scan.Next(&r));
+        if (!got) {
+          break;
+        }
+        RETURN_IF_FAIL(prefix_agg_->AddRow(r));
+      }
+      sliding_start_delta_ = start_delta;
+      mode_ = Mode::kSuffixInvertibleRows;
+      return true;
+    }
+    if (IsCollectionWindowAgg(call_)) {
+      if (call_.frame_unit == WFU::kRows &&
+          call_.frame_start.type != WFB::kUnboundedFollowing) {
+        ASSIGN_OR_RETURN(int64_t, start_delta,
+                         ParseRowsDelta(call_.frame_start, /*is_start=*/true));
+        RETURN_IF_FAIL(
+            RunSuffixCollectionAgg(/*range_peer=*/false, start_delta));
+        mode_ = Mode::kSuffixMaterialized;
+        return true;
+      }
+      if ((call_.frame_unit == WFU::kRange ||
+           call_.frame_unit == WFU::kGroups) &&
+          call_.frame_start.type == WFB::kCurrentRow) {
+        if (order_slots_.empty()) {
+          ASSIGN_OR_RETURN(Value, res, EvalWholePartitionCollectionAgg());
+          RETURN_IF_FAIL(SetConstant(std::move(res)));
+          return true;
+        }
+        RETURN_IF_FAIL(RunSuffixCollectionAgg(/*range_peer=*/true, 0));
+        mode_ = Mode::kSuffixMaterialized;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  StatusOr<bool> InitRangeOrGroupsMode(bool dynamic_nth) {
+    if (!call_.has_frame || call_.frame_unit == WFU::kRange) {
+      const WindowFrameBound start_b =
+          call_.has_frame ? call_.frame_start
+                          : WindowFrameBound{.type = WFB::kUnboundedPreceding,
+                                             .offset = nullptr};
+      const WindowFrameBound end_b =
+          call_.has_frame
+              ? call_.frame_end
+              : WindowFrameBound{.type = call_.order_by.empty()
+                                             ? WFB::kUnboundedFollowing
+                                             : WFB::kCurrentRow,
+                                 .offset = nullptr};
+      auto is_off = [](WindowFrameBoundType t) {
+        return t == WFB::kOffsetPreceding || t == WFB::kOffsetFollowing;
+      };
+      if ((is_off(start_b.type) || is_off(end_b.type)) &&
+          order_slots_.size() != 1) {
+        return StatusError(
+            SC::kInvalidArgument,
+            "RANGE with offset requires a single ORDER BY expression");
+      }
+      ASSIGN_OR_RETURN(RangeBoundSpec, sspec,
+                       ParseRangeBoundSpec(start_b, txn_));
+      ASSIGN_OR_RETURN(RangeBoundSpec, espec, ParseRangeBoundSpec(end_b, txn_));
+      const bool asc =
+          call_.order_by.empty() ? true : call_.order_by[0].ascending;
+      const bool nulls_first =
+          call_.order_by.empty() ? asc
+                                 : call_.order_by[0].nulls_first.value_or(asc);
+      range_scanner_ = std::make_unique<RangeFrameScanner>(
+          store_, seg_id_, total_rows_, order_slots_, asc, nulls_first, sspec,
+          espec, ReaderBufBytes());
+      RETURN_IF_FAIL(range_scanner_->Open());
+      return InitSlidingMode(dynamic_nth, /*is_range=*/true,
+                             /*require_streamable=*/true);
+    }
+    if (call_.order_by.empty()) {
+      return StatusError(SC::kInvalidArgument,
+                         "GROUPS frame requires an ORDER BY key");
+    }
+    if (call_.frame_start.type == WFB::kUnboundedFollowing) {
+      return StatusError(SC::kInvalidArgument,
+                         "Window frame start cannot be UNBOUNDED FOLLOWING");
+    }
+    if (call_.frame_end.type == WFB::kUnboundedPreceding) {
+      return StatusError(SC::kInvalidArgument,
+                         "Window frame end cannot be UNBOUNDED PRECEDING");
+    }
+    ASSIGN_OR_RETURN(
+        GroupsBoundSpec, sspec,
+        ParseGroupsBoundSpec(call_.frame_start, txn_, total_rows_));
+    ASSIGN_OR_RETURN(GroupsBoundSpec, espec,
+                     ParseGroupsBoundSpec(call_.frame_end, txn_, total_rows_));
+    groups_scanner_ = std::make_unique<GroupsFrameScanner>(
+        store_, seg_id_, total_rows_, order_slots_, sspec, espec,
+        ReaderBufBytes());
+    RETURN_IF_FAIL(groups_scanner_->Open());
+    return InitSlidingMode(dynamic_nth, /*is_range=*/true,
+                           /*require_streamable=*/true);
+  }
+
   [[nodiscard]] size_t ReaderBufBytes() const noexcept {
     return std::max<size_t>(4096, budget_bytes_ / 4);
   }
@@ -3273,32 +3233,52 @@ class SkewCallStream {
   [[nodiscard]] StatusOr<int64_t> ParseRowsDelta(const WindowFrameBound& b,
                                                  bool is_start) const {
     switch (b.type) {
-      case WindowFrameBoundType::kCurrentRow:
+      case WFB::kCurrentRow:
         return int64_t{0};
-      case WindowFrameBoundType::kOffsetPreceding: {
+      case WFB::kOffsetPreceding: {
         ASSIGN_OR_RETURN(int64_t, off, ParseRowsFrameOffset(b.offset));
         return -off;
       }
-      case WindowFrameBoundType::kOffsetFollowing:
+      case WFB::kOffsetFollowing:
         return ParseRowsFrameOffset(b.offset);
-      case WindowFrameBoundType::kUnboundedPreceding:
+      case WFB::kUnboundedPreceding:
         return is_start ? std::numeric_limits<int64_t>::min() / 2 : 0;
-      case WindowFrameBoundType::kUnboundedFollowing:
+      case WFB::kUnboundedFollowing:
         return is_start ? 0 : std::numeric_limits<int64_t>::max() / 2;
     }
     return int64_t{0};
   }
 
-  [[nodiscard]] StatusOr<int64_t> ParseLagLeadOffset(const Expression& expr,
-                                                     bool is_lead) const {
-    return ParseConstantIntOffset(
-        expr, txn_,
+  [[nodiscard]] ExternalSorter MakeSingleAscSorter() const {
+    return MakeSorter({OocSortKey{.column_index = 0,
+                                  .ascending = true,
+                                  .nulls_first = true,
+                                  .collation = Collation::kNone}});
+  }
+
+  [[nodiscard]] StatusOr<int64_t> ValidateLagLeadOffsetVal(const Value& ov,
+                                                           bool is_lead) const {
+    return ValidateIntOffsetValue(
+        ov,
         is_lead ? "The offset to the function LEAD must not be null"
                 : "The offset to the function LAG must not be null",
         is_lead ? "The offset to the function LEAD must be an integer"
                 : "The offset to the function LAG must be an integer",
         is_lead ? "The offset to the function LEAD must not be negative"
                 : "The offset to the function LAG must not be negative");
+  }
+
+  [[nodiscard]] StatusOr<int64_t> ParseLagLeadOffset(const Expression& expr,
+                                                     bool is_lead) const {
+    if (!expr || (expr->Type() != TypeTag::kConstantValue &&
+                  !IsStaticScalarExpr(expr))) {
+      return StatusError(
+          SC::kInvalidArgument,
+          is_lead ? "The offset to the function LEAD must be an integer"
+                  : "The offset to the function LAG must be an integer");
+    }
+    ASSIGN_OR_RETURN(Value, v, EvalStaticWindowExpr(expr, txn_));
+    return ValidateLagLeadOffsetVal(v, is_lead);
   }
 
   StatusOr<bool> InitSlidingMode(bool allow_dynamic_nth, bool is_range,
@@ -3309,7 +3289,7 @@ class SkewCallStream {
       mode_ = Mode::kDynamicNthRange;
       return true;
     }
-    if (call_.exclusion == WindowFrameExclusion::kNone && !call_.distinct &&
+    if (call_.exclusion == WFE::kNone && !call_.distinct &&
         StreamingWindowAggState::SupportsInvertibleSubtract(call_)) {
       prefix_agg_ =
           std::make_unique<StreamingWindowAggState>(call_, input_schema_, txn_);
@@ -3323,8 +3303,8 @@ class SkewCallStream {
     }
     if (!require_streamable ||
         StreamingWindowAggState::SupportsStreaming(call_) ||
-        call_.frame_start.type != WindowFrameBoundType::kUnboundedPreceding ||
-        call_.frame_end.type != WindowFrameBoundType::kUnboundedFollowing) {
+        call_.frame_start.type != WFB::kUnboundedPreceding ||
+        call_.frame_end.type != WFB::kUnboundedFollowing) {
       RETURN_IF_FAIL(OpenRowReader(&peer_reader_));
       deque_lo_ = 0;
       deque_hi_loaded_ = 0;
@@ -3340,11 +3320,7 @@ class SkewCallStream {
       return SetConstant(Value());
     }
     const bool is_disc = (call_.function == "PERCENTILE_DISC");
-    ExternalSorter sorter =
-        MakeSorter({OocSortKey{.column_index = 0,
-                               .ascending = true,
-                               .nulls_first = true,
-                               .collation = Collation::kNone}});
+    ExternalSorter sorter = MakeSingleAscSorter();
     Row first_row;
     uint64_t null_count = 0;
     uint64_t non_null_count = 0;
@@ -3354,17 +3330,15 @@ class SkewCallStream {
         return Status::kSuccess;
       }
       std::optional<double> parsed;
-      if (v.type == ValueType::kVarChar && !v.IsInterval()) {
+      if (v.type == VT::kVarChar && !v.IsInterval()) {
         double candidate = 0.0;
         if (ParseStrictDouble(v.AsStringView(), &candidate)) {
           parsed = candidate;
         }
       }
-      if (!is_disc && v.type != ValueType::kInt64 &&
-          v.type != ValueType::kDouble && v.type != ValueType::kNumeric &&
-          !parsed.has_value()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "numeric value required");
+      if (!is_disc && v.type != VT::kInt64 && v.type != VT::kDouble &&
+          v.type != VT::kNumeric && !parsed.has_value()) {
+        return StatusError(SC::kInvalidArgument, "numeric value required");
       }
       Value sort_key = parsed.has_value() ? Value(*parsed) : v;
       Value parsed_val = parsed.has_value() ? Value(*parsed) : Value();
@@ -3385,20 +3359,19 @@ class SkewCallStream {
       return SetConstant(Value());
     }
     double p = 0.0;
-    if (p_value.type == ValueType::kDouble ||
-        p_value.type == ValueType::kNumeric ||
-        p_value.type == ValueType::kInt64) {
+    if (p_value.type == VT::kDouble || p_value.type == VT::kNumeric ||
+        p_value.type == VT::kInt64) {
       p = NumericValueOf(p_value);
-    } else if (p_value.type == ValueType::kVarChar) {
+    } else if (p_value.type == VT::kVarChar) {
       if (!ParseStrictDouble(p_value.AsStringView(), &p)) {
         return SetConstant(Value());
       }
     } else {
-      return StatusError(StatusCode::kInvalidArgument,
+      return StatusError(SC::kInvalidArgument,
                          "PERCENTILE argument must be numeric");
     }
     if (!std::isfinite(p) || p < 0.0 || p > 1.0) {
-      return StatusError(StatusCode::kInvalidArgument,
+      return StatusError(SC::kInvalidArgument,
                          "PERCENTILE argument must be between 0 and 1");
     }
     double rank = 0.0;
@@ -3452,9 +3425,8 @@ class SkewCallStream {
       if (lo_val.IsNull()) {
         return SetConstant(Value());
       }
-      if (lo_val.type == ValueType::kInt64 ||
-          lo_val.type == ValueType::kDouble ||
-          lo_val.type == ValueType::kNumeric) {
+      if (lo_val.type == VT::kInt64 || lo_val.type == VT::kDouble ||
+          lo_val.type == VT::kNumeric) {
         return SetConstant(Value(NumericValueOf(lo_val)));
       }
       return SetConstant(std::move(lo_val));
@@ -3507,26 +3479,24 @@ class SkewCallStream {
         Value, n_value,
         EvalWindowExpr(call_.args[1], first_row, input_schema_, txn_));
     if (n_value.IsNull()) {
-      return StatusError(StatusCode::kInvalidArgument,
+      return StatusError(SC::kInvalidArgument,
                          "Null number of quantiles is not supported");
     }
     int64_t num = -1;
-    if (n_value.type == ValueType::kInt64) {
+    if (n_value.type == VT::kInt64) {
       num = n_value.value.int_value;
-    } else if (n_value.type == ValueType::kDouble) {
+    } else if (n_value.type == VT::kDouble) {
       const double d = n_value.value.double_value;
       if (std::isnan(d) || d < 1.0 || d > 100000.0) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "Invalid number of quantiles");
+        return StatusError(SC::kInvalidArgument, "Invalid number of quantiles");
       }
       num = static_cast<int64_t>(d);
     } else {
-      return StatusError(StatusCode::kInvalidArgument,
+      return StatusError(SC::kInvalidArgument,
                          "APPROX_QUANTILES requires an integer count");
     }
     if (num <= 0 || num > 100000) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "Invalid number of quantiles");
+      return StatusError(SC::kInvalidArgument, "Invalid number of quantiles");
     }
     RETURN_IF_FAIL(sorter.Finish());
     std::vector<uint64_t> targets;
@@ -3556,40 +3526,6 @@ class SkewCallStream {
     return SetConstant(Value::Array(std::move(quantiles), elem_type));
   }
 
-  template <typename OnRow>
-  StatusOr<uint64_t> ConsumeNextPeerGroup(OnRow&& on_row) {
-    if (!peer_lookahead_valid_) {
-      ASSIGN_OR_RETURN(bool, pok, peer_reader_->Next(&peer_lookahead_row_));
-      if (!pok) {
-        return uint64_t{0};
-      }
-      peer_lookahead_keys_ = ExtractKeys(peer_lookahead_row_, order_slots_);
-      peer_lookahead_valid_ = true;
-    }
-    const std::vector<Value> group_keys = peer_lookahead_keys_;
-    RETURN_IF_FAIL(on_row(peer_lookahead_row_));
-    uint64_t count_in_group = 1;
-    peer_lookahead_valid_ = false;
-    while (true) {
-      Row nxt;
-      ASSIGN_OR_RETURN(bool, pok, peer_reader_->Next(&nxt));
-      if (!pok) {
-        break;
-      }
-      std::vector<Value> nxt_keys = ExtractKeys(nxt, order_slots_);
-      if (SamePartitionTuple(group_keys, nxt_keys)) {
-        RETURN_IF_FAIL(on_row(nxt));
-        ++count_in_group;
-      } else {
-        peer_lookahead_row_ = std::move(nxt);
-        peer_lookahead_keys_ = std::move(nxt_keys);
-        peer_lookahead_valid_ = true;
-        break;
-      }
-    }
-    return count_in_group;
-  }
-
   Status EvalDefaultOrNull(const Row& row, Value* val_out) const {
     if (call_.args.size() > 2) {
       ASSIGN_OR_RETURN(Value, defv,
@@ -3607,16 +3543,8 @@ class SkewCallStream {
       ASSIGN_OR_RETURN(
           Value, ov,
           EvalWindowExpr(call_.args[1], cur_row, input_schema_, txn_));
-      ASSIGN_OR_RETURN(
-          int64_t, off_signed,
-          ValidateIntOffsetValue(
-              ov,
-              is_lead ? "The offset to the function LEAD must not be null"
-                      : "The offset to the function LAG must not be null",
-              is_lead ? "The offset to the function LEAD must be an integer"
-                      : "The offset to the function LAG must be an integer",
-              is_lead ? "The offset to the function LEAD must not be negative"
-                      : "The offset to the function LAG must not be negative"));
+      ASSIGN_OR_RETURN(int64_t, off_signed,
+                       ValidateLagLeadOffsetVal(ov, is_lead));
       off = static_cast<uint64_t>(off_signed);
     }
     if (off == 0) {
@@ -3670,7 +3598,7 @@ class SkewCallStream {
     // sum stays a subset of the next frame (avoids transient INT64 overflow).
     while (lo_pos_ < target_lo) {
       if ((lo_pos_ & 4095U) == 0) {
-        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        RETURN_IF_FAIL(CheckOocCancel(nullptr));
       }
       Row r;
       ASSIGN_OR_RETURN(bool, lok, lo_reader_->Next(&r));
@@ -3697,7 +3625,7 @@ class SkewCallStream {
                           uint64_t target_hi, uint64_t eff_lo, uint64_t eff_hi,
                           Value* val_out) {
     const bool direct_streaming =
-        call_.exclusion == WindowFrameExclusion::kNone && !call_.distinct &&
+        call_.exclusion == WFE::kNone && !call_.distinct &&
         StreamingWindowAggState::SupportsStreaming(call_) &&
         !IsDynamicNthCall(call_);
     if (direct_streaming && !minmax_.has_value() &&
@@ -3742,7 +3670,7 @@ class SkewCallStream {
     size_t frame_iter = 0;
     for (uint64_t idx = target_lo; idx <= target_hi; ++idx) {
       if ((frame_iter++ & 4095U) == 0) {
-        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        RETURN_IF_FAIL(CheckOocCancel(nullptr));
       }
       const auto d = static_cast<size_t>(idx - deque_lo_);
       if (d < window_deque_.size()) {
@@ -3782,7 +3710,7 @@ class SkewCallStream {
       return Status::kSuccess;
     }
     if (!call_.ignore_nulls && call_.where_filter == nullptr &&
-        call_.exclusion == WindowFrameExclusion::kNone) {
+        call_.exclusion == WFE::kNone) {
       if (nth - 1 <= hi - lo) {
         Row src;
         RETURN_IF_FAIL(indexed_reader_->ReadAt(lo + (nth - 1), &src));
@@ -3802,17 +3730,16 @@ class SkewCallStream {
     for (uint64_t p = lo; p <= hi; ++p) {
       Row cand;
       RETURN_IF_FAIL(indexed_reader_->ReadAt(p, &cand));
-      if (call_.exclusion != WindowFrameExclusion::kNone) {
+      if (call_.exclusion != WFE::kNone) {
         bool excluded = false;
-        if (call_.exclusion == WindowFrameExclusion::kCurrentRow) {
+        if (call_.exclusion == WFE::kCurrentRow) {
           excluded = (p == k_);
         } else {
           const bool peer = call_.order_by.empty() ||
                             SamePartitionTuple(cur_order_keys,
                                                ExtractKeys(cand, order_slots_));
-          excluded = (call_.exclusion == WindowFrameExclusion::kGroup)
-                         ? peer
-                         : (peer && p != k_);
+          excluded =
+              (call_.exclusion == WFE::kGroup) ? peer : (peer && p != k_);
         }
         if (excluded) {
           continue;
@@ -3856,7 +3783,7 @@ class SkewCallStream {
     int64_t seq = 0;
     RETURN_IF_FAIL(ScanAllRows([&](const Row& r) -> Status {
       if ((seq & 4095) == 0) {
-        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        RETURN_IF_FAIL(CheckOocCancel(nullptr));
       }
       if (first) {
         *first_row = r;
@@ -3971,9 +3898,7 @@ class SkewCallStream {
   int64_t dense_rank_{0};
 
   // Lookahead peer group state (CUME_DIST & prefix RANGE):
-  bool peer_lookahead_valid_{false};
-  Row peer_lookahead_row_;
-  std::vector<Value> peer_lookahead_keys_;
+  std::unique_ptr<PeerGroupCursor> peer_group_cursor_;
   uint64_t cume_peer_end_rows_read_{0};
   Value group_cached_val_;
 
@@ -4001,12 +3926,12 @@ class SkewCallStream {
   int64_t sliding_end_delta_{0};
 
   std::deque<Row> window_deque_;
-  size_t deque_bytes_{0};
+  BoundedGrantTracker deque_tracker_;
   uint64_t deque_lo_{0};
   uint64_t deque_hi_loaded_{0};
   std::vector<Row> slice_rows_;
   size_t slice_head_{0};
-  size_t slice_bytes_{0};
+  BoundedGrantTracker slice_tracker_;
   uint64_t slice_rows_lo_{0};
   uint64_t slice_rows_hi_{0};
   bool slice_rows_valid_{false};
@@ -4055,11 +3980,16 @@ class SkewCallStream {
     if (grant_ != nullptr) {
       out_cache.emplace(grant_, ComputeOocGrantRefillBytes(budget_bytes_));
     }
-    size_t out_charged = 0;
-    auto charge_out = [&](size_t add_bytes) -> Status {
-      return ChargeCollectionBudget(is_string_agg, budget_bytes_, add_bytes,
-                                    &out_charged, &out_cache);
+    BoundedGrantTracker out_tracker{
+        .max_bytes = budget_bytes_,
+        .cache = out_cache.has_value() ? &*out_cache : nullptr,
+        .err_code = SC::kTooBigData,
+        .oom_msg =
+            is_string_agg
+                ? "STRING_AGG window result exceeds operator memory budget"
+                : "ARRAY_AGG window result exceeds operator memory budget",
     };
+
     auto make_inner_order_keys = [&](size_t first_key_col, size_t seq_col) {
       std::vector<OocSortKey> keys;
       keys.reserve(call_.inner_order_by.size() + 1);
@@ -4088,8 +4018,8 @@ class SkewCallStream {
                                                 .nulls_first = true,
                                                 .collation = Collation::kNone}};
     };
-    const auto append_order_keys = [&](const Row& r,
-                                       std::vector<Value>* dst) -> Status {
+    auto append_order_keys = [&](const Row& r,
+                                 std::vector<Value>* dst) -> Status {
       for (const WindowOrderTerm& term : call_.inner_order_by) {
         ASSIGN_OR_RETURN(
             Value, k, EvalWindowExpr(term.expression, r, input_schema_, txn_));
@@ -4098,43 +4028,24 @@ class SkewCallStream {
       }
       return Status::kSuccess;
     };
-    auto append_string_val = [&](const Value& v, std::string_view delim,
-                                 std::string* out, size_t* count) -> Status {
-      std::string piece;
-      if (v.type != ValueType::kVarChar) {
-        piece = v.AsString();
-      }
-      const std::string_view text =
-          v.type == ValueType::kVarChar ? v.value.varchar_value : piece;
-      const size_t sep_bytes = *count > 0 ? delim.size() : 0;
-      RETURN_IF_FAIL(charge_out(SaturatingAddSize(sep_bytes, text.size())));
-      if (*count > 0) {
-        out->append(delim);
-      }
-      out->append(text);
-      ++(*count);
-      return Status::kSuccess;
-    };
-    auto drain_dedup_restore_string =
-        [&](ExternalSorter* canon_sorter,
-            std::string_view resolved_delim) -> StatusOr<Value> {
-      ExternalSorter restored = MakeSorter({OocSortKey{
-          .column_index = 0, .ascending = true, .nulls_first = true}});
-      RETURN_IF_FAIL(DedupSortedByCanon(canon_sorter, [&](Row&& sr) {
-        return restored.AddRow(Row({std::move(sr[1]), std::move(sr[2])}));
-      }));
-      RETURN_IF_FAIL(restored.Finish());
-      std::string out;
-      size_t count = 0;
-      Row sr;
-      while (true) {
-        ASSIGN_OR_RETURN(bool, got, restored.NextRow(&sr));
-        if (!got) {
-          break;
+    auto scan_filtered = [&](auto&& on_item) -> Status {
+      return ScanAllRows([&](const Row& r) -> Status {
+        ASSIGN_OR_RETURN(bool, keep,
+                         PassesWindowWhereFilter(call_.where_filter, r,
+                                                 input_schema_, txn_));
+        if (!keep) {
+          return Status::kSuccess;
         }
-        RETURN_IF_FAIL(append_string_val(sr[1], resolved_delim, &out, &count));
-      }
-      return count == 0 ? Value() : Value(std::move(out));
+        ASSIGN_OR_RETURN(Value, val,
+                         EvalWindowExpr(call_.args[0], r, input_schema_, txn_));
+        Value delim;
+        if (has_delim_arg) {
+          ASSIGN_OR_RETURN(
+              Value, d, EvalWindowExpr(call_.args[1], r, input_schema_, txn_));
+          delim = std::move(d);
+        }
+        return on_item(r, std::move(val), std::move(delim));
+      });
     };
 
     if (is_string_agg) {
@@ -4148,76 +4059,71 @@ class SkewCallStream {
         return ValidateStringAggDelimiter(delim, has_delim_arg,
                                           &resolved_delim);
       };
-      int64_t seq = 0;
-      auto scan_string_rows = [&](auto&& on_item) -> Status {
-        return ScanAllRows([&](const Row& r) -> Status {
-          ASSIGN_OR_RETURN(bool, keep,
-                           PassesWindowWhereFilter(call_.where_filter, r,
-                                                   input_schema_, txn_));
-          if (!keep) {
-            return Status::kSuccess;
-          }
-          ASSIGN_OR_RETURN(
-              Value, val,
-              EvalWindowExpr(call_.args[0], r, input_schema_, txn_));
-          Value delim;
-          if (has_delim_arg) {
-            ASSIGN_OR_RETURN(
-                Value, d,
-                EvalWindowExpr(call_.args[1], r, input_schema_, txn_));
-            delim = std::move(d);
-          }
-          return on_item(r, std::move(val), std::move(delim));
-        });
+      auto append_str = [&](const Value& v, std::string* out,
+                            size_t* count) -> Status {
+        return AppendStringAggPiece(
+            v, resolved_delim,
+            [&](size_t bytes) { return out_tracker.Reserve(bytes); }, out,
+            count);
       };
-      if (has_order) {
-        ExternalSorter sorter1 = MakeSorter(make_inner_order_keys(3, 2));
-        RETURN_IF_FAIL(scan_string_rows(
-            [&](const Row& r, Value val, Value delim) -> Status {
-              std::vector<Value> row_vals;
-              row_vals.reserve(3 + call_.inner_order_by.size());
-              row_vals.push_back(std::move(val));
-              row_vals.push_back(std::move(delim));
-              row_vals.emplace_back(seq++);
-              RETURN_IF_FAIL(append_order_keys(r, &row_vals));
-              return sorter1.AddRow(Row(std::move(row_vals)));
+      auto drain_dedup_restore_string =
+          [&](ExternalSorter* canon_sorter) -> StatusOr<Value> {
+        ExternalSorter restored = MakeSorter({OocSortKey{
+            .column_index = 0, .ascending = true, .nulls_first = true}});
+        RETURN_IF_FAIL(DedupSortedByCanon(canon_sorter, [&](Row&& sr) {
+          return restored.AddRow(Row({std::move(sr[1]), std::move(sr[2])}));
+        }));
+        RETURN_IF_FAIL(restored.Finish());
+        std::string out;
+        size_t count = 0;
+        Row sr;
+        while (true) {
+          ASSIGN_OR_RETURN(bool, got, restored.NextRow(&sr));
+          if (!got) {
+            break;
+          }
+          RETURN_IF_FAIL(append_str(sr[1], &out, &count));
+        }
+        return count == 0 ? Value() : Value(std::move(out));
+      };
+
+      int64_t seq = 0;
+      if (!has_order) {
+        ExternalSorter sorter1 = MakeSorter(canon_seq_keys());
+        RETURN_IF_FAIL(scan_filtered(
+            [&](const Row& /*r*/, Value val, const Value& delim) -> Status {
+              RETURN_IF_FAIL(capture_delim(delim));
+              const int64_t cur_seq = seq++;
+              if (val.IsNull()) {
+                return Status::kSuccess;
+              }
+              Value canon = relational_detail::CanonicalDistinctValue(val);
+              return sorter1.AddRow(
+                  Row({std::move(canon), Value(cur_seq), std::move(val)}));
             }));
         RETURN_IF_FAIL(sorter1.Finish());
-        if (has_limit && limit == 0) {
-          return Value();
-        }
-        if (!call_.distinct || has_limit) {
-          std::string out;
-          size_t count = 0;
-          relational_detail::DistinctValueSet seen;
-          Row sr;
-          while (true) {
-            ASSIGN_OR_RETURN(bool, got, sorter1.NextRow(&sr));
-            if (!got) {
-              break;
-            }
-            RETURN_IF_FAIL(capture_delim(sr[1]));
-            if (sr[0].IsNull()) {
-              continue;
-            }
-            if (call_.distinct) {
-              Value canon = relational_detail::CanonicalDistinctValue(sr[0]);
-              if (seen.contains(canon)) {
-                continue;
-              }
-              RETURN_IF_FAIL(charge_out(EstimateValueMemoryBytes(canon)));
-              seen.insert(std::move(canon));
-            }
-            RETURN_IF_FAIL(
-                append_string_val(sr[0], resolved_delim, &out, &count));
-            if (has_limit && count >= limit) {
-              break;
-            }
-          }
-          return count == 0 ? Value() : Value(std::move(out));
-        }
-        ExternalSorter sorter2 = MakeSorter(canon_seq_keys());
-        int64_t order_rank = 0;
+        return drain_dedup_restore_string(&sorter1);
+      }
+
+      ExternalSorter sorter1 = MakeSorter(make_inner_order_keys(3, 2));
+      RETURN_IF_FAIL(
+          scan_filtered([&](const Row& r, Value val, Value delim) -> Status {
+            std::vector<Value> row_vals;
+            row_vals.reserve(3 + call_.inner_order_by.size());
+            row_vals.push_back(std::move(val));
+            row_vals.push_back(std::move(delim));
+            row_vals.emplace_back(seq++);
+            RETURN_IF_FAIL(append_order_keys(r, &row_vals));
+            return sorter1.AddRow(Row(std::move(row_vals)));
+          }));
+      RETURN_IF_FAIL(sorter1.Finish());
+      if (has_limit && limit == 0) {
+        return Value();
+      }
+      if (!call_.distinct || has_limit) {
+        std::string out;
+        size_t count = 0;
+        relational_detail::DistinctValueSet seen;
         Row sr;
         while (true) {
           ASSIGN_OR_RETURN(bool, got, sorter1.NextRow(&sr));
@@ -4225,30 +4131,42 @@ class SkewCallStream {
             break;
           }
           RETURN_IF_FAIL(capture_delim(sr[1]));
-          if (!sr[0].IsNull()) {
+          if (sr[0].IsNull()) {
+            continue;
+          }
+          if (call_.distinct) {
             Value canon = relational_detail::CanonicalDistinctValue(sr[0]);
-            RETURN_IF_FAIL(sorter2.AddRow(Row(
-                {std::move(canon), Value(order_rank++), std::move(sr[0])})));
+            if (seen.contains(canon)) {
+              continue;
+            }
+            RETURN_IF_FAIL(
+                out_tracker.Reserve(EstimateValueMemoryBytes(canon)));
+            seen.insert(std::move(canon));
+          }
+          RETURN_IF_FAIL(append_str(sr[0], &out, &count));
+          if (has_limit && count >= limit) {
+            break;
           }
         }
-        RETURN_IF_FAIL(sorter2.Finish());
-        return drain_dedup_restore_string(&sorter2, resolved_delim);
+        return count == 0 ? Value() : Value(std::move(out));
       }
-
-      ExternalSorter sorter1 = MakeSorter(canon_seq_keys());
-      RETURN_IF_FAIL(scan_string_rows(
-          [&](const Row& /*r*/, Value val, const Value& delim) -> Status {
-            RETURN_IF_FAIL(capture_delim(delim));
-            const int64_t cur_seq = seq++;
-            if (val.IsNull()) {
-              return Status::kSuccess;
-            }
-            Value canon = relational_detail::CanonicalDistinctValue(val);
-            return sorter1.AddRow(
-                Row({std::move(canon), Value(cur_seq), std::move(val)}));
-          }));
-      RETURN_IF_FAIL(sorter1.Finish());
-      return drain_dedup_restore_string(&sorter1, resolved_delim);
+      ExternalSorter sorter2 = MakeSorter(canon_seq_keys());
+      int64_t order_rank = 0;
+      Row sr;
+      while (true) {
+        ASSIGN_OR_RETURN(bool, got, sorter1.NextRow(&sr));
+        if (!got) {
+          break;
+        }
+        RETURN_IF_FAIL(capture_delim(sr[1]));
+        if (!sr[0].IsNull()) {
+          Value canon = relational_detail::CanonicalDistinctValue(sr[0]);
+          RETURN_IF_FAIL(sorter2.AddRow(
+              Row({std::move(canon), Value(order_rank++), std::move(sr[0])})));
+        }
+      }
+      RETURN_IF_FAIL(sorter2.Finish());
+      return drain_dedup_restore_string(&sorter2);
     }
 
     auto drain_array_sorter = [&](ExternalSorter* sorter) -> StatusOr<Value> {
@@ -4259,7 +4177,7 @@ class SkewCallStream {
         if (!got) {
           break;
         }
-        RETURN_IF_FAIL(charge_out(ArrayPushGrowthBytes(elems, sr[0])));
+        RETURN_IF_FAIL(out_tracker.Reserve(ArrayPushGrowthBytes(elems, sr[0])));
         elems.push_back(std::move(sr[0]));
       }
       if (elems.empty()) {
@@ -4274,31 +4192,25 @@ class SkewCallStream {
     ExternalSorter sorter1 =
         MakeSorter(distinct ? canon_seq_keys() : make_inner_order_keys(2, 1));
     int64_t seq = 0;
-    RETURN_IF_FAIL(ScanAllRows([&](const Row& r) -> Status {
-      ASSIGN_OR_RETURN(
-          bool, keep,
-          PassesWindowWhereFilter(call_.where_filter, r, input_schema_, txn_));
-      if (!keep) {
-        return Status::kSuccess;
-      }
-      ASSIGN_OR_RETURN(Value, val,
-                       EvalWindowExpr(call_.args[0], r, input_schema_, txn_));
-      std::vector<Value> row_vals;
-      row_vals.reserve((distinct ? 3 : 2) + call_.inner_order_by.size());
-      if (distinct) {
-        row_vals.push_back(relational_detail::CanonicalDistinctValue(val));
-        row_vals.emplace_back(seq++);
-        row_vals.push_back(std::move(val));
-      } else {
-        row_vals.push_back(std::move(val));
-        row_vals.emplace_back(seq++);
-      }
-      RETURN_IF_FAIL(append_order_keys(r, &row_vals));
-      if (call_.ignore_nulls && row_vals[distinct ? 2 : 0].IsNull()) {
-        return Status::kSuccess;
-      }
-      return sorter1.AddRow(Row(std::move(row_vals)));
-    }));
+    RETURN_IF_FAIL(scan_filtered(
+        [&](const Row& r, Value val, const Value& /*delim*/) -> Status {
+          if (call_.ignore_nulls && val.IsNull()) {
+            return Status::kSuccess;
+          }
+          std::vector<Value> row_vals;
+          row_vals.reserve((distinct ? 3 : 2) + call_.inner_order_by.size());
+          if (distinct) {
+            row_vals.push_back(relational_detail::CanonicalDistinctValue(val));
+          } else {
+            row_vals.push_back(std::move(val));
+          }
+          row_vals.emplace_back(seq++);
+          if (distinct) {
+            row_vals.push_back(std::move(val));
+          }
+          RETURN_IF_FAIL(append_order_keys(r, &row_vals));
+          return sorter1.AddRow(Row(std::move(row_vals)));
+        }));
     RETURN_IF_FAIL(sorter1.Finish());
     if (!distinct) {
       return drain_array_sorter(&sorter1);
@@ -4396,7 +4308,7 @@ class SkewCallStream {
     Row skip;
     while (*pos < target) {
       if (check_timeout && (*pos & 4095U) == 0) {
-        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        RETURN_IF_FAIL(CheckOocCancel(nullptr));
       }
       ASSIGN_OR_RETURN(bool, ok, reader->Next(&skip));
       if (!ok) {
@@ -4404,36 +4316,6 @@ class SkewCallStream {
       }
       ++(*pos);
     }
-    return Status::kSuccess;
-  }
-
-  void ReleaseDequeTracked(size_t* tracked, size_t freed) noexcept {
-    const size_t actual = std::min(*tracked, freed);
-    *tracked -= actual;
-    if (deque_grant_cache_.has_value() && actual > 0) {
-      deque_grant_cache_->Release(actual);
-    }
-  }
-
-  template <typename Container, typename R>
-  Status ReserveAndPushTrackedRow(Container* dst, R&& row, size_t* tracked,
-                                  size_t max_bytes, const char* oom_msg) {
-    const size_t rb = EstimateRowMemoryBytes(row);
-    if (WillAddExceed(*tracked, rb, max_bytes) ||
-        (deque_grant_cache_.has_value() && !deque_grant_cache_->Reserve(rb))) {
-      return StatusError(StatusCode::kMemoryLimitExceeded, oom_msg);
-    }
-    RETURN_IF_FAIL(RunAllocSafeWithRollback(
-        [&]() -> Status {
-          dst->push_back(std::forward<R>(row));
-          return Status::kSuccess;
-        },
-        [&]() {
-          if (deque_grant_cache_.has_value()) {
-            deque_grant_cache_->Release(rb);
-          }
-        }));
-    *tracked += rb;
     return Status::kSuccess;
   }
 
@@ -4448,10 +4330,7 @@ class SkewCallStream {
 
   void ClearSliceRows() noexcept {
     std::vector<Row>().swap(slice_rows_);
-    if (deque_grant_cache_.has_value() && slice_bytes_ > 0) {
-      deque_grant_cache_->Release(slice_bytes_);
-    }
-    slice_bytes_ = 0;
+    slice_tracker_.ReleaseAll();
     slice_head_ = 0;
     slice_rows_lo_ = 0;
     slice_rows_hi_ = 0;
@@ -4473,7 +4352,7 @@ class SkewCallStream {
       freed += EstimateRowMemoryBytes(slot);
       slot = Row();
     }
-    ReleaseDequeTracked(&slice_bytes_, freed);
+    slice_tracker_.Release(freed);
     slice_head_ += drop_front;
     slice_rows_lo_ += drop_front;
     if (slice_head_ >= std::max<size_t>(64, slice_rows_.size() / 2)) {
@@ -4494,19 +4373,12 @@ class SkewCallStream {
       freed += EstimateRowMemoryBytes(slice_rows_[i]);
     }
     slice_rows_.resize(slice_head_ + new_len);
-    ReleaseDequeTracked(&slice_bytes_, freed);
-  }
-
-  Status PushSliceRow(const Row& row, size_t max_slice_bytes) {
-    return ReserveAndPushTrackedRow(
-        &slice_rows_, row, &slice_bytes_, max_slice_bytes,
-        "Sliding window frame slice exceeds operator memory budget");
+    slice_tracker_.Release(freed);
   }
 
   Status PrepareSlidingDequeWindow(uint64_t keep_lo, uint64_t keep_hi) {
     while (deque_lo_ < keep_lo && !window_deque_.empty()) {
-      ReleaseDequeTracked(&deque_bytes_,
-                          EstimateRowMemoryBytes(window_deque_.front()));
+      deque_tracker_.Release(EstimateRowMemoryBytes(window_deque_.front()));
       window_deque_.pop_front();
       ++deque_lo_;
     }
@@ -4523,21 +4395,18 @@ class SkewCallStream {
       }
     }
     minmax_hi_pushed_ = std::max(minmax_hi_pushed_, deque_lo_);
-    const size_t max_deque_bytes =
-        std::max<size_t>(kMinWindowMemBudget, budget_bytes_ / 2);
     size_t load_iter = 0;
     while (deque_hi_loaded_ <= keep_hi) {
       if ((load_iter++ & 4095U) == 0) {
-        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        RETURN_IF_FAIL(CheckOocCancel(nullptr));
       }
       Row r;
       ASSIGN_OR_RETURN(bool, rok, peer_reader_->Next(&r));
       if (!rok) {
         break;
       }
-      RETURN_IF_FAIL(ReserveAndPushTrackedRow(
-          &window_deque_, std::move(r), &deque_bytes_, max_deque_bytes,
-          "Sliding window frame width exceeds operator memory budget"));
+      const size_t rb = EstimateRowMemoryBytes(r);
+      RETURN_IF_FAIL(deque_tracker_.PushBack(&window_deque_, std::move(r), rb));
       ++deque_hi_loaded_;
     }
     return Status::kSuccess;
@@ -4546,7 +4415,7 @@ class SkewCallStream {
   Status EvalMinMaxWindow(uint64_t target_lo, uint64_t target_hi,
                           Value* val_out) {
     if (!minmax_.has_value()) {
-      return StatusError(StatusCode::kRuntimeError,
+      return StatusError(SC::kRuntimeError,
                          "minmax window state uninitialized");
     }
     minmax_hi_pushed_ = std::max(minmax_hi_pushed_, target_lo);
@@ -4581,8 +4450,6 @@ class SkewCallStream {
       return Status::kSuccess;
     }
     const auto new_len = static_cast<size_t>(slice_hi - slice_lo + 1);
-    const size_t max_slice_bytes =
-        std::max<size_t>(kMinWindowMemBudget, budget_bytes_ / 2);
     auto reserve_slice = [&](size_t needed_total) -> Status {
       if (needed_total <= slice_rows_.capacity()) {
         return Status::kSuccess;
@@ -4597,11 +4464,11 @@ class SkewCallStream {
       size_t slice_iter = 0;
       for (uint64_t idx = start; idx <= end; ++idx) {
         if ((slice_iter++ & 4095U) == 0) {
-          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+          RETURN_IF_FAIL(CheckOocCancel(nullptr));
         }
-        RETURN_IF_FAIL(
-            PushSliceRow(window_deque_[static_cast<size_t>(idx - deque_lo_)],
-                         max_slice_bytes));
+        const Row& src = window_deque_[static_cast<size_t>(idx - deque_lo_)];
+        RETURN_IF_FAIL(slice_tracker_.PushBack(&slice_rows_, src,
+                                               EstimateRowMemoryBytes(src)));
         if (update_hi) {
           slice_rows_hi_ = idx;
         }
@@ -4616,12 +4483,12 @@ class SkewCallStream {
       if (slice_hi < slice_rows_hi_) {
         TruncateSliceBack(new_len);
         slice_rows_hi_ = slice_hi;
-        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        RETURN_IF_FAIL(CheckOocCancel(nullptr));
       } else if (slice_hi > slice_rows_hi_) {
         RETURN_IF_FAIL(reserve_slice(slice_head_ + new_len));
         RETURN_IF_FAIL(append_slice_range(slice_rows_hi_ + 1, slice_hi, true));
       } else {
-        RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+        RETURN_IF_FAIL(CheckOocCancel(nullptr));
       }
     } else {
       ClearSliceRows();
@@ -4631,8 +4498,7 @@ class SkewCallStream {
       slice_rows_hi_ = slice_hi;
       slice_rows_valid_ = true;
     }
-    if ((call_.exclusion == WindowFrameExclusion::kGroup ||
-         call_.exclusion == WindowFrameExclusion::kTies) &&
+    if ((call_.exclusion == WFE::kGroup || call_.exclusion == WFE::kTies) &&
         slice_head_ > 0) {
       slice_rows_.erase(
           slice_rows_.begin(),
@@ -4745,7 +4611,7 @@ StatusOr<std::vector<OocSortKey>> MakeSorterKeysForGroup(
   const size_t p_count = group.partition_by.size();
   const size_t o_count = group.order_by.size();
   if (seq_col > std::numeric_limits<slot_t>::max()) {
-    return StatusError(StatusCode::kInvalidArgument,
+    return StatusError(SC::kInvalidArgument,
                        "sort key column index out of range");
   }
   keys.reserve(p_count + o_count + 1);
@@ -4786,12 +4652,12 @@ StatusOr<std::vector<std::vector<Value>>> ComputeWindowValues(
     RETURN_IF_FAIL(relational_detail::ComputeWindowColumns(
         txn, calls, rows, input_schema, nullptr, kEmptyCtes, &computed_cols));
     if (computed_cols.size() != calls.size()) {
-      return StatusError(StatusCode::kUnknown, "window output width mismatch");
+      return StatusError(SC::kUnknown, "window output width mismatch");
     }
   }
   for (const auto& col : computed_cols) {
     if (col.size() != rows.size()) {
-      return StatusError(StatusCode::kUnknown, "window output width mismatch");
+      return StatusError(SC::kUnknown, "window output width mismatch");
     }
   }
   return computed_cols;
@@ -4866,7 +4732,7 @@ StatusOr<std::unique_ptr<ExternalSorter>> MakeWindowRestoreSorter(
     PipelineContext* ctx, size_t base_cols, size_t budget_bytes,
     bool force_spill) {
   if (base_cols > std::numeric_limits<slot_t>::max()) {
-    return StatusError(StatusCode::kInvalidArgument,
+    return StatusError(SC::kInvalidArgument,
                        "sort key column index out of range");
   }
   ExternalSorter::Options opts = MakeOocSorterOptions(
@@ -5039,7 +4905,7 @@ class WindowBufferedSource final : public PipelineSource {
       return false;
     }
     if (worker_id >= worker_cursors_.size()) {
-      return StatusError(StatusCode::kInvalidArgument,
+      return StatusError(SC::kInvalidArgument,
                          "WindowBufferedSource worker_id out of range");
     }
     WorkerCursor& wc = worker_cursors_[worker_id];
@@ -5278,7 +5144,7 @@ StatusOr<std::unique_ptr<SkewCallStream>> OpenSkewLastCallStream(
   *active_seg_out = raw_seg;
   QueryMemoryGrant* grant_ptr = ctx != nullptr ? &ctx->grant : nullptr;
   if (group.calls.empty()) {
-    return StatusError(StatusCode::kUnknown, "empty spec group in skew");
+    return StatusError(SC::kUnknown, "empty spec group in skew");
   }
   if (group.calls.size() > 1) {
     ASSIGN_OR_RETURN(
@@ -5368,11 +5234,7 @@ class OocWindowStreamSource final : public PipelineSource {
         size_t emitted = 0;
         while (emitted < max_rows) {
           if ((emitted & 4095U) == 0) {
-            if (ctx != nullptr) {
-              RETURN_IF_FAIL(ctx->CheckCancelled());
-            } else {
-              RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-            }
+            RETURN_IF_FAIL(CheckOocCancel(ctx));
           }
           Row r;
           Value v;
@@ -5446,9 +5308,6 @@ class OocWindowStreamSource final : public PipelineSource {
       SpillStore::DropSegmentIfAlive(skew_store_, skew_store_alive_,
                                      active_skew_seg_);
       active_skew_seg_ = kInvalidSpillSegmentId;
-      SpillStore::DropSegmentIfAlive(skew_store_, skew_store_alive_,
-                                     raw_skew_seg_);
-      raw_skew_seg_ = kInvalidSpillSegmentId;
     }
   }
 
@@ -5516,7 +5375,6 @@ class OocWindowStreamSource final : public PipelineSource {
 
   SpillStore* skew_store_{nullptr};
   SpillStore::LifetimeTokenHandle skew_store_alive_;
-  SpillSegmentId raw_skew_seg_{kInvalidSpillSegmentId};
   SpillSegmentId active_skew_seg_{kInvalidSpillSegmentId};
   std::unique_ptr<SkewCallStream> active_skew_stream_;
 };
@@ -5551,11 +5409,7 @@ class WindowRestoredOrderSource final : public PipelineSource {
     size_t count = 0;
     while (count < max_rows) {
       if ((count & 4095U) == 0) {
-        if (ctx != nullptr) {
-          RETURN_IF_FAIL(ctx->CheckCancelled());
-        } else {
-          RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-        }
+        RETURN_IF_FAIL(CheckOocCancel(ctx));
       }
       Row r;
       ASSIGN_OR_RETURN(bool, got, sorter_->NextRow(&r));
@@ -5678,6 +5532,71 @@ Status DrainSortedGroupIntoSorter(
   return Status::kSuccess;
 }
 
+Status AdvanceWindowGroupChain(
+    PipelineContext* ctx, const Schema& input_schema, size_t input_width,
+    size_t base_cols, const std::vector<OocWindowSink::SpecGroup>& groups,
+    size_t half_budget, bool always_spill,
+    const std::shared_ptr<std::atomic<bool>>& runtime_spilled,
+    const std::shared_ptr<std::atomic<uint64_t>>& runtime_partitions,
+    const std::shared_ptr<std::atomic<size_t>>& runtime_peak_resident_rows,
+    std::unique_ptr<ExternalSorter>* cur_sorter, bool* restore_on_exit) {
+  for (size_t g = 0; g + 1 < groups.size(); ++g) {
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+    ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, next_sorter,
+                     MakeWindowGroupSorter(ctx, base_cols, groups[g + 1],
+                                           half_budget, always_spill));
+    *restore_on_exit = false;
+    RETURN_IF_FAIL(DrainSortedGroupIntoSorter(
+        *ctx, input_schema, input_width, base_cols, cur_sorter->get(),
+        groups[g], half_budget, runtime_spilled, runtime_partitions,
+        runtime_peak_resident_rows, groups[g + 1], next_sorter.get()));
+    cur_sorter->reset();
+    RETURN_IF_FAIL(next_sorter->Finish());
+    if (next_sorter->Spilled()) {
+      runtime_spilled->store(true, std::memory_order_relaxed);
+    }
+    *cur_sorter = std::move(next_sorter);
+  }
+  return Status::kSuccess;
+}
+
+template <typename TopKState>
+Status DrainTopKStateToSorter(
+    PipelineContext* ctx, const Schema& input_schema, size_t num_outputs,
+    const OocWindowSink::SpecGroup& group, size_t budget_bytes,
+    std::unique_ptr<TopKState>* topk_state,
+    std::unique_ptr<ExternalSorter>* sorter_out, size_t* buffered_bytes,
+    std::optional<QueryMemoryGrant::LocalBatchCache>* grant_cache,
+    bool* ooc_mode, bool* worker_spilled, std::atomic<bool>* runtime_spilled) {
+  if (*ooc_mode) {
+    return Status::kSuccess;
+  }
+  const size_t base_cols = input_schema.ColumnCount() + num_outputs;
+  ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, local_sorter,
+                   MakeWindowGroupSorter(
+                       ctx, base_cols, group, budget_bytes,
+                       ProcessMemoryBudget::Global().AlwaysSpillEnabled()));
+  if (*topk_state != nullptr) {
+    RETURN_IF_FAIL((*topk_state)->DrainToSorter(ctx, local_sorter.get()));
+    topk_state->reset();
+  }
+  if (local_sorter->Spilled()) {
+    if (worker_spilled != nullptr) {
+      *worker_spilled = true;
+    }
+    if (runtime_spilled != nullptr) {
+      runtime_spilled->store(true, std::memory_order_relaxed);
+    }
+  }
+  *sorter_out = std::move(local_sorter);
+  *buffered_bytes = 0;
+  if (grant_cache->has_value()) {
+    (*grant_cache)->ReleaseAll();
+  }
+  *ooc_mode = true;
+  return Status::kSuccess;
+}
+
 Status EvaluateWindowOutputsOnRows(
     TransactionContext& txn, const Schema& input_schema,
     const std::vector<NamedExpression>& outputs, std::vector<Row>* rows,
@@ -5721,6 +5640,26 @@ Status EvaluateWindowOutputsOnRows(
     }
   }
   return Status::kSuccess;
+}
+
+Status EvaluateWindowOutputsWithinBudget(
+    TransactionContext& txn, const Schema& input_schema,
+    const std::vector<NamedExpression>& outputs, std::vector<Row>* rows,
+    size_t* bytes_counter, size_t budget_bytes,
+    std::optional<QueryMemoryGrant::LocalBatchCache>* grant_cache,
+    bool* exceeded) {
+  auto charge_outputs = [&](size_t added_bytes) -> bool {
+    if (WillAddExceed(*bytes_counter, added_bytes, budget_bytes)) {
+      return false;
+    }
+    if (grant_cache->has_value() && !(*grant_cache)->Reserve(added_bytes)) {
+      return false;
+    }
+    *bytes_counter += added_bytes;
+    return true;
+  };
+  return EvaluateWindowOutputsOnRows(txn, input_schema, outputs, rows,
+                                     charge_outputs, exceeded);
 }
 
 void PackRowSliceToDataChunk(const Schema& output_schema, std::span<Row> slice,
@@ -5829,7 +5768,7 @@ struct OocWindowSink::RowNumberTopKState {
   std::vector<uint8_t> part_direct_col;
   bool unpartitioned{false};
   bool single_int_part{false};
-  ValueType int_part_type{ValueType::kNull};
+  ValueType int_part_type{VT::kNull};
   bool int_part_unsigned{false};
   PartHeap global_heap;
   bool dense_part_active{false};
@@ -5850,13 +5789,13 @@ struct OocWindowSink::RowNumberTopKState {
     const Value& kv = e->full_row[*fast_key0_slot];
     if (kv.IsNull()) {
       e->fast_kind = FastKey0Kind::kNull;
-    } else if (kv.type == ValueType::kInt64 && !kv.IsUnsigned()) {
+    } else if (kv.type == VT::kInt64 && !kv.IsUnsigned()) {
       e->fast_kind = FastKey0Kind::kInt64;
       e->fast_i64 = kv.value.int_value;
-    } else if (kv.type == ValueType::kDate) {
+    } else if (kv.type == VT::kDate) {
       e->fast_kind = FastKey0Kind::kDate;
       e->fast_i64 = kv.value.int_value;
-    } else if (kv.type == ValueType::kDouble) {
+    } else if (kv.type == VT::kDouble) {
       e->fast_kind = FastKey0Kind::kDouble;
       e->fast_f64 = kv.value.double_value;
     } else {
@@ -6059,6 +5998,34 @@ struct OocWindowSink::RowNumberTopKState {
     return &part_heaps[p_idx];
   }
 
+  PartHeap* ResolvePartForRow(const Row& row, bool allow_dense_part) {
+    if (unpartitioned) {
+      return &global_heap;
+    }
+    if (single_int_part) {
+      const Value& pv = KeyAt(row, group->partition_slots[0]);
+      if (pv.IsNull()) {
+        return LookupOrCreateNullPart();
+      }
+      if (((pv.type == VT::kInt64 && !pv.IsUnsigned()) ||
+           pv.type == VT::kDate) &&
+          (int_part_type == VT::kNull || int_part_type == pv.type)) {
+        if (int_part_type == VT::kNull) {
+          int_part_type = pv.type;
+          int_part_unsigned = false;
+        }
+        return LookupOrCreateIntPart(pv.value.int_value, allow_dense_part);
+      }
+      DemoteSingleIntToGeneric();
+    }
+    for (size_t i = 0; i < group->partition_by.size(); ++i) {
+      part_key_scratch[i] =
+          relational_detail::CanonicalDistinctValue(ApplyKeyCollation(
+              KeyAt(row, group->partition_slots[i]), part_collations[i]));
+    }
+    return LookupOrCreateGenericPart();
+  }
+
   void DemoteSingleIntToGeneric() {
     if (!single_int_part) {
       return;
@@ -6067,9 +6034,8 @@ struct OocWindowSink::RowNumberTopKState {
       for (size_t i = 0; i < dense_part_gids.size(); ++i) {
         if (dense_part_gids[i] != kEmptyPart) {
           const int64_t kv = dense_part_base + static_cast<int64_t>(i);
-          Value v = (int_part_type == ValueType::kDate)
-                        ? Value::DateFromDays(kv)
-                        : Value(kv);
+          Value v = (int_part_type == VT::kDate) ? Value::DateFromDays(kv)
+                                                 : Value(kv);
           generic_part_map.emplace(Row({std::move(v)}), dense_part_gids[i]);
         }
       }
@@ -6081,8 +6047,8 @@ struct OocWindowSink::RowNumberTopKState {
       if (e.part_idx == kEmptyPart) {
         continue;
       }
-      Value v = (int_part_type == ValueType::kDate) ? Value::DateFromDays(e.key)
-                                                    : Value(e.key);
+      Value v = (int_part_type == VT::kDate) ? Value::DateFromDays(e.key)
+                                             : Value(e.key);
       generic_part_map.emplace(Row({std::move(v)}), e.part_idx);
     }
     flat_int_part_map.Clear();
@@ -6161,8 +6127,7 @@ Status OocWindowSink::BuildGroups() {
     const NamedExpression& item = outputs_[i];
     if (item.expression == nullptr ||
         item.expression->Type() != TypeTag::kWindowFunctionExp) {
-      return StatusError(StatusCode::kUnknown,
-                         "window output is not a window call");
+      return StatusError(SC::kUnknown, "window output is not a window call");
     }
     const WindowFunctionCallExpression& call =
         item.expression->AsWindowFunctionCallExpression();
@@ -6191,7 +6156,7 @@ Status OocWindowSink::BuildGroups() {
         }
         const size_t slot = base_width + 1 + grp.computed_keys.size();
         if (slot > std::numeric_limits<slot_t>::max()) {
-          return StatusError(StatusCode::kInvalidArgument,
+          return StatusError(SC::kInvalidArgument,
                              "sort key column index out of range");
         }
         slots.push_back(static_cast<slot_t>(slot));
@@ -6367,7 +6332,7 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
 
 Status OocWindowSink::FlushCurrentStreamPartition(PipelineContext* ctx) {
   if (ctx == nullptr || ctx->txn == nullptr) {
-    return StatusError(StatusCode::kInvalidArgument,
+    return StatusError(SC::kInvalidArgument,
                        "OocWindowSink requires non-null TransactionContext");
   }
   if (stream_flush_failure_ != Status::kSuccess) {
@@ -6390,53 +6355,36 @@ Status OocWindowSink::FlushCurrentStreamPartition(PipelineContext* ctx) {
 
   if (cur_part_sorter_ == nullptr) {
     bool output_exceeded_budget = false;
-    auto charge_outputs = [&](size_t added_bytes) -> bool {
-      if (WillAddExceed(cur_part_bytes_, added_bytes, budget_bytes_)) {
-        return false;
+    RETURN_IF_FAIL(EvaluateWindowOutputsWithinBudget(
+        *ctx->txn, input_schema_, outputs_, &cur_part_rows_, &cur_part_bytes_,
+        budget_bytes_, &grant_cache_, &output_exceeded_budget));
+    auto reset_cur_part = [&]() noexcept {
+      std::vector<Row>().swap(cur_part_rows_);
+      if (grant_cache_.has_value()) {
+        grant_cache_->ReleaseAll();
       }
-      if (grant_cache_.has_value() && !grant_cache_->Reserve(added_bytes)) {
-        return false;
-      }
-      cur_part_bytes_ += added_bytes;
-      return true;
+      cur_part_bytes_ = 0;
     };
-    RETURN_IF_FAIL(EvaluateWindowOutputsOnRows(
-        *ctx->txn, input_schema_, outputs_, &cur_part_rows_, charge_outputs,
-        &output_exceeded_budget));
     if (!output_exceeded_budget) {
       RecordPeakRows(*runtime_peak_resident_rows_, cur_part_rows_.size());
       size_t append_iter = 0;
       for (Row& r : cur_part_rows_) {
         if ((append_iter++ & 4095U) == 0) {
           if (const Status cst = ctx->CheckCancelled(); !cst.ok()) {
-            std::vector<Row>().swap(cur_part_rows_);
-            if (grant_cache_.has_value()) {
-              grant_cache_->ReleaseAll();
-            }
-            cur_part_bytes_ = 0;
+            reset_cur_part();
             return fail_stream_flush(cst);
           }
         }
-        const Status append_st = streamed_output_store_->AppendRow(r);
-        if (append_st != Status::kSuccess) {
-          // streamed_output_store_ may already hold a prefix of this partition
-          // and cur_part_rows_ is partially drained; release resident memory
-          // and poison the stream state so a retry cannot re-evaluate or
-          // duplicate rows.
-          std::vector<Row>().swap(cur_part_rows_);
-          if (grant_cache_.has_value()) {
-            grant_cache_->ReleaseAll();
-          }
-          cur_part_bytes_ = 0;
+        if (const Status append_st = streamed_output_store_->AppendRow(r);
+            append_st != Status::kSuccess) {
+          // streamed_output_store_ may hold a prefix; poison the stream state
+          // so retries cannot re-evaluate or duplicate rows.
+          reset_cur_part();
           return fail_stream_flush(append_st);
         }
         r = Row();
       }
-      std::vector<Row>().swap(cur_part_rows_);
-      if (grant_cache_.has_value()) {
-        grant_cache_->ReleaseAll();
-      }
-      cur_part_bytes_ = 0;
+      reset_cur_part();
       runtime_partitions_->fetch_add(1, std::memory_order_relaxed);
       runtime_streamed_partitions_->fetch_add(1, std::memory_order_relaxed);
       if (streamed_output_store_->Spilled()) {
@@ -6451,11 +6399,8 @@ Status OocWindowSink::FlushCurrentStreamPartition(PipelineContext* ctx) {
 
   RETURN_IF_FAIL(cur_part_sorter_->Finish());
   std::unique_ptr<ExternalSorter> cur_sorter = std::move(cur_part_sorter_);
-  // Keep cur_sorter alive in cur_part_sorter_ if an error aborts before
-  // cur_sorter starts being drained, so a retry does not silently drop this
-  // partition. Once draining starts, disarm the guard and record any failure
-  // in stream_flush_failure_ so retries cannot silently succeed with a missing
-  // or partial partition.
+  // Keep cur_sorter in cur_part_sorter_ if an error aborts before draining
+  // starts; once draining starts, disarm and poison stream_flush_failure_.
   bool restore_cur_part_on_exit = true;
   const ScopeExit cur_part_guard([&]() noexcept {
     if (restore_cur_part_on_exit && cur_sorter != nullptr &&
@@ -6471,32 +6416,12 @@ Status OocWindowSink::FlushCurrentStreamPartition(PipelineContext* ctx) {
   const size_t half_budget =
       std::max<size_t>(kMinWindowMemBudget, budget_bytes_ / 2);
 
-  for (size_t g = 0; g + 1 < groups_.size(); ++g) {
-    RETURN_IF_FAIL(ctx->CheckCancelled());
-    auto next_sorter_or = MakeWindowGroupSorter(ctx, base_cols, groups_[g + 1],
-                                                half_budget, always_spill);
-    if (!next_sorter_or.HasValue()) {
-      return restore_cur_part_on_exit
-                 ? next_sorter_or.GetStatus()
-                 : fail_stream_flush(next_sorter_or.GetStatus());
-    }
-    std::unique_ptr<ExternalSorter> next_sorter = next_sorter_or.MoveValue();
-    restore_cur_part_on_exit = false;
-    if (const Status st = DrainSortedGroupIntoSorter(
-            *ctx, input_schema_, input_width, base_cols, cur_sorter.get(),
-            groups_[g], half_budget, runtime_spilled_, runtime_partitions_,
-            runtime_peak_resident_rows_, groups_[g + 1], next_sorter.get());
-        st != Status::kSuccess) {
-      return fail_stream_flush(st);
-    }
-    cur_sorter.reset();
-    if (const Status st = next_sorter->Finish(); st != Status::kSuccess) {
-      return fail_stream_flush(st);
-    }
-    if (next_sorter->Spilled()) {
-      runtime_spilled_->store(true, std::memory_order_relaxed);
-    }
-    cur_sorter = std::move(next_sorter);
+  if (const Status chain_st = AdvanceWindowGroupChain(
+          ctx, input_schema_, input_width, base_cols, groups_, half_budget,
+          always_spill, runtime_spilled_, runtime_partitions_,
+          runtime_peak_resident_rows_, &cur_sorter, &restore_cur_part_on_exit);
+      chain_st != Status::kSuccess) {
+    return restore_cur_part_on_exit ? chain_st : fail_stream_flush(chain_st);
   }
 
   const SpecGroup& last_group = groups_.back();
@@ -6614,25 +6539,11 @@ Status OocWindowSink::StartSorterFromBufferedRows(
 }
 
 Status OocWindowSink::TransitionTopKToOoc(PipelineContext* ctx) {
-  if (ooc_mode_) {
-    return Status::kSuccess;
-  }
-  const size_t base_cols = input_schema_.ColumnCount() + outputs_.size();
-  ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, local_sorter,
-                   MakeWindowGroupSorter(
-                       ctx, base_cols, groups_[0], budget_bytes_,
-                       ProcessMemoryBudget::Global().AlwaysSpillEnabled()));
-  if (topk_state_ != nullptr) {
-    RETURN_IF_FAIL(topk_state_->DrainToSorter(ctx, local_sorter.get()));
-    topk_state_.reset();
-  }
+  RETURN_IF_FAIL(DrainTopKStateToSorter(
+      ctx, input_schema_, outputs_.size(), groups_[0], budget_bytes_,
+      &topk_state_, &stage0_sorter_, &buffered_bytes_, &grant_cache_,
+      &ooc_mode_, nullptr, nullptr));
   row_number_topk_active_ = false;
-  stage0_sorter_ = std::move(local_sorter);
-  buffered_bytes_ = 0;
-  if (grant_cache_.has_value()) {
-    grant_cache_->ReleaseAll();
-  }
-  ooc_mode_ = true;
   return Status::kSuccess;
 }
 
@@ -6640,29 +6551,10 @@ Status OocWindowSink::TransitionTopKWorkerToOoc(
     PipelineContext* ctx, const Schema& input_schema, size_t num_outputs,
     const SpecGroup& group, RowNumberTopKWorker* w,
     const std::shared_ptr<std::atomic<bool>>& runtime_spilled) {
-  if (w->ooc_mode) {
-    return Status::kSuccess;
-  }
-  const size_t base_cols = input_schema.ColumnCount() + num_outputs;
-  ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, local_sorter,
-                   MakeWindowGroupSorter(
-                       ctx, base_cols, group, w->budget_bytes,
-                       ProcessMemoryBudget::Global().AlwaysSpillEnabled()));
-  if (w->topk_state != nullptr) {
-    RETURN_IF_FAIL(w->topk_state->DrainToSorter(ctx, local_sorter.get()));
-    w->topk_state.reset();
-  }
-  if (local_sorter->Spilled()) {
-    w->spilled = true;
-    runtime_spilled->store(true, std::memory_order_relaxed);
-  }
-  w->stage0_sorter = std::move(local_sorter);
-  w->buffered_bytes = 0;
-  if (w->grant_cache.has_value()) {
-    w->grant_cache->ReleaseAll();
-  }
-  w->ooc_mode = true;
-  return Status::kSuccess;
+  return DrainTopKStateToSorter(
+      ctx, input_schema, num_outputs, group, w->budget_bytes, &w->topk_state,
+      &w->stage0_sorter, &w->buffered_bytes, &w->grant_cache, &w->ooc_mode,
+      &w->spilled, runtime_spilled.get());
 }
 
 Status OocWindowSink::ConsumeRowNumberTopKState(
@@ -6694,17 +6586,17 @@ Status OocWindowSink::ConsumeRowNumberTopKState(
     } else {
       const ColumnVector& col = input.ColumnAt(pslot);
       const ValueType vt = col.Type();
-      const bool int_like = ((vt == ValueType::kInt64 && !col.IsUnsigned()) ||
-                             vt == ValueType::kDate);
+      const bool int_like =
+          ((vt == VT::kInt64 && !col.IsUnsigned()) || vt == VT::kDate);
       if (col.IsHeterogeneous() || col.Size() != input.PhysicalSize()) {
         st->DemoteSingleIntToGeneric();
-      } else if (vt == ValueType::kNull) {
+      } else if (vt == VT::kNull) {
         fast_part_col = &col;
         fast_part_all_null = true;
         fast_part_has_nulls = true;
-      } else if (int_like && (st->int_part_type == ValueType::kNull ||
-                              st->int_part_type == vt)) {
-        if (st->int_part_type == ValueType::kNull) {
+      } else if (int_like &&
+                 (st->int_part_type == VT::kNull || st->int_part_type == vt)) {
+        if (st->int_part_type == VT::kNull) {
           st->int_part_type = vt;
           st->int_part_unsigned = false;
         }
@@ -6730,7 +6622,7 @@ Status OocWindowSink::ConsumeRowNumberTopKState(
     }
     const ColumnVector& ocol = input.ColumnAt(oslot);
     if (ocol.Size() != input.PhysicalSize() || ocol.IsHeterogeneous() ||
-        ocol.Type() == ValueType::kVarChar) {
+        ocol.Type() == VT::kVarChar) {
       chunk_fast_order_compare = false;
       break;
     }
@@ -6740,8 +6632,7 @@ Status OocWindowSink::ConsumeRowNumberTopKState(
       [&](const ColumnVector& col, size_t phys_r, size_t t_idx,
           const RowNumberTopKState::Entry& rhs_entry) -> int {
     const SortKeyOrder& ord = st->order_specs[t_idx];
-    const bool lhs_null =
-        (col.Type() == ValueType::kNull) || col.IsNull(phys_r);
+    const bool lhs_null = (col.Type() == VT::kNull) || col.IsNull(phys_r);
     auto cmp_i64 = [&](int64_t lv, int64_t rv) -> int {
       const int raw = (lv < rv) ? -1 : (lv > rv ? 1 : 0);
       return ord.Ascending() ? raw : -raw;
@@ -6766,13 +6657,13 @@ Status OocWindowSink::ConsumeRowNumberTopKState(
       if (lhs_null || rhs_null) {
         return cmp_null(rhs_null);
       }
-      if ((col.Type() == ValueType::kInt64 && !col.IsUnsigned() &&
+      if ((col.Type() == VT::kInt64 && !col.IsUnsigned() &&
            rhs_entry.fast_kind == RowNumberTopKState::FastKey0Kind::kInt64) ||
-          (col.Type() == ValueType::kDate &&
+          (col.Type() == VT::kDate &&
            rhs_entry.fast_kind == RowNumberTopKState::FastKey0Kind::kDate)) {
         return cmp_i64(col.IntegerData()[phys_r], rhs_entry.fast_i64);
       }
-      if (col.Type() == ValueType::kDouble &&
+      if (col.Type() == VT::kDouble &&
           rhs_entry.fast_kind == RowNumberTopKState::FastKey0Kind::kDouble) {
         return cmp_f64(col.DoubleData()[phys_r], rhs_entry.fast_f64);
       }
@@ -6781,12 +6672,12 @@ Status OocWindowSink::ConsumeRowNumberTopKState(
     if (lhs_null || rhs.IsNull()) {
       return cmp_null(rhs.IsNull());
     }
-    if ((col.Type() == ValueType::kInt64 && !col.IsUnsigned() &&
-         rhs.type == ValueType::kInt64 && !rhs.IsUnsigned()) ||
-        (col.Type() == ValueType::kDate && rhs.type == ValueType::kDate)) {
+    if ((col.Type() == VT::kInt64 && !col.IsUnsigned() &&
+         rhs.type == VT::kInt64 && !rhs.IsUnsigned()) ||
+        (col.Type() == VT::kDate && rhs.type == VT::kDate)) {
       return cmp_i64(col.IntegerData()[phys_r], rhs.value.int_value);
     }
-    if (col.Type() == ValueType::kDouble && rhs.type == ValueType::kDouble) {
+    if (col.Type() == VT::kDouble && rhs.type == VT::kDouble) {
       return cmp_f64(col.DoubleData()[phys_r], rhs.value.double_value);
     }
     return ord.Compare(col.ValueAt(phys_r), rhs);
@@ -6972,6 +6863,17 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRowNumberTopK(
     out_rows.reserve(total_rows);
   }
 
+  auto emit_direct_row = [&](Row&& row) {
+    if (emit_chunks) {
+      chunk_row_buf.push_back(std::move(row));
+      if (chunk_row_buf.size() == kDefaultVectorSize) {
+        flush_chunk_buf();
+      }
+    } else {
+      out_rows.push_back(std::move(row));
+    }
+  };
+
   auto emit_part = [&](RowNumberTopKState::PartHeap& ph) -> Status {
     if (ph.rows.empty()) {
       return Status::kSuccess;
@@ -6987,13 +6889,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRowNumberTopK(
       if (preserve_input_order_) {
         seq_rows.push_back(
             SequencedRow{.seq = ph.rows[i].seq, .row = std::move(trimmed)});
-      } else if (emit_chunks) {
-        chunk_row_buf.push_back(std::move(trimmed));
-        if (chunk_row_buf.size() == kDefaultVectorSize) {
-          flush_chunk_buf();
-        }
       } else {
-        out_rows.push_back(std::move(trimmed));
+        emit_direct_row(std::move(trimmed));
       }
     }
     std::vector<RowNumberTopKState::Entry>().swap(ph.rows);
@@ -7016,17 +6913,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRowNumberTopK(
       out_chunks.reserve((seq_rows.size() + kDefaultVectorSize - 1) /
                          kDefaultVectorSize);
       chunk_row_buf.reserve(std::min(seq_rows.size(), kDefaultVectorSize));
-      for (auto& sr : seq_rows) {
-        chunk_row_buf.push_back(std::move(sr.row));
-        if (chunk_row_buf.size() == kDefaultVectorSize) {
-          flush_chunk_buf();
-        }
-      }
     } else {
       out_rows.reserve(seq_rows.size());
-      for (auto& sr : seq_rows) {
-        out_rows.push_back(std::move(sr.row));
-      }
+    }
+    for (auto& sr : seq_rows) {
+      emit_direct_row(std::move(sr.row));
     }
   }
   topk_state_.reset();
@@ -7269,36 +7160,8 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
             RETURN_IF_FAIL(st->order_specs[t].Observe(
                 KeyAt(cand.full_row, grp.order_slots[t])));
           }
-          RowNumberTopKState::PartHeap* dst_ph = nullptr;
-          if (st->unpartitioned) {
-            dst_ph = &st->global_heap;
-          } else if (st->single_int_part) {
-            const Value& pv = KeyAt(cand.full_row, grp.partition_slots[0]);
-            if (pv.IsNull()) {
-              dst_ph = st->LookupOrCreateNullPart();
-            } else if (((pv.type == ValueType::kInt64 && !pv.IsUnsigned()) ||
-                        pv.type == ValueType::kDate) &&
-                       (st->int_part_type == ValueType::kNull ||
-                        st->int_part_type == pv.type)) {
-              if (st->int_part_type == ValueType::kNull) {
-                st->int_part_type = pv.type;
-                st->int_part_unsigned = false;
-              }
-              dst_ph = st->LookupOrCreateIntPart(pv.value.int_value,
-                                                 allow_dense_part);
-            } else {
-              st->DemoteSingleIntToGeneric();
-            }
-          }
-          if (dst_ph == nullptr) {
-            for (size_t i = 0; i < grp.partition_by.size(); ++i) {
-              st->part_key_scratch[i] =
-                  relational_detail::CanonicalDistinctValue(ApplyKeyCollation(
-                      KeyAt(cand.full_row, grp.partition_slots[i]),
-                      st->part_collations[i]));
-            }
-            dst_ph = st->LookupOrCreateGenericPart();
-          }
+          RowNumberTopKState::PartHeap* dst_ph =
+              st->ResolvePartForRow(cand.full_row, allow_dense_part);
 
           if (!st->TryPushCandidate(dst_ph, &cand, &buffered_bytes_,
                                     in_mem_budget_, &grant_cache_)) {
@@ -7361,7 +7224,7 @@ Status OocWindowSink::Consume(PipelineContext* ctx, size_t worker_id,
 
   if (parallel_topk_mode_) {
     if (worker_id >= topk_workers_.size()) {
-      return StatusError(StatusCode::kInvalidArgument,
+      return StatusError(SC::kInvalidArgument,
                          "window topk worker_id out of range");
     }
     RowNumberTopKWorker* w = topk_workers_[worker_id].get();
@@ -7396,7 +7259,7 @@ Status OocWindowSink::Consume(PipelineContext* ctx, size_t worker_id,
       return stream_flush_failure_;
     }
     if (ctx == nullptr || ctx->txn == nullptr) {
-      return StatusError(StatusCode::kInvalidArgument,
+      return StatusError(SC::kInvalidArgument,
                          "OocWindowSink requires non-null TransactionContext");
     }
     const SpecGroup& grp = groups_[0];
@@ -7464,8 +7327,8 @@ Status OocWindowSink::Consume(PipelineContext* ctx, size_t worker_id,
     size_t total = n * (sizeof(Row) + (cols * sizeof(Value)));
     for (size_t c = 0; c < cols; ++c) {
       const ColumnVector& cv = input.ColumnAt(c);
-      if (cv.IsHeterogeneous() || cv.Type() == ValueType::kArray ||
-          cv.Type() == ValueType::kStruct || cv.Type() == ValueType::kNumeric) {
+      if (cv.IsHeterogeneous() || cv.Type() == VT::kArray ||
+          cv.Type() == VT::kStruct || cv.Type() == VT::kNumeric) {
         for (size_t r = 0; r < n; ++r) {
           if (!cv.IsNull(r)) {
             const size_t vb = EstimateValueMemoryBytes(cv.ValueAt(r));
@@ -7474,8 +7337,7 @@ Status OocWindowSink::Consume(PipelineContext* ctx, size_t worker_id,
             }
           }
         }
-      } else if (cv.Type() == ValueType::kVarChar ||
-                 cv.Type() == ValueType::kBytes) {
+      } else if (cv.Type() == VT::kVarChar || cv.Type() == VT::kBytes) {
         const auto& strs = cv.StringData();
         const size_t lim = std::min(n, strs.size());
         for (size_t r = 0; r < lim; ++r) {
@@ -7510,8 +7372,7 @@ Status OocWindowSink::Consume(PipelineContext* ctx, size_t worker_id,
             grant_cache_->Release(chunk_bytes);
           }
         },
-        "window in-memory input allocation failed",
-        StatusCode::kMemoryLimitExceeded,
+        "window in-memory input allocation failed", SC::kMemoryLimitExceeded,
         "window in-memory input is too large"));
     buffered_bytes_ += chunk_bytes;
     return Status::kSuccess;
@@ -7565,22 +7426,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
     if (!in_mem_rows_.empty() && !groups_.empty()) {
       if (ctx == nullptr || ctx->txn == nullptr) {
         return StatusError(
-            StatusCode::kInvalidArgument,
+            SC::kInvalidArgument,
             "OocWindowSink requires non-null TransactionContext");
       }
-      auto charge_outputs = [&](size_t added_bytes) -> bool {
-        if (WillAddExceed(buffered_bytes_, added_bytes, budget_bytes_)) {
-          return false;
-        }
-        if (grant_cache_.has_value() && !grant_cache_->Reserve(added_bytes)) {
-          return false;
-        }
-        buffered_bytes_ += added_bytes;
-        return true;
-      };
-      RETURN_IF_FAIL(EvaluateWindowOutputsOnRows(
-          *ctx->txn, input_schema_, outputs_, &in_mem_rows_, charge_outputs,
-          &output_exceeded_budget));
+      RETURN_IF_FAIL(EvaluateWindowOutputsWithinBudget(
+          *ctx->txn, input_schema_, outputs_, &in_mem_rows_, &buffered_bytes_,
+          budget_bytes_, &grant_cache_, &output_exceeded_budget));
     }
     if (!output_exceeded_budget) {
       RecordPeakRows(*runtime_peak_resident_rows_, in_mem_rows_.size());
@@ -7607,11 +7458,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
 
   // OOC streaming multi-pass window execution.
   if (ctx == nullptr || ctx->txn == nullptr) {
-    return StatusError(StatusCode::kInvalidArgument,
+    return StatusError(SC::kInvalidArgument,
                        "OocWindowSink requires a TransactionContext");
   }
   if (!stage0_sorter_) {
-    return StatusError(StatusCode::kInvalidArgument,
+    return StatusError(SC::kInvalidArgument,
                        "window input sorter already consumed");
   }
   RETURN_IF_FAIL(stage0_sorter_->Finish());
@@ -7635,28 +7486,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
   const size_t half_budget =
       std::max<size_t>(kMinWindowMemBudget, budget_bytes_ / 2);
 
-  for (size_t g = 0; g + 1 < groups_.size(); ++g) {
-    RETURN_IF_FAIL(ctx->CheckCancelled());
-    ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, next_sorter,
-                     MakeWindowGroupSorter(
-                         ctx, base_cols, groups_[g + 1], half_budget,
-                         ProcessMemoryBudget::Global().AlwaysSpillEnabled()));
-
-    // Once DrainSortedGroupIntoSorter starts consuming cur_sorter, its read
-    // cursor cannot be rewound; disarm the restore guard BEFORE draining so a
-    // retry cannot silently drop already-consumed leading rows.
-    restore_stage0_on_exit = false;
-    RETURN_IF_FAIL(DrainSortedGroupIntoSorter(
-        *ctx, input_schema_, input_width, base_cols, cur_sorter.get(),
-        groups_[g], half_budget, runtime_spilled_, runtime_partitions_,
-        runtime_peak_resident_rows_, groups_[g + 1], next_sorter.get()));
-    cur_sorter.reset();
-    RETURN_IF_FAIL(next_sorter->Finish());
-    if (next_sorter->Spilled()) {
-      runtime_spilled_->store(true, std::memory_order_relaxed);
-    }
-    cur_sorter = std::move(next_sorter);
-  }
+  RETURN_IF_FAIL(AdvanceWindowGroupChain(
+      ctx, input_schema_, input_width, base_cols, groups_, half_budget,
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled(), runtime_spilled_,
+      runtime_partitions_, runtime_peak_resident_rows_, &cur_sorter,
+      &restore_stage0_on_exit));
 
   const SpecGroup& last_group = groups_.back();
   const bool maybe_reordered = groups_.size() > 1 ||

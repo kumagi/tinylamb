@@ -14,10 +14,10 @@
  * limitations under the License.
  */
 
-#include <array>
 #include <fuzzer/FuzzedDataProvider.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -32,7 +32,6 @@
 #include "common/random_string.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "expression/column_value.hpp"
@@ -241,12 +240,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       const int nwins = fdp.ConsumeIntegralInRange<int>(1, 3);
       std::vector<Expression> win_owners;
       std::vector<const WindowFunctionCallExpression*> win_ptrs;
-      std::vector<std::string> win_names;
       for (int w = 0; w < nwins; ++w) {
         win_owners.push_back(MakeWindowCall(fdp));
         win_ptrs.push_back(dynamic_cast<const WindowFunctionCallExpression*>(
             win_owners.back().get()));
-        win_names.push_back("$win" + std::to_string(w));
       }
 
       CteMap empty_ctes;
@@ -257,31 +254,23 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       Status row_st = ComputeWindowColumns(ctx, win_ptrs, row_copy, schema,
                                            nullptr, empty_ctes, &row_outputs);
 
-      // 2. Columnar evaluation
-      Relation col_rel;
-      col_rel.schema = schema;
-      auto col_tbl = BuildColumnarTableFromRows(schema, rows);
-      assert(col_tbl.HasValue());
-      col_rel.SetColumnarTable(col_tbl.MoveValue(), /*uniform_types=*/true);
-      auto col_res = ExtendColumnarRelationWithWindows(
-          ctx, std::move(col_rel), win_ptrs, win_names, nullptr, empty_ctes);
+      // 2. Sequential fallback evaluation (co-eval disabled)
+      std::vector<Row> seq_copy = rows;
+      std::vector<std::vector<Value>> seq_outputs;
+      Status seq_st = ComputeWindowColumns(ctx, win_ptrs, seq_copy, schema,
+                                           nullptr, empty_ctes, &seq_outputs,
+                                           /*enable_coeval=*/false);
 
+      assert(row_st == seq_st);
       if (row_st == Status::kSuccess) {
-        assert(col_res.HasValue());
-        Relation out_rel = col_res.MoveValue();
-        assert(out_rel.EnsureRowsMaterialized() == Status::kSuccess);
-        assert(out_rel.rows.size() == rows.size());
-        for (size_t r = 0; r < rows.size(); ++r) {
-          for (size_t w = 0; w < win_ptrs.size(); ++w) {
-            const Value& want = row_outputs[w][r];
-            const Value& got = out_rel.rows[r][schema.ColumnCount() + w];
-            assert(SameValue(want, got));
+        assert(seq_outputs.size() == win_ptrs.size());
+        for (size_t w = 0; w < win_ptrs.size(); ++w) {
+          assert(row_outputs[w].size() == rows.size());
+          assert(seq_outputs[w].size() == rows.size());
+          for (size_t r = 0; r < rows.size(); ++r) {
+            assert(SameValue(row_outputs[w][r], seq_outputs[w][r]));
           }
         }
-      } else {
-        // If row evaluation returned an error, columnar must also fail cleanly
-        // (never crash or silently succeed with garbage).
-        assert(!col_res.HasValue());
       }
     }
 

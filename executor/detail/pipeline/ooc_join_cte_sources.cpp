@@ -515,6 +515,44 @@ StatusOr<bool> EmitMatchedPair(JoinKind kind, DataChunk* out, const Row& left,
   return false;
 }
 
+template <typename Store, typename GetPos>
+StatusOr<bool> DrainUnmatchedRightStore(
+    PipelineContext* ctx, Store& store, DataChunk* chunk, size_t* idx,
+    uint64_t* gidx, const std::vector<uint64_t>& matched_bits,
+    size_t left_width, DataChunk* out, size_t max_rows, bool* done,
+    GetPos&& get_pos, bool reset_on_err = false) {
+  size_t iter = 0;
+  while (out->Size() < max_rows) {
+    RETURN_IF_FAIL(PollCancel(ctx, iter));
+    if (*idx >= chunk->Size()) {
+      chunk->Reset();
+      *idx = 0;
+      StatusOr<bool> got = store.NextChunk(chunk);
+      if (!got.HasValue()) {
+        if (reset_on_err) {
+          const Status st = store.ResetCursor();
+          (void)st;
+          chunk->Reset();
+          *idx = 0;
+          *gidx = 0;
+        }
+        return got.GetStatus();
+      }
+      if (!got.Value() || chunk->Empty()) {
+        *done = true;
+        return false;
+      }
+    }
+    const Row rr = chunk->RowAt(*idx);
+    const RowPosition pos = get_pos(*chunk, *idx);
+    ++(*idx);
+    if (!GetBit(matched_bits, (*gidx)++)) {
+      out->Append(NullRow(left_width) + rr, pos);
+    }
+  }
+  return true;
+}
+
 bool IsPlainCrossJoin(const OocCrossJoinContext& c) noexcept {
   return !c.residual && c.kind == JoinKind::kInner && !c.prefer_bnl;
 }
@@ -701,23 +739,17 @@ StatusOr<bool> OocMergeJoinSource::NextBatch(PipelineContext* ctx,
   out->Reset(output_schema_, max_rows);
   while (out->Size() < max_rows) {
     if (draining_unmatched_right_) {
-      size_t iter = 0;
-      Row r;
-      uint64_t ridx = 0;
-      while (out->Size() < max_rows) {
-        RETURN_IF_FAIL(PollCancel(ctx, iter));
-        ASSIGN_OR_RETURN(
-            bool, got,
-            next_run_row(&unmatched_right_chunk_, &unmatched_right_idx_,
-                         &unmatched_right_global_idx_, &r, &ridx));
-        if (!got) {
-          draining_unmatched_right_ = false;
-          end_run();
-          break;
-        }
-        if (!GetBit(right_matched_bits_, ridx)) {
-          out->Append(NullRow(left_width_) + r, RowPosition());
-        }
+      bool done = false;
+      ASSIGN_OR_RETURN(
+          bool, yielded,
+          DrainUnmatchedRightStore(
+              ctx, *right_run_store_, &unmatched_right_chunk_,
+              &unmatched_right_idx_, &unmatched_right_global_idx_,
+              right_matched_bits_, left_width_, out, max_rows, &done,
+              [](const DataChunk&, size_t) { return RowPosition(); }));
+      if (!yielded && done) {
+        draining_unmatched_right_ = false;
+        end_run();
       }
       continue;
     }
@@ -902,11 +934,9 @@ struct OocAppendableChunkStore {
 
   [[nodiscard]] size_t EffectiveBudgetBytes() const noexcept {
     size_t b = options_.memory_budget_bytes;
-    if (options_.grant != nullptr) {
-      const size_t g = options_.grant->OperatorBudgetBytes();
-      if (b == 0 || g < b) {
-        b = g;
-      }
+    if (options_.grant != nullptr &&
+        (b == 0 || options_.grant->OperatorBudgetBytes() < b)) {
+      b = options_.grant->OperatorBudgetBytes();
     }
     return b;
   }
@@ -918,9 +948,8 @@ struct OocAppendableChunkStore {
   }
   [[nodiscard]] size_t StagingFlushBytes() const noexcept {
     const size_t b = EffectiveBudgetBytes();
-    return b == 0
-               ? (256ULL << 10)
-               : std::max<size_t>(4096, std::min<size_t>(b / 4, 256ULL << 10));
+    return b == 0 ? (256ULL << 10)
+                  : std::clamp<size_t>(b / 4, 4096, 256ULL << 10);
   }
   [[nodiscard]] bool Spilled() const noexcept { return spilled_; }
   [[nodiscard]] bool WillSpillOnAppend() const noexcept {
@@ -992,8 +1021,7 @@ struct OocAppendableChunkStore {
     }
     if (options_.spill_store == nullptr) {
       return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "OocAppendableChunkStore exceeded memory budget with "
-                         "no SpillStore configured");
+                         "OocAppendableChunkStore missing SpillStore");
     }
     ASSIGN_OR_RETURN(std::unique_ptr<SpillSegmentWriter>, w, OpenNewWriter());
     ScopeExit abort_w([&]() { AbortWriter(w); });
@@ -1057,7 +1085,6 @@ struct OocAppendableChunkStore {
     staging_bytes_ = staging_reserved_bytes_ = 0;
     staging_range_ = {};
   }
-
   [[nodiscard]] Status FlushStaging() {
     if (staging_chunk_.Empty()) {
       ReleaseCacheBytes(grant_cache_, staging_reserved_bytes_);
@@ -1082,31 +1109,30 @@ struct OocAppendableChunkStore {
     }
     const size_t chunk_bytes = EstimateChunkMemoryBytes(chunk);
     const size_t budget = EffectiveBudgetBytes();
-    const bool arbiter_spill = options_.grant != nullptr &&
-                               options_.grant->SpillRequested() &&
-                               options_.spill_store != nullptr;
-    bool need_spill = options_.force_spill || AlwaysSpill() || arbiter_spill ||
+    const bool arb_spill = options_.grant != nullptr &&
+                           options_.grant->SpillRequested() &&
+                           options_.spill_store != nullptr;
+    bool need_spill = options_.force_spill || AlwaysSpill() || arb_spill ||
                       WillAddExceed(mem_bytes_, chunk_bytes, budget);
     const size_t extra = chunk_bytes - std::min(reserved, chunk_bytes);
-    size_t extra_reserved = 0;
+    size_t extra_res = 0;
     if (!need_spill && grant_cache_.has_value()) {
       if (!grant_cache_->Reserve(extra)) {
         need_spill = true;
       } else {
-        extra_reserved = extra;
+        extra_res = extra;
       }
     }
     if (need_spill) {
-      ScopeExit undo(
-          [&]() { ReleaseCacheBytes(grant_cache_, extra_reserved); });
+      ScopeExit undo([&]() { ReleaseCacheBytes(grant_cache_, extra_res); });
       RETURN_IF_FAIL(TransitionToSpill());
       RETURN_IF_FAIL(WriteChunkToWriter(chunk, range));
       undo.Release();
       if (grant_cache_.has_value()) {
-        grant_cache_->Release(reserved + extra_reserved);
+        grant_cache_->Release(reserved + extra_res);
         grant_cache_->FlushUnusedCache();
       }
-      if (arbiter_spill) {
+      if (arb_spill) {
         (void)options_.grant->ReleaseUnusedGrantForReclaim();
       }
       total_rows_ += chunk_rows;
@@ -1124,9 +1150,9 @@ struct OocAppendableChunkStore {
           if (mem_meta_.size() > mem_chunks_.size()) {
             mem_meta_.pop_back();
           }
-          ReleaseCacheBytes(grant_cache_, extra_reserved);
+          ReleaseCacheBytes(grant_cache_, extra_res);
         },
-        "appendable chunk store buffer allocation failed"));
+        "appendable chunk store alloc failed"));
     if (grant_cache_.has_value() && reserved > chunk_bytes) {
       grant_cache_->Release(reserved - chunk_bytes);
     }
@@ -1181,7 +1207,7 @@ struct OocAppendableChunkStore {
           }
           return Status::kSuccess;
         },
-        "appendable chunk store row allocation failed",
+        "appendable chunk store row alloc failed",
         StatusCode::kMemoryLimitExceeded,
         "appendable chunk store row too large");
   }
@@ -1225,56 +1251,41 @@ struct OocAppendableChunkStore {
       DataChunk* out, uint64_t* start_out = nullptr,
       std::optional<BandFilter> filter = std::nullopt,
       bool* stopped = nullptr) {
-    const char* err_msg = filter.has_value()
-                              ? "appendable chunk store band read failed"
-                              : "appendable chunk store read failed";
     return RunAllocSafe(
         [&]() -> StatusOr<bool> {
           if (stopped != nullptr) {
             *stopped = false;
           }
-          auto check_band = [&](const KeyRange& kr) {
-            return filter.has_value()
-                       ? EvaluateBand(kr, filter->op, filter->left_key)
-                       : BandDecision::kMatch;
-          };
-          auto stop_all = [&]() {
-            read_seg_idx_ = segments_.size();
-            read_mem_idx_ = mem_chunks_.size();
-            if (stopped != nullptr) {
-              *stopped = true;
-            }
-            out->Reset();
-            return false;
-          };
-          auto finish_hit = [&](uint64_t start) {
-            if (start_out != nullptr) {
-              *start_out = start;
-            }
-            read_gidx_ = start + out->Size();
-            return true;
-          };
           while (read_seg_idx_ < segments_.size()) {
             const SpanMeta& seg = segments_[read_seg_idx_];
             if (reader_ == nullptr) {
-              const BandDecision dec = check_band(seg.range);
-              if (dec == BandDecision::kSkip) {
+              const BandDecision dec =
+                  filter ? EvaluateBand(seg.range, filter->op, filter->left_key)
+                         : BandDecision::kMatch;
+              if (dec == BandDecision::kStopAll) {
+                read_seg_idx_ = segments_.size();
+                read_mem_idx_ = mem_chunks_.size();
+                if (stopped != nullptr) {
+                  *stopped = true;
+                }
+                out->Reset();
+                return false;
+              }
+              if (dec != BandDecision::kMatch) {
                 ++read_seg_idx_;
                 continue;
               }
-              if (dec == BandDecision::kStopAll) {
-                return stop_all();
-              }
               if (options_.spill_store == nullptr ||
                   spill_store_alive_.expired()) {
-                return InvalidArg(
-                    "SpillStore is no longer alive; cannot read spilled cache");
+                return InvalidArg("SpillStore is no longer alive");
               }
-              auto rdr = std::make_unique<SpillSegmentReader>(
+              reader_ = std::make_unique<SpillSegmentReader>(
                   options_.spill_store, seg.segment_id,
                   EffectiveIoBufferBytes());
-              RETURN_IF_FAIL(rdr->Open());
-              reader_ = std::move(rdr);
+              if (Status st = reader_->Open(); !st.ok()) {
+                reader_.reset();
+                return st;
+              }
               read_gidx_ = seg.start_row;
             }
             StatusOr<bool> got =
@@ -1285,28 +1296,46 @@ struct OocAppendableChunkStore {
               return got.GetStatus();
             }
             if (got.Value()) {
-              return finish_hit(read_gidx_);
+              if (start_out != nullptr) {
+                *start_out = read_gidx_;
+              }
+              read_gidx_ += out->Size();
+              return true;
             }
             reader_.reset();
             ++read_seg_idx_;
           }
           while (read_mem_idx_ < mem_chunks_.size()) {
             const SpanMeta& m = mem_meta_[read_mem_idx_];
-            const BandDecision dec = check_band(m.range);
-            if (dec == BandDecision::kSkip) {
+            const BandDecision dec =
+                filter ? EvaluateBand(m.range, filter->op, filter->left_key)
+                       : BandDecision::kMatch;
+            if (dec == BandDecision::kStopAll) {
+              read_seg_idx_ = segments_.size();
+              read_mem_idx_ = mem_chunks_.size();
+              if (stopped != nullptr) {
+                *stopped = true;
+              }
+              out->Reset();
+              return false;
+            }
+            if (dec != BandDecision::kMatch) {
               ++read_mem_idx_;
               continue;
             }
-            if (dec == BandDecision::kStopAll) {
-              return stop_all();
-            }
             *out = mem_chunks_[read_mem_idx_++];
-            return finish_hit(m.start_row);
+            if (start_out != nullptr) {
+              *start_out = m.start_row;
+            }
+            read_gidx_ = m.start_row + out->Size();
+            return true;
           }
           out->Reset();
           return false;
         },
-        err_msg, StatusCode::kTooBigData);
+        filter ? "appendable chunk store band read failed"
+               : "appendable chunk store read failed",
+        StatusCode::kTooBigData);
   }
 
   [[nodiscard]] Status SeekToRow(uint64_t target, DataChunk* chunk_out,
@@ -1440,6 +1469,24 @@ Status CheckOrderedBandKey(ValueType cell_type, int64_t k,
   *prev = k;
   *have_prev = true;
   return Status::kSuccess;
+}
+
+StatusOr<bool> RewindAppendCacheIfReady(OocAppendableChunkStore& cache,
+                                        DataChunk* out, DataChunk* chunk,
+                                        size_t* idx, uint64_t* start_gidx,
+                                        uint64_t* gidx, bool* needs_reseek) {
+  if (!out->Empty() && cache.WillSpillOnAppend()) {
+    return true;
+  }
+  RETURN_IF_FAIL(cache.ResetCursor());
+  chunk->Reset();
+  *idx = 0;
+  if (start_gidx != nullptr) {
+    *start_gidx = 0;
+  }
+  *gidx = 0;
+  *needs_reseek = false;
+  return false;
 }
 
 }  // namespace
@@ -1597,13 +1644,10 @@ StatusOr<bool> OocBandJoinSource::NextBatch(PipelineContext* ctx,
                                             DataChunk* out, size_t max_rows) {
   const bool right_outer = IsRightOuter(kind_);
   auto rewind_cache = [&](uint64_t* gidx) -> Status {
-    RETURN_IF_FAIL(right_cache_->ResetCursor());
-    cur_right_chunk_.Reset();
-    cur_right_idx_ = 0;
-    cur_right_chunk_start_gidx_ = 0;
-    *gidx = 0;
-    right_cursor_needs_reseek_ = false;
-    return Status::kSuccess;
+    return RewindAppendCacheIfReady(
+               *right_cache_, out, &cur_right_chunk_, &cur_right_idx_,
+               &cur_right_chunk_start_gidx_, gidx, &right_cursor_needs_reseek_)
+        .GetStatus();
   };
   auto finish_left = [&](bool emit_unmatched) {
     if (emit_unmatched) {
@@ -2383,12 +2427,9 @@ StatusOr<bool> OocCrossJoinProbeSource::NextDisjunctiveBatch(
       continue;
     }
     bool prior = false;
-    for (size_t j = 0; j < idx.branch_idx; ++j) {
+    for (size_t j = 0; j < idx.branch_idx && !prior; ++j) {
       ASSIGN_OR_RETURN(bool, p, eval_branch(j));
-      if (p) {
-        prior = true;
-        break;
-      }
+      prior = p;
     }
     if (!prior) {
       idx.cur_left_matched = true;
@@ -2446,34 +2487,18 @@ StatusOr<bool> OocCrossJoinProbeSource::NextBatch(PipelineContext* ctx,
   while (out->Size() < max_rows) {
     RETURN_IF_FAIL(CheckOocCancel(ctx));
     if (flushing_right_unmatched_) {
-      while (out->Size() < max_rows) {
-        if (cur_right_row_idx_ >= cur_right_chunk_.Size()) {
-          cur_right_chunk_.Reset();
-          cur_right_row_idx_ = 0;
-          StatusOr<bool> got =
-              cross_ctx_->right_store->NextChunk(&cur_right_chunk_);
-          if (!got.HasValue()) {
-            const Status reset_st = cross_ctx_->right_store->ResetCursor();
-            (void)reset_st;
-            cur_right_chunk_.Reset();
-            cur_right_row_idx_ = 0;
-            right_flush_global_idx_ = 0;
-            return got.GetStatus();
-          }
-          if (!got.Value()) {
-            flushing_right_unmatched_ = false;
-            right_outer_done_ = true;
-            break;
-          }
-        }
-        const Row rr = cur_right_chunk_.RowAt(cur_right_row_idx_);
-        const RowPosition rpos =
-            cur_right_chunk_.PositionAt(cur_right_row_idx_++);
-        if (!GetBit(right_matched_bits_, right_flush_global_idx_++)) {
-          out->Append(NullRow(cross_ctx_->left_width) + rr, rpos);
-        }
-      }
-      if (!flushing_right_unmatched_) {
+      bool done = false;
+      ASSIGN_OR_RETURN(
+          bool, yielded,
+          DrainUnmatchedRightStore(
+              ctx, *cross_ctx_->right_store, &cur_right_chunk_,
+              &cur_right_row_idx_, &right_flush_global_idx_,
+              right_matched_bits_, cross_ctx_->left_width, out, max_rows, &done,
+              [](const DataChunk& ch, size_t r) { return ch.PositionAt(r); },
+              true));
+      if (!yielded && done) {
+        flushing_right_unmatched_ = false;
+        right_outer_done_ = true;
         break;
       }
       continue;
@@ -2691,14 +2716,14 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
     }
     if (right_phase_ == RightScanPhase::kIdle) {
       if (!right_cache_->Empty()) {
-        if (!out->Empty() && right_cache_->WillSpillOnAppend()) {
+        ASSIGN_OR_RETURN(
+            bool, yield,
+            RewindAppendCacheIfReady(*right_cache_, out, &cur_right_chunk_,
+                                     &cur_right_idx_, nullptr, &cur_right_gidx_,
+                                     &right_cursor_needs_reseek_));
+        if (yield) {
           return true;
         }
-        RETURN_IF_FAIL(right_cache_->ResetCursor());
-        cur_right_chunk_.Reset();
-        cur_right_idx_ = 0;
-        cur_right_gidx_ = 0;
-        right_cursor_needs_reseek_ = false;
         right_phase_ = RightScanPhase::kReplayCache;
       } else if (!right_stream_eof_) {
         cur_right_chunk_.Reset();
@@ -2841,6 +2866,149 @@ OocRecursiveCteSource::~OocRecursiveCteSource() {
   result_store_.reset();
 }
 
+namespace {
+
+void ClearCteExecRuntimeCaches(relational_detail::ExecutionRuntime* rt) {
+  if (rt == nullptr) {
+    return;
+  }
+  rt->uncorrelated_results.clear();
+  rt->uncorrelated_results_by_fingerprint.clear();
+  rt->cte_subquery_results.clear();
+  rt->uncorrelated_key_memo.clear();
+  rt->uncorrelated_membership_by_node.clear();
+  rt->uncorrelated_scalar_by_node.clear();
+  rt->shared_exists_builds.clear();
+  rt->shared_exists_retained_rows = 0;
+  rt->correlated_indexes.clear();
+}
+
+template <typename AdoptFn>
+StatusOr<Row> CoerceCteTermRow(const Row& row, size_t wcols,
+                               const std::string& cte, bool track_depth,
+                               const Schema& work_schema,
+                               const std::vector<ValueType>& col_types,
+                               Schema* target_schema, AdoptFn&& adopt) {
+  if (row.Count() != wcols) {
+    return InvalidArg("recursive CTE " + cte + " term produces " +
+                      std::to_string(row.Count()) +
+                      " columns but the working table reads " +
+                      std::to_string(wcols));
+  }
+  Row out;
+  out.values_.reserve(wcols + (track_depth ? 1U : 0U));
+  for (size_t c = 0; c < wcols; ++c) {
+    Value v = row.values_[c];
+    const ValueType t = col_types[c];
+    if (!v.IsNull() && t == ValueType::kNull) {
+      adopt(c, v.type);
+      *target_schema = work_schema;
+    } else if (!v.IsNull() && v.type != t) {
+      if (t == ValueType::kDouble && v.type == ValueType::kInt64) {
+        v = Value(v.IsUnsigned() ? static_cast<double>(
+                                       static_cast<uint64_t>(v.value.int_value))
+                                 : static_cast<double>(v.value.int_value));
+      } else if (t == ValueType::kDate && v.type == ValueType::kVarChar) {
+        ASSIGN_OR_RETURN(Value, dv, Value::TryDate(v.value.varchar_value));
+        v = std::move(dv);
+      } else if (t == ValueType::kVarChar &&
+                 (v.type == ValueType::kInt64 || v.type == ValueType::kDouble ||
+                  v.type == ValueType::kDate)) {
+        v = Value(v.AsString());
+      } else {
+        return InvalidArg("recursive CTE " + cte + " column " +
+                          work_schema.GetColumn(c).Name().name +
+                          " type mismatch");
+      }
+    }
+    out.values_.push_back(std::move(v));
+  }
+  return out;
+}
+
+template <typename EmitFn>
+Status MergeCteSpilledCandidates(PipelineContext* ctx, ExternalSorter* cand_s,
+                                 size_t ncols, const std::vector<bool>& ci,
+                                 SpillSegmentId* rseg, int64_t depth,
+                                 relational_detail::Relation* nd,
+                                 size_t* tbytes, uint64_t* ncnt,
+                                 EmitFn&& emit) {
+  RETURN_IF_FAIL(cand_s->Finish());
+  BufferedRowSegmentWriter mw(&ctx->spill_store);
+  std::unique_ptr<SpillSegmentReader> rdr;
+  std::optional<RowBlockStreamReader> rs;
+  bool r_valid = false;
+  Row r_cur;
+  auto adv_r = [&]() -> Status {
+    ASSIGN_OR_RETURN(bool, got, rs->NextRow(&r_cur));
+    r_valid = got;
+    return Status::kSuccess;
+  };
+  if (*rseg != kInvalidSpillSegmentId) {
+    rdr = std::make_unique<SpillSegmentReader>(&ctx->spill_store, *rseg,
+                                               SpillStore::kBlockSize);
+    RETURN_IF_FAIL(rdr->Open());
+    rs.emplace(rdr.get());
+    RETURN_IF_FAIL(adv_r());
+  }
+  auto cmp = [&](const Row& a, const Row& b) {
+    for (size_t c = 0; c < ncols; ++c) {
+      const Collation col = (c < ci.size() && ci[c])
+                                ? Collation::kCaseInsensitive
+                                : Collation::kNone;
+      if (const int cm = SortKeyOrder(true, true, col).Compare(a[c], b[c]);
+          cm != 0) {
+        return cm;
+      }
+    }
+    return 0;
+  };
+  Row cand, prev;
+  bool c_valid = false, have_prev = false;
+  auto adv_c = [&]() -> Status {
+    while (true) {
+      ASSIGN_OR_RETURN(bool, got, cand_s->NextRow(&cand));
+      if (!got) {
+        c_valid = false;
+        return Status::kSuccess;
+      }
+      if (have_prev && cmp(prev, cand) == 0) {
+        continue;
+      }
+      prev = cand;
+      have_prev = c_valid = true;
+      return Status::kSuccess;
+    }
+  };
+  RETURN_IF_FAIL(adv_c());
+  size_t iter = 0;
+  while (c_valid || r_valid) {
+    RETURN_IF_FAIL(PollCancel(ctx, iter));
+    const int cm = !r_valid ? -1 : (!c_valid ? 1 : cmp(cand, r_cur));
+    if (cm < 0) {
+      RETURN_IF_FAIL(emit(cand, depth, nd, tbytes, ncnt));
+      RETURN_IF_FAIL(mw.Push(std::move(cand)));
+      cand = Row();
+      RETURN_IF_FAIL(adv_c());
+    } else {
+      RETURN_IF_FAIL(mw.Push(std::move(r_cur)));
+      r_cur = Row();
+      RETURN_IF_FAIL(adv_r());
+      if (cm == 0) {
+        RETURN_IF_FAIL(adv_c());
+      }
+    }
+  }
+  ASSIGN_OR_RETURN(SpillSegmentId, new_id, mw.Finish());
+  if (*rseg != kInvalidSpillSegmentId) {
+    ctx->spill_store.DropSegment(*rseg);
+  }
+  *rseg = new_id;
+  return Status::kSuccess;
+}
+
+}  // namespace
+
 Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
   pending_chunk_.Reset();
   pending_offset_ = 0;
@@ -2889,21 +3057,19 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
     if (kind != SetOperationKind::kUnionAll &&
         kind != SetOperationKind::kUnion) {
       return InvalidArg("recursive CTE " + cte_name_ +
-                        " only supports UNION ALL and UNION DISTINCT");
+                        " only supports UNION ALL and UNION");
     }
     distinct = distinct || kind == SetOperationKind::kUnion;
     SetOperationMatch m;
-    if (grouped) {
-      if (i < tree->matches.size() &&
-          (body_->HasExplicitMatches() || tree->matches[i].by_name ||
-           tree->matches[i].corresponding ||
-           !tree->matches[i].columns.empty())) {
-        m = tree->matches[i];
-      } else {
-        m.by_name = body_->UnionByName();
-      }
-    } else {
+    if (!grouped) {
       m = body_->MatchFor(i);
+    } else if (i < tree->matches.size() &&
+               (body_->HasExplicitMatches() || tree->matches[i].by_name ||
+                tree->matches[i].corresponding ||
+                !tree->matches[i].columns.empty())) {
+      m = tree->matches[i];
+    } else {
+      m.by_name = body_->UnionByName();
     }
     any_name_matching = any_name_matching || m.by_name || m.corresponding;
   }
@@ -2934,17 +3100,17 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
     work_schema = work_schema +
                   Schema("", {Column(depth_spec_->column, ValueType::kInt64)});
   }
-  const size_t working_cols = anchor_res.schema.ColumnCount();
-  std::vector<ValueType> column_types(working_cols);
-  for (size_t i = 0; i < working_cols; ++i) {
-    column_types[i] = work_schema.GetColumn(i).Type();
+  const size_t wcols = anchor_res.schema.ColumnCount();
+  std::vector<ValueType> col_types(wcols);
+  for (size_t i = 0; i < wcols; ++i) {
+    col_types[i] = work_schema.GetColumn(i).Type();
   }
-  auto adopt_col_type = [&](size_t col_idx, ValueType resolved) {
-    column_types[col_idx] = resolved;
-    UpdateSchemaColType(&work_schema, col_idx, resolved);
-    if (col_idx < output_schema_.ColumnCount() &&
-        output_schema_.GetColumn(col_idx).Type() == ValueType::kNull) {
-      UpdateSchemaColType(&output_schema_, col_idx, resolved);
+  auto adopt_col = [&](size_t ci, ValueType resolved) {
+    col_types[ci] = resolved;
+    UpdateSchemaColType(&work_schema, ci, resolved);
+    if (ci < output_schema_.ColumnCount() &&
+        output_schema_.GetColumn(ci).Type() == ValueType::kNull) {
+      UpdateSchemaColType(&output_schema_, ci, resolved);
     }
   };
   bool converged = false;
@@ -2953,11 +3119,9 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
     const size_t seen_refill = HalfRefillBytes(seen_budget);
     BatchCache seen_cache(&ctx->grant, seen_refill);
     BatchCache delta_cache(&ctx->grant, seen_refill);
-    size_t cur_delta_bytes = 0;
-    size_t next_delta_bytes = 0;
-    bool spilled_seen = false;
+    size_t cur_db = 0, next_db = 0, mem_seen_b = 0, total_emitted = 0;
+    bool spilled = false;
     relational_detail::WorkTableIndex work_index(true);
-    size_t mem_seen_bytes = 0;
     SpillSegmentId reached_seg = kInvalidSpillSegmentId;
     ScopeExit cleanup_guard([&]() {
       if (reached_seg != kInvalidSpillSegmentId) {
@@ -2967,16 +3131,15 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
       delta_cache.ReleaseAll();
       seen_cache.ReleaseAll();
     });
-    std::vector<bool> col_has_ci(working_cols, false);
+    std::vector<bool> col_has_ci(wcols, false);
     auto scan_ci =
         [&](const relational_detail::Relation& rel) -> StatusOr<bool> {
       bool promoted = false;
       RETURN_IF_FAIL(rel.ForEachRow([&](const Row& r) {
-        for (size_t c = 0; c < working_cols && c < r.values_.size(); ++c) {
+        for (size_t c = 0; c < wcols && c < r.values_.size(); ++c) {
           if (!col_has_ci[c] && !r.values_[c].IsNull() &&
               r.values_[c].IsCaseInsensitive()) {
-            col_has_ci[c] = true;
-            promoted = true;
+            col_has_ci[c] = promoted = true;
           }
         }
       }));
@@ -2985,39 +3148,35 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
     if (distinct) {
       RETURN_IF_FAIL(scan_ci(anchor_res).GetStatus());
     }
-    auto col_for = [&](size_t c) {
-      return (c < col_has_ci.size() && col_has_ci[c])
-                 ? Collation::kCaseInsensitive
-                 : Collation::kNone;
-    };
-    auto make_dedup_sorter = [&](bool force_spill) -> StatusOr<SorterPtr> {
-      if (working_cols > 0 &&
-          working_cols - 1 > std::numeric_limits<slot_t>::max()) {
+    auto make_sorter = [&](bool force_spill) -> StatusOr<SorterPtr> {
+      if (wcols > 0 && wcols - 1 > std::numeric_limits<slot_t>::max()) {
         return InvalidArg("sort key column index out of range");
       }
       std::vector<OocSortKey> keys;
-      keys.reserve(working_cols);
-      for (size_t c = 0; c < working_cols; ++c) {
-        keys.push_back(
-            {.column_index = static_cast<slot_t>(c), .collation = col_for(c)});
+      keys.reserve(wcols);
+      for (size_t c = 0; c < wcols; ++c) {
+        keys.push_back({.column_index = static_cast<slot_t>(c),
+                        .collation = (c < col_has_ci.size() && col_has_ci[c])
+                                         ? Collation::kCaseInsensitive
+                                         : Collation::kNone});
       }
       auto opts = MakeOocSorterOptions(&ctx->spill_store, seen_budget,
                                        &ctx->grant, std::move(keys));
       opts.force_spill = opts.force_spill || force_spill;
       return std::make_unique<ExternalSorter>(std::move(opts));
     };
-    auto spill_reached_from_mem = [&]() -> Status {
-      if (spilled_seen) {
+    auto spill_reached = [&]() -> Status {
+      if (spilled) {
         return Status::kSuccess;
       }
-      spilled_seen = true;
+      spilled = true;
       seen_cache.ReleaseAll();
       if (work_index.size() == 0) {
         work_index = relational_detail::WorkTableIndex(true);
-        mem_seen_bytes = 0;
+        mem_seen_b = 0;
         return Status::kSuccess;
       }
-      ASSIGN_OR_RETURN(SorterPtr, sorter, make_dedup_sorter(true));
+      ASSIGN_OR_RETURN(SorterPtr, sorter, make_sorter(true));
       Status add_err = Status::kSuccess;
       work_index.ForEachRow([&](const Row& r) {
         if (add_err.ok()) {
@@ -3026,20 +3185,20 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
       });
       RETURN_IF_FAIL(add_err);
       work_index = relational_detail::WorkTableIndex(true);
-      mem_seen_bytes = 0;
+      mem_seen_b = 0;
       RETURN_IF_FAIL(sorter->Finish());
       ASSIGN_OR_RETURN(SpillSegmentId, id, WriteSorterToSegment(ctx, *sorter));
       reached_seg = id;
       return Status::kSuccess;
     };
-    auto accept_mem_seen = [&](const Row& payload) -> StatusOr<bool> {
+    auto accept_seen = [&](const Row& payload) -> StatusOr<bool> {
       if (!distinct) {
         return true;
       }
-      if (!spilled_seen && AlwaysSpill()) {
-        RETURN_IF_FAIL(spill_reached_from_mem());
+      if (!spilled && AlwaysSpill()) {
+        RETURN_IF_FAIL(spill_reached());
       }
-      if (spilled_seen) {
+      if (spilled) {
         return true;
       }
       if (work_index.Contains(payload)) {
@@ -3050,9 +3209,9 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
         return false;
       }
       const size_t add = EstimateRowMemoryBytes(payload) + 32;
-      if (WillAddExceedRaw(mem_seen_bytes, add, seen_budget) ||
+      if (WillAddExceedRaw(mem_seen_b, add, seen_budget) ||
           !seen_cache.Reserve(add)) {
-        RETURN_IF_FAIL(spill_reached_from_mem());
+        RETURN_IF_FAIL(spill_reached());
         return true;
       }
       bool inserted = false;
@@ -3062,184 +3221,56 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
             return Status::kSuccess;
           },
           [&]() { seen_cache.Release(add); },
-          "recursive CTE work index allocation failed"));
+          "recursive CTE work index alloc failed"));
       if (!inserted) {
         seen_cache.Release(add);
         return false;
       }
-      mem_seen_bytes += add;
+      mem_seen_b += add;
       return true;
     };
-    size_t total_emitted = 0;
-    auto emit_work_row =
-        [&](Row stored, int64_t depth, relational_detail::Relation* target,
-            size_t* target_bytes, uint64_t* added_count) -> Status {
-      if (total_emitted == kMaxRows) {
+    auto emit_row = [&](Row stored, int64_t depth,
+                        relational_detail::Relation* target, size_t* tb,
+                        uint64_t* cnt) -> Status {
+      if (total_emitted++ == kMaxRows) {
         return InvalidArg("recursive CTE " + cte_name_ +
-                          " exceeded the row budget");
+                          " exceeded row budget");
       }
-      ++total_emitted;
       if (track_depth) {
         stored.values_.emplace_back(depth);
       }
-      RETURN_IF_FAIL(AddDeltaRelationRow(target, stored, target_bytes,
-                                         &delta_cache, seen_budget));
+      RETURN_IF_FAIL(
+          AddDeltaRelationRow(target, stored, tb, &delta_cache, seen_budget));
       if (!track_depth ||
           (depth >= depth_spec_->lower && depth <= depth_spec_->upper)) {
         RETURN_IF_FAIL(result_store_->AppendRow(stored));
       }
-      if (added_count != nullptr) {
-        ++(*added_count);
+      if (cnt != nullptr) {
+        ++(*cnt);
       }
       return Status::kSuccess;
     };
     auto ingest_row = [&](auto&& payload, int64_t depth, SorterPtr& sorter,
-                          relational_detail::Relation* target,
-                          size_t* target_bytes,
-                          uint64_t* added_count) -> Status {
+                          relational_detail::Relation* target, size_t* tb,
+                          uint64_t* cnt) -> Status {
       if (distinct) {
-        if (!spilled_seen) {
-          ASSIGN_OR_RETURN(bool, accepted, accept_mem_seen(payload));
+        if (!spilled) {
+          ASSIGN_OR_RETURN(bool, accepted, accept_seen(payload));
           if (!accepted) {
             return Status::kSuccess;
           }
         }
-        if (spilled_seen) {
+        if (spilled) {
           if (sorter == nullptr) {
-            ASSIGN_OR_RETURN(SorterPtr, created, make_dedup_sorter(false));
-            sorter = std::move(created);
+            ASSIGN_OR_RETURN(SorterPtr, s, make_sorter(false));
+            sorter = std::move(s);
           }
           return sorter->AddRow(payload);
         }
       }
-      return emit_work_row(std::forward<decltype(payload)>(payload), depth,
-                           target, target_bytes, added_count);
+      return emit_row(std::forward<decltype(payload)>(payload), depth, target,
+                      tb, cnt);
     };
-    auto coerce_term_row = [&](const Row& row,
-                               Schema* target_schema) -> StatusOr<Row> {
-      if (row.Count() != working_cols) {
-        return InvalidArg("recursive CTE " + cte_name_ + " term produces " +
-                          std::to_string(row.Count()) +
-                          " columns but the working table reads " +
-                          std::to_string(working_cols));
-      }
-      Row coerced;
-      coerced.values_.reserve(working_cols + (track_depth ? 1U : 0U));
-      for (size_t c = 0; c < working_cols; ++c) {
-        Value cell = row.values_[c];
-        const ValueType target_t = column_types[c];
-        if (!cell.IsNull() && target_t == ValueType::kNull) {
-          adopt_col_type(c, cell.type);
-          *target_schema = work_schema;
-        } else if (!cell.IsNull() && cell.type != target_t) {
-          if (target_t == ValueType::kDouble &&
-              cell.type == ValueType::kInt64) {
-            cell = Value(cell.IsUnsigned()
-                             ? static_cast<double>(
-                                   static_cast<uint64_t>(cell.value.int_value))
-                             : static_cast<double>(cell.value.int_value));
-          } else if (target_t == ValueType::kDate &&
-                     cell.type == ValueType::kVarChar) {
-            ASSIGN_OR_RETURN(Value, dv,
-                             Value::TryDate(cell.value.varchar_value));
-            cell = std::move(dv);
-          } else if (target_t == ValueType::kVarChar &&
-                     (cell.type == ValueType::kInt64 ||
-                      cell.type == ValueType::kDouble ||
-                      cell.type == ValueType::kDate)) {
-            cell = Value(cell.AsString());
-          } else {
-            return InvalidArg(
-                "recursive CTE " + cte_name_ + " column " +
-                work_schema.GetColumn(c).Name().name +
-                " type mismatch: cannot coerce recursive term value "
-                "to anchor type");
-          }
-        }
-        coerced.values_.push_back(std::move(cell));
-      }
-      return coerced;
-    };
-    auto merge_spilled_candidates =
-        [&](ExternalSorter* cand_sorter, int64_t row_depth,
-            relational_detail::Relation* next_delta, size_t* target_bytes,
-            uint64_t* next_count) -> Status {
-      RETURN_IF_FAIL(cand_sorter->Finish());
-      BufferedRowSegmentWriter merged_w(&ctx->spill_store);
-      std::unique_ptr<SpillSegmentReader> rdr;
-      std::optional<RowBlockStreamReader> rstream;
-      bool r_valid = false;
-      Row r_cur;
-      auto adv_reached = [&]() -> Status {
-        ASSIGN_OR_RETURN(bool, got, rstream->NextRow(&r_cur));
-        r_valid = got;
-        return Status::kSuccess;
-      };
-      if (reached_seg != kInvalidSpillSegmentId) {
-        rdr = std::make_unique<SpillSegmentReader>(
-            &ctx->spill_store, reached_seg, SpillStore::kBlockSize);
-        RETURN_IF_FAIL(rdr->Open());
-        rstream.emplace(rdr.get());
-        RETURN_IF_FAIL(adv_reached());
-      }
-      auto cmp_rows = [&](const Row& a, const Row& b) {
-        for (size_t c = 0; c < working_cols; ++c) {
-          if (const int cm =
-                  SortKeyOrder(true, true, col_for(c)).Compare(a[c], b[c]);
-              cm != 0) {
-            return cm;
-          }
-        }
-        return 0;
-      };
-      Row cand;
-      Row prev_cand;
-      bool c_valid = false;
-      bool have_prev = false;
-      auto adv_cand = [&]() -> Status {
-        while (true) {
-          ASSIGN_OR_RETURN(bool, got, cand_sorter->NextRow(&cand));
-          if (!got) {
-            c_valid = false;
-            return Status::kSuccess;
-          }
-          if (have_prev && cmp_rows(prev_cand, cand) == 0) {
-            continue;
-          }
-          prev_cand = cand;
-          have_prev = true;
-          c_valid = true;
-          return Status::kSuccess;
-        }
-      };
-      RETURN_IF_FAIL(adv_cand());
-      size_t iter = 0;
-      while (c_valid || r_valid) {
-        RETURN_IF_FAIL(PollCancel(ctx, iter));
-        const int cm = !r_valid ? -1 : (!c_valid ? 1 : cmp_rows(cand, r_cur));
-        if (cm < 0) {
-          RETURN_IF_FAIL(emit_work_row(cand, row_depth, next_delta,
-                                       target_bytes, next_count));
-          RETURN_IF_FAIL(merged_w.Push(std::move(cand)));
-          cand = Row();
-          RETURN_IF_FAIL(adv_cand());
-        } else {
-          RETURN_IF_FAIL(merged_w.Push(std::move(r_cur)));
-          r_cur = Row();
-          RETURN_IF_FAIL(adv_reached());
-          if (cm == 0) {
-            RETURN_IF_FAIL(adv_cand());
-          }
-        }
-      }
-      ASSIGN_OR_RETURN(SpillSegmentId, new_reached, merged_w.Finish());
-      if (reached_seg != kInvalidSpillSegmentId) {
-        ctx->spill_store.DropSegment(reached_seg);
-      }
-      reached_seg = new_reached;
-      return Status::kSuccess;
-    };
-
     auto delta = std::make_shared<relational_detail::Relation>(
         ctx->txn->execution_runtime());
     delta->schema = work_schema;
@@ -3247,74 +3278,62 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
     size_t anchor_iter = 0;
     RETURN_IF_FAIL(ForEachRowStatus(anchor_res, [&](const Row& r) -> Status {
       RETURN_IF_FAIL(PollCancel(ctx, anchor_iter));
-      for (size_t i = 0; i < column_types.size() && i < r.values_.size(); ++i) {
-        if (column_types[i] == ValueType::kNull && !r.values_[i].IsNull()) {
-          adopt_col_type(i, r.values_[i].type);
+      for (size_t i = 0; i < col_types.size() && i < r.values_.size(); ++i) {
+        if (col_types[i] == ValueType::kNull && !r.values_[i].IsNull()) {
+          adopt_col(i, r.values_[i].type);
           delta->schema = work_schema;
         }
       }
-      return ingest_row(r, 0, anchor_sorter, delta.get(), &cur_delta_bytes,
-                        nullptr);
+      return ingest_row(r, 0, anchor_sorter, delta.get(), &cur_db, nullptr);
     }));
-    std::vector<std::shared_ptr<SelectStatement>> anchor_branches;
-    std::vector<std::shared_ptr<SelectStatement>> recursive_branches;
+    std::vector<std::shared_ptr<SelectStatement>> anchor_branches, rec_branches;
     for (const auto& b : union_branches) {
       if (b != nullptr) {
-        (StatementReferencesCte(*b, cte_name_) ? recursive_branches
-                                               : anchor_branches)
+        (StatementReferencesCte(*b, cte_name_) ? rec_branches : anchor_branches)
             .push_back(b);
       }
     }
-    auto ingest_term_rel =
-        [&](const relational_detail::Relation& branch, bool poll_cancel,
-            int64_t depth, SorterPtr& sorter,
-            relational_detail::Relation* target, size_t* target_bytes,
-            uint64_t* added_count) -> Status {
+    auto ingest_rel = [&](const relational_detail::Relation& branch,
+                          bool poll_cancel, int64_t depth, SorterPtr& sorter,
+                          relational_detail::Relation* target, size_t* tb,
+                          uint64_t* cnt) -> Status {
       size_t iter = 0;
       return ForEachRowStatus(branch, [&](const Row& row) -> Status {
         if (poll_cancel) {
           RETURN_IF_FAIL(PollCancel(ctx, iter));
         }
-        ASSIGN_OR_RETURN(Row, coerced, coerce_term_row(row, &target->schema));
-        return ingest_row(std::move(coerced), depth, sorter, target,
-                          target_bytes, added_count);
+        ASSIGN_OR_RETURN(
+            Row, coerced,
+            CoerceCteTermRow(row, wcols, cte_name_, track_depth, work_schema,
+                             col_types, &target->schema, adopt_col));
+        return ingest_row(std::move(coerced), depth, sorter, target, tb, cnt);
       });
     };
     for (const auto& stmt : anchor_branches) {
       ASSIGN_OR_RETURN(
           relational_detail::Relation, branch,
           ExecuteSubqueryWithContext(ctx, *ctx->txn, *stmt, nullptr, {}));
-      RETURN_IF_FAIL(ingest_term_rel(branch, false, 0, anchor_sorter,
-                                     delta.get(), &cur_delta_bytes, nullptr));
+      RETURN_IF_FAIL(ingest_rel(branch, false, 0, anchor_sorter, delta.get(),
+                                &cur_db, nullptr));
     }
-    if (spilled_seen && anchor_sorter != nullptr) {
-      RETURN_IF_FAIL(merge_spilled_candidates(
-          anchor_sorter.get(), 0, delta.get(), &cur_delta_bytes, nullptr));
+    if (spilled && anchor_sorter != nullptr) {
+      RETURN_IF_FAIL(MergeCteSpilledCandidates(
+          ctx, anchor_sorter.get(), wcols, col_has_ci, &reached_seg, 0,
+          delta.get(), &cur_db, nullptr, emit_row));
     }
     RETURN_IF_FAIL(delta->FinishSpill());
 
-    converged = recursive_branches.empty();
+    converged = rec_branches.empty();
     for (size_t it = 0; !converged && it < kMaxIterations; ++it) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
-      const int64_t row_depth = static_cast<int64_t>(it) + 1;
+      const int64_t depth = static_cast<int64_t>(it) + 1;
       if (delta->TotalRows() == 0 ||
-          (track_depth && row_depth > depth_spec_->upper)) {
+          (track_depth && depth > depth_spec_->upper)) {
         converged = true;
         break;
       }
-      relational_detail::CteMap loop_ctes;
-      loop_ctes[cte_name_] = delta;
-      if (auto* rt = ctx->txn->execution_runtime()) {
-        rt->uncorrelated_results.clear();
-        rt->uncorrelated_results_by_fingerprint.clear();
-        rt->cte_subquery_results.clear();
-        rt->uncorrelated_key_memo.clear();
-        rt->uncorrelated_membership_by_node.clear();
-        rt->uncorrelated_scalar_by_node.clear();
-        rt->shared_exists_builds.clear();
-        rt->shared_exists_retained_rows = 0;
-        rt->correlated_indexes.clear();
-      }
+      relational_detail::CteMap loop_ctes{{cte_name_, delta}};
+      ClearCteExecRuntimeCaches(ctx->txn->execution_runtime());
       auto next_delta = std::make_shared<relational_detail::Relation>(
           ctx->txn->execution_runtime());
       next_delta->schema = work_schema;
@@ -3329,14 +3348,14 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
         }
         if (cand_sorter != nullptr) {
           RETURN_IF_FAIL(cand_sorter->Finish());
-          ASSIGN_OR_RETURN(SorterPtr, resorted, make_dedup_sorter(false));
+          ASSIGN_OR_RETURN(SorterPtr, resorted, make_sorter(false));
           RETURN_IF_FAIL(ForEachStreamRow(ctx, *cand_sorter, [&](Row&& r) {
             return resorted->AddRow(std::move(r));
           }));
           cand_sorter = std::move(resorted);
         }
         if (reached_seg != kInvalidSpillSegmentId) {
-          ASSIGN_OR_RETURN(SorterPtr, resort, make_dedup_sorter(true));
+          ASSIGN_OR_RETURN(SorterPtr, resort, make_sorter(true));
           {
             SpillSegmentReader rdr(&ctx->spill_store, reached_seg,
                                    SpillStore::kBlockSize);
@@ -3355,42 +3374,41 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
         }
         return Status::kSuccess;
       };
-      uint64_t added_this_round = 0;
-      for (const auto& stmt : recursive_branches) {
+      uint64_t added = 0;
+      for (const auto& stmt : rec_branches) {
         ASSIGN_OR_RETURN(relational_detail::Relation, branch,
                          ExecuteSubqueryWithContext(ctx, *ctx->txn, *stmt,
                                                     nullptr, loop_ctes));
         RETURN_IF_FAIL(promote_ci(branch));
-        RETURN_IF_FAIL(ingest_term_rel(branch, true, row_depth, cand_sorter,
-                                       next_delta.get(), &next_delta_bytes,
-                                       &added_this_round));
+        RETURN_IF_FAIL(ingest_rel(branch, true, depth, cand_sorter,
+                                  next_delta.get(), &next_db, &added));
       }
-      if (spilled_seen && cand_sorter != nullptr) {
-        RETURN_IF_FAIL(merge_spilled_candidates(
-            cand_sorter.get(), row_depth, next_delta.get(), &next_delta_bytes,
-            &added_this_round));
+      if (spilled && cand_sorter != nullptr) {
+        RETURN_IF_FAIL(MergeCteSpilledCandidates(
+            ctx, cand_sorter.get(), wcols, col_has_ci, &reached_seg, depth,
+            next_delta.get(), &next_db, &added, emit_row));
       }
       RETURN_IF_FAIL(next_delta->FinishSpill());
-      if (added_this_round == 0 && next_delta->TotalRows() == 0) {
+      if (added == 0 && next_delta->TotalRows() == 0) {
         converged = true;
         break;
       }
-      if (cur_delta_bytes > 0) {
-        delta_cache.Release(cur_delta_bytes);
+      if (cur_db > 0) {
+        delta_cache.Release(cur_db);
       }
-      cur_delta_bytes = next_delta_bytes;
-      next_delta_bytes = 0;
+      cur_db = next_db;
+      next_db = 0;
       delta = std::move(next_delta);
-      converged = track_depth && row_depth >= depth_spec_->upper;
+      converged = track_depth && depth >= depth_spec_->upper;
     }
   }
   if (!converged) {
-    return InvalidArg("recursive CTE " + cte_name_ +
-                      " exceeded maximum iteration limit (" +
-                      std::to_string(kMaxIterations) + ")" +
-                      (track_depth ? "; requested WITH DEPTH upper bound is " +
-                                         std::to_string(depth_spec_->upper)
-                                   : ""));
+    return InvalidArg(
+        "recursive CTE " + cte_name_ + " exceeded iteration limit (" +
+        std::to_string(kMaxIterations) + ")" +
+        (track_depth
+             ? "; WITH DEPTH upper bound=" + std::to_string(depth_spec_->upper)
+             : ""));
   }
   return finish_store();
 }
@@ -3519,16 +3537,15 @@ Status OocApplySource::Open(PipelineContext* ctx) {
 StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
                                          size_t max_rows) {
   out->Reset(output_schema_, max_rows);
-  auto spill_rows_to_active = [&](const std::vector<Row>& rows,
-                                  bool force_spill) -> Status {
-    active_inner_spill_ = MakeSpillStore(ctx, cache_budget_bytes_, force_spill);
+  auto spill_active = [&](const std::vector<Row>& rows, bool force) -> Status {
+    active_inner_spill_ = MakeSpillStore(ctx, cache_budget_bytes_, force);
     for (const Row& prev : rows) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
       RETURN_IF_FAIL(active_inner_spill_->AppendRow(prev));
     }
     return Status::kSuccess;
   };
-  auto begin_active_spill_read = [&]() -> Status {
+  auto start_spill_read = [&]() -> Status {
     RETURN_IF_FAIL(active_inner_spill_->Seal());
     RETURN_IF_FAIL(active_inner_spill_->ResetCursor());
     reading_inner_spill_ = true;
@@ -3554,25 +3571,24 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
       active_inner_chunk_.Reset();
       active_inner_idx_ = active_inner_chunk_idx_ = 0;
       if (inner_query_ != nullptr) {
-        bool cache_hit = false;
-        const size_t probe_hash =
+        bool hit = false;
+        const size_t h =
             allow_lru_cache_
                 ? relational_detail::GroupKeyTransparentHash{}(cur_outer_row_)
                 : 0;
         if (allow_lru_cache_) {
-          auto [first, last] = lru_index_.equal_range(probe_hash);
-          for (auto mit = first; mit != last; ++mit) {
-            if (EqualRowsExact(mit->second->key, cur_outer_row_)) {
-              active_inner_view_ = mit->second->rows;
-              if (std::next(mit->second) != lru_cache_.end()) {
-                lru_cache_.splice(lru_cache_.end(), lru_cache_, mit->second);
+          for (auto [f, l] = lru_index_.equal_range(h); f != l; ++f) {
+            if (EqualRowsExact(f->second->key, cur_outer_row_)) {
+              active_inner_view_ = f->second->rows;
+              if (std::next(f->second) != lru_cache_.end()) {
+                lru_cache_.splice(lru_cache_.end(), lru_cache_, f->second);
               }
-              cache_hit = true;
+              hit = true;
               break;
             }
           }
         }
-        if (!cache_hit) {
+        if (!hit) {
           relational_detail::Scope scope{.row = &cur_outer_row_,
                                          .schema = &outer_schema_};
           ASSIGN_OR_RETURN(relational_detail::Relation, rel,
@@ -3585,13 +3601,13 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
                                       rel.schema, inner_alias_);
             combined_schema_ = outer_schema_ + inner_schema_;
           }
-          size_t res_bytes = 0;
+          size_t rb_sum = 0;
           if (AlwaysSpill()) {
             active_inner_spill_ =
                 MakeSpillStore(ctx, cache_budget_bytes_, true);
           }
-          ScopeExit undo_inner([&]() {
-            ReleaseCacheBytes(grant_cache_, res_bytes);
+          ScopeExit undo([&]() {
+            ReleaseCacheBytes(grant_cache_, rb_sum);
             active_inner_rows_.clear();
             active_inner_spill_.reset();
           });
@@ -3602,10 +3618,10 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
               return active_inner_spill_->AppendRow(r);
             }
             const size_t rb = EstimateRowMemoryBytes(r);
-            if (WillAddExceedRaw(res_bytes, rb, cache_budget_bytes_) ||
+            if (WillAddExceedRaw(rb_sum, rb, cache_budget_bytes_) ||
                 (grant_cache_.has_value() && !grant_cache_->Reserve(rb))) {
-              ReleaseCacheBytes(grant_cache_, res_bytes);
-              RETURN_IF_FAIL(spill_rows_to_active(active_inner_rows_, false));
+              ReleaseCacheBytes(grant_cache_, rb_sum);
+              RETURN_IF_FAIL(spill_active(active_inner_rows_, false));
               FreeVec(active_inner_rows_);
               return active_inner_spill_->AppendRow(r);
             }
@@ -3619,77 +3635,73 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
                     grant_cache_->Release(rb);
                   }
                 },
-                "apply inner row allocation failed"));
-            res_bytes += rb;
+                "apply inner row alloc failed"));
+            rb_sum += rb;
             return Status::kSuccess;
           }));
-          undo_inner.Release();
+          undo.Release();
           if (active_inner_spill_ != nullptr) {
-            RETURN_IF_FAIL(begin_active_spill_read());
+            RETURN_IF_FAIL(start_spill_read());
           } else if (!allow_lru_cache_) {
             active_inner_view_ = std::make_shared<const std::vector<Row>>(
                 std::move(active_inner_rows_));
-            active_inner_res_bytes_ = res_bytes;
-          } else if (res_bytes <= cache_budget_bytes_) {
+            active_inner_res_bytes_ = rb_sum;
+          } else if (rb_sum <= cache_budget_bytes_) {
             const size_t extra = EstimateRowMemoryBytes(cur_outer_row_) + 64;
-            const bool exceeds =
-                WillAddExceedRaw(res_bytes, extra, cache_budget_bytes_);
-            const size_t entry_bytes =
-                exceeds ? cache_budget_bytes_ + 1 : res_bytes + extra;
+            const bool over =
+                WillAddExceedRaw(rb_sum, extra, cache_budget_bytes_);
+            const size_t eb = over ? cache_budget_bytes_ + 1 : rb_sum + extra;
             while (!lru_cache_.empty() &&
-                   WillAddExceedRaw(lru_bytes_, entry_bytes,
-                                    cache_budget_bytes_)) {
-              auto victim = lru_cache_.begin();
-              lru_bytes_ -= victim->bytes;
-              if (grant_cache_.has_value()) {
-                grant_cache_->Release(victim->bytes);
-              }
-              auto [vf, vl] = lru_index_.equal_range(victim->key_hash);
-              for (auto mit = vf; mit != vl; ++mit) {
-                if (mit->second == victim) {
-                  lru_index_.erase(mit);
+                   WillAddExceedRaw(lru_bytes_, eb, cache_budget_bytes_)) {
+              auto v = lru_cache_.begin();
+              lru_bytes_ -= v->bytes;
+              ReleaseCacheBytes(grant_cache_, v->bytes);
+              for (auto [vf, vl] = lru_index_.equal_range(v->key_hash);
+                   vf != vl; ++vf) {
+                if (vf->second == v) {
+                  lru_index_.erase(vf);
                   break;
                 }
               }
               lru_cache_.pop_front();
             }
-            auto shared_rows = std::make_shared<const std::vector<Row>>(
+            auto rows = std::make_shared<const std::vector<Row>>(
                 std::move(active_inner_rows_));
-            active_inner_view_ = shared_rows;
-            const size_t overhead = exceeds ? 0 : extra;
-            if (!exceeds && (!grant_cache_.has_value() ||
-                             grant_cache_->Reserve(overhead))) {
+            active_inner_view_ = rows;
+            const size_t ovh = over ? 0 : extra;
+            if (!over &&
+                (!grant_cache_.has_value() || grant_cache_->Reserve(ovh))) {
               const Status st = RunAllocSafeWithRollback(
                   [&]() {
                     lru_cache_.push_back({.key = cur_outer_row_,
-                                          .rows = shared_rows,
-                                          .bytes = entry_bytes,
-                                          .key_hash = probe_hash});
-                    lru_index_.emplace(probe_hash, std::prev(lru_cache_.end()));
+                                          .rows = rows,
+                                          .bytes = eb,
+                                          .key_hash = h});
+                    lru_index_.emplace(h, std::prev(lru_cache_.end()));
                     return Status::kSuccess;
                   },
                   [&]() {
                     if (lru_cache_.size() > lru_index_.size()) {
                       lru_cache_.pop_back();
                     }
-                    if (grant_cache_.has_value() && overhead > 0) {
-                      grant_cache_->Release(overhead);
+                    if (grant_cache_.has_value() && ovh > 0) {
+                      grant_cache_->Release(ovh);
                     }
                   },
-                  "apply lru cache allocation failed");
+                  "apply lru cache alloc failed");
               if (st != Status::kSuccess) {
-                ReleaseCacheBytes(grant_cache_, res_bytes);
+                ReleaseCacheBytes(grant_cache_, rb_sum);
                 active_inner_view_.reset();
                 return st;
               }
-              lru_bytes_ += entry_bytes;
+              lru_bytes_ += eb;
             } else {
-              ReleaseCacheBytes(grant_cache_, res_bytes);
-              if (!shared_rows->empty()) {
-                RETURN_IF_FAIL(spill_rows_to_active(*shared_rows, true));
+              ReleaseCacheBytes(grant_cache_, rb_sum);
+              if (!rows->empty()) {
+                RETURN_IF_FAIL(spill_active(*rows, true));
                 active_inner_view_.reset();
-                shared_rows.reset();
-                RETURN_IF_FAIL(begin_active_spill_read());
+                rows.reset();
+                RETURN_IF_FAIL(start_spill_read());
               }
             }
           }

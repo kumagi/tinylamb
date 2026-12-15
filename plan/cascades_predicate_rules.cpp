@@ -61,54 +61,21 @@ using StrVec = std::vector<Str>;
 using StrSet = std::unordered_set<Str>;
 using TVec = std::vector<NE>;
 
-bool In(const auto& x, const auto&... xs) { return ((x == xs) || ...); }
-bool Has(const auto& c, const auto& x) { return rg::find(c, x) != c.end(); }
-bool HasPred(const LE& e) { return e.predicate && *e.predicate; }
-bool IsCol(const Expr& e) { return e && e->Type() == Tag::kColumnValue; }
-bool IsConst(const Expr& e) { return e && e->Type() == Tag::kConstantValue; }
-const Col& ColOf(const Expr& e) { return e->AsColumnValue().GetColumnName(); }
-const Value& ValOf(const Expr& e) { return e->AsConstantValue().GetValue(); }
-bool Tagged(const Memo& m, GId g, SV p) { return m.Get(g).tag.starts_with(p); }
-Expr Canon(const auto& v) { return CanonicalizeConjuncts(CombineConjuncts(v)); }
-Str ExprText(const Expr& e) { return e ? e->ToString() : Str("<null>"); }
-bool IsNum(VT t) { return In(t, VT::kInt64, VT::kDouble); }
-bool IsComposite(VT t) { return In(t, VT::kArray, VT::kStruct); }
-bool IsIntOrNull(VT t) { return In(t, VT::kInt64, VT::kNull); }
-bool IsLogicOp(BO o) { return In(o, BO::kAnd, BO::kOr, BO::kXor); }
-bool IsOrderOp(BO o) {
-  return In(o, BO::kLessThan, BO::kLessThanEquals, BO::kGreaterThan,
-            BO::kGreaterThanEquals);
-}
-bool IsCmpOp(BO o) {
-  return In(o, BO::kEquals, BO::kNotEquals) || IsOrderOp(o);
-}
-bool IsAnyCmpOp(BO o) {
-  return IsCmpOp(o) || In(o, BO::kIsDistinctFrom, BO::kIsNotDistinctFrom);
-}
-bool SimpleAgg(const AggregateExpression& a) {
-  return !a.NeedsGroupContext() && !a.HasWhereFilter() && !a.HasInnerGroupBy();
-}
+using Bld = RuleBuilder;
+
+bool IsNum(VT t) { return OneOf(t, VT::kInt64, VT::kDouble); }
+bool IsComposite(VT t) { return OneOf(t, VT::kArray, VT::kStruct); }
+bool IsIntOrNull(VT t) { return OneOf(t, VT::kInt64, VT::kNull); }
+bool IsLogicOp(BO o) { return OneOf(o, BO::kAnd, BO::kOr, BO::kXor); }
+bool IsOrderOp(BO o) { return IsRangeCmp(o); }
+bool IsCmpOp(BO o) { return IsOrdCmp(o); }
+bool IsAnyCmpOp(BO o) { return IsAnyCmp(o); }
 bool ColMatches(const Col& a, const Col& b) {
   return a.name == b.name &&
          (a.schema.empty() || b.schema.empty() || a.schema == b.schema);
 }
 bool InColList(const std::vector<Col>& ks, const Col& c) {
   return rg::any_of(ks, [&](const Col& k) { return ColMatches(k, c); });
-}
-BO MirrorCmpOp(BO op) {
-  return op == BO::kLessThan            ? BO::kGreaterThan
-         : op == BO::kLessThanEquals    ? BO::kGreaterThanEquals
-         : op == BO::kGreaterThan       ? BO::kLessThan
-         : op == BO::kGreaterThanEquals ? BO::kLessThanEquals
-                                        : op;
-}
-LE MakeLE(Op op, std::vector<GId> kids, OptExpr pred = {}, TVec tgt = {},
-          Schema sch = {}) {
-  return {.operation = op,
-          .children = std::move(kids),
-          .predicate = std::move(pred),
-          .target_list = std::move(tgt),
-          .output_schema = std::move(sch)};
 }
 LE MakeAggLike(const LE& src, GId child, TVec targets) {
   return {.operation = Op::kAggregation,
@@ -121,41 +88,10 @@ LE MakeAggLike(const LE& src, GId child, TVec targets) {
 }
 GId Derive(Memo& m, const StrVec& rels, SV tag, LE e, GIds forbid,
            GId inherit_from = kInvalidGroup) {
-  const GId id = Has(e.children, kInvalidGroup)
-                     ? kInvalidGroup
-                     : m.EnsureDerivedGroup(rels, tag);
-  if (id == kInvalidGroup || Has(forbid, id)) {
-    return kInvalidGroup;
-  }
-  if (inherit_from != kInvalidGroup) {
-    InheritBranchLocal(m, id, inherit_from);
-  }
-  m.AddExpression(id, std::move(e));
-  return id;
+  return Bld{m, inherit_from}.Derive(rels, tag, std::move(e), forbid,
+                                     inherit_from != kInvalidGroup);
 }
-void EmitIf(Memo& m, GId g, LE e) {
-  if (!Has(e.children, kInvalidGroup)) {
-    m.AddExpression(g, std::move(e));
-  }
-}
-bool HasOp(const Memo& m, GId gid, Op op) {
-  return rg::any_of(m.Get(gid).expressions,
-                    [op](const LE& e) { return e.operation == op; });
-}
-bool HasScanOf(const Memo& m, GId gid, const Str& rel) {
-  return rg::any_of(m.Get(gid).expressions, [&](const LE& e) {
-    return e.operation == Op::kScan && e.table == rel;
-  });
-}
-const Column* LookupSchemaCol(const Schema& s, const Str& name) {
-  const int off = s.Offset(Col("", name));
-  return off >= 0 ? &s.GetColumn(static_cast<size_t>(off)) : nullptr;
-}
-const Column* LookupMemoCol(const Memo& m, const Col& col) {
-  const auto& sc = m.GetTableSchemas();
-  const auto it = col.schema.empty() ? sc.end() : sc.find(col.schema);
-  return it != sc.end() ? LookupSchemaCol(it->second, col.name) : nullptr;
-}
+void EmitIf(Memo& m, GId g, LE e) { Bld{m, g}.Emit(std::move(e)); }
 TVec SchemaToTargets(const Schema& s, SV def_schema = {}) {
   TVec cols;
   cols.reserve(s.ColumnCount());
@@ -277,16 +213,8 @@ std::optional<ColConstCmp> MatchColConstCmp(const Expr& e,
   const auto h = MatchTypedConstBin(e, Tag::kColumnValue, reject_param);
   return h ? std::optional(
                  ColConstCmp{ColOf(*h->side), ValOf(*h->cside),
-                             h->on_left ? h->raw_op : MirrorCmpOp(h->raw_op)})
+                             h->on_left ? h->raw_op : MirrorCmp(h->raw_op)})
            : std::nullopt;
-}
-std::optional<std::pair<Col, Col>> MatchColEq(const Expr& e) {
-  const auto* b =
-      e && e->Type() == Tag::kBinaryExp ? &e->AsBinaryExpression() : nullptr;
-  return b != nullptr && b->Op() == BO::kEquals && IsCol(b->Left()) &&
-                 IsCol(b->Right())
-             ? std::optional(std::pair{ColOf(b->Left()), ColOf(b->Right())})
-             : std::nullopt;
 }
 size_t CollectEquiJoinCols(const std::vector<Expr>& conjs, const Str& lrel,
                            const Str& rrel, StrSet* lcols, StrSet* rcols) {
@@ -503,8 +431,9 @@ std::optional<VT> SafeExtType(const Memo& m, const Expr& e, size_t depth = 0) {
   if (tag == Tag::kUnaryExp) {
     const auto& u = e->AsUnaryExpression();
     const auto ct = rec(u.Child());
-    return !ct                                       ? std::nullopt
-           : In(u.Op(), UO::kIsNull, UO::kIsNotNull) ? std::optional(VT::kInt64)
+    return !ct ? std::nullopt
+           : OneOf(u.Op(), UO::kIsNull, UO::kIsNotNull)
+               ? std::optional(VT::kInt64)
            : u.Op() == UO::kNot
                ? opt(IsIntOrNull(*ct), VT::kInt64)
                : opt(u.Op() == UO::kMinus && *ct == VT::kDouble, VT::kDouble);
@@ -512,7 +441,7 @@ std::optional<VT> SafeExtType(const Memo& m, const Expr& e, size_t depth = 0) {
   if (tag == Tag::kBinaryExp) {
     const auto& b = e->AsBinaryExpression();
     const BO op = b.Op();
-    if (In(op, BO::kLike, BO::kNotLike)) {
+    if (OneOf(op, BO::kLike, BO::kNotLike)) {
       if (!b.Left() || !IsConst(b.Right()) ||
           CollationOfExpression(e) != Collation::kNone ||
           CollationOfExpression(b.Left()) != Collation::kNone) {
@@ -525,7 +454,7 @@ std::optional<VT> SafeExtType(const Memo& m, const Expr& e, size_t depth = 0) {
            !pat.IsCaseInsensitive() &&
            !HasTrailingUnescapedBackslash(pat.value.varchar_value));
       const auto lt = pok ? rec(b.Left()) : std::nullopt;
-      return opt(lt && (pat.IsNull() || In(*lt, VT::kVarChar, VT::kNull)),
+      return opt(lt && (pat.IsNull() || OneOf(*lt, VT::kVarChar, VT::kNull)),
                  VT::kInt64);
     }
     const auto lt = rec(b.Left()), rt = rec(b.Right());
@@ -537,7 +466,7 @@ std::optional<VT> SafeExtType(const Memo& m, const Expr& e, size_t depth = 0) {
                                : ExtendedTypesComparable(*lt, *rt),
                  VT::kInt64);
     }
-    if (!In(op, BO::kAdd, BO::kSubtract, BO::kMultiply)) {
+    if (!OneOf(op, BO::kAdd, BO::kSubtract, BO::kMultiply)) {
       return std::nullopt;
     }
     const bool zl = IsIntConst(b.Left(), 0), zr = IsIntConst(b.Right(), 0);
@@ -574,16 +503,17 @@ std::optional<VT> SafeExtType(const Memo& m, const Expr& e, size_t depth = 0) {
   auto all_is = [&](VT want) {
     return rg::all_of(args, [&](const Expr& a) {
       const auto t = rec(a);
-      return t && In(*t, want, VT::kNull);
+      return t && OneOf(*t, want, VT::kNull);
     });
   };
-  if ((In(nm, "upper", "lower") && na == 1) ||
-      (In(nm, "trim", "ltrim", "rtrim") && In(na, size_t{1}, size_t{2}))) {
+  if ((OneOf(nm, "upper", "lower") && na == 1) ||
+      (OneOf(nm, "trim", "ltrim", "rtrim") &&
+       OneOf(na, size_t{1}, size_t{2}))) {
     return opt(all_is(VT::kVarChar), VT::kVarChar);
   }
   if (na == 1 &&
-      (nm == "abs" || In(nm, "length", "char_length", "character_length",
-                         "byte_length", "octet_length"))) {
+      (nm == "abs" || OneOf(nm, "length", "char_length", "character_length",
+                            "byte_length", "octet_length"))) {
     return nm == "abs" ? opt(all_is(VT::kDouble), VT::kDouble)
                        : opt(all_is(VT::kVarChar), VT::kInt64);
   }
@@ -634,8 +564,8 @@ OptExpr RewriteColumnsWithMap(const Expr& e, const auto& map_col,
   if (t == Tag::kConstantValue || t == Tag::kColumnValue) {
     return t == Tag::kConstantValue ? OptExpr(e) : map_col(ColOf(e));
   }
-  if (!In(t, Tag::kUnaryExp, Tag::kBinaryExp, Tag::kInExp,
-          Tag::kFunctionCallExp)) {
+  if (!OneOf(t, Tag::kUnaryExp, Tag::kBinaryExp, Tag::kInExp,
+             Tag::kFunctionCallExp)) {
     return std::nullopt;
   }
   return MapKids(e, [&](const Expr& k) {
@@ -832,8 +762,8 @@ Expr NormalizeNot(const Expr& e) {
     if (ch->Type() == Tag::kBinaryExp) {
       const auto& b = ch->AsBinaryExpression();
       const BO op = b.Op();
-      const bool eq = In(op, BO::kEquals, BO::kNotEquals);
-      if (eq || In(op, BO::kAnd, BO::kOr)) {
+      const bool eq = OneOf(op, BO::kEquals, BO::kNotEquals);
+      if (eq || OneOf(op, BO::kAnd, BO::kOr)) {
         auto wrap = [&](const Expr& x) {
           return NormalizeNot(eq ? x : UnaryExpressionExp(x, UO::kNot));
         };
@@ -878,8 +808,8 @@ void NoOpWinElim(const Bindings&, Memo& m, GId g, const LE& expr) {
       return;
     }
     auto cc = BranchOutputColumns(m, m.Get(cid));
-    if (!cc && !In(expr.output_schema.ColumnCount(), size_t{0},
-                   expr.target_list.size())) {
+    if (!cc && !OneOf(expr.output_schema.ColumnCount(), size_t{0},
+                      expr.target_list.size())) {
       return;
     }
     TVec pt = cc ? std::move(*cc) : TVec{};
@@ -934,7 +864,7 @@ void ProbeTag(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     seeds.push_back({.operation = Op::kScan, .table = prels[0]});
   } else if (prels.size() > 1) {
     for (const LE& c : m.Get(pid).expressions) {
-      if (In(c.operation, Op::kJoin, Op::kSemiJoin)) {
+      if (OneOf(c.operation, Op::kJoin, Op::kSemiJoin)) {
         seeds.push_back(c);
       }
     }
@@ -992,7 +922,7 @@ void JoinPredTrans(const Bindings&, Memo& m, GId g, const LE& expr) {
       const Str cs = cand->ToString(),
                 rs = mk(inf->second, inf->first)->ToString();
       if (!rg::any_of(conjs, [&](const Expr& c) {
-            return In(c->ToString(), cs, rs);
+            return OneOf(c->ToString(), cs, rs);
           })) {
         conjs.push_back(cand);
         added = true;
@@ -1049,13 +979,13 @@ bool FreeOfDataDepErrors(const Expr& e) {
     return false;
   }
   const Tag t = e->Type();
-  if (In(t, Tag::kConstantValue, Tag::kColumnValue)) {
+  if (OneOf(t, Tag::kConstantValue, Tag::kColumnValue)) {
     return true;
   }
   if (t == Tag::kUnaryExp) {
     const auto& u = e->AsUnaryExpression();
-    return In(u.Op(), UO::kIsNull, UO::kIsNotNull, UO::kNot, UO::kIsTrue,
-              UO::kIsNotTrue, UO::kIsFalse, UO::kIsNotFalse) &&
+    return OneOf(u.Op(), UO::kIsNull, UO::kIsNotNull, UO::kNot, UO::kIsTrue,
+                 UO::kIsNotTrue, UO::kIsFalse, UO::kIsNotFalse) &&
            FreeOfDataDepErrors(u.Child());
   }
   if (t == Tag::kBinaryExp) {
@@ -1187,8 +1117,8 @@ void RecTermPredPush(const Bindings& bd, Memo& m, GId g, const LE& expr) {
           cmp->val.IsNull() || cmp->val.type != VT::kInt64) {
         return false;
       }
-      const bool is_lt = In(cmp->op, BO::kLessThan, BO::kLessThanEquals);
-      const bool strict = In(cmp->op, BO::kLessThan, BO::kGreaterThan);
+      const bool is_lt = OneOf(cmp->op, BO::kLessThan, BO::kLessThanEquals);
+      const bool strict = OneOf(cmp->op, BO::kLessThan, BO::kGreaterThan);
       const int64_t n = cmp->val.value.int_value;
       const int64_t lim = is_lt ? std::numeric_limits<int64_t>::min()
                                 : std::numeric_limits<int64_t>::max();
@@ -1322,7 +1252,7 @@ void FiltAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   }
   for (const LE& sel : m.Get(sid).expressions) {
     if (sel.operation != Op::kSelection || sel.children.empty() ||
-        !HasPred(sel) || In(sel.children[0], g, sid) ||
+        !HasPred(sel) || OneOf(sel.children[0], g, sid) ||
         !SafeToReduceEvaluationCount(*sel.predicate)) {
       continue;
     }
@@ -1388,7 +1318,8 @@ void AggUnionTranspose(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       const Str lo = AsciiToLower(t.name);
       // SUM excluded: splitting INT64 SUM can mask or introduce overflow.
       if (t.name.empty() || !seen_agg.insert(lo).second || a.Distinct() ||
-          !SimpleAgg(a) || !In(a.GetType(), AT::kCount, AT::kMin, AT::kMax)) {
+          !SimpleAgg(a) ||
+          !OneOf(a.GetType(), AT::kCount, AT::kMin, AT::kMax)) {
         return;
       }
       if (used_lower.contains(lo)) {
@@ -1579,7 +1510,8 @@ void OrToUnion(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       Expr cur = std::move(stk.back());
       stk.pop_back();
       const Tag t = cur->Type();
-      if (In(t, Tag::kQueryExp, Tag::kAggregateExp, Tag::kWindowFunctionExp) ||
+      if (OneOf(t, Tag::kQueryExp, Tag::kAggregateExp,
+                Tag::kWindowFunctionExp) ||
           (t == Tag::kFunctionCallExp &&
            GetFunctionVolatility(cur->AsFunctionCallExpression().FuncName()) !=
                Volatility::kImmutable) ||
@@ -1617,7 +1549,7 @@ void OrToUnion(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     const GId bg = m.EnsureDerivedGroup(
         in_rels, "or_union_branch:" + IntegerToString(in_id) + ':' +
                      IntegerToString(i) + ':' + bp->ToString());
-    if (In(bg, in_id, g)) {
+    if (OneOf(bg, in_id, g)) {
       return;
     }
     m.Get(bg).branch_local = true;
@@ -1851,14 +1783,14 @@ void CastPushOnCmp(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         const Str up = AsciiToUpper(cast.TargetTypeName());
         const char* back =
             (src == VT::kInt64 && !cm->IsUnsigned() &&
-             In(up, "INT64", "INT", "INTEGER"))
+             OneOf(up, "INT64", "INT", "INTEGER"))
                 ? "INT64"
             : (src == VT::kVarChar && !cm->IsInterval() &&
                cm->GetCollation() == 0 && cv.Collation() == 0 &&
-               In(up, "STRING", "VARCHAR", "TEXT"))
+               OneOf(up, "STRING", "VARCHAR", "TEXT"))
                 ? "STRING"
-            : (src == VT::kDouble && In(up, "FLOAT64", "DOUBLE")) ? "FLOAT64"
-            : (src == VT::kDate && In(up, "DATE", "TIMESTAMP", "DATETIME"))
+            : (src == VT::kDouble && OneOf(up, "FLOAT64", "DOUBLE")) ? "FLOAT64"
+            : (src == VT::kDate && OneOf(up, "DATE", "TIMESTAMP", "DATETIME"))
                 ? "DATE"
                 : nullptr;
         if (back == nullptr) {
@@ -1896,7 +1828,7 @@ void ExtractYearSarg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     }
     const auto& call = (*hit->side)->AsFunctionCallExpression();
     const Value& yv = ValOf(*hit->cside);
-    const BO op = hit->on_left ? hit->raw_op : MirrorCmpOp(hit->raw_op);
+    const BO op = hit->on_left ? hit->raw_op : MirrorCmp(hit->raw_op);
     if ((op != BO::kEquals && !IsOrderOp(op)) ||
         call.FuncName() != "extract_year" || call.Args().size() != 1 ||
         !IsCol(call.Args()[0]) || yv.IsNull() || yv.type != VT::kInt64) {
@@ -1923,10 +1855,10 @@ void ExtractYearSarg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
                    BinaryExpressionExp(col, BO::kLessThan, hi)})
             : BinaryExpressionExp(
                   col,
-                  In(op, BO::kGreaterThan, BO::kGreaterThanEquals)
+                  OneOf(op, BO::kGreaterThan, BO::kGreaterThanEquals)
                       ? BO::kGreaterThanEquals
                       : BO::kLessThan,
-                  In(op, BO::kLessThan, BO::kGreaterThanEquals) ? lo : hi);
+                  OneOf(op, BO::kLessThan, BO::kGreaterThanEquals) ? lo : hi);
     m.MergeScanFilter(g, bound);
   }
 }
@@ -1950,18 +1882,18 @@ void CmpSelfPreds(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         const Col& cn = ColOf(b.Left());
         const Column* cm = LookupMemoCol(m, cn);
         if (cm == nullptr ||
-            (!In(cm->Type(), VT::kInt64, VT::kDate, VT::kVarChar) &&
+            (!OneOf(cm->Type(), VT::kInt64, VT::kDate, VT::kVarChar) &&
              !(cm->Type() == VT::kBytes && !cm->IsVector()))) {
           return std::nullopt;
         }
         const Expr col = ColumnValueExp(cn);
         return op == BO::kEquals
                    ? UnaryExpressionExp(col, UO::kIsNotNull)
-                   : CaseExpressionExp(
-                         {{UnaryExpressionExp(col, UO::kIsNull),
-                           ConstantValueExp(Value())}},
-                         ConstantValueExp(Value(In(op, BO::kLessThanEquals,
-                                                   BO::kGreaterThanEquals))));
+                   : CaseExpressionExp({{UnaryExpressionExp(col, UO::kIsNull),
+                                         ConstantValueExp(Value())}},
+                                       ConstantValueExp(Value(
+                                           OneOf(op, BO::kLessThanEquals,
+                                                 BO::kGreaterThanEquals))));
       });
 }
 
@@ -1971,10 +1903,6 @@ void PushExtSelThruAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   }
   const auto conjs = SplitConjuncts(*expr.predicate);
   const std::vector<LE> acands = m.Get(bd.at("agg")).expressions;
-  auto matches_col = [](const NE& out, const Col& c) {
-    return (!out.name.empty() && out.name == c.ToString()) ||
-           (IsCol(out.expression) && ColOf(out.expression) == c);
-  };
   for (const LE& agg : acands) {
     if (agg.operation != Op::kAggregation || agg.children.empty() ||
         agg.grouping_sets.empty() ||
@@ -2003,14 +1931,14 @@ void PushExtSelThruAgg(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     }
     for (const Expr& k : agg.grouping_sets) {
       if (IsCol(k) && !rg::any_of(grouping, [&](const NE& o) {
-            return matches_col(o, ColOf(k));
+            return OutputMatchesColumn(o, ColOf(k));
           })) {
         grouping.emplace_back(ColOf(k).ToString(), k);
       }
     }
     auto map_col = [&](const Col& col) -> OptExpr {
       const auto it = rg::find_if(
-          grouping, [&](const NE& o) { return matches_col(o, col); });
+          grouping, [&](const NE& o) { return OutputMatchesColumn(o, col); });
       if (it != grouping.end() || !col.schema.empty()) {
         return it != grouping.end() ? OptExpr(it->expression) : std::nullopt;
       }

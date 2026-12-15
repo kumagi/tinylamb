@@ -41,11 +41,8 @@ UnnestExecutor::UnnestExecutor(TransactionContext& ctx, Schema child_schema,
 
 namespace {
 
-// GoogleSQL coerces array literal elements to the array's declared element
-// type (`UNNEST([DATE '2000-01-02', '2000-10-20'])` must yield DATE cells),
-// but a surviving mixed DATE/text array surfaces as a per-row type flip that
-// vectorized consumers reject (column vector type mismatch).  Normalize
-// textual elements back to the declared runtime type at the unnest boundary.
+// GoogleSQL coerces array elements to the declared element type; normalize
+// surviving DATE text cells so vectorized column layouts stay uniform.
 Status CoerceElementsToDeclaredType(Value* array_val) {
   if (array_val == nullptr || !array_val->IsArray()) {
     return Status::kSuccess;
@@ -72,12 +69,8 @@ Status CoerceElementsToDeclaredType(Value* array_val) {
   return Status::kSuccess;
 }
 
-// Re-projects one unnest relation onto the plan's declared unnest section.
-// The relation shape is inferred per array value (a NULL element decodes as a
-// scalar cell while a sibling row flattens struct members), so the width can
-// disagree between rows.  Matching the plan schema by (lower-cased) column
-// name keeps vectorized consumers that pin the chunk layout on the first row
-// from rejecting later rows ("data chunk row width mismatch").
+// Re-projects unnested rows onto `plan_schema` by column name so per-row
+// NULL-vs-struct decoding cannot cause width mismatches.
 std::vector<Row> AlignRowsToSchema(const Schema& plan_schema,
                                    const Schema& rel_schema,
                                    std::vector<Row> rows) {
@@ -187,38 +180,31 @@ bool UnnestExecutor::NextRow(Row* dst, RowPosition* rp) {
     if (rel.GetStatus() != Status::kSuccess) {
       return FailWith(rel.GetStatus());
     }
-    std::vector<Row> unnested_rows;
-    if (rel.HasSpill() || rel.HasColumnarOnly() || rel.HasSharedRowsOnly()) {
+    std::vector<Row> unnested;
+    if (rel.HasSpill() || rel.HasVirtualNullRowsOnly() ||
+        rel.HasSharedRowsOnly()) {
       if (const Status st = rel.FinishSpill(); st != Status::kSuccess) {
         return FailWith(st);
       }
-      const Status st =
-          rel.ForEachRow([&](const Row& row) { unnested_rows.push_back(row); });
-      if (st != Status::kSuccess) {
+      if (const Status st =
+              rel.ForEachRow([&](const Row& r) { unnested.push_back(r); });
+          st != Status::kSuccess) {
         return FailWith(st);
       }
     } else {
-      unnested_rows = std::move(rel.rows);
+      unnested = std::move(rel.rows);
     }
-    if (output_schema_.ColumnCount() > 0) {
-      unnested_rows = AlignRowsToSchema(output_schema_, rel.schema,
-                                        std::move(unnested_rows));
-    }
-    current_unnested_rows_ = std::move(unnested_rows);
+    current_unnested_rows_ =
+        output_schema_.ColumnCount() > 0
+            ? AlignRowsToSchema(output_schema_, rel.schema, std::move(unnested))
+            : std::move(unnested);
     if (current_unnested_rows_.empty() && left_outer_) {
-      // OUTER unnest: an empty (or NULL) array emits one row of NULLs so the
-      // driving row survives with NULL-extended unnest columns.
-      // Width is size_t, not slot_t (a u16): the output schema may be wider
-      // than 65535 columns, and narrowing here would truncate a wide row
-      // into a short NULL vector. Only LEFT OUTER UNNEST is implemented:
-      // an unnested array has no independent "right side" rows to preserve,
-      // so FULL OUTER UNNEST has no path through the planner (the left outer
-      // flag below is the only outer mode this operator understands).
+      // Width is size_t (not slot_t) so schemas wider than 65535 columns don't
+      // truncate.
       const size_t width = output_schema_.ColumnCount() > 0
                                ? output_schema_.ColumnCount()
                                : rel.schema.ColumnCount();
-      std::vector<Value> nulls(width);
-      current_unnested_rows_.emplace_back(std::move(nulls));
+      current_unnested_rows_.emplace_back(std::vector<Value>(width));
     }
   }
 }

@@ -59,59 +59,7 @@ SpillFile::SpillFile() {
   }
 }
 
-SpillFile::SpillFile(SpillFile&& other) noexcept
-    : path_(std::move(other.path_)),
-      stream_(std::move(other.stream_)),
-      count_(other.count_),
-      file_bytes_(other.file_bytes_),
-      finish_error_(std::move(other.finish_error_)),
-      writing_(other.writing_),
-      finished_(other.finished_),
-      has_positions_(other.has_positions_) {
-  // Clear the moved-from state so this object exclusively owns the file:
-  // otherwise destroying `other` would delete the file still in use here.
-  other.count_ = 0;
-  other.file_bytes_ = 0;
-  other.finish_error_ = Status::kSuccess;
-  other.path_.clear();
-  other.writing_ = false;
-  other.finished_ = false;
-  other.has_positions_ = false;
-}
-
-SpillFile& SpillFile::operator=(SpillFile&& other) noexcept {
-  if (this != &other) {
-    if (stream_.is_open()) {
-      stream_.close();
-    }
-    // Same non-throwing cleanup as ~SpillFile: the error_code overload of
-    // remove() treats "not found" as a normal result, so the throwing
-    // exists() probe is unnecessary — and it could not throw inside this
-    // noexcept function anyway without calling std::terminate.
-    if (!path_.empty()) {
-      std::error_code ec;
-      std::filesystem::remove(path_, ec);
-    }
-    path_ = std::move(other.path_);
-    stream_ = std::move(other.stream_);
-    count_ = other.count_;
-    file_bytes_ = other.file_bytes_;
-    finish_error_ = other.finish_error_;
-    writing_ = other.writing_;
-    finished_ = other.finished_;
-    has_positions_ = other.has_positions_;
-    other.count_ = 0;
-    other.file_bytes_ = 0;
-    other.finish_error_ = Status::kSuccess;
-    other.path_.clear();
-    other.writing_ = false;
-    other.finished_ = false;
-    other.has_positions_ = false;
-  }
-  return *this;
-}
-
-SpillFile::~SpillFile() {
+void SpillFile::Cleanup() noexcept {
   if (stream_.is_open()) {
     stream_.close();
   }
@@ -121,13 +69,30 @@ SpillFile::~SpillFile() {
   }
 }
 
+void SpillFile::MoveFrom(SpillFile&& other) noexcept {
+  path_ = std::exchange(other.path_, {});
+  stream_ = std::move(other.stream_);
+  count_ = std::exchange(other.count_, 0);
+  file_bytes_ = std::exchange(other.file_bytes_, 0);
+  finish_error_ = std::exchange(other.finish_error_, Status::kSuccess);
+  writing_ = std::exchange(other.writing_, false);
+  finished_ = std::exchange(other.finished_, false);
+  has_positions_ = std::exchange(other.has_positions_, false);
+}
+
+SpillFile::SpillFile(SpillFile&& other) noexcept { MoveFrom(std::move(other)); }
+
+SpillFile& SpillFile::operator=(SpillFile&& other) noexcept {
+  if (this != &other) {
+    Cleanup();
+    MoveFrom(std::move(other));
+  }
+  return *this;
+}
+
+SpillFile::~SpillFile() { Cleanup(); }
+
 namespace {
-// Issue 357/5033: a failed direct write()/open() on the spill stream leaves
-// the true cause in errno, which used to be dropped -- every disk-full
-// (ENOSPC) event surfaced as the bare "spill write failed: <path>" the TPC-DS
-// benchmark logged.  Map quota/space errors to kNoSpace with an actionable
-// hint and embed errno in the remaining IOError text (same classification as
-// common/spill/spill_store.cpp's ErrnoToSpillStatus).
 Status SpillWriteStatus(const char* context,
                         const std::filesystem::path& path) {
   const int err = errno;
@@ -216,30 +181,57 @@ Status EncodeFramedSpillRow(const Row& row, std::string* encoded_out) {
   return Status::kSuccess;
 }
 
+Status TruncatedError(const std::filesystem::path& path,
+                      uint64_t remaining_hint) {
+  std::string msg = "truncated spill file: " + path.string();
+  if (remaining_hint > 0) {
+    msg += " (" + std::to_string(remaining_hint) +
+           " row(s) still expected by the count header)";
+  }
+  return StatusError(StatusCode::kCorrupt, std::move(msg));
+}
+
+template <typename T>
+void WritePod(std::ostream& s, const T& val) {
+  std::array<char, sizeof(T)> bytes{};
+  std::memcpy(bytes.data(), &val, sizeof(T));
+  s.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+template <typename T>
+bool ReadPod(std::istream& s, T* out) {
+  std::array<char, sizeof(T)> bytes{};
+  s.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  if (s.gcount() != static_cast<std::streamsize>(bytes.size())) {
+    return false;
+  }
+  std::memcpy(out, bytes.data(), sizeof(T));
+  return true;
+}
+
+StatusOr<uint64_t> ReadAndVerifyHeader(std::istream& s,
+                                       const std::filesystem::path& path,
+                                       uint64_t expected_count) {
+  uint64_t stored = 0;
+  if (!ReadPod(s, &stored)) {
+    return StatusError(StatusCode::kCorrupt,
+                       "truncated spill file header: " + path.string());
+  }
+  if (stored != expected_count) {
+    return StatusError(StatusCode::kCorrupt,
+                       "spill file header mismatch: " + path.string());
+  }
+  return stored;
+}
+
 Status ReadFramedSpillRow(std::istream& stream,
                           const std::filesystem::path& path,
                           uint64_t file_bytes, uint64_t remaining_hint,
                           std::string* decode_buf, Row* out) {
-  auto truncated_error = [&]() -> Status {
-    if (remaining_hint > 0) {
-      return StatusError(StatusCode::kCorrupt,
-                         "truncated spill file: " + path.string() + " (" +
-                             std::to_string(remaining_hint) +
-                             " row(s) still expected by the count header)");
-    }
-    return StatusError(StatusCode::kCorrupt,
-                       "truncated spill file: " + path.string());
-  };
-
-  std::array<char, sizeof(uint32_t)> len_bytes{};
-  stream.read(len_bytes.data(), static_cast<std::streamsize>(len_bytes.size()));
-  if (stream.gcount() != static_cast<std::streamsize>(len_bytes.size())) {
-    return truncated_error();
-  }
   uint32_t frame_len = 0;
-  std::memcpy(&frame_len, len_bytes.data(), sizeof(frame_len));
-  if (file_bytes > 0 && static_cast<uint64_t>(frame_len) > file_bytes) {
-    return truncated_error();
+  if (!ReadPod(stream, &frame_len) ||
+      (file_bytes > 0 && static_cast<uint64_t>(frame_len) > file_bytes)) {
+    return TruncatedError(path, remaining_hint);
   }
   RETURN_IF_FAIL(RunAllocSafe(
       [&]() -> Status {
@@ -251,19 +243,16 @@ Status ReadFramedSpillRow(std::istream& stream,
   if (frame_len > 0) {
     stream.read(decode_buf->data(), static_cast<std::streamsize>(frame_len));
     if (stream.gcount() != static_cast<std::streamsize>(frame_len)) {
-      return truncated_error();
+      return TruncatedError(path, remaining_hint);
     }
   }
   std::string_view view(decode_buf->data(), frame_len);
-  StatusOr<Row> decoded = DecodeSpillRow(&view);
-  if (!decoded.HasValue()) {
-    return decoded.GetStatus();
-  }
+  ASSIGN_OR_RETURN(Row, decoded, DecodeSpillRow(&view));
   if (!view.empty()) {
     return StatusError(StatusCode::kCorrupt,
                        "trailing bytes in spill row frame: " + path.string());
   }
-  *out = decoded.MoveValue();
+  *out = std::move(decoded);
   return Status::kSuccess;
 }
 }  // namespace
@@ -285,14 +274,7 @@ Status SpillFile::OpenForWrite() {
     stream_.clear();
     return err;
   }
-  // Placeholder for count; rewritten in FinishWriting.
-  // Copy into a char buffer rather than reinterpret_casting the integer:
-  // byte-wise memcpy avoids aliasing/alignment assumptions about the stream.
-  const uint64_t zero = 0;
-  std::array<char, sizeof(zero)> zero_bytes{};
-  std::memcpy(zero_bytes.data(), &zero, sizeof(zero));
-  stream_.write(zero_bytes.data(),
-                static_cast<std::streamsize>(zero_bytes.size()));
+  WritePod(stream_, uint64_t{0});
   if (!stream_) {
     const Status err = SpillWriteStatus("spill write failed", path_);
     stream_.close();
@@ -303,17 +285,16 @@ Status SpillFile::OpenForWrite() {
   return Status::kSuccess;
 }
 
-Status SpillFile::Append(const Row& row) {
+Status SpillFile::AppendImpl(const Row& row, const RowPosition* position) {
   if (finished_) {
     return StatusError(StatusCode::kInvalidArgument,
                        "Append after FinishWriting");
   }
-  if (count_ > 0 && has_positions_) {
+  const bool want_positions = (position != nullptr);
+  if (count_ > 0 && has_positions_ != want_positions) {
     return StatusError(StatusCode::kInvalidArgument,
                        "SpillFile position mode mismatch");
   }
-  // Validate and encode before changing the file so a rejected row can be
-  // skipped and the rows already in the file remain readable.
   RETURN_IF_FAIL(CheckSpillRowSerializable(row));
   std::string encoded;
   RETURN_IF_FAIL(EncodeFramedSpillRow(row, &encoded));
@@ -324,74 +305,34 @@ Status SpillFile::Append(const Row& row) {
                                 "injected spill I/O failure during write");
     return finish_error_;
   }
-  const auto frame_len = static_cast<uint32_t>(encoded.size());
-  std::array<char, sizeof(frame_len)> len_bytes{};
-  std::memcpy(len_bytes.data(), &frame_len, sizeof(frame_len));
-  stream_.write(len_bytes.data(),
-                static_cast<std::streamsize>(len_bytes.size()));
+  WritePod(stream_, static_cast<uint32_t>(encoded.size()));
   if (!encoded.empty()) {
     stream_.write(encoded.data(), static_cast<std::streamsize>(encoded.size()));
+  }
+  if (position != nullptr) {
+    Encoder enc(stream_);
+    enc << *position;
+    if (const Status st = enc.GetStatus(); st != Status::kSuccess) {
+      finished_ = true;
+      finish_error_ = st;
+      return st;
+    }
   }
   if (!stream_) {
     finished_ = true;
     finish_error_ = SpillWriteStatus("spill write failed", path_);
     return finish_error_;
   }
-  // Commit the layout only after the row actually reached the file. A failed
-  // OpenForWrite/encode must leave has_positions_ alone, otherwise a later
-  // append of the other kind could proceed with count_ == 0 while the stream
-  // already carries the first kind's format (header/body mismatch).
-  has_positions_ = false;
+  // Commit layout only after the write succeeds so count_ == 0 stays clean.
+  has_positions_ = want_positions;
   ++count_;
   return Status::kSuccess;
 }
 
+Status SpillFile::Append(const Row& row) { return AppendImpl(row, nullptr); }
+
 Status SpillFile::Append(const Row& row, const RowPosition& position) {
-  if (finished_) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "Append after FinishWriting");
-  }
-  if (count_ > 0 && !has_positions_) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "SpillFile position mode mismatch");
-  }
-  RETURN_IF_FAIL(CheckSpillRowSerializable(row));
-  std::string encoded;
-  RETURN_IF_FAIL(EncodeFramedSpillRow(row, &encoded));
-  RETURN_IF_FAIL(OpenForWrite());
-  if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
-    finished_ = true;
-    finish_error_ = StatusError(StatusCode::kIOError,
-                                "injected spill I/O failure during write");
-    return finish_error_;
-  }
-  const auto frame_len = static_cast<uint32_t>(encoded.size());
-  std::array<char, sizeof(frame_len)> len_bytes{};
-  std::memcpy(len_bytes.data(), &frame_len, sizeof(frame_len));
-  stream_.write(len_bytes.data(),
-                static_cast<std::streamsize>(len_bytes.size()));
-  if (!encoded.empty()) {
-    stream_.write(encoded.data(), static_cast<std::streamsize>(encoded.size()));
-  }
-  Encoder enc(stream_);
-  enc << position;
-  Status encode_status = enc.GetStatus();
-  if (encode_status != Status::kSuccess) {
-    finished_ = true;
-    finish_error_ = encode_status;
-    return encode_status;
-  }
-  if (!stream_) {
-    finished_ = true;
-    finish_error_ = SpillWriteStatus("spill write failed", path_);
-    return finish_error_;
-  }
-  // Same as the row-only Append: publish the layout only on a successful
-  // write so an earlier failed attempt cannot pin a format that was never
-  // written.
-  has_positions_ = true;
-  ++count_;
-  return Status::kSuccess;
+  return AppendImpl(row, &position);
 }
 
 Status SpillFile::FinishWriting() {
@@ -408,161 +349,136 @@ Status SpillFile::FinishWriting() {
     // 0-row validation could not parse.
     RETURN_IF_FAIL(OpenForWrite());
   }
+  auto spill_io = [&](const char* verb) {
+    return StatusError(
+        StatusCode::kIOError,
+        std::string("failed to ") + verb + " spill file: " + path_.string());
+  };
   stream_.flush();
   if (!stream_) {
-    // ostream failures set badbit/failbit; errno is not necessarily meaningful
-    // here and may hold an unrelated stale value.
-    return StatusError(StatusCode::kIOError,
-                       "failed to flush spill file: " + path_.string());
+    return spill_io("flush");
   }
   stream_.seekp(0);
   if (!stream_) {
-    return StatusError(StatusCode::kIOError,
-                       "failed to seek spill file: " + path_.string());
+    return spill_io("seek");
   }
-  std::array<char, sizeof(count_)> count_bytes{};
-  std::memcpy(count_bytes.data(), &count_, sizeof(count_));
-  stream_.write(count_bytes.data(),
-                static_cast<std::streamsize>(count_bytes.size()));
+  WritePod(stream_, count_);
   stream_.flush();
   if (!stream_) {
-    return StatusError(StatusCode::kIOError,
-                       "failed to finalize spill file: " + path_.string());
+    return spill_io("finalize");
   }
   stream_.close();
   if (!stream_) {
-    finish_error_ = StatusError(
-        StatusCode::kIOError, "failed to close spill file: " + path_.string());
+    finish_error_ = spill_io("close");
     writing_ = false;
     return finish_error_;
   }
   writing_ = false;
   finished_ = true;
-  // Record the real on-disk size for every finished file, including an empty
-  // one (its 8-byte count header), so FileBytes() never disagrees with the
-  // file that OpenRowReader will actually read.
   if (!path_.empty()) {
     std::error_code ec;
     const uint64_t sz = std::filesystem::file_size(path_, ec);
-    if (ec) {
-      // The file itself is complete and closed; only the size probe failed.
-      // Returning an error here would be self-defeating: finished_ is already
-      // set, so a caller's retry would short-circuit to kSuccess and keep a
-      // stale size.  Clear file_bytes_ so OpenRowReader takes its existing
-      // real-on-disk-size fallback instead.
-      file_bytes_ = 0;
-    } else {
-      file_bytes_ = sz;
-    }
+    file_bytes_ = ec ? 0 : sz;
   }
   return Status::kSuccess;
+}
+
+StatusOr<SpillFile::RowReader> SpillFile::OpenReaderImpl(
+    bool want_positions) const {
+  if (!finished_) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "OpenPositionedReader before FinishWriting");
+  }
+  if (has_positions_ != want_positions) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       want_positions ? "OpenPositionedReader on row-only spill"
+                                      : "OpenRowReader on positioned spill");
+  }
+  if (count_ == 0) {
+    return RowReader{};
+  }
+  RowReader reader;
+  reader.path_ = path_;
+  uint64_t bytes_source = file_bytes_;
+  if (bytes_source == 0) {
+    std::error_code ec;
+    bytes_source = std::filesystem::file_size(path_, ec);
+    if (ec) {
+      bytes_source = 1;  // pubsetbuf requires a non-empty buffer.
+    }
+  }
+  const size_t bytes = static_cast<size_t>(
+      std::clamp<uint64_t>(bytes_source, 1, RowReader::kReadBufferBytes));
+  reader.io_buffer_.assign(bytes, '\0');
+  reader.stream_ = std::make_unique<std::ifstream>();
+  reader.stream_->rdbuf()->pubsetbuf(reader.io_buffer_.data(),
+                                     static_cast<std::streamsize>(bytes));
+  reader.stream_->open(path_, std::ios::binary | std::ios::in);
+  if (!*reader.stream_) {
+    return StatusError(StatusCode::kIOError,
+                       "failed to open spill file: " + path_.string());
+  }
+  ASSIGN_OR_RETURN(uint64_t, stored,
+                   ReadAndVerifyHeader(*reader.stream_, path_, count_));
+  reader.file_bytes_ = bytes_source;
+  reader.remaining_ = stored;
+  return reader;
 }
 
 StatusOr<SpillFile::RowReader> SpillFile::OpenRowReader() {
   if (!finished_) {
     RETURN_IF_FAIL(FinishWriting());
   }
-  if (has_positions_) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "OpenRowReader on positioned spill");
-  }
-  if (count_ == 0) {
-    return RowReader{};
-  }
-  RowReader reader;
-  reader.path_ = path_;
-  // Size the stream buffer to the actual file (capped at kReadBufferBytes).
-  // A fixed 4096-byte minimum wasted ~4 KiB for every concurrently read small
-  // spill. A stale/zero file_bytes_ falls back to the real on-disk size so a
-  // reader never shrinks its buffer below the file it is about to read.
-  uint64_t bytes_source = file_bytes_;
-  if (bytes_source == 0) {
-    std::error_code ec;
-    bytes_source = std::filesystem::file_size(path_, ec);
-    if (ec) {
-      bytes_source = 1;  // pubsetbuf still requires a non-empty buffer
-    }
-  }
-  const size_t bytes = static_cast<size_t>(
-      std::clamp<uint64_t>(bytes_source, 1, RowReader::kReadBufferBytes));
-  reader.io_buffer_.assign(bytes, '\0');
-  reader.stream_ = std::make_unique<std::ifstream>();
-  reader.stream_->rdbuf()->pubsetbuf(reader.io_buffer_.data(),
-                                     static_cast<std::streamsize>(bytes));
-  reader.stream_->open(path_, std::ios::binary | std::ios::in);
-  if (!*reader.stream_) {
-    return StatusError(StatusCode::kIOError,
-                       "failed to open spill file: " + path_.string());
-  }
-  uint64_t stored = 0;
-  std::array<char, sizeof(stored)> stored_bytes{};
-  reader.stream_->read(stored_bytes.data(),
-                       static_cast<std::streamsize>(stored_bytes.size()));
-  if (reader.stream_->gcount() !=
-      static_cast<std::streamsize>(stored_bytes.size())) {
-    return StatusError(StatusCode::kCorrupt,
-                       "truncated spill file header: " + path_.string());
-  }
-  std::memcpy(&stored, stored_bytes.data(), sizeof(stored));
-  if (stored != count_) {
-    return StatusError(StatusCode::kCorrupt,
-                       "spill file header mismatch: " + path_.string());
-  }
-  reader.file_bytes_ = bytes_source;
-  reader.remaining_ = stored;
-  return reader;
+  return OpenReaderImpl(false);
 }
 
 StatusOr<SpillFile::RowReader> SpillFile::OpenPositionedReader() const {
-  if (!finished_) {
+  return OpenReaderImpl(true);
+}
+
+void SpillFile::RowReader::Release() noexcept {
+  stream_.reset();
+  decltype(io_buffer_){}.swap(io_buffer_);
+  decltype(decode_buffer_){}.swap(decode_buffer_);
+}
+
+Status SpillFile::RowReader::NextImpl(Row* out, RowPosition* position,
+                                      bool* has_row) {
+  if (out == nullptr || has_row == nullptr) {
     return StatusError(StatusCode::kInvalidArgument,
-                       "OpenPositionedReader before FinishWriting");
+                       "spill row reader requires row and presence outputs");
   }
-  if (!has_positions_) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "OpenPositionedReader on row-only spill");
+  if (!stream_ || remaining_ == 0) {
+    *has_row = false;
+    Release();
+    return Status::kSuccess;
   }
-  if (count_ == 0) {
-    return RowReader{};
+  if ((remaining_ & 4095U) == 0) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   }
-  RowReader reader;
-  reader.path_ = path_;
-  uint64_t bytes_source = file_bytes_;
-  if (bytes_source == 0) {
-    std::error_code ec;
-    bytes_source = std::filesystem::file_size(path_, ec);
-    if (ec) {
-      bytes_source = 1;
-    }
-  }
-  const size_t bytes = static_cast<size_t>(
-      std::clamp<uint64_t>(bytes_source, 1, RowReader::kReadBufferBytes));
-  reader.io_buffer_.assign(bytes, '\0');
-  reader.stream_ = std::make_unique<std::ifstream>();
-  reader.stream_->rdbuf()->pubsetbuf(reader.io_buffer_.data(),
-                                     static_cast<std::streamsize>(bytes));
-  reader.stream_->open(path_, std::ios::binary | std::ios::in);
-  if (!*reader.stream_) {
+  if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
     return StatusError(StatusCode::kIOError,
-                       "failed to open spill file: " + path_.string());
+                       "injected spill I/O failure during read");
   }
-  uint64_t stored = 0;
-  std::array<char, sizeof(stored)> stored_bytes{};
-  reader.stream_->read(stored_bytes.data(),
-                       static_cast<std::streamsize>(stored_bytes.size()));
-  if (reader.stream_->gcount() !=
-      static_cast<std::streamsize>(stored_bytes.size())) {
-    return StatusError(StatusCode::kCorrupt,
-                       "truncated spill file header: " + path_.string());
+  Row decoded;
+  RETURN_IF_FAIL(ReadFramedSpillRow(*stream_, path_, file_bytes_, remaining_,
+                                    &decode_buffer_, &decoded));
+  if (position != nullptr) {
+    RowPosition decoded_pos;
+    Decoder dec(*stream_);
+    dec >> decoded_pos;
+    if (!*stream_) {
+      return TruncatedError(path_, remaining_);
+    }
+    *position = decoded_pos;
   }
-  std::memcpy(&stored, stored_bytes.data(), sizeof(stored));
-  if (stored != count_) {
-    return StatusError(StatusCode::kCorrupt,
-                       "spill file header mismatch: " + path_.string());
+  *out = std::move(decoded);
+  --remaining_;
+  if (remaining_ == 0) {
+    Release();
   }
-  reader.file_bytes_ = bytes_source;
-  reader.remaining_ = stored;
-  return reader;
+  *has_row = true;
+  return Status::kSuccess;
 }
 
 Status SpillFile::RowReader::NextPositioned(Row* out, RowPosition* position,
@@ -572,79 +488,11 @@ Status SpillFile::RowReader::NextPositioned(Row* out, RowPosition* position,
         StatusCode::kInvalidArgument,
         "spill positioned reader requires row, position, and presence outputs");
   }
-  if (!stream_ || remaining_ == 0) {
-    *has_row = false;
-    stream_.reset();
-    decltype(io_buffer_){}.swap(io_buffer_);
-    decltype(decode_buffer_){}.swap(decode_buffer_);
-    return Status::kSuccess;
-  }
-  if ((remaining_ & 4095U) == 0) {
-    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-  }
-  if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
-    return StatusError(StatusCode::kIOError,
-                       "injected spill I/O failure during read");
-  }
-  Row decoded;
-  RETURN_IF_FAIL(ReadFramedSpillRow(*stream_, path_, file_bytes_, remaining_,
-                                    &decode_buffer_, &decoded));
-  RowPosition decoded_pos;
-  Decoder dec(*stream_);
-  dec >> decoded_pos;
-  if (!*stream_) {
-    return StatusError(StatusCode::kCorrupt,
-                       "truncated spill file: " + path_.string() + " (" +
-                           std::to_string(remaining_) +
-                           " row(s) still expected by the count header)");
-  }
-  *out = std::move(decoded);
-  *position = decoded_pos;
-  --remaining_;
-  if (remaining_ == 0) {
-    stream_.reset();
-    decltype(io_buffer_){}.swap(io_buffer_);
-    decltype(decode_buffer_){}.swap(decode_buffer_);
-  }
-  *has_row = true;
-  return Status::kSuccess;
+  return NextImpl(out, position, has_row);
 }
 
 Status SpillFile::RowReader::Next(Row* out, bool* has_row) {
-  if (out == nullptr || has_row == nullptr) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "spill row reader requires row and presence outputs");
-  }
-  if (!stream_ || remaining_ == 0) {
-    *has_row = false;
-    stream_.reset();
-    decltype(io_buffer_){}.swap(io_buffer_);
-    decltype(decode_buffer_){}.swap(decode_buffer_);
-    return Status::kSuccess;
-  }
-  if ((remaining_ & 4095U) == 0) {
-    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-  }
-  if (ProcessMemoryBudget::Global().ConsumeInjectedSpillIoFailure()) {
-    return StatusError(StatusCode::kIOError,
-                       "injected spill I/O failure during read");
-  }
-  // Decode into a temporary first: decoding straight into *out would leave a
-  // partially decoded (wrong) row behind on failure, which a caller reusing
-  // that Row could then observe. Keep the count diagnostic so a truncated body
-  // is distinguishable from a header/body count mismatch.
-  Row decoded;
-  RETURN_IF_FAIL(ReadFramedSpillRow(*stream_, path_, file_bytes_, remaining_,
-                                    &decode_buffer_, &decoded));
-  *out = std::move(decoded);
-  --remaining_;
-  if (remaining_ == 0) {
-    stream_.reset();
-    decltype(io_buffer_){}.swap(io_buffer_);
-    decltype(decode_buffer_){}.swap(decode_buffer_);
-  }
-  *has_row = true;
-  return Status::kSuccess;
+  return NextImpl(out, nullptr, has_row);
 }
 
 Status SpillFile::ReadNextRow(Row* out, std::string* decode_buf) {
@@ -653,13 +501,11 @@ Status SpillFile::ReadNextRow(Row* out, std::string* decode_buf) {
 
 Status SpillFile::ReadNextPositionedRow(Row* out, RowPosition* position,
                                         std::string* decode_buf) {
-  RETURN_IF_FAIL(
-      ReadFramedSpillRow(stream_, path_, file_bytes_, 0, decode_buf, out));
+  RETURN_IF_FAIL(ReadNextRow(out, decode_buf));
   Decoder dec(stream_);
   dec >> *position;
   if (!stream_) {
-    return StatusError(StatusCode::kCorrupt,
-                       "truncated spill file: " + path_.string());
+    return TruncatedError(path_, 0);
   }
   return Status::kSuccess;
 }
@@ -683,22 +529,7 @@ StatusOr<uint64_t> SpillFile::ReadStoredCount() {
     return StatusError(StatusCode::kIOError,
                        "injected spill I/O failure during read");
   }
-  uint64_t stored = 0;
-  std::array<char, sizeof(stored)> stored_bytes{};
-  stream_.read(stored_bytes.data(),
-               static_cast<std::streamsize>(stored_bytes.size()));
-  if (stream_.gcount() != static_cast<std::streamsize>(stored_bytes.size())) {
-    return StatusError(StatusCode::kCorrupt,
-                       "truncated spill file header: " + path_.string());
-  }
-  std::memcpy(&stored, stored_bytes.data(), sizeof(stored));
-  // The header was rewritten by this process; a mismatch means the file is
-  // corrupt. It also bounds the loop below by a value we trust.
-  if (stored != count_) {
-    return StatusError(StatusCode::kCorrupt,
-                       "spill file header mismatch: " + path_.string());
-  }
-  return stored;
+  return ReadAndVerifyHeader(stream_, path_, count_);
 }
 
 }  // namespace tinylamb

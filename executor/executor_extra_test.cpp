@@ -27,11 +27,10 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/aggregation.hpp"
 #include "executor/constant_executor.hpp"
 #include "executor/data_chunk.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/polar_adaptive_router.hpp"
 #include "executor/detail/relation.hpp"
@@ -43,17 +42,12 @@
 #include "executor/insert.hpp"
 #include "executor/late_materialization_join.hpp"
 #include "executor/limit.hpp"
-#include "executor/parallel_scan.hpp"
-#include "executor/pdqsort.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "executor/projection.hpp"
 #include "executor/query_memory.hpp"
 #include "executor/relational.hpp"
 #include "executor/selection.hpp"
-#include "executor/set_operation.hpp"
-#include "executor/sort.hpp"
 #include "executor/table_sample.hpp"
-#include "executor/topn.hpp"
 #include "executor/unnest.hpp"
 #include "executor/values.hpp"
 #include "executor/zigzag_join.hpp"
@@ -114,78 +108,6 @@ TEST(ConstantRowsTest, EmptyBatchRetainsHomogeneousColumnType) {
     ASSERT_EQ(batch.ColumnCount(), 1U);
     EXPECT_EQ(batch.ColumnAt(0).Type(), ValueType::kInt64);
   }
-}
-
-TEST(PercentileContTest, OrderedSetAggregationLinearInterpolation) {
-  const Schema schema("scores", {Column("val", ValueType::kDouble)});
-  auto src = std::make_shared<ValuesExecutor>(std::vector<Row>{
-      Row({Value(10.0)}),
-      Row({Value(20.0)}),
-      Row({Value(30.0)}),
-      Row({Value(40.0)}),
-  });
-
-  auto agg_exp = std::make_shared<AggregateExpression>(
-      AggregationType::kPercentileCont, ConstantValueExp(Value(0.5)));
-  agg_exp->SetInnerOrderBy({WindowOrderTerm(ColumnValueExp("val"), true)});
-
-  std::vector<NamedExpression> aggs = {NamedExpression("median", agg_exp)};
-  AggregationExecutor agg_exec(src, schema, aggs);
-
-  Row result;
-  RowPosition rp;
-  ASSERT_TRUE(agg_exec.Next(&result, &rp));
-  EXPECT_DOUBLE_EQ(result[0].value.double_value, 25.0);
-
-  auto agg_25 = std::make_shared<AggregateExpression>(
-      AggregationType::kPercentileCont, ConstantValueExp(Value(0.25)));
-  agg_25->SetInnerOrderBy({WindowOrderTerm(ColumnValueExp("val"), true)});
-
-  auto src2 = std::make_shared<ValuesExecutor>(std::vector<Row>{
-      Row({Value(10.0)}),
-      Row({Value(20.0)}),
-      Row({Value(30.0)}),
-      Row({Value(40.0)}),
-  });
-  AggregationExecutor agg_exec2(src2, schema, {NamedExpression("p25", agg_25)});
-  ASSERT_TRUE(agg_exec2.Next(&result, &rp));
-  EXPECT_DOUBLE_EQ(result[0].value.double_value, 17.5);
-}
-
-TEST(VectorizedAggregationExecutorTest, BitwiseAndLogicalAggregation) {
-  const Schema schema(
-      "data", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
-  auto src = std::make_shared<ValuesExecutor>(std::vector<Row>{
-      Row({Value(int64_t{0b1100}), Value(int64_t{1})}),
-      Row({Value(int64_t{0b1010}), Value(int64_t{1})}),
-      Row({Value(int64_t{0b1001}), Value(int64_t{0})}),
-  });
-
-  auto bit_and = std::make_shared<AggregateExpression>(AggregationType::kBitAnd,
-                                                       ColumnValueExp("a"));
-  auto bit_or = std::make_shared<AggregateExpression>(AggregationType::kBitOr,
-                                                      ColumnValueExp("a"));
-  auto bit_xor = std::make_shared<AggregateExpression>(AggregationType::kBitXor,
-                                                       ColumnValueExp("a"));
-  auto log_and = std::make_shared<AggregateExpression>(
-      AggregationType::kLogicalAnd, ColumnValueExp("b"));
-  auto log_or = std::make_shared<AggregateExpression>(
-      AggregationType::kLogicalOr, ColumnValueExp("b"));
-
-  AggregationExecutor agg_exec(
-      src, schema,
-      {NamedExpression("bit_and", bit_and), NamedExpression("bit_or", bit_or),
-       NamedExpression("bit_xor", bit_xor), NamedExpression("log_and", log_and),
-       NamedExpression("log_or", log_or)});
-
-  Row result;
-  RowPosition rp;
-  ASSERT_TRUE(agg_exec.Next(&result, &rp));
-  EXPECT_EQ(result[0], Value(int64_t{0b1000}));
-  EXPECT_EQ(result[1], Value(int64_t{0b1111}));
-  EXPECT_EQ(result[2], Value(int64_t{0b1111}));
-  EXPECT_EQ(result[3], Value(int64_t{0}));
-  EXPECT_EQ(result[4], Value(int64_t{1}));
 }
 
 TEST(ScanFilterExecutorTest, UnsignedComparisonsMatchGroundTruth) {
@@ -406,115 +328,6 @@ TEST(ScanFilterExecutorTest,
   }
 }
 
-TEST(SortExecutorTest, UnsignedInt64AscendingAndDescendingOrder) {
-  Column unsigned_col("id", ValueType::kInt64);
-  unsigned_col.SetUnsigned(true);
-  const Schema schema("t", {unsigned_col});
-
-  const Value u0 = Value(0ULL).WithUnsigned();
-  const Value u10 = Value(10ULL).WithUnsigned();
-  const Value umax = Value(std::numeric_limits<uint64_t>::max()).WithUnsigned();
-
-  // Test single-column path (SingleKey optimization) and multi-column path
-  // (AppendEncoded).
-  for (bool single_key : {true, false}) {
-    auto make_src = [&]() {
-      return std::make_shared<ValuesExecutor>(std::vector<Row>{
-          Row({umax}),
-          Row({u0}),
-          Row({u10}),
-      });
-    };
-
-    // Ascending
-    std::vector<SortExecutor::Key> asc_keys;
-    if (single_key) {
-      asc_keys.push_back(SortExecutor::Key{.expression = ColumnValueExp("id"),
-                                           .ascending = true,
-                                           .nulls_first = std::nullopt});
-    } else {
-      asc_keys.push_back(SortExecutor::Key{.expression = ColumnValueExp("id"),
-                                           .ascending = true,
-                                           .nulls_first = std::nullopt});
-      asc_keys.push_back(SortExecutor::Key{.expression = ColumnValueExp("id"),
-                                           .ascending = true,
-                                           .nulls_first = std::nullopt});
-    }
-    SortExecutor sort_asc(make_src(), schema, asc_keys);
-    sort_asc.MaterializePipeline();
-    std::vector<Value> asc_results;
-    Row row;
-    RowPosition rp;
-    while (sort_asc.Next(&row, &rp)) {
-      asc_results.push_back(row[0]);
-    }
-    ASSERT_EQ(asc_results.size(), 3U);
-    EXPECT_EQ(asc_results[0], u0);
-    EXPECT_EQ(asc_results[1], u10);
-    EXPECT_EQ(asc_results[2], umax);
-
-    // Descending
-    std::vector<SortExecutor::Key> desc_keys;
-    if (single_key) {
-      desc_keys.push_back(SortExecutor::Key{.expression = ColumnValueExp("id"),
-                                            .ascending = false,
-                                            .nulls_first = std::nullopt});
-    } else {
-      desc_keys.push_back(SortExecutor::Key{.expression = ColumnValueExp("id"),
-                                            .ascending = false,
-                                            .nulls_first = std::nullopt});
-      desc_keys.push_back(SortExecutor::Key{.expression = ColumnValueExp("id"),
-                                            .ascending = false,
-                                            .nulls_first = std::nullopt});
-    }
-    SortExecutor sort_desc(make_src(), schema, desc_keys);
-    sort_desc.MaterializePipeline();
-    std::vector<Value> desc_results;
-    while (sort_desc.Next(&row, &rp)) {
-      desc_results.push_back(row[0]);
-    }
-    ASSERT_EQ(desc_results.size(), 3U);
-    EXPECT_EQ(desc_results[0], umax);
-    EXPECT_EQ(desc_results[1], u10);
-    EXPECT_EQ(desc_results[2], u0);
-  }
-}
-
-TEST(TopNExecutorTest, UnsignedInt64TopNMatchesSort) {
-  Column unsigned_col("id", ValueType::kInt64);
-  unsigned_col.SetUnsigned(true);
-  const Schema schema("t", {unsigned_col});
-
-  const Value u0 = Value(0ULL).WithUnsigned();
-  const Value u10 = Value(10ULL).WithUnsigned();
-  const Value umax = Value(std::numeric_limits<uint64_t>::max()).WithUnsigned();
-
-  auto make_src = [&]() {
-    return std::make_shared<ValuesExecutor>(std::vector<Row>{
-        Row({umax}),
-        Row({u0}),
-        Row({u10}),
-    });
-  };
-
-  std::vector<TopNExecutor::Key> keys = {
-      TopNExecutor::Key{.expression = ColumnValueExp("id"),
-                        .ascending = true,
-                        .nulls_first = std::nullopt}};
-
-  TopNExecutor topn(make_src(), schema, keys, /*limit=*/2, /*offset=*/0);
-
-  std::vector<Value> results;
-  Row row;
-  RowPosition rp;
-  while (topn.Next(&row, &rp)) {
-    results.push_back(row[0]);
-  }
-  ASSERT_EQ(results.size(), 2U);
-  EXPECT_EQ(results[0], u0);
-  EXPECT_EQ(results[1], u10);
-}
-
 // ===== Statistical aggregates (CORR / COVAR_* / VAR_* / STDDEV_*) =====
 //
 // The goldens mirror the GoogleSQL compliance corpus (stat_aggregation.test):
@@ -548,13 +361,47 @@ std::vector<NamedExpression> MakeCovarianceAggregates() {
 std::vector<Row> RunStatAggregation(
     const Schema& schema, const std::vector<Row>& rows,
     const std::vector<NamedExpression>& aggregates) {
+  std::vector<Expression> owners;
+  std::vector<Column> out_cols;
+  for (const auto& ne : aggregates) {
+    owners.push_back(ne.expression);
+    out_cols.emplace_back(ne.name, ValueType::kDouble);
+  }
+  auto grant_or =
+      QueryMemoryCoordinator::Global().AcquireGrant(size_t{4} << 20, size_t{0});
+  EXPECT_EQ(grant_or.GetStatus(), Status::kSuccess);
+  PipelineContext pctx(
+      nullptr, grant_or.HasValue() ? grant_or.MoveValue() : QueryMemoryGrant{},
+      1);
+  OocGroupAggSink sink(schema, {}, std::move(owners),
+                       Schema("", std::move(out_cols)));
+  EXPECT_EQ(sink.Init(&pctx, 1), Status::kSuccess);
+  if (!rows.empty()) {
+    DataChunk chunk(schema, rows.size());
+    for (const Row& r : rows) {
+      chunk.Append(r);
+    }
+    EXPECT_EQ(sink.Consume(&pctx, 0, chunk), Status::kSuccess);
+  }
+  EXPECT_EQ(sink.Combine(&pctx), Status::kSuccess);
+  auto src_or = sink.Finalize(&pctx);
+  EXPECT_EQ(src_or.GetStatus(), Status::kSuccess);
   std::vector<Row> results;
-  AggregationExecutor serial(std::make_shared<ValuesExecutor>(rows), schema,
-                             aggregates);
-  Row serial_result;
-  EXPECT_TRUE(serial.Next(&serial_result, nullptr));
-  EXPECT_FALSE(serial.Next(&serial_result, nullptr));
-  results.push_back(serial_result);
+  if (src_or.HasValue()) {
+    EXPECT_EQ(src_or.Value()->Open(&pctx), Status::kSuccess);
+    DataChunk out;
+    while (true) {
+      auto got = src_or.Value()->NextBatch(&pctx, &out, kDefaultVectorSize);
+      EXPECT_EQ(got.GetStatus(), Status::kSuccess);
+      if (!got.HasValue() || !got.Value() || out.Empty()) {
+        break;
+      }
+      for (size_t i = 0; i < out.Size(); ++i) {
+        results.push_back(out.RowAt(i));
+      }
+    }
+  }
+  EXPECT_EQ(results.size(), 1U);
   return results;
 }
 
@@ -826,142 +673,8 @@ TEST(StatAggregateTest, VarianceOnUnsignedInt64MatchesSerialPath) {
   EXPECT_GT(results[0][1].value.double_value, 1.0e20);
 }
 
-TEST(StatAggregateTest, ParallelGenericPathHandlesExpressionArguments) {
-  // COVAR over expressions (not bare columns) exercises the parallel
-  // executor's per-row statistical path, including paired NULL skipping.
-  const Schema schema(
-      "t", {Column("y", ValueType::kDouble), Column("x", ValueType::kDouble)});
-  const Value null_value;
-  std::vector<Row> rows = {
-      Row({Value(1.0), Value(5.0)}),  Row({Value(3.0), Value(9.0)}),
-      Row({Value(4.0), Value(7.0)}),  Row({Value(5.0), Value(1.0)}),
-      Row({Value(7.0), Value(13.0)}), Row({null_value, Value(42.0)}),
-      Row({Value(42.0), null_value})};
-  auto y_expr = BinaryExpressionExp(ColumnValueExp("y"), BinaryOperation::kAdd,
-                                    ConstantValueExp(Value(0.0)));
-  auto x_expr = BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kAdd,
-                                    ConstantValueExp(Value(0.0)));
-  auto covar = std::make_shared<AggregateExpression>(
-      AggregationType::kCovarSamp, std::move(y_expr));
-  covar->SetTrailingArgs({std::move(x_expr)});
-  std::vector<NamedExpression> aggregates = {NamedExpression("covar", covar)};
-
-  AggregationExecutor serial(std::make_shared<ValuesExecutor>(rows), schema,
-                             aggregates);
-  Row serial_result;
-  ASSERT_TRUE(serial.Next(&serial_result, nullptr));
-  ExpectStatValue(serial_result, 0, 4.0);
-}
-
-TEST(PdqSortTest, MatchesOrderingContractAcrossShapes) {
-  const Schema schema(
-      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
-
-  // Ascending on the first column, with duplicates preserved.
-  std::vector<Row> rows;
-  rows.reserve(6);
-  for (const int64_t v : {5, 1, 4, 1, 3, 5}) {
-    rows.emplace_back(Row({Value(v), Value(v * 10)}));
-  }
-  PdqSort::Sort(rows, schema,
-                {SortExecutor::Key{.expression = ColumnValueExp("a"),
-                                   .ascending = true}});
-  std::vector<int64_t> keys;
-  keys.reserve(rows.size());
-  for (const Row& r : rows) {
-    keys.push_back(r[0].value.int_value);
-  }
-  EXPECT_EQ(keys, (std::vector<int64_t>{1, 1, 3, 4, 5, 5}));
-
-  // Descending reverses the order.
-  PdqSort::Sort(rows, schema,
-                {SortExecutor::Key{.expression = ColumnValueExp("a"),
-                                   .ascending = false}});
-  keys.clear();
-  for (const Row& r : rows) {
-    keys.push_back(r[0].value.int_value);
-  }
-  EXPECT_EQ(keys, (std::vector<int64_t>{5, 5, 4, 3, 1, 1}));
-}
-
-TEST(PdqSortTest, TiebreakAndNullPlacement) {
-  const Schema schema(
-      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
-  // Ties on `a` fall back to the descending `b` key; a NULL sorts first
-  // under the ascending default (nulls_first defaults to ascending).
-  std::vector<Row> rows;
-  rows.emplace_back(Row({Value(int64_t{2}), Value(int64_t{30})}));
-  rows.emplace_back(Row({Value(), Value()}));
-  rows.emplace_back(Row({Value(int64_t{2}), Value(int64_t{10})}));
-  rows.emplace_back(Row({Value(int64_t{1}), Value(int64_t{99})}));
-  PdqSort::Sort(
-      rows, schema,
-      {SortExecutor::Key{.expression = ColumnValueExp("a"), .ascending = true},
-       SortExecutor::Key{.expression = ColumnValueExp("b"),
-                         .ascending = false}});
-  ASSERT_EQ(rows.size(), 4U);
-  EXPECT_TRUE(rows[0][0].IsNull());
-  EXPECT_EQ(rows[1][0].value.int_value, 1);
-  EXPECT_EQ(rows[2][0].value.int_value, 2);
-  EXPECT_EQ(rows[2][1].value.int_value, 30);
-  EXPECT_EQ(rows[3][0].value.int_value, 2);
-  EXPECT_EQ(rows[3][1].value.int_value, 10);
-
-  // Trivial inputs must be no-ops, not crashes.
-  std::vector<Row> none;
-  PdqSort::Sort(none, schema,
-                {SortExecutor::Key{.expression = ColumnValueExp("a"),
-                                   .ascending = true}});
-  EXPECT_TRUE(none.empty());
-}
-
-TEST(PdqSortTest, KeyEvaluationFailureAbortsBeforeSorting) {
-  const Schema schema(
-      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
-  // b == 0 makes the key expression fail.  The comparator cannot abort
-  // mid-sort, so the failure must be detected before std::sort runs:
-  // otherwise the failing row compares "equal" to everything and breaks
-  // strict weak ordering (UB).  The error is reported and the input order
-  // is preserved.
-  std::vector<Row> rows;
-  rows.emplace_back(Row({Value(int64_t{3}), Value(int64_t{1})}));
-  rows.emplace_back(Row({Value(int64_t{1}), Value(int64_t{0})}));
-  rows.emplace_back(Row({Value(int64_t{2}), Value(int64_t{2})}));
-  Status error = Status::kSuccess;
-  PdqSort::Sort(
-      rows, schema,
-      {SortExecutor::Key{.expression = BinaryExpressionExp(
-                             ColumnValueExp("a"), BinaryOperation::kDivide,
-                             ColumnValueExp("b")),
-                         .ascending = true}},
-      &error);
-  EXPECT_NE(error, Status::kSuccess);
-  ASSERT_EQ(rows.size(), 3U);
-  EXPECT_EQ(rows[0][0].value.int_value, 3);
-  EXPECT_EQ(rows[1][0].value.int_value, 1);
-  EXPECT_EQ(rows[2][0].value.int_value, 2);
-}
-
 // The no-error-pointer overload used to skip validation and let the key
 // comparator read past the end of a partially materialized key vector.
-TEST(PdqSortTest, FailedKeyWithoutErrorPointerDoesNotReadPastShortVector) {
-  const Schema schema(
-      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
-  std::vector<Row> rows;
-  rows.emplace_back(Row({Value(int64_t{3}), Value(int64_t{1})}));
-  rows.emplace_back(Row({Value(int64_t{1}), Value(int64_t{0})}));  // div by 0
-  rows.emplace_back(Row({Value(int64_t{2}), Value(int64_t{2})}));
-  const std::vector<Row> original = rows;
-  PdqSort::Sort(
-      rows, schema,
-      {SortExecutor::Key{.expression = BinaryExpressionExp(
-                             ColumnValueExp("a"), BinaryOperation::kDivide,
-                             ColumnValueExp("b")),
-                         .ascending = true}});
-  // With no failure reported the sort must simply leave the input untouched.
-  EXPECT_EQ(rows, original);
-}
-
 // A child executor that fails the drain after a bounded number of rows, so
 // drain-error propagation can be exercised without a real I/O fault.
 class DrainFailingRows final : public ExecutorBase {
@@ -993,45 +706,6 @@ class DrainFailingRows final : public ExecutorBase {
   size_t fail_after_{0};
   size_t emitted_{0};
 };
-
-TEST(DrainErrorPropagationTest, AggregationJitSumForwardsChildError) {
-  // A JIT'ed SUM over a failing child must fail the whole drain
-  // as a sticky error, never as a partial sum emitted with success.
-  const Schema schema("t", {Column("v", ValueType::kInt64)});
-  AggregationExecutor agg(
-      std::make_shared<DrainFailingRows>(
-          std::vector<Row>{Row({Value(int64_t{10})}), Row({Value(int64_t{20})}),
-                           Row({Value(int64_t{30})})},
-          2),
-      schema,
-      {NamedExpression("total",
-                       std::make_shared<AggregateExpression>(
-                           AggregationType::kSum, ColumnValueExp("v")))});
-
-  Row row;
-  EXPECT_FALSE(agg.Next(&row, nullptr));
-  EXPECT_NE(agg.GetStatus(), Status::kSuccess);
-}
-
-TEST(AggregateAuditTest, TypedOverflowStopsWithoutReplayingTheBatch) {
-  const Schema schema("t", {Column("v", ValueType::kInt64)});
-  for (bool floating : {false, true}) {
-    const Expression argument =
-        floating ? ConstantValueExp(Value(1e308)) : ColumnValueExp("v");
-    AggregationExecutor aggregate(
-        std::make_shared<ValuesExecutor>(
-            std::vector<Row>{Row({Value(std::numeric_limits<int64_t>::max())}),
-                             Row({Value(1)})}),
-        schema,
-        {NamedExpression("n", AggregateExpressionExp(AggregationType::kCount,
-                                                     ColumnValueExp("*"))),
-         NamedExpression(
-             "s", AggregateExpressionExp(AggregationType::kSum, argument))});
-    Row row;
-    EXPECT_NO_THROW(EXPECT_FALSE(aggregate.Next(&row, nullptr)));
-    EXPECT_NE(aggregate.GetStatus(), Status::kSuccess);
-  }
-}
 
 TEST(AggregateAuditTest, MixedSignedUnsignedSumsKeepBothPartialTotals) {
   const auto sum =
@@ -1118,111 +792,6 @@ TEST(JoinAuditTest, BiasedKeysRequireBothSignedIntegerDomains) {
       1U);
 }
 
-TEST(TopNExecutorTest,
-     StreamingWithTiesMatchesFullSortAcrossNullsOffsetAndEvictions) {
-  ScopedEnvVar fetch_ties_env("TINYLAMB_DISABLE_OUTER_FETCH_TIES", nullptr);
-  const Schema schema("t", {Column("score", ValueType::kInt64),
-                            Column("id", ValueType::kInt64)});
-  // Mix boundary ties, later strictly better rows evicting prior boundary ties,
-  // repeated ties at final boundary, and NULL scores.
-  const std::vector<Row> rows{
-      Row({Value(int64_t{50}), Value(int64_t{1})}),
-      Row({Value(int64_t{30}), Value(int64_t{2})}),
-      Row({Value(int64_t{30}), Value(int64_t{3})}),
-      Row({Value(int64_t{30}), Value(int64_t{4})}),
-      Row({Value(int64_t{40}), Value(int64_t{5})}),  // evicts some 30s
-      Row({Value(int64_t{30}), Value(int64_t{6})}),  // evicted/outside capacity
-      Row({Value(), Value(int64_t{7})}),
-      Row({Value(int64_t{40}), Value(int64_t{8})}),
-      Row({Value(int64_t{20}), Value(int64_t{9})}),
-      Row({Value(int64_t{40}), Value(int64_t{10})}),
-      Row({Value(), Value(int64_t{11})}),
-      Row({Value(int64_t{35}), Value(int64_t{12})}),
-  };
-
-  auto run_case = [&](bool disable, bool ascending, size_t limit, size_t offset,
-                      bool expr_key) -> std::vector<Row> {
-    fetch_ties_env.Set(disable ? "1" : nullptr);
-    Expression key_expr =
-        expr_key ? BinaryExpressionExp(ColumnValueExp(ColumnName("t", "score")),
-                                       BinaryOperation::kAdd,
-                                       ConstantValueExp(Value(int64_t{0})))
-                 : ColumnValueExp(ColumnName("t", "score"));
-    TopNExecutor topn(std::make_shared<ValuesExecutor>(rows), schema,
-                      {TopNExecutor::Key{.expression = std::move(key_expr),
-                                         .ascending = ascending,
-                                         .nulls_first = std::nullopt}},
-                      limit, offset, /*with_ties=*/true);
-    std::vector<Row> out;
-    Row row;
-    while (topn.Next(&row, nullptr)) {
-      out.push_back(std::move(row));
-    }
-    EXPECT_EQ(topn.GetStatus(), Status::kSuccess);
-    return out;
-  };
-
-  for (const bool asc : {false, true}) {
-    for (const bool expr_key : {false, true}) {
-      for (const size_t limit : {size_t{1}, size_t{2}, size_t{3}, size_t{4}}) {
-        for (const size_t offset : {size_t{0}, size_t{1}, size_t{2}}) {
-          const auto actual = run_case(false, asc, limit, offset, expr_key);
-          const auto ref = run_case(true, asc, limit, offset, expr_key);
-          EXPECT_EQ(actual, ref) << "asc=" << asc << " expr=" << expr_key
-                                 << " limit=" << limit << " offset=" << offset;
-        }
-      }
-    }
-  }
-}
-
-TEST(WindowEvalTest, EmptyArgsCountMatchesColumnar) {
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
-                        Database::Create("win_count_empty_" + RandomString()));
-  TransactionContext ctx = db->BeginReadOnlyContext();
-  const Schema schema(
-      "t", {Column("p", ValueType::kInt64), Column("x", ValueType::kInt64)});
-  std::vector<Row> rows = {
-      Row({Value(), Value()}),
-      Row({Value(int64_t{1}), Value()}),
-      Row({Value(int64_t{1}), Value(int64_t{42})}),
-  };
-  Expression win_expr =
-      WindowFunctionCallExp("COUNT", {}, {ColumnValueExp("p")}, {});
-  const auto* win_ptr =
-      dynamic_cast<const WindowFunctionCallExpression*>(win_expr.get());
-  ASSERT_NE(win_ptr, nullptr);
-
-  relational_detail::CteMap empty_ctes;
-  std::vector<Row> row_copy = rows;
-  std::vector<std::vector<Value>> row_out;
-  ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
-      ctx, {win_ptr}, row_copy, schema, nullptr, empty_ctes, &row_out));
-
-  relational_detail::Relation col_rel;
-  col_rel.schema = schema;
-  ASSIGN_OR_ASSERT_FAIL(
-      std::shared_ptr<relational_detail::ColumnarTable>, col_tbl,
-      relational_detail::BuildColumnarTableFromRows(schema, rows));
-  col_rel.SetColumnarTable(std::move(col_tbl), /*uniform_types=*/true);
-  const std::vector<const WindowFunctionCallExpression*> ptrs = {win_ptr};
-  const std::vector<std::string> names = {"$win0"};
-  ASSIGN_OR_ASSERT_FAIL(
-      relational_detail::Relation, col_out,
-      relational_detail::ExtendColumnarRelationWithWindows(
-          ctx, std::move(col_rel), ptrs, names, nullptr, empty_ctes));
-  ASSERT_SUCCESS(col_out.EnsureRowsMaterialized());
-  ASSERT_EQ(col_out.rows.size(), rows.size());
-  for (size_t i = 0; i < rows.size(); ++i) {
-    EXPECT_EQ(row_out[0][i], col_out.rows[i][schema.ColumnCount()])
-        << "row " << i;
-  }
-  EXPECT_EQ(row_out[0][0], Value(int64_t{1}));
-  EXPECT_EQ(row_out[0][1], Value(int64_t{2}));
-  EXPECT_EQ(row_out[0][2], Value(int64_t{2}));
-  ASSERT_SUCCESS(ctx.PreCommit());
-}
-
 TEST(WindowEvalTest, RowsFollowingInt64MaxDoesNotWrap) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("win_rows_max_" + RandomString()));
@@ -1275,44 +844,6 @@ TEST(WindowEvalTest, RowsFollowingInt64MaxDoesNotWrap) {
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
-TEST(SetOperationTest, FailedMaterializeLatchesErrorAndNeverReenters) {
-  class TransientFailureExecutor : public ExecutorBase {
-   public:
-    size_t NextBatch(DataChunk* destination, size_t max_rows) override {
-      destination->Reset();
-      ++calls;
-      if (calls == 1) {
-        FailWith(StatusError(StatusCode::kIOError, "transient io failure"));
-        return 0;
-      }
-      if (max_rows > 0) {
-        destination->Append(Row({Value(int64_t{7})}), RowPosition());
-        return 1;
-      }
-      return 0;
-    }
-    void Dump(std::ostream& o, int /*indent*/) const override {
-      o << "TransientFailureExecutor";
-    }
-    size_t calls{0};
-  };
-  auto child = std::make_shared<TransientFailureExecutor>();
-  SetOperationExecutor op({child}, SetOperationKind::kUnionAll);
-  DataChunk chunk;
-
-  const size_t first = op.NextBatch(&chunk, 8);
-  const Status first_status = op.GetStatus();
-  const size_t second = op.NextBatch(&chunk, 8);
-  const Status second_status = op.GetStatus();
-
-  EXPECT_EQ(first, 0U);
-  EXPECT_EQ(first_status, Status::kIOError);
-  EXPECT_EQ(second, 0U);
-  EXPECT_EQ(chunk.Size(), 0U);
-  EXPECT_EQ(second_status, Status::kIOError);
-  EXPECT_EQ(child->calls, 1U);
-}
-
 TEST(TableSampleTest, ReservoirEarlyFailureClearsDestination) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("sample_err_" + RandomString()));
@@ -1335,64 +866,6 @@ TEST(TableSampleTest, ReservoirEarlyFailureClearsDestination) {
   EXPECT_EQ(destination.Size(), 0U);
   EXPECT_NE(exec.GetStatus(), Status::kSuccess);
   ASSERT_SUCCESS(ctx.PreCommit());
-}
-
-TEST(AggregationExecutorTest, TypedConstantLogicalAndBitwiseAndUintFallback) {
-  const Schema schema("t", {Column("a", ValueType::kInt64)});
-  auto const_src = std::make_shared<ConstantExecutor>(std::vector<Row>{
-      Row({Value(int64_t{6})}),
-      Row({Value(int64_t{3})}),
-      Row({Value()}),
-  });
-  const std::vector<NamedExpression> aggs{
-      NamedExpression("band", AggregateExpressionExp(AggregationType::kBitAnd,
-                                                     ColumnValueExp("a"))),
-      NamedExpression("bor", AggregateExpressionExp(AggregationType::kBitOr,
-                                                    ColumnValueExp("a"))),
-      NamedExpression("bxor", AggregateExpressionExp(AggregationType::kBitXor,
-                                                     ColumnValueExp("a"))),
-      NamedExpression("land",
-                      AggregateExpressionExp(AggregationType::kLogicalAnd,
-                                             ColumnValueExp("a"))),
-      NamedExpression("lor", AggregateExpressionExp(AggregationType::kLogicalOr,
-                                                    ColumnValueExp("a"))),
-  };
-  AggregationExecutor exec(const_src, schema, aggs);
-  Row out;
-
-  ASSERT_TRUE(exec.Next(&out, nullptr));
-  EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
-  EXPECT_EQ(out[0], Value(int64_t{2}));
-  EXPECT_EQ(out[1], Value(int64_t{7}));
-  EXPECT_EQ(out[2], Value(int64_t{5}));
-  EXPECT_EQ(out[3], Value(int64_t{1}));
-  EXPECT_EQ(out[4], Value(int64_t{1}));
-  EXPECT_FALSE(exec.Next(&out, nullptr));
-
-  // LogicalOr generic path: false followed by NULL must return 0, not NULL.
-  auto false_null_src = std::make_shared<ValuesExecutor>(
-      std::vector<Row>{Row({Value(int64_t{0})}), Row({Value()})});
-  AggregationExecutor or_exec(
-      false_null_src, schema,
-      {NamedExpression("lor",
-                       AggregateExpressionExp(AggregationType::kLogicalOr,
-                                              ColumnValueExp("a")))});
-  ASSERT_TRUE(or_exec.Next(&out, nullptr));
-  EXPECT_EQ(or_exec.GetStatus(), Status::kSuccess);
-  EXPECT_EQ(out[0], Value(int64_t{0}));
-
-  // JIT SUM fallback on runtime-unsigned UINT64 column must detect unsigned
-  // overflow rather than silently wrapping signed int64.
-  auto uint_src = std::make_shared<ValuesExecutor>(std::vector<Row>{
-      Row({Value(std::numeric_limits<uint64_t>::max()).WithUnsigned()}),
-      Row({Value(uint64_t{1}).WithUnsigned()}),
-  });
-  AggregationExecutor sum_exec(
-      uint_src, schema,
-      {NamedExpression("s", AggregateExpressionExp(AggregationType::kSum,
-                                                   ColumnValueExp("a")))});
-  EXPECT_FALSE(sum_exec.Next(&out, nullptr));
-  EXPECT_NE(sum_exec.GetStatus(), Status::kSuccess);
 }
 
 TEST(FullScanTest, ProjectedAttachRuntimeFilterTranslatesOutputSlot) {
@@ -1879,128 +1352,6 @@ TEST(RelationalExtraSafetyTest, GroupedCteDistinctOnAndBranchForUpdateSafety) {
   db->DeleteAll();
 }
 
-TEST(ParallelScanLSTableTimeoutTest, FoldAndWorkerPathsPollStatementDeadline) {
-  const std::string db_name = "lstable_timeout_" + RandomString();
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
-                        Database::Create(db_name));
-  {
-    TransactionContext writer = db->BeginContext();
-    const Schema schema("items", {Column("v", ValueType::kInt64),
-                                  Column("tag", ValueType::kVarChar)});
-    ASSERT_SUCCESS(db->CreateTable(writer, schema).GetStatus());
-    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(writer, "items"));
-    for (int64_t i = 0; i < 600; ++i) {
-      ASSERT_SUCCESS(
-          tbl.Insert(writer.txn_,
-                     Row({Value(i), Value("tag_" + std::to_string(i % 7))}))
-              .GetStatus());
-    }
-    ASSERT_SUCCESS(writer.PreCommit());
-  }
-
-  TransactionContext reader = db->BeginReadOnlyContext();
-  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(reader, "items"));
-  ASSERT_NE(BuildLSTableStore(reader.txn_, tbl), nullptr);
-
-  const Transaction::ScopedThreadStatementDeadline expired(-1);
-  ASSERT_EQ(Transaction::CheckThreadStatementTimeout(),
-            StatusCode::kQueryCanceled);
-
-  {
-    ParallelScan scan(reader.txn_, tbl, 2);
-    auto folded = scan.TryFoldLSTableBlocks(
-        2, [](size_t, const LSTablePageBlock&, const uint32_t*, size_t) {
-          return Status::kSuccess;
-        });
-    EXPECT_EQ(folded.GetStatus(), StatusCode::kQueryCanceled);
-    EXPECT_EQ(scan.GetStatus(), StatusCode::kQueryCanceled);
-  }
-
-  {
-    ParallelScan scan(reader.txn_, tbl, 2, 8, std::vector<slot_t>{0});
-    auto folded = scan.TryFoldTypedMorsels(
-        [](size_t, const TypedCellBatch&) { return Status::kSuccess; });
-    EXPECT_EQ(folded.GetStatus(), StatusCode::kQueryCanceled);
-    EXPECT_EQ(scan.GetStatus(), StatusCode::kQueryCanceled);
-  }
-
-  {
-    ParallelScan scan(reader.txn_, tbl, 2);
-    const Expression pred =
-        BinaryExpressionExp(ColumnValueExp("tag"), BinaryOperation::kEquals,
-                            ConstantValueExp(Value("tag_1")));
-    std::vector<Expression> conjuncts{pred};
-    auto filter =
-        relational_detail::CompileScanFilter(conjuncts, tbl.GetSchema());
-    auto programs =
-        relational_detail::CompileWorkerFilter(filter, tbl.GetSchema());
-    ASSERT_TRUE(programs.complete);
-    scan.SetRowFilter(std::move(conjuncts), std::move(filter),
-                      std::move(programs));
-    auto counted = scan.TryCountDictionaryMatches();
-    EXPECT_EQ(counted.GetStatus(), StatusCode::kQueryCanceled);
-    EXPECT_EQ(scan.GetStatus(), StatusCode::kQueryCanceled);
-  }
-
-  {
-    ParallelScan scan(reader.txn_, tbl, 2);
-    DataChunk chunk;
-    EXPECT_EQ(scan.NextBatch(&chunk, 64), 0U);
-    EXPECT_EQ(scan.GetStatus(), StatusCode::kQueryCanceled);
-  }
-
-  ASSERT_SUCCESS(reader.Abort());
-  db->DeleteAll();
-}
-
-TEST(ExecutorExtraTest, ParallelScanSetRowFilterGuardsOrderedAndStarted) {
-  const std::string name = "ps_rowfilter_guard_" + RandomString();
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
-  const Schema schema("t", {Column("id", ValueType::kInt64)});
-  {
-    TransactionContext tx = db->BeginContext();
-    ASSERT_SUCCESS(db->CreateTable(tx, schema).GetStatus());
-    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, "t"));
-    ASSERT_SUCCESS(tbl.Insert(tx.txn_, Row({Value(int64_t{1})})).GetStatus());
-    ASSERT_SUCCESS(tx.PreCommit());
-  }
-  TransactionContext reader = db->BeginContext();
-  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(reader, "t"));
-  const Expression pred =
-      BinaryExpressionExp(ColumnValueExp("id"), BinaryOperation::kEquals,
-                          ConstantValueExp(Value(int64_t{1})));
-
-  {
-    ParallelScan ordered_scan(reader.txn_, tbl, 2, 8, std::nullopt, {},
-                              /*ordered=*/true);
-    std::vector<Expression> conjuncts{pred};
-    auto filter =
-        relational_detail::CompileScanFilter(conjuncts, tbl.GetSchema());
-    auto programs =
-        relational_detail::CompileWorkerFilter(filter, tbl.GetSchema());
-    ordered_scan.SetRowFilter(std::move(conjuncts), std::move(filter),
-                              std::move(programs));
-    EXPECT_EQ(ordered_scan.GetStatus().GetCode(), StatusCode::kInvalidArgument);
-  }
-
-  {
-    ParallelScan started_scan(reader.txn_, tbl, 2);
-    DataChunk chunk;
-    (void)started_scan.NextBatch(&chunk, 16);
-    std::vector<Expression> conjuncts{pred};
-    auto filter =
-        relational_detail::CompileScanFilter(conjuncts, tbl.GetSchema());
-    auto programs =
-        relational_detail::CompileWorkerFilter(filter, tbl.GetSchema());
-    started_scan.SetRowFilter(std::move(conjuncts), std::move(filter),
-                              std::move(programs));
-    EXPECT_EQ(started_scan.GetStatus().GetCode(), StatusCode::kInvalidArgument);
-  }
-
-  ASSERT_SUCCESS(reader.Abort());
-  db->DeleteAll();
-}
-
 TEST(ExecutorExtraTest, FullScanTryFoldTypedBatchesReleasesLockDuringCallback) {
   const std::string name = "fs_fold_reentrant_" + RandomString();
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
@@ -2182,20 +1533,6 @@ TEST(ExecutorExtraTest, ExecutorLoopsPollStatementDeadline) {
     EXPECT_EQ(lim.GetStatus(), Status::kQueryCanceled);
   }
 
-  // TopNExecutor
-  {
-    auto src = std::make_shared<ConstantExecutor>(rows);
-    TopNExecutor topn(std::move(src), schema,
-                      {TopNExecutor::Key{.expression = ColumnValueExp("k"),
-                                         .ascending = true,
-                                         .nulls_first = std::nullopt}},
-                      /*limit=*/5, /*offset=*/0);
-    const Transaction::ScopedThreadStatementDeadline expired(1);
-    DataChunk out;
-    EXPECT_EQ(topn.NextBatch(&out), 0U);
-    EXPECT_EQ(topn.GetStatus(), Status::kQueryCanceled);
-  }
-
   // ZigZagJoin LoadLeft poll (all-NULL left input)
   {
     std::vector<Row> null_left(16, Row({Value()}));
@@ -2208,193 +1545,6 @@ TEST(ExecutorExtraTest, ExecutorLoopsPollStatementDeadline) {
     DataChunk out;
     EXPECT_EQ(zz.NextBatch(&out), 0U);
     EXPECT_EQ(zz.GetStatus(), Status::kQueryCanceled);
-  }
-}
-
-TEST(ExecSafetyTest, SetOperationCanonicalizesStructAndBytes) {
-  const std::string nul_a("x\0y", 3);
-  const std::string nul_b("x\0z", 3);
-  const Value struct_left_ci = Value::Struct(
-      {{"a", ApplyCollation(Value("Alpha"), Collation::kCaseInsensitive)},
-       {"b", Value(std::numeric_limits<double>::quiet_NaN())},
-       {"c", Value(-0.0)},
-       {"d",
-        Value::Array({ApplyCollation(Value("Hi"), Collation::kCaseInsensitive)},
-                     "STRING")}});
-  const Value struct_right_ci = Value::Struct(
-      {{"renamed_a", Value("alpha")},
-       {"renamed_b", Value(std::numeric_limits<double>::quiet_NaN())},
-       {"renamed_c", Value(0.0)},
-       {"renamed_d", Value::Array({Value("hi")}, "STRING")}});
-  const Value struct_distinct =
-      Value::Struct({{"a", Value("beta")},
-                     {"b", Value(1.0)},
-                     {"c", Value(0.0)},
-                     {"d", Value::Array({Value("lo")}, "STRING")}});
-  const std::vector<Row> left_rows{
-      Row({struct_left_ci, Value::Bytes(nul_a)}),
-      Row({struct_distinct, Value::VectorFromPayload("vec")}),
-      Row({struct_distinct, Value::Bytes("vec")})};
-  const std::vector<Row> right_rows{
-      Row({struct_right_ci, Value::Bytes(nul_a)}),
-      Row({struct_distinct, Value::Bytes(nul_b)})};
-  auto drain_set = [&](SetOperationKind kind, size_t budget_limit) {
-    auto& budget = QueryMemoryBudget::Global();
-    const size_t prev_limit = budget.Limit();
-    const ScopeExit restore([&] { budget.ResetForTest(prev_limit); });
-    if (budget_limit != 0) {
-      budget.ResetForTest(budget_limit);
-    }
-    SetOperationExecutor exec({std::make_shared<ValuesExecutor>(left_rows),
-                               std::make_shared<ValuesExecutor>(right_rows)},
-                              kind);
-    std::vector<Row> out;
-    Row row;
-    while (exec.Next(&row, nullptr)) {
-      out.push_back(std::move(row));
-      row = Row();
-    }
-    EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
-    return out;
-  };
-
-  const auto union_resident = drain_set(SetOperationKind::kUnion, 0);
-  const auto union_spilled = drain_set(SetOperationKind::kUnion, 128);
-  const auto intersect_spilled = drain_set(SetOperationKind::kIntersect, 128);
-  const auto except_spilled = drain_set(SetOperationKind::kExcept, 128);
-
-  EXPECT_EQ(union_resident.size(), 4U);
-  EXPECT_EQ(union_spilled.size(), 4U);
-  ASSERT_EQ(intersect_spilled.size(), 1U);
-  EXPECT_EQ(intersect_spilled[0][1], Value::Bytes(nul_a));
-  EXPECT_EQ(except_spilled.size(), 2U);
-}
-
-TEST(ExecSafetyTest, AggregationDistinctAndExtremaStructBytesAndOom) {
-  const Schema schema("agg_safety", {Column("s", ValueType::kStruct),
-                                     Column("b", ValueType::kBytes)});
-  const std::vector<Row> rows{
-      Row({Value::Struct({{"k", ApplyCollation(Value("One"),
-                                               Collation::kCaseInsensitive)},
-                          {"d", Value(-0.0)}}),
-           Value::Bytes(std::string("p\0a", 3))}),
-      Row({Value::Struct(
-               {{"other_k",
-                 ApplyCollation(Value("one"), Collation::kCaseInsensitive)},
-                {"d", Value(0.0)}}),
-           Value::VectorFromPayload(std::string("p\0a", 3))}),
-      Row({Value::Struct({{"k", Value("two")}, {"d", Value(2.0)}}),
-           Value::Bytes(std::string("p\0a", 3))})};
-  AggregationExecutor distinct_exec(
-      std::make_shared<ValuesExecutor>(rows), schema,
-      {NamedExpression("ds", AggregateExpressionExp(AggregationType::kCount,
-                                                    ColumnValueExp("s"),
-                                                    /*distinct=*/true)),
-       NamedExpression("db", AggregateExpressionExp(AggregationType::kCount,
-                                                    ColumnValueExp("b"),
-                                                    /*distinct=*/true)),
-       NamedExpression("min_b", AggregateExpressionExp(AggregationType::kMin,
-                                                       ColumnValueExp("b"))),
-       NamedExpression("max_b", AggregateExpressionExp(AggregationType::kMax,
-                                                       ColumnValueExp("b")))});
-
-  Row out;
-  ASSERT_TRUE(distinct_exec.Next(&out, nullptr));
-  EXPECT_EQ(distinct_exec.GetStatus(), Status::kSuccess);
-  EXPECT_EQ(out[0], Value(int64_t{2}));
-  EXPECT_EQ(out[1], Value(int64_t{2}));
-  EXPECT_EQ(out[2], Value::Bytes(std::string("p\0a", 3)));
-  EXPECT_EQ(out[3], Value::VectorFromPayload(std::string("p\0a", 3)));
-
-  const Schema mixed_schema("mixed", {Column("v", ValueType::kNull)});
-  AggregationExecutor bad_min(
-      std::make_shared<ValuesExecutor>(
-          std::vector<Row>{Row({Value::Struct({{"a", Value(int64_t{1})}})}),
-                           Row({Value::Struct({{"a", Value("str")}})})}),
-      mixed_schema,
-      {NamedExpression("m", AggregateExpressionExp(AggregationType::kMin,
-                                                   ColumnValueExp("v")))});
-  Row bad_row;
-  EXPECT_NO_THROW(EXPECT_FALSE(bad_min.Next(&bad_row, nullptr)));
-  EXPECT_EQ(bad_min.GetStatus().GetCode(), StatusCode::kInvalidArgument);
-
-  auto& budget = QueryMemoryBudget::Global();
-  const size_t prev_limit = budget.Limit();
-  const ScopeExit restore([&] { budget.ResetForTest(prev_limit); });
-  budget.ResetForTest(32);
-  std::vector<Row> big_distinct;
-  for (int64_t i = 0; i < 64; ++i) {
-    big_distinct.push_back(
-        Row({Value::Struct(
-                 {{"k", Value(std::string(64, 'a') + std::to_string(i))}}),
-             Value::Bytes("x_" + std::to_string(i))}));
-  }
-  AggregationExecutor oom_agg(
-      std::make_shared<ValuesExecutor>(big_distinct), schema,
-      {NamedExpression("ds", AggregateExpressionExp(AggregationType::kCount,
-                                                    ColumnValueExp("s"),
-                                                    /*distinct=*/true))});
-  Row oom_row;
-  EXPECT_FALSE(oom_agg.Next(&oom_row, nullptr));
-  EXPECT_EQ(oom_agg.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
-  EXPECT_EQ(budget.Used(), 0U);
-}
-
-TEST(ExecSafetyTest, TryAddOomAcrossOperatorsAndSortBytesVectorOrder) {
-  const Schema key_schema("k", {Column("b", ValueType::kBytes)});
-  const std::vector<Row> bytes_rows{
-      Row({Value::VectorFromPayload("aaa")}),
-      Row({Value::Bytes(std::string("z\0b", 3))}),
-      Row({Value::Bytes(std::string("z\0a", 3))})};
-
-  SortExecutor bytes_sort(std::make_shared<ValuesExecutor>(bytes_rows),
-                          key_schema,
-                          {SortExecutor::Key{.expression = ColumnValueExp("b"),
-                                             .ascending = true}});
-  std::vector<Row> sorted_bytes;
-  Row row;
-  while (bytes_sort.Next(&row, nullptr)) {
-    sorted_bytes.push_back(std::move(row));
-    row = Row();
-  }
-
-  ASSERT_EQ(bytes_sort.GetStatus(), Status::kSuccess);
-  ASSERT_EQ(sorted_bytes.size(), 3U);
-  EXPECT_EQ(sorted_bytes[0][0], Value::Bytes(std::string("z\0a", 3)));
-  EXPECT_EQ(sorted_bytes[1][0], Value::Bytes(std::string("z\0b", 3)));
-  EXPECT_EQ(sorted_bytes[2][0], Value::VectorFromPayload("aaa"));
-
-  auto& budget = QueryMemoryBudget::Global();
-  const size_t prev_limit = budget.Limit();
-  const ScopeExit restore([&] { budget.ResetForTest(prev_limit); });
-  std::vector<Row> payload_rows;
-  for (int64_t i = 0; i < 32; ++i) {
-    payload_rows.push_back(Row({Value(i), Value(std::string(64, 'p'))}));
-  }
-  const Schema pair_schema(
-      "p", {Column("k", ValueType::kInt64), Column("v", ValueType::kVarChar)});
-
-  budget.ResetForTest(16);
-  {
-    SortExecutor sort_oom(std::make_shared<ValuesExecutor>(payload_rows),
-                          pair_schema,
-                          {SortExecutor::Key{.expression = ColumnValueExp("k"),
-                                             .ascending = true}});
-    DataChunk out;
-    EXPECT_EQ(sort_oom.NextBatch(&out), 0U);
-    EXPECT_EQ(sort_oom.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
-  }
-  EXPECT_EQ(budget.Used(), 0U);
-
-  {
-    const Transaction::ScopedThreadStatementDeadline expired(1);
-    SortExecutor sort_timeout(
-        std::make_shared<ValuesExecutor>(payload_rows), pair_schema,
-        {SortExecutor::Key{.expression = ColumnValueExp("k"),
-                           .ascending = true}});
-    DataChunk timeout_out;
-    EXPECT_EQ(sort_timeout.NextBatch(&timeout_out), 0U);
-    EXPECT_EQ(sort_timeout.GetStatus(), Status::kQueryCanceled);
   }
 }
 

@@ -1159,7 +1159,6 @@ bool CollectJoinDomainBounds(Txn& ctx, const Stmt& consumer, const Stmt& part,
           rg::find(proj, static_cast<slot_t>(*off)) - proj.begin());
       auto loaded = LoadSource(ctx, srcs[dim], nullptr, {}, &proj, &local);
       if (!loaded.HasValue() || loaded.Value().HasSpill() ||
-          loaded.Value().HasColumnarOnly() ||
           loaded.Value().InMemoryRows().size() > 100000) {
         return false;
       }
@@ -1943,30 +1942,17 @@ Opt<ScanRuntimeFilter> CorrelationDomainFilter(const Schema& source_schema,
   const Relation& outer = *runtime.correlated_outer_relation;
   const auto ooff = LocalColumnOffset(outer.schema, outer_column);
   if (!IsIntOrDate(type) || !ooff || *ooff >= outer.schema.ColumnCount() ||
-      outer.HasSpill() || outer.TotalRows() == 0 ||
-      outer.TotalRows() > 2000000) {
+      outer.HasSpill() || outer.HasVirtualNullRowsOnly() ||
+      outer.TotalRows() == 0 || outer.TotalRows() > 2000000) {
     return nullopt;
   }
   RuntimeFilterBuilder builder;
-  const auto observe = [&](const Value& v) {
+  const Status st = outer.ForEachRow([&](const Row& row) {
+    const Value& v = row[*ooff];
     if (!v.IsNull() && v.type == type) {
       builder.Observe(v.value.int_value);
     }
-  };
-  Status st = Status::kSuccess;
-  if (outer.HasColumnarOnly()) {
-    Value scratch;
-    for (const ColumnarChunk& chunk : outer.columnar->chunks) {
-      const ColumnarColumn& col = chunk.columns[*ooff];
-      for (size_t r = 0; r < chunk.rows; ++r) {
-        col.WriteValueInto(r, &scratch);
-        observe(scratch);
-      }
-    }
-    st = outer.GetStatus();
-  } else {
-    st = outer.ForEachRow([&](const Row& row) { observe(row[*ooff]); });
-  }
+  });
   if (st != Status::kSuccess || builder.overflowed() || builder.empty() ||
       builder.DistinctKeys() > 1000000) {
     return nullopt;
@@ -2321,40 +2307,9 @@ bool ValidateAndPruneStringDomain(RT& rt, const CI& created, Relation& source,
     }
     return BinaryStringKey(v) ? add_sv(v.AsStringView()) : (ok = false);
   };
-  if (dom->HasColumnarOnly()) {
-    Value tmp;
-    for (const ColumnarChunk& ch : dom->columnar->chunks) {
-      if (!ok) {
-        break;
-      }
-      if (ch.rows == 0 || *off >= ch.columns.size()) {
-        continue;
-      }
-      const ColumnarColumn& col = ch.columns[*off];
-      if (!col.is_uniform) {
-        for (size_t r = 0; r < ch.rows && ok; ++r) {
-          col.WriteValueInto(r, &tmp);
-          add_val(tmp);
-        }
-      } else if (col.type != VT::kNull && col.AnyNonNull(ch.rows)) {
-        if (col.type != VT::kVarChar || col.is_interval) {
-          ok = false;
-          break;
-        }
-        for (size_t r = 0; r < ch.rows && ok; ++r) {
-          if (col.has_null && col.IsNull(r)) {
-            continue;
-          }
-          const SV sv = col.StringAt(r);
-          ok = BinaryStringText(sv) && add_sv(sv);
-        }
-      }
-    }
-  } else {
-    for (const Row& r : dom->InMemoryRows()) {
-      if (!add_val(r[*off])) {
-        break;
-      }
+  for (const Row& r : dom->InMemoryRows()) {
+    if (!add_val(r[*off])) {
+      break;
     }
   }
   if (!ok || !batch.Flush()) {
@@ -2478,7 +2433,8 @@ bool TryBuildParallelPreaggGroups(
   if (workers <= 1 || !progs.complete) {
     return false;
   }
-  if ((source.HasColumnarOnly() && !source.EnsureRowsMaterialized().ok()) ||
+  if ((source.HasVirtualNullRowsOnly() &&
+       !source.EnsureRowsMaterialized().ok()) ||
       source.HasSpill() || source.InMemoryRows().size() < nrows) {
     *group_err = Status::kMemoryLimitExceeded;
     return true;
@@ -2806,25 +2762,9 @@ bool BuildPreaggregatedCorrelatedIndex(Txn& ctx, const Stmt& stmt,
                                       source, *created, filter, cmps, agg_exprs,
                                       agg_shapes, child_cols, int_key, use_flat,
                                       int_groups, accum_one, &gerr, scalar_err);
-  if (!ran_par && gerr.ok()) {
-    if (source.HasColumnarOnly()) {
-      const auto req = RequiredColumns(stmt, source.schema, true);
-      Row scratch;
-      scratch.values_.resize(source.schema.ColumnCount());
-      for (const auto& ch : source.columnar->chunks) {
-        for (size_t r = 0; r < ch.rows; ++r) {
-          for (const slot_t c : req) {
-            ch.columns[c].WriteValueInto(r, &scratch.values_[c]);
-          }
-          accum_one(scratch);
-          if (!gerr.ok()) {
-            return false;
-          }
-        }
-      }
-    } else if (source.ForEachRow(accum_one) != Status::kSuccess) {
-      return false;
-    }
+  if (!ran_par && gerr.ok() &&
+      source.ForEachRow(accum_one) != Status::kSuccess) {
+    return false;
   }
   if (!gerr.ok()) {
     return false;
@@ -3613,7 +3553,7 @@ Opt<Relation> ProbeCorrelatedIndex(
         cit != idx.cached_results.end()) {
       ++rt.correlated_result_cache_hits;
       const Relation* cr = cit->second.get();
-      if (cr != nullptr && !cr->HasSpill() && !cr->HasColumnarOnly()) {
+      if (cr != nullptr && !cr->HasSpill() && !cr->HasVirtualNullRowsOnly()) {
         const auto crows = cr->InMemoryRows();
         if (exists_only && exists_ans != nullptr) {
           *exists_ans = !crows.empty();
@@ -3832,8 +3772,7 @@ Opt<Relation> ExecuteCorrelatedSingleSource(
     }
     auto loaded =
         LoadSource(context, from, &outer, ctes, proj.empty() ? nullptr : &proj,
-                   scan_preds.empty() ? nullptr : &scan_preds, df_ptr, nullptr,
-                   df_ptr != nullptr);
+                   scan_preds.empty() ? nullptr : &scan_preds, df_ptr);
     if (!loaded.HasValue()) {
       return nullopt;
     }
@@ -3841,9 +3780,6 @@ Opt<Relation> ExecuteCorrelatedSingleSource(
       applied_scan = std::move(scan_preds);
     }
     source = loaded.MoveValue();
-    if (source.HasColumnarOnly() && !source.EnsureRowsMaterialized().ok()) {
-      return nullopt;
-    }
   } else {
     std::tie(dom_rel, dom_serial) =
         MaybeStashBuildDomainFilter(context, statement, ctes);
@@ -4483,8 +4419,7 @@ const Relation* ExecuteCachedUncorrelated(Txn& context, const Stmt& statement,
   StmtPtr capped;
   const Stmt* exec =
       SelectStmtForExists(&rt, statement, exists_only, &capped, true);
-  auto executed =
-      ExecuteQuery(context, *exec, nullptr, ctes, nullptr, !exists_only);
+  auto executed = ExecuteQuery(context, *exec, nullptr, ctes);
   if (!executed.HasValue()) {
     return nullptr;
   }

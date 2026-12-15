@@ -120,7 +120,6 @@ struct ExecOut {
 ExecOut RunQuery(Database& db, const std::string& sql, bool legacy_fallback,
                  bool sort_rows) {
   ExecOut out;
-  ScopedEnv e1("TINYLAMB_EXEC_ENGINE", legacy_fallback ? "legacy" : nullptr);
   ScopedEnv e2("TINYLAMB_DISABLE_BYTECODE", legacy_fallback ? "1" : nullptr);
   TransactionContext ctx = db.BeginReadOnlyContext();
   try {

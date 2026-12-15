@@ -19,7 +19,6 @@
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/detail/join_driver_filter.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -687,44 +686,34 @@ TEST(ScanFilterTest, CompoundExistsFromCtePreservesPairsAndNullSemantics) {
   const auto flag = BinaryExpressionExp(
       col("c", "flag"), BinaryOperation::kEquals, ConstantValueExp(Value(1)));
 
-  for (const bool columnar : {false, true}) {
-    auto cte = std::make_shared<Relation>();
-    cte->schema = input_schema;
-    if (columnar) {
-      ASSIGN_OR_ASSERT_FAIL(
-          std::shared_ptr<relational_detail::ColumnarTable>, columns,
-          relational_detail::BuildColumnarTableFromRows(input_schema, input));
-      cte->SetColumnarTable(std::move(columns), true);
-    } else {
-      cte->rows = input;
-    }
-    const CteMap ctes{{"c", cte}};
-    const FilterCompileEnv env{
-        .context = &reader, .ctes = &ctes, .input_rows = 64};
-    for (const bool filtered : {false, true}) {
-      auto subquery = std::make_shared<SelectStatement>(
-          std::vector<NamedExpression>{{"", ConstantValueExp(Value(1))}},
-          std::vector<std::string>{"c"},
-          filtered ? BinaryExpressionExp(pairs, BinaryOperation::kAnd, flag)
-                   : pairs);
-      const std::vector<bool> exists{true, false, !filtered, false, false};
-      for (const bool negated : {false, true}) {
-        SCOPED_TRACE(testing::Message() << columnar << filtered << negated);
-        const auto predicate =
-            std::make_shared<QueryExpression>(subquery, nullptr, true, negated);
+  auto cte = std::make_shared<Relation>();
+  cte->schema = input_schema;
+  cte->rows = input;
+  const CteMap ctes{{"c", cte}};
+  const FilterCompileEnv env{
+      .context = &reader, .ctes = &ctes, .input_rows = 64};
+  for (const bool filtered : {false, true}) {
+    auto subquery = std::make_shared<SelectStatement>(
+        std::vector<NamedExpression>{{"", ConstantValueExp(Value(1))}},
+        std::vector<std::string>{"c"},
+        filtered ? BinaryExpressionExp(pairs, BinaryOperation::kAnd, flag)
+                 : pairs);
+    const std::vector<bool> exists{true, false, !filtered, false, false};
+    for (const bool negated : {false, true}) {
+      SCOPED_TRACE(testing::Message() << filtered << negated);
+      const auto predicate =
+          std::make_shared<QueryExpression>(subquery, nullptr, true, negated);
 
-        const auto compiled =
-            CompileScanFilter({predicate}, probe_schema, &env);
+      const auto compiled = CompileScanFilter({predicate}, probe_schema, &env);
 
-        ASSERT_TRUE(compiled.residual.empty());
-        ASSERT_EQ(compiled.prebuilt_membership.size(), 1U);
-        const auto& membership = compiled.prebuilt_membership.front();
-        ASSERT_TRUE(membership.packed_pair_col2);
-        for (size_t i = 0; i < probes.size(); ++i) {
-          EXPECT_EQ(MatchPrebuiltMembership(probes[i], membership),
-                    exists[i] != negated)
-              << i;
-        }
+      ASSERT_TRUE(compiled.residual.empty());
+      ASSERT_EQ(compiled.prebuilt_membership.size(), 1U);
+      const auto& membership = compiled.prebuilt_membership.front();
+      ASSERT_TRUE(membership.packed_pair_col2);
+      for (size_t i = 0; i < probes.size(); ++i) {
+        EXPECT_EQ(MatchPrebuiltMembership(probes[i], membership),
+                  exists[i] != negated)
+            << i;
       }
     }
   }

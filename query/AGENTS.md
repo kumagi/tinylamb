@@ -9,9 +9,9 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
 - `sql_engine.{hpp,cpp}` — facade. `QueryResult` unifies `Next`, `ForEach`,
   `Drain`, `Collect`, `AffectedRows` and `Dump`. Routes set operations
   (INTERSECT binds tighter), GROUP BY/HAVING and UNNEST/lateral queries.
-  By default (`TINYLAMB_EXEC_ENGINE` unset or `!= legacy`), SELECT execution
-  lowers plans through `executor/pipeline_lowering.hpp` (or
-  `grouped_pipeline_lowering.{hpp,cpp}`).
+  SELECT execution lowers plans through `executor/pipeline_lowering.hpp` (and
+  `grouped_pipeline_lowering.{hpp,cpp}` or the relational path for grouped
+  queries; `TINYLAMB_EXEC_ENGINE=legacy` was retired in Wave 9b).
   Exposes `LastError`, `LastStatementType`, `LastDmlTable`,
   `ResultColumnNames`, `ThreadExecutionCount`, `RuntimeStats` and
   `CompliancePrimaryKeyMode`.

@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_PROJECTION_PLAN_HPP
 #define TINYLAMB_PROJECTION_PLAN_HPP
@@ -67,19 +53,13 @@ class ProjectionPlan : public PlanBase {
       const std::vector<Expression>& expressions,
       const std::vector<bool>& ascending,
       const std::vector<std::optional<bool>>& nulls_first) const override;
-  // A projection transforms values but never adds or removes rows, so a
-  // limit below it still shapes the final output exactly.
   [[nodiscard]] bool EnforcesLimit(size_t limit_count,
                                    size_t limit_offset) const override {
     return src_->EnforcesLimit(limit_count, limit_offset);
   }
-  // Transparent for the row stream, so the child's order provenance carries.
   [[nodiscard]] bool OrderIsMeasured() const override {
     return src_->OrderIsMeasured();
   }
-  // Row-shaping wrappers preserve the child's order, so they also preserve the
-  // collation that order was produced under (a case-insensitive sort under a
-  // projection is still a case-insensitive order).
   [[nodiscard]] Collation OrderCollation() const override {
     return src_->OrderCollation();
   }

@@ -7,19 +7,8 @@
 
 namespace tinylamb {
 
-// PVLDB 2024 "POLAR: Adaptive and Non-invasive Join Order Selection via Plans
-// of Least Resistance" (Justen et al.).
-//
-// Regret-bounded adaptive batch multiplexer for multi-predicate conjunctive
-// (`AND`) evaluation. Each candidate predicate ordering is modeled as an arm
-// in a discounted Lower Confidence Bound (cost-minimizing UCB1) bandit:
-//   - Cold-start explores every candidate arm once.
-//   - Steady-state selects the arm minimizing
-//       LCB(a) = mean_cost(a) - c * scale * sqrt(ln(T) / eff_pulls(a))
-//     with exponential discounting (`gamma = 0.985`) so the router adapts
-//     rapidly to mid-stream selectivity shifts (concept drift).
-//   - For `m >= 4` predicates, maintains an extra dynamic "plan of least
-//     resistance" arm ordered by ascending `cost_i / max(1e-4, 1 - sel_i)`.
+// PVLDB 2024 "POLAR" discounted-LCB adaptive multiplexer for multi-predicate
+// `AND` evaluation (with dynamic least-resistance arm for m >= 4).
 class PolarAdaptiveRouter {
  public:
   static constexpr size_t kMaxPredicates = 16;

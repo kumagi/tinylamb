@@ -3,24 +3,22 @@
 #define TINYLAMB_EXECUTOR_DETAIL_PLANNING_HEURISTICS_HPP
 
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "common/hash.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "expression/aggregate_expression.hpp"
 #include "expression/expression.hpp"
 #include "query/statement.hpp"
 #include "type/schema.hpp"
@@ -313,14 +311,11 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
 bool IsSubset(const std::unordered_set<size_t>& values,
               const std::unordered_set<size_t>& superset);
 
-struct PushedScanProjection;
-
-StatusOr<Relation> BuildInput(
-    TransactionContext& context, const SelectStatement& statement,
-    const Scope* outer, const CteMap& ctes, bool* where_fully_applied,
-    bool ignore_projection_star = false, bool columnar_output = false,
-    const PushedScanProjection* pushed_projection = nullptr,
-    bool* pushed_projection_applied = nullptr);
+StatusOr<Relation> BuildInput(TransactionContext& context,
+                              const SelectStatement& statement,
+                              const Scope* outer, const CteMap& ctes,
+                              bool* where_fully_applied,
+                              bool ignore_projection_star = false);
 
 size_t SpillPartitionOf(const std::string& key, size_t partitions);
 

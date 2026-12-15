@@ -125,9 +125,6 @@ size_t SkipCharsBack(string_view s, size_t p,
 string_view TrimLeftLine(string_view line) noexcept {
   return line.substr(SkipChars(line, 0, " \t\r"));
 }
-bool IsCliBanner(string_view s) noexcept {
-  return s.starts_with("Usage:") || s.starts_with("Pass --help");
-}
 
 // Stdout and stderr share one pipe; return the first non-empty line that is
 // not WARNING:/INFO: (either an error line or the AST root, so multi-line
@@ -158,7 +155,7 @@ string SanitizeParserError(string_view output) {
   ForEachLine(output, [&](string_view raw, size_t, size_t) {
     const string_view line =
         has_err ? TrimLeftLine(raw) : TrimAsciiWhitespace(raw);
-    if (IsCliBanner(line)) {
+    if (line.starts_with("Usage:") || line.starts_with("Pass --help")) {
       return true;
     }
     if (has_err) {
@@ -203,7 +200,6 @@ size_t ParseMaxCachedStatementsPerShard(const char* env) noexcept {
   return (val && *val >= kParseCacheShards) ? *val / kParseCacheShards
                                             : kMaxCachedStatementsPerShard;
 }
-
 seconds ParsePositiveSecondsEnv(
     const char* name, seconds fallback,
     long max_val = std::numeric_limits<long>::max()) {
@@ -217,13 +213,11 @@ seconds ParsePositiveSecondsEnv(
   }
   return fallback;
 }
-
 // Re-read per parse so tests can raise it; cap at 30d to avoid ns overflow.
 seconds ParseTimeoutSeconds() {
   return ParsePositiveSecondsEnv("TINYLAMB_PARSE_TIMEOUT_SEC", kParseTimeout,
                                  30L * 24 * 3600);
 }
-
 std::optional<TimePoint> ThreadStatementDeadline() noexcept {
   const int64_t ns = Transaction::ThreadStatementDeadlineNs();
   return ns > 0 ? std::optional(TimePoint(std::chrono::nanoseconds(ns)))
@@ -406,9 +400,9 @@ struct ParseProcessSlots {
   std::condition_variable ready;
   size_t running{0};
 
-  [[nodiscard]] bool TryAcquire(std::optional<TimePoint> deadline) {
-    std::unique_lock lock(mutex);
-    if (!WaitWithDeadline(ready, lock, deadline,
+  [[nodiscard]] bool TryAcquire(std::optional<TimePoint> dl) {
+    std::unique_lock lk(mutex);
+    if (!WaitWithDeadline(ready, lk, dl,
                           [this] { return running < kParseCacheShards; })) {
       return false;
     }
@@ -417,14 +411,19 @@ struct ParseProcessSlots {
   }
   void Release() {
     {
-      std::scoped_lock lock(mutex);
+      std::scoped_lock lk(mutex);
       --running;
     }
     ready.notify_one();
   }
 } parse_process_slots;
 
-fs::path ResolveDefaultGoogleSqlExecutable() {
+fs::path ResolveGoogleSqlExecutable(bool use_env = true) {
+  if (use_env) {
+    if (const char* env = NonEmptyEnv("TINYLAMB_GOOGLESQL_BIN")) {
+      return {env};
+    }
+  }
   fs::path configured(TINYLAMB_GOOGLESQL_EXECUTABLE);
   std::error_code ec;
   if (fs::exists(configured, ec)) {
@@ -436,15 +435,9 @@ fs::path ResolveDefaultGoogleSqlExecutable() {
 #else
   constexpr const char* kSibling = "execute_query";
 #endif
-  if (!exe_dir.empty() && fs::exists(exe_dir / kSibling, ec)) {
-    return exe_dir / kSibling;
-  }
-  return configured;
-}
-
-fs::path ResolveGoogleSqlExecutable() {
-  const char* env = NonEmptyEnv("TINYLAMB_GOOGLESQL_BIN");
-  return env != nullptr ? fs::path(env) : ResolveDefaultGoogleSqlExecutable();
+  return (!exe_dir.empty() && fs::exists(exe_dir / kSibling, ec))
+             ? exe_dir / kSibling
+             : configured;
 }
 
 string BuildParserBinaryIdentity(const fs::path& exe_path) {
@@ -483,11 +476,10 @@ string_view CachedParserBinaryIdentityView() {
   const char* env = NonEmptyEnv("TINYLAMB_GOOGLESQL_BIN");
   if (env == nullptr) {
     static const string kDefault =
-        BuildParserBinaryIdentity(ResolveDefaultGoogleSqlExecutable());
+        BuildParserBinaryIdentity(ResolveGoogleSqlExecutable(false));
     return kDefault;
   }
-  thread_local string tl_path;
-  thread_local string tl_id;
+  thread_local string tl_path, tl_id;
   if (tl_path != env || tl_id.empty()) {
     tl_path.assign(env);
     tl_id = BuildParserBinaryIdentity(fs::path(tl_path));
@@ -647,6 +639,22 @@ bool WaitForPoll(int fd, short events, TimePoint deadline, int cap_ms = 100) {
   }
   return false;
 }
+// Returns 1 if reaped, -1 if ECHILD (already reaped), 0 if still running.
+int WaitPidNoHang(pid_t child, int* st) noexcept {
+  for (;;) {
+    const pid_t w = ::waitpid(child, st, WNOHANG);
+    if (w == child) {
+      return 1;
+    }
+    if (w < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return errno == ECHILD ? -1 : 0;
+    }
+    return 0;
+  }
+}
 void KillAndReap(pid_t child) noexcept {
   ::kill(child, SIGKILL);
   int st = 0;
@@ -655,10 +663,9 @@ void KillAndReap(pid_t child) noexcept {
 }
 void TerminateAndReap(pid_t child) {
   ::kill(child, SIGTERM);
+  int st = 0;
   for (int i = 0; i < 25; ++i) {
-    int st = 0;
-    const pid_t w = ::waitpid(child, &st, WNOHANG);
-    if (w == child || (w < 0 && errno == ECHILD)) {
+    if (WaitPidNoHang(child, &st) != 0) {
       return;
     }
     std::this_thread::sleep_for(milliseconds(2));
@@ -834,10 +841,9 @@ class AutoZygoteManager {
         break;
       }
       int st = 0;
-      const pid_t w = ::waitpid(child, &st, WNOHANG);
-      if (w == child || (w < 0 && errno != EINTR)) {
+      if (const int wr = WaitPidNoHang(child, &st); wr != 0) {
         // Disable permanently only on non-zero exit (unsupported flag).
-        disabled_ = w == child && WIFEXITED(st) && WEXITSTATUS(st) != 0;
+        disabled_ = wr > 0 && WIFEXITED(st) && WEXITSTATUS(st) != 0;
         return {};
       }
       if (const int fd = ConnectUnixAddr(addr, deadline, 10, false); fd >= 0) {
@@ -883,8 +889,7 @@ class AutoZygoteManager {
       return;
     }
     int st = 0;
-    const pid_t w = ::waitpid(pid_, &st, WNOHANG);
-    if (w == pid_ || (w < 0 && errno == ECHILD)) {
+    if (WaitPidNoHang(pid_, &st) != 0) {
       RecordZygoteCooldown();
       ResetLocked(/*remove_files=*/true, /*clear_disabled=*/true);
     } else if (failures_.fetch_add(1, std::memory_order_relaxed) + 1 >= 3) {
@@ -1047,8 +1052,7 @@ Result ParseRawSubprocess(string_view sql, bool allow_zygote = true,
 
   CloseFd(in_pipe[0]);
   CloseFd(out_pipe[1]);
-  int& in_fd = in_pipe[1];
-  int& out_fd = out_pipe[0];
+  int &in_fd = in_pipe[1], &out_fd = out_pipe[0];
   SetNonBlocking(in_fd);
   SetNonBlocking(out_fd);
 
@@ -1057,6 +1061,7 @@ Result ParseRawSubprocess(string_view sql, bool allow_zygote = true,
   string output;
   bool truncated = false;
   std::array<char, kChildReadBufferBytes> buf{};
+  auto ev = [](int fd, short e) { return static_cast<short>(fd >= 0 ? e : 0); };
   while ((in_fd >= 0 || out_fd >= 0) && Clock::now() < deadline) {
     if (in_fd >= 0 && written >= sql.size()) {
       CloseFd(in_fd);
@@ -1064,9 +1069,6 @@ Result ParseRawSubprocess(string_view sql, bool allow_zygote = true,
         break;
       }
     }
-    const auto ev = [](int fd, short e) {
-      return static_cast<short>(fd >= 0 ? e : 0);
-    };
     std::array<pollfd, 2> fds = {{
         {.fd = out_fd, .events = ev(out_fd, POLLIN), .revents = 0},
         {.fd = in_fd, .events = ev(in_fd, POLLOUT), .revents = 0},
@@ -1142,31 +1144,24 @@ Result ParseRawSubprocess(string_view sql, bool allow_zygote = true,
   // Reap with deadline; ECHILD means an external reaper / SIG_IGN already
   // reaped the child, so never SIGKILL a potentially recycled PID.
   int status = 0;
-  bool reaped = false;
-  bool auto_reaped = false;
+  int wr = 0;
   for (std::chrono::microseconds backoff{50}; Clock::now() < deadline;) {
-    const pid_t done = ::waitpid(child, &status, WNOHANG);
-    if (done == child || (done < 0 && errno == ECHILD)) {
-      reaped = true;
-      auto_reaped = done < 0;
+    wr = WaitPidNoHang(child, &status);
+    if (wr != 0) {
       break;
-    }
-    if (done < 0 && errno == EINTR) {
-      continue;
     }
     std::this_thread::sleep_for(backoff);
     backoff = std::min(backoff * 2, std::chrono::microseconds(2000));
   }
-  if (!reaped) {
-    const pid_t check = ::waitpid(child, &status, WNOHANG);
-    auto_reaped = check < 0 && errno == ECHILD;
-    if (check != child && !auto_reaped) {
-      KillAndReap(child);
-      return TimeoutFailure(Clock::now());
-    }
+  if (wr == 0) {
+    wr = WaitPidNoHang(child, &status);
+  }
+  if (wr == 0) {
+    KillAndReap(child);
+    return TimeoutFailure(Clock::now());
   }
   const bool exit_failed =
-      !auto_reaped && (!WIFEXITED(status) || WEXITSTATUS(status) != 0);
+      wr > 0 && (!WIFEXITED(status) || WEXITSTATUS(status) != 0);
   return FinalizeParserOutput(sql, std::move(output), truncated, exit_failed,
                               /*check_exit_first=*/true);
 }
@@ -1508,14 +1503,14 @@ bool ExtractFetchWithTies(string_view sql, string* out_rewritten,
 
   const size_t cnt_start = SkipChars(cmask, fetch_pos + fetch_len);
   const size_t cnt_end = arg_end(cnt_start, sql.size());
-  string cnt_val = trim_arg(cnt_start, cnt_end);
+  const string cnt_val = trim_arg(cnt_start, cnt_end);
   size_t tail = cnt_end;
   if (tail < mask.size()) {
     if (const size_t r = MatchRowOrRows(mask, tail); r != kNpos) {
       tail = r;
     }
-    const size_t after = SkipChars(cmask, tail);
-    if (MatchWordAt(mask, after, "only")) {
+    if (const size_t after = SkipChars(cmask, tail);
+        MatchWordAt(mask, after, "only")) {
       tail = after + 4;
     } else if (*out_with_ties && ties_pos >= tail) {
       tail = ties_pos + ties_len;
@@ -1526,8 +1521,7 @@ bool ExtractFetchWithTies(string_view sql, string* out_rewritten,
   if (!offset_val.empty()) {
     base += " OFFSET " + offset_val;
   }
-  base += sql.substr(std::min(tail, sql.size()));
-  *out_rewritten = std::move(base);
+  *out_rewritten = base + string(sql.substr(std::min(tail, sql.size())));
   return true;
 }
 
@@ -1621,10 +1615,10 @@ size_t LikeOperandBegin(string_view sql, const SqlMasks& m, size_t pos) {
       if (ch != '`') {
         return found - LiteralPrefixLenBefore(sql, found, false, true);
       }
-      if (consume_dot(found)) {
-        continue;
+      if (!consume_dot(found)) {
+        return found;
       }
-      return found;
+      continue;
     }
     if (m.mask[j - 1] == ')') {
       size_t ab = ScanBalanced(m.mask, j - 1, '(', ')', false);
@@ -1635,10 +1629,10 @@ size_t LikeOperandBegin(string_view sql, const SqlMasks& m, size_t pos) {
       while (ab > 0 && (IsIdent(sql[ab - 1]) || sql[ab - 1] == '.')) {
         --ab;
       }
-      if (consume_dot(ab)) {
-        continue;
+      if (!consume_dot(ab)) {
+        return ab;
       }
-      return ab;
+      continue;
     }
     size_t ab = 0;
     const string_view word = ReadWordBack(sql, j, &ab);
@@ -1648,10 +1642,10 @@ size_t LikeOperandBegin(string_view sql, const SqlMasks& m, size_t pos) {
     if (consume_dot(ab)) {
       continue;
     }
-    if (IdentifierEquals(word, "END")) {
-      return ScanMatchingCaseEnd(sql, m.mask, ab, false);
-    }
-    return (!compound && BoundaryKeywordBeforeOperand(word)) ? kNpos : ab;
+    return IdentifierEquals(word, "END")
+               ? ScanMatchingCaseEnd(sql, m.mask, ab, false)
+               : ((!compound && BoundaryKeywordBeforeOperand(word)) ? kNpos
+                                                                    : ab);
   }
   return kNpos;
 }
@@ -1721,6 +1715,20 @@ string NormalizeCaseInsensitiveLike(string_view sql) {
       "AND",   "OR",     "NOT",     "GROUP",     "ORDER",  "HAVING",
       "LIMIT", "OFFSET", "QUALIFY", "WINDOW",    "THEN",   "ELSE",
       "END",   "WHEN",   "UNION",   "INTERSECT", "EXCEPT", "AS"};
+  auto scan_concat = [&](size_t cur, bool forward) {
+    while (cur != kNpos) {
+      const size_t p = forward ? SkipChars(m.comment_mask, cur, kSqlWs)
+                               : SkipCharsBack(m.comment_mask, cur, kSqlWs);
+      const size_t i = forward ? p : p - 2;
+      if ((forward ? p + 1 >= res.size() : p < 2) || m.mask[i] != '|' ||
+          m.mask[i + 1] != '|') {
+        break;
+      }
+      cur = forward ? LikeOperandEnd(res, m, p + 2)
+                    : LikeOperandBegin(res, m, p - 2);
+    }
+    return cur;
+  };
   for (size_t limit = res.size();;) {
     size_t pos = kNpos;
     for (size_t p = m.lower_mask.find("ilike"); p < limit;
@@ -1739,27 +1747,13 @@ string NormalizeCaseInsensitiveLike(string_view sql) {
         (k == 3 || (!IsIdent(res[k - 4]) && !IsQuote(res[k - 4])));
     const size_t op_end = neg ? k - 3 : pos;
     // `||` binds tighter than LIKE/ILIKE; absorb concatenation chains.
-    size_t lb = LikeOperandBegin(res, m, op_end);
-    while (lb != kNpos) {
-      const size_t p = SkipCharsBack(m.comment_mask, lb, kSqlWs);
-      if (p < 2 || m.mask[p - 1] != '|' || m.mask[p - 2] != '|') {
-        break;
-      }
-      lb = LikeOperandBegin(res, m, p - 2);
-    }
+    const size_t lb = scan_concat(LikeOperandBegin(res, m, op_end), false);
     if (lb == kNpos ||
         !HasValidLeftBoundary(res, m.comment_mask, lb, "(,=<>!+-*/")) {
       continue;
     }
     const size_t rb = pos + 5;
-    size_t re = LikeOperandEnd(res, m, rb);
-    while (re != kNpos) {
-      const size_t p = SkipChars(m.comment_mask, re, kSqlWs);
-      if (p + 1 >= res.size() || m.mask[p] != '|' || m.mask[p + 1] != '|') {
-        break;
-      }
-      re = LikeOperandEnd(res, m, p + 2);
-    }
+    const size_t re = scan_concat(LikeOperandEnd(res, m, rb), true);
     if (re == kNpos) {
       continue;
     }
@@ -1813,8 +1807,7 @@ string NormalizeAtTimeZone(string_view sql) {
     return false;
   };
   for (size_t from = 0; from < res.size();) {
-    size_t at = kNpos;
-    size_t zend = kNpos;
+    size_t at = kNpos, zend = kNpos;
     for (size_t p = m.lower_mask.find("at", from); p != kNpos;
          p = m.lower_mask.find("at", p + 1)) {
       if (const size_t e =
@@ -1957,8 +1950,8 @@ string NormalizeCreateTableEngine(string_view sql) {
   if (tail == kNpos) {
     return string(sql);
   }
-  string out(sql.substr(0, pos));
-  return out.append("OPTIONS (engine = '")
+  return string(sql.substr(0, pos))
+      .append("OPTIONS (engine = '")
       .append(val)
       .append("')")
       .append(sql.substr(tail));
@@ -2092,11 +2085,8 @@ bool InjectWindowFrameExclusions(
   std::sort(ins.begin(), ins.end(),
             [](const auto& a, const auto& b) { return a.first > b.first; });
   for (const auto& [pos, text] : ins) {
-    if (pos == ast.size()) {
-      ast.append(1, '\n').append(text);
-    } else {
-      ast.insert(pos + 1, text);
-    }
+    ast.insert(pos == ast.size() ? ast.size() : pos + 1,
+               pos == ast.size() ? "\n" + text : text);
   }
   return true;
 }
@@ -2392,14 +2382,15 @@ GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
     parsed = ParseViaSubprocess(sql);
   }
 
-  const ParseCacheKeyView kv{key.bin_id, key.sql};
+  const string_view kv = key_view.sql;
+  const ParseCacheKeyView lk_view{key.bin_id, kv};
   auto& budget = ProcessMemoryBudget::Global();
-  auto evict_and_reserve = [&](const auto& c, const size_t& used, size_t cap,
-                               size_t bytes, auto&& evict) {
-    while (!c.empty() && (c.size() >= kMaxPerShard || used > cap - bytes)) {
+  auto reserve = [&](const auto& c, const size_t& used, size_t cap, size_t b,
+                     auto&& evict) {
+    while (!c.empty() && (c.size() >= kMaxPerShard || used > cap - b)) {
       evict();
     }
-    return budget.TryReserveNoFault(MemoryPoolKind::kColumnar, bytes);
+    return budget.TryReserveNoFault(MemoryPoolKind::kColumnar, b);
   };
   if (parsed.ok) {
     const size_t bytes =
@@ -2408,12 +2399,12 @@ GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
       return parsed;
     }
     lock.lock();
-    if (shard.positive_index.contains(kv) ||
-        !evict_and_reserve(shard.positive_lru, shard.cached_bytes,
-                           kMaxParseCacheBytesPerShard, bytes, [&] {
-                             ParseCacheState::EvictPositiveLocked(
-                                 shard, std::prev(shard.positive_lru.end()));
-                           })) {
+    if (shard.positive_index.contains(lk_view) ||
+        !reserve(shard.positive_lru, shard.cached_bytes,
+                 kMaxParseCacheBytesPerShard, bytes, [&] {
+                   ParseCacheState::EvictPositiveLocked(
+                       shard, std::prev(shard.positive_lru.end()));
+                 })) {
       return parsed;
     }
     bool pushed = false;
@@ -2444,16 +2435,16 @@ GoogleSqlParseResult GoogleSqlFrontend::Parse(std::string_view sql) {
   }
   lock.lock();
   const auto failed_at = Clock::now();
-  if (const auto it = shard.negative_cache.find(kv);
+  if (const auto it = shard.negative_cache.find(lk_view);
       it != shard.negative_cache.end()) {
     it->second.failed_at = failed_at;
     return parsed;
   }
-  if (!evict_and_reserve(shard.negative_cache, shard.negative_key_bytes,
-                         kMaxParseCacheKeyBytesPerShard, bytes, [&] {
-                           ParseCacheState::EvictNegativeLocked(
-                               shard, shard.negative_cache.begin());
-                         })) {
+  if (!reserve(shard.negative_cache, shard.negative_key_bytes,
+               kMaxParseCacheKeyBytesPerShard, bytes, [&] {
+                 ParseCacheState::EvictNegativeLocked(
+                     shard, shard.negative_cache.begin());
+               })) {
     return parsed;
   }
   UnwindGuard release(

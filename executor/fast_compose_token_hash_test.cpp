@@ -13,7 +13,6 @@
 #include "common/random_string.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/column_value.hpp"

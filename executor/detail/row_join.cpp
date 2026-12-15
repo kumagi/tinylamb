@@ -221,10 +221,6 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
 
   if (equality_keys.empty()) {
     ++result.nested_loop_joins;
-    if (right.HasColumnarOnly() &&
-        QueryMemoryBudget::Global().CanReserve(right.TotalRows() * 128)) {
-      RETURN_IF_FAIL(right.EnsureRowsMaterialized());
-    }
     std::vector<char> right_matched(want_right_nulls ? right.TotalRows() : 0,
                                     0);
     Row scratch{std::vector<Value>{}};
@@ -319,11 +315,7 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
     const Relation& build_side = *build_side_mut;
     Relation& probe_side = flip ? right : left;
     const bool hybrid = ShouldHybridJoin(probe_side, build_side);
-    if (std::ranges::any_of(equality_keys,
-                            [](const EqualityKey& k) {
-                              return k.left_offset != 0 || k.right_offset != 0;
-                            }) &&
-        (has_null_safe_key || hybrid)) {
+    if (has_null_safe_key || hybrid) {
       std::erase_if(equality_keys, [](const EqualityKey& k) {
         return k.left_offset != 0 || k.right_offset != 0;
       });
@@ -354,7 +346,7 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
       return run_hybrid();
     }
     ++result.in_memory_hash_joins;
-    if (build_side_mut->HasColumnarOnly()) {
+    if (build_side_mut->HasVirtualNullRowsOnly()) {
       RETURN_IF_FAIL(build_side_mut->EnsureRowsMaterialized());
       if (build_side_mut->HasSpill()) {
         if (result.in_memory_hash_joins > 0) {
@@ -362,10 +354,6 @@ StatusOr<Relation> Join(TransactionContext& context, Relation left,
         }
         return run_hybrid();
       }
-    }
-    if (probe_side.HasColumnarOnly() &&
-        QueryMemoryBudget::Global().CanReserve(probe_side.TotalRows() * 128)) {
-      RETURN_IF_FAIL(probe_side.EnsureRowsMaterialized());
     }
     const bool stream_is_left = !flip;
     const bool probe_outer_emit = flip ? want_right_nulls : want_left_nulls;

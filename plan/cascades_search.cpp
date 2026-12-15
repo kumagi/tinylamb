@@ -38,6 +38,7 @@
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
 #include "plan/cascades.hpp"
+#include "plan/cascades_rules_internal.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
@@ -68,16 +69,10 @@ constexpr size_t kDefaultMaxOptSteps = 200000;
 constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
 thread_local size_t tls_pattern_depth = 0;
 
-template <typename T, typename... Ts>
-constexpr bool OneOf(T v, Ts... xs) {
-  return ((v == xs) || ...);
-}
-template <typename R, typename T>
-bool Has(const R& r, const T& v) {
-  return rg::find(r, v) != rg::end(r);
-}
-bool IsCol(const Expr& e) { return e && e->Type() == TT::kColumnValue; }
-const Col& ColOf(const Expr& e) { return e->AsColumnValue().GetColumnName(); }
+using rule_detail::ColOf;
+using rule_detail::Has;
+using rule_detail::IsCol;
+using rule_detail::OneOf;
 void SetFlag(bool* f) {
   if (f != nullptr) {
     *f = true;
@@ -115,8 +110,8 @@ bool SetMatches(const StrSet& set, std::string_view tgt, bool single) {
 const Column* FindCol(const SchemaMap& schemas, const std::string& rel,
                       const std::string& name) {
   const auto it = schemas.find(rel);
-  const int off = it == schemas.end() ? -1 : it->second.Offset(Col("", name));
-  return off < 0 ? nullptr : &it->second.GetColumn(static_cast<size_t>(off));
+  return it == schemas.end() ? nullptr
+                             : rule_detail::LookupSchemaCol(it->second, name);
 }
 std::string SetKey(const StrSet& items) {
   StrVec sorted(items.begin(), items.end());
@@ -1360,17 +1355,12 @@ std::vector<PP> SearchEngine::RequiredChildProperties(const LE& e,
         e.target_list.size() == e.sort_ascending.size()) {
       Collation res = Collation::kNone;
       const bool all_cols = rg::all_of(e.target_list, [&](const NE& key) {
-        const ExpressionBase* u = key.expression.get();
         const Collation kc = CollationOfExpression(key.expression);
         res = ResolveCollation(res, kc);
-        if (key.expression && key.expression->Type() == TT::kFunctionCallExp &&
-            kc != Collation::kNone) {
-          const auto& fn = key.expression->AsFunctionCallExpression();
-          if (fn.FuncName() == "collate" && fn.Args().size() == 2 &&
-              fn.Args()[0]) {
-            u = fn.Args()[0].get();
-          }
-        }
+        const ExpressionBase* u =
+            kc != Collation::kNone
+                ? plan_detail::UnwrapCollateKey(key.expression)
+                : key.expression.get();
         if (!u || u->Type() != TT::kColumnValue) {
           return false;
         }

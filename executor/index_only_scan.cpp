@@ -1,22 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
-//
-// Created by kumagi on 22/06/30.
-//
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "index_only_scan.hpp"
 
@@ -48,6 +30,16 @@ TransactionManager::IndexReadGuard AcquireOnlyScanIndexReadGuard(
     return index_read_guard;
   }
   return txn.AcquireIndexReadGuard(index.Root());
+}
+
+Schema ExtractSubSchema(const std::vector<slot_t>& slots,
+                        const Schema& input_schema) {
+  std::vector<Column> cols;
+  cols.reserve(slots.size());
+  for (slot_t s : slots) {
+    cols.push_back(input_schema.GetColumn(s));
+  }
+  return {"", std::move(cols)};
 }
 
 }  // namespace
@@ -107,24 +99,12 @@ IndexOnlyScan::IndexOnlyScan(
 }
 
 Schema IndexOnlyScan::KeySchema(const Index& idx, const Schema& input_schema) {
-  const IndexSchema& is = idx.sc_;
-  std::vector<Column> cols;
-  cols.reserve(is.key_.size());
-  for (const auto& key : is.key_) {
-    cols.push_back(input_schema.GetColumn(key));
-  }
-  return {"", std::move(cols)};
+  return ExtractSubSchema(idx.sc_.key_, input_schema);
 }
 
 Schema IndexOnlyScan::ValueSchema(const Index& idx,
                                   const Schema& input_schema) {
-  const IndexSchema& is = idx.sc_;
-  std::vector<Column> cols;
-  cols.reserve(is.include_.size());
-  for (const auto& key : is.include_) {
-    cols.push_back(input_schema.GetColumn(key));
-  }
-  return {"", std::move(cols)};
+  return ExtractSubSchema(idx.sc_.include_, input_schema);
 }
 
 Schema IndexOnlyScan::OutputSchema(const Index& idx,
@@ -194,10 +174,6 @@ size_t IndexOnlyScan::NextBatch(DataChunk* destination, size_t max_rows) {
         dst = iter_.GetKey();
       } else {
         const Row& key = iter_.GetKey();
-        // Build the whole row and assign it in one go instead of mutating
-        // dst.values_ in place: the row's identity is carried by the Row
-        // object, not by its value vector alone, and a stale state left from
-        // the previous iteration must not survive a key replacement.
         std::vector<Value> combined;
         combined.reserve(key.Count() + include_offsets_.size());
         combined.insert(combined.end(), key.values_.begin(), key.values_.end());
@@ -232,10 +208,8 @@ size_t IndexOnlyScan::NextBatch(DataChunk* destination, size_t max_rows) {
       StatusOr<bool> pass = relational_detail::EvaluateConjunctsTolerant(
           cond_conjuncts_, [&](const Expression& conjunct) {
             const auto& program = cond_programs_[predicate_index++];
-            if (program) {
-              return TryEvaluateRowAuto(*program, dst);
-            }
-            return conjunct->TryEvaluate(dst, output_schema_);
+            return program ? TryEvaluateRowAuto(*program, dst)
+                           : conjunct->TryEvaluate(dst, output_schema_);
           });
       if (!pass.HasValue()) {
         return fail_batch(pass.GetStatus());

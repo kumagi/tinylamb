@@ -55,8 +55,6 @@ class UnnestPlan final : public PlanBase {
   }
   [[nodiscard]] size_t EmitRowCount() const override {
     const size_t child_rows = child_ ? child_->EmitRowCount() : 1;
-    // Saturate exactly like the constructor's stats_ estimate, so cost and
-    // spill decisions never see a wrapped-around row count.
     return child_rows > std::numeric_limits<size_t>::max() / 10
                ? std::numeric_limits<size_t>::max()
                : child_rows * 10;
@@ -69,8 +67,6 @@ class UnnestPlan final : public PlanBase {
   [[nodiscard]] const std::string& OffsetAlias() const noexcept {
     return offset_alias_;
   }
-  // The unnest-produced columns of schema_ (without any prepended child
-  // relation columns); what the UnnestExecutor must emit per row.
   [[nodiscard]] const Schema& UnnestSection() const { return unnest_section_; }
 
   void Dump(std::ostream& output, int indent) const override;

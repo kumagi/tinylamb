@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_FULL_SCAN_HPP
 #define TINYLAMB_FULL_SCAN_HPP
@@ -88,6 +74,7 @@ class FullScan : public ExecutorBase {
                             double threshold, bool strict_less);
 
  private:
+  [[nodiscard]] std::optional<slot_t> ResolveTableColumn(slot_t out_col) const;
   void UseRowIterator();
   size_t NextTypedBatch(DataChunk* destination, size_t max_rows);
   Transaction* txn_;

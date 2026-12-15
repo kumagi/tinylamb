@@ -15,11 +15,6 @@ namespace tinylamb {
 
 class SelectStatement;
 
-// Bridge plan node for GROUP BY / HAVING / aggregate SELECT statements: the
-// child plan is the Cascades-optimized FROM + WHERE core (join ordering,
-// access paths, filter pushdown), and the grouping/aggregation finish
-// pipeline runs through the proven relational finish path.  EmitExecutor
-// lives in the relational factory (executor/relational_factory.cpp).
 class GroupByPlan final : public PlanBase {
  public:
   GroupByPlan(Plan child, std::shared_ptr<const SelectStatement> statement,
@@ -29,17 +24,10 @@ class GroupByPlan final : public PlanBase {
         statement_(std::move(statement)),
         output_schema_(std::move(output_schema)),
         grouped_(grouped),
-        stats_(output_schema_) {
-    std::vector<ColumnStats> columns;
-    columns.reserve(output_schema_.ColumnCount());
-    for (size_t i = 0; i < output_schema_.ColumnCount(); ++i) {
-      columns.emplace_back(output_schema_.GetColumn(i).Type());
-    }
-    const size_t base_rows = grouped_ ? child_->EmitRowCount() : 1;
-    const size_t estimated_rows =
-        finite_limit ? std::min(base_rows, *finite_limit) : base_rows;
-    stats_.Assign(estimated_rows, std::move(columns));
-  }
+        stats_(plan_detail::MakeSchemaStats(output_schema_, [&] {
+          const size_t base = grouped_ ? child_->EmitRowCount() : 1;
+          return finite_limit ? std::min(base, *finite_limit) : base;
+        }())) {}
   GroupByPlan(const GroupByPlan&) = delete;
   GroupByPlan(GroupByPlan&&) = delete;
   GroupByPlan& operator=(const GroupByPlan&) = delete;

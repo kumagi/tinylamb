@@ -19,6 +19,7 @@
 
 #include "common/platform/process.hpp"
 #include "common/unwind_guard.hpp"
+#include "plan/full_scan_plan.hpp"
 #include "query/query_test.hpp"
 
 namespace tinylamb {
@@ -2352,17 +2353,25 @@ TEST_F(QueryTest, CancellationResourceLeakVerification) {
       << "CREATE/INSERT setup failed: " << table.GetStatus();
   Table tbl = table.Value();
 
+  TableStatistics parallel_stats(tbl.GetSchema());
+  parallel_stats.Assign(
+      std::max<size_t>(kParallelScanMinRows * 8, 65536),
+      std::vector<ColumnStats>(tbl.GetSchema().ColumnCount()));
+  auto make_parallel_scan = [&]() -> Executor {
+    return FullScanPlan(tbl, parallel_stats).EmitExecutor(ctx);
+  };
+
   // Part 1: ParallelScan early destruction and worker join.
   // 1a. ParallelScan destroyed after 0 rows read.
   {
-    auto scan = std::make_unique<ParallelScan>(ctx.txn_, tbl, 4);
+    Executor scan = make_parallel_scan();
     scan.reset();
     EXPECT_EQ(db_->PinnedPageCount(), 0U);
   }
 
   // 1b. ParallelScan destroyed after reading 1 row.
   {
-    auto scan = std::make_unique<ParallelScan>(ctx.txn_, tbl, 4);
+    Executor scan = make_parallel_scan();
     Row r;
     RowPosition p;
     EXPECT_TRUE(scan->Next(&r, &p));
@@ -2372,7 +2381,7 @@ TEST_F(QueryTest, CancellationResourceLeakVerification) {
 
   // 1c. ParallelScan destroyed after reading 1 batch.
   {
-    auto scan = std::make_unique<ParallelScan>(ctx.txn_, tbl, 4);
+    Executor scan = make_parallel_scan();
     DataChunk chunk;
     EXPECT_GT(scan->NextBatch(&chunk, 16), 0U);
     scan.reset();

@@ -17,7 +17,6 @@
 #include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "executor/detail/build_input_internal.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/relational_regression_test.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"

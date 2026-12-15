@@ -91,36 +91,21 @@ class ColumnVector {
   [[nodiscard]] size_t RecycledStringCountForTest() const noexcept {
     return string_spare_.size();
   }
-  // Returns false (and changes nothing) when the column is not empty. Callers
-  // that rely on the rebind must check the result; the old void form silently
-  // left the old type in place while the caller believed it had changed.
+  // Returns false (no-op) when non-empty. Callers relying on rebind must check.
   bool RebindEmptyType(ValueType type, bool is_unsigned,
                        Collation collation = Collation::kNone) {
-    // assert() disappears under NDEBUG; leaving stale integers_/doubles_
-    // data behind a changed type_ would make ValueAt() silently wrong.
     if (size_ != 0) {
       return false;
     }
     type_ = type;
     unsigned_ = is_unsigned;
     heterogeneous_ = false;
-    // An empty rebind is a fresh column: do not carry the previous schema's
-    // heterogeneous constraint into the new binding (DataChunk::Reset does
-    // the same).
     allow_heterogeneous_ = true;
-    // The column is empty, so no existing cell is observable. Still drop the
-    // storage (and collation state) left by the previous binding: assert() is
-    // gone under NDEBUG, and appending the new type without this would let
-    // ValueAt() read the old integers_/doubles_/strings_ payload.
-    // `collation` comes from the frame/schema, not from an observed cell;
-    // ColumnCollation() reports kNone while Empty() so an empty column never
-    // announces a COLLATE to downstream key selection.
+    // Empty columns report ColumnCollation() == kNone; drop stale buffers so
+    // RSS tracks the active binding.
     collation_ = type == ValueType::kVarChar ? collation : Collation::kNone;
     observed_collation_ = collation_ != Collation::kNone;
     mixed_collation_ = false;
-    // clear() keeps capacity: a huge VARCHAR batch would keep its strings_
-    // buffer alive after being rebound to INT64. Swap with an empty vector so
-    // RSS follows the current binding rather than the previous peak.
     std::vector<uint64_t>().swap(null_bitmap_);
     std::vector<int64_t>().swap(integers_);
     std::vector<double>().swap(doubles_);
@@ -129,11 +114,7 @@ class ColumnVector {
     std::vector<Value>().swap(nested_);
     return true;
   }
-  // VARCHAR only: the collator shared by every value in this column, so a
-  // value that arrived tagged (COLLATE) leaves the batch carrying it and the
-  // sort/group stages downstream keep folding the same way they would have
-  // row-at-a-time. A column that mixes collators degrades to the engine
-  // default (binary) rather than folding some rows and not others.
+  // VARCHAR only: shared collator across all rows (degrades to kNone on mix).
   [[nodiscard]] Collation ColumnCollation() const {
     return Empty() || mixed_collation_ ? Collation::kNone : collation_;
   }
@@ -153,8 +134,25 @@ class ColumnVector {
       const SelectionVector* sel = nullptr) const;
 
  private:
+  template <typename ValRef>
+  void AppendImpl(ValRef&& value);
+  template <typename IdxFn>
+  void AppendIndexedFrom(const ColumnVector& source, size_t offset,
+                         size_t count, const uint32_t* selection,
+                         IdxFn&& index_at);
+  void ResizeBitmapForAppend(size_t count);
+  bool PrepareBatchAppend(const ColumnVector& source);
+  [[nodiscard]] Value AggregateLogical(bool is_and,
+                                       const SelectionVector* sel) const;
+  [[nodiscard]] Value AggregateBit(uint8_t kind, uint64_t init,
+                                   const SelectionVector* sel) const;
   void ObserveCollation(const Value& value);
+  void ObserveCollationValue(Collation observed);
   void ObserveSourceCollation(const ColumnVector& source);
+  bool PrepareAppendScalar(ValueType in_type, bool in_unsigned,
+                           std::string_view mismatch_msg);
+  bool PrepareTypedBatch(ValueType vt, bool want_unsigned,
+                         bool check_plain_text = false);
   void PushRecycledString(std::string_view sv);
   void PushRecycledEmptyString();
   void AppendDefault();
@@ -261,27 +259,18 @@ class DataChunk {
     return has_selection_ ? static_cast<size_t>(selection_[logical_index])
                           : logical_index;
   }
-  // Attaches a lazy selection vector referencing physical row indices in
-  // `[0, PhysicalSize())`. Downstream operators that support selection inputs
-  // avoid copying columns until MaterializeSelection() is invoked.
+  // Attaches physical row indices `[0, PhysicalSize())` lazily.
   void SetSelection(std::span<const uint32_t> physical_indices);
-  // Composes a logical selection (`[0, Size())`) onto the current chunk in
-  // place without copying column data.
+  // Composes logical indices `[0, Size())` onto the active selection in place.
   void ApplySelectionInPlace(std::span<const uint32_t> logical_indices);
-  // Slices the logical row view to `[offset, offset + count)` in place without
-  // copying column data.
+  // Slices logical view to `[offset, offset + count)` without copying data.
   void SliceInPlace(size_t offset, size_t count);
-  // Compacts the chunk so `HasSelection() == false` and every ColumnVector has
-  // dense physical storage matching `Size()`. When `scratch` is supplied, its
-  // buffers are reused to avoid fresh allocations.
+  // Compacts chunk so HasSelection() == false; reuses `scratch` when given.
   void MaterializeSelection(DataChunk* scratch = nullptr);
   [[nodiscard]] size_t ColumnCount() const { return columns_.size(); }
   [[nodiscard]] bool HasLayout(const Schema& schema) const;
-  // Like HasLayout, and also verifies the chunk's column names match `schema`
-  // in order (case-insensitively), preventing slot aliasing when two
-  // same-typed columns are swapped or renamed. A chunk initialized with an
-  // all-unnamed positional schema (e.g. ConstantExecutor(rows)) has no
-  // conflicting names and is accepted once HasLayout(schema) holds.
+  // Verifies HasLayout(schema) and case-insensitive column-name order match
+  // (all-unnamed chunks pass).
   [[nodiscard]] bool HasNamedLayout(const Schema& schema) const;
   [[nodiscard]] const ColumnVector& ColumnAt(size_t index) const {
     CHECK_MSG(index < columns_.size(), "DataChunk::ColumnAt out of range");
@@ -295,9 +284,7 @@ class DataChunk {
     CHECK_MSG(index < zone_maps_.size(), "DataChunk::ZoneMapAt out of range");
     return zone_maps_[index];
   }
-  // The returned pointer borrows zone_maps_: any operation that changes the
-  // column count (EnsureLayout/Initialize/Reset) may reallocate and invalidate
-  // it. Use it only within the current batch-append scope.
+  // Borrows zone_maps_; valid only within the current batch-append scope.
   [[nodiscard]] ZoneMap* MutableZoneMapAt(size_t index) {
     CHECK_MSG(index < zone_maps_.size(),
               "DataChunk::MutableZoneMapAt out of range");
@@ -317,6 +304,29 @@ class DataChunk {
       size_t col_idx, const SelectionVector* sel = nullptr) const;
 
  private:
+  template <typename TypeFn, typename UnsignedFn, typename NameFn>
+  void InitializeImpl(size_t n, TypeFn&& type_at, UnsignedFn&& unsigned_at,
+                      NameFn&& name_at, size_t capacity, bool schema_fixed,
+                      bool rebind_on_first);
+  template <typename TypeFn, typename UnsignedFn>
+  void RebindEmptyLayout(size_t n, TypeFn&& type_at, UnsignedFn&& unsigned_at);
+  template <typename TypeFn, typename UnsignedFn>
+  void EnsureColumnsLayout(size_t n, TypeFn&& type_at,
+                           UnsignedFn&& is_unsigned_at,
+                           const char* mismatch_msg);
+  void AppendPositionsSlice(const DataChunk& source, size_t start,
+                            size_t count);
+  void AppendPositionsGather(const DataChunk& source, const uint32_t* selection,
+                             size_t count);
+  template <typename ColIdxFn>
+  void AppendGatherColsPhysical(const DataChunk& source,
+                                const uint32_t* selection, size_t count,
+                                size_t dst_cols, ColIdxFn&& src_col_at);
+  template <typename Fn>
+  [[nodiscard]] Value AggregateCol(size_t col_idx, const char* op_name,
+                                   const SelectionVector* sel, Fn&& fn) const;
+  template <typename RowRef>
+  void AppendRowImpl(RowRef&& row, RowPosition position);
   void EnsureLayout(const Row& row);
   [[nodiscard]] const RowPosition& PositionAtPhysical(
       size_t phys_index) const noexcept {

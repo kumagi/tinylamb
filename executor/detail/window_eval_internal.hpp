@@ -9,7 +9,6 @@
 #include <limits>
 #include <memory>
 #include <span>
-#include <string>
 #include <vector>
 
 #include "common/hash.hpp"
@@ -36,23 +35,18 @@ struct alignas(64) PaddedAtomicBool {
 };
 
 struct NeumaierSum {
-  double sum{0.0};
-  double comp{0.0};
-
-  void Add(double value) noexcept {
-    const double next = sum + value;
-    if (std::isfinite(next)) {
-      if (std::fabs(sum) >= std::fabs(value)) {
-        comp += (sum - next) + value;
-      } else {
-        comp += (value - next) + sum;
-      }
-    } else {
+  double sum{0.0}, comp{0.0};
+  void Add(double v) noexcept {
+    const double next = sum + v;
+    if (!std::isfinite(next)) {
       comp = 0.0;
+    } else if (std::fabs(sum) >= std::fabs(v)) {
+      comp += (sum - next) + v;
+    } else {
+      comp += (v - next) + sum;
     }
     sum = next;
   }
-
   [[nodiscard]] double Result() const noexcept {
     return std::isfinite(sum) ? (sum + comp) : sum;
   }
@@ -60,11 +54,10 @@ struct NeumaierSum {
 
 [[nodiscard]] inline double FinalizeWindowInt128Avg(platform::Int128 total,
                                                     int64_t count) noexcept {
-  const platform::Int128 q = total / count;
-  const platform::Int128 r = total % count;
-  return static_cast<double>(static_cast<platform::ExtendedFloat>(q) +
-                             static_cast<platform::ExtendedFloat>(r) /
-                                 static_cast<platform::ExtendedFloat>(count));
+  using EF = platform::ExtendedFloat;
+  return static_cast<double>(static_cast<EF>(total / count) +
+                             static_cast<EF>(total % count) /
+                                 static_cast<EF>(count));
 }
 
 [[nodiscard]] inline StatusOr<Numeric128> WindowInt128ToNumeric(
@@ -73,9 +66,9 @@ struct NeumaierSum {
       total <= std::numeric_limits<int64_t>::max()) {
     return Numeric128::FromInt64(static_cast<int64_t>(total), 0);
   }
-  const auto hi = static_cast<int64_t>(total >> 64);
-  const auto lo = static_cast<uint64_t>(total);
-  return Numeric128::FromRaw(hi, lo, 0).Rescale(Numeric128::kMaxPrecision, 0);
+  return Numeric128::FromRaw(static_cast<int64_t>(total >> 64),
+                             static_cast<uint64_t>(total), 0)
+      .Rescale(Numeric128::kMaxPrecision, 0);
 }
 
 [[nodiscard]] inline uint64_t HashWindowValue(  // NOLINT(misc-no-recursion)
@@ -86,18 +79,16 @@ struct NeumaierSum {
       return HashFoldedForCollation(value.value.varchar_value);
     }
     if (value.type == ValueType::kStruct) {
-      const auto& fields = value.StructFields();
-      uint64_t h = 0x517cc1b727220a95ULL ^ fields.size();
-      for (const auto& [name, field] : fields) {
+      uint64_t h = 0x517cc1b727220a95ULL ^ value.StructFields().size();
+      for (const auto& [name, field] : value.StructFields()) {
         (void)name;
         h = HashCombine64(h, HashWindowValue(field, depth + 1));
       }
       return h;
     }
     if (value.type == ValueType::kArray) {
-      const auto& elems = value.ArrayElements();
-      uint64_t h = elems.size();
-      for (const Value& elem : elems) {
+      uint64_t h = value.ArrayElements().size();
+      for (const Value& elem : value.ArrayElements()) {
         h = HashCombine64(h, HashWindowValue(elem, depth + 1));
       }
       return h;
@@ -106,79 +97,32 @@ struct NeumaierSum {
   return static_cast<uint64_t>(std::hash<Value>()(value));
 }
 
-[[nodiscard]] inline bool CheckedMulBytes(size_t count, size_t elem_size,
-                                          size_t* out) noexcept {
-  return !__builtin_mul_overflow(count, elem_size, out);
-}
-
-[[nodiscard]] inline size_t SaturatingAddWindowBytes(size_t a,
-                                                     size_t b) noexcept {
-  return b > std::numeric_limits<size_t>::max() - a
-             ? std::numeric_limits<size_t>::max()
-             : a + b;
-}
-
-[[nodiscard]] inline Status TryChargeWindowBytes(QueryMemoryCharge* charge,
-                                                 size_t bytes,
-                                                 const char* what) {
-  if (charge == nullptr || bytes == 0) {
-    return Status::kSuccess;
-  }
-  if (!charge->TryAdd(bytes)) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       std::string(what) + " exceeded query memory budget");
-  }
-  return Status::kSuccess;
-}
-
-[[nodiscard]] inline Status TryChargeWindowArray(QueryMemoryCharge* charge,
-                                                 size_t count, size_t elem_size,
-                                                 const char* what) {
-  if (charge == nullptr || count == 0 || elem_size == 0) {
-    return Status::kSuccess;
-  }
-  size_t bytes = 0;
-  if (!CheckedMulBytes(count, elem_size, &bytes)) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       std::string(what) + " exceeded query memory budget");
-  }
-  return TryChargeWindowBytes(charge, bytes, what);
-}
-
 struct PhaseTimer {
   double* slot{nullptr};
   std::chrono::steady_clock::time_point begin{std::chrono::steady_clock::now()};
   explicit PhaseTimer(double* slot_in) : slot(slot_in) {}
   ~PhaseTimer() {
-    if (slot == nullptr) {
-      return;
+    if (slot != nullptr) {
+      *slot += std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - begin)
+                   .count();
     }
-    *slot += std::chrono::duration<double, std::milli>(
-                 std::chrono::steady_clock::now() - begin)
-                 .count();
   }
   PhaseTimer(const PhaseTimer&) = delete;
   PhaseTimer& operator=(const PhaseTimer&) = delete;
-  PhaseTimer(PhaseTimer&&) = delete;
-  PhaseTimer& operator=(PhaseTimer&&) = delete;
 };
 
 struct WindowOrderValues {
   WindowOrderValues() = default;
   WindowOrderValues(size_t rows, size_t columns)
       : row_count(rows), width(columns), values(rows * columns) {}
-  WindowOrderValues(std::vector<Row>& rows, std::span<const size_t> permutation,
-                    size_t column)
-      : row_count(permutation.size()),
+  WindowOrderValues(std::vector<Row>& rows, std::span<const size_t> perm,
+                    size_t col)
+      : row_count(perm.size()),
         width(1),
         source(&rows),
-        ordered(permutation),
-        source_column(column) {}
-  WindowOrderValues(const WindowOrderValues&) = delete;
-  WindowOrderValues& operator=(const WindowOrderValues&) = delete;
-  WindowOrderValues(WindowOrderValues&&) noexcept = default;
-  WindowOrderValues& operator=(WindowOrderValues&&) noexcept = default;
-  ~WindowOrderValues() = default;
+        ordered(perm),
+        source_column(col) {}
 
   [[nodiscard]] bool empty() const { return row_count == 0; }
   std::span<Value> operator[](size_t row) {
@@ -196,8 +140,7 @@ struct WindowOrderValues {
                ? std::span<const Value>{}
                : std::span<const Value>(values.data() + (row * width), width);
   }
-  size_t row_count{0};
-  size_t width{0};
+  size_t row_count{0}, width{0};
   std::vector<Value> values;
   std::vector<Row>* source{nullptr};
   std::span<const size_t> ordered;
@@ -205,16 +148,9 @@ struct WindowOrderValues {
 };
 
 struct WindowPartitionLayout {
-  std::vector<size_t> ordered;
-  size_t flat_begin{0};
-  size_t flat_end{0};
-  size_t first_row{0};
+  std::vector<size_t> ordered, peer_end;
+  size_t flat_begin{0}, flat_end{0}, first_row{0};
   WindowOrderValues order_values;
-  std::vector<size_t> peer_end;
-  // End position of each peer group, one entry per group (ascending). Built
-  // once alongside peer_end so GROUPS frames locate a group by binary search
-  // instead of rebuilding the table for every row.
-  std::vector<size_t> group_ends;
 };
 
 struct WindowOrderLayout {
@@ -222,21 +158,17 @@ struct WindowOrderLayout {
   std::vector<WindowPartitionLayout> partitions;
 
   [[nodiscard]] std::span<const size_t> Ordered(
-      const WindowPartitionLayout& partition) const {
-    if (!flat_ordered.empty()) {
-      return {flat_ordered.data() + partition.flat_begin,
-              partition.flat_end - partition.flat_begin};
-    }
-    return {partition.ordered};
+      const WindowPartitionLayout& p) const {
+    return flat_ordered.empty()
+               ? std::span<const size_t>(p.ordered)
+               : std::span<const size_t>(flat_ordered.data() + p.flat_begin,
+                                         p.flat_end - p.flat_begin);
   }
-
-  [[nodiscard]] std::span<size_t> MutableOrdered(
-      WindowPartitionLayout& partition) {
-    if (!flat_ordered.empty()) {
-      return {flat_ordered.data() + partition.flat_begin,
-              partition.flat_end - partition.flat_begin};
-    }
-    return {partition.ordered};
+  [[nodiscard]] std::span<size_t> MutableOrdered(WindowPartitionLayout& p) {
+    return flat_ordered.empty()
+               ? std::span<size_t>(p.ordered)
+               : std::span<size_t>(flat_ordered.data() + p.flat_begin,
+                                   p.flat_end - p.flat_begin);
   }
 };
 
@@ -272,36 +204,27 @@ struct WindowRuntime {
 };
 
 struct WindowColTypeSummary {
-  bool seen_non_null{false};
-  bool mixed{false};
-  // kArray cells or IsCaseInsensitive tags break the uniform_cell_types
-  // contract ("never kArray, never IsCaseInsensitive()") even when every
-  // cell shares one ValueType — mirror ColumnTypeTracker::saw_unsafe.
-  bool saw_unsafe{false};
-  bool is_unsigned{false};
-  bool is_interval{false};
-  ValueType first_type{ValueType::kNull};
-  ValueType type{ValueType::kNull};
+  bool seen_non_null{false}, mixed{false}, saw_unsafe{false},
+      is_unsigned{false}, is_interval{false};
+  ValueType first_type{ValueType::kNull}, type{ValueType::kNull};
+
+  static bool IsComplexType(ValueType vt) {
+    return vt == ValueType::kArray || vt == ValueType::kStruct ||
+           vt == ValueType::kNumeric || vt == ValueType::kBytes;
+  }
 
   void Observe(const Value& v) {
-    if (v.type == ValueType::kArray || v.type == ValueType::kStruct ||
-        v.type == ValueType::kNumeric || v.type == ValueType::kBytes ||
-        v.IsCaseInsensitive()) {
+    if (IsComplexType(v.type) || v.IsCaseInsensitive()) {
       saw_unsafe = true;
     }
-    if (v.IsNull()) {
-      return;
-    }
-    const ValueType vt = ValueTypeOf(v);
+    const ValueType vt = v.IsNull() ? ValueType::kNull : ValueTypeOf(v);
     if (vt == ValueType::kNull) {
       return;
     }
-    const bool u = v.IsUnsigned();
-    const bool iv = v.IsInterval();
+    const bool u = v.IsUnsigned(), iv = v.IsInterval();
     if (!seen_non_null) {
       seen_non_null = true;
-      first_type = vt;
-      type = vt;
+      first_type = type = vt;
       is_unsigned = u;
       is_interval = iv;
     } else if (type != vt || is_unsigned != u || is_interval != iv) {
@@ -309,20 +232,20 @@ struct WindowColTypeSummary {
     }
   }
 
-  void MergeFrom(const WindowColTypeSummary& other) {
-    const bool unsafe = saw_unsafe || other.saw_unsafe;
-    if (!other.seen_non_null) {
+  void MergeFrom(const WindowColTypeSummary& o) {
+    const bool unsafe = saw_unsafe || o.saw_unsafe;
+    if (!o.seen_non_null) {
       saw_unsafe = unsafe;
       return;
     }
     if (!seen_non_null) {
-      *this = other;
+      *this = o;
       saw_unsafe = unsafe;
       return;
     }
     saw_unsafe = unsafe;
-    if (other.mixed || type != other.type || is_unsigned != other.is_unsigned ||
-        is_interval != other.is_interval) {
+    if (o.mixed || type != o.type || is_unsigned != o.is_unsigned ||
+        is_interval != o.is_interval) {
       mixed = true;
     }
   }
@@ -335,16 +258,11 @@ struct WindowColTypeSummary {
       *col = Column(col->Name(), type);
       col->SetInterval(is_interval);
       col->SetUnsigned(is_unsigned);
-      if (saw_unsafe || type == ValueType::kArray ||
-          type == ValueType::kStruct || type == ValueType::kNumeric ||
-          type == ValueType::kBytes) {
+      if (saw_unsafe || IsComplexType(type)) {
         *all_uniform = false;
       }
     } else if (saw_unsafe || col->Type() == ValueType::kNull ||
-               col->Type() == ValueType::kArray ||
-               col->Type() == ValueType::kStruct ||
-               col->Type() == ValueType::kNumeric ||
-               col->Type() == ValueType::kBytes) {
+               IsComplexType(col->Type())) {
       *all_uniform = false;
     }
   }

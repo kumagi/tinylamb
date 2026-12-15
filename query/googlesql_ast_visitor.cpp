@@ -98,14 +98,15 @@ namespace {
 using Node = GoogleSqlAstNode;
 using SelectPtr = std::shared_ptr<SelectStatement>;
 using StmtPtr = std::unique_ptr<Statement>;
-using ExprVec = std::vector<Expression>;
+using Expr = Expression;
+using ExprVec = std::vector<Expr>;
 using StrVec = std::vector<std::string>;
 using StrSet = std::unordered_set<std::string>;
 using SV = std::string_view;
 using std::string;
 using NamedVec = std::vector<NamedExpression>;
 using OrderTerm = SelectStatement::OrderByTerm;
-using ExprMap = std::unordered_map<string, Expression>;
+using ExprMap = std::unordered_map<string, Expr>;
 constexpr size_t kNpos = SV::npos;
 
 bool IsLimitOffsetSkip(SV kind) {
@@ -117,12 +118,6 @@ const Node* ChildOr(const Node& a, const Node* b, SV kind) {
   return (c == nullptr && b != nullptr) ? b->Child(kind) : c;
 }
 
-Status VisitFirstChild(const Node* clause, Expression* out) {
-  return (clause != nullptr && !clause->children.empty())
-             ? VisitInto(*clause->children[0], out)
-             : Status::kSuccess;
-}
-
 bool HasWithTies(const Node& limit_offset) {
   return limit_offset.Child("WithTies") != nullptr ||
          HasDetail(limit_offset, "with_ties") ||
@@ -130,32 +125,21 @@ bool HasWithTies(const Node& limit_offset) {
 }
 
 string StripBackticksAndCollapseSpaces(SV text) {
-  string collapsed;
-  collapsed.reserve(text.size());
+  string out;
+  out.reserve(text.size());
   for (char c : text) {
     if (c == '`') {
       c = ' ';
     }
-    if (c != ' ' || (!collapsed.empty() && collapsed.back() != ' ')) {
-      collapsed.push_back(c);
+    if (c != ' ' || (!out.empty() && out.back() != ' ')) {
+      out.push_back(c);
     }
   }
-  return collapsed;
+  return out;
 }
 
-Expression BoolLiteralStringExpr(SV detail) {
-  return ConstantValueExp(
-      Value(UpperCopy(detail) == "TRUE" ? string("true") : string("false")));
-}
-
-string ProjectionOutputName(const NamedExpression& item) {
-  if (!item.name.empty()) {
-    return item.name;
-  }
-  if (item.expression && item.expression->Type() == TypeTag::kColumnValue) {
-    return item.expression->AsColumnValue().GetColumnName().name;
-  }
-  return {};
+Expr BoolLiteralStringExpr(SV detail) {
+  return StrConst(UpperCopy(detail) == "TRUE" ? "true" : "false");
 }
 
 bool HasExplicitLateral(const Node& table_subquery, const Node& query) {
@@ -189,36 +173,36 @@ bool HasExplicitLateral(const Node& table_subquery, const Node& query) {
 // Detects unqualified ORDER BY references matching multiple SELECT output
 // names.
 std::optional<string> AmbiguousOrderByName(const NamedVec& projections,
-                                           const Expression& order_expression) {
+                                           const Expr& order_expression) {
   std::unordered_map<string, size_t> output_names;
   for (const NamedExpression& item : projections) {
-    const string name = ProjectionOutputName(item);
-    if (!name.empty() && name != "*") {
-      ++output_names[AsciiToLower(name)];
+    if (const string name = ProjectionOutputName(item);
+        !name.empty() && name != "*") {
+      ++output_names[Lower(name)];
     }
   }
-  std::optional<string> ambiguous;
-  std::function<void(const Expression&)> visit = [&](const Expression& e) {
-    if (e == nullptr || ambiguous.has_value() ||
-        e->Type() == TypeTag::kQueryExp || e->Type() == TypeTag::kLambdaExp) {
-      return;
+  ExprVec work{order_expression};
+  while (!work.empty()) {
+    Expr e = std::move(work.back());
+    work.pop_back();
+    if (!e || e->Type() == TypeTag::kQueryExp ||
+        e->Type() == TypeTag::kLambdaExp) {
+      continue;
     }
     if (e->Type() == TypeTag::kColumnValue) {
       const ColumnName& col = e->AsColumnValue().GetColumnName();
       if (col.schema.empty()) {
-        if (const auto it = output_names.find(AsciiToLower(col.name));
+        if (const auto it = output_names.find(Lower(col.name));
             it != output_names.end() && it->second > 1) {
-          ambiguous = col.name;
+          return col.name;
         }
       }
-      return;
+      continue;
     }
-    for (const Expression& child : ExpressionChildren(e)) {
-      visit(child);
-    }
-  };
-  visit(order_expression);
-  return ambiguous;
+    const ExprVec kids = ExpressionChildren(e);
+    work.insert(work.end(), kids.begin(), kids.end());
+  }
+  return std::nullopt;
 }
 
 bool IsUnexpandedStar(const Expression& expression) {
@@ -299,14 +283,14 @@ Expression SubstituteParameters(const Expression& expression,
           },
           nullptr);
     case TypeTag::kQueryExp: {
-      const auto& query = expression->AsQueryExpression();
+      const auto& q = expression->AsQueryExpression();
       auto rebuilt = std::make_shared<QueryExpression>(
-          SubstituteInSelect(*query.Query(), bindings),
-          SubstituteParameters(query.Test(), bindings), query.Exists(),
-          query.Negated(), query.Op(), query.Mode());
-      rebuilt->SetArrayResult(query.ArrayResult());
-      if (!query.ArrayElementSqlType().empty()) {
-        rebuilt->SetArrayElementSqlType(query.ArrayElementSqlType());
+          SubstituteInSelect(*q.Query(), bindings),
+          SubstituteParameters(q.Test(), bindings), q.Exists(), q.Negated(),
+          q.Op(), q.Mode());
+      rebuilt->SetArrayResult(q.ArrayResult());
+      if (!q.ArrayElementSqlType().empty()) {
+        rebuilt->SetArrayElementSqlType(q.ArrayElementSqlType());
       }
       return {rebuilt};
     }
@@ -322,9 +306,7 @@ SelectPtr SubstituteInSelect(const SelectStatement& select,
   if (depth_guard.failed()) {
     return nullptr;
   }
-  auto sub = [&](const Expression& e) {
-    return SubstituteParameters(e, bindings);
-  };
+  auto sub = [&](const Expr& e) { return SubstituteParameters(e, bindings); };
   auto result = std::make_shared<SelectStatement>(select);
   result->SetOrderedPrefixTrial(nullptr);
   result->ClearUnionAll();
@@ -349,9 +331,7 @@ SelectPtr SubstituteInSelect(const SelectStatement& select,
     if (src.query) {
       src.query = SubstituteInSelect(*src.query, bindings);
     }
-    if (src.unnest) {
-      src.unnest = sub(src.unnest);
-    }
+    src.unnest = sub(src.unnest);
     if (src.sample) {
       src.sample->size = sub(src.sample->size);
       if (src.sample->repeatable_seed) {
@@ -370,14 +350,10 @@ SelectPtr SubstituteInSelect(const SelectStatement& select,
       result->SetGroupByOrdinals(select.GroupByOrdinals());
     }
   }
-  if (select.Having()) {
-    result->SetHaving(sub(select.Having()));
-  }
-  if (select.Qualify()) {
-    result->SetQualify(sub(select.Qualify()));
-  }
+  result->SetHaving(sub(select.Having()));
+  result->SetQualify(sub(select.Qualify()));
   if (!select.OrderBy().empty()) {
-    std::vector<OrderTerm> order = select.OrderBy();
+    auto order = select.OrderBy();
     for (OrderTerm& term : order) {
       term.expression = sub(term.expression);
     }
@@ -388,10 +364,10 @@ SelectPtr SubstituteInSelect(const SelectStatement& select,
   }
   const auto& flat = select.UnionAll();
   for (size_t i = 0; i < flat.size(); ++i) {
-    const SetOperationKind kind = i < select.SetOperationKinds().size()
-                                      ? select.SetOperationKinds()[i]
-                                      : SetOperationKind::kUnionAll;
-    const SetOperationMatch match =
+    const auto kind = i < select.SetOperationKinds().size()
+                          ? select.SetOperationKinds()[i]
+                          : SetOperationKind::kUnionAll;
+    const auto match =
         i < select.Matches().size() ? select.Matches()[i] : SetOperationMatch{};
     result->AddSetOperation(kind, SubstituteInSelect(*flat[i], bindings),
                             match);
@@ -509,30 +485,50 @@ Status RejectUnsupportedHints(const Node& node) {
 }
 
 JoinType ParseJoinType(SV detail) {
-  return detail == "COMMA"   ? JoinType::kCross
-         : detail == "LEFT"  ? JoinType::kLeft
-         : detail == "RIGHT" ? JoinType::kRight
-         : detail == "FULL"  ? JoinType::kFull
-                             : JoinType::kInner;
+  static constexpr std::array<std::pair<SV, JoinType>, 4> kMap = {{
+      {"COMMA", JoinType::kCross},
+      {"LEFT", JoinType::kLeft},
+      {"RIGHT", JoinType::kRight},
+      {"FULL", JoinType::kFull},
+  }};
+  return Lookup(kMap, detail).value_or(JoinType::kInner);
 }
 
-StatusOr<Expression> BuildUsingCondition(const Node& using_clause,
-                                         StrVec* using_cols, SV error_message) {
+StatusOr<Expr> BuildUsingCondition(const Node& using_clause, StrVec* using_cols,
+                                   SV error_message) {
   ASSIGN_OR_RETURN(StrVec, cols, CollectIdentifiers(using_clause));
-  Expression condition;
+  ExprVec eqs;
+  eqs.reserve(cols.size());
   for (const string& col : cols) {
-    Expression eq = BinaryExpressionExp(
-        ColumnValueExp(col), BinaryOperation::kEquals, ColumnValueExp(col));
-    condition = condition
-                    ? BinaryExpressionExp(std::move(condition),
-                                          BinaryOperation::kAnd, std::move(eq))
-                    : std::move(eq);
+    eqs.push_back(BinaryExpressionExp(
+        ColumnValueExp(col), BinaryOperation::kEquals, ColumnValueExp(col)));
   }
+  Expr condition = FoldBinary(std::move(eqs), BinaryOperation::kAnd);
   if (!condition) {
     return AstStatus(string(error_message));
   }
   *using_cols = std::move(cols);
   return condition;
+}
+
+Status ParseJoinClauses(const Node& join, const Node** on,
+                        const Node** using_clause,
+                        std::vector<const Node*>* operands = nullptr) {
+  if (join.detail.starts_with("NATURAL")) {
+    return AstErr("unsupported NATURAL join");
+  }
+  for (const auto& child : join.children) {
+    const SV k = child->kind;
+    if (operands != nullptr && In(k, {"TablePathExpression", "TableSubquery",
+                                      "Join", "ParenthesizedJoin", "TVF"})) {
+      operands->push_back(child.get());
+    } else if (k == "OnClause") {
+      *on = child.get();
+    } else if (*using_clause == nullptr && k.starts_with("Using")) {
+      *using_clause = child.get();
+    }
+  }
+  return Status::kSuccess;
 }
 
 SetOperationKind ParseSetOpKind(SV type_text, SV mode_text) {
@@ -673,6 +669,52 @@ Status ApplyWithClause(const Node& query, SelectStatement* statement) {
   return Status::kSuccess;
 }
 
+StatusOr<std::optional<int64_t>> TryEvalFoldedInt64(const Node& node,
+                                                    bool eval_expr,
+                                                    bool check_reduce,
+                                                    bool strict_offset) {
+  auto folded_or = VisitExpression(node);
+  if (!folded_or.HasValue()) {
+    if (strict_offset) {
+      return folded_or.GetStatus();
+    }
+    return std::optional<int64_t>{};
+  }
+  Expr folded = folded_or.MoveValue();
+  std::optional<Value> constant;
+  if (folded && !eval_expr && folded->Type() == TypeTag::kConstantValue) {
+    constant = folded->AsConstantValue().GetValue();
+  } else if (folded && eval_expr && folded->TouchedColumns().empty() &&
+             (!check_reduce || SafeToReduceEvaluationCount(folded))) {
+    RETURN_IF_FAIL(SetFrom(folded->TryEvaluate(Row(), Schema()), &constant));
+  } else if (strict_offset) {
+    return AstStatus("OFFSET requires a constant integer");
+  }
+  if (!constant.has_value()) {
+    return std::optional<int64_t>{};
+  }
+  if (constant->type == ValueType::kInt64 && !constant->IsNull() &&
+      constant->value.int_value >= 0) {
+    return std::optional<int64_t>(constant->value.int_value);
+  }
+  if (strict_offset) {
+    return AstStatus("OFFSET requires a non-negative integer");
+  }
+  return std::optional<int64_t>{};
+}
+
+Status ValidateSelectLimitOperand(const Node& operand, SV clause) {
+  if (operand.kind == "NullLiteral") {
+    return AstStatus(string(clause) + " must not be NULL");
+  }
+  if (operand.kind == "UnaryExpression" && operand.detail == "-" &&
+      !operand.children.empty() &&
+      operand.children.front()->kind == "IntLiteral") {
+    return AstStatus(string(clause) + " must be non-negative");
+  }
+  return Status::kSuccess;
+}
+
 StatusOr<size_t> ParseWrapperBound(const Node& node, SV clause,
                                    bool strict_offset, bool eval_expr = true) {
   const string range_err = string(clause) + " is outside the supported range";
@@ -683,66 +725,45 @@ StatusOr<size_t> ParseWrapperBound(const Node& node, SV clause,
     }
     return static_cast<size_t>(parsed);
   }
-  auto folded_or = VisitExpression(node);
-  if (strict_offset && !folded_or.HasValue()) {
-    return folded_or.GetStatus();
-  }
-  if (folded_or.HasValue()) {
-    Expression folded = folded_or.MoveValue();
-    std::optional<Value> constant;
-    if (folded && !eval_expr && folded->Type() == TypeTag::kConstantValue) {
-      constant = folded->AsConstantValue().GetValue();
-    } else if (folded && eval_expr && folded->TouchedColumns().empty() &&
-               SafeToReduceEvaluationCount(folded)) {
-      RETURN_IF_FAIL(SetFrom(folded->TryEvaluate(Row(), Schema()), &constant));
-    } else if (strict_offset) {
-      return AstStatus("OFFSET requires a constant integer");
+  ASSIGN_OR_RETURN(std::optional<int64_t>, val,
+                   TryEvalFoldedInt64(node, eval_expr, true, strict_offset));
+  if (val.has_value()) {
+    if (!std::in_range<size_t>(*val)) {
+      return AstStatus(range_err);
     }
-    if (constant.has_value()) {
-      if (constant->type == ValueType::kInt64 && !constant->IsNull() &&
-          constant->value.int_value >= 0) {
-        if (!std::in_range<size_t>(constant->value.int_value)) {
-          return AstStatus(range_err);
-        }
-        return static_cast<size_t>(constant->value.int_value);
-      }
-      if (strict_offset) {
-        return AstStatus("OFFSET requires a non-negative integer");
-      }
-    }
+    return static_cast<size_t>(*val);
   }
   return AstStatus(string(clause) +
                    " requires an integer literal in this engine");
 }
 
-Status ApplyWrapperLimitOffset(const Node& limit_offset,
-                               SelectStatement* statement) {
-  if (HasWithTies(limit_offset)) {
-    statement->SetWithTies(true);
+Status ApplyWrapperLimitOffset(const Node& lo, SelectStatement* s) {
+  if (HasWithTies(lo)) {
+    s->SetWithTies(true);
   }
-  if (const Node* limit_node = limit_offset.Child("Limit")) {
-    if (const Node* child = FirstChildExcept(*limit_node, {"Location", "Hint"});
-        child != nullptr && child->kind != "LimitAll") {
-      ASSIGN_OR_RETURN(size_t, lim, ParseWrapperBound(*child, "LIMIT", false));
-      statement->SetLimit(lim);
+  if (const Node* ln = lo.Child("Limit")) {
+    if (const Node* c = FirstChildExcept(*ln, {"Location", "Hint"});
+        c != nullptr && c->kind != "LimitAll") {
+      ASSIGN_OR_RETURN(size_t, lim, ParseWrapperBound(*c, "LIMIT", false));
+      s->SetLimit(lim);
     }
   }
-  for (const auto& child : limit_offset.children) {
-    if (IsLimitOffsetSkip(child->kind)) {
+  for (const auto& c : lo.children) {
+    if (IsLimitOffsetSkip(c->kind)) {
       continue;
     }
-    if (child->kind == "Offset") {
-      for (const auto& sub : child->children) {
+    if (c->kind == "Offset") {
+      for (const auto& sub : c->children) {
         if (!IsAstTrivia(sub->kind)) {
           ASSIGN_OR_RETURN(size_t, off,
                            ParseWrapperBound(*sub, "OFFSET", true));
-          statement->SetOffset(off);
+          s->SetOffset(off);
         }
       }
       continue;
     }
-    ASSIGN_OR_RETURN(size_t, off, ParseWrapperBound(*child, "OFFSET", false));
-    statement->SetOffset(off);
+    ASSIGN_OR_RETURN(size_t, off, ParseWrapperBound(*c, "OFFSET", false));
+    s->SetOffset(off);
   }
   return Status::kSuccess;
 }
@@ -752,50 +773,47 @@ Status ValidateSelectAsProjections(
     const std::vector<std::pair<string, const Node*>>& named,
     NamedVec* projections);
 
-StatusOr<TableSampleSpec> VisitTableSample(const Node& sample_clause) {
-  const Node* method_node = sample_clause.Child("Identifier");
-  const Node* size_node = sample_clause.Child("SampleSize");
-  if (method_node == nullptr || size_node == nullptr) {
+StatusOr<TableSampleSpec> VisitTableSample(const Node& sc) {
+  const Node* mn = sc.Child("Identifier");
+  const Node* sn = sc.Child("SampleSize");
+  if (mn == nullptr || sn == nullptr) {
     return AstErr("incomplete TABLESAMPLE clause");
   }
-  ASSIGN_OR_RETURN(string, raw_method, Identifier(*method_node));
-  const string method_name = UpperCopy(raw_method);
-  TableSampleSpec sample;
-  if (method_name == "BERNOULLI") {
-    sample.method = TableSampleMethod::kBernoulli;
-  } else if (method_name == "RESERVOIR") {
-    sample.method = TableSampleMethod::kReservoir;
-  } else if (method_name == "SYSTEM") {
-    sample.method = TableSampleMethod::kSystem;
-  } else {
-    return AstStatus("unsupported TABLESAMPLE method " + method_name);
+  ASSIGN_OR_RETURN(string, raw_m, Identifier(*mn));
+  const string mname = UpperCopy(raw_m);
+  static constexpr std::array<std::pair<SV, TableSampleMethod>, 3> kMethods = {{
+      {"BERNOULLI", TableSampleMethod::kBernoulli},
+      {"RESERVOIR", TableSampleMethod::kReservoir},
+      {"SYSTEM", TableSampleMethod::kSystem},
+  }};
+  const auto m = Lookup(kMethods, mname);
+  if (!m) {
+    return AstStatus("unsupported TABLESAMPLE method " + mname);
   }
-
+  TableSampleSpec sample;
+  sample.method = *m;
   // Strip comments (outside single-quoted strings) before detecting the unit.
-  string size_text = UpperCopy(SliceSource(size_node));
-  for (size_t i = 0; i + 1 < size_text.size();) {
-    if (size_text[i] == '\'') {
-      const size_t end = size_text.find('\'', i + 1);
-      if (end == kNpos) {
+  string st = UpperCopy(SliceSource(sn));
+  for (size_t i = 0; i + 1 < st.size();) {
+    if (st[i] == '\'') {
+      const size_t e = st.find('\'', i + 1);
+      i = e == kNpos ? st.size() : e + 1;
+    } else if (st[i] == '/' && st[i + 1] == '*') {
+      const size_t e = st.find("*/", i + 2);
+      if (e == kNpos) {
         break;
       }
-      i = end + 1;
-    } else if (size_text[i] == '/' && size_text[i + 1] == '*') {
-      const size_t end = size_text.find("*/", i + 2);
-      if (end == kNpos) {
-        break;
-      }
-      size_text.erase(i, end + 2 - i);
-    } else if (size_text[i] == '-' && size_text[i + 1] == '-') {
-      const size_t end = size_text.find('\n', i + 2);
-      size_text.erase(i, end == kNpos ? end : end - i);
+      st.erase(i, e + 2 - i);
+    } else if (st[i] == '-' && st[i + 1] == '-') {
+      const size_t e = st.find('\n', i + 2);
+      st.erase(i, e == kNpos ? e : e - i);
     } else {
       ++i;
     }
   }
-  if (size_text.find("PERCENT") != kNpos) {
+  if (Contains(st, "PERCENT")) {
     sample.unit = TableSampleUnit::kPercent;
-  } else if (size_text.find("ROWS") != kNpos) {
+  } else if (Contains(st, "ROWS")) {
     sample.unit = TableSampleUnit::kRows;
   } else {
     return AstStatus("TABLESAMPLE unit requires the original SQL source");
@@ -804,43 +822,34 @@ StatusOr<TableSampleSpec> VisitTableSample(const Node& sample_clause) {
       (sample.unit == TableSampleUnit::kRows)) {
     return AstStatus("TABLESAMPLE method and unit are incompatible");
   }
-
-  const Node* size_expr =
-      FirstChildExcept(*size_node, {"PartitionBy", "Location"});
-  if (size_expr == nullptr) {
+  const Node* se = FirstChildExcept(*sn, {"PartitionBy", "Location"});
+  if (se == nullptr) {
     return AstStatus("TABLESAMPLE clause has no size");
   }
-  RETURN_IF_FAIL(VisitInto(*size_expr, &sample.size));
-
-  if (const Node* partition = size_node->Child("PartitionBy")) {
+  RETURN_IF_FAIL(VisitInto(*se, &sample.size));
+  if (const Node* part = sn->Child("PartitionBy")) {
     if (sample.method != TableSampleMethod::kReservoir) {
       return AstStatus("PARTITION BY is only valid for RESERVOIR TABLESAMPLE");
     }
-    auto add_part = [&](const Node& item) -> Status {
-      if (item.kind == "Location") {
-        return Status::kSuccess;
-      }
-      RETURN_IF_FAIL(PushFrom(VisitExpression(item), &sample.partition_by));
-      return Status::kSuccess;
-    };
-    for (const auto& child : partition->children) {
-      if (child->kind == "ExpressionList") {
-        for (const auto& item : child->children) {
-          RETURN_IF_FAIL(add_part(*item));
+    for (const auto& c : part->children) {
+      if (c->kind == "ExpressionList") {
+        for (const auto& item : c->children) {
+          if (item->kind != "Location") {
+            RETURN_IF_FAIL(VisitPush(*item, &sample.partition_by));
+          }
         }
-      } else {
-        RETURN_IF_FAIL(add_part(*child));
+      } else if (c->kind != "Location") {
+        RETURN_IF_FAIL(VisitPush(*c, &sample.partition_by));
       }
     }
     if (sample.partition_by.empty()) {
       return AstStatus("TABLESAMPLE PARTITION BY is empty");
     }
   }
-
-  const Node* suffix = sample_clause.Child("SampleSuffix");
-  if (const Node* with_weight = ChildOr(sample_clause, suffix, "WithWeight")) {
+  const Node* suffix = sc.Child("SampleSuffix");
+  if (const Node* ww = ChildOr(sc, suffix, "WithWeight")) {
     sample.with_weight = true;
-    if (const Node* alias = with_weight->Child("Alias")) {
+    if (const Node* alias = ww->Child("Alias")) {
       if (const Node* id = alias->Child("Identifier")) {
         RETURN_IF_FAIL(SetFrom(Identifier(*id), &sample.weight_alias));
       }
@@ -849,10 +858,8 @@ StatusOr<TableSampleSpec> VisitTableSample(const Node& sample_clause) {
   if (sample.weight_alias.empty()) {
     return AstStatus("TABLESAMPLE weight alias is empty");
   }
-
-  if (const Node* repeatable =
-          ChildOr(sample_clause, suffix, "RepeatableClause")) {
-    const Node* seed = FirstChildExcept(*repeatable, {"Location"});
+  if (const Node* rep = ChildOr(sc, suffix, "RepeatableClause")) {
+    const Node* seed = FirstChildExcept(*rep, {"Location"});
     if (seed == nullptr) {
       return AstStatus("TABLESAMPLE REPEATABLE has no seed");
     }
@@ -884,6 +891,224 @@ StatusOr<ParsedTvfArg> ParseTvfArg(const Node& argument, SV label,
     out.value = arg_node;
   }
   return out;
+}
+
+Status VisitVectorSearchTvf(const Node& node, SelectSource* source) {
+  if (node.Child("SampleClause") != nullptr) {
+    return AstStatus("TABLESAMPLE is not valid directly on VECTOR_SEARCH");
+  }
+  VectorSearchSpec spec;
+  size_t positional = 0;
+  bool seen_named = false;
+  StrSet seen;
+  auto get_str = [](const Node& n, string* dst) -> Status {
+    if (n.kind != "StringLiteral") {
+      return AstStatus("VECTOR_SEARCH expected string literal");
+    }
+    ASSIGN_OR_RETURN(Expr, e, VisitExpression(n));
+    const Value* v = ConstOf(e, ValueType::kVarChar);
+    if (v == nullptr) {
+      return AstStatus("VECTOR_SEARCH expected string literal");
+    }
+    *dst = string(v->value.varchar_value);
+    return Status::kSuccess;
+  };
+  enum ArgSlot {
+    kBase = 0,
+    kCol = 1,
+    kQuery = 2,
+    kTopK = 3,
+    kEf = 4,
+    kIdx = 5
+  };
+  static constexpr std::array<SV, 6> kCanon = {
+      "base_table", "column_to_search", "query_value",
+      "top_k",      "ef_search",        "index_name"};
+  static constexpr std::array<std::pair<SV, ArgSlot>, 9> kArgMap = {{
+      {"base_table", kBase},
+      {"column_to_search", kCol},
+      {"column", kCol},
+      {"query_value", kQuery},
+      {"query", kQuery},
+      {"top_k", kTopK},
+      {"ef_search", kEf},
+      {"index_name", kIdx},
+      {"index", kIdx},
+  }};
+  for (const Node* a : node.Children("TVFArgument")) {
+    ASSIGN_OR_RETURN(ParsedTvfArg, arg,
+                     ParseTvfArg(*a, "VECTOR_SEARCH",
+                                 "VECTOR_SEARCH named argument without name"));
+    const bool is_pos = arg.name.empty();
+    if (!is_pos) {
+      seen_named = true;
+    } else if (seen_named) {
+      return AstStatus(
+          "VECTOR_SEARCH positional argument cannot follow a named argument");
+    }
+    ArgSlot slot = kBase;
+    if (is_pos) {
+      const size_t pos = positional++;
+      if (pos >= 5) {
+        return AstStatus(
+            "VECTOR_SEARCH unexpected extra positional argument at position " +
+            std::to_string(pos + 1));
+      }
+      slot = static_cast<ArgSlot>(pos);
+    } else if (auto found = Lookup(kArgMap, arg.name)) {
+      slot = *found;
+    } else {
+      return AstStatus("VECTOR_SEARCH unknown argument: " + arg.name);
+    }
+    if (!seen.emplace(kCanon[slot]).second) {
+      return AstStatus("VECTOR_SEARCH duplicate argument: " +
+                       (is_pos ? string(kCanon[slot]) : arg.name));
+    }
+    if (slot == kBase) {
+      if (arg.value->kind != "TableClause") {
+        return AstStatus(
+            "VECTOR_SEARCH first argument must be TABLE <table_name>");
+      }
+      RETURN_IF_FAIL(
+          SetFrom(ReqPath(*arg.value,
+                          "VECTOR_SEARCH TABLE argument missing table name"),
+                  &spec.table));
+    } else if (slot == kCol || slot == kIdx) {
+      RETURN_IF_FAIL(
+          get_str(*arg.value, slot == kCol ? &spec.column : &spec.index_name));
+    } else {
+      Expr* dst = slot == kQuery
+                      ? &spec.query
+                      : (slot == kTopK ? &spec.top_k : &spec.ef_search);
+      RETURN_IF_FAIL(VisitInto(*arg.value, dst));
+    }
+  }
+  if (spec.table.empty() || spec.column.empty() || spec.query == nullptr) {
+    return AstStatus(
+        "VECTOR_SEARCH requires (TABLE <table>, '<column>', <query>)");
+  }
+  if (!spec.top_k) {
+    spec.top_k = IntConst(10);
+  }
+  if (!spec.ef_search) {
+    spec.ef_search = IntConst(0);
+  }
+  source->table = spec.table;
+  source->vector_search = std::move(spec);
+  return Status::kSuccess;
+}
+
+Status VisitGenerateSeriesTvf(const Node& node, const string& fn,
+                              SelectSource* source) {
+  if (node.Child("SampleClause") != nullptr) {
+    return AstStatus("TABLESAMPLE is not valid directly on a table function");
+  }
+  static constexpr std::array<SV, 3> kParams = {"start", "stop", "step"};
+  std::array<Expr, 3> args;
+  std::array<bool, 3> bound{false, false, false};
+  size_t next_pos = 0;
+  const string label = "table function " + fn;
+  for (const Node* a : node.Children("TVFArgument")) {
+    ASSIGN_OR_RETURN(
+        ParsedTvfArg, arg,
+        ParseTvfArg(*a, label, label + " has a named argument without a name"));
+    size_t idx = 0;
+    if (!arg.name.empty()) {
+      const auto* it = std::ranges::find(kParams, arg.name);
+      if (it == kParams.end()) {
+        return AstStatus(label + " has no argument named " + arg.name);
+      }
+      idx = static_cast<size_t>(it - kParams.begin());
+    } else {
+      idx = next_pos++;
+      if (idx >= kParams.size()) {
+        return AstStatus("too many arguments for " + label);
+      }
+    }
+    if (bound[idx]) {
+      return AstStatus("duplicate argument " + string(kParams[idx]) + " for " +
+                       label);
+    }
+    RETURN_IF_FAIL(VisitInto(*arg.value, &args[idx]));
+    bound[idx] = true;
+  }
+  if (!bound[0] || !bound[1]) {
+    return AstStatus(label + " requires START and STOP arguments");
+  }
+  ExprVec call_args{std::move(args[0]), std::move(args[1])};
+  if (bound[2]) {
+    call_args.push_back(std::move(args[2]));
+  }
+  source->unnest = FunctionCallExp("generate_series", std::move(call_args));
+  if (source->alias.empty()) {
+    source->alias = "value";
+  }
+  return Status::kSuccess;
+}
+
+Status VisitUserTvf(const Node& node, const string& function_name,
+                    const string& lower_fn, SelectSource* source) {
+  const SqlUdf* tvf = FindUdf(lower_fn);
+  if (tvf == nullptr) {
+    return AstStatus("unknown table function " + function_name);
+  }
+  if (tvf->body == nullptr) {
+    return AstStatus("table function " + function_name + " has no body");
+  }
+  auto eval_const = [&](const Expr& e, SV err) -> StatusOr<Expr> {
+    StatusOr<Value> c = ContainsNonImmutableCall(e)
+                            ? StatusOr<Value>(Status::kInvalidArgument)
+                            : e->TryEvaluate(Row(), Schema());
+    if (!c.HasValue()) {
+      return AstStatus(string(err) + function_name);
+    }
+    return ConstantValueExp(c.MoveValue());
+  };
+  ExprMap bindings;
+  size_t arg_index = 0;
+  for (const Node* argument : node.Children("TVFArgument")) {
+    if (arg_index >= tvf->parameters.size()) {
+      return AstStatus("too many arguments for table function " +
+                       function_name);
+    }
+    const Node* expr_node = FirstChildExcept(*argument, {"Location"});
+    if (expr_node == nullptr) {
+      return AstStatus("table function " + function_name + " argument " +
+                       std::to_string(arg_index) + " is empty");
+    }
+    ASSIGN_OR_RETURN(Expr, arg_expr, VisitExpression(*expr_node));
+    RETURN_IF_FAIL(SetFrom(
+        eval_const(arg_expr, "table function arguments must be constant: "),
+        &bindings[tvf->parameters[arg_index++].first]));
+  }
+  for (; arg_index < tvf->parameters.size(); ++arg_index) {
+    const auto& default_expr = tvf->default_values[arg_index];
+    if (default_expr == nullptr) {
+      return AstStatus("missing argument " + tvf->parameters[arg_index].first +
+                       " for table function " + function_name);
+    }
+    const VisitSourceScope defining_source(tvf->table_function_source);
+    ASSIGN_OR_RETURN(Expr, def_expr, VisitExpression(*default_expr));
+    RETURN_IF_FAIL(SetFrom(
+        eval_const(def_expr,
+                   "table function DEFAULT arguments must be constant: "),
+        &bindings[tvf->parameters[arg_index].first]));
+  }
+  const ScopedDepthGuard tvf_guard(tls_udf_expansion_depth,
+                                   kMaxUdfExpansionDepth);
+  if (tvf_guard.failed()) {
+    return AstStatus("table function expansion too deep: " + function_name);
+  }
+  SelectPtr body_stmt;
+  {
+    const VisitSourceScope defining_source(tvf->table_function_source);
+    RETURN_IF_FAIL(SetFrom(VisitQuery(*tvf->body), &body_stmt));
+  }
+  if (source->alias.empty()) {
+    source->alias = lower_fn;
+  }
+  source->query = SubstituteInSelect(*body_stmt, bindings);
+  return Status::kSuccess;
 }
 
 StatusOr<SelectSource> VisitTableSource(const Node& node, JoinType join_type,
@@ -935,6 +1160,13 @@ StatusOr<SelectSource> VisitTableSource(const Node& node, JoinType join_type,
   };
 
   if (node.kind == "TablePathExpression") {
+    auto finish_unnest = [&](SV def_alias) -> StatusOr<SelectSource> {
+      RETURN_IF_FAIL(capture_offset_alias());
+      if (source.alias.empty()) {
+        source.alias = string(def_alias);
+      }
+      return apply_pivot_or_unpivot(std::move(source));
+    };
     if (const Node* unnest = node.Child("UnnestExpression")) {
       if (node.Child("SampleClause") != nullptr) {
         return AstStatus("TABLESAMPLE is not valid directly on UNNEST");
@@ -947,34 +1179,24 @@ StatusOr<SelectSource> VisitTableSource(const Node& node, JoinType join_type,
         if (++unnest_expr_count > 1) {
           return AstStatus("UNNEST with multiple arrays is not supported");
         }
-        if (const Node* expr_child =
-                FirstChildExcept(*child, {"Location", "Alias"})) {
-          RETURN_IF_FAIL(VisitInto(*expr_child, &source.unnest));
+        if (const Node* ec = FirstChildExcept(*child, {"Location", "Alias"})) {
+          RETURN_IF_FAIL(VisitInto(*ec, &source.unnest));
         }
         if (source.alias.empty()) {
           RETURN_IF_FAIL(SetFrom(Alias(*child), &source.alias));
         }
       }
-      RETURN_IF_FAIL(capture_offset_alias());
-      if (source.alias.empty()) {
-        source.alias = "unnest";
-      }
-      return apply_pivot_or_unpivot(std::move(source));
+      return finish_unnest("unnest");
     }
-    ASSIGN_OR_RETURN(
-        const Node*, path,
-        ReqChild(node, "PathExpression", "GoogleSQL AST: table without path"));
+    ASSIGN_OR_RETURN(const Node*, path,
+                     ReqChildAst(node, "PathExpression", "table without path"));
     ASSIGN_OR_RETURN(StrVec, path_parts, PathParts(*path));
     if (path_parts.size() > 1) {
       if (node.Child("SampleClause") != nullptr) {
         return AstStatus("TABLESAMPLE is not valid directly on an array path");
       }
       RETURN_IF_FAIL(VisitInto(*path, &source.unnest));
-      if (source.alias.empty()) {
-        source.alias = path_parts.back();
-      }
-      RETURN_IF_FAIL(capture_offset_alias());
-      return apply_pivot_or_unpivot(std::move(source));
+      return finish_unnest(path_parts.back());
     }
     const string dotted = std::move(path_parts.front());
     source.table = dotted;
@@ -990,11 +1212,11 @@ StatusOr<SelectSource> VisitTableSource(const Node& node, JoinType join_type,
               .has_value();
       if (found_view != views->end() && !shadowed_by_temp_table) {
         if (found_view->second.query == nullptr) {
-          string message = "view definition could not be loaded: " + dotted;
+          string msg = "view definition could not be loaded: " + dotted;
           if (!found_view->second.load_error.empty()) {
-            message += " (" + found_view->second.load_error + ")";
+            msg += " (" + found_view->second.load_error + ")";
           }
-          return StatusError(StatusCode::kCorrupt, std::move(message));
+          return StatusError(StatusCode::kCorrupt, std::move(msg));
         }
         const ScopedDepthGuard view_guard(tls_view_expansion_depth,
                                           kMaxViewExpansionDepth);
@@ -1002,232 +1224,31 @@ StatusOr<SelectSource> VisitTableSource(const Node& node, JoinType join_type,
           return AstStatus("view expansion too deep: " + dotted);
         }
         const VisitSourceScope defining_source(found_view->second.source);
-        ASSIGN_OR_RETURN(SelectPtr, view_query,
-                         VisitQuery(*found_view->second.query));
+        RETURN_IF_FAIL(
+            SetFrom(VisitQuery(*found_view->second.query), &source.query));
         source.table.clear();
-        source.query = std::move(view_query);
         if (source.alias.empty()) {
           source.alias = Lower(dotted);
         }
       }
     }
   } else if (node.kind == "TVF") {
-    ASSIGN_OR_RETURN(
-        string, function_name,
-        ReqPath(node, "GoogleSQL AST: table function without name"));
+    ASSIGN_OR_RETURN(string, function_name,
+                     ReqPathAst(node, "table function without name"));
     const string lower_fn = Lower(function_name);
     if (lower_fn == "generate_series") {
-      if (node.Child("SampleClause") != nullptr) {
-        return AstStatus(
-            "TABLESAMPLE is not valid directly on a table function");
-      }
-      static constexpr std::array<SV, 3> kParameters = {"start", "stop",
-                                                        "step"};
-      std::array<Expression, 3> arguments;
-      std::array<bool, 3> bound{false, false, false};
-      size_t next_positional = 0;
-      const string label = "table function " + function_name;
-      for (const Node* argument : node.Children("TVFArgument")) {
-        ASSIGN_OR_RETURN(
-            ParsedTvfArg, arg,
-            ParseTvfArg(*argument, label,
-                        label + " has a named argument without a name"));
-        size_t idx = 0;
-        if (!arg.name.empty()) {
-          while (idx < kParameters.size() && kParameters[idx] != arg.name) {
-            ++idx;
-          }
-          if (idx == kParameters.size()) {
-            return AstStatus(label + " has no argument named " + arg.name);
-          }
-        } else {
-          idx = next_positional++;
-          if (idx >= kParameters.size()) {
-            return AstStatus("too many arguments for " + label);
-          }
-        }
-        if (bound[idx]) {
-          return AstStatus("duplicate argument " + string(kParameters[idx]) +
-                           " for " + label);
-        }
-        RETURN_IF_FAIL(VisitInto(*arg.value, &arguments[idx]));
-        bound[idx] = true;
-      }
-      if (!bound[0] || !bound[1]) {
-        return AstStatus(label + " requires START and STOP arguments");
-      }
-      ExprVec call_args{std::move(arguments[0]), std::move(arguments[1])};
-      if (bound[2]) {
-        call_args.push_back(std::move(arguments[2]));
-      }
-      source.unnest = FunctionCallExp("generate_series", std::move(call_args));
-      if (source.alias.empty()) {
-        source.alias = "value";
-      }
+      RETURN_IF_FAIL(VisitGenerateSeriesTvf(node, function_name, &source));
       return apply_pivot_or_unpivot(std::move(source));
     }
     if (lower_fn == "vector_search") {
-      if (node.Child("SampleClause") != nullptr) {
-        return AstStatus("TABLESAMPLE is not valid directly on VECTOR_SEARCH");
-      }
-      VectorSearchSpec spec;
-      size_t positional = 0;
-      bool seen_named = false;
-      StrSet seen_params;
-      auto extract_string = [](const Node& n) -> StatusOr<string> {
-        if (n.kind != "StringLiteral") {
-          return AstStatus("VECTOR_SEARCH expected string literal");
-        }
-        ASSIGN_OR_RETURN(Expression, e, VisitExpression(n));
-        if (!e || e->Type() != TypeTag::kConstantValue ||
-            e->AsConstantValue().GetValue().type != ValueType::kVarChar) {
-          return AstStatus("VECTOR_SEARCH expected string literal");
-        }
-        return string(e->AsConstantValue().GetValue().value.varchar_value);
-      };
-      for (const Node* argument : node.Children("TVFArgument")) {
-        ASSIGN_OR_RETURN(
-            ParsedTvfArg, arg,
-            ParseTvfArg(*argument, "VECTOR_SEARCH",
-                        "VECTOR_SEARCH named argument without name"));
-        const bool is_pos = arg.name.empty();
-        if (!is_pos) {
-          seen_named = true;
-        } else if (seen_named) {
-          return AstStatus(
-              "VECTOR_SEARCH positional argument cannot follow a named "
-              "argument");
-        }
-        auto claim = [&](const char* canonical) -> Status {
-          if (!seen_params.insert(canonical).second) {
-            return AstStatus("VECTOR_SEARCH duplicate argument: " +
-                             (is_pos ? string(canonical) : arg.name));
-          }
-          return Status::kSuccess;
-        };
-        auto set_str = [&](const char* canonical, string* dst) -> Status {
-          RETURN_IF_FAIL(claim(canonical));
-          ASSIGN_OR_RETURN(string, s, extract_string(*arg.value));
-          *dst = std::move(s);
-          return Status::kSuccess;
-        };
-        auto set_expr = [&](const char* canonical, Expression* dst) -> Status {
-          RETURN_IF_FAIL(claim(canonical));
-          return VisitInto(*arg.value, dst);
-        };
-        if (arg.name == "base_table" || (is_pos && positional == 0)) {
-          RETURN_IF_FAIL(claim("base_table"));
-          if (arg.value->kind != "TableClause") {
-            return AstStatus(
-                "VECTOR_SEARCH first argument must be TABLE <table_name>");
-          }
-          RETURN_IF_FAIL(SetFrom(
-              ReqPath(*arg.value,
-                      "VECTOR_SEARCH TABLE argument missing table name"),
-              &spec.table));
-        } else if (arg.name == "column_to_search" || arg.name == "column" ||
-                   (is_pos && positional == 1)) {
-          RETURN_IF_FAIL(set_str("column_to_search", &spec.column));
-        } else if (arg.name == "query_value" || arg.name == "query" ||
-                   (is_pos && positional == 2)) {
-          RETURN_IF_FAIL(set_expr("query_value", &spec.query));
-        } else if (arg.name == "top_k" || (is_pos && positional == 3)) {
-          RETURN_IF_FAIL(set_expr("top_k", &spec.top_k));
-        } else if (arg.name == "ef_search" || (is_pos && positional == 4)) {
-          RETURN_IF_FAIL(set_expr("ef_search", &spec.ef_search));
-        } else if (arg.name == "index_name" || arg.name == "index") {
-          RETURN_IF_FAIL(set_str("index_name", &spec.index_name));
-        } else if (is_pos) {
-          return AstStatus(
-              "VECTOR_SEARCH unexpected extra positional argument at "
-              "position " +
-              std::to_string(positional + 1));
-        } else {
-          return AstStatus("VECTOR_SEARCH unknown argument: " + arg.name);
-        }
-        if (is_pos) {
-          ++positional;
-        }
-      }
-      if (spec.table.empty() || spec.column.empty() || spec.query == nullptr) {
-        return AstStatus(
-            "VECTOR_SEARCH requires (TABLE <table>, '<column>', <query>)");
-      }
-      if (!spec.top_k) {
-        spec.top_k = ConstantValueExp(Value(int64_t{10}));
-      }
-      if (!spec.ef_search) {
-        spec.ef_search = ConstantValueExp(Value(int64_t{0}));
-      }
-      source.table = spec.table;
-      source.vector_search = std::move(spec);
+      RETURN_IF_FAIL(VisitVectorSearchTvf(node, &source));
       return apply_pivot_or_unpivot(std::move(source));
     }
-    const SqlUdf* tvf = FindUdf(lower_fn);
-    if (tvf == nullptr) {
-      return AstStatus("unknown table function " + function_name);
-    }
-    if (tvf->body == nullptr) {
-      return AstStatus("table function " + function_name + " has no body");
-    }
-    ExprMap bindings;
-    size_t arg_index = 0;
-    for (const Node* argument : node.Children("TVFArgument")) {
-      if (arg_index >= tvf->parameters.size()) {
-        return AstStatus("too many arguments for table function " +
-                         function_name);
-      }
-      const Node* expr_node = FirstChildExcept(*argument, {"Location"});
-      if (expr_node == nullptr) {
-        return AstStatus("table function " + function_name + " argument " +
-                         std::to_string(arg_index) + " is empty");
-      }
-      ASSIGN_OR_RETURN(Expression, arg_expr, VisitExpression(*expr_node));
-      StatusOr<Value> constant = ContainsNonImmutableCall(arg_expr)
-                                     ? StatusOr<Value>(Status::kInvalidArgument)
-                                     : arg_expr->TryEvaluate(Row(), Schema());
-      if (!constant.HasValue()) {
-        return AstStatus("table function arguments must be constant: " +
-                         function_name);
-      }
-      bindings[tvf->parameters[arg_index++].first] =
-          ConstantValueExp(constant.MoveValue());
-    }
-    for (; arg_index < tvf->parameters.size(); ++arg_index) {
-      const auto& default_expr = tvf->default_values[arg_index];
-      if (default_expr == nullptr) {
-        return AstStatus("missing argument " +
-                         tvf->parameters[arg_index].first +
-                         " for table function " + function_name);
-      }
-      const VisitSourceScope defining_source(tvf->table_function_source);
-      ASSIGN_OR_RETURN(Expression, def_expr, VisitExpression(*default_expr));
-      StatusOr<Value> constant = def_expr->TryEvaluate(Row(), Schema());
-      if (!constant.HasValue()) {
-        return AstStatus("table function DEFAULT arguments must be constant: " +
-                         function_name);
-      }
-      bindings[tvf->parameters[arg_index].first] =
-          ConstantValueExp(constant.MoveValue());
-    }
-    const ScopedDepthGuard tvf_guard(tls_udf_expansion_depth,
-                                     kMaxUdfExpansionDepth);
-    if (tvf_guard.failed()) {
-      return AstStatus("table function expansion too deep: " + function_name);
-    }
-    SelectPtr body_stmt;
-    {
-      const VisitSourceScope defining_source(tvf->table_function_source);
-      RETURN_IF_FAIL(SetFrom(VisitQuery(*tvf->body), &body_stmt));
-    }
-    if (source.alias.empty()) {
-      source.alias = lower_fn;
-    }
-    source.query = SubstituteInSelect(*body_stmt, bindings);
+    RETURN_IF_FAIL(VisitUserTvf(node, function_name, lower_fn, &source));
   } else if (node.kind == "TableSubquery") {
     ASSIGN_OR_RETURN(
         const Node*, query,
-        ReqChild(node, "Query", "GoogleSQL AST: table subquery missing query"));
+        ReqChildAst(node, "Query", "table subquery missing query"));
     RETURN_IF_FAIL(SetFrom(VisitQuery(*query), &source.query));
     if (HasDetail(node, "lateral") || HasDetail(node, "LATERAL") ||
         HasExplicitLateral(node, *query)) {
@@ -1265,9 +1286,8 @@ Status AppendSources(const Node& node, JoinType incoming, Expression condition,
     if (node.Child("SampleClause") != nullptr) {
       return AstStatus("TABLESAMPLE on a parenthesized JOIN is not supported");
     }
-    ASSIGN_OR_RETURN(
-        const Node*, nested,
-        ReqChild(node, "Join", "GoogleSQL AST: empty parenthesized join"));
+    ASSIGN_OR_RETURN(const Node*, nested,
+                     ReqChildAst(node, "Join", "empty parenthesized join"));
     const size_t nested_begin = sources->size();
     RETURN_IF_FAIL(
         AppendSources(*nested, incoming, std::move(condition), sources));
@@ -1286,22 +1306,9 @@ Status AppendSources(const Node& node, JoinType incoming, Expression condition,
   operands.reserve(node.children.size());
   const Node* on = nullptr;
   const Node* using_clause = nullptr;
-  for (const auto& child : node.children) {
-    if (child->kind == "TablePathExpression" ||
-        child->kind == "TableSubquery" || child->kind == "Join" ||
-        child->kind == "ParenthesizedJoin" || child->kind == "TVF") {
-      operands.push_back(child.get());
-    } else if (child->kind == "OnClause") {
-      on = child.get();
-    } else if (using_clause == nullptr && child->kind.starts_with("Using")) {
-      using_clause = child.get();
-    }
-  }
+  RETURN_IF_FAIL(ParseJoinClauses(node, &on, &using_clause, &operands));
   if (operands.size() != 2) {
     return AstErr("join arity");
-  }
-  if (node.detail.starts_with("NATURAL")) {
-    return AstErr("unsupported NATURAL join");
   }
   RETURN_IF_FAIL(
       AppendSources(*operands[0], incoming, std::move(condition), sources));
@@ -1335,13 +1342,13 @@ SelectPtr WrapPipeInput(SelectPtr input, string alias) {
   return wrapper;
 }
 
-StatusOr<NamedExpression> VisitNamedSelectExpr(const Node& column,
-                                               const Node& expr_node, SV err) {
-  ASSIGN_OR_RETURN(Expression, expr, VisitExpression(expr_node));
+StatusOr<NamedExpression> VisitNamedSelectExpr(const Node& col,
+                                               const Node& expr_n, SV err) {
+  ASSIGN_OR_RETURN(Expression, expr, VisitExpression(expr_n));
   if (!expr) {
-    return AstStatus(string(err));
+    return AstErr(err);
   }
-  ASSIGN_OR_RETURN(string, name, Alias(column));
+  ASSIGN_OR_RETURN(string, name, Alias(col));
   if (name.empty() && expr->Type() == TypeTag::kColumnValue) {
     name = expr->AsColumnValue().GetColumnName().name;
   }
@@ -1357,10 +1364,10 @@ StatusOr<NamedVec> VisitPipeSelectList(const Node& select_list) {
     if (expr_node == nullptr) {
       return AstErr("empty pipe select item");
     }
-    RETURN_IF_FAIL(PushFrom(
-        VisitNamedSelectExpr(*column, *expr_node,
-                             "GoogleSQL AST: missing pipe SELECT expression"),
-        &items));
+    RETURN_IF_FAIL(
+        PushFrom(VisitNamedSelectExpr(*column, *expr_node,
+                                      "missing pipe SELECT expression"),
+                 &items));
   }
   if (items.empty()) {
     return AstErr("empty pipe select list");
@@ -1406,256 +1413,214 @@ StatusOr<NamedVec> ResolvePipeInputItems(const SelectPtr& input,
   return items;
 }
 
-Status ValidateSelectLimitOperand(const Node& operand, SV clause) {
-  if (operand.kind == "NullLiteral") {
-    return AstStatus(string(clause) + " must not be NULL");
-  }
-  if (operand.kind == "UnaryExpression" && operand.detail == "-" &&
-      !operand.children.empty() &&
-      operand.children.front()->kind == "IntLiteral") {
-    return AstStatus(string(clause) + " must be non-negative");
-  }
-  return Status::kSuccess;
-}
-
 StatusOr<uint64_t> ParsePipeOffset(const Node& operand) {
   RETURN_IF_FAIL(ValidateSelectLimitOperand(operand, "OFFSET"));
   if (operand.kind == "IntLiteral") {
     return ParseUnsignedLiteral(operand);
   }
-  const auto folded = VisitExpression(operand);
-  if (folded.HasValue() && folded.Value() &&
-      folded.Value()->Type() == TypeTag::kConstantValue) {
-    const Value& constant = folded.Value()->AsConstantValue().GetValue();
-    if (constant.IsNull()) {
-      return AstStatus("OFFSET must not be NULL");
-    }
-    if (constant.type == ValueType::kInt64) {
-      if (!constant.IsUnsigned() && constant.value.int_value < 0) {
-        return AstStatus("OFFSET must be non-negative");
-      }
-      return static_cast<uint64_t>(constant.value.int_value);
-    }
+  ASSIGN_OR_RETURN(std::optional<int64_t>, val,
+                   TryEvalFoldedInt64(operand, true, false, false));
+  if (val.has_value()) {
+    return static_cast<uint64_t>(*val);
   }
   return AstStatus("OFFSET requires an integer literal in this engine");
 }
 
-StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr statement) {
-  size_t pipe_index = 0;
-  string input_name;
-  if (!statement->Sources().empty()) {
-    const SelectSource& first = statement->Sources().front();
-    input_name = first.alias.empty() ? first.table : first.alias;
+StatusOr<SelectPtr> FoldPipeOperators(const Node& query, SelectPtr stmt) {
+  size_t pipe_idx = 0;
+  string in_name;
+  if (!stmt->Sources().empty()) {
+    const SelectSource& first = stmt->Sources().front();
+    in_name = first.alias.empty() ? first.table : first.alias;
   }
   string pending_alias;
-  auto wrapper_alias = [&]() {
-    return pending_alias.empty() ? "$pipe" + std::to_string(pipe_index)
+  auto wrap_alias = [&]() {
+    return pending_alias.empty() ? "$pipe" + std::to_string(pipe_idx)
                                  : std::exchange(pending_alias, string{});
   };
-  for (const auto& child : query.children) {
-    if (!child->kind.starts_with("Pipe")) {
+  for (const auto& c : query.children) {
+    if (!c->kind.starts_with("Pipe")) {
       continue;
     }
-    const Node& pipe = *child;
-    if (pipe.kind == "PipeAs") {
-      const Node* alias = pipe.Child("Alias");
-      const Node* id = alias != nullptr ? alias->Child("Identifier") : nullptr;
-      if (id == nullptr) {
-        id = pipe.Child("Identifier");
-      }
+    const Node& p = *c;
+    if (p.kind == "PipeAs") {
+      const Node* alias = p.Child("Alias");
+      const Node* id =
+          alias != nullptr ? alias->Child("Identifier") : p.Child("Identifier");
       if (id == nullptr) {
         return AstErr("pipe AS without a name");
       }
       RETURN_IF_FAIL(SetFrom(Identifier(*id), &pending_alias));
-      ++pipe_index;
+      ++pipe_idx;
       continue;
     }
-    auto wrapper = WrapPipeInput(statement, wrapper_alias());
-    bool update_input_name = true;
-    if (pipe.kind == "PipeWhere") {
-      const Node* where = pipe.Child("WhereClause");
-      if (where == nullptr || where->children.empty()) {
+    auto w = WrapPipeInput(stmt, wrap_alias());
+    bool upd_in = true;
+    if (p.kind == "PipeWhere") {
+      const Node* wh = p.Child("WhereClause");
+      if (wh == nullptr || wh->children.empty()) {
         return AstErr("pipe WHERE without a predicate");
       }
-      ASSIGN_OR_RETURN(Expression, pred,
-                       VisitExpression(*where->children.front()));
-      wrapper->SetWhereClause(std::move(pred));
-    } else if (pipe.kind == "PipeSelect" || pipe.kind == "PipeAggregate") {
-      const Node* select_node = pipe.Child("Select");
-      if (select_node == nullptr) {
-        select_node = &pipe;
+      ASSIGN_OR_RETURN(Expr, pred, VisitExpression(*wh->children.front()));
+      w->SetWhereClause(std::move(pred));
+    } else if (p.kind == "PipeSelect" || p.kind == "PipeAggregate") {
+      const Node* sn = p.Child("Select");
+      if (sn == nullptr) {
+        sn = &p;
       }
-      ASSIGN_OR_RETURN(const Node*, select_list,
-                       ReqChild(*select_node, "SelectList",
-                                "GoogleSQL AST: pipe select without a list"));
-      ASSIGN_OR_RETURN(NamedVec, items, VisitPipeSelectList(*select_list));
-      if (Contains(UpperCopy(select_node->detail), "DISTINCT")) {
-        wrapper->SetDistinct(true);
+      ASSIGN_OR_RETURN(
+          const Node*, sl,
+          ReqChildAst(*sn, "SelectList", "pipe select without a list"));
+      ASSIGN_OR_RETURN(NamedVec, items, VisitPipeSelectList(*sl));
+      if (Contains(UpperCopy(sn->detail), "DISTINCT")) {
+        w->SetDistinct(true);
       }
-      wrapper->SetSelectList(std::move(items));
-      if (const Node* group = pipe.kind == "PipeAggregate"
-                                  ? select_node->Child("GroupBy")
-                                  : nullptr) {
-        const auto group_items = group->Children("GroupingItem");
+      w->SetSelectList(std::move(items));
+      if (const Node* grp =
+              p.kind == "PipeAggregate" ? sn->Child("GroupBy") : nullptr) {
         ExprVec keys;
-        keys.reserve(group_items.size());
-        for (const Node* item : group_items) {
-          if (item->Child("GroupingSetList") != nullptr ||
-              item->Child("Rollup") != nullptr ||
-              item->Child("Cube") != nullptr) {
+        for (const Node* item : grp->Children("GroupingItem")) {
+          if (ChildAny(*item, {"GroupingSetList", "Rollup", "Cube"}) !=
+              nullptr) {
             return AstStatus(
                 "GROUPING SETS / ROLLUP / CUBE inside pipe AGGREGATE is "
                 "not supported");
           }
-          if (const Node* key_node = FirstChildExcept(*item, {"Location"})) {
-            RETURN_IF_FAIL(PushFrom(VisitExpression(*key_node), &keys));
+          if (const Node* kn = FirstChildExcept(*item, {"Location"})) {
+            RETURN_IF_FAIL(VisitPush(*kn, &keys));
           }
         }
         if (!keys.empty()) {
-          wrapper->SetGroupBy(std::move(keys));
+          w->SetGroupBy(std::move(keys));
         }
       }
-    } else if (pipe.kind == "PipeOrderBy") {
-      ASSIGN_OR_RETURN(const Node*, order,
-                       ReqChild(pipe, "OrderBy",
-                                "GoogleSQL AST: pipe ORDER BY without keys"));
-      ASSIGN_OR_RETURN(std::vector<OrderTerm>, terms,
-                       ParseSelectOrderBy(*order));
-      wrapper->SetOrderBy(std::move(terms));
-    } else if (pipe.kind == "PipeLimitOffset") {
-      ASSIGN_OR_RETURN(const Node*, limit_offset,
-                       ReqChild(pipe, "LimitOffset",
-                                "GoogleSQL AST: pipe LIMIT without a clause"));
-      if (const Node* limit_node = limit_offset->Child("Limit")) {
-        if (const Node* sub =
-                FirstChildExcept(*limit_node, {"Location", "Hint"});
+    } else if (p.kind == "PipeOrderBy") {
+      ASSIGN_OR_RETURN(const Node*, ord,
+                       ReqChildAst(p, "OrderBy", "pipe ORDER BY without keys"));
+      ASSIGN_OR_RETURN(std::vector<OrderTerm>, terms, ParseSelectOrderBy(*ord));
+      w->SetOrderBy(std::move(terms));
+    } else if (p.kind == "PipeLimitOffset") {
+      ASSIGN_OR_RETURN(
+          const Node*, lo,
+          ReqChildAst(p, "LimitOffset", "pipe LIMIT without a clause"));
+      if (const Node* ln = lo->Child("Limit")) {
+        if (const Node* sub = FirstChildExcept(*ln, {"Location", "Hint"});
             sub != nullptr && sub->kind != "LimitAll") {
           ASSIGN_OR_RETURN(size_t, lim,
-                           ParseWrapperBound(*sub, "pipe LIMIT", false,
-                                             /*eval_expr=*/false));
-          wrapper->SetLimit(lim);
+                           ParseWrapperBound(*sub, "pipe LIMIT", false, false));
+          w->SetLimit(lim);
         }
       }
       size_t offset = 0;
-      bool has_offset = false;
-      for (const auto& sub : limit_offset->children) {
+      bool has_off = false;
+      for (const auto& sub : lo->children) {
         if (IsLimitOffsetSkip(sub->kind)) {
           continue;
         }
-        if (has_offset) {
+        if (has_off) {
           return AstStatus("pipe OFFSET accepts one operand");
         }
-        has_offset = true;
-        const Node* operand = sub.get();
+        has_off = true;
+        const Node* op = sub.get();
         if (sub->kind == "Offset") {
-          operand = nullptr;
+          op = nullptr;
           for (const auto& inner : sub->children) {
             if (IsTriviaOrHint(inner->kind)) {
               continue;
             }
-            if (operand != nullptr) {
+            if (op != nullptr) {
               return AstStatus("pipe OFFSET accepts one operand");
             }
-            operand = inner.get();
+            op = inner.get();
           }
         }
-        if (operand == nullptr) {
+        if (op == nullptr) {
           return AstStatus("pipe OFFSET requires an operand");
         }
-        ASSIGN_OR_RETURN(uint64_t, parsed_offset, ParsePipeOffset(*operand));
-        if (std::cmp_greater(parsed_offset,
-                             std::numeric_limits<size_t>::max())) {
+        ASSIGN_OR_RETURN(uint64_t, po, ParsePipeOffset(*op));
+        if (!std::in_range<size_t>(po)) {
           return AstStatus("OFFSET exceeds the supported range");
         }
-        offset = static_cast<size_t>(parsed_offset);
+        offset = static_cast<size_t>(po);
       }
-      wrapper->SetOffset(offset);
-    } else if (pipe.kind == "PipeJoin") {
-      ASSIGN_OR_RETURN(
-          const Node*, join,
-          ReqChild(pipe, "Join",
-                   "GoogleSQL AST: pipe JOIN without a join node"));
+      w->SetOffset(offset);
+    } else if (p.kind == "PipeJoin") {
+      ASSIGN_OR_RETURN(const Node*, join,
+                       ReqChildAst(p, "Join", "pipe JOIN without a join node"));
       if (join->detail.starts_with("NATURAL")) {
         return AstErr("unsupported NATURAL pipe join");
       }
       const Node* rhs = nullptr;
       const Node* on = nullptr;
-      const Node* using_clause = nullptr;
+      const Node* uc = nullptr;
+      RETURN_IF_FAIL(ParseJoinClauses(*join, &on, &uc));
       for (const auto& sub : join->children) {
-        if (sub->kind == "Location" || sub->kind == "PipeJoinLhsPlaceholder") {
-          continue;
-        }
-        if (sub->kind == "OnClause") {
-          on = sub.get();
-        } else if (using_clause == nullptr && sub->kind.starts_with("Using")) {
-          using_clause = sub.get();
-        } else if (rhs == nullptr) {
+        if (sub->kind != "Location" && sub->kind != "PipeJoinLhsPlaceholder" &&
+            sub->kind != "OnClause" && !sub->kind.starts_with("Using")) {
           rhs = sub.get();
+          break;
         }
       }
       if (rhs == nullptr || rhs->kind != "TablePathExpression") {
         return AstStatus("pipe JOIN supports plain table references only");
       }
-      Expression condition;
-      StrVec using_columns;
+      Expression cond;
+      StrVec ucols;
       if (on != nullptr && !on->children.empty()) {
-        auto rebound = CloneAstNode(*on->children.front(), input_name,
-                                    wrapper->Sources().front().alias);
-        RETURN_IF_FAIL(VisitInto(*rebound, &condition));
-      } else if (using_clause != nullptr) {
+        auto rebound = CloneAstNode(*on->children.front(), in_name,
+                                    w->Sources().front().alias);
+        RETURN_IF_FAIL(VisitInto(*rebound, &cond));
+      } else if (uc != nullptr) {
         RETURN_IF_FAIL(
             SetFrom(BuildUsingCondition(
-                        *using_clause, &using_columns,
+                        *uc, &ucols,
                         "GoogleSQL AST: unsupported pipe join USING clause"),
-                    &condition));
+                    &cond));
       }
-      ASSIGN_OR_RETURN(SelectSource, rhs_src,
-                       VisitTableSource(*rhs, ParseJoinType(join->detail),
-                                        std::move(condition)));
-      rhs_src.using_columns = std::move(using_columns);
-      std::vector<SelectSource> wrapper_sources = wrapper->Sources();
-      wrapper_sources.push_back(std::move(rhs_src));
-      wrapper->SetSources(std::move(wrapper_sources));
-    } else if (pipe.kind == "PipeSetOperation") {
-      const auto operands = CollectSetOpOperands(pipe);
-      if (operands.size() != 1) {
+      ASSIGN_OR_RETURN(
+          SelectSource, rhs_src,
+          VisitTableSource(*rhs, ParseJoinType(join->detail), std::move(cond)));
+      rhs_src.using_columns = std::move(ucols);
+      auto srcs = w->Sources();
+      srcs.push_back(std::move(rhs_src));
+      w->SetSources(std::move(srcs));
+    } else if (p.kind == "PipeSetOperation") {
+      const auto ops = CollectSetOpOperands(p);
+      if (ops.size() != 1) {
         return AstStatus(
             "pipe set operations combine the pipe input with one operand");
       }
       SetOperationKind kind = SetOperationKind::kUnionAll;
       SetOperationMatch match;
-      if (const Node* metadata = pipe.Child("SetOperationMetadata")) {
-        ASSIGN_OR_RETURN(SetOpMeta, parsed,
-                         ParseSetOpMetadata(*metadata, false));
+      if (const Node* md = p.Child("SetOperationMetadata")) {
+        ASSIGN_OR_RETURN(SetOpMeta, parsed, ParseSetOpMetadata(*md, false));
         if (parsed.has_value()) {
           kind = parsed->first;
           match = std::move(parsed->second);
         }
       }
-      ASSIGN_OR_RETURN(SelectPtr, branch, VisitQuery(*operands[0]));
-      ASSIGN_OR_RETURN(NamedVec, items,
-                       ResolvePipeInputItems(
-                           statement, wrapper->Sources().front().alias, 0));
-      wrapper->SetSelectList(std::move(items));
-      wrapper->AddSetOperation(kind, std::move(branch), std::move(match));
-      wrapper->SetExplicitMatches(true);
-      update_input_name = false;
-    } else if (pipe.kind == "PipeDrop" || pipe.kind == "PipeRename" ||
-               pipe.kind == "PipeSet" || pipe.kind == "PipeExtend" ||
-               pipe.kind == "PipeCall" || pipe.kind == "PipePivot" ||
-               pipe.kind == "PipeTablesample") {
-      return AstStatus("pipe operator " + pipe.kind.substr(4) +
+      ASSIGN_OR_RETURN(SelectPtr, branch, VisitQuery(*ops[0]));
+      ASSIGN_OR_RETURN(
+          NamedVec, items,
+          ResolvePipeInputItems(stmt, w->Sources().front().alias, 0));
+      w->SetSelectList(std::move(items));
+      w->AddSetOperation(kind, std::move(branch), std::move(match));
+      w->SetExplicitMatches(true);
+      upd_in = false;
+    } else if (In(p.kind, {"PipeDrop", "PipeRename", "PipeSet", "PipeExtend",
+                           "PipeCall", "PipePivot", "PipeTablesample"})) {
+      return AstStatus("pipe operator " + p.kind.substr(4) +
                        " is parsed but not supported yet");
     } else {
-      return AstErr("unsupported pipe operator " + pipe.kind);
+      return AstErr("unsupported pipe operator " + p.kind);
     }
-    if (update_input_name) {
-      input_name = wrapper->Sources().front().alias;
+    if (upd_in) {
+      in_name = w->Sources().front().alias;
     }
-    statement = std::move(wrapper);
-    ++pipe_index;
+    stmt = std::move(w);
+    ++pipe_idx;
   }
-  return statement;
+  return stmt;
 }
 
 StatusOr<SelectPtr> FinishQueryWrapper(const Node& query, SelectPtr statement) {
@@ -1672,9 +1637,8 @@ StatusOr<SelectPtr> FinishQueryWrapper(const Node& query, SelectPtr statement) {
                                 : StatusOr<SelectPtr>(std::move(statement));
 }
 
-// 64-shard session registry: scope 0 stays thread-local for CLI/tests; named
-// scopes live in a shared map with a per-thread pin to survive concurrent
-// disconnect erasure until SetUdfSessionScope / Erase clears the pin.
+// 64-shard session registry: scope 0 stays thread-local; named scopes live in
+// a shared map with a per-thread pin to survive concurrent disconnect erasure.
 template <typename Entry>
 class SharedSessionRegistry {
   static constexpr size_t kShards = 64;
@@ -1686,7 +1650,6 @@ class SharedSessionRegistry {
     uint64_t scope{0};
     std::shared_ptr<Entry> entry;
   };
-
   static std::array<Shard, kShards>& Shards() {
     // NOLINTNEXTLINE(cppcoreguidelines-owning-memory) immortal across TLS exit
     static auto* shards = new std::array<Shard, kShards>();
@@ -1705,14 +1668,13 @@ class SharedSessionRegistry {
     static thread_local Pinned pinned;
     return pinned;
   }
-
   static Entry* Access(uint64_t scope, bool create) {
     if (scope == 0) {
       auto& def = DefaultEntry();
-      if (create && !def.has_value()) {
+      if (create && !def) {
         def.emplace();
       }
-      return def.has_value() ? &*def : nullptr;
+      return def ? &*def : nullptr;
     }
     std::shared_ptr<Entry> entry;
     {
@@ -1732,16 +1694,15 @@ class SharedSessionRegistry {
     if (!entry) {
       return nullptr;
     }
-    Pinned& pinned = ThreadPinned();
-    pinned.scope = scope;
-    pinned.entry = std::move(entry);
-    return pinned.entry.get();
+    Pinned& p = ThreadPinned();
+    p.scope = scope;
+    p.entry = std::move(entry);
+    return p.entry.get();
   }
 
  public:
   static Entry* Find(uint64_t scope) { return Access(scope, false); }
   static Entry& GetOrCreate(uint64_t scope) { return *Access(scope, true); }
-
   static void Erase(uint64_t scope) {
     if (scope == 0) {
       DefaultEntry().reset();
@@ -1761,13 +1722,11 @@ class SharedSessionRegistry {
       ResetPin();
     }
   }
-
   static void ResetPin() noexcept {
-    Pinned& pinned = ThreadPinned();
-    pinned.entry.reset();
-    pinned.scope = 0;
+    Pinned& p = ThreadPinned();
+    p.entry.reset();
+    p.scope = 0;
   }
-
   static size_t ActiveSharedCount() {
     size_t total = 0;
     for (Shard& shard : Shards()) {
@@ -1883,8 +1842,7 @@ std::optional<int64_t> FoldLimitInt(const Node& node) {
   if (IsTriviaOrHint(node.kind)) {
     return std::nullopt;
   }
-  if (node.kind == "Offset" || node.kind == "Limit" ||
-      node.kind == "ExpressionList" || node.kind == "Expression") {
+  if (In(node.kind, {"Offset", "Limit", "ExpressionList", "Expression"})) {
     for (const auto& sub : node.children) {
       if (auto found = FoldLimitInt(*sub)) {
         return found;
@@ -1892,26 +1850,8 @@ std::optional<int64_t> FoldLimitInt(const Node& node) {
     }
     return std::nullopt;
   }
-  auto folded_or = VisitExpression(node);
-  if (!folded_or.HasValue() || !folded_or.Value()) {
-    return std::nullopt;
-  }
-  Expression folded = folded_or.MoveValue();
-  Value constant;
-  if (folded->Type() == TypeTag::kConstantValue) {
-    constant = folded->AsConstantValue().GetValue();
-  } else if (folded->TouchedColumns().empty()) {
-    StatusOr<Value> evaluated = folded->TryEvaluate(Row(), Schema());
-    if (!evaluated.HasValue()) {
-      return std::nullopt;
-    }
-    constant = evaluated.MoveValue();
-  } else {
-    return std::nullopt;
-  }
-  return (constant.type == ValueType::kInt64 && !constant.IsNull())
-             ? std::optional<int64_t>(constant.value.int_value)
-             : std::nullopt;
+  auto res = TryEvalFoldedInt64(node, true, false, false);
+  return res.HasValue() ? res.Value() : std::nullopt;
 }
 
 }  // namespace
@@ -2028,88 +1968,358 @@ void PurgeUdfSessionDefinitions(uint64_t session_id) {
   UdfReg::Erase(session_id);
 }
 
-StatusOr<SelectPtr> VisitQuery(const Node& query) {
-  const Node* select =
-      (query.kind == "Select") ? &query : query.Child("Select");
-  if (select == nullptr) {
-    const Node* set_op =
-        (query.kind == "SetOperation") ? &query : query.Child("SetOperation");
-    if (set_op != nullptr) {
-      const auto operands = CollectSetOpOperands(*set_op);
-      if (!operands.empty()) {
-        ASSIGN_OR_RETURN(SelectPtr, first_stmt, VisitQuery(*operands[0]));
-        bool union_by_name = false;
-        std::vector<SetOperationKind> per_pair;
-        std::vector<SetOperationMatch> per_pair_match;
-        per_pair.reserve(operands.size());
-        per_pair_match.reserve(operands.size());
-        const string set_detail = UpperCopy(set_op->detail);
-        const SetOperationKind head_kind =
-            ParseSetOpKind(set_detail, set_detail);
-        if (const Node* metadata_list =
-                set_op->Child("SetOperationMetadataList")) {
-          for (const Node* metadata :
-               metadata_list->Children("SetOperationMetadata")) {
-            ASSIGN_OR_RETURN(SetOpMeta, parsed,
-                             ParseSetOpMetadata(*metadata, true));
-            if (!parsed.has_value()) {
-              continue;
-            }
-            auto& [kind, match] = *parsed;
-            per_pair.push_back(kind);
-            union_by_name = union_by_name || match.by_name ||
-                            match.corresponding || !match.columns.empty();
-            per_pair_match.push_back(std::move(match));
-          }
+namespace {
+
+StatusOr<SelectPtr> VisitSetOperation(const Node& query, const Node& set_op) {
+  const auto operands = CollectSetOpOperands(set_op);
+  if (operands.empty()) {
+    return SelectPtr{};
+  }
+  ASSIGN_OR_RETURN(SelectPtr, first_stmt, VisitQuery(*operands[0]));
+  bool union_by_name = false;
+  std::vector<SetOperationKind> per_pair;
+  std::vector<SetOperationMatch> per_pair_match;
+  per_pair.reserve(operands.size());
+  per_pair_match.reserve(operands.size());
+  const string set_detail = UpperCopy(set_op.detail);
+  const SetOperationKind head_kind = ParseSetOpKind(set_detail, set_detail);
+  if (const Node* metadata_list = set_op.Child("SetOperationMetadataList")) {
+    for (const Node* metadata :
+         metadata_list->Children("SetOperationMetadata")) {
+      ASSIGN_OR_RETURN(SetOpMeta, parsed, ParseSetOpMetadata(*metadata, true));
+      if (!parsed.has_value()) {
+        continue;
+      }
+      auto& [kind, match] = *parsed;
+      per_pair.push_back(kind);
+      union_by_name = union_by_name || match.by_name || match.corresponding ||
+                      !match.columns.empty();
+      per_pair_match.push_back(std::move(match));
+    }
+  }
+  while (per_pair.size() + 1 < operands.size()) {
+    per_pair.push_back(head_kind);
+  }
+  if (Contains(set_detail, "DISTINCT")) {
+    first_stmt->MarkUnionDistinct(union_by_name);
+  }
+  const auto first_operand = std::make_shared<SelectStatement>(*first_stmt);
+  std::vector<SelectPtr> branches;
+  branches.reserve(operands.size() - 1);
+  for (size_t i = 1; i < operands.size(); ++i) {
+    const SetOperationKind kind =
+        i - 1 < per_pair.size() ? per_pair[i - 1] : head_kind;
+    ASSIGN_OR_RETURN(SelectPtr, branch, VisitQuery(*operands[i]));
+    const SetOperationMatch match = i - 1 < per_pair_match.size()
+                                        ? per_pair_match[i - 1]
+                                        : SetOperationMatch{};
+    branches.push_back(branch);
+    first_stmt->AddSetOperation(kind, std::move(branch), match);
+  }
+  first_stmt->SetExplicitMatches(true);
+  const auto needs_scope = [](const SelectStatement& o) {
+    return o.GetSetOperationTree() != nullptr || !o.UnionAll().empty() ||
+           o.HasLimit() || o.Offset() != 0 || !o.OrderBy().empty() ||
+           o.WithTies();
+  };
+  const bool has_grouped_operand =
+      needs_scope(*first_operand) ||
+      std::ranges::any_of(branches, [&](const auto& b) {
+        return b != nullptr && needs_scope(*b);
+      });
+  first_stmt->SetLimit(std::nullopt);
+  first_stmt->SetOffset(0);
+  first_stmt->SetOrderBy({});
+  first_stmt->SetWithTies(false);
+  auto tree = std::make_shared<SetOperationTree>();
+  tree->first = first_operand;
+  tree->branches = std::move(branches);
+  tree->kinds = std::move(per_pair);
+  tree->matches = std::move(per_pair_match);
+  tree->grouped = has_grouped_operand;
+  first_stmt->SetSetOperationTree(std::move(tree));
+  return FinishQueryWrapper(query, std::move(first_stmt));
+}
+
+Status ExpandDotStarCall(const Node& en, NamedVec* projs,
+                         std::vector<const Node*>* pnodes) {
+  ASSIGN_OR_RETURN(const Node*, call,
+                   ReqChildAst(en, "FunctionCall", "malformed DotStar"));
+  ASSIGN_OR_RETURN(Expr, base, VisitExpression(*call));
+  const auto fields = StructProjectionFields(base);
+  if (!fields) {
+    return AstErr("cannot infer fields for function result .* expansion");
+  }
+  const ExprVec* jargs = nullptr;
+  if (base->Type() == TypeTag::kFunctionCallExp &&
+      base->AsFunctionCallExpression().FuncName() == "__struct_json__") {
+    jargs = &base->AsFunctionCallExpression().Args();
+  }
+  for (const string& f : *fields) {
+    Expr proj;
+    if (jargs != nullptr) {
+      for (size_t si = 0; si + 2 < jargs->size(); si += 3) {
+        const Value* kv = ConstOf((*jargs)[si], ValueType::kVarChar);
+        const Value* fv = ConstOf((*jargs)[si + 2], ValueType::kInt64);
+        if (kv == nullptr || fv == nullptr || !(*jargs)[si + 1] ||
+            !IdentifierEquals(kv->AsStringView(), f)) {
+          continue;
         }
-        while (per_pair.size() + 1 < operands.size()) {
-          per_pair.push_back(head_kind);
+        Value parsed;
+        const Value* vv = ConstOf((*jargs)[si + 1], ValueType::kVarChar);
+        if (vv != nullptr && fv->value.int_value == 0 &&
+            JsonTextToValue(vv->AsStringView(), &parsed)) {
+          proj = ConstantValueExp(parsed);
+        } else {
+          proj = (*jargs)[si + 1];
         }
-        if (set_detail.find("DISTINCT") != kNpos) {
-          first_stmt->MarkUnionDistinct(union_by_name);
-        }
-        const auto first_operand =
-            std::make_shared<SelectStatement>(*first_stmt);
-        std::vector<SelectPtr> branches;
-        branches.reserve(operands.size() - 1);
-        for (size_t i = 1; i < operands.size(); ++i) {
-          const SetOperationKind kind =
-              i - 1 < per_pair.size() ? per_pair[i - 1] : head_kind;
-          ASSIGN_OR_RETURN(SelectPtr, branch, VisitQuery(*operands[i]));
-          const SetOperationMatch match = i - 1 < per_pair_match.size()
-                                              ? per_pair_match[i - 1]
-                                              : SetOperationMatch{};
-          branches.push_back(branch);
-          first_stmt->AddSetOperation(kind, std::move(branch), match);
-        }
-        first_stmt->SetExplicitMatches(true);
-        const auto needs_scope = [](const SelectStatement& operand) {
-          return operand.GetSetOperationTree() != nullptr ||
-                 !operand.UnionAll().empty() || operand.HasLimit() ||
-                 operand.Offset() != 0 || !operand.OrderBy().empty() ||
-                 operand.WithTies();
-        };
-        const bool has_grouped_operand =
-            needs_scope(*first_operand) ||
-            std::ranges::any_of(branches, [&](const auto& b) {
-              return b != nullptr && needs_scope(*b);
-            });
-        first_stmt->SetLimit(std::nullopt);
-        first_stmt->SetOffset(0);
-        first_stmt->SetOrderBy({});
-        first_stmt->SetWithTies(false);
-        auto tree = std::make_shared<SetOperationTree>();
-        tree->first = first_operand;
-        tree->branches = std::move(branches);
-        tree->kinds = per_pair;
-        tree->matches = std::move(per_pair_match);
-        tree->grouped = has_grouped_operand;
-        first_stmt->SetSetOperationTree(std::move(tree));
-        return FinishQueryWrapper(query, std::move(first_stmt));
+        break;
       }
     }
-    if (const Node* inner_query = query.Child("Query")) {
-      ASSIGN_OR_RETURN(SelectPtr, nested, VisitQuery(*inner_query));
+    if (!proj) {
+      proj = FunctionCallExp("__get_field_safe", {base, StrConst(f)});
+    }
+    projs->emplace_back(f, std::move(proj));
+    pnodes->push_back(&en);
+  }
+  return Status::kSuccess;
+}
+
+Status VisitStarWithModifiers(const Node& col, const Node& en, NamedVec* projs,
+                              std::vector<const Node*>* pnodes) {
+  const Node* spath = nullptr;
+  if (en.kind == "DotStarWithModifiers") {
+    RETURN_IF_FAIL(SetFrom(
+        ReqChildAst(en, "PathExpression", "malformed DotStarWithModifiers"),
+        &spath));
+  }
+  ASSIGN_OR_RETURN(const Node*, smods,
+                   ReqChildAst(en, "StarModifiers", "malformed " + en.kind));
+  ASSIGN_OR_RETURN(string, salias, Alias(col));
+  if (!salias.empty()) {
+    return AstErr("a star with EXCEPT/REPLACE cannot take an alias");
+  }
+  Expr star = ColumnValueExp("*");
+  if (spath != nullptr) {
+    ASSIGN_OR_RETURN(string, prefix, Path(*spath));
+    star = ColumnValueExp(ColumnName(std::move(prefix), "*"));
+  }
+  auto mods = std::make_shared<StarModifiers>();
+  StrSet seen_ex, seen_rep;
+  for (const Node* ex : smods->Children("StarExceptList")) {
+    for (const Node* list : ex->Children("ExpressionList")) {
+      for (const auto& entry : list->children) {
+        if (entry->kind != "Identifier" && entry->kind != "PathExpression") {
+          return AstErr("EXCEPT entries must be column names");
+        }
+        ASSIGN_OR_RETURN(
+            string, nm,
+            entry->kind == "Identifier" ? Identifier(*entry) : Path(*entry));
+        if (!seen_ex.insert(Lower(nm)).second) {
+          return AstErr("duplicate column in EXCEPT list: " + nm);
+        }
+        mods->except_columns.push_back(std::move(nm));
+      }
+    }
+  }
+  for (const Node* rep : smods->Children("StarReplaceItem")) {
+    if (rep->children.size() != 2) {
+      return AstErr("malformed REPLACE item");
+    }
+    const Node* vn = rep->children[0].get();
+    const Node* nn = rep->children[1].get();
+    if (nn->kind != "Identifier") {
+      std::swap(vn, nn);
+    }
+    if (nn->kind != "Identifier") {
+      return AstErr("malformed REPLACE item");
+    }
+    ASSIGN_OR_RETURN(Expr, re, VisitExpression(*vn));
+    ASSIGN_OR_RETURN(string, rn, Identifier(*nn));
+    if (!seen_rep.insert(Lower(rn)).second) {
+      return AstErr("duplicate column in REPLACE list: " + rn);
+    }
+    mods->replace_items.push_back(
+        {.column = std::move(rn), .expression = std::move(re)});
+  }
+  NamedExpression item{"*", std::move(star)};
+  item.star_modifiers = std::move(mods);
+  projs->push_back(std::move(item));
+  pnodes->push_back(&en);
+  return Status::kSuccess;
+}
+
+Status VisitGroupByClause(const Node& group, SelectStatement* stmt,
+                          std::vector<ExprVec>* pending_gs) {
+  if (group.Child("GroupByAll") != nullptr) {
+    ExprVec exprs;
+    if (HasUnexpandedStar(stmt->SelectList())) {
+      stmt->SetGroupByAll(true);
+    } else {
+      exprs.reserve(stmt->SelectList().size());
+      for (const NamedExpression& n : stmt->SelectList()) {
+        if (n.expression && !ContainsAggregate(n.expression) &&
+            n.expression->Type() != TypeTag::kWindowFunctionExp &&
+            n.expression->Type() != TypeTag::kConstantValue) {
+          exprs.push_back(n.expression);
+        }
+      }
+    }
+    stmt->SetGroupBy(std::move(exprs));
+    return Status::kSuccess;
+  }
+  auto resolve = [&](const Node& n) -> StatusOr<Expr> {
+    if (n.kind == "IntLiteral") {
+      ASSIGN_OR_RETURN(uint64_t, ord, ParseUnsignedLiteral(n));
+      if (ord == 0 || ord > stmt->SelectList().size() ||
+          !stmt->SelectList()[static_cast<size_t>(ord - 1)].expression) {
+        return AstErr("GROUP BY ordinal out of range");
+      }
+      return stmt->SelectList()[static_cast<size_t>(ord - 1)].expression;
+    }
+    return VisitExpression(n);
+  };
+  auto expand_rc = [&](const Node& term) -> StatusOr<std::vector<ExprVec>> {
+    if (term.kind == "Cube" && term.children.size() >= 8) {
+      return AstStatus(
+          "GROUP BY CUBE supports at most 7 columns in this engine");
+    }
+    ExprVec keys;
+    keys.reserve(term.children.size());
+    for (const auto& kn : term.children) {
+      RETURN_IF_FAIL(PushFrom(resolve(*kn), &keys));
+    }
+    std::vector<ExprVec> sets;
+    sets.reserve(keys.size() + 1);
+    if (term.kind == "Rollup") {
+      for (size_t len = keys.size(); len > 0; --len) {
+        sets.emplace_back(keys.begin(),
+                          keys.begin() + static_cast<ptrdiff_t>(len));
+      }
+      sets.emplace_back();
+      return sets;
+    }
+    const size_t total = size_t{1} << keys.size();
+    for (size_t pop = keys.size() + 1; pop-- > 0;) {
+      for (size_t mask = total; mask-- > 0;) {
+        if (static_cast<size_t>(__builtin_popcountll(mask)) != pop) {
+          continue;
+        }
+        ExprVec set;
+        set.reserve(pop);
+        for (size_t i = 0; i < keys.size(); ++i) {
+          if ((mask & (size_t{1} << i)) != 0) {
+            set.push_back(keys[i]);
+          }
+        }
+        sets.push_back(std::move(set));
+      }
+    }
+    return sets;
+  };
+  const auto items = group.Children("GroupingItem");
+  ExprVec plain;
+  std::vector<size_t> ords;
+  plain.reserve(items.size());
+  ords.reserve(items.size());
+  std::vector<std::vector<ExprVec>> csets;
+  for (const Node* item : items) {
+    if (item->children.empty()) {
+      continue;
+    }
+    const Node& term = *item->children[0];
+    if (term.kind == "Rollup" || term.kind == "Cube") {
+      RETURN_IF_FAIL(PushFrom(expand_rc(term), &csets));
+      continue;
+    }
+    if (term.kind == "GroupingSetList") {
+      std::vector<ExprVec> sets;
+      for (const Node* gs : term.Children("GroupingSet")) {
+        if (gs->children.size() == 1 && (gs->children[0]->kind == "Rollup" ||
+                                         gs->children[0]->kind == "Cube")) {
+          ASSIGN_OR_RETURN(std::vector<ExprVec>, exp,
+                           expand_rc(*gs->children[0]));
+          sets.insert(sets.end(), exp.begin(), exp.end());
+          continue;
+        }
+        ExprVec set;
+        for (const auto& el : gs->children) {
+          if (el->kind == "StructConstructorWithParens") {
+            for (const auto& inner : el->children) {
+              RETURN_IF_FAIL(PushFrom(resolve(*inner), &set));
+            }
+          } else if (el->kind != "Location") {
+            RETURN_IF_FAIL(PushFrom(resolve(*el), &set));
+          }
+        }
+        sets.push_back(std::move(set));
+      }
+      if (sets.empty()) {
+        return AstErr("GROUPING SETS requires at least one set");
+      }
+      csets.push_back(std::move(sets));
+      continue;
+    }
+    size_t ord = 0;
+    if (term.kind == "IntLiteral") {
+      ASSIGN_OR_RETURN(uint64_t, ov, ParseUnsignedLiteral(term));
+      ord = static_cast<size_t>(ov);
+    }
+    RETURN_IF_FAIL(PushFrom(resolve(term), &plain));
+    ords.push_back(ord);
+  }
+  if (!csets.empty()) {
+    constexpr size_t kMaxBranches = 64;
+    size_t branches = 1;
+    for (const auto& sets : csets) {
+      branches *= sets.size();
+      if (branches > kMaxBranches) {
+        return AstStatus("GROUPING SETS expansion exceeds " +
+                         std::to_string(kMaxBranches) + " branches");
+      }
+    }
+    std::vector<ExprVec> combined = {plain};
+    for (const auto& sets : csets) {
+      std::vector<ExprVec> next;
+      next.reserve(combined.size() * sets.size());
+      for (const auto& prefix : combined) {
+        for (const auto& set : sets) {
+          ExprVec merged = prefix;
+          merged.insert(merged.end(), set.begin(), set.end());
+          next.push_back(std::move(merged));
+        }
+      }
+      combined = std::move(next);
+    }
+    *pending_gs = std::move(combined);
+    return Status::kSuccess;
+  }
+  if (plain.empty()) {
+    plain.push_back(IntConst(0));
+    stmt->SetGroupAll(true);
+  }
+  stmt->SetGroupBy(std::move(plain));
+  if (std::ranges::any_of(ords, [](size_t o) { return o > 0; })) {
+    stmt->SetGroupByOrdinals(std::move(ords));
+  }
+  return Status::kSuccess;
+}
+
+}  // namespace
+
+StatusOr<SelectPtr> VisitQuery(const Node& query) {
+  const Node* sel = (query.kind == "Select") ? &query : query.Child("Select");
+  if (sel == nullptr) {
+    if (const Node* set_op = (query.kind == "SetOperation")
+                                 ? &query
+                                 : query.Child("SetOperation")) {
+      ASSIGN_OR_RETURN(SelectPtr, res, VisitSetOperation(query, *set_op));
+      if (res != nullptr) {
+        return res;
+      }
+    }
+    if (const Node* iq = query.Child("Query")) {
+      ASSIGN_OR_RETURN(SelectPtr, nested, VisitQuery(*iq));
       if ((query.Child("OrderBy") != nullptr ||
            query.Child("LimitOffset") != nullptr) &&
           (nested->HasLimit() || nested->Offset() > 0 || nested->WithTies())) {
@@ -2117,23 +2327,21 @@ StatusOr<SelectPtr> VisitQuery(const Node& query) {
       }
       return FinishQueryWrapper(query, std::move(nested));
     }
-    if (const Node* from_query = query.Child("FromQuery")) {
-      if (const Node* from_clause = from_query->Child("FromClause")) {
-        std::vector<SelectSource> sources;
-        bool sources_ok = true;
-        for (const auto& child : from_clause->children) {
-          if (IsTriviaOrHint(child->kind)) {
-            continue;
-          }
-          if (AppendSources(*child, JoinType::kCross, Expression{}, &sources) !=
-              Status::kSuccess) {
-            sources_ok = false;
+    if (const Node* fq = query.Child("FromQuery")) {
+      if (const Node* fc = fq->Child("FromClause")) {
+        std::vector<SelectSource> srcs;
+        bool ok = true;
+        for (const auto& c : fc->children) {
+          if (!IsTriviaOrHint(c->kind) &&
+              AppendSources(*c, JoinType::kCross, Expr{}, &srcs) !=
+                  Status::kSuccess) {
+            ok = false;
             break;
           }
         }
-        if (sources_ok && !sources.empty()) {
+        if (ok && !srcs.empty()) {
           auto base = std::make_shared<SelectStatement>();
-          base->SetSources(std::move(sources));
+          base->SetSources(std::move(srcs));
           base->SetSelectList({NamedExpression{"*", ColumnValueExp("*")}});
           return FoldPipeOperators(query, std::move(base));
         }
@@ -2142,654 +2350,340 @@ StatusOr<SelectPtr> VisitQuery(const Node& query) {
     return AstErr("query without SELECT");
   }
 
-  ASSIGN_OR_RETURN(
-      const Node*, select_list,
-      ReqChild(*select, "SelectList", "GoogleSQL AST: SELECT without list"));
+  ASSIGN_OR_RETURN(const Node*, sl,
+                   ReqChildAst(*sel, "SelectList", "SELECT without list"));
 
-  std::unordered_map<string, NamedWindowParts> prev_windows;
-  prev_windows.swap(t_named_windows);
-  const ScopeExit restore_windows([&] { t_named_windows.swap(prev_windows); });
-  if (const Node* window_clause = ChildOr(*select, &query, "WindowClause")) {
-    for (const Node* def : window_clause->Children("WindowDefinition")) {
-      const Node* name_node = def->Child("Identifier");
-      const Node* spec = def->Child("WindowSpecification");
-      if (name_node == nullptr || spec == nullptr) {
+  std::unordered_map<string, NamedWindowParts> prev_wins;
+  prev_wins.swap(t_named_windows);
+  const ScopeExit restore_wins([&] { t_named_windows.swap(prev_wins); });
+  if (const Node* wc = ChildOr(*sel, &query, "WindowClause")) {
+    for (const Node* def : wc->Children("WindowDefinition")) {
+      const Node* nm = def->Child("Identifier");
+      const Node* sp = def->Child("WindowSpecification");
+      if (nm == nullptr || sp == nullptr) {
         continue;
       }
-      ASSIGN_OR_RETURN(NamedWindowParts, parts,
-                       ParseWindowSpecification(*spec));
-      ASSIGN_OR_RETURN(string, win_name, Identifier(*name_node));
-      if (!t_named_windows.emplace(Lower(win_name), std::move(parts)).second) {
-        return AstStatus("duplicate named window: " + win_name);
+      ASSIGN_OR_RETURN(NamedWindowParts, parts, ParseWindowSpecification(*sp));
+      ASSIGN_OR_RETURN(string, wname, Identifier(*nm));
+      if (!t_named_windows.emplace(Lower(wname), std::move(parts)).second) {
+        return AstStatus("duplicate named window: " + wname);
       }
     }
   }
 
-  StrSet bound_names;
+  StrSet bnames;
   if (!t_udf_frames.empty()) {
-    if (const Node* from_clause = select->Child("FromClause")) {
-      for (const auto& child : from_clause->children) {
-        CollectFromBoundNames(*child, &bound_names);
+    if (const Node* fc = sel->Child("FromClause")) {
+      for (const auto& c : fc->children) {
+        CollectFromBoundNames(*c, &bnames);
       }
     }
   }
-  t_udf_bound_masks.push_back(std::move(bound_names));
-  const ScopeExit pop_bound_mask([] {
+  t_udf_bound_masks.push_back(std::move(bnames));
+  const ScopeExit pop_mask([] {
     if (!t_udf_bound_masks.empty()) {
       t_udf_bound_masks.pop_back();
     }
   });
 
-  const auto select_cols = select_list->Children("SelectColumn");
-  NamedVec projections;
-  std::vector<const Node*> projection_nodes;
-  projections.reserve(select_cols.size());
-  projection_nodes.reserve(select_cols.size());
-  for (const Node* column : select_cols) {
-    const Node* expr_node = FirstChildExcept(*column, {"Alias"});
-    if (expr_node == nullptr) {
+  const auto scols = sl->Children("SelectColumn");
+  NamedVec projs;
+  std::vector<const Node*> pnodes;
+  projs.reserve(scols.size());
+  pnodes.reserve(scols.size());
+  for (const Node* col : scols) {
+    const Node* en = FirstChildExcept(*col, {"Alias"});
+    if (en == nullptr) {
       return AstErr("empty column");
     }
-    if (expr_node->kind == "DotStar" &&
-        expr_node->Child("PathExpression") == nullptr) {
-      ASSIGN_OR_RETURN(const Node*, call,
-                       ReqChild(*expr_node, "FunctionCall",
-                                "GoogleSQL AST: malformed DotStar"));
-      ASSIGN_OR_RETURN(Expression, base, VisitExpression(*call));
-      const auto fields = StructProjectionFields(base);
-      if (!fields) {
-        return AstErr(
-            "cannot infer fields for function result .* "
-            "expansion");
-      }
-      for (const string& field : *fields) {
-        Expression projected;
-        if (base->Type() == TypeTag::kFunctionCallExp &&
-            base->AsFunctionCallExpression().FuncName() == "__struct_json__") {
-          const auto& sargs = base->AsFunctionCallExpression().Args();
-          for (size_t si = 0; si + 2 < sargs.size(); si += 3) {
-            if (!sargs[si] || sargs[si]->Type() != TypeTag::kConstantValue ||
-                !sargs[si + 1] || !sargs[si + 2] ||
-                sargs[si + 2]->Type() != TypeTag::kConstantValue) {
-              continue;
-            }
-            const SV key =
-                sargs[si]->AsConstantValue().GetValue().AsStringView();
-            if (!IdentifierEquals(key, field)) {
-              continue;
-            }
-            const int64_t flag =
-                sargs[si + 2]->AsConstantValue().GetValue().value.int_value;
-            Value parsed;
-            if (sargs[si + 1]->Type() == TypeTag::kConstantValue && flag == 0 &&
-                JsonTextToValue(
-                    sargs[si + 1]->AsConstantValue().GetValue().AsStringView(),
-                    &parsed)) {
-              projected = ConstantValueExp(parsed);
-            } else {
-              projected = sargs[si + 1];
-            }
-            break;
-          }
-        }
-        if (!projected) {
-          projected =
-              FunctionCallExp("__get_field_safe",
-                              {base, ConstantValueExp(Value(string(field)))});
-        }
-        projections.emplace_back(field, std::move(projected));
-        projection_nodes.push_back(expr_node);
-      }
+    if (en->kind == "DotStar" && en->Child("PathExpression") == nullptr) {
+      RETURN_IF_FAIL(ExpandDotStarCall(*en, &projs, &pnodes));
       continue;
     }
-    if (expr_node->kind == "StarWithModifiers" ||
-        expr_node->kind == "DotStarWithModifiers") {
-      const Node* star_path = nullptr;
-      if (expr_node->kind == "DotStarWithModifiers") {
-        RETURN_IF_FAIL(
-            SetFrom(ReqChild(*expr_node, "PathExpression",
-                             "GoogleSQL AST: malformed DotStarWithModifiers"),
-                    &star_path));
-      }
-      ASSIGN_OR_RETURN(const Node*, star_modifiers,
-                       ReqChild(*expr_node, "StarModifiers",
-                                "GoogleSQL AST: malformed " + expr_node->kind));
-      ASSIGN_OR_RETURN(string, star_alias, Alias(*column));
-      if (!star_alias.empty()) {
-        return AstErr("a star with EXCEPT/REPLACE cannot take an alias");
-      }
-      Expression star_expr = ColumnValueExp("*");
-      if (star_path != nullptr) {
-        ASSIGN_OR_RETURN(string, prefix, Path(*star_path));
-        star_expr = ColumnValueExp(ColumnName(std::move(prefix), "*"));
-      }
-      auto modifiers = std::make_shared<StarModifiers>();
-      StrSet seen_except;
-      StrSet seen_replace;
-      for (const Node* except_list :
-           star_modifiers->Children("StarExceptList")) {
-        for (const Node* list : except_list->Children("ExpressionList")) {
-          for (const auto& entry : list->children) {
-            if (entry->kind != "Identifier" &&
-                entry->kind != "PathExpression") {
-              return AstErr("EXCEPT entries must be column names");
-            }
-            ASSIGN_OR_RETURN(string, entry_name,
-                             entry->kind == "Identifier" ? Identifier(*entry)
-                                                         : Path(*entry));
-            if (!seen_except.insert(Lower(entry_name)).second) {
-              return AstErr("duplicate column in EXCEPT list: " + entry_name);
-            }
-            modifiers->except_columns.push_back(std::move(entry_name));
-          }
-        }
-      }
-      for (const Node* replace : star_modifiers->Children("StarReplaceItem")) {
-        if (replace->children.size() != 2) {
-          return AstErr("malformed REPLACE item");
-        }
-        const Node* value_node = replace->children[0].get();
-        const Node* name_node = replace->children[1].get();
-        if (name_node->kind != "Identifier") {
-          std::swap(value_node, name_node);
-        }
-        if (name_node->kind != "Identifier") {
-          return AstErr("malformed REPLACE item");
-        }
-        ASSIGN_OR_RETURN(Expression, replace_expr,
-                         VisitExpression(*value_node));
-        ASSIGN_OR_RETURN(string, replace_name, Identifier(*name_node));
-        if (!seen_replace.insert(Lower(replace_name)).second) {
-          return AstErr("duplicate column in REPLACE list: " + replace_name);
-        }
-        modifiers->replace_items.push_back(
-            StarReplaceItem{.column = std::move(replace_name),
-                            .expression = std::move(replace_expr)});
-      }
-      NamedExpression star_item{"*", std::move(star_expr)};
-      star_item.star_modifiers = std::move(modifiers);
-      projections.push_back(std::move(star_item));
-      projection_nodes.push_back(expr_node);
+    if (en->kind == "StarWithModifiers" || en->kind == "DotStarWithModifiers") {
+      RETURN_IF_FAIL(VisitStarWithModifiers(*col, *en, &projs, &pnodes));
       continue;
     }
     RETURN_IF_FAIL(PushFrom(
-        VisitNamedSelectExpr(*column, *expr_node,
-                             "GoogleSQL AST: missing SELECT expression"),
-        &projections));
-    projection_nodes.push_back(expr_node);
+        VisitNamedSelectExpr(*col, *en, "missing SELECT expression"), &projs));
+    pnodes.push_back(en);
   }
 
-  const string upper_select_detail = UpperCopy(select->detail);
-  const Node* select_as = select->Child("SelectAs");
-  const string upper_as_detail =
-      select_as != nullptr ? UpperCopy(select_as->detail) : string{};
-  const bool is_as_struct = Contains(upper_as_detail, "STRUCT") ||
-                            select->Child("AsStruct") != nullptr;
-  const bool as_value = Contains(upper_as_detail, "VALUE");
-  if (as_value && projections.size() != 1) {
+  const string u_sel = UpperCopy(sel->detail);
+  const Node* sa = sel->Child("SelectAs");
+  const string u_as = sa != nullptr ? UpperCopy(sa->detail) : string{};
+  const bool as_struct =
+      Contains(u_as, "STRUCT") || sel->Child("AsStruct") != nullptr;
+  const bool as_val = Contains(u_as, "VALUE");
+  if (as_val && projs.size() != 1) {
     return AstStatus("SELECT AS VALUE requires exactly one expression");
   }
-  const bool selects_value_table_star =
-      !as_value && projections.size() == 1 && projection_nodes.size() == 1 &&
-      projection_nodes.front()->kind == "DotStar" &&
-      projections.front().expression->Type() == TypeTag::kColumnValue &&
-      projections.front().expression->AsColumnValue().GetColumnName().name ==
-          "*";
-  if (as_value || (selects_value_table_star && !is_as_struct)) {
-    projections.front().expression = FunctionCallExp(
-        "__value_table_value", {projections.front().expression});
+  const bool vstar =
+      !as_val && projs.size() == 1 && pnodes.size() == 1 &&
+      pnodes.front()->kind == "DotStar" &&
+      projs.front().expression->Type() == TypeTag::kColumnValue &&
+      projs.front().expression->AsColumnValue().GetColumnName().name == "*";
+  if (as_val || (vstar && !as_struct)) {
+    projs.front().expression =
+        FunctionCallExp("__value_table_value", {projs.front().expression});
   }
-  if (!is_as_struct && !as_value && select_as != nullptr) {
-    if (const Node* as_path = select_as->Child("PathExpression")) {
-      const size_t count =
-          std::min(projections.size(), projection_nodes.size());
+  if (!as_struct && !as_val && sa != nullptr) {
+    if (const Node* ap = sa->Child("PathExpression")) {
+      const size_t n = std::min(projs.size(), pnodes.size());
       std::vector<std::pair<string, const Node*>> named;
-      named.reserve(count);
-      for (size_t i = 0; i < count; ++i) {
-        named.emplace_back(projections[i].name, projection_nodes[i]);
+      named.reserve(n);
+      for (size_t i = 0; i < n; ++i) {
+        named.emplace_back(projs[i].name, pnodes[i]);
       }
-      ASSIGN_OR_RETURN(string, msg_name, Path(*as_path));
-      RETURN_IF_FAIL(
-          ValidateSelectAsProjections(msg_name, named, &projections));
+      ASSIGN_OR_RETURN(string, msg_name, Path(*ap));
+      RETURN_IF_FAIL(ValidateSelectAsProjections(msg_name, named, &projs));
     }
   }
-  if (!is_as_struct && !as_value &&
-      (select_as != nullptr ||
-       (upper_select_detail.find("AS_MODE=") != kNpos &&
-        upper_select_detail.find("AS_MODE=VALUE") == kNpos))) {
-    string type_name;
-    if (select_as != nullptr) {
-      for (const auto& child : select_as->children) {
-        if (child->kind == "PathExpression" || child->kind == "SimpleType") {
-          ASSIGN_OR_RETURN(string, candidate,
-                           child->kind == "PathExpression"
-                               ? Path(*child)
-                               : SqlTypeFromAst(*child));
-          string collapsed = StripBackticksAndCollapseSpaces(candidate);
-          if (!collapsed.empty()) {
-            type_name = std::move(collapsed);
+  if (!as_struct && !as_val &&
+      (sa != nullptr ||
+       (Contains(u_sel, "AS_MODE=") && !Contains(u_sel, "AS_MODE=VALUE")))) {
+    string tname;
+    if (sa != nullptr) {
+      for (const auto& c : sa->children) {
+        if (c->kind == "PathExpression" || c->kind == "SimpleType") {
+          ASSIGN_OR_RETURN(
+              string, cand,
+              c->kind == "PathExpression" ? Path(*c) : SqlTypeFromAst(*c));
+          if (string col = StripBackticksAndCollapseSpaces(cand);
+              !col.empty()) {
+            tname = std::move(col);
             break;
           }
         }
       }
     }
-    auto slice_attr = [](const string& text, size_t start) {
-      const size_t end = text.find_first_of(", ", start);
-      return text.substr(start, end == kNpos ? kNpos : end - start);
+    auto slice_attr = [](const string& t, size_t start) {
+      const size_t end = t.find_first_of(", ", start);
+      return t.substr(start, end == kNpos ? kNpos : end - start);
     };
-    if (type_name.empty()) {
-      if (const size_t mode = upper_select_detail.find("AS_MODE=");
-          mode != kNpos) {
-        type_name = slice_attr(select->detail, mode + 8);
-      } else if (select_as != nullptr && select_as->detail.size() > 5) {
-        if (const size_t eq = select_as->detail.find("path="); eq != kNpos) {
-          type_name = slice_attr(select_as->detail, eq + 5);
+    if (tname.empty()) {
+      if (const size_t mode = u_sel.find("AS_MODE="); mode != kNpos) {
+        tname = slice_attr(sel->detail, mode + 8);
+      } else if (sa != nullptr && sa->detail.size() > 5) {
+        if (const size_t eq = sa->detail.find("path="); eq != kNpos) {
+          tname = slice_attr(sa->detail, eq + 5);
         }
       }
     }
-    if (!type_name.empty()) {
-      if (selects_value_table_star) {
-        projections = {NamedExpression(
-            "", FunctionCallExp("__value_table_proto",
-                                {ConstantValueExp(Value(std::move(type_name))),
-                                 projections.front().expression}))};
+    if (!tname.empty()) {
+      if (vstar) {
+        projs = {NamedExpression(
+            "", FunctionCallExp(
+                    "__value_table_proto",
+                    {StrConst(std::move(tname)), projs.front().expression}))};
       } else {
-        const size_t count =
-            std::min(projections.size(), projection_nodes.size());
+        const size_t n = std::min(projs.size(), pnodes.size());
         ExprVec args;
-        args.reserve(1 + (2 * count));
-        args.emplace_back(ConstantValueExp(Value(std::move(type_name))));
-        for (size_t i = 0; i < count; ++i) {
-          string fname = projections[i].name.empty()
-                             ? ("f" + std::to_string(i + 1))
-                             : projections[i].name;
-          const Node& val_node = *projection_nodes[i];
-          args.push_back(val_node.kind == "BooleanLiteral"
-                             ? BoolLiteralStringExpr(val_node.detail)
-                             : projections[i].expression);
-          args.emplace_back(ConstantValueExp(Value(std::move(fname))));
+        args.reserve(1 + (2 * n));
+        args.push_back(StrConst(std::move(tname)));
+        for (size_t i = 0; i < n; ++i) {
+          string fn = projs[i].name.empty() ? ("f" + std::to_string(i + 1))
+                                            : projs[i].name;
+          const Node& vn = *pnodes[i];
+          args.push_back(vn.kind == "BooleanLiteral"
+                             ? BoolLiteralStringExpr(vn.detail)
+                             : projs[i].expression);
+          args.push_back(StrConst(std::move(fn)));
         }
-        projections = {NamedExpression(
+        projs = {NamedExpression(
             "", FunctionCallExp("__proto_new", std::move(args)))};
       }
     }
   }
 
-  std::vector<SelectSource> sources;
-  StrVec tables;
-  if (const Node* from = select->Child("FromClause")) {
-    for (const auto& child : from->children) {
-      RETURN_IF_FAIL(
-          AppendSources(*child, JoinType::kCross, nullptr, &sources));
+  std::vector<SelectSource> srcs;
+  StrVec tbls;
+  if (const Node* from = sel->Child("FromClause")) {
+    for (const auto& c : from->children) {
+      RETURN_IF_FAIL(AppendSources(*c, JoinType::kCross, nullptr, &srcs));
     }
-    tables.reserve(sources.size());
-    for (const SelectSource& source : sources) {
-      if (!source.table.empty()) {
-        tables.push_back(source.alias.empty() ? source.table : source.alias);
+    tbls.reserve(srcs.size());
+    for (const SelectSource& s : srcs) {
+      if (!s.table.empty()) {
+        tbls.push_back(s.alias.empty() ? s.table : s.alias);
       }
     }
   }
 
-  Expression where;
-  RETURN_IF_FAIL(VisitFirstChild(select->Child("WhereClause"), &where));
+  Expr where;
+  RETURN_IF_FAIL(VisitFirstChild(sel->Child("WhereClause"), &where));
 
   std::vector<OrderTerm> order_by;
-  if (const Node* order = query.Child("OrderBy")) {
-    for (const Node* term : order->Children("OrderingExpression")) {
-      ASSIGN_OR_RETURN(WindowOrderTerm, parsed, ParseOrderingTerm(term));
-      if (!parsed.expression) {
+  if (const Node* ord_node = query.Child("OrderBy")) {
+    for (const Node* term : ord_node->Children("OrderingExpression")) {
+      ASSIGN_OR_RETURN(WindowOrderTerm, p, ParseOrderingTerm(term));
+      if (!p.expression) {
         continue;
       }
-      std::optional<int64_t> ordinal_opt;
-      std::optional<string> collated_spec;
-      if (parsed.expression->Type() == TypeTag::kConstantValue) {
-        const Value& val = parsed.expression->AsConstantValue().GetValue();
-        if (val.type == ValueType::kInt64 && val.value.int_value >= 0) {
-          ordinal_opt = val.value.int_value;
+      std::optional<int64_t> ord_opt;
+      std::optional<string> cspec;
+      if (p.expression->Type() == TypeTag::kConstantValue) {
+        const Value& v = p.expression->AsConstantValue().GetValue();
+        if (v.type == ValueType::kInt64 && v.value.int_value >= 0) {
+          ord_opt = v.value.int_value;
         }
-      } else if (const auto collated = AsCollatedOrdinal(parsed.expression)) {
-        ordinal_opt = collated->ordinal;
-        collated_spec = collated->spec;
+      } else if (const auto col = AsCollatedOrdinal(p.expression)) {
+        ord_opt = col->ordinal;
+        cspec = col->spec;
       }
-      if (ordinal_opt.has_value()) {
-        if (!HasUnexpandedStar(projections)) {
-          if (*ordinal_opt < 1 ||
-              static_cast<size_t>(*ordinal_opt) > projections.size() ||
-              !projections[static_cast<size_t>(*ordinal_opt - 1)].expression) {
+      if (ord_opt.has_value()) {
+        if (!HasUnexpandedStar(projs)) {
+          if (*ord_opt < 1 || static_cast<size_t>(*ord_opt) > projs.size() ||
+              !projs[static_cast<size_t>(*ord_opt - 1)].expression) {
             return AstErr("ORDER BY ordinal out of range");
           }
-          const auto ordinal = static_cast<size_t>(*ordinal_opt);
-          const Expression& target = projections[ordinal - 1].expression;
-          if (!AmbiguousOrderByName(projections, target).has_value()) {
-            Expression resolved =
-                collated_spec.has_value()
-                    ? ApplyCollationSpec(target, *collated_spec)
-                    : ReapplyCollation(target, parsed.expression);
-            order_by.push_back({std::move(resolved), parsed.ascending,
-                                parsed.nulls_first, /*ordinal_resolved=*/true,
-                                /*resolved_ordinal=*/ordinal});
+          const auto ord = static_cast<size_t>(*ord_opt);
+          const Expr& target = projs[ord - 1].expression;
+          if (!AmbiguousOrderByName(projs, target).has_value()) {
+            Expr res = cspec.has_value()
+                           ? ApplyCollationSpec(target, *cspec)
+                           : ReapplyCollation(target, p.expression);
+            order_by.push_back({std::move(res), p.ascending, p.nulls_first,
+                                /*ordinal_resolved=*/true,
+                                /*resolved_ordinal=*/ord});
             continue;
           }
         }
-      } else if (const auto name =
-                     AmbiguousOrderByName(projections, parsed.expression)) {
-        return AstStatus("Column name " + *name + " is ambiguous");
+      } else if (const auto nm = AmbiguousOrderByName(projs, p.expression)) {
+        return AstStatus("Column name " + *nm + " is ambiguous");
       }
-      order_by.push_back(
-          {std::move(parsed.expression), parsed.ascending, parsed.nulls_first});
+      order_by.push_back({std::move(p.expression), p.ascending, p.nulls_first});
     }
   }
 
-  std::optional<size_t> limit;
-  size_t offset = 0;
-  const Node* limit_offset = query.Child("LimitOffset");
-  if (limit_offset != nullptr) {
-    auto parse_bound = [](const Node& child, SV clause, bool allow_empty_offset,
-                          std::optional<size_t>* out) -> Status {
-      RETURN_IF_FAIL(ValidateSelectLimitOperand(child, clause));
-      if (child.kind == "IntLiteral") {
-        ASSIGN_OR_RETURN(uint64_t, val, ParseUnsignedLiteral(child));
+  std::optional<size_t> lim;
+  size_t off = 0;
+  const Node* lo = query.Child("LimitOffset");
+  if (lo != nullptr) {
+    auto pb = [](const Node& c, SV cl, bool allow_empty,
+                 std::optional<size_t>* out) -> Status {
+      RETURN_IF_FAIL(ValidateSelectLimitOperand(c, cl));
+      if (c.kind == "IntLiteral") {
+        ASSIGN_OR_RETURN(uint64_t, val, ParseUnsignedLiteral(c));
         *out = static_cast<size_t>(val);
         return Status::kSuccess;
       }
-      if (auto folded = FoldLimitInt(child)) {
+      if (auto folded = FoldLimitInt(c)) {
         if (*folded < 0) {
-          return AstStatus(string(clause) + " must be non-negative");
+          return AstStatus(string(cl) + " must be non-negative");
         }
         *out = static_cast<size_t>(*folded);
         return Status::kSuccess;
       }
-      if (allow_empty_offset && child.kind == "Offset") {
+      if (allow_empty && c.kind == "Offset") {
         return Status::kSuccess;
       }
-      return AstStatus(string(clause) +
+      return AstStatus(string(cl) +
                        " requires an integer literal in this engine");
     };
-    if (const Node* limit_node = limit_offset->Child("Limit")) {
-      for (const auto& child : limit_node->children) {
-        if (IsTriviaOrHint(child->kind)) {
+    if (const Node* ln = lo->Child("Limit")) {
+      for (const auto& c : ln->children) {
+        if (IsTriviaOrHint(c->kind)) {
           continue;
         }
-        if (child->kind == "LimitAll") {
-          limit.reset();
-          continue;
+        if (c->kind == "LimitAll") {
+          lim.reset();
+        } else {
+          RETURN_IF_FAIL(pb(*c, "LIMIT", false, &lim));
         }
-        RETURN_IF_FAIL(parse_bound(*child, "LIMIT", false, &limit));
       }
     }
-    for (const auto& child : limit_offset->children) {
-      if (IsLimitOffsetSkip(child->kind)) {
-        continue;
-      }
-      std::optional<size_t> parsed_offset;
-      RETURN_IF_FAIL(parse_bound(*child, "OFFSET", true, &parsed_offset));
-      if (parsed_offset.has_value()) {
-        offset = *parsed_offset;
+    for (const auto& c : lo->children) {
+      if (!IsLimitOffsetSkip(c->kind)) {
+        std::optional<size_t> po;
+        RETURN_IF_FAIL(pb(*c, "OFFSET", true, &po));
+        off = po.value_or(off);
       }
     }
   }
 
-  auto statement = std::make_shared<SelectStatement>(
-      std::move(projections), std::move(tables), std::move(where),
-      std::move(order_by), limit.value_or(0), offset,
-      HasDetail(*select, "distinct=true"));
-  statement->SetLimit(limit);
-  statement->SetSources(std::move(sources));
-  for (const SelectSource& source : statement->Sources()) {
-    if (!source.table.empty() && !source.alias.empty() &&
-        source.alias != source.table) {
-      statement->AddAlias(source.alias, source.table);
+  auto stmt = std::make_shared<SelectStatement>(
+      std::move(projs), std::move(tbls), std::move(where), std::move(order_by),
+      lim.value_or(0), off, HasDetail(*sel, "distinct=true"));
+  stmt->SetLimit(lim);
+  stmt->SetSources(std::move(srcs));
+  for (const SelectSource& s : stmt->Sources()) {
+    if (!s.table.empty() && !s.alias.empty() && s.alias != s.table) {
+      stmt->AddAlias(s.alias, s.table);
     }
   }
 
-  const Node* distinct_on = select->Child("DistinctOn");
-  const bool is_distinct_on_node = distinct_on != nullptr;
-  if (distinct_on == nullptr) {
-    distinct_on = select->Child("DistinctOnClause");
-  }
-  if (distinct_on != nullptr) {
-    ExprVec distinct_on_exprs;
-    for (const auto& child : distinct_on->children) {
-      if (is_distinct_on_node &&
-          (child->kind == "ExpressionList" || child->kind == "GroupingItem")) {
-        for (const auto& grandchild : child->children) {
-          RETURN_IF_FAIL(
-              PushFrom(VisitExpression(*grandchild), &distinct_on_exprs));
+  if (const Node* don = ChildAny(*sel, {"DistinctOn", "DistinctOnClause"})) {
+    const bool is_don = don->kind == "DistinctOn";
+    ExprVec exprs;
+    for (const auto& c : don->children) {
+      if (is_don &&
+          (c->kind == "ExpressionList" || c->kind == "GroupingItem")) {
+        for (const auto& gc : c->children) {
+          RETURN_IF_FAIL(VisitPush(*gc, &exprs));
         }
       } else {
-        const Node& target =
-            (child->kind == "SelectColumn" && !child->children.empty())
-                ? *child->children[0]
-                : *child;
-        RETURN_IF_FAIL(PushFrom(VisitExpression(target), &distinct_on_exprs));
+        const Node& target = (c->kind == "SelectColumn" && !c->children.empty())
+                                 ? *c->children[0]
+                                 : *c;
+        RETURN_IF_FAIL(VisitPush(target, &exprs));
       }
     }
-    if (!distinct_on_exprs.empty()) {
-      statement->SetDistinctOn(std::move(distinct_on_exprs));
+    if (!exprs.empty()) {
+      stmt->SetDistinctOn(std::move(exprs));
     }
   }
-
-  if ((limit_offset != nullptr && HasWithTies(*limit_offset)) ||
+  if ((lo != nullptr && HasWithTies(*lo)) ||
       query.Child("WithTies") != nullptr) {
-    statement->SetWithTies(true);
+    stmt->SetWithTies(true);
   }
 
-  std::vector<ExprVec> pending_grouping_sets;
-  if (const Node* group = select->Child("GroupBy")) {
-    if (group->Child("GroupByAll") != nullptr) {
-      ExprVec expressions;
-      if (HasUnexpandedStar(statement->SelectList())) {
-        statement->SetGroupByAll(true);
-      } else {
-        expressions.reserve(statement->SelectList().size());
-        for (const NamedExpression& named : statement->SelectList()) {
-          if (named.expression && !ContainsAggregate(named.expression) &&
-              named.expression->Type() != TypeTag::kWindowFunctionExp &&
-              named.expression->Type() != TypeTag::kConstantValue) {
-            expressions.push_back(named.expression);
-          }
-        }
-      }
-      statement->SetGroupBy(std::move(expressions));
-    } else {
-      const auto resolve_grouping_term =
-          [&](const Node& node) -> StatusOr<Expression> {
-        if (node.kind == "IntLiteral") {
-          ASSIGN_OR_RETURN(uint64_t, ord, ParseUnsignedLiteral(node));
-          if (ord == 0 || ord > statement->SelectList().size() ||
-              !statement->SelectList()[static_cast<size_t>(ord - 1)]
-                   .expression) {
-            return AstErr("GROUP BY ordinal out of range");
-          }
-          return statement->SelectList()[static_cast<size_t>(ord - 1)]
-              .expression;
-        }
-        return VisitExpression(node);
-      };
-      const auto expand_rollup_or_cube =
-          [&](const Node& term) -> StatusOr<std::vector<ExprVec>> {
-        if (term.kind == "Cube" && term.children.size() >= 8) {
-          return AstStatus(
-              "GROUP BY CUBE supports at most 7 columns in this engine");
-        }
-        ExprVec keys;
-        keys.reserve(term.children.size());
-        for (const auto& key_node : term.children) {
-          RETURN_IF_FAIL(PushFrom(resolve_grouping_term(*key_node), &keys));
-        }
-        std::vector<ExprVec> sets;
-        sets.reserve(keys.size() + 1);
-        if (term.kind == "Rollup") {
-          for (size_t len = keys.size(); len > 0; --len) {
-            sets.emplace_back(keys.begin(),
-                              keys.begin() + static_cast<ptrdiff_t>(len));
-          }
-          sets.emplace_back();
-          return sets;
-        }
-        const size_t total = size_t{1} << keys.size();
-        for (size_t pop = keys.size() + 1; pop-- > 0;) {
-          for (size_t mask = total; mask-- > 0;) {
-            if (static_cast<size_t>(__builtin_popcountll(mask)) != pop) {
-              continue;
-            }
-            ExprVec set;
-            set.reserve(pop);
-            for (size_t i = 0; i < keys.size(); ++i) {
-              if ((mask & (size_t{1} << i)) != 0) {
-                set.push_back(keys[i]);
-              }
-            }
-            sets.push_back(std::move(set));
-          }
-        }
-        return sets;
-      };
-
-      const auto group_items = group->Children("GroupingItem");
-      ExprVec plain_expressions;
-      std::vector<size_t> plain_ordinals;
-      plain_expressions.reserve(group_items.size());
-      plain_ordinals.reserve(group_items.size());
-      std::vector<std::vector<ExprVec>> constructor_sets;
-      for (const Node* item : group_items) {
-        if (item->children.empty()) {
-          continue;
-        }
-        const Node& term = *item->children[0];
-        if (term.kind == "Rollup" || term.kind == "Cube") {
-          RETURN_IF_FAIL(
-              PushFrom(expand_rollup_or_cube(term), &constructor_sets));
-          continue;
-        }
-        if (term.kind == "GroupingSetList") {
-          std::vector<ExprVec> sets;
-          for (const Node* gs : term.Children("GroupingSet")) {
-            if (gs->children.size() == 1 &&
-                (gs->children[0]->kind == "Rollup" ||
-                 gs->children[0]->kind == "Cube")) {
-              ASSIGN_OR_RETURN(std::vector<ExprVec>, expanded,
-                               expand_rollup_or_cube(*gs->children[0]));
-              sets.insert(sets.end(), expanded.begin(), expanded.end());
-              continue;
-            }
-            ExprVec set;
-            for (const auto& el : gs->children) {
-              if (el->kind == "StructConstructorWithParens") {
-                for (const auto& inner : el->children) {
-                  RETURN_IF_FAIL(PushFrom(resolve_grouping_term(*inner), &set));
-                }
-              } else if (el->kind != "Location") {
-                RETURN_IF_FAIL(PushFrom(resolve_grouping_term(*el), &set));
-              }
-            }
-            sets.push_back(std::move(set));
-          }
-          if (sets.empty()) {
-            return AstErr("GROUPING SETS requires at least one set");
-          }
-          constructor_sets.push_back(std::move(sets));
-          continue;
-        }
-        size_t resolved_ordinal = 0;
-        if (term.kind == "IntLiteral") {
-          ASSIGN_OR_RETURN(uint64_t, ord_val, ParseUnsignedLiteral(term));
-          resolved_ordinal = static_cast<size_t>(ord_val);
-        }
-        RETURN_IF_FAIL(
-            PushFrom(resolve_grouping_term(term), &plain_expressions));
-        plain_ordinals.push_back(resolved_ordinal);
-      }
-      if (!constructor_sets.empty()) {
-        constexpr size_t kMaxGroupingSetBranches = 64;
-        size_t branch_count = 1;
-        for (const auto& sets : constructor_sets) {
-          branch_count *= sets.size();
-          if (branch_count > kMaxGroupingSetBranches) {
-            return AstStatus("GROUPING SETS expansion exceeds " +
-                             std::to_string(kMaxGroupingSetBranches) +
-                             " branches");
-          }
-        }
-        std::vector<ExprVec> combined = {plain_expressions};
-        for (const auto& sets : constructor_sets) {
-          std::vector<ExprVec> next;
-          next.reserve(combined.size() * sets.size());
-          for (const auto& prefix : combined) {
-            for (const auto& set : sets) {
-              ExprVec merged = prefix;
-              merged.insert(merged.end(), set.begin(), set.end());
-              next.push_back(std::move(merged));
-            }
-          }
-          combined = std::move(next);
-        }
-        pending_grouping_sets = std::move(combined);
-      } else {
-        if (plain_expressions.empty()) {
-          plain_expressions.push_back(ConstantValueExp(Value(int64_t{0})));
-          statement->SetGroupAll(true);
-        }
-        statement->SetGroupBy(std::move(plain_expressions));
-        if (std::ranges::any_of(plain_ordinals,
-                                [](size_t ord) { return ord > 0; })) {
-          statement->SetGroupByOrdinals(std::move(plain_ordinals));
-        }
-      }
-    }
+  std::vector<ExprVec> pgs;
+  if (const Node* grp = sel->Child("GroupBy")) {
+    RETURN_IF_FAIL(VisitGroupByClause(*grp, stmt.get(), &pgs));
   }
-
-  Expression having_expr, qualify_expr;
-  RETURN_IF_FAIL(VisitFirstChild(select->Child("Having"), &having_expr));
-  if (having_expr) {
-    statement->SetHaving(std::move(having_expr));
+  Expr having, qualify;
+  RETURN_IF_FAIL(VisitFirstChild(sel->Child("Having"), &having));
+  if (having) {
+    stmt->SetHaving(std::move(having));
   }
-  RETURN_IF_FAIL(
-      VisitFirstChild(ChildOr(*select, &query, "Qualify"), &qualify_expr));
-  if (qualify_expr) {
-    statement->SetQualify(std::move(qualify_expr));
+  RETURN_IF_FAIL(VisitFirstChild(ChildOr(*sel, &query, "Qualify"), &qualify));
+  if (qualify) {
+    stmt->SetQualify(std::move(qualify));
   }
-  RETURN_IF_FAIL(ApplyWithClause(query, statement.get()));
+  RETURN_IF_FAIL(ApplyWithClause(query, stmt.get()));
 
   // Phase 8 routing: mark shapes requiring the relational interpreter.
-  for (const SelectSource& source : statement->Sources()) {
-    const bool plain_left_join =
-        source.join_type == JoinType::kLeft && !source.query &&
-        !source.from_nested_join && !source.unnest &&
-        source.using_columns.empty() && source.join_condition &&
-        !NeedsRelationalEvaluation(source.join_condition);
-    if (plain_left_join) {
-      continue;
-    }
-    if (source.query || source.join_type == JoinType::kLeft ||
-        source.join_type == JoinType::kRight ||
-        source.join_type == JoinType::kFull || source.from_nested_join ||
-        source.unnest || !source.using_columns.empty() ||
-        NeedsRelationalEvaluation(source.join_condition)) {
-      statement->MarkComplex();
+  auto need_rel = [](const Expr& e) { return NeedsRelationalEvaluation(e); };
+  for (const SelectSource& s : stmt->Sources()) {
+    const bool plain_left = s.join_type == JoinType::kLeft && !s.query &&
+                            !s.from_nested_join && !s.unnest &&
+                            s.using_columns.empty() && s.join_condition &&
+                            !need_rel(s.join_condition);
+    if (!plain_left &&
+        (s.query || s.join_type == JoinType::kLeft ||
+         s.join_type == JoinType::kRight || s.join_type == JoinType::kFull ||
+         s.from_nested_join || s.unnest || !s.using_columns.empty() ||
+         need_rel(s.join_condition))) {
+      stmt->MarkComplex();
     }
   }
-  if (std::ranges::any_of(statement->SelectList(),
-                          [](const NamedExpression& p) {
-                            return NeedsRelationalEvaluation(p.expression);
-                          }) ||
-      NeedsRelationalEvaluation(statement->WhereClause()) ||
-      NeedsRelationalEvaluation(statement->Having()) ||
-      (as_value && !statement->Sources().empty()) ||
-      std::ranges::any_of(statement->OrderBy(), [](const auto& term) {
-        return NeedsRelationalEvaluation(term.expression);
+  if (std::ranges::any_of(
+          stmt->SelectList(),
+          [&](const NamedExpression& p) { return need_rel(p.expression); }) ||
+      need_rel(stmt->WhereClause()) || need_rel(stmt->Having()) ||
+      (as_val && !stmt->Sources().empty()) ||
+      std::ranges::any_of(stmt->OrderBy(), [&](const auto& t) {
+        return need_rel(t.expression);
       })) {
-    statement->MarkComplex();
+    stmt->MarkComplex();
   }
-  statement->SetAsStruct(is_as_struct && !as_value);
-
-  if (!pending_grouping_sets.empty()) {
-    RETURN_IF_FAIL(
-        SetFrom(ExpandGroupingSets(std::move(statement), pending_grouping_sets),
-                &statement));
+  stmt->SetAsStruct(as_struct && !as_val);
+  if (!pgs.empty()) {
+    RETURN_IF_FAIL(SetFrom(ExpandGroupingSets(std::move(stmt), pgs), &stmt));
   }
-  return query.kind != "Select" ? FoldPipeOperators(query, std::move(statement))
-                                : StatusOr<SelectPtr>(std::move(statement));
+  return query.kind != "Select" ? FoldPipeOperators(query, std::move(stmt))
+                                : StatusOr<SelectPtr>(std::move(stmt));
 }
 
 namespace {
@@ -2800,23 +2694,21 @@ const Node* FindSqlFunctionBody(const Node& root) {
 }
 
 StatusOr<StmtPtr> VisitCreateFunction(const Node& root) {
-  ASSIGN_OR_RETURN(const Node*, decl,
-                   ReqChild(root, "FunctionDeclaration",
-                            "GoogleSQL AST: function declaration missing"));
-  ASSIGN_OR_RETURN(string, fn_name,
-                   ReqPath(*decl, "GoogleSQL AST: function without name"));
+  ASSIGN_OR_RETURN(
+      const Node*, decl,
+      ReqChildAst(root, "FunctionDeclaration", "function declaration missing"));
+  ASSIGN_OR_RETURN(string, fn_name, ReqPathAst(*decl, "function without name"));
   SqlUdf udf;
   udf.name = Lower(fn_name);
   udf.is_aggregate = HasDetail(root, "is_aggregate=true");
   if (const Node* params = decl->Child("FunctionParameters")) {
-    for (const Node* param : params->Children("FunctionParameter")) {
-      ASSIGN_OR_RETURN(
-          string, pname,
-          ReqIdent(*param, "GoogleSQL AST: function parameter without name"));
+    for (const Node* p : params->Children("FunctionParameter")) {
+      ASSIGN_OR_RETURN(string, pname,
+                       ReqIdentAst(*p, "function parameter without name"));
       udf.parameters.emplace_back(Lower(pname),
-                                  HasDetail(*param, "is_not_aggregate=true"));
+                                  HasDetail(*p, "is_not_aggregate=true"));
       const Node* def = FirstChildExcept(
-          *param,
+          *p,
           {"Identifier", "SimpleType", "ArrayType", "StructType", "RangeType",
            "MapType", "FunctionType", "TemplatedParameterType", "Location"});
       udf.default_values.push_back(def != nullptr ? CloneAstNode(*def)
@@ -2963,6 +2855,20 @@ Status RequireProtoFieldsPresent(const string& message_name,
   return Status::kSuccess;
 }
 
+Status ValidateProtoAssignments(
+    const string& message_name, const std::vector<ProtoFieldSchema>& fields,
+    const std::vector<std::pair<string, const Node*>>& assignments) {
+  std::set<string> assigned;
+  for (const auto& [name, expr_node] : assignments) {
+    assigned.insert(name);
+    if (const ProtoFieldSchema* field = FindProtoField(fields, name)) {
+      RETURN_IF_FAIL(
+          ValidateProtoFieldAssignment(message_name, *field, *expr_node));
+    }
+  }
+  return RequireProtoFieldsPresent(message_name, fields, assigned);
+}
+
 Status ValidateSelectAsProjections(
     const string& message_name,
     const std::vector<std::pair<string, const Node*>>& named,
@@ -2971,15 +2877,7 @@ Status ValidateSelectAsProjections(
   if (fields == nullptr) {
     return Status::kSuccess;
   }
-  std::set<string> assigned;
-  for (const auto& [name, expr_node] : named) {
-    assigned.insert(name);
-    if (const ProtoFieldSchema* field = FindProtoField(*fields, name)) {
-      RETURN_IF_FAIL(
-          ValidateProtoFieldAssignment(message_name, *field, *expr_node));
-    }
-  }
-  RETURN_IF_FAIL(RequireProtoFieldsPresent(message_name, *fields, assigned));
+  RETURN_IF_FAIL(ValidateProtoAssignments(message_name, *fields, named));
   for (size_t i = 0; i < named.size(); ++i) {
     const ProtoFieldSchema* field = FindProtoField(*fields, named[i].first);
     const string& kind = named[i].second->kind;
@@ -2987,19 +2885,125 @@ Status ValidateSelectAsProjections(
         kind == "IntLiteral" || !field->is_enum || field->repeated) {
       continue;
     }
-    ASSIGN_OR_RETURN(Expression, val, VisitExpression(*named[i].second));
+    ASSIGN_OR_RETURN(Expr, val, VisitExpression(*named[i].second));
     (*projections)[i] = NamedExpression(
         (*projections)[i].name,
         FunctionCallExp("$proto_enum_guard",
-                        {std::move(val),
-                         ConstantValueExp(Value(string(field->type_name)))}));
+                        {std::move(val), StrConst(string(field->type_name))}));
   }
   return Status::kSuccess;
 }
 
+StatusOr<StmtPtr> VisitCreateIndex(const Node& root) {
+  const auto paths = root.Children("PathExpression");
+  const auto* items = root.Child("IndexItemList");
+  if (paths.size() != 2 || items == nullptr || items->children.empty() ||
+      (!root.detail.empty() &&
+       !In(root.detail, {"UNIQUE", "SEARCH", "VECTOR"}))) {
+    return AstStatus("CREATE INDEX requires an ordinary column index");
+  }
+  for (const auto& child : root.children) {
+    if (!In(child->kind, {"PathExpression", "IndexItemList",
+                          "IndexStoringExpressionList"})) {
+      return AstStatus("unsupported CREATE INDEX clause " + child->kind);
+    }
+  }
+  // The dump omits IF NOT EXISTS / OR REPLACE; inspect the keyword prefix.
+  const string stmt_source = SliceSource(&root);
+  if (stmt_source.empty() || paths[0]->start < root.start ||
+      paths[0]->start - root.start > stmt_source.size()) {
+    return AstStatus("CREATE INDEX requires its SQL source");
+  }
+  const string header =
+      UpperCopy(stmt_source.substr(0, paths[0]->start - root.start));
+  StrVec words;
+  for (size_t i = 0; i < header.size();) {
+    if (std::isspace(static_cast<unsigned char>(header[i])) != 0) {
+      ++i;
+    } else if (header[i] == '#' || header.compare(i, 2, "--") == 0) {
+      const size_t end = header.find_first_of("\r\n", i + 1);
+      i = end == kNpos ? header.size() : end;
+    } else if (header.compare(i, 2, "/*") == 0) {
+      int depth = 1;
+      for (i += 2; i < header.size() && depth > 0;) {
+        if (header.compare(i, 2, "/*") == 0) {
+          ++depth;
+          i += 2;
+        } else if (header.compare(i, 2, "*/") == 0) {
+          --depth;
+          i += 2;
+        } else {
+          ++i;
+        }
+      }
+    } else {
+      const size_t begin = i;
+      while (i < header.size() &&
+             std::isalpha(static_cast<unsigned char>(header[i])) != 0) {
+        ++i;
+      }
+      if (i == begin) {
+        return AstStatus("unsupported CREATE INDEX modifier");
+      }
+      words.push_back(header.substr(begin, i - begin));
+    }
+  }
+  const bool unique = root.detail == "UNIQUE";
+  const bool search = root.detail == "SEARCH";
+  const bool vector = root.detail == "VECTOR";
+  StrVec expected = {"CREATE"};
+  if (!root.detail.empty()) {
+    expected.push_back(root.detail);
+  }
+  expected.emplace_back("INDEX");
+  const bool if_not_exists = words.size() == expected.size() + 3;
+  if (if_not_exists) {
+    expected.insert(expected.end(), {"IF", "NOT", "EXISTS"});
+  }
+  if (words != expected) {
+    return AstStatus(
+        "unsupported CREATE INDEX modifier (OR REPLACE is unavailable)");
+  }
+  auto col_name = [](const Node* path) -> StatusOr<string> {
+    if (path == nullptr || path->kind != "PathExpression" ||
+        path->children.size() != 1 || path->children[0]->kind != "Identifier") {
+      return AstStatus("CREATE INDEX supports plain column names only");
+    }
+    return Path(*path);
+  };
+  StrVec keys, storing;
+  keys.reserve(items->children.size());
+  for (const auto& item : items->children) {
+    if (item->kind != "OrderingExpression" || HasDetail(*item, "DESC") ||
+        item->children.size() != 1) {
+      return AstStatus("CREATE INDEX supports ascending keys only");
+    }
+    RETURN_IF_FAIL(PushFrom(col_name(item->Child("PathExpression")), &keys));
+  }
+  if (const auto* includes = root.Child("IndexStoringExpressionList")) {
+    storing.reserve(includes->children.size());
+    for (const auto& item : includes->children) {
+      RETURN_IF_FAIL(PushFrom(col_name(item.get()), &storing));
+    }
+  }
+  if ((search || vector) && (keys.size() != 1 || !storing.empty())) {
+    return AstStatus(string("CREATE ") + (search ? "SEARCH" : "VECTOR") +
+                     " INDEX supports exactly one column");
+  }
+  ASSIGN_OR_RETURN(string, name, Path(*paths[0]));
+  ASSIGN_OR_RETURN(string, table, Path(*paths[1]));
+  auto stmt = std::make_unique<CreateIndexStatement>(
+      std::move(name), std::move(table), std::move(keys), std::move(storing),
+      unique, if_not_exists, search);
+  if (vector) {
+    stmt->SetVector(true);
+  }
+  return stmt;
+}
+
 template <typename Stmt>
 StatusOr<StmtPtr> VisitDropByPath(const Node& root, const char* err_msg) {
-  ASSIGN_OR_RETURN(string, name, ReqPath(root, err_msg));
+  ASSIGN_OR_RETURN(string, name, ReqPathAst(root, err_msg));
   return std::make_unique<Stmt>(std::move(name),
                                 HasDetail(root, "is_if_exists"));
 }
@@ -3010,52 +3014,37 @@ StatusOr<Expression> BuildNewConstructor(const Node& node) {
   ASSIGN_OR_RETURN(string, message_name, ConstructorTypeFullName(node));
   const auto* fields =
       message_name.empty() ? nullptr : FindProtoMessageFields(message_name);
-  std::set<string> assigned;
-  for (const auto& child : node.children) {
-    if (child->kind != "NewConstructorArg" || child->children.size() < 2) {
+  ASSIGN_OR_RETURN(string, raw_type, ConstructorTypeFullName(node, true));
+  std::vector<std::pair<string, const Node*>> assignments;
+  ExprVec args{StrConst(StripBackticksAndCollapseSpaces(raw_type))};
+  for (const auto& c : node.children) {
+    if (c->kind != "NewConstructorArg" || c->children.size() < 2) {
       continue;
     }
-    ASSIGN_OR_RETURN(string, field_name, Identifier(*child->children[1]));
-    if (field_name.empty()) {
-      continue;
+    const Node& vn = *c->children[0];
+    const Node& nn = *c->children[1];
+    ASSIGN_OR_RETURN(string, fn, Identifier(nn));
+    if (fields != nullptr && !fn.empty()) {
+      assignments.emplace_back(fn, &vn);
     }
-    assigned.insert(field_name);
-    if (fields != nullptr) {
-      if (const ProtoFieldSchema* field = FindProtoField(*fields, field_name)) {
-        RETURN_IF_FAIL(ValidateProtoFieldAssignment(message_name, *field,
-                                                    *child->children[0]));
-      }
+    if (fn.empty()) {
+      RETURN_IF_FAIL(SetFrom(Path(nn), &fn));
     }
+    if (!fn.empty() && fn.front() != '[' && fn.find('.') != kNpos) {
+      fn.insert(fn.begin(), '[');
+      fn.push_back(']');
+    }
+    args.push_back(vn.kind == "BooleanLiteral"
+                       ? BoolLiteralStringExpr(vn.detail)
+                       : Expr{});
+    if (!args.back()) {
+      RETURN_IF_FAIL(SetFrom(VisitExpression(vn), &args.back()));
+    }
+    args.push_back(StrConst(std::move(fn)));
   }
   if (fields != nullptr) {
-    RETURN_IF_FAIL(RequireProtoFieldsPresent(message_name, *fields, assigned));
-  }
-  ASSIGN_OR_RETURN(string, raw_type,
-                   ConstructorTypeFullName(node, /*prefer_direct_path=*/true));
-  ExprVec args;
-  args.emplace_back(
-      ConstantValueExp(Value(StripBackticksAndCollapseSpaces(raw_type))));
-  for (const auto& child : node.children) {
-    if (child->kind != "NewConstructorArg" || child->children.size() < 2) {
-      continue;
-    }
-    const Node& value_node = *child->children[0];
-    const Node& name_node = *child->children[1];
-    ASSIGN_OR_RETURN(string, field_name, Identifier(name_node));
-    if (field_name.empty()) {
-      RETURN_IF_FAIL(SetFrom(Path(name_node), &field_name));
-    }
-    if (!field_name.empty() && field_name.front() != '[' &&
-        field_name.find('.') != kNpos) {
-      field_name.insert(field_name.begin(), '[');
-      field_name.push_back(']');
-    }
-    if (value_node.kind == "BooleanLiteral") {
-      args.push_back(BoolLiteralStringExpr(value_node.detail));
-    } else {
-      RETURN_IF_FAIL(PushFrom(VisitExpression(value_node), &args));
-    }
-    args.emplace_back(ConstantValueExp(Value(std::move(field_name))));
+    RETURN_IF_FAIL(
+        ValidateProtoAssignments(message_name, *fields, assignments));
   }
   return FunctionCallExp("__proto_new", std::move(args));
 }
@@ -3152,214 +3141,89 @@ StatusOr<StmtPtr> GoogleSqlAstVisitor::Visit(const Node& root, SV source) {
     return AstErr("hinted statement without body");
   }
   if (root.kind == "QueryStatement") {
-    ASSIGN_OR_RETURN(const Node*, query,
-                     ReqChild(root, "Query", "GoogleSQL AST: missing query"));
-    ASSIGN_OR_RETURN(SelectPtr, statement, VisitQuery(*query));
-    if (const Node* lock_mode = query->Child("LockMode")) {
-      if (!Contains(UpperCopy(SliceSource(lock_mode)), "UPDATE")) {
+    ASSIGN_OR_RETURN(const Node*, q,
+                     ReqChildAst(root, "Query", "missing query"));
+    ASSIGN_OR_RETURN(SelectPtr, stmt, VisitQuery(*q));
+    if (const Node* lm = q->Child("LockMode")) {
+      if (!Contains(UpperCopy(SliceSource(lm)), "UPDATE")) {
         return AstErr("unsupported LockMode (only FOR UPDATE exists)");
       }
-      statement->SetForUpdate(true);
+      stmt->SetForUpdate(true);
     }
-    return std::make_unique<SelectStatement>(*statement);
+    return std::make_unique<SelectStatement>(*stmt);
   }
   if (root.kind == "CreateConstantStatement") {
-    ASSIGN_OR_RETURN(string, const_name,
-                     ReqPath(root, "GoogleSQL AST: bad CREATE CONSTANT"));
-    const Node* val_node =
-        FirstChildExcept(root, {"PathExpression", "Location"});
-    if (val_node == nullptr) {
+    ASSIGN_OR_RETURN(string, cname, ReqPathAst(root, "bad CREATE CONSTANT"));
+    const Node* vn = FirstChildExcept(root, {"PathExpression", "Location"});
+    if (vn == nullptr) {
       return AstErr("CREATE CONSTANT is missing its value expression");
     }
-    ASSIGN_OR_RETURN(Expression, expr, VisitExpression(*val_node));
-    string const_val;
-    Expression pending_entry;
+    ASSIGN_OR_RETURN(Expression, expr, VisitExpression(*vn));
+    string cval;
+    Expression entry;
     if (StatusOr<Value> v_or = expr->TryEvaluate(Row(), Schema());
         v_or.HasValue()) {
       Value v = v_or.MoveValue();
-      const_val = v.type == ValueType::kVarChar ? string(v.value.varchar_value)
-                                                : v.AsString();
-      pending_entry = ConstantValueExp(Value(std::move(v)));
-    } else if (val_node->kind == "StringLiteral") {
-      RETURN_IF_FAIL(SetFrom(DecodeString(*val_node), &const_val));
-      pending_entry = ConstantValueExp(Value(string(const_val)));
+      cval = v.type == ValueType::kVarChar ? string(v.value.varchar_value)
+                                           : v.AsString();
+      entry = ConstantValueExp(Value(std::move(v)));
+    } else if (vn->kind == "StringLiteral") {
+      RETURN_IF_FAIL(SetFrom(DecodeString(*vn), &cval));
+      entry = ConstantValueExp(Value(string(cval)));
     } else {
-      pending_entry = std::move(expr);
+      entry = std::move(expr);
     }
-    NamedVec proj{NamedExpression("constant",
-                                  ConstantValueExp(Value(string(const_name))))};
-    string const_key = Lower(const_name);
+    NamedVec proj{
+        NamedExpression("constant", ConstantValueExp(Value(string(cname))))};
+    string key = Lower(cname);
     return std::make_unique<CreateObjectStatement>(
         StatementType::kCreateConstant,
-        [key = std::move(const_key), entry = std::move(pending_entry),
-         name = std::move(const_name), val = std::move(const_val)]() mutable {
+        [key = std::move(key), entry = std::move(entry), nm = std::move(cname),
+         val = std::move(cval)]() mutable {
           SessionConstantExpressions()[key] = std::move(entry);
-          SetSessionConstant(name, val);
+          SetSessionConstant(nm, val);
           return Status::kSuccess;
         },
         std::move(proj));
   }
   using VisitFn = StatusOr<StmtPtr> (*)(const Node&);
-  static constexpr std::array<std::pair<SV, VisitFn>, 8> kDispatch = {{
+  static constexpr std::array<std::pair<SV, VisitFn>, 9> kDispatch = {{
       {"CreateTableStatement", VisitCreate},
       {"CreateFunctionStatement", VisitCreateFunction},
       {"CreateTableFunctionStatement", VisitCreateFunction},
+      {"CreateIndexStatement", VisitCreateIndex},
       {"InsertStatement", VisitInsert},
       {"UpdateStatement", VisitUpdate},
       {"DeleteStatement", VisitDelete},
       {"MergeStatement", VisitMerge},
       {"AlterTableStatement", VisitAlterTable},
   }};
-  for (const auto& [kind, fn] : kDispatch) {
-    if (root.kind == kind) {
-      return fn(root);
-    }
-  }
-  if (root.kind == "CreateIndexStatement") {
-    const auto paths = root.Children("PathExpression");
-    const auto* items = root.Child("IndexItemList");
-    if (paths.size() != 2 || items == nullptr || items->children.empty() ||
-        (!root.detail.empty() && root.detail != "UNIQUE" &&
-         root.detail != "SEARCH" && root.detail != "VECTOR")) {
-      return AstStatus("CREATE INDEX requires an ordinary column index");
-    }
-    for (const auto& child : root.children) {
-      if (child->kind != "PathExpression" && child->kind != "IndexItemList" &&
-          child->kind != "IndexStoringExpressionList") {
-        return AstStatus("unsupported CREATE INDEX clause " + child->kind);
-      }
-    }
-    // The dump omits IF NOT EXISTS / OR REPLACE; inspect the keyword prefix.
-    const string stmt_source = SliceSource(&root);
-    if (stmt_source.empty() || paths[0]->start < root.start ||
-        paths[0]->start - root.start > stmt_source.size()) {
-      return AstStatus("CREATE INDEX requires its SQL source");
-    }
-    const string header =
-        UpperCopy(stmt_source.substr(0, paths[0]->start - root.start));
-    StrVec words;
-    for (size_t i = 0; i < header.size();) {
-      if (std::isspace(static_cast<unsigned char>(header[i])) != 0) {
-        ++i;
-      } else if (header[i] == '#' || header.compare(i, 2, "--") == 0) {
-        const size_t end = header.find_first_of("\r\n", i + 1);
-        i = end == kNpos ? header.size() : end;
-      } else if (header.compare(i, 2, "/*") == 0) {
-        int depth = 1;
-        i += 2;
-        while (i < header.size() && depth > 0) {
-          if (header.compare(i, 2, "/*") == 0) {
-            ++depth;
-            i += 2;
-          } else if (header.compare(i, 2, "*/") == 0) {
-            --depth;
-            i += 2;
-          } else {
-            ++i;
-          }
-        }
-      } else {
-        const size_t begin = i;
-        while (i < header.size() &&
-               std::isalpha(static_cast<unsigned char>(header[i])) != 0) {
-          ++i;
-        }
-        if (i == begin) {
-          return AstStatus("unsupported CREATE INDEX modifier");
-        }
-        words.push_back(header.substr(begin, i - begin));
-      }
-    }
-    const bool unique = root.detail == "UNIQUE";
-    const bool search = root.detail == "SEARCH";
-    const bool vector = root.detail == "VECTOR";
-    StrVec expected = {"CREATE"};
-    if (!root.detail.empty()) {
-      expected.push_back(root.detail);
-    }
-    expected.emplace_back("INDEX");
-    const bool if_not_exists = words.size() == expected.size() + 3;
-    if (if_not_exists) {
-      expected.insert(expected.end(), {"IF", "NOT", "EXISTS"});
-    }
-    if (words != expected) {
-      return AstStatus(
-          "unsupported CREATE INDEX modifier (OR REPLACE is unavailable)");
-    }
-    const auto column_name = [](const Node* path) -> StatusOr<string> {
-      if (path == nullptr || path->kind != "PathExpression" ||
-          path->children.size() != 1 ||
-          path->children[0]->kind != "Identifier") {
-        return AstStatus("CREATE INDEX supports plain column names only");
-      }
-      return Path(*path);
-    };
-    StrVec keys, storing;
-    keys.reserve(items->children.size());
-    for (const auto& item : items->children) {
-      if (item->kind != "OrderingExpression" || HasDetail(*item, "DESC") ||
-          item->children.size() != 1) {
-        return AstStatus("CREATE INDEX supports ascending keys only");
-      }
-      RETURN_IF_FAIL(
-          PushFrom(column_name(item->Child("PathExpression")), &keys));
-    }
-    if (const auto* includes = root.Child("IndexStoringExpressionList")) {
-      storing.reserve(includes->children.size());
-      for (const auto& item : includes->children) {
-        RETURN_IF_FAIL(PushFrom(column_name(item.get()), &storing));
-      }
-    }
-    if ((search || vector) && (keys.size() != 1 || !storing.empty())) {
-      return AstStatus(string("CREATE ") + (search ? "SEARCH" : "VECTOR") +
-                       " INDEX supports exactly one column");
-    }
-    ASSIGN_OR_RETURN(string, name, Path(*paths[0]));
-    ASSIGN_OR_RETURN(string, table, Path(*paths[1]));
-    auto stmt = std::make_unique<CreateIndexStatement>(
-        std::move(name), std::move(table), std::move(keys), std::move(storing),
-        unique, if_not_exists, search);
-    if (vector) {
-      stmt->SetVector(true);
-    }
-    return stmt;
+  if (auto fn = Lookup(kDispatch, SV(root.kind))) {
+    return (*fn)(root);
   }
   if (root.kind == "CreateViewStatement" ||
       root.kind == "CreateMaterializedViewStatement") {
-    const bool is_mat = root.kind == "CreateMaterializedViewStatement";
+    const bool mat = root.kind == "CreateMaterializedViewStatement";
     const Node* path = root.Child("PathExpression");
     const Node* query = root.Child("Query");
     if (path == nullptr || query == nullptr) {
-      return AstStatus(is_mat ? "GoogleSQL AST: bad CREATE MATERIALIZED VIEW"
-                              : "GoogleSQL AST: bad CREATE VIEW");
+      return AstErr(mat ? "bad CREATE MATERIALIZED VIEW" : "bad CREATE VIEW");
     }
-    const bool if_not_exists = HasDetail(root, "is_if_not_exists");
-    if (is_mat) {
-      ASSIGN_OR_RETURN(SelectPtr, body, VisitQuery(*query));
-      ASSIGN_OR_RETURN(string, name, Path(*path));
-      return std::make_unique<CreateMaterializedViewStatement>(
-          std::move(name), if_not_exists, std::move(body), SliceSource(query));
-    }
+    const bool ine = HasDetail(root, "is_if_not_exists");
     ASSIGN_OR_RETURN(string, name, Path(*path));
     ASSIGN_OR_RETURN(SelectPtr, body, VisitQuery(*query));
-    static_cast<void>(body);
+    if (mat) {
+      return std::make_unique<CreateMaterializedViewStatement>(
+          std::move(name), ine, std::move(body), SliceSource(query));
+    }
     return std::make_unique<CreateViewStatement>(
         std::move(name), HasDetail(root, "is_or_replace"), SliceSource(query),
-        if_not_exists, HasDetail(root, "is_temp"));
+        ine, HasDetail(root, "is_temp"));
   }
   if (root.kind == "TruncateStatement") {
-    ASSIGN_OR_RETURN(string, table,
-                     ReqPath(root, "GoogleSQL AST: bad TRUNCATE"));
+    ASSIGN_OR_RETURN(string, table, ReqPathAst(root, "bad TRUNCATE"));
     return std::make_unique<DeleteStatement>(std::move(table),
                                              ConstantValueExp(Value(true)));
-  }
-  if (root.kind == "DropMaterializedViewStatement") {
-    return VisitDropByPath<DropMaterializedViewStatement>(
-        root, "GoogleSQL AST: bad DROP MATERIALIZED VIEW");
-  }
-  if (root.kind == "DropStatement INDEX") {
-    return VisitDropByPath<DropIndexStatement>(root,
-                                               "GoogleSQL AST: bad DROP INDEX");
   }
   if (root.kind == "DropSearchIndexStatement" ||
       root.kind == "DropVectorIndexStatement") {
@@ -3373,12 +3237,18 @@ StatusOr<StmtPtr> GoogleSqlAstVisitor::Visit(const Node& root, SV source) {
                                                 HasDetail(root, "is_if_exists"),
                                                 std::move(tbl_name));
   }
+  if (root.kind == "DropMaterializedViewStatement") {
+    return VisitDropByPath<DropMaterializedViewStatement>(
+        root, "bad DROP MATERIALIZED VIEW");
+  }
+  if (root.kind == "DropStatement INDEX") {
+    return VisitDropByPath<DropIndexStatement>(root, "bad DROP INDEX");
+  }
   if (root.kind == "DropStatement VIEW") {
-    return VisitDropByPath<DropViewStatement>(root,
-                                              "GoogleSQL AST: bad DROP VIEW");
+    return VisitDropByPath<DropViewStatement>(root, "bad DROP VIEW");
   }
   if (root.kind == "DropStatement" || root.kind == "DropStatement TABLE") {
-    return VisitDropByPath<DropTableStatement>(root, "GoogleSQL AST: bad DROP");
+    return VisitDropByPath<DropTableStatement>(root, "bad DROP");
   }
   return AstErr("unsupported statement " + root.kind);
 }

@@ -11,11 +11,8 @@
 
 namespace tinylamb::relational_detail {
 
-// Peer rule for a working-table row: the same DISTINCT/GROUP BY rule as
-// `CanonicalDistinctValue` (every NaN is one peer, -0.0 equals +0.0, a
-// case-insensitive VARCHAR pair matches once folded, NULL equals NULL), so a
-// recursive UNION DISTINCT and a top-level DISTINCT agree on which rows are
-// duplicates.
+// Peer rule matching `CanonicalDistinctValue` / DISTINCT (NaN == NaN, -0 == +0,
+// collated CI VARCHAR folds, NULL == NULL).
 struct WorkTableRowEqual {
   bool operator()(const Row& left, const Row& right) const;
 };
@@ -33,26 +30,11 @@ struct WorkTableIndexCounters {
 };
 WorkTableIndexCounters& WorkTableIndexStats();
 
-// Hash index over a recursive CTE's working table.
-//
-// UNION (DISTINCT) recursion drops a produced row when an earlier round
-// already produced it.  The loop used to answer that with a linear scan over
-// every row seen so far, i.e. quadratic in the working table (a 320k-row
-// recursion spent minutes there).  The index answers it with one lookup and
-// keeps the same peer rule as DISTINCT.
-//
-// This is deliberately not a join access path.  The CTE name is bound to the
-// previous round's *delta* (BigQuery's working-table contract), so each round
-// hashes that delta inside the join operator anyway, and the recursive term
-// must never read the accumulated table.  What the loop itself needs to index
-// is "which rows are new", and that is this structure.
+// Hash index over a recursive CTE's working table (not a join path: the CTE
+// binds to the previous round's delta and UNION DISTINCT deduplicates here).
 class WorkTableIndex {
  public:
-  // `count_stats` accumulates insert/duplicate counts locally and publishes
-  // them to `WorkTableIndexStats()` on FlushStats() / destruction (avoiding
-  // per-row global atomic contention across concurrent queries).  The
-  // recursive loop turns it on so tests can prove the loop consults the index;
-  // a top-level DISTINCT (same class, hot path) leaves it off.
+  // `count_stats` buffers counts locally and publishes on FlushStats()/dtor.
   explicit WorkTableIndex(bool count_stats = false)
       : count_stats_(count_stats) {}
   WorkTableIndex(const WorkTableIndex&) = delete;

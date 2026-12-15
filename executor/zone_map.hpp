@@ -169,6 +169,11 @@ class ZoneMap {
   [[nodiscard]] size_t ValueCount() const { return value_count_; }
 
  private:
+  void InvalidateEnvelope();
+  template <typename T, typename LessFn, typename UpdateFn>
+  void AddTypedRange(ValueType vt, size_t count, const T& mn, const T& mx,
+                     LessFn&& less, UpdateFn&& update_extremum);
+
   std::optional<Value> minimum_;
   std::optional<Value> maximum_;
   size_t null_count_{0};

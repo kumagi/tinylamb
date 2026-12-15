@@ -34,73 +34,90 @@
 namespace tinylamb {
 
 namespace {
+namespace rg = std::ranges;
+using TT = TypeTag;
+using VT = ValueType;
+using CN = ColumnName;
+using NE = NamedExpression;
+using Expr = Expression;
+using SV = std::string_view;
+using Str = std::string;
+constexpr auto& IdEq = IdentifierEquals;
+Str Low(SV s) { return AsciiToLower(s); }
 
 struct RewriteScope {
-  std::unordered_set<std::string> relations;
-  std::unordered_map<std::string, std::string> col_table_map;
-  std::unordered_map<std::string, ValueType> col_types;
-  std::unordered_set<std::string> ambiguous;
-  std::vector<ColumnName> all_cols;
-  std::unordered_set<std::string> proto_value_relations;
-  std::unordered_map<std::string, std::string> expandable_proto_types;
-  std::string* ambiguous_out{nullptr};
+  std::unordered_set<Str> relations;
+  std::unordered_map<Str, Str> col_table_map;
+  std::unordered_map<Str, VT> col_types;
+  std::unordered_set<Str> ambiguous;
+  std::vector<CN> all_cols;
+  std::unordered_set<Str> proto_value_relations;
+  std::unordered_map<Str, Str> expandable_proto_types;
+  Str* ambiguous_out{nullptr};
 
   [[nodiscard]] bool ExpandProto() const noexcept {
     return !expandable_proto_types.empty();
   }
 };
 
-auto FindRelation(const std::unordered_set<std::string>& relations,
-                  const std::string& name) {
-  if (const auto exact = relations.find(name); exact != relations.end()) {
+auto FindRelation(const std::unordered_set<Str>& rels, const Str& name) {
+  if (const auto exact = rels.find(name); exact != rels.end()) {
     return exact;
   }
-  return std::ranges::find_if(relations, [&](const std::string& r) {
-    return IdentifierEquals(r, name);
-  });
+  return rg::find_if(rels, [&](const Str& r) { return IdEq(r, name); });
 }
 
-bool CanBindFieldPathBase(std::string_view column, const RewriteScope& sc) {
-  const std::string lower = AsciiToLower(column);
+bool CanBindFieldPathBase(SV column, const RewriteScope& sc) {
+  const Str lower = Low(column);
   if (sc.ambiguous.contains(lower)) {
     return false;
   }
   const auto it = sc.col_types.find(lower);
   return it != sc.col_types.end() &&
-         (it->second == ValueType::kVarChar ||
-          it->second == ValueType::kStruct || it->second == ValueType::kNull);
+         (it->second == VT::kVarChar || it->second == VT::kStruct ||
+          it->second == VT::kNull);
 }
 
-Expression MakeGetFieldSafe(Expression base, std::string_view field) {
+Expr MakeGetFieldSafe(Expr base, SV field) {
   return FunctionCallExp(
       "__get_field_safe",
-      {std::move(base), ConstantValueExp(Value(std::string(field)))});
+      {std::move(base), ConstantValueExp(Value(Str(field)))});
 }
 
-Expression ChainFieldReads(Expression current, std::string_view path,
-                           bool skip_empty = false) {
+Expr ChainFieldReads(Expr cur, SV path, bool skip_empty = false) {
   while (!path.empty()) {
     const size_t dot = path.find('.');
-    const std::string_view part =
-        dot == std::string_view::npos ? path : path.substr(0, dot);
+    const SV part = dot == SV::npos ? path : path.substr(0, dot);
     if (!skip_empty || !part.empty()) {
-      current = MakeGetFieldSafe(std::move(current), part);
+      cur = MakeGetFieldSafe(std::move(cur), part);
     }
-    if (dot == std::string_view::npos) {
+    if (dot == SV::npos) {
       break;
     }
     path.remove_prefix(dot + 1);
   }
-  return current;
+  return cur;
 }
 
-Expression MakeWholeRowStruct(const std::vector<ColumnName>& all_cols,
-                              std::string_view rel) {
-  std::vector<Expression> args;
+Expr BindColPath(const RewriteScope& sc, SV base, SV tail,
+                 bool skip_empty = false) {
+  if (!CanBindFieldPathBase(base, sc)) {
+    return nullptr;
+  }
+  const auto it = sc.col_table_map.find(Low(base));
+  if (it == sc.col_table_map.end()) {
+    return nullptr;
+  }
+  return ChainFieldReads(ColumnValueExp(CN(it->second, base)), tail,
+                         skip_empty);
+}
+
+Expr MakeWholeRowStruct(const std::vector<CN>& all_cols, SV rel) {
+  std::vector<Expr> args;
   args.reserve(all_cols.size() * 2);
-  for (const ColumnName& col : all_cols) {
-    if (IdentifierEquals(col.schema, rel)) {
-      args.push_back(ConstantValueExp(Value(std::string(col.name))));
+  for (const CN& col : all_cols) {
+    if (IdEq(col.schema, rel)) {
+      args.push_back(ConstantValueExp(Value(Str(col.name))));
       args.push_back(ColumnValueExp(col));
     }
   }
@@ -108,23 +125,22 @@ Expression MakeWholeRowStruct(const std::vector<ColumnName>& all_cols,
 }
 
 template <typename MapFn>
-Expression RebuildAggregate(const AggregateExpression& agg, MapFn&& map_sub,
-                            const bool* changed, bool map_having = true) {
-  Expression child = map_sub(agg.Child());
-  Expression wf = map_sub(agg.WhereFilter());
-  Expression hc =
-      map_having ? map_sub(agg.HavingCondition()) : agg.HavingCondition();
-  Expression sec = map_sub(agg.SecondaryArg());
-  std::vector<WindowOrderTerm> order = agg.InnerOrderBy();
+Expr RebuildAggregate(const AggregateExpression& agg, MapFn&& map_sub,
+                      const bool* changed, bool map_having = true) {
+  Expr child = map_sub(agg.Child());
+  Expr wf = map_sub(agg.WhereFilter());
+  Expr hc = map_having ? map_sub(agg.HavingCondition()) : agg.HavingCondition();
+  Expr sec = map_sub(agg.SecondaryArg());
+  auto order = agg.InnerOrderBy();
   for (WindowOrderTerm& t : order) {
     t.expression = map_sub(t.expression);
   }
-  std::vector<Expression> trailing = agg.TrailingArgs();
-  for (Expression& a : trailing) {
+  auto trailing = agg.TrailingArgs();
+  for (Expr& a : trailing) {
     a = map_sub(a);
   }
-  std::vector<Expression> group_by = agg.InnerGroupBy();
-  for (Expression& g : group_by) {
+  auto group_by = agg.InnerGroupBy();
+  for (Expr& g : group_by) {
     g = map_sub(g);
   }
   if (!*changed) {
@@ -139,9 +155,7 @@ Expression RebuildAggregate(const AggregateExpression& agg, MapFn&& map_sub,
   if (!order.empty()) {
     fresh->SetInnerOrderBy(std::move(order));
   }
-  if (agg.InnerLimit().has_value()) {
-    fresh->SetInnerLimit(agg.InnerLimit());
-  }
+  fresh->SetInnerLimit(agg.InnerLimit());
   if (sec) {
     fresh->SetSecondaryArg(std::move(sec));
   }
@@ -161,38 +175,36 @@ Expression RebuildAggregate(const AggregateExpression& agg, MapFn&& map_sub,
 }
 
 template <typename LeafFn, typename SkipFn>
-Expression RewriteTreeWithAggs(const Expression& expr, const SkipFn& skip,
-                               const LeafFn& leaf) {
+Expr RewriteTreeWithAggs(const Expr& expr, const SkipFn& skip,
+                         const LeafFn& leaf) {
   if (!expr || skip(expr)) {
     return expr;
   }
-  if (expr->Type() == TypeTag::kColumnValue) {
-    Expression mapped = leaf(expr->AsColumnValue().GetColumnName());
+  if (expr->Type() == TT::kColumnValue) {
+    Expr mapped = leaf(expr->AsColumnValue().GetColumnName());
     return mapped ? mapped : expr;
   }
-  if (expr->Type() == TypeTag::kAggregateExp) {
+  if (expr->Type() == TT::kAggregateExp) {
     bool changed = false;
-    auto map_sub = [&](const Expression& sub) -> Expression {
+    auto map_sub = [&](const Expr& sub) -> Expr {
       if (!sub) {
         return sub;
       }
-      Expression mapped = RewriteTreeWithAggs(sub, skip, leaf);
-      if (mapped.get() != sub.get()) {
-        changed = true;
-      }
+      Expr mapped = RewriteTreeWithAggs(sub, skip, leaf);
+      changed |= mapped.get() != sub.get();
       return mapped;
     };
-    Expression rebuilt =
+    Expr rebuilt =
         RebuildAggregate(expr->AsAggregateExpression(), map_sub, &changed);
     return rebuilt ? rebuilt : expr;
   }
-  std::vector<Expression> children = ExpressionChildren(expr);
+  auto children = ExpressionChildren(expr);
   bool changed = false;
-  for (Expression& child : children) {
+  for (Expr& child : children) {
     if (!child) {
       continue;
     }
-    Expression mapped = RewriteTreeWithAggs(child, skip, leaf);
+    Expr mapped = RewriteTreeWithAggs(child, skip, leaf);
     if (mapped.get() != child.get()) {
       changed = true;
       child = std::move(mapped);
@@ -201,35 +213,30 @@ Expression RewriteTreeWithAggs(const Expression& expr, const SkipFn& skip,
   return changed ? WithExpressionChildren(expr, std::move(children)) : expr;
 }
 
-// Rewrites dotted column-qualified and proto-value-table field references into
-// chained __get_field_safe calls over the base column.
-Expression BindColumnQualifiedFieldReads(const Expression& expr,
-                                         const RewriteScope& sc) {
-  const auto skip = [&](const Expression& e) {
-    if (e->Type() != TypeTag::kFunctionCallExp ||
+Expr BindColumnQualifiedFieldReads(const Expr& expr, const RewriteScope& sc) {
+  const auto skip = [&](const Expr& e) {
+    if (e->Type() != TT::kFunctionCallExp ||
         e->AsFunctionCallExpression().FuncName() != "__get_field_safe") {
       return false;
     }
     const auto& args = e->AsFunctionCallExpression().Args();
-    return !args.empty() && args[0] &&
-           args[0]->Type() == TypeTag::kColumnValue &&
+    return !args.empty() && args[0] && args[0]->Type() == TT::kColumnValue &&
            FindRelation(sc.proto_value_relations,
                         args[0]->AsColumnValue().GetColumnName().schema) !=
                sc.proto_value_relations.end();
   };
-  const auto leaf = [&](const ColumnName& name) -> Expression {
+  return RewriteTreeWithAggs(expr, skip, [&](const CN& name) -> Expr {
     if (name.schema.empty() || name.name.empty() || name.name == "*") {
       return nullptr;
     }
     if (FindRelation(sc.relations, name.schema) != sc.relations.end()) {
-      const auto proto_rel =
-          FindRelation(sc.proto_value_relations, name.schema);
-      if (proto_rel == sc.proto_value_relations.end()) {
+      const auto pr = FindRelation(sc.proto_value_relations, name.schema);
+      if (pr == sc.proto_value_relations.end()) {
         return nullptr;
       }
-      std::string only_col;
+      Str only_col;
       for (const auto& [col, rel] : sc.col_table_map) {
-        if (!IdentifierEquals(rel, name.schema)) {
+        if (!IdEq(rel, name.schema)) {
           continue;
         }
         if (!only_col.empty()) {
@@ -237,113 +244,89 @@ Expression BindColumnQualifiedFieldReads(const Expression& expr,
         }
         only_col = col;
       }
-      if (only_col.empty() || IdentifierEquals(name.name, only_col)) {
+      if (only_col.empty() || IdEq(name.name, only_col)) {
         return nullptr;
       }
-      return ChainFieldReads(ColumnValueExp(ColumnName(*proto_rel, only_col)),
-                             name.name);
+      return ChainFieldReads(ColumnValueExp(CN(*pr, only_col)), name.name);
     }
     const size_t dot = name.schema.find('.');
-    const std::string head =
-        dot == std::string::npos ? name.schema : name.schema.substr(0, dot);
-    if (!CanBindFieldPathBase(head, sc)) {
-      return nullptr;
-    }
-    const auto it = sc.col_table_map.find(AsciiToLower(head));
-    if (it == sc.col_table_map.end()) {
-      return nullptr;
-    }
-    Expression cur = ColumnValueExp(ColumnName(it->second, head));
-    if (dot != std::string::npos) {
-      cur = ChainFieldReads(std::move(cur),
-                            std::string_view(name.schema).substr(dot + 1),
-                            /*skip_empty=*/true);
-    }
-    return ChainFieldReads(std::move(cur), name.name, /*skip_empty=*/true);
-  };
-  return RewriteTreeWithAggs(expr, skip, leaf);
+    const Str head =
+        dot == Str::npos ? name.schema : name.schema.substr(0, dot);
+    Expr cur = BindColPath(
+        sc, head, dot == Str::npos ? SV{} : SV(name.schema).substr(dot + 1),
+        true);
+    return cur ? ChainFieldReads(std::move(cur), name.name, true) : nullptr;
+  });
 }
 
-Expression BindFieldPaths(const Expression& exp, const RewriteScope& sc) {
+Expr BindFieldPaths(const Expr& exp, const RewriteScope& sc) {
   return RewriteTreeWithAggs(
-      exp, [](const Expression&) { return false; },
-      [&](const ColumnName& name) -> Expression {
+      exp, [](const Expr&) { return false; },
+      [&](const CN& name) -> Expr {
         if (name.schema.empty() || name.name.empty() || name.name == "*" ||
-            FindRelation(sc.relations, name.schema) != sc.relations.end() ||
-            !CanBindFieldPathBase(name.schema, sc)) {
+            FindRelation(sc.relations, name.schema) != sc.relations.end()) {
           return nullptr;
         }
-        const auto it = sc.col_table_map.find(AsciiToLower(name.schema));
-        if (it == sc.col_table_map.end()) {
-          return nullptr;
-        }
-        return ChainFieldReads(
-            ColumnValueExp(ColumnName(it->second, name.schema)), name.name);
+        return BindColPath(sc, name.schema, name.name);
       });
 }
 
-// Single-level SELECT-list alias inlining for QUALIFY; base columns win.
-Expression InlineSelectAliases(
-    const Expression& expression,
-    const std::unordered_map<std::string, Expression>& aliases,
-    const std::unordered_map<std::string, std::string>& col_table_map) {
-  if (!expression || expression->Type() == TypeTag::kQueryExp) {
-    return expression;
+Expr InlineSelectAliases(const Expr& expr,
+                         const std::unordered_map<Str, Expr>& aliases,
+                         const std::unordered_map<Str, Str>& col_table_map) {
+  if (!expr || expr->Type() == TT::kQueryExp) {
+    return expr;
   }
-  if (expression->Type() == TypeTag::kColumnValue) {
-    const ColumnName& name = expression->AsColumnValue().GetColumnName();
+  if (expr->Type() == TT::kColumnValue) {
+    const CN& name = expr->AsColumnValue().GetColumnName();
     if (!name.schema.empty() || name.name == "*") {
-      return expression;
+      return expr;
     }
-    const std::string lower = AsciiToLower(name.name);
+    const Str lower = Low(name.name);
     if (col_table_map.contains(lower)) {
-      return expression;
+      return expr;
     }
     const auto found = aliases.find(lower);
-    return found != aliases.end() ? found->second : expression;
+    return found != aliases.end() ? found->second : expr;
   }
-  std::vector<Expression> children = ExpressionChildren(expression);
+  auto children = ExpressionChildren(expr);
   bool changed = false;
-  for (Expression& child : children) {
+  for (Expr& child : children) {
     if (!child) {
       continue;
     }
-    Expression mapped = InlineSelectAliases(child, aliases, col_table_map);
+    Expr mapped = InlineSelectAliases(child, aliases, col_table_map);
     if (mapped != child) {
       changed = true;
       child = std::move(mapped);
     }
   }
-  return changed ? WithExpressionChildren(expression, std::move(children))
-                 : expression;
+  return changed ? WithExpressionChildren(expr, std::move(children)) : expr;
 }
 
 const std::vector<ProtoFieldSchema>* ExpandableProtoFieldsFor(
-    const std::string& proto_type_name) {
+    const Str& proto_type_name) {
   if (proto_type_name.empty()) {
     return nullptr;
   }
   const auto* fields = FindProtoMessageFields(proto_type_name);
-  if (fields == nullptr || fields->empty() ||
-      std::ranges::any_of(*fields, &ProtoFieldSchema::is_message)) {
-    return nullptr;
-  }
-  return fields;
+  return (fields == nullptr || fields->empty() ||
+          rg::any_of(*fields, &ProtoFieldSchema::is_message))
+             ? nullptr
+             : fields;
 }
 
-std::string LookupExpandedProtoTypeForRelation(
-    std::string_view relation,
-    const std::unordered_map<std::string, std::string>& expandable_proto_types,
+Str LookupExpandedProtoTypeForRelation(
+    SV relation, const std::unordered_map<Str, Str>& expandable_proto_types,
     const std::vector<ProtoFieldSchema>** fields_out) {
   for (const auto& [rel_name, proto_type] : expandable_proto_types) {
-    if (!IdentifierEquals(rel_name, relation)) {
-      continue;
-    }
-    if (const auto* fields = ExpandableProtoFieldsFor(proto_type)) {
-      if (fields_out != nullptr) {
-        *fields_out = fields;
+    if (IdEq(rel_name, relation)) {
+      if (const auto* fields = ExpandableProtoFieldsFor(proto_type)) {
+        if (fields_out != nullptr) {
+          *fields_out = fields;
+        }
+        return proto_type;
       }
-      return proto_type;
     }
   }
   return {};
@@ -351,35 +334,44 @@ std::string LookupExpandedProtoTypeForRelation(
 
 struct ProtoValueTableKey {
   uint64_t catalog_id{0};
-  std::string table_lower;
+  Str table_lower;
   bool operator==(const ProtoValueTableKey&) const = default;
 };
 
 struct ProtoValueTableKeyHash {
   size_t operator()(const ProtoValueTableKey& k) const noexcept {
     return std::hash<uint64_t>{}(k.catalog_id) ^
-           (std::hash<std::string>{}(k.table_lower) * 0x9e3779b97f4a7c15ULL);
+           (std::hash<Str>{}(k.table_lower) * 0x9e3779b97f4a7c15ULL);
   }
 };
 
 struct ProtoValueTableRegistry {
   std::mutex mu;
-  std::unordered_map<ProtoValueTableKey, std::string, ProtoValueTableKeyHash>
-      entries;
+  std::unordered_map<ProtoValueTableKey, Str, ProtoValueTableKeyHash> entries;
 };
 
 ProtoValueTableRegistry& SharedProtoValueTableRegistry() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): avoid teardown-order race.
   static auto* registry = new ProtoValueTableRegistry();
   return *registry;
 }
 
-Status ResolveExpression(Expression& exp, const RewriteScope& sc) {
+template <typename Fn>
+auto WithProtoRegistry(uint64_t catalog_id, SV physical_table, Fn&& fn) {
+  ProtoValueTableRegistry& registry = SharedProtoValueTableRegistry();
+  std::scoped_lock lk(registry.mu);
+  return fn(registry.entries,
+            ProtoValueTableKey{.catalog_id = catalog_id,
+                               .table_lower = Low(physical_table)});
+}
+
+Status ResolveExpression(Expr& exp, const RewriteScope& sc) {
   if (!exp) {
     return Status::kSuccess;
   }
-  if (exp->Type() == TypeTag::kColumnValue) {
+  if (exp->Type() == TT::kColumnValue) {
     auto& cv = exp->AsColumnValue();
-    const ColumnName& col = cv.GetColumnName();
+    const CN& col = cv.GetColumnName();
     if (!col.schema.empty()) {
       const auto rel = FindRelation(sc.relations, col.schema);
       if (rel == sc.relations.end()) {
@@ -387,20 +379,16 @@ Status ResolveExpression(Expression& exp, const RewriteScope& sc) {
                            "relation not found: " + col.schema);
       }
       if (!sc.ExpandProto() && col.name != "*") {
-        bool has_known = false;
-        bool exists = false;
+        bool has_known = false, exists = false;
         const size_t dot = col.name.find('.');
-        const std::string_view root =
-            dot == std::string::npos
-                ? std::string_view(col.name)
-                : std::string_view(col.name).substr(0, dot);
-        for (const ColumnName& known : sc.all_cols) {
-          if (!IdentifierEquals(known.schema, col.schema)) {
+        const SV root =
+            dot == SV::npos ? SV(col.name) : SV(col.name).substr(0, dot);
+        for (const CN& known : sc.all_cols) {
+          if (!IdEq(known.schema, col.schema)) {
             continue;
           }
           has_known = true;
-          if (IdentifierEquals(known.name, col.name) ||
-              IdentifierEquals(known.name, root)) {
+          if (IdEq(known.name, col.name) || IdEq(known.name, root)) {
             exists = true;
             break;
           }
@@ -414,7 +402,7 @@ Status ResolveExpression(Expression& exp, const RewriteScope& sc) {
       cv.SetSchemaName(*rel);
       return Status::kSuccess;
     }
-    const std::string lower = AsciiToLower(col.name);
+    const Str lower = Low(col.name);
     if (sc.ambiguous.contains(lower)) {
       if (sc.ambiguous_out != nullptr && sc.ambiguous_out->empty()) {
         *sc.ambiguous_out = col.name;
@@ -437,33 +425,32 @@ Status ResolveExpression(Expression& exp, const RewriteScope& sc) {
     return StatusError(StatusCode::kNotExists, "column not found: " + col.name);
   }
   switch (exp->Type()) {
-    case TypeTag::kBinaryExp:
-    case TypeTag::kUnaryExp:
-    case TypeTag::kCaseExp:
-    case TypeTag::kInExp:
-    case TypeTag::kFunctionCallExp:
-    case TypeTag::kCastExp:
-    case TypeTag::kArrayExp:
+    case TT::kBinaryExp:
+    case TT::kUnaryExp:
+    case TT::kCaseExp:
+    case TT::kInExp:
+    case TT::kFunctionCallExp:
+    case TT::kCastExp:
+    case TT::kArrayExp:
       break;
-    case TypeTag::kAggregateExp: {
+    case TT::kAggregateExp: {
       const AggregateExpression& src = exp->AsAggregateExpression();
-      const Expression& child = src.Child();
-      if (!child || (child->Type() == TypeTag::kColumnValue &&
+      const Expr& child = src.Child();
+      if (!child || (child->Type() == TT::kColumnValue &&
                      child->AsColumnValue().GetColumnName().name == "*")) {
         return Status::kSuccess;
       }
       Status err = Status::kSuccess;
       bool changed = true;
-      auto map_sub = [&](const Expression& in) -> Expression {
+      auto map_sub = [&](const Expr& in) -> Expr {
         if (!in || !err.ok()) {
           return in;
         }
-        Expression out = in;
+        Expr out = in;
         err = ResolveExpression(out, sc);
         return out;
       };
-      Expression rebuilt = RebuildAggregate(src, map_sub, &changed,
-                                            /*map_having=*/false);
+      Expr rebuilt = RebuildAggregate(src, map_sub, &changed, false);
       RETURN_IF_FAIL(err);
       exp = std::move(rebuilt);
       return Status::kSuccess;
@@ -471,10 +458,10 @@ Status ResolveExpression(Expression& exp, const RewriteScope& sc) {
     default:
       return Status::kSuccess;
   }
-  std::vector<Expression> children = ExpressionChildren(exp);
+  auto children = ExpressionChildren(exp);
   bool changed = false;
-  for (Expression& child : children) {
-    const Expression before = child;
+  for (Expr& child : children) {
+    const Expr before = child;
     RETURN_IF_FAIL(ResolveExpression(child, sc));
     changed |= before != child;
   }
@@ -484,21 +471,19 @@ Status ResolveExpression(Expression& exp, const RewriteScope& sc) {
   return Status::kSuccess;
 }
 
-Status ResolveSelect(std::vector<NamedExpression>& select,
-                     const RewriteScope& sc) {
+Status ResolveSelect(std::vector<NE>& select, const RewriteScope& sc) {
   const auto insert_proto_fields =
-      [&](std::vector<NamedExpression>::iterator pos, const ColumnName& base,
+      [&](std::vector<NE>::iterator pos, const CN& base,
           const std::vector<ProtoFieldSchema>& fields) {
         for (const ProtoFieldSchema& f : fields) {
           pos = select.insert(
-              pos, NamedExpression(
-                       f.name, MakeGetFieldSafe(ColumnValueExp(base), f.name)));
+              pos, NE(f.name, MakeGetFieldSafe(ColumnValueExp(base), f.name)));
           ++pos;
         }
         return pos;
       };
-  const auto try_proto_star = [&](const std::vector<ColumnName>& cols)
-      -> const std::vector<ProtoFieldSchema>* {
+  const auto try_proto_star =
+      [&](const std::vector<CN>& cols) -> const std::vector<ProtoFieldSchema>* {
     if (cols.size() != 1) {
       return nullptr;
     }
@@ -508,20 +493,20 @@ Status ResolveSelect(std::vector<NamedExpression>& select,
              .empty() &&
         fields != nullptr &&
         (cols.front().name == "$expr0" ||
-         IdentifierEquals(cols.front().name, fields->front().name))) {
+         IdEq(cols.front().name, fields->front().name))) {
       return fields;
     }
     return nullptr;
   };
   for (auto it = select.begin(); it != select.end();) {
-    if (it->expression->Type() == TypeTag::kColumnValue) {
-      const ColumnName col = it->expression->AsColumnValue().GetColumnName();
+    if (it->expression->Type() == TT::kColumnValue) {
+      const CN col = it->expression->AsColumnValue().GetColumnName();
       if (col.name == "*") {
-        std::vector<ColumnName> matched;
-        const std::vector<ColumnName>* cols = &sc.all_cols;
+        std::vector<CN> matched;
+        const std::vector<CN>* cols = &sc.all_cols;
         if (!col.schema.empty()) {
-          for (const ColumnName& c : sc.all_cols) {
-            if (IdentifierEquals(c.schema, col.schema)) {
+          for (const CN& c : sc.all_cols) {
+            if (IdEq(c.schema, col.schema)) {
               matched.push_back(c);
             }
           }
@@ -538,23 +523,23 @@ Status ResolveSelect(std::vector<NamedExpression>& select,
         if (const auto* fields = try_proto_star(*cols)) {
           it = insert_proto_fields(it, cols->front(), *fields);
         } else {
-          for (const ColumnName& c : *cols) {
-            it = select.insert(it, NamedExpression(c.name, ColumnValueExp(c)));
+          for (const CN& c : *cols) {
+            it = select.insert(it, NE(c.name, ColumnValueExp(c)));
             ++it;
           }
         }
         continue;
       }
       if (col.schema.empty() && sc.all_cols.size() == 1 &&
-          !sc.ambiguous.contains(AsciiToLower(col.name)) &&
-          !sc.col_table_map.contains(AsciiToLower(col.name)) &&
+          !sc.ambiguous.contains(Low(col.name)) &&
+          !sc.col_table_map.contains(Low(col.name)) &&
           FindRelation(sc.relations, col.name) != sc.relations.end()) {
-        if (std::string pt = LookupExpandedProtoTypeForRelation(
+        if (Str pt = LookupExpandedProtoTypeForRelation(
                 col.name, sc.expandable_proto_types, nullptr);
             !pt.empty()) {
           it->expression = FunctionCallExp(
               "__struct_json__",
-              {ConstantValueExp(Value(std::string(col.name))),
+              {ConstantValueExp(Value(Str(col.name))),
                FunctionCallExp("__value_table_proto_existing",
                                {ConstantValueExp(Value(std::move(pt))),
                                 ColumnValueExp(sc.all_cols.front())})});
@@ -568,7 +553,7 @@ Status ResolveSelect(std::vector<NamedExpression>& select,
   }
   const std::vector<ProtoFieldSchema>* single_fields = nullptr;
   if (sc.all_cols.size() == 1 && select.size() == 1 &&
-      select.front().expression->Type() == TypeTag::kColumnValue &&
+      select.front().expression->Type() == TT::kColumnValue &&
       select.front().expression->AsColumnValue().GetColumnName().name ==
           sc.all_cols.front().name &&
       !LookupExpandedProtoTypeForRelation(sc.all_cols.front().schema,
@@ -753,23 +738,20 @@ void RegisterProtoValueTable(uint64_t catalog_instance_id,
   if (physical_table.empty() || proto_type_name.empty()) {
     return;
   }
-  ProtoValueTableRegistry& reg = SharedProtoValueTableRegistry();
-  std::scoped_lock lk(reg.mu);
-  reg.entries[ProtoValueTableKey{.catalog_id = catalog_instance_id,
-                                 .table_lower = AsciiToLower(physical_table)}] =
-      std::string(proto_type_name);
+  WithProtoRegistry(catalog_instance_id, physical_table,
+                    [&](auto& entries, ProtoValueTableKey key) {
+                      entries[std::move(key)] = Str(proto_type_name);
+                    });
 }
 
 void UnregisterProtoValueTable(uint64_t catalog_instance_id,
                                std::string_view physical_table) {
-  if (physical_table.empty()) {
-    return;
+  if (!physical_table.empty()) {
+    WithProtoRegistry(catalog_instance_id, physical_table,
+                      [](auto& entries, const ProtoValueTableKey& key) {
+                        entries.erase(key);
+                      });
   }
-  ProtoValueTableRegistry& reg = SharedProtoValueTableRegistry();
-  std::scoped_lock lk(reg.mu);
-  reg.entries.erase(
-      ProtoValueTableKey{.catalog_id = catalog_instance_id,
-                         .table_lower = AsciiToLower(physical_table)});
 }
 
 std::optional<std::string> LookupProtoValueTable(
@@ -777,13 +759,14 @@ std::optional<std::string> LookupProtoValueTable(
   if (physical_table.empty()) {
     return std::nullopt;
   }
-  ProtoValueTableRegistry& reg = SharedProtoValueTableRegistry();
-  std::scoped_lock lk(reg.mu);
-  const auto it = reg.entries.find(
-      ProtoValueTableKey{.catalog_id = catalog_instance_id,
-                         .table_lower = AsciiToLower(physical_table)});
-  return it == reg.entries.end() ? std::nullopt
-                                 : std::optional<std::string>(it->second);
+  return WithProtoRegistry(
+      catalog_instance_id, physical_table,
+      [](const auto& entries,
+         const ProtoValueTableKey& key) -> std::optional<Str> {
+        const auto it = entries.find(key);
+        return it == entries.end() ? std::nullopt
+                                   : std::optional<Str>(it->second);
+      });
 }
 
 std::string ExtractProtoValueTableTypeFromSelect(

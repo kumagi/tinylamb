@@ -32,7 +32,6 @@
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/function_call_expression.hpp"
-#include "expression/pax_jit.hpp"
 #include "expression/proto_text.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
@@ -88,13 +87,6 @@ bool In(const auto& v, const auto&... xs) { return ((v == xs) || ...); }
 unsigned char U8(char c) noexcept { return static_cast<unsigned char>(c); }
 bool IsSpace(char c) noexcept { return std::isspace(U8(c)) != 0; }
 bool IsWord(char c) noexcept { return std::isalnum(U8(c)) != 0 || c == '_'; }
-void StepQuote(char c, char* q, size_t* i) noexcept {
-  if (c == '\\') {
-    ++*i;
-  } else if (c == *q) {
-    *q = '\0';
-  }
-}
 Status InvArg(Str msg) { return {SC::kInvalidArgument, std::move(msg)}; }
 Status Fail(Str* err, SC code, Str msg) {
   if (err != nullptr) {
@@ -182,12 +174,7 @@ StatusOr<Table> GetDbTableOrErr(Database& db, Txn& ctx, SV phys,
   return tbl;
 }
 int FindCol(const Schema& schema, SV name) {
-  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    if (IdEq(schema.GetColumn(i).Name().name, name)) {
-      return static_cast<int>(i);
-    }
-  }
-  return -1;
+  return schema.Offset(CN("", name));
 }
 const Value* NonNullAt(const Row& row, size_t off) {
   return off < row.values_.size() && !row.values_[off].IsNull()
@@ -520,7 +507,11 @@ size_t FindTopLevel(SV s, char delim, size_t start = 0) {
   for (size_t i = start; i < s.size(); ++i) {
     const char c = s[i];
     if (quote != '\0') {
-      StepQuote(c, &quote, &i);
+      if (c == '\\') {
+        ++i;
+      } else if (c == quote) {
+        quote = '\0';
+      }
     } else if (c == '"' || c == '\'') {
       quote = c;
     } else if (In(c, '{', '[', '(')) {
@@ -532,39 +523,6 @@ size_t FindTopLevel(SV s, char delim, size_t start = 0) {
     }
   }
   return kNpos;
-}
-bool ParseStructInsertToken(SV token, Value* parsed) {
-  const SV t = TrimAsciiWhitespace(token);
-  if (t.empty()) {
-    return false;
-  }
-  auto set = [&](Value v) {
-    *parsed = std::move(v);
-    return true;
-  };
-  if (t == "null") {
-    return set(Value());
-  }
-  if (t == "true" || t == "false") {
-    return set(Value(int64_t{t == "true"}));
-  }
-  if (t.size() >= 2 && t.front() == '"' && t.back() == '"') {
-    auto u = json_text::DecodeJsonString(t);
-    return u && set(Value(std::move(*u)));
-  }
-  try {
-    const Str s(t);
-    size_t n = 0;
-    if (int64_t iv = std::stoll(s, &n); n == s.size()) {
-      return set(Value(iv));
-    }
-    if (double dv = std::stod(s, &n); n == s.size()) {
-      return set(Value(dv));
-    }
-  } catch (const std::exception&) {  // NOLINT(bugprone-empty-catch)
-  }
-  // Nested structs/arrays stay as raw JSON text.
-  return IsBraced(t) && set(Value(Str(t)));
 }
 bool ExpandStructInsertValue(const Value& single, size_t width,
                              vector<Value>* out) {
@@ -599,10 +557,14 @@ bool ExpandStructInsertValue(const Value& single, size_t width,
     const SV m =
         comma == kNpos ? body.substr(pos) : body.substr(pos, comma - pos);
     const size_t colon = FindTopLevel(m, ':');
+    const SV t = TrimAsciiWhitespace(colon == kNpos ? m : m.substr(colon + 1));
     Value parsed;
-    if (expanded.size() >= width ||
-        !ParseStructInsertToken(colon == kNpos ? m : m.substr(colon + 1),
-                                &parsed)) {
+    if (expanded.size() >= width || t.empty() || t.starts_with("ARRAY<")) {
+      return false;
+    }
+    if (IsBraced(t)) {
+      parsed = Value(Str(t));
+    } else if (!JsonTextToValue(t, &parsed)) {
       return false;
     }
     expanded.push_back(std::move(parsed));
@@ -1027,14 +989,8 @@ StatusOr<optional<Value>> SetStructPathByOrdinals(const Value& cur,
     if (i > 0) {
       rebuilt += ',';
     }
-    rebuilt += '"';
-    for (const char c : members[i].first) {
-      if (c == '"' || c == '\\') {
-        rebuilt.push_back('\\');
-      }
-      rebuilt.push_back(c);
-    }
-    rebuilt += "\":";
+    json_text::AppendJsonString(rebuilt, members[i].first);
+    rebuilt += ':';
     if (!std::cmp_equal(i, idx)) {
       rebuilt += members[i].second;
       continue;
@@ -1653,6 +1609,36 @@ Status CheckMergeWhenClauses(const vector<MergeWhenClause>& clauses,
   }
   return kOk;
 }
+template <typename Positions>
+Status ReadRowsAtPositions(Table& table, Transaction& txn,
+                           const Positions& positions, vector<Row>* out) {
+  out->reserve(positions.size());
+  for (const auto& item : positions) {
+    const RowPosition& pos = [&]() -> const RowPosition& {
+      if constexpr (std::is_same_v<std::decay_t<decltype(item)>, RowPosition>) {
+        return item;
+      } else {
+        return item.first;
+      }
+    }();
+    ASSIGN_OR_RETURN(Row, cur, table.Read(txn, pos));
+    out->push_back(std::move(cur));
+  }
+  return kOk;
+}
+Expr BindDmlAliasExpr(const Schema& schema, const Str& tname, const Str& alias,
+                      Expr expr) {
+  const bool single_vt = schema.ColumnCount() == 1 &&
+                         !IdEq(schema.GetColumn(0).Name().name, alias);
+  if (!alias.empty() && single_vt) {
+    return BindVtAlias(expr, tname, alias,
+                       CN(tname, schema.GetColumn(0).Name().name));
+  }
+  if (!alias.empty() && schema.ColumnCount() > 1) {
+    return BindAliasQual(expr, alias);
+  }
+  return expr;
+}
 }  // namespace
 
 StatusOr<vector<FK>> ResolveForeignKeyChecks(Txn& ctx, const Table& target) {
@@ -1668,10 +1654,12 @@ StatusOr<vector<FK>> ResolveForeignKeyChecks(Txn& ctx, const Table& target) {
           // Keep canonical-name cache entry alive for the statement lifetime.
           (void)ctx.GetTable(parent->GetSchema().Name());
         }
-        if (const int poff = parent->GetSchema().Offset(CN("", pc)); poff >= 0)
+        if (const int poff = parent->GetSchema().Offset(CN("", pc));
+            poff >= 0) {
           checks.push_back({.child_offset = i,
                             .parent = parent,
                             .parent_offset = static_cast<size_t>(poff)});
+        }
         return kOk;
       }));
   return checks;
@@ -1709,9 +1697,10 @@ StatusOr<vector<RefFK>> ResolveReferencedByChecks(Database* database, Txn& ctx,
             sc, [&](slot_t i, const Str& pt, const Str& pc) -> Status {
               ASSIGN_OR_RETURN(TablePtr, hp, ctx.GetTable(pt));
               if (const int poff = hp->GetSchema().Offset(CN("", pc));
-                  poff >= 0)
+                  poff >= 0) {
                 built[Low(pt)].emplace_back(Str(sc.Name()), i,
                                             static_cast<size_t>(poff));
+              }
               return kOk;
             }));
       }
@@ -1878,7 +1867,11 @@ optional<AnalyzeRequest> ParseAnalyze(SV sql) {
     for (size_t i = 0; i < rem.size(); ++i) {
       const char c = rem[i], next = i + 1 < rem.size() ? rem[i + 1] : '\0';
       if (quote != '\0') {
-        StepQuote(c, &quote, &i);
+        if (c == '\\') {
+          ++i;
+        } else if (c == quote) {
+          quote = '\0';
+        }
       } else if (In(c, '\'', '"', '`')) {
         quote = c;
       } else if (c == '/' && next == '*') {
@@ -2106,7 +2099,8 @@ ExecOr SqlEngine::ExecuteMerge(Txn& ctx, const MergeStatement& merge) {
     return Fail(&last_error_, SC::kMemoryLimitExceeded,
                 "MERGE source exceeds query memory budget");
   };
-  if (!src_rel.HasSpill() && !src_rel.columnar && !src_rel.shared_rows) {
+  if (!src_rel.HasSpill() && src_rel.virtual_null_rows == 0 &&
+      !src_rel.shared_rows) {
     src_rows = std::move(src_rel.rows);
     src_rel.ResetContents();
     for (const Row& r : src_rows) {
@@ -2418,46 +2412,52 @@ ExecOr SqlEngine::ExecuteMerge(Txn& ctx, const MergeStatement& merge) {
   ASSIGN_OR_RETURN(vector<RefFK>, ref_checks,
                    ResolveReferencedByChecks(database_, ctx, *table));
   const Str tgt_lower = Low(schema.Name());
-  auto is_same_tbl = [&](const Table* o) {
+  auto is_self = [&](const Table* o) {
     return o != nullptr &&
            (o == table.get() || Low(o->GetSchema().Name()) == tgt_lower);
   };
   vector<Row> upd_pre;
-  upd_pre.reserve(pending_upd.size());
-  for (const auto& [pos, upd] : pending_upd) {
-    ASSIGN_OR_RETURN(Row, cur, table->Read(ctx.txn_, pos));
-    upd_pre.push_back(std::move(cur));
-  }
+  RETURN_IF_FAIL(ReadRowsAtPositions(*table, ctx.txn_, pending_upd, &upd_pre));
   auto check_rev_fk = [&](SV op, bool is_del,
                           const vector<Row>& pre) -> Status {
     for (const RefFK& chk : ref_checks) {
       const size_t poff = chk.parent_offset;
       std::unordered_set<Str> supplied;
       std::unordered_map<Str, size_t> vacated;
-      if (is_del) {
-        for (const Row& r : pre) {
+      auto record_keys = [&](const auto& rows, bool supply) {
+        for (const auto& item : rows) {
+          const Row& r = [&]() -> const Row& {
+            if constexpr (std::is_same_v<std::decay_t<decltype(item)>, Row>) {
+              return item;
+            } else {
+              return item.second;
+            }
+          }();
           if (const Value* k = NonNullAt(r, poff)) {
-            ++vacated[ForeignKeyString(*k)];
+            if (supply) {
+              supplied.insert(ForeignKeyString(*k));
+            } else {
+              ++vacated[ForeignKeyString(*k)];
+            }
+          }
+        }
+      };
+      if (is_del) {
+        record_keys(pre, false);
+      }
+      record_keys(pending_upd, true);
+      if (!is_del) {
+        for (size_t i = 0; i < pending_upd.size(); ++i) {
+          const Row& upd = pending_upd[i].second;
+          if (poff < upd.values_.size()) {
+            if (const Value* ok = NonNullAt(pre[i], poff);
+                ok != nullptr && !(upd.values_[poff] == *ok)) {
+              ++vacated[ForeignKeyString(*ok)];
+            }
           }
         }
       }
-      for (size_t i = 0; i < pending_upd.size(); ++i) {
-        const Row& upd = pending_upd[i].second;
-        if (const Value* k = NonNullAt(upd, poff)) {
-          supplied.insert(ForeignKeyString(*k));
-        }
-        if (!is_del && poff < upd.values_.size()) {
-          if (const Value* ok = NonNullAt(pre[i], poff);
-              ok != nullptr && !(upd.values_[poff] == *ok)) {
-            ++vacated[ForeignKeyString(*ok)];
-          }
-        }
-      }
-      for (const Row& ins : pending_ins) {
-        if (const Value* k = NonNullAt(ins, poff)) {
-          supplied.insert(ForeignKeyString(*k));
-        }
-      }
+      record_keys(pending_ins, true);
       std::erase_if(
           vacated, [&](const auto& kv) { return supplied.contains(kv.first); });
       if (vacated.empty()) {
@@ -2483,8 +2483,7 @@ ExecOr SqlEngine::ExecuteMerge(Txn& ctx, const MergeStatement& merge) {
           if ((++steps & 255U) == 0 && ctx.txn_.HasStatementTimeout()) {
             RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
           }
-          const Row& parent = *scan;
-          const Value* pk = NonNullAt(parent, 0);
+          const Value* pk = NonNullAt(*scan, 0);
           if (pk == nullptr) {
             continue;
           }
@@ -2506,7 +2505,7 @@ ExecOr SqlEngine::ExecuteMerge(Txn& ctx, const MergeStatement& merge) {
           continue;
         }
       }
-      const bool self_ref = is_same_tbl(chk.child);
+      const bool self_ref = is_self(chk.child);
       ASSIGN_OR_RETURN(
           optional<Str>, ref,
           FindReferencedParentKey(
@@ -2554,11 +2553,8 @@ ExecOr SqlEngine::ExecuteMerge(Txn& ctx, const MergeStatement& merge) {
   if (!pending_del.empty()) {
     if (!ref_checks.empty()) {
       vector<Row> del_pre;
-      del_pre.reserve(pending_del.size());
-      for (const RowPosition& pos : pending_del) {
-        ASSIGN_OR_RETURN(Row, cur, table->Read(ctx.txn_, pos));
-        del_pre.push_back(std::move(cur));
-      }
+      RETURN_IF_FAIL(
+          ReadRowsAtPositions(*table, ctx.txn_, pending_del, &del_pre));
       RETURN_IF_FAIL(check_rev_fk("MERGE DELETE", true, del_pre));
     }
     for (const RowPosition& pos : pending_del) {
@@ -2569,9 +2565,6 @@ ExecOr SqlEngine::ExecuteMerge(Txn& ctx, const MergeStatement& merge) {
     }
   }
   ASSIGN_OR_RETURN(vector<FK>, fk_checks, ResolveForeignKeyChecks(ctx, *table));
-  auto is_self = [&](const Table* o) {
-    return o != nullptr && o->GetSchema().Name() == schema.Name();
-  };
   vector<ForeignKeyCounts> fk_counts(fk_checks.size());
   auto seed_fks = [&](bool self_only) -> Status {
     for (size_t c = 0; c < fk_checks.size(); ++c) {
@@ -3176,14 +3169,16 @@ ExecOr SqlEngine::ExecuteInsert(Txn& ctx, InsertStatement& insert) {
   }
   vector<NE> returning;
   if (insert.HasReturning()) {
-    constexpr std::array<pair<TT, VT>, 8> kMap{{{TT::kInteger, VT::kInt64},
-                                                {TT::kBigInt, VT::kInt64},
-                                                {TT::kDouble, VT::kDouble},
-                                                {TT::kNumeric, VT::kNumeric},
-                                                {TT::kVarChar, VT::kVarChar},
-                                                {TT::kBytes, VT::kBytes},
-                                                {TT::kDate, VT::kDate},
-                                                {TT::kArray, VT::kArray}}};
+    constexpr std::array<pair<TT, VT>, 8> kMap{{
+        {TT::kInteger, VT::kInt64},
+        {TT::kBigInt, VT::kInt64},
+        {TT::kDouble, VT::kDouble},
+        {TT::kNumeric, VT::kNumeric},
+        {TT::kVarChar, VT::kVarChar},
+        {TT::kBytes, VT::kBytes},
+        {TT::kDate, VT::kDate},
+        {TT::kArray, VT::kArray},
+    }};
     result_column_names_.clear();
     result_column_types_.clear();
     result_columns_.clear();
@@ -3258,6 +3253,7 @@ ExecOr SqlEngine::ExecuteUpdate(Txn& ctx, UpdateStatement& update) {
     return ExecuteNestedArrayUpdate(ctx, update, table.get());
   }
   const Schema& schema = table->GetSchema();
+  const bool single = schema.ColumnCount() == 1;
   bool dotted = false, plain = false;
   for (auto& [target, value] : update.MutableSetClause()) {
     ASSIGN_OR_RETURN(Expr, folded, DecorateDmlWhere(ctx, value));
@@ -3280,24 +3276,15 @@ ExecOr SqlEngine::ExecuteUpdate(Txn& ctx, UpdateStatement& update) {
     return ExecuteStructFieldUpdate(ctx, update, table.get());
   }
   auto set_clause = update.SetClause();
-  Expr where = update.WhereClause();
-  const bool single = schema.ColumnCount() == 1;
-  if (!alias.empty() && single &&
-      !IdEq(schema.GetColumn(0).Name().name, alias)) {
-    const CN only(tname, schema.GetColumn(0).Name().name);
-    for (auto& [target, expr] : set_clause) {
-      if (MatchesVtAlias(target, alias)) {
-        target = CN(target.schema, only.name);
-      }
-      expr = BindVtAlias(expr, tname, alias, only);
+  const bool single_vt =
+      single && !IdEq(schema.GetColumn(0).Name().name, alias);
+  for (auto& [target, expr] : set_clause) {
+    if (!alias.empty() && single_vt && MatchesVtAlias(target, alias)) {
+      target = CN(target.schema, schema.GetColumn(0).Name().name);
     }
-    where = BindVtAlias(where, tname, alias, only);
-  } else if (where && schema.ColumnCount() > 1 && !alias.empty()) {
-    where = BindAliasQual(where, alias);
-    for (auto& [target, expr] : set_clause) {
-      expr = BindAliasQual(expr, alias);
-    }
+    expr = BindDmlAliasExpr(schema, tname, alias, expr);
   }
+  Expr where = BindDmlAliasExpr(schema, tname, alias, update.WhereClause());
   if (!plan_cache_fingerprint_.empty() && !dml_fold_applied_ &&
       !plan_cache_parameters_.empty() && !update.HasAssert()) {
     SqlLiteralSlots slots{.parameters = &plan_cache_parameters_};
@@ -3396,16 +3383,9 @@ ExecOr SqlEngine::ExecuteDelete(Txn& ctx, const DeleteStatement& remove) {
   ASSIGN_OR_RETURN(TablePtr, table, GetTableOrErr(ctx, tname, &last_error_));
   last_dml_table_ = tname;
   const Schema& schema = table->GetSchema();
-  Expr where = remove.WhereClause();
-  const bool single_non_alias = schema.ColumnCount() == 1 &&
-                                !IdEq(schema.GetColumn(0).Name().name, alias);
-  if (!alias.empty() && single_non_alias) {
-    where = BindVtAlias(where, tname, alias,
-                        CN(tname, schema.GetColumn(0).Name().name));
-  } else if (where && !alias.empty() && schema.ColumnCount() > 1) {
-    where = BindAliasQual(where, alias);
-  }
-  if (where && single_non_alias) {
+  Expr where = BindDmlAliasExpr(schema, tname, alias, remove.WhereClause());
+  if (where && schema.ColumnCount() == 1 &&
+      !IdEq(schema.GetColumn(0).Name().name, alias)) {
     where = BindStructOrProto(where, schema, tname, false);
   }
   if (!plan_cache_fingerprint_.empty() && !dml_fold_applied_ &&
@@ -3481,7 +3461,6 @@ ExecOr SqlEngine::ExecuteCreateMaterializedView(
                      &last_error_, SC::kAlreadyExists,
                      "materialized view " + name + " already exists", false);
   }
-  // Validate independently so unknown columns fail even on empty base tables.
   if (!create.QueryText().empty()) {
     SqlEngine validator(*database_);
     if (auto v = validator.PrepareImpl(ctx, create.QueryText(), false); !v) {
@@ -3563,7 +3542,7 @@ ExecOr SqlEngine::ExecuteCreateView(Txn& ctx,
                               *qnode, database_->CatalogInstanceId()),
                           "table", "TEMP table"));
   }
-  {
+  if (!create.QueryText().empty()) {
     SqlEngine validator(*database_);
     if (auto v = validator.PrepareImpl(ctx, create.QueryText(), false); !v) {
       last_error_ = validator.LastError().empty() ? v.GetStatus().GetMessage()
@@ -4008,27 +3987,36 @@ ExecOr SqlEngine::ExecuteExplain(
     return std::chrono::duration<double, std::milli>(dur).count();
   };
   OocQueryMetrics ooc_metrics;
-  PaxJitStats pax_jit_stats;
   eager_execution_duration_ = std::chrono::steady_clock::duration::zero();
   eager_execution_depth_ = 0;
-  auto with_plan_scopes = [&](const std::atomic<bool>* cancel, auto&& fn) {
+  auto run_scoped = [&](const std::atomic<bool>* cancel, bool cap_pipe,
+                        auto&& fn) {
     OocQueryScope ooc_scope(&ooc_metrics);
-    PaxJitQueryScope jit_scope(&pax_jit_stats);
     const bool prev = CapturePipelineExplain();
-    SetCapturePipelineExplain(true);
-    const ScopeExit restore([&] { SetCapturePipelineExplain(prev); });
+    if (cap_pipe) {
+      SetCapturePipelineExplain(true);
+    }
+    const ScopeExit restore([&] {
+      if (cap_pipe) {
+        SetCapturePipelineExplain(prev);
+      }
+    });
     Transaction::ScopedThreadStatementDeadline dl(
         ctx.txn_.StatementDeadlineNs(), cancel);
     return fn();
   };
+  auto check_dl = [&]() -> Status {
+    return (ctx.txn_.HasStatementTimeout() || ctx.txn_.IsCanceled())
+               ? ctx.txn_.CheckStatementTimeout()
+               : kOk;
+  };
   if (!explain.analyze && is_dml) {
     Str dml_plan, dml_pipe;
     bool has_pipe = false;
-    RETURN_IF_FAIL(with_plan_scopes(nullptr, [&]() -> Status {
+    RETURN_IF_FAIL(run_scoped(nullptr, true, [&]() -> Status {
       RETURN_IF_FAIL(
           ExplainDmlPlanOnly(ctx, *statement, &dml_plan, &has_pipe, &dml_pipe));
-      return ctx.txn_.HasStatementTimeout() ? ctx.txn_.CheckStatementTimeout()
-                                            : kOk;
+      return check_dl();
     }));
     const auto plan_end = std::chrono::steady_clock::now();
     std::ostringstream out;
@@ -4040,12 +4028,7 @@ ExecOr SqlEngine::ExecuteExplain(
     return finish(out.str());
   }
   const auto cancel = ctx.txn_.CancelSignal();
-  auto check_dl = [&]() -> Status {
-    return (ctx.txn_.HasStatementTimeout() || ctx.txn_.IsCanceled())
-               ? ctx.txn_.CheckStatementTimeout()
-               : kOk;
-  };
-  ExecOr prepared = with_plan_scopes(cancel.get(), [&]() -> ExecOr {
+  ExecOr prepared = run_scoped(cancel.get(), true, [&]() -> ExecOr {
     auto res = PrepareStatement(ctx, std::move(statement));
     RETURN_IF_FAIL(check_dl());
     return res;
@@ -4066,16 +4049,14 @@ ExecOr SqlEngine::ExecuteExplain(
   auto exec_end = plan_end;
   if (explain.analyze) {
     // EXPLAIN bypasses FinishPrepareWithTimeout; enforce deadline per batch.
-    OocQueryScope ooc_scope(&ooc_metrics);
-    PaxJitQueryScope jit_scope(&pax_jit_stats);
-    Transaction::ScopedThreadStatementDeadline dl(
-        ctx.txn_.StatementDeadlineNs(), cancel.get());
-    DataChunk chunk;
-    while (prepared.Value()->NextBatch(&chunk) != 0) {
-      rows += chunk.Size();
-      RETURN_IF_FAIL(check_dl());
-    }
-    RETURN_IF_FAIL(prepared.Value()->GetStatus());
+    RETURN_IF_FAIL(run_scoped(cancel.get(), false, [&]() -> Status {
+      DataChunk chunk;
+      while (prepared.Value()->NextBatch(&chunk) != 0) {
+        rows += chunk.Size();
+        RETURN_IF_FAIL(check_dl());
+      }
+      return prepared.Value()->GetStatus();
+    }));
     exec_end = std::chrono::steady_clock::now();
   }
   std::ostringstream out;
@@ -4145,9 +4126,6 @@ ExecOr SqlEngine::ExecuteExplain(
         << " max_depth=" << ooc.max_partition_depth
         << " skew_fallbacks=" << ooc.skew_fallbacks
         << " reclaim_calls=" << ooc.reclaim_calls;
-    if (pax_jit_stats.rgs_total > 0) {
-      out << "\nPaxJit: " << pax_jit_stats.FormatSummary();
-    }
   }
   return finish(out.str());
 }

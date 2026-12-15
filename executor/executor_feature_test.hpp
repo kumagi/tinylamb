@@ -25,7 +25,6 @@
 #include "executor/executor_base.hpp"
 #include "executor/hash_join_mode.hpp"
 #include "executor/query_memory.hpp"
-#include "executor/set_operation.hpp"
 #include "executor/simd_comparison.hpp"
 #include "executor/skip_scan_distinct.hpp"
 #include "executor/values.hpp"

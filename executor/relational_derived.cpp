@@ -28,6 +28,10 @@ using TT = TypeTag;
 using BO = BinaryOperation;
 using AT = AggregationType;
 using SOK = SetOperationKind;
+template <typename T, typename... Ts>
+constexpr bool OneOf(const T& v, const Ts&... xs) noexcept {
+  return ((v == xs) || ...);
+}
 bool EqId(string_view a, string_view b) { return IdentifierEquals(a, b); }
 const CN* AsCol(const Expr& e) {
   return (e && e->Type() == TT::kColumnValue)
@@ -130,18 +134,15 @@ bool ParentOnlyRefsDerived(const Stmt& stmt, const Src& src,
     }
     if (n && n->Type() == TT::kAggregateExp) {
       const auto& a = n->AsAggregateExpression();
-      return (IsCountStar(a) || ok(a.Child())) &&
-             (a.Having() == AggregateHavingModifier::kNone ||
-              ok(a.HavingCondition())) &&
-             (!a.HasWhereFilter() || ok(a.WhereFilter())) &&
-             ok(a.SecondaryArg()) && R::all_of(a.TrailingArgs(), ok) &&
+      return (IsCountStar(a) || ok(a.Child())) && ok(a.HavingCondition()) &&
+             ok(a.WhereFilter()) && ok(a.SecondaryArg()) &&
+             R::all_of(a.TrailingArgs(), ok) &&
+             R::all_of(a.InnerGroupBy(), ok) &&
              R::all_of(a.InnerOrderBy(),
-                       [&](const auto& t) { return ok(t.expression); }) &&
-             (!a.HasInnerGroupBy() || R::all_of(a.InnerGroupBy(), ok));
+                       [&](const auto& t) { return ok(t.expression); });
     }
-    return !n ||
-           (n->Type() != TT::kQueryExp && n->Type() != TT::kWindowFunctionExp &&
-            R::all_of(ExpressionChildren(n), ok));
+    return !n || (!OneOf(n->Type(), TT::kQueryExp, TT::kWindowFunctionExp) &&
+                  R::all_of(ExpressionChildren(n), ok));
   };
   auto ex = [](const auto& t) -> const Expr& { return t.expression; };
   auto ok_v = [&](const auto& xs, bool al, auto proj) {
@@ -252,7 +253,7 @@ Expr RebindBranchPred(const Expr& expr, const Stmt& head, const Stmt& branch,
                  ? be
                  : Expr{};
     }
-    *h = (n->Type() != TT::kBinaryExp && n->Type() != TT::kUnaryExp);
+    *h = !OneOf(n->Type(), TT::kBinaryExp, TT::kUnaryExp);
     return (*h && n->TouchedColumns().empty()) ? n : Expr{};
   });
 }
@@ -276,82 +277,86 @@ bool IsSNum(const SType& s) {
   return !s.u && !s.iv && (s.t == VT::kInt64 || s.t == VT::kDouble);
 }
 OptT InferType(const Expr& n, const Schema& sc) {  // NOLINT(misc-no-recursion)
-  const TT tag = n ? n->Type() : TT::kInvalid;
-  if (tag == TT::kConstantValue) {
-    const Value& v = n->AsConstantValue().GetValue();
-    return v.type == VT::kNull ? nullopt
-                               : OptT{{.t = v.type,
-                                       .u = v.IsUnsigned(),
-                                       .iv = v.IsInterval(),
-                                       .col = v.IsCaseInsensitive()
-                                                  ? Collation::kCaseInsensitive
-                                                  : Collation::kNone}};
+  if (!n) {
+    return nullopt;
   }
-  if (tag == TT::kColumnValue) {
-    const CN& nm = n->AsColumnValue().GetColumnName();
-    const auto idx = FindUnique(sc.ColumnCount(), [&](size_t i) {
-      const Column& c = sc.GetColumn(i);
-      return EqId(c.Name().name, nm.name) &&
-             (nm.schema.empty() || EqId(c.Name().schema, nm.schema));
-    });
-    const Column* f = idx ? &sc.GetColumn(*idx) : nullptr;
-    return (f != nullptr && f->Type() != VT::kNull)
-               ? OptT{{.t = f->Type(),
-                       .u = f->IsUnsigned(),
-                       .iv = f->IsInterval(),
-                       .col = CollationOf(f->GetCollation())}}
-               : nullopt;
-  }
-  if (tag == TT::kCastExp) {
-    const auto& c = n->AsCastExpression();
-    auto tn = c.TargetTypeName();
-    auto pfx = [&](string_view p) {
-      return tn.size() >= p.size() && EqId(tn.substr(0, p.size()), p);
-    };
-    const VT vt = c.TargetValueType();
-    return (vt == VT::kNull || vt == VT::kArray)
-               ? nullopt
-               : OptT{{.t = vt, .u = pfx("UINT"), .iv = pfx("INTERVAL")}};
-  }
-  if (tag == TT::kUnaryExp) {
-    const auto& u = n->AsUnaryExpression();
-    const OptT ch = InferType(u.Child(), sc);
-    return (!ch || u.Op() == UnaryOperation::kBitwiseNot)
-               ? nullopt
-               : (u.Op() == UnaryOperation::kMinus
-                      ? (IsSNum(*ch) ? ch : nullopt)
-                      : OptT{{.t = VT::kInt64}});
-  }
-  if (tag == TT::kBinaryExp) {
-    const auto& b = n->AsBinaryExpression();
-    const OptT l = InferType(b.Left(), sc), r = InferType(b.Right(), sc);
-    const BO op = b.Op();
-    if (!l || !r) {
+  switch (n->Type()) {
+    case TT::kConstantValue: {
+      const Value& v = n->AsConstantValue().GetValue();
+      return v.type == VT::kNull
+                 ? nullopt
+                 : OptT{{.t = v.type,
+                         .u = v.IsUnsigned(),
+                         .iv = v.IsInterval(),
+                         .col = v.IsCaseInsensitive()
+                                    ? Collation::kCaseInsensitive
+                                    : Collation::kNone}};
+    }
+    case TT::kColumnValue: {
+      const CN& nm = n->AsColumnValue().GetColumnName();
+      const auto idx = FindUnique(sc.ColumnCount(), [&](size_t i) {
+        const Column& c = sc.GetColumn(i);
+        return EqId(c.Name().name, nm.name) &&
+               (nm.schema.empty() || EqId(c.Name().schema, nm.schema));
+      });
+      const Column* f = idx ? &sc.GetColumn(*idx) : nullptr;
+      return (f != nullptr && f->Type() != VT::kNull)
+                 ? OptT{{.t = f->Type(),
+                         .u = f->IsUnsigned(),
+                         .iv = f->IsInterval(),
+                         .col = CollationOf(f->GetCollation())}}
+                 : nullopt;
+    }
+    case TT::kCastExp: {
+      const auto& c = n->AsCastExpression();
+      auto pfx = [tn = c.TargetTypeName()](string_view p) {
+        return tn.size() >= p.size() && EqId(tn.substr(0, p.size()), p);
+      };
+      const VT vt = c.TargetValueType();
+      return OneOf(vt, VT::kNull, VT::kArray)
+                 ? nullopt
+                 : OptT{{.t = vt, .u = pfx("UINT"), .iv = pfx("INTERVAL")}};
+    }
+    case TT::kUnaryExp: {
+      const auto& u = n->AsUnaryExpression();
+      const OptT ch = InferType(u.Child(), sc);
+      return (!ch || u.Op() == UnaryOperation::kBitwiseNot)
+                 ? nullopt
+                 : (u.Op() == UnaryOperation::kMinus
+                        ? (IsSNum(*ch) ? ch : nullopt)
+                        : OptT{{.t = VT::kInt64}});
+    }
+    case TT::kBinaryExp: {
+      const auto& b = n->AsBinaryExpression();
+      const OptT l = InferType(b.Left(), sc), r = InferType(b.Right(), sc);
+      const BO op = b.Op();
+      if (!l || !r) {
+        return nullopt;
+      }
+      if (IsComparison(op) ||
+          OneOf(op, BO::kAnd, BO::kOr, BO::kXor, BO::kLike, BO::kNotLike,
+                BO::kIsDistinctFrom, BO::kIsNotDistinctFrom)) {
+        return SType{.t = VT::kInt64};
+      }
+      if (OneOf(op, BO::kAdd, BO::kSubtract) && !l->iv && !r->iv && !l->u &&
+          !r->u && (l->t == VT::kDate || r->t == VT::kDate)) {
+        const VT o = l->t == VT::kDate ? r->t : l->t;
+        return o == VT::kDate
+                   ? (op == BO::kSubtract ? OptT{{.t = VT::kInt64}} : nullopt)
+                   : (o == VT::kInt64 ? OptT{{.t = VT::kDate}} : nullopt);
+      }
+      return (IsSNum(*l) && IsSNum(*r) &&
+              OneOf(op, BO::kDivide, BO::kAdd, BO::kSubtract, BO::kMultiply,
+                    BO::kModulo))
+                 ? OptT{{.t = (op == BO::kDivide || l->t == VT::kDouble ||
+                               r->t == VT::kDouble)
+                                  ? VT::kDouble
+                                  : VT::kInt64}}
+                 : nullopt;
+    }
+    default:
       return nullopt;
-    }
-    if (IsComparison(op) || op == BO::kAnd || op == BO::kOr || op == BO::kXor ||
-        op == BO::kLike || op == BO::kNotLike || op == BO::kIsDistinctFrom ||
-        op == BO::kIsNotDistinctFrom) {
-      return SType{.t = VT::kInt64};
-    }
-    if ((op == BO::kAdd || op == BO::kSubtract) && !l->iv && !r->iv && !l->u &&
-        !r->u && (l->t == VT::kDate || r->t == VT::kDate)) {
-      const VT o = l->t == VT::kDate ? r->t : l->t;
-      return o == VT::kDate
-                 ? (op == BO::kSubtract ? OptT{{.t = VT::kInt64}} : nullopt)
-                 : (o == VT::kInt64 ? OptT{{.t = VT::kDate}} : nullopt);
-    }
-    const bool ar =
-        IsSNum(*l) && IsSNum(*r) &&
-        (op == BO::kDivide || op == BO::kAdd || op == BO::kSubtract ||
-         op == BO::kMultiply || op == BO::kModulo);
-    const VT rt =
-        (op == BO::kDivide || l->t == VT::kDouble || r->t == VT::kDouble)
-            ? VT::kDouble
-            : VT::kInt64;
-    return ar ? OptT{{.t = rt}} : nullopt;
   }
-  return nullopt;
 }
 optional<Schema> ResolveBranchSchema(  // NOLINT(misc-no-recursion)
     const Stmt& br, const CteMap& ctes, TransactionContext* ctx, int d = 0) {
@@ -365,39 +370,39 @@ optional<Schema> ResolveBranchSchema(  // NOLINT(misc-no-recursion)
       return nullopt;
     }
     const string q = src.alias.empty() ? src.table : src.alias;
-    bool ok = false;
     if (src.query) {
       auto sub = ResolveBranchSchema(*src.query, ctes, ctx, d + 1);
-      ok = sub.has_value();
-      for (size_t i = 0; ok && i < src.query->SelectList().size(); ++i) {
+      if (!sub) {
+        return nullopt;
+      }
+      for (size_t i = 0; i < src.query->SelectList().size(); ++i) {
         const NE& it = src.query->SelectList()[i];
         const OptT t = InferType(it.expression, *sub);
-        ok = t.has_value();
-        if (ok) {
-          Column& col = cols.emplace_back(CN{q, ProjectionName(it, i)}, t->t);
-          col.SetUnsigned(t->u);
-          col.SetInterval(t->iv);
-          col.SetCollation(static_cast<uint8_t>(t->col));
+        if (!t) {
+          return nullopt;
         }
+        Column& col = cols.emplace_back(CN{q, ProjectionName(it, i)}, t->t);
+        col.SetUnsigned(t->u);
+        col.SetInterval(t->iv);
+        col.SetCollation(static_cast<uint8_t>(t->col));
       }
-    } else {
-      std::shared_ptr<Table> held;
-      const auto it = ctes.find(src.table);
-      const Schema* base =
-          (it != ctes.end() && it->second) ? &it->second->schema : nullptr;
-      if (it == ctes.end() && !src.table.empty() && ctx != nullptr) {
-        if (auto tbl = ctx->GetTable(src.table); tbl.HasValue()) {
-          held = tbl.Value();
-          base = &held->GetSchema();
-        }
-      }
-      ok = (base != nullptr);
-      for (size_t i = 0; ok && i < base->ColumnCount(); ++i) {
-        cols.emplace_back(base->GetColumn(i)).Name().schema = q;
+      continue;
+    }
+    std::shared_ptr<Table> held;
+    const auto it = ctes.find(src.table);
+    const Schema* base =
+        (it != ctes.end() && it->second) ? &it->second->schema : nullptr;
+    if (it == ctes.end() && !src.table.empty() && ctx != nullptr) {
+      if (auto tbl = ctx->GetTable(src.table); tbl.HasValue()) {
+        held = tbl.Value();
+        base = &held->GetSchema();
       }
     }
-    if (!ok) {
+    if (base == nullptr) {
       return nullopt;
+    }
+    for (size_t i = 0; i < base->ColumnCount(); ++i) {
+      cols.emplace_back(base->GetColumn(i)).Name().schema = q;
     }
   }
   return Schema("", std::move(cols));
@@ -474,7 +479,7 @@ struct BoundaryCtx {
 };
 StmtPtr TryFlatten(const BoundaryCtx& c, bool single) {
   auto fj = [](JoinType j) {
-    return j == JoinType::kInner || j == JoinType::kCross;
+    return OneOf(j, JoinType::kInner, JoinType::kCross);
   };
   const bool mode_ok =
       single ? (c.stmt.GroupBy().empty() && !c.stmt.Distinct() &&
@@ -552,9 +557,7 @@ StmtPtr TryFlatten(const BoundaryCtx& c, bool single) {
   out->SetOrderBy(std::move(ord));
   out->SetSources(single ? vector<Src>{std::move(merged)}
                          : c.derived.Sources());
-  if (!single) {
-    out->SetGroupBy(std::move(gb));
-  }
+  out->SetGroupBy(std::move(gb));
   return out;
 }
 bool HasDot(const CN& c) {
@@ -572,8 +575,8 @@ StmtPtr TryFlattenWindowQualify(const BoundaryCtx& c) {
   for (const NE& it : c.derived.SelectList()) {
     const TT tag = it.expression ? it.expression->Type() : TT::kInvalid;
     const string n = ProjectionName(it, names.size());
-    if ((tag != TT::kColumnValue && tag != TT::kConstantValue &&
-         tag != TT::kWindowFunctionExp) ||
+    if (!OneOf(tag, TT::kColumnValue, TT::kConstantValue,
+               TT::kWindowFunctionExp) ||
         (AsCol(it.expression) != nullptr && HasDot(*AsCol(it.expression))) ||
         n == "*" || !names.insert(AsciiToLower(n)).second) {
       return nullptr;
@@ -712,17 +715,15 @@ StmtPtr TryPushUnionAllScalarAgg(const BoundaryCtx& c) {
       c.derived.SetOperationKinds().size() > c.derived.UnionAll().size()) {
     return nullptr;
   }
-  Stmt head(c.derived);
-  head.ClearUnionAll();
-  head.SetSetOperationTree(nullptr);
-  vector<const Stmt*> brs{&head};
+  vector<const Stmt*> brs{&c.derived};
   for (size_t i = 0; i < c.derived.UnionAll().size(); ++i) {
     brs.push_back(NoCustomMatch(c.derived, i) ? c.derived.UnionAll()[i].get()
                                               : nullptr);
   }
-  const size_t w = head.SelectList().size();
-  if (w == 0 || R::any_of(brs, [w](const Stmt* b) {
-        return !b || !IsFlatBranch(*b) || b->SelectList().size() != w ||
+  const size_t w = c.derived.SelectList().size();
+  if (w == 0 || R::any_of(brs, [&](const Stmt* b) {
+        return !b || !IsFlatBranch(*b, b == &c.derived) ||
+               b->SelectList().size() != w ||
                R::any_of(b->SelectList(), [](const NE& it) {
                  return BadItem(it) || ContainsAggregate(it.expression) ||
                         ContainsQuery(it.expression);
@@ -733,7 +734,7 @@ StmtPtr TryPushUnionAllScalarAgg(const BoundaryCtx& c) {
   auto res = [&](const CN& col) -> optional<size_t> {
     return (col.schema.empty() ||
             (!c.src.alias.empty() && EqId(col.schema, c.src.alias)))
-               ? FindProjIdx(head, col.name, true, false)
+               ? FindProjIdx(c.derived, col.name, true, false)
                : nullopt;
   };
   vector<const AggregateExpression*> pushed;
@@ -753,13 +754,9 @@ StmtPtr TryPushUnionAllScalarAgg(const BoundaryCtx& c) {
       const auto& a = n->AsAggregateExpression();
       const AT op = a.GetType();
       const bool st = IsCountStar(a);
-      if (in_agg || a.Distinct() || a.IgnoreNulls() ||
-          a.Having() != AggregateHavingModifier::kNone || a.HavingCondition() ||
-          !a.InnerOrderBy().empty() || a.InnerLimit() || a.SecondaryArg() ||
-          !a.TrailingArgs().empty() || a.WhereFilter() ||
-          a.NeedsGroupContext() || a.HasInnerGroupBy() ||
-          (op != AT::kCount && op != AT::kSum && op != AT::kMin &&
-           op != AT::kMax) ||
+      if (in_agg || a.Distinct() || a.IgnoreNulls() || a.HavingCondition() ||
+          a.WhereFilter() || a.NeedsGroupContext() || a.HasInnerGroupBy() ||
+          !OneOf(op, AT::kCount, AT::kSum, AT::kMin, AT::kMax) ||
           (!st && (!a.Child() || !self(self, a.Child(), true)))) {
         return false;
       }
@@ -768,9 +765,10 @@ StmtPtr TryPushUnionAllScalarAgg(const BoundaryCtx& c) {
       }
       return true;
     }
-    return n && n->Type() != TT::kQueryExp &&
-           n->Type() != TT::kWindowFunctionExp &&
-           n->Type() != TT::kAggregateExp && !ContainsParameterSlot(n) &&
+    return n &&
+           !OneOf(n->Type(), TT::kQueryExp, TT::kWindowFunctionExp,
+                  TT::kAggregateExp) &&
+           !ContainsParameterSlot(n) &&
            R::all_of(ExpressionChildren(n),
                      [&](const Expr& ch) { return self(self, ch, in_agg); });
   };
@@ -871,9 +869,8 @@ StmtPtr OptimizeDerivedBoundaries(const SelectStatement& statement,
   if (!derived.UnionAll().empty() &&
       (!derived.GetSetOperationTree() ||
        !derived.GetSetOperationTree()->grouped) &&
-      R::all_of(derived.SetOperationKinds(), [](SOK k) {
-        return k == SOK::kUnionAll || k == SOK::kUnion;
-      })) {
+      R::all_of(derived.SetOperationKinds(),
+                [](SOK k) { return OneOf(k, SOK::kUnionAll, SOK::kUnion); })) {
     if (!src.sample && statement.WhereClause()) {
       Exprs push, rem;
       for (const Expr& cj : SplitConjuncts(statement.WhereClause())) {

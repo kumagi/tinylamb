@@ -13,7 +13,6 @@
 #include <vector>
 
 #include "common/constants.hpp"
-#include "common/platform/range_selection.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/selection.hpp"
 #include "executor/selection_vector.hpp"
@@ -1672,41 +1671,6 @@ TEST(DataChunkTest, SelectionSimdDispatchesDoubleVarcharAndColVsCol) {
       BinaryExpressionExp(ColumnValueExp("s1"), BinaryOperation::kEquals,
                           ConstantValueExp(Value("K2").WithCollation(2))),
       0U);
-}
-
-TEST(DataChunkTest, CompactInt64ClosedRangePreservesOrderAndBoundaries) {
-  std::vector<int64_t> values(140);
-  for (size_t i = 0; i < values.size(); ++i) {
-    values[i] = static_cast<int64_t>(i) - 70;
-  }
-  values[0] = std::numeric_limits<int64_t>::min();
-  values[1] = std::numeric_limits<int64_t>::max();
-
-  std::vector<uint32_t> positions;
-  for (uint32_t i = 0; i < values.size(); i += 2) {
-    positions.push_back(i);
-  }
-  positions.push_back(1);
-  positions.push_back(3);
-
-  const int64_t lower = -20;
-  const int64_t upper = 25;
-  std::vector<uint32_t> expected;
-  for (uint32_t pos : positions) {
-    if (values[pos] >= lower && values[pos] <= upper) {
-      expected.push_back(pos);
-    }
-  }
-
-  const uint32_t out = platform::CompactInt64ClosedRange(
-      values.data(), positions.data(), static_cast<uint32_t>(positions.size()),
-      lower, upper);
-  positions.resize(out);
-
-  EXPECT_EQ(positions, expected);
-  EXPECT_EQ(platform::CompactInt64ClosedRange(values.data(), positions.data(),
-                                              out, 10, -10),
-            0U);
 }
 
 TEST(DataChunkTest, AppendFromNullWithMismatchedCollationPreservesTags) {

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/join_kind.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
@@ -24,7 +25,6 @@
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/hash_join_mode.hpp"
-#include "executor/join_kind.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"

@@ -7,8 +7,6 @@
 
 namespace tinylamb {
 
-// A zero-row alternative that preserves the child's output schema. The child
-// is retained for metadata but is never opened by EmitExecutor.
 class EmptyPlan final : public PlanBase {
  public:
   explicit EmptyPlan(Plan child);

@@ -6881,9 +6881,11 @@ TEST(PipelineP3bTest, StageJitFusedFilterProjectEndToEndAndErrorSemantics) {
     ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
   }
 
-  auto run_query = [&](const char* sql, bool legacy) -> std::vector<Row> {
-    const ScopedEnvVar engine("TINYLAMB_EXEC_ENGINE",
-                              legacy ? "legacy" : nullptr);
+  auto run_query = [&](const char* sql, bool unfused) -> std::vector<Row> {
+    const ScopedEnvVar no_jit("TINYLAMB_DISABLE_STAGE_JIT",
+                              unfused ? "1" : nullptr);
+    const ScopedEnvVar no_fuse("TINYLAMB_DISABLE_FUSED_FILTER_PROJECT",
+                               unfused ? "1" : nullptr);
     auto ctx = db->BeginReadOnlyContext();
     auto res = eng.Execute(ctx, sql);
     EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
@@ -6979,9 +6981,11 @@ TEST(PipelineP3bTest,
     ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
   }
 
-  auto run_query = [&](const char* sql, bool legacy) -> std::vector<Row> {
-    const ScopedEnvVar engine("TINYLAMB_EXEC_ENGINE",
-                              legacy ? "legacy" : nullptr);
+  auto run_query = [&](const char* sql, bool unfused) -> std::vector<Row> {
+    const ScopedEnvVar no_jit("TINYLAMB_DISABLE_STAGE_JIT",
+                              unfused ? "1" : nullptr);
+    const ScopedEnvVar no_fuse("TINYLAMB_DISABLE_FUSED_FILTER_AGG",
+                               unfused ? "1" : nullptr);
     auto ctx = db->BeginReadOnlyContext();
     auto res = eng.Execute(ctx, sql);
     EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();

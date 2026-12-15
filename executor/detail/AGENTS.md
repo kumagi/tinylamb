@@ -70,8 +70,7 @@ Namespace `relational_detail`. Promotion to a real layer is an open item.
   `OocHashBuildSink`, `OocGroupAggSink`, `OocWindowSink`, `OocSetOpInputSink`,
   `IncrementalSortSource`, `OocMergeJoinSource`, `OocBandJoinSource`,
   `OocRecursiveCteSource`, `OocApplySource`, etc.).
-- `columnar_table.{hpp,cpp}`, `radix_pack_helpers.hpp` — columnar
-  intermediate representation and radix/pack helpers.
+- `radix_pack_helpers.hpp` — radix/pack helpers for columnar batch processing.
 
 ## Layering notes
 
@@ -81,4 +80,4 @@ Namespace `relational_detail`. Promotion to a real layer is an open item.
 - `executor/detail/* -> query/statement.hpp` is V3' debt: the statement IR
   lives above its readers. Read-only use only.
 
-Test via: `./build/relational_regression_test`, `columnar_table_test`, `relational_extra_test`.
+Test via: `./build/relational_regression_test`, `relational_extra_test`.

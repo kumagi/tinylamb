@@ -1,3 +1,4 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_ZIGZAG_JOIN_PLAN_HPP
 #define TINYLAMB_ZIGZAG_JOIN_PLAN_HPP
 

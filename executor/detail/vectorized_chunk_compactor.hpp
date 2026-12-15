@@ -1,18 +1,4 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_EXECUTOR_DETAIL_VECTORIZED_CHUNK_COMPACTOR_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_VECTORIZED_CHUNK_COMPACTOR_HPP
@@ -23,14 +9,8 @@
 
 namespace tinylamb {
 
-// Data Chunk Compaction in Vectorized Execution
-// (Yiming Qiao, Huanchen Zhang — SIGMOD 2025 / DuckDB).
-//
-// AdaptiveCompactionController dynamically selects the fill threshold
-// (fraction of vector_size) online using an EMA cost model measuring total
-// nanoseconds per output tuple (including copy + downstream consume) across
-// candidate thresholds, with round-robin periodic re-exploration across all
-// arms.
+// Adaptive chunk compaction controller (SIGMOD 2025 / DuckDB) selecting
+// vector fill thresholds online via EMA cost per tuple and periodic explore.
 class AdaptiveCompactionController {
  public:
   static constexpr size_t kNumArms = 5;

@@ -19,7 +19,6 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/data_chunk.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
@@ -44,148 +43,6 @@
 
 namespace tinylamb {
 namespace {
-
-TEST(ExecutorDetailDirectPart4Test,
-     ColumnarTableSubstrConstantAndMergeCoverage) {
-  using relational_detail::ChunkStringArena;
-  using relational_detail::ColumnarChunk;
-  using relational_detail::ColumnarColumn;
-  using relational_detail::ColumnarTable;
-  using relational_detail::Relation;
-
-  ChunkStringArena arena;
-
-  {
-    ColumnarColumn null_src;
-    null_src.Init(ValueType::kNull, false, false, 0);
-    ColumnarColumn dst_empty;
-    EXPECT_TRUE(
-        dst_empty.AppendSubstringFrom(null_src, 0, nullptr, 3, 1, 2, true, 0));
-    ColumnarColumn dst_str;
-    dst_str.Init(ValueType::kVarChar, false, false, 1);
-    dst_str.strings.emplace_back("head");
-    EXPECT_TRUE(
-        dst_str.AppendSubstringFrom(null_src, 0, nullptr, 2, 1, 2, true, 1));
-    EXPECT_TRUE(dst_str.has_null);
-  }
-
-  {
-    ColumnarColumn mixed_src;
-    mixed_src.is_uniform = false;
-    mixed_src.fallback.emplace_back("abcdef");
-    mixed_src.fallback.emplace_back();
-    mixed_src.fallback.emplace_back("あいうえお");
-    ColumnarColumn dst;
-    EXPECT_TRUE(
-        dst.AppendSubstringFrom(mixed_src, 0, nullptr, 3, 2, 2, true, 0));
-    EXPECT_EQ(dst.ValueAt(0), Value("bc"));
-    EXPECT_TRUE(dst.ValueAt(1).IsNull());
-
-    ColumnarColumn bad_src;
-    bad_src.is_uniform = false;
-    bad_src.fallback.emplace_back(int64_t{42});
-    EXPECT_FALSE(
-        dst.AppendSubstringFrom(bad_src, 0, nullptr, 1, 1, 1, true, 3));
-  }
-
-  {
-    ColumnarColumn const_str_src;
-    const_str_src.SetConstantString("hello_world", false, 4);
-    ColumnarColumn const_null_src;
-    const_null_src.SetConstantNull(ValueType::kVarChar, false, false, 2);
-
-    ColumnarColumn dst_c;
-    EXPECT_TRUE(
-        dst_c.AppendSubstringFrom(const_str_src, 0, nullptr, 2, 1, 5, true, 0));
-    EXPECT_TRUE(
-        dst_c.AppendSubstringFrom(const_str_src, 0, nullptr, 2, 1, 5, true, 2));
-    EXPECT_TRUE(
-        dst_c.AppendSubstringFrom(const_str_src, 0, nullptr, 1, 7, 5, true, 4));
-    EXPECT_TRUE(dst_c.AppendSubstringFrom(const_null_src, 0, nullptr, 1, 1, 2,
-                                          true, 5));
-
-    ColumnarColumn dst_n;
-    EXPECT_TRUE(dst_n.AppendSubstringFrom(const_null_src, 0, nullptr, 2, 1, 2,
-                                          true, 0));
-  }
-
-  {
-    ColumnarColumn col_i;
-    col_i.SetConstantInt(ValueType::kInt64, false, 7, 2);
-    col_i.AppendConstant(Value(int64_t{7}), 2, &arena, 2);
-    col_i.AppendConstant(Value(), 1, &arena, 4);
-    col_i.AppendConstant(Value(int64_t{9}), 1, &arena, 5);
-    col_i.AppendConstant(Value(), 1, &arena, 6);
-
-    ColumnarColumn col_d;
-    col_d.SetConstantDouble(-0.0, 2);
-    col_d.AppendConstant(Value(0.0), 1, &arena, 2);
-    col_d.AppendConstant(Value(3.5), 1, &arena, 3);
-    col_d.AppendConstant(Value(), 1, &arena, 4);
-
-    ColumnarColumn col_s;
-    col_s.SetConstantString("abc", false, 2);
-    col_s.AppendConstant(Value("abc"), 2, &arena, 2);
-    col_s.AppendConstant(Value("xyz"), 1, &arena, 4);
-    col_s.AppendConstant(Value(), 1, &arena, 5);
-
-    ColumnarColumn col_mix;
-    col_mix.is_uniform = false;
-    col_mix.fallback.emplace_back(1);
-    col_mix.AppendConstant(Value(2), 2, &arena, 1);
-    EXPECT_EQ(col_mix.fallback.size(), 3U);
-  }
-
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
-                        Database::Create("p4_rel_" + RandomString()));
-  TransactionContext ctx = db->BeginContext();
-  const Schema rs("r", {Column("a", ValueType::kInt64)});
-
-  auto make_col_shard = [&](int64_t val, bool uniform) {
-    Relation rel(ctx.execution_runtime());
-    rel.schema = rs;
-    auto tbl = std::make_shared<ColumnarTable>();
-    ColumnarChunk ch;
-    ch.rows = 1;
-    ColumnarColumn c;
-    c.Init(ValueType::kInt64, false, false, 1);
-    c.ints.push_back(val);
-    ch.columns.push_back(std::move(c));
-    tbl->AppendChunk(std::move(ch));
-    tbl->AppendKeepalive(std::make_shared<int>(1));
-    rel.SetColumnarTable(std::move(tbl), uniform);
-    return rel;
-  };
-
-  Relation out(ctx.execution_runtime());
-  out.schema = rs;
-  auto out_tbl = std::make_shared<ColumnarTable>();
-  ColumnarChunk och;
-  och.rows = 1;
-  ColumnarColumn oc;
-  oc.Init(ValueType::kInt64, false, false, 1);
-  oc.ints.push_back(1);
-  och.columns.push_back(std::move(oc));
-  out_tbl->AppendChunk(std::move(och));
-  out_tbl->AppendKeepalive(std::make_shared<int>(9));
-  out.SetColumnarTable(std::move(out_tbl), true);
-
-  std::vector<Relation> col_shards;
-  col_shards.push_back(make_col_shard(2, true));
-  col_shards.push_back(make_col_shard(3, false));
-  ASSERT_SUCCESS(Relation::MergeShardsInto(col_shards, &out));
-  EXPECT_EQ(out.TotalRows(), 3U);
-
-  std::vector<Relation> mixed_shards;
-  mixed_shards.push_back(make_col_shard(4, true));
-  Relation row_shard(ctx.execution_runtime());
-  row_shard.schema = rs;
-  row_shard.AddRow(Row({Value(5)}));
-  mixed_shards.push_back(std::move(row_shard));
-  ASSERT_SUCCESS(Relation::MergeShardsInto(mixed_shards, &out));
-  EXPECT_EQ(out.TotalRows(), 5U);
-  ASSERT_SUCCESS(ctx.PreCommit());
-}
 
 TEST(ExecutorDetailDirectPart4Test, JsonArraysAggAccumulatorAndEvalCoverage) {
   using relational_detail::AggregateAccumulator;
@@ -853,48 +710,20 @@ TEST(ExecutorDetailDirectPart4Test,
       EXPECT_FALSE(run_rel(ctx, sql).empty()) << sql;
     }
 
-    // 5. ApplyWindows halo ORDER BY + LIMIT + OFFSET on both Row and Columnar
-    // relations.
+    // 5. ApplyWindows halo ORDER BY + LIMIT + OFFSET on a Row relation.
     {
       using relational_detail::ApplyWindows;
-      using relational_detail::ColumnarChunk;
-      using relational_detail::ColumnarColumn;
-      using relational_detail::ColumnarTable;
       Relation row_w(ctx.execution_runtime());
       row_w.schema = Schema("w", {Column("id", ValueType::kInt64),
                                   Column("v", ValueType::kDouble)});
-      auto col_tbl = std::make_shared<ColumnarTable>();
-      ColumnarChunk ch;
-      ch.rows = 80;
-      ColumnarColumn c_id;
-      c_id.Init(ValueType::kInt64, false, false, 80);
-      ColumnarColumn c_v;
-      c_v.Init(ValueType::kDouble, false, false, 80);
       for (int64_t i = 0; i < 80; ++i) {
-        const int64_t k = 79 - i;
-        const auto dv = static_cast<double>(i);
-        row_w.AddRow(Row({Value(k), Value(dv)}));
-        c_id.ints.push_back(k);
-        c_v.doubles.push_back(dv);
+        row_w.AddRow(Row({Value(79 - i), Value(static_cast<double>(i))}));
       }
-      ch.columns.push_back(std::move(c_id));
-      ch.columns.push_back(std::move(c_v));
-      col_tbl->AppendChunk(std::move(ch));
-      Relation col_w(ctx.execution_runtime());
-      col_w.schema = row_w.schema;
-      col_w.SetColumnarTable(std::move(col_tbl), true);
-
       auto wstmt = parse_select(
           "SELECT id, SUM(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 2 "
           "FOLLOWING) FROM w ORDER BY id LIMIT 10 OFFSET 15");
       auto wr1 = ApplyWindows(ctx, *wstmt, std::move(row_w), nullptr, {}, true);
       ASSERT_TRUE(wr1.HasValue()) << wr1.GetStatus();
-      auto wstmt2 = parse_select(
-          "SELECT id, SUM(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 2 "
-          "FOLLOWING) FROM w ORDER BY id LIMIT 10 OFFSET 15");
-      auto wr2 =
-          ApplyWindows(ctx, *wstmt2, std::move(col_w), nullptr, {}, true);
-      ASSERT_TRUE(wr2.HasValue()) << wr2.GetStatus();
     }
 
     // 6. OocRecursiveCteSource iterative/spill/BY NAME + SkewCallStream OOC

@@ -20,7 +20,6 @@
 #include "database/database.hpp"
 #include "executor/constant_executor.hpp"
 #include "executor/detail/expression_eval.hpp"
-#include "executor/detail/grouped_numeric_hash.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/executor_base.hpp"
@@ -144,26 +143,6 @@ TEST(RelationSpillOrderExtraTest, SpillFailureLatchesWithoutRetryStorm) {
   EXPECT_EQ(runtime.relation_spills, 1U);
   EXPECT_LT(rel.TotalRows(), kInsertRows);
   EXPECT_EQ(rel.ForEachRow([](const Row&) {}), rel.GetStatus());
-}
-
-TEST(GroupedNumericHashExtraTest, RejectedBeginDisablesMatchesAndPush) {
-  relational_detail::GroupedNumericHash hash({0}, /*track_matches=*/false);
-  Column ci_col("k", ValueType::kVarChar);
-  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
-  const Schema ci_schema("t", {ci_col});
-
-  auto sink = hash.Sink();
-  auto began = sink.begin(ci_schema, 4, 1);
-
-  ASSERT_TRUE(began.HasValue());
-  EXPECT_FALSE(began.Value());
-  EXPECT_FALSE(hash.Supported());
-  size_t hits = 0;
-  const std::vector<Value> probe = {Value("a")};
-  const std::vector<size_t> keys = {0};
-  hash.Matches(probe, keys, [&](auto) { ++hits; });
-  EXPECT_EQ(hits, 0U);
-  EXPECT_NE(sink.push(0, 0, probe), Status::kSuccess);
 }
 
 TEST(AggregateAccumulatorExtraTest,
@@ -342,7 +321,8 @@ TEST(StageATopNDeferralTest, ExactRowsAndTopNStatsWithDivision) {
                                                       ColumnValueExp("b")))},
         {"t"}, Expression{},
         {SelectStatement::OrderByTerm{.expression = ColumnValueExp("k"),
-                                      .ascending = true}},
+                                      .ascending = true,
+                                      .nulls_first = std::nullopt}},
         limit, offset);
   };
   const auto make_input = [&](size_t count) {
@@ -433,7 +413,8 @@ TEST(StageATopNDeferralTest, DiscardedAndWinningDivisionByZeroStillError) {
                                                       ColumnValueExp("b")))},
         {"t"}, Expression{},
         {SelectStatement::OrderByTerm{.expression = ColumnValueExp("k"),
-                                      .ascending = true}},
+                                      .ascending = true,
+                                      .nulls_first = std::nullopt}},
         limit, offset);
     if (with_ties) {
       stmt.SetWithTies(true);

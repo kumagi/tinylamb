@@ -30,12 +30,7 @@ size_t WorkTableRowHash::operator()(const Row& row) const {
     uint64_t h = 0;
     if (value.type == ValueType::kVarChar && !value.IsNull() &&
         !value.IsInterval()) {
-      // EqualUnderCollation folds a VARCHAR pair when EITHER side carries a
-      // case-insensitive tag, so hash every text cell folded (tagged or not)
-      // so CI-tagged and untagged peers land in the same bucket (mirrors
-      // executor/distinct.cpp DistinctRowHash).  T3752: fold-and-hash
-      // streams the bytes instead of materializing FoldCaseForCollation's
-      // scratch string per cell.
+      // Fold all text cells so CI-tagged and untagged peers land in one bucket.
       h = HashFoldedForCollation(value.value.varchar_value);
     } else {
       h = std::hash<Value>()(CanonicalDistinctValue(value));

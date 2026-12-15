@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_PROJECTION_HPP
 #define TINYLAMB_PROJECTION_HPP
@@ -65,10 +51,7 @@ class Projection : public ExecutorBase {
   std::vector<NamedExpression> expressions_;
   std::vector<size_t> direct_columns_;
   std::vector<uint32_t> direct_selection_;
-  // Repeated scalar subexpressions are evaluated into hidden batch columns
-  // and the visible expressions refer to those columns.  This keeps CSE
-  // batch-local (and therefore safe across volatile/query expressions) while
-  // avoiding an additional materialized relation.
+  // Batch-local CSE slots evaluated into hidden columns.
   std::vector<Expression> cse_expressions_;
   std::vector<std::string> cse_names_;
   std::vector<size_t> cse_use_counts_;

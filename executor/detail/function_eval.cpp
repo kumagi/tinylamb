@@ -336,20 +336,26 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
   const std::string& name = call.FuncName();
   const std::string_view name_view(name);
   const ScalarFunctionId fn_id = call.FuncId();
+  auto eval = [&](const Expression& e) {
+    return TryEvaluate(e, scope, aggregates, context, ctes);
+  };
+  auto eval_prot = [&](const Expression& e) {
+    return TryEvaluateProtected(e, scope, aggregates, context, ctes);
+  };
+  auto err_arg = [](const std::string& msg) {
+    return StatusError(StatusCode::kInvalidArgument, msg);
+  };
 
   switch (fn_id) {
     case ScalarFunctionId::kProtoRepeatedGuard: {
       if (call.Args().size() != 2) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "$proto_repeated_guard requires 2 arguments");
+        return err_arg("$proto_repeated_guard requires 2 arguments");
       }
-      ASSIGN_OR_RETURN(
-          Value, arr,
-          (TryEvaluate(call.Args()[0], scope, aggregates, context, ctes)));
+      ASSIGN_OR_RETURN(Value, arr, eval(call.Args()[0]));
       ASSIGN_OR_RETURN(Value, arg1_or_check,
                        (ExecuteFunction(name, {std::move(arr), Value(true)})));
       (void)arg1_or_check;
-      return TryEvaluate(call.Args()[1], scope, aggregates, context, ctes);
+      return eval(call.Args()[1]);
     }
     case ScalarFunctionId::kProtoFieldGuard:
     case ScalarFunctionId::kProtoEnumGuard: {
@@ -357,25 +363,18 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       const size_t expected =
           fn_id == ScalarFunctionId::kProtoFieldGuard ? 3 : 2;
       if (args.size() != expected) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           name + " argument count mismatch");
+        return err_arg(name + " argument count mismatch");
       }
-      ASSIGN_OR_RETURN(
-          Value, value,
-          (TryEvaluate(args[0], scope, aggregates, context, ctes)));
+      ASSIGN_OR_RETURN(Value, value, eval(args[0]));
       if (!value.IsNull()) {
-        ASSIGN_OR_RETURN(
-            Value, type_value,
-            (TryEvaluate(args[1], scope, aggregates, context, ctes)));
+        ASSIGN_OR_RETURN(Value, type_value, eval(args[1]));
         std::vector<Value> check_args{value, std::move(type_value)};
         if (expected == 3) {
           check_args.emplace_back();
         }
         RETURN_IF_FAIL(ExecuteFunction(name, check_args).GetStatus());
       }
-      return expected == 3
-                 ? TryEvaluate(args[2], scope, aggregates, context, ctes)
-                 : StatusOr<Value>(std::move(value));
+      return expected == 3 ? eval(args[2]) : StatusOr<Value>(std::move(value));
     }
     case ScalarFunctionId::kTimeAdd:
     case ScalarFunctionId::kTimeSub:
@@ -388,15 +387,11 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     case ScalarFunctionId::kDateBucket:
     case ScalarFunctionId::kDatetimeBucket:
     case ScalarFunctionId::kTimestampBucket:
-      return EvaluateTemporalIntervalFunction(
-          call, [&](const Expression& argument) {
-            return TryEvaluate(argument, scope, aggregates, context, ctes);
-          });
+      return EvaluateTemporalIntervalFunction(call, eval);
     case ScalarFunctionId::kCoalesce:
     case ScalarFunctionId::kIfnull: {
       if (fn_id == ScalarFunctionId::kIfnull && call.Args().size() != 2) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "IFNULL requires 2 arguments");
+        return err_arg("IFNULL requires 2 arguments");
       }
       static const Schema empty_schema;
       const Schema& schema =
@@ -405,9 +400,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           (scope.outer != nullptr) ? scope.outer->schema : nullptr;
       ASSIGN_OR_RETURN(TypeTag, common, (call.CoalesceType(schema, outer)));
       for (const Expression& argument : call.Args()) {
-        ASSIGN_OR_RETURN(
-            Value, value,
-            (TryEvaluate(argument, scope, aggregates, context, ctes)));
+        ASSIGN_OR_RETURN(Value, value, eval(argument));
         if (!value.IsNull()) {
           return NormalizeBranchValue(std::move(value), common);
         }
@@ -416,68 +409,46 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     case ScalarFunctionId::kIf: {
       if (call.Args().size() != 3) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "IF requires 3 arguments");
+        return err_arg("IF requires 3 arguments");
       }
       const TypeTag target =
           PromotedBranchType(scope, {call.Args()[1], call.Args()[2]});
-      ASSIGN_OR_RETURN(
-          Value, condition,
-          (TryEvaluate(call.Args()[0], scope, aggregates, context, ctes)));
+      ASSIGN_OR_RETURN(Value, condition, eval(call.Args()[0]));
       const bool take_then = !condition.IsNull() && Truthy(condition);
-      ASSIGN_OR_RETURN(Value, taken,
-                       (TryEvaluate(call.Args()[take_then ? 1 : 2], scope,
-                                    aggregates, context, ctes)));
+      ASSIGN_OR_RETURN(Value, taken, eval(call.Args()[take_then ? 1 : 2]));
       return NormalizeBranchValue(std::move(taken), target);
     }
     case ScalarFunctionId::kIferror: {
       if (call.Args().size() != 2) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "IFERROR requires 2 arguments");
+        return err_arg("IFERROR requires 2 arguments");
       }
       const TypeTag target = PromotedBranchType(scope, call.Args());
-      StatusOr<Value> attempt = TryEvaluateProtected(call.Args()[0], scope,
-                                                     aggregates, context, ctes);
+      StatusOr<Value> attempt = eval_prot(call.Args()[0]);
       if (attempt.HasValue()) {
         return NormalizeBranchValue(attempt.MoveValue(), target);
       }
-      ASSIGN_OR_RETURN(Value, fallback,
-                       (TryEvaluateProtected(call.Args()[1], scope, aggregates,
-                                             context, ctes)));
+      ASSIGN_OR_RETURN(Value, fallback, eval_prot(call.Args()[1]));
       return NormalizeBranchValue(std::move(fallback), target);
     }
     case ScalarFunctionId::kIserror: {
       if (call.Args().size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "ISERROR requires 1 argument");
+        return err_arg("ISERROR requires 1 argument");
       }
-      return Value(!TryEvaluateProtected(call.Args()[0], scope, aggregates,
-                                         context, ctes)
-                        .HasValue());
+      return Value(!eval_prot(call.Args()[0]).HasValue());
     }
     case ScalarFunctionId::kNulliferror: {
       if (call.Args().size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "NULLIFERROR requires 1 argument");
+        return err_arg("NULLIFERROR requires 1 argument");
       }
-      StatusOr<Value> attempt = TryEvaluateProtected(call.Args()[0], scope,
-                                                     aggregates, context, ctes);
-      if (!attempt.HasValue()) {
-        return Value();
-      }
-      return attempt;
+      StatusOr<Value> attempt = eval_prot(call.Args()[0]);
+      return attempt.HasValue() ? std::move(attempt) : StatusOr<Value>(Value());
     }
     case ScalarFunctionId::kInternalBetween: {
       if (call.Args().size() != 3) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "__between requires 3 arguments");
+        return err_arg("__between requires 3 arguments");
       }
-      ASSIGN_OR_RETURN(
-          Value, lhs,
-          (TryEvaluate(call.Args()[0], scope, aggregates, context, ctes)));
-      ASSIGN_OR_RETURN(
-          Value, lo,
-          (TryEvaluate(call.Args()[1], scope, aggregates, context, ctes)));
+      ASSIGN_OR_RETURN(Value, lhs, eval(call.Args()[0]));
+      ASSIGN_OR_RETURN(Value, lo, eval(call.Args()[1]));
       ASSIGN_OR_RETURN(
           Value, lower,
           TryEvaluateBinary(BinaryOperation::kGreaterThanEquals, lhs, lo));
@@ -485,9 +456,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           lower.value.int_value == 0) {
         return Value(int64_t{0});
       }
-      ASSIGN_OR_RETURN(
-          Value, hi,
-          (TryEvaluate(call.Args()[2], scope, aggregates, context, ctes)));
+      ASSIGN_OR_RETURN(Value, hi, eval(call.Args()[2]));
       ASSIGN_OR_RETURN(
           Value, upper,
           TryEvaluateBinary(BinaryOperation::kLessThanEquals, lhs, hi));
@@ -495,12 +464,9 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
     }
     case ScalarFunctionId::kHllCountExtract: {
       if (call.Args().size() != 1) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "HLL_COUNT.EXTRACT requires 1 argument");
+        return err_arg("HLL_COUNT.EXTRACT requires 1 argument");
       }
-      ASSIGN_OR_RETURN(
-          Value, sketch,
-          (TryEvaluate(call.Args()[0], scope, aggregates, context, ctes)));
+      ASSIGN_OR_RETURN(Value, sketch, eval(call.Args()[0]));
       if (sketch.IsNull()) {
         return Value(int64_t{0});
       }
@@ -509,8 +475,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
       std::vector<std::string> entries;
       if (!DecodeSketch(SketchBytesOf(sketch), &typecode, &precision,
                         &entries)) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "Invalid sketch in HLL_COUNT.EXTRACT");
+        return err_arg("Invalid sketch in HLL_COUNT.EXTRACT");
       }
       return Value(static_cast<int64_t>(entries.size()));
     }
@@ -535,37 +500,27 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
               std::string(argument->AsColumnValue().GetColumnName().name));
           continue;
         }
-        ASSIGN_OR_RETURN(
-            Value, argument_value,
-            (TryEvaluate(argument, scope, aggregates, context, ctes)));
+        ASSIGN_OR_RETURN(Value, argument_value, eval(argument));
         arguments.push_back(std::move(argument_value));
       }
       if (name_view.starts_with("kll_quantiles.extract_")) {
         if (arguments.size() != 2) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "KLL_QUANTILES.EXTRACT requires 2 arguments");
+          return err_arg("KLL_QUANTILES.EXTRACT requires 2 arguments");
         }
         const Value& sketch = arguments[0];
         const Value& number = arguments[1];
-        if (number.IsNull()) {
-          return StatusError(
-              StatusCode::kInvalidArgument,
+        if (number.IsNull() ||
+            (number.type == ValueType::kInt64 && number.value.int_value < 1)) {
+          return err_arg(
               "The second argument to KLL_QUANTILES.EXTRACT must be positive");
         }
         if (number.type != ValueType::kInt64) {
-          return StatusError(StatusCode::kInvalidArgument,
-                             "The second argument to KLL_QUANTILES.EXTRACT "
-                             "must be an INT64");
+          return err_arg(
+              "The second argument to KLL_QUANTILES.EXTRACT must be an INT64");
         }
-        if (number.value.int_value < 1) {
-          return StatusError(
-              StatusCode::kInvalidArgument,
-              "The second argument to KLL_QUANTILES.EXTRACT must be positive");
-        }
-        if (sketch.IsNull()) {
-          return Value();
-        }
-        return TryExtractSketchQuantilesStatic(sketch, number.value.int_value);
+        return sketch.IsNull() ? Value()
+                               : TryExtractSketchQuantilesStatic(
+                                     sketch, number.value.int_value);
       }
       if (fn_id == ScalarFunctionId::kConcat && arguments.empty()) {
         return Value(std::string());
@@ -575,8 +530,7 @@ StatusOr<Value> TryEvaluateFunction(  // NOLINT(misc-no-recursion)
           delegated.GetStatus() == Status::kInvalidArgument &&
           delegated.GetStatus().GetMessage() ==
               ("Function calls are not yet executable: " + name)) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "unsupported function " + name);
+        return err_arg("unsupported function " + name);
       }
       return delegated;
     }

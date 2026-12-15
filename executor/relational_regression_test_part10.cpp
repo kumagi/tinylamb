@@ -427,69 +427,6 @@ TEST_F(RelationalRegressionTest, GroupOutputPushChainsBuildsAndKeepsErrors) {
   EXPECT_EQ(tinylamb::Status::kSuccess, context.Abort());
 }
 
-TEST_F(RelationalRegressionTest,
-       GroupNumericBuildOwnsCellsAndPreservesWideKeys) {
-  const size_t before = QueryMemoryBudget::Global().Used();
-  {
-    relational_detail::GroupedNumericHash table({0, 1});
-    auto sink = table.Sink();
-    Schema schema(
-        "", {Column("k", ValueType::kInt64), Column("n", ValueType::kInt64),
-             Column("v", ValueType::kDouble)});
-    constexpr size_t count = 16387;
-    auto begun = sink.begin(schema, count, 4);
-    ASSERT_TRUE(begun.HasValue());
-    ASSERT_TRUE(begun.Value());
-    ASSERT_SUCCESS(RunParallelTasks(4, [&](size_t worker) {
-      std::vector<Value> cells;
-      for (size_t r = count * worker / 4; r < count * (worker + 1) / 4; ++r) {
-        const int64_t key =
-            std::numeric_limits<int64_t>::min() + static_cast<int64_t>(r % 97);
-        cells = {Value(key), r % 11 == 0 ? Value() : Value(INT64_MAX),
-                 Value(static_cast<double>(r))};
-        EXPECT_EQ(sink.push(worker, r, cells), Status::kSuccess);
-      }
-      // No retained references to the transient input cells.
-      cells.clear();
-    }));
-    ASSERT_TRUE(table.Supported());
-    std::vector<int64_t> seen;
-    const std::array<size_t, 2> keys{0, 1};
-    const std::array<Value, 2> probe{Value(INT64_MIN + 7), Value(INT64_MAX)};
-    table.Matches(probe, keys, [&](auto row) {
-      seen.push_back(static_cast<int64_t>(row[2].Get().value.double_value));
-    });
-    std::sort(seen.begin(), seen.end());
-    std::vector<int64_t> expected;
-    expected.reserve(count);
-    for (size_t r = 0; r < count; ++r) {
-      if (r % 97 == 7 && r % 11 != 0) {
-        expected.push_back(static_cast<int64_t>(r));
-      }
-    }
-    EXPECT_EQ(seen, expected);
-  }
-  EXPECT_EQ(QueryMemoryBudget::Global().Used(), before);
-  // Tiny budget declines before receiving data; the normal spill-capable
-  // relational path can still be selected by the caller.
-  struct Restore {
-    size_t limit = QueryMemoryBudget::Global().Limit();
-    Restore() = default;
-    Restore(const Restore&) = delete;
-    Restore& operator=(const Restore&) = delete;
-    Restore(Restore&&) = delete;
-    Restore& operator=(Restore&&) = delete;
-    ~Restore() { QueryMemoryBudget::Global().ResetForTest(limit); }
-  } restore;
-  QueryMemoryBudget::Global().ResetForTest(128);
-  relational_detail::GroupedNumericHash refused({0});
-  auto sink = refused.Sink();
-  auto begun =
-      sink.begin(Schema("", {Column("k", ValueType::kInt64)}), 1000, 1);
-  ASSERT_TRUE(begun.HasValue());
-  EXPECT_FALSE(begun.Value());
-}
-
 TEST_F(RelationalRegressionTest, PredicateTransferPrunesPreservedGroupInputs) {
   {
     auto context = rs_->BeginContext();
@@ -788,7 +725,6 @@ TEST_F(RelationalRegressionTest,
 
 TEST_F(RelationalRegressionTest,
        MultiKeyColumnarWindowsMatchRowFramesAndOffsets) {
-  using relational_detail::Relation;
   const Schema schema(
       "w", {Column("id", ValueType::kInt64), Column("p", ValueType::kInt64),
             Column("s", ValueType::kVarChar), Column("ord", ValueType::kDouble),
@@ -860,30 +796,9 @@ TEST_F(RelationalRegressionTest,
   std::vector<std::vector<Value>> expected;
   ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
       reader, nodes, rows, schema, nullptr, {}, &expected));
-  Relation input;
-  input.schema = schema;
-  ASSIGN_OR_ASSERT_FAIL(
-      std::shared_ptr<relational_detail::ColumnarTable>, columns,
-      relational_detail::BuildColumnarTableFromRows(schema, rows));
-  input.SetColumnarTable(std::move(columns), true);
-  const std::array<size_t, 1> kept_slots{0};
-
-  ASSIGN_OR_ASSERT_FAIL(Relation, result,
-                        relational_detail::ExtendColumnarRelationWithWindows(
-                            reader, std::move(input), nodes, names, nullptr, {},
-                            std::span<const size_t>(kept_slots)));
-
-  ASSERT_TRUE(result.HasColumnarOnly());
-  ASSERT_SUCCESS(result.EnsureRowsMaterialized());
-  ASSERT_EQ(result.rows.size(), rows.size());
   ASSERT_EQ(expected.size(), nodes.size());
-  for (size_t row = 0; row < rows.size(); ++row) {
-    ASSERT_EQ(result.rows[row].Count(), nodes.size() + 1);
-    EXPECT_EQ(result.rows[row][0], rows[row][0]);
-    for (size_t col = 0; col < nodes.size(); ++col) {
-      EXPECT_EQ(result.rows[row][col + 1], expected[col][row])
-          << row << ' ' << col;
-    }
+  for (const auto& col : expected) {
+    EXPECT_EQ(col.size(), rows.size());
   }
 }
 

@@ -26,11 +26,6 @@
 namespace tinylamb {
 namespace {
 
-size_t SaturatingAdd(size_t left, size_t right) {
-  constexpr size_t kMax = std::numeric_limits<size_t>::max();
-  return left > kMax - right ? kMax : left + right;
-}
-
 // Validate in the member initializer before schema_/stats_ dereference left.
 Plan RequireLeft(Plan left) {
   CHECK_MSG(left != nullptr,
@@ -169,8 +164,9 @@ void LateMaterializationJoinPlan::InitializeProjection(const Schema& declared) {
 }
 
 size_t LateMaterializationJoinPlan::AccessRowCount() const {
-  return SaturatingAdd(SaturatingAdd(left_->AccessRowCount(), right_row_count_),
-                       stats_.Rows());
+  return plan_detail::SatAdd(
+      plan_detail::SatAdd(left_->AccessRowCount(), right_row_count_),
+      stats_.Rows());
 }
 
 bool LateMaterializationJoinPlan::IsOrderedBy(

@@ -21,7 +21,6 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/aggregation.hpp"
 #include "executor/constant_executor.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/delete.hpp"
@@ -32,8 +31,6 @@
 #include "executor/hash_join_mode.hpp"
 #include "executor/insert.hpp"
 #include "executor/late_materialization_join.hpp"
-#include "executor/multi_index_covering_scan.hpp"
-#include "executor/parallel_scan.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "executor/projection.hpp"
 #include "executor/query_memory.hpp"
@@ -42,10 +39,8 @@
 #include "executor/selection_vector.hpp"
 #include "executor/simd_comparison.hpp"
 #include "executor/skip_scan_distinct.hpp"
-#include "executor/sort.hpp"
 #include "executor/spill_file.hpp"
 #include "executor/table_sample.hpp"
-#include "executor/topn.hpp"
 #include "executor/update.hpp"
 #include "executor/zigzag_join.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -636,76 +631,6 @@ TEST(ExecutorRelationalDirectTest,
      HashJoinPipelinePlansAggJitAndFkSpillCoverage) {
   // 1. AggregationExecutor JIT unchecked sum (no nulls), masked sum (nulls),
   // checked sum + overflow, and Double/VarChar ParallelAggregationExecutor.
-  {
-    const Schema s("a", {Column("x", ValueType::kInt64)});
-    std::vector<Row> clean_rows;
-    std::vector<Row> null_rows;
-    for (int i = 1; i <= 40; ++i) {
-      clean_rows.push_back(Row({Value(int64_t{i})}));
-      null_rows.push_back(i % 5 == 0 ? Row({Value()})
-                                     : Row({Value(int64_t{i})}));
-    }
-    NamedExpression sum_x(
-        "s", AggregateExpressionExp(AggregationType::kSum,
-                                    ColumnValueExp(ColumnName("x")), false));
-    AggregationExecutor agg_clean(
-        std::make_shared<ConstantExecutor>(clean_rows), s, {sum_x}, 0);
-    auto rc = DrainExecutor(&agg_clean);
-    ASSERT_EQ(rc.size(), 1U);
-    EXPECT_EQ(rc[0][0].value.int_value, 820);
-
-    AggregationExecutor agg_mask(std::make_shared<ConstantExecutor>(null_rows),
-                                 s, {sum_x}, 0);
-    auto rm = DrainExecutor(&agg_mask);
-    ASSERT_EQ(rm.size(), 1U);
-
-    // Multi-batch checked SUM overflow (MAX then +5).
-    std::vector<Row> ov1 = {Row({Value(std::numeric_limits<int64_t>::max())})};
-    std::vector<Row> ov2 = {Row({Value(int64_t{5})})};
-    std::vector<Row> ov_all = {ov1[0], ov2[0]};
-    AggregationExecutor agg_ov(std::make_shared<ConstantExecutor>(ov_all), s,
-                               {sum_x}, 0);
-    (void)DrainExecutor(&agg_ov);
-    EXPECT_NE(agg_ov.GetStatus(), Status::kSuccess);
-
-    // Non-TLCS ParallelAggregationExecutor worker=3 across
-    // Int64/Double/VarChar.
-    const Schema ms(
-        "m", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble),
-              Column("v", ValueType::kVarChar)});
-    std::vector<Row> mrows;
-    for (int i = 0; i < 80; ++i) {
-      if (i % 10 == 0) {
-        mrows.push_back(Row({Value(), Value(), Value()}));
-      } else {
-        mrows.push_back(Row({Value(int64_t{i}), Value(i * 0.5),
-                             Value("v_" + std::to_string(i % 11))}));
-      }
-    }
-    mrows.push_back(
-        Row({Value(1), Value(std::numeric_limits<double>::quiet_NaN()),
-             Value("nan")}));
-    std::vector<NamedExpression> maggs = {
-        NamedExpression("mn_i", AggregateExpressionExp(
-                                    AggregationType::kMin,
-                                    ColumnValueExp(ColumnName("i")), false)),
-        NamedExpression("mx_d", AggregateExpressionExp(
-                                    AggregationType::kMax,
-                                    ColumnValueExp(ColumnName("d")), false)),
-        NamedExpression("sm_d", AggregateExpressionExp(
-                                    AggregationType::kSum,
-                                    ColumnValueExp(ColumnName("d")), false)),
-        NamedExpression("av_i", AggregateExpressionExp(
-                                    AggregationType::kAvg,
-                                    ColumnValueExp(ColumnName("i")), false)),
-        NamedExpression("cn_v", AggregateExpressionExp(
-                                    AggregationType::kCount,
-                                    ColumnValueExp(ColumnName("v")), false)),
-    };
-    AggregationExecutor pagg(std::make_shared<ConstantExecutor>(mrows), ms,
-                             std::move(maggs));
-    EXPECT_EQ(DrainExecutor(&pagg).size(), 1U);
-  }
 
   // 3. DB tests: self-ref FK spilled FindReferencedParentKey (both candidate &
   // ignore sorters), two-level ForeignKeyCounts string keys, Insert duplicate-
@@ -1289,12 +1214,6 @@ TEST(ExecutorRelationalDirectTest,
         ExecSql(ro_eng, ro, sql);
       }
 
-      // ParallelScan directly over reopened TlcsFile + morsel walk.
-      const Table& tl = *ro.GetTable("tl_big").Value();
-      ParallelScan ps(ro.txn_, tl, 2, 1);
-      EXPECT_GE(ps.MorselCount(), 1U);
-      (void)DrainExecutor(&ps);
-
       // SkipScanDistinct: ascending + descending + partial prefix on composite
       // idx.
       const Table& sk_t = *ro.GetTable("sk_t").Value();
@@ -1335,6 +1254,7 @@ TEST(ExecutorRelationalDirectTest,
       }
 
       // ColumnarTlcsScan with unnamed schema qualified columns (1494-1537).
+      const Table& tl = *ro.GetTable("tl_big").Value();
       const auto tl_stats = db->GetStatistics(ro, "tl_big").Value();
       auto qfs = std::make_shared<FullScanPlan>(tl, tl_stats);
       auto qsel = std::make_shared<SelectionPlan>(
@@ -1756,16 +1676,6 @@ TEST(ExecutorRelationalDirectTest,
         }
         ASSERT_SUCCESS(nm.Insert(ctx.txn_, Row(std::move(vals))).GetStatus());
       }
-      auto ps_num = std::make_shared<ParallelScan>(ctx.txn_, nm, 2, 1);
-      TopNExecutor topn(ps_num, nm.GetSchema(),
-                        {TopNExecutor::Key{.expression = ColumnValueExp(
-                                               ColumnName("num_morsel", "c1")),
-                                           .ascending = true,
-                                           .nulls_first = std::nullopt,
-                                           .collation = Collation::kNone}},
-                        10, 0);
-      EXPECT_EQ(DrainExecutor(&topn).size(), 10U);
-      EXPECT_EQ(topn.GetStatus(), Status::kSuccess);
     }
 
     // Double NaN + NULLs in ParallelAggregation MIN/MAX arithmetic.
@@ -1905,25 +1815,6 @@ TEST(ExecutorRelationalDirectTest,
       EXPECT_EQ(exec.GetStatus(), Status::kSuccess) << sql;
     }
 
-    {
-      const Table& m2 = *wctx.GetTable("mic2").Value();
-      std::vector<BitmapIndexRange> m2_rngs{
-          {&m2.GetIndex(0), {Value(int64_t{0})}, {Value(int64_t{10})}},
-          {&m2.GetIndex(1), {Value(int64_t{0})}, {Value(int64_t{50})}},
-      };
-      std::vector<TransactionManager::IndexReadGuard> m2_guards;
-      m2_guards.push_back(
-          wctx.txn_.AcquireIndexReadGuard(m2.GetIndex(0).Root()));
-      m2_guards.push_back(
-          wctx.txn_.AcquireIndexReadGuard(m2.GetIndex(1).Root()));
-      MultiIndexCoveringScan mcs(
-          wctx.txn_, m2, std::move(m2_rngs), std::move(m2_guards),
-          BinaryExpressionExp(ColumnValueExp(ColumnName("mic2", "v")),
-                              BinaryOperation::kGreaterThan,
-                              ConstantValueExp(Value(int64_t{0}))),
-          std::vector<slot_t>{0, 1, 2}, m2.GetSchema());
-      (void)DrainExecutor(&mcs);
-    }
     ASSERT_SUCCESS(wctx.PreCommit());
   }
 
@@ -2089,92 +1980,6 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
 
     // 3. MultiIndexCoveringScan page-version-chain fallback verification via
     // SQL.
-    // 4. SortExecutor ARRAY<INT64> with NULLs + negative DOUBLE + 2 workers.
-    {
-      Schema as_s("", {Column("arr", ValueType::kArray),
-                       Column("d", ValueType::kDouble)});
-      std::vector<Row> sort_rows;
-      sort_rows.reserve(600);
-      for (int64_t i = 0; i < 600; ++i) {
-        sort_rows.emplace_back(std::vector<Value>{
-            Value::Array({Value(600 - i), i % 3 == 0 ? Value() : Value(i % 17)},
-                         "INT64"),
-            Value(i % 2 == 0 ? -static_cast<double>(i) * 0.5
-                             : static_cast<double>(i) * 0.25)});
-      }
-      SortExecutor::Options opts;
-      opts.spill_mode = SortExecutor::SpillMode::kBuffered;
-      SortExecutor se(
-          std::make_shared<ConstantExecutor>(std::move(sort_rows)), as_s,
-          {SortExecutor::Key{
-               .expression = ColumnValueExp(ColumnName("", "arr")),
-               .ascending = true,
-               .nulls_first = std::nullopt,
-               .collation = Collation::kNone},
-           SortExecutor::Key{.expression = ColumnValueExp(ColumnName("", "d")),
-                             .ascending = true,
-                             .nulls_first = std::nullopt,
-                             .collation = Collation::kNone}},
-          2, opts);
-      std::ostringstream soss;
-      se.Dump(soss, 0);
-      EXPECT_EQ(DrainExecutor(&se).size(), 600U);
-      EXPECT_EQ(se.GetStatus(), Status::kSuccess);
-    }
-
-    // 5. AggregationExecutor expression+DISTINCT & error paths.
-    {
-      Schema ag_s(
-          "", {Column("v", ValueType::kInt64), Column("d", ValueType::kDouble),
-               Column("s", ValueType::kVarChar)});
-      auto mk_rows = []() {
-        return std::make_shared<ConstantExecutor>(std::vector<Row>{
-            Row({Value(int64_t{10}), Value(1.5), Value("a")}),
-            Row({Value(int64_t{10}), Value(1.5), Value("b")}),
-            Row({Value(), Value(), Value()}),
-            Row({Value(int64_t{20}), Value(2.5), Value("c")})});
-      };
-      AggregationExecutor agg_ok(
-          mk_rows(), ag_s,
-          {NamedExpression("sd", AggregateExpressionExp(
-                                     AggregationType::kSum,
-                                     BinaryExpressionExp(
-                                         ColumnValueExp(ColumnName("", "v")),
-                                         BinaryOperation::kAdd,
-                                         ConstantValueExp(Value(int64_t{1}))),
-                                     true)),
-           NamedExpression("ad", AggregateExpressionExp(
-                                     AggregationType::kAvg,
-                                     BinaryExpressionExp(
-                                         ColumnValueExp(ColumnName("", "d")),
-                                         BinaryOperation::kAdd,
-                                         ConstantValueExp(Value(0.5))),
-                                     true))});
-      EXPECT_EQ(DrainExecutor(&agg_ok).size(), 1U);
-      EXPECT_EQ(agg_ok.GetStatus(), Status::kSuccess);
-
-      AggregationExecutor agg_bad_str(
-          mk_rows(), ag_s,
-          {NamedExpression(
-              "ss", AggregateExpressionExp(AggregationType::kSum,
-                                           ColumnValueExp(ColumnName("", "s")),
-                                           false))});
-      (void)DrainExecutor(&agg_bad_str);
-      EXPECT_NE(agg_bad_str.GetStatus(), Status::kSuccess);
-
-      auto ov_rows = std::make_shared<ConstantExecutor>(
-          std::vector<Row>{Row({Value(std::numeric_limits<int64_t>::max()),
-                                Value(1.0), Value("x")}),
-                           Row({Value(int64_t{5}), Value(1.0), Value("y")})});
-      AggregationExecutor agg_ov(
-          ov_rows, ag_s,
-          {NamedExpression(
-              "so", AggregateExpressionExp(AggregationType::kSum,
-                                           ColumnValueExp(ColumnName("", "v")),
-                                           false))});
-      (void)DrainExecutor(&agg_ov);
-      EXPECT_NE(agg_ov.GetStatus(), Status::kSuccess);
-    }
 
     // 6. TableSampleExecutor (SEED + heap RowPosition + kReservoir) &
     // ZigZagJoin (vector-slot ctor + NULL skip + empty residual_schema).
@@ -2223,61 +2028,6 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
       ASSERT_SUCCESS(cctx.PreCommit());
     }
     ASSERT_SUCCESS(db->WriteCheckpoint().GetStatus());
-  }
-
-  // AggregationExecutor UINT64 unsigned sum + overflow + NaN-after-val.
-  {
-    Schema u_schema("", {Column("u", ValueType::kInt64)});
-    auto mk_uint = [](uint64_t v) {
-      return Value(static_cast<int64_t>(v)).WithUnsigned();
-    };
-    auto u_rows = std::make_shared<ConstantExecutor>(std::vector<Row>{
-        Row({Value()}), Row({mk_uint(100ULL)}), Row({mk_uint(250ULL)})});
-    AggregationExecutor pa_u(
-        u_rows, u_schema,
-        {NamedExpression(
-            "su", AggregateExpressionExp(AggregationType::kSum,
-                                         ColumnValueExp(ColumnName("", "u")),
-                                         false))});
-    auto u_out = DrainExecutor(&pa_u);
-    EXPECT_EQ(pa_u.GetStatus(), Status::kSuccess);
-    ASSERT_EQ(u_out.size(), 1U);
-    EXPECT_TRUE(u_out[0][0].IsUnsigned());
-
-    auto u_ov_rows = std::make_shared<ConstantExecutor>(
-        std::vector<Row>{Row({mk_uint(std::numeric_limits<uint64_t>::max())}),
-                         Row({mk_uint(1ULL)})});
-    AggregationExecutor pa_ov(
-        u_ov_rows, u_schema,
-        {NamedExpression(
-            "so", AggregateExpressionExp(AggregationType::kSum,
-                                         ColumnValueExp(ColumnName("", "u")),
-                                         false))});
-    (void)DrainExecutor(&pa_ov);
-    EXPECT_NE(pa_ov.GetStatus(), Status::kSuccess);
-
-    Schema d_schema("", {Column("d", ValueType::kDouble)});
-    const double qnan = std::numeric_limits<double>::quiet_NaN();
-    auto d_rows = std::make_shared<ConstantExecutor>(
-        std::vector<Row>{Row({Value(1.5)}), Row({Value(qnan)}), Row({Value()}),
-                         Row({Value(3.5)})});
-    AggregationExecutor pa_d(
-        d_rows, d_schema,
-        {NamedExpression("mn", AggregateExpressionExp(
-                                   AggregationType::kMin,
-                                   ColumnValueExp(ColumnName("", "d")), false)),
-         NamedExpression("mx", AggregateExpressionExp(
-                                   AggregationType::kMax,
-                                   ColumnValueExp(ColumnName("", "d")), false)),
-         NamedExpression("sm", AggregateExpressionExp(
-                                   AggregationType::kSum,
-                                   ColumnValueExp(ColumnName("", "d")), false)),
-         NamedExpression(
-             "av", AggregateExpressionExp(AggregationType::kAvg,
-                                          ColumnValueExp(ColumnName("", "d")),
-                                          false))});
-    EXPECT_EQ(DrainExecutor(&pa_d).size(), 1U);
-    EXPECT_EQ(pa_d.GetStatus(), Status::kSuccess);
   }
 
   // Reopen so tl_w has clean TlcsFile for VarChar cutoff + ParallelScan
@@ -2488,44 +2238,6 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
       EXPECT_TRUE(ref.Value().has_value());
     }
 
-    // ParallelScan::TryFoldLSTableBlocks directly with PrepareLSTableColumns
-    // and SimpleComparePredicate across FOR widths 1, 2, 4, and int_cells.
-    const Table& tw = *ro.GetTable("tl_w").Value();
-    for (const auto& [slot, op, target] :
-         std::vector<std::tuple<slot_t, BinaryOperation, int64_t>>{
-             {0, BinaryOperation::kEquals, 25},
-             {1, BinaryOperation::kEquals, 250},
-             {2, BinaryOperation::kEquals, 120000},
-             {3, BinaryOperation::kEquals, 100},
-             {3, BinaryOperation::kNotEquals, 100},
-             {3, BinaryOperation::kLessThan, 200},
-             {3, BinaryOperation::kLessThanEquals, 200},
-             {3, BinaryOperation::kGreaterThan, 100},
-             {3, BinaryOperation::kGreaterThanEquals, 100},
-         }) {
-      ParallelScan ps(ro.txn_, tw, 2, 1);
-      ASSERT_SUCCESS(ps.PrepareLSTableColumns({0, 1, 2, 3}).GetStatus());
-      relational_detail::CompiledScanFilter flt;
-      relational_detail::SimpleComparePredicate sp;
-      sp.column = slot;
-      sp.op = op;
-      sp.constant = Value(target);
-      sp.int_payload = true;
-      sp.int_constant = target;
-      flt.simple.push_back(sp);
-      relational_detail::WorkerScanFilterPrograms progs =
-          relational_detail::CompileWorkerFilter(flt, tw.GetSchema());
-      ps.SetRowFilter({}, std::move(flt), std::move(progs));
-      size_t hits = 0;
-      auto folded = ps.TryFoldLSTableBlocks(
-          2, [&](size_t, const LSTablePageBlock&, const uint32_t*, size_t n) {
-            hits += n;
-            return Status::kSuccess;
-          });
-      EXPECT_SUCCESS(folded.GetStatus());
-      EXPECT_GT(hits, 0U);
-    }
-
     ASSERT_SUCCESS(ro.PreCommit());
   }
 
@@ -2558,38 +2270,6 @@ TEST(ExecutorRelationalDirectTest, FinalExecutorCoverageBoost) {
                   std::to_string(i) + ", 'c_" + std::to_string(i) + "')");
     }
     ASSERT_SUCCESS(wctx.PreCommit());
-
-    // Version chain + uncovered output slot on MultiIndexCoveringScan.
-    TransactionContext cctx = db->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(Table, mt, db->GetTable(cctx, "mic_t"));
-    EXPECT_EQ(mt.IndexCount(), 2U);
-    // Insert one more uncommitted row to dirty the page (IndexKeysMayBeStale).
-    ASSERT_SUCCESS(
-        mt.Insert(cctx.txn_,
-                  Row({Value(int64_t{3}), Value(int64_t{3}), Value("dirty")}))
-            .GetStatus());
-    std::vector<BitmapIndexRange> ranges{
-        BitmapIndexRange{.index = &mt.GetIndex(0),
-                         .begin_key = {Value(int64_t{0})},
-                         .end_key = {Value(int64_t{10})}},
-        BitmapIndexRange{.index = &mt.GetIndex(1),
-                         .begin_key = {Value(int64_t{2})},
-                         .end_key = {Value(int64_t{8})}},
-    };
-    std::vector<TransactionManager::IndexReadGuard> guards(2);
-    Schema mic_out(
-        "", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
-             Column("c", ValueType::kVarChar)});
-    auto pred = BinaryExpressionExp(ColumnValueExp(ColumnName("", "a")),
-                                    BinaryOperation::kGreaterThanEquals,
-                                    ConstantValueExp(Value(int64_t{3})));
-    MultiIndexCoveringScan mic(cctx.txn_, mt, std::move(ranges),
-                               std::move(guards), pred, {0, 1, 2}, mic_out);
-    std::ostringstream moss;
-    mic.Dump(moss, 0);
-    EXPECT_GE(DrainExecutor(&mic).size(), 5U);
-    EXPECT_EQ(mic.GetStatus(), Status::kSuccess);
-    ASSERT_SUCCESS(cctx.PreCommit());
   }
 }
 
@@ -3298,50 +2978,6 @@ TEST(ExecutorRelationalDirectTest,
      AggConstLateMatNonUniqueUpdateAndTlcsScanCoverage) {
   // 1. AggregationExecutor multi-batch constant BIT_AND/OR/XOR, LOGICAL_AND/OR,
   //    MIN/MAX (signed + unsigned), plus all-NULL column.
-  {
-    Schema agg_in(
-        "", {Column("v", ValueType::kInt64), Column("n", ValueType::kInt64)});
-    std::vector<Row> rows;
-    rows.reserve(1100);
-    for (int64_t i = 0; i < 1100; ++i) {
-      rows.emplace_back(std::vector<Value>{Value(i), Value()});
-    }
-    auto src = std::make_shared<ConstantExecutor>(std::move(rows));
-    auto cu5 =
-        std::make_shared<ConstantValue>(Value(int64_t{5}).WithUnsigned());
-    auto cs3 = std::make_shared<ConstantValue>(Value(int64_t{3}));
-    AggregationExecutor agg(
-        src, agg_in,
-        {NamedExpression(
-             "mn", AggregateExpressionExp(AggregationType::kMin, cs3, false)),
-         NamedExpression(
-             "mx", AggregateExpressionExp(AggregationType::kMax, cs3, false)),
-         NamedExpression("bas", AggregateExpressionExp(AggregationType::kBitAnd,
-                                                       cs3, false)),
-         NamedExpression("bau", AggregateExpressionExp(AggregationType::kBitAnd,
-                                                       cu5, false)),
-         NamedExpression("bos", AggregateExpressionExp(AggregationType::kBitOr,
-                                                       cs3, false)),
-         NamedExpression("bou", AggregateExpressionExp(AggregationType::kBitOr,
-                                                       cu5, false)),
-         NamedExpression("bxs", AggregateExpressionExp(AggregationType::kBitXor,
-                                                       cs3, false)),
-         NamedExpression("bxu", AggregateExpressionExp(AggregationType::kBitXor,
-                                                       cu5, false)),
-         NamedExpression("la", AggregateExpressionExp(
-                                   AggregationType::kLogicalAnd, cs3, false)),
-         NamedExpression("lo", AggregateExpressionExp(
-                                   AggregationType::kLogicalOr, cs3, false)),
-         NamedExpression(
-             "sn", AggregateExpressionExp(AggregationType::kSum,
-                                          ColumnValueExp(ColumnName("", "n")),
-                                          false))});
-    auto out = DrainExecutor(&agg);
-    EXPECT_EQ(agg.GetStatus(), Status::kSuccess);
-    ASSERT_EQ(out.size(), 1U);
-    EXPECT_TRUE(out[0][3].IsUnsigned());
-    EXPECT_TRUE(out[0][10].IsNull());
-  }
 
   // 2. LateMaterializationJoin invalid contracts + Update non-unique
   //    vacated_keys + no-LIMIT Q72 DESC NULLS LAST + TLCS chain scan.
@@ -3964,69 +3600,6 @@ TEST(ExecutorRelationalDirectTest,
 
   {
     TransactionContext ro = db->BeginReadOnlyContext();
-    ASSIGN_OR_ASSERT_FAIL(Table, ft, db->GetTable(ro, "for_tbl"));
-    ASSIGN_OR_ASSERT_FAIL(Table, fs, db->GetTable(ro, "for_same"));
-    ASSERT_NE(ft.RebuildLSTableStore(ro.txn_), nullptr);
-    ASSERT_NE(fs.RebuildLSTableStore(ro.txn_), nullptr);
-
-    auto run_fold = [&](const Table& tbl, const std::string& col,
-                        BinaryOperation op, const Value& rhs, bool double_pred,
-                        bool fail_consume) {
-      ParallelScan scan(ro.txn_, tbl, 2, 1);
-      auto pred = std::make_shared<BinaryExpression>(
-          ColumnValueExp(ColumnName(tbl.GetSchema().Name(), col)), op,
-          ConstantValueExp(rhs));
-      std::vector<Expression> conjs{pred};
-      auto compiled =
-          relational_detail::CompileScanFilter(conjs, tbl.GetSchema());
-      scan.SetRowFilter(std::move(conjs), std::move(compiled), {});
-      (void)double_pred;
-      std::atomic<size_t> matched{0};
-      auto res = scan.TryFoldLSTableBlocks(
-          2,
-          [&](size_t, const LSTablePageBlock& blk, const uint32_t*,
-              size_t count) -> Status {
-            matched.fetch_add(count, std::memory_order_relaxed);
-            (void)blk;
-            if (fail_consume) {
-              return StatusError(StatusCode::kInvalidArgument, "inject_fail");
-            }
-            return Status::kSuccess;
-          });
-      return std::make_pair(res, matched.load());
-    };
-
-    // FOR 1-byte, 2-byte, 4-byte equality + full-block match + error consume.
-    EXPECT_GT(run_fold(ft, "f1", BinaryOperation::kEquals, Value(int64_t{15}),
-                       false, false)
-                  .second,
-              0U);
-    EXPECT_GT(run_fold(ft, "f2", BinaryOperation::kEquals, Value(int64_t{1200}),
-                       false, false)
-                  .second,
-              0U);
-    EXPECT_GT(run_fold(ft, "f4", BinaryOperation::kEquals,
-                       Value(int64_t{120000}), false, false)
-                  .second,
-              0U);
-    EXPECT_GT(run_fold(fs, "f1", BinaryOperation::kEquals, Value(int64_t{50}),
-                       false, false)
-                  .second,
-              0U);
-    auto err_res = run_fold(fs, "f1", BinaryOperation::kEquals,
-                            Value(int64_t{50}), false, true);
-    EXPECT_FALSE(err_res.first.HasValue());
-    auto err_partial = run_fold(ft, "f1", BinaryOperation::kEquals,
-                                Value(int64_t{15}), false, true);
-    EXPECT_FALSE(err_partial.first.HasValue());
-
-    // DOUBLE zone-map + scan predicates across ops.
-    for (BinaryOperation op :
-         {BinaryOperation::kEquals, BinaryOperation::kNotEquals,
-          BinaryOperation::kLessThan, BinaryOperation::kLessThanEquals,
-          BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals}) {
-      (void)run_fold(ft, "dv", op, Value(2.5), true, false);
-    }
 
     for (std::string_view q : {
              "SELECT k, dv, sv FROM so1 INTERSECT DISTINCT "
@@ -4134,29 +3707,6 @@ TEST(ExecutorRelationalDirectTest,
     EXPECT_EQ(locked_scan.GetStatus().GetCode(), StatusCode::kConflicts);
     ASSERT_SUCCESS(waiter.txn_.Abort());
     ASSERT_SUCCESS(holder.txn_.Abort());
-  }
-
-  // Multi-page FOR full-block match in ParallelScan::TryFoldLSTableBlocks.
-  {
-    TransactionContext ro = db->BeginReadOnlyContext();
-    ASSIGN_OR_ASSERT_FAIL(Table, fp, db->GetTable(ro, "for_pg"));
-    ASSERT_NE(fp.RebuildLSTableStore(ro.txn_), nullptr);
-    ParallelScan scan(ro.txn_, fp, 2, 1);
-    auto pred = std::make_shared<BinaryExpression>(
-        ColumnValueExp(ColumnName("for_pg", "f1")), BinaryOperation::kEquals,
-        ConstantValueExp(Value(int64_t{50})));
-    std::vector<Expression> conjs{pred};
-    auto compiled = relational_detail::CompileScanFilter(conjs, fp.GetSchema());
-    scan.SetRowFilter(std::move(conjs), std::move(compiled), {});
-    std::atomic<size_t> matched{0};
-    auto res = scan.TryFoldLSTableBlocks(
-        2, [&](size_t, const LSTablePageBlock&, const uint32_t*, size_t count) {
-          matched.fetch_add(count, std::memory_order_relaxed);
-          return Status::kSuccess;
-        });
-    ASSERT_TRUE(res.HasValue());
-    EXPECT_EQ(matched.load(), 599U);
-    ASSERT_SUCCESS(ro.PreCommit());
   }
 
   // Null-filtered scalar counts, multi-bucket preagg, and posting-band CTE.

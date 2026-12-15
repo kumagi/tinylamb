@@ -34,19 +34,9 @@ bool SupportedOperation(BinaryOperation operation) {
 
 size_t DefaultEstimatedRows(const Plan& left, const Plan& right,
                             BinaryOperation operation) {
-  if (operation == BinaryOperation::kEquals) {
-    return std::min(left->EmitRowCount(), right->EmitRowCount());
-  }
-  // Non-equality zigzag joins can match one row to many on the other side;
-  // saturate a conservative upper bound rather than claiming max(l,r).
-  const size_t l = left->EmitRowCount();
-  const size_t r = right->EmitRowCount();
-  if (l == 0 || r == 0) {
-    return 0;
-  }
-  return l > std::numeric_limits<size_t>::max() / r
-             ? std::numeric_limits<size_t>::max()
-             : l * r;
+  return operation == BinaryOperation::kEquals
+             ? std::min(left->EmitRowCount(), right->EmitRowCount())
+             : plan_detail::SatMul(left->EmitRowCount(), right->EmitRowCount());
 }
 
 // Validate in the member initializer, before schema_/stats_ dereference the
@@ -78,11 +68,7 @@ ZigZagJoinPlan::ZigZagJoinPlan(Plan left, ColumnName left_key, Plan right,
 }
 
 size_t ZigZagJoinPlan::AccessRowCount() const {
-  const size_t l = left_->AccessRowCount();
-  const size_t r = right_->AccessRowCount();
-  return l > std::numeric_limits<size_t>::max() - r
-             ? std::numeric_limits<size_t>::max()
-             : l + r;
+  return plan_detail::SatAdd(left_->AccessRowCount(), right_->AccessRowCount());
 }
 
 size_t ZigZagJoinPlan::EmitRowCount() const { return stats_.Rows(); }

@@ -1,22 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
-//
-// Created by kumagi on 22/06/19.
-//
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_INDEX_SCAN_HPP
 #define TINYLAMB_INDEX_SCAN_HPP
@@ -88,20 +70,15 @@ class IndexScan : public ExecutorBase {
   void Dump(std::ostream& o, int indent) const override;
 
  private:
+  [[nodiscard]] std::optional<slot_t> ResolveFilterTableCol(
+      slot_t out_col) const;
   void CompileIntegerPeeks();
   void OpenRange(const std::vector<Value>& begin_key,
                  const std::vector<Value>& end_key);
-  // IndexScan prefetch: (re)builds the look-ahead cursor for a range and
-  // primes it |kIndexScanPrefetchDistance| entries ahead of the main
-  // iterator.  A no-op when the A/B hatch disables prefetching.
+  // Look-ahead cursor `kIndexScanPrefetchDistance` entries ahead of `iter_`.
   void OpenPrefetch(const std::vector<Value>& begin_key,
                     const std::vector<Value>& end_key);
-  // Advances the look-ahead cursor one entry and warms the heap page at its
-  // new position (best effort).  O(1) amortized: it is called once per main
-  // iterator step, keeping the lead constant.
   void AdvancePrefetch();
-  // The single place the main iterator advances: keeps the look-ahead cursor
-  // in lockstep so the lead never drifts.
   void StepIterators();
   void ReleaseIndexReadGuard();
 

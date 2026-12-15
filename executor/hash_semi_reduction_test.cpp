@@ -49,7 +49,6 @@
 #include "executor/full_scan.hpp"
 #include "executor/hash_join_mode.hpp"
 #include "executor/lookup_join.hpp"
-#include "executor/parallel_scan.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "executor/query_memory.hpp"
 #include "expression/expression.hpp"

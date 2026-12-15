@@ -109,19 +109,19 @@ Status EvalAndObserveKeys(const Row& row, const Schema& schema,
   return ObserveSortKeys(orders, *out);
 }
 
-StatusOr<ValueType> CommonSetValueType(ValueType left, ValueType right) {
-  if (left == ValueType::kNull) {
-    return right;
+StatusOr<ValueType> CommonSetValueType(ValueType a, ValueType b) {
+  if (a == ValueType::kNull) {
+    return b;
   }
-  if (right == ValueType::kNull || left == right) {
-    return left;
+  if (b == ValueType::kNull || a == b) {
+    return a;
   }
-  if ((left == ValueType::kInt64 && right == ValueType::kDouble) ||
-      (left == ValueType::kDouble && right == ValueType::kInt64)) {
+  if ((a == ValueType::kInt64 && b == ValueType::kDouble) ||
+      (a == ValueType::kDouble && b == ValueType::kInt64)) {
     return ValueType::kDouble;
   }
-  if ((left == ValueType::kDate && right == ValueType::kVarChar) ||
-      (right == ValueType::kDate && left == ValueType::kVarChar)) {
+  if ((a == ValueType::kDate && b == ValueType::kVarChar) ||
+      (b == ValueType::kDate && a == ValueType::kVarChar)) {
     return ValueType::kDate;
   }
   return InvalidArg("set operation inputs have incompatible types");
@@ -145,7 +145,7 @@ Status CoerceValuesToTypes(std::span<Value> vals, const TypeVec& types) {
       ASSIGN_OR_RETURN(Value, d, Value::TryDate(v.value.varchar_value));
       v = std::move(d);
     } else {
-      return InvalidArg("set operation value cannot be coerced to common type");
+      return InvalidArg("set operation value cannot be coerced");
     }
   }
   return Status::kSuccess;
@@ -198,14 +198,14 @@ Status CoerceChunkToSchema(DataChunk* chunk, const Schema& output_schema,
   return Status::kSuccess;
 }
 
-bool SameSetRow(const Row& left, const Row& right, size_t cols,
-                const std::vector<bool>& col_has_ci = {}) {
-  if (left.Count() < cols || right.Count() < cols) {
+bool SameSetRow(const Row& l, const Row& r, size_t cols,
+                const std::vector<bool>& ci = {}) {
+  if (l.Count() < cols || r.Count() < cols) {
     return false;
   }
   for (size_t i = 0; i < cols; ++i) {
-    const Value& a = left[i];
-    const Value& b = right[i];
+    const Value& a = l[i];
+    const Value& b = r[i];
     if (a.type != b.type) {
       return false;
     }
@@ -214,13 +214,12 @@ bool SameSetRow(const Row& left, const Row& right, size_t cols,
       eq = CompareForOrderBy(a, b) == 0;
     } else if (a.type == ValueType::kVarChar && !a.IsInterval() &&
                !b.IsInterval()) {
-      const bool ci =
-          !a.IsJson() && !b.IsJson() && i < col_has_ci.size() && col_has_ci[i];
-      eq = !ci ? EqualUnderCollation(a, b)
-               : (ResolveCollation(a, b) == Collation::kBinary
-                      ? (a == b)
-                      : CompareUnderCollation(
-                            a, b, Collation::kCaseInsensitive) == 0);
+      const bool is_ci = !a.IsJson() && !b.IsJson() && i < ci.size() && ci[i];
+      eq = !is_ci ? EqualUnderCollation(a, b)
+                  : (ResolveCollation(a, b) == Collation::kBinary
+                         ? (a == b)
+                         : CompareUnderCollation(
+                               a, b, Collation::kCaseInsensitive) == 0);
     } else {
       eq = (a == b);
     }
@@ -232,15 +231,15 @@ bool SameSetRow(const Row& left, const Row& right, size_t cols,
 }
 
 struct SetRowPrefixHash {
-  size_t compare_cols{0};
-  std::vector<bool> col_has_ci{};
+  size_t cols{0};
+  std::vector<bool> ci{};
   size_t operator()(const Row& row) const {
-    uint64_t seed = compare_cols;
-    for (size_t i = 0; i < compare_cols && i < row.Count(); ++i) {
+    uint64_t seed = cols;
+    for (size_t i = 0; i < cols && i < row.Count(); ++i) {
       const Value& v = row[i];
-      const bool fold =
-          v.type == ValueType::kVarChar && !v.IsInterval() && !v.IsJson() &&
-          ((i < col_has_ci.size() && col_has_ci[i]) || v.IsCaseInsensitive());
+      const bool fold = v.type == ValueType::kVarChar && !v.IsInterval() &&
+                        !v.IsJson() &&
+                        ((i < ci.size() && ci[i]) || v.IsCaseInsensitive());
       seed = HashCombine64(seed,
                            fold ? HashFoldedForCollation(v.value.varchar_value)
                                 : std::hash<Value>{}(v));
@@ -250,15 +249,14 @@ struct SetRowPrefixHash {
 };
 
 std::unique_ptr<RecursivePartitioner> MakeSetOpPartitioner(
-    PipelineContext* ctx, size_t budget_bytes, size_t width,
-    const std::vector<bool>& col_has_ci) {
-  RecursivePartitioner::Options opts;
-  opts.spill_store = &ctx->spill_store;
-  opts.memory_budget_bytes = budget_bytes;
-  opts.grant = &ctx->grant;
-  SetRowPrefixHash hasher{.compare_cols = width, .col_has_ci = col_has_ci};
+    PipelineContext* ctx, size_t budget, size_t width,
+    const std::vector<bool>& ci) {
+  SetRowPrefixHash hasher{.cols = width, .ci = ci};
   return std::make_unique<RecursivePartitioner>(
-      opts, [hasher](const Row& r) -> uint64_t { return hasher(r); });
+      RecursivePartitioner::Options{.spill_store = &ctx->spill_store,
+                                    .memory_budget_bytes = budget,
+                                    .grant = &ctx->grant},
+      [hasher](const Row& r) -> uint64_t { return hasher(r); });
 }
 
 void DumpSetOpExplainRefs(std::ostream& out, int indent,
@@ -329,9 +327,7 @@ struct SetOpGroupTable {
   std::vector<SetOpGroupEntry> entries;
 
   SetOpGroupTable(size_t w, size_t n_src, const std::vector<bool>& ci)
-      : width(w),
-        num_sources(n_src),
-        hasher{.compare_cols = w, .col_has_ci = ci} {}
+      : width(w), num_sources(n_src), hasher{.cols = w, .ci = ci} {}
 
   void Reset() noexcept {
     FreeVec(slots);
@@ -360,7 +356,7 @@ struct SetOpGroupTable {
            pos = (pos + 1) & mask) {
         const uint32_t idx = slots[pos];
         if (hashes[idx] == hash &&
-            SameSetRow(entries[idx].row, row, width, hasher.col_has_ci)) {
+            SameSetRow(entries[idx].row, row, width, hasher.ci)) {
           if (src_idx < entries[idx].counts.size()) {
             ++entries[idx].counts[src_idx];
           }
@@ -395,14 +391,14 @@ struct SetOpGroupTable {
     if (entries.size() >= kEmpty) {
       release();
       return StatusError(StatusCode::kTooBigData,
-                         "set operation group table exceeds uint32_t limit");
+                         "set op group table overflow");
     }
     const auto new_idx = static_cast<uint32_t>(entries.size());
     RETURN_IF_FAIL(RunAllocSafeWithRollback(
         [&]() {
-          std::vector<uint64_t> counts(num_sources, 0);
-          if (src_idx < counts.size()) {
-            ++counts[src_idx];
+          std::vector<uint64_t> cnts(num_sources, 0);
+          if (src_idx < cnts.size()) {
+            ++cnts[src_idx];
           }
           if (new_cap != cur_cap) {
             std::vector<uint32_t> ns(new_cap, kEmpty);
@@ -414,8 +410,7 @@ struct SetOpGroupTable {
           ReserveGeometric(hashes, 1);
           ReserveGeometric(entries, 1);
           hashes.push_back(hash);
-          entries.push_back(
-              {.row = std::move(row), .counts = std::move(counts)});
+          entries.push_back({.row = std::move(row), .counts = std::move(cnts)});
           slots[FindEmpty(slots, hash)] = new_idx;
         },
         [&]() {
@@ -423,15 +418,86 @@ struct SetOpGroupTable {
           entries.resize(std::min<size_t>(entries.size(), new_idx));
           release();
         },
-        "set operation group table allocation failed",
-        StatusCode::kMemoryLimitExceeded,
-        "set operation group table buffer is too large"));
+        "set op group alloc failed", StatusCode::kMemoryLimitExceeded,
+        "set op group table too large"));
     *charged += add;
     return true;
   }
 };
 
-// Output source for spilled/in-memory `OocSetOpCoordinator` (non-UNION ALL).
+Status EmitGroupEntries(PipelineContext* ctx, SetOperationKind op,
+                        SetOpGroupTable& groups, size_t budget, OptCache& cache,
+                        size_t base_res, size_t& charged,
+                        std::vector<Row>& ready, StorePtr* store_out,
+                        bool* overflow) {
+  size_t iter = 0, ready_bytes = 0;
+  const size_t ready_cap = budget > 0 ? budget : kMaxSize;
+  const bool spill = store_out != nullptr;
+  for (SetOpGroupEntry& e : groups.entries) {
+    RETURN_IF_FAIL(PollCancel(ctx, iter));
+    const uint64_t n = ComputeSetOpEmitCount(op, e.counts);
+    FreeVec(e.counts);
+    if (n == 0) {
+      continue;
+    }
+    if (!spill || *store_out == nullptr) {
+      const size_t kb = EstimateRowMemoryBytes(e.row) + 16;
+      const size_t vd = VecGrowthBytes(ready);
+      const bool ovf = n > ready_cap / kb;
+      const size_t add = ovf ? 0 : static_cast<size_t>(n) * kb;
+      bool do_spill = ovf || WillAddExceed(ready_bytes, add, budget) ||
+                      (!spill && budget > 0 && vd > budget);
+      const size_t need =
+          base_res + ready_bytes +
+          (ovf ? 0 : ((spill ? add : static_cast<size_t>(n - 1) * kb) + vd));
+      if (!do_spill && cache.has_value() && need > charged) {
+        if (cache->Reserve(need - charged)) {
+          charged = need;
+        } else {
+          do_spill = true;
+        }
+      }
+      if (!do_spill) {
+        RETURN_IF_FAIL(AppendRowCopiesToVec(
+            ready, e.row, n, "set op alloc failed", "set op output too large"));
+        ready_bytes += add;
+        continue;
+      }
+      if (!spill) {
+        *overflow = true;
+        return Status::kSuccess;
+      }
+      *store_out = std::make_unique<SpillableStore>(
+          SpillableStore::Options{.spill_store = &ctx->spill_store,
+                                  .memory_budget_bytes = budget,
+                                  .grant = &ctx->grant,
+                                  .force_spill = true});
+      for (Row& rr : ready) {
+        RETURN_IF_FAIL((*store_out)->AppendRow(rr));
+      }
+      FreeVec(ready);
+      ready_bytes = charged = 0;
+      ReleaseCache(cache);
+    }
+    for (uint64_t i = 0; i < n; ++i) {
+      RETURN_IF_FAIL(PollCancel(ctx, iter));
+      RETURN_IF_FAIL((*store_out)->AppendRow(e.row));
+    }
+  }
+  if (spill && *store_out != nullptr) {
+    RETURN_IF_FAIL((*store_out)->Seal());
+    RETURN_IF_FAIL((*store_out)->ResetCursor());
+  } else if (cache.has_value() && charged > ready_bytes) {
+    cache->Release(charged - ready_bytes);
+  }
+  if (spill) {
+    charged = 0;
+  }
+  return Status::kSuccess;
+}
+
+}  // namespace
+
 class OocSetOpOutputSource final : public PipelineSource {
  public:
   OocSetOpOutputSource(SetOperationKind op, Schema output_schema,
@@ -666,45 +732,15 @@ class OocSetOpOutputSource final : public PipelineSource {
     RETURN_IF_FAIL(read_st);
     ready_rows_.clear();
     ready_cursor_ = 0;
-    size_t ready_bytes = 0;
     size_t charged = leaf_reserved;
-    const size_t ready_cap = budget_bytes_ > 0 ? budget_bytes_ : kMaxSize;
-    for (SetOpGroupEntry& entry : groups.entries) {
-      RETURN_IF_FAIL(PollCancel(ctx, iter));
-      const uint64_t emit_n = ComputeSetOpEmitCount(op_, entry.counts);
-      FreeVec(entry.counts);
-      if (emit_n == 0) {
-        continue;
-      }
-      const size_t key_bytes = EstimateRowMemoryBytes(entry.row) + 16;
-      const size_t vec_delta = VecGrowthBytes(ready_rows_);
-      if (emit_n > ready_cap / key_bytes) {
-        return fallback_skew();
-      }
-      const size_t total_key_bytes = static_cast<size_t>(emit_n) * key_bytes;
-      if (WillAddExceed(ready_bytes, total_key_bytes, budget_bytes_) ||
-          (budget_bytes_ > 0 && vec_delta > budget_bytes_)) {
-        return fallback_skew();
-      }
-      const size_t extra_bytes =
-          (static_cast<size_t>(emit_n - 1) * key_bytes) + vec_delta;
-      const size_t needed = leaf_reserved + ready_bytes + extra_bytes;
-      if (needed > charged && grant_cache_.has_value()) {
-        if (!grant_cache_->Reserve(needed - charged)) {
-          return fallback_skew();
-        }
-        charged = needed;
-      }
-      RETURN_IF_FAIL(
-          AppendRowCopiesToVec(ready_rows_, entry.row, emit_n,
-                               "set operation ready rows allocation failed",
-                               "set operation ready rows buffer is too large"));
-      ready_bytes += total_key_bytes;
+    bool overflow = false;
+    RETURN_IF_FAIL(EmitGroupEntries(ctx, op_, groups, budget_bytes_,
+                                    grant_cache_, leaf_reserved, charged,
+                                    ready_rows_, nullptr, &overflow));
+    if (overflow) {
+      return fallback_skew();
     }
     groups.Reset();
-    if (grant_cache_.has_value() && charged > ready_bytes) {
-      grant_cache_->Release(charged - ready_bytes);
-    }
     cleanup.Release();
     return Status::kSuccess;
   }
@@ -736,6 +772,8 @@ class OocSetOpOutputSource final : public PipelineSource {
   std::optional<Row> skew_lookahead_;
   size_t skew_lookahead_src_{0};
 };
+
+namespace {
 
 template <typename SchemaAt>
 Status InferCommonTypes(size_t input_count, const SchemaAt& schema_at,
@@ -1169,66 +1207,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
     mem_bytes_ += meta_bytes;
     std::vector<Row> ready;
     StorePtr ready_store;
-    size_t ready_bytes = 0;
-    const size_t ready_cap = budget_bytes_ > 0 ? budget_bytes_ : kMaxSize;
-    for (SetOpGroupEntry& entry : groups.entries) {
-      RETURN_IF_FAIL(PollCancel(ctx, iter));
-      const uint64_t emit_n = ComputeSetOpEmitCount(operation_, entry.counts);
-      FreeVec(entry.counts);
-      if (emit_n == 0) {
-        continue;
-      }
-      if (ready_store == nullptr) {
-        const size_t key_bytes = EstimateRowMemoryBytes(entry.row) + 16;
-        const size_t vec_delta = VecGrowthBytes(ready);
-        const bool mul_ovf = emit_n > ready_cap / key_bytes;
-        const size_t add =
-            mul_ovf ? 0 : static_cast<size_t>(emit_n) * key_bytes;
-        bool need_spill =
-            mul_ovf || WillAddExceed(ready_bytes, add, budget_bytes_);
-        if (!need_spill && grant_cache_.has_value()) {
-          const size_t proj = ready_bytes + add + vec_delta;
-          if (proj > mem_bytes_) {
-            if (grant_cache_->Reserve(proj - mem_bytes_)) {
-              mem_bytes_ = proj;
-            } else {
-              need_spill = true;
-            }
-          }
-        }
-        if (!need_spill) {
-          RETURN_IF_FAIL(AppendRowCopiesToVec(
-              ready, entry.row, emit_n,
-              "set operation finalize allocation failed",
-              "set operation finalize buffer is too large"));
-          ready_bytes += add;
-          continue;
-        }
-        ready_store = std::make_unique<SpillableStore>(
-            SpillableStore::Options{.spill_store = &ctx->spill_store,
-                                    .memory_budget_bytes = budget_bytes_,
-                                    .grant = &ctx->grant,
-                                    .force_spill = true});
-        for (Row& rr : ready) {
-          RETURN_IF_FAIL(ready_store->AppendRow(rr));
-        }
-        FreeVec(ready);
-        ready_bytes = mem_bytes_ = 0;
-        ReleaseCache(grant_cache_);
-      }
-      for (uint64_t i = 0; i < emit_n; ++i) {
-        RETURN_IF_FAIL(PollCancel(ctx, iter));
-        RETURN_IF_FAIL(ready_store->AppendRow(entry.row));
-      }
-    }
+    bool overflow = false;
+    RETURN_IF_FAIL(EmitGroupEntries(ctx, operation_, groups, budget_bytes_,
+                                    grant_cache_, 0, mem_bytes_, ready,
+                                    &ready_store, &overflow));
     groups.Reset();
-    if (ready_store != nullptr) {
-      RETURN_IF_FAIL(ready_store->Seal());
-      RETURN_IF_FAIL(ready_store->ResetCursor());
-    } else if (grant_cache_.has_value() && mem_bytes_ > ready_bytes) {
-      grant_cache_->Release(mem_bytes_ - ready_bytes);
-    }
-    mem_bytes_ = 0;
     return make_output(nullptr, std::nullopt, std::move(ready),
                        std::move(ready_store));
   }
@@ -1407,7 +1390,7 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
     lookahead_prefix_ = std::move(p);
     has_lookahead_ = true;
   };
-  auto next_row = [&](Row* out_row) -> StatusOr<bool> {
+  auto next_row = [&](Row* r) -> StatusOr<bool> {
     while (in_idx_ >= in_chunk_.Size()) {
       in_chunk_.Reset();
       in_idx_ = 0;
@@ -1423,20 +1406,19 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
         return false;
       }
     }
-    *out_row = in_chunk_.RowAt(in_idx_++);
-    if (!computed.empty() && out_row->values_.size() != base_cols) {
-      return InvalidArg(
-          "IncrementalSortSource upstream row width does not match schema");
+    *r = in_chunk_.RowAt(in_idx_++);
+    if (!computed.empty() && r->values_.size() != base_cols) {
+      return InvalidArg("IncrementalSort upstream row width mismatch");
     }
     for (const size_t ci : computed) {
       ASSIGN_OR_RETURN(
           Value, kv,
-          EvalRowExpression(suffix_keys_[ci].expression, schema_, *out_row));
-      out_row->values_.push_back(std::move(kv));
+          EvalRowExpression(suffix_keys_[ci].expression, schema_, *r));
+      r->values_.push_back(std::move(kv));
     }
     for (size_t i = 0; i < sort_keys.size(); ++i) {
       RETURN_IF_FAIL(
-          suffix_orders_[i].Observe((*out_row)[sort_keys[i].column_index]));
+          suffix_orders_[i].Observe((*r)[sort_keys[i].column_index]));
     }
     return true;
   };
@@ -1453,12 +1435,11 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
   Row first_row = std::move(lookahead_row_);
   has_lookahead_ = false;
   auto prefix_eq = [this](const Row& a, const Row& b) {
-    if (a.Count() != b.Count() || a.Count() != prefix_keys_.size()) {
+    if (a.Count() != b.Count() || a.Count() != prefix_orders_.size()) {
       return false;
     }
     for (size_t i = 0; i < a.Count(); ++i) {
-      if (SortKeyOrder{true, std::nullopt, prefix_keys_[i].collation}.Compare(
-              a[i], b[i]) != 0) {
+      if (prefix_orders_[i].Compare(a[i], b[i]) != 0) {
         return false;
       }
     }
@@ -1486,14 +1467,14 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
           : (budget_bytes_ > 0 ? std::max<size_t>(kMinBudget, budget_bytes_ / 2)
                                : size_t{4} << 20);
   SorterPtr sorter;
-  size_t in_mem_bytes = 0;
+  size_t mem = 0;
   auto push_row = [&](Row&& r) -> Status {
     if (sorter != nullptr) {
       return sorter->AddRow(std::move(r));
     }
     const size_t add =
         EstimateRowMemoryBytes(r) + VecGrowthBytes(in_mem_group_rows_) + 8;
-    if (force_spill || WillAddExceedRaw(in_mem_bytes, add, cap) ||
+    if (force_spill || WillAddExceedRaw(mem, add, cap) ||
         (group_cache_.has_value() && !group_cache_->Reserve(add))) {
       sorter = std::make_unique<ExternalSorter>(MakeOocSorterOptions(
           &ctx->spill_store, budget_bytes_, &ctx->grant, sort_keys));
@@ -1501,15 +1482,14 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
         RETURN_IF_FAIL(sorter->AddRow(std::move(prev)));
       }
       FreeVec(in_mem_group_rows_);
-      in_mem_bytes = 0;
+      mem = 0;
       ReleaseCache(group_cache_);
       return sorter->AddRow(std::move(r));
     }
-    RETURN_IF_FAIL(
-        PushRowWithRollback(in_mem_group_rows_, std::move(r), group_cache_, add,
-                            "incremental sort group buffer allocation failed",
-                            "incremental sort group buffer is too large"));
-    in_mem_bytes += add;
+    RETURN_IF_FAIL(PushRowWithRollback(
+        in_mem_group_rows_, std::move(r), group_cache_, add,
+        "incremental sort alloc failed", "incremental sort group too large"));
+    mem += add;
     return Status::kSuccess;
   };
   RETURN_IF_FAIL(push_row(std::move(first_row)));
@@ -1534,9 +1514,9 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
     group_sorter_ = std::move(sorter);
     return Status::kSuccess;
   }
-  static const Value kNull;
   std::stable_sort(in_mem_group_rows_.begin(), in_mem_group_rows_.end(),
                    [&](const Row& lhs, const Row& rhs) {
+                     static const Value kNull;
                      for (size_t i = 0; i < suffix_orders_.size(); ++i) {
                        const size_t c = sort_keys[i].column_index;
                        const int cmp = suffix_orders_[i].Compare(
@@ -1823,20 +1803,18 @@ StatusOr<bool> ScanRangesIntoSorters(PipelineContext* ctx, const Table& table,
   return true;
 }
 
-template <typename ValidFn, typename PosFn, typename AdvFn>
-StatusOr<bool> IntersectPosCursors(size_t count, ValidFn&& valid_at,
-                                   PosFn&& pos_at, AdvFn&& adv_at,
+template <typename Cursors, typename PosFn, typename AdvFn>
+StatusOr<bool> IntersectPosCursors(Cursors& cs, PosFn&& pos_at, AdvFn&& adv_fn,
                                    RowPosition* out_pos) {
   while (true) {
-    RowPosition max_pos = pos_at(0);
-    bool all_valid = valid_at(0);
-    bool all_equal = true;
-    for (size_t i = 1; i < count; ++i) {
-      if (!valid_at(i)) {
+    RowPosition max_pos = pos_at(cs[0]);
+    bool all_valid = cs[0].valid, all_equal = true;
+    for (size_t i = 1; i < cs.size(); ++i) {
+      if (!cs[i].valid) {
         all_valid = false;
         break;
       }
-      const RowPosition p = pos_at(i);
+      const RowPosition p = pos_at(cs[i]);
       if (p != max_pos) {
         all_equal = false;
         if (PosBefore(max_pos, p)) {
@@ -1851,9 +1829,9 @@ StatusOr<bool> IntersectPosCursors(size_t count, ValidFn&& valid_at,
       *out_pos = max_pos;
       return true;
     }
-    for (size_t i = 0; i < count; ++i) {
-      while (valid_at(i) && PosBefore(pos_at(i), max_pos)) {
-        RETURN_IF_FAIL(adv_at(i));
+    for (auto& c : cs) {
+      while (c.valid && PosBefore(pos_at(c), max_pos)) {
+        RETURN_IF_FAIL(adv_fn(c));
       }
     }
   }
@@ -1872,15 +1850,25 @@ StatusOr<bool> PassesWhere(const Expression& where,
 
 Status InitFallbackSource(PipelineContext* ctx,
                           const OocScanFallbackFactory& factory,
-                          std::shared_ptr<PipelineSource>* out,
-                          const char* missing_msg, const char* null_msg,
+                          std::shared_ptr<PipelineSource>* out, const char* tag,
                           StatusCode null_code) {
   if (!factory) {
-    return InvalidArg(missing_msg);
+    return InvalidArg(tag);
   }
   *out = factory(ctx);
   if (*out == nullptr) {
-    return StatusError(null_code, null_msg);
+    return StatusError(null_code, tag);
+  }
+  return (*out)->Open(ctx);
+}
+
+template <typename Cursors, typename AdvFn>
+Status InitPosCursors(std::vector<SorterPtr>& sorters, Cursors& cs,
+                      AdvFn&& adv_fn) {
+  for (size_t i = 0; i < sorters.size(); ++i) {
+    cs[i].sorter = std::move(sorters[i]);
+    cs[i].valid = false;
+    RETURN_IF_FAIL(adv_fn(cs[i]));
   }
   return Status::kSuccess;
 }
@@ -1929,21 +1917,13 @@ Status OocBitmapScanSource::Open(PipelineContext* ctx) {
           &sorters));
   if (!fresh) {
     fallback_full_scan_ = true;
-    RETURN_IF_FAIL(
-        InitFallbackSource(ctx, fallback_factory_, &fallback_source_,
-                           "BitmapScan stale fallback factory unavailable",
-                           "BitmapScan fallback factory returned no source",
-                           StatusCode::kInvalidArgument));
-    return fallback_source_->Open(ctx);
+    return InitFallbackSource(ctx, fallback_factory_, &fallback_source_,
+                              "BitmapScan fallback unavailable",
+                              StatusCode::kInvalidArgument);
   }
-  cursors_.reserve(sorters.size());
-  for (auto& sorter : sorters) {
-    SortedPosCursor cur;
-    cur.sorter = std::move(sorter);
-    RETURN_IF_FAIL(AdvanceCursor(&cur));
-    cursors_.push_back(std::move(cur));
-  }
-  return Status::kSuccess;
+  cursors_.resize(sorters.size());
+  return InitPosCursors(sorters, cursors_,
+                        [](SortedPosCursor& c) { return AdvanceCursor(&c); });
 }
 
 StatusOr<bool> OocBitmapScanSource::NextPosition(RowPosition* out) {
@@ -1979,9 +1959,8 @@ StatusOr<bool> OocBitmapScanSource::NextPosition(RowPosition* out) {
   ASSIGN_OR_RETURN(
       bool, found,
       IntersectPosCursors(
-          cursors_.size(), [this](size_t i) { return cursors_[i].valid; },
-          [this](size_t i) { return cursors_[i].cur; },
-          [this](size_t i) { return AdvanceCursor(&cursors_[i]); }, out));
+          cursors_, [](const SortedPosCursor& c) { return c.cur; },
+          [](SortedPosCursor& c) { return AdvanceCursor(&c); }, out));
   if (found) {
     for (auto& c : cursors_) {
       RETURN_IF_FAIL(AdvanceCursor(&c));
@@ -2067,11 +2046,9 @@ OocMultiIndexCoveringSource::OocMultiIndexCoveringSource(
 }
 
 Status OocMultiIndexCoveringSource::BuildFallbackScan(PipelineContext* ctx) {
-  return InitFallbackSource(
-      ctx, fallback_factory_, &fallback_source_,
-      "MultiIndexCoveringScan fallback factory unavailable",
-      "MultiIndexCoveringScan fallback factory returned no source",
-      StatusCode::kUnknown);
+  return InitFallbackSource(ctx, fallback_factory_, &fallback_source_,
+                            "MultiIndexCoveringScan fallback unavailable",
+                            StatusCode::kUnknown);
 }
 
 Status OocMultiIndexCoveringSource::AdvanceParticipant(ParticipantState* p) {
@@ -2117,15 +2094,11 @@ Status OocMultiIndexCoveringSource::Open(PipelineContext* ctx) {
     fresh = ok;
   }
   if (!fresh) {
-    RETURN_IF_FAIL(BuildFallbackScan(ctx));
-    return fallback_source_->Open(ctx);
+    return BuildFallbackScan(ctx);
   }
-  for (size_t i = 0; i < participants_.size(); ++i) {
-    participants_[i].sorter = std::move(sorters[i]);
-    participants_[i].valid = false;
-    RETURN_IF_FAIL(AdvanceParticipant(&participants_[i]));
-  }
-  return Status::kSuccess;
+  return InitPosCursors(sorters, participants_, [](ParticipantState& p) {
+    return AdvanceParticipant(&p);
+  });
 }
 
 StatusOr<bool> OocMultiIndexCoveringSource::NextBatch(PipelineContext* ctx,
@@ -2143,10 +2116,8 @@ StatusOr<bool> OocMultiIndexCoveringSource::NextBatch(PipelineContext* ctx,
     ASSIGN_OR_RETURN(
         bool, found,
         IntersectPosCursors(
-            participants_.size(),
-            [this](size_t i) { return participants_[i].valid; },
-            [this](size_t i) { return participants_[i].cur_pos; },
-            [this](size_t i) { return AdvanceParticipant(&participants_[i]); },
+            participants_, [](const ParticipantState& p) { return p.cur_pos; },
+            [](ParticipantState& p) { return AdvanceParticipant(&p); },
             &max_pos));
     if (!found) {
       break;

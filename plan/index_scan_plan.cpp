@@ -55,25 +55,6 @@ bool IsBinVc(const Schema& sc, const Index& idx, size_t k) {
   return c.Type() == VT::kVarChar && !c.IsInterval() && !IsCi(c) &&
          idx.sc_.KeyCollation(k) != Collation::kCaseInsensitive;
 }
-bool KeyPinned(const Vals& lo, const Vals& hi, size_t k) {
-  return k < lo.size() && k < hi.size() && !lo[k].IsNull() && !hi[k].IsNull() &&
-         lo[k] == hi[k] &&
-         !(lo[k].type == VT::kDouble && std::isnan(lo[k].value.double_value));
-}
-bool PrefixPinned(const Vals& lo, const Vals& hi, size_t n) {
-  return rg::all_of(std::views::iota(size_t{0}, n),
-                    [&](size_t k) { return KeyPinned(lo, hi, k); });
-}
-size_t FindKeyPos(const Schema& sc, const Index& idx, const CN& name) {
-  const auto& ks = idx.sc_.key_;
-  const auto it =
-      rg::find_if(ks, [&](slot_t s) { return sc.GetColumn(s).Name() == name; });
-  return ToSz(it - ks.begin());
-}
-bool ColMatches(const CN& req, const CN& prov, std::string_view rel) {
-  const std::string_view r = prov.schema.empty() ? rel : prov.schema;
-  return req.name == prov.name && (req.schema.empty() || req.schema == r);
-}
 bool AllUniquePts(const Index& idx, const std::vector<KeyRange>& rs) {
   return idx.IsUnique() && rg::all_of(rs, [&](const auto& r) {
            return r.first.size() == idx.sc_.key_.size() && r.first == r.second;
@@ -110,7 +91,8 @@ bool OrderMatches(const Cols& prov, bool sasc, const Exprs& exprs,
       return false;
     }
     if (exprs[j]->Type() == TT::kColumnValue) {
-      if (asc[j] != sasc || !ColMatches(AsCol(exprs[j]), prov[i], sc.Name())) {
+      if (asc[j] != sasc ||
+          !plan_detail::IndexColMatches(AsCol(exprs[j]), prov[i], sc.Name())) {
         return false;
       }
       continue;
@@ -125,40 +107,6 @@ bool OrderMatches(const Cols& prov, bool sasc, const Exprs& exprs,
     }
   }
   return true;
-}
-
-TableStatistics IndexRangeStats(const TableStatistics& src, const Index& idx,
-                                const Vals& beg, const Vals& end) {
-  TableStatistics res = src;
-  size_t eq_rows = res.Rows(), eq_keys = 0;
-  const size_t n =
-      std::min(idx.sc_.key_.size(), std::max(beg.size(), end.size()));
-  for (size_t i = 0; i < n; ++i) {
-    const slot_t s = idx.sc_.key_[i];
-    const Value lo = i < beg.size() ? beg[i] : Value();
-    const Value hi = i < end.size() ? end[i] : Value();
-    const size_t before = res.Rows();
-    res = res.TransformBy(static_cast<int>(s), lo, hi);
-    if (lo.IsNull() && !hi.IsNull() && ToSz(s) < src.Columns() &&
-        src.Rows() > 0 && !src.Column(s).Unmeasured() &&
-        src.Column(s).NullCount() > 0) {
-      const size_t nulls = ToSz(std::ceil(
-          ToD(before) * (ToD(src.Column(s).NullCount()) / ToD(src.Rows()))));
-      if (const size_t tot = std::min(before, res.Rows() + nulls);
-          tot > res.Rows()) {
-        res = res.ScaleCardinality(tot);
-      }
-    }
-    if (!lo.IsNull() && !hi.IsNull() && lo == hi) {
-      eq_rows = res.Rows();
-      ++eq_keys;
-    }
-  }
-  if (eq_keys != 0 && res.Rows() != eq_rows) {
-    const size_t d = res.Rows() < eq_rows ? eq_rows - res.Rows() : 0;
-    res = res.ScaleCardinality(d > 0 ? eq_rows - (d / 2) - (d % 2) : eq_rows);
-  }
-  return res;
 }
 
 double PrefixFreq(const TableStatistics& st, const Index& idx, const Vals& k) {
@@ -202,32 +150,133 @@ void WriteKey(std::ostream& o, const Vals& k, std::string_view empty) {
   o << ")";
 }
 
-struct BoundRange {
-  std::optional<Value> min, max;
-  [[nodiscard]] bool IsEq() const { return min && max && *min == *max; }
-  void TMin(const Value& v, bool inc = false) {
-    min = (!min || (inc ? *min <= v : *min < v)) ? v : min;
+}  // namespace
+
+namespace plan_detail {
+
+bool IndexKeyPinned(const Vals& lo, const Vals& hi, size_t k) {
+  return k < lo.size() && k < hi.size() && !lo[k].IsNull() && !hi[k].IsNull() &&
+         lo[k] == hi[k] &&
+         !(lo[k].type == VT::kDouble && std::isnan(lo[k].value.double_value));
+}
+
+bool IndexPrefixPinned(const Vals& lo, const Vals& hi, size_t n) {
+  return rg::all_of(std::views::iota(size_t{0}, n),
+                    [&](size_t k) { return IndexKeyPinned(lo, hi, k); });
+}
+
+size_t FindIndexKeyPos(const Schema& sc, const Index& idx, const CN& name) {
+  const auto& ks = idx.sc_.key_;
+  const auto it =
+      rg::find_if(ks, [&](slot_t s) { return sc.GetColumn(s).Name() == name; });
+  return ToSz(it - ks.begin());
+}
+
+bool IndexColMatches(const CN& req, const CN& prov, std::string_view rel) {
+  const std::string_view r = prov.schema.empty() ? rel : prov.schema;
+  return req.name == prov.name && (req.schema.empty() || req.schema == r);
+}
+
+bool IndexKeyOrderIsSound(const Schema& sc, const Index& idx,
+                          const TableStatistics& st, const Vals& lo,
+                          const Vals& hi, std::span<const CN> prov) {
+  const auto& ks = idx.sc_.key_;
+  if (prov.empty() || ks.empty()) {
+    return true;
   }
-  void TMax(const Value& v, bool inc = false) {
-    max = (!max || (inc ? v <= *max : v < *max)) ? v : max;
-  }
-  void Update(BO op, const Value& v, bool rhs) {
-    if (v.IsNull() || v.IsCaseInsensitive() || IsComp(v.type)) {
-      return;
+  const bool enums = HasComplianceEnumRanks();
+  for (const CN& n : prov.subspan(1)) {
+    const size_t p = FindIndexKeyPos(sc, idx, n);
+    if (p == ks.size() || sc.GetColumn(ks[p]).Type() == VT::kDouble ||
+        (enums && IsBinVc(sc, idx, p))) {
+      return false;
     }
-    const bool lt = op == BO::kLessThan || op == BO::kLessThanEquals;
-    const bool inc = op == BO::kLessThanEquals || op == BO::kGreaterThanEquals;
-    if (op == BO::kEquals) {
-      min = max = v;
-    } else if (lt || op == BO::kGreaterThan || op == BO::kGreaterThanEquals) {
-      (rhs == lt) ? TMax(v, inc) : TMin(v, inc);
+  }
+  const size_t kp = FindIndexKeyPos(sc, idx, prov.front());
+  if (kp == ks.size()) {
+    return false;
+  }
+  const bool pinned = IndexPrefixPinned(lo, hi, kp);
+  if (sc.GetColumn(ks[kp]).Type() == VT::kDouble) {
+    const bool fin_hi = pinned && hi.size() > kp &&
+                        hi[kp].type == VT::kDouble &&
+                        std::isfinite(hi[kp].value.double_value);
+    if (!fin_hi) {
+      if (kp >= st.Columns() || st.Column(kp).Unmeasured()) {
+        return false;
+      }
+      const auto& col = st.Column(kp);
+      const auto& low = col.LowestValues();
+      if (col.NonNullCount() > 0 &&
+          (low.empty() || low.front().value.type != VT::kDouble ||
+           !std::isfinite(low.front().value.value.double_value))) {
+        return false;
+      }
     }
   }
-};
+  if (enums && IsBinVc(sc, idx, kp)) {
+    const auto vc = [&](const Vals& v) {
+      return v.size() > kp && v[kp].type == VT::kVarChar && !v[kp].IsInterval();
+    };
+    const bool has_lo = vc(lo), has_hi = vc(hi);
+    return pinned &&
+           !VarCharBandMayContainComplianceEnum(
+               has_lo ? lo[kp].AsStringView() : std::string_view{}, has_lo,
+               has_hi ? hi[kp].AsStringView() : std::string_view{}, has_hi);
+  }
+  return true;
+}
+
+TableStatistics IndexRangeStats(const TableStatistics& src, const Index& idx,
+                                const Vals& beg, const Vals& end) {
+  TableStatistics res = src;
+  size_t eq_rows = res.Rows(), eq_keys = 0;
+  const size_t n =
+      std::min(idx.sc_.key_.size(), std::max(beg.size(), end.size()));
+  for (size_t i = 0; i < n; ++i) {
+    const slot_t s = idx.sc_.key_[i];
+    const Value lo = i < beg.size() ? beg[i] : Value();
+    const Value hi = i < end.size() ? end[i] : Value();
+    const size_t before = res.Rows();
+    res = res.TransformBy(static_cast<int>(s), lo, hi);
+    if (lo.IsNull() && !hi.IsNull() && ToSz(s) < src.Columns() &&
+        src.Rows() > 0 && !src.Column(s).Unmeasured() &&
+        src.Column(s).NullCount() > 0) {
+      const size_t nulls = ToSz(std::ceil(
+          ToD(before) * (ToD(src.Column(s).NullCount()) / ToD(src.Rows()))));
+      if (const size_t tot = std::min(before, res.Rows() + nulls);
+          tot > res.Rows()) {
+        res = res.ScaleCardinality(tot);
+      }
+    }
+    if (!lo.IsNull() && !hi.IsNull() && lo == hi) {
+      eq_rows = res.Rows();
+      ++eq_keys;
+    }
+  }
+  if (eq_keys != 0 && res.Rows() != eq_rows) {
+    const size_t d = res.Rows() < eq_rows ? eq_rows - res.Rows() : 0;
+    res = res.ScaleCardinality(d > 0 ? eq_rows - (d / 2) - (d % 2) : eq_rows);
+  }
+  return res;
+}
+
+void FilterRange::Update(BO op, const Value& v, bool rhs) {
+  if (v.IsNull() || v.IsCaseInsensitive() || IsComp(v.type)) {
+    return;
+  }
+  const bool lt = op == BO::kLessThan || op == BO::kLessThanEquals;
+  if (op == BO::kEquals) {
+    min = max = v;
+  } else if (lt || op == BO::kGreaterThan || op == BO::kGreaterThanEquals) {
+    (rhs == lt) ? TightenMax(v) : TightenMin(v);
+  }
+}
+
 std::optional<Value> BoundForCol(const Column& c, const Value& v) {
   const bool ci = IsCi(c);
   if (v.IsNull() || v.type != c.Type() || v.IsUnsigned() != c.IsUnsigned() ||
-      IsComp(c.Type()) ||
+      IsComp(c.Type()) || c.IsVector() ||
       (ci ? v.Collation() == kBin : v.IsCaseInsensitive())) {
     return std::nullopt;
   }
@@ -235,7 +284,8 @@ std::optional<Value> BoundForCol(const Column& c, const Value& v) {
              ? Value(FoldCaseForCollation(v.value.varchar_value))
              : v;
 }
-std::optional<std::pair<std::string, std::string>> LikeBounds(
+
+std::optional<std::pair<std::string, std::string>> LikePrefixBounds(
     std::string_view pat, bool ci) {
   const auto raw = pat.substr(0, pat.find_first_of("%_\\"));
   if (raw.empty() || rg::any_of(raw, [](char b) {
@@ -251,6 +301,7 @@ std::optional<std::pair<std::string, std::string>> LikeBounds(
   ++hi.back();
   return std::pair{std::move(lo), std::move(hi)};
 }
+
 std::optional<Value> MinNonNull(const Column& c) {
   constexpr auto kMin = std::numeric_limits<int64_t>::min();
   const VT t = c.Type();
@@ -263,7 +314,190 @@ std::optional<Value> MinNonNull(const Column& c) {
                              : std::optional<Value>{};
 }
 
-}  // namespace
+FilterRangeMap ExtractFilterBounds(const Expr& pred, const Schema& sc,
+                                   std::unordered_map<slot_t, Vals>* pts_out,
+                                   Exprs* disjs, Exprs* rpreds) {
+  FilterRangeMap ranges;
+  const auto coff = [&](const Expr& e) {
+    return IsCol(e) ? sc.Offset(AsCol(e)) : -1;
+  };
+  const auto rec = [&](const Expr& e) {
+    if (rpreds != nullptr) {
+      rpreds->push_back(e);
+    }
+  };
+  for (const Expr& conj : SplitConjuncts(pred)) {
+    if (!conj) {
+      continue;
+    }
+    if (disjs && conj->Type() == TT::kBinaryExp &&
+        conj->AsBinaryExpression().Op() == BO::kOr) {
+      disjs->push_back(conj);
+    }
+    if (pts_out && conj->Type() == TT::kInExp) {
+      const auto& in = conj->AsInExpression();
+      const int off = in.list_.empty() ? -1 : coff(in.child_);
+      if (off < 0 ||
+          (rpreds != nullptr &&
+           !rg::all_of(
+               in.list_,
+               [&](const Expr& it) { return BoundConst(it) != nullptr; }))) {
+        continue;
+      }
+      const Column& col = sc.GetColumn(ToSz(off));
+      Vals pts;
+      bool ok = true;
+      for (const Expr& item : in.list_) {
+        const Value* pt = BoundConst(item);
+        if (!pt || pt->IsNull()) {
+          continue;
+        }
+        const auto b = BoundForCol(col, *pt);
+        if (!b) {
+          ok = false;
+          break;
+        }
+        pts.push_back(*b);
+      }
+      if (ok && !pts.empty()) {
+        auto& dst = (*pts_out)[ToSlot(off)];
+        dst.insert(dst.end(), std::make_move_iterator(pts.begin()),
+                   std::make_move_iterator(pts.end()));
+      }
+      continue;
+    }
+    if (conj->Type() == TT::kUnaryExp) {
+      const auto& u = conj->AsUnaryExpression();
+      const int off = u.Op() == UnaryOperation::kIsNull ? coff(u.Child()) : -1;
+      if (const auto b =
+              off >= 0 ? MinNonNull(sc.GetColumn(ToSz(off))) : std::nullopt) {
+        ranges[ToSlot(off)].TightenMax(*b);
+        rec(conj);
+      }
+      continue;
+    }
+    if (conj->Type() != TT::kBinaryExp) {
+      continue;
+    }
+    const auto& bin = conj->AsBinaryExpression();
+    if (bin.Op() == BO::kLike && BoundConst(bin.Right()) != nullptr) {
+      const int off = coff(bin.Left());
+      const Value* pat = BoundConst(bin.Right());
+      if (off < 0 || !pat || pat->IsNull() || pat->type != VT::kVarChar) {
+        continue;
+      }
+      const Column& col = sc.GetColumn(ToSz(off));
+      const bool ci = IsCi(col);
+      const bool ok =
+          col.Type() == VT::kVarChar &&
+          (ci ? pat->Collation() != kBin : !pat->IsCaseInsensitive());
+      if (const auto b = ok ? LikePrefixBounds(pat->value.varchar_value, ci)
+                            : std::nullopt) {
+        ranges[ToSlot(off)].TightenMin(Value(std::string(b->first)));
+        ranges[ToSlot(off)].TightenMax(Value(std::string(b->second)));
+        rec(conj);
+      }
+      continue;
+    }
+    if (!IsComparison(bin.Op()) || !bin.Left() || !bin.Right()) {
+      continue;
+    }
+    const Value* rc = BoundConst(bin.Right());
+    const bool on_r = IsCol(bin.Left()) && rc != nullptr;
+    const Value* c =
+        on_r ? rc : (IsCol(bin.Right()) ? BoundConst(bin.Left()) : nullptr);
+    const int off = c ? coff(on_r ? bin.Left() : bin.Right()) : -1;
+    if (const auto b = (off >= 0 && !c->IsNull())
+                           ? BoundForCol(sc.GetColumn(ToSz(off)), *c)
+                           : std::nullopt) {
+      ranges[ToSlot(off)].Update(bin.Op(), *b, on_r);
+      rec(conj);
+    }
+  }
+  return ranges;
+}
+
+size_t IndexPinnedSkip(const Schema& sc, const Index& idx, const Vals& lo,
+                       const Vals& hi, const Exprs& exprs) {
+  if (lo.empty() || hi.empty()) {
+    return 0;
+  }
+  Cols pinned;
+  const size_t n = std::min({idx.sc_.key_.size(), lo.size(), hi.size()});
+  for (size_t k = 0; k < n && IndexKeyPinned(lo, hi, k); ++k) {
+    const Column& c = sc.GetColumn(idx.sc_.key_[k]);
+    if (idx.sc_.KeyCollation(k) == Collation::kCaseInsensitive ||
+        IsComp(c.Type()) || IsCi(c)) {
+      break;
+    }
+    pinned.push_back(c.Name());
+  }
+  size_t skip = 0;
+  while (skip < exprs.size() && IsCol(exprs[skip]) &&
+         rg::any_of(
+             pinned,
+             [&](const CN& p) {
+               return IndexColMatches(AsCol(exprs[skip]), p, sc.Name());
+             })) {
+    ++skip;
+  }
+  return skip;
+}
+
+Collation IndexOrderCollation(const Schema& sc, std::span<const CN> ord) {
+  return rg::any_of(ord,
+                    [&](const CN& c) {
+                      const int o = sc.Offset(c);
+                      return o >= 0 && IsCi(sc.GetColumn(ToSz(o)));
+                    })
+             ? Collation::kCaseInsensitive
+             : Collation::kNone;
+}
+
+std::vector<KeyRange> BuildIndexPointRanges(
+    const Index& idx, const FilterRangeMap& ranges,
+    const std::unordered_map<slot_t, Vals>& pt_sets, bool allow_range_overlap,
+    Vals* eq_prefix_out) {
+  const auto& ks = idx.sc_.key_;
+  Vals eq_vals;
+  size_t pos = 0;
+  for (; pos < ks.size() && !pt_sets.contains(ks[pos]); ++pos) {
+    const auto it = ranges.find(ks[pos]);
+    if (it == ranges.end() || !it->second.IsEq()) {
+      if (eq_prefix_out != nullptr) {
+        *eq_prefix_out = std::move(eq_vals);
+      }
+      return {};
+    }
+    eq_vals.push_back(*it->second.min);
+  }
+  if (eq_prefix_out != nullptr) {
+    *eq_prefix_out = eq_vals;
+  }
+  if (pos >= ks.size() || (!allow_range_overlap && ranges.contains(ks[pos]))) {
+    return {};
+  }
+  Vals vals = pt_sets.at(ks[pos]);
+  rg::sort(vals, [](const auto& a, const auto& b) {
+    return CompareForOrderBy(a, b) < 0;
+  });
+  vals.erase(rg::unique(vals,
+                        [](const auto& a, const auto& b) {
+                          return CompareForOrderBy(a, b) == 0;
+                        })
+                 .begin(),
+             vals.end());
+  std::vector<KeyRange> rs;
+  rs.reserve(vals.size());
+  for (const Value& v : vals) {
+    Vals k = eq_vals;
+    k.push_back(v);
+    rs.emplace_back(k, k);
+  }
+  return rs;
+}
+
+}  // namespace plan_detail
 
 IndexScanPlan::IndexScanPlan(const Table& tbl, const Index& idx,
                              const TableStatistics& ts, Vals beg, Vals end,
@@ -271,8 +505,9 @@ IndexScanPlan::IndexScanPlan(const Table& tbl, const Index& idx,
                              bool wait, size_t lim)
     : table_(tbl),
       index_(idx),
-      stats_(beg.empty() && end.empty() ? ts
-                                        : IndexRangeStats(ts, idx, beg, end)),
+      stats_(beg.empty() && end.empty()
+                 ? ts
+                 : plan_detail::IndexRangeStats(ts, idx, beg, end)),
       begin_key_(std::move(beg)),
       end_key_(std::move(end)),
       ascending_(asc),
@@ -315,15 +550,16 @@ bool IndexScanPlan::DoubleKeyOrderIsSound() const noexcept {
     return true;
   }
   const Schema& sc = table_.GetSchema();
-  const size_t kp = provided_order_.size() == 1
-                        ? FindKeyPos(sc, index_, provided_order_.front())
-                        : ks.size();
+  const size_t kp =
+      provided_order_.size() == 1
+          ? plan_detail::FindIndexKeyPos(sc, index_, provided_order_.front())
+          : ks.size();
   if (kp == ks.size() || sc.GetColumn(ks[kp]).Type() != VT::kDouble) {
     return kp != ks.size();
   }
   const slot_t s = ks[kp];
   const auto fin = [&](const Vals& lo, const Vals& hi) {
-    return PrefixPinned(lo, hi, kp) && hi.size() > kp &&
+    return plan_detail::IndexPrefixPinned(lo, hi, kp) && hi.size() > kp &&
            hi[kp].type == VT::kDouble &&
            std::isfinite(hi[kp].value.double_value);
   };
@@ -352,12 +588,14 @@ bool IndexScanPlan::VarCharKeyOrderIsSound(size_t n) const noexcept {
   const bool enums = HasComplianceEnumRanks();
   const size_t lim = std::min(n, provided_order_.size());
   if (!rg::all_of(std::views::iota(size_t{1}, lim), [&](size_t i) {
-        const size_t p = FindKeyPos(sc, index_, provided_order_[i]);
+        const size_t p =
+            plan_detail::FindIndexKeyPos(sc, index_, provided_order_[i]);
         return p < ks.size() && !(enums && IsBinVc(sc, index_, p));
       })) {
     return false;
   }
-  const size_t kp = FindKeyPos(sc, index_, provided_order_.front());
+  const size_t kp =
+      plan_detail::FindIndexKeyPos(sc, index_, provided_order_.front());
   if (kp == ks.size() || !enums || !IsBinVc(sc, index_, kp)) {
     return kp != ks.size();
   }
@@ -366,7 +604,7 @@ bool IndexScanPlan::VarCharKeyOrderIsSound(size_t n) const noexcept {
       return k.size() > kp && k[kp].type == VT::kVarChar && !k[kp].IsInterval();
     };
     const bool lo = vc(lk), hi = vc(hk);
-    return PrefixPinned(lk, hk, kp) &&
+    return plan_detail::IndexPrefixPinned(lk, hk, kp) &&
            !VarCharBandMayContainComplianceEnum(
                lo ? lk[kp].AsStringView() : std::string_view{}, lo,
                hi ? hk[kp].AsStringView() : std::string_view{}, hi);
@@ -386,27 +624,10 @@ bool IndexScanPlan::IsOrderedBy(const Exprs& exprs, const Bools& asc,
     return false;
   }
   const Schema& sc = table_.GetSchema();
-  size_t skip = 0;
-  if (point_ranges_.empty() && !begin_key_.empty() && !end_key_.empty()) {
-    Cols pinned;
-    const size_t n =
-        std::min({index_.sc_.key_.size(), begin_key_.size(), end_key_.size()});
-    for (size_t k = 0; k < n && KeyPinned(begin_key_, end_key_, k); ++k) {
-      const Column& c = sc.GetColumn(index_.sc_.key_[k]);
-      if (index_.sc_.KeyCollation(k) == Collation::kCaseInsensitive ||
-          IsComp(c.Type()) || IsCi(c)) {
-        break;
-      }
-      pinned.push_back(c.Name());
-    }
-    const auto pin = [&](const CN& p) {
-      return ColMatches(AsCol(exprs[skip]), p, sc.Name());
-    };
-    while (skip < exprs.size() && IsCol(exprs[skip]) &&
-           rg::any_of(pinned, pin)) {
-      ++skip;
-    }
-  }
+  const size_t skip = point_ranges_.empty()
+                          ? plan_detail::IndexPinnedSkip(sc, index_, begin_key_,
+                                                         end_key_, exprs)
+                          : 0;
   const size_t rem = exprs.size() - skip;
   return rem == 0 ||
          (OrderMatches(provided_order_, ascending_, exprs, asc, nf, skip, sc) &&
@@ -418,12 +639,7 @@ bool IndexScanPlan::IsOrderedBy(const Exprs& exprs, const Bools& asc,
 }
 
 Collation IndexScanPlan::OrderCollation() const {
-  const Schema& sc = table_.GetSchema();
-  const bool ci = rg::any_of(provided_order_, [&](const CN& c) {
-    const int o = sc.Offset(c);
-    return o >= 0 && IsCi(sc.GetColumn(ToSz(o)));
-  });
-  return ci ? Collation::kCaseInsensitive : Collation::kNone;
+  return plan_detail::IndexOrderCollation(table_.GetSchema(), provided_order_);
 }
 
 void IndexScanPlan::Dump(std::ostream& o, int /*indent*/) const {
@@ -465,112 +681,13 @@ ReboundIndexKeys ReboundIndexKeysFromPredicate(const Expr& pred,
   if (!pred) {
     return keys;
   }
-  const auto coff = [&](const Expr& e) {
-    return IsCol(e) ? sc.Offset(AsCol(e)) : -1;
-  };
-  std::unordered_map<slot_t, BoundRange> ranges;
   std::unordered_map<slot_t, Vals> pts_map;
-  for (const Expr& conj : SplitConjuncts(pred)) {
-    if (!conj) {
-      continue;
-    }
-    if (conj->Type() == TT::kInExp) {
-      const auto& in = conj->AsInExpression();
-      const int off = in.list_.empty() ? -1 : coff(in.child_);
-      if (off < 0) {
-        continue;
-      }
-      const Column& col = sc.GetColumn(ToSz(off));
-      Vals pts;
-      bool ok = true;
-      for (const Expr& item : in.list_) {
-        const Value* pt = BoundConst(item);
-        if (!pt || pt->IsNull()) {
-          continue;
-        }
-        const auto b = BoundForCol(col, *pt);
-        if (!b) {
-          ok = false;
-          break;
-        }
-        pts.push_back(*b);
-      }
-      if (ok && !pts.empty()) {
-        auto& dst = pts_map[ToSlot(off)];
-        dst.insert(dst.end(), pts.begin(), pts.end());
-      }
-    } else if (conj->Type() == TT::kUnaryExp) {
-      const auto& u = conj->AsUnaryExpression();
-      const int off = u.Op() == UnaryOperation::kIsNull ? coff(u.Child()) : -1;
-      if (const auto b =
-              off >= 0 ? MinNonNull(sc.GetColumn(ToSz(off))) : std::nullopt) {
-        ranges[ToSlot(off)].TMax(*b);
-      }
-    } else if (conj->Type() == TT::kBinaryExp) {
-      const auto& bin = conj->AsBinaryExpression();
-      if (bin.Op() == BO::kLike) {
-        const int off = coff(bin.Left());
-        const Value* pat = BoundConst(bin.Right());
-        if (off < 0 || !pat || pat->IsNull() || pat->type != VT::kVarChar) {
-          continue;
-        }
-        const Column& col = sc.GetColumn(ToSz(off));
-        const bool ci = IsCi(col);
-        const bool ok =
-            col.Type() == VT::kVarChar &&
-            (ci ? pat->Collation() != kBin : !pat->IsCaseInsensitive());
-        const auto b =
-            ok ? LikeBounds(pat->value.varchar_value, ci) : std::nullopt;
-        if (b) {
-          ranges[ToSlot(off)].TMin(Value(std::string(b->first)));
-          ranges[ToSlot(off)].TMax(Value(std::string(b->second)));
-        }
-        continue;
-      }
-      if (!IsComparison(bin.Op()) || !bin.Left() || !bin.Right()) {
-        continue;
-      }
-      const Value* rc = BoundConst(bin.Right());
-      const bool on_r = IsCol(bin.Left()) && rc != nullptr;
-      const Value* c =
-          on_r ? rc : (IsCol(bin.Right()) ? BoundConst(bin.Left()) : nullptr);
-      const int off = c ? coff(on_r ? bin.Left() : bin.Right()) : -1;
-      if (const auto b = (off >= 0 && !c->IsNull())
-                             ? BoundForCol(sc.GetColumn(ToSz(off)), *c)
-                             : std::nullopt) {
-        ranges[ToSlot(off)].Update(bin.Op(), *b, on_r);
-      }
-    }
-  }
+  const auto ranges = plan_detail::ExtractFilterBounds(
+      pred, sc, want_points ? &pts_map : nullptr);
   const auto& ks = idx.sc_.key_;
   if (want_points) {
-    Vals prefix;
-    size_t pos = 0;
-    for (; pos < ks.size() && !pts_map.contains(ks[pos]); ++pos) {
-      const auto it = ranges.find(ks[pos]);
-      if (it == ranges.end() || !it->second.IsEq()) {
-        return keys;
-      }
-      prefix.push_back(*it->second.min);
-    }
-    if (pos >= ks.size() || ranges.contains(ks[pos])) {
-      return keys;
-    }
-    Vals vals = pts_map.at(ks[pos]);
-    rg::sort(vals, [](const auto& a, const auto& b) {
-      return CompareForOrderBy(a, b) < 0;
-    });
-    vals.erase(rg::unique(vals,
-                          [](const auto& a, const auto& b) {
-                            return CompareForOrderBy(a, b) == 0;
-                          })
-                   .begin(),
-               vals.end());
-    for (const Value& v : vals) {
-      Vals k = prefix;
-      k.push_back(v);
-      keys.point_ranges.emplace_back(k, k);
-    }
+    keys.point_ranges =
+        plan_detail::BuildIndexPointRanges(idx, ranges, pts_map, false);
     return keys;
   }
   for (const slot_t s : ks) {

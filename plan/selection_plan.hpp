@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_SELECTION_PLAN_HPP
 #define TINYLAMB_SELECTION_PLAN_HPP
@@ -75,13 +61,9 @@ class SelectionPlan final : public PlanBase {
   [[nodiscard]] bool EnforcesDistinct() const override {
     return src_->EnforcesDistinct();
   }
-  // Row-per-row and order-preserving: the child's order provenance carries.
   [[nodiscard]] bool OrderIsMeasured() const override {
     return src_->OrderIsMeasured();
   }
-  // Row-shaping wrappers preserve the child's order, so they also preserve the
-  // collation that order was produced under (a case-insensitive sort under a
-  // projection is still a case-insensitive order).
   [[nodiscard]] Collation OrderCollation() const override {
     return src_->OrderCollation();
   }

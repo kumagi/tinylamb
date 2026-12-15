@@ -180,10 +180,11 @@ concrete `EmitExecutor` bodies live in `executor/relational_factory.cpp`
 `docs/cascades_optimizer.md` (+ `docs/optimizer_improvements.md`,
 `docs/optimizer_rule_audit.md`; open items tracked in `TODO.md` and `ooca-v2.md`).
 
-Execution note: by default (`TINYLAMB_EXEC_ENGINE != legacy`), `SqlEngine`
-lowers the chosen `Plan` via `executor/pipeline_lowering.hpp` (or
-`query/grouped_pipeline_lowering.hpp` for grouped routes) rather than calling
-`PlanBase::EmitExecutor` directly.
+Execution note: `SqlEngine` lowers non-grouped physical `Plan`s via
+`executor/pipeline_lowering.hpp` (and uses
+`query/grouped_pipeline_lowering.hpp` or the relational path for grouped
+routes); retired physical `Plan` nodes calling `PlanBase::EmitExecutor` in
+`executor/relational_factory.cpp` likewise delegate through `EmitViaPipeline`.
 
 Remaining allowlisted edges: `plan/* -> query/query_data.hpp` (same CMake
 target), `plan/{product_plan,implementation_rules}.cpp ->
@@ -191,7 +192,7 @@ executor/hash_join_mode.hpp` (`HashJoinMode` enum), and `plan/* ->
 query/statement.hpp`; `plan/implementation_rules.cpp ->
 executor/detail/scan_filter.hpp` is a legal downward plan-to-relational
 dependency, not an allowlisted violation. `JoinKind` lives in
-`common/join_kind.hpp` (`executor/join_kind.hpp` is a compat include).
+`common/join_kind.hpp`.
 
 Test: `./build/plan_test`, `optimizer_test` (`optimizer_test_part*.cpp`),
 `cascades_test` (`cascades_test_part*.cpp`),

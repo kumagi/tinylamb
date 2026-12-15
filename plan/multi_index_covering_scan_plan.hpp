@@ -17,23 +17,7 @@ namespace tinylamb {
 class Index;
 class Table;
 
-// Multi-index covering scan: two or more indexes whose stored columns (key
-// columns plus INCLUDE payload) together cover every column the scan touches.
-// No single index has to be covering on its own -- that case is served by
-// IndexOnlyScanPlan -- and each participant contributes a leading-key range
-// derived from the filter, so the intersection of the participants' entries
-// is a superset of the matching rows.
-//
-// The executor intersects the entries by row position and assembles the
-// output row from the index images alone when the entry's row page carries no
-// version chains (the same index-only visibility argument as
-// IndexOnlyScanPlan); a position whose page does carry chains falls back to
-// the heap read, which resolves the snapshot version.  The scan predicate is
-// evaluated on the covered columns, so the rows the fast path serves need no
-// heap fetch at all.
-//
-// The output schema is the union of the participants' covered columns in
-// table slot order; the caller projects it to the required output list.
+// Union of covering index scans whose stored columns together cover the scan.
 class MultiIndexCoveringScanPlan final : public PlanBase {
  public:
   MultiIndexCoveringScanPlan(const Table& table,
@@ -67,8 +51,6 @@ class MultiIndexCoveringScanPlan final : public PlanBase {
     return ranges_;
   }
   [[nodiscard]] const Expression& Where() const { return where_; }
-  // The output columns as table slots, ascending: the union of the
-  // participants' covered columns.
   [[nodiscard]] const std::vector<slot_t>& CoveredSlots() const {
     return covered_slots_;
   }

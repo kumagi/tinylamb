@@ -1121,7 +1121,6 @@ TEST_F(SqlEngineTpchTest,
     auto store = tbl.Value().GetLSTableStore();
     ASSERT_NE(store, nullptr);
     EXPECT_EQ(store->total_rows, 4U);
-    EXPECT_NE(store->pax_chunk, nullptr);
   }
 
   std::vector<Row> rows =

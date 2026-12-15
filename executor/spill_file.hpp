@@ -63,6 +63,8 @@ class SpillFile {
 
    private:
     friend class SpillFile;
+    void Release() noexcept;
+    Status NextImpl(Row* out, RowPosition* position, bool* has_row);
     static constexpr size_t kReadBufferBytes = size_t{64} << 10;
     std::filesystem::path path_;
     std::vector<char> io_buffer_;
@@ -95,36 +97,26 @@ class SpillFile {
   // a Status-convertible value or StatusOr can stop iteration on failure.
   template <typename Fn>
   Status ForEachRow(Fn&& fn) {
-    if (count_ == 0) {
-      return Status::kSuccess;
-    }
-    if (has_positions_) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "ForEachRow on positioned spill");
-    }
-    RETURN_IF_FAIL(EnsureReader());
-    ASSIGN_OR_RETURN(uint64_t, stored, ReadStoredCount());
-    std::string decode_buf;
-    for (uint64_t i = 0; i < stored; ++i) {
-      Row row;
-      Status st = ReadNextRow(&row, &decode_buf);
-      if (st != Status::kSuccess) {
-        stream_.close();
-        return st;
-      }
-      RETURN_IF_FAIL(VisitRow(fn, row));
-    }
-    return Status::kSuccess;
+    return ForEachImpl<false>(std::forward<Fn>(fn));
   }
 
   template <typename Fn>
   Status ForEachPositioned(Fn&& fn) {
+    return ForEachImpl<true>(std::forward<Fn>(fn));
+  }
+
+  static std::filesystem::path TempDirectory();
+
+ private:
+  template <bool Positioned, typename Fn>
+  Status ForEachImpl(Fn&& fn) {
     if (count_ == 0) {
       return Status::kSuccess;
     }
-    if (!has_positions_) {
+    if (has_positions_ != Positioned) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "ForEachPositioned on row-only spill");
+                         Positioned ? "ForEachPositioned on row-only spill"
+                                    : "ForEachRow on positioned spill");
     }
     RETURN_IF_FAIL(EnsureReader());
     ASSIGN_OR_RETURN(uint64_t, stored, ReadStoredCount());
@@ -132,19 +124,22 @@ class SpillFile {
     for (uint64_t i = 0; i < stored; ++i) {
       Row row;
       RowPosition position;
-      Status st = ReadNextPositionedRow(&row, &position, &decode_buf);
+      Status st = Positioned
+                      ? ReadNextPositionedRow(&row, &position, &decode_buf)
+                      : ReadNextRow(&row, &decode_buf);
       if (st != Status::kSuccess) {
         stream_.close();
         return st;
       }
-      RETURN_IF_FAIL(VisitRow(fn, row, position));
+      if constexpr (Positioned) {
+        RETURN_IF_FAIL(VisitRow(fn, row, position));
+      } else {
+        RETURN_IF_FAIL(VisitRow(fn, row));
+      }
     }
     return Status::kSuccess;
   }
 
-  static std::filesystem::path TempDirectory();
-
- private:
   template <typename Fn, typename... Args>
   Status VisitRow(Fn& fn, Args&... args) {
     using Result = std::invoke_result_t<Fn&, Args&...>;
@@ -166,6 +161,10 @@ class SpillFile {
     return status;
   }
 
+  void Cleanup() noexcept;
+  void MoveFrom(SpillFile&& other) noexcept;
+  Status AppendImpl(const Row& row, const RowPosition* position);
+  [[nodiscard]] StatusOr<RowReader> OpenReaderImpl(bool want_positions) const;
   Status OpenForWrite();
   Status EnsureReader();
   // Reads and validates the row-count header at the start of the file.

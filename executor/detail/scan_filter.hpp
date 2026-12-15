@@ -31,9 +31,6 @@ struct SelectSource;
 
 namespace tinylamb::relational_detail {
 
-struct PushedScanProjection;
-struct ScanTupleFilter;
-
 struct SimpleComparePredicate {
   slot_t column{0};
   BinaryOperation op{BinaryOperation::kEquals};
@@ -218,10 +215,7 @@ StatusOr<Relation> LoadSource(
     TransactionContext& context, const SelectSource& source, const Scope* outer,
     const CteMap& ctes, const std::vector<slot_t>* projection = nullptr,
     const std::vector<Expression>* scan_predicates = nullptr,
-    const ScanRuntimeFilter* runtime_filter = nullptr,
-    const ScanTupleFilter* tuple_filter = nullptr, bool columnar_output = false,
-    const PushedScanProjection* pushed_projection = nullptr,
-    bool* pushed_projection_applied = nullptr);
+    const ScanRuntimeFilter* runtime_filter = nullptr);
 
 Relation UnnestValueToRelation(const SelectSource& source,
                                const Value& array_val);

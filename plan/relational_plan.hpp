@@ -12,9 +12,6 @@ namespace tinylamb {
 
 class SelectStatement;
 
-// Physical implementation for relational IR shapes that are not yet lowered
-// into the scalar scan/join operators. It is nevertheless selected through
-// the Cascades memo, so every SELECT now has one optimizer entry point.
 class RelationalPlan final : public PlanBase {
  public:
   RelationalPlan(std::shared_ptr<const SelectStatement> statement,

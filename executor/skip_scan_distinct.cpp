@@ -1,11 +1,11 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "executor/skip_scan_distinct.hpp"
 
+#include <algorithm>
 #include <array>
-#include <cassert>
 #include <cstddef>
 #include <cstdint>
-#include <iostream>
+#include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -30,18 +30,13 @@
 #include "type/value.hpp"
 
 namespace tinylamb {
-
 namespace {
 
 std::string EncodeParts(const std::vector<Value>& parts) {
   std::string encoded;
-  // Each value contributes a memcomparable image (several bytes), not a
-  // single byte, so reserve a per-value estimate to avoid growth copies.
   encoded.reserve(parts.size() * 16);
   for (const Value& value : parts) {
-    // NULL has a valid memcomparable encoding (the smallest marker). Breaking
-    // at the first NULL truncates a composite prefix and makes the subsequent
-    // seek skip whole DISTINCT groups.
+    // Keep NULL markers intact so composite prefixes are never truncated.
     encoded += value.EncodeMemcomparableFormat();
   }
   return encoded;
@@ -50,10 +45,6 @@ std::string EncodeParts(const std::vector<Value>& parts) {
 std::string EncodeEndParts(const Index& index,
                            const std::vector<Value>& parts) {
   std::string encoded = EncodeParts(parts);
-  // Append 0xFF when matching a prefix, a non-unique/versioned index, or a
-  // NULL-bearing key tuple (which kUnique stores as composite or multi-value)
-  // so composite `(memcomparable_key || 0xFE || RowPosition)` entries share
-  // the exact inclusive range with legacy entries of the same key arity.
   const bool may_have_composite =
       !index.StoresSingleValue() ||
       std::ranges::any_of(parts, [](const Value& v) { return v.IsNull(); });
@@ -64,11 +55,30 @@ std::string EncodeEndParts(const Index& index,
   return encoded;
 }
 
-// A kUnique key carrying a NULL is stored as a multi-value list (SQL says
-// NULL != NULL, see Table::IndexInsert), so it must decode as one.
 bool KeyImageHasNull(const Row& key_image) {
   return std::ranges::any_of(key_image.values_,
-                             [](const Value& value) { return value.IsNull(); });
+                             [](const Value& v) { return v.IsNull(); });
+}
+
+void StepIter(LsmIndexIterator* it, bool ascending) {
+  if (ascending) {
+    ++(*it);
+  } else {
+    --(*it);
+  }
+}
+
+Status IgnoreNotExists(const Status& s) {
+  return s == Status::kNotExists ? Status(Status::kSuccess) : s;
+}
+
+std::string EncodePrefix(const Row& key, size_t prefix_cols) {
+  std::vector<Value> parts;
+  parts.reserve(prefix_cols);
+  for (size_t col = 0; col < prefix_cols && col < key.Count(); ++col) {
+    parts.push_back(key[col]);
+  }
+  return EncodeParts(parts);
 }
 
 }  // namespace
@@ -132,137 +142,96 @@ Status SkipScanDistinct::ResolveCurrentRow() {
     }
     return Status::kSuccess;
   };
-  StatusOr<PageRef> ref =
-      txn_.GetPageManager()->GetPage(current_pos_.page_id, true);
-  if (!ref.HasValue()) {
-    return ref.GetStatus();
-  }
-  if (!ref.Value().IsValid()) {
+  ASSIGN_OR_RETURN(PageRef, ref,
+                   txn_.GetPageManager()->GetPage(current_pos_.page_id, true));
+  if (!ref.IsValid()) {
     return Status::kSuccess;
   }
-  if (ref.Value()->Type() != PageType::kRowPage) {
+  if (ref->Type() != PageType::kRowPage) {
     return StatusError(StatusCode::kCorrupt,
                        "DISTINCT index entry points to a non-row page");
   }
-  if (ref.Value()->body.row_page.IsColumnarStub()) {
-    ref.Value().PageUnlock();
+  if (ref->body.row_page.IsColumnarStub()) {
+    ref.PageUnlock();
     std::string stub_image;
-    const Status ds = table_.ReadEncodedFromStub(current_pos_, &stub_image);
-    if (ds != Status::kSuccess) {
-      return ds == Status::kNotExists ? Status(Status::kSuccess) : ds;
+    if (const Status ds = table_.ReadEncodedFromStub(current_pos_, &stub_image);
+        ds != Status::kSuccess) {
+      return IgnoreNotExists(ds);
     }
     const StatusOr<std::string_view> visible =
         txn_.ReadVersion(current_pos_, std::string_view(stub_image));
-    if (!visible.HasValue()) {
-      return visible.GetStatus() == Status::kNotExists
-                 ? Status(Status::kSuccess)
-                 : visible.GetStatus();
-    }
-    return decode(visible.Value());
+    return visible.HasValue() ? decode(visible.Value())
+                              : IgnoreNotExists(visible.GetStatus());
   }
-  StatusOr<std::string_view> row = ref.Value()->Read(txn_, current_pos_.slot);
-  if (!row.HasValue()) {
-    // Stale index entries may legitimately name a row invisible to this
-    // snapshot. Other storage failures must not turn into missing groups.
-    return row.GetStatus() == Status::kNotExists ? Status(Status::kSuccess)
-                                                 : row.GetStatus();
-  }
-  return decode(row.Value());
+  StatusOr<std::string_view> row = ref->Read(txn_, current_pos_.slot);
+  return row.HasValue() ? decode(row.Value())
+                        : IgnoreNotExists(row.GetStatus());
 }
 
 void SkipScanDistinct::SeekNextDistinct(const std::string& prev_encoded_key,
                                         const Row& prev_key) {
+  auto seek_after_key = [&](std::string prefix) {
+    prefix.push_back(static_cast<char>(0xff));
+    iter_ = BPlusTreeIterator(&bpt_, &txn_, prefix,
+                              EncodeEndParts(index_, end_key_),
+                              /*ascending=*/true);
+  };
   if (prefix_cols_ == 0 || prefix_cols_ >= index_.sc_.key_.size()) {
-    // Distinct on the entire index key: skip past all composite siblings
-    // sharing prev_encoded_key (or advance once for legacy single-entry keys).
-    if (!prev_encoded_key.empty()) {
-      if (ascending_) {
-        constexpr int kLinearSkipLimit = 8;
-        int skipped = 0;
-        const auto is_same_composite_sibling = [&](std::string_view k) {
-          return k.size() ==
-                     prev_encoded_key.size() + 1 + RowPosition::Size() &&
-                 k.starts_with(prev_encoded_key) &&
-                 static_cast<uint8_t>(k[prev_encoded_key.size()]) ==
-                     LsmIndex::kSqlCompositePosTag;
-        };
-        do {
-          ++iter_;
-          ++skipped;
-        } while (iter_.IsValid() &&
-                 is_same_composite_sibling(iter_.KeyView()) &&
-                 skipped < kLinearSkipLimit);
-        if (iter_.IsValid() && is_same_composite_sibling(iter_.KeyView())) {
-          std::string seek_after = prev_encoded_key;
-          seek_after.push_back(static_cast<char>(0xff));
-          iter_ = BPlusTreeIterator(&bpt_, &txn_, seek_after,
-                                    EncodeEndParts(index_, end_key_),
-                                    /*ascending=*/true);
-        }
-      } else {
-        (void)iter_.SeekBefore(prev_encoded_key);
-      }
+    if (prev_encoded_key.empty()) {
+      StepIter(&iter_, ascending_);
       return;
     }
-    if (ascending_) {
+    if (!ascending_) {
+      (void)iter_.SeekBefore(prev_encoded_key);
+      return;
+    }
+    auto same_sibling = [&](std::string_view k) {
+      return k.size() == prev_encoded_key.size() + 1 + RowPosition::Size() &&
+             k.starts_with(prev_encoded_key) &&
+             static_cast<uint8_t>(k[prev_encoded_key.size()]) ==
+                 LsmIndex::kSqlCompositePosTag;
+    };
+    int skipped = 0;
+    do {
       ++iter_;
-    } else {
-      --iter_;
+      ++skipped;
+    } while (iter_.IsValid() && same_sibling(iter_.KeyView()) && skipped < 8);
+    if (iter_.IsValid() && same_sibling(iter_.KeyView())) {
+      seek_after_key(prev_encoded_key);
     }
     return;
   }
 
-  // Prefix distinct: jump past all entries sharing the same leading prefix.
-  if (ascending_) {
-    ++iter_;
-    while (iter_.IsValid()) {
-      Row next_key;
-      bool next_is_composite = false;
-      RowPosition next_composite_pos;
-      const Status decoded = IndexScanIterator::DecodeIndexKeyOrComposite(
-          iter_.KeyView(), index_.sc_.key_.size(), &next_key, nullptr,
-          &next_is_composite, &next_composite_pos);
-      if (decoded != Status::kSuccess) {
-        // A truncated/corrupt key image cannot define the next prefix
-        // boundary. Stop instead of seeking on a half-decoded key, which
-        // would skip or duplicate whole DISTINCT groups.
-        finished_ = true;
-        FailWith(decoded);
-        return;
-      }
-      bool prefix_equal = true;
-      for (size_t col = 0; col < prefix_cols_ && col < prev_key.Count() &&
-                           col < next_key.Count();
-           ++col) {
-        if (prev_key[col] != next_key[col]) {
-          prefix_equal = false;
-          break;
-        }
-      }
-      if (!prefix_equal) {
+  if (!ascending_) {
+    (void)iter_.SeekBefore(EncodePrefix(prev_key, prefix_cols_));
+    return;
+  }
+  ++iter_;
+  while (iter_.IsValid()) {
+    Row next_key;
+    bool next_is_composite = false;
+    RowPosition next_composite_pos;
+    if (const Status decoded = IndexScanIterator::DecodeIndexKeyOrComposite(
+            iter_.KeyView(), index_.sc_.key_.size(), &next_key, nullptr,
+            &next_is_composite, &next_composite_pos);
+        decoded != Status::kSuccess) {
+      finished_ = true;
+      FailWith(decoded);
+      return;
+    }
+    bool prefix_equal = true;
+    for (size_t col = 0;
+         col < prefix_cols_ && col < prev_key.Count() && col < next_key.Count();
+         ++col) {
+      if (prev_key[col] != next_key[col]) {
+        prefix_equal = false;
         break;
       }
-      // Same prefix, seek past this prefix using LsmIndex seek with prefix
-      // upper bound!
-      std::vector<Value> prefix_values;
-      prefix_values.reserve(prefix_cols_);
-      for (size_t col = 0; col < prefix_cols_ && col < prev_key.Count();
-           ++col) {
-        prefix_values.push_back(prev_key[col]);
-      }
-      std::string seek_after = EncodeParts(prefix_values);
-      seek_after.push_back(static_cast<char>(0xff));
-      iter_ = BPlusTreeIterator(&bpt_, &txn_, seek_after,
-                                EncodeEndParts(index_, end_key_), ascending_);
     }
-  } else {
-    std::vector<Value> prefix_values;
-    prefix_values.reserve(prefix_cols_);
-    for (size_t col = 0; col < prefix_cols_ && col < prev_key.Count(); ++col) {
-      prefix_values.push_back(prev_key[col]);
+    if (!prefix_equal) {
+      break;
     }
-    const std::string prefix_begin = EncodeParts(prefix_values);
-    (void)iter_.SeekBefore(prefix_begin);
+    seek_after_key(EncodePrefix(prev_key, prefix_cols_));
   }
 }
 
@@ -270,153 +239,93 @@ size_t SkipScanDistinct::NextBatch(DataChunk* destination, size_t max_rows) {
   if (destination == nullptr || max_rows == 0) {
     return 0;
   }
-  // ExecutorBase::NextBatch contract: the destination is reset per batch.
-  // Without it, consumers that reuse an input chunk (Projection) append on
-  // top of the previous batch and re-emit every stale row once the DISTINCT
-  // result exceeds one batch.
   destination->Reset();
+  auto fail = [&](const Status& s) -> size_t {
+    finished_ = true;
+    FailWith(s);
+    // Error => void batch so early-stopping parents never observe partial rows.
+    destination->Reset();
+    return 0;
+  };
+  auto check_candidate = [&](const RowPosition& pos) -> StatusOr<bool> {
+    current_pos_ = pos;
+    RETURN_IF_FAIL(ResolveCurrentRow());
+    if (!current_row_.IsValid()) {
+      return false;
+    }
+    if (where_) {
+      ASSIGN_OR_RETURN(Value, res, where_->TryEvaluate(current_row_, schema_));
+      return res.Truthy();
+    }
+    return true;
+  };
+  static constexpr std::array<char, sizeof(uint64_t)> kEmptyList{};
   size_t iter_steps = 0;
   while (destination->Size() < max_rows && !finished_ && iter_.IsValid()) {
     if ((iter_steps++ & 1023U) == 0) {
       if (const Status ts = Transaction::CheckThreadStatementTimeout();
           ts != Status::kSuccess) {
-        finished_ = true;
-        FailWith(ts);
-        destination->Reset();
-        return 0;
+        return fail(ts);
       }
     }
     const std::string raw_key = iter_.Key();
     const std::string raw_value = iter_.Value();
     if (iter_.GetStatus() != Status::kSuccess) {
-      finished_ = true;
-      FailWith(iter_.GetStatus());
-      destination->Reset();
-      return 0;
+      return fail(iter_.GetStatus());
     }
     current_index_key_.Clear();
     std::string key_prefix;
     bool is_composite = false;
     RowPosition composite_pos;
-    const Status decoded = IndexScanIterator::DecodeIndexKeyOrComposite(
-        raw_key, index_.sc_.key_.size(), &current_index_key_, &key_prefix,
-        &is_composite, &composite_pos);
-    if (decoded != Status::kSuccess) {
-      // Same contract as the seek sites above: an undecodable key image
-      // cannot define the current position or the next seek boundary.
-      finished_ = true;
-      FailWith(decoded);
-      // Error ⇒ void batch (FullScan/DistinctExecutor convention): drop any
-      // rows already appended so an early-stopping parent (e.g. LIMIT) cannot
-      // emit a partial DISTINCT result without ever observing the error.
-      destination->Reset();
-      return 0;
+    if (const Status decoded = IndexScanIterator::DecodeIndexKeyOrComposite(
+            raw_key, index_.sc_.key_.size(), &current_index_key_, &key_prefix,
+            &is_composite, &composite_pos);
+        decoded != Status::kSuccess) {
+      return fail(decoded);
     }
-    static constexpr std::array<char, sizeof(uint64_t)> kEmptyList{};
     const bool vanished_composite =
         is_composite && raw_value.size() == kEmptyList.size() &&
         raw_value == std::string_view(kEmptyList.data(), kEmptyList.size());
     if ((!is_composite && raw_value.empty()) || vanished_composite) {
-      if (ascending_) {
-        ++iter_;
-      } else {
-        --iter_;
-      }
+      StepIter(&iter_, ascending_);
       continue;
     }
-
-    bool found_visible = false;
-    auto check_candidate = [&](const RowPosition& pos) -> StatusOr<bool> {
-      current_pos_ = pos;
-      RETURN_IF_FAIL(ResolveCurrentRow());
-      if (!current_row_.IsValid()) {
-        return false;
-      }
-      if (where_) {
-        StatusOr<Value> res = where_->TryEvaluate(current_row_, schema_);
-        if (!res.HasValue()) {
-          return res.GetStatus();
+    const auto probe_entry = [&]() -> StatusOr<bool> {
+      if (is_composite) {
+        if (!raw_value.empty()) {
+          RETURN_IF_FAIL(Decode<Row>(raw_value).GetStatus());
         }
-        if (!res.Value().Truthy()) {
-          return false;
+        return check_candidate(composite_pos);
+      }
+      if (is_unique_ && !KeyImageHasNull(current_index_key_)) {
+        ASSIGN_OR_RETURN(Table::IndexValueType, val,
+                         Decode<Table::IndexValueType>(raw_value));
+        return check_candidate(val.pos);
+      }
+      ASSIGN_OR_RETURN(std::vector<Table::IndexValueType>, vals,
+                       Decode<std::vector<Table::IndexValueType>>(raw_value));
+      for (const Table::IndexValueType& entry : vals) {
+        ASSIGN_OR_RETURN(bool, ok, check_candidate(entry.pos));
+        if (ok) {
+          return true;
         }
       }
-      return true;
+      return false;
     };
-
-    if (is_composite) {
-      if (!raw_value.empty()) {
-        const StatusOr<Row> decoded_include = Decode<Row>(raw_value);
-        if (!decoded_include.HasValue()) {
-          finished_ = true;
-          FailWith(decoded_include.GetStatus());
-          destination->Reset();
-          return 0;
-        }
-      }
-      StatusOr<bool> ok = check_candidate(composite_pos);
-      if (!ok.HasValue()) {
-        finished_ = true;
-        FailWith(ok.GetStatus());
-        destination->Reset();
-        return 0;
-      }
-      found_visible = ok.Value();
-    } else if (is_unique_ && !KeyImageHasNull(current_index_key_)) {
-      StatusOr<Table::IndexValueType> val =
-          Decode<Table::IndexValueType>(raw_value);
-      if (!val.HasValue()) {
-        finished_ = true;
-        FailWith(val.GetStatus());
-        destination->Reset();
-        return 0;
-      }
-      StatusOr<bool> ok = check_candidate(val.Value().pos);
-      if (!ok.HasValue()) {
-        finished_ = true;
-        FailWith(ok.GetStatus());
-        destination->Reset();
-        return 0;
-      }
-      found_visible = ok.Value();
-    } else {
-      StatusOr<std::vector<Table::IndexValueType>> val =
-          Decode<std::vector<Table::IndexValueType>>(raw_value);
-      if (!val.HasValue()) {
-        finished_ = true;
-        FailWith(val.GetStatus());
-        destination->Reset();
-        return 0;
-      }
-      for (const Table::IndexValueType& entry : val.Value()) {
-        StatusOr<bool> ok = check_candidate(entry.pos);
-        if (!ok.HasValue()) {
-          finished_ = true;
-          FailWith(ok.GetStatus());
-          destination->Reset();
-          return 0;
-        }
-        if (ok.Value()) {
-          found_visible = true;
-          break;
-        }
-      }
+    const StatusOr<bool> found = probe_entry();
+    if (!found.HasValue()) {
+      return fail(found.GetStatus());
     }
-
-    if (found_visible) {
+    if (found.Value()) {
       const bool need_composite_skip =
           is_composite ||
           (ascending_ && (!is_unique_ || KeyImageHasNull(current_index_key_)));
-      Row prev_key = current_index_key_;
+      const Row prev_key = current_index_key_;
       destination->Append(current_row_, current_pos_);
       SeekNextDistinct(need_composite_skip ? key_prefix : std::string{},
                        prev_key);
     } else {
-      if (ascending_) {
-        ++iter_;
-      } else {
-        --iter_;
-      }
+      StepIter(&iter_, ascending_);
     }
   }
   if (GetStatus() != Status::kSuccess) {
@@ -427,9 +336,7 @@ size_t SkipScanDistinct::NextBatch(DataChunk* destination, size_t max_rows) {
   if (!iter_.IsValid()) {
     finished_ = true;
     if (iter_.GetStatus() != Status::kSuccess) {
-      FailWith(iter_.GetStatus());
-      destination->Reset();
-      return 0;
+      return fail(iter_.GetStatus());
     }
   }
   return destination->Size();

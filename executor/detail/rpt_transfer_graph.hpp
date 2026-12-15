@@ -77,30 +77,14 @@ struct RptGraphSolveResult {
   size_t backward_edges{0};
 };
 
-// Pure graph-level Robust Predicate Transfer (RPT) solver shared by both
-// PipelineLowering (physical Plan trees) and RelationalExecutor (BuildInput).
-//
-// Selects LargestRoot, builds a deterministic BFS spanning tree (breaking any
-// cycles safely), emits bottom-up Forward edges, optionally emits top-down
-// Backward edges with No-Echo filtering, and promotes Forward inputs of any
-// Backward source to standalone execution.
+// Pure graph-level Robust Predicate Transfer (RPT) solver shared by
+// PipelineLowering and RelationalExecutor.
 [[nodiscard]] RptGraphSolveResult SolveRptTransferGraph(
     const std::vector<RptGraphNode>& nodes,
     const std::vector<RptGraphEdge>& edges,
     const RptGraphSolveOptions& options = {});
 
-// RPT+: Robust Predicate Transfer with Dynamic Execution (PVLDB 2026).
-//
-// Extends static RPT with execution-time feedback over multi-way join inputs:
-// - Zero-row short-circuit: immediately terminates transfer if any source has
-//   zero surviving rows.
-// - Probe-sample selectivity measurement: measures each incoming Bloom
-//   filter's observed pass rate on the first `probe_sample_rows` destination
-//   rows, dynamically deactivating non-selective filters (pass rate >
-//   `max_useful_pass_rate`) and re-ordering remaining active filters from most
-//   selective to least selective to minimize total Bloom probes.
-// - Soundness invariant: deactivating a filter only keeps additional candidate
-//   rows (zero false negatives; final join still checks exact equality).
+// RPT+: dynamic execution-time selectivity feedback & filter reordering.
 
 struct RptRelationColumnar {
   // Per-slot join key columns; columns[slot][row] gives the uint64_t join key.
@@ -132,8 +116,7 @@ struct RptDynamicResult {
 
 [[nodiscard]] RptDynamicResult ExecuteDynamicRpt(
     const std::vector<RptRelationColumnar>& relations,
-    const RptGraphSolveResult& plan,
-    const RptDynamicOptions& options = {});
+    const RptGraphSolveResult& plan, const RptDynamicOptions& options = {});
 
 }  // namespace tinylamb
 #endif  // TINYLAMB_EXECUTOR_DETAIL_RPT_TRANSFER_GRAPH_HPP

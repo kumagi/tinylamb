@@ -10,7 +10,6 @@
 
 #include "common/constants.hpp"
 #include "common/memory_budget.hpp"
-#include "common/platform/process.hpp"
 #include "common/set_operation.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
@@ -61,6 +60,7 @@ std::string FormatBytes(size_t bytes) {
 
 namespace {
 
+namespace rg = std::ranges;
 using TT = TypeTag;
 using Op = BinaryOperation;
 using AT = AggregationType;
@@ -69,47 +69,39 @@ using SOK = SetOperationKind;
 using Expr = Expression;
 using Stmt = SelectStatement;
 using Src = SelectSource;
+using CN = ColumnName;
+template <typename T>
+using Opt = std::optional<T>;
+using WinExpr = WindowFunctionCallExpression;
 
-template <typename R, typename P>
-bool Any(const R& r, P&& p) {
-  return std::ranges::any_of(r, p);
-}
-template <typename R, typename P>
-bool All(const R& r, P&& p) {
-  return std::ranges::all_of(r, p);
-}
 const BinaryExpression* AsBin(const Expr& e) {
-  return e != nullptr && e->Type() == TT::kBinaryExp ? &e->AsBinaryExpression()
-                                                     : nullptr;
+  return e && e->Type() == TT::kBinaryExp ? &e->AsBinaryExpression() : nullptr;
 }
 const BinaryExpression* AsBin(const Expr& e, Op op) {
   const auto* b = AsBin(e);
   return b != nullptr && b->Op() == op ? b : nullptr;
 }
-const ColumnName* AsCol(const Expr& e) {
-  return e != nullptr && e->Type() == TT::kColumnValue
+const CN* AsCol(const Expr& e) {
+  return e && e->Type() == TT::kColumnValue
              ? &e->AsColumnValue().GetColumnName()
              : nullptr;
 }
 const Value* AsConst(const Expr& e) {
-  return e != nullptr && e->Type() == TT::kConstantValue
-             ? &e->AsConstantValue().GetValue()
-             : nullptr;
+  return e && e->Type() == TT::kConstantValue ? &e->AsConstantValue().GetValue()
+                                              : nullptr;
 }
 const QueryExpression* AsQuery(const Expr& e) {
-  return e != nullptr && e->Type() == TT::kQueryExp ? &e->AsQueryExpression()
-                                                    : nullptr;
+  return e && e->Type() == TT::kQueryExp ? &e->AsQueryExpression() : nullptr;
 }
-const WindowFunctionCallExpression* AsWin(const Expr& e) {
-  return e != nullptr && e->Type() == TT::kWindowFunctionExp
-             ? dynamic_cast<const WindowFunctionCallExpression*>(e.get())
+const WinExpr* AsWin(const Expr& e) {
+  return e && e->Type() == TT::kWindowFunctionExp
+             ? dynamic_cast<const WinExpr*>(e.get())
              : nullptr;
 }
-std::optional<int64_t> AsInt64(const Expr& e) {
+Opt<int64_t> AsInt64(const Expr& e) {
   const Value* v = AsConst(e);
-  return v != nullptr && v->type == ValueType::kInt64
-             ? std::optional{v->value.int_value}
-             : std::nullopt;
+  return v != nullptr && v->type == ValueType::kInt64 ? Opt{v->value.int_value}
+                                                      : std::nullopt;
 }
 std::string StripParens(std::string s) {
   return s.size() >= 2 && s.front() == '(' && s.back() == ')'
@@ -117,12 +109,12 @@ std::string StripParens(std::string s) {
              : s;
 }
 std::string CleanPred(const Expr& e) {
-  return e != nullptr ? StripParens(e->ToString()) : std::string();
+  return e ? StripParens(e->ToString()) : std::string();
 }
 const std::string& QualOf(const Src& s) {
   return s.alias.empty() ? s.table : s.alias;
 }
-Schema MaybeQualify(const Schema& s, const std::string& q) {
+Schema MaybeQual(const Schema& s, const std::string& q) {
   return q.empty() ? s : QualifySchema(s, q);
 }
 const Src* SingleSrc(const Stmt& st) {
@@ -133,21 +125,20 @@ const Src* SingleBase(const Stmt& st) {
   return s != nullptr && !s->query && !s->unnest && !s->table.empty() ? s
                                                                       : nullptr;
 }
-const ColumnName* FindOutCol(const Stmt& st, std::string_view name) {
+const CN* FindOutCol(const Stmt& st, std::string_view name) {
   for (const auto& it : st.SelectList()) {
-    const auto* c = AsCol(it.expression);
-    if (c != nullptr && (it.name.empty() ? c->name : it.name) == name) {
+    if (const auto* c = AsCol(it.expression);
+        c != nullptr && (it.name.empty() ? c->name : it.name) == name) {
       return c;
     }
   }
   return nullptr;
 }
-std::optional<std::pair<ColumnName, ColumnName>> AsEqCols(const Expr& e) {
+Opt<std::pair<CN, CN>> AsEqCols(const Expr& e) {
   const auto* b = AsBin(e, Op::kEquals);
   const auto* l = b != nullptr ? AsCol(b->Left()) : nullptr;
   const auto* r = b != nullptr ? AsCol(b->Right()) : nullptr;
-  return l != nullptr && r != nullptr ? std::optional{std::pair{*l, *r}}
-                                      : std::nullopt;
+  return l != nullptr && r != nullptr ? Opt{std::pair{*l, *r}} : std::nullopt;
 }
 template <typename Fn>
 void ForEachExpr(const Expr& e, Fn&& fn) {
@@ -166,23 +157,21 @@ void ForEachStmtExpr(const Stmt& st, bool with_wq, Fn&& fn) {
   }
   if (with_wq) {
     fn(st.WhereClause());
-  }
-  fn(st.Having());
-  if (with_wq) {
     fn(st.Qualify());
   }
+  fn(st.Having());
   for (const auto& t : st.OrderBy()) {
     fn(t.expression);
   }
 }
 template <typename P>
 bool AllSelectAggs(const Stmt& st, P&& pred) {
-  return All(st.SelectList(), [&](const auto& it) {
+  return rg::all_of(st.SelectList(), [&](const auto& it) {
     bool ok = true;
     if (it.expression && ContainsAggregate(it.expression)) {
       ForEachExpr(it.expression, [&](const Expr& e) {
-        ok = ok && (e->Type() != TT::kAggregateExp ||
-                    pred(e->AsAggregateExpression()));
+        ok &=
+            e->Type() != TT::kAggregateExp || pred(e->AsAggregateExpression());
       });
     }
     return ok;
@@ -221,27 +210,19 @@ struct PlanOut {
 };
 
 void EmitQueryMemoryLine(PlanOut& p) {
-  const char* env = platform::GetEnv("TINYLAMB_EXEC_ENGINE");
-  const bool pipe =
-      env == nullptr || env[0] == '\0' || std::string_view(env) != "legacy";
   const auto& proc = ProcessMemoryBudget::Global();
-  const auto& leg = QueryMemoryBudget::Global();
-  const bool unlim = pipe ? proc.Unlimited() : leg.Unlimited();
-  const size_t lim = pipe ? proc.Limit() : leg.Limit();
-  const size_t soft = pipe ? proc.SoftLimit() : (lim / 5 * 4);
-  p.Line(
-      "QueryMemory limit=",
-      unlim ? std::string("unlimited")
-            : FormatBytes(lim) + " soft=" + FormatBytes(soft),
-      pipe ? " (process; per-query grants are smaller)" : " (legacy global)");
+  p.Line("QueryMemory limit=",
+         proc.Unlimited() ? std::string("unlimited")
+                          : FormatBytes(proc.Limit()) +
+                                " soft=" + FormatBytes(proc.SoftLimit()),
+         " (process; per-query grants are smaller)");
 }
 
-std::string TopnWork(const SelectStatement& st) {
-  const std::string off =
-      st.Offset() != 0 ? " offset=" + std::to_string(st.Offset()) : "";
-  return off + (st.WithTies() ? " with_ties(full_sort)"
-                              : " heap=" + std::to_string(SaturatingAdd(
-                                               st.Offset(), st.Limit())));
+std::string TopnWork(const Stmt& st) {
+  return (st.Offset() != 0 ? " offset=" + std::to_string(st.Offset()) : "") +
+         (st.WithTies() ? " with_ties(full_sort)"
+                        : " heap=" + std::to_string(SaturatingAdd(st.Offset(),
+                                                                  st.Limit())));
 }
 
 struct PlanNode {
@@ -254,7 +235,7 @@ std::string FmtRows(const PlanNode& n) {
   return n.rows_known ? std::to_string(n.rows) : "unknown";
 }
 
-PlanNode MakeScanNode(TransactionContext& ctx, const SelectSource& src) {
+PlanNode MakeScanNode(TransactionContext& ctx, const Src& src) {
   PlanNode n;
   const std::string& q = QualOf(src);
   if (src.query) {
@@ -265,7 +246,7 @@ PlanNode MakeScanNode(TransactionContext& ctx, const SelectSource& src) {
       cols.emplace_back(ProjectionName(src.query->SelectList()[i], i),
                         ValueType::kNull);
     }
-    n.schema = MaybeQualify(Schema("", std::move(cols)), q);
+    n.schema = MaybeQual(Schema("", std::move(cols)), q);
     return n;
   }
   auto tbl = ctx.GetTable(src.table);
@@ -273,7 +254,7 @@ PlanNode MakeScanNode(TransactionContext& ctx, const SelectSource& src) {
     n.text = "CteOrMissingScan " + src.table + " rows~unknown";
     return n;
   }
-  n.schema = MaybeQualify(tbl.Value()->GetSchema(), q);
+  n.schema = MaybeQual(tbl.Value()->GetSchema(), q);
   if (auto st = ctx.GetStats(src.table); st.HasValue()) {
     n.rows = st.Value()->Rows();
     n.rows_known = n.rows > 0;
@@ -290,14 +271,12 @@ PlanNode MakeJoinNode(const PlanNode& l, const PlanNode& r,
   const auto keys = EqualityKeys(l.schema, r.schema, preds);
   const bool known = l.rows_known && r.rows_known;
   const size_t bytes = r.rows * kHashJoinRowBytesEstimate;
-  PlanNode out{
-      .schema = l.schema + r.schema,
-      .rows = known ? (keys.empty() ? SaturatingMul(l.rows, r.rows)
-                                    : std::min(l.rows, r.rows))
-                    : 0,
-      .rows_known = known,
-      .text = {},
-  };
+  PlanNode out{.schema = l.schema + r.schema,
+               .rows = known ? (keys.empty() ? SaturatingMul(l.rows, r.rows)
+                                             : std::min(l.rows, r.rows))
+                             : 0,
+               .rows_known = known,
+               .text = {}};
   std::ostringstream h;
   const std::string kstr = kind.empty() ? "" : " type=" + std::string(kind);
   if (keys.empty()) {
@@ -307,10 +286,12 @@ PlanNode MakeJoinNode(const PlanNode& l, const PlanNode& r,
                                   : !QueryMemoryBudget::Global().Unlimited();
     h << (hyb ? "HybridHashJoin" : "HashJoin");
     if (!hyb) {
-      h << (Any(keys, [](const auto& k) { return k.null_safe; })
-                ? " null_safe=true"
-                : "");
-      h << (keys.size() != 1 ? " keys=" + std::to_string(keys.size()) : "");
+      if (rg::any_of(keys, [](const auto& k) { return k.null_safe; })) {
+        h << " null_safe=true";
+      }
+      if (keys.size() != 1) {
+        h << " keys=" << keys.size();
+      }
     }
     h << kstr << " build~" << FmtRows(r)
       << (r.rows_known ? " (~" + FormatBytes(bytes) + ")" : "");
@@ -333,7 +314,7 @@ bool IsTrivialDerived(const Stmt& in) {
          !in.Qualify() && in.GroupBy().empty() && in.OrderBy().empty() &&
          in.UnionAll().empty() && !in.Distinct() && !in.HasLimit() &&
          in.Offset() == 0 && !in.SelectList().empty() &&
-         All(in.SelectList(), [](const auto& it) {
+         rg::all_of(in.SelectList(), [](const auto& it) {
            const auto* c = AsCol(it.expression);
            return c != nullptr && c->name != "*" &&
                   (it.name.empty() || it.name == c->name);
@@ -345,8 +326,8 @@ bool CanPushToDerived(const Expr& pred, const Stmt& in,
   if (!pred || pred->Type() == TT::kQueryExp) {
     return false;
   }
-  const auto touched = pred->TouchedColumns();
-  return !touched.empty() && All(touched, [&](const ColumnName& c) {
+  const auto& tc = pred->TouchedColumns();
+  return !tc.empty() && rg::all_of(tc, [&](const CN& c) {
     return c.name != "*" && (c.schema.empty() || c.schema == alias) &&
            FindOutCol(in, c.name) != nullptr;
   });
@@ -379,12 +360,12 @@ bool CanStreamIndexOrder(TransactionContext& ctx, const Stmt& st) {
                         .GetColumn(tbl.Value()->GetIndex(0).sc_.key_[0])
                         .Name()
                         .name;
-  return All(st.OrderBy(), [&](const auto& term) {
+  return rg::all_of(st.OrderBy(), [&](const auto& term) {
     Expr ord = term.expression;
     if (const auto* c = AsCol(ord)) {
-      if (auto it = std::ranges::find_if(
-              st.SelectList(),
-              [&](const auto& x) { return x.name == c->name; });
+      if (auto it =
+              rg::find_if(st.SelectList(),
+                          [&](const auto& x) { return x.name == c->name; });
           it != st.SelectList().end()) {
         ord = it->expression;
       }
@@ -400,9 +381,8 @@ bool TryEmitAffineGe(const Expr& lhs, const Expr& rhs, PlanOut& p) {
   const auto m = af != nullptr ? AsInt64(af->Right()) : std::nullopt;
   const auto t = AsInt64(rhs);
   const bool ok = col != nullptr && m && t && *m > 0 && *t % *m == 0;
-  if (ok) {
-    p.Line("Filter ", col->name, " >= ", *t / *m, " below Project");
-  }
+  p.LineIf(ok, "Filter ", ok ? col->name : "", " >= ", ok ? *t / *m : 0,
+           " below Project");
   return ok;
 }
 
@@ -415,7 +395,7 @@ void EmitAffineFilters(const Stmt& st, PlanOut& p) {
                             ? AsCol(b->Left())
                             : nullptr;
       if (col != nullptr) {
-        Any(s->query->SelectList(), [&](const auto& it) {
+        (void)rg::any_of(s->query->SelectList(), [&](const auto& it) {
           return it.name == col->name &&
                  TryEmitAffineGe(it.expression, b->Right(), p);
         });
@@ -423,10 +403,12 @@ void EmitAffineFilters(const Stmt& st, PlanOut& p) {
       }
     }
   }
-  Any(conjs, [&](const Expr& c) {
-    const auto* b = AsBin(c, Op::kGreaterThanEquals);
-    return b != nullptr && TryEmitAffineGe(b->Left(), b->Right(), p);
-  });
+  for (const Expr& c : conjs) {
+    if (const auto* b = AsBin(c, Op::kGreaterThanEquals);
+        b != nullptr && TryEmitAffineGe(b->Left(), b->Right(), p)) {
+      break;
+    }
+  }
 }
 
 bool IsProvenEmpty(TransactionContext& ctx, const Stmt& st,
@@ -441,7 +423,7 @@ bool IsProvenEmpty(TransactionContext& ctx, const Stmt& st,
     Stmt head = st;
     head.ClearUnionAll();
     return IsProvenEmpty(ctx, head, ctes) &&
-           All(st.UnionAll(), [&](const auto& pt) {
+           rg::all_of(st.UnionAll(), [&](const auto& pt) {
              return pt && IsProvenEmpty(ctx, *pt, ctes);
            });
   }
@@ -454,14 +436,14 @@ bool IsProvenEmpty(TransactionContext& ctx, const Stmt& st,
   if (!tbl.HasValue() || !stats.HasValue() || stats.Value()->Rows() == 0) {
     return false;
   }
-  const Schema qs = MaybeQualify(tbl.Value()->GetSchema(), s->alias);
-  return Any(SplitConjuncts(w), [&](const Expr& c) {
+  const Schema qs = MaybeQual(tbl.Value()->GetSchema(), s->alias);
+  return rg::any_of(SplitConjuncts(w), [&](const Expr& c) {
     return !ContainsQuery(c) && !c->TouchedColumns().empty() &&
            stats.Value()->EstimateSelectivity(qs, c) == 0.0;
   });
 }
 
-std::optional<std::string> CorrelationKey(const Stmt& in) {
+Opt<std::string> CorrelationKey(const Stmt& in) {
   std::unordered_set<std::string> locs;
   for (const auto& s : in.Sources()) {
     locs.insert(s.table);
@@ -473,7 +455,7 @@ std::optional<std::string> CorrelationKey(const Stmt& in) {
           !eq->first.schema.empty() && locs.contains(eq->first.schema);
       const bool ri =
           !eq->second.schema.empty() && locs.contains(eq->second.schema);
-      const ColumnName& o = li ? eq->second : eq->first;
+      const CN& o = li ? eq->second : eq->first;
       if (li != ri && !o.schema.empty()) {
         return o.schema + "." + o.name;
       }
@@ -482,8 +464,8 @@ std::optional<std::string> CorrelationKey(const Stmt& in) {
   return std::nullopt;
 }
 
-std::optional<size_t> EstDistinctCorr(TransactionContext& ctx, const Stmt& out,
-                                      std::string_view key) {
+Opt<size_t> EstDistinctCorr(TransactionContext& ctx, const Stmt& out,
+                            std::string_view key) {
   const size_t sep = key.find('.');
   if (sep == std::string_view::npos || sep == 0 || sep + 1 >= key.size()) {
     return std::nullopt;
@@ -497,27 +479,27 @@ std::optional<size_t> EstDistinctCorr(TransactionContext& ctx, const Stmt& out,
         return std::nullopt;
       }
       const auto off = LocalColumnOffset(
-          QualifySchema(tbl.Value()->GetSchema(), q), ColumnName(q, col));
+          QualifySchema(tbl.Value()->GetSchema(), q), CN(q, col));
       const size_t d = off && *off < st.Value()->Columns()
                            ? st.Value()->Column(*off).Distinct()
                            : 0;
-      return d != 0 ? std::optional{d} : std::nullopt;
+      return d != 0 ? Opt{d} : std::nullopt;
     }
   }
   return std::nullopt;
 }
 
-std::optional<std::pair<Expr, bool>> ExtractQualifyTopN(const Expr& q) {
+Opt<std::pair<Expr, bool>> ExtractQualifyTopN(const Expr& q) {
   const auto* b = AsBin(q);
   if (b == nullptr) {
     return std::nullopt;
   }
   const Op op = b->Op();
   auto chk = [&](const Expr& we, const Expr& lim, Op le,
-                 Op lt) -> std::optional<std::pair<Expr, bool>> {
+                 Op lt) -> Opt<std::pair<Expr, bool>> {
     const auto* wf = (op == le || op == lt) ? AsWin(we) : nullptr;
     return wf != nullptr && wf->function == "ROW_NUMBER"
-               ? std::optional{std::pair{lim, op == lt}}
+               ? Opt{std::pair{lim, op == lt}}
                : std::nullopt;
   };
   auto r = chk(b->Left(), b->Right(), Op::kLessThanEquals, Op::kLessThan);
@@ -527,19 +509,19 @@ std::optional<std::pair<Expr, bool>> ExtractQualifyTopN(const Expr& q) {
 }
 
 bool RefsCte(const std::shared_ptr<Stmt>& s, std::string_view name) {
-  return s && (Any(s->Sources(),
-                   [&](const auto& x) {
-                     return x.table == name || x.alias == name;
-                   }) ||
-               Any(s->UnionAll(),
-                   [&](const auto& pt) { return RefsCte(pt, name); }));
+  return s && (rg::any_of(s->Sources(),
+                          [&](const auto& x) {
+                            return x.table == name || x.alias == name;
+                          }) ||
+               rg::any_of(s->UnionAll(),
+                          [&](const auto& pt) { return RefsCte(pt, name); }));
 }
 
 void EmitSingleUseCteFilters(const Stmt& st, const Stmt& cte, PlanOut& p) {
   if (cte.Sources().size() <= 1 || !st.WhereClause()) {
     return;
   }
-  std::vector<std::pair<ColumnName, ColumnName>> edges;
+  std::vector<std::pair<CN, CN>> edges;
   std::unordered_map<std::string, std::string> a2t;
   for (const auto& s : cte.Sources()) {
     if (!s.table.empty()) {
@@ -549,7 +531,7 @@ void EmitSingleUseCteFilters(const Stmt& st, const Stmt& cte, PlanOut& p) {
       edges.push_back(std::move(*eq));
     }
   }
-  auto ceq = [](const ColumnName& a, const ColumnName& b) {
+  auto ceq = [](const CN& a, const CN& b) {
     return IdentifierEquals(a.name, b.name) &&
            (a.schema.empty() || b.schema.empty() ||
             IdentifierEquals(a.schema, b.schema));
@@ -559,12 +541,12 @@ void EmitSingleUseCteFilters(const Stmt& st, const Stmt& cte, PlanOut& p) {
     const auto* b = AsBin(conj, Op::kEquals);
     const auto* lc = b != nullptr ? AsCol(b->Left()) : nullptr;
     const Value* rv = b != nullptr ? AsConst(b->Right()) : nullptr;
-    const ColumnName* base =
+    const CN* base =
         lc != nullptr && rv != nullptr ? FindOutCol(cte, lc->name) : nullptr;
     if (base == nullptr) {
       continue;
     }
-    auto add = [&](ColumnName c) {
+    auto add = [&](CN c) {
       if (auto it = a2t.find(c.schema); it != a2t.end()) {
         c.schema = it->second;
       }
@@ -584,11 +566,11 @@ void EmitSingleUseCteFilters(const Stmt& st, const Stmt& cte, PlanOut& p) {
 
 void EmitSourcesAndJoins(TransactionContext& ctx, const Stmt& st, int indent,
                          PlanOut& p) {
-  if (st.Sources().empty()) {
+  const auto& srcs = st.Sources();
+  if (srcs.empty()) {
     p.Line("Result rows~1");
     return;
   }
-  const auto& srcs = st.Sources();
   std::vector<PlanNode> nodes;
   nodes.reserve(srcs.size());
   for (const Src& src : srcs) {
@@ -622,22 +604,20 @@ void EmitSourcesAndJoins(TransactionContext& ctx, const Stmt& st, int indent,
   PlanNode plan;
   if (ordered || nodes.size() == 1) {
     plan = std::move(nodes.front());
-    constexpr std::array<std::pair<JT, const char*>, 4> kKinds = {
-        {{JT::kInner, "inner"},
-         {JT::kLeft, "left"},
-         {JT::kRight, "right"},
-         {JT::kFull, "full"}}};
     for (size_t i = 1; i < nodes.size(); ++i) {
-      const auto* const it = std::ranges::find_if(
-          kKinds, [&](auto kv) { return kv.first == srcs[i].join_type; });
-      plan =
-          MakeJoinNode(plan, nodes[i], SplitConjuncts(srcs[i].join_condition),
-                       it == kKinds.end() ? "cross" : it->second);
+      const JT jt = srcs[i].join_type;
+      const char* kind = jt == JT::kInner   ? "inner"
+                         : jt == JT::kLeft  ? "left"
+                         : jt == JT::kRight ? "right"
+                         : jt == JT::kFull  ? "full"
+                                            : "cross";
+      plan = MakeJoinNode(plan, nodes[i],
+                          SplitConjuncts(srcs[i].join_condition), kind);
     }
   } else {
     std::vector<Expr> all = SplitConjuncts(st.WhereClause());
     for (size_t i = 1; i < srcs.size(); ++i) {
-      if (srcs[i].join_condition != nullptr) {
+      if (srcs[i].join_condition) {
         all.push_back(srcs[i].join_condition);
       }
     }
@@ -656,8 +636,9 @@ void EmitSourcesAndJoins(TransactionContext& ctx, const Stmt& st, int indent,
       std::vector<Expr> app;
       for (const auto& pr : preds) {
         if (pr.resolved && !pr.contains_query && pr.sources.size() >= 2 &&
-            pr.sources.contains(cand) &&
-            All(pr.sources, [&](size_t s) { return used[s] || s == cand; })) {
+            pr.sources.contains(cand) && rg::all_of(pr.sources, [&](size_t s) {
+              return used[s] || s == cand;
+            })) {
           app.push_back(pr.expression);
         }
       }
@@ -667,24 +648,24 @@ void EmitSourcesAndJoins(TransactionContext& ctx, const Stmt& st, int indent,
       size_t next = nodes.size();
       auto best = std::tuple(true, std::numeric_limits<size_t>::max(),
                              std::numeric_limits<size_t>::max());
+      std::vector<Expr> best_app;
       for (size_t c = 0; c < nodes.size(); ++c) {
         if (used[c]) {
           continue;
         }
-        const auto app = app_for(c);
+        auto app = app_for(c);
         const size_t est =
             !EqualityKeys(plan.schema, nodes[c].schema, app).empty()
                 ? std::min(plan.rows, nodes[c].rows)
                 : SaturatingMul(plan.rows, nodes[c].rows);
-        // Break ties toward the later source index (matching the prior
-        // reverse-insertion iteration order of the remaining set).
         if (const auto k = std::tuple(app.empty(), est, nodes[c].rows);
             next == nodes.size() || k <= best) {
           next = c;
           best = k;
+          best_app = std::move(app);
         }
       }
-      plan = MakeJoinNode(plan, nodes[next], app_for(next), "inner");
+      plan = MakeJoinNode(plan, nodes[next], best_app, "inner");
       used[next] = true;
     }
   }
@@ -702,7 +683,7 @@ void EmitSourcesAndJoins(TransactionContext& ctx, const Stmt& st, int indent,
   } else if (const auto* bs = SingleBase(st); bs != nullptr) {
     if (auto tbl = ctx.GetTable(bs->table); tbl.HasValue()) {
       const Schema& ts = tbl.Value()->GetSchema();
-      const auto req = RequiredColumns(st, MaybeQualify(ts, QualOf(*bs)));
+      const auto req = RequiredColumns(st, MaybeQual(ts, QualOf(*bs)));
       p.LineIf(!req.empty() && req.size() < ts.ColumnCount(), "ScanColumns ",
                JoinStr(req, ",", [&](std::ostream& os, size_t c) {
                  os << ts.GetColumn(c).Name().name;
@@ -711,36 +692,62 @@ void EmitSourcesAndJoins(TransactionContext& ctx, const Stmt& st, int indent,
   }
 }
 
-void EmitWindows(const Stmt& st,
-                 const std::vector<const WindowFunctionCallExpression*>& wfs,
+void EmitWindows(const Stmt& st, const std::vector<const WinExpr*>& wfs,
                  PlanOut& p) {
   using Layout = std::pair<std::vector<std::string>,
                            std::vector<std::pair<std::string, bool>>>;
   std::vector<Layout> layouts;
   layouts.reserve(wfs.size());
+  size_t lags = 0, leads = 0, slide = 0;
+  bool run_pfx = false, bounded = false;
   for (const auto* wf : wfs) {
     Layout k;
     for (const auto& e : wf->partition_by) {
-      k.first.push_back(e != nullptr ? e->ToString() : "");
+      k.first.push_back(e ? e->ToString() : "");
     }
     for (const auto& t : wf->order_by) {
-      k.second.emplace_back(
-          t.expression != nullptr ? t.expression->ToString() : "", t.ascending);
+      k.second.emplace_back(t.expression ? t.expression->ToString() : "",
+                            t.ascending);
     }
     layouts.push_back(std::move(k));
+    lags += wf->function == "LAG" ? 1U : 0U;
+    leads += wf->function == "LEAD" ? 1U : 0U;
+    if (wf->has_frame &&
+        wf->frame_end.type == WindowFrameBoundType::kCurrentRow) {
+      run_pfx |=
+          wf->frame_start.type == WindowFrameBoundType::kUnboundedPreceding;
+      if (wf->frame_start.type == WindowFrameBoundType::kOffsetPreceding &&
+          wf->frame_unit == WindowFrameUnit::kRows) {
+        bounded = true;
+        if (const auto ov = AsInt64(wf->frame_start.offset); ov && *ov >= 0) {
+          slide = static_cast<size_t>(*ov);
+        }
+      }
+    }
   }
   auto uniq = layouts;
-  std::ranges::sort(uniq);
-  const size_t sorts =
-      static_cast<size_t>(std::ranges::unique(uniq).begin() - uniq.begin());
+  rg::sort(uniq);
+  const auto sorts =
+      static_cast<size_t>(rg::unique(uniq).begin() - uniq.begin());
   p.LineIf(sorts > 1, "WindowGroup sorts=", sorts);
   bool peer = false;
-  for (size_t i = 0; i < wfs.size() && !peer; ++i) {
-    for (size_t j = i + 1; j < wfs.size(); ++j) {
-      const auto &fi = wfs[i]->function, &fj = wfs[j]->function;
-      peer = peer || (layouts[i] == layouts[j] && fi != fj &&
-                      (fi == "RANK" || fi == "DENSE_RANK") &&
-                      (fj == "RANK" || fj == "DENSE_RANK"));
+  std::string fused_out;
+  for (size_t i = 0; i < wfs.size(); ++i) {
+    std::string f;
+    size_t cnt = 0;
+    bool diff = false;
+    for (size_t k = 0; k < wfs.size(); ++k) {
+      if (layouts[k] == layouts[i]) {
+        f += (f.empty() ? "" : ",") + wfs[k]->function;
+        ++cnt;
+        const auto &fi = wfs[i]->function, &fk = wfs[k]->function;
+        diff |= fi != fk;
+        peer |= fi != fk && (fi == "RANK" || fi == "DENSE_RANK") &&
+                (fk == "RANK" || fk == "DENSE_RANK");
+      }
+    }
+    if (fused_out.empty() && diff && cnt >= 2) {
+      fused_out = std::move(f);
     }
   }
   p.LineIf(peer, "WindowPeerGroups shared=true");
@@ -750,77 +757,37 @@ void EmitWindows(const Stmt& st,
     p.Line("PartitionTopN limit=",
            v && *v >= 0 ? (pt->second ? std::max<int64_t>(0, *v - 1) : *v) : 0);
   }
-  size_t lags = 0, leads = 0, slide = 0;
-  bool run_pfx = false, bounded = false;
-  for (const auto* wf : wfs) {
-    lags += wf->function == "LAG" ? 1U : 0U;
-    leads += wf->function == "LEAD" ? 1U : 0U;
-    if (wf->has_frame &&
-        wf->frame_end.type == WindowFrameBoundType::kCurrentRow) {
-      run_pfx = run_pfx || wf->frame_start.type ==
-                               WindowFrameBoundType::kUnboundedPreceding;
-      if (wf->frame_start.type == WindowFrameBoundType::kOffsetPreceding &&
-          wf->frame_unit == WindowFrameUnit::kRows) {
-        bounded = true;
-        const auto ov = AsInt64(wf->frame_start.offset);
-        slide = ov && *ov >= 0 ? static_cast<size_t>(*ov) : slide;
-      }
-    }
-  }
   p.LineIf(lags > 0, "WindowOffset lag=", lags);
   p.LineIf(leads > 0, "WindowOffset lead=", leads);
   const auto* w0 = wfs[0];
   if (!w0->partition_by.empty() &&
-      w0->partition_by.size() < st.OrderBy().size()) {
-    bool inc = true;
-    for (size_t i = 0; i < w0->partition_by.size(); ++i) {
-      inc = inc && ExprEq(w0->partition_by[i], st.OrderBy()[i].expression);
-    }
-    p.LineIf(inc, "IncrementalSort presorted=",
-             inc ? w0->partition_by[0]->ToString() : "");
+      w0->partition_by.size() < st.OrderBy().size() &&
+      std::equal(w0->partition_by.begin(), w0->partition_by.end(),
+                 st.OrderBy().begin(), [](const Expr& a, const auto& b) {
+                   return ExprEq(a, b.expression);
+                 })) {
+    p.Line("IncrementalSort presorted=", w0->partition_by[0]->ToString());
   }
   if (run_pfx || bounded) {
     p.Line(run_pfx ? std::string("WindowFrame running_prefix")
                    : "WindowFrame sliding rows=" + std::to_string(slide + 1));
   }
-  for (size_t i = 0; i < wfs.size(); ++i) {
-    std::string fused;
-    size_t cnt = 0;
-    bool diff = false;
-    for (size_t k = 0; k < wfs.size(); ++k) {
-      if (layouts[k] == layouts[i]) {
-        if (!fused.empty()) {
-          fused += ',';
-        }
-        fused += wfs[k]->function;
-        ++cnt;
-        diff = diff || wfs[k]->function != wfs[i]->function;
-      }
-    }
-    if (diff && cnt >= 2) {
-      p.Line("WindowAggregate fused=", fused);
-      break;
-    }
-  }
+  p.LineIf(!fused_out.empty(), "WindowAggregate fused=", fused_out);
   p.LineIf(!pt, "Window functions=", wfs.size(), " sorts=", sorts);
-  bool reuse = st.Limit() > 0 && !w0->order_by.empty() &&
-               w0->order_by.size() == st.OrderBy().size();
-  for (size_t i = 0; i < w0->order_by.size() && reuse; ++i) {
-    reuse = ExprEq(w0->order_by[i].expression, st.OrderBy()[i].expression) &&
-            w0->order_by[i].ascending == st.OrderBy()[i].ascending;
-  }
+  const bool reuse =
+      st.Limit() > 0 && !w0->order_by.empty() &&
+      rg::equal(w0->order_by, st.OrderBy(), [](const auto& a, const auto& b) {
+        return ExprEq(a.expression, b.expression) && a.ascending == b.ascending;
+      });
   p.LineIf(reuse, "TopN limit=", st.Limit(), TopnWork(st),
            " reuses_window_order=true");
 }
 
 bool EmitAggregates(TransactionContext& ctx, const Stmt& st, PlanOut& p) {
   const bool has_gb = !st.GroupBy().empty(), has_hav = st.Having() != nullptr;
-  auto has_agg = [](const Expr& e) {
-    return e != nullptr && ContainsAggregate(e);
-  };
+  auto has_agg = [](const Expr& e) { return e && ContainsAggregate(e); };
   bool has_aggs = false;
-  ForEachStmtExpr(st, false,
-                  [&](const Expr& e) { has_aggs = has_aggs || has_agg(e); });
+  ForEachStmtExpr(st, false, [&](const Expr& e) { has_aggs |= has_agg(e); });
   if (!has_gb && !has_hav && !has_aggs) {
     return false;
   }
@@ -839,7 +806,7 @@ bool EmitAggregates(TransactionContext& ctx, const Stmt& st, PlanOut& p) {
           pk.insert(ts.GetColumn(i).Name().name);
         }
       }
-      pk_elim = !pk.empty() && All(st.GroupBy(), [&](const Expr& k) {
+      pk_elim = !pk.empty() && rg::all_of(st.GroupBy(), [&](const Expr& k) {
         const auto* cn = AsCol(k);
         return cn != nullptr && pk.contains(cn->name) &&
                (cn->schema.empty() || cn->schema == s0->table ||
@@ -868,10 +835,9 @@ bool EmitAggregates(TransactionContext& ctx, const Stmt& st, PlanOut& p) {
     bool single = true;
     for (const auto& it : st.SelectList()) {
       if (single && has_agg(it.expression)) {
-        for (const ColumnName& c : it.expression->TouchedColumns()) {
+        for (const CN& c : it.expression->TouchedColumns()) {
           const auto f = r2t.find(c.schema);
-          single = single && f != r2t.end() &&
-                   (shared.empty() || shared == f->second);
+          single &= f != r2t.end() && (shared.empty() || shared == f->second);
           if (single) {
             shared = f->second;
           }
@@ -883,18 +849,18 @@ bool EmitAggregates(TransactionContext& ctx, const Stmt& st, PlanOut& p) {
   if (pk_elim) {
     return false;
   }
-  bool stream = has_gb && st.OrderBy().size() == st.GroupBy().size();
-  for (size_t i = 0; i < st.OrderBy().size() && stream; ++i) {
-    stream = ExprEq(st.OrderBy()[i].expression, st.GroupBy()[i]);
-  }
+  const bool stream = has_gb && rg::equal(st.OrderBy(), st.GroupBy(),
+                                          [](const auto& o, const Expr& g) {
+                                            return ExprEq(o.expression, g);
+                                          });
   if (!has_gb) {
     std::vector<std::string> aggs;
     std::unordered_set<std::string> seen;
     ForEachStmtExpr(st, false, [&](const Expr& e) {
       ForEachExpr(e, [&](const Expr& n) {
         if (n->Type() == TT::kAggregateExp) {
-          std::string s = n->AsAggregateExpression().ToString();
-          if (seen.insert(s).second) {
+          if (std::string s = n->AsAggregateExpression().ToString();
+              seen.insert(s).second) {
             aggs.push_back(std::move(s));
           }
         }
@@ -908,8 +874,8 @@ bool EmitAggregates(TransactionContext& ctx, const Stmt& st, PlanOut& p) {
                              [](std::ostream& os, const auto& s) { os << s; }),
            " strategy=scalar");
   } else {
-    if (All(st.GroupBy(),
-            [](const Expr& k) { return AsConst(k) != nullptr; })) {
+    if (rg::all_of(st.GroupBy(),
+                   [](const Expr& k) { return AsConst(k) != nullptr; })) {
       p.Line("Aggregate strategy=scalar");
     } else {
       p.Line(stream ? "StreamAggregate" : "HashAggregate", " group_keys=",
@@ -932,10 +898,11 @@ bool EmitAggregates(TransactionContext& ctx, const Stmt& st, PlanOut& p) {
     ForEachExpr(it.expression, [&](const Expr& n) {
       if (n->Type() == TT::kAggregateExp) {
         const auto& a = n->AsAggregateExpression();
-        if (a.Distinct() && a.GetType() == AT::kCount) {
-          if (const auto* c = AsCol(a.Child()); c != nullptr) {
-            ++dcnt[c->name];
-          }
+        if (const auto* c = a.Distinct() && a.GetType() == AT::kCount
+                                ? AsCol(a.Child())
+                                : nullptr;
+            c != nullptr) {
+          ++dcnt[c->name];
         }
       }
     });
@@ -954,9 +921,8 @@ bool EmitAggregates(TransactionContext& ctx, const Stmt& st, PlanOut& p) {
 
 }  // namespace
 
-void WriteEstimatedPhysicalPlan(TransactionContext& context,
-                                const SelectStatement& st, std::ostream& out,
-                                int indent) {
+void WriteEstimatedPhysicalPlan(TransactionContext& context, const Stmt& st,
+                                std::ostream& out, int indent) {
   PlanOut p{.out = out, .pad = std::string(static_cast<size_t>(indent), ' ')};
   const CteMap empty_ctes;
 
@@ -989,7 +955,7 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
   for (const auto& t : st.OrderBy()) {
     if (t.expression && AsCol(t.expression) == nullptr) {
       const std::string target = t.expression->ToString();
-      if (Any(st.SelectList(), [&](const auto& it) {
+      if (rg::any_of(st.SelectList(), [&](const auto& it) {
             return it.expression && it.expression->ToString() == target;
           })) {
         const std::string slot = "$cse" + IntegerToString(cse_slot++);
@@ -1054,10 +1020,9 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
       p.Line("WorkTableScan");
       continue;
     }
-    const std::string cte_name = name;
-    const auto uses = static_cast<size_t>(
-        std::ranges::count_if(st.Sources(), [&](const auto& s) {
-          return s.table == cte_name || s.alias == cte_name;
+    const auto uses =
+        static_cast<size_t>(rg::count_if(st.Sources(), [&](const auto& s) {
+          return s.table == name || s.alias == name;
         }));
     p.Line(uses <= 1 ? "CteInline uses=1"
                      : "CteMaterialize uses=" + std::to_string(uses));
@@ -1073,8 +1038,8 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
          {SOK::kIntersectAll, "IntersectAllHash"},
          {SOK::kExcept, "AntiHashJoin"},
          {SOK::kExceptAll, "ExceptAllHash"}}};
-    const auto* const it = std::ranges::find_if(kOps, [&](auto kv) {
-      return std::ranges::find(st.SetOperationKinds(), kv.first) !=
+    const auto* it = rg::find_if(kOps, [&](auto kv) {
+      return rg::find(st.SetOperationKinds(), kv.first) !=
              st.SetOperationKinds().end();
     });
     if (it != kOps.end()) {
@@ -1089,7 +1054,7 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
 
   std::string where_text;
   if (st.WhereClause()) {
-    std::vector<Expr> plain, res;
+    std::vector<Expr> res;
     const auto* s0 = SingleSrc(st);
     const bool push =
         s0 != nullptr && s0->query && !IsTrivialDerived(*s0->query);
@@ -1109,12 +1074,7 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
                    : (qe->Exists() ? "AntiHashJoin" : "NullAwareAntiHashJoin"));
         p.LineIf(qe->Exists() && !neg && qe->Query() && qe->Query()->Distinct(),
                  "DistinctBuild eliminated=true");
-      } else {
-        plain.push_back(c);
-      }
-    }
-    for (const Expr& c : plain) {
-      if (push && CanPushToDerived(c, *s0->query, da)) {
+      } else if (push && CanPushToDerived(c, *s0->query, da)) {
         p.Line("Filter ", CleanPred(c), " below SubqueryScan");
       } else {
         res.push_back(c);
@@ -1132,7 +1092,7 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
     }
   }
 
-  std::vector<const WindowFunctionCallExpression*> wfs;
+  std::vector<const WinExpr*> wfs;
   auto push_win = [&](const Expr& e) {
     if (const auto* wf = AsWin(e); wf != nullptr) {
       wfs.push_back(wf);
@@ -1142,9 +1102,8 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
     push_win(it.expression);
   }
   if (st.Qualify()) {
-    if (!ExtractQualifyTopN(st.Qualify())) {
-      p.Line("Filter ", *st.Qualify(), " above Window");
-    }
+    p.LineIf(!ExtractQualifyTopN(st.Qualify()), "Filter ", *st.Qualify(),
+             " above Window");
     if (const auto* b = AsBin(st.Qualify()); b != nullptr) {
       push_win(b->Left());
       push_win(b->Right());
@@ -1156,10 +1115,8 @@ void WriteEstimatedPhysicalPlan(TransactionContext& context,
     p.LineIf(!st.OrderBy().empty() && st.Limit() > 0, "TopN limit=", st.Limit(),
              TopnWork(st), " reuses_window_order=false");
   }
-  if (!where_text.empty()) {
-    p.Line("Filter ", StripParens(std::move(where_text)),
+  p.LineIf(!where_text.empty(), "Filter ", StripParens(where_text),
            wfs.empty() ? "" : " below Window");
-  }
 
   const bool stream_agg = EmitAggregates(context, st, p);
   p.LineIf(st.Distinct(),

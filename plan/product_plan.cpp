@@ -35,14 +35,8 @@ bool ForcesRightBuild(JoinKind k, const Table* rtbl, bool no_keys) {
   return IsSemiOrAnti(k) || k == JoinKind::kMark || k == JoinKind::kSingle ||
          rtbl != nullptr || no_keys;
 }
-size_t SatMul(size_t a, size_t b) {
-  constexpr size_t kMax = std::numeric_limits<size_t>::max();
-  return (a == 0 || b == 0) ? 0 : (a > kMax / b ? kMax : a * b);
-}
-size_t SatAdd(size_t a, size_t b) {
-  constexpr size_t kMax = std::numeric_limits<size_t>::max();
-  return a > kMax - b ? kMax : a + b;
-}
+using plan_detail::SatAdd;
+using plan_detail::SatMul;
 
 bool StatsUnmeasured(const TableStatistics& st) {
   if (st.Rows() > 0 || st.LayoutGeneration() != 0) {

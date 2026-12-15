@@ -1,23 +1,9 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_QUERY_STATEMENT_HPP
 #define TINYLAMB_QUERY_STATEMENT_HPP
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -29,6 +15,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "common/set_operation.hpp"
@@ -51,25 +38,58 @@ inline void AppendSetOperationTreeFingerprint(std::ostringstream& stream,
                                               const SetOperationTree* tree,
                                               const SelectStatement* self);
 
-// Metadata needed by the relational executor for WITH RECURSIVE.  The
-// recursive body remains a normal SelectStatement; these fields identify the
-// CTEs whose self-reference must be bound to a work table.
+namespace stmt_detail {
+
+template <typename Range, typename Fn>
+inline void DumpJoin(std::ostream& o, const Range& r, Fn&& fn,
+                     const char* sep = ", ") {
+  bool first = true;
+  for (const auto& item : r) {
+    if (!first) {
+      o << sep;
+    }
+    first = false;
+    fn(item);
+  }
+}
+
+template <typename Range>
+inline void DumpJoin(std::ostream& o, const Range& r, const char* sep = ", ") {
+  DumpJoin(o, r, [&](const auto& item) { o << item; }, sep);
+}
+
+inline void DumpExpr(std::ostream& o, const Expression& e,
+                     const char* empty = "<null>") {
+  if (e) {
+    o << *e;
+  } else {
+    o << empty;
+  }
+}
+
+inline void DumpBracketed(std::ostream& o, const char* label, const auto& r,
+                          auto&& fn) {
+  o << label << '[';
+  DumpJoin(o, r, fn);
+  o << ']';
+}
+
+inline void AppendNulls(std::ostringstream& s, bool asc,
+                        const std::optional<bool>& nf) {
+  s << asc << ':' << (nf.has_value() ? (*nf ? '1' : '0') : 'n') << ';';
+}
+
+}  // namespace stmt_detail
+
 struct RecursiveDepthSpec {
   std::string column{"depth"};
   int64_t lower{0};
   int64_t upper{0};
-  // Whether each bound was written as an integer literal.  The template binder
-  // needs this: literals in the text are extracted as parameters, but the
-  // bound lives in this struct instead of an expression tree, so it has to be
-  // consumed from the parameter list by hand (an UNBOUNDED side contributes
-  // no parameter).
+  // Bounds written as integer literals are consumed by the template binder.
   bool lower_is_literal{false};
   bool upper_is_literal{false};
 };
 
-// Column matching for CORRESPONDING/BY NAME set operations.  Plain set
-// operations remain positional; the optional names describe the output order
-// for name-based matching.
 struct SetOperationMatch {
   bool corresponding{false};
   bool by_name{false};
@@ -79,11 +99,8 @@ struct SetOperationMatch {
 enum class JoinType : uint8_t { kCross, kInner, kLeft, kRight, kFull };
 
 struct VectorSearchSpec {
-  std::string table;
-  std::string column;
-  Expression query;
-  Expression top_k;
-  Expression ef_search;
+  std::string table, column;
+  Expression query, top_k, ef_search;
   std::string index_name;
 };
 
@@ -101,29 +118,19 @@ struct SelectSource {
         join_condition(std::move(in_join_condition)),
         unnest(std::move(in_unnest)) {}
 
-  std::string table;
-
-  std::string alias;
+  std::string table, alias;
   std::shared_ptr<SelectStatement> query;
   JoinType join_type{JoinType::kCross};
-  Expression join_condition;
-  Expression unnest;
+  Expression join_condition, unnest;
   std::string offset_alias;
   bool is_lateral{false};
   bool from_nested_join{false};
-  // USING (col, ...) names declared on the join whose right operand is this
-  // source; empty for every other source.  The merged columns stay
-  // physically duplicated in the joined schema, but bare references and
-  // star expansion coalesce them (see Lookup / relational projection).
   std::vector<std::string> using_columns;
   std::optional<TableSampleSpec> sample;
   std::optional<VectorSearchSpec> vector_search;
 };
 
-// There is deliberately no kExplain here: EXPLAIN [ANALYZE] (and its
-// PIPELINE variants) is a Prepare-level string prefix for SELECT/WITH only and
-// never becomes a Statement.  Do not add a kExplain member when extending the
-// visitor; reject other statement kinds before executing them.
+// No kExplain: EXPLAIN [ANALYZE] is a Prepare-level string prefix.
 enum class StatementType : uint8_t {
   kCreateTable,
   kDropTable,
@@ -144,63 +151,38 @@ enum class StatementType : uint8_t {
   kCreateConstant,
 };
 
-// ALTER TABLE action.  v1 carries the catalog-level actions (table rename,
-// column rename); row-layout actions (ADD/DROP COLUMN) stay explicit errors
-// at the visitor until the rebuild path lands.
 struct AlterTableAction {
-  enum class Kind : uint8_t {
-    kRenameTo,
-    kRenameColumn,
-  };
+  enum class Kind : uint8_t { kRenameTo, kRenameColumn };
   Kind kind{Kind::kRenameTo};
-  // kRenameTo: the new table name.  kRenameColumn: [0] = old column name,
-  // [1] = new column name.
-  std::string new_name;
-  std::string old_column;
+  std::string new_name, old_column;
   bool if_exists{false};
 };
 
 inline std::string StatementTypeName(StatementType t) {
-  switch (t) {
-    case StatementType::kCreateTable:
-      return "CreateTable";
-    case StatementType::kDropTable:
-      return "DropTable";
-    case StatementType::kSelect:
-      return "Select";
-    case StatementType::kInsert:
-      return "Insert";
-    case StatementType::kUpdate:
-      return "Update";
-    case StatementType::kDelete:
-      return "Delete";
-    case StatementType::kMerge:
-      return "Merge";
-    case StatementType::kAnalyze:
-      return "Analyze";
-    case StatementType::kAlterTable:
-      return "AlterTable";
-    case StatementType::kCreateMaterializedView:
-      return "CreateMaterializedView";
-    case StatementType::kDropMaterializedView:
-      return "DropMaterializedView";
-    case StatementType::kCreateView:
-      return "CreateView";
-    case StatementType::kDropView:
-      return "DropView";
-    case StatementType::kCreateIndex:
-      return "CreateIndex";
-    case StatementType::kDropIndex:
-      return "DropIndex";
-    case StatementType::kCreateFunction:
-      return "CreateFunction";
-    case StatementType::kCreateConstant:
-      return "CreateConstant";
-  }
-  return "Unknown";
+  static constexpr std::array<const char*, 17> kNames = {
+      "CreateTable",
+      "DropTable",
+      "Select",
+      "Insert",
+      "Update",
+      "Delete",
+      "Merge",
+      "Analyze",
+      "AlterTable",
+      "CreateMaterializedView",
+      "DropMaterializedView",
+      "CreateView",
+      "DropView",
+      "CreateIndex",
+      "DropIndex",
+      "CreateFunction",
+      "CreateConstant",
+  };
+  const auto idx = static_cast<size_t>(t);
+  return idx < kNames.size() ? kNames[idx] : "Unknown";
 }
 
-// Statement nodes are value-copied by the view/UDF expansion clones.
+// Value-copied by view/UDF expansion clones.
 // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions)
 class Statement {
  public:
@@ -209,7 +191,7 @@ class Statement {
   [[nodiscard]] StatementType Type() const { return type_; }
   virtual void Dump(std::ostream& o) const = 0;
   friend std::ostream& operator<<(std::ostream& o, const Statement& s) {
-    o << StatementTypeName(s.Type()) << " ";
+    o << StatementTypeName(s.Type()) << ' ';
     s.Dump(o);
     return o;
   }
@@ -218,12 +200,8 @@ class Statement {
   StatementType type_;
 };
 
-// Table-level FOREIGN KEY definition: child_columns[i] references
-// parent_table.parent_columns[i].  Only NO ACTION referential actions are
-// supported; anything else is rejected at parse time.
 struct ForeignKeyDef {
   enum class Action : uint8_t { kNoAction = 0 };
-
   std::vector<std::string> child_columns;
   std::string parent_table;
   std::vector<std::string> parent_columns;
@@ -237,15 +215,13 @@ class AlterTableStatement : public Statement {
       : Statement(StatementType::kAlterTable),
         table_name_(std::move(table_name)),
         action_(std::move(action)) {}
-
   [[nodiscard]] const std::string& TableName() const { return table_name_; }
   [[nodiscard]] const AlterTableAction& Action() const { return action_; }
   void Dump(std::ostream& o) const override {
-    o << "table=" << table_name_ << " action="
-      << (action_.kind == AlterTableAction::Kind::kRenameTo ? "rename-to "
-                                                            : "rename-column ");
-    if (action_.kind == AlterTableAction::Kind::kRenameColumn &&
-        !action_.old_column.empty()) {
+    const bool col = action_.kind == AlterTableAction::Kind::kRenameColumn;
+    o << "table=" << table_name_
+      << " action=" << (col ? "rename-column " : "rename-to ");
+    if (col && !action_.old_column.empty()) {
       o << action_.old_column << " to ";
     }
     o << action_.new_name;
@@ -280,37 +256,17 @@ class CreateIndexStatement : public Statement {
   }
   [[nodiscard]] bool Unique() const { return unique_; }
   [[nodiscard]] bool IfNotExists() const { return if_not_exists_; }
-  // CREATE SEARCH INDEX: a bigram posting index for SEARCH_SUBSTRING.
   [[nodiscard]] bool Search() const { return search_; }
-  // CREATE VECTOR INDEX: an HNSW cosine-distance index over one VECTOR column.
   [[nodiscard]] bool Vector() const { return vector_; }
   void SetVector(bool vector) { vector_ = vector; }
   void Dump(std::ostream& o) const override {
-    o << "name=" << name_ << " table=" << table_ << " unique=" << unique_;
-    if (search_) {
-      o << " search=true";
-    }
-    if (vector_) {
-      o << " vector=true";
-    }
-    if (if_not_exists_) {
-      o << " if_not_exists=true";
-    }
-    o << " keys=[";
-    for (size_t i = 0; i < keys_.size(); ++i) {
-      if (i != 0U) {
-        o << ", ";
-      }
-      o << keys_[i];
-    }
+    o << "name=" << name_ << " table=" << table_ << " unique=" << unique_
+      << (search_ ? " search=true" : "") << (vector_ ? " vector=true" : "")
+      << (if_not_exists_ ? " if_not_exists=true" : "") << " keys=[";
+    stmt_detail::DumpJoin(o, keys_);
     o << "] storing=[";
-    for (size_t i = 0; i < storing_.size(); ++i) {
-      if (i != 0U) {
-        o << ", ";
-      }
-      o << storing_[i];
-    }
-    o << "]";
+    stmt_detail::DumpJoin(o, storing_);
+    o << ']';
   }
 
  private:
@@ -329,7 +285,6 @@ class DropIndexStatement : public Statement {
         index_name_(std::move(index_name)),
         table_name_(std::move(table_name)),
         if_exists_(if_exists) {}
-
   [[nodiscard]] const std::string& IndexName() const { return index_name_; }
   [[nodiscard]] const std::string& TableName() const { return table_name_; }
   [[nodiscard]] bool IfExists() const { return if_exists_; }
@@ -338,14 +293,11 @@ class DropIndexStatement : public Statement {
     if (!table_name_.empty()) {
       o << " table=" << table_name_;
     }
-    if (if_exists_) {
-      o << " if_exists";
-    }
+    o << (if_exists_ ? " if_exists" : "");
   }
 
  private:
-  std::string index_name_;
-  std::string table_name_;
+  std::string index_name_, table_name_;
   bool if_exists_{false};
 };
 
@@ -354,35 +306,21 @@ class CreateTableStatement : public Statement {
   CreateTableStatement(std::string table_name, std::vector<Column> columns,
                        bool if_not_exists = false, bool or_replace = false,
                        bool is_temp = false)
-      : Statement(StatementType::kCreateTable),
-        table_name_(std::move(table_name)),
-        columns_(std::move(columns)),
-        if_not_exists_(if_not_exists),
-        or_replace_(or_replace),
-        is_temp_(is_temp) {}
-
+      : CreateTableStatement(std::move(table_name), std::move(columns), {},
+                             nullptr, if_not_exists, or_replace, is_temp) {}
   CreateTableStatement(std::string table_name, std::vector<Column> columns,
                        std::vector<ForeignKeyDef> foreign_keys,
                        bool if_not_exists = false, bool or_replace = false,
                        bool is_temp = false)
-      : Statement(StatementType::kCreateTable),
-        table_name_(std::move(table_name)),
-        columns_(std::move(columns)),
-        foreign_keys_(std::move(foreign_keys)),
-        if_not_exists_(if_not_exists),
-        or_replace_(or_replace),
-        is_temp_(is_temp) {}
-
+      : CreateTableStatement(std::move(table_name), std::move(columns),
+                             std::move(foreign_keys), nullptr, if_not_exists,
+                             or_replace, is_temp) {}
   CreateTableStatement(std::string table_name,
                        std::shared_ptr<SelectStatement> as_query,
                        bool if_not_exists = false, bool or_replace = false,
                        bool is_temp = false)
-      : Statement(StatementType::kCreateTable),
-        table_name_(std::move(table_name)),
-        as_query_(std::move(as_query)),
-        if_not_exists_(if_not_exists),
-        or_replace_(or_replace),
-        is_temp_(is_temp) {}
+      : CreateTableStatement(std::move(table_name), {}, {}, std::move(as_query),
+                             if_not_exists, or_replace, is_temp) {}
   CreateTableStatement(std::string table_name, std::vector<Column> columns,
                        std::vector<ForeignKeyDef> foreign_keys,
                        std::shared_ptr<SelectStatement> as_query,
@@ -409,13 +347,6 @@ class CreateTableStatement : public Statement {
   [[nodiscard]] bool IfNotExists() const { return if_not_exists_; }
   [[nodiscard]] bool OrReplace() const { return or_replace_; }
   [[nodiscard]] bool IsTemp() const { return is_temp_; }
-
-  // P557/596: storage-engine name from `CREATE TABLE ... ENGINE=...` /
-  // `USING ...` / `OPTIONS (engine=...)` (frontend-normalized).  The visitor
-  // validates the name and transcribes it so the DDL round-trips faithfully;
-  // every accepted name currently selects the single built-in storage layout
-  // (no per-table engine exists yet) and the executor ignores the value.
-  // Empty = the clause was not given.
   void SetEngine(std::string engine) { engine_ = std::move(engine); }
   [[nodiscard]] const std::string& Engine() const { return engine_; }
   void SetPrimaryKeyColumns(std::vector<std::string> cols) {
@@ -424,53 +355,26 @@ class CreateTableStatement : public Statement {
   [[nodiscard]] const std::vector<std::string>& PrimaryKeyColumns() const {
     return primary_key_columns_;
   }
-
   void Dump(std::ostream& o) const override {
-    o << "table=" << table_name_;
-    if (is_temp_) {
-      o << " temp";
-    }
-    if (if_not_exists_) {
-      o << " if_not_exists";
-    }
-    if (or_replace_) {
-      o << " or_replace";
-    }
+    o << "table=" << table_name_ << (is_temp_ ? " temp" : "")
+      << (if_not_exists_ ? " if_not_exists" : "")
+      << (or_replace_ ? " or_replace" : "");
     if (!engine_.empty()) {
       o << " engine=" << engine_;
     }
     if (!columns_.empty()) {
       o << " columns=[";
-      for (size_t i = 0; i < columns_.size(); i++) {
-        if (i != 0U) {
-          o << ", ";
-        }
-        o << columns_[i];
-      }
-      o << "]";
+      stmt_detail::DumpJoin(o, columns_);
+      o << ']';
     }
-    if (!foreign_keys_.empty()) {
-      for (const ForeignKeyDef& fk : foreign_keys_) {
-        o << " FOREIGN KEY (";
-        for (size_t i = 0; i < fk.child_columns.size(); i++) {
-          if (i != 0U) {
-            o << ", ";
-          }
-          o << fk.child_columns[i];
-        }
-        o << ") REFERENCES " << fk.parent_table << "(";
-        for (size_t i = 0; i < fk.parent_columns.size(); i++) {
-          if (i != 0U) {
-            o << ", ";
-          }
-          o << fk.parent_columns[i];
-        }
-        o << ")";
-      }
+    for (const ForeignKeyDef& fk : foreign_keys_) {
+      o << " FOREIGN KEY (";
+      stmt_detail::DumpJoin(o, fk.child_columns);
+      o << ") REFERENCES " << fk.parent_table << '(';
+      stmt_detail::DumpJoin(o, fk.parent_columns);
+      o << ')';
     }
-    if (as_query_) {
-      o << " AS SELECT";
-    }
+    o << (as_query_ ? " AS SELECT" : "");
   }
 
  private:
@@ -478,18 +382,13 @@ class CreateTableStatement : public Statement {
   std::vector<Column> columns_;
   std::vector<ForeignKeyDef> foreign_keys_;
   std::shared_ptr<SelectStatement> as_query_;
-  bool if_not_exists_ = false;
-  bool or_replace_ = false;
-  bool is_temp_ = false;
+  bool if_not_exists_{false};
+  bool or_replace_{false};
+  bool is_temp_{false};
   std::string engine_;
   std::vector<std::string> primary_key_columns_;
 };
 
-// CREATE MATERIALIZED VIEW [IF NOT EXISTS] name AS <query>.  The result is
-// materialized into a catalog table of the same name; the defining query
-// text is stored in the catalog for DDL round-tripping. There is no REFRESH
-// statement: recreate with DROP + CREATE. Queries read the stored rows until
-// the materialized view is recreated.
 class CreateMaterializedViewStatement : public Statement {
  public:
   CreateMaterializedViewStatement(std::string view_name, bool if_not_exists,
@@ -500,14 +399,11 @@ class CreateMaterializedViewStatement : public Statement {
         if_not_exists_(if_not_exists),
         query_(std::move(query)),
         query_text_(std::move(query_text)) {}
-
   [[nodiscard]] const std::string& ViewName() const { return view_name_; }
   [[nodiscard]] bool IfNotExists() const { return if_not_exists_; }
   [[nodiscard]] const std::shared_ptr<SelectStatement>& Query() const {
     return query_;
   }
-  // The defining query, sliced verbatim from the statement source; refresh
-  // and catalog introspection re-run this text.
   [[nodiscard]] const std::string& QueryText() const { return query_text_; }
   void Dump(std::ostream& o) const override {
     o << "view=" << view_name_ << (if_not_exists_ ? " if_not_exists" : "")
@@ -521,10 +417,6 @@ class CreateMaterializedViewStatement : public Statement {
   std::string query_text_;
 };
 
-// CREATE VIEW: the defining query persists as text (Database view records)
-// and expands at FROM-reference time through the session ViewRegistry.  The
-// DDL executor registers the parsed query on execution so same-transaction
-// references resolve; execution persists the definition for later sessions.
 class CreateViewStatement : public Statement {
  public:
   CreateViewStatement(std::string view_name, bool or_replace,
@@ -536,12 +428,9 @@ class CreateViewStatement : public Statement {
         query_text_(std::move(query_text)),
         if_not_exists_(if_not_exists),
         is_temp_(is_temp) {}
-
   [[nodiscard]] const std::string& ViewName() const { return view_name_; }
   [[nodiscard]] bool OrReplace() const { return or_replace_; }
   [[nodiscard]] bool IfNotExists() const { return if_not_exists_; }
-  // Issue 2553: CREATE TEMP VIEW is a session object and may capture a
-  // session-local SQL UDF; only PERSISTENT views get the capture check.
   [[nodiscard]] bool IsTemp() const { return is_temp_; }
   [[nodiscard]] const std::string& QueryText() const { return query_text_; }
   void Dump(std::ostream& o) const override {
@@ -558,34 +447,7 @@ class CreateViewStatement : public Statement {
   bool is_temp_{false};
 };
 
-class DropViewStatement : public Statement {
- public:
-  explicit DropViewStatement(std::string view_name, bool if_exists = false)
-      : Statement(StatementType::kDropView),
-        view_name_(std::move(view_name)),
-        if_exists_(if_exists) {}
-
-  [[nodiscard]] const std::string& ViewName() const { return view_name_; }
-  [[nodiscard]] bool IfExists() const { return if_exists_; }
-  void Dump(std::ostream& o) const override {
-    o << "view=" << view_name_ << (if_exists_ ? " if_exists" : "");
-  }
-
- private:
-  std::string view_name_;
-  bool if_exists_;
-};
-
-// T2552: CREATE FUNCTION / CREATE CONSTANT statements.  The AST visitor
-// parses the declaration and folds constant values, but the registry side
-// effect (thread_local RegisterUdf / SessionConstantExpressions writes) is
-// deferred into `side_effect` and run only when the statement executes
-// (PrepareStatement dispatch), mirroring CREATE VIEW's documented contract
-// that a failed, aborted, or EXPLAINed CREATE leaves no session-registry
-// entry behind.  The original CREATE used to return a dummy constant
-// SelectStatement; ResultProjection preserves its shape (function: one
-// unnamed INT64 0 row; constant: one "constant" name row) as a literal row
-// emitted by a ConstantExecutor at execute time.
+// Deferred CREATE FUNCTION / CREATE CONSTANT side effect run at execution time.
 class CreateObjectStatement : public Statement {
  public:
   CreateObjectStatement(StatementType kind, std::function<Status()> side_effect,
@@ -593,7 +455,6 @@ class CreateObjectStatement : public Statement {
       : Statement(kind),
         side_effect_(std::move(side_effect)),
         result_projection_(std::move(result_projection)) {}
-
   Status RunSideEffect() const {  // NOLINT(modernize-use-nodiscard)
     return side_effect_ ? side_effect_() : Status::kSuccess;
   }
@@ -603,13 +464,8 @@ class CreateObjectStatement : public Statement {
   void Dump(std::ostream& o) const override {
     o << "create_object=" << StatementTypeName(Type())
       << " has_side_effect=" << static_cast<bool>(side_effect_) << " result=[";
-    for (size_t i = 0; i < result_projection_.size(); ++i) {
-      if (i != 0U) {
-        o << ", ";
-      }
-      o << result_projection_[i];
-    }
-    o << "]";
+    stmt_detail::DumpJoin(o, result_projection_);
+    o << ']';
   }
 
  private:
@@ -617,42 +473,51 @@ class CreateObjectStatement : public Statement {
   std::vector<NamedExpression> result_projection_;
 };
 
-class DropMaterializedViewStatement : public Statement {
+namespace stmt_detail {
+class NamedDropBase : public Statement {
+ public:
+  NamedDropBase(StatementType kind, std::string name, bool if_exists)
+      : Statement(kind), name_(std::move(name)), if_exists_(if_exists) {}
+  [[nodiscard]] bool IfExists() const { return if_exists_; }
+
+ protected:
+  void DumpNamed(std::ostream& o, const char* label,
+                 const char* suffix = "") const {
+    o << label << '=' << name_ << (if_exists_ ? " if_exists" : "") << suffix;
+  }
+  std::string name_;
+  bool if_exists_;
+};
+}  // namespace stmt_detail
+
+class DropViewStatement : public stmt_detail::NamedDropBase {
+ public:
+  explicit DropViewStatement(std::string view_name, bool if_exists = false)
+      : NamedDropBase(StatementType::kDropView, std::move(view_name),
+                      if_exists) {}
+  [[nodiscard]] const std::string& ViewName() const { return name_; }
+  void Dump(std::ostream& o) const override { DumpNamed(o, "view"); }
+};
+
+class DropMaterializedViewStatement : public stmt_detail::NamedDropBase {
  public:
   explicit DropMaterializedViewStatement(std::string view_name,
                                          bool if_exists = false)
-      : Statement(StatementType::kDropMaterializedView),
-        view_name_(std::move(view_name)),
-        if_exists_(if_exists) {}
-
-  [[nodiscard]] const std::string& ViewName() const { return view_name_; }
-  [[nodiscard]] bool IfExists() const { return if_exists_; }
+      : NamedDropBase(StatementType::kDropMaterializedView,
+                      std::move(view_name), if_exists) {}
+  [[nodiscard]] const std::string& ViewName() const { return name_; }
   void Dump(std::ostream& o) const override {
-    o << "view=" << view_name_ << (if_exists_ ? " if_exists" : "")
-      << " [materialized]";
+    DumpNamed(o, "view", " [materialized]");
   }
-
- private:
-  std::string view_name_;
-  bool if_exists_;
 };
 
-class DropTableStatement : public Statement {
+class DropTableStatement : public stmt_detail::NamedDropBase {
  public:
   explicit DropTableStatement(std::string table_name, bool if_exists = false)
-      : Statement(StatementType::kDropTable),
-        table_name_(std::move(table_name)),
-        if_exists_(if_exists) {}
-
-  [[nodiscard]] const std::string& TableName() const { return table_name_; }
-  [[nodiscard]] bool IfExists() const { return if_exists_; }
-  void Dump(std::ostream& o) const override {
-    o << "table=" << table_name_ << (if_exists_ ? " if_exists" : "");
-  }
-
- private:
-  std::string table_name_;
-  bool if_exists_;
+      : NamedDropBase(StatementType::kDropTable, std::move(table_name),
+                      if_exists) {}
+  [[nodiscard]] const std::string& TableName() const { return name_; }
+  void Dump(std::ostream& o) const override { DumpNamed(o, "table"); }
 };
 
 class SelectStatement : public Statement {
@@ -660,18 +525,8 @@ class SelectStatement : public Statement {
   struct OrderByTerm {
     Expression expression;
     bool ascending{true};
-    // Present when the SQL spelled out NULLS FIRST / NULLS LAST; absent keeps
-    // the engine default (NULLS FIRST on ASC, NULLS LAST on DESC).
     std::optional<bool> nulls_first;
-    // Set once an ORDER BY ordinal has been substituted with its SELECT-list
-    // expression so downstream passes do not re-interpret an integer-literal
-    // projection as a second ordinal.
     bool ordinal_resolved{false};
-    // 1-based SELECT-list ordinal when `ordinal_resolved` was populated by the
-    // AST visitor from an integer ordinal literal (0 otherwise). Used by
-    // template binding and compiled-plan slotizing so the ordinal parameter is
-    // matched against the ordinal itself rather than mis-bound into the cloned
-    // SELECT-list expression.
     size_t resolved_ordinal{0};
   };
 
@@ -698,61 +553,33 @@ class SelectStatement : public Statement {
   const std::vector<NamedExpression>& SelectList() const {
     return select_list_;
   }
-  void SetSelectList(std::vector<NamedExpression> select_list) {
-    select_list_ = std::move(select_list);
-    runtime_id_.Bump();
+  void SetSelectList(std::vector<NamedExpression> v) {
+    Set(select_list_, std::move(v));
   }
   const std::vector<std::string>& FromClause() const { return from_clause_; }
   const Expression& WhereClause() const { return where_clause_; }
-  void SetWhereClause(Expression where_clause) {
-    where_clause_ = std::move(where_clause);
-    runtime_id_.Bump();
-  }
+  void SetWhereClause(Expression v) { Set(where_clause_, std::move(v)); }
   const std::vector<OrderByTerm>& OrderBy() const { return order_by_; }
   size_t Limit() const { return limit_; }
-  // True only when the SQL carried an explicit LIMIT clause; LIMIT 0 must be
-  // distinguishable from an absent LIMIT.
   bool HasLimit() const { return has_limit_; }
   void SetLimit(std::optional<size_t> limit) {
     has_limit_ = limit.has_value();
-    limit_ = limit.value_or(0);
-    runtime_id_.Bump();
+    Set(limit_, limit.value_or(0));
   }
-  void SetOffset(size_t offset) {
-    offset_ = offset;
-    runtime_id_.Bump();
-  }
+  void SetOffset(size_t v) { Set(offset_, v); }
   size_t Offset() const { return offset_; }
   bool Distinct() const { return distinct_; }
-  void SetDistinct(bool distinct) {
-    distinct_ = distinct;
-    runtime_id_.Bump();
-  }
+  void SetDistinct(bool v) { Set(distinct_, v); }
   bool HasDistinctOn() const { return !distinct_on_.empty(); }
   const std::vector<Expression>& DistinctOn() const { return distinct_on_; }
-  void SetDistinctOn(std::vector<Expression> distinct_on) {
-    distinct_on_ = std::move(distinct_on);
+  void SetDistinctOn(std::vector<Expression> v) {
     distinct_ = true;
-    complex_ = true;
-    runtime_id_.Bump();
+    Set(distinct_on_, std::move(v), true);
   }
-  // SELECT ... FOR UPDATE (GoogleSQL's only locking clause): the rows the
-  // scan visits are write-intent locked and stay locked until the transaction
-  // ends.  GoogleSQL has no FOR SHARE / NOWAIT / SKIP LOCKED, so a single flag
-  // is the whole grammar.
   bool ForUpdate() const { return for_update_; }
-  void SetForUpdate(bool for_update) {
-    for_update_ = for_update;
-    runtime_id_.Bump();
-  }
+  void SetForUpdate(bool v) { Set(for_update_, v); }
   bool WithTies() const { return with_ties_; }
-  void SetWithTies(bool with_ties) {
-    with_ties_ = with_ties;
-    if (with_ties) {
-      complex_ = true;
-    }
-    runtime_id_.Bump();
-  }
+  void SetWithTies(bool v) { Set(with_ties_, v, v); }
   const std::vector<SelectSource>& Sources() const { return sources_; }
   const std::vector<Expression>& GroupBy() const { return group_by_; }
   const Expression& Having() const { return having_; }
@@ -761,12 +588,8 @@ class SelectStatement : public Statement {
     return with_queries_;
   }
   bool RequiresRelationalEvaluation() const { return complex_; }
-  // SELECT AS STRUCT: subquery consumers compare whole rows as structs.
   bool AsStruct() const { return as_struct_; }
-  void SetAsStruct(bool as_struct) {
-    as_struct_ = as_struct;
-    runtime_id_.Bump();
-  }
+  void SetAsStruct(bool v) { Set(as_struct_, v); }
   const std::unordered_map<std::string, std::string>& Aliases() const {
     return aliases_;
   }
@@ -774,76 +597,41 @@ class SelectStatement : public Statement {
     aliases_.insert_or_assign(std::move(alias), std::move(table));
     runtime_id_.Bump();
   }
-  void SetSources(std::vector<SelectSource> sources) {
-    sources_ = std::move(sources);
-    runtime_id_.Bump();
-  }
-  void SetGroupBy(std::vector<Expression> group_by) {
-    group_by_ = std::move(group_by);
+  void SetSources(std::vector<SelectSource> v) { Set(sources_, std::move(v)); }
+  void SetGroupBy(std::vector<Expression> v) {
     group_by_ordinals_.clear();
-    complex_ = true;
-    runtime_id_.Bump();
+    Set(group_by_, std::move(v), true);
   }
-  void SetGroupByOrdinals(std::vector<size_t> ordinals) {
-    group_by_ordinals_ = std::move(ordinals);
-    runtime_id_.Bump();
+  void SetGroupByOrdinals(std::vector<size_t> v) {
+    Set(group_by_ordinals_, std::move(v));
   }
   [[nodiscard]] const std::vector<size_t>& GroupByOrdinals() const {
     return group_by_ordinals_;
   }
-  // True when the statement carries the syntactically empty grouping set
-  // (`GROUP BY ()`, or the () set of GROUPING SETS / ROLLUP). The grouping
-  // key list holds a placeholder constant then, but the standard semantics
-  // is exactly one group over all input rows -- emitted even when the input
-  // is empty (COUNT(*) = 0, other aggregates NULL).
-  void SetGroupAll(bool group_all) {
-    group_all_ = group_all;
-    runtime_id_.Bump();
-  }
+  void SetGroupAll(bool v) { Set(group_all_, v); }
   bool IsGroupAll() const { return group_all_; }
-  // True when GROUP BY ALL was parsed with an unexpanded `*` in the SELECT
-  // list, so grouping keys must be populated once `*` expands against FROM
-  // schemas.
-  void SetGroupByAll(bool group_by_all) {
-    group_by_all_ = group_by_all;
-    runtime_id_.Bump();
-  }
+  void SetGroupByAll(bool v) { Set(group_by_all_, v); }
   bool IsGroupByAll() const { return group_by_all_; }
-  void SetHaving(Expression having) {
-    having_ = std::move(having);
-    complex_ = true;
-    runtime_id_.Bump();
-  }
+  void SetHaving(Expression v) { Set(having_, std::move(v), true); }
   void AddWithQuery(std::string name, std::shared_ptr<SelectStatement> query) {
     with_query_order_.push_back(name);
     with_queries_.emplace(std::move(name), std::move(query));
-    complex_ = true;
-    runtime_id_.Bump();
+    MarkComplex();
   }
   void AddRecursiveWithQuery(std::string name,
                              std::shared_ptr<SelectStatement> query) {
     recursive_with_queries_.insert(name);
     AddWithQuery(std::move(name), std::move(query));
   }
-  // Erases a CTE definition after its single use was inlined (M4). Recursive
-  // entries are never inlined and therefore never removed here.
   void RemoveWithQuery(const std::string& name) {
     with_queries_.erase(name);
     std::erase(with_query_order_, name);
     runtime_id_.Bump();
   }
-  // Drops every CTE declaration from this statement. Grouping-set expansion
-  // copies the WITH clause onto each UNION ALL branch; the owning statement
-  // keeps the declarations and branch references resolve through the
-  // execution's inherited CTE map, so a branch carrying its own copy would
-  // re-execute every CTE body once per grouping set.
   void ClearWithQueries() {
     with_queries_.clear();
     with_query_order_.clear();
     recursive_with_queries_.clear();
-    // Depth specs are keyed by CTE name like the declarations they describe;
-    // leaving them would let a same-named non-recursive re-registration
-    // inherit a stale WITH RECURSIVE depth bound.
     recursive_depth_specs_.clear();
     runtime_id_.Bump();
   }
@@ -852,8 +640,8 @@ class SelectStatement : public Statement {
   }
   [[nodiscard]] const RecursiveDepthSpec* RecursiveDepthOf(
       const std::string& name) const {
-    const auto found = recursive_depth_specs_.find(name);
-    return found == recursive_depth_specs_.end() ? nullptr : &found->second;
+    const auto it = recursive_depth_specs_.find(name);
+    return it == recursive_depth_specs_.end() ? nullptr : &it->second;
   }
   void SetRecursiveDepth(const std::string& name, RecursiveDepthSpec spec) {
     recursive_depth_specs_[name] = std::move(spec);
@@ -862,8 +650,6 @@ class SelectStatement : public Statement {
   [[nodiscard]] const std::vector<std::string>& WithQueryOrder() const {
     return with_query_order_;
   }
-  // An optional, independently executable prefix of an ordered LIMIT.
-  // The unrestricted plan remains authoritative if the prefix is too short.
   void SetOrderedPrefixTrial(std::shared_ptr<const SelectStatement> trial) {
     ordered_prefix_trial_ = std::move(trial);
   }
@@ -871,15 +657,8 @@ class SelectStatement : public Statement {
     return ordered_prefix_trial_;
   }
   const Expression& Qualify() const { return qualify_; }
-  void SetQualify(Expression qualify) {
-    qualify_ = std::move(qualify);
-    complex_ = true;
-    runtime_id_.Bump();
-  }
-  void SetOrderBy(std::vector<OrderByTerm> order_by) {
-    order_by_ = std::move(order_by);
-    runtime_id_.Bump();
-  }
+  void SetQualify(Expression v) { Set(qualify_, std::move(v), true); }
+  void SetOrderBy(std::vector<OrderByTerm> v) { Set(order_by_, std::move(v)); }
   const std::vector<std::shared_ptr<SelectStatement>>& UnionAll() const {
     return union_all_;
   }
@@ -889,27 +668,19 @@ class SelectStatement : public Statement {
   const std::vector<SetOperationMatch>& Matches() const {
     return set_operation_matches_;
   }
-  // Column-match mode declared for the pair that introduces the branch at
-  // `pair_index` (`BY NAME`, `CORRESPONDING`, or an ON/BY column list).
-  // Statements assembled without per-pair metadata (hand-built plans, legacy
-  // callers) fall back to the head-level BY NAME flag that
-  // MarkUnionDistinct records.
   [[nodiscard]] SetOperationMatch MatchFor(size_t pair_index) const {
     if (pair_index < set_operation_matches_.size()) {
-      const SetOperationMatch& match = set_operation_matches_[pair_index];
-      if (has_explicit_matches_ || match.by_name || match.corresponding ||
-          !match.columns.empty()) {
-        return match;
+      const SetOperationMatch& m = set_operation_matches_[pair_index];
+      if (has_explicit_matches_ || m.by_name || m.corresponding ||
+          !m.columns.empty()) {
+        return m;
       }
     }
     SetOperationMatch fallback;
     fallback.by_name = union_by_name_;
     return fallback;
   }
-  void SetExplicitMatches(bool explicit_matches) {
-    has_explicit_matches_ = explicit_matches;
-    runtime_id_.Bump();
-  }
+  void SetExplicitMatches(bool v) { Set(has_explicit_matches_, v); }
   [[nodiscard]] bool HasExplicitMatches() const {
     return has_explicit_matches_;
   }
@@ -919,16 +690,14 @@ class SelectStatement : public Statement {
     set_operation_kinds_.push_back(kind);
     union_all_.push_back(std::move(query));
     set_operation_matches_.push_back(std::move(match));
-    complex_ = true;
-    runtime_id_.Bump();
+    MarkComplex();
   }
   void AddUnionAll(std::shared_ptr<SelectStatement> query) {
     AddSetOperation(SetOperationKind::kUnionAll, std::move(query));
   }
   void MarkUnionDistinct(bool by_name = false) {
     union_distinct_ = true;
-    union_by_name_ = by_name;
-    runtime_id_.Bump();
+    Set(union_by_name_, by_name);
   }
   [[nodiscard]] bool UnionDistinct() const { return union_distinct_; }
   [[nodiscard]] bool UnionByName() const { return union_by_name_; }
@@ -936,10 +705,8 @@ class SelectStatement : public Statement {
       const {
     return set_operation_tree_;
   }
-  void SetSetOperationTree(std::shared_ptr<SetOperationTree> tree) {
-    set_operation_tree_ = std::move(tree);
-    complex_ = true;
-    runtime_id_.Bump();
+  void SetSetOperationTree(std::shared_ptr<SetOperationTree> v) {
+    Set(set_operation_tree_, std::move(v), true);
   }
   void ClearUnionAll() {
     union_all_.clear();
@@ -948,305 +715,219 @@ class SelectStatement : public Statement {
     set_operation_tree_.reset();
     runtime_id_.Bump();
   }
-  // P388: ClearUnionAll alone left `union_distinct_`/`union_by_name_` set on
-  // a statement whose set-operation was flattened into a single query.  The
-  // stale pair keeps readers that test `UnionDistinct()` alone (static
-  // schema resolution, LIMIT-cap gates, plan-cache fingerprints) seeing a
-  // union that no longer exists.  Only valid together with flattening the
-  // DISTINCT semantics into the plain statement (e.g. SetDistinct(true)).
   void ClearUnionDistinct() {
     union_distinct_ = false;
-    union_by_name_ = false;
-    runtime_id_.Bump();
+    Set(union_by_name_, false);
   }
   void MarkComplex() {
     complex_ = true;
     runtime_id_.Bump();
   }
-  // Monotonic per-instance / per-mutation identity for runtime subquery
-  // caches.  Bumped on construction, copy, move, and every mutating setter so
-  // a recycled SelectStatement* address or in-place mutation never hits a
-  // stale pointer-keyed memo entry.
   [[nodiscard]] uint64_t RuntimeId() const noexcept {
     return runtime_id_.value;
   }
-  // Recomputed because shared child statements and expressions can mutate
-  // independently of this node. Return an owned value so concurrent const
-  // readers do not write a shared cache buffer. Aggregate/window/set-operation
-  // nodes are folded structurally into this key; it is not a stable
-  // serialization or a cross-process cache identifier.
+
+  // Recomputed on each call so shared child mutations stay visible.
   std::string Fingerprint() const {
-    std::ostringstream stream;
-    auto append_string = [&](std::string_view text) {
-      stream << text.size() << ':' << text << ';';
+    std::ostringstream s;
+    auto str = [&](std::string_view t) { s << t.size() << ':' << t << ';'; };
+    auto sub = [&](const SelectStatement* p) {
+      s << (p != nullptr ? p->Fingerprint() : "<null>");
     };
-    auto append_expression = [&](auto& self,
-                                 const Expression& expression) -> void {
-      if (!expression) {
-        stream << "<null>;";
+    auto expr = [&](auto& self, const Expression& e) -> void {
+      if (!e) {
+        s << "<null>;";
         return;
       }
-      auto walk_nested_special = [&](auto& walk_self,
-                                     const Expression& node) -> void {
-        if (!node) {
+      auto walk = [&](auto& wself, const Expression& n) -> void {
+        if (!n) {
           return;
         }
-        if (node->Type() == TypeTag::kQueryExp ||
-            node->Type() == TypeTag::kAggregateExp ||
-            node->Type() == TypeTag::kWindowFunctionExp) {
-          self(self, node);
+        const TypeTag t = n->Type();
+        if (t == TypeTag::kQueryExp || t == TypeTag::kAggregateExp ||
+            t == TypeTag::kWindowFunctionExp) {
+          self(self, n);
           return;
         }
-        for (const Expression& child : ExpressionChildren(node)) {
-          if (child) {
-            walk_self(walk_self, child);
-          }
+        for (const Expression& c : ExpressionChildren(n)) {
+          wself(wself, c);
         }
       };
-      stream << "e" << static_cast<int>(expression->Type()) << ':';
-      if (expression->Type() == TypeTag::kQueryExp) {
-        const auto& query = expression->AsQueryExpression();
-        stream << "q=";
-        if (query.Query()) {
-          stream << query.Query()->Fingerprint();
-        } else {
-          stream << "<null>";
+      auto walk_kids = [&](const Expression& n) {
+        for (const Expression& c : ExpressionChildren(n)) {
+          walk(walk, c);
         }
-        stream << ':' << query.Exists() << ':' << query.Negated() << ':'
-               << static_cast<int>(query.Op()) << ':'
-               << static_cast<int>(query.Mode()) << ':' << query.ArrayResult()
-               << ':';
-        append_string(query.ArrayElementSqlType());
-        if (query.Test()) {
-          self(self, query.Test());
-        } else {
-          stream << "<null>;";
-        }
-      } else if (expression->Type() == TypeTag::kAggregateExp) {
-        const auto& agg = expression->AsAggregateExpression();
-        append_string(expression->ToString());
-        append_string(agg.ArrayElementSqlType());
-        stream << agg.InnerGroupBy().size() << ';';
-        for (const Expression& item : agg.InnerGroupBy()) {
+      };
+      const TypeTag tag = e->Type();
+      s << 'e' << static_cast<int>(tag) << ':';
+      if (tag == TypeTag::kQueryExp) {
+        const auto& q = e->AsQueryExpression();
+        s << "q=";
+        sub(q.Query().get());
+        s << ':' << q.Exists() << ':' << q.Negated() << ':'
+          << static_cast<int>(q.Op()) << ':' << static_cast<int>(q.Mode())
+          << ':' << q.ArrayResult() << ':';
+        str(q.ArrayElementSqlType());
+        self(self, q.Test());
+      } else if (tag == TypeTag::kAggregateExp) {
+        const auto& a = e->AsAggregateExpression();
+        str(e->ToString());
+        str(a.ArrayElementSqlType());
+        s << a.InnerGroupBy().size() << ';';
+        for (const Expression& item : a.InnerGroupBy()) {
           self(self, item);
         }
-        stream << agg.InnerOrderBy().size() << ';';
-        for (const auto& term : agg.InnerOrderBy()) {
+        s << a.InnerOrderBy().size() << ';';
+        for (const auto& term : a.InnerOrderBy()) {
           self(self, term.expression);
-          stream << term.ascending << ':'
-                 << (term.nulls_first.has_value()
-                         ? (*term.nulls_first ? '1' : '0')
-                         : 'n')
-                 << ';';
+          stmt_detail::AppendNulls(s, term.ascending, term.nulls_first);
         }
-        walk_nested_special(walk_nested_special, agg.Child());
-        walk_nested_special(walk_nested_special, agg.SecondaryArg());
-        for (const Expression& arg : agg.TrailingArgs()) {
-          walk_nested_special(walk_nested_special, arg);
+        walk(walk, a.Child());
+        walk(walk, a.SecondaryArg());
+        for (const Expression& arg : a.TrailingArgs()) {
+          walk(walk, arg);
         }
-        walk_nested_special(walk_nested_special, agg.WhereFilter());
-        walk_nested_special(walk_nested_special, agg.HavingCondition());
-      } else if (expression->Type() == TypeTag::kWindowFunctionExp) {
-        const auto& win = expression->AsWindowFunctionCallExpression();
-        append_string(expression->ToString());
-        stream << win.respect_nulls << ':' << win.ignore_nulls << ';';
-        self(self, win.where_filter);
-        for (const Expression& child : ExpressionChildren(expression)) {
-          if (child) {
-            walk_nested_special(walk_nested_special, child);
-          }
-        }
+        walk(walk, a.WhereFilter());
+        walk(walk, a.HavingCondition());
+      } else if (tag == TypeTag::kWindowFunctionExp) {
+        const auto& w = e->AsWindowFunctionCallExpression();
+        str(e->ToString());
+        s << w.respect_nulls << ':' << w.ignore_nulls << ';';
+        self(self, w.where_filter);
+        walk_kids(e);
       } else {
-        stream << expression->ToString();
-        for (const Expression& child : ExpressionChildren(expression)) {
-          if (child) {
-            walk_nested_special(walk_nested_special, child);
-          }
-        }
+        s << e->ToString();
+        walk_kids(e);
       }
-      stream << ';';
+      s << ';';
     };
-    stream << "select;";
+    auto emit_e = [&](const Expression& e) { expr(expr, e); };
+    s << "select;";
     for (const NamedExpression& item : select_list_) {
-      append_string(item.name);
-      append_expression(append_expression, item.expression);
+      str(item.name);
+      emit_e(item.expression);
       if (item.star_modifiers) {
-        stream << "star_mod;ex=";
+        s << "star_mod;ex=";
         for (const std::string& ex : item.star_modifiers->except_columns) {
-          append_string(ex);
+          str(ex);
         }
-        stream << "rep=";
+        s << "rep=";
         for (const StarReplaceItem& rep : item.star_modifiers->replace_items) {
-          append_string(rep.column);
-          append_expression(append_expression, rep.expression);
+          str(rep.column);
+          emit_e(rep.expression);
         }
       }
     }
-    stream << "from;";
+    s << "from;";
     for (const std::string& table : from_clause_) {
-      append_string(table);
+      str(table);
     }
-    for (const SelectSource& source : sources_) {
-      append_string(source.table);
-      append_string(source.alias);
-      stream << "q=";
-      if (source.query) {
-        stream << source.query->Fingerprint();
-      } else {
-        stream << "<null>";
+    for (const SelectSource& src : sources_) {
+      str(src.table);
+      str(src.alias);
+      s << "q=";
+      sub(src.query.get());
+      s << ";j=" << static_cast<int>(src.join_type) << ';';
+      emit_e(src.join_condition);
+      emit_e(src.unnest);
+      str(src.offset_alias);
+      s << src.is_lateral << src.from_nested_join << ';';
+      for (const std::string& col : src.using_columns) {
+        str(col);
       }
-      stream << ";j=" << static_cast<int>(source.join_type) << ';';
-      append_expression(append_expression, source.join_condition);
-      append_expression(append_expression, source.unnest);
-      append_string(source.offset_alias);
-      stream << source.is_lateral << source.from_nested_join << ';';
-      for (const std::string& column : source.using_columns) {
-        append_string(column);
+      if (src.sample) {
+        src.sample->Dump(s);
       }
-      if (const std::optional<TableSampleSpec>& sample = source.sample) {
-        sample->Dump(stream);
-      }
-      stream << ';';
+      s << ';';
     }
-    stream << "where;";
-    append_expression(append_expression, where_clause_);
-    stream << "order;";
+    s << "where;";
+    emit_e(where_clause_);
+    s << "order;";
     for (const OrderByTerm& term : order_by_) {
-      append_expression(append_expression, term.expression);
-      stream << term.ascending << ':'
-             << (term.nulls_first.has_value() ? (*term.nulls_first ? '1' : '0')
-                                              : 'n')
-             << ';';
+      emit_e(term.expression);
+      stmt_detail::AppendNulls(s, term.ascending, term.nulls_first);
     }
-    stream << "limit;" << has_limit_ << ':' << limit_ << ':' << offset_
-           << ";distinct;" << distinct_ << ';';
-    for (const Expression& expression : distinct_on_) {
-      append_expression(append_expression, expression);
+    s << "limit;" << has_limit_ << ':' << limit_ << ':' << offset_
+      << ";distinct;" << distinct_ << ';';
+    for (const Expression& e : distinct_on_) {
+      emit_e(e);
     }
-    stream << "ties;" << with_ties_ << ";aliases;";
+    s << "ties;" << with_ties_ << ";aliases;";
     std::vector<std::pair<std::string, std::string>> aliases(aliases_.begin(),
                                                              aliases_.end());
-    std::sort(aliases.begin(), aliases.end());
+    std::ranges::sort(aliases);
     for (const auto& [alias, table] : aliases) {
-      append_string(alias);
-      append_string(table);
+      str(alias);
+      str(table);
     }
-    stream << "group;" << group_all_ << ':' << group_by_all_ << ';';
-    for (const Expression& expression : group_by_) {
-      append_expression(append_expression, expression);
+    s << "group;" << group_all_ << ':' << group_by_all_ << ';';
+    for (const Expression& e : group_by_) {
+      emit_e(e);
     }
-    stream << "having;";
-    append_expression(append_expression, having_);
-    stream << "qualify;";
-    append_expression(append_expression, qualify_);
-    stream << "with;";
+    s << "having;";
+    emit_e(having_);
+    s << "qualify;";
+    emit_e(qualify_);
+    s << "with;";
     for (const std::string& name : with_query_order_) {
-      append_string(name);
-      stream << "recursive=" << IsRecursiveWith(name) << ';';
-      const auto found = with_queries_.find(name);
-      if (found != with_queries_.end() && found->second) {
-        stream << found->second->Fingerprint();
-      } else {
-        stream << "<null>";
+      str(name);
+      s << "recursive=" << IsRecursiveWith(name) << ';';
+      const auto it = with_queries_.find(name);
+      sub(it != with_queries_.end() ? it->second.get() : nullptr);
+      if (const auto d = recursive_depth_specs_.find(name);
+          d != recursive_depth_specs_.end()) {
+        s << ':' << d->second.column << ':' << d->second.lower << ':'
+          << d->second.upper;
       }
-      const auto depth = recursive_depth_specs_.find(name);
-      if (depth != recursive_depth_specs_.end()) {
-        stream << ':' << depth->second.column << ':' << depth->second.lower
-               << ':' << depth->second.upper;
-      }
-      stream << ';';
+      s << ';';
     }
-    stream << "union;";
+    s << "union;";
     for (size_t i = 0; i < union_all_.size(); ++i) {
-      stream << (i < set_operation_kinds_.size()
-                     ? static_cast<int>(set_operation_kinds_[i])
-                     : static_cast<int>(SetOperationKind::kUnionAll))
-             << ';';
+      const auto kind = i < set_operation_kinds_.size()
+                            ? set_operation_kinds_[i]
+                            : SetOperationKind::kUnionAll;
+      s << static_cast<int>(kind) << ';';
       if (i < set_operation_matches_.size()) {
-        const SetOperationMatch& match = set_operation_matches_[i];
-        stream << match.corresponding << match.by_name << ':';
-        for (const std::string& column : match.columns) {
-          append_string(column);
+        const SetOperationMatch& m = set_operation_matches_[i];
+        s << m.corresponding << m.by_name << ':';
+        for (const std::string& col : m.columns) {
+          str(col);
         }
       }
-      if (i < union_all_.size() && union_all_[i]) {
-        stream << union_all_[i]->Fingerprint();
-      } else {
-        stream << "<null>";
-      }
-      stream << ';';
+      sub(union_all_[i].get());
+      s << ';';
     }
-    stream << "union_flags;" << union_distinct_ << ':' << union_by_name_
-           << ";struct;" << as_struct_ << ";complex;" << complex_
-           << ";forupdate;" << for_update_ << ";tree;";
-    AppendSetOperationTreeFingerprint(stream, set_operation_tree_.get(), this);
-    stream << ';';
-    return stream.str();
+    s << "union_flags;" << union_distinct_ << ':' << union_by_name_
+      << ";struct;" << as_struct_ << ";complex;" << complex_ << ";forupdate;"
+      << for_update_ << ";tree;";
+    AppendSetOperationTreeFingerprint(s, set_operation_tree_.get(), this);
+    s << ';';
+    return s.str();
   }
+
   void Dump(std::ostream& o) const override {
+    auto de = [&](const Expression& e) { stmt_detail::DumpExpr(o, e); };
     o << "select=[";
-    for (size_t i = 0; i < select_list_.size(); i++) {
-      if (i != 0U) {
-        o << ", ";
-      }
-      o << select_list_[i];
-    }
+    stmt_detail::DumpJoin(o, select_list_);
     o << "] from=[";
-    for (size_t i = 0; i < from_clause_.size(); i++) {
-      if (i != 0U) {
-        o << ", ";
-      }
-      o << from_clause_[i];
-    }
+    stmt_detail::DumpJoin(o, from_clause_);
     o << "] where=";
-    if (where_clause_) {
-      o << *where_clause_;
-    } else {
-      o << "(null)";
-    }
-    if (for_update_) {
-      o << " for_update=true";
-    }
-    for (const SelectSource& source : sources_) {
-      if (!source.sample) {
-        continue;
+    stmt_detail::DumpExpr(o, where_clause_, "(null)");
+    o << (for_update_ ? " for_update=true" : "");
+    for (const SelectSource& src : sources_) {
+      if (src.sample) {
+        o << " sample=";
+        src.sample->Dump(o);
       }
-      o << " sample=";
-      source.sample->Dump(o);
     }
-    if (distinct_) {
-      o << " distinct=true";
-    }
+    o << (distinct_ ? " distinct=true" : "");
     if (!distinct_on_.empty()) {
-      o << " distinct_on=[";
-      for (size_t i = 0; i < distinct_on_.size(); ++i) {
-        if (i != 0U) {
-          o << ", ";
-        }
-        if (distinct_on_[i]) {
-          o << *distinct_on_[i];
-        } else {
-          o << "<null>";
-        }
-      }
-      o << "]";
+      stmt_detail::DumpBracketed(o, " distinct_on=", distinct_on_, de);
     }
     if (group_all_ || !group_by_.empty()) {
-      o << " group_by=[";
-      if (group_all_) {
-        o << "ALL";
-      }
-      for (size_t i = 0; i < group_by_.size(); ++i) {
-        if (i != 0U) {
-          o << ", ";
-        }
-        if (group_by_[i]) {
-          o << *group_by_[i];
-        } else {
-          o << "<null>";
-        }
-      }
-      o << "]";
+      o << " group_by=[" << (group_all_ ? "ALL" : "");
+      stmt_detail::DumpJoin(o, group_by_, de);
+      o << ']';
     }
     if (having_) {
       o << " having=" << *having_;
@@ -1255,19 +936,11 @@ class SelectStatement : public Statement {
       o << " qualify=" << *qualify_;
     }
     if (!order_by_.empty()) {
-      o << " order_by=[";
-      for (size_t i = 0; i < order_by_.size(); ++i) {
-        if (i != 0U) {
-          o << ", ";
-        }
-        if (order_by_[i].expression) {
-          o << *order_by_[i].expression;
-        } else {
-          o << "<null>";
-        }
-        o << (order_by_[i].ascending ? " ASC" : " DESC");
-      }
-      o << "]";
+      stmt_detail::DumpBracketed(o, " order_by=", order_by_,
+                                 [&](const OrderByTerm& t) {
+                                   de(t.expression);
+                                   o << (t.ascending ? " ASC" : " DESC");
+                                 });
     }
     if (has_limit_) {
       o << " limit=" << limit_;
@@ -1276,32 +949,30 @@ class SelectStatement : public Statement {
       o << " offset=" << offset_;
     }
     if (!with_queries_.empty()) {
-      o << " with=[";
-      bool first_with = true;
-      for (const auto& entry : with_queries_) {
-        if (!first_with) {
-          o << ", ";
-        }
-        first_with = false;
-        o << entry.first;
-        if (recursive_with_queries_.contains(entry.first)) {
-          o << " RECURSIVE";
-        }
-      }
-      o << "]";
+      stmt_detail::DumpBracketed(
+          o, " with=", with_queries_, [&](const auto& kv) {
+            o << kv.first
+              << (recursive_with_queries_.contains(kv.first) ? " RECURSIVE"
+                                                             : "");
+          });
     }
     if (!union_all_.empty()) {
-      o << " union_branches=" << union_all_.size();
-      if (union_distinct_) {
-        o << " distinct";
-      }
-      if (union_by_name_) {
-        o << " by_name";
-      }
+      o << " union_branches=" << union_all_.size()
+        << (union_distinct_ ? " distinct" : "")
+        << (union_by_name_ ? " by_name" : "");
     }
   }
 
  private:
+  template <typename T>
+  void Set(T& dst, T val, bool mark_complex = false) {
+    dst = std::move(val);
+    if (mark_complex) {
+      complex_ = true;
+    }
+    runtime_id_.Bump();
+  }
+
   std::vector<NamedExpression> select_list_;
   std::vector<std::string> from_clause_;
   Expression where_clause_;
@@ -1316,13 +987,10 @@ class SelectStatement : public Statement {
   std::unordered_map<std::string, std::string> aliases_;
   std::vector<SelectSource> sources_;
   std::vector<Expression> group_by_;
-  // Parallel to `group_by_` when populated by the AST visitor: non-zero entry
-  // records the 1-based SELECT-list ordinal that produced `group_by_[i]`.
   std::vector<size_t> group_by_ordinals_;
   bool group_all_{false};
   bool group_by_all_{false};
-  Expression having_;
-  Expression qualify_;
+  Expression having_, qualify_;
   std::unordered_map<std::string, std::shared_ptr<SelectStatement>>
       with_queries_;
   std::vector<std::string> with_query_order_;
@@ -1340,19 +1008,17 @@ class SelectStatement : public Statement {
   struct RuntimeInstanceId {
     uint64_t value{Next()};
     RuntimeInstanceId() = default;
-    RuntimeInstanceId(const RuntimeInstanceId& /*unused*/) noexcept
-        : value(Next()) {}
-    RuntimeInstanceId(RuntimeInstanceId&& /*unused*/) noexcept
-        : value(Next()) {}
-    RuntimeInstanceId& operator=(const RuntimeInstanceId& other) noexcept {
-      if (this != &other) {
-        value = Next();
+    RuntimeInstanceId(const RuntimeInstanceId& /*unused*/) noexcept {}
+    RuntimeInstanceId(RuntimeInstanceId&& /*unused*/) noexcept {}
+    RuntimeInstanceId& operator=(const RuntimeInstanceId& o) noexcept {
+      if (this != &o) {
+        Bump();
       }
       return *this;
     }
-    RuntimeInstanceId& operator=(RuntimeInstanceId&& other) noexcept {
-      if (this != &other) {
-        value = Next();
+    RuntimeInstanceId& operator=(RuntimeInstanceId&& o) noexcept {
+      if (this != &o) {
+        Bump();
       }
       return *this;
     }
@@ -1367,10 +1033,6 @@ class SelectStatement : public Statement {
   RuntimeInstanceId runtime_id_;
 };
 
-// Parenthesized set-operation groups cannot be represented by the legacy
-// flat UnionAll()/SetOperationKinds() vectors.  Keep the original flat form
-// for optimizer compatibility, and attach this tree for execution whenever a
-// query contains an explicitly grouped operand.
 struct SetOperationTree {
   std::shared_ptr<SelectStatement> first;
   std::vector<std::shared_ptr<SelectStatement>> branches;
@@ -1387,21 +1049,23 @@ inline void AppendSetOperationTreeFingerprint(std::ostringstream& stream,
     stream << "<null>";
     return;
   }
+  auto emit_ref = [&](const SelectStatement* p) {
+    if (p == nullptr) {
+      stream << "<null>";
+    } else if (p == self) {
+      stream << "<self>";
+    } else {
+      stream << p->Fingerprint();
+    }
+  };
   stream << "g=" << tree->grouped << ";d=" << tree->disjoint_ordered_by_head
          << ";first=";
-  if (tree->first == nullptr) {
-    stream << "<null>";
-  } else if (tree->first.get() == self) {
-    stream << "<self>";
-  } else {
-    stream << tree->first->Fingerprint();
-  }
+  emit_ref(tree->first.get());
   stream << ";branches=" << tree->branches.size() << ';';
   for (size_t i = 0; i < tree->branches.size(); ++i) {
-    stream << (i < tree->kinds.size()
-                   ? static_cast<int>(tree->kinds[i])
-                   : static_cast<int>(SetOperationKind::kUnionAll))
-           << ':';
+    const auto kind =
+        i < tree->kinds.size() ? tree->kinds[i] : SetOperationKind::kUnionAll;
+    stream << static_cast<int>(kind) << ':';
     if (i < tree->matches.size()) {
       const SetOperationMatch& m = tree->matches[i];
       stream << m.by_name << ',' << m.corresponding << ',';
@@ -1410,13 +1074,7 @@ inline void AppendSetOperationTreeFingerprint(std::ostringstream& stream,
       }
       stream << ':';
     }
-    if (tree->branches[i] == nullptr) {
-      stream << "<null>";
-    } else if (tree->branches[i].get() == self) {
-      stream << "<self>";
-    } else {
-      stream << tree->branches[i]->Fingerprint();
-    }
+    emit_ref(tree->branches[i].get());
     stream << ';';
   }
 }
@@ -1445,7 +1103,6 @@ class InsertStatement : public Statement {
         table_name_(std::move(table_name)),
         values_(std::move(values)),
         columns_(std::move(columns)) {}
-
   [[nodiscard]] const std::string& TableName() const { return table_name_; }
   std::vector<std::vector<Expression>>& MutableValues() { return values_; }
   [[nodiscard]] const std::vector<std::vector<Expression>>& Values() const {
@@ -1454,22 +1111,17 @@ class InsertStatement : public Statement {
   [[nodiscard]] const std::vector<std::string>& Columns() const {
     return columns_;
   }
-  // INSERT ... SELECT: rows come from the query instead of VALUES tuples.
   [[nodiscard]] const std::shared_ptr<SelectStatement>& Query() const {
     return query_;
   }
-  void SetQuery(std::shared_ptr<SelectStatement> query) {
-    query_ = std::move(query);
-  }
+  void SetQuery(std::shared_ptr<SelectStatement> q) { query_ = std::move(q); }
   [[nodiscard]] InsertMode Mode() const { return mode_; }
   void SetMode(InsertMode mode) { mode_ = mode; }
   [[nodiscard]] const OnConflictClause& OnConflict() const {
     return on_conflict_;
   }
   OnConflictClause& MutableOnConflict() { return on_conflict_; }
-  void SetOnConflict(OnConflictClause clause) {
-    on_conflict_ = std::move(clause);
-  }
+  void SetOnConflict(OnConflictClause c) { on_conflict_ = std::move(c); }
   [[nodiscard]] bool HasOnConflict() const {
     return on_conflict_.action != OnConflictAction::kNone;
   }
@@ -1477,117 +1129,72 @@ class InsertStatement : public Statement {
     return returning_;
   }
   std::vector<NamedExpression>& MutableReturning() { return returning_; }
-  void SetReturning(std::vector<NamedExpression> returning) {
-    returning_ = std::move(returning);
+  void SetReturning(std::vector<NamedExpression> r) {
+    returning_ = std::move(r);
   }
   [[nodiscard]] bool HasReturning() const { return !returning_.empty(); }
-  // -1 = no ASSERT_ROWS_MODIFIED clause.
   [[nodiscard]] int64_t AssertRowsModified() const {
     return assert_rows_modified_;
   }
-  void SetAssertRowsModified(int64_t expected) {
-    assert_rows_modified_ = expected;
-  }
+  void SetAssertRowsModified(int64_t n) { assert_rows_modified_ = n; }
   [[nodiscard]] bool HasAssert() const { return assert_rows_modified_ >= 0; }
   void Dump(std::ostream& o) const override {
-    o << "table=" << table_name_ << " mode=";
-    switch (mode_) {
-      case InsertMode::kDefault:
-        o << "default";
-        break;
-      case InsertMode::kIgnore:
-        o << "ignore";
-        break;
-      case InsertMode::kUpdate:
-        o << "update";
-        break;
-      case InsertMode::kReplace:
-        o << "replace";
-        break;
-    }
+    static constexpr std::array<const char*, 4> kModes = {"default", "ignore",
+                                                          "update", "replace"};
+    o << "table=" << table_name_
+      << " mode=" << kModes[static_cast<size_t>(mode_)];
     if (!columns_.empty()) {
       o << " columns=[";
-      for (size_t i = 0; i < columns_.size(); ++i) {
-        if (i != 0U) {
-          o << ", ";
-        }
-        o << columns_[i];
-      }
-      o << "]";
+      stmt_detail::DumpJoin(o, columns_);
+      o << ']';
     }
     if (assert_rows_modified_ >= 0) {
       o << " assert_rows_modified=" << assert_rows_modified_;
     }
     o << " values=[";
-    for (size_t i = 0; i < values_.size(); i++) {
-      if (i != 0U) {
-        o << "; ";
-      }
-      o << "(";
-      for (size_t j = 0; j < values_[i].size(); j++) {
-        if (j != 0U) {
-          o << ", ";
-        }
-        if (values_[i][j]) {
-          o << *values_[i][j];
-        } else {
-          o << "<null>";
-        }
-      }
-      o << ")";
-    }
+    stmt_detail::DumpJoin(
+        o, values_,
+        [&](const auto& row) {
+          o << '(';
+          stmt_detail::DumpJoin(o, row, [&](const Expression& e) {
+            stmt_detail::DumpExpr(o, e);
+          });
+          o << ')';
+        },
+        "; ");
     if (query_) {
-      o << "query={" << *query_ << "}";
+      o << "query={" << *query_ << '}';
     }
-    o << "]";
-    if (on_conflict_.action != OnConflictAction::kNone) {
+    o << ']';
+    if (HasOnConflict()) {
       o << " on_conflict=";
       if (!on_conflict_.conflict_columns.empty()) {
-        o << "(";
-        for (size_t i = 0; i < on_conflict_.conflict_columns.size(); ++i) {
-          if (i != 0U) {
-            o << ", ";
-          }
-          o << on_conflict_.conflict_columns[i];
-        }
+        o << '(';
+        stmt_detail::DumpJoin(o, on_conflict_.conflict_columns);
         o << ") ";
       }
       if (on_conflict_.action == OnConflictAction::kDoNothing) {
         o << "DO NOTHING";
       } else {
         o << "DO UPDATE SET ";
-        for (size_t i = 0; i < on_conflict_.conflict_updates.size(); ++i) {
-          if (i != 0U) {
-            o << ", ";
-          }
-          o << on_conflict_.conflict_updates[i].first << " = ";
-          if (on_conflict_.conflict_updates[i].second) {
-            o << *on_conflict_.conflict_updates[i].second;
-          } else {
-            o << "<null>";
-          }
-        }
+        stmt_detail::DumpJoin(o, on_conflict_.conflict_updates,
+                              [&](const auto& kv) {
+                                o << kv.first << " = ";
+                                stmt_detail::DumpExpr(o, kv.second);
+                              });
         if (on_conflict_.conflict_where) {
           o << " WHERE " << *on_conflict_.conflict_where;
         }
       }
     }
     if (!returning_.empty()) {
-      o << " returning=[";
-      for (size_t i = 0; i < returning_.size(); ++i) {
-        if (i != 0U) {
-          o << ", ";
-        }
-        if (returning_[i].expression) {
-          o << *returning_[i].expression;
-        } else {
-          o << "<null>";
-        }
-        if (!returning_[i].name.empty()) {
-          o << " AS " << returning_[i].name;
-        }
-      }
-      o << "]";
+      stmt_detail::DumpBracketed(o, " returning=", returning_,
+                                 [&](const NamedExpression& r) {
+                                   stmt_detail::DumpExpr(o, r.expression);
+                                   if (!r.name.empty()) {
+                                     o << " AS " << r.name;
+                                   }
+                                 });
     }
   }
 
@@ -1602,22 +1209,13 @@ class InsertStatement : public Statement {
   int64_t assert_rows_modified_{-1};
 };
 
-// Nested DML inside UPDATE SET (...): GoogleSQL applies per-row array
-// mutations (DELETE / UPDATE / INSERT of array elements) while rewriting a
-// target row. The element variable visible to `predicate` / `set_value` is
-// the last component of `target_path`.
 struct NestedDmlItem {
   enum class Kind : uint8_t { kDelete, kUpdate, kInsert };
-
   Kind kind{Kind::kDelete};
   std::string target_path;
-  // DELETE elem WHERE predicate / UPDATE ... SET x = set_value WHERE predicate
-  Expression predicate;
-  Expression set_value;
-  // INSERT VALUES ((a), (b)) rows or an INSERT ... (SELECT ...) source query.
+  Expression predicate, set_value;
   std::vector<std::vector<Expression>> insert_values;
   std::shared_ptr<SelectStatement> insert_query;
-  // -1 = no ASSERT_ROWS_MODIFIED clause on this nested item.
   int64_t assert_rows_modified{-1};
 };
 
@@ -1630,22 +1228,17 @@ class UpdateStatement : public Statement {
         table_name_(std::move(table_name)),
         set_clause_(std::move(set_clause)),
         where_clause_(std::move(where_clause)) {}
-
   [[nodiscard]] const std::string& TableName() const { return table_name_; }
-  // UPDATE tbl AS alias: bare references to the alias denote the whole row
-  // (value tables), so SET/WHERE may bind to the single physical column.
   [[nodiscard]] const std::string& Alias() const { return alias_; }
   void SetAlias(std::string alias) { alias_ = std::move(alias); }
   [[nodiscard]] const std::vector<std::pair<ColumnName, Expression>>&
   SetClause() const {
     return set_clause_;
   }
-  // Prepare-time subquery folding rewrites the SET value expressions.
   std::vector<std::pair<ColumnName, Expression>>& MutableSetClause() {
     return set_clause_;
   }
   [[nodiscard]] const Expression& WhereClause() const { return where_clause_; }
-  // Nested per-row array DML items (SET (DELETE/UPDATE/INSERT ...)).
   [[nodiscard]] const std::vector<NestedDmlItem>& NestedItems() const {
     return nested_items_;
   }
@@ -1653,73 +1246,50 @@ class UpdateStatement : public Statement {
     nested_items_ = std::move(items);
   }
   [[nodiscard]] bool HasNestedDml() const { return !nested_items_.empty(); }
-  // -1 = no ASSERT_ROWS_MODIFIED clause.
   [[nodiscard]] int64_t AssertRowsModified() const {
     return assert_rows_modified_;
   }
-  void SetAssertRowsModified(int64_t expected) {
-    assert_rows_modified_ = expected;
-  }
+  void SetAssertRowsModified(int64_t n) { assert_rows_modified_ = n; }
   [[nodiscard]] bool HasAssert() const { return assert_rows_modified_ >= 0; }
   void Dump(std::ostream& o) const override {
     o << "table=" << table_name_;
     if (!alias_.empty()) {
       o << " as=" << alias_;
     }
-    o << " set=[";
-    for (size_t i = 0; i < set_clause_.size(); i++) {
-      if (i != 0U) {
-        o << ", ";
-      }
-      o << set_clause_[i].first << " = ";
-      if (set_clause_[i].second) {
-        o << *set_clause_[i].second;
-      } else {
-        o << "<null>";
-      }
-    }
-    o << "] where=";
-    if (where_clause_) {
-      o << *where_clause_;
-    } else {
-      o << "(null)";
-    }
+    stmt_detail::DumpBracketed(o, " set=", set_clause_, [&](const auto& kv) {
+      o << kv.first << " = ";
+      stmt_detail::DumpExpr(o, kv.second);
+    });
+    o << " where=";
+    stmt_detail::DumpExpr(o, where_clause_, "(null)");
     if (assert_rows_modified_ >= 0) {
       o << " assert_rows_modified=" << assert_rows_modified_;
     }
     if (!nested_items_.empty()) {
       o << " nested_dml=" << nested_items_.size();
       for (const NestedDmlItem& item : nested_items_) {
-        o << " [" << static_cast<int>(item.kind) << ":" << item.target_path;
+        o << " [" << static_cast<int>(item.kind) << ':' << item.target_path;
         if (item.assert_rows_modified >= 0) {
           o << " assert_rows_modified=" << item.assert_rows_modified;
         }
-        o << "]";
+        o << ']';
       }
     }
   }
 
  private:
-  std::string table_name_;
-  std::string alias_;
+  std::string table_name_, alias_;
   std::vector<std::pair<ColumnName, Expression>> set_clause_;
   Expression where_clause_;
   std::vector<NestedDmlItem> nested_items_;
   int64_t assert_rows_modified_{-1};
 };
 
-// MERGE INTO target USING source ON condition WHEN [NOT] MATCHED THEN action.
-// Clones of the source expression / set expressions keep the source alias
-// qualified so evaluation resolves source columns through an outer Scope.
-
 enum class MergeActionKind : uint8_t { kSkip, kUpdate, kDelete, kInsert };
 
 struct MergeAction {
   MergeActionKind kind{MergeActionKind::kSkip};
-  // kUpdate: assignments in WHEN MATCHED THEN UPDATE SET order.
   std::vector<std::pair<ColumnName, Expression>> set_clause;
-  // kInsert: target column list (empty = all columns in schema order) and the
-  // single row's value expressions evaluated against the unmatched source row.
   std::vector<std::string> insert_columns;
   std::vector<Expression> insert_values;
 };
@@ -1730,9 +1300,7 @@ struct MergeWhenClause {
     kNotMatchedByTarget,
     kNotMatchedBySource,
   };
-
   MatchType match_type{MatchType::kMatched};
-  // Search condition; empty = unconditional.
   Expression condition;
   MergeAction action;
 };
@@ -1747,7 +1315,6 @@ class MergeStatement : public Statement {
         source_(std::move(source)),
         source_alias_(std::move(source_alias)),
         on_condition_(std::move(on_condition)) {}
-
   [[nodiscard]] const std::string& TargetTable() const { return target_table_; }
   [[nodiscard]] const std::string& TargetAlias() const { return target_alias_; }
   void SetTargetAlias(std::string alias) { target_alias_ = std::move(alias); }
@@ -1756,20 +1323,14 @@ class MergeStatement : public Statement {
   }
   [[nodiscard]] const std::string& SourceAlias() const { return source_alias_; }
   [[nodiscard]] const Expression& OnCondition() const { return on_condition_; }
-  // True when this MERGE was produced by desugaring `UPDATE ... FROM` (the
-  // visitor lowers that statement shape onto the MERGE machinery).  Diagnostics
-  // and server command tags report UPDATE for such statements so scripts see
-  // the statement the user wrote, not the implementation vehicle.
   [[nodiscard]] bool DesugaredFromUpdate() const {
     return desugared_from_update_;
   }
-  void SetDesugaredFromUpdate(bool value) { desugared_from_update_ = value; }
+  void SetDesugaredFromUpdate(bool v) { desugared_from_update_ = v; }
   [[nodiscard]] const std::vector<MergeWhenClause>& Clauses() const {
     return clauses_;
   }
-  void SetClauses(std::vector<MergeWhenClause> clauses) {
-    clauses_ = std::move(clauses);
-  }
+  void SetClauses(std::vector<MergeWhenClause> c) { clauses_ = std::move(c); }
   void Dump(std::ostream& o) const override {
     o << "target=" << target_table_;
     if (!target_alias_.empty()) {
@@ -1777,39 +1338,33 @@ class MergeStatement : public Statement {
     }
     o << " using=" << source_alias_
       << " on=" << (on_condition_ ? on_condition_->ToString() : "(null)")
-      << " clauses=" << clauses_.size();
-    if (desugared_from_update_) {
-      o << " desugared_from_update=true";
-    }
+      << " clauses=" << clauses_.size()
+      << (desugared_from_update_ ? " desugared_from_update=true" : "");
   }
 
  private:
-  std::string target_table_;
-  std::string target_alias_;
+  std::string target_table_, target_alias_;
   std::shared_ptr<SelectStatement> source_;
   std::string source_alias_;
   Expression on_condition_;
   bool desugared_from_update_{false};
   std::vector<MergeWhenClause> clauses_;
 };
+
 class DeleteStatement : public Statement {
  public:
   DeleteStatement(std::string table_name, Expression where_clause)
       : Statement(StatementType::kDelete),
         table_name_(std::move(table_name)),
         where_clause_(std::move(where_clause)) {}
-
   [[nodiscard]] const std::string& TableName() const { return table_name_; }
   [[nodiscard]] const std::string& Alias() const { return alias_; }
   void SetAlias(std::string alias) { alias_ = std::move(alias); }
   [[nodiscard]] const Expression& WhereClause() const { return where_clause_; }
-  // -1 = no ASSERT_ROWS_MODIFIED clause.
   [[nodiscard]] int64_t AssertRowsModified() const {
     return assert_rows_modified_;
   }
-  void SetAssertRowsModified(int64_t expected) {
-    assert_rows_modified_ = expected;
-  }
+  void SetAssertRowsModified(int64_t n) { assert_rows_modified_ = n; }
   [[nodiscard]] bool HasAssert() const { return assert_rows_modified_ >= 0; }
   void Dump(std::ostream& o) const override {
     o << "table=" << table_name_;
@@ -1817,19 +1372,14 @@ class DeleteStatement : public Statement {
       o << " as=" << alias_;
     }
     o << " where=";
-    if (where_clause_) {
-      o << *where_clause_;
-    } else {
-      o << "(null)";
-    }
+    stmt_detail::DumpExpr(o, where_clause_, "(null)");
     if (assert_rows_modified_ >= 0) {
       o << " assert_rows_modified=" << assert_rows_modified_;
     }
   }
 
  private:
-  std::string table_name_;
-  std::string alias_;
+  std::string table_name_, alias_;
   Expression where_clause_;
   int64_t assert_rows_modified_{-1};
 };

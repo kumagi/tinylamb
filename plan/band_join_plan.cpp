@@ -29,14 +29,6 @@ bool IsProbeOnly(JoinKind kind) {
          IsNullAwareAntiJoinKind(kind);
 }
 
-size_t SaturatingProduct(size_t left, size_t right) {
-  if (left == 0 || right == 0) {
-    return 0;
-  }
-  constexpr size_t kMax = std::numeric_limits<size_t>::max();
-  return left > kMax / right ? kMax : left * right;
-}
-
 bool IsOrderedComparison(BinaryOperation operation) {
   switch (operation) {
     case BinaryOperation::kLessThan:
@@ -75,8 +67,8 @@ BandJoinPlan::BandJoinPlan(Plan left, std::vector<ColumnName> left_keys,
       stats_(left_->GetStats().ScaleCardinality(
           estimated_rows.value_or(EstimatedJoinRowCount(
               kind_, left_->GetStats().Rows(), right_->GetStats().Rows(),
-              SaturatingProduct(left_->GetStats().Rows(),
-                                right_->GetStats().Rows()))))) {
+              plan_detail::SatMul(left_->GetStats().Rows(),
+                                  right_->GetStats().Rows()))))) {
   CHECK_MSG(left_keys_.size() == 1,
             "BandJoinPlan requires one key column per input");
   CHECK_MSG(right_keys_.size() == 1,
@@ -92,11 +84,7 @@ BandJoinPlan::BandJoinPlan(Plan left, std::vector<ColumnName> left_keys,
 }
 
 size_t BandJoinPlan::AccessRowCount() const {
-  const size_t l = left_->AccessRowCount();
-  const size_t r = right_->AccessRowCount();
-  return l > std::numeric_limits<size_t>::max() - r
-             ? std::numeric_limits<size_t>::max()
-             : l + r;
+  return plan_detail::SatAdd(left_->AccessRowCount(), right_->AccessRowCount());
 }
 
 size_t BandJoinPlan::EmitRowCount() const { return stats_.Rows(); }

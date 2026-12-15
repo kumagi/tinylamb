@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef TINYLAMB_QUERY_DATA_HPP
 #define TINYLAMB_QUERY_DATA_HPP
@@ -38,18 +24,9 @@ class PlanBase;
 class TransactionContext;
 using Plan = std::shared_ptr<PlanBase>;
 
-// An eagerly-materialized CTE (M4): the defining query was planned and
-// executed once during PrepareStatement (same transaction snapshot as the
-// outer query), and every reference site scans these rows. Column types use
-// first-non-null inference with a Null fallback: SQL columns are homogeneous
-// in practice, and untyped columns only disable type-specialized rewrites
-// (they never change row semantics, which evaluate dynamically per Value).
+// Eagerly materialized CTE (M4) shared across reference sites.
 struct MaterializedCte {
-  // Alias-qualified output schema (one entry per output column, in row
-  // order) shared by every reference site.
   Schema schema;
-  // Shared immutable row backing across all reference sites of one CTE body
-  // (avoids per-reference-site deep copies).
   std::shared_ptr<const std::vector<Row>> rows;
 
   [[nodiscard]] const std::vector<Row>& Rows() const {
@@ -58,29 +35,18 @@ struct MaterializedCte {
   }
 };
 
-// An opaque recursive-CTE leaf (M4): the fixpoint still executes through
-// the proven worktable driver, but the outer query plans joins, filters,
-// and ordering around it through the memo. Types are Null (conservative:
-// typed rewrites skip them, row semantics stay dynamic).
+// Opaque recursive-CTE leaf (M4); executed via worktable driver.
 struct RecursiveCteRef {
   std::shared_ptr<const SelectStatement> body;
-  // Site-alias-qualified output schema, one entry per body output column.
   Schema output_schema;
   std::optional<RecursiveDepthSpec> depth_spec;
 };
 
-// Lifted CTE layer (M4): every mapped CTE below is either materialized once
-// (shared eager cells) or referenced as an opaque recursive leaf, with all
-// reference sites covered. `fully_covered` is computed once by the lifter;
-// routing treats a covered map as vestigial (relational fallbacks still
-// execute through it, so it is never erased).
+// Lifted CTE layer (M4): materialized cells or opaque recursive leaves.
 struct LiftedCtes {
   std::unordered_map<std::string, std::shared_ptr<MaterializedCte>> cells;
   std::unordered_map<std::string, RecursiveCteRef> recursive;
-  // Mapped CTE names fully lifted (cells cover all sites, or an opaque
-  // recursive entry exists). Computed once by the lifter.
   std::unordered_set<std::string> covered;
-  // Every mapped CTE covered: routing treats the remaining map as vestigial.
   bool fully_covered = false;
 };
 
@@ -94,35 +60,30 @@ struct QueryData {
         select_(std::move(select)) {}
 
   friend std::ostream& operator<<(std::ostream& o, const QueryData& q) {
-    o << "SELECT\n  ";
-    for (size_t i = 0; i < q.select_.size(); ++i) {
-      if (0 < i) {
-        o << ", ";
+    auto csv = [&](const auto& vec) {
+      for (size_t i = 0; i < vec.size(); ++i) {
+        if (0 < i) {
+          o << ", ";
+        }
+        o << vec[i];
       }
-      o << q.select_[i];
-    }
-    o << "\nFROM\n  ";
-    for (size_t i = 0; i < q.from_.size(); ++i) {
-      if (0 < i) {
-        o << ", ";
-      }
-      o << q.from_[i];
-    }
-    o << "\nWHERE\n  ";
-    // where_ is optional (e.g. QueryData{{"t"}, nullptr, {…}} built by
-    // tests/UPDATE paths); logging must not crash on a missing predicate.
-    if (q.where_) {
-      o << *q.where_;
-    } else {
-      o << "(none)";
-    }
-    for (const OuterJoinEdge& edge : q.outer_joins_) {
-      o << "\nOUTER JOIN " << q.from_[edge.right_index] << " ON ";
-      if (edge.on_condition) {
-        o << *edge.on_condition;
+    };
+    auto opt_expr = [&](const Expression& e) {
+      if (e) {
+        o << *e;
       } else {
         o << "(none)";
       }
+    };
+    o << "SELECT\n  ";
+    csv(q.select_);
+    o << "\nFROM\n  ";
+    csv(q.from_);
+    o << "\nWHERE\n  ";
+    opt_expr(q.where_);
+    for (const OuterJoinEdge& edge : q.outer_joins_) {
+      o << "\nOUTER JOIN " << q.from_[edge.right_index] << " ON ";
+      opt_expr(edge.on_condition);
     }
     for (const auto& [alias, cte] : q.lifted_ctes_.cells) {
       o << "\nMATERIALIZED " << alias
@@ -136,19 +97,9 @@ struct QueryData {
       }
       if (ref.body) {
         o << " body=SELECT[";
-        for (size_t i = 0; i < ref.body->SelectList().size(); ++i) {
-          if (0 < i) {
-            o << ", ";
-          }
-          o << ref.body->SelectList()[i];
-        }
+        csv(ref.body->SelectList());
         o << "] FROM[";
-        for (size_t i = 0; i < ref.body->FromClause().size(); ++i) {
-          if (0 < i) {
-            o << ", ";
-          }
-          o << ref.body->FromClause()[i];
-        }
+        csv(ref.body->FromClause());
         o << "]";
         if (ref.body->WhereClause()) {
           o << " WHERE " << *ref.body->WhereClause();
@@ -158,8 +109,7 @@ struct QueryData {
     for (const auto& [alias, derived] : q.derived_plans_) {
       o << "\nDERIVED " << alias << " rows=" << (derived ? 1 : 0);
     }
-    o << ";";
-    return o;
+    return o << ";";
   }
   Status Rewrite(TransactionContext& ctx);
   // Records `status` in the return slot; kAmbiguousQuery also captures the

@@ -440,13 +440,11 @@ tinylamb_add_layer(tinylamb_common
         common/runtime_filter.cpp
         common/parallel_work.cpp
         common/diva_range_filter.cpp
-        common/sorted_distinct_runs.cpp
         common/fulltext_analyzer.cpp
         common/regex_guard.cpp
         common/dynamic_flat_filter.cpp
         common/sublime_sketch.cpp
         common/platform/cpu_affinity.cpp
-        common/platform/range_selection.cpp
         common/platform/event_poller.cpp
         common/platform/file_io.cpp
         common/platform/int128_rt.cpp
@@ -529,16 +527,13 @@ tinylamb_add_layer(tinylamb_index
 
 # Layer 5: table access (includes index_scan_iterator to avoid table<->index cycle).
 set(TINYLAMB_PAX_SOURCES
-        table/memtable/memtable.cpp
-        table/memtable/skiplist.cpp
         table/sorted_run/sorted_run.cpp
         table/pax_chunk/pax_chunk.cpp
         table/pax_chunk/pax_chunk_codecs.cpp
         table/pax_chunk/pax_chunk_access.cpp
         table/pax_chunk/pax_chunk_encode.cpp
         table/pax_chunk/pax_chunk_scan.cpp
-        table/pax_chunk/pax_chunk_aggregate.cpp
-        table/pax_chunk/fsst_like.cpp)
+        table/pax_chunk/pax_chunk_aggregate.cpp)
 option(TINYLAMB_ENABLE_PAX_AVX2
        "Compile PAX chunk sources with -mavx2 -mbmi2 on x86_64 (set OFF for portable pre-Haswell x86_64)"
        ON)
@@ -615,7 +610,6 @@ tinylamb_add_layer(tinylamb_expression
 
         expression/bytecode.cpp
         expression/jit.cpp
-        expression/pax_jit.cpp
         expression/column_value.cpp
         expression/expression.cpp
         expression/named_expression.cpp
@@ -643,9 +637,7 @@ tinylamb_add_layer(tinylamb_executor
         ALIAS tinylamb::executor
         SOURCES
         executor/full_scan.cpp
-        executor/parallel_scan.cpp
         executor/projection.cpp
-        executor/aggregation.cpp
         executor/zone_map.cpp
         executor/query_memory.cpp
         executor/spill_file.cpp
@@ -658,12 +650,8 @@ tinylamb_add_layer(tinylamb_executor
         executor/update.cpp
         executor/delete.cpp
         executor/foreign_key.cpp
-        executor/sort.cpp
-        executor/topn.cpp
         executor/limit.cpp
         executor/table_sample.cpp
-        executor/set_operation.cpp
-        executor/distinct.cpp
         executor/values.cpp
         executor/unnest.cpp
         executor/relational.cpp
@@ -672,7 +660,6 @@ tinylamb_add_layer(tinylamb_executor
         executor/relational_projection.cpp
         executor/relational_factory.cpp
         executor/pipeline_lowering.cpp
-        executor/detail/columnar_table.cpp
         executor/detail/relation.cpp
         executor/detail/relational_sort_limit.cpp
         executor/detail/subquery_runtime.cpp
@@ -705,11 +692,8 @@ tinylamb_add_layer(tinylamb_executor
         executor/index_only_scan.cpp
         executor/lookup_join.cpp
         executor/late_materialization_join.cpp
-        executor/bitmap_scan.cpp
-        executor/multi_index_covering_scan.cpp
         executor/selection_vector.cpp
         executor/simd_comparison.cpp
-        executor/pdqsort.cpp
         executor/skip_scan_distinct.cpp
         executor/constant_executor.cpp
         plan/full_scan_plan.cpp
@@ -1344,7 +1328,6 @@ add_simple_test(common/memory_budget_test.cpp)
 add_simple_test(common/query_grant_test.cpp)
 add_simple_test(common/crc32c_test.cpp)
 add_simple_test(common/platform/platform_test.cpp)
-add_simple_test(common/platform/range_selection_test.cpp)
 add_simple_test(common/decoder_test.cpp)
 add_simple_test(common/serdes_test.cpp)
 add_simple_test(common/status_or_test.cpp)
@@ -1390,7 +1373,6 @@ add_simple_test(expression/differential_test.cpp)
 add_simple_test(expression/rewrite_test.cpp)
 add_simple_test(expression/bytecode_test.cpp)
 add_simple_test(expression/jit_test.cpp)
-add_simple_test(expression/pax_jit_test.cpp)
 add_simple_test(expression/parameter_slot_test.cpp)
 # Issue #33: expression_fuzzer differential replay corpus (see
 # expression/expression_fuzzer.hpp; its regression directory is included
@@ -1418,16 +1400,11 @@ add_simple_test(executor/relational_regression_test_part1.cpp
         executor/relational_regression_test_part10.cpp
         executor/relational_regression_test_part11.cpp
         executor/relational_regression_test_part12.cpp)
-add_simple_test(common/sorted_distinct_runs_test.cpp)
 add_simple_test(executor/data_chunk_test.cpp)
 add_simple_test(executor/polar_adaptive_router_test.cpp)
-add_simple_test(executor/distinct_test.cpp)
-add_simple_test(executor/sort_collation_test.cpp)
-add_simple_test(executor/sort_shape_executor_test.cpp)
 add_simple_test(executor/window_spill_test.cpp)
 add_simple_test(executor/window_coeval_test.cpp)
 add_simple_test(executor/detail/flat_int_key_map_test.cpp)
-add_simple_test(executor/detail/columnar_table_test.cpp)
 add_simple_test(executor/detail/work_table_index_test.cpp)
 add_simple_test(executor/detail/scan_filter_test.cpp)
 add_simple_test(executor/detail/planning_heuristics_test.cpp)
@@ -1437,8 +1414,6 @@ add_simple_test(expression/json_text_test.cpp)
 add_simple_test(query/join_reduction_test.cpp)
 add_simple_test(query/select_rewrites_test.cpp)
 add_simple_test(table/pax_chunk/pax_chunk_codecs_test.cpp)
-add_simple_test(table/pax_chunk/fsst_like_test.cpp)
-add_simple_test(table/memtable/memtable_sync_test.cpp)
 add_simple_test(table/sorted_run/sorted_run_test.cpp)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(pax_chunk_codecs_test PRIVATE ${_pax_compile_opts})
@@ -1449,7 +1424,6 @@ target_sources(pax_storage_fuzzer_test PRIVATE
         table/fuzz/memcmp_fuzzer.cpp
         table/fuzz/pax_mutate_fuzzer.cpp
         table/fuzz/lsm_merge_fuzzer.cpp
-        table/fuzz/memtable_model_fuzzer.cpp
         table/fuzz/schema_fuzzer.cpp
         table/fuzz/chunk_footer_fuzzer.cpp
         table/fuzz/region_scheme_fuzzer.cpp
@@ -1609,7 +1583,6 @@ add_simple_test(expression/expression_coverage_test.cpp)
 add_simple_test(executor/expression_eval_coverage_test.cpp)
 add_simple_test(executor/expression_eval_function_sweep_test.cpp)
 add_simple_test(executor/explain_subquery_coverage_test.cpp)
-add_simple_test(executor/parallel_exec_coverage_test.cpp)
 add_simple_test(executor/executor_ops_extra_test.cpp)
 add_simple_test(query/sql_frontend_coverage_test.cpp)
 add_simple_test(query/sql_engine_extra_test.cpp)
@@ -1718,7 +1691,6 @@ add_fuzzer_test(table/fuzz/row_codec_fuzzer.cpp)
 add_fuzzer_test(table/fuzz/memcmp_fuzzer.cpp)
 add_fuzzer_test(table/fuzz/pax_mutate_fuzzer.cpp)
 add_fuzzer_test(table/fuzz/lsm_merge_fuzzer.cpp)
-add_fuzzer_test(table/fuzz/memtable_model_fuzzer.cpp)
 add_fuzzer_test(table/fuzz/schema_fuzzer.cpp)
 add_fuzzer_test(table/fuzz/chunk_footer_fuzzer.cpp)
 add_fuzzer_test(table/fuzz/region_scheme_fuzzer.cpp)

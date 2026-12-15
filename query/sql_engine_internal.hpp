@@ -1,12 +1,7 @@
-/**
- * Copyright 2026 KUMAZAKI Hiroki
- * Licensed under the Apache License, Version 2.0.
- */
-
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_QUERY_SQL_ENGINE_INTERNAL_HPP
 #define TINYLAMB_QUERY_SQL_ENGINE_INTERNAL_HPP
 
-#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -34,16 +29,12 @@ class Database;
 class Table;
 class TransactionContext;
 
-// --- Foreign Key & Referential Integrity Resolution ---
 StatusOr<std::vector<ForeignKeyCheck>> ResolveForeignKeyChecks(
     TransactionContext& ctx, const Table& target);
-
 StatusOr<std::vector<ReferencedByCheck>> ResolveReferencedByChecks(
     Database* database, TransactionContext& ctx, const Table& target);
-
 Status ValidateNarrowInteger(const Column& column, const Value& value);
 
-// --- Compiled Plan Serving & Slots ---
 std::optional<Executor> ServeCompiledInsert(TransactionContext& ctx,
                                             const CompiledPlan& compiled,
                                             std::vector<Value> parameters);
@@ -66,7 +57,6 @@ struct SqlLiteralSlots {
     }
     return slotted;
   }
-
   [[nodiscard]] bool Complete() const {
     return ok && parameters != nullptr && cursor == parameters->size();
   }
@@ -74,20 +64,13 @@ struct SqlLiteralSlots {
 
 std::vector<Expression> InstallPlanSlots(const Plan& plan,
                                          const std::vector<Value>& parameters);
-
 CompiledPlanPtr RememberSpecializedPlan(
     const std::string& fingerprint, uint64_t epoch,
     std::vector<Value> parameters, CompiledPlan::Kind kind, Plan plan,
     std::shared_ptr<Table> table, const Database* database,
     const TransactionContext& ctx, std::vector<Expression> slots);
-
 Executor RetainCompiledPlan(Executor executor, const CompiledPlanPtr& plan);
 
-// --- EXPLAIN Support ---
-// EXPLAIN has no StatementType: it is a Prepare-level string prefix recognised
-// by ParseExplain for SELECT/WITH only.  Besides `EXPLAIN [ANALYZE]` the parser
-// accepts `EXPLAIN [ANALYZE] PIPELINE` and the reversed `EXPLAIN PIPELINE
-// ANALYZE`; `pipeline` records that extension.
 struct ExplainRequest {
   bool analyze{false};
   bool pipeline{false};
@@ -99,12 +82,10 @@ std::optional<ExplainRequest> ParseExplain(std::string_view sql);
 std::vector<Row> ExplainRows(std::string_view plan);
 std::vector<ValueType> SchemaColumnTypes(const Schema& schema);
 std::vector<Column> SchemaColumns(const Schema& schema);
-
 Executor WithPlanExplain(Executor executor, Plan plan,
                          std::vector<ValueType>* output_types = nullptr,
                          std::vector<Column>* output_columns = nullptr);
 
-// --- ANALYZE Support ---
 struct AnalyzeRequest {
   std::vector<std::string> tables;
 };
@@ -112,7 +93,6 @@ struct AnalyzeRequest {
 std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql);
 StatusOr<Executor> ExecuteAnalyze(Database& database, TransactionContext& ctx,
                                   const AnalyzeRequest& request);
-
 bool CanDecorrelateWhereClause(
     const Expression& where_clause,
     const std::unordered_set<std::string>& outer_names);

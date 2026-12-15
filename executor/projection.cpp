@@ -1,18 +1,4 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include "projection.hpp"
 
@@ -53,18 +39,15 @@
 #include "type/value.hpp"
 #include "type/value_type.hpp"
 
+namespace tinylamb {
 namespace {
 
-bool IntConstant(const tinylamb::Expression& expression, int64_t* value) {
-  if (!expression || expression->Type() != tinylamb::TypeTag::kConstantValue) {
+bool IntConstant(const Expression& expression, int64_t* value) {
+  if (!expression || expression->Type() != TypeTag::kConstantValue) {
     return false;
   }
-  const tinylamb::Value constant = expression->AsConstantValue().GetValue();
-  if (constant.type != tinylamb::ValueType::kInt64) {
-    return false;
-  }
-  // Signed JIT arithmetic cannot represent UINT64 operands.
-  if (constant.IsUnsigned()) {
+  const Value constant = expression->AsConstantValue().GetValue();
+  if (constant.type != ValueType::kInt64 || constant.IsUnsigned()) {
     return false;
   }
   *value = constant.value.int_value;
@@ -72,25 +55,24 @@ bool IntConstant(const tinylamb::Expression& expression, int64_t* value) {
 }
 
 bool Affine(  // NOLINT(misc-no-recursion)
-    const tinylamb::Expression& expression, const tinylamb::Schema& schema,
-    uint16_t* column, int64_t* multiplier, int64_t* addend) {
+    const Expression& expression, const Schema& schema, uint16_t* column,
+    int64_t* multiplier, int64_t* addend) {
   if (!expression) {
     return false;
   }
-  if (expression->Type() == tinylamb::TypeTag::kColumnValue) {
+  if (expression->Type() == TypeTag::kColumnValue) {
     const int offset =
         schema.Offset(expression->AsColumnValue().GetColumnName());
-    if (offset < 0 || schema.GetColumn(static_cast<size_t>(offset)).Type() !=
-                          tinylamb::ValueType::kInt64) {
-      return false;
-    }
-    if (schema.GetColumn(static_cast<size_t>(offset)).IsUnsigned()) {
+    if (offset < 0 ||
+        schema.GetColumn(static_cast<size_t>(offset)).Type() !=
+            ValueType::kInt64 ||
+        schema.GetColumn(static_cast<size_t>(offset)).IsUnsigned()) {
       return false;
     }
     *column = static_cast<uint16_t>(offset);
     return true;
   }
-  if (expression->Type() != tinylamb::TypeTag::kBinaryExp) {
+  if (expression->Type() != TypeTag::kBinaryExp) {
     return false;
   }
   const auto& binary = expression->AsBinaryExpression();
@@ -98,21 +80,16 @@ bool Affine(  // NOLINT(misc-no-recursion)
   if (!IntConstant(binary.Right(), &constant)) {
     return false;
   }
-  // The kernel checks multiply and add in that order. Folding a longer
-  // chain can erase an intermediate overflow (for example (x * MAX) * 0).
-  const bool bare_left =
-      binary.Left()->Type() == tinylamb::TypeTag::kColumnValue;
-  if (binary.Op() == tinylamb::BinaryOperation::kMultiply && bare_left &&
+  const bool bare_left = binary.Left()->Type() == TypeTag::kColumnValue;
+  if (binary.Op() == BinaryOperation::kMultiply && bare_left &&
       Affine(binary.Left(), schema, column, multiplier, addend)) {
     *multiplier = constant;
     return true;
   }
-  const bool multiply_left =
-      binary.Left()->Type() == tinylamb::TypeTag::kBinaryExp &&
-      binary.Left()->AsBinaryExpression().Op() ==
-          tinylamb::BinaryOperation::kMultiply;
-  if (binary.Op() == tinylamb::BinaryOperation::kAdd &&
-      (bare_left || multiply_left) &&
+  const bool mul_left =
+      binary.Left()->Type() == TypeTag::kBinaryExp &&
+      binary.Left()->AsBinaryExpression().Op() == BinaryOperation::kMultiply;
+  if (binary.Op() == BinaryOperation::kAdd && (bare_left || mul_left) &&
       Affine(binary.Left(), schema, column, multiplier, addend)) {
     *addend = constant;
     return true;
@@ -121,21 +98,19 @@ bool Affine(  // NOLINT(misc-no-recursion)
 }
 
 bool TryEncodeCseSubtree(  // NOLINT(misc-no-recursion)
-    const tinylamb::Expression& expression, const tinylamb::Schema& schema,
-    tinylamb::Encoder* encoder) {
+    const Expression& expression, const Schema& schema, Encoder* encoder) {
   if (!expression) {
     return false;
   }
   *encoder << static_cast<uint32_t>(expression->Type());
   switch (expression->Type()) {
-    case tinylamb::TypeTag::kColumnValue: {
-      const auto& col_name = expression->AsColumnValue().GetColumnName();
-      const int offset = schema.Offset(col_name);
+    case TypeTag::kColumnValue: {
+      const int offset =
+          schema.Offset(expression->AsColumnValue().GetColumnName());
       if (offset < 0) {
         return false;
       }
-      const tinylamb::Column& col =
-          schema.GetColumn(static_cast<size_t>(offset));
+      const Column& col = schema.GetColumn(static_cast<size_t>(offset));
       if (col.IsUnsigned() || col.IsInterval()) {
         return false;
       }
@@ -143,9 +118,9 @@ bool TryEncodeCseSubtree(  // NOLINT(misc-no-recursion)
                << static_cast<uint8_t>(col.GetTextDomain());
       return true;
     }
-    case tinylamb::TypeTag::kConstantValue: {
+    case TypeTag::kConstantValue: {
       const auto& constant = expression->AsConstantValue();
-      const tinylamb::Value& val = constant.GetValue();
+      const Value& val = constant.GetValue();
       if (val.IsUnsigned() || val.IsInterval() || val.Collation() != 0) {
         return false;
       }
@@ -156,14 +131,14 @@ bool TryEncodeCseSubtree(  // NOLINT(misc-no-recursion)
         return true;
       }
       switch (val.type) {
-        case tinylamb::ValueType::kInt64:
-        case tinylamb::ValueType::kDate:
+        case ValueType::kInt64:
+        case ValueType::kDate:
           *encoder << val.value.int_value;
           return true;
-        case tinylamb::ValueType::kDouble:
+        case ValueType::kDouble:
           *encoder << std::bit_cast<uint64_t>(val.value.double_value);
           return true;
-        case tinylamb::ValueType::kVarChar:
+        case ValueType::kVarChar:
           if (val.value.varchar_value.size() > 16384) {
             return false;
           }
@@ -173,123 +148,157 @@ bool TryEncodeCseSubtree(  // NOLINT(misc-no-recursion)
           return false;
       }
     }
-    case tinylamb::TypeTag::kBinaryExp: {
+    case TypeTag::kBinaryExp: {
       const auto& binary = expression->AsBinaryExpression();
       *encoder << static_cast<uint32_t>(binary.Op());
       return TryEncodeCseSubtree(binary.Left(), schema, encoder) &&
              TryEncodeCseSubtree(binary.Right(), schema, encoder);
     }
-    case tinylamb::TypeTag::kUnaryExp: {
+    case TypeTag::kUnaryExp: {
       const auto& unary = expression->AsUnaryExpression();
       *encoder << static_cast<uint32_t>(unary.Op());
       return TryEncodeCseSubtree(unary.Child(), schema, encoder);
     }
-    case tinylamb::TypeTag::kCaseExp: {
-      const auto& conditional = expression->AsCaseExpression();
-      *encoder << conditional.IsFromIf()
-               << static_cast<uint64_t>(conditional.when_clauses_.size());
-      for (const auto& [cond, then_expr] : conditional.when_clauses_) {
-        if (!TryEncodeCseSubtree(cond, schema, encoder) ||
-            !TryEncodeCseSubtree(then_expr, schema, encoder)) {
+    case TypeTag::kCaseExp: {
+      const auto& cond = expression->AsCaseExpression();
+      *encoder << cond.IsFromIf()
+               << static_cast<uint64_t>(cond.when_clauses_.size());
+      for (const auto& [c, t] : cond.when_clauses_) {
+        if (!TryEncodeCseSubtree(c, schema, encoder) ||
+            !TryEncodeCseSubtree(t, schema, encoder)) {
           return false;
         }
       }
-      return TryEncodeCseSubtree(conditional.else_clause_, schema, encoder);
+      return TryEncodeCseSubtree(cond.else_clause_, schema, encoder);
     }
     default:
       return false;
   }
 }
 
-std::optional<std::string> BuildCseKey(const tinylamb::Expression& expression,
-                                       const tinylamb::Schema& schema) {
+std::optional<std::string> BuildCseKey(const Expression& expression,
+                                       const Schema& schema) {
   std::string key;
   key.reserve(64);
-  tinylamb::Encoder encoder(key);
+  Encoder encoder(key);
   if (!TryEncodeCseSubtree(expression, schema, &encoder) ||
-      encoder.GetStatus() != tinylamb::Status::kSuccess) {
+      encoder.GetStatus() != Status::kSuccess) {
     return std::nullopt;
   }
   return key;
 }
 
 void CountCseCandidates(  // NOLINT(misc-no-recursion)
-    const tinylamb::Expression& expression, const tinylamb::Schema& schema,
+    const Expression& expression, const Schema& schema,
     std::unordered_map<std::string, size_t>* counts,
-    std::unordered_map<std::string, tinylamb::Expression>* samples) {
+    std::unordered_map<std::string, Expression>* samples) {
   if (!expression) {
     return;
   }
-  if (expression->Type() == tinylamb::TypeTag::kBinaryExp ||
-      expression->Type() == tinylamb::TypeTag::kCaseExp) {
+  if (expression->Type() == TypeTag::kBinaryExp ||
+      expression->Type() == TypeTag::kCaseExp) {
     if (const auto key = BuildCseKey(expression, schema); key.has_value()) {
       ++(*counts)[*key];
       samples->try_emplace(*key, expression);
     }
   }
-  // Only expressions reached on every row may be evaluated ahead of the
-  // projection. A CASE arm or a lazy function argument may never be read.
-  if (expression->Type() == tinylamb::TypeTag::kBinaryExp) {
+  if (expression->Type() == TypeTag::kBinaryExp) {
     const auto& binary = expression->AsBinaryExpression();
-    if (binary.Op() == tinylamb::BinaryOperation::kAnd ||
-        binary.Op() == tinylamb::BinaryOperation::kOr) {
+    if (binary.Op() == BinaryOperation::kAnd ||
+        binary.Op() == BinaryOperation::kOr) {
       CountCseCandidates(binary.Left(), schema, counts, samples);
       return;
     }
-  } else if (expression->Type() != tinylamb::TypeTag::kUnaryExp) {
+  } else if (expression->Type() != TypeTag::kUnaryExp) {
     return;
   }
-  for (const tinylamb::Expression& child :
-       tinylamb::ExpressionChildren(expression)) {
+  for (const Expression& child : ExpressionChildren(expression)) {
     CountCseCandidates(child, schema, counts, samples);
   }
 }
 
 size_t CountCaseNodes(  // NOLINT(misc-no-recursion)
-    const tinylamb::Expression& expression) {
+    const Expression& expression) {
   if (!expression) {
     return 0;
   }
-  size_t count = expression->Type() == tinylamb::TypeTag::kCaseExp ? 1 : 0;
-  for (const tinylamb::Expression& child :
-       tinylamb::ExpressionChildren(expression)) {
+  size_t count = expression->Type() == TypeTag::kCaseExp ? 1 : 0;
+  for (const Expression& child : ExpressionChildren(expression)) {
     count += CountCaseNodes(child);
   }
   return count;
 }
 
-bool IsCseSafe(  // NOLINT(misc-no-recursion)
-    const tinylamb::Expression& expression, const tinylamb::Schema& schema) {
-  return BuildCseKey(expression, schema).has_value();
-}
-
-tinylamb::Expression RewriteCse(  // NOLINT(misc-no-recursion)
-    const tinylamb::Expression& expression, const tinylamb::Schema& schema,
+Expression RewriteCse(  // NOLINT(misc-no-recursion)
+    const Expression& expression, const Schema& schema,
     const std::unordered_map<std::string, std::string>& slots) {
   if (!expression) {
     return nullptr;
   }
   if (const auto key = BuildCseKey(expression, schema); key.has_value()) {
     if (const auto it = slots.find(*key); it != slots.end()) {
-      return tinylamb::ColumnValueExp(tinylamb::ColumnName("", it->second));
+      return ColumnValueExp(ColumnName("", it->second));
     }
   }
-  std::vector<tinylamb::Expression> children =
-      tinylamb::ExpressionChildren(expression);
+  std::vector<Expression> children = ExpressionChildren(expression);
   bool changed = false;
-  for (tinylamb::Expression& child : children) {
-    tinylamb::Expression rewritten = RewriteCse(child, schema, slots);
+  for (Expression& child : children) {
+    Expression rewritten = RewriteCse(child, schema, slots);
     changed |= rewritten.get() != child.get();
     child = std::move(rewritten);
   }
-  return changed
-             ? tinylamb::WithExpressionChildren(expression, std::move(children))
-             : expression;
+  return changed ? WithExpressionChildren(expression, std::move(children))
+                 : expression;
+}
+
+bool TryPackBranchlessInputs(const DataChunk& chunk,
+                             std::span<const uint16_t> ref_cols,
+                             std::vector<std::vector<uint8_t>>& null_scratch,
+                             std::vector<JitColumnInput>& col_inputs,
+                             bool* any_nulls) {
+  for (uint16_t col_idx : ref_cols) {
+    const ColumnVector& col = chunk.ColumnAt(col_idx);
+    if (col.Type() != ValueType::kInt64 || col.IsUnsigned() ||
+        col.IsHeterogeneous()) {
+      return false;
+    }
+  }
+  const size_t n_rows = chunk.Size();
+  if (null_scratch.size() < ref_cols.size()) {
+    null_scratch.resize(ref_cols.size());
+  }
+  col_inputs.resize(ref_cols.size());
+  *any_nulls = false;
+  for (size_t u = 0; u < ref_cols.size(); ++u) {
+    const uint16_t col_idx = ref_cols[u];
+    const ColumnVector& col = chunk.ColumnAt(col_idx);
+    const ZoneMap& zone = chunk.ZoneMapAt(col_idx);
+    const bool has_nulls = !zone.Initialized() || zone.NullCount() > 0;
+    *any_nulls = *any_nulls || has_nulls;
+    const uint8_t* null_ptr = nullptr;
+    if (has_nulls) {
+      null_scratch[u].resize(n_rows);
+      UnpackNullBitmapToBytes(col.NullBitmap(), n_rows, null_scratch[u].data());
+      null_ptr = null_scratch[u].data();
+    }
+    const auto& zmin = zone.Minimum();
+    const auto& zmax = zone.Maximum();
+    const bool has_bounds = zone.Initialized() && zone.ValueCount() > 0 &&
+                            zmin.has_value() && zmax.has_value() &&
+                            zmin->type == ValueType::kInt64 &&
+                            zmax->type == ValueType::kInt64 &&
+                            !zmin->IsUnsigned() && !zmax->IsUnsigned();
+    col_inputs[u] = {.values = col.IntegerData().data(),
+                     .nulls = null_ptr,
+                     .has_nulls = has_nulls,
+                     .has_bounds = has_bounds,
+                     .min_value = has_bounds ? zmin->value.int_value : 0,
+                     .max_value = has_bounds ? zmax->value.int_value : 0};
+  }
+  return true;
 }
 
 }  // namespace
-
-namespace tinylamb {
 
 std::optional<Projection::Int64Affine> Projection::ResolveInt64Affine(
     const Expression& expression, const Schema& input_schema) {
@@ -331,7 +340,7 @@ Projection::Projection(std::vector<NamedExpression> expressions,
   std::vector<std::string> keys;
   keys.reserve(counts.size());
   for (const auto& [key, count] : counts) {
-    if (count >= 2 && IsCseSafe(samples.at(key), input_schema_)) {
+    if (count >= 2 && BuildCseKey(samples.at(key), input_schema_).has_value()) {
       keys.push_back(key);
     }
   }
@@ -480,79 +489,27 @@ size_t Projection::ProjectChunk(const DataChunk& input,
             JitBranchlessProgram::Compile(*bytecodes_[index], active_schema);
       }
     }
-    bool handled_by_branchless = false;
-    if (jit.branchless && expression_input->HasLayout(active_schema)) {
-      const auto& ref_cols = jit.branchless->ReferencedColumns();
-      bool layout_ok = true;
-      for (uint16_t col_idx : ref_cols) {
-        const ColumnVector& col = expression_input->ColumnAt(col_idx);
-        if (col.Type() != ValueType::kInt64 || col.IsUnsigned() ||
-            col.IsHeterogeneous()) {
-          layout_ok = false;
-          break;
-        }
+    bool any_col_nulls = false;
+    if (jit.branchless && expression_input->HasLayout(active_schema) &&
+        TryPackBranchlessInputs(
+            *expression_input, jit.branchless->ReferencedColumns(),
+            jit_null_scratch_, jit_col_inputs_, &any_col_nulls) &&
+        (!jit.kernel.has_value() || any_col_nulls ||
+         jit.branchless->ProveOverflowFree(jit_col_inputs_))) {
+      const size_t n_rows = expression_input->Size();
+      jit_out_values_.resize(n_rows);
+      jit_out_nulls_.resize(n_rows);
+      bool has_any_null = false;
+      if (jit.branchless->Evaluate(jit_col_inputs_, n_rows,
+                                   jit_out_values_.data(),
+                                   jit_out_nulls_.data(), &has_any_null)) {
+        ColumnVector& col = evaluated[index].emplace(ValueType::kInt64, n_rows);
+        col.AppendIntBatch(ValueType::kInt64, false, jit_out_values_.data(),
+                           has_any_null ? jit_out_nulls_.data() : nullptr,
+                           n_rows);
+        ++jit_batches_;
+        continue;
       }
-      if (layout_ok) {
-        const size_t n_rows = expression_input->Size();
-        if (jit_null_scratch_.size() < ref_cols.size()) {
-          jit_null_scratch_.resize(ref_cols.size());
-        }
-        jit_col_inputs_.resize(ref_cols.size());
-        bool any_col_nulls = false;
-        for (size_t u = 0; u < ref_cols.size(); ++u) {
-          const uint16_t col_idx = ref_cols[u];
-          const ColumnVector& col = expression_input->ColumnAt(col_idx);
-          const ZoneMap& zone = expression_input->ZoneMapAt(col_idx);
-          const bool has_nulls = !zone.Initialized() || zone.NullCount() > 0;
-          any_col_nulls = any_col_nulls || has_nulls;
-          const uint8_t* null_ptr = nullptr;
-          if (has_nulls) {
-            jit_null_scratch_[u].resize(n_rows);
-            UnpackNullBitmapToBytes(col.NullBitmap(), n_rows,
-                                    jit_null_scratch_[u].data());
-            null_ptr = jit_null_scratch_[u].data();
-          }
-          const bool has_bounds =
-              zone.Initialized() && zone.ValueCount() > 0 &&
-              zone.Minimum().has_value() && zone.Maximum().has_value() &&
-              zone.Minimum()->type == ValueType::kInt64 &&
-              zone.Maximum()->type == ValueType::kInt64 &&
-              !zone.Minimum()->IsUnsigned() && !zone.Maximum()->IsUnsigned();
-          jit_col_inputs_[u] = {
-              .values = col.IntegerData().data(),
-              .nulls = null_ptr,
-              .has_nulls = has_nulls,
-              .has_bounds = has_bounds,
-              .min_value = has_bounds ? zone.Minimum()->value.int_value : 0,
-              .max_value = has_bounds ? zone.Maximum()->value.int_value : 0};
-        }
-        // Prefer `jit.branchless` when the expression goes beyond 1-col
-        // non-null affine, when NULLs are present, or when ZoneMap proves the
-        // batch overflow-free (unlocking pure `nsw` AVX2 SIMD + memcpy output).
-        const bool use_branchless =
-            !jit.kernel.has_value() || any_col_nulls ||
-            jit.branchless->ProveOverflowFree(jit_col_inputs_);
-        if (use_branchless) {
-          jit_out_values_.resize(n_rows);
-          jit_out_nulls_.resize(n_rows);
-          bool has_any_null = false;
-          if (jit.branchless->Evaluate(jit_col_inputs_, n_rows,
-                                       jit_out_values_.data(),
-                                       jit_out_nulls_.data(), &has_any_null)) {
-            ColumnVector& evaluated_column =
-                evaluated[index].emplace(ValueType::kInt64, n_rows);
-            evaluated_column.AppendIntBatch(
-                ValueType::kInt64, /*is_unsigned=*/false,
-                jit_out_values_.data(),
-                has_any_null ? jit_out_nulls_.data() : nullptr, n_rows);
-            ++jit_batches_;
-            handled_by_branchless = true;
-          }
-        }
-      }
-    }
-    if (handled_by_branchless) {
-      continue;
     }
     // The JIT kernel reads raw signed-int64 storage.  Fire only when the
     // runtime batch really has that layout (signed INT64, no NULLs);
@@ -566,56 +523,37 @@ size_t Projection::ProjectChunk(const DataChunk& input,
         expression_input->ZoneMapAt(jit.column).Initialized() &&
         expression_input->ZoneMapAt(jit.column).NullCount() == 0) {
       jit_out_values_.resize(expression_input->Size());
-      bool mul_overflow = false;
-      bool add_overflow = false;
+      bool mul_overflow = false, add_overflow = false;
       try {
         jit.kernel->ProjectChecked(
             expression_input->ColumnAt(jit.column).IntegerData().data(),
             jit_out_values_.data(), jit_out_values_.size(), jit.multiplier,
             jit.addend, &mul_overflow, &add_overflow);
       } catch (const std::logic_error&) {
-        // Unchecked kernel fallback (checked unavailable): verify with
-        // scalar overflow checks to preserve AST throw semantics.
         const auto& inputs =
             expression_input->ColumnAt(jit.column).IntegerData();
-        for (size_t r = 0; r < inputs.size(); ++r) {
-          int64_t product = 0;
-          int64_t projected = 0;
-          // T560: the canonical INT64 overflow raise is
-          // kInvalidArgument "integer overflow on '<op>'" (type/value.cpp);
-          // report the operator that actually overflowed instead of
-          // blaming '*' for a combined mul||add test.
-          if (__builtin_mul_overflow(inputs[r], jit.multiplier, &product)) {
-            FailWith(StatusError(StatusCode::kInvalidArgument,
-                                 "integer overflow on '*'"));
-            return 0;
-          }
-          if (__builtin_add_overflow(product, jit.addend, &projected)) {
-            FailWith(StatusError(StatusCode::kInvalidArgument,
-                                 "integer overflow on '+'"));
-            return 0;
-          }
-          jit_out_values_[r] = projected;
+        for (size_t r = 0; r < inputs.size() && !mul_overflow && !add_overflow;
+             ++r) {
+          int64_t prod = 0;
+          mul_overflow =
+              __builtin_mul_overflow(inputs[r], jit.multiplier, &prod);
+          add_overflow =
+              !mul_overflow &&
+              __builtin_add_overflow(prod, jit.addend, &jit_out_values_[r]);
         }
       }
-      if (mul_overflow) {
+      if (mul_overflow || add_overflow) {
         FailWith(StatusError(StatusCode::kInvalidArgument,
-                             "integer overflow on '*'"));
+                             mul_overflow ? "integer overflow on '*'"
+                                          : "integer overflow on '+'"));
         return 0;
       }
-      if (add_overflow) {
-        FailWith(StatusError(StatusCode::kInvalidArgument,
-                             "integer overflow on '+'"));
-        return 0;
-      }
-      ColumnVector& evaluated_column =
-          evaluated[index].emplace(ValueType::kInt64, jit_out_values_.size());
-      evaluated_column.AppendIntBatch(ValueType::kInt64, false,
-                                      jit_out_values_.data(), nullptr,
-                                      jit_out_values_.size());
+      evaluated[index]
+          .emplace(ValueType::kInt64, jit_out_values_.size())
+          .AppendIntBatch(ValueType::kInt64, false, jit_out_values_.data(),
+                          nullptr, jit_out_values_.size());
       ++jit_batches_;
-    } else if (const std::optional<BytecodeProgram>& program =
-                   bytecodes_[index]) {
+    } else if (const auto& program = bytecodes_[index]) {
       StatusOr<ColumnVector> batch =
           program->TryEvaluateBatch(*expression_input);
       if (!batch.HasValue()) {
@@ -625,27 +563,23 @@ size_t Projection::ProjectChunk(const DataChunk& input,
       evaluated[index].emplace(batch.MoveValue());
     }
   }
-  bool all_evaluated = true;
   std::vector<const ColumnVector*> sources;
   sources.reserve(evaluated.size());
-  for (const std::optional<ColumnVector>& column : evaluated) {
-    if (!column) {
-      all_evaluated = false;
+  for (const auto& col : evaluated) {
+    if (!col) {
+      sources.clear();
       break;
     }
-    sources.push_back(&*column);
+    sources.push_back(&*col);
   }
-  if (all_evaluated) {
-    for (size_t row_index = 0; row_index < expression_input->Size();
-         ++row_index) {
-      destination->AppendRowFromColumns(sources, row_index,
-                                        input.PositionAt(row_index));
+  if (!sources.empty() || expressions_.empty()) {
+    for (size_t r = 0; r < expression_input->Size(); ++r) {
+      destination->AppendRowFromColumns(sources, r, input.PositionAt(r));
     }
     return destination->Size();
   }
-  for (size_t row_index = 0; row_index < expression_input->Size();
-       ++row_index) {
-    if ((row_index & 1023U) == 0) {
+  for (size_t r = 0; r < expression_input->Size(); ++r) {
+    if ((r & 1023U) == 0) {
       if (const Status st = Transaction::CheckThreadStatementTimeout();
           st != Status::kSuccess) {
         destination->Reset();
@@ -656,44 +590,40 @@ size_t Projection::ProjectChunk(const DataChunk& input,
     std::vector<Value> result;
     result.reserve(expressions_.size());
     std::optional<Row> row;
-    for (size_t expression_index = 0; expression_index < expressions_.size();
-         ++expression_index) {
-      const NamedExpression& named = expressions_[expression_index];
-      const std::optional<ColumnVector>& evaluated_column =
-          evaluated[expression_index];
-      if (evaluated_column) {
-        result.push_back(evaluated_column->ValueAt(row_index));
+    auto abort_row = [&](const Status& st) -> size_t {
+      destination->Reset();
+      FailWith(st);
+      return 0;
+    };
+    for (size_t i = 0; i < expressions_.size(); ++i) {
+      if (evaluated[i]) {
+        result.push_back(evaluated[i]->ValueAt(r));
         continue;
       }
-      if (!named.expression) {
-        destination->Reset();
-        FailWith(StatusError(StatusCode::kInvalidArgument,
-                             "projection expression is null"));
-        return 0;
+      const Expression& expr = expressions_[i].expression;
+      if (!expr) {
+        return abort_row(StatusError(StatusCode::kInvalidArgument,
+                                     "projection expression is null"));
       }
-      if (named.expression->Type() == TypeTag::kColumnValue) {
-        const int offset = augmented_schema_.Offset(
-            named.expression->AsColumnValue().GetColumnName());
-        if (offset >= 0) {
+      if (expr->Type() == TypeTag::kColumnValue) {
+        const int off =
+            augmented_schema_.Offset(expr->AsColumnValue().GetColumnName());
+        if (off >= 0) {
           result.push_back(
-              expression_input->ColumnAt(static_cast<size_t>(offset))
-                  .ValueAt(row_index));
+              expression_input->ColumnAt(static_cast<size_t>(off)).ValueAt(r));
           continue;
         }
       }
       if (!row) {
-        row = expression_input->RowAt(row_index);
+        row = expression_input->RowAt(r);
       }
-      StatusOr<Value> value =
-          named.expression->TryEvaluate(*row, augmented_schema_);
-      if (!value.HasValue()) {
-        destination->Reset();
-        FailWith(value.GetStatus());
-        return 0;
+      StatusOr<Value> val = expr->TryEvaluate(*row, augmented_schema_);
+      if (!val.HasValue()) {
+        return abort_row(val.GetStatus());
       }
-      result.push_back(value.MoveValue());
+      result.push_back(val.MoveValue());
     }
-    destination->Append(Row(std::move(result)), input.PositionAt(row_index));
+    destination->Append(Row(std::move(result)), input.PositionAt(r));
   }
   return destination->Size();
 }
@@ -715,30 +645,23 @@ void Projection::DumpHeader(std::ostream& o, int indent,
     }
   }
   const std::string pad = Indent(static_cast<size_t>(std::max(0, indent)));
-  auto write_pad = [&](bool first) {
-    if (!first || leading_indent) {
+  bool first_line = true;
+  auto write_line = [&](const auto&... args) {
+    if (!first_line || leading_indent) {
       o << pad;
     }
+    first_line = false;
+    (o << ... << args);
   };
-  bool first_line = true;
   if (case_count >= 2) {
-    write_pad(first_line);
-    first_line = false;
-    o << "ComputeScalar CASE uses=" << case_count << "\n";
+    write_line("ComputeScalar CASE uses=", case_count, "\n");
   } else if (!repeated_key.empty()) {
-    write_pad(first_line);
-    first_line = false;
     const TypeTag type = dump_cse_samples.at(repeated_key)->Type();
-    if (type == TypeTag::kCaseExp) {
-      o << "ComputeScalar CASE uses=" << dump_cse_counts.at(repeated_key)
-        << "\n";
-    } else {
-      o << "ComputeScalar slots=1 uses=" << dump_cse_counts.at(repeated_key)
-        << "\n";
-    }
+    write_line(type == TypeTag::kCaseExp ? "ComputeScalar CASE uses="
+                                         : "ComputeScalar slots=1 uses=",
+               dump_cse_counts.at(repeated_key), "\n");
   }
-  write_pad(first_line);
-  o << "Projection: [";
+  write_line("Projection: [");
   for (size_t i = 0; i < expressions_.size(); ++i) {
     if (0 < i) {
       o << ", ";

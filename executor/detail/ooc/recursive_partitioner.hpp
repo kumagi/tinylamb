@@ -28,9 +28,7 @@ struct PartitionLeaf {
   bool skew_fallback{false};
 };
 
-// RAII owner for a collection of PartitionLeaf segments produced by
-// RecursivePartitioner so aborted/early-exiting callers never leak spill
-// blocks.
+// RAII owner for PartitionLeaf segments from RecursivePartitioner.
 class PartitionLeafSet {
  public:
   explicit PartitionLeafSet(SpillStore* store = nullptr)
@@ -56,16 +54,7 @@ class PartitionLeafSet {
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 };
 
-// Grace-style recursive radix hash partitioner (`ooca-v2.md` §5.2, ADR 0005 /
-// ADR 0006):
-//
-// - Pure in-memory fast path when input fits within `memory_budget_bytes`.
-// - Spills directly across `F` radix buckets (`4 <= F <= 64`, dynamically
-//   bounded so `F * write_buf <= B_op / 2`).
-// - Uses MSB hash bits at depth `d`, recursing only on oversized buckets while
-//   immediately dropping consumed parent segments so blocks are recycled.
-// - Detects skewed buckets (< 20% shrink: `child_bytes > 0.80 * parent_bytes`)
-//   or `depth >= max_depth` and marks them `skew_fallback = true`.
+// Grace-style recursive radix hash partitioner (`ooca-v2.md` §5.2).
 class RecursivePartitioner {
  public:
   struct Options {
@@ -86,13 +75,8 @@ class RecursivePartitioner {
   RecursivePartitioner(RecursivePartitioner&&) = delete;
   RecursivePartitioner& operator=(RecursivePartitioner&&) = delete;
 
-  // Chooses fanout bits in [2..6] (F = 4..64) and per-writer buffer size so
-  // `F * writer_buf_bytes <= budget / 2`.
   [[nodiscard]] static uint32_t ComputeFanoutBits(
       size_t budget_bytes, size_t* writer_buf_bytes_out) noexcept;
-
-  // Extracts bucket index using MSB radix bits at recursion depth `depth` or
-  // explicit cumulative bit offset `bit_offset`.
   [[nodiscard]] static uint32_t RadixBucket(uint64_t hash, uint32_t depth,
                                             uint32_t fanout_bits) noexcept;
   [[nodiscard]] static uint32_t RadixBucketAtOffset(
@@ -101,15 +85,7 @@ class RecursivePartitioner {
   [[nodiscard]] Status AddRow(const Row& row);
   [[nodiscard]] Status AddRow(Row&& row);
   [[nodiscard]] Status AddChunk(const DataChunk& chunk);
-
-  // Completes partitioning and recursively splits any bucket larger than
-  // `memory_budget_bytes` (unless skew fallback applies). An error leaves
-  // result_out unchanged and allows retrying Finalize or calling Reset.
-  // Input is closed once finalization starts.
   [[nodiscard]] Status Finalize(PartitionLeafSet* result_out);
-
-  // Reads all rows from a single leaf (either in-memory or spilled segment)
-  // via a single bounded block reader.
   [[nodiscard]] static Status ReadLeafRows(
       SpillStore* store, const PartitionLeaf& leaf,
       const std::function<Status(Row&&)>& on_row,
@@ -164,8 +140,7 @@ class RecursivePartitioner {
                                         size_t writer_buf,
                                         bool flush_writer_if_unreserved);
   [[nodiscard]] Status TransitionToSpill();
-  // hash_fn_ is a caller-supplied std::function and may throw; the Status
-  // boundary requires translating any exception instead of letting it escape.
+  // hash_fn_ may throw; translate exceptions at the Status boundary.
   [[nodiscard]] StatusOr<uint64_t> HashRow(const Row& row);
   [[nodiscard]] Status SplitOversizedPartition(
       const PendingPartition& part, uint32_t fanout_bits, size_t writer_buf,

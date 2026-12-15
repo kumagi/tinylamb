@@ -364,11 +364,6 @@ struct ExecutionRuntime {
   double search_index_posting_ms{0}, search_index_fetch_ms{0};
   size_t scan_rows{0}, scan_output_rows{0};
   size_t scan_values_decoded{0}, scan_values_available{0}, relation_spills{0};
-  struct ScopedExtraTableRf {
-    std::string table_name, source_alias, column_name;
-    std::shared_ptr<const RuntimeFilterGroup> group;
-  };
-  std::vector<ScopedExtraTableRf> scoped_extra_table_rfs;
   std::vector<std::shared_ptr<const void>> retained_scan_stores;
   size_t inner_hash_build_rows{0}, inner_hash_index_estimate_bytes{0};
   size_t inner_hash_left_builds{0}, inner_hash_spilled_probe_rows{0};
@@ -450,13 +445,10 @@ std::optional<ScanRuntimeFilter> CorrelationDomainFilter(
     const ColumnName& outer_column, const std::vector<slot_t>& projection,
     const ExecutionRuntime& runtime);
 
-struct GroupedOutputSink;
 StatusOr<Relation> ExecuteQuery(TransactionContext& context,
                                 const SelectStatement& statement,
                                 const Scope* outer,
-                                const CteMap& inherited_ctes,
-                                GroupedOutputSink* output_sink = nullptr,
-                                bool columnar_output = false);
+                                const CteMap& inherited_ctes);
 StatusOr<Relation> ExecuteRecursiveCte(
     TransactionContext& context, const std::string& name,
     const SelectStatement& body, const Scope* outer,

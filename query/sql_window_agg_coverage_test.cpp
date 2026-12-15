@@ -26,7 +26,6 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/data_chunk.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/relational_sort_limit.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -1570,7 +1569,7 @@ class DirectWinCov : public ::testing::Test {
   static StatusOr<std::vector<Value>> ApplyOverStrings(
       TransactionContext& context,
       const std::shared_ptr<WindowFunctionCallExpression>& window,
-      const std::vector<Value>& values, bool columnar = false) {
+      const std::vector<Value>& values) {
     SelectStatement statement({NamedExpression("w", Expression(window))}, {},
                               nullptr);
     relational_detail::Relation input;
@@ -1580,16 +1579,7 @@ class DirectWinCov : public ::testing::Test {
     for (const Value& value : values) {
       rows.emplace_back(Row({value}));
     }
-    if (columnar) {
-      auto table =
-          relational_detail::BuildColumnarTableFromRows(input.schema, rows);
-      if (!table.HasValue()) {
-        return table.GetStatus();
-      }
-      input.SetColumnarTable(table.MoveValue(), true);
-    } else {
-      input.rows = std::move(rows);
-    }
+    input.rows = std::move(rows);
     auto windowed = relational_detail::ApplyWindows(
         context, statement, std::move(input), nullptr, {});
     if (!windowed.HasValue()) {
@@ -1651,19 +1641,16 @@ TEST_F(DirectWinCov, WindowStringOrderUsesEnumRanks) {
   const std::vector<Value> values{Value("TESTENUM!"), Value("TESTENUM0"),
                                   Value("TESTENUM!"), Value("TESTENUMNEGATIVE"),
                                   Value()};
-  for (bool columnar : {false, true}) {
-    SCOPED_TRACE(columnar);
-    rank->order_by = {TermOnV(true)};
-    auto asc = ApplyOverStrings(*context_, rank, values, columnar);
-    ASSERT_TRUE(asc.HasValue()) << asc.GetStatus();
-    EXPECT_EQ(asc.Value(), (std::vector<Value>{Value(4), Value(3), Value(4),
-                                               Value(2), Value(1)}));
-    rank->order_by = {TermOnV(false)};
-    auto desc = ApplyOverStrings(*context_, rank, values, columnar);
-    ASSERT_TRUE(desc.HasValue()) << desc.GetStatus();
-    EXPECT_EQ(desc.Value(), (std::vector<Value>{Value(1), Value(3), Value(1),
-                                                Value(4), Value(5)}));
-  }
+  rank->order_by = {TermOnV(true)};
+  auto asc = ApplyOverStrings(*context_, rank, values);
+  ASSERT_TRUE(asc.HasValue()) << asc.GetStatus();
+  EXPECT_EQ(asc.Value(), (std::vector<Value>{Value(4), Value(3), Value(4),
+                                             Value(2), Value(1)}));
+  rank->order_by = {TermOnV(false)};
+  auto desc = ApplyOverStrings(*context_, rank, values);
+  ASSERT_TRUE(desc.HasValue()) << desc.GetStatus();
+  EXPECT_EQ(desc.Value(), (std::vector<Value>{Value(1), Value(3), Value(1),
+                                              Value(4), Value(5)}));
 }
 
 TEST_F(DirectWinCov, GroupsFramesWithEveryBoundKind) {

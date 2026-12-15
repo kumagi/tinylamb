@@ -24,7 +24,6 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/data_chunk.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/detail/disjunctive_join_branches.hpp"
 #include "executor/detail/explain_format.hpp"
 #include "executor/detail/expression_eval.hpp"
@@ -123,178 +122,7 @@ TEST(ExecutorDetailDirectPart5Test, TimestampVariantsBypassPlainHash) {
   EXPECT_TRUE(PlainHashableVarChar(Value("regular")));
 }
 
-TEST(ExecutorDetailDirectPart5Test, ColumnarSliceAppendValueAndStructCoverage) {
-  using relational_detail::ChunkGatherIndex;
-  using relational_detail::ChunkStringArena;
-  using relational_detail::ColumnarChunk;
-  using relational_detail::ColumnarColumn;
-  using relational_detail::ColumnarTable;
-  using relational_detail::MaterializeColumnarTableToRows;
-  using relational_detail::SliceColumnarTable;
-
-  ChunkStringArena arena;
-
-  {
-    ColumnarColumn col_const;
-    col_const.SetConstantInt(ValueType::kInt64, false, 7, 1);
-    col_const.AppendValue(Value(int64_t{7}), &arena, 1);
-    col_const.AppendValue(Value(int64_t{9}), &arena, 2);
-    EXPECT_EQ(col_const.encoding, ColumnarColumn::Encoding::kFlat);
-
-    ColumnarColumn col_null_up;
-    col_null_up.Init(ValueType::kNull, false, false, 0);
-    col_null_up.AppendValue(Value(), &arena, 0);
-    col_null_up.AppendValue(Value::DateFromDays(19797), &arena, 1);
-    col_null_up.AppendValue(Value("wrong_type"), &arena, 2);
-    EXPECT_FALSE(col_null_up.is_uniform);
-
-    auto make_u64 = [](int64_t x) {
-      Value v(x);
-      v.SetUnsigned();
-      return v;
-    };
-    ColumnarColumn col_u_up;
-    col_u_up.Init(ValueType::kNull, false, false, 0);
-    col_u_up.AppendValue(make_u64(11), &arena, 0);
-    col_u_up.AppendValue(Value(), &arena, 1);
-    col_u_up.AppendValue(make_u64(22), &arena, 2);
-    col_u_up.AppendValue(Value(int64_t{-1}), &arena, 3);
-    EXPECT_FALSE(col_u_up.is_uniform);
-
-    ColumnarColumn col_d_up;
-    col_d_up.Init(ValueType::kNull, false, false, 0);
-    col_d_up.AppendValue(Value(1.5), &arena, 0);
-    col_d_up.AppendNull(1);
-    col_d_up.AppendValue(Value(2.5), &arena, 2);
-    EXPECT_TRUE(col_d_up.has_null);
-
-    ColumnarColumn col_s_up;
-    col_s_up.Init(ValueType::kNull, false, false, 0);
-    col_s_up.AppendValue(Value("abc"), &arena, 0);
-    col_s_up.AppendNull(1);
-    col_s_up.AppendValue(Value(), &arena, 2);
-    col_s_up.AppendValue(Value("def"), &arena, 3);
-    EXPECT_EQ(col_s_up.strings.size(), 4U);
-
-    ColumnarColumn col_cnull;
-    col_cnull.SetConstantNull(ValueType::kInt64, false, false, 1);
-    col_cnull.AppendNull(1);
-    col_cnull.AppendValue(Value(), &arena, 2);
-    col_cnull.AppendValue(Value(int64_t{4}), &arena, 3);
-    EXPECT_EQ(col_cnull.encoding, ColumnarColumn::Encoding::kFlat);
-
-    ColumnarColumn col_cdbl;
-    col_cdbl.SetConstantDouble(3.25, 1);
-    col_cdbl.AppendValue(Value(3.25), &arena, 1);
-    col_cdbl.AppendNull(2);
-    EXPECT_EQ(col_cdbl.doubles.size(), 3U);
-
-    ColumnarColumn col_cstr;
-    col_cstr.SetConstantString("same", false, 1);
-    col_cstr.AppendValue(Value("same"), &arena, 1);
-    col_cstr.AppendValue(Value("other"), &arena, 2);
-    EXPECT_EQ(col_cstr.strings.size(), 3U);
-
-    ColumnarColumn sub_non_uniform_src;
-    sub_non_uniform_src.Init(ValueType::kInt64, false, false, 0);
-    sub_non_uniform_src.is_uniform = false;
-    sub_non_uniform_src.fallback = {Value("hello_world"), Value(), Value("hi")};
-    ColumnarColumn sub_dst;
-    sub_dst.Init(ValueType::kNull, false, false, 0);
-    EXPECT_TRUE(sub_dst.AppendSubstringFrom(sub_non_uniform_src, 0, nullptr, 3,
-                                            1, 5, true, 0));
-    ColumnarColumn sub_bad_src;
-    sub_bad_src.Init(ValueType::kInt64, false, false, 0);
-    sub_bad_src.is_uniform = false;
-    sub_bad_src.fallback = {Value(int64_t{99})};
-    EXPECT_FALSE(sub_dst.AppendSubstringFrom(sub_bad_src, 0, nullptr, 1, 1, 1,
-                                             false, 3));
-  }
-
-  {
-    auto src_tbl = std::make_shared<ColumnarTable>();
-    ColumnarChunk src_ch;
-    src_ch.rows = 8;
-    ColumnarColumn src_c;
-    src_c.Init(ValueType::kInt64, false, false, 8);
-    for (int64_t i = 0; i < 8; ++i) {
-      src_c.ints.push_back(i * 10);
-    }
-    src_ch.columns.push_back(std::move(src_c));
-    src_tbl->AppendChunk(std::move(src_ch));
-
-    auto owner = std::make_shared<std::vector<uint8_t>>(8, 0);
-    for (size_t i = 0; i < 8; ++i) {
-      (*owner)[i] = static_cast<uint8_t>(i);
-    }
-    auto nulls_owner = std::make_shared<std::vector<uint8_t>>(8, 0);
-    (*nulls_owner)[3] = 1;
-
-    auto dict = std::make_shared<LSTableColumnDictionary>();
-    dict->active = true;
-    dict->value_type = ValueType::kVarChar;
-    for (size_t i = 0; i < 8; ++i) {
-      dict->entries.push_back("d_" + std::to_string(i));
-    }
-
-    auto gi_valid = std::make_shared<ChunkGatherIndex>();
-    gi_valid->source_table = src_tbl;
-    gi_valid->has_null = true;
-    for (uint32_t i = 0; i < 8; ++i) {
-      gi_valid->src_chunks.push_back(0);
-      gi_valid->src_rows.push_back(i == 4 ? ChunkGatherIndex::kNullRow : i);
-    }
-
-    auto gi_short = std::make_shared<ChunkGatherIndex>();
-    gi_short->source_table = src_tbl;
-    gi_short->src_chunks = {0, 0};
-    gi_short->src_rows = {0, 1};
-
-    ColumnarChunk mixed;
-    mixed.rows = 8;
-    ColumnarColumn kc;
-    kc.SetConstantInt(ValueType::kInt64, false, 42, 8);
-    ColumnarColumn kfor;
-    kfor.SetBorrowedFrameOfReference(owner, ValueType::kInt64, false, 1, 100,
-                                     owner->data(), true, nulls_owner->data(),
-                                     8);
-    ColumnarColumn kdict;
-    kdict.SetBorrowedNarrowDict(dict.get(), dict, ValueType::kVarChar, false,
-                                false, true, owner->data(), nulls_owner->data(),
-                                8);
-    ColumnarColumn kg_ok;
-    kg_ok.SetGathered(gi_valid, 0, ValueType::kInt64, false, false, true, true);
-    ColumnarColumn kg_short;
-    kg_short.SetGathered(gi_short, 0, ValueType::kInt64, false, false, true,
-                         false);
-    ColumnarColumn kflat;
-    kflat.Init(ValueType::kInt64, false, false, 8);
-    for (int64_t i = 0; i < 8; ++i) {
-      kflat.ints.push_back(i);
-    }
-    mixed.columns.push_back(std::move(kc));
-    mixed.columns.push_back(std::move(kfor));
-    mixed.columns.push_back(std::move(kdict));
-    mixed.columns.push_back(std::move(kg_ok));
-    mixed.columns.push_back(std::move(kg_short));
-    mixed.columns.push_back(std::move(kflat));
-
-    auto tbl = std::make_shared<ColumnarTable>();
-    tbl->AppendChunk(std::move(mixed));
-    auto sliced = SliceColumnarTable(*tbl, 2, 4);
-    EXPECT_EQ(sliced->total_rows, 4U);
-    Schema sc(
-        "m",
-        {Column("c0", ValueType::kInt64), Column("c1", ValueType::kInt64),
-         Column("c2", ValueType::kVarChar), Column("c3", ValueType::kInt64),
-         Column("c4", ValueType::kInt64), Column("c5", ValueType::kInt64)});
-    std::vector<Row> mat_rows;
-    bool uniform_ok = false;
-    ASSERT_SUCCESS(
-        MaterializeColumnarTableToRows(*sliced, sc, &mat_rows, &uniform_ok));
-    EXPECT_EQ(mat_rows.size(), 4U);
-  }
-
+TEST(ExecutorDetailDirectPart5Test, StructAndGetFieldCoverage) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("p5_struct_" + RandomString()));
   TransactionContext ctx = db->BeginContext();
@@ -749,46 +577,23 @@ TEST(ExecutorDetailDirectPart5Test,
   ASSERT_SUCCESS(ro.PreCommit());
 }
 
-TEST(ExecutorDetailDirectPart5Test,
-     ColumnarJoinSrcIntLeafWindowAndSorterSingleRowSpillCoverage) {
+TEST(ExecutorDetailDirectPart5Test, RowWindowAndSorterSingleRowSpillCoverage) {
   using relational_detail::ApplyWindows;
-  using relational_detail::ColumnarChunk;
-  using relational_detail::ColumnarColumn;
-  using relational_detail::ColumnarTable;
   using relational_detail::Relation;
 
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("p5_colw_" + RandomString()));
   TransactionContext ro = db->BeginContext();
 
-  // ApplyWindows over ColumnarTable without LIMIT/OFFSET covering
-  // TryComputeFlatColumnarWindow (has_order, !has_order, kRows, kPeer,
-  // kWholePartition, kNull arg).
   {
-    auto make_win_col = [&]() {
-      auto tbl = std::make_shared<ColumnarTable>();
-      ColumnarChunk ch;
-      ch.rows = 60;
-      ColumnarColumn cp;
-      cp.Init(ValueType::kInt64, false, false, 60);
-      ColumnarColumn ck;
-      ck.Init(ValueType::kInt64, false, false, 60);
-      ColumnarColumn cv;
-      cv.Init(ValueType::kInt64, false, false, 60);
-      ColumnarColumn cn;
-      cn.SetConstantNull(ValueType::kNull, false, false, 60);
-      for (int64_t i = 0; i < 60; ++i) {
-        cp.ints.push_back(i % 4);
-        ck.ints.push_back(i / 2);
-        cv.ints.push_back(i * 3);
-      }
-      ch.columns = {std::move(cp), std::move(ck), std::move(cv), std::move(cn)};
-      tbl->AppendChunk(std::move(ch));
+    auto make_win_rel = [&]() {
       Relation r(ro.execution_runtime());
       r.schema = Schema(
           "w", {Column("p", ValueType::kInt64), Column("k", ValueType::kInt64),
                 Column("v", ValueType::kInt64), Column("n", ValueType::kNull)});
-      r.SetColumnarTable(std::move(tbl), false);
+      for (int64_t i = 0; i < 60; ++i) {
+        r.AddRow(Row({Value(i % 4), Value(i / 2), Value(i * 3), Value()}));
+      }
       return r;
     };
 
@@ -807,31 +612,10 @@ TEST(ExecutorDetailDirectPart5Test,
              "FROM w",
          }) {
       auto ws = ParseSelectStmt(sql);
-      auto res = ApplyWindows(ro, *ws, make_win_col(), nullptr, {}, true);
+      auto res = ApplyWindows(ro, *ws, make_win_rel(), nullptr, {}, true);
       ASSERT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
       EXPECT_EQ(res.Value().input.TotalRows(), 60U);
     }
-  }
-
-  // Reject ragged flat input before the parallel window copy.
-  {
-    auto table = std::make_shared<ColumnarTable>();
-    for (size_t n : {2U, 1U}) {
-      ColumnarChunk ch;
-      ch.rows = 2;
-      ch.columns.resize(1);
-      ch.columns[0].Init(ValueType::kInt64, false, false, 2);
-      ch.columns[0].ints.assign(n, 1);
-      table->AppendChunk(std::move(ch));
-    }
-    Relation input(ro.execution_runtime());
-    input.schema = Schema("w", {Column("k", ValueType::kInt64)});
-    input.SetColumnarTable(std::move(table), false);
-    auto stmt = ParseSelectStmt("SELECT ROW_NUMBER() OVER (ORDER BY k) FROM w");
-
-    auto result = ApplyWindows(ro, *stmt, std::move(input), nullptr, {}, true);
-
-    EXPECT_EQ(result.GetStatus(), Status::kCorrupt);
   }
 
   // 3. ExternalSorter::AddRow single-row > budget spill & no-SpillStore error.
@@ -867,10 +651,6 @@ TEST(ExecutorDetailDirectPart5Test,
 TEST(ExecutorDetailDirectPart5Test,
      WindowPrefixModesJsonArrayGetFieldAndUnmatchedLeftJoinRegression) {
   using relational_detail::ApplyWindows;
-  using relational_detail::ChunkStringArena;
-  using relational_detail::ColumnarChunk;
-  using relational_detail::ColumnarColumn;
-  using relational_detail::ColumnarTable;
   using relational_detail::Relation;
   using relational_detail::Scope;
   using relational_detail::TryEvaluateFunction;
@@ -915,61 +695,6 @@ TEST(ExecutorDetailDirectPart5Test,
                                                Value(i / 2), iv, dv, dt, sv});
     }
     return rel;
-  };
-
-  auto make_prefix_col = [&](bool make_non_uniform) {
-    auto tbl = std::make_shared<ColumnarTable>();
-    ColumnarChunk ch;
-    ch.rows = 24;
-    ColumnarColumn cid;
-    cid.Init(ValueType::kInt64, false, false, 24);
-    ColumnarColumn cp;
-    cp.Init(ValueType::kInt64, false, false, 24);
-    ColumnarColumn ck;
-    ck.Init(ValueType::kInt64, false, false, 24);
-    ColumnarColumn civ;
-    civ.Init(ValueType::kInt64, false, true, 24);
-    civ.has_null = true;
-    ColumnarColumn cdv;
-    cdv.Init(ValueType::kDouble, false, true, 24);
-    cdv.has_null = true;
-    ColumnarColumn cdt;
-    cdt.Init(ValueType::kDate, false, true, 24);
-    cdt.has_null = true;
-    ColumnarColumn csv;
-    csv.Init(ValueType::kVarChar, false, true, 24);
-    csv.has_null = true;
-    ChunkStringArena* arena = csv.EnsureLocalArena();
-    for (int64_t i = 0; i < 24; ++i) {
-      cid.ints.push_back(i);
-      cp.ints.push_back(i % 3);
-      ck.ints.push_back(i / 2);
-      const bool iv_null = (i % 5 == 0);
-      civ.nulls.push_back(iv_null ? 1U : 0U);
-      civ.ints.push_back(iv_null ? 0 : (i + 1) * 3);
-      const bool dv_null = (i % 6 == 0);
-      cdv.nulls.push_back(dv_null ? 1U : 0U);
-      cdv.doubles.push_back(
-          dv_null ? 0.0
-                  : (i == 7 ? std::numeric_limits<double>::quiet_NaN()
-                            : static_cast<double>(i + 1) * 1.25));
-      const bool dt_null = (i % 7 == 0);
-      cdt.nulls.push_back(dt_null ? 1U : 0U);
-      cdt.ints.push_back(dt_null ? 0 : (19723 + i));
-      const bool sv_null = (i % 8 == 0);
-      csv.nulls.push_back(sv_null ? 1U : 0U);
-      csv.strings.push_back(sv_null
-                                ? std::string_view()
-                                : arena->Store("s_" + std::to_string(24 - i)));
-    }
-    ch.columns = {std::move(cid), std::move(cp),  std::move(ck), std::move(civ),
-                  std::move(cdv), std::move(cdt), std::move(csv)};
-    tbl->AppendChunk(std::move(ch));
-    Relation r(ro.execution_runtime());
-    r.schema = wschema;
-    r.SetColumnarTable(std::move(tbl), false);
-    r.uniform_cell_types = !make_non_uniform;
-    return r;
   };
 
   for (std::string_view sql : {
@@ -1038,16 +763,6 @@ TEST(ExecutorDetailDirectPart5Test,
         ApplyWindows(ro, *ws, make_prefix_rel(true, false), nullptr, {}, false);
     ASSERT_TRUE(nu_res.HasValue()) << sql << ": " << nu_res.GetStatus();
     EXPECT_EQ(nu_res.Value().input.TotalRows(), 24U);
-
-    auto cu_res =
-        ApplyWindows(ro, *ws, make_prefix_col(false), nullptr, {}, false);
-    ASSERT_TRUE(cu_res.HasValue()) << sql << ": " << cu_res.GetStatus();
-    EXPECT_EQ(cu_res.Value().input.TotalRows(), 24U);
-
-    auto cnu_res =
-        ApplyWindows(ro, *ws, make_prefix_col(true), nullptr, {}, false);
-    ASSERT_TRUE(cnu_res.HasValue()) << sql << ": " << cnu_res.GetStatus();
-    EXPECT_EQ(cnu_res.Value().input.TotalRows(), 24U);
   }
 
   // INT64 SUM overflow in prefix fast path.
@@ -1279,11 +994,6 @@ TEST(ExecutorDetailDirectPart5Test,
 
 TEST(ExecutorDetailDirectPart5Test,
      ParallelRowJoinTemplatesLargeColumnarWindowAndDisjunctiveScanCoverage) {
-  using relational_detail::ApplyWindows;
-  using relational_detail::ChunkStringArena;
-  using relational_detail::ColumnarChunk;
-  using relational_detail::ColumnarColumn;
-  using relational_detail::ColumnarTable;
   using relational_detail::InnerJoin;
   using relational_detail::Join;
   using relational_detail::Relation;
@@ -1394,60 +1104,6 @@ TEST(ExecutorDetailDirectPart5Test,
     auto inn = InnerJoin(ro, make_fixed(l_fixed, 16400, 0),
                          make_fixed(r_fixed, 8250, 0), {eq_fixed}, nullptr, {});
     ASSERT_TRUE(inn.HasValue()) << inn.GetStatus();
-  }
-
-  // 2. Large ColumnarTable (>= 8192 rows) with NULLs + sparse partitions +
-  //    DOUBLE ORDER BY for TryComputeFlatColumnarWindows.
-  {
-    auto tbl = std::make_shared<ColumnarTable>();
-    constexpr size_t kN = 8250;
-    ColumnarChunk ch;
-    ch.rows = kN;
-    ColumnarColumn cp;
-    cp.Init(ValueType::kInt64, false, true, kN);
-    cp.has_null = true;
-    ColumnarColumn ck;
-    ck.Init(ValueType::kInt64, false, true, kN);
-    ck.has_null = true;
-    ColumnarColumn cdv;
-    cdv.Init(ValueType::kDouble, false, false, kN);
-    ColumnarColumn cv;
-    cv.Init(ValueType::kInt64, false, false, kN);
-    for (size_t i = 0; i < kN; ++i) {
-      const bool p_null = (i % 101 == 0);
-      cp.nulls.push_back(p_null ? 1U : 0U);
-      cp.ints.push_back(p_null ? 0 : static_cast<int64_t>(i % 16) * 50000);
-      const bool k_null = (i % 137 == 0);
-      ck.nulls.push_back(k_null ? 1U : 0U);
-      ck.ints.push_back(k_null ? 0 : static_cast<int64_t>(i / 3));
-      cdv.doubles.push_back(static_cast<double>(kN - i) * 0.25);
-      cv.ints.push_back(static_cast<int64_t>(i));
-    }
-    ch.columns = {std::move(cp), std::move(ck), std::move(cdv), std::move(cv)};
-    tbl->AppendChunk(std::move(ch));
-    Schema wsc(
-        "w",
-        {Column("p", ValueType::kInt64), Column("k", ValueType::kInt64),
-         Column("dv", ValueType::kDouble), Column("v", ValueType::kInt64)});
-
-    auto make_col_rel = [&]() {
-      Relation r(ro.execution_runtime());
-      r.schema = wsc;
-      r.SetColumnarTable(tbl, false);
-      return r;
-    };
-
-    for (std::string_view sql : {
-             "SELECT ROW_NUMBER() OVER (PARTITION BY p) FROM w",
-             "SELECT ROW_NUMBER() OVER (PARTITION BY p ORDER BY dv DESC) "
-             "FROM w",
-             "SELECT RANK() OVER (PARTITION BY p ORDER BY k) FROM w",
-         }) {
-      auto ws = ParseSelectStmt(sql);
-      auto wres = ApplyWindows(ro, *ws, make_col_rel(), nullptr, {}, false);
-      ASSERT_TRUE(wres.HasValue()) << sql << ": " << wres.GetStatus();
-      EXPECT_EQ(wres.Value().input.TotalRows(), kN);
-    }
   }
 
   ASSERT_SUCCESS(ro.PreCommit());
@@ -2005,11 +1661,8 @@ TEST(ExecutorDetailDirectPart5Test,
   ASSERT_SUCCESS(ro.PreCommit());
 }
 
-TEST(ExecutorDetailDirectPart5Test,
-     DecodeAndFilterBlockStagesAndWindowColumnarExtremumCoverage) {
+TEST(ExecutorDetailDirectPart5Test, WindowRowExtremumCoverage) {
   using relational_detail::ApplyWindows;
-  using relational_detail::ColumnarChunk;
-  using relational_detail::ColumnarTable;
   using relational_detail::Relation;
 
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
@@ -2021,40 +1674,15 @@ TEST(ExecutorDetailDirectPart5Test,
                Column("dn", ValueType::kDouble)});
     Relation rel(ro.execution_runtime());
     rel.schema = ws;
-    auto ctab = std::make_shared<ColumnarTable>();
-    for (int base = 0; base < 8250; base += 2048) {
-      const size_t n = static_cast<size_t>(std::min(2048, 8250 - base));
-      ColumnarChunk ch;
-      ch.InitFromSchema(ws, n);
-      ch.rows = n;
-      ch.columns[0].ints.resize(n);
-      ch.columns[1].ints.resize(n);
-      ch.columns[1].nulls.resize(n, 0);
-      ch.columns[1].has_null = true;
-      ch.columns[2].doubles.resize(n);
-      ch.columns[2].nulls.resize(n, 0);
-      ch.columns[2].has_null = true;
-      for (size_t r = 0; r < n; ++r) {
-        const int64_t idx = base + static_cast<int64_t>(r);
-        ch.columns[0].ints[r] = idx % 7;
-        if (idx % 13 == 0) {
-          ch.columns[1].nulls[r] = 1;
-          ch.columns[1].ints[r] = 0;
-        } else {
-          ch.columns[1].ints[r] = idx * 10;
-        }
-        if (idx % 11 == 0) {
-          ch.columns[2].nulls[r] = 1;
-          ch.columns[2].doubles[r] = 0.0;
-        } else if (idx % 53 == 0) {
-          ch.columns[2].doubles[r] = std::numeric_limits<double>::quiet_NaN();
-        } else {
-          ch.columns[2].doubles[r] = static_cast<double>(idx % 97) * 0.5;
-        }
-      }
-      ctab->AppendChunk(std::move(ch));
+    for (int64_t idx = 0; idx < 256; ++idx) {
+      const Value an = idx % 13 == 0 ? Value() : Value(idx * 10);
+      const Value dn =
+          idx % 11 == 0
+              ? Value()
+              : (idx % 53 == 0 ? Value(std::numeric_limits<double>::quiet_NaN())
+                               : Value(static_cast<double>(idx % 97) * 0.5));
+      rel.AddRow(Row({Value(idx % 7), an, dn}));
     }
-    rel.SetColumnarTable(std::move(ctab), true);
 
     std::vector<NamedExpression> items;
     const auto make_wp = [&](std::string fn, const char* col, const char* nm) {
@@ -2072,7 +1700,7 @@ TEST(ExecutorDetailDirectPart5Test,
     win_stmt.SetSelectList(std::move(items));
     auto out = ApplyWindows(ro, win_stmt, std::move(rel), nullptr, {}, false);
     ASSERT_TRUE(out.HasValue()) << out.GetStatus();
-    EXPECT_EQ(out.Value().input.TotalRows(), 8250U);
+    EXPECT_EQ(out.Value().input.TotalRows(), 256U);
   }
   ASSERT_SUCCESS(ro.PreCommit());
 }
@@ -2142,124 +1770,8 @@ TEST(ExecutorDetailDirectPart5Test,
 }
 
 TEST(ExecutorDetailDirectPart5Test,
-     DirectFlatColumnarWindowAndTlcsStage1aCoverage) {
-  using relational_detail::ApplyWindows;
-  using relational_detail::ColumnarChunk;
-  using relational_detail::ColumnarTable;
-  using relational_detail::CteMap;
-  using relational_detail::Relation;
-  using relational_detail::WindowedInput;
-
-  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
-                        Database::Create("p5_wintlcs_" + RandomString()));
-  {
-    TransactionContext ro = db->BeginReadOnlyContext();
-    // Direct flat ColumnarTable window paths: sparse PARTITION BY keys
-    // (disables dense_part_agg -> hits run_partitioned_buckets<64>,
-    // <256>, Range ties, PrefixOp::kCount/kSum/kAvg, and unframed shards).
-    auto build_win_table = [](size_t rows, bool with_nulls) {
-      auto tab = std::make_shared<ColumnarTable>();
-      ColumnarChunk ch;
-      ch.rows = rows;
-      ch.columns.resize(4);
-      ch.columns[0].Init(ValueType::kInt64, false, false, 0);
-      ch.columns[1].Init(ValueType::kInt64, false, false, 0);
-      ch.columns[2].Init(ValueType::kInt64, false, false, 0);
-      ch.columns[3].Init(ValueType::kDouble, false, false, 0);
-      ch.columns[0].ints.resize(rows);
-      ch.columns[1].ints.resize(rows);
-      ch.columns[2].ints.resize(rows);
-      ch.columns[3].doubles.resize(rows);
-      if (with_nulls) {
-        for (size_t c = 0; c < 4; ++c) {
-          ch.columns[c].nulls.assign(rows, 0);
-          ch.columns[c].has_null = true;
-        }
-      }
-      for (size_t i = 0; i < rows; ++i) {
-        ch.columns[0].ints[i] =
-            static_cast<int64_t>((i * 100003ULL) % 50000000ULL);
-        ch.columns[1].ints[i] = static_cast<int64_t>(i / 3);
-        ch.columns[2].ints[i] = static_cast<int64_t>((i % 97) - 20);
-        ch.columns[3].doubles[i] = static_cast<double>(i % 71) * 1.25;
-        if (with_nulls) {
-          if (i % 19 == 0) {
-            ch.columns[0].nulls[i] = 1;
-          }
-          if (i % 23 == 0) {
-            ch.columns[1].nulls[i] = 1;
-          }
-          if (i % 29 == 0) {
-            ch.columns[2].nulls[i] = 1;
-          }
-          if (i % 31 == 0) {
-            ch.columns[3].nulls[i] = 1;
-          }
-        }
-      }
-      tab->AppendChunk(std::move(ch));
-      return tab;
-    };
-
-    const Schema win_schema(
-        "wt",
-        {Column("pk", ValueType::kInt64), Column("ord", ValueType::kInt64),
-         Column("iv", ValueType::kInt64), Column("dv", ValueType::kDouble)});
-
-    for (bool with_nulls : {false, true}) {
-      for (std::string_view sql : {
-               "SELECT COUNT(iv) OVER (PARTITION BY pk ORDER BY ord "
-               "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
-               "COUNT(dv) OVER (PARTITION BY pk ORDER BY ord "
-               "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
-               "SUM(dv) OVER (PARTITION BY pk ORDER BY ord "
-               "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
-               "AVG(dv) OVER (PARTITION BY pk ORDER BY ord "
-               "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
-               "AVG(iv) OVER (PARTITION BY pk ORDER BY ord "
-               "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM wt",
-               "SELECT SUM(iv) OVER (PARTITION BY pk), "
-               "AVG(iv) OVER (PARTITION BY pk), "
-               "MIN(iv) OVER (PARTITION BY pk), "
-               "MAX(iv) OVER (PARTITION BY pk), "
-               "SUM(dv) OVER (PARTITION BY pk), "
-               "AVG(dv) OVER (PARTITION BY pk), "
-               "COUNT(iv) OVER (PARTITION BY pk) FROM wt",
-           }) {
-        Relation in_rel(ro.execution_runtime());
-        in_rel.schema = win_schema;
-        in_rel.SetColumnarTable(build_win_table(4096, with_nulls), true);
-        auto stmt = ParseSelectStmt(sql);
-        ASSIGN_OR_ASSERT_FAIL(
-            WindowedInput, wres,
-            ApplyWindows(ro, *stmt, std::move(in_rel), nullptr, CteMap{}));
-        EXPECT_EQ(wres.input.TotalRows(), 4096U);
-      }
-    }
-
-    // Trigger >= 65536 row 256-bucket path.
-    {
-      Relation big_in(ro.execution_runtime());
-      big_in.schema = win_schema;
-      big_in.SetColumnarTable(build_win_table(65536, false), true);
-      auto stmt = ParseSelectStmt(
-          "SELECT SUM(iv) OVER (PARTITION BY pk ORDER BY ord "
-          "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM wt");
-      ASSIGN_OR_ASSERT_FAIL(
-          WindowedInput, wres,
-          ApplyWindows(ro, *stmt, std::move(big_in), nullptr, CteMap{}));
-      EXPECT_EQ(wres.input.TotalRows(), 65536U);
-    }
-
-    ASSERT_SUCCESS(ro.PreCommit());
-  }
-}
-
-TEST(ExecutorDetailDirectPart5Test,
      ParallelFilterEncodingsHybridJoinSortAndFusedPathsCoverage) {
   using relational_detail::ApplyOrderBy;
-  using relational_detail::ColumnarChunk;
-  using relational_detail::ColumnarTable;
   using relational_detail::CteMap;
   using relational_detail::HybridHashJoin;
   using relational_detail::Relation;
@@ -2335,31 +1847,20 @@ TEST(ExecutorDetailDirectPart5Test,
     }
   }
 
-  // 3. ApplyOrderBy direct columnar computed key LIMIT 5 and row LIMIT 1.
+  // 3. ApplyOrderBy row LIMIT 5 and LIMIT 1.
   {
     const Schema ssc(
         "s", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
-    auto tab = std::make_shared<ColumnarTable>();
-    ColumnarChunk ch;
-    ch.rows = 64;
-    ch.columns.resize(2);
-    ch.columns[0].Init(ValueType::kInt64, false, false, 0);
-    ch.columns[1].Init(ValueType::kInt64, false, false, 0);
-    ch.columns[0].ints.resize(64);
-    ch.columns[1].ints.resize(64);
-    for (size_t i = 0; i < 64; ++i) {
-      ch.columns[0].ints[i] = static_cast<int64_t>(i);
-      ch.columns[1].ints[i] = static_cast<int64_t>((63 - i) * 2);
+    Relation row_rel5(ro.execution_runtime());
+    row_rel5.schema = ssc;
+    for (int64_t i = 0; i < 64; ++i) {
+      row_rel5.AddRow(Row({Value(i), Value((63 - i) * 2)}));
     }
-    tab->AppendChunk(std::move(ch));
-    Relation col_rel(ro.execution_runtime());
-    col_rel.schema = ssc;
-    col_rel.SetColumnarTable(tab, true);
     auto stmt_top5 =
         ParseSelectStmt("SELECT a, b FROM s ORDER BY a + b DESC LIMIT 5");
     ASSERT_SUCCESS(
-        ApplyOrderBy(ro, *stmt_top5, &col_rel, nullptr, CteMap{}, true));
-    EXPECT_EQ(col_rel.TotalRows(), 5U);
+        ApplyOrderBy(ro, *stmt_top5, &row_rel5, nullptr, CteMap{}, true));
+    EXPECT_EQ(row_rel5.TotalRows(), 5U);
 
     Relation row_rel(ro.execution_runtime());
     row_rel.schema = ssc;
@@ -2831,8 +2332,6 @@ TEST(ExecutorDetailDirectPart5Test,
 TEST(ExecutorDetailDirectPart5Test,
      ExplainFormatWindowHaloFunctionAndSubqueryCoverage) {
   using relational_detail::ApplyWindows;
-  using relational_detail::ColumnarChunk;
-  using relational_detail::ColumnarTable;
   using relational_detail::CteMap;
   using relational_detail::Relation;
   using relational_detail::Scope;
@@ -3027,19 +2526,11 @@ TEST(ExecutorDetailDirectPart5Test,
   ASSERT_SUCCESS(ro.PreCommit());
 }
 
-TEST(ExecutorDetailDirectPart5Test,
-     ColumnarDictForJoinSliceAndLimitWithTiesCoverage) {
+TEST(ExecutorDetailDirectPart5Test, LimitWithTiesAndWindowHaloCoverage) {
   using relational_detail::ApplyOrderBy;
   using relational_detail::ApplyWindows;
-  using relational_detail::ColumnarChunk;
-  using relational_detail::ColumnarTable;
-  using relational_detail::CompiledColumnarProjection;
   using relational_detail::CteMap;
-  using relational_detail::Join;
-  using relational_detail::MaterializeColumnarTableToRows;
   using relational_detail::Relation;
-  using relational_detail::SliceColumnarTable;
-  using relational_detail::TryProjectColumnarTable;
   using relational_detail::WindowedInput;
 
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
@@ -3047,138 +2538,7 @@ TEST(ExecutorDetailDirectPart5Test,
   TransactionContext ro = db->BeginReadOnlyContext();
   CteMap empty_ctes;
 
-  // 1. Dictionary INT64 / DOUBLE (with & without nulls) + FrameOfReference
-  //    (widths 0, 1, 2, 4, 8) materialization, slice bytecode projection, and
-  //    columnar hash join.
-  {
-    auto i_dict = std::make_shared<LSTableColumnDictionary>();
-    i_dict->active = true;
-    i_dict->value_type = ValueType::kInt64;
-    i_dict->int_entries = {10, 20, 30, 40};
-
-    auto d_dict = std::make_shared<LSTableColumnDictionary>();
-    d_dict->active = true;
-    d_dict->value_type = ValueType::kDouble;
-    d_dict->double_entries = {1.5, 2.5, 3.5, 4.5};
-
-    auto dict_codes = std::make_shared<std::vector<uint8_t>>(64, 0);
-    auto dict_nulls = std::make_shared<std::vector<uint8_t>>(64, 0);
-    auto for1 = std::make_shared<std::vector<uint8_t>>(64, 0);
-    auto for2 = std::make_shared<std::vector<uint16_t>>(64, 0);
-    auto for4 = std::make_shared<std::vector<uint32_t>>(64, 0);
-    auto for8 = std::make_shared<std::vector<int64_t>>(64, 0);
-    for (size_t i = 0; i < 64; ++i) {
-      (*dict_codes)[i] = (i % 7 == 0) ? LSTableColumnDictionary::kNullCode
-                                      : static_cast<uint8_t>(i % 4);
-      (*dict_nulls)[i] = (i % 7 == 0) ? 1 : 0;
-      (*for1)[i] = static_cast<uint8_t>(i);
-      (*for2)[i] = static_cast<uint16_t>(i * 3);
-      (*for4)[i] = static_cast<uint32_t>(i * 5);
-      (*for8)[i] = static_cast<int64_t>(i * 7);
-    }
-
-    auto tab = std::make_shared<ColumnarTable>();
-    for (int pass = 0; pass < 2; ++pass) {
-      ColumnarChunk ch;
-      ch.rows = 64;
-      ch.columns.resize(8);
-      ch.columns[0].Init(ValueType::kInt64, false, false, 0);
-      ch.columns[0].ints.resize(64);
-      for (size_t i = 0; i < 64; ++i) {
-        ch.columns[0].ints[i] = static_cast<int64_t>(i % 16);
-      }
-      ch.columns[1].SetBorrowedNarrowDict(
-          i_dict.get(), dict_codes, ValueType::kInt64, false, false, pass == 1,
-          dict_codes->data(), pass == 1 ? dict_nulls->data() : nullptr, 64);
-      ch.columns[2].SetBorrowedNarrowDict(
-          d_dict.get(), dict_codes, ValueType::kDouble, false, false, pass == 1,
-          dict_codes->data(), pass == 1 ? dict_nulls->data() : nullptr, 64);
-      ch.columns[3].SetBorrowedFrameOfReference(for1, ValueType::kInt64, false,
-                                                0, 77, for1->data(), false,
-                                                nullptr, 64);
-      ch.columns[4].SetBorrowedFrameOfReference(for1, ValueType::kInt64, false,
-                                                1, 100, for1->data(), false,
-                                                nullptr, 64);
-      ch.columns[5].SetBorrowedFrameOfReference(
-          for2, ValueType::kInt64, false, 2, 200,
-          reinterpret_cast<const uint8_t*>(for2->data()), false, nullptr, 64);
-      ch.columns[6].SetBorrowedFrameOfReference(
-          for4, ValueType::kInt64, false, 4, 300,
-          reinterpret_cast<const uint8_t*>(for4->data()), false, nullptr, 64);
-      ch.columns[7].SetBorrowedFrameOfReference(
-          for8, ValueType::kInt64, false, 8, 400,
-          reinterpret_cast<const uint8_t*>(for8->data()), false, nullptr, 64);
-      tab->AppendChunk(std::move(ch));
-    }
-
-    const Schema sc(
-        "ct",
-        {Column("k", ValueType::kInt64), Column("di", ValueType::kInt64),
-         Column("dd", ValueType::kDouble), Column("f0", ValueType::kInt64),
-         Column("f1", ValueType::kInt64), Column("f2", ValueType::kInt64),
-         Column("f4", ValueType::kInt64), Column("f8", ValueType::kInt64)});
-
-    // MaterializeColumnarTableToRows (hits dict kInt64/kDouble & FoR 0..8).
-    std::vector<Row> mat_rows;
-    bool uniform_ok = false;
-    ASSERT_SUCCESS(
-        MaterializeColumnarTableToRows(*tab, sc, &mat_rows, &uniform_ok));
-    EXPECT_EQ(mat_rows.size(), 128U);
-
-    // SliceColumnarTable + CompiledColumnarProjection bytecode (!full_chunk).
-    auto sliced = SliceColumnarTable(*tab, 5, 90);
-    const Schema out_sc(
-        "out", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64),
-                Column("z", ValueType::kDouble)});
-    auto plan = CompiledColumnarProjection::Compile(
-        {BinaryExpressionExp(ColumnValueExp("f1"), BinaryOperation::kAdd,
-                             ColumnValueExp("f2")),
-         BinaryExpressionExp(ColumnValueExp("di"), BinaryOperation::kAdd,
-                             ConstantValueExp(Value(int64_t{1}))),
-         BinaryExpressionExp(ColumnValueExp("dd"), BinaryOperation::kMultiply,
-                             ConstantValueExp(Value(2.0)))},
-        sc, out_sc);
-    auto proj_tab_or = TryProjectColumnarTable(plan, *sliced);
-    ASSERT_SUCCESS(proj_tab_or.GetStatus());
-    const auto& proj_tab = proj_tab_or.Value();
-    EXPECT_TRUE(proj_tab.has_value());
-
-    // Columnar hash join carrying FoR & Dict payload columns.
-    const Schema dsc("cd", {Column("dk", ValueType::kInt64),
-                            Column("dv", ValueType::kInt64)});
-    auto dtab = std::make_shared<ColumnarTable>();
-    {
-      ColumnarChunk dch;
-      dch.rows = 16;
-      dch.columns.resize(2);
-      dch.columns[0].Init(ValueType::kInt64, false, false, 0);
-      dch.columns[0].ints.resize(16);
-      for (size_t i = 0; i < 16; ++i) {
-        dch.columns[0].ints[i] = static_cast<int64_t>(i);
-      }
-      dch.columns[1].SetBorrowedFrameOfReference(
-          for2, ValueType::kInt64, false, 2, 10,
-          reinterpret_cast<const uint8_t*>(for2->data()), false, nullptr, 16);
-      dtab->AppendChunk(std::move(dch));
-    }
-
-    Relation lrel(ro.execution_runtime());
-    lrel.schema = sc;
-    lrel.SetColumnarTable(tab, true);
-    Relation rrel(ro.execution_runtime());
-    rrel.schema = dsc;
-    rrel.SetColumnarTable(dtab, true);
-    Expression cond = BinaryExpressionExp(
-        ColumnValueExp(ColumnName("ct", "k")), BinaryOperation::kEquals,
-        ColumnValueExp(ColumnName("cd", "dk")));
-    SelectSource src("cd", "cd", nullptr, JoinType::kInner, cond);
-    ASSIGN_OR_ASSERT_FAIL(
-        Relation, joined,
-        Join(ro, std::move(lrel), std::move(rrel), src, nullptr, empty_ctes));
-    EXPECT_EQ(joined.TotalRows(), 128U);
-  }
-
-  // 2. ApplyOrderBy LIMIT 1 WITH TIES (ASC & DESC with ties & NULLs).
+  // ApplyOrderBy LIMIT 1 WITH TIES (ASC & DESC with ties & NULLs).
   {
     const Schema ssc(
         "s", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
@@ -3450,14 +2810,9 @@ TEST(ExecutorDetailDirectPart5Test,
 TEST(ExecutorDetailDirectPart5Test,
      MediumMultiPartitionWindowPathsAreBitDeterministicAcrossThreads) {
   using relational_detail::ApplyWindows;
-  using relational_detail::ChunkStringArena;
-  using relational_detail::ColumnarChunk;
-  using relational_detail::ColumnarColumn;
-  using relational_detail::ColumnarTable;
   using relational_detail::ComputeOneWindow;
   using relational_detail::ComputeWindowColumns;
   using relational_detail::CteMap;
-  using relational_detail::ExtendColumnarRelationWithWindows;
   using relational_detail::Relation;
 
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
@@ -3487,44 +2842,6 @@ TEST(ExecutorDetailDirectPart5Test,
       });
     }
     return rows;
-  };
-
-  auto make_columnar_rel = [&](size_t chunks, size_t per_chunk) {
-    auto tbl = std::make_shared<ColumnarTable>();
-    for (size_t ch_idx = 0; ch_idx < chunks; ++ch_idx) {
-      ColumnarChunk ch;
-      ch.rows = per_chunk;
-      ch.columns.resize(6);
-      ch.columns[0].Init(ValueType::kInt64, false, false, per_chunk);
-      ch.columns[1].Init(ValueType::kVarChar, false, false, per_chunk);
-      ch.columns[2].Init(ValueType::kVarChar, false, false, per_chunk);
-      ch.columns[3].Init(ValueType::kInt64, false, false, per_chunk);
-      ch.columns[4].Init(ValueType::kInt64, false, false, per_chunk);
-      ch.columns[5].Init(ValueType::kDouble, false, true, per_chunk);
-      ch.columns[5].has_null = true;
-      ChunkStringArena* arena = ch.EnsureArena();
-      for (size_t r = 0; r < per_chunk; ++r) {
-        const size_t i = (ch_idx * per_chunk) + r;
-        ch.columns[0].ints.push_back(static_cast<int64_t>(i % 41));
-        ch.columns[1].strings.push_back(
-            arena->Store("cat_" + std::to_string(i % 11)));
-        ch.columns[2].strings.push_back(
-            arena->Store("sub_" + std::to_string(i % 7)));
-        ch.columns[3].ints.push_back(static_cast<int64_t>((i * 17) % 53));
-        ch.columns[4].ints.push_back(static_cast<int64_t>((i * 31) % 19));
-        const bool is_null = (i % 29 == 0);
-        ch.columns[5].nulls.push_back(is_null ? 1U : 0U);
-        ch.columns[5].doubles.push_back(
-            is_null ? 0.0
-                    : (1.0e6 + static_cast<double>(i % 97) * 0.1 +
-                       static_cast<double>(i % 13) * 1.0e-5));
-      }
-      tbl->AppendChunk(std::move(ch));
-    }
-    Relation rel(ro.execution_runtime());
-    rel.schema = schema;
-    rel.SetColumnarTable(std::move(tbl), true);
-    return rel;
   };
 
   auto extract_win_nodes = [](const SelectStatement& stmt) {
@@ -3575,36 +2892,7 @@ TEST(ExecutorDetailDirectPart5Test,
       "AVG(dv) OVER (PARTITION BY p0 ORDER BY o0, o1) "
       "FROM wbit");
 
-  const auto flat_col_stmt = ParseSelectStmt(
-      "SELECT "
-      "SUM(dv) OVER (PARTITION BY p0 ORDER BY o0 "
-      "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
-      "AVG(dv) OVER (PARTITION BY p0 ORDER BY o0), "
-      "RANK() OVER (PARTITION BY p0 ORDER BY o0) "
-      "FROM wbit");
-  const auto [flat_owned, flat_ptrs, flat_names] =
-      extract_win_nodes(*flat_col_stmt);
-
-  const auto multikey_stmt = ParseSelectStmt(
-      "SELECT "
-      "AVG(dv) OVER (PARTITION BY s0, s1, p0), "
-      "RANK() OVER (PARTITION BY s0, s1 ORDER BY o0, o1), "
-      "SUM(dv) OVER (PARTITION BY s0, s1 ORDER BY o0, o1 "
-      "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) "
-      "FROM wbit");
-  const auto [mk_owned, mk_ptrs, mk_names] = extract_win_nodes(*multikey_stmt);
-
-  const auto gen_col_stmt = ParseSelectStmt(
-      "SELECT "
-      "SUM(dv) OVER (PARTITION BY p0 ORDER BY o0 + 1 "
-      "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
-      "AVG(dv) OVER (PARTITION BY p0 ORDER BY o0 + 1) "
-      "FROM wbit");
-  const auto [gen_owned, gen_ptrs, gen_names] =
-      extract_win_nodes(*gen_col_stmt);
-
-  auto run_bundle = [&](const char* max_threads, size_t row_count,
-                        size_t col_chunks, size_t col_per_chunk) {
+  auto run_bundle = [&](const char* max_threads, size_t row_count) {
     const ScopedEnvVar threads_guard("TINYLAMB_MAX_THREADS", max_threads);
     const CteMap empty_ctes;
 
@@ -3631,51 +2919,13 @@ TEST(ExecutorDetailDirectPart5Test,
       apply_rows = std::move(apply_or.Value().input.rows);
     }
 
-    auto flat_or = ExtendColumnarRelationWithWindows(
-        ro, make_columnar_rel(col_chunks, col_per_chunk), flat_ptrs, flat_names,
-        nullptr, empty_ctes);
-    EXPECT_TRUE(flat_or.HasValue()) << flat_or.GetStatus();
-    std::vector<Row> flat_rows;
-    if (flat_or.HasValue()) {
-      EXPECT_EQ(flat_or.Value().EnsureRowsMaterializedChecked(),
-                Status::kSuccess);
-      flat_rows = std::move(flat_or.Value().rows);
-    }
-
-    auto mk_or = ExtendColumnarRelationWithWindows(
-        ro, make_columnar_rel(col_chunks, col_per_chunk), mk_ptrs, mk_names,
-        nullptr, empty_ctes);
-    EXPECT_TRUE(mk_or.HasValue()) << mk_or.GetStatus();
-    std::vector<Row> mk_rows;
-    if (mk_or.HasValue()) {
-      EXPECT_EQ(mk_or.Value().EnsureRowsMaterializedChecked(),
-                Status::kSuccess);
-      mk_rows = std::move(mk_or.Value().rows);
-    }
-
-    auto gen_or = ExtendColumnarRelationWithWindows(
-        ro, make_columnar_rel(col_chunks, col_per_chunk), gen_ptrs, gen_names,
-        nullptr, empty_ctes);
-    EXPECT_TRUE(gen_or.HasValue()) << gen_or.GetStatus();
-    std::vector<Row> gen_rows;
-    if (gen_or.HasValue()) {
-      EXPECT_EQ(gen_or.Value().EnsureRowsMaterializedChecked(),
-                Status::kSuccess);
-      gen_rows = std::move(gen_or.Value().rows);
-    }
-
-    return std::tuple{std::move(one_out),    std::move(coeval_out),
-                      std::move(apply_rows), std::move(flat_rows),
-                      std::move(mk_rows),    std::move(gen_rows)};
+    return std::tuple{std::move(one_out), std::move(coeval_out),
+                      std::move(apply_rows)};
   };
 
-  for (const auto& [rows_n, chunks, per_chunk] :
-       std::array<std::tuple<size_t, size_t, size_t>, 2>{
-           {{256, 2, 128}, {4200, 4, 1050}}}) {
-    const auto [one_1, coeval_1, apply_1, flat_1, mk_1, gen_1] =
-        run_bundle("1", rows_n, chunks, per_chunk);
-    const auto [one_8, coeval_8, apply_8, flat_8, mk_8, gen_8] =
-        run_bundle("8", rows_n, chunks, per_chunk);
+  for (const size_t rows_n : {size_t{256}, size_t{4200}}) {
+    const auto [one_1, coeval_1, apply_1] = run_bundle("1", rows_n);
+    const auto [one_8, coeval_8, apply_8] = run_bundle("8", rows_n);
 
     ASSERT_EQ(one_1.size(), rows_n);
     ASSERT_EQ(one_8.size(), rows_n);
@@ -3683,12 +2933,6 @@ TEST(ExecutorDetailDirectPart5Test,
     ASSERT_EQ(coeval_8.size(), coeval_ptrs.size());
     ASSERT_EQ(apply_1.size(), rows_n);
     ASSERT_EQ(apply_8.size(), rows_n);
-    ASSERT_EQ(flat_1.size(), rows_n);
-    ASSERT_EQ(flat_8.size(), rows_n);
-    ASSERT_EQ(mk_1.size(), rows_n);
-    ASSERT_EQ(mk_8.size(), rows_n);
-    ASSERT_EQ(gen_1.size(), rows_n);
-    ASSERT_EQ(gen_8.size(), rows_n);
 
     for (size_t r = 0; r < rows_n; ++r) {
       expect_values_bit_equal(one_1[r], one_8[r], "ComputeOneWindow", r);
@@ -3700,21 +2944,6 @@ TEST(ExecutorDetailDirectPart5Test,
       for (size_t c = 0; c < apply_1[r].values_.size(); ++c) {
         expect_values_bit_equal(apply_1[r].values_[c], apply_8[r].values_[c],
                                 "ApplyWindows", r);
-      }
-      ASSERT_EQ(flat_1[r].values_.size(), flat_8[r].values_.size());
-      for (size_t c = 0; c < flat_1[r].values_.size(); ++c) {
-        expect_values_bit_equal(flat_1[r].values_[c], flat_8[r].values_[c],
-                                "FlatColumnar", r);
-      }
-      ASSERT_EQ(mk_1[r].values_.size(), mk_8[r].values_.size());
-      for (size_t c = 0; c < mk_1[r].values_.size(); ++c) {
-        expect_values_bit_equal(mk_1[r].values_[c], mk_8[r].values_[c],
-                                "MultiKeyColumnar", r);
-      }
-      ASSERT_EQ(gen_1[r].values_.size(), gen_8[r].values_.size());
-      for (size_t c = 0; c < gen_1[r].values_.size(); ++c) {
-        expect_values_bit_equal(gen_1[r].values_[c], gen_8[r].values_[c],
-                                "GeneralColumnar", r);
       }
     }
   }

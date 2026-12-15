@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/join_kind.hpp"
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
@@ -30,7 +31,6 @@
 #include "executor/constant_executor.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/hash_join_mode.hpp"
-#include "executor/join_kind.hpp"
 #include "executor/query_memory.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"

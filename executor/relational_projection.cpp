@@ -75,9 +75,28 @@ using AggList = std::vector<const AggregateExpression*>;
 using AggShapes = std::vector<AggregateAccumulator::Shape>;
 using AggStates = std::deque<AggregateAccumulator>;
 using StrMap = std::unordered_map<std::string, std::string>;
+template <typename T>
+using Vec = std::vector<T>;
+template <typename T>
+using Opt = std::optional<T>;
+template <typename T>
+using Sp = std::shared_ptr<T>;
+using Str = std::string;
+using SV = std::string_view;
+using Txn = TransactionContext;
+using ER = ExecutionRuntime;
+using Stmt = SelectStatement;
+using Expr = Expression;
+using CN = ColumnName;
+using Src = SelectSource;
+using NE = NamedExpression;
+using JT = JoinType;
+using AggExpr = AggregateExpression;
+using AggAcc = AggregateAccumulator;
+using std::nullopt;
 
 constexpr size_t kParallelGroupMinRows = 16384;
-constexpr std::string_view kWinGroupUnsupported =
+constexpr SV kWinGroupUnsupported =
     "window functions combined with GROUP BY are not supported here";
 
 template <typename T, typename... Ts>
@@ -87,20 +106,17 @@ bool OneOf(const T& v, const Ts&... xs) {
 template <typename R, typename T>
 OptSize FindIdx(const R& r, const T& v) {
   const auto it = rg::find(r, v);
-  return it != r.end() ? OptSize(static_cast<size_t>(it - r.begin()))
-                       : std::nullopt;
+  return it != r.end() ? OptSize(static_cast<size_t>(it - r.begin())) : nullopt;
 }
-Status InvArg(std::string msg) {
+Status InvArg(Str msg) {
   return StatusError(StatusCode::kInvalidArgument, std::move(msg));
 }
-bool IsType(const Expression& e, TT t) { return e && e->Type() == t; }
-const ColumnName& ColName(const Expression& e) {
-  return e->AsColumnValue().GetColumnName();
-}
-bool IsParamSlot(const Expression& e) {
+bool IsType(const Expr& e, TT t) { return e && e->Type() == t; }
+const CN& ColName(const Expr& e) { return e->AsColumnValue().GetColumnName(); }
+bool IsParamSlot(const Expr& e) {
   return dynamic_cast<const ParameterSlot*>(e.get()) != nullptr;
 }
-bool IsStarCol(const Expression& e) {
+bool IsStarCol(const Expr& e) {
   return IsType(e, TT::kColumnValue) && ColName(e).name == "*";
 }
 bool IsSignedIntOrDate(const Column& c) {
@@ -112,50 +128,47 @@ bool IsSignedIntOrDateVal(const Value& v, VT t) {
 bool IsFixedNumeric(const Value& v) {
   return v.IsNull() || OneOf(v.type, VT::kInt64, VT::kDate, VT::kDouble);
 }
-bool HasDot(const ColumnName& cn) {
-  return cn.name.find('.') != std::string::npos ||
-         cn.schema.find('.') != std::string::npos;
+bool HasDot(const CN& cn) {
+  return cn.name.find('.') != Str::npos || cn.schema.find('.') != Str::npos;
 }
-bool QualMatches(const ColumnName& cn, std::string_view q) {
+bool QualMatches(const CN& cn, SV q) {
   return q.empty() || IdentifierEquals(cn.schema, q);
 }
-bool IsPlainTableSource(const SelectSource& s) {
+bool IsPlainTableSource(const Src& s) {
   return !s.query && !s.unnest && !s.sample && !s.join_condition &&
          !s.table.empty();
 }
-bool IsPureScalar(const Expression& e) {
+bool IsPureScalar(const Expr& e) {
   return e && !ContainsQuery(e) && !ContainsAggregate(e) &&
          !ContainsParameterSlot(e);
 }
-const std::string& SourceQual(const SelectSource& s) {
+const Str& SourceQual(const Src& s) {
   return s.alias.empty() ? s.table : s.alias;
 }
-Expression ColRef(std::string_view name) {
-  return ColumnValueExp(ColumnName("", std::string(name)));
-}
+Expr ColRef(SV name) { return ColumnValueExp(CN("", Str(name))); }
 Status CheckTimeout(size_t count) {
   return (count & 4095U) == 0 ? Transaction::CheckThreadStatementTimeout()
                               : Status::kSuccess;
 }
-OptSize LookupCol(const Schema& s, const Expression& e) {
+OptSize LookupCol(const Schema& s, const Expr& e) {
   return IsType(e, TT::kColumnValue) ? LocalColumnOffset(s, ColName(e))
-                                     : std::nullopt;
+                                     : nullopt;
 }
-OptSize LocalCol(const Schema& s, const ColumnName& cn) {
+OptSize LocalCol(const Schema& s, const CN& cn) {
   if (cn.name == "*" || HasDot(cn)) {
-    return std::nullopt;
+    return nullopt;
   }
   const auto off = LocalColumnOffset(s, cn);
   return (off && IdentifierEquals(s.GetColumn(*off).Name().name, cn.name))
              ? off
-             : std::nullopt;
+             : nullopt;
 }
-OptSlot BindPlainCol(const Schema& s, const Expression& e) {
+OptSlot BindPlainCol(const Schema& s, const Expr& e) {
   return (IsType(e, TT::kColumnValue) && !HasDot(ColName(e)))
              ? LocalColumnOffset(s, ColName(e))
-             : std::nullopt;
+             : nullopt;
 }
-Expression UnwrapCollateCall(const Expression& e, bool ci) {
+Expr UnwrapCollateCall(const Expr& e, bool ci) {
   if (!IsType(e, TT::kFunctionCallExp)) {
     return nullptr;
   }
@@ -164,25 +177,22 @@ Expression UnwrapCollateCall(const Expression& e, bool ci) {
                      : c.FuncName() == "collate";
   return (ok && c.Args().size() == 2 && c.Args()[0]) ? c.Args()[0] : nullptr;
 }
-std::optional<int64_t> ExtractOrdinal(const Expression& e) {
+Opt<int64_t> ExtractOrdinal(const Expr& e) {
   if (!e) {
-    return std::nullopt;
+    return nullopt;
   }
   if (const auto collated = AsCollatedOrdinal(e)) {
     return collated->ordinal;
   }
   if (e->Type() != TT::kConstantValue || IsParamSlot(e)) {
-    return std::nullopt;
+    return nullopt;
   }
   const Value& v = e->AsConstantValue().GetValue();
-  return (v.type == VT::kInt64 && !v.IsNull())
-             ? std::optional<int64_t>(v.value.int_value)
-             : std::nullopt;
+  return (v.type == VT::kInt64 && !v.IsNull()) ? Opt<int64_t>(v.value.int_value)
+                                               : nullopt;
 }
-const NamedExpression* FindSelectItem(const SelectStatement& stmt,
-                                      std::string_view name,
-                                      bool require_expr = false) {
-  for (const NamedExpression& p : stmt.SelectList()) {
+const NE* FindSelectItem(const Stmt& stmt, SV name, bool require_expr = false) {
+  for (const NE& p : stmt.SelectList()) {
     if (!p.name.empty() && IdentifierEquals(p.name, name) &&
         (!require_expr || p.expression)) {
       return &p;
@@ -190,21 +200,19 @@ const NamedExpression* FindSelectItem(const SelectStatement& stmt,
   }
   return nullptr;
 }
-Expression FindSelectAlias(const SelectStatement& stmt, std::string_view name,
-                           bool require_expr = false) {
+Expr FindSelectAlias(const Stmt& stmt, SV name, bool require_expr = false) {
   const auto* p = FindSelectItem(stmt, name, require_expr);
   return p != nullptr ? p->expression : nullptr;
 }
-bool SelectListHasAgg(const SelectStatement& stmt) {
-  return rg::any_of(stmt.SelectList(), ContainsAggregate,
-                    &NamedExpression::expression);
+bool SelectListHasAgg(const Stmt& stmt) {
+  return rg::any_of(stmt.SelectList(), ContainsAggregate, &NE::expression);
 }
-bool IsBasicGroupedStmt(const SelectStatement& stmt) {
+bool IsBasicGroupedStmt(const Stmt& stmt) {
   return !stmt.GroupBy().empty() || SelectListHasAgg(stmt) ||
          ContainsAggregate(stmt.Having());
 }
-bool HavingRefsOnlyKeysAndAggs(const Expression& e, const Schema& schema,
-                               const std::vector<slot_t>& keys) {
+bool HavingRefsOnlyKeysAndAggs(const Expr& e, const Schema& schema,
+                               const Vec<slot_t>& keys) {
   if (!e || e->Type() == TT::kAggregateExp) {
     return true;
   }
@@ -212,7 +220,7 @@ bool HavingRefsOnlyKeysAndAggs(const Expression& e, const Schema& schema,
     const auto off = LocalColumnOffset(schema, ColName(e));
     return off && FindIdx(keys, static_cast<slot_t>(*off)).has_value();
   }
-  return rg::all_of(ExpressionChildren(e), [&](const Expression& c) {
+  return rg::all_of(ExpressionChildren(e), [&](const Expr& c) {
     return HavingRefsOnlyKeysAndAggs(c, schema, keys);
   });
 }
@@ -220,42 +228,40 @@ bool HavingRefsOnlyKeysAndAggs(const Expression& e, const Schema& schema,
 // Unwraps one visitor-injected __value_table_value / __proto_new wrapper around
 // `*` / `rel.*`; SelectStar keeps genuine proto value tables wrapped.
 struct UnwrappedStar {
-  ColumnName name;
+  CN name;
   bool wrapped{false};
 };
-std::optional<UnwrappedStar> UnwrapStarProjection(const Expression& e) {
-  Expression cand = e;
+Opt<UnwrappedStar> UnwrapStarProjection(const Expr& e) {
+  Expr cand = e;
   bool wrapped = false;
   if (IsType(cand, TT::kFunctionCallExp)) {
     const auto& c = cand->AsFunctionCallExpression();
-    if (OneOf(c.FuncName(), std::string_view("__value_table_value"),
-              std::string_view("__proto_new")) &&
+    if (OneOf(c.FuncName(), SV("__value_table_value"), SV("__proto_new")) &&
         c.Args().size() == 1 && c.Args()[0]) {
       cand = c.Args()[0];
       wrapped = true;
     }
   }
-  return IsStarCol(cand) ? std::optional<UnwrappedStar>(
-                               {.name = ColName(cand), .wrapped = wrapped})
-                         : std::nullopt;
+  return IsStarCol(cand)
+             ? Opt<UnwrappedStar>({.name = ColName(cand), .wrapped = wrapped})
+             : nullopt;
 }
-std::optional<ColumnName> SelectStar(const SelectStatement& stmt,
-                                     const Expression& e) {
+Opt<CN> SelectStar(const Stmt& stmt, const Expr& e) {
   auto star = UnwrapStarProjection(e);
   if (!star || (star->wrapped && !star->name.schema.empty() &&
-                rg::none_of(stmt.Sources(), [&](const SelectSource& s) {
+                rg::none_of(stmt.Sources(), [&](const Src& s) {
                   return (!s.alias.empty() &&
                           IdentifierEquals(s.alias, star->name.schema)) ||
                          (!s.table.empty() &&
                           IdentifierEquals(s.table, star->name.schema));
                 }))) {
-    return std::nullopt;
+    return nullopt;
   }
   return star->name;
 }
 
 template <typename Fn>
-void VisitTag(const Expression& e, TT tag, Fn&& fn) {
+void VisitTag(const Expr& e, TT tag, Fn&& fn) {
   if (!e) {
     return;
   }
@@ -263,13 +269,12 @@ void VisitTag(const Expression& e, TT tag, Fn&& fn) {
     fn(e);
     return;
   }
-  for (const Expression& c : ExpressionChildren(e)) {
+  for (const Expr& c : ExpressionChildren(e)) {
     VisitTag(c, tag, fn);
   }
 }
-const std::string& InternAggregate(
-    const Expression& e, StrMap* agg_cols,
-    std::vector<std::pair<std::string, Expression>>* hidden) {
+const Str& InternAggregate(const Expr& e, StrMap* agg_cols,
+                           Vec<std::pair<Str, Expr>>* hidden) {
   auto [it, ins] =
       agg_cols->emplace(e->ToString(), "$agg" + std::to_string(hidden->size()));
   if (ins) {
@@ -277,7 +282,7 @@ const std::string& InternAggregate(
   }
   return it->second;
 }
-bool ContainsWindowCall(const Expression& e) {
+bool ContainsWindowCall(const Expr& e) {
   return e && (e->Type() == TT::kWindowFunctionExp ||
                rg::any_of(ExpressionChildren(e), ContainsWindowCall));
 }
@@ -286,8 +291,7 @@ Status FinishAndCheck(Relation& rel) {
   RETURN_IF_FAIL(rel.FinishSpill());
   return rel.GetStatus();
 }
-Relation MakeEmptyLike(ExecutionRuntime* rt, const Relation& src,
-                       bool copy_schema = true) {
+Relation MakeEmptyLike(ER* rt, const Relation& src, bool copy_schema = true) {
   Relation out(rt);
   if (copy_schema) {
     out.schema = src.schema;
@@ -296,21 +300,21 @@ Relation MakeEmptyLike(ExecutionRuntime* rt, const Relation& src,
   CopyExecutionStats(&out, src);
   return out;
 }
-void RecordTopN(ExecutionRuntime* rt, size_t cap, size_t in_rows) {
+void RecordTopN(ER* rt, size_t cap, size_t in_rows) {
   if (rt != nullptr) {
     ++rt->topn_finish_uses;
     rt->topn_finish_capacity = cap;
     rt->topn_finish_input_rows = in_rows;
   }
 }
-void RecordProjectMs(ExecutionRuntime* rt, TimePoint begin) {
+void RecordProjectMs(ER* rt, TimePoint begin) {
   if (rt != nullptr) {
     rt->project_ms += ElapsedMs(begin);
   }
 }
-Relation FinishProjected(ExecutionRuntime* rt, Relation&& rel,
-                         std::vector<Column>& cols, TimePoint begin,
-                         bool refine = true, bool reset_using = false) {
+Relation FinishProjected(ER* rt, Relation&& rel, Vec<Column>& cols,
+                         TimePoint begin, bool refine = true,
+                         bool reset_using = false) {
   if (refine) {
     RefineProjectionTypes(rel, cols);
   }
@@ -336,7 +340,7 @@ Status RunParallelStatus(size_t workers, Fn&& fn) {
   if (workers <= 1) {
     return fn(0);
   }
-  std::vector<Status> errs(workers, Status::kSuccess);
+  Vec<Status> errs(workers, Status::kSuccess);
   RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) { errs[w] = fn(w); }));
   for (const Status& err : errs) {
     RETURN_IF_FAIL(err);
@@ -357,103 +361,70 @@ void CompactRowOrdered(Row& row, std::span<const size_t> keep) {
   }
   row.values_.resize(keep.size());
 }
-std::optional<ColumnarTopNKey> TryCompileTopNKey(const Expression& e,
-                                                 const Schema& s) {
+Opt<ColumnarTopNKey> TryCompileTopNKey(const Expr& e, const Schema& s) {
   if (!BytecodeEnabled() || !IsScalarBytecodeCompilable(e)) {
-    return std::nullopt;
+    return nullopt;
   }
   auto p = BytecodeCompiler::CompileRowCached(
       e, s, BytecodeCompiler::Context::kValue);
   return (p && p->FastInterpretable())
              ? std::optional(ColumnarTopNKey::Computed(
                    std::move(*p), ProjectionExpressionColumn("", e, s)))
-             : std::nullopt;
+             : nullopt;
 }
 
 }  // namespace
 
 // Scans the full resident column (P671: never short-circuits on row 0) so mixed
 // domains collapse to kNull and all-NULL columns retain their declared type.
-void RefineProjectionTypes(const Relation& output,
-                           std::vector<Column>& columns) {
-  const bool columnar = output.HasColumnarOnly();
-  const std::span<const Row> rows =
-      columnar ? std::span<const Row>{} : output.InMemoryRows();
-  if (!columnar && rows.empty()) {
+void RefineProjectionTypes(const Relation& output, Vec<Column>& columns) {
+  const std::span<const Row> rows = output.InMemoryRows();
+  if (rows.empty()) {
     return;
   }
-  std::vector<ColumnTypeTracker> trackers(columns.size());
+  Vec<ColumnTypeTracker> trackers(columns.size());
   for (size_t i = 0; i < columns.size(); ++i) {
     auto& tr = trackers[i];
-    if (columnar) {
-      Value tmp;
-      for (const auto& ch : output.columnar->chunks) {
-        if (ch.rows == 0 || i >= ch.columns.size()) {
-          continue;
-        }
-        const auto& col = ch.columns[i];
-        if (!col.is_uniform) {
-          for (size_t r = 0; r < ch.rows && !tr.mixed; ++r) {
-            col.WriteValueInto(r, &tmp);
-            tr.Observe(tmp);
-          }
-        } else if (col.type != VT::kNull && col.AnyNonNull(ch.rows)) {
-          tr.MergeFrom({.seen_non_null = true,
-                        .type = col.type,
-                        .is_unsigned = col.is_unsigned,
-                        .is_interval = col.is_interval});
-        }
-        if (tr.mixed) {
-          break;
-        }
-      }
-    } else {
-      for (const Row& row : rows) {
-        tr.Observe(row[i]);
-        if (tr.mixed) {
-          break;
-        }
+    for (const Row& row : rows) {
+      tr.Observe(row[i]);
+      if (tr.mixed) {
+        break;
       }
     }
   }
   (void)ColumnTypeTracker::FinalizeColumns(
-      std::span<const std::vector<ColumnTypeTracker>>(&trackers, 1), columns);
+      std::span<const Vec<ColumnTypeTracker>>(&trackers, 1), columns);
 }
 
-bool IsKeyOnlyHavingConjunct(const Expression& conjunct,
-                             const SelectStatement& resolved) {
+bool IsKeyOnlyHavingConjunct(const Expr& conjunct, const Stmt& resolved) {
   if (!conjunct || ContainsAggregate(conjunct) || ContainsQuery(conjunct) ||
       ContainsVolatileCall(conjunct)) {
     return false;
   }
   const auto touched = conjunct->TouchedColumns();
-  return !touched.empty() &&
-         std::ranges::all_of(touched, [&](const ColumnName& col) {
-           return std::ranges::any_of(
-               resolved.GroupBy(), [&](const Expression& key) {
-                 if (!IsType(key, TT::kColumnValue)) {
-                   return false;
-                 }
-                 const auto& kn = key->AsColumnValue().GetColumnName();
-                 return kn.name != "*" && IdentifierEquals(kn.name, col.name);
-               });
-         });
+  return !touched.empty() && rg::all_of(touched, [&](const CN& col) {
+    return rg::any_of(resolved.GroupBy(), [&](const Expr& key) {
+      if (!IsType(key, TT::kColumnValue)) {
+        return false;
+      }
+      const auto& kn = key->AsColumnValue().GetColumnName();
+      return kn.name != "*" && IdentifierEquals(kn.name, col.name);
+    });
+  });
 }
 
-Expression ReplaceSubExpressions(
-    const Expression& expression,
-    const std::function<std::optional<Expression>(const Expression&)>&
-        replace) {
+Expr ReplaceSubExpressions(const Expr& expression,
+                           const std::function<OptExpr(const Expr&)>& replace) {
   if (!expression) {
     return expression;
   }
   if (auto replacement = replace(expression)) {
     return std::move(*replacement);
   }
-  std::vector<Expression> children = ExpressionChildren(expression);
+  ExprVec children = ExpressionChildren(expression);
   bool changed = false;
-  for (Expression& child : children) {
-    Expression replaced = ReplaceSubExpressions(child, replace);
+  for (Expr& child : children) {
+    Expr replaced = ReplaceSubExpressions(child, replace);
     changed |= replaced != child;
     child = std::move(replaced);
   }
@@ -461,15 +432,112 @@ Expression ReplaceSubExpressions(
                  : expression;
 }
 
-Expression InlineHavingAliases(const SelectStatement& statement,
-                               const Schema& schema) {
-  const Expression& having = statement.Having();
+Expr BindSelectListAggregates(const Stmt& stmt, const Expr& expr) {
+  return ReplaceSubExpressions(expr, [&stmt](const Expr& node) -> OptExpr {
+    if (!IsType(node, TT::kAggregateExp)) {
+      return nullopt;
+    }
+    const Str ns = node->ToString();
+    for (const NE& p : stmt.SelectList()) {
+      if (IsType(p.expression, TT::kAggregateExp) &&
+          p.expression->ToString() == ns) {
+        return p.expression;
+      }
+    }
+    return nullopt;
+  });
+}
+
+Status BuildAggregateInput(const AggExpr& agg, const Scope& scope,
+                           const Value* prebound_child, Txn& context,
+                           const CteMap& ctes,
+                           bool include_extra_and_all_secondary,
+                           AggregateInput* out) {
+  const auto eval = [&](const Expr& e) {
+    return TryEvaluate(e, scope, nullptr, context, ctes);
+  };
+  const auto eval_vec = [&](const ExprVec& exprs, Vec<Value>& dst) -> Status {
+    for (const Expr& e : exprs) {
+      if (e) {  // T2054: skip null carriers before TryEvaluate.
+        ASSIGN_OR_RETURN(Value, v, eval(e));
+        dst.push_back(std::move(v));
+      }
+    }
+    return Status::kSuccess;
+  };
+  if (prebound_child != nullptr) {
+    out->value = *prebound_child;
+  } else {
+    ASSIGN_OR_RETURN(Value, v, eval(agg.Child()));
+    out->value = std::move(v);
+  }
+  if (agg.Having() != AggregateHavingModifier::kNone && agg.HavingCondition()) {
+    ASSIGN_OR_RETURN(Value, hv, eval(agg.HavingCondition()));
+    out->condition = std::move(hv);
+  }
+  for (const auto& term : agg.InnerOrderBy()) {
+    ASSIGN_OR_RETURN(Value, ov, eval(term.expression));
+    out->order_keys.push_back(std::move(ov));
+  }
+  if (include_extra_and_all_secondary) {
+    RETURN_IF_FAIL(eval_vec(agg.ExtraArgs(), out->order_keys));
+  }
+  if (agg.SecondaryArg() && (include_extra_and_all_secondary ||
+                             agg.GetType() == AggregationType::kStringAgg)) {
+    ASSIGN_OR_RETURN(Value, sv, eval(agg.SecondaryArg()));
+    out->auxiliary = std::move(sv);
+  }
+  return eval_vec(agg.TrailingArgs(), out->trailing_values);
+}
+
+SortConfig BuildSortConfig(const Stmt& stmt) {
+  SortConfig cfg;
+  cfg.specs.reserve(stmt.OrderBy().size());
+  for (const OrderTerm& t : stmt.OrderBy()) {
+    cfg.specs.emplace_back(t.ascending, t.nulls_first,
+                           CollationOfExpression(t.expression));
+  }
+  cfg.bounded =
+      !stmt.Distinct() && stmt.HasLimit() && !stmt.WithTies() &&
+      stmt.Offset() <= std::numeric_limits<size_t>::max() - stmt.Limit();
+  cfg.topn_capacity = cfg.bounded ? stmt.Offset() + stmt.Limit() : 0;
+  cfg.top1_with_ties = !stmt.Distinct() && stmt.HasLimit() && stmt.WithTies() &&
+                       stmt.Limit() == 1 && stmt.Offset() == 0;
+  return cfg;
+}
+
+Status EmitSortedToRelation(ExternalKeyedSorter& sorter, const Stmt& stmt,
+                            size_t topn_capacity, bool with_ties, ER* rt,
+                            Relation* output) {
+  if (sorter.UsedBoundedHeap()) {
+    RecordTopN(rt, topn_capacity, sorter.TotalInputRows());
+  }
+  if (sorter.Empty()) {
+    return Status::kSuccess;
+  }
+  const auto sort_begin = std::chrono::steady_clock::now();
+  const auto add_row = [&](Row&& r) {
+    output->AddRow(std::move(r));
+    return Status::kSuccess;
+  };
+  RETURN_IF_FAIL(with_ties
+                     ? sorter.EmitSortedWithTies(stmt.Offset(), stmt.Limit(),
+                                                 stmt.HasLimit(), add_row)
+                     : sorter.EmitSorted(add_row));
+  if (rt != nullptr) {
+    rt->sort_ms += ElapsedMs(sort_begin);
+  }
+  return Status::kSuccess;
+}
+
+Expr InlineHavingAliases(const Stmt& statement, const Schema& schema) {
+  const Expr& having = statement.Having();
   if (!having) {
     return having;
   }
-  std::unordered_map<std::string, Expression> aliases;
+  std::unordered_map<Str, Expr> aliases;
   aliases.reserve(statement.SelectList().size());
-  for (const NamedExpression& p : statement.SelectList()) {
+  for (const NE& p : statement.SelectList()) {
     if (!p.name.empty() && p.name != "*") {
       aliases.emplace(AsciiToLower(p.name), p.expression);
     }
@@ -477,7 +545,7 @@ Expression InlineHavingAliases(const SelectStatement& statement,
   if (aliases.empty()) {
     return having;
   }
-  const auto in_schema = [&](std::string_view name) {
+  const auto in_schema = [&](SV name) {
     for (size_t i = 0; i < schema.ColumnCount(); ++i) {
       if (IdentifierEquals(name, schema.GetColumn(i).Name().name)) {
         return true;
@@ -485,109 +553,105 @@ Expression InlineHavingAliases(const SelectStatement& statement,
     }
     return false;
   };
-  std::function<Expression(const Expression&)> walk =
-      [&](const Expression& root) -> Expression {
-    return ReplaceSubExpressions(
-        root, [&](const Expression& e) -> std::optional<Expression> {
-          const TT t = e->Type();
-          if (t == TT::kColumnValue) {
-            const ColumnName& cn = e->AsColumnValue().GetColumnName();
-            if (!cn.schema.empty() || in_schema(cn.name)) {
-              return e;
-            }
-            const auto it = aliases.find(AsciiToLower(cn.name));
-            return it != aliases.end() ? it->second : e;
-          }
-          if (OneOf(t, TT::kBinaryExp, TT::kUnaryExp, TT::kCaseExp, TT::kInExp,
-                    TT::kFunctionCallExp)) {
-            return std::nullopt;
-          }
-          if (t == TT::kQueryExp) {
-            // Rewrite lateral UNNEST(agg_alias) arguments inside HAVING
-            // subqueries on a shallow copy.
-            const auto& q = e->AsQueryExpression();
-            if (!q.Query() || q.Test()) {
-              return e;
-            }
-            std::vector<SelectSource> sources = q.Query()->Sources();
-            bool changed = false;
-            for (SelectSource& src : sources) {
-              if (src.unnest) {
-                src.unnest = walk(src.unnest);
-                changed = true;
-              }
-            }
-            if (!changed) {
-              return e;
-            }
-            auto copied = std::make_shared<SelectStatement>(*q.Query());
-            copied->SetSources(std::move(sources));
-            auto out = std::make_shared<QueryExpression>(
-                std::move(copied), nullptr, q.Exists(), q.Negated(), q.Op(),
-                q.Mode());
-            out->SetArrayResult(q.ArrayResult());
-            if (!q.ArrayElementSqlType().empty()) {
-              out->SetArrayElementSqlType(q.ArrayElementSqlType());
-            }
-            return Expression{out};
-          }
-          // Aggregates, casts, and other nodes keep their own scope.
+  std::function<Expr(const Expr&)> walk = [&](const Expr& root) -> Expr {
+    return ReplaceSubExpressions(root, [&](const Expr& e) -> OptExpr {
+      const TT t = e->Type();
+      if (t == TT::kColumnValue) {
+        const CN& cn = e->AsColumnValue().GetColumnName();
+        if (!cn.schema.empty() || in_schema(cn.name)) {
           return e;
-        });
+        }
+        const auto it = aliases.find(AsciiToLower(cn.name));
+        return it != aliases.end() ? it->second : e;
+      }
+      if (OneOf(t, TT::kBinaryExp, TT::kUnaryExp, TT::kCaseExp, TT::kInExp,
+                TT::kFunctionCallExp)) {
+        return nullopt;
+      }
+      if (t == TT::kQueryExp) {
+        // Rewrite lateral UNNEST(agg_alias) arguments inside HAVING
+        // subqueries on a shallow copy.
+        const auto& q = e->AsQueryExpression();
+        if (!q.Query() || q.Test()) {
+          return e;
+        }
+        Vec<Src> sources = q.Query()->Sources();
+        bool changed = false;
+        for (Src& src : sources) {
+          if (src.unnest) {
+            src.unnest = walk(src.unnest);
+            changed = true;
+          }
+        }
+        if (!changed) {
+          return e;
+        }
+        auto copied = std::make_shared<Stmt>(*q.Query());
+        copied->SetSources(std::move(sources));
+        auto out = std::make_shared<QueryExpression>(std::move(copied), nullptr,
+                                                     q.Exists(), q.Negated(),
+                                                     q.Op(), q.Mode());
+        out->SetArrayResult(q.ArrayResult());
+        if (!q.ArrayElementSqlType().empty()) {
+          out->SetArrayElementSqlType(q.ArrayElementSqlType());
+        }
+        return Expr{out};
+      }
+      // Aggregates, casts, and other nodes keep their own scope.
+      return e;
+    });
   };
   return walk(having);
 }
 
-bool StatementIsAggregated(const SelectStatement& statement) {
+bool StatementIsAggregated(const Stmt& statement) {
   return IsBasicGroupedStmt(statement) || statement.IsGroupAll() ||
          statement.IsGroupByAll() || ContainsAggregate(statement.Qualify()) ||
-         std::ranges::any_of(statement.OrderBy(), [](const OrderTerm& term) {
+         rg::any_of(statement.OrderBy(), [](const OrderTerm& term) {
            return ContainsAggregate(term.expression);
          });
 }
 
-Status ValidateGroupedColumns(const SelectStatement& stmt,
-                              const Expression& having_expr,
-                              const std::vector<Expression>& resolved_order,
+Status ValidateGroupedColumns(const Stmt& stmt, const Expr& having_expr,
+                              const ExprVec& resolved_order,
                               const Schema& schema) {
-  const auto canon = [&](const Expression& expr) -> std::string {
+  const auto canon = [&](const Expr& expr) -> Str {
     if (!expr) {
       return {};
     }
-    Expression norm =
-        ReplaceSubExpressions(expr, [&](const Expression& n) -> OptExpr {
-          if (!IsType(n, TT::kColumnValue) || ColName(n).name.empty() ||
-              ColName(n).name == "*") {
-            return std::nullopt;
-          }
-          const ColumnName& col = ColName(n);
-          if (auto slot = LocalColumnOffset(schema, col)) {
-            return ColRef("$slot_" + std::to_string(*slot));
-          }
-          return ColumnValueExp(
-              ColumnName(AsciiToLower(col.schema), AsciiToLower(col.name)));
-        });
+    Expr norm = ReplaceSubExpressions(expr, [&](const Expr& n) -> OptExpr {
+      if (!IsType(n, TT::kColumnValue) || ColName(n).name.empty() ||
+          ColName(n).name == "*") {
+        return nullopt;
+      }
+      const CN& col = ColName(n);
+      if (auto slot = LocalColumnOffset(schema, col)) {
+        return ColRef("$slot_" + std::to_string(*slot));
+      }
+      return ColumnValueExp(
+          CN(AsciiToLower(col.schema), AsciiToLower(col.name)));
+    });
     return (norm ? norm : expr)->ToString();
   };
-  std::unordered_set<std::string> visited;
-  const std::function<Expression(const Expression&)> sub_aliases =
-      [&](const Expression& expr) -> Expression {
-    return ReplaceSubExpressions(expr, [&](const Expression& n) -> OptExpr {
+  std::unordered_set<Str> visited;
+  const std::function<Expr(const Expr&)> sub_aliases =
+      [&](const Expr& expr) -> Expr {
+    return ReplaceSubExpressions(expr, [&](const Expr& n) -> OptExpr {
       if (OneOf(n->Type(), TT::kAggregateExp, TT::kQueryExp)) {
         return n;
       }
       if (n->Type() != TT::kColumnValue) {
-        return std::nullopt;
+        return nullopt;
       }
-      const ColumnName& col = ColName(n);
+      const CN& col = ColName(n);
       if (!col.schema.empty()) {
         return n;
       }
-      const std::string lower = AsciiToLower(col.name);
+      const Str lower = AsciiToLower(col.name);
       if (!visited.contains(lower)) {
-        if (Expression alias = FindSelectAlias(stmt, col.name, true)) {
+        if (Expr alias = FindSelectAlias(stmt, col.name, true)) {
           visited.insert(lower);
-          Expression replaced = sub_aliases(alias);
+          Expr replaced = sub_aliases(alias);
           visited.erase(lower);
           return replaced;
         }
@@ -595,23 +659,22 @@ Status ValidateGroupedColumns(const SelectStatement& stmt,
       return n;
     });
   };
-
   std::unordered_set<slot_t> grouped_slots;
-  std::unordered_set<std::string> grouped_exprs;
-  std::unordered_set<std::string> pk_rels;
-  const std::function<void(const Expression&)> reg = [&](const Expression& g) {
+  std::unordered_set<Str> grouped_exprs;
+  std::unordered_set<Str> pk_rels;
+  const std::function<void(const Expr&)> reg = [&](const Expr& g) {
     if (!g) {
       return;
     }
     grouped_exprs.insert(g->ToString());
     grouped_exprs.insert(canon(g));
-    if (Expression inner = UnwrapCollateCall(g, true)) {
+    if (Expr inner = UnwrapCollateCall(g, true)) {
       reg(inner);
     }
     if (g->Type() != TT::kColumnValue) {
       return;
     }
-    const ColumnName& gc = g->AsColumnValue().GetColumnName();
+    const CN& gc = g->AsColumnValue().GetColumnName();
     if (auto slot = LocalColumnOffset(schema, gc)) {
       grouped_slots.insert(static_cast<slot_t>(*slot));
       const Column& meta = schema.GetColumn(*slot);
@@ -625,12 +688,11 @@ Status ValidateGroupedColumns(const SelectStatement& stmt,
     if (!gc.schema.empty()) {
       return;
     }
-    const bool is_using =
-        std::ranges::any_of(stmt.Sources(), [&](const SelectSource& s) {
-          return ContainsIdentifier(s.using_columns, gc.name);
-        });
+    const bool is_using = rg::any_of(stmt.Sources(), [&](const Src& s) {
+      return ContainsIdentifier(s.using_columns, gc.name);
+    });
     for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-      const ColumnName& cn = schema.GetColumn(i).Name();
+      const CN& cn = schema.GetColumn(i).Name();
       if (is_using && IdentifierEquals(cn.name, gc.name)) {
         grouped_slots.insert(static_cast<slot_t>(i));
       }
@@ -639,12 +701,11 @@ Status ValidateGroupedColumns(const SelectStatement& stmt,
       }
     }
   };
-
   if (!stmt.IsGroupAll()) {
-    for (const Expression& g : stmt.GroupBy()) {
+    for (const Expr& g : stmt.GroupBy()) {
       reg(g);
-      Expression u = g;
-      while (Expression inner = UnwrapCollateCall(u, true)) {
+      Expr u = g;
+      while (Expr inner = UnwrapCollateCall(u, true)) {
         u = std::move(inner);
       }
       if (IsType(u, TT::kColumnValue) && ColName(u).schema.empty()) {
@@ -652,7 +713,7 @@ Status ValidateGroupedColumns(const SelectStatement& stmt,
       }
     }
     if (stmt.IsGroupByAll()) {
-      for (const NamedExpression& p : stmt.SelectList()) {
+      for (const NE& p : stmt.SelectList()) {
         if (!p.expression || ContainsAggregate(p.expression) ||
             p.expression->Type() == TT::kWindowFunctionExp) {
           continue;
@@ -669,20 +730,16 @@ Status ValidateGroupedColumns(const SelectStatement& stmt,
       }
     }
   }
-
   const auto is_grouped = [&](size_t i) {
     return grouped_slots.contains(static_cast<slot_t>(i)) ||
            pk_rels.contains(AsciiToLower(schema.GetColumn(i).Name().schema));
   };
-  const auto ungrouped_err = [](std::string_view clause, std::string_view col) {
-    return InvArg(std::string(clause) + " expression references column " +
-                  std::string(col) +
+  const auto ungrouped_err = [](SV clause, SV col) {
+    return InvArg(Str(clause) + " expression references column " + Str(col) +
                   " which is neither grouped nor aggregated");
   };
-  const std::function<Status(const Expression&, std::string_view,
-                             const StarModifiers*)>
-      check = [&](const Expression& e, std::string_view clause,
-                  const StarModifiers* mods) -> Status {
+  const std::function<Status(const Expr&, SV, const StarModifiers*)> check =
+      [&](const Expr& e, SV clause, const StarModifiers* mods) -> Status {
     if (!e || e->Type() == TT::kAggregateExp) {
       return Status::kSuccess;
     }
@@ -706,7 +763,7 @@ Status ValidateGroupedColumns(const SelectStatement& stmt,
     }
     if (auto star = UnwrapStarProjection(e)) {
       for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-        const ColumnName& cn = schema.GetColumn(i).Name();
+        const CN& cn = schema.GetColumn(i).Name();
         if (QualMatches(cn, star->name.schema) &&
             (mods == nullptr ||
              !ContainsIdentifier(mods->except_columns, cn.name)) &&
@@ -717,7 +774,7 @@ Status ValidateGroupedColumns(const SelectStatement& stmt,
       return Status::kSuccess;
     }
     if (e->Type() == TT::kColumnValue) {
-      const ColumnName& col = ColName(e);
+      const CN& col = ColName(e);
       const auto slot =
           col.name.empty() ? OptSize{} : LocalColumnOffset(schema, col);
       return (!slot || is_grouped(*slot))
@@ -726,13 +783,12 @@ Status ValidateGroupedColumns(const SelectStatement& stmt,
                                              ? col.name
                                              : col.schema + "." + col.name);
     }
-    for (const Expression& c : ExpressionChildren(e)) {
+    for (const Expr& c : ExpressionChildren(e)) {
       RETURN_IF_FAIL(check(c, clause, nullptr));
     }
     return Status::kSuccess;
   };
-
-  for (const NamedExpression& p : stmt.SelectList()) {
+  for (const NE& p : stmt.SelectList()) {
     RETURN_IF_FAIL(check(p.expression, "SELECT list", p.star_modifiers.get()));
   }
   RETURN_IF_FAIL(check(having_expr, "HAVING", nullptr));
@@ -740,7 +796,7 @@ Status ValidateGroupedColumns(const SelectStatement& stmt,
     visited.clear();
     RETURN_IF_FAIL(check(sub_aliases(stmt.Qualify()), "QUALIFY", nullptr));
   }
-  for (const Expression& oe : resolved_order) {
+  for (const Expr& oe : resolved_order) {
     visited.clear();
     RETURN_IF_FAIL(check(sub_aliases(oe), "ORDER BY", nullptr));
   }
@@ -749,25 +805,25 @@ Status ValidateGroupedColumns(const SelectStatement& stmt,
 
 namespace {
 
-std::vector<slot_t> CollectUngroupedSlots(
-    const SelectStatement& stmt, const Expression& having_expr,
-    const std::vector<Expression>& resolved_order, const Schema& schema) {
+Vec<slot_t> CollectUngroupedSlots(const Stmt& stmt, const Expr& having_expr,
+                                  const ExprVec& resolved_order,
+                                  const Schema& schema) {
   std::unordered_set<slot_t> grouped_slots;
-  std::unordered_set<std::string> grouped_exprs;
-  const auto add_grouped = [&](const Expression& e) {
+  std::unordered_set<Str> grouped_exprs;
+  const auto add_grouped = [&](const Expr& e) {
     grouped_exprs.insert(e->ToString());
     if (auto s = LookupCol(schema, e)) {
       grouped_slots.insert(static_cast<slot_t>(*s));
     }
   };
   if (!stmt.IsGroupAll()) {
-    for (const Expression& g : stmt.GroupBy()) {
+    for (const Expr& g : stmt.GroupBy()) {
       if (!g) {
         continue;
       }
       add_grouped(g);
       if (g->Type() == TT::kColumnValue && ColName(g).schema.empty()) {
-        for (const NamedExpression& p : stmt.SelectList()) {
+        for (const NE& p : stmt.SelectList()) {
           if (!p.name.empty() && p.expression &&
               IdentifierEquals(p.name, ColName(g).name)) {
             add_grouped(p.expression);
@@ -776,39 +832,38 @@ std::vector<slot_t> CollectUngroupedSlots(
       }
     }
   }
-  std::vector<slot_t> out;
+  Vec<slot_t> out;
   const auto push = [&](slot_t s) {
     if (!grouped_slots.contains(s) && !FindIdx(out, s)) {
       out.push_back(s);
     }
   };
-  const std::function<void(const Expression&)> visit =
-      [&](const Expression& e) {
-        if (!e || OneOf(e->Type(), TT::kAggregateExp, TT::kQueryExp) ||
-            grouped_exprs.contains(e->ToString())) {
-          return;
+  const std::function<void(const Expr&)> visit = [&](const Expr& e) {
+    if (!e || OneOf(e->Type(), TT::kAggregateExp, TT::kQueryExp) ||
+        grouped_exprs.contains(e->ToString())) {
+      return;
+    }
+    if (auto star = UnwrapStarProjection(e)) {
+      for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+        if (QualMatches(schema.GetColumn(i).Name(), star->name.schema)) {
+          push(static_cast<slot_t>(i));
         }
-        if (auto star = UnwrapStarProjection(e)) {
-          for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-            if (QualMatches(schema.GetColumn(i).Name(), star->name.schema)) {
-              push(static_cast<slot_t>(i));
-            }
-          }
-        } else if (e->Type() == TT::kColumnValue) {
-          if (!ColName(e).name.empty()) {
-            if (auto s = LocalColumnOffset(schema, ColName(e))) {
-              push(static_cast<slot_t>(*s));
-            }
-          }
-        } else {
-          rg::for_each(ExpressionChildren(e), visit);
+      }
+    } else if (e->Type() == TT::kColumnValue) {
+      if (!ColName(e).name.empty()) {
+        if (auto s = LocalColumnOffset(schema, ColName(e))) {
+          push(static_cast<slot_t>(*s));
         }
-      };
-  for (const NamedExpression& p : stmt.SelectList()) {
+      }
+    } else {
+      rg::for_each(ExpressionChildren(e), visit);
+    }
+  };
+  for (const NE& p : stmt.SelectList()) {
     visit(p.expression);
   }
   visit(having_expr);
-  for (const Expression& oe : resolved_order) {
+  for (const Expr& oe : resolved_order) {
     visit(oe);
   }
   return out;
@@ -819,32 +874,19 @@ struct GroupState {
   size_t accumulator_offset{0};
 };
 
-void OwnRowStrings(Row* r) {
-  for (Value& v : r->values_) {
-    if (v.type == VT::kVarChar && v.owned_data.empty() &&
-        !v.value.varchar_value.empty()) {
-      v.owned_data.assign(v.value.varchar_value);
-      v.value.varchar_value = v.owned_data;
-    }
-  }
-}
-
-void AppendNewGroup(std::vector<GroupState>& groups, AggStates& states,
+void AppendNewGroup(Vec<GroupState>& groups, AggStates& states,
                     const AggList& aggs, const AggShapes& shapes,
-                    const Row* rep = nullptr, bool own_strings = false) {
+                    const Row* rep = nullptr) {
   GroupState g{.representative = rep != nullptr ? *rep : Row{},
                .accumulator_offset = states.size()};
   for (size_t i = 0; i < aggs.size(); ++i) {
     states.emplace_back(aggs[i], shapes[i]);
   }
-  if (own_strings) {
-    OwnRowStrings(&g.representative);
-  }
   groups.push_back(std::move(g));
 }
 
 void AdoptGroup(GroupState& src_g, AggStates& src_s, size_t nagg,
-                std::vector<GroupState>& dst_g, AggStates& dst_s) {
+                Vec<GroupState>& dst_g, AggStates& dst_s) {
   const size_t src_off = src_g.accumulator_offset;
   src_g.accumulator_offset = dst_s.size();
   for (size_t i = 0; i < nagg; ++i) {
@@ -856,7 +898,7 @@ void AdoptGroup(GroupState& src_g, AggStates& src_s, size_t nagg,
 struct GroupTable {
   GroupKeyMap offsets;
   FlatIntKeyMap<size_t> int_offsets;
-  std::vector<GroupState> groups;
+  Vec<GroupState> groups;
   AggStates states;
   size_t input_rows{0};
   size_t updates{0};
@@ -917,7 +959,7 @@ bool IsBetterRepresentative(const Row& cand_row, const Row& curr_row,
 
 template <typename Src, typename BucketFn>
 Status PartitionIntoSpills(Src& src, size_t count, uint64_t salt,
-                           BucketFn&& bucket_fn, std::vector<SpillFile>* parts,
+                           BucketFn&& bucket_fn, Vec<SpillFile>* parts,
                            size_t* row_count = nullptr) {
   parts->resize(count);
   RETURN_IF_FAIL(ForEachRowStatus(src, [&](const Row& row) -> Status {
@@ -936,24 +978,24 @@ Status PartitionIntoSpills(Src& src, size_t count, uint64_t salt,
 // Parallel grouped fold over resident inputs using plain columns or compiled
 // bytecode (no TryEvaluate on worker threads), then partitioned or serial
 // merge in worker order so floating-point association and encounter order hold.
-StatusOr<bool> TryParallelGroupBy(ExecutionRuntime* rt,
-                                  const SelectStatement& stmt,
+StatusOr<bool> TryParallelGroupBy(ER* rt, const Stmt& stmt,
                                   const Relation& input, const AggList& aggs,
                                   const AggShapes& shapes,
-                                  std::vector<GroupState>& groups,
+                                  Vec<GroupState>& groups,
                                   AggStates& aggregate_states) {
   const size_t total_rows = input.TotalRows();
-  if (input.HasSpill() || total_rows < kParallelGroupMinRows) {
+  if (input.HasSpill() || input.HasVirtualNullRowsOnly() ||
+      total_rows < kParallelGroupMinRows) {
     return false;
   }
   struct BoundVal {
-    std::optional<slot_t> col;
+    OptSlot col;
     BytecodeProgram prog;
     bool count_star{false};
   };
   const bool expr_disabled =
       platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_EXPRESSION_KEYS");
-  const auto bind = [&](const Expression& e, BoundVal* out) {
+  const auto bind = [&](const Expr& e, BoundVal* out) {
     if (IsType(e, TT::kColumnValue)) {
       out->col = LocalColumnOffset(input.schema, ColName(e));
       return out->col.has_value();
@@ -969,18 +1011,17 @@ StatusOr<bool> TryParallelGroupBy(ExecutionRuntime* rt,
     out->prog = std::move(*compiled);
     return true;
   };
-  std::vector<BoundVal> keys(stmt.GroupBy().size());
+  Vec<BoundVal> keys(stmt.GroupBy().size());
   for (size_t i = 0; i < keys.size(); ++i) {
     if (!bind(stmt.GroupBy()[i], &keys[i])) {
       return false;
     }
   }
   const size_t nagg = aggs.size();
-  std::vector<BoundVal> children(nagg);
+  Vec<BoundVal> children(nagg);
   for (size_t i = 0; i < nagg; ++i) {
-    const AggregateExpression* a = aggs[i];
-    if (!AggregateAccumulator(a, &input.schema).CanMerge() ||
-        a->WhereFilter()) {
+    const AggExpr* a = aggs[i];
+    if (!AggAcc(a, &input.schema).CanMerge() || a->WhereFilter()) {
       return false;
     }
     if (IsCountStar(*a)) {
@@ -998,30 +1039,13 @@ StatusOr<bool> TryParallelGroupBy(ExecutionRuntime* rt,
   if (workers <= 1) {
     return false;
   }
-
-  const bool columnar = input.HasColumnarOnly();
-  const OptSlot k0 = keys.size() == 1 ? keys[0].col : std::nullopt;
+  const OptSlot k0 = keys.size() == 1 ? keys[0].col : nullopt;
   const bool single_int =
       k0.has_value() && IsSignedIntOrDate(input.schema.GetColumn(*k0));
   const slot_t int_slot = single_int ? k0.value_or(0) : 0;
   const VT int_type =
       single_int ? input.schema.GetColumn(int_slot).Type() : VT::kNull;
-
-  struct ColSlice {
-    size_t ci{0};
-    size_t r0{0};
-    size_t r1{0};
-  };
-  std::vector<ColSlice> col_slices;
-  if (columnar) {
-    for (size_t ci = 0; ci < input.columnar->chunks.size(); ++ci) {
-      const size_t nr = input.columnar->chunks[ci].rows;
-      for (size_t r0 = 0; r0 < nr; r0 += 4096) {
-        col_slices.push_back({ci, r0, std::min(nr, r0 + 4096)});
-      }
-    }
-  }
-  std::vector<GroupTable> locals(workers);
+  Vec<GroupTable> locals(workers);
   constexpr size_t kChunkRows = 8192;
   const size_t chunk_count = (total_rows + kChunkRows - 1) / kChunkRows;
   const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
@@ -1029,7 +1053,7 @@ StatusOr<bool> TryParallelGroupBy(ExecutionRuntime* rt,
     Transaction::ScopedThreadStatementDeadline guard(deadline_ns);
     GroupTable& loc = locals[w];
     try {
-      std::vector<Value> key_vals;
+      Vec<Value> key_vals;
       key_vals.reserve(keys.size());
       const auto process = [&](const Row& row) -> Status {
         RETURN_IF_FAIL(CheckTimeout(loc.input_rows));
@@ -1054,20 +1078,17 @@ StatusOr<bool> TryParallelGroupBy(ExecutionRuntime* rt,
           }
           Row key(std::move(key_vals));
           key_vals.clear();
-          if (columnar) {
-            OwnRowStrings(&key);
-          }
           auto [it, fresh] =
               loc.offsets.emplace(std::move(key), loc.groups.size());
           inserted = fresh;
           gi = it->second;
         }
         if (inserted) {
-          AppendNewGroup(loc.groups, loc.states, aggs, shapes, &row, columnar);
+          AppendNewGroup(loc.groups, loc.states, aggs, shapes, &row);
         }
         const size_t off = loc.groups[gi].accumulator_offset;
         for (size_t i = 0; i < nagg; ++i) {
-          AggregateAccumulator& acc = loc.states[off + i];
+          AggAcc& acc = loc.states[off + i];
           if (children[i].count_star) {
             RETURN_IF_FAIL(acc.Add(Value(1)));
           } else if (children[i].col) {
@@ -1082,23 +1103,11 @@ StatusOr<bool> TryParallelGroupBy(ExecutionRuntime* rt,
         loc.updates += nagg;
         return Status::kSuccess;
       };
-      if (columnar) {
-        Row scratch;
-        for (size_t si = w; si < col_slices.size(); si += workers) {
-          const ColSlice& sl = col_slices[si];
-          const ColumnarChunk& ch = input.columnar->chunks[sl.ci];
-          for (size_t ri = sl.r0; ri < sl.r1; ++ri) {
-            ch.MaterializeRowInto(ri, &scratch);
-            RETURN_IF_FAIL(process(scratch));
-          }
-        }
-      } else {
-        const std::span<const Row> in_rows = input.InMemoryRows();
-        for (size_t c = w; c < chunk_count; c += workers) {
-          const size_t end = std::min(total_rows, (c + 1) * kChunkRows);
-          for (size_t ri = c * kChunkRows; ri < end; ++ri) {
-            RETURN_IF_FAIL(process(in_rows[ri]));
-          }
+      const std::span<const Row> in_rows = input.InMemoryRows();
+      for (size_t c = w; c < chunk_count; c += workers) {
+        const size_t end = std::min(total_rows, (c + 1) * kChunkRows);
+        for (size_t ri = c * kChunkRows; ri < end; ++ri) {
+          RETURN_IF_FAIL(process(in_rows[ri]));
         }
       }
       return Status::kSuccess;
@@ -1106,7 +1115,6 @@ StatusOr<bool> TryParallelGroupBy(ExecutionRuntime* rt,
       return StatusFromCurrentException("parallel group by worker");
     }
   }));
-
   size_t total_wg = 0;
   for (const GroupTable& loc : locals) {
     total_wg += loc.groups.size();
@@ -1131,8 +1139,8 @@ StatusOr<bool> TryParallelGroupBy(ExecutionRuntime* rt,
   };
   const size_t merge_workers =
       std::min(workers, ParallelWorkerCount(total_wg / 4096));
-  const size_t per_group = 192 + (nagg * sizeof(AggregateAccumulator)) +
-                           (keys.size() * sizeof(Value) * 2);
+  const size_t per_group =
+      192 + (nagg * sizeof(AggAcc)) + (keys.size() * sizeof(Value) * 2);
   const bool fits = total_wg <= (SIZE_MAX - input.charged_bytes_) / per_group;
   auto merge_charge =
       !platform::EnvTruthy("TINYLAMB_DISABLE_PARTITIONED_GROUP_MERGE") &&
@@ -1152,9 +1160,9 @@ StatusOr<bool> TryParallelGroupBy(ExecutionRuntime* rt,
       size_t part{SIZE_MAX};
       size_t group{0};
     };
-    std::vector<PartialRef> partials;
+    Vec<PartialRef> partials;
     partials.reserve(total_wg);
-    std::vector<std::vector<size_t>> buckets(merge_workers);
+    Vec<Vec<size_t>> buckets(merge_workers);
     for (size_t w = 0; w < locals.size(); ++w) {
       RETURN_IF_FAIL(for_each_entry(locals[w], [&](size_t g, const Row* key) {
         const size_t h =
@@ -1167,8 +1175,8 @@ StatusOr<bool> TryParallelGroupBy(ExecutionRuntime* rt,
         return Status::kSuccess;
       }));
     }
-    std::vector<GroupTable> parts(merge_workers);
-    std::vector<Location> first(partials.size());
+    Vec<GroupTable> parts(merge_workers);
+    Vec<Location> first(partials.size());
     RETURN_IF_FAIL(RunParallelStatus(merge_workers, [&](size_t p) -> Status {
       for (const size_t rank : buckets[p]) {
         const PartialRef& ref = partials[rank];
@@ -1192,7 +1200,6 @@ StatusOr<bool> TryParallelGroupBy(ExecutionRuntime* rt,
     }
     return true;
   }
-
   GroupTable merged;
   for (GroupTable& loc : locals) {
     if (single_int && merged.groups.empty() && merged.offsets.empty() &&
@@ -1217,20 +1224,18 @@ StatusOr<bool> TryParallelGroupBy(ExecutionRuntime* rt,
   return true;
 }
 
-StatusOr<Relation> Project(TransactionContext& context,
-                           const SelectStatement& statement, Relation input,
+StatusOr<Relation> Project(Txn& context, const Stmt& statement, Relation input,
                            const Scope* outer, const CteMap& ctes,
                            size_t hidden_columns,
                            bool* limit_applied = nullptr) {
   const auto project_begin = std::chrono::steady_clock::now();
   if (hidden_columns > 0 &&
       (!statement.GroupBy().empty() || SelectListHasAgg(statement))) {
-    return InvArg(std::string(kWinGroupUnsupported));
+    return InvArg(Str(kWinGroupUnsupported));
   }
   const bool grouped = StatementIsAggregated(statement);
-  Expression having_expr = grouped
-                               ? InlineHavingAliases(statement, input.schema)
-                               : statement.Having();
+  Expr having_expr = grouped ? InlineHavingAliases(statement, input.schema)
+                             : statement.Having();
   if (grouped && having_expr &&
       !platform::EnvTruthy("TINYLAMB_DISABLE_HAVING_FOLD")) {
     auto folded =
@@ -1239,58 +1244,40 @@ StatusOr<Relation> Project(TransactionContext& context,
       having_expr = folded[0];
     }
   }
-  // Dedupe aggregate subtrees onto matching SELECT-list nodes because
-  // AggregateResultMap is keyed by node pointer.
-  const auto dedupe_aggs = [&](const Expression& expr) {
-    return ReplaceSubExpressions(
-        expr, [&](const Expression& node) -> std::optional<Expression> {
-          if (!IsType(node, TT::kAggregateExp)) {
-            return std::nullopt;
-          }
-          const std::string ns = node->ToString();
-          for (const NamedExpression& p : statement.SelectList()) {
-            if (IsType(p.expression, TT::kAggregateExp) &&
-                p.expression->ToString() == ns) {
-              return p.expression;
-            }
-          }
-          return std::nullopt;
-        });
-  };
   if (grouped && having_expr) {
-    having_expr = dedupe_aggs(having_expr);
+    having_expr = BindSelectListAggregates(statement, having_expr);
   }
-  std::vector<Expression> resolved_order_expressions;
+  ExprVec resolved_order_expressions;
   resolved_order_expressions.reserve(statement.OrderBy().size());
   for (const auto& term : statement.OrderBy()) {
-    Expression expr = term.expression;
+    Expr expr = term.expression;
     if (IsType(expr, TT::kColumnValue) && ColName(expr).schema.empty()) {
       if (const auto* p = FindSelectItem(statement, ColName(expr).name)) {
         expr = p->expression;
       }
     }
-    resolved_order_expressions.push_back(dedupe_aggs(expr));
+    resolved_order_expressions.push_back(
+        BindSelectListAggregates(statement, expr));
   }
   AggList aggregate_expressions;
-  std::unordered_set<const AggregateExpression*> seen_aggregates;
-  for (const NamedExpression& p : statement.SelectList()) {
+  std::unordered_set<const AggExpr*> seen_aggregates;
+  for (const NE& p : statement.SelectList()) {
     CollectAggregates(p.expression, &aggregate_expressions, &seen_aggregates);
   }
   CollectAggregates(having_expr, &aggregate_expressions, &seen_aggregates);
-  for (const Expression& oe : resolved_order_expressions) {
+  for (const Expr& oe : resolved_order_expressions) {
     CollectAggregates(oe, &aggregate_expressions, &seen_aggregates);
   }
-  std::vector<slot_t> ungrouped_slots;
+  Vec<slot_t> ungrouped_slots;
   if (grouped) {
     RETURN_IF_FAIL(ValidateGroupedColumns(
         statement, having_expr, resolved_order_expressions, input.schema));
     ungrouped_slots = CollectUngroupedSlots(
         statement, having_expr, resolved_order_expressions, input.schema);
   }
-
-  ExecutionRuntime* const rt = context.execution_runtime();
-  std::vector<std::optional<slot_t>> group_key_columns;
-  std::vector<std::optional<slot_t>> group_value_columns;
+  ER* const rt = context.execution_runtime();
+  Vec<OptSlot> group_key_columns;
+  Vec<OptSlot> group_value_columns;
   group_key_columns.reserve(statement.GroupBy().size());
   group_value_columns.reserve(aggregate_expressions.size());
   for (const auto& key : statement.GroupBy()) {
@@ -1303,19 +1290,19 @@ StatusOr<Relation> Project(TransactionContext& context,
     const Schema* ts = agg->GetType() == AggregationType::kApproxQuantiles
                            ? &input.schema
                            : nullptr;
-    group_shapes.push_back(AggregateAccumulator::AnalyzeShape(agg, ts));
+    group_shapes.push_back(AggAcc::AnalyzeShape(agg, ts));
   }
-  std::vector<Value> group_key_scratch;
+  Vec<Value> group_key_scratch;
   group_key_scratch.reserve(statement.GroupBy().size());
   AggStates aggregate_states;
   auto accumulate_row = [&](const Row& row, GroupKeyMap* offsets,
-                            std::vector<GroupState>* local_groups,
+                            Vec<GroupState>* local_groups,
                             AggStates* local_states) -> Status {
     Scope scope{.row = &row,
                 .schema = &input.schema,
                 .outer = outer,
                 .using_columns = input.using_columns.get()};
-    const auto eval = [&](const Expression& e) {
+    const auto eval = [&](const Expr& e) {
       return TryEvaluate(e, scope, nullptr, context, ctes);
     };
     group_key_scratch.clear();
@@ -1337,19 +1324,9 @@ StatusOr<Relation> Project(TransactionContext& context,
                      group_shapes);
     }
     GroupState& group = (*local_groups)[iter->second];
-    const auto eval_extras = [&](const ExprVec& exprs,
-                                 std::vector<Value>& dst) -> Status {
-      for (const Expression& extra : exprs) {
-        if (extra) {  // T2054: skip null carriers before TryEvaluate.
-          ASSIGN_OR_RETURN(Value, v, eval(extra));
-          dst.push_back(std::move(v));
-        }
-      }
-      return Status::kSuccess;
-    };
     for (size_t i = 0; i < aggregate_expressions.size(); ++i) {
-      AggregateAccumulator& acc = (*local_states)[group.accumulator_offset + i];
-      const AggregateExpression& agg = *acc.expression;
+      AggAcc& acc = (*local_states)[group.accumulator_offset + i];
+      const AggExpr& agg = *acc.expression;
       if (agg.WhereFilter()) {
         ASSIGN_OR_RETURN(Value, wv, eval(agg.WhereFilter()));
         if (!Truthy(wv)) {
@@ -1361,27 +1338,10 @@ StatusOr<Relation> Project(TransactionContext& context,
         continue;
       }
       AggregateInput ai;
-      if (group_value_columns[i]) {
-        ai.value = row[*group_value_columns[i]];
-      } else {
-        ASSIGN_OR_RETURN(Value, v, eval(agg.Child()));
-        ai.value = std::move(v);
-      }
-      if (agg.Having() != AggregateHavingModifier::kNone &&
-          agg.HavingCondition()) {
-        ASSIGN_OR_RETURN(Value, hv, eval(agg.HavingCondition()));
-        ai.condition = std::move(hv);
-      }
-      for (const auto& term : agg.InnerOrderBy()) {
-        ASSIGN_OR_RETURN(Value, ov, eval(term.expression));
-        ai.order_keys.push_back(std::move(ov));
-      }
-      RETURN_IF_FAIL(eval_extras(agg.ExtraArgs(), ai.order_keys));
-      if (agg.SecondaryArg()) {
-        ASSIGN_OR_RETURN(Value, sv, eval(agg.SecondaryArg()));
-        ai.auxiliary = std::move(sv);
-      }
-      RETURN_IF_FAIL(eval_extras(agg.TrailingArgs(), ai.trailing_values));
+      const Value* pre =
+          group_value_columns[i] ? &row[*group_value_columns[i]] : nullptr;
+      RETURN_IF_FAIL(
+          BuildAggregateInput(agg, scope, pre, context, ctes, true, &ai));
       RETURN_IF_FAIL(acc.Add(std::move(ai)));
       if (rt != nullptr) {
         ++rt->aggregate_updates;
@@ -1398,10 +1358,9 @@ StatusOr<Relation> Project(TransactionContext& context,
     return Status::kSuccess;
   };
   auto make_group = [&]() {
-    GroupState g{
-        .representative = Row(std::vector<Value>(input.schema.ColumnCount())),
-        .accumulator_offset = aggregate_states.size()};
-    for (const AggregateExpression* agg : aggregate_expressions) {
+    GroupState g{.representative = Row(Vec<Value>(input.schema.ColumnCount())),
+                 .accumulator_offset = aggregate_states.size()};
+    for (const AggExpr* agg : aggregate_expressions) {
       aggregate_states.emplace_back(agg, &input.schema);
     }
     return g;
@@ -1412,8 +1371,8 @@ StatusOr<Relation> Project(TransactionContext& context,
                 .schema = &input.schema,
                 .outer = outer,
                 .using_columns = input.using_columns.get()};
-    std::string encoded;
-    for (const Expression& key : statement.GroupBy()) {
+    Str encoded;
+    for (const Expr& key : statement.GroupBy()) {
       ASSIGN_OR_RETURN(Value, raw,
                        TryEvaluate(key, scope, nullptr, context, ctes));
       const Value kv = CanonicalDistinctValue(raw);
@@ -1427,23 +1386,22 @@ StatusOr<Relation> Project(TransactionContext& context,
     return salt == 0 ? SpillPartitionOf(encoded, bucket_count)
                      : SpillPartitionOfSalted(encoded, bucket_count, salt);
   };
-
-  std::vector<GroupState> groups;
-  std::vector<SpillFile> agg_parts;
+  Vec<GroupState> groups;
+  Vec<SpillFile> agg_parts;
   bool used_partition_agg = false;
   size_t partitioned_input_rows = 0;
-  std::vector<std::shared_ptr<QueryMemoryCharge>> group_charges;
+  Vec<Sp<QueryMemoryCharge>> group_charges;
   // Stream spilled inputs directly into a bounded hash table for plain
   // SUM/COUNT (including pivot CASE WHEN col = const THEN val END); abort and
   // rewind to recursive partitioning if cardinality or variable cells overflow.
   auto try_bounded_groups = [&]() -> StatusOr<bool> {
     if (!input.HasSpill() || statement.GroupBy().empty() ||
         aggregate_expressions.empty() || !ungrouped_slots.empty() ||
-        !std::ranges::all_of(group_key_columns,
-                             [](const auto& c) { return c.has_value(); })) {
+        !rg::all_of(group_key_columns,
+                    [](const auto& c) { return c.has_value(); })) {
       return false;
     }
-    const auto simple_case = [&](const Expression& e) {
+    const auto simple_case = [&](const Expr& e) {
       if (!IsType(e, TT::kCaseExp)) {
         return false;
       }
@@ -1476,7 +1434,7 @@ StatusOr<Relation> Project(TransactionContext& context,
         256 + (2 * sizeof(GroupState)) +
         ((input.schema.ColumnCount() + group_key_columns.size()) *
          sizeof(Value)) +
-        (aggregate_expressions.size() * (sizeof(AggregateAccumulator) + 128));
+        (aggregate_expressions.size() * (sizeof(AggAcc) + 128));
     const size_t op = ProcessMemoryBudget::Global().OpMemoryOverrideBytes();
     const size_t cap =
         std::min<size_t>(op != 0 ? op : (256U << 20),
@@ -1509,7 +1467,7 @@ StatusOr<Relation> Project(TransactionContext& context,
             group_charges.push_back(std::move(charge));
             reserved += chunk;
           }
-          if (!std::ranges::all_of(row.values_, IsFixedNumeric)) {
+          if (!rg::all_of(row.values_, IsFixedNumeric)) {
             retry = true;
             return false;
           }
@@ -1522,7 +1480,7 @@ StatusOr<Relation> Project(TransactionContext& context,
         rt->aggregate_input_rows = start_rows;
         rt->aggregate_updates = start_updates;
       }
-      std::vector<GroupState>().swap(groups);
+      Vec<GroupState>().swap(groups);
       AggStates().swap(aggregate_states);
       group_charges.clear();
       return false;
@@ -1544,10 +1502,6 @@ StatusOr<Relation> Project(TransactionContext& context,
                                          &partitioned_input_rows));
       input.ResetContents();
     } else if (!accumulated) {
-      if (input.HasColumnarOnly() &&
-          QueryMemoryBudget::Global().CanReserve(input.TotalRows() * 128)) {
-        RETURN_IF_FAIL(input.EnsureRowsMaterialized());
-      }
       bool parallel_done = false;
       if (ungrouped_slots.empty()) {
         ASSIGN_OR_RETURN(
@@ -1561,12 +1515,11 @@ StatusOr<Relation> Project(TransactionContext& context,
             statement.GroupBy().empty() && !statement.IsGroupAll() &&
             !statement.IsGroupByAll() && !aggregate_expressions.empty() &&
             input.TotalRows() > 0 &&
-            std::ranges::all_of(
-                aggregate_expressions, [](const AggregateExpression* a) {
-                  return a != nullptr && IsCountStar(*a) && !a->WhereFilter() &&
-                         !a->HasInnerGroupBy() &&
-                         a->Having() == AggregateHavingModifier::kNone;
-                });
+            rg::all_of(aggregate_expressions, [](const AggExpr* a) {
+              return a != nullptr && IsCountStar(*a) && !a->WhereFilter() &&
+                     !a->HasInnerGroupBy() &&
+                     a->Having() == AggregateHavingModifier::kNone;
+            });
         if (pure_count_star) {
           GroupState g = make_group();
           const auto n = static_cast<int64_t>(input.TotalRows());
@@ -1590,50 +1543,47 @@ StatusOr<Relation> Project(TransactionContext& context,
       rt->aggregate_groups += groups.size();
     }
   }
-
   Relation output = MakeEmptyLike(rt, input, /*copy_schema=*/false);
   const size_t in_cols = input.schema.ColumnCount();
   const size_t base_width = in_cols - std::min(hidden_columns, in_cols);
   const auto& select_list = statement.SelectList();
-  std::vector<Column> output_columns;
-  std::vector<std::vector<std::vector<size_t>>> star_groups(select_list.size());
-  std::vector<bool> star_proto(select_list.size(), false);
-  const auto produces_test_extra_pb = [](const SelectStatement& q,
-                                         auto&& self) -> bool {
-    for (const NamedExpression& item : q.SelectList()) {
+  Vec<Column> output_columns;
+  Vec<Vec<Vec<size_t>>> star_groups(select_list.size());
+  Vec<bool> star_proto(select_list.size(), false);
+  const auto produces_test_extra_pb = [](const Stmt& q, auto&& self) -> bool {
+    for (const NE& item : q.SelectList()) {
       if (!IsType(item.expression, TT::kFunctionCallExp)) {
         continue;
       }
       const auto& call = item.expression->AsFunctionCallExpression();
-      if (OneOf(call.FuncName(), std::string_view("__proto_new"),
-                std::string_view("__value_table_proto")) &&
+      if (OneOf(call.FuncName(), SV("__proto_new"),
+                SV("__value_table_proto")) &&
           !call.Args().empty() &&
           IsType(call.Args().front(), TT::kConstantValue)) {
         const Value& tv = call.Args().front()->AsConstantValue().GetValue();
         if (tv.type == VT::kVarChar &&
-            tv.value.varchar_value.find("TestExtraPB") !=
-                std::string_view::npos) {
+            tv.value.varchar_value.find("TestExtraPB") != SV::npos) {
           return true;
         }
       }
     }
-    return std::ranges::any_of(
-        q.UnionAll(), [&](const auto& br) { return br && self(*br, self); });
+    return rg::any_of(q.UnionAll(),
+                      [&](const auto& br) { return br && self(*br, self); });
   };
   const bool proto_value_star =
-      std::ranges::any_of(statement.Sources(), [&](const SelectSource& src) {
+      rg::any_of(statement.Sources(), [&](const Src& src) {
         return src.table == "TestExtraPBValueTable" ||
                src.table == "WithProtoValueTable" ||
                (src.query &&
                 produces_test_extra_pb(*src.query, produces_test_extra_pb));
       });
   // Keep bare `*` in FROM order even when a physical join reordered inputs.
-  std::vector<size_t> star_order(base_width);
+  Vec<size_t> star_order(base_width);
   std::iota(star_order.begin(), star_order.end(), 0);
   if (statement.Sources().size() > 1 &&
-      std::ranges::all_of(statement.Sources(), [](const SelectSource& s) {
+      rg::all_of(statement.Sources(), [](const Src& s) {
         return !s.from_nested_join && s.using_columns.empty() &&
-               OneOf(s.join_type, JoinType::kCross, JoinType::kInner);
+               OneOf(s.join_type, JT::kCross, JT::kInner);
       })) {
     const auto rank = [&](size_t col) {
       const auto& qual = input.schema.GetColumn(col).Name().schema;
@@ -1644,34 +1594,31 @@ StatusOr<Relation> Project(TransactionContext& context,
       }
       return statement.Sources().size();
     };
-    std::ranges::stable_sort(star_order, {}, rank);
+    rg::stable_sort(star_order, {}, rank);
   }
-  const std::vector<std::string> lowered_using =
-      input.using_columns != nullptr ? *input.using_columns
-                                     : std::vector<std::string>{};
-  std::vector<std::optional<ColumnName>> stars(select_list.size());
+  const Vec<Str> lowered_using =
+      input.using_columns != nullptr ? *input.using_columns : Vec<Str>{};
+  Vec<Opt<CN>> stars(select_list.size());
   for (size_t i = 0; i < select_list.size(); ++i) {
-    const NamedExpression& proj = select_list[i];
+    const NE& proj = select_list[i];
     stars[i] = SelectStar(statement, proj.expression);
     if (!stars[i]) {
       output_columns.push_back(ProjectionExpressionColumn(
           ProjectionName(proj, i), proj.expression, input.schema));
       continue;
     }
-    const ColumnName& req = *stars[i];
+    const CN& req = *stars[i];
     const bool qualified = !req.schema.empty();
     const StarModifiers* mods = proj.star_modifiers.get();
     if (mods != nullptr && !mods->replace_items.empty()) {
-      return StatusError(
-          StatusCode::kInvalidArgument,
+      return InvArg(
           "SELECT * REPLACE over this query shape is not supported; "
           "rewrite the star over a single relation");
     }
     if (proto_value_star && base_width == 1 &&
         input.schema.GetColumn(0).Type() == VT::kVarChar) {
       if (mods != nullptr) {
-        return StatusError(
-            StatusCode::kInvalidArgument,
+        return InvArg(
             "SELECT * EXCEPT/REPLACE over this table is not supported");
       }
       star_proto[i] = true;
@@ -1680,15 +1627,14 @@ StatusOr<Relation> Project(TransactionContext& context,
       output_columns.emplace_back("str_value", VT::kArray);
       continue;
     }
-    std::unordered_set<std::string> except_names;
-    std::unordered_set<std::string> except_matched;
+    std::unordered_set<Str> except_names;
+    std::unordered_set<Str> except_matched;
     if (mods != nullptr) {
       except_names.reserve(mods->except_columns.size());
       except_matched.reserve(mods->except_columns.size());
-      for (const std::string& entry : mods->except_columns) {
+      for (const Str& entry : mods->except_columns) {
         const size_t dot = entry.rfind('.');
-        except_names.insert(dot == std::string::npos ? entry
-                                                     : entry.substr(dot + 1));
+        except_names.insert(dot == Str::npos ? entry : entry.substr(dot + 1));
       }
     }
     const auto maybe_push = [&](size_t col) {
@@ -1696,7 +1642,7 @@ StatusOr<Relation> Project(TransactionContext& context,
       if (qualified && !IdentifierEquals(req.schema, cand.Name().schema)) {
         return;
       }
-      for (const std::string& entry : except_names) {
+      for (const Str& entry : except_names) {
         if (IdentifierEquals(entry, cand.Name().name)) {
           except_matched.insert(entry);
           return;
@@ -1706,9 +1652,9 @@ StatusOr<Relation> Project(TransactionContext& context,
       output_columns.push_back(ProjectionDomainColumn(cand.Name().name, cand));
     };
     if (!qualified && !lowered_using.empty()) {
-      std::vector<bool> consumed(base_width, false);
-      for (const std::string& uname : lowered_using) {
-        std::vector<size_t> grp;
+      Vec<bool> consumed(base_width, false);
+      for (const Str& uname : lowered_using) {
+        Vec<size_t> grp;
         for (size_t col = 0; col < base_width; ++col) {
           if (IdentifierEquals(uname,
                                input.schema.GetColumn(col).Name().name)) {
@@ -1734,48 +1680,33 @@ StatusOr<Relation> Project(TransactionContext& context,
       maybe_push(col);
     }
     if (mods != nullptr && except_matched.size() < except_names.size()) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "EXCEPT column not present in the star target");
+      return InvArg("EXCEPT column not present in the star target");
     }
   }
   for (size_t i = 0; i < select_list.size(); ++i) {
     if (stars[i] && !star_proto[i] && star_groups[i].empty()) {
-      return StatusError(
-          StatusCode::kInvalidArgument,
+      return InvArg(
           "unknown relation in select list: " +
-              (stars[i]->schema.empty() ? std::string("*")
-                                        : stars[i]->schema + ".*"));
+          (stars[i]->schema.empty() ? Str("*") : stars[i]->schema + ".*"));
     }
   }
   for (size_t k = 0; k < hidden_columns; ++k) {
     output_columns.emplace_back(input.schema.GetColumn(base_width + k));
   }
-
-  const std::vector<OrderTerm>& order_by = statement.OrderBy();
+  const Vec<OrderTerm>& order_by = statement.OrderBy();
   const bool has_order_by = !order_by.empty();
-  std::vector<SortKeyOrder> order_specs;
-  order_specs.reserve(order_by.size());
-  for (const OrderTerm& term : order_by) {
-    order_specs.emplace_back(term.ascending, term.nulls_first,
-                             CollationOfExpression(term.expression));
-  }
-  const bool bounded_sort =
-      !statement.Distinct() && statement.HasLimit() && !statement.WithTies() &&
-      statement.Offset() <=
-          std::numeric_limits<size_t>::max() - statement.Limit();
-  const size_t topn_capacity =
-      bounded_sort ? statement.Offset() + statement.Limit() : 0;
-  const bool top1_with_ties = !statement.Distinct() && statement.HasLimit() &&
-                              statement.WithTies() && statement.Limit() == 1 &&
-                              statement.Offset() == 0;
+  const SortConfig scfg = BuildSortConfig(statement);
+  const auto& order_specs = scfg.specs;
+  const bool bounded_sort = scfg.bounded;
+  const size_t topn_capacity = scfg.topn_capacity;
+  const bool top1_with_ties = scfg.top1_with_ties;
   const bool apply_with_ties_in_project =
       limit_applied != nullptr && has_order_by && statement.WithTies() &&
       !statement.Distinct();
   ExternalKeyedSorter sorter(order_specs, bounded_sort, topn_capacity,
                              top1_with_ties);
   Schema initial_output_schema("", output_columns);
-
-  std::vector<OptSize> order_positions(resolved_order_expressions.size());
+  Vec<OptSize> order_positions(resolved_order_expressions.size());
   for (size_t oi = 0; oi < resolved_order_expressions.size(); ++oi) {
     if (oi < order_by.size() && order_by[oi].ordinal_resolved) {
       continue;
@@ -1787,23 +1718,22 @@ StatusOr<Relation> Project(TransactionContext& context,
       order_positions[oi] = static_cast<size_t>(*ord - 1);
     }
   }
-
-  const auto pos_col = [&](const Expression& e) -> OptSize {
+  const auto pos_col = [&](const Expr& e) -> OptSize {
     return IsType(e, TT::kColumnValue) ? LocalCol(input.schema, ColName(e))
-                                       : std::nullopt;
+                                       : nullopt;
   };
   // Recognizes `CASE WHEN a IS [NOT] NULL THEN ... ELSE ...` (FULL OUTER JOIN
   // key coalesce) so evaluation copies one cell instead of running bytecode.
   const auto null_coalesce =
-      [&](const Expression& e) -> std::optional<std::pair<size_t, size_t>> {
+      [&](const Expr& e) -> Opt<std::pair<size_t, size_t>> {
     if (!IsType(e, TT::kCaseExp)) {
-      return std::nullopt;
+      return nullopt;
     }
     const auto& cs = e->AsCaseExpression();
     if (cs.when_clauses_.size() != 1 || !cs.else_clause_) {
-      return std::nullopt;
+      return nullopt;
     }
-    Expression cond = cs.when_clauses_[0].first;
+    Expr cond = cs.when_clauses_[0].first;
     bool negated = false;
     while (IsType(cond, TT::kUnaryExp) &&
            cond->AsUnaryExpression().Op() == UnaryOperation::kNot) {
@@ -1811,40 +1741,39 @@ StatusOr<Relation> Project(TransactionContext& context,
       cond = cond->AsUnaryExpression().Child();
     }
     if (!IsType(cond, TT::kUnaryExp)) {
-      return std::nullopt;
+      return nullopt;
     }
     const auto& u = cond->AsUnaryExpression();
     if (!OneOf(u.Op(), UnaryOperation::kIsNull, UnaryOperation::kIsNotNull)) {
-      return std::nullopt;
+      return nullopt;
     }
     const auto tc = pos_col(u.Child());
     const auto then_c = pos_col(cs.when_clauses_[0].second);
     const auto else_c = pos_col(cs.else_clause_);
     if (!tc || !then_c || !else_c) {
-      return std::nullopt;
+      return nullopt;
     }
     const bool not_null = (u.Op() == UnaryOperation::kIsNotNull) != negated;
     const size_t pref = not_null ? *then_c : *else_c;
     return *tc == pref
                ? std::optional(std::pair{pref, not_null ? *else_c : *then_c})
-               : std::nullopt;
+               : nullopt;
   };
-
   struct BoundProj {
     enum class Kind : uint8_t { kNone, kCol, kCoalesce, kProg };
     Kind kind{Kind::kNone};
     size_t col{0};
     size_t fb{0};
     bool can_move{false};
-    std::optional<BytecodeProgram> prog{};
+    Opt<BytecodeProgram> prog{};
   };
   using BK = BoundProj::Kind;
-  std::vector<BoundProj> bound_projs(select_list.size());
+  Vec<BoundProj> bound_projs(select_list.size());
   if (!grouped && outer == nullptr && lowered_using.empty()) {
     for (size_t i = 0; i < select_list.size(); ++i) {
-      const Expression& e = select_list[i].expression;
+      const Expr& e = select_list[i].expression;
       if (!e || ContainsQuery(e) ||
-          !rg::all_of(e->TouchedColumns(), [&](const ColumnName& cn) {
+          !rg::all_of(e->TouchedColumns(), [&](const CN& cn) {
             return LocalCol(input.schema, cn).has_value();
           })) {
         continue;
@@ -1867,24 +1796,22 @@ StatusOr<Relation> Project(TransactionContext& context,
     const Value& v = r[c];
     return v.IsNull() ? r[fb] : v;
   };
-  const auto finish_topn = [&](Relation&& rel, std::vector<Column>& cols,
-                               size_t in_rows, TimePoint sort_begin,
-                               bool always_record_sort) {
+  const auto finish_topn = [&](Relation&& rel, Vec<Column>& cols,
+                               size_t in_rows, TimePoint sort_begin) {
     RecordTopN(rt, topn_capacity, in_rows);
-    if (rt != nullptr && (always_record_sort || in_rows > 0)) {
+    if (rt != nullptr) {
       rt->sort_ms += ElapsedMs(sort_begin);
     }
     return FinishProjected(rt, std::move(rel), cols, project_begin);
   };
   const bool plain_ungrouped = !grouped && !having_expr && outer == nullptr &&
                                lowered_using.empty() && !input.HasSpill();
-
   // Stage A: rank rows by ORDER BY keys first and materialize only winners
   // (Lean: topn_deferred_safe_projection_sound). Non-volatile throwing
   // programs are deferred under bounded_sort and validated on discarded rows.
-  std::vector<TopNOutputSlot> stage_a_slots;
-  std::vector<ColumnarTopNKey> stage_a_keys;
-  std::vector<const BytecodeProgram*> stage_a_validate_progs;
+  Vec<TopNOutputSlot> stage_a_slots;
+  Vec<ColumnarTopNKey> stage_a_keys;
+  Vec<const BytecodeProgram*> stage_a_validate_progs;
   const auto build_stage_a = [&]() -> bool {
     if (!plain_ungrouped || !has_order_by ||
         !(bounded_sort || top1_with_ties) || apply_with_ties_in_project ||
@@ -1907,7 +1834,7 @@ StatusOr<Relation> Project(TransactionContext& context,
         stage_a_slots.push_back(
             {.col = bp.col, .is_coalesce = true, .fallback_col = bp.fb});
       } else if (bp.kind == BK::kProg) {
-        const Expression& expr = select_list[i].expression;
+        const Expr& expr = select_list[i].expression;
         if (!SafeToReduceEvaluationCountWithSchema(expr, input.schema)) {
           if (!bounded_sort || ContainsVolatileCall(expr)) {
             return false;
@@ -1922,7 +1849,7 @@ StatusOr<Relation> Project(TransactionContext& context,
     if (stage_a_slots.size() != output_columns.size()) {
       return false;
     }
-    const auto has_out_name = [&](const ColumnName& cn) {
+    const auto has_out_name = [&](const CN& cn) {
       return rg::any_of(output_columns, [&](const Column& c) {
         return IdentifierEquals(c.Name().name, cn.name) &&
                QualMatches(c.Name(), cn.schema);
@@ -1949,7 +1876,7 @@ StatusOr<Relation> Project(TransactionContext& context,
       }
       return true;
     };
-    const auto unshadowed = [&](const Expression& node) {
+    const auto unshadowed = [&](const Expr& node) {
       return rg::all_of(node->TouchedColumns(), [&](const auto& cn) {
         const auto base = LocalCol(input.schema, cn);
         if (!base) {
@@ -1975,7 +1902,7 @@ StatusOr<Relation> Project(TransactionContext& context,
         }
         continue;
       }
-      const Expression& expr = resolved_order_expressions[oi];
+      const Expr& expr = resolved_order_expressions[oi];
       if (!expr) {
         return false;
       }
@@ -2023,150 +1950,15 @@ StatusOr<Relation> Project(TransactionContext& context,
     return true;
   };
   const bool stage_a_eligible = build_stage_a();
-
-  if (stage_a_eligible && stage_a_validate_progs.empty() && !top1_with_ties &&
-      input.HasColumnarOnly()) {
-    RETURN_IF_FAIL(input.GetStatus());
-    const auto sort_begin = std::chrono::steady_clock::now();
-    ASSIGN_OR_RETURN(
-        ColumnarTopNResult, topn_res,
-        TryColumnarBoundedTopN(*input.columnar, input.schema,
-                               initial_output_schema, stage_a_slots,
-                               stage_a_keys, order_specs, topn_capacity));
-    if (topn_res) {
-      Relation col_out = MakeEmptyLike(rt, input, /*copy_schema=*/false);
-      col_out.SetColumnarTable(std::move(topn_res->first), topn_res->second);
-      return finish_topn(std::move(col_out), output_columns,
-                         input.columnar->total_rows, sort_begin, false);
-    }
-  }
-
-  // Stage B: columnar projection before sorting/TopN when ORDER BY only reads
-  // projected output columns (or is absent).
-  if (plain_ungrouped && !stage_a_eligible && !apply_with_ties_in_project &&
-      (!has_order_by || (hidden_columns == 0 && !statement.Distinct())) &&
-      input.HasColumnarOnly()) {
-    const size_t visible_width = output_columns.size() - hidden_columns;
-    std::vector<ColumnarTopNKey> stage_b_keys;
-    std::vector<Expression> proj_exprs;
-    bool stage_b_topn_ok = bounded_sort;
-    const auto build_stage_b = [&]() -> bool {
-      if (has_order_by) {
-        stage_b_keys.reserve(resolved_order_expressions.size());
-        for (size_t oi = 0; oi < resolved_order_expressions.size(); ++oi) {
-          if (order_positions[oi]) {
-            stage_b_keys.push_back(ColumnarTopNKey::Direct(
-                static_cast<slot_t>(*order_positions[oi])));
-            continue;
-          }
-          if (IsType(order_by[oi].expression, TT::kColumnValue)) {
-            const auto off = LocalCol(initial_output_schema,
-                                      ColName(order_by[oi].expression));
-            if (!off || *off >= output_columns.size()) {
-              return false;
-            }
-            stage_b_keys.push_back(
-                ColumnarTopNKey::Direct(static_cast<slot_t>(*off)));
-            continue;
-          }
-          const Expression& expr = resolved_order_expressions[oi];
-          if (!IsPureScalar(expr) ||
-              !rg::all_of(expr->TouchedColumns(), [&](const auto& cn) {
-                const auto off = LocalCol(initial_output_schema, cn);
-                return off && *off < output_columns.size();
-              })) {
-            return false;
-          }
-          if (stage_b_topn_ok) {
-            if (auto key = TryCompileTopNKey(expr, initial_output_schema)) {
-              stage_b_keys.push_back(std::move(*key));
-              continue;
-            }
-          }
-          stage_b_topn_ok = false;
-        }
-      }
-      proj_exprs.reserve(visible_width);
-      for (size_t i = 0; i < select_list.size(); ++i) {
-        const Expression& e = select_list[i].expression;
-        if (!e || star_proto[i]) {
-          return false;
-        }
-        if (!star_groups[i].empty()) {
-          for (const auto& grp : star_groups[i]) {
-            if (grp.size() != 1) {
-              return false;
-            }
-            const ColumnName& cn = input.schema.GetColumn(grp.front()).Name();
-            if (LocalColumnOffset(input.schema, cn) != grp.front()) {
-              return false;
-            }
-            proj_exprs.push_back(ColumnValueExp(cn));
-          }
-          continue;
-        }
-        if (ContainsQuery(e) || ContainsAggregate(e) ||
-            (e->Type() == TT::kConstantValue && IsParamSlot(e))) {
-          return false;
-        }
-        proj_exprs.push_back(e);
-      }
-      return proj_exprs.size() == visible_width;
-    };
-    if (build_stage_b()) {
-      std::vector<Column> vis_cols(
-          output_columns.begin(),
-          output_columns.begin() + static_cast<std::ptrdiff_t>(visible_width));
-      const auto plan = CompiledColumnarProjection::Compile(
-          proj_exprs, input.schema, Schema("", vis_cols));
-      ASSIGN_OR_RETURN(
-          std::optional<std::shared_ptr<ColumnarTable>>, projected_col,
-          TryProjectColumnarTable(plan, *input.columnar, &input.columnar));
-      if (projected_col) {
-        const bool all_uniform =
-            (*projected_col)->total_rows > 0 &&
-            rg::all_of((*projected_col)->chunks, [](const ColumnarChunk& ch) {
-              return rg::all_of(ch.columns, &ColumnarColumn::is_uniform);
-            });
-        Relation col_out = MakeEmptyLike(rt, input, /*copy_schema=*/false);
-        col_out.SetColumnarTable(std::move(*projected_col), all_uniform);
-        RefineProjectionTypes(col_out, vis_cols);
-        col_out.schema = Schema("", vis_cols);
-        if (has_order_by) {
-          if (bounded_sort && stage_b_topn_ok &&
-              stage_b_keys.size() == order_specs.size()) {
-            const auto sort_begin = std::chrono::steady_clock::now();
-            const size_t total_in = col_out.columnar->total_rows;
-            ASSIGN_OR_RETURN(
-                ColumnarTopNResult, topn_res,
-                TryColumnarBoundedTopN(*col_out.columnar, col_out.schema,
-                                       col_out.schema, {}, stage_b_keys,
-                                       order_specs, topn_capacity));
-            if (topn_res) {
-              col_out.SetColumnarTable(std::move(topn_res->first),
-                                       topn_res->second);
-              return finish_topn(std::move(col_out), vis_cols, total_in,
-                                 sort_begin, false);
-            }
-          }
-          RETURN_IF_FAIL(
-              ApplyOrderBy(context, statement, &col_out, outer, ctes));
-        }
-        RecordProjectMs(rt, project_begin);
-        return col_out;
-      }
-    }
-  }
-
   if (stage_a_eligible && !input.HasSpill() &&
-      (!input.HasColumnarOnly() ||
+      (!input.HasVirtualNullRowsOnly() ||
        QueryMemoryBudget::Global().CanReserve(input.TotalRows() * 160))) {
     RETURN_IF_FAIL(input.EnsureRowsMaterialized());
-    if (!input.HasSpill() && !input.HasColumnarOnly()) {
+    if (!input.HasSpill() && !input.HasVirtualNullRowsOnly()) {
       const size_t n_rows = input.rows.size();
       const size_t cap = std::min(topn_capacity, n_rows);
-      std::vector<size_t> prog_keys;
-      std::vector<int> key_to_prog(stage_a_keys.size(), -1);
+      Vec<size_t> prog_keys;
+      Vec<int> key_to_prog(stage_a_keys.size(), -1);
       for (size_t k = 0; k < stage_a_keys.size(); ++k) {
         if (stage_a_keys[k].program) {
           key_to_prog[k] = static_cast<int>(prog_keys.size());
@@ -2183,7 +1975,7 @@ StatusOr<Relation> Project(TransactionContext& context,
               val_bytes)) {
         RETURN_IF_FAIL(input.GetStatus());
         const auto sort_begin = std::chrono::steady_clock::now();
-        std::vector<Value> prog_vals(n_rows * n_prog);
+        Vec<Value> prog_vals(n_rows * n_prog);
         for (size_t r = 0; r < n_rows; ++r) {
           for (size_t p = 0; p < n_prog; ++p) {
             ASSIGN_OR_RETURN(
@@ -2216,7 +2008,7 @@ StatusOr<Relation> Project(TransactionContext& context,
           const int c = cmp_rows(a, b);
           return c != 0 ? c < 0 : a < b;
         };
-        std::vector<size_t> positions;
+        Vec<size_t> positions;
         positions.reserve(pos_cap);
         if (top1_with_ties) {
           // Lean proof: single_pass_argmax_eq_filterMaxRows.
@@ -2241,10 +2033,10 @@ StatusOr<Relation> Project(TransactionContext& context,
               std::push_heap(positions.begin(), positions.end(), before);
             }
           }
-          std::ranges::sort(positions, before);
+          rg::sort(positions, before);
         }
         if (!stage_a_validate_progs.empty() && positions.size() < n_rows) {
-          std::vector<uint8_t> selected;
+          Vec<uint8_t> selected;
           if (!positions.empty()) {
             selected.assign(n_rows, 0);
             for (const size_t pos : positions) {
@@ -2279,7 +2071,7 @@ StatusOr<Relation> Project(TransactionContext& context,
         }
         for (const size_t pos : positions) {
           const Row& src = input.rows[pos];
-          std::vector<Value> values;
+          Vec<Value> values;
           values.reserve(stage_a_slots.size());
           for (const TopNOutputSlot& sl : stage_a_slots) {
             if (sl.program != nullptr) {
@@ -2295,22 +2087,18 @@ StatusOr<Relation> Project(TransactionContext& context,
         }
         RETURN_IF_FAIL(FinishAndCheck(output));
         return finish_topn(std::move(output), output_columns, n_rows,
-                           sort_begin, true);
+                           sort_begin);
       }
     }
   }
-  if (input.HasColumnarOnly() &&
-      QueryMemoryBudget::Global().CanReserve(input.TotalRows() * 128)) {
-    RETURN_IF_FAIL(input.EnsureRowsMaterialized());
-  }
-
   const bool resident_plain = plain_ungrouped && !has_order_by &&
-                              !input.HasSpill() && !input.HasColumnarOnly();
+                              !input.HasSpill() &&
+                              !input.HasVirtualNullRowsOnly();
   // Resident, duplicate-free column-only projection: transfer row buffers in
   // place instead of allocating a second relation.
   if (resident_plain) {
-    std::vector<size_t> transfer;
-    std::vector<bool> seen(in_cols, false);
+    Vec<size_t> transfer;
+    Vec<bool> seen(in_cols, false);
     const auto build_transfer = [&]() -> bool {
       const auto add = [&](size_t off) {
         if (off >= seen.size() || seen[off]) {
@@ -2349,7 +2137,7 @@ StatusOr<Relation> Project(TransactionContext& context,
               n >= kParallelGroupMinRows ? ParallelWorkerCount(n / 8192) : 1;
           RETURN_IF_FAIL(RunParallelSlices(
               n, workers, [&](size_t /*w*/, size_t lo, size_t hi) -> Status {
-                std::vector<Value> vals;
+                Vec<Value> vals;
                 if (!ordered) {
                   vals.reserve(transfer.size());
                 }
@@ -2374,7 +2162,6 @@ StatusOr<Relation> Project(TransactionContext& context,
       }
     }
   }
-
   // Fully bound non-widening projection: reuse each consumed row's buffer,
   // evaluating all cells before swapping. Fixed-width outputs keep the input's
   // memory charge; variable-width outputs fall back to AddRowWithKnownBytes.
@@ -2393,7 +2180,7 @@ StatusOr<Relation> Project(TransactionContext& context,
     const bool has_prog = rg::any_of(
         bound_projs, [](const BoundProj& bp) { return bp.kind == BK::kProg; });
     if (!has_prog) {
-      std::vector<size_t> reads(in_cols, 0);
+      Vec<size_t> reads(in_cols, 0);
       const auto bump = [&](size_t c, size_t d) {
         if (c < in_cols) {
           reads[c] += d;
@@ -2412,9 +2199,9 @@ StatusOr<Relation> Project(TransactionContext& context,
             bp.kind == BK::kCol && bp.col < in_cols && reads[bp.col] == 1;
       }
     }
-    const auto eval_row = [&](Row& row, std::vector<Value>& vals,
-                              std::vector<ColumnTypeTracker>& track,
-                              bool* non_num, size_t* row_bytes) -> Status {
+    const auto eval_row = [&](Row& row, Vec<Value>& vals,
+                              Vec<ColumnTypeTracker>& track, bool* non_num,
+                              size_t* row_bytes) -> Status {
       vals.clear();
       size_t bytes = 64;
       for (size_t i = 0; i < nout; ++i) {
@@ -2455,14 +2242,14 @@ StatusOr<Relation> Project(TransactionContext& context,
                                     flush_gran);
       }
     };
-    std::vector<std::vector<ColumnTypeTracker>> worker_cols(
-        workers, std::vector<ColumnTypeTracker>(nout));
+    Vec<Vec<ColumnTypeTracker>> worker_cols(workers,
+                                            Vec<ColumnTypeTracker>(nout));
     bool kept_in_input = false;
     if (workers > 1 && retain_charge) {
-      std::vector<uint8_t> non_num(workers, 0);
+      Vec<uint8_t> non_num(workers, 0);
       RETURN_IF_FAIL(RunParallelSlices(
           n, workers, [&](size_t w, size_t lo, size_t hi) -> Status {
-            std::vector<Value> vals;
+            Vec<Value> vals;
             vals.reserve(nout);
             bool local_nn = false;
             for (size_t r = lo; r < hi; ++r) {
@@ -2479,8 +2266,8 @@ StatusOr<Relation> Project(TransactionContext& context,
         drain_prefix(n);
       }
     } else if (workers > 1) {
-      std::vector<Relation> shards(workers);
-      std::vector<ExecutionRuntime> shard_rts(workers);
+      Vec<Relation> shards(workers);
+      Vec<ER> shard_rts(workers);
       for (size_t w = 0; w < workers; ++w) {
         shards[w].set_runtime(&shard_rts[w]);
         shards[w].schema = output.schema;
@@ -2490,7 +2277,7 @@ StatusOr<Relation> Project(TransactionContext& context,
             if (Relation::HasAmpleMemoryBudget()) {
               shards[w].rows.reserve(hi - lo);
             }
-            std::vector<Value> vals;
+            Vec<Value> vals;
             vals.reserve(nout);
             for (size_t r = lo; r < hi; ++r) {
               size_t row_bytes = 0;
@@ -2508,7 +2295,7 @@ StatusOr<Relation> Project(TransactionContext& context,
       }
       RETURN_IF_FAIL(Relation::MergeShardsInto(shards, &output));
     } else {
-      std::vector<Value> vals;
+      Vec<Value> vals;
       vals.reserve(nout);
       for (size_t r = 0; r < n; ++r) {
         size_t row_bytes = 0;
@@ -2540,8 +2327,7 @@ StatusOr<Relation> Project(TransactionContext& context,
     return FinishProjected(rt, std::move(output), output_columns, project_begin,
                            /*refine=*/false);
   }
-
-  const std::vector<std::string>* const using_ptr =
+  const Vec<Str>* const using_ptr =
       lowered_using.empty() ? nullptr : &lowered_using;
   auto emit = [&](const Row& rep,
                   const AggregateResultMap* aggregates) -> Status {
@@ -2558,24 +2344,24 @@ StatusOr<Relation> Project(TransactionContext& context,
         return Status::kSuccess;
       }
     }
-    std::vector<Value> values;
+    Vec<Value> values;
     values.reserve(output_columns.size());
     for (size_t i = 0; i < select_list.size(); ++i) {
       const BoundProj& bp = bound_projs[i];
       if (star_proto[i]) {
-        const ColumnName base = input.schema.GetColumn(0).Name();
+        const CN base = input.schema.GetColumn(0).Name();
         for (const char* field : {"int32_val1", "int32_val2", "str_value"}) {
           ASSIGN_OR_RETURN(
               Value, fv,
-              TryEvaluate(FunctionCallExp(
-                              "__get_field_safe",
-                              {ColumnValueExp(base),
-                               ConstantValueExp(Value(std::string(field)))}),
-                          scope, aggregates, context, ctes));
+              TryEvaluate(
+                  FunctionCallExp("__get_field_safe",
+                                  {ColumnValueExp(base),
+                                   ConstantValueExp(Value(Str(field)))}),
+                  scope, aggregates, context, ctes));
           values.push_back(std::move(fv));
         }
       } else if (!star_groups[i].empty()) {
-        for (const std::vector<size_t>& grp : star_groups[i]) {
+        for (const Vec<size_t>& grp : star_groups[i]) {
           Value merged;
           for (const size_t col : grp) {
             if (!rep.values_[col].IsNull()) {
@@ -2622,7 +2408,7 @@ StatusOr<Relation> Project(TransactionContext& context,
       base_scope.outer = &proj_scope;
     }
     const Scope& active = ungrouped_ties ? base_scope : proj_scope;
-    std::vector<Value> keys;
+    Vec<Value> keys;
     keys.reserve(order_by.size());
     for (size_t k = 0; k < resolved_order_expressions.size(); ++k) {
       if (order_positions[k]) {
@@ -2637,30 +2423,28 @@ StatusOr<Relation> Project(TransactionContext& context,
     return sorter.Add(
         KeyedRow{.keys = std::move(keys), .row = std::move(out_row)});
   };
-
   // Fast grouped emit when every GROUP BY key is a plain column and every
   // SELECT / ORDER BY / HAVING reference is a group key or top-level aggregate.
   struct FastItem {
     bool is_key{false};
     size_t index{0};
   };
-  std::vector<slot_t> fast_keys;
-  std::vector<FastItem> fast_items;
-  std::vector<FastItem> fast_order;
+  Vec<slot_t> fast_keys;
+  Vec<FastItem> fast_items;
+  Vec<FastItem> fast_order;
   const bool fast_emit = [&]() -> bool {
     if (!grouped || platform::EnvTruthy("TINYLAMB_LEGACY_PLANNER") ||
         rg::any_of(order_positions, &OptSize::has_value)) {
       return false;
     }
-    for (const Expression& key : statement.GroupBy()) {
+    for (const Expr& key : statement.GroupBy()) {
       const auto off = LookupCol(input.schema, key);
       if (!off) {
         return false;
       }
       fast_keys.push_back(static_cast<slot_t>(*off));
     }
-    const auto classify = [&](const Expression& e,
-                              std::vector<FastItem>& dst) -> bool {
+    const auto classify = [&](const Expr& e, Vec<FastItem>& dst) -> bool {
       if (const auto off = LookupCol(input.schema, e)) {
         if (const auto idx = FindIdx(fast_keys, static_cast<slot_t>(*off))) {
           dst.push_back({.is_key = true, .index = *idx});
@@ -2676,18 +2460,16 @@ StatusOr<Relation> Project(TransactionContext& context,
       return false;
     };
     return rg::all_of(select_list,
-                      [&](const NamedExpression& item) {
+                      [&](const NE& item) {
                         return classify(item.expression, fast_items);
                       }) &&
-           rg::all_of(resolved_order_expressions,
-                      [&](const Expression& key) {
-                        return classify(key, fast_order);
-                      }) &&
+           rg::all_of(
+               resolved_order_expressions,
+               [&](const Expr& key) { return classify(key, fast_order); }) &&
            (!having_expr ||
             HavingRefsOnlyKeysAndAggs(having_expr, input.schema, fast_keys));
   }();
-
-  std::vector<Value> finished_values;
+  Vec<Value> finished_values;
   AggregateResultMap agg_results_hoisted;
   OptSize simple_having_idx;
   BO simple_having_op = BO::kEquals;
@@ -2708,12 +2490,10 @@ StatusOr<Relation> Project(TransactionContext& context,
       }
     }
   }
-
-  const auto emit_group_batch = [&](const std::vector<GroupState>& batch_groups,
+  const auto emit_group_batch = [&](const Vec<GroupState>& batch_groups,
                                     AggStates& batch_states) -> Status {
-    const auto gather = [&](const std::vector<FastItem>& items,
-                            const Row& rep) {
-      std::vector<Value> out;
+    const auto gather = [&](const Vec<FastItem>& items, const Row& rep) {
+      Vec<Value> out;
       out.reserve(items.size());
       for (const FastItem& it : items) {
         out.push_back(it.is_key ? rep.values_[fast_keys[it.index]]
@@ -2726,8 +2506,7 @@ StatusOr<Relation> Project(TransactionContext& context,
         AggregateResultMap results;
         results.reserve(aggregate_expressions.size());
         for (size_t i = 0; i < aggregate_expressions.size(); ++i) {
-          AggregateAccumulator& acc =
-              batch_states[group.accumulator_offset + i];
+          AggAcc& acc = batch_states[group.accumulator_offset + i];
           ASSIGN_OR_RETURN(Value, fin, acc.TryFinish());
           results.emplace(acc.expression, std::move(fin));
         }
@@ -2777,7 +2556,6 @@ StatusOr<Relation> Project(TransactionContext& context,
     }
     return Status::kSuccess;
   };
-
   if (grouped && used_partition_agg) {
     constexpr size_t kSubParts = 16;
     constexpr size_t kMaxDepth = 3;
@@ -2801,7 +2579,7 @@ StatusOr<Relation> Project(TransactionContext& context,
     const size_t min_split =
         (!budget.Unlimited() && budget.Limit() < (1ULL << 20)) ? 16 : 1024;
     if (partitioned_input_rows == 0 && statement.IsGroupAll()) {
-      std::vector<GroupState> empty_groups{make_group()};
+      Vec<GroupState> empty_groups{make_group()};
       if (rt != nullptr) {
         ++rt->aggregate_groups;
       }
@@ -2813,7 +2591,7 @@ StatusOr<Relation> Project(TransactionContext& context,
       bool overflowed = false;
       {
         GroupKeyMap offsets;
-        std::vector<GroupState> local_groups;
+        Vec<GroupState> local_groups;
         AggStates local_states;
         ASSIGN_OR_RETURN(SpillFile::RowReader, reader,
                          work.file.OpenRowReader());
@@ -2844,7 +2622,7 @@ StatusOr<Relation> Project(TransactionContext& context,
           continue;
         }
       }
-      std::vector<SpillFile> sub_parts;
+      Vec<SpillFile> sub_parts;
       RETURN_IF_FAIL(PartitionIntoSpills(work.file, kSubParts, work.depth + 1,
                                          partition_bucket, &sub_parts));
       work.file = SpillFile{};
@@ -2861,31 +2639,14 @@ StatusOr<Relation> Project(TransactionContext& context,
     RETURN_IF_FAIL(ForEachRowStatus(
         input, [&](const Row& row) { return emit(row, nullptr); }));
   }
-
   if (has_order_by) {
-    const auto sort_begin = std::chrono::steady_clock::now();
-    if (sorter.UsedBoundedHeap()) {
-      RecordTopN(rt, topn_capacity, sorter.TotalInputRows());
-    }
-    const auto add_row = [&](Row&& r) {
-      output.AddRow(std::move(r));
-      return Status::kSuccess;
-    };
-    if (!sorter.Empty()) {
-      RETURN_IF_FAIL(
-          apply_with_ties_in_project
-              ? sorter.EmitSortedWithTies(statement.Offset(), statement.Limit(),
-                                          statement.HasLimit(), add_row)
-              : sorter.EmitSorted(add_row));
-    }
+    RETURN_IF_FAIL(EmitSortedToRelation(sorter, statement, topn_capacity,
+                                        apply_with_ties_in_project, rt,
+                                        &output));
     if (apply_with_ties_in_project) {
       *limit_applied = true;
     }
-    if (rt != nullptr) {
-      rt->sort_ms += ElapsedMs(sort_begin);
-    }
   }
-
   RETURN_IF_FAIL(output.FinishSpill());
   if (hidden_columns > 0) {
     const size_t vis = output_columns.size() - hidden_columns;
@@ -2916,15 +2677,13 @@ StatusOr<Relation> Project(TransactionContext& context,
 // (2) evaluate windows into $winN and apply QUALIFY; (3) re-project and restore
 // DISTINCT / ORDER BY / LIMIT.
 StatusOr<Relation> ExecuteWindowOverAggregate(
-    TransactionContext& context, const SelectStatement& statement,
-    Relation input, const Scope* outer, const CteMap& ctes, bool apply_where,
-    bool build_grouped_input, bool columnar_output) {
+    Txn& context, const Stmt& statement, Relation input, const Scope* outer,
+    const CteMap& ctes, bool apply_where, bool build_grouped_input) {
   const auto& sel = statement.SelectList();
-  if (statement.HasDistinctOn() ||
-      rg::any_of(sel, [&](const NamedExpression& p) {
+  if (statement.HasDistinctOn() || rg::any_of(sel, [&](const NE& p) {
         return SelectStar(statement, p.expression).has_value();
       })) {
-    return InvArg(std::string(kWinGroupUnsupported));
+    return InvArg(Str(kWinGroupUnsupported));
   }
   if (!build_grouped_input) {
     ExprVec order_check;
@@ -2937,24 +2696,22 @@ StatusOr<Relation> ExecuteWindowOverAggregate(
         input.schema));
   }
   ExprVec window_nodes;
-  const auto collect_wins = [&](const Expression& root) {
-    VisitTag(root, TT::kWindowFunctionExp, [&](const Expression& e) {
-      const std::string key = e->ToString();
-      if (rg::none_of(window_nodes, [&](const Expression& s) {
-            return s->ToString() == key;
-          })) {
+  const auto collect_wins = [&](const Expr& root) {
+    VisitTag(root, TT::kWindowFunctionExp, [&](const Expr& e) {
+      const Str key = e->ToString();
+      if (rg::none_of(window_nodes,
+                      [&](const Expr& s) { return s->ToString() == key; })) {
         window_nodes.push_back(e);
       }
     });
   };
-  rg::for_each(sel, collect_wins, &NamedExpression::expression);
+  rg::for_each(sel, collect_wins, &NE::expression);
   rg::for_each(statement.OrderBy(), collect_wins, &OrderTerm::expression);
   collect_wins(statement.Qualify());
-
-  std::vector<NamedExpression> grouped_select;
+  Vec<NE> grouped_select;
   grouped_select.reserve(sel.size());
-  std::vector<std::string> proj_names(sel.size());
-  std::vector<bool> item_has_window(sel.size(), false);
+  Vec<Str> proj_names(sel.size());
+  Vec<bool> item_has_window(sel.size(), false);
   StrMap alias_columns;
   for (size_t i = 0; i < sel.size(); ++i) {
     proj_names[i] = ProjectionName(sel[i], i);
@@ -2973,23 +2730,22 @@ StatusOr<Relation> ExecuteWindowOverAggregate(
     if (item_has_window[i] || !sel[i].expression) {
       continue;
     }
-    const auto matches =
-        std::ranges::count_if(proj_names, [&](const std::string& n) {
-          return IdentifierEquals(proj_names[i], n);
-        });
+    const auto matches = rg::count_if(proj_names, [&](const Str& n) {
+      return IdentifierEquals(proj_names[i], n);
+    });
     if (matches == 1) {
-      const std::string key = sel[i].expression->ToString();
+      const Str key = sel[i].expression->ToString();
       existing_columns.emplace(key, proj_names[i]);
       if (sel[i].expression->Type() == TT::kAggregateExp) {
         aggregate_columns.emplace(key, proj_names[i]);
       }
     }
   }
-  std::vector<std::pair<std::string, Expression>> hidden_aggregates;
-  std::vector<NamedExpression> partition_items;
+  Vec<std::pair<Str, Expr>> hidden_aggregates;
+  Vec<NE> partition_items;
   StrMap partition_columns;
-  const auto reg_aggs = [&](const Expression& root) {
-    VisitTag(root, TT::kAggregateExp, [&](const Expression& e) {
+  const auto reg_aggs = [&](const Expr& root) {
+    VisitTag(root, TT::kAggregateExp, [&](const Expr& e) {
       (void)InternAggregate(e, &aggregate_columns, &hidden_aggregates);
     });
   };
@@ -3000,10 +2756,9 @@ StatusOr<Relation> ExecuteWindowOverAggregate(
       reg_aggs(sel[i].expression);
     }
   }
-  const auto materialize =
-      [&](const Expression& e, const char* prefix, StrMap& map,
-          std::vector<NamedExpression>& dst) -> Expression {
-    const std::string key = e->ToString();
+  const auto materialize = [&](const Expr& e, const char* prefix, StrMap& map,
+                               Vec<NE>& dst) -> Expr {
+    const Str key = e->ToString();
     if (const auto it = existing_columns.find(key);
         it != existing_columns.end()) {
       return ColRef(it->second);
@@ -3014,18 +2769,17 @@ StatusOr<Relation> ExecuteWindowOverAggregate(
     }
     return ColRef(it->second);
   };
-  const auto point_at_grouped_input =
-      [&](const Expression& node) -> std::optional<Expression> {
+  const auto point_at_grouped_input = [&](const Expr& node) -> OptExpr {
     if (node->Type() == TT::kAggregateExp) {
       return ColRef(
           InternAggregate(node, &aggregate_columns, &hidden_aggregates));
     }
     if (node->Type() != TT::kColumnValue) {
-      return std::nullopt;
+      return nullopt;
     }
-    const ColumnName& col = node->AsColumnValue().GetColumnName();
+    const CN& col = node->AsColumnValue().GetColumnName();
     if (col.name == "*") {
-      return std::nullopt;
+      return nullopt;
     }
     if (col.schema.empty()) {
       for (size_t i = 0; i < sel.size(); ++i) {
@@ -3037,8 +2791,7 @@ StatusOr<Relation> ExecuteWindowOverAggregate(
     }
     return materialize(node, "$pk", partition_columns, partition_items);
   };
-
-  std::vector<std::shared_ptr<WindowFunctionCallExpression>> rewritten_windows;
+  Vec<Sp<WindowFunctionCallExpression>> rewritten_windows;
   rewritten_windows.reserve(window_nodes.size());
   for (size_t w = 0; w < window_nodes.size(); ++w) {
     aggregate_columns.emplace(window_nodes[w]->ToString(),
@@ -3046,14 +2799,14 @@ StatusOr<Relation> ExecuteWindowOverAggregate(
     auto rewritten = std::dynamic_pointer_cast<WindowFunctionCallExpression>(
         WithExpressionChildren(window_nodes[w],
                                ExpressionChildren(window_nodes[w])));
-    for (Expression& arg : rewritten->args) {
+    for (Expr& arg : rewritten->args) {
       arg = ReplaceSubExpressions(arg, point_at_grouped_input);
     }
     if (rewritten->where_filter) {
       rewritten->where_filter = ReplaceSubExpressions(rewritten->where_filter,
                                                       point_at_grouped_input);
     }
-    for (Expression& key : rewritten->partition_by) {
+    for (Expr& key : rewritten->partition_by) {
       if (key) {
         key = materialize(key, "$pk", partition_columns, partition_items);
       }
@@ -3075,10 +2828,10 @@ StatusOr<Relation> ExecuteWindowOverAggregate(
   for (const auto& [name, agg] : hidden_aggregates) {
     grouped_select.emplace_back(name, agg);
   }
-  for (const NamedExpression& item : partition_items) {
+  for (const NE& item : partition_items) {
     grouped_select.emplace_back(item);
   }
-  const auto lookup_alias = [&](const Expression& n) -> const std::string* {
+  const auto lookup_alias = [&](const Expr& n) -> const Str* {
     if (n->Type() != TT::kColumnValue || !ColName(n).schema.empty()) {
       return nullptr;
     }
@@ -3086,14 +2839,14 @@ StatusOr<Relation> ExecuteWindowOverAggregate(
     return it != alias_columns.end() ? &it->second : nullptr;
   };
   // Materialize plain ORDER BY terms (e.g. unselected GROUP BY keys) as $okJ.
-  const std::function<bool(const Expression&)> is_plain_order =
-      [&](const Expression& node) -> bool {
+  const std::function<bool(const Expr&)> is_plain_order =
+      [&](const Expr& node) -> bool {
     return !node || (node->Type() != TT::kAggregateExp &&
                      lookup_alias(node) == nullptr &&
                      rg::all_of(ExpressionChildren(node), is_plain_order));
   };
   StrMap order_key_columns;
-  std::vector<Expression> rewritten_order_terms;
+  ExprVec rewritten_order_terms;
   rewritten_order_terms.reserve(statement.OrderBy().size());
   for (const OrderTerm& term : statement.OrderBy()) {
     const bool needs_mat = term.expression &&
@@ -3104,23 +2857,21 @@ StatusOr<Relation> ExecuteWindowOverAggregate(
                                 grouped_select)
                   : term.expression);
   }
-  SelectStatement grouped(statement);
+  Stmt grouped(statement);
   grouped.SetSelectList(std::move(grouped_select));
   grouped.SetOrderBy({});
-  grouped.SetQualify(Expression{});
+  grouped.SetQualify(Expr{});
   grouped.SetDistinct(false);  // Defer DISTINCT until after window evaluation.
-  grouped.SetLimit(std::nullopt);
+  grouped.SetLimit(nullopt);
   grouped.SetOffset(0);
   grouped.ClearWithQueries();
   ASSIGN_OR_RETURN(Relation, grouped_output,
                    build_grouped_input
-                       ? ExecuteQuery(context, grouped, outer, ctes, nullptr,
-                                      columnar_output)
+                       ? ExecuteQuery(context, grouped, outer, ctes)
                        : FinishQuery(context, grouped, std::move(input), outer,
                                      ctes, apply_where, 0));
   RETURN_IF_FAIL(FinishAndCheck(grouped_output));
   const Schema grouped_schema = grouped_output.schema;
-
   bool reuse_cells = statement.OrderBy().empty() && !statement.Qualify();
   for (size_t i = 0; reuse_cells && i < sel.size(); ++i) {
     if (item_has_window[i] &&
@@ -3128,29 +2879,28 @@ StatusOr<Relation> ExecuteWindowOverAggregate(
       reuse_cells = false;
     }
   }
-  std::vector<size_t> kept_columns;
+  Vec<size_t> kept_columns;
   for (size_t i = 0; i < grouped_schema.ColumnCount(); ++i) {
     if (!reuse_cells || (i < sel.size() && !item_has_window[i])) {
       kept_columns.push_back(i);
     }
   }
   const size_t grouped_width = kept_columns.size();
-  const auto point_at_agg_or_win =
-      [&](const Expression& node) -> std::optional<Expression> {
+  const auto point_at_agg_or_win = [&](const Expr& node) -> OptExpr {
     if (OneOf(node->Type(), TT::kWindowFunctionExp, TT::kAggregateExp)) {
       return ColRef(aggregate_columns.at(node->ToString()));
     }
-    return std::nullopt;
+    return nullopt;
   };
-  const auto rewrite_qualify = [&]() -> Expression {
+  const auto rewrite_qualify = [&]() -> Expr {
     return ReplaceSubExpressions(
-        statement.Qualify(), [&](const Expression& node) -> OptExpr {
+        statement.Qualify(), [&](const Expr& node) -> OptExpr {
           if (auto mapped = point_at_agg_or_win(node)) {
             return mapped;
           }
-          const std::string* alias = lookup_alias(node);
+          const Str* alias = lookup_alias(node);
           if (alias == nullptr) {
-            return std::nullopt;
+            return nullopt;
           }
           // Window-bearing items hold NULL placeholders in pass 1; redirect
           // QUALIFY aliases to their computed $win/$agg expressions.
@@ -3164,88 +2914,64 @@ StatusOr<Relation> ExecuteWindowOverAggregate(
           return ColRef(*alias);
         });
   };
-
   Relation extended(context.execution_runtime());
   const size_t nwin = rewritten_windows.size();
-  if (columnar_output && !grouped_output.HasSpill() &&
-      (grouped_output.HasColumnarOnly() || grouped_output.TotalRows() == 0)) {
-    std::vector<const WindowFunctionCallExpression*> win_ptrs(nwin);
-    std::vector<std::string> win_names(nwin);
-    for (size_t w = 0; w < nwin; ++w) {
-      win_ptrs[w] = rewritten_windows[w].get();
-      win_names[w] = "$win" + std::to_string(w);
-    }
-    ASSIGN_OR_RETURN(
-        Relation, col_ext,
-        ExtendColumnarRelationWithWindows(
-            context, std::move(grouped_output), win_ptrs, win_names, outer,
-            ctes, std::span<const size_t>(kept_columns)));
-    extended = std::move(col_ext);
-    if (statement.Qualify()) {
-      RETURN_IF_FAIL(
-          FilterRelation(context, &extended, {rewrite_qualify()}, outer, ctes));
-    }
+  RETURN_IF_FAIL(grouped_output.EnsureRowsMaterialized());
+  Vec<Row> rows;
+  if (!grouped_output.HasSpill()) {
+    rows = std::move(grouped_output.rows);
   } else {
-    RETURN_IF_FAIL(grouped_output.EnsureRowsMaterialized());
-    std::vector<Row> rows;
-    if (!grouped_output.HasSpill()) {
-      rows = std::move(grouped_output.rows);
-    } else {
-      RETURN_IF_FAIL(
-          grouped_output.ForEachRow([&](const Row& r) { rows.push_back(r); }));
-    }
-    std::vector<std::vector<Value>> computed(nwin);
-    for (size_t w = 0; w < nwin; ++w) {
-      RETURN_IF_FAIL(ComputeOneWindow(context, *rewritten_windows[w], rows,
-                                      grouped_schema, outer, ctes,
-                                      &computed[w]));
-    }
-    if (grouped_width < grouped_schema.ColumnCount()) {
-      for (Row& row : rows) {
-        CompactRowOrdered(row, kept_columns);
-      }
-    }
-    std::vector<Column> ext_cols;
-    ext_cols.reserve(grouped_width + nwin);
-    for (const size_t col : kept_columns) {
-      ext_cols.push_back(grouped_schema.GetColumn(col));
-    }
-    for (size_t w = 0; w < nwin; ++w) {
-      Column col("$win" + std::to_string(w), VT::kNull);
-      for (const Value& cand : computed[w]) {
-        if (!cand.IsNull() && cand.type != VT::kNull) {
-          col = Column(col.Name(), ValueTypeOf(cand));
-          col.SetUnsigned(cand.IsUnsigned());
-          break;
-        }
-      }
-      ext_cols.push_back(std::move(col));
-    }
-    for (size_t r = 0; r < rows.size(); ++r) {
-      rows[r].values_.reserve(ext_cols.size());
-      for (size_t w = 0; w < nwin; ++w) {
-        rows[r].values_.push_back(std::move(computed[w][r]));
-      }
-    }
-    extended.schema = Schema(grouped_output.schema.Name(), std::move(ext_cols));
-    CopyExecutionStats(&extended, grouped_output);
-    grouped_output.ResetContents();
-    const Expression rq = statement.Qualify() ? rewrite_qualify() : nullptr;
+    RETURN_IF_FAIL(
+        grouped_output.ForEachRow([&](const Row& r) { rows.push_back(r); }));
+  }
+  Vec<Vec<Value>> computed(nwin);
+  for (size_t w = 0; w < nwin; ++w) {
+    RETURN_IF_FAIL(ComputeOneWindow(context, *rewritten_windows[w], rows,
+                                    grouped_schema, outer, ctes, &computed[w]));
+  }
+  if (grouped_width < grouped_schema.ColumnCount()) {
     for (Row& row : rows) {
-      if (rq) {
-        const Scope qs{.row = &row, .schema = &extended.schema, .outer = outer};
-        ASSIGN_OR_RETURN(Value, ok,
-                         TryEvaluate(rq, qs, nullptr, context, ctes));
-        if (!Truthy(ok)) {
-          continue;
-        }
-      }
-      extended.AddRow(std::move(row));
+      CompactRowOrdered(row, kept_columns);
     }
   }
+  Vec<Column> ext_cols;
+  ext_cols.reserve(grouped_width + nwin);
+  for (const size_t col : kept_columns) {
+    ext_cols.push_back(grouped_schema.GetColumn(col));
+  }
+  for (size_t w = 0; w < nwin; ++w) {
+    Column col("$win" + std::to_string(w), VT::kNull);
+    for (const Value& cand : computed[w]) {
+      if (!cand.IsNull() && cand.type != VT::kNull) {
+        col = Column(col.Name(), ValueTypeOf(cand));
+        col.SetUnsigned(cand.IsUnsigned());
+        break;
+      }
+    }
+    ext_cols.push_back(std::move(col));
+  }
+  for (size_t r = 0; r < rows.size(); ++r) {
+    rows[r].values_.reserve(ext_cols.size());
+    for (size_t w = 0; w < nwin; ++w) {
+      rows[r].values_.push_back(std::move(computed[w][r]));
+    }
+  }
+  extended.schema = Schema(grouped_output.schema.Name(), std::move(ext_cols));
+  CopyExecutionStats(&extended, grouped_output);
+  grouped_output.ResetContents();
+  const Expr rq = statement.Qualify() ? rewrite_qualify() : nullptr;
+  for (Row& row : rows) {
+    if (rq) {
+      const Scope qs{.row = &row, .schema = &extended.schema, .outer = outer};
+      ASSIGN_OR_RETURN(Value, ok, TryEvaluate(rq, qs, nullptr, context, ctes));
+      if (!Truthy(ok)) {
+        continue;
+      }
+    }
+    extended.AddRow(std::move(row));
+  }
   RETURN_IF_FAIL(FinishAndCheck(extended));
-
-  std::vector<NamedExpression> final_select;
+  Vec<NE> final_select;
   final_select.reserve(sel.size());
   for (size_t i = 0; i < sel.size(); ++i) {
     final_select.emplace_back(
@@ -3254,16 +2980,15 @@ StatusOr<Relation> ExecuteWindowOverAggregate(
             ? ReplaceSubExpressions(sel[i].expression, point_at_agg_or_win)
             : ColRef(proj_names[i]));
   }
-  const auto point_at_materialized =
-      [&](const Expression& node) -> std::optional<Expression> {
+  const auto point_at_materialized = [&](const Expr& node) -> OptExpr {
     if (node->Type() == TT::kWindowFunctionExp) {
       return ColRef(aggregate_columns.at(node->ToString()));
     }
-    if (const std::string* alias = lookup_alias(node)) {
+    if (const Str* alias = lookup_alias(node)) {
       return ColRef(*alias);
     }
     if (node->Type() == TT::kAggregateExp) {
-      const std::string ns = node->ToString();
+      const Str ns = node->ToString();
       for (size_t i = 0; i < sel.size(); ++i) {
         if (sel[i].expression && sel[i].expression->ToString() == ns) {
           return ColRef(proj_names[i]);
@@ -3274,9 +2999,9 @@ StatusOr<Relation> ExecuteWindowOverAggregate(
         return ColRef(it->second);
       }
     }
-    return std::nullopt;
+    return nullopt;
   };
-  std::vector<OrderTerm> final_order;
+  Vec<OrderTerm> final_order;
   final_order.reserve(statement.OrderBy().size());
   for (size_t o = 0; o < statement.OrderBy().size(); ++o) {
     const OrderTerm& term = statement.OrderBy()[o];
@@ -3286,22 +3011,22 @@ StatusOr<Relation> ExecuteWindowOverAggregate(
              : rewritten_order_terms[o],
          term.ascending, term.nulls_first});
   }
-  SelectStatement final_stmt(statement);
+  Stmt final_stmt(statement);
   final_stmt.SetSelectList(std::move(final_select));
   final_stmt.SetOrderBy(std::move(final_order));
-  final_stmt.SetWhereClause(Expression{});
-  final_stmt.SetHaving(Expression{});
+  final_stmt.SetWhereClause(Expr{});
+  final_stmt.SetHaving(Expr{});
   final_stmt.SetGroupBy({});
-  final_stmt.SetQualify(Expression{});
+  final_stmt.SetQualify(Expr{});
   return FinishQuery(context, final_stmt, std::move(extended), outer, ctes,
                      false, 0);
 }
 namespace {
 
-bool OrderByResolvableOnSchema(const std::vector<OrderTerm>& order_by,
+bool OrderByResolvableOnSchema(const Vec<OrderTerm>& order_by,
                                const Schema& schema) {
-  return std::ranges::all_of(order_by, [&](const OrderTerm& term) {
-    const Expression& e = term.expression;
+  return rg::all_of(order_by, [&](const OrderTerm& term) {
+    const Expr& e = term.expression;
     if (!e) {
       return true;
     }
@@ -3314,7 +3039,7 @@ bool OrderByResolvableOnSchema(const std::vector<OrderTerm>& order_by,
     if (ContainsAggregate(e) || ContainsWindowCall(e) || ContainsQuery(e)) {
       return false;
     }
-    return std::ranges::all_of(e->TouchedColumns(), [&](const ColumnName& c) {
+    return rg::all_of(e->TouchedColumns(), [&](const CN& c) {
       return c.name != "*" && LocalColumnOffset(schema, c).has_value();
     });
   });
@@ -3322,17 +3047,16 @@ bool OrderByResolvableOnSchema(const std::vector<OrderTerm>& order_by,
 
 // Rewrites single-table 2D self-dominance NOT EXISTS anti-join into an
 // O(n log n) skyline sweep (Lean: SkylineAntiJoin.lean).
-StatusOr<bool> TryApplySkylineAntiJoin(const SelectStatement& stmt,
-                                       const std::vector<Expression>& preds,
+StatusOr<bool> TryApplySkylineAntiJoin(const Stmt& stmt, const ExprVec& preds,
                                        const Scope* outer, Relation* input) {
   if (platform::EnvTruthy("TINYLAMB_DISABLE_SKYLINE_ANTIJOIN") ||
       outer != nullptr || preds.size() != 1 || !preds[0] ||
       stmt.Sources().size() != 1 || !IsPlainTableSource(stmt.Sources()[0])) {
     return false;
   }
-  const SelectSource& outer_src = stmt.Sources()[0];
+  const Src& outer_src = stmt.Sources()[0];
   bool expect_neg = true;
-  Expression qe = preds[0];
+  Expr qe = preds[0];
   if (qe->Type() == TT::kUnaryExp &&
       qe->AsUnaryExpression().Op() == UnaryOperation::kNot) {
     qe = qe->AsUnaryExpression().Child();
@@ -3346,7 +3070,7 @@ StatusOr<bool> TryApplySkylineAntiJoin(const SelectStatement& stmt,
       exists_q.Test() || !exists_q.Query()) {
     return false;
   }
-  const SelectStatement& sub = *exists_q.Query();
+  const Stmt& sub = *exists_q.Query();
   if (sub.Sources().size() != 1 || !sub.WithQueries().empty() ||
       !sub.UnionAll().empty() || sub.GetSetOperationTree() != nullptr ||
       sub.Qualify() || HasWindowFunctions(sub) || !sub.GroupBy().empty() ||
@@ -3354,21 +3078,21 @@ StatusOr<bool> TryApplySkylineAntiJoin(const SelectStatement& stmt,
       sub.Offset() != 0 || !sub.WhereClause()) {
     return false;
   }
-  const SelectSource& inner_src = sub.Sources()[0];
+  const Src& inner_src = sub.Sources()[0];
   if (!IsPlainTableSource(inner_src) || inner_src.table != outer_src.table ||
-      !std::ranges::all_of(sub.SelectList(), [](const NamedExpression& it) {
+      !rg::all_of(sub.SelectList(), [](const NE& it) {
         return it.expression && OneOf(it.expression->Type(), TT::kConstantValue,
                                       TT::kColumnValue);
       })) {
     return false;
   }
-  const std::string& outer_qual = SourceQual(outer_src);
-  const std::string& inner_qual = SourceQual(inner_src);
+  const Str& outer_qual = SourceQual(outer_src);
+  const Str& inner_qual = SourceQual(inner_src);
   if (outer_qual.empty() || inner_qual.empty() ||
       IdentifierEquals(outer_qual, inner_qual)) {
     return false;
   }
-  const std::vector<Expression> sub_preds = SplitConjuncts(sub.WhereClause());
+  const ExprVec sub_preds = SplitConjuncts(sub.WhereClause());
   if (sub_preds.size() != 2) {
     return false;
   }
@@ -3387,14 +3111,14 @@ StatusOr<bool> TryApplySkylineAntiJoin(const SelectStatement& stmt,
         !IsType(bin.Right(), TT::kColumnValue)) {
       return false;
     }
-    const ColumnName& lhs = bin.Left()->AsColumnValue().GetColumnName();
-    const ColumnName& rhs = bin.Right()->AsColumnValue().GetColumnName();
+    const CN& lhs = bin.Left()->AsColumnValue().GetColumnName();
+    const CN& rhs = bin.Right()->AsColumnValue().GetColumnName();
     const bool lhs_in = IdentifierEquals(lhs.schema, inner_qual);
     if (lhs_in == IdentifierEquals(rhs.schema, inner_qual)) {
       return false;
     }
-    const ColumnName& in_col = lhs_in ? lhs : rhs;
-    const ColumnName& out_col = lhs_in ? rhs : lhs;
+    const CN& in_col = lhs_in ? lhs : rhs;
+    const CN& out_col = lhs_in ? rhs : lhs;
     if (!IdentifierEquals(out_col.schema, outer_qual) ||
         !IdentifierEquals(in_col.name, out_col.name)) {
       return false;
@@ -3410,7 +3134,6 @@ StatusOr<bool> TryApplySkylineAntiJoin(const SelectStatement& stmt,
   if (dims[0].col == dims[1].col) {
     return false;
   }
-
   RETURN_IF_FAIL(input->FinishSpill());
   RETURN_IF_FAIL(input->EnsureRowsMaterialized());
   if (input->HasSpill()) {
@@ -3424,7 +3147,7 @@ StatusOr<bool> TryApplySkylineAntiJoin(const SelectStatement& stmt,
     int64_t y{0};
     size_t idx{0};
   };
-  std::vector<Pt> pts;
+  Vec<Pt> pts;
   pts.reserve(n);
   for (size_t i = 0; i < n; ++i) {
     const Value& xv = input->rows[i][dims[0].col];
@@ -3445,7 +3168,7 @@ StatusOr<bool> TryApplySkylineAntiJoin(const SelectStatement& stmt,
   rg::sort(pts, [x_gt](const Pt& a, const Pt& b) {
     return x_gt ? a.x > b.x : a.x < b.x;
   });
-  std::vector<uint8_t> keep(n, 1);
+  Vec<uint8_t> keep(n, 1);
   bool has_y = false;
   int64_t best_y = 0;
   for (size_t i = 0; i < pts.size();) {
@@ -3480,15 +3203,14 @@ StatusOr<bool> TryApplySkylineAntiJoin(const SelectStatement& stmt,
 
 }  // namespace
 
-StatusOr<Relation> FinishQuery(TransactionContext& context,
-                               const SelectStatement& statement, Relation input,
-                               const Scope* outer, const CteMap& ctes,
-                               bool apply_where, size_t hidden_columns) {
-  ExecutionRuntime* const rt = context.execution_runtime();
+StatusOr<Relation> FinishQuery(Txn& context, const Stmt& statement,
+                               Relation input, const Scope* outer,
+                               const CteMap& ctes, bool apply_where,
+                               size_t hidden_columns) {
+  ER* const rt = context.execution_runtime();
   if (apply_where && statement.WhereClause()) {
     const auto filter_begin = std::chrono::steady_clock::now();
-    const std::vector<Expression> where_preds =
-        SplitConjuncts(statement.WhereClause());
+    const ExprVec where_preds = SplitConjuncts(statement.WhereClause());
     bool skyline_applied = false;
     if (input.using_columns == nullptr) {
       ASSIGN_OR_RETURN(
@@ -3549,28 +3271,27 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
       rt->filter_ms += ElapsedMs(filter_begin);
     }
   }
-
   const bool is_grouped_stmt = IsBasicGroupedStmt(statement);
   if (statement.Distinct() && statement.HasDistinctOn() && !is_grouped_stmt) {
     // Evaluate DISTINCT ON pre-projection when its keys and alias-resolved
     // ORDER BY terms resolve on the input schema (handles unprojected keys and
     // alias-shadowed ORDER BY names).
-    std::vector<OrderTerm> distinct_terms;
-    std::vector<OrderTerm> pre_order;
+    Vec<OrderTerm> distinct_terms;
+    Vec<OrderTerm> pre_order;
     const bool can_pre_dedupe = [&]() -> bool {
       distinct_terms.reserve(statement.DistinctOn().size());
-      for (const Expression& expr : statement.DistinctOn()) {
+      for (const Expr& expr : statement.DistinctOn()) {
         if (expr && rg::any_of(expr->TouchedColumns(), [&](const auto& col) {
               if (!col.schema.empty()) {
                 return false;
               }
-              const Expression alias = FindSelectAlias(statement, col.name);
+              const Expr alias = FindSelectAlias(statement, col.name);
               return alias && (expr->Type() != TT::kColumnValue ||
                                alias->ToString() != expr->ToString());
             })) {
           return false;
         }
-        distinct_terms.push_back({expr, true, std::nullopt});
+        distinct_terms.push_back({expr, true, nullopt});
       }
       pre_order.reserve(statement.OrderBy().size());
       for (const OrderTerm& term : statement.OrderBy()) {
@@ -3579,21 +3300,18 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
           if (ExtractOrdinal(resolved.expression)) {
             return false;
           }
-          Expression inner = UnwrapCollateCall(resolved.expression, false);
-          const Expression& u = inner ? inner : resolved.expression;
+          Expr inner = UnwrapCollateCall(resolved.expression, false);
+          const Expr& u = inner ? inner : resolved.expression;
           if (u->Type() == TT::kColumnValue && ColName(u).schema.empty()) {
-            if (Expression alias =
-                    FindSelectAlias(statement, ColName(u).name)) {
+            if (Expr alias = FindSelectAlias(statement, ColName(u).name)) {
               resolved.expression =
                   ReapplyCollation(std::move(alias), resolved.expression);
               resolved.ordinal_resolved = true;
             }
-          } else if (rg::any_of(u->TouchedColumns(),
-                                [&](const ColumnName& col) {
-                                  return col.schema.empty() &&
-                                         FindSelectAlias(statement, col.name) !=
-                                             nullptr;
-                                })) {
+          } else if (rg::any_of(u->TouchedColumns(), [&](const CN& col) {
+                       return col.schema.empty() &&
+                              FindSelectAlias(statement, col.name) != nullptr;
+                     })) {
             return false;
           }
         }
@@ -3605,7 +3323,7 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
     }();
     if (can_pre_dedupe) {
       if (!pre_order.empty()) {
-        SelectStatement pre_stmt = statement;
+        Stmt pre_stmt = statement;
         pre_stmt.SetOrderBy(std::move(pre_order));
         RETURN_IF_FAIL(
             ApplyOrderBy(context, pre_stmt, &input, outer, ctes, false));
@@ -3613,7 +3331,7 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
       ASSIGN_OR_RETURN(Relation, deduped,
                        DistinctOf(std::move(input), statement.DistinctOn(),
                                   &context, outer, &ctes));
-      SelectStatement proj_stmt = statement;
+      Stmt proj_stmt = statement;
       proj_stmt.SetOrderBy({});
       ASSIGN_OR_RETURN(Relation, projected,
                        Project(context, proj_stmt, std::move(deduped), outer,
@@ -3622,7 +3340,6 @@ StatusOr<Relation> FinishQuery(TransactionContext& context,
                          &ctes);
     }
   }
-
   bool limit_applied = false;
   ASSIGN_OR_RETURN(Relation, output,
                    Project(context, statement, std::move(input), outer, ctes,

@@ -15,7 +15,6 @@
 #include "common/platform/process.hpp"
 #include "common/status_or.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/columnar_table.hpp"
 #include "executor/detail/planning_heuristics.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/row_join_internal.hpp"
@@ -114,32 +113,23 @@ bool ParseShiftedColumnTerm(const Expression& expr, ShiftedColumnTerm* out) {
     return false;
   }
   const BinaryExpression& b = expr->AsBinaryExpression();
-  if (b.Op() == BinaryOperation::kAdd) {
-    if (b.Left() && b.Left()->Type() == TypeTag::kColumnValue &&
-        ParseSignedInt64Constant(b.Right(), &out->rhs_const)) {
-      out->col = b.Left()->AsColumnValue().GetColumnName();
+  auto try_term = [&](const Expression& col_e, const Expression& const_e,
+                      bool is_sub) {
+    if (col_e && col_e->Type() == TypeTag::kColumnValue &&
+        ParseSignedInt64Constant(const_e, &out->rhs_const)) {
+      out->col = col_e->AsColumnValue().GetColumnName();
       out->has_arith = true;
-      out->is_sub = false;
-      return true;
-    }
-    if (b.Right() && b.Right()->Type() == TypeTag::kColumnValue &&
-        ParseSignedInt64Constant(b.Left(), &out->rhs_const)) {
-      out->col = b.Right()->AsColumnValue().GetColumnName();
-      out->has_arith = true;
-      out->is_sub = false;
+      out->is_sub = is_sub;
       return true;
     }
     return false;
+  };
+  if (b.Op() == BinaryOperation::kAdd) {
+    return try_term(b.Left(), b.Right(), false) ||
+           try_term(b.Right(), b.Left(), false);
   }
-  if (b.Op() == BinaryOperation::kSubtract && b.Left() &&
-      b.Left()->Type() == TypeTag::kColumnValue &&
-      ParseSignedInt64Constant(b.Right(), &out->rhs_const)) {
-    out->col = b.Left()->AsColumnValue().GetColumnName();
-    out->has_arith = true;
-    out->is_sub = true;
-    return true;
-  }
-  return false;
+  return b.Op() == BinaryOperation::kSubtract &&
+         try_term(b.Left(), b.Right(), true);
 }
 
 std::optional<ExtractedPredicateKey> TryExtractEqualityPredicate(
@@ -244,56 +234,7 @@ bool ValidateShiftedColumnDomain(const Relation& rel, size_t col,
   if (rel.HasSpill()) {
     return false;
   }
-  if (!has_arith && rel.uniform_cell_types && !rel.HasColumnarOnly()) {
-    return true;
-  }
-  if (rel.HasColumnarOnly()) {
-    if (!has_arith) {
-      return rel.uniform_cell_types;
-    }
-    Value cell;
-    for (const ColumnarChunk& ch : rel.columnar->chunks) {
-      if (ch.rows == 0) {
-        continue;
-      }
-      if (col >= ch.columns.size()) {
-        return false;
-      }
-      const ColumnarColumn& cc = ch.columns[col];
-      if (cc.is_uniform && cc.type == ValueType::kNull) {
-        continue;
-      }
-      if (cc.is_uniform && cc.type == schema_type && !cc.is_unsigned) {
-        if (cc.encoding == ColumnarColumn::Encoding::kConstant) {
-          if (!cc.const_is_null &&
-              !CheckScalarShift(cc.const_int, schema_type, is_sub, rhs_const,
-                                arithmetic_error)) {
-            return false;
-          }
-          continue;
-        }
-        if (cc.IsFlat() && cc.ints.size() >= ch.rows) {
-          const bool has_nulls = cc.has_null && cc.nulls.size() >= ch.rows;
-          for (size_t r = 0; r < ch.rows; ++r) {
-            if ((!has_nulls || cc.nulls[r] == 0) &&
-                !CheckScalarShift(cc.ints[r], schema_type, is_sub, rhs_const,
-                                  arithmetic_error)) {
-              return false;
-            }
-          }
-          continue;
-        }
-      }
-      for (size_t r = 0; r < ch.rows; ++r) {
-        cc.WriteValueInto(r, &cell);
-        if (!cell.IsNull() &&
-            (cell.type != schema_type || cell.IsUnsigned() ||
-             !CheckScalarShift(cell.value.int_value, schema_type, is_sub,
-                               rhs_const, arithmetic_error))) {
-          return false;
-        }
-      }
-    }
+  if (rel.HasVirtualNullRowsOnly() || (!has_arith && rel.uniform_cell_types)) {
     return true;
   }
   return std::ranges::all_of(rel.InMemoryRows(), [&](const Row& row) {
@@ -435,8 +376,7 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
                                    allow_varchar_elision);
 
   const bool skip_upfront_residual_compile =
-      !left.HasColumnarOnly() && !right.HasColumnarOnly() && !left.HasSpill() &&
-      !right.HasSpill() && all_row_keys_exact;
+      !left.HasSpill() && !right.HasSpill() && all_row_keys_exact;
   std::optional<std::vector<BytecodeProgram>> compiled_residuals;
   const std::vector<BytecodeProgram>* probe_residuals = nullptr;
   CompiledScanFilter residual_filter;
@@ -473,23 +413,14 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
     ++result.nested_loop_joins;
     RETURN_IF_FAIL(left.FinishSpill());
     RETURN_IF_FAIL(right.FinishSpill());
-    if (right.HasColumnarOnly() &&
-        QueryMemoryBudget::Global().CanReserve(right.TotalRows() * 128)) {
-      RETURN_IF_FAIL(right.EnsureRowsMaterialized());
-    }
     const bool can_parallel_nlj =
         !left.HasSpill() && !right.HasSpill() &&
+        !left.HasVirtualNullRowsOnly() && !right.HasVirtualNullRowsOnly() &&
         compiled_residuals.has_value() && !compiled_residuals->empty() &&
         left.TotalRows() >= 64 &&
         left.TotalRows() * right.TotalRows() >= 65536 &&
         QueryMemoryBudget::Global().CanReserve(left.TotalRows() * 128);
     if (can_parallel_nlj) {
-      if (left.HasColumnarOnly()) {
-        RETURN_IF_FAIL(left.EnsureRowsMaterialized());
-      }
-      if (right.HasColumnarOnly()) {
-        RETURN_IF_FAIL(right.EnsureRowsMaterialized());
-      }
       const std::span<const Row> lrows = left.InMemoryRows();
       const std::span<const Row> rrows = right.InMemoryRows();
       const size_t nleft = lrows.size();
@@ -592,18 +523,10 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
     Relation* build_side_mut = flip ? &left : &right;
     const Relation& build_side = *build_side_mut;
     Relation& probe_side = flip ? right : left;
-    const size_t index_bytes =
-        build_side.TotalRows() *
-        (build_side.HasColumnarOnly()
-             ? ((build_side.schema.ColumnCount() * 24) + 64)
-             : 64);
+    const size_t index_bytes = build_side.TotalRows() * 64;
     const bool hybrid = build_side.HasSpill() ||
                         !QueryMemoryBudget::Global().CanReserve(index_bytes);
-    if (std::ranges::any_of(equality_keys,
-                            [](const EqualityKey& k) {
-                              return k.left_offset != 0 || k.right_offset != 0;
-                            }) &&
-        (has_null_safe_key || hybrid)) {
+    if (has_null_safe_key || hybrid) {
       std::erase_if(equality_keys, [](const EqualityKey& k) {
         return k.left_offset != 0 || k.right_offset != 0;
       });
@@ -634,9 +557,6 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
     if (hybrid) {
       return run_hybrid(left_columns, right_columns);
     }
-    if (left.HasColumnarOnly() || right.HasColumnarOnly()) {
-      ensure_residuals_compiled();
-    }
     ++result.in_memory_hash_joins;
     QueryMemoryCharge index_charge(index_bytes);
     if (auto* rt = context.execution_runtime()) {
@@ -646,7 +566,7 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
       rt->inner_hash_spilled_probe_rows +=
           probe_side.HasSpill() ? probe_side.TotalRows() : 0;
     }
-    if (build_side_mut->HasColumnarOnly()) {
+    if (build_side_mut->HasVirtualNullRowsOnly()) {
       RETURN_IF_FAIL(build_side_mut->EnsureRowsMaterialized());
       if (build_side_mut->HasSpill()) {
         if (result.in_memory_hash_joins > 0) {
@@ -661,10 +581,6 @@ StatusOr<Relation> InnerJoin(TransactionContext& context, Relation left,
         }
         return run_hybrid(hl, hr);
       }
-    }
-    if (probe_side.HasColumnarOnly() &&
-        QueryMemoryBudget::Global().CanReserve(probe_side.TotalRows() * 128)) {
-      RETURN_IF_FAIL(probe_side.EnsureRowsMaterialized());
     }
     const auto& build_columns = flip ? left_columns : right_columns;
     const auto& probe_columns = flip ? right_columns : left_columns;
