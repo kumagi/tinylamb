@@ -16,34 +16,23 @@
 
 #include "binary_expression.hpp"
 
-// NOLINTNEXTLINE(modernize-deprecated-headers) POSIX timegm
-#include <time.h>
-
 #include <algorithm>
 #include <cctype>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <ctime>
-#include <exception>
 #include <limits>
 #include <optional>
 #include <ostream>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_set>
-#include <vector>
 
-#include "common/constants.hpp"
 #include "common/literal_like_pattern.hpp"
 #include "common/platform/time_format.hpp"
-#include "common/string_util.hpp"
 #include "expression/collation.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
@@ -59,8 +48,6 @@
 namespace tinylamb {
 
 std::unordered_set<ColumnName> BinaryExpression::TouchedColumns() const {
-  // Hand-built or rewrite-damaged nodes can carry null children; treat them
-  // as touching nothing instead of dereferencing a null Expression.
   std::unordered_set<ColumnName> result;
   if (left_) {
     result = left_->TouchedColumns();
@@ -72,31 +59,121 @@ std::unordered_set<ColumnName> BinaryExpression::TouchedColumns() const {
 }
 namespace {
 
-bool IsComparisonOp(BinaryOperation op) { return IsComparisonBinaryOp(op); }
-
-// DATE arithmetic (GoogleSQL surface): DATE ± INTERVAL, DATE ± INT64 (days),
-// INT64 + DATE, and DATE - DATE → INT64 day difference (a DATE_DIFF-like
-// design choice; GoogleSQL `-` on dates yields INTERVAL). The INTERVAL operand
-// arrives as one of two string shapes: the relational interpreter renders
-// interval literals as "<amount> <unit>" ("3 day"), while the AST/bytecode
-// layer carries the canonical IntervalValue text ("0-0 3 0:0:0").  Calendar
-// months are applied first (clamped to month end) and then days, matching
-// DATE_ADD semantics; a nonzero time component (`iv.nanos != 0`) is rejected
-// with `StatusCode::kInvalidArgument` (GoogleSQL DATE arithmetic only accepts
-// day-granularity intervals).
-StatusOr<IntervalValue> TryParseIntervalOperand(std::string_view text) {
+std::string_view TrimAsciiSpace(std::string_view text) {
   while (!text.empty() &&
-         (std::isspace(static_cast<unsigned char>(text.front())) != 0)) {
+         std::isspace(static_cast<unsigned char>(text.front())) != 0) {
     text.remove_prefix(1);
   }
   while (!text.empty() &&
-         (std::isspace(static_cast<unsigned char>(text.back())) != 0)) {
+         std::isspace(static_cast<unsigned char>(text.back())) != 0) {
     text.remove_suffix(1);
   }
-  // "<amount> <alphabetic-unit>" → parse with an explicit unit; anything else
-  // (already-unit-less composite text) parses as a whole.  The amount side is
-  // validated as a number so garbage like "not a date" is rejected instead of
-  // silently parsing to a zero interval.
+  return text;
+}
+
+Value EvalThreeWay(BinaryOperation op, int cmp) {
+  switch (op) {
+    case BinaryOperation::kEquals:
+      return Value(cmp == 0);
+    case BinaryOperation::kNotEquals:
+      return Value(cmp != 0);
+    case BinaryOperation::kLessThan:
+      return Value(cmp < 0);
+    case BinaryOperation::kLessThanEquals:
+      return Value(cmp <= 0);
+    case BinaryOperation::kGreaterThan:
+      return Value(cmp > 0);
+    case BinaryOperation::kGreaterThanEquals:
+      return Value(cmp >= 0);
+    default:
+      return {};
+  }
+}
+
+template <typename T>
+Value EvalOrdered(BinaryOperation op, const T& l, const T& r) {
+  switch (op) {
+    case BinaryOperation::kEquals:
+      return Value(l == r);
+    case BinaryOperation::kNotEquals:
+      return Value(l != r);
+    case BinaryOperation::kLessThan:
+      return Value(l < r);
+    case BinaryOperation::kLessThanEquals:
+      return Value(l <= r);
+    case BinaryOperation::kGreaterThan:
+      return Value(l > r);
+    case BinaryOperation::kGreaterThanEquals:
+      return Value(l >= r);
+    default:
+      return {};
+  }
+}
+
+bool IsNanDouble(const Value& v) {
+  return v.type == ValueType::kDouble && std::isnan(v.value.double_value);
+}
+
+bool IsValidBoolOperand(const Value& v) {
+  return v.IsNull() || (v.type == ValueType::kInt64 && !v.IsUnsigned() &&
+                        (v.value.int_value == 0 || v.value.int_value == 1));
+}
+
+double ToDouble(const Value& v) {
+  if (v.type == ValueType::kDouble) {
+    return v.value.double_value;
+  }
+  return v.IsUnsigned()
+             ? static_cast<double>(static_cast<uint64_t>(v.value.int_value))
+             : static_cast<double>(v.value.int_value);
+}
+
+StatusOr<Value> EvalDoubleArith(BinaryOperation op, double lhs, double rhs) {
+  auto checked = [&](double res) -> StatusOr<Value> {
+    if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
+      return StatusError(StatusCode::kIsInfinity, "double overflow");
+    }
+    return Value(res);
+  };
+  switch (op) {
+    case BinaryOperation::kAdd:
+      return checked(lhs + rhs);
+    case BinaryOperation::kSubtract:
+      return checked(lhs - rhs);
+    case BinaryOperation::kMultiply:
+      return checked(lhs * rhs);
+    case BinaryOperation::kDivide:
+      if (rhs == 0.0) {
+        return StatusError(StatusCode::kIsInfinity, "division by zero");
+      }
+      return checked(lhs / rhs);
+    case BinaryOperation::kModulo:
+      if (rhs == 0.0) {
+        return StatusError(StatusCode::kIsInfinity, "division by zero");
+      }
+      return Value(std::fmod(lhs, rhs));
+    default:
+      return StatusError(StatusCode::kInvalidArgument,
+                         "unsupported binary operation");
+  }
+}
+
+bool HasTimestampShape(std::string_view text) {
+  return text.size() >= 19 && text[4] == '-' && text[7] == '-' &&
+         (text[10] == ' ' || text[10] == 'T') && text[13] == ':' &&
+         text[16] == ':';
+}
+
+bool IsIntervalTextShape(std::string_view s) {
+  const bool timestamp_shaped =
+      s.size() >= 10 && s[4] == '-' && s[7] == '-' &&
+      (s.size() == 10 || s[10] == ' ' || s[10] == 'T');
+  return !timestamp_shaped && s.find('-') != std::string_view::npos &&
+         s.find(' ') != std::string_view::npos && s.find('-') < s.find(' ');
+}
+
+StatusOr<IntervalValue> TryParseIntervalOperand(std::string_view text) {
+  text = TrimAsciiSpace(text);
   const size_t space = text.find_last_of(' ');
   if (space != std::string_view::npos) {
     const std::string_view unit = text.substr(space + 1);
@@ -116,13 +193,11 @@ StatusOr<IntervalValue> TryParseIntervalOperand(std::string_view text) {
         const char c = token[pos];
         if (std::isdigit(static_cast<unsigned char>(c)) != 0) {
           digits = true;
-          continue;
-        }
-        if (c == '.' && !dot) {
+        } else if (c == '.' && !dot) {
           dot = true;
-          continue;
+        } else {
+          return false;
         }
-        return false;
       }
       return digits;
     };
@@ -144,11 +219,6 @@ StatusOr<Value> TryDateArithmetic(BinaryOperation op, const Value& left,
   if (!add && !sub) {
     return StatusError(StatusCode::kInvalidArgument, "type mismatch");
   }
-  // T444 (P381): `-INT64_MIN` is UB in C++ even though two's-complement
-  // hardware wraps "correctly"; Debug/UBSan/-ftrapv builds trap.  Negate
-  // through checked 0 - x and surface the same range error the unsigned arm
-  // below already uses (type/date.cpp's TryAddDateIntervalDays likewise
-  // rejects via __builtin_*_overflow).
   const auto try_negate = [](int64_t x) -> StatusOr<int64_t> {
     int64_t neg = 0;
     if (__builtin_sub_overflow(int64_t{0}, x, &neg)) {
@@ -161,28 +231,26 @@ StatusOr<Value> TryDateArithmetic(BinaryOperation op, const Value& left,
                         int64_t day_count) -> StatusOr<Value> {
     int64_t shifted = date_days;
     if (months != 0) {
-      ASSIGN_OR_RETURN(int64_t, month_shifted,
+      ASSIGN_OR_RETURN(int64_t, m,
                        TryAddDateIntervalDays(shifted, months, "month"));
-      shifted = month_shifted;
+      shifted = m;
     }
     if (day_count != 0) {
-      ASSIGN_OR_RETURN(int64_t, day_shifted,
+      ASSIGN_OR_RETURN(int64_t, d,
                        TryAddDateIntervalDays(shifted, day_count, "day"));
-      shifted = day_shifted;
+      shifted = d;
     }
     return Value::DateFromDays(shifted);
   };
   if (left.type == ValueType::kDate && right.type == ValueType::kInt64) {
     int64_t delta = right.value.int_value;
     if (right.IsUnsigned()) {
-      // An unsigned INT64 holds 2^63..2^64-1 in its signed bit pattern;
-      // treating those bits as a signed day count reverses the direction.
-      const auto unsigned_delta = static_cast<uint64_t>(delta);
-      if (unsigned_delta > static_cast<uint64_t>(INT64_MAX)) {
+      const auto u = static_cast<uint64_t>(delta);
+      if (u > static_cast<uint64_t>(INT64_MAX)) {
         return StatusError(StatusCode::kInvalidArgument,
                            "DATE arithmetic offset out of range");
       }
-      delta = static_cast<int64_t>(unsigned_delta);
+      delta = static_cast<int64_t>(u);
     }
     if (!sub) {
       return apply(left.DateDays(), 0, delta);
@@ -194,68 +262,211 @@ StatusOr<Value> TryDateArithmetic(BinaryOperation op, const Value& left,
     return add ? TryDateArithmetic(op, right, left)
                : StatusError(StatusCode::kInvalidArgument, "type mismatch");
   }
-  // INT64 - DATE is not a DATE (and not a GoogleSQL signature at all).
   if (left.type == ValueType::kDate && right.type == ValueType::kVarChar) {
-    // A date-shaped operand is coerced by the caller into a DATE (the
-    // comparison path above); reaching here with one means DATE - DATE under
-    // the string-cell representation, i.e. the day difference.
-    if (auto as_days = TryParseDateDays(right.value.varchar_value);
-        as_days.HasValue() && sub) {
-      return Value(left.DateDays() - as_days.Value());
+    if (auto days = TryParseDateDays(right.value.varchar_value);
+        days.HasValue() && sub) {
+      return Value(left.DateDays() - days.Value());
     }
     ASSIGN_OR_RETURN(IntervalValue, iv,
                      TryParseIntervalOperand(right.value.varchar_value));
     if (iv.nanos != 0) {
-      // GoogleSQL: DATE arithmetic only accepts day-granularity intervals
-      // (INTERVAL 24 HOUR against a DATE has no matching signature).
       return StatusError(StatusCode::kInvalidArgument, "type mismatch");
     }
     int64_t months = iv.months;
     int64_t day_count = iv.days;
     if (sub) {
-      ASSIGN_OR_RETURN(int64_t, neg_months, try_negate(months));
-      months = neg_months;
-      ASSIGN_OR_RETURN(int64_t, neg_days, try_negate(day_count));
-      day_count = neg_days;
+      ASSIGN_OR_RETURN(int64_t, neg_m, try_negate(months));
+      months = neg_m;
+      ASSIGN_OR_RETURN(int64_t, neg_d, try_negate(day_count));
+      day_count = neg_d;
     }
     return apply(left.DateDays(), months, day_count);
   }
-  if (left.type == ValueType::kVarChar && right.type == ValueType::kDate) {
-    if (add) {
-      // INTERVAL + DATE; a date-shaped string never reaches here for kAdd
-      // (the caller's coercion turns it into an invalid DATE + DATE).
-      ASSIGN_OR_RETURN(IntervalValue, iv,
-                       TryParseIntervalOperand(left.value.varchar_value));
-      if (iv.nanos != 0) {
-        return StatusError(StatusCode::kInvalidArgument, "type mismatch");
-      }
-      return apply(right.DateDays(), iv.months, iv.days);
+  if (left.type == ValueType::kVarChar && right.type == ValueType::kDate &&
+      add) {
+    ASSIGN_OR_RETURN(IntervalValue, iv,
+                     TryParseIntervalOperand(left.value.varchar_value));
+    if (iv.nanos != 0) {
+      return StatusError(StatusCode::kInvalidArgument, "type mismatch");
     }
-    // date-string - DATE and interval - DATE are both invalid.
-    return StatusError(StatusCode::kInvalidArgument, "type mismatch");
+    return apply(right.DateDays(), iv.months, iv.days);
   }
   return StatusError(StatusCode::kInvalidArgument, "type mismatch");
 }
 
-}  // namespace
+struct TimestampInstant {
+  int64_t seconds{0};
+  int64_t nanos{0};
+};
 
-std::string FoldCase(std::string_view s) {
-  // The single fold rule for case-insensitive collation: ordering (type/
-  // collation.hpp) and grouping fold exactly the same way, so a predicate and
-  // an ORDER BY can never disagree about which rows are peers.
-  return FoldCaseForCollation(s);
+std::optional<TimestampInstant> ParseTimestampInstant(std::string_view text) {
+  text = TrimAsciiSpace(text);
+  if (text.size() < 19 || text[4] != '-' || text[7] != '-' ||
+      (text[10] != ' ' && text[10] != 'T' && text[10] != 't')) {
+    return std::nullopt;
+  }
+  int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+  std::string head(text.substr(0, 19));
+  if (head[10] == 'T' || head[10] == 't') {
+    head[10] = ' ';
+  }
+  // NOLINTNEXTLINE(cert-err34-c)
+  if (sscanf(head.c_str(), "%d-%d-%d %d:%d:%d", &year, &month, &day, &hour,
+             &minute, &second) != 6 ||
+      year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 ||
+      day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59 ||
+      second < 0 || second > 60 ||
+      !std::chrono::year_month_day{
+          std::chrono::year{year},
+          std::chrono::month{static_cast<unsigned>(month)},
+          std::chrono::day{static_cast<unsigned>(day)}}
+           .ok()) {
+    return std::nullopt;
+  }
+  std::tm tm{};
+  tm.tm_year = year - 1900;
+  tm.tm_mon = month - 1;
+  tm.tm_mday = day;
+  tm.tm_hour = hour;
+  tm.tm_min = minute;
+  tm.tm_sec = second;
+  TimestampInstant instant{.seconds = platform::TimeGm(&tm), .nanos = 0};
+  size_t pos = 19;
+  if (pos < text.size() && text[pos] == '.') {
+    ++pos;
+    size_t digits = 0;
+    int64_t scale = 100000000;
+    while (pos < text.size() &&
+           std::isdigit(static_cast<unsigned char>(text[pos])) != 0) {
+      if (digits >= 9) {
+        return std::nullopt;
+      }
+      instant.nanos += (text[pos] - '0') * scale;
+      scale /= 10;
+      ++digits;
+      ++pos;
+    }
+    if (digits == 0) {
+      return std::nullopt;
+    }
+  }
+  if (pos < text.size() && text[pos] != '+' && text[pos] != '-' &&
+      text[pos] != 'Z' && text[pos] != 'z') {
+    return std::nullopt;
+  }
+  const size_t zone = text.find_first_of("+-Zz", 19);
+  if (zone == std::string_view::npos) {
+    StatusOr<int> off = TryTimeZoneOffsetAtLocalTime(
+        GetDefaultTimeZone(), year, static_cast<unsigned>(month),
+        static_cast<unsigned>(day), hour, minute, second);
+    if (!off.HasValue()) {
+      return std::nullopt;
+    }
+    instant.seconds -= off.Value();
+  } else if (text[zone] == 'Z' || text[zone] == 'z') {
+    if (zone + 1 != text.size()) {
+      return std::nullopt;
+    }
+  } else {
+    StatusOr<int> off = TryTimeZoneOffsetAtLocalTime(
+        std::string(text.substr(zone)), year, static_cast<unsigned>(month),
+        static_cast<unsigned>(day), hour, minute, second);
+    if (!off.HasValue()) {
+      return std::nullopt;
+    }
+    instant.seconds -= off.Value();
+  }
+  return instant;
 }
 
-namespace {
+StatusOr<Value> EvalDistinctBinary(BinaryOperation op, const Value& left,
+                                   const Value& right) {
+  const bool want_eq = op == BinaryOperation::kIsNotDistinctFrom;
+  if (left.IsNull() || right.IsNull()) {
+    return Value((left.IsNull() && right.IsNull()) == want_eq);
+  }
+  const auto is_num = [](const Value& v) {
+    return v.type == ValueType::kInt64 || v.type == ValueType::kDouble ||
+           v.type == ValueType::kNumeric;
+  };
+  if (IsNanDouble(left) || IsNanDouble(right)) {
+    if (!is_num(left) || !is_num(right)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Cannot compare incompatible types with "
+                         "IS [NOT] DISTINCT FROM");
+    }
+    return Value((IsNanDouble(left) && IsNanDouble(right)) == want_eq);
+  }
+  if (HaveConflictingCollations(left, right)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "Collation conflict between comparison operands");
+  }
+  if (left.type == ValueType::kStruct && right.type == ValueType::kStruct) {
+    const auto& lf = left.StructFields();
+    const auto& rf = right.StructFields();
+    if (lf.size() != rf.size()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "cannot compare STRUCT values of different arity");
+    }
+    bool equal = true;
+    for (size_t i = 0; equal && i < lf.size(); ++i) {
+      ASSIGN_OR_RETURN(Value, elem_eq,
+                       TryEvaluateBinary(BinaryOperation::kIsNotDistinctFrom,
+                                         lf[i].second, rf[i].second));
+      equal = !elem_eq.IsNull() && elem_eq.Truthy();
+    }
+    return Value(equal == want_eq);
+  }
+  ASSIGN_OR_RETURN(Value, eq_val,
+                   TryEvaluateBinary(BinaryOperation::kEquals, left, right));
+  const bool equal = !eq_val.IsNull() && eq_val.Truthy();
+  return Value(equal == want_eq);
+}
 
-bool Like(std::string_view value, std::string_view pattern) {
-  // Lean proofs: lean/TinylambOpt/LikeSegmentChain.lean (anchored_chain_iff),
-  //   lean/TinylambOpt/LikeUnderscore.lean (raw_like_fast_sound),
-  //   lean/TinylambOpt/LikeShiftAnd.lean (shiftAnd_iff)
-  return EscapedLikeMatch(value, pattern);
+StatusOr<Value> EvalLogicalBinary(BinaryOperation op, const Value& left,
+                                  const Value& right) {
+  if (!IsValidBoolOperand(left) || !IsValidBoolOperand(right)) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        op == BinaryOperation::kAnd
+            ? "AND requires BOOL operands"
+            : (op == BinaryOperation::kOr ? "OR requires BOOL operands"
+                                          : "XOR requires BOOL operands"));
+  }
+  if (op == BinaryOperation::kXor) {
+    return (left.IsNull() || right.IsNull())
+               ? Value()
+               : Value(left.Truthy() != right.Truthy());
+  }
+  const bool absorbing = op == BinaryOperation::kOr;
+  if ((!left.IsNull() && left.Truthy() == absorbing) ||
+      (!right.IsNull() && right.Truthy() == absorbing)) {
+    return Value(absorbing);
+  }
+  if (left.IsNull() || right.IsNull()) {
+    return Value();
+  }
+  return Value(!absorbing);
+}
+
+std::optional<int64_t> AsIsoDateDays(const Value& value) {
+  if (value.type == ValueType::kDate) {
+    return value.value.int_value;
+  }
+  if (value.type != ValueType::kVarChar) {
+    return std::nullopt;
+  }
+  const std::string_view text = value.value.varchar_value;
+  if (text.size() != 10 || text[4] != '-' || text[7] != '-') {
+    return std::nullopt;
+  }
+  auto days = TryParseDateDays(text);
+  return days.HasValue() ? std::optional<int64_t>(days.Value()) : std::nullopt;
 }
 
 }  // namespace
+
+std::string FoldCase(std::string_view s) { return FoldCaseForCollation(s); }
 
 bool PlainStringComparable(std::string_view s) {
   if (!s.empty() && (std::isspace(static_cast<unsigned char>(s.front())) != 0 ||
@@ -263,9 +474,6 @@ bool PlainStringComparable(std::string_view s) {
     return false;
   }
   if (s.find(' ') != std::string_view::npos) {
-    // Only interval-shaped text (leading digit / sign) or timestamp-shaped
-    // text (YYYY-MM-DD ...) can coerce on comparison; ordinary multi-word
-    // strings such as "Center Fielder" compare purely by bytes.
     const auto c0 = static_cast<unsigned char>(s.front());
     if (std::isdigit(c0) != 0 || c0 == '-' || c0 == '+') {
       return false;
@@ -280,228 +488,48 @@ bool PlainStringComparable(std::string_view s) {
 
 StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
                                   const Value& right) {
-  // These predicates are two-valued even when either operand is NULL.  Keep
-  // them ahead of the ordinary comparison NULL propagation below.
   if (op == BinaryOperation::kIsDistinctFrom ||
       op == BinaryOperation::kIsNotDistinctFrom) {
-    if (left.IsNull() || right.IsNull()) {
-      const bool equal = left.IsNull() && right.IsNull();
-      return Value(op == BinaryOperation::kIsNotDistinctFrom ? equal : !equal);
-    }
-    const auto is_nan = [](const Value& v) {
-      return v.type == ValueType::kDouble && std::isnan(v.value.double_value);
-    };
-    const auto is_numeric = [](const Value& v) {
-      return v.type == ValueType::kInt64 || v.type == ValueType::kDouble ||
-             v.type == ValueType::kNumeric;
-    };
-    if (is_nan(left) || is_nan(right)) {
-      if (!is_numeric(left) || !is_numeric(right)) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "Cannot compare incompatible types with "
-                           "IS [NOT] DISTINCT FROM");
-      }
-      const bool equal = is_nan(left) && is_nan(right);
-      return Value(op == BinaryOperation::kIsNotDistinctFrom ? equal : !equal);
-    }
-    if (HaveConflictingCollations(left, right)) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "Collation conflict between comparison operands");
-    }
-    if (left.type == ValueType::kStruct && right.type == ValueType::kStruct) {
-      const auto& lf = left.StructFields();
-      const auto& rf = right.StructFields();
-      if (lf.size() != rf.size()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "cannot compare STRUCT values of different arity");
-      }
-      bool equal = true;
-      for (size_t i = 0; equal && i < lf.size(); ++i) {
-        ASSIGN_OR_RETURN(Value, elem_eq,
-                         TryEvaluateBinary(BinaryOperation::kIsNotDistinctFrom,
-                                           lf[i].second, rf[i].second));
-        equal = !elem_eq.IsNull() && elem_eq.Truthy();
-      }
-      return Value(op == BinaryOperation::kIsNotDistinctFrom ? equal : !equal);
-    }
-    ASSIGN_OR_RETURN(Value, eq_val,
-                     TryEvaluateBinary(BinaryOperation::kEquals, left, right));
-    const bool equal = !eq_val.IsNull() && eq_val.Truthy();
-    return Value(op == BinaryOperation::kIsNotDistinctFrom ? equal : !equal);
+    return EvalDistinctBinary(op, left, right);
   }
-  auto is_valid_bool_operand = [](const Value& v) {
-    return v.IsNull() || (v.type == ValueType::kInt64 && !v.IsUnsigned() &&
-                          (v.value.int_value == 0 || v.value.int_value == 1));
-  };
-  if (op == BinaryOperation::kAnd) {
-    if (!is_valid_bool_operand(left) || !is_valid_bool_operand(right)) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "AND requires BOOL operands");
-    }
-    if ((!left.IsNull() && !left.Truthy()) ||
-        (!right.IsNull() && !right.Truthy())) {
-      return Value(false);
-    }
-    if (left.IsNull() || right.IsNull()) {
-      return Value();
-    }
-    return Value(true);
-  }
-  if (op == BinaryOperation::kOr) {
-    if (!is_valid_bool_operand(left) || !is_valid_bool_operand(right)) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "OR requires BOOL operands");
-    }
-    if ((!left.IsNull() && left.Truthy()) ||
-        (!right.IsNull() && right.Truthy())) {
-      return Value(true);
-    }
-    if (left.IsNull() || right.IsNull()) {
-      return Value();
-    }
-    return Value(false);
-  }
-  if (op == BinaryOperation::kXor) {
-    if (!is_valid_bool_operand(left) || !is_valid_bool_operand(right)) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "XOR requires BOOL operands");
-    }
-    if (left.IsNull() || right.IsNull()) {
-      return Value();
-    }
-    return Value(left.Truthy() != right.Truthy());
+  if (op == BinaryOperation::kAnd || op == BinaryOperation::kOr ||
+      op == BinaryOperation::kXor) {
+    return EvalLogicalBinary(op, left, right);
   }
   if (left.IsNull() || right.IsNull()) {
     return Value();
   }
-  // Explicit but incompatible string collations (binary vs
-  // case-insensitive) make the comparison ambiguous: GoogleSQL rejects the
-  // pair instead of silently folding one side, matching the IN-list guard
-  // in in_expression.cpp.  Placed before every comparison fast path so the
-  // byte-compare, timestamp-instant and fold routes all observe it.
-  if (IsComparisonOp(op) && HaveConflictingCollations(left, right)) {
+  if (IsComparisonBinaryOp(op) && HaveConflictingCollations(left, right)) {
     return StatusError(StatusCode::kInvalidArgument,
                        "Collation conflict between comparison operands");
   }
-  // Homogeneous scalar comparisons dominate scan/join/aggregation predicate
-  // work, so resolve them before the canonical dispatch below (which copies
-  // both operands for collation folding and walks the whole operator ladder).
-  // Anything unusual — unsigned tags, case-insensitive collation, JSON or
-  // interval-shaped text, timestamp strings — falls through unchanged.
-  if (IsComparisonOp(op) && left.type == right.type) [[likely]] {
+  // Homogeneous scalar comparison fast path before collation folding/ladder.
+  // Use IsComparison (the 6 relational ops), not IsComparisonBinaryOp, so
+  // LIKE/NOT LIKE fall through to their dedicated handler below.
+  if (IsComparison(op) && left.type == right.type) [[likely]] {
     switch (left.type) {
       case ValueType::kInt64:
-      case ValueType::kDate: {
-        if (left.IsUnsigned() || right.IsUnsigned()) [[unlikely]] {
-          break;
-        }
-        const int64_t l = left.value.int_value;
-        const int64_t r = right.value.int_value;
-        switch (op) {
-          case BinaryOperation::kEquals:
-            return Value(l == r);
-          case BinaryOperation::kNotEquals:
-            return Value(l != r);
-          case BinaryOperation::kLessThan:
-            return Value(l < r);
-          case BinaryOperation::kLessThanEquals:
-            return Value(l <= r);
-          case BinaryOperation::kGreaterThan:
-            return Value(l > r);
-          case BinaryOperation::kGreaterThanEquals:
-            return Value(l >= r);
-          default:
-            break;
+      case ValueType::kDate:
+        if (!left.IsUnsigned() && !right.IsUnsigned()) [[likely]] {
+          return EvalOrdered(op, left.value.int_value, right.value.int_value);
         }
         break;
-      }
-      case ValueType::kDouble: {
-        const double l = left.value.double_value;
-        const double r = right.value.double_value;
-        if (std::isnan(l) || std::isnan(r)) [[unlikely]] {
-          // IEEE unordered: equals is false, not-equals true, ordered false.
-          switch (op) {
-            case BinaryOperation::kEquals:
-              return Value(false);
-            case BinaryOperation::kNotEquals:
-              return Value(true);
-            case BinaryOperation::kLessThan:
-            case BinaryOperation::kLessThanEquals:
-            case BinaryOperation::kGreaterThan:
-            case BinaryOperation::kGreaterThanEquals:
-              return Value(false);
-            default:
-              break;
-          }
-          break;
+      case ValueType::kDouble:
+        if (std::isnan(left.value.double_value) ||
+            std::isnan(right.value.double_value)) [[unlikely]] {
+          return Value(op == BinaryOperation::kNotEquals);
         }
-        switch (op) {
-          case BinaryOperation::kEquals:
-            return Value(l == r);
-          case BinaryOperation::kNotEquals:
-            return Value(l != r);
-          case BinaryOperation::kLessThan:
-            return Value(l < r);
-          case BinaryOperation::kLessThanEquals:
-            return Value(l <= r);
-          case BinaryOperation::kGreaterThan:
-            return Value(l > r);
-          case BinaryOperation::kGreaterThanEquals:
-            return Value(l >= r);
-          default:
-            break;
-        }
-        break;
-      }
-      case ValueType::kNumeric: {
-        const int cmp = Numeric128::Compare(left.value.numeric_value,
-                                            right.value.numeric_value);
-        switch (op) {
-          case BinaryOperation::kEquals:
-            return Value(cmp == 0);
-          case BinaryOperation::kNotEquals:
-            return Value(cmp != 0);
-          case BinaryOperation::kLessThan:
-            return Value(cmp < 0);
-          case BinaryOperation::kLessThanEquals:
-            return Value(cmp <= 0);
-          case BinaryOperation::kGreaterThan:
-            return Value(cmp > 0);
-          case BinaryOperation::kGreaterThanEquals:
-            return Value(cmp >= 0);
-          default:
-            break;
-        }
-        break;
-      }
+        return EvalOrdered(op, left.value.double_value,
+                           right.value.double_value);
+      case ValueType::kNumeric:
+        return EvalThreeWay(op, Numeric128::Compare(left.value.numeric_value,
+                                                    right.value.numeric_value));
       case ValueType::kVarChar: {
-        if (left.IsCaseInsensitive() || right.IsCaseInsensitive())
-            [[unlikely]] {
-          break;
-        }
         const std::string_view l = left.value.varchar_value;
         const std::string_view r = right.value.varchar_value;
-        // Interval equivalence and timestamp coercion both require shape
-        // markers (' ' for interval/timestamp text, 'T'-shaped timestamps),
-        // and structured JSON requires '{'...'}'.  When neither operand
-        // carries any such marker the SQL comparison is byte comparison.
-        if (PlainStringComparable(l) && PlainStringComparable(r)) [[likely]] {
-          switch (op) {
-            case BinaryOperation::kEquals:
-              return Value(l == r);
-            case BinaryOperation::kNotEquals:
-              return Value(l != r);
-            case BinaryOperation::kLessThan:
-              return Value(l < r);
-            case BinaryOperation::kLessThanEquals:
-              return Value(l <= r);
-            case BinaryOperation::kGreaterThan:
-              return Value(l > r);
-            case BinaryOperation::kGreaterThanEquals:
-              return Value(l >= r);
-            default:
-              break;
-          }
+        if (!left.IsCaseInsensitive() && !right.IsCaseInsensitive() &&
+            PlainStringComparable(l) && PlainStringComparable(r)) [[likely]] {
+          return EvalOrdered(op, l, r);
         }
         break;
       }
@@ -509,226 +537,38 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
         break;
     }
   }
-  // Comparisons are symmetric: when either operand is a DATE, a
-  // date-shaped STRING on the other side is coerced before comparing (the
-  // AST represents a bare DATE literal as STRING).
-  if (IsComparisonOp(op)) {
-    auto as_date = [](const Value& value) -> std::optional<int64_t> {
-      if (value.type == ValueType::kDate) {
-        return value.value.int_value;
-      }
-      if (value.type != ValueType::kVarChar) {
-        return std::nullopt;
-      }
-      // Shape gate before parsing: a 10-char ISO date candidate avoids the
-      // heap allocation of materializing the text for every row compared.
-      const std::string_view text = value.value.varchar_value;
-      if (text.size() != 10 || text[4] != '-' || text[7] != '-') {
-        return std::nullopt;
-      }
-      if (auto days = TryParseDateDays(text); days.HasValue()) {
-        return days.Value();
-      }
-      return std::nullopt;
-    };
+  if (IsComparison(op)) {
     if (left.type == ValueType::kDate || right.type == ValueType::kDate) {
-      const auto lhs = as_date(left);
-      const auto rhs = as_date(right);
-      if (lhs && rhs) {
-        const int64_t a = *lhs;
-        const int64_t b = *rhs;
-        switch (op) {
-          case BinaryOperation::kEquals:
-            return Value(a == b);
-          case BinaryOperation::kNotEquals:
-            return Value(a != b);
-          case BinaryOperation::kLessThan:
-            return Value(a < b);
-          case BinaryOperation::kLessThanEquals:
-            return Value(a <= b);
-          case BinaryOperation::kGreaterThan:
-            return Value(a > b);
-          case BinaryOperation::kGreaterThanEquals:
-            return Value(a >= b);
-          default:
-            break;
-        }
+      if (const auto lhs = AsIsoDateDays(left), rhs = AsIsoDateDays(right);
+          lhs && rhs) {
+        return EvalOrdered(op, *lhs, *rhs);
       }
     }
-    // Timestamp-shaped text -> (UTC epoch seconds, fractional nanoseconds).
-    // An explicit "+HH[:MM]" / "-HH" / "Z" suffix fixes the instant; a
-    // zone-less civil text is read in the session default zone (UTC unless
-    // SET), exactly like CAST(x AS TIMESTAMP).
-    struct Instant {
-      int64_t seconds{0};
-      int64_t nanos{0};
-    };
-    auto timestamp_instant =
-        [](std::string_view text) -> std::optional<Instant> {
-      while (!text.empty() &&
-             std::isspace(static_cast<unsigned char>(text.front())) != 0) {
-        text.remove_prefix(1);
-      }
-      while (!text.empty() &&
-             std::isspace(static_cast<unsigned char>(text.back())) != 0) {
-        text.remove_suffix(1);
-      }
-      if (text.size() < 19 || text[4] != '-' || text[7] != '-' ||
-          (text[10] != ' ' && text[10] != 'T' && text[10] != 't')) {
-        return std::nullopt;
-      }
-      int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
-      // All six fields are required and rejected on mismatch.  The 'T'/'t'
-      // separator accepted by the shape check is normalized to ' ' because
-      // the format string below matches a literal space only; field ranges
-      // are validated explicitly below because std::tm/TimeGm would
-      // otherwise normalize impossible values into a real instant.
-      std::string head(text.substr(0, 19));
-      if (head[10] == 'T' || head[10] == 't') {
-        head[10] = ' ';
-      }
-      // NOLINTNEXTLINE(cert-err34-c)
-      if (sscanf(head.c_str(), "%d-%d-%d %d:%d:%d", &year, &month, &day, &hour,
-                 &minute, &second) != 6) {
-        return std::nullopt;
-      }
-      // Mirror the CAST-side ParseCivilTime bounds: an out-of-range or
-      // nonexistent calendar value is not a timestamp spelling. second == 60
-      // is a leap second: both CAST (which normalizes it to the next
-      // minute/hour/day) and TimeGm here carry it into the following instant,
-      // so the same literal has the same value on either path.
-      if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 ||
-          day > 31 || hour < 0 || hour > 23 || minute < 0 || minute > 59 ||
-          second < 0 || second > 60 ||
-          !std::chrono::year_month_day{
-              std::chrono::year{year},
-              std::chrono::month{static_cast<unsigned>(month)},
-              std::chrono::day{static_cast<unsigned>(day)}}
-               .ok()) {
-        return std::nullopt;
-      }
-      std::tm tm{};
-      tm.tm_year = year - 1900;
-      tm.tm_mon = month - 1;
-      tm.tm_mday = day;
-      tm.tm_hour = hour;
-      tm.tm_min = minute;
-      tm.tm_sec = second;
-      Instant instant;
-      instant.seconds = platform::TimeGm(&tm);
-      // Fractional seconds compare by VALUE (".5" == ".500000"), not as
-      // digit strings. Canonical TIMESTAMP literals and CAST(... AS TIMESTAMP)
-      // carry at most 9 fractional digits (nanoseconds); reject empty
-      // fractions (".") and >9-digit sub-nanosecond strings so raw strings
-      // with extra digits fall back to string comparison and agree with
-      // GROUP BY / COUNT(DISTINCT) hashing.
-      size_t pos = 19;
-      if (pos < text.size() && text[pos] == '.') {
-        ++pos;
-        size_t digits = 0;
-        int64_t scale = 100000000;
-        while (pos < text.size() &&
-               std::isdigit(static_cast<unsigned char>(text[pos])) != 0) {
-          if (digits >= 9) {
-            return std::nullopt;
-          }
-          instant.nanos += (text[pos] - '0') * scale;
-          scale /= 10;
-          ++digits;
-          ++pos;
-        }
-        if (digits == 0) {
-          return std::nullopt;
-        }
-      }
-      // Only a fractional part and a zone marker may follow the 19-char
-      // civil prefix. Trailing junk ("...00garbage") must not be silently
-      // ignored as if it were a valid timestamp spelling.
-      if (pos < text.size() && text[pos] != '+' && text[pos] != '-' &&
-          text[pos] != 'Z' && text[pos] != 'z') {
-        return std::nullopt;
-      }
-      const size_t zone = text.find_first_of("+-Zz", 19);
-      if (zone == std::string_view::npos) {
-        StatusOr<int> default_offset = TryTimeZoneOffsetAtLocalTime(
-            GetDefaultTimeZone(), year, static_cast<unsigned>(month),
-            static_cast<unsigned>(day), hour, minute, second);
-        if (!default_offset.HasValue()) {
-          return std::nullopt;
-        }
-        instant.seconds -= default_offset.Value();
-      } else if (text[zone] == 'Z' || text[zone] == 'z') {
-        if (zone + 1 != text.size()) {
-          return std::nullopt;
-        }
-      } else {
-        // An explicit numeric offset names the string's own zone: convert to
-        // UTC instead of silently treating every offset as UTC.  "+05:30"
-        // means local time is 5h30 AHEAD of UTC, so UTC = civil - offset.
-        // The shared zone parser applies the same +HH:MM / +HHMM / +HH
-        // grammar and bounds CAST enforces — a bare "+0530" is 5h30m, not
-        // 530 hours — and a malformed suffix means this is not a timestamp
-        // spelling at all.
-        const std::string suffix(text.substr(zone));
-        StatusOr<int> zone_offset = TryTimeZoneOffsetAtLocalTime(
-            suffix, year, static_cast<unsigned>(month),
-            static_cast<unsigned>(day), hour, minute, second);
-        if (!zone_offset.HasValue()) {
-          return std::nullopt;
-        }
-        instant.seconds -= zone_offset.Value();
-      }
-      return instant;
-    };
     if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar) {
       const std::string_view lhs(left.value.varchar_value);
       const std::string_view rhs(right.value.varchar_value);
       if (LooksLikeTimestampText(lhs) && LooksLikeTimestampText(rhs)) {
-        const auto a = timestamp_instant(lhs);
-        const auto b = timestamp_instant(rhs);
-        if (a && b) {
-          // One total order on instants for every operator: = and < can no
-          // longer both hold for one pair (the former +-8h "equivalent
-          // default zone" special case made equality non-transitive).
+        if (const auto a = ParseTimestampInstant(lhs),
+            b = ParseTimestampInstant(rhs);
+            a && b) {
           const int cmp =
               a->seconds != b->seconds
                   ? (a->seconds < b->seconds ? -1 : 1)
                   : (a->nanos != b->nanos ? (a->nanos < b->nanos ? -1 : 1) : 0);
-          switch (op) {
-            case BinaryOperation::kEquals:
-              return Value(cmp == 0);
-            case BinaryOperation::kNotEquals:
-              return Value(cmp != 0);
-            case BinaryOperation::kLessThan:
-              return Value(cmp < 0);
-            case BinaryOperation::kLessThanEquals:
-              return Value(cmp <= 0);
-            case BinaryOperation::kGreaterThan:
-              return Value(cmp > 0);
-            case BinaryOperation::kGreaterThanEquals:
-              return Value(cmp >= 0);
-            default:
-              break;
-          }
+          return EvalThreeWay(op, cmp);
         }
       }
     }
   }
-  // Bit shifts operate on the two's-complement representation with logical
-  // (unsigned) semantics, matching GoogleSQL: shift amounts >= 64 yield 0 and
-  // negative amounts raise INVALID_ARGUMENT.
   if (op == BinaryOperation::kShiftLeft || op == BinaryOperation::kShiftRight) {
     if (left.type != ValueType::kInt64 || right.type != ValueType::kInt64) {
       return StatusError(StatusCode::kInvalidArgument,
                          "bitwise shift requires integer operands");
     }
-    // GoogleSQL shifts return the LEFT operand's type; the right operand is
-    // only a shift count and its signedness must not affect the result tag.
-    const bool is_u = left.IsUnsigned();
-    auto with_u = [&](const Value& v) { return is_u ? v.WithUnsigned() : v; };
+    auto with_u = [&](const Value& v) {
+      return left.IsUnsigned() ? v.WithUnsigned() : v;
+    };
     const int64_t amount = right.value.int_value;
-    // An UNSIGNED shift count >= 2^63 is a huge positive amount (the result
-    // is 0), not a negative offset; only a signed count can be negative.
     if (amount < 0 && !right.IsUnsigned()) {
       return StatusError(StatusCode::kInvalidArgument,
                          "Bitwise shift by negative offset.");
@@ -742,20 +582,13 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
         op == BinaryOperation::kShiftLeft ? bits << amount : bits >> amount;
     return with_u(Value(static_cast<int64_t>(shifted)));
   }
-  // Collation-aware normalization: when either operand carries a
-  // case-insensitive collator, both sides fold to lowercase.  GoogleSQL
-  // resolves an explicit COLLATE on one side for the whole comparison.
-  // Only the case-insensitive path needs folded copies; building two deep
-  // Value copies for every comparison would pay two heap round-trips per row
-  // for the common (no collation) case.
   std::optional<Value> folded_left_storage;
   std::optional<Value> folded_right_storage;
   const Value* folded_left = &left;
   const Value* folded_right = &right;
-  if (IsComparisonOp(op) && left.type == ValueType::kVarChar &&
+  if (IsComparisonBinaryOp(op) && left.type == ValueType::kVarChar &&
       right.type == ValueType::kVarChar &&
       (left.IsCaseInsensitive() || right.IsCaseInsensitive())) {
-    // Tags ride along so downstream LIKE validation still sees the collator.
     folded_left_storage.emplace(Value(FoldCase(left.value.varchar_value))
                                     .WithCollation(left.Collation()));
     folded_right_storage.emplace(Value(FoldCase(right.value.varchar_value))
@@ -784,7 +617,8 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
           "collation: " +
               std::string(pattern));
     }
-    const bool matched = Like(folded_left->value.varchar_value, pattern);
+    const bool matched =
+        EscapedLikeMatch(folded_left->value.varchar_value, pattern);
     return Value(op == BinaryOperation::kLike ? matched : !matched);
   }
   if ((left.type == ValueType::kNumeric || right.type == ValueType::kNumeric) &&
@@ -792,138 +626,78 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
        left.type == ValueType::kDouble) &&
       (right.type == ValueType::kNumeric || right.type == ValueType::kInt64 ||
        right.type == ValueType::kDouble)) {
-    const auto eval_cmp = [&](int cmp) -> StatusOr<Value> {
-      switch (op) {
-        case BinaryOperation::kEquals:
-          return Value(cmp == 0);
-        case BinaryOperation::kNotEquals:
-          return Value(cmp != 0);
-        case BinaryOperation::kLessThan:
-          return Value(cmp < 0);
-        case BinaryOperation::kLessThanEquals:
-          return Value(cmp <= 0);
-        case BinaryOperation::kGreaterThan:
-          return Value(cmp > 0);
-        case BinaryOperation::kGreaterThanEquals:
-          return Value(cmp >= 0);
-        default:
-          return StatusError(StatusCode::kInvalidArgument,
-                             "unsupported binary operation");
-      }
-    };
     const auto eval_numeric_arith =
         [&](const Numeric128& l, const Numeric128& r) -> StatusOr<Value> {
-      switch (op) {
-        case BinaryOperation::kAdd: {
-          ASSIGN_OR_RETURN(Numeric128, res, Numeric128::Add(l, r));
-          return Value::Numeric(res);
-        }
-        case BinaryOperation::kSubtract: {
-          ASSIGN_OR_RETURN(Numeric128, res, Numeric128::Subtract(l, r));
-          return Value::Numeric(res);
-        }
-        case BinaryOperation::kMultiply: {
-          ASSIGN_OR_RETURN(Numeric128, res, Numeric128::Multiply(l, r));
-          return Value::Numeric(res);
-        }
-        case BinaryOperation::kDivide: {
-          ASSIGN_OR_RETURN(Numeric128, res, Numeric128::Divide(l, r));
-          return Value::Numeric(res);
-        }
-        case BinaryOperation::kModulo: {
-          if (r.IsZero()) {
-            return StatusError(StatusCode::kIsInfinity, "division by zero");
-          }
-          ASSIGN_OR_RETURN(Numeric128, rem, Numeric128::Mod(l, r));
-          return Value::Numeric(rem);
-        }
-        default:
-          return StatusError(StatusCode::kInvalidArgument,
-                             "unsupported binary operation");
+      if (op == BinaryOperation::kModulo && r.IsZero()) {
+        return StatusError(StatusCode::kIsInfinity, "division by zero");
       }
+      StatusOr<Numeric128> res = StatusError(StatusCode::kInvalidArgument,
+                                             "unsupported binary operation");
+      switch (op) {
+        case BinaryOperation::kAdd:
+          res = Numeric128::Add(l, r);
+          break;
+        case BinaryOperation::kSubtract:
+          res = Numeric128::Subtract(l, r);
+          break;
+        case BinaryOperation::kMultiply:
+          res = Numeric128::Multiply(l, r);
+          break;
+        case BinaryOperation::kDivide:
+          res = Numeric128::Divide(l, r);
+          break;
+        case BinaryOperation::kModulo:
+          res = Numeric128::Mod(l, r);
+          break;
+        default:
+          return res.GetStatus();
+      }
+      if (!res.HasValue()) {
+        return res.GetStatus();
+      }
+      return Value::Numeric(res.MoveValue());
     };
     if (left.type == ValueType::kDouble || right.type == ValueType::kDouble) {
-      const bool left_is_double = left.type == ValueType::kDouble;
+      const bool l_dbl = left.type == ValueType::kDouble;
       const double d =
-          left_is_double ? left.value.double_value : right.value.double_value;
+          l_dbl ? left.value.double_value : right.value.double_value;
       const Numeric128 num =
-          left_is_double ? right.value.numeric_value : left.value.numeric_value;
-      if (IsComparisonOp(op)) {
+          l_dbl ? right.value.numeric_value : left.value.numeric_value;
+      if (IsComparisonBinaryOp(op)) {
         if (std::isnan(d)) {
           return Value(op == BinaryOperation::kNotEquals);
         }
         const int num_vs_d = num.CompareWithDouble(d);
-        return eval_cmp(left_is_double ? -num_vs_d : num_vs_d);
+        return EvalThreeWay(op, l_dbl ? -num_vs_d : num_vs_d);
       }
-      const double lhs = left_is_double ? d : num.ToDouble();
-      const double rhs = left_is_double ? num.ToDouble() : d;
-      switch (op) {
-        case BinaryOperation::kAdd: {
-          const double res = lhs + rhs;
-          if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
-            return StatusError(StatusCode::kIsInfinity, "double overflow");
-          }
-          return Value(res);
-        }
-        case BinaryOperation::kSubtract: {
-          const double res = lhs - rhs;
-          if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
-            return StatusError(StatusCode::kIsInfinity, "double overflow");
-          }
-          return Value(res);
-        }
-        case BinaryOperation::kMultiply: {
-          const double res = lhs * rhs;
-          if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
-            return StatusError(StatusCode::kIsInfinity, "double overflow");
-          }
-          return Value(res);
-        }
-        case BinaryOperation::kDivide: {
-          if (rhs == 0.0) {
-            return StatusError(StatusCode::kIsInfinity, "division by zero");
-          }
-          const double res = lhs / rhs;
-          if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
-            return StatusError(StatusCode::kIsInfinity, "double overflow");
-          }
-          return Value(res);
-        }
-        case BinaryOperation::kModulo:
-          if (rhs == 0.0) {
-            return StatusError(StatusCode::kIsInfinity, "division by zero");
-          }
-          return Value(std::fmod(lhs, rhs));
-        default:
-          return StatusError(StatusCode::kInvalidArgument,
-                             "unsupported binary operation");
-      }
+      return EvalDoubleArith(op, l_dbl ? d : num.ToDouble(),
+                             l_dbl ? num.ToDouble() : d);
     }
     if (left.type == ValueType::kInt64 || right.type == ValueType::kInt64) {
-      const bool left_is_int = left.type == ValueType::kInt64;
-      const Value& iv = left_is_int ? left : right;
+      const bool l_int = left.type == ValueType::kInt64;
+      const Value& iv = l_int ? left : right;
       const Numeric128 num =
-          left_is_int ? right.value.numeric_value : left.value.numeric_value;
-      if (IsComparisonOp(op)) {
+          l_int ? right.value.numeric_value : left.value.numeric_value;
+      if (IsComparisonBinaryOp(op)) {
         const int num_vs_i =
             iv.IsUnsigned() ? num.CompareWithUint64(
                                   static_cast<uint64_t>(iv.value.int_value))
                             : num.CompareWithInt64(iv.value.int_value);
-        return eval_cmp(left_is_int ? -num_vs_i : num_vs_i);
+        return EvalThreeWay(op, l_int ? -num_vs_i : num_vs_i);
       }
       const Numeric128 promoted =
           iv.IsUnsigned() ? Numeric128::FromUint64(
                                 static_cast<uint64_t>(iv.value.int_value), 0)
                           : Numeric128::FromInt64(iv.value.int_value, 0);
-      return left_is_int ? eval_numeric_arith(promoted, num)
-                         : eval_numeric_arith(num, promoted);
+      return l_int ? eval_numeric_arith(promoted, num)
+                   : eval_numeric_arith(num, promoted);
     }
-    if (IsComparisonOp(op)) {
-      return eval_cmp(Numeric128::Compare(left.value.numeric_value,
-                                          right.value.numeric_value));
-    }
-    return eval_numeric_arith(left.value.numeric_value,
-                              right.value.numeric_value);
+    return IsComparisonBinaryOp(op)
+               ? EvalThreeWay(op,
+                              Numeric128::Compare(left.value.numeric_value,
+                                                  right.value.numeric_value))
+               : eval_numeric_arith(left.value.numeric_value,
+                                    right.value.numeric_value);
   }
   const bool numeric =
       (left.type == ValueType::kInt64 || left.type == ValueType::kDouble) &&
@@ -931,286 +705,102 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
   if (numeric && left.type == ValueType::kInt64 &&
       right.type == ValueType::kInt64 &&
       (left.IsUnsigned() || right.IsUnsigned())) {
-    const bool mixed_signedness = left.IsUnsigned() != right.IsUnsigned();
-    const auto lhs_unsigned = static_cast<uint64_t>(left.value.int_value);
-    const auto rhs_unsigned = static_cast<uint64_t>(right.value.int_value);
-    const bool lhs_negative = !left.IsUnsigned() && left.value.int_value < 0;
-    const bool rhs_negative = !right.IsUnsigned() && right.value.int_value < 0;
-    auto compare = [&]() {
-      if (!mixed_signedness) {
-        return lhs_unsigned < rhs_unsigned   ? -1
-               : lhs_unsigned > rhs_unsigned ? 1
-                                             : 0;
+    const bool mixed = left.IsUnsigned() != right.IsUnsigned();
+    const auto lhs_u = static_cast<uint64_t>(left.value.int_value);
+    const auto rhs_u = static_cast<uint64_t>(right.value.int_value);
+    const bool lhs_neg = !left.IsUnsigned() && left.value.int_value < 0;
+    const bool rhs_neg = !right.IsUnsigned() && right.value.int_value < 0;
+    if (IsComparisonBinaryOp(op)) {
+      int cmp = 0;
+      if (mixed && (lhs_neg || rhs_neg)) {
+        cmp = lhs_neg ? -1 : 1;
+      } else {
+        cmp = lhs_u < rhs_u ? -1 : (lhs_u > rhs_u ? 1 : 0);
       }
-      if (lhs_negative || rhs_negative) {
-        return lhs_negative == rhs_negative
-                   ? (lhs_negative
-                          ? (left.value.int_value < right.value.int_value   ? -1
-                             : left.value.int_value > right.value.int_value ? 1
-                                                                            : 0)
-                          : (right.value.int_value < left.value.int_value ? 1
-                             : right.value.int_value > left.value.int_value
-                                 ? -1
-                                 : 0))
-                   : (lhs_negative ? -1 : 1);
-      }
-      return lhs_unsigned < rhs_unsigned   ? -1
-             : lhs_unsigned > rhs_unsigned ? 1
-                                           : 0;
-    };
-    const int cmp = compare();
-    switch (op) {
-      case BinaryOperation::kEquals:
-        return Value(cmp == 0);
-      case BinaryOperation::kNotEquals:
-        return Value(cmp != 0);
-      case BinaryOperation::kLessThan:
-        return Value(cmp < 0);
-      case BinaryOperation::kLessThanEquals:
-        return Value(cmp <= 0);
-      case BinaryOperation::kGreaterThan:
-        return Value(cmp > 0);
-      case BinaryOperation::kGreaterThanEquals:
-        return Value(cmp >= 0);
-      default:
-        break;
+      return EvalThreeWay(op, cmp);
     }
     if (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract ||
         op == BinaryOperation::kMultiply || op == BinaryOperation::kModulo) {
-      // NOTE: division is excluded from this unsigned fast path —
-      // every type contract (BinaryResultType) declares kDivide to produce a
-      // DOUBLE, and returning a kInt64 value under a declared-kDouble result
-      // makes typed column appends abort.  It falls through to the double
-      // path below.
-      if (op == BinaryOperation::kModulo &&
-          left.IsUnsigned() != right.IsUnsigned() &&
-          ((!left.IsUnsigned() && left.value.int_value < 0) ||
-           (!right.IsUnsigned() && right.value.int_value < 0))) {
+      if (mixed && (lhs_neg || rhs_neg ||
+                    (op == BinaryOperation::kSubtract && right.IsUnsigned()))) {
         return left.TryArithmetic(right, op);
       }
-      // Mixed INT64/UINT64 add/sub/mul whose exact result can be negative
-      // must not take the raw uint64 wraparound below (-5 + 2u produced
-      // 18446744073709551613, -5 * 3u likewise, 3 - 5u wrapped). The exact
-      // 128-bit path in Value::TryArithmetic yields -3 / -15 / -2, or an
-      // overflow error when no 64-bit type holds the result.
-      if (op != BinaryOperation::kModulo &&
-          left.IsUnsigned() != right.IsUnsigned() &&
-          ((!left.IsUnsigned() && left.value.int_value < 0) ||
-           (!right.IsUnsigned() && right.value.int_value < 0) ||
-           (op == BinaryOperation::kSubtract && right.IsUnsigned()))) {
-        return left.TryArithmetic(right, op);
-      }
-      const auto lhs = static_cast<uint64_t>(left.value.int_value);
-      const auto rhs = static_cast<uint64_t>(right.value.int_value);
-      // Keep ordinary signed-looking results signed when a UINT64 value is
-      // still in INT64's range.  This preserves SQL's `0 - 1 == -1` behavior,
-      // while values crossing the signed boundary use UINT64 wraparound.
-      const bool commutative_mixed =
-          (op == BinaryOperation::kAdd || op == BinaryOperation::kMultiply) &&
-          left.IsUnsigned() != right.IsUnsigned();
-      if (((left.IsUnsigned() && !right.IsUnsigned()) || commutative_mixed) &&
-          lhs <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
-          rhs <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
+      constexpr auto kI64Max =
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+      const bool comm_mixed = mixed && (op == BinaryOperation::kAdd ||
+                                        op == BinaryOperation::kMultiply);
+      if (((left.IsUnsigned() && !right.IsUnsigned()) || comm_mixed) &&
+          lhs_u <= kI64Max && rhs_u <= kI64Max &&
           (left.IsUnsigned() || left.value.int_value >= 0) &&
           (right.IsUnsigned() || right.value.int_value >= 0)) {
-        const auto s_lhs = static_cast<int64_t>(lhs);
-        const auto s_rhs = static_cast<int64_t>(rhs);
-        bool fits_signed = false;
-        int64_t signed_result = 0;
-        switch (op) {
-          case BinaryOperation::kAdd:
-            fits_signed = rhs <= static_cast<uint64_t>(
-                                     std::numeric_limits<int64_t>::max()) -
-                                     lhs;
-            if (fits_signed) {
-              signed_result = s_lhs + s_rhs;
-            }
-            break;
-          case BinaryOperation::kSubtract:
-            fits_signed = true;
-            signed_result = s_lhs - s_rhs;
-            break;
-          case BinaryOperation::kMultiply:
-            fits_signed =
-                rhs == 0 || lhs <= static_cast<uint64_t>(
-                                       std::numeric_limits<int64_t>::max()) /
-                                       rhs;
-            if (fits_signed) {
-              signed_result = s_lhs * s_rhs;
-            }
-            break;
-          default:
-            break;
+        const auto sl = static_cast<int64_t>(lhs_u);
+        const auto sr = static_cast<int64_t>(rhs_u);
+        if (op == BinaryOperation::kAdd && rhs_u <= kI64Max - lhs_u) {
+          return Value(sl + sr);
         }
-        if (fits_signed) {
-          return Value(signed_result);
+        if (op == BinaryOperation::kSubtract) {
+          return Value(sl - sr);
+        }
+        if (op == BinaryOperation::kMultiply &&
+            (rhs_u == 0 || lhs_u <= kI64Max / rhs_u)) {
+          return Value(sl * sr);
         }
       }
-      uint64_t unsigned_result = 0;
-      switch (op) {
-        case BinaryOperation::kAdd:
-          if (__builtin_add_overflow(lhs, rhs, &unsigned_result)) {
-            return StatusError(StatusCode::kIsInfinity,
-                               "integer overflow on '+'");
-          }
-          break;
-        case BinaryOperation::kSubtract:
-          if (__builtin_sub_overflow(lhs, rhs, &unsigned_result)) {
-            return StatusError(StatusCode::kIsInfinity,
-                               "integer overflow on '-'");
-          }
-          break;
-        case BinaryOperation::kMultiply:
-          if (__builtin_mul_overflow(lhs, rhs, &unsigned_result)) {
-            return StatusError(StatusCode::kIsInfinity,
-                               "integer overflow on '*'");
-          }
-          break;
-        case BinaryOperation::kModulo:
-          if (rhs == 0) {
-            return StatusError(StatusCode::kIsInfinity, "modulo by zero");
-          }
-          unsigned_result = lhs % rhs;
-          break;
-        default:
-          break;
+      uint64_t res = 0;
+      if (op == BinaryOperation::kAdd) {
+        if (__builtin_add_overflow(lhs_u, rhs_u, &res)) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "integer overflow on '+'");
+        }
+      } else if (op == BinaryOperation::kSubtract) {
+        if (__builtin_sub_overflow(lhs_u, rhs_u, &res)) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "integer overflow on '-'");
+        }
+      } else if (op == BinaryOperation::kMultiply) {
+        if (__builtin_mul_overflow(lhs_u, rhs_u, &res)) {
+          return StatusError(StatusCode::kIsInfinity,
+                             "integer overflow on '*'");
+        }
+      } else {
+        if (rhs_u == 0) {
+          return StatusError(StatusCode::kIsInfinity, "modulo by zero");
+        }
+        res = lhs_u % rhs_u;
       }
-      return Value(static_cast<int64_t>(unsigned_result)).WithUnsigned();
+      return Value(static_cast<int64_t>(res)).WithUnsigned();
     }
   }
   if (op == BinaryOperation::kDivide && numeric) {
-    const double lhs =
-        left.type == ValueType::kDouble
-            ? left.value.double_value
-            : (left.IsUnsigned() ? static_cast<double>(static_cast<uint64_t>(
-                                       left.value.int_value))
-                                 : static_cast<double>(left.value.int_value));
-    const double rhs =
-        right.type == ValueType::kDouble
-            ? right.value.double_value
-            : (right.IsUnsigned() ? static_cast<double>(static_cast<uint64_t>(
-                                        right.value.int_value))
-                                  : static_cast<double>(right.value.int_value));
-    if (rhs == 0.0) {
-      return StatusError(StatusCode::kIsInfinity, "division by zero");
-    }
-    const double result = lhs / rhs;
-    if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(result)) {
-      return StatusError(StatusCode::kIsInfinity, "double overflow");
-    }
-    return Value(result);
+    return EvalDoubleArith(op, ToDouble(left), ToDouble(right));
   }
   if (numeric && left.type != right.type) {
-    const double lhs =
-        left.type == ValueType::kDouble
-            ? left.value.double_value
-            : (left.IsUnsigned() ? static_cast<double>(static_cast<uint64_t>(
-                                       left.value.int_value))
-                                 : static_cast<double>(left.value.int_value));
-    const double rhs =
-        right.type == ValueType::kDouble
-            ? right.value.double_value
-            : (right.IsUnsigned() ? static_cast<double>(static_cast<uint64_t>(
-                                        right.value.int_value))
-                                  : static_cast<double>(right.value.int_value));
-    // IEEE unordered comparisons: any ordered comparison against NaN is
-    // FALSE (never NULL); equality falls through to the IEEE operators
-    // below, so NaN != NaN as well.  This engine's unordered semantics
-    // differ from GoogleSQL, where NaN = NaN is TRUE — only the ordered
-    // FALSE results match its BETWEEN behavior.
-    const auto is_nan = [](const Value& v) {
-      return v.type == ValueType::kDouble && std::isnan(v.value.double_value);
-    };
-    if (is_nan(*folded_left) || is_nan(*folded_right)) {
-      switch (op) {
-        case BinaryOperation::kLessThan:
-        case BinaryOperation::kLessThanEquals:
-        case BinaryOperation::kGreaterThan:
-        case BinaryOperation::kGreaterThanEquals:
-          return Value(false);
-        default:
-          break;
+    const double lhs = ToDouble(left);
+    const double rhs = ToDouble(right);
+    if (IsComparisonBinaryOp(op)) {
+      if (IsNanDouble(*folded_left) || IsNanDouble(*folded_right)) {
+        return Value(op == BinaryOperation::kNotEquals);
       }
+      return EvalOrdered(op, lhs, rhs);
     }
-    switch (op) {
-      case BinaryOperation::kAdd: {
-        const double res = lhs + rhs;
-        if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
-          return StatusError(StatusCode::kIsInfinity, "double overflow");
-        }
-        return Value(res);
-      }
-      case BinaryOperation::kSubtract: {
-        const double res = lhs - rhs;
-        if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
-          return StatusError(StatusCode::kIsInfinity, "double overflow");
-        }
-        return Value(res);
-      }
-      case BinaryOperation::kMultiply: {
-        const double res = lhs * rhs;
-        if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
-          return StatusError(StatusCode::kIsInfinity, "double overflow");
-        }
-        return Value(res);
-      }
-      case BinaryOperation::kDivide: {
-        if (rhs == 0.0) {
-          return StatusError(StatusCode::kIsInfinity, "division by zero");
-        }
-        const double res = lhs / rhs;
-        if (std::isfinite(lhs) && std::isfinite(rhs) && std::isinf(res)) {
-          return StatusError(StatusCode::kIsInfinity, "double overflow");
-        }
-        return Value(res);
-      }
-      case BinaryOperation::kModulo:
-        if (rhs == 0.0) {
-          return StatusError(StatusCode::kIsInfinity, "division by zero");
-        }
-        return Value(std::fmod(lhs, rhs));
-      case BinaryOperation::kEquals:
-        return Value(lhs == rhs);
-      case BinaryOperation::kNotEquals:
-        return Value(lhs != rhs);
-      case BinaryOperation::kLessThan:
-        return Value(lhs < rhs);
-      case BinaryOperation::kLessThanEquals:
-        return Value(lhs <= rhs);
-      case BinaryOperation::kGreaterThan:
-        return Value(lhs > rhs);
-      case BinaryOperation::kGreaterThanEquals:
-        return Value(lhs >= rhs);
-      default:
-        break;
-    }
+    return EvalDoubleArith(op, lhs, rhs);
   }
-  auto is_interval_text = [](std::string_view s) {
-    // Exclude timestamps ("YYYY-MM-DD HH:MM:SS" / "YYYY-MM-DD") whose dashes
-    // precede spaces too.
-    const bool timestamp_shaped =
-        s.size() >= 10 && s[4] == '-' && s[7] == '-' &&
-        (s.size() == 10 || s[10] == ' ' || s[10] == 'T');
-    return !timestamp_shaped && s.find('-') != std::string_view::npos &&
-           s.find(' ') != std::string_view::npos && s.find('-') < s.find(' ');
-  };
   if (left.type != right.type) {
     if (op == BinaryOperation::kMultiply) {
-      const auto try_scale_interval =
+      const auto try_scale_iv =
           [&](const Value& iv_val,
               const Value& scale_val) -> std::optional<StatusOr<Value>> {
         if (iv_val.type != ValueType::kVarChar ||
             (!iv_val.IsInterval() &&
-             !is_interval_text(iv_val.value.varchar_value)) ||
+             !IsIntervalTextShape(iv_val.value.varchar_value)) ||
             scale_val.type != ValueType::kInt64) {
           return std::nullopt;
         }
         auto parsed_iv = IntervalValue::TryParse(iv_val.value.varchar_value);
         if (!parsed_iv.HasValue()) {
-          if (!iv_val.IsInterval()) {
-            return std::nullopt;
-          }
-          return parsed_iv.GetStatus();
+          return iv_val.IsInterval()
+                     ? std::optional<StatusOr<Value>>(parsed_iv.GetStatus())
+                     : std::nullopt;
         }
         if (scale_val.IsUnsigned() &&
             static_cast<uint64_t>(scale_val.value.int_value) >
@@ -1224,162 +814,83 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
         ASSIGN_OR_RETURN(std::string, text, scaled.TryToString());
         return Value(std::move(text)).WithInterval();
       };
-      if (auto scaled = try_scale_interval(left, right); scaled.has_value()) {
+      if (auto scaled = try_scale_iv(left, right); scaled.has_value()) {
         return std::move(*scaled);
       }
-      if (auto scaled = try_scale_interval(right, left); scaled.has_value()) {
+      if (auto scaled = try_scale_iv(right, left); scaled.has_value()) {
         return std::move(*scaled);
       }
     }
     if (left.type == ValueType::kDate && right.type == ValueType::kVarChar) {
-      auto days = TryParseDateDays(right.value.varchar_value);
-      if (days.HasValue()) {
-        auto coerced =
-            TryEvaluateBinary(op, left, Value::DateFromDays(days.MoveValue()));
-        if (coerced.HasValue()) {
+      if (auto days = TryParseDateDays(right.value.varchar_value);
+          days.HasValue()) {
+        if (auto coerced = TryEvaluateBinary(
+                op, left, Value::DateFromDays(days.MoveValue()));
+            coerced.HasValue()) {
           return coerced;
         }
       }
     } else if (left.type == ValueType::kVarChar &&
                right.type == ValueType::kDate) {
-      auto days = TryParseDateDays(left.value.varchar_value);
-      if (days.HasValue()) {
-        auto coerced =
-            TryEvaluateBinary(op, Value::DateFromDays(days.MoveValue()), right);
-        if (coerced.HasValue()) {
+      if (auto days = TryParseDateDays(left.value.varchar_value);
+          days.HasValue()) {
+        if (auto coerced = TryEvaluateBinary(
+                op, Value::DateFromDays(days.MoveValue()), right);
+            coerced.HasValue()) {
           return coerced;
         }
       }
     }
-    // DATE ± INTERVAL-text / DATE ± INT64 / INT64 + DATE (GoogleSQL DATE
-    // arithmetic).  Only reached when the string-shaped operand above did not
-    // coerce, so a date-string + DATE still reports a type error.
     if (left.type == ValueType::kDate || right.type == ValueType::kDate) {
-      auto date_arith = TryDateArithmetic(op, left, right);
-      if (date_arith.HasValue()) {
-        return date_arith.MoveValue();
-      }
-      // T381 (bug 444): a failed DATE arithmetic attempt used to be laundered
-      // into the generic "type mismatch" below, hiding the genuine range
-      // errors ("DATE computation out of range", the checked-negation error)
-      // from callers.  Propagate the actual status; combinations that are
-      // truly unsupported already carry the identical "type mismatch" text
-      // out of TryDateArithmetic, so nothing else rephrases it.
-      return date_arith;
+      return TryDateArithmetic(op, left, right);
     }
     return StatusError(StatusCode::kInvalidArgument, "type mismatch");
   }
-  if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar &&
-      left.IsInterval() != right.IsInterval() && IsComparisonOp(op)) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "INTERVAL/STRING type mismatch");
-  }
-  if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar &&
-      !left.IsInterval() && !right.IsInterval() &&
-      (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract)) {
-    // Two timestamp spellings: neither interval arithmetic nor text
-    // concatenation is meaningful, so report the operation as unsupported.
-    const auto timestamp_shaped = [](std::string_view text) {
-      return text.size() >= 19 && text[4] == '-' && text[7] == '-' &&
-             (text[10] == ' ' || text[10] == 'T') && text[13] == ':' &&
-             text[16] == ':';
-    };
-    if (timestamp_shaped(left.value.varchar_value) &&
-        timestamp_shaped(right.value.varchar_value)) {
+  if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar) {
+    if (left.IsInterval() != right.IsInterval() && IsComparisonBinaryOp(op)) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "unsupported binary operation");
+                         "INTERVAL/STRING type mismatch");
     }
-  }
-  if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar &&
-      left.IsInterval() != right.IsInterval() &&
-      (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract)) {
-    const std::string_view text = left.IsInterval() ? right.value.varchar_value
-                                                    : left.value.varchar_value;
-    // The legacy text interval parser is permissive: a timestamp must not be
-    // interpreted as an interval's year/month/day fields or concatenated.
-    if (text.size() >= 19 && text[4] == '-' && text[7] == '-' &&
-        (text[10] == ' ' || text[10] == 'T') && text[13] == ':' &&
-        text[16] == ':') {
-      return StatusError(StatusCode::kNotImplemented,
-                         "timestamp/INTERVAL operators require TIMESTAMP_ADD "
-                         "or TIMESTAMP_SUB");
-    }
-  }
-  if (left.type == ValueType::kVarChar && right.type == ValueType::kVarChar &&
-      ((left.IsInterval() && right.IsInterval()) ||
-       op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract)) {
-    // The shape test admits strings that are not intervals ("P-100 model");
-    // a failing parse must fall back to ordinary comparison, not throw out
-    // of an equality on plain text (mirrors Value::operator==).
-    auto parse_iv = [](std::string_view s) -> std::optional<IntervalValue> {
-      auto parsed = IntervalValue::TryParse(s);
-      if (parsed.HasValue()) {
-        return parsed.MoveValue();
+    if (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract) {
+      if (!left.IsInterval() && !right.IsInterval() &&
+          HasTimestampShape(left.value.varchar_value) &&
+          HasTimestampShape(right.value.varchar_value)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "unsupported binary operation");
       }
-      return std::nullopt;
-    };
-    if (is_interval_text(left.value.varchar_value) &&
-        is_interval_text(right.value.varchar_value)) {
-      const auto iv1 = parse_iv(left.value.varchar_value);
-      const auto iv2 = parse_iv(right.value.varchar_value);
-      if (iv1 && iv2) {
-        switch (op) {
-          case BinaryOperation::kAdd: {
-            ASSIGN_OR_RETURN(IntervalValue, sum, iv1->TryPlus(*iv2));
-            ASSIGN_OR_RETURN(std::string, text, sum.TryToString());
-            return Value(std::move(text)).WithInterval();
-          }
-          case BinaryOperation::kSubtract: {
-            ASSIGN_OR_RETURN(IntervalValue, diff, iv1->TryMinus(*iv2));
-            ASSIGN_OR_RETURN(std::string, text, diff.TryToString());
-            return Value(std::move(text)).WithInterval();
-          }
-          case BinaryOperation::kEquals:
-            return Value(*iv1 == *iv2);
-          case BinaryOperation::kNotEquals:
-            return Value(*iv1 != *iv2);
-          case BinaryOperation::kLessThan:
-            return Value(*iv1 < *iv2);
-          case BinaryOperation::kLessThanEquals:
-            return Value(*iv1 <= *iv2);
-          case BinaryOperation::kGreaterThan:
-            return Value(*iv1 > *iv2);
-          case BinaryOperation::kGreaterThanEquals:
-            return Value(*iv1 >= *iv2);
-          default:
-            break;
+      if (left.IsInterval() != right.IsInterval() &&
+          HasTimestampShape(left.IsInterval() ? right.value.varchar_value
+                                              : left.value.varchar_value)) {
+        return StatusError(StatusCode::kNotImplemented,
+                           "timestamp/INTERVAL operators require TIMESTAMP_ADD "
+                           "or TIMESTAMP_SUB");
+      }
+    }
+    if (((left.IsInterval() && right.IsInterval()) ||
+         op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract) &&
+        IsIntervalTextShape(left.value.varchar_value) &&
+        IsIntervalTextShape(right.value.varchar_value)) {
+      auto iv1 = IntervalValue::TryParse(left.value.varchar_value);
+      auto iv2 = IntervalValue::TryParse(right.value.varchar_value);
+      if (iv1.HasValue() && iv2.HasValue()) {
+        if (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract) {
+          ASSIGN_OR_RETURN(IntervalValue, res,
+                           op == BinaryOperation::kAdd
+                               ? iv1.Value().TryPlus(iv2.Value())
+                               : iv1.Value().TryMinus(iv2.Value()));
+          ASSIGN_OR_RETURN(std::string, text, res.TryToString());
+          return Value(std::move(text)).WithInterval();
+        }
+        if (IsComparisonBinaryOp(op)) {
+          return EvalOrdered(op, iv1.Value(), iv2.Value());
         }
       }
     }
   }
-  // IEEE unordered comparisons: every comparison against a NaN is decided
-  // two-valued — ordered operators are FALSE and NaN != NaN.  This is the
-  // engine's unordered semantics; GoogleSQL's NaN = NaN rule would make
-  // kEquals TRUE here, and only the ordered FALSE results match its
-  // BETWEEN behavior.
-  {
-    const auto operand_is_nan = [](const Value& v) {
-      return v.type == ValueType::kDouble && std::isnan(v.value.double_value);
-    };
-    if (operand_is_nan(*folded_left) || operand_is_nan(*folded_right)) {
-      switch (op) {
-        case BinaryOperation::kEquals:
-          return Value(false);
-        case BinaryOperation::kNotEquals:
-          return Value(true);
-        case BinaryOperation::kLessThan:
-        case BinaryOperation::kLessThanEquals:
-        case BinaryOperation::kGreaterThan:
-        case BinaryOperation::kGreaterThanEquals:
-          return Value(false);
-        default:
-          break;
-      }
-    }
+  if ((IsNanDouble(*folded_left) || IsNanDouble(*folded_right)) &&
+      IsComparisonBinaryOp(op)) {
+    return Value(op == BinaryOperation::kNotEquals);
   }
-  // DATE - DATE is an INT64 day difference (DATE_DIFF-like design choice,
-  // not GoogleSQL `-`); DATE + DATE has no
-  // signature and keeps falling through to the "unsupported" error below.
   if (left.type == ValueType::kDate && right.type == ValueType::kDate &&
       op == BinaryOperation::kSubtract) {
     int64_t days = 0;
@@ -1388,44 +899,30 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
     }
     return Value(days);
   }
-  {
-    auto preserve_unsigned = [&](const Value& result) {
-      return (left.IsUnsigned() || right.IsUnsigned()) ? result.WithUnsigned()
-                                                       : result;
-    };
-    switch (op) {
-      case BinaryOperation::kAdd:
-      case BinaryOperation::kSubtract:
-      case BinaryOperation::kMultiply:
-      case BinaryOperation::kDivide:
-      case BinaryOperation::kModulo: {
-        StatusOr<Value> arithmetic = left.TryArithmetic(right, op);
-        if (!arithmetic.HasValue()) {
-          const Status& status = arithmetic.GetStatus();
-          // Value reports an operand mix it cannot handle with "Cannot do";
-          // the canonical user-facing text is "unsupported binary
-          // operation".
-          if (status.GetMessage().starts_with("Cannot do ")) {
-            return StatusError(StatusCode::kInvalidArgument,
-                               "unsupported binary operation");
-          }
-          return status;
-        }
-        return preserve_unsigned(arithmetic.MoveValue());
+  if (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract ||
+      op == BinaryOperation::kMultiply || op == BinaryOperation::kDivide ||
+      op == BinaryOperation::kModulo) {
+    StatusOr<Value> arithmetic = left.TryArithmetic(right, op);
+    if (!arithmetic.HasValue()) {
+      const Status& status = arithmetic.GetStatus();
+      if (status.GetMessage().starts_with("Cannot do ")) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "unsupported binary operation");
       }
-      default:
-        break;
+      return status;
     }
+    const Value res = arithmetic.MoveValue();
+    return (left.IsUnsigned() || right.IsUnsigned()) ? res.WithUnsigned() : res;
   }
   if (folded_left->type == ValueType::kStruct &&
-      folded_right->type == ValueType::kStruct) {
+      folded_right->type == ValueType::kStruct && IsComparisonBinaryOp(op)) {
     const auto& lf = folded_left->StructFields();
     const auto& rf = folded_right->StructFields();
+    if (lf.size() != rf.size()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "cannot compare STRUCT values of different arity");
+    }
     if (op == BinaryOperation::kEquals || op == BinaryOperation::kNotEquals) {
-      if (lf.size() != rf.size()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "cannot compare STRUCT values of different arity");
-      }
       bool saw_null = false;
       for (size_t i = 0; i < lf.size(); ++i) {
         if (lf[i].second.IsNull() || rf[i].second.IsNull()) {
@@ -1441,62 +938,35 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
           return Value(op == BinaryOperation::kNotEquals);
         }
       }
-      if (saw_null) {
+      return saw_null ? Value() : Value(op == BinaryOperation::kEquals);
+    }
+    int cmp = 0;
+    for (size_t i = 0; i < lf.size(); ++i) {
+      if (lf[i].second.IsNull() || rf[i].second.IsNull()) {
         return Value();
       }
-      return Value(op == BinaryOperation::kEquals);
-    }
-    if (op == BinaryOperation::kLessThan ||
-        op == BinaryOperation::kLessThanEquals ||
-        op == BinaryOperation::kGreaterThan ||
-        op == BinaryOperation::kGreaterThanEquals) {
-      if (lf.size() != rf.size()) {
-        return StatusError(StatusCode::kInvalidArgument,
-                           "cannot compare STRUCT values of different arity");
+      ASSIGN_OR_RETURN(Value, lt,
+                       TryEvaluateBinary(BinaryOperation::kLessThan,
+                                         lf[i].second, rf[i].second));
+      if (lt.IsNull()) {
+        return Value();
       }
-      const size_t n = lf.size();
-      int cmp = 0;
-      for (size_t i = 0; i < n; ++i) {
-        if (lf[i].second.IsNull() || rf[i].second.IsNull()) {
-          return Value();
-        }
-        ASSIGN_OR_RETURN(Value, lt,
-                         TryEvaluateBinary(BinaryOperation::kLessThan,
-                                           lf[i].second, rf[i].second));
-        if (lt.IsNull()) {
-          return Value();
-        }
-        if (lt.Truthy()) {
-          cmp = -1;
-          break;
-        }
-        ASSIGN_OR_RETURN(Value, gt,
-                         TryEvaluateBinary(BinaryOperation::kGreaterThan,
-                                           lf[i].second, rf[i].second));
-        if (gt.IsNull()) {
-          return Value();
-        }
-        if (gt.Truthy()) {
-          cmp = 1;
-          break;
-        }
+      if (lt.Truthy()) {
+        cmp = -1;
+        break;
       }
-      if (cmp == 0 && lf.size() != rf.size()) {
-        cmp = lf.size() < rf.size() ? -1 : 1;
+      ASSIGN_OR_RETURN(Value, gt,
+                       TryEvaluateBinary(BinaryOperation::kGreaterThan,
+                                         lf[i].second, rf[i].second));
+      if (gt.IsNull()) {
+        return Value();
       }
-      switch (op) {
-        case BinaryOperation::kLessThan:
-          return Value(cmp < 0);
-        case BinaryOperation::kLessThanEquals:
-          return Value(cmp <= 0);
-        case BinaryOperation::kGreaterThan:
-          return Value(cmp > 0);
-        case BinaryOperation::kGreaterThanEquals:
-          return Value(cmp >= 0);
-        default:
-          break;
+      if (gt.Truthy()) {
+        cmp = 1;
+        break;
       }
     }
+    return EvalThreeWay(op, cmp);
   }
   switch (op) {
     case BinaryOperation::kEquals:
@@ -1509,38 +979,23 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
     }
     case BinaryOperation::kLessThanEquals:
     case BinaryOperation::kGreaterThanEquals: {
-      bool lt = false;
+      bool ordered = false;
       if (op == BinaryOperation::kLessThanEquals) {
         ASSIGN_OR_RETURN(bool, cmp, folded_left->TryLess(*folded_right));
-        lt = cmp;
+        ordered = cmp;
       } else {
         ASSIGN_OR_RETURN(bool, cmp, folded_left->TryGreater(*folded_right));
-        lt = cmp;
+        ordered = cmp;
       }
-      return Value(lt || *folded_left == *folded_right);
+      return Value(ordered || *folded_left == *folded_right);
     }
     case BinaryOperation::kGreaterThan: {
       ASSIGN_OR_RETURN(bool, result, folded_left->TryGreater(*folded_right));
       return Value(result);
     }
-    case BinaryOperation::kAdd:
-    case BinaryOperation::kSubtract:
-    case BinaryOperation::kMultiply:
-    case BinaryOperation::kDivide:
-    case BinaryOperation::kModulo:
-    case BinaryOperation::kAnd:
-    case BinaryOperation::kOr:
-    case BinaryOperation::kXor:
-    case BinaryOperation::kLike:
-    case BinaryOperation::kNotLike:
-    case BinaryOperation::kShiftLeft:
-    case BinaryOperation::kShiftRight:
-    case BinaryOperation::kIsDistinctFrom:
-    case BinaryOperation::kIsNotDistinctFrom:
-      // Already handled above; kept for -Wswitch completeness.
+    default:
       break;
   }
-
   return StatusError(StatusCode::kRuntimeError, "invalid binary operation");
 }
 
@@ -1552,39 +1007,6 @@ Value EvaluateBinary(BinaryOperation op, const Value& left,
 }
 
 namespace {
-void ResolveBinaryComparisonOperands(BinaryOperation op,
-                                     const ExpressionBase& left,
-                                     const ExpressionBase& right,
-                                     const Row& /*row*/, const Schema& schema,
-                                     Value* left_value, Value* right_value) {
-  if (IsComparisonOp(op)) {
-    ResolveComparisonOperandCollations(&left, &right, schema, left_value,
-                                       right_value);
-  }
-}
-
-void ResolveBinaryComparisonOperands(BinaryOperation op,
-                                     const ExpressionBase& left,
-                                     const ExpressionBase& right,
-                                     const Row& /*row*/, const Schema& schema,
-                                     EvaluationContext& /*context*/,
-                                     Value* left_value, Value* right_value) {
-  if (IsComparisonOp(op)) {
-    ResolveComparisonOperandCollations(&left, &right, schema, left_value,
-                                       right_value);
-  }
-}
-
-void ResolveBinaryComparisonOperands(
-    BinaryOperation op, const ExpressionBase& left, const ExpressionBase& right,
-    const Row* left_row, const Schema& left_schema, const Row* right_row,
-    const Schema& right_schema, Value* left_value, Value* right_value) {
-  if (IsComparisonOp(op)) {
-    ResolveComparisonOperandCollations(&left, &right, left_row != nullptr,
-                                       left_schema, right_row != nullptr,
-                                       right_schema, left_value, right_value);
-  }
-}
 
 template <typename... Args>
 StatusOr<Value> EvaluateMaybeShortCircuited(BinaryOperation op,
@@ -1593,9 +1015,7 @@ StatusOr<Value> EvaluateMaybeShortCircuited(BinaryOperation op,
                                             Args&&... args) {
   if (op == BinaryOperation::kAnd || op == BinaryOperation::kOr) {
     ASSIGN_OR_RETURN(Value, left_value, left.TryEvaluate(args...));
-    if (!left_value.IsNull() &&
-        (left_value.type != ValueType::kInt64 || left_value.IsUnsigned() ||
-         left_value.value.int_value < 0 || left_value.value.int_value > 1)) {
+    if (!IsValidBoolOperand(left_value)) {
       return StatusError(StatusCode::kInvalidArgument,
                          op == BinaryOperation::kAnd
                              ? "AND requires BOOL operands"
@@ -1610,65 +1030,26 @@ StatusOr<Value> EvaluateMaybeShortCircuited(BinaryOperation op,
   }
   ASSIGN_OR_RETURN(Value, left_value, left.TryEvaluate(args...));
   ASSIGN_OR_RETURN(Value, right_value, right.TryEvaluate(args...));
-  ResolveBinaryComparisonOperands(op, left, right, args..., &left_value,
-                                  &right_value);
+  if (IsComparisonBinaryOp(op)) {
+    if constexpr (sizeof...(Args) == 4) {
+      auto resolve = [&](const Row* lr, const Schema& ls, const Row* rr,
+                         const Schema& rs) {
+        ResolveComparisonOperandCollations(&left, &right, lr != nullptr, ls,
+                                           rr != nullptr, rs, &left_value,
+                                           &right_value);
+      };
+      resolve(args...);
+    } else {
+      auto resolve = [&](const Row&, const Schema& s, auto&...) {
+        ResolveComparisonOperandCollations(&left, &right, s, &left_value,
+                                           &right_value);
+      };
+      resolve(args...);
+    }
+  }
   return TryEvaluateBinary(op, left_value, right_value);
 }
-}  // namespace
 
-StatusOr<Value> BinaryExpression::TryEvaluate(const Row& row,
-                                              const Schema& schema) const {
-  // AND/OR are short-circuited: the right child must not be evaluated when
-  // the left operand already decides the result (three-valued logic).
-  if (!left_ || !right_) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "binary expression with missing operand");
-  }
-  return EvaluateMaybeShortCircuited(op_, *left_, *right_, row, schema);
-}
-
-StatusOr<Value> BinaryExpression::TryEvaluate(
-    const Row* left, const Schema& left_schema, const Row* right,
-    const Schema& right_schema) const {
-  if (!left_ || !right_) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "binary expression with missing operand");
-  }
-  return EvaluateMaybeShortCircuited(op_, *left_, *right_, left, left_schema,
-                                     right, right_schema);
-}
-
-// Context-aware form: identical dispatch to the plain evaluator, with the
-// context threaded into both children (A1 stage 2).
-StatusOr<Value> BinaryExpression::TryEvaluate(
-    const Row& row, const Schema& schema, EvaluationContext& context) const {
-  if (!left_ || !right_) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "binary expression with missing operand");
-  }
-  return EvaluateMaybeShortCircuited(op_, *left_, *right_, row, schema,
-                                     context);
-}
-
-// EXC-SHIM: deprecated throwing wrappers (common/exc_shim.hpp).
-Value BinaryExpression::Evaluate(const Row& row, const Schema& schema) const {
-  return ExcShimUnwrap(TryEvaluate(row, schema), "BinaryExpression::Evaluate");
-}
-
-Value BinaryExpression::Evaluate(const Row* left, const Schema& left_schema,
-                                 const Row* right,
-                                 const Schema& right_schema) const {
-  return ExcShimUnwrap(TryEvaluate(left, left_schema, right, right_schema),
-                       "BinaryExpression::Evaluate");
-}
-
-Value BinaryExpression::Evaluate(const Row& row, const Schema& schema,
-                                 EvaluationContext& context) const {
-  return ExcShimUnwrap(TryEvaluate(row, schema, context),
-                       "BinaryExpression::Evaluate");
-}
-
-namespace {
 Type BinaryResultType(BinaryOperation operation, const Expression& left_expr,
                       const Expression& right_expr, const Type& left,
                       const Type& right) {
@@ -1693,9 +1074,9 @@ Type BinaryResultType(BinaryOperation operation, const Expression& left_expr,
   }
   if (operation == BinaryOperation::kAdd ||
       operation == BinaryOperation::kSubtract) {
-    const bool left_date = left.GetType() == TypeTag::kDate;
-    const bool right_date = right.GetType() == TypeTag::kDate;
-    if (left_date && right_date && operation == BinaryOperation::kSubtract) {
+    const bool l_date = left.GetType() == TypeTag::kDate;
+    const bool r_date = right.GetType() == TypeTag::kDate;
+    if (l_date && r_date && operation == BinaryOperation::kSubtract) {
       return {TypeTag::kBigInt};
     }
     const auto is_const_date_varchar = [](const Type& type,
@@ -1710,12 +1091,11 @@ Type BinaryResultType(BinaryOperation operation, const Expression& left_expr,
              TryParseDateDays(val.value.varchar_value).HasValue();
     };
     if (operation == BinaryOperation::kSubtract &&
-        ((left_date && is_const_date_varchar(right, right_expr)) ||
-         (right_date && is_const_date_varchar(left, left_expr)))) {
+        ((l_date && is_const_date_varchar(right, right_expr)) ||
+         (r_date && is_const_date_varchar(left, left_expr)))) {
       return {TypeTag::kBigInt};
     }
-    // DATE ± INT64 (days), DATE ± INTERVAL (VARCHAR cell), INT64 + DATE.
-    if (left_date != right_date) {
+    if (l_date != r_date) {
       return {TypeTag::kDate};
     }
   }
@@ -1727,25 +1107,71 @@ Type BinaryResultType(BinaryOperation operation, const Expression& left_expr,
       right.GetType() == TypeTag::kNumeric) {
     return {TypeTag::kNumeric};
   }
-
   if ((operation == BinaryOperation::kAdd ||
        operation == BinaryOperation::kSubtract) &&
       left.GetType() == TypeTag::kVarChar &&
       right.GetType() == TypeTag::kVarChar) {
     return {TypeTag::kVarChar};
   }
+  const auto is_int = [](const Type& t) {
+    return t.GetType() == TypeTag::kInteger || t.GetType() == TypeTag::kBigInt;
+  };
   if (operation == BinaryOperation::kMultiply &&
-      ((left.GetType() == TypeTag::kVarChar &&
-        (right.GetType() == TypeTag::kInteger ||
-         right.GetType() == TypeTag::kBigInt)) ||
-       (right.GetType() == TypeTag::kVarChar &&
-        (left.GetType() == TypeTag::kInteger ||
-         left.GetType() == TypeTag::kBigInt)))) {
+      ((left.GetType() == TypeTag::kVarChar && is_int(right)) ||
+       (right.GetType() == TypeTag::kVarChar && is_int(left)))) {
     return {TypeTag::kVarChar};
   }
   return {TypeTag::kBigInt};
 }
+
 }  // namespace
+
+StatusOr<Value> BinaryExpression::TryEvaluate(const Row& row,
+                                              const Schema& schema) const {
+  if (!left_ || !right_) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "binary expression with missing operand");
+  }
+  return EvaluateMaybeShortCircuited(op_, *left_, *right_, row, schema);
+}
+
+StatusOr<Value> BinaryExpression::TryEvaluate(
+    const Row* left, const Schema& left_schema, const Row* right,
+    const Schema& right_schema) const {
+  if (!left_ || !right_) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "binary expression with missing operand");
+  }
+  return EvaluateMaybeShortCircuited(op_, *left_, *right_, left, left_schema,
+                                     right, right_schema);
+}
+
+StatusOr<Value> BinaryExpression::TryEvaluate(
+    const Row& row, const Schema& schema, EvaluationContext& context) const {
+  if (!left_ || !right_) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "binary expression with missing operand");
+  }
+  return EvaluateMaybeShortCircuited(op_, *left_, *right_, row, schema,
+                                     context);
+}
+
+Value BinaryExpression::Evaluate(const Row& row, const Schema& schema) const {
+  return ExcShimUnwrap(TryEvaluate(row, schema), "BinaryExpression::Evaluate");
+}
+
+Value BinaryExpression::Evaluate(const Row* left, const Schema& left_schema,
+                                 const Row* right,
+                                 const Schema& right_schema) const {
+  return ExcShimUnwrap(TryEvaluate(left, left_schema, right, right_schema),
+                       "BinaryExpression::Evaluate");
+}
+
+Value BinaryExpression::Evaluate(const Row& row, const Schema& schema,
+                                 EvaluationContext& context) const {
+  return ExcShimUnwrap(TryEvaluate(row, schema, context),
+                       "BinaryExpression::Evaluate");
+}
 
 Type BinaryExpression::ResultType(const Schema& schema) const {
   if (!left_ || !right_) {
@@ -1765,8 +1191,6 @@ Type BinaryExpression::ResultType(const Schema& left,
 }
 
 std::string BinaryExpression::ToString() const {
-  // Null operands only exist on hand-built or damaged trees; print a
-  // placeholder instead of dereferencing null.
   const std::string left_text = left_ ? left_->ToString() : "<null>";
   const std::string right_text = right_ ? right_->ToString() : "<null>";
   return "(" + left_text + " " + std::string(tinylamb::ToString(op_)) + " " +

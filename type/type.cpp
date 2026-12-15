@@ -16,9 +16,11 @@
 
 #include "type/type.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 
 #include "common/log_message.hpp"
 
@@ -29,23 +31,15 @@ size_t Type::Size() const {
     case TypeTag::kInteger:
       return sizeof(int32_t);
     case TypeTag::kBigInt:
+    case TypeTag::kDate:
       return sizeof(int64_t);
     case TypeTag::kDouble:
       return sizeof(double);
     case TypeTag::kVarChar:
     case TypeTag::kBytes:
     case TypeTag::kNumeric:
-      return 0;
-    case TypeTag::kDate:
-      return sizeof(int64_t);
-    // NOLINTNEXTLINE(bugprone-branch-clone) distinct intent in each branch
     case TypeTag::kArray:
-      return 0;
-    case TypeTag::kInvalid:
-      // ResultType() reports kInvalid for "unknown" (an all-NULL CASE before
-      // type resolution, an unbound parameter): a legitimate value, not a
-      // bug.  Like the variable-width tags it has no fixed size, so report 0
-      // instead of CHECK-crashing a size-estimation caller.
+    case TypeTag::kInvalid:  // Unresolved/unknown type has no fixed width.
       return 0;
     default:
       CHECK_MSG(false, "Invalid type");
@@ -54,56 +48,36 @@ size_t Type::Size() const {
 }
 
 std::string Type::ToString() const {
-  switch (type_) {
-    case TypeTag::kInteger:
-      return "INTEGER";
-    case TypeTag::kBigInt:
-      return "BIGINT";
-    case TypeTag::kDouble:
-      return "DOUBLE";
-    case TypeTag::kVarChar:
-      return "VARCHAR";
-    case TypeTag::kBytes:
-      return "BYTES";
-    case TypeTag::kNumeric:
-      return "NUMERIC";
-    case TypeTag::kDate:
-      return "DATE";
-    case TypeTag::kArray:
-      return "ARRAY";
-    // TypeTag also carries expression node kinds (see type.hpp). Render a
-    // valid node kind by name instead of lumping it into "INVALID".
-    case TypeTag::kBinaryExp:
-      return "BINARY_EXP";
-    case TypeTag::kColumnValue:
-      return "COLUMN_VALUE";
-    case TypeTag::kConstantValue:
-      return "CONSTANT_VALUE";
-    case TypeTag::kUnaryExp:
-      return "UNARY_EXP";
-    case TypeTag::kAggregateExp:
-      return "AGGREGATE_EXP";
-    case TypeTag::kCaseExp:
-      return "CASE_EXP";
-    case TypeTag::kInExp:
-      return "IN_EXP";
-    case TypeTag::kFunctionCallExp:
-      return "FUNCTION_CALL_EXP";
-    case TypeTag::kQueryExp:
-      return "QUERY_EXP";
-    case TypeTag::kIntervalExp:
-      return "INTERVAL_EXP";
-    case TypeTag::kArrayExp:
-      return "ARRAY_EXP";
-    case TypeTag::kCastExp:
-      return "CAST_EXP";
-    case TypeTag::kWindowFunctionExp:
-      return "WINDOW_FUNCTION_EXP";
-    case TypeTag::kLambdaExp:
-      return "LAMBDA_EXP";
-    default:
-      return "INVALID";
+  static constexpr std::array<std::pair<TypeTag, const char*>, 22> kNames = {{
+      {TypeTag::kInteger, "INTEGER"},
+      {TypeTag::kBigInt, "BIGINT"},
+      {TypeTag::kDouble, "DOUBLE"},
+      {TypeTag::kVarChar, "VARCHAR"},
+      {TypeTag::kBytes, "BYTES"},
+      {TypeTag::kNumeric, "NUMERIC"},
+      {TypeTag::kDate, "DATE"},
+      {TypeTag::kArray, "ARRAY"},
+      {TypeTag::kBinaryExp, "BINARY_EXP"},
+      {TypeTag::kColumnValue, "COLUMN_VALUE"},
+      {TypeTag::kConstantValue, "CONSTANT_VALUE"},
+      {TypeTag::kUnaryExp, "UNARY_EXP"},
+      {TypeTag::kAggregateExp, "AGGREGATE_EXP"},
+      {TypeTag::kCaseExp, "CASE_EXP"},
+      {TypeTag::kInExp, "IN_EXP"},
+      {TypeTag::kFunctionCallExp, "FUNCTION_CALL_EXP"},
+      {TypeTag::kQueryExp, "QUERY_EXP"},
+      {TypeTag::kIntervalExp, "INTERVAL_EXP"},
+      {TypeTag::kArrayExp, "ARRAY_EXP"},
+      {TypeTag::kCastExp, "CAST_EXP"},
+      {TypeTag::kWindowFunctionExp, "WINDOW_FUNCTION_EXP"},
+      {TypeTag::kLambdaExp, "LAMBDA_EXP"},
+  }};
+  for (const auto& [tag, name] : kNames) {
+    if (type_ == tag) {
+      return name;
+    }
   }
+  return "INVALID";
 }
 
 }  // namespace tinylamb

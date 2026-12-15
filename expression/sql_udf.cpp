@@ -7,14 +7,12 @@
 #include <atomic>
 #include <charconv>
 #include <cmath>
-#include <cstdio>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -38,10 +36,8 @@ constexpr size_t kMaxTlsUdfCacheEntries = 16;
 
 struct CompiledSqlUdf {
   SqlScalarFunction fn;
-  bool has_duplicate_param = false;
-  std::string duplicate_param;
+  std::optional<std::string> duplicate_param;
   size_t required_args = 0;
-  std::vector<Column> base_columns;
 };
 
 struct TransparentStringHash {
@@ -62,6 +58,7 @@ std::shared_mutex& RegistryMutex() {
 std::unordered_map<std::string, std::shared_ptr<const CompiledSqlUdf>,
                    TransparentStringHash, std::equal_to<>>&
 ScalarRegistry() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
   static auto* registry =
       new std::unordered_map<std::string, std::shared_ptr<const CompiledSqlUdf>,
                              TransparentStringHash, std::equal_to<>>();
@@ -91,7 +88,7 @@ struct TlsUdfCache {
                       entries.begin() + static_cast<ptrdiff_t>(i),
                       entries.begin() + static_cast<ptrdiff_t>(i + 1));
         }
-        return &entries[0];
+        return entries.data();
       }
     }
     return nullptr;
@@ -140,15 +137,8 @@ std::optional<std::string> FindDuplicateParamName(
 std::shared_ptr<const CompiledSqlUdf> BuildCompiledUdf(
     SqlScalarFunction function) {
   auto compiled = std::make_shared<CompiledSqlUdf>();
-  if (auto dup = FindDuplicateParamName(function.params); dup.has_value()) {
-    compiled->has_duplicate_param = true;
-    compiled->duplicate_param = std::move(*dup);
-  }
+  compiled->duplicate_param = FindDuplicateParamName(function.params);
   compiled->required_args = function.RequiredArgs();
-  compiled->base_columns.reserve(function.params.size());
-  for (const std::string& param : function.params) {
-    compiled->base_columns.emplace_back(param, ValueType::kNull);
-  }
   compiled->fn = std::move(function);
   return compiled;
 }
@@ -189,6 +179,145 @@ TlsUdfCacheEntry* LookupUdfEntry(std::string_view lower_name) {
   return &tls_udf_cache.InsertFront(lower_name, std::move(found_compiled));
 }
 
+Status ValidateUdfCall(const SqlScalarFunction& fn,
+                       const std::optional<std::string>& dup, size_t required,
+                       size_t got) {
+  if (dup.has_value()) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "function " + fn.name + " has duplicate parameter name: " + *dup);
+  }
+  if (got < required || got > fn.params.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "function " + fn.name + " expects between " +
+                           std::to_string(required) + " and " +
+                           std::to_string(fn.params.size()) +
+                           " arguments but got " + std::to_string(got));
+  }
+  return Status::kSuccess;
+}
+
+StatusOr<Value> EvalWithContext(const Expression& expr, const Row& row,
+                                const Schema& schema,
+                                EvaluationContext* context) {
+  return context != nullptr ? expr->TryEvaluate(row, schema, *context)
+                            : expr->TryEvaluate(row, schema);
+}
+
+StatusOr<SqlUdfBinding> FillUdfBinding(const SqlScalarFunction& fn,
+                                       std::vector<Value> arguments,
+                                       EvaluationContext* context) {
+  std::vector<Column> columns;
+  columns.reserve(fn.params.size());
+  for (size_t i = 0; i < arguments.size(); ++i) {
+    columns.emplace_back(fn.params[i], arguments[i].type);
+  }
+  Row row(std::move(arguments));
+  while (row.values_.size() < fn.params.size()) {
+    const size_t pos = row.values_.size();
+    if (pos >= fn.defaults.size() || !fn.defaults[pos]) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "missing required argument to function " + fn.name);
+    }
+    const Schema scope_schema("", columns);
+    ASSIGN_OR_RETURN(
+        Value, evaluated,
+        EvalWithContext(fn.defaults[pos], row, scope_schema, context));
+    columns.emplace_back(fn.params[pos], evaluated.type);
+    row.values_.push_back(std::move(evaluated));
+  }
+  return SqlUdfBinding{.row = std::move(row),
+                       .schema = Schema("", std::move(columns))};
+}
+
+void AppendJsonQuoted(std::string& out, std::string_view text) {
+  static constexpr std::string_view kHex = "0123456789abcdef";
+  out.push_back('"');
+  for (const char c : text) {
+    const auto uc = static_cast<unsigned char>(c);
+    if (c == '"' || c == '\\') {
+      out.push_back('\\');
+      out.push_back(c);
+    } else if (uc < 0x20) {
+      out.append("\\u00", 4);
+      out.push_back(kHex[uc >> 4U]);
+      out.push_back(kHex[uc & 0x0FU]);
+    } else {
+      out.push_back(c);
+    }
+  }
+  out.push_back('"');
+}
+
+void AppendStructJsonValue(  // NOLINT(misc-no-recursion)
+    std::string& out, const Value& value) {
+  if (value.IsNull()) {
+    out += "null";
+    return;
+  }
+  switch (value.type) {
+    case ValueType::kArray: {
+      out += '[';
+      bool first = true;
+      for (const Value& elem : value.ArrayElements()) {
+        if (!first) {
+          out += ',';
+        }
+        first = false;
+        AppendStructJsonValue(out, elem);
+      }
+      out += ']';
+      return;
+    }
+    case ValueType::kStruct:
+      out += EncodeStructJson(value.StructFields());
+      return;
+    case ValueType::kVarChar:
+      if (value.IsCaseInsensitive()) {
+        AppendJsonQuoted(out, FoldCaseForCollation(value.value.varchar_value));
+      } else {
+        AppendJsonQuoted(out, value.value.varchar_value);
+      }
+      return;
+    case ValueType::kBytes:
+      AppendJsonQuoted(out, value.value.varchar_value);
+      return;
+    case ValueType::kDate:
+      AppendJsonQuoted(out, value.AsString());
+      return;
+    case ValueType::kInt64:
+      if (value.IsUnsigned()) {
+        AppendInteger(out, static_cast<uint64_t>(value.value.int_value));
+      } else {
+        AppendInteger(out, value.value.int_value);
+      }
+      return;
+    case ValueType::kDouble: {
+      const double d = value.value.double_value;
+      if (std::isnan(d)) {
+        out += "\"NaN\"";
+      } else if (std::isinf(d)) {
+        out += (d > 0 ? "\"Infinity\"" : "\"-Infinity\"");
+      } else {
+        std::array<char, 32> buf{};
+        auto [end, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), d);
+        if (ec == std::errc()) {
+          out.append(buf.data(), end);
+        } else {
+          out += std::to_string(d);
+        }
+      }
+      return;
+    }
+    case ValueType::kNumeric:
+      out += value.AsNumeric().ToString();
+      return;
+    default:
+      out += value.AsString();
+      return;
+  }
+}
+
 }  // namespace
 
 void RegisterSqlScalarFunction(SqlScalarFunction function) {
@@ -211,56 +340,10 @@ std::optional<SqlScalarFunction> FindSqlScalarFunction(
 StatusOr<SqlUdfBinding> BindSqlUdfArguments(const SqlScalarFunction& function,
                                             std::vector<Value> arguments,
                                             EvaluationContext* context) {
-  if (auto dup = FindDuplicateParamName(function.params); dup.has_value()) {
-    return StatusError(
-        StatusCode::kInvalidArgument,
-        "function " + function.name + " has duplicate parameter name: " + *dup);
-  }
-  const size_t required = function.RequiredArgs();
-  if (arguments.size() < required ||
-      arguments.size() > function.params.size()) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "function " + function.name + " expects between " +
-                           std::to_string(required) + " and " +
-                           std::to_string(function.params.size()) +
-                           " arguments but got " +
-                           std::to_string(arguments.size()));
-  }
-  if (arguments.size() < function.params.size()) {
-    std::vector<Column> scope_columns;
-    scope_columns.reserve(function.params.size());
-    for (size_t i = 0; i < arguments.size(); ++i) {
-      scope_columns.emplace_back(function.params[i], arguments[i].type);
-    }
-    Row scope_row(std::move(arguments));
-    while (scope_row.values_.size() < function.params.size()) {
-      const size_t position = scope_row.values_.size();
-      if (position >= function.defaults.size() ||
-          !function.defaults[position]) {
-        return StatusError(
-            StatusCode::kInvalidArgument,
-            "missing required argument to function " + function.name);
-      }
-      const Schema scope_schema("", scope_columns);
-      ASSIGN_OR_RETURN(Value, evaluated,
-                       context != nullptr
-                           ? function.defaults[position]->TryEvaluate(
-                                 scope_row, scope_schema, *context)
-                           : function.defaults[position]->TryEvaluate(
-                                 scope_row, scope_schema));
-      scope_columns.emplace_back(function.params[position], evaluated.type);
-      scope_row.values_.push_back(std::move(evaluated));
-    }
-    return SqlUdfBinding{.row = std::move(scope_row),
-                         .schema = Schema("", std::move(scope_columns))};
-  }
-  std::vector<Column> columns;
-  columns.reserve(function.params.size());
-  for (size_t i = 0; i < function.params.size(); ++i) {
-    columns.emplace_back(function.params[i], arguments[i].type);
-  }
-  return SqlUdfBinding{.row = Row(std::move(arguments)),
-                       .schema = Schema("", std::move(columns))};
+  RETURN_IF_FAIL(ValidateUdfCall(function,
+                                 FindDuplicateParamName(function.params),
+                                 function.RequiredArgs(), arguments.size()));
+  return FillUdfBinding(function, std::move(arguments), context);
 }
 
 std::optional<StatusOr<Value>> TryEvaluateSqlScalarFunction(
@@ -272,96 +355,50 @@ std::optional<StatusOr<Value>> TryEvaluateSqlScalarFunction(
   }
   const std::shared_ptr<const CompiledSqlUdf> compiled = entry->compiled;
   const SqlScalarFunction& fn = compiled->fn;
-
-  if (compiled->has_duplicate_param) {
-    return StatusError(
-        StatusCode::kInvalidArgument,
-        "function " + fn.name +
-            " has duplicate parameter name: " + compiled->duplicate_param);
+  if (Status st = ValidateUdfCall(fn, compiled->duplicate_param,
+                                  compiled->required_args, arguments.size());
+      !st.ok()) {
+    return st;
   }
-  if (arguments.size() < compiled->required_args ||
-      arguments.size() > fn.params.size()) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "function " + fn.name + " expects between " +
-                           std::to_string(compiled->required_args) + " and " +
-                           std::to_string(fn.params.size()) +
-                           " arguments but got " +
-                           std::to_string(arguments.size()));
-  }
-  if (const Status depth_status = SqlUdfDepthGuard::CheckAvailable();
+  if (Status depth_status = SqlUdfDepthGuard::CheckAvailable();
       !depth_status.ok()) {
     return depth_status;
   }
   SqlUdfDepthGuard depth_guard;
 
   if (arguments.size() == fn.params.size()) {
-    bool schema_matches = entry->cached_schema != nullptr &&
-                          entry->last_arg_types.size() == arguments.size();
-    if (schema_matches) {
-      for (size_t i = 0; i < arguments.size(); ++i) {
-        if (entry->last_arg_types[i] != arguments[i].type) {
-          schema_matches = false;
-          break;
-        }
-      }
-    }
-    std::shared_ptr<const Schema> schema_ptr;
-    if (schema_matches) {
-      schema_ptr = entry->cached_schema;
-    } else {
-      std::vector<Column> columns = compiled->base_columns;
+    const bool matches = entry->cached_schema != nullptr &&
+                         std::ranges::equal(entry->last_arg_types, arguments,
+                                            {}, {}, &Value::type);
+    std::shared_ptr<const Schema> schema_ptr = entry->cached_schema;
+    if (!matches) {
+      std::vector<Column> columns;
+      columns.reserve(arguments.size());
       entry->last_arg_types.resize(arguments.size());
       for (size_t i = 0; i < arguments.size(); ++i) {
         entry->last_arg_types[i] = arguments[i].type;
-        columns[i] = Column(fn.params[i], arguments[i].type);
+        columns.emplace_back(fn.params[i], arguments[i].type);
       }
       schema_ptr = std::make_shared<const Schema>("", std::move(columns));
       entry->cached_schema = schema_ptr;
     }
     const Row scope_row(std::vector<Value>(arguments.begin(), arguments.end()));
-    return context != nullptr
-               ? fn.body->TryEvaluate(scope_row, *schema_ptr, *context)
-               : fn.body->TryEvaluate(scope_row, *schema_ptr);
+    return EvalWithContext(fn.body, scope_row, *schema_ptr, context);
   }
 
   std::vector<Value> bound_values;
   bound_values.reserve(fn.params.size());
-  bound_values.insert(bound_values.end(), arguments.begin(), arguments.end());
-  std::vector<Column> scope_columns;
-  scope_columns.reserve(fn.params.size());
-  for (size_t i = 0; i < bound_values.size(); ++i) {
-    scope_columns.emplace_back(fn.params[i], bound_values[i].type);
+  bound_values.assign(arguments.begin(), arguments.end());
+  auto binding = FillUdfBinding(fn, std::move(bound_values), context);
+  if (!binding.HasValue()) {
+    return binding.GetStatus();
   }
-  Row scope_row(std::move(bound_values));
-  while (scope_row.values_.size() < fn.params.size()) {
-    const size_t position = scope_row.values_.size();
-    if (position >= fn.defaults.size() || !fn.defaults[position]) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "missing required argument to function " + fn.name);
-    }
-    const Schema scope_schema("", scope_columns);
-    auto evaluated = context != nullptr ? fn.defaults[position]->TryEvaluate(
-                                              scope_row, scope_schema, *context)
-                                        : fn.defaults[position]->TryEvaluate(
-                                              scope_row, scope_schema);
-    if (!evaluated.HasValue()) {
-      return evaluated;
-    }
-    scope_columns.emplace_back(fn.params[position], evaluated.Value().type);
-    scope_row.values_.push_back(std::move(evaluated.Value()));
-  }
-  const Schema body_schema("", std::move(scope_columns));
-  return context != nullptr
-             ? fn.body->TryEvaluate(scope_row, body_schema, *context)
-             : fn.body->TryEvaluate(scope_row, body_schema);
+  return EvalWithContext(fn.body, binding.Value().row, binding.Value().schema,
+                         context);
 }
 
-// CheckAvailable() runs before construction (see the UDF path in
-// function_call_expression.cpp), so tls_udf_depth counts the active *ancestor*
-// invocations at check time and the Nth nested call sees N - 1.  `>=` thus
-// rejects only the (kMaxUdfInvocationDepth + 1)-th call: exactly
-// kMaxUdfInvocationDepth invocations are permitted.  Keep the check-before-
-// increment order in mind before adjusting this comparison.
+// CheckAvailable() runs before construction, so `>=` permits exactly
+// kMaxUdfInvocationDepth nested invocations.
 SqlUdfDepthGuard::SqlUdfDepthGuard() { ++tls_udf_depth; }
 
 Status SqlUdfDepthGuard::CheckAvailable() {
@@ -379,138 +416,22 @@ int SqlUdfDepthGuard::CurrentDepth() { return tls_udf_depth; }
 
 std::string EncodeStructJson(
     const std::vector<std::pair<std::string, Value>>& fields) {
-  auto escape_into = [](std::string& out, std::string_view text) {
-    for (const char c : text) {
-      if (c == '"' || c == '\\') {
-        out.push_back('\\');
-        out.push_back(c);
-      } else if (static_cast<unsigned char>(c) < 0x20) {
-        std::array<char, 8> buf{};
-        // Fixed-size escape output can neither fail nor truncate.
-        // NOLINTNEXTLINE(cert-err33-c)
-        (void)snprintf(buf.data(), buf.size(), "\\u%04x",
-                       static_cast<unsigned char>(c));
-        out += buf.data();
-      } else {
-        out.push_back(c);
-      }
-    }
-  };
-
   std::string json_out = "{";
-  // This runs per row for UDF STRUCT binding / equality: pre-size the buffer
-  // from the field count so the += chain does not reallocate once per field.
   constexpr size_t kEstimatedFieldBytes = 32;
   if (fields.size() <= (json_out.max_size() - 2) / kEstimatedFieldBytes) {
     json_out.reserve(2 + (fields.size() * kEstimatedFieldBytes));
   }
-  auto append_value = [&](auto&& self, std::string& out,
-                          const Value& value) -> void {
-    if (value.IsNull()) {
-      out += "null";
-      return;
-    }
-    if (value.type == ValueType::kArray) {
-      out += '[';
-      bool first_elem = true;
-      for (const Value& elem : value.ArrayElements()) {
-        if (!first_elem) {
-          out += ',';
-        }
-        first_elem = false;
-        self(self, out, elem);
-      }
-      out += ']';
-      return;
-    }
-    if (value.type == ValueType::kStruct) {
-      out += EncodeStructJson(value.StructFields());
-      return;
-    }
-    switch (value.type) {
-      case ValueType::kVarChar: {
-        out += '"';
-        // Fold only fields that actually carry a case-insensitive tag;
-        // a CI sibling field must not change a binary field's text.
-        if (value.IsCaseInsensitive()) {
-          const std::string folded =
-              FoldCaseForCollation(value.value.varchar_value);
-          escape_into(out, folded);
-        } else {
-          // Proto value-table cells use the generic VARCHAR channel.  Keep
-          // proto text as a quoted payload here: the compliance matcher
-          // recognizes the payload as a nested proto, while retaining the
-          // outer STRUCT's field boundaries even when repeated members occur.
-          escape_into(out, value.value.varchar_value);
-        }
-        out += '"';
-        break;
-      }
-      case ValueType::kInt64:
-        // Respect the unsigned tag (UINT64_MAX must not fold to "-1" in a
-        // STRUCT literal's text form).
-        if (value.IsUnsigned()) {
-          AppendInteger(out, static_cast<uint64_t>(value.value.int_value));
-        } else {
-          AppendInteger(out, value.value.int_value);
-        }
-        break;
-      case ValueType::kDouble: {
-        // Shortest round-trip representation so whole numbers render as "3"
-        // rather than "3.000000" (matching the compliance goldens).
-        const double d = value.value.double_value;
-        // JSON has no NaN/Infinity literals and std::to_chars emits bare
-        // "nan"/"inf"/"-inf". Quote the canonical spellings instead, the
-        // same way json_text::ToJsonText and TryEncodeStructMemberJson do,
-        // so a STRUCT's canonical text stays parseable JSON.
-        if (std::isnan(d)) {
-          out += "\"NaN\"";
-        } else if (std::isinf(d)) {
-          out += (d > 0 ? "\"Infinity\"" : "\"-Infinity\"");
-        } else {
-          std::array<char, 32> buffer{};
-          auto [end, ec] =
-              std::to_chars(buffer.data(), buffer.data() + buffer.size(), d);
-          if (ec == std::errc()) {
-            out.append(buffer.data(), end);
-          } else {
-            out += std::to_string(d);
-          }
-        }
-        break;
-      }
-      case ValueType::kNumeric:
-        out += value.AsNumeric().ToString();
-        break;
-      case ValueType::kDate:
-        out += '"';
-        escape_into(out, value.AsString());
-        out += '"';
-        break;
-      case ValueType::kBytes:
-        // Struct text has no BYTES literal: store the raw bytes as a JSON
-        // string, like STRING members (b"..." is not JSON).
-        out += '"';
-        escape_into(out, value.value.varchar_value);
-        out += '"';
-        break;
-      default:
-        out += value.AsString();
-        break;
-    }
-  };
   bool first = true;
   for (const auto& [name, value] : fields) {
     if (!first) {
-      json_out += ",";
+      json_out += ',';
     }
     first = false;
-    json_out += '"';
-    escape_into(json_out, name);
-    json_out += "\":";
-    append_value(append_value, json_out, value);
+    AppendJsonQuoted(json_out, name);
+    json_out += ':';
+    AppendStructJsonValue(json_out, value);
   }
-  json_out += "}";
+  json_out += '}';
   return json_out;
 }
 

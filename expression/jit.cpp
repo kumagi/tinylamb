@@ -17,7 +17,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <ratio>
 #include <span>
 #include <string>
 #include <string_view>
@@ -26,7 +25,6 @@
 #include <vector>
 
 #include "common/constants.hpp"
-#include "common/hash.hpp"
 #include "common/join_hash.hpp"
 #include "common/log_message.hpp"
 #include "common/platform/process.hpp"
@@ -37,53 +35,23 @@
 #include "type/value_type.hpp"
 
 #ifdef TINYLAMB_HAS_LLVM
-#include <llvm/IR/DerivedTypes.h>
-#include <llvm/IR/Value.h>
-
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wcpp"
-#include <llvm/Config/llvm-config.h>
-#include <llvm/ExecutionEngine/Orc/LLJIT.h>
-#include <llvm/ExecutionEngine/Orc/ObjectTransformLayer.h>
-#include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
-#include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
-#include <llvm/IR/Function.h>
-#include <llvm/IR/IRBuilder.h>
-#include <llvm/IR/Intrinsics.h>
-#include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/LegacyPassManager.h>
-#include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/Error.h>
-#include <llvm/Support/FileSystem.h>
 #include <llvm/Support/SmallVectorMemoryBuffer.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
 #pragma GCC diagnostic pop
-namespace {
-// getOrInsertDeclaration replaced getDeclaration in LLVM 20.
-llvm::Function* IntrinsicDecl(llvm::Module* module, llvm::Intrinsic::ID id,
-                              llvm::ArrayRef<llvm::Type*> tys) {
-#if LLVM_VERSION_MAJOR >= 20
-  return llvm::Intrinsic::getOrInsertDeclaration(module, id, tys);
-#else
-  return llvm::Intrinsic::getDeclaration(module, id, tys);
-#endif
-}
-}  // namespace
 #endif
 
-// LLVM's PHINode uses hung-off-operands: memory preceding the User object is
-// valid by construction, but clang's analyzer cannot model the allocation and
-// reports a bogus out-of-bounds read inside LLVM headers. Suppress the check
-// for this LLVM-integration TU only.
+// Suppress bogus clang-analyzer ArrayBound on LLVM PHINode hung-off-operands.
 #ifdef __clang__
 #pragma clang diagnostic push
-// Older analyzers expose the check under a name clang 21 no longer accepts
-// as a compiler warning group; __has_warning keeps the pragma portable.
 #if __has_warning("-Wanalyzer-security.ArrayBound")
 #pragma clang diagnostic ignored "-Wanalyzer-security.ArrayBound"
 #endif
@@ -96,41 +64,40 @@ namespace jit_detail {
 struct CachedEnvBool {
   const char* name;
   // Packed atomic state: (observed_gen << 1) | (truthy ? 1 : 0).
-  // Single-word CAS ensures delayed stale readers never overwrite a newer
-  // EnvGeneration() epoch.
   std::atomic<uint64_t> state{0};
+  explicit constexpr CachedEnvBool(const char* n) noexcept : name(n) {}
 
   [[nodiscard]] bool Get() noexcept {
-    uint64_t cur_gen = ::tinylamb::platform::EnvGeneration();
+    uint64_t gen = platform::EnvGeneration();
     uint64_t snap = state.load(std::memory_order_acquire);
-    if ((snap >> 1) == cur_gen) {
-      return (snap & 1ULL) != 0ULL;
-    }
     for (;;) {
-      const bool truthy = ::tinylamb::platform::EnvTruthy(name);
-      const uint64_t post_gen = ::tinylamb::platform::EnvGeneration();
-      if (post_gen != cur_gen) {
-        cur_gen = post_gen;
+      if ((snap >> 1) == gen) {
+        return (snap & 1ULL) != 0ULL;
+      }
+      const bool truthy = platform::EnvTruthy(name);
+      if (const uint64_t post = platform::EnvGeneration(); post != gen) {
+        gen = post;
         continue;
       }
-      const uint64_t desired = (cur_gen << 1) | (truthy ? 1ULL : 0ULL);
-      while ((snap >> 1) < cur_gen) {
+      const uint64_t desired = (gen << 1) | (truthy ? 1ULL : 0ULL);
+      while ((snap >> 1) < gen) {
         if (state.compare_exchange_weak(snap, desired,
                                         std::memory_order_release,
                                         std::memory_order_acquire)) {
           return truthy;
         }
       }
-      if ((snap >> 1) == cur_gen) {
-        return (snap & 1ULL) != 0ULL;
+      if ((snap >> 1) != gen) {
+        gen = platform::EnvGeneration();
       }
-      cur_gen = ::tinylamb::platform::EnvGeneration();
     }
   }
 };
 
 namespace {
+#ifdef TINYLAMB_HAS_LLVM
 CachedEnvBool g_disable_jit_opt_env{"TINYLAMB_JIT_DISABLE_OPT"};
+#endif
 CachedEnvBool g_disable_fast_compose_env{"TINYLAMB_DISABLE_FAST_COMPOSE"};
 }  // namespace
 
@@ -139,18 +106,14 @@ JitCacheRegistry& JitCacheRegistry::Global() {
   static auto* const instance = new JitCacheRegistry();
   return *instance;
 }
-
 JitCacheRegistry::JitCacheRegistry() {
   reclaim_hook_id_ = ProcessMemoryBudget::Global().RegisterReclaimHook(
-      ReclaimStage::kColumnar,
-      [this](size_t target_bytes) -> size_t { return Reclaim(target_bytes); });
+      ReclaimStage::kColumnar, [this](size_t n) { return Reclaim(n); });
 }
-
 void JitCacheRegistry::RegisterCache(ReclaimFn reclaim_fn) {
   std::scoped_lock lk(mu_);
   reclaim_fns_.push_back(std::move(reclaim_fn));
 }
-
 size_t JitCacheRegistry::Reclaim(size_t target_bytes) noexcept {
   std::vector<ReclaimFn> snapshot;
   {
@@ -160,27 +123,24 @@ size_t JitCacheRegistry::Reclaim(size_t target_bytes) noexcept {
     }
     snapshot = reclaim_fns_;
   }
-  size_t total_freed = 0;
+  size_t freed = 0;
   for (const auto& fn : snapshot) {
-    if (target_bytes > 0 && total_freed >= target_bytes) {
+    if (target_bytes > 0 && freed >= target_bytes) {
       break;
     }
-    const size_t remaining =
-        target_bytes > 0 ? (target_bytes - total_freed) : 0;
-    total_freed += fn(remaining);
+    freed += fn(target_bytes > 0 ? (target_bytes - freed) : 0);
   }
-  return total_freed;
+  return freed;
 }
 
 #ifdef TINYLAMB_HAS_LLVM
-
 CompiledModuleHandle::~CompiledModuleHandle() {
   if (charged_to_budget_ && charged_bytes_ > 0) {
     ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
                                           charged_bytes_);
   }
   if (tracker_ != nullptr && !IsJitProcessExiting()) {
-    SharedOrcJitEngine::Global().RemoveTracker(std::move(tracker_));
+    SharedOrcJitEngine::Global().RemoveTracker(tracker_);
   }
 }
 
@@ -195,10 +155,9 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
   std::call_once(init_flag, [] {
     llvm::InitializeNativeTarget();
     llvm::InitializeNativeTargetAsmPrinter();
-    std::atexit(
+    (void)std::atexit(
         [] { JitProcessExitingFlag().store(true, std::memory_order_release); });
   });
-
   auto target = llvm::orc::JITTargetMachineBuilder::detectHost();
   if (!target) {
     llvm::consumeError(target.takeError());
@@ -218,7 +177,6 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
   target_triple_ = target->getTargetTriple().str();
   cpu_ = target->getCPU();
   features_ = target->getFeatures().getString();
-
   auto jit =
       llvm::orc::LLJITBuilder().setJITTargetMachineBuilder(*target).create();
   if (!jit) {
@@ -236,10 +194,6 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
   if (!jit_ || !jtmb_ || !module || !context) {
     return nullptr;
   }
-
-  // Step 1 (100% lock-free & parallel across threads): configure target attrs,
-  // run LLVM O3 middle-end pipeline, rename external symbols with a unique
-  // module suffix, and emit a native object buffer.
   auto machine = jtmb_->createTargetMachine();
   if (!machine) {
     llvm::consumeError(machine.takeError());
@@ -261,42 +215,35 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     return nullptr;
   }
   if (!g_disable_jit_opt_env.Get()) {
-    llvm::LoopAnalysisManager loops;
-    llvm::FunctionAnalysisManager functions;
-    llvm::CGSCCAnalysisManager cgscc;
-    llvm::ModuleAnalysisManager modules;
-    llvm::PassBuilder passes(machine->get());
-    passes.registerModuleAnalyses(modules);
-    passes.registerCGSCCAnalyses(cgscc);
-    passes.registerFunctionAnalyses(functions);
-    passes.registerLoopAnalyses(loops);
-    passes.crossRegisterProxies(loops, functions, cgscc, modules);
-    auto pipeline =
-        passes.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3);
-    pipeline.run(*module, modules);
+    llvm::LoopAnalysisManager lam;
+    llvm::FunctionAnalysisManager fam;
+    llvm::CGSCCAnalysisManager cgam;
+    llvm::ModuleAnalysisManager mam;
+    llvm::PassBuilder pb(machine->get());
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+    pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O3)
+        .run(*module, mam);
   }
-
   const uint64_t seq = module_seq_.fetch_add(1, std::memory_order_relaxed);
   std::string dump_prefix;
-  if (const char* directory =
-          ::tinylamb::platform::GetEnv("TINYLAMB_JIT_DUMP_DIR")) {
-    std::error_code error;
-    std::filesystem::create_directories(directory, error);
-    if (!error) {
-      const std::string_view tag =
-          !dump_tag.empty() ? dump_tag : std::string_view("jit");
-      dump_prefix = (std::filesystem::path(directory) /
-                     (std::string(tag) + "-" + std::to_string(seq)))
-                        .string();
-      llvm::raw_fd_ostream ir(dump_prefix + ".ll", error);
-      if (!error) {
+  if (const char* dir = platform::GetEnv("TINYLAMB_JIT_DUMP_DIR")) {
+    std::error_code err;
+    std::filesystem::create_directories(dir, err);
+    if (!err) {
+      const std::string tag(dump_tag.empty() ? "jit" : dump_tag);
+      dump_prefix =
+          (std::filesystem::path(dir) / (tag + "-" + std::to_string(seq)))
+              .string();
+      llvm::raw_fd_ostream ir(dump_prefix + ".ll", err);
+      if (!err) {
         module->print(ir, nullptr);
       }
     }
   }
-
-  // Assign a unique suffix to every defined external function and global so
-  // concurrent modules in the single shared MainJITDylib never collide.
   const std::string suffix = "$tl" + std::to_string(seq);
   std::vector<std::pair<std::string, std::string>> exported;
   for (auto& fn : *module) {
@@ -312,7 +259,6 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
       gv.setName(gv.getName().str() + suffix);
     }
   }
-
   llvm::SmallVector<char, 0> obj_vec;
   {
     llvm::raw_svector_ostream obj_os(obj_vec);
@@ -327,81 +273,93 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     return nullptr;
   }
   if (!dump_prefix.empty()) {
-    std::ofstream file(dump_prefix + ".o", std::ios::binary);
-    file.write(obj_vec.data(), static_cast<std::streamsize>(obj_vec.size()));
+    std::ofstream(dump_prefix + ".o", std::ios::binary)
+        .write(obj_vec.data(), static_cast<std::streamsize>(obj_vec.size()));
   }
-
-  const size_t obj_bytes = obj_vec.size();
-  // Release IR/Context memory before linking or waiting on link_mu_.
+  const size_t charge = std::max<size_t>(2048, obj_vec.size() + 1024);
   module.reset();
   context.reset();
-
-  const size_t charge_bytes = std::max<size_t>(2048, obj_bytes + 1024);
   if (!ProcessMemoryBudget::Global().TryReserveWithReclaim(
-          MemoryPoolKind::kColumnar, charge_bytes)) {
+          MemoryPoolKind::kColumnar, charge)) {
     return nullptr;
   }
-
   auto obj_buf = std::make_unique<llvm::SmallVectorMemoryBuffer>(
-      std::move(obj_vec), "tl_jit_obj_" + std::to_string(seq),
-      /*RequiresNullTerminator=*/false);
-
-  // Step 2 (short critical section): link object buffer into the shared LLJIT
-  // under its own evictable ResourceTracker and resolve exported addresses.
+      std::move(obj_vec), "tl_jit_obj_" + std::to_string(seq), false);
   llvm::orc::ResourceTrackerSP rt;
   std::vector<std::pair<std::string, void*>> resolved;
   resolved.reserve(exported.size());
   {
     std::scoped_lock lk(link_mu_);
     rt = jit_->getMainJITDylib().createResourceTracker();
-    if (llvm::Error err = jit_->addObjectFile(rt, std::move(obj_buf))) {
+    auto fail = [&](llvm::Error err) {
       llvm::consumeError(std::move(err));
       llvm::consumeError(rt->remove());
-      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                            charge_bytes);
+      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar, charge);
       return nullptr;
+    };
+    if (llvm::Error err = jit_->addObjectFile(rt, std::move(obj_buf))) {
+      return fail(std::move(err));
     }
     for (const auto& [orig, mangled] : exported) {
       auto sym = jit_->lookup(mangled);
       if (!sym) {
-        llvm::consumeError(sym.takeError());
-        llvm::consumeError(rt->remove());
-        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
-                                              charge_bytes);
-        return nullptr;
+        return fail(sym.takeError());
       }
       resolved.emplace_back(orig, sym->toPtr<void*>());
     }
   }
   total_compiles_.fetch_add(1, std::memory_order_relaxed);
   return std::make_shared<CompiledModuleHandle>(
-      std::move(rt), std::move(resolved), charge_bytes,
-      /*charged_to_budget=*/true);
+      std::move(rt), std::move(resolved), charge, true);
 }
 
 void SharedOrcJitEngine::RemoveTracker(
-    llvm::orc::ResourceTrackerSP tracker) noexcept {
+    const llvm::orc::ResourceTrackerSP& tracker) noexcept {
   if (!tracker || !jit_ || IsJitProcessExiting()) {
     return;
   }
   std::scoped_lock lk(link_mu_);
-  if (llvm::Error err = tracker->remove()) {
-    llvm::consumeError(std::move(err));
-  }
+  llvm::consumeError(tracker->remove());
   total_removals_.fetch_add(1, std::memory_order_relaxed);
 }
-
 #endif  // TINYLAMB_HAS_LLVM
 
 }  // namespace jit_detail
+
+namespace {
+using std::array;
+using std::optional;
+using std::span;
+using std::vector;
+using BO = BinaryOperation;
+using UO = UnaryOperation;
+using Op = BytecodeOp;
+using Enc = JitColumnEncoding;
+using EncSpec = JitColumnEncodingSpec;
+using i128 = platform::Int128;
+
+constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+
+inline bool FitsI64(i128 v) noexcept { return v >= kI64Min && v <= kI64Max; }
+inline bool IsBitPacked(Enc e) noexcept {
+  return e == Enc::kForBitPack || e == Enc::kDictInt64;
+}
+template <typename T>
+inline void SetOpt(T* dst, T v) noexcept {
+  if (dst != nullptr) {
+    *dst = v;
+  }
+}
+}  // namespace
 
 void UnpackNullBitmapToBytes(std::span<const uint64_t> bitmap, size_t count,
                              uint8_t* out_bytes) noexcept {
   if (count == 0) {
     return;
   }
-  static constexpr auto kByteExpandLut = []() consteval {
-    std::array<std::array<uint8_t, 8>, 256> lut{};
+  static constexpr auto kLut = []() consteval {
+    array<array<uint8_t, 8>, 256> lut{};
     for (uint32_t m = 0; m < 256; ++m) {
       for (uint32_t b = 0; b < 8; ++b) {
         lut[m][b] = static_cast<uint8_t>((m >> b) & 1U);
@@ -409,73 +367,52 @@ void UnpackNullBitmapToBytes(std::span<const uint64_t> bitmap, size_t count,
     }
     return lut;
   }();
-  const size_t full_words = count / 64;
-  for (size_t w = 0; w < full_words; ++w) {
+  const size_t full = count / 64;
+  for (size_t w = 0; w < full; ++w) {
     const uint64_t word = w < bitmap.size() ? bitmap[w] : 0ULL;
     uint8_t* dst = out_bytes + (w * 64);
-    if (word == 0ULL) {
-      std::memset(dst, 0, 64);
-      continue;
-    }
-    if (word == ~0ULL) {
-      std::memset(dst, 1, 64);
+    if (word == 0ULL || word == ~0ULL) {
+      std::memset(dst, word == 0ULL ? 0 : 1, 64);
       continue;
     }
     for (size_t k = 0; k < 8; ++k) {
-      std::memcpy(dst + (k * 8),
-                  kByteExpandLut[(word >> (k * 8)) & 0xFFULL].data(), 8);
+      std::memcpy(dst + (k * 8), kLut[(word >> (k * 8)) & 0xFFULL].data(), 8);
     }
   }
-  const size_t rem_base = full_words * 64;
-  if (rem_base < count) {
-    const uint64_t word =
-        full_words < bitmap.size() ? bitmap[full_words] : 0ULL;
-    size_t i = rem_base;
+  const size_t base = full * 64;
+  if (base < count) {
+    const uint64_t word = full < bitmap.size() ? bitmap[full] : 0ULL;
+    size_t i = base;
     for (; i + 8 <= count; i += 8) {
-      std::memcpy(out_bytes + i,
-                  kByteExpandLut[(word >> (i - rem_base)) & 0xFFULL].data(), 8);
+      std::memcpy(out_bytes + i, kLut[(word >> (i - base)) & 0xFFULL].data(),
+                  8);
     }
     for (; i < count; ++i) {
-      out_bytes[i] = static_cast<uint8_t>((word >> (i - rem_base)) & 1ULL);
+      out_bytes[i] = static_cast<uint8_t>((word >> (i - base)) & 1ULL);
     }
   }
 }
 
 // Lean proof: lean/TinylambOpt/BranchlessJitCodegen.lean
-//   (zonemap_prefix_sum_masked_sound; the masked sum degenerates to the
-//   plain sum on NULL-free batches, so this envelope also covers the
-//   unchecked-sum and fused filter-project-sum callers)
+//   (zonemap_prefix_sum_masked_sound)
 bool JitInt64Kernels::CanUseUncheckedSum(int64_t running_total,
                                          int64_t min_value, int64_t max_value,
                                          size_t count) noexcept {
   if (min_value > max_value) {
     return false;
   }
-  const auto n = static_cast<platform::Int128>(count);
-  const platform::Int128 min_neg =
-      min_value < 0 ? static_cast<platform::Int128>(min_value) : 0;
-  const platform::Int128 max_pos =
-      max_value > 0 ? static_cast<platform::Int128>(max_value) : 0;
-  const platform::Int128 lo_env =
-      static_cast<platform::Int128>(running_total) + (n * min_neg);
-  const platform::Int128 hi_env =
-      static_cast<platform::Int128>(running_total) + (n * max_pos);
-  return lo_env >= std::numeric_limits<int64_t>::min() &&
-         hi_env <= std::numeric_limits<int64_t>::max();
+  const i128 n = static_cast<i128>(count);
+  return CanUseUncheckedSumWithEnvelope(
+      running_total, n * (min_value < 0 ? i128{min_value} : 0),
+      n * (max_value > 0 ? i128{max_value} : 0));
 }
 
 bool JitInt64Kernels::CanUseUncheckedSumWithEnvelope(
     int64_t running_total, platform::Int128 prefix_min,
     platform::Int128 prefix_max) noexcept {
-  if (prefix_min > prefix_max) {
-    return false;
-  }
-  const platform::Int128 lo_env =
-      static_cast<platform::Int128>(running_total) + prefix_min;
-  const platform::Int128 hi_env =
-      static_cast<platform::Int128>(running_total) + prefix_max;
-  return lo_env >= std::numeric_limits<int64_t>::min() &&
-         hi_env <= std::numeric_limits<int64_t>::max();
+  return prefix_min <= prefix_max &&
+         FitsI64(i128{running_total} + prefix_min) &&
+         FitsI64(i128{running_total} + prefix_max);
 }
 
 bool JitInt64Kernels::CanUseUncheckedSumForInitialRange(int64_t init_lo,
@@ -483,10 +420,8 @@ bool JitInt64Kernels::CanUseUncheckedSumForInitialRange(int64_t init_lo,
                                                         int64_t min_value,
                                                         int64_t max_value,
                                                         size_t count) noexcept {
-  if (init_lo > init_hi) {
-    return false;
-  }
-  return CanUseUncheckedSum(init_lo, min_value, max_value, count) &&
+  return init_lo <= init_hi &&
+         CanUseUncheckedSum(init_lo, min_value, max_value, count) &&
          CanUseUncheckedSum(init_hi, min_value, max_value, count);
 }
 
@@ -500,16 +435,12 @@ bool JitInt64Kernels::CanUseFilterProjectSum(int64_t min_value,
   if (min_value > max_value) {
     return false;
   }
-  const auto first = static_cast<platform::Int128>(min_value) * multiplier;
-  const auto last = static_cast<platform::Int128>(max_value) * multiplier;
-  const auto low = std::min(first, last);
-  const auto high = std::max(first, last);
-  constexpr auto kMin = std::numeric_limits<int64_t>::min();
-  constexpr auto kMax = std::numeric_limits<int64_t>::max();
-  return low >= kMin && high <= kMax && low + addend >= kMin &&
-         high + addend <= kMax &&
-         CanUseUncheckedSum(initial, static_cast<int64_t>(low + addend),
-                            static_cast<int64_t>(high + addend), count);
+  const auto [lo, hi] =
+      std::minmax({i128{min_value} * multiplier, i128{max_value} * multiplier});
+  return FitsI64(lo) && FitsI64(hi) && FitsI64(lo + addend) &&
+         FitsI64(hi + addend) &&
+         CanUseUncheckedSum(initial, static_cast<int64_t>(lo + addend),
+                            static_cast<int64_t>(hi + addend), count);
 }
 
 struct JitInt64Kernels::Impl {
@@ -529,125 +460,77 @@ struct JitInt64Kernels::Impl {
 
 #ifdef TINYLAMB_HAS_LLVM
 namespace {
+using jit_detail::IrUnit;
+using BB = llvm::BasicBlock;
+using LFn = llvm::Function;
+using Phi = llvm::PHINode;
+using Ty = llvm::Type;
+using Val = llvm::Value;
 using KernelImplPtr = std::shared_ptr<JitInt64Kernels::Impl>;
-
-struct Int64KernelKey {
-  uint8_t kind{0};
-  uint8_t op{0};
-  uint8_t flag{0};
-  bool operator==(const Int64KernelKey&) const noexcept = default;
-};
-
-struct Int64KernelKeyHash {
-  size_t operator()(const Int64KernelKey& k) const noexcept {
-    return (static_cast<size_t>(k.kind) << 16U) |
-           (static_cast<size_t>(k.op) << 8U) | static_cast<size_t>(k.flag);
-  }
-};
-
 using Int64KernelCache =
-    jit_detail::SingleflightJitCache<Int64KernelKey, KernelImplPtr,
-                                     Int64KernelKeyHash>;
+    jit_detail::SingleflightJitCache<uint32_t, KernelImplPtr>;
 
 Int64KernelCache& Int64KernelsCache() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
   static auto* const cache = new Int64KernelCache(64, size_t{4} << 20);
   return *cache;
 }
-
+constexpr uint32_t KKey(uint8_t kind, uint8_t op = 0,
+                        uint8_t flag = 0) noexcept {
+  return (uint32_t{kind} << 16U) | (uint32_t{op} << 8U) | flag;
+}
+using Clock = std::chrono::steady_clock;
+inline double ElapsedMs(Clock::time_point t0) noexcept {
+  return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
 void InitializeLlvm() { (void)jit_detail::SharedOrcJitEngine::Global(); }
 
-std::shared_ptr<const jit_detail::CompiledModuleHandle>
-OptimizeAndCompileModule(std::unique_ptr<llvm::Module> module,
-                         std::unique_ptr<llvm::LLVMContext> context,
-                         std::string_view dump_tag) {
-  return jit_detail::SharedOrcJitEngine::Global().CompileModule(
-      std::move(module), std::move(context), dump_tag);
-}
-
-std::shared_ptr<JitInt64Kernels::Impl> CreateImpl(
-    std::unique_ptr<llvm::Module> module,
-    std::unique_ptr<llvm::LLVMContext> context, std::string_view symbol) {
-  auto impl = std::make_shared<JitInt64Kernels::Impl>();
-  impl->jit =
-      OptimizeAndCompileModule(std::move(module), std::move(context), symbol);
-  if (!impl->jit) {
-    return nullptr;
-  }
-  void* address = impl->jit->LookupRaw(symbol);
-  if (address == nullptr) {
-    return nullptr;
-  }
-  if (symbol == "tinylamb_filter") {
-    impl->filter = reinterpret_cast<JitInt64Kernels::FilterFn>(address);
-  } else if (symbol == "tinylamb_project") {
-    impl->projection = reinterpret_cast<JitInt64Kernels::ProjectionFn>(address);
-  } else if (symbol == "tinylamb_sum") {
-    impl->sum = reinterpret_cast<JitInt64Kernels::SumFn>(address);
-  } else if (symbol == "tinylamb_masked_sum") {
-    impl->masked_sum = reinterpret_cast<JitInt64Kernels::MaskedSumFn>(address);
-  } else if (symbol == "tinylamb_filter_project_sum") {
-    impl->filter_project_sum =
-        reinterpret_cast<JitInt64Kernels::FilterProjectSumFn>(address);
-  } else if (symbol == "tinylamb_filter_hash_probe") {
-    impl->filter_hash_probe =
-        reinterpret_cast<JitInt64Kernels::FilterHashProbeFn>(address);
-  } else if (symbol == "tinylamb_project_checked") {
-    impl->projection_checked =
-        reinterpret_cast<JitInt64Kernels::ProjectionCheckedFn>(address);
-  } else if (symbol != "tinylamb_sum_checked") {
-    return nullptr;
-  } else {
-    impl->sum_checked =
-        reinterpret_cast<JitInt64Kernels::SumCheckedFn>(address);
-  }
-  return impl;
-}
-
-llvm::Value* Comparison(llvm::IRBuilder<>& builder, BinaryOperation operation,
-                        llvm::Value* left, llvm::Value* right) {
-  switch (operation) {
-    case BinaryOperation::kEquals:
-      return builder.CreateICmpEQ(left, right);
-    case BinaryOperation::kNotEquals:
-      return builder.CreateICmpNE(left, right);
-    case BinaryOperation::kLessThan:
-      return builder.CreateICmpSLT(left, right);
-    case BinaryOperation::kLessThanEquals:
-      return builder.CreateICmpSLE(left, right);
-    case BinaryOperation::kGreaterThan:
-      return builder.CreateICmpSGT(left, right);
-    case BinaryOperation::kGreaterThanEquals:
-      return builder.CreateICmpSGE(left, right);
+optional<llvm::CmpInst::Predicate> CmpPred(BO op) noexcept {
+  using P = llvm::CmpInst;
+  switch (op) {
+    case BO::kEquals:
+      return P::ICMP_EQ;
+    case BO::kNotEquals:
+      return P::ICMP_NE;
+    case BO::kLessThan:
+      return P::ICMP_SLT;
+    case BO::kLessThanEquals:
+      return P::ICMP_SLE;
+    case BO::kGreaterThan:
+      return P::ICMP_SGT;
+    case BO::kGreaterThanEquals:
+      return P::ICMP_SGE;
     default:
-      // Let callers decline JIT compilation so the expression can use the
-      // ordinary evaluator if this switch and its operation gates drift.
-      return nullptr;
+      return std::nullopt;
   }
 }
 
-template <typename BuildFn>
-KernelImplPtr CompileInt64Kernel(Int64KernelKey cache_key,
-                                 const char* module_name, const char* symbol,
+std::pair<Val*, Val*> EmitOvf(IrUnit& u, LFn* fn, Val* a, Val* b) {
+  auto* p = u.b.CreateCall(fn, {a, b});
+  return {u.b.CreateExtractValue(p, 0), u.b.CreateExtractValue(p, 1)};
+}
+
+template <typename FnPtr, typename BuildFn>
+KernelImplPtr CompileInt64Kernel(uint32_t key, const char* mod_name,
+                                 const char* sym,
+                                 FnPtr JitInt64Kernels::Impl::* slot,
                                  BuildFn&& build_fn) {
   return Int64KernelsCache().GetOrCompile(
-      cache_key,
+      key,
       [&]() -> KernelImplPtr {
         InitializeLlvm();
-        const auto begin = std::chrono::steady_clock::now();
-        auto context = std::make_unique<llvm::LLVMContext>();
-        auto module = std::make_unique<llvm::Module>(module_name, *context);
-        llvm::IRBuilder<> builder(*context);
-        if (!build_fn(*context, *module, builder)) {
+        const auto t0 = Clock::now();
+        IrUnit u(mod_name);
+        build_fn(u);
+        auto jit = u.Compile(sym);
+        auto fn = jit ? jit->Lookup<FnPtr>(sym) : nullptr;
+        if (fn == nullptr) {
           return nullptr;
         }
-        auto impl = CreateImpl(std::move(module), std::move(context), symbol);
-        if (!impl) {
-          return nullptr;
-        }
-        impl->compile_ms = std::chrono::duration<double, std::milli>(
-                               std::chrono::steady_clock::now() - begin)
-                               .count();
+        auto impl = std::make_shared<JitInt64Kernels::Impl>();
+        impl->jit = std::move(jit);
+        impl.get()->*slot = fn;
+        impl->compile_ms = ElapsedMs(t0);
         return impl;
       },
       [](const KernelImplPtr& p) {
@@ -655,61 +538,191 @@ KernelImplPtr CompileInt64Kernel(Int64KernelKey cache_key,
       });
 }
 
-template <typename BodyFn>
-bool EmitIndexedInt64Loop(llvm::LLVMContext& context,
-                          llvm::IRBuilder<>& builder, llvm::Function* function,
-                          llvm::Value* count,
-                          std::initializer_list<llvm::Value*> acc_inits,
-                          std::vector<llvm::PHINode*>* out_acc_phis,
-                          BodyFn&& build_body) {
-  auto* entry = llvm::BasicBlock::Create(context, "entry", function);
-  auto* loop = llvm::BasicBlock::Create(context, "loop", function);
-  auto* body = llvm::BasicBlock::Create(context, "body", function);
-  auto* exit = llvm::BasicBlock::Create(context, "exit", function);
-
-  builder.SetInsertPoint(entry);
-  builder.CreateBr(loop);
-  builder.SetInsertPoint(loop);
-  llvm::Type* i64 = builder.getInt64Ty();
-  auto* index = builder.CreatePHI(i64, 2, "index");
-  index->addIncoming(builder.getInt64(0), entry);
-
-  out_acc_phis->clear();
-  for (llvm::Value* init : acc_inits) {
-    auto* phi = builder.CreatePHI(init->getType(), 2);
-    phi->addIncoming(init, entry);
-    out_acc_phis->push_back(phi);
-  }
-  builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
-
-  builder.SetInsertPoint(body);
-  std::vector<llvm::Value*> next_accs;
-  if (!build_body(index, *out_acc_phis, &next_accs)) {
-    return false;
-  }
-  auto* next = builder.CreateAdd(index, builder.getInt64(1));
-  builder.CreateBr(loop);
-  index->addIncoming(next, body);
-  for (size_t i = 0; i < out_acc_phis->size(); ++i) {
-    (*out_acc_phis)[i]->addIncoming(next_accs[i], body);
-  }
-  builder.SetInsertPoint(exit);
-  return true;
+KernelImplPtr CompileProjectionImpl(bool checked) {
+  const char* sym = checked ? "tinylamb_project_checked" : "tinylamb_project";
+  auto build = [checked, sym](IrUnit& u) {
+    vector<Ty*> pt{u.ptr, u.ptr, u.i64, u.i64, u.i64};
+    vector<unsigned> na{0, 1};
+    if (checked) {
+      pt.insert(pt.end(), {u.ptr, u.ptr});
+      na = {0, 1, 5, 6};
+    }
+    auto* fn = u.CreateFn(u.void_ty, pt, sym, LFn::ExternalLinkage, na);
+    u.Entry(fn);
+    Val *in = fn->getArg(0), *out = fn->getArg(1), *cnt = fn->getArg(2),
+        *mul = fn->getArg(3), *add = fn->getArg(4);
+    LFn *smul = checked
+                    ? u.Intrinsic(llvm::Intrinsic::smul_with_overflow, {u.i64})
+                    : nullptr,
+        *sadd = checked
+                    ? u.Intrinsic(llvm::Intrinsic::sadd_with_overflow, {u.i64})
+                    : nullptr;
+    const vector<Val*> inits =
+        checked ? vector<Val*>{u.b.getFalse(), u.b.getFalse()} : vector<Val*>{};
+    auto res =
+        u.ForLoop(fn, u.I64(0), cnt, u.I64(1), inits, nullptr, "p",
+                  [&](Val* i, const auto& acc) -> vector<Val*> {
+                    Val* v = u.LoadAt(u.i64, in, i);
+                    if (!checked) {
+                      u.StoreAt(u.i64, u.Add(u.Mul(v, mul), add), out, i);
+                      return {};
+                    }
+                    auto [mv, mo] = EmitOvf(u, smul, v, mul);
+                    auto [av, ao] = EmitOvf(u, sadd, mv, add);
+                    u.StoreAt(u.i64, av, out, i);
+                    return {u.Or(acc[0], mo), u.Or(acc[1], ao)};
+                  });
+    if (checked) {
+      u.Store(u.b.CreateZExt(res[0], u.i8), fn->getArg(5));
+      u.Store(u.b.CreateZExt(res[1], u.i8), fn->getArg(6));
+    }
+    u.b.CreateRetVoid();
+  };
+  return checked
+             ? CompileInt64Kernel(KKey(6), sym, sym,
+                                  &JitInt64Kernels::Impl::projection_checked,
+                                  build)
+             : CompileInt64Kernel(KKey(1), sym, sym,
+                                  &JitInt64Kernels::Impl::projection, build);
 }
 
-llvm::Function* CreateNoAliasFn(llvm::Module& module, llvm::Type* ret_type,
-                                std::initializer_list<llvm::Type*> params,
-                                const char* symbol,
-                                std::initializer_list<unsigned> noalias_args) {
-  auto* fn =
-      llvm::Function::Create(llvm::FunctionType::get(ret_type, params, false),
-                             llvm::Function::ExternalLinkage, symbol, module);
-  for (unsigned idx : noalias_args) {
-    fn->addParamAttr(idx, llvm::Attribute::NoAlias);
+KernelImplPtr CompileSumImpl(bool masked, bool checked) {
+  const uint8_t kind = checked ? 7 : (masked ? 3 : 2);
+  const char* sym = checked ? "tinylamb_sum_checked"
+                            : (masked ? "tinylamb_masked_sum" : "tinylamb_sum");
+  auto build = [masked, checked, sym](IrUnit& u) {
+    vector<Ty*> pt{u.ptr};
+    vector<unsigned> na{0};
+    if (masked) {
+      pt.push_back(u.ptr);
+      na.push_back(1);
+    }
+    pt.push_back(u.i64);
+    if (checked) {
+      na.push_back(static_cast<unsigned>(pt.size()));
+      pt.push_back(u.ptr);
+    }
+    auto* fn = u.CreateFn(u.i64, pt, sym, LFn::ExternalLinkage, na);
+    u.Entry(fn);
+    Val *in = fn->getArg(0), *nulls = masked ? fn->getArg(1) : nullptr,
+        *cnt = fn->getArg(masked ? 2 : 1);
+    LFn* sadd = checked
+                    ? u.Intrinsic(llvm::Intrinsic::sadd_with_overflow, {u.i64})
+                    : nullptr;
+    const vector<Val*> inits = checked ? vector<Val*>{u.I64(0), u.b.getFalse()}
+                                       : vector<Val*>{u.I64(0)};
+    auto res =
+        u.ForLoop(fn, u.I64(0), cnt, u.I64(1), inits, nullptr, "s",
+                  [&](Val* i, const auto& acc) -> vector<Val*> {
+                    Val* v = u.LoadAt(u.i64, in, i);
+                    if (masked) {
+                      v = u.Sel(u.Ne(u.LoadAt(u.i8, nulls, i), u.b.getInt8(0)),
+                                u.I64(0), v);
+                    }
+                    if (!checked) {
+                      return {u.Add(acc[0], v)};
+                    }
+                    auto [sv, so] = EmitOvf(u, sadd, acc[0], v);
+                    return {sv, u.Or(acc[1], so)};
+                  });
+    if (checked) {
+      u.Store(u.b.CreateZExt(res[1], u.i8), fn->getArg(masked ? 3 : 2));
+    }
+    u.b.CreateRet(res[0]);
+  };
+  if (checked) {
+    return CompileInt64Kernel(KKey(kind), sym, sym,
+                              &JitInt64Kernels::Impl::sum_checked, build);
   }
-  return fn;
+  return masked ? CompileInt64Kernel(KKey(kind), sym, sym,
+                                     &JitInt64Kernels::Impl::masked_sum, build)
+                : CompileInt64Kernel(KKey(kind), sym, sym,
+                                     &JitInt64Kernels::Impl::sum, build);
 }
 
+void BuildFilterHashProbe(IrUnit& u, llvm::CmpInst::Predicate pred) {
+  auto* fn = u.CreateFn(
+      u.i64,
+      {u.ptr, u.ptr, u.i64, u.i64, u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr},
+      "tinylamb_filter_hash_probe");
+  Val *flt = fn->getArg(0), *keys = fn->getArg(1), *cnt = fn->getArg(2),
+      *cst = fn->getArg(3), *heads = fn->getArg(4), *skeys = fn->getArg(5),
+      *mask = fn->getArg(6), *cur = fn->getArg(7), *orow = fn->getArg(8),
+      *acc = fn->getArg(9);
+  Val *z = u.I64(0), *one = u.I64(1), *w8 = u.I64(8),
+      *empty = u.I64(UINT64_MAX);
+  auto *entry = u.Entry(fn), *loop = u.BB(fn, "ml"), *refill = u.BB(fn, "rf"),
+       *tw = u.BB(fn, "tw"), *cv = u.BB(fn, "cv"), *ct = u.BB(fn, "ct"),
+       *hk = u.BB(fn, "hk"), *sl = u.BB(fn, "sl"), *tk = u.BB(fn, "tk"),
+       *coll = u.BB(fn, "co"), *done = u.BB(fn, "dn");
+
+  Val* packed = u.Load(u.i64, cur);
+  Val *init_end = u.LShr(packed, w8), *init_pend = u.And(packed, u.I64(255));
+  u.b.CreateBr(loop);
+
+  u.b.SetInsertPoint(loop);
+  auto *bend = u.b.CreatePHI(u.i64, 4), *pend = u.b.CreatePHI(u.i64, 4),
+       *kept = u.b.CreatePHI(u.i64, 4);
+  auto add_inc = [&](Val* e, Val* p, Val* k, BB* from) {
+    bend->addIncoming(e, from);
+    pend->addIncoming(p, from);
+    kept->addIncoming(k, from);
+  };
+  add_inc(init_end, init_pend, z, entry);
+  u.b.CreateCondBr(u.Ne(pend, z), hk, refill);
+
+  u.b.SetInsertPoint(refill);
+  u.b.CreateCondBr(u.Ult(bend, cnt), tw, done);
+  u.b.SetInsertPoint(tw);
+  u.b.CreateCondBr(u.b.CreateICmpUGE(u.Sub(cnt, bend), w8), cv, ct);
+
+  u.b.SetInsertPoint(cv);
+  Val* pv = u.b.CreateICmp(pred,
+                           u.Load(llvm::FixedVectorType::get(u.i64, 8),
+                                  u.b.CreateGEP(u.i64, flt, bend), 8),
+                           u.b.CreateVectorSplat(8, cst));
+  add_inc(u.Add(bend, w8), u.Z64(u.b.CreateBitCast(pv, u.i8)), kept, cv);
+  u.b.CreateBr(loop);
+
+  u.b.SetInsertPoint(ct);
+  Val* ps = u.b.CreateICmp(pred, u.LoadAt(u.i64, flt, bend), cst);
+  add_inc(u.Add(bend, one), u.Sel(ps, u.I64(128), z), kept, ct);
+  u.b.CreateBr(loop);
+
+  u.b.SetInsertPoint(hk);
+  Val *row = u.Sub(bend, u.Sub(w8, u.Cttz(pend))),
+      *rem = u.And(pend, u.Sub(pend, one)), *nkept = u.Add(kept, one),
+      *key = u.LoadAt(u.i64, keys, row);
+  Val* h = u.Mul(key, u.I64(kJoinHashMultiplier1));
+  h = u.b.CreateXor(h, u.LShr(h, u.I64(kJoinHashShift1)));
+  h = u.Mul(h, u.I64(kJoinHashMultiplier2));
+  h = u.b.CreateXor(h, u.LShr(h, u.I64(kJoinHashShift2)));
+  Val* init_slot = u.And(h, mask);
+  u.b.CreateBr(sl);
+
+  u.b.SetInsertPoint(sl);
+  auto* slot = u.b.CreatePHI(u.i64, 2);
+  slot->addIncoming(init_slot, hk);
+  Val* head = u.LoadAt(u.i64, heads, slot);
+  add_inc(bend, rem, nkept, sl);
+  u.b.CreateCondBr(u.Eq(head, empty), loop, tk);
+
+  u.b.SetInsertPoint(tk);
+  u.b.CreateCondBr(u.Eq(u.LoadAt(u.i64, skeys, slot), key), done, coll);
+  u.b.SetInsertPoint(coll);
+  slot->addIncoming(u.And(u.Add(slot, one), mask), coll);
+  u.b.CreateBr(sl);
+
+  u.b.SetInsertPoint(done);
+  Val *d_rem = u.Phi2(u.i64, z, refill, rem, tk),
+      *d_row = u.Phi2(u.i64, cnt, refill, row, tk),
+      *d_kept = u.Phi2(u.i64, kept, refill, nkept, tk),
+      *d_head = u.Phi2(u.i64, empty, refill, head, tk);
+  u.Store(u.Or(u.Shl(bend, w8), d_rem), cur);
+  u.Store(d_row, orow);
+  u.Store(d_kept, acc);
+  u.b.CreateRet(d_head);
+}
 }  // namespace
 #endif
 
@@ -728,562 +741,173 @@ bool JitInt64Kernels::Available() noexcept {
 #endif
 }
 
-std::optional<JitInt64Kernels> JitInt64Kernels::CompileFilter(
-    BinaryOperation operation) {
 #ifndef TINYLAMB_HAS_LLVM
-  (void)operation;
+std::optional<JitInt64Kernels> JitInt64Kernels::CompileFilter(BinaryOperation) {
   return std::nullopt;
+}
+std::optional<JitInt64Kernels> JitInt64Kernels::CompileProjection() {
+  return std::nullopt;
+}
+std::optional<JitInt64Kernels> JitInt64Kernels::CompileSum() {
+  return std::nullopt;
+}
+std::optional<JitInt64Kernels> JitInt64Kernels::CompileMaskedSum() {
+  return std::nullopt;
+}
+std::optional<JitInt64Kernels> JitInt64Kernels::CompileFilterProjectSum(
+    BinaryOperation, bool) {
+  return std::nullopt;
+}
+std::optional<JitInt64Kernels> JitInt64Kernels::CompileFilterHashProbe(
+    BinaryOperation) {
+  return std::nullopt;
+}
+std::optional<JitInt64Kernels> JitInt64Kernels::CompileProjectionChecked() {
+  return std::nullopt;
+}
+std::optional<JitInt64Kernels> JitInt64Kernels::CompileSumChecked() {
+  return std::nullopt;
+}
 #else
-  if (!IsComparison(operation)) {
+std::optional<JitInt64Kernels> JitInt64Kernels::CompileFilter(
+    BinaryOperation op) {
+  const auto pred = CmpPred(op);
+  if (!pred) {
     return std::nullopt;
   }
-  auto impl = CompileInt64Kernel(
-      {.kind = 0, .op = static_cast<uint8_t>(operation), .flag = 0},
-      "tinylamb_filter", "tinylamb_filter",
-      [operation](llvm::LLVMContext& ctx, llvm::Module& mod,
-                  llvm::IRBuilder<>& b) {
-        llvm::Type* i64 = b.getInt64Ty();
-        llvm::Type* i8 = b.getInt8Ty();
-        auto* ptr = llvm::PointerType::getUnqual(ctx);
-        auto* fn = CreateNoAliasFn(mod, b.getVoidTy(), {ptr, ptr, i64, i64},
-                                   "tinylamb_filter", {0, 1});
-        auto* arg = fn->arg_begin();
-        llvm::Value* input = arg++;
-        llvm::Value* output = arg++;
-        llvm::Value* count = arg++;
-        llvm::Value* constant = arg++;
-        std::vector<llvm::PHINode*> phis;
-        if (!EmitIndexedInt64Loop(
-                ctx, b, fn, count, {}, &phis,
-                [&](llvm::Value* idx, const std::vector<llvm::PHINode*>&,
-                    std::vector<llvm::Value*>*) {
-                  auto* v = b.CreateLoad(i64, b.CreateGEP(i64, input, idx));
-                  auto* cmp = Comparison(b, operation, v, constant);
-                  if (cmp == nullptr) {
-                    return false;
-                  }
-                  b.CreateStore(b.CreateZExt(cmp, i8),
-                                b.CreateGEP(i8, output, idx));
-                  return true;
-                })) {
-          return false;
-        }
-        b.CreateRetVoid();
-        return true;
+  auto p = CompileInt64Kernel(
+      KKey(0, static_cast<uint8_t>(op)), "tinylamb_filter", "tinylamb_filter",
+      &Impl::filter, [pr = *pred](IrUnit& u) {
+        auto* fn = u.CreateFn(u.void_ty, {u.ptr, u.ptr, u.i64, u.i64},
+                              "tinylamb_filter", LFn::ExternalLinkage, {0, 1});
+        u.Entry(fn);
+        (void)u.ForLoop(
+            fn, u.I64(0), fn->getArg(2), u.I64(1), {}, nullptr, "f",
+            [&](Val* i, const auto&) -> vector<Val*> {
+              Val* c = u.b.CreateICmp(pr, u.LoadAt(u.i64, fn->getArg(0), i),
+                                      fn->getArg(3));
+              u.StoreAt(u.i8, u.b.CreateZExt(c, u.i8), fn->getArg(1), i);
+              return {};
+            });
+        u.b.CreateRetVoid();
       });
-  return impl ? std::optional<JitInt64Kernels>(JitInt64Kernels(std::move(impl)))
-              : std::nullopt;
-#endif
+  return p ? std::optional(JitInt64Kernels(std::move(p))) : std::nullopt;
 }
-
 std::optional<JitInt64Kernels> JitInt64Kernels::CompileProjection() {
-#ifndef TINYLAMB_HAS_LLVM
-  return std::nullopt;
-#else
-  auto impl = CompileInt64Kernel(
-      {.kind = 1, .op = 0, .flag = 0}, "tinylamb_project", "tinylamb_project",
-      [](llvm::LLVMContext& ctx, llvm::Module& mod, llvm::IRBuilder<>& b) {
-        llvm::Type* i64 = b.getInt64Ty();
-        auto* ptr = llvm::PointerType::getUnqual(ctx);
-        auto* fn =
-            CreateNoAliasFn(mod, b.getVoidTy(), {ptr, ptr, i64, i64, i64},
-                            "tinylamb_project", {0, 1});
-        auto* arg = fn->arg_begin();
-        llvm::Value* input = arg++;
-        llvm::Value* output = arg++;
-        llvm::Value* count = arg++;
-        llvm::Value* multiplier = arg++;
-        llvm::Value* addend = arg++;
-        std::vector<llvm::PHINode*> phis;
-        EmitIndexedInt64Loop(
-            ctx, b, fn, count, {}, &phis,
-            [&](llvm::Value* idx, const std::vector<llvm::PHINode*>&,
-                std::vector<llvm::Value*>*) {
-              auto* v = b.CreateLoad(i64, b.CreateGEP(i64, input, idx));
-              auto* projected = b.CreateAdd(b.CreateMul(v, multiplier), addend);
-              b.CreateStore(projected, b.CreateGEP(i64, output, idx));
-              return true;
-            });
-        b.CreateRetVoid();
-        return true;
-      });
-  return impl ? std::optional<JitInt64Kernels>(JitInt64Kernels(std::move(impl)))
-              : std::nullopt;
-#endif
+  auto p = CompileProjectionImpl(false);
+  return p ? std::optional(JitInt64Kernels(std::move(p))) : std::nullopt;
 }
-
 std::optional<JitInt64Kernels> JitInt64Kernels::CompileSum() {
-#ifndef TINYLAMB_HAS_LLVM
-  return std::nullopt;
-#else
-  auto impl = CompileInt64Kernel(
-      {.kind = 2, .op = 0, .flag = 0}, "tinylamb_sum", "tinylamb_sum",
-      [](llvm::LLVMContext& ctx, llvm::Module& mod, llvm::IRBuilder<>& b) {
-        llvm::Type* i64 = b.getInt64Ty();
-        auto* ptr = llvm::PointerType::getUnqual(ctx);
-        auto* fn = CreateNoAliasFn(mod, i64, {ptr, i64}, "tinylamb_sum", {0});
-        auto* arg = fn->arg_begin();
-        llvm::Value* input = arg++;
-        llvm::Value* count = arg++;
-        std::vector<llvm::PHINode*> phis;
-        EmitIndexedInt64Loop(
-            ctx, b, fn, count, {b.getInt64(0)}, &phis,
-            [&](llvm::Value* idx, const std::vector<llvm::PHINode*>& acc,
-                std::vector<llvm::Value*>* next_acc) {
-              auto* v = b.CreateLoad(i64, b.CreateGEP(i64, input, idx));
-              next_acc->push_back(b.CreateAdd(acc[0], v));
-              return true;
-            });
-        b.CreateRet(phis[0]);
-        return true;
-      });
-  return impl ? std::optional<JitInt64Kernels>(JitInt64Kernels(std::move(impl)))
-              : std::nullopt;
-#endif
+  auto p = CompileSumImpl(false, false);
+  return p ? std::optional(JitInt64Kernels(std::move(p))) : std::nullopt;
 }
-
 // Lean proof: lean/TinylambOpt/BranchlessJitCodegen.lean
 //   (zonemap_prefix_sum_masked_sound)
 std::optional<JitInt64Kernels> JitInt64Kernels::CompileMaskedSum() {
-#ifndef TINYLAMB_HAS_LLVM
-  return std::nullopt;
-#else
-  auto impl = CompileInt64Kernel(
-      {.kind = 3, .op = 0, .flag = 0}, "tinylamb_masked_sum",
-      "tinylamb_masked_sum",
-      [](llvm::LLVMContext& ctx, llvm::Module& mod, llvm::IRBuilder<>& b) {
-        llvm::Type* i64 = b.getInt64Ty();
-        llvm::Type* i8 = b.getInt8Ty();
-        auto* ptr = llvm::PointerType::getUnqual(ctx);
-        auto* fn = CreateNoAliasFn(mod, i64, {ptr, ptr, i64},
-                                   "tinylamb_masked_sum", {0, 1});
-        auto* arg = fn->arg_begin();
-        llvm::Value* input = arg++;
-        llvm::Value* nulls = arg++;
-        llvm::Value* count = arg++;
-        std::vector<llvm::PHINode*> phis;
-        EmitIndexedInt64Loop(
-            ctx, b, fn, count, {b.getInt64(0)}, &phis,
-            [&](llvm::Value* idx, const std::vector<llvm::PHINode*>& acc,
-                std::vector<llvm::Value*>* next_acc) {
-              auto* v = b.CreateLoad(i64, b.CreateGEP(i64, input, idx));
-              auto* nb = b.CreateLoad(i8, b.CreateGEP(i8, nulls, idx));
-              auto* masked = b.CreateSelect(b.CreateICmpNE(nb, b.getInt8(0)),
-                                            b.getInt64(0), v);
-              next_acc->push_back(b.CreateAdd(acc[0], masked));
-              return true;
-            });
-        b.CreateRet(phis[0]);
-        return true;
-      });
-  return impl ? std::optional<JitInt64Kernels>(JitInt64Kernels(std::move(impl)))
-              : std::nullopt;
-#endif
+  auto p = CompileSumImpl(true, false);
+  return p ? std::optional(JitInt64Kernels(std::move(p))) : std::nullopt;
+}
+std::optional<JitInt64Kernels> JitInt64Kernels::CompileProjectionChecked() {
+  auto p = CompileProjectionImpl(true);
+  return p ? std::optional(JitInt64Kernels(std::move(p))) : std::nullopt;
+}
+std::optional<JitInt64Kernels> JitInt64Kernels::CompileSumChecked() {
+  auto p = CompileSumImpl(false, true);
+  return p ? std::optional(JitInt64Kernels(std::move(p))) : std::nullopt;
 }
 
 // Lean proof: lean/TinylambOpt/FusedAggregateJit.lean
 // (fused_matches_materialized, guarded_fused_sum)
 std::optional<JitInt64Kernels> JitInt64Kernels::CompileFilterProjectSum(
     BinaryOperation op, bool skip_rejected_loads) {
-#ifndef TINYLAMB_HAS_LLVM
-  (void)op;
-  (void)skip_rejected_loads;
-  return std::nullopt;
-#else
-  if (!IsComparison(op)) {
+  const auto pred = CmpPred(op);
+  if (!pred) {
     return std::nullopt;
   }
-  auto impl = CompileInt64Kernel(
-      {.kind = 4,
-       .op = static_cast<uint8_t>(op),
-       .flag = static_cast<uint8_t>(skip_rejected_loads ? 1 : 0)},
+  auto p = CompileInt64Kernel(
+      KKey(4, static_cast<uint8_t>(op), skip_rejected_loads ? 1 : 0),
       skip_rejected_loads ? "fused_sum_conditional_load" : "fused_sum_masked",
-      "tinylamb_filter_project_sum",
-      [op, skip_rejected_loads](llvm::LLVMContext& context, llvm::Module& mod,
-                                llvm::IRBuilder<>& builder) {
-        auto* i64 = builder.getInt64Ty();
-        auto* ptr = builder.getPtrTy();
-        auto* function =
-            CreateNoAliasFn(mod, i64, {ptr, ptr, i64, i64, i64, i64, i64, ptr},
-                            "tinylamb_filter_project_sum", {7});
-        auto* keys = function->getArg(0);
-        auto* payload = function->getArg(1);
-        auto* count = function->getArg(2);
-        auto* constant = function->getArg(3);
-        auto* multiplier = function->getArg(4);
-        auto* addend = function->getArg(5);
-        auto* initial = function->getArg(6);
-        auto* output_count = function->getArg(7);
-
-        auto block = [&](const char* name) {
-          return llvm::BasicBlock::Create(context, name, function);
-        };
-        auto* entry = block("entry");
-        auto* loop = block("loop");
-        auto* body = block("body");
-        auto* exit = block("exit");
-        auto* zero = builder.getInt64(0);
-        builder.SetInsertPoint(entry);
-        builder.CreateBr(loop);
-        builder.SetInsertPoint(loop);
-        auto* index = builder.CreatePHI(i64, 2, "row");
-        auto* sum = builder.CreatePHI(i64, 2, "sum");
-        auto* kept = builder.CreatePHI(i64, 2, "kept");
-        index->addIncoming(zero, entry);
-        sum->addIncoming(initial, entry);
-        kept->addIncoming(zero, entry);
-        builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
-        builder.SetInsertPoint(body);
-        auto* key =
-            builder.CreateLoad(i64, builder.CreateGEP(i64, keys, index));
-        auto* pass = Comparison(builder, op, key, constant);
-        if (pass == nullptr) {
-          return false;
-        }
-        const auto project = [&] {
-          auto* value =
-              builder.CreateLoad(i64, builder.CreateGEP(i64, payload, index));
-          return builder.CreateAdd(builder.CreateMul(value, multiplier),
-                                   addend);
-        };
-        llvm::Value* contribution = nullptr;
-        if (skip_rejected_loads) {
-          auto* accepted = block("accepted");
-          auto* latch = block("latch");
-          builder.CreateCondBr(pass, accepted, latch);
-          builder.SetInsertPoint(accepted);
-          auto* value = project();
-          builder.CreateBr(latch);
-          builder.SetInsertPoint(latch);
-          auto* selected = builder.CreatePHI(i64, 2, "contribution");
-          selected->addIncoming(zero, body);
-          selected->addIncoming(value, accepted);
-          contribution = selected;
-        } else {
-          contribution = builder.CreateSelect(pass, project(), zero);
-        }
-        auto* latch = builder.GetInsertBlock();
-        index->addIncoming(builder.CreateAdd(index, builder.getInt64(1)),
-                           latch);
-        sum->addIncoming(builder.CreateAdd(sum, contribution), latch);
-        kept->addIncoming(
-            builder.CreateAdd(kept, builder.CreateZExt(pass, i64)), latch);
-        builder.CreateBr(loop);
-        builder.SetInsertPoint(exit);
-        builder.CreateStore(kept, output_count);
-        builder.CreateRet(sum);
-        return true;
+      "tinylamb_filter_project_sum", &Impl::filter_project_sum,
+      [pr = *pred, skip_rejected_loads](IrUnit& u) {
+        auto* fn = u.CreateFn(
+            u.i64, {u.ptr, u.ptr, u.i64, u.i64, u.i64, u.i64, u.i64, u.ptr},
+            "tinylamb_filter_project_sum", LFn::ExternalLinkage, {7});
+        u.Entry(fn);
+        Val* z = u.I64(0);
+        auto res = u.ForLoop(
+            fn, z, fn->getArg(2), u.I64(1), {fn->getArg(6), z}, nullptr, "fps",
+            [&](Val* i, const auto& acc) -> vector<Val*> {
+              Val* pass = u.b.CreateICmp(pr, u.LoadAt(u.i64, fn->getArg(0), i),
+                                         fn->getArg(3));
+              auto proj = [&] {
+                return u.Add(
+                    u.Mul(u.LoadAt(u.i64, fn->getArg(1), i), fn->getArg(4)),
+                    fn->getArg(5));
+              };
+              Val* c = skip_rejected_loads
+                           ? u.IfElse(pass, "acc", proj, [&] { return z; })
+                           : u.Sel(pass, proj(), z);
+              return {u.Add(acc[0], c), u.Add(acc[1], u.Z64(pass))};
+            });
+        u.Store(res[1], fn->getArg(7));
+        u.b.CreateRet(res[0]);
       });
-  return impl ? std::optional<JitInt64Kernels>(JitInt64Kernels(std::move(impl)))
-              : std::nullopt;
-#endif
+  return p ? std::optional(JitInt64Kernels(std::move(p))) : std::nullopt;
 }
 
-// Lean model: TinylambOpt.FilterHashProbe. The native and generated loops use
-// the same hash constants and stop linear probing on the same empty slot.
+// Lean model: TinylambOpt.FilterHashProbe.
 std::optional<JitInt64Kernels> JitInt64Kernels::CompileFilterHashProbe(
     BinaryOperation op) {
-#ifndef TINYLAMB_HAS_LLVM
-  (void)op;
-  return std::nullopt;
-#else
+  const auto pred = CmpPred(op);
   if (sizeof(size_t) != sizeof(uint64_t) ||
-      std::endian::native != std::endian::little || !IsComparison(op)) {
+      std::endian::native != std::endian::little || !pred) {
     return std::nullopt;
   }
-  auto impl = CompileInt64Kernel(
-      {.kind = 5, .op = static_cast<uint8_t>(op), .flag = 0},
-      "filter_hash_probe", "tinylamb_filter_hash_probe",
-      [op](llvm::LLVMContext& context, llvm::Module& mod,
-           llvm::IRBuilder<>& builder) {
-        auto* i64 = builder.getInt64Ty();
-        auto* ptr = builder.getPtrTy();
-        auto* type = llvm::FunctionType::get(
-            i64, {ptr, ptr, i64, i64, ptr, ptr, i64, ptr, ptr, ptr}, false);
-        auto* function =
-            llvm::Function::Create(type, llvm::Function::ExternalLinkage,
-                                   "tinylamb_filter_hash_probe", mod);
-        auto* filter = function->getArg(0);
-        auto* keys = function->getArg(1);
-        auto* count = function->getArg(2);
-        auto* constant = function->getArg(3);
-        auto* heads = function->getArg(4);
-        auto* slot_keys = function->getArg(5);
-        auto* mask = function->getArg(6);
-        auto* cursor = function->getArg(7);
-        auto* output_row = function->getArg(8);
-        auto* accepted = function->getArg(9);
-
-        const auto block = [&](const char* name) {
-          return llvm::BasicBlock::Create(context, name, function);
-        };
-        auto* entry = block("entry");
-        auto* loop = block("mask_loop");
-        auto* refill = block("refill");
-        auto* test_width = block("test_width");
-        auto* compare_vector = block("compare_vector");
-        auto* compare_tail = block("compare_tail");
-        auto* hash_key = block("hash");
-        auto* slot_loop = block("slot_loop");
-        auto* test_key = block("test_key");
-        auto* collision = block("collision");
-        auto* done = block("done");
-        auto* one = builder.getInt64(1);
-        auto* width = builder.getInt64(8);
-        auto* empty = builder.getInt64(UINT64_MAX);
-        auto* zero = builder.getInt64(0);
-        const auto load = [&](llvm::Value* base, llvm::Value* offset) {
-          return builder.CreateLoad(i64, builder.CreateGEP(i64, base, offset));
-        };
-
-        builder.SetInsertPoint(entry);
-        auto* packed = builder.CreateLoad(i64, cursor);
-        auto* begin_block = builder.CreateLShr(packed, 8);
-        auto* begin_mask = builder.CreateAnd(packed, builder.getInt64(255));
-        builder.CreateBr(loop);
-        builder.SetInsertPoint(loop);
-        auto* block_end = builder.CreatePHI(i64, 4, "block_end");
-        auto* pending = builder.CreatePHI(i64, 4, "pending");
-        auto* kept = builder.CreatePHI(i64, 4, "kept");
-        block_end->addIncoming(begin_block, entry);
-        pending->addIncoming(begin_mask, entry);
-        kept->addIncoming(zero, entry);
-        builder.CreateCondBr(builder.CreateICmpNE(pending, zero), hash_key,
-                             refill);
-
-        builder.SetInsertPoint(refill);
-        builder.CreateCondBr(builder.CreateICmpULT(block_end, count),
-                             test_width, done);
-        builder.SetInsertPoint(test_width);
-        builder.CreateCondBr(
-            builder.CreateICmpUGE(builder.CreateSub(count, block_end), width),
-            compare_vector, compare_tail);
-        builder.SetInsertPoint(compare_vector);
-        auto* vector_type = llvm::FixedVectorType::get(i64, 8);
-        auto* vector = builder.CreateAlignedLoad(
-            vector_type, builder.CreateGEP(i64, filter, block_end),
-            llvm::Align(8));
-        auto* passes = Comparison(builder, op, vector,
-                                  builder.CreateVectorSplat(8, constant));
-        if (passes == nullptr) {
-          return false;
-        }
-        auto* bits = builder.CreateBitCast(passes, builder.getInt8Ty());
-        block_end->addIncoming(builder.CreateAdd(block_end, width),
-                               compare_vector);
-        pending->addIncoming(builder.CreateZExt(bits, i64), compare_vector);
-        kept->addIncoming(kept, compare_vector);
-        builder.CreateBr(loop);
-
-        builder.SetInsertPoint(compare_tail);
-        auto* pass = Comparison(builder, op, load(filter, block_end), constant);
-        if (pass == nullptr) {
-          return false;
-        }
-        block_end->addIncoming(builder.CreateAdd(block_end, one), compare_tail);
-        pending->addIncoming(
-            builder.CreateSelect(pass, builder.getInt64(128), zero),
-            compare_tail);
-        kept->addIncoming(kept, compare_tail);
-        builder.CreateBr(loop);
-
-        builder.SetInsertPoint(hash_key);
-        auto* cttz = IntrinsicDecl(&mod, llvm::Intrinsic::cttz, {i64});
-        auto* lane = builder.CreateCall(cttz, {pending, builder.getTrue()});
-        auto* row =
-            builder.CreateSub(block_end, builder.CreateSub(width, lane));
-        auto* remaining =
-            builder.CreateAnd(pending, builder.CreateSub(pending, one));
-        auto* after_kept = builder.CreateAdd(kept, one);
-        auto* key = load(keys, row);
-        llvm::Value* hash =
-            builder.CreateMul(key, builder.getInt64(kJoinHashMultiplier1));
-        hash =
-            builder.CreateXor(hash, builder.CreateLShr(hash, kJoinHashShift1));
-        hash = builder.CreateMul(hash, builder.getInt64(kJoinHashMultiplier2));
-        hash =
-            builder.CreateXor(hash, builder.CreateLShr(hash, kJoinHashShift2));
-        auto* home = builder.CreateAnd(hash, mask);
-        builder.CreateBr(slot_loop);
-
-        builder.SetInsertPoint(slot_loop);
-        auto* slot = builder.CreatePHI(i64, 2, "slot");
-        slot->addIncoming(home, hash_key);
-        auto* head = load(heads, slot);
-        block_end->addIncoming(block_end, slot_loop);
-        pending->addIncoming(remaining, slot_loop);
-        kept->addIncoming(after_kept, slot_loop);
-        builder.CreateCondBr(builder.CreateICmpEQ(head, empty), loop, test_key);
-        builder.SetInsertPoint(test_key);
-        builder.CreateCondBr(builder.CreateICmpEQ(load(slot_keys, slot), key),
-                             done, collision);
-        builder.SetInsertPoint(collision);
-        slot->addIncoming(builder.CreateAnd(builder.CreateAdd(slot, one), mask),
-                          collision);
-        builder.CreateBr(slot_loop);
-
-        builder.SetInsertPoint(done);
-        auto* result = builder.CreatePHI(i64, 2);
-        auto* result_row = builder.CreatePHI(i64, 2);
-        auto* result_mask = builder.CreatePHI(i64, 2);
-        auto* selected = builder.CreatePHI(i64, 2);
-        result->addIncoming(empty, refill);
-        result->addIncoming(head, test_key);
-        result_row->addIncoming(count, refill);
-        result_row->addIncoming(row, test_key);
-        result_mask->addIncoming(zero, refill);
-        result_mask->addIncoming(remaining, test_key);
-        selected->addIncoming(kept, refill);
-        selected->addIncoming(after_kept, test_key);
-        builder.CreateStore(
-            builder.CreateOr(builder.CreateShl(block_end, 8), result_mask),
-            cursor);
-        builder.CreateStore(result_row, output_row);
-        builder.CreateStore(selected, accepted);
-        builder.CreateRet(result);
-        return true;
-      });
-  return impl ? std::optional<JitInt64Kernels>(JitInt64Kernels(std::move(impl)))
-              : std::nullopt;
-#endif
+  auto p = CompileInt64Kernel(
+      KKey(5, static_cast<uint8_t>(op)), "filter_hash_probe",
+      "tinylamb_filter_hash_probe", &Impl::filter_hash_probe,
+      [pr = *pred](IrUnit& u) { BuildFilterHashProbe(u, pr); });
+  return p ? std::optional(JitInt64Kernels(std::move(p))) : std::nullopt;
 }
+#endif  // TINYLAMB_HAS_LLVM
 
-std::optional<JitInt64Kernels> JitInt64Kernels::CompileProjectionChecked() {
-#ifndef TINYLAMB_HAS_LLVM
-  return std::nullopt;
-#else
-  auto impl = CompileInt64Kernel(
-      {.kind = 6, .op = 0, .flag = 0}, "tinylamb_project_checked",
-      "tinylamb_project_checked",
-      [](llvm::LLVMContext& ctx, llvm::Module& mod, llvm::IRBuilder<>& b) {
-        llvm::Type* i64 = b.getInt64Ty();
-        llvm::Type* i8 = b.getInt8Ty();
-        auto* ptr = llvm::PointerType::getUnqual(ctx);
-        auto* fn = CreateNoAliasFn(mod, b.getVoidTy(),
-                                   {ptr, ptr, i64, i64, i64, ptr, ptr},
-                                   "tinylamb_project_checked", {0, 1, 5, 6});
-        auto* arg = fn->arg_begin();
-        llvm::Value* input = arg++;
-        llvm::Value* output = arg++;
-        llvm::Value* count = arg++;
-        llvm::Value* multiplier = arg++;
-        llvm::Value* addend = arg++;
-        llvm::Value* mul_ovf_out = arg++;
-        llvm::Value* add_ovf_out = arg++;
-        auto* smul =
-            IntrinsicDecl(&mod, llvm::Intrinsic::smul_with_overflow, {i64});
-        auto* sadd =
-            IntrinsicDecl(&mod, llvm::Intrinsic::sadd_with_overflow, {i64});
-        std::vector<llvm::PHINode*> phis;
-        EmitIndexedInt64Loop(
-            ctx, b, fn, count, {b.getFalse(), b.getFalse()}, &phis,
-            [&](llvm::Value* idx, const std::vector<llvm::PHINode*>& acc,
-                std::vector<llvm::Value*>* next_acc) {
-              auto* v = b.CreateLoad(i64, b.CreateGEP(i64, input, idx));
-              auto* mp = b.CreateCall(smul, {v, multiplier});
-              auto* ap =
-                  b.CreateCall(sadd, {b.CreateExtractValue(mp, 0), addend});
-              b.CreateStore(b.CreateExtractValue(ap, 0),
-                            b.CreateGEP(i64, output, idx));
-              next_acc->push_back(
-                  b.CreateOr(acc[0], b.CreateExtractValue(mp, 1)));
-              next_acc->push_back(
-                  b.CreateOr(acc[1], b.CreateExtractValue(ap, 1)));
-              return true;
-            });
-        b.CreateStore(b.CreateZExt(phis[0], i8), mul_ovf_out);
-        b.CreateStore(b.CreateZExt(phis[1], i8), add_ovf_out);
-        b.CreateRetVoid();
-        return true;
-      });
-  return impl ? std::optional<JitInt64Kernels>(JitInt64Kernels(std::move(impl)))
-              : std::nullopt;
-#endif
-}
-
-std::optional<JitInt64Kernels> JitInt64Kernels::CompileSumChecked() {
-#ifndef TINYLAMB_HAS_LLVM
-  return std::nullopt;
-#else
-  auto impl = CompileInt64Kernel(
-      {.kind = 7, .op = 0, .flag = 0}, "tinylamb_sum_checked",
-      "tinylamb_sum_checked",
-      [](llvm::LLVMContext& ctx, llvm::Module& mod, llvm::IRBuilder<>& b) {
-        llvm::Type* i64 = b.getInt64Ty();
-        llvm::Type* i8 = b.getInt8Ty();
-        auto* ptr = llvm::PointerType::getUnqual(ctx);
-        auto* fn = CreateNoAliasFn(mod, i64, {ptr, i64, ptr},
-                                   "tinylamb_sum_checked", {0, 2});
-        auto* arg = fn->arg_begin();
-        llvm::Value* input = arg++;
-        llvm::Value* count = arg++;
-        llvm::Value* ovf_out = arg++;
-        auto* sadd =
-            IntrinsicDecl(&mod, llvm::Intrinsic::sadd_with_overflow, {i64});
-        std::vector<llvm::PHINode*> phis;
-        EmitIndexedInt64Loop(
-            ctx, b, fn, count, {b.getInt64(0), b.getFalse()}, &phis,
-            [&](llvm::Value* idx, const std::vector<llvm::PHINode*>& acc,
-                std::vector<llvm::Value*>* next_acc) {
-              auto* v = b.CreateLoad(i64, b.CreateGEP(i64, input, idx));
-              auto* pair = b.CreateCall(sadd, {acc[0], v});
-              next_acc->push_back(b.CreateExtractValue(pair, 0));
-              next_acc->push_back(
-                  b.CreateOr(acc[1], b.CreateExtractValue(pair, 1)));
-              return true;
-            });
-        b.CreateStore(b.CreateZExt(phis[1], i8), ovf_out);
-        b.CreateRet(phis[0]);
-        return true;
-      });
-  return impl ? std::optional<JitInt64Kernels>(JitInt64Kernels(std::move(impl)))
-              : std::nullopt;
-#endif
-}
-
-// Clang's function-type sanitizer probes eight bytes BEFORE an indirect-call
-// target for its type header. ORC machine code has no Clang UBSan header and
-// can start at the first byte of an executable mapping: that probe itself
-// faults before entering the kernel. Disable only this header-based check at
-// the foreign-code boundaries; address/other undefined-behavior checks and
-// the checked-kernel overflow contract remain enabled.
+// ORC machine code lacks Clang UBSan's function-type header before entry.
 #ifdef __clang__
 #define TINYLAMB_JIT_CALL_BOUNDARY __attribute__((no_sanitize("function")))
 #else
 #define TINYLAMB_JIT_CALL_BOUNDARY
 #endif
 
+namespace {
+template <typename Fn, typename... Args>
+TINYLAMB_JIT_CALL_BOUNDARY decltype(auto) CallJit(Fn fn, Args&&... args) {
+  return fn(std::forward<Args>(args)...);
+}
+}  // namespace
+
 TINYLAMB_JIT_CALL_BOUNDARY
 void JitInt64Kernels::Filter(const int64_t* input, uint8_t* output,
                              size_t count, int64_t constant) const {
-  if (impl_ == nullptr || impl_->filter == nullptr) {
-    CHECK_MSG(false, "not a filter kernel");
-  }
+  CHECK_MSG(impl_ && impl_->filter, "not a filter kernel");
   impl_->filter(input, output, static_cast<uint64_t>(count), constant);
 }
 TINYLAMB_JIT_CALL_BOUNDARY
 void JitInt64Kernels::Project(const int64_t* input, int64_t* output,
                               size_t count, int64_t multiplier,
                               int64_t addend) const {
-  if (impl_ == nullptr || impl_->projection == nullptr) {
-    CHECK_MSG(false, "not a projection kernel");
-  }
+  CHECK_MSG(impl_ && impl_->projection, "not a projection kernel");
   impl_->projection(input, output, static_cast<uint64_t>(count), multiplier,
                     addend);
 }
 TINYLAMB_JIT_CALL_BOUNDARY
 int64_t JitInt64Kernels::Sum(const int64_t* input, size_t count) const {
-  if (impl_ == nullptr || impl_->sum == nullptr) {
-    CHECK_MSG(false, "not a sum kernel");
-  }
+  CHECK_MSG(impl_ && impl_->sum, "not a sum kernel");
   return impl_->sum(input, static_cast<uint64_t>(count));
 }
 TINYLAMB_JIT_CALL_BOUNDARY
 int64_t JitInt64Kernels::MaskedSum(const int64_t* input, const uint8_t* nulls,
                                    size_t count) const {
-  if (impl_ == nullptr || impl_->masked_sum == nullptr) {
-    CHECK_MSG(false, "not a masked sum kernel");
-  }
+  CHECK_MSG(impl_ && impl_->masked_sum, "not a masked sum kernel");
   return impl_->masked_sum(input, nulls, static_cast<uint64_t>(count));
 }
 TINYLAMB_JIT_CALL_BOUNDARY
@@ -1312,218 +936,200 @@ void JitInt64Kernels::ProjectChecked(const int64_t* input, int64_t* output,
                                      size_t count, int64_t multiplier,
                                      int64_t addend, bool* multiply_overflowed,
                                      bool* add_overflowed) const {
-  if (impl_ == nullptr || impl_->projection_checked == nullptr) {
-    CHECK_MSG(false, "not a checked projection kernel");
-  }
-  uint8_t mul_of = 0;
-  uint8_t add_of = 0;
+  CHECK_MSG(impl_ && impl_->projection_checked,
+            "not a checked projection kernel");
+  uint8_t mo = 0, ao = 0;
   impl_->projection_checked(input, output, static_cast<uint64_t>(count),
-                            multiplier, addend, &mul_of, &add_of);
-  if (multiply_overflowed != nullptr) {
-    *multiply_overflowed = mul_of != 0;
-  }
-  if (add_overflowed != nullptr) {
-    *add_overflowed = add_of != 0;
-  }
+                            multiplier, addend, &mo, &ao);
+  SetOpt(multiply_overflowed, mo != 0);
+  SetOpt(add_overflowed, ao != 0);
 }
 TINYLAMB_JIT_CALL_BOUNDARY
 int64_t JitInt64Kernels::SumChecked(const int64_t* input, size_t count,
                                     bool* overflowed) const {
-  if (impl_ == nullptr || impl_->sum_checked == nullptr) {
-    CHECK_MSG(false, "not a checked sum kernel");
-  }
+  CHECK_MSG(impl_ && impl_->sum_checked, "not a checked sum kernel");
   uint8_t of = 0;
   const int64_t total =
       impl_->sum_checked(input, static_cast<uint64_t>(count), &of);
-  if (overflowed != nullptr) {
-    *overflowed = of != 0;
-  }
+  SetOpt(overflowed, of != 0);
   return total;
 }
-
 double JitInt64Kernels::CompileMilliseconds() const {
   return impl_ ? impl_->compile_ms : 0.0;
 }
 
-// ============================================================================
-// Proof-backed General Branchless Bytecode JIT (`JitBranchlessProgram`)
-// ============================================================================
-
+// Proof-backed General Branchless Bytecode JIT (`JitBranchlessProgram`).
 namespace {
 
 constexpr size_t kMaxJitReferencedColumns = 32;
 constexpr size_t kZeroNullSliceRows = 4096;
-alignas(64) constexpr std::array<uint8_t, kZeroNullSliceRows> kZeroNullSlice{};
+alignas(64) constexpr array<uint8_t, kZeroNullSliceRows> kZeroNullSlice{};
 constexpr int64_t kDummyDictZero = 0;
-
 alignas(64) std::atomic<size_t> g_fast_compose_stencil_hits{0};
 alignas(64) std::atomic<size_t> g_fast_compose_stencil_misses{0};
 
 struct ValidatedProgram {
   static constexpr size_t kUnreached = std::numeric_limits<size_t>::max();
-
-  std::vector<BytecodeInstruction> instructions;
-  std::vector<Value> constants;
-  std::vector<Int64RangeSpec> int64_ranges;
-  std::vector<ReciprocalDivModSpec> reciprocals;
-  std::vector<uint16_t> referenced_columns;
-  std::vector<JitColumnEncodingSpec> column_encodings;
-  std::vector<uint16_t> inst_dense_col;
-  std::vector<size_t> depths;
-  bool has_fallible_ops{false};
-  bool use_const_pool{false};
-  std::vector<uint32_t> inst_const_slot;
-  std::vector<int64_t> bound_consts;
+  vector<BytecodeInstruction> instructions;
+  vector<Value> constants;
+  vector<Int64RangeSpec> int64_ranges;
+  vector<ReciprocalDivModSpec> reciprocals;
+  vector<uint16_t> referenced_columns, inst_dense_col;
+  vector<EncSpec> column_encodings;
+  vector<size_t> depths;
+  bool has_fallible_ops{false}, use_const_pool{false};
+  vector<uint32_t> inst_const_slot;
+  vector<int64_t> bound_consts;
   std::string cache_key;
 };
 
-bool ResolveColumnEncodings(
-    std::span<const uint16_t> referenced_columns,
-    std::span<const JitColumnEncodingSpec> schema_encodings,
-    std::vector<JitColumnEncodingSpec>* out_encodings) {
-  out_encodings->reserve(referenced_columns.size());
-  for (uint16_t col_idx : referenced_columns) {
-    JitColumnEncodingSpec spec{};
-    if (!schema_encodings.empty()) {
-      spec = schema_encodings[col_idx];
+bool ResolveColumnEncodings(span<const uint16_t> refs,
+                            span<const EncSpec> schema_encs,
+                            vector<EncSpec>* out) {
+  out->reserve(refs.size());
+  for (uint16_t col : refs) {
+    EncSpec s = schema_encs.empty() ? EncSpec{} : schema_encs[col];
+    if (s.encoding == Enc::kFlat || s.encoding == Enc::kConstant) {
+      s.bit_width = 64;
+    } else if (!IsBitPacked(s.encoding) || s.bit_width > 64) {
+      return false;
     }
-    switch (spec.encoding) {
-      case JitColumnEncoding::kFlat:
-      case JitColumnEncoding::kConstant:
-        spec.bit_width = 64;
-        break;
-      case JitColumnEncoding::kForBitPack:
-      case JitColumnEncoding::kDictInt64:
-        if (spec.bit_width > 64) {
-          return false;
-        }
-        break;
-      default:
-        return false;
-    }
-    out_encodings->push_back(spec);
+    out->push_back(s);
   }
   return true;
 }
 
-void AppendColumnEncodingsKey(size_t col_count,
-                              std::span<const JitColumnEncodingSpec> encodings,
+void AppendColumnEncodingsKey(size_t col_count, span<const EncSpec> encs,
                               std::string* key) {
-  key->append("cols=");
-  key->append(std::to_string(col_count));
-  key->append(";enc=");
-  for (size_t u = 0; u < encodings.size(); ++u) {
-    if (u > 0) {
+  key->append("cols=" + std::to_string(col_count) + ";enc=");
+  for (size_t i = 0; i < encs.size(); ++i) {
+    if (i > 0) {
       key->push_back(',');
     }
-    const JitColumnEncodingSpec& es = encodings[u];
-    key->append(std::to_string(static_cast<uint32_t>(es.encoding)));
-    key->push_back(':');
-    key->append(std::to_string(static_cast<uint32_t>(es.bit_width)));
-    key->push_back(':');
-    key->push_back(es.has_nulls ? '1' : '0');
+    key->append(std::to_string(static_cast<uint32_t>(encs[i].encoding)) + ":" +
+                std::to_string(encs[i].bit_width) + ":" +
+                (encs[i].has_nulls ? '1' : '0'));
   }
 }
 
 void AppendProgramInstructionsKey(const ValidatedProgram& prog,
-                                  std::span<const uint16_t> col_map,
-                                  ValidatedProgram* bind_target,
-                                  std::string* key) {
-  const size_t n = prog.instructions.size();
-  for (size_t pc = 0; pc < n; ++pc) {
+                                  span<const uint16_t> col_map,
+                                  ValidatedProgram* bind, std::string* key) {
+  using std::to_string;
+  auto add_slot = [&](size_t pc, std::initializer_list<int64_t> vals) {
+    const auto slot = static_cast<uint32_t>(bind->bound_consts.size());
+    bind->inst_const_slot[pc] = slot;
+    bind->bound_consts.insert(bind->bound_consts.end(), vals);
+    key->append("P" + to_string(slot));
+  };
+  for (size_t pc = 0; pc < prog.instructions.size(); ++pc) {
     if (prog.depths[pc] == ValidatedProgram::kUnreached) {
       continue;
     }
-    const BytecodeInstruction& inst = prog.instructions[pc];
-    key->append(std::to_string(pc));
-    key->push_back('@');
-    key->append(std::to_string(static_cast<uint32_t>(inst.opcode)));
-    key->push_back(':');
-    if (inst.opcode == BytecodeOp::kLoadColumn) {
-      const uint16_t col = col_map.empty() ? prog.inst_dense_col[pc]
-                                           : col_map[prog.inst_dense_col[pc]];
-      key->append(std::to_string(col));
-    } else if (inst.opcode == BytecodeOp::kLoadConstant) {
-      const Value& c = prog.constants[inst.operand];
-      if (c.IsNull()) {
-        key->append("N");
-      } else if (bind_target != nullptr) {
-        const auto slot =
-            static_cast<uint32_t>(bind_target->bound_consts.size());
-        bind_target->inst_const_slot[pc] = slot;
-        bind_target->bound_consts.push_back(c.value.int_value);
-        key->push_back('P');
-        key->append(std::to_string(slot));
-      } else {
-        key->push_back('I');
-        key->append(std::to_string(c.value.int_value));
+    const auto& in = prog.instructions[pc];
+    key->append(to_string(pc) + "@" +
+                to_string(static_cast<uint32_t>(in.opcode)) + ":");
+    switch (in.opcode) {
+      case Op::kLoadColumn:
+        key->append(to_string(col_map.empty()
+                                  ? prog.inst_dense_col[pc]
+                                  : col_map[prog.inst_dense_col[pc]]));
+        break;
+      case Op::kLoadConstant: {
+        const Value& c = prog.constants[in.operand];
+        if (c.IsNull()) {
+          key->push_back('N');
+        } else if (bind != nullptr) {
+          add_slot(pc, {c.value.int_value});
+        } else {
+          key->append("I" + to_string(c.value.int_value));
+        }
+        break;
       }
-    } else if (inst.opcode == BytecodeOp::kInt64InRange) {
-      const Int64RangeSpec& rspec = prog.int64_ranges[inst.operand];
-      key->push_back('R');
-      if (bind_target != nullptr) {
-        const auto slot =
-            static_cast<uint32_t>(bind_target->bound_consts.size());
-        bind_target->inst_const_slot[pc] = slot;
-        bind_target->bound_consts.push_back(rspec.lo);
-        bind_target->bound_consts.push_back(static_cast<int64_t>(
-            static_cast<uint64_t>(rspec.hi) - static_cast<uint64_t>(rspec.lo)));
-        key->push_back('P');
-        key->append(std::to_string(slot));
-      } else {
-        key->append(std::to_string(rspec.lo));
-        key->push_back(',');
-        key->append(std::to_string(rspec.hi));
+      case Op::kInt64InRange: {
+        const auto& r = prog.int64_ranges[in.operand];
+        key->push_back('R');
+        if (bind != nullptr) {
+          add_slot(pc,
+                   {r.lo, static_cast<int64_t>(static_cast<uint64_t>(r.hi) -
+                                               static_cast<uint64_t>(r.lo))});
+        } else {
+          key->append(to_string(r.lo) + "," + to_string(r.hi));
+        }
+        break;
       }
-    } else if (inst.opcode == BytecodeOp::kDivInt64Const ||
-               inst.opcode == BytecodeOp::kModInt64Const) {
-      const ReciprocalDivModSpec& rspec = prog.reciprocals[inst.operand];
-      key->push_back(inst.opcode == BytecodeOp::kDivInt64Const ? 'D' : 'M');
-      if (bind_target != nullptr) {
-        const auto slot =
-            static_cast<uint32_t>(bind_target->bound_consts.size());
-        bind_target->inst_const_slot[pc] = slot;
-        bind_target->bound_consts.push_back(static_cast<int64_t>(rspec.recip));
-        bind_target->bound_consts.push_back(static_cast<int64_t>(rspec.abs_d));
-        bind_target->bound_consts.push_back(rspec.divisor < 0 ? 1 : 0);
-        key->push_back('P');
-        key->append(std::to_string(slot));
-      } else {
-        key->append(std::to_string(rspec.divisor));
+      case Op::kDivInt64Const:
+      case Op::kModInt64Const: {
+        const auto& r = prog.reciprocals[in.operand];
+        key->push_back(in.opcode == Op::kDivInt64Const ? 'D' : 'M');
+        if (bind != nullptr) {
+          add_slot(pc, {static_cast<int64_t>(r.recip),
+                        static_cast<int64_t>(r.abs_d), r.divisor < 0 ? 1 : 0});
+        } else {
+          key->append(to_string(r.divisor));
+        }
+        break;
       }
-    } else if (inst.opcode == BytecodeOp::kBinaryInt64) {
-      key->append(std::to_string(static_cast<uint32_t>(inst.binary)));
-    } else if (inst.opcode == BytecodeOp::kUnaryInt64) {
-      key->append(std::to_string(static_cast<uint32_t>(inst.unary)));
-    } else if (inst.opcode == BytecodeOp::kJump ||
-               inst.opcode == BytecodeOp::kJumpIfNotNull) {
-      key->append(std::to_string(inst.jump_target));
-    } else if (inst.opcode == BytecodeOp::kJumpIfFalse ||
-               inst.opcode == BytecodeOp::kJumpIfTrue) {
-      key->append(std::to_string(inst.jump_target));
-      key->push_back(',');
-      key->append(std::to_string(inst.operand));
-    } else if (inst.opcode == BytecodeOp::kPop ||
-               inst.opcode == BytecodeOp::kDup) {
-      key->append(std::to_string(inst.operand));
+      case Op::kBinaryInt64:
+        key->append(to_string(static_cast<uint32_t>(in.binary)));
+        break;
+      case Op::kUnaryInt64:
+        key->append(to_string(static_cast<uint32_t>(in.unary)));
+        break;
+      case Op::kJump:
+      case Op::kJumpIfNotNull:
+        key->append(to_string(in.jump_target));
+        break;
+      case Op::kJumpIfFalse:
+      case Op::kJumpIfTrue:
+        key->append(to_string(in.jump_target) + "," + to_string(in.operand));
+        break;
+      case Op::kPop:
+      case Op::kDup:
+        key->append(to_string(in.operand));
+        break;
+      default:
+        break;
     }
     key->push_back(';');
   }
 }
 
-// Static Bytecode DAG & Stack-Depth Verifier.
-// Enforces `ValidStackDepths` and `stepInst_forward`, required by the
-// `if_conversion_sound_and_complete` theorem in
-// `lean/TinylambOpt/BranchlessJitCodegen.lean`.
-[[maybe_unused]] std::optional<ValidatedProgram> ValidateForBranchlessJit(
+bool IsSupportedBranchlessBinary(BO op) noexcept {
+  static constexpr array<BO, 15> kOk = {BO::kAdd,
+                                        BO::kSubtract,
+                                        BO::kMultiply,
+                                        BO::kModulo,
+                                        BO::kEquals,
+                                        BO::kNotEquals,
+                                        BO::kLessThan,
+                                        BO::kLessThanEquals,
+                                        BO::kGreaterThan,
+                                        BO::kGreaterThanEquals,
+                                        BO::kIsDistinctFrom,
+                                        BO::kIsNotDistinctFrom,
+                                        BO::kAnd,
+                                        BO::kOr,
+                                        BO::kXor};
+  return std::ranges::find(kOk, op) != kOk.end();
+}
+
+bool IsSupportedBranchlessUnary(UO op) noexcept {
+  static constexpr array<UO, 9> kOk = {
+      UO::kMinus,      UO::kIsNull,    UO::kIsNotNull,
+      UO::kIsTrue,     UO::kIsNotTrue, UO::kIsFalse,
+      UO::kIsNotFalse, UO::kNot,       UO::kBitwiseNot};
+  return std::ranges::find(kOk, op) != kOk.end();
+}
+
+// Static Bytecode DAG & Stack-Depth Verifier (`ValidStackDepths`,
+// `stepInst_forward` in `lean/TinylambOpt/BranchlessJitCodegen.lean`).
+[[maybe_unused]] optional<ValidatedProgram> ValidateForBranchlessJit(
     const BytecodeProgram& program, const Schema& schema,
-    std::span<const JitColumnEncodingSpec> schema_encodings) {
+    span<const EncSpec> schema_encs) {
   if (program.ResultType() != ValueType::kInt64 ||
-      program.Instructions().empty()) {
-    return std::nullopt;
-  }
-  if (!schema_encodings.empty() &&
-      schema_encodings.size() != schema.ColumnCount()) {
+      program.Instructions().empty() ||
+      (!schema_encs.empty() && schema_encs.size() != schema.ColumnCount())) {
     return std::nullopt;
   }
   ValidatedProgram out;
@@ -1538,229 +1144,161 @@ void AppendProgramInstructionsKey(const ValidatedProgram& prog,
 
   std::unordered_map<uint16_t, uint16_t> col_to_dense;
   for (size_t pc = 0; pc < n; ++pc) {
-    const BytecodeInstruction& inst = out.instructions[pc];
-    switch (inst.opcode) {
-      case BytecodeOp::kLoadColumn: {
-        if (inst.operand >= schema.ColumnCount()) {
+    const auto& in = out.instructions[pc];
+    switch (in.opcode) {
+      case Op::kLoadColumn: {
+        if (in.operand >= schema.ColumnCount()) {
           return std::nullopt;
         }
-        const Column& col = schema.GetColumn(inst.operand);
+        const Column& col = schema.GetColumn(in.operand);
         if (col.Type() != ValueType::kInt64 || col.IsUnsigned()) {
           return std::nullopt;
         }
-        auto [it, inserted] = col_to_dense.try_emplace(
-            inst.operand, static_cast<uint16_t>(out.referenced_columns.size()));
-        if (inserted) {
+        auto [it, ins] = col_to_dense.try_emplace(
+            in.operand, static_cast<uint16_t>(out.referenced_columns.size()));
+        if (ins) {
           if (out.referenced_columns.size() >= kMaxJitReferencedColumns) {
             return std::nullopt;
           }
-          out.referenced_columns.push_back(inst.operand);
+          out.referenced_columns.push_back(in.operand);
         }
         out.inst_dense_col[pc] = it->second;
         break;
       }
-      case BytecodeOp::kLoadConstant: {
-        if (inst.operand >= out.constants.size()) {
+      case Op::kLoadConstant: {
+        if (in.operand >= out.constants.size()) {
           return std::nullopt;
         }
-        const Value& c = out.constants[inst.operand];
+        const Value& c = out.constants[in.operand];
         if (!c.IsNull() && (c.type != ValueType::kInt64 || c.IsUnsigned())) {
           return std::nullopt;
         }
         break;
       }
-      case BytecodeOp::kBinaryInt64:
-        switch (inst.binary) {
-          case BinaryOperation::kAdd:
-          case BinaryOperation::kSubtract:
-          case BinaryOperation::kMultiply:
-          case BinaryOperation::kModulo:
-          case BinaryOperation::kEquals:
-          case BinaryOperation::kNotEquals:
-          case BinaryOperation::kLessThan:
-          case BinaryOperation::kLessThanEquals:
-          case BinaryOperation::kGreaterThan:
-          case BinaryOperation::kGreaterThanEquals:
-          case BinaryOperation::kIsDistinctFrom:
-          case BinaryOperation::kIsNotDistinctFrom:
-          case BinaryOperation::kAnd:
-          case BinaryOperation::kOr:
-          case BinaryOperation::kXor:
-            out.has_fallible_ops = true;
-            break;
-          default:
-            return std::nullopt;
+      case Op::kBinaryInt64:
+        if (!IsSupportedBranchlessBinary(in.binary)) {
+          return std::nullopt;
         }
-        break;
-      case BytecodeOp::kUnaryInt64:
-        switch (inst.unary) {
-          case UnaryOperation::kMinus:
-            out.has_fallible_ops = true;
-            break;
-          case UnaryOperation::kIsNull:
-          case UnaryOperation::kIsNotNull:
-          case UnaryOperation::kIsTrue:
-          case UnaryOperation::kIsNotTrue:
-          case UnaryOperation::kIsFalse:
-          case UnaryOperation::kIsNotFalse:
-          case UnaryOperation::kNot:
-          case UnaryOperation::kBitwiseNot:
-            break;
-          default:
-            return std::nullopt;
-        }
-        break;
-      case BytecodeOp::kAbs:
         out.has_fallible_ops = true;
         break;
-      case BytecodeOp::kInt64InRange: {
-        if (inst.operand >= out.int64_ranges.size()) {
+      case Op::kUnaryInt64:
+        if (!IsSupportedBranchlessUnary(in.unary)) {
           return std::nullopt;
         }
-        const Int64RangeSpec& rspec = out.int64_ranges[inst.operand];
-        if (rspec.expected_type != ValueType::kInt64 || rspec.lo > rspec.hi) {
+        out.has_fallible_ops |= (in.unary == UO::kMinus);
+        break;
+      case Op::kAbs:
+        out.has_fallible_ops = true;
+        break;
+      case Op::kInt64InRange:
+        if (in.operand >= out.int64_ranges.size() ||
+            out.int64_ranges[in.operand].expected_type != ValueType::kInt64 ||
+            out.int64_ranges[in.operand].lo > out.int64_ranges[in.operand].hi) {
+          return std::nullopt;
+        }
+        break;
+      case Op::kDivInt64Const:
+      case Op::kModInt64Const: {
+        if (in.operand >= out.reciprocals.size()) {
+          return std::nullopt;
+        }
+        const auto& r = out.reciprocals[in.operand];
+        if (r.abs_d < 2 || r.divisor == 0 || r.divisor == 1 ||
+            r.divisor == -1) {
           return std::nullopt;
         }
         break;
       }
-      case BytecodeOp::kDivInt64Const:
-      case BytecodeOp::kModInt64Const: {
-        if (inst.operand >= out.reciprocals.size()) {
-          return std::nullopt;
-        }
-        const ReciprocalDivModSpec& rspec = out.reciprocals[inst.operand];
-        if (rspec.abs_d < 2 || rspec.divisor == 0 || rspec.divisor == 1 ||
-            rspec.divisor == -1) {
+      case Op::kPop:
+      case Op::kDup:
+        break;
+      case Op::kJump:
+      case Op::kJumpIfFalse:
+      case Op::kJumpIfTrue:
+      case Op::kJumpIfNotNull:
+        out.has_fallible_ops |=
+            (in.opcode == Op::kJumpIfFalse || in.opcode == Op::kJumpIfTrue) &&
+            in.operand != 0;
+        if (in.jump_target < 1 ||
+            pc + static_cast<size_t>(in.jump_target) > n) {
           return std::nullopt;
         }
         break;
-      }
-      case BytecodeOp::kPop:
-      case BytecodeOp::kDup:
-        break;
-      case BytecodeOp::kJump:
-      case BytecodeOp::kJumpIfFalse:
-      case BytecodeOp::kJumpIfTrue:
-      case BytecodeOp::kJumpIfNotNull: {
-        if ((inst.opcode == BytecodeOp::kJumpIfFalse ||
-             inst.opcode == BytecodeOp::kJumpIfTrue) &&
-            inst.operand != 0) {
-          out.has_fallible_ops = true;
-        }
-        if (inst.jump_target < 1) {
-          return std::nullopt;
-        }
-        const size_t target = pc + static_cast<size_t>(inst.jump_target);
-        if (target > n) {
-          return std::nullopt;
-        }
-        break;
-      }
       default:
         return std::nullopt;
     }
   }
 
-  // Forward abstract stack-depth check (`ValidStackDepths` in Lean).
   out.depths.assign(n + 1, ValidatedProgram::kUnreached);
   out.depths[0] = 0;
-  auto propagate = [&](size_t target, size_t depth) -> bool {
-    if (target > n) {
+  auto prop = [&](size_t tgt, size_t d) {
+    if (tgt > n) {
       return false;
     }
-    if (out.depths[target] == ValidatedProgram::kUnreached) {
-      out.depths[target] = depth;
-      return true;
+    if (out.depths[tgt] == ValidatedProgram::kUnreached) {
+      out.depths[tgt] = d;
     }
-    return out.depths[target] == depth;
+    return out.depths[tgt] == d;
   };
-
   for (size_t pc = 0; pc < n; ++pc) {
     const size_t d = out.depths[pc];
     if (d == ValidatedProgram::kUnreached) {
       continue;
     }
-    const BytecodeInstruction& inst = out.instructions[pc];
-    switch (inst.opcode) {
-      case BytecodeOp::kLoadColumn:
-      case BytecodeOp::kLoadConstant:
-        if (!propagate(pc + 1, d + 1)) {
-          return std::nullopt;
-        }
+    const auto& in = out.instructions[pc];
+    const size_t jt = pc + static_cast<size_t>(in.jump_target);
+    bool ok = false;
+    switch (in.opcode) {
+      case Op::kLoadColumn:
+      case Op::kLoadConstant:
+        ok = prop(pc + 1, d + 1);
         break;
-      case BytecodeOp::kBinaryInt64:
-        if (d < 2 || !propagate(pc + 1, d - 1)) {
-          return std::nullopt;
-        }
+      case Op::kBinaryInt64:
+        ok = d >= 2 && prop(pc + 1, d - 1);
         break;
-      case BytecodeOp::kUnaryInt64:
-      case BytecodeOp::kAbs:
-      case BytecodeOp::kInt64InRange:
-      case BytecodeOp::kDivInt64Const:
-      case BytecodeOp::kModInt64Const:
-        if (d < 1 || !propagate(pc + 1, d)) {
-          return std::nullopt;
-        }
+      case Op::kUnaryInt64:
+      case Op::kAbs:
+      case Op::kInt64InRange:
+      case Op::kDivInt64Const:
+      case Op::kModInt64Const:
+        ok = d >= 1 && prop(pc + 1, d);
         break;
-      case BytecodeOp::kPop:
-        if (d <= inst.operand || !propagate(pc + 1, d - 1)) {
-          return std::nullopt;
-        }
+      case Op::kPop:
+      case Op::kDup:
+        ok = d > in.operand &&
+             prop(pc + 1, in.opcode == Op::kPop ? d - 1 : d + 1);
         break;
-      case BytecodeOp::kDup:
-        if (d <= inst.operand || !propagate(pc + 1, d + 1)) {
-          return std::nullopt;
-        }
+      case Op::kJump:
+        ok = prop(jt, d);
         break;
-      case BytecodeOp::kJump: {
-        const size_t target = pc + static_cast<size_t>(inst.jump_target);
-        if (!propagate(target, d)) {
-          return std::nullopt;
-        }
+      case Op::kJumpIfFalse:
+      case Op::kJumpIfTrue:
+      case Op::kJumpIfNotNull:
+        ok = d >= 1 && prop(jt, d) && prop(pc + 1, d);
         break;
-      }
-      case BytecodeOp::kJumpIfFalse:
-      case BytecodeOp::kJumpIfTrue:
-      case BytecodeOp::kJumpIfNotNull: {
-        if (d < 1) {
-          return std::nullopt;
-        }
-        const size_t target = pc + static_cast<size_t>(inst.jump_target);
-        if (!propagate(target, d) || !propagate(pc + 1, d)) {
-          return std::nullopt;
-        }
-        break;
-      }
       default:
-        return std::nullopt;
+        break;
+    }
+    if (!ok) {
+      return std::nullopt;
     }
   }
-  if (out.depths[n] != 1) {
-    return std::nullopt;
-  }
-
-  if (!ResolveColumnEncodings(out.referenced_columns, schema_encodings,
+  if (out.depths[n] != 1 ||
+      !ResolveColumnEncodings(out.referenced_columns, schema_encs,
                               &out.column_encodings)) {
     return std::nullopt;
   }
-
-  // Build deterministic minimal specialization cache key over reachable,
-  // dense-column-normalized bytecode + literal constants + column encodings
-  // so identical shapes across tables/queries share one compiled LLJIT module
-  // while distinct encoding specs never collide.
   // Lean proof:
   //   lean/TinylambOpt/ResearchProofs/JitFrontiers/SpecializationCache/
   //     (Goal_BoundComparison_UnusedScale, Goal_NullPolicy_DeadLiteral,
   //      Goal_BoundComparison_CompileOnce, Goal_BoundComparison_Substitute)
-  std::string key;
-  key.reserve((n * 12) + (out.column_encodings.size() * 8) + 48);
-  key.append(out.use_const_pool ? "fc=1;" : "fc=0;");
+  out.cache_key.reserve((n * 12) + (out.column_encodings.size() * 8) + 48);
+  out.cache_key.append(out.use_const_pool ? "fc=1;" : "fc=0;");
   AppendColumnEncodingsKey(out.referenced_columns.size(), out.column_encodings,
-                           &key);
-  key.push_back(';');
+                           &out.cache_key);
+  out.cache_key.push_back(';');
   AppendProgramInstructionsKey(out, {}, out.use_const_pool ? &out : nullptr,
-                               &key);
-  out.cache_key = std::move(key);
+                               &out.cache_key);
   return out;
 }
 
@@ -1769,45 +1307,38 @@ void AppendProgramInstructionsKey(const ValidatedProgram& prog,
 //   (`zonemap_interval_mul_4corners_sound`,
 //    `zonemap_interval_add_sub_abs_neg_sound`)
 struct AbstractSlot {
-  bool may_be_nonnull{false};
-  bool may_be_null{true};
-  int64_t lo{0};
-  int64_t hi{0};
+  bool may_be_nonnull{false}, may_be_null{true};
+  int64_t lo{0}, hi{0};
+  constexpr AbstractSlot() = default;
+  constexpr AbstractSlot(bool nn, bool nl, int64_t l, int64_t h) noexcept
+      : may_be_nonnull(nn), may_be_null(nl), lo(l), hi(h) {}
+  static AbstractSlot Null() noexcept { return {}; }
+  static AbstractSlot Const(int64_t v, bool nl = false) noexcept {
+    return {true, nl, v, v};
+  }
+  static AbstractSlot Range(bool nl, int64_t l, int64_t h) noexcept {
+    return {true, nl, l, h};
+  }
+  static AbstractSlot Bool(bool t, bool f, bool nl = false) noexcept {
+    return {true, nl, t ? 1 : 0, f ? 0 : 1};
+  }
 };
 
 struct AbstractEdge {
   size_t target{0};
-  bool may_be_active{false};
-  std::vector<AbstractSlot> stk;
+  vector<AbstractSlot> stk;
 };
 
 AbstractSlot MergeAbstractSlot(const AbstractSlot& a, const AbstractSlot& b) {
   if (!a.may_be_nonnull && !b.may_be_nonnull) {
-    return {.may_be_nonnull = false, .may_be_null = true, .lo = 0, .hi = 0};
+    return AbstractSlot::Null();
   }
-  if (!a.may_be_nonnull) {
-    return {.may_be_nonnull = true,
-            .may_be_null = a.may_be_null || b.may_be_null,
-            .lo = b.lo,
-            .hi = b.hi};
+  const bool nl = a.may_be_null || b.may_be_null;
+  if (!a.may_be_nonnull || !b.may_be_nonnull) {
+    const AbstractSlot& x = a.may_be_nonnull ? a : b;
+    return AbstractSlot::Range(nl, x.lo, x.hi);
   }
-  if (!b.may_be_nonnull) {
-    return {.may_be_nonnull = true,
-            .may_be_null = a.may_be_null || b.may_be_null,
-            .lo = a.lo,
-            .hi = a.hi};
-  }
-  return {.may_be_nonnull = true,
-          .may_be_null = a.may_be_null || b.may_be_null,
-          .lo = std::min(a.lo, b.lo),
-          .hi = std::max(a.hi, b.hi)};
-}
-
-bool FitsI64(platform::Int128 v) noexcept {
-  return v >= static_cast<platform::Int128>(
-                  std::numeric_limits<int64_t>::min()) &&
-         v <=
-             static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
+  return AbstractSlot::Range(nl, std::min(a.lo, b.lo), std::max(a.hi, b.hi));
 }
 
 }  // namespace
@@ -1819,33 +1350,29 @@ struct JitBranchlessProgram::Impl {
     const int64_t* dict_ptr{nullptr};
     int64_t base_or_dict_size{0};
   };
-  static_assert(sizeof(CompiledColDesc) == 32);
-  static_assert(offsetof(CompiledColDesc, data_ptr) == 0);
-  static_assert(offsetof(CompiledColDesc, nulls_ptr) == 8);
-  static_assert(offsetof(CompiledColDesc, dict_ptr) == 16);
-  static_assert(offsetof(CompiledColDesc, base_or_dict_size) == 24);
+  static_assert(sizeof(CompiledColDesc) == 32 &&
+                offsetof(CompiledColDesc, data_ptr) == 0 &&
+                offsetof(CompiledColDesc, nulls_ptr) == 8 &&
+                offsetof(CompiledColDesc, dict_ptr) == 16 &&
+                offsetof(CompiledColDesc, base_or_dict_size) == 24);
 
-  using EvalFn = void (*)(const CompiledColDesc* cols, uint64_t count,
-                          const int64_t* const_pool, int64_t* out_values,
-                          uint8_t* out_nulls, uint8_t* out_any_null,
-                          uint8_t* out_any_err);
-  using FilterFn = void (*)(const CompiledColDesc* cols, uint64_t count,
-                            const int64_t* const_pool, uint8_t* out_keep,
-                            uint8_t* out_any_err);
+  using EvalFn = void (*)(const CompiledColDesc*, uint64_t, const int64_t*,
+                          int64_t*, uint8_t*, uint8_t*, uint8_t*);
+  using FilterFn = void (*)(const CompiledColDesc*, uint64_t, const int64_t*,
+                            uint8_t*, uint8_t*);
 
-  static constexpr size_t VariantIndex(bool nullable_cols, bool filter_only,
-                                       bool checked,
-                                       bool has_fallible_ops) noexcept {
-    const size_t unchecked_bit = (!checked && has_fallible_ops) ? 4U : 0U;
-    return (nullable_cols ? 1U : 0U) | (filter_only ? 2U : 0U) | unchecked_bit;
+  static constexpr size_t VariantIndex(bool nullable, bool filter_only,
+                                       bool checked, bool fallible) noexcept {
+    return (nullable ? 1U : 0U) | (filter_only ? 2U : 0U) |
+           ((!checked && fallible) ? 4U : 0U);
   }
 
   ValidatedProgram spec;
-  std::array<std::atomic<void*>, 8> variant_fns_{};
+  array<std::atomic<void*>, 8> variant_fns_{};
 #ifdef TINYLAMB_HAS_LLVM
-  std::array<std::shared_ptr<const jit_detail::CompiledModuleHandle>, 8>
+  array<std::shared_ptr<const jit_detail::CompiledModuleHandle>, 8>
       variant_handles_;
-  alignas(64) std::array<std::mutex, 8> variant_mu_;
+  alignas(64) array<std::mutex, 8> variant_mu_;
 #endif
   std::atomic<uint64_t> compile_ns_{0};
   std::atomic<size_t> compiled_variants_{0};
@@ -1859,1022 +1386,590 @@ struct JitBranchlessProgram::Impl {
 namespace {
 
 using BranchlessImplPtr = std::shared_ptr<JitBranchlessProgram::Impl>;
-// Live programs retain their own shared ownership after cache eviction.
-constexpr size_t kMaxBranchlessCacheEntries = 256;
 using BranchlessCache =
     jit_detail::SingleflightJitCache<std::string, BranchlessImplPtr>;
+// Live programs retain shared ownership after cache eviction.
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 BranchlessCache& branchless_program_cache =
-    *new BranchlessCache(kMaxBranchlessCacheEntries, size_t{16} << 20);
+    *new BranchlessCache(256, size_t{16} << 20);
 
 struct SsaLane {
-  llvm::Value* bits{nullptr};     // i64
-  llvm::Value* is_null{nullptr};  // i1
+  Val *bits{nullptr}, *is_null{nullptr};  // i64, i1
+  SsaLane() = default;
+  SsaLane(Val* b, Val* n) noexcept : bits(b), is_null(n) {}
 };
 
 struct SsaCutEdge {
   size_t target{0};
-  llvm::Value* cond{nullptr};  // i1
-  std::vector<SsaLane> stk;    // bottom-to-top (back() is stack top)
+  Val* cond{nullptr};
+  vector<SsaLane> stk;  // bottom-to-top (back() is top)
 };
 
-// Unpacks an unsigned `bit_width`-bit LSB-first code at row `index` from
-// `packed_ptr` without ever reading past `total_bytes =
-// ceil(count*bit_width/8)`.
-llvm::Value* EmitBitUnpackCode(llvm::Module* module, llvm::IRBuilder<>& builder,
-                               llvm::Value* packed_ptr, llvm::Value* index,
-                               llvm::Value* total_bytes,
-                               llvm::Value* last_valid_byte,
-                               uint8_t bit_width) {
-  llvm::Type* i64 = builder.getInt64Ty();
-  llvm::Type* i32 = builder.getInt32Ty();
-  llvm::Type* i16 = builder.getInt16Ty();
-  llvm::Type* i8 = builder.getInt8Ty();
-
-  if (bit_width == 0) {
-    return builder.getInt64(0);
-  }
-  if (bit_width == 8) {
-    llvm::Value* b =
-        builder.CreateLoad(i8, builder.CreateGEP(i8, packed_ptr, index));
-    return builder.CreateZExt(b, i64);
-  }
-  if (bit_width == 16) {
-    auto* ld =
-        builder.CreateLoad(i16, builder.CreateGEP(i16, packed_ptr, index));
-    ld->setAlignment(llvm::Align(1));
-    return builder.CreateZExt(ld, i64);
-  }
-  if (bit_width == 32) {
-    auto* ld =
-        builder.CreateLoad(i32, builder.CreateGEP(i32, packed_ptr, index));
-    ld->setAlignment(llvm::Align(1));
-    return builder.CreateZExt(ld, i64);
-  }
-  if (bit_width == 64) {
-    auto* ld =
-        builder.CreateLoad(i64, builder.CreateGEP(i64, packed_ptr, index));
-    ld->setAlignment(llvm::Align(1));
-    return ld;
-  }
-
-  // Arbitrary 1..63 bit LSB-first bit-packed stream.
-  llvm::Value* bit_pos = builder.CreateMul(index, builder.getInt64(bit_width));
-  llvm::Value* byte_pos = builder.CreateLShr(bit_pos, builder.getInt64(3));
-  llvm::Value* bit_off = builder.CreateAnd(bit_pos, builder.getInt64(7));
-
-  const unsigned max_span = (static_cast<unsigned>(bit_width) + 14U) / 8U;
-  const unsigned lo_bytes = std::min(max_span, 8U);
-  llvm::Value* lo64 = nullptr;
-  for (unsigned b = 0; b < lo_bytes; ++b) {
-    llvm::Value* addr =
-        b == 0 ? byte_pos : builder.CreateAdd(byte_pos, builder.getInt64(b));
-    llvm::Value* safe_addr =
-        b == 0 ? byte_pos
-               : builder.CreateSelect(builder.CreateICmpULT(addr, total_bytes),
-                                      addr, last_valid_byte);
-    llvm::Value* bv = builder.CreateZExt(
-        builder.CreateLoad(i8, builder.CreateGEP(i8, packed_ptr, safe_addr)),
-        i64);
-    if (b == 0) {
-      lo64 = bv;
-    } else {
-      lo64 = builder.CreateOr(
-          lo64, builder.CreateShl(bv, builder.getInt64(uint64_t{b} * 8)));
-    }
-  }
-
-  llvm::Value* shifted = nullptr;
-  if (max_span <= 8U) {
-    shifted = builder.CreateLShr(lo64, bit_off);
-  } else {
-    llvm::Value* addr8 = builder.CreateAdd(byte_pos, builder.getInt64(8));
-    llvm::Value* safe_addr8 = builder.CreateSelect(
-        builder.CreateICmpULT(addr8, total_bytes), addr8, last_valid_byte);
-    llvm::Value* hi8 = builder.CreateZExt(
-        builder.CreateLoad(i8, builder.CreateGEP(i8, packed_ptr, safe_addr8)),
-        i64);
-    llvm::Function* fshr = IntrinsicDecl(module, llvm::Intrinsic::fshr, {i64});
-    shifted = builder.CreateCall(fshr, {hi8, lo64, bit_off});
-  }
-  const uint64_t mask = (uint64_t{1} << bit_width) - 1ULL;
-  return builder.CreateAnd(shifted, builder.getInt64(mask));
-}
-
-// Loads/decodes one column `u` at `index` in-register according to `es`,
-// ORing any `kDictInt64` out-of-bounds error into `*row_err_io`.
-SsaLane EmitLoadCompressedColumn(llvm::Module* module,
-                                 llvm::IRBuilder<>& builder,
-                                 const JitColumnEncodingSpec& es,
-                                 llvm::Value* data_ptr, llvm::Value* dict_ptr,
-                                 llvm::Value* scalar, llvm::Value* null_ptr,
-                                 llvm::Value* total_bytes,
-                                 llvm::Value* last_valid_byte,
-                                 llvm::Value* index, llvm::Value** row_err_io) {
-  llvm::Type* i64 = builder.getInt64Ty();
-  llvm::Type* i8 = builder.getInt8Ty();
-  llvm::Value* is_n = builder.getFalse();
-  if (null_ptr != nullptr) {
-    llvm::Value* nb =
-        builder.CreateLoad(i8, builder.CreateGEP(i8, null_ptr, index));
-    is_n = builder.CreateICmpNE(nb, builder.getInt8(0));
-  }
-  llvm::Value* v = nullptr;
-  switch (es.encoding) {
-    case JitColumnEncoding::kFlat:
-      v = builder.CreateLoad(i64, builder.CreateGEP(i64, data_ptr, index));
-      break;
-    case JitColumnEncoding::kConstant:
-      v = scalar;
-      break;
-    case JitColumnEncoding::kForBitPack: {
-      llvm::Value* code =
-          EmitBitUnpackCode(module, builder, data_ptr, index, total_bytes,
-                            last_valid_byte, es.bit_width);
-      v = es.bit_width == 0 ? scalar : builder.CreateAdd(scalar, code);
-      break;
-    }
-    case JitColumnEncoding::kDictInt64: {
-      llvm::Value* code =
-          EmitBitUnpackCode(module, builder, data_ptr, index, total_bytes,
-                            last_valid_byte, es.bit_width);
-      llvm::Value* in_bounds = builder.CreateICmpULT(code, scalar);
-      llvm::Value* oob = builder.CreateAnd(builder.CreateNot(is_n),
-                                           builder.CreateNot(in_bounds));
-      *row_err_io = builder.CreateOr(*row_err_io, oob);
-      llvm::Value* safe_code =
-          builder.CreateSelect(in_bounds, code, builder.getInt64(0));
-      v = builder.CreateLoad(i64, builder.CreateGEP(i64, dict_ptr, safe_code));
-      break;
-    }
-  }
-  return {.bits = v, .is_null = is_n};
-}
-
-llvm::Value* EmitBranchlessInRange(
-    llvm::IRBuilder<>& builder, const ValidatedProgram& spec, size_t pc,
-    std::span<llvm::Value* const> preloaded_consts, llvm::Value* child_bits) {
-  llvm::Type* i64 = builder.getInt64Ty();
-  llvm::Value* ulo_val = nullptr;
-  llvm::Value* uwidth_val = nullptr;
-  if (spec.use_const_pool && !preloaded_consts.empty()) {
-    const uint32_t slot = spec.inst_const_slot[pc];
-    ulo_val = preloaded_consts[slot];
-    uwidth_val = preloaded_consts[slot + 1];
-  } else {
-    const Int64RangeSpec& rspec =
-        spec.int64_ranges[spec.instructions[pc].operand];
-    const auto ulo = static_cast<uint64_t>(rspec.lo);
-    const uint64_t uwidth = static_cast<uint64_t>(rspec.hi) - ulo;
-    ulo_val = builder.getInt64(ulo);
-    uwidth_val = builder.getInt64(uwidth);
-  }
-  llvm::Value* diff = builder.CreateSub(child_bits, ulo_val);
-  llvm::Value* in_range = builder.CreateICmpULE(diff, uwidth_val);
-  return builder.CreateZExt(in_range, i64);
-}
-
-llvm::Value* EmitBranchlessConstDivMod(
-    llvm::IRBuilder<>& builder, const ValidatedProgram& spec, size_t pc,
-    std::span<llvm::Value* const> preloaded_consts, llvm::Value* i64_zero,
-    llvm::Value* child_bits) {
-  llvm::Type* i64 = builder.getInt64Ty();
-  llvm::Type* i128 = builder.getInt128Ty();
-  const BytecodeInstruction& inst = spec.instructions[pc];
-  llvm::Value* recip128 = nullptr;
-  llvm::Value* abs_d64 = nullptr;
-  llvm::Value* abs_d128 = nullptr;
-  llvm::Value* div_neg_i1 = nullptr;
-  if (spec.use_const_pool && !preloaded_consts.empty()) {
-    const uint32_t slot = spec.inst_const_slot[pc];
-    recip128 = builder.CreateZExt(preloaded_consts[slot], i128);
-    abs_d64 = preloaded_consts[slot + 1];
-    abs_d128 = builder.CreateZExt(abs_d64, i128);
-    div_neg_i1 = builder.CreateICmpNE(preloaded_consts[slot + 2], i64_zero);
-  } else {
-    const ReciprocalDivModSpec& rspec = spec.reciprocals[inst.operand];
-    recip128 = llvm::ConstantInt::get(i128, rspec.recip);
-    abs_d64 = builder.getInt64(rspec.abs_d);
-    abs_d128 = llvm::ConstantInt::get(i128, rspec.abs_d);
-    div_neg_i1 = builder.getInt1(rspec.divisor < 0);
-  }
-  llvm::Value* x_neg = builder.CreateICmpSLT(child_bits, i64_zero);
-  llvm::Value* neg_x = builder.CreateSub(i64_zero, child_bits);
-  llvm::Value* ax = builder.CreateSelect(x_neg, neg_x, child_bits);
-  llvm::Value* ax128 = builder.CreateZExt(ax, i128);
-  llvm::Value* prod = builder.CreateMul(ax128, recip128);
-  llvm::Value* q_est = builder.CreateTrunc(builder.CreateLShr(prod, 64), i64);
-  llvm::Value* over = builder.CreateICmpUGT(
-      builder.CreateMul(builder.CreateZExt(q_est, i128), abs_d128), ax128);
-  llvm::Value* q = builder.CreateSub(q_est, builder.CreateZExt(over, i64));
-  if (inst.opcode == BytecodeOp::kDivInt64Const) {
-    llvm::Value* res_neg = builder.CreateXor(x_neg, div_neg_i1);
-    llvm::Value* neg_q = builder.CreateSub(i64_zero, q);
-    return builder.CreateSelect(res_neg, neg_q, q);
-  }
-  llvm::Value* qd = builder.CreateMul(q, abs_d64);
-  llvm::Value* rem = builder.CreateSub(ax, qd);
-  llvm::Value* neg_r = builder.CreateSub(i64_zero, rem);
-  return builder.CreateSelect(x_neg, neg_r, rem);
-}
-
 struct StageInputArgs {
-  std::vector<llvm::Value*> data_ptrs;
-  std::vector<llvm::Value*> dict_ptrs;
-  std::vector<llvm::Value*> scalars;
-  std::vector<llvm::Value*> null_ptrs;
-  std::vector<llvm::Value*> total_bytes;
-  std::vector<llvm::Value*> last_valid_byte;
+  array<vector<Val*>, 4>
+      slots;  // CompiledColDesc fields: 0 data, 1 null, 2 dict, 3 scalar
+  vector<Val*> total_bytes, last_valid_byte;
 };
 
 struct OverflowIntrinsics {
-  llvm::Function* sadd{nullptr};
-  llvm::Function* ssub{nullptr};
-  llvm::Function* smul{nullptr};
+  LFn *sadd{nullptr}, *ssub{nullptr}, *smul{nullptr};
 };
 
-OverflowIntrinsics GetOverflowIntrinsics(llvm::Module* module, llvm::Type* i64,
-                                         bool enabled) {
+OverflowIntrinsics GetOverflowIntrinsics(IrUnit& u, bool enabled) {
   if (!enabled) {
     return {};
   }
-  return {
-      .sadd = IntrinsicDecl(module, llvm::Intrinsic::sadd_with_overflow, {i64}),
-      .ssub = IntrinsicDecl(module, llvm::Intrinsic::ssub_with_overflow, {i64}),
-      .smul = IntrinsicDecl(module, llvm::Intrinsic::smul_with_overflow, {i64}),
+  return {.sadd = u.Intrinsic(llvm::Intrinsic::sadd_with_overflow, {u.i64}),
+          .ssub = u.Intrinsic(llvm::Intrinsic::ssub_with_overflow, {u.i64}),
+          .smul = u.Intrinsic(llvm::Intrinsic::smul_with_overflow, {u.i64})};
+}
+
+inline bool IsByteAlignedWidth(uint8_t w) noexcept {
+  return w == 8 || w == 16 || w == 32 || w == 64;
+}
+
+// Unpacks an unsigned `w`-bit LSB-first code without reading past `total`.
+Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
+                       uint8_t w) {
+  if (w == 0) {
+    return u.I64(0);
+  }
+  if (IsByteAlignedWidth(w)) {
+    Ty* ty = w == 8 ? u.i8 : (w == 16 ? u.i16 : (w == 32 ? u.i32 : u.i64));
+    Val* v = u.LoadAt(ty, packed, idx, 1);
+    return w == 64 ? v : u.Z64(v);
+  }
+  Val* bp = u.Mul(idx, u.I64(w));
+  Val *byte_pos = u.LShr(bp, u.I64(3)), *bit_off = u.And(bp, u.I64(7));
+  auto load_b = [&](unsigned off) {
+    Val* a = off == 0 ? byte_pos : u.Add(byte_pos, u.I64(off));
+    Val* s = off == 0 ? byte_pos : u.Sel(u.Ult(a, total), a, last);
+    return u.Z64(u.LoadAt(u.i8, packed, s));
   };
+  const unsigned span_b = (static_cast<unsigned>(w) + 14U) / 8U;
+  Val* lo = load_b(0);
+  for (unsigned b = 1; b < std::min(span_b, 8U); ++b) {
+    lo = u.Or(lo, u.Shl(load_b(b), u.I64(uint64_t{b} * 8)));
+  }
+  Val* sh = span_b <= 8U
+                ? u.LShr(lo, bit_off)
+                : u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::fshr, {u.i64}),
+                                 {load_b(8), lo, bit_off});
+  return u.And(sh, u.I64((uint64_t{1} << w) - 1ULL));
 }
 
-llvm::Function* CreateEncodedInnerKernelFn(
-    llvm::Module* module, std::span<const JitColumnEncodingSpec> encodings,
-    bool nullable_cols, llvm::Type* ret_ty, llvm::Type* ptr_ty, llvm::Type* i64,
-    std::span<llvm::Type* const> middle_readonly_params,
-    std::span<llvm::Type* const> out_params, std::string_view outer_name,
-    StageInputArgs* out_in_args, llvm::Value** out_count,
-    std::vector<llvm::Value*>* out_middle_args,
-    std::vector<llvm::Value*>* out_ptrs) {
-  const size_t k = encodings.size();
-  std::vector<llvm::Type*> inner_params;
-  std::vector<unsigned> readonly_indices;
-  inner_params.reserve((k * 4) + 2 + middle_readonly_params.size() +
-                       out_params.size());
-  for (const JitColumnEncodingSpec& es : encodings) {
-    auto push_ro_ptr = [&] {
-      readonly_indices.push_back(static_cast<unsigned>(inner_params.size()));
-      inner_params.push_back(ptr_ty);
-    };
-    switch (es.encoding) {
-      case JitColumnEncoding::kFlat:
-        push_ro_ptr();
-        break;
-      case JitColumnEncoding::kConstant:
-        inner_params.push_back(i64);
-        break;
-      case JitColumnEncoding::kForBitPack:
-        if (es.bit_width > 0) {
-          push_ro_ptr();
-        }
-        inner_params.push_back(i64);
-        break;
-      case JitColumnEncoding::kDictInt64:
-        if (es.bit_width > 0) {
-          push_ro_ptr();
-        }
-        push_ro_ptr();
-        inner_params.push_back(i64);
-        break;
-    }
+SsaLane EmitLoadCompressedColumn(IrUnit& u, const EncSpec& es,
+                                 const StageInputArgs& in, size_t c, Val* idx,
+                                 Val** err_io) {
+  Val *data = in.slots[0][c], *nullp = in.slots[1][c], *dict = in.slots[2][c],
+      *scalar = in.slots[3][c];
+  Val* is_n = nullp != nullptr
+                  ? u.Ne(u.LoadAt(u.i8, nullp, idx), u.b.getInt8(0))
+                  : u.b.getFalse();
+  if (es.encoding == Enc::kFlat) {
+    return {u.LoadAt(u.i64, data, idx), is_n};
   }
-  if (nullable_cols) {
-    for (const JitColumnEncodingSpec& es : encodings) {
-      if (es.has_nulls) {
-        readonly_indices.push_back(static_cast<unsigned>(inner_params.size()));
-        inner_params.push_back(ptr_ty);
-      }
-    }
+  if (es.encoding == Enc::kConstant) {
+    return {scalar, is_n};
   }
-  inner_params.push_back(i64);  // count
-  for (llvm::Type* ty : middle_readonly_params) {
-    readonly_indices.push_back(static_cast<unsigned>(inner_params.size()));
-    inner_params.push_back(ty);
+  Val* code = EmitBitUnpackCode(u, data, idx, in.total_bytes[c],
+                                in.last_valid_byte[c], es.bit_width);
+  if (es.encoding == Enc::kForBitPack) {
+    return {es.bit_width == 0 ? scalar : u.Add(scalar, code), is_n};
   }
-  const size_t first_out_param = inner_params.size();
-  for (llvm::Type* ty : out_params) {
-    inner_params.push_back(ty);
-  }
-
-  auto* inner_fn = llvm::Function::Create(
-      llvm::FunctionType::get(ret_ty, inner_params, false),
-      llvm::Function::InternalLinkage, std::string(outer_name) + "_inner",
-      *module);
-  inner_fn->addFnAttr(llvm::Attribute::NoInline);
-  for (unsigned p : readonly_indices) {
-    inner_fn->addParamAttr(p, llvm::Attribute::ReadOnly);
-  }
-  for (size_t p = first_out_param; p < inner_params.size(); ++p) {
-    inner_fn->addParamAttr(static_cast<unsigned>(p), llvm::Attribute::NoAlias);
-  }
-
-  auto* arg_it = inner_fn->arg_begin();
-  out_in_args->data_ptrs.assign(k, nullptr);
-  out_in_args->dict_ptrs.assign(k, nullptr);
-  out_in_args->scalars.assign(k, nullptr);
-  out_in_args->null_ptrs.assign(k, nullptr);
-  out_in_args->total_bytes.assign(k, nullptr);
-  out_in_args->last_valid_byte.assign(k, nullptr);
-  for (size_t u = 0; u < k; ++u) {
-    const JitColumnEncodingSpec& es = encodings[u];
-    switch (es.encoding) {
-      case JitColumnEncoding::kFlat:
-        out_in_args->data_ptrs[u] = arg_it++;
-        break;
-      case JitColumnEncoding::kConstant:
-        out_in_args->scalars[u] = arg_it++;
-        break;
-      case JitColumnEncoding::kForBitPack:
-        if (es.bit_width > 0) {
-          out_in_args->data_ptrs[u] = arg_it++;
-        }
-        out_in_args->scalars[u] = arg_it++;
-        break;
-      case JitColumnEncoding::kDictInt64:
-        if (es.bit_width > 0) {
-          out_in_args->data_ptrs[u] = arg_it++;
-        }
-        out_in_args->dict_ptrs[u] = arg_it++;
-        out_in_args->scalars[u] = arg_it++;
-        break;
-    }
-  }
-  if (nullable_cols) {
-    for (size_t u = 0; u < k; ++u) {
-      if (encodings[u].has_nulls) {
-        out_in_args->null_ptrs[u] = arg_it++;
-      }
-    }
-  }
-  *out_count = arg_it++;
-  if (out_middle_args != nullptr) {
-    out_middle_args->clear();
-    for (size_t i = 0; i < middle_readonly_params.size(); ++i) {
-      out_middle_args->push_back(arg_it++);
-    }
-  }
-  if (out_ptrs != nullptr) {
-    out_ptrs->clear();
-    for (size_t i = 0; i < out_params.size(); ++i) {
-      out_ptrs->push_back(arg_it++);
-    }
-  }
-  return inner_fn;
+  Val* ok = u.Ult(code, scalar);
+  *err_io = u.Or(*err_io, u.And(u.Not(is_n), u.Not(ok)));
+  return {u.LoadAt(u.i64, dict, u.Sel(ok, code, u.I64(0))), is_n};
 }
 
-void EmitCompressedBitpackBounds(
-    llvm::IRBuilder<>& builder,
-    std::span<const JitColumnEncodingSpec> encodings, llvm::Value* count,
-    StageInputArgs* args) {
-  for (size_t u = 0; u < encodings.size(); ++u) {
-    const JitColumnEncodingSpec& es = encodings[u];
-    const bool needs_bounds = (es.encoding == JitColumnEncoding::kForBitPack ||
-                               es.encoding == JitColumnEncoding::kDictInt64) &&
-                              es.bit_width > 0 && es.bit_width != 8 &&
-                              es.bit_width != 16 && es.bit_width != 32 &&
-                              es.bit_width != 64;
-    if (needs_bounds) {
-      llvm::Value* total_bits =
-          builder.CreateMul(count, builder.getInt64(es.bit_width));
-      llvm::Value* tb =
-          builder.CreateLShr(builder.CreateAdd(total_bits, builder.getInt64(7)),
-                             builder.getInt64(3));
-      args->total_bytes[u] = tb;
-      args->last_valid_byte[u] = builder.CreateSub(tb, builder.getInt64(1));
+Val* EmitBranchlessInRange(IrUnit& u, const ValidatedProgram& spec, size_t pc,
+                           span<Val* const> pool, Val* x) {
+  Val *lo = nullptr, *w = nullptr;
+  if (!pool.empty()) {
+    const uint32_t s = spec.inst_const_slot[pc];
+    lo = pool[s];
+    w = pool[s + 1];
+  } else {
+    const auto& r = spec.int64_ranges[spec.instructions[pc].operand];
+    lo = u.I64(static_cast<uint64_t>(r.lo));
+    w = u.I64(static_cast<uint64_t>(r.hi) - static_cast<uint64_t>(r.lo));
+  }
+  return u.Z64(u.InRangeU(x, lo, w));
+}
+
+Val* EmitBranchlessConstDivMod(IrUnit& u, const ValidatedProgram& spec,
+                               size_t pc, span<Val* const> pool, Val* x) {
+  const auto& in = spec.instructions[pc];
+  Val *z = u.I64(0), *rec = nullptr, *ad = nullptr, *dneg = nullptr;
+  if (!pool.empty()) {
+    const uint32_t s = spec.inst_const_slot[pc];
+    rec = u.b.CreateZExt(pool[s], u.i128);
+    ad = pool[s + 1];
+    dneg = u.Ne(pool[s + 2], z);
+  } else {
+    const auto& r = spec.reciprocals[in.operand];
+    rec = llvm::ConstantInt::get(u.i128, r.recip);
+    ad = u.I64(r.abs_d);
+    dneg = u.b.getInt1(r.divisor < 0);
+  }
+  Val* xneg = u.Slt(x, z);
+  Val* ax = u.Sel(xneg, u.Sub(z, x), x);
+  Val* ax128 = u.b.CreateZExt(ax, u.i128);
+  Val* qe = u.b.CreateTrunc(u.b.CreateLShr(u.Mul(ax128, rec), 64), u.i64);
+  Val* over = u.b.CreateICmpUGT(
+      u.Mul(u.b.CreateZExt(qe, u.i128), u.b.CreateZExt(ad, u.i128)), ax128);
+  Val* q = u.Sub(qe, u.Z64(over));
+  if (in.opcode == Op::kDivInt64Const) {
+    return u.Sel(u.Xor(xneg, dneg), u.Sub(z, q), q);
+  }
+  Val* rem = u.Sub(ax, u.Mul(q, ad));
+  return u.Sel(xneg, u.Sub(z, rem), rem);
+}
+
+template <typename Fn>
+void ForEachEncodedColSlot(span<const EncSpec> encs, bool nullable, Fn&& fn) {
+  for (size_t c = 0; c < encs.size(); ++c) {
+    const EncSpec& es = encs[c];
+    if (es.encoding == Enc::kFlat ||
+        (IsBitPacked(es.encoding) && es.bit_width > 0)) {
+      fn(c, 0U);
     }
+    if (es.encoding == Enc::kDictInt64) {
+      fn(c, 2U);
+    }
+    if (es.encoding != Enc::kFlat) {
+      fn(c, 3U);
+    }
+  }
+  for (size_t c = 0; nullable && c < encs.size(); ++c) {
+    if (encs[c].has_nulls) {
+      fn(c, 1U);
+    }
+  }
+}
+
+LFn* CreateEncodedInnerKernelFn(IrUnit& u, span<const EncSpec> encs,
+                                bool nullable, Ty* ret_ty, size_t n_mid,
+                                size_t n_out, std::string_view outer_name,
+                                StageInputArgs* in_args, Val** out_count,
+                                vector<Val*>* mid_args,
+                                vector<Val*>* out_ptrs) {
+  const size_t k = encs.size();
+  vector<Ty*> params;
+  vector<unsigned> ro, na;
+  ForEachEncodedColSlot(encs, nullable, [&](size_t, unsigned field) {
+    if (field != 3U) {
+      ro.push_back(static_cast<unsigned>(params.size()));
+    }
+    params.push_back(field != 3U ? u.ptr : u.i64);
+  });
+  params.push_back(u.i64);
+  auto add_ptrs = [&](size_t n, vector<unsigned>& idx) {
+    for (size_t i = 0; i < n; ++i) {
+      idx.push_back(static_cast<unsigned>(params.size()));
+      params.push_back(u.ptr);
+    }
+  };
+  add_ptrs(n_mid, ro);
+  add_ptrs(n_out, na);
+
+  auto* fn = u.CreateFn(ret_ty, params, std::string(outer_name) + "_inner",
+                        LFn::InternalLinkage, na, ro);
+  fn->addFnAttr(llvm::Attribute::NoInline);
+  for (auto& s : in_args->slots) {
+    s.assign(k, nullptr);
+  }
+  in_args->total_bytes.assign(k, nullptr);
+  in_args->last_valid_byte.assign(k, nullptr);
+  auto* it = fn->arg_begin();
+  ForEachEncodedColSlot(encs, nullable, [&](size_t c, unsigned field) {
+    in_args->slots[field][c] = it++;
+  });
+  *out_count = it++;
+  auto take = [&](vector<Val*>* dst, size_t n) {
+    if (dst != nullptr) {
+      dst->clear();
+      for (size_t i = 0; i < n; ++i) {
+        dst->push_back(it++);
+      }
+    }
+  };
+  take(mid_args, n_mid);
+  take(out_ptrs, n_out);
+  return fn;
+}
+
+void EmitCompressedBitpackBounds(IrUnit& u, span<const EncSpec> encs,
+                                 Val* count, StageInputArgs* args) {
+  for (size_t i = 0; i < encs.size(); ++i) {
+    const uint8_t w = encs[i].bit_width;
+    if (IsBitPacked(encs[i].encoding) && w > 0 && !IsByteAlignedWidth(w)) {
+      Val* tb = u.LShr(u.Add(u.Mul(count, u.I64(w)), u.I64(7)), u.I64(3));
+      args->total_bytes[i] = tb;
+      args->last_valid_byte[i] = u.Sub(tb, u.I64(1));
+    }
+  }
+}
+
+void ForwardArgs(LFn::arg_iterator it, LFn::arg_iterator end,
+                 vector<Val*>* out) {
+  while (it != end) {
+    out->push_back(it++);
   }
 }
 
 template <typename ExtraArgsFn>
-void EmitEncodedOuterTrampoline(
-    llvm::Module* module, llvm::IRBuilder<>& builder,
-    std::span<const JitColumnEncodingSpec> encodings, bool nullable_cols,
-    llvm::Type* outer_ret_ty, std::span<llvm::Type* const> outer_extra_params,
-    std::string_view outer_name, llvm::Function* inner_fn,
-    ExtraArgsFn&& append_extra_args) {
-  llvm::LLVMContext& ctx = module->getContext();
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(ctx);
-  llvm::Type* i64 = builder.getInt64Ty();
-  auto* col_desc_ty = llvm::StructType::get(ctx, {ptr_ty, ptr_ty, ptr_ty, i64});
-
-  std::vector<llvm::Type*> outer_params = {ptr_ty, i64};
-  outer_params.insert(outer_params.end(), outer_extra_params.begin(),
-                      outer_extra_params.end());
-  auto* outer_fn = llvm::Function::Create(
-      llvm::FunctionType::get(outer_ret_ty, outer_params, false),
-      llvm::Function::ExternalLinkage, outer_name, *module);
-  auto* oarg = outer_fn->arg_begin();
-  llvm::Value* arr_cols = oarg++;
-  llvm::Value* o_count = oarg++;
-
-  builder.SetInsertPoint(llvm::BasicBlock::Create(ctx, "entry", outer_fn));
-  auto load_desc_field = [&](size_t u, unsigned field,
-                             llvm::Type* ty) -> llvm::Value* {
-    llvm::Value* gep = builder.CreateGEP(
-        col_desc_ty, arr_cols, {builder.getInt64(u), builder.getInt32(field)});
-    return builder.CreateLoad(ty, gep);
-  };
-  std::vector<llvm::Value*> call_args;
-  call_args.reserve(inner_fn->arg_size());
-  for (size_t u = 0; u < encodings.size(); ++u) {
-    const JitColumnEncodingSpec& es = encodings[u];
-    switch (es.encoding) {
-      case JitColumnEncoding::kFlat:
-        call_args.push_back(load_desc_field(u, 0, ptr_ty));
-        break;
-      case JitColumnEncoding::kConstant:
-        call_args.push_back(load_desc_field(u, 3, i64));
-        break;
-      case JitColumnEncoding::kForBitPack:
-        if (es.bit_width > 0) {
-          call_args.push_back(load_desc_field(u, 0, ptr_ty));
-        }
-        call_args.push_back(load_desc_field(u, 3, i64));
-        break;
-      case JitColumnEncoding::kDictInt64:
-        if (es.bit_width > 0) {
-          call_args.push_back(load_desc_field(u, 0, ptr_ty));
-        }
-        call_args.push_back(load_desc_field(u, 2, ptr_ty));
-        call_args.push_back(load_desc_field(u, 3, i64));
-        break;
-    }
-  }
-  if (nullable_cols) {
-    for (size_t u = 0; u < encodings.size(); ++u) {
-      if (encodings[u].has_nulls) {
-        call_args.push_back(load_desc_field(u, 1, ptr_ty));
-      }
-    }
-  }
-  call_args.push_back(o_count);
-  append_extra_args(oarg, outer_fn->arg_end(), &call_args);
-  llvm::Value* call = builder.CreateCall(inner_fn, call_args);
-  if (outer_ret_ty->isVoidTy()) {
-    builder.CreateRetVoid();
+void EmitEncodedOuterTrampoline(IrUnit& u, span<const EncSpec> encs,
+                                bool nullable, Ty* ret_ty, size_t n_extra,
+                                std::string_view name, LFn* inner_fn,
+                                ExtraArgsFn&& append_extra) {
+  auto* desc_ty = llvm::StructType::get(*u.ctx, {u.ptr, u.ptr, u.ptr, u.i64});
+  vector<Ty*> params(n_extra + 2, u.ptr);
+  params[1] = u.i64;
+  auto* outer = u.CreateFn(ret_ty, params, name);
+  auto* it = outer->arg_begin();
+  Val *cols = it++, *cnt = it++;
+  u.Entry(outer);
+  vector<Val*> args;
+  args.reserve(inner_fn->arg_size());
+  ForEachEncodedColSlot(encs, nullable, [&](size_t c, unsigned field) {
+    args.push_back(
+        u.b.CreateLoad(field != 3U ? u.ptr : u.i64,
+                       u.b.CreateGEP(desc_ty, cols, {u.I64(c), u.I32(field)})));
+  });
+  args.push_back(cnt);
+  append_extra(it, outer->arg_end(), &args);
+  Val* call = u.b.CreateCall(inner_fn, args);
+  if (ret_ty->isVoidTy()) {
+    u.b.CreateRetVoid();
   } else {
-    builder.CreateRet(call);
+    u.b.CreateRet(call);
   }
 }
 
-// Lowers a `ValidatedProgram` into straight-line branchless SSA over
-// `loaded_cols` (indexed by `spec.inst_dense_col[pc]`), returning
-// `{final_lane, expr_err}`.
-std::optional<std::pair<SsaLane, llvm::Value*>> EmitValidatedBytecodeExpr(
-    llvm::IRBuilder<>& builder, const ValidatedProgram& spec,
-    std::span<const SsaLane> loaded_cols, bool checked_arith,
-    const OverflowIntrinsics& ovf,
-    std::span<llvm::Value* const> preloaded_consts = {}) {
-  llvm::Type* i64 = builder.getInt64Ty();
-  llvm::Value* row_err = builder.getFalse();
-  const size_t num_insts = spec.instructions.size();
+Val* EmitNonBool(IrUnit& u, const SsaLane& l) {
+  return u.And(u.Not(l.is_null), u.Not(u.Ule(l.bits, u.I64(1))));
+}
+
+SsaLane EmitUnarySsa(IrUnit& u, UO op, const SsaLane& c, bool checked,
+                     const OverflowIntrinsics& ovf, Val** err) {
+  Val *nn = u.Not(c.is_null), *z = u.I64(0);
+  if (op == UO::kIsNull || op == UO::kIsNotNull) {
+    return {u.Z64(op == UO::kIsNull ? c.is_null : nn), u.b.getFalse()};
+  }
+  if (op == UO::kBitwiseNot) {
+    return {u.Not(c.bits), c.is_null};
+  }
+  if (op == UO::kMinus) {
+    if (!checked) {
+      return {u.b.CreateNeg(c.bits), c.is_null};
+    }
+    auto [v, o] = EmitOvf(u, ovf.ssub, z, c.bits);
+    *err = u.And(nn, o);
+    return {v, c.is_null};
+  }
+  *err = EmitNonBool(u, c);
+  Val* bt = u.And(u.Ne(c.bits, z), u.Ule(c.bits, u.I64(1)));
+  if (op == UO::kNot) {
+    return {u.Z64(u.Not(bt)), c.is_null};
+  }
+  const bool want_t = op == UO::kIsTrue || op == UO::kIsNotTrue;
+  const bool inv = op == UO::kIsNotTrue || op == UO::kIsNotFalse;
+  Val* hit = u.And(nn, want_t ? bt : u.Not(bt));
+  return {u.Z64(inv ? u.Not(hit) : hit), u.b.getFalse()};
+}
+
+SsaLane EmitBinarySsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
+                      bool checked, const OverflowIntrinsics& ovf, Val** err) {
+  Val *en = u.Or(l.is_null, r.is_null), *nn = u.Not(en), *z = u.I64(0);
+  if (const auto pred = CmpPred(op)) {
+    return {u.Z64(u.b.CreateICmp(*pred, l.bits, r.bits)), en};
+  }
+  switch (op) {
+    case BO::kAnd:
+    case BO::kOr:
+    case BO::kXor: {
+      *err = u.Or(EmitNonBool(u, l), EmitNonBool(u, r));
+      Val *lnz = u.Ne(l.bits, z), *rnz = u.Ne(r.bits, z);
+      if (op == BO::kXor) {
+        return {u.Z64(u.Xor(lnz, rnz)), en};
+      }
+      const bool is_and = op == BO::kAnd;
+      if (l.is_null == u.b.getFalse() && r.is_null == u.b.getFalse()) {
+        return {u.Z64(is_and ? u.And(lnz, rnz) : u.Or(lnz, rnz)),
+                u.b.getFalse()};
+      }
+      Val *lt = u.And(u.Not(l.is_null), lnz),
+          *rt = u.And(u.Not(r.is_null), rnz);
+      Val* rb = is_and ? u.And(lt, rt) : u.Or(lt, rt);
+      Val* rn = is_and ? u.Or(u.And(l.is_null, u.Or(r.is_null, rnz)),
+                              u.And(lt, r.is_null))
+                       : u.And(u.Not(rb), en);
+      return {u.Z64(rb), rn};
+    }
+    case BO::kIsDistinctFrom:
+    case BO::kIsNotDistinctFrom: {
+      Val* eq =
+          u.Or(u.And(l.is_null, r.is_null), u.And(nn, u.Eq(l.bits, r.bits)));
+      return {u.Z64(op == BO::kIsNotDistinctFrom ? eq : u.Not(eq)),
+              u.b.getFalse()};
+    }
+    case BO::kAdd:
+    case BO::kSubtract:
+    case BO::kMultiply:
+      if (checked) {
+        LFn* fn = op == BO::kAdd        ? ovf.sadd
+                  : op == BO::kSubtract ? ovf.ssub
+                                        : ovf.smul;
+        auto [v, o] = EmitOvf(u, fn, l.bits, r.bits);
+        *err = u.And(nn, o);
+        return {v, en};
+      }
+      return {op == BO::kAdd        ? u.Add(l.bits, r.bits)
+              : op == BO::kSubtract ? u.Sub(l.bits, r.bits)
+                                    : u.Mul(l.bits, r.bits),
+              en};
+    case BO::kModulo: {
+      Val* bad = u.Or(u.Eq(r.bits, z),
+                      u.And(u.Eq(l.bits, u.I64(static_cast<uint64_t>(kI64Min))),
+                            u.Eq(r.bits, u.I64(~uint64_t{0}))));
+      Val* sd = u.Sel(u.Or(en, bad), u.I64(1), r.bits);
+      if (checked) {
+        *err = u.And(nn, bad);
+      }
+      return {u.b.CreateSRem(l.bits, sd), en};
+    }
+    default:
+      *err = u.b.getTrue();
+      return {z, u.b.getTrue()};
+  }
+}
+
+// Lowers a `ValidatedProgram` into straight-line branchless SSA.
+optional<std::pair<SsaLane, Val*>> EmitValidatedBytecodeExpr(
+    IrUnit& u, const ValidatedProgram& spec, span<const SsaLane> loaded_cols,
+    bool checked, const OverflowIntrinsics& ovf,
+    span<Val* const> preloaded = {}) {
+  const span<Val* const> pool =
+      spec.use_const_pool ? preloaded : span<Val* const>{};
+  Val *row_err = u.b.getFalse(), *z = u.I64(0), *one = u.I64(1);
+  const SsaLane null_lane{z, u.b.getTrue()};
+  const size_t n = spec.instructions.size();
+  vector<SsaCutEdge> edges;
+  edges.reserve(n);
+  edges.push_back({.target = 0, .cond = u.b.getTrue(), .stk = {}});
 
   // Lean proof:
   //   lean/TinylambOpt/ResearchProofs/JitFrontiers/DemandSSA_All.lean
   //     (IdenticalArms.Projection, IdenticalArms.ReuseBudget)
-  auto select_stack = [&](llvm::Value* cond, const std::vector<SsaLane>& on_t,
-                          const std::vector<SsaLane>& on_f) {
-    const size_t depth = std::max(on_t.size(), on_f.size());
-    const SsaLane missing{.bits = builder.getInt64(0),
-                          .is_null = builder.getTrue()};
-    std::vector<SsaLane> merged(depth);
-    for (size_t s = 0; s < depth; ++s) {
-      const SsaLane& t = s < on_t.size() ? on_t[s] : missing;
-      const SsaLane& f = s < on_f.size() ? on_f[s] : missing;
-      merged[s] = {
-          .bits = t.bits == f.bits ? t.bits
-                                   : builder.CreateSelect(cond, t.bits, f.bits),
-          .is_null = t.is_null == f.is_null
-                         ? t.is_null
-                         : builder.CreateSelect(cond, t.is_null, f.is_null),
-      };
-    }
-    return merged;
-  };
-
-  auto merge_incoming =
-      [&](size_t pc, size_t default_depth, std::vector<SsaCutEdge>* edges,
-          llvm::Value** out_active, std::vector<SsaLane>* out_stk) {
-        llvm::Value* acc_act = builder.getFalse();
-        std::vector<SsaLane> acc_stk(
-            default_depth,
-            SsaLane{.bits = builder.getInt64(0), .is_null = builder.getTrue()});
-        bool first_hit = true;
-        std::vector<SsaCutEdge> rem;
-        rem.reserve(edges->size());
-        for (size_t idx = edges->size(); idx-- > 0;) {
-          SsaCutEdge& e = (*edges)[idx];
-          if (e.target == pc) {
-            if (e.cond == builder.getFalse()) {
-              continue;
-            }
-            if (first_hit) {
-              acc_act = e.cond;
-              acc_stk = std::move(e.stk);
-              first_hit = false;
-            } else {
-              acc_act = builder.CreateOr(e.cond, acc_act);
-              acc_stk = select_stack(e.cond, e.stk, acc_stk);
-            }
-          } else {
-            rem.push_back(std::move(e));
+  auto merge_incoming = [&](size_t pc, size_t def_d, Val** out_act,
+                            vector<SsaLane>* out_stk) {
+    Val* act = u.b.getFalse();
+    vector<SsaLane> acc(def_d, null_lane);
+    bool first = true;
+    vector<SsaCutEdge> rem;
+    rem.reserve(edges.size());
+    for (size_t i = edges.size(); i-- > 0;) {
+      SsaCutEdge& e = edges[i];
+      if (e.target != pc) {
+        rem.push_back(std::move(e));
+      } else if (e.cond != u.b.getFalse()) {
+        if (first) {
+          act = e.cond;
+          acc = std::move(e.stk);
+          first = false;
+        } else {
+          act = u.Or(e.cond, act);
+          const size_t d = std::max(e.stk.size(), acc.size());
+          acc.resize(d, null_lane);
+          for (size_t s = 0; s < d; ++s) {
+            const SsaLane t = s < e.stk.size() ? e.stk[s] : null_lane;
+            const SsaLane f = acc[s];
+            acc[s] = {t.bits == f.bits ? t.bits : u.Sel(e.cond, t.bits, f.bits),
+                      t.is_null == f.is_null
+                          ? t.is_null
+                          : u.Sel(e.cond, t.is_null, f.is_null)};
           }
         }
-        std::reverse(rem.begin(), rem.end());
-        *edges = std::move(rem);
-        *out_active = acc_act;
-        *out_stk = std::move(acc_stk);
-      };
-
-  std::vector<SsaCutEdge> cut_edges;
-  cut_edges.reserve(num_insts);
-  cut_edges.push_back(
-      SsaCutEdge{.target = 0, .cond = builder.getTrue(), .stk = {}});
-
-  auto* const i64_zero = builder.getInt64(0);
-  auto* const i64_one = builder.getInt64(1);
-  auto* const i64_neg_one = builder.getInt64(-1);
-  auto* const i64_min = builder.getInt64(std::numeric_limits<int64_t>::min());
-
-  auto emit_non_bool = [&](const SsaLane& lane) -> llvm::Value* {
-    llvm::Value* is_bool = builder.CreateICmpULE(lane.bits, i64_one);
-    return builder.CreateAnd(builder.CreateNot(lane.is_null),
-                             builder.CreateNot(is_bool));
+      }
+    }
+    std::reverse(rem.begin(), rem.end());
+    edges = std::move(rem);
+    *out_act = act;
+    *out_stk = std::move(acc);
   };
 
-  for (size_t pc = 0; pc < num_insts; ++pc) {
+  for (size_t pc = 0; pc < n; ++pc) {
     const size_t depth = spec.depths[pc];
     if (depth == ValidatedProgram::kUnreached) {
       continue;
     }
-    llvm::Value* active = nullptr;
-    std::vector<SsaLane> stk;
-    merge_incoming(pc, depth, &cut_edges, &active, &stk);
+    Val* act = nullptr;
+    vector<SsaLane> stk;
+    merge_incoming(pc, depth, &act, &stk);
     if (stk.size() != depth) {
       return std::nullopt;
     }
-
-    const BytecodeInstruction& inst = spec.instructions[pc];
-    llvm::Value* local_err = builder.getFalse();
-    auto push_next = [&](size_t target, llvm::Value* cond,
-                         std::vector<SsaLane> next_stk) {
-      cut_edges.push_back(
-          {.target = target, .cond = cond, .stk = std::move(next_stk)});
+    const auto& in = spec.instructions[pc];
+    const size_t jt = pc + static_cast<size_t>(in.jump_target);
+    Val* lerr = u.b.getFalse();
+    bool fall = true;
+    auto push = [&](size_t tgt, Val* c, vector<SsaLane> ns) {
+      edges.push_back({.target = tgt, .cond = c, .stk = std::move(ns)});
     };
-
-    switch (inst.opcode) {
-      case BytecodeOp::kLoadColumn:
+    auto branch = [&](Val* dec, vector<SsaLane> taken) {
+      push(jt, u.And(act, dec), std::move(taken));
+      push(pc + 1, u.And(act, u.Not(dec)), std::move(stk));
+      fall = false;
+    };
+    switch (in.opcode) {
+      case Op::kLoadColumn:
         stk.push_back(loaded_cols[spec.inst_dense_col[pc]]);
-        push_next(pc + 1, active, std::move(stk));
         break;
-      case BytecodeOp::kLoadConstant: {
-        const Value& c = spec.constants[inst.operand];
-        if (c.IsNull()) {
-          stk.push_back({.bits = i64_zero, .is_null = builder.getTrue()});
-        } else if (spec.use_const_pool && !preloaded_consts.empty()) {
-          stk.push_back({.bits = preloaded_consts[spec.inst_const_slot[pc]],
-                         .is_null = builder.getFalse()});
-        } else {
-          stk.push_back({.bits = builder.getInt64(c.value.int_value),
-                         .is_null = builder.getFalse()});
-        }
-        push_next(pc + 1, active, std::move(stk));
+      case Op::kLoadConstant: {
+        const Value& c = spec.constants[in.operand];
+        stk.push_back(
+            c.IsNull()
+                ? null_lane
+                : SsaLane(!pool.empty()
+                              ? pool[spec.inst_const_slot[pc]]
+                              : u.I64(static_cast<uint64_t>(c.value.int_value)),
+                          u.b.getFalse()));
         break;
       }
-      case BytecodeOp::kPop:
-        stk.erase(stk.end() - 1 - static_cast<std::ptrdiff_t>(inst.operand));
-        push_next(pc + 1, active, std::move(stk));
+      case Op::kPop:
+        stk.erase(stk.end() - 1 - static_cast<std::ptrdiff_t>(in.operand));
         break;
-      case BytecodeOp::kDup:
-        stk.push_back(stk[stk.size() - 1 - inst.operand]);
-        push_next(pc + 1, active, std::move(stk));
+      case Op::kDup:
+        stk.push_back(stk[stk.size() - 1 - in.operand]);
         break;
-      case BytecodeOp::kJump:
-        push_next(pc + static_cast<size_t>(inst.jump_target), active,
-                  std::move(stk));
-        break;
-      case BytecodeOp::kJumpIfFalse:
-      case BytecodeOp::kJumpIfTrue: {
+      case Op::kJump:
+        push(jt, act, std::move(stk));
+        continue;
+      case Op::kJumpIfFalse:
+      case Op::kJumpIfTrue: {
         const SsaLane& top = stk.back();
-        llvm::Value* truthy = builder.CreateICmpNE(top.bits, i64_zero);
-        llvm::Value* not_null = builder.CreateNot(top.is_null);
-        if (inst.operand != 0) {
-          row_err = builder.CreateOr(
-              row_err, builder.CreateAnd(active, emit_non_bool(top)));
+        Val* truthy = u.Ne(top.bits, z);
+        if (in.operand != 0) {
+          lerr = EmitNonBool(u, top);
         }
-        llvm::Value* decides =
-            builder.CreateAnd(not_null, inst.opcode == BytecodeOp::kJumpIfFalse
-                                            ? builder.CreateNot(truthy)
-                                            : truthy);
-        std::vector<SsaLane> taken_stk = stk;
-        taken_stk.back() = {
-            .bits = inst.opcode == BytecodeOp::kJumpIfTrue ? i64_one : i64_zero,
-            .is_null = builder.getFalse()};
-        push_next(pc + static_cast<size_t>(inst.jump_target),
-                  builder.CreateAnd(active, decides), std::move(taken_stk));
-        push_next(pc + 1, builder.CreateAnd(active, builder.CreateNot(decides)),
-                  std::move(stk));
+        const bool is_t = in.opcode == Op::kJumpIfTrue;
+        Val* dec = u.And(u.Not(top.is_null), is_t ? truthy : u.Not(truthy));
+        vector<SsaLane> taken = stk;
+        taken.back() = {is_t ? one : z, u.b.getFalse()};
+        branch(dec, std::move(taken));
         break;
       }
-      case BytecodeOp::kJumpIfNotNull: {
-        llvm::Value* decides = builder.CreateNot(stk.back().is_null);
-        std::vector<SsaLane> taken_stk = stk;
-        push_next(pc + static_cast<size_t>(inst.jump_target),
-                  builder.CreateAnd(active, decides), std::move(taken_stk));
-        push_next(pc + 1, builder.CreateAnd(active, builder.CreateNot(decides)),
-                  std::move(stk));
+      case Op::kJumpIfNotNull:
+        branch(u.Not(stk.back().is_null), stk);
+        break;
+      case Op::kAbs: {
+        SsaLane& c = stk.back();
+        Val* mask = u.b.CreateAShr(c.bits, 63);
+        if (checked) {
+          lerr = u.And(u.Not(c.is_null),
+                       u.Eq(c.bits, u.I64(static_cast<uint64_t>(kI64Min))));
+        }
+        c.bits = u.Xor(u.Add(c.bits, mask), mask);
         break;
       }
-      case BytecodeOp::kAbs: {
-        SsaLane child = stk.back();
-        llvm::Value* mask = builder.CreateAShr(child.bits, 63);
-        llvm::Value* abs_val =
-            builder.CreateXor(builder.CreateAdd(child.bits, mask), mask);
-        if (checked_arith) {
-          local_err =
-              builder.CreateAnd(builder.CreateNot(child.is_null),
-                                builder.CreateICmpEQ(child.bits, i64_min));
-        }
-        stk.back() = {.bits = abs_val, .is_null = child.is_null};
-        row_err =
-            builder.CreateOr(row_err, builder.CreateAnd(active, local_err));
-        push_next(pc + 1, active, std::move(stk));
+      case Op::kUnaryInt64:
+        stk.back() = EmitUnarySsa(u, in.unary, stk.back(), checked, ovf, &lerr);
         break;
-      }
-      case BytecodeOp::kUnaryInt64: {
-        SsaLane child = stk.back();
-        SsaLane out_lane{};
-        llvm::Value* truthy = builder.CreateICmpNE(child.bits, i64_zero);
-        llvm::Value* is_bool = builder.CreateICmpULE(child.bits, i64_one);
-        llvm::Value* bool_truthy = builder.CreateAnd(truthy, is_bool);
-        const bool bool_test = inst.unary == UnaryOperation::kIsTrue ||
-                               inst.unary == UnaryOperation::kIsNotTrue ||
-                               inst.unary == UnaryOperation::kIsFalse ||
-                               inst.unary == UnaryOperation::kIsNotFalse ||
-                               inst.unary == UnaryOperation::kNot;
-        if (bool_test) {
-          local_err = emit_non_bool(child);
-        }
-        auto zext_nonnull = [&](llvm::Value* cond) -> SsaLane {
-          return {.bits = builder.CreateZExt(cond, i64),
-                  .is_null = builder.getFalse()};
-        };
-        switch (inst.unary) {
-          case UnaryOperation::kIsNull:
-            out_lane = zext_nonnull(child.is_null);
-            break;
-          case UnaryOperation::kIsNotNull:
-            out_lane = zext_nonnull(builder.CreateNot(child.is_null));
-            break;
-          case UnaryOperation::kIsTrue:
-            out_lane = zext_nonnull(builder.CreateAnd(
-                builder.CreateNot(child.is_null), bool_truthy));
-            break;
-          case UnaryOperation::kIsNotTrue:
-            out_lane = zext_nonnull(builder.CreateOr(
-                child.is_null, builder.CreateNot(bool_truthy)));
-            break;
-          case UnaryOperation::kIsFalse:
-            out_lane =
-                zext_nonnull(builder.CreateAnd(builder.CreateNot(child.is_null),
-                                               builder.CreateNot(bool_truthy)));
-            break;
-          case UnaryOperation::kIsNotFalse:
-            out_lane =
-                zext_nonnull(builder.CreateOr(child.is_null, bool_truthy));
-            break;
-          case UnaryOperation::kNot:
-            out_lane = {
-                .bits = builder.CreateZExt(builder.CreateNot(bool_truthy), i64),
-                .is_null = child.is_null};
-            break;
-          case UnaryOperation::kBitwiseNot:
-            out_lane = {.bits = builder.CreateNot(child.bits),
-                        .is_null = child.is_null};
-            break;
-          case UnaryOperation::kMinus:
-            if (checked_arith) {
-              auto* pair = builder.CreateCall(ovf.ssub, {i64_zero, child.bits});
-              out_lane = {.bits = builder.CreateExtractValue(pair, 0),
-                          .is_null = child.is_null};
-              local_err =
-                  builder.CreateAnd(builder.CreateNot(child.is_null),
-                                    builder.CreateExtractValue(pair, 1));
-            } else {
-              out_lane = {.bits = builder.CreateNeg(child.bits),
-                          .is_null = child.is_null};
-            }
-            break;
-        }
-        stk.back() = out_lane;
-        row_err =
-            builder.CreateOr(row_err, builder.CreateAnd(active, local_err));
-        push_next(pc + 1, active, std::move(stk));
-        break;
-      }
-      case BytecodeOp::kBinaryInt64: {
-        SsaLane right = stk.back();
+      case Op::kBinaryInt64: {
+        const SsaLane r = stk.back();
         stk.pop_back();
-        SsaLane left = stk.back();
-        stk.pop_back();
-        SsaLane res{};
-        llvm::Value* either_null =
-            builder.CreateOr(left.is_null, right.is_null);
-        llvm::Value* neither_null = builder.CreateNot(either_null);
-
-        switch (inst.binary) {
-          case BinaryOperation::kAnd:
-          case BinaryOperation::kOr:
-          case BinaryOperation::kXor: {
-            llvm::Value* non_bool =
-                builder.CreateOr(emit_non_bool(left), emit_non_bool(right));
-            row_err =
-                builder.CreateOr(row_err, builder.CreateAnd(active, non_bool));
-            llvm::Value* l_nz = builder.CreateICmpNE(left.bits, i64_zero);
-            llvm::Value* r_nz = builder.CreateICmpNE(right.bits, i64_zero);
-            if (inst.binary == BinaryOperation::kXor) {
-              res = {.bits =
-                         builder.CreateZExt(builder.CreateXor(l_nz, r_nz), i64),
-                     .is_null = either_null};
-              break;
-            }
-            const bool is_and = inst.binary == BinaryOperation::kAnd;
-            if (left.is_null == builder.getFalse() &&
-                right.is_null == builder.getFalse()) {
-              llvm::Value* flag = is_and ? builder.CreateAnd(l_nz, r_nz)
-                                         : builder.CreateOr(l_nz, r_nz);
-              res = {.bits = builder.CreateZExt(flag, i64),
-                     .is_null = builder.getFalse()};
-            } else {
-              llvm::Value* lt =
-                  builder.CreateAnd(builder.CreateNot(left.is_null), l_nz);
-              llvm::Value* rt =
-                  builder.CreateAnd(builder.CreateNot(right.is_null), r_nz);
-              if (is_and) {
-                llvm::Value* r_null_or_t =
-                    builder.CreateOr(right.is_null, r_nz);
-                llvm::Value* res_null = builder.CreateOr(
-                    builder.CreateAnd(left.is_null, r_null_or_t),
-                    builder.CreateAnd(lt, right.is_null));
-                res = {
-                    .bits = builder.CreateZExt(builder.CreateAnd(lt, rt), i64),
-                    .is_null = res_null};
-              } else {
-                llvm::Value* res_true = builder.CreateOr(lt, rt);
-                res = {.bits = builder.CreateZExt(res_true, i64),
-                       .is_null = builder.CreateAnd(builder.CreateNot(res_true),
-                                                    either_null)};
-              }
-            }
-            break;
-          }
-          case BinaryOperation::kIsDistinctFrom:
-          case BinaryOperation::kIsNotDistinctFrom: {
-            llvm::Value* both_null =
-                builder.CreateAnd(left.is_null, right.is_null);
-            llvm::Value* eq_vals = builder.CreateICmpEQ(left.bits, right.bits);
-            llvm::Value* not_distinct = builder.CreateOr(
-                both_null, builder.CreateAnd(neither_null, eq_vals));
-            llvm::Value* flag =
-                inst.binary == BinaryOperation::kIsNotDistinctFrom
-                    ? not_distinct
-                    : builder.CreateNot(not_distinct);
-            res = {.bits = builder.CreateZExt(flag, i64),
-                   .is_null = builder.getFalse()};
-            break;
-          }
-          case BinaryOperation::kEquals:
-          case BinaryOperation::kNotEquals:
-          case BinaryOperation::kLessThan:
-          case BinaryOperation::kLessThanEquals:
-          case BinaryOperation::kGreaterThan:
-          case BinaryOperation::kGreaterThanEquals: {
-            llvm::Value* cmp =
-                Comparison(builder, inst.binary, left.bits, right.bits);
-            if (cmp == nullptr) {
-              res = {.bits = i64_zero, .is_null = builder.getTrue()};
-              local_err = builder.getTrue();
-              break;
-            }
-            res = {.bits = builder.CreateZExt(cmp, i64),
-                   .is_null = either_null};
-            break;
-          }
-          case BinaryOperation::kAdd:
-          case BinaryOperation::kSubtract:
-          case BinaryOperation::kMultiply:
-            if (checked_arith) {
-              llvm::Function* fn =
-                  inst.binary == BinaryOperation::kAdd        ? ovf.sadd
-                  : inst.binary == BinaryOperation::kSubtract ? ovf.ssub
-                                                              : ovf.smul;
-              auto* pair = builder.CreateCall(fn, {left.bits, right.bits});
-              res = {.bits = builder.CreateExtractValue(pair, 0),
-                     .is_null = either_null};
-              local_err = builder.CreateAnd(
-                  neither_null, builder.CreateExtractValue(pair, 1));
-            } else {
-              llvm::Value* v = inst.binary == BinaryOperation::kAdd
-                                   ? builder.CreateAdd(left.bits, right.bits)
-                               : inst.binary == BinaryOperation::kSubtract
-                                   ? builder.CreateSub(left.bits, right.bits)
-                                   : builder.CreateMul(left.bits, right.bits);
-              res = {.bits = v, .is_null = either_null};
-            }
-            break;
-          case BinaryOperation::kModulo: {
-            llvm::Value* r_is_zero = builder.CreateICmpEQ(right.bits, i64_zero);
-            llvm::Value* min_div_neg1 = builder.CreateAnd(
-                builder.CreateICmpEQ(left.bits, i64_min),
-                builder.CreateICmpEQ(right.bits, i64_neg_one));
-            llvm::Value* bad_div = builder.CreateOr(r_is_zero, min_div_neg1);
-            llvm::Value* safe_divisor = builder.CreateSelect(
-                builder.CreateOr(either_null, bad_div), i64_one, right.bits);
-            llvm::Value* rem_val = builder.CreateSRem(left.bits, safe_divisor);
-            if (checked_arith) {
-              local_err = builder.CreateAnd(neither_null, bad_div);
-            }
-            res = {.bits = rem_val, .is_null = either_null};
-            break;
-          }
-          default:
-            res = {.bits = i64_zero, .is_null = builder.getTrue()};
-            local_err = builder.getTrue();
-            break;
-        }
-        stk.push_back(res);
-        row_err =
-            builder.CreateOr(row_err, builder.CreateAnd(active, local_err));
-        push_next(pc + 1, active, std::move(stk));
+        stk.back() =
+            EmitBinarySsa(u, in.binary, stk.back(), r, checked, ovf, &lerr);
         break;
       }
-      case BytecodeOp::kInt64InRange: {
-        SsaLane child = stk.back();
-        stk.back() = {.bits = EmitBranchlessInRange(
-                          builder, spec, pc, preloaded_consts, child.bits),
-                      .is_null = child.is_null};
-        push_next(pc + 1, active, std::move(stk));
+      case Op::kInt64InRange:
+        stk.back().bits =
+            EmitBranchlessInRange(u, spec, pc, pool, stk.back().bits);
         break;
-      }
-      case BytecodeOp::kDivInt64Const:
-      case BytecodeOp::kModInt64Const: {
-        SsaLane child = stk.back();
-        stk.back() = {
-            .bits = EmitBranchlessConstDivMod(
-                builder, spec, pc, preloaded_consts, i64_zero, child.bits),
-            .is_null = child.is_null};
-        push_next(pc + 1, active, std::move(stk));
+      case Op::kDivInt64Const:
+      case Op::kModInt64Const:
+        stk.back().bits =
+            EmitBranchlessConstDivMod(u, spec, pc, pool, stk.back().bits);
         break;
-      }
       default:
         return std::nullopt;
     }
+    if (fall) {
+      push(pc + 1, act, std::move(stk));
+    }
+    row_err = u.Or(row_err, u.And(act, lerr));
   }
-
-  llvm::Value* end_active = nullptr;
-  std::vector<SsaLane> end_stk;
-  merge_incoming(num_insts, 1, &cut_edges, &end_active, &end_stk);
+  Val* end_act = nullptr;
+  vector<SsaLane> end_stk;
+  merge_incoming(n, 1, &end_act, &end_stk);
   if (end_stk.size() != 1) {
     return std::nullopt;
   }
-  return std::pair<SsaLane, llvm::Value*>{end_stk[0], row_err};
+  return std::pair<SsaLane, Val*>{end_stk[0], row_err};
 }
 
-// Emits an `internal noinline` inner loop with direct `NoAlias` output pointer
-// arguments (so LLVM BasicAA + LoopVectorize sees zero memory aliasing) plus
-// an external C-callable wrapper accepting a `CompiledColDesc` array.
-bool EmitBranchlessKernelPair(llvm::Module* module,
-                              const ValidatedProgram& spec, bool nullable_cols,
-                              bool checked_arith, bool filter_only,
+// Emits an `internal noinline` inner loop with direct `NoAlias` output pointers
+// plus an external wrapper accepting a `CompiledColDesc` array.
+bool EmitBranchlessKernelPair(IrUnit& u, const ValidatedProgram& spec,
+                              bool nullable, bool checked, bool filter_only,
                               std::string_view outer_name) {
-  llvm::LLVMContext& ctx = module->getContext();
-  llvm::IRBuilder<> builder(ctx);
-  llvm::Type* void_ty = builder.getVoidTy();
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(ctx);
-  llvm::Type* i64 = builder.getInt64Ty();
-  llvm::Type* i8 = builder.getInt8Ty();
-  llvm::Type* i1 = builder.getInt1Ty();
   const size_t k = spec.referenced_columns.size();
-
-  const std::array<llvm::Type*, 1> mid_params = {ptr_ty};
-  const std::vector<llvm::Type*> out_params =
-      filter_only ? std::vector<llvm::Type*>{ptr_ty, ptr_ty}
-                  : std::vector<llvm::Type*>{ptr_ty, ptr_ty, ptr_ty, ptr_ty};
   StageInputArgs in_args;
-  llvm::Value* count = nullptr;
-  std::vector<llvm::Value*> mid_args;
-  std::vector<llvm::Value*> out_ptrs;
-  llvm::Function* inner_fn = CreateEncodedInnerKernelFn(
-      module, spec.column_encodings, nullable_cols, void_ty, ptr_ty, i64,
-      mid_params, out_params, outer_name, &in_args, &count, &mid_args,
-      &out_ptrs);
-  llvm::Value* const_pool = mid_args[0];
-  llvm::Value* out_keep = filter_only ? out_ptrs[0] : nullptr;
-  llvm::Value* out_values = filter_only ? nullptr : out_ptrs[0];
-  llvm::Value* out_nulls = filter_only ? nullptr : out_ptrs[1];
-  llvm::Value* out_any_null = filter_only ? nullptr : out_ptrs[2];
-  llvm::Value* out_any_err = filter_only ? out_ptrs[1] : out_ptrs[3];
-  const OverflowIntrinsics ovf =
-      GetOverflowIntrinsics(module, i64, checked_arith);
-
-  auto* entry = llvm::BasicBlock::Create(ctx, "entry", inner_fn);
-  auto* loop = llvm::BasicBlock::Create(ctx, "loop", inner_fn);
-  auto* body = llvm::BasicBlock::Create(ctx, "body", inner_fn);
-  auto* exit = llvm::BasicBlock::Create(ctx, "exit", inner_fn);
-
-  builder.SetInsertPoint(entry);
-  EmitCompressedBitpackBounds(builder, spec.column_encodings, count, &in_args);
-  std::vector<llvm::Value*> preloaded_consts;
+  Val* count = nullptr;
+  vector<Val*> mid_args, out_ptrs;
+  LFn* inner = CreateEncodedInnerKernelFn(
+      u, spec.column_encodings, nullable, u.void_ty, 1, filter_only ? 2 : 4,
+      outer_name, &in_args, &count, &mid_args, &out_ptrs);
+  const OverflowIntrinsics ovf = GetOverflowIntrinsics(u, checked);
+  u.Entry(inner);
+  EmitCompressedBitpackBounds(u, spec.column_encodings, count, &in_args);
+  vector<Val*> preloaded;
   if (spec.use_const_pool && !spec.bound_consts.empty()) {
-    preloaded_consts.resize(spec.bound_consts.size());
-    for (size_t cidx = 0; cidx < spec.bound_consts.size(); ++cidx) {
-      preloaded_consts[cidx] = builder.CreateLoad(
-          i64, builder.CreateGEP(i64, const_pool, builder.getInt64(cidx)));
+    preloaded.resize(spec.bound_consts.size());
+    for (size_t i = 0; i < spec.bound_consts.size(); ++i) {
+      preloaded[i] = u.LoadAt(u.i64, mid_args[0], u.I64(i));
     }
   }
-  builder.CreateBr(loop);
-
-  builder.SetInsertPoint(loop);
-  auto* index = builder.CreatePHI(i64, 2, "index");
-  auto* any_err_phi = builder.CreatePHI(i1, 2, "any_err");
-  llvm::PHINode* any_null_phi =
-      filter_only ? nullptr : builder.CreatePHI(i1, 2, "any_null");
-  index->addIncoming(builder.getInt64(0), entry);
-  any_err_phi->addIncoming(builder.getFalse(), entry);
-  if (any_null_phi != nullptr) {
-    any_null_phi->addIncoming(builder.getFalse(), entry);
-  }
-  builder.CreateCondBr(builder.CreateICmpULT(index, count), body, exit);
-
-  builder.SetInsertPoint(body);
-  llvm::Value* row_err = builder.getFalse();
-  std::vector<SsaLane> loaded_cols(k);
-  for (size_t u = 0; u < k; ++u) {
-    loaded_cols[u] = EmitLoadCompressedColumn(
-        module, builder, spec.column_encodings[u], in_args.data_ptrs[u],
-        in_args.dict_ptrs[u], in_args.scalars[u], in_args.null_ptrs[u],
-        in_args.total_bytes[u], in_args.last_valid_byte[u], index, &row_err);
-  }
-  auto expr_res = EmitValidatedBytecodeExpr(
-      builder, spec, loaded_cols, checked_arith, ovf, preloaded_consts);
-  if (!expr_res) {
+  const vector<Val*> inits(filter_only ? 1 : 2, u.b.getFalse());
+  bool ok = true;
+  auto res = u.ForLoop(
+      inner, u.I64(0), count, u.I64(1), inits, nullptr, "bc",
+      [&](Val* idx, const auto& acc) -> vector<Val*> {
+        Val* row_err = u.b.getFalse();
+        vector<SsaLane> cols(k);
+        for (size_t c = 0; c < k; ++c) {
+          cols[c] = EmitLoadCompressedColumn(u, spec.column_encodings[c],
+                                             in_args, c, idx, &row_err);
+        }
+        auto er =
+            EmitValidatedBytecodeExpr(u, spec, cols, checked, ovf, preloaded);
+        if (!er) {
+          ok = false;
+          return vector<Val*>(inits.size(), u.b.getFalse());
+        }
+        const SsaLane& fl = er->first;
+        Val* ne = u.Or(acc[0], u.Or(row_err, er->second));
+        if (filter_only) {
+          Val* keep = u.And(u.Not(fl.is_null), u.Ne(fl.bits, u.I64(0)));
+          u.StoreAt(u.i8, u.Z8(keep), out_ptrs[0], idx);
+          return {ne};
+        }
+        u.StoreAt(u.i64, fl.bits, out_ptrs[0], idx);
+        u.StoreAt(u.i8, u.Z8(fl.is_null), out_ptrs[1], idx);
+        return {ne, u.Or(acc[1], fl.is_null)};
+      });
+  if (!ok) {
     return false;
   }
-  const SsaLane& final_lane = expr_res->first;
-  row_err = builder.CreateOr(row_err, expr_res->second);
-
-  if (filter_only) {
-    llvm::Value* keep = builder.CreateAnd(
-        builder.CreateNot(final_lane.is_null),
-        builder.CreateICmpNE(final_lane.bits, builder.getInt64(0)));
-    builder.CreateStore(builder.CreateZExt(keep, i8),
-                        builder.CreateGEP(i8, out_keep, index));
-  } else {
-    builder.CreateStore(final_lane.bits,
-                        builder.CreateGEP(i64, out_values, index));
-    builder.CreateStore(builder.CreateZExt(final_lane.is_null, i8),
-                        builder.CreateGEP(i8, out_nulls, index));
+  u.Store(u.Z8(res[0]), out_ptrs[filter_only ? 1 : 3]);
+  if (!filter_only) {
+    u.Store(u.Z8(res[1]), out_ptrs[2]);
   }
-  llvm::Value* next_index = builder.CreateAdd(index, builder.getInt64(1));
-  llvm::Value* next_any_err = builder.CreateOr(any_err_phi, row_err);
-  llvm::Value* next_any_null =
-      any_null_phi != nullptr
-          ? builder.CreateOr(any_null_phi, final_lane.is_null)
-          : nullptr;
-  builder.CreateBr(loop);
-  index->addIncoming(next_index, body);
-  any_err_phi->addIncoming(next_any_err, body);
-  if (any_null_phi != nullptr) {
-    any_null_phi->addIncoming(next_any_null, body);
-  }
-
-  builder.SetInsertPoint(exit);
-  builder.CreateStore(builder.CreateZExt(any_err_phi, i8), out_any_err);
-  if (any_null_phi != nullptr) {
-    builder.CreateStore(builder.CreateZExt(any_null_phi, i8), out_any_null);
-  }
-  builder.CreateRetVoid();
-
-  const std::vector<llvm::Type*> outer_extra =
-      filter_only
-          ? std::vector<llvm::Type*>{ptr_ty, ptr_ty, ptr_ty}
-          : std::vector<llvm::Type*>{ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty};
-  EmitEncodedOuterTrampoline(
-      module, builder, spec.column_encodings, nullable_cols, void_ty,
-      outer_extra, outer_name, inner_fn,
-      [](llvm::Function::arg_iterator oarg, llvm::Function::arg_iterator oend,
-         std::vector<llvm::Value*>* call_args) {
-        while (oarg != oend) {
-          call_args->push_back(oarg++);
-        }
-      });
+  u.b.CreateRetVoid();
+  EmitEncodedOuterTrampoline(u, spec.column_encodings, nullable, u.void_ty,
+                             filter_only ? 3 : 5, outer_name, inner,
+                             ForwardArgs);
   return true;
 }
 
@@ -2883,48 +1978,38 @@ bool EmitBranchlessKernelPair(llvm::Module* module,
 void* JitBranchlessProgram::Impl::EnsureVariant(bool nullable_cols,
                                                 bool filter_only,
                                                 bool checked) {
-  const bool eff_checked = checked || !spec.has_fallible_ops;
-  const size_t idx = VariantIndex(nullable_cols, filter_only, eff_checked,
-                                  spec.has_fallible_ops);
-  if (void* cached = variant_fns_[idx].load(std::memory_order_acquire);
-      cached != nullptr) {
-    return cached;
+  const bool eff = checked || !spec.has_fallible_ops;
+  const size_t idx =
+      VariantIndex(nullable_cols, filter_only, eff, spec.has_fallible_ops);
+  if (void* c = variant_fns_[idx].load(std::memory_order_acquire)) {
+    return c;
   }
+  static constexpr array<std::string_view, 8> kSyms{{
+      "tinylamb_bc_eval_nonnull_checked",
+      "tinylamb_bc_eval_nullable_checked",
+      "tinylamb_bc_filter_nonnull_checked",
+      "tinylamb_bc_filter_nullable_checked",
+      "tinylamb_bc_eval_nonnull_unchecked",
+      "tinylamb_bc_eval_nullable_unchecked",
+      "tinylamb_bc_filter_nonnull_unchecked",
+      "tinylamb_bc_filter_nullable_unchecked",
+  }};
   void* fn = nullptr;
   size_t bytes = 0;
   {
     std::scoped_lock lk(variant_mu_[idx]);
-    if (void* cached = variant_fns_[idx].load(std::memory_order_acquire);
-        cached != nullptr) {
-      return cached;
+    if (void* c = variant_fns_[idx].load(std::memory_order_acquire)) {
+      return c;
     }
-
     InitializeLlvm();
-    const auto begin = std::chrono::steady_clock::now();
-    auto context = std::make_unique<llvm::LLVMContext>();
-    auto module = std::make_unique<llvm::Module>("tinylamb_branchless_bytecode",
-                                                 *context);
-    static constexpr std::array<std::string_view, 8> kVariantSymbols{{
-        "tinylamb_bc_eval_nonnull_checked",
-        "tinylamb_bc_eval_nullable_checked",
-        "tinylamb_bc_filter_nonnull_checked",
-        "tinylamb_bc_filter_nullable_checked",
-        "tinylamb_bc_eval_nonnull_unchecked",
-        "tinylamb_bc_eval_nullable_unchecked",
-        "tinylamb_bc_filter_nonnull_unchecked",
-        "tinylamb_bc_filter_nullable_unchecked",
-    }};
-    const std::string_view symbol = kVariantSymbols[idx];
-    if (!EmitBranchlessKernelPair(module.get(), spec, nullable_cols,
-                                  eff_checked, filter_only, symbol)) {
+    const auto t0 = Clock::now();
+    IrUnit u("tinylamb_branchless_bytecode");
+    if (!EmitBranchlessKernelPair(u, spec, nullable_cols, eff, filter_only,
+                                  kSyms[idx])) {
       return nullptr;
     }
-    auto handle = OptimizeAndCompileModule(
-        std::move(module), std::move(context), "tinylamb_branchless_bc");
-    if (!handle) {
-      return nullptr;
-    }
-    fn = handle->LookupRaw(symbol);
+    auto handle = u.Compile("tinylamb_branchless_bc");
+    fn = handle ? handle->LookupRaw(kSyms[idx]) : nullptr;
     if (fn == nullptr) {
       return nullptr;
     }
@@ -2933,8 +2018,8 @@ void* JitBranchlessProgram::Impl::EnsureVariant(bool nullable_cols,
     charged_bytes_.fetch_add(bytes, std::memory_order_relaxed);
     compile_ns_.fetch_add(
         static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - begin)
+            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() -
+                                                                 t0)
                 .count()),
         std::memory_order_relaxed);
     compiled_variants_.fetch_add(1, std::memory_order_relaxed);
@@ -2954,7 +2039,6 @@ void* JitBranchlessProgram::Impl::EnsureVariant(bool, bool, bool) {
 bool JitBranchlessProgram::IsFastComposeEnabled() noexcept {
   return !jit_detail::g_disable_fast_compose_env.Get();
 }
-
 JitBranchlessProgram::FastComposeStats
 JitBranchlessProgram::GetFastComposeStats() noexcept {
   return {.stencil_hits =
@@ -2962,7 +2046,6 @@ JitBranchlessProgram::GetFastComposeStats() noexcept {
           .stencil_misses =
               g_fast_compose_stencil_misses.load(std::memory_order_relaxed)};
 }
-
 void JitBranchlessProgram::ResetFastComposeStats() noexcept {
   g_fast_compose_stencil_hits.store(0, std::memory_order_relaxed);
   g_fast_compose_stencil_misses.store(0, std::memory_order_relaxed);
@@ -2994,41 +2077,33 @@ std::optional<JitBranchlessProgram> JitBranchlessProgram::Compile(
   (void)column_encodings;
   return std::nullopt;
 #else
-  std::optional<ValidatedProgram> validated =
-      ValidateForBranchlessJit(program, schema, column_encodings);
+  auto validated = ValidateForBranchlessJit(program, schema, column_encodings);
   if (!validated) {
     return std::nullopt;
   }
-  std::vector<uint16_t> refs = validated->referenced_columns;
-  std::vector<int64_t> bound_consts = validated->bound_consts;
-  const bool used_const_pool = validated->use_const_pool;
-  const std::string cache_key = validated->cache_key;
-
-  bool cache_hit = false;
+  // Capture per-query column offsets and bound constants before cache lookup.
+  vector<uint16_t> refs = validated->referenced_columns;
+  vector<int64_t> bound_consts = validated->bound_consts;
+  const bool pooled = validated->use_const_pool;
+  const std::string key = validated->cache_key;
+  bool hit = false;
   auto impl = branchless_program_cache.GetOrCompile(
-      cache_key,
+      key,
       [&]() -> BranchlessImplPtr {
-        // On-demand LLVM compilation (JIT-07): store the validated spec now
-        // and compile only the exact (nullable, filter, checked) variant
-        // actually invoked at runtime instead of eagerly O3-compiling 4..8
-        // variants up front.
-        auto lazy_impl = std::make_shared<Impl>();
-        lazy_impl->spec = std::move(*validated);
-        return lazy_impl;
+        auto p = std::make_shared<Impl>();
+        p->spec = std::move(*validated);
+        return p;
       },
       [](const BranchlessImplPtr& p) {
         return p ? p->charged_bytes_.load(std::memory_order_relaxed) : 0;
       },
-      &cache_hit);
+      &hit);
   if (!impl) {
     return std::nullopt;
   }
-  if (used_const_pool) {
-    if (cache_hit) {
-      g_fast_compose_stencil_hits.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      g_fast_compose_stencil_misses.fetch_add(1, std::memory_order_relaxed);
-    }
+  if (pooled) {
+    (hit ? g_fast_compose_stencil_hits : g_fast_compose_stencil_misses)
+        .fetch_add(1, std::memory_order_relaxed);
   }
   return JitBranchlessProgram(std::move(impl), std::move(refs),
                               std::move(bound_consts));
@@ -3039,546 +2114,329 @@ std::optional<JitBranchlessProgram> JitBranchlessProgram::TryCompile(
     const Expression& expr, const Schema& schema) {
   return TryCompile(expr, schema, {});
 }
-
 std::optional<JitBranchlessProgram> JitBranchlessProgram::TryCompile(
     const Expression& expr, const Schema& schema,
     std::span<const JitColumnEncodingSpec> column_encodings) {
-  if (!expr) {
-    return std::nullopt;
-  }
-  std::optional<BytecodeProgram> bc = BytecodeCompiler::Compile(expr, schema);
-  if (!bc) {
-    return std::nullopt;
-  }
-  return Compile(*bc, schema, column_encodings);
+  auto bc = expr ? BytecodeCompiler::Compile(expr, schema) : std::nullopt;
+  return bc ? Compile(*bc, schema, column_encodings) : std::nullopt;
 }
 
 const std::vector<uint16_t>& JitBranchlessProgram::ReferencedColumns()
     const noexcept {
   return referenced_columns_;
 }
-
 const std::vector<JitColumnEncodingSpec>&
 JitBranchlessProgram::ColumnEncodings() const noexcept {
-  static const std::vector<JitColumnEncodingSpec> kEmpty;
+  static const vector<EncSpec> kEmpty;
   return impl_ ? impl_->spec.column_encodings : kEmpty;
 }
-
 double JitBranchlessProgram::CompileMilliseconds() const noexcept {
   return impl_ ? static_cast<double>(
                      impl_->compile_ns_.load(std::memory_order_relaxed)) /
                      1e6
                : 0.0;
 }
-
 size_t JitBranchlessProgram::CompiledVariantCountForTest() const noexcept {
   return impl_ ? impl_->compiled_variants_.load(std::memory_order_relaxed) : 0;
 }
+
+namespace {
+
+AbstractSlot ColumnInterval(const JitColumnInput& col) noexcept {
+  if (col.has_bounds && col.min_value <= col.max_value) {
+    return AbstractSlot::Range(col.has_nulls, col.min_value, col.max_value);
+  }
+  if (col.encoding == Enc::kConstant ||
+      (col.encoding == Enc::kForBitPack && col.bit_width == 0)) {
+    return AbstractSlot::Const(col.base_value, col.has_nulls);
+  }
+  if (col.encoding == Enc::kForBitPack && col.bit_width < 63) {
+    const i128 hi = i128{col.base_value} + (i128{1} << col.bit_width) - 1;
+    if (FitsI64(hi)) {
+      return AbstractSlot::Range(col.has_nulls, col.base_value,
+                                 static_cast<int64_t>(hi));
+    }
+  }
+  return AbstractSlot::Range(col.has_nulls, kI64Min, kI64Max);
+}
+
+AbstractSlot ModInterval(const AbstractSlot& c, bool nl,
+                         uint64_t max_div) noexcept {
+  const auto b = static_cast<int64_t>(std::min<uint64_t>(
+      max_div > 0 ? max_div - 1 : 0, static_cast<uint64_t>(kI64Max)));
+  return AbstractSlot::Range(nl, c.lo < 0 ? -b : 0, c.hi > 0 ? b : 0);
+}
+
+bool EvalUnaryInterval(UO op, AbstractSlot* s) noexcept {
+  const AbstractSlot c = *s;
+  if (op == UO::kIsNull || op == UO::kIsNotNull) {
+    const bool isn = op == UO::kIsNull;
+    *s = AbstractSlot::Bool(!(isn ? c.may_be_nonnull : c.may_be_null),
+                            !(isn ? c.may_be_null : c.may_be_nonnull));
+    return true;
+  }
+  if (op != UO::kMinus && op != UO::kBitwiseNot && op != UO::kNot) {
+    *s = AbstractSlot::Bool(false, false);
+    return true;
+  }
+  if (!c.may_be_nonnull) {
+    return true;
+  }
+  if (op == UO::kMinus) {
+    if (c.lo == kI64Min) {
+      return false;
+    }
+    *s = AbstractSlot::Range(c.may_be_null, -c.hi, -c.lo);
+  } else if (op == UO::kBitwiseNot) {
+    *s = AbstractSlot::Range(c.may_be_null, ~c.hi, ~c.lo);
+  } else {
+    *s = AbstractSlot::Bool(c.lo == 0 && c.hi == 0, c.lo > 0 || c.hi < 0,
+                            c.may_be_null);
+  }
+  return true;
+}
+
+bool EvalBinaryInterval(BO op, const AbstractSlot& l, const AbstractSlot& r,
+                        AbstractSlot* out) noexcept {
+  const bool nl = l.may_be_null || r.may_be_null;
+  if (op == BO::kIsDistinctFrom || op == BO::kIsNotDistinctFrom) {
+    *out = AbstractSlot::Bool(false, false);
+    return true;
+  }
+  if (!(l.may_be_nonnull && r.may_be_nonnull) && op <= BO::kGreaterThanEquals) {
+    *out = AbstractSlot::Null();
+    return true;
+  }
+  auto set_range = [&](i128 lo, i128 hi) {
+    if (!FitsI64(lo) || !FitsI64(hi)) {
+      return false;
+    }
+    *out = AbstractSlot::Range(nl, static_cast<int64_t>(lo),
+                               static_cast<int64_t>(hi));
+    return true;
+  };
+  switch (op) {
+    case BO::kAdd:
+    case BO::kSubtract: {
+      const bool add = op == BO::kAdd;
+      return set_range(i128{l.lo} + (add ? i128{r.lo} : -i128{r.hi}),
+                       i128{l.hi} + (add ? i128{r.hi} : -i128{r.lo}));
+    }
+    case BO::kMultiply: {
+      const auto [mn, mx] = std::minmax({i128{l.lo} * r.lo, i128{l.lo} * r.hi,
+                                         i128{l.hi} * r.lo, i128{l.hi} * r.hi});
+      return set_range(mn, mx);
+    }
+    case BO::kModulo: {
+      if ((r.lo <= 0 && 0 <= r.hi) ||
+          (l.lo == kI64Min && r.lo <= -1 && -1 <= r.hi)) {
+        return false;
+      }
+      auto abs_u = [](int64_t v) {
+        const auto uv = static_cast<uint64_t>(v);
+        return v < 0 ? (uint64_t{0} - uv) : uv;
+      };
+      *out = ModInterval(l, nl, std::max(abs_u(r.lo), abs_u(r.hi)));
+      return true;
+    }
+    case BO::kEquals:
+    case BO::kNotEquals: {
+      const bool eq = l.lo == l.hi && r.lo == r.hi && l.lo == r.lo;
+      const bool neq = l.hi < r.lo || r.hi < l.lo;
+      *out = op == BO::kEquals ? AbstractSlot::Bool(eq, neq, nl)
+                               : AbstractSlot::Bool(neq, eq, nl);
+      return true;
+    }
+    case BO::kLessThan:
+    case BO::kGreaterThan:
+    case BO::kLessThanEquals:
+    case BO::kGreaterThanEquals: {
+      // Lean proof:
+      //   lean/TinylambOpt/ResearchProofs/JitFrontiers/RelationalGuards/
+      //     (Goal_CorrelatedSub_FoldCompare, Goal_CorrelatedSub_DeadEdge)
+      const bool strict = op == BO::kLessThan || op == BO::kGreaterThan;
+      const bool flip = op == BO::kGreaterThan || op == BO::kGreaterThanEquals;
+      const AbstractSlot &a = flip ? r : l, &b = flip ? l : r;
+      *out = AbstractSlot::Bool(strict ? a.hi < b.lo : a.hi <= b.lo,
+                                strict ? a.lo >= b.hi : a.lo > b.hi, nl);
+      return true;
+    }
+    default:
+      *out = AbstractSlot::Bool(false, false, nl);
+      return true;
+  }
+}
+
+}  // namespace
 
 // Lean proofs: lean/TinylambOpt/BranchlessJitCodegen.lean
 //   (`zonemap_interval_mul_4corners_sound`,
 //    `zonemap_interval_add_sub_abs_neg_sound`)
 bool JitBranchlessProgram::ProveOverflowFree(
     std::span<const JitColumnInput> columns) const {
-  if (!impl_) {
+  if (!impl_ || columns.size() != impl_->spec.referenced_columns.size()) {
     return false;
   }
   const ValidatedProgram& spec = impl_->spec;
-  if (columns.size() != spec.referenced_columns.size()) {
-    return false;
-  }
   if (!spec.has_fallible_ops) {
     return true;
   }
-
-  const size_t n = spec.instructions.size();
-  std::vector<AbstractEdge> edges;
-  edges.push_back({.target = 0, .may_be_active = true, .stk = {}});
-
-  for (size_t pc = 0; pc < n; ++pc) {
+  vector<AbstractEdge> edges;
+  edges.push_back({.target = 0, .stk = {}});
+  for (size_t pc = 0; pc < spec.instructions.size(); ++pc) {
     if (spec.depths[pc] == ValidatedProgram::kUnreached) {
       continue;
     }
     bool active = false;
-    std::vector<AbstractSlot> stk(spec.depths[pc]);
-    bool first = true;
-    std::vector<AbstractEdge> rem;
+    vector<AbstractSlot> stk(spec.depths[pc]);
+    vector<AbstractEdge> rem;
     rem.reserve(edges.size());
     for (auto& e : edges) {
-      if (e.target == pc) {
-        if (!e.may_be_active) {
-          continue;
-        }
-        active = true;
-        if (first) {
-          stk = std::move(e.stk);
-          first = false;
-        } else {
-          for (size_t s = 0; s < stk.size(); ++s) {
-            stk[s] = MergeAbstractSlot(stk[s], e.stk[s]);
-          }
-        }
-      } else {
+      if (e.target != pc) {
         rem.push_back(std::move(e));
+      } else if (!active) {
+        stk = std::move(e.stk);
+        active = true;
+      } else {
+        for (size_t s = 0; s < stk.size(); ++s) {
+          stk[s] = MergeAbstractSlot(stk[s], e.stk[s]);
+        }
       }
     }
     edges = std::move(rem);
     if (!active) {
       continue;
     }
-
-    const BytecodeInstruction& inst = spec.instructions[pc];
-    switch (inst.opcode) {
-      case BytecodeOp::kLoadColumn: {
-        const JitColumnInput& col = columns[spec.inst_dense_col[pc]];
-        AbstractSlot slot{};
-        if (col.has_bounds && col.min_value <= col.max_value) {
-          slot = {.may_be_nonnull = true,
-                  .may_be_null = col.has_nulls,
-                  .lo = col.min_value,
-                  .hi = col.max_value};
-        } else if (col.encoding == JitColumnEncoding::kConstant ||
-                   (col.encoding == JitColumnEncoding::kForBitPack &&
-                    col.bit_width == 0)) {
-          slot = {.may_be_nonnull = true,
-                  .may_be_null = col.has_nulls,
-                  .lo = col.base_value,
-                  .hi = col.base_value};
-        } else if (col.encoding == JitColumnEncoding::kForBitPack &&
-                   col.bit_width < 63) {
-          const platform::Int128 max_delta =
-              (platform::Int128{1} << col.bit_width) - 1;
-          const platform::Int128 hi =
-              static_cast<platform::Int128>(col.base_value) + max_delta;
-          if (FitsI64(hi)) {
-            slot = {.may_be_nonnull = true,
-                    .may_be_null = col.has_nulls,
-                    .lo = col.base_value,
-                    .hi = static_cast<int64_t>(hi)};
-          } else {
-            slot = {.may_be_nonnull = true,
-                    .may_be_null = col.has_nulls,
-                    .lo = std::numeric_limits<int64_t>::min(),
-                    .hi = std::numeric_limits<int64_t>::max()};
-          }
-        } else if (!col.has_bounds && col.has_nulls) {
-          // Unbounded or all-null: must conservatively assume full INT64 range
-          // unless caller provided bounds.
-          slot = {.may_be_nonnull = true,
-                  .may_be_null = true,
-                  .lo = std::numeric_limits<int64_t>::min(),
-                  .hi = std::numeric_limits<int64_t>::max()};
-        } else {
-          slot = {.may_be_nonnull = true,
-                  .may_be_null = col.has_nulls,
-                  .lo = std::numeric_limits<int64_t>::min(),
-                  .hi = std::numeric_limits<int64_t>::max()};
-        }
-        stk.push_back(slot);
-        edges.push_back(
-            {.target = pc + 1, .may_be_active = true, .stk = std::move(stk)});
+    const auto& in = spec.instructions[pc];
+    const size_t jt = pc + static_cast<size_t>(in.jump_target);
+    bool fall = true;
+    switch (in.opcode) {
+      case Op::kLoadColumn:
+        stk.push_back(ColumnInterval(columns[spec.inst_dense_col[pc]]));
+        break;
+      case Op::kLoadConstant: {
+        const Value& c = spec.constants[in.operand];
+        stk.push_back(c.IsNull()
+                          ? AbstractSlot::Null()
+                          : AbstractSlot::Const(
+                                spec.use_const_pool
+                                    ? bound_consts_[spec.inst_const_slot[pc]]
+                                    : c.value.int_value));
         break;
       }
-      case BytecodeOp::kLoadConstant: {
-        const Value& c = spec.constants[inst.operand];
-        if (c.IsNull()) {
-          stk.push_back(
-              {.may_be_nonnull = false, .may_be_null = true, .lo = 0, .hi = 0});
-        } else {
-          const int64_t val = spec.use_const_pool
-                                  ? bound_consts_[spec.inst_const_slot[pc]]
-                                  : c.value.int_value;
-          stk.push_back({.may_be_nonnull = true,
-                         .may_be_null = false,
-                         .lo = val,
-                         .hi = val});
-        }
-        edges.push_back(
-            {.target = pc + 1, .may_be_active = true, .stk = std::move(stk)});
+      case Op::kPop:
+        stk.erase(stk.end() - 1 - static_cast<std::ptrdiff_t>(in.operand));
         break;
-      }
-      case BytecodeOp::kPop:
-        stk.erase(stk.end() - 1 - static_cast<std::ptrdiff_t>(inst.operand));
-        edges.push_back(
-            {.target = pc + 1, .may_be_active = true, .stk = std::move(stk)});
+      case Op::kDup:
+        stk.push_back(stk[stk.size() - 1 - in.operand]);
         break;
-      case BytecodeOp::kDup:
-        stk.push_back(stk[stk.size() - 1 - inst.operand]);
-        edges.push_back(
-            {.target = pc + 1, .may_be_active = true, .stk = std::move(stk)});
-        break;
-      case BytecodeOp::kJump:
-        edges.push_back({.target = pc + static_cast<size_t>(inst.jump_target),
-                         .may_be_active = true,
-                         .stk = std::move(stk)});
-        break;
-      case BytecodeOp::kJumpIfFalse:
-      case BytecodeOp::kJumpIfTrue: {
+      case Op::kJump:
+        edges.push_back({.target = jt, .stk = std::move(stk)});
+        continue;
+      case Op::kJumpIfFalse:
+      case Op::kJumpIfTrue: {
         // Lean proof:
         //   lean/TinylambOpt/ResearchProofs/JitFrontiers/RelationalGuards/
         //     (Goal_CorrelatedSub_DeadEdge, Goal_CorrelatedSub_OmitOverflow)
-        // Prune statically unreachable jump/fallthrough edges so dead fallible
-        // branches do not block the unchecked `nsw` SIMD fast path.
         const AbstractSlot& top = stk.back();
-        const bool may_be_true =
-            top.may_be_nonnull && (top.lo != 0 || top.hi != 0);
-        const bool may_be_false =
-            top.may_be_nonnull && (top.lo <= 0 && 0 <= top.hi);
-        const bool may_jump =
-            inst.opcode == BytecodeOp::kJumpIfTrue ? may_be_true : may_be_false;
-        const bool may_fall =
-            top.may_be_null ||
-            (inst.opcode == BytecodeOp::kJumpIfTrue ? may_be_false
-                                                    : may_be_true);
-        if (may_jump) {
-          std::vector<AbstractSlot> taken = stk;
-          const int64_t norm = inst.opcode == BytecodeOp::kJumpIfTrue ? 1 : 0;
-          taken.back() = {.may_be_nonnull = true,
-                          .may_be_null = false,
-                          .lo = norm,
-                          .hi = norm};
-          edges.push_back({.target = pc + static_cast<size_t>(inst.jump_target),
-                           .may_be_active = true,
-                           .stk = std::move(taken)});
+        const bool mt = top.may_be_nonnull && (top.lo != 0 || top.hi != 0);
+        const bool mf = top.may_be_nonnull && (top.lo <= 0 && 0 <= top.hi);
+        const bool is_t = in.opcode == Op::kJumpIfTrue;
+        if (is_t ? mt : mf) {
+          vector<AbstractSlot> taken = stk;
+          taken.back() = AbstractSlot::Const(is_t ? 1 : 0);
+          edges.push_back({.target = jt, .stk = std::move(taken)});
         }
-        if (may_fall) {
-          edges.push_back(
-              {.target = pc + 1, .may_be_active = true, .stk = std::move(stk)});
+        fall = top.may_be_null || (is_t ? mf : mt);
+        break;
+      }
+      case Op::kJumpIfNotNull: {
+        if (stk.back().may_be_nonnull) {
+          vector<AbstractSlot> taken = stk;
+          taken.back().may_be_null = false;
+          edges.push_back({.target = jt, .stk = std::move(taken)});
+        }
+        fall = stk.back().may_be_null;
+        if (fall) {
+          stk.back() = AbstractSlot::Null();
         }
         break;
       }
-      case BytecodeOp::kJumpIfNotNull: {
-        std::vector<AbstractSlot> taken = stk;
-        taken.back().may_be_null = false;
-        if (taken.back().may_be_nonnull) {
-          edges.push_back({.target = pc + static_cast<size_t>(inst.jump_target),
-                           .may_be_active = true,
-                           .stk = std::move(taken)});
-        }
-        if (stk.back().may_be_null) {
-          stk.back() = {
-              .may_be_nonnull = false, .may_be_null = true, .lo = 0, .hi = 0};
-          edges.push_back(
-              {.target = pc + 1, .may_be_active = true, .stk = std::move(stk)});
-        }
-        break;
-      }
-      case BytecodeOp::kAbs: {
-        const AbstractSlot child = stk.back();
-        if (child.may_be_nonnull) {
-          if (child.lo == std::numeric_limits<int64_t>::min()) {
+      case Op::kAbs: {
+        AbstractSlot& c = stk.back();
+        if (c.may_be_nonnull) {
+          if (c.lo == kI64Min) {
             return false;
           }
-          const int64_t a = child.lo < 0 ? -child.lo : child.lo;
-          const int64_t b = child.hi < 0 ? -child.hi : child.hi;
-          const int64_t new_hi = std::max(a, b);
-          const int64_t new_lo =
-              (child.lo <= 0 && 0 <= child.hi) ? 0 : std::min(a, b);
-          stk.back() = {.may_be_nonnull = true,
-                        .may_be_null = child.may_be_null,
-                        .lo = new_lo,
-                        .hi = new_hi};
+          const auto [mn, mx] =
+              std::minmax({c.lo < 0 ? -c.lo : c.lo, c.hi < 0 ? -c.hi : c.hi});
+          c = AbstractSlot::Range(c.may_be_null,
+                                  (c.lo <= 0 && 0 <= c.hi) ? 0 : mn, mx);
         }
-        edges.push_back(
-            {.target = pc + 1, .may_be_active = true, .stk = std::move(stk)});
         break;
       }
-      case BytecodeOp::kUnaryInt64: {
-        const AbstractSlot child = stk.back();
-        if (inst.unary == UnaryOperation::kMinus) {
-          if (child.may_be_nonnull) {
-            if (child.lo == std::numeric_limits<int64_t>::min()) {
-              return false;
-            }
-            stk.back() = {.may_be_nonnull = true,
-                          .may_be_null = child.may_be_null,
-                          .lo = -child.hi,
-                          .hi = -child.lo};
-          }
-        } else if (inst.unary == UnaryOperation::kBitwiseNot) {
-          if (child.may_be_nonnull) {
-            stk.back() = {.may_be_nonnull = true,
-                          .may_be_null = child.may_be_null,
-                          .lo = ~child.hi,
-                          .hi = ~child.lo};
-          }
-        } else if (inst.unary == UnaryOperation::kNot) {
-          if (child.may_be_nonnull) {
-            const bool always_zero = (child.lo == 0 && child.hi == 0);
-            const bool always_nonzero = (child.lo > 0 || child.hi < 0);
-            stk.back() = {.may_be_nonnull = true,
-                          .may_be_null = child.may_be_null,
-                          .lo = always_zero ? 1 : 0,
-                          .hi = always_nonzero ? 0 : 1};
-          }
-        } else if (inst.unary == UnaryOperation::kIsNull) {
-          stk.back() = {.may_be_nonnull = true,
-                        .may_be_null = false,
-                        .lo = child.may_be_nonnull ? 0 : 1,
-                        .hi = child.may_be_null ? 1 : 0};
-        } else if (inst.unary == UnaryOperation::kIsNotNull) {
-          stk.back() = {.may_be_nonnull = true,
-                        .may_be_null = false,
-                        .lo = child.may_be_null ? 0 : 1,
-                        .hi = child.may_be_nonnull ? 1 : 0};
-        } else {
-          // IS [NOT] TRUE/FALSE: always non-null boolean [0, 1].
-          stk.back() = {
-              .may_be_nonnull = true, .may_be_null = false, .lo = 0, .hi = 1};
+      case Op::kUnaryInt64:
+        if (!EvalUnaryInterval(in.unary, &stk.back())) {
+          return false;
         }
-        edges.push_back(
-            {.target = pc + 1, .may_be_active = true, .stk = std::move(stk)});
         break;
-      }
-      case BytecodeOp::kBinaryInt64: {
-        const AbstractSlot right = stk.back();
+      case Op::kBinaryInt64: {
+        const AbstractSlot r = stk.back();
         stk.pop_back();
-        const AbstractSlot left = stk.back();
-        stk.pop_back();
-        const bool both_nonnull = left.may_be_nonnull && right.may_be_nonnull;
-        const bool res_may_null = left.may_be_null || right.may_be_null;
-        AbstractSlot res{};
-        switch (inst.binary) {
-          case BinaryOperation::kAdd:
-            if (both_nonnull) {
-              const platform::Int128 lo =
-                  static_cast<platform::Int128>(left.lo) + right.lo;
-              const platform::Int128 hi =
-                  static_cast<platform::Int128>(left.hi) + right.hi;
-              if (!FitsI64(lo) || !FitsI64(hi)) {
-                return false;
-              }
-              res = {.may_be_nonnull = true,
-                     .may_be_null = res_may_null,
-                     .lo = static_cast<int64_t>(lo),
-                     .hi = static_cast<int64_t>(hi)};
-            } else {
-              res = {.may_be_nonnull = false, .may_be_null = true};
-            }
-            break;
-          case BinaryOperation::kSubtract:
-            if (both_nonnull) {
-              const platform::Int128 lo =
-                  static_cast<platform::Int128>(left.lo) - right.hi;
-              const platform::Int128 hi =
-                  static_cast<platform::Int128>(left.hi) - right.lo;
-              if (!FitsI64(lo) || !FitsI64(hi)) {
-                return false;
-              }
-              res = {.may_be_nonnull = true,
-                     .may_be_null = res_may_null,
-                     .lo = static_cast<int64_t>(lo),
-                     .hi = static_cast<int64_t>(hi)};
-            } else {
-              res = {.may_be_nonnull = false, .may_be_null = true};
-            }
-            break;
-          case BinaryOperation::kMultiply:
-            if (both_nonnull) {
-              const platform::Int128 c0 =
-                  static_cast<platform::Int128>(left.lo) * right.lo;
-              const platform::Int128 c1 =
-                  static_cast<platform::Int128>(left.lo) * right.hi;
-              const platform::Int128 c2 =
-                  static_cast<platform::Int128>(left.hi) * right.lo;
-              const platform::Int128 c3 =
-                  static_cast<platform::Int128>(left.hi) * right.hi;
-              const platform::Int128 mn = std::min({c0, c1, c2, c3});
-              const platform::Int128 mx = std::max({c0, c1, c2, c3});
-              if (!FitsI64(mn) || !FitsI64(mx)) {
-                return false;
-              }
-              res = {.may_be_nonnull = true,
-                     .may_be_null = res_may_null,
-                     .lo = static_cast<int64_t>(mn),
-                     .hi = static_cast<int64_t>(mx)};
-            } else {
-              res = {.may_be_nonnull = false, .may_be_null = true};
-            }
-            break;
-          case BinaryOperation::kModulo:
-            if (both_nonnull) {
-              // Divisor must strictly exclude 0, and exclude -1 if left can be
-              // INT64_MIN.
-              if (right.lo <= 0 && 0 <= right.hi) {
-                return false;
-              }
-              if (left.lo == std::numeric_limits<int64_t>::min() &&
-                  right.lo <= -1 && -1 <= right.hi) {
-                return false;
-              }
-              const auto abs_u64 = [](int64_t v) -> uint64_t {
-                return v < 0 ? (uint64_t{0} - static_cast<uint64_t>(v))
-                             : static_cast<uint64_t>(v);
-              };
-              const uint64_t max_abs_div =
-                  std::max(abs_u64(right.lo), abs_u64(right.hi));
-              // |a % b| <= |b| - 1; for b = INT64_MIN (|b| = 2^63), the
-              // remainder magnitude can reach INT64_MAX.
-              const uint64_t bound_u64 =
-                  max_abs_div > 0 ? (max_abs_div - 1) : 0;
-              const int64_t bound = static_cast<int64_t>(std::min<uint64_t>(
-                  bound_u64,
-                  static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
-              res = {.may_be_nonnull = true,
-                     .may_be_null = res_may_null,
-                     .lo = left.lo < 0 ? -bound : 0,
-                     .hi = left.hi > 0 ? bound : 0};
-            } else {
-              res = {.may_be_nonnull = false, .may_be_null = true};
-            }
-            break;
-          case BinaryOperation::kEquals:
-          case BinaryOperation::kNotEquals:
-          case BinaryOperation::kLessThan:
-          case BinaryOperation::kLessThanEquals:
-          case BinaryOperation::kGreaterThan:
-          case BinaryOperation::kGreaterThanEquals: {
-            // Lean proof:
-            //   lean/TinylambOpt/ResearchProofs/JitFrontiers/RelationalGuards/
-            //     (Goal_CorrelatedSub_FoldCompare, Goal_CorrelatedSub_DeadEdge)
-            // Fold comparisons whose intervals statically prove constant 0 or 1
-            // so downstream kJumpIfFalse/True prunes dead fallible branches.
-            if (!both_nonnull) {
-              res = {.may_be_nonnull = false, .may_be_null = true};
-            } else {
-              bool always_true = false;
-              bool always_false = false;
-              switch (inst.binary) {
-                case BinaryOperation::kEquals:
-                  always_true = (left.lo == left.hi && right.lo == right.hi &&
-                                 left.lo == right.lo);
-                  always_false = (left.hi < right.lo || right.hi < left.lo);
-                  break;
-                case BinaryOperation::kNotEquals:
-                  always_true = (left.hi < right.lo || right.hi < left.lo);
-                  always_false = (left.lo == left.hi && right.lo == right.hi &&
-                                  left.lo == right.lo);
-                  break;
-                case BinaryOperation::kLessThan:
-                  always_true = (left.hi < right.lo);
-                  always_false = (left.lo >= right.hi);
-                  break;
-                case BinaryOperation::kLessThanEquals:
-                  always_true = (left.hi <= right.lo);
-                  always_false = (left.lo > right.hi);
-                  break;
-                case BinaryOperation::kGreaterThan:
-                  always_true = (left.lo > right.hi);
-                  always_false = (left.hi <= right.lo);
-                  break;
-                case BinaryOperation::kGreaterThanEquals:
-                  always_true = (left.lo >= right.hi);
-                  always_false = (left.hi < right.lo);
-                  break;
-                default:
-                  break;
-              }
-              res = {.may_be_nonnull = true,
-                     .may_be_null = res_may_null,
-                     .lo = always_true ? 1 : 0,
-                     .hi = always_false ? 0 : 1};
-            }
-            break;
-          }
-          case BinaryOperation::kIsDistinctFrom:
-          case BinaryOperation::kIsNotDistinctFrom:
-            res = {
-                .may_be_nonnull = true, .may_be_null = false, .lo = 0, .hi = 1};
-            break;
-          default:
-            res = {.may_be_nonnull = true,
-                   .may_be_null = res_may_null,
-                   .lo = 0,
-                   .hi = 1};
-            break;
+        const AbstractSlot l = stk.back();
+        if (!EvalBinaryInterval(in.binary, l, r, &stk.back())) {
+          return false;
         }
-        stk.push_back(res);
-        edges.push_back(
-            {.target = pc + 1, .may_be_active = true, .stk = std::move(stk)});
         break;
       }
-      case BytecodeOp::kInt64InRange: {
-        const AbstractSlot child = stk.back();
-        int64_t lo = 0;
-        int64_t hi = 0;
-        if (spec.use_const_pool) {
-          const uint32_t slot = spec.inst_const_slot[pc];
-          lo = bound_consts_[slot];
-          hi = static_cast<int64_t>(
-              static_cast<uint64_t>(lo) +
-              static_cast<uint64_t>(bound_consts_[slot + 1]));
-        } else {
-          const Int64RangeSpec& rspec = spec.int64_ranges[inst.operand];
-          lo = rspec.lo;
-          hi = rspec.hi;
-        }
-        if (!child.may_be_nonnull) {
-          stk.back() = {.may_be_nonnull = false, .may_be_null = true};
-        } else {
-          const bool always_in = (child.lo >= lo && child.hi <= hi);
-          const bool always_out = (child.hi < lo || child.lo > hi);
-          stk.back() = {.may_be_nonnull = true,
-                        .may_be_null = child.may_be_null,
-                        .lo = always_in ? 1 : 0,
-                        .hi = always_out ? 0 : 1};
-        }
-        edges.push_back(
-            {.target = pc + 1, .may_be_active = true, .stk = std::move(stk)});
-        break;
-      }
-      case BytecodeOp::kDivInt64Const: {
-        const AbstractSlot child = stk.back();
-        ReciprocalDivModSpec rspec{};
-        if (spec.use_const_pool) {
-          const uint32_t slot = spec.inst_const_slot[pc];
-          rspec.recip = static_cast<uint64_t>(bound_consts_[slot]);
-          rspec.abs_d = static_cast<uint64_t>(bound_consts_[slot + 1]);
-          rspec.divisor = bound_consts_[slot + 2] != 0
-                              ? static_cast<int64_t>(uint64_t{0} - rspec.abs_d)
-                              : static_cast<int64_t>(rspec.abs_d);
-        } else {
-          rspec = spec.reciprocals[inst.operand];
-        }
-        if (child.may_be_nonnull) {
-          const int64_t q0 = rspec.Div(child.lo);
-          const int64_t q1 = rspec.Div(child.hi);
-          stk.back() = {.may_be_nonnull = true,
-                        .may_be_null = child.may_be_null,
-                        .lo = std::min(q0, q1),
-                        .hi = std::max(q0, q1)};
-        } else {
-          stk.back() = {.may_be_nonnull = false, .may_be_null = true};
-        }
-        edges.push_back(
-            {.target = pc + 1, .may_be_active = true, .stk = std::move(stk)});
-        break;
-      }
-      case BytecodeOp::kModInt64Const: {
-        const AbstractSlot child = stk.back();
-        const uint64_t abs_d =
+      case Op::kInt64InRange: {
+        AbstractSlot& c = stk.back();
+        const uint32_t s = spec.inst_const_slot[pc];
+        const int64_t lo = spec.use_const_pool
+                               ? bound_consts_[s]
+                               : spec.int64_ranges[in.operand].lo;
+        const int64_t hi =
             spec.use_const_pool
-                ? static_cast<uint64_t>(
-                      bound_consts_[spec.inst_const_slot[pc] + 1])
-                : spec.reciprocals[inst.operand].abs_d;
-        if (child.may_be_nonnull) {
-          const uint64_t rem_bound = std::min<uint64_t>(
-              abs_d - 1,
-              static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
-          const auto bound = static_cast<int64_t>(rem_bound);
-          stk.back() = {.may_be_nonnull = true,
-                        .may_be_null = child.may_be_null,
-                        .lo = child.lo < 0 ? -bound : 0,
-                        .hi = child.hi > 0 ? bound : 0};
-        } else {
-          stk.back() = {.may_be_nonnull = false, .may_be_null = true};
+                ? static_cast<int64_t>(
+                      static_cast<uint64_t>(lo) +
+                      static_cast<uint64_t>(bound_consts_[s + 1]))
+                : spec.int64_ranges[in.operand].hi;
+        c = c.may_be_nonnull
+                ? AbstractSlot::Bool(c.lo >= lo && c.hi <= hi,
+                                     c.hi < lo || c.lo > hi, c.may_be_null)
+                : AbstractSlot::Null();
+        break;
+      }
+      case Op::kDivInt64Const:
+      case Op::kModInt64Const: {
+        AbstractSlot& c = stk.back();
+        if (!c.may_be_nonnull) {
+          c = AbstractSlot::Null();
+          break;
         }
-        edges.push_back(
-            {.target = pc + 1, .may_be_active = true, .stk = std::move(stk)});
+        ReciprocalDivModSpec r{};
+        if (spec.use_const_pool) {
+          const uint32_t s = spec.inst_const_slot[pc];
+          r.recip = static_cast<uint64_t>(bound_consts_[s]);
+          r.abs_d = static_cast<uint64_t>(bound_consts_[s + 1]);
+          r.divisor = static_cast<int64_t>(
+              bound_consts_[s + 2] != 0 ? (uint64_t{0} - r.abs_d) : r.abs_d);
+        } else {
+          r = spec.reciprocals[in.operand];
+        }
+        if (in.opcode == Op::kModInt64Const) {
+          c = ModInterval(c, c.may_be_null, r.abs_d);
+        } else {
+          const auto [q0, q1] = std::minmax({r.Div(c.lo), r.Div(c.hi)});
+          c = AbstractSlot::Range(c.may_be_null, q0, q1);
+        }
         break;
       }
       default:
         return false;
+    }
+    if (fall) {
+      edges.push_back({.target = pc + 1, .stk = std::move(stk)});
     }
   }
   return true;
@@ -3586,168 +2444,134 @@ bool JitBranchlessProgram::ProveOverflowFree(
 
 namespace {
 
+using ByteSpan = std::pair<const void*, size_t>;
+using ColDesc = JitBranchlessProgram::Impl::CompiledColDesc;
+
 // Lean proof:
 //   lean/TinylambOpt/ResearchProofs/JitFrontiers/VectorMemory/
 //     (ForwardCopy.DisjointDistance)
-// Verifies two half-open byte intervals `[a, a + a_bytes)` and
-// `[b, b + b_bytes)` are disjoint so LLVM `noalias` preconditions hold.
-bool AnyInputHasNulls(std::span<const JitColumnInput> columns) noexcept {
-  return std::ranges::any_of(
-      columns, [](const JitColumnInput& col) { return col.has_nulls; });
+bool AnyInputHasNulls(span<const JitColumnInput> cols) noexcept {
+  return std::ranges::any_of(cols, &JitColumnInput::has_nulls);
 }
 
-bool ByteSpansOverlap(const void* a, size_t a_bytes, const void* b,
-                      size_t b_bytes) noexcept {
-  if (a == nullptr || b == nullptr || a_bytes == 0 || b_bytes == 0) {
+bool ByteSpansOverlap(const void* a, size_t an, const void* b,
+                      size_t bn) noexcept {
+  if (a == nullptr || b == nullptr || an == 0 || bn == 0) {
     return false;
   }
   const auto a0 = reinterpret_cast<uintptr_t>(a);
   const auto b0 = reinterpret_cast<uintptr_t>(b);
-  const uintptr_t a1 = a0 + a_bytes;
-  const uintptr_t b1 = b0 + b_bytes;
-  return a0 < b1 && b0 < a1;
+  return a0 < (b0 + bn) && b0 < (a0 + an);
 }
 
-bool ValidateRuntimeColumns(
-    std::span<const JitColumnEncodingSpec> expected_encodings,
-    std::span<const JitColumnInput> columns) noexcept {
-  if (columns.size() != expected_encodings.size()) {
+bool ValidateRuntimeColumns(span<const EncSpec> encs,
+                            span<const JitColumnInput> cols) noexcept {
+  if (cols.size() != encs.size()) {
     return false;
   }
-  for (size_t u = 0; u < columns.size(); ++u) {
-    const JitColumnInput& col = columns[u];
-    const JitColumnEncodingSpec& expected = expected_encodings[u];
-    if (col.encoding != expected.encoding) {
+  for (size_t i = 0; i < cols.size(); ++i) {
+    const auto& c = cols[i];
+    const auto& e = encs[i];
+    if (c.encoding != e.encoding || (!e.has_nulls && c.has_nulls) ||
+        (c.has_nulls && c.nulls == nullptr) ||
+        (c.encoding == Enc::kFlat && c.values == nullptr) ||
+        (IsBitPacked(c.encoding) &&
+         (c.bit_width != e.bit_width ||
+          (c.bit_width > 0 && c.packed_codes == nullptr))) ||
+        (c.encoding == Enc::kDictInt64 && c.dict_size > 0 &&
+         c.dict_values == nullptr)) {
       return false;
-    }
-    if (!expected.has_nulls && col.has_nulls) {
-      return false;
-    }
-    if (col.has_nulls && col.nulls == nullptr) {
-      return false;
-    }
-    switch (col.encoding) {
-      case JitColumnEncoding::kFlat:
-        if (col.values == nullptr) {
-          return false;
-        }
-        break;
-      case JitColumnEncoding::kConstant:
-        break;
-      case JitColumnEncoding::kForBitPack:
-        if (col.bit_width != expected.bit_width) {
-          return false;
-        }
-        if (col.bit_width > 0 && col.packed_codes == nullptr) {
-          return false;
-        }
-        break;
-      case JitColumnEncoding::kDictInt64:
-        if (col.bit_width != expected.bit_width) {
-          return false;
-        }
-        if (col.bit_width > 0 && col.packed_codes == nullptr) {
-          return false;
-        }
-        if (col.dict_size > 0 && col.dict_values == nullptr) {
-          return false;
-        }
-        break;
     }
   }
   return true;
 }
 
-bool ValidateRuntimeColumns(const ValidatedProgram& spec,
-                            std::span<const JitColumnInput> columns) noexcept {
-  return ValidateRuntimeColumns(spec.column_encodings, columns);
-}
-
-bool InputColumnOverlaps(const JitColumnInput& col, size_t count,
-                         const void* out_ptr, size_t out_bytes) noexcept {
-  if (col.has_nulls && ByteSpansOverlap(col.nulls, count, out_ptr, out_bytes)) {
-    return true;
-  }
-  switch (col.encoding) {
-    case JitColumnEncoding::kFlat:
-      return ByteSpansOverlap(col.values, count * sizeof(int64_t), out_ptr,
-                              out_bytes);
-    case JitColumnEncoding::kConstant:
-      return false;
-    case JitColumnEncoding::kForBitPack:
-      if (col.bit_width > 0) {
-        const size_t packed_bytes =
-            ((count * static_cast<size_t>(col.bit_width)) + 7U) / 8U;
-        return ByteSpansOverlap(col.packed_codes, packed_bytes, out_ptr,
-                                out_bytes);
-      }
-      return false;
-    case JitColumnEncoding::kDictInt64:
-      if (col.bit_width > 0) {
-        const size_t packed_bytes =
-            ((count * static_cast<size_t>(col.bit_width)) + 7U) / 8U;
-        if (ByteSpansOverlap(col.packed_codes, packed_bytes, out_ptr,
-                             out_bytes)) {
-          return true;
-        }
-      }
-      if (col.dict_size > 0) {
-        return ByteSpansOverlap(
-            col.dict_values,
-            static_cast<size_t>(col.dict_size) * sizeof(int64_t), out_ptr,
-            out_bytes);
-      }
-      return false;
-  }
-  return false;
-}
-
-void FillColDescs(std::span<const JitColumnEncodingSpec> expected_encodings,
-                  std::span<const JitColumnInput> columns, size_t row_offset,
-                  bool any_input_nulls,
-                  JitBranchlessProgram::Impl::CompiledColDesc* out) noexcept {
-  for (size_t u = 0; u < columns.size(); ++u) {
-    const JitColumnInput& col = columns[u];
-    auto& desc = out[u];
-    desc = {};
-    switch (col.encoding) {
-      case JitColumnEncoding::kFlat:
-        desc.data_ptr = col.values + row_offset;
-        break;
-      case JitColumnEncoding::kConstant:
-        desc.base_or_dict_size = col.base_value;
-        break;
-      case JitColumnEncoding::kForBitPack:
-        if (col.bit_width > 0) {
-          desc.data_ptr =
-              col.packed_codes +
-              ((row_offset * static_cast<size_t>(col.bit_width)) / 8U);
-        }
-        desc.base_or_dict_size = col.base_value;
-        break;
-      case JitColumnEncoding::kDictInt64:
-        if (col.bit_width > 0) {
-          desc.data_ptr =
-              col.packed_codes +
-              ((row_offset * static_cast<size_t>(col.bit_width)) / 8U);
-        }
-        desc.dict_ptr = col.dict_size > 0 ? col.dict_values : &kDummyDictZero;
-        desc.base_or_dict_size = static_cast<int64_t>(col.dict_size);
-        break;
+bool AnyColumnOverlaps(span<const JitColumnInput> cols, size_t count,
+                       const void* p, size_t n) noexcept {
+  return std::ranges::any_of(cols, [&](const JitColumnInput& c) {
+    if (c.has_nulls && ByteSpansOverlap(c.nulls, count, p, n)) {
+      return true;
     }
-    if (any_input_nulls && expected_encodings[u].has_nulls) {
-      desc.nulls_ptr =
-          col.has_nulls ? (col.nulls + row_offset) : kZeroNullSlice.data();
+    if (c.encoding == Enc::kFlat) {
+      return ByteSpansOverlap(c.values, count * sizeof(int64_t), p, n);
+    }
+    if (IsBitPacked(c.encoding) && c.bit_width > 0 &&
+        ByteSpansOverlap(c.packed_codes,
+                         ((count * size_t{c.bit_width}) + 7U) / 8U, p, n)) {
+      return true;
+    }
+    return c.encoding == Enc::kDictInt64 && c.dict_size > 0 &&
+           ByteSpansOverlap(c.dict_values,
+                            size_t{c.dict_size} * sizeof(int64_t), p, n);
+  });
+}
+
+bool OutputsDisjoint(span<const JitColumnInput> cols, size_t count,
+                     span<const ByteSpan> outs) noexcept {
+  for (size_t i = 0; i < outs.size(); ++i) {
+    if (outs[i].first == nullptr ||
+        AnyColumnOverlaps(cols, count, outs[i].first, outs[i].second)) {
+      return false;
+    }
+    for (size_t j = i + 1; j < outs.size(); ++j) {
+      if (ByteSpansOverlap(outs[i].first, outs[i].second, outs[j].first,
+                           outs[j].second)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+void FillColDescs(span<const EncSpec> encs, span<const JitColumnInput> cols,
+                  size_t off, bool any_nulls, ColDesc* out) noexcept {
+  for (size_t i = 0; i < cols.size(); ++i) {
+    const auto& c = cols[i];
+    ColDesc& d = out[i] = {};
+    if (c.encoding == Enc::kFlat) {
+      d.data_ptr = c.values + off;
+    } else {
+      if (IsBitPacked(c.encoding) && c.bit_width > 0) {
+        d.data_ptr = c.packed_codes + ((off * size_t{c.bit_width}) / 8U);
+      }
+      const bool is_dict = c.encoding == Enc::kDictInt64;
+      if (is_dict) {
+        d.dict_ptr = c.dict_size > 0 ? c.dict_values : &kDummyDictZero;
+      }
+      d.base_or_dict_size =
+          is_dict ? static_cast<int64_t>(c.dict_size) : c.base_value;
+    }
+    if (any_nulls && encs[i].has_nulls) {
+      d.nulls_ptr = c.has_nulls ? (c.nulls + off) : kZeroNullSlice.data();
     }
   }
 }
 
-void FillColDescs(const ValidatedProgram& spec,
-                  std::span<const JitColumnInput> columns, size_t row_offset,
-                  bool any_input_nulls,
-                  JitBranchlessProgram::Impl::CompiledColDesc* out) noexcept {
-  FillColDescs(spec.column_encodings, columns, row_offset, any_input_nulls,
-               out);
+template <typename SliceFn>
+bool RunKernelSlices(span<const EncSpec> encs, span<const JitColumnInput> cols,
+                     size_t count, bool any_nulls, SliceFn&& fn) {
+  array<ColDesc, kMaxJitReferencedColumns> descs{};
+  const size_t step = any_nulls ? kZeroNullSliceRows : count;
+  for (size_t off = 0; off < count; off += step) {
+    const size_t n = std::min(step, count - off);
+    FillColDescs(encs, cols, off, any_nulls, descs.data());
+    if (!fn(descs.data(), off, n)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <typename Fn>
+Fn ResolveBranchlessFn(const JitBranchlessProgram& prog,
+                       JitBranchlessProgram::Impl* impl,
+                       span<const JitColumnInput> cols, bool filter_only,
+                       bool* any_nulls, bool* out_unchecked) {
+  *any_nulls = AnyInputHasNulls(cols);
+  const bool unchecked = prog.ProveOverflowFree(cols);
+  SetOpt(out_unchecked, unchecked);
+  return reinterpret_cast<Fn>(
+      impl->EnsureVariant(*any_nulls, filter_only, !unchecked));
 }
 
 }  // namespace
@@ -3761,83 +2585,37 @@ bool JitBranchlessProgram::Evaluate(std::span<const JitColumnInput> columns,
     return false;
   }
   if (count == 0) {
-    if (out_has_any_null != nullptr) {
-      *out_has_any_null = false;
-    }
-    if (out_used_unchecked != nullptr) {
-      *out_used_unchecked = true;
-    }
+    SetOpt(out_has_any_null, false);
+    SetOpt(out_used_unchecked, true);
     return true;
   }
-  if (!ValidateRuntimeColumns(impl_->spec, columns)) {
+  const array<ByteSpan, 2> outs{
+      {{out_values, count * sizeof(int64_t)}, {out_nulls, count}}};
+  if (!ValidateRuntimeColumns(impl_->spec.column_encodings, columns) ||
+      !OutputsDisjoint(columns, count, outs)) {
     return false;
   }
-  if (out_values == nullptr || out_nulls == nullptr) {
-    return false;
-  }
-  const size_t val_bytes = count * sizeof(int64_t);
-  if (ByteSpansOverlap(out_values, val_bytes, out_nulls, count)) {
-    return false;
-  }
-  for (const JitColumnInput& col : columns) {
-    if (InputColumnOverlaps(col, count, out_values, val_bytes) ||
-        InputColumnOverlaps(col, count, out_nulls, count)) {
-      return false;
-    }
-  }
-
-  const bool any_input_nulls = AnyInputHasNulls(columns);
-  const bool unchecked = ProveOverflowFree(columns);
-  if (out_used_unchecked != nullptr) {
-    *out_used_unchecked = unchecked;
-  }
-
-  std::array<Impl::CompiledColDesc, kMaxJitReferencedColumns> descs{};
-  const int64_t* const_pool =
-      bound_consts_.empty() ? nullptr : bound_consts_.data();
-
-  if (!any_input_nulls) {
-    const auto fn = reinterpret_cast<Impl::EvalFn>(impl_->EnsureVariant(
-        /*nullable_cols=*/false, /*filter_only=*/false,
-        /*checked=*/!unchecked));
-    if (fn == nullptr) {
-      return false;
-    }
-    FillColDescs(impl_->spec, columns, 0, false, descs.data());
-    uint8_t any_null = 0;
-    uint8_t any_err = 0;
-    fn(descs.data(), static_cast<uint64_t>(count), const_pool, out_values,
-       out_nulls, &any_null, &any_err);
-    if (out_has_any_null != nullptr) {
-      *out_has_any_null = any_null != 0;
-    }
-    return any_err == 0;
-  }
-
-  const auto fn = reinterpret_cast<Impl::EvalFn>(impl_->EnsureVariant(
-      /*nullable_cols=*/true, /*filter_only=*/false, /*checked=*/!unchecked));
+  bool any_nulls = false;
+  const auto fn = ResolveBranchlessFn<Impl::EvalFn>(
+      *this, impl_.get(), columns, false, &any_nulls, out_used_unchecked);
   if (fn == nullptr) {
     return false;
   }
-  bool accumulated_null = false;
-  size_t offset = 0;
-  while (offset < count) {
-    const size_t slice = std::min(count - offset, kZeroNullSliceRows);
-    FillColDescs(impl_->spec, columns, offset, true, descs.data());
-    uint8_t slice_null = 0;
-    uint8_t slice_err = 0;
-    fn(descs.data(), static_cast<uint64_t>(slice), const_pool,
-       out_values + offset, out_nulls + offset, &slice_null, &slice_err);
-    if (slice_err != 0) {
-      return false;
-    }
-    accumulated_null = accumulated_null || (slice_null != 0);
-    offset += slice;
+  const int64_t* pool = bound_consts_.empty() ? nullptr : bound_consts_.data();
+  bool acc_null = false;
+  const bool ok =
+      RunKernelSlices(impl_->spec.column_encodings, columns, count, any_nulls,
+                      [&](const ColDesc* d, size_t off, size_t n) {
+                        uint8_t sn = 0, se = 0;
+                        CallJit(fn, d, static_cast<uint64_t>(n), pool,
+                                out_values + off, out_nulls + off, &sn, &se);
+                        acc_null = acc_null || (sn != 0);
+                        return se == 0;
+                      });
+  if (ok) {
+    SetOpt(out_has_any_null, acc_null);
   }
-  if (out_has_any_null != nullptr) {
-    *out_has_any_null = accumulated_null;
-  }
-  return true;
+  return ok;
 }
 
 TINYLAMB_JIT_CALL_BOUNDARY
@@ -3848,61 +2626,27 @@ bool JitBranchlessProgram::Filter(std::span<const JitColumnInput> columns,
     return false;
   }
   if (count == 0) {
-    if (out_used_unchecked != nullptr) {
-      *out_used_unchecked = true;
-    }
+    SetOpt(out_used_unchecked, true);
     return true;
   }
-  if (!ValidateRuntimeColumns(impl_->spec, columns)) {
+  if (!ValidateRuntimeColumns(impl_->spec.column_encodings, columns) ||
+      AnyColumnOverlaps(columns, count, out_keep, count)) {
     return false;
   }
-  for (const JitColumnInput& col : columns) {
-    if (InputColumnOverlaps(col, count, out_keep, count)) {
-      return false;
-    }
-  }
-
-  const bool any_input_nulls = AnyInputHasNulls(columns);
-  const bool unchecked = ProveOverflowFree(columns);
-  if (out_used_unchecked != nullptr) {
-    *out_used_unchecked = unchecked;
-  }
-
-  std::array<Impl::CompiledColDesc, kMaxJitReferencedColumns> descs{};
-  const int64_t* const_pool =
-      bound_consts_.empty() ? nullptr : bound_consts_.data();
-
-  if (!any_input_nulls) {
-    const auto fn = reinterpret_cast<Impl::FilterFn>(impl_->EnsureVariant(
-        /*nullable_cols=*/false, /*filter_only=*/true, /*checked=*/!unchecked));
-    if (fn == nullptr) {
-      return false;
-    }
-    FillColDescs(impl_->spec, columns, 0, false, descs.data());
-    uint8_t any_err = 0;
-    fn(descs.data(), static_cast<uint64_t>(count), const_pool, out_keep,
-       &any_err);
-    return any_err == 0;
-  }
-
-  const auto fn = reinterpret_cast<Impl::FilterFn>(impl_->EnsureVariant(
-      /*nullable_cols=*/true, /*filter_only=*/true, /*checked=*/!unchecked));
+  bool any_nulls = false;
+  const auto fn = ResolveBranchlessFn<Impl::FilterFn>(
+      *this, impl_.get(), columns, true, &any_nulls, out_used_unchecked);
   if (fn == nullptr) {
     return false;
   }
-  size_t offset = 0;
-  while (offset < count) {
-    const size_t slice = std::min(count - offset, kZeroNullSliceRows);
-    FillColDescs(impl_->spec, columns, offset, true, descs.data());
-    uint8_t slice_err = 0;
-    fn(descs.data(), static_cast<uint64_t>(slice), const_pool,
-       out_keep + offset, &slice_err);
-    if (slice_err != 0) {
-      return false;
-    }
-    offset += slice;
-  }
-  return true;
+  const int64_t* pool = bound_consts_.empty() ? nullptr : bound_consts_.data();
+  return RunKernelSlices(
+      impl_->spec.column_encodings, columns, count, any_nulls,
+      [&](const ColDesc* d, size_t off, size_t n) {
+        uint8_t se = 0;
+        CallJit(fn, d, static_cast<uint64_t>(n), pool, out_keep + off, &se);
+        return se == 0;
+      });
 }
 
 TINYLAMB_JIT_CALL_BOUNDARY
@@ -3915,177 +2659,131 @@ bool JitBranchlessProgram::FilterFirstMatch(
   }
   if (count == 0) {
     *out_match_row = 0;
-    if (out_used_unchecked != nullptr) {
-      *out_used_unchecked = true;
-    }
+    SetOpt(out_used_unchecked, true);
     return true;
   }
-  if (!ValidateRuntimeColumns(impl_->spec, columns)) {
+  if (!ValidateRuntimeColumns(impl_->spec.column_encodings, columns)) {
     return false;
   }
-
-  const bool any_input_nulls = AnyInputHasNulls(columns);
-  const bool unchecked = ProveOverflowFree(columns);
-  if (out_used_unchecked != nullptr) {
-    *out_used_unchecked = unchecked;
-  }
-
-  const auto fn = reinterpret_cast<Impl::FilterFn>(impl_->EnsureVariant(
-      any_input_nulls, /*filter_only=*/true, /*checked=*/!unchecked));
+  bool any_nulls = false;
+  const auto fn = ResolveBranchlessFn<Impl::FilterFn>(
+      *this, impl_.get(), columns, true, &any_nulls, out_used_unchecked);
   if (fn == nullptr) {
     return false;
   }
-
-  std::array<Impl::CompiledColDesc, kMaxJitReferencedColumns> descs{};
-  const int64_t* const_pool =
-      bound_consts_.empty() ? nullptr : bound_consts_.data();
+  array<ColDesc, kMaxJitReferencedColumns> descs{};
+  const int64_t* pool = bound_consts_.empty() ? nullptr : bound_consts_.data();
   constexpr size_t kBallotLanes = 64;
-  std::array<uint8_t, kBallotLanes> keep_buf{};
-
+  array<uint8_t, kBallotLanes> keep{};
   // Lean proof:
   //   lean/TinylambOpt/ResearchProofs/JitFrontiers/PredicateBallots_All.lean
   //     (LimitBeforeFault, TrapBallot, MaskedTruth)
-  // Process 64-lane ballot slices sequentially: a fault in a slice before an
-  // earlier confirmed match bails out cleanly so scalar evaluation picks the
-  // exact earliest event (match vs fault).
-  size_t offset = 0;
-  while (offset < count) {
-    const size_t slice = std::min(count - offset, kBallotLanes);
-    FillColDescs(impl_->spec, columns, offset, any_input_nulls, descs.data());
-    uint8_t slice_err = 0;
-    fn(descs.data(), static_cast<uint64_t>(slice), const_pool, keep_buf.data(),
-       &slice_err);
-    if (slice_err != 0) {
+  for (size_t off = 0; off < count; off += kBallotLanes) {
+    const size_t n = std::min(count - off, kBallotLanes);
+    FillColDescs(impl_->spec.column_encodings, columns, off, any_nulls,
+                 descs.data());
+    uint8_t se = 0;
+    fn(descs.data(), static_cast<uint64_t>(n), pool, keep.data(), &se);
+    if (se != 0) {
       return false;
     }
-    for (size_t i = 0; i < slice; ++i) {
-      if (keep_buf[i] != 0) {
-        *out_match_row = offset + i;
+    for (size_t i = 0; i < n; ++i) {
+      if (keep[i] != 0) {
+        *out_match_row = off + i;
         return true;
       }
     }
-    offset += slice;
   }
   *out_match_row = count;
   return true;
 }
 
-// ============================================================================
-// Stage-Wide Fused LLVM ORC JIT Module (`JitStageProgram`)
-// ============================================================================
-
-static_assert(sizeof(JitStageAggState) == 40);
-static_assert(offsetof(JitStageAggState, value) == 0);
-static_assert(offsetof(JitStageAggState, count) == 8);
-static_assert(offsetof(JitStageAggState, overflow) == 16);
-static_assert(offsetof(JitStageAggState, min_prefix) == 24);
-static_assert(offsetof(JitStageAggState, max_prefix) == 32);
+// Stage-Wide Fused LLVM ORC JIT Module (`JitStageProgram`).
+static_assert(sizeof(JitStageAggState) == 40 &&
+              offsetof(JitStageAggState, value) == 0 &&
+              offsetof(JitStageAggState, count) == 8 &&
+              offsetof(JitStageAggState, overflow) == 16 &&
+              offsetof(JitStageAggState, min_prefix) == 24 &&
+              offsetof(JitStageAggState, max_prefix) == 32);
 
 namespace {
 
+using Agg = JitStageAggKind;
 constexpr size_t kMaxStageOutputs = 32;
-
-enum class StageMode : uint8_t {
-  kFilterProject = 0,
-  kFilterAggregate = 1,
-};
+enum class StageMode : uint8_t { kFilterProject = 0, kFilterAggregate = 1 };
 
 struct ValidatedStage {
   StageMode mode{StageMode::kFilterProject};
-  std::optional<ValidatedProgram> predicate;
-  std::vector<ValidatedProgram> exprs;
-  std::vector<JitStageAggKind> agg_kinds;
-  std::vector<uint16_t> referenced_columns;
-  std::vector<JitColumnEncodingSpec> column_encodings;
-  std::vector<bool> col_used_in_pred;
-  std::vector<uint16_t> pred_col_map;
-  std::vector<std::vector<uint16_t>> expr_col_maps;
+  optional<ValidatedProgram> predicate;
+  vector<ValidatedProgram> exprs;
+  vector<Agg> agg_kinds;
+  vector<uint16_t> referenced_columns, pred_col_map;
+  vector<EncSpec> column_encodings;
+  vector<bool> col_used_in_pred;
+  vector<vector<uint16_t>> expr_col_maps;
   std::string cache_key;
 };
 
 #ifdef TINYLAMB_HAS_LLVM
-constexpr size_t kMaxStageCacheEntries = 128;
-
-bool FinalizeStageColumnsAndKey(
-    ValidatedStage* stage, const Schema& schema,
-    std::span<const JitColumnEncodingSpec> schema_encodings) {
-  if (!schema_encodings.empty() &&
-      schema_encodings.size() != schema.ColumnCount()) {
+bool FinalizeStageColumnsAndKey(ValidatedStage* stage, const Schema& schema,
+                                span<const EncSpec> schema_encs) {
+  if (!schema_encs.empty() && schema_encs.size() != schema.ColumnCount()) {
     return false;
   }
-  std::unordered_map<uint16_t, uint16_t> schema_to_stage;
-  auto register_cols = [&](const ValidatedProgram& prog, bool in_pred,
-                           std::vector<uint16_t>* out_map) -> bool {
-    out_map->clear();
-    out_map->reserve(prog.referenced_columns.size());
-    for (uint16_t col_idx : prog.referenced_columns) {
-      auto [it, inserted] = schema_to_stage.try_emplace(
-          col_idx, static_cast<uint16_t>(stage->referenced_columns.size()));
-      if (inserted) {
+  std::unordered_map<uint16_t, uint16_t> to_stage;
+  auto reg = [&](const ValidatedProgram& p, bool in_pred,
+                 vector<uint16_t>* out) {
+    out->clear();
+    out->reserve(p.referenced_columns.size());
+    for (uint16_t col : p.referenced_columns) {
+      auto [it, ins] = to_stage.try_emplace(
+          col, static_cast<uint16_t>(stage->referenced_columns.size()));
+      if (ins) {
         if (stage->referenced_columns.size() >= kMaxJitReferencedColumns) {
           return false;
         }
-        stage->referenced_columns.push_back(col_idx);
+        stage->referenced_columns.push_back(col);
         stage->col_used_in_pred.push_back(in_pred);
       } else if (in_pred) {
         stage->col_used_in_pred[it->second] = true;
       }
-      out_map->push_back(it->second);
+      out->push_back(it->second);
     }
     return true;
   };
-
-  if (stage->predicate.has_value() &&
-      !register_cols(*stage->predicate, /*in_pred=*/true,
-                     &stage->pred_col_map)) {
+  if (stage->predicate && !reg(*stage->predicate, true, &stage->pred_col_map)) {
     return false;
   }
   stage->expr_col_maps.resize(stage->exprs.size());
   for (size_t j = 0; j < stage->exprs.size(); ++j) {
     if (!stage->exprs[j].instructions.empty() &&
-        !register_cols(stage->exprs[j], /*in_pred=*/false,
-                       &stage->expr_col_maps[j])) {
+        !reg(stage->exprs[j], false, &stage->expr_col_maps[j])) {
       return false;
     }
   }
-  if (!ResolveColumnEncodings(stage->referenced_columns, schema_encodings,
+  if (!ResolveColumnEncodings(stage->referenced_columns, schema_encs,
                               &stage->column_encodings)) {
     return false;
   }
-
+  const bool is_fp = stage->mode == StageMode::kFilterProject;
   std::string key;
   key.reserve(256);
-  key.append(stage->mode == StageMode::kFilterProject ? "FP;" : "FA;");
+  key.append(is_fp ? "FP;" : "FA;");
   AppendColumnEncodingsKey(stage->referenced_columns.size(),
                            stage->column_encodings, &key);
-  key.append(stage->predicate.has_value() ? ";P=1;" : ";P=0;");
-  if (stage->predicate.has_value()) {
+  key.append(stage->predicate ? ";P=1;" : ";P=0;");
+  if (stage->predicate) {
     AppendProgramInstructionsKey(*stage->predicate, stage->pred_col_map,
                                  nullptr, &key);
   }
-  if (stage->mode == StageMode::kFilterProject) {
-    key.append("|O=");
-    key.append(std::to_string(stage->exprs.size()));
-    key.push_back(';');
-    for (size_t j = 0; j < stage->exprs.size(); ++j) {
-      key.append("#");
-      key.append(std::to_string(j));
-      key.push_back(':');
-      AppendProgramInstructionsKey(stage->exprs[j], stage->expr_col_maps[j],
+  const size_t cnt = is_fp ? stage->exprs.size() : stage->agg_kinds.size();
+  key.append((is_fp ? "|O=" : "|A=") + std::to_string(cnt) + ";");
+  for (size_t i = 0; i < cnt; ++i) {
+    const size_t tag = is_fp ? i : static_cast<size_t>(stage->agg_kinds[i]);
+    key.append("#" + std::to_string(tag) + ":");
+    if (is_fp || stage->agg_kinds[i] != Agg::kCountStar) {
+      AppendProgramInstructionsKey(stage->exprs[i], stage->expr_col_maps[i],
                                    nullptr, &key);
-    }
-  } else {
-    key.append("|A=");
-    key.append(std::to_string(stage->agg_kinds.size()));
-    key.push_back(';');
-    for (size_t a = 0; a < stage->agg_kinds.size(); ++a) {
-      key.append("#");
-      key.append(std::to_string(static_cast<uint32_t>(stage->agg_kinds[a])));
-      key.push_back(':');
-      if (stage->agg_kinds[a] != JitStageAggKind::kCountStar) {
-        AppendProgramInstructionsKey(stage->exprs[a], stage->expr_col_maps[a],
-                                     nullptr, &key);
-      }
     }
   }
   stage->cache_key = std::move(key);
@@ -4096,23 +2794,17 @@ bool FinalizeStageColumnsAndKey(
 }  // namespace
 
 struct JitStageProgram::Impl {
-  using CompiledColDesc = JitBranchlessProgram::Impl::CompiledColDesc;
-  using FilterProjectFn = uint8_t (*)(
-      const CompiledColDesc* cols, uint64_t count, int64_t* const* out_values,
-      uint8_t* const* out_nulls, uint8_t* out_any_nulls, uint64_t* out_count,
-      uint32_t* out_selected_indices);
-  using FilterAggFn = uint8_t (*)(const CompiledColDesc* cols, uint64_t count,
-                                  JitStageAggState* states,
-                                  uint64_t* out_selected_rows);
-
+  using FilterProjectFn = uint8_t (*)(const ColDesc*, uint64_t, int64_t* const*,
+                                      uint8_t* const*, uint8_t*, uint64_t*,
+                                      uint32_t*);
+  using FilterAggFn = uint8_t (*)(const ColDesc*, uint64_t, JitStageAggState*,
+                                  uint64_t*);
 #ifdef TINYLAMB_HAS_LLVM
   std::shared_ptr<const jit_detail::CompiledModuleHandle> jit;
 #endif
   ValidatedStage spec;
-  FilterProjectFn fp_nonnull{nullptr};
-  FilterProjectFn fp_nullable{nullptr};
-  FilterAggFn fa_nonnull{nullptr};
-  FilterAggFn fa_nullable{nullptr};
+  FilterProjectFn fp_nonnull{nullptr}, fp_nullable{nullptr};
+  FilterAggFn fa_nonnull{nullptr}, fa_nullable{nullptr};
   double compile_ms{0.0};
 };
 
@@ -4122,542 +2814,351 @@ namespace {
 using StageImplPtr = std::shared_ptr<JitStageProgram::Impl>;
 using StageCache = jit_detail::SingleflightJitCache<std::string, StageImplPtr>;
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-StageCache& stage_program_cache =
-    *new StageCache(kMaxStageCacheEntries, size_t{16} << 20);
+StageCache& stage_program_cache = *new StageCache(128, size_t{16} << 20);
 
-llvm::MDNode* StageUnlikelyWeights(llvm::LLVMContext& ctx) {
-  auto* i32 = llvm::Type::getInt32Ty(ctx);
-  const std::array<llvm::Metadata*, 3> md = {
-      llvm::MDString::get(ctx, "branch_weights"),
-      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i32, 1)),
-      llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i32, 100000)),
-  };
-  return llvm::MDNode::get(ctx, md);
+llvm::MDNode* StageUnlikelyWeights(IrUnit& u) {
+  return llvm::MDNode::get(*u.ctx,
+                           {llvm::MDString::get(*u.ctx, "branch_weights"),
+                            llvm::ConstantAsMetadata::get(u.I32(1)),
+                            llvm::ConstantAsMetadata::get(u.I32(100000))});
 }
 
-std::vector<SsaLane> GatherExprLanes(std::span<const SsaLane> stage_lanes,
-                                     std::span<const uint16_t> col_map) {
-  std::vector<SsaLane> out;
+vector<SsaLane> GatherExprLanes(span<const SsaLane> lanes,
+                                span<const uint16_t> col_map) {
+  vector<SsaLane> out;
   out.reserve(col_map.size());
-  for (uint16_t idx : col_map) {
-    out.push_back(stage_lanes[idx]);
+  for (uint16_t i : col_map) {
+    out.push_back(lanes[i]);
   }
   return out;
 }
 
-bool EmitStagePredAndSurviveLoads(
-    llvm::Module* module, llvm::IRBuilder<>& builder,
-    const ValidatedStage& stage, const StageInputArgs& in_args,
-    const OverflowIntrinsics& ovf, llvm::MDNode* unlikely, llvm::Value* index,
-    llvm::BasicBlock* pred_bb, llvm::BasicBlock* pred_check_bb,
-    llvm::BasicBlock* survive_bb, llvm::BasicBlock* latch_bb,
-    llvm::BasicBlock* err_bb, std::vector<SsaLane>* loaded_cols,
-    llvm::Value** out_survive_err) {
+struct StageKernelFrame {
+  LFn* inner_fn{nullptr};
+  StageInputArgs in_args;
+  Val* count{nullptr};
+  vector<Val*> out_ptrs;
+  OverflowIntrinsics ovf;
+  llvm::MDNode* unlikely{nullptr};
+  BB *entry{nullptr}, *loop{nullptr}, *pred_bb{nullptr},
+      *pred_check_bb{nullptr}, *survive_bb{nullptr}, *latch_bb{nullptr},
+      *exit_bb{nullptr}, *err_bb{nullptr};
+  Phi* index{nullptr};
+};
+
+StageKernelFrame CreateStageFrame(IrUnit& u, const ValidatedStage& stage,
+                                  bool nullable, size_t n_out,
+                                  std::string_view outer_name) {
+  StageKernelFrame f;
+  f.inner_fn = CreateEncodedInnerKernelFn(
+      u, stage.column_encodings, nullable, u.i8, 0, n_out, outer_name,
+      &f.in_args, &f.count, nullptr, &f.out_ptrs);
+  f.ovf = GetOverflowIntrinsics(u, true);
+  f.unlikely = StageUnlikelyWeights(u);
+  f.entry = u.BB(f.inner_fn, "entry");
+  f.loop = u.BB(f.inner_fn, "loop");
+  f.pred_bb = u.BB(f.inner_fn, "pred");
+  if (stage.predicate) {
+    f.pred_check_bb = u.BB(f.inner_fn, "pred_check");
+  }
+  f.survive_bb = u.BB(f.inner_fn, "survive");
+  f.latch_bb = u.BB(f.inner_fn, "latch");
+  f.exit_bb = u.BB(f.inner_fn, "exit");
+  f.err_bb = u.BB(f.inner_fn, "err");
+  u.b.SetInsertPoint(f.err_bb);
+  u.b.CreateRet(u.b.getInt8(1));
+  u.b.SetInsertPoint(f.entry);
+  EmitCompressedBitpackBounds(u, stage.column_encodings, f.count, &f.in_args);
+  return f;
+}
+
+template <typename BodyFn>
+bool RunStageLoop(IrUnit& u, const ValidatedStage& stage, StageKernelFrame* f,
+                  span<Val* const> inits, BodyFn&& body,
+                  vector<Phi*>* out_phis) {
   const size_t k = stage.referenced_columns.size();
   const bool has_pred = stage.predicate.has_value();
+  u.b.CreateBr(f->loop);
+  u.b.SetInsertPoint(f->loop);
+  f->index = u.b.CreatePHI(u.i64, 2, "index");
+  f->index->addIncoming(u.I64(0), f->entry);
+  vector<Phi*> phis(inits.size());
+  for (size_t i = 0; i < inits.size(); ++i) {
+    phis[i] = u.b.CreatePHI(inits[i]->getType(), 2);
+    phis[i]->addIncoming(inits[i], f->entry);
+  }
+  u.b.CreateCondBr(u.Ult(f->index, f->count), f->pred_bb, f->exit_bb);
 
-  auto load_subset = [&](bool pred_phase, llvm::Value* err_init) {
-    llvm::Value* err = err_init;
-    for (size_t u = 0; u < k; ++u) {
-      const bool take = pred_phase ? (!has_pred || stage.col_used_in_pred[u])
-                                   : (has_pred && !stage.col_used_in_pred[u]);
-      if (take) {
-        (*loaded_cols)[u] = EmitLoadCompressedColumn(
-            module, builder, stage.column_encodings[u], in_args.data_ptrs[u],
-            in_args.dict_ptrs[u], in_args.scalars[u], in_args.null_ptrs[u],
-            in_args.total_bytes[u], in_args.last_valid_byte[u], index, &err);
+  vector<SsaLane> cols(k);
+  auto load_subset = [&](bool pred_phase) {
+    Val* err = u.b.getFalse();
+    for (size_t c = 0; c < k; ++c) {
+      if (pred_phase == (!has_pred || stage.col_used_in_pred[c])) {
+        cols[c] = EmitLoadCompressedColumn(u, stage.column_encodings[c],
+                                           f->in_args, c, f->index, &err);
       }
     }
     return err;
   };
-
-  builder.SetInsertPoint(pred_bb);
-  llvm::Value* pred_err = load_subset(/*pred_phase=*/true, builder.getFalse());
+  u.b.SetInsertPoint(f->pred_bb);
+  Val* pred_err = load_subset(true);
   if (has_pred) {
-    auto pred_lanes = GatherExprLanes(*loaded_cols, stage.pred_col_map);
-    auto pred_res = EmitValidatedBytecodeExpr(
-        builder, *stage.predicate, pred_lanes, /*checked_arith=*/true, ovf);
-    if (!pred_res) {
+    auto pr = EmitValidatedBytecodeExpr(
+        u, *stage.predicate, GatherExprLanes(cols, stage.pred_col_map), true,
+        f->ovf);
+    if (!pr) {
       return false;
     }
-    pred_err = builder.CreateOr(pred_err, pred_res->second);
-    builder.CreateCondBr(pred_err, err_bb, pred_check_bb, unlikely);
-
-    builder.SetInsertPoint(pred_check_bb);
-    llvm::Value* keep = builder.CreateAnd(
-        builder.CreateNot(pred_res->first.is_null),
-        builder.CreateICmpNE(pred_res->first.bits, builder.getInt64(0)));
-    builder.CreateCondBr(keep, survive_bb, latch_bb);
+    u.b.CreateCondBr(u.Or(pred_err, pr->second), f->err_bb, f->pred_check_bb,
+                     f->unlikely);
+    u.b.SetInsertPoint(f->pred_check_bb);
+    Val* keep = u.And(u.Not(pr->first.is_null), u.Ne(pr->first.bits, u.I64(0)));
+    u.b.CreateCondBr(keep, f->survive_bb, f->latch_bb);
   } else {
-    builder.CreateCondBr(pred_err, err_bb, survive_bb, unlikely);
+    u.b.CreateCondBr(pred_err, f->err_bb, f->survive_bb, f->unlikely);
   }
 
-  builder.SetInsertPoint(survive_bb);
-  *out_survive_err = load_subset(/*pred_phase=*/false, builder.getFalse());
+  u.b.SetInsertPoint(f->survive_bb);
+  Val* surv_err = load_subset(false);
+  BB* surv_end = nullptr;
+  vector<Val*> nexts(inits.size(), nullptr);
+  if (!body(phis, cols, surv_err, &surv_end, &nexts)) {
+    return false;
+  }
+  u.b.SetInsertPoint(f->latch_bb);
+  for (size_t i = 0; i < phis.size(); ++i) {
+    Val* v = has_pred ? u.Phi2(phis[i]->getType(), phis[i], f->pred_check_bb,
+                               nexts[i], surv_end)
+                      : nexts[i];
+    phis[i]->addIncoming(v, f->latch_bb);
+  }
+  f->index->addIncoming(u.Add(f->index, u.I64(1)), f->latch_bb);
+  u.b.CreateBr(f->loop);
+  u.b.SetInsertPoint(f->exit_bb);
+  *out_phis = std::move(phis);
   return true;
 }
 
-bool EmitStageFilterProjectKernelPair(llvm::Module* module,
-                                      const ValidatedStage& stage,
-                                      bool nullable_cols,
+bool EmitStageFilterProjectKernelPair(IrUnit& u, const ValidatedStage& stage,
+                                      bool nullable,
                                       std::string_view outer_name) {
-  llvm::LLVMContext& ctx = module->getContext();
-  llvm::IRBuilder<> builder(ctx);
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(ctx);
-  llvm::Type* i64 = builder.getInt64Ty();
-  llvm::Type* i8 = builder.getInt8Ty();
-  llvm::Type* i1 = builder.getInt1Ty();
-
-  const size_t k = stage.referenced_columns.size();
   const size_t m = stage.exprs.size();
-  const bool has_pred = stage.predicate.has_value();
-
-  std::vector<llvm::Type*> out_params((m * 2) + 3, ptr_ty);
-  StageInputArgs in_args;
-  llvm::Value* count = nullptr;
-  std::vector<llvm::Value*> out_ptrs;
-  llvm::Function* inner_fn = CreateEncodedInnerKernelFn(
-      module, stage.column_encodings, nullable_cols, i8, ptr_ty, i64, {},
-      out_params, outer_name, &in_args, &count, nullptr, &out_ptrs);
-  std::span<llvm::Value* const> out_val_ptrs(out_ptrs.data(), m);
-  std::span<llvm::Value* const> out_null_ptrs(out_ptrs.data() + m, m);
-  llvm::Value* out_any_nulls = out_ptrs[m * 2];
-  llvm::Value* out_count = out_ptrs[(m * 2) + 1];
-  llvm::Value* out_sel_indices = out_ptrs[(m * 2) + 2];
-
-  const OverflowIntrinsics ovf = GetOverflowIntrinsics(module, i64, true);
-  llvm::MDNode* unlikely = StageUnlikelyWeights(ctx);
-
-  auto* entry = llvm::BasicBlock::Create(ctx, "entry", inner_fn);
-  auto* loop = llvm::BasicBlock::Create(ctx, "loop", inner_fn);
-  auto* pred_bb = llvm::BasicBlock::Create(ctx, "pred", inner_fn);
-  llvm::BasicBlock* pred_check_bb =
-      has_pred ? llvm::BasicBlock::Create(ctx, "pred_check", inner_fn)
-               : nullptr;
-  auto* survive_bb = llvm::BasicBlock::Create(ctx, "survive", inner_fn);
-  auto* store_bb = llvm::BasicBlock::Create(ctx, "store", inner_fn);
-  auto* store_sel_bb = llvm::BasicBlock::Create(ctx, "store_sel", inner_fn);
-  auto* store_done_bb = llvm::BasicBlock::Create(ctx, "store_done", inner_fn);
-  auto* latch_bb = llvm::BasicBlock::Create(ctx, "latch", inner_fn);
-  auto* exit_bb = llvm::BasicBlock::Create(ctx, "exit", inner_fn);
-  auto* err_bb = llvm::BasicBlock::Create(ctx, "err", inner_fn);
-
-  builder.SetInsertPoint(entry);
-  EmitCompressedBitpackBounds(builder, stage.column_encodings, count, &in_args);
-  llvm::Value* has_sel_out = builder.CreateICmpNE(
-      out_sel_indices,
-      llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(ptr_ty)));
-  builder.CreateBr(loop);
-
-  builder.SetInsertPoint(loop);
-  auto* index = builder.CreatePHI(i64, 2, "index");
-  auto* out_idx = builder.CreatePHI(i64, 2, "out_idx");
-  std::vector<llvm::PHINode*> any_null_phis(m);
-  index->addIncoming(builder.getInt64(0), entry);
-  out_idx->addIncoming(builder.getInt64(0), entry);
-  for (size_t j = 0; j < m; ++j) {
-    any_null_phis[j] = builder.CreatePHI(i1, 2, "any_null");
-    any_null_phis[j]->addIncoming(builder.getFalse(), entry);
-  }
-  builder.CreateCondBr(builder.CreateICmpULT(index, count), pred_bb, exit_bb);
-
-  std::vector<SsaLane> loaded_cols(k);
-  llvm::Value* survive_err = nullptr;
-  if (!EmitStagePredAndSurviveLoads(module, builder, stage, in_args, ovf,
-                                    unlikely, index, pred_bb, pred_check_bb,
-                                    survive_bb, latch_bb, err_bb, &loaded_cols,
-                                    &survive_err)) {
+  StageKernelFrame f =
+      CreateStageFrame(u, stage, nullable, (m * 2) + 3, outer_name);
+  Val *out_any = f.out_ptrs[m * 2], *out_cnt = f.out_ptrs[(m * 2) + 1],
+      *out_sel = f.out_ptrs[(m * 2) + 2];
+  Val* has_sel = u.Ne(out_sel, llvm::ConstantPointerNull::get(
+                                   llvm::cast<llvm::PointerType>(u.ptr)));
+  vector<Val*> inits(m + 1, u.b.getFalse());
+  inits[0] = u.I64(0);
+  vector<Phi*> phis;
+  const bool ok = RunStageLoop(
+      u, stage, &f, inits,
+      [&](const vector<Phi*>& ps, span<const SsaLane> cols, Val* serr,
+          BB** surv_end, vector<Val*>* nexts) {
+        vector<SsaLane> lanes(m);
+        for (size_t j = 0; j < m; ++j) {
+          auto r = EmitValidatedBytecodeExpr(
+              u, stage.exprs[j], GatherExprLanes(cols, stage.expr_col_maps[j]),
+              true, f.ovf);
+          if (!r) {
+            return false;
+          }
+          lanes[j] = r->first;
+          serr = u.Or(serr, r->second);
+        }
+        BB *store_bb = u.BB(f.inner_fn, "store"),
+           *sel_bb = u.BB(f.inner_fn, "store_sel"),
+           *done_bb = u.BB(f.inner_fn, "store_done");
+        u.b.CreateCondBr(serr, f.err_bb, store_bb, f.unlikely);
+        u.b.SetInsertPoint(store_bb);
+        for (size_t j = 0; j < m; ++j) {
+          u.StoreAt(u.i64, lanes[j].bits, f.out_ptrs[j], ps[0]);
+          u.StoreAt(u.i8, u.Z8(lanes[j].is_null), f.out_ptrs[m + j], ps[0]);
+          (*nexts)[j + 1] = u.Or(ps[j + 1], lanes[j].is_null);
+        }
+        u.b.CreateCondBr(has_sel, sel_bb, done_bb);
+        u.b.SetInsertPoint(sel_bb);
+        u.StoreAt(u.i32, u.b.CreateTrunc(f.index, u.i32), out_sel, ps[0]);
+        u.b.CreateBr(done_bb);
+        u.b.SetInsertPoint(done_bb);
+        (*nexts)[0] = u.Add(ps[0], u.I64(1));
+        u.b.CreateBr(f.latch_bb);
+        *surv_end = done_bb;
+        return true;
+      },
+      &phis);
+  if (!ok) {
     return false;
   }
-
-  std::vector<SsaLane> out_lanes(m);
+  u.Store(phis[0], out_cnt);
   for (size_t j = 0; j < m; ++j) {
-    auto expr_lanes = GatherExprLanes(loaded_cols, stage.expr_col_maps[j]);
-    auto res = EmitValidatedBytecodeExpr(builder, stage.exprs[j], expr_lanes,
-                                         /*checked_arith=*/true, ovf);
-    if (!res) {
-      return false;
-    }
-    out_lanes[j] = res->first;
-    survive_err = builder.CreateOr(survive_err, res->second);
+    u.StoreAt(u.i8, u.Z8(phis[j + 1]), out_any, u.I64(j));
   }
-  builder.CreateCondBr(survive_err, err_bb, store_bb, unlikely);
-
-  builder.SetInsertPoint(store_bb);
-  std::vector<llvm::Value*> next_any_nulls(m);
-  for (size_t j = 0; j < m; ++j) {
-    builder.CreateStore(out_lanes[j].bits,
-                        builder.CreateGEP(i64, out_val_ptrs[j], out_idx));
-    builder.CreateStore(builder.CreateZExt(out_lanes[j].is_null, i8),
-                        builder.CreateGEP(i8, out_null_ptrs[j], out_idx));
-    next_any_nulls[j] =
-        builder.CreateOr(any_null_phis[j], out_lanes[j].is_null);
-  }
-  builder.CreateCondBr(has_sel_out, store_sel_bb, store_done_bb);
-
-  builder.SetInsertPoint(store_sel_bb);
-  builder.CreateStore(
-      builder.CreateTrunc(index, builder.getInt32Ty()),
-      builder.CreateGEP(builder.getInt32Ty(), out_sel_indices, out_idx));
-  builder.CreateBr(store_done_bb);
-
-  builder.SetInsertPoint(store_done_bb);
-  llvm::Value* next_out_idx = builder.CreateAdd(out_idx, builder.getInt64(1));
-  builder.CreateBr(latch_bb);
-
-  builder.SetInsertPoint(latch_bb);
-  llvm::Value* latch_out_idx = next_out_idx;
-  std::vector<llvm::Value*> latch_any_nulls = next_any_nulls;
-  if (has_pred) {
-    auto* out_phi = builder.CreatePHI(i64, 2, "latch_out_idx");
-    out_phi->addIncoming(out_idx, pred_check_bb);
-    out_phi->addIncoming(next_out_idx, store_done_bb);
-    latch_out_idx = out_phi;
-    for (size_t j = 0; j < m; ++j) {
-      auto* null_phi = builder.CreatePHI(i1, 2, "latch_any_null");
-      null_phi->addIncoming(any_null_phis[j], pred_check_bb);
-      null_phi->addIncoming(next_any_nulls[j], store_done_bb);
-      latch_any_nulls[j] = null_phi;
-    }
-  }
-  llvm::Value* next_index = builder.CreateAdd(index, builder.getInt64(1));
-  builder.CreateBr(loop);
-  index->addIncoming(next_index, latch_bb);
-  out_idx->addIncoming(latch_out_idx, latch_bb);
-  for (size_t j = 0; j < m; ++j) {
-    any_null_phis[j]->addIncoming(latch_any_nulls[j], latch_bb);
-  }
-
-  builder.SetInsertPoint(exit_bb);
-  builder.CreateStore(out_idx, out_count);
-  for (size_t j = 0; j < m; ++j) {
-    builder.CreateStore(
-        builder.CreateZExt(any_null_phis[j], i8),
-        builder.CreateGEP(i8, out_any_nulls, builder.getInt64(j)));
-  }
-  builder.CreateRet(builder.getInt8(0));
-
-  builder.SetInsertPoint(err_bb);
-  builder.CreateRet(builder.getInt8(1));
-
-  const std::array<llvm::Type*, 5> outer_extra = {ptr_ty, ptr_ty, ptr_ty,
-                                                  ptr_ty, ptr_ty};
+  u.b.CreateRet(u.b.getInt8(0));
   EmitEncodedOuterTrampoline(
-      module, builder, stage.column_encodings, nullable_cols, i8, outer_extra,
-      outer_name, inner_fn,
-      [&](llvm::Function::arg_iterator oarg, llvm::Function::arg_iterator,
-          std::vector<llvm::Value*>* call_args) {
-        llvm::Value* arr_out_vals = oarg++;
-        llvm::Value* arr_out_nulls = oarg++;
-        for (llvm::Value* arr : {arr_out_vals, arr_out_nulls}) {
+      u, stage.column_encodings, nullable, u.i8, 5, outer_name, f.inner_fn,
+      [&](LFn::arg_iterator it, LFn::arg_iterator end, vector<Val*>* args) {
+        Val *av = it++, *an = it++;
+        for (Val* arr : {av, an}) {
           for (size_t j = 0; j < m; ++j) {
-            call_args->push_back(builder.CreateLoad(
-                ptr_ty, builder.CreateGEP(ptr_ty, arr, builder.getInt64(j))));
+            args->push_back(u.LoadAt(u.ptr, arr, u.I64(j)));
           }
         }
-        call_args->push_back(oarg++);  // any_nulls
-        call_args->push_back(oarg++);  // out_count
-        call_args->push_back(oarg++);  // sel_indices
+        ForwardArgs(it, end, args);
       });
   return true;
 }
 
-bool EmitStageFilterAggKernelPair(llvm::Module* module,
-                                  const ValidatedStage& stage,
-                                  bool nullable_cols,
-                                  std::string_view outer_name) {
-  llvm::LLVMContext& ctx = module->getContext();
-  llvm::IRBuilder<> builder(ctx);
-  llvm::Type* ptr_ty = llvm::PointerType::getUnqual(ctx);
-  llvm::Type* i64 = builder.getInt64Ty();
-  llvm::Type* i8 = builder.getInt8Ty();
-  auto* pad7_ty = llvm::ArrayType::get(i8, 7);
-  auto* agg_state_ty =
-      llvm::StructType::get(ctx, {i64, i64, i8, pad7_ty, i64, i64});
-
-  const size_t k = stage.referenced_columns.size();
-  const size_t a_cnt = stage.agg_kinds.size();
-  const bool has_pred = stage.predicate.has_value();
-  const bool has_sum = std::ranges::any_of(
-      stage.agg_kinds,
-      [](JitStageAggKind kind) { return kind == JitStageAggKind::kSumInt64; });
-
-  const std::array<llvm::Type*, 2> out_params = {ptr_ty, ptr_ty};
-  StageInputArgs in_args;
-  llvm::Value* count = nullptr;
-  std::vector<llvm::Value*> out_ptrs;
-  llvm::Function* inner_fn = CreateEncodedInnerKernelFn(
-      module, stage.column_encodings, nullable_cols, i8, ptr_ty, i64, {},
-      out_params, outer_name, &in_args, &count, nullptr, &out_ptrs);
-  llvm::Value* states_ptr = out_ptrs[0];
-  llvm::Value* out_sel_ptr = out_ptrs[1];
-
-  const OverflowIntrinsics ovf = GetOverflowIntrinsics(module, i64, true);
-  llvm::MDNode* unlikely = StageUnlikelyWeights(ctx);
-
-  auto* entry = llvm::BasicBlock::Create(ctx, "entry", inner_fn);
-  auto* loop = llvm::BasicBlock::Create(ctx, "loop", inner_fn);
-  auto* pred_bb = llvm::BasicBlock::Create(ctx, "pred", inner_fn);
-  llvm::BasicBlock* pred_check_bb =
-      has_pred ? llvm::BasicBlock::Create(ctx, "pred_check", inner_fn)
-               : nullptr;
-  auto* survive_bb = llvm::BasicBlock::Create(ctx, "survive", inner_fn);
-  llvm::BasicBlock* sum_check_bb =
-      has_sum ? llvm::BasicBlock::Create(ctx, "sum_check", inner_fn) : nullptr;
-  llvm::BasicBlock* sum_ovf_bb =
-      has_sum ? llvm::BasicBlock::Create(ctx, "sum_ovf", inner_fn) : nullptr;
-  auto* latch_bb = llvm::BasicBlock::Create(ctx, "latch", inner_fn);
-  auto* exit_bb = llvm::BasicBlock::Create(ctx, "exit", inner_fn);
-  auto* err_bb = llvm::BasicBlock::Create(ctx, "err", inner_fn);
-
-  auto agg_field_ptr = [&](size_t a, unsigned field) {
-    return builder.CreateGEP(agg_state_ty, states_ptr,
-                             {builder.getInt64(a), builder.getInt32(field)});
+bool EmitStageFilterAggKernelPair(IrUnit& u, const ValidatedStage& stage,
+                                  bool nullable, std::string_view outer_name) {
+  static constexpr array<unsigned, 4> kFields{0, 1, 4, 5};
+  auto* st_ty = llvm::StructType::get(
+      *u.ctx,
+      {u.i64, u.i64, u.i8, llvm::ArrayType::get(u.i8, 7), u.i64, u.i64});
+  const size_t na = stage.agg_kinds.size();
+  const bool has_sum = std::ranges::find(stage.agg_kinds, Agg::kSumInt64) !=
+                       stage.agg_kinds.end();
+  StageKernelFrame f = CreateStageFrame(u, stage, nullable, 2, outer_name);
+  Val *states = f.out_ptrs[0], *out_sel = f.out_ptrs[1];
+  auto fptr = [&](size_t a, unsigned fld) {
+    return u.b.CreateGEP(st_ty, states, {u.I64(a), u.I32(fld)});
   };
-
-  builder.SetInsertPoint(entry);
-  EmitCompressedBitpackBounds(builder, stage.column_encodings, count, &in_args);
-  std::vector<llvm::Value*> init_vals(a_cnt);
-  std::vector<llvm::Value*> init_cnts(a_cnt);
-  std::vector<llvm::Value*> init_min_pfx(a_cnt, nullptr);
-  std::vector<llvm::Value*> init_max_pfx(a_cnt, nullptr);
-  for (size_t a = 0; a < a_cnt; ++a) {
-    init_vals[a] = builder.CreateLoad(i64, agg_field_ptr(a, 0));
-    init_cnts[a] = builder.CreateLoad(i64, agg_field_ptr(a, 1));
-    if (stage.agg_kinds[a] == JitStageAggKind::kSumInt64) {
-      init_min_pfx[a] = builder.CreateLoad(i64, agg_field_ptr(a, 4));
-      init_max_pfx[a] = builder.CreateLoad(i64, agg_field_ptr(a, 5));
+  vector<size_t> base(na);
+  vector<Val*> inits{u.I64(0)};
+  for (size_t a = 0; a < na; ++a) {
+    base[a] = inits.size();
+    const size_t nf = stage.agg_kinds[a] == Agg::kSumInt64 ? 4 : 2;
+    for (size_t s = 0; s < nf; ++s) {
+      inits.push_back(u.b.CreateLoad(u.i64, fptr(a, kFields[s])));
     }
   }
-  builder.CreateBr(loop);
-
-  builder.SetInsertPoint(loop);
-  auto* index = builder.CreatePHI(i64, 2, "index");
-  auto* sel_rows = builder.CreatePHI(i64, 2, "sel_rows");
-  std::vector<llvm::PHINode*> acc_val_phis(a_cnt);
-  std::vector<llvm::PHINode*> acc_cnt_phis(a_cnt);
-  std::vector<llvm::PHINode*> acc_min_pfx_phis(a_cnt, nullptr);
-  std::vector<llvm::PHINode*> acc_max_pfx_phis(a_cnt, nullptr);
-  index->addIncoming(builder.getInt64(0), entry);
-  sel_rows->addIncoming(builder.getInt64(0), entry);
-  for (size_t a = 0; a < a_cnt; ++a) {
-    acc_val_phis[a] = builder.CreatePHI(i64, 2, "acc_val");
-    acc_cnt_phis[a] = builder.CreatePHI(i64, 2, "acc_cnt");
-    acc_val_phis[a]->addIncoming(init_vals[a], entry);
-    acc_cnt_phis[a]->addIncoming(init_cnts[a], entry);
-    if (stage.agg_kinds[a] == JitStageAggKind::kSumInt64) {
-      acc_min_pfx_phis[a] = builder.CreatePHI(i64, 2, "acc_min_pfx");
-      acc_max_pfx_phis[a] = builder.CreatePHI(i64, 2, "acc_max_pfx");
-      acc_min_pfx_phis[a]->addIncoming(init_min_pfx[a], entry);
-      acc_max_pfx_phis[a]->addIncoming(init_max_pfx[a], entry);
-    }
-  }
-  builder.CreateCondBr(builder.CreateICmpULT(index, count), pred_bb, exit_bb);
-
-  std::vector<SsaLane> loaded_cols(k);
-  llvm::Value* survive_err = nullptr;
-  if (!EmitStagePredAndSurviveLoads(module, builder, stage, in_args, ovf,
-                                    unlikely, index, pred_bb, pred_check_bb,
-                                    survive_bb, latch_bb, err_bb, &loaded_cols,
-                                    &survive_err)) {
+  vector<Phi*> phis;
+  const bool ok = RunStageLoop(
+      u, stage, &f, inits,
+      [&](const vector<Phi*>& ps, span<const SsaLane> cols, Val* serr,
+          BB** surv_end, vector<Val*>* nexts) {
+        vector<Val*> ovf_flags(na, nullptr);
+        Val* any_ovf = u.b.getFalse();
+        for (size_t a = 0; a < na; ++a) {
+          const Agg kind = stage.agg_kinds[a];
+          const size_t b = base[a];
+          if (kind == Agg::kCountStar) {
+            (*nexts)[b] = u.Add(ps[b], u.I64(1));
+            (*nexts)[b + 1] = u.Add(ps[b + 1], u.I64(1));
+            continue;
+          }
+          auto r = EmitValidatedBytecodeExpr(
+              u, stage.exprs[a], GatherExprLanes(cols, stage.expr_col_maps[a]),
+              true, f.ovf);
+          if (!r) {
+            return false;
+          }
+          serr = u.Or(serr, r->second);
+          const SsaLane& ln = r->first;
+          Val *nn = u.Not(ln.is_null), *inc = u.Z64(nn);
+          (*nexts)[b + 1] = u.Add(ps[b + 1], inc);
+          if (kind == Agg::kCountExpr) {
+            (*nexts)[b] = u.Add(ps[b], inc);
+          } else if (kind == Agg::kSumInt64) {
+            auto [sv, so] = EmitOvf(u, f.ovf.sadd, ps[b], ln.bits);
+            ovf_flags[a] = u.And(nn, so);
+            any_ovf = u.Or(any_ovf, ovf_flags[a]);
+            Val* upd = u.Sel(nn, sv, ps[b]);
+            (*nexts)[b] = upd;
+            (*nexts)[b + 2] = u.Sel(u.Slt(upd, ps[b + 2]), upd, ps[b + 2]);
+            (*nexts)[b + 3] = u.Sel(u.Sgt(upd, ps[b + 3]), upd, ps[b + 3]);
+          } else {
+            Val* better = kind == Agg::kMinInt64 ? u.Slt(ln.bits, ps[b])
+                                                 : u.Sgt(ln.bits, ps[b]);
+            Val* take = u.And(nn, u.Or(u.Eq(ps[b + 1], u.I64(0)), better));
+            (*nexts)[b] = u.Sel(take, ln.bits, ps[b]);
+          }
+        }
+        (*nexts)[0] = u.Add(ps[0], u.I64(1));
+        if (!has_sum) {
+          u.b.CreateCondBr(serr, f.err_bb, f.latch_bb, f.unlikely);
+          *surv_end = f.survive_bb;
+          return true;
+        }
+        BB *chk = u.BB(f.inner_fn, "sum_check"),
+           *ovf_bb = u.BB(f.inner_fn, "sum_ovf");
+        u.b.CreateCondBr(serr, f.err_bb, chk, f.unlikely);
+        u.b.SetInsertPoint(chk);
+        u.b.CreateCondBr(any_ovf, ovf_bb, f.latch_bb, f.unlikely);
+        u.b.SetInsertPoint(ovf_bb);
+        for (size_t a = 0; a < na; ++a) {
+          if (ovf_flags[a] != nullptr) {
+            u.Store(u.Z8(ovf_flags[a]), fptr(a, 2));
+          }
+        }
+        u.b.CreateRet(u.b.getInt8(1));
+        *surv_end = chk;
+        return true;
+      },
+      &phis);
+  if (!ok) {
     return false;
   }
-
-  std::vector<llvm::Value*> next_acc_vals(a_cnt);
-  std::vector<llvm::Value*> next_acc_cnts(a_cnt);
-  std::vector<llvm::Value*> next_acc_min_pfx(a_cnt, nullptr);
-  std::vector<llvm::Value*> next_acc_max_pfx(a_cnt, nullptr);
-  std::vector<llvm::Value*> sum_ovf_flags(a_cnt, nullptr);
-  llvm::Value* any_sum_ovf = builder.getFalse();
-
-  for (size_t a = 0; a < a_cnt; ++a) {
-    const JitStageAggKind kind = stage.agg_kinds[a];
-    if (kind == JitStageAggKind::kCountStar) {
-      next_acc_vals[a] =
-          builder.CreateAdd(acc_val_phis[a], builder.getInt64(1));
-      next_acc_cnts[a] =
-          builder.CreateAdd(acc_cnt_phis[a], builder.getInt64(1));
-      continue;
-    }
-    auto expr_lanes = GatherExprLanes(loaded_cols, stage.expr_col_maps[a]);
-    auto res = EmitValidatedBytecodeExpr(builder, stage.exprs[a], expr_lanes,
-                                         /*checked_arith=*/true, ovf);
-    if (!res) {
-      return false;
-    }
-    survive_err = builder.CreateOr(survive_err, res->second);
-    const SsaLane& lane = res->first;
-    llvm::Value* not_null = builder.CreateNot(lane.is_null);
-    llvm::Value* inc = builder.CreateZExt(not_null, i64);
-    next_acc_cnts[a] = builder.CreateAdd(acc_cnt_phis[a], inc);
-
-    switch (kind) {
-      case JitStageAggKind::kCountStar:
-        break;
-      case JitStageAggKind::kCountExpr:
-        next_acc_vals[a] = builder.CreateAdd(acc_val_phis[a], inc);
-        break;
-      case JitStageAggKind::kSumInt64: {
-        auto* pair = builder.CreateCall(ovf.sadd, {acc_val_phis[a], lane.bits});
-        llvm::Value* sum_next = builder.CreateExtractValue(pair, 0);
-        llvm::Value* ovf_flag =
-            builder.CreateAnd(not_null, builder.CreateExtractValue(pair, 1));
-        sum_ovf_flags[a] = ovf_flag;
-        any_sum_ovf = builder.CreateOr(any_sum_ovf, ovf_flag);
-        llvm::Value* updated_sum =
-            builder.CreateSelect(not_null, sum_next, acc_val_phis[a]);
-        next_acc_vals[a] = updated_sum;
-        next_acc_min_pfx[a] = builder.CreateSelect(
-            builder.CreateICmpSLT(updated_sum, acc_min_pfx_phis[a]),
-            updated_sum, acc_min_pfx_phis[a]);
-        next_acc_max_pfx[a] = builder.CreateSelect(
-            builder.CreateICmpSGT(updated_sum, acc_max_pfx_phis[a]),
-            updated_sum, acc_max_pfx_phis[a]);
-        break;
-      }
-      case JitStageAggKind::kMinInt64:
-      case JitStageAggKind::kMaxInt64: {
-        llvm::Value* is_first =
-            builder.CreateICmpEQ(acc_cnt_phis[a], builder.getInt64(0));
-        llvm::Value* better =
-            kind == JitStageAggKind::kMinInt64
-                ? builder.CreateICmpSLT(lane.bits, acc_val_phis[a])
-                : builder.CreateICmpSGT(lane.bits, acc_val_phis[a]);
-        llvm::Value* take =
-            builder.CreateAnd(not_null, builder.CreateOr(is_first, better));
-        next_acc_vals[a] =
-            builder.CreateSelect(take, lane.bits, acc_val_phis[a]);
-        break;
-      }
+  for (size_t a = 0; a < na; ++a) {
+    const size_t nf = stage.agg_kinds[a] == Agg::kSumInt64 ? 4 : 2;
+    for (size_t s = 0; s < nf; ++s) {
+      u.Store(phis[base[a] + s], fptr(a, kFields[s]));
     }
   }
-  llvm::Value* next_sel_rows = builder.CreateAdd(sel_rows, builder.getInt64(1));
-  if (has_sum) {
-    builder.CreateCondBr(survive_err, err_bb, sum_check_bb, unlikely);
-    builder.SetInsertPoint(sum_check_bb);
-    builder.CreateCondBr(any_sum_ovf, sum_ovf_bb, latch_bb, unlikely);
-
-    builder.SetInsertPoint(sum_ovf_bb);
-    for (size_t a = 0; a < a_cnt; ++a) {
-      if (sum_ovf_flags[a] != nullptr) {
-        builder.CreateStore(builder.CreateZExt(sum_ovf_flags[a], i8),
-                            agg_field_ptr(a, 2));
-      }
-    }
-    builder.CreateRet(builder.getInt8(1));
-  } else {
-    builder.CreateCondBr(survive_err, err_bb, latch_bb, unlikely);
-  }
-
-  llvm::BasicBlock* survive_pred_bb = has_sum ? sum_check_bb : survive_bb;
-  builder.SetInsertPoint(latch_bb);
-  llvm::Value* latch_sel_rows = next_sel_rows;
-  std::vector<llvm::Value*> latch_acc_vals = next_acc_vals;
-  std::vector<llvm::Value*> latch_acc_cnts = next_acc_cnts;
-  std::vector<llvm::Value*> latch_acc_min_pfx = next_acc_min_pfx;
-  std::vector<llvm::Value*> latch_acc_max_pfx = next_acc_max_pfx;
-  if (has_pred) {
-    auto merge_phi = [&](llvm::Value* on_skip, llvm::Value* on_take,
-                         const char* name) -> llvm::Value* {
-      auto* phi = builder.CreatePHI(i64, 2, name);
-      phi->addIncoming(on_skip, pred_check_bb);
-      phi->addIncoming(on_take, survive_pred_bb);
-      return phi;
-    };
-    latch_sel_rows = merge_phi(sel_rows, next_sel_rows, "latch_sel");
-    for (size_t a = 0; a < a_cnt; ++a) {
-      latch_acc_vals[a] =
-          merge_phi(acc_val_phis[a], next_acc_vals[a], "latch_val");
-      latch_acc_cnts[a] =
-          merge_phi(acc_cnt_phis[a], next_acc_cnts[a], "latch_cnt");
-      if (stage.agg_kinds[a] == JitStageAggKind::kSumInt64) {
-        latch_acc_min_pfx[a] = merge_phi(acc_min_pfx_phis[a],
-                                         next_acc_min_pfx[a], "latch_min_pfx");
-        latch_acc_max_pfx[a] = merge_phi(acc_max_pfx_phis[a],
-                                         next_acc_max_pfx[a], "latch_max_pfx");
-      }
-    }
-  }
-  llvm::Value* next_index = builder.CreateAdd(index, builder.getInt64(1));
-  builder.CreateBr(loop);
-  index->addIncoming(next_index, latch_bb);
-  sel_rows->addIncoming(latch_sel_rows, latch_bb);
-  for (size_t a = 0; a < a_cnt; ++a) {
-    acc_val_phis[a]->addIncoming(latch_acc_vals[a], latch_bb);
-    acc_cnt_phis[a]->addIncoming(latch_acc_cnts[a], latch_bb);
-    if (stage.agg_kinds[a] == JitStageAggKind::kSumInt64) {
-      acc_min_pfx_phis[a]->addIncoming(latch_acc_min_pfx[a], latch_bb);
-      acc_max_pfx_phis[a]->addIncoming(latch_acc_max_pfx[a], latch_bb);
-    }
-  }
-
-  builder.SetInsertPoint(exit_bb);
-  for (size_t a = 0; a < a_cnt; ++a) {
-    builder.CreateStore(acc_val_phis[a], agg_field_ptr(a, 0));
-    builder.CreateStore(acc_cnt_phis[a], agg_field_ptr(a, 1));
-    if (stage.agg_kinds[a] == JitStageAggKind::kSumInt64) {
-      builder.CreateStore(acc_min_pfx_phis[a], agg_field_ptr(a, 4));
-      builder.CreateStore(acc_max_pfx_phis[a], agg_field_ptr(a, 5));
-    }
-  }
-  builder.CreateStore(sel_rows, out_sel_ptr);
-  builder.CreateRet(builder.getInt8(0));
-
-  builder.SetInsertPoint(err_bb);
-  builder.CreateRet(builder.getInt8(1));
-
-  const std::array<llvm::Type*, 2> outer_extra = {ptr_ty, ptr_ty};
-  EmitEncodedOuterTrampoline(
-      module, builder, stage.column_encodings, nullable_cols, i8, outer_extra,
-      outer_name, inner_fn,
-      [](llvm::Function::arg_iterator oarg, llvm::Function::arg_iterator,
-         std::vector<llvm::Value*>* call_args) {
-        call_args->push_back(oarg++);  // states
-        call_args->push_back(oarg++);  // sel
-      });
+  u.Store(phis[0], out_sel);
+  u.b.CreateRet(u.b.getInt8(0));
+  EmitEncodedOuterTrampoline(u, stage.column_encodings, nullable, u.i8, 2,
+                             outer_name, f.inner_fn, ForwardArgs);
   return true;
 }
 
-template <typename EmitPairFn, typename BindFn>
-std::pair<StageImplPtr, std::vector<uint16_t>> CompileStageModule(
-    ValidatedStage stage, const Schema& schema,
-    std::span<const JitColumnEncodingSpec> column_encodings,
-    const char* module_name, const char* nonnull_sym, const char* nullable_sym,
-    EmitPairFn&& emit_pair, BindFn&& bind_fns) {
-  if (!FinalizeStageColumnsAndKey(&stage, schema, column_encodings)) {
+bool InitStagePredicate(ValidatedStage* stage, const BytecodeProgram* pred,
+                        const Schema& schema, span<const EncSpec> encs) {
+  if (pred == nullptr) {
+    return true;
+  }
+  stage->predicate = ValidateForBranchlessJit(*pred, schema, encs);
+  return stage->predicate.has_value();
+}
+
+template <typename FnPtr, typename EmitPairFn>
+std::pair<StageImplPtr, vector<uint16_t>> CompileStageModule(
+    ValidatedStage stage, const Schema& schema, span<const EncSpec> encs,
+    const char* mod, EmitPairFn&& emit_pair,
+    FnPtr JitStageProgram::Impl::* nn_slot,
+    FnPtr JitStageProgram::Impl::* nl_slot) {
+  if (!FinalizeStageColumnsAndKey(&stage, schema, encs)) {
     return {nullptr, {}};
   }
-  // Capture this query's schema column offsets before cache lookup: a cache
-  // hit returns a shared canonicalized Impl from an earlier schema whose
-  // input column indices may differ.
-  std::vector<uint16_t> refs = stage.referenced_columns;
-  const std::string cache_key = stage.cache_key;
+  // Capture per-query schema column offsets before cache lookup (a hit may
+  // return a shared canonicalized Impl from a schema with different indices).
+  vector<uint16_t> refs = stage.referenced_columns;
+  const std::string key = stage.cache_key;
   auto impl = stage_program_cache.GetOrCompile(
-      cache_key,
+      key,
       [&]() -> StageImplPtr {
         InitializeLlvm();
-        const auto begin = std::chrono::steady_clock::now();
-        auto context = std::make_unique<llvm::LLVMContext>();
-        auto module = std::make_unique<llvm::Module>(module_name, *context);
-        if (!emit_pair(module.get(), stage, false, nonnull_sym) ||
-            !emit_pair(module.get(), stage, true, nullable_sym)) {
+        const auto t0 = Clock::now();
+        const std::string nn = std::string(mod) + "_nonnull";
+        const std::string nl = std::string(mod) + "_nullable";
+        IrUnit u(mod);
+        if (!emit_pair(u, stage, false, nn) || !emit_pair(u, stage, true, nl)) {
           return nullptr;
         }
-        auto jit = OptimizeAndCompileModule(std::move(module),
-                                            std::move(context), module_name);
-        if (!jit) {
+        auto jit = u.Compile(mod);
+        auto fn_nn = jit ? jit->Lookup<FnPtr>(nn) : nullptr;
+        auto fn_nl = jit ? jit->Lookup<FnPtr>(nl) : nullptr;
+        if (fn_nn == nullptr || fn_nl == nullptr) {
           return nullptr;
         }
-        auto compiled = std::make_shared<JitStageProgram::Impl>();
-        compiled->jit = std::move(jit);
-        if (!bind_fns(compiled.get(), nonnull_sym, nullable_sym)) {
-          return nullptr;
-        }
-        compiled->spec = std::move(stage);
-        compiled->compile_ms = std::chrono::duration<double, std::milli>(
-                                   std::chrono::steady_clock::now() - begin)
-                                   .count();
-        return compiled;
+        auto out = std::make_shared<JitStageProgram::Impl>();
+        out->jit = std::move(jit);
+        out.get()->*nn_slot = fn_nn;
+        out.get()->*nl_slot = fn_nl;
+        out->spec = std::move(stage);
+        out->compile_ms = ElapsedMs(t0);
+        return out;
       },
       [](const StageImplPtr& p) {
         return p->jit ? p->jit->ChargedBytes() : 0;
@@ -4688,44 +3189,25 @@ std::optional<JitStageProgram> JitStageProgram::CompileFilterProject(
   (void)column_encodings;
   return std::nullopt;
 #else
-  if (outputs.empty() || outputs.size() > kMaxStageOutputs) {
-    return std::nullopt;
-  }
   ValidatedStage stage;
   stage.mode = StageMode::kFilterProject;
-  if (predicate != nullptr) {
-    auto validated_pred =
-        ValidateForBranchlessJit(*predicate, schema, column_encodings);
-    if (!validated_pred) {
-      return std::nullopt;
-    }
-    stage.predicate = std::move(*validated_pred);
+  if (outputs.empty() || outputs.size() > kMaxStageOutputs ||
+      !InitStagePredicate(&stage, predicate, schema, column_encodings)) {
+    return std::nullopt;
   }
   stage.exprs.reserve(outputs.size());
-  for (const BytecodeProgram& out_prog : outputs) {
-    auto validated_out =
-        ValidateForBranchlessJit(out_prog, schema, column_encodings);
-    if (!validated_out) {
+  for (const BytecodeProgram& p : outputs) {
+    auto v = ValidateForBranchlessJit(p, schema, column_encodings);
+    if (!v) {
       return std::nullopt;
     }
-    stage.exprs.push_back(std::move(*validated_out));
+    stage.exprs.push_back(std::move(*v));
   }
   auto [impl, refs] = CompileStageModule(
       std::move(stage), schema, column_encodings, "tinylamb_stage_fp",
-      "tinylamb_stage_fp_nonnull", "tinylamb_stage_fp_nullable",
-      EmitStageFilterProjectKernelPair,
-      [](Impl* compiled, const char* nn_sym, const char* nl_sym) {
-        compiled->fp_nonnull =
-            compiled->jit->Lookup<Impl::FilterProjectFn>(nn_sym);
-        compiled->fp_nullable =
-            compiled->jit->Lookup<Impl::FilterProjectFn>(nl_sym);
-        return compiled->fp_nonnull != nullptr &&
-               compiled->fp_nullable != nullptr;
-      });
-  if (!impl) {
-    return std::nullopt;
-  }
-  return JitStageProgram(std::move(impl), std::move(refs));
+      EmitStageFilterProjectKernelPair, &Impl::fp_nonnull, &Impl::fp_nullable);
+  return impl ? optional(JitStageProgram(std::move(impl), std::move(refs)))
+              : std::nullopt;
 #endif
 }
 
@@ -4736,20 +3218,17 @@ std::optional<JitStageProgram> JitStageProgram::TryCompileFilterProject(
   if (outputs.empty() || outputs.size() > kMaxStageOutputs) {
     return std::nullopt;
   }
-  std::optional<BytecodeProgram> pred_bc;
+  optional<BytecodeProgram> pred_bc;
   if (predicate) {
     pred_bc = BytecodeCompiler::Compile(predicate, schema);
     if (!pred_bc) {
       return std::nullopt;
     }
   }
-  std::vector<BytecodeProgram> out_bcs;
+  vector<BytecodeProgram> out_bcs;
   out_bcs.reserve(outputs.size());
   for (const Expression& expr : outputs) {
-    if (!expr) {
-      return std::nullopt;
-    }
-    auto bc = BytecodeCompiler::Compile(expr, schema);
+    auto bc = expr ? BytecodeCompiler::Compile(expr, schema) : std::nullopt;
     if (!bc) {
       return std::nullopt;
     }
@@ -4770,52 +3249,33 @@ std::optional<JitStageProgram> JitStageProgram::CompileFilterAggregate(
   (void)column_encodings;
   return std::nullopt;
 #else
-  if (aggregates.empty() || aggregates.size() > kMaxStageOutputs) {
-    return std::nullopt;
-  }
   ValidatedStage stage;
   stage.mode = StageMode::kFilterAggregate;
-  if (predicate != nullptr) {
-    auto validated_pred =
-        ValidateForBranchlessJit(*predicate, schema, column_encodings);
-    if (!validated_pred) {
-      return std::nullopt;
-    }
-    stage.predicate = std::move(*validated_pred);
+  if (aggregates.empty() || aggregates.size() > kMaxStageOutputs ||
+      !InitStagePredicate(&stage, predicate, schema, column_encodings)) {
+    return std::nullopt;
   }
   stage.agg_kinds.reserve(aggregates.size());
   stage.exprs.reserve(aggregates.size());
   for (const JitStageAggSpec& agg : aggregates) {
     stage.agg_kinds.push_back(agg.kind);
-    if (agg.kind == JitStageAggKind::kCountStar) {
+    if (agg.kind == Agg::kCountStar) {
       stage.exprs.emplace_back();
-    } else {
-      if (agg.expr == nullptr) {
-        return std::nullopt;
-      }
-      auto validated_expr =
-          ValidateForBranchlessJit(*agg.expr, schema, column_encodings);
-      if (!validated_expr) {
-        return std::nullopt;
-      }
-      stage.exprs.push_back(std::move(*validated_expr));
+      continue;
     }
+    auto v = agg.expr != nullptr
+                 ? ValidateForBranchlessJit(*agg.expr, schema, column_encodings)
+                 : std::nullopt;
+    if (!v) {
+      return std::nullopt;
+    }
+    stage.exprs.push_back(std::move(*v));
   }
   auto [impl, refs] = CompileStageModule(
       std::move(stage), schema, column_encodings, "tinylamb_stage_fa",
-      "tinylamb_stage_fa_nonnull", "tinylamb_stage_fa_nullable",
-      EmitStageFilterAggKernelPair,
-      [](Impl* compiled, const char* nn_sym, const char* nl_sym) {
-        compiled->fa_nonnull = compiled->jit->Lookup<Impl::FilterAggFn>(nn_sym);
-        compiled->fa_nullable =
-            compiled->jit->Lookup<Impl::FilterAggFn>(nl_sym);
-        return compiled->fa_nonnull != nullptr &&
-               compiled->fa_nullable != nullptr;
-      });
-  if (!impl) {
-    return std::nullopt;
-  }
-  return JitStageProgram(std::move(impl), std::move(refs));
+      EmitStageFilterAggKernelPair, &Impl::fa_nonnull, &Impl::fa_nullable);
+  return impl ? optional(JitStageProgram(std::move(impl), std::move(refs)))
+              : std::nullopt;
 #endif
 }
 
@@ -4828,64 +3288,45 @@ bool JitStageProgram::MergeAggState(JitStageAggKind kind, JitStageAggState* dst,
     dst->overflow = 1;
     return false;
   }
-  switch (kind) {
-    case JitStageAggKind::kCountStar:
-    case JitStageAggKind::kCountExpr: {
-      int64_t next = 0;
-      if (__builtin_add_overflow(dst->value, src.value, &next)) {
-        dst->overflow = 1;
-        return false;
-      }
-      dst->value = next;
-      dst->count += src.count;
+  if (kind == Agg::kCountStar || kind == Agg::kCountExpr) {
+    int64_t next = 0;
+    if (__builtin_add_overflow(dst->value, src.value, &next)) {
+      dst->overflow = 1;
+      return false;
+    }
+    dst->value = next;
+    dst->count += src.count;
+    return true;
+  }
+  if (src.count == 0) {
+    return true;
+  }
+  if (kind == Agg::kSumInt64) {
+    if (dst->count == 0) {
+      *dst = src;
       return true;
     }
-    case JitStageAggKind::kSumInt64: {
-      if (src.count == 0) {
-        return true;
-      }
-      if (dst->count == 0) {
-        dst->value = src.value;
-        dst->count = src.count;
-        dst->min_prefix = src.min_prefix;
-        dst->max_prefix = src.max_prefix;
-        return true;
-      }
-      int64_t next = 0;
-      int64_t next_min = 0;
-      int64_t next_max = 0;
-      if (__builtin_add_overflow(dst->value, src.min_prefix, &next_min) ||
-          __builtin_add_overflow(dst->value, src.max_prefix, &next_max) ||
-          __builtin_add_overflow(dst->value, src.value, &next)) {
-        dst->overflow = 1;
-        return false;
-      }
-      dst->min_prefix = std::min(dst->min_prefix, next_min);
-      dst->max_prefix = std::max(dst->max_prefix, next_max);
-      dst->value = next;
-      dst->count += src.count;
-      return true;
+    int64_t next = 0, nmin = 0, nmax = 0;
+    if (__builtin_add_overflow(dst->value, src.min_prefix, &nmin) ||
+        __builtin_add_overflow(dst->value, src.max_prefix, &nmax) ||
+        __builtin_add_overflow(dst->value, src.value, &next)) {
+      dst->overflow = 1;
+      return false;
     }
-    case JitStageAggKind::kMinInt64: {
-      if (src.count == 0) {
-        return true;
-      }
-      if (dst->count == 0 || src.value < dst->value) {
-        dst->value = src.value;
-      }
-      dst->count += src.count;
-      return true;
+    dst->min_prefix = std::min(dst->min_prefix, nmin);
+    dst->max_prefix = std::max(dst->max_prefix, nmax);
+    dst->value = next;
+    dst->count += src.count;
+    return true;
+  }
+  if (kind == Agg::kMinInt64 || kind == Agg::kMaxInt64) {
+    const bool take = kind == Agg::kMinInt64 ? (src.value < dst->value)
+                                             : (src.value > dst->value);
+    if (dst->count == 0 || take) {
+      dst->value = src.value;
     }
-    case JitStageAggKind::kMaxInt64: {
-      if (src.count == 0) {
-        return true;
-      }
-      if (dst->count == 0 || src.value > dst->value) {
-        dst->value = src.value;
-      }
-      dst->count += src.count;
-      return true;
-    }
+    dst->count += src.count;
+    return true;
   }
   return false;
 }
@@ -4894,26 +3335,20 @@ const std::vector<uint16_t>& JitStageProgram::ReferencedColumns()
     const noexcept {
   return referenced_columns_;
 }
-
 const std::vector<JitColumnEncodingSpec>& JitStageProgram::ColumnEncodings()
     const noexcept {
-  static const std::vector<JitColumnEncodingSpec> kEmpty;
+  static const vector<EncSpec> kEmpty;
   return impl_ ? impl_->spec.column_encodings : kEmpty;
 }
-
 size_t JitStageProgram::OutputCount() const noexcept {
-  if (!impl_) {
-    return 0;
-  }
-  return impl_->spec.mode == StageMode::kFilterProject
+  return !impl_ ? 0
+         : impl_->spec.mode == StageMode::kFilterProject
              ? impl_->spec.exprs.size()
              : impl_->spec.agg_kinds.size();
 }
-
 bool JitStageProgram::HasPredicate() const noexcept {
   return impl_ != nullptr && impl_->spec.predicate.has_value();
 }
-
 double JitStageProgram::CompileMilliseconds() const noexcept {
   return impl_ ? impl_->compile_ms : 0.0;
 }
@@ -4936,118 +3371,65 @@ bool JitStageProgram::ExecuteFilterProject(
   }
   if (count == 0) {
     *out_count = 0;
-    for (uint8_t& flag : out_any_nulls) {
-      flag = 0;
-    }
+    std::ranges::fill(out_any_nulls, uint8_t{0});
     return true;
   }
-  if (!ValidateRuntimeColumns(impl_->spec.column_encodings, columns)) {
+  if (!ValidateRuntimeColumns(impl_->spec.column_encodings, columns) ||
+      (out_selected_indices != nullptr &&
+       count > std::numeric_limits<uint32_t>::max())) {
     return false;
   }
-  const size_t val_bytes = count * sizeof(int64_t);
-  const size_t sel_bytes = count * sizeof(uint32_t);
-  if (out_selected_indices != nullptr) {
-    if (count > std::numeric_limits<uint32_t>::max()) {
-      return false;
-    }
-    for (const JitColumnInput& col : columns) {
-      if (InputColumnOverlaps(col, count, out_selected_indices, sel_bytes)) {
-        return false;
-      }
-    }
-  }
+  array<ByteSpan, (kMaxStageOutputs * 2) + 1> outs{};
+  size_t n_outs = 0;
   for (size_t j = 0; j < m; ++j) {
-    if (out_values[j] == nullptr || out_nulls[j] == nullptr) {
-      return false;
-    }
-    for (const JitColumnInput& col : columns) {
-      if (InputColumnOverlaps(col, count, out_values[j], val_bytes) ||
-          InputColumnOverlaps(col, count, out_nulls[j], count)) {
-        return false;
-      }
-    }
-    if (ByteSpansOverlap(out_values[j], val_bytes, out_nulls[j], count)) {
-      return false;
-    }
-    if (out_selected_indices != nullptr &&
-        (ByteSpansOverlap(out_values[j], val_bytes, out_selected_indices,
-                          sel_bytes) ||
-         ByteSpansOverlap(out_nulls[j], count, out_selected_indices,
-                          sel_bytes))) {
-      return false;
-    }
-    for (size_t j2 = j + 1; j2 < m; ++j2) {
-      if (ByteSpansOverlap(out_values[j], val_bytes, out_values[j2],
-                           val_bytes) ||
-          ByteSpansOverlap(out_values[j], val_bytes, out_nulls[j2], count) ||
-          ByteSpansOverlap(out_nulls[j], count, out_values[j2], val_bytes) ||
-          ByteSpansOverlap(out_nulls[j], count, out_nulls[j2], count)) {
-        return false;
-      }
-    }
+    outs[n_outs++] = {out_values[j], count * sizeof(int64_t)};
+    outs[n_outs++] = {out_nulls[j], count};
+  }
+  if (out_selected_indices != nullptr) {
+    outs[n_outs++] = {out_selected_indices, count * sizeof(uint32_t)};
+  }
+  if (!OutputsDisjoint(columns, count, span(outs).first(n_outs))) {
+    return false;
   }
 
-  const bool any_input_nulls = AnyInputHasNulls(columns);
-  std::array<Impl::CompiledColDesc, kMaxJitReferencedColumns> descs{};
-  std::array<uint8_t, kMaxStageOutputs> any_null_acc{};
-
-  if (!any_input_nulls || count <= kZeroNullSliceRows) {
-    FillColDescs(impl_->spec.column_encodings, columns, /*row_offset=*/0,
-                 any_input_nulls, descs.data());
-    uint64_t written = 0;
-    auto fn = any_input_nulls ? impl_->fp_nullable : impl_->fp_nonnull;
-    const uint8_t err = fn(descs.data(), static_cast<uint64_t>(count),
-                           out_values.data(), out_nulls.data(),
-                           any_null_acc.data(), &written, out_selected_indices);
-    if (err != 0) {
-      return false;
-    }
-    *out_count = static_cast<size_t>(written);
-    for (size_t j = 0; j < out_any_nulls.size(); ++j) {
-      out_any_nulls[j] = any_null_acc[j];
-    }
-    return true;
-  }
-
-  // Nullable slice loop bounded by `kZeroNullSliceRows` (4096, a multiple of
-  // 8 so bit-packed byte offsets remain exact).
+  const bool any_nulls = AnyInputHasNulls(columns);
+  auto fn = any_nulls ? impl_->fp_nullable : impl_->fp_nonnull;
   size_t total_out = 0;
-  std::array<int64_t*, kMaxStageOutputs> slice_vals{};
-  std::array<uint8_t*, kMaxStageOutputs> slice_nulls{};
-  std::array<uint8_t, kMaxStageOutputs> slice_any_nulls{};
-  for (size_t offset = 0; offset < count; offset += kZeroNullSliceRows) {
-    const size_t slice = std::min(kZeroNullSliceRows, count - offset);
-    FillColDescs(impl_->spec.column_encodings, columns, offset,
-                 /*any_input_nulls=*/true, descs.data());
-    for (size_t j = 0; j < m; ++j) {
-      slice_vals[j] = out_values[j] + total_out;
-      slice_nulls[j] = out_nulls[j] + total_out;
-    }
-    uint32_t* slice_sel = out_selected_indices != nullptr
+  array<uint8_t, kMaxStageOutputs> any_acc{}, s_any{};
+  array<int64_t*, kMaxStageOutputs> s_vals{};
+  array<uint8_t*, kMaxStageOutputs> s_nulls{};
+  const bool ok = RunKernelSlices(
+      impl_->spec.column_encodings, columns, count, any_nulls,
+      [&](const ColDesc* d, size_t off, size_t n) {
+        for (size_t j = 0; j < m; ++j) {
+          s_vals[j] = out_values[j] + total_out;
+          s_nulls[j] = out_nulls[j] + total_out;
+        }
+        uint32_t* s_sel = out_selected_indices != nullptr
                               ? out_selected_indices + total_out
                               : nullptr;
-    uint64_t slice_written = 0;
-    const uint8_t err = impl_->fp_nullable(
-        descs.data(), static_cast<uint64_t>(slice), slice_vals.data(),
-        slice_nulls.data(), slice_any_nulls.data(), &slice_written, slice_sel);
-    if (err != 0) {
-      return false;
-    }
-    if (slice_sel != nullptr && offset > 0) {
-      const auto base = static_cast<uint32_t>(offset);
-      for (uint64_t i = 0; i < slice_written; ++i) {
-        slice_sel[i] += base;
-      }
-    }
-    total_out += static_cast<size_t>(slice_written);
-    for (size_t j = 0; j < m; ++j) {
-      any_null_acc[j] |= slice_any_nulls[j];
-    }
+        uint64_t written = 0;
+        if (CallJit(fn, d, static_cast<uint64_t>(n), s_vals.data(),
+                    s_nulls.data(), s_any.data(), &written, s_sel) != 0) {
+          return false;
+        }
+        if (s_sel != nullptr && off > 0) {
+          const auto base = static_cast<uint32_t>(off);
+          for (uint64_t i = 0; i < written; ++i) {
+            s_sel[i] += base;
+          }
+        }
+        total_out += static_cast<size_t>(written);
+        for (size_t j = 0; j < m; ++j) {
+          any_acc[j] |= s_any[j];
+        }
+        return true;
+      });
+  if (!ok) {
+    return false;
   }
   *out_count = total_out;
-  for (size_t j = 0; j < out_any_nulls.size(); ++j) {
-    out_any_nulls[j] = any_null_acc[j];
-  }
+  std::copy_n(any_acc.data(), out_any_nulls.size(), out_any_nulls.data());
   return true;
 }
 
@@ -5058,82 +3440,53 @@ bool JitStageProgram::ExecuteFilterAggregate(
   if (!impl_ || impl_->spec.mode != StageMode::kFilterAggregate) {
     return false;
   }
-  const size_t a_cnt = impl_->spec.agg_kinds.size();
+  const size_t na = impl_->spec.agg_kinds.size();
   if (columns.size() != impl_->spec.referenced_columns.size() ||
-      states.size() != a_cnt) {
+      states.size() != na) {
     return false;
   }
   if (count == 0) {
-    if (out_selected_rows != nullptr) {
-      *out_selected_rows = 0;
-    }
+    SetOpt(out_selected_rows, uint64_t{0});
     return true;
   }
-  if (!ValidateRuntimeColumns(impl_->spec.column_encodings, columns)) {
+  if (!ValidateRuntimeColumns(impl_->spec.column_encodings, columns) ||
+      std::ranges::any_of(states,
+                          [](const auto& s) { return s.overflow != 0; })) {
     return false;
   }
-  for (size_t a = 0; a < a_cnt; ++a) {
-    if (states[a].overflow != 0) {
-      return false;
-    }
-  }
-
-  const bool any_input_nulls = AnyInputHasNulls(columns);
-  std::array<Impl::CompiledColDesc, kMaxJitReferencedColumns> descs{};
-
-  if (!any_input_nulls || count <= kZeroNullSliceRows) {
-    FillColDescs(impl_->spec.column_encodings, columns, /*row_offset=*/0,
-                 any_input_nulls, descs.data());
-    uint64_t sel_rows = 0;
-    auto fn = any_input_nulls ? impl_->fa_nullable : impl_->fa_nonnull;
-    const uint8_t err = fn(descs.data(), static_cast<uint64_t>(count),
-                           states.data(), &sel_rows);
-    if (err != 0) {
-      return false;
-    }
-    if (out_selected_rows != nullptr) {
-      *out_selected_rows = sel_rows;
-    }
-    return true;
-  }
-
-  // Run over a stack copy across 4096-row slices so `states[a].value`/`count`
-  // remain untouched if a later slice fails.
-  std::array<JitStageAggState, kMaxStageOutputs> working{};
-  for (size_t a = 0; a < a_cnt; ++a) {
-    working[a] = states[a];
-  }
+  const bool any_nulls = AnyInputHasNulls(columns);
+  auto fn = any_nulls ? impl_->fa_nullable : impl_->fa_nonnull;
+  // Stage into a stack copy so faults leave `states` untouched except overflow.
+  array<JitStageAggState, kMaxStageOutputs> work{};
+  std::copy_n(states.data(), na, work.data());
   uint64_t total_sel = 0;
-  for (size_t offset = 0; offset < count; offset += kZeroNullSliceRows) {
-    const size_t slice = std::min(kZeroNullSliceRows, count - offset);
-    FillColDescs(impl_->spec.column_encodings, columns, offset,
-                 /*any_input_nulls=*/true, descs.data());
-    uint64_t slice_sel = 0;
-    const uint8_t err = impl_->fa_nullable(
-        descs.data(), static_cast<uint64_t>(slice), working.data(), &slice_sel);
-    if (err != 0) {
-      for (size_t a = 0; a < a_cnt; ++a) {
-        if (working[a].overflow != 0) {
-          states[a].overflow = 1;
-        }
-      }
-      return false;
-    }
-    total_sel += slice_sel;
+  const bool ok =
+      RunKernelSlices(impl_->spec.column_encodings, columns, count, any_nulls,
+                      [&](const ColDesc* d, size_t, size_t n) {
+                        uint64_t s_sel = 0;
+                        if (CallJit(fn, d, static_cast<uint64_t>(n),
+                                    work.data(), &s_sel) != 0) {
+                          for (size_t a = 0; a < na; ++a) {
+                            if (work[a].overflow != 0) {
+                              states[a].overflow = 1;
+                            }
+                          }
+                          return false;
+                        }
+                        total_sel += s_sel;
+                        return true;
+                      });
+  if (!ok) {
+    return false;
   }
-  for (size_t a = 0; a < a_cnt; ++a) {
-    states[a] = working[a];
-  }
-  if (out_selected_rows != nullptr) {
-    *out_selected_rows = total_sel;
-  }
+  std::copy_n(work.data(), na, states.data());
+  SetOpt(out_selected_rows, total_sel);
   return true;
 }
 
 #undef TINYLAMB_JIT_CALL_BOUNDARY
 
 namespace {
-
 size_t ParseJitRowThresholdEnv(const char* name, size_t fallback) noexcept {
   const char* raw = ::tinylamb::platform::GetEnv(name);
   if (raw == nullptr || raw[0] < '0' || raw[0] > '9') {
@@ -5141,26 +3494,18 @@ size_t ParseJitRowThresholdEnv(const char* name, size_t fallback) noexcept {
   }
   char* end = nullptr;
   errno = 0;
-  const unsigned long long parsed = std::strtoull(raw, &end, 10);
-  if (errno != 0 || end == raw || *end != '\0' ||
-      !std::in_range<size_t>(parsed)) {
-    return fallback;
-  }
-  return static_cast<size_t>(parsed);
+  const unsigned long long v = std::strtoull(raw, &end, 10);
+  return (errno != 0 || end == raw || *end != '\0' || !std::in_range<size_t>(v))
+             ? fallback
+             : static_cast<size_t>(v);
 }
-
 }  // namespace
 
 size_t JitDefaultThresholdRows() noexcept {
-  constexpr size_t kDefaultThresholdRows = 65'536;
-  return ParseJitRowThresholdEnv("TINYLAMB_JIT_THRESHOLD_ROWS",
-                                 kDefaultThresholdRows);
+  return ParseJitRowThresholdEnv("TINYLAMB_JIT_THRESHOLD_ROWS", 65'536);
 }
-
 size_t JitEarlyPromotionRows() noexcept {
-  constexpr size_t kDefaultEarlyPromotionRows = 16'384;
-  return ParseJitRowThresholdEnv("TINYLAMB_JIT_EARLY_PROMOTION_ROWS",
-                                 kDefaultEarlyPromotionRows);
+  return ParseJitRowThresholdEnv("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", 16'384);
 }
 
 }  // namespace tinylamb

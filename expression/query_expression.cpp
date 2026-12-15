@@ -3,7 +3,6 @@
 
 #include <optional>
 #include <ostream>
-#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -51,7 +50,6 @@ StatusOr<Value> TryEvaluateQuantifiedComparison(
   }
   const Value& test_value = *active_test;
   const std::vector<Value>& candidates = *active_candidates;
-  bool saw_true = false;
   bool saw_unknown = false;
   // Collated LIKE rejects the '_' wildcard outright (validation error, not a
   // per-row UNKNOWN).
@@ -91,7 +89,6 @@ StatusOr<Value> TryEvaluateQuantifiedComparison(
       continue;
     }
     if (result.Truthy()) {
-      saw_true = true;
       if (!is_all) {
         return Value(true);
       }
@@ -99,11 +96,7 @@ StatusOr<Value> TryEvaluateQuantifiedComparison(
       return Value(false);
     }
   }
-  if (!is_all) {
-    return saw_true ? Value(true) : (saw_unknown ? Value() : Value(false));
-  }
-  // ALL: TRUE only when every comparison was TRUE.
-  return saw_unknown ? Value() : Value(true);
+  return saw_unknown ? Value() : Value(is_all);
 }
 
 StatusOr<Value> QueryExpression::TryEvaluate(const Row& /*row*/,
@@ -184,37 +177,29 @@ StatusOr<Value> QueryExpression::TryEvaluate(const Row& row,
     if (mode_ != QuantifierMode::kIn) {
       return TryEvaluateQuantifiedComparison(op_, mode_, probe, values);
     }
-    bool found = false;
-    // An empty candidate set is decisive (matches the relational path and
-    // the DML folder): x IN () is FALSE / x NOT IN () is TRUE even when x
-    // itself is NULL. Do not seed saw_null from the probe for that case.
-    bool saw_null = values.empty() ? false : probe.IsNull();
+    // Empty candidate set is decisive even when probe is NULL.
+    bool saw_null = !values.empty() && probe.IsNull();
     for (const Value& candidate : values) {
-      if (found) {
-        break;
-      }
       if (HaveConflictingCollations(probe, candidate)) {
         return StatusError(StatusCode::kInvalidArgument,
                            "Collation conflict between the IN operands");
       }
-      saw_null = saw_null || candidate.IsNull();
-      if (!found && !probe.IsNull() && !candidate.IsNull()) {
+      if (candidate.IsNull()) {
+        saw_null = true;
+        continue;
+      }
+      if (!probe.IsNull()) {
         ASSIGN_OR_RETURN(
             Value, equal,
             TryEvaluateBinary(BinaryOperation::kEquals, probe, candidate));
         if (equal.IsNull()) {
           saw_null = true;
         } else if (equal.Truthy()) {
-          found = true;
+          return Value(!negated_);
         }
       }
     }
-    Value membership =
-        found ? Value(true) : (saw_null ? Value() : Value(false));
-    if (!negated_) {
-      return membership;
-    }
-    return membership.IsNull() ? Value() : Value(!membership.Truthy());
+    return saw_null ? Value() : Value(negated_);
   }
   if (values.empty()) {
     return Value();

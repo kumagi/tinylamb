@@ -156,32 +156,27 @@ struct ReciprocalDivModSpec {
     return {.divisor = d, .abs_d = ad, .recip = r};
   }
 
+  [[nodiscard]] uint64_t AbsQuot(uint64_t ax) const noexcept {
+    auto q =
+        static_cast<uint64_t>((static_cast<__uint128_t>(ax) * recip) >> 64);
+    return (static_cast<__uint128_t>(q) * abs_d > ax) ? (q - 1) : q;
+  }
+
   [[nodiscard]] int64_t Div(int64_t x) const noexcept {
     const bool x_neg = x < 0;
     const uint64_t ax = x_neg ? (uint64_t{0} - static_cast<uint64_t>(x))
                               : static_cast<uint64_t>(x);
-    auto q =
-        static_cast<uint64_t>((static_cast<__uint128_t>(ax) * recip) >> 64);
-    if (static_cast<__uint128_t>(q) * abs_d > ax) {
-      --q;
-    }
+    const uint64_t q = AbsQuot(ax);
     const bool q_neg = x_neg != (divisor < 0);
-    return q_neg ? static_cast<int64_t>(uint64_t{0} - q)
-                 : static_cast<int64_t>(q);
+    return static_cast<int64_t>(q_neg ? (uint64_t{0} - q) : q);
   }
 
   [[nodiscard]] int64_t Mod(int64_t x) const noexcept {
     const bool x_neg = x < 0;
     const uint64_t ax = x_neg ? (uint64_t{0} - static_cast<uint64_t>(x))
                               : static_cast<uint64_t>(x);
-    auto q =
-        static_cast<uint64_t>((static_cast<__uint128_t>(ax) * recip) >> 64);
-    if (static_cast<__uint128_t>(q) * abs_d > ax) {
-      --q;
-    }
-    const uint64_t r = ax - (q * abs_d);
-    return x_neg ? static_cast<int64_t>(uint64_t{0} - r)
-                 : static_cast<int64_t>(r);
+    const uint64_t r = ax - (AbsQuot(ax) * abs_d);
+    return static_cast<int64_t>(x_neg ? (uint64_t{0} - r) : r);
   }
 };
 
@@ -429,47 +424,28 @@ class BytecodeProgram {
     return true;
   }
   bool AddConstant(Value value, uint16_t* offset) {
-    if (constants_.size() >= std::numeric_limits<uint16_t>::max()) {
+    const bool is_text =
+        value.type == ValueType::kVarChar || value.type == ValueType::kBytes;
+    if (!AppendSideTable(&constants_, std::move(value), offset)) {
       return false;
     }
-    // Only VARCHAR/BYTES constants can contribute borrowed string views;
-    // tracking this avoids copying every row's column strings when a program
-    // merely contains a numeric constant.
-    if (value.type == ValueType::kVarChar || value.type == ValueType::kBytes) {
-      has_varchar_constant_ = true;
-    }
-    constants_.push_back(std::move(value));
-    *offset = static_cast<uint16_t>(constants_.size() - 1);
+    has_varchar_constant_ = has_varchar_constant_ || is_text;
     return true;
   }
   bool AddCast(CastSpec spec, uint16_t* offset) {
-    if (casts_.size() >= std::numeric_limits<uint16_t>::max()) {
-      return false;
-    }
-    casts_.push_back(std::move(spec));
-    *offset = static_cast<uint16_t>(casts_.size() - 1);
-    return true;
+    return AppendSideTable(&casts_, std::move(spec), offset);
   }
   [[nodiscard]] const std::vector<CastSpec>& Casts() const { return casts_; }
   bool AddStringSet(StringSetSpec spec, uint16_t* offset) {
-    if (string_sets_.size() >= std::numeric_limits<uint16_t>::max()) {
-      return false;
-    }
-    string_sets_.push_back(std::move(spec));
-    *offset = static_cast<uint16_t>(string_sets_.size() - 1);
-    return true;
+    return AppendSideTable(&string_sets_, std::move(spec), offset);
   }
   [[nodiscard]] const std::vector<StringSetSpec>& StringSets() const {
     return string_sets_;
   }
   bool AddIntSet(std::shared_ptr<const CompiledInConstantSet> spec,
                  uint16_t* offset) {
-    if (!spec || int_sets_.size() >= std::numeric_limits<uint16_t>::max()) {
-      return false;
-    }
-    int_sets_.push_back(std::move(spec));
-    *offset = static_cast<uint16_t>(int_sets_.size() - 1);
-    return true;
+    return spec != nullptr &&
+           AppendSideTable(&int_sets_, std::move(spec), offset);
   }
   [[nodiscard]] const std::vector<std::shared_ptr<const CompiledInConstantSet>>&
   IntSets() const {
@@ -478,55 +454,41 @@ class BytecodeProgram {
   void MarkHasSubstr() { has_substr_ = true; }
   [[nodiscard]] bool HasSubstr() const { return has_substr_; }
   bool AddInt64Range(Int64RangeSpec spec, uint16_t* offset) {
-    if (int64_ranges_.size() >= std::numeric_limits<uint16_t>::max()) {
-      return false;
-    }
-    int64_ranges_.push_back(spec);
-    *offset = static_cast<uint16_t>(int64_ranges_.size() - 1);
-    return true;
+    return AppendSideTable(&int64_ranges_, spec, offset);
   }
   [[nodiscard]] const std::vector<Int64RangeSpec>& Int64Ranges() const {
     return int64_ranges_;
   }
   bool AddReciprocal(ReciprocalDivModSpec spec, uint16_t* offset) {
-    if (reciprocals_.size() >= std::numeric_limits<uint16_t>::max()) {
-      return false;
-    }
-    reciprocals_.push_back(spec);
-    *offset = static_cast<uint16_t>(reciprocals_.size() - 1);
-    return true;
+    return AppendSideTable(&reciprocals_, spec, offset);
   }
   [[nodiscard]] const std::vector<ReciprocalDivModSpec>& Reciprocals() const {
     return reciprocals_;
   }
   bool AddRowInMask(RowInMaskSpec spec, uint16_t* offset) {
-    if (row_in_masks_.size() >= std::numeric_limits<uint16_t>::max()) {
-      return false;
-    }
-    row_in_masks_.push_back(std::move(spec));
-    *offset = static_cast<uint16_t>(row_in_masks_.size() - 1);
-    return true;
+    return AppendSideTable(&row_in_masks_, std::move(spec), offset);
   }
   [[nodiscard]] const std::vector<RowInMaskSpec>& RowInMasks() const {
     return row_in_masks_;
   }
   bool AddRound(RoundSpec spec, uint16_t* offset) {
-    if (rounds_.size() >= std::numeric_limits<uint16_t>::max()) {
-      return false;
-    }
-    rounds_.push_back(spec);
-    *offset = static_cast<uint16_t>(rounds_.size() - 1);
-    return true;
+    return AppendSideTable(&rounds_, spec, offset);
   }
   [[nodiscard]] const std::vector<RoundSpec>& Rounds() const { return rounds_; }
   void SetResultType(ValueType type) { result_type_ = type; }
-  // Compile-time shape scan: marks whether TryEvaluateRowFast can take this
-  // program.  Only the compiler may call it (hand-built programs stay
-  // canonical-only, which keeps the flag an under-approximation).
   void SetFastInterpretable(bool fast) { fast_interpretable_ = fast; }
 
  private:
   friend class BytecodeCompiler;
+  template <typename T>
+  static bool AppendSideTable(std::vector<T>* vec, T item, uint16_t* offset) {
+    if (vec->size() >= std::numeric_limits<uint16_t>::max()) {
+      return false;
+    }
+    vec->push_back(std::move(item));
+    *offset = static_cast<uint16_t>(vec->size() - 1);
+    return true;
+  }
   template <typename LoadColumnFn>
   [[nodiscard]] Status EvaluateCanonicalRow(std::vector<Value>* stack,
                                             LoadColumnFn&& load_col) const;

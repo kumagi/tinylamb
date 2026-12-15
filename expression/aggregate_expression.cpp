@@ -17,9 +17,7 @@
 #include "expression/aggregate_expression.hpp"
 
 #include <algorithm>
-#include <cstddef>
 #include <ostream>
-#include <stdexcept>
 #include <string>
 #include <unordered_set>
 
@@ -32,34 +30,55 @@
 
 namespace tinylamb {
 
-std::unordered_set<ColumnName> AggregateExpression::TouchedColumns() const {
-  // COUNT(*) carries no child at all; dereferencing it is a hard crash
-  // (rule_fuzzer: SEGV inside Cascades rule application).
-  std::unordered_set<ColumnName> columns =
-      child_ ? child_->TouchedColumns() : std::unordered_set<ColumnName>{};
-  if (having_cond_) {
-    columns.merge(having_cond_->TouchedColumns());
+namespace {
+
+template <typename... Schemas>
+Type AggregateResultType(AggregationType type, const Expression& child,
+                         const Schemas&... schemas) {
+  if (type == AggregationType::kAvg && child &&
+      child->ResultType(schemas...).GetType() == TypeTag::kNumeric) {
+    return {TypeTag::kNumeric};
   }
-  if (where_filter_) {
-    columns.merge(where_filter_->TouchedColumns());
-  }
-  for (const auto& term : inner_order_by_) {
-    if (term.expression) {
-      columns.merge(term.expression->TouchedColumns());
+  if (const auto kind = CanonicalAggregateResultKind(type); kind.has_value()) {
+    switch (*kind) {
+      case ValueType::kInt64:
+        return {TypeTag::kBigInt};
+      case ValueType::kDouble:
+        return {TypeTag::kDouble};
+      case ValueType::kNumeric:
+        return {TypeTag::kNumeric};
+      case ValueType::kVarChar:
+        return {TypeTag::kVarChar};
+      case ValueType::kArray:
+        return {TypeTag::kArray};
+      default:
+        break;
     }
   }
-  if (secondary_arg_) {
-    columns.merge(secondary_arg_->TouchedColumns());
+  return child ? child->ResultType(schemas...) : Type{TypeTag::kBigInt};
+}
+
+}  // namespace
+
+std::unordered_set<ColumnName> AggregateExpression::TouchedColumns() const {
+  std::unordered_set<ColumnName> columns;
+  auto add = [&](const Expression& expr) {
+    if (expr) {
+      columns.merge(expr->TouchedColumns());
+    }
+  };
+  add(child_);
+  add(having_cond_);
+  add(where_filter_);
+  add(secondary_arg_);
+  for (const auto& term : inner_order_by_) {
+    add(term.expression);
   }
   for (const Expression& argument : trailing_args_) {
-    if (argument) {
-      columns.merge(argument->TouchedColumns());
-    }
+    add(argument);
   }
   for (const Expression& key : inner_group_by_) {
-    if (key) {
-      columns.merge(key->TouchedColumns());
-    }
+    add(key);
   }
   return columns;
 }
@@ -79,63 +98,12 @@ Value AggregateExpression::Evaluate(const Row& row,
 }
 
 Type AggregateExpression::ResultType(const Schema& schema) const {
-  if (type_ == AggregationType::kAvg && child_ &&
-      child_->ResultType(schema).GetType() == TypeTag::kNumeric) {
-    return {TypeTag::kNumeric};
-  }
-  // P461/501: canonical declaration table (type/value.cpp); std::nullopt
-  // means the result carries the child's type.
-  if (const auto kind = CanonicalAggregateResultKind(type_); kind.has_value()) {
-    switch (*kind) {
-      case ValueType::kInt64:
-        return {TypeTag::kBigInt};
-      case ValueType::kDouble:
-        return {TypeTag::kDouble};
-      case ValueType::kNumeric:
-        return {TypeTag::kNumeric};
-      case ValueType::kVarChar:
-        return {TypeTag::kVarChar};
-      case ValueType::kArray:
-        return {TypeTag::kArray};
-      default:
-        break;
-    }
-  }
-  if (!child_) {
-    // Only the INT64-declared aggregates above are valid without a column
-    // child; others derive their type from the child and must not silently
-    // claim INT64 (handled by the canonical table).
-    return {TypeTag::kBigInt};
-  }
-  return child_->ResultType(schema);
+  return AggregateResultType(type_, child_, schema);
 }
 
 Type AggregateExpression::ResultType(const Schema& left,
                                      const Schema& right) const {
-  if (type_ == AggregationType::kAvg && child_ &&
-      child_->ResultType(left, right).GetType() == TypeTag::kNumeric) {
-    return {TypeTag::kNumeric};
-  }
-  if (const auto kind = CanonicalAggregateResultKind(type_); kind.has_value()) {
-    switch (*kind) {
-      case ValueType::kInt64:
-        return {TypeTag::kBigInt};
-      case ValueType::kDouble:
-        return {TypeTag::kDouble};
-      case ValueType::kNumeric:
-        return {TypeTag::kNumeric};
-      case ValueType::kVarChar:
-        return {TypeTag::kVarChar};
-      case ValueType::kArray:
-        return {TypeTag::kArray};
-      default:
-        break;
-    }
-  }
-  if (!child_) {
-    return {TypeTag::kBigInt};
-  }
-  return child_->ResultType(left, right);
+  return AggregateResultType(type_, child_, left, right);
 }
 
 std::string AggregateExpression::ToString() const {
@@ -182,55 +150,34 @@ std::string AggregateExpression::ToString() const {
   if (inner_limit_.has_value()) {
     out += " LIMIT " + std::to_string(*inner_limit_);
   }
-  // T4808: inner GROUP BY was invisible in the text form, so two aggregates
-  // differing only by GROUP BY rendered identically -- the ToString-based
-  // dedup/rewrite keys the reader contract (round 155 CLEAN) promises to
-  // include it. GROUP BY is rendered before ORDER BY (note: inner LIMIT is
-  // emitted earlier in this canonical text key, not in GoogleSQL clause order).
-  // TouchedColumns treats a null inner GROUP BY / ORDER BY expression as a
-  // valid (optional) state (#2484). ToString walks the same vectors, so it
-  // must guard the deref too. Render a placeholder for null items instead of
-  // skipping them: ToString is the dedup/rewrite key, so "[nullptr, col]" must
-  // not collapse onto the same text as a single-item "[col]".
-  const bool has_group_by =
-      std::any_of(inner_group_by_.begin(), inner_group_by_.end(),
-                  [](const Expression& key) { return static_cast<bool>(key); });
-  if (has_group_by) {
+  // Keep inner GROUP BY / ORDER BY in the canonical dedup key, using "<null>"
+  // placeholders so null slots do not collapse onto shorter lists (T4808).
+  if (std::ranges::any_of(inner_group_by_,
+                          [](const Expression& k) { return k != nullptr; })) {
     out += " GROUP BY ";
-    bool first = true;
-    for (const Expression& key : inner_group_by_) {
-      if (!first) {
-        out += ", ";
-      }
-      out += key ? key->ToString() : "<null>";
-      first = false;
+    for (size_t i = 0; i < inner_group_by_.size(); ++i) {
+      out += (i == 0 ? "" : ", ");
+      out += inner_group_by_[i] ? inner_group_by_[i]->ToString() : "<null>";
     }
   }
-  const bool has_order_by =
-      std::any_of(inner_order_by_.begin(), inner_order_by_.end(),
-                  [](const WindowOrderTerm& term) {
-                    return static_cast<bool>(term.expression);
-                  });
-  if (has_order_by) {
+  if (std::ranges::any_of(inner_order_by_, [](const WindowOrderTerm& t) {
+        return t.expression != nullptr;
+      })) {
     out += " ORDER BY ";
-    bool first = true;
-    for (const WindowOrderTerm& term : inner_order_by_) {
-      if (!first) {
-        out += ", ";
+    for (size_t i = 0; i < inner_order_by_.size(); ++i) {
+      const WindowOrderTerm& term = inner_order_by_[i];
+      out += (i == 0 ? "" : ", ");
+      if (!term.expression) {
+        out += "<null>";
+        continue;
       }
-      out += term.expression ? term.expression->ToString() : "<null>";
-      if (term.expression) {
-        if (!term.ascending) {
-          out += " DESC";
-        }
-        if (term.nulls_first.has_value()) {
-          out +=
-              term.nulls_first.value()
-                  ? " NULLS FIRST"  // NOLINT(bugprone-unchecked-optional-access)
-                  : " NULLS LAST";
-        }
+      out += term.expression->ToString();
+      if (!term.ascending) {
+        out += " DESC";
       }
-      first = false;
+      if (term.nulls_first.has_value()) {
+        out += *term.nulls_first ? " NULLS FIRST" : " NULLS LAST";
+      }
     }
   }
   return out + ")";

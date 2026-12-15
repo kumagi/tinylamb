@@ -17,15 +17,14 @@
 #include "expression/expression_fuzzer.hpp"
 
 #include <algorithm>
-#include <cassert>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
-#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -69,12 +68,7 @@ struct FuzzStream {
   size_t size{};
   size_t offset{0};
 
-  uint8_t NextU8() {
-    if (offset < size) {
-      return data[offset++];
-    }
-    return 0;
-  }
+  uint8_t NextU8() { return offset < size ? data[offset++] : 0; }
 
   int64_t NextI64() {
     uint64_t val = 0;
@@ -84,70 +78,72 @@ struct FuzzStream {
     return static_cast<int64_t>(val);
   }
 
-  double NextDouble() {
-    int64_t raw = NextI64();
-    double d = 0.0;
-    std::memcpy(&d, &raw, sizeof(d));
-    return d;
-  }
-
+  double NextDouble() { return std::bit_cast<double>(NextI64()); }
   bool NextBool() { return (NextU8() % 2) != 0; }
-
   [[nodiscard]] bool Exhausted() const { return offset >= size; }
 };
 
-Value GenerateValue(FuzzStream& stream);
-Value GenerateIntValue(FuzzStream& stream);
-Value GenerateDoubleValue(FuzzStream& stream);
-Value GenerateStringValue(FuzzStream& stream);
-Value GenerateDateValue(FuzzStream& stream);
+constexpr std::array<int64_t, 5> kSpecialInts = {
+    0, 1, -1, std::numeric_limits<int64_t>::max(),
+    std::numeric_limits<int64_t>::min()};
+
+Value GenerateIntValue(FuzzStream& stream) {
+  static constexpr std::array<int64_t, 4> kVals = {
+      0, -1, std::numeric_limits<int64_t>::min(),
+      std::numeric_limits<int64_t>::max()};
+  const uint8_t s = stream.NextU8() % 6;
+  if (s == 0) {
+    return {};
+  }
+  return Value(s <= 4 ? kVals[s - 1] : stream.NextI64());
+}
+
+Value GenerateDoubleValue(FuzzStream& stream) {
+  static constexpr double kInf = std::numeric_limits<double>::infinity();
+  static constexpr std::array<double, 5> kVals = {
+      0.0, -0.0, kInf, -kInf, std::numeric_limits<double>::quiet_NaN()};
+  const uint8_t s = stream.NextU8() % 9;
+  if (s == 0) {
+    return {};
+  }
+  return Value(s <= 5 ? kVals[s - 1] : stream.NextDouble());
+}
+
+Value GenerateStringValue(FuzzStream& stream) {
+  if (stream.NextU8() % 8 == 0) {
+    return {};
+  }
+  const uint8_t len = stream.NextU8() % 8;
+  std::string s;
+  for (size_t i = 0; i < len; ++i) {
+    const uint8_t pick = stream.NextU8() % 16;
+    s.push_back(pick == 0   ? '%'
+                : pick == 1 ? '_'
+                            : static_cast<char>('a' + (stream.NextU8() % 26)));
+  }
+  return Value(std::move(s));
+}
+
+Value GenerateDateValue(FuzzStream& stream) {
+  return stream.NextU8() % 8 == 0
+             ? Value{}
+             : Value::DateFromDays(stream.NextI64() % 1700000);
+}
 
 Value GenerateValue(FuzzStream& stream) {
-  // T1210: the pick used to be % 5 (NULL/INT64/DOUBLE/BOOL/VARCHAR), so the
-  // unsigned tag, DATE, INTERVAL and ARRAY representations -- the known
-  // tag-drop bug family (P555/P618/P779) -- could never reach the
-  // AST-vs-bytecode comparison no matter how the input was mutated.
-  const uint8_t type_pick = stream.NextU8() % 9;
-  switch (type_pick) {
+  switch (stream.NextU8() % 9) {
     case 0:
-      return {};  // Null
+      return {};
     case 1: {
-      const uint8_t special = stream.NextU8() % 6;
-      if (special == 0) {
-        return Value(int64_t{0});
-      }
-      if (special == 1) {
-        return Value(int64_t{1});
-      }
-      if (special == 2) {
-        return Value(int64_t{-1});
-      }
-      if (special == 3) {
-        return Value(std::numeric_limits<int64_t>::max());
-      }
-      if (special == 4) {
-        return Value(std::numeric_limits<int64_t>::min());
-      }
-      return Value(stream.NextI64());
+      const uint8_t s = stream.NextU8() % 6;
+      return Value(s < 5 ? kSpecialInts[s] : stream.NextI64());
     }
     case 2: {
-      const uint8_t special = stream.NextU8() % 6;
-      if (special == 0) {
-        return Value(0.0);
-      }
-      if (special == 1) {
-        return Value(1.0);
-      }
-      if (special == 2) {
-        return Value(-1.0);
-      }
-      if (special == 3) {
-        return Value(std::numeric_limits<double>::infinity());
-      }
-      if (special == 4) {
-        return Value(std::numeric_limits<double>::quiet_NaN());
-      }
-      return Value(stream.NextDouble());
+      static constexpr std::array<double, 5> kDbls = {
+          0.0, 1.0, -1.0, std::numeric_limits<double>::infinity(),
+          std::numeric_limits<double>::quiet_NaN()};
+      const uint8_t s = stream.NextU8() % 6;
+      return Value(s < 5 ? kDbls[s] : stream.NextDouble());
     }
     case 3:
       return Value(stream.NextBool());
@@ -160,149 +156,43 @@ Value GenerateValue(FuzzStream& stream) {
       return Value(std::move(s));
     }
     case 5: {
-      // unsigned-tagged INT64 (collation tag 3): raw bit patterns including
-      // the INT64_MIN that reads as 2^63 once tagged.
-      const uint8_t special = stream.NextU8() % 6;
-      int64_t bits = stream.NextI64();
-      switch (special) {
-        case 0:
-          bits = 0;
-          break;
-        case 1:
-          bits = 1;
-          break;
-        case 2:
-          bits = -1;
-          break;
-        case 3:
-          bits = std::numeric_limits<int64_t>::max();
-          break;
-        case 4:
-          bits = std::numeric_limits<int64_t>::min();
-          break;
-        default:
-          break;
-      }
-      return Value(bits).WithUnsigned();
+      const uint8_t s = stream.NextU8() % 6;
+      const int64_t raw = stream.NextI64();
+      return Value(s < 5 ? kSpecialInts[s] : raw).WithUnsigned();
     }
     case 6:
       return GenerateDateValue(stream);
     case 7: {
-      // INTERVAL: kVarChar payload + tag 4 (Value::WithInterval), with the
-      // canonical text the memcomparable decode path produces.
-      IntervalValue iv;
       const uint8_t mag = stream.NextU8() % 4;
       const int64_t base = mag == 0   ? 0
                            : mag == 1 ? 1
                            : mag == 2 ? -1
                                       : stream.NextI64() % 1000;
+      IntervalValue iv;
       iv.months = base;
       iv.days = (stream.NextU8() % 2) == 0 ? 0 : base;
       iv.nanos = (stream.NextU8() % 2) == 0 ? 0 : base * 1000000000LL;
       StatusOr<std::string> text = iv.TryToString();
-      if (!text.HasValue()) {
-        return {};
-      }
-      return Value(std::move(text.Value())).WithInterval();
+      return text.HasValue() ? Value(std::move(text.Value())).WithInterval()
+                             : Value{};
     }
     case 8: {
-      // ARRAY of one homogeneous scalar element type (empty included).
+      static constexpr std::array<const char*, 3> kNames = {"INT64", "DOUBLE",
+                                                            "STRING"};
       const uint8_t elem = stream.NextU8() % 3;
       const size_t len = stream.NextU8() % 4;
       std::vector<Value> elements;
       elements.reserve(len);
       for (size_t i = 0; i < len; ++i) {
-        if (elem == 0) {
-          elements.push_back(GenerateIntValue(stream));
-        } else if (elem == 1) {
-          elements.push_back(GenerateDoubleValue(stream));
-        } else {
-          elements.push_back(GenerateStringValue(stream));
-        }
+        elements.push_back(elem == 0   ? GenerateIntValue(stream)
+                           : elem == 1 ? GenerateDoubleValue(stream)
+                                       : GenerateStringValue(stream));
       }
-      return Value::Array(std::move(elements), elem == 0   ? "INT64"
-                                               : elem == 1 ? "DOUBLE"
-                                                           : "STRING");
+      return Value::Array(std::move(elements), kNames[elem]);
     }
     default:
-      break;
+      return {};
   }
-  return {};
-}
-
-// Schema-typed value generators: the DataChunk column vectors CHECK on a
-// type mismatch, so the row values must match the column types (NULL stays
-// legal for every column).
-Value GenerateIntValue(FuzzStream& stream) {
-  const uint8_t special = stream.NextU8() % 6;
-  if (special == 0) {
-    return {};  // NULL
-  }
-  if (special == 1) {
-    return Value(int64_t{0});
-  }
-  if (special == 2) {
-    return Value(int64_t{-1});
-  }
-  if (special == 3) {
-    return Value(std::numeric_limits<int64_t>::min());
-  }
-  if (special == 4) {
-    return Value(std::numeric_limits<int64_t>::max());
-  }
-  return Value(stream.NextI64());
-}
-
-Value GenerateDoubleValue(FuzzStream& stream) {
-  const uint8_t special = stream.NextU8() % 9;
-  if (special == 0) {
-    return {};  // NULL
-  }
-  if (special == 1) {
-    return Value(0.0);
-  }
-  if (special == 2) {
-    return Value(-0.0);
-  }
-  if (special == 3) {
-    return Value(std::numeric_limits<double>::infinity());
-  }
-  if (special == 4) {
-    return Value(-std::numeric_limits<double>::infinity());
-  }
-  if (special == 5) {
-    return Value(std::numeric_limits<double>::quiet_NaN());
-  }
-  return Value(stream.NextDouble());
-}
-
-Value GenerateStringValue(FuzzStream& stream) {
-  if (stream.NextU8() % 8 == 0) {
-    return {};  // NULL
-  }
-  const uint8_t len = stream.NextU8() % 8;
-  std::string s;
-  for (size_t i = 0; i < len; ++i) {
-    const uint8_t pick = stream.NextU8() % 16;
-    if (pick == 0) {
-      s.push_back('%');  // LIKE wildcard coverage
-    } else if (pick == 1) {
-      s.push_back('_');
-    } else {
-      s.push_back(static_cast<char>('a' + (stream.NextU8() % 26)));
-    }
-  }
-  return Value(std::move(s));
-}
-
-Value GenerateDateValue(FuzzStream& stream) {
-  if (stream.NextU8() % 8 == 0) {
-    return {};  // NULL
-  }
-  // Cover a wide signed date span (roughly -1.7M..+1.7M days around the epoch,
-  // clamped to kDateMinDays..kDateMaxDays) so date arithmetic and formatting
-  // paths see leap-century, pre-epoch, and large-year boundaries.
-  return Value::DateFromDays(stream.NextI64() % 1700000);
 }
 
 Expression GenerateExpression(FuzzStream& stream, int depth) {
@@ -316,17 +206,9 @@ Expression GenerateExpression(FuzzStream& stream, int depth) {
       }
       return ConstantValueExp(v);
     }
-    const uint8_t col = stream.NextU8() % 4;
-    if (col == 0) {
-      return ColumnValueExp("col_i");
-    }
-    if (col == 1) {
-      return ColumnValueExp("col_d");
-    }
-    if (col == 2) {
-      return ColumnValueExp("col_s");
-    }
-    return ColumnValueExp("col_t");
+    static constexpr std::array<const char*, 4> kCols = {"col_i", "col_d",
+                                                         "col_s", "col_t"};
+    return ColumnValueExp(kCols[stream.NextU8() % 4]);
   }
 
   const uint8_t kind = stream.NextU8() % 7;
@@ -419,81 +301,52 @@ Expression GenerateExpression(FuzzStream& stream, int depth) {
 }
 
 bool ValuesMatch(const Value& a, const Value& b) {
-  if (a.IsNull() && b.IsNull()) {
-    return true;
-  }
-  if (a.IsNull() != b.IsNull()) {
-    return false;
+  if (a.IsNull() || b.IsNull()) {
+    return a.IsNull() && b.IsNull();
   }
   if (a.type != b.type) {
     return false;
   }
   if (a.type == ValueType::kDouble) {
-    if (std::isnan(a.value.double_value) && std::isnan(b.value.double_value)) {
+    const double x = a.value.double_value;
+    const double y = b.value.double_value;
+    if (std::isnan(x) && std::isnan(y)) {
       return true;
     }
-    if (std::isinf(a.value.double_value) && std::isinf(b.value.double_value)) {
-      return (a.value.double_value > 0) == (b.value.double_value > 0);
+    if (std::isinf(x) && std::isinf(y)) {
+      return (x > 0) == (y > 0);
     }
-    // Both sides run the same deterministic IEEE arithmetic (see
-    // expr_simplify_oracle.hpp): an epsilon would hide genuine last-ulp
-    // divergences such as a mis-rounded VM kernel.
-    return a.value.double_value == b.value.double_value;
+    return x == y;
   }
   return a == b;
 }
 
-// The optimizer pins intentional identity-fold deviations
-// (`a + 0.0 -> a` keeps INT64 typing; see
-// optimizer_arithmetic_high_expectations.test). Bytecode compiles the
-// folded tree, so an int/double divergence through such a neutral constant
-// is expected; everything else must match the AST exactly.
-// ExpressionCannotThrow() declares comparisons involving columns total by
-// design (see rewrite.cpp): an INT64 vs DATE column comparison raises at
-// runtime, yet the fold-dropping rules (is_null_of_null_check, absorption,
-// filter pullup) are pinned by expectation files and fire on it. So a fold
-// may legitimately erase THAT raise. Detect statically mismatched operand
-// types so the harness tolerates exactly this error-erasure direction.
+bool IsNumericTag(TypeTag t) {
+  return t == TypeTag::kInteger || t == TypeTag::kBigInt ||
+         t == TypeTag::kDouble;
+}
+
+bool IsNullConst(const Expression& e) {
+  return e && e->Type() == TypeTag::kConstantValue &&
+         e->AsConstantValue().GetValue().IsNull();
+}
+
+TypeTag SafeResultTag(const Expression& e, const Schema& schema) {
+  try {
+    return e->ResultType(schema).GetType();
+  } catch (...) {
+    return TypeTag::kInvalid;
+  }
+}
+
 bool TypesComparable(const Expression& left, const Expression& right,
                      const Schema& schema) {
-  auto tag = [&schema](const Expression& e) -> TypeTag {
-    try {
-      return e->ResultType(schema).GetType();
-    } catch (...) {
-      return TypeTag::kInvalid;
-    }
-  };
-  const TypeTag l = tag(left);
-  const TypeTag r = tag(right);
-  auto numeric = [](TypeTag t) {
-    return t == TypeTag::kInteger || t == TypeTag::kBigInt ||
-           t == TypeTag::kDouble;
-  };
-  auto null_constant = [](const Expression& e) {
-    return e->Type() == TypeTag::kConstantValue &&
-           e->AsConstantValue().GetValue().IsNull();
-  };
+  const TypeTag l = SafeResultTag(left, schema);
+  const TypeTag r = SafeResultTag(right, schema);
   if (l == TypeTag::kInvalid || r == TypeTag::kInvalid) {
-    // A NULL constant operand yields UNKNOWN (never a type-mismatch raise),
-    // so it stays "comparable".  Any other statically indeterminate operand
-    // (a CASE whose branches disagree, a cast the static model cannot type)
-    // is exactly where the AST decides comparability from the RUNTIME value
-    // of the selected branch; folds that treat evaluation as total may
-    // legitimately erase such a raise, so the pair is NOT comparable (the
-    // harness tolerates the error-erasure direction).
-    return null_constant(left) || null_constant(right);
+    return IsNullConst(left) || IsNullConst(right);
   }
-  if (l == r) {
-    return true;  // Same type; only VALUE-dependent raises (string dates).
-  }
-  if (numeric(l) && numeric(r)) {
-    return true;  // INT64/DOUBLE promote.
-  }
-  // DATE x VARCHAR is VALUE-dependent (a parseable string compares, anything
-  // else raises), which the totality assumption relies on just as much as
-  // the static mismatches: a fold that drops or moves such a comparison may
-  // legitimately lose or gain a raise.
-  return false;
+  return l == r || (IsNumericTag(l) && IsNumericTag(r));
 }
 
 const ExpressionRuleSet& BytecodeMirrorValueRules() {
@@ -547,218 +400,130 @@ std::optional<bool> EvalTruthiness(const Expression& exp, const Row& row,
   }
 }
 
-bool ContainsEvaluatedStaticallyMismatchedComparison(const Expression& exp,
-                                                     const Row& row,
-                                                     const Schema& schema) {
+template <typename VisitFn>
+bool WalkEvaluated(const Expression& exp, const Row& row, const Schema& schema,
+                   VisitFn&& visit, bool is_case_cond = false) {
   if (!exp) {
     return false;
   }
+  if (visit(exp, is_case_cond)) {
+    return true;
+  }
   if (exp->Type() == TypeTag::kCaseExp) {
-    // Only walk the WHEN conditions actually evaluated for `row` and the
-    // taken THEN/ELSE branch; an untaken dead branch cannot explain a throw
-    // mismatch on this row.
-    const auto& selected = exp->AsCaseExpression();
-    for (const auto& [condition, result] : selected.when_clauses_) {
-      if (condition) {
-        try {
-          switch (condition->ResultType(schema).GetType()) {
-            case TypeTag::kInteger:
-            case TypeTag::kBigInt:
-            case TypeTag::kDouble:  // booleans are INT64 in this engine
-              break;
-            default:
-              return true;
-          }
-        } catch (...) {
-          return true;
-        }
-        if (ContainsEvaluatedStaticallyMismatchedComparison(condition, row,
-                                                            schema)) {
-          return true;
-        }
-        bool cond_threw = false;
-        const std::optional<bool> truth =
-            EvalTruthiness(condition, row, schema, &cond_threw);
-        if (cond_threw) {
-          return false;
-        }
-        if (truth.has_value() && *truth) {
-          return ContainsEvaluatedStaticallyMismatchedComparison(result, row,
-                                                                 schema);
-        }
+    const auto& c = exp->AsCaseExpression();
+    for (const auto& [cond, res] : c.when_clauses_) {
+      if (!cond) {
+        continue;
       }
-    }
-    return ContainsEvaluatedStaticallyMismatchedComparison(
-        selected.else_clause_, row, schema);
-  }
-  if (exp->Type() == TypeTag::kInExp) {
-    // IN membership lowers to `=` with the same static-type policy.
-    const auto& in = exp->AsInExpression();
-    if (ContainsEvaluatedStaticallyMismatchedComparison(in.child_, row,
-                                                        schema)) {
-      return true;
-    }
-    return std::ranges::any_of(in.list_, [&](const Expression& item) {
-      if (!item) {
-        return false;
-      }
-      if (item->Type() == TypeTag::kConstantValue &&
-          item->AsConstantValue().GetValue().IsNull()) {
-        return false;  // NULL items never reach the membership comparison.
-      }
-      return !TypesComparable(in.child_, item, schema) ||
-             ContainsEvaluatedStaticallyMismatchedComparison(item, row, schema);
-    });
-  }
-  if (exp->Type() == TypeTag::kBinaryExp) {
-    const auto& binary = exp->AsBinaryExpression();
-    if (binary.Op() == BinaryOperation::kAnd ||
-        binary.Op() == BinaryOperation::kOr) {
-      if (ContainsEvaluatedStaticallyMismatchedComparison(binary.Left(), row,
-                                                          schema)) {
+      if (WalkEvaluated(cond, row, schema, visit, /*is_case_cond=*/true)) {
         return true;
       }
-      bool lhs_threw = false;
-      const std::optional<bool> lhs_truth =
-          EvalTruthiness(binary.Left(), row, schema, &lhs_threw);
-      if (lhs_threw) {
+      bool threw = false;
+      const std::optional<bool> truth =
+          EvalTruthiness(cond, row, schema, &threw);
+      if (threw) {
         return false;
       }
-      if (binary.Op() == BinaryOperation::kAnd && lhs_truth.has_value() &&
-          !*lhs_truth) {
-        return false;  // Short-circuited FALSE AND rhs.
+      if (truth.value_or(false)) {
+        return WalkEvaluated(res, row, schema, visit);
       }
-      if (binary.Op() == BinaryOperation::kOr && lhs_truth.has_value() &&
-          *lhs_truth) {
-        return false;  // Short-circuited TRUE OR rhs.
-      }
-      return ContainsEvaluatedStaticallyMismatchedComparison(binary.Right(),
-                                                             row, schema);
     }
-    switch (binary.Op()) {
-      case BinaryOperation::kEquals:
-      case BinaryOperation::kNotEquals:
-      case BinaryOperation::kLessThan:
-      case BinaryOperation::kLessThanEquals:
-      case BinaryOperation::kGreaterThan:
-      case BinaryOperation::kGreaterThanEquals:
-      case BinaryOperation::kIsDistinctFrom:
-      case BinaryOperation::kIsNotDistinctFrom:
-      case BinaryOperation::kLike:
-      case BinaryOperation::kNotLike:
-        if (!TypesComparable(binary.Left(), binary.Right(), schema)) {
+    return WalkEvaluated(c.else_clause_, row, schema, visit);
+  }
+  if (exp->Type() == TypeTag::kBinaryExp) {
+    const auto& bin = exp->AsBinaryExpression();
+    if (bin.Op() == BinaryOperation::kAnd || bin.Op() == BinaryOperation::kOr) {
+      if (WalkEvaluated(bin.Left(), row, schema, visit)) {
+        return true;
+      }
+      bool threw = false;
+      const std::optional<bool> truth =
+          EvalTruthiness(bin.Left(), row, schema, &threw);
+      const bool absorbing = bin.Op() == BinaryOperation::kOr;
+      if (threw || (truth.has_value() && *truth == absorbing)) {
+        return false;
+      }
+      return WalkEvaluated(bin.Right(), row, schema, visit);
+    }
+  }
+  return std::ranges::any_of(ExpressionChildren(exp),
+                             [&](const Expression& ch) {
+                               return WalkEvaluated(ch, row, schema, visit);
+                             });
+}
+
+bool ContainsEvaluatedStaticallyMismatchedComparison(const Expression& exp,
+                                                     const Row& row,
+                                                     const Schema& schema) {
+  return WalkEvaluated(
+      exp, row, schema, [&](const Expression& n, bool is_cond) {
+        if (is_cond && !IsNumericTag(SafeResultTag(n, schema))) {
           return true;
         }
-        break;
-      default:
-        break;
-    }
-    return ContainsEvaluatedStaticallyMismatchedComparison(binary.Left(), row,
-                                                           schema) ||
-           ContainsEvaluatedStaticallyMismatchedComparison(binary.Right(), row,
-                                                           schema);
-  }
-  return std::ranges::any_of(
-      ExpressionChildren(exp), [&row, &schema](const Expression& child) {
-        return ContainsEvaluatedStaticallyMismatchedComparison(child, row,
-                                                               schema);
+        if (n->Type() == TypeTag::kInExp) {
+          const auto& in = n->AsInExpression();
+          return std::ranges::any_of(in.list_, [&](const Expression& item) {
+            return item && !IsNullConst(item) &&
+                   !TypesComparable(in.child_, item, schema);
+          });
+        }
+        if (n->Type() == TypeTag::kBinaryExp) {
+          const auto& bin = n->AsBinaryExpression();
+          switch (bin.Op()) {
+            case BinaryOperation::kEquals:
+            case BinaryOperation::kNotEquals:
+            case BinaryOperation::kLessThan:
+            case BinaryOperation::kLessThanEquals:
+            case BinaryOperation::kGreaterThan:
+            case BinaryOperation::kGreaterThanEquals:
+            case BinaryOperation::kIsDistinctFrom:
+            case BinaryOperation::kIsNotDistinctFrom:
+            case BinaryOperation::kLike:
+            case BinaryOperation::kNotLike:
+              return !TypesComparable(bin.Left(), bin.Right(), schema);
+            default:
+              break;
+          }
+        }
+        return false;
       });
 }
 
 size_t CountEvaluatedNeutralArithmetic(const Expression& exp, const Row& row,
                                        const Schema& schema) {
-  if (!exp) {
-    return 0;
-  }
-  if (exp->Type() == TypeTag::kCaseExp) {
-    const auto& selected = exp->AsCaseExpression();
-    size_t count = 0;
-    for (const auto& [condition, result] : selected.when_clauses_) {
-      if (condition) {
-        count += CountEvaluatedNeutralArithmetic(condition, row, schema);
-        bool cond_threw = false;
-        const std::optional<bool> truth =
-            EvalTruthiness(condition, row, schema, &cond_threw);
-        if (cond_threw) {
-          return count;
-        }
-        if (truth.has_value() && *truth) {
-          return count + CountEvaluatedNeutralArithmetic(result, row, schema);
-        }
-      }
+  auto neutral = [](const Expression& e) {
+    if (!e) {
+      return false;
     }
-    return count +
-           CountEvaluatedNeutralArithmetic(selected.else_clause_, row, schema);
-  }
-  if (exp->Type() == TypeTag::kBinaryExp) {
-    const auto& binary = exp->AsBinaryExpression();
-    if (binary.Op() == BinaryOperation::kAnd ||
-        binary.Op() == BinaryOperation::kOr) {
-      size_t count =
-          CountEvaluatedNeutralArithmetic(binary.Left(), row, schema);
-      bool lhs_threw = false;
-      const std::optional<bool> lhs_truth =
-          EvalTruthiness(binary.Left(), row, schema, &lhs_threw);
-      if (lhs_threw) {
-        return count;
-      }
-      if (binary.Op() == BinaryOperation::kAnd && lhs_truth.has_value() &&
-          !*lhs_truth) {
-        return count;
-      }
-      if (binary.Op() == BinaryOperation::kOr && lhs_truth.has_value() &&
-          *lhs_truth) {
-        return count;
-      }
-      return count +
-             CountEvaluatedNeutralArithmetic(binary.Right(), row, schema);
-    }
-    bool arithmetic = false;
-    switch (binary.Op()) {
-      case BinaryOperation::kAdd:
-      case BinaryOperation::kSubtract:
-      case BinaryOperation::kMultiply:
-      case BinaryOperation::kDivide:
-        arithmetic = true;
-        break;
-      default:
-        break;
-    }
-    auto neutral = [](const Expression& e) -> bool {
-      if (!e) {
-        return false;
-      }
-      // Evaluate the (column-free) operand to see through folds the
-      // compiler applies first, e.g. `-0.0` wraps the literal in a unary
-      // minus before identity_add_zero can fire on it.
-      Value v;
-      try {
-        v = e->Evaluate(Row(), Schema());
-      } catch (...) {
-        return false;
-      }
+    try {
+      const Value v = e->Evaluate(Row(), Schema());
       if (v.IsNull()) {
         return false;
       }
       if (v.type == ValueType::kInt64) {
         return v.value.int_value == 0 || v.value.int_value == 1;
       }
-      if (v.type == ValueType::kDouble) {
-        return v.value.double_value == 0.0 || v.value.double_value == 1.0;
-      }
+      return v.type == ValueType::kDouble &&
+             (v.value.double_value == 0.0 || v.value.double_value == 1.0);
+    } catch (...) {
       return false;
-    };
-    size_t self =
-        (arithmetic && (neutral(binary.Left()) || neutral(binary.Right()))) ? 1
-                                                                            : 0;
-    return self + CountEvaluatedNeutralArithmetic(binary.Left(), row, schema) +
-           CountEvaluatedNeutralArithmetic(binary.Right(), row, schema);
-  }
-  size_t total = 0;
-  for (const Expression& child : ExpressionChildren(exp)) {
-    total += CountEvaluatedNeutralArithmetic(child, row, schema);
-  }
-  return total;
+    }
+  };
+  size_t count = 0;
+  WalkEvaluated(exp, row, schema, [&](const Expression& n, bool) {
+    if (n->Type() == TypeTag::kBinaryExp) {
+      const auto& bin = n->AsBinaryExpression();
+      const BinaryOperation op = bin.Op();
+      if ((op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract ||
+           op == BinaryOperation::kMultiply ||
+           op == BinaryOperation::kDivide) &&
+          (neutral(bin.Left()) || neutral(bin.Right()))) {
+        ++count;
+      }
+    }
+    return false;
+  });
+  return count;
 }
 
 bool NeutralArithmeticFolded(const Expression& exp, const Expression& folded,
@@ -795,6 +560,54 @@ bool PinnedIdentityPromotion(const Expression& exp, const Expression& folded,
   const double bv = toDouble(b);
   const double scale = std::max({1.0, std::abs(av), std::abs(bv)});
   return std::abs(av - bv) <= scale * (1.0 / 281474976710656.0);  // 2^-48
+}
+
+void MaybeDumpRewritePasses(const Expression& exp, const Row& row,
+                            const Schema& schema, bool log_stop) {
+  if (::tinylamb::platform::GetEnv("TINYLAMB_EXPR_FUZZ_PASSES") == nullptr) {
+    return;
+  }
+  const ExpressionRewriter pr(ExpressionRuleSet::Default());
+  Expression cur = exp;
+  for (int pass = 0; pass < 6 && cur; ++pass) {
+    StatusOr<Expression> nx = pr.TryRewriteOnce(cur, 0);
+    if (!nx.HasValue() || !nx.Value()) {
+      if (log_stop) {
+        (void)fprintf(
+            stderr, "pass%d stop: %s\n", pass,
+            nx.HasValue() ? "<null>" : ToString(nx.GetStatus()).c_str());
+      }
+      break;
+    }
+    std::string vv;
+    try {
+      vv = nx.Value()->Evaluate(row, schema).AsString();
+    } catch (const std::exception& e) {
+      vv = std::string("THREW:") + e.what();
+    }
+    (void)fprintf(stderr, "pass%d val=%s :: %s\n", pass, vv.c_str(),
+                  nx.Value()->ToString().c_str());
+    if (nx.Value()->ToString() == cur->ToString()) {
+      break;
+    }
+    cur = nx.Value();
+  }
+}
+
+std::string FormatFolded(const Expression& folded, const Row& row,
+                         const Schema& schema) {
+  if (!folded) {
+    return "<none>";
+  }
+  std::string out = folded->ToString();
+  try {
+    const Value fv = folded->Evaluate(row, schema);
+    out += " => (" + std::to_string(static_cast<int>(fv.type)) + ")" +
+           fv.AsString();
+  } catch (...) {
+    out += " => THREW";
+  }
+  return out;
 }
 
 }  // namespace
@@ -911,44 +724,8 @@ ExpressionFuzzResult ExpressionFuzzRun(const uint8_t* data, size_t size) {
       }
     }
     if (ast_threw != bc_threw && !fold_tolerated) {
-      if (::tinylamb::platform::GetEnv("TINYLAMB_EXPR_FUZZ_PASSES") !=
-          nullptr) {
-        const ExpressionRewriter pr(ExpressionRuleSet::Default());
-        Expression cur = exp;
-        for (int pass = 0; pass < 6 && cur; ++pass) {
-          StatusOr<Expression> nx = pr.TryRewriteOnce(cur, 0);
-          if (!nx.HasValue() || !nx.Value()) {
-            (void)fprintf(
-                stderr, "pass%d stop: %s\n", pass,
-                nx.HasValue() ? "<null>" : ToString(nx.GetStatus()).c_str());
-            break;
-          }
-          std::string vv;
-          try {
-            const Value pv = nx.Value()->Evaluate(row, schema);
-            vv = pv.AsString();
-          } catch (const std::exception& e) {
-            vv = std::string("THREW:") + e.what();
-          }
-          (void)fprintf(stderr, "pass%d val=%s :: %s\n", pass, vv.c_str(),
-                        nx.Value()->ToString().c_str());
-          if (nx.Value()->ToString() == cur->ToString()) {
-            break;
-          }
-          cur = nx.Value();
-        }
-      }
-      std::string fold_dump = "<none>";
-      if (bc_folded) {
-        fold_dump = bc_folded->ToString();
-        try {
-          const Value fv = bc_folded->Evaluate(row, schema);
-          fold_dump +=
-              " => (" + std::to_string((int)fv.type) + ")" + fv.AsString();
-        } catch (...) {
-          fold_dump += " => THREW";
-        }
-      }
+      MaybeDumpRewritePasses(exp, row, schema, /*log_stop=*/true);
+      const std::string fold_dump = FormatFolded(bc_folded, row, schema);
       (void)fprintf(
           stderr,
           "threw mismatch ast=%d(%s) bc=%d tol=%d neutral=%d exp=%s "
@@ -965,62 +742,28 @@ ExpressionFuzzResult ExpressionFuzzRun(const uint8_t* data, size_t size) {
     // condition.
     FUZZ_REQUIRE(ast_threw == bc_threw || fold_tolerated);
     // NOLINTEND(readability-simplify-boolean-expr)
-    bool pinned_promotion = false;
-    if (!ast_threw && !bc_threw && !ValuesMatch(ast_result, bc_result)) {
-      if (!bc_folded) {
-        bc_folded = RewriteForBytecodeOracle(exp, schema);
-      }
-      pinned_promotion = PinnedIdentityPromotion(exp, bc_folded, row, schema,
-                                                 ast_result, bc_result);
-    }
-    if (!ast_threw && !bc_threw && !ValuesMatch(ast_result, bc_result) &&
-        !pinned_promotion &&
-        (::tinylamb::platform::GetEnv("TINYLAMB_EXPR_FUZZ_PASSES") !=
-         nullptr)) {
-      const ExpressionRewriter pr(ExpressionRuleSet::Default());
-      Expression cur = exp;
-      for (int pass = 0; pass < 6 && cur; ++pass) {
-        StatusOr<Expression> nx = pr.TryRewriteOnce(cur, 0);
-        if (!nx.HasValue() || !nx.Value()) {
-          break;
-        }
-        std::string vv;
-        try {
-          const Value pv = nx.Value()->Evaluate(row, schema);
-          vv = pv.AsString();
-        } catch (const std::exception& e) {
-          vv = std::string("THREW:") + e.what();
-        }
-        (void)fprintf(stderr, "pass%d val=%s :: %s\n", pass, vv.c_str(),
-                      nx.Value()->ToString().c_str());
-        if (nx.Value()->ToString() == cur->ToString()) {
-          break;
-        }
-        cur = nx.Value();
-      }
-    }
-    if (!ast_threw && !bc_threw && !ValuesMatch(ast_result, bc_result) &&
-        !pinned_promotion) {
-      std::string folded_text = "<none>";
-      if (bc_folded) {
-        folded_text = bc_folded->ToString();
-        try {
-          const Value fv = bc_folded->Evaluate(row, schema);
-          folded_text +=
-              " => (" + std::to_string((int)fv.type) + ")" + fv.AsString();
-        } catch (...) {
-          folded_text += " => THREW";
-        }
-      }
-      (void)fprintf(
-          stderr,
-          "value mismatch ast=(%d)%s bc=(%d)%s exp=%s folded=%s row=%s\n",
-          (int)ast_result.type, ast_result.AsString().c_str(),
-          (int)bc_result.type, bc_result.AsString().c_str(),
-          exp->ToString().c_str(), folded_text.c_str(), row.ToString().c_str());
-    }
     if (!ast_threw && !bc_threw) {
-      FUZZ_REQUIRE(ValuesMatch(ast_result, bc_result) || pinned_promotion);
+      const bool matched = ValuesMatch(ast_result, bc_result);
+      bool pinned_promotion = false;
+      if (!matched) {
+        if (!bc_folded) {
+          bc_folded = RewriteForBytecodeOracle(exp, schema);
+        }
+        pinned_promotion = PinnedIdentityPromotion(exp, bc_folded, row, schema,
+                                                   ast_result, bc_result);
+        if (!pinned_promotion) {
+          MaybeDumpRewritePasses(exp, row, schema, /*log_stop=*/false);
+          const std::string folded_text = FormatFolded(bc_folded, row, schema);
+          (void)fprintf(
+              stderr,
+              "value mismatch ast=(%d)%s bc=(%d)%s exp=%s folded=%s row=%s\n",
+              static_cast<int>(ast_result.type), ast_result.AsString().c_str(),
+              static_cast<int>(bc_result.type), bc_result.AsString().c_str(),
+              exp->ToString().c_str(), folded_text.c_str(),
+              row.ToString().c_str());
+        }
+      }
+      FUZZ_REQUIRE(matched || pinned_promotion);
     }
   }
 

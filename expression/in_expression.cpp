@@ -21,9 +21,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
-#include <new>
 #include <ostream>
 #include <string>
 #include <typeinfo>
@@ -61,19 +59,29 @@ FastInToggleState& FastInState() noexcept {
   return state;
 }
 
+bool IsFastInCandidate(const Value& val) noexcept {
+  if (val.Collation() != 0) {
+    return false;
+  }
+  if (val.type == ValueType::kInt64) {
+    return !val.IsUnsigned();
+  }
+  if (val.type == ValueType::kDate) {
+    return true;
+  }
+  return val.type == ValueType::kVarChar && !val.IsInterval() && !val.IsJson();
+}
+
 std::shared_ptr<const CompiledInConstantSet> CompileConstantSet(
     const std::vector<Expression>& list) {
   auto out = std::make_shared<CompiledInConstantSet>();
   if (list.size() < kFastInMinListSize) {
     return out;
   }
-
   bool has_null = false;
-  bool seen_non_null = false;
   ValueType domain = ValueType::kNull;
   std::vector<int64_t> int_vals;
   std::vector<std::string_view> str_vals;
-
   for (const Expression& item : list) {
     if (!item) {
       return {};
@@ -87,177 +95,142 @@ std::shared_ptr<const CompiledInConstantSet> CompileConstantSet(
       has_null = true;
       continue;
     }
-    if (!seen_non_null) {
-      if ((val.type == ValueType::kInt64 && !val.IsUnsigned() &&
-           val.Collation() == 0) ||
-          (val.type == ValueType::kDate && val.Collation() == 0)) {
-        domain = val.type;
-        int_vals.reserve(list.size());
-      } else if (val.type == ValueType::kVarChar && val.Collation() == 0 &&
-                 !val.IsInterval() && !val.IsJson()) {
-        domain = ValueType::kVarChar;
+    if (!IsFastInCandidate(val)) {
+      return {};
+    }
+    if (domain == ValueType::kNull) {
+      domain = val.type;
+      if (domain == ValueType::kVarChar) {
         str_vals.reserve(list.size());
       } else {
-        return {};
+        int_vals.reserve(list.size());
       }
-      seen_non_null = true;
+    } else if (val.type != domain) {
+      return {};
     }
-    if (domain == ValueType::kInt64) {
-      if (val.type != ValueType::kInt64 || val.IsUnsigned() ||
-          val.Collation() != 0) {
-        return {};
-      }
-      int_vals.push_back(val.value.int_value);
-    } else if (domain == ValueType::kDate) {
-      if (val.type != ValueType::kDate || val.Collation() != 0) {
-        return {};
-      }
-      int_vals.push_back(val.value.int_value);
-    } else {
-      if (val.type != ValueType::kVarChar || val.Collation() != 0 ||
-          val.IsInterval() || val.IsJson()) {
-        return {};
-      }
+    if (domain == ValueType::kVarChar) {
       str_vals.emplace_back(val.value.varchar_value);
+    } else {
+      int_vals.push_back(val.value.int_value);
     }
   }
-
-  if (!seen_non_null) {
+  if (domain == ValueType::kNull) {
     return {};
   }
-
   out->domain_type = domain;
   out->has_null = has_null;
   out->compiled_list_size = list.size();
-
-  if (domain == ValueType::kInt64 || domain == ValueType::kDate) {
-    int64_t mn = int_vals[0];
-    int64_t mx = int_vals[0];
-    for (const int64_t v : int_vals) {
-      mn = std::min(mn, v);
-      mx = std::max(mx, v);
-    }
-    out->min_val = mn;
-    out->max_val = mx;
-    const uint64_t span = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
-    if (span <= kMaxDenseBitsetSpan &&
-        span <= int_vals.size() * kMaxBitsetSparsityFactor) {
-      out->kind = CompiledInConstantSet::Kind::kIntBitset;
-      out->bitset.assign((span >> 6U) + 1U, 0ULL);
-      for (const int64_t v : int_vals) {
-        const uint64_t off =
-            static_cast<uint64_t>(v) - static_cast<uint64_t>(mn);
-        out->bitset[off >> 6U] |= uint64_t{1} << (off & 63U);
-      }
-    } else {
-      out->kind = CompiledInConstantSet::Kind::kIntHash;
-      size_t cap = 8;
-      while (cap < int_vals.size() * 2U && cap < (size_t{1} << 29U)) {
-        cap <<= 1U;
-      }
-      out->hash_keys.assign(cap, 0);
-      out->hash_occupied.assign(cap, 0);
-      out->hash_mask = cap - 1U;
-      for (const int64_t v : int_vals) {
-        size_t idx = static_cast<size_t>(Fmix64(static_cast<uint64_t>(v))) &
-                     out->hash_mask;
-        while (out->hash_occupied[idx] != 0) {
-          if (out->hash_keys[idx] == v) {
-            break;
-          }
-          idx = (idx + 1U) & out->hash_mask;
-        }
-        out->hash_keys[idx] = v;
-        out->hash_occupied[idx] = 1;
-      }
-    }
-  } else {
+  if (domain == ValueType::kVarChar) {
     out->kind = CompiledInConstantSet::Kind::kStringHash;
     out->string_set.reserve(str_vals.size());
     for (const std::string_view sv : str_vals) {
       out->string_set.emplace(sv);
     }
+    return out;
   }
-
+  const auto [mn_it, mx_it] = std::ranges::minmax_element(int_vals);
+  const int64_t mn = *mn_it;
+  const int64_t mx = *mx_it;
+  out->min_val = mn;
+  out->max_val = mx;
+  const uint64_t span = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
+  if (span <= kMaxDenseBitsetSpan &&
+      span <= int_vals.size() * kMaxBitsetSparsityFactor) {
+    out->kind = CompiledInConstantSet::Kind::kIntBitset;
+    out->bitset.assign((span >> 6U) + 1U, 0ULL);
+    for (const int64_t v : int_vals) {
+      const uint64_t off = static_cast<uint64_t>(v) - static_cast<uint64_t>(mn);
+      out->bitset[off >> 6U] |= uint64_t{1} << (off & 63U);
+    }
+    return out;
+  }
+  out->kind = CompiledInConstantSet::Kind::kIntHash;
+  size_t cap = 8;
+  while (cap < int_vals.size() * 2U && cap < (size_t{1} << 29U)) {
+    cap <<= 1U;
+  }
+  out->hash_keys.assign(cap, 0);
+  out->hash_occupied.assign(cap, 0);
+  out->hash_mask = cap - 1U;
+  for (const int64_t v : int_vals) {
+    size_t idx =
+        static_cast<size_t>(Fmix64(static_cast<uint64_t>(v))) & out->hash_mask;
+    while (out->hash_occupied[idx] != 0 && out->hash_keys[idx] != v) {
+      idx = (idx + 1U) & out->hash_mask;
+    }
+    out->hash_keys[idx] = v;
+    out->hash_occupied[idx] = 1;
+  }
   return out;
 }
 
+template <typename... Extra>
 void ResolveInComparisonOperands(const ExpressionBase& child,
-                                 const ExpressionBase& item, const Row& /*row*/,
-                                 const Schema& schema, Value* test_value,
-                                 Value* candidate) {
-  ResolveComparisonOperandCollations(&child, &item, schema, test_value,
-                                     candidate);
-}
-
-void ResolveInComparisonOperands(const ExpressionBase& child,
-                                 const ExpressionBase& item, const Row& /*row*/,
+                                 const ExpressionBase& item, Value* test_value,
+                                 Value* candidate, const Row& /*row*/,
                                  const Schema& schema,
-                                 EvaluationContext& /*context*/,
-                                 Value* test_value, Value* candidate) {
+                                 const Extra&... /*ctx*/) {
   ResolveComparisonOperandCollations(&child, &item, schema, test_value,
                                      candidate);
 }
 
 void ResolveInComparisonOperands(const ExpressionBase& child,
-                                 const ExpressionBase& item,
-                                 const Row* left_row, const Schema& left_schema,
+                                 const ExpressionBase& item, Value* test_value,
+                                 Value* candidate, const Row* left_row,
+                                 const Schema& left_schema,
                                  const Row* right_row,
-                                 const Schema& right_schema, Value* test_value,
-                                 Value* candidate) {
+                                 const Schema& right_schema) {
   ResolveComparisonOperandCollations(&child, &item, left_row != nullptr,
                                      left_schema, right_row != nullptr,
                                      right_schema, test_value, candidate);
 }
 
 template <typename... Args>
-StatusOr<Value> TryMembership(const ExpressionBase& child,
-                              const std::vector<Expression>& list,
-                              const InExpression& self, Args&&... args) {
-  ASSIGN_OR_RETURN(Value, child_value, child.TryEvaluate(args...));
+StatusOr<Value> TryMembership(const InExpression& self, Args&&... args) {
+  if (!self.child_) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "IN expression has null child");
+  }
+  ASSIGN_OR_RETURN(Value, child_value, self.child_->TryEvaluate(args...));
   if (std::optional<Value> fast = self.TryFastProbe(child_value);
       fast.has_value()) {
     return std::move(*fast);
   }
-  // IN is an existential comparison: an empty candidate set has no TRUE
-  // or UNKNOWN comparison, so membership is FALSE even for a NULL probe.
-  // This also matches IN over an empty subquery (and NOT IN becomes TRUE).
-  bool saw_null = !list.empty() && child_value.IsNull();
-  // Candidates are tried in order and the first match wins: once a match is
-  // found, later candidates are never evaluated, so an error or collation
-  // conflict in them is not raised (`-1 IN (-1, 1/0)` is TRUE), matching the
-  // bytecode/rewrite paths the differential audits pin. Without a match,
-  // every candidate is evaluated and its errors propagate normally.
-  for (const auto& item : list) {
+  // Empty IN is FALSE even for NULL; otherwise evaluate left-to-right and stop
+  // on the first TRUE match so later errors/conflicts remain suppressed.
+  bool saw_null = !self.list_.empty() && child_value.IsNull();
+  for (const auto& item : self.list_) {
     if (!item) {
       return StatusError(StatusCode::kInvalidArgument,
                          "IN expression has null candidate");
     }
     ASSIGN_OR_RETURN(Value, candidate, item->TryEvaluate(args...));
+    if (candidate.IsNull()) {
+      saw_null = true;
+      continue;
+    }
+    if (child_value.IsNull()) {
+      continue;
+    }
     const Value* test_ptr = &child_value;
     Value overridden_child;
-    if (!child_value.IsNull() && !candidate.IsNull() &&
-        HaveConflictingCollations(child_value, candidate)) {
+    if (HaveConflictingCollations(child_value, candidate)) {
       overridden_child = child_value;
-      ResolveInComparisonOperands(child, *item, args..., &overridden_child,
-                                  &candidate);
+      ResolveInComparisonOperands(*self.child_, *item, &overridden_child,
+                                  &candidate, args...);
+      if (HaveConflictingCollations(overridden_child, candidate)) {
+        return StatusError(StatusCode::kInvalidArgument,
+                           "Collation conflict between the IN operands");
+      }
       test_ptr = &overridden_child;
     }
-    if (!test_ptr->IsNull() && !candidate.IsNull() &&
-        HaveConflictingCollations(*test_ptr, candidate)) {
-      return StatusError(StatusCode::kInvalidArgument,
-                         "Collation conflict between the IN operands");
-    }
-    saw_null |= candidate.IsNull();
-    if (!test_ptr->IsNull() && !candidate.IsNull()) {
-      ASSIGN_OR_RETURN(
-          Value, match,
-          TryEvaluateBinary(BinaryOperation::kEquals, *test_ptr, candidate));
-      if (match.IsNull()) {
-        saw_null = true;
-      } else if (match.Truthy()) {
-        return Value(true);
-      }
+    ASSIGN_OR_RETURN(
+        Value, match,
+        TryEvaluateBinary(BinaryOperation::kEquals, *test_ptr, candidate));
+    if (match.IsNull()) {
+      saw_null = true;
+    } else if (match.Truthy()) {
+      return Value(true);
     }
   }
   return saw_null ? Value() : Value(false);
@@ -271,11 +244,10 @@ int8_t CompiledInConstantSet::ProbeInt64(int64_t v) const noexcept {
   if (kind == Kind::kIntBitset) {
     const uint64_t off =
         static_cast<uint64_t>(v) - static_cast<uint64_t>(min_val);
-    const bool hit = ((bitset[off >> 6U] >> (off & 63U)) & 1ULL) != 0ULL;
-    if (hit) {
-      return 1;
-    }
-    return has_null ? -1 : 0;
+    return static_cast<int8_t>(((bitset[off >> 6U] >> (off & 63U)) & 1ULL) !=
+                                       0ULL
+                                   ? 1
+                                   : (has_null ? -1 : 0));
   }
   size_t idx =
       static_cast<size_t>(Fmix64(static_cast<uint64_t>(v))) & hash_mask;
@@ -310,10 +282,10 @@ StatusOr<Value> CompiledInConstantSet::LinearFallbackForIntSet(
     for (size_t w = 0; w < bitset.size(); ++w) {
       uint64_t word = bitset[w];
       while (word != 0) {
-        const unsigned bit = static_cast<unsigned>(std::countr_zero(word));
+        const auto bit = static_cast<unsigned>(std::countr_zero(word));
         word &= word - 1;
         const uint64_t off = (static_cast<uint64_t>(w) << 6U) + bit;
-        const int64_t item =
+        const auto item =
             static_cast<int64_t>(static_cast<uint64_t>(min_val) + off);
         ASSIGN_OR_RETURN(bool, matched, test_item(item));
         if (matched) {
@@ -354,22 +326,14 @@ std::optional<Value> CompiledInConstantSet::Probe(
   if (test.IsNull()) {
     return Value();
   }
+  if (test.type != domain_type || !IsFastInCandidate(test)) {
+    return std::nullopt;
+  }
   if (kind == Kind::kIntBitset || kind == Kind::kIntHash) {
-    if (test.type != domain_type || test.IsUnsigned() ||
-        test.Collation() != 0) {
-      return std::nullopt;
-    }
     const int8_t hit = ProbeInt64(test.value.int_value);
-    if (hit < 0) {
-      return Value();
-    }
-    return Value(hit != 0);
+    return hit < 0 ? Value() : Value(hit != 0);
   }
   if (kind == Kind::kStringHash) {
-    if (test.type != ValueType::kVarChar || test.Collation() != 0 ||
-        test.IsInterval() || test.IsJson()) {
-      return std::nullopt;
-    }
     if (string_set.contains(std::string_view(test.value.varchar_value))) {
       return Value(true);
     }
@@ -425,34 +389,19 @@ std::unordered_set<ColumnName> InExpression::TouchedColumns() const {
 
 StatusOr<Value> InExpression::TryEvaluate(const Row& row,
                                           const Schema& schema) const {
-  if (!child_) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "IN expression has null child");
-  }
-  return TryMembership(*child_, list_, *this, row, schema);
+  return TryMembership(*this, row, schema);
 }
 
 StatusOr<Value> InExpression::TryEvaluate(const Row* left,
                                           const Schema& left_schema,
                                           const Row* right,
                                           const Schema& right_schema) const {
-  if (!child_) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "IN expression has null child");
-  }
-  return TryMembership(*child_, list_, *this, left, left_schema, right,
-                       right_schema);
+  return TryMembership(*this, left, left_schema, right, right_schema);
 }
 
-// Context-aware form: same three-valued membership as the plain evaluator
-// with the context threaded into every child (A1 stage 2).
 StatusOr<Value> InExpression::TryEvaluate(const Row& row, const Schema& schema,
                                           EvaluationContext& context) const {
-  if (!child_) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "IN expression has null child");
-  }
-  return TryMembership(*child_, list_, *this, row, schema, context);
+  return TryMembership(*this, row, schema, context);
 }
 
 // EXC-SHIM: deprecated throwing wrappers (common/exc_shim.hpp).

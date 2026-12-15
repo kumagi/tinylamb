@@ -3,41 +3,36 @@
 
 #include <array>
 #include <cctype>
-#include <cerrno>
 #include <charconv>
-#include <cinttypes>
 #include <cmath>
-#include <cstdarg>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-#include "common/log_message.hpp"
 #include "common/string_util.hpp"
 
 namespace tinylamb {
 
 namespace {
-// Smallest/largest doubles that still convert to int64_t without undefined
-// behavior.  The old ±9.3e18 guards let values in (INT64_MAX, 9.3e18] reach
-// the cast (UBSan: "9.24222e+18 is outside the range of representable values
-// of type 'long'", found by INTERVAL fuzzing).
-constexpr double kInt64MinAsDouble = -9223372036854775808.0;  // -2^63 exact
-constexpr double kInt64MaxExclusive = 9223372036854775808.0;  // 2^63
+constexpr std::string_view kSpaces = " \t\n\r\v\f";
+constexpr double kInt64MinAsDouble = -9223372036854775808.0;
+constexpr double kInt64MaxExclusive = 9223372036854775808.0;
+constexpr int64_t kDayNanos = 24LL * 3600LL * 1000000000LL;
+constexpr int64_t kMonthNanos = 30LL * kDayNanos;
 
-// Locale-independent numeric parsers using std::from_chars so INTERVAL
-// literals always use '.' as the decimal separator regardless of LC_NUMERIC.
-bool ParseLocaleIndependentInt64(std::string_view sv, int64_t* out) {
-  if (sv.empty()) {
+bool FitsInt64Double(double v) noexcept {
+  return std::isfinite(v) && v >= kInt64MinAsDouble && v < kInt64MaxExclusive;
+}
+
+// Locale-independent parser using std::from_chars (always '.' decimal point).
+template <typename T>
+bool ParseNumber(std::string_view sv, T* out, bool allow_sign = true) noexcept {
+  if (sv.empty() || (!allow_sign && (sv.front() < '0' || sv.front() > '9'))) {
     return false;
   }
   const char* begin = sv.data();
@@ -48,7 +43,7 @@ bool ParseLocaleIndependentInt64(std::string_view sv, int64_t* out) {
       return false;
     }
   }
-  int64_t value = 0;
+  T value{};
   const auto [ptr, ec] = std::from_chars(begin, end, value);
   if (ec != std::errc() || ptr != end) {
     return false;
@@ -57,152 +52,114 @@ bool ParseLocaleIndependentInt64(std::string_view sv, int64_t* out) {
   return true;
 }
 
-bool ParseLocaleIndependentDouble(std::string_view sv, double* out) {
-  if (sv.empty()) {
-    return false;
-  }
-  const char* begin = sv.data();
-  const char* const end = begin + sv.size();
-  if (*begin == '+') {
-    ++begin;
-    if (begin == end || *begin == '-') {
-      return false;
-    }
-  }
-  double value = 0.0;
-  const auto [ptr, ec] = std::from_chars(begin, end, value);
-  if (ec != std::errc() || ptr != end) {
-    return false;
-  }
-  *out = value;
-  return true;
-}
-
-bool ParseHmsComponent(std::string_view sv, int64_t* hours, int64_t* minutes,
-                       double* seconds) {
+bool ParseTimeComponent(std::string_view sv, bool allow_two_field,
+                        bool minute_to_second, int64_t* hours, int64_t* minutes,
+                        double* seconds) noexcept {
   const size_t c1 = sv.find(':');
   if (c1 == std::string_view::npos) {
     return false;
   }
   const size_t c2 = sv.find(':', c1 + 1);
-  if (c2 == std::string_view::npos ||
-      sv.find(':', c2 + 1) != std::string_view::npos) {
-    return false;
+  if (c2 != std::string_view::npos) {
+    if (sv.find(':', c2 + 1) != std::string_view::npos) {
+      return false;
+    }
+    return ParseNumber(sv.substr(0, c1), hours) &&
+           ParseNumber(sv.substr(c1 + 1, c2 - c1 - 1), minutes) &&
+           ParseNumber(sv.substr(c2 + 1), seconds);
   }
-  return ParseLocaleIndependentInt64(sv.substr(0, c1), hours) &&
-         ParseLocaleIndependentInt64(sv.substr(c1 + 1, c2 - c1 - 1), minutes) &&
-         ParseLocaleIndependentDouble(sv.substr(c2 + 1), seconds);
-}
-
-bool ParseTwoFieldTimeComponent(std::string_view sv, bool minute_to_second,
-                                int64_t* hours, int64_t* minutes,
-                                double* seconds) {
-  const size_t c1 = sv.find(':');
-  if (c1 == std::string_view::npos ||
-      sv.find(':', c1 + 1) != std::string_view::npos) {
+  if (!allow_two_field) {
     return false;
   }
   if (minute_to_second) {
     *hours = 0;
-    return ParseLocaleIndependentInt64(sv.substr(0, c1), minutes) &&
-           ParseLocaleIndependentDouble(sv.substr(c1 + 1), seconds);
+    return ParseNumber(sv.substr(0, c1), minutes) &&
+           ParseNumber(sv.substr(c1 + 1), seconds);
   }
   *seconds = 0.0;
-  return ParseLocaleIndependentInt64(sv.substr(0, c1), hours) &&
-         ParseLocaleIndependentInt64(sv.substr(c1 + 1), minutes);
-}
-
-// Index of a unit name inside a composite "X to Y" range (0=year ..
-// 5=second), or -1. A single trailing 's' is stripped for the plural
-// spelling, then the name must match EXACTLY: a prefix match would let
-// "yearxyz to month" parse as a year-month range.
-int RangeUnitIndex(std::string_view name) {
-  std::string base(name);
-  // Strip exactly one trailing 's' for the plural spelling. Stripping all of
-  // them would accept misspellings such as "monthss" as valid units.
-  if (!base.empty() && base.back() == 's') {
-    base.pop_back();
-  }
-  static constexpr std::array<std::string_view, 6> kNames = {
-      "year", "month", "day", "hour", "minute", "second"};
-  for (int i = 5; i >= 0; --i) {
-    if (base == kNames[static_cast<size_t>(i)]) {
-      return i;
-    }
-  }
-  return -1;
+  return ParseNumber(sv.substr(0, c1), hours) &&
+         ParseNumber(sv.substr(c1 + 1), minutes);
 }
 
 enum class IntervalField : uint8_t { kMonths, kDays, kNanos };
 
 struct IntervalUnitSpec {
-  std::string_view singular;
-  std::string_view plural;
+  std::string_view name;
   IntervalField field;
   int64_t factor;
-  double double_f1;
-  double double_f2;
+  double double_f1, double_f2;
+  constexpr IntervalUnitSpec(std::string_view n, IntervalField f, int64_t fac,
+                             double f1, double f2) noexcept
+      : name(n), field(f), factor(fac), double_f1(f1), double_f2(f2) {}
 };
 
+// Indices 0..5 are the SQL interval range units (year..second).
 constexpr std::array<IntervalUnitSpec, 11> kIntervalUnitSpecs = {{
-    {"year", "years", IntervalField::kMonths, 12, 12.0, 1.0},
-    {"quarter", "quarters", IntervalField::kMonths, 3, 3.0, 1.0},
-    {"month", "months", IntervalField::kMonths, 1, 1.0, 1.0},
-    {"week", "weeks", IntervalField::kDays, 7, 7.0, 1.0},
-    {"day", "days", IntervalField::kDays, 1, 1.0, 1.0},
-    {"hour", "hours", IntervalField::kNanos, int64_t{3600} * 1000000000LL,
-     3600.0, 1e9},
-    {"minute", "minutes", IntervalField::kNanos, int64_t{60} * 1000000000LL,
-     60.0, 1e9},
-    {"second", "seconds", IntervalField::kNanos, 1000000000LL, 1.0, 1e9},
-    {"millisecond", "milliseconds", IntervalField::kNanos, 1000000LL, 1e6, 1.0},
-    {"microsecond", "microseconds", IntervalField::kNanos, 1000LL, 1e3, 1.0},
-    {"nanosecond", "nanoseconds", IntervalField::kNanos, 1, 1.0, 1.0},
+    {"year", IntervalField::kMonths, 12, 12.0, 1.0},
+    {"month", IntervalField::kMonths, 1, 1.0, 1.0},
+    {"day", IntervalField::kDays, 1, 1.0, 1.0},
+    {"hour", IntervalField::kNanos, 3600LL * 1000000000LL, 3600.0, 1e9},
+    {"minute", IntervalField::kNanos, 60LL * 1000000000LL, 60.0, 1e9},
+    {"second", IntervalField::kNanos, 1000000000LL, 1.0, 1e9},
+    {"quarter", IntervalField::kMonths, 3, 3.0, 1.0},
+    {"week", IntervalField::kDays, 7, 7.0, 1.0},
+    {"millisecond", IntervalField::kNanos, 1000000LL, 1e6, 1.0},
+    {"microsecond", IntervalField::kNanos, 1000LL, 1e3, 1.0},
+    {"nanosecond", IntervalField::kNanos, 1, 1.0, 1.0},
 }};
 
 const IntervalUnitSpec* FindIntervalUnitSpec(std::string_view unit) noexcept {
+  // Strip at most one trailing 's' so "monthss" stays rejected.
+  if (unit.size() > 1 && unit.back() == 's') {
+    unit.remove_suffix(1);
+  }
   for (const auto& spec : kIntervalUnitSpecs) {
-    if (unit == spec.singular || unit == spec.plural) {
+    if (unit == spec.name) {
       return &spec;
     }
   }
   return nullptr;
 }
 
-std::optional<StatusOr<IntervalValue>> ScaleIntegerInterval(
-    int64_t amount, std::string_view unit) {
-  const IntervalUnitSpec* spec = FindIntervalUnitSpec(unit);
+int RangeUnitIndex(std::string_view name) noexcept {
+  const IntervalUnitSpec* spec = FindIntervalUnitSpec(name);
   if (spec == nullptr) {
-    return std::nullopt;
+    return -1;
   }
-  int64_t scaled = 0;
-  if (__builtin_mul_overflow(amount, spec->factor, &scaled)) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "generic::out_of_range: INTERVAL value out of range");
-  }
-  IntervalValue out;
-  switch (spec->field) {
-    case IntervalField::kMonths:
-      out.months = scaled;
-      break;
-    case IntervalField::kDays:
-      out.days = scaled;
-      break;
-    case IntervalField::kNanos:
-      out.nanos = scaled;
-      break;
-  }
-  return out;
+  const auto idx = static_cast<int>(spec - kIntervalUnitSpecs.data());
+  return idx < 6 ? idx : -1;
 }
 
-}  // namespace
+const IntervalUnitSpec* FindRangeUnitSpec(int idx) noexcept {
+  return (idx >= 0 && idx < 6) ? &kIntervalUnitSpecs[static_cast<size_t>(idx)]
+                               : nullptr;
+}
 
-namespace {
+int64_t& FieldRef(IntervalValue& iv, IntervalField field) noexcept {
+  return field == IntervalField::kMonths
+             ? iv.months
+             : (field == IntervalField::kDays ? iv.days : iv.nanos);
+}
 
-// Keyed by session scope, not just by thread: the event-loop thread runs many
-// connections, and a constant defined by one must never resolve in another
-// (nor be cleared by another's disconnect). Switching scope only selects a
-// bucket; the previous session's entries stay available when it is restored.
+StatusOr<int64_t> CheckedScaleAdd(int64_t a, int64_t scale, int64_t b) {
+  int64_t prod = 0;
+  int64_t sum = 0;
+  if (__builtin_mul_overflow(a, scale, &prod) ||
+      __builtin_add_overflow(prod, b, &sum)) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "INTERVAL computation out of range");
+  }
+  return sum;
+}
+
+std::string_view TrimView(std::string_view s) noexcept {
+  const size_t a = s.find_first_not_of(kSpaces);
+  return a == std::string_view::npos
+             ? std::string_view{}
+             : s.substr(a, s.find_last_not_of(kSpaces) - a + 1);
+}
+
+// Keyed by session scope so shared event-loop threads isolate constants.
 struct SessionConstantState {
   uint64_t scope{0};
   std::unordered_map<uint64_t, std::unordered_map<std::string, std::string>>
@@ -214,39 +171,166 @@ SessionConstantState& SessionConstantStateForThread() {
   return state;
 }
 
-// snprintf whose result is enforced: a negative return means an encoding
-// failure that would otherwise surface as stale buffer contents. Truncation
-// keeps the historical silently-clipped behavior. The C-style ellipsis is
-// required to forward to vsnprintf; the format attribute guards it.
-int CheckedSnprintf(char* buf, size_t size, const char* fmt, ...)
-    __attribute__((format(printf, 3, 4)));
-// NOLINTNEXTLINE(cert-dcl50-cpp)
-int CheckedSnprintf(char* buf, size_t size, const char* fmt, ...) {
-  va_list ap;
-  va_start(ap, fmt);
-  const int n = std::vsnprintf(buf, size, fmt, ap);
-  va_end(ap);
-  CHECK_MSG(n >= 0, "INTERVAL formatting failed");
-  return n;
+const std::string* LookupSessionConstant(std::string_view name) {
+  const SessionConstantState& state = SessionConstantStateForThread();
+  auto bucket = state.constants.find(state.scope);
+  if (bucket == state.constants.end()) {
+    return nullptr;
+  }
+  auto it = bucket->second.find(AsciiToLower(name));
+  return it != bucket->second.end() ? &it->second : nullptr;
 }
 
-std::string Trim(std::string_view s) {
-  while (!s.empty() &&
-         (std::isspace(static_cast<unsigned char>(s.front())) != 0)) {
-    s.remove_prefix(1);
-  }
-  while (!s.empty() &&
-         (std::isspace(static_cast<unsigned char>(s.back())) != 0)) {
-    s.remove_suffix(1);
-  }
-  return std::string(s);
+Status Fail(std::string_view msg) {
+  return StatusError(StatusCode::kInvalidArgument,
+                     "generic::out_of_range: " + std::string(msg));
 }
+Status FailRange() { return Fail("INTERVAL value out of range"); }
 
-std::string ToLower(std::string_view s) {
-  // Use the same ASCII-only fold as value/date/collation and SetSessionConstant
-  // below: std::tolower is locale-dependent, so unit acceptance must not vary
-  // with the process locale.
-  return AsciiToLower(s);
+struct IntervalParseState {
+  std::string_view s;
+  bool overflowed{false};
+
+  [[nodiscard]] Status FailLiteral(std::string_view msg) const {
+    return Fail("'" + std::string(s) + "': " + std::string(msg));
+  }
+  [[nodiscard]] Status FailComponent(std::string_view kind,
+                                     std::string_view tok) const {
+    return FailLiteral(std::string(kind) + " '" + std::string(tok) + "'");
+  }
+
+  int64_t Mul(int64_t a, int64_t b) noexcept {
+    int64_t r = 0;
+    overflowed = __builtin_mul_overflow(a, b, &r) || overflowed;
+    return r;
+  }
+  int64_t Add(int64_t a, int64_t b) noexcept {
+    int64_t r = 0;
+    overflowed = __builtin_add_overflow(a, b, &r) || overflowed;
+    return r;
+  }
+  void AddScaled(int64_t& dst, int64_t val, int64_t factor = 1) noexcept {
+    dst = Add(dst, factor == 1 ? val : Mul(val, factor));
+  }
+  [[nodiscard]] StatusOr<IntervalValue> Finish(const IntervalValue& v) const {
+    return overflowed ? StatusOr<IntervalValue>(FailRange()) : v;
+  }
+
+  // Returns 0 on success, -1 on syntax mismatch, 1 on numeric range overflow.
+  int AccumulateTime(IntervalValue* iv, std::string_view p,
+                     bool allow_two_field, bool minute_to_second) noexcept {
+    int64_t sign = 1;
+    if (!p.empty() && p.front() == '-') {
+      sign = -1;
+      p.remove_prefix(1);
+    }
+    int64_t th = 0;
+    int64_t tm = 0;
+    double ts = 0.0;
+    if (!ParseTimeComponent(p, allow_two_field, minute_to_second, &th, &tm,
+                            &ts)) {
+      return -1;
+    }
+    if (!FitsInt64Double(ts)) {
+      return 1;
+    }
+    const auto s_int = static_cast<int64_t>(ts);
+    const auto sub_ns = static_cast<int64_t>(
+        std::round((ts - static_cast<double>(s_int)) * 1e9));
+    const int64_t day_seconds = Add(Mul(th, 3600), Add(Mul(tm, 60), s_int));
+    // Apply sign before combining whole-second and sub-second nanos for
+    // INT64_MIN safety.
+    iv->nanos = Add(iv->nanos, Add(Mul(Mul(day_seconds, sign), 1000000000LL),
+                                   Mul(sub_ns, sign)));
+    return 0;
+  }
+
+  StatusOr<IntervalValue> ParseIso8601() {
+    size_t pos = 1;
+    int64_t sign = 1;
+    if (pos < s.size() && (s[pos] == '-' || s[pos] == '+')) {
+      if (pos + 1 >= s.size() ||
+          std::isdigit(static_cast<unsigned char>(s[pos + 1])) == 0) {
+        return FailLiteral("missing components");
+      }
+      sign = (s[pos++] == '-') ? -1 : 1;
+    }
+    bool in_time = false;
+    std::array<int64_t, 5> fields{};  // Y, M, D, H, Min
+    double parsed_sec = 0.0;
+    uint8_t seen_mask = 0;
+    while (pos < s.size()) {
+      if (s[pos] == 'T' || s[pos] == 't') {
+        if (in_time) {
+          return FailLiteral("duplicate 'T' in ISO 8601 interval");
+        }
+        in_time = true;
+        ++pos;
+        continue;
+      }
+      if (s[pos] == '-' || s[pos] == '+') {
+        sign = (s[pos++] == '-') ? -1 : 1;
+      }
+      const size_t num_end =
+          std::min(s.size(), s.find_first_not_of("0123456789.", pos));
+      if (num_end == pos) {
+        return FailLiteral(pos < s.size() ? "Expected number at '" +
+                                                std::string(s.substr(pos)) + "'"
+                                          : "Expected number at end of string");
+      }
+      if (num_end >= s.size()) {
+        return FailLiteral("Expected designator at end of string");
+      }
+      const std::string_view num_str = s.substr(pos, num_end - pos);
+      const char desig = AsciiToUpper(s[num_end]);
+      pos = num_end + 1;
+      double parsed = 0.0;
+      if (!ParseNumber(num_str, &parsed)) {
+        return FailComponent("Invalid numeric component", num_str);
+      }
+      const double val = parsed * static_cast<double>(sign);
+      if (!FitsInt64Double(val)) {
+        return FailRange();
+      }
+      sign = 1;
+      const size_t idx = std::string_view(in_time ? "HMS" : "YMD").find(desig);
+      if (idx == std::string_view::npos) {
+        return FailLiteral("Unexpected '" + std::string(1, desig) + "'");
+      }
+      const size_t slot = idx + (in_time ? 3 : 0);
+      if ((seen_mask & (1U << slot)) != 0) {
+        return FailLiteral("duplicate '" + std::string(1, desig) +
+                           "' in ISO 8601 interval");
+      }
+      seen_mask |= static_cast<uint8_t>(1U << slot);
+      if (slot == 5) {
+        parsed_sec = val;
+      } else {
+        fields[slot] = static_cast<int64_t>(val);
+      }
+    }
+    const int64_t tot_months = Add(Mul(fields[0], 12), fields[1]);
+    const int64_t hour_nanos =
+        Mul(Add(Mul(fields[3], 3600), Mul(fields[4], 60)), 1000000000LL);
+    const double sec_nanos = std::round(parsed_sec * 1000000000.0);
+    if (!FitsInt64Double(sec_nanos)) {
+      return FailRange();
+    }
+    return Finish({.months = tot_months,
+                   .days = fields[2],
+                   .nanos = Add(hour_nanos, static_cast<int64_t>(sec_nanos))});
+  }
+};
+
+std::vector<std::string_view> SplitWhitespace(std::string_view sv) {
+  std::vector<std::string_view> parts;
+  for (size_t i = sv.find_first_not_of(kSpaces); i != std::string_view::npos;
+       i = sv.find_first_not_of(kSpaces, i)) {
+    const size_t end = sv.find_first_of(kSpaces, i);
+    parts.push_back(sv.substr(i, end - i));
+    i = end;
+  }
+  return parts;
 }
 
 }  // namespace
@@ -256,32 +340,17 @@ void SetSessionConstantScope(uint64_t scope) {
 }
 
 void SetSessionConstant(std::string_view name, std::string_view value) {
-  // Key on the ASCII-folded name, matching SessionConstantExpressions()
-  // (which keys on Lower(name)): the two ledgers must agree about case or a
-  // mixed-case CREATE CONSTANT resolves differently depending on which one
-  // answers first.
   SessionConstantState& state = SessionConstantStateForThread();
   state.constants[state.scope][AsciiToLower(name)] = std::string(value);
 }
 
 std::string GetSessionConstant(std::string_view name) {
-  const SessionConstantState& state = SessionConstantStateForThread();
-  auto bucket = state.constants.find(state.scope);
-  if (bucket == state.constants.end()) {
-    return "";
-  }
-  auto it = bucket->second.find(AsciiToLower(name));
-  if (it != bucket->second.end()) {
-    return it->second;
-  }
-  return "";
+  const std::string* v = LookupSessionConstant(name);
+  return v != nullptr ? *v : "";
 }
 
 bool HasSessionConstant(std::string_view name) {
-  const SessionConstantState& state = SessionConstantStateForThread();
-  auto bucket = state.constants.find(state.scope);
-  return bucket != state.constants.end() &&
-         bucket->second.contains(AsciiToLower(name));
+  return LookupSessionConstant(name) != nullptr;
 }
 
 void ClearSessionConstants() {
@@ -290,39 +359,22 @@ void ClearSessionConstants() {
 }
 
 StatusOr<IntervalValue> IntervalValue::TryJustifyHours() const {
-  // GoogleSQL JUSTIFY_HOURS normalizes hours into [-23,23], carrying whole
-  // days into the `days` component (months/years unchanged).
-  constexpr int64_t kDayNanos = 24LL * 3600LL * 1000000000LL;
-  int64_t days_part = 0;
-  int64_t total_nanos = nanos;
-  if (__builtin_mul_overflow(days, kDayNanos, &days_part) ||
-      __builtin_add_overflow(total_nanos, days_part, &total_nanos)) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "INTERVAL computation out of range");
-  }
+  // Normalize hours into [-23, 23], carrying whole days into `days`.
+  ASSIGN_OR_RETURN(int64_t, total_nanos,
+                   CheckedScaleAdd(days, kDayNanos, nanos));
   return IntervalValue{.months = months,
                        .days = total_nanos / kDayNanos,
                        .nanos = total_nanos % kDayNanos};
 }
 
 StatusOr<IntervalValue> IntervalValue::TryJustifyDays() const {
-  // GoogleSQL JUSTIFY_DAYS normalizes days into [-29,29], carrying whole
-  // months (30 days) into the `months` component.
-  int64_t total_days = 0;
-  if (__builtin_mul_overflow(months, int64_t{30}, &total_days) ||
-      __builtin_add_overflow(total_days, days, &total_days)) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "INTERVAL computation out of range");
-  }
+  // Normalize days into [-29, 29], carrying whole 30-day months into `months`.
+  ASSIGN_OR_RETURN(int64_t, total_days, CheckedScaleAdd(months, 30, days));
   return IntervalValue{
       .months = total_days / 30, .days = total_days % 30, .nanos = nanos};
 }
 
 StatusOr<IntervalValue> IntervalValue::TryJustifyInterval() const {
-  constexpr int64_t kDayNanos = 24LL * 3600LL * 1000000000LL;
-  constexpr int64_t kMonthNanos = 30LL * kDayNanos;
-
-  // Overflow-checked via TryTotalNanos().
   ASSIGN_OR_RETURN(int64_t, total_nanos, TryTotalNanos());
   const int64_t rem_after_months = total_nanos % kMonthNanos;
   return IntervalValue{.months = total_nanos / kMonthNanos,
@@ -331,723 +383,217 @@ StatusOr<IntervalValue> IntervalValue::TryJustifyInterval() const {
 }
 
 StatusOr<std::string> IntervalValue::TryToString() const {
-  int64_t y = months / 12;
-  int64_t m = months % 12;
-  int64_t total_sec = nanos / 1000000000LL;
-  int64_t sub_ns = nanos % 1000000000LL;
-  int64_t h = total_sec / 3600;
-  int64_t min = (total_sec % 3600) / 60;
-  int64_t s = total_sec % 60;
-
-  std::array<char, 64> ym_buf{};
+  const int64_t sec = nanos / 1000000000LL;
+  std::string out;
   if (months < 0) {
-    CheckedSnprintf(ym_buf.data(), ym_buf.size(), "-%" PRId64 "-%" PRId64,
-                    static_cast<int64_t>(std::abs(y)),
-                    static_cast<int64_t>(std::abs(m)));
-  } else {
-    CheckedSnprintf(ym_buf.data(), ym_buf.size(), "%" PRId64 "-%" PRId64, y, m);
+    out.push_back('-');
   }
-
-  std::array<char, 32> d_buf{};
-  CheckedSnprintf(d_buf.data(), d_buf.size(), "%" PRId64, days);
-
-  std::array<char, 64> t_buf{};
-  bool neg_time = (nanos < 0);
-  int64_t abs_h = std::abs(h);
-  int64_t abs_min = std::abs(min);
-  int64_t abs_s = std::abs(s);
-  int64_t abs_sub_ns = std::abs(sub_ns);
-
-  if (abs_sub_ns != 0) {
-    std::array<char, 16> frac{};
-    CheckedSnprintf(frac.data(), frac.size(), "%09" PRId64, abs_sub_ns);
-    size_t end = 9;
-    while (end > 0 && frac[end - 1] == '0') {
-      --end;
+  AppendInteger(out, std::abs(months / 12));
+  out.push_back('-');
+  AppendInteger(out, std::abs(months % 12));
+  out.push_back(' ');
+  AppendInteger(out, days);
+  out.push_back(' ');
+  if (nanos < 0) {
+    out.push_back('-');
+  }
+  AppendInteger(out, std::abs(sec / 3600));
+  out.push_back(':');
+  AppendInteger(out, std::abs((sec % 3600) / 60));
+  out.push_back(':');
+  AppendInteger(out, std::abs(sec % 60));
+  if (int64_t sub = std::abs(nanos % 1000000000LL); sub != 0) {
+    std::string frac(10, '0');
+    frac[0] = '.';
+    for (size_t i = 9; i >= 1; --i) {
+      frac[i] = static_cast<char>('0' + (sub % 10));
+      sub /= 10;
     }
-    frac[end] = '\0';
-    CheckedSnprintf(t_buf.data(), t_buf.size(),
-                    "%s%" PRId64 ":%" PRId64 ":%" PRId64 ".%s",
-                    neg_time ? "-" : "", abs_h, abs_min, abs_s, frac.data());
-  } else {
-    CheckedSnprintf(t_buf.data(), t_buf.size(),
-                    "%s%" PRId64 ":%" PRId64 ":%" PRId64, neg_time ? "-" : "",
-                    abs_h, abs_min, abs_s);
+    while (frac.back() == '0') {
+      frac.pop_back();
+    }
+    out.append(frac);
   }
-
-  return std::string(ym_buf.data()) + " " + d_buf.data() + " " + t_buf.data();
+  return out;
 }
 
 StatusOr<IntervalValue> IntervalValue::TryFromInteger(int64_t amount,
                                                       std::string_view unit) {
-  if (auto scaled = ScaleIntegerInterval(amount, ToLower(Trim(unit)))) {
-    return *scaled;
+  if (const IntervalUnitSpec* spec =
+          FindIntervalUnitSpec(AsciiToLower(TrimView(unit)))) {
+    IntervalParseState st{.s = ""};
+    IntervalValue out;
+    st.AddScaled(FieldRef(out, spec->field), amount, spec->factor);
+    return st.Finish(out);
   }
-  // Keep the text parser's diagnostics and unit-range rules for unusual units.
   return TryParse(std::to_string(amount), unit);
 }
 
 StatusOr<IntervalValue> IntervalValue::TryParse(std::string_view text,
                                                 std::string_view unit_str) {
-  // Error text shared by every rejection path: GoogleSQL surfaces parse and
-  // range failures under one generic::out_of_range prefix.
-  const auto fail = [](const std::string& message) -> Status {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "generic::out_of_range: " + message);
-  };
-  const auto fail_range = [&]() -> Status {
-    return fail("INTERVAL value out of range");
-  };
-  std::string s = Trim(text);
-  std::string u = ToLower(Trim(unit_str));
+  std::string_view s = TrimView(text);
+  const std::string u = AsciiToLower(TrimView(unit_str));
   if (s.empty()) {
     if (u.empty()) {
       return IntervalValue{};
     }
-    // An empty amount still owes the unit string a validation pass:
-    // TryParse("", "BOGUS") must not silently become a zero interval.
-    // Parsing "0" routes through every unit check below and yields the
-    // same zero result for a well-formed unit.
+    // Validate the unit even on an empty amount (e.g. TryParse("", "BOGUS")).
     s = "0";
   }
 
-  // Saturate-with-error instead of wrapping: plain int64 arithmetic on
-  // stoll-parsed literals wraps silently (e.g. INTERVAL '922337203685477580
-  // 0 0'), yielding a wrong interval where every sibling path reports
-  // out-of-range.  Shared by the ISO branch below and the composite paths.
-  // The checked helpers saturate-and-flag instead of unwinding: composite
-  // paths keep accumulating into iv and the flag turns the eventual return
-  // into the same out-of-range error the old throw produced.
-  bool overflowed = false;
-  const auto checked_mul = [&](int64_t a, int64_t b) -> int64_t {
-    int64_t result = 0;
-    if (__builtin_mul_overflow(a, b, &result)) {
-      overflowed = true;
-    }
-    return result;
-  };
-  const auto checked_add = [&](int64_t a, int64_t b) -> int64_t {
-    int64_t result = 0;
-    if (__builtin_add_overflow(a, b, &result)) {
-      overflowed = true;
-    }
-    return result;
-  };
-  const auto checked_return =
-      [&](const IntervalValue& v) -> StatusOr<IntervalValue> {
-    if (overflowed) {
-      return fail_range();
-    }
-    return v;
-  };
-
-  // ISO 8601 (e.g. "P1Y2M3DT4H5M6.789S")
+  IntervalParseState st{.s = s};
   if (s.front() == 'P' || s.front() == 'p') {
-    size_t pos = 1;
-    bool in_time = false;
-    int64_t parsed_y = 0, parsed_m = 0, parsed_d = 0;
-    int64_t parsed_h = 0, parsed_min = 0;
-    double parsed_sec = 0.0;
-    int64_t sign = 1;
-    // A bare 'P'/'PT' is a valid zero interval; 'P-' is malformed.
-    if (pos < s.size() && (s[pos] == '-' || s[pos] == '+')) {
-      const std::string rest(s.substr(pos + 1));
-      const bool digit_follows =
-          !rest.empty() &&
-          std::isdigit(static_cast<unsigned char>(rest[0])) != 0;
-      if (!digit_follows) {
-        return fail("'" + s + "': missing components");
-      }
-      if (s[pos] == '-') {
-        sign = -1;
-      }
-      ++pos;
-    }
-    bool seen_y = false;
-    bool seen_m = false;
-    bool seen_d = false;
-    bool seen_h = false;
-    bool seen_min = false;
-    bool seen_sec = false;
-    while (pos < s.size()) {
-      if (s[pos] == 'T' || s[pos] == 't') {
-        // ISO 8601 has a single date/time separator.  A second 'T' (e.g.
-        // "P1T2T3H") used to silently switch back into the time section.
-        if (in_time) {
-          return fail("'" + s + "': duplicate 'T' in ISO 8601 interval");
-        }
-        in_time = true;
-        ++pos;
-        continue;
-      }
-      if (s[pos] == '-' || s[pos] == '+') {
-        sign = (s[pos] == '-') ? -1 : 1;
-        ++pos;
-      }
-      size_t num_start = pos;
-      while (pos < s.size() &&
-             ((std::isdigit(static_cast<unsigned char>(s[pos])) != 0) ||
-              s[pos] == '.')) {
-        ++pos;
-      }
-      if (num_start == pos) {
-        if (pos < s.size()) {
-          return fail("'" + s + "': Expected number at '" + s.substr(pos) +
-                      "'");
-        }
-        return fail("'" + s + "': Expected number at end of string");
-      }
-      std::string num_str = s.substr(num_start, pos - num_start);
-      if (pos >= s.size()) {
-        return fail("'" + s + "': Expected designator at end of string");
-      }
-      char desig =
-          static_cast<char>(std::toupper(static_cast<unsigned char>(s[pos++])));
-      // std::from_chars reports failure (errc::invalid_argument on "." alone,
-      // errc::result_out_of_range on 400-digit runs) for scanner-accepted
-      // input; reject through fail instead of unwinding.
-      double parsed = 0;
-      const char* num_begin = num_str.data();
-      const char* num_end = num_begin + num_str.size();
-      const auto [parse_end, parse_ec] =
-          std::from_chars(num_begin, num_end, parsed);
-      if (parse_ec != std::errc() || parse_end != num_end) {
-        std::string message = "'" + s;
-        message += "': Invalid numeric component '";
-        message += num_str;
-        message += "'";
-        return fail(message);
-      }
-      double val = parsed * static_cast<double>(sign);
-      // C++20 makes an out-of-range double-to-integral cast undefined; a
-      // literal like P9223372036854775808Y (2^63) reaches this check and must
-      // be rejected, not cast to garbage. The isfinite guard is
-      // defense-in-depth: the scanner above accepts only digits and '.', so
-      // exponent / "nan" / "inf" spellings (e.g. P9e300Y) are rejected earlier
-      // as "Unexpected 'e'".
-      if (!std::isfinite(val) || val < kInt64MinAsDouble ||
-          val >= kInt64MaxExclusive) {
-        return fail_range();
-      }
-      sign = 1;
-      if (!in_time) {
-        if (desig == 'Y') {
-          if (seen_y) {
-            return fail("'" + s + "': duplicate 'Y' in ISO 8601 interval");
-          }
-          seen_y = true;
-          parsed_y = static_cast<int64_t>(val);
-        } else if (desig == 'M') {
-          if (seen_m) {
-            return fail("'" + s + "': duplicate 'M' in ISO 8601 interval");
-          }
-          seen_m = true;
-          parsed_m = static_cast<int64_t>(val);
-        } else if (desig == 'D') {
-          if (seen_d) {
-            return fail("'" + s + "': duplicate 'D' in ISO 8601 interval");
-          }
-          seen_d = true;
-          parsed_d = static_cast<int64_t>(val);
-        } else {
-          return fail("'" + s + "': Unexpected '" + std::string(1, desig) +
-                      "'");
-        }
-      } else {
-        if (desig == 'H') {
-          if (seen_h) {
-            return fail("'" + s + "': duplicate 'H' in ISO 8601 interval");
-          }
-          seen_h = true;
-          parsed_h = static_cast<int64_t>(val);
-        } else if (desig == 'M') {
-          if (seen_min) {
-            return fail("'" + s + "': duplicate 'M' in ISO 8601 interval");
-          }
-          seen_min = true;
-          parsed_min = static_cast<int64_t>(val);
-        } else if (desig == 'S') {
-          if (seen_sec) {
-            return fail("'" + s + "': duplicate 'S' in ISO 8601 interval");
-          }
-          seen_sec = true;
-          parsed_sec = val;
-        } else {
-          return fail("'" + s + "': Unexpected '" + std::string(1, desig) +
-                      "'");
-        }
-      }
-    }
-    // The checked_mul/checked_add helpers defined at function scope cover
-    // the ISO-8601 designator path: a plain int64 multiply here used to
-    // wrap a literal like P999999999999Y into a negative interval instead
-    // of reporting an out-of-range value.
-    int64_t tot_months = checked_add(checked_mul(parsed_y, 12), parsed_m);
-    const int64_t hour_nanos = checked_mul(
-        checked_add(checked_mul(parsed_h, 3600), checked_mul(parsed_min, 60)),
-        1000000000LL);
-    const double sec_nanos = std::round(parsed_sec * 1000000000.0);
-    if (sec_nanos < kInt64MinAsDouble || sec_nanos >= kInt64MaxExclusive) {
-      return fail_range();
-    }
-    int64_t tot_nanos =
-        checked_add(hour_nanos, static_cast<int64_t>(sec_nanos));
-    return checked_return(IntervalValue{
-        .months = tot_months, .days = parsed_d, .nanos = tot_nanos});
+    return st.ParseIso8601();
   }
 
-  // Single unit conversions
-  if (!u.empty() && u.find(" to ") == std::string::npos) {
-    // Parse integral amounts exactly (std::stod loses precision beyond
-    // 2^53 and its double -> int64 cast wraps at 2^63, turning
-    // INTERVAL '9223372036854775806' DAY into a negative interval).
-    int64_t ival = 0;
-    const bool integral = [&] {
-      const char* begin = s.data();
-      const char* end = s.data() + s.size();
-      if (begin == end) {
-        return false;
+  const size_t to_pos = u.find(" to ");
+  const bool has_to = (to_pos != std::string_view::npos);
+  const int range_lo =
+      has_to ? RangeUnitIndex(std::string_view(u).substr(0, to_pos)) : -1;
+  const int range_hi =
+      has_to ? RangeUnitIndex(std::string_view(u).substr(to_pos + 4)) : -1;
+
+  // Single unit conversions.
+  if (!u.empty() && !has_to) {
+    const IntervalUnitSpec* spec = FindIntervalUnitSpec(u);
+    IntervalValue iv;
+    if (int64_t ival = 0; ParseNumber(s, &ival)) {
+      if (spec != nullptr) {
+        st.AddScaled(FieldRef(iv, spec->field), ival, spec->factor);
+        return st.Finish(iv);
       }
-      size_t digits = 0;
-      for (const char c : s) {
-        if (std::isdigit(static_cast<unsigned char>(c)) != 0) {
-          ++digits;
-        }
-      }
-      // std::from_chars accepts a leading '-' but rejects '+' (C++20), so a
-      // positive signed literal would fall into the lossy strtod path. Skip a
-      // leading '+' for the exact parse; the sign byte is still counted below.
-      const char* num_begin = *begin == '+' ? begin + 1 : begin;
-      const auto [ptr, ec] = std::from_chars(num_begin, end, ival);
-      // Allow an optional leading sign: a negative integral literal must
-      // take this exact path too, otherwise stod rounds beyond 2^53.
-      const size_t sign =
-          (begin < end && (*begin == '-' || *begin == '+')) ? 1 : 0;
-      return ec == std::errc() && ptr == end &&
-             std::cmp_equal(digits + sign, end - begin);
-    }();
-    if (!integral) {
-      // Validate the WHOLE token with locale-independent std::from_chars so
-      // trailing garbage is rejected and LC_NUMERIC cannot swap '.' for ','.
+    } else {
       double dval = 0.0;
-      if (!ParseLocaleIndependentDouble(s, &dval)) {
-        return fail("invalid INTERVAL amount: " + s);
+      if (!ParseNumber(s, &dval)) {
+        return Fail("invalid INTERVAL amount: " + std::string(s));
       }
-      const auto to_int64 = [&](double v) -> int64_t {
-        const double rounded = std::round(v);
-        if (!std::isfinite(rounded) || rounded >= 9223372036854775808.0 ||
-            rounded < -9223372036854775808.0) {
-          overflowed = true;
-          return 0;
+      if (spec != nullptr) {
+        const double r = std::round((dval * spec->double_f1) * spec->double_f2);
+        if (!FitsInt64Double(r)) {
+          return FailRange();
         }
-        return static_cast<int64_t>(rounded);
-      };
-      if (const IntervalUnitSpec* spec = FindIntervalUnitSpec(u);
-          spec != nullptr) {
-        const int64_t val =
-            to_int64((dval * spec->double_f1) * spec->double_f2);
-        IntervalValue iv;
-        switch (spec->field) {
-          case IntervalField::kMonths:
-            iv.months = val;
-            break;
-          case IntervalField::kDays:
-            iv.days = val;
-            break;
-          case IntervalField::kNanos:
-            iv.nanos = val;
-            break;
-        }
-        return checked_return(iv);
+        FieldRef(iv, spec->field) = static_cast<int64_t>(r);
+        return iv;
       }
     }
-    if (auto scaled = ScaleIntegerInterval(ival, u)) {
-      return *scaled;
-    }
+    return st.FailComponent("Unsupported INTERVAL unit", u);
   }
 
-  // Composite string (e.g. "1-2 3 4:5:6.789", "0-0 29 24:0:0", "-20 30",
-  // "-4:5:6.789", etc.)
+  // Composite literal.
   const bool bare_negative =
-      !s.empty() && s[0] == '-' && s.find('-', 1) == std::string::npos;
-  if (u.empty() && s.find(':') == std::string::npos &&
-      s.find(' ') == std::string::npos &&
-      (s.find('-') == std::string::npos || bare_negative)) {
-    // A bare number (positive or just signed) carries no unit information.
-    return fail("'" + s + "'");
+      s[0] == '-' && s.find('-', 1) == std::string_view::npos;
+  if (u.empty() && s.find(':') == std::string_view::npos &&
+      s.find(' ') == std::string_view::npos &&
+      (s.find('-') == std::string_view::npos || bare_negative)) {
+    return Fail("'" + std::string(s) + "'");
   }
-  std::istringstream iss(s);
-  std::vector<std::string> parts;
-  std::string tok;
-  while (iss >> tok) {
-    parts.push_back(tok);
+  const std::vector<std::string_view> parts = SplitWhitespace(s);
+
+  // Explicit unit ranges ("month to hour", "day to second", ...).
+  if (has_to && range_lo >= 0 && range_hi >= range_lo &&
+      static_cast<int>(parts.size()) == (range_hi - range_lo + 1)) {
+    IntervalValue iv;
+    bool ok = true;
+    for (size_t idx = 0; idx < parts.size() && ok; ++idx) {
+      const std::string_view p = parts[idx];
+      const int unit = range_lo + static_cast<int>(idx);
+      if (p.find(':') != std::string_view::npos) {
+        ok = unit >= 3 && range_hi >= 3 &&
+             st.AccumulateTime(&iv, p, false, false) == 0;
+      } else {
+        int64_t val = 0;
+        const IntervalUnitSpec* spec = FindRangeUnitSpec(unit);
+        ok = spec != nullptr && ParseNumber(p, &val);
+        if (ok) {
+          st.AddScaled(FieldRef(iv, spec->field), val, spec->factor);
+          ok = !st.overflowed;
+        }
+      }
+    }
+    if (ok) {
+      return st.Finish(iv);
+    }
+    st.overflowed = false;
   }
 
-  // A single explicit unit scales one numeric value; a composite literal
-  // (H:M:S or Y-M fields) must not silently ignore it and be read with a
-  // different meaning (e.g. '1:2:3' DAY becoming one day). Only a full unit
-  // range ("hour to second") is valid for a composite shape.
-  // NOLINTNEXTLINE(performance-inefficient-string-concatenation) short fixed
-  // concatenations
-  if (!u.empty() && u.find(" to ") == std::string::npos) {
-    for (const std::string& part : parts) {
-      const bool time_shaped = part.find(':') != std::string::npos;
-      const bool ym_shaped =
-          part.find('-') != std::string::npos && !part.starts_with('-');
-      if (time_shaped || ym_shaped) {
-        std::string error = "'";
-        error += s;
-        error += "': Explicit unit '";
-        error += u;
-        error += "' is not valid for a composite INTERVAL literal";
-        return fail(error);
-      }
-    }
-  }
-  IntervalValue iv;
-  // Explicit unit ranges ("month to hour", "day to second", ...) assign one
-  // component per whitespace-separated number starting at the low unit.
-  if (u.find(" to ") != std::string::npos) {
-    const std::string& range = u;
-    const size_t split = range.find(" to ");
-    const std::string lo_unit = range.substr(0, split);
-    const std::string hi_unit = range.substr(split + 4);
-    const int fi = RangeUnitIndex(lo_unit);
-    const int ti = RangeUnitIndex(hi_unit);
-    if (fi >= 0 && ti >= fi &&
-        static_cast<int>(parts.size()) == (ti - fi + 1)) {
-      bool ok = true;
-      for (size_t idx = 0; idx < parts.size(); ++idx) {
-        const std::string& p = parts[idx];
-        const int unit = fi + static_cast<int>(idx);
-        if (p.find(':') != std::string::npos) {
-          if (unit < 3 || ti < 3) {
-            ok = false;
-            break;
-          }
-          int64_t th = 0, tm = 0;
-          double ts = 0.0;
-          // The sign belongs to the whole H:M:S component: "-0:30:00" is
-          // minus thirty minutes. Strip it and apply it below, as the generic
-          // composite branch does.
-          const bool negative = !p.empty() && p.front() == '-';
-          const std::string_view magnitude =
-              negative ? std::string_view(p).substr(1) : std::string_view(p);
-          if (!ParseHmsComponent(magnitude, &th, &tm, &ts)) {
-            ok = false;
-            break;
-          }
-          // The nanoseconds product must stay representable: "nan"/"inf"
-          // spellings and huge magnitudes would turn the cast below into
-          // undefined behavior (UBSan-found via INTERVAL fuzzing).
-          // 9.2e9 seconds is stricter than int64 nanoseconds allow
-          // (2^63 / 1e9 = 9223372036.85s); use the same int64-bound constants
-          // as the other time paths and let checked_mul reject real overflow.
-          if (!std::isfinite(ts) || ts < kInt64MinAsDouble ||
-              ts >= kInt64MaxExclusive) {
-            ok = false;
-            break;
-          }
-          const auto seconds = static_cast<int64_t>(ts);
-          const auto fraction = static_cast<int64_t>(
-              std::round((ts - static_cast<double>(seconds)) * 1e9));
-          const int64_t whole_seconds = checked_add(
-              checked_mul(th, 3600), checked_add(checked_mul(tm, 60), seconds));
-          const int64_t component_nanos =
-              checked_add(checked_mul(whole_seconds, 1000000000LL), fraction);
-          iv.nanos =
-              checked_add(iv.nanos, negative ? checked_mul(component_nanos, -1)
-                                             : component_nanos);
-          continue;
-        }
-        int64_t val = 0;
-        try {
-          size_t consumed = 0;
-          val = std::stoll(p, &consumed);
-          if (consumed != p.size()) {
-            ok = false;
-            break;
-          }
-        } catch (...) {
-          ok = false;
-          break;
-        }
-        static constexpr std::array<std::pair<IntervalField, int64_t>, 6>
-            kRangeUnits = {{
-                {IntervalField::kMonths, 12},
-                {IntervalField::kMonths, 1},
-                {IntervalField::kDays, 1},
-                {IntervalField::kNanos, 3600LL * 1000000000LL},
-                {IntervalField::kNanos, 60LL * 1000000000LL},
-                {IntervalField::kNanos, 1000000000LL},
-            }};
-        if (unit < 0 || unit >= static_cast<int>(kRangeUnits.size())) {
-          ok = false;
-          break;
-        }
-        const auto [field, factor] = kRangeUnits[static_cast<size_t>(unit)];
-        int64_t scaled = 0;
-        int64_t* target =
-            field == IntervalField::kMonths
-                ? &iv.months
-                : (field == IntervalField::kDays ? &iv.days : &iv.nanos);
-        if (__builtin_mul_overflow(val, factor, &scaled) ||
-            __builtin_add_overflow(*target, scaled, target)) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) {
-        return checked_return(iv);
-      }
-      iv = IntervalValue{};
-    }
-  }
-  // A two-field time component (H:M or M:S) is complete only when the unit
-  // context spans exactly two adjacent time fields: HOUR TO MINUTE (3->4)
-  // or MINUTE TO SECOND (4->5).  A bare composite literal also permits it.
-  // "HOUR TO SECOND" still owes its seconds field.
-  bool allow_two_field_time = u.empty();
-  // Derive the M:S spelling from the resolved range indices, not from an
-  // exact string match: RangeUnitIndex accepts plural unit names ("MINUTES
-  // TO SECONDS"), and a string compare here made those parse as H:M
-  // (1:2 -> 3720s) instead of 1m2s (62s).
-  bool minute_to_second = false;
-  if (!allow_two_field_time) {
-    if (const size_t sp = u.find(" to "); sp != std::string::npos) {
-      const int lo = RangeUnitIndex(u.substr(0, sp));
-      const int hi = RangeUnitIndex(u.substr(sp + 4));
-      allow_two_field_time = (hi - lo == 1) && (lo >= 3) && (hi <= 5);
-      minute_to_second = (lo == 4 && hi == 5);
-    }
-  }
   if (parts.size() > 3) {
-    // Generic composite literals accept at most three components
-    // ([Y-M] [D] [H:M:S]); an explicit unit range with 4+ parts is handled
-    // above, so anything with 4+ parts reaching here has an extra component
-    // that must not be silently reinterpreted as the leading unit.
-    std::string msg = "'";
-    msg += s;
-    msg += "': Unexpected component '";
-    msg += parts[3];
-    msg += "'";
-    return fail(msg);
+    return st.FailComponent("Unexpected component", parts[3]);
   }
+  const bool allow_two_field =
+      u.empty() ||
+      (has_to && (range_hi - range_lo == 1) && range_lo >= 3 && range_hi <= 5);
+  const bool minute_to_second = has_to && range_lo == 4 && range_hi == 5;
+  const bool has_ym_or_hms =
+      parts.size() == 2 && (parts[0].find('-', 1) != std::string_view::npos ||
+                            parts[1].find(':') != std::string_view::npos);
+
+  IntervalValue iv;
   for (size_t idx = 0; idx < parts.size(); ++idx) {
-    const auto& p = parts[idx];
-    if (p.find(':') != std::string::npos) {
-      // H:M:S[.frac]
-      int64_t sign = 1;
-      std::string time_part = p;
-      if (time_part.front() == '-') {
-        sign = -1;
-        time_part.erase(0, 1);
+    const std::string_view p = parts[idx];
+    if (p.find(':') != std::string_view::npos) {
+      const int rc =
+          st.AccumulateTime(&iv, p, allow_two_field, minute_to_second);
+      if (rc != 0) {
+        return rc < 0 ? st.FailComponent("malformed time component", p)
+                      : FailRange();
       }
-      int64_t th = 0, tm = 0;
-      double ts = 0.0;
-      bool time_ok = ParseHmsComponent(time_part, &th, &tm, &ts);
-      if (!time_ok && allow_two_field_time) {
-        int64_t hm_th = 0;
-        int64_t hm_tm = 0;
-        double ms_seconds = 0.0;
-        if (ParseTwoFieldTimeComponent(time_part, minute_to_second, &hm_th,
-                                       &hm_tm, &ms_seconds)) {
-          th = hm_th;
-          tm = hm_tm;
-          ts = ms_seconds;
-          time_ok = true;
-        }
-      }
-      if (!time_ok) {
-        std::string error = "'";
-        error += s;
-        error += "': malformed time component '";
-        error += p;
-        error += "'";
-        return fail(error);
-      }
-      // sscanf happily yields inf/1e300 for e.g. "0:0:1e999"; converting a
-      // value outside int64 range (or NaN) is UB, not a wrap (fuzz-found via
-      // UBSan: "inf is outside the range of representable values of long").
-      if (!std::isfinite(ts) || ts < kInt64MinAsDouble ||
-          ts >= kInt64MaxExclusive) {
-        return fail_range();
-      }
-      auto s_int = static_cast<int64_t>(ts);
-      double s_frac = ts - static_cast<double>(s_int);
-      auto sub_ns = static_cast<int64_t>(std::round(s_frac * 1e9));
-      const int64_t day_seconds = checked_add(
-          checked_mul(th, 3600), checked_add(checked_mul(tm, 60), s_int));
-      // Apply sign before combining whole-second nanos and sub-second nanos so
-      // INT64_MIN (-2562047:47:16.854775808) does not overflow INT64_MAX on the
-      // positive magnitude before negation.
-      const int64_t signed_sec_nanos =
-          checked_mul(checked_mul(day_seconds, sign), 1000000000LL);
-      const int64_t signed_sub_ns = checked_mul(sub_ns, sign);
-      iv.nanos =
-          checked_add(iv.nanos, checked_add(signed_sec_nanos, signed_sub_ns));
-    } else if (p.find('-') != std::string::npos &&
-               (p.size() > 1 && p.find_last_of('-') != 0)) {
-      // Y-M
-      int64_t sign = 1;
-      std::string ym_part = p;
-      if (ym_part.front() == '-') {
-        sign = -1;
-        ym_part.erase(0, 1);
-      }
-      const size_t dash = ym_part.find('-');
-      // Both sides must be plain unsigned integers consumed in full:
-      // std::stoll used to accept "1-2abc" as y=1,m=2 (trailing garbage
-      // dropped) and its catch-all turned total garbage into 0.
-      const auto parse_component = [](std::string_view part,
-                                      int64_t* out) -> bool {
-        if (part.empty()) {
-          return false;
-        }
-        for (const char c : part) {
-          if (c < '0' || c > '9') {
-            return false;
-          }
-        }
-        const auto [end, ec] =
-            std::from_chars(part.data(), part.data() + part.size(), *out);
-        return ec == std::errc() && end == part.data() + part.size();
-      };
+    } else if (p.find('-') != std::string_view::npos && p.size() > 1 &&
+               p.find_last_of('-') != 0) {
+      const int64_t sign = p.front() == '-' ? -1 : 1;
+      const std::string_view ym = sign < 0 ? p.substr(1) : p;
+      const size_t dash = ym.find('-');
       int64_t y = 0;
       int64_t m = 0;
-      const std::string_view ym = ym_part;
-      if (dash == std::string::npos ||
-          !parse_component(ym.substr(0, dash), &y) ||
-          !parse_component(ym.substr(dash + 1), &m)) {
-        std::string error = "'";
-        error += s;
-        error += "': malformed year-month component '";
-        error += p;
-        error += "'";
-        return fail(error);
+      if (dash == std::string_view::npos ||
+          !ParseNumber(ym.substr(0, dash), &y, false) ||
+          !ParseNumber(ym.substr(dash + 1), &m, false)) {
+        return st.FailComponent("malformed year-month component", p);
       }
-      const int64_t signed_y_months = checked_mul(checked_mul(y, sign), 12);
-      const int64_t signed_m = checked_mul(m, sign);
-      iv.months =
-          checked_add(iv.months, checked_add(signed_y_months, signed_m));
+      st.AddScaled(iv.months, st.Mul(y, sign), 12);
+      st.AddScaled(iv.months, m, sign);
     } else {
-      // Numerical part: the whole token must be one integer. std::stoll
-      // used to accept "3junk" as 3 (prefix match) and its catch-all
-      // turned total garbage into a silent 0.
       int64_t val = 0;
-      char* num_end = nullptr;
-      errno = 0;
-      const long long parsed = std::strtoll(p.c_str(), &num_end, 10);
-      if (num_end == p.c_str() || *num_end != '\0' || errno == ERANGE) {
-        std::string error = "'";
-        error += s;
-        error += "': invalid numeric component '";
-        error += p;
-        error += "'";
-        return fail(error);
+      if (!ParseNumber(p, &val)) {
+        return st.FailComponent("invalid numeric component", p);
       }
-      val = static_cast<int64_t>(parsed);
       if (parts.size() == 3) {
-        if (idx == 1) {
-          iv.days = checked_add(iv.days, val);
-        } else if (idx == 0) {
-          iv.months = checked_add(iv.months, checked_mul(val, 12));
-        } else {
-          // The third composite field is H:M:S; a bare number there has no
-          // place to go (it used to be dropped silently).
-          std::string msg = "'";
-          msg += s;
-          msg += "': Unexpected component '";
-          msg += p;
-          msg += "'";
-          return fail(msg);
+        if (idx == 2) {
+          return st.FailComponent("Unexpected component", p);
         }
+        st.AddScaled(idx == 0 ? iv.months : iv.days, val, idx == 0 ? 12 : 1);
       } else if (parts.size() == 2) {
-        if (u == "month to day") {  // NOLINT(bugprone-branch-clone)
-          if (idx == 0) {
-            iv.months = checked_add(iv.months, val);
-          } else {
-            iv.days = checked_add(iv.days, val);
-          }
-        } else if (u == "year to month") {
-          if (idx == 0) {
-            iv.months = checked_add(iv.months, checked_mul(val, 12));
-          } else {
-            iv.months = checked_add(iv.months, val);
-          }
-        } else if (u.find(" to ") != std::string::npos &&
-                   parts[0].find('-', 1) == std::string::npos &&
-                   parts[1].find(':') == std::string::npos) {
-          // A unit range with two bare integers whose span is not 2 (e.g.
-          // "1 2" YEAR TO DAY or "1 2" MONTH TO HOUR) must not fall through
-          // to the generic (months, days) interpretation and reinterpret the
-          // leading unit.
-          std::string msg;
-          msg.reserve(s.size() + u.size() + 34);
-          msg.push_back('\'');
-          msg.append(s);
-          msg.append("': Value does not match INTERVAL ");
-          msg.append(u);
-          return fail(msg);
-        } else if (parts[0].find('-', 1) != std::string::npos ||
-                   parts[1].find(':') != std::string::npos) {
-          iv.days = checked_add(iv.days, val);
+        if (u == "year to month") {
+          st.AddScaled(iv.months, val, idx == 0 ? 12 : 1);
+        } else if (u != "month to day" && has_ym_or_hms) {
+          st.AddScaled(iv.days, val);
+        } else if (has_to && u != "month to day") {
+          return st.FailLiteral("Value does not match INTERVAL " + u);
         } else {
-          if (idx == 0) {
-            iv.months = checked_add(iv.months, val);
-          } else {
-            iv.days = checked_add(iv.days, val);
-          }
+          st.AddScaled(idx == 0 ? iv.months : iv.days, val);
         }
       } else {
-        // A range unit names its accumulation by the LEADING unit only (the
-        // span itself is validated after the loop); match it exactly --
-        // starts_with used to let "yearxyz to month" accumulate as years.
-        const int uidx =
-            u.empty() ? 2 : RangeUnitIndex(u.substr(0, u.find(" to ")));
-        // NOLINTNEXTLINE(bugprone-branch-clone)
-        if (uidx == 0) {
-          iv.months = checked_add(iv.months, checked_mul(val, 12));
-        } else if (uidx == 1) {
-          iv.months = checked_add(iv.months, val);
-        } else if (uidx == 3) {
-          iv.nanos =
-              checked_add(iv.nanos, checked_mul(val, 3600LL * 1000000000LL));
-        } else if (uidx == 4) {
-          iv.nanos =
-              checked_add(iv.nanos, checked_mul(val, 60LL * 1000000000LL));
-        } else if (uidx == 2) {
-          iv.days = checked_add(iv.days, val);
-        } else {
-          // An unknown unit must not silently become a day count.
-          std::string msg = "'";
-          msg += s;
-          msg += "': Unsupported INTERVAL unit '";
-          msg += u;
-          msg += "'";
-          return fail(msg);
+        const int uidx = u.empty() ? 2 : (has_to ? range_lo : -1);
+        const IntervalUnitSpec* spec =
+            (uidx >= 0 && uidx <= 4) ? FindRangeUnitSpec(uidx) : nullptr;
+        if (spec == nullptr) {
+          return st.FailComponent("Unsupported INTERVAL unit", u);
         }
+        st.AddScaled(FieldRef(iv, spec->field), val, spec->factor);
       }
     }
   }
-  // A unit range ("hour to second") admits only components inside it; the
-  // generic composite reading above can place a mismatched literal into
-  // months/days ('1 2' HOUR TO SECOND became 1 month 2 days).
-  if (const size_t split = u.find(" to "); split != std::string::npos) {
-    const int lo = RangeUnitIndex(u.substr(0, split));
-    const int hi = RangeUnitIndex(u.substr(split + 4));
-    if (lo < 0 || hi < lo) {
-      return fail("'" + s + "': Invalid INTERVAL unit range '" + u + "'");
+
+  if (has_to) {
+    if (range_lo < 0 || range_hi < range_lo) {
+      return st.FailComponent("Invalid INTERVAL unit range", u);
     }
-    const bool months_ok = lo <= 1;
-    const bool days_ok = lo <= 2 && hi >= 2;
-    const bool time_ok = hi >= 3;
-    if ((iv.months != 0 && !months_ok) || (iv.days != 0 && !days_ok) ||
-        (iv.nanos != 0 && !time_ok)) {
-      return fail("'" + s + "': Value does not match INTERVAL " + u);
+    if ((iv.months != 0 && range_lo > 1) ||
+        (iv.days != 0 && (range_lo > 2 || range_hi < 2)) ||
+        (iv.nanos != 0 && range_hi < 3)) {
+      return st.FailLiteral("Value does not match INTERVAL " + u);
     }
   }
-  return checked_return(iv);
+  return st.Finish(iv);
 }
 
 }  // namespace tinylamb

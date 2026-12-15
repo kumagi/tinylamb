@@ -16,7 +16,6 @@
 
 #include "expression/case_expression.hpp"
 
-#include <algorithm>
 #include <exception>
 #include <ostream>
 #include <string>
@@ -77,9 +76,6 @@ StatusOr<Value> TryPickBranch(
   }
   return Value();
 }
-}  // namespace
-
-namespace {
 
 bool IsNullLiteral(const Expression& expression) {
   return expression && expression->Type() == TypeTag::kConstantValue &&
@@ -87,12 +83,13 @@ bool IsNullLiteral(const Expression& expression) {
          expression->AsConstantValue().GetValue().IsNull();
 }
 
-Type UnifiedBranchType(std::vector<Type> branch_types) {
+Type UnifiedBranchType(const std::vector<Type>& branch_types) {
   if (branch_types.empty()) {
     return {TypeTag::kInvalid};
   }
   const Type first = branch_types.front();
   bool all_same = true;
+  bool all_numeric = true;
   bool has_bigint = false;
   bool has_numeric = false;
   bool has_double = false;
@@ -100,9 +97,7 @@ Type UnifiedBranchType(std::vector<Type> branch_types) {
   bool all_date_or_varchar = true;
   for (const Type& type : branch_types) {
     const TypeTag tag = type.GetType();
-    if (tag != first.GetType()) {
-      all_same = false;
-    }
+    all_same = all_same && (tag == first.GetType());
     if (tag == TypeTag::kDate) {
       has_date = true;
     } else if (tag != TypeTag::kVarChar) {
@@ -114,6 +109,8 @@ Type UnifiedBranchType(std::vector<Type> branch_types) {
       has_numeric = true;
     } else if (tag == TypeTag::kDouble) {
       has_double = true;
+    } else {
+      all_numeric = false;
     }
   }
   if (all_same) {
@@ -122,18 +119,11 @@ Type UnifiedBranchType(std::vector<Type> branch_types) {
   if (all_date_or_varchar && has_date) {
     return {TypeTag::kDate};
   }
-  const bool all_numeric =
-      std::ranges::all_of(branch_types, [](const Type& type) {
-        return type.GetType() == TypeTag::kInteger ||
-               type.GetType() == TypeTag::kBigInt ||
-               type.GetType() == TypeTag::kNumeric ||
-               type.GetType() == TypeTag::kDouble;
-      });
   if (all_numeric) {
-    return has_double ? Type(TypeTag::kDouble)
-                      : (has_numeric ? Type(TypeTag::kNumeric)
-                                     : (has_bigint ? Type(TypeTag::kBigInt)
-                                                   : Type(TypeTag::kInteger)));
+    return {has_double ? TypeTag::kDouble
+                       : (has_numeric ? TypeTag::kNumeric
+                                      : (has_bigint ? TypeTag::kBigInt
+                                                    : TypeTag::kInteger))};
   }
   return {TypeTag::kInvalid};
 }
@@ -173,69 +163,76 @@ StatusOr<Value> CoerceCaseBranch(StatusOr<Value> result, Type result_type) {
   return value;
 }
 
-}  // namespace
-
-StatusOr<Value> CaseExpression::TryEvaluate(const Row& row,
-                                            const Schema& schema) const {
+template <typename ResultTypeFn, typename... Args>
+StatusOr<Value> TryEvaluateCase(
+    const std::vector<std::pair<Expression, Expression>>& when_clauses,
+    ExpressionBase* else_clause, ResultTypeFn&& result_type_fn,
+    Args&&... args) {
   StatusOr<Value> picked =
-      TryPickBranch(when_clauses_, else_clause_.get(), row, schema);
-  if (!picked.HasValue() || picked.Value().IsNull() ||
-      (picked.Value().type != ValueType::kInt64 &&
-       picked.Value().type != ValueType::kNumeric &&
-       picked.Value().type != ValueType::kVarChar)) {
+      TryPickBranch(when_clauses, else_clause, std::forward<Args>(args)...);
+  if (!picked.HasValue() || picked.Value().IsNull()) {
     return picked;
   }
-  tinylamb::Type result_type(TypeTag::kInvalid);
+  const ValueType vt = picked.Value().type;
+  if (vt != ValueType::kInt64 && vt != ValueType::kNumeric &&
+      vt != ValueType::kVarChar) {
+    return picked;
+  }
+  Type result_type(TypeTag::kInvalid);
   try {
-    result_type = ResultType(schema);
+    result_type = result_type_fn();
   } catch (const std::exception&) {
     return picked;
   }
   return CoerceCaseBranch(std::move(picked), result_type);
+}
+
+template <typename... Schemas>
+Type CaseResultType(
+    const std::vector<std::pair<Expression, Expression>>& when_clauses,
+    const Expression& else_clause, const Schemas&... schemas) {
+  std::vector<Type> branch_types;
+  branch_types.reserve(when_clauses.size() + 1);
+  auto add = [&](const Expression& branch) {
+    if (branch != nullptr && !IsNullLiteral(branch)) {
+      const Type t = branch->ResultType(schemas...);
+      if (t.GetType() != TypeTag::kInvalid) {
+        branch_types.push_back(t);
+      }
+    }
+  };
+  for (const auto& when : when_clauses) {
+    add(when.second);
+  }
+  add(else_clause);
+  return UnifiedBranchType(branch_types);
+}
+
+}  // namespace
+
+StatusOr<Value> CaseExpression::TryEvaluate(const Row& row,
+                                            const Schema& schema) const {
+  return TryEvaluateCase(
+      when_clauses_, else_clause_.get(), [&] { return ResultType(schema); },
+      row, schema);
 }
 
 StatusOr<Value> CaseExpression::TryEvaluate(const Row* left,
                                             const Schema& left_schema,
                                             const Row* right,
                                             const Schema& right_schema) const {
-  StatusOr<Value> picked =
-      TryPickBranch(when_clauses_, else_clause_.get(), left, left_schema, right,
-                    right_schema);
-  if (!picked.HasValue() || picked.Value().IsNull() ||
-      (picked.Value().type != ValueType::kInt64 &&
-       picked.Value().type != ValueType::kNumeric &&
-       picked.Value().type != ValueType::kVarChar)) {
-    return picked;
-  }
-  tinylamb::Type result_type(TypeTag::kInvalid);
-  try {
-    result_type = ResultType(left_schema, right_schema);
-  } catch (const std::exception&) {
-    return picked;
-  }
-  return CoerceCaseBranch(std::move(picked), result_type);
+  return TryEvaluateCase(
+      when_clauses_, else_clause_.get(),
+      [&] { return ResultType(left_schema, right_schema); }, left, left_schema,
+      right, right_schema);
 }
 
-// Context-aware form: same dispatch as the plain evaluator with the context
-// threaded into every child expression (A1 stage 2).
 StatusOr<Value> CaseExpression::TryEvaluate(const Row& row,
                                             const Schema& schema,
                                             EvaluationContext& context) const {
-  StatusOr<Value> picked =
-      TryPickBranch(when_clauses_, else_clause_.get(), row, schema, context);
-  if (!picked.HasValue() || picked.Value().IsNull() ||
-      (picked.Value().type != ValueType::kInt64 &&
-       picked.Value().type != ValueType::kNumeric &&
-       picked.Value().type != ValueType::kVarChar)) {
-    return picked;
-  }
-  tinylamb::Type result_type(TypeTag::kInvalid);
-  try {
-    result_type = ResultType(schema);
-  } catch (const std::exception&) {
-    return picked;
-  }
-  return CoerceCaseBranch(std::move(picked), result_type);
+  return TryEvaluateCase(
+      when_clauses_, else_clause_.get(), [&] { return ResultType(schema); },
+      row, schema, context);
 }
 
 // EXC-SHIM: deprecated throwing wrappers (common/exc_shim.hpp).
@@ -257,43 +254,11 @@ Value CaseExpression::Evaluate(const Row& row, const Schema& schema,
 }
 
 Type CaseExpression::ResultType(const Schema& schema) const {
-  std::vector<tinylamb::Type> branch_types;
-  branch_types.reserve(when_clauses_.size() + 1);
-  for (const auto& when : when_clauses_) {
-    if (when.second != nullptr && !IsNullLiteral(when.second)) {
-      const tinylamb::Type branch_type = when.second->ResultType(schema);
-      if (branch_type.GetType() != TypeTag::kInvalid) {
-        branch_types.push_back(branch_type);
-      }
-    }
-  }
-  if (else_clause_ && !IsNullLiteral(else_clause_)) {
-    const tinylamb::Type else_type = else_clause_->ResultType(schema);
-    if (else_type.GetType() != TypeTag::kInvalid) {
-      branch_types.push_back(else_type);
-    }
-  }
-  return UnifiedBranchType(std::move(branch_types));
+  return CaseResultType(when_clauses_, else_clause_, schema);
 }
 
 Type CaseExpression::ResultType(const Schema& left, const Schema& right) const {
-  std::vector<tinylamb::Type> branch_types;
-  branch_types.reserve(when_clauses_.size() + 1);
-  for (const auto& when : when_clauses_) {
-    if (when.second != nullptr && !IsNullLiteral(when.second)) {
-      const tinylamb::Type branch_type = when.second->ResultType(left, right);
-      if (branch_type.GetType() != TypeTag::kInvalid) {
-        branch_types.push_back(branch_type);
-      }
-    }
-  }
-  if (else_clause_ && !IsNullLiteral(else_clause_)) {
-    const tinylamb::Type else_type = else_clause_->ResultType(left, right);
-    if (else_type.GetType() != TypeTag::kInvalid) {
-      branch_types.push_back(else_type);
-    }
-  }
-  return UnifiedBranchType(std::move(branch_types));
+  return CaseResultType(when_clauses_, else_clause_, left, right);
 }
 
 std::string CaseExpression::ToString() const {
