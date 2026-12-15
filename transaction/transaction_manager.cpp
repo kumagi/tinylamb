@@ -57,9 +57,6 @@ int64_t NowMs() noexcept {
   return std::chrono::duration_cast<Ms>(Clock::now().time_since_epoch())
       .count();
 }
-Status DrainTimeoutError() {
-  return StatusError(SC::kConflicts, "index-undo reservation drain timed out");
-}
 void WakeCv(std::mutex& mu, std::condition_variable& cv) noexcept {
   {
     std::scoped_lock lk(mu);
@@ -289,19 +286,6 @@ const auto* FindVisibleVersion(const auto& chain, uint64_t ts) noexcept {
     }
   }
   return static_cast<decltype(&chain.committed.front())>(nullptr);
-}
-size_t SumForeignIndexBytes(const auto& shard, page_id_t pid, txn_id_t self) {
-  const auto it = shard.bytes.find(pid);
-  if (it == shard.bytes.end()) {
-    return 0;
-  }
-  size_t total = 0;
-  for (const auto& [owner, bytes] : it->second) {
-    if (owner != self) {
-      total += static_cast<size_t>(bytes);
-    }
-  }
-  return total;
 }
 
 StatusOr<std::optional<std::string>> ReadSpilledPayload(const auto& ref) {
@@ -685,23 +669,6 @@ bool TransactionManager::IsSimultaneousWaitCycle(
     hi = std::min(hi, windows[i].end);
   }
   return lo <= hi;
-}
-
-void TransactionManager::CorruptIndexReservationOwnerSummaryForTest(
-    page_id_t pid, txn_id_t owner, bool erase_entry) {
-  auto& shard = index_reservations_[IndexReservationShardIndex(pid)];
-  std::scoped_lock lk(shard.mutex);
-  const auto it = shard.owner_pages.find(owner);
-  if (it == shard.owner_pages.end()) {
-    return;
-  }
-  const size_t removed = std::exchange(it->second, 0);
-  if (erase_entry) {
-    shard.owner_pages.erase(it);
-  }
-  if (removed > 0) {
-    index_reservation_owner_entries_.fetch_sub(removed, kAcqRel);
-  }
 }
 
 std::ostream& operator<<(std::ostream& o, const TransactionManager& tm) {
@@ -1154,7 +1121,6 @@ Status TransactionManager::PreCommit(Transaction& txn,
       }
       txn.BumpMutatedTableLayoutGenerations();
       unlock();
-      ReleaseIndexUndoReservations(txn);
     } catch (...) {
       const Status err =
           StatusFromCurrentException("PreCommit failed mid-publication");
@@ -1453,8 +1419,7 @@ Status TransactionManager::WaitForIntentReleaseLocked(
           LOG(WARN) << "write-intent wait timed out after "
                     << GetWriteIntentWaitLimit().count() << " ms: txn "
                     << txn.ID() << " row {" << rp.page_id << "," << rp.slot
-                    << "} total=" << total << " " << info << " "
-                    << DebugDumpAllIndexReservations(txn.ID());
+                    << "} total=" << total << " " << info;
         }
         return fail(F::kTimeout, Status::kConflicts, true);
       }
@@ -1746,11 +1711,6 @@ TransactionRuntimeStats TransactionManager::RuntimeStats() const {
   const bool has_l = logger_ != nullptr, has_pm = page_manager_ != nullptr;
   const Logger::SyncStats sync =
       has_l ? logger_->GetSyncStats() : Logger::SyncStats{};
-  size_t reserved = 0;
-  for (const auto& shard : index_reservations_) {
-    std::scoped_lock lk(shard.mutex);
-    reserved += shard.bytes.size();
-  }
   auto ld = [](const auto& a) { return a.load(kRlx); };
   return {
       .wal_sync_count = sync.count,
@@ -1770,7 +1730,6 @@ TransactionRuntimeStats TransactionManager::RuntimeStats() const {
       .version_chains = TotalPageChains(),
       .oldest_snapshot_ts = h.oldest_snapshot.value_or(0),
       .current_commit_ts = ld(commit_timestamp_),
-      .index_undo_reserved_pages = reserved,
       .index_gate_contended_acquires = ld(index_gate_contended_acquires_),
       .index_gate_wait_ns = ld(index_gate_wait_ns_),
       .index_gate_long_waits = ld(index_gate_long_waits_),
@@ -2959,239 +2918,7 @@ void TransactionManager::MoveActiveTransaction(Transaction* from,
   }
 }
 
-int TransactionManager::ReservationBisectMode() {
-  static thread_local uint64_t g = 0;
-  static thread_local int64_t m = 0;
-  return static_cast<int>(
-      CachedSizeEnvOr("TINYLAMB_DISABLE_INDEX_RESERVATION", g, m, 0, true));
-}
-
-Status TransactionManager::ReserveIndexUndoBytes(Transaction& txn,
-                                                 page_id_t pid, size_t bytes) {
-  const int mode = ReservationBisectMode();
-  if (mode == 1) {
-    return Status::kSuccess;
-  }
-  bool rec = false;
-  try {
-    if (mode != 3) {
-      txn.index_undo_reservations_.emplace_back(pid, bytes);
-      rec = true;
-    }
-    if (mode != 2) {
-      auto& s = index_reservations_[IndexReservationShardIndex(pid)];
-      std::scoped_lock lk(s.mutex);
-      auto [pit, pins] = s.bytes.try_emplace(pid);
-      UnwindGuard undo_p([&] {
-        if (pins && pit->second.empty()) {
-          s.bytes.erase(pit);
-        }
-      });
-      auto [oit, oins] = pit->second.try_emplace(txn.ID(), 0);
-      if (oins) {
-        UnwindGuard undo_o([&] { pit->second.erase(oit); });
-        ++s.owner_pages[txn.ID()];
-        undo_o.Disarm();
-        index_reservation_owner_entries_.fetch_add(1, kAcqRel);
-      }
-      oit->second += bytes;
-      undo_p.Disarm();
-    }
-    return Status::kSuccess;
-  } catch (const std::bad_alloc&) {
-    if (rec) {
-      txn.index_undo_reservations_.pop_back();
-    }
-    return StatusError(SC::kMemoryLimitExceeded,
-                       "cannot record index undo reservation");
-  }
-}
-
-size_t TransactionManager::IndexUndoReservedBytes(page_id_t pid,
-                                                  txn_id_t self) const {
-  if (const int b = ReservationBisectMode(); b != 0 && b != 5) {
-    return 0;
-  }
-  const auto& s = index_reservations_[IndexReservationShardIndex(pid)];
-  std::scoped_lock lk(s.mutex);
-  return SumForeignIndexBytes(s, pid, self);
-}
-
-Status TransactionManager::WaitForIndexReservationDrain(page_id_t pid,
-                                                        txn_id_t self,
-                                                        Ms limit) const {
-  if (GetDeadlockPolicy() == DP::kNoWait) {
-    limit = Ms(0);
-  }
-  const auto& s = index_reservations_[IndexReservationShardIndex(pid)];
-  const auto dl = Clock::now() + limit;
-  std::unique_lock lk(s.mutex);
-  auto drained = [&] { return SumForeignIndexBytes(s, pid, self) == 0; };
-  if (drained()) {
-    return Status::kSuccess;
-  }
-  WaiterSlotGuard slot(max_concurrent_intent_waiters_, active_intent_waiters_,
-                       limit.count() > 0);
-  if (limit.count() > 0 && !slot.Acquired()) {
-    return DrainTimeoutError();
-  }
-  return s.released.wait_until(lk, dl, drained) ? Status::kSuccess
-                                                : DrainTimeoutError();
-}
-
-bool TransactionManager::HasForeignIndexReservations(txn_id_t self) const {
-  if (index_reservation_owner_entries_.load(kAcq) == 0) {
-    return false;
-  }
-  return std::ranges::any_of(index_reservations_, [self](const auto& s) {
-    std::scoped_lock lk(s.mutex);
-    return s.owner_pages.size() > 1 ||
-           (!s.owner_pages.empty() && !s.owner_pages.contains(self));
-  });
-}
-
-Status TransactionManager::WaitForAllIndexReservationsDrain(
-    txn_id_t self, Ms limit, const Transaction* watcher) const {
-  if (GetDeadlockPolicy() == DP::kNoWait) {
-    limit = Ms(0);
-  }
-  if (ReservationBisectMode() == 5) {
-    return HasForeignIndexReservations(self)
-               ? StatusError(SC::kConflicts,
-                             "index-undo drain disabled by bisect mode 5")
-               : Status::kSuccess;
-  }
-  if (!HasForeignIndexReservations(self)) {
-    return Status::kSuccess;
-  }
-  WaiterSlotGuard slot(max_concurrent_intent_waiters_, active_intent_waiters_,
-                       limit.count() > 0);
-  if (limit.count() > 0 && !slot.Acquired()) {
-    return DrainTimeoutError();
-  }
-  const auto start = Clock::now(), dl = start + limit;
-  std::unique_lock drain_lk(reservation_drain_mu_);
-  bool diag = false, chk = true;
-  for (uint64_t last_ep = 0;;) {
-    if (const uint64_t ep = reservation_release_epoch_.load(kAcq);
-        chk || ep != last_ep) {
-      last_ep = ep;
-      chk = false;
-      if (!HasForeignIndexReservations(self)) {
-        return Status::kSuccess;
-      }
-    }
-    const auto now = Clock::now();
-    if (now >= dl) {
-      return DrainTimeoutError();
-    }
-    if (!diag && now - start > Ms(200)) {
-      diag = true;
-      LOG(WARN) << "index-undo drain slow: waiter txn " << self << " sees "
-                << DebugDumpAllIndexReservations(self);
-    }
-    if (watcher != nullptr) {
-      watcher->DebugSetPhase("reservation-drain");
-    }
-    reservation_drain_cv_.wait_until(drain_lk, std::min(dl, now + Ms(25)));
-    if (watcher != nullptr) {
-      watcher->DebugSetPhase(nullptr);
-      if (watcher->IsWounded()) {
-        return StatusError(SC::kConflicts,
-                           "transaction wounded during reservation drain");
-      }
-    }
-  }
-}
-
-std::string TransactionManager::DebugDumpIndexReservations(
-    page_id_t pid) const {
-  const auto& s = index_reservations_[IndexReservationShardIndex(pid)];
-  std::scoped_lock lk(s.mutex);
-  const auto it = s.bytes.find(pid);
-  if (it == s.bytes.end()) {
-    return {};
-  }
-  std::string out;
-  for (const auto& [owner, bytes] : it->second) {
-    out += " txn" + std::to_string(owner) + ":" + std::to_string(bytes);
-  }
-  return out;
-}
-
-std::string TransactionManager::DebugDumpAllIndexReservations(
-    txn_id_t except) const {
-  std::string out;
-  size_t count = 0;
-  for (const auto& s : index_reservations_) {
-    std::scoped_lock lk(s.mutex);
-    for (const auto& [pid, owners] : s.bytes) {
-      for (const auto& [owner, bytes] : owners) {
-        if (owner == except) {
-          continue;
-        }
-        if (out.empty()) {
-          out = "foreign reservations:";
-        }
-        ++count;
-        out += " {page " + std::to_string(pid) + " txn " +
-               std::to_string(owner) + " " + std::to_string(bytes) + "B" +
-               FormatActiveTxnState(owner, false, false) + "}";
-      }
-    }
-  }
-  return out.empty() ? "(no foreign reservations)"
-                     : out + " entries=" + std::to_string(count);
-}
-
-void TransactionManager::ReleaseIndexUndoReservations(Transaction& txn) {
-  if (txn.index_undo_reservations_.empty()) {
-    return;
-  }
-  bool released_owner = false;
-  for (const auto& [pid, bytes] : txn.index_undo_reservations_) {
-    auto& s = index_reservations_[IndexReservationShardIndex(pid)];
-    std::scoped_lock lk(s.mutex);
-    const auto pit = s.bytes.find(pid);
-    if (pit == s.bytes.end()) {
-      continue;
-    }
-    const auto oit = pit->second.find(txn.ID());
-    if (oit == pit->second.end()) {
-      continue;
-    }
-    if (oit->second > bytes) {
-      oit->second -= bytes;
-    } else {
-      pit->second.erase(oit);
-      const auto sum = s.owner_pages.find(txn.ID());
-      if (sum == s.owner_pages.end() || sum->second == 0) {
-        LOG(ERROR) << "missing index-undo owner summary on release";
-        if (sum != s.owner_pages.end()) {
-          s.owner_pages.erase(sum);
-        }
-      } else {
-        if (--sum->second == 0) {
-          s.owner_pages.erase(sum);
-        }
-        index_reservation_owner_entries_.fetch_sub(1, kAcqRel);
-        released_owner = true;
-      }
-      if (pit->second.empty()) {
-        s.bytes.erase(pit);
-      }
-    }
-    s.released.notify_all();
-  }
-  if (released_owner) {
-    reservation_release_epoch_.fetch_add(1, kRel);
-  }
-  WakeCv(reservation_drain_mu_, reservation_drain_cv_);
-  txn.index_undo_reservations_.clear();
-}
-
 void TransactionManager::ForgetTransaction(Transaction& txn) noexcept {
-  ReleaseIndexUndoReservations(txn);
   {
     std::scoped_lock lk(transaction_table_lock);
     active_transactions_.erase(txn.txn_id_);
@@ -3292,17 +3019,6 @@ void TransactionManager::GarbageCollectVersions(
                 << (commit_ts - *h.oldest_snapshot) << " commits behind)";
     }
   }
-}
-
-StatusOr<lsn_t> TransactionManager::CompensateUpdateLog(txn_id_t txn_id,
-                                                        page_id_t pid,
-                                                        slot_t slot,
-                                                        std::string_view redo,
-                                                        lsn_t undo_next_lsn) {
-  const LogRecord lr = LogRecord::CompensateUpdatingLogRecord(
-      undo_next_lsn, txn_id, pid, slot, redo);
-  ASSIGN_OR_RETURN(lsn_t, start, AddLog(lr));
-  return start + lr.Size();
 }
 
 StatusOr<lsn_t> TransactionManager::AddLog(const LogRecord& lr) {

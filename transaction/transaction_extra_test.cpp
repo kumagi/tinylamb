@@ -59,72 +59,6 @@ int64_t IntValue(const Value& v) {
   return v.type == ValueType::kInt64 ? v.value.int_value : 0;
 }
 
-TEST(IndexReservationTest, NoWaitPolicyDoesNotParkBehindAnotherSession) {
-  const std::string path = "reservation_nowait-" + RandomString();
-  auto database = Database::Create(path).MoveValue();
-  ASSERT_NE(database, nullptr);
-  {
-    database->SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kNoWait);
-    auto owner = database->BeginContext();
-    auto waiter = database->BeginContext();
-    // A reservation without a physical mutation isolates admission from WAL
-    // and row-intent waits. It must remain reserved after a failed drain.
-    constexpr page_id_t page = 42;
-    ASSERT_SUCCESS(owner.txn_.ReserveIndexUndoBytes(page, 128));
-    const auto start = std::chrono::steady_clock::now();
-    EXPECT_EQ(
-        waiter.txn_.WaitAllIndexReservationsDrain(std::chrono::seconds(2)),
-        Status::kConflicts);
-    EXPECT_EQ(waiter.txn_.WaitIndexReservationsDrain(page), Status::kConflicts);
-    EXPECT_LT(std::chrono::steady_clock::now() - start,
-              std::chrono::milliseconds(500));
-    EXPECT_EQ(waiter.txn_.IndexUndoReservedBytes(page), 128U);
-    EXPECT_EQ(owner.txn_.WaitAllIndexReservationsDrain(), Status::kSuccess);
-    ASSERT_EQ(owner.PreCommit(), Status::kSuccess);
-    EXPECT_EQ(waiter.txn_.WaitAllIndexReservationsDrain(), Status::kSuccess);
-    EXPECT_EQ(waiter.txn_.IndexUndoReservedBytes(page), 0U);
-  }
-  database->DeleteAll();
-}
-
-TEST(IndexReservationTest, ForeignOwnerSummaryTracksRepeatedAndSharedPages) {
-  const std::string path = "reservation_summary-" + RandomString();
-  auto database = Database::Create(path).MoveValue();
-  ASSERT_NE(database, nullptr);
-  {
-    auto owner = database->BeginContext();
-    auto other = database->BeginContext();
-    auto observer = database->BeginReadOnlyContext();
-    // Cover every shard and many entries belonging only to one owner.
-    for (page_id_t page = 1; page <= 4097; ++page) {
-      ASSERT_SUCCESS(owner.txn_.ReserveIndexUndoBytes(page, 32));
-      ASSERT_SUCCESS(owner.txn_.ReserveIndexUndoBytes(page, 64));
-    }
-    EXPECT_FALSE(owner.txn_.HasForeignIndexReservations());
-    EXPECT_TRUE(other.txn_.HasForeignIndexReservations());
-    EXPECT_TRUE(observer.txn_.HasForeignIndexReservations());
-    ASSERT_SUCCESS(other.txn_.ReserveIndexUndoBytes(1, 128));
-    ASSERT_SUCCESS(other.txn_.ReserveIndexUndoBytes(1, 256));
-    ASSERT_SUCCESS(other.txn_.ReserveIndexUndoBytes(4098, 128));
-    EXPECT_TRUE(owner.txn_.HasForeignIndexReservations());
-    EXPECT_TRUE(other.txn_.HasForeignIndexReservations());
-    EXPECT_EQ(owner.txn_.IndexUndoReservedBytes(1), 384U);
-    EXPECT_EQ(other.Abort(), Status::kSuccess);
-    EXPECT_FALSE(owner.txn_.HasForeignIndexReservations());
-    EXPECT_TRUE(observer.txn_.HasForeignIndexReservations());
-    EXPECT_EQ(owner.txn_.IndexUndoReservedBytes(1), 0U);
-    ASSERT_EQ(owner.PreCommit(), Status::kSuccess);
-    EXPECT_FALSE(observer.txn_.HasForeignIndexReservations());
-    auto again = database->BeginContext();
-    ASSERT_SUCCESS(again.txn_.ReserveIndexUndoBytes(1, 16));
-    EXPECT_FALSE(again.txn_.HasForeignIndexReservations());
-    EXPECT_TRUE(observer.txn_.HasForeignIndexReservations());
-    EXPECT_EQ(again.Abort(), Status::kSuccess);
-    EXPECT_FALSE(observer.txn_.HasForeignIndexReservations());
-  }
-  database->DeleteAll();
-}
-
 // ---------------------------------------------------------------------------
 // Commit-path publication: timestamps come from an atomic
 // fetch_add and versions publish under shard locks; snapshots come from the
@@ -1126,40 +1060,6 @@ TEST(RowPageWriteIntentTest, DeleteReleasesWriteIntentOnMvccConflict) {
   RemoveLogAndSegments(log_name);
 }
 
-TEST(IndexReservationTest,
-     ReleaseMissingOrZeroSummaryDoesNotUnderflowGlobalCounter) {
-  const std::string log_name =
-      "reservation_missing_summary-" + RandomString() + ".log";
-  auto logger_holder = Logger::Create(log_name).MoveValue();
-  ASSERT_NE(logger_holder, nullptr);
-  TransactionManager tm(nullptr, logger_holder.get(), nullptr);
-  Transaction t1 = tm.Begin();
-  ASSERT_SUCCESS(t1.ReserveIndexUndoBytes(17, 64));
-  ASSERT_EQ(tm.IndexReservationOwnerEntriesForTest(), 1U);
-  tm.CorruptIndexReservationOwnerSummaryForTest(17, t1.ID(),
-                                                /*erase_entry=*/true);
-  ASSERT_EQ(tm.IndexReservationOwnerEntriesForTest(), 0U);
-
-  const Status abort1 = tm.Abort(t1);
-
-  EXPECT_EQ(abort1, Status::kSuccess);
-  EXPECT_EQ(tm.IndexReservationOwnerEntriesForTest(), 0U);
-
-  Transaction t2 = tm.Begin();
-  ASSERT_SUCCESS(t2.ReserveIndexUndoBytes(19, 64));
-  ASSERT_EQ(tm.IndexReservationOwnerEntriesForTest(), 1U);
-  tm.CorruptIndexReservationOwnerSummaryForTest(19, t2.ID(),
-                                                /*erase_entry=*/false);
-  ASSERT_EQ(tm.IndexReservationOwnerEntriesForTest(), 0U);
-
-  const Status abort2 = tm.Abort(t2);
-
-  EXPECT_EQ(abort2, Status::kSuccess);
-  EXPECT_EQ(tm.IndexReservationOwnerEntriesForTest(), 0U);
-  EXPECT_FALSE(tm.HasForeignIndexReservations(0));
-  RemoveLogAndSegments(log_name);
-}
-
 TEST(TransactionExtraTest, MovedFromTransactionSafelyNoOpsReadSetAndVersion) {
   const std::string log_name = "moved_from_txn-" + RandomString() + ".log";
   auto logger_holder = Logger::Create(log_name).MoveValue();
@@ -1402,19 +1302,6 @@ TEST(TransactionExtraTest, HotRowCommittedChainGrowsAndTracksEnvGeneration) {
   ASSERT_EQ(latest_val.GetStatus(), Status::kSuccess);
   EXPECT_EQ(latest_val.Value(),
             std::optional<std::string>("val_" + std::to_string(kUpdates)));
-
-  const auto saved =
-      platform::GetEnvString("TINYLAMB_DISABLE_INDEX_RESERVATION");
-  ASSERT_EQ(platform::SetEnv("TINYLAMB_DISABLE_INDEX_RESERVATION", "4", 1), 0);
-  EXPECT_EQ(TransactionManager::ReservationBisectMode(), 4);
-  if (saved.has_value()) {
-    ASSERT_EQ(platform::SetEnv("TINYLAMB_DISABLE_INDEX_RESERVATION",
-                               saved->c_str(), 1),
-              0);
-  } else {
-    ASSERT_EQ(platform::UnsetEnv("TINYLAMB_DISABLE_INDEX_RESERVATION"), 0);
-    EXPECT_EQ(TransactionManager::ReservationBisectMode(), 0);
-  }
 
   ASSERT_EQ(tm.PreCommit(pinned), Status::kSuccess);
   ASSERT_EQ(tm.PreCommit(latest), Status::kSuccess);

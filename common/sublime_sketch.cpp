@@ -184,46 +184,12 @@ uint64_t SublimeSketch::Estimate(uint64_t key) const noexcept {
   return QueryTail(key, h);
 }
 
-std::vector<std::pair<uint64_t, uint64_t>> SublimeSketch::TopK(size_t k) const {
-  std::vector<std::pair<uint64_t, uint64_t>> items;
-  items.reserve(heavy_sets_.size() * kWays);
-  for (const HeavySet& set : heavy_sets_) {
-    for (size_t w = 0; w < kWays; ++w) {
-      if (set.counts[w] != 0) {
-        items.emplace_back(set.keys[w], set.counts[w]);
-      }
-    }
-  }
-  auto cmp = [](const auto& a, const auto& b) {
-    return a.second != b.second ? a.second > b.second : a.first < b.first;
-  };
-  if (k < items.size()) {
-    std::partial_sort(items.begin(),
-                      items.begin() + static_cast<std::ptrdiff_t>(k),
-                      items.end(), cmp);
-    items.resize(k);
-  } else {
-    std::sort(items.begin(), items.end(), cmp);
-  }
-  return items;
-}
-
 size_t SublimeSketch::MemoryBytes() const noexcept {
   constexpr size_t kOverflowEntryBytes = (sizeof(uint64_t) * 2) + sizeof(void*);
   return sizeof(*this) + (heavy_sets_.capacity() * sizeof(HeavySet)) +
          (tail_counters_.capacity() * sizeof(uint16_t)) +
          (tail_overflow_.bucket_count() * sizeof(void*)) +
          (tail_overflow_.size() * kOverflowEntryBytes);
-}
-
-void SublimeSketch::Clear() noexcept {
-  for (HeavySet& set : heavy_sets_) {
-    set.keys.fill(0ULL);
-    set.counts.fill(0ULL);
-  }
-  std::fill(tail_counters_.begin(), tail_counters_.end(), 0U);
-  std::unordered_map<uint64_t, uint64_t>().swap(tail_overflow_);
-  tail_overflow_fallback_ = 0;
 }
 
 }  // namespace tinylamb

@@ -733,26 +733,6 @@ TEST_F(TransactionCoverageTest, DebugDumpVersionChainsRendersEveryShape) {
   ASSERT_EQ(tm_->Abort(w4), Status::kSuccess);
 }
 
-// T2110: DebugDumpIndexReservations rendered a reservation-free page as
-// "(none)" while its sister DebugDumpVersionChains renders empty (pinned in
-// DebugDumpVersionChainsRendersEveryShape above).  One convention now: empty
-// means empty everywhere; a real reservation still renders txn bytes.
-TEST_F(TransactionCoverageTest,
-       DebugDumpIndexReservationsEmptyAgreesWithChains) {
-  const page_id_t pid = 42;
-  EXPECT_TRUE(tm_->DebugDumpIndexReservations(pid).empty());
-  EXPECT_TRUE(tm_->DebugDumpVersionChains(pid).empty());
-
-  Transaction t = tm_->Begin();
-  ASSERT_SUCCESS(tm_->ReserveIndexUndoBytes(t, pid, 64));
-  const std::string dump = tm_->DebugDumpIndexReservations(pid);
-  EXPECT_NE(dump.find("txn"), std::string::npos);
-  EXPECT_NE(dump.find(":64"), std::string::npos);
-  // Another page stays empty under the same convention.
-  EXPECT_TRUE(tm_->DebugDumpIndexReservations(pid + 100).empty());
-  ASSERT_EQ(tm_->Abort(t), Status::kSuccess);
-}
-
 TEST_F(TransactionCoverageTest, InvalidatePageVersionsDropsChainsAndWriteSet) {
   const page_id_t pid = 41;
   const RowPosition committed(pid, 1);
@@ -1233,49 +1213,6 @@ TEST(TransactionManagerEnvTest, WriteIntentWaitLimitEnvOverride) {
   EXPECT_EQ(WaitLimitUnderEnv("abc"), 5'000);
   EXPECT_EQ(WaitLimitUnderEnv("0"), 5'000);
   EXPECT_EQ(WaitLimitUnderEnv("-5"), 5'000);
-}
-
-// The index-undo reservation drain backs the B+Tree's structural retries: a
-// timeout must report kConflicts only while a foreign reservation still
-// holds bytes, and a drain that observes the reservations gone -- whether by
-// waking or by expiring at the exact resolve moment -- must report success.
-// The inverted form of that ternary turned "unblocked at the deadline" into a
-// statement failure (recovery_extra_test concurrency wedge, 2026-10).
-TEST_F(TransactionCoverageTest, IndexReservationDrainSemantics) {
-  tm_->SetWriteIntentWaitLimit(std::chrono::milliseconds(5'000));
-  constexpr page_id_t kPage = 900;
-  Transaction holder = tm_->Begin();
-  Transaction waiter = tm_->Begin();
-
-  // Nothing outstanding: the drain answers immediately.
-  EXPECT_EQ(tm_->WaitForAllIndexReservationsDrain(
-                waiter.ID(), std::chrono::milliseconds(50)),
-            Status::kSuccess);
-
-  ASSERT_SUCCESS(tm_->ReserveIndexUndoBytes(holder, kPage, 128));
-  // A foreign reservation past the deadline is an honest give-up.
-  EXPECT_EQ(tm_->WaitForAllIndexReservationsDrain(
-                waiter.ID(), std::chrono::milliseconds(40)),
-            Status::kConflicts);
-  // The owner's own reservation never blocks its own drain.
-  EXPECT_EQ(tm_->WaitForAllIndexReservationsDrain(
-                holder.ID(), std::chrono::milliseconds(40)),
-            Status::kSuccess);
-
-  // A holder that resolves while the waiter waits wakes the drain via the
-  // condition variable: success, not a timeout-flavored failure. Aborting
-  // the holder runs ForgetTransaction, which drops its reservations.
-  std::thread releaser([&] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    EXPECT_EQ(tinylamb::Status::kSuccess, holder.Abort());
-  });
-  EXPECT_EQ(tm_->WaitForAllIndexReservationsDrain(waiter.ID(),
-                                                  std::chrono::seconds(5)),
-            Status::kSuccess);
-  releaser.join();
-  EXPECT_FALSE(waiter.IsFailed());
-
-  EXPECT_EQ(tinylamb::Status::kSuccess, waiter.PreCommit());
 }
 
 TEST_F(TransactionCoverageTest, DeadlockDetectGrantsAfterHolderMovesOn) {
@@ -1948,11 +1885,10 @@ TEST_F(TransactionCoverageRecoveryTest,
   tm_->CommitRecycledPageAllocation(recycler, recycled_pid);
   ASSERT_SUCCESS(recycler.PreCommit());
 
-  // Exercise DebugDumpAllIndexReservations during an intent wait timeout.
+  // Exercise intent wait timeout diagnostics under kLegacy.
   tm_->SetDeadlockPolicy(TransactionManager::DeadlockPolicy::kLegacy);
   tm_->SetWriteIntentWaitLimit(std::chrono::milliseconds(15));
   Transaction idx_holder = tm_->Begin();
-  ASSERT_SUCCESS(idx_holder.ReserveIndexUndoBytes(826, 64));
   ASSERT_TRUE(idx_holder.AddWriteSet(RowPosition(826, 0)));
   Transaction idx_waiter = tm_->Begin();
   EXPECT_FALSE(idx_waiter.AddWriteSet(RowPosition(826, 0)));

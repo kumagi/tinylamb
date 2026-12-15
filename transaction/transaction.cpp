@@ -1018,7 +1018,6 @@ void Transaction::MoveStateFrom(Transaction&& o) noexcept {
   mutated_incarnations_ = std::move(o.mutated_incarnations_);
   layout_generation_checks_ = std::move(o.layout_generation_checks_);
   live_incarnation_checks_ = std::move(o.live_incarnation_checks_);
-  index_undo_reservations_ = std::move(o.index_undo_reservations_);
   staged_records_ = std::move(o.staged_records_);
   wal_reread_mode_ = std::exchange(o.wal_reread_mode_, false);
   pending_wal_state_ = std::move(o.pending_wal_state_);

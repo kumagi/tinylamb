@@ -301,36 +301,6 @@ class Transaction final {
       tm_->RecordIndexScanPrefetch();
     }
   }
-  [[nodiscard]] std::string DebugDumpIndexReservations(page_id_t pid) const {
-    return tm_ == nullptr ? "" : tm_->DebugDumpIndexReservations(pid);
-  }
-  [[nodiscard]] size_t IndexUndoReservedBytes(page_id_t pid) const {
-    return tm_ == nullptr ? 0 : tm_->IndexUndoReservedBytes(pid, txn_id_);
-  }
-  Status WaitIndexReservationsDrain(page_id_t pid) const {
-    return tm_ == nullptr ? Status::kSuccess
-                          : tm_->WaitForIndexReservationDrain(
-                                pid, txn_id_, tm_->GetWriteIntentWaitLimit());
-  }
-  [[nodiscard]] bool HasForeignIndexReservations() const {
-    return tm_ != nullptr && tm_->HasForeignIndexReservations(txn_id_);
-  }
-  Status WaitAllIndexReservationsDrain() const {
-    return WaitAllIndexReservationsDrain(tm_ == nullptr
-                                             ? std::chrono::milliseconds(0)
-                                             : tm_->GetWriteIntentWaitLimit());
-  }
-  Status WaitAllIndexReservationsDrain(std::chrono::milliseconds limit) const {
-    return tm_ == nullptr
-               ? Status::kSuccess
-               : tm_->WaitForAllIndexReservationsDrain(txn_id_, limit, this);
-  }
-  void NoteIndexReservationDrainExhausted() const noexcept {
-    index_drain_exhausted_.fetch_add(1, detail::kRlx);
-  }
-  bool ConsumeIndexReservationDrainExhausted() const noexcept {
-    return index_drain_exhausted_.exchange(0, detail::kRlx) != 0;
-  }
   void MarkIndexKeysChanged(
       page_id_t index_root,
       std::optional<std::string_view> encoded_key = std::nullopt);
@@ -457,11 +427,6 @@ class Transaction final {
       page_id_t root, std::span<const std::string_view> keys,
       const std::function<void(size_t, const LogRecord&)>& fn) const;
 
-  Status ReserveIndexUndoBytes(page_id_t pid, size_t bytes) {
-    return (bytes == 0 || tm_ == nullptr)
-               ? Status::kSuccess
-               : tm_->ReserveIndexUndoBytes(*this, pid, bytes);
-  }
   StatusOr<lsn_t> AllocatePageLog(page_id_t page_id, PageType new_page_type) {
     return AppendLog(
         LogRecord::AllocatePageLogRecord(0, txn_id_, page_id, new_page_type));
@@ -551,7 +516,6 @@ class Transaction final {
   std::atomic<int64_t> debug_tid_{0}, statement_timeout_ms_{-1},
       statement_deadline_ns_{0};
   std::vector<page_id_t> recycled_page_allocations_, mutated_index_roots_;
-  std::vector<std::pair<page_id_t, uint64_t>> index_undo_reservations_;
   std::vector<LogRecord> staged_records_;
   ProcessMemoryCharge staged_charge_{MemoryPoolKind::kTx, 0, /*forced=*/false};
 
@@ -664,7 +628,6 @@ class Transaction final {
       version_read_caches_;
   TransactionWriteSet write_set_;
   std::shared_ptr<SpillStore> write_set_spill_store_;
-  mutable std::atomic<uint32_t> index_drain_exhausted_{0};
   bool wal_reread_mode_{false}, read_only_{false};
   std::atomic<bool> has_log_{false}, finish_hooks_finalized_{false},
       failed_{false}, wounded_{false}, canceled_{false}, catalog_dirty_{false};

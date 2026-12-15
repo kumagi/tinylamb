@@ -84,6 +84,18 @@ std::vector<std::pair<std::string, std::string>> DrainLsmCursor(
   return result;
 }
 
+StatusOr<std::vector<page_id_t>> ReplaceTableChainWithColumnarStubs(
+    PageManager& pm, page_id_t first_pid,
+    const std::vector<page_id_t>& old_pids,
+    const std::vector<uint32_t>& block_row_counts, lsn_t commit_lsn) {
+  ASSIGN_OR_RETURN(PageManager::ColumnarStubInstallGuard, guard,
+                   pm.BeginColumnarStubReplacement(
+                       first_pid, old_pids, block_row_counts, commit_lsn));
+  std::vector<page_id_t> pids = guard.InstalledPids();
+  guard.Commit();
+  return pids;
+}
+
 class PageManagerTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -195,7 +207,7 @@ TEST_F(PageManagerTest, CommittedDestroySkipsObsoleteStubHydration) {
   ASSERT_SUCCESS(setup.PreCommit());
   const lsn_t compact_lsn = logger_->BufferedLSN();
   ASSERT_TRUE(
-      pm_->ReplaceTableChainWithColumnarStubs(pid, {pid}, {1}, compact_lsn)
+      ReplaceTableChainWithColumnarStubs(*pm_, pid, {pid}, {1}, compact_lsn)
           .HasValue());
   const lsn_t destroy_lsn = compact_lsn + 100;
   pm_->SetRecoveryDestroyFloorLsns({{pid, destroy_lsn}});
@@ -255,8 +267,8 @@ TEST_F(PageManagerTest, CompactionDropsOverlayBeforeReusingTailPage) {
   // The pager no longer has to spill the destroy overlay under a tiny pool
   // (it may keep it resident); what matters is that none survives the chain
   // replacement and that the reused page reads back its new incarnation.
-  ASSERT_TRUE(pm_->ReplaceTableChainWithColumnarStubs(
-                     first, {first, retired}, {1}, logger_->BufferedLSN())
+  ASSERT_TRUE(ReplaceTableChainWithColumnarStubs(*pm_, first, {first, retired},
+                                                 {1}, logger_->BufferedLSN())
                   .HasValue());
   EXPECT_EQ(pm_->UncommittedSpillCount(), 0U);
   auto reuse = tm_->Begin();
@@ -2078,11 +2090,11 @@ TEST_F(PageManagerTest,
 
   const lsn_t compact_lsn = logger_->BufferedLSN();
   ASSERT_TRUE(
-      pm_->ReplaceTableChainWithColumnarStubs(pid, {pid}, {1}, compact_lsn)
+      ReplaceTableChainWithColumnarStubs(*pm_, pid, {pid}, {1}, compact_lsn)
           .HasValue());
   const size_t after_first = pm_->ResidentBytes();
   ASSERT_TRUE(
-      pm_->ReplaceTableChainWithColumnarStubs(pid, {pid}, {1}, compact_lsn + 1)
+      ReplaceTableChainWithColumnarStubs(*pm_, pid, {pid}, {1}, compact_lsn + 1)
           .HasValue());
   const size_t after_second = pm_->ResidentBytes();
 
@@ -2110,8 +2122,8 @@ TEST_F(PageManagerTest,
   const uint64_t epoch_before_compact = pm_->RowChainEpoch();
 
   const lsn_t compact_lsn = logger_->BufferedLSN();
-  ASSERT_TRUE(pm_->ReplaceTableChainWithColumnarStubs(pid1, {pid1, pid2}, {2},
-                                                      compact_lsn)
+  ASSERT_TRUE(ReplaceTableChainWithColumnarStubs(*pm_, pid1, {pid1, pid2}, {2},
+                                                 compact_lsn)
                   .HasValue());
   const uint64_t epoch_after_compact = pm_->RowChainEpoch();
   const std::vector<page_id_t> reserved = pm_->ReserveFreshPageIds(1);
@@ -3098,7 +3110,7 @@ TEST_F(PageManagerTest,
 
   ASSIGN_OR_ASSERT_FAIL(
       std::vector<page_id_t>, new_pids,
-      pm_->ReplaceTableChainWithColumnarStubs(pid, {pid}, {10}, 1));
+      ReplaceTableChainWithColumnarStubs(*pm_, pid, {pid}, {10}, 1));
 
   ASSERT_EQ(new_pids.size(), 1U);
   EXPECT_EQ(new_pids[0], pid);

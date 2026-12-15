@@ -28,7 +28,6 @@ class SublimeSketch {
 
   void Update(uint64_t key, uint64_t delta = 1);
   [[nodiscard]] uint64_t Estimate(uint64_t key) const noexcept;
-  [[nodiscard]] std::vector<std::pair<uint64_t, uint64_t>> TopK(size_t k) const;
 
   [[nodiscard]] size_t MemoryBytes() const noexcept;
   [[nodiscard]] size_t HeavyCapacity() const noexcept {
@@ -38,7 +37,6 @@ class SublimeSketch {
   [[nodiscard]] size_t MaxOverflowEntries() const noexcept {
     return max_overflow_entries_;
   }
-  void Clear() noexcept;
 
  private:
   static constexpr size_t kWays = 4;

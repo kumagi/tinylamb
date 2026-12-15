@@ -208,10 +208,6 @@ class PageManager {
   StatusOr<PageRef> AllocateNewPage(Transaction& txn, PageType new_page_type);
   Status DestroyPage(Transaction& txn, Page* target);
   std::vector<page_id_t> ReserveFreshPageIds(size_t count);
-  StatusOr<std::vector<page_id_t>> ReplaceTableChainWithColumnarStubs(
-      page_id_t first_pid, const std::vector<page_id_t>& old_pids,
-      const std::vector<uint32_t>& block_row_counts, lsn_t commit_lsn,
-      const std::vector<page_id_t>& extra_stub_pids = {});
 
   class ColumnarStubInstallGuard {
    public:

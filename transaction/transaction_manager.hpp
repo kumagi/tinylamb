@@ -66,7 +66,7 @@ struct TransactionRuntimeStats {
   uint64_t write_intent_mutex_wait_ns{0}, commit_shard_mutex_wait_ns{0};
   uint64_t active_transactions{0}, version_chains{0};
   uint64_t oldest_snapshot_ts{0}, current_commit_ts{0};
-  uint64_t index_undo_reserved_pages{0}, index_gate_contended_acquires{0};
+  uint64_t index_gate_contended_acquires{0};
   uint64_t index_gate_wait_ns{0}, index_gate_long_waits{0};
   uint64_t table_tail_wait_count{0}, table_tail_wait_ns{0};
   uint64_t index_only_visible_serves{0}, index_scan_prefetch_pages{0};
@@ -175,9 +175,6 @@ class TransactionManager {
     return fail_stop_.load(detail::kAcq);
   }
   Status Abort(Transaction& txn);
-  StatusOr<lsn_t> CompensateUpdateLog(txn_id_t txn_id, page_id_t pid,
-                                      slot_t slot, std::string_view redo,
-                                      lsn_t undo_next_lsn = 0);
   bool AcquireWriteIntent(
       Transaction& txn, const RowPosition& rp, bool wait,
       std::optional<std::string_view> before = std::nullopt);
@@ -239,8 +236,6 @@ class TransactionManager {
   }
   void InvalidatePageVersions(page_id_t pid, Transaction* reclaimer);
   void CommitRecycledPageAllocation(Transaction& txn, page_id_t pid);
-  Status ReserveIndexUndoBytes(Transaction& txn, page_id_t pid, size_t bytes);
-  static int ReservationBisectMode();
   static constexpr size_t kIndexMutationShardCount = 256;
   static_assert((kIndexMutationShardCount & (kIndexMutationShardCount - 1)) ==
                 0);
@@ -248,18 +243,6 @@ class TransactionManager {
     return static_cast<size_t>(SplitMix64(root) &
                                (kIndexMutationShardCount - 1));
   }
-  [[nodiscard]] size_t IndexUndoReservedBytes(page_id_t pid,
-                                              txn_id_t self) const;
-  // Latch-free waits (kConflicts at deadline).
-  Status WaitForIndexReservationDrain(page_id_t pid, txn_id_t self,
-                                      std::chrono::milliseconds limit) const;
-  [[nodiscard]] bool HasForeignIndexReservations(txn_id_t self) const;
-  Status WaitForAllIndexReservationsDrain(
-      txn_id_t self, std::chrono::milliseconds limit,
-      const Transaction* watcher = nullptr) const;
-  [[nodiscard]] std::string DebugDumpIndexReservations(page_id_t pid) const;
-  [[nodiscard]] std::string DebugDumpAllIndexReservations(
-      txn_id_t except) const;
   [[nodiscard]] bool IsActive(txn_id_t id) const;
   [[nodiscard]] bool HasOtherCatalogDirtyTransactions(txn_id_t self) const;
   [[nodiscard]] bool IsAborting(txn_id_t id) const {
@@ -323,11 +306,6 @@ class TransactionManager {
     const auto& h = index_key_history_[IndexMutationShardIndex(root)];
     return {h.forgotten_through_ts, h.precise};
   }
-  [[nodiscard]] size_t IndexReservationOwnerEntriesForTest() const noexcept {
-    return index_reservation_owner_entries_.load(detail::kAcq);
-  }
-  void CorruptIndexReservationOwnerSummaryForTest(page_id_t pid, txn_id_t owner,
-                                                  bool erase_entry);
   [[nodiscard]] IndexReadGuard AcquireIndexReadGuard(
       page_id_t index_root) const {
     return IndexReadGuard(
@@ -398,11 +376,9 @@ class TransactionManager {
                             kGcFullScanChainLimit = 8192,
                             kGcPinWarnAgeCommits = 100'000;
   static constexpr size_t kGcPassDivisor = 4, kVersionShardCount = 256,
-                          kPageChainShardCount = 256,
-                          kIndexReservationShardCount = 64;
+                          kPageChainShardCount = 256;
   static_assert(std::has_single_bit(kVersionShardCount) &&
-                std::has_single_bit(kPageChainShardCount) &&
-                std::has_single_bit(kIndexReservationShardCount));
+                std::has_single_bit(kPageChainShardCount));
   template <typename T>
   struct alignas(64) CacheLineSlot {
     T value{};
@@ -413,12 +389,6 @@ class TransactionManager {
     std::atomic<uint32_t> waiter_count{0};
     std::unordered_map<RowPosition, VersionChain> versions;
   };
-  struct alignas(64) IndexReservationShard {
-    mutable std::mutex mutex;
-    mutable std::condition_variable released;
-    std::unordered_map<page_id_t, std::unordered_map<txn_id_t, uint64_t>> bytes;
-    std::unordered_map<txn_id_t, size_t> owner_pages;
-  };
   static constexpr size_t VersionShardIndex(const RowPosition& rp) noexcept {
     return static_cast<size_t>(
         SplitMix64(HashCombine64(rp.page_id, static_cast<uint64_t>(rp.slot))) &
@@ -426,10 +396,6 @@ class TransactionManager {
   }
   static constexpr size_t PageChainShardIndex(page_id_t pid) noexcept {
     return static_cast<size_t>(SplitMix64(pid) & (kPageChainShardCount - 1));
-  }
-  static constexpr size_t IndexReservationShardIndex(page_id_t pid) noexcept {
-    return static_cast<size_t>(SplitMix64(pid) &
-                               (kIndexReservationShardCount - 1));
   }
   bool VersionShardIdle(const RowPosition& rp) const {
     return page_chain_counts_[PageChainShardIndex(rp.page_id)].value.load(
@@ -449,7 +415,6 @@ class TransactionManager {
   void GcWorkerLoop();
   void MoveActiveTransaction(Transaction* from, Transaction* to);
   static void ClearTxnStagedWalState(Transaction& txn) noexcept;
-  void ReleaseIndexUndoReservations(Transaction& txn);
   bool DropPendingVersion(Transaction& txn, const RowPosition& rp,
                           bool require_staged);
   void PurgePageVersions(page_id_t pid, txn_id_t keep_owner);
@@ -521,13 +486,6 @@ class TransactionManager {
   void RemoveWaitForEdge(txn_id_t waiter);
   void RemoveWaitForEdgesOf(txn_id_t holder);
   void NotifyCatalogCommitted(uint64_t commit_ts) noexcept;
-
-  std::array<IndexReservationShard, kIndexReservationShardCount>
-      index_reservations_;
-  alignas(64) mutable std::atomic<size_t> index_reservation_owner_entries_{0};
-  alignas(64) std::atomic<uint64_t> reservation_release_epoch_{0};
-  mutable std::mutex reservation_drain_mu_;
-  mutable std::condition_variable reservation_drain_cv_;
 
   alignas(64) std::atomic<bool> index_key_tracking_complete_{true};
   std::atomic<bool> synchronous_commit_{true};

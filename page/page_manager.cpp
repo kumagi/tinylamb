@@ -3173,19 +3173,6 @@ PageManager::BeginColumnarStubReplacement(
   return guard;
 }
 
-StatusOr<Vec<page_id_t>> PageManager::ReplaceTableChainWithColumnarStubs(
-    page_id_t first_pid, const Vec<page_id_t>& old_pids,
-    const Vec<uint32_t>& block_row_counts, lsn_t commit_lsn,
-    const Vec<page_id_t>& extra_stub_pids) {
-  ASSIGN_OR_RETURN(
-      ColumnarStubInstallGuard, guard,
-      BeginColumnarStubReplacement(first_pid, old_pids, block_row_counts,
-                                   commit_lsn, extra_stub_pids));
-  Vec<page_id_t> pids = guard.InstalledPids();
-  guard.Commit();
-  return pids;
-}
-
 Status PageManager::HydrateColumnarStubPage(page_id_t page_id,
                                             Vec<std::string>&& encoded_rows) {
   BlockShard& shard = BlockShardFor(page_id);

@@ -112,42 +112,6 @@ class RecordingFinishHook final : public TransactionFinishHook {
 };
 }  // namespace
 
-// Round 9 regression: the index-undo reservation drain is the wait every
-// LSM index insert parks when a split's bytes are still reserved. A wounded
-// waiter (deadlock-detector victim) must bail at the first slice -- its
-// abort releases the very reservations everyone is waiting for -- instead
-// of riding the full write-intent limit while holding its own row intents.
-TEST_F(TransactionTest, ReservationDrainBailsWhenWounded) {
-  Transaction holder = tm_->Begin();
-  ASSERT_SUCCESS(holder.ReserveIndexUndoBytes(1234, 512));
-  Transaction waiter = tm_->Begin();
-  waiter.Wound();
-  const auto start = std::chrono::steady_clock::now();
-  const Status drained =
-      waiter.WaitAllIndexReservationsDrain(std::chrono::seconds(30));
-  const auto elapsed = std::chrono::steady_clock::now() - start;
-  EXPECT_EQ(drained, Status::kConflicts);
-  EXPECT_LT(elapsed, std::chrono::seconds(5));
-  ASSERT_SUCCESS(tm_->Abort(holder));
-}
-
-// The drain honors an explicit short budget: LSM index ops pass one wherever
-// the caller may hold an index write gate, because a multi-second wait under
-// the gate deadlocks against a reservation owner whose next index op needs
-// the same gate. Past the budget the honest kConflicts surfaces.
-TEST_F(TransactionTest, ReservationDrainHonorsShortBudget) {
-  Transaction holder = tm_->Begin();
-  ASSERT_SUCCESS(holder.ReserveIndexUndoBytes(4321, 512));
-  Transaction waiter = tm_->Begin();
-  const auto start = std::chrono::steady_clock::now();
-  const Status drained =
-      waiter.WaitAllIndexReservationsDrain(std::chrono::milliseconds(150));
-  const auto elapsed = std::chrono::steady_clock::now() - start;
-  EXPECT_EQ(drained, Status::kConflicts);
-  EXPECT_LT(elapsed, std::chrono::seconds(5));
-  ASSERT_SUCCESS(tm_->Abort(holder));
-}
-
 TEST_F(TransactionTest, Construct) {
   // SetUp() default-constructs the manager; verify it can hand out a usable
   // transaction rather than relying on "no crash" alone.
@@ -516,10 +480,6 @@ TEST_F(TransactionTest, MvccWriteIntentCanFollowACommittedWriter) {
   EXPECT_EQ(tinylamb::Status::kSuccess, fresh.Abort());
 }
 
-TEST_F(TransactionTest, CompensateLogsThroughManager) {
-  ASSERT_TRUE(tm_->CompensateUpdateLog(1, 3, 4, "redo").HasValue());
-}
-
 TEST_F(TransactionTest, TransactionStatusStreaming) {
   // Arrange -- one value per TransactionStatus enum member
   // Act -- stream each status to a string buffer
@@ -550,24 +510,6 @@ TEST_F(TransactionTest, AddWriteSetFailsWhenMvccIntentHeldElsewhere) {
   ASSERT_SUCCESS(owner.Abort());
   EXPECT_TRUE(contender.AddWriteSet(rp));
   ASSERT_SUCCESS(contender.Abort());
-}
-
-TEST_F(TransactionTest, AuditReservationModeKeepsRegistrationWithoutDiscount) {
-  const char* mode =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_INDEX_RESERVATION");
-  const bool discount_off = mode != nullptr && std::string_view(mode) == "4";
-  if (mode != nullptr && std::string_view(mode) != "0" && !discount_off) {
-    GTEST_SKIP() << "TINYLAMB_DISABLE_INDEX_RESERVATION is set to an "
-                    "unrecognized value; audit mode is not active";
-  }
-  Transaction owner = tm_->Begin();
-  Transaction other = tm_->Begin();
-  ASSERT_SUCCESS(owner.ReserveIndexUndoBytes(132, 64));
-  EXPECT_TRUE(tm_->HasForeignIndexReservations(other.ID()));
-  EXPECT_EQ(other.IndexUndoReservedBytes(132), discount_off ? 0U : 64U);
-  EXPECT_EQ(owner.IndexUndoReservedBytes(132), 0U);
-  ASSERT_SUCCESS(owner.Abort());
-  EXPECT_FALSE(tm_->HasForeignIndexReservations(other.ID()));
 }
 
 TEST_F(TransactionTest, AuditWaitFailuresCarrySpecificDiagnostics) {
@@ -2338,37 +2280,6 @@ TEST_F(TransactionTest,
   ddl_thread.join();
 
   EXPECT_EQ(ddl_status, Status::kSuccess);
-}
-
-TEST_F(TransactionTest, BisectMode5KeepsDiscountOnAndDisablesDrainRetry) {
-  const ScopedEnvVar mode("TINYLAMB_DISABLE_INDEX_RESERVATION", "5");
-  ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_INDEX_RESERVATION",
-                                         "5", true),
-            0);
-  ASSERT_EQ(TransactionManager::ReservationBisectMode(), 5);
-
-  Transaction owner = tm_->Begin();
-  Transaction waiter = tm_->Begin();
-  ASSERT_SUCCESS(owner.ReserveIndexUndoBytes(132, 64));
-
-  // Mode 5 keeps admission discount ON.
-  EXPECT_EQ(waiter.IndexUndoReservedBytes(132), 64U);
-  EXPECT_EQ(owner.IndexUndoReservedBytes(132), 0U);
-
-  // Mode 5 disables tree-level drain wait/retry: fails immediately without
-  // sleeping for the 5-second budget.
-  const auto started = std::chrono::steady_clock::now();
-  const Status drained =
-      waiter.WaitAllIndexReservationsDrain(std::chrono::seconds(5));
-  const auto elapsed = std::chrono::steady_clock::now() - started;
-
-  EXPECT_EQ(drained.GetCode(), StatusCode::kConflicts);
-  EXPECT_LT(elapsed, std::chrono::seconds(1));
-
-  ASSERT_SUCCESS(owner.Abort());
-  EXPECT_EQ(waiter.WaitAllIndexReservationsDrain(std::chrono::seconds(5)),
-            Status::kSuccess);
-  ASSERT_SUCCESS(waiter.Abort());
 }
 
 TEST_F(TransactionTest,

@@ -18,7 +18,6 @@
 #include <vector>
 
 #include "common/constants.hpp"
-#include "common/dynamic_flat_filter.hpp"
 #include "common/hash.hpp"
 #include "type/value_type.hpp"
 
@@ -29,7 +28,6 @@ enum class RuntimeFilterKind : uint8_t {
   kMinMax,
   kBloom,
   kRejectAll,
-  kDynamicFlat,
 };
 
 [[nodiscard]] const char* RuntimeFilterKindName(RuntimeFilterKind kind);
@@ -163,30 +161,6 @@ class BlockedBloomRuntimeFilter final : public RuntimeFilter {
   bool disabled_{false};
 };
 
-class DynamicFlatRuntimeFilter final : public RuntimeFilter {
- public:
-  explicit DynamicFlatRuntimeFilter(
-      std::shared_ptr<const DynamicFlatFilter> dff)
-      : dff_(std::move(dff)) {}
-
-  [[nodiscard]] RuntimeFilterKind Kind() const override {
-    return RuntimeFilterKind::kDynamicFlat;
-  }
-  [[nodiscard]] bool Reject(int64_t key) const override {
-    return dff_ != nullptr && !dff_->Contains(static_cast<uint64_t>(key));
-  }
-  [[nodiscard]] size_t DistinctKeys() const override {
-    return dff_ != nullptr ? dff_->Size() : 0;
-  }
-  [[nodiscard]] size_t MemoryBytes() const override;
-  [[nodiscard]] const DynamicFlatFilter* RawFilter() const noexcept {
-    return dff_.get();
-  }
-
- private:
-  std::shared_ptr<const DynamicFlatFilter> dff_;
-};
-
 class RejectAllRuntimeFilter final : public RuntimeFilter {
  public:
   [[nodiscard]] RuntimeFilterKind Kind() const override {
@@ -254,8 +228,6 @@ class RuntimeFilterGroup final {
       const uint64_t m = BlockedBloomRuntimeFilter::WordMask(z);
       rejected =
           (blocked_bloom_words_[(z >> 32U) & blocked_bloom_mask_] & m) != m;
-    } else if (dynamic_flat_filter_ != nullptr) {
-      rejected = !dynamic_flat_filter_->Contains(static_cast<uint64_t>(key));
     } else {
       for (const auto& part : parts_) {
         if (part->Reject(key)) {
@@ -319,19 +291,14 @@ class RuntimeFilterGroup final {
   [[nodiscard]] size_t MemoryBytes() const;
   [[nodiscard]] std::string Describe() const;
 
-  [[nodiscard]] static std::shared_ptr<const RuntimeFilterGroup>
-  FromStringExact(std::unordered_set<std::string> exact, bool case_insensitive);
-  [[nodiscard]] static std::shared_ptr<const RuntimeFilterGroup>
-  FromStringBloom(std::vector<uint64_t> bits, size_t bit_count,
-                  size_t distinct_keys, bool case_insensitive);
-
  private:
+  friend class StringRuntimeFilterBuilder;
   friend void RecordRuntimeFilterPushdown(
       std::string table_name, std::vector<slot_t> columns, bool is_string,
       bool is_composite,
       const std::shared_ptr<const RuntimeFilterGroup>& group);
 
-  void AnalyzeParts(bool collect_bloom_and_dff, bool update_bounds);
+  void AnalyzeParts(bool collect_bloom, bool update_bounds);
   void IntersectBounds(int64_t lo, int64_t hi) noexcept;
   static void SyncTelemetryRejectedSink(std::atomic<uint64_t>* sink,
                                         uint64_t after) noexcept;
@@ -409,7 +376,6 @@ class RuntimeFilterGroup final {
   const std::vector<int64_t>* exact_keys_{nullptr};
   const uint64_t* blocked_bloom_words_{nullptr};
   uint64_t blocked_bloom_mask_{0};
-  const DynamicFlatFilter* dynamic_flat_filter_{nullptr};
   int64_t lo_{0};
   int64_t hi_{0};
   bool has_bounds_{false};
@@ -504,7 +470,7 @@ inline void AppendTupleKeyString(std::string* buf, std::string_view s,
 }
 
 // Ingests build-side INT64 keys: ExactSet for small domains, MinMax + Bloom
-// for medium/large, MinMax(+DynamicFlat) on overflow, RejectAll if empty.
+// for medium/large, MinMax on overflow, RejectAll if empty.
 class RuntimeFilterBuilder {
  public:
   static constexpr size_t kMaxExactKeys = 4096;
@@ -514,9 +480,6 @@ class RuntimeFilterBuilder {
   explicit RuntimeFilterBuilder(size_t max_tracked_keys = kMaxTrackedKeys)
       : max_tracked_keys_(max_tracked_keys) {}
 
-  void EnableDynamicFlatOnOverflow(bool enable = true) noexcept {
-    enable_dynamic_flat_on_overflow_ = enable;
-  }
   void Observe(int64_t key);
   void Observe(std::span<const int64_t> keys);
   void Reserve(size_t count) {
@@ -536,17 +499,12 @@ class RuntimeFilterBuilder {
       const std::vector<int64_t>& keys, size_t max_exact_keys = kMaxExactKeys);
 
  private:
-  bool ObserveOverflowKey(int64_t key);
-
   size_t max_tracked_keys_{kMaxTrackedKeys};
   std::vector<int64_t> keys_;
   size_t observations_{0};
   bool saw_null_{false};
   bool overflowed_{false};
   bool has_key_{false};
-  bool enable_dynamic_flat_on_overflow_{false};
-  bool overflow_dff_saturated_{false};
-  std::shared_ptr<DynamicFlatFilter> overflow_dff_;
   int64_t lo_{0};
   int64_t hi_{0};
 };
