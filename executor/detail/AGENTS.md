@@ -47,8 +47,8 @@ Namespace `relational_detail`. Promotion to a real layer is an open item.
   the list at runtime and repeats the cycle check as a backstop for hand-built
   statements.
 - `window_eval.*`, `window_eval_internal.hpp`, `explain_format.*` — window
-  evaluation (including the columnar path), EXPLAIN rendering. Run
-  `window_spill_test` for window spill changes.
+  evaluation, EXPLAIN rendering. Run `window_spill_test` for window spill
+  changes.
 - `work_table_index.{hpp,cpp}` — `WorkTableIndex`, the hash index over a
   recursive CTE's working table. `ExecuteRecursiveCte` used to answer "did an
   earlier round already produce this row?" (UNION DISTINCT recursion) with a
@@ -82,5 +82,11 @@ Namespace `relational_detail`. Promotion to a real layer is an open item.
   remaining edges) — do not add new edges; put shared code here, not in
   `executor/` headers. (Former V3' `executor/detail/* -> query/statement.hpp`
   debt was resolved in Wave 10 when `statement.hpp` moved to `expression/`.)
+- **Canonical vs. frozen**: `ooc/` and `pipeline/` are the canonical runtime.
+  Legacy `Relation`-based fallback helpers (`relation`, `build_input`,
+  `planning_heuristics`, `subquery_runtime`, `relational_sort_limit`,
+  `scan_source`, `inner_row_join`, `row_join`, `query_memory`, `spill_file`)
+  are shrink-only — do not place new fast paths here to bypass
+  `scripts/check_code_budget.py` (see root [`AGENTS.md`](../../AGENTS.md) §2).
 
 Test via: `./build/relational_regression_test`, `relational_extra_test`.

@@ -62,9 +62,9 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   Regressions: `QueryTest.TemplateCacheKeepsRecursiveCteMetadata`,
   `SqlTemplateTest.BindsRecursiveWithSetOperationOnce`,
   `SqlTemplateTest.BindsRecursiveWithDepthBounds`.
-- `testdata/googlesql_compliance/` + `googlesql_compliance_{file,test}.*` —
-  corpus-driven compliance (`[mode=explain]` / `[mode=explain_analyze]`
-  fragments). `sql_oracle_fuzzer.*`, `expr_oracle_fuzzer.*`,
+- `testdata/googlesql_compliance/` + `googlesql_compliance_file_test_util.*` +
+  `googlesql_compliance_test.cpp` — corpus-driven compliance (`[mode=explain]`
+  / `[mode=explain_analyze]` fragments). `sql_oracle_fuzzer.*`, `expr_oracle_fuzzer.*`,
   `griffin_fuzzer.*` (+ `scripts/expr_oracle.py` Python oracle),
   `sql_ooc_fuzzer.*` (+ `testdata/ooc_regressions/`), `sql_session_fuzzer.*`
   (+ `testdata/session_regressions/`).
@@ -74,6 +74,12 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
 New syntax = frontend parse + `expression/statement.hpp` shape + engine route
 (+ plan node if it needs optimizing). V3' debt was resolved in Wave 10 when
 `statement.hpp` moved to `expression/statement.hpp`.
+
+Keep `sql_normalizer.{hpp,cpp}` and `join_reduction.{hpp,cpp}` restricted to
+general, semantics-preserving normalization. Do not add query-shape or
+benchmark-specific rewrites (or `*_rewrites.cpp`); put general algebraic rules
+in `expression/rewrite.cpp` or `plan/cascades*.cpp` per root
+[`AGENTS.md`](../AGENTS.md) §2.
 
 ## DML contracts
 

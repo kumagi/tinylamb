@@ -88,7 +88,7 @@ tools                 tools/           (distcomp / regression utilities)
 | やりたい変更 | 所属層 | 触れてよい下位ヘッダ | 注意 |
 |---|---|---|---|
 | 新しい物理演算子 (join/agg 変種) | executor (+relational 部品) | expression, type, table, … | 対応する Plan ノードと implementation rule も必要 |
-| join 順序・pushdown 等の計画判断 | plan | relational, expression, … | executor ヘッダ直参照は V4 (許可済みだが増やさない) |
+| join 順序・pushdown 等の計画判断 | plan | relational, expression, … | executor ヘッダ直参照は禁止（旧 V4 は Wave 10 で解消済み、`plan -> executor` 許容エッジ 0。共有型は `executor/detail/` 以下へ置く） |
 | 式の意味論・演算子追加 | expression | type, … | **AST 直評価を先に**更新し bytecode 経路も揃える (differential test) |
 | JIT 生成コードの変更 | expression (`jit.cpp`) | 同上 | AST を正本・bytecode を IR として両方に揃えること |
 | ページフォーマット変更 | storage(`page`) | type, common | docs/page_format.md 更新, magic+version 要検討 |
@@ -148,7 +148,7 @@ $ python3 scripts/check_layering.py --allowlist my_edges.txt
 | # | ゲート | 機械的強制 / 運用手段 |
 | ---: | --- | --- |
 | 1 | **新高速パス・論文実装の E2E A/B ベンチゲート** | 合成マイクロベンチの壁時計 `EXPECT_LT` に依存せず、`scripts/roadmap_bench.py`（`sql_session`, `ooc_spill`, `tpcds`, `tpcc` 等）および `scripts/bench_gate.py` で幾何平均・中央値・勝率・ピーク RSS・`RSS - tracked`・スピル量の改善と退行なしを確認する。 |
-| 2 | **ADR-0006 凍結レガシーのコード予算ルール** | `python3 scripts/check_code_budget.py`（CI `run-ctest.yml` & `verify_all.sh`）で `executor/detail/fused_*.cpp`, `executor/detail/typed_stream_aggregate*.cpp`, `executor/relational_*.cpp`, `query/*_rewrites.cpp` のファイル単位行数を `phase2-complete` 上限以下に凍結する（削減のみ許容、`--strict-stale` / `--print-baseline` で引き締め）。 |
+| 2 | **ADR-0006 凍結レガシーのコード予算ルール** | `python3 scripts/check_code_budget.py`（CI `run-ctest.yml` & `verify_all.sh`）で `executor/detail/fused_*.cpp`, `executor/detail/typed_stream_aggregate*.cpp`, `executor/relational_*.cpp`, `query/*_rewrites.cpp` のファイル単位行数を Wave 9c 後の上限（残存 `executor/relational_*.cpp` 4 ファイル・計 5,309 行、他 3 パターンは 0 ファイル）以下に凍結する（削減のみ許容、`--strict-stale` / `--print-baseline` で引き締め）。 |
 | 3 | **混載コミット禁止（1 コミット 1 意図）** | `git bisect` 可能な小粒度コミットを維持し、無関係な大規模一括変更を混載しない。 |
 | 4 | **ホットパス禁止パターン lint** | `python3 scripts/check_perf_antipatterns.py`（自己参照 `X.reserve(X.size() + ...)`、生 `std::getenv(`、生 `std::thread`/`std::jthread`/`hardware_concurrency()`、本番内テストリテラル）および `python3 scripts/check_ooc_invariants.py`（`QueryMemoryCharge::Add(` 等）を CI で強制する。 |
 | 5 | **環境変数フラグのライフサイクル管理** | `TINYLAMB_*` 実行時環境変数は `docs/environment_variables.md` との同時更新を `check_perf_antipatterns.py` で必須化し、`=0`/`=false` を正しく解釈する共通ヘルパのみを使用する。不要な A/B フラグは整理・退役させる。 |

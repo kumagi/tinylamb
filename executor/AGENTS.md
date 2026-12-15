@@ -107,6 +107,12 @@ and `query_memory`, `spill_file`, and `hash_join_mode.hpp` moved to
    `relational_factory.cpp` (delegating via `EmitViaPipeline` unless implementing
    a streaming scan/source leaf).
 3. Pure batch execution: implement `NextBatch(DataChunk*, size_t)` only (`Next` is a non-virtual row-at-a-time sink adapter on `ExecutorBase` and must not be overridden or called between operators; code that must mix `Next()` and `NextBatch()` uses `NextBatchDraining()`).
+4. **No ad-hoc fast paths in the frozen fallback**: `relational.cpp` and
+   `relational_*.cpp` are frozen/shrink-only (ADR-0006,
+   `scripts/check_code_budget.py`). Do not optimize `RelationalExecutor` or add
+   query-shape/fused shortcuts; lower missing shapes into
+   `pipeline_lowering.cpp` and `detail/pipeline/` per root
+   [`AGENTS.md`](../AGENTS.md) §2.
 
 Test: `./build/executor_test` (`executor_test_part*.cpp`),
 `executor_feature_test` (`executor_feature_test_part*.cpp`),
