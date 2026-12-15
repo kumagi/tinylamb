@@ -26,6 +26,7 @@
 #include "common/platform/process.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/planning_heuristics.hpp"
@@ -40,7 +41,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::relational_detail {
 

@@ -36,13 +36,13 @@
 #include "common/encoder.hpp"
 #include "common/random_string.hpp"
 #include "common/scope_exit.hpp"
+#include "common/value_type.hpp"
 #include "gtest/gtest.h"
 #include "type/column.hpp"
 #include "type/date.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 #include "type/vector.hpp"
 
 namespace tinylamb {

@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <utility>
 
-#include "executor/data_chunk.hpp"
+#include "expression/data_chunk.hpp"
 #include "page/row_position.hpp"
 #include "type/row.hpp"
 

@@ -157,53 +157,16 @@ FORBIDDEN_PATTERNS = (
 
 # Accepted violations (fnmatch patterns over "<file> -> <include>").
 DEFAULT_ALLOWLIST = (
-    # --- 過去レビューで既知だった違反 (V3' / V4) -------------------------
-    # V1 (expression -> database) は解消済みのためエントリ削除済み。
-    # V4: plan -> executor。A5 relational ファクトリ移設でほぼ解消
-    # (plan/plan.hpp は不透明前方宣言、各 *_plan.cpp の EmitExecutor 実装は
-    #  executor/relational_factory.cpp へ移設済み)。残存はハイブリッド
-    # ハッシュのコスト推定ヘルパー (PreferHybridHashJoin / kHashJoinRowBytes
-    # Estimate) が executor/hash_join_mode.hpp に在籍しているための 2 辺のみ。
-    "plan/product_plan.cpp -> executor/hash_join_mode.hpp",
-    "plan/implementation_rules.cpp -> executor/hash_join_mode.hpp",
-    # V3': statement IR が executor 層より上位にある問題。
-    #      移行期間中の直参照を許容する。
-    # Expanded from wildcard 'executor/detail/* -> query/statement.hpp' (12 edges).
-    # Exact edges only: a wildcard silently allows future regressions.
-    "executor/detail/build_input.cpp -> query/statement.hpp",
-    "executor/detail/build_input_internal.hpp -> query/statement.hpp",
-    "executor/detail/expression_eval.cpp -> query/statement.hpp",
-    "executor/detail/expression_eval.hpp -> query/statement.hpp",
-    "executor/detail/pipeline/ooc_join_cte_sources.cpp -> query/statement.hpp",
-    "executor/detail/planning_heuristics.hpp -> query/statement.hpp",
-    "executor/detail/relational_sort_limit.cpp -> query/statement.hpp",
-    "executor/detail/scan_filter.cpp -> query/statement.hpp",
-    "executor/detail/subquery_runtime.cpp -> query/statement.hpp",
-    "executor/detail/subquery_runtime.hpp -> query/statement.hpp",
-    "executor/detail/window_eval.cpp -> query/statement.hpp",
-    "executor/detail/window_eval.hpp -> query/statement.hpp",
-    "executor/relational.cpp -> query/statement.hpp",
-    "plan/cascades.hpp -> query/statement.hpp",
-    "plan/implementation_rules.cpp -> query/statement.hpp",
-    "plan/recursive_cte_plan.cpp -> query/statement.hpp",
-    "plan/recursive_cte_plan.hpp -> query/statement.hpp",
-    # --- 構造上既知だが未対処のエッジ (潰したらこのリストから削る) -------
-    # common から type/value_type.hpp (依存ゼロの列挙型ヘッダ) を使う。
-    # Expanded from wildcard 'common/* -> type/value_type.hpp' (4 edges).
-    # Exact edges only: a wildcard silently allows future regressions.
-    "common/decoder.hpp -> type/value_type.hpp",
-    "common/encoder.hpp -> type/value_type.hpp",
-    "common/runtime_filter.hpp -> type/value_type.hpp",
-    "common/serdes.hpp -> type/value_type.hpp",
-    # V2 後遺症: index_scan_iterator だけ table ターゲット所属の循環回避。
+    # V1 (expression -> database), V3' (statement IR / query_data -> sql),
+    # V4 (plan -> executor), common -> type/value_type.hpp, and
+    # expression/relational -> executor/{data_chunk,query_memory,spill_file,
+    # hash_join_mode}.hpp are resolved (BLD-09).
+    #
+    # V2 後遺症: index_scan_iterator だけ table ターゲット所属の循環回避 (3 edges)。
     "index/index_scan_iterator.cpp -> table/table.hpp",
-    # Expanded from wildcard 'index/index_scan_iterator.hpp -> table/*' (2 edges).
-    # Exact edges only: a wildcard silently allows future regressions.
     "index/index_scan_iterator.hpp -> table/full_scan_iterator.hpp",
     "index/index_scan_iterator.hpp -> table/iterator_base.hpp",
-    # ゾーンマップ/統計が述語式を直接評価する。
-    # Expanded from wildcard 'table/* -> expression/*' (7 edges).
-    # Exact edges only: a wildcard silently allows future regressions.
+    # 統計が述語式を直接評価する (7 edges)。
     "table/table_statistics.cpp -> expression/binary_expression.hpp",
     "table/table_statistics.cpp -> expression/column_value.hpp",
     "table/table_statistics.cpp -> expression/constant_value.hpp",
@@ -211,48 +174,10 @@ DEFAULT_ALLOWLIST = (
     "table/table_statistics.cpp -> expression/in_expression.hpp",
     "table/table_statistics.cpp -> expression/unary_expression.hpp",
     "table/table_statistics.hpp -> expression/expression.hpp",
-    # bytecode が executor/data_chunk.hpp を要求 (S6/A1 で分離候補)。
-    "expression/bytecode.hpp -> executor/data_chunk.hpp",
-    "expression/bytecode.cpp -> executor/data_chunk.hpp",
-
-    # relational(executor/detail) から executor 本体への上向き。A5 で解消予定。
-    # Expanded from wildcard 'executor/detail/* -> executor/*' (22 edges).
-    # Exact edges only: a wildcard silently allows future regressions.
-    "executor/detail/explain_format.cpp -> executor/hash_join_mode.hpp",
-    "executor/detail/explain_format.cpp -> executor/query_memory.hpp",
-    "executor/detail/ooc/chunk_codec.hpp -> executor/data_chunk.hpp",
-    "executor/detail/ooc/external_sorter.hpp -> executor/data_chunk.hpp",
-    "executor/detail/ooc/recursive_partitioner.hpp -> executor/data_chunk.hpp",
-    "executor/detail/ooc/spillable_store.hpp -> executor/data_chunk.hpp",
-    "executor/detail/pipeline/ooc_window_sink.cpp -> executor/data_chunk.hpp",
-    "executor/detail/pipeline/pipeline_ir.hpp -> executor/data_chunk.hpp",
+    # relational(executor/detail/pipeline) から executor 本体への残存上向き (3 edges)。
     "executor/detail/pipeline/pipeline_ir.hpp -> executor/executor_base.hpp",
     "executor/detail/pipeline/pipeline_ops.hpp -> executor/projection.hpp",
     "executor/detail/pipeline/pipeline_ops.hpp -> executor/selection.hpp",
-    "executor/detail/planning_heuristics.cpp -> executor/hash_join_mode.hpp",
-    "executor/detail/planning_heuristics.cpp -> executor/query_memory.hpp",
-    "executor/detail/planning_heuristics.cpp -> executor/spill_file.hpp",
-    "executor/detail/relation.cpp -> executor/query_memory.hpp",
-    "executor/detail/relation.cpp -> executor/spill_file.hpp",
-    "executor/detail/relation.hpp -> executor/query_memory.hpp",
-    "executor/detail/relation.hpp -> executor/spill_file.hpp",
-    "executor/detail/relational_sort_limit.hpp -> executor/query_memory.hpp",
-    "executor/detail/relational_sort_limit.hpp -> executor/spill_file.hpp",
-    "executor/detail/subquery_runtime.hpp -> executor/query_memory.hpp",
-    "executor/detail/window_eval.cpp -> executor/query_memory.hpp",
-    # optimizer は query_data を使う (CMake 上 tinylamb_executor 所属)。
-    # Expanded from wildcard 'plan/* -> query/query_data.hpp' (2 edges).
-    # Exact edges only: a wildcard silently allows future regressions.
-    "plan/implementation_rules.cpp -> query/query_data.hpp",
-    "plan/optimizer.cpp -> query/query_data.hpp",
-    # サブクエリ脱相関 (tpch Phase2-4) のため optimizer が QueryExpression
-    # 内の SelectStatement を解析する。sql 局のステートメント IR を読むだけ
-    # で、実行は relational/subquery_runtime 側に留まる。
-    "plan/optimizer.cpp -> query/statement.hpp",
-    # GroupByFinish の EXPLAIN が保持しているステートメントの GROUP BY キー数
-    # を報告するだけ (statement IR の読み取りのみ)。
-    "plan/group_by_plan.cpp -> query/statement.hpp",
-    # Union of exact edges across tree states (no wildcard).
 )
 
 

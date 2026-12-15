@@ -16,13 +16,13 @@
 
 #include <limits>
 
+#include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/optimizer_test.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/set_operation_plan.hpp"
 #include "plan/values_plan.hpp"
-#include "query/statement.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb {

@@ -15,11 +15,11 @@
 #include "common/constants.hpp"
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
+#include "common/value_type.hpp"
 #include "type/date.hpp"
 #include "type/function.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

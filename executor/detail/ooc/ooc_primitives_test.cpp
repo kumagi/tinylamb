@@ -19,11 +19,11 @@
 #include "common/scope_exit.hpp"
 #include "common/spill/spill_store.hpp"
 #include "common/test_util.hpp"
-#include "executor/data_chunk.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
+#include "expression/data_chunk.hpp"
 #include "transaction/transaction.hpp"
 
 namespace tinylamb {

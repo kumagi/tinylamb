@@ -12,7 +12,7 @@
 #include "cloud/flock/proto/flock.pb.h"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
-#include "query/statement.hpp"
+#include "expression/statement.hpp"
 
 namespace tinylamb::flock {
 

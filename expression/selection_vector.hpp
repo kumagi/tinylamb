@@ -1,6 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#ifndef TINYLAMB_EXECUTOR_SELECTION_VECTOR_HPP
-#define TINYLAMB_EXECUTOR_SELECTION_VECTOR_HPP
+#ifndef TINYLAMB_EXPRESSION_SELECTION_VECTOR_HPP
+#define TINYLAMB_EXPRESSION_SELECTION_VECTOR_HPP
 
 #include <bit>
 #include <cassert>
@@ -113,4 +113,4 @@ class SelectionVector {
 
 }  // namespace tinylamb
 
-#endif  // TINYLAMB_EXECUTOR_SELECTION_VECTOR_HPP
+#endif  // TINYLAMB_EXPRESSION_SELECTION_VECTOR_HPP

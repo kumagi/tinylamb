@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/value_type.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -24,14 +25,13 @@
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
-#include "query/statement.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

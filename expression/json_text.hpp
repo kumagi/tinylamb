@@ -20,8 +20,8 @@
 #include "common/json_string.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 #include "type/vector.hpp"
 
 namespace tinylamb::json_text {

@@ -17,6 +17,7 @@
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "expression/aggregate_expression.hpp"
@@ -27,6 +28,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/query_expression.hpp"
+#include "expression/statement.hpp"
 #include "expression/table_sample_spec.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
@@ -40,13 +42,11 @@
 #include "query/sql_normalizer.hpp"
 #include "query/sql_oracle_fuzzer_checks.hpp"
 #include "query/sql_session_fuzzer.hpp"
-#include "query/statement.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

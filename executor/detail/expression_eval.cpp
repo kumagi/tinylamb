@@ -20,6 +20,7 @@
 #include "common/literal_like_pattern.hpp"
 #include "common/platform/process.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -32,10 +33,9 @@
 #include "expression/proto_text.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
-#include "query/statement.hpp"
 #include "type/collation.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::relational_detail {
 

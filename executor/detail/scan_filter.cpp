@@ -29,6 +29,7 @@
 #include "common/regex_guard.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/relation.hpp"
@@ -46,16 +47,15 @@
 #include "expression/in_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "index/index_scan_iterator.hpp"
-#include "query/statement.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column_name.hpp"
 #include "type/date.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::relational_detail {
 

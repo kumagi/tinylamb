@@ -12,11 +12,11 @@
 #include "expression/constant_value.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
-#include "query/statement.hpp"
 
 namespace tinylamb {
 

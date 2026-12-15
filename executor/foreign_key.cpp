@@ -17,6 +17,7 @@
 #include "common/constants.hpp"
 #include "common/memory_budget.hpp"
 #include "common/spill/spill_store.hpp"
+#include "common/value_type.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "table/table.hpp"
@@ -25,7 +26,6 @@
 #include "type/row.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

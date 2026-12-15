@@ -19,6 +19,7 @@
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
@@ -43,7 +44,6 @@
 #include "type/column.hpp"
 #include "type/constraint.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 using namespace select_rewrite_detail;

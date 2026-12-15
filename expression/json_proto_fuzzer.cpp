@@ -29,11 +29,11 @@
 #include <vector>
 
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "expression/json_doc.hpp"
 #include "expression/json_text.hpp"
 #include "expression/proto_text.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::fuzz {
 namespace {

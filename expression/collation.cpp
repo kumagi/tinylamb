@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/value_type.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -17,7 +18,6 @@
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/schema.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

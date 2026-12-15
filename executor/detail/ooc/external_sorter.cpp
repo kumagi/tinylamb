@@ -14,12 +14,12 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
+#include "common/value_type.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/row_block_codec.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

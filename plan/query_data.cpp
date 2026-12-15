@@ -1,5 +1,5 @@
 /** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "query_data.hpp"
+#include "plan/query_data.hpp"
 
 #include <algorithm>
 #include <cstddef>

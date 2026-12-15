@@ -1,5 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "executor/spill_file.hpp"
+#include "executor/detail/spill_file.hpp"
 
 #include <algorithm>
 #include <array>

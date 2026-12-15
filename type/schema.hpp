@@ -10,8 +10,8 @@
 #include <vector>
 
 #include "common/log_message.hpp"
+#include "common/value_type.hpp"
 #include "type/column.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

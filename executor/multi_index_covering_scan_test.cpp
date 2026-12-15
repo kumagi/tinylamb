@@ -43,6 +43,7 @@
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
@@ -50,12 +51,12 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/statement.hpp"
 #include "index/index_schema.hpp"
 #include "plan/bitmap_scan_plan.hpp"
 #include "plan/multi_index_covering_scan_plan.hpp"
 #include "plan/plan.hpp"
 #include "query/sql_engine.hpp"
-#include "query/statement.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
@@ -63,7 +64,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

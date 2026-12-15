@@ -14,6 +14,7 @@
 #include "common/constants.hpp"
 #include "common/random_string.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
@@ -27,14 +28,13 @@
 #include "plan/full_scan_plan.hpp"
 #include "plan/implementation_rules.hpp"
 #include "plan/optimizer.hpp"
+#include "plan/query_data.hpp"
 #include "plan/values_plan.hpp"
-#include "query/query_data.hpp"
 #include "table/table.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

@@ -602,6 +602,9 @@ tinylamb_add_layer(tinylamb_expression
         expression/sql_udf.cpp
         expression/proto_schema.cpp
         expression/collation.cpp
+        expression/data_chunk.cpp
+        expression/selection_vector.cpp
+        expression/zone_map.cpp
 
         expression/bytecode.cpp
         expression/jit.cpp
@@ -627,16 +630,14 @@ if(LLVM_FOUND AND TINYLAMB_ENABLE_LLVM_JIT)
     endif()
 endif()
 
-# Layer 8: plan + executor (+ query_data used by the optimizer).
+# Layer 8: plan + executor.
 tinylamb_add_layer(tinylamb_executor
         ALIAS tinylamb::executor
         SOURCES
         executor/full_scan.cpp
         executor/projection.cpp
-        executor/zone_map.cpp
-        executor/query_memory.cpp
-        executor/spill_file.cpp
-        executor/data_chunk.cpp
+        executor/detail/query_memory.cpp
+        executor/detail/spill_file.cpp
         executor/executor_base.cpp
         executor/selection.cpp
         executor/zigzag_join.cpp
@@ -685,7 +686,6 @@ tinylamb_add_layer(tinylamb_executor
         executor/index_only_scan.cpp
         executor/lookup_join.cpp
         executor/late_materialization_join.cpp
-        executor/selection_vector.cpp
         executor/simd_comparison.cpp
         executor/skip_scan_distinct.cpp
         executor/constant_executor.cpp
@@ -729,7 +729,7 @@ tinylamb_add_layer(tinylamb_executor
         plan/plan.cpp
         plan/index_scan_plan.cpp
         plan/bitmap_scan_plan.cpp
-        query/query_data.cpp
+        plan/query_data.cpp
         DEPENDS tinylamb::expression)
 
 # Aggregate target preserving tinylamb::core backward compatibility.

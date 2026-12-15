@@ -11,6 +11,7 @@
 
 #include "common/constants.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/expression.hpp"
 #include "expression/rewrite.hpp"
@@ -18,7 +19,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

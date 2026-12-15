@@ -34,6 +34,7 @@
 #include "common/constants.hpp"
 #include "common/log_message.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -49,10 +50,10 @@
 #include "expression/proto_schema.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/sql_udf.hpp"
+#include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
-#include "query/statement.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/date.hpp"
@@ -60,7 +61,6 @@
 #include "type/schema.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

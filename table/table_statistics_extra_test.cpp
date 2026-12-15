@@ -17,6 +17,7 @@
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "table/table_statistics.hpp"
@@ -25,7 +26,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 #include "type/vector.hpp"
 
 namespace tinylamb {

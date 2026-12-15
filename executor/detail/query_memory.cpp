@@ -1,5 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "executor/query_memory.hpp"
+#include "executor/detail/query_memory.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -10,9 +10,9 @@
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/value_type.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

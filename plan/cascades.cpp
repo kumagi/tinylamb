@@ -27,6 +27,7 @@
 #include "common/log_message.hpp"
 #include "common/platform/process.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
@@ -50,7 +51,6 @@
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::cascades {
 using namespace rule_detail;

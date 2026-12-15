@@ -29,13 +29,14 @@
 #include "common/math_utils.hpp"
 #include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
-#include "executor/data_chunk.hpp"
+#include "common/value_type.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
@@ -46,7 +47,6 @@
 #include "type/date.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 using VT = ValueType;

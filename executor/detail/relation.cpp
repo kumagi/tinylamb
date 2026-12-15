@@ -14,9 +14,9 @@
 #include "common/parallel_work.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/string_util.hpp"
+#include "executor/detail/query_memory.hpp"
+#include "executor/detail/spill_file.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "executor/query_memory.hpp"
-#include "executor/spill_file.hpp"
 
 namespace tinylamb::relational_detail {
 namespace {

@@ -27,17 +27,18 @@
 #include "common/platform/process.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
 #include "executor/detail/planning_heuristics.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/relational_sort_limit.hpp"
 #include "executor/detail/scan_filter.hpp"
+#include "executor/detail/spill_file.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
-#include "executor/query_memory.hpp"
-#include "executor/spill_file.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
@@ -56,7 +57,6 @@
 #include "type/column.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::relational_detail {
 namespace {

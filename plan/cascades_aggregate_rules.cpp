@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/collation.hpp"
@@ -24,7 +25,6 @@
 #include "plan/cascades_rules_internal.hpp"
 #include "type/column_name.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::cascades::rule_detail {
 namespace {

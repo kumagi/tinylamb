@@ -36,6 +36,7 @@
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "common/log_message.hpp"
+#include "common/value_type.hpp"
 #include "gtest/gtest.h"
 #include "type/collation.hpp"
 #include "type/date.hpp"
@@ -45,7 +46,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
-#include "type/value_type.hpp"
 #include "type/vector.hpp"
 
 namespace tinylamb {

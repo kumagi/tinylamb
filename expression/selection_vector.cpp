@@ -1,5 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "executor/selection_vector.hpp"
+#include "expression/selection_vector.hpp"
 
 #include <algorithm>
 #include <bit>

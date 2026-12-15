@@ -44,6 +44,7 @@
 #include "common/query_grant.hpp"
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
@@ -51,7 +52,6 @@
 #include "type/row.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::fuzz {
 namespace {

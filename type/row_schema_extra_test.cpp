@@ -12,13 +12,13 @@
 #include "common/decoder.hpp"
 #include "common/encoder.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/constraint.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

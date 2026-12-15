@@ -25,12 +25,12 @@
 #include "common/platform/endian.hpp"
 #include "common/platform/file_io.hpp"
 #include "common/runtime_filter.hpp"
+#include "common/value_type.hpp"
 #include "page/row_position.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

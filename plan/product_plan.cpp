@@ -9,7 +9,7 @@
 
 #include "common/join_kind.hpp"
 #include "common/memory_budget.hpp"
-#include "executor/hash_join_mode.hpp"
+#include "executor/detail/hash_join_mode.hpp"
 #include "expression/parameter_slot.hpp"
 #include "index/index.hpp"
 #include "table/table.hpp"

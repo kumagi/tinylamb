@@ -9,8 +9,8 @@
 #include <vector>
 
 #include "common/constants.hpp"
-#include "executor/data_chunk.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "index/lsm_index.hpp"
 #include "page/row_position.hpp"

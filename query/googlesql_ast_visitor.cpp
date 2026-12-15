@@ -14,6 +14,7 @@
 #include "common/constants.hpp"
 #include "common/scope_exit.hpp"
 #include "common/set_operation.hpp"
+#include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/collation.hpp"
@@ -32,7 +33,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

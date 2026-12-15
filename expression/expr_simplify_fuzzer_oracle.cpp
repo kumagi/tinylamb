@@ -20,6 +20,7 @@
 
 #include "common/constants.hpp"
 #include "common/platform/random.hpp"
+#include "common/value_type.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
@@ -34,7 +35,6 @@
 #include "type/schema.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

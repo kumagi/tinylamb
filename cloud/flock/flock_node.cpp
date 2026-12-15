@@ -11,8 +11,8 @@
 #include "cloud/flock/flock_proto_util.hpp"
 #include "common/flat_hash_map.hpp"
 #include "common/log_message.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
-#include "executor/query_memory.hpp"
 #include "executor/relational.hpp"
 #include "query/sql_engine.hpp"
 

@@ -19,7 +19,7 @@
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
 #include "executor/detail/expression_eval.hpp"
-#include "executor/query_memory.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "expression/function_call_expression.hpp"
 #include "table/table.hpp"
 #include "transaction/transaction.hpp"

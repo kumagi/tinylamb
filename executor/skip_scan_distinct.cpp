@@ -15,7 +15,7 @@
 #include "common/decoder.hpp"
 #include "common/exception_status.hpp"
 #include "common/status_or.hpp"
-#include "executor/data_chunk.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "index/index.hpp"
 #include "index/index_scan_iterator.hpp"

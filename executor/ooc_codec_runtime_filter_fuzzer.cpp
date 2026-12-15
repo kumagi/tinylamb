@@ -32,8 +32,8 @@
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/spill/spill_store.hpp"
-#include "executor/data_chunk.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
+#include "expression/data_chunk.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
 

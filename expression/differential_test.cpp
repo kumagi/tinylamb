@@ -36,11 +36,12 @@
 
 #include "common/constants.hpp"
 #include "common/platform/process.hpp"
+#include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/data_chunk.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/bytecode.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/rewrite.hpp"
@@ -49,7 +50,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 #include "type/vector.hpp"
 
 namespace tinylamb {

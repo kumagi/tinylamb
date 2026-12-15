@@ -16,6 +16,7 @@
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
@@ -29,10 +30,10 @@
 #include "plan/full_scan_plan.hpp"
 #include "plan/optimizer.hpp"
 #include "plan/projection_plan.hpp"
+#include "plan/query_data.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "query/googlesql_frontend.hpp"
-#include "query/query_data.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -41,7 +42,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

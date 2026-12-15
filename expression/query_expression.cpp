@@ -11,13 +11,13 @@
 #include "common/constants.hpp"
 #include "common/literal_like_pattern.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/evaluation_context.hpp"
 #include "expression/expression.hpp"
 #include "type/collation.hpp"
 #include "type/column_name.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

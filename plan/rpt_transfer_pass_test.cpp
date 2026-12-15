@@ -21,10 +21,11 @@
 #include "common/runtime_filter.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/hash_join_mode.hpp"
 #include "executor/executor_base.hpp"
-#include "executor/hash_join_mode.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
@@ -44,7 +45,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

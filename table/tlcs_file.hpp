@@ -26,10 +26,10 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/file_io.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "table/lstable_bridge.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

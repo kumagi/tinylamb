@@ -1,6 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#ifndef TINYLAMB_QUERY_MEMORY_HPP
-#define TINYLAMB_QUERY_MEMORY_HPP
+#ifndef TINYLAMB_EXECUTOR_DETAIL_QUERY_MEMORY_HPP
+#define TINYLAMB_EXECUTOR_DETAIL_QUERY_MEMORY_HPP
 
 #include <atomic>
 #include <cstddef>
@@ -131,4 +131,4 @@ class QueryMemoryCharge {
 
 }  // namespace tinylamb
 
-#endif  // TINYLAMB_QUERY_MEMORY_HPP
+#endif  // TINYLAMB_EXECUTOR_DETAIL_QUERY_MEMORY_HPP

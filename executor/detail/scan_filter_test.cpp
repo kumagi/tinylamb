@@ -18,6 +18,7 @@
 #include "common/runtime_filter.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "executor/detail/join_driver_filter.hpp"
 #include "executor/detail/relation.hpp"
@@ -28,15 +29,14 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/query_expression.hpp"
+#include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
-#include "query/statement.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

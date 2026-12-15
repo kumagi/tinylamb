@@ -6,12 +6,12 @@
 #include <unordered_set>
 #include <utility>
 
+#include "common/value_type.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/expression.hpp"
 #include "type/column.hpp"
 #include "type/constraint.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

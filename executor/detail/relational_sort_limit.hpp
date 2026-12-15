@@ -13,15 +13,15 @@
 #include <vector>
 
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
+#include "executor/detail/spill_file.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "executor/query_memory.hpp"
-#include "executor/spill_file.hpp"
 #include "expression/bytecode.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/schema.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 class SelectStatement;

@@ -4,9 +4,9 @@
 
 #include "common/constants.hpp"
 #include "common/runtime_filter.hpp"
+#include "common/value_type.hpp"
 #include "page/row_position.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 struct Row;

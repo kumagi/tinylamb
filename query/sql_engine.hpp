@@ -16,11 +16,11 @@
 #include <vector>
 
 #include "common/status_or.hpp"
-#include "executor/data_chunk.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/data_chunk.hpp"
 #include "plan/plan.hpp"
-#include "query/query_data.hpp"
+#include "plan/query_data.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"

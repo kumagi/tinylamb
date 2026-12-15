@@ -23,9 +23,9 @@
 #include "common/decoder.hpp"
 #include "common/log_message.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "gtest/gtest.h"
 #include "type/type.hpp"
-#include "type/value_type.hpp"
 #include "value.hpp"
 
 namespace tinylamb {

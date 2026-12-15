@@ -40,10 +40,10 @@
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/plan.hpp"
-#include "query/statement.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
 

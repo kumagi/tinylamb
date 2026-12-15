@@ -26,6 +26,7 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/serdes.hpp"
+#include "common/value_type.hpp"
 #include "page/page.hpp"
 #include "page/page_manager.hpp"
 #include "page/page_ref.hpp"
@@ -41,7 +42,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

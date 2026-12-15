@@ -1,6 +1,6 @@
 /** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#ifndef TINYLAMB_QUERY_STATEMENT_HPP
-#define TINYLAMB_QUERY_STATEMENT_HPP
+#ifndef TINYLAMB_EXPRESSION_STATEMENT_HPP
+#define TINYLAMB_EXPRESSION_STATEMENT_HPP
 
 #include <algorithm>
 #include <array>
@@ -1376,4 +1376,4 @@ class DeleteStatement : public Statement {
 
 }  // namespace tinylamb
 
-#endif  // TINYLAMB_QUERY_STATEMENT_HPP
+#endif  // TINYLAMB_EXPRESSION_STATEMENT_HPP

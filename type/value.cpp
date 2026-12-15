@@ -31,11 +31,11 @@
 #include "common/platform/endian.hpp"
 #include "common/serdes.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "type/collation.hpp"
 #include "type/date.hpp"
 #include "type/interval.hpp"
 #include "type/out_of_line_ref.hpp"
-#include "type/value_type.hpp"
 #include "type/vector.hpp"
 
 namespace tinylamb {

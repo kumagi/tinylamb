@@ -15,10 +15,11 @@
 #include "common/constants.hpp"
 #include "common/hash.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/data_chunk.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "page/row_position.hpp"
 #include "transaction/transaction.hpp"
@@ -27,7 +28,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

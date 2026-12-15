@@ -1,5 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "executor/query_memory.hpp"
+#include "executor/detail/query_memory.hpp"
 
 #include <atomic>
 #include <cstdlib>

@@ -13,7 +13,7 @@
 
 #include "common/constants.hpp"
 #include "common/status_or.hpp"
-#include "executor/data_chunk.hpp"
+#include "common/value_type.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/simd_comparison.hpp"
 #include "executor_base.hpp"
@@ -21,6 +21,7 @@
 #include "expression/bytecode.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/rewrite.hpp"
@@ -28,7 +29,6 @@
 #include "transaction/transaction.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

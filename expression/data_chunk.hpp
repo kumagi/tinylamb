@@ -1,6 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#ifndef TINYLAMB_EXECUTOR_DATA_CHUNK_HPP
-#define TINYLAMB_EXECUTOR_DATA_CHUNK_HPP
+#ifndef TINYLAMB_EXPRESSION_DATA_CHUNK_HPP
+#define TINYLAMB_EXPRESSION_DATA_CHUNK_HPP
 
 #include <cassert>
 #include <cstddef>
@@ -10,13 +10,13 @@
 #include <vector>
 
 #include "common/log_message.hpp"
-#include "executor/zone_map.hpp"
+#include "common/value_type.hpp"
+#include "expression/zone_map.hpp"
 #include "page/row_position.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 
@@ -350,4 +350,4 @@ class DataChunk {
 
 }  // namespace tinylamb
 
-#endif  // TINYLAMB_EXECUTOR_DATA_CHUNK_HPP
+#endif  // TINYLAMB_EXPRESSION_DATA_CHUNK_HPP

@@ -1,6 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#ifndef TINYLAMB_SPILL_FILE_HPP
-#define TINYLAMB_SPILL_FILE_HPP
+#ifndef TINYLAMB_EXECUTOR_DETAIL_SPILL_FILE_HPP
+#define TINYLAMB_EXECUTOR_DETAIL_SPILL_FILE_HPP
 
 #include <concepts>
 #include <cstdint>
@@ -185,4 +185,4 @@ class SpillFile {
 
 }  // namespace tinylamb
 
-#endif  // TINYLAMB_SPILL_FILE_HPP
+#endif  // TINYLAMB_EXECUTOR_DETAIL_SPILL_FILE_HPP

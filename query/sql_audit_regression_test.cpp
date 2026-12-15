@@ -15,7 +15,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/explain_format.hpp"
-#include "executor/query_memory.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/unnest.hpp"
 #include "executor/values.hpp"
 #include "expression/expression.hpp"

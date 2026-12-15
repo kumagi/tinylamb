@@ -12,8 +12,9 @@
 #include <vector>
 
 #include "common/platform/process.hpp"
-#include "executor/hash_join_mode.hpp"
-#include "executor/query_memory.hpp"
+#include "common/value_type.hpp"
+#include "executor/detail/hash_join_mode.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -26,7 +27,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

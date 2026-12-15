@@ -22,7 +22,7 @@
 #include "common/constants.hpp"
 #include "common/platform/endian.hpp"
 #include "common/platform/process.hpp"
-#include "executor/selection_vector.hpp"
+#include "expression/selection_vector.hpp"
 
 namespace tinylamb {
 

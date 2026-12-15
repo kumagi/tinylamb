@@ -22,7 +22,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
-#include "query/statement.hpp"
+#include "expression/statement.hpp"
 #include "transaction/transaction.hpp"
 
 namespace tinylamb::relational_detail {

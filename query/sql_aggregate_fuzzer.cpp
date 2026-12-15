@@ -25,7 +25,7 @@
 #include "common/status_or.hpp"
 #include "common/unwind_guard.hpp"
 #include "database/database.hpp"
-#include "executor/query_memory.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "query/scoped_db_fuzzer_util.hpp"
 #include "query/sql_engine.hpp"
 #include "type/row.hpp"

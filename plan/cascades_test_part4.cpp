@@ -5,7 +5,7 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/hash_join_mode.hpp"
+#include "executor/detail/hash_join_mode.hpp"
 #include "expression/parameter_slot.hpp"
 #include "index/index.hpp"
 #include "plan/cascades_rules_internal.hpp"

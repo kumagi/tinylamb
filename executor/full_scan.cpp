@@ -12,9 +12,9 @@
 #include <utility>
 
 #include "common/platform/process.hpp"
-#include "executor/data_chunk.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/function_call_expression.hpp"
 #include "table/full_scan_iterator.hpp"
 #include "table/table.hpp"

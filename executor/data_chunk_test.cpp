@@ -1,5 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "executor/data_chunk.hpp"
+#include "expression/data_chunk.hpp"
 
 #include <array>
 #include <chrono>
@@ -13,22 +13,22 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/value_type.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/selection.hpp"
-#include "executor/selection_vector.hpp"
 #include "executor/simd_comparison.hpp"
-#include "executor/zone_map.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/selection_vector.hpp"
 #include "expression/unary_expression.hpp"
+#include "expression/zone_map.hpp"
 #include "gtest/gtest.h"
 #include "table/lstable_bridge.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

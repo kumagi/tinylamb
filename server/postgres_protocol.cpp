@@ -24,11 +24,11 @@
 
 #include "common/log_message.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "server/sql_scanner.hpp"
 #include "type/date.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 #include "type/vector.hpp"
 
 namespace tinylamb::pgwire {

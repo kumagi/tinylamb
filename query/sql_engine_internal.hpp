@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/foreign_key.hpp"
 #include "expression/expression.hpp"
@@ -21,7 +22,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

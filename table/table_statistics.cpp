@@ -32,6 +32,7 @@
 #include "common/platform/random.hpp"
 #include "common/string_util.hpp"
 #include "common/sublime_sketch.hpp"
+#include "common/value_type.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -48,7 +49,6 @@
 #include "type/row.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 #include "type/vector.hpp"
 
 namespace tinylamb {

@@ -15,10 +15,10 @@
 #include <vector>
 
 #include "common/status_or.hpp"
-#include "executor/data_chunk.hpp"
+#include "common/value_type.hpp"
+#include "expression/data_chunk.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::pgwire {
 

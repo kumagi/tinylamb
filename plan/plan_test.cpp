@@ -37,12 +37,13 @@
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "distinct_plan.hpp"
+#include "executor/detail/hash_join_mode.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/executor_base.hpp"
-#include "executor/hash_join_mode.hpp"
-#include "executor/query_memory.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/proto_schema.hpp"
@@ -68,7 +69,6 @@
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 #include "values_plan.hpp"
 
 namespace tinylamb {

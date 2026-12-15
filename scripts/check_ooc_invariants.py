@@ -86,7 +86,7 @@ BUDGET_VOCAB = re.compile(
 DEFAULT_ALLOWLIST = {
     ("common/memory_budget.hpp", "forced_reserve"): 2,
     ("common/memory_budget.cpp", "forced_reserve"): 4,
-    ("executor/query_memory.cpp", "charge_add"): 1,
+    ("executor/detail/query_memory.cpp", "charge_add"): 1,
     ("query/sql_engine.hpp", "collect"): 1,  # declaration: std::vector<Row> Collect();
     ("query/sql_engine.cpp", "collect"): 1,  # definition: QueryResult::Collect()
     ("executor/detail/ooc/chunk_codec.cpp", "grant_blind_rows"): 1,  # local DataChunk sub in codec splitter

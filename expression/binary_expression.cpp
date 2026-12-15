@@ -19,6 +19,7 @@
 
 #include "common/literal_like_pattern.hpp"
 #include "common/platform/time_format.hpp"
+#include "common/value_type.hpp"
 #include "expression/collation.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
@@ -29,7 +30,6 @@
 #include "type/schema.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

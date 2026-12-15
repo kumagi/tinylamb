@@ -11,7 +11,7 @@
 
 #include "common/string_util.hpp"
 #include "expression/column_value.hpp"
-#include "query/statement.hpp"
+#include "expression/statement.hpp"
 
 namespace tinylamb {
 

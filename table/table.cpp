@@ -38,6 +38,7 @@
 #include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "full_scan_iterator.hpp"
 #include "index/index_scan_iterator.hpp"
 #include "index/index_schema.hpp"
@@ -54,7 +55,6 @@
 #include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 #include "type/vector.hpp"
 
 namespace tinylamb {

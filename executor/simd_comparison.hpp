@@ -6,8 +6,8 @@
 #include <cstdint>
 #include <string_view>
 
-#include "executor/selection_vector.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/selection_vector.hpp"
 
 namespace tinylamb {
 

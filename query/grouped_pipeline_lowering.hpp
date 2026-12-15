@@ -11,8 +11,8 @@
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "expression/expression.hpp"
+#include "expression/statement.hpp"
 #include "plan/plan.hpp"
-#include "query/statement.hpp"
 
 namespace tinylamb {
 

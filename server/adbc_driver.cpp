@@ -22,9 +22,10 @@
 #include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/data_chunk.hpp"
+#include "expression/data_chunk.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
@@ -32,7 +33,6 @@
 #include "server/select_result_names.hpp"
 #include "server/sql_scanner.hpp"
 #include "type/column.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

@@ -18,8 +18,8 @@
 #include "common/platform/endian.hpp"
 #include "common/serdes.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "type/numeric.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 class Encoder;

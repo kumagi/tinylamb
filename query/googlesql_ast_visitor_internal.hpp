@@ -21,9 +21,9 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "query/googlesql_ast.hpp"
-#include "query/statement.hpp"
 
 namespace tinylamb::ast_visitor_detail {
 

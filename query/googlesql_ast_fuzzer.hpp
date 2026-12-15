@@ -9,9 +9,9 @@
 #include <string_view>
 
 #include "common/log_message.hpp"
+#include "expression/statement.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
-#include "query/statement.hpp"
 
 namespace tinylamb {
 

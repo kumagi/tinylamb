@@ -17,7 +17,7 @@
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/work_table_index.hpp"
 #include "expression/rewrite.hpp"
-#include "query/statement.hpp"
+#include "expression/statement.hpp"
 
 namespace tinylamb {
 namespace {

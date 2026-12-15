@@ -19,7 +19,8 @@
 #include "common/platform/process.hpp"
 #include "common/platform/time_zone.hpp"
 #include "common/test_util.hpp"
-#include "executor/data_chunk.hpp"
+#include "common/value_type.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/parameter_slot.hpp"
@@ -27,7 +28,6 @@
 #include "type/collation.hpp"
 #include "type/date.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

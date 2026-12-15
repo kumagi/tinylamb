@@ -6,8 +6,8 @@
 #include <optional>
 #include <vector>
 
+#include "executor/detail/spill_file.hpp"
 #include "executor/executor_base.hpp"
-#include "executor/spill_file.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 

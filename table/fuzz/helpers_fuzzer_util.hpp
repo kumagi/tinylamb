@@ -23,11 +23,11 @@
 #include <utility>
 #include <vector>
 
+#include "common/value_type.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/constraint.hpp"
 #include "type/schema.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::fuzz {
 

@@ -1,6 +1,6 @@
 /** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#ifndef TINYLAMB_TYPE_VALUE_TYPE_HPP
-#define TINYLAMB_TYPE_VALUE_TYPE_HPP
+#ifndef TINYLAMB_COMMON_VALUE_TYPE_HPP
+#define TINYLAMB_COMMON_VALUE_TYPE_HPP
 
 #include <array>
 #include <cstddef>
@@ -72,4 +72,4 @@ class std::hash<tinylamb::ValueType> {
   }
 };
 
-#endif  // TINYLAMB_TYPE_VALUE_TYPE_HPP
+#endif  // TINYLAMB_COMMON_VALUE_TYPE_HPP

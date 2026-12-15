@@ -16,7 +16,7 @@
 #include "cloud/flock/flock_proto_util.hpp"
 #include "cloud/flock/flock_tls.hpp"
 #include "database/database.hpp"
-#include "executor/query_memory.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "query/sql_engine.hpp"
 #include "type/date.hpp"
 

@@ -3,9 +3,9 @@
 
 #include "common/platform/process.hpp"
 #include "common/test_util.hpp"
+#include "expression/statement.hpp"
 #include "plan/cascades_test.hpp"
 #include "plan/values_plan.hpp"
-#include "query/statement.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb::cascades {
@@ -1172,8 +1172,8 @@ TEST(CascadesTest, PushSelectionThroughWindowOnPartitionColumns) {
       LogicalExpression{
           .operation = LogicalOperator::kWindow,
           .children = {scan},
-          .target_list = {NamedExpression(
-              "rn", ColumnValueExp(ColumnName("t1", "id")))},
+          .target_list = {
+              NamedExpression("rn", ColumnValueExp(ColumnName("t1", "id")))},
           .partition_by = {ColumnValueExp(ColumnName("t1", "part_col"))}});
 
   const GroupId sel_group = memo.EnsureDerivedGroup({"t1"}, "sel_win");
@@ -1576,8 +1576,8 @@ TEST(CascadesTest, MergeAdjacentWindows) {
       LogicalExpression{
           .operation = LogicalOperator::kWindow,
           .children = {scan},
-          .target_list = {NamedExpression(
-              "w1", ColumnValueExp(ColumnName("t", "v1")))},
+          .target_list = {
+              NamedExpression("w1", ColumnValueExp(ColumnName("t", "v1")))},
           .sort_ascending = {true},
           .sort_nulls_first = {false},
           .partition_by = {ColumnValueExp(ColumnName("t", "dept"))}});
@@ -1588,8 +1588,8 @@ TEST(CascadesTest, MergeAdjacentWindows) {
       LogicalExpression{
           .operation = LogicalOperator::kWindow,
           .children = {inner_win},
-          .target_list = {NamedExpression(
-              "w2", ColumnValueExp(ColumnName("t", "v2")))},
+          .target_list = {
+              NamedExpression("w2", ColumnValueExp(ColumnName("t", "v2")))},
           .sort_ascending = {true},
           .sort_nulls_first = {false},
           .partition_by = {ColumnValueExp(ColumnName("t", "dept"))}});
@@ -2355,10 +2355,9 @@ TEST(CascadesTest, TopNPushThroughProvenOneToOneJoinSkipsNonLocalKeys) {
       LogicalExpression{
           .operation = LogicalOperator::kTopN,
           .children = {join},
-          .target_list = {NamedExpression(
-                              "", ColumnValueExp(ColumnName("fact", "id"))),
-                          NamedExpression(
-                              "", ColumnValueExp(ColumnName("dim", "val")))},
+          .target_list = {
+              NamedExpression("", ColumnValueExp(ColumnName("fact", "id"))),
+              NamedExpression("", ColumnValueExp(ColumnName("dim", "val")))},
           .sort_ascending = {true, true},
           .sort_nulls_first = {std::nullopt, std::nullopt},
           .limit_count = 5,

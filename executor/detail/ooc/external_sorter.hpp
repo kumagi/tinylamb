@@ -13,7 +13,7 @@
 #include "common/query_grant.hpp"
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
-#include "executor/data_chunk.hpp"
+#include "expression/data_chunk.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/row_block_codec.hpp"

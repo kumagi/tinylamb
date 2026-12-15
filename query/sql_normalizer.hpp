@@ -21,9 +21,9 @@
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/statement.hpp"
+#include "plan/query_data.hpp"
 #include "query/join_reduction.hpp"
-#include "query/query_data.hpp"
-#include "query/statement.hpp"
 #include "type/schema.hpp"
 
 namespace tinylamb {

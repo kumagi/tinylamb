@@ -23,11 +23,11 @@
 #include "common/runtime_filter.hpp"
 #include "common/status_or.hpp"
 #include "executor/detail/flat_int_key_map.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
-#include "executor/query_memory.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/query_expression.hpp"
-#include "query/statement.hpp"
+#include "expression/statement.hpp"
 #include "type/column_name.hpp"
 #include "type/value.hpp"
 

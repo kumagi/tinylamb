@@ -1,6 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#ifndef TINYLAMB_EXECUTOR_ZONE_MAP_HPP
-#define TINYLAMB_EXECUTOR_ZONE_MAP_HPP
+#ifndef TINYLAMB_EXPRESSION_ZONE_MAP_HPP
+#define TINYLAMB_EXPRESSION_ZONE_MAP_HPP
 
 #include <cstddef>
 #include <cstdint>
@@ -70,4 +70,4 @@ class ZoneMap {
 
 }  // namespace tinylamb
 
-#endif  // TINYLAMB_EXECUTOR_ZONE_MAP_HPP
+#endif  // TINYLAMB_EXPRESSION_ZONE_MAP_HPP

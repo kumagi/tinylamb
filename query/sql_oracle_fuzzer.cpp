@@ -29,7 +29,7 @@
 #include "common/random_string.hpp"
 #include "common/status_or.hpp"
 #include "database/database.hpp"
-#include "executor/query_memory.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "query/scoped_db_fuzzer_util.hpp"
 #include "query/sql_engine.hpp"
 #include "query/sql_oracle_fuzzer_checks.hpp"

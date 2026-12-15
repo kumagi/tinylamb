@@ -14,11 +14,11 @@
 #include <string>
 #include <vector>
 
-#include "executor/data_chunk.hpp"
+#include "common/value_type.hpp"
+#include "expression/data_chunk.hpp"
 #include "gtest/gtest.h"
 #include "type/row.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::pgwire {
 namespace {

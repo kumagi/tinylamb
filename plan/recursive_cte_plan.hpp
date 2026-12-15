@@ -8,8 +8,8 @@
 #include <string>
 #include <utility>
 
+#include "expression/statement.hpp"
 #include "plan/plan.hpp"
-#include "query/statement.hpp"
 #include "table/table_statistics.hpp"
 #include "type/schema.hpp"
 

@@ -1,5 +1,5 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "executor/zone_map.hpp"
+#include "expression/zone_map.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -8,10 +8,10 @@
 #include <string_view>
 
 #include "common/constants.hpp"
+#include "common/value_type.hpp"
 #include "expression/binary_expression.hpp"
 #include "type/collation.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

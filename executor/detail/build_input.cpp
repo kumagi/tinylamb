@@ -27,6 +27,7 @@
 #include "common/runtime_filter.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/build_input_internal.hpp"
 #include "executor/detail/expression_eval.hpp"
@@ -46,7 +47,7 @@
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
-#include "query/statement.hpp"
+#include "expression/statement.hpp"
 #include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -56,7 +57,6 @@
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::relational_detail {
 namespace {

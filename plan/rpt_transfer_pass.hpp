@@ -7,9 +7,9 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/value_type.hpp"
 #include "executor/detail/rpt_transfer_graph.hpp"
 #include "plan/plan.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

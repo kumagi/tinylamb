@@ -9,7 +9,7 @@
 #include "database/transaction_context.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "query/statement.hpp"
+#include "expression/statement.hpp"
 #include "type/schema.hpp"
 
 namespace tinylamb::relational_detail {

@@ -27,8 +27,8 @@
 #include "expression/named_expression.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/sql_udf.hpp"
+#include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
-#include "query/statement.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 

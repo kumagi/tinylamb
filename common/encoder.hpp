@@ -14,7 +14,7 @@
 
 #include "common/constants.hpp"
 #include "common/status_or.hpp"
-#include "type/value_type.hpp"
+#include "common/value_type.hpp"
 
 namespace tinylamb {
 

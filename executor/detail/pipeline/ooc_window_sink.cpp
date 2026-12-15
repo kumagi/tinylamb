@@ -29,8 +29,8 @@
 #include "common/scope_exit.hpp"
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/data_chunk.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
@@ -45,6 +45,7 @@
 #include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/interval_expression.hpp"
 #include "expression/unary_expression.hpp"
@@ -59,7 +60,6 @@
 #include "type/schema.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

@@ -9,7 +9,7 @@
 #include <span>
 #include <vector>
 
-#include "type/value_type.hpp"
+#include "common/value_type.hpp"
 
 namespace tinylamb {
 

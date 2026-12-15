@@ -11,11 +11,11 @@
 #include <string_view>
 #include <vector>
 
-#include "executor/selection_vector.hpp"
 #include "executor_base.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
+#include "expression/selection_vector.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 

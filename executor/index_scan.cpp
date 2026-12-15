@@ -17,10 +17,10 @@
 
 #include "common/platform/process.hpp"
 #include "common/status_or.hpp"
-#include "executor/data_chunk.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "expression/rewrite.hpp"
 #include "index/index.hpp"

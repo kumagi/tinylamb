@@ -27,6 +27,7 @@
 
 #include "common/digest.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "expression/expression.hpp"
 #include "expression/json_text.hpp"
 #include "expression/proto_schema.hpp"
@@ -38,7 +39,6 @@
 #include "type/schema.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 #include "type/vector.hpp"
 
 namespace tinylamb {

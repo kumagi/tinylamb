@@ -20,11 +20,11 @@
 
 #include "common/digest.hpp"
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "expression/json_doc.hpp"
 #include "expression/proto_schema.hpp"
 #include "type/date.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

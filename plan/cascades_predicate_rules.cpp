@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/string_util.hpp"
+#include "common/value_type.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -33,7 +34,6 @@
 #include "type/column.hpp"
 #include "type/column_name.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::cascades::rule_detail {
 // Keep larger constant UNNESTs on the lazy runtime path to avoid memo bloat.

@@ -1,7 +1,7 @@
 /** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
-#ifndef TINYLAMB_QUERY_DATA_HPP
-#define TINYLAMB_QUERY_DATA_HPP
+#ifndef TINYLAMB_PLAN_QUERY_DATA_HPP
+#define TINYLAMB_PLAN_QUERY_DATA_HPP
 
 #include <memory>
 #include <optional>
@@ -15,7 +15,7 @@
 #include "common/constants.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
-#include "query/statement.hpp"
+#include "expression/statement.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 
@@ -194,4 +194,4 @@ void UnregisterProtoValueTable(uint64_t catalog_instance_id,
 
 }  // namespace tinylamb
 
-#endif  // TINYLAMB_QUERY_DATA_HPP
+#endif  // TINYLAMB_PLAN_QUERY_DATA_HPP

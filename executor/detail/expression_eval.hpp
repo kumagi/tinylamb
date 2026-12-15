@@ -21,7 +21,7 @@
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
-#include "query/statement.hpp"
+#include "expression/statement.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"

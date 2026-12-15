@@ -8,13 +8,13 @@
 #include <string>
 #include <unordered_set>
 
+#include "common/value_type.hpp"
 #include "expression/expression.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

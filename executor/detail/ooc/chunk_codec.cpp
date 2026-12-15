@@ -12,11 +12,11 @@
 
 #include "common/hash.hpp"
 #include "common/platform/process.hpp"
+#include "common/value_type.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "transaction/transaction.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

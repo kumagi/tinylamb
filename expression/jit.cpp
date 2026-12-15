@@ -30,11 +30,11 @@
 #include "common/log_message.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
+#include "common/value_type.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/jit_runtime.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 #ifdef TINYLAMB_HAS_LLVM
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wcpp"

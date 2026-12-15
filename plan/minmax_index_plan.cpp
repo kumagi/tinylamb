@@ -7,12 +7,12 @@
 #include <utility>
 
 #include "common/constants.hpp"
+#include "common/value_type.hpp"
 #include "expression/named_expression.hpp"
 #include "plan/plan.hpp"
 #include "type/column.hpp"
 #include "type/type.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 

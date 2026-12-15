@@ -29,10 +29,10 @@
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/proto_schema.hpp"
+#include "expression/statement.hpp"
 #include "index/index_schema.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
-#include "query/statement.hpp"
 #include "type/date.hpp"
 #include "type/row.hpp"
 #endif

@@ -9,8 +9,8 @@
 
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
+#include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
-#include "query/statement.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"

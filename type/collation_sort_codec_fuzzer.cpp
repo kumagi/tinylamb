@@ -29,11 +29,11 @@
 #include <vector>
 
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb::fuzz {
 namespace {

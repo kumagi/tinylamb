@@ -14,8 +14,8 @@
 
 #include "common/exc_shim.hpp"
 #include "common/status_or.hpp"
-#include "executor/query_memory.hpp"
-#include "executor/spill_file.hpp"
+#include "executor/detail/query_memory.hpp"
+#include "executor/detail/spill_file.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"

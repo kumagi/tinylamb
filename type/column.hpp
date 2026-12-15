@@ -10,9 +10,9 @@
 #include <vector>
 
 #include "common/status_or.hpp"
+#include "common/value_type.hpp"
 #include "type/column_name.hpp"
 #include "type/constraint.hpp"
-#include "value_type.hpp"
 
 namespace tinylamb {
 class Encoder;

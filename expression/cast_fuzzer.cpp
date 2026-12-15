@@ -15,13 +15,13 @@
 #include <cstdint>
 #include <string>
 
+#include "common/value_type.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
-#include "type/value_type.hpp"
 
 namespace tinylamb {
 namespace {

@@ -17,8 +17,8 @@
 #include "expression/column_value.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/statement.hpp"
 #include "query/googlesql_ast_visitor.hpp"
-#include "query/statement.hpp"
 #include "type/vector.hpp"
 
 namespace tinylamb {

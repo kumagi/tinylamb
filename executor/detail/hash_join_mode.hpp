@@ -1,13 +1,13 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#ifndef TINYLAMB_HASH_JOIN_MODE_HPP
-#define TINYLAMB_HASH_JOIN_MODE_HPP
+#ifndef TINYLAMB_EXECUTOR_DETAIL_HASH_JOIN_MODE_HPP
+#define TINYLAMB_EXECUTOR_DETAIL_HASH_JOIN_MODE_HPP
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
 #include "common/memory_budget.hpp"
-#include "executor/query_memory.hpp"
+#include "executor/detail/query_memory.hpp"
 
 namespace tinylamb {
 
@@ -60,4 +60,4 @@ inline constexpr size_t kHashJoinRowBytesEstimate = 128;
 
 }  // namespace tinylamb
 
-#endif  // TINYLAMB_HASH_JOIN_MODE_HPP
+#endif  // TINYLAMB_EXECUTOR_DETAIL_HASH_JOIN_MODE_HPP
