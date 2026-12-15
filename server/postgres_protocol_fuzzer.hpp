@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-#include "common/byte_stream.hpp"
+#include "common/byte_stream_fuzzer_util.hpp"
 #include "common/log_message.hpp"
 #include "server/postgres_protocol.hpp"
 

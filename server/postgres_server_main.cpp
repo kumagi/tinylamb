@@ -132,39 +132,31 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::string database_path;
-  tinylamb::PostgresServerOptions options;
-  bool max_connections_from_cli = false;
-  if (const auto env_pw = NonEmptyEnv("TINYLAMB_SERVER_PASSWORD");
-      !env_pw.empty()) {
-    options.password = std::string(env_pw);
+  tinylamb::PostgresServerOptions opts;
+  bool max_conn_from_cli = false;
+  if (const auto pw = NonEmptyEnv("TINYLAMB_SERVER_PASSWORD"); !pw.empty()) {
+    opts.password = std::string(pw);
   }
-  if (const auto env_auth = NonEmptyEnv("TINYLAMB_AUTH_METHOD");
-      !env_auth.empty()) {
-    if (!ParseAuthMethodValue(env_auth, &options.auth_method)) {
+  if (const auto auth = NonEmptyEnv("TINYLAMB_AUTH_METHOD"); !auth.empty()) {
+    if (!ParseAuthMethodValue(auth, &opts.auth_method)) {
       std::cerr << "invalid TINYLAMB_AUTH_METHOD (expected cleartext or "
                    "scram-sha-256)\n";
       return 2;
     }
-  } else if (!options.password.empty()) {
-    options.auth_method = tinylamb::PostgresAuthMethod::kScramSha256;
+  } else if (!opts.password.empty()) {
+    opts.auth_method = tinylamb::PostgresAuthMethod::kScramSha256;
   }
-  if (const auto env_cert = NonEmptyEnv("TINYLAMB_SSL_CERT_FILE");
-      !env_cert.empty()) {
-    options.tls_cert_path = std::string(env_cert);
-  }
-  if (const auto env_key = NonEmptyEnv("TINYLAMB_SSL_KEY_FILE");
-      !env_key.empty()) {
-    options.tls_key_path = std::string(env_key);
-  }
+  opts.tls_cert_path = std::string(NonEmptyEnv("TINYLAMB_SSL_CERT_FILE"));
+  opts.tls_key_path = std::string(NonEmptyEnv("TINYLAMB_SSL_KEY_FILE"));
 
-  bool end_of_options = false;
+  bool end_opts = false;
   for (int i = 1; i < argc; ++i) {
-    const std::string_view argument(argv[i]);
-    if (!end_of_options && argument == "--") {
-      end_of_options = true;
+    const std::string_view arg(argv[i]);
+    if (!end_opts && arg == "--") {
+      end_opts = true;
       continue;
     }
-    if (!end_of_options && (argument == "--help" || argument == "-h")) {
+    if (!end_opts && (arg == "--help" || arg == "-h")) {
       Usage(std::cout);
       std::cout.flush();
       if (!std::cout.good()) {
@@ -173,120 +165,111 @@ int main(int argc, char** argv) {
       }
       return 0;
     }
-    std::string_view opt_name = argument;
-    std::string_view inline_value;
-    bool has_inline_value = false;
-    if (!end_of_options && argument.starts_with("--")) {
-      if (const size_t eq = argument.find('='); eq != std::string_view::npos) {
-        opt_name = argument.substr(0, eq);
-        inline_value = argument.substr(eq + 1);
-        has_inline_value = true;
+    std::string_view opt = arg, inline_val;
+    bool has_inline = false;
+    if (!end_opts && arg.starts_with("--")) {
+      if (const size_t eq = arg.find('='); eq != std::string_view::npos) {
+        opt = arg.substr(0, eq);
+        inline_val = arg.substr(eq + 1);
+        has_inline = true;
       }
     }
-    auto take_value = [&](std::string_view* out) -> bool {
-      if (has_inline_value) {
-        *out = inline_value;
+    auto take_val = [&](std::string_view* out) -> bool {
+      if (has_inline) {
+        *out = inline_val;
         return true;
       }
       if (i + 1 < argc) {
         *out = argv[++i];
         return true;
       }
-      std::cerr << "missing value for " << opt_name << '\n';
+      std::cerr << "missing value for " << opt << '\n';
       Usage(std::cerr);
       return false;
     };
-    auto parse_uint_opt = [&](unsigned long min_v, unsigned long max_v,
-                              const char* err, unsigned long* out) -> bool {
+    auto take_uint = [&](unsigned long lo, unsigned long hi, const char* err,
+                         unsigned long* out) -> bool {
       std::string_view val;
-      if (!take_value(&val)) {
+      if (!take_val(&val)) {
         return false;
       }
-      if (!ParseBoundedUnsigned(val, min_v, max_v, out)) {
+      if (!ParseBoundedUnsigned(val, lo, hi, out)) {
         std::cerr << err << '\n';
         return false;
       }
       return true;
     };
 
-    if (!end_of_options && opt_name == "--host") {
-      std::string_view val;
-      if (!take_value(&val)) {
+    unsigned long n = 0;
+    std::string_view val;
+    if (!end_opts && opt == "--host") {
+      if (!take_val(&val)) {
         return 2;
       }
-      options.listen_address = std::string(val);
-    } else if (!end_of_options && opt_name == "--port") {
-      unsigned long port = 0;
-      if (!parse_uint_opt(0, std::numeric_limits<uint16_t>::max(),
-                          "invalid port", &port)) {
+      opts.listen_address = std::string(val);
+    } else if (!end_opts && opt == "--port") {
+      if (!take_uint(0, std::numeric_limits<uint16_t>::max(), "invalid port",
+                     &n)) {
         return 2;
       }
-      options.port = static_cast<uint16_t>(port);
-    } else if (!end_of_options && opt_name == "--read-workers") {
-      unsigned long workers = 0;
-      if (!parse_uint_opt(0, 1024, "invalid read worker count", &workers)) {
+      opts.port = static_cast<uint16_t>(n);
+    } else if (!end_opts && opt == "--read-workers") {
+      if (!take_uint(0, 1024, "invalid read worker count", &n)) {
         return 2;
       }
-      options.read_worker_threads = static_cast<size_t>(workers);
-    } else if (!end_of_options && opt_name == "--max-connections") {
-      unsigned long connections = 0;
-      if (!parse_uint_opt(1, 65536, "invalid max connection count",
-                          &connections)) {
+      opts.read_worker_threads = static_cast<size_t>(n);
+    } else if (!end_opts && opt == "--max-connections") {
+      if (!take_uint(1, 65536, "invalid max connection count", &n)) {
         return 2;
       }
-      options.max_connections = static_cast<size_t>(connections);
-      max_connections_from_cli = true;
-    } else if (!end_of_options && opt_name == "--idle-timeout") {
-      unsigned long seconds = 0;
-      if (!parse_uint_opt(0, 86400UL * 30UL,
-                          "invalid idle timeout (expected 0..2592000 seconds)",
-                          &seconds)) {
+      opts.max_connections = static_cast<size_t>(n);
+      max_conn_from_cli = true;
+    } else if (!end_opts && opt == "--idle-timeout") {
+      if (!take_uint(0, 86400UL * 30UL,
+                     "invalid idle timeout (expected 0..2592000 seconds)",
+                     &n)) {
         return 2;
       }
-      options.idle_timeout = std::chrono::seconds(seconds);
-    } else if (!end_of_options && opt_name == "--auth-method") {
-      std::string_view val;
-      if (!take_value(&val)) {
+      opts.idle_timeout = std::chrono::seconds(n);
+    } else if (!end_opts && opt == "--auth-method") {
+      if (!take_val(&val)) {
         return 2;
       }
-      if (!ParseAuthMethodValue(val, &options.auth_method)) {
+      if (!ParseAuthMethodValue(val, &opts.auth_method)) {
         std::cerr << "invalid auth method (expected cleartext or "
                      "scram-sha-256)\n";
         return 2;
       }
-    } else if (!end_of_options &&
-               (opt_name == "--ssl-cert" || opt_name == "--ssl-key")) {
-      std::string_view val;
-      if (!take_value(&val)) {
+    } else if (!end_opts && (opt == "--ssl-cert" || opt == "--ssl-key")) {
+      if (!take_val(&val)) {
         return 2;
       }
       if (val.empty()) {
-        std::cerr << "invalid empty " << opt_name << " path\n";
+        std::cerr << "invalid empty " << opt << " path\n";
         return 2;
       }
-      (opt_name == "--ssl-cert" ? options.tls_cert_path
-                                : options.tls_key_path) = std::string(val);
-    } else if (!end_of_options &&
-               argument == "--allow-unauthenticated-remote") {
-      options.allow_unauthenticated_remote = true;
-    } else if (!end_of_options && argument == "--allow-insecure-remote") {
-      options.allow_insecure_remote = true;
-    } else if (!end_of_options && argument == "--require-tls") {
-      options.require_tls = true;
-    } else if (!end_of_options && argument == "--force") {
-      options.force_recovery = true;
-    } else if (argument.empty()) {
+      (opt == "--ssl-cert" ? opts.tls_cert_path : opts.tls_key_path) =
+          std::string(val);
+    } else if (!end_opts && arg == "--allow-unauthenticated-remote") {
+      opts.allow_unauthenticated_remote = true;
+    } else if (!end_opts && arg == "--allow-insecure-remote") {
+      opts.allow_insecure_remote = true;
+    } else if (!end_opts && arg == "--require-tls") {
+      opts.require_tls = true;
+    } else if (!end_opts && arg == "--force") {
+      opts.force_recovery = true;
+    } else if (arg.empty()) {
       std::cerr << "invalid empty database path\n";
       Usage(std::cerr);
       return 2;
-    } else if (!end_of_options && argument.front() == '-') {
-      std::cerr << "unknown argument: " << argument << '\n';
+    } else if (!end_opts && arg.front() == '-') {
+      std::cerr << "unknown argument: " << arg << '\n';
       Usage(std::cerr);
       return 2;
     } else if (database_path.empty()) {
-      database_path = std::string(argument);
+      database_path = std::string(arg);
     } else {
-      std::cerr << "unexpected extra argument: " << argument << '\n';
+      std::cerr << "unexpected extra argument: " << arg << '\n';
       Usage(std::cerr);
       return 2;
     }
@@ -296,7 +279,7 @@ int main(int argc, char** argv) {
     Usage(std::cerr);
     return 2;
   }
-  if (!max_connections_from_cli) {
+  if (!max_conn_from_cli) {
     if (const auto env = NonEmptyEnv("TINYLAMB_MAX_CONNECTIONS");
         !env.empty()) {
       unsigned long connections = 0;
@@ -304,14 +287,13 @@ int main(int argc, char** argv) {
         std::cerr << "invalid TINYLAMB_MAX_CONNECTIONS (expected 1..65536)\n";
         return 2;
       }
-      options.max_connections = static_cast<size_t>(connections);
+      opts.max_connections = static_cast<size_t>(connections);
     }
   }
 
   std::unique_ptr<tinylamb::PostgresServer> instance;
 #ifdef TINYLAMB_OS_POSIX
-  // Block SIGINT/SIGTERM/SIGUSR1 before creating PostgresServer so worker
-  // threads inherit the blocked mask and sigwait stops before `instance` dies.
+  // Block signals before creating PostgresServer so worker threads inherit it.
   sigset_t sigset;
   sigemptyset(&sigset);
   sigaddset(&sigset, SIGINT);
@@ -327,11 +309,9 @@ int main(int argc, char** argv) {
     bool stop_signaled = false;
     while (!watcher_exiting.load(std::memory_order_acquire)) {
       int sig = 0;
-      if (sigwait(&sigset, &sig) != 0) {
+      if (sigwait(&sigset, &sig) != 0 ||
+          watcher_exiting.load(std::memory_order_acquire)) {
         continue;
-      }
-      if (watcher_exiting.load(std::memory_order_acquire)) {
-        break;
       }
       if (sig != SIGINT && sig != SIGTERM) {
         continue;
@@ -351,8 +331,7 @@ int main(int argc, char** argv) {
       }
       stop_signaled = true;
       stop_requested.store(true, std::memory_order_release);
-      if (tinylamb::PostgresServer* live =
-              server.load(std::memory_order_acquire);
+      if (auto* live = server.load(std::memory_order_acquire);
           live != nullptr) {
         live->RequestStopFromSignal();
       }
@@ -377,7 +356,7 @@ int main(int argc, char** argv) {
   if (stop_requested.load(std::memory_order_acquire)) {
     return 0;
   }
-  instance = std::make_unique<tinylamb::PostgresServer>(database_path, options);
+  instance = std::make_unique<tinylamb::PostgresServer>(database_path, opts);
   std::string error;
   if (!instance->Listen(&error)) {
     std::cerr << "server startup failed: " << error << '\n';
@@ -389,9 +368,9 @@ int main(int argc, char** argv) {
     server.store(nullptr, std::memory_order_release);
     return 0;
   }
-  std::cout << "tinylamb PostgreSQL server listening on "
-            << options.listen_address << ':' << instance->BoundPort()
-            << " with " << instance->ReadWorkerCount() << " read workers\n"
+  std::cout << "tinylamb PostgreSQL server listening on " << opts.listen_address
+            << ':' << instance->BoundPort() << " with "
+            << instance->ReadWorkerCount() << " read workers\n"
             << std::flush;
   if (!std::cout.good()) {
     std::cerr << "failed to write startup banner to standard output\n";

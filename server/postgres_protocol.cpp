@@ -1240,10 +1240,9 @@ std::vector<SqlTok> TokenizeSqlForParamInference(std::string_view sql) {
       }
       toks.push_back(
           SqlTok{.kind = TK::kId, .text = std::string(sql.substr(s, i - s))});
-    } else if (i + 1 < n &&
-               (sql.substr(i, 2) == "!=" || sql.substr(i, 2) == "<>" ||
-                sql.substr(i, 2) == "<=" || sql.substr(i, 2) == ">=" ||
-                sql.substr(i, 2) == "||" || sql.substr(i, 2) == "::")) {
+    } else if (i + 1 < n && sql[i] != ' ' && sql[i + 1] != ' ' &&
+               std::string_view("!= <> <= >= || ::").find(sql.substr(i, 2)) !=
+                   std::string_view::npos) {
       toks.push_back(
           SqlTok{.kind = TK::kSym, .text = std::string(sql.substr(i, 2))});
       i += 2;
@@ -1297,6 +1296,21 @@ size_t ExtractSimpleParam(const std::vector<SqlTok>& toks, size_t b,
   return 0;
 }
 
+template <typename Fn>
+size_t FindTopLevel(const std::vector<SqlTok>& toks, size_t start, Fn&& stop) {
+  for (size_t p = start, d = 0; p < toks.size(); ++p) {
+    if (toks[p].is("(")) {
+      ++d;
+    } else if (toks[p].is(")")) {
+      if (d-- == 0) {
+        return p;
+      }
+    } else if (d == 0 && stop(p)) {
+      return p;
+    }
+  }
+  return toks.size();
+}
 template <typename Fn>
 size_t ScanParenItems(const std::vector<SqlTok>& toks, size_t lparen, Fn&& fn) {
   size_t p = lparen + 1, item_b = p, idx = 0;
@@ -1579,18 +1593,9 @@ void InferSqlParameterTypes(std::string_view sql, size_t param_count,
         }
         if (eq < n && toks[eq].is("=")) {
           const uint32_t oid = InferCtx::find_col(cols, toks[col_t].text);
-          size_t rb = eq + 1, re = rb;
-          for (int rd = 0; re < n; ++re) {
-            if (toks[re].is("(")) {
-              ++rd;
-            } else if (toks[re].is(")")) {
-              if (rd-- == 0) {
-                break;
-              }
-            } else if (rd == 0 && (toks[re].is(",") || is_end(re))) {
-              break;
-            }
-          }
+          const size_t rb = eq + 1;
+          const size_t re = FindTopLevel(
+              toks, rb, [&](size_t k) { return toks[k].is(",") || is_end(k); });
           env.set(ExtractSimpleParam(toks, rb, re), oid);
           p = re + (re < n && toks[re].is(",") ? 1U : 0U);
           continue;
@@ -1644,19 +1649,10 @@ void InferSqlParameterTypes(std::string_view sql, size_t param_count,
         if (i + 1 < n && toks[i + 1].is_p()) {
           env.set(toks[i + 1].p, co);
         }
-        for (size_t p = i + 1, d = 0; p < n; ++p) {
-          if (toks[p].is("(")) {
-            ++d;
-          } else if (toks[p].is(")")) {
-            if (d-- == 0) {
-              break;
-            }
-          } else if (d == 0 && toks[p].kw("AND")) {
-            if (p + 1 < n && toks[p + 1].is_p()) {
-              env.set(toks[p + 1].p, co);
-            }
-            break;
-          }
+        const size_t ap = FindTopLevel(
+            toks, i + 1, [&](size_t k) { return toks[k].kw("AND"); });
+        if (ap + 1 < n && toks[ap].kw("AND") && toks[ap + 1].is_p()) {
+          env.set(toks[ap + 1].p, co);
         }
       }
     }
@@ -1964,11 +1960,16 @@ StatusOr<std::string> TryRowDescription(
   }
   return Message('T', p);
 }
-std::string RowDescription(const std::vector<ColumnDescription>& columns,
-                           const std::vector<uint16_t>& result_formats) {
-  auto res = TryRowDescription(columns, result_formats);
+namespace {
+std::string UnwrapOrCheck(StatusOr<std::string> res) {
   CHECK_MSG(res.HasValue(), res.GetStatus().GetMessage());
   return res.MoveValue();
+}
+}  // namespace
+
+std::string RowDescription(const std::vector<ColumnDescription>& columns,
+                           const std::vector<uint16_t>& result_formats) {
+  return UnwrapOrCheck(TryRowDescription(columns, result_formats));
 }
 StatusOr<std::string> TryDataRow(
     const Row& row, const std::vector<uint16_t>& result_formats,
@@ -1996,9 +1997,7 @@ StatusOr<std::string> TryDataRow(
 }
 std::string DataRow(const Row& row, const std::vector<uint16_t>& result_formats,
                     const std::vector<ColumnDescription>& columns) {
-  auto res = TryDataRow(row, result_formats, columns);
-  CHECK_MSG(res.HasValue(), res.GetStatus().GetMessage());
-  return res.MoveValue();
+  return UnwrapOrCheck(TryDataRow(row, result_formats, columns));
 }
 
 namespace {
@@ -2283,33 +2282,19 @@ StatusOr<std::vector<SqlStatement>> SplitSqlStatementsWithPositions(
   };
 
   for (size_t i = 0; i < sql.size();) {
-    const char ch = sql[i], next = i + 1 < sql.size() ? sql[i + 1] : '\0';
-    if ((ch == '-' && next == '-') || ch == '#') {
-      for (i += (ch == '#') ? 1U : 2U;
-           i < sql.size() && sql[i] != '\n' && sql[i] != '\r'; ++i) {
-      }
+    const char ch = sql[i];
+    if (IsLineCommentStart(sql, i)) {
+      SkipSqlLineComment(sql, &i);
       if (i < sql.size()) {
         ++i;
       }
-    } else if (ch == '/' && next == '*') {
-      int d = 1;
-      for (i += 2; i < sql.size() && d > 0;) {
-        if (sql[i] == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
-          ++d;
-          i += 2;
-        } else if (sql[i] == '*' && i + 1 < sql.size() && sql[i + 1] == '/') {
-          --d;
-          i += 2;
-        } else {
-          ++i;
-        }
-      }
-      if (d > 0) {
+    } else if (ch == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+      if (!SkipSqlBlockComment(sql, &i)) {
         return InvalidArg("unterminated /* comment");
       }
     } else if (ch == '$') {
-      const std::string_view tag = TryParseDollarQuoteTag(sql, i, false);
-      if (!tag.empty()) {
+      if (const std::string_view tag = TryParseDollarQuoteTag(sql, i, false);
+          !tag.empty()) {
         const size_t close = sql.find(tag, i + tag.size());
         i = close == std::string_view::npos ? sql.size() : close + tag.size();
       } else {
@@ -2317,29 +2302,7 @@ StatusOr<std::vector<SqlStatement>> SplitSqlStatementsWithPositions(
       }
       m_end = i;
     } else if (ch == '\'' || ch == '"' || ch == '`') {
-      const bool triple =
-          (ch == '\'' || ch == '"') && IsTripleQuoteStart(sql, i, ch);
-      for (i += triple ? 3U : 1U; i < sql.size();) {
-        if (sql[i] == '\\' && i + 1 < sql.size()) {
-          i += 2;
-        } else if (triple) {
-          if (sql[i] == ch && i + 2 < sql.size() && sql[i + 1] == ch &&
-              sql[i + 2] == ch) {
-            i += 3;
-            break;
-          }
-          ++i;
-        } else if (sql[i] == ch) {
-          if (ch != '`' && i + 1 < sql.size() && sql[i + 1] == ch) {
-            i += 2;
-          } else {
-            ++i;
-            break;
-          }
-        } else {
-          ++i;
-        }
-      }
+      static_cast<void>(SkipSqlQuoted(sql, &i, true));
       m_end = i;
     } else if (ch == ';') {
       flush(++i);

@@ -134,15 +134,14 @@ struct StatementState {
 };
 // Destroy result before engine/transaction so abandoned streams release reads.
 struct QueryState {
-  explicit QueryState(const ConnectionState& conn)
-      : database(conn.database),
-        active_queries(conn.active_queries
-                           ? conn.active_queries
-                           : std::make_shared<std::atomic<size_t>>(0)),
-        threads(conn.threads),
-        transaction(database->BeginReadOnlyContext()),
-        engine(*database) {
-    active_queries->fetch_add(1, std::memory_order_acq_rel);
+  explicit QueryState(const ConnectionState& c)
+      : conn{c.database,
+             c.active_queries ? c.active_queries
+                              : std::make_shared<std::atomic<size_t>>(0),
+             c.threads},
+        transaction(conn.database->BeginReadOnlyContext()),
+        engine(*conn.database) {
+    conn.active_queries->fetch_add(1, std::memory_order_acq_rel);
   }
   QueryState(const QueryState&) = delete;
   QueryState& operator=(const QueryState&) = delete;
@@ -150,16 +149,11 @@ struct QueryState {
   QueryState& operator=(QueryState&&) = delete;
   ~QueryState() {
     result.reset();
-    if (active_queries != nullptr) {
-      active_queries->fetch_sub(1, std::memory_order_acq_rel);
+    if (conn.active_queries != nullptr) {
+      conn.active_queries->fetch_sub(1, std::memory_order_acq_rel);
     }
   }
-  [[nodiscard]] ScopedQueryParallelismBudget Budget() const {
-    return {threads == 0 ? nullptr : active_queries.get(), threads};
-  }
-  std::shared_ptr<Database> database;
-  std::shared_ptr<std::atomic<size_t>> active_queries;
-  const size_t threads;
+  ConnectionState conn;
   TransactionContext transaction;
   SqlEngine engine;
   std::optional<QueryResult> result;
@@ -458,7 +452,7 @@ int GetNext(ArrowArrayStream* st, ArrowArray* out) noexcept {
     return s.failure;
   }
   try {
-    const auto budget = s.query->Budget();
+    const auto budget = s.query->conn.Budget();
     auto& qr = s.query->result;
     if (!qr.has_value()) {
       return s.Fail(EIO, kMissingResult);
@@ -637,7 +631,7 @@ AdbcStatusCode StatementExecuteQuery(AdbcStatement* stmt, ArrowArrayStream* out,
     }
     auto st = std::make_unique<StreamState>();
     st->query = std::make_unique<QueryState>(s.connection);
-    const auto budget = st->query->Budget();
+    const auto budget = st->query->conn.Budget();
     auto res = st->query->engine.Execute(st->query->transaction, s.sql);
     if (!res.HasValue()) {
       return StatusErr(e, res.GetStatus(), st->query->engine.LastError());

@@ -1,34 +1,16 @@
-/**
- * Copyright 2023 KUMAZAKI Hiroki
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+/** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #ifndef _WIN32
-#include <fcntl.h>
-#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
-#include <chrono>
 #include <csignal>
-#include <cstdio>
+#include <cstdint>
 #include <exception>
 #include <iostream>
 #include <optional>
@@ -38,7 +20,9 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/platform/file_io.hpp"
 #include "common/status_or.hpp"
+#include "common/string_util.hpp"
 #include "database/database.hpp"
 #include "executor/data_chunk.hpp"
 #include "executor/executor_base.hpp"
@@ -49,15 +33,15 @@
 #include "server/sql_scanner.hpp"
 #include "type/row.hpp"
 
+namespace tinylamb {
 namespace {
-// T2799 / CLI-02: install SIGINT/SIGTERM handlers that both set an interrupt
-// flag and cancel any in-flight Transaction via its lock-free atomic
-// cancellation flag so Ctrl-C stops long queries immediately without timer
-// indirection and still runs context.Abort(). A SECOND interrupt restores the
-// default disposition and re-raises.
+
+// T2799 / CLI-02: install SIGINT/SIGTERM handlers that set an interrupt flag
+// and cancel any in-flight Transaction; a second interrupt restores default &
+// raises.
 std::atomic<bool> g_interrupted{false};
 std::atomic<int> g_interrupt_signal{SIGINT};
-std::atomic<tinylamb::Transaction*> g_active_txn{nullptr};
+std::atomic<Transaction*> g_active_txn{nullptr};
 std::atomic<uint32_t> g_in_signal_handler{0};
 
 void HandleInterrupt(int signo) {
@@ -69,7 +53,7 @@ void HandleInterrupt(int signo) {
     return;
   }
   g_in_signal_handler.fetch_add(1, std::memory_order_acq_rel);
-  if (tinylamb::Transaction* txn = g_active_txn.load(std::memory_order_acquire);
+  if (Transaction* txn = g_active_txn.load(std::memory_order_acquire);
       txn != nullptr) {
     txn->Cancel();
   }
@@ -78,7 +62,7 @@ void HandleInterrupt(int signo) {
 
 class ActiveTxnGuard {
  public:
-  explicit ActiveTxnGuard(tinylamb::Transaction* txn) noexcept {
+  explicit ActiveTxnGuard(Transaction* txn) noexcept {
     g_active_txn.store(txn, std::memory_order_release);
     std::atomic_signal_fence(std::memory_order_seq_cst);
     if (g_interrupted.load(std::memory_order_acquire) && txn != nullptr) {
@@ -87,373 +71,291 @@ class ActiveTxnGuard {
   }
   ActiveTxnGuard(const ActiveTxnGuard&) = delete;
   ActiveTxnGuard& operator=(const ActiveTxnGuard&) = delete;
-  ~ActiveTxnGuard() { Disarm(); }
-
-  void Disarm() noexcept {
-    if (!armed_) {
-      return;
-    }
-    armed_ = false;
+  ActiveTxnGuard(ActiveTxnGuard&&) = delete;
+  ActiveTxnGuard& operator=(ActiveTxnGuard&&) = delete;
+  ~ActiveTxnGuard() {
     g_active_txn.store(nullptr, std::memory_order_seq_cst);
     std::atomic_signal_fence(std::memory_order_seq_cst);
     while (g_in_signal_handler.load(std::memory_order_acquire) != 0) {
     }
   }
-
- private:
-  bool armed_{true};
 };
 
 constexpr size_t kCliStreamChunkBytes = size_t{256} << 10;            // 256 KiB
 constexpr size_t kCliMaxPendingOutputMemoryBytes = size_t{16} << 20;  // 16 MiB
+constexpr size_t kMaxSqlInputBytes = size_t{16} << 20;                // 16 MiB
 
-void AppendValueFormatted(std::string& out, const tinylamb::Value& v) {
-  switch (v.type) {
-    case tinylamb::ValueType::kNull:
-      out.append("NULL");
-      return;
-    case tinylamb::ValueType::kInt64: {
-      std::array<char, 32> digits{};
-      const auto res =
-          v.IsUnsigned()
-              ? std::to_chars(digits.data(), digits.data() + digits.size(),
-                              static_cast<uint64_t>(v.value.int_value))
-              : std::to_chars(digits.data(), digits.data() + digits.size(),
-                              v.value.int_value);
-      out.append(digits.data(), static_cast<size_t>(res.ptr - digits.data()));
-      return;
-    }
-    default:
-      out.append(v.AsString());
-      return;
-  }
+bool Interrupted() noexcept {
+  return g_interrupted.load(std::memory_order_acquire);
+}
+int SignalExitCode() noexcept {
+  return 128 + g_interrupt_signal.load(std::memory_order_seq_cst);
+}
+int FailInterrupted(std::string_view msg) {
+  std::cerr << msg << '\n';
+  return SignalExitCode();
 }
 
-void AppendChunkRowsFormatted(std::string& out,
-                              const tinylamb::DataChunk& chunk) {
-  const size_t nrows = chunk.Size();
-  const size_t ncols = chunk.ColumnCount();
+void AppendInt64(std::string& out, int64_t val, bool is_unsigned,
+                 std::array<char, 32>& digits) {
+  const auto res =
+      is_unsigned
+          ? std::to_chars(digits.data(), digits.data() + digits.size(),
+                          static_cast<uint64_t>(val))
+          : std::to_chars(digits.data(), digits.data() + digits.size(), val);
+  out.append(digits.data(), static_cast<size_t>(res.ptr - digits.data()));
+}
+
+void AppendChunkRowsFormatted(std::string& out, const DataChunk& chunk) {
   std::array<char, 32> digits{};
-  for (size_t r = 0; r < nrows; ++r) {
+  for (size_t r = 0; r < chunk.Size(); ++r) {
     out.push_back('[');
-    for (size_t c = 0; c < ncols; ++c) {
+    for (size_t c = 0; c < chunk.ColumnCount(); ++c) {
       if (c > 0) {
         out.append(", ");
       }
-      const tinylamb::ColumnVector& col = chunk.ColumnAt(c);
+      const ColumnVector& col = chunk.ColumnAt(c);
       if (col.IsNull(r)) {
         out.append("NULL");
-        continue;
+      } else if (!col.IsHeterogeneous() && col.Type() == ValueType::kInt64) {
+        AppendInt64(out, col.IntegerData()[r], col.IsUnsigned(), digits);
+      } else if (const Value v = col.ValueAt(r); v.type == ValueType::kInt64) {
+        AppendInt64(out, v.value.int_value, v.IsUnsigned(), digits);
+      } else {
+        out.append(v.type == ValueType::kNull ? "NULL" : v.AsString());
       }
-      if (!col.IsHeterogeneous() && col.Type() == tinylamb::ValueType::kInt64) {
-        const int64_t val = col.IntegerData()[r];
-        const auto res =
-            col.IsUnsigned()
-                ? std::to_chars(digits.data(), digits.data() + digits.size(),
-                                static_cast<uint64_t>(val))
-                : std::to_chars(digits.data(), digits.data() + digits.size(),
-                                val);
-        out.append(digits.data(), static_cast<size_t>(res.ptr - digits.data()));
-        continue;
-      }
-      AppendValueFormatted(out, col.ValueAt(r));
     }
     out.append("]\n");
   }
 }
 
-// SplitSqlStatements bounds the statement COUNT but not input BYTES, so an
-// unbounded istreambuf_iterator read let a huge redirect (or an endless
-// stream) exhaust memory before the splitter ever ran. Read in bounded
-// chunks and cap the total at the same 16 MiB the server's default
-// max_message_bytes gives a single Q message -- the envelope the splitter
-// was designed around.
-constexpr size_t kMaxSqlInputBytes = static_cast<size_t>(16U * 1024U * 1024U);
-
-tinylamb::StatusOr<std::string> ReadStandardInput(bool* interrupted_out) {
+StatusOr<std::string> ReadStandardInput(bool* interrupted_out) {
   std::string sql;
   std::array<char, 65536> buffer{};
-#ifndef _WIN32
   for (;;) {
-    if (g_interrupted.load(std::memory_order_acquire)) {
+    if (Interrupted()) {
       *interrupted_out = true;
       return sql;
     }
+#ifndef _WIN32
     const ssize_t got = ::read(STDIN_FILENO, buffer.data(), buffer.size());
-    if (got > 0) {
-      if (sql.size() + static_cast<size_t>(got) > kMaxSqlInputBytes) {
-        return tinylamb::StatusError(
-            tinylamb::StatusCode::kTooBigData,
-            "standard input exceeds the " + std::to_string(kMaxSqlInputBytes) +
-                "-byte SQL input limit; split the script into smaller "
-                "inputs");
-      }
-      sql.append(buffer.data(), static_cast<size_t>(got));
-      continue;
-    }
     if (got == 0) {
       break;
     }
-    if (errno == EINTR) {
-      if (g_interrupted.load(std::memory_order_acquire)) {
-        *interrupted_out = true;
-        return sql;
+    if (got < 0) {
+      if (errno == EINTR) {
+        continue;
       }
-      continue;
+      return StatusError(StatusCode::kIOError, "failed to read standard input");
     }
-    return tinylamb::StatusError(tinylamb::StatusCode::kIOError,
-                                 "failed to read standard input");
-  }
 #else
-  for (;;) {
-    if (g_interrupted.load(std::memory_order_acquire)) {
-      *interrupted_out = true;
-      return sql;
-    }
     std::cin.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
     const std::streamsize got = std::cin.gcount();
+#endif
     if (got > 0) {
-      if (sql.size() + static_cast<size_t>(got) > kMaxSqlInputBytes) {
-        return tinylamb::StatusError(
-            tinylamb::StatusCode::kTooBigData,
+      const auto n = static_cast<size_t>(got);
+      if (n > kMaxSqlInputBytes || sql.size() > kMaxSqlInputBytes - n) {
+        return StatusError(
+            StatusCode::kTooBigData,
             "standard input exceeds the " + std::to_string(kMaxSqlInputBytes) +
-                "-byte SQL input limit; split the script into smaller "
-                "inputs");
+                "-byte SQL input limit; split the script into smaller inputs");
       }
-      sql.append(buffer.data(), static_cast<size_t>(got));
+      sql.append(buffer.data(), n);
     }
+#ifdef _WIN32
     if (!std::cin) {
       break;
     }
+#endif
   }
+#ifdef _WIN32
   if (std::cin.bad()) {
-    return tinylamb::StatusError(tinylamb::StatusCode::kIOError,
-                                 "failed to read standard input");
+    return StatusError(StatusCode::kIOError, "failed to read standard input");
   }
 #endif
   return sql;
 }
 
-enum class TxnControlKind {
-  kNone,
-  kBegin,
-  kBeginReadOnly,
-  kCommit,
-  kRollback,
-};
+enum class TxnControlKind { kNone, kBegin, kBeginReadOnly, kCommit, kRollback };
 
 TxnControlKind ClassifyTransactionControl(std::string_view sql) {
-  std::vector<std::string> tokens;
-  size_t i = 0;
-  while (i < sql.size()) {
-    static_cast<void>(tinylamb::pgwire::SkipSqlTrivia(sql, &i));
+  std::vector<std::string_view> tokens;
+  for (size_t i = 0; i < sql.size();) {
+    static_cast<void>(pgwire::SkipSqlTrivia(sql, &i));
     if (i >= sql.size()) {
       break;
     }
-    if (std::isalpha(static_cast<unsigned char>(sql[i])) != 0) {
-      std::string word;
-      while (i < sql.size() &&
-             (std::isalnum(static_cast<unsigned char>(sql[i])) != 0 ||
-              sql[i] == '_')) {
-        word.push_back(tinylamb::AsciiToUpper(sql[i]));
-        ++i;
-      }
-      tokens.push_back(std::move(word));
-      if (tokens.size() > 5) {
-        return TxnControlKind::kNone;
-      }
-      continue;
+    if (std::isalpha(static_cast<unsigned char>(sql[i])) == 0) {
+      return TxnControlKind::kNone;
     }
-    // Any punctuation (other than trailing whitespace/comments) means this is
-    // not a simple transaction-control statement we can intercept here.
-    return TxnControlKind::kNone;
+    const size_t start = i;
+    while (i < sql.size() &&
+           (std::isalnum(static_cast<unsigned char>(sql[i])) != 0 ||
+            sql[i] == '_')) {
+      ++i;
+    }
+    tokens.push_back(sql.substr(start, i - start));
+    if (tokens.size() > 5) {
+      return TxnControlKind::kNone;
+    }
   }
   if (tokens.empty()) {
     return TxnControlKind::kNone;
   }
-  const std::string& first = tokens[0];
-  if (first == "BEGIN" ||
-      (first == "START" && tokens.size() >= 2 && tokens[1] == "TRANSACTION")) {
-    size_t idx = (first == "START") ? 2 : 1;
-    if (first == "BEGIN" && idx < tokens.size() &&
-        (tokens[idx] == "WORK" || tokens[idx] == "TRANSACTION")) {
+  auto eq = [](std::string_view a, std::string_view b) {
+    return IdentifierEquals(a, b);
+  };
+  auto is_opt = [&](std::string_view t) {
+    return eq(t, "WORK") || eq(t, "TRANSACTION");
+  };
+  const std::string_view first = tokens[0];
+  if (eq(first, "BEGIN") || (eq(first, "START") && tokens.size() >= 2 &&
+                             eq(tokens[1], "TRANSACTION"))) {
+    size_t idx = eq(first, "START") ? 2 : 1;
+    if (eq(first, "BEGIN") && idx < tokens.size() && is_opt(tokens[idx])) {
       ++idx;
     }
     if (idx == tokens.size()) {
       return TxnControlKind::kBegin;
     }
-    if (idx + 2 == tokens.size() && tokens[idx] == "READ") {
-      if (tokens[idx + 1] == "ONLY") {
+    if (idx + 2 == tokens.size() && eq(tokens[idx], "READ")) {
+      if (eq(tokens[idx + 1], "ONLY")) {
         return TxnControlKind::kBeginReadOnly;
       }
-      if (tokens[idx + 1] == "WRITE") {
+      if (eq(tokens[idx + 1], "WRITE")) {
         return TxnControlKind::kBegin;
       }
     }
     return TxnControlKind::kNone;
   }
-  if (first == "COMMIT" || first == "END") {
-    if (tokens.size() == 1 ||
-        (tokens.size() == 2 &&
-         (tokens[1] == "WORK" || tokens[1] == "TRANSACTION"))) {
+  if (tokens.size() == 1 || (tokens.size() == 2 && is_opt(tokens[1]))) {
+    if (eq(first, "COMMIT") || eq(first, "END")) {
       return TxnControlKind::kCommit;
     }
-    return TxnControlKind::kNone;
-  }
-  if (first == "ROLLBACK" || first == "ABORT") {
-    if (tokens.size() == 1 ||
-        (tokens.size() == 2 &&
-         (tokens[1] == "WORK" || tokens[1] == "TRANSACTION"))) {
+    if (eq(first, "ROLLBACK") || eq(first, "ABORT")) {
       return TxnControlKind::kRollback;
     }
-    return TxnControlKind::kNone;
   }
   return TxnControlKind::kNone;
 }
 
-using tinylamb::cli::SanitizeStandardFds;
-using tinylamb::cli::StdioSanitizationResult;
-using tinylamb::cli::StdoutIdentityMatches;
+bool CheckStdout(std::string_view data, bool flush) {
+  if (!data.empty()) {
+    std::cout.write(data.data(), static_cast<std::streamsize>(data.size()));
+  }
+  if (flush) {
+    std::cout.flush();
+  }
+  if (!std::cout.good()) {
+    std::cerr << "failed to write result output to standard output\n";
+    return false;
+  }
+  return true;
+}
 
-// Buffers pre-commit transaction output in memory up to
-// kCliMaxPendingOutputMemoryBytes (16 MiB), then spills transparently to an
-// anonymous temporary file so large write transactions stay bounded in RAM
-// while still honoring D4 (no rows printed before PreCommit durability).
+// Buffers pre-commit output in memory up to kCliMaxPendingOutputMemoryBytes
+// (16 MiB), then spills to an unlinked temp file so D4 holds without unbounded
+// RAM.
 class PendingOutputBuffer {
  public:
   PendingOutputBuffer() = default;
   PendingOutputBuffer(const PendingOutputBuffer&) = delete;
   PendingOutputBuffer& operator=(const PendingOutputBuffer&) = delete;
+  PendingOutputBuffer(PendingOutputBuffer&&) = delete;
+  PendingOutputBuffer& operator=(PendingOutputBuffer&&) = delete;
   ~PendingOutputBuffer() { Clear(); }
 
   [[nodiscard]] bool Empty() const noexcept {
-    return mem_.empty() && spill_ == nullptr;
+    return mem_.empty() && spill_fd_ < 0;
   }
 
   [[nodiscard]] bool Append(std::string_view data) {
     if (data.empty()) {
       return true;
     }
-    if (spill_ != nullptr) {
-      return WriteAll(spill_, data);
-    }
-    if (mem_.size() <= kCliMaxPendingOutputMemoryBytes &&
-        data.size() <= kCliMaxPendingOutputMemoryBytes - mem_.size()) {
-      mem_.append(data);
-      return true;
-    }
-    spill_ = std::tmpfile();
-    if (spill_ == nullptr) {
-      return false;
-    }
-    if (!mem_.empty()) {
-      if (!WriteAll(spill_, mem_)) {
-        Clear();
-        return false;
+    if (spill_fd_ < 0) {
+      if (mem_.size() <= kCliMaxPendingOutputMemoryBytes &&
+          data.size() <= kCliMaxPendingOutputMemoryBytes - mem_.size()) {
+        mem_.append(data);
+        return true;
       }
-      mem_.clear();
-      mem_.shrink_to_fit();
+      spill_fd_ = platform::OpenUnlinkedTempFile();
+      if (spill_fd_ < 0 ||
+          (!mem_.empty() &&
+           platform::WriteAll(spill_fd_, mem_.data(), mem_.size()) != 0)) {
+        return Clear(), false;
+      }
+      std::string{}.swap(mem_);
     }
-    if (!WriteAll(spill_, data)) {
-      Clear();
-      return false;
+    if (platform::WriteAll(spill_fd_, data.data(), data.size()) != 0) {
+      return Clear(), false;
     }
     return true;
   }
 
   void Clear() noexcept {
-    mem_.clear();
-    mem_.shrink_to_fit();
-    if (spill_ != nullptr) {
-      std::fclose(spill_);
-      spill_ = nullptr;
+    std::string{}.swap(mem_);
+    if (spill_fd_ >= 0) {
+      platform::ReleaseFile(spill_fd_);
+      spill_fd_ = -1;
     }
   }
 
-  [[nodiscard]] bool FlushToStdout(const StdioSanitizationResult& stdio_state) {
+  [[nodiscard]] bool FlushToStdout(
+      const cli::StdioSanitizationResult& stdio_state) {
     if (Empty()) {
       return true;
     }
-    if (!StdoutIdentityMatches(stdio_state)) {
+    if (!cli::StdoutIdentityMatches(stdio_state)) {
       std::cerr << "failed to write result output to standard output: standard "
                    "output descriptor changed\n";
-      Clear();
-      return false;
+      return Clear(), false;
     }
-    if (spill_ == nullptr) {
-      std::cout.write(mem_.data(), static_cast<std::streamsize>(mem_.size()));
-      std::cout.flush();
+    if (spill_fd_ < 0) {
+      const bool ok = CheckStdout(mem_, /*flush=*/true);
       mem_.clear();
-      if (!std::cout.good()) {
-        std::cerr << "failed to write result output to standard output\n";
-        return false;
-      }
-      return true;
+      return ok;
     }
-    std::rewind(spill_);
     std::vector<char> chunk(kCliStreamChunkBytes);
-    for (;;) {
-      const size_t got = std::fread(chunk.data(), 1, chunk.size(), spill_);
+    for (int64_t offset = 0;;) {
+      const ssize_t got =
+          platform::Pread(spill_fd_, chunk.data(), chunk.size(), offset);
       if (got > 0) {
-        std::cout.write(chunk.data(), static_cast<std::streamsize>(got));
-        if (!std::cout.good()) {
-          std::cerr << "failed to write result output to standard output\n";
-          Clear();
-          return false;
+        offset += got;
+        if (!CheckStdout(
+                std::string_view(chunk.data(), static_cast<size_t>(got)),
+                false)) {
+          return Clear(), false;
         }
-      }
-      if (got < chunk.size()) {
-        if (std::ferror(spill_) != 0) {
-          std::cerr << "failed to read spilled CLI output\n";
-          Clear();
-          return false;
-        }
+      } else if (got == 0) {
         break;
+      } else if (errno != EINTR) {
+        std::cerr << "failed to read spilled CLI output\n";
+        return Clear(), false;
       }
     }
-    std::cout.flush();
     Clear();
-    if (!std::cout.good()) {
-      std::cerr << "failed to write result output to standard output\n";
-      return false;
-    }
-    return true;
+    return CheckStdout({}, /*flush=*/true);
   }
 
  private:
-  static bool WriteAll(std::FILE* file, std::string_view data) {
-    return std::fwrite(data.data(), 1, data.size(), file) == data.size();
-  }
-
   std::string mem_;
-  std::FILE* spill_{nullptr};
+  int spill_fd_{-1};
 };
-}  // namespace
 
-int main(int argc, char** argv) {
-  const StdioSanitizationResult stdio_state = SanitizeStandardFds();
-  if (!stdio_state.ok) {
-    std::cerr << "failed to sanitize closed standard file descriptors\n";
-    return 1;
-  }
-  // --force: a torn/unparsable WAL tail is truncated to its intact prefix
-  // instead of treating the corruption as fatal (the default).
-  bool force = false;
+std::optional<int> ParseCliArgs(int argc, char** argv,
+                                const cli::StdioSanitizationResult& stdio_state,
+                                bool* force, std::string* db_prefix) {
+  constexpr const char* kShortUsage =
+      "usage: tinylamb [--force] [--] <database-name-prefix> < input.sql\n";
   bool options_ended = false;
-  // T2796 / CLI-02: reject unknown options, support `--` separator for
-  // leading-dash database prefixes, and guard against argc == 0 underflow.
   std::vector<std::string> args;
-  if (argc > 1) {
-    args.reserve(static_cast<size_t>(argc - 1));
-  }
   for (int i = 1; i < argc; ++i) {
-    const std::string arg(argv[i]);
+    const std::string_view arg(argv[i]);
     if (!options_ended && arg == "--") {
       options_ended = true;
-      continue;
-    }
-    if (!options_ended && arg == "--force") {
-      force = true;
+    } else if (!options_ended && arg == "--force") {
+      *force = true;
     } else if (!options_ended && (arg == "--help" || arg == "-h")) {
       if (stdio_state.stdout_initially_closed) {
         std::cerr << "failed to write help output to standard output: "
@@ -462,12 +364,12 @@ int main(int argc, char** argv) {
       }
       std::cout << "usage: tinylamb [--force] [-h|--help] [--] "
                    "<database-name-prefix> < input.sql\n"
-                << "  <database-name-prefix>  path prefix for <prefix>.db and "
+                   "  <database-name-prefix>  path prefix for <prefix>.db and "
                    "<prefix>.log (a trailing .db is stripped)\n"
-                << "  --force                 truncate a torn WAL tail instead "
+                   "  --force                 truncate a torn WAL tail instead "
                    "of failing\n"
-                << "  -h, --help              show this help message and exit\n"
-                << "  --                      end of options\n";
+                   "  -h, --help              show this help message and exit\n"
+                   "  --                      end of options\n";
       std::cout.flush();
       if (!std::cout.good()) {
         std::cerr << "failed to write help output to standard output\n";
@@ -475,17 +377,14 @@ int main(int argc, char** argv) {
       }
       return 0;
     } else if (!options_ended && !arg.empty() && arg.front() == '-') {
-      std::cerr << "unknown option: " << arg << '\n'
-                << "usage: tinylamb [--force] [--] <database-name-prefix> < "
-                   "input.sql\n";
+      std::cerr << "unknown option: " << arg << '\n' << kShortUsage;
       return 2;
     } else {
-      args.push_back(arg);
+      args.emplace_back(arg);
     }
   }
   if (args.size() != 1 || args[0].empty()) {
-    std::cerr << "usage: tinylamb [--force] [--] <database-name-prefix> < "
-                 "input.sql\n";
+    std::cerr << kShortUsage;
     return 2;
   }
   if (stdio_state.stdout_initially_closed) {
@@ -493,9 +392,11 @@ int main(int argc, char** argv) {
                  "output is closed\n";
     return 1;
   }
-  // Install both handlers independently without SA_RESTART so a signal
-  // arriving while blocked in read(STDIN_FILENO) wakes up immediately instead
-  // of deferring until EOF.
+  *db_prefix = cli::NormalizeDatabasePrefix(std::move(args[0]));
+  return std::nullopt;
+}
+
+void InstallSignalHandlers() {
 #ifndef _WIN32
   struct sigaction sa{};
   sa.sa_handler = HandleInterrupt;
@@ -508,368 +409,282 @@ int main(int argc, char** argv) {
   const bool sigterm_ok = std::signal(SIGTERM, HandleInterrupt) != SIG_ERR;
 #endif
   if (!sigint_ok || !sigterm_ok) {
-    std::cerr << "failed to install signal handler(s): ";
-    if (!sigint_ok) {
-      std::cerr << "SIGINT";
-    }
-    if (!sigint_ok && !sigterm_ok) {
-      std::cerr << " and ";
-    }
-    if (!sigterm_ok) {
-      std::cerr << "SIGTERM";
-    }
-    std::cerr << "; a clean abort on that signal is not available\n";
+    std::cerr << "failed to install signal handler(s): "
+              << (!sigint_ok ? "SIGINT" : "")
+              << (!sigint_ok && !sigterm_ok ? " and " : "")
+              << (!sigterm_ok ? "SIGTERM" : "")
+              << "; a clean abort on that signal is not available\n";
   }
-  tinylamb::RecoveryManager::SetTornTailTruncationAllowed(force);
+}
+
+struct CliSession {
+  CliSession(Database& d, const cli::StdioSanitizationResult& s)
+      : db(d), stdio_state(s) {
+    batch_buf.reserve(kCliStreamChunkBytes);
+  }
+  Database& db;
+  const cli::StdioSanitizationResult& stdio_state;
+  SqlEngine engine{db};
+  std::optional<TransactionContext> context;
+  PendingOutputBuffer pending_output;
+  bool in_explicit_txn{false}, has_statements{false}, has_writes{false};
+  std::string batch_buf;
+  DataChunk chunk;
+
+  void Abort(const char* phase) {
+    if (!context.has_value()) {
+      return;
+    }
+    if (const Status st = context->Abort(); st != Status::kSuccess) {
+      std::cerr << "rollback after " << phase << " failed: " << st << '\n';
+    }
+    context.reset();
+  }
+  int Fail(const char* phase) {
+    pending_output.Clear();
+    Abort(phase);
+    return 1;
+  }
+  int Interrupt(const char* phase) {
+    std::cerr << "interrupted " << phase
+              << "; rolling back active transaction\n";
+    pending_output.Clear();
+    Abort("interrupt");
+    return SignalExitCode();
+  }
+  bool Commit() {
+    if (context.has_value()) {
+      if (const Status st = context->PreCommit(); st != Status::kSuccess) {
+        std::cerr << "transaction commit failed (check whether writes were "
+                     "already published): "
+                  << st << "\n";
+        Abort("commit failure");
+        return false;
+      }
+      context.reset();
+    }
+    return pending_output.FlushToStdout(stdio_state);
+  }
+  void ResetTxnFlags() noexcept {
+    in_explicit_txn = has_statements = has_writes = false;
+  }
+
+  struct ExecResult {
+    bool interrupted{false};
+    const char* phase{nullptr};
+  };
+
+  ExecResult ExecuteInsideTxn(TransactionContext& ctx, const std::string& sql,
+                              bool is_last) {
+    ActiveTxnGuard active_txn(&ctx.txn_);
+    StatusOr<QueryResult> executed = engine.Execute(ctx, sql);
+    if (!executed.HasValue() && !Interrupted() &&
+        engine.LastErrorIsTransientParseFailure() &&
+        !engine.LastStatementType().has_value() &&
+        !engine.LastError().empty()) {
+      executed = engine.Execute(ctx, sql);
+    }
+    if (Interrupted()) {
+      return {.interrupted = true, .phase = "during statement execution"};
+    }
+    if (!executed.HasValue()) {
+      const std::string& err = engine.LastError();
+      std::cerr << "SQL error: "
+                << (err.empty() ? ToString(executed.GetStatus()) : err) << '\n';
+      return {.interrupted = false, .phase = "SQL error"};
+    }
+    const bool is_select = engine.LastStatementType() == StatementType::kSelect;
+    has_writes |= !is_select;
+    const bool stream = !in_explicit_txn && !has_writes && is_select &&
+                        pending_output.Empty() && is_last;
+    if (stream && !cli::StdoutIdentityMatches(stdio_state)) {
+      std::cerr << "failed to write result output to standard output: standard "
+                   "output descriptor changed\n";
+      return {.interrupted = false, .phase = "stdout mismatch"};
+    }
+    batch_buf.clear();
+    auto flush = [&]() -> bool {
+      if (batch_buf.empty()) {
+        return true;
+      }
+      const bool ok = stream ? CheckStdout(batch_buf, false)
+                             : pending_output.Append(batch_buf);
+      if (!ok && !stream) {
+        std::cerr << "failed to buffer CLI result output\n";
+      }
+      batch_buf.clear();
+      return ok;
+    };
+    QueryResult& result = executed.Value();
+    while (result.NextBatch(&chunk) != 0) {
+      if (Interrupted()) {
+        return {.interrupted = true, .phase = "while reading query results"};
+      }
+      AppendChunkRowsFormatted(batch_buf, chunk);
+      if (batch_buf.size() >= kCliStreamChunkBytes && !flush()) {
+        return {.interrupted = false, .phase = "output write error"};
+      }
+    }
+    if (Interrupted()) {
+      return {.interrupted = true, .phase = "while reading query results"};
+    }
+    if (const Status st = result.GetStatus(); st != Status::kSuccess) {
+      std::cerr << "SQL error: " << st << '\n';
+      return {.interrupted = false, .phase = "drain error"};
+    }
+    if (!flush()) {
+      return {.interrupted = false, .phase = "output write error"};
+    }
+    if (stream && !CheckStdout({}, true)) {
+      return {.interrupted = false, .phase = "stdout flush error"};
+    }
+    return {};
+  }
+
+  std::optional<int> RunStatement(const std::string& sql, bool is_last) {
+    TransactionContext& ctx =
+        context.has_value() ? *context : context.emplace(db.BeginContext());
+    try {
+      const ExecResult res = ExecuteInsideTxn(ctx, sql, is_last);
+      if (res.phase != nullptr) {
+        return res.interrupted ? Interrupt(res.phase) : Fail(res.phase);
+      }
+      has_statements = true;
+      return std::nullopt;
+    } catch (const std::exception& error) {
+      std::cerr << "error executing statement: " << error.what() << '\n';
+      return Fail("exception");
+    } catch (...) {
+      std::cerr << "error executing statement: unknown exception\n";
+      return Fail("unknown exception");
+    }
+  }
+
+  int RunStatements(const std::vector<std::string>& statements) {
+    for (size_t idx = 0; idx < statements.size(); ++idx) {
+      if (Interrupted()) {
+        return Interrupt("before a statement");
+      }
+      const TxnControlKind ctrl = ClassifyTransactionControl(statements[idx]);
+      if (ctrl == TxnControlKind::kBegin ||
+          ctrl == TxnControlKind::kBeginReadOnly) {
+        if (in_explicit_txn) {
+          std::cerr << "WARNING: there is already a transaction in progress\n";
+          continue;
+        }
+        if (has_statements) {
+          if (!Commit()) {
+            return 1;
+          }
+          ResetTxnFlags();
+        } else {
+          Abort("transaction switch");
+        }
+        context.emplace((ctrl == TxnControlKind::kBeginReadOnly)
+                            ? db.BeginReadOnlyContext()
+                            : db.BeginContext());
+        in_explicit_txn = true;
+      } else if (ctrl == TxnControlKind::kCommit ||
+                 ctrl == TxnControlKind::kRollback) {
+        if (!in_explicit_txn && !has_statements) {
+          std::cerr << "WARNING: there is no transaction in progress\n";
+          continue;
+        }
+        if (ctrl == TxnControlKind::kCommit) {
+          if (!Commit()) {
+            return 1;
+          }
+        } else {
+          Abort("ROLLBACK");
+          pending_output.Clear();
+        }
+        ResetTxnFlags();
+      } else if (const auto rc = RunStatement(statements[idx],
+                                              idx + 1 == statements.size());
+                 rc.has_value()) {
+        return *rc;
+      }
+    }
+    if (Interrupted()) {
+      return Interrupt("before commit");
+    }
+    if (in_explicit_txn) {
+      std::cerr << "unclosed transaction at end of input; rolling back\n";
+      Abort("unclosed transaction");
+      pending_output.Clear();
+      return 1;
+    }
+    if (has_statements) {
+      if (!Commit()) {
+        return 1;
+      }
+    } else {
+      Abort("idle transaction cleanup");
+    }
+    if (Interrupted()) {
+      return FailInterrupted(
+          "interrupted during commit/output (transaction was committed)");
+    }
+    return 0;
+  }
+};
+
+int RunCli(int argc, char** argv) {
+  const cli::StdioSanitizationResult stdio_state = cli::SanitizeStandardFds();
+  if (!stdio_state.ok) {
+    std::cerr << "failed to sanitize closed standard file descriptors\n";
+    return 1;
+  }
+  bool force = false;
+  std::string db_prefix;
+  if (const auto rc = ParseCliArgs(argc, argv, stdio_state, &force, &db_prefix);
+      rc.has_value()) {
+    return *rc;
+  }
+  InstallSignalHandlers();
+  RecoveryManager::SetTornTailTruncationAllowed(force);
 
   bool read_interrupted = false;
-  tinylamb::StatusOr<std::string> sql_input =
-      ReadStandardInput(&read_interrupted);
-  if (read_interrupted || g_interrupted.load(std::memory_order_acquire)) {
-    std::cerr << "interrupted while reading standard input\n";
-    return 128 + g_interrupt_signal.load(std::memory_order_seq_cst);
+  StatusOr<std::string> sql_input = ReadStandardInput(&read_interrupted);
+  if (read_interrupted || Interrupted()) {
+    return FailInterrupted("interrupted while reading standard input");
   }
   if (!sql_input.HasValue()) {
     std::cerr << sql_input.GetStatus() << '\n';
     return 1;
   }
   std::string sql_text = std::move(sql_input).MoveValue();
-  // Strip a leading UTF-8 BOM (0xEF 0xBB 0xBF) commonly emitted by editors.
-  if (sql_text.size() >= 3 && static_cast<unsigned char>(sql_text[0]) == 0xEF &&
-      static_cast<unsigned char>(sql_text[1]) == 0xBB &&
-      static_cast<unsigned char>(sql_text[2]) == 0xBF) {
+  if (sql_text.starts_with("\xEF\xBB\xBF")) {
     sql_text.erase(0, 3);
   }
-  // CLI input is already bounded by kMaxSqlInputBytes (16 MiB); do not inherit
-  // the server's per-message statement count limit or protocol-specific
-  // wording.
-  tinylamb::StatusOr<std::vector<std::string>> split =
-      tinylamb::pgwire::SplitSqlStatements(sql_text, /*max_statements=*/0);
+  StatusOr<std::vector<std::string>> split =
+      pgwire::SplitSqlStatements(sql_text, /*max_statements=*/0);
   if (!split.HasValue()) {
     std::cerr << split.GetStatus() << '\n';
     return 1;
   }
   const std::vector<std::string> statements = std::move(split).MoveValue();
-  // CLI-01: release the raw stdin buffer immediately after splitting so large
-  // SQL scripts are not held twice in memory while executing.
-  sql_text.clear();
-  sql_text.shrink_to_fit();
+  std::string{}.swap(sql_text);
   if (statements.empty()) {
     std::cerr << "no SQL was provided on standard input\n";
     return 2;
   }
-  if (g_interrupted.load(std::memory_order_acquire)) {
-    std::cerr << "interrupted before opening database\n";
-    return 128 + g_interrupt_signal.load(std::memory_order_seq_cst);
+  if (Interrupted()) {
+    return FailInterrupted("interrupted before opening database");
   }
-
-  const std::string db_prefix = tinylamb::cli::NormalizeDatabasePrefix(args[0]);
-
-  // Same WAL geometry as the server entry point (T2853): a new database
-  // preallocates its first WAL segment no matter which binary created it.
-  auto database_or_status =
-      tinylamb::Database::Create(db_prefix, 1, /*preallocate_new_wal=*/true);
-  if (!database_or_status.HasValue()) {
+  auto db_or = Database::Create(db_prefix, 1, /*preallocate_new_wal=*/true);
+  if (!db_or.HasValue()) {
     std::cerr << "failed to open database " << db_prefix << ": "
-              << database_or_status.GetStatus() << '\n';
+              << db_or.GetStatus() << '\n';
     return 1;
   }
-  if (g_interrupted.load(std::memory_order_acquire)) {
-    std::cerr << "interrupted after opening database\n";
-    return 128 + g_interrupt_signal.load(std::memory_order_seq_cst);
+  if (Interrupted()) {
+    return FailInterrupted("interrupted after opening database");
   }
-  tinylamb::Database& database = *database_or_status.Value();
-  std::optional<tinylamb::TransactionContext> context;
-  tinylamb::SqlEngine engine(database);
-  // One implicit transaction wraps every statement of the script unless
-  // explicit BEGIN/COMMIT/ROLLBACK statements delimit transactions; the first
-  // failure aborts the active transaction (the process exits with non-zero).
-  // D4 / CLI-01: write-transaction output is buffered (spilling to an
-  // anonymous temp file past 16 MiB) and printed only after PreCommit's
-  // durability barrier; a terminal read-only SELECT with no uncommitted writes
-  // streams directly to stdout in 256 KiB chunks.
-  PendingOutputBuffer pending_output;
-  bool in_explicit_txn = false;
-  bool has_statements_in_txn = false;
-  bool txn_has_writes = false;
-  // TransactionContext::Abort() reports rollback failures (undo replay or the
-  // kAbort WAL append) as a Status. Check it at every failure exit so a failed
-  // rollback is not silently misreported as just the original SQL error.
-  const auto abort_with_diagnostic =
-      [](std::optional<tinylamb::TransactionContext>& txn, const char* phase) {
-        if (!txn.has_value()) {
-          return;
-        }
-        const tinylamb::Status status = txn->Abort();
-        if (status != tinylamb::Status::kSuccess) {
-          std::cerr << "rollback after " << phase << " failed: " << status
-                    << '\n';
-        }
-        txn.reset();
-      };
-  const auto flush_pending_output = [&]() -> bool {
-    return pending_output.FlushToStdout(stdio_state);
-  };
-  const auto commit_current = [&]() -> bool {
-    if (!context.has_value()) {
-      return flush_pending_output();
-    }
-    // TransactionManager::PreCommit reports failures as a Status (it catches
-    // internally and never rethrows), so a non-success status is the only
-    // commit-failure channel here.
-    const tinylamb::Status commit_status = context->PreCommit();
-    if (commit_status != tinylamb::Status::kSuccess) {
-      // NOTE: a non-success status can also mean the versions were already
-      // published and only the durability barrier failed; in that case Abort()
-      // is a no-op and re-running the script would double-apply. We still
-      // report failure here (the caller must inspect the scripts' effects).
-      std::cerr << "transaction commit failed (check whether writes were "
-                   "already published): "
-                << commit_status << "\n";
-      abort_with_diagnostic(context, "commit failure");
-      return false;
-    }
-    context.reset();
-    return flush_pending_output();
-  };
-  const auto interrupted = [&context, &pending_output,
-                            &abort_with_diagnostic](const char* phase) {
-    std::cerr << "interrupted " << phase
-              << "; rolling back active transaction\n";
-    pending_output.Clear();
-    abort_with_diagnostic(context, "interrupt");
-    // Shell convention: 128 + the signal that interrupted the run.
-    return 128 + g_interrupt_signal.load(std::memory_order_seq_cst);
-  };
-  std::string batch_buf;
-  batch_buf.reserve(kCliStreamChunkBytes);
-  tinylamb::DataChunk chunk;
-  for (size_t stmt_idx = 0; stmt_idx < statements.size(); ++stmt_idx) {
-    const std::string& statement = statements[stmt_idx];
-    if (g_interrupted.load(std::memory_order_acquire)) {
-      return interrupted("before a statement");
-    }
-    const TxnControlKind txn_ctrl = ClassifyTransactionControl(statement);
-    if (txn_ctrl == TxnControlKind::kBegin ||
-        txn_ctrl == TxnControlKind::kBeginReadOnly) {
-      if (in_explicit_txn) {
-        std::cerr << "WARNING: there is already a transaction in progress\n";
-        continue;
-      }
-      if (has_statements_in_txn) {
-        if (!commit_current()) {
-          return 1;
-        }
-        has_statements_in_txn = false;
-        txn_has_writes = false;
-      } else if (context.has_value()) {
-        abort_with_diagnostic(context, "transaction switch");
-      }
-      context.emplace((txn_ctrl == TxnControlKind::kBeginReadOnly)
-                          ? database.BeginReadOnlyContext()
-                          : database.BeginContext());
-      in_explicit_txn = true;
-      continue;
-    }
-    if (txn_ctrl == TxnControlKind::kCommit) {
-      if (!in_explicit_txn && !has_statements_in_txn) {
-        std::cerr << "WARNING: there is no transaction in progress\n";
-        continue;
-      }
-      if (!commit_current()) {
-        return 1;
-      }
-      in_explicit_txn = false;
-      has_statements_in_txn = false;
-      txn_has_writes = false;
-      continue;
-    }
-    if (txn_ctrl == TxnControlKind::kRollback) {
-      if (!in_explicit_txn && !has_statements_in_txn) {
-        std::cerr << "WARNING: there is no transaction in progress\n";
-        continue;
-      }
-      abort_with_diagnostic(context, "ROLLBACK");
-      pending_output.Clear();
-      in_explicit_txn = false;
-      has_statements_in_txn = false;
-      txn_has_writes = false;
-      continue;
-    }
-    if (!context.has_value()) {
-      context.emplace(database.BeginContext());
-    }
-    try {
-      const char* interrupt_phase = nullptr;
-      int error_exit = 0;
-      {
-        ActiveTxnGuard active_txn(&context->txn_);
-        tinylamb::StatusOr<tinylamb::QueryResult> executed =
-            engine.Execute(*context, statement);
-        // Only the external parser child's transient start-up failures are
-        // retryable. LastError() is cleared at the start of Execute and is not
-        // necessarily filled by every failure path (e.g. a status-only failure
-        // after a write was published), so an empty diagnostic must never be
-        // taken as "transient parse fork failure" -- replaying such a statement
-        // can double-apply DML.
-        if (!executed.HasValue() &&
-            !g_interrupted.load(std::memory_order_acquire) &&
-            engine.LastErrorIsTransientParseFailure() &&
-            !engine.LastStatementType().has_value() &&
-            !engine.LastError().empty()) {
-          executed = engine.Execute(*context, statement);
-        }
-        if (g_interrupted.load(std::memory_order_acquire)) {
-          interrupt_phase = "during statement execution";
-        } else if (!executed.HasValue()) {
-          const std::string& last_error = engine.LastError();
-          std::cerr << "SQL error: " << last_error;
-          if (last_error.empty()) {
-            std::cerr << executed.GetStatus();
-          }
-          std::cerr << '\n';
-          error_exit = 1;
-        } else {
-          const bool is_select =
-              engine.LastStatementType() == tinylamb::StatementType::kSelect;
-          if (!is_select) {
-            txn_has_writes = true;
-          }
-          const bool stream_directly = !in_explicit_txn && !txn_has_writes &&
-                                       is_select && pending_output.Empty() &&
-                                       (stmt_idx + 1 == statements.size());
-          if (stream_directly && !StdoutIdentityMatches(stdio_state)) {
-            std::cerr << "failed to write result output to standard output: "
-                         "standard output descriptor changed\n";
-            error_exit = 2;
-          } else {
-            batch_buf.clear();
-            const auto flush_batch = [&]() -> bool {
-              if (batch_buf.empty()) {
-                return true;
-              }
-              if (stream_directly) {
-                std::cout.write(batch_buf.data(),
-                                static_cast<std::streamsize>(batch_buf.size()));
-                batch_buf.clear();
-                if (!std::cout.good()) {
-                  std::cerr
-                      << "failed to write result output to standard output\n";
-                  return false;
-                }
-                return true;
-              }
-              if (!pending_output.Append(batch_buf)) {
-                std::cerr << "failed to buffer CLI result output\n";
-                return false;
-              }
-              batch_buf.clear();
-              return true;
-            };
-            tinylamb::QueryResult& result = executed.Value();
-            while (result.NextBatch(&chunk) != 0) {
-              if (g_interrupted.load(std::memory_order_acquire)) {
-                interrupt_phase = "while reading query results";
-                break;
-              }
-              AppendChunkRowsFormatted(batch_buf, chunk);
-              if (batch_buf.size() >= kCliStreamChunkBytes) {
-                if (!flush_batch()) {
-                  error_exit = 3;
-                  break;
-                }
-              }
-            }
-            if (interrupt_phase == nullptr && error_exit == 0) {
-              if (g_interrupted.load(std::memory_order_acquire)) {
-                interrupt_phase = "while reading query results";
-              } else if (const tinylamb::Status drain_status =
-                             result.GetStatus();
-                         drain_status != tinylamb::Status::kSuccess) {
-                // Executors latch drain-time failures on their status channel
-                // (NextBatch()==0 reads as EOF): an unchecked overflow would
-                // print as a successful empty result and exit 0.
-                std::cerr << "SQL error: " << drain_status << '\n';
-                error_exit = 4;
-              } else if (!flush_batch()) {
-                error_exit = 3;
-              } else if (stream_directly) {
-                std::cout.flush();
-                if (!std::cout.good()) {
-                  std::cerr
-                      << "failed to write result output to standard output\n";
-                  error_exit = 5;
-                }
-              }
-            }
-          }
-        }
-      }
-      // ActiveTxnGuard is now disarmed before Abort()/reset() can destroy txn_.
-      if (interrupt_phase != nullptr) {
-        return interrupted(interrupt_phase);
-      }
-      if (error_exit != 0) {
-        pending_output.Clear();
-        const char* phase = "SQL error";
-        if (error_exit == 2) {
-          phase = "stdout mismatch";
-        } else if (error_exit == 3) {
-          phase = "output write error";
-        } else if (error_exit == 4) {
-          phase = "drain error";
-        } else if (error_exit == 5) {
-          phase = "stdout flush error";
-        }
-        abort_with_diagnostic(context, phase);
-        return 1;
-      }
-      has_statements_in_txn = true;
-    } catch (const std::exception& error) {
-      std::cerr << "error executing statement: " << error.what() << '\n';
-      pending_output.Clear();
-      abort_with_diagnostic(context, "exception");
-      return 1;
-    } catch (...) {
-      std::cerr << "error executing statement: unknown exception\n";
-      pending_output.Clear();
-      abort_with_diagnostic(context, "unknown exception");
-      return 1;
-    }
-  }
-  // T2799: an interrupt that landed during the last statement still gets a
-  // clean Abort() before the durability barrier rather than a surprise
-  // commit (the buffered output would print, then the signal-default death
-  // would hit during PreCommit).
-  if (g_interrupted.load(std::memory_order_acquire)) {
-    return interrupted("before commit");
-  }
-  if (in_explicit_txn) {
-    // Uncommitted explicit BEGIN block at EOF rolls back and exits non-zero
-    // rather than silently committing or silently discarding writes with
-    // exit 0.
-    std::cerr << "unclosed transaction at end of input; rolling back\n";
-    abort_with_diagnostic(context, "unclosed transaction");
-    pending_output.Clear();
-    return 1;
-  }
-  if (has_statements_in_txn) {
-    if (!commit_current()) {
-      return 1;
-    }
-  } else if (context.has_value()) {
-    abort_with_diagnostic(context, "idle transaction cleanup");
-  }
-  // A SIGINT delivered while PreCommit was blocked on the durability barrier
-  // (or while the buffered result was being written) cannot undo the commit
-  // -- Abort() is a no-op once versions are published -- but reporting a
-  // clean exit would claim the script finished uninterrupted. Keep the
-  // committed output (it belongs to the caller) and surface the interrupt
-  // through the shell-standard 128+SIGINT status.
-  if (g_interrupted.load(std::memory_order_acquire)) {
-    std::cerr << "interrupted during commit/output (transaction was "
-                 "committed)\n";
-    return 128 + g_interrupt_signal.load(std::memory_order_seq_cst);
-  }
-  return 0;
+  return CliSession(*db_or.Value(), stdio_state).RunStatements(statements);
 }
+
+}  // namespace
+}  // namespace tinylamb
+
+int main(int argc, char** argv) { return tinylamb::RunCli(argc, argv); }
