@@ -1082,8 +1082,8 @@ bool PostRewriteNeedsRelational(
         select.Sources()[0], select.Sources()[1]);
     single_rf = (!a.query || is_lifted(a)) && IsPlainJoinEdge(a) &&
                 (a.join_type == JT::kCross || a.join_type == JT::kInner) &&
-                IsRightOrFull(b.join_type) && !b.query && b.join_condition &&
-                IsPlainJoinEdge(b);
+                IsRightOrFull(b.join_type) && (!b.query || is_lifted(b)) &&
+                b.join_condition && IsPlainJoinEdge(b);
   }
   static const bool trace_route = pl::GetEnv("TINYLAMB_TRACE_ROUTE") != nullptr;
   for (const SelSrc& s : select.Sources()) {
