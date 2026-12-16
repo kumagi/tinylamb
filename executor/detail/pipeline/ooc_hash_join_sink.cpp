@@ -1705,7 +1705,7 @@ Status TryBuildColumnarBuildChunk(const Ctx* ctx, JoinCtx& jc,
       break;
     }
   }
-  const size_t max_rows = all_fixed_width ? size_t{4000000} : size_t{1000000};
+  const size_t max_rows = all_fixed_width ? size_t{4000000} : size_t{2000000};
   const size_t max_bytes =
       all_fixed_width ? (size_t{64} << 20) : (size_t{256} << 20);
   const size_t est_bytes =

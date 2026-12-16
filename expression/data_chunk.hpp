@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -52,6 +53,10 @@ class ColumnVector {
   void AppendStringViewBatch(const std::string_view* values,
                              const uint8_t* nulls, size_t count,
                              ZoneMap* zone_map = nullptr);
+  void AppendDictCodeBatch(
+      const std::shared_ptr<const std::vector<std::string>>& dict,
+      const uint8_t* codes, const uint8_t* nulls, size_t count,
+      ZoneMap* zone_map = nullptr);
   void Reset();
   void Reserve(size_t capacity);
   void ReserveAdditional(size_t extra);
@@ -71,7 +76,20 @@ class ColumnVector {
     return doubles_;
   }
   [[nodiscard]] const std::vector<std::string>& StringData() const {
+    if (!dict_materialized_) {
+      MaterializeDictStrings();
+    }
     return strings_;
+  }
+  [[nodiscard]] bool HasDictCodes() const noexcept {
+    return !dict_materialized_ && dict_entries_ != nullptr &&
+           dict_codes_.size() >= size_;
+  }
+  [[nodiscard]] const uint8_t* DictCodes() const noexcept {
+    return dict_codes_.data();
+  }
+  [[nodiscard]] const std::vector<std::string>& DictEntries() const noexcept {
+    return *dict_entries_;
   }
   [[nodiscard]] const std::vector<Value>& NestedData() const noexcept {
     return nested_;
@@ -107,6 +125,9 @@ class ColumnVector {
     std::vector<double>().swap(doubles_);
     std::vector<std::string>().swap(strings_);
     std::vector<std::string>().swap(string_spare_);
+    std::vector<uint8_t>().swap(dict_codes_);
+    dict_entries_.reset();
+    dict_materialized_ = true;
     std::vector<Value>().swap(nested_);
     return true;
   }
@@ -154,6 +175,7 @@ class ColumnVector {
   void AppendDefault();
   void EnsureNullBit(size_t index, bool is_null);
   void MaterializeInferredStorage();
+  void MaterializeDictStrings() const;
   void PromoteToHeterogeneous();
 
   ValueType type_;
@@ -167,8 +189,11 @@ class ColumnVector {
   std::vector<uint64_t> null_bitmap_;
   std::vector<int64_t> integers_;
   std::vector<double> doubles_;
-  std::vector<std::string> strings_;
-  std::vector<std::string> string_spare_;
+  mutable std::vector<std::string> strings_;
+  mutable std::vector<std::string> string_spare_;
+  std::shared_ptr<const std::vector<std::string>> dict_entries_;
+  std::vector<uint8_t> dict_codes_;
+  mutable bool dict_materialized_{true};
   std::vector<Value> nested_;
 };
 

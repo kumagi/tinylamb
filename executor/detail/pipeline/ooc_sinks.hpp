@@ -541,6 +541,7 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<CompactAggInputView> compact_agg_views_;
   std::vector<uint32_t> compact_phys_rows_;
   std::vector<uint32_t> compact_gids_;
+  std::vector<uint64_t> compact_hashes_;
   bool int64_key_index_active_{false};
   bool int64_key_is_unsigned_{false};
   ValueType int64_key_type_{ValueType::kNull};

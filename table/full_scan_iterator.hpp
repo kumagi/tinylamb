@@ -83,7 +83,10 @@ struct TypedCellBatch {
   std::vector<uint8_t> nulls;
   std::vector<std::vector<uint8_t>> varchar_bytes;
   std::vector<std::vector<uint32_t>> varchar_ends;
+  std::vector<std::vector<uint8_t>> varchar_dict_codes;
+  std::vector<std::shared_ptr<const std::vector<std::string>>> varchar_dicts;
   size_t rows{0};
+  bool any_null{false};
   bool capture_positions{false};
   std::vector<RowPosition> positions;
 
@@ -94,16 +97,21 @@ struct TypedCellBatch {
     slot_unsigned = std::move(unsigned_flags);
     varchar_bytes.clear();
     varchar_ends.clear();
+    varchar_dict_codes.clear();
+    varchar_dicts.clear();
     for (const ValueType type : slot_types) {
       if (type == ValueType::kVarChar || type == ValueType::kBytes) {
         varchar_bytes.emplace_back();
         varchar_ends.emplace_back();
+        varchar_dict_codes.emplace_back();
+        varchar_dicts.emplace_back();
       }
     }
   }
   // Drops decoded rows while keeping capacity, schema, and sticky cells/nulls.
   void Reset() {
     rows = 0;
+    any_null = false;
     positions.clear();
     for (auto& ends : varchar_ends) {
       ends.clear();
@@ -111,10 +119,46 @@ struct TypedCellBatch {
     for (auto& bytes : varchar_bytes) {
       bytes.clear();
     }
+    for (auto& codes : varchar_dict_codes) {
+      codes.clear();
+    }
+    for (auto& dict : varchar_dicts) {
+      dict.reset();
+    }
+  }
+  void MaterializeDictSlotToBytes(size_t vslot) {
+    if (vslot >= varchar_dicts.size() || varchar_dicts[vslot] == nullptr) {
+      return;
+    }
+    const auto& entries = *varchar_dicts[vslot];
+    const auto& codes = varchar_dict_codes[vslot];
+    auto& dst_bytes = varchar_bytes[vslot];
+    auto& dst_ends = varchar_ends[vslot];
+    dst_ends.reserve(dst_ends.size() + codes.size());
+    for (uint8_t c : codes) {
+      if (c < entries.size()) {
+        const std::string& s = entries[c];
+        dst_bytes.insert(dst_bytes.end(), s.begin(), s.end());
+      }
+      dst_ends.push_back(static_cast<uint32_t>(dst_bytes.size()));
+    }
+    varchar_dict_codes[vslot].clear();
+    varchar_dicts[vslot].reset();
   }
   [[nodiscard]] std::string_view Varchar(size_t row,
                                          size_t varchar_slot) const {
-    if (row >= rows || varchar_slot >= varchar_ends.size() ||
+    if (row >= rows) {
+      return {};
+    }
+    if (varchar_slot < varchar_dicts.size() &&
+        varchar_dicts[varchar_slot] != nullptr &&
+        row < varchar_dict_codes[varchar_slot].size()) {
+      const uint8_t code = varchar_dict_codes[varchar_slot][row];
+      const auto& entries = *varchar_dicts[varchar_slot];
+      return code < entries.size() ? std::string_view(entries[code])
+                                   : std::string_view{};
+    }
+    if (varchar_slot >= varchar_ends.size() ||
         varchar_slot >= varchar_bytes.size() ||
         row >= varchar_ends[varchar_slot].size()) {
       return {};

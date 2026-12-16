@@ -1167,26 +1167,36 @@ Status ParallelTableScanSource::FillTypedBatch(Iterator* iter,
     ColumnVector& values = out->ColumnAt(col);
     ZoneMap* zone = out->MutableZoneMapAt(col);
     bool any_null = false;
-    for (size_t row = 0, cell = col; row < count;
-         ++row, cell += batch->stride) {
-      const uint8_t is_null = batch->nulls[cell];
-      nulls[row] = is_null;
-      any_null |= (is_null != 0U);
+    if (batch->any_null) {
+      for (size_t row = 0, cell = col; row < count;
+           ++row, cell += batch->stride) {
+        const uint8_t is_null = batch->nulls[cell];
+        nulls[row] = is_null;
+        any_null |= (is_null != 0U);
+      }
     }
     const uint8_t* null_ptr = any_null ? nulls.data() : nullptr;
     if (type == ValueType::kVarChar || type == ValueType::kBytes) {
-      for (size_t row = 0; row < count; ++row) {
-        strings[row] = batch->Varchar(row, variable_slot);
-      }
-      ++variable_slot;
-      if (type == ValueType::kVarChar) {
-        values.AppendStringViewBatch(strings.data(), null_ptr, count, zone);
+      const size_t vslot = variable_slot++;
+      if (type == ValueType::kVarChar && vslot < batch->varchar_dicts.size() &&
+          batch->varchar_dicts[vslot] != nullptr &&
+          batch->varchar_dict_codes[vslot].size() == count) {
+        values.AppendDictCodeBatch(batch->varchar_dicts[vslot],
+                                   batch->varchar_dict_codes[vslot].data(),
+                                   null_ptr, count, zone);
       } else {
         for (size_t row = 0; row < count; ++row) {
-          Value value =
-              (nulls[row] != 0U) ? Value() : Value::Bytes(strings[row]);
-          zone->Add(value);
-          values.Append(std::move(value));
+          strings[row] = batch->Varchar(row, vslot);
+        }
+        if (type == ValueType::kVarChar) {
+          values.AppendStringViewBatch(strings.data(), null_ptr, count, zone);
+        } else {
+          for (size_t row = 0; row < count; ++row) {
+            Value value =
+                (nulls[row] != 0U) ? Value() : Value::Bytes(strings[row]);
+            zone->Add(value);
+            values.Append(std::move(value));
+          }
         }
       }
     } else if (type == ValueType::kDouble) {

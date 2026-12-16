@@ -1342,6 +1342,7 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
     cursor += DeserializeSlot(cursor, &encoded_count);
     auto set_null_slot = [&](size_t kept_slot) {
       batch->nulls[base + kept_slot] = 1;
+      batch->any_null = true;
       if (const size_t vs = typed_varchar_slot_[kept_slot]; vs != SIZE_MAX) {
         batch->varchar_ends[vs][index] =
             static_cast<uint32_t>(batch->varchar_bytes[vs].size());
@@ -2001,6 +2002,15 @@ bool EmitColumnarSlice(TypedCellBatch* batch, size_t count_offset, uint32_t r0,
     }
     auto& dst_bytes = batch->varchar_bytes[vslot];
     auto& dst_ends = batch->varchar_ends[vslot];
+    if (batch->slot_types[k] == ValueType::kVarChar &&
+        col.template TryEmitDictCodes<Dense>(
+            r0, match_rows, n, count_offset, &batch->varchar_dicts[vslot],
+            &batch->varchar_dict_codes[vslot])) {
+      continue;
+    }
+    if (batch->varchar_dicts[vslot] != nullptr) {
+      batch->MaterializeDictSlotToBytes(vslot);
+    }
     if (col.template TryEmitSingleByte<Dense>(r0, match_rows, n, dst_bytes,
                                               dst_ends, status)) {
       if (!status->ok()) {
@@ -2040,8 +2050,12 @@ bool FullScanIterator::EmitColumnarRowAt(TypedCellBatch* batch,
   for (size_t k = 0; k < typed_keep_slots_.size(); ++k) {
     const auto& col = resolve_col(typed_keep_slots_[k]);
     const size_t vslot = typed_varchar_slot_[k];
+    if (vslot != SIZE_MAX && batch->varchar_dicts[vslot] != nullptr) {
+      batch->MaterializeDictSlotToBytes(vslot);
+    }
     if (col.IsNull(row)) {
       batch->nulls[base + k] = 1;
+      batch->any_null = true;
       if (vslot != SIZE_MAX) {
         batch->varchar_ends[vslot].push_back(
             static_cast<uint32_t>(batch->varchar_bytes[vslot].size()));
@@ -2301,6 +2315,47 @@ struct ColWrapper {
   }
   [[nodiscard]] std::string_view VarcharAt(size_t r) const noexcept {
     return col.VarcharAt(r);
+  }
+  template <bool Dense>
+  bool TryEmitDictCodes(
+      uint32_t r0, const uint32_t* match_rows, size_t n, size_t count_offset,
+      std::shared_ptr<const std::vector<std::string>>* dst_dict,
+      std::vector<uint8_t>* dst_codes) const {
+    if constexpr (!kIsLSTable) {
+      return false;
+    } else {
+      if (col.dict == nullptr || !col.dict->active ||
+          col.dict->value_type != ValueType::kVarChar ||
+          col.dict->shared_entries == nullptr) {
+        return false;
+      }
+      if (!col.is_const_code &&
+          (Dense ? col.dict_codes.size() < r0 + n : col.dict_codes.empty())) {
+        return false;
+      }
+      if (count_offset > 0 &&
+          (*dst_dict == nullptr ||
+           dst_dict->get() != col.dict->shared_entries.get())) {
+        return false;
+      }
+      if (*dst_dict == nullptr) {
+        *dst_dict = col.dict->shared_entries;
+      }
+      const size_t old = dst_codes->size();
+      dst_codes->resize(old + n);
+      uint8_t* __restrict out = dst_codes->data() + old;
+      if (col.is_const_code) {
+        std::memset(out, col.const_code, n);
+      } else if constexpr (Dense) {
+        std::memcpy(out, col.dict_codes.data() + r0, n);
+      } else {
+        const uint8_t* __restrict src = col.dict_codes.data();
+        for (size_t i = 0; i < n; ++i) {
+          out[i] = src[match_rows[i]];
+        }
+      }
+      return true;
+    }
   }
   template <bool Dense>
   bool TryEmitSingleByte(uint32_t r0, const uint32_t* match_rows, size_t n,

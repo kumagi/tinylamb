@@ -710,6 +710,11 @@ LSTableColumnDictionary MakeDictionaryView(const LSTableColumnDictionary& src) {
   out.code_counts = src.code_counts;
   out.code_first_row = src.code_first_row;
   out.encounter_codes = src.encounter_codes;
+  if (src.shared_entries != nullptr) {
+    out.shared_entries = src.shared_entries;
+  } else {
+    out.PopulateSharedEntries();
+  }
   return out;
 }
 
@@ -1350,6 +1355,7 @@ void AnalyzeByteStringColumn(LSTableStore* store, slot_t c, bool any_null,
           [&](size_t, const LSTableColumnBlock& col, uint32_t r) {
             return byte_to_code[col.varchar_bytes[r]];
           });
+      dict.PopulateSharedEntries();
     }
     return;
   }
@@ -1384,6 +1390,7 @@ void AnalyzeByteStringColumn(LSTableStore* store, slot_t c, bool any_null,
           [&](size_t bi, const LSTableColumnBlock&, uint32_t r) {
             return old_to_new[sd->block_codes[bi][r]];
           });
+      dict.PopulateSharedEntries();
     }
     sd->ReleaseAndClear(store->memory_charge.get());
     return;

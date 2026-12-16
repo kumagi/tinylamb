@@ -82,6 +82,25 @@ struct LSTableColumnDictionary {
   std::span<const uint32_t> utc_minute_bucket_view{};
   std::span<const uint32_t> utc_minute_exemplar_code_view{};
   std::array<uint8_t, 256> single_byte_chars{};
+  std::shared_ptr<const std::vector<std::string>> shared_entries;
+
+  void PopulateSharedEntries() {
+    if (!active || value_type != ValueType::kVarChar) {
+      shared_entries.reset();
+      return;
+    }
+    const size_t cnt = StringEntryCount();
+    if (cnt == 0 || cnt > kMaxEntries) {
+      shared_entries.reset();
+      return;
+    }
+    auto v = std::make_shared<std::vector<std::string>>();
+    v->reserve(cnt);
+    for (size_t i = 0; i < cnt; ++i) {
+      v->emplace_back(StringEntryAt(i));
+    }
+    shared_entries = std::move(v);
+  }
 
   [[nodiscard]] std::span<const uint8_t> NarrowCodes() const noexcept {
     return !narrow_codes_view.empty() ? narrow_codes_view

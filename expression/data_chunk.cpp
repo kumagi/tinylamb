@@ -343,6 +343,9 @@ void ColumnVector::PushRecycledString(std::string_view sv) {
 void ColumnVector::PushRecycledEmptyString() { PushRecycledString({}); }
 
 void ColumnVector::PromoteToHeterogeneous() {
+  if (!dict_materialized_) {
+    MaterializeDictStrings();
+  }
   if (heterogeneous_) {
     return;
   }
@@ -392,6 +395,9 @@ bool ColumnVector::PrepareAppendScalar(ValueType in_type, bool in_unsigned,
 
 template <typename ValRef>
 void ColumnVector::AppendImpl(ValRef&& value) {
+  if (!dict_materialized_) {
+    MaterializeDictStrings();
+  }
   const bool is_null = value.IsNull();
   const bool mixed_text = !is_null && value.type == ValueType::kVarChar &&
                           type_ == ValueType::kVarChar && observed_collation_ &&
@@ -448,6 +454,12 @@ void ColumnVector::Append(Value&& value) { AppendImpl(std::move(value)); }
 
 void ColumnVector::AppendFrom(const ColumnVector& source, size_t index) {
   assert(index < source.Size() && "ColumnVector::AppendFrom out of range");
+  if (!dict_materialized_) {
+    MaterializeDictStrings();
+  }
+  if (!source.dict_materialized_) {
+    source.MaterializeDictStrings();
+  }
   if (source.IsHeterogeneous() || heterogeneous_) {
     Append(source.ValueAt(index));
     return;
@@ -549,6 +561,12 @@ void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
                                      IdxFn&& index_at) {
   if (count == 0) {
     return;
+  }
+  if (!dict_materialized_) {
+    MaterializeDictStrings();
+  }
+  if (!source.dict_materialized_) {
+    source.MaterializeDictStrings();
   }
   if (&source == this || source.IsHeterogeneous() || heterogeneous_) {
     for (size_t i = 0; i < count; ++i) {
@@ -672,6 +690,9 @@ void ColumnVector::AppendGatherFrom(const ColumnVector& source,
 void ColumnVector::AppendNullBatch(size_t count, ZoneMap* zone_map) {
   if (count == 0) {
     return;
+  }
+  if (!dict_materialized_) {
+    MaterializeDictStrings();
   }
   const size_t old_size = size_;
   ResizeBitmapForAppend(count);
@@ -874,6 +895,9 @@ void ColumnVector::AppendStringViewBatch(const std::string_view* values,
   if (count == 0 || values == nullptr) {
     return;
   }
+  if (!dict_materialized_) {
+    MaterializeDictStrings();
+  }
   if (!PrepareTypedBatch(ValueType::kVarChar, false, true)) {
     AppendBoxedBatch(this, count, zone_map, [&](size_t i) {
       return (nulls != nullptr && nulls[i] != 0)
@@ -936,6 +960,131 @@ void ColumnVector::AppendStringViewBatch(const std::string_view* values,
   }
 }
 
+void ColumnVector::MaterializeDictStrings() const {
+  if (dict_materialized_) {
+    return;
+  }
+  strings_.clear();
+  strings_.reserve(size_);
+  if (dict_entries_ != nullptr) {
+    const auto& entries = *dict_entries_;
+    const size_t n = size_;
+    const bool has_nulls = !null_bitmap_.empty();
+    for (size_t i = 0; i < n; ++i) {
+      if (has_nulls && IsNull(i)) {
+        strings_.emplace_back();
+      } else {
+        const uint8_t c = dict_codes_[i];
+        strings_.emplace_back(c < entries.size() ? entries[c] : std::string{});
+      }
+    }
+  } else {
+    strings_.resize(size_);
+  }
+  dict_materialized_ = true;
+}
+
+void ColumnVector::AppendDictCodeBatch(
+    const std::shared_ptr<const std::vector<std::string>>& dict,
+    const uint8_t* codes, const uint8_t* nulls, size_t count,
+    ZoneMap* zone_map) {
+  if (count == 0 || codes == nullptr || dict == nullptr || dict->empty()) {
+    return;
+  }
+  if (size_ == 0 && !heterogeneous_ &&
+      (type_ == ValueType::kVarChar || type_ == ValueType::kNull) &&
+      collation_ == Collation::kNone && !mixed_collation_) {
+    type_ = ValueType::kVarChar;
+    unsigned_ = false;
+    if (dict_entries_.get() != dict.get()) {
+      dict_entries_ = dict;
+    }
+    dict_codes_.assign(codes, codes + count);
+    strings_.clear();
+    dict_materialized_ = false;
+    ResizeBitmapForAppend(count);
+    size_t null_cnt = 0;
+    const auto& entries = *dict_entries_;
+    const size_t dsz = entries.size();
+    if (nulls == nullptr) {
+      if (zone_map != nullptr) {
+        std::array<uint64_t, 4> seen{};
+        for (size_t i = 0; i < count; ++i) {
+          const uint8_t c = codes[i];
+          seen[c >> 6U] |= uint64_t{1} << (c & 63U);
+        }
+        bool first = true;
+        std::string_view mn;
+        std::string_view mx;
+        for (size_t w = 0; w < 4; ++w) {
+          uint64_t bits = seen[w];
+          while (bits != 0) {
+            const auto bit = static_cast<size_t>(std::countr_zero(bits));
+            bits &= bits - 1;
+            const size_t code = (w << 6U) | bit;
+            const std::string_view sv = code < dsz
+                                            ? std::string_view(entries[code])
+                                            : std::string_view{};
+            if (first) {
+              mn = mx = sv;
+              first = false;
+            } else {
+              if (sv < mn) {
+                mn = sv;
+              }
+              if (sv > mx) {
+                mx = sv;
+              }
+            }
+          }
+        }
+        if (!first) {
+          zone_map->AddStringRange(mn, mx, count);
+        }
+      }
+    } else {
+      std::string_view mn;
+      std::string_view mx;
+      size_t non_null = 0;
+      for (size_t i = 0; i < count; ++i) {
+        if (nulls[i] != 0) {
+          null_bitmap_[i / 64] |= uint64_t{1} << (i % 64);
+          ++null_cnt;
+        } else {
+          if (zone_map != nullptr) {
+            const uint8_t c = codes[i];
+            const std::string_view sv =
+                c < dsz ? std::string_view(entries[c]) : std::string_view{};
+            mn = (non_null == 0) ? sv : std::min(mn, sv);
+            mx = (non_null == 0) ? sv : std::max(mx, sv);
+          }
+          ++non_null;
+        }
+      }
+      if (zone_map != nullptr) {
+        zone_map->AddNulls(null_cnt);
+        zone_map->AddStringRange(mn, mx, non_null);
+      }
+    }
+    if (count > null_cnt && !observed_collation_) {
+      observed_collation_ = true;
+      collation_ = Collation::kNone;
+    }
+    return;
+  }
+  std::vector<std::string_view> views(count);
+  const auto& entries = *dict;
+  const size_t dsz = entries.size();
+  for (size_t i = 0; i < count; ++i) {
+    if (nulls != nullptr && nulls[i] != 0) {
+      continue;
+    }
+    const uint8_t c = codes[i];
+    views[i] = c < dsz ? std::string_view(entries[c]) : std::string_view{};
+  }
+  AppendStringViewBatch(views.data(), nulls, count, zone_map);
+}
+
 void ColumnVector::Reset() {
   size_ = 0;
   unsigned_ = false;
@@ -962,6 +1111,8 @@ void ColumnVector::Reset() {
     }
   }
   strings_.clear();
+  dict_codes_.clear();
+  dict_materialized_ = true;
   nested_.clear();
 }
 
@@ -1041,7 +1192,16 @@ Value ColumnVector::ValueAt(size_t index) const {
     case ValueType::kDouble:
       return Value(doubles_[index]);
     case ValueType::kVarChar: {
-      Value v{std::string(strings_[index])};
+      std::string s;
+      if (!dict_materialized_ && dict_entries_ != nullptr) {
+        const uint8_t c = dict_codes_[index];
+        if (c < dict_entries_->size()) {
+          s = (*dict_entries_)[c];
+        }
+      } else {
+        s = strings_[index];
+      }
+      Value v{std::move(s)};
       if (!mixed_collation_ && collation_ != Collation::kNone) {
         return v.WithCollation(static_cast<uint8_t>(collation_));
       }

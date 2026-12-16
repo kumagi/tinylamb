@@ -2277,6 +2277,7 @@ struct TlcsFile::Helper {
             d.single_byte_chars[i] = static_cast<uint8_t>(d.entries[i][0]);
           }
         }
+        d.PopulateSharedEntries();
       }
     }
     return Status::kSuccess;

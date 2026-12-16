@@ -4363,6 +4363,10 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
 
   std::array<const int64_t*, 4> key_ptrs{};
   std::array<const std::string*, 4> key_str_ptrs{};
+  std::array<const uint8_t*, 4> key_dict_codes{};
+  std::array<const std::vector<std::string>*, 4> key_dict_entries{};
+  std::array<std::array<int64_t, 256>, 4> key_dict_packed{};
+  std::array<bool, 4> key_dict_all_inline{};
   std::array<const ColumnVector*, 4> key_cols{};
   std::array<bool, 4> key_all_null{};
   std::array<bool, 4> key_has_nulls{};
@@ -4377,7 +4381,12 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     const ValueType col_type = col.Type();
     const bool is_int_like = (col_type == VT::kInt64 || col_type == VT::kDate);
     const bool is_unsigned = (col_type == VT::kInt64 && col.IsUnsigned());
+    const bool is_dict_varchar =
+        (col_type == VT::kVarChar &&
+         col.ColumnCollation() == Collation::kNone &&
+         !col.HasMixedCollation() && col.HasDictCodes());
     const bool is_plain_varchar =
+        is_dict_varchar ||
         (col_type == VT::kVarChar &&
          col.ColumnCollation() == Collation::kNone &&
          !col.HasMixedCollation() && col.StringData().size() >= phys_n);
@@ -4395,7 +4404,22 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     key_has_nulls[k] = key_all_null[k] || HasAnyNullInColumn(col);
     key_ptrs[k] =
         (!key_all_null[k] && is_int_like) ? col.IntegerData().data() : nullptr;
-    key_str_ptrs[k] = is_plain_varchar ? col.StringData().data() : nullptr;
+    if (is_dict_varchar) {
+      key_dict_codes[k] = col.DictCodes();
+      const auto& entries = col.DictEntries();
+      key_dict_entries[k] = &entries;
+      bool all_in = true;
+      for (size_t c = 0; c < entries.size() && c < 256; ++c) {
+        if (entries[c].size() <= CompactState::kMaxInlineStrLen) {
+          key_dict_packed[k][c] = CompactState::PackInlineString(entries[c]);
+        } else {
+          all_in = false;
+        }
+      }
+      key_dict_all_inline[k] = all_in;
+    } else if (is_plain_varchar) {
+      key_str_ptrs[k] = col.StringData().data();
+    }
     chunk_key_types[k] = col_type;
     if (is_plain_varchar) {
       chunk_has_varchar = true;
@@ -4639,6 +4663,44 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       if (av.agg_type == AT::kSum && !av.has_nulls && direct_idx) {
         if (av.f64 != nullptr) {
           const double* vals = av.f64;
+          const size_t ng_cur = compact_->num_groups;
+          if (ng_cur <= 64) {
+            std::array<double, 64> lsum{};
+            std::array<uint64_t, 64> lcnt{};
+            for (size_t idx = range_begin; idx < range_end; ++idx) {
+              const uint32_t g = gids[idx];
+              lsum[g] += vals[idx];
+              lcnt[g] += 1;
+            }
+            bool all_finite = true;
+            for (size_t g = 0; g < ng_cur; ++g) {
+              if (lcnt[g] > 0 && !std::isfinite(lsum[g])) {
+                all_finite = false;
+                break;
+              }
+            }
+            if (all_finite) {
+              for (size_t g = 0; g < ng_cur; ++g) {
+                if (lcnt[g] == 0) {
+                  continue;
+                }
+                const size_t off = (g * na) + a;
+                CompactState::CompactAggSlot& slot = slots[off];
+                uint8_t& meta = metas[off];
+                if ((meta & CompactState::kKindMask) ==
+                    CompactState::kKindEmpty) {
+                  meta = (meta & CompactState::kFlagInfSeen) |
+                         CompactState::kKindDouble;
+                  slot.f64 = lsum[g];
+                  slot.count = lcnt[g];
+                } else {
+                  slot.f64 += lsum[g];
+                  slot.count += lcnt[g];
+                }
+              }
+              continue;
+            }
+          }
           for (size_t idx = range_begin; idx < range_end; ++idx) {
             const size_t off = (static_cast<size_t>(gids[idx]) * na) + a;
             CompactState::CompactAggSlot& slot = slots[off];
@@ -4690,6 +4752,32 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       if (av.agg_type == AT::kAvg && !av.has_nulls && direct_idx) {
         if (av.f64 != nullptr) {
           const double* vals = av.f64;
+          const size_t ng_cur = compact_->num_groups;
+          if (ng_cur <= 64) {
+            std::array<double, 64> lsum{};
+            std::array<uint64_t, 64> lcnt{};
+            for (size_t idx = range_begin; idx < range_end; ++idx) {
+              const uint32_t g = gids[idx];
+              lsum[g] += vals[idx];
+              lcnt[g] += 1;
+            }
+            for (size_t g = 0; g < ng_cur; ++g) {
+              if (lcnt[g] == 0) {
+                continue;
+              }
+              const size_t off = (g * na) + a;
+              CompactState::CompactAggSlot& slot = slots[off];
+              if (slot.count == 0) {
+                metas[off] = CompactState::kKindDouble;
+                slot.f64 = lsum[g];
+                slot.count = lcnt[g];
+              } else {
+                slot.f64 += lsum[g];
+                slot.count += lcnt[g];
+              }
+            }
+            continue;
+          }
           for (size_t idx = range_begin; idx < range_end; ++idx) {
             const size_t off = (static_cast<size_t>(gids[idx]) * na) + a;
             CompactState::CompactAggSlot& slot = slots[off];
@@ -4897,6 +4985,25 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   int64_t last_pair_k1 = 0;
   uint8_t last_pair_null = 0;
   uint32_t last_pair_gid = CompactState::kEmptyBucket;
+  const bool use_prefetch_i64 =
+      !use_varchar_keys && ng == 1 && !compact_->dense_active &&
+      compact_->buckets.size() >= 16384 && !key_all_null[0];
+  if (use_prefetch_i64) {
+    compact_hashes_.resize(active_rows);
+    const int64_t* kp = key_ptrs[0];
+    const bool hn = key_has_nulls[0];
+    const ColumnVector* kc = key_cols[0];
+    for (size_t i = 0; i < active_rows; ++i) {
+      const size_t lr =
+          use_selection ? static_cast<size_t>(input_filter_selected_[i]) : i;
+      const size_t pr =
+          input_has_sel ? static_cast<size_t>(compact_phys_rows_[i]) : lr;
+      const bool isn = hn && kc->IsNull(pr);
+      const int64_t kv = isn ? 0 : kp[pr];
+      const uint8_t nm = isn ? uint8_t{1} : uint8_t{0};
+      compact_hashes_[i] = CompactState::MixKey(&kv, nm, 1);
+    }
+  }
   for (size_t idx = 0; idx < active_rows; ++idx) {
     current_row_idx = idx;
     if ((idx & 4095U) == 0) {
@@ -4943,6 +5050,26 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         if (is_null) {
           null_mask |= static_cast<uint8_t>(1U << k);
           kvals[k] = 0;
+        } else if (key_dict_codes[k] != nullptr) {
+          const uint8_t code = key_dict_codes[k][phys_r];
+          if (key_dict_all_inline[k]) {
+            kvals[k] = key_dict_packed[k][code];
+          } else {
+            const auto& entries = *key_dict_entries[k];
+            const std::string_view sv = code < entries.size()
+                                            ? std::string_view(entries[code])
+                                            : std::string_view{};
+            if (sv.size() <= CompactState::kMaxInlineStrLen) {
+              kvals[k] = key_dict_packed[k][code];
+            } else {
+              if (sv.size() > CompactState::kMaxArenaStrLen) {
+                return demote();
+              }
+              kvals[k] = 0;
+              kstrs[k] = sv;
+              extra_str_bytes += sv.size();
+            }
+          }
         } else if (key_str_ptrs[k] != nullptr) {
           const std::string_view sv(key_str_ptrs[k][phys_r]);
           if (sv.size() <= CompactState::kMaxInlineStrLen) {
@@ -5009,10 +5136,21 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         continue;
       }
       const uint64_t khash =
-          has_arena_str ? CompactState::MixKeyWithStrings(
-                              kvals.data(), kstrs.data(), null_mask, ng,
-                              compact_->key_types.data())
-                        : CompactState::MixKey(kvals.data(), null_mask, ng);
+          use_prefetch_i64
+              ? compact_hashes_[idx]
+              : (has_arena_str
+                     ? CompactState::MixKeyWithStrings(
+                           kvals.data(), kstrs.data(), null_mask, ng,
+                           compact_->key_types.data())
+                     : CompactState::MixKey(kvals.data(), null_mask, ng));
+      if (use_prefetch_i64 && idx + 8 < active_rows &&
+          !compact_->buckets.empty()) {
+        const size_t bmask = compact_->buckets.size() - 1;
+        __builtin_prefetch(
+            &compact_->buckets[static_cast<size_t>(compact_hashes_[idx + 8]) &
+                               bmask],
+            0, 1);
+      }
       gid = compact_->FindWithHash(kvals.data(), null_mask, khash,
                                    has_arena_str ? kstrs.data() : nullptr);
       if (gid == CompactState::kEmptyBucket) {
