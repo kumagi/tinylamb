@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1912,6 +1913,95 @@ TEST(JitTest, StageCachePreservesPerQueryReferencedColumns) {
   EXPECT_EQ(sel_rows, 2U);
   EXPECT_EQ(states[0].count, 2U);
   EXPECT_EQ(states[0].value, 600);
+}
+
+TEST(JitTest, ExtractDatePartAndDictVarcharCaseMatchAst) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+
+  const Schema schema("t", {Column("d", ValueType::kDate),
+                            Column("p_type", ValueType::kVarChar),
+                            Column("price", ValueType::kDouble)});
+  const Expression yr_expr =
+      FunctionCallExp("extract_year", {ColumnValueExp("d")});
+  const Expression mo_expr =
+      FunctionCallExp("extract_month", {ColumnValueExp("d")});
+  const Expression dy_expr =
+      FunctionCallExp("extract_day", {ColumnValueExp("d")});
+  const Expression case_expr = CaseExpressionExp(
+      {{BinaryExpressionExp(ColumnValueExp("p_type"), BinaryOperation::kLike,
+                            ConstantValueExp(Value("PROMO%"))),
+        BinaryExpressionExp(ColumnValueExp("price"), BinaryOperation::kMultiply,
+                            ConstantValueExp(Value(0.9)))}},
+      ConstantValueExp(Value(0.0)));
+
+  const auto yr_bc = BytecodeCompiler::Compile(yr_expr, schema);
+  const auto mo_bc = BytecodeCompiler::Compile(mo_expr, schema);
+  const auto dy_bc = BytecodeCompiler::Compile(dy_expr, schema);
+  const auto case_bc = BytecodeCompiler::Compile(case_expr, schema);
+  ASSERT_TRUE(yr_bc.has_value());
+  ASSERT_TRUE(mo_bc.has_value());
+  ASSERT_TRUE(dy_bc.has_value());
+  ASSERT_TRUE(case_bc.has_value());
+
+  const auto yr_jit = JitBranchlessProgram::CompileForChunk(*yr_bc, schema);
+  const auto mo_jit = JitBranchlessProgram::CompileForChunk(*mo_bc, schema);
+  const auto dy_jit = JitBranchlessProgram::CompileForChunk(*dy_bc, schema);
+  const auto case_jit = JitBranchlessProgram::CompileForChunk(*case_bc, schema);
+  ASSERT_TRUE(yr_jit.has_value());
+  ASSERT_TRUE(mo_jit.has_value());
+  ASSERT_TRUE(dy_jit.has_value());
+  ASSERT_TRUE(case_jit.has_value());
+  EXPECT_TRUE(case_jit->HasDictVarcharPreds());
+
+  DataChunk chunk;
+  chunk.Reset(schema, 4);
+  const std::array<int64_t, 4> days = {
+      std::chrono::sys_days{std::chrono::year{1969} / 12 / 31}
+          .time_since_epoch()
+          .count(),
+      std::chrono::sys_days{std::chrono::year{2000} / 2 / 29}
+          .time_since_epoch()
+          .count(),
+      std::chrono::sys_days{std::chrono::year{2026} / 12 / 17}
+          .time_since_epoch()
+          .count(),
+      0};
+  const std::array<uint8_t, 4> dnulls = {0, 0, 0, 1};
+  chunk.ColumnAt(0).AppendIntBatch(ValueType::kDate, false, days.data(),
+                                   dnulls.data(), 4, nullptr);
+  auto dict = std::make_shared<std::vector<std::string>>(
+      std::vector<std::string>{"PROMO BRUSHED", "STANDARD ANODIZED"});
+  const std::array<uint8_t, 4> codes = {0, 1, 0, 0};
+  const std::array<uint8_t, 4> snulls = {0, 0, 0, 1};
+  chunk.ColumnAt(1).AppendDictCodeBatch(dict, codes.data(), snulls.data(), 4,
+                                        nullptr);
+  const std::array<double, 4> prices = {100.0, 200.0, 50.0, 10.0};
+  chunk.ColumnAt(2).AppendDoubleBatch(prices.data(), nullptr, 4, nullptr);
+  chunk.CommitBatchAppend(4);
+
+  ColumnVector yr_out, mo_out, dy_out, case_out;
+  ASSERT_TRUE(TryEvaluateChunkWithJit(*yr_jit, chunk, &yr_out));
+  ASSERT_TRUE(TryEvaluateChunkWithJit(*mo_jit, chunk, &mo_out));
+  ASSERT_TRUE(TryEvaluateChunkWithJit(*dy_jit, chunk, &dy_out));
+  ASSERT_TRUE(TryEvaluateChunkWithJit(*case_jit, chunk, &case_out));
+
+  EXPECT_EQ(yr_out.ValueAt(0).AsInt64(), 1969);
+  EXPECT_EQ(mo_out.ValueAt(0).AsInt64(), 12);
+  EXPECT_EQ(dy_out.ValueAt(0).AsInt64(), 31);
+  EXPECT_EQ(yr_out.ValueAt(1).AsInt64(), 2000);
+  EXPECT_EQ(mo_out.ValueAt(1).AsInt64(), 2);
+  EXPECT_EQ(dy_out.ValueAt(1).AsInt64(), 29);
+  EXPECT_EQ(yr_out.ValueAt(2).AsInt64(), 2026);
+  EXPECT_EQ(mo_out.ValueAt(2).AsInt64(), 12);
+  EXPECT_EQ(dy_out.ValueAt(2).AsInt64(), 17);
+  EXPECT_TRUE(yr_out.IsNull(3));
+
+  EXPECT_DOUBLE_EQ(case_out.ValueAt(0).AsDouble(), 90.0);
+  EXPECT_DOUBLE_EQ(case_out.ValueAt(1).AsDouble(), 0.0);
+  EXPECT_DOUBLE_EQ(case_out.ValueAt(2).AsDouble(), 45.0);
+  EXPECT_DOUBLE_EQ(case_out.ValueAt(3).AsDouble(), 0.0);
 }
 
 }  // namespace tinylamb

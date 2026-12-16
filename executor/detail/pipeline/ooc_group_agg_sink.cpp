@@ -3921,6 +3921,8 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   for (auto& bc : group_key_bytecode_) {
     bc.reset();
   }
+  group_key_jit_.clear();
+  group_key_jit_.resize(group_keys_.size());
   agg_child_bytecode_.resize(aggregates_.size());
   for (auto& bc : agg_child_bytecode_) {
     bc.reset();
@@ -3938,6 +3940,10 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
         if (!group_key_bytecode_[ki].has_value()) {
           compact_capable_ = false;
           break;
+        }
+        if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+          group_key_jit_[ki] = JitBranchlessProgram::CompileForChunk(
+              *group_key_bytecode_[ki], input_schema_);
         }
       } else {
         compact_capable_ = false;
@@ -3984,7 +3990,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
       if (!agg_child_bytecode_[ai].has_value()) {
         compact_capable_ = false;
       } else if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
-        agg_child_jit_[ai] = JitBranchlessProgram::Compile(
+        agg_child_jit_[ai] = JitBranchlessProgram::CompileForChunk(
             *agg_child_bytecode_[ai], input_schema_);
       }
     } else {
@@ -4462,12 +4468,18 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           !group_key_bytecode_[k].has_value()) {
         return demote();
       }
-      StatusOr<ColumnVector> eval_or =
-          group_key_bytecode_[k]->TryEvaluateBatch(input);
-      if (!eval_or.HasValue()) {
-        return demote();
+      ColumnVector jit_key_col;
+      if (k < group_key_jit_.size() && group_key_jit_[k].has_value() &&
+          TryEvaluateChunkWithJit(*group_key_jit_[k], input, &jit_key_col)) {
+        compact_key_eval_cols_[k] = std::move(jit_key_col);
+      } else {
+        StatusOr<ColumnVector> eval_or =
+            group_key_bytecode_[k]->TryEvaluateBatch(input);
+        if (!eval_or.HasValue()) {
+          return demote();
+        }
+        compact_key_eval_cols_[k] = std::move(eval_or.Value());
       }
-      compact_key_eval_cols_[k] = std::move(eval_or.Value());
       col_ptr = &compact_key_eval_cols_[k];
     }
     const ColumnVector& col = *col_ptr;
@@ -6946,6 +6958,11 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
     out << ", input_rows=" << total_input_rows_;
     size_t jit_agg_cnt = 0;
     for (const auto& j : agg_child_jit_) {
+      if (j.has_value()) {
+        ++jit_agg_cnt;
+      }
+    }
+    for (const auto& j : group_key_jit_) {
       if (j.has_value()) {
         ++jit_agg_cnt;
       }

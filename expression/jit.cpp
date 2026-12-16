@@ -28,6 +28,7 @@
 
 #include "common/constants.hpp"
 #include "common/join_hash.hpp"
+#include "common/literal_like_pattern.hpp"
 #include "common/log_message.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
@@ -35,6 +36,7 @@
 #include "expression/bytecode.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/jit_runtime.hpp"
+#include "type/date.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
 #ifdef TINYLAMB_HAS_LLVM
@@ -733,14 +735,21 @@ double JitInt64Kernels::CompileMilliseconds() const {
 namespace {
 alignas(64) std::atomic<size_t> g_fast_compose_stencil_hits{0};
 alignas(64) std::atomic<size_t> g_fast_compose_stencil_misses{0};
+struct DictVarcharPred {
+  uint16_t dense_slot{0};
+  BO op{BO::kEquals};
+  string pattern;
+};
 struct ValidatedProgram {
   static constexpr size_t kUnreached = std::numeric_limits<size_t>::max();
   vector<BytecodeInstruction> instructions;
   vector<Value> constants;
+  vector<CastSpec> casts;
   vector<Int64RangeSpec> int64_ranges;
   vector<ReciprocalDivModSpec> reciprocals;
   vector<uint16_t> referenced_columns, inst_dense_col;
   vector<uint8_t> col_is_double;
+  vector<DictVarcharPred> dict_varchar_preds;
   vector<EncSpec> column_encodings;
   vector<size_t> depths;
   ValueType result_type{ValueType::kInt64};
@@ -845,6 +854,14 @@ void AppendProgramInstructionsKey(const ValidatedProgram& prog,
           (op == kBinaryInt64 || op == kBinaryDate || op == kBinaryDouble)
               ? Str(in.binary)
               : Str(in.unary));
+    } else if (op == kExtractDatePart) {
+      key->append("E" + Str(in.operand));
+    } else if (op == kCast) {
+      key->append("C" + Str(prog.casts[in.operand].target_value_type));
+    } else if (op == kBinaryVarchar) {
+      key->append("V" + Str(in.binary) + "@" +
+                  Str(col_map.empty() ? prog.inst_dense_col[pc]
+                                      : col_map[prog.inst_dense_col[pc]]));
     } else if (op == kJump || op == kJumpIfNotNull) {
       key->append(Str(in.jump_target));
     } else if (op == kJumpIfFalse || op == kJumpIfTrue) {
@@ -873,11 +890,14 @@ bool IsSupportedBranchlessDoubleBinary(BO op) noexcept {
 bool IsSupportedBranchlessDoubleUnary(UO op) noexcept {
   return op == UO::kMinus || op == UO::kIsNull || op == UO::kIsNotNull;
 }
+bool IsSupportedDictVarcharBinary(BO op) noexcept {
+  return IsComparison(op) || op == BO::kLike || op == BO::kNotLike;
+}
 // Static Bytecode DAG & Stack-Depth Verifier (`ValidStackDepths`,
 // `stepInst_forward` in `lean/TinylambOpt/BranchlessJitCodegen.lean`).
 optional<ValidatedProgram> ValidateForBranchlessJit(
     const BytecodeProgram& program, const Schema& schema,
-    span<const EncSpec> schema_encs) {
+    span<const EncSpec> schema_encs, bool allow_dict_varchar = false) {
   using enum Op;
   const ValueType rt = program.ResultType();
   if ((rt != ValueType::kInt64 && rt != ValueType::kDate &&
@@ -890,18 +910,37 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
   out.result_type = rt;
   out.instructions = program.Instructions();
   out.constants = program.Constants();
+  out.casts = program.Casts();
   out.int64_ranges = program.Int64Ranges();
   out.reciprocals = program.Reciprocals();
   const size_t n = out.instructions.size();
-  out.inst_dense_col.assign(n, 0);
+  out.inst_dense_col.assign(n, std::numeric_limits<uint16_t>::max());
   out.use_const_pool = JitBranchlessProgram::IsFastComposeEnabled();
   out.inst_const_slot.assign(n, 0);
   auto& depths = out.depths;
   depths.assign(n + 1, ValidatedProgram::kUnreached);
   depths[0] = 0;
-  enum class SlotKind : uint8_t { kNull = 0, kInt = 1, kDouble = 2 };
-  vector<vector<SlotKind>> slot_kinds(n + 1);
-  auto prop = [&](size_t tgt, const vector<SlotKind>& sk) {
+  enum class SlotKind : uint8_t {
+    kNull = 0,
+    kInt = 1,
+    kDate = 2,
+    kDouble = 3,
+    kVarcharCol = 4,
+    kVarcharConst = 5,
+  };
+  struct SlotInfo {
+    SlotKind kind{SlotKind::kNull};
+    uint16_t aux{0};
+  };
+  vector<vector<SlotInfo>> slot_kinds(n + 1);
+  auto is_int_or_date = [](SlotKind k) noexcept {
+    return k == SlotKind::kNull || k == SlotKind::kInt || k == SlotKind::kDate;
+  };
+  auto is_numeric = [](SlotKind k) noexcept {
+    return k == SlotKind::kNull || k == SlotKind::kInt ||
+           k == SlotKind::kDouble;
+  };
+  auto prop = [&](size_t tgt, const vector<SlotInfo>& sk) {
     if (tgt > n) {
       return false;
     }
@@ -915,10 +954,18 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
     }
     auto& dst = slot_kinds[tgt];
     for (size_t i = 0; i < sk.size(); ++i) {
-      if (dst[i] == SlotKind::kNull) {
+      if (dst[i].kind == SlotKind::kNull) {
         dst[i] = sk[i];
-      } else if (sk[i] != SlotKind::kNull && dst[i] != sk[i]) {
-        return false;
+      } else if (sk[i].kind != SlotKind::kNull &&
+                 (dst[i].kind != sk[i].kind || dst[i].aux != sk[i].aux)) {
+        if ((dst[i].kind == SlotKind::kInt &&
+             sk[i].kind == SlotKind::kDouble) ||
+            (dst[i].kind == SlotKind::kDouble &&
+             sk[i].kind == SlotKind::kInt)) {
+          dst[i] = {SlotKind::kDouble, 0};
+        } else {
+          return false;
+        }
       }
     }
     return true;
@@ -929,49 +976,121 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
     const Op op = in.opcode;
     const size_t d = depths[pc];
     const bool live = d != ValidatedProgram::kUnreached;
-    vector<SlotKind> cur = live ? slot_kinds[pc] : vector<SlotKind>{};
+    vector<SlotInfo> cur = live ? slot_kinds[pc] : vector<SlotInfo>{};
     bool ok = false;
     if (op == kLoadColumn && in.operand < schema.ColumnCount()) {
       const Column& c = schema.GetColumn(in.operand);
-      const bool is_int = (c.Type() == ValueType::kInt64 && !c.IsUnsigned()) ||
-                          c.Type() == ValueType::kDate;
+      const bool is_int = (c.Type() == ValueType::kInt64 && !c.IsUnsigned());
+      const bool is_date = (c.Type() == ValueType::kDate);
       const bool is_dbl = (c.Type() == ValueType::kDouble);
-      bool ins = false;
-      if ((is_int || is_dbl) &&
-          InternColumn(col_to_dense, out.referenced_columns, in.operand,
-                       &out.inst_dense_col[pc], &ins)) {
-        if (ins) {
-          out.col_is_double.push_back(is_dbl ? 1U : 0U);
-        }
-        if (is_dbl) {
-          out.has_double_ops = true;
-        }
+      const bool is_vc =
+          (allow_dict_varchar && c.Type() == ValueType::kVarChar &&
+           c.GetCollation() == 0);
+      if (is_vc) {
         if (!live) {
           ok = true;
         } else {
-          cur.push_back(is_dbl ? SlotKind::kDouble : SlotKind::kInt);
+          cur.push_back(
+              {SlotKind::kVarcharCol, static_cast<uint16_t>(in.operand)});
           ok = prop(pc + 1, cur);
+        }
+      } else {
+        bool ins = false;
+        if ((is_int || is_date || is_dbl) &&
+            InternColumn(col_to_dense, out.referenced_columns, in.operand,
+                         &out.inst_dense_col[pc], &ins)) {
+          if (ins) {
+            out.col_is_double.push_back(is_dbl ? 1U : 0U);
+          }
+          if (is_dbl) {
+            out.has_double_ops = true;
+          }
+          if (!live) {
+            ok = true;
+          } else {
+            cur.push_back({is_dbl
+                               ? SlotKind::kDouble
+                               : (is_date ? SlotKind::kDate : SlotKind::kInt),
+                           0});
+            ok = prop(pc + 1, cur);
+          }
         }
       }
     } else if (op == kLoadConstant && in.operand < out.constants.size()) {
       const Value& c = out.constants[in.operand];
       const bool is_null = c.IsNull();
       const bool is_int =
-          !is_null && ((c.type == ValueType::kInt64 && !c.IsUnsigned()) ||
-                       c.type == ValueType::kDate);
+          !is_null && c.type == ValueType::kInt64 && !c.IsUnsigned();
+      const bool is_date = !is_null && c.type == ValueType::kDate;
       const bool is_dbl = !is_null && c.type == ValueType::kDouble;
-      if (is_null || is_int || is_dbl) {
+      const bool is_vc = !is_null && allow_dict_varchar &&
+                         c.type == ValueType::kVarChar &&
+                         !c.IsCaseInsensitive();
+      if (is_null || is_int || is_date || is_dbl || is_vc) {
         if (is_dbl) {
           out.has_double_ops = true;
         }
         if (!live) {
           ok = true;
         } else {
-          cur.push_back(is_null
-                            ? SlotKind::kNull
-                            : (is_dbl ? SlotKind::kDouble : SlotKind::kInt));
+          SlotInfo si{SlotKind::kNull, 0};
+          if (is_int) {
+            si.kind = SlotKind::kInt;
+          } else if (is_date) {
+            si.kind = SlotKind::kDate;
+          } else if (is_dbl) {
+            si.kind = SlotKind::kDouble;
+          } else if (is_vc) {
+            si = {SlotKind::kVarcharConst, static_cast<uint16_t>(in.operand)};
+          }
+          cur.push_back(si);
           ok = prop(pc + 1, cur);
         }
+      }
+    } else if (op == kBinaryVarchar && allow_dict_varchar && in.operand == 0 &&
+               IsSupportedDictVarcharBinary(in.binary)) {
+      if (!live) {
+        ok = true;
+      } else if (d >= 2 && cur[d - 2].kind == SlotKind::kVarcharCol &&
+                 cur[d - 1].kind == SlotKind::kVarcharConst) {
+        const uint16_t schema_col = cur[d - 2].aux;
+        const Value& vc = out.constants[cur[d - 1].aux];
+        const std::string_view pat = vc.value.varchar_value;
+        const bool is_like =
+            (in.binary == BO::kLike || in.binary == BO::kNotLike);
+        if ((!is_like || !HasTrailingUnescapedBackslash(pat)) &&
+            out.referenced_columns.size() < kMaxJitCols) {
+          const auto dense =
+              static_cast<uint16_t>(out.referenced_columns.size());
+          out.referenced_columns.push_back(schema_col);
+          out.col_is_double.push_back(0U);
+          out.dict_varchar_preds.push_back({dense, in.binary, string(pat)});
+          out.inst_dense_col[pc] = dense;
+          out.has_double_ops = true;
+          out.use_const_pool = false;
+          cur.pop_back();
+          cur.back() = {SlotKind::kInt, 0};
+          ok = prop(pc + 1, cur);
+        }
+      }
+    } else if (op == kExtractDatePart && in.operand <= 2) {
+      out.has_fallible_ops = true;
+      out.has_double_ops = true;
+      if (!live) {
+        ok = true;
+      } else if (d >= 1 && (cur.back().kind == SlotKind::kDate ||
+                            cur.back().kind == SlotKind::kNull)) {
+        cur.back() = {SlotKind::kInt, 0};
+        ok = prop(pc + 1, cur);
+      }
+    } else if (op == kCast && in.operand < out.casts.size() &&
+               out.casts[in.operand].target_value_type == ValueType::kDouble) {
+      out.has_double_ops = true;
+      if (!live) {
+        ok = true;
+      } else if (d >= 1 && is_numeric(cur.back().kind)) {
+        cur.back() = {SlotKind::kDouble, 0};
+        ok = prop(pc + 1, cur);
       }
     } else if (op == kBinaryInt64 || op == kBinaryDate) {
       if (op == kBinaryInt64) {
@@ -985,10 +1104,10 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
       if (op_ok) {
         if (!live) {
           ok = true;
-        } else if (d >= 2 && cur[d - 2] != SlotKind::kDouble &&
-                   cur[d - 1] != SlotKind::kDouble) {
+        } else if (d >= 2 && is_int_or_date(cur[d - 2].kind) &&
+                   is_int_or_date(cur[d - 1].kind)) {
           cur.pop_back();
-          cur.back() = SlotKind::kInt;
+          cur.back() = {SlotKind::kInt, 0};
           ok = prop(pc + 1, cur);
         }
       }
@@ -1000,10 +1119,11 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
       if (IsSupportedBranchlessDoubleBinary(in.binary)) {
         if (!live) {
           ok = true;
-        } else if (d >= 2) {
+        } else if (d >= 2 && is_numeric(cur[d - 2].kind) &&
+                   is_numeric(cur[d - 1].kind)) {
           cur.pop_back();
-          cur.back() =
-              IsComparison(in.binary) ? SlotKind::kInt : SlotKind::kDouble;
+          cur.back() = {
+              IsComparison(in.binary) ? SlotKind::kInt : SlotKind::kDouble, 0};
           ok = prop(pc + 1, cur);
         }
       }
@@ -1012,8 +1132,8 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
       if (IsSupportedBranchlessUnary(in.unary)) {
         if (!live) {
           ok = true;
-        } else if (d >= 1 && cur.back() != SlotKind::kDouble) {
-          cur.back() = SlotKind::kInt;
+        } else if (d >= 1 && is_int_or_date(cur.back().kind)) {
+          cur.back() = {SlotKind::kInt, 0};
           ok = prop(pc + 1, cur);
         }
       }
@@ -1022,9 +1142,9 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
       if (IsSupportedBranchlessDoubleUnary(in.unary)) {
         if (!live) {
           ok = true;
-        } else if (d >= 1) {
-          cur.back() =
-              (in.unary == UO::kMinus) ? SlotKind::kDouble : SlotKind::kInt;
+        } else if (d >= 1 && is_numeric(cur.back().kind)) {
+          cur.back() = {
+              (in.unary == UO::kMinus) ? SlotKind::kDouble : SlotKind::kInt, 0};
           ok = prop(pc + 1, cur);
         }
       }
@@ -1032,8 +1152,8 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
       out.has_fallible_ops = true;
       if (!live) {
         ok = true;
-      } else if (d >= 1 && cur.back() != SlotKind::kDouble) {
-        cur.back() = SlotKind::kInt;
+      } else if (d >= 1 && is_int_or_date(cur.back().kind)) {
+        cur.back() = {SlotKind::kInt, 0};
         ok = prop(pc + 1, cur);
       }
     } else if (op == kInt64InRange && in.operand < out.int64_ranges.size()) {
@@ -1043,8 +1163,8 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
           r.lo <= r.hi) {
         if (!live) {
           ok = true;
-        } else if (d >= 1 && cur.back() != SlotKind::kDouble) {
-          cur.back() = SlotKind::kInt;
+        } else if (d >= 1 && is_int_or_date(cur.back().kind)) {
+          cur.back() = {SlotKind::kInt, 0};
           ok = prop(pc + 1, cur);
         }
       }
@@ -1054,8 +1174,8 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
       if (r.abs_d >= 2 && r.divisor != 0 && r.divisor != 1 && r.divisor != -1) {
         if (!live) {
           ok = true;
-        } else if (d >= 1 && cur.back() != SlotKind::kDouble) {
-          cur.back() = SlotKind::kInt;
+        } else if (d >= 1 && is_int_or_date(cur.back().kind)) {
+          cur.back() = {SlotKind::kInt, 0};
           ok = prop(pc + 1, cur);
         }
       }
@@ -1080,8 +1200,10 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
           ok = true;
         } else if (op == kJump) {
           ok = prop(jt, cur);
-        } else if (d >= 1 && ((op != kJumpIfFalse && op != kJumpIfTrue) ||
-                              cur.back() != SlotKind::kDouble)) {
+        } else if (d >= 1 && cur.back().kind != SlotKind::kVarcharCol &&
+                   cur.back().kind != SlotKind::kVarcharConst &&
+                   ((op != kJumpIfFalse && op != kJumpIfTrue) ||
+                    cur.back().kind != SlotKind::kDouble)) {
           ok = prop(jt, cur) && prop(pc + 1, cur);
         }
       }
@@ -1090,10 +1212,15 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
       return std::nullopt;
     }
   }
-  if (depths[n] != 1 ||
+  if (depths[n] != 1 || slot_kinds[n][0].kind == SlotKind::kVarcharCol ||
+      slot_kinds[n][0].kind == SlotKind::kVarcharConst ||
       !ResolveColumnEncodings(out.referenced_columns, schema_encs,
                               &out.column_encodings)) {
     return std::nullopt;
+  }
+  for (const auto& dp : out.dict_varchar_preds) {
+    out.column_encodings[dp.dense_slot] =
+        EncSpec{.encoding = Enc::kDictInt64, .bit_width = 8, .has_nulls = true};
   }
   // Lean: SpecializationCache (BoundComparison_UnusedScale/CompileOnce/Subst).
   string& k = out.cache_key;
@@ -1729,6 +1856,44 @@ SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
   *err = u.And(nn, u.Or(div_zero, ovf));
   return {db, en, true};
 }
+SsaLane EmitExtractDatePartSsa(IrUnit& u, uint16_t part, const SsaLane& c,
+                               Val** err) {
+  Val* nn = u.Not(c.is_null);
+  Val* oob = u.Or(u.Slt(c.bits, u.I64(U64(kDateMinDays))),
+                  u.Sgt(c.bits, u.I64(U64(kDateMaxDays))));
+  *err = u.And(nn, oob);
+  Val* safe = u.Sel(u.Or(c.is_null, oob), u.I64(0), c.bits);
+  Val* z = u.Add(safe, u.I64(719468));
+  Val* neg = u.Slt(z, u.I64(0));
+  Val* z_adj = u.Sel(neg, u.Sub(z, u.I64(146096)), z);
+  Val* era = u.b.CreateSDiv(z_adj, u.I64(146097));
+  Val* doe = u.Sub(z, u.Mul(era, u.I64(146097)));
+  Val* doe_1460 = u.b.CreateUDiv(doe, u.I64(1460));
+  Val* doe_36524 = u.b.CreateUDiv(doe, u.I64(36524));
+  Val* doe_146096 = u.b.CreateUDiv(doe, u.I64(146096));
+  Val* yoe = u.b.CreateUDiv(
+      u.Sub(u.Add(u.Sub(doe, doe_1460), doe_36524), doe_146096), u.I64(365));
+  Val* y = u.Add(yoe, u.Mul(era, u.I64(400)));
+  Val* doy = u.Sub(
+      doe, u.Sub(u.Add(u.Mul(u.I64(365), yoe), u.b.CreateUDiv(yoe, u.I64(4))),
+                 u.b.CreateUDiv(yoe, u.I64(100))));
+  Val* mp = u.b.CreateUDiv(u.Add(u.Mul(u.I64(5), doy), u.I64(2)), u.I64(153));
+  Val* d = u.Add(
+      u.Sub(doy,
+            u.b.CreateUDiv(u.Add(u.Mul(u.I64(153), mp), u.I64(2)), u.I64(5))),
+      u.I64(1));
+  Val* m = u.Add(mp, u.Sel(u.Ult(mp, u.I64(10)), u.I64(3),
+                           u.I64(U64(static_cast<int64_t>(-9)))));
+  Val* res = nullptr;
+  if (part == 0) {
+    res = u.Add(y, u.Z64(u.Ule(m, u.I64(2))));
+  } else if (part == 1) {
+    res = m;
+  } else {
+    res = d;
+  }
+  return {res, c.is_null, false};
+}
 void MergeSsaEdges(IrUnit& u, vector<SsaCutEdge>& edges, size_t pc,
                    size_t def_d, const SsaLane& kNull, Val** out_act,
                    vector<SsaLane>* out_stk) {
@@ -1748,10 +1913,19 @@ void MergeSsaEdges(IrUnit& u, vector<SsaCutEdge>& edges, size_t pc,
     acc.resize(d, kNull);
     for (size_t s = 0; s < d; ++s) {
       const SsaLane t = s < e.stk.size() ? e.stk[s] : kNull, f = acc[s];
-      acc[s] = {t.bits == f.bits ? t.bits : u.Sel(e.cond, t.bits, f.bits),
+      const bool merged_dbl = t.is_double || f.is_double;
+      Val* tb = t.bits;
+      Val* fb = f.bits;
+      if (merged_dbl && !t.is_double && t.is_null != BTrue(u)) {
+        tb = u.b.CreateBitCast(u.b.CreateSIToFP(tb, u.b.getDoubleTy()), u.i64);
+      }
+      if (merged_dbl && !f.is_double && f.is_null != BTrue(u)) {
+        fb = u.b.CreateBitCast(u.b.CreateSIToFP(fb, u.b.getDoubleTy()), u.i64);
+      }
+      acc[s] = {tb == fb ? tb : u.Sel(e.cond, tb, fb),
                 t.is_null == f.is_null ? t.is_null
                                        : u.Sel(e.cond, t.is_null, f.is_null),
-                t.is_double || f.is_double};
+                merged_dbl};
     }
   });
   *out_act = act;
@@ -1797,10 +1971,12 @@ optional<pair<SsaLane, Val*>> EmitValidatedBytecodeExpr(
     }
     bool fall = true;
     if (op == kLoadColumn) {
-      stk.push_back(cols[spec.inst_dense_col[pc]]);
+      stk.push_back(spec.inst_dense_col[pc] < cols.size()
+                        ? cols[spec.inst_dense_col[pc]]
+                        : kNull);
     } else if (op == kLoadConstant) {
       const Value& c = spec.constants[in.operand];
-      if (c.IsNull()) {
+      if (c.IsNull() || c.type == ValueType::kVarChar) {
         stk.push_back(kNull);
       } else {
         const bool is_dbl = (c.type == ValueType::kDouble);
@@ -1811,6 +1987,15 @@ optional<pair<SsaLane, Val*>> EmitValidatedBytecodeExpr(
         Val* v = !bp.empty() ? bp[spec.inst_const_slot[pc]] : u.I64(raw);
         stk.push_back(SsaLane(v, BFalse(u), is_dbl));
       }
+    } else if (op == kBinaryVarchar) {
+      stk.pop_back();
+      stk.back() = cols[spec.inst_dense_col[pc]];
+    } else if (op == kExtractDatePart) {
+      stk.back() = EmitExtractDatePartSsa(u, in.operand, stk.back(), &lerr);
+    } else if (op == kCast) {
+      SsaLane& c = stk.back();
+      Val* f = EmitLaneToF64(u, c);
+      c = {u.b.CreateBitCast(f, u.i64), c.is_null, true};
     } else if (op == kPop || op == kDup) {
       ApplyStackMove(op, in.operand, stk);
     } else if (op == kJumpIfFalse || op == kJumpIfTrue) {
@@ -2016,6 +2201,10 @@ OptB JitBranchlessProgram::Compile(const BytecodeProgram&, const Schema&,
                                    span<const EncSpec>) {
   return std::nullopt;
 }
+OptB JitBranchlessProgram::CompileForChunk(const BytecodeProgram&,
+                                           const Schema&) {
+  return std::nullopt;
+}
 #else
 OptB JitBranchlessProgram::Compile(const BytecodeProgram& program,
                                    const Schema& schema,
@@ -2024,7 +2213,38 @@ OptB JitBranchlessProgram::Compile(const BytecodeProgram& program,
   if (!validated) {
     return std::nullopt;
   }
-  // Capture per-query column offsets and bound constants before cache lookup.
+  vector<uint16_t> refs = validated->referenced_columns;
+  vector<int64_t> bound_consts = validated->bound_consts;
+  const bool pooled = validated->use_const_pool;
+  const string key = validated->cache_key;
+  bool hit = false;
+  auto impl = BranchlessProgramCache().GetOrCompile(
+      key,
+      [&]() -> BranchlessImplPtr {
+        auto p = std::make_shared<Impl>();
+        p->spec = std::move(*validated);
+        return p;
+      },
+      [](const BranchlessImplPtr& p) {
+        return p ? p->charged_bytes_.load(kRelaxed) : 0;
+      },
+      &hit);
+  if (!impl) {
+    return std::nullopt;
+  }
+  if (pooled) {
+    (hit ? g_fast_compose_stencil_hits : g_fast_compose_stencil_misses)
+        .fetch_add(1, kRelaxed);
+  }
+  return JitBranchlessProgram(std::move(impl), std::move(refs),
+                              std::move(bound_consts));
+}
+OptB JitBranchlessProgram::CompileForChunk(const BytecodeProgram& program,
+                                           const Schema& schema) {
+  auto validated = ValidateForBranchlessJit(program, schema, {}, true);
+  if (!validated) {
+    return std::nullopt;
+  }
   vector<uint16_t> refs = validated->referenced_columns;
   vector<int64_t> bound_consts = validated->bound_consts;
   const bool pooled = validated->use_const_pool;
@@ -2080,16 +2300,50 @@ size_t JitBranchlessProgram::CompiledVariantCountForTest() const noexcept {
 ValueType JitBranchlessProgram::ResultType() const noexcept {
   return impl_ ? impl_->spec.result_type : ValueType::kInt64;
 }
+bool JitBranchlessProgram::HasDictVarcharPreds() const noexcept {
+  return impl_ && !impl_->spec.dict_varchar_preds.empty();
+}
+namespace {
+bool EvalDictVarcharPred(BO op, std::string_view lhs,
+                         std::string_view rhs) noexcept {
+  switch (op) {
+    case BO::kEquals:
+      return lhs == rhs;
+    case BO::kNotEquals:
+      return lhs != rhs;
+    case BO::kLessThan:
+      return lhs < rhs;
+    case BO::kLessThanEquals:
+      return lhs <= rhs;
+    case BO::kGreaterThan:
+      return lhs > rhs;
+    case BO::kGreaterThanEquals:
+      return lhs >= rhs;
+    case BO::kLike:
+      return FastLikeDisabledFlag().load(std::memory_order_relaxed)
+                 ? EscapedLikeMatchUtf8(lhs, rhs)
+                 : CompiledLikePattern::Compile(rhs).Matches(lhs);
+    case BO::kNotLike:
+      return !(FastLikeDisabledFlag().load(std::memory_order_relaxed)
+                   ? EscapedLikeMatchUtf8(lhs, rhs)
+                   : CompiledLikePattern::Compile(rhs).Matches(lhs));
+    default:
+      return false;
+  }
+}
+}  // namespace
 bool TryEvaluateChunkWithJit(const JitBranchlessProgram& jit,
                              const DataChunk& input, ColumnVector* out) {
-  if (out == nullptr || input.HasSelection() || input.Empty()) {
+  if (out == nullptr || !jit.impl_ || input.HasSelection() || input.Empty()) {
     return false;
   }
   const size_t n = input.Size();
   const auto& refs = jit.ReferencedColumns();
+  const auto& dict_preds = jit.impl_->spec.dict_varchar_preds;
   const size_t k = refs.size();
   vector<JitColumnInput> cols(k);
   vector<vector<uint8_t>> in_nulls;
+  vector<array<int64_t, 256>> dict_luts(dict_preds.size());
   for (size_t u = 0; u < k; ++u) {
     const uint16_t cidx = refs[u];
     if (cidx >= input.ColumnCount()) {
@@ -2099,18 +2353,47 @@ bool TryEvaluateChunkWithJit(const JitBranchlessProgram& jit,
     if (cv.IsHeterogeneous() || cv.Size() != n) {
       return false;
     }
+    const DictVarcharPred* dpred = nullptr;
+    size_t dpred_idx = 0;
+    for (size_t dp = 0; dp < dict_preds.size(); ++dp) {
+      if (dict_preds[dp].dense_slot == u) {
+        dpred = &dict_preds[dp];
+        dpred_idx = dp;
+        break;
+      }
+    }
     JitColumnInput ci{};
-    ci.encoding = JitColumnEncoding::kFlat;
-    if ((cv.Type() == ValueType::kInt64 && !cv.IsUnsigned()) ||
-        cv.Type() == ValueType::kDate) {
+    if (dpred != nullptr) {
+      if (cv.Type() != ValueType::kVarChar || !cv.HasDictCodes() ||
+          cv.HasMixedCollation() || cv.ColumnCollation() != Collation::kNone) {
+        return false;
+      }
+      const auto& entries = cv.DictEntries();
+      if (entries.empty() || entries.size() > 256) {
+        return false;
+      }
+      auto& lut = dict_luts[dpred_idx];
+      for (size_t e = 0; e < entries.size(); ++e) {
+        lut[e] =
+            EvalDictVarcharPred(dpred->op, entries[e], dpred->pattern) ? 1 : 0;
+      }
+      ci.encoding = JitColumnEncoding::kDictInt64;
+      ci.bit_width = 8;
+      ci.packed_codes = cv.DictCodes();
+      ci.dict_values = lut.data();
+      ci.dict_size = entries.size();
+    } else if ((cv.Type() == ValueType::kInt64 && !cv.IsUnsigned()) ||
+               cv.Type() == ValueType::kDate) {
       if (cv.IntegerData().size() < n) {
         return false;
       }
+      ci.encoding = JitColumnEncoding::kFlat;
       ci.values = cv.IntegerData().data();
     } else if (cv.Type() == ValueType::kDouble) {
       if (cv.DoubleData().size() < n) {
         return false;
       }
+      ci.encoding = JitColumnEncoding::kFlat;
       ci.values = reinterpret_cast<const int64_t*>(cv.DoubleData().data());
     } else {
       return false;

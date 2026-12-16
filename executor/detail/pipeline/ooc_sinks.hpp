@@ -519,6 +519,7 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<relational_detail::AggregateAccumulator::Shape> shapes_;
   std::vector<std::optional<slot_t>> group_key_slots_;
   std::vector<std::optional<BytecodeProgram>> group_key_bytecode_;
+  std::vector<std::optional<JitBranchlessProgram>> group_key_jit_;
   std::vector<DirectAggSlot> agg_direct_slots_;
   std::vector<std::optional<BytecodeProgram>> agg_child_bytecode_;
   std::vector<std::optional<JitBranchlessProgram>> agg_child_jit_;

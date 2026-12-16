@@ -156,6 +156,11 @@ class JitBranchlessProgram {
 
   [[nodiscard]] static std::optional<JitBranchlessProgram> Compile(
       const BytecodeProgram& program, const Schema& schema);
+  // Compiles a kernel that may also lower dictionary-encoded VARCHAR predicates
+  // (`col op const_str`, including `LIKE`/`NOT LIKE`) into `kDictInt64` LUTs.
+  // Execute via `TryEvaluateChunkWithJit`.
+  [[nodiscard]] static std::optional<JitBranchlessProgram> CompileForChunk(
+      const BytecodeProgram& program, const Schema& schema);
   // Compiles a specialized kernel whose referenced columns are consumed
   // directly in-register according to `column_encodings` (empty => all `kFlat`;
   // otherwise indexed by schema column index, i.e., size ==
@@ -212,6 +217,11 @@ class JitBranchlessProgram {
   [[nodiscard]] double CompileMilliseconds() const noexcept;
   [[nodiscard]] size_t CompiledVariantCountForTest() const noexcept;
   [[nodiscard]] ValueType ResultType() const noexcept;
+  [[nodiscard]] bool HasDictVarcharPreds() const noexcept;
+
+  friend bool TryEvaluateChunkWithJit(const JitBranchlessProgram& jit,
+                                      const DataChunk& input,
+                                      ColumnVector* out);
 
  private:
   JitBranchlessProgram(std::shared_ptr<Impl> impl,
