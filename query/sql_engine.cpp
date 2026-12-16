@@ -6337,9 +6337,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   (void)MergeCompatibleUnionBranches(&sel, ctx);
   if (!sel.UnionAll().empty() && !has_value_table_operand &&
       sel.WithQueries().empty() && sources_setop_safe) {
-    if (derived_plan_out != nullptr) {
-      return Status::kNotImplemented;
-    }
     const auto non_pos = [](const SetOperationMatch& m) {
       return m.by_name || m.corresponding || !m.columns.empty();
     };
@@ -6349,6 +6346,68 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
     if (!has_non_pos && sel.GetSetOperationTree()) {
       has_non_pos = rg::any_of(sel.GetSetOperationTree()->matches, non_pos);
+    }
+    if (derived_plan_out != nullptr) {
+      if (has_non_pos || sel.UnionDistinct() || !sel.OrderBy().empty() ||
+          sel.HasLimit() || sel.Offset() != 0 || sel.WithTies()) {
+        return Status::kNotImplemented;
+      }
+      vector<shared_ptr<SelStmt>> terms;
+      bool all_union_all = true;
+      if (const SetOperationTree* tree = sel.GetSetOperationTree().get();
+          tree != nullptr && tree->grouped) {
+        if (!tree->first) {
+          return Status::kNotImplemented;
+        }
+        terms.push_back(tree->first);
+        for (size_t i = 0; i < tree->branches.size(); ++i) {
+          if (i < tree->kinds.size() &&
+              tree->kinds[i] != SetOperationKind::kUnionAll) {
+            all_union_all = false;
+            break;
+          }
+          terms.push_back(tree->branches[i]);
+        }
+      } else {
+        auto head = make_shared<SelStmt>(sel);
+        head->ClearUnionAll();
+        head->SetSetOperationTree(nullptr);
+        terms.push_back(std::move(head));
+        const auto& kinds = sel.SetOperationKinds();
+        for (size_t i = 0; i < sel.UnionAll().size(); ++i) {
+          if (i < kinds.size() && kinds[i] != SetOperationKind::kUnionAll) {
+            all_union_all = false;
+            break;
+          }
+          terms.push_back(sel.UnionAll()[i]);
+        }
+      }
+      if (!all_union_all || terms.size() < 2) {
+        return Status::kNotImplemented;
+      }
+      vector<Plan> branch_plans;
+      branch_plans.reserve(terms.size());
+      size_t width = 0;
+      for (const auto& t : terms) {
+        if (!t) {
+          return Status::kNotImplemented;
+        }
+        Plan bp;
+        StatusOr<Executor> st =
+            ExecuteSelectImpl(ctx, make_unique<SelStmt>(*t), &bp);
+        if (!st.HasValue() || !bp) {
+          return Status::kNotImplemented;
+        }
+        if (width == 0) {
+          width = bp->GetSchema().ColumnCount();
+        } else if (bp->GetSchema().ColumnCount() != width) {
+          return Status::kNotImplemented;
+        }
+        branch_plans.push_back(std::move(bp));
+      }
+      *derived_plan_out = make_shared<SetOperationPlan>(
+          std::move(branch_plans), SetOperationKind::kUnionAll);
+      return Executor{};
     }
     return has_non_pos ? emit_relational() : ExecuteSetOperation(sel, ctx);
   }

@@ -1176,12 +1176,13 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     // Wide/VARCHAR group keys (e.g. URL/Title/Referer) need headroom above
     // selective-filter or unknown EmitRowCount estimates so multi-worker
     // GroupAgg does not spill unnecessarily when memory is plentiful.
-    if (core_plan->AccessRowCount() > rows) {
-      const size_t vc_rows = std::max(rows, core_plan->AccessRowCount());
+    const size_t acc = core_plan->AccessRowCount();
+    if (acc > rows) {
       const size_t vc_bpr = std::max<size_t>(128, cols * 48);
-      const size_t vc_est = vc_rows > kMax / vc_bpr ? kMax : vc_rows * vc_bpr;
+      const size_t vc_est = acc > kMax / vc_bpr ? kMax : acc * vc_bpr;
       est = std::max(est, vc_est);
-    } else if (raw_rows == 0 && core_plan->AccessRowCount() == 0) {
+    }
+    if (raw_rows == 0 || acc >= 4096) {
       est = std::max<size_t>(est, size_t{256U} << 20U);
     }
   }

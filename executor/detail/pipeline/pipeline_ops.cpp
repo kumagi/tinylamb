@@ -302,6 +302,14 @@ bool TryFilterTypedChunkSimple(
           col.DoubleData().size() < n) {
         return false;
       }
+    } else if (p.plain_string_payload) {
+      if (col.Type() != ValueType::kVarChar ||
+          p.constant.type != ValueType::kVarChar ||
+          col.ColumnCollation() != Collation::kNone ||
+          col.HasMixedCollation() || p.constant.IsCaseInsensitive() ||
+          (!col.HasDictCodes() && col.StringData().size() < n)) {
+        return false;
+      }
     } else {
       return false;
     }
@@ -328,12 +336,48 @@ bool TryFilterTypedChunkSimple(
               col.IntegerData().data(), p.op, p.int_constant, first, out_sel)) {
         return false;
       }
-    } else {
+    } else if (p.double_payload) {
       if (!DispatchSimpleCmp<double>(
               n, lnulls, [&](size_t i) noexcept { return col.IsNull(i); },
               col.DoubleData().data(), p.op, p.double_constant, first,
               out_sel)) {
         return false;
+      }
+    } else {
+      const std::string_view rhs = p.constant.value.varchar_value;
+      auto match_sv = [&](std::string_view lhs) noexcept -> bool {
+        switch (p.op) {
+          case BinaryOperation::kEquals:
+            return lhs == rhs;
+          case BinaryOperation::kNotEquals:
+            return lhs != rhs;
+          case BinaryOperation::kLessThan:
+            return lhs < rhs;
+          case BinaryOperation::kLessThanEquals:
+            return lhs <= rhs;
+          case BinaryOperation::kGreaterThan:
+            return lhs > rhs;
+          case BinaryOperation::kGreaterThanEquals:
+            return lhs >= rhs;
+          default:
+            return false;
+        }
+      };
+      if (col.HasDictCodes()) {
+        const auto& entries = col.DictEntries();
+        std::array<uint8_t, 256> code_ok{};
+        for (size_t c = 0; c < entries.size() && c < 256; ++c) {
+          code_ok[c] = match_sv(entries[c]) ? 1U : 0U;
+        }
+        const uint8_t* codes = col.DictCodes();
+        FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
+          return (!lnulls || !col.IsNull(r)) && code_ok[codes[r]] != 0U;
+        });
+      } else {
+        const std::string* sd = col.StringData().data();
+        FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
+          return (!lnulls || !col.IsNull(r)) && match_sv(sd[r]);
+        });
       }
     }
     if (out_sel->empty()) {
