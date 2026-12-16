@@ -1436,24 +1436,81 @@ double DynamicFilterSurvivalRate(const Plan& build, const Cols& bcols,
   return std::clamp(surv, 0.0, 1.0);
 }
 
+bool PlanHasGroupedAggregation(const Plan& p) {
+  const PlanBase* cur = p.get();
+  while (cur != nullptr) {
+    switch (cur->NodeKind()) {
+      case PlanKind::kRelationRename:
+        cur = static_cast<const RelationRenamePlan*>(cur)->GetSource().get();
+        break;
+      case PlanKind::kProjection:
+        cur = static_cast<const ProjectionPlan*>(cur)->GetSource().get();
+        break;
+      case PlanKind::kSelection:
+        cur = static_cast<const SelectionPlan*>(cur)->Src().get();
+        break;
+      case PlanKind::kAggregation: {
+        const auto* agg = static_cast<const AggregationPlan*>(cur);
+        return !agg->GroupKeys().empty() &&
+               agg->OrderCollation() != Collation::kCaseInsensitive;
+      }
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
 bool DynamicFilterIsProfitable(const Plan& build, const Cols& bcols,
                                double brows, const Plan& probe,
                                const Cols& pcols, double prows, const RC& ctx,
                                double* delta_out) {
-  if (!(brows >= 1.0) || !(prows > brows) || !std::isfinite(brows) ||
-      !std::isfinite(prows) ||
+  const bool grouped_probe = probe && PlanHasGroupedAggregation(probe);
+  const double eff_prows =
+      grouped_probe ? std::max(prows, ToD(probe->AccessRowCount())) : prows;
+  if (!(brows >= 1.0) || !(eff_prows > brows) || !std::isfinite(brows) ||
+      !std::isfinite(eff_prows) ||
       ShouldUseHybridHashJoinForPlan(
           brows, build ? build->GetSchema() : Schema{}, ctx)) {
     return false;
   }
-  const double surv =
+  double surv =
       DynamicFilterSurvivalRate(build, bcols, brows, probe, pcols, prows);
-  const double prunable = prows * (1.0 - std::clamp(surv, 0.0, 1.0));
+  if (grouped_probe && pcols.size() == 1) {
+    const PlanBase* cur = probe.get();
+    while (cur != nullptr && cur->NodeKind() != PlanKind::kAggregation) {
+      if (cur->NodeKind() == PlanKind::kRelationRename) {
+        cur = static_cast<const RelationRenamePlan*>(cur)->GetSource().get();
+      } else if (cur->NodeKind() == PlanKind::kProjection) {
+        cur = static_cast<const ProjectionPlan*>(cur)->GetSource().get();
+      } else if (cur->NodeKind() == PlanKind::kSelection) {
+        cur = static_cast<const SelectionPlan*>(cur)->Src().get();
+      } else {
+        cur = nullptr;
+      }
+    }
+    if (cur != nullptr) {
+      const auto* agg = static_cast<const AggregationPlan*>(cur);
+      if (agg->Child() && agg->GroupKeys().size() == 1 &&
+          agg->GroupKeys()[0].expression &&
+          agg->GroupKeys()[0].expression->Type() == TT::kColumnValue) {
+        const CN& gcol =
+            agg->GroupKeys()[0].expression->AsColumnValue().GetColumnName();
+        const double child_dom = JoinKeyDomainEstimate(agg->Child(), {gcol});
+        const double bd = JoinKeyDomainEstimate(build, bcols);
+        const double eb = bd >= 1.0 ? std::min(bd, brows) : brows;
+        if (child_dom >= 1.0) {
+          surv = std::clamp(eb / child_dom, 0.0, 1.0);
+        }
+      }
+    }
+  }
+  const double prunable = eff_prows * (1.0 - std::clamp(surv, 0.0, 1.0));
   if (surv > 0.5 || prunable <= 0.0) {
     return false;
   }
   *delta_out = (brows * kDynamicFilterBuildRowCost) +
-               (prows * kDynamicFilterProbeMembershipCost) -
+               (eff_prows * kDynamicFilterProbeMembershipCost) -
                (prunable * kDynamicFilterPrunedRowSaving);
   return *delta_out < 0.0;
 }
@@ -1706,8 +1763,36 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
   const EquiSplit eq = SplitEquiJoin(pred, lsc, rsc, true, false);
   Exprs jres, lpushed, rpushed;
   Plan lchild = left.plan, rchild = right.plan;
-  if (kind == JK::kInner) {
+  const auto is_redundant_equi_not_null = [&](const Expr& conj) {
+    if (!conj || conj->Type() != TT::kUnaryExp) {
+      return false;
+    }
+    const auto& u = conj->AsUnaryExpression();
+    if (u.Op() != UnaryOperation::kIsNotNull || !u.Child() ||
+        u.Child()->Type() != TT::kColumnValue) {
+      return false;
+    }
+    const CN& col = u.Child()->AsColumnValue().GetColumnName();
+    const int loff = lsc.Offset(col);
+    const int roff = rsc.Offset(col);
+    for (size_t i = 0; i < eq.lcols.size() && i < eq.rcols.size(); ++i) {
+      if (i < eq.null_safe.size() && eq.null_safe[i]) {
+        continue;
+      }
+      if (loff >= 0 && lsc.Offset(eq.lcols[i]) == loff) {
+        return true;
+      }
+      if (roff >= 0 && rsc.Offset(eq.rcols[i]) == roff) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (kind == JK::kInner || kind == JK::kLeftOuter || kind == JK::kRightOuter) {
     for (const Expr& conj : eq.residuals) {
+      if (is_redundant_equi_not_null(conj)) {
+        continue;
+      }
       const auto touched = conj->TouchedColumns();
       bool lo =
           !touched.empty() && !HasQuery(conj) && DeterministicForPushdown(conj);
@@ -1720,7 +1805,13 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         lo = lo && il && !ir;
         ro = ro && ir && !il;
       }
-      (lo ? lpushed : (ro ? rpushed : jres)).push_back(conj);
+      if (lo && (kind == JK::kInner || kind == JK::kRightOuter)) {
+        lpushed.push_back(conj);
+      } else if (ro && (kind == JK::kInner || kind == JK::kLeftOuter)) {
+        rpushed.push_back(conj);
+      } else {
+        jres.push_back(conj);
+      }
     }
     lchild =
         lpushed.empty() ? lchild : WrapSel(lchild, CombineConjuncts(lpushed));
@@ -1812,12 +1903,15 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           return true;
         };
         const bool r_ann =
-            right.group != c::kInvalidGroup &&
-            KeysMatchAnnotation(memo.Get(right.group).dynamic_filter_keys,
-                                eq.rcols, true);
+            (right.group != c::kInvalidGroup &&
+             KeysMatchAnnotation(memo.Get(right.group).dynamic_filter_keys,
+                                 eq.rcols, true)) ||
+            PlanHasGroupedAggregation(right.plan);
         if (!(r_ann && try_df(true, left.plan, eq.lcols, lr, right.plan,
                               eq.rcols, rr)) &&
-            !r_hyb && left.plan->NodeKind() == PlanKind::kProduct) {
+            !r_hyb &&
+            (left.plan->NodeKind() == PlanKind::kProduct ||
+             PlanHasGroupedAggregation(left.plan))) {
           try_df(false, right.plan, eq.rcols, rr, left.plan, eq.lcols, lr);
         }
       }

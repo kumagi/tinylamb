@@ -911,7 +911,8 @@ class OocHashBuildSink final : public PipelineSink {
   OocHashBuildSink& operator=(OocHashBuildSink&&) = delete;
   ~OocHashBuildSink() override;
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
-    return join_ctx_ != nullptr && !join_ctx_->semi_intake_completed;
+    return join_ctx_ != nullptr && (!join_ctx_->semi_intake_completed ||
+                                    join_ctx_->semi_probe_domain != nullptr);
   }
   [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
     return size_t{64} << 10;
@@ -934,10 +935,14 @@ class OocHashBuildSink final : public PipelineSink {
     std::vector<uint8_t> build_key_ci;
     uint64_t build_total_rows{0};
     uint64_t total_build_bytes{0};
+    uint64_t semi_build_rows{0};
+    uint64_t semi_build_rows_kept{0};
+    uint64_t semi_duplicate_keys_pruned{0};
     bool build_has_null_key{false};
     size_t budget_bytes{0};
     size_t refill_bytes{0};
     size_t mem_bytes{0};
+    size_t reported_shared_bytes{0};
     size_t last_reported_peak_bytes{0};
     bool initialized{false};
     bool spilled{false};
@@ -966,6 +971,7 @@ class OocHashBuildSink final : public PipelineSink {
   size_t budget_bytes_{0};
   size_t worker_count_{1};
   size_t mem_bytes_{0};
+  std::atomic<size_t> shared_worker_mem_bytes_{0};
   size_t last_reported_peak_bytes_{0};
   bool spilled_{false};
   bool hybrid_p0_active_{false};
@@ -1191,6 +1197,8 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   bool probe_stream_opened_{false};
   bool probe_eof_{false};
   bool drain_unmatched_build_{false};
+  bool parallel_drain_unmatched_{false};
+  std::atomic<size_t> parallel_remaining_probe_workers_{0};
   size_t unmatched_build_idx_{0};
   DataChunk active_probe_chunk_;
   size_t active_probe_row_{0};

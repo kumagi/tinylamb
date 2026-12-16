@@ -3505,4 +3505,120 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(rows[0][1].value.int_value, 2);
 }
 
+TEST_F(SqlEngineExtraTest, VarcharCompactGroupAggInlineArenaAndNulls) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE vc_agg (k STRING(MAX), v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO vc_agg VALUES "
+         "('a', 1), ('a', 2), ('long_arena_key_01', 10), "
+         "('long_arena_key_01', 20), (NULL, 5), (NULL, 7)");
+
+  const auto rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT k, COUNT(*) AS cnt, SUM(v) AS tot FROM vc_agg "
+             "GROUP BY k ORDER BY k NULLS FIRST");
+
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_TRUE(rows[0][0].IsNull());
+  EXPECT_EQ(rows[0][1].AsInt64(), 2);
+  EXPECT_EQ(rows[0][2].AsInt64(), 12);
+  EXPECT_EQ(rows[1][0].AsStringView(), "a");
+  EXPECT_EQ(rows[1][1].AsInt64(), 2);
+  EXPECT_EQ(rows[1][2].AsInt64(), 3);
+  EXPECT_EQ(rows[2][0].AsStringView(), "long_arena_key_01");
+  EXPECT_EQ(rows[2][1].AsInt64(), 2);
+  EXPECT_EQ(rows[2][2].AsInt64(), 30);
+}
+
+TEST_F(SqlEngineExtraTest,
+       GroupedDerivedTablesAndOuterJoinUseCanonicalPipeline) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE gd_c (ck INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE gd_o (ok INT64, ock INT64, tag STRING(MAX))");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO gd_c VALUES (1), (2), (3)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO gd_o VALUES "
+         "(10, 1, 'good'), (11, 1, 'skip_me'), (12, 2, 'good'), (13, 2, 'ok')");
+
+  const std::string q_outer =
+      "SELECT c_cnt, COUNT(*) AS dist FROM ("
+      "  SELECT gd_c.ck, COUNT(gd_o.ok) AS c_cnt "
+      "  FROM gd_c LEFT OUTER JOIN gd_o "
+      "    ON gd_c.ck = gd_o.ock AND gd_o.tag NOT LIKE '%skip%' "
+      "  GROUP BY gd_c.ck"
+      ") sub GROUP BY c_cnt ORDER BY c_cnt ASC";
+  const auto explain =
+      RunSql(engine_.get(), context_.get(), "EXPLAIN " + q_outer);
+  const auto rows = RunSql(engine_.get(), context_.get(), q_outer);
+
+  std::string plan;
+  for (const Row& row : explain) {
+    plan.append(row[0].AsStringView());
+    plan.push_back('\n');
+  }
+  EXPECT_NE(plan.find("GroupedPipeline (OOC)"), std::string::npos) << plan;
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0][0].AsInt64(), 0);
+  EXPECT_EQ(rows[0][1].AsInt64(), 1);
+  EXPECT_EQ(rows[1][0].AsInt64(), 1);
+  EXPECT_EQ(rows[1][1].AsInt64(), 1);
+  EXPECT_EQ(rows[2][0].AsInt64(), 2);
+  EXPECT_EQ(rows[2][1].AsInt64(), 1);
+}
+
+TEST_F(SqlEngineExtraTest,
+       UnqualifiedExistsAndUniqueInGroupByUseCanonicalPipeline) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ue_o (ok INT64, prio STRING(MAX))");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ue_l (lok INT64, qty INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO ue_o VALUES (1, 'P1'), (2, 'P1'), (3, 'P2')");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO ue_l VALUES (1, 100), (1, 150), (2, 50), (3, 300)");
+
+  const std::string q_exists =
+      "SELECT prio, COUNT(*) AS cnt FROM ue_o "
+      "WHERE EXISTS (SELECT * FROM ue_l WHERE lok = ok AND qty > 80) "
+      "GROUP BY prio ORDER BY prio";
+  const std::string q_in =
+      "SELECT ue_o.ok, SUM(ue_l.qty) AS total FROM ue_o, ue_l "
+      "WHERE ok IN (SELECT lok FROM ue_l GROUP BY lok HAVING SUM(qty) > 200) "
+      "  AND ue_o.ok = ue_l.lok "
+      "GROUP BY ue_o.ok ORDER BY ue_o.ok LIMIT 10";
+
+  const auto exists_explain =
+      RunSql(engine_.get(), context_.get(), "EXPLAIN " + q_exists);
+  const auto exists_rows = RunSql(engine_.get(), context_.get(), q_exists);
+  const auto in_explain =
+      RunSql(engine_.get(), context_.get(), "EXPLAIN " + q_in);
+  const auto in_rows = RunSql(engine_.get(), context_.get(), q_in);
+
+  auto join_lines = [](const std::vector<Row>& rs) {
+    std::string out;
+    for (const Row& r : rs) {
+      out.append(r[0].AsStringView());
+      out.push_back('\n');
+    }
+    return out;
+  };
+  EXPECT_NE(join_lines(exists_explain).find("GroupedPipeline (OOC)"),
+            std::string::npos);
+  EXPECT_NE(join_lines(in_explain).find("GroupedPipeline (OOC)"),
+            std::string::npos);
+
+  ASSERT_EQ(exists_rows.size(), 2U);
+  EXPECT_EQ(exists_rows[0][0].AsStringView(), "P1");
+  EXPECT_EQ(exists_rows[0][1].AsInt64(), 1);
+  EXPECT_EQ(exists_rows[1][0].AsStringView(), "P2");
+  EXPECT_EQ(exists_rows[1][1].AsInt64(), 1);
+
+  ASSERT_EQ(in_rows.size(), 2U);
+  EXPECT_EQ(in_rows[0][0].AsInt64(), 1);
+  EXPECT_EQ(in_rows[0][1].AsInt64(), 250);
+  EXPECT_EQ(in_rows[1][0].AsInt64(), 3);
+  EXPECT_EQ(in_rows[1][1].AsInt64(), 300);
+}
+
 }  // namespace tinylamb

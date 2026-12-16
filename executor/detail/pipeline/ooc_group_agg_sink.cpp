@@ -2429,17 +2429,68 @@ struct OocGroupAggSink::CompactState {
     return (ng * sizeof(int64_t)) + 1 + (na * (sizeof(CompactAggSlot) + 1)) + 4;
   }
 
+  static constexpr uint64_t kInlineStrFlag = uint64_t{1} << 63;
+  static constexpr size_t kMaxInlineStrLen = 7;
+  static constexpr size_t kMaxArenaStrLen = (size_t{1} << 23) - 1;
+  static constexpr uint64_t kArenaOffsetMask = (uint64_t{1} << 40) - 1;
+
+  [[nodiscard]] static int64_t PackInlineString(std::string_view sv) noexcept {
+    uint64_t w = kInlineStrFlag | (static_cast<uint64_t>(sv.size()) << 56);
+    if (!sv.empty()) {
+      std::memcpy(&w, sv.data(), sv.size());
+    }
+    return static_cast<int64_t>(w);
+  }
+
+  [[nodiscard]] static bool IsInlineString(int64_t handle) noexcept {
+    return (static_cast<uint64_t>(handle) & kInlineStrFlag) != 0ULL;
+  }
+
+  [[nodiscard]] static std::string_view UnpackInlineString(
+      int64_t handle, std::array<char, 8>* buf) noexcept {
+    const auto w = static_cast<uint64_t>(handle);
+    const auto len = static_cast<size_t>((w >> 56) & 0x7ULL);
+    std::memcpy(buf->data(), &w, 8);
+    return {buf->data(), len};
+  }
+
+  [[nodiscard]] std::string_view UnpackArenaString(
+      int64_t handle) const noexcept {
+    const auto w = static_cast<uint64_t>(handle);
+    const auto off = static_cast<size_t>(w & kArenaOffsetMask);
+    const auto len = static_cast<size_t>((w >> 40) & kMaxArenaStrLen);
+    return {str_arena.data() + off, len};
+  }
+
+  [[nodiscard]] std::string_view StoredStringView(
+      int64_t handle, std::array<char, 8>* buf) const noexcept {
+    return IsInlineString(handle) ? UnpackInlineString(handle, buf)
+                                  : UnpackArenaString(handle);
+  }
+
+  int64_t InternString(std::string_view sv) {
+    if (sv.size() <= kMaxInlineStrLen) {
+      return PackInlineString(sv);
+    }
+    const uint64_t off = str_arena.size();
+    str_arena.append(sv.data(), sv.size());
+    return static_cast<int64_t>((static_cast<uint64_t>(sv.size()) << 40) |
+                                (off & kArenaOffsetMask));
+  }
+
   void Reset() noexcept {
     num_groups = 0;
     dense_active = false;
     dense_base = 0;
     dense_null_gid = kEmptyBucket;
+    has_varchar_key = false;
     std::vector<uint32_t>().swap(dense_gids);
     std::vector<int64_t>().swap(keys);
     std::vector<uint8_t>().swap(key_nulls);
     std::vector<CompactAggSlot>().swap(slots);
     std::vector<uint8_t>().swap(slot_meta);
     std::vector<uint32_t>().swap(buckets);
+    std::string().swap(str_arena);
     std::fill(key_types.begin(), key_types.end(), VT::kNull);
     std::fill(agg_expected_types.begin(), agg_expected_types.end(), VT::kNull);
   }
@@ -2530,8 +2581,45 @@ struct OocGroupAggSink::CompactState {
     return SplitMix64Finalizer(h);
   }
 
+  [[nodiscard]] static uint64_t MixKeyWithStrings(
+      const int64_t* kvals, const std::string_view* strs, uint8_t null_mask,
+      size_t ng, const ValueType* ktypes) noexcept {
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ null_mask;
+    for (size_t i = 0; i < ng; ++i) {
+      uint64_t elem_h = 0;
+      if ((null_mask & (1U << i)) == 0U && ktypes[i] == VT::kVarChar &&
+          !IsInlineString(kvals[i])) {
+        elem_h = SplitMix64Finalizer(Fnv1a64(strs[i]));
+      } else {
+        elem_h = SplitMix64Finalizer(static_cast<uint64_t>(kvals[i]));
+      }
+      h = HashCombine64(h, elem_h);
+    }
+    return SplitMix64Finalizer(h);
+  }
+
+  [[nodiscard]] uint64_t MixStoredKey(size_t gid) const noexcept {
+    const int64_t* kv = &keys[gid * ng];
+    const uint8_t nm = key_nulls[gid];
+    if (!has_varchar_key) {
+      return MixKey(kv, nm, ng);
+    }
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ nm;
+    for (size_t i = 0; i < ng; ++i) {
+      uint64_t elem_h = 0;
+      if ((nm & (1U << i)) == 0U && key_types[i] == VT::kVarChar &&
+          !IsInlineString(kv[i])) {
+        elem_h = SplitMix64Finalizer(Fnv1a64(UnpackArenaString(kv[i])));
+      } else {
+        elem_h = SplitMix64Finalizer(static_cast<uint64_t>(kv[i]));
+      }
+      h = HashCombine64(h, elem_h);
+    }
+    return SplitMix64Finalizer(h);
+  }
+
   [[nodiscard]] uint64_t HashGroupKeyForPartition(size_t g) const noexcept {
-    return SplitMix64Finalizer(MixKey(&keys[g * ng], key_nulls[g], ng));
+    return SplitMix64Finalizer(MixStoredKey(g));
   }
 
   void ReserveGroups(size_t expected) {
@@ -2554,9 +2642,7 @@ struct OocGroupAggSink::CompactState {
     std::vector<uint32_t> next(new_cap, kEmptyBucket);
     const size_t mask = new_cap - 1;
     for (uint32_t gid = 0; gid < static_cast<uint32_t>(num_groups); ++gid) {
-      size_t idx =
-          static_cast<size_t>(MixKey(&keys[gid * ng], key_nulls[gid], ng)) &
-          mask;
+      size_t idx = static_cast<size_t>(MixStoredKey(gid)) & mask;
       while (next[idx] != kEmptyBucket) {
         idx = (idx + 1) & mask;
       }
@@ -2565,32 +2651,39 @@ struct OocGroupAggSink::CompactState {
     buckets.swap(next);
   }
 
-  [[nodiscard]] size_t ProbeBucketIndex(const int64_t* kvals, uint8_t null_mask,
-                                        uint64_t hash) const noexcept {
+  [[nodiscard]] size_t ProbeBucketIndex(
+      const int64_t* kvals, uint8_t null_mask, uint64_t hash,
+      const std::string_view* strs = nullptr) const noexcept {
     const size_t mask = buckets.size() - 1;
     size_t idx = static_cast<size_t>(hash) & mask;
     while (buckets[idx] != kEmptyBucket &&
-           !KeysMatch(buckets[idx], kvals, null_mask)) {
+           !KeysMatch(buckets[idx], kvals, null_mask, strs)) {
       idx = (idx + 1) & mask;
     }
     return idx;
   }
 
-  [[nodiscard]] uint32_t FindWithHash(const int64_t* kvals, uint8_t null_mask,
-                                      uint64_t hash) const noexcept {
+  [[nodiscard]] uint32_t FindWithHash(
+      const int64_t* kvals, uint8_t null_mask, uint64_t hash,
+      const std::string_view* strs = nullptr) const noexcept {
     if (buckets.empty()) {
       return kEmptyBucket;
     }
-    return buckets[ProbeBucketIndex(kvals, null_mask, hash)];
+    return buckets[ProbeBucketIndex(kvals, null_mask, hash, strs)];
   }
 
-  [[nodiscard]] uint32_t Find(const int64_t* kvals,
-                              uint8_t null_mask) const noexcept {
+  [[nodiscard]] uint32_t Find(
+      const int64_t* kvals, uint8_t null_mask,
+      const std::string_view* strs = nullptr) const noexcept {
     if (dense_active && ng == 1) {
       bool unused_in_domain = false;
       return DenseFind(kvals[0], null_mask, &unused_in_domain);
     }
-    return FindWithHash(kvals, null_mask, MixKey(kvals, null_mask, ng));
+    const uint64_t h =
+        has_varchar_key
+            ? MixKeyWithStrings(kvals, strs, null_mask, ng, key_types.data())
+            : MixKey(kvals, null_mask, ng);
+    return FindWithHash(kvals, null_mask, h, strs);
   }
 
   [[nodiscard]] size_t NextRehashDeltaBytes() const noexcept {
@@ -2604,17 +2697,42 @@ struct OocGroupAggSink::CompactState {
     return (next_cap - buckets.size()) * sizeof(uint32_t);
   }
 
-  [[nodiscard]] bool KeysMatch(uint32_t gid, const int64_t* kvals,
-                               uint8_t null_mask) const noexcept {
+  [[nodiscard]] bool KeysMatch(
+      uint32_t gid, const int64_t* kvals, uint8_t null_mask,
+      const std::string_view* strs = nullptr) const noexcept {
     if (key_nulls[gid] != null_mask) {
       return false;
     }
     const int64_t* stored = &keys[gid * ng];
-    if (ng == 1) {
-      return stored[0] == kvals[0];
+    if (!has_varchar_key) {
+      if (ng == 1) {
+        return stored[0] == kvals[0];
+      }
+      for (size_t i = 0; i < ng; ++i) {
+        if (stored[i] != kvals[i]) {
+          return false;
+        }
+      }
+      return true;
     }
     for (size_t i = 0; i < ng; ++i) {
-      if (stored[i] != kvals[i]) {
+      if ((null_mask & (1U << i)) != 0U) {
+        continue;
+      }
+      if (key_types[i] == VT::kVarChar) {
+        const bool s_inl = IsInlineString(stored[i]);
+        const bool p_inl = IsInlineString(kvals[i]);
+        if (s_inl != p_inl) {
+          return false;
+        }
+        if (s_inl) {
+          if (stored[i] != kvals[i]) {
+            return false;
+          }
+        } else if (UnpackArenaString(stored[i]) != strs[i]) {
+          return false;
+        }
+      } else if (stored[i] != kvals[i]) {
         return false;
       }
     }
@@ -2622,18 +2740,24 @@ struct OocGroupAggSink::CompactState {
   }
 
   uint32_t FindOrInsertWithHash(const int64_t* kvals, uint8_t null_mask,
-                                uint64_t hash, bool* inserted) {
+                                uint64_t hash, bool* inserted,
+                                const std::string_view* strs = nullptr) {
     if ((num_groups + 1) * 10 >= buckets.size() * 7) {
       Rehash(buckets.empty() ? 16 : buckets.size() * 2);
     }
-    const size_t idx = ProbeBucketIndex(kvals, null_mask, hash);
+    const size_t idx = ProbeBucketIndex(kvals, null_mask, hash, strs);
     if (buckets[idx] != kEmptyBucket) {
       *inserted = false;
       return buckets[idx];
     }
     const auto gid = static_cast<uint32_t>(num_groups++);
     for (size_t i = 0; i < ng; ++i) {
-      keys.push_back(kvals[i]);
+      if (has_varchar_key && (null_mask & (1U << i)) == 0U &&
+          key_types[i] == VT::kVarChar && !IsInlineString(kvals[i])) {
+        keys.push_back(InternString(strs[i]));
+      } else {
+        keys.push_back(kvals[i]);
+      }
     }
     key_nulls.push_back(null_mask);
     slots.resize(num_groups * na);
@@ -2643,8 +2767,8 @@ struct OocGroupAggSink::CompactState {
     return gid;
   }
 
-  uint32_t FindOrInsert(const int64_t* kvals, uint8_t null_mask,
-                        bool* inserted) {
+  uint32_t FindOrInsert(const int64_t* kvals, uint8_t null_mask, bool* inserted,
+                        const std::string_view* strs = nullptr) {
     if (dense_active && ng == 1) {
       bool in_domain = false;
       const uint32_t existing = DenseFind(kvals[0], null_mask, &in_domain);
@@ -2658,8 +2782,11 @@ struct OocGroupAggSink::CompactState {
       }
       DemoteDenseToHash(/*extra_reserve=*/1);
     }
-    return FindOrInsertWithHash(kvals, null_mask, MixKey(kvals, null_mask, ng),
-                                inserted);
+    const uint64_t h =
+        has_varchar_key
+            ? MixKeyWithStrings(kvals, strs, null_mask, ng, key_types.data())
+            : MixKey(kvals, null_mask, ng);
+    return FindOrInsertWithHash(kvals, null_mask, h, inserted, strs);
   }
 
   [[nodiscard]] Value KeyValueAt(size_t g, size_t k) const {
@@ -2667,6 +2794,10 @@ struct OocGroupAggSink::CompactState {
       return {};
     }
     const int64_t raw = keys[(g * ng) + k];
+    if (key_types[k] == VT::kVarChar) {
+      std::array<char, 8> buf{};
+      return Value(std::string(StoredStringView(raw, &buf)));
+    }
     return key_types[k] == VT::kDate ? Value::DateFromDays(raw) : Value(raw);
   }
 
@@ -2814,6 +2945,25 @@ struct OocGroupAggSink::CompactState {
         key_types[k] = other.key_types[k];
       }
     }
+    if (other.has_varchar_key) {
+      has_varchar_key = true;
+    }
+  }
+
+  void ExtractOtherStrings(
+      const CompactState& other, size_t src_gid,
+      std::array<std::string_view, 4>* out_strs) const noexcept {
+    if (!other.has_varchar_key) {
+      return;
+    }
+    const int64_t* kv = &other.keys[src_gid * ng];
+    const uint8_t nm = other.key_nulls[src_gid];
+    for (size_t k = 0; k < ng; ++k) {
+      if ((nm & (1U << k)) == 0U && other.key_types[k] == VT::kVarChar &&
+          !IsInlineString(kv[k])) {
+        (*out_strs)[k] = other.UnpackArenaString(kv[k]);
+      }
+    }
   }
 
   Status MergeFromGroupWithHash(
@@ -2821,9 +2971,12 @@ struct OocGroupAggSink::CompactState {
       const std::vector<const AggregateExpression*>& aggs,
       bool* inserted_out = nullptr) {
     AdoptKeyTypes(other);
+    std::array<std::string_view, 4> src_strs{};
+    ExtractOtherStrings(other, src_gid, &src_strs);
     bool inserted = false;
     const uint32_t dst_gid = FindOrInsertWithHash(
-        &other.keys[src_gid * ng], other.key_nulls[src_gid], hash, &inserted);
+        &other.keys[src_gid * ng], other.key_nulls[src_gid], hash, &inserted,
+        has_varchar_key ? src_strs.data() : nullptr);
     if (inserted_out != nullptr) {
       *inserted_out = inserted;
     }
@@ -2834,9 +2987,12 @@ struct OocGroupAggSink::CompactState {
                         const std::vector<const AggregateExpression*>& aggs,
                         bool* inserted_out = nullptr) {
     AdoptKeyTypes(other);
+    std::array<std::string_view, 4> src_strs{};
+    ExtractOtherStrings(other, src_gid, &src_strs);
     bool inserted = false;
-    const uint32_t dst_gid = FindOrInsert(&other.keys[src_gid * ng],
-                                          other.key_nulls[src_gid], &inserted);
+    const uint32_t dst_gid =
+        FindOrInsert(&other.keys[src_gid * ng], other.key_nulls[src_gid],
+                     &inserted, has_varchar_key ? src_strs.data() : nullptr);
     if (inserted_out != nullptr) {
       *inserted_out = inserted;
     }
@@ -3025,6 +3181,12 @@ struct OocGroupAggSink::CompactState {
         ZoneMap* zm = chunk.MutableZoneMapAt(k);
         if (key_types[k] == VT::kNull) {
           dst.AppendNullBatch(count, zm);
+          continue;
+        }
+        if (key_types[k] == VT::kVarChar) {
+          for (size_t i = 0; i < count; ++i) {
+            dst.Append(KeyValueAt(gids[base + i], k));
+          }
           continue;
         }
         bool any_valid = false;
@@ -3236,6 +3398,19 @@ struct OocGroupAggSink::CompactState {
           }
           continue;
         }
+        if (key_types[s] == VT::kVarChar) {
+          std::array<char, 8> ba{};
+          std::array<char, 8> bb{};
+          const std::string_view sa =
+              StoredStringView(keys[(static_cast<size_t>(ga) * ng) + s], &ba);
+          const std::string_view sb =
+              StoredStringView(keys[(static_cast<size_t>(gb) * ng) + s], &bb);
+          if (const int raw_c = sa.compare(sb); raw_c != 0) {
+            const int c = raw_c < 0 ? -1 : 1;
+            return tk.ascending ? c : -c;
+          }
+          continue;
+        }
         if (const int c =
                 cmp_i64(keys[(static_cast<size_t>(ga) * ng) + s],
                         keys[(static_cast<size_t>(gb) * ng) + s], tk.ascending);
@@ -3387,6 +3562,7 @@ struct OocGroupAggSink::CompactState {
   size_t na{0};
   size_t num_groups{0};
   bool dense_active{false};
+  bool has_varchar_key{false};
   int64_t dense_base{0};
   uint32_t dense_null_gid{kEmptyBucket};
   std::vector<uint32_t> dense_gids;
@@ -3395,6 +3571,7 @@ struct OocGroupAggSink::CompactState {
   std::vector<CompactAggSlot> slots;
   std::vector<uint8_t> slot_meta;
   std::vector<uint32_t> buckets;
+  std::string str_arena;
   std::vector<ValueType> key_types;
   std::vector<ValueType> agg_expected_types;
 };
@@ -3943,9 +4120,11 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
   ResetInt64KeyIndex();
   const size_t ng = compact_->ng;
   const size_t na = compact_->na;
-  int64_key_index_active_ =
-      all_combinable_ && ng == 1 && group_key_slots_[0].has_value();
-  if (ng == 1) {
+  const bool restore_int64_index =
+      all_combinable_ && ng == 1 && group_key_slots_[0].has_value() &&
+      !compact_->has_varchar_key && compact_->key_types[0] != VT::kVarChar;
+  int64_key_index_active_ = restore_int64_index;
+  if (restore_int64_index) {
     int64_key_type_ = compact_->key_types[0];
     int64_key_is_unsigned_ = false;
     int64_group_index_.Reserve(compact_->Size());
@@ -3960,7 +4139,7 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
       key_vals[k] = compact_->KeyValueAt(g, k);
     }
     ASSIGN_OR_RETURN(size_t, gid, agg_table_->FindOrCreate(key_vals));
-    if (ng == 1) {
+    if (restore_int64_index) {
       if ((compact_->key_nulls[g] & 1U) != 0U) {
         int64_null_group_id_ = gid;
       } else {
@@ -4171,10 +4350,12 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   const bool input_has_sel = input.HasSelection();
 
   std::array<const int64_t*, 4> key_ptrs{};
+  std::array<const std::string*, 4> key_str_ptrs{};
   std::array<const ColumnVector*, 4> key_cols{};
   std::array<bool, 4> key_all_null{};
   std::array<bool, 4> key_has_nulls{};
   std::array<ValueType, 4> chunk_key_types{};
+  bool chunk_has_varchar = false;
   for (size_t k = 0; k < ng; ++k) {
     const slot_t slot = *group_key_slots_[k];
     if (slot >= input.ColumnCount()) {
@@ -4184,9 +4365,14 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     const ValueType col_type = col.Type();
     const bool is_int_like = (col_type == VT::kInt64 || col_type == VT::kDate);
     const bool is_unsigned = (col_type == VT::kInt64 && col.IsUnsigned());
+    const bool is_plain_varchar =
+        (col_type == VT::kVarChar &&
+         col.ColumnCollation() == Collation::kNone &&
+         !col.HasMixedCollation() && col.StringData().size() >= phys_n);
     const bool type_ok =
         (col_type == VT::kNull) ||
-        (is_int_like && !is_unsigned && col.IntegerData().size() >= phys_n &&
+        (((is_int_like && !is_unsigned && col.IntegerData().size() >= phys_n) ||
+          is_plain_varchar) &&
          (compact_->key_types[k] == VT::kNull ||
           compact_->key_types[k] == col_type));
     if (col.IsHeterogeneous() || col.Size() != phys_n || !type_ok) {
@@ -4195,8 +4381,13 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     key_cols[k] = &col;
     key_all_null[k] = (col_type == VT::kNull);
     key_has_nulls[k] = key_all_null[k] || HasAnyNullInColumn(col);
-    key_ptrs[k] = key_all_null[k] ? nullptr : col.IntegerData().data();
+    key_ptrs[k] =
+        (!key_all_null[k] && is_int_like) ? col.IntegerData().data() : nullptr;
+    key_str_ptrs[k] = is_plain_varchar ? col.StringData().data() : nullptr;
     chunk_key_types[k] = col_type;
+    if (is_plain_varchar) {
+      chunk_has_varchar = true;
+    }
   }
 
   if (compact_eval_cols_.size() != na) {
@@ -4273,6 +4464,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         compact_->key_types[k] = chunk_key_types[k];
       }
     }
+    if (chunk_has_varchar) {
+      compact_->has_varchar_key = true;
+    }
     for (size_t a = 0; a < na; ++a) {
       if (aggregates_[a] != nullptr && !compact_agg_views_[a].is_count_star &&
           !compact_agg_views_[a].all_null &&
@@ -4307,7 +4501,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
   }
 
-  if (ng == 1 && !compact_->dense_active && compact_->Empty() &&
+  if (ng == 1 && !compact_->dense_active && !compact_->has_varchar_key &&
+      chunk_key_types[0] != VT::kVarChar && compact_->Empty() &&
       compact_->buckets.empty() && !spilled_ && !always_spill &&
       !key_all_null[0] && active_rows > 0) {
     std::optional<int64_t> first_valid_key;
@@ -4421,6 +4616,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     return Status::kSuccess;
   };
   std::array<int64_t, 4> kvals{};
+  std::array<std::string_view, 4> kstrs{};
+  const bool use_varchar_keys = compact_->has_varchar_key;
   for (size_t idx = 0; idx < active_rows; ++idx) {
     if ((idx & 4095U) == 0) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
@@ -4431,14 +4628,28 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                               ? static_cast<size_t>(compact_phys_rows_[idx])
                               : logical_r;
     uint8_t null_mask = 0;
-    if (ng == 1) {
-      const bool is_null =
-          key_all_null[0] || (key_has_nulls[0] && key_cols[0]->IsNull(phys_r));
-      if (is_null) {
-        null_mask = 1U;
-        kvals[0] = 0;
+    size_t extra_str_bytes = 0;
+    if (!use_varchar_keys) {
+      if (ng == 1) {
+        const bool is_null = key_all_null[0] ||
+                             (key_has_nulls[0] && key_cols[0]->IsNull(phys_r));
+        if (is_null) {
+          null_mask = 1U;
+          kvals[0] = 0;
+        } else {
+          kvals[0] = key_ptrs[0][phys_r];
+        }
       } else {
-        kvals[0] = key_ptrs[0][phys_r];
+        for (size_t k = 0; k < ng; ++k) {
+          const bool is_null = key_all_null[k] || (key_has_nulls[k] &&
+                                                   key_cols[k]->IsNull(phys_r));
+          if (is_null) {
+            null_mask |= static_cast<uint8_t>(1U << k);
+            kvals[k] = 0;
+          } else {
+            kvals[k] = key_ptrs[k][phys_r];
+          }
+        }
       }
     } else {
       for (size_t k = 0; k < ng; ++k) {
@@ -4447,6 +4658,18 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         if (is_null) {
           null_mask |= static_cast<uint8_t>(1U << k);
           kvals[k] = 0;
+        } else if (key_str_ptrs[k] != nullptr) {
+          const std::string_view sv(key_str_ptrs[k][phys_r]);
+          if (sv.size() <= CompactState::kMaxInlineStrLen) {
+            kvals[k] = CompactState::PackInlineString(sv);
+          } else {
+            if (sv.size() > CompactState::kMaxArenaStrLen) {
+              return demote();
+            }
+            kvals[k] = 0;
+            kstrs[k] = sv;
+            extra_str_bytes += sv.size();
+          }
         } else {
           kvals[k] = key_ptrs[k][phys_r];
         }
@@ -4493,15 +4716,22 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         }
       }
     } else {
-      const uint64_t khash = CompactState::MixKey(kvals.data(), null_mask, ng);
-      gid = compact_->FindWithHash(kvals.data(), null_mask, khash);
+      const uint64_t khash =
+          use_varchar_keys ? CompactState::MixKeyWithStrings(
+                                 kvals.data(), kstrs.data(), null_mask, ng,
+                                 compact_->key_types.data())
+                           : CompactState::MixKey(kvals.data(), null_mask, ng);
+      gid = compact_->FindWithHash(kvals.data(), null_mask, khash,
+                                   use_varchar_keys ? kstrs.data() : nullptr);
       if (gid == CompactState::kEmptyBucket) {
         const size_t insert_delta =
-            SaturatingAddBytes(group_cost, compact_->NextRehashDeltaBytes());
+            SaturatingAddBytes(SaturatingAddBytes(group_cost, extra_str_bytes),
+                               compact_->NextRehashDeltaBytes());
         auto insert_hashed = [&]() {
           bool inserted = false;
-          gid = compact_->FindOrInsertWithHash(kvals.data(), null_mask, khash,
-                                               &inserted);
+          gid = compact_->FindOrInsertWithHash(
+              kvals.data(), null_mask, khash, &inserted,
+              use_varchar_keys ? kstrs.data() : nullptr);
           inserted_new_group = inserted;
         };
         RETURN_IF_FAIL(insert_with_budget(insert_delta, /*excess_release=*/0,
@@ -5393,7 +5623,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         if (can_parallel_radix_merge()) {
           const size_t num_parts = compute_radix_parts();
           const size_t num_active = active_indices.size();
-          const size_t ng_cols = group_keys_.size();
           struct ScatterEntry {
             uint32_t gid;
             uint64_t hash;
@@ -5414,8 +5643,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   if ((g & 4095U) == 0) {
                     RETURN_IF_FAIL(CheckOocCancel(ctx));
                   }
-                  const uint64_t h = CompactState::MixKey(
-                      &wc.keys[g * ng_cols], wc.key_nulls[g], ng_cols);
+                  const uint64_t h = wc.MixStoredKey(g);
                   const auto p =
                       static_cast<size_t>((h >> 56) & (num_parts - 1));
                   wb[p].push_back(ScatterEntry{static_cast<uint32_t>(g), h});
@@ -5599,9 +5827,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               break;
             }
             const bool was_dense = compact_->dense_active;
+            const size_t arena_before = compact_->str_arena.size();
             bool inserted = false;
             RETURN_IF_FAIL(compact_->MergeFromGroup(*w->compact_, g,
                                                     aggregates_, &inserted));
+            const size_t arena_delta =
+                compact_->str_arena.size() - arena_before;
             if (was_dense && !compact_->dense_active) {
               const size_t hash_bytes =
                   compact_->buckets.size() * sizeof(uint32_t);
@@ -5620,9 +5851,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               }
             }
             if (inserted) {
-              mem_bytes_ += group_cost;
+              const size_t added_bytes =
+                  SaturatingAddBytes(group_cost, arena_delta);
+              mem_bytes_ += added_bytes;
               RETURN_IF_FAIL(
-                  maybe_flush_after_insert(group_cost, compact_->Size()));
+                  maybe_flush_after_insert(added_bytes, compact_->Size()));
             }
           }
           release_worker(w);

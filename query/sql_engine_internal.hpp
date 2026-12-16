@@ -95,7 +95,8 @@ StatusOr<Executor> ExecuteAnalyze(Database& database, TransactionContext& ctx,
                                   const AnalyzeRequest& request);
 bool CanDecorrelateWhereClause(
     const Expression& where_clause,
-    const std::unordered_set<std::string>& outer_names);
+    const std::unordered_set<std::string>& outer_names,
+    TransactionContext* ctx = nullptr);
 
 }  // namespace tinylamb
 

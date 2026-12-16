@@ -147,8 +147,55 @@ TableStatistics AggregationPlan::GenerateOutputStats() const {
                ? std::numeric_limits<size_t>::max()
                : static_cast<size_t>(cap);
   }
-  return plan_detail::MakeSchemaStats(
-      schema_, (rows == 0 && group_keys_.empty()) ? 1 : rows);
+  const size_t out_rows = (rows == 0 && group_keys_.empty()) ? 1 : rows;
+  std::vector<ColumnStats> cols;
+  cols.reserve(schema_.ColumnCount());
+  const Schema& in_sc = child_->GetSchema();
+  const TableStatistics& in_stats = child_->GetStats();
+  const bool single_key = group_keys_.size() == 1;
+  for (size_t i = 0; i < schema_.ColumnCount(); ++i) {
+    const ValueType vt = schema_.GetColumn(i).Type();
+    if (i < group_keys_.size() && out_rows > 0) {
+      const ColumnStats* child_col = nullptr;
+      if (group_keys_[i].expression &&
+          group_keys_[i].expression->Type() == TypeTag::kColumnValue) {
+        const int off = in_sc.Offset(
+            group_keys_[i].expression->AsColumnValue().GetColumnName());
+        if (off >= 0 && std::cmp_less(off, in_stats.Columns()) &&
+            !in_stats.Column(static_cast<size_t>(off)).Unmeasured()) {
+          child_col = &in_stats.Column(static_cast<size_t>(off));
+        }
+      }
+      if (single_key) {
+        const size_t null_cnt =
+            (child_col != nullptr && child_col->NullCount() > 0) ? 1 : 0;
+        const size_t nn_cnt = out_rows > null_cnt ? out_rows - null_cnt : 0;
+        cols.push_back(ColumnStats::FromRawParts(
+            vt, nn_cnt, null_cnt, std::max<size_t>(1, nn_cnt), {},
+            child_col ? child_col->LowestValues()
+                      : std::vector<ValueFrequency>{},
+            child_col ? child_col->HighestValues()
+                      : std::vector<ValueFrequency>{},
+            {}, 0.0, std::sqrt(static_cast<double>(nn_cnt)), 1.0));
+        continue;
+      }
+      if (child_col != nullptr) {
+        const size_t ndv =
+            std::min(out_rows, std::max<size_t>(1, child_col->Distinct()));
+        const size_t null_cnt = child_col->NullCount() > 0 ? 1 : 0;
+        const size_t nn_cnt = out_rows > null_cnt ? out_rows - null_cnt : 0;
+        cols.push_back(ColumnStats::FromRawParts(
+            vt, nn_cnt, null_cnt, std::min(ndv, std::max<size_t>(1, nn_cnt)),
+            {}, child_col->LowestValues(), child_col->HighestValues(), {},
+            0.0));
+        continue;
+      }
+    }
+    cols.emplace_back(vt);
+  }
+  TableStatistics stats(schema_);
+  stats.Assign(out_rows, std::move(cols));
+  return stats;
 }
 
 std::string AggregationPlan::StrategyName() const {

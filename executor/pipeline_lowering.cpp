@@ -611,9 +611,12 @@ size_t EstimatePlanMemoryBytes(  // NOLINT(misc-no-recursion)
         const PlanBase* side = (is_equi && prod->BuildLeft())
                                    ? prod->Left().get()
                                    : prod->Right().get();
-        total = SaturatingAdd(total, FloorIfUnknown(EstimateStreamMemoryBytes(
-                                                        side, is_equi ? 32 : 0),
-                                                    side));
+        // OocHashBuildSink spills at budget_bytes_ / 2 and join build inputs
+        // can exceed cardinality / VARCHAR-width estimates; request 4x headroom
+        // (clamped by QueryMemoryCoordinator to available query pool capacity).
+        const size_t build_est = FloorIfUnknown(
+            EstimateStreamMemoryBytes(side, is_equi ? 32 : 0), side);
+        total = SaturatingAdd(total, SaturatingMul(build_est, 4));
       }
       return total;
     }
@@ -1756,6 +1759,43 @@ Status AppendAggOrderSortIfNeeded(PipelineGraph* graph, LoweredStream* out,
                                          "AggregateOrder", agg_schema);
 }
 
+optional<LoweredStream::ScanOrigin> ProjectGroupKeyScanOrigin(
+    const AggregationPlan& agg, const vector<Expression>& group_key_exprs,
+    const Schema& agg_schema,
+    const optional<LoweredStream::ScanOrigin>& child_origin) {
+  if (group_key_exprs.empty() || !child_origin.has_value() ||
+      agg.Child() == nullptr ||
+      agg.OrderCollation() == Collation::kCaseInsensitive) {
+    return nullopt;
+  }
+  const Schema& child_schema = agg.Child()->GetSchema();
+  const size_t out_cols = agg_schema.ColumnCount();
+  LoweredStream::ScanOrigin next_origin;
+  next_origin.leaves = child_origin->leaves;
+  next_origin.output_to_leaf_idx.assign(out_cols, 0U);
+  next_origin.output_to_leaf_col.assign(out_cols, ColumnName{});
+  bool any_mapped = false;
+  for (size_t i = 0; i < group_key_exprs.size() && i < out_cols; ++i) {
+    if (CollationOfExpression(group_key_exprs[i]) ==
+        Collation::kCaseInsensitive) {
+      continue;
+    }
+    const auto off = ResolveColumnExprOffset(child_schema, group_key_exprs[i]);
+    if (off.has_value() && *off < child_origin->output_to_leaf_col.size() &&
+        *off < child_origin->output_to_leaf_idx.size() &&
+        !child_origin->output_to_leaf_col[*off].name.empty()) {
+      next_origin.output_to_leaf_idx[i] =
+          child_origin->output_to_leaf_idx[*off];
+      next_origin.output_to_leaf_col[i] =
+          child_origin->output_to_leaf_col[*off];
+      any_mapped = true;
+    }
+  }
+  return any_mapped
+             ? optional<LoweredStream::ScanOrigin>(std::move(next_origin))
+             : nullopt;
+}
+
 shared_ptr<OocCrossJoinContext> MakeCrossJoinContext(
     JoinKind kind, const Schema& left_schema, const Schema& right_schema,
     const Schema& output_schema, Expression residual, bool prefer_bnl,
@@ -2254,9 +2294,15 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         ptss != nullptr && AreOperatorsRescannable(out->operators)) {
       ptss->SetCapturePositions(false);
     }
+    auto group_key_exprs = ExtractGroupKeyExprs(agg->GroupKeys());
+    const Schema& agg_schema = agg->GetSchema();
+    auto group_key_origin = ProjectGroupKeyScanOrigin(
+        *agg, group_key_exprs, agg_schema, out->scan_origin);
     if (auto fused_stage = TryFuseFilterStageAggregate(*agg, agg_owners, out)) {
-      return BreakWithSink(graph, out, std::move(fused_stage), "FusedFilterAgg",
-                           agg->GetSchema());
+      RETURN_IF_FAIL(BreakWithSink(graph, out, std::move(fused_stage),
+                                   "FusedFilterAgg", agg_schema));
+      out->scan_origin = std::move(group_key_origin);
+      return Status::kSuccess;
     }
     if (agg->GroupKeys().empty() && agg->Aggregates().size() == 1 &&
         agg->Child()->GetSchema().ColumnCount() == 1 &&
@@ -2272,8 +2318,6 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         }
       }
     }
-    auto group_key_exprs = ExtractGroupKeyExprs(agg->GroupKeys());
-    const Schema& agg_schema = agg->GetSchema();
     if (!group_key_exprs.empty() &&
         agg->Strategy() == AggregationStrategy::kStream &&
         agg->Child() != nullptr &&
@@ -2285,7 +2329,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           agg->Child()->IsOrderedBy(
               group_key_exprs, vector<bool>(group_key_exprs.size(), true),
               vector<optional<bool>>(group_key_exprs.size(), true))) {
-        return ReturnSource(
+        RETURN_IF_FAIL(ReturnSource(
             out,
             make_shared<OocStreamGroupAggSource>(
                 std::move(out->source), std::move(out->operators),
@@ -2293,7 +2337,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                 std::move(agg_owners), agg->Having(), agg_schema,
                 agg->StrategyName(), agg->ToString(),
                 /*require_ordered_input=*/true),
-            agg_schema);
+            agg_schema));
+        out->scan_origin = std::move(group_key_origin);
+        return Status::kSuccess;
       }
     }
     auto sink = MakeAggSink(*agg, std::move(group_key_exprs),
@@ -2304,6 +2350,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                                  agg->StrategyName(), agg_schema));
     RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, *agg, agg_schema));
     out->schema = agg_schema;
+    out->scan_origin = std::move(group_key_origin);
     return Status::kSuccess;
   }
   if (kind == PK::kProduct) {
