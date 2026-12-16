@@ -423,6 +423,11 @@ class ProjectOp final : public PipelineOperator {
 
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return compiled_->is_direct;
+  }
+  Status ProcessInPlaceSelection(PipelineContext* ctx, DataChunk* chunk,
+                                 bool* exhausted, bool* handled) override;
   [[nodiscard]] std::string Describe() const override { return "Projection"; }
   [[nodiscard]] const std::vector<NamedExpression>& Expressions()
       const noexcept {

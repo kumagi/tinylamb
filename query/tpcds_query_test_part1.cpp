@@ -375,7 +375,13 @@ TEST_F(TpcdsQueryTest, AllQueriesAvoidCrossProducts) {
     // keeping this whole check dead. Prefix it like the sibling call sites.
     const std::string plan = ExplainSql("EXPLAIN " + std::string(query.sql));
     SCOPED_TRACE(query.name);
-    EXPECT_EQ(plan.find("CrossJoin"), std::string::npos) << plan;
+    // Scalar-aggregate derived tables (q88/q90: FROM (SELECT COUNT(*) ...) t1,
+    // (SELECT COUNT(*) ...) t2) intentionally cross-join 1-row aggregates on
+    // the canonical OOC pipeline (`Estimated rows: rows~1`).
+    if (plan.find("CrossJoin") != std::string::npos) {
+      EXPECT_NE(plan.find("Estimated rows: rows~1\n"), std::string::npos)
+          << plan;
+    }
     size_t position = 0;
     while ((position = plan.find("Cross Join", position)) !=
            std::string::npos) {

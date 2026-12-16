@@ -2462,9 +2462,8 @@ bool FlattenDerivedSources(Stmt* outer, Txn& ctx, const LiftedCtes* lifted) {
   if (outer->WithTies()) {
     return changed;
   }
-  const char* h = platform::GetEnv("TINYLAMB_SCALAR_FN_CASCADES");
-  if ((h != nullptr) && SV(h) == "1" && outer->Sources().size() == 1 &&
-      outer->Sources()[0].query && FlattenGroupedDerivedJoinCore(outer)) {
+  if (outer->Sources().size() == 1 && outer->Sources()[0].query &&
+      FlattenGroupedDerivedJoinCore(outer)) {
     return true;
   }
   for (size_t i = 0; i < outer->Sources().size(); ++i) {

@@ -2435,9 +2435,12 @@ struct OocGroupAggSink::CompactState {
   static constexpr uint64_t kArenaOffsetMask = (uint64_t{1} << 40) - 1;
 
   [[nodiscard]] static int64_t PackInlineString(std::string_view sv) noexcept {
-    uint64_t w = kInlineStrFlag | (static_cast<uint64_t>(sv.size()) << 56);
-    if (!sv.empty()) {
-      std::memcpy(&w, sv.data(), sv.size());
+    const size_t n = sv.size();
+    uint64_t w = kInlineStrFlag | (static_cast<uint64_t>(n) << 56);
+    if (n == 1) {
+      w |= static_cast<uint8_t>(sv[0]);
+    } else if (n > 0) {
+      std::memcpy(&w, sv.data(), n);
     }
     return static_cast<int64_t>(w);
   }
@@ -4576,6 +4579,260 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   };
 
   const size_t group_cost = compact_->GroupCostBytes();
+  compact_gids_.resize(active_rows);
+  size_t agg_batch_start = 0;
+  auto apply_aggregates = [&](size_t range_begin, size_t range_end) -> Status {
+    if (range_begin >= range_end || na == 0) {
+      return Status::kSuccess;
+    }
+    const uint32_t* gids = compact_gids_.data();
+    CompactState::CompactAggSlot* slots = compact_->slots.data();
+    uint8_t* metas = compact_->slot_meta.data();
+    const uint32_t* filt_sel =
+        use_selection ? input_filter_selected_.data() : nullptr;
+    const uint32_t* phys_sel =
+        input_has_sel ? compact_phys_rows_.data() : nullptr;
+    for (size_t a = 0; a < na; ++a) {
+      if (aggregates_[a] == nullptr) {
+        continue;
+      }
+      const CompactAggInputView& av = compact_agg_views_[a];
+      if (av.is_count_star) {
+        CompactState::CompactAggSlot* base = slots + a;
+        for (size_t idx = range_begin; idx < range_end; ++idx) {
+          base[static_cast<size_t>(gids[idx]) * na].count += 1;
+        }
+        continue;
+      }
+      if (av.all_null) {
+        continue;
+      }
+      const bool direct_idx = av.is_physical_col
+                                  ? (!input_has_sel && !use_selection)
+                                  : !use_selection;
+      if (av.agg_type == AT::kCount) {
+        CompactState::CompactAggSlot* base = slots + a;
+        if (!av.has_nulls) {
+          for (size_t idx = range_begin; idx < range_end; ++idx) {
+            base[static_cast<size_t>(gids[idx]) * na].count += 1;
+          }
+        } else if (direct_idx) {
+          for (size_t idx = range_begin; idx < range_end; ++idx) {
+            if (!av.col->IsNull(idx)) {
+              base[static_cast<size_t>(gids[idx]) * na].count += 1;
+            }
+          }
+        } else {
+          for (size_t idx = range_begin; idx < range_end; ++idx) {
+            const size_t r =
+                av.is_physical_col
+                    ? (input_has_sel ? static_cast<size_t>(phys_sel[idx])
+                                     : static_cast<size_t>(filt_sel[idx]))
+                    : static_cast<size_t>(filt_sel[idx]);
+            if (!av.col->IsNull(r)) {
+              base[static_cast<size_t>(gids[idx]) * na].count += 1;
+            }
+          }
+        }
+        continue;
+      }
+      if (av.agg_type == AT::kSum && !av.has_nulls && direct_idx) {
+        if (av.f64 != nullptr) {
+          const double* vals = av.f64;
+          for (size_t idx = range_begin; idx < range_end; ++idx) {
+            const size_t off = (static_cast<size_t>(gids[idx]) * na) + a;
+            CompactState::CompactAggSlot& slot = slots[off];
+            uint8_t& meta = metas[off];
+            const double val = vals[idx];
+            if (__builtin_expect(std::isinf(val), 0)) {
+              meta |= CompactState::kFlagInfSeen;
+            }
+            if (__builtin_expect((meta & CompactState::kKindMask) ==
+                                     CompactState::kKindEmpty,
+                                 0)) {
+              meta = (meta & CompactState::kFlagInfSeen) |
+                     CompactState::kKindDouble;
+              slot.f64 = val;
+              slot.count = 1;
+            } else {
+              slot.f64 += val;
+              ++slot.count;
+            }
+          }
+          continue;
+        }
+        if (av.i64 != nullptr) {
+          const int64_t* vals = av.i64;
+          for (size_t idx = range_begin; idx < range_end; ++idx) {
+            const size_t off = (static_cast<size_t>(gids[idx]) * na) + a;
+            CompactState::CompactAggSlot& slot = slots[off];
+            uint8_t& meta = metas[off];
+            const int64_t val = vals[idx];
+            if (__builtin_expect((meta & CompactState::kKindMask) ==
+                                     CompactState::kKindEmpty,
+                                 0)) {
+              meta = CompactState::kKindInt64;
+              slot.i64 = val;
+              slot.count = 1;
+            } else {
+              int64_t next = 0;
+              if (__builtin_expect(__builtin_add_overflow(slot.i64, val, &next),
+                                   0)) {
+                return StatusError(SC::kIsInfinity, "integer overflow in SUM");
+              }
+              slot.i64 = next;
+              ++slot.count;
+            }
+          }
+          continue;
+        }
+      }
+      if (av.agg_type == AT::kAvg && !av.has_nulls && direct_idx) {
+        if (av.f64 != nullptr) {
+          const double* vals = av.f64;
+          for (size_t idx = range_begin; idx < range_end; ++idx) {
+            const size_t off = (static_cast<size_t>(gids[idx]) * na) + a;
+            CompactState::CompactAggSlot& slot = slots[off];
+            if (__builtin_expect(slot.count == 0, 0)) {
+              metas[off] = CompactState::kKindDouble;
+              slot.f64 = vals[idx];
+              slot.count = 1;
+            } else {
+              slot.f64 += vals[idx];
+              ++slot.count;
+            }
+          }
+          continue;
+        }
+        if (av.i64 != nullptr) {
+          const int64_t* vals = av.i64;
+          for (size_t idx = range_begin; idx < range_end; ++idx) {
+            const size_t off = (static_cast<size_t>(gids[idx]) * na) + a;
+            CompactState::CompactAggSlot& slot = slots[off];
+            const double val = static_cast<double>(vals[idx]);
+            if (__builtin_expect(slot.count == 0, 0)) {
+              metas[off] = CompactState::kKindDouble;
+              slot.f64 = val;
+              slot.count = 1;
+            } else {
+              slot.f64 += val;
+              ++slot.count;
+            }
+          }
+          continue;
+        }
+      }
+      for (size_t idx = range_begin; idx < range_end; ++idx) {
+        const size_t logical_r =
+            use_selection ? static_cast<size_t>(filt_sel[idx]) : idx;
+        const size_t phys_r =
+            input_has_sel ? static_cast<size_t>(phys_sel[idx]) : logical_r;
+        const size_t r = av.is_physical_col ? phys_r : logical_r;
+        if (av.has_nulls && av.col->IsNull(r)) {
+          continue;
+        }
+        const size_t off = (static_cast<size_t>(gids[idx]) * na) + a;
+        CompactState::CompactAggSlot& slot = slots[off];
+        uint8_t& meta = metas[off];
+        switch (av.agg_type) {
+          case AT::kSum:
+            if (av.i64 != nullptr) {
+              const int64_t val = av.i64[r];
+              if ((meta & CompactState::kKindMask) ==
+                  CompactState::kKindEmpty) {
+                meta = CompactState::kKindInt64;
+                slot.i64 = val;
+                slot.count = 1;
+              } else {
+                int64_t next = 0;
+                if (__builtin_add_overflow(slot.i64, val, &next)) {
+                  return StatusError(SC::kIsInfinity,
+                                     "integer overflow in SUM");
+                }
+                slot.i64 = next;
+                ++slot.count;
+              }
+            } else {
+              const double val = av.f64[r];
+              if (std::isinf(val)) {
+                meta |= CompactState::kFlagInfSeen;
+              }
+              if ((meta & CompactState::kKindMask) ==
+                  CompactState::kKindEmpty) {
+                meta = (meta & CompactState::kFlagInfSeen) |
+                       CompactState::kKindDouble;
+                slot.f64 = val;
+                slot.count = 1;
+              } else {
+                slot.f64 += val;
+                ++slot.count;
+              }
+            }
+            break;
+          case AT::kAvg: {
+            const double val = (av.f64 != nullptr)
+                                   ? av.f64[r]
+                                   : static_cast<double>(av.i64[r]);
+            if (slot.count == 0) {
+              meta = CompactState::kKindDouble;
+              slot.f64 = val;
+              slot.count = 1;
+            } else {
+              slot.f64 += val;
+              ++slot.count;
+            }
+            break;
+          }
+          case AT::kMin:
+          case AT::kMax: {
+            const bool is_min = (av.agg_type == AT::kMin);
+            if (av.i64 != nullptr) {
+              const int64_t val = av.i64[r];
+              const uint8_t kind = (av.col_type == VT::kDate)
+                                       ? CompactState::kKindDate
+                                       : CompactState::kKindInt64;
+              if ((meta & CompactState::kKindMask) ==
+                  CompactState::kKindEmpty) {
+                meta = kind;
+                slot.i64 = val;
+                slot.count = 1;
+              } else {
+                if (is_min ? (val < slot.i64) : (val > slot.i64)) {
+                  slot.i64 = val;
+                }
+                ++slot.count;
+              }
+            } else {
+              const double val = av.f64[r];
+              if (std::isnan(val)) {
+                meta = CompactState::kKindNan;
+                ++slot.count;
+              } else if ((meta & CompactState::kKindMask) ==
+                         CompactState::kKindEmpty) {
+                meta = CompactState::kKindDouble;
+                slot.f64 = val;
+                slot.count = 1;
+              } else if ((meta & CompactState::kKindMask) ==
+                         CompactState::kKindDouble) {
+                if (is_min ? (val < slot.f64) : (val > slot.f64)) {
+                  slot.f64 = val;
+                }
+                ++slot.count;
+              } else {
+                ++slot.count;
+              }
+            }
+            break;
+          }
+          default:
+            return StatusError(SC::kInvalidArgument,
+                               "unsupported compact aggregate op");
+        }
+      }
+    }
+    return Status::kSuccess;
+  };
+  size_t current_row_idx = 0;
   auto insert_with_budget = [&](size_t initial_delta, size_t excess_release,
                                 bool* grant_exhausted, auto&& insert_in_place,
                                 auto&& insert_after_flush) -> Status {
@@ -4591,6 +4848,10 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     if ((!reserved || would_exceed_with_delta(initial_delta)) &&
         !compact_->Empty()) {
       release_if(reserved, initial_delta);
+      if (current_row_idx > agg_batch_start) {
+        RETURN_IF_FAIL(apply_aggregates(agg_batch_start, current_row_idx));
+        agg_batch_start = current_row_idx;
+      }
       RETURN_IF_FAIL(EnsurePartitioner(ctx));
       RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
       restore_latched_types();
@@ -4628,6 +4889,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   std::array<std::string_view, 4> kstrs{};
   const bool use_varchar_keys = compact_->has_varchar_key;
   for (size_t idx = 0; idx < active_rows; ++idx) {
+    current_row_idx = idx;
     if ((idx & 4095U) == 0) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
     }
@@ -4725,13 +4987,14 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         }
       }
     } else {
+      const bool has_arena_str = extra_str_bytes > 0;
       const uint64_t khash =
-          use_varchar_keys ? CompactState::MixKeyWithStrings(
-                                 kvals.data(), kstrs.data(), null_mask, ng,
-                                 compact_->key_types.data())
-                           : CompactState::MixKey(kvals.data(), null_mask, ng);
+          has_arena_str ? CompactState::MixKeyWithStrings(
+                              kvals.data(), kstrs.data(), null_mask, ng,
+                              compact_->key_types.data())
+                        : CompactState::MixKey(kvals.data(), null_mask, ng);
       gid = compact_->FindWithHash(kvals.data(), null_mask, khash,
-                                   use_varchar_keys ? kstrs.data() : nullptr);
+                                   has_arena_str ? kstrs.data() : nullptr);
       if (gid == CompactState::kEmptyBucket) {
         const size_t insert_delta =
             SaturatingAddBytes(SaturatingAddBytes(group_cost, extra_str_bytes),
@@ -4740,7 +5003,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           bool inserted = false;
           gid = compact_->FindOrInsertWithHash(
               kvals.data(), null_mask, khash, &inserted,
-              use_varchar_keys ? kstrs.data() : nullptr);
+              has_arena_str ? kstrs.data() : nullptr);
           inserted_new_group = inserted;
         };
         RETURN_IF_FAIL(insert_with_budget(insert_delta, /*excess_release=*/0,
@@ -4749,121 +5012,15 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       }
     }
 
-    CompactState::CompactAggSlot* row_slots = &compact_->slots[gid * na];
-    uint8_t* row_meta = &compact_->slot_meta[gid * na];
-    for (size_t a = 0; a < na; ++a) {
-      if (aggregates_[a] == nullptr) {
-        continue;
-      }
-      const CompactAggInputView& av = compact_agg_views_[a];
-      CompactState::CompactAggSlot& slot = row_slots[a];
-      uint8_t& meta = row_meta[a];
-      if (av.is_count_star) {
-        slot.count += 1;
-        continue;
-      }
-      const size_t r = av.is_physical_col ? phys_r : logical_r;
-      const bool val_null = av.all_null || (av.has_nulls && av.col->IsNull(r));
-      if (val_null) {
-        continue;
-      }
-      switch (av.agg_type) {
-        case AT::kCount:
-          slot.count += 1;
-          break;
-        case AT::kSum:
-          if (av.i64 != nullptr) {
-            const int64_t val = av.i64[r];
-            if ((meta & CompactState::kKindMask) == CompactState::kKindEmpty) {
-              meta = CompactState::kKindInt64;
-              slot.i64 = val;
-              slot.count = 1;
-            } else {
-              int64_t next = 0;
-              if (__builtin_add_overflow(slot.i64, val, &next)) {
-                return StatusError(SC::kIsInfinity, "integer overflow in SUM");
-              }
-              slot.i64 = next;
-              ++slot.count;
-            }
-          } else {
-            const double val = av.f64[r];
-            if (std::isinf(val)) {
-              meta |= CompactState::kFlagInfSeen;
-            }
-            if ((meta & CompactState::kKindMask) == CompactState::kKindEmpty) {
-              meta = (meta & CompactState::kFlagInfSeen) |
-                     CompactState::kKindDouble;
-              slot.f64 = val;
-              slot.count = 1;
-            } else {
-              slot.f64 += val;
-              ++slot.count;
-            }
-          }
-          break;
-        case AT::kAvg: {
-          const double val =
-              (av.f64 != nullptr) ? av.f64[r] : static_cast<double>(av.i64[r]);
-          if (slot.count == 0) {
-            meta = CompactState::kKindDouble;
-            slot.f64 = val;
-            slot.count = 1;
-          } else {
-            slot.f64 += val;
-            ++slot.count;
-          }
-          break;
-        }
-        case AT::kMin:
-        case AT::kMax: {
-          const bool is_min = (av.agg_type == AT::kMin);
-          if (av.i64 != nullptr) {
-            const int64_t val = av.i64[r];
-            const uint8_t kind = (av.col_type == VT::kDate)
-                                     ? CompactState::kKindDate
-                                     : CompactState::kKindInt64;
-            if ((meta & CompactState::kKindMask) == CompactState::kKindEmpty) {
-              meta = kind;
-              slot.i64 = val;
-              slot.count = 1;
-            } else {
-              if (is_min ? (val < slot.i64) : (val > slot.i64)) {
-                slot.i64 = val;
-              }
-              ++slot.count;
-            }
-          } else {
-            const double val = av.f64[r];
-            if (std::isnan(val)) {
-              meta = CompactState::kKindNan;
-              ++slot.count;
-            } else if ((meta & CompactState::kKindMask) ==
-                       CompactState::kKindEmpty) {
-              meta = CompactState::kKindDouble;
-              slot.f64 = val;
-              slot.count = 1;
-            } else if ((meta & CompactState::kKindMask) ==
-                       CompactState::kKindDouble) {
-              if (is_min ? (val < slot.f64) : (val > slot.f64)) {
-                slot.f64 = val;
-              }
-              ++slot.count;
-            } else {
-              ++slot.count;
-            }
-          }
-          break;
-        }
-        default:
-          return StatusError(SC::kInvalidArgument,
-                             "unsupported compact aggregate op");
-      }
-    }
-
-    if (inserted_new_group || grant_exhausted) {
+    compact_gids_[idx] = gid;
+    if (__builtin_expect(inserted_new_group || grant_exhausted, 0)) {
+      RETURN_IF_FAIL(apply_aggregates(agg_batch_start, idx + 1));
+      agg_batch_start = idx + 1;
       RETURN_IF_FAIL(flush_compact_if_needed(grant_exhausted));
     }
+  }
+  if (agg_batch_start < active_rows) {
+    RETURN_IF_FAIL(apply_aggregates(agg_batch_start, active_rows));
   }
   if (ng == 1) {
     int64_fast_key_rows_ += active_rows;

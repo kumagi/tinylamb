@@ -2447,6 +2447,22 @@ Status ProjectOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
   return proj->GetStatus();
 }
 
+Status ProjectOp::ProcessInPlaceSelection(PipelineContext* /*ctx*/,
+                                          DataChunk* chunk, bool* /*exhausted*/,
+                                          bool* handled) {
+  if (!compiled_->is_direct || chunk == nullptr ||
+      !chunk->HasLayout(input_schema_)) {
+    *handled = false;
+    return Status::kSuccess;
+  }
+  if (!chunk->Empty()) {
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    chunk->ProjectColumnsInPlace(compiled_->direct_cols);
+  }
+  *handled = true;
+  return Status::kSuccess;
+}
+
 void ProjectOp::DumpExplain(std::ostream& out, int indent) const {
   if (compiled_ != nullptr && compiled_->explain_projection != nullptr) {
     compiled_->explain_projection->DumpHeader(out, indent,

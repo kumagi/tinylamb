@@ -622,9 +622,15 @@ size_t EstimatePlanMemoryBytes(  // NOLINT(misc-no-recursion)
         // OocHashBuildSink spills at budget_bytes_ / 2 and join build inputs
         // can exceed cardinality / VARCHAR-width estimates; request 4x headroom
         // (clamped by QueryMemoryCoordinator to available query pool capacity).
-        const size_t build_est = FloorIfUnknown(
+        size_t build_est = FloorIfUnknown(
             EstimateStreamMemoryBytes(side, is_equi ? 32 : 0), side);
-        total = SaturatingAdd(total, SaturatingMul(build_est, 4));
+        if (side != nullptr && side->NodeKind() != PK::kFullScan &&
+            side->EmitRowCount() <= 16 && !IsKnownZeroRowPlan(side)) {
+          build_est = std::max(build_est, kUnknownCardinalityGrantFloor);
+        }
+        const size_t headroom =
+            (side != nullptr && side->NodeKind() == PK::kProduct) ? 16 : 4;
+        total = SaturatingAdd(total, SaturatingMul(build_est, headroom));
       }
       return total;
     }
@@ -2400,6 +2406,36 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
           build_left ? join_ctx->spec.right_cols : join_ctx->spec.left_cols,
           probe_stream, &join_ctx->spec);
       if (use_semi) {
+        const auto& bcols =
+            build_left ? join_ctx->spec.left_cols : join_ctx->spec.right_cols;
+        if (join_ctx->spec.kind != JK::kNullAwareAnti && bcols.size() == 1 &&
+            build_stream.scan_origin.has_value() &&
+            !rg::any_of(join_ctx->spec.key_null_safe,
+                        [](bool s) { return s; })) {
+          const LoweredStream::ScanOrigin& borig = *build_stream.scan_origin;
+          const slot_t bslot = bcols[0];
+          if (bslot < borig.output_to_leaf_col.size() &&
+              bslot < borig.output_to_leaf_idx.size()) {
+            const ColumnName& lcol = borig.output_to_leaf_col[bslot];
+            const size_t lidx = borig.output_to_leaf_idx[bslot];
+            if (!lcol.name.empty() && lidx < borig.leaves.size() &&
+                borig.leaves[lidx].leaf_source) {
+              const auto loff =
+                  ResolveColumnOffset(borig.leaves[lidx].leaf_schema, lcol);
+              if (loff.has_value()) {
+                const Column& cdef =
+                    borig.leaves[lidx].leaf_schema.GetColumn(*loff);
+                if (!cdef.IsUnsigned() &&
+                    (cdef.Type() == VT::kInt64 || cdef.Type() == VT::kDate)) {
+                  join_ctx->spec.semi_build_rf_target =
+                      borig.leaves[lidx].leaf_source;
+                  join_ctx->spec.semi_build_rf_col = static_cast<slot_t>(*loff);
+                  join_ctx->spec.semi_build_rf_type = cdef.Type();
+                }
+              }
+            }
+          }
+        }
         join_ctx->probe_source_weak = probe_stream.source;
         join_ctx->SetProbeOpsExplain(probe_stream.operators);
         const bool rescan = probe_stream.source != nullptr &&

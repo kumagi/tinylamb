@@ -126,9 +126,88 @@ Alt MkAlt(Plan p, double cost, double rows, std::optional<double> cc = {}) {
 Alts One(Plan p, double cost, double rows, std::optional<double> cc = {}) {
   return {MkAlt(std::move(p), cost, rows, cc)};
 }
+bool PredEnforcedByEquiJoin(const Plan& plan, const Schema& root_sc, int o1,
+                            int o2, int depth = 0) {
+  if (!plan || depth > 8) {
+    return false;
+  }
+  const PlanBase* cur = plan.get();
+  while (const auto* ren = dynamic_cast<const RelationRenamePlan*>(cur)) {
+    cur = ren->GetSource().get();
+  }
+  if (const auto* sel = dynamic_cast<const SelectionPlan*>(cur)) {
+    return PredEnforcedByEquiJoin(sel->Src(), root_sc, o1, o2, depth + 1);
+  }
+  const auto* prod = dynamic_cast<const ProductPlan*>(cur);
+  if (prod == nullptr ||
+      (prod->Kind() != JK::kInner && prod->Kind() != JK::kSemi)) {
+    return false;
+  }
+  if (!prod->LeftKeys().empty() &&
+      prod->LeftKeys().size() == prod->RightKeys().size()) {
+    for (size_t i = 0; i < prod->LeftKeys().size(); ++i) {
+      if (i < prod->KeyNullSafe().size() && prod->KeyNullSafe()[i]) {
+        continue;
+      }
+      const int lo = root_sc.Offset(prod->LeftKeys()[i]);
+      const int ro = root_sc.Offset(prod->RightKeys()[i]);
+      if (lo >= 0 && ro >= 0 &&
+          ((o1 == lo && o2 == ro) || (o1 == ro && o2 == lo))) {
+        return true;
+      }
+    }
+  }
+  return PredEnforcedByEquiJoin(prod->Left(), root_sc, o1, o2, depth + 1) ||
+         (prod->Kind() == JK::kInner &&
+          PredEnforcedByEquiJoin(prod->Right(), root_sc, o1, o2, depth + 1));
+}
+bool IsRedundantEquiJoinConj(const Plan& plan, const Schema& psc,
+                             const Expr& conj) {
+  if (!conj || conj->Type() != TT::kBinaryExp ||
+      conj->AsBinaryExpression().Op() != BO::kEquals ||
+      !conj->AsBinaryExpression().Left() ||
+      conj->AsBinaryExpression().Left()->Type() != TT::kColumnValue ||
+      !conj->AsBinaryExpression().Right() ||
+      conj->AsBinaryExpression().Right()->Type() != TT::kColumnValue) {
+    return false;
+  }
+  const int o1 = psc.Offset(
+      conj->AsBinaryExpression().Left()->AsColumnValue().GetColumnName());
+  const int o2 = psc.Offset(
+      conj->AsBinaryExpression().Right()->AsColumnValue().GetColumnName());
+  if (o1 < 0 || o2 < 0) {
+    return false;
+  }
+  const Column& col1 = psc.GetColumn(ToSz(o1));
+  const Column& col2 = psc.GetColumn(ToSz(o2));
+  const bool safe_type =
+      col1.Type() == col2.Type() && col1.IsUnsigned() == col2.IsUnsigned() &&
+      (col1.Type() == VT::kInt64 || col1.Type() == VT::kDate ||
+       (col1.Type() == VT::kVarChar &&
+        col1.GetCollation() == col2.GetCollation()));
+  return safe_type && PredEnforcedByEquiJoin(plan, psc, o1, o2);
+}
 Plan WrapSel(Plan p, const Expr& pred) {
+  Expr eff_pred = pred;
+  if (p && pred && !ContainsVolatileCall(pred)) {
+    const Schema& psc = p->GetSchema();
+    const Exprs conjs = SplitConjuncts(pred);
+    Exprs kept;
+    kept.reserve(conjs.size());
+    for (const Expr& conj : conjs) {
+      if (!IsRedundantEquiJoinConj(p, psc, conj)) {
+        kept.push_back(conj);
+      }
+    }
+    if (kept.empty()) {
+      return p;
+    }
+    if (kept.size() < conjs.size()) {
+      eff_pred = CombineConjuncts(kept);
+    }
+  }
   const TS st = p->GetStats();
-  return make_shared<SelectionPlan>(std::move(p), pred, st);
+  return make_shared<SelectionPlan>(std::move(p), eff_pred, st);
 }
 bool IsCi(const Column& col) { return col.GetCollation() == kCiByte; }
 bool IsCol(const Expr& e) { return e && e->Type() == TT::kColumnValue; }
@@ -1153,8 +1232,13 @@ double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
       const double ub =
           std::max(FindCompositeUniqueBaseRows(left.plan, eqs, true),
                    FindCompositeUniqueBaseRows(right.plan, eqs, false));
-      if (ub > 0.0) {
-        sel = std::max(sel, std::min(*rg::min_element(sels), 1.0 / ub));
+      const double max_side =
+          std::max(left.estimated_rows, right.estimated_rows);
+      const double eff_ub = (ub > 0.0 && max_side > 0.0)
+                                ? std::min(ub, max_side)
+                                : (ub > 0.0 ? ub : max_side);
+      if (eff_ub > 0.0) {
+        sel = std::max(sel, std::min(*rg::min_element(sels), 1.0 / eff_ub));
       }
     }
     est = std::min(cross, cross * sel);
@@ -1580,7 +1664,9 @@ struct EquiSplit {
 };
 
 EquiSplit SplitEquiJoin(const Expr& pred, const Schema& lsc, const Schema& rsc,
-                        bool allow_ns, bool check_coll) {
+                        bool allow_ns, bool check_coll,
+                        const Plan& lplan = nullptr,
+                        const Plan& rplan = nullptr) {
   EquiSplit out;
   const Exprs all = SplitConjuncts(pred);
   StrSet seen;
@@ -1596,11 +1682,40 @@ EquiSplit SplitEquiJoin(const Expr& pred, const Schema& lsc, const Schema& rsc,
         (check_coll && !MergeJoinCollationCompatible(lsc, lc, rsc, rc))) {
       continue;
     }
+    bool dup = false;
+    if (!ns) {
+      const int lo = lsc.Offset(lc);
+      const int ro = rsc.Offset(rc);
+      for (size_t j = 0; j < out.lcols.size(); ++j) {
+        if (out.null_safe[j]) {
+          continue;
+        }
+        const int jlo = lsc.Offset(out.lcols[j]);
+        const int jro = rsc.Offset(out.rcols[j]);
+        if (lo == jlo && ro == jro) {
+          dup = true;
+          break;
+        }
+        if (ro == jro && lo >= 0 && jlo >= 0 && lplan &&
+            PredEnforcedByEquiJoin(lplan, lsc, lo, jlo)) {
+          dup = true;
+          break;
+        }
+        if (lo == jlo && ro >= 0 && jro >= 0 && rplan &&
+            PredEnforcedByEquiJoin(rplan, rsc, ro, jro)) {
+          dup = true;
+          break;
+        }
+      }
+    }
+    seen.insert(conj->ToString());
+    if (dup) {
+      continue;
+    }
     out.lcols.push_back(lc);
     out.rcols.push_back(rc);
     out.pairs.emplace_back(std::move(lc), std::move(rc));
     out.null_safe.push_back(ns);
-    seen.insert(conj->ToString());
     out.equi.push_back(conj);
   }
   if (pred) {
@@ -1760,7 +1875,8 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
   const Expr pred = cond.value_or(nullptr);
   const Schema& lsc = left.plan->GetSchema();
   const Schema& rsc = right.plan->GetSchema();
-  const EquiSplit eq = SplitEquiJoin(pred, lsc, rsc, true, false);
+  const EquiSplit eq =
+      SplitEquiJoin(pred, lsc, rsc, true, false, left.plan, right.plan);
   Exprs jres, lpushed, rpushed;
   Plan lchild = left.plan, rchild = right.plan;
   const auto is_redundant_equi_not_null = [&](const Expr& conj) {
@@ -1828,8 +1944,18 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     return {};
   }
   const double lr = left.estimated_rows, rr = right.estimated_rows;
+  Exprs card_res;
+  card_res.reserve(eq.residuals.size());
+  for (const Expr& conj : eq.residuals) {
+    if (is_redundant_equi_not_null(conj) ||
+        IsRedundantEquiJoinConj(left.plan, lsc, conj) ||
+        IsRedundantEquiJoinConj(right.plan, rsc, conj)) {
+      continue;
+    }
+    card_res.push_back(conj);
+  }
   const double equi_est = JoinCardinality(
-      left, right, eq.pairs, CombineOrNull(eq.residuals), &eq.null_safe);
+      left, right, eq.pairs, CombineOrNull(card_res), &eq.null_safe);
   const std::optional<size_t> equi_rows = RowEstimate(equi_est);
   const bool any_ns = rg::any_of(eq.null_safe, [](bool b) { return b; });
 
@@ -2737,6 +2863,9 @@ Alts ImplSelection(const RuleArgs& a) {
     return One(ch.plan, 0, ch.estimated_rows);
   }
   Plan s = WrapSel(ch.plan, pred);
+  if (s.get() == ch.plan.get()) {
+    return One(ch.plan, 0, ch.estimated_rows);
+  }
   const double out = ToD(s->EmitRowCount());
   return One(std::move(s), ch.estimated_rows, out);
 }

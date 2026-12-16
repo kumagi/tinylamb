@@ -3700,4 +3700,82 @@ TEST_F(SqlEngineExtraTest, SubstrScalarSubqueryAndNotInUseCanonicalPipeline) {
   EXPECT_DOUBLE_EQ(rows[0][2].value.double_value, 250.0);
 }
 
+TEST_F(SqlEngineExtraTest, VectorizedVarcharLikeAndSemiFilterPreserveNulls) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE w3_o (ok INT64, flag STRING(MAX), st STRING(MAX), "
+         "amt DOUBLE, cmt STRING(MAX))");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE w3_l (lok INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO w3_o VALUES "
+         "(1, 'A', 'F', 10.0, 'special packages'), "
+         "(2, 'A', 'F', 20.0, 'unusual big packages'), "
+         "(3, 'B', 'O', 30.0, NULL), "
+         "(4, 'B', 'O', 40.0, 'normal order')");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO w3_l VALUES (1), (4), (NULL)");
+
+  const auto like_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT flag, st, COUNT(*), SUM(amt), AVG(amt) FROM w3_o "
+             "WHERE cmt NOT LIKE '%unusual%packages%' "
+             "GROUP BY flag, st ORDER BY flag, st");
+  const auto exists_rows =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT COUNT(*) FROM w3_o o "
+             "WHERE EXISTS (SELECT 1 FROM w3_l l WHERE l.lok = o.ok)");
+  const auto not_in_rows = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT COUNT(*) FROM w3_o WHERE ok NOT IN (SELECT lok FROM w3_l)");
+
+  ASSERT_EQ(like_rows.size(), 2U);
+  EXPECT_EQ(like_rows[0][0].AsStringView(), "A");
+  EXPECT_EQ(like_rows[0][1].AsStringView(), "F");
+  EXPECT_EQ(like_rows[0][2].AsInt64(), 1);
+  EXPECT_DOUBLE_EQ(like_rows[0][3].value.double_value, 10.0);
+  EXPECT_EQ(like_rows[1][0].AsStringView(), "B");
+  EXPECT_EQ(like_rows[1][1].AsStringView(), "O");
+  EXPECT_EQ(like_rows[1][2].AsInt64(), 1);
+  EXPECT_DOUBLE_EQ(like_rows[1][3].value.double_value, 40.0);
+  ASSERT_EQ(exists_rows.size(), 1U);
+  EXPECT_EQ(exists_rows[0][0].AsInt64(), 2);
+  ASSERT_EQ(not_in_rows.size(), 1U);
+  EXPECT_EQ(not_in_rows[0][0].AsInt64(), 0);
+}
+
+TEST_F(SqlEngineExtraTest, ExtractYearGroupedDerivedJoinUsesCanonicalPipeline) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE w3_n (nk INT64, nm STRING(MAX))");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE w3_d (dk INT64, nk INT64, dt DATE, v DOUBLE)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO w3_n VALUES (1, 'JAPAN'), (2, 'FRANCE')");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO w3_d VALUES "
+         "(10, 1, DATE '1995-03-01', 100.0), "
+         "(11, 1, DATE '1995-08-15', 50.0), "
+         "(12, 2, DATE '1996-01-20', 75.0)");
+
+  const std::string q =
+      "SELECT nation, yr, SUM(val) AS tot FROM ("
+      "  SELECT n.nm AS nation, EXTRACT(YEAR FROM d.dt) AS yr, d.v AS val "
+      "  FROM w3_n n, w3_d d WHERE n.nk = d.nk"
+      ") sub GROUP BY nation, yr ORDER BY nation, yr DESC";
+  const auto explain = RunSql(engine_.get(), context_.get(), "EXPLAIN " + q);
+  const auto rows = RunSql(engine_.get(), context_.get(), q);
+
+  std::string plan;
+  for (const Row& r : explain) {
+    plan.append(r[0].AsStringView());
+    plan.push_back('\n');
+  }
+  EXPECT_NE(plan.find("GroupedPipeline (OOC)"), std::string::npos) << plan;
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0][0].AsStringView(), "FRANCE");
+  EXPECT_EQ(rows[0][1].AsInt64(), 1996);
+  EXPECT_DOUBLE_EQ(rows[0][2].value.double_value, 75.0);
+  EXPECT_EQ(rows[1][0].AsStringView(), "JAPAN");
+  EXPECT_EQ(rows[1][1].AsInt64(), 1995);
+  EXPECT_DOUBLE_EQ(rows[1][2].value.double_value, 150.0);
+}
+
 }  // namespace tinylamb

@@ -891,9 +891,18 @@ double ColumnConstantSelectivity(const ColumnStats& stats, size_t rows,
     count = is_upper ? stats.EstimateRange(std::nullopt, false, value, inc)
                      : stats.EstimateRange(value, inc, std::nullopt, false);
   } else if (op == BinaryOperation::kLike || op == BinaryOperation::kNotLike) {
-    const double base =
-        stats.Distinct() == 0 ? 0 : 1.0 / std::sqrt(Dbl(stats.Distinct()));
-    const double match = Dbl(stats.NonNullCount()) * std::min(0.25, base);
+    const bool has_wildcard = value->type == ValueType::kVarChar &&
+                              value->value.varchar_value.find_first_of("%_") !=
+                                  std::string_view::npos;
+    double match = 0;
+    if (!has_wildcard) {
+      match = stats.EstimateEqual(*value);
+    } else {
+      const double base =
+          stats.Distinct() == 0 ? 0.0 : 1.0 / std::sqrt(Dbl(stats.Distinct()));
+      const double sel = std::clamp(base, 0.05, 0.25);
+      match = Dbl(stats.NonNullCount()) * sel;
+    }
     count = op == BinaryOperation::kLike ? match
                                          : Dbl(stats.NonNullCount()) - match;
   } else {

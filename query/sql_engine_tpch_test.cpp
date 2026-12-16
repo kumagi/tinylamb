@@ -838,27 +838,31 @@ TEST_F(SqlEngineTpchTest, TpchQ8Q9HeuristicPlanGolden) {
       "AND p_type = 'STANDARD POLISHED TIN';";
 
   const std::string q8_plan = explain_plan("EXPLAIN ", kTpchQueries[7]);
-  EXPECT_NE(q8_plan.find("SubqueryScan AS all_nations"), std::string::npos)
+  EXPECT_NE(q8_plan.find("GroupedPipeline (OOC)"), std::string::npos)
       << q8_plan;
-  EXPECT_NE(q8_plan.find("StreamAggregate group_keys=o_year"),
-            std::string::npos)
+  EXPECT_NE(q8_plan.find("GroupAgg Aggregate strategy=hash"), std::string::npos)
       << q8_plan;
 
   const std::string q8_inner_plan = explain_plan("EXPLAIN ", kQ8InnerSql);
-  EXPECT_NE(q8_inner_plan.find("HeuristicJoinOrder=greedy_table_rows"),
-            std::string::npos)
+  // All 8 relation scans present on the canonical Cascades/OOC path.
+  EXPECT_NE(q8_inner_plan.find("FullScan: part"), std::string::npos)
       << q8_inner_plan;
-  // All 8 relation scans present.
-  EXPECT_NE(q8_inner_plan.find("SeqScan part"), std::string::npos);
-  EXPECT_NE(q8_inner_plan.find("SeqScan lineitem"), std::string::npos);
-  EXPECT_NE(q8_inner_plan.find("SeqScan orders"), std::string::npos);
-  EXPECT_NE(q8_inner_plan.find("SeqScan customer"), std::string::npos);
-  EXPECT_NE(q8_inner_plan.find("SeqScan supplier"), std::string::npos);
-  EXPECT_NE(q8_inner_plan.find("SeqScan nation AS n2"), std::string::npos);
-  EXPECT_NE(q8_inner_plan.find("SeqScan nation AS n1"), std::string::npos);
-  EXPECT_NE(q8_inner_plan.find("SeqScan region"), std::string::npos);
-  // 8 relations -> exactly 7 HashJoins.
-  EXPECT_EQ(count_occurrences(q8_inner_plan, "HashJoin"), 7U);
+  EXPECT_NE(q8_inner_plan.find("FullScan: lineitem"), std::string::npos)
+      << q8_inner_plan;
+  EXPECT_NE(q8_inner_plan.find("FullScan: orders"), std::string::npos)
+      << q8_inner_plan;
+  EXPECT_NE(q8_inner_plan.find("FullScan: customer"), std::string::npos)
+      << q8_inner_plan;
+  EXPECT_NE(q8_inner_plan.find("FullScan: supplier"), std::string::npos)
+      << q8_inner_plan;
+  EXPECT_NE(q8_inner_plan.find("Rename: nation AS n2"), std::string::npos)
+      << q8_inner_plan;
+  EXPECT_NE(q8_inner_plan.find("Rename: nation AS n1"), std::string::npos)
+      << q8_inner_plan;
+  EXPECT_NE(q8_inner_plan.find("FullScan: region"), std::string::npos)
+      << q8_inner_plan;
+  // 8 relations -> exactly 7 PartitionedHashJoins.
+  EXPECT_EQ(count_occurrences(q8_inner_plan, "PartitionedHashJoin"), 7U);
 
   // 2. TPC-H Q9: 6 relations join order golden verification.
   // Relations: part, supplier, lineitem, partsupp, orders, nation.
@@ -873,27 +877,30 @@ TEST_F(SqlEngineTpchTest, TpchQ8Q9HeuristicPlanGolden) {
       "AND p_name LIKE '%tomato%';";
 
   const std::string q9_plan = explain_plan("EXPLAIN ", kTpchQueries[8]);
-  EXPECT_NE(q9_plan.find("SubqueryScan AS profit"), std::string::npos)
+  EXPECT_NE(q9_plan.find("GroupedPipeline (OOC)"), std::string::npos)
       << q9_plan;
-  EXPECT_NE(q9_plan.find("StreamAggregate group_keys=nation,o_year"),
-            std::string::npos)
+  EXPECT_NE(q9_plan.find("GroupAgg Aggregate strategy=hash"), std::string::npos)
       << q9_plan;
 
   const std::string q9_inner_plan = explain_plan("EXPLAIN ", kQ9InnerSql);
-  EXPECT_NE(q9_inner_plan.find("HeuristicJoinOrder=greedy_table_rows"),
-            std::string::npos)
+  // All 6 relation scans present on the canonical Cascades/OOC path.
+  EXPECT_NE(q9_inner_plan.find("FullScan: part"), std::string::npos)
       << q9_inner_plan;
-  // All 6 relation scans present.
-  EXPECT_NE(q9_inner_plan.find("SeqScan part"), std::string::npos);
-  EXPECT_NE(q9_inner_plan.find("SeqScan lineitem"), std::string::npos);
-  EXPECT_NE(q9_inner_plan.find("SeqScan orders"), std::string::npos);
-  EXPECT_NE(q9_inner_plan.find("SeqScan partsupp"), std::string::npos);
-  EXPECT_NE(q9_inner_plan.find("SeqScan supplier"), std::string::npos);
-  EXPECT_NE(q9_inner_plan.find("SeqScan nation"), std::string::npos);
-  // 6 relations -> exactly 5 HashJoins.
-  EXPECT_EQ(count_occurrences(q9_inner_plan, "HashJoin"), 5U);
+  EXPECT_NE(q9_inner_plan.find("FullScan: lineitem"), std::string::npos)
+      << q9_inner_plan;
+  EXPECT_NE(q9_inner_plan.find("FullScan: orders"), std::string::npos)
+      << q9_inner_plan;
+  EXPECT_NE(q9_inner_plan.find("FullScan: partsupp"), std::string::npos)
+      << q9_inner_plan;
+  EXPECT_NE(q9_inner_plan.find("FullScan: supplier"), std::string::npos)
+      << q9_inner_plan;
+  EXPECT_NE(q9_inner_plan.find("FullScan: nation"), std::string::npos)
+      << q9_inner_plan;
+  // 6 relations -> exactly 5 PartitionedHashJoins.
+  EXPECT_EQ(count_occurrences(q9_inner_plan, "PartitionedHashJoin"), 5U);
   // Composite join key on partsupp (ps_suppkey and ps_partkey).
-  EXPECT_NE(q9_inner_plan.find("HashJoin keys=2"), std::string::npos);
+  EXPECT_NE(q9_inner_plan.find("PartitionedHashJoin keys=2"),
+            std::string::npos);
 
   // 3. EXPLAIN ANALYZE runtime profiling golden verification.
   const std::string q8_analyzed =

@@ -2543,10 +2543,13 @@ bool PrevalidateVectorized(const DataChunk& in_chunk,
         const VT vt = col.Type();
         if (col.IsHeterogeneous() || col.IsUnsigned() || col.Size() != n ||
             (vt != VT::kInt64 && vt != VT::kDouble && vt != VT::kDate &&
-             vt != VT::kNull) ||
+             vt != VT::kVarChar && vt != VT::kNull) ||
             ((vt == VT::kInt64 || vt == VT::kDate) &&
              col.IntegerData().size() < n) ||
-            (vt == VT::kDouble && col.DoubleData().size() < n)) {
+            (vt == VT::kDouble && col.DoubleData().size() < n) ||
+            (vt == VT::kVarChar &&
+             (col.StringData().size() < n || col.HasMixedCollation() ||
+              col.ColumnCollation() != Collation::kNone))) {
           return false;
         }
         ++depth;
@@ -2557,12 +2560,24 @@ bool PrevalidateVectorized(const DataChunk& in_chunk,
           return false;
         }
         const Value& cv = consts[in.operand];
-        if (!cv.IsNull() && (cv.IsUnsigned() ||
-                             (cv.type != VT::kInt64 && cv.type != VT::kDouble &&
-                              cv.type != VT::kDate))) {
+        if (!cv.IsNull() &&
+            (cv.IsUnsigned() ||
+             (cv.type != VT::kInt64 && cv.type != VT::kDouble &&
+              cv.type != VT::kDate &&
+              (cv.type != VT::kVarChar || cv.IsCaseInsensitive())))) {
           return false;
         }
         ++depth;
+        break;
+      }
+      case Op::kBinaryVarchar: {
+        const bool ok = in.operand == 0 &&
+                        (IsOrderedComparisonOp(in.binary) ||
+                         in.binary == BO::kLike || in.binary == BO::kNotLike);
+        if (depth < 2 || !ok) {
+          return false;
+        }
+        --depth;
         break;
       }
       case Op::kBinaryInt64:
@@ -2633,7 +2648,7 @@ bool PrevalidateVectorized(const DataChunk& in_chunk,
     for (size_t j = pc + 1; j < tgt; ++j) {
       const BytecodeInstruction& ji = insns[j];
       if (ji.opcode == Op::kBinaryInt64 || ji.opcode == Op::kBinaryDouble ||
-          ji.opcode == Op::kBinaryDate) {
+          ji.opcode == Op::kBinaryDate || ji.opcode == Op::kBinaryVarchar) {
         if (db[j] - 2 < d && (db[j] != d + 1 || ji.opcode != Op::kBinaryInt64 ||
                               ji.binary != exp)) {
           return false;
@@ -2660,8 +2675,10 @@ struct VecSlot {
   bool scalar_null{true};
   int64_t scalar_int{0};
   double scalar_double{0.0};
+  std::string_view scalar_varchar{};
   const int64_t* borrowed_ints{nullptr};
   const double* borrowed_doubles{nullptr};
+  const std::string* borrowed_strings{nullptr};
   bool has_null{false};
   std::vector<int64_t> owned_ints{};
   std::vector<double> owned_doubles{};
@@ -2690,6 +2707,12 @@ struct VecSlot {
             .is_scalar = true,
             .scalar_null = false,
             .scalar_double = v};
+  }
+  static VecSlot ScalarVarchar(std::string_view s) {
+    return {.type = VT::kVarChar,
+            .is_scalar = true,
+            .scalar_null = false,
+            .scalar_varchar = s};
   }
   [[nodiscard]] bool ScalarTruthy() const noexcept {
     if (scalar_null) {
@@ -2908,8 +2931,10 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         slot.type = col.Type();
         if (col.Type() == VT::kInt64 || col.Type() == VT::kDate) {
           slot.borrowed_ints = col.IntegerData().data();
-        } else {
+        } else if (col.Type() == VT::kDouble) {
           slot.borrowed_doubles = col.DoubleData().data();
+        } else if (col.Type() == VT::kVarChar) {
+          slot.borrowed_strings = col.StringData().data();
         }
         UnpackBatchNulls(col.NullBitmap(), n, &slot);
         stack.push_back(std::move(slot));
@@ -2921,11 +2946,90 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
           stack.push_back(VecSlot::ScalarNull());
         } else if (cv.type == VT::kDouble) {
           stack.push_back(VecSlot::ScalarDouble(cv.value.double_value));
+        } else if (cv.type == VT::kVarChar) {
+          stack.push_back(VecSlot::ScalarVarchar(cv.value.varchar_value));
         } else {
           stack.push_back(VecSlot::ScalarInt(
               cv.type == VT::kDate ? cv.DateDays() : cv.value.int_value,
               cv.type));
         }
+        break;
+      }
+      case Op::kBinaryVarchar: {
+        VecSlot right = pop_slot(), left = pop_slot();
+        const BO bop = inst.binary;
+        if ((left.is_scalar && left.scalar_null) ||
+            (right.is_scalar && right.scalar_null)) {
+          stack.push_back(VecSlot::ScalarNull());
+          break;
+        }
+        if (left.type != VT::kVarChar || right.type != VT::kVarChar) {
+          return false;
+        }
+        if (bop == BO::kLike || bop == BO::kNotLike) {
+          if (!right.is_scalar || left.is_scalar ||
+              left.borrowed_strings == nullptr ||
+              HasTrailingUnescapedBackslash(right.scalar_varchar)) {
+            return false;
+          }
+          VecSlot res = VecSlot::OwnedInts(n);
+          int64_t* __restrict dst = res.owned_ints.data();
+          const std::string* __restrict ls = left.borrowed_strings;
+          const bool want_match = (bop == BO::kLike);
+          if (FastLikeDisabledFlag().load(std::memory_order_relaxed)) {
+            for (size_t i = 0; i < n; ++i) {
+              const bool m = EscapedLikeMatchUtf8(ls[i], right.scalar_varchar);
+              dst[i] = static_cast<int64_t>(want_match ? m : !m);
+            }
+          } else {
+            const CompiledLikePattern pat =
+                CompiledLikePattern::Compile(right.scalar_varchar);
+            for (size_t i = 0; i < n; ++i) {
+              const bool m = pat.Matches(ls[i]);
+              dst[i] = static_cast<int64_t>(want_match ? m : !m);
+            }
+          }
+          CombineVecNulls(left, right, n, &res);
+          stack.push_back(std::move(res));
+          break;
+        }
+        if (!IsOrderedComparisonOp(bop)) {
+          return false;
+        }
+        if (left.is_scalar && right.is_scalar) {
+          bool ok = false;
+          stack.push_back(
+              VecSlot::ScalarInt(static_cast<int64_t>(EvalScalarCompare(
+                  bop, left.scalar_varchar, right.scalar_varchar, &ok))));
+          break;
+        }
+        VecSlot res = VecSlot::OwnedInts(n);
+        int64_t* __restrict dst = res.owned_ints.data();
+        const std::string* __restrict ls = left.borrowed_strings;
+        const std::string* __restrict rs = right.borrowed_strings;
+        bool ok = false;
+        if (ls != nullptr && rs != nullptr) {
+          for (size_t i = 0; i < n; ++i) {
+            dst[i] = static_cast<int64_t>(EvalScalarCompare(
+                bop, std::string_view(ls[i]), std::string_view(rs[i]), &ok));
+          }
+        } else if (ls != nullptr) {
+          const std::string_view rv = right.scalar_varchar;
+          for (size_t i = 0; i < n; ++i) {
+            dst[i] = static_cast<int64_t>(
+                EvalScalarCompare(bop, std::string_view(ls[i]), rv, &ok));
+          }
+        } else if (rs != nullptr) {
+          const std::string_view lv = left.scalar_varchar;
+          for (size_t i = 0; i < n; ++i) {
+            dst[i] = static_cast<int64_t>(
+                EvalScalarCompare(bop, lv, std::string_view(rs[i]), &ok));
+          }
+        } else {
+          return false;
+        }
+        CombineVecNulls(left, right, n, &res);
+        stack.push_back(std::move(res));
         break;
       }
       case Op::kJumpIfFalse:
@@ -3774,6 +3878,33 @@ FE EvalFastTypedBinary(const BytecodeInstruction& ins, const FastSlot& left,
       return FE::kDone;
     }
     return FE::kUnsupported;
+  }
+  if (ins.opcode == Op::kBinaryDate && left.type == VT::kDate &&
+      right.type == VT::kDate && IsOrderedComparisonOp(op)) {
+    bool ok = false;
+    *out = MakeFastInt(static_cast<int64_t>(
+        EvalScalarCompare(op, left.bits, right.bits, &ok)));
+    return FE::kDone;
+  }
+  if (ins.opcode == Op::kBinaryVarchar && ins.operand == 0 &&
+      left.type == VT::kVarChar && right.type == VT::kVarChar) {
+    if (op == BO::kLike || op == BO::kNotLike) {
+      if (HasTrailingUnescapedBackslash(right.text)) {
+        return FailFast(
+            error, SC::kInvalidArgument,
+            "generic::out_of_range: LIKE pattern ends with a backslash");
+      }
+      const bool matched = EscapedLikeMatch(left.text, right.text);
+      *out = MakeFastInt(
+          static_cast<int64_t>(op == BO::kLike ? matched : !matched));
+      return FE::kDone;
+    }
+    if (IsOrderedComparisonOp(op)) {
+      bool ok = false;
+      *out = MakeFastInt(static_cast<int64_t>(
+          EvalScalarCompare(op, left.text, right.text, &ok)));
+      return FE::kDone;
+    }
   }
   if (ins.opcode == Op::kBinaryVarchar || ins.opcode == Op::kBinaryDate) {
     Value lv = FastValueFromSlot(left), rv = FastValueFromSlot(right);

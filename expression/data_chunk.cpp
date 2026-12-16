@@ -1681,6 +1681,48 @@ void DataChunk::AppendGatherProjectedPhysical(
   AppendGatherColsPhysical(source, selection, count, dst_cols, src_col);
 }
 
+void DataChunk::ProjectColumnsInPlace(std::span<const size_t> projected_cols) {
+  const size_t src_count = columns_.size();
+  const size_t dst_count = projected_cols.size();
+  bool is_identity = (dst_count == src_count);
+  for (size_t i = 0; i < dst_count; ++i) {
+    CHECK_MSG(projected_cols[i] < src_count,
+              "data chunk projected column out of range");
+    if (projected_cols[i] != i) {
+      is_identity = false;
+    }
+  }
+  if (is_identity) {
+    column_names_.clear();
+    schema_fixed_ = false;
+    rebind_on_first_row_ = false;
+    return;
+  }
+  std::vector<ColumnVector> next_cols;
+  std::vector<ZoneMap> next_zms;
+  next_cols.reserve(dst_count);
+  next_zms.reserve(dst_count);
+  std::vector<size_t> moved_to(src_count, std::numeric_limits<size_t>::max());
+  for (size_t i = 0; i < dst_count; ++i) {
+    const size_t src = projected_cols[i];
+    if (moved_to[src] == std::numeric_limits<size_t>::max()) {
+      moved_to[src] = i;
+      next_cols.push_back(std::move(columns_[src]));
+      next_zms.push_back(src < zone_maps_.size() ? std::move(zone_maps_[src])
+                                                 : ZoneMap{});
+    } else {
+      const size_t first = moved_to[src];
+      next_cols.push_back(next_cols[first]);
+      next_zms.push_back(next_zms[first]);
+    }
+  }
+  columns_.swap(next_cols);
+  zone_maps_.swap(next_zms);
+  column_names_.clear();
+  schema_fixed_ = false;
+  rebind_on_first_row_ = false;
+}
+
 Row DataChunk::RowAt(size_t row_index) const {
   assert(row_index < Size() && "DataChunk::RowAt out of range");
   const size_t phys = MapRowIndex(row_index);

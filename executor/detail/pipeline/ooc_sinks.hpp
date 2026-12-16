@@ -540,6 +540,7 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<ColumnVector> compact_eval_cols_;
   std::vector<CompactAggInputView> compact_agg_views_;
   std::vector<uint32_t> compact_phys_rows_;
+  std::vector<uint32_t> compact_gids_;
   bool int64_key_index_active_{false};
   bool int64_key_is_unsigned_{false};
   ValueType int64_key_type_{ValueType::kNull};
@@ -775,6 +776,9 @@ struct OocHashJoinSpec {
   std::optional<slot_t> runtime_filter_probe_col;
   ValueType runtime_filter_probe_type{ValueType::kNull};
   std::vector<RuntimeFilterBinding> runtime_filter_bindings;
+  std::shared_ptr<PipelineSource> semi_build_rf_target;
+  slot_t semi_build_rf_col{0};
+  ValueType semi_build_rf_type{ValueType::kNull};
   size_t estimated_build_bytes{0};
   size_t estimated_probe_rows{1};
   std::optional<size_t> semi_reduction_max_domain_keys;
@@ -828,6 +832,7 @@ struct OocHashJoinContext {
   std::weak_ptr<PipelineSource> build_source_weak;
   std::weak_ptr<PipelineSource> probe_source_weak;
   std::shared_ptr<const RuntimeFilterGroup> runtime_filter;
+  std::shared_ptr<const RuntimeFilterGroup> semi_probe_runtime_filter;
   std::vector<ExplainOperatorRef> build_ops_explain;
   std::vector<ExplainOperatorRef> probe_ops_explain;
   std::vector<uint8_t> semi_kept_ordinals;
@@ -898,6 +903,9 @@ class OocSemiProbeIntakeSink final : public PipelineSink {
   size_t domain_keys_{0};
   bool domain_capped_{false};
   std::unique_ptr<PipelineJoinHashIndex> domain_;
+  bool semi_rf_ok_{false};
+  ValueType semi_rf_type_{ValueType::kNull};
+  RuntimeFilterBuilder semi_rf_builder_;
   std::string key_scratch_;
 };
 

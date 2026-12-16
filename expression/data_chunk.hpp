@@ -218,6 +218,8 @@ class DataChunk {
   void AppendGatherProjected(const DataChunk& source, const uint32_t* selection,
                              size_t count,
                              std::span<const size_t> projected_cols);
+  // Zero-copy in-place column subset/reorder preserving rows and selection.
+  void ProjectColumnsInPlace(std::span<const size_t> projected_cols);
 
   [[nodiscard]] Row RowAt(size_t row_index) const;
   [[nodiscard]] const RowPosition& PositionAt(size_t row_index) const {
