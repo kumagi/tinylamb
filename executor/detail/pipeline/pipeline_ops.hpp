@@ -206,12 +206,18 @@ class ParallelTableScanSource final : public PipelineSource {
     slot_t output_col{0};
     ValueType type{ValueType::kNull};
   };
+  struct LSTableSlice {
+    size_t block_idx{0};
+    uint32_t row_begin{0};
+    uint32_t row_end{0};
+  };
   struct alignas(64) WorkerState {
     size_t next_morsel{0};
     size_t lstable_block_idx{0};
     size_t lstable_block_next{0};
     size_t lstable_block_end{0};
     uint32_t lstable_row_cursor{0};
+    uint32_t lstable_row_end{0};
     bool has_lstable_block{false};
     bool lstable_started{false};
     bool lstable_mvcc_fallback{false};
@@ -307,7 +313,9 @@ class ParallelTableScanSource final : public PipelineSource {
   bool rejected_by_membership_{false};
   bool use_full_scan_tlcs_{false};
   bool lstable_fast_path_{false};
-  std::atomic<size_t> next_lstable_block_{0};
+  size_t effective_morsel_pages_{8};
+  std::vector<LSTableSlice> lstable_slices_;
+  mutable std::atomic<size_t> next_lstable_block_{0};
   uint64_t lstable_fast_generation_{0};
   page_id_t lstable_fast_first_pid_{0};
   bool opened_{false};

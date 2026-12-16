@@ -1032,19 +1032,46 @@ Status ParallelTableScanSource::PrepareMorsels(PipelineContext* ctx) {
     }
   }
   if (scheduling_store != nullptr) {
-    const size_t step = pages_per_morsel_;
-    morsels_.reserve((scheduling_store->page_ids.size() + step - 1) / step);
-    for (size_t i = 0; i < scheduling_store->page_ids.size(); i += step) {
-      const size_t end = std::min(scheduling_store->page_ids.size(), i + step);
+    const size_t n_pages = scheduling_store->page_ids.size();
+    const size_t base_step = std::max<size_t>(1, pages_per_morsel_);
+    const size_t step = (n_pages < base_step * 16)
+                            ? std::max<size_t>(1, n_pages / 16)
+                            : base_step;
+    effective_morsel_pages_ = step;
+    morsels_.reserve((n_pages + step - 1) / step);
+    for (size_t i = 0; i < n_pages; i += step) {
+      const size_t end = std::min(n_pages, i + step);
       morsels_.emplace_back(
           scheduling_store->page_ids.begin() + static_cast<ptrdiff_t>(i),
           scheduling_store->page_ids.begin() + static_cast<ptrdiff_t>(end));
     }
     morsel_status_ = Status::kSuccess;
   } else {
+    effective_morsel_pages_ = std::max<size_t>(1, pages_per_morsel_);
     Status ms = Status::kSuccess;
     morsels_ = table_->BuildScanMorsels(txn, pages_per_morsel_, &ms);
     morsel_status_ = ms;
+  }
+  lstable_slices_.clear();
+  if (lstable_store_ != nullptr && !rejected_by_membership_ &&
+      CanUseLSTableFastPath(txn)) {
+    const size_t n_blocks = lstable_store_->blocks.size();
+    size_t total_rows = 0;
+    for (const auto& blk : lstable_store_->blocks) {
+      total_rows += blk.row_count;
+    }
+    if (n_blocks < 16 && total_rows >= 65536) {
+      const uint32_t slice_rows = std::max<uint32_t>(
+          16384U, static_cast<uint32_t>(((total_rows / 16U) + 1023U) & ~1023U));
+      for (size_t bi = 0; bi < n_blocks; ++bi) {
+        const uint32_t rc = lstable_store_->blocks[bi].row_count;
+        for (uint32_t r0 = 0; r0 < rc; r0 += slice_rows) {
+          lstable_slices_.push_back({.block_idx = bi,
+                                     .row_begin = r0,
+                                     .row_end = std::min(rc, r0 + slice_rows)});
+        }
+      }
+    }
   }
   return morsel_status_;
 }
@@ -1066,7 +1093,8 @@ std::optional<size_t> ParallelTableScanSource::MaxParallelWorkers(
   if (!PrepareMorsels(ctx).ok()) {
     return size_t{1};
   }
-  return std::max<size_t>(1, morsels_.size());
+  return std::max<size_t>(
+      1, !lstable_slices_.empty() ? lstable_slices_.size() : morsels_.size());
 }
 
 Status ParallelTableScanSource::Open(PipelineContext* ctx) {
@@ -1264,6 +1292,7 @@ Status ParallelTableScanSource::Reset(PipelineContext* ctx) {
   (void)ctx;
   workers_.clear();
   morsels_.clear();
+  lstable_slices_.clear();
   lstable_store_.reset();
   table_lease_.reset();
   morsels_built_ = false;
@@ -1698,7 +1727,7 @@ std::optional<size_t> ParallelTableScanSource::NextLSTableBlockForWorker(
       w->lstable_started = true;
       return w->lstable_block_next++;
     }
-    const size_t step = std::max<size_t>(1, pages_per_morsel_);
+    const size_t step = std::max<size_t>(1, effective_morsel_pages_);
     const size_t morsel_count = (total_blocks + step - 1) / step;
     const size_t morsel_idx = w->next_morsel;
     if (morsel_idx >= morsel_count) {
@@ -1714,6 +1743,28 @@ std::optional<size_t> ParallelTableScanSource::NextLSTableBlockForWorker(
 
 bool ParallelTableScanSource::AdvanceToNextLSTableBlock(
     WorkerState* w, size_t total_blocks) const {
+  if (!lstable_slices_.empty()) {
+    while (true) {
+      const size_t si =
+          next_lstable_block_.fetch_add(1, std::memory_order_relaxed);
+      if (si >= lstable_slices_.size()) {
+        return false;
+      }
+      const LSTableSlice& sl = lstable_slices_[si];
+      const LSTablePageBlock& blk = lstable_store_->blocks[sl.block_idx];
+      if (sl.row_begin >= sl.row_end ||
+          (!peek_compares_.empty() &&
+           !blk.MatchesZoneMaps(&peek_compares_, nullptr, std::nullopt))) {
+        continue;
+      }
+      w->lstable_started = true;
+      w->lstable_block_idx = sl.block_idx;
+      w->lstable_row_cursor = sl.row_begin;
+      w->lstable_row_end = sl.row_end;
+      w->has_lstable_block = true;
+      return true;
+    }
+  }
   while (true) {
     const std::optional<size_t> bi_opt =
         NextLSTableBlockForWorker(w, total_blocks);
@@ -1728,6 +1779,7 @@ bool ParallelTableScanSource::AdvanceToNextLSTableBlock(
     }
     w->lstable_block_idx = *bi_opt;
     w->lstable_row_cursor = 0;
+    w->lstable_row_end = blk.row_count;
     w->has_lstable_block = true;
     return true;
   }
@@ -1779,7 +1831,8 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
         w.next_morsel = 0;
         return NextBatchWorker(ctx, worker_id, out, max_rows);
       }
-      if (!w.has_lstable_block || w.lstable_row_cursor == 0) {
+      if (lstable_slices_.empty() &&
+          (!w.has_lstable_block || w.lstable_row_cursor == 0)) {
         w.lstable_mvcc_fallback = true;
         if (w.has_lstable_block) {
           w.has_lstable_block = false;
@@ -1805,7 +1858,7 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
     }
 
     const LSTablePageBlock& blk = lstable_store_->blocks[w.lstable_block_idx];
-    if (w.lstable_row_cursor >= blk.row_count) {
+    if (w.lstable_row_cursor >= w.lstable_row_end) {
       w.has_lstable_block = false;
       continue;
     }
@@ -1816,12 +1869,12 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
       }
       const size_t space = chunk_cap - out->Size();
       const auto avail =
-          static_cast<size_t>(blk.row_count - w.lstable_row_cursor);
+          static_cast<size_t>(w.lstable_row_end - w.lstable_row_cursor);
       const size_t take = std::min(space, avail);
       RETURN_IF_FAIL(
           AppendLSTableBlockSlice(blk, w.lstable_row_cursor, take, out));
       w.lstable_row_cursor += static_cast<uint32_t>(take);
-      if (w.lstable_row_cursor >= blk.row_count) {
+      if (w.lstable_row_cursor >= w.lstable_row_end) {
         w.has_lstable_block = false;
       }
       if (out->Size() >= chunk_cap) {
@@ -1835,7 +1888,7 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
       return !out->Empty();
     }
     const auto avail =
-        static_cast<size_t>(blk.row_count - w.lstable_row_cursor);
+        static_cast<size_t>(w.lstable_row_end - w.lstable_row_cursor);
     const size_t direct_take = std::min(avail, chunk_cap);
     if (TryFilterLSTableBlockSimple(blk, w.lstable_row_cursor, direct_take,
                                     &w.filter_sel)) {
@@ -1853,7 +1906,7 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
                                                         w.filter_sel, out));
         }
         w.lstable_row_cursor += static_cast<uint32_t>(direct_take);
-        if (w.lstable_row_cursor >= blk.row_count) {
+        if (w.lstable_row_cursor >= w.lstable_row_end) {
           w.has_lstable_block = false;
         }
         if (out->Size() >= max_rows || out->Size() >= 512) {
@@ -1875,13 +1928,13 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
       const LSTablePageBlock& cur_blk =
           lstable_store_->blocks[w.lstable_block_idx];
       const auto cur_avail =
-          static_cast<size_t>(cur_blk.row_count - w.lstable_row_cursor);
+          static_cast<size_t>(w.lstable_row_end - w.lstable_row_cursor);
       const size_t take =
           std::min(decode_cap - w.typed_chunk.Size(), cur_avail);
       RETURN_IF_FAIL(AppendLSTableBlockSlice(cur_blk, w.lstable_row_cursor,
                                              take, &w.typed_chunk));
       w.lstable_row_cursor += static_cast<uint32_t>(take);
-      if (w.lstable_row_cursor >= cur_blk.row_count) {
+      if (w.lstable_row_cursor >= w.lstable_row_end) {
         w.has_lstable_block = false;
       }
     }
