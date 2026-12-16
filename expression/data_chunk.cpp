@@ -1787,7 +1787,8 @@ void DataChunk::AppendJoinedGather(const DataChunk& left,
                                    const uint32_t* left_sel,
                                    const DataChunk& right,
                                    const uint32_t* right_sel, size_t count,
-                                   bool position_from_left) {
+                                   bool position_from_left,
+                                   bool update_zone_maps) {
   if (has_selection_) {
     MaterializeSelection();
   }
@@ -1813,15 +1814,26 @@ void DataChunk::AppendJoinedGather(const DataChunk& left,
   if (rebound) {
     Reserve(std::max(count, kDefaultVectorSize));
   }
+  auto should_update_zm = [&](const ColumnVector& col) noexcept {
+    if (!update_zone_maps) {
+      return false;
+    }
+    const ValueType t = col.Type();
+    return t == ValueType::kInt64 || t == ValueType::kDate;
+  };
   for (size_t i = 0; i < ln; ++i) {
     const ColumnVector& col = left.ColumnAt(i);
     columns_[i].AppendGatherFrom(col, left_sel, count);
-    UpdateZoneMapGather(col, left_sel, count, &zone_maps_[i]);
+    if (should_update_zm(col)) {
+      UpdateZoneMapGather(col, left_sel, count, &zone_maps_[i]);
+    }
   }
   for (size_t i = 0; i < rn; ++i) {
     const ColumnVector& col = right.ColumnAt(i);
     columns_[ln + i].AppendGatherFrom(col, right_sel, count);
-    UpdateZoneMapGather(col, right_sel, count, &zone_maps_[ln + i]);
+    if (should_update_zm(col)) {
+      UpdateZoneMapGather(col, right_sel, count, &zone_maps_[ln + i]);
+    }
   }
   AppendPositionsGather(position_from_left ? left : right,
                         position_from_left ? left_sel : right_sel, count);

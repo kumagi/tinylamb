@@ -236,7 +236,8 @@ class DataChunk {
   // Both inputs must be materialized (`!HasSelection()`).
   void AppendJoinedGather(const DataChunk& left, const uint32_t* left_sel,
                           const DataChunk& right, const uint32_t* right_sel,
-                          size_t count, bool position_from_left);
+                          size_t count, bool position_from_left,
+                          bool update_zone_maps = true);
   // Appends all rows of `source` column-wise (slice copy + zone-map merge),
   // inferring layout and column names on an empty chunk.
   void AppendChunk(const DataChunk& source);

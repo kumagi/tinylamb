@@ -2764,6 +2764,11 @@ bool PrevalidateVectorized(const DataChunk& in_chunk,
           return false;
         }
         break;
+      case Op::kTimestampTrunc:
+        if (depth < 1 || in.operand > 3) {
+          return false;
+        }
+        break;
       case Op::kJumpIfFalse:
       case Op::kJumpIfTrue: {
         if (depth < 1 || in.jump_target <= 0) {
@@ -2839,6 +2844,7 @@ struct VecSlot {
   bool has_null{false};
   std::vector<int64_t> owned_ints{};
   std::vector<double> owned_doubles{};
+  std::vector<std::string> owned_strings{};
   std::vector<uint8_t> nulls{};
 
   [[nodiscard]] const int64_t* Ints() const noexcept {
@@ -2847,6 +2853,10 @@ struct VecSlot {
   [[nodiscard]] const double* Doubles() const noexcept {
     return borrowed_doubles != nullptr ? borrowed_doubles
                                        : owned_doubles.data();
+  }
+  [[nodiscard]] const std::string* Strings() const noexcept {
+    return borrowed_strings != nullptr ? borrowed_strings
+                                       : owned_strings.data();
   }
   static VecSlot OwnedInts(size_t n) {
     VecSlot s;
@@ -3052,6 +3062,18 @@ bool EmitVecSlotToColumn(const VecSlot& top, size_t n, ColumnVector* out) {
   }
   if (top.type == VT::kDouble) {
     out->AppendDoubleBatch(top.Doubles(), null_ptr, n);
+    return true;
+  }
+  if (top.type == VT::kVarChar) {
+    const std::string* sp = top.Strings();
+    if (sp == nullptr) {
+      return false;
+    }
+    std::vector<std::string_view> views(n);
+    for (size_t i = 0; i < n; ++i) {
+      views[i] = sp[i];
+    }
+    out->AppendStringViewBatch(views.data(), null_ptr, n);
     return true;
   }
   return false;
@@ -3501,6 +3523,61 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
           break;
         }
         return false;
+      }
+      case Op::kTimestampTrunc: {
+        if (GetDefaultTimeZone() != "UTC") {
+          return false;
+        }
+        VecSlot child = pop_slot();
+        if (child.is_scalar && child.scalar_null) {
+          stack.push_back(VecSlot::ScalarNull());
+          break;
+        }
+        if (child.type != VT::kVarChar || child.is_scalar ||
+            child.Strings() == nullptr) {
+          return false;
+        }
+        VecSlot res;
+        res.type = VT::kVarChar;
+        res.has_null = child.has_null;
+        if (child.has_null) {
+          res.nulls = std::move(child.nulls);
+        }
+        res.owned_strings.resize(n);
+        const std::string* __restrict ls = child.Strings();
+        std::string* __restrict dst = res.owned_strings.data();
+        const uint16_t mode = inst.operand;
+        for (size_t i = 0; i < n; ++i) {
+          if (res.has_null && res.nulls[i] != 0) {
+            continue;
+          }
+          const std::string_view sv = ls[i];
+          int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+          if (!TryParseIsoTimestamp19(sv, &y, &mo, &d, &h, &mi, &s)) {
+            return false;
+          }
+          std::string& out_s = dst[i];
+          out_s.resize(22);
+          std::memcpy(out_s.data(), sv.data(), 19);
+          out_s[10] = ' ';
+          if (mode >= 1) {
+            out_s[17] = '0';
+            out_s[18] = '0';
+          }
+          if (mode >= 2) {
+            out_s[14] = '0';
+            out_s[15] = '0';
+          }
+          if (mode >= 3) {
+            out_s[11] = '0';
+            out_s[12] = '0';
+          }
+          out_s[19] = '+';
+          out_s[20] = '0';
+          out_s[21] = '0';
+        }
+        stack.push_back(std::move(res));
+        break;
       }
       default:
         return false;

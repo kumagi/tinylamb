@@ -2426,7 +2426,8 @@ struct OocGroupAggSink::CompactState {
   [[nodiscard]] bool Empty() const noexcept { return num_groups == 0; }
   [[nodiscard]] size_t Size() const noexcept { return num_groups; }
   [[nodiscard]] size_t GroupCostBytes() const noexcept {
-    return (ng * sizeof(int64_t)) + 1 + (na * (sizeof(CompactAggSlot) + 1)) + 4;
+    return (ng * sizeof(int64_t)) + 1 + sizeof(uint64_t) +
+           (na * (sizeof(CompactAggSlot) + 1)) + 4;
   }
 
   static constexpr uint64_t kInlineStrFlag = uint64_t{1} << 63;
@@ -2490,6 +2491,7 @@ struct OocGroupAggSink::CompactState {
     std::vector<uint32_t>().swap(dense_gids);
     std::vector<int64_t>().swap(keys);
     std::vector<uint8_t>().swap(key_nulls);
+    std::vector<uint64_t>().swap(key_hashes);
     std::vector<CompactAggSlot>().swap(slots);
     std::vector<uint8_t>().swap(slot_meta);
     std::vector<uint32_t>().swap(buckets);
@@ -2540,6 +2542,7 @@ struct OocGroupAggSink::CompactState {
     const auto gid = static_cast<uint32_t>(num_groups++);
     keys.push_back(key);
     key_nulls.push_back(null_mask);
+    key_hashes.push_back(MixKey(&key, null_mask, 1));
     slots.resize(num_groups * na);
     slot_meta.resize(num_groups * na, kKindEmpty);
     if (null_mask != 0U) {
@@ -2629,6 +2632,7 @@ struct OocGroupAggSink::CompactState {
     if (expected > num_groups) {
       keys.reserve(expected * ng);
       key_nulls.reserve(expected);
+      key_hashes.reserve(expected);
       slots.reserve(expected * na);
       slot_meta.reserve(expected * na);
     }
@@ -2645,7 +2649,7 @@ struct OocGroupAggSink::CompactState {
     std::vector<uint32_t> next(new_cap, kEmptyBucket);
     const size_t mask = new_cap - 1;
     for (uint32_t gid = 0; gid < static_cast<uint32_t>(num_groups); ++gid) {
-      size_t idx = static_cast<size_t>(MixStoredKey(gid)) & mask;
+      size_t idx = static_cast<size_t>(key_hashes[gid]) & mask;
       while (next[idx] != kEmptyBucket) {
         idx = (idx + 1) & mask;
       }
@@ -2660,7 +2664,8 @@ struct OocGroupAggSink::CompactState {
     const size_t mask = buckets.size() - 1;
     size_t idx = static_cast<size_t>(hash) & mask;
     while (buckets[idx] != kEmptyBucket &&
-           !KeysMatch(buckets[idx], kvals, null_mask, strs)) {
+           (key_hashes[buckets[idx]] != hash ||
+            !KeysMatch(buckets[idx], kvals, null_mask, strs))) {
       idx = (idx + 1) & mask;
     }
     return idx;
@@ -2763,6 +2768,7 @@ struct OocGroupAggSink::CompactState {
       }
     }
     key_nulls.push_back(null_mask);
+    key_hashes.push_back(hash);
     slots.resize(num_groups * na);
     slot_meta.resize(num_groups * na, kKindEmpty);
     buckets[idx] = gid;
@@ -3573,6 +3579,7 @@ struct OocGroupAggSink::CompactState {
   std::vector<uint32_t> dense_gids;
   std::vector<int64_t> keys;
   std::vector<uint8_t> key_nulls;
+  std::vector<uint64_t> key_hashes;
   std::vector<CompactAggSlot> slots;
   std::vector<uint8_t> slot_meta;
   std::vector<uint32_t> buckets;
@@ -6035,7 +6042,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   if ((g & 4095U) == 0) {
                     RETURN_IF_FAIL(CheckOocCancel(ctx));
                   }
-                  const uint64_t h = wc.MixStoredKey(g);
+                  const uint64_t h = wc.key_hashes[g];
                   const auto p =
                       static_cast<size_t>((h >> 56) & (num_parts - 1));
                   wb[p].push_back(ScatterEntry{static_cast<uint32_t>(g), h});

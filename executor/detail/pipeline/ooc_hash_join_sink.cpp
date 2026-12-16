@@ -631,7 +631,8 @@ void ProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
                      size_t* ccur, std::vector<uint32_t>* psel,
                      std::vector<uint32_t>* bsel, DataChunk* out,
                      Stats* stats = nullptr, bool count_matches = false,
-                     std::vector<uint8_t>* build_matched = nullptr) {
+                     std::vector<uint8_t>* build_matched = nullptr,
+                     bool update_zone_maps = true) {
   if (!jc.build_chunk.has_value() || *rcur >= probe_chunk.Size() ||
       out->Size() >= max_rows) {
     return;
@@ -734,7 +735,7 @@ void ProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
                               bl ? bsel->data() : psel->data(),
                               bl ? probe_chunk : build_chunk,
                               bl ? psel->data() : bsel->data(), emitted,
-                              /*position_from_left=*/true);
+                              /*position_from_left=*/true, update_zone_maps);
     }
   }
   if (stats != nullptr) {
@@ -6218,7 +6219,8 @@ Status OocFusedHashProbeAggSink::ConsumeInMemory(PipelineContext* ctx,
       ProbeInt64Batch(jc, input, probe_cols[0], kDefaultVectorSize, check_rf,
                       &row_cursor, &chain_cursor, &w->probe_match_indices,
                       &w->build_match_indices, &w->joined_scratch, w,
-                      /*count_matches=*/true);
+                      /*count_matches=*/true, /*build_matched=*/nullptr,
+                      /*update_zone_maps=*/false);
       if (w->joined_scratch.Size() >= kDefaultVectorSize) {
         RETURN_IF_FAIL(FlushJoinedChunk(ctx, worker_id, w));
       }
