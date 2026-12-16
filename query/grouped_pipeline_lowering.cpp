@@ -1021,33 +1021,142 @@ Status EmitPreparedGroupedStages(PreparedGroupedPlan* prep,
     stream->schema = prep->agg_schema;
     stream->scan_origin.reset();
   } else {
-    auto inner = make_shared<OocGroupAggSink>(
-        core_schema, std::move(prep->group_keys), std::move(prep->agg_exprs),
-        prep->agg_schema, "GroupAgg");
-    if (prep->topk_hint.has_value()) {
-      inner->SetTopKHint(std::move(*prep->topk_hint));
-    }
-    if (!pl::EnvTruthy("TINYLAMB_DISABLE_FUSED_FILTER_AGG") &&
-        !stream->operators.empty()) {
-      if (const auto* fop =
-              dynamic_cast<const FilterOp*>(stream->operators.back().get());
-          fop != nullptr && fop->Predicate() != nullptr &&
-          !rd::ContainsQuery(fop->Predicate())) {
-        const Schema& fs = fop->InputSchema();
-        bool match = fs.ColumnCount() == core_schema.ColumnCount();
-        for (size_t i = 0; match && i < fs.ColumnCount(); ++i) {
-          match = fs.GetColumn(i).Name() == core_schema.GetColumn(i).Name();
+    // 2-phase distinct aggregation lowering: when every aggregate is a plain
+    // COUNT/SUM/AVG(DISTINCT col) over the same CompactState-eligible column
+    // and (group_keys + 1) <= 8, deduplicate (group_keys..., col) first on
+    // CompactState, then run the non-DISTINCT aggregate in stage 2.
+    optional<slot_t> two_phase_distinct_slot;
+    if (!prep->agg_exprs.empty() && prep->group_keys.size() + 1 <= 8) {
+      auto is_compact_col = [](const Column& c) noexcept {
+        return !c.IsUnsigned() && !c.IsInterval() &&
+               static_cast<Collation>(c.GetCollation()) == Collation::kNone &&
+               (c.Type() == VT::kInt64 || c.Type() == VT::kDate ||
+                c.Type() == VT::kDouble || c.Type() == VT::kVarChar);
+      };
+      bool ok = true;
+      for (const Expr& gk : prep->group_keys) {
+        if (!gk || gk->Type() != TT::kColumnValue) {
+          ok = false;
+          break;
         }
-        if (match) {
-          inner->SetInputFilter(fop->Predicate());
-          stream->operators.pop_back();
+        const int off = core_schema.Offset(AsCol(gk));
+        if (off < 0 ||
+            !is_compact_col(core_schema.GetColumn(static_cast<size_t>(off)))) {
+          ok = false;
+          break;
         }
       }
+      optional<slot_t> shared_slot;
+      for (const Expr& ae : prep->agg_exprs) {
+        if (!ok || !ae || ae->Type() != TT::kAggregateExp) {
+          ok = false;
+          break;
+        }
+        const auto& agg = ae->AsAggregateExpression();
+        const AT at = agg.GetType();
+        if (!agg.Distinct() || agg.HasWhereFilter() ||
+            agg.NeedsGroupContext() || !agg.InnerOrderBy().empty() ||
+            agg.InnerLimit().has_value() ||
+            (at != AT::kCount && at != AT::kSum && at != AT::kAvg) ||
+            !agg.Child() || agg.Child()->Type() != TT::kColumnValue) {
+          ok = false;
+          break;
+        }
+        const int off = core_schema.Offset(AsCol(agg.Child()));
+        if (off < 0 ||
+            !is_compact_col(core_schema.GetColumn(static_cast<size_t>(off)))) {
+          ok = false;
+          break;
+        }
+        const auto slot = static_cast<slot_t>(off);
+        if (!shared_slot.has_value()) {
+          shared_slot = slot;
+        } else if (*shared_slot != slot) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok && shared_slot.has_value()) {
+        two_phase_distinct_slot = shared_slot;
+      }
     }
-    RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
-        graph, stream,
-        make_shared<GroupedAggregateReportingSink>(std::move(inner)),
-        "GroupAgg", prep->agg_schema));
+
+    auto maybe_fuse_filter = [&](OocGroupAggSink* sink) {
+      if (!pl::EnvTruthy("TINYLAMB_DISABLE_FUSED_FILTER_AGG") &&
+          !stream->operators.empty()) {
+        if (const auto* fop =
+                dynamic_cast<const FilterOp*>(stream->operators.back().get());
+            fop != nullptr && fop->Predicate() != nullptr &&
+            !rd::ContainsQuery(fop->Predicate())) {
+          const Schema& fs = fop->InputSchema();
+          bool match = fs.ColumnCount() == core_schema.ColumnCount();
+          for (size_t i = 0; match && i < fs.ColumnCount(); ++i) {
+            match = fs.GetColumn(i).Name() == core_schema.GetColumn(i).Name();
+          }
+          if (match) {
+            sink->SetInputFilter(fop->Predicate());
+            stream->operators.pop_back();
+          }
+        }
+      }
+    };
+
+    if (two_phase_distinct_slot.has_value()) {
+      const size_t ng = prep->group_keys.size();
+      const Column& dc = core_schema.GetColumn(*two_phase_distinct_slot);
+      vector<Expr> dedup_keys = std::move(prep->group_keys);
+      dedup_keys.push_back(ColumnValueExp(dc.Name()));
+      vector<Column> dedup_cols;
+      dedup_cols.reserve(ng + 1);
+      for (size_t k = 0; k < ng; ++k) {
+        dedup_cols.push_back(prep->agg_schema.GetColumn(k));
+      }
+      dedup_cols.emplace_back("__tinylamb_distinct_val", dc.Type());
+      Schema dedup_schema("", std::move(dedup_cols));
+      auto dedup_sink = make_shared<OocGroupAggSink>(
+          core_schema, std::move(dedup_keys), vector<Expr>{}, dedup_schema,
+          "DistinctPreAgg");
+      maybe_fuse_filter(dedup_sink.get());
+      RETURN_IF_FAIL(
+          PipelineLowering::BreakWithSink(graph, stream, std::move(dedup_sink),
+                                          "DistinctPreAgg", dedup_schema));
+
+      vector<Expr> stage2_keys;
+      stage2_keys.reserve(ng);
+      for (size_t k = 0; k < ng; ++k) {
+        stage2_keys.push_back(ColumnValueExp(dedup_schema.GetColumn(k).Name()));
+      }
+      vector<Expr> stage2_aggs;
+      stage2_aggs.reserve(prep->agg_exprs.size());
+      for (const Expr& ae : prep->agg_exprs) {
+        const auto& agg = ae->AsAggregateExpression();
+        stage2_aggs.push_back(AggregateExpressionExp(
+            agg.GetType(), ColumnValueExp("__tinylamb_distinct_val"),
+            /*distinct=*/false));
+      }
+      auto inner = make_shared<OocGroupAggSink>(
+          dedup_schema, std::move(stage2_keys), std::move(stage2_aggs),
+          prep->agg_schema, "GroupAgg");
+      if (prep->topk_hint.has_value()) {
+        inner->SetTopKHint(std::move(*prep->topk_hint));
+      }
+      RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
+          graph, stream,
+          make_shared<GroupedAggregateReportingSink>(std::move(inner)),
+          "GroupAgg", prep->agg_schema));
+    } else {
+      auto inner = make_shared<OocGroupAggSink>(
+          core_schema, std::move(prep->group_keys), std::move(prep->agg_exprs),
+          prep->agg_schema, "GroupAgg");
+      if (prep->topk_hint.has_value()) {
+        inner->SetTopKHint(std::move(*prep->topk_hint));
+      }
+      maybe_fuse_filter(inner.get());
+      RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
+          graph, stream,
+          make_shared<GroupedAggregateReportingSink>(std::move(inner)),
+          "GroupAgg", prep->agg_schema));
+    }
   }
   if (prep->having_rewritten) {
     stream->operators.push_back(
