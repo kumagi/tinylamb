@@ -3312,6 +3312,10 @@ bool NeedsRelationalEvaluation(const Expression& expression, bool top_level) {
           any_nested(call.Args())) {
         return true;
       }
+      const std::string lower_fn = ast_visitor_detail::Lower(call.FuncName());
+      if (lower_fn == "substr" || lower_fn == "substring") {
+        return false;
+      }
       const char* hatch =
           ::tinylamb::platform::GetEnv("TINYLAMB_SCALAR_FN_CASCADES");
       return hatch == nullptr || std::string_view(hatch) != "1";

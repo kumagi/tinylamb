@@ -581,11 +581,19 @@ size_t EstimatePlanMemoryBytes(  // NOLINT(misc-no-recursion)
           });
       size_t own = 0;
       if (!agg->GroupKeys().empty() || needs_full_buf) {
-        own = FloorIfUnknown(
-            std::max(EstimateStreamMemoryBytes(base, 64),
-                     needs_full_buf ? EstimateStreamMemoryBytes(child, 32)
-                                    : size_t{0}),
-            child);
+        size_t est = EstimateStreamMemoryBytes(base, 64);
+        if (needs_full_buf) {
+          est = std::max(est, EstimateStreamMemoryBytes(child, 32));
+        } else if (agg->Having() != nullptr && child != nullptr &&
+                   child->EmitRowCount() > 0) {
+          // HAVING filters after building the full pre-HAVING group table.
+          const size_t pre_having_groups =
+              std::max<size_t>(1, child->EmitRowCount() / 4);
+          est = std::max(
+              est, EstimateRowSetMemoryBytes(
+                       pre_having_groups, base->GetSchema().ColumnCount(), 64));
+        }
+        own = FloorIfUnknown(est, child);
       } else if (child_mem == 0 && EstimateStreamMemoryBytes(child) == 0 &&
                  !IsKnownZeroRowPlan(child)) {
         // Scalar agg over unanalyzed scan reports 1 row; keep unknown floor.

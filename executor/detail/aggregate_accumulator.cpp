@@ -1540,9 +1540,14 @@ Status Acc::Merge(const Acc& other) {
 }
 
 bool Acc::CanSerializePartial() const noexcept {
-  return (!cold_ || !cold_->buffer_) && !distinct_mode_ &&
-         expression != nullptr && !expression->NeedsGroupContext() &&
-         (!expression->Distinct() || IsIdempotentDistinct(core_type_)) &&
+  if ((cold_ && cold_->buffer_) || expression == nullptr ||
+      expression->NeedsGroupContext()) {
+    return false;
+  }
+  if (distinct_mode_) {
+    return core_type_ == kCount && expression->WhereFilter() == nullptr;
+  }
+  return (!expression->Distinct() || IsIdempotentDistinct(core_type_)) &&
          OneOf(core_type_, kCount, kCountIf, kSum, kAvg, kMin, kMax,
                kLogicalAnd, kLogicalOr, kBitAnd, kBitOr, kBitXor, kAnyValue);
 }
@@ -1550,6 +1555,27 @@ bool Acc::CanSerializePartial() const noexcept {
 Status Acc::SerializePartialState(std::string* dst) const {
   if (dst == nullptr || !CanSerializePartial()) {
     return InvalidArg("aggregate cannot serialize partial state");
+  }
+  if (distinct_mode_ && core_type_ == kCount) {
+    const uint64_t n_ints = DistinctIntCount();
+    AppendPods(dst, n_ints);
+    ForEachDistinct(distinct_ints, inline_distinct_ints,
+                    inline_distinct_int_count,
+                    [&](int64_t raw) { AppendPods(dst, raw); });
+    const uint64_t n_vals = DistinctValueCount();
+    AppendPods(dst, n_vals);
+    if (distinct_values_) {
+      Status enc_st = Ok();
+      const auto& dv = *distinct_values_;
+      ForEachDistinct(dv.set, dv.inline_values, dv.inline_value_count,
+                      [&](const Value& v) {
+                        if (enc_st.ok()) {
+                          enc_st = EncodeSpillValue(v, dst);
+                        }
+                      });
+      RETURN_IF_FAIL(enc_st);
+    }
+    return Ok();
   }
   if (OneOf(core_type_, kCount, kCountIf)) {
     AppendPods(dst, count);
@@ -1588,6 +1614,23 @@ Status Acc::MergeSerializedPartialState(SV* src) {
 Status Acc::MergeSerializedPartialState(SV* src, const Shape& shape) {
   if (src == nullptr || !CanSerializePartial()) {
     return InvalidArg("aggregate cannot merge serialized partial state");
+  }
+  if (distinct_mode_ && core_type_ == kCount) {
+    uint64_t n_ints = 0;
+    RETURN_IF_FAIL(ReadPods(src, &n_ints));
+    for (uint64_t i = 0; i < n_ints; ++i) {
+      int64_t raw = 0;
+      RETURN_IF_FAIL(ReadPods(src, &raw));
+      InsertDistinctInt(raw);
+    }
+    uint64_t n_vals = 0;
+    RETURN_IF_FAIL(ReadPods(src, &n_vals));
+    for (uint64_t i = 0; i < n_vals; ++i) {
+      ASSIGN_OR_RETURN(Value, v, DecodeSpillValue(src));
+      InsertDistinctValue(std::move(v));
+    }
+    count = static_cast<int64_t>(DistinctIntCount() + DistinctValueCount());
+    return Ok();
   }
   if (OneOf(core_type_, kCount, kCountIf)) {
     int64_t rhs_cnt = 0;

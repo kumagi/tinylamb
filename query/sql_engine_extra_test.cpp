@@ -3621,4 +3621,83 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(in_rows[1][1].AsInt64(), 300);
 }
 
+TEST_F(SqlEngineExtraTest,
+       CountDistinctParallelAndCteScalarAggSubqueryUseCanonicalPipeline) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE cd_s (sk INT64, name STRING(MAX))");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE cd_l (sk INT64, val INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO cd_s VALUES (1, 's1'), (2, 's2')");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO cd_l VALUES (1, 10), (1, 20), (1, 20), (2, 50)");
+
+  const std::string q_cte_max =
+      "WITH rev AS (SELECT sk AS sno, SUM(val) AS tot FROM cd_l GROUP BY sk) "
+      "SELECT cd_s.sk, cd_s.name, rev.tot FROM cd_s, rev "
+      "WHERE cd_s.sk = rev.sno AND rev.tot = (SELECT MAX(tot) FROM rev) "
+      "ORDER BY cd_s.sk";
+  const std::string q_cd =
+      "SELECT sk, COUNT(DISTINCT val) AS dcnt FROM cd_l GROUP BY sk "
+      "ORDER BY sk";
+
+  const auto explain =
+      RunSql(engine_.get(), context_.get(), "EXPLAIN " + q_cte_max);
+  const auto cte_rows = RunSql(engine_.get(), context_.get(), q_cte_max);
+  const auto cd_rows = RunSql(engine_.get(), context_.get(), q_cd);
+
+  std::string plan;
+  for (const Row& r : explain) {
+    plan.append(r[0].AsStringView());
+    plan.push_back('\n');
+  }
+  EXPECT_EQ(plan.find("(heuristic estimate; selected route)"),
+            std::string::npos)
+      << plan;
+  ASSERT_EQ(cte_rows.size(), 2U);
+  EXPECT_EQ(cte_rows[0][0].AsInt64(), 1);
+  EXPECT_EQ(cte_rows[0][2].AsInt64(), 50);
+  EXPECT_EQ(cte_rows[1][0].AsInt64(), 2);
+  EXPECT_EQ(cte_rows[1][2].AsInt64(), 50);
+
+  ASSERT_EQ(cd_rows.size(), 2U);
+  EXPECT_EQ(cd_rows[0][0].AsInt64(), 1);
+  EXPECT_EQ(cd_rows[0][1].AsInt64(), 2);
+  EXPECT_EQ(cd_rows[1][0].AsInt64(), 2);
+  EXPECT_EQ(cd_rows[1][1].AsInt64(), 1);
+}
+
+TEST_F(SqlEngineExtraTest, SubstrScalarSubqueryAndNotInUseCanonicalPipeline) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE q22_c (ck INT64, phone STRING(MAX), bal DOUBLE)");
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE q22_o (ock INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO q22_c VALUES "
+         "(1, '10-111', 50.0), (2, '10-222', 200.0), (3, '10-333', 300.0), "
+         "(4, '19-444', 250.0), (5, '99-555', 500.0)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO q22_o VALUES (3)");
+
+  const std::string q =
+      "SELECT code, COUNT(*) AS cnt, SUM(bal) AS tot FROM ("
+      "  SELECT substr(phone, 1, 2) AS code, bal FROM q22_c "
+      "  WHERE substr(phone, 1, 2) IN ('10', '19') "
+      "    AND bal > (SELECT AVG(bal) FROM q22_c "
+      "               WHERE bal > 0.0 AND substr(phone, 1, 2) IN ('10', '19')) "
+      "    AND ck NOT IN (SELECT ock FROM q22_o)"
+      ") sub GROUP BY code ORDER BY code";
+  const auto explain = RunSql(engine_.get(), context_.get(), "EXPLAIN " + q);
+  const auto rows = RunSql(engine_.get(), context_.get(), q);
+
+  std::string plan;
+  for (const Row& r : explain) {
+    plan.append(r[0].AsStringView());
+    plan.push_back('\n');
+  }
+  EXPECT_NE(plan.find("GroupedPipeline (OOC)"), std::string::npos) << plan;
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0].AsStringView(), "19");
+  EXPECT_EQ(rows[0][1].AsInt64(), 1);
+  EXPECT_DOUBLE_EQ(rows[0][2].value.double_value, 250.0);
+}
+
 }  // namespace tinylamb

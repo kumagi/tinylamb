@@ -578,14 +578,19 @@ bool ShouldCountSmallBuildRf(const JoinCtx& jc) noexcept {
 }
 
 bool CanProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
-                        const DataChunk& out_chunk, const Slots& probe_cols) {
+                        const DataChunk& out_chunk, const Slots& probe_cols,
+                        bool allow_build_outer = false) {
   const JoinKind kind = jc.spec.kind;
+  const bool build_only_outer = allow_build_outer &&
+                                KeepBuildUnmatched(jc.spec) &&
+                                !KeepProbeUnmatched(jc.spec);
   if (jc.build_rows.empty() || !jc.build_chunk.has_value() ||
       jc.build_chunk->Empty() || jc.build_chunk->HasSelection() ||
       jc.key_mode != KeyMode::kInt64 || jc.any_null_safe ||
       jc.spec.residual_predicate != nullptr ||
-      (kind != JoinKind::kInner && kind != JoinKind::kSemi) ||
-      KeepBuildUnmatched(jc.spec) || KeepProbeUnmatched(jc.spec) ||
+      (!build_only_outer &&
+       ((kind != JoinKind::kInner && kind != JoinKind::kSemi) ||
+        KeepBuildUnmatched(jc.spec) || KeepProbeUnmatched(jc.spec))) ||
       probe_cols.size() != 1 || probe_cols[0] >= probe_chunk.ColumnCount() ||
       probe_chunk.HasSelection() ||
       !IsDirectIntCol(probe_chunk.ColumnAt(probe_cols[0]), jc.int_key_type,
@@ -625,7 +630,8 @@ void ProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
                      slot_t kcol, size_t max_rows, bool check_rf, size_t* rcur,
                      size_t* ccur, std::vector<uint32_t>* psel,
                      std::vector<uint32_t>* bsel, DataChunk* out,
-                     Stats* stats = nullptr, bool count_matches = false) {
+                     Stats* stats = nullptr, bool count_matches = false,
+                     std::vector<uint8_t>* build_matched = nullptr) {
   if (!jc.build_chunk.has_value() || *rcur >= probe_chunk.Size() ||
       out->Size() >= max_rows) {
     return;
@@ -703,6 +709,14 @@ void ProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
 
   const size_t emitted = psel->size();
   if (emitted > 0) {
+    if (build_matched != nullptr && !build_matched->empty()) {
+      for (const uint32_t bi : *bsel) {
+        std::atomic_ref<uint8_t> slot((*build_matched)[bi]);
+        if (slot.load(std::memory_order_relaxed) == 0) {
+          slot.store(1, std::memory_order_relaxed);
+        }
+      }
+    }
     if (is_semi) {
       out->AppendGather(probe_chunk, psel->data(), emitted);
     } else {
@@ -1679,9 +1693,12 @@ Status TryBuildColumnarBuildChunk(const Ctx* ctx, JoinCtx& jc,
   const Spec& spec = jc.spec;
   const Schema& bschema = BuildSchema(spec);
   const size_t ncols = bschema.ColumnCount();
+  const bool build_only_outer =
+      KeepBuildUnmatched(spec) && !KeepProbeUnmatched(spec);
   if (ncols == 0 || jc.build_rows.empty() || jc.build_rows.size() > 65536 ||
       spec.residual_predicate ||
-      (spec.kind != JoinKind::kInner && spec.kind != JoinKind::kSemi) ||
+      (!build_only_outer && spec.kind != JoinKind::kInner &&
+       spec.kind != JoinKind::kSemi) ||
       (ctx != nullptr && ctx->OperatorBudgetBytes() < (size_t{2} << 20))) {
     return Status::kSuccess;
   }
@@ -4695,10 +4712,14 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatchParallel(
       if (pw.probe_eof && pw.active_probe_row >= pw.active_probe_chunk.Size()) {
         break;
       }
-      if (CanProbeInt64Batch(jc, pw.active_probe_chunk, *out, probe_cols)) {
-        ProbeInt64Batch(jc, pw.active_probe_chunk, probe_cols[0], max_rows,
-                        false, &pw.active_probe_row, &pw.batch_chain_cursor,
-                        &pw.probe_match_indices, &pw.build_match_indices, out);
+      if (CanProbeInt64Batch(jc, pw.active_probe_chunk, *out, probe_cols,
+                             /*allow_build_outer=*/true)) {
+        ProbeInt64Batch(
+            jc, pw.active_probe_chunk, probe_cols[0], max_rows, false,
+            &pw.active_probe_row, &pw.batch_chain_cursor,
+            &pw.probe_match_indices, &pw.build_match_indices, out,
+            static_cast<JoinCtx*>(nullptr), false,
+            parallel_drain_unmatched_ ? &jc.build_matched : nullptr);
         if (out->Size() >= max_rows) {
           break;
         }
@@ -4709,8 +4730,12 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatchParallel(
           ctx, jc, probe_cols, pw.active_probe_chunk, &pw.active_probe_row,
           false, false, false, &pw.probe_state, &pw.key_scratch, jc, &skipped));
     }
+    if (out->Size() >= max_rows) {
+      break;
+    }
     if (!pw.probe_state.active) {
-      if (!pw.probe_finished_signaled) {
+      if (pw.probe_eof && pw.active_probe_row >= pw.active_probe_chunk.Size() &&
+          !pw.probe_finished_signaled) {
         pw.probe_finished_signaled = true;
         if (parallel_drain_unmatched_ &&
             parallel_remaining_probe_workers_.fetch_sub(
@@ -4927,10 +4952,13 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
         active_probe_state_.next_entry = head;
         continue;
       }
-      if (CanProbeInt64Batch(jc, active_probe_chunk_, *out, probe_cols)) {
+      if (CanProbeInt64Batch(jc, active_probe_chunk_, *out, probe_cols,
+                             /*allow_build_outer=*/true)) {
         ProbeInt64Batch(jc, active_probe_chunk_, probe_cols[0], max_rows,
                         check_rf, &active_probe_row_, &batch_chain_cursor_,
-                        &probe_match_indices_, &build_match_indices_, out, &jc);
+                        &probe_match_indices_, &build_match_indices_, out, &jc,
+                        false,
+                        KeepBuildUnmatched(spec) ? &jc.build_matched : nullptr);
         if (out->Size() >= max_rows) {
           break;
         }

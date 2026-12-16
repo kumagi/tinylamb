@@ -3807,6 +3807,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
 
   all_combinable_ = true;
   has_collection_agg_ = false;
+  bool any_distinct_state = false;
   shapes_.resize(aggregates_.size());
   for (size_t ai = 0; ai < aggregates_.size(); ++ai) {
     const AggregateExpression* agg = aggregates_[ai];
@@ -3816,6 +3817,9 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
     // AnalyzeShape performs string scans; compute it once per aggregate and
     // reuse it for every group and every spilled partial-state merge.
     shapes_[ai] = AggAcc::AnalyzeShape(agg, &input_schema_);
+    if (shapes_[ai].distinct_mode) {
+      any_distinct_state = true;
+    }
     AggAcc probe(agg, shapes_[ai]);
     if (!probe.CanSerializePartial()) {
       all_combinable_ = false;
@@ -3828,6 +3832,11 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
         t == AT::kApproxTopSum || !agg->InnerOrderBy().empty()) {
       has_collection_agg_ = true;
     }
+  }
+  if (any_distinct_state &&
+      (ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
+       (budget_bytes_ > 0 && budget_bytes_ <= (size_t{256} << 10)))) {
+    all_combinable_ = false;
   }
 
   // Detect one or more plain COUNT/SUM/AVG(DISTINCT expr) over the SAME child
