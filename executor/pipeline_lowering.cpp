@@ -2142,18 +2142,34 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         }
       } else if (auto* ptss = Dyn<ParallelTableScanSource>(out->source.get());
                  ptss != nullptr && ptss->ExplainAsParallel() &&
-                 !ptss->HasRowFilter() &&
                  !EnvOff("TINYLAMB_DISABLE_WORKER_SCAN_FILTER") &&
                  !ContainsQuery(sel->Predicate()) && BytecodeEnabled()) {
         vector<Expression> conjuncts = SplitConjuncts(sel->Predicate());
-        auto filter = relational_detail::CompileScanFilter(
-            conjuncts, sel->Src()->GetSchema());
-        auto programs = relational_detail::CompileWorkerFilter(
-            filter, sel->Src()->GetSchema());
-        if (programs.complete) {
-          ptss->SetRowFilter(std::move(conjuncts), std::move(filter),
-                             std::move(programs));
-          enforced = true;
+        if (ptss->HasRowFilter()) {
+          const auto& existing = ptss->RowFilterConjuncts();
+          const bool all_covered =
+              rg::all_of(conjuncts, [&](const Expression& c) {
+                if (!c) {
+                  return true;
+                }
+                const string cs = c->ToString();
+                return rg::any_of(existing, [&](const Expression& e) {
+                  return e && e->ToString() == cs;
+                });
+              });
+          if (all_covered) {
+            enforced = true;
+          }
+        } else {
+          auto filter = relational_detail::CompileScanFilter(
+              conjuncts, sel->Src()->GetSchema());
+          auto programs = relational_detail::CompileWorkerFilter(
+              filter, sel->Src()->GetSchema());
+          if (programs.complete) {
+            ptss->SetRowFilter(std::move(conjuncts), std::move(filter),
+                               std::move(programs));
+            enforced = true;
+          }
         }
       }
     }

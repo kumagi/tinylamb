@@ -1148,6 +1148,18 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   if (capture_explain) {
     graph.plan_explain_producer = std::move(explain_text_producer);
   }
+  const bool has_varchar_group_key =
+      std::ranges::any_of(prep->group_keys, [&](const Expr& gk) {
+        return InferExprValueType(gk, core_schema) == ValueType::kVarChar;
+      });
+  const bool has_distinct_or_collection =
+      std::ranges::any_of(prep->agg_exprs, [](const Expr& e) {
+        if (!e || e->Type() != TypeTag::kAggregateExp) {
+          return false;
+        }
+        const auto& ae = e->AsAggregateExpression();
+        return ae.Distinct() || ae.NeedsGroupContext();
+      });
   LoweredStream stream;
   RETURN_IF_FAIL(PipelineLowering::LowerRootStream(
       core_plan, ctx, MakeGroupedPlanLowerer(), &graph, &stream));
@@ -1168,10 +1180,6 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   constexpr size_t kMax = std::numeric_limits<size_t>::max();
   size_t est =
       rows > kMax / kBytesPerCell / cols ? kMax : rows * cols * kBytesPerCell;
-  const bool has_varchar_group_key =
-      std::ranges::any_of(prep->group_keys, [&](const Expr& gk) {
-        return InferExprValueType(gk, core_schema) == ValueType::kVarChar;
-      });
   if (has_varchar_group_key) {
     // Wide/VARCHAR group keys (e.g. URL/Title/Referer) need headroom above
     // selective-filter or unknown EmitRowCount estimates so multi-worker
@@ -1186,14 +1194,6 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
       est = std::max<size_t>(est, size_t{256U} << 20U);
     }
   }
-  const bool has_distinct_or_collection =
-      std::ranges::any_of(prep->agg_exprs, [](const Expr& e) {
-        if (!e || e->Type() != TypeTag::kAggregateExp) {
-          return false;
-        }
-        const auto& ae = e->AsAggregateExpression();
-        return ae.Distinct() || ae.NeedsGroupContext();
-      });
   if (has_distinct_or_collection) {
     // DISTINCT/collection aggregates retain per-group sets across parallel
     // workers; size headroom against AccessRowCount/2 so join underestimation
