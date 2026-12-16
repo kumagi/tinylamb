@@ -3330,7 +3330,12 @@ bool NeedsRelationalEvaluation(const Expression& expression, bool top_level) {
           lower_fn == "starts_with" || lower_fn == "ends_with" ||
           lower_fn == "replace" || lower_fn == "round" || lower_fn == "floor" ||
           lower_fn == "ceil" || lower_fn == "ceiling" || lower_fn == "mod" ||
-          lower_fn == "sqrt") {
+          lower_fn == "sqrt" || lower_fn == "abs" || lower_fn == "trunc" ||
+          lower_fn == "truncate" || lower_fn == "sign" || lower_fn == "pow" ||
+          lower_fn == "power" || lower_fn == "ln" || lower_fn == "log" ||
+          lower_fn == "log10" || lower_fn == "exp" || lower_fn == "left" ||
+          lower_fn == "right" || lower_fn == "greatest" ||
+          lower_fn == "least") {
         return false;
       }
       const char* hatch =

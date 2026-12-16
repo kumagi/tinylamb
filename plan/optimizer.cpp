@@ -1979,8 +1979,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   }
   if (has_win && (has_agg || q.require_row_position_ || HasQuery(pred) ||
                   rg::any_of(win_specs, [&](const ExtractedWindow& s) {
-                    StrSet rels;
-                    return !ConjunctRels(s.call, rctx.tables, {}, &rels);
+                    return rg::any_of(
+                        s.call->TouchedColumns(),
+                        [&](const Col& col) { return in_sc.Offset(col) < 0; });
                   }))) {
     return Status::kNotImplemented;
   }

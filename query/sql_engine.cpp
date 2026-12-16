@@ -6333,8 +6333,234 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
     return true;
   }();
-  const bool sources_setop_safe = rg::all_of(
-      sel.Sources(), [](const SelSrc& s) { return !s.query && !s.is_lateral; });
+  // Inline small-use non-recursive CTEs before set-operation lowering when all
+  // references are plain FROM sources or subqueries in WHERE/HAVING, so they
+  // lower to the OOC pipeline instead of falling back to single-threaded
+  // RelationalPlan.
+  if (!force_relational_fallback_ &&
+      ReadGroupedRoute(force_cascades_grouped_route_) !=
+          GroupedRoute::kRelational &&
+      !sel.WithQueries().empty() && sel.WithQueries().size() <= 8 &&
+      !has_table_sample && !for_update && database_ != nullptr &&
+      rg::none_of(sel.WithQueries(), [&](const auto& kv) {
+        return sel.IsRecursiveWith(kv.first) || !kv.second ||
+               !kv.second->WithQueries().empty();
+      })) {
+    unordered_set<string> cte_names;
+    for (const auto& [name, _] : sel.WithQueries()) {
+      cte_names.insert(name);
+    }
+    auto count_refs_stmt = [&](const auto& self, const SelStmt& st,
+                               unordered_map<string, size_t>* counts) -> void {
+      for (const SelSrc& s : st.Sources()) {
+        if (s.query) {
+          self(self, *s.query, counts);
+        } else if (!s.table.empty() && cte_names.contains(s.table)) {
+          ++(*counts)[s.table];
+        }
+      }
+      auto count_expr = [&](const Expr& root) {
+        if (!root) {
+          return;
+        }
+        (void)MapExpression(
+            root, [](const Expr&) { return true; },
+            [&](const Expr& n) -> Expr {
+              if (n && n->Type() == TT::kQueryExp &&
+                  n->AsQueryExpression().Query()) {
+                self(self, *n->AsQueryExpression().Query(), counts);
+              }
+              return n;
+            });
+      };
+      count_expr(st.WhereClause());
+      count_expr(st.Having());
+      if (const auto& tree = st.GetSetOperationTree(); tree && tree->grouped) {
+        if (tree->first) {
+          self(self, *tree->first, counts);
+        }
+        for (const auto& br : tree->branches) {
+          if (br) {
+            self(self, *br, counts);
+          }
+        }
+      } else {
+        for (const auto& br : st.UnionAll()) {
+          if (br) {
+            self(self, *br, counts);
+          }
+        }
+      }
+    };
+    unordered_map<string, size_t> total_refs;
+    count_refs_stmt(count_refs_stmt, sel, &total_refs);
+    for (const auto& [_, cte_ptr] : sel.WithQueries()) {
+      count_refs_stmt(count_refs_stmt, *cte_ptr, &total_refs);
+    }
+    const bool has_where_subquery =
+        sel.WhereClause() && rd::ContainsQuery(sel.WhereClause());
+    const bool outer_has_setops =
+        HasSetOps(sel) || rg::any_of(sel.Sources(), [](const SelSrc& s) {
+          return s.query && HasSetOps(*s.query);
+        });
+    const bool all_small_refs = rg::all_of(total_refs, [&](const auto& kv) {
+      const auto it = sel.WithQueries().find(kv.first);
+      if (it == sel.WithQueries().end() || !it->second) {
+        return false;
+      }
+      const SelStmt& cte = *it->second;
+      const bool cte_has_setops = HasSetOps(cte);
+      const bool cte_is_grouped_or_agg =
+          !cte.GroupBy().empty() || HasAnySelectAggregate(cte) ||
+          rg::any_of(cte.Sources(),
+                     [](const SelSrc& s) { return s.query != nullptr; });
+      if (cte_is_grouped_or_agg || outer_has_setops) {
+        return kv.second <= 4;
+      }
+      if (cte_has_setops) {
+        return kv.second <= 1;
+      }
+      return has_where_subquery && kv.second <= 2;
+    });
+    if (all_small_refs) {
+      unordered_map<string, shared_ptr<SelStmt>> resolved_with;
+      resolved_with.reserve(sel.WithQueries().size());
+      for (const auto& [name, ptr] : sel.WithQueries()) {
+        resolved_with.emplace(name, make_shared<SelStmt>(*ptr));
+      }
+      auto inline_stmt =
+          [&](const auto& self, SelStmt* target,
+              const unordered_map<string, shared_ptr<SelStmt>>& env) -> void {
+        vector<SelSrc> srcs = target->Sources();
+        bool changed = false;
+        for (SelSrc& s : srcs) {
+          if (s.query) {
+            auto qcopy = make_shared<SelStmt>(*s.query);
+            self(self, qcopy.get(), env);
+            s.query = std::move(qcopy);
+            changed = true;
+          } else if (!s.table.empty()) {
+            if (auto it = env.find(s.table); it != env.end() && it->second) {
+              s.query = make_shared<SelStmt>(*it->second);
+              if (s.alias.empty()) {
+                s.alias = s.table;
+              }
+              s.table.clear();
+              changed = true;
+            }
+          }
+        }
+        if (changed) {
+          target->SetSources(std::move(srcs));
+        }
+        auto inline_expr = [&](const Expr& root) -> Expr {
+          return MapExpression(
+              root, [](const Expr&) { return true; },
+              [&](const Expr& n) -> Expr {
+                if (!n || n->Type() != TT::kQueryExp) {
+                  return n;
+                }
+                const auto& qe = n->AsQueryExpression();
+                if (!qe.Query() || qe.Exists() || qe.Test() ||
+                    qe.ArrayResult()) {
+                  return n;
+                }
+                auto sub_copy = make_shared<SelStmt>(*qe.Query());
+                self(self, sub_copy.get(), env);
+                return QueryExpressionExp(std::move(sub_copy));
+              });
+        };
+        if (target->WhereClause()) {
+          target->SetWhereClause(inline_expr(target->WhereClause()));
+        }
+        if (target->Having()) {
+          target->SetHaving(inline_expr(target->Having()));
+        }
+        auto orig_tree = target->GetSetOperationTree();
+        if (!target->UnionAll().empty()) {
+          vector<shared_ptr<SelStmt>> new_brs;
+          new_brs.reserve(target->UnionAll().size());
+          for (const auto& br : target->UnionAll()) {
+            if (br) {
+              auto bcopy = make_shared<SelStmt>(*br);
+              self(self, bcopy.get(), env);
+              new_brs.push_back(std::move(bcopy));
+            } else {
+              new_brs.push_back(nullptr);
+            }
+          }
+          const auto kinds = target->SetOperationKinds();
+          const bool udist = target->UnionDistinct();
+          const bool ubyname = target->UnionByName();
+          vector<SetOperationMatch> matches;
+          matches.reserve(new_brs.size());
+          for (size_t i = 0; i < new_brs.size(); ++i) {
+            matches.push_back(target->MatchFor(i));
+          }
+          target->ClearUnionAll();
+          for (size_t i = 0; i < new_brs.size(); ++i) {
+            target->AddSetOperation(
+                i < kinds.size() ? kinds[i] : SetOperationKind::kUnionAll,
+                std::move(new_brs[i]), matches[i]);
+          }
+          if (udist) {
+            target->MarkUnionDistinct(ubyname);
+          }
+        }
+        if (orig_tree) {
+          auto tcopy = make_shared<SetOperationTree>(*orig_tree);
+          if (tcopy->first) {
+            tcopy->first = make_shared<SelStmt>(*tcopy->first);
+            self(self, tcopy->first.get(), env);
+          }
+          for (auto& br : tcopy->branches) {
+            if (br) {
+              br = make_shared<SelStmt>(*br);
+              self(self, br.get(), env);
+            }
+          }
+          target->SetSetOperationTree(std::move(tcopy));
+        }
+      };
+      // Resolve chained non-recursive CTEs bottom-up in topological order.
+      unordered_map<string, shared_ptr<SelStmt>> ready_env;
+      for (size_t round = 0; round < resolved_with.size(); ++round) {
+        bool progressed = false;
+        for (auto& [name, ptr] : resolved_with) {
+          if (ready_env.contains(name)) {
+            continue;
+          }
+          if (!ready_env.empty()) {
+            inline_stmt(inline_stmt, ptr.get(), ready_env);
+          }
+          unordered_map<string, size_t> inner_refs;
+          sr::CountCteReferencesInStatement(*ptr, cte_names, &inner_refs);
+          if (rg::all_of(inner_refs,
+                         [](const auto& kv) { return kv.second == 0; })) {
+            ready_env.emplace(name, ptr);
+            progressed = true;
+          }
+        }
+        if (!progressed || ready_env.size() == resolved_with.size()) {
+          break;
+        }
+      }
+      if (ready_env.size() == resolved_with.size()) {
+        SelStmt cand = sel;
+        inline_stmt(inline_stmt, &cand, ready_env);
+        unordered_map<string, size_t> remaining_refs;
+        sr::CountCteReferencesInStatement(cand, cte_names, &remaining_refs);
+        if (rg::all_of(remaining_refs,
+                       [](const auto& kv) { return kv.second == 0; })) {
+          cand.ClearWithQueries();
+          sel = std::move(cand);
+          clear_plan_cache_candidate();
+        }
+      }
+    }
+  }
+  const bool sources_setop_safe =
+      rg::all_of(sel.Sources(), [](const SelSrc& s) { return !s.is_lateral; });
   (void)MergeCompatibleUnionBranches(&sel, ctx);
   if (!sel.UnionAll().empty() && !has_value_table_operand &&
       sel.WithQueries().empty() && sources_setop_safe) {
@@ -6349,12 +6575,28 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       has_non_pos = rg::any_of(sel.GetSetOperationTree()->matches, non_pos);
     }
     if (derived_plan_out != nullptr) {
-      if (has_non_pos || sel.UnionDistinct() || !sel.OrderBy().empty() ||
-          sel.HasLimit() || sel.Offset() != 0 || sel.WithTies()) {
+      if (has_non_pos || !sel.OrderBy().empty() || sel.HasLimit() ||
+          sel.Offset() != 0 || sel.WithTies()) {
         return Status::kNotImplemented;
       }
       vector<shared_ptr<SelStmt>> terms;
-      bool all_union_all = true;
+      optional<SetOperationKind> uniform_kind;
+      bool kind_ok = true;
+      auto accept_kind = [&](SetOperationKind k) {
+        if (sel.UnionDistinct() && k == SetOperationKind::kUnionAll) {
+          k = SetOperationKind::kUnion;
+        }
+        if (k != SetOperationKind::kUnionAll && k != SetOperationKind::kUnion &&
+            k != SetOperationKind::kIntersect &&
+            k != SetOperationKind::kExcept) {
+          return false;
+        }
+        if (!uniform_kind) {
+          uniform_kind = k;
+          return true;
+        }
+        return *uniform_kind == k;
+      };
       if (const SetOperationTree* tree = sel.GetSetOperationTree().get();
           tree != nullptr && tree->grouped) {
         if (!tree->first) {
@@ -6362,9 +6604,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         }
         terms.push_back(tree->first);
         for (size_t i = 0; i < tree->branches.size(); ++i) {
-          if (i < tree->kinds.size() &&
-              tree->kinds[i] != SetOperationKind::kUnionAll) {
-            all_union_all = false;
+          const SetOperationKind k = i < tree->kinds.size()
+                                         ? tree->kinds[i]
+                                         : SetOperationKind::kUnionAll;
+          if (!accept_kind(k)) {
+            kind_ok = false;
             break;
           }
           terms.push_back(tree->branches[i]);
@@ -6376,14 +6620,16 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         terms.push_back(std::move(head));
         const auto& kinds = sel.SetOperationKinds();
         for (size_t i = 0; i < sel.UnionAll().size(); ++i) {
-          if (i < kinds.size() && kinds[i] != SetOperationKind::kUnionAll) {
-            all_union_all = false;
+          const SetOperationKind k =
+              i < kinds.size() ? kinds[i] : SetOperationKind::kUnionAll;
+          if (!accept_kind(k)) {
+            kind_ok = false;
             break;
           }
           terms.push_back(sel.UnionAll()[i]);
         }
       }
-      if (!all_union_all || terms.size() < 2) {
+      if (!kind_ok || !uniform_kind || terms.size() < 2) {
         return Status::kNotImplemented;
       }
       vector<Plan> branch_plans;
@@ -6406,8 +6652,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         }
         branch_plans.push_back(std::move(bp));
       }
-      *derived_plan_out = make_shared<SetOperationPlan>(
-          std::move(branch_plans), SetOperationKind::kUnionAll);
+      *derived_plan_out =
+          make_shared<SetOperationPlan>(std::move(branch_plans), *uniform_kind);
       return Executor{};
     }
     return has_non_pos ? emit_relational() : ExecuteSetOperation(sel, ctx);
@@ -6415,130 +6661,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   if (!force_relational_fallback_ && !for_update && !has_table_sample &&
       !sel.AsStruct() && WhereUsesSearchIndex(sel, ctx)) {
     return emit_relational();
-  }
-  // Inline small-use non-recursive CTEs when all references are plain FROM
-  // sources or scalar-aggregate subqueries in WHERE/HAVING, so they lower to
-  // the OOC pipeline instead of falling back to single-threaded RelationalPlan.
-  if (!force_relational_fallback_ &&
-      ReadGroupedRoute(force_cascades_grouped_route_) !=
-          GroupedRoute::kRelational &&
-      !sel.WithQueries().empty() && !has_table_sample && !for_update &&
-      database_ != nullptr &&
-      rg::none_of(sel.WithQueries(), [&](const auto& kv) {
-        return sel.IsRecursiveWith(kv.first) || !kv.second ||
-               !kv.second->WithQueries().empty();
-      })) {
-    unordered_set<string> cte_names;
-    for (const auto& [name, _] : sel.WithQueries()) {
-      cte_names.insert(name);
-    }
-    unordered_map<string, size_t> ref_counts;
-    sr::CountCteReferencesInStatement(sel, cte_names, &ref_counts);
-    const bool has_where_subquery =
-        sel.WhereClause() && rd::ContainsQuery(sel.WhereClause());
-    const bool all_small_refs = rg::all_of(ref_counts, [&](const auto& kv) {
-      const auto it = sel.WithQueries().find(kv.first);
-      if (it == sel.WithQueries().end() || !it->second) {
-        return false;
-      }
-      const SelStmt& cte = *it->second;
-      const bool cte_has_setops = HasSetOps(cte);
-      if (cte_has_setops) {
-        return kv.second <= 1;
-      }
-      if (has_where_subquery) {
-        return kv.second <= 2;
-      }
-      const bool cte_is_grouped_or_agg =
-          !cte.GroupBy().empty() || HasAnySelectAggregate(cte);
-      return cte_is_grouped_or_agg && kv.second <= 1;
-    });
-    const bool no_cte_chaining =
-        rg::none_of(sel.WithQueries(), [&](const auto& kv) {
-          unordered_map<string, size_t> inner_refs;
-          sr::CountCteReferencesInStatement(*kv.second, cte_names, &inner_refs);
-          return rg::any_of(inner_refs,
-                            [](const auto& r) { return r.second > 0; });
-        });
-    if (all_small_refs && no_cte_chaining) {
-      SelStmt cand = sel;
-      const auto& with_map = sel.WithQueries();
-      auto inline_stmt = [&](const auto& self, SelStmt* target) -> void {
-        vector<SelSrc> srcs = target->Sources();
-        bool changed = false;
-        for (SelSrc& s : srcs) {
-          if (s.query) {
-            auto qcopy = make_shared<SelStmt>(*s.query);
-            self(self, qcopy.get());
-            s.query = std::move(qcopy);
-            changed = true;
-          } else if (!s.table.empty()) {
-            if (auto it = with_map.find(s.table);
-                it != with_map.end() && it->second) {
-              s.query = make_shared<SelStmt>(*it->second);
-              if (s.alias.empty()) {
-                s.alias = s.table;
-              }
-              s.table.clear();
-              changed = true;
-            }
-          }
-        }
-        if (changed) {
-          target->SetSources(std::move(srcs));
-        }
-        if (target->WhereClause()) {
-          Expr nw = MapExpression(
-              target->WhereClause(), [](const Expr&) { return true; },
-              [&](const Expr& n) -> Expr {
-                if (!n || n->Type() != TT::kQueryExp) {
-                  return n;
-                }
-                const auto& qe = n->AsQueryExpression();
-                if (!qe.Query() || qe.Exists() || qe.Test() ||
-                    qe.ArrayResult()) {
-                  return n;
-                }
-                auto sub_copy = make_shared<SelStmt>(*qe.Query());
-                self(self, sub_copy.get());
-                return QueryExpressionExp(std::move(sub_copy));
-              });
-          target->SetWhereClause(std::move(nw));
-        }
-        if (target->Having()) {
-          Expr nh = MapExpression(
-              target->Having(), [](const Expr&) { return true; },
-              [&](const Expr& n) -> Expr {
-                if (!n || n->Type() != TT::kQueryExp) {
-                  return n;
-                }
-                const auto& qe = n->AsQueryExpression();
-                if (!qe.Query() || qe.Exists() || qe.Test() ||
-                    qe.ArrayResult()) {
-                  return n;
-                }
-                auto sub_copy = make_shared<SelStmt>(*qe.Query());
-                self(self, sub_copy.get());
-                return QueryExpressionExp(std::move(sub_copy));
-              });
-          target->SetHaving(std::move(nh));
-        }
-        for (const auto& br : target->UnionAll()) {
-          if (br) {
-            self(self, br.get());
-          }
-        }
-      };
-      inline_stmt(inline_stmt, &cand);
-      unordered_map<string, size_t> remaining_refs;
-      sr::CountCteReferencesInStatement(cand, cte_names, &remaining_refs);
-      if (rg::all_of(remaining_refs,
-                     [](const auto& kv) { return kv.second == 0; })) {
-        cand.ClearWithQueries();
-        sel = std::move(cand);
-        clear_plan_cache_candidate();
-      }
-    }
   }
   // Lift uncorrelated scalar-aggregate subqueries in WHERE or HAVING
   // (guaranteed to produce exactly 1 row) to a derived CROSS JOIN so Cascades
