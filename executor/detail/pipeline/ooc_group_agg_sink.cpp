@@ -2798,6 +2798,16 @@ struct OocGroupAggSink::CompactState {
     return FindOrInsertWithHash(kvals, null_mask, h, inserted, strs);
   }
 
+  [[nodiscard]] static int64_t CanonicalDoubleKeyBits(double d) noexcept {
+    if (std::isnan(d)) {
+      return static_cast<int64_t>(0x7ff8000000000000ULL);
+    }
+    if (d == 0.0) {
+      return 0;
+    }
+    return std::bit_cast<int64_t>(d);
+  }
+
   [[nodiscard]] Value KeyValueAt(size_t g, size_t k) const {
     if ((key_nulls[g] & (1U << k)) != 0U) {
       return {};
@@ -2806,6 +2816,9 @@ struct OocGroupAggSink::CompactState {
     if (key_types[k] == VT::kVarChar) {
       std::array<char, 8> buf{};
       return Value(std::string(StoredStringView(raw, &buf)));
+    }
+    if (key_types[k] == VT::kDouble) {
+      return Value(std::bit_cast<double>(raw));
     }
     return key_types[k] == VT::kDate ? Value::DateFromDays(raw) : Value(raw);
   }
@@ -3200,6 +3213,24 @@ struct OocGroupAggSink::CompactState {
           }
           continue;
         }
+        if (key_types[k] == VT::kDouble) {
+          bool any_valid = false;
+          const auto mask = static_cast<uint8_t>(1U << k);
+          for (size_t i = 0; i < count; ++i) {
+            const size_t g = gids[base + i];
+            const bool is_null = (key_nulls[g] & mask) != 0U;
+            null_buf[i] = is_null ? 1U : 0U;
+            dbl_buf[i] =
+                is_null ? 0.0 : std::bit_cast<double>(keys[(g * ng) + k]);
+            any_valid |= !is_null;
+          }
+          if (!any_valid) {
+            dst.AppendNullBatch(count, zm);
+          } else {
+            dst.AppendDoubleBatch(dbl_buf.data(), null_buf.data(), count, zm);
+          }
+          continue;
+        }
         bool any_valid = false;
         const auto mask = static_cast<uint8_t>(1U << k);
         for (size_t i = 0; i < count; ++i) {
@@ -3419,6 +3450,16 @@ struct OocGroupAggSink::CompactState {
           if (const int raw_c = sa.compare(sb); raw_c != 0) {
             const int c = raw_c < 0 ? -1 : 1;
             return tk.ascending ? c : -c;
+          }
+          continue;
+        }
+        if (key_types[s] == VT::kDouble) {
+          const double da =
+              std::bit_cast<double>(keys[(static_cast<size_t>(ga) * ng) + s]);
+          const double db =
+              std::bit_cast<double>(keys[(static_cast<size_t>(gb) * ng) + s]);
+          if (const int c = cmp_f64(da, db, tk.ascending); c != 0) {
+            return c;
           }
           continue;
         }
@@ -4155,9 +4196,11 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
   ResetInt64KeyIndex();
   const size_t ng = compact_->ng;
   const size_t na = compact_->na;
-  const bool restore_int64_index =
-      all_combinable_ && ng == 1 && group_key_slots_[0].has_value() &&
-      !compact_->has_varchar_key && compact_->key_types[0] != VT::kVarChar;
+  const bool restore_int64_index = all_combinable_ && ng == 1 &&
+                                   group_key_slots_[0].has_value() &&
+                                   !compact_->has_varchar_key &&
+                                   (compact_->key_types[0] == VT::kInt64 ||
+                                    compact_->key_types[0] == VT::kDate);
   int64_key_index_active_ = restore_int64_index;
   if (restore_int64_index) {
     int64_key_type_ = compact_->key_types[0];
@@ -4385,6 +4428,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   const bool input_has_sel = input.HasSelection();
 
   std::array<const int64_t*, CompactState::kMaxCompactKeys> key_ptrs{};
+  std::array<const double*, CompactState::kMaxCompactKeys> key_dbl_ptrs{};
   std::array<const std::string*, CompactState::kMaxCompactKeys> key_str_ptrs{};
   std::array<const uint8_t*, CompactState::kMaxCompactKeys> key_dict_codes{};
   std::array<const std::vector<std::string>*, CompactState::kMaxCompactKeys>
@@ -4424,6 +4468,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     const ColumnVector& col = *col_ptr;
     const ValueType col_type = col.Type();
     const bool is_int_like = (col_type == VT::kInt64 || col_type == VT::kDate);
+    const bool is_double_key =
+        (col_type == VT::kDouble && col.DoubleData().size() >= phys_n);
     const bool is_unsigned = (col_type == VT::kInt64 && col.IsUnsigned());
     const bool is_dict_varchar =
         (col_type == VT::kVarChar &&
@@ -4437,7 +4483,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     const bool type_ok =
         (col_type == VT::kNull) ||
         (((is_int_like && !is_unsigned && col.IntegerData().size() >= phys_n) ||
-          is_plain_varchar) &&
+          is_double_key || is_plain_varchar) &&
          (compact_->key_types[k] == VT::kNull ||
           compact_->key_types[k] == col_type));
     if (col.IsHeterogeneous() || col.Size() != phys_n || !type_ok) {
@@ -4448,6 +4494,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     key_has_nulls[k] = key_all_null[k] || HasAnyNullInColumn(col);
     key_ptrs[k] =
         (!key_all_null[k] && is_int_like) ? col.IntegerData().data() : nullptr;
+    key_dbl_ptrs[k] =
+        (!key_all_null[k] && is_double_key) ? col.DoubleData().data() : nullptr;
     if (is_dict_varchar) {
       key_dict_codes[k] = col.DictCodes();
       const auto& entries = col.DictEntries();
@@ -4582,9 +4630,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   }
 
   if (ng == 1 && !compact_->dense_active && !compact_->has_varchar_key &&
-      chunk_key_types[0] != VT::kVarChar && compact_->Empty() &&
-      compact_->buckets.empty() && !spilled_ && !always_spill &&
-      !key_all_null[0] && active_rows > 0) {
+      chunk_key_types[0] != VT::kVarChar && chunk_key_types[0] != VT::kDouble &&
+      compact_->Empty() && compact_->buckets.empty() && !spilled_ &&
+      !always_spill && !key_all_null[0] && active_rows > 0) {
     std::optional<int64_t> first_valid_key;
     for (size_t idx = 0; idx < active_rows; ++idx) {
       const size_t phys_r =
@@ -5029,9 +5077,10 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   int64_t last_pair_k1 = 0;
   uint8_t last_pair_null = 0;
   uint32_t last_pair_gid = CompactState::kEmptyBucket;
-  const bool use_prefetch_i64 =
-      !use_varchar_keys && ng == 1 && !compact_->dense_active &&
-      compact_->buckets.size() >= 16384 && !key_all_null[0];
+  const bool use_prefetch_i64 = !use_varchar_keys && ng == 1 &&
+                                !compact_->dense_active &&
+                                compact_->buckets.size() >= 16384 &&
+                                !key_all_null[0] && key_ptrs[0] != nullptr;
   if (use_prefetch_i64) {
     compact_hashes_.resize(active_rows);
     const int64_t* kp = key_ptrs[0];
@@ -5067,6 +5116,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         if (is_null) {
           null_mask = 1U;
           kvals[0] = 0;
+        } else if (key_dbl_ptrs[0] != nullptr) {
+          kvals[0] =
+              CompactState::CanonicalDoubleKeyBits(key_dbl_ptrs[0][phys_r]);
         } else {
           kvals[0] = key_ptrs[0][phys_r];
         }
@@ -5082,6 +5134,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           if (is_null) {
             null_mask |= static_cast<uint8_t>(1U << k);
             kvals[k] = 0;
+          } else if (key_dbl_ptrs[k] != nullptr) {
+            kvals[k] =
+                CompactState::CanonicalDoubleKeyBits(key_dbl_ptrs[k][phys_r]);
           } else {
             kvals[k] = key_ptrs[k][phys_r];
           }
@@ -5126,6 +5181,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             kstrs[k] = sv;
             extra_str_bytes += sv.size();
           }
+        } else if (key_dbl_ptrs[k] != nullptr) {
+          kvals[k] =
+              CompactState::CanonicalDoubleKeyBits(key_dbl_ptrs[k][phys_r]);
         } else {
           kvals[k] = key_ptrs[k][phys_r];
         }

@@ -1770,5 +1770,83 @@ TEST(PipelineP3aTest,
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
+TEST(PipelineP3aTest, CompactGroupAggHandlesDoubleKeysNanNegZeroAndNull) {
+  const Schema in_schema(
+      "t", {Column("d", ValueType::kDouble), Column("s", ValueType::kVarChar),
+            Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "g", {Column("d", ValueType::kDouble), Column("s", ValueType::kVarChar),
+            Column("sum_v", ValueType::kInt64)});
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  std::vector<Row> rows{
+      Row({Value(0.0), Value("a"), Value(int64_t{10})}),
+      Row({Value(-0.0), Value("a"), Value(int64_t{20})}),
+      Row({Value(qnan), Value("b"), Value(int64_t{3})}),
+      Row({Value(-qnan), Value("b"), Value(int64_t{7})}),
+      Row({Value(), Value("c"), Value(int64_t{5})}),
+      Row({Value(), Value("c"), Value(int64_t{6})}),
+      Row({Value(1.5), Value("d"), Value(int64_t{100})}),
+  };
+  DataChunk chunk;
+  chunk.Initialize(in_schema);
+  for (const Row& r : rows) {
+    chunk.Append(r);
+  }
+
+  std::vector<Expression> group_keys{ColumnValueExp("d"), ColumnValueExp("s")};
+  Expression sum_expr =
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"));
+  std::vector<const AggregateExpression*> aggs{
+      &sum_expr->AsAggregateExpression()};
+
+  OocGroupAggSink sink(in_schema, group_keys, aggs, out_schema);
+  PipelineContext pctx(nullptr, QueryMemoryGrant(), 1);
+  ASSERT_EQ(sink.Init(&pctx, 1), Status::kSuccess);
+  ASSERT_EQ(sink.Consume(&pctx, 0, chunk), Status::kSuccess);
+  ASSERT_EQ(sink.Combine(&pctx), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                        sink.Finalize(&pctx));
+  ASSERT_EQ(out_src->Open(&pctx), Status::kSuccess);
+
+  std::vector<Row> result;
+  DataChunk out_chunk;
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, has_more,
+                          out_src->NextBatch(&pctx, &out_chunk, 64));
+    if (!has_more) {
+      break;
+    }
+    for (size_t i = 0; i < out_chunk.Size(); ++i) {
+      result.push_back(out_chunk.RowAt(i));
+    }
+    out_chunk.Reset();
+  }
+
+  ASSERT_EQ(result.size(), 4U);
+  bool saw_zero = false, saw_nan = false, saw_null = false, saw_pos = false;
+  for (const Row& r : result) {
+    if (r[0].IsNull()) {
+      saw_null = true;
+      EXPECT_EQ(r[1], Value("c"));
+      EXPECT_EQ(r[2], Value(int64_t{11}));
+    } else if (std::isnan(r[0].value.double_value)) {
+      saw_nan = true;
+      EXPECT_EQ(r[1], Value("b"));
+      EXPECT_EQ(r[2], Value(int64_t{10}));
+    } else if (r[0].value.double_value == 0.0) {
+      saw_zero = true;
+      EXPECT_FALSE(std::signbit(r[0].value.double_value));
+      EXPECT_EQ(r[1], Value("a"));
+      EXPECT_EQ(r[2], Value(int64_t{30}));
+    } else {
+      saw_pos = true;
+      EXPECT_DOUBLE_EQ(r[0].value.double_value, 1.5);
+      EXPECT_EQ(r[1], Value("d"));
+      EXPECT_EQ(r[2], Value(int64_t{100}));
+    }
+  }
+  EXPECT_TRUE(saw_zero && saw_nan && saw_null && saw_pos);
+}
+
 }  // namespace
 }  // namespace tinylamb
