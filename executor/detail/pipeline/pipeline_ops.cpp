@@ -1148,6 +1148,7 @@ Status ParallelTableScanSource::FillTypedBatch(Iterator* iter,
                                                size_t max_rows) const {
   const size_t limit = std::min(max_rows, kDefaultVectorSize);
   batch->capture_positions = capture_positions_;
+  batch->prefer_columnar = true;
   const size_t count = iter->DecodeNextTypedBatch(batch, limit);
   iter->DropPageLatch();
   if (const Status st = iter->GetStatus(); !st.ok()) {
@@ -1165,7 +1166,9 @@ Status ParallelTableScanSource::FillTypedBatch(Iterator* iter,
   for (size_t col = 0; col < batch->stride; ++col) {
     const ValueType type = batch->slot_types[col];
     ColumnVector& values = out->ColumnAt(col);
-    ZoneMap* zone = out->MutableZoneMapAt(col);
+    ZoneMap* zone = (type == ValueType::kInt64 || type == ValueType::kDate)
+                        ? out->MutableZoneMapAt(col)
+                        : nullptr;
     bool any_null = false;
     if (batch->any_null) {
       for (size_t row = 0, cell = col; row < count;
@@ -1183,32 +1186,42 @@ Status ParallelTableScanSource::FillTypedBatch(Iterator* iter,
           batch->varchar_dict_codes[vslot].size() == count) {
         values.AppendDictCodeBatch(batch->varchar_dicts[vslot],
                                    batch->varchar_dict_codes[vslot].data(),
-                                   null_ptr, count, zone);
+                                   null_ptr, count, nullptr);
       } else {
         for (size_t row = 0; row < count; ++row) {
           strings[row] = batch->Varchar(row, vslot);
         }
         if (type == ValueType::kVarChar) {
-          values.AppendStringViewBatch(strings.data(), null_ptr, count, zone);
+          values.AppendStringViewBatch(strings.data(), null_ptr, count,
+                                       nullptr);
         } else {
           for (size_t row = 0; row < count; ++row) {
             Value value =
                 (nulls[row] != 0U) ? Value() : Value::Bytes(strings[row]);
-            zone->Add(value);
             values.Append(std::move(value));
           }
         }
       }
     } else if (type == ValueType::kDouble) {
-      for (size_t row = 0, cell = col; row < count;
-           ++row, cell += batch->stride) {
-        doubles[row] = (nulls[row] != 0U)
-                           ? 0.0
-                           : std::bit_cast<double>(batch->cells[cell]);
+      if (batch->columnar_layout && !any_null) {
+        values.AppendDoubleBatch(
+            reinterpret_cast<const double*>(batch->col_cells[col].data()),
+            nullptr, count, nullptr);
+      } else {
+        for (size_t row = 0, cell = col; row < count;
+             ++row, cell += batch->stride) {
+          doubles[row] = (nulls[row] != 0U)
+                             ? 0.0
+                             : std::bit_cast<double>(batch->cells[cell]);
+        }
+        values.AppendDoubleBatch(doubles.data(), null_ptr, count, nullptr);
       }
-      values.AppendDoubleBatch(doubles.data(), null_ptr, count, zone);
     } else {
-      if (batch->stride == 1 && !any_null) {
+      if (batch->columnar_layout && !any_null) {
+        values.AppendIntBatch(type, batch->slot_unsigned[col],
+                              batch->col_cells[col].data(), nullptr, count,
+                              zone);
+      } else if (batch->stride == 1 && !any_null) {
         values.AppendIntBatch(type, batch->slot_unsigned[col],
                               batch->cells.data(), nullptr, count, zone);
       } else {
@@ -1302,7 +1315,10 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
     const ValueType col_type = output_schema_.GetColumn(oc).Type();
     const LSTableColumnBlock& cb = block.columns[tc];
     ColumnVector& values = dst->ColumnAt(oc);
-    ZoneMap* zone = dst->MutableZoneMapAt(oc);
+    ZoneMap* zone =
+        (col_type == ValueType::kInt64 || col_type == ValueType::kDate)
+            ? dst->MutableZoneMapAt(oc)
+            : nullptr;
     if (cb.type == ValueType::kNull) {
       values.AppendNullBatch(count, zone);
       continue;

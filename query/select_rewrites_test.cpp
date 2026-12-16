@@ -1397,9 +1397,9 @@ TEST_F(SelectRewritesTest, TpchSf10DiscoveryRulesAndAllSemanticTraps) {
             run_rows(true, trap6a_count_top_sql));
   EXPECT_EQ(run_rows(false, trap6a_count_top_sql).size(), 3U);
 
-  // Inside a `WHERE ... IN (SELECT ...)` semi-join, outer domain filters
-  // (`n_name = 'PERU'`) live outside the `IN` subquery, so `TPCH-6a` leaves the
-  // `IN` subquery to `subquery_runtime` while preserving exact answers.
+  // Inside a `WHERE ... IN (SELECT ...)` semi-join, decorrelate the nested
+  // correlated SUM comparison so the entire query lowers to the parallel OOC
+  // pipeline while preserving exact answers.
   const std::string q20_sql =
       "SELECT s_name FROM tpch_s, tpch_n "
       "WHERE s_key IN ("
@@ -1413,7 +1413,7 @@ TEST_F(SelectRewritesTest, TpchSf10DiscoveryRulesAndAllSemanticTraps) {
   {
     auto parsed = ParseSelect(q20_sql);
     ASSERT_NE(parsed, nullptr);
-    EXPECT_FALSE(DecorrelateCorrelatedSumComparisons(parsed.get(), *ctx_));
+    EXPECT_TRUE(DecorrelateCorrelatedSumComparisons(parsed.get(), *ctx_));
   }
   EXPECT_EQ(run_rows(false, q20_sql), run_rows(true, q20_sql));
 }

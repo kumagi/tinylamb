@@ -81,12 +81,15 @@ struct TypedCellBatch {
   std::vector<bool> slot_unsigned;
   std::vector<int64_t> cells;
   std::vector<uint8_t> nulls;
+  std::vector<std::vector<int64_t>> col_cells;
   std::vector<std::vector<uint8_t>> varchar_bytes;
   std::vector<std::vector<uint32_t>> varchar_ends;
   std::vector<std::vector<uint8_t>> varchar_dict_codes;
   std::vector<std::shared_ptr<const std::vector<std::string>>> varchar_dicts;
   size_t rows{0};
   bool any_null{false};
+  bool prefer_columnar{false};
+  bool columnar_layout{false};
   bool capture_positions{false};
   std::vector<RowPosition> positions;
 
@@ -95,6 +98,7 @@ struct TypedCellBatch {
     stride = stride_in;
     slot_types = std::move(types);
     slot_unsigned = std::move(unsigned_flags);
+    col_cells.resize(stride);
     varchar_bytes.clear();
     varchar_ends.clear();
     varchar_dict_codes.clear();
@@ -112,6 +116,7 @@ struct TypedCellBatch {
   void Reset() {
     rows = 0;
     any_null = false;
+    columnar_layout = false;
     positions.clear();
     for (auto& ends : varchar_ends) {
       ends.clear();
@@ -125,6 +130,35 @@ struct TypedCellBatch {
     for (auto& dict : varchar_dicts) {
       dict.reset();
     }
+  }
+  void MaterializeColumnarToRowMajor(size_t count) {
+    if (!columnar_layout) {
+      return;
+    }
+    if (count > 0 && stride > 0) {
+      const size_t needed = count * stride;
+      if (cells.size() < needed) {
+        cells.resize(needed);
+      }
+      if (nulls.size() < needed) {
+        nulls.resize(needed);
+      }
+      std::memset(nulls.data(), 0, needed);
+      for (size_t k = 0; k < stride; ++k) {
+        if (k < slot_types.size() && (slot_types[k] == ValueType::kVarChar ||
+                                      slot_types[k] == ValueType::kBytes)) {
+          continue;
+        }
+        if (k < col_cells.size() && col_cells[k].size() >= count) {
+          const int64_t* src = col_cells[k].data();
+          int64_t* dst = cells.data() + k;
+          for (size_t r = 0; r < count; ++r) {
+            dst[r * stride] = src[r];
+          }
+        }
+      }
+    }
+    columnar_layout = false;
   }
   void MaterializeDictSlotToBytes(size_t vslot) {
     if (vslot >= varchar_dicts.size() || varchar_dicts[vslot] == nullptr) {

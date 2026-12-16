@@ -1722,8 +1722,30 @@ bool DecorrelateCorrelatedSumComparisons(Stmt* select, Txn& ctx) {
   if (select != nullptr) {
     CollectAliasesInUse(*select, &used);
   }
+  auto walk_where_subqueries = [&](auto&& self, Stmt* s, const StrSet& c,
+                                   Txn& tx) -> bool {
+    bool ch = false;
+    if (s != nullptr && s->WhereClause()) {
+      for (const Expr& conj : SplitConjuncts(s->WhereClause())) {
+        if (conj && Is(conj, TT::kQueryExp)) {
+          const auto& qe = conj->AsQueryExpression();
+          if (!qe.Exists() && !qe.Negated() &&
+              (qe.Mode() == QuantifierMode::kIn ||
+               (qe.Mode() == QuantifierMode::kAny && qe.Op() == BO::kEquals)) &&
+              qe.Query()) {
+            Stmt* sub = const_cast<Stmt*>(qe.Query().get());
+            ch |= self(self, sub, c, tx);
+            ch |= DecorrelateSumOne(sub, c, tx, &seq, &used);
+          }
+        }
+      }
+    }
+    return ch;
+  };
   return WalkCte(select, {}, false, false, ctx, [&](Stmt* s, auto& c, Txn& tx) {
-    return DecorrelateSumOne(s, c, tx, &seq, &used);
+    bool ch = walk_where_subqueries(walk_where_subqueries, s, c, tx);
+    ch |= DecorrelateSumOne(s, c, tx, &seq, &used);
+    return ch;
   });
 }
 bool RewriteCorrelatedPositiveCountToInSubquery(Stmt* select, Txn& ctx) {

@@ -583,7 +583,11 @@ size_t EstimatePlanMemoryBytes(  // NOLINT(misc-no-recursion)
       if (!agg->GroupKeys().empty() || needs_full_buf) {
         size_t est = EstimateStreamMemoryBytes(base, 64);
         if (needs_full_buf) {
-          est = std::max(est, EstimateStreamMemoryBytes(child, 32));
+          const size_t full_est = EstimateStreamMemoryBytes(child, 128);
+          est =
+              std::max(est, full_est > (std::numeric_limits<size_t>::max() / 4)
+                                ? std::numeric_limits<size_t>::max()
+                                : full_est * 4);
         } else if (agg->Having() != nullptr && child != nullptr &&
                    child->EmitRowCount() > 0) {
           // HAVING filters after building the full pre-HAVING group table.

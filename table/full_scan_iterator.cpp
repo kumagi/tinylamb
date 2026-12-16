@@ -1240,6 +1240,14 @@ size_t FullScanIterator::DecodeNextTypedBatch(TypedCellBatch* batch,
     if (!pos_.IsValid()) {
       break;
     }
+    if (batch->columnar_layout) {
+      batch->MaterializeColumnarToRowMajor(count);
+    }
+    for (size_t vs = 0; vs < batch->varchar_dicts.size(); ++vs) {
+      if (batch->varchar_dicts[vs] != nullptr) {
+        batch->MaterializeDictSlotToBytes(vs);
+      }
+    }
     // Lean proof: lean/TinylambOpt/VectorizedJoinAndPruning.lean
     //   (fast_readonly_row_page_filter_eq)
     if (!lock_rows_ && page_ != nullptr &&
@@ -1973,7 +1981,16 @@ bool EmitColumnarSlice(TypedCellBatch* batch, size_t count_offset, uint32_t r0,
                        const std::vector<size_t>& varchar_slots,
                        ColResolver&& resolve_col, Status* status) {
   const size_t stride = batch->stride;
-  std::memset(batch->nulls.data() + (count_offset * stride), 0, n * stride);
+  const bool use_columnar =
+      batch->prefer_columnar && (count_offset == 0 || batch->columnar_layout);
+  if (use_columnar) {
+    batch->columnar_layout = true;
+    if (batch->col_cells.size() < stride) {
+      batch->col_cells.resize(stride);
+    }
+  } else {
+    std::memset(batch->nulls.data() + (count_offset * stride), 0, n * stride);
+  }
   const auto row_of = [&](size_t i) noexcept -> size_t {
     if constexpr (Dense) {
       return r0 + i;
@@ -1985,6 +2002,29 @@ bool EmitColumnarSlice(TypedCellBatch* batch, size_t count_offset, uint32_t r0,
     const auto col = resolve_col(keep_slots[k]);
     const size_t vslot = varchar_slots[k];
     if (vslot == SIZE_MAX) {
+      if (use_columnar) {
+        auto& col_dst = batch->col_cells[k];
+        if (col_dst.size() < count_offset + n) {
+          col_dst.resize(count_offset + n);
+        }
+        int64_t* __restrict dst = col_dst.data() + count_offset;
+        if constexpr (Dense) {
+          col.MaterializeIntSlice(r0, n, dst);
+        } else {
+          const bool raw = col.HasRawIntCells();
+          if (raw) {
+            const int64_t* __restrict src = col.int_cells;
+            for (size_t i = 0; i < n; ++i) {
+              dst[i] = src[match_rows[i]];
+            }
+          } else {
+            for (size_t i = 0; i < n; ++i) {
+              dst[i] = col.IntAt(match_rows[i]);
+            }
+          }
+        }
+        continue;
+      }
       if constexpr (Dense) {
         if (stride == 1) {
           col.MaterializeIntSlice(r0, n, batch->cells.data() + count_offset);
@@ -2045,6 +2085,9 @@ bool FullScanIterator::EmitColumnarRowAt(TypedCellBatch* batch,
                                          size_t count_idx, uint32_t row,
                                          ColResolver&& resolve_col,
                                          PosFn&& pos_fn) {
+  if (batch->columnar_layout) {
+    batch->MaterializeColumnarToRowMajor(count_idx);
+  }
   const size_t stride = batch->stride, base = count_idx * stride;
   std::memset(batch->nulls.data() + base, 0, stride);
   for (size_t k = 0; k < typed_keep_slots_.size(); ++k) {

@@ -6434,7 +6434,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           sub->Distinct() ||
           (sub->GroupBy().size() == 1 && sub->GroupBy()[0] &&
            sub_out.expression->ToString() == sub->GroupBy()[0]->ToString());
-      if (!unique_out) {
+      const bool add_distinct = !unique_out && sub->GroupBy().empty() &&
+                                !sub->Having() &&
+                                !rd::ContainsAggregate(sub_out.expression);
+      if (!unique_out && !add_distinct) {
         continue;
       }
       string out_col = sub_out.name;
@@ -6445,9 +6448,84 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         continue;
       }
       vector<std::pair<string, shared_ptr<Table>>> sub_tables;
+      vector<std::pair<string, vector<string>>> sub_derived;
       bool sub_plain = true;
       for (const SelSrc& ss : sub->Sources()) {
-        if (ss.query || ss.unnest || ss.is_lateral || ss.table.empty()) {
+        if (ss.unnest || ss.is_lateral) {
+          sub_plain = false;
+          break;
+        }
+        if (ss.query) {
+          if (ss.alias.empty() || !ss.query->WithQueries().empty() ||
+              HasSetOps(*ss.query) ||
+              rd::ContainsQuery(ss.query->WhereClause()) ||
+              rd::ContainsQuery(ss.query->Having())) {
+            sub_plain = false;
+            break;
+          }
+          vector<string> dcols;
+          for (const NamedExpr& ne : ss.query->SelectList()) {
+            if (!ne.expression || IsStarColumn(ne.expression) ||
+                rd::ContainsQuery(ne.expression)) {
+              sub_plain = false;
+              break;
+            }
+            string cn = ne.name;
+            if (cn.empty() && ne.expression->Type() == TT::kColumnValue) {
+              cn = AsCol(ne.expression).name;
+            }
+            if (cn.empty()) {
+              sub_plain = false;
+              break;
+            }
+            dcols.push_back(std::move(cn));
+          }
+          if (!sub_plain) {
+            break;
+          }
+          // Ensure derived query itself only references its own base tables.
+          vector<std::pair<string, shared_ptr<Table>>> d_tables;
+          for (const SelSrc& ds : ss.query->Sources()) {
+            if (ds.query || ds.unnest || ds.is_lateral || ds.table.empty()) {
+              sub_plain = false;
+              break;
+            }
+            auto dt = ctx.GetTable(ds.table);
+            if (!dt.HasValue() || !dt.Value()) {
+              sub_plain = false;
+              break;
+            }
+            d_tables.emplace_back(ds.alias.empty() ? ds.table : ds.alias,
+                                  dt.MoveValue());
+          }
+          if (!sub_plain) {
+            break;
+          }
+          auto d_col_ok = [&](const CN& c) {
+            if (c.name == "*") {
+              return true;
+            }
+            return rg::any_of(d_tables, [&](const auto& kv) {
+              return (c.schema.empty() || EqCi(c.schema, kv.first)) &&
+                     kv.second->GetSchema().Offset(CN("", c.name)) >= 0;
+            });
+          };
+          auto d_expr_ok = [&](const Expr& e) {
+            return !e || rg::all_of(e->TouchedColumns(), d_col_ok);
+          };
+          if (!d_expr_ok(ss.query->WhereClause()) ||
+              !d_expr_ok(ss.query->Having()) ||
+              !rg::all_of(ss.query->GroupBy(), d_expr_ok) ||
+              !rg::all_of(ss.query->SelectList(), [&](const NamedExpr& ne) {
+                return d_expr_ok(ne.expression);
+              })) {
+            sub_plain = false;
+            break;
+          }
+          sub_derived.emplace_back(ss.alias, std::move(dcols));
+          continue;
+        }
+        if (ss.table.empty()) {
           sub_plain = false;
           break;
         }
@@ -6466,11 +6544,20 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         if (c.name == "*") {
           return true;
         }
-        return rg::any_of(sub_tables, [&](const auto& kv) {
+        if (rg::any_of(sub_tables, [&](const auto& kv) {
+              if (!c.schema.empty() && !EqCi(c.schema, kv.first)) {
+                return false;
+              }
+              return kv.second->GetSchema().Offset(CN("", c.name)) >= 0;
+            })) {
+          return true;
+        }
+        return rg::any_of(sub_derived, [&](const auto& kv) {
           if (!c.schema.empty() && !EqCi(c.schema, kv.first)) {
             return false;
           }
-          return kv.second->GetSchema().Offset(CN("", c.name)) >= 0;
+          return rg::any_of(
+              kv.second, [&](const string& col) { return EqCi(col, c.name); });
         });
       };
       const auto expr_uncorrelated = [&](const Expr& e) {
@@ -6533,6 +6620,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           "__tinylamb_in_sub_" + to_string(added_sources.size());
       const string out_alias = "__in_k";
       auto sub_copy = make_shared<SelStmt>(*sub);
+      if (add_distinct) {
+        sub_copy->SetDistinct(true);
+      }
       vector<NamedExpr> sub_sel = sub_copy->SelectList();
       sub_sel[0].name = out_alias;
       sub_copy->SetSelectList(std::move(sub_sel));

@@ -728,6 +728,8 @@ class PipelineJoinHashIndex {
               size_t row_index);
   Status BuildInt64Parallel(const std::vector<Row>& rows, slot_t key_col,
                             size_t dop, RuntimeFilterBuilder* rf_builder);
+  Status BuildInt64Parallel(const DataChunk& chunk, slot_t key_col, size_t dop,
+                            RuntimeFilterBuilder* rf_builder);
   [[nodiscard]] size_t Find(uint64_t hash, int64_t int_key,
                             std::string_view byte_key) const;
   [[nodiscard]] size_t ChainNext(size_t entry) const;
@@ -871,6 +873,12 @@ struct OocHashJoinContext {
   std::unique_ptr<QueryMemoryGrant::LocalBatchCache> resident_grant_cache;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> semi_domain_guard;
   std::optional<QueryMemoryGrant::LocalBatchCache> semi_domain_grant_cache;
+  mutable std::mutex materialize_mu;
+  [[nodiscard]] size_t BuildRowCount() const noexcept {
+    return (!build_rows.empty() || !build_chunk.has_value())
+               ? build_rows.size()
+               : build_chunk->Size();
+  }
   void ReleaseResidentMemory() noexcept;
 };
 
@@ -943,6 +951,7 @@ class OocHashBuildSink final : public PipelineSink {
   struct alignas(64) WorkerState {
     std::vector<Row> build_rows;
     std::vector<RowPosition> build_positions;
+    std::optional<DataChunk> build_chunk;
     std::vector<uint8_t> build_key_ci;
     uint64_t build_total_rows{0};
     uint64_t total_build_bytes{0};
@@ -950,6 +959,8 @@ class OocHashBuildSink final : public PipelineSink {
     uint64_t semi_build_rows_kept{0};
     uint64_t semi_duplicate_keys_pruned{0};
     bool build_has_null_key{false};
+    bool columnar_mode{false};
+    bool columnar_disabled{false};
     size_t budget_bytes{0};
     size_t refill_bytes{0};
     size_t mem_bytes{0};

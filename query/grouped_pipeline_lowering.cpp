@@ -1168,6 +1168,22 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   constexpr size_t kMax = std::numeric_limits<size_t>::max();
   size_t est =
       rows > kMax / kBytesPerCell / cols ? kMax : rows * cols * kBytesPerCell;
+  const bool has_distinct_or_collection =
+      std::ranges::any_of(prep->agg_exprs, [](const Expr& e) {
+        if (!e || e->Type() != TypeTag::kAggregateExp) {
+          return false;
+        }
+        const auto& ae = e->AsAggregateExpression();
+        return ae.Distinct() || ae.NeedsGroupContext();
+      });
+  if (has_distinct_or_collection) {
+    // DISTINCT/collection aggregates retain per-group sets across parallel
+    // workers; size headroom against AccessRowCount/2 so join underestimation
+    // does not force unnecessary disk spills when memory is available.
+    const size_t acc_rows = std::max(rows, core_plan->AccessRowCount() / 2);
+    const size_t dist_est = acc_rows > kMax / 128 ? kMax : acc_rows * 128;
+    est = std::max(est, dist_est);
+  }
   // EmitRowCount()==0 also means unknown cardinality; keep a 64 MiB floor.
   est = std::max<size_t>(est, size_t{raw_rows == 0 ? 64U : 4U} << 20U);
   const size_t min_grant = std::clamp<size_t>(cols, 64, 256) << 10U;
