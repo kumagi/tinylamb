@@ -1006,7 +1006,13 @@ bool StatisticalAggregateOnlyRelational(const Expr& e) {
              t == TT::kWindowFunctionExp) {
     return false;
   } else if (t == TT::kFunctionCallExp) {
-    return !NeedsRelationalEvaluation(e);
+    const auto& fn = AsFn(e);
+    if (fn.FuncName() == "__value_table_value") {
+      return !NeedsRelationalEvaluation(e);
+    }
+    if (NeedsRelationalEvaluation(FunctionCallExp(fn.FuncName(), {}))) {
+      return false;
+    }
   } else if (t == TT::kColumnValue) {
     const CN& c = AsCol(e);
     return c.name != "*" && c.schema.find('.') == kNpos &&
@@ -7307,12 +7313,19 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         ReadGroupedRoute(force_cascades_grouped_route_) ==
             GroupedRoute::kRelational &&
         !OocGroupedPipelinePressureActive(false);
+    const bool has_wrapped_scalar_agg =
+        select_has_agg && sel.GroupBy().empty() &&
+        rg::any_of(sel.SelectList(), [](const NamedExpr& i) {
+          return i.expression && i.expression->Type() != TT::kAggregateExp &&
+                 rd::ContainsAggregate(i.expression);
+        });
     const bool single_table_grouped_pipeline =
         !GroupedPipelineDisabled() &&
         (!grouped_route_rel_only ||
          OocGroupedPipelinePressureActive(force_cascades_grouped_route_)) &&
-        sel.Sources().size() == 1 && !sel.GroupBy().empty() &&
-        !sel.AsStruct() && !sel.IsGroupByAll() &&
+        sel.Sources().size() == 1 &&
+        (!sel.GroupBy().empty() || has_wrapped_scalar_agg) && !sel.AsStruct() &&
+        !sel.IsGroupByAll() &&
         SingleTableSupportsDefaultGroupedPipeline(sel, ctx,
                                                   /*check_order_by=*/true,
                                                   &derived_plans);
