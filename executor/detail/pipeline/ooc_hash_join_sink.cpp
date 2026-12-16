@@ -585,11 +585,15 @@ bool CanProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
   const bool build_only_outer = allow_build_outer &&
                                 KeepBuildUnmatched(jc.spec) &&
                                 !KeepProbeUnmatched(jc.spec);
+  const bool is_anti =
+      !jc.spec.build_left &&
+      (kind == JoinKind::kAnti ||
+       (kind == JoinKind::kNullAwareAnti && !jc.build_has_null_key));
   if (!jc.build_chunk.has_value() || jc.build_chunk->Empty() ||
       jc.build_chunk->HasSelection() || jc.key_mode != KeyMode::kInt64 ||
       jc.any_null_safe || jc.spec.residual_predicate != nullptr ||
       (!build_only_outer &&
-       ((kind != JoinKind::kInner && kind != JoinKind::kSemi) ||
+       ((kind != JoinKind::kInner && kind != JoinKind::kSemi && !is_anti) ||
         KeepBuildUnmatched(jc.spec) || KeepProbeUnmatched(jc.spec))) ||
       probe_cols.size() != 1 || probe_cols[0] >= probe_chunk.ColumnCount() ||
       probe_chunk.HasSelection() ||
@@ -615,7 +619,7 @@ bool CanProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
     }
     return true;
   };
-  if (kind == JoinKind::kSemi) {
+  if (kind == JoinKind::kSemi || is_anti) {
     return out_chunk.ColumnCount() == probe_chunk.ColumnCount() &&
            cols_match(0, probe_chunk);
   }
@@ -655,6 +659,9 @@ void ProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
   const auto& nulls = key_col.NullBitmap();
   const bool has_nulls = !nulls.empty();
   const bool is_semi = (jc.spec.kind == JoinKind::kSemi);
+  const bool is_anti = (jc.spec.kind == JoinKind::kAnti ||
+                        jc.spec.kind == JoinKind::kNullAwareAnti);
+  const bool is_null_aware_anti = (jc.spec.kind == JoinKind::kNullAwareAnti);
   const bool prefetch = (slots.mask >= 4095U);
   uint64_t actual_probe = 0, df_probe = 0, df_null_rej = 0, df_rej = 0;
 
@@ -674,6 +681,25 @@ void ProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
       const size_t nw = r >> 6;
       const bool is_null = has_nulls && nw < nulls.size() &&
                            ((nulls[nw] >> (r & 63U)) & 1U) != 0U;
+      if (is_anti) {
+        if (is_null) {
+          if (!is_null_aware_anti) {
+            psel->push_back(static_cast<uint32_t>(r));
+          }
+          ++(*rcur);
+          continue;
+        }
+        const int64_t k = keys[r];
+        size_t bucket = static_cast<size_t>(HashInt64Key(k)) & slots.mask;
+        while (slots.heads[bucket] != kNil && slots.keys[bucket] != k) {
+          bucket = (bucket + 1) & slots.mask;
+        }
+        if (slots.heads[bucket] == kNil) {
+          psel->push_back(static_cast<uint32_t>(r));
+        }
+        ++(*rcur);
+        continue;
+      }
       if (check_rf) {
         ++df_probe;
         if (is_null || rf->Reject(keys[r])) {
@@ -727,7 +753,7 @@ void ProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
         }
       }
     }
-    if (is_semi) {
+    if (is_semi || is_anti) {
       out->AppendGather(probe_chunk, psel->data(), emitted);
     } else {
       const bool bl = jc.spec.build_left;
