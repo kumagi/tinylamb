@@ -1600,6 +1600,351 @@ bool CteBodyTakesRestriction(Stmt& body, vector<Stmt*>* targets,
 }
 }  // namespace
 
+bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer) {
+  if ((outer == nullptr) || outer->WithQueries().empty() ||
+      !outer->WhereClause()) {
+    return false;
+  }
+  StrSet all_cte_names;
+  for (const auto& [n, _] : outer->WithQueries()) {
+    all_cte_names.insert(n);
+  }
+  std::unordered_map<Str, size_t> total_refs;
+  CountCteReferencesInStatement(*outer, all_cte_names, &total_refs);
+  const auto where_conjuncts = SplitConjuncts(outer->WhereClause());
+  if (where_conjuncts.empty()) {
+    return false;
+  }
+
+  auto extract_col_const_cmp = [&](const Expr& conj, const Str& alias_lower,
+                                   bool allow_unqualified, Str* col_lower,
+                                   BO* op_out, Value* val_out) -> bool {
+    if (!conj || conj->Type() != TT::kBinaryExp) {
+      return false;
+    }
+    const auto& bin = conj->AsBinaryExpression();
+    const BO bop = bin.Op();
+    if (bop != BO::kEquals && bop != BO::kNotEquals && bop != BO::kLessThan &&
+        bop != BO::kLessThanEquals && bop != BO::kGreaterThan &&
+        bop != BO::kGreaterThanEquals) {
+      return false;
+    }
+    const Expr lhs = FoldSimpleIntArith(bin.Left());
+    const Expr rhs = FoldSimpleIntArith(bin.Right());
+    auto try_side = [&](const Expr& c_expr, const Expr& v_expr,
+                        BO eff_op) -> bool {
+      if (!IsCol(c_expr) || !v_expr || v_expr->Type() != TT::kConstantValue) {
+        return false;
+      }
+      const auto& col = Col(c_expr);
+      const Str sc = Low(col.schema);
+      if (sc.empty()) {
+        if (!allow_unqualified) {
+          return false;
+        }
+      } else if (sc != alias_lower) {
+        return false;
+      }
+      const Value& v = v_expr->AsConstantValue().GetValue();
+      if (v.IsNull() || v.IsUnsigned() || v.IsCaseInsensitive() ||
+          (v.type != VT::kInt64 && v.type != VT::kVarChar &&
+           v.type != VT::kDate)) {
+        return false;
+      }
+      *col_lower = Low(col.name);
+      *op_out = eff_op;
+      *val_out = v;
+      return true;
+    };
+    if (try_side(lhs, rhs, bop)) {
+      return true;
+    }
+    if (const auto flipped = FlipComparisonOp(bop, /*allow_neq=*/true)) {
+      return try_side(rhs, lhs, *flipped);
+    }
+    return false;
+  };
+
+  vector<Str> candidates;
+  for (const auto& [n, b] : outer->WithQueries()) {
+    if (!outer->IsRecursiveWith(n) && b && !b->UnionAll().empty() &&
+        !n.starts_with("__tpcds_pivcte_")) {
+      candidates.push_back(n);
+    }
+  }
+  rg::sort(candidates);
+
+  bool changed = false;
+  vector<Str> removed_ctes;
+  auto srcs = outer->Sources();
+  const bool allow_unqualified = (srcs.size() == 1);
+
+  for (const Str& cte_name : candidates) {
+    const auto it = outer->WithQueries().find(cte_name);
+    if (it == outer->WithQueries().end() || !it->second) {
+      continue;
+    }
+    const Stmt& root = *it->second;
+    if (root.UnionAll().empty() || root.UnionDistinct() || root.UnionByName() ||
+        !root.WithQueries().empty() || root.HasLimit() || root.Offset() != 0 ||
+        root.Distinct() || root.HasDistinctOn() || !root.OrderBy().empty() ||
+        root.Qualify() ||
+        (root.GetSetOperationTree() && root.GetSetOperationTree()->grouped)) {
+      continue;
+    }
+    bool pure_union_all = true;
+    for (size_t b = 0; b < root.UnionAll().size(); ++b) {
+      const auto m = root.MatchFor(b);
+      if (!root.UnionAll()[b] ||
+          (b < root.SetOperationKinds().size() &&
+           root.SetOperationKinds()[b] != SetOperationKind::kUnionAll) ||
+          m.by_name || m.corresponding || !m.columns.empty()) {
+        pure_union_all = false;
+        break;
+      }
+    }
+    if (!pure_union_all) {
+      continue;
+    }
+
+    vector<Stmt> branches;
+    branches.reserve(1 + root.UnionAll().size());
+    branches.push_back(root);
+    branches.front().ClearUnionAll();
+    for (const auto& ub : root.UnionAll()) {
+      branches.push_back(*ub);
+    }
+
+    const size_t ncols = branches.front().SelectList().size();
+    if (ncols == 0) {
+      continue;
+    }
+    bool branches_ok = true;
+    for (const Stmt& br : branches) {
+      if (br.SelectList().size() != ncols || !br.WithQueries().empty() ||
+          br.HasLimit() || br.Offset() != 0 || br.Distinct() ||
+          br.HasDistinctOn() || br.Qualify() || !br.UnionAll().empty() ||
+          br.GetSetOperationTree() ||
+          rd::StatementContainsVolatileFunction(br)) {
+        branches_ok = false;
+        break;
+      }
+      bool has_sq = false;
+      VisitStatementClauses(br, [&](const Expr& e) {
+        has_sq = has_sq || ContainsQueryExpression(e);
+      });
+      if (has_sq) {
+        branches_ok = false;
+        break;
+      }
+      std::unordered_map<Str, size_t> brefs;
+      CountCteReferencesInStatement(br, all_cte_names, &brefs);
+      if (rg::any_of(brefs, [](const auto& kv) { return kv.second > 0; })) {
+        branches_ok = false;
+        break;
+      }
+    }
+    if (!branches_ok) {
+      continue;
+    }
+
+    vector<Str> out_names;
+    out_names.reserve(ncols);
+    std::unordered_map<Str, size_t> name_counts;
+    for (const auto& item : branches.front().SelectList()) {
+      Str ln = Low(item.name);
+      ++name_counts[ln];
+      out_names.push_back(std::move(ln));
+    }
+
+    std::unordered_map<Str, vector<Value>> disc_cols;
+    for (size_t ci = 0; ci < ncols; ++ci) {
+      if (out_names[ci].empty() || name_counts[out_names[ci]] != 1) {
+        continue;
+      }
+      vector<Value> vals;
+      vals.reserve(branches.size());
+      bool all_const = true;
+      VT expected_vt = VT::kNull;
+      for (const Stmt& br : branches) {
+        const Expr& e = br.SelectList()[ci].expression;
+        if (!e || e->Type() != TT::kConstantValue) {
+          all_const = false;
+          break;
+        }
+        const Value& v = e->AsConstantValue().GetValue();
+        if (v.IsNull() || v.IsUnsigned() || v.IsCaseInsensitive() ||
+            (v.type != VT::kVarChar && v.type != VT::kInt64)) {
+          all_const = false;
+          break;
+        }
+        if (vals.empty()) {
+          expected_vt = v.type;
+        } else if (v.type != expected_vt) {
+          all_const = false;
+          break;
+        }
+        vals.push_back(v);
+      }
+      if (all_const) {
+        disc_cols.emplace(out_names[ci], std::move(vals));
+      }
+    }
+    if (disc_cols.empty()) {
+      continue;
+    }
+
+    vector<size_t> site_indices;
+    StrSet site_aliases;
+    bool sites_ok = true;
+    for (size_t i = 0; i < srcs.size(); ++i) {
+      const auto& s = srcs[i];
+      if (!s.query && !s.unnest && s.table == cte_name) {
+        if (!IsPlainDerivedSlot(s) || (i > 0 && !IsInnerOrCross(s.join_type))) {
+          sites_ok = false;
+          break;
+        }
+        const Str eff = s.alias.empty() ? cte_name : s.alias;
+        if (!site_aliases.insert(Low(eff)).second) {
+          sites_ok = false;
+          break;
+        }
+        if (!s.alias.empty() && s.alias != cte_name &&
+            StatementQualifiesName(*outer, cte_name)) {
+          sites_ok = false;
+          break;
+        }
+        site_indices.push_back(i);
+      }
+    }
+    if (!sites_ok || site_indices.empty() ||
+        site_indices.size() != total_refs[cte_name]) {
+      continue;
+    }
+
+    vector<size_t> chosen_branch;
+    chosen_branch.reserve(site_indices.size());
+    bool all_matched = true;
+    for (size_t idx : site_indices) {
+      const auto& s = srcs[idx];
+      const Str alias_lower = Low(s.alias.empty() ? cte_name : s.alias);
+      vector<bool> alive(branches.size(), true);
+      for (const Expr& conj : where_conjuncts) {
+        Str col_lower;
+        BO bop = BO::kEquals;
+        Value val;
+        if (!extract_col_const_cmp(conj, alias_lower, allow_unqualified,
+                                   &col_lower, &bop, &val) ||
+            bop != BO::kEquals) {
+          continue;
+        }
+        const auto dit = disc_cols.find(col_lower);
+        if (dit == disc_cols.end()) {
+          continue;
+        }
+        for (size_t bi = 0; bi < branches.size(); ++bi) {
+          if (dit->second[bi].type != val.type || !(dit->second[bi] == val)) {
+            alive[bi] = false;
+          }
+        }
+      }
+      size_t match_count = 0;
+      size_t match_idx = 0;
+      for (size_t bi = 0; bi < branches.size(); ++bi) {
+        if (alive[bi]) {
+          ++match_count;
+          match_idx = bi;
+        }
+      }
+      if (match_count != 1) {
+        all_matched = false;
+        break;
+      }
+      chosen_branch.push_back(match_idx);
+    }
+    if (!all_matched) {
+      continue;
+    }
+
+    for (size_t si = 0; si < site_indices.size(); ++si) {
+      const size_t idx = site_indices[si];
+      const size_t bi = chosen_branch[si];
+      const Str eff = srcs[idx].alias.empty() ? cte_name : srcs[idx].alias;
+      const Str alias_lower = Low(eff);
+      auto spec = make_shared<Stmt>(branches[bi]);
+      // UNION ALL output column names always come from branch 0.
+      if (bi != 0) {
+        auto sl = spec->SelectList();
+        for (size_t ci = 0; ci < ncols; ++ci) {
+          sl[ci].name = branches.front().SelectList()[ci].name;
+        }
+        spec->SetSelectList(std::move(sl));
+      }
+      // Push site-local constant comparisons on GROUP BY key columns into the
+      // specialized branch's WHERE clause.
+      if (!spec->GroupBy().empty() && !spec->IsGroupByAll() &&
+          !spec->IsGroupAll() && !rd::HasWindowFunctions(*spec)) {
+        std::unordered_map<Str, Expr> pushable_cols;
+        for (size_t ci = 0; ci < ncols; ++ci) {
+          if (out_names[ci].empty() || name_counts[out_names[ci]] != 1 ||
+              disc_cols.contains(out_names[ci])) {
+            continue;
+          }
+          const Expr& se = spec->SelectList()[ci].expression;
+          if (!IsCol(se)) {
+            continue;
+          }
+          const auto& sc = Col(se);
+          const bool in_gb = rg::any_of(spec->GroupBy(), [&](const Expr& g) {
+            return IsCol(g) && Low(Col(g).name) == Low(sc.name) &&
+                   Low(Col(g).schema) == Low(sc.schema);
+          });
+          if (in_gb) {
+            pushable_cols.emplace(out_names[ci], se);
+          }
+        }
+        if (!pushable_cols.empty()) {
+          Expr extra_where = spec->WhereClause();
+          for (const Expr& conj : where_conjuncts) {
+            Str col_lower;
+            BO bop = BO::kEquals;
+            Value val;
+            if (!extract_col_const_cmp(conj, alias_lower, allow_unqualified,
+                                       &col_lower, &bop, &val)) {
+              continue;
+            }
+            const auto pit = pushable_cols.find(col_lower);
+            if (pit == pushable_cols.end()) {
+              continue;
+            }
+            Expr pushed = BinExp(pit->second, bop, ConstantValueExp(val));
+            extra_where = extra_where ? BinExp(std::move(extra_where), BO::kAnd,
+                                               std::move(pushed))
+                                      : std::move(pushed);
+          }
+          if (extra_where.get() != spec->WhereClause().get()) {
+            spec->SetWhereClause(std::move(extra_where));
+          }
+        }
+      }
+      srcs[idx].query = std::move(spec);
+      srcs[idx].alias = eff;
+      srcs[idx].table.clear();
+    }
+    removed_ctes.push_back(cte_name);
+    changed = true;
+  }
+
+  if (!changed) {
+    return false;
+  }
+  outer->SetSources(std::move(srcs));
+  for (const Str& n : removed_ctes) {
+    outer->RemoveWithQuery(n);
+  }
+  return true;
+}
+
 size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx) {
   if ((outer == nullptr) || outer->WithQueries().empty()) {
     return 0;

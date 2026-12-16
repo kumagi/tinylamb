@@ -2385,5 +2385,87 @@ TEST_F(SelectRewritesTest,
   EXPECT_EQ(trap_where.find("items.price <="), std::string::npos) << trap_where;
 }
 
+TEST_F(SelectRewritesTest,
+       SpecializeDiscriminatedUnionAllCtesPrunesBranchesAndPushesGroupKeys) {
+  auto exec_stmt = [&](const std::string& q) {
+    auto r = engine_->Execute(*ctx_, q);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError() << " for " << q;
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess) << q;
+  };
+  exec_stmt("CREATE TABLE sales_a (k INT64, yr INT64, amt INT64);");
+  exec_stmt("CREATE TABLE sales_b (k INT64, yr INT64, amt INT64);");
+  exec_stmt(
+      "INSERT INTO sales_a VALUES (1, 2001, 10), (1, 2002, 25), (2, 2001, 5);");
+  exec_stmt(
+      "INSERT INTO sales_b VALUES (1, 2001, 20), (1, 2002, 60), (2, 2002, 9);");
+
+  const std::string sql =
+      "WITH totals AS ("
+      "  SELECT k AS cid, yr AS dyear, SUM(amt) AS tot, 'a' AS kind "
+      "  FROM sales_a GROUP BY k, yr "
+      "  UNION ALL "
+      "  SELECT k, yr, SUM(amt), 'b' "
+      "  FROM sales_b GROUP BY k, yr"
+      ") "
+      "SELECT a1.cid, a2.tot, b2.tot "
+      "FROM totals AS a1, totals AS a2, totals AS b2 "
+      "WHERE a1.cid = a2.cid AND a1.cid = b2.cid "
+      "  AND a1.kind = 'a' AND a2.kind = 'a' AND b2.kind = 'b' "
+      "  AND a1.dyear = 2001 AND a2.dyear = 2001 + 1 AND b2.dyear = 2001 + 1 "
+      "ORDER BY a1.cid";
+
+  auto stmt = ParseSelect(sql);
+  ASSERT_NE(stmt, nullptr);
+  EXPECT_TRUE(SpecializeDiscriminatedUnionAllCtes(stmt.get()));
+  EXPECT_TRUE(stmt->WithQueries().empty());
+  ASSERT_EQ(stmt->Sources().size(), 3U);
+  for (const auto& src : stmt->Sources()) {
+    ASSERT_NE(src.query, nullptr);
+    EXPECT_TRUE(src.query->UnionAll().empty());
+    ASSERT_NE(src.query->WhereClause(), nullptr);
+  }
+  EXPECT_EQ(stmt->Sources()[2].query->SelectList()[0].name, "cid");
+
+  auto exec_rows = [&](bool force_rel) {
+    SqlEngine eng(*db_);
+    eng.SetForceRelationalFallback(force_rel);
+    auto r = eng.Execute(*ctx_, sql);
+    EXPECT_TRUE(r.HasValue()) << eng.LastError();
+    std::vector<Row> rows;
+    if (r.HasValue()) {
+      Row row;
+      while (r.Value().Next(&row)) {
+        rows.push_back(std::move(row));
+        row = Row();
+      }
+      EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess);
+    }
+    return rows;
+  };
+  const auto canonical = exec_rows(false);
+  const auto relational = exec_rows(true);
+  EXPECT_EQ(canonical, relational);
+  ASSERT_EQ(canonical.size(), 1U);
+  EXPECT_EQ(canonical[0][0], Value(int64_t{1}));
+  EXPECT_EQ(canonical[0][1], Value(int64_t{25}));
+  EXPECT_EQ(canonical[0][2], Value(int64_t{60}));
+
+  // Guard: if any site lacks a unique discriminator match, do not rewrite.
+  auto unpruned = ParseSelect(
+      "WITH totals AS ("
+      "  SELECT k AS cid, yr AS dyear, SUM(amt) AS tot, 'a' AS kind "
+      "  FROM sales_a GROUP BY k, yr "
+      "  UNION ALL "
+      "  SELECT k, yr, SUM(amt), 'b' "
+      "  FROM sales_b GROUP BY k, yr"
+      ") "
+      "SELECT t1.cid, t2.cid FROM totals AS t1, totals AS t2 "
+      "WHERE t1.cid = t2.cid AND t1.kind = 'a'");
+  ASSERT_NE(unpruned, nullptr);
+  EXPECT_FALSE(SpecializeDiscriminatedUnionAllCtes(unpruned.get()));
+  EXPECT_FALSE(unpruned->WithQueries().empty());
+}
+
 }  // namespace
 }  // namespace tinylamb

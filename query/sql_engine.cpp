@@ -5664,6 +5664,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   if ((features & SF::kHasWith) != 0U) {
     (void)InlineSingleUseGroupedCtes(&sel, ctx);
     (void)InlineSingleUseCtes(&sel);
+    (void)SpecializeDiscriminatedUnionAllCtes(&sel);
     features = ComputeStatementFeatures(sel);
   }
   if (((features & SF::kHasDerivedSource) != 0U) &&
