@@ -5,7 +5,14 @@
 #include <array>
 #include <bit>
 #include <limits>
+#include <type_traits>
 #include <utility>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
@@ -199,10 +206,498 @@ void FilterIndices(size_t n, bool first_pred, std::vector<uint32_t>* sel,
   sel->resize(write);
 }
 
+template <typename T>
+bool TrySimdFilterFirstNonNull(size_t n, const T* __restrict data,
+                               BinaryOperation op, T rhs,
+                               std::vector<uint32_t>* sel) {
+  (void)n;
+  (void)data;
+  (void)op;
+  (void)rhs;
+  (void)sel;
+#if defined(__AVX2__)
+  if constexpr (std::is_same_v<T, int64_t>) {
+    sel->resize(n);
+    uint32_t* __restrict out = sel->data();
+    size_t out_n = 0;
+    const __m256i vrhs = _mm256_set1_epi64x(rhs);
+    size_t i = 0;
+    auto emit_mask = [&](uint32_t m, size_t base) {
+      if (m == 0U) {
+        return;
+      }
+      if (m == 0xFU) {
+        const auto b = static_cast<uint32_t>(base);
+        out[out_n++] = b;
+        out[out_n++] = b + 1U;
+        out[out_n++] = b + 2U;
+        out[out_n++] = b + 3U;
+        return;
+      }
+      while (m != 0U) {
+        out[out_n++] = static_cast<uint32_t>(base + std::countr_zero(m));
+        m &= (m - 1U);
+      }
+    };
+    auto loop = [&](auto cmp_fn, auto scalar_fn) {
+      for (; i + 4 <= n; i += 4) {
+        const __m256i v =
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
+        const __m256i c = cmp_fn(v, vrhs);
+        const auto m =
+            static_cast<uint32_t>(_mm256_movemask_pd(_mm256_castsi256_pd(c)));
+        emit_mask(m, i);
+      }
+      for (; i < n; ++i) {
+        if (scalar_fn(data[i])) {
+          out[out_n++] = static_cast<uint32_t>(i);
+        }
+      }
+      sel->resize(out_n);
+    };
+    switch (op) {
+      case BO::kEquals:
+        loop([](__m256i a, __m256i b) { return _mm256_cmpeq_epi64(a, b); },
+             [rhs](int64_t x) noexcept { return x == rhs; });
+        return true;
+      case BO::kNotEquals:
+        loop(
+            [](__m256i a, __m256i b) {
+              return _mm256_xor_si256(_mm256_cmpeq_epi64(a, b),
+                                      _mm256_set1_epi64x(-1));
+            },
+            [rhs](int64_t x) noexcept { return x != rhs; });
+        return true;
+      case BO::kGreaterThan:
+        loop([](__m256i a, __m256i b) { return _mm256_cmpgt_epi64(a, b); },
+             [rhs](int64_t x) noexcept { return x > rhs; });
+        return true;
+      case BO::kLessThan:
+        loop([](__m256i a, __m256i b) { return _mm256_cmpgt_epi64(b, a); },
+             [rhs](int64_t x) noexcept { return x < rhs; });
+        return true;
+      case BO::kGreaterThanEquals:
+        loop(
+            [](__m256i a, __m256i b) {
+              return _mm256_xor_si256(_mm256_cmpgt_epi64(b, a),
+                                      _mm256_set1_epi64x(-1));
+            },
+            [rhs](int64_t x) noexcept { return x >= rhs; });
+        return true;
+      case BO::kLessThanEquals:
+        loop(
+            [](__m256i a, __m256i b) {
+              return _mm256_xor_si256(_mm256_cmpgt_epi64(a, b),
+                                      _mm256_set1_epi64x(-1));
+            },
+            [rhs](int64_t x) noexcept { return x <= rhs; });
+        return true;
+      default:
+        return false;
+    }
+  } else if constexpr (std::is_same_v<T, double>) {
+    sel->resize(n);
+    uint32_t* __restrict out = sel->data();
+    size_t out_n = 0;
+    const __m256d vrhs = _mm256_set1_pd(rhs);
+    size_t i = 0;
+    auto loop = [&]<int Imm>(auto scalar_fn) {
+      for (; i + 4 <= n; i += 4) {
+        const __m256d v = _mm256_loadu_pd(data + i);
+        const __m256d c = _mm256_cmp_pd(v, vrhs, Imm);
+        auto m = static_cast<uint32_t>(_mm256_movemask_pd(c));
+        while (m != 0U) {
+          out[out_n++] = static_cast<uint32_t>(i + std::countr_zero(m));
+          m &= (m - 1U);
+        }
+      }
+      for (; i < n; ++i) {
+        if (scalar_fn(data[i])) {
+          out[out_n++] = static_cast<uint32_t>(i);
+        }
+      }
+      sel->resize(out_n);
+    };
+    switch (op) {
+      case BO::kEquals:
+        loop.template operator()<_CMP_EQ_OQ>(
+            [rhs](double x) noexcept { return x == rhs; });
+        return true;
+      case BO::kNotEquals:
+        loop.template operator()<_CMP_NEQ_UQ>(
+            [rhs](double x) noexcept { return x != rhs; });
+        return true;
+      case BO::kLessThan:
+        loop.template operator()<_CMP_LT_OQ>(
+            [rhs](double x) noexcept { return x < rhs; });
+        return true;
+      case BO::kLessThanEquals:
+        loop.template operator()<_CMP_LE_OQ>(
+            [rhs](double x) noexcept { return x <= rhs; });
+        return true;
+      case BO::kGreaterThan:
+        loop.template operator()<_CMP_GT_OQ>(
+            [rhs](double x) noexcept { return x > rhs; });
+        return true;
+      case BO::kGreaterThanEquals:
+        loop.template operator()<_CMP_GE_OQ>(
+            [rhs](double x) noexcept { return x >= rhs; });
+        return true;
+      default:
+        return false;
+    }
+  } else if constexpr (std::is_same_v<T, uint8_t>) {
+    sel->resize(n);
+    uint32_t* __restrict out = sel->data();
+    size_t out_n = 0;
+    const __m256i bias = _mm256_set1_epi8(static_cast<char>(0x80));
+    const __m256i vrhs =
+        _mm256_xor_si256(_mm256_set1_epi8(static_cast<char>(rhs)), bias);
+    const __m256i all1 = _mm256_set1_epi8(-1);
+    size_t i = 0;
+    auto loop = [&](auto cmp_fn, auto scalar_fn) {
+      for (; i + 32 <= n; i += 32) {
+        const __m256i v = _mm256_xor_si256(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i)),
+            bias);
+        auto m = static_cast<uint32_t>(_mm256_movemask_epi8(cmp_fn(v, vrhs)));
+        while (m != 0U) {
+          out[out_n++] = static_cast<uint32_t>(i + std::countr_zero(m));
+          m &= (m - 1U);
+        }
+      }
+      for (; i < n; ++i) {
+        if (scalar_fn(data[i])) {
+          out[out_n++] = static_cast<uint32_t>(i);
+        }
+      }
+      sel->resize(out_n);
+    };
+    switch (op) {
+      case BO::kEquals:
+        loop([](__m256i a, __m256i b) { return _mm256_cmpeq_epi8(a, b); },
+             [rhs](uint8_t x) noexcept { return x == rhs; });
+        return true;
+      case BO::kNotEquals:
+        loop(
+            [all1](__m256i a, __m256i b) {
+              return _mm256_xor_si256(_mm256_cmpeq_epi8(a, b), all1);
+            },
+            [rhs](uint8_t x) noexcept { return x != rhs; });
+        return true;
+      case BO::kGreaterThan:
+        loop([](__m256i a, __m256i b) { return _mm256_cmpgt_epi8(a, b); },
+             [rhs](uint8_t x) noexcept { return x > rhs; });
+        return true;
+      case BO::kLessThan:
+        loop([](__m256i a, __m256i b) { return _mm256_cmpgt_epi8(b, a); },
+             [rhs](uint8_t x) noexcept { return x < rhs; });
+        return true;
+      case BO::kGreaterThanEquals:
+        loop(
+            [all1](__m256i a, __m256i b) {
+              return _mm256_xor_si256(_mm256_cmpgt_epi8(b, a), all1);
+            },
+            [rhs](uint8_t x) noexcept { return x >= rhs; });
+        return true;
+      case BO::kLessThanEquals:
+        loop(
+            [all1](__m256i a, __m256i b) {
+              return _mm256_xor_si256(_mm256_cmpgt_epi8(a, b), all1);
+            },
+            [rhs](uint8_t x) noexcept { return x <= rhs; });
+        return true;
+      default:
+        return false;
+    }
+  } else if constexpr (std::is_same_v<T, uint16_t>) {
+    sel->resize(n);
+    uint32_t* __restrict out = sel->data();
+    size_t out_n = 0;
+    const __m256i bias = _mm256_set1_epi16(static_cast<short>(0x8000));
+    const __m256i vrhs =
+        _mm256_xor_si256(_mm256_set1_epi16(static_cast<short>(rhs)), bias);
+    const __m256i all1 = _mm256_set1_epi16(-1);
+    size_t i = 0;
+    auto loop = [&](auto cmp_fn, auto scalar_fn) {
+      for (; i + 16 <= n; i += 16) {
+        const __m256i v = _mm256_xor_si256(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i)),
+            bias);
+        auto m = static_cast<uint32_t>(_mm256_movemask_epi8(cmp_fn(v, vrhs))) &
+                 0x55555555U;
+        while (m != 0U) {
+          out[out_n++] = static_cast<uint32_t>(i + (std::countr_zero(m) >> 1));
+          m &= (m - 1U);
+        }
+      }
+      for (; i < n; ++i) {
+        if (scalar_fn(data[i])) {
+          out[out_n++] = static_cast<uint32_t>(i);
+        }
+      }
+      sel->resize(out_n);
+    };
+    switch (op) {
+      case BO::kEquals:
+        loop([](__m256i a, __m256i b) { return _mm256_cmpeq_epi16(a, b); },
+             [rhs](uint16_t x) noexcept { return x == rhs; });
+        return true;
+      case BO::kNotEquals:
+        loop(
+            [all1](__m256i a, __m256i b) {
+              return _mm256_xor_si256(_mm256_cmpeq_epi16(a, b), all1);
+            },
+            [rhs](uint16_t x) noexcept { return x != rhs; });
+        return true;
+      case BO::kGreaterThan:
+        loop([](__m256i a, __m256i b) { return _mm256_cmpgt_epi16(a, b); },
+             [rhs](uint16_t x) noexcept { return x > rhs; });
+        return true;
+      case BO::kLessThan:
+        loop([](__m256i a, __m256i b) { return _mm256_cmpgt_epi16(b, a); },
+             [rhs](uint16_t x) noexcept { return x < rhs; });
+        return true;
+      case BO::kGreaterThanEquals:
+        loop(
+            [all1](__m256i a, __m256i b) {
+              return _mm256_xor_si256(_mm256_cmpgt_epi16(b, a), all1);
+            },
+            [rhs](uint16_t x) noexcept { return x >= rhs; });
+        return true;
+      case BO::kLessThanEquals:
+        loop(
+            [all1](__m256i a, __m256i b) {
+              return _mm256_xor_si256(_mm256_cmpgt_epi16(a, b), all1);
+            },
+            [rhs](uint16_t x) noexcept { return x <= rhs; });
+        return true;
+      default:
+        return false;
+    }
+  }
+#elif defined(__ARM_NEON)
+  if constexpr (std::is_same_v<T, int64_t>) {
+    sel->clear();
+    sel->reserve(n);
+    const int64x2_t vrhs = vdupq_n_s64(rhs);
+    size_t i = 0;
+    auto loop = [&](auto cmp_fn, auto scalar_fn) {
+      for (; i + 2 <= n; i += 2) {
+        const uint64x2_t c = cmp_fn(vld1q_s64(data + i), vrhs);
+        if (vgetq_lane_u64(c, 0) != 0ULL) {
+          sel->push_back(static_cast<uint32_t>(i));
+        }
+        if (vgetq_lane_u64(c, 1) != 0ULL) {
+          sel->push_back(static_cast<uint32_t>(i + 1));
+        }
+      }
+      for (; i < n; ++i) {
+        if (scalar_fn(data[i])) {
+          sel->push_back(static_cast<uint32_t>(i));
+        }
+      }
+    };
+    switch (op) {
+      case BO::kEquals:
+        loop([](int64x2_t a, int64x2_t b) { return vceqq_s64(a, b); },
+             [rhs](int64_t x) noexcept { return x == rhs; });
+        return true;
+      case BO::kNotEquals:
+        loop(
+            [](int64x2_t a, int64x2_t b) {
+              return vreinterpretq_u64_u32(
+                  vmvnq_u32(vreinterpretq_u32_u64(vceqq_s64(a, b))));
+            },
+            [rhs](int64_t x) noexcept { return x != rhs; });
+        return true;
+      case BO::kGreaterThan:
+        loop([](int64x2_t a, int64x2_t b) { return vcgtq_s64(a, b); },
+             [rhs](int64_t x) noexcept { return x > rhs; });
+        return true;
+      case BO::kLessThan:
+        loop([](int64x2_t a, int64x2_t b) { return vcltq_s64(a, b); },
+             [rhs](int64_t x) noexcept { return x < rhs; });
+        return true;
+      case BO::kGreaterThanEquals:
+        loop([](int64x2_t a, int64x2_t b) { return vcgeq_s64(a, b); },
+             [rhs](int64_t x) noexcept { return x >= rhs; });
+        return true;
+      case BO::kLessThanEquals:
+        loop([](int64x2_t a, int64x2_t b) { return vcleq_s64(a, b); },
+             [rhs](int64_t x) noexcept { return x <= rhs; });
+        return true;
+      default:
+        return false;
+    }
+  } else if constexpr (std::is_same_v<T, double>) {
+    sel->clear();
+    sel->reserve(n);
+    const float64x2_t vrhs = vdupq_n_f64(rhs);
+    size_t i = 0;
+    auto loop = [&](auto cmp_fn, auto scalar_fn) {
+      for (; i + 2 <= n; i += 2) {
+        const uint64x2_t c = cmp_fn(vld1q_f64(data + i), vrhs);
+        if (vgetq_lane_u64(c, 0) != 0ULL) {
+          sel->push_back(static_cast<uint32_t>(i));
+        }
+        if (vgetq_lane_u64(c, 1) != 0ULL) {
+          sel->push_back(static_cast<uint32_t>(i + 1));
+        }
+      }
+      for (; i < n; ++i) {
+        if (scalar_fn(data[i])) {
+          sel->push_back(static_cast<uint32_t>(i));
+        }
+      }
+    };
+    switch (op) {
+      case BO::kEquals:
+        loop([](float64x2_t a, float64x2_t b) { return vceqq_f64(a, b); },
+             [rhs](double x) noexcept { return x == rhs; });
+        return true;
+      case BO::kNotEquals:
+        loop(
+            [](float64x2_t a, float64x2_t b) {
+              return vreinterpretq_u64_u32(
+                  vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(a, b))));
+            },
+            [rhs](double x) noexcept { return x != rhs; });
+        return true;
+      case BO::kGreaterThan:
+        loop([](float64x2_t a, float64x2_t b) { return vcgtq_f64(a, b); },
+             [rhs](double x) noexcept { return x > rhs; });
+        return true;
+      case BO::kLessThan:
+        loop([](float64x2_t a, float64x2_t b) { return vcltq_f64(a, b); },
+             [rhs](double x) noexcept { return x < rhs; });
+        return true;
+      case BO::kGreaterThanEquals:
+        loop([](float64x2_t a, float64x2_t b) { return vcgeq_f64(a, b); },
+             [rhs](double x) noexcept { return x >= rhs; });
+        return true;
+      case BO::kLessThanEquals:
+        loop([](float64x2_t a, float64x2_t b) { return vcleq_f64(a, b); },
+             [rhs](double x) noexcept { return x <= rhs; });
+        return true;
+      default:
+        return false;
+    }
+  } else if constexpr (std::is_same_v<T, uint8_t>) {
+    sel->clear();
+    sel->reserve(n);
+    const uint8x16_t vrhs = vdupq_n_u8(rhs);
+    size_t i = 0;
+    auto loop = [&](auto cmp_fn, auto scalar_fn) {
+      alignas(16) uint8_t mask_bytes[16];
+      for (; i + 16 <= n; i += 16) {
+        const uint8x16_t c = cmp_fn(vld1q_u8(data + i), vrhs);
+        vst1q_u8(mask_bytes, c);
+        for (size_t k = 0; k < 16; ++k) {
+          if (mask_bytes[k] != 0U) {
+            sel->push_back(static_cast<uint32_t>(i + k));
+          }
+        }
+      }
+      for (; i < n; ++i) {
+        if (scalar_fn(data[i])) {
+          sel->push_back(static_cast<uint32_t>(i));
+        }
+      }
+    };
+    switch (op) {
+      case BO::kEquals:
+        loop([](uint8x16_t a, uint8x16_t b) { return vceqq_u8(a, b); },
+             [rhs](uint8_t x) noexcept { return x == rhs; });
+        return true;
+      case BO::kNotEquals:
+        loop(
+            [](uint8x16_t a, uint8x16_t b) { return vmvnq_u8(vceqq_u8(a, b)); },
+            [rhs](uint8_t x) noexcept { return x != rhs; });
+        return true;
+      case BO::kGreaterThan:
+        loop([](uint8x16_t a, uint8x16_t b) { return vcgtq_u8(a, b); },
+             [rhs](uint8_t x) noexcept { return x > rhs; });
+        return true;
+      case BO::kLessThan:
+        loop([](uint8x16_t a, uint8x16_t b) { return vcltq_u8(a, b); },
+             [rhs](uint8_t x) noexcept { return x < rhs; });
+        return true;
+      case BO::kGreaterThanEquals:
+        loop([](uint8x16_t a, uint8x16_t b) { return vcgeq_u8(a, b); },
+             [rhs](uint8_t x) noexcept { return x >= rhs; });
+        return true;
+      case BO::kLessThanEquals:
+        loop([](uint8x16_t a, uint8x16_t b) { return vcleq_u8(a, b); },
+             [rhs](uint8_t x) noexcept { return x <= rhs; });
+        return true;
+      default:
+        return false;
+    }
+  } else if constexpr (std::is_same_v<T, uint16_t>) {
+    sel->clear();
+    sel->reserve(n);
+    const uint16x8_t vrhs = vdupq_n_u16(rhs);
+    size_t i = 0;
+    auto loop = [&](auto cmp_fn, auto scalar_fn) {
+      alignas(16) uint16_t mask_lanes[8];
+      for (; i + 8 <= n; i += 8) {
+        const uint16x8_t c = cmp_fn(vld1q_u16(data + i), vrhs);
+        vst1q_u16(mask_lanes, c);
+        for (size_t k = 0; k < 8; ++k) {
+          if (mask_lanes[k] != 0U) {
+            sel->push_back(static_cast<uint32_t>(i + k));
+          }
+        }
+      }
+      for (; i < n; ++i) {
+        if (scalar_fn(data[i])) {
+          sel->push_back(static_cast<uint32_t>(i));
+        }
+      }
+    };
+    switch (op) {
+      case BO::kEquals:
+        loop([](uint16x8_t a, uint16x8_t b) { return vceqq_u16(a, b); },
+             [rhs](uint16_t x) noexcept { return x == rhs; });
+        return true;
+      case BO::kNotEquals:
+        loop([](uint16x8_t a,
+                uint16x8_t b) { return vmvnq_u16(vceqq_u16(a, b)); },
+             [rhs](uint16_t x) noexcept { return x != rhs; });
+        return true;
+      case BO::kGreaterThan:
+        loop([](uint16x8_t a, uint16x8_t b) { return vcgtq_u16(a, b); },
+             [rhs](uint16_t x) noexcept { return x > rhs; });
+        return true;
+      case BO::kLessThan:
+        loop([](uint16x8_t a, uint16x8_t b) { return vcltq_u16(a, b); },
+             [rhs](uint16_t x) noexcept { return x < rhs; });
+        return true;
+      case BO::kGreaterThanEquals:
+        loop([](uint16x8_t a, uint16x8_t b) { return vcgeq_u16(a, b); },
+             [rhs](uint16_t x) noexcept { return x >= rhs; });
+        return true;
+      case BO::kLessThanEquals:
+        loop([](uint16x8_t a, uint16x8_t b) { return vcleq_u16(a, b); },
+             [rhs](uint16_t x) noexcept { return x <= rhs; });
+        return true;
+      default:
+        return false;
+    }
+  }
+#endif
+  return false;
+}
+
 template <typename T, typename IsNullFn>
 bool DispatchSimpleCmp(size_t n, bool has_nulls, IsNullFn&& is_null,
                        const T* data, BinaryOperation op, T rhs,
                        bool first_pred, std::vector<uint32_t>* sel) {
+  if (first_pred && !has_nulls &&
+      TrySimdFilterFirstNonNull<T>(n, data, op, rhs, sel)) {
+    return true;
+  }
   auto run = [&](auto cmp) {
     if (!has_nulls) {
       FilterIndices(n, first_pred, sel,
@@ -1876,9 +2371,14 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
     first = false;
     return 1;
   };
+  bool has_column_payload = false;
   if (row_filter_ != nullptr) {
     for (size_t pi = 0; pi < row_filter_->simple.size(); ++pi) {
       const auto& p = row_filter_->simple[pi];
+      if (p.column_payload) {
+        has_column_payload = true;
+        continue;
+      }
       const LSTableColumnBlock& cb = block.columns[TableColumnSlot(p.column)];
       if (cb.type == ValueType::kNull) {
         out_sel->clear();
@@ -1888,38 +2388,7 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
                                  ? (cb.Nulls().data() + r0)
                                  : nullptr;
       auto is_null = [nulls](size_t i) noexcept { return nulls[i] != 0U; };
-      if (p.column_payload) {
-        const LSTableColumnBlock& rcb =
-            block.columns[TableColumnSlot(p.right_column)];
-        if (rcb.type == ValueType::kNull) {
-          out_sel->clear();
-          return true;
-        }
-        const uint8_t* rnulls =
-            (rcb.has_null && rcb.Nulls().size() >= r0 + take)
-                ? (rcb.Nulls().data() + r0)
-                : nullptr;
-        const int64_t* ld = nullptr;
-        if (!cb.int_cells.empty()) {
-          ld = cb.int_cells.data() + r0;
-        } else {
-          cb.MaterializeIntSlice(r0, take, tmp_ints.data());
-          ld = tmp_ints.data();
-        }
-        const int64_t* rd = nullptr;
-        if (!rcb.int_cells.empty()) {
-          rd = rcb.int_cells.data() + r0;
-        } else {
-          rcb.MaterializeIntSlice(r0, take, tmp_rints.data());
-          rd = tmp_rints.data();
-        }
-        FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
-          return (nulls == nullptr || nulls[r] == 0U) &&
-                 (rnulls == nullptr || rnulls[r] == 0U) &&
-                 relational_detail::ComparePositional(p.op, ld[r], rd[r]);
-        });
-        first = false;
-      } else if (p.int_payload || p.date_string_payload) {
+      if (p.int_payload || p.date_string_payload) {
         if (!cb.int_cells.empty()) {
           if (!DispatchSimpleCmp<int64_t>(take, nulls != nullptr, is_null,
                                           cb.int_cells.data() + r0, p.op,
@@ -2120,6 +2589,49 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
     }
     if (!first && out_sel->empty()) {
       return true;
+    }
+  }
+  if (has_column_payload && row_filter_ != nullptr) {
+    for (const auto& p : row_filter_->simple) {
+      if (!p.column_payload) {
+        continue;
+      }
+      const LSTableColumnBlock& cb = block.columns[TableColumnSlot(p.column)];
+      const LSTableColumnBlock& rcb =
+          block.columns[TableColumnSlot(p.right_column)];
+      if (cb.type == ValueType::kNull || rcb.type == ValueType::kNull) {
+        out_sel->clear();
+        return true;
+      }
+      const uint8_t* nulls = (cb.has_null && cb.Nulls().size() >= r0 + take)
+                                 ? (cb.Nulls().data() + r0)
+                                 : nullptr;
+      const uint8_t* rnulls = (rcb.has_null && rcb.Nulls().size() >= r0 + take)
+                                  ? (rcb.Nulls().data() + r0)
+                                  : nullptr;
+      const int64_t* ld = nullptr;
+      if (!cb.int_cells.empty()) {
+        ld = cb.int_cells.data() + r0;
+      } else {
+        cb.MaterializeIntSlice(r0, take, tmp_ints.data());
+        ld = tmp_ints.data();
+      }
+      const int64_t* rd = nullptr;
+      if (!rcb.int_cells.empty()) {
+        rd = rcb.int_cells.data() + r0;
+      } else {
+        rcb.MaterializeIntSlice(r0, take, tmp_rints.data());
+        rd = tmp_rints.data();
+      }
+      FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
+        return (nulls == nullptr || nulls[r] == 0U) &&
+               (rnulls == nullptr || rnulls[r] == 0U) &&
+               relational_detail::ComparePositional(p.op, ld[r], rd[r]);
+      });
+      first = false;
+      if (out_sel->empty()) {
+        return true;
+      }
     }
   }
   if (first) {

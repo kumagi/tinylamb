@@ -22,6 +22,12 @@
 #include <utility>
 #include <vector>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include "common/constants.hpp"
 #include "common/encoder.hpp"
 #include "common/exc_shim.hpp"
@@ -2614,6 +2620,182 @@ bool EvalSelectedInt64Arith(BO bop, const uint32_t* sel, size_t n, GetL get_l,
       "integer overflow on '*'");
 }
 
+bool TrySimdDoubleArith(BO bop, size_t n, const double* __restrict lp,
+                        double ls, const double* __restrict rp, double rs,
+                        double* __restrict dst, bool* overflowed) noexcept {
+  *overflowed = false;
+  (void)bop;
+  (void)n;
+  (void)lp;
+  (void)ls;
+  (void)rp;
+  (void)rs;
+  (void)dst;
+#if defined(__AVX2__)
+  const __m256d abs_mask = _mm256_castsi256_pd(
+      _mm256_set1_epi64x(static_cast<int64_t>(0x7FFFFFFFFFFFFFFFULL)));
+  const __m256d vinf = _mm256_set1_pd(std::numeric_limits<double>::infinity());
+  __m256d any_inf = _mm256_setzero_pd();
+  const __m256d vls = _mm256_set1_pd(ls);
+  const __m256d vrs = _mm256_set1_pd(rs);
+  auto run = [&](auto vec_op, auto scalar_op) {
+    size_t i = 0;
+    if (lp != nullptr && rp != nullptr) {
+      for (; i + 4 <= n; i += 4) {
+        const __m256d d =
+            vec_op(_mm256_loadu_pd(lp + i), _mm256_loadu_pd(rp + i));
+        _mm256_storeu_pd(dst + i, d);
+        any_inf = _mm256_or_pd(
+            any_inf,
+            _mm256_cmp_pd(_mm256_and_pd(d, abs_mask), vinf, _CMP_EQ_OQ));
+      }
+      for (; i < n; ++i) {
+        const double d = scalar_op(lp[i], rp[i]);
+        dst[i] = d;
+        if (std::isinf(d) && std::isfinite(lp[i]) && std::isfinite(rp[i])) {
+          *overflowed = true;
+        }
+      }
+    } else if (lp != nullptr) {
+      for (; i + 4 <= n; i += 4) {
+        const __m256d d = vec_op(_mm256_loadu_pd(lp + i), vrs);
+        _mm256_storeu_pd(dst + i, d);
+        any_inf = _mm256_or_pd(
+            any_inf,
+            _mm256_cmp_pd(_mm256_and_pd(d, abs_mask), vinf, _CMP_EQ_OQ));
+      }
+      for (; i < n; ++i) {
+        const double d = scalar_op(lp[i], rs);
+        dst[i] = d;
+        if (std::isinf(d) && std::isfinite(lp[i]) && std::isfinite(rs)) {
+          *overflowed = true;
+        }
+      }
+    } else if (rp != nullptr) {
+      for (; i + 4 <= n; i += 4) {
+        const __m256d d = vec_op(vls, _mm256_loadu_pd(rp + i));
+        _mm256_storeu_pd(dst + i, d);
+        any_inf = _mm256_or_pd(
+            any_inf,
+            _mm256_cmp_pd(_mm256_and_pd(d, abs_mask), vinf, _CMP_EQ_OQ));
+      }
+      for (; i < n; ++i) {
+        const double d = scalar_op(ls, rp[i]);
+        dst[i] = d;
+        if (std::isinf(d) && std::isfinite(ls) && std::isfinite(rp[i])) {
+          *overflowed = true;
+        }
+      }
+    }
+    if (!*overflowed && _mm256_movemask_pd(any_inf) != 0) [[unlikely]] {
+      const size_t vec_end = (n / 4) * 4;
+      for (size_t k = 0; k < vec_end; ++k) {
+        const double l = lp != nullptr ? lp[k] : ls;
+        const double r = rp != nullptr ? rp[k] : rs;
+        if (std::isfinite(l) && std::isfinite(r) && std::isinf(dst[k])) {
+          *overflowed = true;
+          break;
+        }
+      }
+    }
+  };
+  if (bop == BO::kAdd) {
+    run([](__m256d a, __m256d b) { return _mm256_add_pd(a, b); },
+        [](double a, double b) noexcept { return a + b; });
+    return true;
+  }
+  if (bop == BO::kSubtract) {
+    run([](__m256d a, __m256d b) { return _mm256_sub_pd(a, b); },
+        [](double a, double b) noexcept { return a - b; });
+    return true;
+  }
+  if (bop == BO::kMultiply) {
+    run([](__m256d a, __m256d b) { return _mm256_mul_pd(a, b); },
+        [](double a, double b) noexcept { return a * b; });
+    return true;
+  }
+  return false;
+#elif defined(__ARM_NEON)
+  const float64x2_t vinf = vdupq_n_f64(std::numeric_limits<double>::infinity());
+  uint64x2_t any_inf = vdupq_n_u64(0);
+  const float64x2_t vls = vdupq_n_f64(ls);
+  const float64x2_t vrs = vdupq_n_f64(rs);
+  auto run = [&](auto vec_op, auto scalar_op) {
+    size_t i = 0;
+    if (lp != nullptr && rp != nullptr) {
+      for (; i + 2 <= n; i += 2) {
+        const float64x2_t d = vec_op(vld1q_f64(lp + i), vld1q_f64(rp + i));
+        vst1q_f64(dst + i, d);
+        any_inf = vorrq_u64(any_inf, vceqq_f64(vabsq_f64(d), vinf));
+      }
+      for (; i < n; ++i) {
+        const double d = scalar_op(lp[i], rp[i]);
+        dst[i] = d;
+        if (std::isinf(d) && std::isfinite(lp[i]) && std::isfinite(rp[i])) {
+          *overflowed = true;
+        }
+      }
+    } else if (lp != nullptr) {
+      for (; i + 2 <= n; i += 2) {
+        const float64x2_t d = vec_op(vld1q_f64(lp + i), vrs);
+        vst1q_f64(dst + i, d);
+        any_inf = vorrq_u64(any_inf, vceqq_f64(vabsq_f64(d), vinf));
+      }
+      for (; i < n; ++i) {
+        const double d = scalar_op(lp[i], rs);
+        dst[i] = d;
+        if (std::isinf(d) && std::isfinite(lp[i]) && std::isfinite(rs)) {
+          *overflowed = true;
+        }
+      }
+    } else if (rp != nullptr) {
+      for (; i + 2 <= n; i += 2) {
+        const float64x2_t d = vec_op(vls, vld1q_f64(rp + i));
+        vst1q_f64(dst + i, d);
+        any_inf = vorrq_u64(any_inf, vceqq_f64(vabsq_f64(d), vinf));
+      }
+      for (; i < n; ++i) {
+        const double d = scalar_op(ls, rp[i]);
+        dst[i] = d;
+        if (std::isinf(d) && std::isfinite(ls) && std::isfinite(rp[i])) {
+          *overflowed = true;
+        }
+      }
+    }
+    if (!*overflowed && (vgetq_lane_u64(any_inf, 0) |
+                         vgetq_lane_u64(any_inf, 1)) != 0ULL) [[unlikely]] {
+      const size_t vec_end = (n / 2) * 2;
+      for (size_t k = 0; k < vec_end; ++k) {
+        const double l = lp != nullptr ? lp[k] : ls;
+        const double r = rp != nullptr ? rp[k] : rs;
+        if (std::isfinite(l) && std::isfinite(r) && std::isinf(dst[k])) {
+          *overflowed = true;
+          break;
+        }
+      }
+    }
+  };
+  if (bop == BO::kAdd) {
+    run([](float64x2_t a, float64x2_t b) { return vaddq_f64(a, b); },
+        [](double a, double b) noexcept { return a + b; });
+    return true;
+  }
+  if (bop == BO::kSubtract) {
+    run([](float64x2_t a, float64x2_t b) { return vsubq_f64(a, b); },
+        [](double a, double b) noexcept { return a - b; });
+    return true;
+  }
+  if (bop == BO::kMultiply) {
+    run([](float64x2_t a, float64x2_t b) { return vmulq_f64(a, b); },
+        [](double a, double b) noexcept { return a * b; });
+    return true;
+  }
+  return false;
+#else
+  return false;
+#endif
+}
+
 template <typename GetL, typename GetR>
 bool EvalSelectedDoubleArith(BO bop, const uint32_t* sel, size_t n, GetL get_l,
                              GetR get_r, const uint8_t* dn,
@@ -3359,12 +3541,27 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         VecSlot res;
         CombineVecNulls(left, right, n, &res);
         const uint8_t* dn = res.has_null ? res.nulls.data() : nullptr;
+        const double* lp_ptr =
+            left.is_scalar ? nullptr : EnsureVecDoublePtr(left, n, &l_dbl);
+        const double ls_val = left.is_scalar ? left.AsScalarDouble() : 0.0;
+        const double* rp_ptr =
+            right.is_scalar ? nullptr : EnsureVecDoublePtr(right, n, &r_dbl);
+        const double rs_val = right.is_scalar ? right.AsScalarDouble() : 0.0;
+        if (is_arith && dn == nullptr) {
+          res.type = VT::kDouble;
+          res.owned_doubles.resize(n);
+          bool ovf = false;
+          if (TrySimdDoubleArith(bop, n, lp_ptr, ls_val, rp_ptr, rs_val,
+                                 res.owned_doubles.data(), &ovf)) {
+            if (ovf) {
+              return false;
+            }
+            stack.push_back(std::move(res));
+            break;
+          }
+        }
         const bool ok = DispatchVecPair<double>(
-            left.is_scalar ? nullptr : EnsureVecDoublePtr(left, n, &l_dbl),
-            left.is_scalar ? left.AsScalarDouble() : 0.0,
-            right.is_scalar ? nullptr : EnsureVecDoublePtr(right, n, &r_dbl),
-            right.is_scalar ? right.AsScalarDouble() : 0.0,
-            [&](auto gl, auto gr) {
+            lp_ptr, ls_val, rp_ptr, rs_val, [&](auto gl, auto gr) {
               if (!is_arith) {
                 res.type = VT::kInt64;
                 res.owned_ints.resize(n);
