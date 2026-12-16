@@ -2953,9 +2953,11 @@ struct OocGroupAggSink::CompactState {
     }
   }
 
+  static constexpr size_t kMaxCompactKeys = 8;
+
   void ExtractOtherStrings(
       const CompactState& other, size_t src_gid,
-      std::array<std::string_view, 4>* out_strs) const noexcept {
+      std::array<std::string_view, kMaxCompactKeys>* out_strs) const noexcept {
     if (!other.has_varchar_key) {
       return;
     }
@@ -2974,7 +2976,7 @@ struct OocGroupAggSink::CompactState {
       const std::vector<const AggregateExpression*>& aggs,
       bool* inserted_out = nullptr) {
     AdoptKeyTypes(other);
-    std::array<std::string_view, 4> src_strs{};
+    std::array<std::string_view, kMaxCompactKeys> src_strs{};
     ExtractOtherStrings(other, src_gid, &src_strs);
     bool inserted = false;
     const uint32_t dst_gid = FindOrInsertWithHash(
@@ -2990,7 +2992,7 @@ struct OocGroupAggSink::CompactState {
                         const std::vector<const AggregateExpression*>& aggs,
                         bool* inserted_out = nullptr) {
     AdoptKeyTypes(other);
-    std::array<std::string_view, 4> src_strs{};
+    std::array<std::string_view, kMaxCompactKeys> src_strs{};
     ExtractOtherStrings(other, src_gid, &src_strs);
     bool inserted = false;
     const uint32_t dst_gid =
@@ -3867,17 +3869,30 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   }
 
   agg_direct_slots_.assign(aggregates_.size(), DirectAggSlot{});
+  group_key_bytecode_.resize(group_keys_.size());
+  for (auto& bc : group_key_bytecode_) {
+    bc.reset();
+  }
   agg_child_bytecode_.resize(aggregates_.size());
   for (auto& bc : agg_child_bytecode_) {
     bc.reset();
   }
   all_aggregates_direct_ = true;
-  compact_capable_ =
-      all_combinable_ && !group_keys_.empty() && group_keys_.size() <= 4;
+  compact_capable_ = all_combinable_ && !group_keys_.empty() &&
+                     group_keys_.size() <= CompactState::kMaxCompactKeys;
   for (size_t ki = 0; ki < group_keys_.size(); ++ki) {
     if (!group_key_slots_[ki].has_value()) {
-      compact_capable_ = false;
-      break;
+      if (compact_capable_ && group_keys_[ki] != nullptr && BytecodeEnabled()) {
+        group_key_bytecode_[ki] = BytecodeCompiler::Compile(
+            group_keys_[ki], input_schema_, BytecodeCompiler::Context::kValue);
+        if (!group_key_bytecode_[ki].has_value()) {
+          compact_capable_ = false;
+          break;
+        }
+      } else {
+        compact_capable_ = false;
+        break;
+      }
     }
   }
   for (size_t ai = 0; ai < aggregates_.size(); ++ai) {
@@ -3912,7 +3927,8 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
       continue;
     }
     all_aggregates_direct_ = false;
-    if (compact_capable_ && agg->Child() != nullptr && BytecodeEnabled()) {
+    if ((compact_capable_ || (group_keys_.empty() && all_combinable_)) &&
+        agg->Child() != nullptr && BytecodeEnabled()) {
       agg_child_bytecode_[ai] = BytecodeCompiler::Compile(
           agg->Child(), input_schema_, BytecodeCompiler::Context::kValue);
       if (!agg_child_bytecode_[ai].has_value()) {
@@ -4361,23 +4377,44 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   const size_t phys_n = input.PhysicalSize();
   const bool input_has_sel = input.HasSelection();
 
-  std::array<const int64_t*, 4> key_ptrs{};
-  std::array<const std::string*, 4> key_str_ptrs{};
-  std::array<const uint8_t*, 4> key_dict_codes{};
-  std::array<const std::vector<std::string>*, 4> key_dict_entries{};
-  std::array<std::array<int64_t, 256>, 4> key_dict_packed{};
-  std::array<bool, 4> key_dict_all_inline{};
-  std::array<const ColumnVector*, 4> key_cols{};
-  std::array<bool, 4> key_all_null{};
-  std::array<bool, 4> key_has_nulls{};
-  std::array<ValueType, 4> chunk_key_types{};
+  std::array<const int64_t*, CompactState::kMaxCompactKeys> key_ptrs{};
+  std::array<const std::string*, CompactState::kMaxCompactKeys> key_str_ptrs{};
+  std::array<const uint8_t*, CompactState::kMaxCompactKeys> key_dict_codes{};
+  std::array<const std::vector<std::string>*, CompactState::kMaxCompactKeys>
+      key_dict_entries{};
+  std::array<std::array<int64_t, 256>, CompactState::kMaxCompactKeys>
+      key_dict_packed{};
+  std::array<bool, CompactState::kMaxCompactKeys> key_dict_all_inline{};
+  std::array<const ColumnVector*, CompactState::kMaxCompactKeys> key_cols{};
+  std::array<bool, CompactState::kMaxCompactKeys> key_all_null{};
+  std::array<bool, CompactState::kMaxCompactKeys> key_has_nulls{};
+  std::array<ValueType, CompactState::kMaxCompactKeys> chunk_key_types{};
+  if (compact_key_eval_cols_.size() != ng) {
+    compact_key_eval_cols_.resize(ng);
+  }
   bool chunk_has_varchar = false;
   for (size_t k = 0; k < ng; ++k) {
-    const slot_t slot = *group_key_slots_[k];
-    if (slot >= input.ColumnCount()) {
-      return demote();
+    const ColumnVector* col_ptr = nullptr;
+    if (group_key_slots_[k].has_value()) {
+      const slot_t slot = *group_key_slots_[k];
+      if (slot >= input.ColumnCount()) {
+        return demote();
+      }
+      col_ptr = &input.ColumnAt(slot);
+    } else {
+      if (input_has_sel || k >= group_key_bytecode_.size() ||
+          !group_key_bytecode_[k].has_value()) {
+        return demote();
+      }
+      StatusOr<ColumnVector> eval_or =
+          group_key_bytecode_[k]->TryEvaluateBatch(input);
+      if (!eval_or.HasValue()) {
+        return demote();
+      }
+      compact_key_eval_cols_[k] = std::move(eval_or.Value());
+      col_ptr = &compact_key_eval_cols_[k];
     }
-    const ColumnVector& col = input.ColumnAt(slot);
+    const ColumnVector& col = *col_ptr;
     const ValueType col_type = col.Type();
     const bool is_int_like = (col_type == VT::kInt64 || col_type == VT::kDate);
     const bool is_unsigned = (col_type == VT::kInt64 && col.IsUnsigned());
@@ -4973,8 +5010,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     return Status::kSuccess;
   };
-  std::array<int64_t, 4> kvals{};
-  std::array<std::string_view, 4> kstrs{};
+  std::array<int64_t, CompactState::kMaxCompactKeys> kvals{};
+  std::array<std::string_view, CompactState::kMaxCompactKeys> kstrs{};
   const bool use_varchar_keys = compact_->has_varchar_key;
   bool has_last_i64_key = false;
   int64_t last_i64_key = 0;
@@ -5311,6 +5348,21 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
         ASSIGN_OR_RETURN(bool, handled,
                          TryBulkAccumulateUngroupedColumn(
                              aggregates_[a], state, input, input_schema_));
+        if (!handled && !input.HasSelection() &&
+            a < agg_child_bytecode_.size() &&
+            agg_child_bytecode_[a].has_value() &&
+            IsSimpleAggExpr(aggregates_[a])) {
+          StatusOr<ColumnVector> eval_or =
+              agg_child_bytecode_[a]->TryEvaluateBatch(input);
+          if (eval_or.HasValue() && eval_or.Value().Size() == input.Size() &&
+              !eval_or.Value().IsHeterogeneous()) {
+            ASSIGN_OR_RETURN(
+                bool, bc_handled,
+                TryBulkAccumulateColumnVector(aggregates_[a], state,
+                                              eval_or.Value(), input.Size()));
+            handled = bc_handled;
+          }
+        }
         if (handled) {
           handled_mask[a] = 1;
           ++handled_count;

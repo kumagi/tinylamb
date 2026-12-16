@@ -518,6 +518,7 @@ class OocGroupAggSink final : public PipelineSink {
   std::optional<TopKHint> topk_hint_;
   std::vector<relational_detail::AggregateAccumulator::Shape> shapes_;
   std::vector<std::optional<slot_t>> group_key_slots_;
+  std::vector<std::optional<BytecodeProgram>> group_key_bytecode_;
   std::vector<DirectAggSlot> agg_direct_slots_;
   std::vector<std::optional<BytecodeProgram>> agg_child_bytecode_;
   bool all_aggregates_direct_{false};
@@ -537,6 +538,7 @@ class OocGroupAggSink final : public PipelineSink {
   std::shared_ptr<std::atomic<size_t>> output_groups_;
   std::unique_ptr<PipelineGroupTable> agg_table_;
   std::unique_ptr<CompactState> compact_;
+  std::vector<ColumnVector> compact_key_eval_cols_;
   std::vector<ColumnVector> compact_eval_cols_;
   std::vector<CompactAggInputView> compact_agg_views_;
   std::vector<uint32_t> compact_phys_rows_;

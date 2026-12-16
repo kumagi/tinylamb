@@ -598,6 +598,31 @@ size_t EstimatePlanMemoryBytes(  // NOLINT(misc-no-recursion)
                        pre_having_groups, base->GetSchema().ColumnCount(), 64));
         }
         own = FloorIfUnknown(est, child);
+        const bool has_varchar_key =
+            rg::any_of(agg->GroupKeys(), [&](const NamedExpression& ne) {
+              if (!ne.expression) {
+                return false;
+              }
+              const Schema& cs = base->GetSchema();
+              for (size_t i = 0;
+                   i < agg->GroupKeys().size() && i < cs.ColumnCount(); ++i) {
+                if (cs.GetColumn(i).Type() == ValueType::kVarChar) {
+                  return true;
+                }
+              }
+              return false;
+            });
+        if (has_varchar_key) {
+          const size_t acc_rows =
+              child != nullptr ? child->AccessRowCount() : 0;
+          if (acc_rows > 0) {
+            const size_t vc_bpr =
+                std::max<size_t>(128, base->GetSchema().ColumnCount() * 48);
+            own = std::max(own, SaturatingMul(acc_rows, vc_bpr));
+          } else {
+            own = std::max<size_t>(own, size_t{256U} << 20U);
+          }
+        }
       } else if (child_mem == 0 && EstimateStreamMemoryBytes(child) == 0 &&
                  !IsKnownZeroRowPlan(child)) {
         // Scalar agg over unanalyzed scan reports 1 row; keep unknown floor.

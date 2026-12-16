@@ -268,8 +268,8 @@ bool TryFilterTypedChunkSimple(
   }
   const size_t n = chunk.Size();
   for (const auto& p : filter.simple) {
-    if (p.column >= chunk.ColumnCount() || p.date_string_payload ||
-        p.constant.IsNull() || !IsSimpleCmpOp(p.op)) {
+    if (p.column >= chunk.ColumnCount() || p.constant.IsNull() ||
+        !IsSimpleCmpOp(p.op)) {
       return false;
     }
     const ColumnVector& col = chunk.ColumnAt(p.column);
@@ -285,6 +285,10 @@ bool TryFilterTypedChunkSimple(
           !IsSameIntType(col.Type(), col.IsUnsigned(), rcol.Type(),
                          rcol.IsUnsigned()) ||
           col.IntegerData().size() < n || rcol.IntegerData().size() < n) {
+        return false;
+      }
+    } else if (p.date_string_payload) {
+      if (col.Type() != ValueType::kDate || col.IntegerData().size() < n) {
         return false;
       }
     } else if (p.int_payload) {
@@ -318,7 +322,7 @@ bool TryFilterTypedChunkSimple(
         return (!lnulls || !col.IsNull(r)) && (!rnulls || !rcol.IsNull(r)) &&
                relational_detail::ComparePositional(p.op, ld[r], rd[r]);
       });
-    } else if (p.int_payload) {
+    } else if (p.int_payload || p.date_string_payload) {
       if (!DispatchSimpleCmp<int64_t>(
               n, lnulls, [&](size_t i) noexcept { return col.IsNull(i); },
               col.IntegerData().data(), p.op, p.int_constant, first, out_sel)) {
@@ -1429,8 +1433,8 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
   }
   const size_t col_count = output_schema_.ColumnCount();
   for (const auto& p : row_filter_->simple) {
-    if (p.column >= col_count || p.date_string_payload || p.constant.IsNull() ||
-        p.column_payload || !IsSimpleCmpOp(p.op)) {
+    if (p.column >= col_count || p.constant.IsNull() || p.column_payload ||
+        !IsSimpleCmpOp(p.op)) {
       return false;
     }
     const Column& sc = output_schema_.GetColumn(p.column);
@@ -1438,7 +1442,11 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
     if (cb.type == ValueType::kNull) {
       continue;
     }
-    if (p.int_payload) {
+    if (p.date_string_payload) {
+      if (sc.Type() != ValueType::kDate) {
+        return false;
+      }
+    } else if (p.int_payload) {
       if (!IsSupportedIntScalar(sc.Type(), sc.IsUnsigned(), p.constant)) {
         return false;
       }
@@ -1466,7 +1474,7 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
                                : nullptr;
     const bool first = (pi == 0);
     auto is_null = [nulls](size_t i) noexcept { return nulls[i] != 0U; };
-    if (p.int_payload) {
+    if (p.int_payload || p.date_string_payload) {
       const int64_t* data = nullptr;
       if (!cb.int_cells.empty()) {
         data = cb.int_cells.data() + r0;

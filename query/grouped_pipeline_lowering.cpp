@@ -1172,14 +1172,18 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
       std::ranges::any_of(prep->group_keys, [&](const Expr& gk) {
         return InferExprValueType(gk, core_schema) == ValueType::kVarChar;
       });
-  if (has_varchar_group_key && core_plan->AccessRowCount() > rows) {
+  if (has_varchar_group_key) {
     // Wide/VARCHAR group keys (e.g. URL/Title/Referer) need headroom above
-    // selective-filter EmitRowCount estimates so multi-worker GroupAgg does
-    // not spill unnecessarily when memory is plentiful.
-    const size_t vc_rows = std::max(rows, core_plan->AccessRowCount());
-    const size_t vc_bpr = std::max<size_t>(128, cols * 48);
-    const size_t vc_est = vc_rows > kMax / vc_bpr ? kMax : vc_rows * vc_bpr;
-    est = std::max(est, vc_est);
+    // selective-filter or unknown EmitRowCount estimates so multi-worker
+    // GroupAgg does not spill unnecessarily when memory is plentiful.
+    if (core_plan->AccessRowCount() > rows) {
+      const size_t vc_rows = std::max(rows, core_plan->AccessRowCount());
+      const size_t vc_bpr = std::max<size_t>(128, cols * 48);
+      const size_t vc_est = vc_rows > kMax / vc_bpr ? kMax : vc_rows * vc_bpr;
+      est = std::max(est, vc_est);
+    } else if (raw_rows == 0 && core_plan->AccessRowCount() == 0) {
+      est = std::max<size_t>(est, size_t{256U} << 20U);
+    }
   }
   const bool has_distinct_or_collection =
       std::ranges::any_of(prep->agg_exprs, [](const Expr& e) {
