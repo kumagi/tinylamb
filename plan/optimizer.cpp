@@ -1513,19 +1513,17 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
        (qe.Mode() != QuantifierMode::kAny || qe.Op() != BO::kEquals))) {
     return nullopt;
   }
-  const auto probe = ResolveScoped(ColOf(qe.Test()), inner_sc, outer_sc);
+  const auto probe = outer_sc.Resolve(ColOf(qe.Test()));
   const auto member = ResolveScoped(ColOf(sub.SelectList().front().expression),
                                     inner_sc, outer_sc);
-  if (!probe || probe->first != Side::kOuter || !member ||
-      member->first != Side::kInner) {
+  if (!probe || !member || member->first != Side::kInner) {
     return nullopt;
   }
-  spec.outer_keys.insert(spec.outer_keys.begin(),
-                         ColumnValueExp(probe->second));
+  spec.outer_keys.insert(spec.outer_keys.begin(), ColumnValueExp(*probe));
   spec.inner_keys.insert(spec.inner_keys.begin(),
                          ColumnValueExp(member->second));
   if (spec.kind == AntiJoinKind() &&
-      (!ColNonNull(outer_sc, probe->second, ctx) ||
+      (!ColNonNull(outer_sc, *probe, ctx) ||
        !ColNonNull(inner_sc, member->second, ctx))) {
     spec.kind = NullAwareAntiJoinKind();
   }

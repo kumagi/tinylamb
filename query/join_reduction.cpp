@@ -119,9 +119,10 @@ bool IsScalarQ(const QueryExpression& q) {
   return !q.Exists() && !q.Negated() && !q.Test() && !q.ArrayResult() &&
          q.Query();
 }
-bool IsPlainAggSub(const Stmt& s) {
-  return s.Sources().size() == 1 && s.WithQueries().empty() && !IsSetOp(s) &&
-         !s.Distinct() && !s.HasDistinctOn() && NoGroupOrLimit(s) &&
+bool IsPlainAggSub(const Stmt& s, bool allow_multi = false) {
+  return (allow_multi ? !s.Sources().empty() : s.Sources().size() == 1) &&
+         s.WithQueries().empty() && !IsSetOp(s) && !s.Distinct() &&
+         !s.HasDistinctOn() && NoGroupOrLimit(s) &&
          s.SelectList().size() == 1 && s.WhereClause();
 }
 const BinaryExpression* MatchColEq(const Expr& e) {
@@ -402,8 +403,9 @@ optional<Expr> RewriteInner(const Expr& e, RelSpan in, RelSpan out, bool qual) {
     if (!res || !res->first) {
       return nullopt;
     }
-    const Str& nm = in[0].GetCol(res->second.slot).Name().name;
-    return qual ? ColExp(in[0].name, nm) : ColumnValueExp(CN(nm));
+    const Rel& rel = in[res->second.rel];
+    const Str& nm = rel.GetCol(res->second.slot).Name().name;
+    return qual ? ColExp(rel.name, nm) : ColumnValueExp(CN(nm));
   });
 }
 
@@ -974,6 +976,7 @@ void CollectAliasesInUse(const Stmt& st, StrSet* used) {
   }
 }
 struct CorrPair {
+  size_t in_rel{0};
   slot_t in_slot{0};
   ColRef out_ref;
   bool operator==(const CorrPair&) const noexcept = default;
@@ -1017,10 +1020,11 @@ bool ClassifyCorrWhere(const Expr& w, RelSpan in, RelSpan out, bool req_safe,
     }
     ColRef ir = l->first ? l->second : r->second;
     ColRef orf = l->first ? r->second : l->second;
-    if (!ComparableEq(in[0].GetCol(ir.slot), out[orf.rel].GetCol(orf.slot))) {
+    if (!ComparableEq(in[ir.rel].GetCol(ir.slot),
+                      out[orf.rel].GetCol(orf.slot))) {
       return false;
     }
-    CorrPair cp{.in_slot = ir.slot, .out_ref = orf};
+    CorrPair cp{.in_rel = ir.rel, .in_slot = ir.slot, .out_ref = orf};
     if (!dedup || rg::find(*pairs, cp) == pairs->end()) {
       pairs->push_back(cp);
     }
@@ -1075,8 +1079,10 @@ bool DecorrelateSumOne(Stmt* st, const StrSet& ctes, Txn& ctx, size_t* seq,
     }
     const Stmt& sub = *qexp.Query();
     vector<Rel> inner;
-    if (!IsPlainAggSub(sub) || !ResolveSources(sub, &ctes, ctx, &inner) ||
-        inner.size() != 1) {
+    if (!IsPlainAggSub(sub, /*allow_multi=*/true) || !AllInner(sub) ||
+        !ResolveSources(sub, &ctes, ctx, &inner,
+                        {.derived = false, .join_cond = false}) ||
+        inner.empty()) {
       return false;
     }
     auto am = MatchScaled(sub.SelectList()[0].expression, is_agg, NonNullLit);
@@ -1098,17 +1104,18 @@ bool DecorrelateSumOne(Stmt* st, const StrSet& ctes, Txn& ctx, size_t* seq,
     do {
       al = "__tpch_corr_sum_" + to_string((*seq)++);
     } while (!used->insert(Low(al)).second);
-    vector<slot_t> keys;
+    vector<ColRef> keys;
     vector<NE> sel;
-    for (const auto& [is, orf] : pairs) {
-      auto it = rg::find(keys, is);
+    for (const auto& [ir, is, orf] : pairs) {
+      const ColRef key_ref{.rel = ir, .slot = is};
+      auto it = rg::find(keys, key_ref);
       Str kn = "__cs_k" + to_string(it - keys.begin());
       if (it == keys.end()) {
-        keys.push_back(is);
-        gb.push_back(inner[0].ColExpr(is));
-        sel.emplace_back(kn, inner[0].ColExpr(is));
+        keys.push_back(key_ref);
+        gb.push_back(inner[ir].ColExpr(is));
+        sel.emplace_back(kn, inner[ir].ColExpr(is));
         preds.push_back(
-            UnaryExpressionExp(inner[0].ColExpr(is), UO::kIsNotNull));
+            UnaryExpressionExp(inner[ir].ColExpr(is), UO::kIsNotNull));
       }
       out->push_back(BinExp(outer[orf.rel].ColExpr(orf.slot), BO::kEquals,
                             ColExp(al, kn)));
@@ -1116,9 +1123,20 @@ bool DecorrelateSumOne(Stmt* st, const StrSet& ctes, Txn& ctx, size_t* seq,
     sel.emplace_back("__cs_agg",
                      AggregateExpressionExp(Agg(am->core).GetType(),
                                             std::move(*qch), false));
-    new_srcs.emplace_back("", al,
-                          MakeSub(sub.Sources()[0], sub.Sources()[0].table,
-                                  preds, std::move(sel), std::move(gb)));
+    auto sub_derived = std::make_shared<Stmt>();
+    vector<Src> dsrcs = sub.Sources();
+    for (Src& ds : dsrcs) {
+      if (!ds.query && ds.alias.empty()) {
+        ds.alias = ds.table;
+      }
+    }
+    sub_derived->SetSources(std::move(dsrcs));
+    if (!preds.empty()) {
+      sub_derived->SetWhereClause(CombineConjuncts(preds));
+    }
+    sub_derived->SetSelectList(std::move(sel));
+    sub_derived->SetGroupBy(std::move(gb));
+    new_srcs.emplace_back("", al, std::move(sub_derived));
     Expr ref = qm.Apply(am->Apply(ColExp(al, "__cs_agg")));
     out->push_back(rq ? BinExp(os, cmp.Op(), std::move(ref))
                       : BinExp(std::move(ref), cmp.Op(), os));
@@ -1250,7 +1268,8 @@ bool RewritePosCountOne(Stmt* st, const StrSet& ctes, Txn& ctx) {
         eqs.size() != 1 || (cslot && *cslot != eqs[0].in_slot)) {
       return false;
     }
-    auto [is, orf] = eqs[0];
+    auto [ir, is, orf] = eqs[0];
+    (void)ir;
     preds.push_back(UnaryExpressionExp(inner[0].ColExpr(is), UO::kIsNotNull));
     auto in_sub = MakeSub(sub.Sources()[0], inner[0].name, preds,
                           {{"", inner[0].ColExpr(is)}});

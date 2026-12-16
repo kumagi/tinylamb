@@ -2230,23 +2230,45 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
     }
     const SelStmt* sub = query.Query().get();
     if ((sub == nullptr) || (!query.Exists() && !query.Test()) ||
-        sub->Sources().size() != 1 || !sub->GroupBy().empty() ||
-        sub->Having() || sub->Qualify() || sub->HasLimit() ||
-        sub->Offset() != 0 || sub->Distinct() ||
-        ContainsQueryExpression(sub->WhereClause())) {
+        sub->Sources().empty() || !sub->GroupBy().empty() || sub->Having() ||
+        sub->Qualify() || sub->HasLimit() || sub->Offset() != 0 ||
+        sub->Distinct() || ContainsQueryExpression(sub->WhereClause())) {
       return false;
     }
-    const SelSrc& isrc = sub->Sources()[0];
-    if (isrc.table.empty() || isrc.query || isrc.unnest || isrc.sample ||
-        isrc.join_condition) {
-      return false;
+    unordered_set<string> inner_names;
+    vector<string> inner_table_names;
+    vector<Expr> sub_conjs = SplitConjuncts(sub->WhereClause());
+    for (const SelSrc& isrc : sub->Sources()) {
+      if (isrc.table.empty() || isrc.query || isrc.unnest || isrc.sample ||
+          (isrc.join_type != JT::kCross && isrc.join_type != JT::kInner) ||
+          (isrc.join_condition &&
+           ContainsQueryExpression(isrc.join_condition))) {
+        return false;
+      }
+      inner_names.insert(isrc.table);
+      inner_table_names.push_back(isrc.table);
+      if (!isrc.alias.empty()) {
+        inner_names.insert(isrc.alias);
+      }
+      if (isrc.join_condition) {
+        for (Expr& jc : SplitConjuncts(isrc.join_condition)) {
+          sub_conjs.push_back(std::move(jc));
+        }
+      }
     }
-    unordered_set<string> inner_names{isrc.table};
-    if (!isrc.alias.empty()) {
-      inner_names.insert(isrc.alias);
-    }
-    shared_ptr<Table> inner_table;
-    bool inner_table_loaded = false;
+    vector<shared_ptr<Table>> inner_tables;
+    bool inner_tables_loaded = false;
+    const auto load_inner_tables = [&]() {
+      if (inner_tables_loaded || ctx == nullptr) {
+        return;
+      }
+      inner_tables_loaded = true;
+      for (const string& tname : inner_table_names) {
+        if (auto tbl = ctx->GetTable(tname); tbl.HasValue() && tbl.Value()) {
+          inner_tables.push_back(tbl.MoveValue());
+        }
+      }
+    };
     const auto is_outer_col = [&](const CN& c) {
       if (!c.schema.empty()) {
         return outer_names.contains(c.schema) &&
@@ -2255,14 +2277,10 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
       if (ctx == nullptr || c.name.empty() || c.name == "*") {
         return false;
       }
-      if (!inner_table_loaded) {
-        inner_table_loaded = true;
-        if (auto tbl = ctx->GetTable(isrc.table);
-            tbl.HasValue() && tbl.Value()) {
-          inner_table = tbl.MoveValue();
-        }
-      }
-      if (inner_table && inner_table->GetSchema().Offset(CN("", c.name)) >= 0) {
+      load_inner_tables();
+      if (rg::any_of(inner_tables, [&](const shared_ptr<Table>& t) {
+            return t && t->GetSchema().Offset(CN("", c.name)) >= 0;
+          })) {
         return false;
       }
       load_outer_tables();
@@ -2275,19 +2293,14 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
         return VT::kNull;
       }
       if (!is_outer) {
-        if (!inner_table_loaded) {
-          inner_table_loaded = true;
-          if (auto tbl = ctx->GetTable(isrc.table);
-              tbl.HasValue() && tbl.Value()) {
-            inner_table = tbl.MoveValue();
+        load_inner_tables();
+        for (const shared_ptr<Table>& t : inner_tables) {
+          if (!t) {
+            continue;
           }
-        }
-        if (inner_table) {
-          const int off = inner_table->GetSchema().Offset(CN("", c.name));
+          const int off = t->GetSchema().Offset(CN("", c.name));
           if (off >= 0) {
-            return inner_table->GetSchema()
-                .GetColumn(static_cast<size_t>(off))
-                .Type();
+            return t->GetSchema().GetColumn(static_cast<size_t>(off)).Type();
           }
         }
         return VT::kNull;
@@ -2305,7 +2318,7 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
       return VT::kNull;
     };
     bool correlated = false;
-    for (const Expr& ic : SplitConjuncts(sub->WhereClause())) {
+    for (const Expr& ic : sub_conjs) {
       if (!rg::any_of(ic->TouchedColumns(), is_outer_col)) {
         continue;
       }
@@ -2336,7 +2349,14 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
         return false;
       }
       const CN& tc = query.Test()->AsColumnValue().GetColumnName();
-      correlated |= is_outer_col(tc);
+      const bool test_in_outer =
+          !tc.schema.empty()
+              ? outer_names.contains(tc.schema)
+              : (load_outer_tables(),
+                 rg::any_of(outer_tables, [&](const shared_ptr<Table>& t) {
+                   return t && t->GetSchema().Offset(CN("", tc.name)) >= 0;
+                 }));
+      correlated |= test_in_outer;
       if (sub->SelectList().size() == 1 && sub->SelectList()[0].expression &&
           sub->SelectList()[0].expression->Type() == TT::kColumnValue) {
         const VT tt = resolve_col_type(tc, true);
