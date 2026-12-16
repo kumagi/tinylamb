@@ -1081,7 +1081,7 @@ bool DecorrelateSumOne(Stmt* st, const StrSet& ctes, Txn& ctx, size_t* seq,
     vector<Rel> inner;
     if (!IsPlainAggSub(sub, /*allow_multi=*/true) || !AllInner(sub) ||
         !ResolveSources(sub, &ctes, ctx, &inner,
-                        {.derived = false, .join_cond = false}) ||
+                        {.derived = true, .join_cond = false}) ||
         inner.empty()) {
       return false;
     }

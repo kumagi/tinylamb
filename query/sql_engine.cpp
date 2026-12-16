@@ -2222,14 +2222,22 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
       }
     }
   };
-  for (const Expr& conjunct : SplitConjuncts(where_clause)) {
+  for (const Expr& raw_conjunct : SplitConjuncts(where_clause)) {
+    Expr conjunct = raw_conjunct;
+    bool outer_not = false;
+    while (conjunct && conjunct->Type() == TT::kUnaryExp &&
+           conjunct->AsUnaryExpression().Op() == UO::kNot) {
+      outer_not = !outer_not;
+      conjunct = conjunct->AsUnaryExpression().Child();
+    }
     if (!conjunct || conjunct->Type() != TT::kQueryExp) {
-      if (ContainsQueryExpression(conjunct)) {
+      if (ContainsQueryExpression(raw_conjunct)) {
         return false;
       }
       continue;
     }
     const QueryExpression& query = conjunct->AsQueryExpression();
+    const bool eff_negated = outer_not != query.Negated();
     if (query.Mode() != QuantifierMode::kIn &&
         (query.Mode() != QuantifierMode::kAny || query.Op() != BO::kEquals)) {
       return false;
@@ -2331,8 +2339,7 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
       correlated = true;
       // Correlated NOT IN has tuple-valued UNKNOWN semantics; only single
       // cross-scope column = column equalities are supported by TryDecorrelate.
-      if ((!query.Exists() && query.Negated()) ||
-          ic->Type() != TT::kBinaryExp) {
+      if ((!query.Exists() && eff_negated) || ic->Type() != TT::kBinaryExp) {
         return false;
       }
       const auto& bin = ic->AsBinaryExpression();
@@ -6587,6 +6594,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                        [](const auto& kv) { return kv.second == 0; })) {
           cand.ClearWithQueries();
           sel = std::move(cand);
+          if (sel.WhereClause() && rd::ContainsQuery(sel.WhereClause())) {
+            (void)DecorrelateCorrelatedSumComparisons(&sel, ctx);
+          }
           clear_plan_cache_candidate();
         }
       }
