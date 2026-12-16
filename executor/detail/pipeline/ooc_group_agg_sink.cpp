@@ -4892,6 +4892,11 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   int64_t last_i64_key = 0;
   uint8_t last_i64_null = 0;
   uint32_t last_i64_gid = CompactState::kEmptyBucket;
+  bool has_last_pair_key = false;
+  int64_t last_pair_k0 = 0;
+  int64_t last_pair_k1 = 0;
+  uint8_t last_pair_null = 0;
+  uint32_t last_pair_gid = CompactState::kEmptyBucket;
   for (size_t idx = 0; idx < active_rows; ++idx) {
     current_row_idx = idx;
     if ((idx & 4095U) == 0) {
@@ -4997,6 +5002,12 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       }
     } else {
       const bool has_arena_str = extra_str_bytes > 0;
+      if (ng == 2 && !has_arena_str && has_last_pair_key &&
+          null_mask == last_pair_null && kvals[0] == last_pair_k0 &&
+          kvals[1] == last_pair_k1) {
+        compact_gids_[idx] = last_pair_gid;
+        continue;
+      }
       const uint64_t khash =
           has_arena_str ? CompactState::MixKeyWithStrings(
                               kvals.data(), kstrs.data(), null_mask, ng,
@@ -5027,6 +5038,12 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       last_i64_key = kvals[0];
       last_i64_null = null_mask;
       last_i64_gid = gid;
+    } else if (ng == 2 && extra_str_bytes == 0) {
+      has_last_pair_key = true;
+      last_pair_k0 = kvals[0];
+      last_pair_k1 = kvals[1];
+      last_pair_null = null_mask;
+      last_pair_gid = gid;
     }
     if (__builtin_expect(inserted_new_group || grant_exhausted, 0)) {
       RETURN_IF_FAIL(apply_aggregates(agg_batch_start, idx + 1));
@@ -5034,6 +5051,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       RETURN_IF_FAIL(flush_compact_if_needed(grant_exhausted));
       if (compact_->Empty()) {
         has_last_i64_key = false;
+        has_last_pair_key = false;
       }
     }
   }

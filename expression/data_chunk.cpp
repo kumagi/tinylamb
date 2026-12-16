@@ -887,18 +887,43 @@ void ColumnVector::AppendStringViewBatch(const std::string_view* values,
   ReserveGeometric(strings_, count);
   size_t null_cnt = 0, non_null = 0;
   std::string_view mn, mx;
-  for (size_t i = 0; i < count; ++i) {
-    if (nulls != nullptr && nulls[i] != 0) {
-      null_bitmap_[(old_size + i) / 64] |= uint64_t{1} << ((old_size + i) % 64);
-      PushRecycledEmptyString();
-      ++null_cnt;
-    } else {
-      PushRecycledString(values[i]);
-      if (zone_map != nullptr) {
-        mn = (non_null == 0) ? values[i] : std::min(mn, values[i]);
-        mx = (non_null == 0) ? values[i] : std::max(mx, values[i]);
+  if (nulls == nullptr) {
+    if (zone_map == nullptr) {
+      for (size_t i = 0; i < count; ++i) {
+        PushRecycledString(values[i]);
       }
-      ++non_null;
+      non_null = count;
+    } else {
+      mn = values[0];
+      mx = values[0];
+      PushRecycledString(values[0]);
+      for (size_t i = 1; i < count; ++i) {
+        const std::string_view sv = values[i];
+        PushRecycledString(sv);
+        if (sv < mn) {
+          mn = sv;
+        }
+        if (sv > mx) {
+          mx = sv;
+        }
+      }
+      non_null = count;
+    }
+  } else {
+    for (size_t i = 0; i < count; ++i) {
+      if (nulls[i] != 0) {
+        null_bitmap_[(old_size + i) / 64] |= uint64_t{1}
+                                             << ((old_size + i) % 64);
+        PushRecycledEmptyString();
+        ++null_cnt;
+      } else {
+        PushRecycledString(values[i]);
+        if (zone_map != nullptr) {
+          mn = (non_null == 0) ? values[i] : std::min(mn, values[i]);
+          mx = (non_null == 0) ? values[i] : std::max(mx, values[i]);
+        }
+        ++non_null;
+      }
     }
   }
   if (non_null > 0 && !observed_collation_) {
@@ -1064,11 +1089,43 @@ void DataChunk::InitializeImpl(size_t n, TypeFn&& type_at,
       zone_maps_[i].Reset();
     }
   } else {
+    std::vector<ColumnVector> pool;
+    pool.reserve(columns_.size() + spare_columns_.size());
+    for (ColumnVector& c : columns_) {
+      pool.push_back(std::move(c));
+    }
+    for (ColumnVector& c : spare_columns_) {
+      pool.push_back(std::move(c));
+    }
     columns_.clear();
+    spare_columns_.clear();
     column_names_.assign(n, {});
     columns_.reserve(n);
     for (size_t i = 0; i < n; ++i) {
-      columns_.emplace_back(type_at(i), capacity);
+      const ValueType want = type_at(i);
+      bool reused = false;
+      for (size_t p = 0; p < pool.size(); ++p) {
+        if (pool[p].Type() == want) {
+          ColumnVector cv = std::move(pool[p]);
+          pool[p] = std::move(pool.back());
+          pool.pop_back();
+          cv.Reset();
+          if (capacity > 0) {
+            cv.Reserve(capacity);
+          }
+          columns_.push_back(std::move(cv));
+          reused = true;
+          break;
+        }
+      }
+      if (!reused) {
+        columns_.emplace_back(want, capacity);
+      }
+    }
+    for (ColumnVector& c : pool) {
+      if (spare_columns_.size() < 16) {
+        spare_columns_.push_back(std::move(c));
+      }
     }
     zone_maps_.assign(n, {});
   }
@@ -1714,6 +1771,12 @@ void DataChunk::ProjectColumnsInPlace(std::span<const size_t> projected_cols) {
       const size_t first = moved_to[src];
       next_cols.push_back(next_cols[first]);
       next_zms.push_back(next_zms[first]);
+    }
+  }
+  for (size_t s = 0; s < src_count; ++s) {
+    if (moved_to[s] == std::numeric_limits<size_t>::max() &&
+        spare_columns_.size() < 16) {
+      spare_columns_.push_back(std::move(columns_[s]));
     }
   }
   columns_.swap(next_cols);

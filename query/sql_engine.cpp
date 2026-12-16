@@ -4288,13 +4288,48 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   }
   OptimizerOptions core_opt_options = OptimizerOptions::Default();
   core_opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
+  const bool can_thread_cache_core =
+      !shared_core && !core_fingerprint.empty() && database_ != nullptr &&
+      !HasSessionLocalDefinitions() &&
+      ctx.txn_.SnapshotTimestamp() >= database_->LastCatalogCommitTimestamp() &&
+      !AnyResolvedTableHasClusteredOrder(ctx);
+  string core_cache_key;
+  if (can_thread_cache_core) {
+    std::ostringstream ks;
+    ks << "grouped_core:" << (allow_snapshot_proof_scans_ ? '1' : '0') << '\n'
+       << core_fingerprint << "sel=";
+    for (const NamedExpr& item : core.select_) {
+      ks << item.name << ':'
+         << (item.expression ? item.expression->ToString() : "") << ';';
+    }
+    if (!core.order_expressions_.empty()) {
+      ks << "\nord=";
+      for (const Expr& oe : core.order_expressions_) {
+        ks << (oe ? oe->ToString() : "") << ';';
+      }
+    }
+    core_cache_key = ks.str();
+  }
   optional<StatusOr<Plan>> cached_core_plan;
   const auto optimize_core_once = [&]() -> const StatusOr<Plan>& {
     if (!cached_core_plan.has_value()) {
+      Plan thread_cached_core;
+      if (can_thread_cache_core && !core_cache_key.empty()) {
+        if (CompiledPlanPtr hit = FindThreadCompiledPlan(
+                core_cache_key, database_, database_->SchemaEpoch());
+            hit != nullptr && hit->plan != nullptr &&
+            GroupingCoreCovers(hit->plan->GetSchema(), core.select_)) {
+          thread_cached_core = hit->plan;
+        }
+      }
       StatusOr<Plan> res =
-          shared_core ? StatusOr<Plan>(shared_core)
-                      : Optimizer::Optimize(core, ctx, core_opt_options);
-      if (!shared_core && !core.order_expressions_.empty() &&
+          shared_core
+              ? StatusOr<Plan>(shared_core)
+              : (thread_cached_core
+                     ? StatusOr<Plan>(thread_cached_core)
+                     : Optimizer::Optimize(core, ctx, core_opt_options));
+      if (!shared_core && !thread_cached_core &&
+          !core.order_expressions_.empty() &&
           (!res.HasValue() || PlanTreeHasSort(res.Value()))) {
         QueryData unordered_core = core;
         ClearOrder(unordered_core);
@@ -4303,12 +4338,27 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       if (!res.HasValue()) {
         WarnOnUnexpectedOptimizerFailure(res.GetStatus(),
                                          "Optimizer::Optimize");
-      } else if (!shared_core && !core_fingerprint.empty() &&
-                 core.order_expressions_.empty() &&
-                 shared_grouping_cores_.size() < 8 &&
-                 GroupingCoreCovers(res.Value()->GetSchema(), core.select_)) {
-        shared_grouping_cores_.push_back(SharedGroupingCore{
-            .fingerprint = core_fingerprint, .plan = res.Value()});
+      } else {
+        if (!shared_core && !core_fingerprint.empty() &&
+            core.order_expressions_.empty() &&
+            shared_grouping_cores_.size() < 8 &&
+            GroupingCoreCovers(res.Value()->GetSchema(), core.select_)) {
+          shared_grouping_cores_.push_back(SharedGroupingCore{
+              .fingerprint = core_fingerprint, .plan = res.Value()});
+        }
+        if (can_thread_cache_core && !thread_cached_core &&
+            !core_cache_key.empty() && !res.Value()->ContainsParameterSlots() &&
+            !AnyResolvedTableHasClusteredOrder(ctx)) {
+          auto compiled = make_shared<CompiledPlan>();
+          compiled->kind = CompiledPlan::Kind::kSelect;
+          compiled->database = database_;
+          compiled->epoch = database_->SchemaEpoch();
+          compiled->opt_bits = CurrentPlanOptToggleBits();
+          compiled->plan = res.Value();
+          compiled->retained_tables = CollectMapValues(ctx.tables_);
+          compiled->retained_stats = CollectMapValues(ctx.stats_);
+          StoreThreadCompiledPlan(core_cache_key, std::move(compiled));
+        }
       }
       cached_core_plan.emplace(std::move(res));
     }

@@ -3810,4 +3810,42 @@ TEST_F(SqlEngineExtraTest, FilteredSmallDimJoinStatsDoNotCollapseToZero) {
   EXPECT_EQ(plan.find("estimated rows: 0)"), std::string::npos) << plan;
 }
 
+TEST_F(SqlEngineExtraTest, GroupedCorePlanCacheHitsAndInvalidatesOnDdl) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE w5_a (ak INT64, bk INT64, v DOUBLE)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE w5_b (bk INT64, nm STRING(MAX))");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO w5_a VALUES (1, 10, 5.0), (2, 10, 7.0), (3, 20, 9.0)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO w5_b VALUES (10, 'X'), (20, 'Y')");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  const std::string q =
+      "SELECT b.nm, SUM(a.v) AS s FROM w5_a a, w5_b b "
+      "WHERE a.bk = b.bk AND b.bk = a.bk "
+      "GROUP BY b.nm ORDER BY b.nm";
+  auto ctx1 = database_->BeginReadOnlyContext();
+  const auto r1 = RunSql(engine_.get(), &ctx1, q);
+  ASSERT_EQ(ctx1.PreCommit(), Status::kSuccess);
+  auto ctx2 = database_->BeginReadOnlyContext();
+  const auto r2 = RunSql(engine_.get(), &ctx2, q);
+  ASSERT_EQ(ctx2.PreCommit(), Status::kSuccess);
+  ASSERT_EQ(r1, r2);
+  ASSERT_EQ(r1.size(), 2U);
+  EXPECT_EQ(r1[0][0].AsStringView(), "X");
+  EXPECT_DOUBLE_EQ(r1[0][1].value.double_value, 12.0);
+  EXPECT_EQ(r1[1][0].AsStringView(), "Y");
+  EXPECT_DOUBLE_EQ(r1[1][1].value.double_value, 9.0);
+
+  auto ctx_ins = database_->BeginContext();
+  RunSql(engine_.get(), &ctx_ins, "INSERT INTO w5_a VALUES (4, 20, 1.0)");
+  ASSERT_EQ(ctx_ins.PreCommit(), Status::kSuccess);
+  auto ctx3 = database_->BeginReadOnlyContext();
+  const auto r3 = RunSql(engine_.get(), &ctx3, q);
+  ASSERT_EQ(ctx3.PreCommit(), Status::kSuccess);
+  ASSERT_EQ(r3.size(), 2U);
+  EXPECT_DOUBLE_EQ(r3[1][1].value.double_value, 10.0);
+}
+
 }  // namespace tinylamb

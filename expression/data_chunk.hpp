@@ -340,6 +340,7 @@ class DataChunk {
                                      std::span<const size_t> projected_cols);
 
   std::vector<ColumnVector> columns_;
+  std::vector<ColumnVector> spare_columns_;
   std::vector<std::string> column_names_;
   std::vector<ZoneMap> zone_maps_;
   std::vector<RowPosition> positions_;
