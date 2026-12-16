@@ -1593,7 +1593,7 @@ double ColumnStats::EstimateEqual(const Value& raw_value) const {
   for (const auto* list :
        {&most_common_values_, &lowest_values_, &highest_values_}) {
     for (const ValueFrequency& f : *list) {
-      if (SameValue(f.value, *value)) {
+      if (f.count > 0 && SameValue(f.value, *value)) {
         return Dbl(f.count);
       }
     }
@@ -1603,7 +1603,10 @@ double ColumnStats::EstimateEqual(const Value& raw_value) const {
         CompareForOrderBy(b.upper, *value) < 0) {
       continue;
     }
-    return b.distinct == 0 ? 0.0 : Dbl(b.count) / Dbl(b.distinct);
+    if (b.count > 0 && b.distinct > 0) {
+      return Dbl(b.count) / Dbl(b.distinct);
+    }
+    return Dbl(non_null_count_) / Dbl(distinct_count_);
   }
   return histogram_.empty() ? Dbl(non_null_count_) / Dbl(distinct_count_) : 0.0;
 }

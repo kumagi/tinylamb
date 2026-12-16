@@ -4888,6 +4888,10 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   std::array<int64_t, 4> kvals{};
   std::array<std::string_view, 4> kstrs{};
   const bool use_varchar_keys = compact_->has_varchar_key;
+  bool has_last_i64_key = false;
+  int64_t last_i64_key = 0;
+  uint8_t last_i64_null = 0;
+  uint32_t last_i64_gid = CompactState::kEmptyBucket;
   for (size_t idx = 0; idx < active_rows; ++idx) {
     current_row_idx = idx;
     if ((idx & 4095U) == 0) {
@@ -4909,6 +4913,11 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           kvals[0] = 0;
         } else {
           kvals[0] = key_ptrs[0][phys_r];
+        }
+        if (has_last_i64_key && null_mask == last_i64_null &&
+            kvals[0] == last_i64_key) {
+          compact_gids_[idx] = last_i64_gid;
+          continue;
         }
       } else {
         for (size_t k = 0; k < ng; ++k) {
@@ -5013,10 +5022,19 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
 
     compact_gids_[idx] = gid;
+    if (!use_varchar_keys && ng == 1) {
+      has_last_i64_key = true;
+      last_i64_key = kvals[0];
+      last_i64_null = null_mask;
+      last_i64_gid = gid;
+    }
     if (__builtin_expect(inserted_new_group || grant_exhausted, 0)) {
       RETURN_IF_FAIL(apply_aggregates(agg_batch_start, idx + 1));
       agg_batch_start = idx + 1;
       RETURN_IF_FAIL(flush_compact_if_needed(grant_exhausted));
+      if (compact_->Empty()) {
+        has_last_i64_key = false;
+      }
     }
   }
   if (agg_batch_start < active_rows) {

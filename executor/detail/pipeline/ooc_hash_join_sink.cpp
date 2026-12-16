@@ -1597,7 +1597,7 @@ Status PublishDynamicFilters(const PipelineContext* ctx, OocHashJoinContext& jc,
         }
         continue;
       }
-      RuntimeFilterBuilder cb;
+      RuntimeFilterBuilder cb(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
       cb.Reserve(jc.build_rows.size());
       ValueType ct = ValueType::kNull;
       bool ok = true;
@@ -1705,19 +1705,20 @@ Status TryBuildColumnarBuildChunk(const Ctx* ctx, JoinCtx& jc,
       break;
     }
   }
-  const size_t max_rows = all_fixed_width ? size_t{4000000} : size_t{65536};
+  const size_t max_rows = all_fixed_width ? size_t{4000000} : size_t{1000000};
+  const size_t max_bytes =
+      all_fixed_width ? (size_t{64} << 20) : (size_t{256} << 20);
   const size_t est_bytes =
       all_fixed_width ? jc.build_rows.size() * ((ncols * sizeof(int64_t)) +
                                                 sizeof(RowPosition) + 1)
                       : mem_bytes;
   if (ncols == 0 || jc.build_rows.empty() || jc.build_rows.size() > max_rows ||
-      spec.residual_predicate ||
+      jc.key_mode != KeyMode::kInt64 || spec.residual_predicate ||
       (!build_only_outer && spec.kind != JoinKind::kInner &&
        spec.kind != JoinKind::kSemi) ||
       (ctx != nullptr && ctx->OperatorBudgetBytes() < (size_t{2} << 20)) ||
-      (all_fixed_width &&
-       (est_bytes > (size_t{64} << 20) ||
-        (ctx != nullptr && est_bytes > ctx->OperatorBudgetBytes() / 4)))) {
+      est_bytes > max_bytes ||
+      (ctx != nullptr && est_bytes > ctx->OperatorBudgetBytes() / 4)) {
     return Status::kSuccess;
   }
   const bool need_res = jc.resident_grant_cache != nullptr && est_bytes > 0;
@@ -1968,6 +1969,158 @@ void PipelineJoinHashIndex::Insert(uint64_t hash, int64_t int_key,
     }
     idx = (idx + 1) & mask_;
   }
+}
+
+Status PipelineJoinHashIndex::BuildInt64Parallel(
+    const std::vector<Row>& rows, slot_t key_col, size_t dop,
+    RuntimeFilterBuilder* rf_builder) {
+  const size_t n = rows.size();
+  Init(KeyMode::kInt64, n);
+  if (n == 0) {
+    return Status::kSuccess;
+  }
+  entries_.assign(n, Entry{.row = 0, .next = kNil});
+  const size_t cap = slots_.size();
+  constexpr size_t kParts = 64;
+  if (cap < kParts * 16 || dop <= 1) {
+    for (size_t r = 0; r < n; ++r) {
+      const Row& row = rows[r];
+      if (key_col >= row.Count() || !IsIntOrDate(row[key_col].type)) {
+        if (rf_builder != nullptr) {
+          rf_builder->ObserveNull();
+        }
+        continue;
+      }
+      const int64_t k = row[key_col].value.int_value;
+      Insert(HashInt64(k), k, {}, r);
+      if (rf_builder != nullptr) {
+        rf_builder->Observe(k);
+      }
+    }
+    return Status::kSuccess;
+  }
+  const size_t part_size = cap / kParts;
+  const auto shift = static_cast<unsigned>(std::countr_zero(part_size));
+  struct KeyItem {
+    size_t row_idx;
+    int64_t key;
+    uint64_t hash;
+  };
+  const size_t workers = std::min<size_t>(dop, 16);
+  std::vector<std::array<std::vector<KeyItem>, kParts>> worker_parts(workers);
+  std::vector<uint8_t> worker_saw_null(workers, 0);
+  const size_t rows_per_worker = (n + workers - 1) / workers;
+  RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
+    const size_t begin = w * rows_per_worker;
+    const size_t end = std::min(n, begin + rows_per_worker);
+    if (begin >= end) {
+      return;
+    }
+    auto& parts = worker_parts[w];
+    const size_t est = ((end - begin) / kParts) + 16;
+    for (size_t p = 0; p < kParts; ++p) {
+      parts[p].reserve(est);
+    }
+    bool saw_null = false;
+    for (size_t r = begin; r < end; ++r) {
+      const Row& row = rows[r];
+      if (key_col >= row.Count() || !IsIntOrDate(row[key_col].type)) {
+        saw_null = true;
+        continue;
+      }
+      const int64_t k = row[key_col].value.int_value;
+      const uint64_t h = HashInt64(k);
+      const size_t p = (h & mask_) >> shift;
+      parts[p].push_back(KeyItem{.row_idx = r, .key = k, .hash = h});
+    }
+    if (saw_null) {
+      worker_saw_null[w] = 1;
+    }
+  }));
+
+  std::array<std::vector<KeyItem>, kParts> overflows;
+  std::array<size_t, kParts> part_occ{};
+  std::atomic<size_t> next_p{0};
+  RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t /*w*/) {
+    for (;;) {
+      const size_t p = next_p.fetch_add(1, std::memory_order_relaxed);
+      if (p >= kParts) {
+        break;
+      }
+      const size_t slot_begin = p * part_size;
+      const size_t slot_end = slot_begin + part_size;
+      size_t local_occ = 0;
+      auto& ovf = overflows[p];
+      for (size_t w = 0; w < workers; ++w) {
+        for (const KeyItem& item : worker_parts[w][p]) {
+          size_t idx = item.hash & mask_;
+          bool placed = false;
+          while (idx < slot_end) {
+            const size_t head = slots_[idx];
+            if (head == kNil) {
+              slot_int_keys_[idx] = item.key;
+              slots_[idx] = item.row_idx;
+              entries_[item.row_idx] = Entry{.row = item.row_idx, .next = kNil};
+              ++local_occ;
+              placed = true;
+              break;
+            }
+            if (slot_int_keys_[idx] == item.key) {
+              entries_[item.row_idx] = Entry{.row = item.row_idx, .next = head};
+              slots_[idx] = item.row_idx;
+              placed = true;
+              break;
+            }
+            ++idx;
+          }
+          if (!placed) {
+            ovf.push_back(item);
+          }
+        }
+        std::vector<KeyItem>().swap(worker_parts[w][p]);
+      }
+      part_occ[p] = local_occ;
+    }
+  }));
+
+  for (size_t p = 0; p < kParts; ++p) {
+    occupied_slots_ += part_occ[p];
+    for (const KeyItem& item : overflows[p]) {
+      size_t idx = item.hash & mask_;
+      for (;;) {
+        const size_t head = slots_[idx];
+        if (head == kNil) {
+          slot_int_keys_[idx] = item.key;
+          slots_[idx] = item.row_idx;
+          entries_[item.row_idx] = Entry{.row = item.row_idx, .next = kNil};
+          ++occupied_slots_;
+          break;
+        }
+        if (slot_int_keys_[idx] == item.key) {
+          entries_[item.row_idx] = Entry{.row = item.row_idx, .next = head};
+          slots_[idx] = item.row_idx;
+          break;
+        }
+        idx = (idx + 1) & mask_;
+      }
+    }
+  }
+
+  if (rf_builder != nullptr) {
+    for (uint8_t sn : worker_saw_null) {
+      if (sn != 0U) {
+        rf_builder->ObserveNull();
+        break;
+      }
+    }
+    rf_builder->Reserve(occupied_slots_);
+    for (size_t s = 0; s < cap; ++s) {
+      if (slots_[s] != kNil) {
+        rf_builder->Observe(slot_int_keys_[s]);
+      }
+    }
+  }
+  return Status::kSuccess;
 }
 
 size_t PipelineJoinHashIndex::Find(uint64_t hash, int64_t int_key,
@@ -3072,38 +3225,48 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       bool, all_same_int,
       DetectInt64KeyMode(ctx, jc.build_rows, bcols, jc.any_null_safe,
                          &jc.key_mode, &jc.int_key_type, &first_t));
-  RuntimeFilterBuilder rf_builder;
+  RuntimeFilterBuilder rf_builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
   const bool rf_kind_ok = spec.kind == JoinKind::kInner ||
                           (spec.kind == JoinKind::kSemi && !spec.build_left);
   const bool collect_rf = spec.dynamic_filter && !jc.any_null_safe &&
                           rf_kind_ok && bcols.size() == 1 &&
                           ProbeCols(spec).size() == 1 && all_same_int;
-  if (collect_rf) {
-    rf_builder.Reserve(jc.build_rows.size());
-  }
   const bool small_rf = spec.kind == JoinKind::kInner && !jc.any_null_safe &&
                         !jc.build_rows.empty() &&
                         jc.build_rows.size() <= kSmallBuildThreshold &&
                         bcols.size() == 1;
   size_t small_distinct = 0;
-  RETURN_IF_FAIL(BuildHashIndexWithCallback(
-      ctx, SideOf(jc), &key_scratch_,
-      [&](size_t idx, const Row& row, const ExtractedJoinKey& k,
-          std::string_view bk) {
-        if (k.valid) {
-          if (small_rf && jc.hash_index.Find(k.hash, k.int_key, bk) == kNil) {
-            ++small_distinct;
+  const size_t parallel_dop = (ctx != nullptr && ctx->permitted_dop > 1)
+                                  ? ParallelWorkerCount(ctx->permitted_dop)
+                                  : 1;
+  if (jc.key_mode == KeyMode::kInt64 && !small_rf && !jc.any_null_safe &&
+      bcols.size() == 1 && jc.build_rows.size() >= 65536 && parallel_dop > 1) {
+    RETURN_IF_FAIL(
+        jc.hash_index.BuildInt64Parallel(jc.build_rows, bcols[0], parallel_dop,
+                                         collect_rf ? &rf_builder : nullptr));
+  } else {
+    if (collect_rf) {
+      rf_builder.Reserve(jc.build_rows.size());
+    }
+    RETURN_IF_FAIL(BuildHashIndexWithCallback(
+        ctx, SideOf(jc), &key_scratch_,
+        [&](size_t idx, const Row& row, const ExtractedJoinKey& k,
+            std::string_view bk) {
+          if (k.valid) {
+            if (small_rf && jc.hash_index.Find(k.hash, k.int_key, bk) == kNil) {
+              ++small_distinct;
+            }
+            jc.hash_index.Insert(k.hash, k.int_key, bk, idx);
+            if (collect_rf && bcols[0] < row.Count() &&
+                IsIntOrDate(row[bcols[0]].type)) {
+              rf_builder.Observe(row[bcols[0]].value.int_value);
+            }
+          } else if (collect_rf) {
+            rf_builder.ObserveNull();
           }
-          jc.hash_index.Insert(k.hash, k.int_key, bk, idx);
-          if (collect_rf && bcols[0] < row.Count() &&
-              IsIntOrDate(row[bcols[0]].type)) {
-            rf_builder.Observe(row[bcols[0]].value.int_value);
-          }
-        } else if (collect_rf) {
-          rf_builder.ObserveNull();
-        }
-      },
-      1023U));
+        },
+        1023U));
+  }
   jc.finalized = true;
   jc.small_build_runtime_filter = small_rf;
   jc.small_build_distinct_keys = small_distinct;

@@ -3778,4 +3778,36 @@ TEST_F(SqlEngineExtraTest, ExtractYearGroupedDerivedJoinUsesCanonicalPipeline) {
   EXPECT_DOUBLE_EQ(rows[1][2].value.double_value, 150.0);
 }
 
+TEST_F(SqlEngineExtraTest, FilteredSmallDimJoinStatsDoNotCollapseToZero) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE w4_reg (rk INT64, rn STRING(MAX))");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE w4_nat (nk INT64, rk INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO w4_reg VALUES "
+         "(0, 'AFRICA'), (1, 'AMERICA'), (2, 'ASIA'), "
+         "(3, 'EUROPE'), (4, 'MIDDLE EAST')");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO w4_nat VALUES "
+         "(0, 0), (1, 0), (2, 1), (3, 1), (4, 2), "
+         "(5, 2), (6, 3), (7, 3), (8, 4), (9, 4)");
+  RunSql(engine_.get(), context_.get(), "ANALYZE");
+
+  const auto rows = RunSql(engine_.get(), context_.get(),
+                           "SELECT COUNT(*) FROM w4_nat n, w4_reg r "
+                           "WHERE n.rk = r.rk AND r.rn = 'AFRICA'");
+  const auto explain = RunSql(engine_.get(), context_.get(),
+                              "EXPLAIN SELECT COUNT(*) FROM w4_nat n, w4_reg r "
+                              "WHERE n.rk = r.rk AND r.rn = 'AFRICA'");
+
+  std::string plan;
+  for (const Row& r : explain) {
+    plan.append(r[0].AsStringView());
+    plan.push_back('\n');
+  }
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0].AsInt64(), 2);
+  EXPECT_EQ(plan.find("estimated rows: 0)"), std::string::npos) << plan;
+}
+
 }  // namespace tinylamb

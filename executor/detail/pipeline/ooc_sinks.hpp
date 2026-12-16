@@ -725,6 +725,8 @@ class PipelineJoinHashIndex {
   void Init(KeyMode mode, size_t expected_entries);
   void Insert(uint64_t hash, int64_t int_key, std::string_view byte_key,
               size_t row_index);
+  Status BuildInt64Parallel(const std::vector<Row>& rows, slot_t key_col,
+                            size_t dop, RuntimeFilterBuilder* rf_builder);
   [[nodiscard]] size_t Find(uint64_t hash, int64_t int_key,
                             std::string_view byte_key) const;
   [[nodiscard]] size_t ChainNext(size_t entry) const;
