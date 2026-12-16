@@ -4726,6 +4726,139 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     const uint32_t* gids = compact_gids_.data();
     CompactState::CompactAggSlot* slots = compact_->slots.data();
     uint8_t* metas = compact_->slot_meta.data();
+    if (!input_has_sel && !use_selection && na <= 32 &&
+        !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+      std::array<JitGroupAggSpec, 32> specs{};
+      std::array<const int64_t*, 32> col_vals{};
+      std::array<const uint8_t*, 32> col_nulls{};
+      bool can_jit = true;
+      for (size_t a = 0; a < na; ++a) {
+        if (aggregates_[a] == nullptr) {
+          can_jit = false;
+          break;
+        }
+        const CompactAggInputView& av = compact_agg_views_[a];
+        if (av.is_count_star) {
+          specs[a] = {.kind = JitStageAggKind::kCountStar};
+          continue;
+        }
+        if (av.all_null) {
+          can_jit = false;
+          break;
+        }
+        if (av.has_nulls) {
+          if (group_agg_jit_nulls_.size() < na) {
+            group_agg_jit_nulls_.resize(na);
+          }
+          group_agg_jit_nulls_[a].resize(range_end);
+          UnpackNullBitmapToBytes(av.col->NullBitmap(), range_end,
+                                  group_agg_jit_nulls_[a].data());
+          col_nulls[a] = group_agg_jit_nulls_[a].data() + range_begin;
+        }
+        if (av.agg_type == AT::kCount) {
+          specs[a] = {.kind = JitStageAggKind::kCountExpr,
+                      .nullable = av.has_nulls};
+          col_vals[a] = nullptr;
+        } else if (av.agg_type == AT::kSum) {
+          if (av.i64 != nullptr) {
+            specs[a] = {.kind = JitStageAggKind::kSumInt64,
+                        .meta_kind_byte = CompactState::kKindInt64,
+                        .nullable = av.has_nulls};
+            col_vals[a] = av.i64 + range_begin;
+          } else if (av.f64 != nullptr) {
+            specs[a] = {.kind = JitStageAggKind::kSumDouble,
+                        .meta_kind_byte = CompactState::kKindDouble,
+                        .nullable = av.has_nulls};
+            col_vals[a] =
+                reinterpret_cast<const int64_t*>(av.f64 + range_begin);
+          } else {
+            can_jit = false;
+            break;
+          }
+        } else if (av.agg_type == AT::kAvg) {
+          if (av.i64 != nullptr) {
+            specs[a] = {.kind = JitStageAggKind::kAvgDouble,
+                        .meta_kind_byte = CompactState::kKindDouble,
+                        .input_is_int64 = true,
+                        .nullable = av.has_nulls};
+            col_vals[a] = av.i64 + range_begin;
+          } else if (av.f64 != nullptr) {
+            specs[a] = {.kind = JitStageAggKind::kAvgDouble,
+                        .meta_kind_byte = CompactState::kKindDouble,
+                        .input_is_int64 = false,
+                        .nullable = av.has_nulls};
+            col_vals[a] =
+                reinterpret_cast<const int64_t*>(av.f64 + range_begin);
+          } else {
+            can_jit = false;
+            break;
+          }
+        } else if (av.agg_type == AT::kMin || av.agg_type == AT::kMax) {
+          const bool is_min = (av.agg_type == AT::kMin);
+          if (av.i64 != nullptr) {
+            specs[a] = {.kind = is_min ? JitStageAggKind::kMinInt64
+                                       : JitStageAggKind::kMaxInt64,
+                        .meta_kind_byte = av.col_type == VT::kDate
+                                              ? CompactState::kKindDate
+                                              : CompactState::kKindInt64,
+                        .nullable = av.has_nulls};
+            col_vals[a] = av.i64 + range_begin;
+          } else if (av.f64 != nullptr) {
+            specs[a] = {.kind = is_min ? JitStageAggKind::kMinDouble
+                                       : JitStageAggKind::kMaxDouble,
+                        .meta_kind_byte = CompactState::kKindDouble,
+                        .nullable = av.has_nulls};
+            col_vals[a] =
+                reinterpret_cast<const int64_t*>(av.f64 + range_begin);
+          } else {
+            can_jit = false;
+            break;
+          }
+        } else {
+          can_jit = false;
+          break;
+        }
+      }
+      if (can_jit) {
+        auto specs_same = [&]() {
+          if (!group_agg_jit_.has_value() ||
+              group_agg_jit_specs_.size() != na) {
+            return false;
+          }
+          for (size_t a = 0; a < na; ++a) {
+            if (group_agg_jit_specs_[a].kind != specs[a].kind ||
+                group_agg_jit_specs_[a].meta_kind_byte !=
+                    specs[a].meta_kind_byte ||
+                group_agg_jit_specs_[a].input_is_int64 !=
+                    specs[a].input_is_int64 ||
+                group_agg_jit_specs_[a].nullable != specs[a].nullable) {
+              return false;
+            }
+          }
+          return true;
+        };
+        if (!specs_same()) {
+          group_agg_jit_ = JitGroupAggKernel::Compile(
+              std::span<const JitGroupAggSpec>(specs.data(), na));
+          if (group_agg_jit_.has_value()) {
+            group_agg_jit_specs_.assign(specs.data(), specs.data() + na);
+          }
+        }
+        if (group_agg_jit_.has_value()) {
+          static_assert(sizeof(CompactState::CompactAggSlot) ==
+                        sizeof(JitGroupAggSlot));
+          const size_t batch_len = range_end - range_begin;
+          const size_t done = group_agg_jit_->Execute(
+              gids + range_begin, batch_len, col_vals.data(), col_nulls.data(),
+              reinterpret_cast<JitGroupAggSlot*>(slots), metas);
+          ++group_agg_jit_batches_;
+          if (done == batch_len) {
+            return Status::kSuccess;
+          }
+          range_begin += done;
+        }
+      }
+    }
     const uint32_t* filt_sel =
         use_selection ? input_filter_selected_.data() : nullptr;
     const uint32_t* phys_sel =
@@ -5976,6 +6109,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       }
       FlushOocPeakMemory(w->mem_bytes_, &w->last_reported_peak_bytes_);
       total_input_rows_ += w->total_input_rows_;
+      group_agg_jit_batches_ += w->group_agg_jit_batches_;
       filtered_input_rows_ += w->filtered_input_rows_;
       int64_fast_key_rows_ += w->int64_fast_key_rows_;
       any_spilled |= w->spilled_;
@@ -6955,7 +7089,7 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
     } else {
       out << groups;
     }
-    out << ", input_rows=" << total_input_rows_;
+    out << ", input_rows=" << total_input_rows_ << ")";
     size_t jit_agg_cnt = 0;
     for (const auto& j : agg_child_jit_) {
       if (j.has_value()) {
@@ -6967,10 +7101,20 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
         ++jit_agg_cnt;
       }
     }
-    if (jit_agg_cnt > 0) {
-      out << ", jit_agg=" << jit_agg_cnt;
+    if (jit_agg_cnt > 0 || group_agg_jit_batches_ > 0) {
+      out << " [";
+      if (jit_agg_cnt > 0) {
+        out << "jit_agg=" << jit_agg_cnt;
+      }
+      if (group_agg_jit_batches_ > 0) {
+        if (jit_agg_cnt > 0) {
+          out << ", ";
+        }
+        out << "jit_group_agg=" << group_agg_jit_batches_;
+      }
+      out << "]";
     }
-    out << ")\n";
+    out << "\n";
   }
 }
 

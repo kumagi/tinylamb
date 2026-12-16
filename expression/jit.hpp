@@ -329,5 +329,57 @@ class JitStageProgram {
   std::vector<uint16_t> referenced_columns_;
 };
 
+// 16-byte per-(group, agg) accumulator slot matching
+// `OocGroupAggSink::CompactState::CompactAggSlot`.
+struct JitGroupAggSlot {
+  int64_t count{0};
+  int64_t value{0};  // int64_t or std::bit_cast<int64_t>(double)
+};
+static_assert(sizeof(JitGroupAggSlot) == 16);
+
+// Compile-time specification of one aggregate in a fused `JitGroupAggKernel`.
+struct JitGroupAggSpec {
+  JitStageAggKind kind{JitStageAggKind::kCountStar};
+  // Meta tag byte written on first non-null value for a group (e.g.
+  // kKindInt64 / kKindDate / kKindDouble). Ignored for kCountStar / kCountExpr.
+  uint8_t meta_kind_byte{0};
+  // True when input column holds int64_t values for kAvgDouble (needs sitofp).
+  bool input_is_int64{false};
+  // True when the aggregate column may contain nulls in this batch.
+  bool nullable{false};
+};
+
+// Whole-Stage LLVM ORC JIT kernel that fuses all `specs.size()` grouped
+// aggregate updates into a single pass over `gids[0..count)` so each group's
+// `JitGroupAggSlot` cache line is touched once per row.
+class JitGroupAggKernel {
+ public:
+  struct Impl;
+  JitGroupAggKernel(const JitGroupAggKernel&) = default;
+  JitGroupAggKernel& operator=(const JitGroupAggKernel&) = default;
+  JitGroupAggKernel(JitGroupAggKernel&&) noexcept;
+  JitGroupAggKernel& operator=(JitGroupAggKernel&&) noexcept;
+  ~JitGroupAggKernel();
+
+  [[nodiscard]] static std::optional<JitGroupAggKernel> Compile(
+      std::span<const JitGroupAggSpec> specs);
+
+  // Processes rows `[0, count)`. Returns the number of rows cleanly applied;
+  // `< count` means row `ret` encountered int64/double overflow or non-finite
+  // double and was NOT applied (caller resumes scalar fallback at `ret`).
+  [[nodiscard]] size_t Execute(const uint32_t* gids, size_t count,
+                               const int64_t* const* col_vals,
+                               const uint8_t* const* col_nulls,
+                               JitGroupAggSlot* slots,
+                               uint8_t* metas) const noexcept;
+
+  [[nodiscard]] size_t AggCount() const noexcept;
+  [[nodiscard]] double CompileMilliseconds() const noexcept;
+
+ private:
+  explicit JitGroupAggKernel(std::shared_ptr<Impl> impl);
+  std::shared_ptr<Impl> impl_;
+};
+
 }  // namespace tinylamb
 #endif

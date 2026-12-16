@@ -2004,4 +2004,82 @@ TEST(JitTest, ExtractDatePartAndDictVarcharCaseMatchAst) {
   EXPECT_DOUBLE_EQ(case_out.ValueAt(3).AsDouble(), 0.0);
 }
 
+TEST(JitTest, GroupAggKernelFusesCountSumAvgMinMaxAndHandlesOverflow) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+
+  const std::array<JitGroupAggSpec, 5> specs{{
+      {.kind = JitStageAggKind::kCountStar},
+      {.kind = JitStageAggKind::kSumInt64,
+       .meta_kind_byte = 1,
+       .nullable = true},
+      {.kind = JitStageAggKind::kAvgDouble,
+       .meta_kind_byte = 3,
+       .input_is_int64 = true,
+       .nullable = false},
+      {.kind = JitStageAggKind::kMinDouble,
+       .meta_kind_byte = 3,
+       .nullable = false},
+      {.kind = JitStageAggKind::kMaxInt64,
+       .meta_kind_byte = 1,
+       .nullable = false},
+  }};
+  const auto kernel = JitGroupAggKernel::Compile(specs);
+  ASSERT_TRUE(kernel.has_value());
+
+  const std::array<uint32_t, 4> gids = {0, 1, 0, 1};
+  const std::array<int64_t, 4> i64_col = {10, 20, 30, 40};
+  const std::array<uint8_t, 4> i64_nulls = {0, 1, 0, 0};
+  const std::array<double, 4> dbl_col = {3.5, 1.25, 2.5, 4.75};
+  const std::array<const int64_t*, 5> col_vals = {
+      nullptr, i64_col.data(), i64_col.data(),
+      reinterpret_cast<const int64_t*>(dbl_col.data()), i64_col.data()};
+  const std::array<const uint8_t*, 5> col_nulls = {nullptr, i64_nulls.data(),
+                                                   nullptr, nullptr, nullptr};
+  std::array<JitGroupAggSlot, 10> slots{};
+  std::array<uint8_t, 10> metas{};
+
+  const size_t done =
+      kernel->Execute(gids.data(), 4, col_vals.data(), col_nulls.data(),
+                      slots.data(), metas.data());
+  EXPECT_EQ(done, 4U);
+  // Group 0: rows 0, 2
+  EXPECT_EQ(slots[0].count, 2);
+  EXPECT_EQ(slots[1].count, 2);
+  EXPECT_EQ(slots[1].value, 40);
+  EXPECT_EQ(metas[1], 1U);
+  EXPECT_EQ(slots[2].count, 2);
+  EXPECT_DOUBLE_EQ(std::bit_cast<double>(slots[2].value), 40.0);
+  EXPECT_DOUBLE_EQ(std::bit_cast<double>(slots[3].value), 2.5);
+  EXPECT_EQ(slots[4].value, 30);
+  // Group 1: rows 1 (null for agg1), 3
+  EXPECT_EQ(slots[5].count, 2);
+  EXPECT_EQ(slots[6].count, 1);
+  EXPECT_EQ(slots[6].value, 40);
+  EXPECT_DOUBLE_EQ(std::bit_cast<double>(slots[7].value), 60.0);
+  EXPECT_DOUBLE_EQ(std::bit_cast<double>(slots[8].value), 1.25);
+  EXPECT_EQ(slots[9].value, 40);
+
+  // Verify int64 overflow stops BEFORE mutating failing row.
+  const std::array<int64_t, 2> ovf_col = {std::numeric_limits<int64_t>::max(),
+                                          1};
+  const std::array<uint32_t, 2> ovf_gids = {0, 0};
+  const std::array<uint8_t, 2> no_nulls = {0, 0};
+  const std::array<double, 2> ok_dbl = {1.0, 2.0};
+  const std::array<const int64_t*, 5> ovf_vals = {
+      nullptr, ovf_col.data(), ovf_col.data(),
+      reinterpret_cast<const int64_t*>(ok_dbl.data()), ovf_col.data()};
+  const std::array<const uint8_t*, 5> ovf_nulls = {nullptr, no_nulls.data(),
+                                                   nullptr, nullptr, nullptr};
+  std::array<JitGroupAggSlot, 5> ovf_slots{};
+  std::array<uint8_t, 5> ovf_metas{};
+  const size_t ovf_done =
+      kernel->Execute(ovf_gids.data(), 2, ovf_vals.data(), ovf_nulls.data(),
+                      ovf_slots.data(), ovf_metas.data());
+  EXPECT_EQ(ovf_done, 1U);
+  EXPECT_EQ(ovf_slots[0].count, 1);
+  EXPECT_EQ(ovf_slots[1].value, std::numeric_limits<int64_t>::max());
+}
+
 }  // namespace tinylamb

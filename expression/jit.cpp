@@ -3521,6 +3521,230 @@ size_t ParseJitRowThresholdEnv(const char* name, size_t fallback) noexcept {
              : static_cast<size_t>(v);
 }
 }  // namespace
+struct JitGroupAggKernel::Impl {
+  using ExecFn = uint64_t (*)(const uint32_t*, uint64_t, const int64_t* const*,
+                              const uint8_t* const*, JitGroupAggSlot*,
+                              uint8_t*);
+#ifdef TINYLAMB_HAS_LLVM
+  shared_ptr<const jit_detail::CompiledModuleHandle> jit;
+#endif
+  ExecFn fn{nullptr};
+  size_t agg_count{0};
+  double compile_ms{0.0};
+};
+#ifdef TINYLAMB_HAS_LLVM
+namespace {
+using GroupAggImplPtr = shared_ptr<JitGroupAggKernel::Impl>;
+using GroupAggCache = jit_detail::SingleflightJitCache<string, GroupAggImplPtr>;
+// NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+GroupAggCache& group_agg_cache = *new GroupAggCache(128, size_t{8} << 20);
+
+bool EmitGroupAggKernel(IrUnit& u, span<const JitGroupAggSpec> specs,
+                        string_view fn_name) {
+  const size_t na = specs.size();
+  auto* slot_ty = llvm::StructType::get(*u.ctx, {u.i64, u.i64});
+  auto* fn = u.CreateFn(u.i64, {u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr},
+                        fn_name, LFn::ExternalLinkage, {}, {0, 2, 3});
+  auto* it = fn->arg_begin();
+  Val *gids = it++, *count = it++, *col_vals = it++, *col_nulls = it++,
+      *slots = it++, *metas = it++;
+  auto md = [&](uint32_t w) { return llvm::ConstantAsMetadata::get(u.I32(w)); };
+  llvm::MDNode* unlikely = llvm::MDNode::get(
+      *u.ctx,
+      {llvm::MDString::get(*u.ctx, "branch_weights"), md(1), md(100000)});
+
+  BB *entry = u.BB(fn, "entry"), *loop = u.BB(fn, "loop"),
+     *body = u.BB(fn, "body"), *store_bb = u.BB(fn, "store"),
+     *err_bb = u.BB(fn, "err"), *exit_bb = u.BB(fn, "exit");
+
+  SetIP(u, entry);
+  vector<Val*> val_ptrs(na, nullptr), null_ptrs(na, nullptr);
+  for (size_t a = 0; a < na; ++a) {
+    if (specs[a].kind != Agg::kCountStar) {
+      val_ptrs[a] = u.LoadAt(u.ptr, col_vals, u.I64(a));
+      if (specs[a].nullable) {
+        null_ptrs[a] = u.LoadAt(u.ptr, col_nulls, u.I64(a));
+      }
+    }
+  }
+  Br(u, loop);
+
+  SetIP(u, loop);
+  Phi* idx = u.b.CreatePHI(u.i64, 2, "idx");
+  idx->addIncoming(u.I64(0), entry);
+  CBr(u, u.Ult(idx, count), body, exit_bb);
+
+  SetIP(u, body);
+  Val* gid = u.Z64(u.LoadAt(u.i32, gids, idx));
+  Val* base_off = na == 1 ? gid : u.Mul(gid, u.I64(na));
+  Val* row_err = BFalse(u);
+  Ty* f64 = u.b.getDoubleTy();
+  Val* f64_zero = llvm::ConstantFP::get(f64, 0.0);
+
+  vector<Val*> offs(na), new_cnts(na), new_vals(na), write_metas(na);
+  for (size_t a = 0; a < na; ++a) {
+    const auto& sp = specs[a];
+    Val* off = a == 0 ? base_off : u.Add(base_off, u.I64(a));
+    offs[a] = off;
+    Val* cnt_ptr = Gep(u, slot_ty, slots, {off, u.I32(0)});
+    Val* val_ptr = Gep(u, slot_ty, slots, {off, u.I32(1)});
+    Val* old_cnt = u.Load(u.i64, cnt_ptr);
+    if (sp.kind == Agg::kCountStar) {
+      new_cnts[a] = u.Add(old_cnt, u.I64(1));
+      new_vals[a] = nullptr;
+      write_metas[a] = BFalse(u);
+      continue;
+    }
+    Val* nn = sp.nullable ? u.Eq(u.LoadAt(u.i8, null_ptrs[a], idx), I8(u, 0))
+                          : BTrue(u);
+    Val* inc = u.Z64(nn);
+    new_cnts[a] = u.Add(old_cnt, inc);
+    if (sp.kind == Agg::kCountExpr) {
+      new_vals[a] = nullptr;
+      write_metas[a] = BFalse(u);
+      continue;
+    }
+    Val* old_val = u.Load(u.i64, val_ptr);
+    Val* raw = u.LoadAt(u.i64, val_ptrs[a], idx);
+    Val* first = u.Eq(old_cnt, u.I64(0));
+    write_metas[a] = sp.meta_kind_byte != 0 ? u.And(nn, first) : BFalse(u);
+    if (sp.kind == Agg::kSumInt64) {
+      Val* cur = u.Sel(first, u.I64(0), old_val);
+      auto [sv, so] = EmitOvf(u, Intr::sadd_with_overflow, cur, raw);
+      row_err = u.Or(row_err, u.And(nn, so));
+      new_vals[a] = u.Sel(nn, sv, old_val);
+    } else if (sp.kind == Agg::kMinInt64 || sp.kind == Agg::kMaxInt64) {
+      Val* better =
+          sp.kind == Agg::kMinInt64 ? u.Slt(raw, old_val) : u.Sgt(raw, old_val);
+      new_vals[a] = u.Sel(u.And(nn, u.Or(first, better)), raw, old_val);
+    } else if (sp.kind == Agg::kSumDouble || sp.kind == Agg::kAvgDouble) {
+      Val* val_f = sp.input_is_int64 ? u.b.CreateSIToFP(raw, f64)
+                                     : u.b.CreateBitCast(raw, f64);
+      Val* val_b = u.b.CreateBitCast(val_f, u.i64);
+      Val* cur_f = u.Sel(first, f64_zero, u.b.CreateBitCast(old_val, f64));
+      Val* sum_f = u.b.CreateFAdd(cur_f, val_f);
+      Val* sum_b = u.b.CreateBitCast(sum_f, u.i64);
+      Val* bad = u.Or(u.Not(EmitIsFiniteBits(u, val_b)),
+                      u.Not(EmitIsFiniteBits(u, sum_b)));
+      row_err = u.Or(row_err, u.And(nn, bad));
+      new_vals[a] = u.Sel(nn, sum_b, old_val);
+    } else if (sp.kind == Agg::kMinDouble || sp.kind == Agg::kMaxDouble) {
+      Val* val_f = u.b.CreateBitCast(raw, f64);
+      Val* cur_f = u.b.CreateBitCast(old_val, f64);
+      Val* is_nan = u.b.CreateFCmpUNO(val_f, val_f);
+      row_err = u.Or(row_err, u.And(nn, is_nan));
+      Val* better = sp.kind == Agg::kMinDouble
+                        ? u.b.CreateFCmpOLT(val_f, cur_f)
+                        : u.b.CreateFCmpOGT(val_f, cur_f);
+      new_vals[a] = u.Sel(u.And(nn, u.Or(first, better)), raw, old_val);
+    } else {
+      return false;
+    }
+  }
+  CBr(u, row_err, err_bb, store_bb, unlikely);
+
+  SetIP(u, store_bb);
+  for (size_t a = 0; a < na; ++a) {
+    Val* off = offs[a];
+    u.Store(new_cnts[a], Gep(u, slot_ty, slots, {off, u.I32(0)}));
+    if (new_vals[a] != nullptr) {
+      u.Store(new_vals[a], Gep(u, slot_ty, slots, {off, u.I32(1)}));
+    }
+    if (specs[a].meta_kind_byte != 0) {
+      Val* old_m = u.LoadAt(u.i8, metas, off);
+      Val* new_m = u.Sel(write_metas[a], I8(u, specs[a].meta_kind_byte), old_m);
+      u.StoreAt(u.i8, new_m, metas, off);
+    }
+  }
+  Val* next_idx = u.Add(idx, u.I64(1));
+  idx->addIncoming(next_idx, store_bb);
+  Br(u, loop);
+
+  SetIP(u, err_bb);
+  Ret(u, idx);
+
+  SetIP(u, exit_bb);
+  Ret(u, count);
+  return true;
+}
+}  // namespace
+#endif  // TINYLAMB_HAS_LLVM
+
+JitGroupAggKernel::JitGroupAggKernel(shared_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+JitGroupAggKernel::JitGroupAggKernel(JitGroupAggKernel&&) noexcept = default;
+JitGroupAggKernel& JitGroupAggKernel::operator=(JitGroupAggKernel&&) noexcept =
+    default;
+JitGroupAggKernel::~JitGroupAggKernel() = default;
+
+#ifndef TINYLAMB_HAS_LLVM
+optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
+    span<const JitGroupAggSpec>) {
+  return std::nullopt;
+}
+#else
+optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
+    span<const JitGroupAggSpec> specs) {
+  if (specs.empty() || specs.size() > 32) {
+    return std::nullopt;
+  }
+  string key = "GA;";
+  key.reserve(specs.size() * 8 + 8);
+  for (const auto& sp : specs) {
+    key.append(Str(sp.kind) + ":" + Str(sp.meta_kind_byte) + ":" +
+               (sp.input_is_int64 ? '1' : '0') + (sp.nullable ? '1' : '0') +
+               ';');
+  }
+  auto impl = group_agg_cache.GetOrCompile(
+      key,
+      [&]() -> GroupAggImplPtr {
+        InitializeLlvm();
+        const auto t0 = Clock::now();
+        IrUnit u("tinylamb_group_agg");
+        if (!EmitGroupAggKernel(u, specs, "tinylamb_group_agg_exec")) {
+          return nullptr;
+        }
+        auto jit = u.Compile("tinylamb_group_agg");
+        auto fn = jit ? jit->Lookup<Impl::ExecFn>("tinylamb_group_agg_exec")
+                      : nullptr;
+        if (fn == nullptr) {
+          return nullptr;
+        }
+        auto out = std::make_shared<Impl>();
+        out->jit = std::move(jit);
+        out->fn = fn;
+        out->agg_count = specs.size();
+        out->compile_ms = ElapsedMs(t0);
+        return out;
+      },
+      [](const GroupAggImplPtr& p) {
+        return p && p->jit ? p->jit->ChargedBytes() : 0;
+      });
+  return impl ? optional<JitGroupAggKernel>(JitGroupAggKernel(std::move(impl)))
+              : std::nullopt;
+}
+#endif
+
+size_t JitGroupAggKernel::Execute(const uint32_t* gids, size_t count,
+                                  const int64_t* const* col_vals,
+                                  const uint8_t* const* col_nulls,
+                                  JitGroupAggSlot* slots,
+                                  uint8_t* metas) const noexcept {
+  if (!impl_ || impl_->fn == nullptr || count == 0) {
+    return count;
+  }
+  return static_cast<size_t>(
+      CallJit(impl_->fn, gids, U64(count), col_vals, col_nulls, slots, metas));
+}
+
+size_t JitGroupAggKernel::AggCount() const noexcept {
+  return impl_ ? impl_->agg_count : 0;
+}
+
+double JitGroupAggKernel::CompileMilliseconds() const noexcept {
+  return impl_ ? impl_->compile_ms : 0.0;
+}
+
 size_t JitDefaultThresholdRows() noexcept {
   return ParseJitRowThresholdEnv("TINYLAMB_JIT_THRESHOLD_ROWS", 65'536);
 }
