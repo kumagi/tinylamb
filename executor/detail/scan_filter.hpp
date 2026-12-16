@@ -83,11 +83,13 @@ struct FilterCompileEnv {
 struct CompiledScanFilter {
   std::vector<SimpleComparePredicate> simple;
   std::vector<PrebuiltMembershipPredicate> prebuilt_membership;
+  std::vector<slot_t> not_null_columns;
   std::vector<Expression> residual;
   bool compile_decided_reject{false};
   struct DisjunctiveBranch {
     std::vector<SimpleComparePredicate> simple;
     std::vector<PrebuiltMembershipPredicate> prebuilt_membership;
+    std::vector<slot_t> not_null_columns;
     std::vector<Expression> residual;
   };
   std::vector<DisjunctiveBranch> disjunctive_branches;

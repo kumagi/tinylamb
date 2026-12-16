@@ -242,7 +242,8 @@ bool HasOnlySimplePredicates(
     const relational_detail::CompiledScanFilter& f) noexcept {
   return f.residual.empty() && f.disjunctive_branches.empty() &&
          !f.compile_decided_reject &&
-         (!f.simple.empty() || !f.prebuilt_membership.empty());
+         (!f.simple.empty() || !f.prebuilt_membership.empty() ||
+          !f.not_null_columns.empty());
 }
 
 bool IsSupportedIntMembership(
@@ -333,15 +334,24 @@ bool TryFilterTypedChunkSimple(
   }
   const size_t n = chunk.Size();
   for (const auto& p : filter.simple) {
+    const bool is_like = (p.op == BO::kLike || p.op == BO::kNotLike);
     if (p.column >= chunk.ColumnCount() || p.constant.IsNull() ||
-        !IsSimpleCmpOp(p.op)) {
+        (!IsSimpleCmpOp(p.op) && !is_like)) {
       return false;
     }
     const ColumnVector& col = chunk.ColumnAt(p.column);
     if (col.IsHeterogeneous() || col.Size() != n) {
       return false;
     }
-    if (p.column_payload) {
+    if (is_like) {
+      if (col.Type() != ValueType::kVarChar ||
+          p.constant.type != ValueType::kVarChar ||
+          col.ColumnCollation() != Collation::kNone ||
+          col.HasMixedCollation() || p.constant.IsCaseInsensitive() ||
+          (!col.HasDictCodes() && col.StringData().size() < n)) {
+        return false;
+      }
+    } else if (p.column_payload) {
       if (p.right_column >= chunk.ColumnCount()) {
         return false;
       }
@@ -392,10 +402,25 @@ bool TryFilterTypedChunkSimple(
     }
   }
 
+  for (const slot_t nc : filter.not_null_columns) {
+    if (nc >= chunk.ColumnCount()) {
+      return false;
+    }
+    const ColumnVector& col = chunk.ColumnAt(nc);
+    if (col.IsHeterogeneous() || col.Size() != n) {
+      return false;
+    }
+  }
+
   out_sel->clear();
   bool first = true;
+  bool any_like = false;
   for (size_t pi = 0; pi < filter.simple.size(); ++pi) {
     const auto& p = filter.simple[pi];
+    if (p.op == BO::kLike || p.op == BO::kNotLike) {
+      any_like = true;
+      continue;
+    }
     const ColumnVector& col = chunk.ColumnAt(p.column);
     const bool lnulls = HasAnyNullWord(col.NullBitmap());
     if (p.column_payload) {
@@ -471,6 +496,62 @@ bool TryFilterTypedChunkSimple(
     first = false;
     if (out_sel->empty()) {
       return true;
+    }
+  }
+  for (const slot_t nc : filter.not_null_columns) {
+    const ColumnVector& col = chunk.ColumnAt(nc);
+    if (col.Type() == ValueType::kNull) {
+      out_sel->clear();
+      return true;
+    }
+    if (HasAnyNullWord(col.NullBitmap())) {
+      FilterIndices(n, first, out_sel,
+                    [&](size_t r) noexcept { return !col.IsNull(r); });
+      first = false;
+      if (out_sel->empty()) {
+        return true;
+      }
+    }
+  }
+  if (any_like) {
+    for (const auto& p : filter.simple) {
+      if (p.op != BO::kLike && p.op != BO::kNotLike) {
+        continue;
+      }
+      const ColumnVector& col = chunk.ColumnAt(p.column);
+      const bool lnulls = HasAnyNullWord(col.NullBitmap());
+      const std::string_view rhs = p.constant.value.varchar_value;
+      const bool want_match = (p.op == BO::kLike);
+      if (col.HasDictCodes()) {
+        const auto& entries = col.DictEntries();
+        std::array<uint8_t, 256> code_ok{};
+        for (size_t c = 0; c < entries.size() && c < 256; ++c) {
+          code_ok[c] =
+              (relational_detail::FastLikeMatch(entries[c], rhs) == want_match)
+                  ? 1U
+                  : 0U;
+        }
+        const uint8_t* codes = col.DictCodes();
+        FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
+          return (!lnulls || !col.IsNull(r)) && code_ok[codes[r]] != 0U;
+        });
+      } else {
+        const std::string* sd = col.StringData().data();
+        FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
+          return (!lnulls || !col.IsNull(r)) &&
+                 (relational_detail::FastLikeMatch(sd[r], rhs) == want_match);
+        });
+      }
+      first = false;
+      if (out_sel->empty()) {
+        return true;
+      }
+    }
+  }
+  if (first) {
+    out_sel->resize(n);
+    for (size_t i = 0; i < n; ++i) {
+      (*out_sel)[i] = static_cast<uint32_t>(i);
     }
   }
   return true;
@@ -1640,6 +1721,11 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
       return false;
     }
   }
+  for (const slot_t nc : row_filter_->not_null_columns) {
+    if (nc >= col_count) {
+      return false;
+    }
+  }
   out_sel->clear();
   std::array<int64_t, kDefaultVectorSize> tmp_ints{};
   bool first = true;
@@ -1715,6 +1801,28 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
     first = false;
     if (out_sel->empty()) {
       return true;
+    }
+  }
+  for (const slot_t nc : row_filter_->not_null_columns) {
+    const LSTableColumnBlock& cb = block.columns[TableColumnSlot(nc)];
+    if (cb.type == ValueType::kNull) {
+      out_sel->clear();
+      return true;
+    }
+    if (cb.has_null && cb.Nulls().size() >= r0 + take) {
+      const uint8_t* nulls = cb.Nulls().data() + r0;
+      FilterIndices(take, first, out_sel,
+                    [nulls](size_t r) noexcept { return nulls[r] == 0U; });
+      first = false;
+      if (out_sel->empty()) {
+        return true;
+      }
+    }
+  }
+  if (first) {
+    out_sel->resize(take);
+    for (size_t i = 0; i < take; ++i) {
+      (*out_sel)[i] = static_cast<uint32_t>(i);
     }
   }
   return true;

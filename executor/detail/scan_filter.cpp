@@ -1646,6 +1646,20 @@ void CompileConjunctInto(const Expr& compile_expr, const Expr& residual_expr,
     target->simple.push_back(std::move(*simple));
     return;
   }
+  if (compile_expr && compile_expr->Type() == TT::kUnaryExp &&
+      compile_expr->AsUnaryExpression().Op() == UnaryOperation::kIsNotNull &&
+      compile_expr->AsUnaryExpression().Child() &&
+      compile_expr->AsUnaryExpression().Child()->Type() == TT::kColumnValue) {
+    if (const auto off =
+            LocalColumnOffset(schema, compile_expr->AsUnaryExpression()
+                                          .Child()
+                                          ->AsColumnValue()
+                                          .GetColumnName());
+        off.has_value()) {
+      target->not_null_columns.push_back(static_cast<slot_t>(*off));
+      return;
+    }
+  }
   if (auto const_mem = TryCompileConstantInMembership(residual_expr, schema)) {
     target->prebuilt_membership.push_back(std::move(*const_mem));
     return;
@@ -2037,7 +2051,8 @@ CompiledScanFilter CompileScanFilterUncached(const Exprs& predicates,
               }
             }
           }
-          if (branch.simple.empty() && branch.prebuilt_membership.empty()) {
+          if (branch.simple.empty() && branch.prebuilt_membership.empty() &&
+              branch.not_null_columns.empty()) {
             all_branches_usable = false;
             break;
           }
@@ -2073,6 +2088,7 @@ CompiledScanFilter CompileScanFilterUncached(const Exprs& predicates,
                 append_vec(merged.simple, right.simple);
                 append_vec(merged.prebuilt_membership,
                            right.prebuilt_membership);
+                append_vec(merged.not_null_columns, right.not_null_columns);
                 append_vec(merged.residual, right.residual);
                 crossed.push_back(std::move(merged));
               }
@@ -2363,6 +2379,12 @@ int MatchFixedNode(const Row& match_row, const Node& node,
     }
     return -1;
   };
+  for (slot_t col : node.not_null_columns) {
+    if (col >= static_cast<slot_t>(match_row.Count()) ||
+        match_row[col].IsNull()) {
+      return 0;
+    }
+  }
   for (const SimpleComparePredicate& pred : node.simple) {
     const int rc = check_pred(
         [&](Status* err) { return MatchSimpleCompare(match_row, pred, err); });
