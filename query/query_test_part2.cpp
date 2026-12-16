@@ -2005,7 +2005,8 @@ TEST_F(QueryTest, SqlEngineOuterNonRejectingFilterContract) {
   const std::vector<Row> full =
       RunSql(ctx, *db_,
              "SELECT l.id, r.id, r.val FROM of_l l FULL JOIN of_r r "
-             "ON l.id = r.id AND COALESCE(r.val, 0) = 0 ORDER BY l.id, r.id;");
+             "ON l.id = r.id AND COALESCE(r.val, 0) = 0 "
+             "ORDER BY l.id, r.id, r.val;");
   EXPECT_EQ(
       full,
       (std::vector<Row>{

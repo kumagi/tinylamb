@@ -1168,6 +1168,19 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   constexpr size_t kMax = std::numeric_limits<size_t>::max();
   size_t est =
       rows > kMax / kBytesPerCell / cols ? kMax : rows * cols * kBytesPerCell;
+  const bool has_varchar_group_key =
+      std::ranges::any_of(prep->group_keys, [&](const Expr& gk) {
+        return InferExprValueType(gk, core_schema) == ValueType::kVarChar;
+      });
+  if (has_varchar_group_key && core_plan->AccessRowCount() > rows) {
+    // Wide/VARCHAR group keys (e.g. URL/Title/Referer) need headroom above
+    // selective-filter EmitRowCount estimates so multi-worker GroupAgg does
+    // not spill unnecessarily when memory is plentiful.
+    const size_t vc_rows = std::max(rows, core_plan->AccessRowCount());
+    const size_t vc_bpr = std::max<size_t>(128, cols * 48);
+    const size_t vc_est = vc_rows > kMax / vc_bpr ? kMax : vc_rows * vc_bpr;
+    est = std::max(est, vc_est);
+  }
   const bool has_distinct_or_collection =
       std::ranges::any_of(prep->agg_exprs, [](const Expr& e) {
         if (!e || e->Type() != TypeTag::kAggregateExp) {

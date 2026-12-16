@@ -589,7 +589,7 @@ TEST(GoogleSqlAstTest, CaseExtractIntervalAndUnary) {
             TypeTag::kFunctionCallExp);
   EXPECT_EQ(extract_select.SelectList()[0].expression->ToString(),
             "extract_year(\"2020-01-01\")");
-  EXPECT_TRUE(extract_select.RequiresRelationalEvaluation());
+  EXPECT_FALSE(extract_select.RequiresRelationalEvaluation());
 
   auto interval = VisitSql("SELECT INTERVAL 1 DAY;");
   ASSERT_TRUE(interval);
@@ -880,7 +880,7 @@ TEST(GoogleSqlAstTest, DropTableStatement) {
 
 TEST(GoogleSqlAstTest, CaseWhenConditionNeedsRelationalEvaluation) {
   auto statement = VisitSql(
-      "SELECT CASE WHEN EXTRACT(YEAR FROM '2020-01-01') > 2000 THEN 'new' "
+      "SELECT CASE WHEN RAND() > 0.5 THEN 'new' "
       "ELSE 'old' END;");
   ASSERT_TRUE(statement);
   const auto& select = dynamic_cast<const SelectStatement&>(*statement);

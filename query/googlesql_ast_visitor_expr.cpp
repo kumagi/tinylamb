@@ -3315,7 +3315,22 @@ bool NeedsRelationalEvaluation(const Expression& expression, bool top_level) {
       const std::string lower_fn = ast_visitor_detail::Lower(call.FuncName());
       if (lower_fn == "substr" || lower_fn == "substring" ||
           lower_fn == "extract_year" || lower_fn == "extract_month" ||
-          lower_fn == "extract_day") {
+          lower_fn == "extract_day" || lower_fn == "extract_hour" ||
+          lower_fn == "extract_minute" || lower_fn == "extract_second" ||
+          lower_fn == "extract_quarter" || lower_fn == "byte_length" ||
+          lower_fn == "octet_length" || lower_fn == "length" ||
+          lower_fn == "char_length" || lower_fn == "character_length" ||
+          lower_fn == "timestamp_trunc" || lower_fn == "date_trunc" ||
+          lower_fn == "datetime_trunc" || lower_fn == "regexp_replace" ||
+          lower_fn == "regexp_contains" || lower_fn == "regexp_extract" ||
+          lower_fn == "coalesce" || lower_fn == "ifnull" ||
+          lower_fn == "nullif" || lower_fn == "lower" || lower_fn == "upper" ||
+          lower_fn == "trim" || lower_fn == "ltrim" || lower_fn == "rtrim" ||
+          lower_fn == "concat" || lower_fn == "strpos" ||
+          lower_fn == "starts_with" || lower_fn == "ends_with" ||
+          lower_fn == "replace" || lower_fn == "round" || lower_fn == "floor" ||
+          lower_fn == "ceil" || lower_fn == "ceiling" || lower_fn == "mod" ||
+          lower_fn == "sqrt") {
         return false;
       }
       const char* hatch =
