@@ -3338,10 +3338,9 @@ bool JitStageProgram::MergeAggState(Agg kind, AggState* dst,
   if (kind == Agg::kMinDouble || kind == Agg::kMaxDouble) {
     const double sv = std::bit_cast<double>(src.value);
     const double dv = std::bit_cast<double>(dst->value);
-    if (std::isnan(sv) || (dst->count != 0 && std::isnan(dv))) {
-      return fail();
-    }
-    if (dst->count == 0 || (kind == Agg::kMinDouble ? (sv < dv) : (sv > dv))) {
+    if (dst->count == 0 || std::isnan(sv) ||
+        (!std::isnan(dv) &&
+         (kind == Agg::kMinDouble ? (sv < dv) : (sv > dv)))) {
       dst->value = src.value;
     }
     dst->count += src.count;
