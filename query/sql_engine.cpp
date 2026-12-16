@@ -6423,6 +6423,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         HasSetOps(sel) || rg::any_of(sel.Sources(), [](const SelSrc& s) {
           return s.query && HasSetOps(*s.query);
         });
+    const bool any_setop =
+        outer_has_setops || rg::any_of(sel.WithQueries(), [](const auto& kv) {
+          return kv.second && HasSetOps(*kv.second);
+        });
     const bool all_small_refs = rg::all_of(total_refs, [&](const auto& kv) {
       const auto it = sel.WithQueries().find(kv.first);
       if (it == sel.WithQueries().end() || !it->second) {
@@ -6434,8 +6438,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           !cte.GroupBy().empty() || HasAnySelectAggregate(cte) ||
           rg::any_of(cte.Sources(),
                      [](const SelSrc& s) { return s.query != nullptr; });
-      if (cte_is_grouped_or_agg || outer_has_setops) {
+      if (outer_has_setops) {
         return kv.second <= 4;
+      }
+      if (cte_is_grouped_or_agg) {
+        return kv.second <= (any_setop ? 4U : (has_where_subquery ? 2U : 1U));
       }
       if (cte_has_setops) {
         return kv.second <= 1;
