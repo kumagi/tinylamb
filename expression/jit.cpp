@@ -7,6 +7,7 @@
 #include <bit>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -32,6 +33,7 @@
 #include "common/platform/process.hpp"
 #include "common/value_type.hpp"
 #include "expression/bytecode.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/jit_runtime.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -738,9 +740,11 @@ struct ValidatedProgram {
   vector<Int64RangeSpec> int64_ranges;
   vector<ReciprocalDivModSpec> reciprocals;
   vector<uint16_t> referenced_columns, inst_dense_col;
+  vector<uint8_t> col_is_double;
   vector<EncSpec> column_encodings;
   vector<size_t> depths;
-  bool has_fallible_ops{false}, use_const_pool{false};
+  ValueType result_type{ValueType::kInt64};
+  bool has_fallible_ops{false}, has_double_ops{false}, use_const_pool{false};
   vector<uint32_t> inst_const_slot;
   vector<int64_t> bound_consts;
   string cache_key;
@@ -808,9 +812,19 @@ void AppendProgramInstructionsKey(const ValidatedProgram& prog,
                                       : col_map[prog.inst_dense_col[pc]]));
     } else if (op == kLoadConstant) {
       const Value& c = prog.constants[in.operand];
-      key->append(c.IsNull()        ? "N"
-                  : bind != nullptr ? slot(pc, {c.value.int_value})
+      if (c.IsNull()) {
+        key->append("N");
+      } else if (c.type == ValueType::kDouble) {
+        const auto bits = std::bit_cast<int64_t>(c.value.double_value);
+        key->append(bind != nullptr ? ("D" + slot(pc, {bits}))
+                                    : ("D" + Str(U64(bits))));
+      } else if (c.type == ValueType::kDate) {
+        const int64_t d = c.DateDays();
+        key->append(bind != nullptr ? ("T" + slot(pc, {d})) : ("T" + Str(d)));
+      } else {
+        key->append(bind != nullptr ? slot(pc, {c.value.int_value})
                                     : ("I" + Str(c.value.int_value)));
+      }
     } else if (op == kInt64InRange) {
       const auto& r = prog.int64_ranges[in.operand];
       key->append(
@@ -825,8 +839,12 @@ void AppendProgramInstructionsKey(const ValidatedProgram& prog,
                                               static_cast<int64_t>(r.abs_d),
                                               r.divisor < 0 ? 1 : 0})
                                   : Str(r.divisor));
-    } else if (op == kBinaryInt64 || op == kUnaryInt64) {
-      key->append(op == kBinaryInt64 ? Str(in.binary) : Str(in.unary));
+    } else if (op == kBinaryInt64 || op == kBinaryDate || op == kBinaryDouble ||
+               op == kUnaryInt64 || op == kUnaryDouble) {
+      key->append(
+          (op == kBinaryInt64 || op == kBinaryDate || op == kBinaryDouble)
+              ? Str(in.binary)
+              : Str(in.unary));
     } else if (op == kJump || op == kJumpIfNotNull) {
       key->append(Str(in.jump_target));
     } else if (op == kJumpIfFalse || op == kJumpIfTrue) {
@@ -848,18 +866,28 @@ bool IsSupportedBranchlessUnary(UO op) noexcept {
                                     kIsNotFalse, kNot,       kBitwiseNot};
   return std::ranges::find(kOk, op) != kOk.end();
 }
+bool IsSupportedBranchlessDoubleBinary(BO op) noexcept {
+  return op == BO::kAdd || op == BO::kSubtract || op == BO::kMultiply ||
+         op == BO::kDivide || IsComparison(op);
+}
+bool IsSupportedBranchlessDoubleUnary(UO op) noexcept {
+  return op == UO::kMinus || op == UO::kIsNull || op == UO::kIsNotNull;
+}
 // Static Bytecode DAG & Stack-Depth Verifier (`ValidStackDepths`,
 // `stepInst_forward` in `lean/TinylambOpt/BranchlessJitCodegen.lean`).
 optional<ValidatedProgram> ValidateForBranchlessJit(
     const BytecodeProgram& program, const Schema& schema,
     span<const EncSpec> schema_encs) {
   using enum Op;
-  if (program.ResultType() != ValueType::kInt64 ||
+  const ValueType rt = program.ResultType();
+  if ((rt != ValueType::kInt64 && rt != ValueType::kDate &&
+       rt != ValueType::kDouble) ||
       program.Instructions().empty() ||
       (!schema_encs.empty() && schema_encs.size() != schema.ColumnCount())) {
     return std::nullopt;
   }
   ValidatedProgram out;
+  out.result_type = rt;
   out.instructions = program.Instructions();
   out.constants = program.Constants();
   out.int64_ranges = program.Int64Ranges();
@@ -871,14 +899,29 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
   auto& depths = out.depths;
   depths.assign(n + 1, ValidatedProgram::kUnreached);
   depths[0] = 0;
-  auto prop = [&](size_t tgt, size_t d) {
+  enum class SlotKind : uint8_t { kNull = 0, kInt = 1, kDouble = 2 };
+  vector<vector<SlotKind>> slot_kinds(n + 1);
+  auto prop = [&](size_t tgt, const vector<SlotKind>& sk) {
     if (tgt > n) {
       return false;
     }
     if (depths[tgt] == ValidatedProgram::kUnreached) {
-      depths[tgt] = d;
+      depths[tgt] = sk.size();
+      slot_kinds[tgt] = sk;
+      return true;
     }
-    return depths[tgt] == d;
+    if (depths[tgt] != sk.size()) {
+      return false;
+    }
+    auto& dst = slot_kinds[tgt];
+    for (size_t i = 0; i < sk.size(); ++i) {
+      if (dst[i] == SlotKind::kNull) {
+        dst[i] = sk[i];
+      } else if (sk[i] != SlotKind::kNull && dst[i] != sk[i]) {
+        return false;
+      }
+    }
+    return true;
   };
   std::unordered_map<uint16_t, uint16_t> col_to_dense;
   for (size_t pc = 0; pc < n; ++pc) {
@@ -886,50 +929,162 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
     const Op op = in.opcode;
     const size_t d = depths[pc];
     const bool live = d != ValidatedProgram::kUnreached;
-    auto lin = [&](size_t min_d, int delta) {
-      return !live ||
-             (d >= min_d &&
-              prop(pc + 1, delta < 0 ? d - 1 : d + static_cast<size_t>(delta)));
-    };
+    vector<SlotKind> cur = live ? slot_kinds[pc] : vector<SlotKind>{};
     bool ok = false;
     if (op == kLoadColumn && in.operand < schema.ColumnCount()) {
       const Column& c = schema.GetColumn(in.operand);
-      ok = c.Type() == ValueType::kInt64 && !c.IsUnsigned() &&
-           InternColumn(col_to_dense, out.referenced_columns, in.operand,
-                        &out.inst_dense_col[pc]) &&
-           lin(0, 1);
+      const bool is_int = (c.Type() == ValueType::kInt64 && !c.IsUnsigned()) ||
+                          c.Type() == ValueType::kDate;
+      const bool is_dbl = (c.Type() == ValueType::kDouble);
+      bool ins = false;
+      if ((is_int || is_dbl) &&
+          InternColumn(col_to_dense, out.referenced_columns, in.operand,
+                       &out.inst_dense_col[pc], &ins)) {
+        if (ins) {
+          out.col_is_double.push_back(is_dbl ? 1U : 0U);
+        }
+        if (is_dbl) {
+          out.has_double_ops = true;
+        }
+        if (!live) {
+          ok = true;
+        } else {
+          cur.push_back(is_dbl ? SlotKind::kDouble : SlotKind::kInt);
+          ok = prop(pc + 1, cur);
+        }
+      }
     } else if (op == kLoadConstant && in.operand < out.constants.size()) {
       const Value& c = out.constants[in.operand];
-      ok = (c.IsNull() || (c.type == ValueType::kInt64 && !c.IsUnsigned())) &&
-           lin(0, 1);
-    } else if (op == kBinaryInt64) {
-      out.has_fallible_ops = true;
-      ok = IsSupportedBranchlessBinary(in.binary) && lin(2, -1);
+      const bool is_null = c.IsNull();
+      const bool is_int =
+          !is_null && ((c.type == ValueType::kInt64 && !c.IsUnsigned()) ||
+                       c.type == ValueType::kDate);
+      const bool is_dbl = !is_null && c.type == ValueType::kDouble;
+      if (is_null || is_int || is_dbl) {
+        if (is_dbl) {
+          out.has_double_ops = true;
+        }
+        if (!live) {
+          ok = true;
+        } else {
+          cur.push_back(is_null
+                            ? SlotKind::kNull
+                            : (is_dbl ? SlotKind::kDouble : SlotKind::kInt));
+          ok = prop(pc + 1, cur);
+        }
+      }
+    } else if (op == kBinaryInt64 || op == kBinaryDate) {
+      if (op == kBinaryInt64) {
+        out.has_fallible_ops = true;
+      }
+      const bool op_ok =
+          op == kBinaryInt64
+              ? IsSupportedBranchlessBinary(in.binary)
+              : (IsComparison(in.binary) || in.binary == BO::kIsDistinctFrom ||
+                 in.binary == BO::kIsNotDistinctFrom);
+      if (op_ok) {
+        if (!live) {
+          ok = true;
+        } else if (d >= 2 && cur[d - 2] != SlotKind::kDouble &&
+                   cur[d - 1] != SlotKind::kDouble) {
+          cur.pop_back();
+          cur.back() = SlotKind::kInt;
+          ok = prop(pc + 1, cur);
+        }
+      }
+    } else if (op == kBinaryDouble) {
+      out.has_double_ops = true;
+      if (!IsComparison(in.binary)) {
+        out.has_fallible_ops = true;
+      }
+      if (IsSupportedBranchlessDoubleBinary(in.binary)) {
+        if (!live) {
+          ok = true;
+        } else if (d >= 2) {
+          cur.pop_back();
+          cur.back() =
+              IsComparison(in.binary) ? SlotKind::kInt : SlotKind::kDouble;
+          ok = prop(pc + 1, cur);
+        }
+      }
     } else if (op == kUnaryInt64) {
       out.has_fallible_ops |= (in.unary == UO::kMinus);
-      ok = IsSupportedBranchlessUnary(in.unary) && lin(1, 0);
+      if (IsSupportedBranchlessUnary(in.unary)) {
+        if (!live) {
+          ok = true;
+        } else if (d >= 1 && cur.back() != SlotKind::kDouble) {
+          cur.back() = SlotKind::kInt;
+          ok = prop(pc + 1, cur);
+        }
+      }
+    } else if (op == kUnaryDouble) {
+      out.has_double_ops = true;
+      if (IsSupportedBranchlessDoubleUnary(in.unary)) {
+        if (!live) {
+          ok = true;
+        } else if (d >= 1) {
+          cur.back() =
+              (in.unary == UO::kMinus) ? SlotKind::kDouble : SlotKind::kInt;
+          ok = prop(pc + 1, cur);
+        }
+      }
     } else if (op == kAbs) {
       out.has_fallible_ops = true;
-      ok = lin(1, 0);
+      if (!live) {
+        ok = true;
+      } else if (d >= 1 && cur.back() != SlotKind::kDouble) {
+        cur.back() = SlotKind::kInt;
+        ok = prop(pc + 1, cur);
+      }
     } else if (op == kInt64InRange && in.operand < out.int64_ranges.size()) {
       const auto& r = out.int64_ranges[in.operand];
-      ok = r.expected_type == ValueType::kInt64 && r.lo <= r.hi && lin(1, 0);
+      if ((r.expected_type == ValueType::kInt64 ||
+           r.expected_type == ValueType::kDate) &&
+          r.lo <= r.hi) {
+        if (!live) {
+          ok = true;
+        } else if (d >= 1 && cur.back() != SlotKind::kDouble) {
+          cur.back() = SlotKind::kInt;
+          ok = prop(pc + 1, cur);
+        }
+      }
     } else if ((op == kDivInt64Const || op == kModInt64Const) &&
                in.operand < out.reciprocals.size()) {
       const auto& r = out.reciprocals[in.operand];
-      ok = r.abs_d >= 2 && r.divisor != 0 && r.divisor != 1 &&
-           r.divisor != -1 && lin(1, 0);
+      if (r.abs_d >= 2 && r.divisor != 0 && r.divisor != 1 && r.divisor != -1) {
+        if (!live) {
+          ok = true;
+        } else if (d >= 1 && cur.back() != SlotKind::kDouble) {
+          cur.back() = SlotKind::kInt;
+          ok = prop(pc + 1, cur);
+        }
+      }
     } else if (op == kPop || op == kDup) {
-      ok = lin(size_t{in.operand} + 1, op == kPop ? -1 : 1);
+      if (!live) {
+        ok = true;
+      } else if (d >= size_t{in.operand} + 1) {
+        if (op == kPop) {
+          cur.erase(cur.end() - 1 - static_cast<std::ptrdiff_t>(in.operand));
+        } else {
+          cur.push_back(cur[cur.size() - 1 - in.operand]);
+        }
+        ok = prop(pc + 1, cur);
+      }
     } else if (op == kJump || op == kJumpIfFalse || op == kJumpIfTrue ||
                op == kJumpIfNotNull) {
       out.has_fallible_ops |=
           (op == kJumpIfFalse || op == kJumpIfTrue) && in.operand != 0;
       const size_t jt = pc + static_cast<size_t>(in.jump_target);
-      ok =
-          in.jump_target >= 1 && jt <= n &&
-          (!live || (op == kJump ? prop(jt, d)
-                                 : (d >= 1 && prop(jt, d) && prop(pc + 1, d))));
+      if (in.jump_target >= 1 && jt <= n) {
+        if (!live) {
+          ok = true;
+        } else if (op == kJump) {
+          ok = prop(jt, cur);
+        } else if (d >= 1 && ((op != kJumpIfFalse && op != kJumpIfTrue) ||
+                              cur.back() != SlotKind::kDouble)) {
+          ok = prop(jt, cur) && prop(pc + 1, cur);
+        }
+      }
     }
     if (!ok) {
       return std::nullopt;
@@ -942,8 +1097,13 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
   }
   // Lean: SpecializationCache (BoundComparison_UnusedScale/CompileOnce/Subst).
   string& k = out.cache_key;
-  k.reserve((n * 12) + (out.column_encodings.size() * 8) + 48);
+  k.reserve((n * 12) + (out.column_encodings.size() * 8) + 64);
   k.append(out.use_const_pool ? "fc=1;" : "fc=0;");
+  k.append("rt=" + Str(out.result_type) + ";dt=");
+  for (uint8_t is_d : out.col_is_double) {
+    k.push_back(is_d != 0 ? '1' : '0');
+  }
+  k.push_back(';');
   AppendColumnEncodingsKey(out.referenced_columns.size(), out.column_encodings,
                            &k);
   k.push_back(';');
@@ -1190,8 +1350,10 @@ BranchlessCache& BranchlessProgramCache() {
 }
 struct SsaLane {
   Val *bits{nullptr}, *is_null{nullptr};  // i64, i1
+  bool is_double{false};
   SsaLane() = default;
-  SsaLane(Val* b, Val* n) noexcept : bits(b), is_null(n) {}
+  SsaLane(Val* b, Val* n, bool dbl = false) noexcept
+      : bits(b), is_null(n), is_double(dbl) {}
 };
 struct SsaCutEdge {
   size_t target{0};
@@ -1487,6 +1649,86 @@ SsaLane EmitBinarySsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
   *err = BTrue(u);
   return {z, BTrue(u)};
 }
+Val* EmitIsInfBits(IrUnit& u, Val* bits) {
+  return u.Eq(u.And(bits, u.I64(0x7FFFFFFFFFFFFFFFULL)),
+              u.I64(0x7FF0000000000000ULL));
+}
+Val* EmitIsFiniteBits(IrUnit& u, Val* bits) {
+  return u.Ne(u.And(bits, u.I64(0x7FF0000000000000ULL)),
+              u.I64(0x7FF0000000000000ULL));
+}
+Val* EmitLaneToF64(IrUnit& u, const SsaLane& lane) {
+  Ty* f64 = u.b.getDoubleTy();
+  return lane.is_double ? u.b.CreateBitCast(lane.bits, f64)
+                        : u.b.CreateSIToFP(lane.bits, f64);
+}
+SsaLane EmitUnaryDoubleSsa(IrUnit& u, UO op, const SsaLane& c) {
+  using enum UO;
+  if (op == kIsNull || op == kIsNotNull) {
+    return {u.Z64(op == kIsNull ? c.is_null : u.Not(c.is_null)), BFalse(u),
+            false};
+  }
+  Val* f = EmitLaneToF64(u, c);
+  Val* neg = u.b.CreateFNeg(f);
+  return {u.b.CreateBitCast(neg, u.i64), c.is_null, true};
+}
+SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
+                            const SsaLane& r, Val** err) {
+  using enum BO;
+  Ty* f64 = u.b.getDoubleTy();
+  Val *en = u.Or(l.is_null, r.is_null), *nn = u.Not(en);
+  Val *lf = EmitLaneToF64(u, l), *rf = EmitLaneToF64(u, r);
+  if (IsComparison(op)) {
+    Val* cmp = nullptr;
+    switch (op) {
+      case kEquals:
+        cmp = u.b.CreateFCmpOEQ(lf, rf);
+        break;
+      case kNotEquals:
+        cmp = u.b.CreateFCmpUNE(lf, rf);
+        break;
+      case kLessThan:
+        cmp = u.b.CreateFCmpOLT(lf, rf);
+        break;
+      case kLessThanEquals:
+        cmp = u.b.CreateFCmpOLE(lf, rf);
+        break;
+      case kGreaterThan:
+        cmp = u.b.CreateFCmpOGT(lf, rf);
+        break;
+      case kGreaterThanEquals:
+        cmp = u.b.CreateFCmpOGE(lf, rf);
+        break;
+      default:
+        *err = BTrue(u);
+        return {u.I64(0), BTrue(u), false};
+    }
+    return {u.Z64(cmp), en, false};
+  }
+  Val *lfb = u.b.CreateBitCast(lf, u.i64), *rfb = u.b.CreateBitCast(rf, u.i64);
+  Val* d = nullptr;
+  Val* div_zero = BFalse(u);
+  if (op == kAdd) {
+    d = u.b.CreateFAdd(lf, rf);
+  } else if (op == kSubtract) {
+    d = u.b.CreateFSub(lf, rf);
+  } else if (op == kMultiply) {
+    d = u.b.CreateFMul(lf, rf);
+  } else if (op == kDivide) {
+    div_zero = u.b.CreateFCmpOEQ(rf, llvm::ConstantFP::get(f64, 0.0));
+    Val* safe_r =
+        u.Sel(u.Or(en, div_zero), llvm::ConstantFP::get(f64, 1.0), rf);
+    d = u.b.CreateFDiv(lf, safe_r);
+  } else {
+    *err = BTrue(u);
+    return {u.I64(0), BTrue(u), true};
+  }
+  Val* db = u.b.CreateBitCast(d, u.i64);
+  Val* ovf = u.And(u.And(EmitIsFiniteBits(u, lfb), EmitIsFiniteBits(u, rfb)),
+                   EmitIsInfBits(u, db));
+  *err = u.And(nn, u.Or(div_zero, ovf));
+  return {db, en, true};
+}
 void MergeSsaEdges(IrUnit& u, vector<SsaCutEdge>& edges, size_t pc,
                    size_t def_d, const SsaLane& kNull, Val** out_act,
                    vector<SsaLane>* out_stk) {
@@ -1508,7 +1750,8 @@ void MergeSsaEdges(IrUnit& u, vector<SsaCutEdge>& edges, size_t pc,
       const SsaLane t = s < e.stk.size() ? e.stk[s] : kNull, f = acc[s];
       acc[s] = {t.bits == f.bits ? t.bits : u.Sel(e.cond, t.bits, f.bits),
                 t.is_null == f.is_null ? t.is_null
-                                       : u.Sel(e.cond, t.is_null, f.is_null)};
+                                       : u.Sel(e.cond, t.is_null, f.is_null),
+                t.is_double || f.is_double};
     }
   });
   *out_act = act;
@@ -1557,9 +1800,17 @@ optional<pair<SsaLane, Val*>> EmitValidatedBytecodeExpr(
       stk.push_back(cols[spec.inst_dense_col[pc]]);
     } else if (op == kLoadConstant) {
       const Value& c = spec.constants[in.operand];
-      Val* v = !bp.empty() ? bp[spec.inst_const_slot[pc]]
-                           : u.I64(U64(c.value.int_value));
-      stk.push_back(c.IsNull() ? kNull : SsaLane(v, BFalse(u)));
+      if (c.IsNull()) {
+        stk.push_back(kNull);
+      } else {
+        const bool is_dbl = (c.type == ValueType::kDouble);
+        const uint64_t raw =
+            is_dbl ? U64(std::bit_cast<int64_t>(c.value.double_value))
+                   : U64(c.type == ValueType::kDate ? c.DateDays()
+                                                    : c.value.int_value);
+        Val* v = !bp.empty() ? bp[spec.inst_const_slot[pc]] : u.I64(raw);
+        stk.push_back(SsaLane(v, BFalse(u), is_dbl));
+      }
     } else if (op == kPop || op == kDup) {
       ApplyStackMove(op, in.operand, stk);
     } else if (op == kJumpIfFalse || op == kJumpIfTrue) {
@@ -1570,7 +1821,7 @@ optional<pair<SsaLane, Val*>> EmitValidatedBytecodeExpr(
       const bool is_t = op == kJumpIfTrue;
       Val* tz = u.Ne(top.bits, z);
       auto taken = stk;
-      taken.back() = {is_t ? one : z, BFalse(u)};
+      taken.back() = {is_t ? one : z, BFalse(u), false};
       branch(u.And(u.Not(top.is_null), is_t ? tz : u.Not(tz)),
              std::move(taken));
       fall = false;
@@ -1586,10 +1837,16 @@ optional<pair<SsaLane, Val*>> EmitValidatedBytecodeExpr(
       c.bits = u.Xor(u.Add(c.bits, mask), mask);
     } else if (op == kUnaryInt64) {
       stk.back() = EmitUnarySsa(u, in.unary, stk.back(), checked, &lerr);
-    } else if (op == kBinaryInt64) {
+    } else if (op == kUnaryDouble) {
+      stk.back() = EmitUnaryDoubleSsa(u, in.unary, stk.back());
+    } else if (op == kBinaryInt64 || op == kBinaryDate) {
       const SsaLane r = stk.back();
       stk.pop_back();
       stk.back() = EmitBinarySsa(u, in.binary, stk.back(), r, checked, &lerr);
+    } else if (op == kBinaryDouble) {
+      const SsaLane r = stk.back();
+      stk.pop_back();
+      stk.back() = EmitBinaryDoubleSsa(u, in.binary, stk.back(), r, &lerr);
     } else if (op == kInt64InRange) {
       stk.back().bits = EmitBranchlessInRange(u, spec, pc, bp, stk.back().bits);
     } else if (op == kDivInt64Const || op == kModInt64Const) {
@@ -1639,6 +1896,7 @@ bool EmitBranchlessKernelPair(IrUnit& u, const ValidatedProgram& spec,
     for (size_t c = 0; c < k; ++c) {
       cols[c] = EmitLoadCompressedColumn(u, spec.column_encodings[c], in_args,
                                          c, idx, &row_err);
+      cols[c].is_double = (spec.col_is_double[c] != 0);
     }
     auto er = EmitValidatedBytecodeExpr(u, spec, cols, checked, pre);
     if (!er) {
@@ -1819,6 +2077,74 @@ double JitBranchlessProgram::CompileMilliseconds() const noexcept {
 size_t JitBranchlessProgram::CompiledVariantCountForTest() const noexcept {
   return impl_ ? impl_->compiled_variants_.load(kRelaxed) : 0;
 }
+ValueType JitBranchlessProgram::ResultType() const noexcept {
+  return impl_ ? impl_->spec.result_type : ValueType::kInt64;
+}
+bool TryEvaluateChunkWithJit(const JitBranchlessProgram& jit,
+                             const DataChunk& input, ColumnVector* out) {
+  if (out == nullptr || input.HasSelection() || input.Empty()) {
+    return false;
+  }
+  const size_t n = input.Size();
+  const auto& refs = jit.ReferencedColumns();
+  const size_t k = refs.size();
+  vector<JitColumnInput> cols(k);
+  vector<vector<uint8_t>> in_nulls;
+  for (size_t u = 0; u < k; ++u) {
+    const uint16_t cidx = refs[u];
+    if (cidx >= input.ColumnCount()) {
+      return false;
+    }
+    const ColumnVector& cv = input.ColumnAt(cidx);
+    if (cv.IsHeterogeneous() || cv.Size() != n) {
+      return false;
+    }
+    JitColumnInput ci{};
+    ci.encoding = JitColumnEncoding::kFlat;
+    if ((cv.Type() == ValueType::kInt64 && !cv.IsUnsigned()) ||
+        cv.Type() == ValueType::kDate) {
+      if (cv.IntegerData().size() < n) {
+        return false;
+      }
+      ci.values = cv.IntegerData().data();
+    } else if (cv.Type() == ValueType::kDouble) {
+      if (cv.DoubleData().size() < n) {
+        return false;
+      }
+      ci.values = reinterpret_cast<const int64_t*>(cv.DoubleData().data());
+    } else {
+      return false;
+    }
+    if (!cv.NullBitmap().empty()) {
+      if (in_nulls.size() < k) {
+        in_nulls.resize(k);
+      }
+      in_nulls[u].resize(n);
+      UnpackNullBitmapToBytes(cv.NullBitmap(), n, in_nulls[u].data());
+      ci.nulls = in_nulls[u].data();
+      ci.has_nulls = true;
+    }
+    cols[u] = ci;
+  }
+  vector<int64_t> out_vals(n);
+  vector<uint8_t> out_nulls(n);
+  bool has_any_null = false;
+  if (!jit.Evaluate(cols, n, out_vals.data(), out_nulls.data(),
+                    &has_any_null)) {
+    return false;
+  }
+  out->Reset();
+  const uint8_t* nulls = has_any_null ? out_nulls.data() : nullptr;
+  const ValueType rt = jit.ResultType();
+  if (rt == ValueType::kDouble) {
+    out->AppendDoubleBatch(reinterpret_cast<const double*>(out_vals.data()),
+                           nulls, n, nullptr);
+  } else {
+    out->AppendIntBatch(rt, /*is_unsigned=*/false, out_vals.data(), nulls, n,
+                        nullptr);
+  }
+  return true;
+}
 // Lean: BranchlessJitCodegen (zonemap_interval_{mul_4corners,add_sub_abs_neg}).
 bool JitBranchlessProgram::ProveOverflowFree(span<const ColIn> columns) const {
   using enum Op;
@@ -1827,6 +2153,9 @@ bool JitBranchlessProgram::ProveOverflowFree(span<const ColIn> columns) const {
     return false;
   }
   const ValidatedProgram& spec = impl_->spec;
+  if (spec.has_double_ops) {
+    return false;
+  }
   if (!spec.has_fallible_ops) {
     return true;
   }
@@ -2195,6 +2524,10 @@ bool FinalizeStageColumnsAndKey(ValidatedStage* stage, const Schema& schema,
   k.reserve(256);
   AppendColumnEncodingsKey(stage->referenced_columns.size(),
                            stage->column_encodings, &k);
+  k.append(";dt=");
+  for (uint16_t col : stage->referenced_columns) {
+    k.push_back(schema.GetColumn(col).Type() == ValueType::kDouble ? '1' : '0');
+  }
   k.append(stage->predicate ? ";P=1;" : ";P=0;");
   if (stage->predicate) {
     AppendProgramInstructionsKey(*stage->predicate, stage->pred_col_map,
@@ -2244,8 +2577,10 @@ optional<pair<SsaLane, Val*>> EmitStageExpr(IrUnit& u,
                                             span<const uint16_t> col_map) {
   vector<SsaLane> g;
   g.reserve(col_map.size());
-  for (uint16_t i : col_map) {
-    g.push_back(cols[i]);
+  for (size_t i = 0; i < col_map.size(); ++i) {
+    SsaLane ln = cols[col_map[i]];
+    ln.is_double = (p.col_is_double[i] != 0);
+    g.push_back(ln);
   }
   return EmitValidatedBytecodeExpr(u, p, g, true);
 }
@@ -2452,6 +2787,27 @@ bool EmitStageFilterAggKernelPair(IrUnit& u, const ValidatedStage& stage,
       nexts[b] = upd;
       nexts[b + 2] = u.Sel(u.Slt(upd, f.phis[b + 2]), upd, f.phis[b + 2]);
       nexts[b + 3] = u.Sel(u.Sgt(upd, f.phis[b + 3]), upd, f.phis[b + 3]);
+    } else if (kind == Agg::kSumDouble || kind == Agg::kAvgDouble) {
+      Val* val_f = EmitLaneToF64(u, ln);
+      Val* val_b = u.b.CreateBitCast(val_f, u.i64);
+      Val* cur_f = u.b.CreateBitCast(f.phis[b], u.b.getDoubleTy());
+      Val* sum_f = u.b.CreateFAdd(cur_f, val_f);
+      Val* sum_b = u.b.CreateBitCast(sum_f, u.i64);
+      Val* ovf = u.And(nn, u.And(u.And(EmitIsFiniteBits(u, f.phis[b]),
+                                       EmitIsFiniteBits(u, val_b)),
+                                 EmitIsInfBits(u, sum_b)));
+      serr = u.Or(serr, ovf);
+      nexts[b] = u.Sel(nn, sum_b, f.phis[b]);
+    } else if (kind == Agg::kMinDouble || kind == Agg::kMaxDouble) {
+      Val* val_f = EmitLaneToF64(u, ln);
+      Val* val_b = u.b.CreateBitCast(val_f, u.i64);
+      Val* cur_f = u.b.CreateBitCast(f.phis[b], u.b.getDoubleTy());
+      Val* is_nan = u.b.CreateFCmpUNO(val_f, val_f);
+      serr = u.Or(serr, u.And(nn, is_nan));
+      Val* better = kind == Agg::kMinDouble ? u.b.CreateFCmpOLT(val_f, cur_f)
+                                            : u.b.CreateFCmpOGT(val_f, cur_f);
+      nexts[b] = u.Sel(u.And(nn, u.Or(u.Eq(f.phis[b + 1], u.I64(0)), better)),
+                       val_b, f.phis[b]);
     } else {
       Val* better = kind == Agg::kMinInt64 ? u.Slt(ln.bits, f.phis[b])
                                            : u.Sgt(ln.bits, f.phis[b]);
@@ -2681,6 +3037,33 @@ bool JitStageProgram::MergeAggState(Agg kind, AggState* dst,
     dst->count += src.count;
     return true;
   }
+  if (kind == Agg::kSumDouble || kind == Agg::kAvgDouble) {
+    if (dst->count == 0) {
+      *dst = src;
+      return true;
+    }
+    const double l = std::bit_cast<double>(dst->value);
+    const double r = std::bit_cast<double>(src.value);
+    const double s = l + r;
+    if (std::isfinite(l) && std::isfinite(r) && std::isinf(s)) {
+      return fail();
+    }
+    dst->value = std::bit_cast<int64_t>(s);
+    dst->count += src.count;
+    return true;
+  }
+  if (kind == Agg::kMinDouble || kind == Agg::kMaxDouble) {
+    const double sv = std::bit_cast<double>(src.value);
+    const double dv = std::bit_cast<double>(dst->value);
+    if (std::isnan(sv) || (dst->count != 0 && std::isnan(dv))) {
+      return fail();
+    }
+    if (dst->count == 0 || (kind == Agg::kMinDouble ? (sv < dv) : (sv > dv))) {
+      dst->value = src.value;
+    }
+    dst->count += src.count;
+    return true;
+  }
   if (kind == Agg::kMinInt64 || kind == Agg::kMaxInt64) {
     if (dst->count == 0 ||
         (kind == Agg::kMinInt64 ? (src.value < dst->value)
@@ -2704,6 +3087,13 @@ size_t JitStageProgram::OutputCount() const noexcept {
          : impl_->spec.mode == StageMode::kFilterProject
              ? impl_->spec.exprs.size()
              : impl_->spec.agg_kinds.size();
+}
+ValueType JitStageProgram::OutputType(size_t index) const noexcept {
+  if (!impl_ || impl_->spec.mode != StageMode::kFilterProject ||
+      index >= impl_->spec.exprs.size()) {
+    return ValueType::kInt64;
+  }
+  return impl_->spec.exprs[index].result_type;
 }
 bool JitStageProgram::HasPredicate() const noexcept {
   return impl_ != nullptr && impl_->spec.predicate.has_value();

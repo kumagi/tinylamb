@@ -3925,6 +3925,8 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   for (auto& bc : agg_child_bytecode_) {
     bc.reset();
   }
+  agg_child_jit_.clear();
+  agg_child_jit_.resize(aggregates_.size());
   all_aggregates_direct_ = true;
   compact_capable_ = all_combinable_ && !group_keys_.empty() &&
                      group_keys_.size() <= CompactState::kMaxCompactKeys;
@@ -3981,6 +3983,9 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
           agg->Child(), input_schema_, BytecodeCompiler::Context::kValue);
       if (!agg_child_bytecode_[ai].has_value()) {
         compact_capable_ = false;
+      } else if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+        agg_child_jit_[ai] = JitBranchlessProgram::Compile(
+            *agg_child_bytecode_[ai], input_schema_);
       }
     } else {
       compact_capable_ = false;
@@ -4543,8 +4548,13 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       col = &input.ColumnAt(cslot);
       v.is_physical_col = true;
     } else {
-      ASSIGN_OR_RETURN(ColumnVector, eval_col,
-                       agg_child_bytecode_[a]->TryEvaluateBatch(input));
+      ColumnVector eval_col;
+      if (a >= agg_child_jit_.size() || !agg_child_jit_[a].has_value() ||
+          !TryEvaluateChunkWithJit(*agg_child_jit_[a], input, &eval_col)) {
+        ASSIGN_OR_RETURN(ColumnVector, bc_col,
+                         agg_child_bytecode_[a]->TryEvaluateBatch(input));
+        eval_col = std::move(bc_col);
+      }
       compact_eval_cols_[a] = std::move(eval_col);
       col = &compact_eval_cols_[a];
       v.is_physical_col = false;
@@ -5417,8 +5427,13 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
             a < agg_child_bytecode_.size() &&
             agg_child_bytecode_[a].has_value() &&
             IsSimpleAggExpr(aggregates_[a])) {
+          ColumnVector jit_col;
+          const bool jit_ok =
+              a < agg_child_jit_.size() && agg_child_jit_[a].has_value() &&
+              TryEvaluateChunkWithJit(*agg_child_jit_[a], input, &jit_col);
           StatusOr<ColumnVector> eval_or =
-              agg_child_bytecode_[a]->TryEvaluateBatch(input);
+              jit_ok ? StatusOr<ColumnVector>(std::move(jit_col))
+                     : agg_child_bytecode_[a]->TryEvaluateBatch(input);
           if (eval_or.HasValue() && eval_or.Value().Size() == input.Size() &&
               !eval_or.Value().IsHeterogeneous()) {
             ASSIGN_OR_RETURN(
@@ -6928,7 +6943,17 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
     } else {
       out << groups;
     }
-    out << ", input_rows=" << total_input_rows_ << ")\n";
+    out << ", input_rows=" << total_input_rows_;
+    size_t jit_agg_cnt = 0;
+    for (const auto& j : agg_child_jit_) {
+      if (j.has_value()) {
+        ++jit_agg_cnt;
+      }
+    }
+    if (jit_agg_cnt > 0) {
+      out << ", jit_agg=" << jit_agg_cnt;
+    }
+    out << ")\n";
   }
 }
 
@@ -7054,12 +7079,24 @@ bool OocFusedFilterAggSink::TryConsumeJit(WorkerState* w,
       return false;
     }
     const ColumnVector& cv = input.ColumnAt(col_idx);
-    if (cv.Type() != VT::kInt64 || cv.IsUnsigned() || cv.IsHeterogeneous() ||
-        cv.Size() != n || cv.IntegerData().size() != n) {
+    if (cv.IsHeterogeneous() || cv.Size() != n) {
       return false;
     }
     JitColumnInput ci{};
-    ci.values = cv.IntegerData().data();
+    if ((cv.Type() == VT::kInt64 && !cv.IsUnsigned()) ||
+        cv.Type() == VT::kDate) {
+      if (cv.IntegerData().size() != n) {
+        return false;
+      }
+      ci.values = cv.IntegerData().data();
+    } else if (cv.Type() == VT::kDouble) {
+      if (cv.DoubleData().size() != n) {
+        return false;
+      }
+      ci.values = reinterpret_cast<const int64_t*>(cv.DoubleData().data());
+    } else {
+      return false;
+    }
     ci.encoding = JitColumnEncoding::kFlat;
     if (HasAnyNullInColumn(cv)) {
       w->unpacked_nulls[u].resize(n);
@@ -7444,6 +7481,31 @@ Status OocFusedFilterAggSink::Combine(PipelineContext* ctx) {
                 fb_st.count = 1;
               }
               break;
+            case JitStageAggKind::kSumDouble:
+            case JitStageAggKind::kMinDouble:
+            case JitStageAggKind::kMaxDouble:
+              if (!fv.IsNull()) {
+                if (fv.type != VT::kDouble) {
+                  return StatusError(
+                      SC::kInvalidArgument,
+                      "unexpected non-double fallback aggregate");
+                }
+                fb_st.value = std::bit_cast<int64_t>(fv.value.double_value);
+                fb_st.count = 1;
+              }
+              break;
+            case JitStageAggKind::kAvgDouble:
+              if (!fv.IsNull()) {
+                const auto& acc = w.fallback_accs[a];
+                if (acc.count > 0) {
+                  const double sum_d = acc.total_is_double
+                                           ? acc.total
+                                           : static_cast<double>(acc.int_total);
+                  fb_st.value = std::bit_cast<int64_t>(sum_d);
+                  fb_st.count = static_cast<uint64_t>(acc.count);
+                }
+              }
+              break;
           }
           if (!JitStageProgram::MergeAggState(agg_kinds_[a], &merged_jit_[a],
                                               fb_st)) {
@@ -7498,6 +7560,24 @@ StatusOr<std::shared_ptr<PipelineSource>> OocFusedFilterAggSink::Finalize(
             values.emplace_back();
           } else {
             values.emplace_back(merged_jit_[a].value);
+          }
+          break;
+        case JitStageAggKind::kSumDouble:
+        case JitStageAggKind::kMinDouble:
+        case JitStageAggKind::kMaxDouble:
+          if (merged_jit_[a].count == 0) {
+            values.emplace_back();
+          } else {
+            values.emplace_back(std::bit_cast<double>(merged_jit_[a].value));
+          }
+          break;
+        case JitStageAggKind::kAvgDouble:
+          if (merged_jit_[a].count == 0) {
+            values.emplace_back();
+          } else {
+            const double sum_d = std::bit_cast<double>(merged_jit_[a].value);
+            values.emplace_back(sum_d /
+                                static_cast<double>(merged_jit_[a].count));
           }
           break;
       }

@@ -1274,14 +1274,15 @@ SinkPtr TryFuseFilterStageAggregate(const AggregationPlan& plan,
   if (out_schema.ColumnCount() != plan.Aggregates().size()) {
     return nullptr;
   }
-  bool all_out_int64 = true;
+  bool all_out_jit_ok = true;
   for (size_t i = 0; i < out_schema.ColumnCount(); ++i) {
     const Column& col = out_schema.GetColumn(i);
-    if (col.Type() == VT::kInt64 && !col.IsUnsigned()) {
+    if ((col.Type() == VT::kInt64 && !col.IsUnsigned()) ||
+        col.Type() == VT::kDouble) {
       continue;
     }
-    all_out_int64 = false;
-    if (col.Type() != VT::kDouble && col.Type() != VT::kDate) {
+    all_out_jit_ok = false;
+    if (col.Type() != VT::kDate) {
       return nullptr;
     }
   }
@@ -1351,7 +1352,7 @@ SinkPtr TryFuseFilterStageAggregate(const AggregationPlan& plan,
   agg_bcs.reserve(plan.Aggregates().size());
   columnar_inputs.reserve(plan.Aggregates().size());
   bool all_count_star = true;
-  bool jit_capable = !EnvOff("TINYLAMB_DISABLE_STAGE_JIT") && all_out_int64;
+  bool jit_capable = !EnvOff("TINYLAMB_DISABLE_STAGE_JIT") && all_out_jit_ok;
   for (const NamedExpression& named : plan.Aggregates()) {
     if (!named.expression || named.expression->Type() != TT::kAggregateExp) {
       return nullptr;
@@ -1379,7 +1380,7 @@ SinkPtr TryFuseFilterStageAggregate(const AggregationPlan& plan,
         kind = JitStageAggKind::kSumInt64;
         break;
       case AT::kAvg:
-        jit_capable = false;
+        kind = JitStageAggKind::kAvgDouble;
         break;
       case AT::kMin:
         kind = JitStageAggKind::kMinInt64;
@@ -1442,7 +1443,23 @@ SinkPtr TryFuseFilterStageAggregate(const AggregationPlan& plan,
         jit_capable = false;
       } else {
         const ValueType rtype = bc->ResultType();
-        jit_capable = jit_capable && (rtype == VT::kInt64);
+        if (rtype == VT::kDouble) {
+          if (agg_type == AT::kSum) {
+            agg_kinds.back() = JitStageAggKind::kSumDouble;
+          } else if (agg_type == AT::kMin) {
+            agg_kinds.back() = JitStageAggKind::kMinDouble;
+          } else if (agg_type == AT::kMax) {
+            agg_kinds.back() = JitStageAggKind::kMaxDouble;
+          }
+          jit_capable =
+              jit_capable && (agg_type == AT::kSum || agg_type == AT::kAvg ||
+                              agg_type == AT::kMin || agg_type == AT::kMax ||
+                              agg_type == AT::kCount);
+        } else if (rtype == VT::kInt64) {
+          jit_capable = jit_capable && true;
+        } else {
+          jit_capable = false;
+        }
         if (!col_in.direct_slot.has_value()) {
           if (rtype != VT::kInt64 && rtype != VT::kDouble &&
               rtype != VT::kDate) {

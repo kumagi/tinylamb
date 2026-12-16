@@ -521,6 +521,7 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<std::optional<BytecodeProgram>> group_key_bytecode_;
   std::vector<DirectAggSlot> agg_direct_slots_;
   std::vector<std::optional<BytecodeProgram>> agg_child_bytecode_;
+  std::vector<std::optional<JitBranchlessProgram>> agg_child_jit_;
   bool all_aggregates_direct_{false};
   bool all_combinable_{false};
   bool compact_capable_{false};

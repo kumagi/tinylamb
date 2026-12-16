@@ -412,8 +412,40 @@ TEST(JitTest, BranchlessWrapsInt64MinWithoutPoisonAndRejectsDoubleInRange) {
       ColumnValueExp("d"),
       {ConstantValueExp(Value(1.0)), ConstantValueExp(Value(2.0))});
   const auto d_bc = BytecodeCompiler::Compile(in_expr, dschema);
-  if (d_bc.has_value()) {
-    EXPECT_FALSE(JitBranchlessProgram::Compile(*d_bc, dschema).has_value());
+  ASSERT_TRUE(d_bc.has_value());
+  const auto d_jit = JitBranchlessProgram::Compile(*d_bc, dschema);
+  ASSERT_TRUE(d_jit.has_value());
+  const std::vector<double> dvals = {
+      1.0, 1.5, 2.0, std::numeric_limits<double>::quiet_NaN(), 0.0};
+  const std::vector<uint8_t> dnulls = {0, 0, 0, 0, 1};
+  const std::array<JitColumnInput, 1> dcols{{
+      {.values = reinterpret_cast<const int64_t*>(dvals.data()),
+       .nulls = dnulls.data(),
+       .has_nulls = true},
+  }};
+  std::vector<int64_t> dout(dvals.size(), 0);
+  std::vector<uint8_t> dout_nulls(dvals.size(), 0);
+  bool d_any_null = false;
+  ASSERT_TRUE(d_jit->Evaluate(dcols, dvals.size(), dout.data(),
+                              dout_nulls.data(), &d_any_null));
+  EXPECT_TRUE(d_any_null);
+  EXPECT_EQ(dout[0], 1);
+  EXPECT_EQ(dout_nulls[0], 0);
+  EXPECT_EQ(dout[1], 0);
+  EXPECT_EQ(dout_nulls[1], 0);
+  EXPECT_EQ(dout[2], 1);
+  EXPECT_EQ(dout_nulls[2], 0);
+  EXPECT_EQ(dout[3], 0);
+  EXPECT_EQ(dout_nulls[3], 0);
+  EXPECT_EQ(dout_nulls[4], 1);
+
+  const Schema sschema("ss", {Column("s", ValueType::kVarChar)});
+  const Expression s_in = InExpressionExp(
+      ColumnValueExp("s"),
+      {ConstantValueExp(Value("a")), ConstantValueExp(Value("b"))});
+  const auto s_bc = BytecodeCompiler::Compile(s_in, sschema);
+  if (s_bc.has_value()) {
+    EXPECT_FALSE(JitBranchlessProgram::Compile(*s_bc, sschema).has_value());
   }
 }
 

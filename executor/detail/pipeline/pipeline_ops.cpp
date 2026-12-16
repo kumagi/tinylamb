@@ -3814,12 +3814,24 @@ bool FusedFilterProjectOp::TryProcessJit(const DataChunk& input,
       return false;
     }
     const ColumnVector& cv = input.ColumnAt(col_idx);
-    if (cv.Type() != ValueType::kInt64 || cv.IsUnsigned() ||
-        cv.IsHeterogeneous() || cv.IntegerData().size() != n) {
+    if (cv.IsHeterogeneous() || cv.Size() != n) {
       return false;
     }
     JitColumnInput ci{};
-    ci.values = cv.IntegerData().data();
+    if ((cv.Type() == ValueType::kInt64 && !cv.IsUnsigned()) ||
+        cv.Type() == ValueType::kDate) {
+      if (cv.IntegerData().size() != n) {
+        return false;
+      }
+      ci.values = cv.IntegerData().data();
+    } else if (cv.Type() == ValueType::kDouble) {
+      if (cv.DoubleData().size() != n) {
+        return false;
+      }
+      ci.values = reinterpret_cast<const int64_t*>(cv.DoubleData().data());
+    } else {
+      return false;
+    }
     ci.encoding = JitColumnEncoding::kFlat;
     if (!cv.NullBitmap().empty()) {
       jit_in_nulls_[u].resize(n);
@@ -3874,10 +3886,16 @@ bool FusedFilterProjectOp::TryProcessJit(const DataChunk& input,
     for (size_t j = 0; j < m; ++j) {
       const uint8_t* nulls =
           jit_any_nulls_[j] != 0 ? jit_out_nulls_[j].data() : nullptr;
-      output->ColumnAt(j).AppendIntBatch(
-          ValueType::kInt64,
-          /*is_unsigned=*/false, jit_out_values_[j].data(), nulls, out_count,
-          output->MutableZoneMapAt(j));
+      const ValueType ot = stage_jit_->OutputType(j);
+      if (ot == ValueType::kDouble) {
+        output->ColumnAt(j).AppendDoubleBatch(
+            reinterpret_cast<const double*>(jit_out_values_[j].data()), nulls,
+            out_count, output->MutableZoneMapAt(j));
+      } else {
+        output->ColumnAt(j).AppendIntBatch(
+            ot, /*is_unsigned=*/false, jit_out_values_[j].data(), nulls,
+            out_count, output->MutableZoneMapAt(j));
+      }
     }
     output->CommitBatchAppend(out_count);
     if (has_valid_positions) {

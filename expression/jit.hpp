@@ -18,6 +18,8 @@
 namespace tinylamb {
 
 class BytecodeProgram;
+class ColumnVector;
+class DataChunk;
 class Schema;
 
 // Physical column encoding consumed directly in-register by
@@ -59,6 +61,15 @@ struct JitColumnInput {
 // Unpacks bit-packed null bitmap into unit-stride 0/1 bytes for vector loads.
 void UnpackNullBitmapToBytes(std::span<const uint64_t> bitmap, size_t count,
                              uint8_t* out_bytes) noexcept;
+
+// Evaluates a compiled `JitBranchlessProgram` directly over a flat `DataChunk`,
+// writing a typed `ColumnVector` (`kInt64`, `kDate`, or `kDouble`). Returns
+// `false` if the chunk layout/types do not match or an arithmetic error occurs
+// (caller should fall back to bytecode/AST for exact error reporting).
+class JitBranchlessProgram;
+[[nodiscard]] bool TryEvaluateChunkWithJit(const JitBranchlessProgram& jit,
+                                           const DataChunk& input,
+                                           ColumnVector* out);
 
 [[nodiscard]] size_t JitDefaultThresholdRows() noexcept;
 [[nodiscard]] size_t JitEarlyPromotionRows() noexcept;
@@ -200,6 +211,7 @@ class JitBranchlessProgram {
 
   [[nodiscard]] double CompileMilliseconds() const noexcept;
   [[nodiscard]] size_t CompiledVariantCountForTest() const noexcept;
+  [[nodiscard]] ValueType ResultType() const noexcept;
 
  private:
   JitBranchlessProgram(std::shared_ptr<Impl> impl,
@@ -217,6 +229,10 @@ enum class JitStageAggKind : uint8_t {
   kSumInt64 = 2,
   kMinInt64 = 3,
   kMaxInt64 = 4,
+  kSumDouble = 5,
+  kMinDouble = 6,
+  kMaxDouble = 7,
+  kAvgDouble = 8,
 };
 
 // Compile-time specification of one scalar aggregate inside `JitStageProgram`.
@@ -279,6 +295,7 @@ class JitStageProgram {
   [[nodiscard]] const std::vector<JitColumnEncodingSpec>& ColumnEncodings()
       const noexcept;
   [[nodiscard]] size_t OutputCount() const noexcept;
+  [[nodiscard]] ValueType OutputType(size_t index) const noexcept;
   [[nodiscard]] bool HasPredicate() const noexcept;
   [[nodiscard]] double CompileMilliseconds() const noexcept;
 
