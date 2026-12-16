@@ -155,15 +155,103 @@ std::optional<int64_t> ExtractDatePartDays(int64_t days, uint16_t part) {
                                         : static_cast<unsigned>(ymd.day()));
 }
 
+bool ParseTwoDigits(std::string_view sv, size_t pos, int* out) noexcept {
+  const unsigned c0 = static_cast<unsigned char>(sv[pos]) - '0';
+  const unsigned c1 = static_cast<unsigned char>(sv[pos + 1]) - '0';
+  if (c0 > 9U || c1 > 9U) {
+    return false;
+  }
+  *out = static_cast<int>((c0 * 10U) + c1);
+  return true;
+}
+
+bool TryParseIsoTimestamp19(std::string_view sv, int* year, int* month,
+                            int* day, int* hour, int* minute,
+                            int* second) noexcept {
+  if (sv.size() != 19 || sv[4] != '-' || sv[7] != '-' ||
+      (sv[10] != ' ' && sv[10] != 'T' && sv[10] != 't') || sv[13] != ':' ||
+      sv[16] != ':') {
+    return false;
+  }
+  int y_hi = 0, y_lo = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+  if (!ParseTwoDigits(sv, 0, &y_hi) || !ParseTwoDigits(sv, 2, &y_lo) ||
+      !ParseTwoDigits(sv, 5, &mo) || !ParseTwoDigits(sv, 8, &d) ||
+      !ParseTwoDigits(sv, 11, &h) || !ParseTwoDigits(sv, 14, &mi) ||
+      !ParseTwoDigits(sv, 17, &s)) {
+    return false;
+  }
+  const int y = (y_hi * 100) + y_lo;
+  if (y < 1 || y > 9999 || mo < 1 || mo > 12 || d < 1 || h > 23 || mi > 59 ||
+      s > 59) {
+    return false;
+  }
+  static constexpr std::array<int, 12> kDays = {31, 28, 31, 30, 31, 30,
+                                                31, 31, 30, 31, 30, 31};
+  int max_d = kDays[static_cast<size_t>(mo - 1)];
+  if (mo == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) {
+    max_d = 29;
+  }
+  if (d > max_d) {
+    return false;
+  }
+  *year = y;
+  *month = mo;
+  *day = d;
+  *hour = h;
+  *minute = mi;
+  *second = s;
+  return true;
+}
+
+bool TryFastExtractIsoTimestampPart(std::string_view sv, uint16_t part,
+                                    int64_t* out) noexcept {
+  int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+  if (!TryParseIsoTimestamp19(sv, &y, &mo, &d, &h, &mi, &s)) {
+    return false;
+  }
+  switch (part) {
+    case 0:
+      *out = y;
+      return true;
+    case 1:
+      *out = mo;
+      return true;
+    case 2:
+      *out = d;
+      return true;
+    case 3:
+      *out = h;
+      return true;
+    case 4:
+      *out = mi;
+      return true;
+    case 5:
+      *out = s;
+      return true;
+    default:
+      return false;
+  }
+}
+
 StatusOr<Value> TryExtractDatePart(const Value& value, uint16_t part) {
   if (value.IsNull()) {
     return Value();
   }
-  if (value.IsInterval() || value.type == VT::kVarChar) {
-    return ExecuteFunction(part == 0   ? "extract_year"
-                           : part == 1 ? "extract_month"
-                                       : "extract_day",
-                           {value});
+  if (value.type == VT::kVarChar && !value.IsInterval()) {
+    int64_t fast = 0;
+    if (part <= 5 &&
+        TryFastExtractIsoTimestampPart(value.AsStringView(), part, &fast)) {
+      return Value(fast);
+    }
+  }
+  if (value.IsInterval() || value.type == VT::kVarChar || part >= 3) {
+    static constexpr std::array<const char*, 6> kExtractNames = {
+        "extract_year", "extract_month",  "extract_day",
+        "extract_hour", "extract_minute", "extract_second",
+    };
+    return ExecuteFunction(
+        part < kExtractNames.size() ? kExtractNames[part] : "extract_day",
+        {value});
   }
   if (value.type != VT::kDate) {
     return StatusError(SC::kInvalidArgument, "EXTRACT requires DATE or STRING");
@@ -173,6 +261,41 @@ StatusOr<Value> TryExtractDatePart(const Value& value, uint16_t part) {
     return StatusError(SC::kInvalidArgument, "DATE value out of range");
   }
   return Value(*res);
+}
+
+StatusOr<Value> TryTimestampTrunc(const Value& value, uint16_t mode) {
+  if (value.IsNull()) {
+    return Value();
+  }
+  if (mode <= 3 && value.type == VT::kVarChar && !value.IsInterval() &&
+      GetDefaultTimeZone() == "UTC") {
+    const std::string_view sv = value.AsStringView();
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+    if (TryParseIsoTimestamp19(sv, &y, &mo, &d, &h, &mi, &s)) {
+      std::string out;
+      out.reserve(22);
+      out.assign(sv.data(), 19);
+      out[10] = ' ';
+      if (mode >= 1) {
+        out[17] = '0';
+        out[18] = '0';
+      }
+      if (mode >= 2) {
+        out[14] = '0';
+        out[15] = '0';
+      }
+      if (mode >= 3) {
+        out[11] = '0';
+        out[12] = '0';
+      }
+      out.append("+00", 3);
+      return Value(std::move(out));
+    }
+  }
+  static constexpr std::array<const char*, 4> kTruncUnits = {"second", "minute",
+                                                             "hour", "day"};
+  return ExecuteFunction("timestamp_trunc",
+                         {value, Value(kTruncUnits[mode < 4 ? mode : 3])});
 }
 
 constexpr std::array<const char*, 5> kDisableEnvNames = {
@@ -1322,7 +1445,7 @@ bool CompileFunctionCallExp(const FunctionCallExpression& call,
     Op op;
     uint16_t operand;
   };
-  static constexpr std::array<UnaryBuiltin, 9> kUnaryBuiltins{{
+  static constexpr std::array<UnaryBuiltin, 12> kUnaryBuiltins{{
       {"byte_length", Op::kByteLength, 0},
       {"octet_length", Op::kByteLength, 0},
       {"length", Op::kCharLength, 0},
@@ -1332,6 +1455,9 @@ bool CompileFunctionCallExp(const FunctionCallExpression& call,
       {"extract_year", Op::kExtractDatePart, 0},
       {"extract_month", Op::kExtractDatePart, 1},
       {"extract_day", Op::kExtractDatePart, 2},
+      {"extract_hour", Op::kExtractDatePart, 3},
+      {"extract_minute", Op::kExtractDatePart, 4},
+      {"extract_second", Op::kExtractDatePart, 5},
   }};
   const std::string_view name = call.FuncName();
   for (const auto& entry : kUnaryBuiltins) {
@@ -1342,6 +1468,32 @@ bool CompileFunctionCallExp(const FunctionCallExpression& call,
       }
       EmitOp(program, entry.op, entry.operand);
       return true;
+    }
+  }
+  if (name == "timestamp_trunc" && call.Args().size() == 2 && call.Args()[0] &&
+      call.Args()[1]) {
+    const std::optional<Value> unit_const =
+        TryReadConstantValue(call.Args()[1]);
+    if (unit_const.has_value() && !unit_const->IsNull() &&
+        unit_const->type == VT::kVarChar) {
+      std::string unit(unit_const->AsStringView());
+      for (char& ch : unit) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      }
+      uint16_t mode = 99;
+      if (unit == "second") {
+        mode = 0;
+      } else if (unit == "minute") {
+        mode = 1;
+      } else if (unit == "hour") {
+        mode = 2;
+      } else if (unit == "day") {
+        mode = 3;
+      }
+      if (mode <= 3 && CompileNode(call.Args()[0], schema, program)) {
+        EmitOp(program, Op::kTimestampTrunc, mode);
+        return true;
+      }
     }
   }
   if ((name == "div" || name == "mod") && call.Args().size() == 2) {
@@ -2607,6 +2759,11 @@ bool PrevalidateVectorized(const DataChunk& in_chunk,
           return false;
         }
         break;
+      case Op::kExtractDatePart:
+        if (depth < 1 || in.operand > 5) {
+          return false;
+        }
+        break;
       case Op::kJumpIfFalse:
       case Op::kJumpIfTrue: {
         if (depth < 1 || in.jump_target <= 0) {
@@ -3275,6 +3432,76 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         stack.push_back(std::move(res));
         break;
       }
+      case Op::kExtractDatePart: {
+        VecSlot child = pop_slot();
+        if (child.is_scalar && child.scalar_null) {
+          stack.push_back(VecSlot::ScalarNull());
+          break;
+        }
+        if (child.type == VT::kDate && inst.operand <= 2) {
+          if (child.is_scalar) {
+            const auto part =
+                ExtractDatePartDays(child.scalar_int, inst.operand);
+            if (!part.has_value()) {
+              return false;
+            }
+            stack.push_back(VecSlot::ScalarInt(*part));
+            break;
+          }
+          VecSlot res = VecSlot::OwnedInts(n);
+          res.has_null = child.has_null;
+          if (child.has_null) {
+            res.nulls = std::move(child.nulls);
+          }
+          const int64_t* __restrict cp = child.Ints();
+          for (size_t i = 0; i < n; ++i) {
+            if (res.has_null && res.nulls[i] != 0) {
+              res.owned_ints[i] = 0;
+              continue;
+            }
+            const auto part = ExtractDatePartDays(cp[i], inst.operand);
+            if (!part.has_value()) {
+              return false;
+            }
+            res.owned_ints[i] = *part;
+          }
+          stack.push_back(std::move(res));
+          break;
+        }
+        if (child.type == VT::kVarChar) {
+          if (child.is_scalar) {
+            int64_t fast = 0;
+            if (!TryFastExtractIsoTimestampPart(child.scalar_varchar,
+                                                inst.operand, &fast)) {
+              return false;
+            }
+            stack.push_back(VecSlot::ScalarInt(fast));
+            break;
+          }
+          if (child.borrowed_strings == nullptr) {
+            return false;
+          }
+          VecSlot res = VecSlot::OwnedInts(n);
+          res.has_null = child.has_null;
+          if (child.has_null) {
+            res.nulls = std::move(child.nulls);
+          }
+          const std::string* __restrict ls = child.borrowed_strings;
+          int64_t* __restrict dst = res.owned_ints.data();
+          for (size_t i = 0; i < n; ++i) {
+            if (res.has_null && res.nulls[i] != 0) {
+              dst[i] = 0;
+              continue;
+            }
+            if (!TryFastExtractIsoTimestampPart(ls[i], inst.operand, &dst[i])) {
+              return false;
+            }
+          }
+          stack.push_back(std::move(res));
+          break;
+        }
+        return false;
+      }
       default:
         return false;
     }
@@ -3397,6 +3624,10 @@ Status BytecodeProgram::EvaluateCanonicalRow(std::vector<Value>* stack_ptr,
         RETURN_IF_FAIL(apply_unary([&](const Value& v) {
           return TryExtractDatePart(v, ins.operand);
         }));
+        break;
+      case Op::kTimestampTrunc:
+        RETURN_IF_FAIL(apply_unary(
+            [&](const Value& v) { return TryTimestampTrunc(v, ins.operand); }));
         break;
       case Op::kByteLength:
       case Op::kCharLength:
@@ -4185,7 +4416,7 @@ FE ExecuteFastProgramImpl(Stack& stack, const BytecodeProgram& prog,
           stack.push_back(MakeFastNull());
           continue;
         }
-        if (child.type != VT::kDate) {
+        if (child.type != VT::kDate || ins.operand >= 3) {
           return FE::kUnsupported;
         }
         const auto part = ExtractDatePartDays(child.bits, ins.operand);
@@ -4195,6 +4426,8 @@ FE ExecuteFastProgramImpl(Stack& stack, const BytecodeProgram& prog,
         stack.push_back(MakeFastInt(*part));
         continue;
       }
+      case Op::kTimestampTrunc:
+        return FE::kUnsupported;
       case Op::kCast: {
         FastSlot* top = peek_spec(ins.operand, prog.Casts().size(),
                                   "bytecode cast operand out of range");

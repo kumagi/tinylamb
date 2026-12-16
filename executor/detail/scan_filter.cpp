@@ -2048,6 +2048,13 @@ CompiledScanFilter CompileScanFilterUncached(const Exprs& predicates,
                                            &compiled.simple)) {
           continue;
         }
+        if (eff_predicate != predicate) {
+          if (auto const_mem =
+                  TryCompileConstantInMembership(predicate, schema)) {
+            compiled.prebuilt_membership.push_back(std::move(*const_mem));
+            continue;
+          }
+        }
         const bool too_wide =
             !branches.empty() &&
             branches.size() * new_branches.size() > kMaxDisjunctiveBranches;

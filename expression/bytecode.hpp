@@ -40,8 +40,12 @@ enum class BytecodeOp : uint8_t {
   kJumpIfTrue,
   kJumpIfNotNull,
   kJump,
-  // EXTRACT(year|month|day FROM date): operand selects 0=year, 1=month, 2=day.
+  // EXTRACT(year|month|day|hour|minute|second FROM date|timestamp):
+  // operand selects 0=year, 1=month, 2=day, 3=hour, 4=minute, 5=second.
   kExtractDatePart,
+  // TIMESTAMP_TRUNC(ts, 'second'|'minute'|'hour'|'day') in default TZ:
+  // operand selects 0=second, 1=minute, 2=hour, 3=day.
+  kTimestampTrunc,
   kByteLength,
   kCharLength,
   kAbs,

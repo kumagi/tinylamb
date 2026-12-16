@@ -3857,4 +3857,71 @@ TEST(BytecodeTest, ExplicitCollationOverridesImplicitSchemaCollation) {
   EXPECT_TRUE(batch.Value().ValueAt(2).IsNull());
 }
 
+TEST(BytecodeTest, ExtractTimePartsAndTimestampTruncMatchAstAndBatch) {
+  const Schema schema("t", {Column("ts", ValueType::kVarChar)});
+  const std::vector<Expression> exprs{
+      FunctionCallExp("extract_hour", {ColumnValueExp("ts")}),
+      FunctionCallExp("extract_minute", {ColumnValueExp("ts")}),
+      FunctionCallExp("extract_second", {ColumnValueExp("ts")}),
+      FunctionCallExp("timestamp_trunc", {ColumnValueExp("ts"),
+                                          ConstantValueExp(Value("SECOND"))}),
+      FunctionCallExp("timestamp_trunc", {ColumnValueExp("ts"),
+                                          ConstantValueExp(Value("MINUTE"))}),
+      FunctionCallExp("timestamp_trunc",
+                      {ColumnValueExp("ts"), ConstantValueExp(Value("HOUR"))}),
+      FunctionCallExp("timestamp_trunc",
+                      {ColumnValueExp("ts"), ConstantValueExp(Value("DAY"))}),
+  };
+  const std::vector<Row> rows{
+      Row({Value("2013-07-15 12:34:56")}),
+      Row({Value("2020-02-29T23:59:58")}),
+      Row({Value("2013-07-15 00:00:00.123456+00")}),
+      Row({Value()}),
+      Row({Value("2019-02-29 12:00:00")}),
+  };
+
+  DataChunk valid_chunk;
+  valid_chunk.Initialize(schema);
+  valid_chunk.Append(rows[0]);
+  valid_chunk.Append(rows[1]);
+  valid_chunk.Append(rows[3]);
+
+  for (const Expression& expr : exprs) {
+    const auto prog = BytecodeCompiler::Compile(
+        expr, schema, BytecodeCompiler::Context::kValue);
+    ASSERT_TRUE(prog.has_value()) << expr->ToString();
+    for (const Row& row : rows) {
+      const StatusOr<Value> expected = expr->TryEvaluate(row, schema);
+      const StatusOr<Value> actual = prog->TryEvaluateRow(row);
+      ASSERT_EQ(actual.HasValue(), expected.HasValue()) << expr->ToString();
+      if (expected.HasValue()) {
+        EXPECT_EQ(actual.Value(), expected.Value()) << expr->ToString();
+      }
+    }
+    const StatusOr<ColumnVector> batch = prog->TryEvaluateBatch(valid_chunk);
+    ASSERT_TRUE(batch.HasValue())
+        << expr->ToString() << ": " << batch.GetStatus();
+    ASSERT_EQ(batch.Value().Size(), 3U);
+    for (size_t i = 0; i < 3; ++i) {
+      const Row& row = valid_chunk.RowAt(i);
+      const StatusOr<Value> expected = expr->TryEvaluate(row, schema);
+      ASSERT_TRUE(expected.HasValue());
+      EXPECT_EQ(batch.Value().ValueAt(i), expected.Value())
+          << expr->ToString() << " row=" << i;
+    }
+  }
+
+  const std::string saved_tz(GetDefaultTimeZone());
+  SetDefaultTimeZone("America/New_York");
+  const auto trunc_prog = BytecodeCompiler::Compile(
+      exprs[4], schema, BytecodeCompiler::Context::kValue);
+  ASSERT_TRUE(trunc_prog.has_value());
+  const StatusOr<Value> tz_expected = exprs[4]->TryEvaluate(rows[0], schema);
+  const StatusOr<Value> tz_actual = trunc_prog->TryEvaluateRow(rows[0]);
+  SetDefaultTimeZone(saved_tz);
+  ASSERT_TRUE(tz_expected.HasValue());
+  ASSERT_TRUE(tz_actual.HasValue());
+  EXPECT_EQ(tz_actual.Value(), tz_expected.Value());
+}
+
 }  // namespace tinylamb

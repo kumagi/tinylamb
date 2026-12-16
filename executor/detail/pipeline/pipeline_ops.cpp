@@ -241,8 +241,73 @@ bool DispatchSimpleCmp(size_t n, bool has_nulls, IsNullFn&& is_null,
 bool HasOnlySimplePredicates(
     const relational_detail::CompiledScanFilter& f) noexcept {
   return f.residual.empty() && f.disjunctive_branches.empty() &&
-         f.prebuilt_membership.empty() && !f.compile_decided_reject &&
-         !f.simple.empty();
+         !f.compile_decided_reject &&
+         (!f.simple.empty() || !f.prebuilt_membership.empty());
+}
+
+bool IsSupportedIntMembership(
+    const relational_detail::PrebuiltMembershipPredicate& m, ValueType col_type,
+    bool col_unsigned) noexcept {
+  if (m.packed_pair_col2.has_value() || m.distinct_witness_minmax != nullptr ||
+      m.string_values != nullptr) {
+    return false;
+  }
+  if (m.runtime_filter == nullptr && m.values == nullptr) {
+    return false;
+  }
+  if (m.domain_type != col_type) {
+    return false;
+  }
+  return (col_type == ValueType::kInt64 && !col_unsigned) ||
+         col_type == ValueType::kDate;
+}
+
+template <typename IsNullFn>
+void ApplyIntMembershipFilter(
+    size_t n, bool has_nulls, IsNullFn is_null, const int64_t* data,
+    const relational_detail::PrebuiltMembershipPredicate& m, bool first,
+    std::vector<uint32_t>* out_sel) {
+  if (m.runtime_filter != nullptr) {
+    const RuntimeFilterGroup& rf = *m.runtime_filter;
+    FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
+      return (!has_nulls || !is_null(r)) && !rf.Reject(data[r]);
+    });
+    return;
+  }
+  const relational_detail::FlatIntSet& values = *m.values;
+  if (values.Empty() && !m.contains_null) {
+    if (!m.negated) {
+      out_sel->clear();
+    } else if (first) {
+      out_sel->resize(n);
+      for (size_t i = 0; i < n; ++i) {
+        (*out_sel)[i] = static_cast<uint32_t>(i);
+      }
+    }
+    return;
+  }
+  if (m.negated && m.contains_null) {
+    if (!m.existence || !has_nulls) {
+      out_sel->clear();
+    } else {
+      FilterIndices(n, first, out_sel,
+                    [&](size_t r) noexcept { return is_null(r); });
+    }
+    return;
+  }
+  if (!m.negated) {
+    FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
+      return (!has_nulls || !is_null(r)) && values.Contains(data[r]);
+    });
+    return;
+  }
+  const bool null_matches = m.existence;
+  FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
+    if (has_nulls && is_null(r)) {
+      return null_matches;
+    }
+    return !values.Contains(data[r]);
+  });
 }
 
 bool IsSimpleCmpOp(BinaryOperation op) noexcept {
@@ -315,12 +380,24 @@ bool TryFilterTypedChunkSimple(
     }
   }
 
+  for (const auto& m : filter.prebuilt_membership) {
+    if (m.column >= chunk.ColumnCount()) {
+      return false;
+    }
+    const ColumnVector& col = chunk.ColumnAt(m.column);
+    if (col.IsHeterogeneous() || col.Size() != n ||
+        !IsSupportedIntMembership(m, col.Type(), col.IsUnsigned()) ||
+        col.IntegerData().size() < n) {
+      return false;
+    }
+  }
+
   out_sel->clear();
+  bool first = true;
   for (size_t pi = 0; pi < filter.simple.size(); ++pi) {
     const auto& p = filter.simple[pi];
     const ColumnVector& col = chunk.ColumnAt(p.column);
     const bool lnulls = HasAnyNullWord(col.NullBitmap());
-    const bool first = (pi == 0);
     if (p.column_payload) {
       const ColumnVector& rcol = chunk.ColumnAt(p.right_column);
       const bool rnulls = HasAnyNullWord(rcol.NullBitmap());
@@ -380,6 +457,18 @@ bool TryFilterTypedChunkSimple(
         });
       }
     }
+    first = false;
+    if (out_sel->empty()) {
+      return true;
+    }
+  }
+  for (const auto& m : filter.prebuilt_membership) {
+    const ColumnVector& col = chunk.ColumnAt(m.column);
+    const bool lnulls = HasAnyNullWord(col.NullBitmap());
+    ApplyIntMembershipFilter(
+        n, lnulls, [&](size_t i) noexcept { return col.IsNull(i); },
+        col.IntegerData().data(), m, first, out_sel);
+    first = false;
     if (out_sel->empty()) {
       return true;
     }
@@ -1504,8 +1593,27 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
       return false;
     }
   }
+  for (const auto& m : row_filter_->prebuilt_membership) {
+    if (m.column >= col_count) {
+      return false;
+    }
+    const Column& sc = output_schema_.GetColumn(m.column);
+    const LSTableColumnBlock& cb = block.columns[TableColumnSlot(m.column)];
+    if (cb.type == ValueType::kNull) {
+      if (m.packed_pair_col2.has_value() ||
+          m.distinct_witness_minmax != nullptr || m.string_values != nullptr ||
+          (m.runtime_filter == nullptr && m.values == nullptr)) {
+        return false;
+      }
+      continue;
+    }
+    if (!IsSupportedIntMembership(m, sc.Type(), sc.IsUnsigned())) {
+      return false;
+    }
+  }
   out_sel->clear();
   std::array<int64_t, kDefaultVectorSize> tmp_ints{};
+  bool first = true;
   for (size_t pi = 0; pi < row_filter_->simple.size(); ++pi) {
     const auto& p = row_filter_->simple[pi];
     const LSTableColumnBlock& cb = block.columns[TableColumnSlot(p.column)];
@@ -1516,7 +1624,6 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
     const uint8_t* nulls = (cb.has_null && cb.Nulls().size() >= r0 + take)
                                ? (cb.Nulls().data() + r0)
                                : nullptr;
-    const bool first = (pi == 0);
     auto is_null = [nulls](size_t i) noexcept { return nulls[i] != 0U; };
     if (p.int_payload || p.date_string_payload) {
       const int64_t* data = nullptr;
@@ -1538,6 +1645,45 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
         return false;
       }
     }
+    first = false;
+    if (out_sel->empty()) {
+      return true;
+    }
+  }
+  for (const auto& m : row_filter_->prebuilt_membership) {
+    const LSTableColumnBlock& cb = block.columns[TableColumnSlot(m.column)];
+    if (cb.type == ValueType::kNull) {
+      const bool all_match = (m.runtime_filter == nullptr) &&
+                             ((m.values->Empty() && !m.contains_null)
+                                  ? m.negated
+                                  : (m.existence && m.negated));
+      if (!all_match) {
+        out_sel->clear();
+        return true;
+      }
+      if (first) {
+        out_sel->resize(take);
+        for (size_t i = 0; i < take; ++i) {
+          (*out_sel)[i] = static_cast<uint32_t>(i);
+        }
+      }
+      first = false;
+      continue;
+    }
+    const uint8_t* nulls = (cb.has_null && cb.Nulls().size() >= r0 + take)
+                               ? (cb.Nulls().data() + r0)
+                               : nullptr;
+    auto is_null = [nulls](size_t i) noexcept { return nulls[i] != 0U; };
+    const int64_t* data = nullptr;
+    if (!cb.int_cells.empty()) {
+      data = cb.int_cells.data() + r0;
+    } else {
+      cb.MaterializeIntSlice(r0, take, tmp_ints.data());
+      data = tmp_ints.data();
+    }
+    ApplyIntMembershipFilter(take, nulls != nullptr, is_null, data, m, first,
+                             out_sel);
+    first = false;
     if (out_sel->empty()) {
       return true;
     }
