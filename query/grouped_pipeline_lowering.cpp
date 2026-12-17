@@ -147,6 +147,8 @@ ValueType InferExprValueType(  // NOLINT(misc-no-recursion)
       }
       break;
     }
+    case TT::kQueryExp:
+      return expr->AsQueryExpression().ArrayResult() ? VT::kArray : VT::kNull;
     default:
       break;
   }
@@ -908,6 +910,20 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
     }
     if (e->Type() == TT::kColumnValue) {
       const CN& col = AsCol(e);
+      if (col.schema.empty() && col.name != "*" &&
+          core_schema.Offset(col) < 0) {
+        vector<Expr> struct_args;
+        for (slot_t i = 0; i < core_schema.ColumnCount(); ++i) {
+          const CN& sc_col = core_schema.GetColumn(i).Name();
+          if (!sc_col.schema.empty() && EqCi(sc_col.schema, col.name)) {
+            struct_args.push_back(ConstantValueExp(Value(string(sc_col.name))));
+            struct_args.push_back(ColumnValueExp(sc_col));
+          }
+        }
+        if (!struct_args.empty()) {
+          return FunctionCallExp("__struct_json__", std::move(struct_args));
+        }
+      }
       if (!col.schema.empty() && col.name != "*" &&
           core_schema.Offset(col) < 0) {
         const int base_off = core_schema.Offset(CN("", col.schema));

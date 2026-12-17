@@ -1583,7 +1583,7 @@ StatusOr<vector<Column>> InferDerivedColumns(
       }
     }
     Column& dst = cols.emplace_back(
-        name, vt,
+        CN("", name), vt,
         Constraint(first_col_pk && i == 0 ? Constraint::kPrimaryKey
                                           : Constraint::kNothing));
     dst.SetIntegerBits(src.IntegerBits());

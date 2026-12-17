@@ -3299,6 +3299,22 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
                       std::tolower(static_cast<unsigned char>(y));
              });
     };
+    const bool any_name_match =
+        std::any_of(term_matches.begin(), term_matches.end(),
+                    [](const SetOperationMatch& m) {
+                      return m.by_name || m.corresponding;
+                    });
+    if (any_name_match) {
+      for (size_t c = 0; c < wcols; ++c) {
+        const std::string& wname = work_schema.GetColumn(c).Name().name;
+        for (size_t c2 = c + 1; c2 < wcols; ++c2) {
+          if (eq_ci_str(work_schema.GetColumn(c2).Name().name, wname)) {
+            return InvalidArg("recursive CTE " + cte_name_ +
+                              " cannot match duplicate column " + wname);
+          }
+        }
+      }
+    }
     auto ingest_rel = [&](const relational_detail::Relation& branch,
                           const SetOperationMatch& match, bool poll_cancel,
                           int64_t depth, SorterPtr& sorter,
@@ -3307,6 +3323,19 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
       std::vector<size_t> remap;
       if (match.by_name || match.corresponding) {
         if (!match.columns.empty()) {
+          for (const std::string& col : match.columns) {
+            bool in_work = false;
+            for (size_t c = 0; c < wcols; ++c) {
+              if (eq_ci_str(work_schema.GetColumn(c).Name().name, col)) {
+                in_work = true;
+                break;
+              }
+            }
+            if (!in_work) {
+              return InvalidArg("recursive CTE " + cte_name_ +
+                                " working table has no column " + col);
+            }
+          }
           for (size_t c = 0; c < wcols; ++c) {
             const std::string& wanted = work_schema.GetColumn(c).Name().name;
             const bool in_on = std::any_of(
@@ -3315,6 +3344,15 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
             if (!in_on) {
               return InvalidArg("recursive CTE " + cte_name_ +
                                 " cannot drop column " + wanted);
+            }
+          }
+        }
+        for (size_t c = 0; c < wcols; ++c) {
+          const std::string& wname = work_schema.GetColumn(c).Name().name;
+          for (size_t c2 = c + 1; c2 < wcols; ++c2) {
+            if (eq_ci_str(work_schema.GetColumn(c2).Name().name, wname)) {
+              return InvalidArg("recursive CTE " + cte_name_ +
+                                " cannot match duplicate column " + wname);
             }
           }
         }

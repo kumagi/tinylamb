@@ -52,6 +52,7 @@ struct RewriteScope {
   std::unordered_set<Str> ambiguous;
   std::vector<CN> all_cols;
   std::unordered_set<Str> proto_value_relations;
+  std::unordered_set<Str> scalar_value_relations;
   std::unordered_map<Str, Str> expandable_proto_types;
   Str* ambiguous_out{nullptr};
 
@@ -424,15 +425,70 @@ Status ResolveExpression(Expr& exp, const RewriteScope& sc) {
       cv.SetSchemaName(it->second);
       return Status::kSuccess;
     }
-    if (FindRelation(sc.relations, col.name) != sc.relations.end()) {
+    if (const auto rel = FindRelation(sc.relations, col.name);
+        rel != sc.relations.end()) {
+      CN only_col;
+      size_t rel_cols = 0;
+      for (const CN& c : sc.all_cols) {
+        if (IdEq(c.schema, *rel)) {
+          only_col = c;
+          ++rel_cols;
+        }
+      }
+      if (rel_cols == 1 &&
+          (FindRelation(sc.proto_value_relations, *rel) !=
+               sc.proto_value_relations.end() ||
+           FindRelation(sc.scalar_value_relations, *rel) !=
+               sc.scalar_value_relations.end() ||
+           only_col.name.starts_with("__value_table_value("))) {
+        exp = ColumnValueExp(only_col);
+        return Status::kSuccess;
+      }
       exp = MakeWholeRowStruct(sc.all_cols, col.name);
       return Status::kSuccess;
     }
-    if (sc.ExpandProto() && sc.all_cols.size() == 1 && col.name != "*") {
+    if (!sc.proto_value_relations.empty() && sc.all_cols.size() == 1 &&
+        col.name != "*" &&
+        FindRelation(sc.proto_value_relations, sc.all_cols.front().schema) !=
+            sc.proto_value_relations.end()) {
       exp = MakeGetFieldSafe(ColumnValueExp(sc.all_cols.front()), col.name);
       return Status::kSuccess;
     }
     return StatusError(StatusCode::kNotExists, "column not found: " + col.name);
+  }
+  if (exp->Type() == TT::kFunctionCallExp) {
+    const auto& fn = exp->AsFunctionCallExpression();
+    if (fn.FuncName() == "__value_table_proto" && fn.Args().size() == 2 &&
+        fn.Args()[1]) {
+      const Expr* star_arg = &fn.Args()[1];
+      if ((*star_arg)->Type() == TT::kFunctionCallExp &&
+          (*star_arg)->AsFunctionCallExpression().FuncName() ==
+              "__value_table_value" &&
+          (*star_arg)->AsFunctionCallExpression().Args().size() == 1 &&
+          (*star_arg)->AsFunctionCallExpression().Args()[0]) {
+        star_arg = &(*star_arg)->AsFunctionCallExpression().Args()[0];
+      }
+      if ((*star_arg)->Type() == TT::kColumnValue) {
+        const CN star = (*star_arg)->AsColumnValue().GetColumnName();
+        if (star.name == "*") {
+          CN matched_col;
+          size_t matched_count = 0;
+          for (const CN& c : sc.all_cols) {
+            if (star.schema.empty() || IdEq(c.schema, star.schema)) {
+              matched_col = c;
+              ++matched_count;
+            }
+          }
+          if (matched_count == 1 &&
+              FindRelation(sc.proto_value_relations, matched_col.schema) !=
+                  sc.proto_value_relations.end()) {
+            exp = FunctionCallExp(fn.FuncName(),
+                                  {fn.Args()[0], ColumnValueExp(matched_col)});
+            return Status::kSuccess;
+          }
+        }
+      }
+    }
   }
   switch (exp->Type()) {
     case TT::kBinaryExp:
@@ -501,9 +557,7 @@ Status ResolveSelect(std::vector<NE>& select, const RewriteScope& sc) {
     if (!LookupExpandedProtoTypeForRelation(cols.front().schema,
                                             sc.expandable_proto_types, &fields)
              .empty() &&
-        fields != nullptr &&
-        (cols.front().name == "$expr0" ||
-         IdEq(cols.front().name, fields->front().name))) {
+        fields != nullptr) {
       return fields;
     }
     return nullptr;
@@ -654,6 +708,7 @@ Status QueryData::Rewrite(TransactionContext& ctx) {
     }
   }
 
+  sc.scalar_value_relations = scalar_value_relations_;
   const uint64_t catalog_id =
       ctx.GetCatalog() != nullptr ? ctx.GetCatalog()->CatalogInstanceId() : 0;
   for (const std::string& rel : from_) {
@@ -864,6 +919,20 @@ std::string ExtractProtoValueTableTypeFromSelect(
     }
   }
   return {};
+}
+
+bool IsScalarValueTableSelect(const SelectStatement& select) {
+  const SelectStatement* target = &select;
+  if (select.GetSetOperationTree() != nullptr &&
+      select.GetSetOperationTree()->first != nullptr) {
+    target = select.GetSetOperationTree()->first.get();
+  }
+  if (target->SelectList().size() != 1 || !target->SelectList()[0].expression) {
+    return false;
+  }
+  const Expression& expr = target->SelectList()[0].expression;
+  return expr->Type() == TypeTag::kFunctionCallExp &&
+         expr->AsFunctionCallExpression().FuncName() == "__value_table_value";
 }
 
 }  // namespace tinylamb

@@ -3869,6 +3869,17 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       if (expected_width == 0) {
         expected_width = width;
       } else if (width != expected_width) {
+        if (i > 0 && branch_match_at(i - 1).by_name &&
+            !resolved_names.empty() && !result_column_names_.empty()) {
+          for (const string& bn : result_column_names_) {
+            if (rg::none_of(resolved_names,
+                            [&](const string& rn) { return EqCi(rn, bn); })) {
+              return StatusError(SC::kInvalidArgument,
+                                 "BY NAME branch produces column " + bn +
+                                     " that the working table does not name");
+            }
+          }
+        }
         return StatusError(
             SC::kInvalidArgument,
             "set operation inputs must have the same column count");
@@ -4042,8 +4053,9 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
         const string cname = (has_align && c < branch_names[i].size())
                                  ? branch_names[i][c]
                                  : resolved_names[c];
-        cols.emplace_back(
-            cname, c < branch_types[i].size() ? branch_types[i][c] : VT::kNull);
+        cols.emplace_back(CN("", cname), c < branch_types[i].size()
+                                             ? branch_types[i][c]
+                                             : VT::kNull);
       }
       bp = make_shared<PreparedExecutorPlan>(std::move(branch_executors[i]),
                                              Schema("", std::move(cols)));
@@ -4063,7 +4075,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
           const CN col_name =
               src_idx < in_sc.ColumnCount()
                   ? in_sc.GetColumn(static_cast<slot_t>(src_idx)).Name()
-                  : CN(resolved_names[c]);
+                  : CN("", resolved_names[c]);
           proj_items.emplace_back(resolved_names[c], ColumnValueExp(col_name));
         }
         bp = make_shared<ProjectionPlan>(std::move(bp), std::move(proj_items));
@@ -4111,6 +4123,38 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     opts.post_offset = select.Offset();
   };
   if (!select.OrderBy().empty()) {
+    const string setop_proto_type =
+        resolved_names.size() == 1
+            ? ExtractProtoValueTableTypeFromSelect(
+                  select,
+                  database_ != nullptr ? database_->CatalogInstanceId() : 0)
+            : string();
+    const auto bind_proto_order_fields = [&](auto& self,
+                                             const Expr& e) -> Expr {
+      if (!e || setop_proto_type.empty()) {
+        return e;
+      }
+      if (e->Type() == TT::kColumnValue) {
+        const CN& col = e->AsColumnValue().GetColumnName();
+        if (col.schema.empty() && col.name != "*" &&
+            !EqCi(col.name, resolved_names[0])) {
+          return FunctionCallExp("__get_field_safe",
+                                 {ColumnValueExp(CN("", resolved_names[0])),
+                                  ConstantValueExp(Value(string(col.name)))});
+        }
+        return e;
+      }
+      auto children = ExpressionChildren(e);
+      bool changed = false;
+      for (Expr& ch : children) {
+        Expr next = self(self, ch);
+        if (next.get() != ch.get()) {
+          ch = std::move(next);
+          changed = true;
+        }
+      }
+      return changed ? WithExpressionChildren(e, std::move(children)) : e;
+    };
     vector<KeySpec> sort_keys;
     sort_keys.reserve(select.OrderBy().size());
     for (const auto& term : select.OrderBy()) {
@@ -4122,11 +4166,13 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
                              "ORDER BY ordinal out of range");
         }
         const size_t idx = ord->Index();
-        key = ord->Apply(ColumnValueExp(CN(resolved_names[idx])), key);
+        key = ord->Apply(ColumnValueExp(CN("", resolved_names[idx])), key);
         if (!ord->collation_spec &&
             CollationOfExpression(key) == Collation::kNone) {
           key_slot = idx;
         }
+      } else if (!setop_proto_type.empty()) {
+        key = bind_proto_order_fields(bind_proto_order_fields, key);
       }
       sort_keys.push_back(MakeSortKeySpec(std::move(key), term.ascending,
                                           term.nulls_first, key_slot));
@@ -4152,7 +4198,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
   result_columns_.clear();
   result_columns_.reserve(schema_width);
   for (size_t c = 0; c < schema_width; ++c) {
-    Column col(resolved_names[c], unified_types[c]);
+    Column col(CN("", resolved_names[c]), unified_types[c]);
     for (size_t i = 0; i < branch_columns.size(); ++i) {
       const bool has_align =
           i < branch_alignments.size() && !branch_alignments[i].empty();
@@ -9757,7 +9803,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         auto rp = make_shared<RelationRenamePlan>(pit->second, eff, "");
         rp->SetSharedCte(true);
         derived_plans.emplace(eff, std::move(rp));
-        s.query = make_shared<SelStmt>();
+        s.query = sel.WithQueries().at(s.table);
         s.alias = eff;
         s.table.clear();
       }
@@ -10487,6 +10533,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   {
     const uint64_t db_id = database_->CatalogInstanceId();
     unordered_map<string, string> cte_protos;
+    unordered_set<string> cte_scalars;
     for (const auto& [cte_name, cte_stmt] : sel.WithQueries()) {
       if (!cte_stmt) {
         continue;
@@ -10495,6 +10542,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                                                            &cte_protos);
           !pt.empty()) {
         cte_protos[AsciiToLower(cte_name)] = std::move(pt);
+      } else if (IsScalarValueTableSelect(*cte_stmt)) {
+        cte_scalars.insert(AsciiToLower(cte_name));
       }
     }
     for (const SelSrc& src : sel.Sources()) {
@@ -10507,6 +10556,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                                                              &cte_protos);
             !pt.empty()) {
           query.proto_value_table_types_.emplace(rel, std::move(pt));
+        } else if (IsScalarValueTableSelect(*src.query)) {
+          query.scalar_value_relations_.insert(rel);
         }
         continue;
       }
@@ -10517,6 +10568,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       if (const auto it = cte_protos.find(lower); it != cte_protos.end()) {
         query.proto_value_table_types_.emplace(rel, it->second);
         query.proto_value_table_types_.emplace(lower, it->second);
+        continue;
+      }
+      if (cte_scalars.contains(lower)) {
+        query.scalar_value_relations_.insert(rel);
         continue;
       }
       string phys;
@@ -10627,7 +10682,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           continue;
         }
         matched_relation = true;
-        if (!is_leaf && src_schema->ColumnCount() == 1) {
+        if (src_schema->ColumnCount() == 1) {
           string proto_type;
           if (auto it = query.proto_value_table_types_.find(relation);
               it != query.proto_value_table_types_.end()) {

@@ -175,6 +175,9 @@ struct QueryData {
   // single-column proto value tables/CTEs/derived sources, keyed by FROM
   // relation identity or lowercase table name.
   std::unordered_map<std::string, std::string> proto_value_table_types_;
+  // FROM relation identities (or lowercase CTE/table names) that are
+  // single-column scalar value tables (SELECT AS VALUE ...).
+  std::unordered_set<std::string> scalar_value_relations_;
 };
 
 // Tracks proto value tables created via CREATE TABLE ... AS SELECT AS <proto>
@@ -191,6 +194,7 @@ void UnregisterProtoValueTable(uint64_t catalog_instance_id,
     const SelectStatement& select, uint64_t catalog_instance_id,
     const std::unordered_map<std::string, std::string>* known_relations =
         nullptr);
+[[nodiscard]] bool IsScalarValueTableSelect(const SelectStatement& select);
 
 }  // namespace tinylamb
 
