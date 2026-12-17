@@ -57,7 +57,7 @@ bool AdjacentChunkRowsEqual(const DataChunk& chunk, size_t r1, size_t r2) {
       }
     } else if (col.Type() == ValueType::kVarChar && !col.HasMixedCollation() &&
                col.ColumnCollation() == Collation::kNone) {
-      if (col.StringData()[r1] != col.StringData()[r2]) {
+      if (col.StringViewAt(r1) != col.StringViewAt(r2)) {
         return false;
       }
     } else if (!EqualUnderCollation(col.ValueAt(r1), col.ValueAt(r2))) {
@@ -92,7 +92,7 @@ bool RowEqualsChunkRow(const Row& prev, const DataChunk& chunk, size_t r) {
       if (col.Type() == ValueType::kVarChar && pv.type == ValueType::kVarChar &&
           !col.HasMixedCollation() &&
           col.ColumnCollation() == Collation::kNone && pv.Collation() == 0) {
-        if (col.StringData()[r] != pv.value.varchar_value) {
+        if (col.StringViewAt(r) != pv.value.varchar_value) {
           return false;
         }
         continue;
@@ -843,7 +843,7 @@ bool TryFilterTypedChunkSimple(
           p.constant.type != ValueType::kVarChar ||
           col.ColumnCollation() != Collation::kNone ||
           col.HasMixedCollation() || p.constant.IsCaseInsensitive() ||
-          (!col.HasDictCodes() && col.StringData().size() < n)) {
+          (!col.HasDictCodes() && col.StringSlices().size() < n)) {
         return false;
       }
     } else if (p.column_payload) {
@@ -877,7 +877,7 @@ bool TryFilterTypedChunkSimple(
           p.constant.type != ValueType::kVarChar ||
           col.ColumnCollation() != Collation::kNone ||
           col.HasMixedCollation() || p.constant.IsCaseInsensitive() ||
-          (!col.HasDictCodes() && col.StringData().size() < n)) {
+          (!col.HasDictCodes() && col.StringSlices().size() < n)) {
         return false;
       }
     } else {
@@ -971,9 +971,9 @@ bool TryFilterTypedChunkSimple(
           return (!lnulls || !col.IsNull(r)) && code_ok[codes[r]] != 0U;
         });
       } else {
-        const std::string* sd = col.StringData().data();
+        const StringSlice* sd = col.StringSlices().data();
         FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
-          return (!lnulls || !col.IsNull(r)) && match_sv(sd[r]);
+          return (!lnulls || !col.IsNull(r)) && match_sv(sd[r].View());
         });
       }
     }
@@ -1031,10 +1031,11 @@ bool TryFilterTypedChunkSimple(
           return (!lnulls || !col.IsNull(r)) && code_ok[codes[r]] != 0U;
         });
       } else {
-        const std::string* sd = col.StringData().data();
+        const StringSlice* sd = col.StringSlices().data();
         FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
           return (!lnulls || !col.IsNull(r)) &&
-                 (relational_detail::FastLikeMatch(sd[r], rhs) == want_match);
+                 (relational_detail::FastLikeMatch(sd[r].View(), rhs) ==
+                  want_match);
         });
       }
       first = false;
@@ -3355,16 +3356,15 @@ bool FilterOp::BuildSelectedColumnViews(const DataChunk& chunk,
         view.doubles = col.DoubleData().data();
         break;
       case ValueType::kVarChar: {
-        if (col.StringData().size() < phys_n) {
+        if (col.Size() < phys_n) {
           return false;
         }
         auto& svbuf = sel_sv_bufs_[c];
         if (svbuf.size() < phys_n) {
           svbuf.resize(phys_n);
         }
-        const auto& strs = col.StringData();
         for (uint32_t r : sel) {
-          svbuf[r] = strs[r];
+          svbuf[r] = col.StringViewAt(r);
         }
         view.strings = svbuf.data();
         break;

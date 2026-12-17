@@ -2882,7 +2882,7 @@ bool PrevalidateVectorized(const DataChunk& in_chunk,
              col.IntegerData().size() < n) ||
             (vt == VT::kDouble && col.DoubleData().size() < n) ||
             (vt == VT::kVarChar &&
-             (col.StringData().size() < n || col.HasMixedCollation() ||
+             (col.StringSlices().size() < n || col.HasMixedCollation() ||
               col.ColumnCollation() != Collation::kNone))) {
           return false;
         }
@@ -3022,7 +3022,7 @@ struct VecSlot {
   std::string_view scalar_varchar{};
   const int64_t* borrowed_ints{nullptr};
   const double* borrowed_doubles{nullptr};
-  const std::string* borrowed_strings{nullptr};
+  const StringSlice* borrowed_strings{nullptr};
   bool has_null{false};
   std::vector<int64_t> owned_ints{};
   std::vector<double> owned_doubles{};
@@ -3036,9 +3036,12 @@ struct VecSlot {
     return borrowed_doubles != nullptr ? borrowed_doubles
                                        : owned_doubles.data();
   }
-  [[nodiscard]] const std::string* Strings() const noexcept {
-    return borrowed_strings != nullptr ? borrowed_strings
-                                       : owned_strings.data();
+  [[nodiscard]] bool HasStrings() const noexcept {
+    return borrowed_strings != nullptr || !owned_strings.empty();
+  }
+  [[nodiscard]] std::string_view StringViewAt(size_t i) const noexcept {
+    return borrowed_strings != nullptr ? borrowed_strings[i].View()
+                                       : std::string_view(owned_strings[i]);
   }
   static VecSlot OwnedInts(size_t n) {
     VecSlot s;
@@ -3247,13 +3250,12 @@ bool EmitVecSlotToColumn(const VecSlot& top, size_t n, ColumnVector* out) {
     return true;
   }
   if (top.type == VT::kVarChar) {
-    const std::string* sp = top.Strings();
-    if (sp == nullptr) {
+    if (!top.HasStrings()) {
       return false;
     }
     std::vector<std::string_view> views(n);
     for (size_t i = 0; i < n; ++i) {
-      views[i] = sp[i];
+      views[i] = top.StringViewAt(i);
     }
     out->AppendStringViewBatch(views.data(), null_ptr, n);
     return true;
@@ -3295,7 +3297,7 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         } else if (col.Type() == VT::kDouble) {
           slot.borrowed_doubles = col.DoubleData().data();
         } else if (col.Type() == VT::kVarChar) {
-          slot.borrowed_strings = col.StringData().data();
+          slot.borrowed_strings = col.StringSlices().data();
         }
         UnpackBatchNulls(col.NullBitmap(), n, &slot);
         stack.push_back(std::move(slot));
@@ -3335,18 +3337,19 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
           }
           VecSlot res = VecSlot::OwnedInts(n);
           int64_t* __restrict dst = res.owned_ints.data();
-          const std::string* __restrict ls = left.borrowed_strings;
+          const StringSlice* __restrict ls = left.borrowed_strings;
           const bool want_match = (bop == BO::kLike);
           if (FastLikeDisabledFlag().load(std::memory_order_relaxed)) {
             for (size_t i = 0; i < n; ++i) {
-              const bool m = EscapedLikeMatchUtf8(ls[i], right.scalar_varchar);
+              const bool m =
+                  EscapedLikeMatchUtf8(ls[i].View(), right.scalar_varchar);
               dst[i] = static_cast<int64_t>(want_match ? m : !m);
             }
           } else {
             const CompiledLikePattern pat =
                 CompiledLikePattern::Compile(right.scalar_varchar);
             for (size_t i = 0; i < n; ++i) {
-              const bool m = pat.Matches(ls[i]);
+              const bool m = pat.Matches(ls[i].View());
               dst[i] = static_cast<int64_t>(want_match ? m : !m);
             }
           }
@@ -3366,25 +3369,25 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         }
         VecSlot res = VecSlot::OwnedInts(n);
         int64_t* __restrict dst = res.owned_ints.data();
-        const std::string* __restrict ls = left.borrowed_strings;
-        const std::string* __restrict rs = right.borrowed_strings;
+        const StringSlice* __restrict ls = left.borrowed_strings;
+        const StringSlice* __restrict rs = right.borrowed_strings;
         bool ok = false;
         if (ls != nullptr && rs != nullptr) {
           for (size_t i = 0; i < n; ++i) {
-            dst[i] = static_cast<int64_t>(EvalScalarCompare(
-                bop, std::string_view(ls[i]), std::string_view(rs[i]), &ok));
+            dst[i] = static_cast<int64_t>(
+                EvalScalarCompare(bop, ls[i].View(), rs[i].View(), &ok));
           }
         } else if (ls != nullptr) {
           const std::string_view rv = right.scalar_varchar;
           for (size_t i = 0; i < n; ++i) {
             dst[i] = static_cast<int64_t>(
-                EvalScalarCompare(bop, std::string_view(ls[i]), rv, &ok));
+                EvalScalarCompare(bop, ls[i].View(), rv, &ok));
           }
         } else if (rs != nullptr) {
           const std::string_view lv = left.scalar_varchar;
           for (size_t i = 0; i < n; ++i) {
             dst[i] = static_cast<int64_t>(
-                EvalScalarCompare(bop, lv, std::string_view(rs[i]), &ok));
+                EvalScalarCompare(bop, lv, rs[i].View(), &ok));
           }
         } else {
           return false;
@@ -3705,14 +3708,15 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
           if (child.has_null) {
             res.nulls = std::move(child.nulls);
           }
-          const std::string* __restrict ls = child.borrowed_strings;
+          const StringSlice* __restrict ls = child.borrowed_strings;
           int64_t* __restrict dst = res.owned_ints.data();
           for (size_t i = 0; i < n; ++i) {
             if (res.has_null && res.nulls[i] != 0) {
               dst[i] = 0;
               continue;
             }
-            if (!TryFastExtractIsoTimestampPart(ls[i], inst.operand, &dst[i])) {
+            if (!TryFastExtractIsoTimestampPart(ls[i].View(), inst.operand,
+                                                &dst[i])) {
               return false;
             }
           }
@@ -3731,7 +3735,7 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
           break;
         }
         if (child.type != VT::kVarChar || child.is_scalar ||
-            child.Strings() == nullptr) {
+            !child.HasStrings()) {
           return false;
         }
         VecSlot res;
@@ -3741,14 +3745,13 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
           res.nulls = std::move(child.nulls);
         }
         res.owned_strings.resize(n);
-        const std::string* __restrict ls = child.Strings();
         std::string* __restrict dst = res.owned_strings.data();
         const uint16_t mode = inst.operand;
         for (size_t i = 0; i < n; ++i) {
           if (res.has_null && res.nulls[i] != 0) {
             continue;
           }
-          const std::string_view sv = ls[i];
+          const std::string_view sv = child.StringViewAt(i);
           int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
           if (!TryParseIsoTimestamp19(sv, &y, &mo, &d, &h, &mi, &s)) {
             return false;

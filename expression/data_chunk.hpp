@@ -5,9 +5,11 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/log_message.hpp"
@@ -25,6 +27,118 @@ class ColumnVector;
 class SelectionVector;
 
 inline constexpr size_t kDefaultVectorSize = 1024;
+
+// DuckDB-style 16-byte string descriptor:
+//   - len <= 12: inline in `inlined[12]` (zero pointer chase, zero malloc)
+//   - len > 12:  4-byte `prefix` + 8-byte `ptr` into a chunk-owned StringArena
+struct StringSlice {
+  static constexpr uint32_t kInlineLimit = 12;
+  uint32_t length{0};
+  char prefix[4]{};
+  union {
+    const char* ptr;
+    char inlined_tail[8];
+  } tail{};
+
+  [[nodiscard]] bool IsInlined() const noexcept {
+    return length <= kInlineLimit;
+  }
+  [[nodiscard]] const char* Data() const noexcept {
+    return IsInlined() ? prefix : tail.ptr;
+  }
+  [[nodiscard]] std::string_view View() const noexcept {
+    return {Data(), length};
+  }
+  [[nodiscard]] uint32_t PrefixU32() const noexcept {
+    uint32_t v = 0;
+    std::memcpy(&v, prefix, 4);
+    return v;
+  }
+  [[nodiscard]] bool Equals(const StringSlice& o) const noexcept {
+    if (length != o.length || PrefixU32() != o.PrefixU32()) {
+      return false;
+    }
+    if (length <= 4) {
+      return true;
+    }
+    if (IsInlined()) {
+      return std::memcmp(tail.inlined_tail, o.tail.inlined_tail, length - 4) ==
+             0;
+    }
+    return std::memcmp(tail.ptr + 4, o.tail.ptr + 4, length - 4) == 0;
+  }
+  static StringSlice MakeInline(std::string_view sv) noexcept {
+    StringSlice s;
+    s.length = static_cast<uint32_t>(sv.size());
+    if (!sv.empty()) {
+      const size_t head = std::min<size_t>(sv.size(), 4);
+      std::memcpy(s.prefix, sv.data(), head);
+      if (sv.size() > 4) {
+        std::memcpy(s.tail.inlined_tail, sv.data() + 4, sv.size() - 4);
+      }
+    }
+    return s;
+  }
+  static StringSlice MakePointer(const char* ptr, uint32_t len) noexcept {
+    StringSlice s;
+    s.length = len;
+    std::memcpy(s.prefix, ptr, 4);
+    s.tail.ptr = ptr;
+    return s;
+  }
+};
+static_assert(sizeof(StringSlice) == 16, "StringSlice must be 16 bytes");
+
+class StringArena {
+ public:
+  static constexpr size_t kDefaultSlabBytes = 4096;
+  const char* Store(std::string_view sv) {
+    const size_t n = sv.size();
+    if (n == 0) {
+      return "";
+    }
+    if (active_slab_ < slabs_.size() &&
+        slabs_[active_slab_].size() - offset_ >= n) {
+      char* dst = slabs_[active_slab_].data() + offset_;
+      std::memcpy(dst, sv.data(), n);
+      offset_ += n;
+      return dst;
+    }
+    if (active_slab_ + 1 < slabs_.size() &&
+        slabs_[active_slab_ + 1].size() >= n) {
+      ++active_slab_;
+      offset_ = n;
+      std::memcpy(slabs_[active_slab_].data(), sv.data(), n);
+      return slabs_[active_slab_].data();
+    }
+    const size_t slab_bytes = std::max(
+        n, slabs_.empty() ? kDefaultSlabBytes
+                          : std::min(slabs_.back().size() * 2, size_t{262144}));
+    slabs_.emplace_back(slab_bytes);
+    active_slab_ = slabs_.size() - 1;
+    offset_ = n;
+    std::memcpy(slabs_[active_slab_].data(), sv.data(), n);
+    return slabs_[active_slab_].data();
+  }
+  void Reset() noexcept {
+    if (slabs_.size() > 4) {
+      slabs_.resize(4);
+    }
+    active_slab_ = 0;
+    offset_ = 0;
+  }
+  void Clear() noexcept {
+    std::vector<std::vector<char>>().swap(slabs_);
+    active_slab_ = 0;
+    offset_ = 0;
+  }
+  [[nodiscard]] size_t SlabCount() const noexcept { return slabs_.size(); }
+
+ private:
+  std::vector<std::vector<char>> slabs_;
+  size_t active_slab_{0};
+  size_t offset_{0};
+};
 
 class ColumnVector {
  public:
@@ -79,7 +193,25 @@ class ColumnVector {
     if (!dict_materialized_) {
       MaterializeDictStrings();
     }
+    if (!strings_materialized_) {
+      MaterializeStdStrings();
+    }
     return strings_;
+  }
+  [[nodiscard]] const std::vector<StringSlice>& StringSlices() const {
+    if (!dict_materialized_) {
+      MaterializeDictStrings();
+    }
+    return string_slices_;
+  }
+  [[nodiscard]] std::string_view StringViewAt(size_t index) const noexcept {
+    assert(index < size_ && "ColumnVector::StringViewAt out of range");
+    if (!dict_materialized_ && dict_entries_ != nullptr) {
+      const uint8_t c = dict_codes_[index];
+      return c < dict_entries_->size() ? std::string_view((*dict_entries_)[c])
+                                       : std::string_view{};
+    }
+    return string_slices_[index].View();
   }
   [[nodiscard]] bool HasDictCodes() const noexcept {
     return !dict_materialized_ && dict_entries_ != nullptr &&
@@ -103,7 +235,7 @@ class ColumnVector {
   }
   void SetAllowHeterogeneous(bool allow) { allow_heterogeneous_ = allow; }
   [[nodiscard]] size_t RecycledStringCountForTest() const noexcept {
-    return string_spare_.size();
+    return string_arena_ ? string_arena_->SlabCount() : 0;
   }
   // Returns false (no-op) when non-empty. Callers relying on rebind must check.
   bool RebindEmptyType(ValueType type, bool is_unsigned,
@@ -123,8 +255,11 @@ class ColumnVector {
     std::vector<uint64_t>().swap(null_bitmap_);
     std::vector<int64_t>().swap(integers_);
     std::vector<double>().swap(doubles_);
+    std::vector<StringSlice>().swap(string_slices_);
+    string_arena_.reset();
+    std::vector<std::shared_ptr<const StringArena>>().swap(retained_arenas_);
     std::vector<std::string>().swap(strings_);
-    std::vector<std::string>().swap(string_spare_);
+    strings_materialized_ = true;
     std::vector<uint8_t>().swap(dict_codes_);
     dict_entries_.reset();
     dict_materialized_ = true;
@@ -172,10 +307,12 @@ class ColumnVector {
                          bool check_plain_text = false);
   void PushRecycledString(std::string_view sv);
   void PushRecycledEmptyString();
+  void RetainArenasFrom(const ColumnVector& source);
   void AppendDefault();
   void EnsureNullBit(size_t index, bool is_null);
   void MaterializeInferredStorage();
   void MaterializeDictStrings() const;
+  void MaterializeStdStrings() const;
   void PromoteToHeterogeneous();
 
   ValueType type_;
@@ -189,8 +326,11 @@ class ColumnVector {
   std::vector<uint64_t> null_bitmap_;
   std::vector<int64_t> integers_;
   std::vector<double> doubles_;
+  mutable std::vector<StringSlice> string_slices_;
+  mutable std::shared_ptr<StringArena> string_arena_;
+  mutable std::vector<std::shared_ptr<const StringArena>> retained_arenas_;
   mutable std::vector<std::string> strings_;
-  mutable std::vector<std::string> string_spare_;
+  mutable bool strings_materialized_{true};
   std::shared_ptr<const std::vector<std::string>> dict_entries_;
   std::vector<uint8_t> dict_codes_;
   mutable bool dict_materialized_{true};

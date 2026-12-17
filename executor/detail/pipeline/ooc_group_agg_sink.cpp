@@ -4440,7 +4440,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
 
   std::array<const int64_t*, CompactState::kMaxCompactKeys> key_ptrs{};
   std::array<const double*, CompactState::kMaxCompactKeys> key_dbl_ptrs{};
-  std::array<const std::string*, CompactState::kMaxCompactKeys> key_str_ptrs{};
+  std::array<const StringSlice*, CompactState::kMaxCompactKeys> key_str_ptrs{};
   std::array<const uint8_t*, CompactState::kMaxCompactKeys> key_dict_codes{};
   std::array<const std::vector<std::string>*, CompactState::kMaxCompactKeys>
       key_dict_entries{};
@@ -4496,7 +4496,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         is_dict_varchar ||
         (col_type == VT::kVarChar &&
          col.ColumnCollation() == Collation::kNone &&
-         !col.HasMixedCollation() && col.StringData().size() >= phys_n);
+         !col.HasMixedCollation() && col.StringSlices().size() >= phys_n);
     const bool type_ok =
         (col_type == VT::kNull) ||
         (((is_int_like && !is_unsigned && col.IntegerData().size() >= phys_n) ||
@@ -4527,7 +4527,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       }
       key_dict_all_inline[k] = all_in;
     } else if (is_plain_varchar) {
-      key_str_ptrs[k] = col.StringData().data();
+      key_str_ptrs[k] = col.StringSlices().data();
     }
     chunk_key_types[k] = col_type;
     if (is_plain_varchar) {
@@ -5325,7 +5325,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             }
           }
         } else if (key_str_ptrs[k] != nullptr) {
-          const std::string_view sv(key_str_ptrs[k][phys_r]);
+          const std::string_view sv = key_str_ptrs[k][phys_r].View();
           if (sv.size() <= CompactState::kMaxInlineStrLen) {
             kvals[k] = CompactState::PackInlineString(sv);
           } else {

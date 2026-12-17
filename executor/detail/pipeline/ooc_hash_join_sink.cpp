@@ -158,7 +158,7 @@ bool IsDirectIntCol(const ColumnVector& cv, Vt t, size_t n) noexcept {
 }
 bool IsDirectStrCol(const ColumnVector& cv, size_t n) noexcept {
   return cv.Type() == Vt::kVarChar && !cv.IsHeterogeneous() &&
-         cv.StringData().size() >= n;
+         cv.StringSlices().size() >= n;
 }
 size_t RowMemBytes(const Row& r) noexcept {
   return EstimateRowMemoryBytes(r) + sizeof(RowPosition);
@@ -1503,8 +1503,8 @@ size_t EstimateChunkMemBytes(const DataChunk& chunk) noexcept {
       if (col.HasDictCodes()) {
         bytes += n;
       } else {
-        for (const std::string& s : col.StringData()) {
-          bytes += s.size();
+        for (const StringSlice& s : col.StringSlices()) {
+          bytes += s.length;
         }
       }
     } else {
@@ -3934,7 +3934,7 @@ Status OocTransferFilterBuildSink::Consume(PipelineContext* ctx,
   const size_t num_key_cols = column_metas_.size();
   std::vector<const ColumnVector*> col_vecs(num_key_cols, nullptr);
   std::vector<const int64_t*> int_ptrs(num_key_cols, nullptr);
-  std::vector<const std::string*> str_ptrs(num_key_cols, nullptr);
+  std::vector<const StringSlice*> str_ptrs(num_key_cols, nullptr);
   auto obs_int = [&](WorkerColumnState& col, int64_t kv) {
     UpdateMinMax(col.has_minmax, col.lo, col.hi, kv);
     if (col.int_overflowed) {
@@ -3995,7 +3995,7 @@ Status OocTransferFilterBuildSink::Consume(PipelineContext* ctx,
       continue;
     }
     if (meta.type == Vt::kVarChar && IsDirectStrCol(cv, n_rows)) {
-      const std::string* sdata = cv.StringData().data();
+      const StringSlice* sdata = cv.StringSlices().data();
       str_ptrs[ci] = sdata;
       if (col.str_overflowed) {
         continue;
@@ -4003,7 +4003,7 @@ Status OocTransferFilterBuildSink::Consume(PipelineContext* ctx,
       for (size_t r = 0; r < n_rows; ++r) {
         if (cv.IsNull(r)) {
           col.saw_null = true;
-        } else if (!obs_str(col, sdata[r])) {
+        } else if (!obs_str(col, sdata[r].View())) {
           break;
         }
       }
@@ -4054,7 +4054,8 @@ Status OocTransferFilterBuildSink::Consume(PipelineContext* ctx,
           if (int_ptrs[ci] != nullptr) {
             AppendTupleKeyInt64(&w.tuple_scratch, int_ptrs[ci][r]);
           } else {
-            AppendTupleKeyString(&w.tuple_scratch, str_ptrs[ci][r], true);
+            AppendTupleKeyString(&w.tuple_scratch, str_ptrs[ci][r].View(),
+                                 true);
           }
         } else if (!AppendTupleKeyValue(cv->ValueAt(r), column_metas_[ci].type,
                                         &w.tuple_scratch, &any_null)) {
@@ -5690,7 +5691,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
           const int64_t* filter_vals =
               active_probe_chunk_.ColumnAt(pred.column).IntegerData().data();
           const ColumnVector& key_col = active_probe_chunk_.ColumnAt(pred.key);
-          const auto& key_strs = key_col.StringData();
+          const auto& key_strs = key_col.StringSlices();
           const bool force_ci = !join_ctx_->build_key_ci.empty() &&
                                 join_ctx_->build_key_ci[0] != 0U;
           const bool key_has_nulls = !key_col.NullBitmap().empty();
@@ -5706,7 +5707,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
               continue;
             }
             key_scratch_.clear();
-            AppendJoinComparableVarCharBytes(key_strs[r], &key_scratch_,
+            AppendJoinComparableVarCharBytes(key_strs[r].View(), &key_scratch_,
                                              force_ci);
             const size_t found = join_ctx_->hash_index.Find(
                 HashBytesKey(key_scratch_), 0, key_scratch_);

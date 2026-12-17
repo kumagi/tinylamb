@@ -164,7 +164,11 @@ void UpdateZoneMapIndexed(const ColumnVector& column, size_t count,
     zone_map->AddDoubleRange(mn, mx, has_bounds, saw_nan, non_null);
   } else {
     std::string_view mn, mx;
-    scan_range(column.StringData().data(), mn, mx);
+    scan_col([&](size_t r) {
+      const std::string_view sv = column.StringViewAt(r);
+      mn = non_null == 0 ? sv : std::min(mn, sv);
+      mx = non_null == 0 ? sv : std::max(mx, sv);
+    });
     zone_map->AddStringRange(mn, mx, non_null);
   }
   zone_map->AddNulls(null_cnt);
@@ -326,21 +330,43 @@ void ColumnVector::ObserveCollation(const Value& value) {
 }
 
 void ColumnVector::PushRecycledString(std::string_view sv) {
-  if (!string_spare_.empty()) {
-    std::string s = std::move(string_spare_.back());
-    string_spare_.pop_back();
-    if (sv.empty()) {
-      s.clear();
-    } else {
-      s.assign(sv.data(), sv.size());
-    }
-    strings_.push_back(std::move(s));
-  } else {
-    strings_.emplace_back(sv);
+  strings_materialized_ = false;
+  if (sv.size() <= StringSlice::kInlineLimit) {
+    string_slices_.push_back(StringSlice::MakeInline(sv));
+    return;
   }
+  if (!string_arena_) {
+    string_arena_ = std::make_shared<StringArena>();
+  }
+  const char* ptr = string_arena_->Store(sv);
+  string_slices_.push_back(
+      StringSlice::MakePointer(ptr, static_cast<uint32_t>(sv.size())));
 }
 
-void ColumnVector::PushRecycledEmptyString() { PushRecycledString({}); }
+void ColumnVector::PushRecycledEmptyString() {
+  strings_materialized_ = false;
+  string_slices_.emplace_back();
+}
+
+void ColumnVector::RetainArenasFrom(const ColumnVector& source) {
+  auto add_unique = [&](const std::shared_ptr<const StringArena>& arena) {
+    if (!arena || arena.get() == string_arena_.get()) {
+      return;
+    }
+    for (const auto& existing : retained_arenas_) {
+      if (existing.get() == arena.get()) {
+        return;
+      }
+    }
+    retained_arenas_.push_back(arena);
+  };
+  if (source.string_arena_) {
+    add_unique(source.string_arena_);
+  }
+  for (const auto& a : source.retained_arenas_) {
+    add_unique(a);
+  }
+}
 
 void ColumnVector::PromoteToHeterogeneous() {
   if (!dict_materialized_) {
@@ -356,8 +382,11 @@ void ColumnVector::PromoteToHeterogeneous() {
   }
   integers_.clear();
   doubles_.clear();
+  string_slices_.clear();
+  string_arena_.reset();
+  retained_arenas_.clear();
   strings_.clear();
-  std::vector<std::string>().swap(string_spare_);
+  strings_materialized_ = true;
   nested_ = std::move(boxed);
   heterogeneous_ = true;
   type_ = ValueType::kNull;
@@ -516,7 +545,7 @@ void ColumnVector::AppendFrom(const ColumnVector& source, size_t index) {
       break;
     case ValueType::kVarChar:
     case ValueType::kBytes:
-      PushRecycledString(source.strings_[index]);
+      PushRecycledString(source.StringViewAt(index));
       break;
     case ValueType::kArray:
     case ValueType::kStruct:
@@ -645,13 +674,16 @@ void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
       break;
     case ValueType::kVarChar:
     case ValueType::kBytes:
-      if (selection == nullptr && string_spare_.empty()) {
-        strings_.insert(strings_.end(), source.strings_.begin() + begin_off,
-                        source.strings_.begin() + end_off);
+      strings_materialized_ = false;
+      RetainArenasFrom(source);
+      if (selection == nullptr) {
+        string_slices_.insert(string_slices_.end(),
+                              source.string_slices_.begin() + begin_off,
+                              source.string_slices_.begin() + end_off);
       } else {
-        ReserveGeometric(strings_, count);
+        ReserveGeometric(string_slices_, count);
         for (size_t i = 0; i < count; ++i) {
-          PushRecycledString(source.strings_[index_at(i)]);
+          string_slices_.push_back(source.string_slices_[index_at(i)]);
         }
       }
       ObserveSourceCollation(source);
@@ -701,12 +733,9 @@ void ColumnVector::AppendNullBatch(size_t count, ZoneMap* zone_map) {
     null_bitmap_[idx / 64] |= uint64_t{1} << (idx % 64);
   }
   if (!heterogeneous_ &&
-      (type_ == ValueType::kVarChar || type_ == ValueType::kBytes) &&
-      !string_spare_.empty()) {
-    ReserveGeometric(strings_, count);
-    for (size_t i = 0; i < count; ++i) {
-      PushRecycledEmptyString();
-    }
+      (type_ == ValueType::kVarChar || type_ == ValueType::kBytes)) {
+    strings_materialized_ = false;
+    string_slices_.resize(size_);
   } else {
     MaterializeInferredStorage();
   }
@@ -753,7 +782,7 @@ void AppendTypedBatchValues(size_t old_size, std::vector<uint64_t>& null_bitmap,
 template <typename Fn>
 void VisitColStorage(ValueType type, bool hetero, std::vector<int64_t>& ints,
                      std::vector<double>& doubles,
-                     std::vector<std::string>& strs, std::vector<Value>& nested,
+                     std::vector<StringSlice>& strs, std::vector<Value>& nested,
                      Fn&& fn) {
   if (hetero) {
     fn(nested);
@@ -908,7 +937,7 @@ void ColumnVector::AppendStringViewBatch(const std::string_view* values,
   }
   const size_t old_size = size_;
   ResizeBitmapForAppend(count);
-  ReserveGeometric(strings_, count);
+  ReserveGeometric(string_slices_, count);
   size_t null_cnt = 0, non_null = 0;
   std::string_view mn, mx;
   if (nulls == nullptr) {
@@ -964,24 +993,50 @@ void ColumnVector::MaterializeDictStrings() const {
   if (dict_materialized_) {
     return;
   }
-  strings_.clear();
-  strings_.reserve(size_);
+  string_slices_.clear();
+  string_slices_.reserve(size_);
+  strings_materialized_ = false;
   if (dict_entries_ != nullptr) {
     const auto& entries = *dict_entries_;
     const size_t n = size_;
     const bool has_nulls = !null_bitmap_.empty();
     for (size_t i = 0; i < n; ++i) {
       if (has_nulls && IsNull(i)) {
-        strings_.emplace_back();
+        string_slices_.emplace_back();
       } else {
         const uint8_t c = dict_codes_[i];
-        strings_.emplace_back(c < entries.size() ? entries[c] : std::string{});
+        const std::string_view sv = c < entries.size()
+                                        ? std::string_view(entries[c])
+                                        : std::string_view{};
+        if (sv.size() <= StringSlice::kInlineLimit) {
+          string_slices_.push_back(StringSlice::MakeInline(sv));
+        } else {
+          if (!string_arena_) {
+            string_arena_ = std::make_shared<StringArena>();
+          }
+          const char* ptr = string_arena_->Store(sv);
+          string_slices_.push_back(
+              StringSlice::MakePointer(ptr, static_cast<uint32_t>(sv.size())));
+        }
       }
     }
   } else {
-    strings_.resize(size_);
+    string_slices_.resize(size_);
   }
   dict_materialized_ = true;
+}
+
+void ColumnVector::MaterializeStdStrings() const {
+  if (strings_materialized_) {
+    return;
+  }
+  strings_.clear();
+  strings_.reserve(size_);
+  for (size_t i = 0; i < size_; ++i) {
+    const std::string_view sv = string_slices_[i].View();
+    strings_.emplace_back(sv.data(), sv.size());
+  }
+  strings_materialized_ = true;
 }
 
 void ColumnVector::AppendDictCodeBatch(
@@ -1095,22 +1150,17 @@ void ColumnVector::Reset() {
   null_bitmap_.clear();
   integers_.clear();
   doubles_.clear();
-  if (!strings_.empty()) {
-    constexpr size_t kMaxRecycledStrings = kDefaultVectorSize;
-    constexpr size_t kMaxRecycledStringCapacity = 512;
-    const size_t sso_cap = std::string().capacity();
-    for (std::string& s : strings_) {
-      if (string_spare_.size() >= kMaxRecycledStrings) {
-        break;
-      }
-      const size_t cap = s.capacity();
-      if (cap > sso_cap && cap <= kMaxRecycledStringCapacity) {
-        s.clear();
-        string_spare_.push_back(std::move(s));
-      }
+  string_slices_.clear();
+  if (string_arena_) {
+    if (string_arena_.use_count() == 1) {
+      string_arena_->Reset();
+    } else {
+      string_arena_.reset();
     }
   }
+  retained_arenas_.clear();
   strings_.clear();
+  strings_materialized_ = true;
   dict_codes_.clear();
   dict_materialized_ = true;
   nested_.clear();
@@ -1118,8 +1168,8 @@ void ColumnVector::Reset() {
 
 void ColumnVector::Reserve(size_t capacity) {
   null_bitmap_.reserve((capacity + 63) / 64);
-  VisitColStorage(type_, heterogeneous_, integers_, doubles_, strings_, nested_,
-                  [capacity](auto& vec) { vec.reserve(capacity); });
+  VisitColStorage(type_, heterogeneous_, integers_, doubles_, string_slices_,
+                  nested_, [capacity](auto& vec) { vec.reserve(capacity); });
 }
 
 void ColumnVector::ReserveAdditional(size_t extra) {
@@ -1135,7 +1185,8 @@ void ColumnVector::ReserveAdditional(size_t extra) {
   if (need_words > null_bitmap_.size()) {
     ReserveGeometric(null_bitmap_, need_words - null_bitmap_.size());
   }
-  VisitColStorage(type_, heterogeneous_, integers_, doubles_, strings_, nested_,
+  VisitColStorage(type_, heterogeneous_, integers_, doubles_, string_slices_,
+                  nested_,
                   [extra](auto& vec) { ReserveGeometric(vec, extra); });
 }
 
@@ -1166,13 +1217,17 @@ void ColumnVector::AppendDefault() {
     PushRecycledEmptyString();
     return;
   }
-  VisitColStorage(type_, heterogeneous_, integers_, doubles_, strings_, nested_,
-                  [](auto& vec) { vec.emplace_back(); });
+  VisitColStorage(type_, heterogeneous_, integers_, doubles_, string_slices_,
+                  nested_, [](auto& vec) { vec.emplace_back(); });
 }
 
 void ColumnVector::MaterializeInferredStorage() {
-  VisitColStorage(type_, heterogeneous_, integers_, doubles_, strings_, nested_,
-                  [this](auto& vec) { vec.resize(size_); });
+  if (!heterogeneous_ &&
+      (type_ == ValueType::kVarChar || type_ == ValueType::kBytes)) {
+    strings_materialized_ = false;
+  }
+  VisitColStorage(type_, heterogeneous_, integers_, doubles_, string_slices_,
+                  nested_, [this](auto& vec) { vec.resize(size_); });
 }
 
 Value ColumnVector::ValueAt(size_t index) const {
@@ -1192,23 +1247,17 @@ Value ColumnVector::ValueAt(size_t index) const {
     case ValueType::kDouble:
       return Value(doubles_[index]);
     case ValueType::kVarChar: {
-      std::string s;
-      if (!dict_materialized_ && dict_entries_ != nullptr) {
-        const uint8_t c = dict_codes_[index];
-        if (c < dict_entries_->size()) {
-          s = (*dict_entries_)[c];
-        }
-      } else {
-        s = strings_[index];
-      }
-      Value v{std::move(s)};
+      const std::string_view sv = StringViewAt(index);
+      Value v{std::string(sv.data(), sv.size())};
       if (!mixed_collation_ && collation_ != Collation::kNone) {
         return v.WithCollation(static_cast<uint8_t>(collation_));
       }
       return v;
     }
-    case ValueType::kBytes:
-      return Value::Bytes(strings_[index]);
+    case ValueType::kBytes: {
+      const std::string_view sv = StringViewAt(index);
+      return Value::Bytes(std::string(sv.data(), sv.size()));
+    }
     case ValueType::kArray:
     case ValueType::kStruct:
     case ValueType::kNumeric:

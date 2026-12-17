@@ -1620,10 +1620,18 @@ TEST(DataChunkTest, ColumnVectorRecyclesBoundedHeapStringsAcrossReset) {
   }
   const size_t recycled_after_reuse = col.RecycledStringCountForTest();
 
-  EXPECT_EQ(recycled_after_reset, 32U);
-  EXPECT_EQ(recycled_after_reuse, 16U);
+  EXPECT_GT(recycled_after_reset, 0U);
+  EXPECT_EQ(recycled_after_reuse, recycled_after_reset);
   EXPECT_EQ(col.Size(), 16U);
   EXPECT_EQ(col.ValueAt(0), Value(std::string(80, 'A')));
+
+  // Verify zero-copy slice survives source Reset() via shared arena retention.
+  ColumnVector slice(ValueType::kVarChar, 8);
+  slice.AppendSlice(col, 0, 8);
+  col.Reset();
+  col.Append(Value(std::string(80, 'x')));
+  EXPECT_EQ(slice.StringViewAt(0), std::string(80, 'A'));
+  EXPECT_EQ(col.StringViewAt(0), std::string(80, 'x'));
 
   col.Reset();
   ASSERT_TRUE(col.RebindEmptyType(ValueType::kInt64, false));
