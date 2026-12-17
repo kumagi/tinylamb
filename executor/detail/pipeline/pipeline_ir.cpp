@@ -612,6 +612,12 @@ class PipelineEvaluationContext final : public EvaluationContext {
               self_s(self_s, *br);
             }
           }
+          for (const auto& [cte_n, cte_b] : st.WithQueries()) {
+            (void)cte_n;
+            if (cte_b) {
+              self_s(self_s, *cte_b);
+            }
+          }
         };
         scan_stmt(scan_stmt, statement);
         std::sort(outer_slots.begin(), outer_slots.end());

@@ -870,10 +870,73 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
     }
     stmt->SetSources(std::move(srcs));
   }
-  for (const auto& br : stmt->UnionAll()) {
-    if (br) {
-      BindOuterScopeInStatement(ctx, const_cast<SelStmt*>(br.get()), outer,
-                                shadow_rels, shadow_cols);
+  if (!stmt->UnionAll().empty()) {
+    vector<shared_ptr<SelStmt>> new_branches;
+    new_branches.reserve(stmt->UnionAll().size());
+    for (const auto& br : stmt->UnionAll()) {
+      if (br) {
+        auto copy = make_shared<SelStmt>(*br);
+        BindOuterScopeInStatement(ctx, copy.get(), outer, shadow_rels,
+                                  shadow_cols);
+        new_branches.push_back(std::move(copy));
+      } else {
+        new_branches.push_back(nullptr);
+      }
+    }
+    const auto kinds = stmt->SetOperationKinds();
+    const auto matches = stmt->Matches();
+    stmt->ClearUnionAll();
+    for (size_t i = 0; i < new_branches.size(); ++i) {
+      stmt->AddSetOperation(
+          i < kinds.size() ? kinds[i] : SetOperationKind::kUnionAll,
+          std::move(new_branches[i]),
+          i < matches.size() ? matches[i] : SetOperationMatch{});
+    }
+  }
+  if (!stmt->WithQueries().empty()) {
+    vector<pair<string, shared_ptr<SelStmt>>> copied_ctes;
+    copied_ctes.reserve(stmt->WithQueries().size());
+    for (const string& cte_name : stmt->WithQueryOrder()) {
+      auto it = stmt->WithQueries().find(cte_name);
+      if (it == stmt->WithQueries().end() || !it->second) {
+        continue;
+      }
+      auto copy = make_shared<SelStmt>(*it->second);
+      BindOuterScopeInStatement(ctx, copy.get(), outer, shadow_rels,
+                                shadow_cols);
+      copied_ctes.emplace_back(cte_name, std::move(copy));
+    }
+    for (const auto& [cte_name, cte_body] : stmt->WithQueries()) {
+      if (!cte_body || rg::any_of(copied_ctes, [&](const auto& kv) {
+            return kv.first == cte_name;
+          })) {
+        continue;
+      }
+      auto copy = make_shared<SelStmt>(*cte_body);
+      BindOuterScopeInStatement(ctx, copy.get(), outer, shadow_rels,
+                                shadow_cols);
+      copied_ctes.emplace_back(cte_name, std::move(copy));
+    }
+    unordered_set<string> rec_names;
+    unordered_map<string, RecursiveDepthSpec> depth_specs;
+    for (const auto& [cte_name, _] : copied_ctes) {
+      if (stmt->IsRecursiveWith(cte_name)) {
+        rec_names.insert(cte_name);
+      }
+      if (const auto* ds = stmt->RecursiveDepthOf(cte_name)) {
+        depth_specs.emplace(cte_name, *ds);
+      }
+    }
+    stmt->ClearWithQueries();
+    for (auto& [cte_name, copy] : copied_ctes) {
+      if (rec_names.contains(cte_name)) {
+        stmt->AddRecursiveWithQuery(cte_name, std::move(copy));
+      } else {
+        stmt->AddWithQuery(cte_name, std::move(copy));
+      }
+      if (auto dit = depth_specs.find(cte_name); dit != depth_specs.end()) {
+        stmt->SetRecursiveDepth(cte_name, dit->second);
+      }
     }
   }
 }
@@ -4450,6 +4513,13 @@ Status ValidateGroupedSelectColumns(
 StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     const SelStmt& select, TxnCtx& ctx, const LiftedCtes* lifted,
     const unordered_map<string, Plan>* derived_plans, Plan* derived_plan_out) {
+  if (rd::ContainsQuery(select.WhereClause()) ||
+      rd::ContainsQuery(select.Having()) ||
+      rg::any_of(select.SelectList(), [](const NamedExpr& i) {
+        return i.expression && rd::ContainsQuery(i.expression);
+      })) {
+    clear_plan_cache_candidate();
+  }
   if (Status group_check =
           ValidateGroupedSelectColumns(select, ctx, lifted, derived_plans);
       !group_check.ok()) {
@@ -4680,7 +4750,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   core_opt_options.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
   const bool can_thread_cache_core =
       !shared_core && !core_fingerprint.empty() && database_ != nullptr &&
-      !HasSessionLocalDefinitions() &&
+      !rd::ContainsQuery(core.where_) && !HasSessionLocalDefinitions() &&
       ctx.txn_.SnapshotTimestamp() >= database_->LastCatalogCommitTimestamp() &&
       !AnyResolvedTableHasClusteredOrder(ctx);
   string core_cache_key;
@@ -7149,8 +7219,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       has_non_pos = rg::any_of(sel.GetSetOperationTree()->matches, non_pos);
     }
     if (derived_plan_out != nullptr) {
-      if (has_non_pos || !sel.OrderBy().empty() || sel.HasLimit() ||
-          sel.Offset() != 0 || sel.WithTies()) {
+      if (has_non_pos || sel.WithTies()) {
         return Status::kNotImplemented;
       }
       vector<shared_ptr<SelStmt>> terms;
@@ -7193,6 +7262,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         auto head = make_shared<SelStmt>(sel);
         head->ClearUnionAll();
         head->SetSetOperationTree(nullptr);
+        head->SetOrderBy({});
+        head->SetLimit(nullopt);
+        head->SetOffset(0);
+        head->SetWithTies(false);
         terms.push_back(std::move(head));
         const auto& kinds = sel.SetOperationKinds();
         for (size_t i = 0; i < sel.UnionAll().size(); ++i) {
@@ -7241,8 +7314,41 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         }
         branch_plans.push_back(std::move(bp));
       }
-      *derived_plan_out =
+      Plan set_plan =
           make_shared<SetOperationPlan>(std::move(branch_plans), *uniform_kind);
+      if (!sel.OrderBy().empty()) {
+        const Schema& sc = set_plan->GetSchema();
+        vector<SortKey> skeys;
+        skeys.reserve(sel.OrderBy().size());
+        for (const auto& term : sel.OrderBy()) {
+          Expr oe = term.expression;
+          if (!oe) {
+            return Status::kNotImplemented;
+          }
+          if (!term.ordinal_resolved) {
+            if (auto po = ParseOrderByOrdinal(oe); po && po->ordinal >= 1) {
+              if (!po->InRange(sc.ColumnCount())) {
+                return StatusError(SC::kInvalidArgument,
+                                   "ORDER BY ordinal out of range");
+              }
+              oe = po->Apply(ColumnValueExp(sc.GetColumn(po->Index()).Name()),
+                             oe);
+            }
+          }
+          skeys.push_back(SortKey{.expression = std::move(oe),
+                                  .ascending = term.ascending,
+                                  .nulls_first = term.nulls_first});
+        }
+        set_plan = make_shared<SortPlan>(std::move(set_plan), std::move(skeys));
+      }
+      if (sel.HasLimit() && sel.Limit() == 0) {
+        set_plan = make_shared<EmptyPlan>(std::move(set_plan));
+      } else if (sel.HasLimit() || sel.Offset() != 0) {
+        set_plan = make_shared<LimitPlan>(std::move(set_plan),
+                                          sel.HasLimit() ? sel.Limit() : 0,
+                                          sel.Offset());
+      }
+      *derived_plan_out = std::move(set_plan);
       return Executor{};
     }
     if (has_non_pos) {
@@ -9011,6 +9117,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       sel.SelectList(),
       [](const NamedExpr& i) { return i.star_modifiers != nullptr; });
   const bool where_has_query = touches_query_expr(sel.WhereClause());
+  if (where_has_query) {
+    clear_plan_cache_candidate();
+  }
   const bool has_windows = rd::HasWindowFunctions(sel);
   const bool select_has_agg = HasAnySelectAggregate(sel);
   {
@@ -9114,6 +9223,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       where_has_query || rg::any_of(sel.SelectList(), [&](const auto& i) {
         return touches_query_expr(i.expression);
       });
+  if (touches_query) {
+    clear_plan_cache_candidate();
+  }
   const bool has_plain_cte = rg::any_of(sel.WithQueries(), [&](const auto& kv) {
     return !sel.IsRecursiveWith(kv.first);
   });
@@ -9508,6 +9620,38 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             po->Apply(query.select_[po->Index()].expression, order.expression);
         order.ordinal_resolved = true;
       }
+    }
+    if (order.expression->Type() != TT::kColumnValue) {
+      order.expression = MapExpression(
+          order.expression, [](const Expr&) { return true; },
+          [&](const Expr& n) -> Expr {
+            if (!n || n->Type() != TT::kColumnValue) {
+              return n;
+            }
+            const CN& cn = AsCol(n);
+            if (!cn.schema.empty() || cn.name == "*") {
+              return n;
+            }
+            for (const auto& [rel_k, tbl_v] : ctx.tables_) {
+              (void)rel_k;
+              if (tbl_v && tbl_v->GetSchema().Offset(cn) >= 0) {
+                return n;
+              }
+            }
+            for (const auto& [der_k, der_p] : query.derived_plans_) {
+              (void)der_k;
+              if (der_p && der_p->GetSchema().Offset(cn) >= 0) {
+                return n;
+              }
+            }
+            for (const NamedExpr& item : query.select_) {
+              if (!item.name.empty() && EqCi(item.name, cn.name) &&
+                  item.expression) {
+                return item.expression;
+              }
+            }
+            return n;
+          });
     }
     order_needs_projection_binding =
         order_needs_projection_binding ||
