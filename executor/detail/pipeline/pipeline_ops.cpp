@@ -1796,8 +1796,10 @@ void ParallelTableScanSource::PrepareLSTableStore(Transaction& txn) {
     std::sort(needed.begin(), needed.end());
     needed.erase(std::unique(needed.begin(), needed.end()), needed.end());
   }
-  lstable_store_ = GetOrBuildLSTableStore(txn, *table_, true,
-                                          projection_ ? &needed : nullptr);
+  const bool allow_block_lazy =
+      !peek_compares_.empty() || HasRuntimeFilters() || row_filter_ != nullptr;
+  lstable_store_ = GetOrBuildLSTableStore(
+      txn, *table_, true, projection_ ? &needed : nullptr, allow_block_lazy);
   if (lstable_store_ != nullptr &&
       (lstable_store_->uncommitted_owner_txn != 0 ||
        lstable_store_->layout_generation != table_->LayoutGeneration() ||

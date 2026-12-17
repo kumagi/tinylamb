@@ -29,6 +29,7 @@
 
 namespace tinylamb {
 
+class EvaluationContext;
 class SelectStatement;
 class TransactionContext;
 
@@ -45,6 +46,7 @@ struct PipelineExecutionMetrics {
   // Actual worker count used by blocking stages (not permitted_dop).
   size_t effective_dop{1};
   size_t permitted_dop{1};
+  uint64_t subquery_cache_hits{0};
   OocTelemetrySnapshot ooc;
 };
 
@@ -76,6 +78,7 @@ class PipelineContext {
   size_t effective_dop{1};
   size_t permitted_dop{1};
   std::atomic<uint64_t> legacy_source_ns{0};
+  std::atomic<uint64_t> subquery_cache_hits{0};
   // Optional subquery/CTE executor injected by upper layers (e.g. SqlEngine).
   SubqueryExecuteFn subquery_executor;
   QueryMemoryGrant grant;
@@ -513,6 +516,7 @@ class PipelineExecutor final : public ExecutorBase {
   mutable std::string lazy_plan_explain_text_;
   std::optional<QueryMemoryGrant> pre_acquired_grant_;
   std::unique_ptr<PipelineContext> ctx_;
+  std::unique_ptr<EvaluationContext> root_eval_ctx_;
 
   std::shared_ptr<PipelineSource> root_source_;
   std::vector<std::shared_ptr<PipelineOperator>> root_ops_;

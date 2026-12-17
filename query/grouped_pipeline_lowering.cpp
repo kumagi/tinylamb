@@ -463,6 +463,7 @@ struct GroupedRewriter {
   vector<Expr> group_keys;
   unordered_map<Expr, size_t, ExprHash, ExprEq> group_by_expr;
   unordered_map<slot_t, size_t> group_by_core_slot;
+  unordered_map<string, Expr> rewritten_select_aliases;
   vector<Expr> agg_exprs;
   unordered_map<Expr, size_t, ExprHash, ExprEq> agg_by_expr;
   bool valid{true};
@@ -632,6 +633,13 @@ struct GroupedRewriter {
                 if (c.schema.empty() &&
                     shadow_cols.contains(AsciiToLower(c.name))) {
                   return e;
+                }
+                if (c.schema.empty()) {
+                  if (auto it =
+                          rewritten_select_aliases.find(AsciiToLower(c.name));
+                      it != rewritten_select_aliases.end() && it->second) {
+                    return it->second;
+                  }
                 }
                 if (auto it = group_by_expr.find(e);
                     it != group_by_expr.end()) {
@@ -876,6 +884,7 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
                            .group_keys = {},
                            .group_by_expr = {},
                            .group_by_core_slot = {},
+                           .rewritten_select_aliases = {},
                            .agg_exprs = {},
                            .agg_by_expr = {},
                            .valid = true};
@@ -893,6 +902,108 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
       }
     }
   }
+  auto bind_field_path = [&](auto&& self, const Expr& e) -> Expr {
+    if (!e) {
+      return e;
+    }
+    if (e->Type() == TT::kColumnValue) {
+      const CN& col = AsCol(e);
+      if (!col.schema.empty() && col.name != "*" &&
+          core_schema.Offset(col) < 0) {
+        const int base_off = core_schema.Offset(CN("", col.schema));
+        if (base_off >= 0 &&
+            std::cmp_less(base_off, core_schema.ColumnCount())) {
+          const VT bt =
+              core_schema.GetColumn(static_cast<slot_t>(base_off)).Type();
+          if (bt == VT::kStruct || bt == VT::kArray || bt == VT::kVarChar ||
+              bt == VT::kNull) {
+            Expr cur = ColumnValueExp(
+                core_schema.GetColumn(static_cast<slot_t>(base_off)).Name());
+            string_view tail = col.name;
+            while (!tail.empty()) {
+              const size_t dot = tail.find('.');
+              const string_view seg =
+                  dot == string_view::npos ? tail : tail.substr(0, dot);
+              if (!seg.empty()) {
+                cur = FunctionCallExp(
+                    "__get_field_safe",
+                    {std::move(cur), ConstantValueExp(Value(string(seg)))});
+              }
+              if (dot == string_view::npos) {
+                break;
+              }
+              tail.remove_prefix(dot + 1);
+            }
+            return cur;
+          }
+        }
+      }
+      return e;
+    }
+    if (e->Type() == TT::kAggregateExp) {
+      const auto& ae = AsAgg(e);
+      Expr nchild = self(self, ae.Child());
+      Expr nwhere = self(self, ae.WhereFilter());
+      Expr nsec = self(self, ae.SecondaryArg());
+      Expr nhav = self(self, ae.HavingCondition());
+      vector<Expr> ntrail = ae.TrailingArgs();
+      bool ch = (nchild != ae.Child() || nwhere != ae.WhereFilter() ||
+                 nsec != ae.SecondaryArg() || nhav != ae.HavingCondition());
+      for (Expr& t : ntrail) {
+        Expr nt = self(self, t);
+        if (nt != t) {
+          t = std::move(nt);
+          ch = true;
+        }
+      }
+      auto nord = ae.InnerOrderBy();
+      for (auto& o : nord) {
+        Expr no = self(self, o.expression);
+        if (no != o.expression) {
+          o.expression = std::move(no);
+          ch = true;
+        }
+      }
+      if (!ch) {
+        return e;
+      }
+      auto copy = make_shared<AggregateExpression>(
+          ae.GetType(), std::move(nchild), ae.Distinct());
+      if (ae.IgnoreNulls()) {
+        copy->SetIgnoreNulls(true);
+      }
+      if (ae.RespectNulls()) {
+        copy->SetRespectNulls(true);
+      }
+      if (ae.InnerLimit().has_value()) {
+        copy->SetInnerLimit(*ae.InnerLimit());
+      }
+      if (!ae.ArrayElementSqlType().empty()) {
+        copy->SetArrayElementSqlType(ae.ArrayElementSqlType());
+      }
+      if (!ae.InnerGroupBy().empty()) {
+        copy->SetInnerGroupBy(ae.InnerGroupBy());
+      }
+      copy->SetWhereFilter(std::move(nwhere));
+      copy->SetSecondaryArg(std::move(nsec));
+      if (ae.Having() != AggregateHavingModifier::kNone) {
+        copy->SetHaving(ae.Having(), std::move(nhav));
+      }
+      copy->SetTrailingArgs(std::move(ntrail));
+      copy->SetInnerOrderBy(std::move(nord));
+      return copy;
+    }
+    vector<Expr> kids = ExpressionChildren(e);
+    bool ch = false;
+    for (Expr& k : kids) {
+      Expr nk = self(self, k);
+      if (nk != k) {
+        k = std::move(nk);
+        ch = true;
+      }
+    }
+    return ch ? WithExpressionChildren(e, std::move(kids)) : e;
+  };
   bool alias_overflow = false;
   auto expand = [&](const auto& self, const Expr& e, int depth) -> Expr {
     if (!e) {
@@ -911,7 +1022,10 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
           return self(self, it->second, depth + 1);
         }
       }
-      return e;
+      return bind_field_path(bind_field_path, e);
+    }
+    if (e->Type() == TT::kAggregateExp) {
+      return bind_field_path(bind_field_path, e);
     }
     vector<Expr> kids = ExpressionChildren(e);
     bool changed = false;
@@ -942,9 +1056,13 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
   proj_items.reserve(select.SelectList().size() + select.OrderBy().size());
   for (size_t i = 0; i < select.SelectList().size(); ++i) {
     const NamedExpr& item = select.SelectList()[i];
-    Expr rw = rewriter.Rewrite(item.expression);
+    Expr rw =
+        rewriter.Rewrite(bind_field_path(bind_field_path, item.expression));
     if (!rewriter.valid) {
       return nullopt;
+    }
+    if (!item.name.empty() && rw) {
+      rewriter.rewritten_select_aliases.emplace(AsciiToLower(item.name), rw);
     }
     string out_name = item.name;
     if (override_output_schema != nullptr && out_name.empty()) {

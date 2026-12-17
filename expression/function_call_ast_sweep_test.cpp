@@ -261,7 +261,7 @@ TEST(FunctionCallAstSweepTest, EvaluateEveryDispatchedFunction) {
       {"nullif", {Value(std::string("a")), Value(std::string("b"))}, 1},
       {"concat", {Value(std::string("a")), Value(std::string("b"))}, 1},
       {"concat", {Value(std::string("a")), Value(int64_t{1})}, 1},
-      {"concat", {}, 0},  // CONCAT needs at least one argument
+      {"concat", {}, 1},  // CONCAT() returns empty string
       {"length", {Value(std::string("hello"))}, -1},
       {"length", {Value(int64_t{1})}, -1},
       {"char_length", {Value(std::string("hello"))}, 1},

@@ -9,9 +9,11 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "plan/projection_plan.hpp"
 
 namespace tinylamb {
 
@@ -24,8 +26,33 @@ bool SortPlan::IsOrderedBy(
     const std::vector<Expression>& expressions,
     const std::vector<bool>& ascending,
     const std::vector<std::optional<bool>>& nulls_first) const {
-  return plan_detail::OrderedKeysMatch(keys_, expressions, ascending,
-                                       nulls_first);
+  if (plan_detail::OrderedKeysMatch(keys_, expressions, ascending,
+                                    nulls_first)) {
+    return true;
+  }
+  const auto* child_proj =
+      child_ ? dynamic_cast<const ProjectionPlan*>(child_.get()) : nullptr;
+  if (child_proj == nullptr) {
+    return false;
+  }
+  const Schema& proj_schema = child_proj->GetSchema();
+  const auto& proj_cols = child_proj->Columns();
+  std::vector<SortKey> expanded = keys_;
+  bool any_expanded = false;
+  for (SortKey& key : expanded) {
+    if (!key.expression || key.expression->Type() != TypeTag::kColumnValue) {
+      continue;
+    }
+    const ColumnName& col = key.expression->AsColumnValue().GetColumnName();
+    const int off = proj_schema.Offset(col);
+    if (off >= 0 && static_cast<size_t>(off) < proj_cols.size() &&
+        proj_cols[static_cast<size_t>(off)].expression != nullptr) {
+      key.expression = proj_cols[static_cast<size_t>(off)].expression;
+      any_expanded = true;
+    }
+  }
+  return any_expanded && plan_detail::OrderedKeysMatch(expanded, expressions,
+                                                       ascending, nulls_first);
 }
 
 Collation SortPlan::OrderCollation() const {

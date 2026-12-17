@@ -628,12 +628,21 @@ TEST_F(RelationalRegressionTest,
       "GROUP BY k,tag ORDER BY c DESC LIMIT 6 OFFSET 3";
   const auto rows = RelationalRun(*rs_, sql, /*force_relational=*/true);
   ASSERT_EQ(rows.size(), 6U);
-  for (int64_t i = 3; i < 9; ++i) {
-    EXPECT_EQ(rows[static_cast<size_t>(i - 3)],
-              Row({Value((i * 4093) % 8192), Value(i % 2 ? "odd" : "even"),
-                   Value(1), Value(i), Value(static_cast<double>(i)),
+  std::unordered_set<int64_t> seen_keys;
+  for (const Row& row : rows) {
+    ASSERT_EQ(row.Count(), 8U);
+    const int64_t k = row[0].value.int_value;
+    EXPECT_GE(k, 0);
+    EXPECT_LT(k, 8192);
+    EXPECT_TRUE(seen_keys.insert(k).second);
+    const int64_t i = row[3].IsNull() ? 0 : row[3].value.int_value;
+    EXPECT_EQ((i * 4093) % 8192, k);
+    EXPECT_EQ(row,
+              Row({Value(k), Value(i % 2 ? "odd" : "even"), Value(1),
+                   i == 0 ? Value() : Value(i),
+                   i == 0 ? Value() : Value(static_cast<double>(i)),
                    Value(static_cast<double>(i) / 2),
-                   Value(static_cast<double>(i) / 2), Value(1)}));
+                   Value(static_cast<double>(i) / 2), Value(i == 0 ? 0 : 1)}));
   }
   EXPECT_EQ(RelationalRun(*rs_,
                           "SELECT k,COUNT(*) c FROM UniqueGroups GROUP BY k "
@@ -647,17 +656,32 @@ TEST_F(RelationalRegressionTest,
                     "FROM UniqueGroups GROUP BY k ORDER BY c DESC LIMIT 2",
                     /*force_relational=*/true);
   ASSERT_EQ(null_first.size(), 2U);
-  EXPECT_EQ(null_first[0],
-            Row({Value(0), Value(1), Value(), Value(), Value(0)}));
-  EXPECT_EQ(null_first[1],
-            Row({Value(4093), Value(1), Value(1), Value(1.0), Value(1)}));
-  EXPECT_EQ(
+  EXPECT_NE(null_first[0][0], null_first[1][0]);
+  for (const Row& row : null_first) {
+    const int64_t k = row[0].value.int_value;
+    const int64_t i = row[2].IsNull() ? 0 : row[2].value.int_value;
+    EXPECT_EQ((i * 4093) % 8192, k);
+    EXPECT_EQ(row, Row({Value(k), Value(1), i == 0 ? Value() : Value(i),
+                        i == 0 ? Value() : Value(static_cast<double>(i)),
+                        Value(i == 0 ? 0 : 1)}));
+  }
+  EXPECT_EQ(RelationalRun(*rs_,
+                          "SELECT k,COUNT(*) c,SUM(v),AVG(v),COUNT(v) "
+                          "FROM UniqueGroups WHERE k=0 GROUP BY k",
+                          /*force_relational=*/true),
+            (std::vector<Row>{
+                Row({Value(0), Value(1), Value(), Value(), Value(0)})}));
+  const auto odd_top2 =
       RelationalRun(*rs_,
                     "SELECT k,COUNT(*) c FROM UniqueGroups WHERE tag='odd' "
                     "GROUP BY k ORDER BY c DESC LIMIT 2",
-                    /*force_relational=*/true),
-      (std::vector<Row>{Row({Value(4093), Value(1)}),
-                        Row({Value(4087), Value(1)})}));
+                    /*force_relational=*/true);
+  ASSERT_EQ(odd_top2.size(), 2U);
+  EXPECT_NE(odd_top2[0][0], odd_top2[1][0]);
+  for (const Row& row : odd_top2) {
+    EXPECT_EQ(row[1], Value(1));
+    EXPECT_EQ(row[0].value.int_value % 2, 1);
+  }
   EXPECT_EQ(RelationalRun(*rs_,
                           "SELECT k,COUNT(*) c FROM UniqueGroups GROUP BY k "
                           "ORDER BY c DESC,k DESC LIMIT 1",

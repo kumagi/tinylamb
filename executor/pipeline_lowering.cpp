@@ -2428,6 +2428,94 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   }
   if (kind == PK::kAggregation) {
     const auto* agg = As<AggregationPlan>(base);
+    const bool has_compound_agg =
+        rg::any_of(agg->Aggregates(), [](const NamedExpression& ne) {
+          return !ne.expression || ne.expression->Type() != TT::kAggregateExp;
+        });
+    if (has_compound_agg) {
+      vector<Expression> agg_owners;
+      vector<NamedExpression> post_proj;
+      const size_t gk_count = agg->GroupKeys().size();
+      const Schema& final_schema = agg->GetSchema();
+      vector<Column> raw_cols;
+      raw_cols.reserve(gk_count + agg->Aggregates().size());
+      post_proj.reserve(gk_count + agg->Aggregates().size());
+      for (size_t i = 0; i < gk_count && i < final_schema.ColumnCount(); ++i) {
+        const Column& col = final_schema.GetColumn(i);
+        raw_cols.push_back(col);
+        post_proj.emplace_back(col.Name().name, ColumnValueExp(col.Name()));
+      }
+      auto extract_aggs = [&](auto&& self,
+                              const Expression& expr) -> StatusOr<Expression> {
+        if (!expr) {
+          return Err(SC::kNotImplemented,
+                     "Unsupported aggregate expression shape");
+        }
+        if (expr->Type() == TT::kAggregateExp) {
+          if (expr->AsAggregateExpression().HasInnerGroupBy()) {
+            return Err(SC::kNotImplemented,
+                       "Unsupported aggregate expression shape");
+          }
+          const size_t idx = agg_owners.size();
+          agg_owners.push_back(expr);
+          const string syn_name = "__agg_" + std::to_string(idx);
+          raw_cols.emplace_back(syn_name, ValueType::kNull);
+          return ColumnValueExp(ColumnName("", syn_name));
+        }
+        if (expr->Type() == TT::kQueryExp) {
+          return expr;
+        }
+        const vector<Expression> kids = ExpressionChildren(expr);
+        if (kids.empty()) {
+          return expr;
+        }
+        vector<Expression> new_kids;
+        new_kids.reserve(kids.size());
+        for (const Expression& k : kids) {
+          ASSIGN_OR_RETURN(Expression, nk, self(self, k));
+          new_kids.push_back(std::move(nk));
+        }
+        return WithExpressionChildren(expr, std::move(new_kids));
+      };
+      for (const NamedExpression& ne : agg->Aggregates()) {
+        ASSIGN_OR_RETURN(Expression, rewritten,
+                         extract_aggs(extract_aggs, ne.expression));
+        post_proj.emplace_back(ne.name, std::move(rewritten));
+      }
+      Expression rewritten_having;
+      if (agg->Having()) {
+        ASSIGN_OR_RETURN(Expression, rh,
+                         extract_aggs(extract_aggs, agg->Having()));
+        rewritten_having = std::move(rh);
+      }
+      const Schema raw_schema(final_schema.Name(), std::move(raw_cols));
+      RETURN_IF_FAIL(lower(agg->Child(), out));
+      if (auto* ptss = Dyn<ParallelTableScanSource>(out->source.get());
+          ptss != nullptr && AreOperatorsRescannable(out->operators)) {
+        ptss->SetCapturePositions(false);
+      }
+      auto group_key_exprs = ExtractGroupKeyExprs(agg->GroupKeys());
+      auto group_key_origin = ProjectGroupKeyScanOrigin(
+          *agg, group_key_exprs, final_schema, out->scan_origin);
+      auto sink = make_shared<OocGroupAggSink>(
+          agg->Child()->GetSchema(), std::move(group_key_exprs),
+          std::move(agg_owners), raw_schema, agg->StrategyName());
+      sink->SetExplainHeader(agg->ToString());
+      TryFoldTrailingFilterIntoAgg(&out->operators, agg->Child()->GetSchema(),
+                                   sink.get());
+      RETURN_IF_FAIL(BreakWithSink(graph, out, std::move(sink),
+                                   agg->StrategyName(), raw_schema));
+      RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, *agg, raw_schema));
+      if (rewritten_having) {
+        out->operators.push_back(
+            make_shared<FilterOp>(std::move(rewritten_having), raw_schema));
+      }
+      out->operators.push_back(
+          make_shared<ProjectOp>(std::move(post_proj), raw_schema));
+      out->schema = final_schema;
+      out->scan_origin = std::move(group_key_origin);
+      return Status::kSuccess;
+    }
     vector<Expression> agg_owners;
     agg_owners.reserve(agg->Aggregates().size());
     for (const NamedExpression& ne : agg->Aggregates()) {

@@ -168,8 +168,34 @@ bool ProjectionPlan::IsOrderedBy(const Exprs& expressions,
   Exprs child_exprs;
   child_exprs.reserve(expressions.size());
   for (const Expression& expr : expressions) {
-    if (!expr || expr->Type() != TypeTag::kColumnValue) {
+    if (!expr) {
       return false;
+    }
+    if (expr->Type() != TypeTag::kColumnValue) {
+      // A non-column expression (e.g. a field path or arithmetic expression)
+      // remains ordered by the same key through this projection as long as
+      // none of its touched columns are redefined by a non-identity alias.
+      const auto touched = expr->TouchedColumns();
+      const bool shadowed_expr =
+          std::ranges::any_of(touched, [&](const ColumnName& tc) {
+            for (size_t i = 0; i < columns_.size(); ++i) {
+              const ColumnName& out_n = output_schema_.GetColumn(i).Name();
+              if (!eq(tc, out_n, columns_[i].name.empty())) {
+                continue;
+              }
+              const Expression& ce = columns_[i].expression;
+              if (!ce || ce->Type() != TypeTag::kColumnValue ||
+                  !eq(tc, ce->AsColumnValue().GetColumnName(), true)) {
+                return true;
+              }
+            }
+            return false;
+          });
+      if (shadowed_expr) {
+        return false;
+      }
+      child_exprs.push_back(expr);
+      continue;
     }
     const ColumnName& req = expr->AsColumnValue().GetColumnName();
     Expression translated = expr;

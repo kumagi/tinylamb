@@ -2303,10 +2303,12 @@ ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
                ? ValOr(Value())
                : TryStructSetField(av[0], Raw(av[1]), av[2]);
   }
-  if (id == SF::kGetField) {
-    TRY(CheckArity(av, 2, "get_field"));
+  if (id == SF::kGetField || id == SF::kInternalGetFieldSafe) {
+    const bool safe = (id == SF::kInternalGetFieldSafe);
+    const char* fn_name = safe ? "__get_field_safe" : "get_field";
+    TRY(CheckArity(av, 2, fn_name));
     NULL_IF(av[0].IsNull());
-    RET_IF(!av[0].IsArray(), GetStructOrJsonField(av[0], Raw(av[1]), false));
+    RET_IF(!av[0].IsArray(), GetStructOrJsonField(av[0], Raw(av[1]), safe));
     Vals flat;
     string et;
     bool nested = false;
@@ -2317,7 +2319,7 @@ ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
         pending.emplace_back(nullopt);
         continue;
       }
-      LET(Value, sub, ExecuteFunction("get_field", {el, av[1]}));
+      LET(Value, sub, ExecuteFunction(fn_name, {el, av[1]}));
       if (sub.IsNull()) {
         pending.emplace_back(nullopt);
       } else if (sub.IsArray()) {
@@ -2327,11 +2329,11 @@ ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
           if (et.empty() && !in.IsNull()) {
             et = InferArraySqlElementType(in);
           }
-          pending.emplace_back(in);
+          pending.push_back(in);
         }
       } else {
         et = et.empty() ? InferArraySqlElementType(sub) : et;
-        pending.emplace_back(std::move(sub));
+        pending.push_back(std::move(sub));
       }
     }
     for (auto& it : pending) {
@@ -2340,11 +2342,6 @@ ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
       }
     }
     return Value::Array(std::move(flat), std::move(et));
-  }
-  if (id == SF::kInternalGetFieldSafe) {
-    TRY(CheckArity(av, 2, "__get_field_safe"));
-    return av[0].IsNull() ? ValOr(Value())
-                          : GetStructOrJsonField(av[0], Raw(av[1]), true);
   }
   if (id == SF::kInternalBetween) {
     TRY(CheckArity(av, 3, "__between"));

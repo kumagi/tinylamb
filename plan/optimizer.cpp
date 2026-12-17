@@ -809,7 +809,8 @@ Exprs NormalizeOrdering(const Exprs& ordering, const Nameds& outputs) {
   for (const Expr& e : ordering) {
     const auto it =
         !e ? outputs.end() : rg::find_if(outputs, [&](const Named& o) {
-          return o.expression && o.expression->ToString() == e->ToString();
+          return !o.name.empty() && o.expression &&
+                 o.expression->ToString() == e->ToString();
         });
     out.push_back((it != outputs.end() && !it->name.empty())
                       ? ColumnValueExp(it->name)
@@ -1409,6 +1410,26 @@ bool ColNonNull(const ScopeMaps& sc, const Col& col, TransactionContext& ctx) {
   return c != nullptr && c->IsNotNull();
 }
 
+bool SamePhysicalJoinColType(const ScopeMaps& osc, const Col& oc,
+                             const ScopeMaps& isc, const Col& ic,
+                             TransactionContext& ctx) {
+  const auto oit = osc.phys_of.find(oc.schema);
+  const auto iit = isc.phys_of.find(ic.schema);
+  if (oit == osc.phys_of.end() || iit == isc.phys_of.end()) {
+    return false;
+  }
+  const auto otbl = ctx.GetTable(oit->second);
+  const auto itbl = ctx.GetTable(iit->second);
+  const Column* ocol =
+      otbl.HasValue() ? FindBareCol(*otbl.Value(), oc.name) : nullptr;
+  const Column* icol =
+      itbl.HasValue() ? FindBareCol(*itbl.Value(), ic.name) : nullptr;
+  return ocol != nullptr && icol != nullptr && ocol->Type() == icol->Type() &&
+         ocol->IsUnsigned() == icol->IsUnsigned() &&
+         ocol->IsInterval() == icol->IsInterval() &&
+         ocol->IsVector() == icol->IsVector();
+}
+
 enum class ConjClass : uint8_t { kInner, kCross, kReject };
 
 ConjClass ClassifySubConj(const Expr& c, const ScopeMaps& in,
@@ -1554,6 +1575,10 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
         }
         spec.inner_conjs.push_back(std::move(*qe_in));
       } else {
+        if (!SamePhysicalJoinColType(outer_sc, ColOf(ok), inner_sc, ColOf(ik),
+                                     ctx)) {
+          return false;
+        }
         spec.outer_keys.push_back(std::move(ok));
         spec.inner_keys.push_back(std::move(ik));
       }
@@ -1574,7 +1599,9 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
   const auto probe = outer_sc.Resolve(ColOf(qe.Test()));
   const auto member = ResolveScoped(ColOf(sub.SelectList().front().expression),
                                     inner_sc, outer_sc);
-  if (!probe || !member || member->first != Side::kInner) {
+  if (!probe || !member || member->first != Side::kInner ||
+      !SamePhysicalJoinColType(outer_sc, *probe, inner_sc, member->second,
+                               ctx)) {
     return nullopt;
   }
   spec.outer_keys.insert(spec.outer_keys.begin(), ColumnValueExp(*probe));

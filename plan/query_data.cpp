@@ -75,7 +75,7 @@ bool CanBindFieldPathBase(SV column, const RewriteScope& sc) {
   const auto it = sc.col_types.find(lower);
   return it != sc.col_types.end() &&
          (it->second == VT::kVarChar || it->second == VT::kStruct ||
-          it->second == VT::kNull);
+          it->second == VT::kArray || it->second == VT::kNull);
 }
 
 Expr MakeGetFieldSafe(Expr base, SV field) {

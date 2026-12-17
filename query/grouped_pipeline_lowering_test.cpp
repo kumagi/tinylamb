@@ -494,8 +494,7 @@ TEST(GroupedPipelineLoweringTest, LowersNestedGroupByPlanAndHandlesBailout) {
        NamedExpression("tot", AggregateExpressionExp(AggregationType::kSum,
                                                      ColumnValueExp("sal")))},
       {"emp"}, Expression{});
-  bail_stmt.SetGroupBy({ColumnValueExp("dept")});
-  bail_stmt.SetWithTies(true);
+  bail_stmt.SetGroupBy({ColumnValueExp("missing_col")});
   auto bail_gb = std::make_shared<GroupByPlan>(
       values, std::make_shared<SelectStatement>(bail_stmt), inner_out,
       /*grouped=*/true);

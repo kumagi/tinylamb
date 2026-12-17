@@ -23,6 +23,7 @@
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/evaluation_context.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/statement.hpp"
 #include "query/googlesql_ast.hpp"
@@ -89,6 +90,34 @@ TEST(SqlSubquerySpillTest,
   TransactionContext context(Transaction{}, nullptr);
   context.set_execution_runtime(&runtime);
 
+  class SpillRelationEvalContext final : public EvaluationContext {
+   public:
+    explicit SpillRelationEvalContext(const Relation& rel) : rel_(rel) {}
+    StatusOr<std::vector<Value>> RunSubquery(
+        const SelectStatement& /*statement*/,
+        const Row* /*outer_row*/) override {
+      std::vector<Value> values;
+      RETURN_IF_FAIL(rel_.ForEachRow([&](const Row& row) {
+        if (!row.values_.empty()) {
+          values.push_back(row[0]);
+        }
+      }));
+      return values;
+    }
+    const AggregateResultMap* CurrentAggregates() const override {
+      return nullptr;
+    }
+    Status GetOrAddFunction(std::string_view /*function_name*/,
+                            int /*argument_count*/) override {
+      return Status::kSuccess;
+    }
+
+   private:
+    const Relation& rel_;
+  };
+  SpillRelationEvalContext eval_ctx(*relation);
+  ScopedThreadEvaluationContext eval_guard(&eval_ctx);
+
   auto scalar =
       std::make_shared<QueryExpression>(statement, Expression{}, false, false);
   auto array =
@@ -100,7 +129,7 @@ TEST(SqlSubquerySpillTest,
   for (const auto& expression : {scalar, array, quantified}) {
     const auto result = TryEvaluate(expression, Scope{}, nullptr, context, {});
     EXPECT_FALSE(result.HasValue());
-    EXPECT_EQ(result.GetStatus(), StatusCode::kCorrupt);
+    EXPECT_EQ(result.GetStatus().GetCode(), StatusCode::kCorrupt);
   }
   EXPECT_TRUE(runtime.uncorrelated_scalar_by_node.empty());
 }

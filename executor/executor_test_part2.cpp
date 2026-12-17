@@ -559,14 +559,24 @@ TEST_F(ExecutorTest, RelationalInSubqueriesAndScalarFallback) {
       "Subquery of type IN must have only one output column");
 
   // Scalar subquery that is neither correlated-indexable nor cacheable must
-  // fall back to a full ExecuteQuery.  LIMIT 1 keeps the scalar subquery
-  // within its one-row contract.
+  // fall back to a full ExecuteQuery.  ORDER BY + LIMIT 1 keeps the scalar
+  // subquery deterministic within its one-row contract.
   const auto scalar = RelationalRun(
       *rs_,
-      "SELECT (SELECT * FROM (SELECT * FROM SampleTable) LIMIT 1) FROM "
-      "SampleTable;");
+      "SELECT (SELECT * FROM (SELECT * FROM SampleTable) AS d ORDER BY d.key "
+      "LIMIT 1) FROM SampleTable;");
   ASSERT_EQ(scalar.size(), 4U);
+  const Value expected_struct = Value::Struct(
+      {{"key", Value(0)}, {"name", Value("hello")}, {"score", Value(1.2)}});
   for (const Row& row : scalar) {
+    EXPECT_EQ(row[0], expected_struct);
+  }
+  const auto scalar_single = RelationalRun(
+      *rs_,
+      "SELECT (SELECT d.key FROM (SELECT * FROM SampleTable) AS d ORDER BY "
+      "d.key LIMIT 1) FROM SampleTable;");
+  ASSERT_EQ(scalar_single.size(), 4U);
+  for (const Row& row : scalar_single) {
     EXPECT_EQ(row[0], Value(0));
   }
 

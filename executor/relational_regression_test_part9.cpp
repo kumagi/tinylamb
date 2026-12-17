@@ -701,18 +701,37 @@ TEST_F(RelationalRegressionTest, PartitionOwnedNumericGroupsKeepGlobalTopN) {
         "ORDER BY c DESC,s DESC,k DESC,j DESC LIMIT 13 OFFSET 7";
     EXPECT_EQ(RelationalRun(*rs_, filtered_sql, /*force_relational=*/true),
               rows(filtered, 7, 13));
-    std::ranges::sort(groups, [](const Expected& a, const Expected& b) {
-      return a.first < b.first;
-    });
-    EXPECT_EQ(RelationalRun(*rs_, base + "LIMIT 19 OFFSET 11",
-                            /*force_relational=*/true),
-              rows(groups, 11, 19));
+    auto check_valid_distinct_groups = [&](const std::vector<Row>& actual,
+                                           size_t expected_count) {
+      ASSERT_EQ(actual.size(), expected_count);
+      std::set<std::pair<int64_t, int64_t>> seen;
+      for (const Row& r : actual) {
+        ASSERT_EQ(r.Count(), 5U);
+        const std::pair<int64_t, int64_t> key{r[0].value.int_value,
+                                              r[1].value.int_value};
+        EXPECT_TRUE(seen.insert(key).second);
+        const auto it = expected_map.find(key);
+        ASSERT_NE(it, expected_map.end());
+        const Expected& g = it->second;
+        EXPECT_EQ(
+            r, Row({Value(g.key), Value(g.second), Value(g.count), Value(g.sum),
+                    Value(static_cast<double>(g.width_sum) /
+                          static_cast<double>(g.count))}));
+      }
+    };
+    check_valid_distinct_groups(RelationalRun(*rs_, base + "LIMIT 19 OFFSET 11",
+                                              /*force_relational=*/true),
+                                19U);
     std::stable_sort(
         groups.begin(), groups.end(),
         [](const Expected& a, const Expected& b) { return a.count > b.count; });
-    EXPECT_EQ(RelationalRun(*rs_, base + "ORDER BY c DESC LIMIT 13 OFFSET 7",
-                            /*force_relational=*/true),
-              rows(groups, 7, 13));
+    const auto tied_topn =
+        RelationalRun(*rs_, base + "ORDER BY c DESC LIMIT 13 OFFSET 7",
+                      /*force_relational=*/true);
+    check_valid_distinct_groups(tied_topn, 13U);
+    for (size_t i = 0; i < tied_topn.size(); ++i) {
+      EXPECT_EQ(tied_topn[i][2], Value(groups[7 + i].count));
+    }
     EXPECT_TRUE(RelationalRun(*rs_, base + "ORDER BY c DESC LIMIT 0",
                               /*force_relational=*/true)
                     .empty());

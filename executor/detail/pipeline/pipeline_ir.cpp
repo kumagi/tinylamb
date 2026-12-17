@@ -67,6 +67,7 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
   m.operator_budget_bytes = OperatorBudgetBytes();
   m.effective_dop = effective_dop;
   m.permitted_dop = permitted_dop;
+  m.subquery_cache_hits = subquery_cache_hits.load(std::memory_order_relaxed);
   m.ooc = ooc_metrics.Snapshot();
   return m;
 }
@@ -523,6 +524,15 @@ class PipelineEvaluationContext final : public EvaluationContext {
  public:
   explicit PipelineEvaluationContext(PipelineContext* ctx) noexcept
       : ctx_(ctx) {}
+  ~PipelineEvaluationContext() override { FlushHits(); }
+
+  void FlushHits() noexcept {
+    if (ctx_ != nullptr && local_cache_hits_ > 0) {
+      ctx_->subquery_cache_hits.fetch_add(local_cache_hits_,
+                                          std::memory_order_relaxed);
+      local_cache_hits_ = 0;
+    }
+  }
 
   StatusOr<std::vector<Value>> RunSubquery(const SelectStatement& statement,
                                            const Row* outer_row) override {
@@ -556,15 +566,31 @@ class PipelineEvaluationContext final : public EvaluationContext {
           return key;
         }
         std::unordered_set<std::string> inner_rels;
+        std::unordered_set<std::string> inner_cols;
         for (const auto& s : statement.Sources()) {
           if (!s.alias.empty()) {
             inner_rels.insert(AsciiToLower(s.alias));
           }
           if (!s.table.empty()) {
             inner_rels.insert(AsciiToLower(s.table));
+            if (auto tbl = ctx_->txn->GetTable(s.table);
+                tbl.HasValue() && tbl.Value()) {
+              const Schema& sc = tbl.Value()->GetSchema();
+              for (slot_t c = 0; c < sc.ColumnCount(); ++c) {
+                inner_cols.insert(AsciiToLower(sc.GetColumn(c).Name().name));
+              }
+            }
+          }
+          if (s.query) {
+            for (const auto& ne : s.query->SelectList()) {
+              if (!ne.name.empty()) {
+                inner_cols.insert(AsciiToLower(ne.name));
+              }
+            }
           }
           if (!s.offset_alias.empty()) {
             inner_rels.insert(AsciiToLower(s.offset_alias));
+            inner_cols.insert(AsciiToLower(s.offset_alias));
           }
         }
         std::vector<slot_t> outer_slots;
@@ -611,6 +637,10 @@ class PipelineEvaluationContext final : public EvaluationContext {
               const ColumnName& cn = e->AsColumnValue().GetColumnName();
               if (!cn.schema.empty() &&
                   inner_rels.contains(AsciiToLower(cn.schema))) {
+                return;
+              }
+              if (cn.schema.empty() &&
+                  inner_cols.contains(AsciiToLower(cn.name))) {
                 return;
               }
               add_outer_match(cn);
@@ -686,6 +716,10 @@ class PipelineEvaluationContext final : public EvaluationContext {
         can_cache = true;
         if (const auto it = subquery_cache_.find(cache_key);
             it != subquery_cache_.end()) {
+          ++local_cache_hits_;
+          if (local_cache_hits_ >= 64) {
+            FlushHits();
+          }
           return it->second;
         }
       }
@@ -745,6 +779,7 @@ class PipelineEvaluationContext final : public EvaluationContext {
 
  private:
   PipelineContext* ctx_{nullptr};
+  uint64_t local_cache_hits_{0};
   std::unordered_map<std::string, SubqueryResult> subquery_cache_;
 };
 
@@ -1133,9 +1168,11 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
         }
 
         OocQueryScope ooc_scope(&ctx_->ooc_metrics);
-        PipelineEvaluationContext root_eval_ctx(ctx_.get());
-        ScopedThreadEvaluationContext root_eval_guard(
-            ctx_->subquery_executor ? &root_eval_ctx : nullptr);
+        if (ctx_->subquery_executor && !root_eval_ctx_) {
+          root_eval_ctx_ =
+              std::make_unique<PipelineEvaluationContext>(ctx_.get());
+        }
+        ScopedThreadEvaluationContext root_eval_guard(root_eval_ctx_.get());
         if (root_parallel_dop_ > 1) {
           while (destination->Empty()) {
             while (root_prefetch_idx_ < root_prefetch_chunks_.size()) {
@@ -1295,6 +1332,13 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
             scratch_chunk_ = DataChunk{};
           }
         }
+        if (root_eval_ctx_ != nullptr) {
+          static_cast<PipelineEvaluationContext*>(root_eval_ctx_.get())
+              ->FlushHits();
+          if (root_exhausted_) {
+            root_eval_ctx_.reset();
+          }
+        }
         completed_metrics_ = ctx_->Snapshot();
         produced = destination->Size();
         return Status::kSuccess;
@@ -1429,6 +1473,9 @@ void PipelineExecutor::Dump(std::ostream& output, int indent) const {
          << "B spill_bytes=" << m.ooc.spill_bytes
          << "B grant_wait_ms=" << m.grant_wait_ms
          << " legacy_source_ms=" << m.legacy_source_ms;
+  if (m.subquery_cache_hits > 0) {
+    output << " correlated_result_cache_hits=" << m.subquery_cache_hits;
+  }
 }
 
 void PipelineExecutor::Explain(std::ostream& output, int indent) const {

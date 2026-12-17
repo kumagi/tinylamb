@@ -3816,6 +3816,9 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
         ASSIGN_OR_RETURN(Value, v,
                          predicate_->TryEvaluate(combined, combined_schema_));
         if (v.IsNull() || !v.Truthy()) {
+          if (kind_ == JoinKind::kRightOuter || kind_ == JoinKind::kFullOuter) {
+            out->Append(NullRow(cur_outer_row_.Count()) + *ir, cur_outer_pos_);
+          }
           continue;
         }
       }
@@ -3834,7 +3837,7 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
          active_inner_idx_ >= active_inner_view_->size())) {
       has_outer_row_ = false;
       if (!matched_any_) {
-        if (kind_ == JoinKind::kLeftOuter) {
+        if (kind_ == JoinKind::kLeftOuter || kind_ == JoinKind::kFullOuter) {
           size_t ic = inner_schema_.ColumnCount();
           if (ic == 0 &&
               output_schema_.ColumnCount() > cur_outer_row_.Count()) {

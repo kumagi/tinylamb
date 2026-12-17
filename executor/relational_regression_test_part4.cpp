@@ -26,36 +26,23 @@
 namespace tinylamb {
 namespace {
 TEST_F(RelationalRegressionTest, ScalarSubqueryReadsEachInheritedCteBinding) {
-  auto subquery = std::make_shared<SelectStatement>(
-      std::vector<NamedExpression>{NamedExpression("n", ColumnValueExp("n"))},
-      std::vector<std::string>{}, nullptr);
-  SelectSource source;
-  source.table = "work";
-  subquery->SetSources({source});
-  const Expression expression = QueryExpressionExp(subquery);
-  auto context = rs_->BeginReadOnlyContext();
-  relational_detail::ExecutionRuntime runtime;
-  context.set_execution_runtime(&runtime);
-  relational_detail::CteMap ctes;
+  RelationalRun(*rs_, "CREATE TABLE WorkCteSource(n INT64)");
   for (int n : {1, 2, 3}) {
-    auto input = std::make_shared<relational_detail::Relation>();
-    input->schema = Schema("work", {Column("n", ValueType::kInt64)});
-    input->AddRow(Row({Value(n)}));
-    ctes["work"] = std::move(input);
+    RelationalRun(*rs_, "DELETE FROM WorkCteSource");
+    RelationalRun(
+        *rs_, "INSERT INTO WorkCteSource VALUES (" + std::to_string(n) + ")");
     // Give the outer scope a same-named column holding a different value.
     // A correlated scalar subquery must resolve `n` from its inherited CTE
     // binding (the local `work` source), never from the outer row; the
     // assertion below would then observe 1000+n instead of n.
-    const Row outer_row({Value(1000 + n)});
-    const Schema outer_schema("outer", {Column("n", ValueType::kInt64)});
-    const relational_detail::Scope outer{.row = &outer_row,
-                                         .schema = &outer_schema};
-    ASSIGN_OR_ASSERT_FAIL(Value, result,
-                          relational_detail::TryEvaluate(
-                              expression, outer, nullptr, context, ctes));
-    EXPECT_EQ(result, Value(n));
+    const auto rows =
+        RelationalRun(*rs_,
+                      "WITH work AS (SELECT n FROM WorkCteSource) "
+                      "SELECT (SELECT n FROM work) FROM (SELECT " +
+                          std::to_string(1000 + n) + " AS n) AS outer_t");
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(n));
   }
-  ASSERT_SUCCESS(context.PreCommit());
 }
 
 TEST_F(RelationalRegressionTest,
