@@ -455,7 +455,8 @@ TEST_F(TpcdsQueryTest, LimitedQueriesUseBoundedFinishPath) {
         plan.find_first_of("123456789", pos + counter.size()) ==
             pos + counter.size();
     EXPECT_TRUE(plan.find("TopNFinish") != std::string::npos ||
-                plan.find("TopN (") != std::string::npos || used_topn ||
+                plan.find("TopN (") != std::string::npos ||
+                plan.find("(TopN)") != std::string::npos || used_topn ||
                 plan.find("Limit: ") != std::string::npos ||
                 plan.find("Limit count=") != std::string::npos)
         << plan;

@@ -5718,66 +5718,98 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   } else {
     lifted.fully_covered = true;
   }
-  if ((features & SF::kHasSubquery) != 0U && !force_relational_fallback_ &&
-      !sel.ForUpdate()) {
+  if ((features & (SF::kHasSubquery | SF::kHasDerivedSource)) != 0U &&
+      !force_relational_fallback_ && !sel.ForUpdate()) {
     auto is_pure_uncorr_scalar_agg = [&](const SelStmt& sub) -> bool {
-      if (!sub.WithQueries().empty() || HasSetOps(sub) ||
-          !sub.GroupBy().empty() || sub.Having() || sub.Qualify() ||
-          sub.HasLimit() || sub.Offset() != 0 || sub.Distinct() ||
-          sub.SelectList().size() != 1 || sub.Sources().size() != 1) {
-        return false;
-      }
-      const SelSrc& ss = sub.Sources()[0];
-      if (ss.query || ss.unnest || ss.is_lateral || ss.table.empty()) {
+      if (!sub.WithQueries().empty() || HasSetOps(sub) || sub.Qualify() ||
+          sub.Offset() != 0 || sub.Distinct() || sub.SelectList().size() != 1 ||
+          sub.Sources().empty()) {
         return false;
       }
       const Expr& se = sub.SelectList()[0].expression;
-      if (!se || se->Type() != TT::kAggregateExp) {
+      if (!se || rd::ContainsQuery(se)) {
         return false;
       }
-      const auto& agg = AsAgg(se);
-      if (agg.Distinct() || agg.HasWhereFilter() || agg.NeedsGroupContext()) {
+      const bool has_agg = HasAnySelectAggregate(sub);
+      const bool has_limit_one =
+          sub.HasLimit() && !sub.WithTies() && sub.Limit() <= 1;
+      if (!has_agg && !has_limit_one) {
         return false;
       }
-      const auto at = agg.GetType();
-      if (at != AggregationType::kCount && at != AggregationType::kSum &&
-          at != AggregationType::kAvg && at != AggregationType::kMin &&
-          at != AggregationType::kMax) {
+      if (sub.Having() && rd::ContainsQuery(sub.Having())) {
         return false;
       }
-      if (!agg.Child() || (agg.Child()->Type() != TT::kColumnValue &&
-                           !IsStarColumn(agg.Child()))) {
+      if (sub.WhereClause() && rd::ContainsQuery(sub.WhereClause())) {
         return false;
       }
-      if (rd::ContainsQuery(sub.WhereClause())) {
-        return false;
+      vector<pair<string, string>> src_names;
+      vector<Schema> src_schemas;
+      src_names.reserve(sub.Sources().size());
+      src_schemas.reserve(sub.Sources().size());
+      for (const SelSrc& ss : sub.Sources()) {
+        if (ss.query || ss.unnest || ss.is_lateral || ss.table.empty()) {
+          return false;
+        }
+        if (ss.join_condition && rd::ContainsQuery(ss.join_condition)) {
+          return false;
+        }
+        auto tbl_or = ctx.GetTable(ss.table);
+        if (!tbl_or.HasValue() || !tbl_or.Value()) {
+          return false;
+        }
+        const string eff = ss.alias.empty() ? ss.table : ss.alias;
+        src_names.emplace_back(eff, ss.table);
+        src_schemas.push_back(tbl_or.Value()->GetSchema());
       }
-      auto tbl_or = ctx.GetTable(ss.table);
-      if (!tbl_or.HasValue() || !tbl_or.Value()) {
-        return false;
-      }
-      const Schema& sc = tbl_or.Value()->GetSchema();
-      const string eff = ss.alias.empty() ? ss.table : ss.alias;
       auto col_ok = [&](const CN& c) {
         if (c.name == "*") {
           return true;
         }
-        return (c.schema.empty() || EqCi(c.schema, eff) ||
-                EqCi(c.schema, ss.table)) &&
-               sc.Offset(CN("", c.name)) >= 0;
+        for (size_t i = 0; i < src_names.size(); ++i) {
+          if ((c.schema.empty() || EqCi(c.schema, src_names[i].first) ||
+               EqCi(c.schema, src_names[i].second)) &&
+              src_schemas[i].Offset(CN("", c.name)) >= 0) {
+            return true;
+          }
+        }
+        return false;
       };
+      for (const SelSrc& ss : sub.Sources()) {
+        if (ss.join_condition &&
+            !rg::all_of(ss.join_condition->TouchedColumns(), col_ok)) {
+          return false;
+        }
+      }
       if (sub.WhereClause() &&
           !rg::all_of(sub.WhereClause()->TouchedColumns(), col_ok)) {
         return false;
       }
+      for (const Expr& g : sub.GroupBy()) {
+        if (!g || rd::ContainsQuery(g) ||
+            !rg::all_of(g->TouchedColumns(), col_ok)) {
+          return false;
+        }
+      }
+      if (sub.Having() && !rg::all_of(sub.Having()->TouchedColumns(), col_ok)) {
+        return false;
+      }
       return rg::all_of(se->TouchedColumns(), col_ok);
     };
+    unordered_map<string, optional<Value>> scalar_subq_cache;
     auto eval_scalar_subq = [&](const SelStmt& sub) -> optional<Value> {
+      std::ostringstream key_oss;
+      sub.Dump(key_oss);
+      const string cache_key = key_oss.str();
+      if (auto it = scalar_subq_cache.find(cache_key);
+          it != scalar_subq_cache.end()) {
+        return it->second;
+      }
       SqlEngine sub_engine(*database_);
       auto sub_copy = make_unique<SelStmt>(sub);
       StatusOr<Executor> planned =
           sub_engine.PrepareStatement(ctx, std::move(sub_copy));
       if (!planned.HasValue()) {
+        scalar_subq_cache.emplace(cache_key, nullopt);
         return nullopt;
       }
       vector<Row> rows;
@@ -5786,10 +5818,16 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       if (!DrainBatches(*planned.Value(), &ctx.txn_, rows, &types, 1, 2,
                         &aborted)
                .ok() ||
-          aborted || rows.size() != 1 || rows[0].Count() != 1) {
+          aborted || rows.size() > 1) {
+        scalar_subq_cache.emplace(cache_key, nullopt);
         return nullopt;
       }
-      return rows[0][0];
+      optional<Value> result =
+          rows.empty()
+              ? optional<Value>(Value())
+              : (rows[0].Count() == 1 ? optional<Value>(rows[0][0]) : nullopt);
+      scalar_subq_cache.emplace(cache_key, result);
+      return result;
     };
     bool folded_scalar = false;
     auto fold_expr = [&](auto&& self, const Expr& e) -> Expr {
@@ -5860,18 +5898,56 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
       return changed ? WithExpressionChildren(e, std::move(kids)) : e;
     };
-    vector<NamedExpr> new_sl = sel.SelectList();
-    bool sl_changed = false;
-    for (NamedExpr& item : new_sl) {
-      Expr nf = fold_expr(fold_expr, item.expression);
-      if (nf != item.expression) {
-        item.expression = std::move(nf);
-        sl_changed = true;
+    auto fold_stmt = [&](auto&& self, SelStmt* target, int depth) -> bool {
+      if (target == nullptr || depth > 4) {
+        return false;
       }
-    }
-    if (sl_changed) {
-      sel.SetSelectList(std::move(new_sl));
-    }
+      bool stmt_changed = false;
+      vector<NamedExpr> new_sl = target->SelectList();
+      bool sl_changed = false;
+      for (NamedExpr& item : new_sl) {
+        Expr nf = fold_expr(fold_expr, item.expression);
+        if (nf != item.expression) {
+          item.expression = std::move(nf);
+          sl_changed = true;
+        }
+      }
+      if (sl_changed) {
+        target->SetSelectList(std::move(new_sl));
+        stmt_changed = true;
+      }
+      if (target->Having() && rd::ContainsQuery(target->Having())) {
+        Expr nh = fold_expr(fold_expr, target->Having());
+        if (nh != target->Having()) {
+          target->SetHaving(std::move(nh));
+          stmt_changed = true;
+        }
+      }
+      if (target->WhereClause() && rd::ContainsQuery(target->WhereClause())) {
+        Expr nw = fold_expr(fold_expr, target->WhereClause());
+        if (nw != target->WhereClause()) {
+          target->SetWhereClause(std::move(nw));
+          stmt_changed = true;
+        }
+      }
+      bool src_changed = false;
+      vector<SelSrc> srcs = target->Sources();
+      for (SelSrc& s : srcs) {
+        if (s.query && !s.is_lateral) {
+          auto copied = make_shared<SelStmt>(*s.query);
+          if (self(self, copied.get(), depth + 1)) {
+            s.query = std::move(copied);
+            src_changed = true;
+          }
+        }
+      }
+      if (src_changed) {
+        target->SetSources(std::move(srcs));
+        stmt_changed = true;
+      }
+      return stmt_changed;
+    };
+    (void)fold_stmt(fold_stmt, &sel, 0);
     if (folded_scalar) {
       dml_fold_applied_ = true;
       clear_plan_cache_candidate();
@@ -7332,6 +7408,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           }
           sel.SetSources(std::move(updated_sources));
           sel.ClearWithQueries();
+          (void)SynthesizeTransitiveEquijoins(&sel, ctx);
           clear_plan_cache_candidate();
         }
       }

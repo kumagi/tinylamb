@@ -2236,6 +2236,11 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   for (const auto& [rel, tbl] : rctx.tables) {
     schemas.emplace(rel, tbl->GetSchema());
   }
+  for (const auto& [rel, der] : q.derived_plans_) {
+    if (der != nullptr) {
+      schemas.emplace(rel, der->GetSchema());
+    }
+  }
   memo.SetTableSchemas(schemas);
 
   if (!q.samples_.empty()) {

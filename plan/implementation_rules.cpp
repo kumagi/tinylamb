@@ -3283,11 +3283,18 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     });
     add("values", d::Values(), ImplValues);
     add0("derived_plan", LO::kDerivedPlan, [](const RA& a) -> Alts {
-      const Plan& dp = a.le.derived_plan;
-      return (a.ch.empty() && dp)
-                 ? One(dp, ToD(std::max<size_t>(1, dp->AccessRowCount())),
-                       ToD(dp->EmitRowCount()))
-                 : Alts{};
+      Plan dp = a.le.derived_plan;
+      if (!a.ch.empty() || !dp) {
+        return {};
+      }
+      const double access = ToD(std::max<size_t>(1, dp->AccessRowCount()));
+      double emit = ToD(dp->EmitRowCount());
+      if (const Expr& gf = a.m.Get(a.g).filter; gf && !IsConstTrue(gf)) {
+        const TableStatistics stats = dp->GetStats();
+        dp = make_shared<SelectionPlan>(std::move(dp), gf, stats);
+        emit = std::max(1.0, emit * 0.25);
+      }
+      return One(std::move(dp), access, emit);
     });
     add1("unnest", d::Unnest(), [](const RA& a) {
       const double rows = a.ch[0].estimated_rows * 10.0;
@@ -3410,6 +3417,11 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                                             a.req, a.ctx);
     });
     addj("nested_loop_join", d::Join(), [](const RA& a) -> Alts {
+      if ((!a.le.predicate || !*a.le.predicate ||
+           IsConstTrue(*a.le.predicate)) &&
+          a.m.JoinGraphConnected() && a.m.HasColumnEqualityConjunct()) {
+        return {};
+      }
       if (a.le.predicate && *a.le.predicate &&
           HasCompatEquiPair(*a.le.predicate, a.ch[0].plan, a.ch[1].plan)) {
         return {};
