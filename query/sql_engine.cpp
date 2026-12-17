@@ -87,6 +87,7 @@
 #include "plan/plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/query_data.hpp"
+#include "plan/recursive_cte_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/set_operation_plan.hpp"
@@ -880,7 +881,8 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
 }  // namespace
 
 SubqFn SqlEngine::MakeSubqueryExecutor() const {
-  return [db = database_, allow_snapshot_proof = allow_snapshot_proof_scans_](
+  return [db = database_, allow_snapshot_proof = allow_snapshot_proof_scans_,
+          captured_ctes = inherited_shared_ctes_](
              TxnCtx& sub_ctx, const SelStmt& stmt, const rd::Scope* outer,
              const rd::CteMap& inherited_ctes) -> StatusOr<rd::Relation> {
     if (db == nullptr) {
@@ -889,6 +891,7 @@ SubqFn SqlEngine::MakeSubqueryExecutor() const {
     }
     SqlEngine sub_engine(*db);
     sub_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof;
+    sub_engine.inherited_shared_ctes_ = captured_ctes;
     for (const auto& [cte_name, cte_rel] : inherited_ctes) {
       if (!cte_rel) {
         continue;
@@ -4392,7 +4395,25 @@ Status ValidateGroupedSelectColumns(
         return Status::kSuccess;
       }
       const auto slot = rd::LocalColumnOffset(input_schema, col);
-      if (!slot || is_slot_grouped(*slot)) {
+      if (!slot) {
+        if (clause == "ORDER BY" && col.name != "*" &&
+            !FindSelectAlias(select.SelectList(), col.name)) {
+          const bool is_rel =
+              rg::any_of(select.Sources(), [&](const SelSrc& s) {
+                return EqCi(SourceEffectiveName(s), col.name) ||
+                       EqCi(s.table, col.name);
+              });
+          if (!is_rel) {
+            return StatusError(
+                SC::kInvalidArgument,
+                "column not found: " + (col.schema.empty()
+                                            ? col.name
+                                            : col.schema + "." + col.name));
+          }
+        }
+        return Status::kSuccess;
+      }
+      if (is_slot_grouped(*slot)) {
         return Status::kSuccess;
       }
       return ungrouped_err(
@@ -8607,6 +8628,127 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           clear_plan_cache_candidate();
         }
       }
+    }
+  }
+  struct SharedCteScopeGuard {
+    unordered_map<string, Plan>* slot;
+    unordered_map<string, Plan> saved;
+    bool active{false};
+    ~SharedCteScopeGuard() {
+      if (active && slot != nullptr) {
+        *slot = std::move(saved);
+      }
+    }
+  } shared_cte_guard{&inherited_shared_ctes_, {}, false};
+  if (!sel.WithQueries().empty() && !HasSetOps(sel) && !has_table_sample &&
+      !for_update && database_ != nullptr) {
+    unordered_set<string> cte_names;
+    vector<string> decl_order;
+    for (const string& name : sel.WithQueryOrder()) {
+      if (sel.WithQueries().contains(name)) {
+        decl_order.push_back(name);
+      }
+    }
+    for (const auto& [name, body] : sel.WithQueries()) {
+      cte_names.insert(name);
+      if (rg::find(decl_order, name) == decl_order.end()) {
+        decl_order.push_back(name);
+      }
+    }
+    // Topological sort so CTEs referenced by sibling (including recursive)
+    // CTEs are planned first regardless of declaration order.
+    unordered_map<string, unordered_set<string>> deps;
+    for (const string& name : decl_order) {
+      const auto& body = sel.WithQueries().at(name);
+      if (!body) {
+        continue;
+      }
+      unordered_map<string, size_t> refs;
+      sr::CountCteReferencesInStatement(*body, cte_names, &refs);
+      for (const auto& [ref_name, cnt] : refs) {
+        if (cnt > 0 && ref_name != name) {
+          deps[name].insert(ref_name);
+        }
+      }
+    }
+    vector<string> topo;
+    unordered_set<string> visited;
+    auto visit_cte = [&](auto&& self, const string& name) -> void {
+      if (!visited.insert(name).second) {
+        return;
+      }
+      if (auto dit = deps.find(name); dit != deps.end()) {
+        for (const string& dep : dit->second) {
+          self(self, dep);
+        }
+      }
+      topo.push_back(name);
+    };
+    for (const string& name : decl_order) {
+      visit_cte(visit_cte, name);
+    }
+    unordered_map<string, Plan> planned_ctes = inherited_shared_ctes_;
+    unordered_map<string, Plan> local_planned;
+    bool all_planned = true;
+    for (const string& name : topo) {
+      const auto& body = sel.WithQueries().at(name);
+      if (!body) {
+        all_planned = false;
+        break;
+      }
+      if (sel.IsRecursiveWith(name)) {
+        const RecursiveDepthSpec* depth = sel.RecursiveDepthOf(name);
+        optional<RecursiveDepthSpec> depth_opt =
+            depth != nullptr ? optional<RecursiveDepthSpec>(*depth) : nullopt;
+        Plan rp = make_shared<RecursiveCtePlan>(
+            nullptr, name, body, depth_opt,
+            MakeQualifiedNullSchema(name, body->SelectList(), depth));
+        planned_ctes[name] = rp;
+        local_planned[name] = std::move(rp);
+      } else {
+        SqlEngine cte_engine(*database_);
+        cte_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+        cte_engine.inherited_shared_ctes_ = planned_ctes;
+        Plan cte_plan;
+        if (!cte_engine
+                 .BuildSelectPlan(ctx, make_unique<SelStmt>(*body), &cte_plan)
+                 .ok() ||
+            !cte_plan || cte_plan->GetSchema().ColumnCount() == 0) {
+          all_planned = false;
+          break;
+        }
+        planned_ctes[name] = cte_plan;
+        local_planned[name] = std::move(cte_plan);
+      }
+    }
+    if (all_planned && !local_planned.empty()) {
+      shared_cte_guard.saved = std::move(inherited_shared_ctes_);
+      shared_cte_guard.active = true;
+      inherited_shared_ctes_ = std::move(planned_ctes);
+      vector<SelSrc> updated_sources = sel.Sources();
+      for (SelSrc& s : updated_sources) {
+        if (s.query || s.unnest || s.is_lateral || s.sample ||
+            s.from_nested_join || s.table.empty()) {
+          continue;
+        }
+        auto pit = local_planned.find(s.table);
+        if (pit == local_planned.end()) {
+          continue;
+        }
+        const string eff = s.alias.empty() ? s.table : s.alias;
+        if (derived_plans.contains(eff)) {
+          continue;
+        }
+        auto rp = make_shared<RelationRenamePlan>(pit->second, eff, "");
+        rp->SetSharedCte(true);
+        derived_plans.emplace(eff, std::move(rp));
+        s.query = make_shared<SelStmt>();
+        s.alias = eff;
+        s.table.clear();
+      }
+      sel.SetSources(std::move(updated_sources));
+      sel.ClearWithQueries();
+      clear_plan_cache_candidate();
     }
   }
   if (sel.WithQueries().empty() && !HasSetOps(sel) && !has_table_sample &&

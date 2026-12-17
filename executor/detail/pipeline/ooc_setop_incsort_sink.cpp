@@ -203,8 +203,14 @@ Status CoerceChunkToSchema(DataChunk* chunk, const Schema& output_schema,
     return InvalidArg(kColCountErr);
   }
   size_t c = 0;
-  while (c < types.size() && (types[c] == ValueType::kNull ||
-                              chunk->ColumnAt(c).Type() == types[c])) {
+  while (
+      c < types.size() &&
+      (types[c] == ValueType::kNull || chunk->ColumnAt(c).Type() == types[c]) &&
+      (c >= output_schema.ColumnCount() ||
+       output_schema.GetColumn(c).GetCollation() == 0 ||
+       chunk->ColumnAt(c).Type() != ValueType::kVarChar ||
+       static_cast<uint8_t>(chunk->ColumnAt(c).ColumnCollation()) ==
+           output_schema.GetColumn(c).GetCollation())) {
     ++c;
   }
   if (c == types.size()) {
@@ -215,6 +221,14 @@ Status CoerceChunkToSchema(DataChunk* chunk, const Schema& output_schema,
   for (size_t r = 0; r < chunk->Size(); ++r) {
     Row row = chunk->RowAt(r);
     RETURN_IF_FAIL(CoerceValuesToTypes(row.values_, types));
+    for (size_t col = 0;
+         col < row.values_.size() && col < output_schema.ColumnCount(); ++col) {
+      const uint8_t target_coll = output_schema.GetColumn(col).GetCollation();
+      if (target_coll != 0 && !row.values_[col].IsNull() &&
+          row.values_[col].type == ValueType::kVarChar) {
+        row.values_[col].SetCollation(target_coll);
+      }
+    }
     coerced.Append(std::move(row), chunk->PositionAt(r));
   }
   *chunk = std::move(coerced);

@@ -1203,7 +1203,11 @@ Status EmitPreparedGroupedStages(PreparedGroupedPlan* prep,
   }
   stream->operators.push_back(
       make_shared<ProjectOp>(std::move(prep->proj_items), prep->agg_schema));
-  if (prep->distinct) {
+  const bool distinct_over_hidden_order =
+      prep->distinct && !prep->order_keys.empty() &&
+      prep->effective_proj_schema.ColumnCount() >
+          prep->final_schema.ColumnCount();
+  if (prep->distinct && !distinct_over_hidden_order) {
     RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
         graph, stream,
         make_shared<OocDistinctSink>(prep->effective_proj_schema,
@@ -1212,14 +1216,29 @@ Status EmitPreparedGroupedStages(PreparedGroupedPlan* prep,
   }
   stream->schema = prep->effective_proj_schema;
   if (!prep->order_keys.empty()) {
-    const string label = prep->opt_limit.has_value() ? "TopN" : "Sort";
+    const bool apply_limit_in_sort = !distinct_over_hidden_order;
+    const string label =
+        (apply_limit_in_sort && prep->opt_limit.has_value()) ? "TopN" : "Sort";
     RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
         graph, stream,
-        make_shared<OocSortSink>(std::move(prep->order_keys), stream->schema,
-                                 prep->opt_limit, prep->offset, label),
+        make_shared<OocSortSink>(
+            std::move(prep->order_keys), stream->schema,
+            apply_limit_in_sort ? prep->opt_limit : nullopt,
+            apply_limit_in_sort ? prep->offset : 0, label),
         label, stream->schema));
     stream->operators.push_back(make_shared<ProjectOp>(
         std::move(prep->strip_items), prep->effective_proj_schema));
+    if (distinct_over_hidden_order) {
+      RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
+          graph, stream,
+          make_shared<OocDistinctSink>(prep->final_schema, vector<slot_t>{},
+                                       "Distinct"),
+          "Distinct", prep->final_schema));
+      if (prep->opt_limit.has_value() || prep->offset > 0) {
+        stream->operators.push_back(
+            make_shared<LimitOp>(prep->limit, prep->offset, prep->has_limit));
+      }
+    }
   } else if (prep->opt_limit.has_value() || prep->offset > 0) {
     stream->operators.push_back(
         make_shared<LimitOp>(prep->limit, prep->offset, prep->has_limit));

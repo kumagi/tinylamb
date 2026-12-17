@@ -2070,8 +2070,11 @@ bool ProgramIsFastInterpretable(const BytecodeProgram& program) {
                  return false;
                }
                if (ins.opcode == Op::kCast) {
-                 const VT vt = program.Casts()[ins.operand].target_value_type;
-                 if (vt != VT::kInt64 && vt != VT::kDouble && vt != VT::kDate) {
+                 const auto& cs = program.Casts()[ins.operand];
+                 const VT vt = cs.target_value_type;
+                 if ((vt != VT::kInt64 && vt != VT::kDouble &&
+                      vt != VT::kDate) ||
+                     AsciiToUpper(cs.target_type_name).starts_with("UINT")) {
                    return false;
                  }
                }
@@ -2082,7 +2085,8 @@ bool ProgramIsFastInterpretable(const BytecodeProgram& program) {
                }
                if (ins.opcode == Op::kLoadConstant) {
                  const Value& c = program.Constants()[ins.operand];
-                 if (c.IsUnsigned() ||
+                 if (c.IsUnsigned() || c.IsJson() || c.IsInterval() ||
+                     c.IsVector() ||
                      (c.type == VT::kVarChar && c.Collation() != 0) ||
                      (c.type != VT::kNull && c.type != VT::kInt64 &&
                       c.type != VT::kDouble && c.type != VT::kDate &&
@@ -2895,7 +2899,8 @@ bool PrevalidateVectorized(const DataChunk& in_chunk,
         }
         const Value& cv = consts[in.operand];
         if (!cv.IsNull() &&
-            (cv.IsUnsigned() ||
+            (cv.IsUnsigned() || cv.IsJson() || cv.IsInterval() ||
+             cv.IsVector() ||
              (cv.type != VT::kInt64 && cv.type != VT::kDouble &&
               cv.type != VT::kDate &&
               (cv.type != VT::kVarChar || cv.IsCaseInsensitive())))) {

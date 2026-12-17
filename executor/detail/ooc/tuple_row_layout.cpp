@@ -189,6 +189,15 @@ bool TupleDataCollection::AppendChunk(const DataChunk& chunk) {
       !TupleRowLayout::CanRepresent(chunk)) {
     return false;
   }
+  for (size_t c = 0; c < layout_.ColumnCount(); ++c) {
+    const ColumnVector& col = chunk.ColumnAt(c);
+    if (col.Type() != ValueType::kNull &&
+        (col.Type() != layout_.TypeAt(c) ||
+         (col.Type() == ValueType::kInt64 &&
+          col.IsUnsigned() != layout_.IsUnsignedAt(c)))) {
+      return false;
+    }
+  }
   const size_t w = layout_.RowWidth();
   const size_t ncols = layout_.ColumnCount();
 

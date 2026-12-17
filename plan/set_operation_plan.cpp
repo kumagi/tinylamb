@@ -84,15 +84,23 @@ Schema SetOperationPlan::GenerateSchema() const {
   columns.reserve(first.ColumnCount());
   for (size_t column = 0; column < first.ColumnCount(); ++column) {
     ValueType type = first.GetColumn(column).Type();
+    uint8_t collation = first.GetColumn(column).GetCollation();
     for (size_t child = 1; child < children_.size(); ++child) {
       const Schema& schema = children_[child]->GetSchema();
       // Width mismatch is validated at execution time; keep first child's
       // width.
       if (schema.ColumnCount() == first.ColumnCount()) {
         type = CommonSetValueType(type, schema.GetColumn(column).Type());
+        if (collation == 0) {
+          collation = schema.GetColumn(column).GetCollation();
+        }
       }
     }
-    columns.emplace_back(first.GetColumn(column).Name(), type);
+    Column out_col(first.GetColumn(column).Name(), type);
+    if (type == ValueType::kVarChar && collation != 0) {
+      out_col.SetCollation(collation);
+    }
+    columns.push_back(std::move(out_col));
   }
   return {first.Name(), std::move(columns)};
 }
