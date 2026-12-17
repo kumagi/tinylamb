@@ -578,19 +578,18 @@ constexpr uint32_t kTupleNil = std::numeric_limits<uint32_t>::max();
 void TryBuildTupleJoinIndex(OocHashJoinContext& jc) {
   const Spec& spec = jc.spec;
   if (jc.build_chunk.has_value() || jc.build_rows.empty() || jc.any_null_safe ||
-      spec.residual_predicate != nullptr || KeepProbeUnmatched(spec) ||
-      KeepBuildUnmatched(spec)) {
+      spec.residual_predicate != nullptr) {
     return;
   }
+  const bool is_semi = (spec.kind == JoinKind::kSemi && !spec.build_left);
   const bool is_anti =
       !spec.build_left &&
       (spec.kind == JoinKind::kAnti ||
        (spec.kind == JoinKind::kNullAwareAnti && !jc.build_has_null_key));
-  const bool is_probe_outer =
-      (spec.kind == JoinKind::kLeftOuter && !spec.build_left) ||
-      (spec.kind == JoinKind::kRightOuter && spec.build_left);
-  if (spec.kind != JoinKind::kInner && spec.kind != JoinKind::kSemi &&
-      !is_anti && !is_probe_outer) {
+  const bool is_outer =
+      (spec.kind == JoinKind::kLeftOuter ||
+       spec.kind == JoinKind::kRightOuter || spec.kind == JoinKind::kFullOuter);
+  if (spec.kind != JoinKind::kInner && !is_semi && !is_anti && !is_outer) {
     return;
   }
   const auto& bcols = BuildCols(spec);
@@ -724,7 +723,8 @@ void ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
                      size_t max_rows, size_t* rcur, size_t* ccur,
                      std::vector<uint32_t>* psel,
                      std::vector<const uint8_t*>* bptrs_out, DataChunk* out,
-                     Stats* stats = nullptr, bool count_matches = false) {
+                     Stats* stats = nullptr, bool count_matches = false,
+                     std::vector<uint8_t>* build_matched = nullptr) {
   if (!jc.tuple_index_ready || *rcur >= probe_chunk.Size() ||
       out->Size() >= max_rows) {
     return;
@@ -739,9 +739,7 @@ void ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
       !jc.spec.build_left &&
       (kind == JoinKind::kAnti ||
        (kind == JoinKind::kNullAwareAnti && !jc.build_has_null_key));
-  const bool is_probe_outer =
-      (kind == JoinKind::kLeftOuter && !jc.spec.build_left) ||
-      (kind == JoinKind::kRightOuter && jc.spec.build_left);
+  const bool is_probe_outer = KeepProbeUnmatched(jc.spec);
 
   std::vector<uint64_t> hashes(n);
   std::vector<uint8_t> has_null(n);
@@ -811,6 +809,12 @@ void ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
                                  jc.tuple_probe_keys)) {
         psel->push_back(static_cast<uint32_t>(r));
         bptrs_out->push_back(jc.build_tuple_ptrs[cur_entry]);
+        if (build_matched != nullptr && !build_matched->empty()) {
+          std::atomic_ref<uint8_t> slot((*build_matched)[cur_entry]);
+          if (slot.load(std::memory_order_relaxed) == 0) {
+            slot.store(1, std::memory_order_relaxed);
+          }
+        }
         ++matched_count;
         matched = true;
       }
@@ -5796,10 +5800,11 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatchParallel(
       }
       if (CanProbeTupleBatch(jc, pw.active_probe_chunk, *out)) {
         std::vector<const uint8_t*> bptrs;
-        ProbeTupleBatch(jc, pw.active_probe_chunk, max_rows,
-                        &pw.active_probe_row, &pw.batch_chain_cursor,
-                        &pw.probe_match_indices, &bptrs, out,
-                        static_cast<JoinCtx*>(nullptr), false);
+        ProbeTupleBatch(
+            jc, pw.active_probe_chunk, max_rows, &pw.active_probe_row,
+            &pw.batch_chain_cursor, &pw.probe_match_indices, &bptrs, out,
+            static_cast<JoinCtx*>(nullptr), false,
+            parallel_drain_unmatched_ ? &jc.build_matched : nullptr);
         if (out->Size() >= max_rows) {
           break;
         }
@@ -6057,7 +6062,8 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
         std::vector<const uint8_t*> bptrs;
         ProbeTupleBatch(jc, active_probe_chunk_, max_rows, &active_probe_row_,
                         &batch_chain_cursor_, &probe_match_indices_, &bptrs,
-                        out, &jc, false);
+                        out, &jc, false,
+                        KeepBuildUnmatched(spec) ? &jc.build_matched : nullptr);
         if (out->Size() >= max_rows) {
           break;
         }
@@ -6566,9 +6572,11 @@ Status OocFusedHashProbeAggSink::ConsumeInMemory(PipelineContext* ctx,
     std::vector<const uint8_t*> bptrs;
     while (row_cursor < input.Size()) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
-      ProbeTupleBatch(jc, input, kDefaultVectorSize, &row_cursor, &chain_cursor,
-                      &w->probe_match_indices, &bptrs, &w->joined_scratch, w,
-                      /*count_matches=*/true);
+      ProbeTupleBatch(
+          jc, input, kDefaultVectorSize, &row_cursor, &chain_cursor,
+          &w->probe_match_indices, &bptrs, &w->joined_scratch, w,
+          /*count_matches=*/true,
+          KeepBuildUnmatched(jc.spec) ? &jc.build_matched : nullptr);
       if (w->joined_scratch.Size() >= kDefaultVectorSize) {
         RETURN_IF_FAIL(FlushJoinedChunk(ctx, worker_id, w));
       }
