@@ -3414,12 +3414,38 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     }
   }
 
+  const auto branch_match_at = [&](size_t idx) -> SetOperationMatch {
+    if (const SetOperationTree* tree = select.GetSetOperationTree().get();
+        tree != nullptr && tree->grouped && idx < tree->matches.size()) {
+      return tree->matches[idx];
+    }
+    SetOperationMatch m = select.MatchFor(idx);
+    if (!m.by_name && select.UnionByName()) {
+      m.by_name = true;
+    }
+    return m;
+  };
+  bool any_by_name = select.UnionByName();
+  for (size_t i = 0; i + 1 < terms.size(); ++i) {
+    const SetOperationMatch m = branch_match_at(i);
+    if (m.corresponding || !m.columns.empty()) {
+      return StatusError(
+          SC::kInvalidArgument,
+          "CORRESPONDING/ON set operation match is not supported");
+    }
+    any_by_name = any_by_name || m.by_name;
+  }
+
   vector<Executor> branch_executors;
   vector<Plan> direct_branch_plans;
   vector<vector<ValueType>> branch_types;
+  vector<vector<string>> branch_names;
+  vector<vector<size_t>> branch_alignments;
   branch_executors.reserve(terms.size());
   direct_branch_plans.reserve(terms.size());
   branch_types.reserve(terms.size());
+  branch_names.reserve(terms.size());
+  branch_alignments.reserve(terms.size());
   vector<string> resolved_names = output_names;
   size_t expected_width = 0;
 
@@ -3498,9 +3524,52 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
         }
       }
     }
+    vector<string> bnames = result_column_names_;
+    if (bnames.size() < width && terms[i]) {
+      bnames.resize(width);
+      for (size_t c = 0; c < width && c < terms[i]->SelectList().size(); ++c) {
+        if (bnames[c].empty()) {
+          bnames[c] = terms[i]->SelectList()[c].name;
+        }
+      }
+    }
+    vector<size_t> alignment;
+    if (i > 0 && branch_match_at(i - 1).by_name) {
+      if (result_column_names_.empty() || resolved_names.empty() ||
+          rg::any_of(bnames,
+                     [](const string& n) { return n.empty() || n == "*"; }) ||
+          rg::any_of(resolved_names,
+                     [](const string& n) { return n.empty() || n == "*"; })) {
+        return Status::kNotImplemented;
+      }
+      alignment.reserve(resolved_names.size());
+      for (const string& wanted : resolved_names) {
+        size_t found = bnames.size();
+        for (size_t c = 0; c < bnames.size(); ++c) {
+          if (!EqCi(bnames[c], wanted)) {
+            continue;
+          }
+          if (found != bnames.size()) {
+            return StatusError(SC::kInvalidArgument,
+                               "BY NAME set operation produces duplicate "
+                               "column " +
+                                   wanted);
+          }
+          found = c;
+        }
+        if (found == bnames.size()) {
+          return StatusError(
+              SC::kInvalidArgument,
+              "BY NAME set operation has no column named " + wanted);
+        }
+        alignment.push_back(found);
+      }
+    }
     branch_executors.push_back(std::move(prepared));
     direct_branch_plans.push_back(std::move(direct_plan));
     branch_types.push_back(std::move(btypes));
+    branch_names.push_back(std::move(bnames));
+    branch_alignments.push_back(std::move(alignment));
   }
 
   const size_t schema_width = std::max(expected_width, resolved_names.size());
@@ -3508,15 +3577,22 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     resolved_names.resize(schema_width);
   }
   vector<ValueType> unified_types(schema_width, VT::kNull);
-  for (const auto& btypes : branch_types) {
-    for (size_t c = 0; c < btypes.size() && c < schema_width; ++c) {
+  for (size_t i = 0; i < branch_types.size(); ++i) {
+    const auto& btypes = branch_types[i];
+    const bool has_align =
+        i < branch_alignments.size() && !branch_alignments[i].empty();
+    for (size_t c = 0; c < schema_width; ++c) {
+      const size_t src = has_align ? branch_alignments[i][c] : c;
+      if (src >= btypes.size()) {
+        continue;
+      }
       ASSIGN_OR_RETURN(ValueType, common,
-                       unify_setop_type(unified_types[c], btypes[c]));
+                       unify_setop_type(unified_types[c], btypes[src]));
       unified_types[c] = common;
     }
   }
 
-  if (can_short_circuit_disjoint_limit) {
+  if (can_short_circuit_disjoint_limit && !any_by_name) {
     const size_t target = select.Limit() + select.Offset();
     size_t accumulated = 0;
     vector<Executor> kept_execs;
@@ -3542,19 +3618,46 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
   vector<Plan> branch_plans;
   branch_plans.reserve(branch_executors.size());
   for (size_t i = 0; i < branch_executors.size(); ++i) {
+    Plan bp;
     if (i < direct_branch_plans.size() && direct_branch_plans[i]) {
-      branch_plans.push_back(std::move(direct_branch_plans[i]));
-      continue;
+      bp = std::move(direct_branch_plans[i]);
+    } else {
+      const bool has_align =
+          i < branch_alignments.size() && !branch_alignments[i].empty();
+      vector<Column> cols;
+      cols.reserve(schema_width);
+      for (size_t c = 0; c < schema_width; ++c) {
+        const string cname = (has_align && c < branch_names[i].size())
+                                 ? branch_names[i][c]
+                                 : resolved_names[c];
+        cols.emplace_back(
+            cname, c < branch_types[i].size() ? branch_types[i][c] : VT::kNull);
+      }
+      bp = make_shared<PreparedExecutorPlan>(std::move(branch_executors[i]),
+                                             Schema("", std::move(cols)));
     }
-    vector<Column> cols;
-    cols.reserve(schema_width);
-    for (size_t c = 0; c < schema_width; ++c) {
-      cols.emplace_back(resolved_names[c], c < branch_types[i].size()
-                                               ? branch_types[i][c]
-                                               : VT::kNull);
+    if (i < branch_alignments.size() && !branch_alignments[i].empty()) {
+      const auto& align = branch_alignments[i];
+      bool identity = align.size() == bp->GetSchema().ColumnCount();
+      for (size_t c = 0; c < align.size() && identity; ++c) {
+        identity = align[c] == c;
+      }
+      if (!identity) {
+        const Schema& in_sc = bp->GetSchema();
+        vector<NamedExpr> proj_items;
+        proj_items.reserve(align.size());
+        for (size_t c = 0; c < align.size(); ++c) {
+          const size_t src_idx = align[c];
+          const CN col_name =
+              src_idx < in_sc.ColumnCount()
+                  ? in_sc.GetColumn(static_cast<slot_t>(src_idx)).Name()
+                  : CN(resolved_names[c]);
+          proj_items.emplace_back(resolved_names[c], ColumnValueExp(col_name));
+        }
+        bp = make_shared<ProjectionPlan>(std::move(bp), std::move(proj_items));
+      }
     }
-    branch_plans.push_back(make_shared<PreparedExecutorPlan>(
-        std::move(branch_executors[i]), Schema("", std::move(cols))));
+    branch_plans.push_back(std::move(bp));
   }
 
   // INTERSECT binds tighter than UNION / EXCEPT.
@@ -7043,7 +7146,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           make_shared<SetOperationPlan>(std::move(branch_plans), *uniform_kind);
       return Executor{};
     }
-    return has_non_pos ? emit_relational() : ExecuteSetOperation(sel, ctx);
+    if (has_non_pos) {
+      StatusOr<Executor> setop = ExecuteSetOperation(sel, ctx);
+      if (setop.HasValue() || setop.GetStatus() != Status::kNotImplemented) {
+        return setop;
+      }
+      return emit_relational();
+    }
+    return ExecuteSetOperation(sel, ctx);
   }
   if (!force_relational_fallback_ && !for_update && !has_table_sample &&
       !sel.AsStruct() && WhereUsesSearchIndex(sel, ctx)) {
