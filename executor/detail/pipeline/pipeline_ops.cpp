@@ -1806,8 +1806,6 @@ bool ParallelTableScanSource::CanUseLSTableFastPath(
     const Transaction& txn) const noexcept {
   if (table_ == nullptr || lstable_store_ == nullptr ||
       lstable_store_->is_block_lazy || lstable_store_->blocks.empty() ||
-      lstable_store_->has_unsigned_column ||
-      !varchar_runtime_filters_.empty() ||
       !composite_runtime_filters_.empty() || !typed_decode_ok_ ||
       !IsCleanReadOnlySnapshot(txn) || table_->RowsRewrittenInPlace() ||
       lstable_store_->uncommitted_owner_txn != 0 ||
@@ -1839,6 +1837,13 @@ bool ParallelTableScanSource::CanUseLSTableFastPath(
     if (rf.group == nullptr || rf.output_col >= col_count ||
         !lstable_store_->HasColumn(rf.table_col) ||
         (rf.type != ValueType::kInt64 && rf.type != ValueType::kDate)) {
+      return false;
+    }
+  }
+  for (const auto& vf : varchar_runtime_filters_) {
+    if (vf.group == nullptr || vf.output_col >= col_count ||
+        !lstable_store_->HasColumn(vf.table_col) ||
+        output_schema_.GetColumn(vf.output_col).Type() != ValueType::kVarChar) {
       return false;
     }
   }
@@ -1942,8 +1947,8 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
     opened_ = true;
     return Status::kSuccess;
   }
-  if (varchar_runtime_filters_.empty() && composite_runtime_filters_.empty() &&
-      ctx != nullptr && ctx->txn != nullptr) {
+  if (composite_runtime_filters_.empty() && ctx != nullptr &&
+      ctx->txn != nullptr) {
     PrepareLSTableStore(ctx->txn->txn_);
   }
   RETURN_IF_FAIL(PrepareMorsels(ctx));
@@ -2105,7 +2110,8 @@ Status ParallelTableScanSource::FilterChunkRows(const DataChunk& chunk,
   const size_t n = chunk.Size();
   w->filter_sel.clear();
   auto apply_int_runtime_filters = [&]() {
-    if (runtime_filters_.empty() || w->filter_sel.empty()) {
+    if ((runtime_filters_.empty() && varchar_runtime_filters_.empty()) ||
+        w->filter_sel.empty()) {
       return;
     }
     for (const auto& rf : runtime_filters_) {
@@ -2137,6 +2143,46 @@ Status ParallelTableScanSource::FilterChunkRows(const DataChunk& chunk,
       for (size_t i = 0; i < before; ++i) {
         const uint32_t r = w->filter_sel[i];
         if ((!has_nulls || !col.IsNull(r)) && !grp.Reject(vals[r])) {
+          w->filter_sel[out_idx++] = r;
+        }
+      }
+      if (before > out_idx) {
+        grp.RecordRejected(before - out_idx);
+      }
+      w->filter_sel.resize(out_idx);
+      if (out_idx == 0) {
+        return;
+      }
+    }
+    for (const auto& vf : varchar_runtime_filters_) {
+      if (vf.group == nullptr) {
+        continue;
+      }
+      if (vf.group->RejectsAll()) {
+        vf.group->RecordRejected(w->filter_sel.size());
+        w->filter_sel.clear();
+        return;
+      }
+      if (vf.output_col >= chunk.ColumnCount()) {
+        continue;
+      }
+      const ColumnVector& col = chunk.ColumnAt(vf.output_col);
+      if (col.Type() == ValueType::kNull) {
+        vf.group->RecordRejected(w->filter_sel.size());
+        w->filter_sel.clear();
+        return;
+      }
+      if (col.IsHeterogeneous() || col.Type() != ValueType::kVarChar) {
+        continue;
+      }
+      const bool has_nulls = HasAnyNullWord(col.NullBitmap());
+      const RuntimeFilterGroup& grp = *vf.group;
+      const size_t before = w->filter_sel.size();
+      size_t out_idx = 0;
+      for (size_t i = 0; i < before; ++i) {
+        const uint32_t r = w->filter_sel[i];
+        if ((!has_nulls || !col.IsNull(r)) &&
+            !grp.RejectString(col.StringViewAt(r))) {
           w->filter_sel[out_idx++] = r;
         }
       }
@@ -2321,6 +2367,9 @@ Status ParallelTableScanSource::AppendLSTableBlockGather(
 bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
     const LSTablePageBlock& block, uint32_t r0, size_t take,
     std::vector<uint32_t>* out_sel) const {
+  if (!varchar_runtime_filters_.empty()) {
+    return false;
+  }
   if (row_filter_ != nullptr && !HasOnlySimplePredicates(*row_filter_)) {
     return false;
   }
@@ -2897,7 +2946,8 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
       continue;
     }
 
-    if (row_filter_ == nullptr && runtime_filters_.empty()) {
+    if (row_filter_ == nullptr && runtime_filters_.empty() &&
+        varchar_runtime_filters_.empty()) {
       if (out->Empty()) {
         out->Reset(output_schema_, chunk_cap);
       }

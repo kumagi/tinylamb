@@ -1653,7 +1653,250 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
     }
   }
 
-  while (page_id != 0) {
+  // Phase 4A: Parallel RowPage decode for clean uncompacted tables.
+  // Eliminates the single-threaded 24s cold-build cliff on freshly inserted
+  // tables while preserving exact page_id / RowPosition / MVCC semantics.
+  bool parallel_decoded = false;
+  if (backing_tlcs == nullptr && !any_version_chains &&
+      (txn.IsReadOnly() || txn.WriteSetEmpty())) {
+    std::vector<page_id_t> pids;
+    if (auto dir = table.GetCleanPageDirectory();
+        dir != nullptr && dir->layout_generation == generation &&
+        dir->first_pid == store->first_pid && !dir->page_ids.empty()) {
+      pids = dir->page_ids;
+    } else {
+      page_id_t walk_pid = store->first_pid;
+      FlatHashMap<page_id_t, uint8_t> walk_visited;
+      bool walk_ok = true;
+      while (walk_pid != 0) {
+        try {
+          if (!walk_visited.try_emplace(walk_pid, 0).second) {
+            walk_ok = false;
+            break;
+          }
+        } catch (const std::bad_alloc&) {
+          walk_ok = false;
+          break;
+        }
+        StatusOr<PageRef> p_or = txn.GetPageManager()->GetPage(walk_pid, true);
+        if (!p_or.HasValue() || p_or.Value().IsNull() ||
+            p_or.Value()->Type() != PageType::kRowPage ||
+            p_or.Value()->body.row_page.IsColumnarStub()) {
+          walk_ok = false;
+          break;
+        }
+        const page_id_t next_p = p_or.Value()->body.row_page.next_page_id_;
+        p_or.Value().PageUnlock();
+        if (next_p != 0 &&
+            txn.GetPageManager()->CheckTableTailPage(
+                txn.ID(), store->first_pid, next_p) != Status::kSuccess) {
+          walk_ok = false;
+          break;
+        }
+        pids.push_back(walk_pid);
+        walk_pid = next_p;
+      }
+      if (!walk_ok) {
+        pids.clear();
+      }
+    }
+    const size_t num_workers =
+        pids.size() >= 64 ? ParallelWorkerCount(pids.size() / 32) : 1;
+    if (num_workers > 1) {
+      struct WorkerSlice {
+        std::vector<LSTablePageBlock> blocks;
+        std::vector<std::vector<int64_t>> int_cols;
+        uint64_t rows{0};
+        uint64_t bytes{0};
+        page_id_t max_pid{0};
+        bool cap_exceeded{false};
+        bool failed{false};
+      };
+      std::vector<WorkerSlice> slices(num_workers);
+      std::atomic<bool> abort_par{false};
+      std::atomic<uint64_t> par_bytes{0};
+      const Status par_st = RunParallelTasks(num_workers, [&](size_t w) {
+        const size_t p_begin = (pids.size() * w) / num_workers;
+        const size_t p_end = (pids.size() * (w + 1)) / num_workers;
+        WorkerSlice& s = slices[w];
+        s.blocks.reserve(p_end - p_begin);
+        s.int_cols.resize(col_count);
+        for (size_t idx = p_begin; idx < p_end; ++idx) {
+          if (abort_par.load(std::memory_order_relaxed)) {
+            return;
+          }
+          const page_id_t pid = pids[idx];
+          StatusOr<PageRef> p_or = txn.GetPageManager()->GetPage(pid, true);
+          if (!p_or.HasValue() || p_or.Value().IsNull() ||
+              p_or.Value()->Type() != PageType::kRowPage) {
+            s.failed = true;
+            abort_par.store(true, std::memory_order_relaxed);
+            return;
+          }
+          PageRef& page = p_or.Value();
+          const RowPage& rp = page->body.row_page;
+          if (rp.IsColumnarStub()) {
+            s.failed = true;
+            abort_par.store(true, std::memory_order_relaxed);
+            return;
+          }
+          LSTablePageBlock block;
+          block.page_id = pid;
+          block.page_lsn = page->PageLSN();
+          if (projection == nullptr) {
+            block.columns.resize(col_count);
+          } else {
+            block.columns.Project(store->column_offsets, projected_count);
+          }
+          const slot_t rmax = rp.RowMax();
+          block.slots.reserve(rmax);
+          for (slot_t c = 0; c < col_count; ++c) {
+            if (!store->HasColumn(c)) {
+              continue;
+            }
+            block.columns[c].type = schema.GetColumn(c).Type();
+            block.columns[c].is_unsigned = schema.GetColumn(c).IsUnsigned();
+            if (IsByteStringType(block.columns[c].type)) {
+              block.columns[c].varchar_ends.reserve(rmax);
+            }
+          }
+          for (slot_t slot = 0; slot < rmax; ++slot) {
+            const std::string_view image = rp.GetRow(slot);
+            if (!image.empty() &&
+                !DecodeRowImageIntoBlock(image, slot, schema, s.int_cols,
+                                         store->loaded_columns, &block)) {
+              s.failed = true;
+              abort_par.store(true, std::memory_order_relaxed);
+              return;
+            }
+          }
+          for (LSTableColumnBlock& col : block.columns.Stored()) {
+            if (IsByteStringType(col.type) && !col.has_null &&
+                block.row_count > 0 &&
+                col.varchar_bytes.size() == block.row_count &&
+                col.varchar_ends.size() == block.row_count) {
+              bool all_one = true;
+              for (uint32_t r = 0; r < block.row_count; ++r) {
+                if (col.varchar_ends[r] != r + 1) {
+                  all_one = false;
+                  break;
+                }
+              }
+              col.all_single_byte_varchar = all_one;
+            }
+          }
+          p_or.Value().PageUnlock();
+          size_t bbytes = 0;
+          for (const LSTableColumnBlock& col : block.columns.Stored()) {
+            bbytes += ((IsByteStringType(col.type) ? 0 : block.row_count) *
+                       sizeof(int64_t)) +
+                      col.varchar_bytes.size() +
+                      (col.varchar_ends.size() * sizeof(uint32_t)) +
+                      col.nulls.size();
+          }
+          s.bytes += bbytes;
+          s.rows += block.row_count;
+          s.max_pid = std::max(s.max_pid, pid);
+          if (par_bytes.fetch_add(bbytes, std::memory_order_relaxed) + bbytes >
+              effective_max_bytes) {
+            s.cap_exceeded = true;
+            abort_par.store(true, std::memory_order_relaxed);
+            return;
+          }
+          s.blocks.push_back(std::move(block));
+        }
+      });
+      bool any_failed = !par_st.ok();
+      bool any_cap = false;
+      uint64_t total_par_rows = 0;
+      uint64_t total_par_bytes = 0;
+      for (const WorkerSlice& s : slices) {
+        any_failed = any_failed || s.failed;
+        any_cap = any_cap || s.cap_exceeded;
+        total_par_rows += s.rows;
+        total_par_bytes += s.bytes;
+        max_page_id = std::max(max_page_id, s.max_pid);
+      }
+      if (any_cap || total_par_bytes > effective_max_bytes ||
+          total_par_rows > static_cast<uint64_t>(INT64_MAX)) {
+        remember_projection_limit();
+        note_full_cap_rejection();
+        return nullptr;
+      }
+      if (!any_failed) {
+        if (!mem_charge->TryAddWithReclaim(total_par_bytes)) {
+          note_full_cap_rejection();
+          return nullptr;
+        }
+        estimated_bytes = total_par_bytes;
+        store->total_rows = total_par_rows;
+        store->page_ids = std::move(pids);
+        store->blocks.reserve(store->page_ids.size());
+        for (slot_t c = 0; c < col_count; ++c) {
+          if (store->HasColumn(c) &&
+              !IsByteStringType(schema.GetColumn(c).Type())) {
+            store->integer_columns[c].reserve(total_par_rows);
+          }
+        }
+        for (WorkerSlice& s : slices) {
+          for (LSTablePageBlock& blk : s.blocks) {
+            size_t extra_code_bytes = 0;
+            for (slot_t c = 0; c < col_count; ++c) {
+              StreamVarCharDict& sd = stream_varchar_dicts[c];
+              if (!sd.viable ||
+                  sd.TryEncodeBlock(&blk.columns[c], blk.row_count,
+                                    &extra_code_bytes)) {
+                continue;
+              }
+              const size_t restored_raw_bytes =
+                  sd.RestoreRawBlocks(store.get(), c);
+              if (sd.precharged_code_bytes > 0) {
+                mem_charge->Release(sd.precharged_code_bytes);
+                estimated_bytes -= sd.precharged_code_bytes;
+                sd.precharged_code_bytes = 0;
+              }
+              estimated_bytes += restored_raw_bytes;
+              if (estimated_bytes > effective_max_bytes ||
+                  !mem_charge->TryAddWithReclaim(restored_raw_bytes)) {
+                if (estimated_bytes > effective_max_bytes) {
+                  remember_projection_limit();
+                  note_full_cap_rejection();
+                }
+                return nullptr;
+              }
+              sd.ReleaseAndClear(nullptr);
+              sd.viable = false;
+            }
+            if (extra_code_bytes > 0) {
+              estimated_bytes += extra_code_bytes;
+              if (estimated_bytes > effective_max_bytes ||
+                  !mem_charge->TryAddWithReclaim(extra_code_bytes)) {
+                if (estimated_bytes > effective_max_bytes) {
+                  remember_projection_limit();
+                }
+                note_full_cap_rejection();
+                return nullptr;
+              }
+            }
+            store->blocks.push_back(std::move(blk));
+          }
+          s.blocks.clear();
+          for (slot_t c = 0; c < col_count; ++c) {
+            if (!s.int_cols[c].empty()) {
+              store->integer_columns[c].insert(store->integer_columns[c].end(),
+                                               s.int_cols[c].begin(),
+                                               s.int_cols[c].end());
+              s.int_cols[c].clear();
+              s.int_cols[c].shrink_to_fit();
+            }
+          }
+        }
+        parallel_decoded = true;
+      }
+    }
+  }
+
+  while (!parallel_decoded && page_id != 0) {
     try {
       if (!visited.try_emplace(page_id, 0).second) {
         return nullptr;
