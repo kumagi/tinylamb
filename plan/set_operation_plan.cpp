@@ -83,22 +83,49 @@ Schema SetOperationPlan::GenerateSchema() const {
   std::vector<Column> columns;
   columns.reserve(first.ColumnCount());
   for (size_t column = 0; column < first.ColumnCount(); ++column) {
-    ValueType type = first.GetColumn(column).Type();
-    uint8_t collation = first.GetColumn(column).GetCollation();
+    const Column& first_col = first.GetColumn(column);
+    ValueType type = first_col.Type();
+    uint8_t collation = first_col.GetCollation();
+    bool any_unsigned = first_col.IsUnsigned();
+    bool any_signed_int =
+        first_col.Type() == ValueType::kInt64 && !first_col.IsUnsigned();
+    bool any_interval = first_col.IsInterval();
+    TextDomain text_domain = first_col.GetTextDomain();
     for (size_t child = 1; child < children_.size(); ++child) {
       const Schema& schema = children_[child]->GetSchema();
       // Width mismatch is validated at execution time; keep first child's
       // width.
       if (schema.ColumnCount() == first.ColumnCount()) {
-        type = CommonSetValueType(type, schema.GetColumn(column).Type());
+        const Column& cc = schema.GetColumn(column);
+        type = CommonSetValueType(type, cc.Type());
         if (collation == 0) {
-          collation = schema.GetColumn(column).GetCollation();
+          collation = cc.GetCollation();
+        }
+        if (cc.Type() == ValueType::kInt64) {
+          any_unsigned = any_unsigned || cc.IsUnsigned();
+          any_signed_int = any_signed_int || !cc.IsUnsigned();
+        }
+        any_interval = any_interval || cc.IsInterval();
+        if (text_domain == TextDomain::kUnspecified) {
+          text_domain = cc.GetTextDomain();
         }
       }
     }
-    Column out_col(first.GetColumn(column).Name(), type);
-    if (type == ValueType::kVarChar && collation != 0) {
-      out_col.SetCollation(collation);
+    Column out_col(first_col.Name(), type);
+    if (type == ValueType::kInt64 && any_unsigned && !any_signed_int) {
+      out_col.SetUnsigned(true);
+    }
+    if (type == ValueType::kVarChar) {
+      if (any_interval) {
+        out_col.SetInterval(true);
+      } else {
+        if (collation != 0) {
+          out_col.SetCollation(collation);
+        }
+        if (text_domain != TextDomain::kUnspecified) {
+          out_col.SetTextDomain(text_domain);
+        }
+      }
     }
     columns.push_back(std::move(out_col));
   }

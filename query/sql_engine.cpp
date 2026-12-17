@@ -2420,7 +2420,8 @@ StatusOr<Executor> LowerSelectPlanExecutor(
       !order_expressions.empty() &&
       !plan->IsOrderedBy(order_expressions, order_ascending, order_nulls_first);
   const bool need_limit =
-      (has_limit || offset != 0) && !plan->EnforcesLimit(limit, offset);
+      (has_limit && limit == 0) ||
+      ((has_limit || offset != 0) && !plan->EnforcesLimit(limit, offset));
   const bool need_proj = visible_columns != final_select_size;
   Plan effective = plan;
   auto opts = MakePipeOpts(PipelineRequestedDopForPlan(plan), capture_explain,
@@ -3871,15 +3872,27 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     }
     vector<size_t> alignment;
     if (i > 0 && branch_match_at(i - 1).by_name) {
-      if (result_column_names_.empty() || resolved_names.empty() ||
+      size_t seg_head = 0;
+      if (pair_kinds[i - 1] == SetOperationKind::kIntersect ||
+          pair_kinds[i - 1] == SetOperationKind::kIntersectAll) {
+        seg_head = i - 1;
+        while (seg_head > 0 &&
+               (pair_kinds[seg_head - 1] == SetOperationKind::kIntersect ||
+                pair_kinds[seg_head - 1] == SetOperationKind::kIntersectAll)) {
+          --seg_head;
+        }
+      }
+      const vector<string>& target_names =
+          seg_head > 0 ? branch_names[seg_head] : resolved_names;
+      if (result_column_names_.empty() || target_names.empty() ||
           rg::any_of(bnames,
                      [](const string& n) { return n.empty() || n == "*"; }) ||
-          rg::any_of(resolved_names,
+          rg::any_of(target_names,
                      [](const string& n) { return n.empty() || n == "*"; })) {
         return Status::kNotImplemented;
       }
-      alignment.reserve(resolved_names.size());
-      for (const string& wanted : resolved_names) {
+      alignment.reserve(target_names.size());
+      for (const string& wanted : target_names) {
         size_t found = bnames.size();
         for (size_t c = 0; c < bnames.size(); ++c) {
           if (!EqCi(bnames[c], wanted)) {
@@ -10341,7 +10354,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }
   query.distinct_ = sel.Distinct() && visible_columns == query.select_.size();
   const bool hide_limit = sel.Distinct() || order_by_output_alias ||
-                          sel.WithTies() || sel.HasDistinctOn();
+                          sel.WithTies() || sel.HasDistinctOn() ||
+                          (sel.HasLimit() && sel.Limit() == 0);
   query.limit_count_ = hide_limit ? 0 : sel.Limit();
   query.limit_offset_ = hide_limit ? 0 : sel.Offset();
   RETURN_IF_FAIL(RewriteQueryData(&query, ctx, &last_error_));
