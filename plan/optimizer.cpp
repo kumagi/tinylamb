@@ -1379,7 +1379,8 @@ Opt<Expr> QualifyExpr(const Expr& e, const ScopeMaps& in,
 
 struct DecorrSpec {
   JoinKind kind{};
-  Exprs outer_keys, inner_keys, inner_conjs;
+  Exprs outer_keys, inner_keys, inner_conjs, residual_conjs;
+  Cols extra_outer_cols, extra_inner_cols;
   Strs from;
   StrMap aliases;
 };
@@ -1388,7 +1389,8 @@ bool SameDecorr(const DecorrSpec& l, const DecorrSpec& r) {
   return l.kind == r.kind && l.from == r.from && l.aliases == r.aliases &&
          rg::equal(l.outer_keys, r.outer_keys, SamePrintedExpression) &&
          rg::equal(l.inner_keys, r.inner_keys, SamePrintedExpression) &&
-         rg::equal(l.inner_conjs, r.inner_conjs, SamePrintedExpression);
+         rg::equal(l.inner_conjs, r.inner_conjs, SamePrintedExpression) &&
+         rg::equal(l.residual_conjs, r.residual_conjs, SamePrintedExpression);
 }
 
 bool ColNonNull(const ScopeMaps& sc, const Col& col, TransactionContext& ctx) {
@@ -1487,8 +1489,55 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
     for (const Expr& e : list) {
       Expr ok, ik;
       const ConjClass cc = ClassifySubConj(e, inner_sc, outer_sc, &ok, &ik);
-      if (cc == ConjClass::kReject ||
-          (cc == ConjClass::kCross && !exists && neg)) {
+      if (cc == ConjClass::kReject) {
+        if (!exists || neg || HasQuery(e)) {
+          return false;
+        }
+        bool has_inner = false;
+        bool has_outer = false;
+        Cols e_in, e_out;
+        for (const Col& col : e->TouchedColumns()) {
+          const auto resolved = ResolveScoped(col, inner_sc, outer_sc);
+          if (!resolved) {
+            return false;
+          }
+          if (resolved->first == Side::kInner) {
+            if (outer_sc.rels.contains(resolved->second.schema)) {
+              return false;
+            }
+            has_inner = true;
+            e_in.push_back(resolved->second);
+          } else {
+            if (inner_sc.rels.contains(resolved->second.schema)) {
+              return false;
+            }
+            has_outer = true;
+            e_out.push_back(resolved->second);
+          }
+        }
+        if (!has_inner || !has_outer) {
+          return false;
+        }
+        auto qe_res = QualifyExpr(e, inner_sc, outer_sc);
+        if (!qe_res) {
+          return false;
+        }
+        spec.residual_conjs.push_back(std::move(*qe_res));
+        for (const Col& c : e_in) {
+          if (rg::find(spec.extra_inner_cols, c) ==
+              spec.extra_inner_cols.end()) {
+            spec.extra_inner_cols.push_back(c);
+          }
+        }
+        for (const Col& c : e_out) {
+          if (rg::find(spec.extra_outer_cols, c) ==
+              spec.extra_outer_cols.end()) {
+            spec.extra_outer_cols.push_back(c);
+          }
+        }
+        continue;
+      }
+      if (cc == ConjClass::kCross && !exists && neg) {
         return false;
       }
       if (cc == ConjClass::kInner) {
@@ -2061,6 +2110,17 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         }
         all_cov = all_cov && (has_k || !has_agg);
       }
+      for (const Col& key : spec.extra_outer_cols) {
+        const bool has_k = rg::any_of(proj_items, [&](const Named& i) {
+          return IsCol(i.expression) && ColOf(i.expression) == key &&
+                 (i.name.empty() || Col(i.name) == key);
+        });
+        if (!has_k && !has_agg) {
+          proj_items.emplace_back("", ColumnValueExp(key));
+          hid_semi = true;
+        }
+        all_cov = all_cov && (has_k || !has_agg);
+      }
       if (all_cov) {
         decorrs.push_back(std::move(spec));
       } else {
@@ -2437,6 +2497,12 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         iq.select_.emplace_back(col);
       }
     }
+    for (const Col& col : spec.extra_inner_cols) {
+      if (rg::find(seen, col) == seen.end()) {
+        seen.push_back(col);
+        iq.select_.emplace_back(col);
+      }
+    }
     ASSIGN_OR_RETURN(Plan, ip, Optimize(iq, ctx, opts));
     prepared.emplace_back(std::move(spec), std::move(ip));
   }
@@ -2452,8 +2518,10 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     auto joined =
         std::make_shared<ProductPlan>(best->plan, to_cols(spec.outer_keys), ip,
                                       to_cols(spec.inner_keys), spec.kind);
-    if (SemiReductionProfitable(joined->Left(), joined->LeftKeys(),
-                                joined->Right(), joined->RightKeys())) {
+    if (!spec.residual_conjs.empty()) {
+      joined->SetJoinNotes({}, And(spec.residual_conjs));
+    } else if (SemiReductionProfitable(joined->Left(), joined->LeftKeys(),
+                                       joined->Right(), joined->RightKeys())) {
       joined->PreferSemiReduction();
     }
     WrapPlan(best->plan, std::move(joined));

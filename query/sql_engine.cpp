@@ -2243,10 +2243,14 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
       return false;
     }
     const SelStmt* sub = query.Query().get();
+    const bool limit_ok =
+        sub != nullptr &&
+        (!sub->HasLimit() ||
+         (query.Exists() && sub->Offset() == 0 && sub->Limit() > 0));
     if ((sub == nullptr) || (!query.Exists() && !query.Test()) ||
-        sub->Sources().empty() || !sub->GroupBy().empty() || sub->Having() ||
-        sub->Qualify() || sub->HasLimit() || sub->Offset() != 0 ||
-        sub->Distinct() || ContainsQueryExpression(sub->WhereClause())) {
+        sub->Sources().empty() || sub->Having() || sub->Qualify() ||
+        !limit_ok || sub->Offset() != 0 ||
+        ContainsQueryExpression(sub->WhereClause())) {
       return false;
     }
     unordered_set<string> inner_names;
@@ -2332,6 +2336,7 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
       return VT::kNull;
     };
     bool correlated = false;
+    bool has_correlated_equi = false;
     for (const Expr& ic : sub_conjs) {
       if (!rg::any_of(ic->TouchedColumns(), is_outer_col)) {
         continue;
@@ -2339,23 +2344,33 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
       correlated = true;
       // Correlated NOT IN has tuple-valued UNKNOWN semantics; only single
       // cross-scope column = column equalities are supported by TryDecorrelate.
-      if ((!query.Exists() && eff_negated) || ic->Type() != TT::kBinaryExp) {
+      if (!query.Exists() && eff_negated) {
         return false;
       }
-      const auto& bin = ic->AsBinaryExpression();
-      if (bin.Op() != BO::kEquals || bin.Left()->Type() != TT::kColumnValue ||
-          bin.Right()->Type() != TT::kColumnValue ||
-          is_outer_col(bin.Left()->AsColumnValue().GetColumnName()) ==
-              is_outer_col(bin.Right()->AsColumnValue().GetColumnName())) {
+      bool is_equi = false;
+      if (ic->Type() == TT::kBinaryExp) {
+        const auto& bin = ic->AsBinaryExpression();
+        if (bin.Op() == BO::kEquals && bin.Left()->Type() == TT::kColumnValue &&
+            bin.Right()->Type() == TT::kColumnValue &&
+            is_outer_col(bin.Left()->AsColumnValue().GetColumnName()) !=
+                is_outer_col(bin.Right()->AsColumnValue().GetColumnName())) {
+          const CN& lc = bin.Left()->AsColumnValue().GetColumnName();
+          const CN& rc = bin.Right()->AsColumnValue().GetColumnName();
+          const VT lt = resolve_col_type(lc, is_outer_col(lc));
+          const VT rt = resolve_col_type(rc, is_outer_col(rc));
+          if (lt != VT::kNull && rt != VT::kNull && lt != rt) {
+            return false;
+          }
+          is_equi = true;
+          has_correlated_equi = true;
+        }
+      }
+      if (!is_equi && !(query.Exists() && !eff_negated)) {
         return false;
       }
-      const CN& lc = bin.Left()->AsColumnValue().GetColumnName();
-      const CN& rc = bin.Right()->AsColumnValue().GetColumnName();
-      const VT lt = resolve_col_type(lc, is_outer_col(lc));
-      const VT rt = resolve_col_type(rc, is_outer_col(rc));
-      if (lt != VT::kNull && rt != VT::kNull && lt != rt) {
-        return false;
-      }
+    }
+    if (query.Exists() && !has_correlated_equi) {
+      return false;
     }
     if (!query.Exists()) {
       if (query.Test()->Type() != TT::kColumnValue) {
@@ -5723,24 +5738,26 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       !force_relational_fallback_ && !sel.ForUpdate()) {
     auto is_pure_uncorr_scalar_agg = [&](const SelStmt& sub) -> bool {
       if (!sub.WithQueries().empty() || HasSetOps(sub) || sub.Qualify() ||
-          sub.Offset() != 0 || sub.Distinct() || sub.SelectList().size() != 1 ||
+          sub.Offset() != 0 || sub.SelectList().size() != 1 ||
           sub.Sources().empty()) {
         return false;
       }
       const Expr& se = sub.SelectList()[0].expression;
-      if (!se || rd::ContainsQuery(se)) {
+      if (!se || rd::ContainsQuery(se) || ContainsVolatileCall(se)) {
         return false;
       }
       const bool has_agg = HasAnySelectAggregate(sub);
       const bool has_limit_one =
           sub.HasLimit() && !sub.WithTies() && sub.Limit() <= 1;
-      if (!has_agg && !has_limit_one) {
+      if (!has_agg && !has_limit_one && sub.Sources().size() != 1) {
         return false;
       }
-      if (sub.Having() && rd::ContainsQuery(sub.Having())) {
+      if (sub.Having() && (rd::ContainsQuery(sub.Having()) ||
+                           ContainsVolatileCall(sub.Having()))) {
         return false;
       }
-      if (sub.WhereClause() && rd::ContainsQuery(sub.WhereClause())) {
+      if (sub.WhereClause() && (rd::ContainsQuery(sub.WhereClause()) ||
+                                ContainsVolatileCall(sub.WhereClause()))) {
         return false;
       }
       vector<pair<string, string>> src_names;
@@ -5831,7 +5848,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       return result;
     };
     bool folded_scalar = false;
-    auto fold_expr = [&](auto&& self, const Expr& e) -> Expr {
+    std::function<bool(SelStmt*, int)> fold_stmt_fn;
+    auto fold_expr = [&](auto&& self, const Expr& e, int depth) -> Expr {
       if (!e || !rd::ContainsQuery(e)) {
         return e;
       }
@@ -5844,6 +5862,23 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             return ConstantValueExp(std::move(*val));
           }
         }
+        if (qe.Query() && !qe.ArrayResult() && depth < 4 && fold_stmt_fn) {
+          auto sub_copy = make_shared<SelStmt>(*qe.Query());
+          const bool sub_changed = fold_stmt_fn(sub_copy.get(), depth + 1);
+          Expr ntest = qe.Test() ? self(self, qe.Test(), depth) : qe.Test();
+          if (sub_changed || ntest != qe.Test()) {
+            if (!qe.Exists() && !ntest && !qe.Negated() &&
+                is_pure_uncorr_scalar_agg(*sub_copy)) {
+              if (auto val = eval_scalar_subq(*sub_copy); val.has_value()) {
+                folded_scalar = true;
+                return ConstantValueExp(std::move(*val));
+              }
+            }
+            return QueryExpressionExp(std::move(sub_copy), std::move(ntest),
+                                      qe.Exists(), qe.Negated(), qe.Op(),
+                                      qe.Mode());
+          }
+        }
         return e;
       }
       if (e->Type() == TT::kCaseExp) {
@@ -5852,7 +5887,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         vector<pair<Expr, Expr>> whens;
         whens.reserve(ce.when_clauses_.size());
         for (const auto& [cond, res] : ce.when_clauses_) {
-          Expr ncond = self(self, cond);
+          Expr ncond = self(self, cond, depth);
           if (ncond != cond) {
             changed = true;
           }
@@ -5861,7 +5896,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             StatusOr<Value> cv = ncond->TryEvaluate(Row{}, Schema{});
             if (cv.HasValue()) {
               if (!cv.Value().IsNull() && cv.Value().Truthy()) {
-                Expr nres = self(self, res);
+                Expr nres = self(self, res, depth);
                 folded_scalar = true;
                 return nres;
               }
@@ -5869,13 +5904,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
               continue;
             }
           }
-          Expr nres = self(self, res);
+          Expr nres = self(self, res, depth);
           if (nres != res) {
             changed = true;
           }
           whens.emplace_back(std::move(ncond), std::move(nres));
         }
-        Expr nelse = self(self, ce.else_clause_);
+        Expr nelse = self(self, ce.else_clause_, depth);
         if (nelse != ce.else_clause_) {
           changed = true;
         }
@@ -5891,7 +5926,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       vector<Expr> kids = ExpressionChildren(e);
       bool changed = false;
       for (Expr& c : kids) {
-        Expr nc = self(self, c);
+        Expr nc = self(self, c, depth);
         if (nc != c) {
           changed = true;
           c = std::move(nc);
@@ -5899,7 +5934,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
       return changed ? WithExpressionChildren(e, std::move(kids)) : e;
     };
-    auto fold_stmt = [&](auto&& self, SelStmt* target, int depth) -> bool {
+    fold_stmt_fn = [&](SelStmt* target, int depth) -> bool {
       if (target == nullptr || depth > 4) {
         return false;
       }
@@ -5907,7 +5942,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       vector<NamedExpr> new_sl = target->SelectList();
       bool sl_changed = false;
       for (NamedExpr& item : new_sl) {
-        Expr nf = fold_expr(fold_expr, item.expression);
+        Expr nf = fold_expr(fold_expr, item.expression, depth);
         if (nf != item.expression) {
           item.expression = std::move(nf);
           sl_changed = true;
@@ -5918,14 +5953,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         stmt_changed = true;
       }
       if (target->Having() && rd::ContainsQuery(target->Having())) {
-        Expr nh = fold_expr(fold_expr, target->Having());
+        Expr nh = fold_expr(fold_expr, target->Having(), depth);
         if (nh != target->Having()) {
           target->SetHaving(std::move(nh));
           stmt_changed = true;
         }
       }
       if (target->WhereClause() && rd::ContainsQuery(target->WhereClause())) {
-        Expr nw = fold_expr(fold_expr, target->WhereClause());
+        Expr nw = fold_expr(fold_expr, target->WhereClause(), depth);
         if (nw != target->WhereClause()) {
           target->SetWhereClause(std::move(nw));
           stmt_changed = true;
@@ -5936,7 +5971,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       for (SelSrc& s : srcs) {
         if (s.query && !s.is_lateral) {
           auto copied = make_shared<SelStmt>(*s.query);
-          if (self(self, copied.get(), depth + 1)) {
+          if (fold_stmt_fn(copied.get(), depth + 1)) {
             s.query = std::move(copied);
             src_changed = true;
           }
@@ -5962,7 +5997,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             continue;
           }
           auto copied = make_shared<SelStmt>(*wit->second);
-          if (self(self, copied.get(), depth + 1)) {
+          if (fold_stmt_fn(copied.get(), depth + 1)) {
             target->ReplaceWithQuery(wn, std::move(copied));
             stmt_changed = true;
           }
@@ -5970,7 +6005,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
       return stmt_changed;
     };
-    (void)fold_stmt(fold_stmt, &sel, 0);
+    (void)fold_stmt_fn(&sel, 0);
     if (folded_scalar) {
       dml_fold_applied_ = true;
       clear_plan_cache_candidate();
