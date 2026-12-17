@@ -95,6 +95,7 @@
 #include "plan/skip_scan_distinct_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/topn_plan.hpp"
+#include "plan/unnest_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
@@ -5569,6 +5570,9 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
           .operation = LO::kUnnest,
           .children = {current_group},
           .predicate = src.unnest,
+          .join_type = static_cast<uint8_t>(src.join_type == JT::kLeft
+                                                ? JoinKind::kLeftOuter
+                                                : JoinKind::kInner),
           .unnest_alias = src.alias.empty() ? "unnest" : src.alias,
           .offset_alias = src.offset_alias,
       };
@@ -7305,7 +7309,78 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       return wrapped;
     }
   }
-  const bool has_unnest = rg::any_of(sel.Sources(), [](const SelSrc& s) {
+  // Rewrite correlated dotted-path FROM sources (e.g.
+  // `FROM Table1 t LEFT JOIN t.value.nested_repeated_value nrv`) into UNNEST.
+  if (rg::any_of(sel.Sources(), [](const SelSrc& s) {
+        return !s.unnest && !s.query && !s.table.empty() &&
+               s.table.find('.') != string::npos;
+      })) {
+    vector<SelSrc> path_srcs = sel.Sources();
+    unordered_set<string> seen_rels;
+    bool rewrote_path = false;
+    for (SelSrc& s : path_srcs) {
+      if (!s.unnest && !s.query && !s.table.empty()) {
+        if (const size_t dot = s.table.find('.'); dot != string::npos) {
+          const string head = s.table.substr(0, dot);
+          if (seen_rels.contains(AsciiToLower(head))) {
+            const string rest = s.table.substr(dot + 1);
+            const size_t dot2 = rest.find('.');
+            const string col1 =
+                dot2 == string::npos ? rest : rest.substr(0, dot2);
+            string_view tail = dot2 == string::npos
+                                   ? string_view{}
+                                   : string_view(rest).substr(dot2 + 1);
+            // If `head` is an earlier UNNEST alias, reference `head.head` and
+            // treat `col1` as a field read; otherwise `head.col1` is a table
+            // column.
+            const bool head_is_unnest =
+                rg::any_of(path_srcs, [&](const SelSrc& prev) {
+                  return &prev < &s && prev.unnest &&
+                         EqCi(prev.alias.empty() ? "unnest" : prev.alias, head);
+                });
+            Expr cur =
+                head_is_unnest
+                    ? FunctionCallExp("__get_field_safe",
+                                      {ColumnValueExp(CN(head, head)),
+                                       ConstantValueExp(Value(string(col1)))})
+                    : ColumnValueExp(CN(head, col1));
+            while (!tail.empty()) {
+              const size_t next = tail.find('.');
+              const string_view seg =
+                  next == string_view::npos ? tail : tail.substr(0, next);
+              if (!seg.empty()) {
+                cur = FunctionCallExp(
+                    "__get_field_safe",
+                    {std::move(cur), ConstantValueExp(Value(string(seg)))});
+              }
+              if (next == string_view::npos) {
+                break;
+              }
+              tail.remove_prefix(next + 1);
+            }
+            if (s.alias.empty()) {
+              const size_t last = s.table.rfind('.');
+              s.alias =
+                  last == string::npos ? s.table : s.table.substr(last + 1);
+            }
+            s.unnest = std::move(cur);
+            s.table.clear();
+            rewrote_path = true;
+          }
+        }
+      }
+      if (!s.alias.empty()) {
+        seen_rels.insert(AsciiToLower(s.alias));
+      } else if (!s.table.empty()) {
+        seen_rels.insert(AsciiToLower(s.table));
+      }
+    }
+    if (rewrote_path) {
+      sel.SetSources(std::move(path_srcs));
+      clear_plan_cache_candidate();
+    }
+  }
+  bool has_unnest = rg::any_of(sel.Sources(), [](const SelSrc& s) {
     return static_cast<bool>(s.unnest);
   });
   const bool has_lateral =
@@ -7313,8 +7388,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   const bool has_recursive_cte =
       rg::any_of(sel.WithQueries(),
                  [&](const auto& kv) { return sel.IsRecursiveWith(kv.first); });
-  const bool unnest_join_needs_relational =
+  bool unnest_join_needs_relational =
       has_unnest && rg::any_of(sel.Sources(), [](const SelSrc& s) {
+        if (s.unnest && s.join_type == JT::kLeft &&
+            s.join_condition == nullptr && s.using_columns.empty() &&
+            !s.from_nested_join) {
+          return false;
+        }
         return IsOuterJoinType(s.join_type) || s.from_nested_join ||
                !s.using_columns.empty();
       });
@@ -9325,6 +9405,47 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
     if (cleared_derived_sample) {
       sel.SetSources(std::move(sampled_srcs));
+    }
+    // Lift uncorrelated UNNEST sources with outer/USING joins into derived
+    // UnnestPlan nodes so Cascades + USING rewrite handles LEFT/RIGHT/FULL
+    // array joins natively.
+    if (unnest_join_needs_relational) {
+      vector<SelSrc> u_srcs = sel.Sources();
+      bool lifted_any_unnest = false;
+      for (size_t ui = 0; ui < u_srcs.size(); ++ui) {
+        SelSrc& s = u_srcs[ui];
+        if (!s.unnest || s.from_nested_join ||
+            !s.unnest->TouchedColumns().empty()) {
+          continue;
+        }
+        const string col_alias =
+            s.alias.empty() ? ("__tinylamb_unnest_" + to_string(ui)) : s.alias;
+        string eff = col_alias;
+        if (derived_plans.contains(eff)) {
+          eff = col_alias + "__" + to_string(ui);
+        }
+        SelSrc shape_src = s;
+        shape_src.alias = col_alias;
+        Schema out_sc = InferUnnestOutputSchema(shape_src, ctx);
+        Plan uplan = make_shared<UnnestPlan>(make_shared<DummyScanPlan>(),
+                                             s.unnest, col_alias,
+                                             s.offset_alias, std::move(out_sc));
+        derived_plans.emplace(
+            eff, make_shared<RelationRenamePlan>(std::move(uplan), eff, ""));
+        s.query = make_shared<SelStmt>();
+        s.alias = eff;
+        s.unnest = nullptr;
+        s.offset_alias.clear();
+        lifted_any_unnest = true;
+      }
+      if (lifted_any_unnest) {
+        sel.SetSources(std::move(u_srcs));
+        has_unnest = rg::any_of(sel.Sources(), [](const SelSrc& s) {
+          return static_cast<bool>(s.unnest);
+        });
+        unnest_join_needs_relational = false;
+        clear_plan_cache_candidate();
+      }
     }
     if (!derived_plans.empty()) {
       clear_plan_cache_candidate();

@@ -49,15 +49,16 @@ std::pair<Schema, Schema> BuildUnnestSchema(const Plan& child,
 UnnestPlan::UnnestPlan(
     Plan child, Expression unnest_expr, std::string alias,
     std::string offset_alias,
-    Schema schema  // NOLINT(performance-unnecessary-value-param)
-    )
+    Schema schema,  // NOLINT(performance-unnecessary-value-param)
+    bool left_outer)
     : child_(std::move(child)),
       unnest_expr_(std::move(unnest_expr)),
       alias_(std::move(alias)),
       offset_alias_(std::move(offset_alias)),
       unnest_section_(Schema("", {})),
       schema_(Schema("", {})),
-      stats_(Schema("", {})) {
+      stats_(Schema("", {})),
+      left_outer_(left_outer) {
   // `schema` is a sink consumed by schema construction; the declaration in
   // unnest_plan.hpp takes it by value, so keep by-value here.
   auto built = BuildUnnestSchema(child_, alias_, offset_alias_, schema);

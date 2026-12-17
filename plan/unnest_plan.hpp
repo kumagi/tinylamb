@@ -18,7 +18,7 @@ namespace tinylamb {
 class UnnestPlan final : public PlanBase {
  public:
   UnnestPlan(Plan child, Expression unnest_expr, std::string alias,
-             std::string offset_alias, Schema schema);
+             std::string offset_alias, Schema schema, bool left_outer = false);
 
   UnnestPlan(const UnnestPlan&) = delete;
   UnnestPlan(UnnestPlan&&) = delete;
@@ -68,6 +68,7 @@ class UnnestPlan final : public PlanBase {
     return offset_alias_;
   }
   [[nodiscard]] const Schema& UnnestSection() const { return unnest_section_; }
+  [[nodiscard]] bool LeftOuter() const noexcept { return left_outer_; }
 
   void Dump(std::ostream& output, int indent) const override;
   [[nodiscard]] std::string ToString() const override;
@@ -80,6 +81,7 @@ class UnnestPlan final : public PlanBase {
   Schema unnest_section_;
   Schema schema_;
   TableStatistics stats_;
+  bool left_outer_{false};
 };
 
 }  // namespace tinylamb

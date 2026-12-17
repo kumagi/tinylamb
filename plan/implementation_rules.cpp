@@ -3310,10 +3310,12 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     });
     add1("unnest", d::Unnest(), [](const RA& a) {
       const double rows = a.ch[0].estimated_rows * 10.0;
-      return One(make_shared<UnnestPlan>(
-                     a.ch[0].plan, a.le.predicate.value_or(nullptr),
-                     a.le.unnest_alias, a.le.offset_alias, a.le.output_schema),
-                 rows, rows);
+      return One(
+          make_shared<UnnestPlan>(
+              a.ch[0].plan, a.le.predicate.value_or(nullptr), a.le.unnest_alias,
+              a.le.offset_alias, a.le.output_schema,
+              a.le.join_type == static_cast<uint8_t>(JoinKind::kLeftOuter)),
+          rows, rows);
     });
     add0("apply", LO::kApply, ImplApply);
     add0("recursive_cte", LO::kRecursiveCte, ImplRecCte);

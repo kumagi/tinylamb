@@ -270,7 +270,7 @@ Executor UnnestPlan::EmitExecutor(TransactionContext& ctx) const {
              : std::make_shared<ValuesExecutor>(std::vector<Row>{Row({})});
   return std::make_shared<UnnestExecutor>(
       ctx, std::move(child_schema), std::move(child_exec), unnest_expr_, alias_,
-      offset_alias_, false, UnnestSection());
+      offset_alias_, left_outer_, UnnestSection());
 }
 
 Executor ApplyPlan::EmitExecutor(TransactionContext& ctx) const {

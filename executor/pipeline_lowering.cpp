@@ -3259,6 +3259,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
             [csrc = std::move(csrc), cops = std::move(cops), child_schema,
              expr = unnest->UnnestExpr(), alias = unnest->Alias(),
              offset_alias = unnest->OffsetAlias(),
+             left_outer = unnest->LeftOuter(),
              section = unnest->UnnestSection()](
                 PipelineContext* pctx) -> StatusOr<Executor> {
               if (pctx == nullptr || pctx->txn == nullptr) {
@@ -3269,7 +3270,7 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
               return Executor(make_shared<UnnestExecutor>(
                   *pctx->txn, child_schema,
                   MakeStreamExec(pctx, csrc, cops, "PipelineUnnestChild"), expr,
-                  alias, offset_alias, /*left_outer=*/false, section));
+                  alias, offset_alias, left_outer, section));
             },
             "Unnest",
             MakeWrappedExplain(std::move(header), std::move(explain_csrc),
