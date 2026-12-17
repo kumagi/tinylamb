@@ -3739,9 +3739,10 @@ void OocGroupAggSink::ReleaseMemBytes(size_t delta) noexcept {
   }
   const size_t clamped = static_cast<size_t>(std::min<uint64_t>(
       actual, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
-  const int64_t room =
-      pending_shared_mem_delta_ - std::numeric_limits<int64_t>::min();
-  if (std::cmp_greater(clamped, room)) {
+  const uint64_t room =
+      static_cast<uint64_t>(pending_shared_mem_delta_) -
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
+  if (clamped > room) {
     FlushSharedMemDelta();
   }
   pending_shared_mem_delta_ -= static_cast<int64_t>(clamped);

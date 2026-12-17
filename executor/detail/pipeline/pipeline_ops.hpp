@@ -377,6 +377,7 @@ class ParallelTableScanSource final : public PipelineSource {
   std::optional<uint64_t> estimated_rows_;
   std::string label_;
 
+  std::mutex runtime_filter_mu_;
   std::vector<IntRuntimeFilterEntry> runtime_filters_;
   std::vector<VarcharRuntimeFilterEntry> varchar_runtime_filters_;
   std::vector<CompositeRuntimeFilterEntry> composite_runtime_filters_;

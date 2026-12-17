@@ -399,6 +399,7 @@ class StreamingExecutorSource final : public PipelineSource {
   std::string label_;
   ResetFactory reset_factory_;
   std::optional<uint64_t> estimated_rows_;
+  std::mutex runtime_filter_mu_;
   std::vector<AttachedRuntimeFilter> attached_runtime_filters_;
   std::vector<AttachedCompositeRuntimeFilter> attached_composite_filters_;
 };

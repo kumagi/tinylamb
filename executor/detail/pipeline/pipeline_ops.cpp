@@ -1501,6 +1501,7 @@ bool ParallelTableScanSource::ResolveFilterSlot(slot_t out_col,
 bool ParallelTableScanSource::AttachRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
     ValueType type) {
+  std::lock_guard<std::mutex> lock(runtime_filter_mu_);
   slot_t tcol = 0;
   if (opened_ || table_ == nullptr || group == nullptr || group->empty() ||
       !ResolveFilterSlot(column, &tcol)) {
@@ -1536,6 +1537,7 @@ bool ParallelTableScanSource::AttachCompositeRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group,
     const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
     const std::vector<bool>& case_insensitive) {
+  std::lock_guard<std::mutex> lock(runtime_filter_mu_);
   if (opened_ || table_ == nullptr || group == nullptr || group->empty() ||
       columns.size() < 2 || columns.size() != types.size() ||
       columns.size() != case_insensitive.size() ||

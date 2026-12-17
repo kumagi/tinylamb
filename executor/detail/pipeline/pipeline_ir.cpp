@@ -96,6 +96,7 @@ Status StreamingExecutorSource::Reset(PipelineContext* ctx) {
 bool StreamingExecutorSource::AttachRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
     ValueType type) {
+  std::lock_guard<std::mutex> lock(runtime_filter_mu_);
   const bool attached =
       exec_ && exec_->AttachRuntimeFilter(group, column, type);
   if (attached && reset_factory_) {
@@ -109,6 +110,7 @@ bool StreamingExecutorSource::AttachCompositeRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group,
     const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
     const std::vector<bool>& case_insensitive) {
+  std::lock_guard<std::mutex> lock(runtime_filter_mu_);
   const bool attached = exec_ && exec_->AttachCompositeRuntimeFilter(
                                      group, columns, types, case_insensitive);
   if (attached && reset_factory_) {
