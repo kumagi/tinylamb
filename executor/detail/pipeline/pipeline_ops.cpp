@@ -1644,7 +1644,8 @@ std::optional<uint64_t> ParallelTableScanSource::TryExactUnfilteredRowCount(
 
 bool ParallelTableScanSource::RejectedByIntegerMembership(
     const Transaction& txn) const noexcept {
-  return lstable_store_ != nullptr && !txn.HasAnyPageVersionChains() &&
+  return lstable_store_ != nullptr && !lstable_store_->is_block_lazy &&
+         !txn.HasAnyPageVersionChains() &&
          lstable_store_->layout_generation == table_->LayoutGeneration() &&
          std::ranges::any_of(peek_compares_, [&](const auto& compare) {
            return compare.op == BinaryOperation::kEquals &&

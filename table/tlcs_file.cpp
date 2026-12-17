@@ -996,7 +996,8 @@ Status EncodeAndWriteColumn(BufferedSeqWriter& w, WriterColBuf& col, uint32_t n,
       if (best_enc != raw_enc) {
         if (best_enc != Enc::kBitPackedFor) {
           m->for_width = 0;
-          if (best_enc != Enc::kPaxNativeNumeric) {
+          if (best_enc != Enc::kPaxNativeNumeric &&
+              best_enc != Enc::kZstdNumeric) {
             m->for_base = 0;
           }
         }
