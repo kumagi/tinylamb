@@ -318,6 +318,21 @@ class Table {
     return incarnation_state_ != nullptr &&
            incarnation_state_->RowsRewrittenInPlace();
   }
+  void AddPendingColumnarRows(uint64_t count) const noexcept {
+    if (incarnation_state_ != nullptr) {
+      incarnation_state_->AddPendingColumnarRows(count);
+    }
+  }
+  [[nodiscard]] uint64_t PendingColumnarRows() const noexcept {
+    return incarnation_state_ != nullptr
+               ? incarnation_state_->PendingColumnarRows()
+               : 0;
+  }
+  void ResetPendingColumnarRows() const noexcept {
+    if (incarnation_state_ != nullptr) {
+      incarnation_state_->ResetPendingColumnarRows();
+    }
+  }
 
   friend Encoder& operator<<(Encoder& e, const Table& t);
   friend Decoder& operator>>(Decoder& d, Table& t);

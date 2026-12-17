@@ -1399,6 +1399,10 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
     }
     return FailWith(st);
   }
+  if (runner.insertion_count > 0) {
+    target_->AddPendingColumnarRows(
+        static_cast<uint64_t>(runner.insertion_count));
+  }
   *dst = Row({Value("Insert Rows"), Value(runner.insertion_count)});
   if (rp != nullptr) {
     *rp = RowPosition();

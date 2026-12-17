@@ -135,10 +135,12 @@ class TransactionContext {
         temp_session_scope_(std::exchange(o.temp_session_scope_, 0)),
         zero_scope_registry_(std::move(o.zero_scope_registry_)),
         evaluation_context_(std::exchange(o.evaluation_context_, nullptr)),
-        execution_runtime_(std::exchange(o.execution_runtime_, nullptr)) {
+        execution_runtime_(std::exchange(o.execution_runtime_, nullptr)),
+        bulk_insert_tables_(std::move(o.bulk_insert_tables_)) {
     o.catalog_alive_.reset();
     o.tables_.clear();
     o.stats_.clear();
+    o.bulk_insert_tables_.clear();
   }
   TransactionContext& operator=(TransactionContext&& o) noexcept {
     if (this == &o) {
@@ -160,6 +162,8 @@ class TransactionContext {
     o.stats_.clear();
     evaluation_context_ = std::exchange(o.evaluation_context_, nullptr);
     execution_runtime_ = std::exchange(o.execution_runtime_, nullptr);
+    bulk_insert_tables_ = std::move(o.bulk_insert_tables_);
+    o.bulk_insert_tables_.clear();
     return *this;
   }
   CatalogReader* GetCatalog() const { return catalog_; }
@@ -182,6 +186,17 @@ class TransactionContext {
   Status Abort() {
     return FinishWithInvalidation([&] { return txn_.Abort(); },
                                   /*always_invalidate=*/true);
+  }
+  void NoteBulkInsertTable(std::string_view table_name) {
+    if (table_name.empty() || IsTempTablePhysicalName(table_name)) {
+      return;
+    }
+    for (const std::string& existing : bulk_insert_tables_) {
+      if (IdentifierEquals(existing, table_name)) {
+        return;
+      }
+    }
+    bulk_insert_tables_.emplace_back(table_name);
   }
   [[nodiscard]] bool IsFinished() const { return txn_.IsFinished(); }
 
@@ -247,7 +262,15 @@ class TransactionContext {
       ok = res.HasValue();
     }
     if (always_invalidate || !ok) {
+      bulk_insert_tables_.clear();
       InvalidateAfterAbort(catalog_dirty, manager_attached);
+    } else if (!bulk_insert_tables_.empty() && catalog_ != nullptr &&
+               !catalog_alive_.expired()) {
+      std::vector<std::string> tables = std::move(bulk_insert_tables_);
+      bulk_insert_tables_.clear();
+      for (const std::string& name : tables) {
+        catalog_->OnBulkInsertCommitted(name);
+      }
     }
     return res;
   }
@@ -280,6 +303,7 @@ class TransactionContext {
   mutable std::atomic<uint32_t> runtime_override_depth_{0};
   EvaluationContext* evaluation_context_{nullptr};
   relational_detail::ExecutionRuntime* execution_runtime_{nullptr};
+  std::vector<std::string> bulk_insert_tables_;
 };
 
 namespace detail {

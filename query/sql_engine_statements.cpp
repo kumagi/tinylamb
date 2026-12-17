@@ -2943,6 +2943,7 @@ ExecOr SqlEngine::ExecuteInsert(Txn& ctx, InsertStatement& insert) {
                    GetTableOrErr(ctx, insert.TableName(), &last_error_));
   last_dml_table_ = insert.TableName();
   const Schema& schema = table->GetSchema();
+  ctx.NoteBulkInsertTable(schema.Name());
   const size_t width = schema.ColumnCount();
   const bool named = !insert.Columns().empty();
   vector<size_t> offsets;

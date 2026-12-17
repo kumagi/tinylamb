@@ -4416,6 +4416,7 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
   }
   compact_guard.Dismiss();
   incarnation->BumpLayoutGeneration();
+  incarnation->ResetPendingColumnarRows();
   tbl.SetBackingTLCSStore(nullptr);
   existing_tlcs.reset();
   tbl.SetBackingTLCSStore(opened);
@@ -4470,8 +4471,24 @@ bool Database::TryAutoCompactTable(TransactionContext& ctx,
       return false;
     }
     const RowPage& rp = first_page.Value()->body.row_page;
-    if (rp.IsColumnarStub() || (rp.next_page_id_ == 0 && rp.RowMax() == 0)) {
+    if (rp.next_page_id_ == 0 && rp.RowMax() == 0) {
       return false;
+    }
+    if (rp.IsColumnarStub()) {
+      const page_id_t last_pid = tbl.LastPageId();
+      if (last_pid == 0 || last_pid == first_pid) {
+        return false;
+      }
+      StatusOr<PageRef> last_page =
+          storage_->pm_->GetPage(last_pid, /*shared=*/true);
+      if (!last_page.HasValue() || last_page.Value().IsNull() ||
+          last_page.Value()->Type() != PageType::kRowPage) {
+        return false;
+      }
+      const RowPage& tail = last_page.Value()->body.row_page;
+      if (tail.IsColumnarStub() || tail.RowMax() == 0) {
+        return false;
+      }
     }
   }
   const Status st = CompactTableToTlcs(
@@ -4494,6 +4511,27 @@ bool Database::AutoCompactTableForAnalyze(TransactionContext& ctx,
   return analyze_tlcs != nullptr && analyze_tlcs[0] != '\0' &&
          analyze_tlcs[0] != '0' && AutoTlcsEnabled() &&
          TryAutoCompactTable(ctx, schema_name);
+}
+
+void Database::OnBulkInsertCommitted(std::string_view table_name) {
+  if (!AutoTlcsEnabled() || storage_ == nullptr || storage_->pm_ == nullptr) {
+    return;
+  }
+  if (auto_tlcs_in_progress_.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  ScopeExit guard(
+      [&] { auto_tlcs_in_progress_.store(false, std::memory_order_release); });
+  TransactionContext post_ctx = BeginContext();
+  auto tbl_or = GetTable(post_ctx, table_name);
+  if (!tbl_or.HasValue() ||
+      tbl_or.Value().PendingColumnarRows() <
+          TableIncarnation::kAutoColumnarRowGroupThreshold) {
+    (void)post_ctx.PreCommit();
+    return;
+  }
+  (void)TryAutoCompactTable(post_ctx, table_name);
+  (void)post_ctx.PreCommit();
 }
 
 Status Database::CompactAllTablesToTlcs() {

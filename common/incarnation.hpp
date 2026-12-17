@@ -35,6 +35,7 @@ class TableIncarnation {
 
   static constexpr uint64_t kLayoutGenerationStride = 1ULL << 32;
   static constexpr size_t kMaxVectorDeltaEntries = 8192;
+  static constexpr uint64_t kAutoColumnarRowGroupThreshold = 16384;
 
   TableIncarnation() {
     std::weak_ptr<Cache> weak = cache_;
@@ -182,6 +183,17 @@ class TableIncarnation {
   }
   [[nodiscard]] bool RowsRewrittenInPlace() const noexcept {
     return rewritten_in_place_.load(std::memory_order_acquire);
+  }
+  void AddPendingColumnarRows(uint64_t count) noexcept {
+    if (count > 0) {
+      pending_columnar_rows_.fetch_add(count, std::memory_order_relaxed);
+    }
+  }
+  [[nodiscard]] uint64_t PendingColumnarRows() const noexcept {
+    return pending_columnar_rows_.load(std::memory_order_relaxed);
+  }
+  void ResetPendingColumnarRows() noexcept {
+    pending_columnar_rows_.store(0, std::memory_order_relaxed);
   }
   void LatchRowRewrite() noexcept {
     rewritten_in_place_.store(true, std::memory_order_release);
@@ -723,6 +735,7 @@ class TableIncarnation {
   std::unordered_map<txn_id_t, size_t> owner_leases_;
   std::atomic<uint64_t> layout_gen_{NextLayoutGenerationSeed()};
   std::atomic<bool> rewritten_in_place_{false};
+  std::atomic<uint64_t> pending_columnar_rows_{0};
   std::atomic<bool> tlcs_probed_{false};
   std::shared_ptr<Cache> cache_{std::make_shared<Cache>()};
   ScopedReclaimHook reclaim_hook_;

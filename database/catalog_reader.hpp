@@ -41,6 +41,7 @@ class CatalogReader {
     return false;
   }
   virtual void BumpCatalogEpoch() noexcept {}
+  virtual void OnBulkInsertCommitted(std::string_view /*table_name*/) {}
 
   virtual StatusOr<bool> TableExists(TransactionContext& context,
                                      std::string_view name) {

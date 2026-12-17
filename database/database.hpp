@@ -206,6 +206,7 @@ class Database final : public CatalogReader {
   Status CompactAllTablesToTlcs();
   bool AutoCompactTableForAnalyze(TransactionContext& ctx,
                                   std::string_view schema_name);
+  void OnBulkInsertCommitted(std::string_view table_name) override;
 
   Status TryDeleteAll();
   void DeleteAll();
