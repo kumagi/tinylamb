@@ -321,13 +321,15 @@ TEST_F(HashSemiReductionSqlTest, OrderedLimitSurvivesRuntimeMemoryPressure) {
 TEST_F(HashSemiReductionSqlTest, ProfitableShapeEngagesTheReduction) {
   const std::string plan =
       Explain("SELECT p.v FROM probe p WHERE p.k IN (SELECT k FROM build)");
-  EXPECT_NE(plan.find("SemiReduction"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("probe_key_domain"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("PartitionedHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("RuntimeFilter type=exact_set keys=3"), std::string::npos)
+      << plan;
   // The build side is 200 rows over 200 distinct keys; the probe side carries
-  // keys 1, 2 and 300, so 198 build rows can never join.
-  EXPECT_NE(plan.find("build_rows=200"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("build_rows_kept=2"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("build_rows_pruned=198"), std::string::npos) << plan;
+  // keys 1, 2 and 300, so 198 rows can never join.
+  EXPECT_NE(plan.find("probe_rows_rejected=198"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("Stage 0 (HashBuild): FullScan: probe"),
+            std::string::npos)
+      << plan;
 }
 
 TEST_F(HashSemiReductionSqlTest, UnprofitableShapeKeepsThePlainSemiJoin) {
@@ -357,11 +359,11 @@ TEST_F(HashSemiReductionSqlTest, DuplicateBuildKeysAreDedupedNotCountedTwice) {
   EXPECT_EQ(Text(rows), (std::vector<std::string>{"10", "11", "20"}));
   const std::string plan =
       Explain("SELECT p.v FROM probe p WHERE p.k IN (SELECT k FROM build_dup)");
-  EXPECT_NE(plan.find("SemiReduction"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("build_rows=600"), std::string::npos) << plan;
-  // key 1 appears 3x and key 2 3x: two survivors and four duplicates.
-  EXPECT_NE(plan.find("build_rows_kept=2"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("duplicate_keys_pruned=4"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("HashDistinct"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("PartitionedHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("RuntimeFilter type=exact_set keys=3"), std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("probe_rows_rejected=198"), std::string::npos) << plan;
 }
 
 TEST_F(HashSemiReductionSqlTest, AntiJoinKeepsTheThreeValuedNotInRules) {
@@ -466,10 +468,9 @@ TEST_F(HashSemiReductionSqlTest, UniqueIntegerProbeKeyReducesToItsOwnRows) {
   EXPECT_EQ(Text(rows), (std::vector<std::string>{"0", "3", "6", "9"}));
   const std::string plan =
       Explain("SELECT u.v FROM uniq u WHERE u.k IN (SELECT k FROM build)");
-  EXPECT_NE(plan.find("SemiReduction"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("probe_keys=4"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("build_rows_kept=4"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("build_rows_pruned=196"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("LateMaterializationJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("HashDistinct"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("Actual Rows: 4"), std::string::npos) << plan;
 }
 
 TEST_F(HashSemiReductionSqlTest, OuterJoinsNeverReduce) {
@@ -513,7 +514,9 @@ TEST_F(HashSemiReductionSqlTest,
   // The filter lives in a Selection BELOW the semi join, so it is never traded
   // away for the reduction.
   EXPECT_NE(plan.find("pad"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("SemiReduction"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("PartitionedHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("RuntimeFilter type=exact_set keys=3"), std::string::npos)
+      << plan;
   std::vector<Row> rows;
   ASSERT_SUCCESS(Run(sql, &rows));
   EXPECT_EQ(Text(rows), (std::vector<std::string>{"10", "11", "20"}));
@@ -575,16 +578,15 @@ TEST_F(HashSemiReductionSqlTest, LargeSemiAndAntiJoinKeepTheirCounts) {
 }
 
 TEST_F(HashSemiReductionSqlTest, ExplainShowsTheRuntimeReductionCounters) {
-  // EXPLAIN ANALYZE renders the executor tree, so the reduction's own line --
-  // its status and its counters -- is what a plan capture can assert on.
+  // EXPLAIN ANALYZE renders the executor tree, so the runtime filter and join
+  // counters are what a plan capture can assert on.
   const std::string plan =
       Explain("SELECT p.v FROM probe p WHERE p.k IN (SELECT k FROM build)");
-  EXPECT_NE(plan.find("SemiHashJoin"), std::string::npos) << plan;
-  EXPECT_NE(
-      plan.find("SemiReduction probe_key_domain probe_keys=3"),  // 1, 2, 300
-      std::string::npos)
+  EXPECT_NE(plan.find("PartitionedHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("RuntimeFilter type=exact_set keys=3"),  // 1, 2, 300
+            std::string::npos)
       << plan;
-  EXPECT_NE(plan.find("build_rows_pruned=198"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("probe_rows_rejected=198"), std::string::npos) << plan;
 }
 
 // ---------------------------------------------------------------------------

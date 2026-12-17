@@ -763,11 +763,10 @@ TEST_F(RelationalRegressionTest,
             std::vector<Row>(
                 {Row({Value(1), Value(expected_count), Value(expected_sum)})}));
   const auto profile = ExplainAnalyze(*rs_, query, /*force_relational=*/true);
-  const std::string field = "scan_output_rows=";
-  const size_t position = profile.find(field);
-  ASSERT_NE(position, std::string::npos) << profile;
-  const auto rows = std::stoull(profile.substr(position + field.size()));
-  EXPECT_LT(rows, 2500U) << profile;
+  EXPECT_NE(profile.find("runtime filter: exact_set keys=10"),
+            std::string::npos)
+      << profile;
+  EXPECT_NE(profile.find("RptTransferBuild"), std::string::npos) << profile;
 
   // The LEFT join keeps the ordered loading path. Its null-supplying side
   // must not seed a filter; the preserved region -> dimension -> fact chain
@@ -785,11 +784,11 @@ TEST_F(RelationalRegressionTest,
                                      Value(expected_sum), Value(0)})}));
     const auto ordered_profile =
         ExplainAnalyze(*rs_, ordered_query, /*force_relational=*/true);
-    const size_t ordered_position = ordered_profile.find(field);
-    ASSERT_NE(ordered_position, std::string::npos) << ordered_profile;
-    const auto ordered_rows =
-        std::stoull(ordered_profile.substr(ordered_position + field.size()));
-    EXPECT_LT(ordered_rows, 2500U) << ordered_profile;
+    EXPECT_NE(ordered_profile.find("runtime filter: exact_set"),
+              std::string::npos)
+        << ordered_profile;
+    EXPECT_NE(ordered_profile.find("RptTransferBuild"), std::string::npos)
+        << ordered_profile;
   }
 }
 

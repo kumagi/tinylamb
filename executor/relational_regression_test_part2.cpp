@@ -542,10 +542,9 @@ TEST_F(RelationalRegressionTest, SharedGroupedCteResolvesQualifiedGroupKeys) {
   EXPECT_EQ(RelationalRun(*rs_, sql), std::vector<Row>({Row({Value(40)})}));
   const std::string profile =
       ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-  const std::string field = "aggregate_input_rows=";
-  const auto at = profile.find(field);
-  ASSERT_NE(at, std::string::npos) << profile;
-  EXPECT_LE(std::stoull(profile.substr(at + field.size())), 41U) << profile;
+  EXPECT_NE(profile.find("SharedCteMaterialize"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("Aggregate input_rows=1 groups=1"), std::string::npos)
+      << profile;
 }
 
 TEST_F(RelationalRegressionTest, SharedGroupedCteWrapperKeepsDomainsAndLimits) {

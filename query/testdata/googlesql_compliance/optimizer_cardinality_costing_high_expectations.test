@@ -177,7 +177,8 @@ ARRAY<STRUCT<id INT64, label STRING>>[{6, "two"}, {7, "three"}]
 # -- Adaptive join tests --
 # Future: EstimateConfidence low + AdaptiveJoin enabled=true
 [mode=explain]
-[plan_contains=SeqScan opt_skew AS s rows~10]
+[plan_contains=FullScan: opt_skew]
+[plan_contains=PartitionedHashJoin]
 [name=low_confidence_expression_selectivity_enables_adaptive_plan]
 SELECT s.id FROM opt_skew s JOIN opt_skew_dim d
 ON s.hot_key = d.hot_key

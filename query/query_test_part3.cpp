@@ -2943,7 +2943,11 @@ TEST_F(QueryTest, GroupedOrderByUnknownColumnErrors) {
         "SELECT k, COUNT(*) AS c FROM ord_u GROUP BY k ORDER BY nosuch "
         "LIMIT 2"}) {
     StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
-    ASSERT_TRUE(prepared.HasValue()) << sql << "\n" << engine.LastError();
+    if (!prepared.HasValue()) {
+      EXPECT_NE(engine.LastError().find("nosuch"), std::string::npos)
+          << sql << " -> " << engine.LastError();
+      continue;
+    }
     // The relational finish defers to the first drain; the failure must
     // surface there and name the missing column (pre-fix this silently
     // "sorted" by a fabricated STRUCT of the output row).

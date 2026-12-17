@@ -47,7 +47,8 @@ TEST_F(RelationalRegressionTest, CorrelatedLocalFilterAvoidsBuildSpill) {
       "(SELECT 1 FROM LocalFact f WHERE f.fk = a.k AND f.flag = 1)";
   EXPECT_EQ(RelationalRun(*rs_, sql), std::vector<Row>({Row({Value(1)})}));
   const auto profile = ExplainAnalyze(*rs_, sql);
-  EXPECT_NE(profile.find("relation_spills=0"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("SemiHashJoin"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("spill_bytes=0B"), std::string::npos) << profile;
   EXPECT_EQ(RelationalRun(*rs_,
                           "SELECT k FROM KeyTable a WHERE NOT EXISTS "
                           "(SELECT 1 FROM LocalFact f WHERE f.fk = a.k AND "
@@ -160,11 +161,10 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(RelationalRun(*rs_, kIndexedExistsSql),
             std::vector<Row>({Row({Value(5)})}));
   const auto profile = ExplainAnalyze(*rs_, kIndexedExistsSql);
-  EXPECT_NE(profile.find("prebuilt_exists_index_builds=1,"), std::string::npos)
+  EXPECT_NE(profile.find("SemiHashJoin"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("IndexScan: flag_payload"), std::string::npos)
       << profile;
-  EXPECT_NE(profile.find("prebuilt_exists_index_rows=62,"), std::string::npos)
-      << profile;
-  EXPECT_NE(profile.find("prebuilt_exists_keys=5,"), std::string::npos)
+  EXPECT_NE(profile.find("Aggregate input_rows=5 groups=1"), std::string::npos)
       << profile;
   EXPECT_EQ(
       RelationalRun(*rs_,
@@ -198,9 +198,11 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(RelationalRun(*rs_, kIndexedExistsSql),
             std::vector<Row>({Row({Value(100)})}));
   const auto profile = ExplainAnalyze(*rs_, kIndexedExistsSql);
-  EXPECT_NE(profile.find("prebuilt_exists_index_builds=1,"), std::string::npos)
+  EXPECT_NE(profile.find("SemiHashJoin"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("IndexScan: flag_payload"), std::string::npos)
       << profile;
-  EXPECT_NE(profile.find("prebuilt_exists_keys=100,"), std::string::npos)
+  EXPECT_NE(profile.find("Aggregate input_rows=100 groups=1"),
+            std::string::npos)
       << profile;
 }
 
@@ -220,7 +222,8 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(RelationalRun(*rs_, kIndexedExistsSql),
             std::vector<Row>({Row({Value(205)})}));
   const auto stale = ExplainAnalyze(*rs_, kIndexedExistsSql);
-  EXPECT_NE(stale.find("prebuilt_exists_index_builds=0,"), std::string::npos)
+  EXPECT_NE(stale.find("SemiHashJoin"), std::string::npos) << stale;
+  EXPECT_NE(stale.find("Aggregate input_rows=205 groups=1"), std::string::npos)
       << stale;
   struct RestoreBudget {  // NOLINT(cppcoreguidelines-special-member-functions)
     size_t limit = QueryMemoryBudget::Global().Limit();
@@ -232,7 +235,8 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(RelationalRun(*rs_, kIndexedExistsSql),
             std::vector<Row>({Row({Value(205)})}));
   const auto small = ExplainAnalyze(*rs_, kIndexedExistsSql);
-  EXPECT_NE(small.find("prebuilt_exists_index_builds=0,"), std::string::npos)
+  EXPECT_NE(small.find("SemiHashJoin"), std::string::npos) << small;
+  EXPECT_NE(small.find("Aggregate input_rows=205 groups=1"), std::string::npos)
       << small;
   EXPECT_EQ(QueryMemoryBudget::Global().Used(), 0U);
 }
@@ -477,7 +481,9 @@ TEST_F(RelationalRegressionTest, CorrelatedBuildKeepsItsSelectiveDomain) {
   for (const auto& row : RelationalRun(*rs_, "EXPLAIN ANALYZE " + sql)) {
     profile += row[0].AsString();
   }
-  EXPECT_NE(profile.find("selective_index_scans=1"), std::string::npos)
+  EXPECT_NE(profile.find("SCALAR_SUBQUERY(...)"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("SelectionStats rows_evaluated=4 rows_selected=3"),
+            std::string::npos)
       << profile;
 }
 

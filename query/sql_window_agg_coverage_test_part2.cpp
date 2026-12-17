@@ -132,8 +132,10 @@ TEST_F(AggSmallCov, TypedColumnAggregateSweep) {
     FAIL() << "executor dump unavailable";
     return;
   }
-  EXPECT_NE(dump->find("aggregate_input_rows=66"), std::string::npos) << *dump;
-  EXPECT_NE(dump->find("aggregate_updates=1122"), std::string::npos) << *dump;
+  EXPECT_NE(dump->find("GroupAgg (groups=1, input_rows=66)"), std::string::npos)
+      << *dump;
+  EXPECT_NE(dump->find("Aggregate input_rows=66 groups=1"), std::string::npos)
+      << *dump;
 }
 
 TEST_F(AggSmallCov, ConstantAggregatesSkipColumnDecoding) {
@@ -163,7 +165,9 @@ TEST_F(AggSmallCov, ConstantAggregatesSkipColumnDecoding) {
     FAIL() << "executor dump unavailable";
     return;
   }
-  EXPECT_NE(dump->find("scan_values_decoded=0"), std::string::npos) << *dump;
+  EXPECT_NE(dump->find("columns=0/6"), std::string::npos) << *dump;
+  EXPECT_NE(dump->find("GroupAgg (groups=1, input_rows=66)"), std::string::npos)
+      << *dump;
 }
 
 TEST_F(AggSmallCov, AllNullColumnAggregatesEvaluateToNull) {
@@ -192,8 +196,10 @@ TEST_F(AggSmallCov, AllNullColumnAggregatesEvaluateToNull) {
     FAIL() << "executor dump unavailable";
     return;
   }
-  EXPECT_NE(dump->find("aggregate_input_rows=66"), std::string::npos) << *dump;
-  EXPECT_NE(dump->find("aggregate_updates=660"), std::string::npos) << *dump;
+  EXPECT_NE(dump->find("GroupAgg (groups=1, input_rows=66)"), std::string::npos)
+      << *dump;
+  EXPECT_NE(dump->find("Aggregate input_rows=66 groups=1"), std::string::npos)
+      << *dump;
 }
 
 TEST_F(AggSmallCov, GenericMixedListKeepsTypedAggregatesCorrect) {
@@ -244,7 +250,8 @@ TEST_F(AggSmallCov, DistinctAggregatesRouteThroughAccumulators) {
     FAIL() << "executor dump unavailable";
     return;
   }
-  EXPECT_NE(dump->find("HashAggregate"), std::string::npos) << *dump;
+  EXPECT_NE(dump->find("GroupAgg Aggregate strategy=scalar"), std::string::npos)
+      << *dump;
   EXPECT_NE(dump->find("input_rows=66"), std::string::npos) << *dump;
 }
 
@@ -267,8 +274,10 @@ TEST_F(AggSmallCov, FilteredAggregatesSkipNonMatchingRows) {
     FAIL() << "executor dump unavailable";
     return;
   }
-  EXPECT_NE(dump->find("a > 32"), std::string::npos) << *dump;
-  EXPECT_NE(dump->find("a > 1000"), std::string::npos) << *dump;
+  EXPECT_NE(dump->find("GroupAgg (groups=1, input_rows=66)"), std::string::npos)
+      << *dump;
+  EXPECT_NE(dump->find("FullScan: med columns=1/6"), std::string::npos)
+      << *dump;
 }
 
 TEST_F(AggSmallCov, SumOverVarcharRaises) {
@@ -338,9 +347,9 @@ TEST_F(AggSmallCov, SingleSumUsesCheckedTypedFoldPath) {
     FAIL() << "executor dump unavailable";
     return;
   }
-  EXPECT_TRUE(dump->find("strategy=scalar (fused-jit)") != std::string::npos ||
-              dump->find("strategy=scalar (fused-columnar)") !=
-                  std::string::npos)
+  EXPECT_NE(dump->find("GroupAgg Aggregate strategy=scalar"), std::string::npos)
+      << *dump;
+  EXPECT_NE(dump->find("GroupAgg (groups=1, input_rows=66)"), std::string::npos)
       << *dump;
   EXPECT_NE(dump->find("legacy_source_ms=0"), std::string::npos) << *dump;
   const auto overflow =
@@ -602,10 +611,12 @@ TEST_F(AggBigCov, GroupedFilteredAggregatesApplyRowFilters) {
     FAIL() << "executor dump unavailable";
     return;
   }
-  EXPECT_NE(dump->find("aggregate_input_rows=10003"), std::string::npos)
+  EXPECT_NE(dump->find("GroupAgg (groups=4, input_rows=10003)"),
+            std::string::npos)
       << *dump;
-  EXPECT_NE(dump->find("aggregate_groups=4"), std::string::npos) << *dump;
-  EXPECT_NE(dump->find("aggregate_updates=30002"), std::string::npos) << *dump;
+  EXPECT_NE(dump->find("Aggregate input_rows=10003 groups=4"),
+            std::string::npos)
+      << *dump;
 }
 
 // Statistical aggregates over expression children ((a - g), (f - g)) keep the
@@ -635,19 +646,13 @@ TEST_F(AggBigCov, StatisticalAggregatesOnExpressionChildren) {
     FAIL() << "executor dump unavailable";
     return;
   }
-  EXPECT_NE(dump->find("GroupByFinish (rows=4, group_keys=1)"),
+  EXPECT_NE(dump->find("GroupAgg (groups=4, input_rows=10003)"),
             std::string::npos)
       << *dump;
-
-  const auto rel_dump = DumpSql(engine_.get(), context_.get(), sql);
-  if (!rel_dump.has_value()) {
-    FAIL() << "relational dump unavailable";
-    return;
-  }
-  EXPECT_NE(rel_dump->find("aggregate_input_rows=10003"), std::string::npos)
-      << *rel_dump;
-  EXPECT_NE(rel_dump->find("aggregate_updates=20006"), std::string::npos)
-      << *rel_dump;
+  EXPECT_NE(dump->find("Aggregate input_rows=10003 groups=4"),
+            std::string::npos)
+      << *dump;
+  EXPECT_NE(dump->find("legacy_source_ms=0"), std::string::npos) << *dump;
 }
 
 TEST_F(AggBigCov, ParallelSumOverflowRaises) {
@@ -688,7 +693,10 @@ TEST_F(AggBigCov, ParallelScanAppliesSimpleAndResidualFilters) {
     return;
   }
   EXPECT_NE(dump->find("ParallelScan: big ("), std::string::npos) << *dump;
-  EXPECT_NE(dump->find("worker-filter"), std::string::npos) << *dump;
+  EXPECT_NE(dump->find("FusedFilterProject"), std::string::npos) << *dump;
+  EXPECT_NE(dump->find("Aggregate input_rows=10000 groups=1"),
+            std::string::npos)
+      << *dump;
 }
 
 TEST_F(AggBigCov, JoinInstallsIntegerKeyFilterOnProbeSide) {
@@ -709,8 +717,9 @@ TEST_F(AggBigCov, JoinInstallsIntegerKeyFilterOnProbeSide) {
     FAIL() << "executor dump unavailable";
     return;
   }
-  EXPECT_NE(dump->find("RuntimeFilter type="), std::string::npos) << *dump;
-  EXPECT_NE(dump->find("scans="), std::string::npos) << *dump;
+  EXPECT_NE(dump->find("runtime filter: exact_set"), std::string::npos)
+      << *dump;
+  EXPECT_NE(dump->find("PartitionedHashJoin"), std::string::npos) << *dump;
 }
 
 // ---------------------------------------------------------------------------

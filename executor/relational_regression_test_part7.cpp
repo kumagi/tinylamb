@@ -79,10 +79,9 @@ TEST_F(RelationalRegressionTest,
               std::vector<Row>(
                   {Row({Value(expected_count), Value(expected_matched)})}));
     const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-    const std::string field = "scan_output_rows=";
-    const auto position = profile.find(field);
-    ASSERT_NE(position, std::string::npos) << profile;
-    EXPECT_LT(std::stoull(profile.substr(position + field.size())), 100000U)
+    EXPECT_NE(profile.find("runtime filter: bloom+min_max"), std::string::npos)
+        << profile;
+    EXPECT_NE(profile.find("Aggregate input_rows="), std::string::npos)
         << profile;
   }
 }

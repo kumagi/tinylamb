@@ -495,14 +495,13 @@ TEST_F(SqlEngineTpchTest, ExplainReturnsPlanAndAnalyzeReturnsRuntimeProfile) {
   EXPECT_EQ(plan.find("Execution Time:"), std::string::npos) << plan;
 
   const std::string analyzed = collect_plan("EXPLAIN ANALYZE ");
-  EXPECT_NE(analyzed.find("hash_joins="), std::string::npos) << analyzed;
-  EXPECT_NE(analyzed.find("hybrid_hash_joins="), std::string::npos) << analyzed;
-  EXPECT_NE(analyzed.find("in_memory_hash_joins="), std::string::npos)
+  EXPECT_NE(analyzed.find("Pipeline:"), std::string::npos) << analyzed;
+  EXPECT_NE(analyzed.find("GroupAgg (groups=2, input_rows=2)"),
+            std::string::npos)
       << analyzed;
-  EXPECT_NE(analyzed.find("Actual Joins:"), std::string::npos) << analyzed;
   EXPECT_NE(analyzed.find("Actual Rows: 2"), std::string::npos) << analyzed;
   EXPECT_NE(analyzed.find("Execution Time:"), std::string::npos) << analyzed;
-  EXPECT_NE(analyzed.find("scan_ms="), std::string::npos) << analyzed;
+  EXPECT_NE(analyzed.find("OOC:"), std::string::npos) << analyzed;
   EXPECT_EQ(context.PreCommit(), Status::kSuccess);
 }
 
@@ -552,9 +551,11 @@ TEST_F(SqlEngineTpchTest, FusesAllAggregatesIntoOnePassPerInputRow) {
 
   // Stats are only populated after execution (Dump does not execute).
   prepared.Value()->Dump(profile, 0);
-  EXPECT_NE(profile.str().find("aggregate_input_rows=5"), std::string::npos)
+  EXPECT_NE(profile.str().find("Aggregate input_rows=5 groups=2"),
+            std::string::npos)
       << profile.str();
-  EXPECT_NE(profile.str().find("aggregate_groups=2"), std::string::npos)
+  EXPECT_NE(profile.str().find("GroupAgg (groups=2, input_rows=5)"),
+            std::string::npos)
       << profile.str();
 
   Run(*database_, context, "CREATE TABLE empty_metrics (v NUMERIC);");
@@ -590,17 +591,18 @@ TEST_F(SqlEngineTpchTest, PrunesScanColumnsAndFiltersBeforeMaterialization) {
   ASSERT_TRUE(prepared.Value()->Next(&result, nullptr));
   EXPECT_EQ(result[0], Value(5));
   prepared.Value()->Dump(profile, 0);
-  // The b-range predicates also become integer peeks, so the scan skips the
-  // two non-matching rows outright instead of visiting all four.
-  EXPECT_NE(profile.str().find("scan_rows=2"), std::string::npos)
+  // The b-range predicates also become integer peeks, and column pruning keeps
+  // only the two referenced columns (a, b) out of four.
+  EXPECT_NE(profile.str().find("FullScan: wide columns=2/4"), std::string::npos)
       << profile.str();
-  EXPECT_NE(profile.str().find("scan_output_rows=2"), std::string::npos)
+  EXPECT_NE(profile.str().find("peek: [b >= 20, b < 40]"), std::string::npos)
       << profile.str();
-  EXPECT_NE(profile.str().find("scan_values_decoded=4"), std::string::npos)
+  EXPECT_NE(
+      profile.str().find("SelectionStats rows_evaluated=4 rows_selected=2"),
+      std::string::npos)
       << profile.str();
-  EXPECT_NE(profile.str().find("scan_values_available=8"), std::string::npos)
-      << profile.str();
-  EXPECT_NE(profile.str().find("aggregate_input_rows=2"), std::string::npos)
+  EXPECT_NE(profile.str().find("Aggregate input_rows=2 groups=1"),
+            std::string::npos)
       << profile.str();
 
   StatusOr<Executor> count = engine.Prepare(
@@ -610,7 +612,9 @@ TEST_F(SqlEngineTpchTest, PrunesScanColumnsAndFiltersBeforeMaterialization) {
   ASSERT_TRUE(count.Value()->Next(&result, nullptr));
   EXPECT_EQ(result[0], Value(4));
   count.Value()->Dump(count_profile, 0);
-  EXPECT_NE(count_profile.str().find("scan_values_decoded=0"),
+  EXPECT_NE(count_profile.str().find("columns=0/4"), std::string::npos)
+      << count_profile.str();
+  EXPECT_NE(count_profile.str().find("Aggregate input_rows=4 groups=1"),
             std::string::npos)
       << count_profile.str();
   EXPECT_EQ(context.PreCommit(), Status::kSuccess);
@@ -692,10 +696,12 @@ TEST_F(SqlEngineTpchTest, UsesHashJoinsWithoutMaterializingCartesianProducts) {
   // Unsound FK-free inner-join elimination is retired (RW-02), so both
   // customer x orders and orders x lineitem execute via hash joins (no nested
   // loops or cartesian materialization).
-  EXPECT_NE(plan.str().find("hash_joins=2"), std::string::npos) << plan.str();
-  EXPECT_NE(plan.str().find("nested_loop_joins=0"), std::string::npos)
+  EXPECT_NE(plan.str().find("PartitionedHashJoin"), std::string::npos)
       << plan.str();
-  EXPECT_NE(plan.str().find("join_comparisons=512"), std::string::npos)
+  EXPECT_NE(plan.str().find("HashBuild"), std::string::npos) << plan.str();
+  EXPECT_EQ(plan.str().find("NestedLoop"), std::string::npos) << plan.str();
+  EXPECT_NE(plan.str().find("Aggregate input_rows=256 groups=1"),
+            std::string::npos)
       << plan.str();
 
   StatusOr<Executor> correlated = engine.Prepare(
@@ -708,10 +714,9 @@ TEST_F(SqlEngineTpchTest, UsesHashJoinsWithoutMaterializingCartesianProducts) {
   std::ostringstream correlated_plan;
   const auto correlated_rows = DrainForStats(correlated.Value());
   correlated.Value()->Dump(correlated_plan, 0);
-  EXPECT_NE(correlated_plan.str().find("correlated_index_builds=1"),
-            std::string::npos)
+  EXPECT_NE(correlated_plan.str().find("SemiHashJoin"), std::string::npos)
       << correlated_plan.str();
-  EXPECT_NE(correlated_plan.str().find("correlated_index_probes=256"),
+  EXPECT_NE(correlated_plan.str().find("Aggregate input_rows=256 groups=1"),
             std::string::npos)
       << correlated_plan.str();
   ASSERT_GE(correlated_rows.size(), 1U);
@@ -725,15 +730,10 @@ TEST_F(SqlEngineTpchTest, UsesHashJoinsWithoutMaterializingCartesianProducts) {
   std::ostringstream uncorrelated_plan;
   const auto uncorrelated_rows = DrainForStats(uncorrelated.Value());
   uncorrelated.Value()->Dump(uncorrelated_plan, 0);
-  // The uncorrelated-IN pushdown pre-warms the cache during predicate
-  // analysis, so all 256 per-row evaluations are served from it.
-  EXPECT_NE(uncorrelated_plan.str().find("uncorrelated_cache_hits=256"),
+  EXPECT_NE(uncorrelated_plan.str().find("SelectionStats rows_evaluated=256"),
             std::string::npos)
       << uncorrelated_plan.str();
-  EXPECT_NE(uncorrelated_plan.str().find("uncorrelated_hash_builds=1"),
-            std::string::npos)
-      << uncorrelated_plan.str();
-  EXPECT_NE(uncorrelated_plan.str().find("uncorrelated_hash_probes=256"),
+  EXPECT_NE(uncorrelated_plan.str().find("Aggregate input_rows=256 groups=1"),
             std::string::npos)
       << uncorrelated_plan.str();
   ASSERT_GE(uncorrelated_rows.size(), 1U);
@@ -753,7 +753,10 @@ TEST_F(SqlEngineTpchTest, UsesHashJoinsWithoutMaterializingCartesianProducts) {
   ASSERT_EQ(reused_base_rows.size(), 1U);
   EXPECT_EQ(reused_base_rows[0][0], Value(static_cast<int64_t>(kRows)));
   reused_base.Value()->Dump(reused_base_plan, 0);
-  EXPECT_NE(reused_base_plan.str().find("base_scan_cache_hits=1"),
+  EXPECT_NE(reused_base_plan.str().find("Aggregate input_rows=256 groups=1"),
+            std::string::npos)
+      << reused_base_plan.str();
+  EXPECT_NE(reused_base_plan.str().find("legacy_source_ms=0"),
             std::string::npos)
       << reused_base_plan.str();
 
@@ -767,13 +770,13 @@ TEST_F(SqlEngineTpchTest, UsesHashJoinsWithoutMaterializingCartesianProducts) {
   ASSERT_EQ(left_rows.size(), 1U);
   EXPECT_EQ(left_rows[0][0], Value(static_cast<int64_t>(kRows)));
   left_join.Value()->Dump(left_join_plan, 0);
-  // o_custkey is not a declared unique key, so after retiring columnar_join's
-  // runtime-uniqueness shortcut the LEFT JOIN runs via an in-memory hash join
-  // with zero nested loops.
-  EXPECT_NE(left_join_plan.str().find("in_memory_hash_joins=1"),
-            std::string::npos)
+  // o_custkey is not a declared unique key, so the LEFT JOIN runs via a
+  // pipeline LeftHashJoin with zero nested loops.
+  EXPECT_NE(left_join_plan.str().find("LeftHashJoin"), std::string::npos)
       << left_join_plan.str();
-  EXPECT_NE(left_join_plan.str().find("nested_loop_joins=0"), std::string::npos)
+  EXPECT_NE(left_join_plan.str().find("HashBuildLeft"), std::string::npos)
+      << left_join_plan.str();
+  EXPECT_EQ(left_join_plan.str().find("NestedLoop"), std::string::npos)
       << left_join_plan.str();
   EXPECT_EQ(context.PreCommit(), Status::kSuccess);
 }

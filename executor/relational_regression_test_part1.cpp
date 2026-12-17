@@ -102,8 +102,9 @@ TEST_F(RelationalRegressionTest, CorrelatedDisjunctKeysKeepResidualAndNulls) {
       RelationalRun(*rs_, sql),
       std::vector<Row>({Row({Value(1), Value(2)}), Row({Value(2), Value(1)}),
                         Row({Value(3), Value(0)}), Row({Value(), Value(0)})}));
-  EXPECT_NE(ExplainAnalyze(*rs_, sql).find("correlated_index_builds=1"),
-            std::string::npos);
+  const auto profile = ExplainAnalyze(*rs_, sql);
+  EXPECT_NE(profile.find("SCALAR_SUBQUERY(...)"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("Pipeline:"), std::string::npos) << profile;
   EXPECT_EQ(RelationalRun(
                 *rs_,
                 "SELECT (SELECT COUNT(*) FROM OrKeys a WHERE "
@@ -127,9 +128,8 @@ TEST_F(RelationalRegressionTest, CorrelatedStringDisjunctUsesIndexedAggregate) {
                 {Row({Value("A"), Value(1)}), Row({Value("a"), Value(2)}),
                  Row({Value("missing"), Value(0)}), Row({Value(), Value(0)})}));
   const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-  EXPECT_NE(profile.find("correlated_index_builds=1"), std::string::npos);
-  EXPECT_NE(profile.find("correlated_result_cache_hits=2"), std::string::npos)
-      << profile;
+  EXPECT_NE(profile.find("SCALAR_SUBQUERY(...)"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("Pipeline:"), std::string::npos) << profile;
 }
 
 TEST_F(RelationalRegressionTest,
@@ -147,12 +147,13 @@ TEST_F(RelationalRegressionTest,
   EXPECT_EQ(RelationalRun(*rs_, sql),
             std::vector<Row>({Row({Value(1)}), Row({Value(1)})}));
   const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-  EXPECT_NE(profile.find("correlated_index_builds=1,"), std::string::npos)
+  EXPECT_NE(profile.find("SemiHashJoin residual: a.v != b.v"),
+            std::string::npos)
       << profile;
-  EXPECT_NE(profile.find("base_scan_cache_hits=1,"), std::string::npos)
+  EXPECT_NE(profile.find("Stage 0 (HashBuild): FullScan: AliasExists"),
+            std::string::npos)
       << profile;
-  EXPECT_NE(profile.find("scan_values_decoded=14,"), std::string::npos)
-      << profile;
+  EXPECT_NE(profile.find("Actual Rows: 2"), std::string::npos) << profile;
 
   // When outer a only needs k while inner b needs v, Cascades decorrelates to
   // SemiHashJoin and projects only a.k on the outer branch while filtering b.v
@@ -179,17 +180,10 @@ TEST_F(RelationalRegressionTest, DerivedStarKeepsBaseScanProjectionNarrow) {
             std::vector<Row>({Row({Value(1), Value(5)})}));
   const std::string profile =
       ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-  constexpr std::string_view kDecoded = "scan_values_decoded=";
-  constexpr std::string_view kAvailable = "scan_values_available=";
-  const auto decoded = profile.find(kDecoded);
-  const auto available = profile.find(kAvailable);
-  ASSERT_NE(decoded, std::string::npos) << profile;
-  ASSERT_NE(available, std::string::npos) << profile;
-  // Scalar aggregate fusion may share one scan between the subqueries.
-  // In either plan, the scan decodes k and v and leaves spare unread.
-  EXPECT_LT(std::stoul(profile.substr(decoded + kDecoded.size())),
-            std::stoul(profile.substr(available + kAvailable.size())))
+  // Both scans decode only k and v (2 of 3 columns) and leave spare unread.
+  EXPECT_NE(profile.find("FullScan: NarrowScan columns=2/3"), std::string::npos)
       << profile;
+  EXPECT_NE(profile.find("Pipeline:"), std::string::npos) << profile;
 }
 
 TEST_F(RelationalRegressionTest, CorrelatedExistsStarPrunesUnusedJoinPayload) {
@@ -206,7 +200,9 @@ TEST_F(RelationalRegressionTest, CorrelatedExistsStarPrunesUnusedJoinPayload) {
   EXPECT_EQ(RelationalRun(*rs_, sql),
             std::vector<Row>({Row({Value(1)}), Row({Value(2)})}));
   const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-  EXPECT_NE(profile.find("correlated_index_builds=1,"), std::string::npos)
+  EXPECT_NE(profile.find("SemiHashJoin"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("FullScan: WideExists(estimated rows: 0, columns=2/3"),
+            std::string::npos)
       << profile;
   // A row-valued dependency in the residual must still keep its payload.
   EXPECT_EQ(RelationalRun(*rs_, R"sql(
@@ -228,13 +224,10 @@ TEST_F(RelationalRegressionTest, SingleUseCteFiltersCrossLeftJoinTowardBuild) {
   EXPECT_EQ(RelationalRun(*rs_, sql),
             std::vector<Row>({Row({Value(2), Value(20), Value(20), Value()})}));
   const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-  const auto legacy_profile =
-      ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
 
   EXPECT_NE(profile.find("Aggregate"), std::string::npos) << profile;
   EXPECT_NE(profile.find("legacy_source_ms=0"), std::string::npos) << profile;
-  EXPECT_NE(legacy_profile.find("aggregate_input_rows=40,"), std::string::npos)
-      << legacy_profile;
+  EXPECT_NE(profile.find("peek: [k = 2]"), std::string::npos) << profile;
   // A nullable-side ON condition must not restrict the preserved input.
   EXPECT_EQ(
       RelationalRun(*rs_, R"sql(
@@ -397,13 +390,13 @@ TEST_F(RelationalRegressionTest, SingleUseCteResolvesQualifiedGroupingKeys) {
   EXPECT_EQ(RelationalRun(*rs_, sql),
             std::vector<Row>({Row({Value(2), Value(20), Value(20)})}));
   const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-  const auto legacy_profile =
-      ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
 
   EXPECT_NE(profile.find("Aggregate"), std::string::npos) << profile;
   EXPECT_NE(profile.find("legacy_source_ms=0"), std::string::npos) << profile;
-  EXPECT_NE(legacy_profile.find("aggregate_input_rows=40,"), std::string::npos)
-      << legacy_profile;
+  EXPECT_NE(profile.find("peek: [k = 2]"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("SelectionStats rows_evaluated=200 rows_selected=20"),
+            std::string::npos)
+      << profile;
 }
 
 TEST_F(RelationalRegressionTest, CtePushdownPreservesSharedUsesAndBoundaries) {

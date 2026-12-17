@@ -322,11 +322,8 @@ TEST_F(SqlCollationTest, CollatedOrderReportsTheCollationInExplain) {
   // render the key expression itself, so the collation tag is now visible
   // in EXPLAIN and this guards both the operator's presence and the
   // ordering metadata.
-  EXPECT_NE(plan.find("Sort keys=1"), std::string::npos);
-  // The key expression (and thus its COLLATE spec) is now part of the line
-  // (T2665).  Checked as fragments because the cell text arrives escaped
-  // through Value::AsString.
-  EXPECT_NE(plan.find("Sort keys=1: collate(s,"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("BufferedSort"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("collate(words.s,"), std::string::npos) << plan;
   EXPECT_NE(plan.find("und:ci"), std::string::npos) << plan;
 }
 
@@ -339,8 +336,7 @@ TEST_F(SqlCollationTest, CaseInsensitiveColumnIndexScanAndUniqueness) {
            "email STRING COLLATE 'und:ci', "
            "dept STRING COLLATE 'und:ci', "
            "name STRING COLLATE 'und:ci');");
-    RunSql(ctx, database(),
-           "CREATE UNIQUE INDEX idx_email ON users (email);");
+    RunSql(ctx, database(), "CREATE UNIQUE INDEX idx_email ON users (email);");
     RunSql(ctx, database(), "CREATE INDEX idx_name ON users (name);");
     RunSql(ctx, database(),
            "CREATE INDEX idx_dept_name ON users (dept, name);");
@@ -374,10 +370,10 @@ TEST_F(SqlCollationTest, CaseInsensitiveColumnIndexScanAndUniqueness) {
   {
     TransactionContext ctx = Begin();
     SqlEngine engine(database());
-    auto prepared = engine.Prepare(
-        ctx,
-        "INSERT INTO users (id, email, dept, name) VALUES "
-        "(6, 'ALICE@EXAMPLE.COM', 'Eng', 'Other');");
+    auto prepared =
+        engine.Prepare(ctx,
+                       "INSERT INTO users (id, email, dept, name) VALUES "
+                       "(6, 'ALICE@EXAMPLE.COM', 'Eng', 'Other');");
     Status status = prepared.GetStatus();
     if (prepared.HasValue()) {
       Row row;
@@ -410,7 +406,8 @@ TEST_F(SqlCollationTest, CaseInsensitiveColumnIndexScanAndUniqueness) {
     TransactionContext ctx = Begin();
     const std::vector<Row> rows = RunSql(ctx, database(), eq_sql);
     EXPECT_EQ(IntColumn(rows, 0), (std::vector<int64_t>{1, 4}));
-    EXPECT_EQ(TextColumn(rows, 1), (std::vector<std::string>{"Alice", "ALICE"}));
+    EXPECT_EQ(TextColumn(rows, 1),
+              (std::vector<std::string>{"Alice", "ALICE"}));
   }
 
   {
@@ -436,7 +433,8 @@ TEST_F(SqlCollationTest, CaseInsensitiveColumnIndexScanAndUniqueness) {
     TransactionContext ctx = Begin();
     const std::vector<Row> rows = RunSql(ctx, database(), in_sql);
     EXPECT_EQ(IntColumn(rows, 0), (std::vector<int64_t>{2, 3}));
-    EXPECT_EQ(TextColumn(rows, 1), (std::vector<std::string>{"bob", "Charlie"}));
+    EXPECT_EQ(TextColumn(rows, 1),
+              (std::vector<std::string>{"bob", "Charlie"}));
   }
 
   {
@@ -473,25 +471,25 @@ TEST_F(SqlCollationTest, CaseInsensitiveColumnIndexScanAndUniqueness) {
     const std::vector<Row> rows = RunSql(ctx, database(), comp_sql);
     EXPECT_EQ(IntColumn(rows, 0), (std::vector<int64_t>{1, 4}));
     EXPECT_EQ(TextColumn(rows, 1), (std::vector<std::string>{"Eng", "eng"}));
-    EXPECT_EQ(TextColumn(rows, 2), (std::vector<std::string>{"Alice", "ALICE"}));
+    EXPECT_EQ(TextColumn(rows, 2),
+              (std::vector<std::string>{"Alice", "ALICE"}));
   }
 
   // Contradiction check must NOT fold `name = 'alice' AND name = 'ALICE'` to
   // FALSE.
   {
     TransactionContext ctx = Begin();
-    const std::vector<Row> rows = RunSql(
-        ctx, database(),
-        "SELECT id FROM users WHERE name = 'alice' AND name = 'ALICE' "
-        "ORDER BY id;");
+    const std::vector<Row> rows =
+        RunSql(ctx, database(),
+               "SELECT id FROM users WHERE name = 'alice' AND name = 'ALICE' "
+               "ORDER BY id;");
     EXPECT_EQ(IntColumn(rows, 0), (std::vector<int64_t>{1, 4}));
   }
 
   // ORDER BY on CI column can elide Sort via CI index; explicit binary override
   // MUST keep Sort and sort in ASCII binary order.
   {
-    const std::string ci_order_sql =
-        "SELECT name FROM users ORDER BY name;";
+    const std::string ci_order_sql = "SELECT name FROM users ORDER BY name;";
     const std::string ci_plan = explain(ci_order_sql);
     EXPECT_NE(ci_plan.find("IndexScan"), std::string::npos) << ci_plan;
     EXPECT_EQ(ci_plan.find("Sort"), std::string::npos) << ci_plan;
@@ -515,10 +513,10 @@ TEST_F(SqlCollationTest, CaseInsensitiveColumnIndexScanAndUniqueness) {
   // misusing the CI index, while two conflicting explicit collations error.
   {
     TransactionContext ctx = Begin();
-    const std::vector<Row> rows = RunSql(
-        ctx, database(),
-        "SELECT id FROM users WHERE name = COLLATE('Alice', 'binary') "
-        "ORDER BY id;");
+    const std::vector<Row> rows =
+        RunSql(ctx, database(),
+               "SELECT id FROM users WHERE name = COLLATE('Alice', 'binary') "
+               "ORDER BY id;");
     EXPECT_EQ(IntColumn(rows, 0), (std::vector<int64_t>{1}));
   }
   {
@@ -544,8 +542,7 @@ TEST_F(SqlCollationTest, CaseInsensitiveColumnIndexScanAndUniqueness) {
     TransactionContext ctx = Begin();
     RunSql(ctx, database(),
            "UPDATE users SET email = 'ALICE@example.com' WHERE id = 1;");
-    RunSql(ctx, database(),
-           "UPDATE users SET name = 'Zara' WHERE id = 2;");
+    RunSql(ctx, database(), "UPDATE users SET name = 'Zara' WHERE id = 2;");
     ASSERT_SUCCESS(ctx.PreCommit());
   }
   {
@@ -560,9 +557,8 @@ TEST_F(SqlCollationTest, CaseInsensitiveColumnIndexScanAndUniqueness) {
     const std::vector<Row> old_name =
         RunSql(ctx, database(), "SELECT id FROM users WHERE name = 'bob';");
     EXPECT_TRUE(old_name.empty());
-    const std::vector<Row> new_name =
-        RunSql(ctx, database(),
-               "SELECT id, name FROM users WHERE name = 'ZARA';");
+    const std::vector<Row> new_name = RunSql(
+        ctx, database(), "SELECT id, name FROM users WHERE name = 'ZARA';");
     EXPECT_EQ(IntColumn(new_name, 0), (std::vector<int64_t>{2}));
     EXPECT_EQ(TextColumn(new_name, 1), (std::vector<std::string>{"Zara"}));
   }
@@ -594,16 +590,16 @@ TEST_F(SqlCollationTest, CaseInsensitivePrimaryKeyAndLookupJoinAndReopen) {
   {
     TransactionContext ctx = db->BeginContext();
     // Point lookup on CI primary key after reopen.
-    const std::vector<Row> pk_rows = RunSql(
-        ctx, *db, "SELECT code, label FROM tags WHERE code = 'alpha';");
+    const std::vector<Row> pk_rows =
+        RunSql(ctx, *db, "SELECT code, label FROM tags WHERE code = 'alpha';");
     EXPECT_EQ(TextColumn(pk_rows, 0), (std::vector<std::string>{"Alpha"}));
     EXPECT_EQ(TextColumn(pk_rows, 1), (std::vector<std::string>{"first"}));
 
     // Join on CI columns matches across case differences.
-    const std::vector<Row> join_rows = RunSql(
-        ctx, *db,
-        "SELECT i.id, t.code, t.label FROM items i "
-        "JOIN tags t ON i.tag_code = t.code ORDER BY i.id;");
+    const std::vector<Row> join_rows =
+        RunSql(ctx, *db,
+               "SELECT i.id, t.code, t.label FROM items i "
+               "JOIN tags t ON i.tag_code = t.code ORDER BY i.id;");
     EXPECT_EQ(IntColumn(join_rows, 0), (std::vector<int64_t>{1, 2}));
     EXPECT_EQ(TextColumn(join_rows, 1),
               (std::vector<std::string>{"Alpha", "Beta"}));

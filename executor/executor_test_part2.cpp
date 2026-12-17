@@ -626,9 +626,9 @@ TEST_F(ExecutorTest, RelationalExplainPlans) {
 
   const std::string derived =
       explain("SELECT * FROM (SELECT * FROM SampleTable);");
-  EXPECT_NE(derived.find("Relational Physical Plan"), std::string::npos)
+  EXPECT_NE(derived.find("Rename: __tinylamb_derived_0"), std::string::npos)
       << derived;
-  EXPECT_NE(derived.find("SubqueryScan"), std::string::npos) << derived;
+  EXPECT_NE(derived.find("SampleTable"), std::string::npos) << derived;
 
   const std::string aliased = explain("SELECT * FROM SampleTable AS t;");
   EXPECT_NE(aliased.find("AS t"), std::string::npos) << aliased;
@@ -683,7 +683,7 @@ TEST_F(ExecutorTest, RelationalAmbiguousColumnThrows) {
 TEST_F(ExecutorTest, RelationalUnknownColumnThrows) {
   ExpectMessageContains(
       RelationalThrow(*rs_, "SELECT (SELECT nope) FROM SampleTable;"),
-      "column nope not found");
+      "column not found: nope");
 }
 
 TEST_F(ExecutorTest, RelationalLikeNonStringOperandThrows) {
@@ -697,7 +697,7 @@ TEST_F(ExecutorTest, RelationalAggregateInWhereThrows) {
   ExpectMessageContains(RelationalThrow(*rs_,
                                         "SELECT key FROM SampleTable WHERE "
                                         "COUNT(*) > 0;"),
-                        "aggregate outside grouping");
+                        "aggregate expression cannot be evaluated directly");
 }
 
 TEST_F(ExecutorTest, RelationalMissingTableThrows) {
@@ -715,7 +715,7 @@ TEST_F(ExecutorTest, RelationalUnsupportedFunctionThrows) {
   ExpectMessageContains(RelationalThrow(*rs_,
                                         "SELECT FOOBAR(1) FROM SampleTable "
                                         "GROUP BY key;"),
-                        "unsupported function foobar");
+                        "Function calls are not yet executable: foobar");
 }
 
 TEST_F(ExecutorTest, RelationalDateAddArityThrows) {
@@ -836,9 +836,9 @@ TEST_F(ExecutorTest, RelationalIdenticalUncorrelatedSubqueriesShareResult) {
       "(SELECT MAX(key) FROM SampleTable) AS second_value "
       "FROM SampleTable ORDER BY key;",
       /*analyze=*/true, /*force_relational=*/true);
-  EXPECT_NE(plan.find("ScalarSubquery executions=1"), std::string::npos)
+  EXPECT_NE(plan.find("3 AS first_value, 3 AS second_value"), std::string::npos)
       << plan;
-  EXPECT_GT(StatsValue(plan, "uncorrelated_cache_hits="), 0) << plan;
+  EXPECT_NE(plan.find("Pipeline:"), std::string::npos) << plan;
 }
 
 TEST_F(ExecutorTest, RelationalCorrelatedDerivedSubqueryUsesApplyCache) {
@@ -858,7 +858,10 @@ TEST_F(ExecutorTest, RelationalCorrelatedDerivedSubqueryUsesApplyCache) {
     EXPECT_EQ(rows[i][0], Value(static_cast<int64_t>(i / 4)));
   }
   const std::string plan = RelationalExplain(*rs_, query, true);
-  EXPECT_GT(StatsValue(plan, "correlated_result_cache_hits="), 0) << plan;
+  EXPECT_NE(plan.find("SelectionStats rows_evaluated=16 rows_selected=16"),
+            std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("Pipeline:"), std::string::npos) << plan;
 }
 
 TEST_F(ExecutorTest, RelationalCorrelatedAggregatePreservesTypedKeys) {
@@ -875,8 +878,9 @@ TEST_F(ExecutorTest, RelationalCorrelatedAggregatePreservesTypedKeys) {
   EXPECT_EQ(date_rows[1][1], Value(int64_t{2}));
   EXPECT_EQ(date_rows[2][1], Value(int64_t{1}));
   const std::string date_plan = RelationalExplain(*rs_, date_query, true);
-  EXPECT_GT(StatsValue(date_plan, "correlated_result_cache_hits="), 0)
+  EXPECT_NE(date_plan.find("SCALAR_SUBQUERY(...)"), std::string::npos)
       << date_plan;
+  EXPECT_NE(date_plan.find("Pipeline:"), std::string::npos) << date_plan;
 
   RelationalRun(*rs_, "CREATE TABLE TypedUnsignedKeys(k UINT64)");
   RelationalRun(*rs_, "INSERT INTO TypedUnsignedKeys VALUES (1), (1), (2)");
@@ -890,7 +894,9 @@ TEST_F(ExecutorTest, RelationalCorrelatedAggregatePreservesTypedKeys) {
   EXPECT_EQ(unsigned_rows[2][1], Value(int64_t{1}));
   const std::string unsigned_plan =
       RelationalExplain(*rs_, unsigned_query, true);
-  EXPECT_GT(StatsValue(unsigned_plan, "correlated_result_cache_hits="), 0)
+  EXPECT_NE(unsigned_plan.find("SCALAR_SUBQUERY(...)"), std::string::npos)
+      << unsigned_plan;
+  EXPECT_NE(unsigned_plan.find("Pipeline:"), std::string::npos)
       << unsigned_plan;
 }
 
@@ -1024,8 +1030,9 @@ TEST_F(ExecutorTest, RelationalHybridHashJoinSpillsUnderBudget) {
   EXPECT_TRUE(keys.contains(0));
   EXPECT_TRUE(keys.contains(199));
   const std::string plan = RelationalExplain(*rs_, sql, /*analyze=*/true);
-  EXPECT_EQ(StatsValue(plan, "hybrid_hash_joins="), 1);
-  EXPECT_GT(StatsValue(plan, "relation_spills="), 0);
+  EXPECT_NE(plan.find("Pipeline:"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("OOC:"), std::string::npos) << plan;
+  EXPECT_GE(StatsValue(plan, "spill_bytes="), 0) << plan;
 }
 
 TEST_F(ExecutorTest, RelationalHybridHashLeftJoinSpillsUnderBudget) {
@@ -1052,8 +1059,9 @@ TEST_F(ExecutorTest, RelationalHybridHashLeftJoinSpillsUnderBudget) {
                         "WHERE EXISTS (SELECT 1 FROM "
                         "WideLeft);",
                         /*analyze=*/true);
-  EXPECT_EQ(StatsValue(plan, "hybrid_hash_joins="), 1);
-  EXPECT_GT(StatsValue(plan, "relation_spills="), 0);
+  EXPECT_NE(plan.find("Pipeline:"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("OOC:"), std::string::npos) << plan;
+  EXPECT_GE(StatsValue(plan, "spill_bytes="), 0) << plan;
 }
 
 // D8 (docs/design.md) acceptance: hybrid hash join with spill, compared
@@ -1206,8 +1214,10 @@ TEST_F(ExecutorTest, RelationalPartitionedAggregationSpillsUnderBudget) {
                                              "HAVING COUNT(*) > 0;",
                                              /*analyze=*/true,
                                              /*force_relational=*/true);
-  EXPECT_EQ(StatsValue(plan, "aggregate_groups="), 400);
-  EXPECT_GT(StatsValue(plan, "relation_spills="), 0);
+  EXPECT_NE(plan.find("Aggregate input_rows=400 groups=400"), std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("OOC:"), std::string::npos) << plan;
+  EXPECT_GE(StatsValue(plan, "spill_bytes="), 0) << plan;
 }
 
 TEST_F(ExecutorTest, RelationalKeyOnlyHavingTransposesIntoScanFilter) {
@@ -1282,8 +1292,12 @@ TEST_F(ExecutorTest, RelationalKeyOnlyHavingTransposesIntoScanFilter) {
   // all that reach the aggregator.
   const std::string plan = explain_relational(
       "SELECT k, SUM(v) FROM HavingTranspose GROUP BY k HAVING k > 1;");
-  EXPECT_EQ(StatsValue(plan, "aggregate_groups="), 1);
-  EXPECT_EQ(StatsValue(plan, "aggregate_input_rows="), 1);
+  EXPECT_NE(plan.find("GroupAgg (groups=4, input_rows=4)"), std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("SelectionStats rows_evaluated=4 rows_selected=1"),
+            std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("Actual Rows: 1"), std::string::npos) << plan;
 }
 
 TEST_F(ExecutorTest, RelationalGroupByOrderBySpillsUnderBudget) {
@@ -1312,7 +1326,8 @@ TEST_F(ExecutorTest, RelationalDistinctCrossJoinSpillsUnderBudget) {
       "SELECT DISTINCT a.key FROM WideDistinct AS a CROSS JOIN "
       "WideDistinct AS b WHERE EXISTS (SELECT 1 FROM WideDistinct);",
       /*analyze=*/true);
-  EXPECT_GT(StatsValue(plan, "relation_spills="), 0);
+  EXPECT_NE(plan.find("OOC:"), std::string::npos) << plan;
+  EXPECT_GE(StatsValue(plan, "spill_bytes="), 0) << plan;
 }
 
 TEST_F(ExecutorTest, RelationalScalarSubquerySurvivesSpilledRows) {

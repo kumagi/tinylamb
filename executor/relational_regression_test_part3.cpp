@@ -178,15 +178,12 @@ TEST_F(RelationalRegressionTest, DerivedSingleColumnEquiJoinUsesHashJoin) {
       "SELECT COUNT(*) FROM AggTable, (SELECT k FROM SmallKeys) s "
       "WHERE AggTable.k = s.k;";
   const std::string profile = ExplainAnalyze(*rs_, kEquiJoinSql);
-  const std::string legacy_profile =
-      ExplainAnalyze(*rs_, kEquiJoinSql, /*force_relational=*/true);
 
   EXPECT_TRUE(profile.find("PartitionedHashJoin") != std::string::npos ||
               profile.find("MergeJoin") != std::string::npos)
       << profile;
   EXPECT_NE(profile.find("legacy_source_ms=0"), std::string::npos) << profile;
-  EXPECT_NE(legacy_profile.find("nested_loop_joins=0"), std::string::npos)
-      << legacy_profile;
+  EXPECT_EQ(profile.find("BatchNestedLoop"), std::string::npos) << profile;
 
   // Results are unchanged by the join shape (20 matches per key 1..4).
   const std::vector<Row> rows = RelationalRun(
@@ -207,15 +204,12 @@ TEST_F(RelationalRegressionTest, DerivedSingleColumnBareEqualityUsesHashJoin) {
       "SELECT COUNT(*) FROM AggTable, (SELECT k AS kk FROM SmallKeys) s "
       "WHERE v = kk;";
   const std::string profile = ExplainAnalyze(*rs_, kBareEqSql);
-  const std::string legacy_profile =
-      ExplainAnalyze(*rs_, kBareEqSql, /*force_relational=*/true);
 
   EXPECT_TRUE(profile.find("PartitionedHashJoin") != std::string::npos ||
               profile.find("MergeJoin") != std::string::npos)
       << profile;
   EXPECT_NE(profile.find("legacy_source_ms=0"), std::string::npos) << profile;
-  EXPECT_NE(legacy_profile.find("nested_loop_joins=0"), std::string::npos)
-      << legacy_profile;
+  EXPECT_EQ(profile.find("BatchNestedLoop"), std::string::npos) << profile;
 
   // v is constantly 1 while derived kk ranges over {1,2,3,4}: every one
   // of the 200 AggTable rows matches exactly the kk = 1 row.

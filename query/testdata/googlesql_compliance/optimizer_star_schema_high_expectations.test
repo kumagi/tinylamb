@@ -190,7 +190,7 @@ ARRAY<STRUCT<sale_id INT64, tier STRING, category STRING>>[
 
 # Future: CommonDimensionScan opt_dim_customer uses=2
 [mode=explain]
-[plan_contains=CteInline]
+[plan_contains=SharedCteScan]
 [name=self_contained_star_branches_share_dimension_scan]
 WITH gold AS (
   SELECT f.sale_id, f.revenue

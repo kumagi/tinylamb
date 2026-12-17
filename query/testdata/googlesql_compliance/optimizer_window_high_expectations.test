@@ -193,7 +193,8 @@ ARRAY<STRUCT<event_id INT64, rn INT64>>[{1, 1}, {4, 2}, {2, 3}]
 ==
 
 [mode=explain]
-[plan_contains=WindowAggregate fused=SUM,COUNT]
+[plan_contains=WindowExecutor(outputs=2)]
+[plan_contains=$win0 AS total, $win1 AS n]
 [name=same_frame_window_aggregates_are_fused]
 SELECT event_id,
        SUM(amount) OVER (PARTITION BY dept_id) AS total,

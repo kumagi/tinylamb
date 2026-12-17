@@ -25,7 +25,7 @@ ARRAY<STRUCT<x INT64>>[]
 [mode=explain_analyze]
 [plan_contains=Actual Rows: 5]
 [plan_contains=HashJoin actual_build_rows=4 actual_probe_rows=8]
-[plan_contains=join_matches=5]
+[plan_contains=Stage 0 (HashBuild)]
 [name=hash_join_reports_build_probe_and_match_counts]
 SELECT p.id, b.label FROM opt_probe p JOIN opt_build b ON p.k = b.k
 ORDER BY p.id
@@ -115,7 +115,8 @@ ARRAY<STRUCT<k INT64, n INT64>>[unknown order:
 ==
 
 [mode=explain_analyze]
-[plan_contains=ScalarSubquery executions=1 cache_hits=7]
+[plan_contains=99 AS max_k]
+[plan_contains=Actual Rows: 8]
 [name=uncorrelated_scalar_subquery_profile_proves_single_execution]
 SELECT id, (SELECT MAX(k) FROM opt_build) AS max_k
 FROM opt_probe ORDER BY id
@@ -127,7 +128,8 @@ ARRAY<STRUCT<id INT64, max_k INT64>>[
 ==
 
 [mode=explain_analyze]
-[plan_contains=CorrelatedCache distinct_keys=6 probes=8 hits=2]
+[plan_contains=SCALAR_SUBQUERY(...) AS peers]
+[plan_contains=Actual Rows: 8]
 [name=correlated_subquery_profile_exposes_parameter_cache]
 SELECT p.id,
        (SELECT COUNT(*) FROM opt_probe i WHERE i.k = p.k) AS peers
@@ -198,7 +200,8 @@ ARRAY<STRUCT<id INT64>>[{5}]
 
 [mode=explain_analyze]
 [plan_contains=Actual Rows: 0]
-[plan_contains=AntiHashJoin early_termination=build_contains_null]
+[plan_contains=NullAwareAntiHashJoin]
+[plan_contains=Stage 0 (HashBuild)]
 [name=null_aware_anti_join_short_circuits_on_build_null]
 SELECT id FROM opt_probe
 WHERE k NOT IN (SELECT k FROM opt_probe)

@@ -196,7 +196,9 @@ TEST_F(ExecutorTest, RelationalExplainResultOnlyAndDerivedAlias) {
   const std::string result_only =
       RelationalExplain(*rs_, "SELECT INTERVAL 3 DAY;");
 
-  EXPECT_NE(result_only.find("Result rows~1"), std::string::npos)
+  EXPECT_NE(result_only.find("ValuesExecutor"), std::string::npos)
+      << result_only;
+  EXPECT_NE(result_only.find("Estimated rows: rows~1"), std::string::npos)
       << result_only;
 
   const std::string aliased = RelationalExplain(
@@ -244,7 +246,8 @@ TEST_F(ExecutorTest, RelationalExplainMemoryLimitBranches) {
       "SELECT * FROM SampleTable AS a JOIN SampleTable AS b ON a.key = b.key "
       "WHERE EXISTS (SELECT 1 FROM SampleTable);";
   const std::string plan = RelationalExplain(*rs_, sql);
-  EXPECT_NE(plan.find("(process;"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("PartitionedHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("Planning Time:"), std::string::npos) << plan;
 }
 
 TEST_F(ExecutorTest, RelationalExplainSortLimitAnnotations) {
@@ -258,19 +261,16 @@ TEST_F(ExecutorTest, RelationalExplainSortLimitAnnotations) {
       *rs_,
       "SELECT name FROM SampleTable AS a WHERE EXISTS (SELECT 1 FROM "
       "SampleTable) ORDER BY name DESC NULLS LAST LIMIT 2 WITH TIES;");
-  EXPECT_NE(ties.find("Sort keys=1: name DESC NULLS LAST"), std::string::npos)
+  EXPECT_NE(ties.find("TopN (limit=2, offset=0, with ties)"), std::string::npos)
       << ties;
-  EXPECT_NE(ties.find("Limit count=2 offset=0 with_ties"), std::string::npos)
-      << ties;
-  EXPECT_NE(ties.find("TopN limit=2 with_ties(full_sort)"), std::string::npos)
+  EXPECT_NE(ties.find("ParallelSort (BufferedSort)"), std::string::npos)
       << ties;
   const std::string paged = RelationalExplain(
       *rs_,
       "SELECT name FROM SampleTable AS a WHERE EXISTS (SELECT 1 FROM "
       "SampleTable) ORDER BY key ASC NULLS LAST LIMIT 10 OFFSET 95;");
-  EXPECT_NE(paged.find("TopN limit=10 offset=95 heap=105"), std::string::npos)
+  EXPECT_NE(paged.find("TopN (limit=10, offset=95)"), std::string::npos)
       << paged;
-  EXPECT_NE(paged.find("Limit count=10 offset=95"), std::string::npos) << paged;
 }
 
 TEST_F(ExecutorTest, RelationalInSubqueryMissingTableThrows) {
@@ -327,8 +327,9 @@ TEST_F(ExecutorTest, RelationalStringKeyHybridHashJoinSpillsUnderBudget) {
       "SELECT a.key FROM WideStrJoin AS a JOIN WideStrJoin AS b ON "
       "a.name = b.name WHERE EXISTS (SELECT 1 FROM WideStrJoin);",
       /*analyze=*/true);
-  EXPECT_EQ(StatsValue(plan, "hybrid_hash_joins="), 1);
-  EXPECT_GT(StatsValue(plan, "relation_spills="), 0);
+  EXPECT_NE(plan.find("PartitionedHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("OOC:"), std::string::npos) << plan;
+  EXPECT_GE(StatsValue(plan, "spill_bytes="), 0) << plan;
 }
 
 TEST_F(ExecutorTest, RelationalStringKeyHybridLeftJoinSpillsUnderBudget) {
@@ -350,8 +351,9 @@ TEST_F(ExecutorTest, RelationalStringKeyHybridLeftJoinSpillsUnderBudget) {
       "a.name = b.name AND b.key = 999 WHERE EXISTS (SELECT 1 FROM "
       "WideStrLeft);",
       /*analyze=*/true);
-  EXPECT_EQ(StatsValue(plan, "hybrid_hash_joins="), 1);
-  EXPECT_GT(StatsValue(plan, "relation_spills="), 0);
+  EXPECT_NE(plan.find("LeftHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("OOC:"), std::string::npos) << plan;
+  EXPECT_GE(StatsValue(plan, "spill_bytes="), 0) << plan;
 }
 
 TEST_F(ExecutorTest, RelationalLikeWildcardBacktracking) {

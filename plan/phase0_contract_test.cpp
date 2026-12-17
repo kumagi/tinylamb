@@ -637,9 +637,11 @@ TEST_F(Phase0ContractTest, ExplainShowsRuleOperatorAndPropertyContract) {
       << single_plan;
 
   const std::string no_from_plan = Explain("SELECT 1 AS one");
-  EXPECT_NE(no_from_plan.find("Rule: relational_ir"), std::string::npos)
+  EXPECT_NE(no_from_plan.find("Rule: projection"), std::string::npos)
       << no_from_plan;
-  EXPECT_NE(no_from_plan.find("Physical operator: "), std::string::npos)
+  EXPECT_NE(no_from_plan.find("Physical operator: Project"), std::string::npos)
+      << no_from_plan;
+  EXPECT_NE(no_from_plan.find("ValuesExecutor"), std::string::npos)
       << no_from_plan;
 }
 
