@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/container_util.hpp"
 #include "common/incarnation.hpp"
 #include "common/runtime_filter.hpp"
 #include "page/out_of_line_store.hpp"
@@ -168,7 +169,7 @@ struct TypedCellBatch {
     const auto& codes = varchar_dict_codes[vslot];
     auto& dst_bytes = varchar_bytes[vslot];
     auto& dst_ends = varchar_ends[vslot];
-    dst_ends.reserve(dst_ends.size() + codes.size());
+    ReserveGeometric(dst_ends, codes.size());
     for (uint8_t c : codes) {
       if (c < entries.size()) {
         const std::string& s = entries[c];

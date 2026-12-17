@@ -61,7 +61,7 @@ StatusOr<Plan> Optimizer::OptimizeRelational(
 Cascades 探索エンジンが最適化ルールを適用できない構文であっても、関係代数実行系が正しく解釈可能であればクエリは正常終了します。「誤った最適化を行うより、最適化をバイパスして正確に実行する」という設計原則に基づく防護壁です。
 
 ### 2. コスト合成の非干渉性
-`RelationalPlan`（`plan/relational_plan.hpp`）は子計画を持たない独立ノードであり、統計情報としては空の `TableStatistics` を保持します。探索器内部で他のオペレータとコスト比較されることはなく、単一の確定的な物理計画として Memo を解決させます。
+`RelationalPlan`（現在は削除済み; 全クエリが `executor/pipeline_lowering.hpp` に統合）は子計画を持たない独立ノードであり、統計情報としては空の `TableStatistics` を保持します。探索器内部で他のオペレータとコスト比較されることはなく、単一の確定的な物理計画として Memo を解決させます。
 
 ## 実装の詳細
 

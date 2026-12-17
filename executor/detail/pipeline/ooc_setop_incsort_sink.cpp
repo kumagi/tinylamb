@@ -120,9 +120,21 @@ StatusOr<ValueType> CommonSetValueType(ValueType a, ValueType b) {
       (a == ValueType::kDouble && b == ValueType::kInt64)) {
     return ValueType::kDouble;
   }
+  if ((a == ValueType::kInt64 && b == ValueType::kNumeric) ||
+      (a == ValueType::kNumeric && b == ValueType::kInt64)) {
+    return ValueType::kNumeric;
+  }
+  if ((a == ValueType::kNumeric && b == ValueType::kDouble) ||
+      (a == ValueType::kDouble && b == ValueType::kNumeric)) {
+    return ValueType::kDouble;
+  }
   if ((a == ValueType::kDate && b == ValueType::kVarChar) ||
       (b == ValueType::kDate && a == ValueType::kVarChar)) {
     return ValueType::kDate;
+  }
+  if ((a == ValueType::kStruct && b == ValueType::kVarChar) ||
+      (b == ValueType::kStruct && a == ValueType::kVarChar)) {
+    return ValueType::kStruct;
   }
   return InvalidArg("set operation inputs have incompatible types");
 }
@@ -141,9 +153,20 @@ Status CoerceValuesToTypes(std::span<Value> vals, const TypeVec& types) {
       v = Value(v.IsUnsigned() ? static_cast<double>(
                                      static_cast<uint64_t>(v.value.int_value))
                                : static_cast<double>(v.value.int_value));
+    } else if (t == ValueType::kDouble && v.type == ValueType::kNumeric) {
+      v = Value(v.AsNumeric().ToDouble());
+    } else if (t == ValueType::kNumeric && v.type == ValueType::kInt64) {
+      v.SetNumeric(
+          v.IsUnsigned()
+              ? Numeric128::FromUint64(static_cast<uint64_t>(v.value.int_value))
+              : Numeric128::FromInt64(v.value.int_value));
     } else if (t == ValueType::kDate && v.type == ValueType::kVarChar) {
       ASSIGN_OR_RETURN(Value, d, Value::TryDate(v.value.varchar_value));
       v = std::move(d);
+    } else if (t == ValueType::kStruct && v.type == ValueType::kVarChar) {
+      v.type = ValueType::kStruct;
+    } else if (t == ValueType::kVarChar && v.type == ValueType::kStruct) {
+      v.type = ValueType::kVarChar;
     } else {
       return InvalidArg("set operation value cannot be coerced");
     }

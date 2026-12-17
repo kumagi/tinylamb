@@ -90,6 +90,6 @@ graph TD
 - `query/query_test_part2.cpp` / `query/query_test_part1.cpp`:
   - `QueryTest.SqlEngineWindowRankingPlansThroughCascades`: RANK 等の順位付けウィンドウ関数が Cascades を経由して正常に `WindowPlan` として計画されることを検証。
   - `QueryTest.SqlEngineWindowFunctionsPartitionRankAndCumulativeSum`: パーティション順位および累積和の正確な実行意味論を検証。
-- `executor/executor_test_part3.cpp` / `executor/window_spill_test.cpp`:
+- `executor/executor_test_part3.cpp` / `executor/detail/pipeline/ooc_window_sink.cpp`:
   - `ExecutorTest.RelationalWindowFunctionKeepsSpilledRows`: 一時領域へのスピルが発生する大規模データセットにおけるウィンドウ実行の頑健性を検証。
 - `plan/window_shape_test.cpp`: `WindowPlan` の buffered / spill 形選択と順序・共有分割判定を検証。

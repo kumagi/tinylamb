@@ -4871,6 +4871,103 @@ ValOr ExecuteBuiltin(const string& name, const Vals& av, SF id,
   }
   RET_IF(json_doc::family::IsJsonFamilyFunction(name),
          json_doc::family::Evaluate(name, av));
+  if (name.starts_with("kll_quantiles.extract_")) {
+    if (av.size() != 2) {
+      return ErrArg("KLL_QUANTILES.EXTRACT requires 2 arguments");
+    }
+    const Value& sketch = av[0];
+    const Value& number = av[1];
+    if (number.IsNull() || (IsInt(number) && Iv(number) < 1)) {
+      return ErrArg(
+          "The second argument to KLL_QUANTILES.EXTRACT must be positive");
+    }
+    if (!IsInt(number)) {
+      return ErrArg(
+          "The second argument to KLL_QUANTILES.EXTRACT must be an INT64");
+    }
+    if (sketch.IsNull()) {
+      return Value();
+    }
+    const string_view bytes =
+        (sketch.type == VT::kVarChar || sketch.type == VT::kBytes)
+            ? string_view(sketch.value.varchar_value)
+            : string_view();
+    if (bytes.size() % 2 != 0 || bytes.size() < 44) {
+      return ErrArg("Invalid or incompatible sketch");
+    }
+    string raw(bytes.size() / 2, '\0');
+    for (size_t i = 0; i < bytes.size(); i += 2) {
+      uint8_t byte = 0;
+      const char* p = bytes.data() + i;
+      if (auto [end, ec] = std::from_chars(p, p + 2, byte, 16);
+          ec != std::errc{} || end != p + 2) {
+        return ErrArg("Invalid or incompatible sketch");
+      }
+      raw[i / 2] = static_cast<char>(byte);
+    }
+    string_view sv(raw);
+    if (!sv.starts_with("TLHX1") || sv.size() < 22) {
+      return ErrArg("Invalid or incompatible sketch");
+    }
+    sv.remove_prefix(5);
+    const uint8_t tc = static_cast<uint8_t>(sv[0]);
+    sv.remove_prefix(1);
+    uint64_t p_le = 0, cnt_le = 0;
+    std::memcpy(&p_le, sv.data(), 8);
+    sv.remove_prefix(8);
+    std::memcpy(&cnt_le, sv.data(), 8);
+    sv.remove_prefix(8);
+    const uint64_t cnt = le64toh(cnt_le);
+    Vals values;
+    values.reserve(static_cast<size_t>(std::min<uint64_t>(cnt, 1U << 20)));
+    for (uint64_t i = 0; i < cnt; ++i) {
+      if (sv.size() < 4) {
+        return ErrArg("Invalid or incompatible sketch");
+      }
+      uint32_t len_le = 0;
+      std::memcpy(&len_le, sv.data(), 4);
+      sv.remove_prefix(4);
+      const uint32_t len = le32toh(len_le);
+      if (len > sv.size()) {
+        return ErrArg("Invalid or incompatible sketch");
+      }
+      string_view e = sv.substr(0, len);
+      sv.remove_prefix(len);
+      if ((tc == 1 || tc == 2) && e.size() == sizeof(int64_t)) {
+        int64_t iv = 0;
+        std::memcpy(&iv, e.data(), sizeof(iv));
+        values.emplace_back(iv);
+      } else if (tc == 3 && e.size() == sizeof(double)) {
+        double dv = 0;
+        std::memcpy(&dv, e.data(), sizeof(dv));
+        values.push_back(Value(dv));
+      } else if (tc == 6 && e.size() == sizeof(int64_t)) {
+        int64_t dv = 0;
+        std::memcpy(&dv, e.data(), sizeof(dv));
+        values.push_back(Value::DateFromDays(dv));
+      } else {
+        values.emplace_back(string(e));
+      }
+    }
+    std::sort(values.begin(), values.end(), [](const Value& a, const Value& b) {
+      return CompareForOrderBy(a, b) < 0;
+    });
+    const int64_t n = static_cast<int64_t>(values.size());
+    const int64_t num = Iv(number);
+    Vals picked;
+    picked.reserve(static_cast<size_t>(num) + 1);
+    for (int64_t i = 0; i <= num; ++i) {
+      picked.push_back(n == 0 ? Value()
+                              : values[static_cast<size_t>(
+                                    std::min<int64_t>((i * n) / num, n - 1))]);
+    }
+    const char* et = tc == 1   ? "INT64"
+                     : tc == 2 ? "UINT64"
+                     : tc == 3 ? "DOUBLE"
+                     : tc == 6 ? "DATE"
+                               : "STRING";
+    return Value::Array(std::move(picked), et);
+  }
   RET_IF(auto udf = TryEvaluateSqlScalarFunction(name, av, context),
          std::move(*udf));
   return ErrArg("Function calls are not yet executable: " + name);

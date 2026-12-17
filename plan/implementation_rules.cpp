@@ -2354,7 +2354,10 @@ Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
     return {};
   }
   const Expr& pred = *cond;
-  if ((!wrap_sel && IsConst(pred) &&
+  const bool is_outer =
+      kind && (*kind == JK::kLeftOuter || *kind == JK::kRightOuter ||
+               *kind == JK::kFullOuter);
+  if ((!wrap_sel && !is_outer && IsConst(pred) &&
        (AsConst(pred).IsNull() || !AsConst(pred).Truthy())) ||
       HasCompatEquiPair(pred, left.plan, right.plan)) {
     return {};
@@ -3442,7 +3445,6 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       const Expr pred = a.le.predicate.value_or(nullptr);
       const auto* ir = a.ctx.implementation_rules;
       if (a.le.operation != LO::kOuterJoin || a.le.join_type != 0 || !pred ||
-          IsConst(pred) ||
           ((!ir || ir->Contains("outer_hash_join")) && !HasQuery(pred) &&
            HasCompatEquiPair(pred, a.ch[0].plan, a.ch[1].plan))) {
         return {};

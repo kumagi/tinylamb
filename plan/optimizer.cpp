@@ -1312,7 +1312,7 @@ bool SupportsOuterSlice(const QueryData& q, bool has_agg, const Expr& pred,
   size_t prev_idx = 0;
   for (size_t i = 0; i < q.outer_joins_.size(); ++i) {
     const auto& oj = q.outer_joins_[i];
-    if (oj.join_kind > 2 || oj.right_index == 0 ||
+    if (oj.join_kind > 3 || oj.right_index == 0 ||
         oj.right_index >= q.from_.size() || oj.right_index <= prev_idx) {
       return false;
     }
@@ -1610,8 +1610,12 @@ GroupId BuildOuterChain(cascades::Memo& memo, const QueryData& q,
                                 "|" + LenTag(ExprText(ons[oi]))
                           : Str("outer_join|") + std::to_string(fi);
       const GroupId o = memo.EnsureDerivedGroup(cov, tag);
-      memo.AddExpression(
-          o, cascades::Memo::NewOuterJoin(acc, r, ons[oi], e.join_kind));
+      if (e.join_kind == 3) {
+        memo.AddExpression(o, memo.NewJoin(acc, r, ons[oi]));
+      } else {
+        memo.AddExpression(
+            o, cascades::Memo::NewOuterJoin(acc, r, ons[oi], e.join_kind));
+      }
       acc = o;
       ++oi;
     } else {
@@ -2224,11 +2228,17 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
           continue;
         }
         StrSet rels;
-        if (!ConjunctRels(c, rctx.tables, opaque, &rels) || rels.empty()) {
+        if (!ConjunctRels(c, rctx.tables, opaque, &rels)) {
           if (is_on) {
             return false;
           }
           need_root_sel = true;
+          continue;
+        }
+        if (rels.empty()) {
+          if (!is_on) {
+            need_root_sel = true;
+          }
           continue;
         }
         need_root_sel = need_root_sel || !is_on;

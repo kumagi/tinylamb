@@ -544,6 +544,94 @@ class PipelineEvaluationContext final : public EvaluationContext {
       outer_scope.schema = outer_schema;
       outer_ptr = &outer_scope;
     }
+    std::string cache_key;
+    bool can_cache = false;
+    if (!relational_detail::StatementContainsVolatileFunction(statement)) {
+      const auto make_key = [&]() -> std::optional<std::string> {
+        std::string key;
+        const auto ptr_val = reinterpret_cast<uintptr_t>(&statement);
+        key.append(reinterpret_cast<const char*>(&ptr_val), sizeof(ptr_val));
+        if (outer_row == nullptr || outer_schema == nullptr) {
+          return key;
+        }
+        std::unordered_set<std::string> inner_rels;
+        for (const auto& s : statement.Sources()) {
+          if (!s.alias.empty()) {
+            inner_rels.insert(AsciiToLower(s.alias));
+          }
+          if (!s.table.empty()) {
+            inner_rels.insert(AsciiToLower(s.table));
+          }
+          if (!s.offset_alias.empty()) {
+            inner_rels.insert(AsciiToLower(s.offset_alias));
+          }
+        }
+        std::vector<slot_t> outer_slots;
+        auto scan_expr = [&](auto&& self_e, const Expression& e) -> void {
+          if (!e) {
+            return;
+          }
+          if (e->Type() == TypeTag::kColumnValue) {
+            const ColumnName& cn = e->AsColumnValue().GetColumnName();
+            if (!cn.schema.empty() &&
+                inner_rels.contains(AsciiToLower(cn.schema))) {
+              return;
+            }
+            const slot_t off = outer_schema->Offset(cn);
+            if (off >= 0 && static_cast<size_t>(off) < outer_row->Count()) {
+              outer_slots.push_back(off);
+            }
+            return;
+          }
+          for (const auto& c : ExpressionChildren(e)) {
+            self_e(self_e, c);
+          }
+        };
+        auto scan_stmt = [&](auto&& self_s, const SelectStatement& st) -> void {
+          for (const auto& it : st.SelectList()) {
+            scan_expr(scan_expr, it.expression);
+          }
+          scan_expr(scan_expr, st.WhereClause());
+          scan_expr(scan_expr, st.Having());
+          scan_expr(scan_expr, st.Qualify());
+          for (const auto& g : st.GroupBy()) {
+            scan_expr(scan_expr, g);
+          }
+          for (const auto& o : st.OrderBy()) {
+            scan_expr(scan_expr, o.expression);
+          }
+          for (const auto& s : st.Sources()) {
+            scan_expr(scan_expr, s.join_condition);
+            scan_expr(scan_expr, s.unnest);
+            if (s.query) {
+              self_s(self_s, *s.query);
+            }
+          }
+          for (const auto& br : st.UnionAll()) {
+            if (br) {
+              self_s(self_s, *br);
+            }
+          }
+        };
+        scan_stmt(scan_stmt, statement);
+        std::sort(outer_slots.begin(), outer_slots.end());
+        outer_slots.erase(std::unique(outer_slots.begin(), outer_slots.end()),
+                          outer_slots.end());
+        Encoder enc(key);
+        for (slot_t off : outer_slots) {
+          enc << off << (*outer_row)[static_cast<size_t>(off)];
+        }
+        return key;
+      };
+      if (auto k = make_key()) {
+        cache_key = std::move(*k);
+        can_cache = true;
+        if (const auto it = subquery_cache_.find(cache_key);
+            it != subquery_cache_.end()) {
+          return it->second;
+        }
+      }
+    }
     ASSIGN_OR_RETURN(
         relational_detail::Relation, rel,
         ctx_->subquery_executor(*ctx_->txn, statement, outer_ptr, {}));
@@ -581,6 +669,10 @@ class PipelineEvaluationContext final : public EvaluationContext {
         out.values.emplace_back();
       }
     }));
+    if (can_cache && subquery_cache_.size() < 4096 &&
+        out.values.size() <= 16384) {
+      subquery_cache_.emplace(std::move(cache_key), out);
+    }
     return out;
   }
 
@@ -595,6 +687,7 @@ class PipelineEvaluationContext final : public EvaluationContext {
 
  private:
   PipelineContext* ctx_{nullptr};
+  std::unordered_map<std::string, SubqueryResult> subquery_cache_;
 };
 
 Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {

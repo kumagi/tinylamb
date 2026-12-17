@@ -729,11 +729,17 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
                            .agg_by_expr = {},
                            .valid = true};
   unordered_map<string, Expr> select_aliases;
+  unordered_set<string> ambiguous_select_aliases;
   for (const NamedExpr& item : select.SelectList()) {
-    if (!item.name.empty() && item.expression &&
-        !select_aliases.emplace(AsciiToLower(item.name), item.expression)
-             .second) {
-      return nullopt;
+    if (!item.name.empty() && item.expression) {
+      const string key = AsciiToLower(item.name);
+      if (ambiguous_select_aliases.contains(key)) {
+        continue;
+      }
+      if (!select_aliases.emplace(key, item.expression).second) {
+        select_aliases.erase(key);
+        ambiguous_select_aliases.insert(key);
+      }
     }
   }
   bool alias_overflow = false;

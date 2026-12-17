@@ -76,10 +76,10 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_RPT` | Any value, including `0` or an empty string, disables robust predicate transfer (`executor/pipeline_lowering.cpp`, `executor/detail/pipeline/ooc_hash_join_sink.cpp`). |
 | `TINYLAMB_DISABLE_RPT_BACKWARD` | Any value, including `0` or an empty string, disables only the backward pass of robust predicate transfer (`executor/pipeline_lowering.cpp`). |
 | `TINYLAMB_DISABLE_LPBOUND` | Any value, including `0` or an empty string, disables the Lp join cardinality bound at first use (`plan/implementation_rules.cpp`, cached for the process). |
-| `TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN` | Presence-based A/B hatch: disable the split-vector scan fast path (`executor/relational_factory.cpp`, `executor/pipeline_lowering.cpp`, `executor/full_scan.cpp`, `executor/relational.cpp`, `executor/detail/scan_source.cpp`). |
+| `TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN` | Presence-based A/B hatch: disable the split-vector scan fast path (`executor/relational_factory.cpp`, `executor/pipeline_lowering.cpp`, `executor/full_scan.cpp`). |
 | `TINYLAMB_DISABLE_INT_KEY_JOIN` | Fixed-width int-key fast path in the parallel hash join. |
 | `TINYLAMB_DISABLE_JOIN_FLIP` | Hash-join build/probe flip. |
-| `TINYLAMB_DISABLE_ORDERED_INNER_FLIP` | Presence-based A/B hatch: disable smaller-build inner join flip in `executor/detail/row_join.cpp`. |
+| `TINYLAMB_DISABLE_ORDERED_INNER_FLIP` | Retired (historical `row_join.cpp` deleted with `RelationalExecutor`). |
 | `TINYLAMB_DISABLE_DISTINCT_ON_TOP1` | Disable the ordered-winner fast path for `DISTINCT ON`; enabled when the value starts with `1`. |
 | `TINYLAMB_DISABLE_FAST_LIKE` | Disable the literal-pattern LIKE fast path when the value starts with `1`; re-read by the explicit runtime reload helper. |
 | `TINYLAMB_DISABLE_FAST_REGEX` | Disable the fast regex search path when the value starts with `1`; re-read by the explicit runtime reload helper. |
@@ -121,7 +121,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_JIT_DUMP_DIR` | Write optimized LLVM IR and native object files for newly compiled JIT kernels into this directory; failed diagnostic writes do not affect execution. |
 | `TINYLAMB_LSM_RUN_FORMAT_V1` | Write LSM sorted-run blocks in the fixed-width v1 encoding instead of the prefix-compressed v2 (`page/page_lsm_store.cpp`, docs/page_format.md); readers accept both. A/B baseline for run size and decode cost. |
 | `TINYLAMB_SEARCH_INDEX_SINGLE_PUT` | Write search-index postings as one `kLsmPut` WAL record per key instead of one `kLsmPutBatch` per row (`table/search_index.cpp`); the A/B baseline of docs/FulltextSearch.md. Index contents are identical. |
-| `TINYLAMB_DISABLE_SEARCH_INDEX` | Never answer `SEARCH_SUBSTRING` from a `CREATE SEARCH INDEX` posting index (`executor/detail/scan_source.cpp`); the full scan evaluates it instead. Results are identical either way. |
+| `TINYLAMB_DISABLE_SEARCH_INDEX` | Never answer `SEARCH_SUBSTRING` from a `CREATE SEARCH INDEX` posting index (`executor/detail/pipeline/pipeline_ops.cpp`); the full scan evaluates it instead. Results are identical either way. |
 | `TINYLAMB_DISABLE_BYTECODE` | Set to `1` to disable bytecode evaluation globally (AST fallback; also flips fuzz oracles). |
 | `TINYLAMB_DISABLE_FILTER_ORDER` | Disable residual scan-filter predicate reordering only when the value starts with `1`; unset or other values keep the default ordering optimization. |
 | `TINYLAMB_DISABLE_FAST_IN` | Process-cached A/B hatch (`expression/in_expression.cpp`): disables fast-probe `IN` list evaluation when set to a nonempty value not starting with `'0'` (e.g. `1`); unset, empty, or `'0'`-prefixed values keep it enabled. |
@@ -236,8 +236,8 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_COMPACT_STATISTICS` | Disable compact statistics collection in the typed stream aggregate. |
 | `TINYLAMB_DISABLE_COUNT_PREFILTER` | Disable the count prefilter in fused grouped joins. |
 | `TINYLAMB_DISABLE_COUNT_STAR_FUSION` | Disable COUNT(*) join fusion. |
-| `TINYLAMB_DISABLE_DEFERRED_DIMENSION_PRELOAD` | Presence-based A/B hatch: disable deferred dimension-key preload ahead of a single large fact scan (`executor/detail/build_input.cpp`). |
-| `TINYLAMB_DISABLE_DEFERRED_MULTI_PAYLOAD` | Presence-based A/B hatch: disable the deferred multi-payload join phase (`executor/detail/build_input.cpp`). |
+| `TINYLAMB_DISABLE_DEFERRED_DIMENSION_PRELOAD` | Retired (historical `build_input.cpp` deleted with `RelationalExecutor`). |
+| `TINYLAMB_DISABLE_DEFERRED_MULTI_PAYLOAD` | Retired (historical `build_input.cpp` deleted with `RelationalExecutor`). |
 | `TINYLAMB_DISABLE_EAGER_CTE_COST_GUARD` | Presence-based A/B hatch: disable speculative eager CTE materialization cost guard in `query/sql_engine.cpp` (tracked in `query/plan_cache.hpp`). |
 | `TINYLAMB_DISABLE_EXACT_ROLLUP` | Disable the exact integer grouping-sets rollup plan in typed column eval. |
 | `TINYLAMB_DISABLE_FUSED_PARTITION_MERGE` | Disable the fused grouped-join partition merge. |
@@ -246,14 +246,14 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_PARALLEL_FUSED_EMIT` | Disable parallel fused-join emit for raw count/sum fusion. |
 | `TINYLAMB_DISABLE_GROUP_OUTPUT_PUSH` | Any set value disables direct grouped-output batches into numeric hash-build/probe consumers. A/B switch for the bounded grouped-result transfer path; ordinary relational execution and spilling remain available. |
 | `TINYLAMB_DISABLE_CHUNKED_PGWIRE` | Presence-based A/B hatch: disable chunked columnar-to-pgwire `DataRow` encoding in `server/postgres_server.cpp` (`PullSelectWireChunk`) and fall back to row-by-row `DataRow(const Row&)`. |
-| `TINYLAMB_DISABLE_COMPOSITE_SEMIJOIN` | Presence-based A/B hatch: disable composite-key semi-join fast path in `executor/detail/build_input.cpp`. |
+| `TINYLAMB_DISABLE_COMPOSITE_SEMIJOIN` | Retired (historical `build_input.cpp` deleted with `RelationalExecutor`). |
 | `TINYLAMB_DISABLE_DIRECTION_BUCKETS` | Presence-based A/B hatch: disable direction-bucket optimization in relational execution. |
 | `TINYLAMB_DISABLE_EPOCH_TWO_KEY_AGG` | Presence-based A/B hatch: disable epoch-reused two-key aggregate table fast path. |
 | `TINYLAMB_DISABLE_HAVING_FREQ_PRUNE` | Presence-based A/B hatch: disable HAVING frequency pruning optimization. |
 | `TINYLAMB_DISABLE_LOCAL_DICT_TWO_STAGE_AGG` | Presence-based A/B hatch: disable local-dictionary two-stage aggregation fast path. |
 | `TINYLAMB_DISABLE_ORDERED_FETCH` | Presence-based A/B hatch: disable ordered-fetch fast path. |
 | `TINYLAMB_DISABLE_PACKED_ORDER_KEY` | Disable packed order-key encoding when set to a nonempty value not starting with `0` (`executor/detail/ooc/external_sorter.cpp`; historical `executor/sort.cpp` retired); unset, empty, or `0`-prefixed keeps it enabled. |
-| `TINYLAMB_DISABLE_POST_JOIN_DEAD_COL_PRUNE` | Presence-based A/B hatch: disable post-join dead-column pruning in `executor/detail/build_input.cpp`. |
+| `TINYLAMB_DISABLE_POST_JOIN_DEAD_COL_PRUNE` | Retired (historical `build_input.cpp` deleted with `RelationalExecutor`). |
 | `TINYLAMB_DISABLE_PROMO_RETURN_THRESHOLD` | Presence-based A/B hatch: disable promo-return threshold fast path. |
 | `TINYLAMB_DISABLE_RADIX_SORT` | Presence-based A/B hatch: disable radix sort fast path. |
 | `TINYLAMB_DISABLE_REBUCKET_ORDERS` | Presence-based A/B hatch: disable rebucket-orders optimization. |
@@ -261,7 +261,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_RETIRE_WITNESS` | Presence-based A/B hatch: disable witness-count retirement optimization. |
 | `TINYLAMB_DISABLE_REVENUE_RUNS` | Presence-based A/B hatch: disable revenue-runs fast path. |
 | `TINYLAMB_DISABLE_ROW_IN_MASK` | Disable row-IN bitmask fast path when set to a value starting with `1` (e.g. `1`); unset, empty, `0`, or other values keep it enabled (`expression/bytecode.cpp`). |
-| `TINYLAMB_DISABLE_SELF_JOIN_SHARED_SCAN` | Presence-based A/B hatch: disable shared base-table scans for self-joins in `executor/detail/build_input.cpp`. |
+| `TINYLAMB_DISABLE_SELF_JOIN_SHARED_SCAN` | Retired (historical `build_input.cpp` deleted with `RelationalExecutor`). |
 | `TINYLAMB_DISABLE_SIMD_IN_RANGE` | Disable SIMD `IN`/`BETWEEN` range evaluation when set to a value starting with `1` (e.g. `1`); unset, empty, `0`, or other values keep it enabled (`expression/bytecode.cpp`). |
 | `TINYLAMB_DISABLE_SINGLE_SCAN_BUCKETS` | Presence-based A/B hatch: disable single-scan bucket optimization. |
 | `TINYLAMB_DISABLE_SMALL_DIM_DENSE_LOOKUP` | Presence-based A/B hatch: disable small-dimension dense lookup fast path. |
@@ -285,10 +285,10 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_PARALLEL_MEMBERSHIP` | Disable parallel membership set construction. |
 | `TINYLAMB_DISABLE_PARALLEL_PROBE_RELEASE` | Disable early release of probe-side rows in the parallel hash join. |
 | `TINYLAMB_DISABLE_PARTITIONED_GROUP_MERGE` | Disable the partitioned parallel group merge in relational aggregation. |
-| `TINYLAMB_DISABLE_PK_ABSORPTION` | Presence-based A/B hatch: disable absorbing small PK-joined dimension sources into the ordered join build (`executor/detail/build_input.cpp`). |
+| `TINYLAMB_DISABLE_PK_ABSORPTION` | Retired (historical `build_input.cpp` deleted with `RelationalExecutor`). |
 | `TINYLAMB_DISABLE_RAW_PARTITION_MERGE` | Disable raw partition merge for fused grouped joins. |
 | `TINYLAMB_DISABLE_FUSED_STREAM_GROUPED_JOIN` | Disable streaming grouped joins. |
-| `TINYLAMB_DISABLE_TRANSITIVE_KEY_FILTER` | Presence-based A/B hatch: disable transitive equality-key filter propagation across join inputs (`executor/detail/build_input.cpp`). |
+| `TINYLAMB_DISABLE_TRANSITIVE_KEY_FILTER` | Retired (historical `build_input.cpp` deleted with `RelationalExecutor`). |
 | `TINYLAMB_EXPR_ROW_ORACLE` | Row-expression oracle selection: `0` disables, another present value enables; unset samples one quarter of seeds. |
 | `TINYLAMB_FORCE_PLAIN` | Force the PAX encoder to choose plain encoding (presence). |
 | `TINYLAMB_FORCE_SCHEME` | Force a named PAX encoding where supported by the chooser; unknown or unsupported names are ignored with a warning. |

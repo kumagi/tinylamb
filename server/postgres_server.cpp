@@ -228,7 +228,8 @@ std::string_view ServerSqlStateForStatus(
     }
   } else if (s.GetCode() == StatusCode::kInvalidArgument) {
     static constexpr auto kFnMsgs = std::to_array<std::string_view>(
-        {"unsupported function", "unknown function", "unknown table function"});
+        {"unsupported function", "unknown function", "unknown table function",
+         "Function calls are not yet executable:"});
     if (msg.find("NULL value in non-nullable column") !=
         std::string_view::npos) {
       return "23502";
