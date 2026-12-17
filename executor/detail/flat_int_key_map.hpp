@@ -470,15 +470,29 @@ class FlatIntSet {
       return;
     }
     size_t slot = SlotOf(key);
-    while (slots_[slot].used != 0) {
+    for (;;) {
+      std::atomic_ref<uint8_t> state(slots_[slot].used);
+      uint8_t s = state.load(std::memory_order_acquire);
+      if (s == 0) {
+        uint8_t expected = 0;
+        if (state.compare_exchange_strong(expected, 1,
+                                          std::memory_order_acq_rel,
+                                          std::memory_order_acquire)) {
+          slots_[slot].key = key;
+          state.store(2, std::memory_order_release);
+          size_.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+        s = expected;
+      }
+      while (s == 1) {
+        s = state.load(std::memory_order_acquire);
+      }
       if (slots_[slot].key == key) {
         return;
       }
       slot = (slot + 1) & mask_;
     }
-    slots_[slot].key = key;
-    slots_[slot].used = 1;
-    size_.fetch_add(1, std::memory_order_relaxed);
   }
 
   [[nodiscard]] bool Contains(int64_t key) const noexcept {
