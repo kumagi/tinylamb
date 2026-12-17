@@ -3026,6 +3026,10 @@ ExecOr SqlEngine::ExecuteCreateTable(Txn& ctx,
         InsertCoercedRows(table, ctx.txn_, &rows, true, &last_error_));
     if (!rows.empty()) {
       table.RebuildLSTableStore(ctx.txn_);
+      if (!is_temp) {
+        table.AddPendingColumnarRows(static_cast<uint64_t>(rows.size()));
+        ctx.NoteBulkInsertTable(target);
+      }
     }
     if (columns.size() == 1 && create.AsQuery() != nullptr) {
       if (const Str ptype =

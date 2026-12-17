@@ -4525,9 +4525,20 @@ void Database::OnBulkInsertCommitted(std::string_view table_name) {
       [&] { auto_tlcs_in_progress_.store(false, std::memory_order_release); });
   TransactionContext post_ctx = BeginContext();
   auto tbl_or = GetTable(post_ctx, table_name);
-  if (!tbl_or.HasValue() ||
-      tbl_or.Value().PendingColumnarRows() <
-          TableIncarnation::kAutoColumnarRowGroupThreshold) {
+  if (!tbl_or.HasValue()) {
+    (void)post_ctx.PreCommit();
+    return;
+  }
+  const Table& tbl = tbl_or.Value();
+  const auto existing_tlcs = tbl.GetBackingTlcsStore();
+  const uint64_t existing_rows =
+      existing_tlcs != nullptr ? existing_tlcs->TotalRows() : 0;
+  // Geometric LSM-style growth (1.5x) avoids O(N^2) write amplification on
+  // large multi-batch loads while still flushing the first RowGroup promptly
+  // at kAutoColumnarRowGroupThreshold (16,384 rows).
+  const uint64_t threshold = std::max<uint64_t>(
+      TableIncarnation::kAutoColumnarRowGroupThreshold, existing_rows / 2);
+  if (tbl.PendingColumnarRows() < threshold) {
     (void)post_ctx.PreCommit();
     return;
   }
