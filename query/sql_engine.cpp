@@ -7338,6 +7338,311 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       clear_plan_cache_candidate();
     }
   }
+  // General Yan-Larson count-scaled eager aggregation pushdown:
+  // For `SELECT <A_keys>, SUM/MIN/MAX/COUNT(...) FROM A INNER JOIN B ON a.k =
+  // b.k
+  //      WHERE ... GROUP BY <A_keys>` where `b.k` is non-unique (not
+  //      PK/UNIQUE),
+  // pre-aggregate `B` by `b.k` into `(k, COUNT(*) AS __eag_cnt, ...)` before
+  // the join so many-to-many joins collapse to N:1 (e.g. 24M rows -> 200K
+  // rows).
+  if (!force_relational_fallback_ && sel.WithQueries().empty() &&
+      !HasSetOps(sel) && !has_table_sample && !for_update &&
+      !sel.GroupBy().empty() && !sel.Having() && !sel.Qualify() &&
+      !rd::HasWindowFunctions(sel) && !sel.Distinct() && !sel.HasDistinctOn() &&
+      sel.Sources().size() == 2 && database_ != nullptr) {
+    const SelSrc& s0 = sel.Sources()[0];
+    const SelSrc& s1 = sel.Sources()[1];
+    const bool plain0 = !s0.query && !s0.unnest && !s0.is_lateral &&
+                        !s0.sample && s0.using_columns.empty() &&
+                        !s0.from_nested_join && !s0.table.empty();
+    const bool plain1 =
+        !s1.query && !s1.unnest && !s1.is_lateral && !s1.sample &&
+        s1.using_columns.empty() && !s1.from_nested_join && !s1.table.empty() &&
+        (s1.join_type == JT::kInner || s1.join_type == JT::kCross);
+    if (plain0 && plain1 && !rd::ContainsQuery(sel.WhereClause()) &&
+        !rd::ContainsQuery(s1.join_condition)) {
+      auto t0_or = ctx.GetTable(s0.table);
+      auto t1_or = ctx.GetTable(s1.table);
+      const string eff0 = s0.alias.empty() ? s0.table : s0.alias;
+      const string eff1 = s1.alias.empty() ? s1.table : s1.alias;
+      if (t0_or.HasValue() && t0_or.Value() && t1_or.HasValue() &&
+          t1_or.Value() && !EqCi(eff0, eff1)) {
+        const Schema& sc0 = t0_or.Value()->GetSchema();
+        const Schema& sc1 = t1_or.Value()->GetSchema();
+        auto resolve_side = [&](const CN& c) -> int {
+          const bool m0 = (c.schema.empty() || EqCi(c.schema, eff0) ||
+                           EqCi(c.schema, s0.table)) &&
+                          sc0.Offset(CN("", c.name)) >= 0;
+          const bool m1 = (c.schema.empty() || EqCi(c.schema, eff1) ||
+                           EqCi(c.schema, s1.table)) &&
+                          sc1.Offset(CN("", c.name)) >= 0;
+          if (m0 && !m1) {
+            return 0;
+          }
+          if (m1 && !m0) {
+            return 1;
+          }
+          return -1;
+        };
+        auto expr_side_mask = [&](const Expr& e) -> int {
+          if (!e) {
+            return 0;
+          }
+          int mask = 0;
+          for (const CN& c : e->TouchedColumns()) {
+            if (c.name == "*") {
+              continue;
+            }
+            const int s = resolve_side(c);
+            if (s < 0) {
+              return -1;
+            }
+            mask |= (1 << s);
+          }
+          return mask;
+        };
+        vector<Expr> conjs;
+        auto split_and = [&](auto&& self, const Expr& e) -> void {
+          if (!e) {
+            return;
+          }
+          if (e->Type() == TT::kBinaryExp &&
+              e->AsBinaryExpression().Op() == BO::kAnd) {
+            self(self, e->AsBinaryExpression().Left());
+            self(self, e->AsBinaryExpression().Right());
+            return;
+          }
+          conjs.push_back(e);
+        };
+        split_and(split_and, sel.WhereClause());
+        split_and(split_and, s1.join_condition);
+        vector<Expr> local_preds[2];
+        optional<pair<CN, CN>> equi_key;  // (col on side 0, col on side 1)
+        bool preds_ok = true;
+        for (const Expr& c : conjs) {
+          const int m = expr_side_mask(c);
+          if (m < 0) {
+            preds_ok = false;
+            break;
+          }
+          if (m == 1) {
+            local_preds[0].push_back(c);
+          } else if (m == 2) {
+            local_preds[1].push_back(c);
+          } else if (m == 3) {
+            if (equi_key.has_value() || c->Type() != TT::kBinaryExp ||
+                c->AsBinaryExpression().Op() != BO::kEquals ||
+                !IsCol(c->AsBinaryExpression().Left()) ||
+                !IsCol(c->AsBinaryExpression().Right())) {
+              preds_ok = false;
+              break;
+            }
+            const CN& lc = AsCol(c->AsBinaryExpression().Left());
+            const CN& rc = AsCol(c->AsBinaryExpression().Right());
+            const int ls = resolve_side(lc);
+            const int rs = resolve_side(rc);
+            if ((ls == 0 && rs == 1) || (ls == 1 && rs == 0)) {
+              equi_key =
+                  (ls == 0) ? std::make_pair(lc, rc) : std::make_pair(rc, lc);
+            } else {
+              preds_ok = false;
+              break;
+            }
+          }
+        }
+        int gb_mask = 0;
+        for (const Expr& g : sel.GroupBy()) {
+          const int m = expr_side_mask(g);
+          if (m <= 0) {
+            gb_mask = -1;
+            break;
+          }
+          gb_mask |= m;
+        }
+        // Only push onto a side `b_side` that has ZERO columns in GROUP BY.
+        int b_side = -1;
+        if (preds_ok && equi_key.has_value() &&
+            (gb_mask == 1 || gb_mask == 2)) {
+          b_side = (gb_mask == 1) ? 1 : 0;
+        }
+        if (b_side >= 0) {
+          const int a_side = 1 - b_side;
+          const SelSrc& b_src = (b_side == 0) ? s0 : s1;
+          const Schema& b_sc = (b_side == 0) ? sc0 : sc1;
+          const Schema& a_sc = (a_side == 0) ? sc0 : sc1;
+          const string& b_eff = (b_side == 0) ? eff0 : eff1;
+          const CN& b_key = (b_side == 0) ? equi_key->first : equi_key->second;
+          const CN& a_key = (a_side == 0) ? equi_key->first : equi_key->second;
+          const int b_koff = b_sc.Offset(CN("", b_key.name));
+          const int a_koff = a_sc.Offset(CN("", a_key.name));
+          bool key_ok = (b_koff >= 0 && a_koff >= 0);
+          if (key_ok) {
+            const Column& b_col = b_sc.GetColumn(static_cast<size_t>(b_koff));
+            const Column& a_col = a_sc.GetColumn(static_cast<size_t>(a_koff));
+            const auto ct = b_col.GetConstraint().ctype;
+            if (ct == Constraint::kPrimaryKey || ct == Constraint::kUnique ||
+                b_col.Type() != a_col.Type() ||
+                b_col.IsUnsigned() != a_col.IsUnsigned()) {
+              key_ok = false;
+            }
+            if (key_ok) {
+              if (auto st_or = ctx.GetStats(b_src.table);
+                  st_or.HasValue() && st_or.Value() &&
+                  st_or.Value()->Rows() > 0 &&
+                  static_cast<size_t>(b_koff) < st_or.Value()->Columns()) {
+                const auto rows = st_or.Value()->Rows();
+                const auto ndv = st_or.Value()
+                                     ->Column(static_cast<size_t>(b_koff))
+                                     .Distinct();
+                if (ndv > 0 && rows < ndv * 2) {
+                  key_ok = false;
+                }
+              }
+            }
+          }
+          // Check ORDER BY doesn't reference B columns directly.
+          for (const auto& ob : sel.OrderBy()) {
+            if (ob.expression &&
+                expr_side_mask(ob.expression) == (1 << b_side)) {
+              key_ok = false;
+              break;
+            }
+          }
+          if (key_ok) {
+            vector<NamedExpr> b_sub_sel;
+            b_sub_sel.emplace_back(b_key.name,
+                                   ColumnValueExp(CN(b_eff, b_key.name)));
+            b_sub_sel.emplace_back(
+                "__eag_cnt",
+                AggregateExpressionExp(AggregationType::kCount,
+                                       ColumnValueExp(CN("", "*"))));
+            vector<NamedExpr> new_outer_sel;
+            new_outer_sel.reserve(sel.SelectList().size());
+            bool items_ok = true;
+            for (const NamedExpr& item : sel.SelectList()) {
+              const Expr& e = item.expression;
+              if (!e || rd::ContainsQuery(e)) {
+                items_ok = false;
+                break;
+              }
+              if (e->Type() == TT::kAggregateExp) {
+                const auto& agg = AsAgg(e);
+                if (agg.Distinct() || agg.HasWhereFilter() ||
+                    agg.NeedsGroupContext() || agg.HasInnerGroupBy()) {
+                  items_ok = false;
+                  break;
+                }
+                const auto at = agg.GetType();
+                if (at == AggregationType::kCount &&
+                    (!agg.Child() || IsStarColumn(agg.Child()))) {
+                  new_outer_sel.emplace_back(
+                      item.name, AggregateExpressionExp(
+                                     AggregationType::kSum,
+                                     ColumnValueExp(CN(b_eff, "__eag_cnt"))));
+                  continue;
+                }
+                if (!agg.Child() || !IsCol(agg.Child())) {
+                  items_ok = false;
+                  break;
+                }
+                const CN& cc = AsCol(agg.Child());
+                const int cs = resolve_side(cc);
+                if (cs == a_side) {
+                  if (at == AggregationType::kSum) {
+                    const int coff = a_sc.Offset(CN("", cc.name));
+                    if (coff < 0 || a_sc.GetColumn(static_cast<size_t>(coff))
+                                        .IsUnsigned()) {
+                      items_ok = false;
+                      break;
+                    }
+                    Expr scaled = BinaryExpressionExp(
+                        agg.Child(), BO::kMultiply,
+                        ColumnValueExp(CN(b_eff, "__eag_cnt")));
+                    new_outer_sel.emplace_back(
+                        item.name, AggregateExpressionExp(AggregationType::kSum,
+                                                          std::move(scaled)));
+                  } else if (at == AggregationType::kMin ||
+                             at == AggregationType::kMax) {
+                    new_outer_sel.push_back(item);
+                  } else {
+                    items_ok = false;
+                    break;
+                  }
+                } else if (cs == b_side) {
+                  if (at == AggregationType::kSum ||
+                      at == AggregationType::kCount ||
+                      at == AggregationType::kMin ||
+                      at == AggregationType::kMax) {
+                    const string col_alias =
+                        "__eag_" + to_string(b_sub_sel.size());
+                    b_sub_sel.emplace_back(
+                        col_alias, AggregateExpressionExp(
+                                       at, ColumnValueExp(CN(b_eff, cc.name))));
+                    const AggregationType outer_at =
+                        (at == AggregationType::kCount) ? AggregationType::kSum
+                                                        : at;
+                    new_outer_sel.emplace_back(
+                        item.name,
+                        AggregateExpressionExp(
+                            outer_at, ColumnValueExp(CN(b_eff, col_alias))));
+                  } else {
+                    items_ok = false;
+                    break;
+                  }
+                } else {
+                  items_ok = false;
+                  break;
+                }
+              } else {
+                const int em = expr_side_mask(e);
+                if (em != (1 << a_side) && em != 0) {
+                  items_ok = false;
+                  break;
+                }
+                new_outer_sel.push_back(item);
+              }
+            }
+            if (items_ok) {
+              auto b_sub = make_shared<SelStmt>();
+              SelSrc b_inner = b_src;
+              b_inner.join_type = JT::kCross;
+              b_inner.join_condition = nullptr;
+              b_sub->SetSources({std::move(b_inner)});
+              b_sub->SetSelectList(std::move(b_sub_sel));
+              b_sub->SetGroupBy({ColumnValueExp(CN(b_eff, b_key.name))});
+              Expr b_where =
+                  UnaryExpressionExp(ColumnValueExp(CN(b_eff, b_key.name)),
+                                     UnaryOperation::kIsNotNull);
+              for (const Expr& lp : local_preds[b_side]) {
+                b_where = BinaryExpressionExp(std::move(b_where), BO::kAnd, lp);
+              }
+              b_sub->SetWhereClause(std::move(b_where));
+
+              vector<SelSrc> new_srcs = sel.Sources();
+              new_srcs[static_cast<size_t>(b_side)].query = std::move(b_sub);
+              new_srcs[static_cast<size_t>(b_side)].alias = b_eff;
+              new_srcs[static_cast<size_t>(b_side)].table.clear();
+              new_srcs[1].join_type = JT::kInner;
+              new_srcs[1].join_condition = BinaryExpressionExp(
+                  ColumnValueExp(CN((a_side == 0) ? eff0 : eff1, a_key.name)),
+                  BO::kEquals, ColumnValueExp(CN(b_eff, b_key.name)));
+              Expr a_where;
+              for (const Expr& lp : local_preds[a_side]) {
+                a_where = a_where ? BinaryExpressionExp(std::move(a_where),
+                                                        BO::kAnd, lp)
+                                  : lp;
+              }
+              sel.SetSources(std::move(new_srcs));
+              sel.SetSelectList(std::move(new_outer_sel));
+              sel.SetWhereClause(std::move(a_where));
+              clear_plan_cache_candidate();
+            }
+          }
+        }
+      }
+    }
+  }
   unordered_map<string, Plan> derived_plans;
   // Bind any FROM references to inherited Shared-CTE plans passed from a
   // parent statement (multi-stage CTEs or nested derived tables over CTEs).
