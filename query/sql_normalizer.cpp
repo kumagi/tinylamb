@@ -837,13 +837,49 @@ bool FlattenGroupedDerivedJoinCore(Stmt* outer) {
           return it == outputs.end() ? nullopt : optional<Expr>(it->second);
         });
   };
-  auto m = MapClauses(*outer, sub, true, true);
+  auto is_shadow_alias = [&](const Str& name) {
+    return rg::any_of(outer->SelectList(), [&](const auto& item) {
+      if (item.name.empty() || !IdEq(item.name, name)) {
+        return false;
+      }
+      if (IsCol(item.expression)) {
+        const auto& c = Col(item.expression);
+        if (IdEq(c.name, name) &&
+            (c.schema.empty() || IdEq(c.schema, d.alias))) {
+          return false;
+        }
+      }
+      return true;
+    });
+  };
+  auto m = MapClauses(*outer, sub, true, false);
   if (!m.ok) {
     return false;
   }
+  auto no = outer->OrderBy();
+  for (auto& term : no) {
+    if (!term.ordinal_resolved && IsCol(term.expression)) {
+      const auto& c = Col(term.expression);
+      if (c.schema.empty() && is_shadow_alias(c.name)) {
+        continue;
+      }
+    }
+    if (!term.ordinal_resolved && term.expression &&
+        rg::any_of(term.expression->TouchedColumns(), [&](const CN& c) {
+          return c.schema.empty() && is_shadow_alias(c.name);
+        })) {
+      return false;
+    }
+    auto mapped = sub(term.expression);
+    if (!mapped) {
+      return false;
+    }
+    term.expression = std::move(*mapped);
+  }
   m.where = AndExpr(std::move(m.where), inner->WhereClause());
   outer->SetSources(inner->Sources());
-  ApplyClauses(outer, std::move(m), true, true);
+  ApplyClauses(outer, std::move(m), true, false);
+  outer->SetOrderBy(std::move(no));
   return true;
 }
 

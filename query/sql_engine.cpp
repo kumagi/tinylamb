@@ -2385,15 +2385,16 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
                    return t && t->GetSchema().Offset(CN("", tc.name)) >= 0;
                  }));
       correlated |= test_in_outer;
-      if (sub->SelectList().size() == 1 && sub->SelectList()[0].expression &&
-          sub->SelectList()[0].expression->Type() == TT::kColumnValue) {
-        const VT tt = resolve_col_type(tc, true);
-        const VT it = resolve_col_type(
-            sub->SelectList()[0].expression->AsColumnValue().GetColumnName(),
-            false);
-        if (tt != VT::kNull && it != VT::kNull && tt != it) {
-          return false;
-        }
+      if (sub->SelectList().size() != 1 || !sub->SelectList()[0].expression ||
+          sub->SelectList()[0].expression->Type() != TT::kColumnValue) {
+        return false;
+      }
+      const VT tt = resolve_col_type(tc, true);
+      const VT it = resolve_col_type(
+          sub->SelectList()[0].expression->AsColumnValue().GetColumnName(),
+          false);
+      if (tt != VT::kNull && it != VT::kNull && tt != it) {
+        return false;
       }
     }
     if (!correlated) {

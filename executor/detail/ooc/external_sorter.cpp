@@ -598,6 +598,7 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
     bool radix_ok = true;
     bool has_varchar = false;
     bool need_str_tiebreak = false;
+    size_t first_tiebreak_key = options_.keys.size();
     for (size_t k = 0; k < options_.keys.size() && radix_ok; ++k) {
       if (options_.keys[k].collation != Collation::kNone ||
           options_.keys[k].fold_ci_values) {
@@ -632,13 +633,16 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
           const std::string_view s = v.value.varchar_value;
           if (s.size() > kStrPrefix || s.find('\0') != std::string::npos) {
             need_str_tiebreak = true;
+            first_tiebreak_key = std::min(first_tiebreak_key, k);
           }
         }
       }
     }
     if (radix_ok) {
+      const size_t radix_key_count =
+          need_str_tiebreak ? (first_tiebreak_key + 1) : options_.keys.size();
       size_t key_width = 0;
-      for (size_t k = 0; k < options_.keys.size(); ++k) {
+      for (size_t k = 0; k < radix_key_count; ++k) {
         if (ktypes[k] == ValueType::kNull) {
           key_width += 1;
         } else if (ktypes[k] == ValueType::kVarChar) {
@@ -656,7 +660,7 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
       };
       for (size_t i = 0; i < n; ++i) {
         uint8_t* dst = norm.data() + i * key_width;
-        for (size_t k = 0; k < options_.keys.size(); ++k) {
+        for (size_t k = 0; k < radix_key_count; ++k) {
           const size_t col = options_.keys[k].column_index;
           const bool asc = key_orders_[k].Ascending();
           const bool nf = key_orders_[k].NullsFirst();
@@ -922,12 +926,13 @@ bool ExternalSorter::ShouldSkipTopKChunkRow(
       return false;
     }
   }
+  const size_t phys_idx = chunk.MapRowIndex(row_idx);
   const Row& heap_root = run_rows_.front();
   for (size_t i = 0; i < sql_key_count; ++i) {
     const size_t col_idx = options_.keys[i].column_index;
     const SortKeyOrder& order = key_orders_[i];
     const bool lhs_null = col_idx >= chunk.ColumnCount() ||
-                          chunk.ColumnAt(col_idx).IsNull(row_idx);
+                          chunk.ColumnAt(col_idx).IsNull(phys_idx);
     const bool rhs_null =
         col_idx >= heap_root.Count() || heap_root[col_idx].IsNull();
     if (lhs_null || rhs_null) {
@@ -944,7 +949,7 @@ bool ExternalSorter::ShouldSkipTopKChunkRow(
          col.Type() != ValueType::kDouble)) {
       return false;
     }
-    if (const int cmp = order.Compare(col.ValueAt(row_idx), rhs); cmp != 0) {
+    if (const int cmp = order.Compare(col.ValueAt(phys_idx), rhs); cmp != 0) {
       return cmp > 0;
     }
   }

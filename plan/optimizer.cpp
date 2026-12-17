@@ -1477,7 +1477,9 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
       spec.aliases.emplace(src.alias, src.table);
     }
     if (src.join_condition) {
-      jconds.push_back(src.join_condition);
+      for (Expr& jc : SplitConjuncts(src.join_condition)) {
+        jconds.push_back(std::move(jc));
+      }
     }
     const auto tbl = ctx.GetTable(PhysName(spec.aliases, rel));
     if (!tbl.HasValue()) {
