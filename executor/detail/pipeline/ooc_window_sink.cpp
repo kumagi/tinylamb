@@ -7106,25 +7106,28 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     call.out_type =
         output_schema_.GetColumn(input_schema_.ColumnCount() + oi).Type();
     if (fn == "ROW_NUMBER") {
-      if (!wf.args.empty()) {
+      if (!wf.args.empty() || call.out_type != ValueType::kInt64) {
         return std::shared_ptr<PipelineSource>{};
       }
       call.kind = TupleWinKind::kRowNumber;
       call.frame = TupleFrameKind::kRowsUnboundedToCurrent;
     } else if (fn == "RANK") {
-      if (!wf.args.empty()) {
+      if (!wf.args.empty() || call.out_type != ValueType::kInt64) {
         return std::shared_ptr<PipelineSource>{};
       }
       call.kind = TupleWinKind::kRank;
       call.frame = TupleFrameKind::kRangeUnboundedToCurrent;
     } else if (fn == "DENSE_RANK") {
-      if (!wf.args.empty()) {
+      if (!wf.args.empty() || call.out_type != ValueType::kInt64) {
         return std::shared_ptr<PipelineSource>{};
       }
       call.kind = TupleWinKind::kDenseRank;
       call.frame = TupleFrameKind::kRangeUnboundedToCurrent;
     } else if (fn == "COUNT" || fn == "SUM" || fn == "AVG" || fn == "MIN" ||
                fn == "MAX") {
+      if (fn == "COUNT" && call.out_type != ValueType::kInt64) {
+        return std::shared_ptr<PipelineSource>{};
+      }
       if (!wf.has_frame) {
         call.frame = grp.order_by.empty()
                          ? TupleFrameKind::kWholePartition

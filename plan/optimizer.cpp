@@ -31,6 +31,7 @@
 #include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
+#include "plan/aggregation_plan.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/distinct_plan.hpp"
 #include "plan/empty_plan.hpp"
@@ -1386,17 +1387,25 @@ Opt<Expr> QualifyExpr(const Expr& e, const ScopeMaps& in,
 struct DecorrSpec {
   JoinKind kind{};
   Exprs outer_keys, inner_keys, inner_conjs, residual_conjs;
+  Exprs inner_group_by;
+  Expr inner_having;
   Cols extra_outer_cols, extra_inner_cols;
   Strs from;
   StrMap aliases;
 };
 
 bool SameDecorr(const DecorrSpec& l, const DecorrSpec& r) {
+  const bool same_having =
+      (l.inner_having == nullptr && r.inner_having == nullptr) ||
+      (l.inner_having != nullptr && r.inner_having != nullptr &&
+       SamePrintedExpression(l.inner_having, r.inner_having));
   return l.kind == r.kind && l.from == r.from && l.aliases == r.aliases &&
+         same_having &&
          rg::equal(l.outer_keys, r.outer_keys, SamePrintedExpression) &&
          rg::equal(l.inner_keys, r.inner_keys, SamePrintedExpression) &&
          rg::equal(l.inner_conjs, r.inner_conjs, SamePrintedExpression) &&
-         rg::equal(l.residual_conjs, r.residual_conjs, SamePrintedExpression);
+         rg::equal(l.residual_conjs, r.residual_conjs, SamePrintedExpression) &&
+         rg::equal(l.inner_group_by, r.inner_group_by, SamePrintedExpression);
 }
 
 bool ColNonNull(const ScopeMaps& sc, const Col& col, TransactionContext& ctx) {
@@ -1478,13 +1487,18 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
   const SelectStatement& sub = *qe.Query();
   const bool limit_ok =
       !sub.HasLimit() || (exists && sub.Offset() == 0 && sub.Limit() > 0);
-  if (!sub.WithQueries().empty() || sub.Having() || !limit_ok ||
+  const bool grouped_exists = exists && !sub.GroupBy().empty();
+  const bool having_ok =
+      !sub.Having() || (grouped_exists && !HasQuery(sub.Having()));
+  const bool select_agg_ok =
+      grouped_exists || rg::none_of(sub.SelectList(), [](const Named& i) {
+        return rd::ContainsAggregate(i.expression);
+      });
+  if (!sub.WithQueries().empty() || !having_ok || !limit_ok ||
       sub.Offset() != 0 || sub.Sources().empty() || (exists && qe.Test()) ||
       (!exists && (sub.SelectList().size() != 1 ||
                    !IsCol(sub.SelectList().front().expression))) ||
-      rg::any_of(sub.SelectList(), [](const Named& i) {
-        return rd::ContainsAggregate(i.expression);
-      })) {
+      !select_agg_ok) {
     return nullopt;
   }
   DecorrSpec spec;
@@ -1589,7 +1603,31 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
     return nullopt;
   }
   if (exists) {
-    return spec.outer_keys.empty() ? nullopt : Opt<DecorrSpec>(std::move(spec));
+    if (spec.outer_keys.empty()) {
+      return nullopt;
+    }
+    if (sub.Having()) {
+      if (!spec.residual_conjs.empty() || sub.GroupBy().empty()) {
+        return nullopt;
+      }
+      const ScopeMaps empty_outer;
+      for (const Expr& g : sub.GroupBy()) {
+        if (g == nullptr || g->Type() == TT::kConstantValue || HasQuery(g)) {
+          return nullopt;
+        }
+        auto qg = QualifyExpr(g, inner_sc, empty_outer);
+        if (!qg) {
+          return nullopt;
+        }
+        spec.inner_group_by.push_back(std::move(*qg));
+      }
+      auto qh = QualifyExpr(sub.Having(), inner_sc, empty_outer);
+      if (!qh) {
+        return nullopt;
+      }
+      spec.inner_having = std::move(*qh);
+    }
+    return Opt<DecorrSpec>(std::move(spec));
   }
   if (!IsCol(qe.Test()) || qe.Test()->TouchedColumns().size() != 1 ||
       (qe.Mode() != QuantifierMode::kIn &&
@@ -2553,7 +2591,76 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         iq.select_.emplace_back(col);
       }
     }
+    if (spec.inner_having != nullptr) {
+      const auto add_delim_cols = [&](const Expr& e) {
+        if (!e) {
+          return;
+        }
+        for (const Col& col : e->TouchedColumns()) {
+          if (rg::find(seen, col) == seen.end()) {
+            seen.push_back(col);
+            iq.select_.emplace_back(col);
+          }
+        }
+      };
+      for (const Expr& g : spec.inner_group_by) {
+        add_delim_cols(g);
+      }
+      add_delim_cols(spec.inner_having);
+    }
     ASSIGN_OR_RETURN(Plan, ip, Optimize(iq, ctx, opts));
+    if (spec.inner_having != nullptr) {
+      // Neumann-Kemper DelimJoin: group inner rows by (corr_keys...,
+      // inner_group_by...) and apply HAVING before Semi/AntiJoin.
+      Nameds delim_aggs;
+      std::function<Expr(const Expr&)> lift_aggs = [&](const Expr& e) -> Expr {
+        if (!e) {
+          return e;
+        }
+        if (e->Type() == TT::kAggregateExp) {
+          const Str alias = "__delim_agg_" + std::to_string(delim_aggs.size());
+          delim_aggs.emplace_back(alias, e);
+          return ColumnValueExp(alias);
+        }
+        auto kids = ExpressionChildren(e);
+        if (kids.empty()) {
+          return e;
+        }
+        bool changed = false;
+        for (Expr& k : kids) {
+          Expr nk = lift_aggs(k);
+          if (nk != k) {
+            changed = true;
+            k = std::move(nk);
+          }
+        }
+        return changed ? WithExpressionChildren(e, std::move(kids)) : e;
+      };
+      Expr rewritten_having = lift_aggs(spec.inner_having);
+      AggregatePayload payload;
+      std::vector<Str> added_keys;
+      const auto add_group_key = [&](const Expr& k) {
+        const Str printed = k->ToString();
+        if (rg::find(added_keys, printed) == added_keys.end()) {
+          added_keys.push_back(printed);
+          payload.group_keys.emplace_back(IsCol(k) ? ColOf(k).name : Str{}, k);
+        }
+      };
+      for (const Expr& ik : spec.inner_keys) {
+        add_group_key(ik);
+      }
+      for (const Expr& ig : spec.inner_group_by) {
+        add_group_key(ig);
+      }
+      payload.aggregates = std::move(delim_aggs);
+      payload.having = std::move(rewritten_having);
+      payload.estimated_groups = std::max(1.0, ip->EmitRowCount() * 0.5);
+      if (opts.operator_memory_budget_bytes > 0) {
+        payload.memory.memory_budget_bytes = opts.operator_memory_budget_bytes;
+      }
+      ip = std::make_shared<HashAggregatePlan>(std::move(ip),
+                                               std::move(payload));
+    }
     prepared.emplace_back(std::move(spec), std::move(ip));
   }
   rg::stable_sort(prepared, [](const auto& a, const auto& b) {

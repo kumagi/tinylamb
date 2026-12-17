@@ -2349,5 +2349,80 @@ TEST_F(SelectRewritesTest,
   EXPECT_EQ(agg_count, 4U);
 }
 
+TEST_F(SelectRewritesTest, DelimJoinUnnestsGroupedHavingExistsAndNotExists) {
+  auto exec_dml = [&](const std::string& sql) {
+    auto res = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(res.HasValue()) << engine_->LastError() << " for " << sql;
+    Row row;
+    while (res.Value().Next(&row)) {
+      row = Row();
+    }
+    ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+  };
+  exec_dml("CREATE TABLE dj_o (k INT64);");
+  exec_dml("CREATE TABLE dj_r (k INT64, g INT64, v INT64);");
+  exec_dml("INSERT INTO dj_o VALUES (1), (2), (3), (NULL);");
+  exec_dml(
+      "INSERT INTO dj_r VALUES "
+      "(1, 10, 5), (1, 10, 7), (1, 20, 1), "
+      "(2, 10, 3), (2, 20, 4), (NULL, 10, 100);");
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+
+  auto run_ids = [&](const std::string& sql) {
+    auto res = engine_->Execute(*ctx_, sql);
+    EXPECT_TRUE(res.HasValue()) << engine_->LastError();
+    std::vector<Value> out;
+    if (res.HasValue()) {
+      Row row;
+      while (res.Value().Next(&row)) {
+        out.push_back(row[0]);
+        row = Row();
+      }
+      EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess);
+    }
+    return out;
+  };
+  auto explain_text = [&](const std::string& sql) {
+    auto res = engine_->Execute(*ctx_, "EXPLAIN " + sql);
+    EXPECT_TRUE(res.HasValue()) << engine_->LastError();
+    std::string text;
+    if (res.HasValue()) {
+      Row row;
+      while (res.Value().Next(&row)) {
+        text += row[0].AsStringView();
+        text.push_back('\n');
+        row = Row();
+      }
+    }
+    return text;
+  };
+
+  const std::string exists_sql =
+      "SELECT o.k FROM dj_o o "
+      "WHERE EXISTS (SELECT 1 FROM dj_r r WHERE r.k = o.k "
+      "              GROUP BY r.g HAVING SUM(r.v) > 10) "
+      "ORDER BY o.k NULLS LAST";
+  const std::string exists_plan = explain_text(exists_sql);
+  EXPECT_NE(exists_plan.find("Semi"), std::string::npos) << exists_plan;
+  EXPECT_EQ(exists_plan.find("EXISTS"), std::string::npos) << exists_plan;
+  const auto exists_rows = run_ids(exists_sql);
+  ASSERT_EQ(exists_rows.size(), 1U);
+  EXPECT_EQ(exists_rows[0], Value(int64_t{1}));
+
+  const std::string not_exists_sql =
+      "SELECT o.k FROM dj_o o "
+      "WHERE NOT EXISTS (SELECT 1 FROM dj_r r WHERE r.k = o.k "
+      "                  GROUP BY r.g HAVING SUM(r.v) > 10) "
+      "ORDER BY o.k NULLS LAST";
+  const std::string not_exists_plan = explain_text(not_exists_sql);
+  EXPECT_NE(not_exists_plan.find("Anti"), std::string::npos) << not_exists_plan;
+  const auto not_exists_rows = run_ids(not_exists_sql);
+  ASSERT_EQ(not_exists_rows.size(), 3U);
+  EXPECT_EQ(not_exists_rows[0], Value(int64_t{2}));
+  EXPECT_EQ(not_exists_rows[1], Value(int64_t{3}));
+  EXPECT_TRUE(not_exists_rows[2].IsNull());
+}
+
 }  // namespace
 }  // namespace tinylamb
