@@ -39,6 +39,7 @@
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/query_data.hpp"
+#include "plan/relation_rename_plan.hpp"
 #include "plan/relational_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
@@ -2237,7 +2238,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     schemas.emplace(rel, tbl->GetSchema());
   }
   for (const auto& [rel, der] : q.derived_plans_) {
-    if (der != nullptr) {
+    if (der != nullptr && der->NodeKind() == PlanKind::kRelationRename &&
+        static_cast<const RelationRenamePlan*>(der.get())->IsSharedCte()) {
       schemas.emplace(rel, der->GetSchema());
     }
   }

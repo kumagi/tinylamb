@@ -3289,10 +3289,16 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       }
       const double access = ToD(std::max<size_t>(1, dp->AccessRowCount()));
       double emit = ToD(dp->EmitRowCount());
-      if (const Expr& gf = a.m.Get(a.g).filter; gf && !IsConstTrue(gf)) {
-        const TableStatistics stats = dp->GetStats();
-        dp = make_shared<SelectionPlan>(std::move(dp), gf, stats);
-        emit = std::max(1.0, emit * 0.25);
+      const bool is_shared_cte =
+          dp->NodeKind() == PlanKind::kRelationRename &&
+          static_cast<const RelationRenamePlan*>(dp.get())->IsSharedCte();
+      if (is_shared_cte) {
+        if (const Expr& gf = a.m.Get(a.g).filter;
+            gf && !IsConstTrue(gf) && !relational_detail::ContainsQuery(gf)) {
+          const TableStatistics stats = dp->GetStats();
+          dp = make_shared<SelectionPlan>(std::move(dp), gf, stats);
+          emit = std::max(1.0, emit * 0.25);
+        }
       }
       return One(std::move(dp), access, emit);
     });

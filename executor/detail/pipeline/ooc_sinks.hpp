@@ -288,9 +288,6 @@ class OocGroupAggSink final : public PipelineSink {
   OocGroupAggSink& operator=(OocGroupAggSink&&) = delete;
   ~OocGroupAggSink() override;
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
-  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
-    return true;
-  }
   [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
     return size_t{64} << 10;
   }
@@ -606,9 +603,6 @@ class OocFusedFilterAggSink final : public PipelineSink {
                         std::string label = "FusedFilterAgg",
                         std::string explain_header = "");
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
-  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
-    return true;
-  }
   [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
     return size_t{64} << 10;
   }

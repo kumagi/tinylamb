@@ -3361,6 +3361,10 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
           return false;
         }
         if (left.is_scalar && right.is_scalar) {
+          if (!PlainStringComparable(left.scalar_varchar) &&
+              !PlainStringComparable(right.scalar_varchar)) {
+            return false;
+          }
           bool ok = false;
           stack.push_back(
               VecSlot::ScalarInt(static_cast<int64_t>(EvalScalarCompare(
@@ -3374,20 +3378,32 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         bool ok = false;
         if (ls != nullptr && rs != nullptr) {
           for (size_t i = 0; i < n; ++i) {
-            dst[i] = static_cast<int64_t>(
-                EvalScalarCompare(bop, ls[i].View(), rs[i].View(), &ok));
+            const std::string_view lv = ls[i].View();
+            const std::string_view rv = rs[i].View();
+            if (!PlainStringComparable(lv) && !PlainStringComparable(rv)) {
+              return false;
+            }
+            dst[i] = static_cast<int64_t>(EvalScalarCompare(bop, lv, rv, &ok));
           }
         } else if (ls != nullptr) {
           const std::string_view rv = right.scalar_varchar;
+          const bool r_plain = PlainStringComparable(rv);
           for (size_t i = 0; i < n; ++i) {
-            dst[i] = static_cast<int64_t>(
-                EvalScalarCompare(bop, ls[i].View(), rv, &ok));
+            const std::string_view lv = ls[i].View();
+            if (!r_plain && !PlainStringComparable(lv)) {
+              return false;
+            }
+            dst[i] = static_cast<int64_t>(EvalScalarCompare(bop, lv, rv, &ok));
           }
         } else if (rs != nullptr) {
           const std::string_view lv = left.scalar_varchar;
+          const bool l_plain = PlainStringComparable(lv);
           for (size_t i = 0; i < n; ++i) {
-            dst[i] = static_cast<int64_t>(
-                EvalScalarCompare(bop, lv, rs[i].View(), &ok));
+            const std::string_view rv = rs[i].View();
+            if (!l_plain && !PlainStringComparable(rv)) {
+              return false;
+            }
+            dst[i] = static_cast<int64_t>(EvalScalarCompare(bop, lv, rv, &ok));
           }
         } else {
           return false;

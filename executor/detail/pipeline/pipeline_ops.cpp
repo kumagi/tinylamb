@@ -1806,6 +1806,7 @@ bool ParallelTableScanSource::CanUseLSTableFastPath(
     const Transaction& txn) const noexcept {
   if (table_ == nullptr || lstable_store_ == nullptr ||
       lstable_store_->is_block_lazy || lstable_store_->blocks.empty() ||
+      lstable_store_->has_unsigned_column ||
       !composite_runtime_filters_.empty() || !typed_decode_ok_ ||
       !IsCleanReadOnlySnapshot(txn) || table_->RowsRewrittenInPlace() ||
       lstable_store_->uncommitted_owner_txn != 0 ||
