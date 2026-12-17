@@ -522,20 +522,6 @@ struct GroupedRewriter {
       }
       case TT::kIntervalExp:
         return expr;
-      case TT::kQueryExp: {
-        const auto& qe = expr->AsQueryExpression();
-        if (!qe.Test()) {
-          return expr;
-        }
-        auto cloned = make_shared<QueryExpression>(
-            qe.Query(), Rewrite(qe.Test()), qe.Exists(), qe.Negated(), qe.Op(),
-            qe.Mode());
-        if (qe.ArrayResult()) {
-          cloned->SetArrayResult(true);
-          cloned->SetArrayElementSqlType(qe.ArrayElementSqlType());
-        }
-        return cloned;
-      }
       case TT::kAggregateExp: {
         const auto& ae = AsAgg(expr);
         const bool count_star = ae.GetType() == AT::kCount && !ae.Distinct() &&
@@ -597,6 +583,171 @@ struct GroupedRewriter {
       case TT::kArrayExp: {
         const auto& arr = expr->AsArrayExpression();
         return ArrayExpressionExp(MapVec(arr.Elements()), arr.ElementSqlType());
+      }
+      case TT::kQueryExp: {
+        const auto& qe = expr->AsQueryExpression();
+        Expr new_test = qe.Test() ? Rewrite(qe.Test()) : Expr{};
+        shared_ptr<SelStmt> new_sub = qe.Query();
+        if (new_sub) {
+          auto rewrite_sub =
+              [&](auto&& self_s, const SelStmt& st,
+                  unordered_set<string> shadow_rels,
+                  unordered_set<string> shadow_cols) -> shared_ptr<SelStmt> {
+            auto copy = make_shared<SelStmt>(st);
+            for (const auto& s : copy->Sources()) {
+              if (!s.alias.empty()) {
+                shadow_rels.insert(AsciiToLower(s.alias));
+              } else if (!s.table.empty()) {
+                shadow_rels.insert(AsciiToLower(s.table));
+              }
+              if (s.unnest) {
+                if (!s.alias.empty()) {
+                  shadow_cols.insert(AsciiToLower(s.alias));
+                }
+                if (!s.offset_alias.empty()) {
+                  shadow_cols.insert(AsciiToLower(s.offset_alias));
+                }
+              }
+              if (s.query) {
+                for (const auto& ne : s.query->SelectList()) {
+                  if (!ne.name.empty()) {
+                    shadow_cols.insert(AsciiToLower(ne.name));
+                  }
+                }
+              }
+            }
+            auto rw_e = [&](auto&& self_e, const Expr& e) -> Expr {
+              if (!e) {
+                return e;
+              }
+              if (e->Type() == TT::kColumnValue) {
+                const CN& c = AsCol(e);
+                if (c.name == "*") {
+                  return e;
+                }
+                if (!c.schema.empty() &&
+                    shadow_rels.contains(AsciiToLower(c.schema))) {
+                  return e;
+                }
+                if (c.schema.empty() &&
+                    shadow_cols.contains(AsciiToLower(c.name))) {
+                  return e;
+                }
+                if (auto it = group_by_expr.find(e);
+                    it != group_by_expr.end()) {
+                  return MakeSynthCol("__tinylamb_grp_" +
+                                      to_string(it->second));
+                }
+                const int off = ColOffset(e, core_schema);
+                if (off >= 0) {
+                  if (auto it = group_by_core_slot.find(off);
+                      it != group_by_core_slot.end()) {
+                    return MakeSynthCol("__tinylamb_grp_" +
+                                        to_string(it->second));
+                  }
+                }
+                return e;
+              }
+              if (e->Type() == TT::kQueryExp) {
+                const auto& iq = e->AsQueryExpression();
+                Expr itest = iq.Test() ? self_e(self_e, iq.Test()) : Expr{};
+                shared_ptr<SelStmt> isub =
+                    iq.Query()
+                        ? self_s(self_s, *iq.Query(), shadow_rels, shadow_cols)
+                        : nullptr;
+                auto cl = make_shared<QueryExpression>(
+                    std::move(isub), std::move(itest), iq.Exists(),
+                    iq.Negated(), iq.Op(), iq.Mode());
+                if (iq.ArrayResult()) {
+                  cl->SetArrayResult(true);
+                  cl->SetArrayElementSqlType(iq.ArrayElementSqlType());
+                }
+                return cl;
+              }
+              vector<Expr> kids = ExpressionChildren(e);
+              bool ch = false;
+              for (Expr& k : kids) {
+                Expr nk = self_e(self_e, k);
+                if (nk != k) {
+                  k = std::move(nk);
+                  ch = true;
+                }
+              }
+              return ch ? WithExpressionChildren(e, std::move(kids)) : e;
+            };
+            if (copy->WhereClause()) {
+              copy->SetWhereClause(rw_e(rw_e, copy->WhereClause()));
+            }
+            if (copy->Having()) {
+              copy->SetHaving(rw_e(rw_e, copy->Having()));
+            }
+            if (copy->Qualify()) {
+              copy->SetQualify(rw_e(rw_e, copy->Qualify()));
+            }
+            if (!copy->SelectList().empty()) {
+              vector<NamedExpr> sl = copy->SelectList();
+              for (auto& ne : sl) {
+                ne.expression = rw_e(rw_e, ne.expression);
+              }
+              copy->SetSelectList(std::move(sl));
+            }
+            if (!copy->GroupBy().empty()) {
+              vector<Expr> gb = copy->GroupBy();
+              for (auto& g : gb) {
+                g = rw_e(rw_e, g);
+              }
+              copy->SetGroupBy(std::move(gb));
+            }
+            if (!copy->OrderBy().empty()) {
+              auto ob = copy->OrderBy();
+              for (auto& t : ob) {
+                t.expression = rw_e(rw_e, t.expression);
+              }
+              copy->SetOrderBy(std::move(ob));
+            }
+            if (!copy->Sources().empty()) {
+              auto srcs = copy->Sources();
+              for (auto& s : srcs) {
+                if (s.unnest) {
+                  s.unnest = rw_e(rw_e, s.unnest);
+                }
+                if (s.join_condition) {
+                  s.join_condition = rw_e(rw_e, s.join_condition);
+                }
+                if (s.query) {
+                  s.query = self_s(self_s, *s.query, shadow_rels, shadow_cols);
+                }
+              }
+              copy->SetSources(std::move(srcs));
+            }
+            if (!copy->UnionAll().empty()) {
+              vector<shared_ptr<SelStmt>> nb;
+              for (const auto& br : copy->UnionAll()) {
+                nb.push_back(br ? self_s(self_s, *br, shadow_rels, shadow_cols)
+                                : nullptr);
+              }
+              const auto kinds = copy->SetOperationKinds();
+              const auto matches = copy->Matches();
+              copy->ClearUnionAll();
+              for (size_t i = 0; i < nb.size(); ++i) {
+                copy->AddSetOperation(
+                    i < kinds.size() ? kinds[i] : SetOperationKind::kUnionAll,
+                    std::move(nb[i]),
+                    i < matches.size() ? matches[i] : SetOperationMatch{});
+              }
+            }
+            return copy;
+          };
+          new_sub = rewrite_sub(rewrite_sub, *new_sub, {}, {});
+        }
+        auto cl = make_shared<QueryExpression>(
+            std::move(new_sub), std::move(new_test), qe.Exists(), qe.Negated(),
+            qe.Op(), qe.Mode());
+        if (qe.ArrayResult()) {
+          cl->SetArrayResult(true);
+          cl->SetArrayElementSqlType(qe.ArrayElementSqlType());
+        }
+        return cl;
       }
       default:
         return fail();
@@ -688,6 +839,7 @@ struct PreparedGroupedPlan {
   bool use_stream_agg{false};
   bool distinct{false};
   bool with_ties{false};
+  vector<slot_t> distinct_on_slots;
   optional<size_t> opt_limit;
   size_t offset{0};
   bool has_limit{false};
@@ -699,9 +851,8 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
     const std::function<Expr(const Expr&)>& resolve_alias,
     const Schema* override_output_schema = nullptr,
     const Plan& core_plan = nullptr) {
-  if (select.HasDistinctOn() || select.AsStruct() || select.IsGroupByAll() ||
-      select.ForUpdate() || !select.UnionAll().empty() ||
-      select.GetSetOperationTree() != nullptr ||
+  if (select.AsStruct() || select.IsGroupByAll() || select.ForUpdate() ||
+      !select.UnionAll().empty() || select.GetSetOperationTree() != nullptr ||
       rd::HasWindowFunctions(select) ||
       (override_output_schema != nullptr &&
        override_output_schema->ColumnCount() != select.SelectList().size())) {
@@ -881,6 +1032,28 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
         .collation = coll,
     });
   }
+  vector<slot_t> distinct_on_slots;
+  if (select.HasDistinctOn()) {
+    distinct_on_slots.reserve(select.DistinctOn().size());
+    for (size_t i = 0; i < select.DistinctOn().size(); ++i) {
+      const Expr& de = select.DistinctOn()[i];
+      if (!de) {
+        return nullopt;
+      }
+      Expr rw = rewriter.Rewrite(
+          expand(expand, resolve_alias ? resolve_alias(de) : de, 0));
+      if (alias_overflow || !rewriter.valid) {
+        return nullopt;
+      }
+      string col_name = "__tinylamb_don_" + to_string(i);
+      while (reserved.contains(AsciiToLower(col_name))) {
+        col_name.push_back('_');
+      }
+      reserved.insert(AsciiToLower(col_name));
+      distinct_on_slots.push_back(static_cast<slot_t>(proj_items.size()));
+      proj_items.emplace_back(col_name, std::move(rw));
+    }
+  }
   if (rewriter.group_keys.empty() && rewriter.agg_exprs.empty()) {
     if (!select.IsGroupAll()) {
       return nullopt;
@@ -995,7 +1168,8 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
       select.HasLimit() ? optional<size_t>(select.Limit()) : nullopt;
   optional<OocGroupAggSink::TopKHint> topk_hint;
   if (!rewriter.group_keys.empty() && !having_rewritten && !select.Distinct() &&
-      !select.WithTies() && !order_keys.empty() && opt_limit.has_value()) {
+      !select.HasDistinctOn() && !select.WithTies() && !order_keys.empty() &&
+      opt_limit.has_value()) {
     constexpr size_t kMax = std::numeric_limits<size_t>::max();
     OocGroupAggSink::TopKHint cand;
     cand.keep_count = *opt_limit <= kMax - select.Offset()
@@ -1037,6 +1211,7 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
       .use_stream_agg = use_stream_agg,
       .distinct = select.Distinct(),
       .with_ties = select.WithTies(),
+      .distinct_on_slots = std::move(distinct_on_slots),
       .opt_limit = opt_limit,
       .offset = select.Offset(),
       .has_limit = select.HasLimit(),
@@ -1214,11 +1389,12 @@ Status EmitPreparedGroupedStages(PreparedGroupedPlan* prep,
   }
   stream->operators.push_back(
       make_shared<ProjectOp>(std::move(prep->proj_items), prep->agg_schema));
+  const bool has_distinct_on = !prep->distinct_on_slots.empty();
   const bool distinct_over_hidden_order =
-      prep->distinct && !prep->order_keys.empty() &&
+      !has_distinct_on && prep->distinct && !prep->order_keys.empty() &&
       prep->effective_proj_schema.ColumnCount() >
           prep->final_schema.ColumnCount();
-  if (prep->distinct && !distinct_over_hidden_order) {
+  if (!has_distinct_on && prep->distinct && !distinct_over_hidden_order) {
     RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
         graph, stream,
         make_shared<OocDistinctSink>(prep->effective_proj_schema,
@@ -1227,7 +1403,8 @@ Status EmitPreparedGroupedStages(PreparedGroupedPlan* prep,
   }
   stream->schema = prep->effective_proj_schema;
   if (!prep->order_keys.empty()) {
-    const bool apply_limit_in_sort = !distinct_over_hidden_order;
+    const bool apply_limit_in_sort =
+        !distinct_over_hidden_order && !has_distinct_on;
     const string label =
         (apply_limit_in_sort && prep->opt_limit.has_value()) ? "TopN" : "Sort";
     RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
@@ -1238,6 +1415,13 @@ Status EmitPreparedGroupedStages(PreparedGroupedPlan* prep,
             apply_limit_in_sort ? prep->offset : 0, label,
             apply_limit_in_sort && prep->with_ties),
         label, stream->schema));
+    if (has_distinct_on) {
+      RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
+          graph, stream,
+          make_shared<OocDistinctSink>(
+              stream->schema, std::move(prep->distinct_on_slots), "DistinctOn"),
+          "DistinctOn", stream->schema));
+    }
     stream->operators.push_back(make_shared<ProjectOp>(
         std::move(prep->strip_items), prep->effective_proj_schema));
     if (distinct_over_hidden_order) {
@@ -1246,14 +1430,26 @@ Status EmitPreparedGroupedStages(PreparedGroupedPlan* prep,
           make_shared<OocDistinctSink>(prep->final_schema, vector<slot_t>{},
                                        "Distinct"),
           "Distinct", prep->final_schema));
-      if (prep->opt_limit.has_value() || prep->offset > 0) {
-        stream->operators.push_back(
-            make_shared<LimitOp>(prep->limit, prep->offset, prep->has_limit));
-      }
     }
-  } else if (prep->opt_limit.has_value() || prep->offset > 0) {
-    stream->operators.push_back(
-        make_shared<LimitOp>(prep->limit, prep->offset, prep->has_limit));
+    if ((distinct_over_hidden_order || has_distinct_on) &&
+        (prep->opt_limit.has_value() || prep->offset > 0)) {
+      stream->operators.push_back(
+          make_shared<LimitOp>(prep->limit, prep->offset, prep->has_limit));
+    }
+  } else {
+    if (has_distinct_on) {
+      RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
+          graph, stream,
+          make_shared<OocDistinctSink>(
+              stream->schema, std::move(prep->distinct_on_slots), "DistinctOn"),
+          "DistinctOn", stream->schema));
+      stream->operators.push_back(make_shared<ProjectOp>(
+          std::move(prep->strip_items), prep->effective_proj_schema));
+    }
+    if (prep->opt_limit.has_value() || prep->offset > 0) {
+      stream->operators.push_back(
+          make_shared<LimitOp>(prep->limit, prep->offset, prep->has_limit));
+    }
   }
   stream->schema = prep->final_schema;
   stream->scan_origin.reset();

@@ -4811,6 +4811,20 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       }
       return;
     }
+    if (rd::ContainsQuery(expr)) {
+      for (const SelSrc& src : select.Sources()) {
+        shared_ptr<Table> holder;
+        const Schema* s =
+            ResolveSourceSchema(src, ctx, lifted, derived_plans, &holder);
+        if (!s) {
+          continue;
+        }
+        const string rel = SourceEffectiveName(src);
+        for (size_t i = 0; i < s->ColumnCount(); ++i) {
+          push_unique_col(required, CN(rel, s->GetColumn(i).Name().name));
+        }
+      }
+    }
     for (const CN& col : expr->TouchedColumns()) {
       push_unique_col(required, col);
     }
@@ -7712,6 +7726,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                 return n;
               }
               if (ss.query) {
+                if (ss.query->Sources().empty() || HasSetOps(*ss.query)) {
+                  return n;
+                }
                 vector<Column> dcols;
                 for (const NamedExpr& item : ss.query->SelectList()) {
                   string cn = item.name;
@@ -10292,12 +10309,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       !plan->EnforcesDistinct();
   if (derived_plan_out != nullptr) {
     if ((sel.WithTies() && (sel.HasLimit() || sel.Offset() != 0)) ||
-        sel.HasDistinctOn() ||
         (needs_distinct && visible_columns != query.select_.size())) {
       return Status::kNotImplemented;
     }
     Plan result = std::move(plan);
-    if (needs_distinct) {
+    if (needs_distinct && !sel.HasDistinctOn()) {
       result = make_shared<DistinctPlan>(std::move(result));
     }
     const vector<Expr>& ordering_keys = order_needs_projection_binding
@@ -10317,6 +10333,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         });
       }
       result = make_shared<SortPlan>(std::move(result), std::move(keys));
+    }
+    if (sel.HasDistinctOn()) {
+      result = make_shared<DistinctPlan>(std::move(result), sel.DistinctOn());
     }
     if ((sel.HasLimit() || sel.Offset() != 0) &&
         !result->EnforcesLimit(sel.Limit(), sel.Offset())) {

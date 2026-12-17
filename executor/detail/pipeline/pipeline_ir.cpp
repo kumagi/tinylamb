@@ -568,27 +568,66 @@ class PipelineEvaluationContext final : public EvaluationContext {
           }
         }
         std::vector<slot_t> outer_slots;
-        auto scan_expr = [&](auto&& self_e, const Expression& e) -> void {
-          if (!e) {
-            return;
-          }
-          if (e->Type() == TypeTag::kColumnValue) {
-            const ColumnName& cn = e->AsColumnValue().GetColumnName();
-            if (!cn.schema.empty() &&
-                inner_rels.contains(AsciiToLower(cn.schema))) {
-              return;
+        auto add_outer_match = [&](const ColumnName& cn) {
+          auto find_slot = [&](const ColumnName& probe) -> int {
+            const int exact = outer_schema->Offset(probe);
+            if (exact >= 0 && static_cast<size_t>(exact) < outer_row->Count()) {
+              return exact;
             }
-            const slot_t off = outer_schema->Offset(cn);
-            if (off >= 0 && static_cast<size_t>(off) < outer_row->Count()) {
-              outer_slots.push_back(off);
+            for (slot_t i = 0; i < outer_schema->ColumnCount(); ++i) {
+              if (i >= outer_row->Count()) {
+                break;
+              }
+              const ColumnName& sc = outer_schema->GetColumn(i).Name();
+              if (AsciiToLower(sc.name) != AsciiToLower(probe.name)) {
+                continue;
+              }
+              if (probe.schema.empty() ||
+                  AsciiToLower(sc.schema) == AsciiToLower(probe.schema) ||
+                  AsciiToLower(outer_schema->Name()) ==
+                      AsciiToLower(probe.schema)) {
+                return static_cast<int>(i);
+              }
             }
-            return;
+            return -1;
+          };
+          int off = find_slot(cn);
+          if (off < 0) {
+            if (const size_t dot = cn.name.find('.');
+                dot != std::string::npos) {
+              off = find_slot(ColumnName(cn.schema, cn.name.substr(0, dot)));
+            }
           }
-          for (const auto& c : ExpressionChildren(e)) {
-            self_e(self_e, c);
+          if (off >= 0) {
+            outer_slots.push_back(static_cast<slot_t>(off));
           }
         };
         auto scan_stmt = [&](auto&& self_s, const SelectStatement& st) -> void {
+          auto scan_expr = [&](auto&& self_e, const Expression& e) -> void {
+            if (!e) {
+              return;
+            }
+            if (e->Type() == TypeTag::kColumnValue) {
+              const ColumnName& cn = e->AsColumnValue().GetColumnName();
+              if (!cn.schema.empty() &&
+                  inner_rels.contains(AsciiToLower(cn.schema))) {
+                return;
+              }
+              add_outer_match(cn);
+              return;
+            }
+            if (e->Type() == TypeTag::kQueryExp) {
+              const auto& qe = e->AsQueryExpression();
+              self_e(self_e, qe.Test());
+              if (qe.Query()) {
+                self_s(self_s, *qe.Query());
+              }
+              return;
+            }
+            for (const auto& c : ExpressionChildren(e)) {
+              self_e(self_e, c);
+            }
+          };
           for (const auto& it : st.SelectList()) {
             scan_expr(scan_expr, it.expression);
           }
@@ -602,6 +641,18 @@ class PipelineEvaluationContext final : public EvaluationContext {
             scan_expr(scan_expr, o.expression);
           }
           for (const auto& s : st.Sources()) {
+            if (!s.unnest && !s.query && !s.table.empty()) {
+              if (const size_t dot = s.table.find('.');
+                  dot != std::string::npos) {
+                const std::string head = s.table.substr(0, dot);
+                const std::string rest = s.table.substr(dot + 1);
+                const size_t dot2 = rest.find('.');
+                const std::string seg1 =
+                    dot2 == std::string::npos ? rest : rest.substr(0, dot2);
+                add_outer_match(ColumnName(head, seg1));
+                add_outer_match(ColumnName("", head));
+              }
+            }
             scan_expr(scan_expr, s.join_condition);
             scan_expr(scan_expr, s.unnest);
             if (s.query) {
