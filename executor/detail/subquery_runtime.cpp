@@ -1229,81 +1229,6 @@ void TryPushIntoDerivedGroupedSource(Stmt* part, size_t slot,
   part->SetSources({std::move(updated)});
 }
 
-void CollapseDistinctInequalitySelfJoin(Txn* ctx, const Stmt& consumer,
-                                        const StmtPtr& grouped) {
-  if (ctx == nullptr || grouped == nullptr || grouped->Sources().size() != 2 ||
-      grouped->GroupBy().size() != 1 || grouped->SelectList().size() != 1 ||
-      grouped->Having() || grouped->Qualify()) {
-    return;
-  }
-  const Src& s0 = grouped->Sources()[0];
-  const Src& s1 = grouped->Sources()[1];
-  const auto plain = [](const Src& s) {
-    return !s.table.empty() && !s.query && IsPlainSource(s) &&
-           IsInnerOrCross(s.join_type);
-  };
-  const Str a0 = SrcQual(s0), a1 = SrcQual(s1);
-  if (!plain(s0) || !plain(s1) || !IdentifierEquals(s0.table, s1.table) ||
-      IdentifierEquals(a0, a1) ||
-      rg::any_of(consumer.WithQueries(), [&](const auto& e) {
-        return IdentifierEquals(e.first, s0.table);
-      })) {
-    return;
-  }
-  auto tbl = ctx->GetTable(s0.table);
-  const Exprs conjs = CollectWhereAndOn(*grouped);
-  if (!tbl.HasValue() || tbl.Value() == nullptr || conjs.size() != 2) {
-    return;
-  }
-  const Schema& base = tbl.Value()->GetSchema();
-  const Vec<Schema> sides{QualifySchema(base, a0), QualifySchema(base, a1)};
-  const auto side_of = [&](const Expr& e) {
-    const auto* cn = AsCol(e);
-    return cn != nullptr ? ResolveUniqueOwner(sides, *cn) : nullopt;
-  };
-  Opt<size_t> eq_slot, neq_slot;
-  for (const Expr& term : conjs) {
-    const auto* bin = AsBin(term);
-    if (bin == nullptr) {
-      return;
-    }
-    const auto l = side_of(bin->Left()), r = side_of(bin->Right());
-    auto* dst = bin->Op() == BO::kEquals
-                    ? &eq_slot
-                    : (bin->Op() == BO::kNotEquals ? &neq_slot : nullptr);
-    if (!l || !r || l->first == r->first || l->second != r->second ||
-        dst == nullptr || dst->has_value()) {
-      return;
-    }
-    *dst = l->second;
-  }
-  if (!eq_slot || !neq_slot || *eq_slot >= base.ColumnCount() ||
-      *neq_slot >= base.ColumnCount() ||
-      !IsIntOrDate(base.GetColumn(*neq_slot).Type())) {
-    return;
-  }
-  const auto sel = side_of(grouped->SelectList()[0].expression);
-  const auto grp = side_of(grouped->GroupBy()[0]);
-  if (!sel || !grp || sel->second != *eq_slot || grp->second != *eq_slot) {
-    return;
-  }
-  const Str out_name = ProjectionName(grouped->SelectList()[0], 0);
-  Expr k = ColumnValueExp(Col(a0, base.GetColumn(*eq_slot).Name().name));
-  Expr v = ColumnValueExp(Col(a0, base.GetColumn(*neq_slot).Name().name));
-  Src single = s0;
-  single.join_type = JoinType::kCross;
-  single.join_condition.reset();
-  grouped->SetSources({std::move(single)});
-  grouped->SetSelectList({NamedExpression(out_name, k)});
-  grouped->SetGroupBy({k});
-  grouped->SetWhereClause(BinaryExpressionExp(
-      UnaryExpressionExp(k, UnaryOperation::kIsNotNull), BO::kAnd,
-      UnaryExpressionExp(v, UnaryOperation::kIsNotNull)));
-  grouped->SetHaving(BinaryExpressionExp(AggregateExpressionExp(AT::kMin, v),
-                                         BO::kNotEquals,
-                                         AggregateExpressionExp(AT::kMax, v)));
-}
-
 }  // namespace
 
 StmtPtr PushGroupedCteJoinDomains(Txn& context, const Stmt& consumer,
@@ -1499,7 +1424,7 @@ StmtPtr PushSharedGroupedCtePredicates(Txn& context, const Stmt& consumer,
 }
 
 StmtPtr GroupPresenceOnlyCte(const Stmt& consumer, const Str& name,
-                             Txn* context) {
+                             Txn* /*context*/) {
   const auto found = consumer.WithQueries().find(name);
   if (found == consumer.WithQueries().end() || !found->second ||
       consumer.IsRecursiveWith(name)) {
@@ -1626,7 +1551,6 @@ StmtPtr GroupPresenceOnlyCte(const Stmt& consumer, const Str& name,
   auto grouped = std::make_shared<Stmt>(body);
   grouped->SetSelectList(std::move(proj));
   grouped->SetGroupBy(std::move(keys));
-  CollapseDistinctInequalitySelfJoin(context, consumer, grouped);
   return grouped;
 }
 
@@ -2125,143 +2049,13 @@ void PropagateCancel(const Status& err, Status* scalar_err) {
   }
 }
 
-bool TryBuildParallelPreaggGroups(
-    Relation& source, const CI& created, const CompiledScanFilter& filter,
-    const Vec<AggColCompare>& cmps,
-    const Vec<const AggregateExpression*>& agg_exprs,
-    const Vec<AggregateAccumulator::Shape>& agg_shapes,
-    const Vec<Opt<slot_t>>& child_cols, bool integer_key, bool use_flat,
-    IntGroupMapAdapter<AggGroupState>& out_groups,
-    const std::function<void(const Row&)>& serial_fn, Status* group_err,
-    Status* scalar_err) {
-  const size_t nrows = source.TotalRows();
-  const size_t workers = ParallelWorkerCount(std::max<size_t>(1, nrows / 4096));
-  const WorkerScanFilterPrograms progs =
-      workers > 1 ? CompileWorkerFilter(filter, source.schema)
-                  : WorkerScanFilterPrograms{};
-  if (workers <= 1 || !progs.complete) {
-    return false;
-  }
-  if (source.HasSpill() || source.InMemoryRows().size() < nrows) {
-    *group_err = Status::kMemoryLimitExceeded;
-    return true;
-  }
-  struct WorkerState {
-    IntGroupMapAdapter<AggGroupState> groups;
-    Vec<Row> deferred;
-  };
-  Vec<WorkerState> states(workers);
-  for (WorkerState& ws : states) {
-    ws.groups.set_use_flat(use_flat);
-  }
-  Vec<Status> errs(workers, Status::kSuccess);
-  std::atomic<size_t> next_chunk{0};
-  std::atomic<bool> timed_out{false};
-  constexpr size_t kChunk = 8192;
-  const size_t nchunks = (nrows + kChunk - 1) / kChunk;
-  const std::span<const Row> rows = source.InMemoryRows();
-  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
-  const Status par_st = RunParallelTasks(workers, [&](size_t w) {
-    Transaction::ScopedThreadStatementDeadline guard(deadline_ns);
-    WorkerState& ws = states[w];
-    while (!timed_out.load(std::memory_order_relaxed)) {
-      if (const Status ts = Transaction::CheckThreadStatementTimeout();
-          ts != Status::kSuccess) {
-        errs[w] = ts;
-        timed_out.store(true, std::memory_order_relaxed);
-        break;
-      }
-      const size_t ci = next_chunk.fetch_add(1);
-      if (ci >= nchunks) {
-        break;
-      }
-      const size_t begin = ci * kChunk;
-      const size_t end = std::min({nrows, rows.size(), begin + kChunk});
-      for (size_t ri = begin; ri < end; ++ri) {
-        const Row& row = rows[ri];
-        if (HasNullKey(row, created.local_columns) ||
-            !MatchAggColCompares(row, cmps)) {
-          continue;
-        }
-        const int v = MatchScanFilterWorker(row, source.schema, filter, progs);
-        if (v != 1) {
-          if (v == 2) {
-            ws.deferred.push_back(row);
-          }
-          continue;
-        }
-        int64_t key = 0;
-        if (integer_key) {
-          key = IntegerJoinKey(row, created.local_columns[0]);
-        } else if (!TryPackRowTwoInt(row, created.local_columns, &key)) {
-          ws.deferred.push_back(row);
-          continue;
-        }
-        auto [grp, ins] = ws.groups.TryEmplace(key);
-        if (ins) {
-          InitGroupAggs(grp, agg_exprs, agg_shapes);
-        }
-        for (size_t i = 0; i < agg_exprs.size(); ++i) {
-          const Status st = IsCountStar(*agg_exprs[i])
-                                ? grp->accumulators[i].Add(Value(1))
-                                : grp->accumulators[i].Add(row[*child_cols[i]]);
-          if (st != Status::kSuccess) {
-            errs[w] = st;
-            return;
-          }
-        }
-      }
-    }
-  });
-  if (!par_st.ok()) {
-    *group_err = par_st;
-    return true;
-  }
-  for (const Status& st : errs) {
-    if (st != Status::kSuccess) {
-      PropagateCancel(st, scalar_err);
-      *group_err = st;
-      return true;
-    }
-  }
-  for (WorkerState& ws : states) {
-    ws.groups.ForEach([&](int64_t key, AggGroupState& grp) {
-      auto [dst, ins] = out_groups.TryEmplace(key);
-      if (ins) {
-        dst->accumulators = std::move(grp.accumulators);
-        return;
-      }
-      for (size_t i = 0; i < dst->accumulators.size(); ++i) {
-        if (grp.accumulators[i].count != 0) {
-          if (const Status st = dst->accumulators[i].Merge(grp.accumulators[i]);
-              st != Status::kSuccess) {
-            *group_err = st;
-          }
-        }
-      }
-    });
-    if (*group_err != Status::kSuccess) {
-      return true;
-    }
-  }
-  for (const WorkerState& ws : states) {
-    for (const Row& row : ws.deferred) {
-      serial_fn(row);
-      if (*group_err != Status::kSuccess) {
-        return true;
-      }
-    }
-  }
-  return true;
-}
-
 bool BuildPreaggregatedCorrelatedIndex(Txn& ctx, const Stmt& stmt,
                                        const CteMap& ctes, Relation& source,
                                        const Exprs& local_preds,
                                        bool single_str_key, bool int_key,
                                        bool two_int_key, bool exists_only,
                                        const Opt<Value>* scalar_ans,
-                                       Status* scalar_err, CI* created) {
+                                       Status* /*scalar_err*/, CI* created) {
   created->preaggregated = true;
   Vec<const AggregateExpression*> agg_exprs;
   std::unordered_set<const AggregateExpression*> seen_aggs;
@@ -2465,12 +2259,7 @@ bool BuildPreaggregatedCorrelatedIndex(Txn& ctx, const Stmt& stmt,
     }
   };
 
-  const bool ran_par = try_par && TryBuildParallelPreaggGroups(
-                                      source, *created, filter, cmps, agg_exprs,
-                                      agg_shapes, child_cols, int_key, use_flat,
-                                      int_groups, accum_one, &gerr, scalar_err);
-  if (!ran_par && gerr.ok() &&
-      source.ForEachRow(accum_one) != Status::kSuccess) {
+  if (gerr.ok() && source.ForEachRow(accum_one) != Status::kSuccess) {
     return false;
   }
   if (!gerr.ok()) {
