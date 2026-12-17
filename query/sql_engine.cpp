@@ -5474,6 +5474,12 @@ StatusOr<Executor> SqlEngine::PrepareStatement(
   return Status::kNotImplemented;
 }
 
+void SqlEngine::RegisterPrebuiltCte(string name, vector<Row> rows,
+                                    Schema schema) {
+  inherited_shared_ctes_[std::move(name)] = make_shared<PreparedExecutorPlan>(
+      make_shared<ConstantExecutor>(std::move(rows)), std::move(schema));
+}
+
 Status SqlEngine::BuildSelectPlan(TxnCtx& ctx, unique_ptr<SelStmt> select,
                                   Plan* plan_out) {
   if (plan_out == nullptr) {

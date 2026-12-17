@@ -13,7 +13,6 @@
 #include "common/log_message.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
-#include "executor/relational.hpp"
 #include "query/sql_engine.hpp"
 
 namespace tinylamb::flock {
@@ -179,14 +178,22 @@ Status ExchangeAndReduce(const State& st, uint64_t attempt,
   *ex_us = ElapsedUs(t_ex);
   if (scatter || st.rank == 0) {
     RETURN_IF_FAIL(rel->FinishSpill());
-    ASSIGN_OR_RETURN(std::shared_ptr<SelectStatement>, sel,
-                     FlockPlanner::ParseSelect(plan.reduce_sql()));
+    std::vector<Row> exchange_rows;
+    if (!rel->HasSpill()) {
+      exchange_rows = std::move(rel->rows);
+    } else {
+      RETURN_IF_FAIL(
+          rel->ForEachRow([&](const Row& r) { exchange_rows.push_back(r); }));
+    }
     auto ctx = st.db->BeginReadOnlyContext();
-    RelationalExecutor exec(ctx, sel, "tlflock_exchange", std::move(rel));
-    for (Row r; exec.Next(&r);) {
+    SqlEngine engine(*st.db);
+    engine.RegisterPrebuiltCte("tlflock_exchange", std::move(exchange_rows),
+                               rel->schema);
+    ASSIGN_OR_RETURN(Executor, exec, engine.Prepare(ctx, plan.reduce_sql()));
+    for (Row r; exec->Next(&r);) {
       out->push_back(std::move(r));
     }
-    RETURN_IF_FAIL(exec.GetStatus());
+    RETURN_IF_FAIL(exec->GetStatus());
     RETURN_IF_FAIL(ctx.PreCommit());
   }
   return Status::kSuccess;

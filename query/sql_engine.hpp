@@ -147,6 +147,8 @@ class SqlEngine {
   static void SetCompliancePrimaryKeyMode(bool enabled);
   [[nodiscard]] static bool CompliancePrimaryKeyMode();
   void SetForceRelationalFallback(bool v) { force_relational_fallback_ = v; }
+  void RegisterPrebuiltCte(std::string name, std::vector<Row> rows,
+                           Schema schema);
   [[nodiscard]] bool ForceRelationalFallback() const {
     return force_relational_fallback_;
   }
