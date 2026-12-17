@@ -75,11 +75,14 @@ class RelationRenamePlan final : public PlanBase {
   [[nodiscard]] const std::string& PhysicalName() const noexcept {
     return physical_;
   }
+  void SetSharedCte(bool shared) noexcept { shared_cte_ = shared; }
+  [[nodiscard]] bool IsSharedCte() const noexcept { return shared_cte_; }
 
  private:
   Plan src_;
   std::string relation_;
   std::string physical_;
+  bool shared_cte_{false};
   Schema renamed_schema_;
 };
 

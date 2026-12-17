@@ -7237,13 +7237,113 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
   }
   unordered_map<string, Plan> derived_plans;
+  // Phase 3B: Lazy Shared-CTE DAG lowering. Plan non-recursive CTE bodies once
+  // without speculative execution and share one OocSharedCteSink across all
+  // FROM references via RelationRenamePlan(shared_cte=true).
+  if (!force_relational_fallback_ && !sel.WithQueries().empty() &&
+      !lifted.fully_covered && lifted.cells.empty() && !HasSetOps(sel) &&
+      !has_table_sample && !for_update && database_ != nullptr) {
+    bool can_lazy_share = true;
+    unordered_set<string> cte_names;
+    for (const auto& [name, body] : sel.WithQueries()) {
+      if (sel.IsRecursiveWith(name) || !body) {
+        can_lazy_share = false;
+        break;
+      }
+      cte_names.insert(name);
+    }
+    if (can_lazy_share && !cte_names.empty()) {
+      unordered_map<string, size_t> total_refs;
+      sr::CountCteReferencesInStatement(sel, cte_names, &total_refs);
+      size_t top_total = 0;
+      size_t grand_total = 0;
+      for (const auto& [_, c] : total_refs) {
+        grand_total += c;
+      }
+      unordered_set<string> site_aliases;
+      for (const SelSrc& s : sel.Sources()) {
+        if (!s.table.empty() && cte_names.contains(s.table)) {
+          if (s.query || s.unnest || s.is_lateral || s.sample ||
+              !s.using_columns.empty() || s.from_nested_join) {
+            can_lazy_share = false;
+            break;
+          }
+          const string eff = s.alias.empty() ? s.table : s.alias;
+          if (!site_aliases.insert(AsciiToLower(eff)).second) {
+            can_lazy_share = false;
+            break;
+          }
+          ++top_total;
+        }
+      }
+      if (can_lazy_share && top_total > 0 && top_total == grand_total) {
+        unordered_map<string, Plan> planned_ctes;
+        for (const string& name : cte_names) {
+          if (total_refs[name] == 0) {
+            continue;
+          }
+          const auto& body = sel.WithQueries().at(name);
+          unordered_map<string, size_t> body_refs;
+          sr::CountCteReferencesInStatement(*body, cte_names, &body_refs);
+          if (rg::any_of(body_refs,
+                         [](const auto& kv) { return kv.second > 0; })) {
+            can_lazy_share = false;
+            break;
+          }
+          SqlEngine cte_engine(*database_);
+          cte_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+          Plan cte_plan;
+          if (!cte_engine
+                   .BuildSelectPlan(ctx, make_unique<SelStmt>(*body), &cte_plan)
+                   .ok() ||
+              !cte_plan || cte_plan->GetSchema().ColumnCount() == 0) {
+            can_lazy_share = false;
+            break;
+          }
+          const Schema& sc = cte_plan->GetSchema();
+          unordered_set<string> seen_cols;
+          for (size_t i = 0; i < sc.ColumnCount() && can_lazy_share; ++i) {
+            const string& cn = sc.GetColumn(i).Name().name;
+            can_lazy_share = !cn.empty() &&
+                             seen_cols.insert(AsciiToLower(cn)).second &&
+                             (!cn.starts_with("$col") ||
+                              (i < cte_engine.result_column_names_.size() &&
+                               cte_engine.result_column_names_[i] == cn));
+          }
+          if (!can_lazy_share) {
+            break;
+          }
+          planned_ctes.emplace(name, std::move(cte_plan));
+        }
+        if (can_lazy_share && !planned_ctes.empty()) {
+          vector<SelSrc> updated_sources = sel.Sources();
+          for (SelSrc& s : updated_sources) {
+            auto pit = planned_ctes.find(s.table);
+            if (pit == planned_ctes.end()) {
+              continue;
+            }
+            const string eff = s.alias.empty() ? s.table : s.alias;
+            auto rp = make_shared<RelationRenamePlan>(pit->second, eff, "");
+            rp->SetSharedCte(true);
+            derived_plans.emplace(eff, std::move(rp));
+            s.query = sel.WithQueries().at(s.table);
+            s.alias = eff;
+            s.table.clear();
+          }
+          sel.SetSources(std::move(updated_sources));
+          sel.ClearWithQueries();
+          clear_plan_cache_candidate();
+        }
+      }
+    }
+  }
   if (!force_relational_fallback_ && sel.WithQueries().empty() &&
       !HasSetOps(sel) && !has_table_sample && !for_update &&
       database_ != nullptr) {
     for (const SelSrc& s : sel.Sources()) {
       if (!s.query || s.alias.empty() || !s.table.empty() || s.unnest ||
           s.is_lateral || s.sample || !s.using_columns.empty() ||
-          s.from_nested_join) {
+          s.from_nested_join || derived_plans.contains(s.alias)) {
         continue;
       }
       SqlEngine derived_engine(*database_);

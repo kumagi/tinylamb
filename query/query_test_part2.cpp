@@ -1613,8 +1613,10 @@ TEST_F(QueryTest, SqlEngineOverBudgetCteKeepsRescanPath) {
   while (explain.Value()->Next(&exp_row, nullptr)) {
     plan_text += exp_row[0].AsString() + "\n";
   }
-  // 40 x 30 = 1200 rows exceeds the eager cell budget: the CTE stays mapped.
-  EXPECT_NE(plan_text.find("CteOrMissingScan"), std::string::npos) << plan_text;
+  // 40 x 30 = 1200 rows exceeds the eager cell budget: the CTE uses lazy
+  // OOC SharedCteScan instead of eager Values materialization.
+  EXPECT_NE(plan_text.find("SharedCteScan"), std::string::npos) << plan_text;
+  EXPECT_EQ(plan_text.find("Values"), std::string::npos) << plan_text;
 
   std::vector<Row> rows = RunSql(
       ctx, *db_,
@@ -1643,7 +1645,7 @@ TEST_F(QueryTest, SqlEngineSetOperationCteKeepsMapScopedPath) {
   while (explain.Value()->Next(&row, nullptr)) {
     plan += row[0].AsString() + "\n";
   }
-  EXPECT_NE(plan.find("CteOrMissingScan"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("SharedCteScan"), std::string::npos) << plan;
   EXPECT_EQ(plan.find("CteInline"), std::string::npos) << plan;
 
   const std::vector<Row> rows =

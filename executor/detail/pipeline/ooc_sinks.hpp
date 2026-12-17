@@ -2280,6 +2280,116 @@ class OocApplySource final : public PipelineSource {
   size_t active_inner_idx_{0};
 };
 
+// Shared immutable buffer populated once by OocSharedCteSink and read
+// concurrently by any number of OocSharedCteSource consumers.
+struct OocSharedCteState {
+  explicit OocSharedCteState(Schema s) : schema(std::move(s)) {}
+  ~OocSharedCteState();
+  OocSharedCteState(const OocSharedCteState&) = delete;
+  OocSharedCteState& operator=(const OocSharedCteState&) = delete;
+  OocSharedCteState(OocSharedCteState&&) = delete;
+  OocSharedCteState& operator=(OocSharedCteState&&) = delete;
+
+  Schema schema;
+  std::shared_ptr<const ooc::TupleDataCollection> tuple_collection;
+  std::vector<DataChunk> chunks;
+  std::vector<SpillSegmentId> spill_segments;
+  SpillStore* spill_store{nullptr};
+  uint64_t total_rows{0};
+  std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard;
+  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
+};
+
+// Lazy OOC-safe materialization sink for multi-reference CTEs.
+class OocSharedCteSink final : public PipelineSink {
+ public:
+  explicit OocSharedCteSink(std::shared_ptr<OocSharedCteState> state,
+                            std::string label = "SharedCteMaterialize");
+  ~OocSharedCteSink() override;
+
+  [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
+    return true;
+  }
+  Status Init(PipelineContext* ctx, size_t worker_count) override;
+  Status Consume(PipelineContext* ctx, size_t worker_id,
+                 const DataChunk& input) override;
+  Status OnSpillRequested(PipelineContext* ctx) override;
+  Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
+  Status Combine(PipelineContext* ctx) override;
+  StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+      PipelineContext* ctx) override;
+  [[nodiscard]] std::string Describe() const override { return label_; }
+
+ private:
+  struct WorkerBuf {
+    std::unique_ptr<ooc::TupleDataCollection> tuples;
+    std::vector<DataChunk> chunks;
+    std::vector<SpillSegmentId> spill_segs;
+    std::unique_ptr<SpillSegmentWriter> active_writer;
+    std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
+    size_t prev_tuple_bytes{0};
+    uint64_t rows{0};
+    bool spilled{false};
+  };
+
+  Status SpillWorker(PipelineContext* ctx, WorkerBuf* w);
+
+  std::shared_ptr<OocSharedCteState> state_;
+  std::string label_;
+  bool use_tuple_layout_{false};
+  ooc::TupleRowLayout tuple_layout_;
+  std::vector<WorkerBuf> workers_;
+  SpillStore* spill_store_{nullptr};
+  std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
+};
+
+// Independent lock-free consumer cursor over an OocSharedCteState.
+class OocSharedCteSource final : public PipelineSource {
+ public:
+  OocSharedCteSource(std::shared_ptr<const OocSharedCteState> state,
+                     std::string label = "SharedCteScan");
+  ~OocSharedCteSource() override = default;
+
+  [[nodiscard]] bool CanReset() const noexcept override { return true; }
+  Status Open(PipelineContext* ctx) override;
+  Status Reset(PipelineContext* ctx) override { return Open(ctx); }
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override;
+  [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
+    return SupportsParallelPull();
+  }
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
+  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
+                           size_t max_rows) override;
+  StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
+                                   DataChunk* out, size_t max_rows) override;
+  [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+      const noexcept override {
+    return state_ != nullptr ? std::optional<uint64_t>(state_->total_rows)
+                             : std::nullopt;
+  }
+  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+      PipelineContext* ctx) override;
+  [[nodiscard]] std::string Describe() const override { return label_; }
+
+ private:
+  struct alignas(64) ChunkWorkerCursor {
+    size_t chunk_idx{std::numeric_limits<size_t>::max()};
+    size_t row_in_chunk{0};
+  };
+
+  std::shared_ptr<const OocSharedCteState> state_;
+  std::string label_;
+  std::unique_ptr<PipelineSource> tuple_src_;
+  std::atomic<size_t> next_chunk_{0};
+  size_t serial_chunk_idx_{0};
+  size_t serial_chunk_row_{0};
+  std::vector<ChunkWorkerCursor> chunk_cursors_;
+  size_t spill_seg_idx_{0};
+  std::unique_ptr<SpillSegmentReader> spill_reader_;
+  DataChunk spill_leftover_;
+  size_t spill_leftover_row_{0};
+};
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_EXECUTOR_DETAIL_PIPELINE_OOC_SINKS_HPP

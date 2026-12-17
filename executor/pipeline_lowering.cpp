@@ -1965,6 +1965,9 @@ bool TryBuildHashProbeAgg(const AggregationPlan& agg,
   while (cur != nullptr) {
     if (cur->NodeKind() == PK::kRelationRename) {
       const auto* rename = As<RelationRenamePlan>(cur);
+      if (rename->IsSharedCte()) {
+        return false;
+      }
       if (!rename->RelationName().empty() || !rename->PhysicalName().empty()) {
         rev_post_ops.push_back(make_shared<RenameOp>(rename->PhysicalName(),
                                                      rename->RelationName()));
@@ -2137,6 +2140,31 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   const PK kind = base->NodeKind();
   if (kind == PK::kRelationRename) {
     const auto* rename = As<RelationRenamePlan>(base);
+    if (rename->IsSharedCte() && rename->GetSource() != nullptr) {
+      const void* cte_key = rename->GetSource().get();
+      shared_ptr<OocSharedCteState> cte_state;
+      if (auto it = graph->shared_cte_states.find(cte_key);
+          it != graph->shared_cte_states.end()) {
+        cte_state = static_pointer_cast<OocSharedCteState>(it->second);
+      } else {
+        cte_state =
+            make_shared<OocSharedCteState>(rename->GetSource()->GetSchema());
+        graph->shared_cte_states.emplace(cte_key, cte_state);
+        LoweredStream cte_stream;
+        RETURN_IF_FAIL(lower(rename->GetSource(), &cte_stream));
+        PushStage(graph, "SharedCteMaterialize", std::move(cte_stream.source),
+                  std::move(cte_stream.operators),
+                  make_shared<OocSharedCteSink>(cte_state));
+      }
+      SetStreamSource(out, make_shared<OocSharedCteSource>(cte_state),
+                      rename->GetSchema());
+      if (!rename->RelationName().empty() || !rename->PhysicalName().empty()) {
+        out->operators.push_back(make_shared<RenameOp>(rename->PhysicalName(),
+                                                       rename->RelationName()));
+      }
+      out->schema = rename->GetSchema();
+      return Status::kSuccess;
+    }
     RETURN_IF_FAIL(lower(rename->GetSource(), out));
     if (!rename->RelationName().empty() || !rename->PhysicalName().empty()) {
       out->operators.push_back(make_shared<RenameOp>(rename->PhysicalName(),
@@ -3435,6 +3463,7 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
           : 0;
   FinalizeGraphPasses(plan, &graph, extra_est, size_t{64} << 10,
                       /*force_blocking_grant=*/false);
+  graph.shared_cte_states.clear();
   return graph;
 }
 

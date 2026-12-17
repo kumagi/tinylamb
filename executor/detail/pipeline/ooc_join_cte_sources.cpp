@@ -3786,4 +3786,412 @@ void OocApplySource::DumpExplain(std::ostream& out, int indent) const {
   DumpStreamChain(out, indent + 2, true, outer_.source, outer_.operators);
 }
 
+// --- 6. OocSharedCteState / OocSharedCteSink / OocSharedCteSource ---
+
+OocSharedCteState::~OocSharedCteState() {
+  DropSpillSegments(spill_store, &spill_segments);
+  tuple_collection.reset();
+  chunks.clear();
+  if (grant_cache.has_value()) {
+    grant_cache->ReleaseAll();
+    grant_cache.reset();
+  }
+  guard.reset();
+}
+
+OocSharedCteSink::OocSharedCteSink(std::shared_ptr<OocSharedCteState> state,
+                                   std::string label)
+    : state_(std::move(state)), label_(std::move(label)) {}
+
+OocSharedCteSink::~OocSharedCteSink() {
+  for (WorkerBuf& w : workers_) {
+    if (w.active_writer != nullptr) {
+      w.active_writer->Abort();
+      w.active_writer.reset();
+    }
+    DropSpillSegments(spill_store_, &w.spill_segs);
+    if (w.grant_cache.has_value()) {
+      w.grant_cache->ReleaseAll();
+      w.grant_cache.reset();
+    }
+  }
+  workers_.clear();
+  guard_.reset();
+}
+
+Status OocSharedCteSink::Init(PipelineContext* ctx, size_t worker_count) {
+  if (ctx == nullptr || state_ == nullptr) {
+    return InvalidArg("OocSharedCteSink requires valid context and state");
+  }
+  const size_t wcount = std::max<size_t>(1, worker_count);
+  spill_store_ = &ctx->spill_store;
+  guard_.emplace(&ctx->grant);
+  use_tuple_layout_ = state_->schema.ColumnCount() > 0 &&
+                      tuple_layout_.Initialize(state_->schema);
+  workers_.clear();
+  workers_.resize(wcount);
+  for (WorkerBuf& w : workers_) {
+    w.grant_cache.emplace(&ctx->grant);
+    if (use_tuple_layout_) {
+      w.tuples = std::make_unique<ooc::TupleDataCollection>(tuple_layout_);
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status OocSharedCteSink::SpillWorker(PipelineContext* ctx, WorkerBuf* w) {
+  if (w == nullptr) {
+    return Status::kSuccess;
+  }
+  if (w->active_writer == nullptr) {
+    w->active_writer = std::make_unique<SpillSegmentWriter>(&ctx->spill_store);
+    RETURN_IF_FAIL(w->active_writer->EnsureOpen());
+  }
+  std::string codec_buf;
+  if (w->tuples != nullptr && w->tuples->RowCount() > 0) {
+    DataChunk tmp;
+    for (size_t b = 0; b < w->tuples->BlockCount(); ++b) {
+      tmp.Reset();
+      w->tuples->ScatterBlockToChunk(b, &tmp);
+      if (!tmp.Empty()) {
+        RETURN_IF_FAIL(WriteDataChunk(w->active_writer.get(), tmp, &codec_buf));
+      }
+    }
+    w->tuples->Clear();
+    w->prev_tuple_bytes = 0;
+  }
+  for (DataChunk& ch : w->chunks) {
+    if (!ch.Empty()) {
+      RETURN_IF_FAIL(WriteDataChunk(w->active_writer.get(), ch, &codec_buf));
+    }
+  }
+  w->chunks.clear();
+  if (w->grant_cache.has_value()) {
+    w->grant_cache->ReleaseAll();
+  }
+  w->spilled = true;
+  return Status::kSuccess;
+}
+
+Status OocSharedCteSink::Consume(PipelineContext* ctx, size_t worker_id,
+                                 const DataChunk& input) {
+  if (input.Empty()) {
+    return Status::kSuccess;
+  }
+  if (worker_id >= workers_.size()) {
+    return InvalidArg("OocSharedCteSink worker_id out of range");
+  }
+  WorkerBuf& w = workers_[worker_id];
+  w.rows += input.Size();
+  if (w.spilled) {
+    if (w.active_writer == nullptr) {
+      w.active_writer = std::make_unique<SpillSegmentWriter>(&ctx->spill_store);
+      RETURN_IF_FAIL(w.active_writer->EnsureOpen());
+    }
+    std::string codec_buf;
+    return WriteDataChunk(w.active_writer.get(), input, &codec_buf);
+  }
+  if (use_tuple_layout_ && w.tuples != nullptr) {
+    w.tuples->AppendChunk(input);
+    const size_t now_bytes = w.tuples->MemoryBytes();
+    const size_t delta =
+        now_bytes > w.prev_tuple_bytes ? (now_bytes - w.prev_tuple_bytes) : 0;
+    w.prev_tuple_bytes = now_bytes;
+    if (delta > 0 && w.grant_cache.has_value() &&
+        !w.grant_cache->Reserve(delta)) {
+      return SpillWorker(ctx, &w);
+    }
+    return Status::kSuccess;
+  }
+  const size_t est_bytes =
+      input.Size() * std::max<size_t>(1, input.ColumnCount()) * 24;
+  if (est_bytes > 0 && w.grant_cache.has_value() &&
+      !w.grant_cache->Reserve(est_bytes)) {
+    RETURN_IF_FAIL(SpillWorker(ctx, &w));
+    std::string codec_buf;
+    return WriteDataChunk(w.active_writer.get(), input, &codec_buf);
+  }
+  DataChunk copy;
+  copy.AppendChunk(input);
+  w.chunks.push_back(std::move(copy));
+  return Status::kSuccess;
+}
+
+Status OocSharedCteSink::OnSpillRequested(PipelineContext* ctx) {
+  for (WorkerBuf& w : workers_) {
+    if (!w.spilled) {
+      RETURN_IF_FAIL(SpillWorker(ctx, &w));
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status OocSharedCteSink::OnSpillRequested(PipelineContext* ctx,
+                                          size_t worker_id) {
+  if (worker_id < workers_.size() && !workers_[worker_id].spilled) {
+    return SpillWorker(ctx, &workers_[worker_id]);
+  }
+  return Status::kSuccess;
+}
+
+Status OocSharedCteSink::Combine(PipelineContext* ctx) {
+  if (ctx == nullptr || state_ == nullptr) {
+    return InvalidArg("OocSharedCteSink Combine requires valid context/state");
+  }
+  uint64_t total_rows = 0;
+  bool any_spilled = false;
+  for (const WorkerBuf& w : workers_) {
+    total_rows += w.rows;
+    any_spilled = any_spilled || w.spilled;
+  }
+  state_->total_rows = total_rows;
+  if (any_spilled) {
+    state_->spill_store = &ctx->spill_store;
+    for (WorkerBuf& w : workers_) {
+      if (!w.spilled && ((w.tuples != nullptr && w.tuples->RowCount() > 0) ||
+                         !w.chunks.empty())) {
+        RETURN_IF_FAIL(SpillWorker(ctx, &w));
+      }
+      if (w.active_writer != nullptr) {
+        ASSIGN_OR_RETURN(SpillSegmentId, seg_id, w.active_writer->Finish());
+        w.active_writer.reset();
+        state_->spill_segments.push_back(seg_id);
+      }
+      for (SpillSegmentId seg : w.spill_segs) {
+        state_->spill_segments.push_back(seg);
+      }
+      w.spill_segs.clear();
+      if (w.grant_cache.has_value()) {
+        w.grant_cache->ReleaseAll();
+        w.grant_cache.reset();
+      }
+    }
+    workers_.clear();
+    guard_.reset();
+    return Status::kSuccess;
+  }
+  size_t total_charged = 0;
+  for (WorkerBuf& w : workers_) {
+    if (w.grant_cache.has_value()) {
+      total_charged += w.grant_cache->HeldBytes();
+      w.grant_cache->ReleaseAll();
+      w.grant_cache.reset();
+    }
+  }
+  state_->guard.emplace(&ctx->grant);
+  state_->grant_cache.emplace(&ctx->grant);
+  if (total_charged > 0) {
+    (void)state_->grant_cache->Reserve(total_charged);
+  }
+  if (use_tuple_layout_) {
+    auto merged = std::make_shared<ooc::TupleDataCollection>(tuple_layout_);
+    for (WorkerBuf& w : workers_) {
+      if (w.tuples != nullptr && w.tuples->RowCount() > 0) {
+        merged->AdoptFrom(std::move(*w.tuples));
+      }
+      w.tuples.reset();
+    }
+    state_->tuple_collection = std::move(merged);
+  } else {
+    for (WorkerBuf& w : workers_) {
+      for (DataChunk& ch : w.chunks) {
+        if (!ch.Empty()) {
+          state_->chunks.push_back(std::move(ch));
+        }
+      }
+      w.chunks.clear();
+    }
+  }
+  workers_.clear();
+  guard_.reset();
+  return Status::kSuccess;
+}
+
+StatusOr<std::shared_ptr<PipelineSource>> OocSharedCteSink::Finalize(
+    PipelineContext* /*ctx*/) {
+  return std::make_shared<EmptyPipelineSource>();
+}
+
+OocSharedCteSource::OocSharedCteSource(
+    std::shared_ptr<const OocSharedCteState> state, std::string label)
+    : state_(std::move(state)), label_(std::move(label)) {}
+
+Status OocSharedCteSource::Open(PipelineContext* ctx) {
+  tuple_src_.reset();
+  spill_reader_.reset();
+  spill_seg_idx_ = 0;
+  spill_leftover_.Reset();
+  spill_leftover_row_ = 0;
+  serial_chunk_idx_ = 0;
+  serial_chunk_row_ = 0;
+  next_chunk_.store(0, std::memory_order_relaxed);
+  if (state_ == nullptr) {
+    return Status::kSuccess;
+  }
+  if (state_->tuple_collection != nullptr) {
+    tuple_src_ = std::make_unique<TupleCollectionSource>(
+        state_->tuple_collection, label_);
+    return tuple_src_->Open(ctx);
+  }
+  return Status::kSuccess;
+}
+
+bool OocSharedCteSource::SupportsParallelPull() const noexcept {
+  return state_ != nullptr &&
+         (state_->tuple_collection != nullptr || !state_->chunks.empty());
+}
+
+Status OocSharedCteSource::OpenParallel(PipelineContext* ctx,
+                                        size_t worker_count) {
+  RETURN_IF_FAIL(Open(ctx));
+  const size_t wcount = std::max<size_t>(1, worker_count);
+  if (tuple_src_ != nullptr) {
+    return tuple_src_->OpenParallel(ctx, wcount);
+  }
+  chunk_cursors_.assign(wcount, ChunkWorkerCursor{});
+  return Status::kSuccess;
+}
+
+std::optional<size_t> OocSharedCteSource::MaxParallelWorkers(
+    PipelineContext* /*ctx*/) {
+  if (state_ == nullptr) {
+    return size_t{1};
+  }
+  if (state_->tuple_collection != nullptr) {
+    return std::max<size_t>(1, state_->tuple_collection->BlockCount());
+  }
+  if (!state_->chunks.empty()) {
+    return std::max<size_t>(1, state_->chunks.size());
+  }
+  return size_t{1};
+}
+
+StatusOr<bool> OocSharedCteSource::NextBatch(PipelineContext* ctx,
+                                             DataChunk* out, size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0 || state_ == nullptr) {
+    return false;
+  }
+  if (tuple_src_ != nullptr) {
+    return tuple_src_->NextBatch(ctx, out, max_rows);
+  }
+  if (!state_->chunks.empty()) {
+    while (serial_chunk_idx_ < state_->chunks.size()) {
+      const DataChunk& cur = state_->chunks[serial_chunk_idx_];
+      if (serial_chunk_row_ >= cur.Size()) {
+        ++serial_chunk_idx_;
+        serial_chunk_row_ = 0;
+        continue;
+      }
+      const size_t end = serial_chunk_row_ +
+                         std::min(cur.Size() - serial_chunk_row_, max_rows);
+      for (size_t r = serial_chunk_row_; r < end; ++r) {
+        out->AppendFrom(cur, r);
+      }
+      serial_chunk_row_ = end;
+      if (serial_chunk_row_ >= cur.Size()) {
+        ++serial_chunk_idx_;
+        serial_chunk_row_ = 0;
+      }
+      return true;
+    }
+    return false;
+  }
+  if (!state_->spill_segments.empty()) {
+    if (spill_leftover_row_ < spill_leftover_.Size()) {
+      const size_t end =
+          spill_leftover_row_ +
+          std::min(spill_leftover_.Size() - spill_leftover_row_, max_rows);
+      for (size_t r = spill_leftover_row_; r < end; ++r) {
+        out->AppendFrom(spill_leftover_, r);
+      }
+      spill_leftover_row_ = end;
+      if (spill_leftover_row_ >= spill_leftover_.Size()) {
+        spill_leftover_.Reset();
+        spill_leftover_row_ = 0;
+      }
+      return true;
+    }
+    std::string codec_buf;
+    while (true) {
+      if (spill_reader_ == nullptr) {
+        if (spill_seg_idx_ >= state_->spill_segments.size() ||
+            state_->spill_store == nullptr) {
+          return false;
+        }
+        spill_reader_ = std::make_unique<SpillSegmentReader>(
+            state_->spill_store, state_->spill_segments[spill_seg_idx_++]);
+        RETURN_IF_FAIL(spill_reader_->Open());
+      }
+      spill_leftover_.Reset();
+      ASSIGN_OR_RETURN(
+          bool, got,
+          ReadDataChunk(spill_reader_.get(), &spill_leftover_, &codec_buf));
+      if (!got) {
+        spill_reader_.reset();
+        continue;
+      }
+      if (spill_leftover_.Empty()) {
+        continue;
+      }
+      if (spill_leftover_.Size() <= max_rows) {
+        std::swap(*out, spill_leftover_);
+        spill_leftover_.Reset();
+        spill_leftover_row_ = 0;
+        return true;
+      }
+      spill_leftover_row_ = 0;
+      for (size_t r = 0; r < max_rows; ++r) {
+        out->AppendFrom(spill_leftover_, r);
+      }
+      spill_leftover_row_ = max_rows;
+      return true;
+    }
+  }
+  return false;
+}
+
+StatusOr<bool> OocSharedCteSource::NextBatchParallel(PipelineContext* ctx,
+                                                     size_t worker_id,
+                                                     DataChunk* out,
+                                                     size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0 || state_ == nullptr) {
+    return false;
+  }
+  if (tuple_src_ != nullptr) {
+    return tuple_src_->NextBatchParallel(ctx, worker_id, out, max_rows);
+  }
+  if (worker_id >= chunk_cursors_.size()) {
+    return InvalidArg("OocSharedCteSource worker_id out of range");
+  }
+  ChunkWorkerCursor& wc = chunk_cursors_[worker_id];
+  while (true) {
+    if (wc.chunk_idx < state_->chunks.size()) {
+      const DataChunk& cur = state_->chunks[wc.chunk_idx];
+      if (wc.row_in_chunk < cur.Size()) {
+        const size_t end =
+            wc.row_in_chunk + std::min(cur.Size() - wc.row_in_chunk, max_rows);
+        for (size_t r = wc.row_in_chunk; r < end; ++r) {
+          out->AppendFrom(cur, r);
+        }
+        wc.row_in_chunk = end;
+        if (wc.row_in_chunk >= cur.Size()) {
+          wc.chunk_idx = std::numeric_limits<size_t>::max();
+          wc.row_in_chunk = 0;
+        }
+        return true;
+      }
+      wc.chunk_idx = std::numeric_limits<size_t>::max();
+      wc.row_in_chunk = 0;
+    }
+    const size_t next = next_chunk_.fetch_add(1, std::memory_order_relaxed);
+    if (next >= state_->chunks.size()) {
+      return false;
+    }
+    wc.chunk_idx = next;
+    wc.row_in_chunk = 0;
+  }
+}
+
 }  // namespace tinylamb

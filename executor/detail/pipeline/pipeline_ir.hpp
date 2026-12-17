@@ -437,6 +437,9 @@ struct PipelineGraph {
   std::function<StatusOr<std::shared_ptr<PipelineSource>>(PipelineContext&)>
       try_fused_root{};
   PipelineContext::SubqueryExecuteFn subquery_executor{};
+  // Lowering-time deduplication map from shared CTE PlanBase* to
+  // OocSharedCteState. Cleared before execution starts.
+  std::unordered_map<const void*, std::shared_ptr<void>> shared_cte_states;
 };
 
 // Preferred grant clamped to [256 KiB, max(256 KiB, per-query ceiling)].
