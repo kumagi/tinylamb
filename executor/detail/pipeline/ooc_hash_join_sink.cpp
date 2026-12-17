@@ -3368,7 +3368,7 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
       const bool has_varchar = std::ranges::any_of(bcols, [&](slot_t c) {
         return c < row.Count() && row[c].type == ValueType::kVarChar;
       });
-      if (!has_varchar) {
+      if (!has_varchar && !jc.spec.residual_predicate) {
         const size_t ord = jc.semi_probe_domain->RowIndex(entry);
         std::atomic_ref<uint8_t> kept_flag(jc.semi_kept_ordinals[ord]);
         if (kept_flag.load(std::memory_order_relaxed) != 0U ||

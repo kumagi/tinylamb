@@ -2520,8 +2520,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                                       to_cols(spec.inner_keys), spec.kind);
     if (!spec.residual_conjs.empty()) {
       joined->SetJoinNotes({}, And(spec.residual_conjs));
-    } else if (SemiReductionProfitable(joined->Left(), joined->LeftKeys(),
-                                       joined->Right(), joined->RightKeys())) {
+    }
+    if (SemiReductionProfitable(joined->Left(), joined->LeftKeys(),
+                                joined->Right(), joined->RightKeys())) {
       joined->PreferSemiReduction();
     }
     WrapPlan(best->plan, std::move(joined));
