@@ -3285,6 +3285,7 @@ bool NeedsRelationalEvaluation(const Expression& expression, bool top_level) {
   switch (expression->Type()) {
     case TypeTag::kQueryExp:
     case TypeTag::kIntervalExp:
+      return false;
     case TypeTag::kWindowFunctionExp:
       return true;
     case TypeTag::kAggregateExp: {
@@ -3306,41 +3307,9 @@ bool NeedsRelationalEvaluation(const Expression& expression, bool top_level) {
                call.Args()[0]->Type() != TypeTag::kColumnValue ||
                call.Args()[0]->AsColumnValue().GetColumnName().name != "*";
       }
-      if (call.FuncName() == "__proto_new" ||
-          FindSqlScalarFunction(ast_visitor_detail::Lower(call.FuncName()))
-              .has_value() ||
-          any_nested(call.Args())) {
-        return true;
-      }
-      const std::string lower_fn = ast_visitor_detail::Lower(call.FuncName());
-      if (lower_fn == "substr" || lower_fn == "substring" ||
-          lower_fn == "extract_year" || lower_fn == "extract_month" ||
-          lower_fn == "extract_day" || lower_fn == "extract_hour" ||
-          lower_fn == "extract_minute" || lower_fn == "extract_second" ||
-          lower_fn == "extract_quarter" || lower_fn == "byte_length" ||
-          lower_fn == "octet_length" || lower_fn == "length" ||
-          lower_fn == "char_length" || lower_fn == "character_length" ||
-          lower_fn == "timestamp_trunc" || lower_fn == "date_trunc" ||
-          lower_fn == "datetime_trunc" || lower_fn == "regexp_replace" ||
-          lower_fn == "regexp_contains" || lower_fn == "regexp_extract" ||
-          lower_fn == "coalesce" || lower_fn == "ifnull" ||
-          lower_fn == "nullif" || lower_fn == "lower" || lower_fn == "upper" ||
-          lower_fn == "trim" || lower_fn == "ltrim" || lower_fn == "rtrim" ||
-          lower_fn == "concat" || lower_fn == "strpos" ||
-          lower_fn == "starts_with" || lower_fn == "ends_with" ||
-          lower_fn == "replace" || lower_fn == "round" || lower_fn == "floor" ||
-          lower_fn == "ceil" || lower_fn == "ceiling" || lower_fn == "mod" ||
-          lower_fn == "sqrt" || lower_fn == "abs" || lower_fn == "trunc" ||
-          lower_fn == "truncate" || lower_fn == "sign" || lower_fn == "pow" ||
-          lower_fn == "power" || lower_fn == "ln" || lower_fn == "log" ||
-          lower_fn == "log10" || lower_fn == "exp" || lower_fn == "left" ||
-          lower_fn == "right" || lower_fn == "greatest" ||
-          lower_fn == "least") {
-        return false;
-      }
-      const char* hatch =
-          ::tinylamb::platform::GetEnv("TINYLAMB_SCALAR_FN_CASCADES");
-      return hatch == nullptr || std::string_view(hatch) != "1";
+      return FindSqlScalarFunction(ast_visitor_detail::Lower(call.FuncName()))
+                 .has_value() ||
+             any_nested(call.Args());
     }
     case TypeTag::kColumnValue: {
       const ColumnName& name = expression->AsColumnValue().GetColumnName();

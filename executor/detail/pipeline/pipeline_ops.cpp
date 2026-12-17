@@ -3325,9 +3325,20 @@ void ParallelTableScanSource::Explain(std::ostream& out, int indent) const {
   DumpExplain(out, indent);
 }
 
+bool ExprContainsQuery(const Expression& expr) {  // NOLINT(misc-no-recursion)
+  if (!expr) {
+    return false;
+  }
+  if (expr->Type() == TypeTag::kQueryExp) {
+    return true;
+  }
+  return std::ranges::any_of(ExpressionChildren(expr), ExprContainsQuery);
+}
+
 FilterOp::FilterOp(Expression predicate, Schema input_schema)
     : predicate_(std::move(predicate)), input_schema_(std::move(input_schema)) {
   auto compiled = std::make_shared<SharedCompiledFilter>();
+  compiled->has_query = ExprContainsQuery(predicate_);
   if (predicate_ && predicate_->Type() == TypeTag::kConstantValue) {
     const Value& v = predicate_->AsConstantValue().GetValue();
     if (!v.IsNull() && v.Truthy()) {
@@ -3706,6 +3717,10 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
     : expressions_(std::move(expressions)),
       input_schema_(std::move(input_schema)) {
   auto compiled = std::make_shared<SharedCompiledProject>();
+  compiled->has_query =
+      std::ranges::any_of(expressions_, [](const NamedExpression& named) {
+        return ExprContainsQuery(named.expression);
+      });
   bool direct_ok = !expressions_.empty();
   for (const NamedExpression& named : expressions_) {
     if (!named.expression ||
@@ -3916,6 +3931,12 @@ FusedFilterProjectOp::FusedFilterProjectOp(
       narrow_schema_(std::move(narrow_schema)),
       output_schema_(std::move(output_schema)),
       evaluate_expressions_(evaluate_expressions),
+      has_query_(ExprContainsQuery(predicate_) ||
+                 std::ranges::any_of(expressions_,
+                                     [](const NamedExpression& named) {
+                                       return ExprContainsQuery(
+                                           named.expression);
+                                     })),
       selection_(
           std::make_unique<Selection>(predicate_, input_schema_, nullptr)),
       projection_(std::make_unique<Projection>(

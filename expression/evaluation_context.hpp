@@ -38,6 +38,7 @@ class EvaluationContext {
   struct SubqueryResult {
     std::vector<Value> values;
     std::string element_type_hint;
+    size_t column_count{1};
   };
   [[nodiscard]] virtual std::string SubqueryElementTypeHint(
       const SelectStatement& /*statement*/) {

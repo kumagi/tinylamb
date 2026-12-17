@@ -144,6 +144,7 @@ StatusOr<Value> QueryExpression::TryEvaluate(const Row& row,
                            std::string(tinylamb::ToString(rows.GetStatus())));
   }
   EvaluationContext::SubqueryResult subquery = std::move(rows).MoveValue();
+  const size_t subquery_cols = subquery.column_count;
   const std::vector<Value> values = std::move(subquery.values);
   if (array_result_) {
     // Keep parity with the relational evaluator: an empty declared tag is
@@ -178,6 +179,11 @@ StatusOr<Value> QueryExpression::TryEvaluate(const Row& row,
                          "quantified comparison probe is missing");
     }
     Value probe = std::move(test_value.value());
+    if (subquery_cols > 1 && !probe.IsStruct() && !probe.IsNull()) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "Subquery of type IN must have only one output column");
+    }
     if (mode_ != QuantifierMode::kIn) {
       return TryEvaluateQuantifiedComparison(op_, mode_, probe, values);
     }

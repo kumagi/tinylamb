@@ -783,8 +783,10 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
   auto peeks = relational_detail::BuildIntegerPeeks(pf, nullptr, sc);
   const bool keep_clust = !peeks.empty() && !req.ordering.empty() &&
                           ClusteredOrderColumn(tbl, st) != kNoClusteredColumn;
+  const bool filter_has_query = filter && HasQuery(filter);
   bool narrow = ScanProjectionEnabled() && !req.require_row_position &&
-                !keep_clust && fb_sel.size() < sc.ColumnCount();
+                !keep_clust && !filter_has_query &&
+                fb_sel.size() < sc.ColumnCount();
   std::set<slot_t> needed;
   if (narrow) {
     const auto add = [&](int off) {
@@ -814,11 +816,20 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
     base = make_shared<FullScanPlan>(
         *base, std::vector<slot_t>(needed.begin(), needed.end()));
   }
-  Plan fs = filter ? WrapSel(base, filter) : Plan(base);
-  if (!IsIdentityProjection(fs->GetSchema(), fb_sel)) {
-    fs = make_shared<ProjectionPlan>(std::move(fs), fb_sel);
+  Plan fs;
+  if (filter_has_query) {
+    fs = RenameToRelation(Plan(base), rel, sc.Name());
+    fs = WrapSel(std::move(fs), filter);
+    if (!IsIdentityProjection(fs->GetSchema(), fb_sel)) {
+      fs = make_shared<ProjectionPlan>(std::move(fs), fb_sel);
+    }
+  } else {
+    fs = filter ? WrapSel(base, filter) : Plan(base);
+    if (!IsIdentityProjection(fs->GetSchema(), fb_sel)) {
+      fs = make_shared<ProjectionPlan>(std::move(fs), fb_sel);
+    }
+    fs = RenameToRelation(std::move(fs), rel, sc.Name());
   }
-  fs = RenameToRelation(std::move(fs), rel, sc.Name());
   double cost = ComputeFullScanLocalCost(tbl, st, *base, fs->AccessRowCount(),
                                          narrow, req, lim);
   cost = req.require_row_position ? 2.0 * std::max(1.0, cost) : cost;
@@ -2761,13 +2772,22 @@ Plan TryNarrowScanForProjection(const Plan& root, const NEs& targets) {
   std::set<slot_t> needed;
   for (const auto* p : projs) {
     for (const auto& n : p->Columns()) {
+      if (HasQuery(n.expression)) {
+        return root;
+      }
       AddTouchedSlots(n.expression, sc, &needed);
     }
   }
   for (const auto* f : filters) {
+    if (HasQuery(f->Predicate())) {
+      return root;
+    }
     AddTouchedSlots(f->Predicate(), sc, &needed);
   }
   for (const auto& t : targets) {
+    if (HasQuery(t.expression)) {
+      return root;
+    }
     AddTouchedSlots(t.expression, sc, &needed);
   }
   for (const auto& pk : scan->PeekCompares()) {

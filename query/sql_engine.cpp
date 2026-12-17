@@ -715,8 +715,9 @@ bool LookupOuterScopeValue(const CN& col, const rd::Scope* outer, Value* out) {
     if (!col.schema.empty()) {
       for (slot_t i = 0; i < cur->schema->ColumnCount(); ++i) {
         const CN& sc = cur->schema->GetColumn(i).Name();
-        if (EqCi(sc.schema, col.schema) && EqCi(sc.name, col.name) &&
-            i < cur->row->Count()) {
+        if ((EqCi(sc.schema, col.schema) ||
+             EqCi(cur->schema->Name(), col.schema)) &&
+            EqCi(sc.name, col.name) && i < cur->row->Count()) {
           *out = (*cur->row)[i];
           return true;
         }
@@ -1081,26 +1082,6 @@ Expr UnwrapValueTableStar(const Expr& e, bool allow_proto_new = true,
 bool SourceMatchesQualifier(const SelSrc& s, string_view q) {
   return (!s.alias.empty() && EqCi(s.alias, q)) ||
          (!s.table.empty() && EqCi(s.table, q));
-}
-
-bool ContainsQueryUdfCall(const Expr& expr) {
-  return AnyExpressionNode(expr, [](const Expr& n) {
-    if (!IsFn(n)) {
-      return false;
-    }
-    const auto udf = FindSqlScalarFunction(AsciiToLower(AsFn(n).FuncName()));
-    return udf && udf->body && ContainsQueryExpression(udf->body);
-  });
-}
-
-bool ContainsArrayQueryExpression(const Expr& expr) {
-  return AnyExpressionNode(expr, [](const Expr& n) {
-    if (n->Type() != TT::kQueryExp) {
-      return false;
-    }
-    const auto& q = n->AsQueryExpression();
-    return q.ArrayResult() || (q.Query() && !q.Query()->WithQueries().empty());
-  });
 }
 
 bool CanDecorrelateWhereSources(
@@ -8853,10 +8834,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   const bool has_plain_cte = rg::any_of(sel.WithQueries(), [&](const auto& kv) {
     return !sel.IsRecursiveWith(kv.first);
   });
-  const bool touches_array_subquery =
-      AnySelectOrOrderExpr(sel, [](const Expr& e) {
-        return ContainsArrayQueryExpression(e) || ContainsQueryUdfCall(e);
-      });
   const bool select_list_touches_query =
       AnySelectOrOrderExpr(sel, ContainsQueryExpression);
   const bool pure_recursive =
@@ -8882,8 +8859,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   if (force_relational_fallback_ ||
       (!simple_count_star &&
        ((needs_rel && !can_decorrelate_subqueries) || sel.Sources().empty() ||
-        has_unnest || has_lateral || touches_array_subquery ||
-        pure_recursive))) {
+        has_unnest || has_lateral || pure_recursive))) {
     return emit_relational();
   }
 

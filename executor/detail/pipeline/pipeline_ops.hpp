@@ -437,7 +437,9 @@ class FilterOp final : public PipelineOperator {
   [[nodiscard]] bool IsRowPreserving() const noexcept override {
     return compiled_ != nullptr && compiled_->always_true;
   }
-  [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
+  [[nodiscard]] bool IsParallelSafe() const noexcept override {
+    return compiled_ == nullptr || !compiled_->has_query;
+  }
   [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
     return false;
   }
@@ -453,6 +455,7 @@ class FilterOp final : public PipelineOperator {
   struct SharedCompiledFilter {
     bool always_true{false};
     bool always_false{false};
+    bool has_query{false};
     std::optional<BytecodeProgram> bytecode;
     std::vector<uint16_t> referenced_cols;
   };
@@ -511,7 +514,9 @@ class ProjectOp final : public PipelineOperator {
   }
   void DumpExplain(std::ostream& out, int indent) const override;
   [[nodiscard]] bool IsRowPreserving() const noexcept override { return true; }
-  [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
+  [[nodiscard]] bool IsParallelSafe() const noexcept override {
+    return compiled_ == nullptr || !compiled_->has_query;
+  }
   [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
     return true;
   }
@@ -521,6 +526,7 @@ class ProjectOp final : public PipelineOperator {
  private:
   struct SharedCompiledProject {
     bool is_direct{false};
+    bool has_query{false};
     std::vector<size_t> direct_cols;
     std::vector<std::optional<BytecodeProgram>> bytecodes;
     bool all_bytecode_direct{false};
@@ -581,7 +587,9 @@ class FusedFilterProjectOp final : public PipelineOperator {
     return stage_jit_.get();
   }
   void DumpExplain(std::ostream& out, int indent) const override;
-  [[nodiscard]] bool IsParallelSafe() const noexcept override { return true; }
+  [[nodiscard]] bool IsParallelSafe() const noexcept override {
+    return !has_query_;
+  }
   [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
     return true;
   }
@@ -605,6 +613,7 @@ class FusedFilterProjectOp final : public PipelineOperator {
   Schema narrow_schema_;
   Schema output_schema_;
   bool evaluate_expressions_{false};
+  bool has_query_{false};
   std::unique_ptr<Selection> selection_;
   std::unique_ptr<Projection> projection_;
   std::shared_ptr<const JitStageProgram> stage_jit_;

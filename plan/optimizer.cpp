@@ -2139,9 +2139,13 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     }
   }
 
+  bool any_query_expr = HasQuery(eff_pred);
   std::unordered_set<Col> touched = eff_pred->TouchedColumns();
   const auto touch = [&](const Expr& e) {
     if (e) {
+      if (HasQuery(e)) {
+        any_query_expr = true;
+      }
       touched.merge(e->TouchedColumns());
     }
   };
@@ -2155,21 +2159,23 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   }
   touch(win_qual);
 
-  for (const auto& [rel, tbl] : rctx.tables) {
-    const Schema& sc = tbl->GetSchema();
-    const Str phys{sc.Name()};
-    Nameds proj;
-    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
-      const Col& tc = sc.GetColumn(i).Name();
-      if (rg::any_of(touched, [&](const Col& c) {
-            return IdentifierEquals(tc.name, c.name) &&
-                   (c.schema.empty() || IdentifierEquals(c.schema, rel) ||
-                    IdentifierEquals(c.schema, phys));
-          })) {
-        proj.emplace_back(tc);
+  if (!any_query_expr) {
+    for (const auto& [rel, tbl] : rctx.tables) {
+      const Schema& sc = tbl->GetSchema();
+      const Str phys{sc.Name()};
+      Nameds proj;
+      for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+        const Col& tc = sc.GetColumn(i).Name();
+        if (rg::any_of(touched, [&](const Col& c) {
+              return IdentifierEquals(tc.name, c.name) &&
+                     (c.schema.empty() || IdentifierEquals(c.schema, rel) ||
+                      IdentifierEquals(c.schema, phys));
+            })) {
+          proj.emplace_back(tc);
+        }
       }
+      rctx.scan_projections.emplace(rel, std::move(proj));
     }
-    rctx.scan_projections.emplace(rel, std::move(proj));
   }
 
   const auto lifted = CollectLiftedLeaves(q);

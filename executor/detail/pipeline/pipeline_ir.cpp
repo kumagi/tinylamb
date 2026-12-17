@@ -548,6 +548,7 @@ class PipelineEvaluationContext final : public EvaluationContext {
         relational_detail::Relation, rel,
         ctx_->subquery_executor(*ctx_->txn, statement, outer_ptr, {}));
     SubqueryResult out;
+    out.column_count = rel.schema.ColumnCount();
     const bool as_struct = statement.AsStruct();
     if (!as_struct && rel.schema.ColumnCount() == 1) {
       const ValueType t = rel.schema.GetColumn(0).Type();
@@ -562,7 +563,9 @@ class PipelineEvaluationContext final : public EvaluationContext {
       }
     }
     RETURN_IF_FAIL(rel.ForEachRow([&](const Row& r) {
-      if (as_struct) {
+      const bool already_packed_struct =
+          as_struct && r.Count() == 1 && r[0].IsStruct();
+      if (r.Count() > 1 || (as_struct && !already_packed_struct)) {
         std::vector<std::pair<std::string, Value>> fields;
         fields.reserve(r.Count());
         for (size_t c = 0; c < r.Count(); ++c) {
@@ -572,7 +575,7 @@ class PipelineEvaluationContext final : public EvaluationContext {
           fields.emplace_back(std::move(fname), r[c]);
         }
         out.values.push_back(Value::Struct(std::move(fields)));
-      } else if (r.Count() >= 1) {
+      } else if (r.Count() == 1) {
         out.values.push_back(r[0]);
       } else {
         out.values.emplace_back();
