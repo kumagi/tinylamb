@@ -1771,6 +1771,255 @@ bool RewriteCorrelatedPositiveCountToInSubquery(Stmt* select, Txn& ctx) {
   return WalkCte(select, {}, true, true, ctx, RewritePosCountOne);
 }
 
+namespace {
+void CollectOrDisjuncts(const Expr& e, ExprVec* out) {
+  if (!e) {
+    return;
+  }
+  if (e->Type() == TT::kBinaryExp && e->AsBinaryExpression().Op() == BO::kOr) {
+    CollectOrDisjuncts(e->AsBinaryExpression().Left(), out);
+    CollectOrDisjuncts(e->AsBinaryExpression().Right(), out);
+    return;
+  }
+  out->push_back(e);
+}
+
+bool DecorrelateDisjunctiveExistsOne(Stmt* st, const StrSet& /*ctes*/, Txn& ctx,
+                                     size_t* seq, StrSet* used) {
+  if (st == nullptr || !st->WhereClause() || st->Sources().empty()) {
+    return false;
+  }
+  for (const Src& s : st->Sources()) {
+    if (s.join_type != JoinType::kCross && s.join_type != JoinType::kInner) {
+      return false;
+    }
+  }
+  StrSet outer_names;
+  vector<std::shared_ptr<Table>> outer_tables;
+  for (const Src& s : st->Sources()) {
+    if (!s.table.empty()) {
+      outer_names.insert(AsciiToLower(s.table));
+      if (auto t = ctx.GetTable(s.table); t.HasValue() && t.Value()) {
+        outer_tables.push_back(t.MoveValue());
+      }
+    }
+    if (!s.alias.empty()) {
+      outer_names.insert(AsciiToLower(s.alias));
+    }
+  }
+
+  ExprVec conjs = SplitConjuncts(st->WhereClause());
+  ExprVec new_conjs;
+  new_conjs.reserve(conjs.size());
+  vector<Src> added_sources;
+  bool changed = false;
+
+  for (const Expr& conj : conjs) {
+    ExprVec disj;
+    CollectOrDisjuncts(conj, &disj);
+    if (disj.size() < 2) {
+      new_conjs.push_back(conj);
+      continue;
+    }
+    struct BranchInfo {
+      const Stmt* sub{nullptr};
+      Expr inner_key;
+      ExprVec inner_conjs;
+    };
+    vector<BranchInfo> branches;
+    branches.reserve(disj.size());
+    optional<ColumnName> shared_outer_col;
+    bool all_ok = true;
+
+    for (const Expr& d : disj) {
+      if (!d || d->Type() != TT::kQueryExp) {
+        all_ok = false;
+        break;
+      }
+      const auto& qe = d->AsQueryExpression();
+      if (!qe.Exists() || qe.Negated() || !qe.Query()) {
+        all_ok = false;
+        break;
+      }
+      const Stmt& sub = *qe.Query();
+      if (!sub.WithQueries().empty() || !sub.UnionAll().empty() ||
+          sub.Having() || sub.Qualify() || sub.Offset() != 0 ||
+          (sub.HasLimit() && sub.Limit() <= 0) || sub.Sources().empty() ||
+          !sub.WhereClause() ||
+          relational_detail::ContainsQuery(sub.WhereClause())) {
+        all_ok = false;
+        break;
+      }
+      StrSet inner_names;
+      vector<std::shared_ptr<Table>> inner_tables;
+      ExprVec sub_conjs = SplitConjuncts(sub.WhereClause());
+      for (const Src& isrc : sub.Sources()) {
+        if (isrc.table.empty() || isrc.query || isrc.unnest || isrc.sample ||
+            (isrc.join_type != JoinType::kCross &&
+             isrc.join_type != JoinType::kInner) ||
+            (isrc.join_condition &&
+             relational_detail::ContainsQuery(isrc.join_condition))) {
+          all_ok = false;
+          break;
+        }
+        inner_names.insert(AsciiToLower(isrc.table));
+        if (!isrc.alias.empty()) {
+          inner_names.insert(AsciiToLower(isrc.alias));
+        }
+        if (auto t = ctx.GetTable(isrc.table); t.HasValue() && t.Value()) {
+          inner_tables.push_back(t.MoveValue());
+        } else {
+          all_ok = false;
+          break;
+        }
+        if (isrc.join_condition) {
+          for (Expr& jc : SplitConjuncts(isrc.join_condition)) {
+            sub_conjs.push_back(std::move(jc));
+          }
+        }
+      }
+      if (!all_ok) {
+        break;
+      }
+      auto is_outer_col = [&](const ColumnName& c) {
+        if (!c.schema.empty()) {
+          const Str lo = AsciiToLower(c.schema);
+          return outer_names.contains(lo) && !inner_names.contains(lo);
+        }
+        if (c.name.empty() || c.name == "*") {
+          return false;
+        }
+        for (const auto& t : inner_tables) {
+          if (t->GetSchema().Offset(ColumnName("", c.name)) >= 0) {
+            return false;
+          }
+        }
+        for (const auto& t : outer_tables) {
+          if (t->GetSchema().Offset(ColumnName("", c.name)) >= 0) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      BranchInfo bi;
+      bi.sub = &sub;
+      size_t corr_count = 0;
+      optional<ColumnName> branch_outer;
+      for (const Expr& sc : sub_conjs) {
+        bool touches_outer = false;
+        for (const ColumnName& c : sc->TouchedColumns()) {
+          if (is_outer_col(c)) {
+            touches_outer = true;
+            break;
+          }
+        }
+        if (!touches_outer) {
+          bi.inner_conjs.push_back(sc);
+          continue;
+        }
+        ++corr_count;
+        if (corr_count > 1 || sc->Type() != TT::kBinaryExp) {
+          all_ok = false;
+          break;
+        }
+        const auto& bin = sc->AsBinaryExpression();
+        if (bin.Op() != BO::kEquals || !bin.Left() || !bin.Right() ||
+            bin.Left()->Type() != TT::kColumnValue ||
+            bin.Right()->Type() != TT::kColumnValue) {
+          all_ok = false;
+          break;
+        }
+        const ColumnName& lc = bin.Left()->AsColumnValue().GetColumnName();
+        const ColumnName& rc = bin.Right()->AsColumnValue().GetColumnName();
+        const bool l_out = is_outer_col(lc);
+        const bool r_out = is_outer_col(rc);
+        if (l_out == r_out) {
+          all_ok = false;
+          break;
+        }
+        branch_outer = l_out ? lc : rc;
+        bi.inner_key = l_out ? bin.Right() : bin.Left();
+      }
+      if (!all_ok || corr_count != 1 || !branch_outer.has_value() ||
+          !bi.inner_key) {
+        all_ok = false;
+        break;
+      }
+      if (!shared_outer_col.has_value()) {
+        shared_outer_col = branch_outer;
+      } else if (!IdentifierEquals(shared_outer_col->schema,
+                                   branch_outer->schema) ||
+                 !IdentifierEquals(shared_outer_col->name,
+                                   branch_outer->name)) {
+        all_ok = false;
+        break;
+      }
+      branches.push_back(std::move(bi));
+    }
+    if (!all_ok || branches.size() < 2 || !shared_outer_col.has_value()) {
+      new_conjs.push_back(conj);
+      continue;
+    }
+
+    Str alias;
+    do {
+      alias = "__or_exists_" + std::to_string((*seq)++);
+    } while (!used->insert(AsciiToLower(alias)).second);
+    const Str key_col_name = "__or_exists_k";
+
+    auto make_branch = [&](const BranchInfo& bi) -> StmtPtr {
+      auto br = std::make_shared<Stmt>();
+      br->SetDistinct(true);
+      br->SetSources(bi.sub->Sources());
+      br->SetSelectList({NamedExpression(key_col_name, bi.inner_key)});
+      ExprVec w = bi.inner_conjs;
+      w.push_back(UnaryExpressionExp(bi.inner_key, UnaryOperation::kIsNotNull));
+      br->SetWhereClause(CombineConjuncts(w));
+      return br;
+    };
+    StmtPtr union_stmt = make_branch(branches[0]);
+    for (size_t i = 1; i < branches.size(); ++i) {
+      union_stmt->AddSetOperation(SetOperationKind::kUnion,
+                                  make_branch(branches[i]));
+    }
+    union_stmt->MarkUnionDistinct();
+
+    Src derived;
+    derived.alias = alias;
+    derived.query = std::move(union_stmt);
+    derived.join_type = JoinType::kCross;
+    added_sources.push_back(std::move(derived));
+    new_conjs.push_back(
+        BinaryExpressionExp(ColumnValueExp(*shared_outer_col), BO::kEquals,
+                            ColumnValueExp(ColumnName(alias, key_col_name))));
+    changed = true;
+  }
+
+  if (!changed) {
+    return false;
+  }
+  vector<Src> srcs = st->Sources();
+  for (Src& s : added_sources) {
+    srcs.push_back(std::move(s));
+  }
+  st->SetSources(std::move(srcs));
+  st->SetWhereClause(CombineConjuncts(new_conjs));
+  return true;
+}
+}  // namespace
+
+bool DecorrelateDisjunctiveExistsToDerivedJoin(Stmt* select, Txn& ctx) {
+  size_t seq = 0;
+  StrSet used;
+  if (select != nullptr) {
+    CollectAliasesInUse(*select, &used);
+  }
+  return WalkCte(select, {}, false, false, ctx, [&](Stmt* s, auto& c, Txn& tx) {
+    return DecorrelateDisjunctiveExistsOne(s, c, tx, &seq, &used);
+  });
+}
+
 bool RewriteDistributeJoinOverUnionAll(Stmt* st, Txn& ctx) {
   if (st == nullptr) {
     return false;

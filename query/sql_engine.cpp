@@ -6089,6 +6089,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     if ((features & SF::kHasSubquery) != 0U) {
       post_vol |= DecorrelateCorrelatedSumComparisons(&sel, ctx);
       post_vol |= RewriteCorrelatedPositiveCountToInSubquery(&sel, ctx);
+      post_vol |= DecorrelateDisjunctiveExistsToDerivedJoin(&sel, ctx);
     }
     if ((features & SF::kHasMultiSource) != 0U) {
       post_vol |= SynthesizeTransitiveEquijoins(&sel, ctx);

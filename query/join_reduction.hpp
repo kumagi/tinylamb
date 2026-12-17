@@ -63,6 +63,12 @@ bool DecorrelateCorrelatedSumComparisons(SelectStatement* select,
 bool RewriteCorrelatedPositiveCountToInSubquery(SelectStatement* select,
                                                 TransactionContext& ctx);
 
+// Rewrites top-level WHERE disjunctions of correlated positive `EXISTS`
+// subqueries sharing the same outer equijoin key into an INNER JOIN against
+// a deduplicated UNION derived table.
+bool DecorrelateDisjunctiveExistsToDerivedJoin(SelectStatement* select,
+                                               TransactionContext& ctx);
+
 // Distributes selective dimension joins over UNION ALL derived tables so each
 // branch can join and filter before union concatenation.
 bool RewriteDistributeJoinOverUnionAll(SelectStatement* stmt,
