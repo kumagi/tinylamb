@@ -1729,7 +1729,9 @@ OocHashJoinSpec BuildEquiHashJoinSpec(const ProductPlan& prod,
                         spec.left_cols.size() == spec.right_cols.size();
   if (prod.ResidualNote() &&
       (spec.kind == JK::kLeftOuter || spec.kind == JK::kRightOuter ||
-       spec.kind == JK::kFullOuter || spec.kind == JK::kInner)) {
+       spec.kind == JK::kFullOuter || spec.kind == JK::kInner ||
+       spec.kind == JK::kSemi || spec.kind == JK::kAnti ||
+       spec.kind == JK::kNullAwareAnti)) {
     spec.residual_predicate = prod.ResidualNote();
     spec.residual_schema = spec.left_schema + spec.right_schema;
   }
