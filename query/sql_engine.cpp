@@ -5338,10 +5338,65 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       gb_names.push_back(item.name.empty() ? ("$col" + to_string(i))
                                            : item.name);
     }
+    const Schema& csc = core_plan->GetSchema();
+    vector<Column> gb_cols;
+    gb_cols.reserve(select.SelectList().size());
+    for (size_t i = 0; i < select.SelectList().size(); ++i) {
+      const Expr& e = select.SelectList()[i].expression;
+      Column col(gb_names[i], VT::kNull);
+      if (e && e->Type() == TT::kColumnValue) {
+        const CN& cn = AsCol(e);
+        int off = csc.Offset(cn);
+        if (off < 0) {
+          for (slot_t c = 0; c < csc.ColumnCount(); ++c) {
+            if (EqCi(csc.GetColumn(c).Name().name, cn.name) &&
+                (cn.schema.empty() ||
+                 EqCi(csc.GetColumn(c).Name().schema, cn.schema))) {
+              off = static_cast<int>(c);
+              break;
+            }
+          }
+        }
+        if (off >= 0 && std::cmp_less(off, csc.ColumnCount())) {
+          col = csc.GetColumn(static_cast<slot_t>(off));
+          col.Name() = CN("", gb_names[i]);
+        }
+      } else if (e) {
+        try {
+          const Type rt = e->ResultType(csc);
+          switch (rt.GetType()) {
+            case TT::kBigInt:
+              col.SetType(VT::kInt64);
+              break;
+            case TT::kDouble:
+              col.SetType(VT::kDouble);
+              break;
+            case TT::kNumeric:
+              col.SetType(VT::kNumeric);
+              break;
+            case TT::kVarChar:
+              col.SetType(VT::kVarChar);
+              break;
+            case TT::kBytes:
+              col.SetType(VT::kBytes);
+              break;
+            case TT::kDate:
+              col.SetType(VT::kDate);
+              break;
+            case TT::kArray:
+              col.SetType(VT::kArray);
+              break;
+            default:
+              break;
+          }
+        } catch (const std::exception&) {
+        }
+      }
+      gb_cols.push_back(std::move(col));
+    }
     *derived_plan_out = make_shared<GroupByPlan>(
-        core_plan, make_shared<SelStmt>(select),
-        Schema("", MakeNullColumns(gb_names)), !select.GroupBy().empty(),
-        FiniteLimit(select));
+        core_plan, make_shared<SelStmt>(select), Schema("", std::move(gb_cols)),
+        !select.GroupBy().empty(), FiniteLimit(select));
     return Executor{};
   }
   bool tried_grouped_pipeline = false;
