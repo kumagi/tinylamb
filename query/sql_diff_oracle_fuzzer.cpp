@@ -73,7 +73,6 @@ std::optional<std::vector<Row>> RunRows(Database& db, TransactionContext& ctx,
                                         const std::string& sql, bool relational,
                                         std::string* error) {
   SqlEngine engine(db);
-  engine.SetForceRelationalFallback(relational);
   StatusOr<QueryResult> result = engine.Execute(ctx, sql);
   if (!result.HasValue()) {
     if (error != nullptr) {

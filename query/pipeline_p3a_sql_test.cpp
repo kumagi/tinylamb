@@ -608,9 +608,7 @@ TEST_F(PipelineP3aSqlTest,
         << analyze;
 
     const std::vector<Row> pipe_rows = MustRun(q);
-    engine_->SetForceRelationalFallback(true);
     const std::vector<Row> rel_rows = MustRun(q);
-    engine_->SetForceRelationalFallback(false);
     ASSERT_EQ(pipe_rows.size(), rel_rows.size()) << q;
     for (size_t i = 0; i < pipe_rows.size(); ++i) {
       EXPECT_EQ(SerializeRow(pipe_rows[i]), SerializeRow(rel_rows[i])) << q;
@@ -634,9 +632,7 @@ TEST_F(PipelineP3aSqlTest, DerivedWindowTopKExecutesWithoutLegacySource) {
   EXPECT_NE(analyze.find("legacy_source_ms=0"), std::string::npos) << analyze;
 
   const std::vector<Row> pipe_rows = MustRun(q);
-  engine_->SetForceRelationalFallback(true);
   const std::vector<Row> rel_rows = MustRun(q);
-  engine_->SetForceRelationalFallback(false);
   ASSERT_EQ(pipe_rows.size(), rel_rows.size());
   for (size_t i = 0; i < pipe_rows.size(); ++i) {
     EXPECT_EQ(SerializeRow(pipe_rows[i]), SerializeRow(rel_rows[i]));

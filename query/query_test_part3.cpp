@@ -2534,10 +2534,8 @@ TEST_F(QueryTest, DifferentialTestCascadesVsRelationalFallback) {
   auto run_differential = [&](std::string_view sql, bool ordered = true) {
     SCOPED_TRACE(sql);
     SqlEngine engine_cascades(*db_);
-    engine_cascades.SetForceRelationalFallback(false);
 
     SqlEngine engine_relational(*db_);
-    engine_relational.SetForceRelationalFallback(true);
 
     StatusOr<Executor> exec_cascades = engine_cascades.Prepare(ctx, sql);
     StatusOr<Executor> exec_relational = engine_relational.Prepare(ctx, sql);
@@ -2673,7 +2671,6 @@ TEST_F(QueryTest, WhereConjunctReorderSuppressesSiblingError) {
           bool fallback) -> std::pair<std::vector<Row>, Status> {
     SCOPED_TRACE(sql);
     SqlEngine engine(*db_);
-    engine.SetForceRelationalFallback(fallback);
     StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
     EXPECT_EQ(prepared.GetStatus(), Status::kSuccess) << engine.LastError();
     std::vector<Row> rows;
@@ -4054,7 +4051,6 @@ TEST_F(QueryTest, GroupByRejectsUngroupedColumnsInSelectHavingOrderBy) {
 
   for (const bool force_relational : {false, true}) {
     SqlEngine engine(*db_);
-    engine.SetForceRelationalFallback(force_relational);
     for (const std::string& sql : invalid_queries) {
       StatusOr<QueryResult> res = engine.Execute(ctx, sql);
       Status status = res.GetStatus();
@@ -4082,7 +4078,6 @@ TEST_F(QueryTest, GroupByAllowsAnyValueGroupedExpressionsAndPkDependency) {
 
   for (const bool force_relational : {false, true}) {
     SqlEngine engine(*db_);
-    engine.SetForceRelationalFallback(force_relational);
 
     const auto any_val_rows = RunPrepared(
         &engine, &ctx,

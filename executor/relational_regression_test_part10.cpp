@@ -91,196 +91,6 @@ TEST_F(RelationalRegressionTest, ProjectedColumnStoresKeepQueriesEquivalent) {
   }
 }
 
-TEST_F(RelationalRegressionTest, PartitionedGroupMergeKeepsKeysAndStates) {
-  constexpr int64_t kGroups = 4096;
-  constexpr int64_t kRepeats = 16;
-  for (const bool composite : {false, true}) {
-    std::vector<Row> previous;
-    // Run workers=4 twice to verify deterministic output order across
-    // independent builds, plus workers=8 to exercise higher parallelism.
-    for (const size_t workers : {size_t{1}, size_t{4}, size_t{4}, size_t{8}}) {
-      std::atomic<size_t> active{1};
-      ScopedQueryParallelismBudget budget(&active, workers);
-      auto context = rs_->BeginContext();
-      relational_detail::ExecutionRuntime runtime;
-      context.set_execution_runtime(&runtime);
-      relational_detail::Relation input;
-      input.schema = Schema("merge_groups", {Column("g", ValueType::kInt64),
-                                             Column("h", ValueType::kVarChar),
-                                             Column("v", ValueType::kDouble)});
-      for (int64_t repeat = 0; repeat < kRepeats; ++repeat) {
-        for (int64_t key = 0; key < kGroups; ++key) {
-          input.AddRow(
-              Row({key == 0 ? Value() : Value(key),
-                   Value(key % 2 == 0 ? "even" : "odd"),
-                   key == 1 || repeat % 4 == 0 ? Value() : Value(0.25)}));
-        }
-      }
-      const auto aggregate = [](AggregationType type) {
-        return AggregateExpressionExp(type, ColumnValueExp("v"));
-      };
-      SelectStatement statement(
-          {NamedExpression("g", ColumnValueExp("g")),
-           NamedExpression("n", aggregate(AggregationType::kCount)),
-           NamedExpression("s", aggregate(AggregationType::kSum)),
-           NamedExpression("a", aggregate(AggregationType::kAvg)),
-           NamedExpression("lo", aggregate(AggregationType::kMin)),
-           NamedExpression("hi", aggregate(AggregationType::kMax)),
-           NamedExpression(
-               "d", std::make_shared<AggregateExpression>(
-                        AggregationType::kCount, ColumnValueExp("v"), true))},
-          {}, nullptr);
-      statement.SetGroupBy(composite
-                               ? std::vector<Expression>{ColumnValueExp("g"),
-                                                         ColumnValueExp("h")}
-                               : std::vector<Expression>{ColumnValueExp("g")});
-      // An outer scope keeps this test on the generic grouped Project path.
-      const Row outer_row;
-      const Schema outer_schema;
-      const relational_detail::Scope outer{.row = &outer_row,
-                                           .schema = &outer_schema};
-      ASSIGN_OR_ASSERT_FAIL(
-          relational_detail::Relation, output,
-          relational_detail::FinishQuery(context, statement, std::move(input),
-                                         &outer, {}, false));
-      ASSERT_EQ(output.rows.size(), static_cast<size_t>(kGroups));
-      for (const auto& row : output.rows) {
-        const bool all_null = row[0] == Value(1);
-        EXPECT_EQ(row[1], Value(all_null ? 0 : 12));
-        EXPECT_EQ(row[2], all_null ? Value() : Value(3.0));
-        for (size_t column = 3; column < 6; ++column) {
-          EXPECT_EQ(row[column], all_null ? Value() : Value(0.25));
-        }
-        EXPECT_EQ(row[6], Value(all_null ? 0 : 1));
-      }
-      if (workers == 4) {
-        if (!previous.empty()) {
-          EXPECT_EQ(previous, output.rows);
-        }
-        previous = output.rows;
-      }
-      context.set_execution_runtime(nullptr);
-      EXPECT_EQ(tinylamb::Status::kSuccess, context.Abort());
-    }
-  }
-}
-
-TEST_F(RelationalRegressionTest, ParallelResidualProbePadsOnlyRejectedMatches) {
-  auto context = rs_->BeginContext();
-  constexpr size_t kRepeats = 8192;
-  for (const bool text : {false, true}) {
-    const auto key = [text](int value) {
-      return text ? Value(std::to_string(value)) : Value(value);
-    };
-    for (const auto kind : {JoinType::kInner, JoinType::kLeft, JoinType::kRight,
-                            JoinType::kFull}) {
-      for (const size_t workers : {size_t{1}, size_t{4}}) {
-        relational_detail::Relation left, right;
-        const auto key_type = text ? ValueType::kVarChar : ValueType::kInt64;
-        left.schema = Schema(
-            "l", {Column("lk", key_type), Column("lv", ValueType::kInt64)});
-        right.schema = Schema(
-            "r", {Column("rk", key_type), Column("rv", ValueType::kInt64)});
-        for (size_t i = 0; i < kRepeats; ++i) {
-          left.rows.emplace_back(Row({key(1), Value(3)}));
-          left.rows.emplace_back(Row({key(1), Value(7)}));
-          left.rows.emplace_back(Row({Value(), Value(0)}));
-          left.rows.emplace_back(Row({key(3), Value(0)}));
-        }
-        right.rows = {Row({key(1), Value(5)}), Row({key(1), Value(9)}),
-                      Row({key(1), Value()}), Row({Value(), Value(0)}),
-                      Row({key(4), Value(0)})};
-        SelectSource source;
-        source.join_type = kind;
-        source.join_condition = BinaryExpressionExp(
-            BinaryExpressionExp(ColumnValueExp("lk"), BinaryOperation::kEquals,
-                                ColumnValueExp("rk")),
-            BinaryOperation::kAnd,
-            BinaryExpressionExp(ColumnValueExp("lv"),
-                                BinaryOperation::kGreaterThan,
-                                ColumnValueExp("rv")));
-        std::atomic<size_t> active{1};
-        ScopedQueryParallelismBudget budget(&active, workers);
-        ASSIGN_OR_ASSERT_FAIL(
-            relational_detail::Relation, result,
-            relational_detail::Join(context, std::move(left), std::move(right),
-                                    source, nullptr, {}));
-        const size_t left_unmatched =
-            kind == JoinType::kLeft || kind == JoinType::kFull ? kRepeats * 3
-                                                               : 0;
-        const size_t right_unmatched =
-            kind == JoinType::kRight || kind == JoinType::kFull ? 4 : 0;
-        EXPECT_EQ(result.TotalRows(),
-                  kRepeats + left_unmatched + right_unmatched);
-        size_t accepted = 0, padded_left = 0, padded_right = 0;
-        ASSERT_SUCCESS(result.ForEachRow([&](const Row& row) {
-          if (row[1].IsNull()) {
-            ++padded_left;
-          } else if (row[2].IsNull() && row[3].IsNull()) {
-            ++padded_right;
-          } else {
-            EXPECT_EQ(row[1], Value(7));
-            EXPECT_EQ(row[3], Value(5));
-            ++accepted;
-          }
-        }));
-        EXPECT_EQ(accepted, kRepeats);
-        EXPECT_EQ(padded_left, right_unmatched);
-        EXPECT_EQ(padded_right, left_unmatched);
-      }
-    }
-  }
-  EXPECT_EQ(tinylamb::Status::kSuccess, context.Abort());
-}
-
-TEST_F(RelationalRegressionTest,
-       ParallelResidualPreservesShortCircuitAndErrors) {
-  auto context = rs_->BeginContext();
-  for (const size_t workers : {size_t{1}, size_t{4}}) {
-    std::atomic<size_t> active{1};
-    ScopedQueryParallelismBudget budget(&active, workers);
-    for (const bool reject_first : {false, true}) {
-      relational_detail::Relation left, right;
-      left.schema = Schema("l", {Column("lk", ValueType::kInt64),
-                                 Column("lv", ValueType::kDouble)});
-      right.schema = Schema("r", {Column("rk", ValueType::kInt64),
-                                  Column("rv", ValueType::kDouble)});
-      left.rows.assign(32768, Row({Value(1), Value(1.0)}));
-      right.rows.emplace_back(Row({Value(1), Value(0.0)}));
-      auto residual = BinaryExpressionExp(
-          BinaryExpressionExp(ColumnValueExp("lv"), BinaryOperation::kDivide,
-                              ColumnValueExp("rv")),
-          BinaryOperation::kGreaterThan, ConstantValueExp(Value(0.0)));
-      if (reject_first) {
-        residual =
-            BinaryExpressionExp(BinaryExpressionExp(ColumnValueExp("lv"),
-                                                    BinaryOperation::kLessThan,
-                                                    ColumnValueExp("rv")),
-                                BinaryOperation::kAnd, residual);
-      }
-      SelectSource source;
-      source.join_type = JoinType::kLeft;
-      source.join_condition = BinaryExpressionExp(
-          BinaryExpressionExp(ColumnValueExp("lk"), BinaryOperation::kEquals,
-                              ColumnValueExp("rk")),
-          BinaryOperation::kAnd, residual);
-      auto output = relational_detail::Join(
-          context, std::move(left), std::move(right), source, nullptr, {});
-      if (reject_first) {
-        ASSERT_TRUE(output.HasValue()) << output.GetStatus();
-        ASSERT_EQ(output.Value().TotalRows(), 32768U);
-        for (const auto& row : output.Value().rows) {
-          EXPECT_TRUE(row[2].IsNull());
-          EXPECT_TRUE(row[3].IsNull());
-        }
-      } else {
-        EXPECT_FALSE(output.HasValue());
-      }
-    }
-  }
-  EXPECT_EQ(tinylamb::Status::kSuccess, context.Abort());
-}
-
 TEST_F(RelationalRegressionTest, JoinTypeMismatchedEqualityStaysResidual) {
   // A column equality whose sides live in different type domains can never
   // collide inside the hash-key encoding, so EqualityKeys must leave it in
@@ -293,7 +103,6 @@ TEST_F(RelationalRegressionTest, JoinTypeMismatchedEqualityStaysResidual) {
   RelationalRun(*rs_, "INSERT INTO ResidualTypeB VALUES (1, 'x')");
   TransactionContext context = rs_->BeginContext();
   SqlEngine engine(*rs_);
-  engine.SetForceRelationalFallback(true);
 
   // Sole mismatched equality: no usable equi key remains, so the join falls
   // back to nested-loop evaluation and surfaces the type error.
@@ -330,7 +139,6 @@ TEST_F(RelationalRegressionTest, JoinNumericPromotionEqualityMatches) {
   RelationalRun(*rs_, "INSERT INTO ResidualNumB VALUES (10.0)");
   TransactionContext context = rs_->BeginContext();
   SqlEngine engine(*rs_);
-  engine.SetForceRelationalFallback(true);
   auto prepared = engine.Prepare(
       context,
       "SELECT a.i FROM ResidualNumA a JOIN ResidualNumB b ON a.i = b.d");
@@ -415,7 +223,6 @@ TEST_F(RelationalRegressionTest, GroupOutputPushChainsBuildsAndKeepsErrors) {
   const std::string arithmetic = prefix + tail + "WHERE a.v/(b.v-20)>0";
   auto context = rs_->BeginContext();
   SqlEngine engine(*rs_);
-  engine.SetForceRelationalFallback(true);
   auto executed = engine.Execute(context, arithmetic);
   if (executed.HasValue()) {
     executed.Value().Drain();

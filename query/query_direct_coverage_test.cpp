@@ -1027,7 +1027,6 @@ TEST(QueryDirectCoverageTest,
     ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
   }
   {
-    engine.SetForceRelationalFallback(true);
     for (std::string_view sql : {
              "SELECT k, v FROM gp_t ORDER BY k LIMIT 2 WITH TIES",
              "SELECT k, v FROM gp_t ORDER BY v DESC LIMIT 3",
@@ -1037,7 +1036,6 @@ TEST(QueryDirectCoverageTest,
       (void)res.Value().Collect();
       ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
     }
-    engine.SetForceRelationalFallback(false);
   }
   {
     auto bad_null_arith = engine.Execute(ro, "SELECT NULL + 1");

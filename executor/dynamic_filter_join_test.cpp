@@ -142,11 +142,6 @@ std::vector<std::string> Text(const std::vector<Row>& rows) {
 // Same rendering, order-insensitive. The direct-executor cases have no ORDER BY
 // (a hash join emits matches in build-side chain order), so they compare as
 // multisets.
-std::vector<std::string> SortedText(const std::vector<Row>& rows) {
-  std::vector<std::string> out = Text(rows);
-  std::ranges::sort(out);
-  return out;
-}
 
 class DynamicFilterJoinTest : public ::testing::Test {
  protected:
@@ -271,58 +266,6 @@ TEST_F(DynamicFilterJoinTest, InnerJoinKeepsDuplicateAndNullKeySemantics) {
   // equals anything, not even another NULL.
   EXPECT_EQ(Text(rows),
             (std::vector<std::string>{"1|100|10", "1|101|10", "2|200|20"}));
-}
-
-TEST_F(DynamicFilterJoinTest, DensePrimaryKeyPayloadKeepsZeroAndNullMatches) {
-  TransactionContext setup = database_->BeginContext();
-  ASSIGN_OR_ASSERT_FAIL(
-      Table, dense_dimension,
-      database_->CreateTable(
-          setup, Schema("dense_dimension",
-                        {Column("k", ValueType::kInt64,
-                                Constraint(Constraint::kPrimaryKey)),
-                         Column("payload", ValueType::kInt64)})));
-  ASSIGN_OR_ASSERT_FAIL(
-      Table, dense_probe,
-      database_->CreateTable(
-          setup, Schema("dense_probe", {Column("k", ValueType::kInt64)})));
-  // Nonmonotonic primary keys prevent the sorted-store lookup shortcut.
-  ASSERT_SUCCESS(
-      dense_dimension.Insert(setup.txn_, Row({Value(2), Value()})).GetStatus());
-  ASSERT_SUCCESS(dense_dimension.Insert(setup.txn_, Row({Value(0), Value(0)}))
-                     .GetStatus());
-  for (int64_t i = 0; i < 30000; ++i) {
-    ASSERT_SUCCESS(
-        dense_probe.Insert(setup.txn_, Row({Value(i % 3)})).GetStatus());
-  }
-  ASSERT_SUCCESS(setup.PreCommit());
-
-  SelectStatement statement(
-      {NamedExpression("payload", ColumnValueExp("dense_dimension.payload"))},
-      {"dense_probe", "dense_dimension"},
-      BinaryExpressionExp(ColumnValueExp("dense_probe.k"),
-                          BinaryOperation::kEquals,
-                          ColumnValueExp("dense_dimension.k")));
-  TransactionContext probe = database_->BeginReadOnlyContext();
-  bool applied = false;
-  ASSIGN_OR_ASSERT_FAIL(
-      relational_detail::Relation, result,
-      relational_detail::BuildInput(probe, statement, nullptr, {}, &applied));
-  EXPECT_TRUE(applied);
-  ASSERT_EQ(result.schema.ColumnCount(), 1U);
-  EXPECT_EQ(result.TotalRows(), 20000U);
-  size_t zeros = 0;
-  size_t nulls = 0;
-  ASSERT_SUCCESS(result.ForEachRow([&](const Row& row) {
-    if (row[0].IsNull()) {
-      ++nulls;
-    } else {
-      EXPECT_EQ(row[0], Value(0));
-      ++zeros;
-    }
-  }));
-  EXPECT_EQ(zeros, 10000U);
-  EXPECT_EQ(nulls, 10000U);
 }
 
 TEST_F(DynamicFilterJoinTest, EmptyBuildSideMakesTheInnerJoinEmpty) {
@@ -586,134 +529,6 @@ TEST_F(DynamicFilterJoinTest, LargeBuildDomainFallsBackToRangeAndBloom) {
 // ---------------------------------------------------------------------------
 // The relational (non-Volcano) scan path, driven through its own entry point.
 // ---------------------------------------------------------------------------
-
-class RuntimeFilterScanTest : public ::testing::Test {
- protected:
-  void SetUp() override {
-    database_ =
-        Database::Create("runtime_filter_scan-" + RandomString()).MoveValue();
-    TransactionContext setup = database_->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(
-        Table, created,
-        database_->CreateTable(
-            setup, Schema("keys", {Column("k", ValueType::kInt64),
-                                   Column("v", ValueType::kInt64)})));
-    for (const auto& [key, value] :
-         {std::pair{Value(int64_t{1}), Value(int64_t{10})},
-          std::pair{Value(int64_t{1}), Value(int64_t{11})},
-          std::pair{Value(int64_t{2}), Value(int64_t{20})},
-          std::pair{Value(int64_t{3}), Value(int64_t{30})},
-          std::pair{Value(int64_t{9}), Value(int64_t{90})},
-          std::pair{Value(), Value(int64_t{99})}}) {
-      ASSERT_SUCCESS(created.Insert(setup.txn_, Row({key, value})).GetStatus());
-    }
-    ASSERT_SUCCESS(setup.txn_.PreCommit());
-  }
-
-  void TearDown() override { database_->DeleteAll(); }
-
-  // Loads `keys` through the relational scan path with `binding` guarding
-  // `binding.column` (a slot in the projected scan row, per the binding
-  // contract). The filter is applied as a pre-decode peek inside the table
-  // iterator, so the pruned rows never reach this function: what it reports is
-  // the surviving set, which is the property under test.
-  void Load(const ScanRuntimeFilter& binding, std::vector<Row>* rows) {
-    TransactionContext context = database_->BeginContext();
-    const SelectSource source("keys", "t");
-    const relational_detail::CteMap ctes;
-    StatusOr<relational_detail::Relation> loaded =
-        relational_detail::LoadSource(context, source, nullptr, ctes, nullptr,
-                                      nullptr, &binding);
-    ASSERT_TRUE(loaded.HasValue()) << loaded.GetStatus();
-    *rows = loaded.Value().rows;
-    EXPECT_SUCCESS(context.Abort());
-  }
-
-  static ScanRuntimeFilter Binding(
-      std::shared_ptr<const RuntimeFilterGroup> group,
-      ValueType type = ValueType::kInt64) {
-    ScanRuntimeFilter binding;
-    binding.group = std::move(group);
-    binding.column = 0;
-    binding.type = type;
-    return binding;
-  }
-
-  static std::shared_ptr<const RuntimeFilterGroup> ExactGroup(
-      const std::vector<int64_t>& keys) {
-    RuntimeFilterBuilder builder;
-    for (const int64_t key : keys) {
-      builder.Observe(key);
-    }
-    return builder.Build();
-  }
-
-  std::unique_ptr<Database> database_;
-};
-
-TEST_F(RuntimeFilterScanTest, ExactSetPrunesNonMembersAndNulls) {
-  std::vector<Row> rows;
-  Load(Binding(ExactGroup({1, 3})), &rows);
-  // k=2, k=9 and the NULL key are pruned before row decode.
-  EXPECT_EQ(SortedText(rows),
-            (std::vector<std::string>{"1|10", "1|11", "3|30"}));
-}
-
-TEST_F(RuntimeFilterScanTest, MinMaxAndBloomKeepEveryMatchAndPruneMost) {
-  // More distinct keys than the exact-set limit forces the SIP shape. A Bloom
-  // filter may pass an absent key through, so the contract is one-sided: every
-  // real match survives, and most non-matches do not.
-  std::vector<int64_t> build;
-  for (size_t i = 0; i <= RuntimeFilterBuilder::kMaxExactKeys; ++i) {
-    build.push_back(static_cast<int64_t>(i) * 2);
-  }
-  build.push_back(1);
-  const std::shared_ptr<const RuntimeFilterGroup> group = ExactGroup(build);
-  ASSERT_NE(group, nullptr);
-  ASSERT_TRUE(group->Has(RuntimeFilterKind::kMinMax));
-  ASSERT_TRUE(group->Has(RuntimeFilterKind::kBloom));
-  EXPECT_FALSE(group->Has(RuntimeFilterKind::kExactSet));
-  std::vector<Row> rows;
-  Load(Binding(group), &rows);
-  const std::vector<std::string> survivors = SortedText(rows);
-  const auto render = [&survivors] {
-    std::string out;
-    for (const std::string& row : survivors) {
-      out.append(row).append(" ");
-    }
-    return out;
-  };
-  // k=1 (two rows) and k=2 (even, present in the build domain) are real
-  // matches and must survive.
-  EXPECT_NE(std::ranges::find(survivors, "1|10"), survivors.end()) << render();
-  EXPECT_NE(std::ranges::find(survivors, "1|11"), survivors.end()) << render();
-  EXPECT_NE(std::ranges::find(survivors, "2|20"), survivors.end()) << render();
-  // 3|30, 9|90 and the NULL key (99|) are absent from the build domain; the
-  // min/max enclosure [0, 8192] rules out the NULL key, while absent in-range
-  // odd keys like 3|30 and 9|90 rely on the Bloom filter (~1% false-positive
-  // rate).
-  EXPECT_LT(survivors.size(), 6U);
-  EXPECT_EQ(std::ranges::find(survivors, "9|90"), survivors.end()) << render();
-  EXPECT_EQ(std::ranges::find(survivors, "99|"), survivors.end()) << render();
-}
-
-TEST_F(RuntimeFilterScanTest, TypeMismatchedBindingNeverPrunes) {
-  // INT64 and DATE share the int64 bit domain but not the comparison domain,
-  // so a filter built over one must leave the other column alone.
-  std::vector<Row> rows;
-  Load(Binding(ExactGroup({1, 3}), /*type=*/ValueType::kDate), &rows);
-  EXPECT_EQ(rows.size(), 6U);
-}
-
-TEST_F(RuntimeFilterScanTest, DisabledBindingLoadsEverything) {
-  std::vector<Row> rows;
-  Load(Binding(nullptr), &rows);
-  EXPECT_EQ(rows.size(), 6U);
-  const ScanRuntimeFilter empty_group =
-      Binding(std::make_shared<const RuntimeFilterGroup>());
-  Load(empty_group, &rows);
-  EXPECT_EQ(rows.size(), 6U);
-}
 
 }  // namespace
 }  // namespace tinylamb

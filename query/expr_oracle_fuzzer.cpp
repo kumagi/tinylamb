@@ -56,7 +56,6 @@ EngineOutcome RunScalar(Database& db, TransactionContext& ctx,
                         const std::string& sql, bool force_relational = false) {
   EngineOutcome outcome;
   SqlEngine engine(db);
-  engine.SetForceRelationalFallback(force_relational);
   StatusOr<QueryResult> result = engine.Execute(ctx, sql);
   if (!result.HasValue()) {
     outcome.error = result.GetStatus().GetMessage();
@@ -1144,7 +1143,6 @@ std::string RunRowExprOracleIteration(std::mt19937& rng, bool verbose,
       return "";
     }
     SqlEngine rel_engine(db);
-    rel_engine.SetForceRelationalFallback(true);
     StatusOr<QueryResult> rel_qr = rel_engine.Execute(read_ctx, sql);
     if (rel_qr.HasValue()) {
       report +=
@@ -1253,7 +1251,6 @@ std::string RunRowExprOracleIteration(std::mt19937& rng, bool verbose,
   // inspired by the 2026-11-10 audit.
   {
     SqlEngine rel_engine(db);
-    rel_engine.SetForceRelationalFallback(true);
     StatusOr<QueryResult> rel_qr = rel_engine.Execute(read_ctx, sql);
     if (!rel_qr.HasValue()) {
       report +=

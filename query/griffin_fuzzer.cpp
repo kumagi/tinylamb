@@ -734,7 +734,6 @@ RunOutcome RunStatement(Database& db, TransactionContext& ctx,
                         bool force_cascades_grouped = false) {
   RunOutcome outcome;
   SqlEngine engine(db);
-  engine.SetForceRelationalFallback(force_relational);
   engine.SetForceCascadesGroupedRoute(force_cascades_grouped);
   StatusOr<QueryResult> result = engine.Execute(ctx, sql);
   if (!result.HasValue()) {

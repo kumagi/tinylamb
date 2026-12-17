@@ -51,7 +51,6 @@
 #include "executor/detail/subquery_runtime.hpp"
 #include "executor/detail/window_eval.hpp"
 #include "executor/executor_base.hpp"
-#include "executor/relational.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
@@ -74,9 +73,9 @@ namespace tinylamb {
 // every produced row.
 inline std::vector<Row> RelationalRun(Database& database, std::string_view sql,
                                       bool force_relational = false) {
+  (void)force_relational;
   TransactionContext context = database.BeginContext();
   SqlEngine engine(database);
-  engine.SetForceRelationalFallback(force_relational);
   StatusOr<Executor> prepared = engine.Prepare(context, sql);
   std::vector<Row> rows;
   if (!prepared.HasValue()) {
@@ -96,9 +95,9 @@ inline std::vector<Row> RelationalRun(Database& database, std::string_view sql,
 // Collects EXPLAIN ANALYZE output lines for a statement.
 inline std::string ExplainAnalyze(Database& database, std::string_view sql,
                                   bool force_relational = false) {
+  (void)force_relational;
   TransactionContext context = database.BeginContext();
   SqlEngine engine(database);
-  engine.SetForceRelationalFallback(force_relational);
   StatusOr<Executor> prepared = engine.Prepare(
       context, std::string("EXPLAIN ANALYZE ") + std::string(sql));
   std::string profile;

@@ -60,7 +60,6 @@ TEST_F(SqlAuditRegressionTest, EmptyJoinRollupPreservesGrandTotalWithHaving) {
   Rows("INSERT INTO audit_rollup_j VALUES (3,NULL),(-2,'a')");
   for (bool force_relational : {false, true}) {
     SCOPED_TRACE(force_relational);
-    engine_->SetForceRelationalFallback(force_relational);
     EXPECT_EQ(Rows(R"sql(
       SELECT a,COALESCE(y,'none'),COUNT(*),
              SUM(CASE WHEN NOT (s IS NOT NULL) THEN b ELSE 0 END),
@@ -623,7 +622,6 @@ TEST_F(SqlAuditRegressionTest, UnionAllNullConstantVarcharPartialSlice) {
   const std::string payload(80, 'k');
   for (bool force_relational : {false, true}) {
     SCOPED_TRACE(force_relational);
-    engine_->SetForceRelationalFallback(force_relational);
     std::string query = "SELECT c FROM (SELECT '";
     query += payload;
     query += "' AS c UNION ALL SELECT '";
@@ -706,7 +704,6 @@ TEST_F(SqlAuditRegressionTest,
   Rows("INSERT INTO audit_nan_b VALUES (1.0), (2.0)");
   for (bool force_relational : {false, true}) {
     SCOPED_TRACE(force_relational);
-    engine_->SetForceRelationalFallback(force_relational);
     auto out = Rows(
         "SELECT k FROM audit_nan_p WHERE k NOT IN (SELECT k FROM audit_nan_b)");
     ASSERT_EQ(out.size(), 1U);
@@ -740,7 +737,6 @@ TEST_F(SqlAuditRegressionTest,
     ~Restore() { QueryMemoryBudget::Global().ResetForTest(limit); }
   } restore{prev_limit};
   QueryMemoryBudget::Global().ResetForTest(4096);
-  engine_->SetForceRelationalFallback(true);
   EXPECT_EQ(Rows("SELECT id FROM audit_mem_lim ORDER BY id ASC LIMIT 5"),
             (std::vector<Row>{Row({Value(1)}), Row({Value(2)}), Row({Value(3)}),
                               Row({Value(4)}), Row({Value(5)})}));
@@ -808,7 +804,6 @@ TEST_F(SqlAuditRegressionTest, RepeatWithColumnOperandsNeverHangsOrWraps) {
       "('ab', 3)");
   for (bool force_relational : {false, true}) {
     SCOPED_TRACE(force_relational);
-    engine_->SetForceRelationalFallback(force_relational);
     // '' x huge is '' (used to loop n times); 8 bytes x 2^61 wraps to 0 in a
     // plain uint64 multiply and must be rejected by the 1MB cap instead.
     auto empty = Run("SELECT REPEAT(s, n) FROM audit_repeat WHERE s = ''");
@@ -924,7 +919,6 @@ TEST_F(SqlAuditRegressionTest, DerivedFlattenKeepsSubqueryAliasReferences) {
   Rows("INSERT INTO audit_flat_s VALUES (1, 100), (2, 200)");
   for (bool force_relational : {false, true}) {
     SCOPED_TRACE(force_relational);
-    engine_->SetForceRelationalFallback(force_relational);
     // d.m is m * 100 (100, 200); the subquery must count s rows per derived
     // output.  Flattened, `d.m` rebound to base m (1, 2) and counted 0.
     EXPECT_EQ(Rows(R"sql(
@@ -976,7 +970,6 @@ TEST_F(SqlAuditRegressionTest,
   Rows("ANALYZE TABLE q40_wh");
   for (bool force_relational : {false, true}) {
     SCOPED_TRACE(force_relational);
-    engine_->SetForceRelationalFallback(force_relational);
     EXPECT_EQ(Rows(R"sql(
           SELECT w.state, cs.item,
                  SUM(cs.price - COALESCE(cr.refund, 0.0)) AS net_sales

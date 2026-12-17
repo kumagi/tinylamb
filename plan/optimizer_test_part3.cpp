@@ -2272,33 +2272,6 @@ TEST_F(OptimizerTest, OrderedUnionAllPropagatesCollationAndNullsFirst) {
                                   {true}, {false}));
 }
 
-TEST_F(OptimizerTest, RelationalIrUsesNonTrivialFallbackEstimate) {
-  const cascades::ImplementationRule* rule = nullptr;
-  for (const auto& candidate : DefaultImplementationRules().Rules()) {
-    if (candidate.Name() == "relational_ir") {
-      rule = &candidate;
-      break;
-    }
-  }
-  ASSERT_NE(rule, nullptr);
-
-  cascades::Memo memo;
-  (void)memo.Build({"sub"});
-  const cascades::GroupId g = memo.EnsureDerivedGroup({"sub"}, "rel_leaf");
-  cascades::LogicalExpression logical{
-      .operation = cascades::LogicalOperator::kRelational,
-      .relational_statement = std::make_shared<SelectStatement>(),
-      .output_schema = Schema("sub", {Column("x", ValueType::kInt64)})};
-
-  const auto alts =
-      rule->Apply(memo, g, logical, {}, cascades::PhysicalProperties{},
-                  cascades::RuleContext{});
-
-  ASSERT_EQ(alts.size(), 1U);
-  EXPECT_GT(alts.front().estimated_rows, 1.0);
-  EXPECT_GT(alts.front().local_cost, 1.0);
-}
-
 TEST_F(OptimizerTest, EqualityPrefixIndexScanElidesOrderByIncludingPinnedKey) {
   TransactionContext setup = rs_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL(

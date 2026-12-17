@@ -46,6 +46,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/proto_text.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
@@ -531,14 +532,6 @@ bool IsNonThrowingScanComparison(const Expr& predicate, const Schema& schema) {
 
 namespace {
 
-void RetainSubqueryStatement(
-    RT* runtime, const std::shared_ptr<const SelectStatement>& statement) {
-  if (rg::find(runtime->retained_statements, statement) ==
-      runtime->retained_statements.end()) {
-    runtime->retained_statements.push_back(statement);
-  }
-}
-
 void FinalizeIntSet(FlatIntSet* values, bool any_k, int64_t min_k,
                     int64_t max_k, size_t fallback_reserve) {
   if (!any_k || !values->TryReserveDense(min_k, max_k)) {
@@ -560,306 +553,10 @@ bool AddStringMember(const Value& v, MembershipStringSet* out,
   return true;
 }
 
-bool BuildFlatSubquerySchema(const SelectStatement& sub, Txn& ctx,
-                             const CteMap& ctes, size_t min_multi_rows,
-                             bool allow_inner, bool require_no_nested_join,
-                             Schema* out, std::shared_ptr<Table>* single_tbl,
-                             std::shared_ptr<TableStatistics>* single_stats) {
-  for (const auto& s : sub.Sources()) {
-    if (s.query || s.unnest || s.sample || s.join_condition ||
-        (require_no_nested_join && s.from_nested_join) ||
-        (s.join_type != JoinType::kCross &&
-         (!allow_inner || s.join_type != JoinType::kInner))) {
-      return false;
-    }
-    const Str& qual = s.alias.empty() ? s.table : s.alias;
-    const Schema* raw = nullptr;
-    std::shared_ptr<Table> held;
-    if (ctes.contains(s.table)) {
-      const Relation* cte = ctes.at(s.table).get();
-      if (cte == nullptr) {
-        return false;
-      }
-      raw = &cte->schema;
-    } else {
-      auto t = ctx.GetTable(s.table);
-      if (!t.HasValue()) {
-        return false;
-      }
-      if (single_tbl != nullptr) {
-        auto st = ctx.GetStats(s.table);
-        if (!st.HasValue() || st.Value()->Rows() == 0 ||
-            (sub.Sources().size() > 1 && min_multi_rows < 64)) {
-          return false;
-        }
-        if (sub.Sources().size() == 1) {
-          *single_tbl = t.Value();
-          *single_stats = st.Value();
-        }
-      }
-      held = t.Value();
-      raw = &held->GetSchema();
-    }
-    Schema part = qual.empty() ? *raw : QualifySchema(*raw, qual);
-    *out = out->ColumnCount() == 0 ? std::move(part) : (*out + part);
-  }
-  return true;
-}
-
 Opt<PrebuiltMembershipPredicate> TryCompilePrebuiltMembership(
-    const Expr& predicate, const Schema& schema, Txn& context,
-    const CteMap& ctes, bool allow_grouped_override = false) {
-  const bool disabled = EnvOff("TINYLAMB_DISABLE_PREBUILT_MEMBERSHIP");
-  const bool debug = EnvOff("TINYLAMB_PREBUILT_MEMBERSHIP_DEBUG");
-  const auto mbail = [&](const char* why) {
-    if (debug) {
-      std::cerr << "[prebuilt-mem] not peeled: " << why << "\n";
-    }
-    return std::nullopt;
-  };
-  if (disabled || !predicate || predicate->Type() != TT::kQueryExp) {
-    return mbail("head");
-  }
-  const QueryExpression& query = predicate->AsQueryExpression();
-  if (query.Exists() || query.ArrayResult() || !query.Test() ||
-      query.Mode() != QuantifierMode::kIn) {
-    return mbail("mode");
-  }
-  if (query.Test()->Type() != TT::kColumnValue) {
-    return mbail("test");
-  }
-  const auto offset =
-      LocalColumnOffset(schema, query.Test()->AsColumnValue().GetColumnName());
-  if (!offset) {
-    return mbail("col");
-  }
-  const Column& probe_column = schema.GetColumn(*offset);
-  const VT probe_type = probe_column.Type();
-  if (!OneOf(probe_type, VT::kInt64, VT::kDate, VT::kVarChar)) {
-    return mbail("type");
-  }
-  const SelectStatement& statement = *query.Query();
-  const bool grouped_subquery =
-      !statement.GroupBy().empty() || statement.Having() != nullptr;
-  RT* runtime = context.execution_runtime();
-  const bool allow_grouped_subquery =
-      runtime != nullptr && runtime->root_statement != nullptr &&
-      runtime->root_statement->Sources().size() > 1;
-  if (statement.AsStruct() || statement.HasLimit() || statement.Offset() != 0 ||
-      (grouped_subquery && !allow_grouped_subquery &&
-       !allow_grouped_override) ||
-      statement.SelectList().size() != 1) {
-    return mbail("sub shape");
-  }
-  if (runtime == nullptr ||
-      !ContainsOnlyUncorrelatedQueries(context, predicate, ctes)) {
-    return mbail("correlated");
-  }
-  RetainSubqueryStatement(runtime, query.Query());
-  const Relation* members =
-      ExecuteCachedUncorrelated(context, statement, ctes, false);
-  if (members == nullptr || members->schema.ColumnCount() != 1) {
-    return mbail("exec");
-  }
-  PrebuiltMembershipPredicate compiled;
-  compiled.column = static_cast<slot_t>(*offset);
-  compiled.negated = query.Negated();
-  compiled.domain_type = probe_type;
-  if (probe_type == VT::kVarChar) {
-    auto strings = std::make_shared<MembershipStringSet>();
-    bool compatible = true;
-    const Status status = members->ForEachRow([&](const Row& row) {
-      if (compatible &&
-          !AddStringMember(row[0], strings.get(), &compiled.contains_null)) {
-        compatible = false;
-      }
-    });
-    if (!compatible || status != Status::kSuccess) {
-      return mbail("string domain");
-    }
-    compiled.string_values = std::move(strings);
-    if (compiled.negated && compiled.contains_null) {
-      runtime->null_aware_anti_build_contains_null = true;
-    }
-    return compiled;
-  }
-  auto values = std::make_shared<FlatIntSet>();
-  bool contains_null = false, bail = false, has_domain = false;
-  VT domain_type = VT::kNull;
-  bool domain_unsigned = false;
-  {
-    const auto member_rows = members->InMemoryRows();
-    int64_t min_k = std::numeric_limits<int64_t>::max();
-    int64_t max_k = std::numeric_limits<int64_t>::min();
-    bool any_k = false;
-    if (!members->HasSpill() && !member_rows.empty()) {
-      for (const Row& row : member_rows) {
-        if (!row.values_.empty() && !row.values_[0].IsNull() &&
-            IsIntLike(row.values_[0])) {
-          UpdateMinMax(row.values_[0].value.int_value, &min_k, &max_k, &any_k);
-        }
-      }
-    }
-    FinalizeIntSet(values.get(), any_k, min_k, max_k, members->TotalRows());
-  }
-  const Status iteration = members->ForEachRow([&](const Row& row) {
-    if (bail) {
-      return;
-    }
-    const Value member = ProjectSubqueryRow(row, false);
-    if (member.IsNull()) {
-      contains_null = true;
-      return;
-    }
-    if (!has_domain) {
-      has_domain = true;
-      domain_type = member.type;
-      domain_unsigned = member.IsUnsigned();
-    } else if (member.type != domain_type ||
-               member.IsUnsigned() != domain_unsigned) {
-      bail = true;
-      return;
-    }
-    if (member.Collation() != 0) {
-      bail = true;
-      return;
-    }
-    values->Insert(member.value.int_value);
-  });
-  if (bail || iteration != Status::kSuccess || values->DenseOverflowed()) {
-    return mbail("build");
-  }
-  if (has_domain && (domain_type != probe_type ||
-                     domain_unsigned != probe_column.IsUnsigned())) {
-    return mbail("domain");
-  }
-  values->TryCompactToDense();
-  compiled.values = std::move(values);
-  compiled.contains_null = contains_null;
-  if (compiled.negated && compiled.contains_null) {
-    runtime->null_aware_anti_build_contains_null = true;
-  }
-  if (debug) {
-    std::cerr << "[prebuilt-mem] peeled: members=" << compiled.values->Size()
-              << " contains_null=" << contains_null << "\n";
-  }
-  return compiled;
-}
-
-std::shared_ptr<const FlatIntSet> TryBuildIndexedExistsKeys(
-    Table& table, const Schema& local_schema, slot_t key_column,
-    const Exprs& predicates, const TableStatistics& statistics,
-    double build_rows, const FilterCompileEnv& env,
-    bool* aborted_by_limit = nullptr) {
-  if (table.IndexCount() == 0 || !(build_rows >= 0) ||
-      build_rows > static_cast<double>(env.input_rows) * 2.0) {
-    return nullptr;
-  }
-  Vec<SimpleComparePredicate> comparisons;
-  comparisons.reserve(predicates.size());
-  for (const auto& predicate : predicates) {
-    auto comparison = TryCompileSimpleCompare(predicate, local_schema);
-    if (!comparison ||
-        local_schema.GetColumn(comparison->column).IsUnsigned() ||
-        (comparison->column_payload &&
-         local_schema.GetColumn(comparison->right_column).IsUnsigned())) {
-      return nullptr;
-    }
-    comparisons.push_back(std::move(*comparison));
-  }
-  const Index* selected = nullptr;
-  const Value* equality = nullptr;
-  for (size_t i = 0; i < table.IndexCount() && selected == nullptr; ++i) {
-    const Index& index = table.GetIndex(i);
-    if (index.sc_.key_.empty()) {
-      continue;
-    }
-    for (size_t p = 0; p < comparisons.size(); ++p) {
-      const auto& cmp = comparisons[p];
-      const VT type = local_schema.GetColumn(cmp.column).Type();
-      if (!cmp.column_payload && cmp.op == BO::kEquals &&
-          cmp.column == index.sc_.key_.front() &&
-          OneOf(type, VT::kInt64, VT::kDate) && cmp.constant.type == type &&
-          !cmp.constant.IsUnsigned()) {
-        const double prefix_rows =
-            static_cast<double>(statistics.Rows()) *
-            statistics.EstimateSelectivity(local_schema, predicates[p]);
-        if (prefix_rows < 0 ||
-            prefix_rows > static_cast<double>(env.input_rows) * 2.0 ||
-            prefix_rows > static_cast<double>(statistics.Rows()) * 0.1) {
-          continue;
-        }
-        selected = &index;
-        equality = &cmp.constant;
-        break;
-      }
-    }
-  }
-  if (selected == nullptr ||
-      env.context->txn_.IndexKeysMayBeStale(selected->Root())) {
-    return nullptr;
-  }
-  constexpr size_t kMaxExistsKeys = 65536;
-  const size_t reserve_keys = static_cast<size_t>(std::clamp(
-      std::ceil(build_rows * 2.0), 128.0, static_cast<double>(kMaxExistsKeys)));
-  auto charge =
-      TryReserveQueryMemory(FlatIntSet::ReservationBytes(reserve_keys));
-  if (charge == nullptr) {
-    if (aborted_by_limit != nullptr) {
-      *aborted_by_limit = true;
-    }
-    return nullptr;
-  }
-  struct ChargedSet {
-    std::shared_ptr<QueryMemoryCharge> charge;
-    FlatIntSet values;
-  };
-  auto owner = std::make_shared<ChargedSet>();
-  owner->charge = std::move(charge);
-  owner->values.Reserve(reserve_keys);
-  auto& values = owner->values;
-  auto guard = env.context->txn_.AcquireIndexReadGuard(selected->Root());
-  if (env.context->txn_.IndexKeysMayBeStale(selected->Root())) {
-    return nullptr;
-  }
-  size_t visited = 0;
-  {
-    IndexScanIterator iterator(table, *selected, env.context->txn_,
-                               Vec<Value>{*equality}, Vec<Value>{*equality},
-                               true, false, &guard);
-    while (iterator.IsValid()) {
-      ++visited;
-      const Row& row = *iterator;
-      if (rg::all_of(comparisons, [&](const auto& c) {
-            return MatchSimpleCompare(row, c);
-          })) {
-        const Value& key = row[key_column];
-        if (!key.IsNull()) {
-          if (values.Size() >= reserve_keys &&
-              !values.Contains(key.value.int_value)) {
-            if (aborted_by_limit != nullptr) {
-              *aborted_by_limit = true;
-            }
-            return nullptr;
-          }
-          values.Insert(key.value.int_value);
-        }
-      }
-      ++iterator;
-    }
-    if (!iterator.GetStatus().ok()) {
-      return nullptr;
-    }
-  }
-  if (RT* runtime = env.context->execution_runtime()) {
-    ++runtime->prebuilt_exists_index_builds;
-    runtime->prebuilt_exists_index_rows += visited;
-    runtime->prebuilt_exists_keys += values.Size();
-    runtime->scan_rows += visited;
-    runtime->scan_values_available += visited * local_schema.ColumnCount();
-    runtime->scan_values_decoded += visited * local_schema.ColumnCount();
-  }
-  return {owner, &owner->values};
+    const Expr& /*predicate*/, const Schema& /*schema*/, Txn& /*context*/,
+    const CteMap& /*ctes*/, bool /*allow_grouped_override*/ = false) {
+  return std::nullopt;
 }
 
 bool IsNonThrowingLocalFilter(  // NOLINT(misc-no-recursion)
@@ -972,89 +669,6 @@ bool IsNonThrowingLocalFilter(  // NOLINT(misc-no-recursion)
          (col_type == VT::kInt64 && rhs_type == VT::kDouble);
 }
 
-PrebuiltMembershipPredicate MakeExistsPredicate(
-    slot_t column, bool negated, VT domain_type,
-    std::shared_ptr<const FlatIntSet> values, RT* runtime) {
-  if (runtime != nullptr && values != nullptr) {
-    ++runtime->prebuilt_exists_index_builds;
-    runtime->prebuilt_exists_keys += values->Size();
-  }
-  PrebuiltMembershipPredicate compiled;
-  compiled.column = column;
-  compiled.negated = negated;
-  compiled.domain_type = domain_type;
-  compiled.values = std::move(values);
-  compiled.existence = true;
-  compiled.contains_null = false;
-  return compiled;
-}
-
-bool ValidateSignedIntPairColumns(const Schema& local_schema,
-                                  const Schema& outer_schema,
-                                  const ColumnName& local_name,
-                                  const ColumnName& outer_name, slot_t* local,
-                                  slot_t* outer, const Column** local_col,
-                                  const Column** outer_col) {
-  const auto l = LocalColumnOffset(local_schema, local_name);
-  const auto o = LocalColumnOffset(outer_schema, outer_name);
-  if (!l || !o) {
-    return false;
-  }
-  *local = static_cast<slot_t>(*l);
-  *outer = static_cast<slot_t>(*o);
-  *local_col = &local_schema.GetColumn(*local);
-  *outer_col = &outer_schema.GetColumn(*outer);
-  return OneOf((*local_col)->Type(), VT::kInt64, VT::kDate) &&
-         (*local_col)->Type() == (*outer_col)->Type() &&
-         !(*local_col)->IsUnsigned() && !(*outer_col)->IsUnsigned();
-}
-
-std::shared_ptr<SelectStatement> BuildDomainRestrictedExistsStmt(
-    const SelectStatement& sub, const Expr& local_key, VT key_type,
-    const Vec<int64_t>& domain_keys, const Exprs& rest, Exprs extra_preds,
-    Vec<NamedExpression> select_list, bool group_by_key) {
-  const auto make_val = [&](int64_t k) {
-    return key_type == VT::kDate ? Value::DateFromDays(k) : Value(k);
-  };
-  Exprs preds = rest;
-  preds.push_back(UnaryExpressionExp(local_key, UnaryOperation::kIsNotNull));
-  for (Expr& e : extra_preds) {
-    preds.push_back(std::move(e));
-  }
-  if (domain_keys.size() == 1) {
-    preds.push_back(BinaryExpressionExp(
-        local_key, BO::kEquals, ConstantValueExp(make_val(domain_keys[0]))));
-  } else {
-    preds.push_back(
-        BinaryExpressionExp(local_key, BO::kGreaterThanEquals,
-                            ConstantValueExp(make_val(domain_keys.front()))));
-    preds.push_back(
-        BinaryExpressionExp(local_key, BO::kLessThanEquals,
-                            ConstantValueExp(make_val(domain_keys.back()))));
-    Exprs in_items;
-    in_items.reserve(domain_keys.size());
-    for (const int64_t k : domain_keys) {
-      in_items.push_back(ConstantValueExp(make_val(k)));
-    }
-    preds.push_back(InExpressionExp(local_key, std::move(in_items)));
-  }
-  auto stmt = std::make_shared<SelectStatement>(sub);
-  stmt->SetWhereClause(ConjoinAll(preds));
-  stmt->SetSelectList(std::move(select_list));
-  if (group_by_key) {
-    stmt->SetGroupBy({local_key});
-  }
-  return stmt;
-}
-
-bool IsSimpleFlatSubquery(const SelectStatement& sub) {
-  return !sub.Sources().empty() && sub.UnionAll().empty() &&
-         sub.GetSetOperationTree() == nullptr && !sub.Qualify() &&
-         !sub.HasLimit() && sub.Offset() == 0 && sub.GroupBy().empty() &&
-         !sub.Having() && !sub.Distinct() && sub.OrderBy().empty() &&
-         !sub.AsStruct() && !sub.HasDistinctOn();
-}
-
 template <typename T>
 void SortUnique(Vec<T>& v) {
   rg::sort(v);
@@ -1066,34 +680,6 @@ struct CorrelatedPair {
   Expr local_expr;
   ColumnName outer_name;
 };
-
-Opt<CorrelatedPair> ExtractCorrelatedPair(const Expr& conj,
-                                          const Schema& local_schema,
-                                          bool allow_ne, bool* both_outer) {
-  *both_outer = false;
-  if (!conj || conj->Type() != TT::kBinaryExp) {
-    return std::nullopt;
-  }
-  const auto& bin = conj->AsBinaryExpression();
-  const bool op_ok =
-      bin.Op() == BO::kEquals || (allow_ne && bin.Op() == BO::kNotEquals);
-  if (!op_ok || !bin.Left() || !bin.Right() ||
-      bin.Left()->Type() != TT::kColumnValue ||
-      bin.Right()->Type() != TT::kColumnValue) {
-    return std::nullopt;
-  }
-  const auto& ln = bin.Left()->AsColumnValue().GetColumnName();
-  const auto& rn = bin.Right()->AsColumnValue().GetColumnName();
-  const bool ll = LocalColumnOffset(local_schema, ln).has_value();
-  const bool rl = LocalColumnOffset(local_schema, rn).has_value();
-  if (ll == rl) {
-    *both_outer = !ll;
-    return std::nullopt;
-  }
-  return CorrelatedPair{.op = bin.Op(),
-                        .local_expr = ll ? bin.Left() : bin.Right(),
-                        .outer_name = ll ? rn : ln};
-}
 
 template <typename Fn>
 bool ForEachSignedIntCell(const Relation& rel, slot_t col, VT expected_t,
@@ -1145,374 +731,9 @@ Opt<slot_t> ResolveFullSlot(slot_t col, const Vec<slot_t>* projection,
 }
 
 Opt<PrebuiltMembershipPredicate> TryCompilePrebuiltExists(
-    const Expr& predicate, const Schema& schema, const FilterCompileEnv& env) {
-  if (EnvOff("TINYLAMB_DISABLE_PREBUILT_MEMBERSHIP") || !predicate ||
-      predicate->Type() != TT::kQueryExp || env.input_rows == 0 ||
-      env.context == nullptr || env.ctes == nullptr ||
-      env.context->execution_runtime() == nullptr) {
-    return std::nullopt;
-  }
-  const auto& query = predicate->AsQueryExpression();
-  if (!query.Exists() || query.Test() || query.ArrayResult()) {
-    return std::nullopt;
-  }
-  const SelectStatement& sub = *query.Query();
-  if (!IsSimpleFlatSubquery(sub) || !sub.WithQueries().empty() ||
-      sub.ForUpdate()) {
-    return std::nullopt;
-  }
-  Schema local_schema;
-  std::shared_ptr<Table> single_table;
-  std::shared_ptr<TableStatistics> single_stats;
-  if (!BuildFlatSubquerySchema(sub, *env.context, *env.ctes, env.input_rows,
-                               /*allow_inner=*/true,
-                               /*require_no_nested_join=*/false, &local_schema,
-                               &single_table, &single_stats)) {
-    return std::nullopt;
-  }
-  for (const auto& item : sub.SelectList()) {
-    const bool ok =
-        item.expression &&
-        (item.expression->Type() == TT::kConstantValue ||
-         (item.expression->Type() == TT::kColumnValue &&
-          (item.expression->AsColumnValue().GetColumnName().name == "*" ||
-           LocalColumnOffset(local_schema,
-                             item.expression->AsColumnValue().GetColumnName())
-               .has_value())));
-    if (!ok) {
-      return std::nullopt;
-    }
-  }
-  Expr local_key, local_key2, local_witness;
-  ColumnName outer_key, outer_key2, outer_witness;
-  const bool allow_cte_pair_key =
-      sub.Sources().size() == 1 && !sub.Sources()[0].query &&
-      !sub.Sources()[0].unnest && !sub.Sources()[0].sample &&
-      env.ctes->contains(sub.Sources()[0].table);
-  Exprs rest;
-  bool all_rest_simple = true;
-  for (const auto& conjunct : SplitConjuncts(sub.WhereClause())) {
-    if (!conjunct) {
-      return std::nullopt;
-    }
-    bool both_outer = false;
-    if (auto corr =
-            ExtractCorrelatedPair(conjunct, local_schema, true, &both_outer)) {
-      if (corr->op == BO::kEquals) {
-        if (!local_key) {
-          local_key = std::move(corr->local_expr);
-          outer_key = std::move(corr->outer_name);
-        } else if (allow_cte_pair_key && !local_key2) {
-          local_key2 = std::move(corr->local_expr);
-          outer_key2 = std::move(corr->outer_name);
-        } else {
-          return std::nullopt;
-        }
-      } else if (!local_witness) {
-        local_witness = std::move(corr->local_expr);
-        outer_witness = std::move(corr->outer_name);
-      } else {
-        return std::nullopt;
-      }
-      continue;
-    }
-    if (!IsNonThrowingLocalFilter(conjunct, local_schema, &all_rest_simple)) {
-      return std::nullopt;
-    }
-    rest.push_back(conjunct);
-  }
-  const auto probe = LocalColumnOffset(schema, outer_key);
-  const auto local =
-      local_key ? LocalColumnOffset(local_schema,
-                                    local_key->AsColumnValue().GetColumnName())
-                : std::nullopt;
-  if (!probe || !local) {
-    return std::nullopt;
-  }
-  const Column& inner_column = local_schema.GetColumn(*local);
-  const Column& outer_column = schema.GetColumn(*probe);
-  if (!OneOf(inner_column.Type(), VT::kInt64, VT::kDate) ||
-      inner_column.Type() != outer_column.Type() ||
-      inner_column.IsUnsigned() != outer_column.IsUnsigned()) {
-    return std::nullopt;
-  }
-  RT* runtime = env.context->execution_runtime();
-  if (local_key2) {
-    slot_t loc2 = 0, pr2 = 0;
-    const Column *ic2 = nullptr, *oc2 = nullptr;
-    if (local_witness || outer_column.IsUnsigned() ||
-        StatementContainsVolatileFunctionCached(runtime, sub) ||
-        !ValidateSignedIntPairColumns(
-            local_schema, schema, local_key2->AsColumnValue().GetColumnName(),
-            outer_key2, &loc2, &pr2, &ic2, &oc2) ||
-        loc2 == *local) {
-      return std::nullopt;
-    }
-    const Relation* cte_rel = env.ctes->at(sub.Sources()[0].table).get();
-    if (cte_rel == nullptr || cte_rel->HasSpill()) {
-      return std::nullopt;
-    }
-    const size_t pair_reserve =
-        std::min<size_t>(cte_rel->TotalRows(), size_t{262144});
-    auto pair_set = std::make_shared<FlatIntSet>();
-    pair_set->Reserve(pair_reserve);
-    const VT t0 = outer_column.Type(), t1 = oc2->Type();
-    bool pair_ok = true;
-    const auto insert_pair = [&](int64_t k0, int64_t k1) {
-      int64_t packed = 0;
-      if (!pair_ok || !PackInt32Pair(k0, k1, &packed) ||
-          (pair_set->Size() >= pair_reserve && !pair_set->Contains(packed))) {
-        pair_ok = false;
-        return;
-      }
-      pair_set->Insert(packed);
-    };
-    if (rest.empty()) {
-      pair_ok &=
-          ForEachSignedIntPair(*cte_rel, *local, t0, loc2, t1, insert_pair);
-    } else {
-      const CompiledScanFilter rest_filter =
-          CompileScanFilter(rest, local_schema);
-      Status eval_err = Status::kSuccess;
-      for (const Row& r : cte_rel->InMemoryRows()) {
-        if (*local >= r.values_.size() || loc2 >= r.values_.size()) {
-          pair_ok = false;
-          break;
-        }
-        const Value& v0 = r.values_[*local];
-        const Value& v1 = r.values_[loc2];
-        if (v0.IsNull() || v1.IsNull()) {
-          continue;
-        }
-        if (!MatchScanFilter(r, local_schema, rest_filter, nullptr,
-                             *env.context, *env.ctes, &eval_err)) {
-          if (!eval_err.ok()) {
-            pair_ok = false;
-            break;
-          }
-          continue;
-        }
-        if (v0.type != t0 || v0.IsUnsigned() || v1.type != t1 ||
-            v1.IsUnsigned()) {
-          pair_ok = false;
-          break;
-        }
-        insert_pair(v0.value.int_value, v1.value.int_value);
-        if (!pair_ok) {
-          break;
-        }
-      }
-      pair_ok &= eval_err.ok();
-    }
-    if (!pair_ok) {
-      return std::nullopt;
-    }
-    auto compiled = MakeExistsPredicate(*probe, query.Negated(), t0,
-                                        std::move(pair_set), runtime);
-    compiled.packed_pair_col2 = pr2;
-    compiled.packed_pair_type2 = t1;
-    return compiled;
-  }
-  slot_t witness_local = 0, witness_probe = 0;
-  const Column *iw_col = nullptr, *ow_col = nullptr;
-  if (local_witness &&
-      (outer_column.IsUnsigned() ||
-       !ValidateSignedIntPairColumns(
-           local_schema, schema, local_witness->AsColumnValue().GetColumnName(),
-           outer_witness, &witness_local, &witness_probe, &iw_col, &ow_col))) {
-    return std::nullopt;
-  }
-  Vec<int64_t> outer_domain_keys;
-  bool have_outer_domain = false;
-  if (env.input_relation != nullptr && !env.input_relation->HasSpill() &&
-      env.input_relation->TotalRows() <= 32768 &&
-      *probe < env.input_relation->schema.ColumnCount() &&
-      !outer_column.IsUnsigned()) {
-    outer_domain_keys.reserve(env.input_relation->TotalRows());
-    if (ForEachSignedIntCell(*env.input_relation, *probe, outer_column.Type(),
-                             /*check_collation=*/false, [&](int64_t v) {
-                               outer_domain_keys.push_back(v);
-                             })) {
-      SortUnique(outer_domain_keys);
-      have_outer_domain = true;
-    }
-  }
-  if (have_outer_domain && outer_domain_keys.empty()) {
-    return MakeExistsPredicate(*probe, query.Negated(), outer_column.Type(),
-                               std::make_shared<FlatIntSet>(), nullptr);
-  }
-  const Expr local_filter = rest.empty() ? nullptr : ConjoinAll(rest);
-  if (!local_witness && single_table != nullptr && single_stats != nullptr &&
-      !rest.empty() && all_rest_simple) {
-    const double build_rows =
-        static_cast<double>(single_stats->Rows()) *
-        single_stats->EstimateSelectivity(local_schema, local_filter);
-    bool aborted_by_limit = false;
-    if (auto values = TryBuildIndexedExistsKeys(
-            *single_table, local_schema, *local, rest, *single_stats,
-            build_rows, env, &aborted_by_limit)) {
-      return MakeExistsPredicate(*probe, query.Negated(), outer_column.Type(),
-                                 std::move(values), nullptr);
-    }
-    if (aborted_by_limit) {
-      return std::nullopt;
-    }
-  }
-  if (StatementContainsVolatileFunctionCached(runtime, sub)) {
-    return std::nullopt;
-  }
-  if (local_witness) {
-    if (!have_outer_domain || outer_domain_keys.size() > 8192) {
-      return std::nullopt;
-    }
-    const VT expected_k = outer_column.Type();
-    const VT expected_w = ow_col->Type();
-    using MinMaxMap = FlatIntKeyMap<std::pair<int64_t, int64_t>>;
-    auto finish_witness = [&](std::shared_ptr<MinMaxMap> map) {
-      if (runtime != nullptr) {
-        ++runtime->prebuilt_exists_index_builds;
-        runtime->prebuilt_exists_keys += map->Size();
-      }
-      auto compiled = MakeExistsPredicate(*probe, query.Negated(), expected_k,
-                                          nullptr, nullptr);
-      compiled.distinct_witness_minmax = std::move(map);
-      compiled.witness_column = witness_probe;
-      compiled.witness_type = expected_w;
-      return compiled;
-    };
-    if (single_table != nullptr && sub.Sources().size() == 1 &&
-        !sub.Sources()[0].sample) {
-      Vec<slot_t> proj = {static_cast<slot_t>(*local), witness_local};
-      for (const Expr& rpred : rest) {
-        for (const ColumnName& cn : rpred->TouchedColumns()) {
-          if (const auto off = LocalColumnOffset(local_schema, cn)) {
-            proj.push_back(*off);
-          }
-        }
-      }
-      SortUnique(proj);
-      const auto proj_key = static_cast<slot_t>(
-          std::distance(proj.begin(), rg::lower_bound(proj, *local)));
-      const auto proj_wit = static_cast<slot_t>(
-          std::distance(proj.begin(), rg::lower_bound(proj, witness_local)));
-      RuntimeFilterBuilder rfb;
-      for (int64_t k : outer_domain_keys) {
-        rfb.Observe(k);
-      }
-      ScanRuntimeFilter domain_rf{
-          .group = rfb.Build(false), .column = proj_key, .type = expected_k};
-      auto loaded = LoadSource(*env.context, sub.Sources()[0], nullptr,
-                               *env.ctes, &proj, rest.empty() ? nullptr : &rest,
-                               domain_rf.group ? &domain_rf : nullptr);
-      if (loaded.HasValue() && loaded.Value().GetStatus().ok() &&
-          !loaded.Value().HasSpill()) {
-        auto map = std::make_shared<MinMaxMap>();
-        map->Reserve(outer_domain_keys.size());
-        if (ForEachSignedIntPair(
-                loaded.Value(), proj_key, expected_k, proj_wit, expected_w,
-                [&](int64_t kv, int64_t wv) {
-                  if (!rg::binary_search(outer_domain_keys, kv)) {
-                    return;
-                  }
-                  bool ins = false;
-                  auto* slot = map->TryEmplace(kv, &ins);
-                  *slot = ins ? std::pair{wv, wv}
-                              : std::pair{std::min(slot->first, wv),
-                                          std::max(slot->second, wv)};
-                })) {
-          return finish_witness(std::move(map));
-        }
-      }
-    }
-    auto restricted_stmt = BuildDomainRestrictedExistsStmt(
-        sub, local_key, expected_k, outer_domain_keys, rest,
-        {UnaryExpressionExp(local_witness, UnaryOperation::kIsNotNull)},
-        {NamedExpression("", local_key),
-         NamedExpression("", std::make_shared<AggregateExpression>(
-                                 AggregationType::kMin, local_witness, false)),
-         NamedExpression("", std::make_shared<AggregateExpression>(
-                                 AggregationType::kMax, local_witness, false))},
-        /*group_by_key=*/true);
-    if (!StatementUsesOnlyScopes(*env.context, *restricted_stmt, {},
-                                 *env.ctes)) {
-      return std::nullopt;
-    }
-    auto exec_res =
-        ExecuteQuery(*env.context, *restricted_stmt, nullptr, *env.ctes);
-    if (!exec_res.HasValue() || !exec_res.Value().GetStatus().ok() ||
-        exec_res.Value().schema.ColumnCount() != 3 ||
-        exec_res.Value().HasSpill() ||
-        !exec_res.Value().EnsureRowsMaterialized().ok()) {
-      return std::nullopt;
-    }
-    const auto member_rows = exec_res.Value().InMemoryRows();
-    auto map = std::make_shared<MinMaxMap>();
-    map->Reserve(member_rows.size());
-    for (const Row& row : member_rows) {
-      if (row.values_.size() < 3 || row.values_[0].IsNull() ||
-          row.values_[1].IsNull() || row.values_[2].IsNull()) {
-        continue;
-      }
-      if (row.values_[0].type != expected_k || row.values_[0].IsUnsigned() ||
-          row.values_[1].type != expected_w || row.values_[1].IsUnsigned() ||
-          row.values_[2].type != expected_w || row.values_[2].IsUnsigned()) {
-        return std::nullopt;
-      }
-      bool ins = false;
-      *map->TryEmplace(row.values_[0].value.int_value, &ins) = {
-          row.values_[1].value.int_value, row.values_[2].value.int_value};
-    }
-    return finish_witness(std::move(map));
-  }
-  const bool group_keys = sub.Sources().size() > 1 || single_table == nullptr;
-  if (have_outer_domain && outer_domain_keys.size() <= 8192) {
-    auto restricted_stmt = BuildDomainRestrictedExistsStmt(
-        sub, local_key, outer_column.Type(), outer_domain_keys, rest, {},
-        {NamedExpression("", local_key)}, group_keys);
-    if (StatementUsesOnlyScopes(*env.context, *restricted_stmt, {},
-                                *env.ctes)) {
-      auto exec_res =
-          ExecuteQuery(*env.context, *restricted_stmt, nullptr, *env.ctes);
-      if (exec_res.HasValue() && exec_res.Value().GetStatus().ok() &&
-          exec_res.Value().schema.ColumnCount() == 1 &&
-          !exec_res.Value().HasSpill()) {
-        const Relation& members = exec_res.Value();
-        auto values = std::make_shared<FlatIntSet>();
-        FinalizeIntSet(values.get(), true, outer_domain_keys.front(),
-                       outer_domain_keys.back(),
-                       std::min(outer_domain_keys.size(), members.TotalRows()));
-        const VT expected_t = outer_column.Type();
-        if (ForEachSignedIntCell(members, 0, expected_t,
-                                 /*check_collation=*/true,
-                                 [&](int64_t v) { values->Insert(v); }) &&
-            !values->DenseOverflowed()) {
-          return MakeExistsPredicate(*probe, query.Negated(), expected_t,
-                                     std::move(values), runtime);
-        }
-      }
-    }
-  }
-  auto rewritten = std::make_shared<SelectStatement>(sub);
-  if (group_keys) {
-    rest.push_back(UnaryExpressionExp(local_key, UnaryOperation::kIsNotNull));
-    rewritten->SetWhereClause(ConjoinAll(rest));
-    rewritten->SetGroupBy({local_key});
-  } else {
-    rewritten->SetWhereClause(local_filter);
-  }
-  rewritten->SetSelectList({NamedExpression("", local_key)});
-  if (!StatementUsesOnlyScopes(*env.context, *rewritten, {}, *env.ctes)) {
-    return std::nullopt;
-  }
-  Expr membership = QueryExpressionExp(
-      std::move(rewritten), ColumnValueExp(outer_key), false, query.Negated());
-  auto compiled = TryCompilePrebuiltMembership(membership, schema, *env.context,
-                                               *env.ctes, group_keys);
-  if (compiled) {
-    compiled->existence = true;
-    compiled->contains_null = false;
-  }
-  return compiled;
+    const Expr& /*predicate*/, const Schema& /*schema*/,
+    const FilterCompileEnv& /*env*/) {
+  return std::nullopt;
 }
 
 bool ExtractUnaryNotIn(const Expr& expr, const InExpression** in_ptr,
@@ -2665,6 +1886,382 @@ int MatchScanFilterWorker(const Row& row, const Schema& /*schema*/,
     }
   }
   return filter.residual.empty() ? 1 : eval_prog(programs.residual);
+}
+
+std::vector<Expression> SplitDisjuncts(const Expression& expression) {
+  std::vector<Expression> out;
+  if (!expression) {
+    return out;
+  }
+  std::vector<Expression> stack{expression};
+  while (!stack.empty()) {
+    Expression cur = std::move(stack.back());
+    stack.pop_back();
+    if (!cur) {
+      continue;
+    }
+    if (cur->Type() == TypeTag::kBinaryExp &&
+        cur->AsBinaryExpression().Op() == BinaryOperation::kOr) {
+      const auto& bin = cur->AsBinaryExpression();
+      stack.push_back(bin.Right());
+      stack.push_back(bin.Left());
+    } else {
+      out.push_back(std::move(cur));
+    }
+  }
+  return out;
+}
+
+Expression CombineDisjuncts(const std::vector<Expression>& expressions) {
+  Expression result;
+  for (const Expression& expr : expressions) {
+    if (!expr) {
+      continue;
+    }
+    result = result ? BinaryExpressionExp(std::move(result),
+                                          BinaryOperation::kOr, expr)
+                    : expr;
+  }
+  return result;
+}
+
+namespace {
+using Str = std::string;
+using SV = std::string_view;
+template <typename T>
+using Vec = std::vector<T>;
+using VT = ValueType;
+namespace rg = std::ranges;
+Vec<std::pair<Str, Str>> ParseDeclaredStructFields(SV elem_sql_type) {
+  Vec<std::pair<Str, Str>> out;
+  const size_t open = elem_sql_type.find('<');
+  if (elem_sql_type.empty() || elem_sql_type.back() != '>' ||
+      open == SV::npos) {
+    return out;
+  }
+  const auto trim = [](SV s) {
+    const size_t b = s.find_first_not_of(" \t");
+    return b == SV::npos ? Str{}
+                         : Str(s.substr(b, s.find_last_not_of(" \t") - b + 1));
+  };
+  int bracket = 0;
+  Str current;
+  current.reserve(elem_sql_type.size() - open - 1);
+  const auto flush = [&]() {
+    const Str t = trim(current);
+    current.clear();
+    if (t.empty()) {
+      return;
+    }
+    const size_t sp = t.find_first_of(" \t");
+    if (sp == Str::npos) {
+      out.emplace_back(Str{}, t);
+    } else {
+      out.emplace_back(t.substr(0, sp), trim(SV(t).substr(sp + 1)));
+    }
+  };
+  for (size_t i = open + 1; i < elem_sql_type.size(); ++i) {
+    const char c = elem_sql_type[i];
+    if (c == '<' || c == '(') {
+      ++bracket;
+    } else if (c == '>' || c == ')') {
+      if (--bracket < 0) {
+        break;
+      }
+    } else if (c == ',' && bracket == 0) {
+      flush();
+      continue;
+    }
+    current.push_back(c);
+  }
+  flush();
+  return out;
+}
+
+Value CoerceUnnestJsonMember(const Str& member_text, SV declared_type) {
+  Value parsed;
+  if (!JsonTextToValue(member_text, &parsed)) {
+    char* end = nullptr;
+    const double number = std::strtod(member_text.c_str(), &end);
+    parsed = (end != member_text.c_str() && *end == '\0')
+                 ? Value(number)
+                 : Value(Str(member_text));
+  }
+  if (!declared_type.empty() && parsed.type == VT::kVarChar) {
+    Str text(parsed.value.varchar_value);
+    int y = 0, m = 0, d = 0;
+    // NOLINTNEXTLINE(cert-err34-c)
+    const bool has_ymd = std::sscanf(text.c_str(), "%d-%d-%d", &y, &m, &d) == 3;
+    if (has_ymd && (declared_type == "DATE" || declared_type == "date")) {
+      if (StatusOr<Value> dv = Value::TryDate(text); dv.HasValue()) {
+        return dv.MoveValue();
+      }
+    } else if (has_ymd &&
+               (declared_type == "TIMESTAMP" || declared_type == "timestamp" ||
+                declared_type == "DATETIME")) {
+      return Value(std::move(text));
+    }
+  }
+  return parsed;
+}
+
+Relation UnnestProtoElements(const SelectSource& source, const Str& col_name,
+                             Vec<Value> elements) {
+  Relation result;
+  Vec<Column> cols{Column(col_name, VT::kVarChar)};
+  Vec<Str> field_names;
+  for (const Value& element : elements) {
+    if (element.IsNull() || element.type != VT::kVarChar) {
+      continue;
+    }
+    Vec<ProtoTextEntry> parsed;
+    if (!ParseProtoTextEntries(Str(element.value.varchar_value), &parsed)) {
+      continue;
+    }
+    for (const ProtoTextEntry& entry : parsed) {
+      if (rg::find(field_names, entry.name) == field_names.end()) {
+        field_names.push_back(entry.name);
+      }
+    }
+  }
+  Vec<Vec<Value>> field_values(elements.size(), Vec<Value>(field_names.size()));
+  for (size_t f = 0; f < field_names.size(); ++f) {
+    VT type = VT::kNull;
+    for (size_t r = 0; r < elements.size(); ++r) {
+      if (elements[r].IsNull() || elements[r].type != VT::kVarChar) {
+        continue;
+      }
+      Value field;
+      if (ProtoTextExtractField(elements[r].value.varchar_value, field_names[f],
+                                &field)) {
+        field_values[r][f] = field;
+        if (!field.IsNull()) {
+          type = field.type;
+        }
+      }
+    }
+    cols.emplace_back(col_name + "." + field_names[f], type);
+  }
+  if (!source.offset_alias.empty()) {
+    cols.emplace_back(source.offset_alias, VT::kInt64);
+  }
+  result.schema = Schema("", std::move(cols));
+  for (size_t r = 0; r < elements.size(); ++r) {
+    Vec<Value> row_vals;
+    row_vals.push_back(std::move(elements[r]));
+    for (Value& fv : field_values[r]) {
+      row_vals.push_back(std::move(fv));
+    }
+    if (!source.offset_alias.empty()) {
+      row_vals.emplace_back(static_cast<int64_t>(r));
+    }
+    result.AddRow(Row(std::move(row_vals)));
+  }
+  return result;
+}
+
+Relation UnnestStructElements(const SelectSource& source, const Str& col_name,
+                              VT elem_type, SV elem_sql_type,
+                              Vec<Value> elements) {
+  Relation result;
+  const bool declared_struct = elem_sql_type.starts_with("STRUCT");
+  const bool keep_element = !source.alias.empty() && source.alias != "unnest";
+  const auto declared_fields = declared_struct
+                                   ? ParseDeclaredStructFields(elem_sql_type)
+                                   : Vec<std::pair<Str, Str>>{};
+  const bool declared_named = declared_struct && !declared_fields.empty() &&
+                              rg::none_of(declared_fields, [](const auto& f) {
+                                return f.first.empty();
+                              });
+  Vec<std::pair<Str, VT>> fields;
+  struct ParsedElement {
+    Vec<std::pair<size_t, Value>> cells;
+    bool null_row{false};
+  };
+  int align_mode = -1;
+  Vec<ParsedElement> parsed_rows(elements.size());
+  const auto resolve_alignment = [&](const auto& member_pairs) {
+    const bool row_named =
+        declared_named && rg::all_of(member_pairs, [&](const auto& member) {
+          return rg::any_of(declared_fields, [&](const auto& field) {
+            return field.first == member.first;
+          });
+        });
+    if (align_mode < 0) {
+      align_mode = row_named ? 1 : 0;
+    }
+    return (align_mode == 1) && row_named;
+  };
+  const auto find_declared = [&](const Str& key) {
+    return static_cast<size_t>(
+        rg::find(declared_fields, key, [](const auto& f) { return f.first; }) -
+        declared_fields.begin());
+  };
+  const auto init_fields_from = [&](const auto& member_pairs) {
+    if (align_mode == 1 || !fields.empty()) {
+      return;
+    }
+    for (const auto& [key, unused_val] : member_pairs) {
+      (void)unused_val;
+      fields.emplace_back(key, VT::kNull);
+    }
+    if (declared_fields.size() == fields.size()) {
+      for (size_t i = 0; i < declared_fields.size(); ++i) {
+        if (!declared_fields[i].first.empty()) {
+          fields[i].first = declared_fields[i].first;
+        }
+      }
+    }
+  };
+  for (size_t r = 0; r < elements.size(); ++r) {
+    const Value& element = elements[r];
+    if (element.IsNull()) {
+      parsed_rows[r].null_row = true;
+      continue;
+    }
+    if (element.type == VT::kStruct) {
+      const auto& sfields = element.StructFields();
+      const bool aligned = resolve_alignment(sfields);
+      for (const auto& [key, val] : sfields) {
+        const size_t idx =
+            aligned ? find_declared(key) : parsed_rows[r].cells.size();
+        parsed_rows[r].cells.emplace_back(idx, val);
+      }
+      init_fields_from(sfields);
+      continue;
+    }
+    if (element.type != VT::kVarChar) {
+      parsed_rows[r].null_row = true;
+      continue;
+    }
+    const Str text(element.value.varchar_value);
+    if (text.size() < 2 || text.front() != '{' || text.back() != '}') {
+      parsed_rows[r].null_row = true;
+      continue;
+    }
+    const auto members =
+        SplitJsonObjectMembers(text.substr(1, text.size() - 2));
+    const bool aligned = resolve_alignment(members);
+    for (const auto& [key, member_text] : members) {
+      size_t idx = parsed_rows[r].cells.size();
+      Str decl_type;
+      if (aligned) {
+        idx = find_declared(key);
+        decl_type = declared_fields[idx].second;
+      } else if (declared_fields.size() == members.size()) {
+        decl_type = declared_fields[idx].second;
+      }
+      parsed_rows[r].cells.emplace_back(
+          idx, CoerceUnnestJsonMember(member_text, decl_type));
+    }
+    init_fields_from(members);
+  }
+  if (align_mode == 1) {
+    for (const auto& declared : declared_fields) {
+      fields.emplace_back(declared.first, VT::kNull);
+    }
+  }
+  for (const ParsedElement& pr : parsed_rows) {
+    for (const auto& [idx, val] : pr.cells) {
+      if (idx < fields.size() && !val.IsNull() &&
+          fields[idx].second == VT::kNull) {
+        fields[idx].second = val.type;
+      }
+    }
+  }
+  Vec<Column> cols;
+  cols.reserve(fields.size() + (keep_element ? 1 : 0) +
+               (!source.offset_alias.empty() ? 1 : 0));
+  for (const auto& [fname, ftype] : fields) {
+    cols.emplace_back(fname, ftype);
+  }
+  if (keep_element) {
+    cols.emplace_back(col_name,
+                      elem_type == VT::kStruct ? VT::kStruct : VT::kVarChar);
+  }
+  if (!source.offset_alias.empty()) {
+    cols.emplace_back(source.offset_alias, VT::kInt64);
+  }
+  result.schema = Schema("", std::move(cols));
+  for (size_t r = 0; r < parsed_rows.size(); ++r) {
+    Vec<Value> row_vals(fields.size(), Value());
+    if (!parsed_rows[r].null_row) {
+      for (const auto& [idx, val] : parsed_rows[r].cells) {
+        if (idx < fields.size()) {
+          row_vals[idx] = val;
+        }
+      }
+    }
+    if (keep_element) {
+      row_vals.push_back(elements[r]);
+    }
+    if (!source.offset_alias.empty()) {
+      row_vals.emplace_back(static_cast<int64_t>(r));
+    }
+    result.AddRow(Row(std::move(row_vals)));
+  }
+  return result;
+}
+
+}  // namespace
+
+Relation UnnestValueToRelation(const SelectSource& source,
+                               const Value& array_val) {
+  const Str col_name = source.alias.empty() ? "unnest" : source.alias;
+  VT elem_type = VT::kNull;
+  std::vector<Value> elements;
+  if (array_val.IsArray()) {
+    elements = array_val.ArrayElements();
+    for (const Value& element : elements) {
+      if (!element.IsNull()) {
+        elem_type = element.type;
+        break;
+      }
+    }
+  } else if (!array_val.IsNull()) {
+    elements.push_back(array_val);
+    elem_type = array_val.type;
+  }
+  const Str elem_sql_type =
+      array_val.IsArray() ? array_val.ArrayElementSqlType() : "";
+  if (elem_sql_type == "PROTO") {
+    return UnnestProtoElements(source, col_name, std::move(elements));
+  }
+  const bool declared_struct = elem_sql_type.starts_with("STRUCT");
+  bool object_shaped = false;
+  if (!declared_struct && (elem_sql_type.empty() || elem_sql_type == "INT64")) {
+    for (const Value& element : elements) {
+      if (element.IsNull()) {
+        continue;
+      }
+      if (element.type == VT::kStruct) {
+        object_shaped = true;
+      } else if (element.type == VT::kVarChar) {
+        const SV t(element.value.varchar_value);
+        object_shaped = t.size() >= 2 && t.front() == '{' && t.back() == '}';
+      }
+      break;
+    }
+  }
+  if (declared_struct || object_shaped) {
+    return UnnestStructElements(source, col_name, elem_type, elem_sql_type,
+                                std::move(elements));
+  }
+  Relation result;
+  Vec<Column> cols{Column(col_name, elem_type)};
+  if (!source.offset_alias.empty()) {
+    cols.emplace_back(source.offset_alias, VT::kInt64);
+  }
+  result.schema = Schema("", std::move(cols));
+  for (size_t r = 0; r < elements.size(); ++r) {
+    if (!source.offset_alias.empty()) {
+      result.AddRow(
+          Row({std::move(elements[r]), Value(static_cast<int64_t>(r))}));
+    } else {
+      result.AddRow(Row({std::move(elements[r])}));
+    }
+  }
+  return result;
 }
 
 }  // namespace tinylamb::relational_detail

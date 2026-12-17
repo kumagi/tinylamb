@@ -99,134 +99,6 @@ class SelectRewritesTest : public ::testing::Test {
   std::unique_ptr<SqlEngine> engine_;
 };
 
-TEST_F(SelectRewritesTest, PositiveCorrelatedCountKeepsInnerFilter) {
-  auto stmt = ParseSelect(
-      "SELECT o.id FROM items o WHERE o.id < 3 AND "
-      "1 <= (SELECT COUNT(i.category) FROM items i "
-      "WHERE i.category = o.category AND i.price > 150) "
-      "ORDER BY o.id");
-  ASSERT_NE(stmt, nullptr);
-
-  const bool rewritten =
-      RewriteCorrelatedPositiveCountToInSubquery(stmt.get(), *ctx_);
-  auto result = relational_detail::ExecuteQuery(*ctx_, *stmt, nullptr, {});
-
-  ASSERT_TRUE(rewritten);
-  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_SUCCESS(result.Value().EnsureRowsMaterialized());
-  EXPECT_EQ(result.Value().rows,
-            (std::vector<Row>{Row({Value(1)}), Row({Value(2)})}));
-}
-
-TEST_F(SelectRewritesTest, PositiveCorrelatedCountFactorsDisjunctionInCte) {
-  auto inserted =
-      engine_->Execute(*ctx_,
-                       "INSERT INTO items VALUES (4, NULL, 200, 'd'), "
-                       "(5, 30, 500, 'e');");
-  ASSERT_TRUE(inserted.HasValue()) << inserted.GetStatus();
-  inserted.Value().Drain();
-  ASSERT_EQ(inserted.Value().GetStatus(), Status::kSuccess);
-  auto stmt = ParseSelect(
-      "WITH matched AS ("
-      "SELECT o.id FROM items o WHERE 0 < ("
-      "SELECT COUNT(1) FROM items i WHERE "
-      "(o.category = i.category AND i.price = 200) OR "
-      "(o.category = i.category AND i.name = 'c') OR "
-      "(o.category = i.category AND i.price = 200))) "
-      "SELECT id FROM matched ORDER BY id");
-  ASSERT_NE(stmt, nullptr);
-
-  const bool applied =
-      RewriteCorrelatedPositiveCountToInSubquery(stmt.get(), *ctx_);
-  auto result = relational_detail::ExecuteQuery(*ctx_, *stmt, nullptr, {});
-
-  ASSERT_TRUE(applied);
-  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_SUCCESS(result.Value().EnsureRowsMaterialized());
-  EXPECT_EQ(
-      result.Value().rows,
-      (std::vector<Row>{Row({Value(1)}), Row({Value(2)}), Row({Value(3)})}));
-}
-
-TEST_F(SelectRewritesTest, PositiveCorrelatedCountAbsorbsRedundantDisjunct) {
-  auto stmt = ParseSelect(
-      "SELECT o.id FROM items o WHERE "
-      "(SELECT COUNT(*) FROM items i WHERE (category = o.category AND id = 1) "
-      "OR category = o.category) >= 1 ORDER BY o.id");
-  ASSERT_NE(stmt, nullptr);
-
-  const bool applied =
-      RewriteCorrelatedPositiveCountToInSubquery(stmt.get(), *ctx_);
-  auto result = relational_detail::ExecuteQuery(*ctx_, *stmt, nullptr, {});
-
-  ASSERT_TRUE(applied);
-  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_SUCCESS(result.Value().EnsureRowsMaterialized());
-  EXPECT_EQ(
-      result.Value().rows,
-      (std::vector<Row>{Row({Value(1)}), Row({Value(2)}), Row({Value(3)})}));
-}
-
-TEST_F(SelectRewritesTest,
-       PositiveCorrelatedCountRetainsNullableNonKeyArgument) {
-  auto stmt = ParseSelect(
-      "SELECT o.id FROM items o WHERE "
-      "(SELECT COUNT(NULLIF(i.price, 300)) FROM items i "
-      "WHERE i.category = o.category) > 0 ORDER BY o.id");
-  ASSERT_NE(stmt, nullptr);
-
-  const bool rewritten =
-      RewriteCorrelatedPositiveCountToInSubquery(stmt.get(), *ctx_);
-  auto result = relational_detail::ExecuteQuery(*ctx_, *stmt, nullptr, {});
-
-  ASSERT_FALSE(rewritten);
-  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_SUCCESS(result.Value().EnsureRowsMaterialized());
-  EXPECT_EQ(result.Value().rows,
-            (std::vector<Row>{Row({Value(1)}), Row({Value(2)})}));
-}
-
-TEST_F(SelectRewritesTest, DistributingJoinOverUnionAllPreservesDuplicates) {
-  auto stmt = ParseSelect(
-      "SELECT u.id AS id, d.price AS price FROM "
-      "(SELECT a.id AS id, a.category AS category FROM items a WHERE a.id <= 2 "
-      " UNION ALL "
-      " SELECT b.id AS second_id, b.category AS grp FROM items b WHERE b.id = "
-      "2) u "
-      "JOIN items d ON u.category = d.category WHERE d.price >= 200");
-  ASSERT_NE(stmt, nullptr);
-
-  const bool rewritten = RewriteDistributeJoinOverUnionAll(stmt.get(), *ctx_);
-  auto result = relational_detail::ExecuteQuery(*ctx_, *stmt, nullptr, {});
-  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_SUCCESS(result.Value().EnsureRowsMaterialized());
-  auto& rows = result.Value().rows;
-  std::ranges::sort(rows, {}, [](const Row& row) { return row[0].AsInt64(); });
-
-  EXPECT_TRUE(rewritten);
-  EXPECT_EQ(rows, (std::vector<Row>{Row({Value(1), Value(200)}),
-                                    Row({Value(2), Value(200)}),
-                                    Row({Value(2), Value(200)})}));
-}
-
-TEST_F(SelectRewritesTest, RewrittenBranchesRetainDifferentLocalCteBodies) {
-  auto stmt = ParseSelect(
-      "SELECT x FROM helper WHERE NOT (x IS NULL) UNION ALL SELECT x FROM "
-      "helper");
-  ASSERT_TRUE(stmt && stmt->GetSetOperationTree());
-  const auto& tree = stmt->GetSetOperationTree();
-  ASSERT_EQ(tree->branches.size(), 1U);
-  tree->first->AddWithQuery("helper", ParseSelect("SELECT 1 AS x"));
-  tree->branches[0]->AddWithQuery("helper", ParseSelect("SELECT 2 AS x"));
-  ASSERT_TRUE(CanonicalizeTwoValuedNegations(stmt.get()));
-  EXPECT_TRUE(stmt->GetSetOperationTree()->grouped);
-  auto result = relational_detail::ExecuteQuery(*ctx_, *stmt, nullptr, {});
-  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  ASSERT_SUCCESS(result.Value().EnsureRowsMaterialized());
-  EXPECT_EQ(result.Value().rows,
-            (std::vector<Row>{Row({Value(1)}), Row({Value(2)})}));
-}
-
 TEST_F(SelectRewritesTest, InlineSingleUseCtesReplacesSingleReference) {
   auto stmt = ParseSelect(
       "WITH single_cte AS (SELECT id, price FROM items WHERE price > 50) "
@@ -264,124 +136,6 @@ TEST_F(SelectRewritesTest, InlineSingleUseCtesDoesNotStopEarlyAsMapShrinks) {
   EXPECT_NE(stmt->Sources()[0].query, nullptr);
   EXPECT_NE(stmt->Sources()[1].query, nullptr);
   EXPECT_NE(stmt->Sources()[2].query, nullptr);
-}
-
-TEST_F(SelectRewritesTest, SingleUseGroupedCtesRetainFiltersAndSharedBodies) {
-  auto statement = ParseSelect(
-      "WITH a AS (SELECT category AS ak,SUM(price) AS n FROM items GROUP BY "
-      "category),"
-      "b AS (SELECT category AS bk,COUNT(*) AS n FROM items GROUP BY category) "
-      "SELECT ak,a.n,b.n FROM a LEFT JOIN b ON ak=bk WHERE ak=10");
-  ASSERT_NE(statement, nullptr);
-  auto original_body = statement->WithQueries().at("a");
-  EXPECT_TRUE(InlineSingleUseGroupedCtes(statement.get(), *ctx_));
-  EXPECT_TRUE(statement->WithQueries().empty());
-  ASSERT_EQ(statement->Sources().size(), 2U);
-  for (const auto& source : statement->Sources()) {
-    ASSERT_NE(source.query, nullptr);
-    EXPECT_NE(source.query->WhereClause(), nullptr);
-    EXPECT_FALSE(source.is_lateral);
-  }
-  EXPECT_EQ(original_body->WhereClause(), nullptr);
-  auto execution =
-      relational_detail::ExecuteQuery(*ctx_, *statement, nullptr, {});
-  ASSERT_TRUE(execution.HasValue()) << execution.GetStatus();
-  EXPECT_EQ(execution.Value().rows,
-            std::vector<Row>({Row({Value(10), Value(300), Value(2)})}));
-  for (const auto& sql : {"WITH c AS (SELECT category,SUM(price) AS n FROM "
-                          "items GROUP BY category) "
-                          "SELECT a.n,b.n FROM c a,c b",
-                          "WITH c AS (SELECT category,SUM(price) AS n FROM "
-                          "items GROUP BY category LIMIT 1) "
-                          "SELECT n FROM c",
-                          "WITH c AS (SELECT category,SUM(price) AS n FROM "
-                          "items GROUP BY ROLLUP(category)) "
-                          "SELECT n FROM c"}) {
-    auto fenced = ParseSelect(sql);
-    ASSERT_NE(fenced, nullptr);
-    EXPECT_FALSE(InlineSingleUseGroupedCtes(fenced.get(), *ctx_));
-  }
-}
-
-TEST_F(SelectRewritesTest, NestedSingleUseWindowCtesKeepPartitionsAndTrees) {
-  const std::string body =
-      "SELECT id, SUM(SUM(price)) OVER (PARTITION BY category ORDER BY id) "
-      "AS running FROM items GROUP BY id,category";
-  auto statement = ParseSelect(
-      "WITH totals AS (" + body +
-      ") SELECT * FROM (SELECT id,running FROM totals WHERE id=2) q");
-  ASSERT_NE(statement, nullptr);
-  const auto original_consumer = statement->Sources().front().query;
-  const auto original_body = statement->WithQueries().at("totals");
-  ASSERT_TRUE(InlineSingleUseGroupedCtes(statement.get(), *ctx_));
-  EXPECT_TRUE(statement->WithQueries().empty());
-  EXPECT_EQ(original_consumer->Sources().front().table, "totals");
-  EXPECT_EQ(original_consumer->Sources().front().query, nullptr);
-  EXPECT_EQ(original_body->WhereClause(), nullptr);
-  const auto& nested = statement->Sources().front().query;
-  ASSERT_NE(nested, original_consumer);
-  ASSERT_NE(nested->Sources().front().query, nullptr);
-  EXPECT_EQ(nested->Sources().front().query->WhereClause(), nullptr);
-  auto result = relational_detail::ExecuteQuery(*ctx_, *statement, nullptr, {});
-  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  EXPECT_EQ(result.Value().rows,
-            std::vector<Row>({Row({Value(2), Value(300)})}));
-  auto shared = ParseSelect("WITH totals AS (" + body +
-                            ") SELECT a.id FROM totals a JOIN "
-                            "(SELECT id FROM totals) b ON a.id=b.id");
-  ASSERT_NE(shared, nullptr);
-  EXPECT_FALSE(InlineSingleUseGroupedCtes(shared.get(), *ctx_));
-  EXPECT_EQ(shared->WithQueries().size(), 1U);
-  // An intervening WITH scope is not rewritten through the outer map.
-  auto shadowed =
-      ParseSelect("WITH totals AS (" + body +
-                  ") SELECT * FROM (WITH totals AS (SELECT 9 AS id) "
-                  "SELECT id FROM totals) q");
-  ASSERT_NE(shadowed, nullptr);
-  EXPECT_FALSE(InlineSingleUseGroupedCtes(shadowed.get(), *ctx_));
-}
-
-TEST_F(SelectRewritesTest, PresenceOnlyCteDropsUnusedColumnsAndDuplicates) {
-  const std::string body =
-      "SELECT a.category AS k,a.id AS unused FROM items a JOIN items b "
-      "ON a.category=b.category WHERE a.id<>b.id";
-  const std::string sql =
-      "WITH candidates AS (" + body +
-      ") SELECT id FROM items WHERE category IN (SELECT k FROM candidates) "
-      "AND category IN (SELECT c.k FROM candidates c JOIN items x "
-      "ON c.k=x.category) ORDER BY id";
-  auto statement = ParseSelect(sql);
-  ASSERT_NE(statement, nullptr);
-  auto grouped =
-      relational_detail::GroupPresenceOnlyCte(*statement, "candidates");
-  ASSERT_NE(grouped, nullptr);
-  ASSERT_EQ(grouped->SelectList().size(), 1U);
-  EXPECT_EQ(grouped->SelectList()[0].name, "k");
-  EXPECT_EQ(grouped->GroupBy().size(), 1U);
-  EXPECT_EQ(statement->WithQueries().at("candidates")->SelectList().size(), 2U);
-  auto cell = relational_detail::ExecuteQuery(*ctx_, *grouped, nullptr, {});
-  ASSERT_TRUE(cell.HasValue()) << cell.GetStatus();
-  EXPECT_EQ(cell.Value().rows, std::vector<Row>({Row({Value(10)})}));
-  auto result = engine_->Execute(*ctx_, sql);
-  ASSERT_TRUE(result.HasValue()) << result.GetStatus();
-  EXPECT_EQ(result.Value().Collect(),
-            std::vector<Row>({Row({Value(1)}), Row({Value(2)})}));
-  for (const auto& consumer :
-       {"SELECT COUNT(*) FROM candidates",
-        "SELECT id FROM items WHERE category IN (SELECT SUM(k) FROM "
-        "candidates)",
-        "SELECT id FROM items WHERE category IN (SELECT k FROM candidates "
-        "LIMIT 100 OFFSET 1)",
-        "SELECT ARRAY(SELECT k FROM candidates)",
-        "SELECT (SELECT k FROM candidates)",
-        "SELECT k FROM candidates WHERE k IN (SELECT k FROM candidates)"}) {
-    auto sensitive =
-        ParseSelect("WITH candidates AS (" + body + ") " + consumer);
-    ASSERT_NE(sensitive, nullptr) << consumer;
-    EXPECT_EQ(relational_detail::GroupPresenceOnlyCte(*sensitive, "candidates"),
-              nullptr)
-        << consumer;
-  }
 }
 
 TEST_F(SelectRewritesTest, SingleUseUnionInsideCteClonesItsConsumer) {
@@ -745,7 +499,6 @@ TEST_F(SelectRewritesTest, TpcdsDisjointUnionGroupByBypassAndPlanCacheSafety) {
 
   // Differential check against `force_relational_fallback_ = true`:
   auto run_rows = [&](bool fallback, const std::string& sql) {
-    engine_->SetForceRelationalFallback(fallback);
     auto r = engine_->Execute(*ctx_, sql);
     EXPECT_TRUE(r.HasValue()) << engine_->LastError();
     std::vector<Row> out;
@@ -757,7 +510,6 @@ TEST_F(SelectRewritesTest, TpcdsDisjointUnionGroupByBypassAndPlanCacheSafety) {
       }
       EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
     }
-    engine_->SetForceRelationalFallback(false);
     return out;
   };
   const auto opt_disjoint = run_rows(false, disjoint_sql);
@@ -870,7 +622,6 @@ TEST_F(SelectRewritesTest, BypassDisjointUnionGroupByStripsNonIntConstOrderBy) {
   EXPECT_TRUE(all_const_tree->branches[0]->OrderBy().empty());
 
   auto run_rows = [&](bool fallback, const std::string& sql) {
-    engine_->SetForceRelationalFallback(fallback);
     auto r = engine_->Execute(*ctx_, sql);
     EXPECT_TRUE(r.HasValue()) << engine_->LastError();
     std::vector<Row> out;
@@ -882,7 +633,6 @@ TEST_F(SelectRewritesTest, BypassDisjointUnionGroupByStripsNonIntConstOrderBy) {
       }
       EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
     }
-    engine_->SetForceRelationalFallback(false);
     return out;
   };
 
@@ -908,7 +658,6 @@ TEST_F(SelectRewritesTest, TpcdsSelfJoinWindowAndNullKeyGuard) {
   ASSERT_EQ(ins.Value().GetStatus(), Status::kSuccess);
 
   auto run_rows = [&](bool fallback, const std::string& sql) {
-    engine_->SetForceRelationalFallback(fallback);
     auto r = engine_->Execute(*ctx_, sql);
     EXPECT_TRUE(r.HasValue()) << engine_->LastError();
     std::vector<Row> out;
@@ -920,7 +669,6 @@ TEST_F(SelectRewritesTest, TpcdsSelfJoinWindowAndNullKeyGuard) {
       }
       EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
     }
-    engine_->SetForceRelationalFallback(false);
     return out;
   };
 
@@ -982,7 +730,6 @@ TEST_F(SelectRewritesTest, TpcdsUnionCtePivotZeroPaddedAndFullOuterIndicators) {
   }
 
   auto run_rows = [&](bool fallback, const std::string& sql) {
-    engine_->SetForceRelationalFallback(fallback);
     auto r = engine_->Execute(*ctx_, sql);
     EXPECT_TRUE(r.HasValue()) << engine_->LastError();
     std::vector<Row> out;
@@ -994,7 +741,6 @@ TEST_F(SelectRewritesTest, TpcdsUnionCtePivotZeroPaddedAndFullOuterIndicators) {
       }
       EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
     }
-    engine_->SetForceRelationalFallback(false);
     return out;
   };
 
@@ -1189,7 +935,6 @@ TEST_F(SelectRewritesTest, TpchSf10DiscoveryRulesAndAllSemanticTraps) {
   }
 
   auto run_rows = [&](bool fallback, const std::string& sql) {
-    engine_->SetForceRelationalFallback(fallback);
     auto r = engine_->Execute(*ctx_, sql);
     EXPECT_TRUE(r.HasValue())
         << "SQL: " << sql << "\nErr: " << engine_->LastError();
@@ -1202,7 +947,6 @@ TEST_F(SelectRewritesTest, TpchSf10DiscoveryRulesAndAllSemanticTraps) {
       }
       EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
     }
-    engine_->SetForceRelationalFallback(false);
     return out;
   };
 
@@ -1437,7 +1181,6 @@ TEST_F(SelectRewritesTest, ClickBenchRound2AffineLinearSumsAndTraps) {
 
   auto run_rows = [&](bool fallback, const std::string& sql,
                       std::vector<std::string>* col_names = nullptr) {
-    engine_->SetForceRelationalFallback(fallback);
     auto r = engine_->Execute(*ctx_, sql);
     EXPECT_TRUE(r.HasValue())
         << "SQL: " << sql << "\nErr: " << engine_->LastError();
@@ -1453,7 +1196,6 @@ TEST_F(SelectRewritesTest, ClickBenchRound2AffineLinearSumsAndTraps) {
       }
       EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
     }
-    engine_->SetForceRelationalFallback(false);
     return out;
   };
 
@@ -2429,7 +2171,6 @@ TEST_F(SelectRewritesTest,
 
   auto exec_rows = [&](bool force_rel) {
     SqlEngine eng(*db_);
-    eng.SetForceRelationalFallback(force_rel);
     auto r = eng.Execute(*ctx_, sql);
     EXPECT_TRUE(r.HasValue()) << eng.LastError();
     std::vector<Row> rows;

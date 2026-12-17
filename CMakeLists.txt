@@ -649,9 +649,6 @@ tinylamb_add_layer(tinylamb_executor
         executor/table_sample.cpp
         executor/values.cpp
         executor/unnest.cpp
-        executor/relational.cpp
-        executor/relational_derived.cpp
-        executor/relational_projection.cpp
         executor/relational_factory.cpp
         executor/pipeline_lowering.cpp
         executor/detail/relation.cpp
@@ -662,11 +659,7 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/function_eval.cpp
         executor/detail/aggregate_accumulator.cpp
         executor/detail/scan_filter.cpp
-        executor/detail/scan_source.cpp
         executor/detail/planning_heuristics.cpp
-        executor/detail/row_join.cpp
-        executor/detail/inner_row_join.cpp
-        executor/detail/build_input.cpp
         executor/detail/explain_format.cpp
         executor/detail/work_table_index.cpp
         executor/detail/ooc/chunk_codec.cpp
@@ -693,7 +686,6 @@ tinylamb_add_layer(tinylamb_executor
         plan/projection_plan.cpp
         plan/selection_plan.cpp
         plan/product_plan.cpp
-        plan/relational_plan.cpp
         plan/optimizer.cpp
         plan/cascades.cpp
         plan/cascades_predicate_rules.cpp
@@ -1392,7 +1384,6 @@ add_simple_test(executor/relational_regression_test_part1.cpp
         executor/relational_regression_test_part11.cpp
         executor/relational_regression_test_part12.cpp)
 add_simple_test(executor/data_chunk_test.cpp)
-add_simple_test(executor/window_spill_test.cpp)
 add_simple_test(executor/window_coeval_test.cpp)
 add_simple_test(executor/detail/flat_int_key_map_test.cpp)
 add_simple_test(executor/detail/work_table_index_test.cpp)
@@ -1494,7 +1485,6 @@ add_simple_test(server/postgres_server_test.cpp LIBS tinylamb::postgres_server)
 add_simple_test(benchmark/tpcc_workload_test.cpp LIBS tinylamb::tpcc)
 
 # Coverage-focused tests.
-add_simple_test(executor/relational_extra_test.cpp)
 add_simple_test(benchmark/tpcc_workload_extra_test.cpp LIBS tinylamb::tpcc)
 add_simple_test(server/postgres_server_extra_test.cpp LIBS tinylamb::postgres_server)
 if(OpenSSL_FOUND)
@@ -1570,12 +1560,7 @@ add_simple_test(plan/cascades_coverage_test.cpp LIBS tinylamb::fuzz_lib)
 add_simple_test(plan/cascades_predicate_coverage_test.cpp)
 add_simple_test(executor/executor_coverage_test.cpp)
 add_simple_test(executor/executor_direct_coverage_test.cpp)
-add_simple_test(executor/executor_relational_direct_test.cpp)
 add_simple_test(executor/detail/detail_direct_coverage_test.cpp)
-add_simple_test(executor/detail/detail_direct_coverage_part2_test.cpp)
-add_simple_test(executor/detail/detail_direct_coverage_part3_test.cpp)
-add_simple_test(executor/detail/detail_direct_coverage_part4_test.cpp)
-add_simple_test(executor/detail/detail_direct_coverage_part5_test.cpp)
 add_simple_test(query/sql_feature_coverage_test.cpp)
 add_simple_test(query/query_direct_coverage_test.cpp LIBS tinylamb::fuzz_lib)
 add_simple_test(query/tpcds_query_test_part1.cpp

@@ -203,7 +203,10 @@ bool ValidateCoreExpr(const Expr& expr,  // NOLINT(misc-no-recursion)
   auto ok_all = [&](const auto& r) { return rg::all_of(r, ok_e); };
   switch (expr->Type()) {
     case TT::kConstantValue:
+    case TT::kIntervalExp:
       return true;
+    case TT::kQueryExp:
+      return ok_e(expr->AsQueryExpression().Test());
     case TT::kColumnValue: {
       const CN& col = AsCol(expr);
       return (col.name == "*" || core_schema.Offset(col) < 0) ? fail() : true;
@@ -508,22 +511,49 @@ struct GroupedRewriter {
               it != group_by_core_slot.end()) {
             return MakeSynthCol("__tinylamb_grp_" + to_string(it->second));
           }
+          Expr rep = AggregateExpressionExp(AT::kAnyValue, expr);
+          const auto [it, ins] = agg_by_expr.emplace(rep, agg_exprs.size());
+          if (ins) {
+            agg_exprs.push_back(std::move(rep));
+          }
+          return MakeSynthCol("__tinylamb_agg_" + to_string(it->second));
         }
         return fail();
       }
+      case TT::kIntervalExp:
+        return expr;
+      case TT::kQueryExp: {
+        const auto& qe = expr->AsQueryExpression();
+        if (!qe.Test()) {
+          return expr;
+        }
+        auto cloned = make_shared<QueryExpression>(
+            qe.Query(), Rewrite(qe.Test()), qe.Exists(), qe.Negated(), qe.Op(),
+            qe.Mode());
+        if (qe.ArrayResult()) {
+          cloned->SetArrayResult(true);
+          cloned->SetArrayElementSqlType(qe.ArrayElementSqlType());
+        }
+        return cloned;
+      }
       case TT::kAggregateExp: {
         const auto& ae = AsAgg(expr);
-        if (ae.NeedsGroupContext() || ae.HasInnerGroupBy() ||
-            ae.Having() != AggregateHavingModifier::kNone ||
-            !ae.InnerOrderBy().empty() || ae.InnerLimit().has_value() ||
-            ae.SecondaryArg() || !ae.TrailingArgs().empty()) {
-          return fail();
-        }
         const bool count_star = ae.GetType() == AT::kCount && !ae.Distinct() &&
                                 IsStarCol(ae.Child());
         if ((!count_star &&
              !ValidateCoreExpr(ae.Child(), core_schema, &valid)) ||
             !ValidateCoreExpr(ae.WhereFilter(), core_schema, &valid) ||
+            !ValidateCoreExpr(ae.SecondaryArg(), core_schema, &valid) ||
+            !ValidateCoreExpr(ae.HavingCondition(), core_schema, &valid) ||
+            !rg::all_of(ae.TrailingArgs(),
+                        [&](const Expr& t) {
+                          return ValidateCoreExpr(t, core_schema, &valid);
+                        }) ||
+            !rg::all_of(ae.InnerOrderBy(),
+                        [&](const auto& t) {
+                          return ValidateCoreExpr(t.expression, core_schema,
+                                                  &valid);
+                        }) ||
             !valid) {
           return fail();
         }
@@ -668,14 +698,13 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
     const std::function<Expr(const Expr&)>& resolve_alias,
     const Schema* override_output_schema = nullptr,
     const Plan& core_plan = nullptr) {
-  if (!select.WithQueries().empty() || select.WithTies() ||
-      select.Qualify() != nullptr || select.HasDistinctOn() ||
-      select.AsStruct() || select.IsGroupByAll() || select.ForUpdate() ||
-      !select.UnionAll().empty() || select.GetSetOperationTree() != nullptr ||
+  if (select.WithTies() || select.Qualify() != nullptr ||
+      select.HasDistinctOn() || select.AsStruct() || select.IsGroupByAll() ||
+      select.ForUpdate() || !select.UnionAll().empty() ||
+      select.GetSetOperationTree() != nullptr ||
       rd::HasWindowFunctions(select) ||
       (override_output_schema != nullptr &&
-       override_output_schema->ColumnCount() != select.SelectList().size()) ||
-      (select.Distinct() && !select.OrderBy().empty())) {
+       override_output_schema->ColumnCount() != select.SelectList().size())) {
     return nullopt;
   }
   for (const NamedExpr& item : select.SelectList()) {
@@ -837,7 +866,11 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
     });
   }
   if (rewriter.group_keys.empty() && rewriter.agg_exprs.empty()) {
-    return nullopt;
+    if (!select.IsGroupAll()) {
+      return nullopt;
+    }
+    rewriter.agg_exprs.push_back(
+        AggregateExpressionExp(AT::kCount, ColumnValueExp(CN("", "*"))));
   }
   bool use_stream_agg = false;
   if (core_plan != nullptr && !select.Distinct() && !order_keys.empty() &&

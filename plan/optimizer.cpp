@@ -40,7 +40,6 @@
 #include "plan/projection_plan.hpp"
 #include "plan/query_data.hpp"
 #include "plan/relation_rename_plan.hpp"
-#include "plan/relational_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "table/scan_options.hpp"
@@ -1303,20 +1302,26 @@ bool LeftDeepLeftJoinSpine(const QueryData& q) {
 }
 
 bool SupportsOuterSlice(const QueryData& q, bool has_agg, const Expr& pred,
-                        const Exprs& ons, const Nameds& sel) {
-  const bool single = q.outer_joins_.size() == 1 && q.from_.size() == 2;
-  const auto plain = [](const Expr& e) {
-    return !HasQuery(e) && !rd::TreeContainsWindowCall(e);
-  };
-  return (single || LeftDeepLeftJoinSpine(q)) && !has_agg &&
-         !q.require_row_position_ && ons.size() == q.outer_joins_.size() &&
-         plain(pred) &&
-         (!single || (q.outer_joins_.front().join_kind <= 2 &&
-                      q.outer_joins_.front().right_index == 1)) &&
-         rg::all_of(ons, [&](const Expr& on) { return on && plain(on); }) &&
-         rg::none_of(sel,
-                     [](const Named& i) { return HasQuery(i.expression); }) &&
-         rg::none_of(q.order_expressions_, HasQuery);
+                        const Exprs& ons, const Nameds& /*sel*/) {
+  (void)pred;
+  if (has_agg || q.require_row_position_ ||
+      ons.size() != q.outer_joins_.size() || q.outer_joins_.empty() ||
+      q.from_.size() < 2) {
+    return false;
+  }
+  size_t prev_idx = 0;
+  for (size_t i = 0; i < q.outer_joins_.size(); ++i) {
+    const auto& oj = q.outer_joins_[i];
+    if (oj.join_kind > 2 || oj.right_index == 0 ||
+        oj.right_index >= q.from_.size() || oj.right_index <= prev_idx) {
+      return false;
+    }
+    if (!ons[i] || rd::TreeContainsWindowCall(ons[i])) {
+      return false;
+    }
+    prev_idx = oj.right_index;
+  }
+  return true;
 }
 
 enum class Side : uint8_t { kOuter, kInner };
@@ -1586,27 +1591,36 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
 GroupId BuildOuterChain(cascades::Memo& memo, const QueryData& q,
                         const Exprs& ons,
                         const std::unordered_map<Str, GroupId>* leaves) {
-  const auto pc =
-      static_cast<std::ptrdiff_t>(q.outer_joins_.front().right_index);
-  Strs cov(q.from_.begin(), q.from_.begin() + pc);
+  const size_t pc = q.outer_joins_.front().right_index;
+  Strs cov(q.from_.begin(), q.from_.begin() + static_cast<std::ptrdiff_t>(pc));
   GroupId acc =
       leaves != nullptr ? leaves->at(cov.front()) : memo.EnsureGroup(cov);
-  for (size_t i = 0; i < q.outer_joins_.size(); ++i) {
-    const auto& e = q.outer_joins_[i];
-    const Str& rn = q.from_[e.right_index];
+  size_t oi = 0;
+  for (size_t fi = pc; fi < q.from_.size(); ++fi) {
+    const Str& rn = q.from_[fi];
     cov.push_back(rn);
     const GroupId r =
         leaves != nullptr ? leaves->at(rn) : memo.EnsureGroup({rn});
-    const Str tag = leaves != nullptr
-                        ? "sample_outer_join|" + std::to_string(acc) + "|" +
-                              std::to_string(r) + "|" +
-                              std::to_string(static_cast<int>(e.join_kind)) +
-                              "|" + LenTag(ExprText(ons[i]))
-                        : Str("outer_join");
-    const GroupId o = memo.EnsureDerivedGroup(cov, tag);
-    memo.AddExpression(
-        o, cascades::Memo::NewOuterJoin(acc, r, ons[i], e.join_kind));
-    acc = o;
+    if (oi < q.outer_joins_.size() && q.outer_joins_[oi].right_index == fi) {
+      const auto& e = q.outer_joins_[oi];
+      const Str tag = leaves != nullptr
+                          ? "sample_outer_join|" + std::to_string(acc) + "|" +
+                                std::to_string(r) + "|" +
+                                std::to_string(static_cast<int>(e.join_kind)) +
+                                "|" + LenTag(ExprText(ons[oi]))
+                          : Str("outer_join|") + std::to_string(fi);
+      const GroupId o = memo.EnsureDerivedGroup(cov, tag);
+      memo.AddExpression(
+          o, cascades::Memo::NewOuterJoin(acc, r, ons[oi], e.join_kind));
+      acc = o;
+      ++oi;
+    } else {
+      const Str tag = "outer_inner_join|" + std::to_string(fi);
+      const GroupId o = memo.EnsureDerivedGroup(cov, tag);
+      memo.AddExpression(o,
+                         LE{.operation = Op::kCrossJoin, .children = {acc, r}});
+      acc = o;
+    }
   }
   return acc;
 }
@@ -1825,23 +1839,6 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
   return res;
 }
 
-StatusOr<Plan> Optimizer::OptimizeRelational(
-    std::shared_ptr<const SelectStatement> statement, Schema output_schema,
-    TransactionContext& /*ctx*/) {
-  if (!statement) {
-    return Status::kNotImplemented;
-  }
-  Plan plan = std::make_shared<RelationalPlan>(std::move(statement),
-                                               std::move(output_schema));
-  plan->SetExplainInfo({.rule_name = "relational_ir",
-                        .physical_operator = "Relational",
-                        .required_properties = "none",
-                        .provided_properties = "none",
-                        .applied_rules = "relational_ir",
-                        .fallback_reason = ""});
-  return plan;
-}
-
 StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                                    TransactionContext& ctx,
                                    const OptimizerOptions& opts) {
@@ -2028,11 +2025,12 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   if (is_outer && !SupportsOuterSlice(q, has_agg, pred, outer_ons, exp_sel)) {
     return Status::kNotImplemented;
   }
-  if (has_win && (has_agg || q.require_row_position_ || HasQuery(pred) ||
+  if (has_win && (has_agg || q.require_row_position_ ||
                   rg::any_of(win_specs, [&](const ExtractedWindow& s) {
                     return rg::any_of(
-                        s.call->TouchedColumns(),
-                        [&](const Col& col) { return in_sc.Offset(col) < 0; });
+                        s.call->TouchedColumns(), [&](const Col& col) {
+                          return col.name != "*" && in_sc.Offset(col) < 0;
+                        });
                   }))) {
     return Status::kNotImplemented;
   }
@@ -2204,8 +2202,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         continue;
       }
       StrSet rels;
-      if (!ConjunctRels(c, rctx.tables, opaque, &rels) || rels.empty() ||
-          (rels.size() == 1 && TouchesAny(rels, blocked))) {
+      if (HasQuery(c) || !ConjunctRels(c, rctx.tables, opaque, &rels) ||
+          rels.empty() || (rels.size() == 1 && TouchesAny(rels, blocked))) {
         need_root_sel = true;
         continue;
       }
@@ -2248,7 +2246,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       (void)classify(pred_conjs, false, [&](const StrSet& rels) {
         return rg::all_of(rels, [&](const Str& r) { return pres.contains(r); });
       });
-    } else {
+    } else if (q.outer_joins_.size() == 1 && q.from_.size() == 2) {
       const uint8_t okind = q.outer_joins_.front().join_kind;
       const auto is_only = [&](const Str& tgt) {
         return [okind, &tgt](const StrSet& rels) {
@@ -2260,6 +2258,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                     is_only(q.from_[okind == 1 ? 0 : 1]))) {
         return Status::kNotImplemented;
       }
+    } else {
+      need_root_sel = true;
     }
   }
   need_root_sel = need_root_sel || opts.relational_rules.Names() !=
@@ -2355,9 +2355,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                              .target_list = std::move(tgts[sig]),
                              .partition_by = std::move(pkeys[sig])});
     }
-    if (win_qual) {
-      wrap("qualify", {.operation = Op::kSelection, .predicate = win_qual});
-    }
+  }
+  if (win_qual) {
+    wrap("qualify", {.operation = Op::kSelection, .predicate = win_qual});
   }
   wrap(has_agg ? "aggregation" : "projection",
        has_agg ? LE{.operation = Op::kAggregation,

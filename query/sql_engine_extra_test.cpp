@@ -22,7 +22,6 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
-#include "executor/relational.hpp"
 #include "expression/column_value.hpp"
 #include "expression/statement.hpp"
 #include "query/googlesql_frontend.hpp"
@@ -847,17 +846,14 @@ TEST_F(SqlEngineExtraTest, TemplateCacheRetainsARecentlyUsedLocalEntry) {
     if (cold == 64) {
       // Force the template lookup even if the compiled-plan cache can serve
       // an identical execution. The shared template has already been evicted.
-      engine_->SetForceRelationalFallback(true);
       const uint64_t hits = PlanCacheStats().template_hits.load();
       ExpectQuery(hot, {Row({Value(1)})});
       EXPECT_EQ(PlanCacheStats().template_hits.load(), hits + 1);
-      engine_->SetForceRelationalFallback(false);
     }
     prepare_only(sql);
     ++cold;
   }
   ASSERT_EQ(PlanCacheStats().template_fills.load(), fills_before + 66);
-  engine_->SetForceRelationalFallback(true);
   const uint64_t hits = PlanCacheStats().template_hits.load();
   ExpectQuery(hot, {Row({Value(1)})});
   EXPECT_EQ(PlanCacheStats().template_hits.load(), hits + 1);
@@ -1854,49 +1850,6 @@ double ExtractExplainMetricMs(const std::string& plan, std::string_view label) {
 }
 
 }  // namespace
-
-TEST_F(SqlEngineExtraTest,
-       ExplainDerivedBoundaryMirrorsPredicatePushdownAndDeepNesting) {
-  RunSql(engine_.get(), context_.get(), "CREATE TABLE exp_derived_t (a INT64)");
-  RunSql(engine_.get(), context_.get(),
-         "INSERT INTO exp_derived_t VALUES (0), (1), (2), (3)");
-  engine_->SetForceRelationalFallback(true);
-
-  const std::string pushed_plan = ExplainText(
-      engine_.get(), context_.get(),
-      "EXPLAIN SELECT * FROM (SELECT a FROM exp_derived_t WHERE a > 0) s "
-      "WHERE s.a > 1");
-  engine_->SetForceRelationalFallback(false);
-
-  auto nested = std::make_shared<SelectStatement>();
-  nested->SetSelectList(
-      {NamedExpression("a", ColumnValueExp(ColumnName("a")))});
-  SelectSource base_src;
-  base_src.table = "exp_derived_t";
-  nested->SetSources({std::move(base_src)});
-  constexpr int kDepth = 35;
-  for (int i = 0; i < kDepth; ++i) {
-    auto outer = std::make_shared<SelectStatement>();
-    outer->SetSelectList(
-        {NamedExpression("a", ColumnValueExp(ColumnName("a")))});
-    SelectSource derived_src;
-    derived_src.alias = "d" + std::to_string(i);
-    derived_src.query = std::move(nested);
-    outer->SetSources({std::move(derived_src)});
-    nested = std::move(outer);
-  }
-  std::ostringstream deep_out;
-  RelationalExecutor(*context_, nested).Explain(deep_out, 0);
-  const std::string deep_plan = deep_out.str();
-
-  EXPECT_NE(pushed_plan.find("PredicateMoveAround"), std::string::npos)
-      << pushed_plan;
-  EXPECT_NE(pushed_plan.find("below Subquery"), std::string::npos)
-      << pushed_plan;
-  EXPECT_NE(deep_plan.find("ProjectCollapse levels=36"), std::string::npos)
-      << deep_plan;
-  EXPECT_EQ(deep_plan.find("SubqueryScan"), std::string::npos) << deep_plan;
-}
 
 TEST_F(SqlEngineExtraTest,
        ExplainPlanningTimeIncludesSqlParseTimeAndBypassesTemplateCache) {

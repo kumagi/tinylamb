@@ -758,7 +758,6 @@ TEST_F(ExecutorTest,
   auto exec_status = [&](std::string_view sql, bool force_relational) {
     TransactionContext ctx = rs_->BeginContext();
     SqlEngine engine(*rs_);
-    engine.SetForceRelationalFallback(force_relational);
     StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
     if (!prepared.HasValue()) {
       EXPECT_SUCCESS(ctx.Abort());
@@ -1239,7 +1238,6 @@ TEST_F(ExecutorTest, RelationalKeyOnlyHavingTransposesIntoScanFilter) {
   const auto run_relational = [&](std::string_view sql) {
     TransactionContext context = rs_->BeginContext();
     SqlEngine engine(*rs_);
-    engine.SetForceRelationalFallback(true);
     StatusOr<Executor> prepared = engine.Prepare(context, sql);
     std::vector<Row> rows;
     if (!prepared.HasValue()) {

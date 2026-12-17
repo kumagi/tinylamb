@@ -78,7 +78,7 @@ struct RptGraphSolveResult {
 };
 
 // Pure graph-level Robust Predicate Transfer (RPT) solver shared by
-// PipelineLowering and RelationalExecutor.
+// PipelineLowering.
 [[nodiscard]] RptGraphSolveResult SolveRptTransferGraph(
     const std::vector<RptGraphNode>& nodes,
     const std::vector<RptGraphEdge>& edges,

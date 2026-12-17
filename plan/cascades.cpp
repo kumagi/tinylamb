@@ -917,8 +917,7 @@ std::string LogicalOperatorName(LO op) {
       "union",         "union_all",  "intersect",  "intersect_all",
       "except",        "except_all", "limit",      "empty",
       "values",        "dummy_scan", "window",     "unnest",
-      "recursive_cte", "apply",      "sample",     "relational",
-      "derived_plan"};
+      "recursive_cte", "apply",      "sample",     "derived_plan"};
   const auto i = static_cast<size_t>(op);
   return i < kN.size() ? std::string(kN[i])
                        : "unknown:" + std::to_string(static_cast<unsigned>(op));
@@ -1110,9 +1109,7 @@ std::string LogicalExpression::Fingerprint() const {
       out << "<null>";
     }
   };
-  if (operation == LO::kRelational) {
-    stmt("#relational:");
-  } else if (operation == LO::kDerivedPlan) {
+  if (operation == LO::kDerivedPlan) {
     out << "#derived:" << table << ':';
     if (derived_plan) {
       std::ostringstream dump;
@@ -3966,7 +3963,15 @@ const RuleSet& RuleSet::Default() {
     add("push_selection_into_scan", SelectionWithin(0, Scan("scan")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
           const GroupId in = b.at("scan");
+          const auto has_query = [](auto&& self, const Expr& n) -> bool {
+            return n && (n->Type() == TT::kQueryExp ||
+                         rg::any_of(ExpressionChildren(n), [&](const Expr& c) {
+                           return self(self, c);
+                         }));
+          };
           if (m.Get(in).sample_barrier || m.Get(g).sample_barrier ||
+              !e.predicate || !*e.predicate ||
+              has_query(has_query, *e.predicate) ||
               (m.Get(in).filter && !m.MergeScanFilter(g, m.Get(in).filter)) ||
               !m.MergeScanFilter(g, *e.predicate)) {
             return;

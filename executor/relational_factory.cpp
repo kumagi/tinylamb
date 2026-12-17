@@ -27,7 +27,6 @@
 #include "executor/lookup_join.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "executor/projection.hpp"
-#include "executor/relational.hpp"
 #include "executor/selection.hpp"
 #include "executor/skip_scan_distinct.hpp"
 #include "executor/table_sample.hpp"
@@ -63,7 +62,6 @@
 #include "plan/projection_plan.hpp"
 #include "plan/recursive_cte_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
-#include "plan/relational_plan.hpp"
 #include "plan/sample_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/set_operation_plan.hpp"
@@ -261,12 +259,8 @@ const Index* ZigZagIndex(const Plan& plan) {
 
 }  // namespace
 
-Executor RelationalPlan::EmitExecutor(TransactionContext& context) const {
-  return std::make_shared<RelationalExecutor>(context, statement_);
-}
-
-Executor GroupByPlan::EmitExecutor(TransactionContext& context) const {
-  return EmitGroupedFinishExecutor(context, child_, statement_);
+Executor GroupByPlan::EmitExecutor(TransactionContext& /*context*/) const {
+  return std::make_shared<FailedScanExecutor>(Status::kNotImplemented);
 }
 
 Executor UnnestPlan::EmitExecutor(TransactionContext& ctx) const {

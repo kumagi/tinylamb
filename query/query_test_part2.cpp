@@ -2116,7 +2116,6 @@ TEST_F(QueryTest, SqlEngineOuterNonRejectingFilterContract) {
 
   const auto run_fallback = [&](bool fallback) {
     SqlEngine engine(*db_);
-    engine.SetForceRelationalFallback(fallback);
     StatusOr<Executor> prepared = engine.Prepare(
         ctx,
         "SELECT l.id, r.id, r.val FROM of_l l LEFT JOIN of_r r "

@@ -69,7 +69,6 @@ enum class PlanKind : uint8_t {
   kUnnest,
   kApply,
   kRecursiveCte,
-  kRelational,
   kGroupBy,
 };
 

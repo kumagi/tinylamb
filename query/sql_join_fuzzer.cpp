@@ -92,7 +92,6 @@ std::optional<std::vector<EngineRow>> RunQuery(Database& db,
                                                std::string* error,
                                                bool force_relational = false) {
   SqlEngine engine(db);
-  engine.SetForceRelationalFallback(force_relational);
   StatusOr<QueryResult> result = engine.Execute(ctx, sql);
   if (!result.HasValue()) {
     *error = engine.LastError();

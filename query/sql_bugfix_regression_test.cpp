@@ -1003,7 +1003,6 @@ RouteOutcome RunOnRoute(Database* db, TransactionContext* ctx,
                         const std::string& sql, bool relational) {
   RouteOutcome out;
   SqlEngine engine(*db);
-  engine.SetForceRelationalFallback(relational);
   StatusOr<QueryResult> result = engine.Execute(*ctx, sql);
   if (!result.HasValue()) {
     std::ostringstream reason;

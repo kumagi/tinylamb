@@ -49,7 +49,6 @@
 #include "plan/product_plan.hpp"
 #include "plan/query_data.hpp"
 #include "plan/relation_rename_plan.hpp"
-#include "plan/relational_plan.hpp"
 #include "projection_plan.hpp"
 #include "recursive_cte_plan.hpp"
 #include "sample_plan.hpp"
@@ -816,20 +815,11 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
     base = make_shared<FullScanPlan>(
         *base, std::vector<slot_t>(needed.begin(), needed.end()));
   }
-  Plan fs;
-  if (filter_has_query) {
-    fs = RenameToRelation(Plan(base), rel, sc.Name());
-    fs = WrapSel(std::move(fs), filter);
-    if (!IsIdentityProjection(fs->GetSchema(), fb_sel)) {
-      fs = make_shared<ProjectionPlan>(std::move(fs), fb_sel);
-    }
-  } else {
-    fs = filter ? WrapSel(base, filter) : Plan(base);
-    if (!IsIdentityProjection(fs->GetSchema(), fb_sel)) {
-      fs = make_shared<ProjectionPlan>(std::move(fs), fb_sel);
-    }
-    fs = RenameToRelation(std::move(fs), rel, sc.Name());
+  Plan fs = filter ? WrapSel(base, filter) : Plan(base);
+  if (!IsIdentityProjection(fs->GetSchema(), fb_sel)) {
+    fs = make_shared<ProjectionPlan>(std::move(fs), fb_sel);
   }
+  fs = RenameToRelation(std::move(fs), rel, sc.Name());
   double cost = ComputeFullScanLocalCost(tbl, st, *base, fs->AccessRowCount(),
                                          narrow, req, lim);
   cost = req.require_row_position ? 2.0 * std::max(1.0, cost) : cost;
@@ -3291,13 +3281,6 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
         return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1], k, wrap);
       });
     };
-    add0("relational_ir", LO::kRelational, [](const RA& a) -> Alts {
-      return a.le.relational_statement
-                 ? One(make_shared<RelationalPlan>(a.le.relational_statement,
-                                                   a.le.output_schema),
-                       10000.0, 1000.0)
-                 : Alts{};
-    });
     add("dummy_scan", d::DummyScan(), [](const RA& a) -> Alts {
       return a.ch.empty() ? One(make_shared<DummyScanPlan>(), 0, 1) : Alts{};
     });

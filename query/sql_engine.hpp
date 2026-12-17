@@ -146,12 +146,8 @@ class SqlEngine {
 
   static void SetCompliancePrimaryKeyMode(bool enabled);
   [[nodiscard]] static bool CompliancePrimaryKeyMode();
-  void SetForceRelationalFallback(bool v) { force_relational_fallback_ = v; }
   void RegisterPrebuiltCte(std::string name, std::vector<Row> rows,
                            Schema schema);
-  [[nodiscard]] bool ForceRelationalFallback() const {
-    return force_relational_fallback_;
-  }
   void SetForceCascadesGroupedRoute(bool v) {
     force_cascades_grouped_route_ = v;
   }
@@ -329,7 +325,6 @@ class SqlEngine {
 
   bool dml_fold_applied_{false};
   std::vector<Value> plan_cache_parameters_;
-  bool force_relational_fallback_{false};
   bool force_cascades_grouped_route_{false};
   bool bypass_template_cache_{false};
   bool capture_pipeline_explain_{false};

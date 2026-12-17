@@ -1267,8 +1267,7 @@ std::vector<PP> SearchEngine::RequiredChildProperties(const LE& e,
     c.limit_hint = kMaxSize;
     return std::vector<PP>{std::move(c)};
   };
-  if (OneOf(op, LO::kScan, LO::kValues, LO::kDummyScan, LO::kRelational,
-            LO::kDerivedPlan) ||
+  if (OneOf(op, LO::kScan, LO::kValues, LO::kDummyScan, LO::kDerivedPlan) ||
       (op == LO::kRecursiveCte && e.children.empty())) {
     return {};
   }

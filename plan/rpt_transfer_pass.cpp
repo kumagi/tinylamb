@@ -279,7 +279,6 @@ std::vector<ColumnOrigin> CollectComponent(
     case PlanKind::kDummyScan:
     case PlanKind::kEmpty:
     case PlanKind::kSkipScanDistinct:
-    case PlanKind::kRelational:
     case PlanKind::kOther:
       break;
   }

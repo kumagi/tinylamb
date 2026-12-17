@@ -2848,7 +2848,9 @@ StatusOr<relational_detail::Relation> ExecuteSubqueryWithContext(
   if (ctx != nullptr && ctx->subquery_executor) {
     return ctx->subquery_executor(txn, statement, outer, inherited_ctes);
   }
-  return relational_detail::ExecuteQuery(txn, statement, outer, inherited_ctes);
+  return StatusError(
+      StatusCode::kRuntimeError,
+      "recursive CTE requires PipelineContext::subquery_executor");
 }
 
 }  // namespace
@@ -3050,7 +3052,8 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
                                             ? SetOperationKind::kUnion
                                             : SetOperationKind::kUnionAll;
   bool distinct = body_->UnionDistinct();
-  bool any_name_matching = false;
+  std::vector<SetOperationMatch> term_matches;
+  term_matches.reserve(union_branches.size());
   for (size_t i = 0; i < union_branches.size(); ++i) {
     const SetOperationKind kind =
         i < raw_kinds.size() ? raw_kinds[i] : default_kind;
@@ -3071,16 +3074,7 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
     } else {
       m.by_name = body_->UnionByName();
     }
-    any_name_matching = any_name_matching || m.by_name || m.corresponding;
-  }
-  if (any_name_matching) {
-    const RecursiveDepthSpec* dspec =
-        depth_spec_.has_value() ? &depth_spec_.value() : nullptr;
-    ASSIGN_OR_RETURN(relational_detail::Relation, executed,
-                     relational_detail::ExecuteRecursiveCte(
-                         *ctx->txn, cte_name_, *body_, nullptr, {}, dspec));
-    RETURN_IF_FAIL(AppendRelationToStore(ctx, executed, result_store_.get()));
-    return finish_store();
+    term_matches.push_back(std::move(m));
   }
   SelectStatement anchor = grouped ? *tree->first : *body_;
   if (!grouped) {
@@ -3286,35 +3280,88 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
       }
       return ingest_row(r, 0, anchor_sorter, delta.get(), &cur_db, nullptr);
     }));
-    std::vector<std::shared_ptr<SelectStatement>> anchor_branches, rec_branches;
-    for (const auto& b : union_branches) {
+    struct BranchEntry {
+      std::shared_ptr<SelectStatement> stmt;
+      SetOperationMatch match;
+    };
+    std::vector<BranchEntry> anchor_branches, rec_branches;
+    for (size_t bi = 0; bi < union_branches.size(); ++bi) {
+      const auto& b = union_branches[bi];
       if (b != nullptr) {
         (StatementReferencesCte(*b, cte_name_) ? rec_branches : anchor_branches)
-            .push_back(b);
+            .push_back(BranchEntry{.stmt = b, .match = term_matches[bi]});
       }
     }
+    auto eq_ci_str = [](std::string_view a, std::string_view b) {
+      return a.size() == b.size() &&
+             std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+               return std::tolower(static_cast<unsigned char>(x)) ==
+                      std::tolower(static_cast<unsigned char>(y));
+             });
+    };
     auto ingest_rel = [&](const relational_detail::Relation& branch,
-                          bool poll_cancel, int64_t depth, SorterPtr& sorter,
+                          const SetOperationMatch& match, bool poll_cancel,
+                          int64_t depth, SorterPtr& sorter,
                           relational_detail::Relation* target, size_t* tb,
                           uint64_t* cnt) -> Status {
+      std::vector<size_t> remap;
+      if (match.by_name || match.corresponding) {
+        if (branch.schema.ColumnCount() != wcols) {
+          return InvalidArg("recursive CTE " + cte_name_ +
+                            " name-matched branch column count mismatch");
+        }
+        remap.resize(wcols);
+        for (size_t c = 0; c < wcols; ++c) {
+          const std::string& wanted = work_schema.GetColumn(c).Name().name;
+          if (wanted.empty()) {
+            return InvalidArg("recursive CTE " + cte_name_ +
+                              " needs named columns for BY NAME");
+          }
+          size_t found = branch.schema.ColumnCount();
+          for (size_t bc = 0; bc < branch.schema.ColumnCount(); ++bc) {
+            if (eq_ci_str(branch.schema.GetColumn(bc).Name().name, wanted)) {
+              found = bc;
+              break;
+            }
+          }
+          if (found == branch.schema.ColumnCount()) {
+            return InvalidArg("recursive CTE " + cte_name_ +
+                              " missing column " + wanted + " for BY NAME");
+          }
+          remap[c] = found;
+        }
+      }
       size_t iter = 0;
-      return ForEachRowStatus(branch, [&](const Row& row) -> Status {
+      return ForEachRowStatus(branch, [&](const Row& raw_row) -> Status {
         if (poll_cancel) {
           RETURN_IF_FAIL(PollCancel(ctx, iter));
         }
-        ASSIGN_OR_RETURN(
-            Row, coerced,
-            CoerceCteTermRow(row, wcols, cte_name_, track_depth, work_schema,
-                             col_types, &target->schema, adopt_col));
+        Row aligned;
+        const Row* src_row = &raw_row;
+        if (!remap.empty()) {
+          std::vector<Value> vals;
+          vals.reserve(wcols);
+          for (size_t c = 0; c < wcols; ++c) {
+            vals.push_back(remap[c] < raw_row.values_.size()
+                               ? raw_row.values_[remap[c]]
+                               : Value());
+          }
+          aligned = Row(std::move(vals));
+          src_row = &aligned;
+        }
+        ASSIGN_OR_RETURN(Row, coerced,
+                         CoerceCteTermRow(*src_row, wcols, cte_name_,
+                                          track_depth, work_schema, col_types,
+                                          &target->schema, adopt_col));
         return ingest_row(std::move(coerced), depth, sorter, target, tb, cnt);
       });
     };
-    for (const auto& stmt : anchor_branches) {
+    for (const auto& entry : anchor_branches) {
       ASSIGN_OR_RETURN(
           relational_detail::Relation, branch,
-          ExecuteSubqueryWithContext(ctx, *ctx->txn, *stmt, nullptr, {}));
-      RETURN_IF_FAIL(ingest_rel(branch, false, 0, anchor_sorter, delta.get(),
-                                &cur_db, nullptr));
+          ExecuteSubqueryWithContext(ctx, *ctx->txn, *entry.stmt, nullptr, {}));
+      RETURN_IF_FAIL(ingest_rel(branch, entry.match, false, 0, anchor_sorter,
+                                delta.get(), &cur_db, nullptr));
     }
     if (spilled && anchor_sorter != nullptr) {
       RETURN_IF_FAIL(MergeCteSpilledCandidates(
@@ -3375,12 +3422,12 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
         return Status::kSuccess;
       };
       uint64_t added = 0;
-      for (const auto& stmt : rec_branches) {
+      for (const auto& entry : rec_branches) {
         ASSIGN_OR_RETURN(relational_detail::Relation, branch,
-                         ExecuteSubqueryWithContext(ctx, *ctx->txn, *stmt,
+                         ExecuteSubqueryWithContext(ctx, *ctx->txn, *entry.stmt,
                                                     nullptr, loop_ctes));
         RETURN_IF_FAIL(promote_ci(branch));
-        RETURN_IF_FAIL(ingest_rel(branch, true, depth, cand_sorter,
+        RETURN_IF_FAIL(ingest_rel(branch, entry.match, true, depth, cand_sorter,
                                   next_delta.get(), &next_db, &added));
       }
       if (spilled && cand_sorter != nullptr) {

@@ -316,7 +316,6 @@ TEST_F(TpcdsQueryTest, LeanProvenTpcdsRewritesMatchRelationalFallback) {
   auto exec_mode = [&](std::string_view sql, bool fallback) {
     TransactionContext context = database_->BeginReadOnlyContext();
     SqlEngine engine(*database_);
-    engine.SetForceRelationalFallback(fallback);
     StatusOr<Executor> prepared = engine.Prepare(context, sql);
     if (!prepared.HasValue()) {
       ADD_FAILURE() << sql << " -> " << engine.LastError();

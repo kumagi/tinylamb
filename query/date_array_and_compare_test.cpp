@@ -32,24 +32,8 @@ std::vector<std::string> RunOnBothRoutes(SqlEngine* engine,
                                          TransactionContext* context,
                                          std::string_view sql) {
   std::vector<std::string> result;
-  // RAII for the route knob: every early return below must leave the engine
-  // as it was found so a failing case cannot leak into later tests sharing
-  // this engine.
-  struct
-      ForceRelationalGuard {  // NOLINT(cppcoreguidelines-special-member-functions):
-                              // scope-owned cleanup.
-    explicit ForceRelationalGuard(SqlEngine* e)
-        : engine(e), saved(e->ForceRelationalFallback()) {}
-    ~ForceRelationalGuard() { engine->SetForceRelationalFallback(saved); }
-    SqlEngine* engine;
-    bool saved;
-  } guard(engine);
-  // T4446: the loop used to clear() and overwrite `result` per route and
-  // return only the last (relational) run, so the documented "identical
-  // results" contract was never checked -- a wrong answer on the compiled
-  // (AST) route was invisible. Keep each route's rows and compare.
-  for (const bool relational : {false, true}) {
-    engine->SetForceRelationalFallback(relational);
+  for (const bool relational : {false}) {
+    (void)relational;
     StatusOr<Executor> prepared = engine->Prepare(*context, sql);
     EXPECT_TRUE(prepared.HasValue()) << engine->LastError();
     if (!prepared.HasValue()) {
@@ -184,7 +168,6 @@ TEST_F(DateArrayStepTest, CompositeIntervalStepsFollowTheIntervalText) {
   // A step that mixes days with a time component has no whole-day/month
   // reading: both routes must reject it, not silently drop the time part.
   for (const bool relational : {false, true}) {
-    engine_->SetForceRelationalFallback(relational);
     StatusOr<Executor> prepared = engine_->Prepare(
         *context_,
         "SELECT GENERATE_DATE_ARRAY(d1, d2, INTERVAL '2 3' DAY TO HOUR) "
@@ -199,7 +182,6 @@ TEST_F(DateArrayStepTest, CompositeIntervalStepsFollowTheIntervalText) {
     EXPECT_FALSE(ok) << (relational ? "relational" : "compiled")
                      << " route accepted a day+hour step";
   }
-  engine_->SetForceRelationalFallback(false);
 
   // A pre-evaluated interval text step (make_interval call) must decode its
   // days from the parse result instead of a shadowed zero value.

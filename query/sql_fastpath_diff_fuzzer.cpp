@@ -124,7 +124,6 @@ ExecOut RunQuery(Database& db, const std::string& sql, bool legacy_fallback,
   TransactionContext ctx = db.BeginReadOnlyContext();
   try {
     SqlEngine engine(db);
-    engine.SetForceRelationalFallback(legacy_fallback);
     auto res = engine.Execute(ctx, sql);
     if (!res.HasValue()) {
       out.err = engine.LastError();

@@ -945,7 +945,6 @@ std::optional<std::vector<Row>> RunSelect(Database& db, TransactionContext& ctx,
 bool RunSql(Database& db, TransactionContext& ctx, const std::string& sql,
             bool force_relational = false) {
   SqlEngine engine(db);
-  engine.SetForceRelationalFallback(force_relational);
   StatusOr<QueryResult> result = engine.Execute(ctx, sql);
   // QueryResults are lazy: drain or the mutation never happens.
   if (!result.HasValue()) {
@@ -965,7 +964,6 @@ bool RunSqlWhy(Database& db, TransactionContext& ctx, const std::string& sql,
     *failure_code = StatusCode::kSuccess;
   }
   SqlEngine engine(db);
-  engine.SetForceRelationalFallback(force_relational);
   StatusOr<QueryResult> result = engine.Execute(ctx, sql);
   if (!result.HasValue()) {
     if (failure_code != nullptr) {

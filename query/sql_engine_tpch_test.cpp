@@ -467,7 +467,6 @@ TEST_F(SqlEngineTpchTest, ExplainReturnsPlanAndAnalyzeReturnsRuntimeProfile) {
 
   auto collect_plan = [&](std::string_view prefix) {
     SqlEngine engine(*database_);
-    engine.SetForceRelationalFallback(true);
     StatusOr<Executor> prepared = engine.Prepare(
         context, std::string(prefix) + std::string(kTpchQueries[0]));
     EXPECT_TRUE(prepared.HasValue()) << engine.LastError();
@@ -515,7 +514,6 @@ TEST_F(SqlEngineTpchTest, FusesAllAggregatesIntoOnePassPerInputRow) {
       "('A',NULL),('B',NULL);");
 
   SqlEngine engine(*database_);
-  engine.SetForceRelationalFallback(true);
   engine.SetCapturePipelineExplain(true);
   StatusOr<Executor> prepared = engine.Prepare(
       context,
@@ -581,7 +579,6 @@ TEST_F(SqlEngineTpchTest, PrunesScanColumnsAndFiltersBeforeMaterialization) {
       "(3,30,'z',3.0),(4,40,'w',4.0);");
 
   SqlEngine engine(*database_);
-  engine.SetForceRelationalFallback(true);
   engine.SetCapturePipelineExplain(true);
   StatusOr<Executor> prepared = engine.Prepare(
       context,

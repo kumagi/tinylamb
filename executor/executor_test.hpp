@@ -64,7 +64,6 @@
 #include "executor/limit.hpp"
 #include "executor/lookup_join.hpp"
 #include "executor/projection.hpp"
-#include "executor/relational.hpp"
 #include "executor/selection.hpp"
 #include "executor/update.hpp"
 #include "expression/data_chunk.hpp"
@@ -268,9 +267,9 @@ inline const Schema& JoinRightSchema() {
 
 inline std::vector<Row> RelationalRun(Database& database, std::string_view sql,
                                       bool force_relational = false) {
+  (void)force_relational;
   TransactionContext context = database.BeginContext();
   SqlEngine engine(database);
-  engine.SetForceRelationalFallback(force_relational);
   StatusOr<Executor> prepared = engine.Prepare(context, sql);
   std::vector<Row> rows;
   if (!prepared.HasValue()) {

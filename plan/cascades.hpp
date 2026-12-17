@@ -65,7 +65,6 @@ enum class LogicalOperator : uint8_t {
   kRecursiveCte,
   kApply,
   kSample,
-  kRelational,
   kDerivedPlan,
 };
 

@@ -327,10 +327,7 @@ std::optional<ScanRuntimeFilter> CorrelationDomainFilter(
     const ColumnName& outer_column, const std::vector<slot_t>& projection,
     const ExecutionRuntime& runtime);
 
-StatusOr<Relation> ExecuteQuery(TransactionContext& context,
-                                const SelectStatement& statement,
-                                const Scope* outer,
-                                const CteMap& inherited_ctes);
+// Subquery/CTE analysis helpers shared with PipelineExecutor and SqlEngine.
 StatusOr<Relation> ExecuteRecursiveCte(
     TransactionContext& context, const std::string& name,
     const SelectStatement& body, const Scope* outer,

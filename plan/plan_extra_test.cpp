@@ -50,7 +50,6 @@
 #include "plan/projection_plan.hpp"
 #include "plan/recursive_cte_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
-#include "plan/relational_plan.hpp"
 #include "plan/sample_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/set_operation_plan.hpp"
@@ -367,18 +366,6 @@ TEST(GroupByPlanExtraTest, DumpAndCardinalityCaps) {
   std::string dump = DumpToString(plan);
   EXPECT_NE(dump.find("GroupByFinish"), std::string::npos);
   EXPECT_NE(dump.find("Values (rows=4)"), std::string::npos);
-}
-
-TEST(RelationalPlanExtraTest, DumpToStringAndRowCounts) {
-  RelationalPlan plan(nullptr, Schema("out", {Column("c", ValueType::kInt64)}));
-  EXPECT_EQ(plan.ToString(), "RelationalPlan(memo-selected)");
-  std::string dump = DumpToString(plan);
-  EXPECT_EQ(dump, "RelationalPlan(memo-selected)");
-  EXPECT_EQ(DumpToString(plan, 2), "  RelationalPlan(memo-selected)");
-  EXPECT_EQ(plan.AccessRowCount(), 0U);
-  EXPECT_EQ(plan.EmitRowCount(), 0U);
-  EXPECT_EQ(plan.ScanSource(), nullptr);
-  EXPECT_EQ(plan.GetStats().Rows(), 0U);
 }
 
 class SkipScanDistinctPlanExtraTest : public ::testing::Test {

@@ -968,7 +968,6 @@ class OocSession {
     SqlOutcome out;
     Bump(&OocStats::statements);
     SqlEngine engine(*db_);
-    engine.SetForceRelationalFallback(force_relational_);
     StatusOr<QueryResult> result = engine.Execute(ctx, sql);
     if (!result.HasValue()) {
       out.status = result.GetStatus();

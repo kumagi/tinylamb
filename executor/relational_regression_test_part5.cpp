@@ -216,124 +216,6 @@ TEST_F(RelationalRegressionTest,
   }
 }
 
-TEST_F(RelationalRegressionTest, RankBoundKeepsWholeBoundaryPeers) {
-  auto context = rs_->BeginContext();
-  const Schema schema(
-      "", {Column("id", ValueType::kInt64), Column("p", ValueType::kInt64),
-           Column("k", ValueType::kDouble)});
-  std::vector<Row> source;
-  source.reserve(32768);
-  for (size_t i = 0; i < 32768; ++i) {
-    Value value(static_cast<double>(i % 1024));
-    if (i % 257 == 0) {
-      value = Value();
-    } else if (i % 509 == 0) {
-      value = Value(std::numeric_limits<double>::quiet_NaN());
-    } else if (i % 251 == 0) {
-      value = Value(std::numeric_limits<double>::infinity());
-    } else if (i % 127 == 0) {
-      value = Value(-0.0);
-    }
-    source.emplace_back(std::vector<Value>{Value(i), Value(i % 3), value});
-  }
-  for (const bool ascending : {false, true}) {
-    for (const bool nulls_first : {false, true}) {
-      auto window = std::make_shared<WindowFunctionCallExpression>();
-      window->function = "RANK";
-      window->partition_by = {ColumnValueExp("p")};
-      window->order_by = {{ColumnValueExp("k"), ascending, nulls_first}};
-      WindowFunctionCallExpression generic;
-      generic.function = "RANK";
-      generic.partition_by = window->partition_by;
-      generic.order_by = window->order_by;
-      generic.order_by[0].expression = FunctionCallExp(
-          "coalesce", {ColumnValueExp("k"), ColumnValueExp("k")});
-      std::vector<Value> reference;
-      ASSERT_SUCCESS(relational_detail::ComputeOneWindow(
-          context, generic, source, schema, nullptr, {}, &reference));
-      for (const int64_t limit : {int64_t{1}, int64_t{100}, int64_t{32768}}) {
-        for (const bool alias : {false, true}) {
-          SelectStatement statement(
-              {NamedExpression("id", ColumnValueExp("id")),
-               NamedExpression("r", window)},
-              {}, nullptr);
-          statement.SetQualify(BinaryExpressionExp(
-              alias ? ColumnValueExp("r") : window,
-              alias ? BinaryOperation::kLessThan
-                    : BinaryOperation::kLessThanEquals,
-              ConstantValueExp(Value(limit + (alias ? 1 : 0)))));
-          relational_detail::Relation input;
-          input.schema = schema;
-          input.rows = source;
-          ASSIGN_OR_ASSERT_FAIL(
-              relational_detail::WindowedInput, actual,
-              relational_detail::ApplyWindows(context, statement,
-                                              std::move(input), nullptr, {}));
-          size_t kept = 0;
-          for (size_t r = 0; r < source.size(); ++r) {
-            if (reference[r].value.int_value > limit) {
-              continue;
-            }
-            ASSERT_LT(kept, actual.input.rows.size());
-            EXPECT_EQ(actual.input.rows[kept][0], Value(r));
-            EXPECT_EQ(actual.input.rows[kept][3], reference[r]);
-            ++kept;
-          }
-          EXPECT_EQ(actual.input.rows.size(), kept);
-        }
-      }
-    }
-  }
-}
-
-TEST_F(RelationalRegressionTest, DerivedWindowFiltersEnterQualifyAfterRanking) {
-  auto window = std::make_shared<WindowFunctionCallExpression>();
-  window->function = "ROW_NUMBER";
-  window->partition_by = {ColumnValueExp("k")};
-  window->order_by = {{ColumnValueExp("v"), true, false}};
-  auto derived = std::make_shared<SelectStatement>(
-      std::vector<NamedExpression>{NamedExpression("k", ColumnValueExp("k")),
-                                   NamedExpression("r", window)},
-      std::vector<std::string>{"AggTable"}, nullptr);
-  SelectStatement outer(
-      {NamedExpression("k", ColumnValueExp("k")),
-       NamedExpression("r", ColumnValueExp("r"))},
-      {},
-      BinaryExpressionExp(ColumnValueExp("r"), BinaryOperation::kLessThanEquals,
-                          ConstantValueExp(Value(2))));
-  SelectSource source;
-  source.query = derived;
-  source.alias = "w";
-  outer.SetSources({source});
-  const auto rewritten =
-      relational_detail::OptimizeDerivedBoundaries(outer, {});
-  ASSERT_NE(rewritten, nullptr);
-  EXPECT_EQ(rewritten->WhereClause(), nullptr);
-  EXPECT_NE(rewritten->Sources()[0].query->Qualify(), nullptr);
-  derived->SetOrderBy({{ColumnValueExp("k"), true, false}});
-  EXPECT_EQ(relational_detail::OptimizeDerivedBoundaries(outer, {}), nullptr);
-  derived->SetOrderBy({});
-  derived->SetLimit(1);
-  EXPECT_EQ(relational_detail::OptimizeDerivedBoundaries(outer, {}), nullptr);
-
-  const std::string inner =
-      "SELECT k,v,ROW_NUMBER() OVER(PARTITION BY k ORDER BY v) r FROM AggTable";
-  const auto nested = RelationalRun(
-      *rs_, "SELECT * FROM (" + inner + ") w WHERE r<=2 ORDER BY k,v,r");
-  const auto qualified =
-      RelationalRun(*rs_, inner + " QUALIFY r<=2 ORDER BY k,v,r");
-  EXPECT_EQ(nested, qualified);
-  EXPECT_EQ(nested.size(), 20U);
-  EXPECT_TRUE(RelationalRun(*rs_, "SELECT * FROM (" + inner +
-                                      " ORDER BY r LIMIT 1) w WHERE r>1")
-                  .empty());
-  const std::string ties =
-      "SELECT k,RANK() OVER(ORDER BY k) r FROM "
-      "(SELECT 1 k UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3) t";
-  EXPECT_EQ(RelationalRun(*rs_, "SELECT * FROM (" + ties + ") w WHERE r<=2"),
-            RelationalRun(*rs_, ties + " QUALIFY r<=2"));
-}
-
 TEST_F(RelationalRegressionTest,
        ColumnByteLengthAggregatesKeepNullsAndSnapshot) {
   for (const bool nullable : {false, true}) {
@@ -600,7 +482,6 @@ TEST_F(RelationalRegressionTest,
                 "(9223372036854775807,'overflow',0)");
   auto context = rs_->BeginReadOnlyContext();
   SqlEngine engine(*rs_);
-  engine.SetForceRelationalFallback(true);
   auto result =
       engine.Execute(context, "SELECT SUM(s) FROM (" + inner + ") LIMIT 1");
   if (result.HasValue()) {
@@ -796,7 +677,6 @@ TEST_F(RelationalRegressionTest,
         "GROUP BY k ORDER BY c DESC LIMIT 1"}) {
     auto context = rs_->BeginReadOnlyContext();
     SqlEngine engine(*rs_);
-    engine.SetForceRelationalFallback(true);
     auto result = engine.Execute(context, bad);
     if (result.HasValue()) {
       const auto discarded = result.Value().Collect();
@@ -806,7 +686,6 @@ TEST_F(RelationalRegressionTest,
   auto old = rs_->BeginReadOnlyContext();
   RelationalRun(*rs_, "INSERT INTO UniqueGroups VALUES (0,'even',NULL,0.0)");
   SqlEngine engine(*rs_);
-  engine.SetForceRelationalFallback(true);
   ASSIGN_OR_ASSERT_FAIL(QueryResult, old_result,
                         engine.Execute(old,
                                        "SELECT k,COUNT(*) c FROM UniqueGroups "
@@ -1320,111 +1199,6 @@ TEST_F(RelationalRegressionTest, ParallelScalarFoldWithoutGlobalDictionary) {
     QueryMemoryBudget::Global().ResetForTest(size_t{4} << 20);
     EXPECT_EQ(RelationalRun(*rs_, query(false)), expected);
   }
-}
-
-TEST_F(RelationalRegressionTest,
-       DictionaryMultiplicityKeepsAggregatesAndHaving) {
-  RelationalRun(*rs_, "CREATE TABLE RepeatedText(s STRING)");
-  {
-    auto context = rs_->BeginContext();
-    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                          context.GetTable("RepeatedText"));
-    for (int64_t i = 0; i < 12000; ++i) {
-      std::string text = "圧縮された文字列-";
-      text.push_back(static_cast<char>('a' + (i % 7)));
-      text += std::string(static_cast<size_t>(i % 5), 'x');
-      text += std::to_string(i % 600);
-      ASSERT_SUCCESS(table
-                         ->Insert(context.txn_,
-                                  Row({i % 19 == 0   ? Value()
-                                       : i % 17 == 0 ? Value("")
-                                                     : Value(std::move(text))}))
-                         .GetStatus());
-    }
-    ASSERT_SUCCESS(context.PreCommit());
-  }
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (rs_->TransactionStats().version_chains != 0) {
-    ASSERT_LT(std::chrono::steady_clock::now(), deadline);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  auto context = rs_->BeginReadOnlyContext();
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
-                        context.GetTable("RepeatedText"));
-  const auto store = GetOrBuildLSTableStore(context.txn_, *table, true);
-  ASSERT_NE(store, nullptr);
-  ASSERT_EQ(store->dictionaries[0].wide_code_bytes, 2);
-  for (const size_t workers : {size_t{1}, size_t{3}, size_t{7}}) {
-    std::atomic<size_t> active{1};
-    ScopedQueryParallelismBudget parallelism(&active, workers);
-    for (const bool filtered : {false, true}) {
-      const Expression column = ColumnValueExp("s");
-      const Expression key = FunctionCallExp(
-          "regexp_replace", {column, ConstantValueExp(Value("[0-9]+$")),
-                             ConstantValueExp(Value(""))});
-      const auto count =
-          AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*"));
-      const auto nonnull =
-          AggregateExpressionExp(AggregationType::kCount, column);
-      const auto minimum =
-          AggregateExpressionExp(AggregationType::kMin, column);
-      const auto maximum =
-          AggregateExpressionExp(AggregationType::kMax, column);
-      const auto average = AggregateExpressionExp(
-          AggregationType::kAvg, FunctionCallExp("byte_length", {column}));
-      SelectStatement statement(
-          {NamedExpression("k", key), NamedExpression("c", count),
-           NamedExpression("n", nonnull), NamedExpression("lo", minimum),
-           NamedExpression("hi", maximum), NamedExpression("av", average)},
-          {},
-          filtered ? BinaryExpressionExp(column, BinaryOperation::kNotEquals,
-                                         ConstantValueExp(Value("")))
-                   : Expression{});
-      SelectSource source;
-      source.table = "RepeatedText";
-      statement.SetSources({source});
-      statement.SetGroupBy({key});
-      statement.SetHaving(BinaryExpressionExp(
-          count, BinaryOperation::kGreaterThan, ConstantValueExp(Value(100))));
-      statement.SetOrderBy({{key, true, true}});
-      statement.SetLimit(13);
-      statement.SetOffset(1);
-      ASSIGN_OR_ASSERT_FAIL(
-          relational_detail::Relation, result,
-          relational_detail::ExecuteQuery(context, statement, nullptr, {}));
-      std::string reference =
-          "SELECT REGEXP_REPLACE(s||'','[0-9]+$','') k,COUNT(*) c,COUNT(s),"
-          "MIN(s),MAX(s),AVG(CAST(BYTE_LENGTH(s) AS FLOAT64)) FROM "
-          "RepeatedText";
-      if (filtered) {
-        reference += " WHERE s<>''";
-      }
-      reference +=
-          " GROUP BY k HAVING c>100 ORDER BY k NULLS FIRST LIMIT 13 OFFSET 1";
-      EXPECT_EQ(result.rows, RelationalRun(*rs_, reference));
-    }
-  }
-  ASSERT_SUCCESS(context.PreCommit());
-  // Invalid scalar expressions are not evaluated for rejected dictionary
-  // values, but LIMIT must not hide an error on an observed input.
-  EXPECT_TRUE(
-      RelationalRun(
-          *rs_,
-          "SELECT REGEXP_REPLACE(s,'[','') k,COUNT(*),MIN(s) FROM RepeatedText "
-          "WHERE s='absent' GROUP BY k LIMIT 1")
-          .empty());
-  auto error_context = rs_->BeginReadOnlyContext();
-  SqlEngine engine(*rs_);
-  auto result = engine.Execute(
-      error_context,
-      "SELECT REGEXP_REPLACE(s,'[','') k,COUNT(*),MIN(s) FROM RepeatedText "
-      "GROUP BY k LIMIT 1");
-  if (result.HasValue()) {
-    result.Value().Drain();
-    EXPECT_NE(result.Value().GetStatus(), Status::kSuccess);
-  }
-  EXPECT_EQ(tinylamb::Status::kSuccess, error_context.Abort());
 }
 
 }  // namespace

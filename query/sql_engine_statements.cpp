@@ -31,6 +31,7 @@
 #include "executor/update.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
+#include "expression/evaluation_context.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/proto_text.hpp"
 #include "expression/query_expression.hpp"
@@ -2077,7 +2078,71 @@ CompiledPlanPtr RememberSpecializedPlan(const Str& fingerprint, uint64_t epoch,
   return c;
 }
 
+class DmlEvaluationContext final : public EvaluationContext {
+ public:
+  DmlEvaluationContext(Txn& txn, PipelineContext::SubqueryExecuteFn fn)
+      : txn_(txn), fn_(std::move(fn)) {}
+
+  StatusOr<std::vector<Value>> RunSubquery(const SelectStatement& statement,
+                                           const Row* outer_row) override {
+    ASSIGN_OR_RETURN(SubqueryResult, res,
+                     RunSubqueryWithSchema(statement, outer_row, nullptr));
+    return std::move(res.values);
+  }
+
+  StatusOr<SubqueryResult> RunSubqueryWithSchema(
+      const SelectStatement& statement, const Row* outer_row,
+      const Schema* outer_schema) override {
+    rd::Scope outer_scope;
+    const rd::Scope* outer_ptr = nullptr;
+    if (outer_row != nullptr && outer_schema != nullptr) {
+      outer_scope.row = outer_row;
+      outer_scope.schema = outer_schema;
+      outer_ptr = &outer_scope;
+    }
+    ASSIGN_OR_RETURN(rd::Relation, rel, fn_(txn_, statement, outer_ptr, {}));
+    SubqueryResult out;
+    out.column_count = rel.schema.ColumnCount();
+    const bool as_struct = statement.AsStruct();
+    RETURN_IF_FAIL(rel.ForEachRow([&](const Row& r) {
+      const bool already_packed =
+          as_struct && r.Count() == 1 && r[0].IsStruct();
+      if (r.Count() > 1 || (as_struct && !already_packed)) {
+        std::vector<std::pair<std::string, Value>> fields;
+        fields.reserve(r.Count());
+        for (size_t c = 0; c < r.Count(); ++c) {
+          std::string fname = c < rel.schema.ColumnCount()
+                                  ? rel.schema.GetColumn(c).Name().name
+                                  : "";
+          fields.emplace_back(std::move(fname), r[c]);
+        }
+        out.values.push_back(Value::Struct(std::move(fields)));
+      } else if (r.Count() == 1) {
+        out.values.push_back(r[0]);
+      } else {
+        out.values.emplace_back();
+      }
+    }));
+    return out;
+  }
+
+  [[nodiscard]] const AggregateResultMap* CurrentAggregates() const override {
+    return nullptr;
+  }
+
+  Status GetOrAddFunction(std::string_view /*function_name*/,
+                          int /*argument_count*/) override {
+    return Status::kNotImplemented;
+  }
+
+ private:
+  Txn& txn_;
+  PipelineContext::SubqueryExecuteFn fn_;
+};
+
 ExecOr SqlEngine::ExecuteMerge(Txn& ctx, const MergeStatement& merge) {
+  DmlEvaluationContext dml_eval_ctx(ctx, MakeSubqueryExecutor());
+  ScopedThreadEvaluationContext eval_guard(&dml_eval_ctx);
   const auto& clauses = merge.Clauses();
   const MergeWhenClause *ins_clause = nullptr, *by_src_clause = nullptr;
   RETURN_IF_FAIL(CheckMergeWhenClauses(clauses, &ins_clause, &by_src_clause));
@@ -2943,6 +3008,8 @@ ExecOr SqlEngine::ExecuteCreateTable(Txn& ctx,
 }
 
 ExecOr SqlEngine::ExecuteInsert(Txn& ctx, InsertStatement& insert) {
+  DmlEvaluationContext dml_eval_ctx(ctx, MakeSubqueryExecutor());
+  ScopedThreadEvaluationContext eval_guard(&dml_eval_ctx);
   ASSIGN_OR_RETURN(TablePtr, table,
                    GetTableOrErr(ctx, insert.TableName(), &last_error_));
   last_dml_table_ = insert.TableName();
@@ -3249,6 +3316,8 @@ ExecOr SqlEngine::ExecuteInsert(Txn& ctx, InsertStatement& insert) {
 }
 
 ExecOr SqlEngine::ExecuteUpdate(Txn& ctx, UpdateStatement& update) {
+  DmlEvaluationContext dml_eval_ctx(ctx, MakeSubqueryExecutor());
+  ScopedThreadEvaluationContext eval_guard(&dml_eval_ctx);
   const uint64_t fill_epoch = database_->SchemaEpoch();
   const Str& tname = update.TableName();
   const Str& alias = update.Alias();
@@ -3383,6 +3452,8 @@ ExecOr SqlEngine::ExecuteUpdate(Txn& ctx, UpdateStatement& update) {
 }
 
 ExecOr SqlEngine::ExecuteDelete(Txn& ctx, const DeleteStatement& remove) {
+  DmlEvaluationContext dml_eval_ctx(ctx, MakeSubqueryExecutor());
+  ScopedThreadEvaluationContext eval_guard(&dml_eval_ctx);
   const uint64_t fill_epoch = database_->SchemaEpoch();
   const Str& tname = remove.TableName();
   const Str& alias = remove.Alias();

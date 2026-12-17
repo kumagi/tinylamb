@@ -60,11 +60,9 @@ Optimize (SELECT/WITH, 3 value-passed rule sets via OptimizerOptions):
   │        selection, projection, limit, table_sample, values, unnest,
   │        constant_executor
   │
-  └── [FROZEN FALLBACK — shrink-only, ADR-0006] RelationalPlan -> RelationalExecutor
-        executor/relational.cpp + relational_{derived,projection,set_ops}.cpp
-        (plus legacy Relation helpers in executor/detail/).
-        Visible as `legacy_source_ms > 0` in pipeline EXPLAIN ANALYZE metrics
-        (e.g. ROLLUP, complex multi-CTE UNION ALL, unlifted correlated shapes).
+  └── [SINGLE CANONICAL PATH] All SQL queries lower to PipelineGraph / PipelineExecutor.
+        (Legacy RelationalPlan / RelationalExecutor has been completely deleted;
+         only executor/relational_factory.cpp remains as the Plan::EmitExecutor factory.)
   │
   ▼
 Expressions (expression/): AST (ground truth) -> Bytecode VM -> LLVM ORC JIT
@@ -98,7 +96,7 @@ Cross-cutting runtime (common/):
 | Expressions & batch IR | `expression/` | Canonical | AST/Bytecode/JIT, `function_registry.hpp`, `statement.hpp`, `data_chunk`, `selection_vector`, `zone_map` |
 | OOC pipeline runtime | `executor/detail/{ooc,pipeline}/` | Canonical | `PipelineGraph`, `Sink` (`Consume`→`Combine`→`Finalize`, `OnSpillRequested`), spillable primitives |
 | Shared relational helpers | `executor/detail/` (shared) | Canonical | `aggregate_accumulator`, `expression_eval` (group-key contract), `function_eval`, `scan_filter`, `window_eval`, `explain_format`, `work_table_index`, `rpt_transfer_graph`, `hash_join_mode.hpp` |
-| Legacy relational fallback | `executor/relational*.cpp` & rest of `executor/detail/` | **Frozen / shrink-only** | `RelationalExecutor` (`relational.cpp`, `relational_{derived,projection,set_ops}.cpp`) + `relation`, `build_input`, `planning_heuristics`, `subquery_runtime`, `relational_sort_limit`, `scan_source`, `inner_row_join`, `row_join`, `query_memory`, `spill_file` (`relational_factory.cpp` is the `Plan::EmitExecutor` factory, also LOC-capped) |
+| `Plan::EmitExecutor` factory | `executor/relational_factory.cpp` | **LOC-capped (ADR-0006)** | Concrete `Plan::EmitExecutor` dispatch (`RelationalExecutor` and `RelationalPlan` are completely deleted) |
 | Optimizer | `plan/` | Canonical | `QueryData`, Cascades memo/search/rules, `implementation_rules.cpp`, `rpt_transfer_pass.hpp`, `Plan` nodes |
 | Lowering & leaves | `executor/` | Canonical | `pipeline_lowering.*`, streaming `ExecutorBase` leaves, DML, `foreign_key.*`, `simd_comparison.*` |
 | SQL frontend | `query/` | Canonical | `SqlEngine`, `googlesql_frontend.*`, `sql_normalizer.*`, `join_reduction.*`, `plan_cache.hpp`, `sql_template.*`, `grouped_pipeline_lowering.*` |
