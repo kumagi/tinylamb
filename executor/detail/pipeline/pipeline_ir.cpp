@@ -220,8 +220,8 @@ class ScopedRenderExecutor {
 };
 
 Status ApplyOperatorChain(PipelineContext* ctx, const OpVec& ops,
-                          DataChunk* chunk, DataChunk* scratch,
-                          bool* exhausted) {
+                          DataChunk* chunk, DataChunk* scratch, bool* exhausted,
+                          bool materialize_selection = true) {
   for (const auto& op : ops) {
     if (chunk->Empty()) {
       break;
@@ -253,7 +253,7 @@ Status ApplyOperatorChain(PipelineContext* ctx, const OpVec& ops,
   if (chunk->HasSelection()) {
     if (chunk->Empty()) {
       chunk->Reset();
-    } else {
+    } else if (materialize_selection) {
       chunk->MaterializeSelection(scratch);
     }
   }
@@ -589,7 +589,9 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
       if (!next_or.Value()) {
         break;
       }
-      RETURN_IF_FAIL(ApplyOperators(stage->operators, &batch, &exhausted));
+      RETURN_IF_FAIL(ApplyOperatorChain(
+          ctx_.get(), stage->operators, &batch, &scratch_chunk_, &exhausted,
+          !stage->sink->SupportsSelectionInput()));
       if (!batch.Empty()) {
         RETURN_IF_FAIL(ConsumeStageBatch(ctx_.get(), stage->sink.get(), 0,
                                          /*single_worker=*/true, batch));
@@ -643,9 +645,9 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
                 break;
               }
               bool exhausted = false;
-              if (const Status st =
-                      ApplyOperatorChain(ctx_.get(), worker_ops[worker_id],
-                                         &batch, &scratch, &exhausted);
+              if (const Status st = ApplyOperatorChain(
+                      ctx_.get(), worker_ops[worker_id], &batch, &scratch,
+                      &exhausted, !stage->sink->SupportsSelectionInput());
                   !st.ok()) {
                 fail_worker(st);
                 break;

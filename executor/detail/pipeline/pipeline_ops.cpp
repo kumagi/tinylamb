@@ -3645,9 +3645,7 @@ Status ProjectOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
       input.Size() < JitDefaultThresholdRows()) {
     RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     std::vector<ColumnVector> cols;
-    std::vector<const ColumnVector*> sources;
     cols.reserve(compiled_->bytecodes.size());
-    sources.reserve(compiled_->bytecodes.size());
     for (const std::optional<BytecodeProgram>& program : compiled_->bytecodes) {
       if (!program.has_value()) {
         return StatusError(StatusCode::kRuntimeError,
@@ -3655,12 +3653,9 @@ Status ProjectOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
       }
       ASSIGN_OR_RETURN(ColumnVector, col, program->TryEvaluateBatch(input));
       cols.push_back(std::move(col));
-      sources.push_back(&cols.back());
     }
-    output->Reserve(input.Size());
-    for (size_t r = 0; r < input.Size(); ++r) {
-      output->AppendRowFromColumns(sources, r, input.PositionAt(r));
-    }
+    output->AdoptColumns(std::move(cols), input.Size(), &input,
+                         /*populate_zone_maps=*/false);
     return Status::kSuccess;
   }
   output->Reserve(input.Size());

@@ -1910,6 +1910,35 @@ void DataChunk::AppendGatherProjectedPhysical(
   AppendGatherColsPhysical(source, selection, count, dst_cols, src_col);
 }
 
+void DataChunk::AdoptColumns(std::vector<ColumnVector> cols, size_t row_count,
+                             const DataChunk* pos_source,
+                             bool populate_zone_maps) {
+  columns_ = std::move(cols);
+  column_names_.clear();
+  zone_maps_.assign(columns_.size(), ZoneMap());
+  positions_.clear();
+  selection_.clear();
+  has_selection_ = false;
+  size_ = row_count;
+  schema_fixed_ = false;
+  rebind_on_first_row_ = false;
+  if (populate_zone_maps && row_count > 0) {
+    for (size_t c = 0; c < columns_.size(); ++c) {
+      UpdateZoneMapRange(columns_[c], 0, row_count, &zone_maps_[c]);
+    }
+  }
+  if (pos_source != nullptr && !pos_source->positions_.empty() &&
+      row_count > 0) {
+    if (pos_source->HasSelection()) {
+      AppendPositionsGather(*pos_source, pos_source->Selection().data(),
+                            std::min(row_count, pos_source->Size()));
+    } else {
+      AppendPositionsSlice(*pos_source, 0,
+                           std::min(row_count, pos_source->Size()));
+    }
+  }
+}
+
 void DataChunk::ProjectColumnsInPlace(std::span<const size_t> projected_cols) {
   const size_t src_count = columns_.size();
   const size_t dst_count = projected_cols.size();

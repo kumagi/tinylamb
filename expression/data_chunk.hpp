@@ -244,6 +244,12 @@ class DataChunk {
   void AppendGatherProjected(const DataChunk& source, const uint32_t* selection,
                              size_t count,
                              std::span<const size_t> projected_cols);
+  // Zero-copy adoption of pre-evaluated ColumnVectors (avoids row-wise
+  // transpose). Copies RowPositions only if `pos_source` carries them, and
+  // populates ZoneMaps only when requested.
+  void AdoptColumns(std::vector<ColumnVector> cols, size_t row_count,
+                    const DataChunk* pos_source = nullptr,
+                    bool populate_zone_maps = false);
   // Zero-copy in-place column subset/reorder preserving rows and selection.
   void ProjectColumnsInPlace(std::span<const size_t> projected_cols);
 

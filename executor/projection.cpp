@@ -450,18 +450,23 @@ size_t Projection::ProjectChunk(const DataChunk& input,
       cse_values.push_back(batch.MoveValue());
     }
     cse_input_batch_.Reset();
-    std::vector<const ColumnVector*> sources;
-    sources.reserve(input.ColumnCount() + cse_values.size());
+    std::vector<ColumnVector> combined;
+    combined.reserve(input.ColumnCount() + cse_values.size());
     for (size_t i = 0; i < input.ColumnCount(); ++i) {
-      sources.push_back(&input.ColumnAt(i));
+      if (input.HasSelection()) {
+        ColumnVector col(input.ColumnAt(i).Type(), input.Size());
+        col.AppendGatherFrom(input.ColumnAt(i), input.Selection().data(),
+                             input.Size());
+        combined.push_back(std::move(col));
+      } else {
+        combined.push_back(input.ColumnAt(i));
+      }
     }
-    for (const ColumnVector& value : cse_values) {
-      sources.push_back(&value);
+    for (ColumnVector& value : cse_values) {
+      combined.push_back(std::move(value));
     }
-    for (size_t row_index = 0; row_index < input.Size(); ++row_index) {
-      cse_input_batch_.AppendRowFromColumns(sources, row_index,
-                                            input.PositionAt(row_index));
-    }
+    cse_input_batch_.AdoptColumns(std::move(combined), input.Size(), &input,
+                                  /*populate_zone_maps=*/false);
     expression_input = &cse_input_batch_;
   }
   const Schema& active_schema =
@@ -563,19 +568,21 @@ size_t Projection::ProjectChunk(const DataChunk& input,
       evaluated[index].emplace(batch.MoveValue());
     }
   }
-  std::vector<const ColumnVector*> sources;
-  sources.reserve(evaluated.size());
+  bool all_evaluated = true;
   for (const auto& col : evaluated) {
     if (!col) {
-      sources.clear();
+      all_evaluated = false;
       break;
     }
-    sources.push_back(&*col);
   }
-  if (!sources.empty() || expressions_.empty()) {
-    for (size_t r = 0; r < expression_input->Size(); ++r) {
-      destination->AppendRowFromColumns(sources, r, input.PositionAt(r));
+  if (all_evaluated) {
+    std::vector<ColumnVector> out_cols;
+    out_cols.reserve(evaluated.size());
+    for (auto& col : evaluated) {
+      out_cols.push_back(std::move(*col));
     }
+    destination->AdoptColumns(std::move(out_cols), expression_input->Size(),
+                              &input, /*populate_zone_maps=*/true);
     return destination->Size();
   }
   for (size_t r = 0; r < expression_input->Size(); ++r) {

@@ -225,6 +225,9 @@ class PipelineSink {
   [[nodiscard]] virtual bool SupportsParallelConsume() const noexcept {
     return false;
   }
+  [[nodiscard]] virtual bool SupportsSelectionInput() const noexcept {
+    return false;
+  }
   [[nodiscard]] virtual Status Init(PipelineContext* ctx,
                                     size_t worker_count = 1) = 0;
   [[nodiscard]] virtual Status Consume(PipelineContext* ctx, size_t worker_id,
