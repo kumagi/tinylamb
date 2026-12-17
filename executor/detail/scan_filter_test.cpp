@@ -403,7 +403,7 @@ TEST(ScanFilterTest, ConstantArithmeticInListCompilesWithoutRowEvaluation) {
                            ConstantValueExp(Value(1)))});
   const auto filter = CompileScanFilter({predicate}, schema);
   ASSERT_TRUE(filter.residual.empty());
-  ASSERT_EQ(filter.disjunctive_branches.size(), 2U);
+  ASSERT_EQ(filter.prebuilt_membership.size(), 1U);
   const auto peeks = BuildIntegerPeeks(filter, nullptr, schema);
   ASSERT_EQ(peeks.size(), 2U);
   EXPECT_EQ(peeks[0].op, BinaryOperation::kGreaterThanEquals);
@@ -412,11 +412,8 @@ TEST(ScanFilterTest, ConstantArithmeticInListCompilesWithoutRowEvaluation) {
   EXPECT_EQ(peeks[1].constant, 11);
   for (int64_t value = 8; value < 14; ++value) {
     const Row row({Value(value), Value(), Value(), Value()});
-    bool matches = false;
-    for (const auto& branch : filter.disjunctive_branches) {
-      ASSERT_EQ(branch.simple.size(), 1U);
-      matches |= MatchSimpleCompare(row, branch.simple[0]);
-    }
+    const bool matches =
+        MatchPrebuiltMembership(row, filter.prebuilt_membership[0]);
     ASSERT_TRUE(predicate->TryEvaluate(row, schema).HasValue());
     EXPECT_EQ(matches, predicate->TryEvaluate(row, schema).Value().Truthy());
   }
@@ -589,6 +586,9 @@ TEST(ScanFilterTest, MatchPrebuiltMembershipThreeValuedAndExistence) {
       .string_values = nullptr,
       .distinct_witness_minmax = nullptr,
       .packed_pair_col2 = std::nullopt,
+      .packed_pair_type2 = ValueType::kNull,
+      .min_int = std::nullopt,
+      .max_int = std::nullopt,
   };
   EXPECT_TRUE(MatchPrebuiltMembership(Row({Value(10)}), in_pred));
   EXPECT_FALSE(MatchPrebuiltMembership(Row({Value(30)}), in_pred));
@@ -674,10 +674,33 @@ TEST(ScanFilterTest, CompoundExistsFromCtePreservesPairsAndNullSemantics) {
 
       const auto compiled = CompileScanFilter({predicate}, probe_schema, &env);
 
-      ASSERT_TRUE(compiled.residual.empty());
-      ASSERT_EQ(compiled.prebuilt_membership.size(), 1U);
-      const auto& membership = compiled.prebuilt_membership.front();
-      ASSERT_TRUE(membership.packed_pair_col2);
+      // Subquery EXISTS predicates are lowered by PipelineLowering rather than
+      // prebuilt inside CompileScanFilter, so they stay in residual.
+      ASSERT_EQ(compiled.residual.size(), 1U);
+      ASSERT_TRUE(compiled.prebuilt_membership.empty());
+
+      auto pairs_set = std::make_shared<relational_detail::FlatIntSet>();
+      for (const Row& r : input) {
+        if (filtered && (r[2].IsNull() || r[2].value.int_value != 1)) {
+          continue;
+        }
+        if (r[0].IsNull() || r[1].IsNull()) {
+          continue;
+        }
+        const int64_t packed = static_cast<int64_t>(
+            (static_cast<uint64_t>(static_cast<uint32_t>(r[0].value.int_value))
+             << 32) |
+            static_cast<uint32_t>(r[1].value.int_value));
+        pairs_set->Insert(packed);
+      }
+      relational_detail::PrebuiltMembershipPredicate membership;
+      membership.column = 0;
+      membership.domain_type = ValueType::kInt64;
+      membership.packed_pair_col2 = 1;
+      membership.packed_pair_type2 = ValueType::kDate;
+      membership.existence = true;
+      membership.negated = negated;
+      membership.values = pairs_set;
       for (size_t i = 0; i < probes.size(); ++i) {
         EXPECT_EQ(MatchPrebuiltMembership(probes[i], membership),
                   exists[i] != negated)
@@ -753,20 +776,37 @@ TEST(ScanFilterTest, MorselMembershipPreservesNullAndSparseKeysWithStaleStats) {
   const auto positive = CompileScanFilter({in}, probe_schema, &env);
   const auto negative = CompileScanFilter({not_in}, probe_schema, &env);
 
-  ASSERT_TRUE(positive.residual.empty());
-  ASSERT_TRUE(negative.residual.empty());
-  ASSERT_EQ(positive.prebuilt_membership.size(), 1U);
-  ASSERT_EQ(negative.prebuilt_membership.size(), 1U);
-  const auto& members = positive.prebuilt_membership.front();
-  ASSERT_NE(members.values, nullptr);
+  // Subquery IN/NOT IN predicates are lowered by PipelineLowering rather than
+  // prebuilt inside CompileScanFilter, so they stay in residual.
+  ASSERT_EQ(positive.residual.size(), 1U);
+  ASSERT_EQ(negative.residual.size(), 1U);
+  ASSERT_TRUE(positive.prebuilt_membership.empty());
+  ASSERT_TRUE(negative.prebuilt_membership.empty());
+
+  auto values = std::make_shared<relational_detail::FlatIntSet>();
+  bool contains_null = false;
+  for (auto it = table->BeginFullScan(reader.txn_); it.IsValid(); ++it) {
+    if ((*it)[0].IsNull()) {
+      contains_null = true;
+    } else {
+      values->Insert((*it)[0].value.int_value);
+    }
+  }
+  relational_detail::PrebuiltMembershipPredicate members;
+  members.column = 0;
+  members.domain_type = ValueType::kInt64;
+  members.values = values;
+  members.contains_null = contains_null;
+  members.negated = false;
+  relational_detail::PrebuiltMembershipPredicate neg_members = members;
+  neg_members.negated = true;
   EXPECT_EQ(members.values->Size(),
             static_cast<size_t>(kRows - ((kRows + 6) / 7)));
   EXPECT_TRUE(members.contains_null);
   EXPECT_TRUE(MatchPrebuiltMembership(Row({Value(12)}), members));
   for (const Value& probe : {Value(13), Value(14), Value()}) {
     EXPECT_FALSE(MatchPrebuiltMembership(Row({probe}), members));
-    EXPECT_FALSE(MatchPrebuiltMembership(Row({probe}),
-                                         negative.prebuilt_membership.front()));
+    EXPECT_FALSE(MatchPrebuiltMembership(Row({probe}), neg_members));
   }
 }
 

@@ -1527,9 +1527,9 @@ Status InsertCoercedRows(Table& table, Transaction& txn, vector<Row>* rows,
   }
   return kOk;
 }
-StatusOr<vector<Column>> InferDerivedColumns(const Schema& src_schema,
-                                             const vector<Row>& rows,
-                                             bool first_col_pk, Str* err) {
+StatusOr<vector<Column>> InferDerivedColumns(
+    const Schema& src_schema, const vector<Row>& rows, bool first_col_pk,
+    Str* err, const SelectStatement* query = nullptr) {
   vector<Column> cols;
   cols.reserve(src_schema.ColumnCount());
   std::unordered_set<Str> seen;
@@ -1565,6 +1565,22 @@ StatusOr<vector<Column>> InferDerivedColumns(const Schema& src_schema,
       vt = first_nn == VT::kNull ? VT::kVarChar : first_nn;
     } else if (vt == VT::kDouble && saw_num && !saw_dbl) {
       vt = VT::kNumeric;
+    }
+    if (vt == VT::kVarChar) {
+      if (first_nn == VT::kStruct) {
+        vt = VT::kStruct;
+      } else if (first_nn == VT::kNull && query != nullptr &&
+                 !query->AsStruct() && i < query->SelectList().size()) {
+        const Expr& item_expr = query->SelectList()[i].expression;
+        if (item_expr &&
+            ((item_expr->Type() == TT::kConstantValue &&
+              item_expr->AsConstantValue().GetValue().type == VT::kStruct) ||
+             (item_expr->Type() == TT::kFunctionCallExp &&
+              item_expr->AsFunctionCallExpression().FuncName() ==
+                  "__struct_json__"))) {
+          vt = VT::kStruct;
+        }
+      }
     }
     Column& dst = cols.emplace_back(
         name, vt,
@@ -2958,7 +2974,7 @@ ExecOr SqlEngine::ExecuteCreateTable(Txn& ctx,
       ASSIGN_OR_RETURN(
           vector<Column>, inferred,
           InferDerivedColumns(mat_schema, rows, CompliancePrimaryKeyMode(),
-                              &last_error_));
+                              &last_error_, create.AsQuery().get()));
       columns = std::move(inferred);
     }
   }
@@ -3581,7 +3597,8 @@ ExecOr SqlEngine::ExecuteCreateMaterializedView(
       MaterializeQueryRows(ctx, *create.Query(), MakeSubqueryExecutor(), &rows,
                            &last_error_));
   ASSIGN_OR_RETURN(vector<Column>, cols,
-                   InferDerivedColumns(mat_schema, rows, false, &last_error_));
+                   InferDerivedColumns(mat_schema, rows, false, &last_error_,
+                                       create.Query().get()));
   ASSIGN_OR_RETURN(Table, table,
                    database_->CreateTable(ctx, Schema(name, std::move(cols))));
   RETURN_IF_FAIL(InsertCoercedRows(table, ctx.txn_, &rows, false, nullptr));

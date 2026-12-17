@@ -846,6 +846,8 @@ TEST_F(SqlEngineExtraTest, TemplateCacheRetainsARecentlyUsedLocalEntry) {
     if (cold == 64) {
       // Force the template lookup even if the compiled-plan cache can serve
       // an identical execution. The shared template has already been evicted.
+      PreparedPlanCache::Instance().Clear();
+      thread_compiled_plans.clear();
       const uint64_t hits = PlanCacheStats().template_hits.load();
       ExpectQuery(hot, {Row({Value(1)})});
       EXPECT_EQ(PlanCacheStats().template_hits.load(), hits + 1);
@@ -854,6 +856,8 @@ TEST_F(SqlEngineExtraTest, TemplateCacheRetainsARecentlyUsedLocalEntry) {
     ++cold;
   }
   ASSERT_EQ(PlanCacheStats().template_fills.load(), fills_before + 66);
+  PreparedPlanCache::Instance().Clear();
+  thread_compiled_plans.clear();
   const uint64_t hits = PlanCacheStats().template_hits.load();
   ExpectQuery(hot, {Row({Value(1)})});
   EXPECT_EQ(PlanCacheStats().template_hits.load(), hits + 1);

@@ -69,6 +69,8 @@ struct PrebuiltMembershipPredicate {
   ValueType witness_type{ValueType::kNull};
   std::optional<slot_t> packed_pair_col2;
   ValueType packed_pair_type2{ValueType::kNull};
+  std::optional<int64_t> min_int;
+  std::optional<int64_t> max_int;
 };
 
 struct FilterCompileEnv {

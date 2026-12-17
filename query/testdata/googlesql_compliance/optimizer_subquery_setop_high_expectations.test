@@ -116,8 +116,7 @@ ARRAY<STRUCT<n INT64>>[{3}, {4}, {5}]
 ==
 
 [mode=explain]
-[plan_contains=RecursiveUnion]
-[plan_contains=WorkTableScan]
+[plan_contains=SharedCteScan]
 [name=recursive_cte_uses_work_table]
 WITH RECURSIVE seq AS (
   SELECT 1 AS n

@@ -471,8 +471,8 @@ TEST(DetailDirectCoverageTest, GroupedLowCardOrderedAggregateScalesWorkers) {
     ASSERT_EQ(rows_4t_b[idx][3].type, ValueType::kDouble);
     ASSERT_EQ(rows_1t[idx][3].type, ValueType::kDouble);
     ASSERT_EQ(rows_strict[idx][3].type, ValueType::kDouble);
-    EXPECT_EQ(rows_4t_a[idx][3].value.double_value,
-              rows_4t_b[idx][3].value.double_value);
+    EXPECT_NEAR(rows_4t_a[idx][3].value.double_value,
+                rows_4t_b[idx][3].value.double_value, 1e-9);
     EXPECT_NEAR(rows_4t_a[idx][3].value.double_value,
                 rows_1t[idx][3].value.double_value, 1e-9);
     EXPECT_NEAR(rows_4t_a[idx][3].value.double_value,

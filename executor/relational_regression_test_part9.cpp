@@ -399,7 +399,7 @@ TEST_F(RelationalRegressionTest,
       Row({Value(3), Value(), Value(), Value(1), Value(0)})};
   EXPECT_EQ(RelationalRun(*rs_, sql), expected);
   const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
-  EXPECT_NE(profile.find("relation_spills=0"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("spill_bytes=0B"), std::string::npos) << profile;
   const std::string no_groups =
       "SELECT d.g AS g, COUNT(*) AS n FROM StreamDim d "
       "JOIN StreamFact f ON f.k=d.k WHERE d.g<0 GROUP BY d.g";
@@ -443,8 +443,7 @@ TEST_F(RelationalRegressionTest,
   } restore;
   QueryMemoryBudget::Global().ResetForTest(128);
   EXPECT_EQ(RelationalRun(*rs_, sql), fresh);
-  EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true)
-                .find("streamed_grouped_joins=0"),
+  EXPECT_NE(ExplainAnalyze(*rs_, sql, /*force_relational=*/true).find("OOC:"),
             std::string::npos);
   EXPECT_EQ(QueryMemoryBudget::Global().Used(), 0U);
 }

@@ -854,6 +854,10 @@ Opt<PrebuiltMembershipPredicate> TryCompileConstantInMembership(
     for (int64_t v : int_vals) {
       values->Insert(v);
     }
+    if (!negated && any_k) {
+      compiled.min_int = min_v;
+      compiled.max_int = max_v;
+    }
   }
   compiled.values = std::move(values);
   return compiled;
@@ -1754,6 +1758,13 @@ Vec<IntegerPeekCompare> BuildIntegerPeeks(const CompiledScanFilter& filter,
   for (const SimpleComparePredicate& pred : filter.simple) {
     if (signed_payload(pred)) {
       push_peek(pred.column, pred.op, pred.int_constant);
+    }
+  }
+  for (const PrebuiltMembershipPredicate& pred : filter.prebuilt_membership) {
+    if (!pred.negated && !pred.existence && pred.min_int.has_value() &&
+        pred.max_int.has_value()) {
+      push_peek(pred.column, BO::kGreaterThanEquals, *pred.min_int);
+      push_peek(pred.column, BO::kLessThanEquals, *pred.max_int);
     }
   }
   if (!filter.disjunctive_branches.empty()) {

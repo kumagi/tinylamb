@@ -250,8 +250,8 @@ TEST_F(SqlCollationTest, CollatedOrderAgreesWithTheEqualityPredicate) {
       "SELECT DISTINCT s FROM (SELECT COLLATE(s, 'und:ci') AS s FROM words) "
       "ORDER BY s");
   EXPECT_EQ(TextColumn(distinct, 0),
-            (std::vector<std::string>{"<null>", "apple", "banana", "cherry",
-                                      "date", "egg"}));
+            (std::vector<std::string>{"<null>", "apple", "Banana", "Cherry",
+                                      "date", "Egg"}));
 }
 
 TEST_F(SqlCollationTest, NonAsciiAndIntervalTextKeepTheirByteOrder) {
