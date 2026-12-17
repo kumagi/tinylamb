@@ -7021,8 +7021,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   std::vector<ooc::RadixSortKeySpec> key_specs;
   key_specs.reserve(grp.partition_by.size() + grp.order_by.size());
 
-  auto resolve_fixed_key_col = [&](const Expression& expr,
-                                   size_t* out_col) -> bool {
+  bool any_varchar_key = false;
+  auto resolve_key_col = [&](const Expression& expr, size_t* out_col) -> bool {
     if (expr == nullptr || expr->Type() != TypeTag::kColumnValue) {
       return false;
     }
@@ -7032,8 +7032,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     }
     const auto col_idx = static_cast<size_t>(off);
     const ValueType vt = in_layout.TypeAt(col_idx);
-    if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
-        vt != ValueType::kDouble) {
+    if (vt == ValueType::kVarChar) {
+      if (input_schema_.GetColumn(col_idx).GetCollation() != 0) {
+        return false;
+      }
+      any_varchar_key = true;
+    } else if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
+               vt != ValueType::kDouble) {
       return false;
     }
     *out_col = col_idx;
@@ -7042,7 +7047,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
 
   for (const Expression& pe : grp.partition_by) {
     size_t col_idx = 0;
-    if (!resolve_fixed_key_col(pe, &col_idx)) {
+    if (!resolve_key_col(pe, &col_idx)) {
       return std::shared_ptr<PipelineSource>{};
     }
     key_specs.push_back(ooc::RadixSortKeySpec{
@@ -7051,7 +7056,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   const size_t part_key_count = key_specs.size();
   for (const WindowOrderTerm& ot : grp.order_by) {
     size_t col_idx = 0;
-    if (!resolve_fixed_key_col(ot.expression, &col_idx)) {
+    if (!resolve_key_col(ot.expression, &col_idx)) {
       return std::shared_ptr<PipelineSource>{};
     }
     const bool nf = ot.nulls_first.value_or(ot.ascending);
@@ -7236,32 +7241,111 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     ooc::EncodeNormalizedSortKeys(in_layout, row_ptrs, key_specs,
                                   full_key_width, norm_keys.data());
     ooc::RadixSortRowIndices(norm_keys.data(), n, full_key_width, &order);
+    if (any_varchar_key && n > 1) {
+      // Exact tie-breaking for colliding 12-byte VARCHAR key prefixes.
+      auto cmp_varchar_exact = [&](uint32_t ia, uint32_t ib) noexcept -> bool {
+        const uint8_t* ra = row_ptrs[ia];
+        const uint8_t* rb = row_ptrs[ib];
+        for (const ooc::RadixSortKeySpec& ks : key_specs) {
+          if (in_layout.TypeAt(ks.col_idx) != ValueType::kVarChar) {
+            continue;
+          }
+          const bool na = ooc::TupleRowLayout::IsNullBit(ra, ks.col_idx);
+          const bool nb = ooc::TupleRowLayout::IsNullBit(rb, ks.col_idx);
+          if (na != nb) {
+            return ks.nulls_first ? na : nb;
+          }
+          if (na) {
+            continue;
+          }
+          const size_t off = in_layout.OffsetAt(ks.col_idx);
+          StringSlice sa, sb;
+          std::memcpy(&sa, ra + off, sizeof(StringSlice));
+          std::memcpy(&sb, rb + off, sizeof(StringSlice));
+          const int c = sa.View().compare(sb.View());
+          if (c != 0) {
+            return ks.ascending ? (c < 0) : (c > 0);
+          }
+        }
+        return false;
+      };
+      size_t run_lo = 0;
+      while (run_lo + 1 < n) {
+        size_t run_hi = run_lo + 1;
+        while (
+            run_hi < n &&
+            std::memcmp(norm_keys.data() +
+                            static_cast<size_t>(order[run_lo]) * full_key_width,
+                        norm_keys.data() +
+                            static_cast<size_t>(order[run_hi]) * full_key_width,
+                        full_key_width) == 0) {
+          ++run_hi;
+        }
+        if (run_hi - run_lo > 1) {
+          std::stable_sort(order.begin() + static_cast<ptrdiff_t>(run_lo),
+                           order.begin() + static_cast<ptrdiff_t>(run_hi),
+                           cmp_varchar_exact);
+        }
+        run_lo = run_hi;
+      }
+    }
   } else {
     order.resize(n);
     std::iota(order.begin(), order.end(), uint32_t{0});
   }
 
+  auto varchar_range_equal = [&](size_t a, size_t b, size_t k_lo,
+                                 size_t k_hi) noexcept -> bool {
+    const uint8_t* ra = row_ptrs[order[a]];
+    const uint8_t* rb = row_ptrs[order[b]];
+    for (size_t k = k_lo; k < k_hi; ++k) {
+      const size_t col_idx = key_specs[k].col_idx;
+      if (in_layout.TypeAt(col_idx) != ValueType::kVarChar) {
+        continue;
+      }
+      const bool na = ooc::TupleRowLayout::IsNullBit(ra, col_idx);
+      const bool nb = ooc::TupleRowLayout::IsNullBit(rb, col_idx);
+      if (na != nb) {
+        return false;
+      }
+      if (!na) {
+        const size_t off = in_layout.OffsetAt(col_idx);
+        StringSlice sa, sb;
+        std::memcpy(&sa, ra + off, sizeof(StringSlice));
+        std::memcpy(&sb, rb + off, sizeof(StringSlice));
+        if (sa.View() != sb.View()) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
   auto same_partition = [&](size_t a, size_t b) noexcept -> bool {
     if (part_key_width == 0) {
       return true;
     }
-    return std::memcmp(norm_keys.data() +
-                           static_cast<size_t>(order[a]) * full_key_width,
-                       norm_keys.data() +
-                           static_cast<size_t>(order[b]) * full_key_width,
-                       part_key_width) == 0;
+    if (std::memcmp(
+            norm_keys.data() + static_cast<size_t>(order[a]) * full_key_width,
+            norm_keys.data() + static_cast<size_t>(order[b]) * full_key_width,
+            part_key_width) != 0) {
+      return false;
+    }
+    return !any_varchar_key || varchar_range_equal(a, b, 0, part_key_count);
   };
   auto same_peer = [&](size_t a, size_t b) noexcept -> bool {
     if (full_key_width == part_key_width) {
       return true;
     }
-    return std::memcmp(norm_keys.data() +
-                           static_cast<size_t>(order[a]) * full_key_width +
-                           part_key_width,
-                       norm_keys.data() +
-                           static_cast<size_t>(order[b]) * full_key_width +
-                           part_key_width,
-                       full_key_width - part_key_width) == 0;
+    if (std::memcmp(
+            norm_keys.data() + static_cast<size_t>(order[a]) * full_key_width +
+                part_key_width,
+            norm_keys.data() + static_cast<size_t>(order[b]) * full_key_width +
+                part_key_width,
+            full_key_width - part_key_width) != 0) {
+      return false;
+    }
+    return !any_varchar_key ||
+           varchar_range_equal(a, b, part_key_count, key_specs.size());
   };
 
   struct OutBuffer {
