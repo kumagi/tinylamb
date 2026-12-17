@@ -377,6 +377,24 @@ StatusOr<SelectPtr> ExpandGroupingSetsWithWindowsImpl(
 
   const GroupingSetKeyTexts key_texts(sets);
   // Snapshot before mutating *stmt.
+  if (sets.size() > 1 && stmt->Sources().size() == 1 &&
+      stmt->Sources()[0].query != nullptr && !stmt->Sources()[0].is_lateral &&
+      !stmt->Sources()[0].sample && stmt->Sources()[0].using_columns.empty() &&
+      !stmt->Sources()[0].from_nested_join) {
+    string cte_name = "__tinylamb_gset_src";
+    size_t suffix = 1;
+    while (stmt->WithQueries().contains(cte_name)) {
+      cte_name = "__tinylamb_gset_src_" + std::to_string(suffix++);
+    }
+    SelectSource lifted_src = stmt->Sources()[0];
+    SelectPtr derived = std::move(lifted_src.query);
+    if (lifted_src.alias.empty()) {
+      lifted_src.alias = cte_name;
+    }
+    lifted_src.table = cte_name;
+    stmt->AddWithQuery(cte_name, std::move(derived));
+    stmt->SetSources({std::move(lifted_src)});
+  }
   const SelectStatement
       base =  // NOLINT(performance-unnecessary-copy-initialization)
       *stmt;
@@ -1134,6 +1152,24 @@ StatusOr<SelectPtr> ExpandGroupingSets(SelectPtr stmt,
     RETURN_IF_FAIL(RewriteGroupingSetBranchStmt(
         *stmt, stmt->SelectList(), sets, key_texts, sets.front(), nullptr));
     return stmt;
+  }
+  if (sets.size() > 1 && stmt->Sources().size() == 1 &&
+      stmt->Sources()[0].query != nullptr && !stmt->Sources()[0].is_lateral &&
+      !stmt->Sources()[0].sample && stmt->Sources()[0].using_columns.empty() &&
+      !stmt->Sources()[0].from_nested_join) {
+    string cte_name = "__tinylamb_gset_src";
+    size_t suffix = 1;
+    while (stmt->WithQueries().contains(cte_name)) {
+      cte_name = "__tinylamb_gset_src_" + std::to_string(suffix++);
+    }
+    SelectSource lifted_src = stmt->Sources()[0];
+    SelectPtr derived = std::move(lifted_src.query);
+    if (lifted_src.alias.empty()) {
+      lifted_src.alias = cte_name;
+    }
+    lifted_src.table = cte_name;
+    stmt->AddWithQuery(cte_name, std::move(derived));
+    stmt->SetSources({std::move(lifted_src)});
   }
   const SelectStatement
       base =  // NOLINT(performance-unnecessary-copy-initialization)

@@ -3379,7 +3379,8 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
         ordered_names.push_back(wn);
       }
     }
-    for (const string& wn : ordered_names) {
+    for (size_t wi = 0; wi < ordered_names.size(); ++wi) {
+      const string& wn = ordered_names[wi];
       if (preplanned_ctes.contains(wn)) {
         continue;
       }
@@ -3387,13 +3388,22 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       if (!body || select.IsRecursiveWith(wn)) {
         continue;
       }
+      auto body_copy = make_unique<SelStmt>(*body);
+      if (!body_copy->UnionAll().empty() && body_copy->WithQueries().empty()) {
+        for (size_t pi = 0; pi < wi; ++pi) {
+          const string& prev = ordered_names[pi];
+          if (auto pit = select.WithQueries().find(prev);
+              pit != select.WithQueries().end() && pit->second) {
+            body_copy->AddWithQuery(prev, pit->second);
+          }
+        }
+      }
       SqlEngine cte_engine(*database_);
       cte_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
       cte_engine.inherited_shared_ctes_ = preplanned_ctes;
       cte_engine.inherited_cte_scalars_ = shared_cte_scalars;
       Plan cte_plan;
-      if (cte_engine
-              .BuildSelectPlan(ctx, make_unique<SelStmt>(*body), &cte_plan)
+      if (cte_engine.BuildSelectPlan(ctx, std::move(body_copy), &cte_plan)
               .ok() &&
           cte_plan && cte_plan->GetSchema().ColumnCount() > 0) {
         preplanned_ctes[wn] = std::move(cte_plan);
@@ -6750,6 +6760,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           return kv.second && HasSetOps(*kv.second);
         });
     const bool all_small_refs = rg::all_of(total_refs, [&](const auto& kv) {
+      if (inherited_shared_ctes_.contains(kv.first)) {
+        return false;
+      }
       const auto it = sel.WithQueries().find(kv.first);
       if (it == sel.WithQueries().end() || !it->second) {
         return false;
@@ -6761,7 +6774,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           rg::any_of(cte.Sources(),
                      [](const SelSrc& s) { return s.query != nullptr; });
       if (outer_has_setops) {
-        return kv.second <= 4;
+        return !cte_has_setops && kv.second <= 4;
       }
       if (cte_is_grouped_or_agg) {
         return kv.second <= (any_setop ? 4U : (has_where_subquery ? 2U : 1U));
@@ -6916,8 +6929,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   (void)MergeCompatibleUnionBranches(&sel, ctx);
   const bool setop_with_ok =
       sel.WithQueries().empty() ||
-      (!force_relational_fallback_ && derived_plan_out == nullptr &&
-       !for_update && !has_table_sample &&
+      (!force_relational_fallback_ && !for_update && !has_table_sample &&
        rg::all_of(sel.WithQueries(), [&](const auto& kv) {
          return kv.second && !sel.IsRecursiveWith(kv.first);
        }));
@@ -6998,9 +7010,22 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         if (!t) {
           return Status::kNotImplemented;
         }
+        auto t_copy = make_unique<SelStmt>(*t);
+        if (!sel.WithQueries().empty() && t_copy->WithQueries().empty()) {
+          for (const string& wn : sel.WithQueryOrder()) {
+            if (auto wit = sel.WithQueries().find(wn);
+                wit != sel.WithQueries().end() && wit->second) {
+              t_copy->AddWithQuery(wn, wit->second);
+            }
+          }
+          for (const auto& [wn, body] : sel.WithQueries()) {
+            if (body && !t_copy->WithQueries().contains(wn)) {
+              t_copy->AddWithQuery(wn, body);
+            }
+          }
+        }
         Plan bp;
-        StatusOr<Executor> st =
-            ExecuteSelectImpl(ctx, make_unique<SelStmt>(*t), &bp);
+        StatusOr<Executor> st = ExecuteSelectImpl(ctx, std::move(t_copy), &bp);
         if (!st.HasValue() || !bp) {
           return Status::kNotImplemented;
         }

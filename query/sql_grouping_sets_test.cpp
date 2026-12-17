@@ -549,39 +549,30 @@ TEST_F(SqlGroupingSetsTest, CteBodyExecutesOncePerGroupingSetExpansion) {
   SqlEngine engine(*database_);
   StatusOr<Executor> prepared = engine.Prepare(
       *context_,
+      "EXPLAIN ANALYZE "
       "WITH c AS (SELECT a, x FROM g UNION ALL SELECT NULL, x FROM g "
       "WHERE x > 100) "
       "SELECT a, SUM(x) AS s FROM c GROUP BY ROLLUP(a) ORDER BY a NULLS LAST");
   ASSERT_TRUE(prepared.HasValue()) << engine.LastError();
+  std::string dumped;
   Row result;
-  ASSERT_TRUE(prepared.Value()->Next(&result, nullptr));
   while (prepared.Value()->Next(&result, nullptr)) {
+    if (!result.values_.empty() && result[0].type == ValueType::kVarChar) {
+      dumped += result[0].AsString();
+      dumped.push_back('\n');
+    }
   }
-  // A mid-stream failure also ends Next() with false; without this check a
-  // truncated result would pass the scan_rows assertions below.
   EXPECT_EQ(prepared.Value()->GetStatus(), Status::kSuccess);
-  std::ostringstream profile;
-  prepared.Value()->Dump(profile, 0);
-  // One CTE body pass scans g twice (4 rows per scan). Re-execution per
-  // grouping-set branch would multiply this by the branch count.
-  const std::string dumped = profile.str();
-  const size_t scan_rows = [&dumped]() -> size_t {
-    const std::string key = "scan_rows=";
-    const size_t at = dumped.find(key);
-    if (at == std::string::npos) {
-      return 0;
-    }
-    const std::string tail = dumped.substr(at + key.size());
-    size_t used = 0;
-    try {
-      const unsigned long long parsed = std::stoull(tail, &used);
-      return used == 0 ? 0 : static_cast<size_t>(parsed);
-    } catch (const std::exception&) {
-      return 0;
-    }
-  }();
-  EXPECT_GT(scan_rows, 0U) << dumped;
-  EXPECT_LE(scan_rows, 8U) << dumped;
+  // The CTE body must materialize once via SharedCteMaterialize and be shared
+  // across every ROLLUP branch rather than re-executed per branch.
+  size_t materialize_count = 0;
+  for (size_t pos = 0;
+       (pos = dumped.find("(SharedCteMaterialize)", pos)) != std::string::npos;
+       pos += std::string_view("(SharedCteMaterialize)").size()) {
+    ++materialize_count;
+  }
+  EXPECT_EQ(materialize_count, 1U) << dumped;
+  EXPECT_NE(dumped.find("legacy_source_ms=0"), std::string::npos) << dumped;
 }
 
 }  // namespace tinylamb
