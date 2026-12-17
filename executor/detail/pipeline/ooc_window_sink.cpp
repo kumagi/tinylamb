@@ -6967,7 +6967,7 @@ void OocWindowSink::MaterializeTuplesToRows() {
     return;
   }
   const size_t total = in_mem_tuples_->RowCount();
-  in_mem_rows_.reserve(in_mem_rows_.size() + total);
+  ReserveGeometric(in_mem_rows_, total);
   DataChunk chunk;
   for (size_t b = 0; b < in_mem_tuples_->BlockCount(); ++b) {
     in_mem_tuples_->ScatterBlockToChunk(b, &chunk);
@@ -6992,6 +6992,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     }
     in_mem_tuples_.reset();
     grant_cache_.reset();
+    consumer_guard_.reset();
     *handled = true;
     auto empty_col = std::make_shared<ooc::TupleDataCollection>(out_layout);
     return std::make_shared<TupleCollectionSource>(std::move(empty_col),
@@ -7004,6 +7005,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
         std::make_shared<ooc::TupleDataCollection>(std::move(*in_mem_tuples_));
     in_mem_tuples_.reset();
     grant_cache_.reset();
+    consumer_guard_.reset();
     *handled = true;
     return std::make_shared<TupleCollectionSource>(std::move(col), "Window");
   }
@@ -7618,6 +7620,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   runtime_partitions_->store(part_count, std::memory_order_relaxed);
   in_mem_tuples_.reset();
   grant_cache_.reset();
+  consumer_guard_.reset();
   *handled = true;
   return std::make_shared<TupleCollectionSource>(std::move(out_col), "Window");
 }
