@@ -62,7 +62,8 @@ TEST_F(RelationalRegressionTest, TypedAggregateUsesResolvedOrderNodes) {
           " FROM AggTable GROUP BY k ORDER BY COUNT(*) " +
           (descending ? "DESC" : "ASC") + ", k LIMIT 3 OFFSET 2";
       EXPECT_EQ(RelationalRun(*rs_, sql), expected) << sql;
-      const std::string profile = ExplainAnalyze(*rs_, sql);
+      const std::string profile =
+          ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
       EXPECT_NE(profile.find("Aggregate"), std::string::npos) << profile;
       EXPECT_NE(profile.find("legacy_source_ms=0"), std::string::npos)
           << profile;
@@ -789,7 +790,8 @@ TEST_F(RelationalRegressionTest, SharedGroupedCteResolvesQualifiedGroupKeys) {
     SELECT SUM(x.n+y.n) FROM c x,c y WHERE x.key=1 AND y.key=2
   )sql";
   EXPECT_EQ(RelationalRun(*rs_, sql), std::vector<Row>({Row({Value(40)})}));
-  const std::string profile = ExplainAnalyze(*rs_, sql);
+  const std::string profile =
+      ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
   const std::string field = "aggregate_input_rows=";
   const auto at = profile.find(field);
   ASSERT_NE(at, std::string::npos) << profile;

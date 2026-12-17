@@ -56,7 +56,6 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_REUSABLE_TYPED_AGG` | Pre-change gate: shared-table statements on the generic stream loop. |
 | `TINYLAMB_DISABLE_CHUNK_COPY_APPEND` | Chunk copy-append scan path. |
 | `TINYLAMB_DISABLE_FINISH_PARALLEL_FILTER` | Worker-side filter in the grouped-aggregate finish phase. |
-| `TINYLAMB_DISABLE_PARALLEL_EXPRESSION_KEYS` | Bytecode-computed GROUP BY keys / aggregate args in the parallel grouped fold (plain columns only when set). |
 | `TINYLAMB_DISABLE_PARALLEL_COUNT_DISTINCT` | Parallel COUNT(DISTINCT) build. |
 | `TINYLAMB_DISABLE_FLAT_GROUP_MAP` | Flat open-addressing int64 group map (subquery runtime); falls back to `unordered_map`. |
 | `TINYLAMB_DISABLE_AGG_COLUMN_PEEK` | Integer peek compares inside aggregation input. |
@@ -246,7 +245,6 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_HAVING_FOLD` | Disable HAVING folding in relational aggregation. |
 | `TINYLAMB_DISABLE_PARALLEL_FUSED_EMIT` | Disable parallel fused-join emit for raw count/sum fusion. |
 | `TINYLAMB_DISABLE_GROUP_OUTPUT_PUSH` | Any set value disables direct grouped-output batches into numeric hash-build/probe consumers. A/B switch for the bounded grouped-result transfer path; ordinary relational execution and spilling remain available. |
-| `TINYLAMB_DISABLE_PARALLEL_BRANCHES` | Presence-based A/B hatch: disable parallel UNION/branch execution in `executor/relational.cpp`. |
 | `TINYLAMB_DISABLE_CHUNKED_PGWIRE` | Presence-based A/B hatch: disable chunked columnar-to-pgwire `DataRow` encoding in `server/postgres_server.cpp` (`PullSelectWireChunk`) and fall back to row-by-row `DataRow(const Row&)`. |
 | `TINYLAMB_DISABLE_COMPOSITE_SEMIJOIN` | Presence-based A/B hatch: disable composite-key semi-join fast path in `executor/detail/build_input.cpp`. |
 | `TINYLAMB_DISABLE_DIRECTION_BUCKETS` | Presence-based A/B hatch: disable direction-bucket optimization in relational execution. |

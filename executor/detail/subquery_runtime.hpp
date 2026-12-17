@@ -249,7 +249,6 @@ struct ExecutionRuntime {
   size_t partitioned_aggregate_merges{0}, partitioned_numeric_aggregations{0};
   size_t dictionary_aggregations{0}, dictionary_summary_aggregations{0};
   size_t dictionary_aggregate_rows{0}, partitioned_dictionary_aggregations{0};
-  size_t typed_parallel_aggregations{0}, grouped_join_fusions{0};
   size_t pushed_group_rows{0}, pushed_group_joins{0};
   size_t transfer_seed_rows{0}, transfer_scan_tested{0};
   size_t transfer_scan_rejected{0}, streamed_grouped_joins{0};

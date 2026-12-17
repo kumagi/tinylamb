@@ -56,7 +56,7 @@ TEST_FILE_RE = re.compile(r"_test(?:_part\d+)?\.cpp$")
 DEFAULT_BASELINE: dict[str, int] = {
     "executor/relational_derived.cpp": 894,
     "executor/relational_factory.cpp": 744,
-    "executor/relational_projection.cpp": 3205,
+    "executor/relational_projection.cpp": 2889,
     "executor/relational_set_ops.cpp": 466,
 }
 

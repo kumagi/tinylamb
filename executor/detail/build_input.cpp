@@ -1447,113 +1447,6 @@ StatusOr<OptRel> TryBuildLateralInput(Txn& ctx, const Stmt& stmt,
   return OptRel(std::move(res));
 }
 
-StatusOr<OptRel> TryEarlyFilterCte(Txn& ctx, const Stmt& stmt, const Src& src,
-                                   const RelationPtr& cte, const Scope* outer,
-                                   const CteMap& ctes,
-                                   bool ignore_projection_star) {
-  if (cte->using_columns != nullptr) {
-    return OptRel{};
-  }
-  const Str& qual = SourceQual(src);
-  const Schema view = QualifySchema(cte->schema, qual);
-  ExprVec early;
-  for (const auto& pred : SplitConjuncts(stmt.WhereClause())) {
-    const auto cols = pred->TouchedColumns();
-    if (!cols.empty() &&
-        rg::all_of(
-            cols,
-            [&](const CN& c) { return IdentifierEquals(c.schema, qual); }) &&
-        IsNonThrowingScanComparison(pred, view)) {
-      early.push_back(pred);
-    }
-  }
-  const SlotVec kept = RequiredColumns(stmt, view, ignore_projection_star);
-  bool copy_full = kept.size() == view.ColumnCount();
-  for (size_t k = 0; k < kept.size() && copy_full; ++k) {
-    copy_full = kept[k] == static_cast<slot_t>(k);
-  }
-  if (early.empty() && (cte->HasSpill() || (kept.size() >= view.ColumnCount() &&
-                                            (cte->HasSharedRowsOnly() ||
-                                             cte->rows.size() < 16384)))) {
-    return OptRel{};
-  }
-  RETURN_IF_FAIL(cte->GetStatus());
-  Relation out(ctx.execution_runtime());
-  out.schema = ProjectSchema(view, kept);
-  const FilterCompileEnv env{.context = &ctx,
-                             .outer = outer,
-                             .ctes = &ctes,
-                             .input_rows = cte->TotalRows()};
-  const auto filter = CompileScanFilter(early, view, &env);
-  const auto append_proj = [&](Relation& dst, const Row& row) {
-    if (copy_full) {
-      dst.AddRow(row);
-      return;
-    }
-    Vec<Value> vals;
-    vals.reserve(kept.size());
-    for (const slot_t c : kept) {
-      vals.push_back(row[c]);
-    }
-    dst.AddRow(Row(std::move(vals)));
-  };
-  const bool no_filter = early.empty() && !filter.compile_decided_reject;
-  const std::span<const Row> cte_rows = cte->InMemoryRows();
-  const size_t nw = !cte->HasSpill() && !filter.needs_unsigned_tagging &&
-                            filter.simple.size() == early.size()
-                        ? ParallelWorkerCount(cte_rows.size() / 4096)
-                        : 1;
-  if (nw > 1) {
-    Vec<ER> rts(nw);
-    Vec<Relation> shards(nw);
-    RETURN_IF_FAIL(RunParallelTasks(nw, [&](size_t w) {
-      shards[w].set_runtime(&rts[w]);
-      if (filter.compile_decided_reject) {
-        return;
-      }
-      const size_t begin = cte_rows.size() * w / nw;
-      const size_t end = cte_rows.size() * (w + 1) / nw;
-      if (no_filter) {
-        shards[w].rows.reserve(end - begin);
-      }
-      for (size_t r = begin; r < end; ++r) {
-        if (no_filter || rg::all_of(filter.simple, [&](const auto& p) {
-              return MatchSimpleCompare(cte_rows[r], p);
-            })) {
-          append_proj(shards[w], cte_rows[r]);
-        }
-      }
-      shards[w].uniform_cell_types =
-          cte->uniform_cell_types && !shards[w].HasSpill();
-    }));
-    if (out.runtime() != nullptr) {
-      for (const auto& rt : rts) {
-        out.runtime()->relation_spills += rt.relation_spills;
-      }
-    }
-    RETURN_IF_FAIL(Relation::MergeShardsInto(shards, &out));
-  } else {
-    if (no_filter && !cte->HasSpill()) {
-      out.rows.reserve(cte_rows.size());
-    }
-    Status err{Status::kSuccess};
-    ColumnLookupCache lookup;
-    RETURN_IF_FAIL(cte->ForEachRow([&](const Row& row) {
-      if (err.ok() &&
-          MatchScanFilter(row, view, filter, outer, ctx, ctes, &err, &lookup)) {
-        append_proj(out, row);
-      }
-    }));
-    RETURN_IF_FAIL(err);
-  }
-  if (!cte->HasSpill() && cte->uniform_cell_types && !out.HasSpill()) {
-    out.uniform_cell_types = true;
-  }
-  RETURN_IF_FAIL(out.FinishSpill());
-  RETURN_IF_FAIL(out.GetStatus());
-  return OptRel(std::move(out));
-}
-
 Schema PromoteUniqueTableColumns(const Txn& ctx, const Table& table,
                                  Schema base) {
   if (ctx.txn_.HasAnyPageVersionChains()) {
@@ -1736,18 +1629,6 @@ StatusOr<Relation> BuildInput(Txn& context, const Stmt& statement,
     const Src& src = srcs[i];
     base_sources[i] = IsBaseSource(src, ctes);
     if (!base_sources[i]) {
-      const auto cte = ctes.find(src.table);
-      if (pure_inner_join && outer == nullptr && !src.query && !src.unnest &&
-          !src.sample && cte != ctes.end()) {
-        ASSIGN_OR_RETURN(
-            OptRel, early_cte,
-            TryEarlyFilterCte(context, statement, src, cte->second, outer, ctes,
-                              ignore_projection_star));
-        if (early_cte.has_value()) {
-          relations[i] = std::move(*early_cte);
-          continue;
-        }
-      }
       const Stmt* derived = src.query.get();
       Src loading = src;
       if (pure_inner_join && outer == nullptr && derived != nullptr) {

@@ -119,12 +119,6 @@ bool IsParamSlot(const Expr& e) {
 bool IsStarCol(const Expr& e) {
   return IsType(e, TT::kColumnValue) && ColName(e).name == "*";
 }
-bool IsSignedIntOrDate(const Column& c) {
-  return c.Type() == VT::kDate || (c.Type() == VT::kInt64 && !c.IsUnsigned());
-}
-bool IsSignedIntOrDateVal(const Value& v, VT t) {
-  return !v.IsNull() && v.type == t && !v.IsUnsigned();
-}
 bool IsFixedNumeric(const Value& v) {
   return v.IsNull() || OneOf(v.type, VT::kInt64, VT::kDate, VT::kDouble);
 }
@@ -881,58 +875,6 @@ void AppendNewGroup(Vec<GroupState>& groups, AggStates& states,
   groups.push_back(std::move(g));
 }
 
-void AdoptGroup(GroupState& src_g, AggStates& src_s, size_t nagg,
-                Vec<GroupState>& dst_g, AggStates& dst_s) {
-  const size_t src_off = src_g.accumulator_offset;
-  src_g.accumulator_offset = dst_s.size();
-  for (size_t i = 0; i < nagg; ++i) {
-    dst_s.push_back(std::move(src_s[src_off + i]));
-  }
-  dst_g.push_back(std::move(src_g));
-}
-
-struct GroupTable {
-  GroupKeyMap offsets;
-  FlatIntKeyMap<size_t> int_offsets;
-  Vec<GroupState> groups;
-  AggStates states;
-  size_t input_rows{0};
-  size_t updates{0};
-};
-
-Status AdoptOrMerge(GroupTable& src, size_t gi, size_t nagg, const Row* key,
-                    slot_t int_slot, GroupTable& dst,
-                    size_t* inserted_idx = nullptr) {
-  GroupState& sg = src.groups[gi];
-  bool inserted = false;
-  size_t target = 0;
-  if (key == nullptr) {
-    size_t* slot = dst.int_offsets.TryEmplace(
-        sg.representative[int_slot].value.int_value, &inserted);
-    if (inserted) {
-      *slot = dst.groups.size();
-    }
-    target = *slot;
-  } else {
-    auto [it, fresh] = dst.offsets.emplace(*key, dst.groups.size());
-    inserted = fresh;
-    target = it->second;
-  }
-  if (inserted) {
-    if (inserted_idx != nullptr) {
-      *inserted_idx = target;
-    }
-    AdoptGroup(sg, src.states, nagg, dst.groups, dst.states);
-    return Status::kSuccess;
-  }
-  const size_t dst_off = dst.groups[target].accumulator_offset;
-  for (size_t i = 0; i < nagg; ++i) {
-    RETURN_IF_FAIL(
-        dst.states[dst_off + i].Merge(src.states[sg.accumulator_offset + i]));
-  }
-  return Status::kSuccess;
-}
-
 bool IsBetterRepresentative(const Row& cand_row, const Row& curr_row,
                             std::span<const slot_t> slots) {
   for (slot_t slot : slots) {
@@ -969,254 +911,6 @@ Status PartitionIntoSpills(Src& src, size_t count, uint64_t salt,
     RETURN_IF_FAIL(part.FinishWriting());
   }
   return Status::kSuccess;
-}
-
-// Parallel grouped fold over resident inputs using plain columns or compiled
-// bytecode (no TryEvaluate on worker threads), then partitioned or serial
-// merge in worker order so floating-point association and encounter order hold.
-StatusOr<bool> TryParallelGroupBy(ER* rt, const Stmt& stmt,
-                                  const Relation& input, const AggList& aggs,
-                                  const AggShapes& shapes,
-                                  Vec<GroupState>& groups,
-                                  AggStates& aggregate_states) {
-  const size_t total_rows = input.TotalRows();
-  if (input.HasSpill() || total_rows < kParallelGroupMinRows) {
-    return false;
-  }
-  struct BoundVal {
-    OptSlot col;
-    BytecodeProgram prog;
-    bool count_star{false};
-  };
-  const bool expr_disabled =
-      platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_EXPRESSION_KEYS");
-  const auto bind = [&](const Expr& e, BoundVal* out) {
-    if (IsType(e, TT::kColumnValue)) {
-      out->col = LocalColumnOffset(input.schema, ColName(e));
-      return out->col.has_value();
-    }
-    if (expr_disabled || !BytecodeEnabled()) {
-      return false;
-    }
-    auto compiled = BytecodeCompiler::CompileRowCached(
-        e, input.schema, BytecodeCompiler::Context::kValue);
-    if (!compiled || compiled->ResultType() == VT::kNull) {
-      return false;
-    }
-    out->prog = std::move(*compiled);
-    return true;
-  };
-  Vec<BoundVal> keys(stmt.GroupBy().size());
-  for (size_t i = 0; i < keys.size(); ++i) {
-    if (!bind(stmt.GroupBy()[i], &keys[i])) {
-      return false;
-    }
-  }
-  const size_t nagg = aggs.size();
-  Vec<BoundVal> children(nagg);
-  for (size_t i = 0; i < nagg; ++i) {
-    const AggExpr* a = aggs[i];
-    if (!AggAcc(a, &input.schema).CanMerge() || a->WhereFilter()) {
-      return false;
-    }
-    if (IsCountStar(*a)) {
-      children[i].count_star = true;
-      continue;
-    }
-    const bool dist_cnt =
-        a->Distinct() && a->GetType() == AggregationType::kCount;
-    if (!a->Child() || a->NeedsGroupContext() || (a->Distinct() && !dist_cnt) ||
-        !bind(a->Child(), &children[i])) {
-      return false;
-    }
-  }
-  const size_t workers = ParallelWorkerCount((total_rows / 8192) + 1);
-  if (workers <= 1) {
-    return false;
-  }
-  const OptSlot k0 = keys.size() == 1 ? keys[0].col : nullopt;
-  const bool single_int =
-      k0.has_value() && IsSignedIntOrDate(input.schema.GetColumn(*k0));
-  const slot_t int_slot = single_int ? k0.value_or(0) : 0;
-  const VT int_type =
-      single_int ? input.schema.GetColumn(int_slot).Type() : VT::kNull;
-  Vec<GroupTable> locals(workers);
-  constexpr size_t kChunkRows = 8192;
-  const size_t chunk_count = (total_rows + kChunkRows - 1) / kChunkRows;
-  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
-  RETURN_IF_FAIL(RunParallelStatus(workers, [&](size_t w) -> Status {
-    Transaction::ScopedThreadStatementDeadline guard(deadline_ns);
-    GroupTable& loc = locals[w];
-    try {
-      Vec<Value> key_vals;
-      key_vals.reserve(keys.size());
-      const auto process = [&](const Row& row) -> Status {
-        RETURN_IF_FAIL(CheckTimeout(loc.input_rows));
-        size_t gi = 0;
-        bool inserted = false;
-        if (single_int && IsSignedIntOrDateVal(row[int_slot], int_type)) {
-          size_t* slot = loc.int_offsets.TryEmplace(
-              row[int_slot].value.int_value, &inserted);
-          if (inserted) {
-            *slot = loc.groups.size();
-          }
-          gi = *slot;
-        } else {
-          key_vals.clear();
-          for (const BoundVal& kv : keys) {
-            if (kv.col) {
-              key_vals.push_back(CanonicalDistinctValue(row[*kv.col]));
-            } else {
-              ASSIGN_OR_RETURN(Value, v, TryEvaluateRowAuto(kv.prog, row));
-              key_vals.push_back(CanonicalDistinctValue(v));
-            }
-          }
-          Row key(std::move(key_vals));
-          key_vals.clear();
-          auto [it, fresh] =
-              loc.offsets.emplace(std::move(key), loc.groups.size());
-          inserted = fresh;
-          gi = it->second;
-        }
-        if (inserted) {
-          AppendNewGroup(loc.groups, loc.states, aggs, shapes, &row);
-        }
-        const size_t off = loc.groups[gi].accumulator_offset;
-        for (size_t i = 0; i < nagg; ++i) {
-          AggAcc& acc = loc.states[off + i];
-          if (children[i].count_star) {
-            RETURN_IF_FAIL(acc.Add(Value(1)));
-          } else if (children[i].col) {
-            RETURN_IF_FAIL(acc.Add(row[*children[i].col]));
-          } else {
-            ASSIGN_OR_RETURN(Value, v,
-                             TryEvaluateRowAuto(children[i].prog, row));
-            RETURN_IF_FAIL(acc.Add(v));
-          }
-        }
-        ++loc.input_rows;
-        loc.updates += nagg;
-        return Status::kSuccess;
-      };
-      const std::span<const Row> in_rows = input.InMemoryRows();
-      for (size_t c = w; c < chunk_count; c += workers) {
-        const size_t end = std::min(total_rows, (c + 1) * kChunkRows);
-        for (size_t ri = c * kChunkRows; ri < end; ++ri) {
-          RETURN_IF_FAIL(process(in_rows[ri]));
-        }
-      }
-      return Status::kSuccess;
-    } catch (...) {
-      return StatusFromCurrentException("parallel group by worker");
-    }
-  }));
-  size_t total_wg = 0;
-  for (const GroupTable& loc : locals) {
-    total_wg += loc.groups.size();
-    if (rt != nullptr) {
-      rt->aggregate_input_rows += loc.input_rows;
-      rt->aggregate_updates += loc.updates;
-    }
-  }
-  const auto for_each_entry = [&](const GroupTable& loc, auto&& fn) -> Status {
-    if (single_int) {
-      for (size_t g = 0; g < loc.groups.size(); ++g) {
-        if (IsSignedIntOrDateVal(loc.groups[g].representative[int_slot],
-                                 int_type)) {
-          RETURN_IF_FAIL(fn(g, nullptr));
-        }
-      }
-    }
-    for (const auto& [key, g] : loc.offsets) {
-      RETURN_IF_FAIL(fn(g, &key));
-    }
-    return Status::kSuccess;
-  };
-  const size_t merge_workers =
-      std::min(workers, ParallelWorkerCount(total_wg / 4096));
-  const size_t per_group =
-      192 + (nagg * sizeof(AggAcc)) + (keys.size() * sizeof(Value) * 2);
-  const bool fits = total_wg <= (SIZE_MAX - input.charged_bytes_) / per_group;
-  auto merge_charge =
-      !platform::EnvTruthy("TINYLAMB_DISABLE_PARTITIONED_GROUP_MERGE") &&
-              merge_workers > 1 && fits
-          ? TryReserveQueryMemory((total_wg * per_group) + input.charged_bytes_)
-          : nullptr;
-  if (merge_charge) {
-    if (single_int && total_wg > 0) {
-      groups.reserve(total_wg);
-    }
-    struct PartialRef {
-      size_t w{0};
-      size_t g{0};
-      const Row* key{nullptr};
-    };
-    struct Location {
-      size_t part{SIZE_MAX};
-      size_t group{0};
-    };
-    Vec<PartialRef> partials;
-    partials.reserve(total_wg);
-    Vec<Vec<size_t>> buckets(merge_workers);
-    for (size_t w = 0; w < locals.size(); ++w) {
-      RETURN_IF_FAIL(for_each_entry(locals[w], [&](size_t g, const Row* key) {
-        const size_t h =
-            key != nullptr ? GroupKeyTransparentHash{}(*key)
-                           : std::hash<Value>{}(
-                                 locals[w].groups[g].representative[int_slot]);
-        buckets[SplitMix64Finalizer(h) % merge_workers].push_back(
-            partials.size());
-        partials.push_back({w, g, key});
-        return Status::kSuccess;
-      }));
-    }
-    Vec<GroupTable> parts(merge_workers);
-    Vec<Location> first(partials.size());
-    RETURN_IF_FAIL(RunParallelStatus(merge_workers, [&](size_t p) -> Status {
-      for (const size_t rank : buckets[p]) {
-        const PartialRef& ref = partials[rank];
-        size_t ins = SIZE_MAX;
-        RETURN_IF_FAIL(AdoptOrMerge(locals[ref.w], ref.g, nagg, ref.key,
-                                    int_slot, parts[p], &ins));
-        if (ins != SIZE_MAX) {
-          first[rank] = {p, ins};
-        }
-      }
-      return Status::kSuccess;
-    }));
-    for (const Location& loc : first) {
-      if (loc.part != SIZE_MAX) {
-        AdoptGroup(parts[loc.part].groups[loc.group], parts[loc.part].states,
-                   nagg, groups, aggregate_states);
-      }
-    }
-    if (rt != nullptr) {
-      ++rt->partitioned_aggregate_merges;
-    }
-    return true;
-  }
-  GroupTable merged;
-  for (GroupTable& loc : locals) {
-    if (single_int && merged.groups.empty() && merged.offsets.empty() &&
-        loc.offsets.empty() && !loc.groups.empty()) {
-      merged = std::move(loc);
-      if (total_wg > merged.groups.size()) {
-        merged.int_offsets.Reserve(total_wg);
-        merged.groups.reserve(total_wg);
-      }
-      continue;
-    }
-    if (single_int && merged.groups.empty() && total_wg > 0) {
-      merged.int_offsets.Reserve(total_wg);
-      merged.groups.reserve(total_wg);
-    }
-    RETURN_IF_FAIL(for_each_entry(loc, [&](size_t g, const Row* key) {
-      return AdoptOrMerge(loc, g, nagg, key, int_slot, merged);
-    }));
-  }
-  groups = std::move(merged.groups);
-  aggregate_states = std::move(merged.states);
-  return true;
 }
 
 StatusOr<Relation> Project(Txn& context, const Stmt& statement, Relation input,
@@ -1497,37 +1191,27 @@ StatusOr<Relation> Project(Txn& context, const Stmt& statement, Relation input,
                                          &partitioned_input_rows));
       input.ResetContents();
     } else if (!accumulated) {
-      bool parallel_done = false;
-      if (ungrouped_slots.empty()) {
-        ASSIGN_OR_RETURN(
-            bool, ran,
-            TryParallelGroupBy(rt, statement, input, aggregate_expressions,
-                               group_shapes, groups, aggregate_states));
-        parallel_done = ran;
-      }
-      if (!parallel_done) {
-        const bool pure_count_star =
-            statement.GroupBy().empty() && !statement.IsGroupAll() &&
-            !statement.IsGroupByAll() && !aggregate_expressions.empty() &&
-            input.TotalRows() > 0 &&
-            rg::all_of(aggregate_expressions, [](const AggExpr* a) {
-              return a != nullptr && IsCountStar(*a) && !a->WhereFilter() &&
-                     !a->HasInnerGroupBy() &&
-                     a->Having() == AggregateHavingModifier::kNone;
-            });
-        if (pure_count_star) {
-          GroupState g = make_group();
-          const auto n = static_cast<int64_t>(input.TotalRows());
-          for (size_t i = 0; i < aggregate_expressions.size(); ++i) {
-            aggregate_states[g.accumulator_offset + i].count = n;
-          }
-          groups.push_back(std::move(g));
-        } else {
-          GroupKeyMap offsets;
-          RETURN_IF_FAIL(ForEachRowStatus(input, [&](const Row& row) {
-            return accumulate_row(row, &offsets, &groups, &aggregate_states);
-          }));
+      const bool pure_count_star =
+          statement.GroupBy().empty() && !statement.IsGroupAll() &&
+          !statement.IsGroupByAll() && !aggregate_expressions.empty() &&
+          input.TotalRows() > 0 &&
+          rg::all_of(aggregate_expressions, [](const AggExpr* a) {
+            return a != nullptr && IsCountStar(*a) && !a->WhereFilter() &&
+                   !a->HasInnerGroupBy() &&
+                   a->Having() == AggregateHavingModifier::kNone;
+          });
+      if (pure_count_star) {
+        GroupState g = make_group();
+        const auto n = static_cast<int64_t>(input.TotalRows());
+        for (size_t i = 0; i < aggregate_expressions.size(); ++i) {
+          aggregate_states[g.accumulator_offset + i].count = n;
         }
+        groups.push_back(std::move(g));
+      } else {
+        GroupKeyMap offsets;
+        RETURN_IF_FAIL(ForEachRowStatus(input, [&](const Row& row) {
+          return accumulate_row(row, &offsets, &groups, &aggregate_states);
+        }));
       }
       if (input.TotalRows() == 0 &&
           (statement.GroupBy().empty() || statement.IsGroupAll())) {

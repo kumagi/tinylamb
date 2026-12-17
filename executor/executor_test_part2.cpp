@@ -836,7 +836,7 @@ TEST_F(ExecutorTest, RelationalIdenticalUncorrelatedSubqueriesShareResult) {
       "SELECT key, (SELECT MAX(key) FROM SampleTable) AS first_value, "
       "(SELECT MAX(key) FROM SampleTable) AS second_value "
       "FROM SampleTable ORDER BY key;",
-      /*analyze=*/true);
+      /*analyze=*/true, /*force_relational=*/true);
   EXPECT_NE(plan.find("ScalarSubquery executions=1"), std::string::npos)
       << plan;
   EXPECT_GT(StatsValue(plan, "uncorrelated_cache_hits="), 0) << plan;
@@ -1205,7 +1205,8 @@ TEST_F(ExecutorTest, RelationalPartitionedAggregationSpillsUnderBudget) {
                                              "SELECT key, COUNT(*) FROM "
                                              "WideAgg GROUP BY key "
                                              "HAVING COUNT(*) > 0;",
-                                             /*analyze=*/true);
+                                             /*analyze=*/true,
+                                             /*force_relational=*/true);
   EXPECT_EQ(StatsValue(plan, "aggregate_groups="), 400);
   EXPECT_GT(StatsValue(plan, "relation_spills="), 0);
 }

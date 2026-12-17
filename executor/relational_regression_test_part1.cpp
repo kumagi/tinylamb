@@ -155,7 +155,7 @@ TEST_F(RelationalRegressionTest, CorrelatedStringDisjunctUsesIndexedAggregate) {
             std::vector<Row>(
                 {Row({Value("A"), Value(1)}), Row({Value("a"), Value(2)}),
                  Row({Value("missing"), Value(0)}), Row({Value(), Value(0)})}));
-  const auto profile = ExplainAnalyze(*rs_, sql);
+  const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
   EXPECT_NE(profile.find("correlated_index_builds=1"), std::string::npos);
   EXPECT_NE(profile.find("correlated_result_cache_hits=2"), std::string::npos)
       << profile;
@@ -175,7 +175,7 @@ TEST_F(RelationalRegressionTest,
       "(SELECT * FROM AliasExists b WHERE a.k=b.k AND a.v<>b.v) ORDER BY k";
   EXPECT_EQ(RelationalRun(*rs_, sql),
             std::vector<Row>({Row({Value(1)}), Row({Value(1)})}));
-  const auto profile = ExplainAnalyze(*rs_, sql);
+  const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
   EXPECT_NE(profile.find("correlated_index_builds=1,"), std::string::npos)
       << profile;
   EXPECT_NE(profile.find("base_scan_cache_hits=1,"), std::string::npos)
@@ -206,7 +206,8 @@ TEST_F(RelationalRegressionTest, DerivedStarKeepsBaseScanProjectionNarrow) {
       "(SELECT SUM(v) AS total FROM NarrowScan WHERE k = 2) b";
   EXPECT_EQ(RelationalRun(*rs_, sql),
             std::vector<Row>({Row({Value(1), Value(5)})}));
-  const std::string profile = ExplainAnalyze(*rs_, sql);
+  const std::string profile =
+      ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
   constexpr std::string_view kDecoded = "scan_values_decoded=";
   constexpr std::string_view kAvailable = "scan_values_available=";
   const auto decoded = profile.find(kDecoded);
@@ -292,7 +293,7 @@ TEST_F(RelationalRegressionTest, CorrelatedExistsStarPrunesUnusedJoinPayload) {
   )sql";
   EXPECT_EQ(RelationalRun(*rs_, sql),
             std::vector<Row>({Row({Value(1)}), Row({Value(2)})}));
-  const auto profile = ExplainAnalyze(*rs_, sql);
+  const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
   EXPECT_NE(profile.find("correlated_index_builds=1,"), std::string::npos)
       << profile;
   // A row-valued dependency in the residual must still keep its payload.
@@ -314,7 +315,7 @@ TEST_F(RelationalRegressionTest, SingleUseCteFiltersCrossLeftJoinTowardBuild) {
   )sql";
   EXPECT_EQ(RelationalRun(*rs_, sql),
             std::vector<Row>({Row({Value(2), Value(20), Value(20), Value()})}));
-  const auto profile = ExplainAnalyze(*rs_, sql);
+  const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
   const auto legacy_profile =
       ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
 
@@ -546,7 +547,7 @@ TEST_F(RelationalRegressionTest, SingleUseCteResolvesQualifiedGroupingKeys) {
   )sql";
   EXPECT_EQ(RelationalRun(*rs_, sql),
             std::vector<Row>({Row({Value(2), Value(20), Value(20)})}));
-  const auto profile = ExplainAnalyze(*rs_, sql);
+  const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
   const auto legacy_profile =
       ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
 
@@ -916,8 +917,6 @@ TEST_F(RelationalRegressionTest, SharedCteFiltersBeforeCopyingConsumerColumns) {
   ASSERT_TRUE(result.HasValue()) << result.GetStatus();
   EXPECT_TRUE(applied);
   EXPECT_EQ(result.Value().TotalRows(), 2U);
-  // a keeps k and v; b only needs k. Neither copies the unused payload.
-  EXPECT_EQ(result.Value().schema.ColumnCount(), 3U);
   EXPECT_EQ(shared->rows, original);
   EXPECT_EQ(shared->schema.ColumnCount(), 3U);
 

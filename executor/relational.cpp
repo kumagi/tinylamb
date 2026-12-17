@@ -684,150 +684,6 @@ StatusOr<Relation> ExecuteRecursiveCte(Txn& context, const Str& name,
 
 namespace {
 
-bool SourceReachesRows(Txn& context, const Src& source, const CteMap& ctes,
-                       uint64_t min_rows) {
-  if (const auto cte = ctes.find(source.table); cte != ctes.end()) {
-    return cte->second != nullptr && cte->second->TotalRows() >= min_rows;
-  }
-  if (auto st = context.GetStats(source.table);
-      st.HasValue() && st.Value()->Rows() >= min_rows) {
-    return true;
-  }
-  auto tbl = context.GetTable(source.table);
-  return tbl.HasValue() && tbl.Value()->BackingColumnarRowCount() >= min_rows;
-}
-
-bool BranchHasLargeDataScan(Txn& context, const Stmt& stmt,
-                            const CteMap& ctes) {
-  for (const Src& source : stmt.Sources()) {
-    if (source.query ? BranchHasLargeDataScan(context, *source.query, ctes)
-                     : SourceReachesRows(context, source, ctes, 65536)) {
-      return true;
-    }
-  }
-  return rg::any_of(stmt.WithQueries(), [&](const auto& entry) {
-    return entry.second != nullptr &&
-           BranchHasLargeDataScan(context, *entry.second, ctes);
-  });
-}
-
-bool BranchLooksNonTrivial(Txn& context, const Stmt& stmt, const CteMap& ctes) {
-  if (stmt.Sources().size() > 1 || !stmt.UnionAll().empty() ||
-      stmt.GetSetOperationTree() != nullptr || !stmt.WithQueries().empty() ||
-      HasWindowFunctions(stmt) ||
-      (stmt.WhereClause() && ContainsQuery(stmt.WhereClause()))) {
-    return true;
-  }
-  return rg::any_of(stmt.Sources(), [&](const Src& source) {
-    return source.query != nullptr ||
-           SourceReachesRows(context, source, ctes, 256);
-  });
-}
-
-constexpr auto kRuntimeSizeCounters =
-    std::to_array<size_t ER::*>({&ER::shared_exists_build_reuses,
-                                 &ER::correlated_index_builds,
-                                 &ER::prebuilt_exists_index_builds,
-                                 &ER::prebuilt_exists_index_rows,
-                                 &ER::prebuilt_exists_keys,
-                                 &ER::correlated_index_probes,
-                                 &ER::correlated_result_cache_hits,
-                                 &ER::uncorrelated_cache_hits,
-                                 &ER::uncorrelated_hash_builds,
-                                 &ER::uncorrelated_hash_probes,
-                                 &ER::exists_short_circuit_queries,
-                                 &ER::topn_finish_uses,
-                                 &ER::topn_finish_input_rows,
-                                 &ER::base_scan_cache_hits,
-                                 &ER::aggregate_input_rows,
-                                 &ER::aggregate_groups,
-                                 &ER::aggregate_updates,
-                                 &ER::partitioned_aggregate_merges,
-                                 &ER::partitioned_numeric_aggregations,
-                                 &ER::dictionary_aggregations,
-                                 &ER::dictionary_summary_aggregations,
-                                 &ER::dictionary_aggregate_rows,
-                                 &ER::partitioned_dictionary_aggregations,
-                                 &ER::typed_parallel_aggregations,
-                                 &ER::grouped_join_fusions,
-                                 &ER::pushed_group_rows,
-                                 &ER::pushed_group_joins,
-                                 &ER::transfer_seed_rows,
-                                 &ER::transfer_scan_tested,
-                                 &ER::transfer_scan_rejected,
-                                 &ER::streamed_grouped_joins,
-                                 &ER::selective_index_scans,
-                                 &ER::selective_index_rows,
-                                 &ER::search_index_scans,
-                                 &ER::search_index_candidates,
-                                 &ER::search_index_fallbacks,
-                                 &ER::search_index_postings,
-                                 &ER::relation_spills,
-                                 &ER::window_input_rows,
-                                 &ER::scan_rows,
-                                 &ER::scan_output_rows,
-                                 &ER::scan_values_decoded,
-                                 &ER::scan_values_available,
-                                 &ER::inner_hash_build_rows,
-                                 &ER::inner_hash_index_estimate_bytes,
-                                 &ER::inner_hash_left_builds,
-                                 &ER::inner_hash_spilled_probe_rows,
-                                 &ER::key_filter_scans,
-                                 &ER::key_filter_keys,
-                                 &ER::key_filter_rejected,
-                                 &ER::key_filter_null_rejected,
-                                 &ER::key_filter_minmax,
-                                 &ER::key_filter_bloom,
-                                 &ER::key_filter_bytes,
-                                 &ER::correlated_domain_filter_builds});
-
-constexpr auto kRuntimeDoubleCounters = std::to_array<double ER::*>(
-    {&ER::search_index_posting_ms, &ER::search_index_fetch_ms, &ER::scan_ms,
-     &ER::filter_ms, &ER::join_ms, &ER::project_ms, &ER::sort_ms,
-     &ER::boundary_ms, &ER::build_input_ms, &ER::window_ms,
-     &ER::window_layout_ms, &ER::deferred_materialize_ms, &ER::aggregate_ms,
-     &ER::planning_ms, &ER::join_estimate_ms});
-
-void MergeWorkerRuntimeIntoParent(ER& worker, ER* parent) {
-  if (parent == nullptr) {
-    return;
-  }
-  const auto append_vec = [](auto& dst, auto& src) {
-    dst.insert(dst.end(), std::make_move_iterator(src.begin()),
-               std::make_move_iterator(src.end()));
-  };
-  append_vec(parent->retained_scan_stores, worker.retained_scan_stores);
-  append_vec(parent->retained_statements, worker.retained_statements);
-  for (auto m : kRuntimeSizeCounters) {
-    parent->*m += worker.*m;
-  }
-  for (auto m : kRuntimeDoubleCounters) {
-    parent->*m += worker.*m;
-  }
-  parent->topn_finish_capacity =
-      std::max(parent->topn_finish_capacity, worker.topn_finish_capacity);
-  parent->empty_build_short_circuit |= worker.empty_build_short_circuit;
-  parent->null_aware_anti_build_contains_null |=
-      worker.null_aware_anti_build_contains_null;
-}
-
-bool BranchContainsForUpdate(const Stmt& stmt) {
-  if (stmt.ForUpdate()) {
-    return true;
-  }
-  const auto has_fu = [](const Sp<Stmt>& s) {
-    return s != nullptr && BranchContainsForUpdate(*s);
-  };
-  const auto& tree = stmt.GetSetOperationTree();
-  return rg::any_of(stmt.Sources(),
-                    [&](const auto& s) { return has_fu(s.query); }) ||
-         rg::any_of(stmt.WithQueries(),
-                    [&](const auto& e) { return has_fu(e.second); }) ||
-         rg::any_of(stmt.UnionAll(), has_fu) ||
-         (tree != nullptr &&
-          (has_fu(tree->first) || rg::any_of(tree->branches, has_fu)));
-}
-
 template <typename Fn>
 Status RunParallelStatus(size_t workers, Fn&& fn) {
   if (workers <= 1) {
@@ -849,108 +705,6 @@ Status TickTimeout(size_t& iter) {
 Str SourceQual(const Src& src) {
   return src.alias.empty() ? src.table : src.alias;
 }
-
-}  // namespace
-
-StatusOr<OptRels> TryExecuteBranchesParallel(
-    Txn& context, std::span<const Stmt* const> branches, const CteMap& ctes,
-    bool /*columnar_output*/) {
-  if (platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_BRANCHES") ||
-      branches.size() < 2 || rg::any_of(ctes, [](const auto& e) {
-        return e.second != nullptr && e.second->HasSpill();
-      })) {
-    return OptRels{};
-  }
-  const size_t avail = ParallelWorkerCount(256);
-  if (avail < 2) {
-    return OptRels{};
-  }
-  size_t non_trivial = 0;
-  for (const Stmt* b : branches) {
-    if (b == nullptr || StatementContainsVolatileFunction(*b) ||
-        BranchContainsForUpdate(*b) ||
-        BranchHasLargeDataScan(context, *b, ctes)) {
-      return OptRels{};
-    }
-    non_trivial += BranchLooksNonTrivial(context, *b, ctes) ? 1 : 0;
-  }
-  if (non_trivial < 2) {
-    return OptRels{};
-  }
-  const size_t count = branches.size();
-  const size_t team_size = std::min(count, avail);
-  ER* const parent_rt = context.execution_runtime();
-  ER* const saved_raw_rt = context.raw_execution_runtime();
-  Vec<ER> worker_rts(count);
-  if (parent_rt != nullptr) {
-    if (!parent_rt->shared_base_cache) {
-      parent_rt->shared_base_cache =
-          std::make_shared<SharedBaseRelationCache>();
-    }
-    for (auto& wr : worker_rts) {
-      wr.root_statement = parent_rt->root_statement;
-      wr.reusable_base_relations = parent_rt->reusable_base_relations;
-      wr.reusable_projections = parent_rt->reusable_projections;
-      wr.grouping_rank_limit = parent_rt->grouping_rank_limit;
-      wr.shared_base_cache = parent_rt->shared_base_cache;
-    }
-  }
-  Vec<OptRel> results(count);
-  std::atomic<size_t> next_branch{0};
-  std::atomic<size_t> active_workers{team_size};
-  if (saved_raw_rt != nullptr) {
-    context.set_execution_runtime(nullptr);
-  }
-  const ScopeExit reset_guard([&]() noexcept {
-    if (saved_raw_rt != nullptr) {
-      context.set_execution_runtime(saved_raw_rt);
-    }
-  });
-  Txn::ScopedRuntimeOverride clear_tls(context, nullptr);
-  const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
-  RETURN_IF_FAIL(RunParallelStatus(team_size, [&](size_t) -> Status {
-    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
-    ScopedQueryParallelismBudget budget(&active_workers, avail);
-    const ScopeExit dec([&]() noexcept {
-      active_workers.fetch_sub(1, std::memory_order_acq_rel);
-    });
-    Status err{Status::kSuccess};
-    for (size_t b = next_branch.fetch_add(1, std::memory_order_relaxed);
-         b < count; b = next_branch.fetch_add(1, std::memory_order_relaxed)) {
-      try {
-        Txn::ScopedRuntimeOverride rt_guard(context, &worker_rts[b]);
-        ASSIGN_OR_RETURN(Relation, rel,
-                         ExecuteQuery(context, *branches[b], nullptr, ctes));
-        rel.set_runtime(parent_rt);
-        results[b].emplace(std::move(rel));
-      } catch (const std::exception& e) {
-        if (err.ok()) {
-          err = StatusError(StatusCode::kRuntimeError, e.what());
-        }
-      } catch (...) {
-        if (err.ok()) {
-          err =
-              StatusError(StatusCode::kRuntimeError, "parallel branch failed");
-        }
-      }
-    }
-    return err;
-  }));
-  Vec<Relation> output;
-  output.reserve(count);
-  for (size_t b = 0; b < count; ++b) {
-    MergeWorkerRuntimeIntoParent(worker_rts[b], parent_rt);
-    if (!results[b].has_value()) {
-      return StatusError(StatusCode::kRuntimeError,
-                         "missing parallel branch output");
-    }
-    output.push_back(
-        std::move(*results[b]));  // NOLINT(bugprone-unchecked-optional-access)
-  }
-  return OptRels(std::move(output));
-}
-
-namespace {
 
 constexpr size_t kSetFoldBasePartitions = 32;
 constexpr size_t kSetFoldValueDepthLimit = 64;
@@ -2540,29 +2294,11 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
                         .restricted = std::move(restricted)});
       }
       if (parallel_batch.size() >= 2) {
-        Vec<const Stmt*> branch_ptrs;
-        branch_ptrs.reserve(parallel_batch.size());
-        for (const auto& item : parallel_batch) {
-          branch_ptrs.push_back(item.body);
-        }
-        ASSIGN_OR_RETURN(
-            OptRels, executed,
-            (TryExecuteBranchesParallel(context, branch_ptrs, ctes, true)));
-        if (executed.has_value()) {
-          for (size_t i = 0; i < parallel_batch.size(); ++i) {
-            (*executed)[i].FreezeSharedRows();
-            ctes[parallel_batch[i].name] =
-                std::make_shared<Relation>(std::move((*executed)[i]));
-            pending.erase(parallel_batch[i].name);
-          }
-          parallel_batch.clear();
-        } else {
-          rg::stable_sort(
-              parallel_batch, [&](const PreparedCte& a, const PreparedCte& b) {
-                return EstimateBranchMaxScanRows(context, *a.body, ctes) <
-                       EstimateBranchMaxScanRows(context, *b.body, ctes);
-              });
-        }
+        rg::stable_sort(
+            parallel_batch, [&](const PreparedCte& a, const PreparedCte& b) {
+              return EstimateBranchMaxScanRows(context, *a.body, ctes) <
+                     EstimateBranchMaxScanRows(context, *b.body, ctes);
+            });
       }
       auto commit_cte = [&](const Str& cte_name, Relation rel) {
         rel.FreezeSharedRows();
@@ -2625,16 +2361,8 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
     std::deque<Stmt> grouped_owned;
     auto term_ptrs = PrepareSetTerms(*tree.first, tree.branches,
                                      distinct_inputs, &grouped_owned);
-    OptRels parallel_terms;
-    if (outer == nullptr && term_ptrs.size() >= 2) {
-      ASSIGN_OR_RETURN(OptRels, executed,
-                       TryExecuteBranchesParallel(context, term_ptrs, ctes));
-      parallel_terms = std::move(executed);
-    }
     const auto take_term = [&](size_t idx) -> StatusOr<Relation> {
-      return parallel_terms
-                 ? StatusOr<Relation>(std::move((*parallel_terms)[idx]))
-                 : ExecuteQuery(context, *term_ptrs[idx], outer, ctes);
+      return ExecuteQuery(context, *term_ptrs[idx], outer, ctes);
     };
     ASSIGN_OR_RETURN(Relation, first_term, take_term(0));
     ASSIGN_OR_RETURN(
@@ -2740,21 +2468,13 @@ StatusOr<Relation> ExecuteQuery(  // NOLINT(misc-no-recursion)
         rg::all_of(statement.SetOperationKinds(), IsPresenceOnlySetOperation);
     std::deque<Stmt> union_grouped_owned;
     Vec<const Stmt*> unshared_ptrs;
-    OptRels union_parallel_terms;
     if (!shared_input && outer == nullptr) {
       unshared_ptrs = PrepareSetTerms(head, statement.UnionAll(),
                                       distinct_inputs, &union_grouped_owned);
-      ASSIGN_OR_RETURN(
-          OptRels, executed,
-          (TryExecuteBranchesParallel(context, unshared_ptrs, ctes)));
-      union_parallel_terms = std::move(executed);
     }
     size_t union_parallel_index = 0;
     auto run_shared_term = [&](const Stmt& part) -> StatusOr<Relation> {
       const size_t term_idx = union_parallel_index++;
-      if (union_parallel_terms.has_value()) {
-        return std::move((*union_parallel_terms)[term_idx]);
-      }
       if (!shared_input) {
         if (term_idx < unshared_ptrs.size()) {
           return ExecuteQuery(context, *unshared_ptrs[term_idx], outer, ctes);
@@ -3271,7 +2991,6 @@ void RelationalExecutor::Dump(std::ostream& output, int /*indent*/) const {
      rt.partitioned_dictionary_aggregations);
   kv("partitioned_numeric_aggregations", rt.partitioned_numeric_aggregations);
   kv("aggregate_ms", rt.aggregate_ms);
-  kv("grouped_join_fusions", rt.grouped_join_fusions);
   kv("pushed_group_rows", rt.pushed_group_rows);
   kv("pushed_group_joins", rt.pushed_group_joins);
   kv("transfer_seed_rows", rt.transfer_seed_rows);

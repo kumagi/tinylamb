@@ -266,10 +266,11 @@ inline const Schema& JoinRightSchema() {
   return schema;
 }
 
-inline std::vector<Row> RelationalRun(Database& database,
-                                      std::string_view sql) {
+inline std::vector<Row> RelationalRun(Database& database, std::string_view sql,
+                                      bool force_relational = false) {
   TransactionContext context = database.BeginContext();
   SqlEngine engine(database);
+  engine.SetForceRelationalFallback(force_relational);
   StatusOr<Executor> prepared = engine.Prepare(context, sql);
   std::vector<Row> rows;
   if (!prepared.HasValue()) {
@@ -365,11 +366,13 @@ inline long StatsValue(const std::string& text, const std::string& key) {
 }
 
 inline std::string RelationalExplain(Database& database, std::string_view sql,
-                                     bool analyze = false) {
+                                     bool analyze = false,
+                                     bool force_relational = false) {
   std::ostringstream out;
-  for (const Row& row :
-       RelationalRun(database, (analyze ? "EXPLAIN ANALYZE " : "EXPLAIN ") +
-                                   std::string(sql))) {
+  for (const Row& row : RelationalRun(
+           database,
+           (analyze ? "EXPLAIN ANALYZE " : "EXPLAIN ") + std::string(sql),
+           force_relational)) {
     out << row[0].AsString() << '\n';
   }
   return out.str();

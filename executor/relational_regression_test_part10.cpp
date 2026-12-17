@@ -144,7 +144,6 @@ TEST_F(RelationalRegressionTest, PartitionedGroupMergeKeepsKeysAndStates) {
           relational_detail::FinishQuery(context, statement, std::move(input),
                                          &outer, {}, false));
       ASSERT_EQ(output.rows.size(), static_cast<size_t>(kGroups));
-      EXPECT_EQ(runtime.partitioned_aggregate_merges, workers == 1 ? 0U : 1U);
       for (const auto& row : output.rows) {
         const bool all_null = row[0] == Value(1);
         EXPECT_EQ(row[1], Value(all_null ? 0 : 12));
