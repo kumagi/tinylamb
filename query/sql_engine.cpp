@@ -3331,9 +3331,54 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     return VT::kNull;
   };
 
+  unordered_map<string, Plan> preplanned_ctes = inherited_shared_ctes_;
+  shared_ptr<unordered_map<string, optional<Value>>> shared_cte_scalars =
+      inherited_cte_scalars_;
+  if (!select.WithQueries().empty() && !force_relational_fallback_ &&
+      database_ != nullptr) {
+    if (!shared_cte_scalars) {
+      shared_cte_scalars =
+          make_shared<unordered_map<string, optional<Value>>>();
+    }
+    vector<string> ordered_names;
+    for (const string& wn : select.WithQueryOrder()) {
+      if (select.WithQueries().contains(wn)) {
+        ordered_names.push_back(wn);
+      }
+    }
+    for (const auto& [wn, body] : select.WithQueries()) {
+      if (body && !select.IsRecursiveWith(wn) &&
+          rg::find(ordered_names, wn) == ordered_names.end()) {
+        ordered_names.push_back(wn);
+      }
+    }
+    for (const string& wn : ordered_names) {
+      if (preplanned_ctes.contains(wn)) {
+        continue;
+      }
+      const auto& body = select.WithQueries().at(wn);
+      if (!body || select.IsRecursiveWith(wn)) {
+        continue;
+      }
+      SqlEngine cte_engine(*database_);
+      cte_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+      cte_engine.inherited_shared_ctes_ = preplanned_ctes;
+      cte_engine.inherited_cte_scalars_ = shared_cte_scalars;
+      Plan cte_plan;
+      if (cte_engine
+              .BuildSelectPlan(ctx, make_unique<SelStmt>(*body), &cte_plan)
+              .ok() &&
+          cte_plan && cte_plan->GetSchema().ColumnCount() > 0) {
+        preplanned_ctes[wn] = std::move(cte_plan);
+      }
+    }
+  }
+
   vector<Executor> branch_executors;
+  vector<Plan> direct_branch_plans;
   vector<vector<ValueType>> branch_types;
   branch_executors.reserve(terms.size());
+  direct_branch_plans.reserve(terms.size());
   branch_types.reserve(terms.size());
   vector<string> resolved_names = output_names;
   size_t expected_width = 0;
@@ -3341,8 +3386,52 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
   for (size_t i = 0; i < terms.size(); ++i) {
     ClearResultMeta(result_column_names_, result_column_types_,
                     result_columns_);
-    ASSIGN_OR_RETURN(Executor, prepared,
-                     PrepareStatement(ctx, make_unique<SelStmt>(*terms[i])));
+    auto term_copy = make_unique<SelStmt>(*terms[i]);
+    if (!select.WithQueries().empty() && term_copy->WithQueries().empty()) {
+      for (const string& wn : select.WithQueryOrder()) {
+        if (auto it = select.WithQueries().find(wn);
+            it != select.WithQueries().end() && it->second) {
+          term_copy->AddWithQuery(wn, it->second);
+        }
+      }
+      for (const auto& [wn, body] : select.WithQueries()) {
+        if (body && !term_copy->WithQueries().contains(wn)) {
+          term_copy->AddWithQuery(wn, body);
+        }
+      }
+    }
+    Plan direct_plan;
+    Executor prepared;
+    if (!can_short_circuit_disjoint_limit && !force_relational_fallback_ &&
+        database_ != nullptr && !select.WithQueries().empty()) {
+      SqlEngine branch_engine(*database_);
+      branch_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+      branch_engine.inherited_shared_ctes_ = preplanned_ctes;
+      branch_engine.inherited_cte_scalars_ = shared_cte_scalars;
+      Plan cand_plan;
+      if (branch_engine
+              .BuildSelectPlan(ctx, make_unique<SelStmt>(*term_copy),
+                               &cand_plan)
+              .ok() &&
+          cand_plan) {
+        direct_plan = std::move(cand_plan);
+        result_column_names_ = std::move(branch_engine.result_column_names_);
+        result_column_types_ = std::move(branch_engine.result_column_types_);
+        result_columns_ = std::move(branch_engine.result_columns_);
+        if (result_column_names_.empty() && result_column_types_.empty()) {
+          const Schema& sc = direct_plan->GetSchema();
+          for (size_t c = 0; c < sc.ColumnCount(); ++c) {
+            result_column_names_.push_back(sc.GetColumn(c).Name().name);
+            result_column_types_.push_back(sc.GetColumn(c).Type());
+          }
+        }
+      }
+    }
+    if (!direct_plan) {
+      ASSIGN_OR_RETURN(Executor, exec,
+                       PrepareStatement(ctx, std::move(term_copy)));
+      prepared = std::move(exec);
+    }
     if (i == 0 && resolved_names.empty() && !result_column_names_.empty()) {
       resolved_names = result_column_names_;
     }
@@ -3370,6 +3459,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       }
     }
     branch_executors.push_back(std::move(prepared));
+    direct_branch_plans.push_back(std::move(direct_plan));
     branch_types.push_back(std::move(btypes));
   }
 
@@ -3412,6 +3502,10 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
   vector<Plan> branch_plans;
   branch_plans.reserve(branch_executors.size());
   for (size_t i = 0; i < branch_executors.size(); ++i) {
+    if (i < direct_branch_plans.size() && direct_branch_plans[i]) {
+      branch_plans.push_back(std::move(direct_branch_plans[i]));
+      continue;
+    }
     vector<Column> cols;
     cols.reserve(schema_width);
     for (size_t c = 0; c < schema_width; ++c) {
@@ -6793,8 +6887,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   const bool sources_setop_safe =
       rg::all_of(sel.Sources(), [](const SelSrc& s) { return !s.is_lateral; });
   (void)MergeCompatibleUnionBranches(&sel, ctx);
-  if (!sel.UnionAll().empty() && !has_value_table_operand &&
-      sel.WithQueries().empty() && sources_setop_safe) {
+  const bool setop_with_ok =
+      sel.WithQueries().empty() ||
+      (!force_relational_fallback_ && derived_plan_out == nullptr &&
+       !for_update && !has_table_sample &&
+       rg::all_of(sel.WithQueries(), [&](const auto& kv) {
+         return kv.second && !sel.IsRecursiveWith(kv.first);
+       }));
+  if (!sel.UnionAll().empty() && !has_value_table_operand && setop_with_ok &&
+      sources_setop_safe) {
     const auto non_pos = [](const SetOperationMatch& m) {
       return m.by_name || m.corresponding || !m.columns.empty();
     };
@@ -8050,6 +8151,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         unordered_map<string, Plan> planned_ctes = inherited_shared_ctes_;
         unordered_map<string, Plan> local_ctes;
         for (const string& name : ordered_names) {
+          if (auto it = inherited_shared_ctes_.find(name);
+              it != inherited_shared_ctes_.end() && it->second) {
+            planned_ctes[name] = it->second;
+            local_ctes.emplace(name, it->second);
+            continue;
+          }
           const auto& body = sel.WithQueries().at(name);
           if (stmt_expr_uses_cte(stmt_expr_uses_cte, *body)) {
             can_lazy_share = false;
@@ -8084,7 +8191,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         }
         Expr folded_having_expr;
         if (can_lazy_share && fold_cte_having) {
-          unordered_map<string, optional<Value>> cte_scalar_cache;
+          unordered_map<string, optional<Value>> local_cte_scalar_cache;
+          auto& cte_scalar_cache = inherited_cte_scalars_
+                                       ? *inherited_cte_scalars_
+                                       : local_cte_scalar_cache;
           auto fold_cte_expr = [&](auto&& self, const Expr& e) -> Expr {
             if (!e || !rd::ContainsQuery(e)) {
               return e;
