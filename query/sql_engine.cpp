@@ -775,6 +775,14 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
         }
       }
     }
+    if (s.unnest || (!s.table.empty() && s.table.find('.') != string::npos)) {
+      if (!s.alias.empty()) {
+        inner_cols.insert(AsciiToLower(s.alias));
+      }
+      if (!s.offset_alias.empty()) {
+        inner_cols.insert(AsciiToLower(s.offset_alias));
+      }
+    }
     if (s.query) {
       for (const NamedExpr& ne : s.query->SelectList()) {
         if (!ne.name.empty()) {
@@ -5826,28 +5834,34 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
     sort_ascending.push_back(term.ascending);
     sort_nulls_first.push_back(term.nulls_first);
     NamedExpr* matched = MatchProjectionForOrder(projection_items, ord_expr);
-    if ((matched == nullptr) || matched->name.empty()) {
+    if (matched == nullptr) {
       const string hidden = "$order" + to_string(sort_keys.size());
       projection_items.emplace_back(hidden, ord_expr);
       sort_keys.emplace_back("", ColumnValueExp(CN(hidden)));
       needs_hidden_order_columns = true;
+    } else if (matched->name.empty()) {
+      const string vis_name =
+          "$vis" + to_string(static_cast<size_t>(
+                       std::distance(projection_items.data(), matched)));
+      matched->name = vis_name;
+      sort_keys.emplace_back("", ColumnValueExp(CN(vis_name)));
     } else {
       sort_keys.emplace_back("", ColumnValueExp(CN(matched->name)));
     }
   }
-  if (select.Distinct() && needs_hidden_order_columns) {
-    return Status::kNotImplemented;
-  }
+  const bool distinct_over_hidden_order =
+      select.Distinct() && needs_hidden_order_columns;
 
   push_node("projection", LE{.operation = LO::kProjection,
                              .children = {current_group},
                              .target_list = projection_items});
-  if (select.Distinct()) {
+  if (select.Distinct() && !distinct_over_hidden_order) {
     push_node("distinct",
               LE{.operation = LO::kDistinct, .children = {current_group}});
   }
   if (!select.OrderBy().empty()) {
-    const bool use_topn = select.HasLimit() && select.Limit() != 0;
+    const bool use_topn =
+        !distinct_over_hidden_order && select.HasLimit() && select.Limit() != 0;
     LE node{
         .operation = use_topn ? LO::kTopN : LO::kSort,
         .children = {current_group},
@@ -5861,6 +5875,20 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
       node.with_ties = select.WithTies();
     }
     push_node(use_topn ? "topn" : "sort", std::move(node));
+    if (distinct_over_hidden_order) {
+      vector<NamedExpr> strip;
+      strip.reserve(visible_columns);
+      for (size_t i = 0; i < visible_columns; ++i) {
+        const string& nm = projection_items[i].name;
+        strip.emplace_back(nm, ColumnValueExp(CN(nm)));
+      }
+      push_node("strip_order", LE{.operation = LO::kProjection,
+                                  .children = {current_group},
+                                  .target_list = std::move(strip)});
+      push_node("distinct",
+                LE{.operation = LO::kDistinct, .children = {current_group}});
+      needs_hidden_order_columns = false;
+    }
   }
   if (select.HasLimit() && select.Limit() == 0) {
     const auto best = optimize_memo();
@@ -7246,7 +7274,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       !has_table_sample && !for_update && database_ != nullptr &&
       rg::none_of(sel.WithQueries(), [&](const auto& kv) {
         return sel.IsRecursiveWith(kv.first) || !kv.second ||
-               !kv.second->WithQueries().empty();
+               !kv.second->WithQueries().empty() ||
+               rd::StatementContainsVolatileFunction(*kv.second);
       })) {
     unordered_set<string> cte_names;
     for (const auto& [name, _] : sel.WithQueries()) {
@@ -8962,6 +8991,19 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         // reference is resolved.
         unordered_map<string, Plan> cte_derived_plans;
         if (can_lazy_share && !local_ctes.empty()) {
+          vector<SelSrc> cand_srcs = candidate.Sources();
+          bool aliased_cand = false;
+          for (size_t si = 0; si < cand_srcs.size(); ++si) {
+            if (cand_srcs[si].query && cand_srcs[si].alias.empty() &&
+                cand_srcs[si].table.empty() && !cand_srcs[si].unnest &&
+                !cand_srcs[si].is_lateral) {
+              cand_srcs[si].alias = "__tinylamb_derived_" + to_string(si);
+              aliased_cand = true;
+            }
+          }
+          if (aliased_cand) {
+            candidate.SetSources(std::move(cand_srcs));
+          }
           for (const SelSrc& s : candidate.Sources()) {
             if (!s.query || s.alias.empty() || !s.table.empty()) {
               continue;
@@ -9232,6 +9274,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       };
       // Map lowercase USING column name -> current coalesced expression.
       unordered_map<string, Expr> using_coalesced;
+      unordered_map<string, unordered_set<size_t>> using_key_sources;
       vector<pair<string, Expr>> using_order;
       bool using_ok = true;
       for (size_t i = 1; i < srcs.size() && using_ok; ++i) {
@@ -9256,6 +9299,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
               if (auto l_exact = find_col_in_schema(*schemas[j], ucol)) {
                 lhs =
                     ColumnValueExp(CN(SourceEffectiveName(srcs[j]), *l_exact));
+                using_key_sources[key].insert(j);
                 break;
               }
             }
@@ -9264,6 +9308,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             using_ok = false;
             break;
           }
+          using_key_sources[key].insert(i);
           Expr rhs = ColumnValueExp(CN(r_rel, *r_exact));
           Expr eq = BinaryExpressionExp(lhs, BO::kEquals, rhs);
           new_cond = new_cond ? BinaryExpressionExp(std::move(new_cond),
@@ -9295,6 +9340,18 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         }
       }
       if (using_ok && !using_coalesced.empty()) {
+        unordered_set<string> ambiguous_using_keys;
+        for (const auto& [key, coalesced_srcs] : using_key_sources) {
+          for (size_t s_idx = 0; s_idx < srcs.size(); ++s_idx) {
+            if (coalesced_srcs.contains(s_idx) || schemas[s_idx] == nullptr) {
+              continue;
+            }
+            if (find_col_in_schema(*schemas[s_idx], key).has_value()) {
+              ambiguous_using_keys.insert(key);
+              break;
+            }
+          }
+        }
         auto rw_using = [&](auto&& self, const Expr& e) -> Expr {
           if (!e) {
             return e;
@@ -9302,9 +9359,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           if (e->Type() == TT::kColumnValue) {
             const CN& cn = e->AsColumnValue().GetColumnName();
             if (cn.schema.empty()) {
-              if (auto it = using_coalesced.find(AsciiToLower(cn.name));
-                  it != using_coalesced.end()) {
-                return it->second;
+              const string lk = AsciiToLower(cn.name);
+              if (!ambiguous_using_keys.contains(lk)) {
+                if (auto it = using_coalesced.find(lk);
+                    it != using_coalesced.end()) {
+                  return it->second;
+                }
               }
             }
             return e;

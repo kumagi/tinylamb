@@ -216,8 +216,21 @@ Status CoerceChunkToSchema(DataChunk* chunk, const Schema& output_schema,
   if (c == types.size()) {
     return Status::kSuccess;
   }
+  Schema coerced_schema = output_schema;
+  if (coerced_schema.ColumnCount() == types.size()) {
+    std::vector<Column> cols;
+    cols.reserve(types.size());
+    for (size_t i = 0; i < types.size(); ++i) {
+      Column col = coerced_schema.GetColumn(static_cast<slot_t>(i));
+      if (types[i] != ValueType::kNull && col.Type() != types[i]) {
+        col.SetType(types[i]);
+      }
+      cols.push_back(std::move(col));
+    }
+    coerced_schema = Schema(coerced_schema.Name(), std::move(cols));
+  }
   DataChunk coerced;
-  coerced.Reset(output_schema, chunk->Size());
+  coerced.Reset(coerced_schema, chunk->Size());
   for (size_t r = 0; r < chunk->Size(); ++r) {
     Row row = chunk->RowAt(r);
     RETURN_IF_FAIL(CoerceValuesToTypes(row.values_, types));

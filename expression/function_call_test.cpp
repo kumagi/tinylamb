@@ -1619,10 +1619,11 @@ TEST(FunctionCallTest, TypedIntervalExtractUsesSignedComponents) {
       EXPECT_EQ(actual, Value(sign * expected)) << part;
       const auto program =
           BytecodeCompiler::CompileRowCached(expression, schema);
-      // The VM has dedicated opcodes for calendar parts; other EXTRACT
-      // components retain its documented AST fallback.
-      EXPECT_EQ(program.has_value(),
-                part == "year" || part == "month" || part == "day");
+      // The VM has dedicated opcodes for calendar and H/M/S parts; sub-second
+      // EXTRACT components retain its documented AST fallback.
+      EXPECT_EQ(program.has_value(), part == "year" || part == "month" ||
+                                         part == "day" || part == "hour" ||
+                                         part == "minute" || part == "second");
       if (!program.has_value()) {
         continue;
       }

@@ -3306,11 +3306,20 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
                           uint64_t* cnt) -> Status {
       std::vector<size_t> remap;
       if (match.by_name || match.corresponding) {
-        if (branch.schema.ColumnCount() != wcols) {
-          return InvalidArg("recursive CTE " + cte_name_ +
-                            " name-matched branch column count mismatch");
+        if (!match.columns.empty()) {
+          for (size_t c = 0; c < wcols; ++c) {
+            const std::string& wanted = work_schema.GetColumn(c).Name().name;
+            const bool in_on = std::any_of(
+                match.columns.begin(), match.columns.end(),
+                [&](const std::string& col) { return eq_ci_str(col, wanted); });
+            if (!in_on) {
+              return InvalidArg("recursive CTE " + cte_name_ +
+                                " cannot drop column " + wanted);
+            }
+          }
         }
         remap.resize(wcols);
+        std::vector<bool> matched_branch(branch.schema.ColumnCount(), false);
         for (size_t c = 0; c < wcols; ++c) {
           const std::string& wanted = work_schema.GetColumn(c).Name().name;
           if (wanted.empty()) {
@@ -3320,15 +3329,29 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
           size_t found = branch.schema.ColumnCount();
           for (size_t bc = 0; bc < branch.schema.ColumnCount(); ++bc) {
             if (eq_ci_str(branch.schema.GetColumn(bc).Name().name, wanted)) {
+              if (found != branch.schema.ColumnCount()) {
+                return InvalidArg("recursive CTE " + cte_name_ +
+                                  " duplicate column " + wanted);
+              }
               found = bc;
-              break;
             }
           }
           if (found == branch.schema.ColumnCount()) {
             return InvalidArg("recursive CTE " + cte_name_ +
-                              " missing column " + wanted + " for BY NAME");
+                              " term has no column " + wanted);
           }
+          matched_branch[found] = true;
           remap[c] = found;
+        }
+        if (match.by_name && !match.corresponding) {
+          for (size_t bc = 0; bc < branch.schema.ColumnCount(); ++bc) {
+            if (!matched_branch[bc]) {
+              return InvalidArg(
+                  "recursive CTE " + cte_name_ +
+                  " produces a column the anchor does not name: " +
+                  branch.schema.GetColumn(bc).Name().name);
+            }
+          }
         }
       }
       size_t iter = 0;

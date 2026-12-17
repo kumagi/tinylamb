@@ -1963,6 +1963,64 @@ bool SpecializeDiscriminatedUnionAllCtes(Stmt* outer) {
           }
         }
       }
+      // Prune unreferenced non-throwing SELECT items (e.g. ANY_VALUE(col)
+      // produced by FD reduction or unused passthrough columns) from this
+      // specialized consumer copy.
+      bool outer_has_star = false;
+      StrSet outer_used_cols;
+      auto collect_outer_refs = [&](const Expr& e) {
+        if (!e) {
+          return;
+        }
+        for (const CN& cn : e->TouchedColumns()) {
+          if (cn.name == "*") {
+            if (cn.schema.empty() || Low(cn.schema) == alias_lower) {
+              outer_has_star = true;
+            }
+          } else if (cn.schema.empty() || Low(cn.schema) == alias_lower) {
+            outer_used_cols.insert(Low(cn.name));
+          }
+        }
+      };
+      VisitStatementClauses(*outer, collect_outer_refs);
+      for (const SelectSource& os : srcs) {
+        collect_outer_refs(os.join_condition);
+      }
+      if (!outer_has_star && !spec->SelectList().empty() &&
+          spec->SelectList().size() == out_names.size()) {
+        auto is_safe_prunable = [](const Expr& e) {
+          if (!e) {
+            return false;
+          }
+          if (e->Type() == TT::kColumnValue ||
+              e->Type() == TT::kConstantValue) {
+            return true;
+          }
+          if (e->Type() == TT::kAggregateExp) {
+            const auto& agg = e->AsAggregateExpression();
+            return (agg.GetType() == AggregationType::kAnyValue ||
+                    agg.GetType() == AggregationType::kMin ||
+                    agg.GetType() == AggregationType::kMax) &&
+                   !agg.Distinct() && !agg.HasWhereFilter() &&
+                   !agg.HasInnerGroupBy() && agg.Child() &&
+                   agg.Child()->Type() == TT::kColumnValue;
+          }
+          return false;
+        };
+        vector<NamedExpression> pruned_sel;
+        pruned_sel.reserve(spec->SelectList().size());
+        for (size_t ci = 0; ci < spec->SelectList().size(); ++ci) {
+          const auto& item = spec->SelectList()[ci];
+          if (outer_used_cols.contains(out_names[ci]) ||
+              !is_safe_prunable(item.expression)) {
+            pruned_sel.push_back(item);
+          }
+        }
+        if (!pruned_sel.empty() &&
+            pruned_sel.size() < spec->SelectList().size()) {
+          spec->SetSelectList(std::move(pruned_sel));
+        }
+      }
       srcs[idx].query = std::move(spec);
       srcs[idx].alias = eff;
       srcs[idx].table.clear();

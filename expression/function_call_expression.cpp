@@ -2186,7 +2186,7 @@ ValOr EvalGreatestOrLeast(const string& name, const Vals& av, bool find_max) {
   return *best;
 }
 ValOr EvalConcat(const Vals& av) {
-  FAIL_IF(av.empty(), "CONCAT requires at least one argument");
+  RET_IF(av.empty(), Value(string()));
   bool any_arr = false, any_non_arr = false, any_null = false,
        any_bytes = false, any_non_bytes = false;
   for (const auto& v : av) {
@@ -4871,6 +4871,56 @@ ValOr ExecuteBuiltin(const string& name, const Vals& av, SF id,
   }
   RET_IF(json_doc::family::IsJsonFamilyFunction(name),
          json_doc::family::Evaluate(name, av));
+  if (id == SF::kHllCountExtract) {
+    if (av.size() != 1) {
+      return ErrArg("HLL_COUNT.EXTRACT requires 1 argument");
+    }
+    const Value& sketch = av[0];
+    if (sketch.IsNull()) {
+      return Value(int64_t{0});
+    }
+    const string_view bytes =
+        (sketch.type == VT::kVarChar || sketch.type == VT::kBytes)
+            ? string_view(sketch.value.varchar_value)
+            : string_view();
+    if (bytes.size() % 2 != 0 || bytes.size() < 44) {
+      return ErrArg("Invalid sketch in HLL_COUNT.EXTRACT");
+    }
+    string raw(bytes.size() / 2, '\0');
+    for (size_t i = 0; i < bytes.size(); i += 2) {
+      uint8_t byte = 0;
+      const char* p = bytes.data() + i;
+      if (auto [end, ec] = std::from_chars(p, p + 2, byte, 16);
+          ec != std::errc{} || end != p + 2) {
+        return ErrArg("Invalid sketch in HLL_COUNT.EXTRACT");
+      }
+      raw[i / 2] = static_cast<char>(byte);
+    }
+    string_view sv(raw);
+    if (!sv.starts_with("TLHX1") || sv.size() < 22) {
+      return ErrArg("Invalid sketch in HLL_COUNT.EXTRACT");
+    }
+    sv.remove_prefix(6);  // magic (5) + typecode (1)
+    sv.remove_prefix(8);  // precision (8)
+    uint64_t cnt_le = 0;
+    std::memcpy(&cnt_le, sv.data(), 8);
+    sv.remove_prefix(8);
+    const uint64_t cnt = le64toh(cnt_le);
+    for (uint64_t i = 0; i < cnt; ++i) {
+      if (sv.size() < 4) {
+        return ErrArg("Invalid sketch in HLL_COUNT.EXTRACT");
+      }
+      uint32_t len_le = 0;
+      std::memcpy(&len_le, sv.data(), 4);
+      sv.remove_prefix(4);
+      const uint32_t len = le32toh(len_le);
+      if (len > sv.size()) {
+        return ErrArg("Invalid sketch in HLL_COUNT.EXTRACT");
+      }
+      sv.remove_prefix(len);
+    }
+    return Value(static_cast<int64_t>(cnt));
+  }
   if (name.starts_with("kll_quantiles.extract_")) {
     if (av.size() != 2) {
       return ErrArg("KLL_QUANTILES.EXTRACT requires 2 arguments");
@@ -5402,10 +5452,42 @@ string EncodeStructMemberJson(const Value& value) {
   return ExcShimUnwrap(TryEncodeStructMemberJson(value),
                        "EncodeStructMemberJson");
 }
+namespace {
+bool IsRawDatePartTokenArg(SF id, size_t arg_index, const Expression& arg) {
+  if (!arg || arg->Type() != TT::kColumnValue) {
+    return false;
+  }
+  const bool tp = In(id, SF::kDateTrunc, SF::kDatetimeTrunc,
+                     SF::kTimestampTrunc, SF::kTimeTrunc, SF::kLastDay);
+  const bool dp = In(id, SF::kDateDiff, SF::kDatetimeDiff, SF::kTimestampDiff,
+                     SF::kTimeDiff);
+  return (tp && arg_index == 1) || (dp && arg_index == 2);
+}
+}  // namespace
+
+FunctionCallExpression::FunctionCallExpression(std::string func_name,
+                                               std::vector<Expression> args)
+    : func_name_(std::move(func_name)), args_(std::move(args)) {
+  // ASCII-only lowering: std::tolower follows the global C locale, so a
+  // non-C locale could mangle built-in function names (e.g. Turkish 'I').
+  std::ranges::transform(func_name_, func_name_.begin(), [](char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+  });
+  func_id_ = LookupScalarFunctionId(func_name_);
+  for (size_t i = 0; i < args_.size(); ++i) {
+    if (IsRawDatePartTokenArg(func_id_, i, args_[i]) &&
+        args_[i]->AsColumnValue().GetColumnName().schema.empty()) {
+      args_[i] = ConstantValueExp(
+          Value(string(args_[i]->AsColumnValue().GetColumnName().name)));
+    }
+  }
+}
+
 std::unordered_set<ColumnName> FunctionCallExpression::TouchedColumns() const {
   std::unordered_set<ColumnName> result;
-  for (const auto& arg : args_) {
-    if (arg) {
+  for (size_t i = 0; i < args_.size(); ++i) {
+    const auto& arg = args_[i];
+    if (arg && !IsRawDatePartTokenArg(func_id_, i, arg)) {
       result.merge(arg->TouchedColumns());
     }
   }
@@ -5723,8 +5805,12 @@ StatusOr<TT> FunctionCallExpression::CoalesceType(const Schema& schema,
 }
 Status FunctionCallExpression::Validate(EvaluationContext& context,
                                         const Schema& schema) const {
-  for (const auto& arg : args_) {
+  for (size_t i = 0; i < args_.size(); ++i) {
+    const auto& arg = args_[i];
     FAIL_IF(arg == nullptr, "FUNCTION_CALL has a null argument");
+    if (IsRawDatePartTokenArg(func_id_, i, arg)) {
+      continue;
+    }
     Status s = arg->Validate(context, schema);
     RET_IF(s != Status::kSuccess, s);
   }
