@@ -624,8 +624,20 @@ class PipelineEvaluationContext final : public EvaluationContext {
               off = find_slot(ColumnName(cn.schema, cn.name.substr(0, dot)));
             }
           }
+          if (off < 0 && !cn.schema.empty()) {
+            off = find_slot(ColumnName("", cn.schema));
+          }
           if (off >= 0) {
             outer_slots.push_back(static_cast<slot_t>(off));
+          } else if (cn.schema.empty() && !cn.name.empty()) {
+            const std::string low = AsciiToLower(cn.name);
+            for (slot_t i = 0; i < outer_schema->ColumnCount(); ++i) {
+              const ColumnName& sc = outer_schema->GetColumn(i).Name();
+              if (AsciiToLower(sc.schema) == low ||
+                  AsciiToLower(outer_schema->Name()) == low) {
+                outer_slots.push_back(i);
+              }
+            }
           }
         };
         auto scan_stmt = [&](auto&& self_s, const SelectStatement& st) -> void {

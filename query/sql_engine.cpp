@@ -2213,7 +2213,19 @@ Status RewriteQueryData(QueryData* q, TxnCtx& ctx, string* last_error) {
                       ? "ambiguous column reference"
                       : "ambiguous column " + q->ambiguous_column_;
   } else if (st == Status::kNotExists && last_error->empty()) {
-    *last_error = "relation or column not found";
+    for (const string& rel : q->from_) {
+      if (q->derived_plans_.contains(rel) ||
+          q->lifted_ctes_.cells.contains(rel) ||
+          q->lifted_ctes_.recursive.contains(rel)) {
+        continue;
+      }
+      const auto ait = q->aliases_.find(rel);
+      const string& phys = ait == q->aliases_.end() ? rel : ait->second;
+      if (!ctx.GetTable(phys).HasValue()) {
+        *last_error = "table " + phys + " not found";
+        break;
+      }
+    }
   }
   return st;
 }
@@ -7597,7 +7609,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     unordered_set<string> prev_cols;
     for (size_t i = 0; i < lat_srcs.size(); ++i) {
       SelSrc& s = lat_srcs[i];
-      if (s.is_lateral && s.query && !s.unnest) {
+      if (s.is_lateral && s.query && !s.unnest &&
+          !rd::StatementContainsVolatileFunction(*s.query)) {
         unordered_set<string> sub_rels;
         unordered_set<string> sub_cols;
         auto collect_sub = [&](const SelStmt& st) -> void {
