@@ -536,6 +536,7 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
     if (!graph_.capture_explain) {
       return;
     }
+    std::scoped_lock lock(stage_meta_mu_);
     if (stage->id < stage_descriptions_.size() &&
         stage_descriptions_[stage->id].empty()) {
       stage_descriptions_[stage->id] = FormatStageDescription(*stage);
@@ -564,7 +565,10 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
     }
   }
   const size_t dop = ComputeStageDop(ctx_.get(), *stage);
-  ctx_->effective_dop = std::max(ctx_->effective_dop, dop);
+  {
+    std::scoped_lock lock(stage_meta_mu_);
+    ctx_->effective_dop = std::max(ctx_->effective_dop, dop);
+  }
 
   RETURN_IF_FAIL(stage->sink->Init(ctx_.get(), dop));
   const bool parallel_pull = dop > 1 && stage->source->SupportsParallelPull();
@@ -575,6 +579,7 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
       RETURN_IF_FAIL(op->Open(ctx_.get()));
     }
     DataChunk batch;
+    DataChunk local_scratch;
     bool exhausted = false;
     while (!exhausted) {
       RETURN_IF_FAIL(ctx_->CheckCancelled());
@@ -602,7 +607,7 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
         break;
       }
       RETURN_IF_FAIL(ApplyOperatorChain(
-          ctx_.get(), stage->operators, &batch, &scratch_chunk_, &exhausted,
+          ctx_.get(), stage->operators, &batch, &local_scratch, &exhausted,
           !stage->sink->SupportsSelectionInput()));
       if (!batch.Empty()) {
         RETURN_IF_FAIL(ConsumeStageBatch(ctx_.get(), stage->sink.get(), 0,
@@ -766,8 +771,39 @@ Status PipelineExecutor::Initialize() {
     }
   }
 
-  for (size_t i = 0; i + 1 < graph_.stages.size(); ++i) {
-    RETURN_IF_FAIL(ExecuteBlockingStage(&graph_.stages[i]));
+  auto is_independent_wave_stage = [&](size_t idx) -> bool {
+    const PipelineStage& st = graph_.stages[idx];
+    return st.independent_build && st.source != nullptr &&
+           !st.source->HasRuntimeFilterDependency() &&
+           st.output_binding == nullptr;
+  };
+  for (size_t i = 0; i + 1 < graph_.stages.size();) {
+    size_t wave_end = i;
+    if (ctx_->permitted_dop > 1 && is_independent_wave_stage(i)) {
+      while (wave_end + 1 < graph_.stages.size() &&
+             is_independent_wave_stage(wave_end)) {
+        ++wave_end;
+      }
+    }
+    if (wave_end > i + 1) {
+      const size_t wave_len = wave_end - i;
+      std::vector<Status> wave_statuses(wave_len, Status::kSuccess);
+      const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
+      const Status wave_st = RunParallelTasks(wave_len, [&](size_t offset) {
+        Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
+        OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics);
+        wave_statuses[offset] =
+            ExecuteBlockingStage(&graph_.stages[i + offset]);
+      });
+      RETURN_IF_FAIL(wave_st);
+      for (const Status& st : wave_statuses) {
+        RETURN_IF_FAIL(st);
+      }
+      i = wave_end;
+    } else {
+      RETURN_IF_FAIL(ExecuteBlockingStage(&graph_.stages[i]));
+      ++i;
+    }
   }
 
   PipelineStage& root = graph_.stages.back();

@@ -1747,9 +1747,15 @@ void ScheduleHashBuild(PipelineGraph* graph, const ProductPlan* prod,
                        const shared_ptr<OocHashJoinContext>& join_ctx,
                        SrcPtr src, OpVec ops, bool record_rpt) {
   const char* label = join_ctx->spec.build_left ? "HashBuildLeft" : "HashBuild";
+  const bool is_leaf_scan =
+      Dyn<const ParallelTableScanSource>(src.get()) != nullptr ||
+      Dyn<const StreamingExecutorSource>(src.get()) != nullptr;
   auto sink = make_shared<OocHashBuildSink>(join_ctx, label);
   const size_t sid =
       PushStage(graph, "", std::move(src), std::move(ops), std::move(sink));
+  if (is_leaf_scan && join_ctx->semi_probe_domain == nullptr) {
+    graph->stages[sid].independent_build = true;
+  }
   if (record_rpt && prod != nullptr && g_rpt_tracker != nullptr &&
       !g_rpt_tracker->recording_transfer_scan) {
     g_rpt_tracker->join_builds[prod] = RptLoweringTracker::JoinBuildRecord{

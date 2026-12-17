@@ -145,6 +145,9 @@ class PipelineSource {
   [[nodiscard]] virtual bool RequiresBufferMemoryGrant() const noexcept {
     return false;
   }
+  [[nodiscard]] virtual bool HasRuntimeFilterDependency() const noexcept {
+    return false;
+  }
   [[nodiscard]] virtual std::optional<uint64_t> TryExactUnfilteredRowCount(
       PipelineContext* /*ctx*/) const {
     return std::nullopt;
@@ -309,6 +312,9 @@ class DeferredPipelineSource final : public PipelineSource {
       PipelineContext* ctx) override {
     return bound_ ? bound_->MaxParallelWorkers(ctx) : std::nullopt;
   }
+  [[nodiscard]] bool HasRuntimeFilterDependency() const noexcept override {
+    return bound_ != nullptr && bound_->HasRuntimeFilterDependency();
+  }
   [[nodiscard]] std::optional<uint64_t> TryExactUnfilteredRowCount(
       PipelineContext* ctx) const override {
     return bound_ ? bound_->TryExactUnfilteredRowCount(ctx) : std::nullopt;
@@ -359,6 +365,10 @@ class StreamingExecutorSource final : public PipelineSource {
       const std::shared_ptr<const RuntimeFilterGroup>& group,
       const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
       const std::vector<bool>& case_insensitive) override;
+  [[nodiscard]] bool HasRuntimeFilterDependency() const noexcept override {
+    return !attached_runtime_filters_.empty() ||
+           !attached_composite_filters_.empty();
+  }
   [[nodiscard]] std::optional<uint64_t> TryExactUnfilteredRowCount(
       PipelineContext* ctx) const override;
   [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
@@ -419,6 +429,7 @@ struct PipelineStage {
   std::shared_ptr<PipelineSink> sink;
   std::shared_ptr<DeferredPipelineSource> output_binding;
   std::optional<uint64_t> estimated_input_rows{std::nullopt};
+  bool independent_build{false};
 };
 
 struct PipelineGraph {
@@ -515,6 +526,7 @@ class PipelineExecutor final : public ExecutorBase {
   bool root_exhausted_{false};
   DataChunk root_batch_scratch_;
   DataChunk scratch_chunk_;
+  mutable std::mutex stage_meta_mu_;
   mutable std::vector<std::string> stage_descriptions_;
   std::vector<std::string> stage_source_dumps_;
   mutable std::string pipeline_summary_cache_;

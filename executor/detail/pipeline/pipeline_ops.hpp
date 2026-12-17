@@ -221,6 +221,10 @@ class ParallelTableScanSource final : public PipelineSource {
   StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
                                    DataChunk* out, size_t max_rows) override;
 
+  [[nodiscard]] bool HasRuntimeFilterDependency() const noexcept override {
+    return !runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
+           !composite_runtime_filters_.empty();
+  }
   bool AttachRuntimeFilter(
       const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
       ValueType type) override;
