@@ -5847,6 +5847,35 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       scalar_subq_cache.emplace(cache_key, result);
       return result;
     };
+    auto eval_small_in_subq =
+        [&](const SelStmt& sub) -> optional<vector<Value>> {
+      constexpr size_t kMaxFoldInRows = 64;
+      SqlEngine sub_engine(*database_);
+      auto sub_copy = make_unique<SelStmt>(sub);
+      StatusOr<Executor> planned =
+          sub_engine.PrepareStatement(ctx, std::move(sub_copy));
+      if (!planned.HasValue()) {
+        return nullopt;
+      }
+      vector<Row> rows;
+      vector<VT> types(1, VT::kNull);
+      bool aborted = false;
+      if (!DrainBatches(*planned.Value(), &ctx.txn_, rows, &types, 1,
+                        kMaxFoldInRows + 1, &aborted)
+               .ok() ||
+          aborted || rows.size() > kMaxFoldInRows) {
+        return nullopt;
+      }
+      vector<Value> vals;
+      vals.reserve(rows.size());
+      for (const Row& r : rows) {
+        if (r.Count() != 1) {
+          return nullopt;
+        }
+        vals.push_back(r[0]);
+      }
+      return vals;
+    };
     bool folded_scalar = false;
     std::function<bool(SelStmt*, int)> fold_stmt_fn;
     auto fold_expr = [&](auto&& self, const Expr& e, int depth) -> Expr {
@@ -5866,6 +5895,23 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           auto sub_copy = make_shared<SelStmt>(*qe.Query());
           const bool sub_changed = fold_stmt_fn(sub_copy.get(), depth + 1);
           Expr ntest = qe.Test() ? self(self, qe.Test(), depth) : qe.Test();
+          if (!qe.Exists() && ntest && !qe.Negated() &&
+              qe.Mode() == QuantifierMode::kIn &&
+              !ContainsVolatileCall(ntest) &&
+              is_pure_uncorr_scalar_agg(*sub_copy)) {
+            if (auto vals = eval_small_in_subq(*sub_copy); vals.has_value()) {
+              folded_scalar = true;
+              if (vals->empty()) {
+                return ConstantValueExp(Value(false));
+              }
+              vector<Expr> in_list;
+              in_list.reserve(vals->size());
+              for (Value& v : *vals) {
+                in_list.push_back(ConstantValueExp(std::move(v)));
+              }
+              return InExpressionExp(std::move(ntest), std::move(in_list));
+            }
+          }
           if (sub_changed || ntest != qe.Test()) {
             if (!qe.Exists() && !ntest && !qe.Negated() &&
                 is_pure_uncorr_scalar_agg(*sub_copy)) {
