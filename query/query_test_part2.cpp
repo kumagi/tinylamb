@@ -1102,8 +1102,8 @@ TEST_F(QueryTest, SqlEngineChainedCteInlinesInsideOut) {
 
 // M4/M5: a derived output used as a nested-field scope (`st.y` where `st`
 // is an output, not a relation) must not flatten: substituting the alias
-// away would orphan the qualifier. The query keeps the existing
-// (relational) path with identical rows.
+// away would orphan the qualifier. The canonical Cascades/Pipeline path
+// preserves the derived scope with identical rows.
 TEST_F(QueryTest, SqlEngineDerivedOutputAsScopeStaysCorrect) {
   TransactionContext ctx = db_->BeginContext();
   RunSql(ctx, *db_, "CREATE TABLE t (k INT64, v INT64);");
@@ -1120,8 +1120,8 @@ TEST_F(QueryTest, SqlEngineDerivedOutputAsScopeStaysCorrect) {
   while (explain.Value()->Next(&exp_row, nullptr)) {
     plan_text += exp_row[0].AsString() + "\n";
   }
-  EXPECT_NE(plan_text.find("Relational Physical Plan"), std::string::npos)
-      << plan_text;
+  EXPECT_NE(plan_text.find("FullScan: t"), std::string::npos) << plan_text;
+  EXPECT_NE(plan_text.find("__get_field_safe"), std::string::npos) << plan_text;
 
   std::vector<Row> rows =
       RunSql(ctx, *db_,
@@ -1247,9 +1247,9 @@ TEST_F(QueryTest, SqlEngineMultiSiteCtePushesWeakenedFilter) {
   while (explain.Value()->Next(&exp_row, nullptr)) {
     plan_text += exp_row[0].AsString() + "\n";
   }
-  // The lifted path reads the eager cell through a Values leaf, not the
-  // map-scoped rescan path.
-  EXPECT_NE(plan_text.find("Values"), std::string::npos) << plan_text;
+  // The canonical shared-CTE path reads the shared CTE through SharedCteScan,
+  // not the retired map-scoped rescan path.
+  EXPECT_NE(plan_text.find("SharedCteScan"), std::string::npos) << plan_text;
   EXPECT_EQ(plan_text.find("CteOrMissingScan"), std::string::npos) << plan_text;
 
   std::vector<Row> rows =
@@ -1382,7 +1382,7 @@ TEST_F(QueryTest, SqlEngineWeakenedCteFilterFitsCellBudget) {
   while (explain.Value()->Next(&exp_row, nullptr)) {
     plan_text += exp_row[0].AsString() + "\n";
   }
-  EXPECT_NE(plan_text.find("Values"), std::string::npos) << plan_text;
+  EXPECT_NE(plan_text.find("SharedCteScan"), std::string::npos) << plan_text;
   EXPECT_EQ(plan_text.find("CteOrMissingScan"), std::string::npos) << plan_text;
 
   std::vector<Row> rows =
@@ -1680,7 +1680,7 @@ TEST_F(QueryTest, SqlEngineRecursiveCtePlansOuterThroughCascades) {
   EXPECT_EQ(plan_text.find("Relational Physical Plan"), std::string::npos)
       << plan_text;
   EXPECT_EQ(plan_text.find("RelationalPlan"), std::string::npos) << plan_text;
-  EXPECT_NE(plan_text.find("RecursiveCte"), std::string::npos) << plan_text;
+  EXPECT_NE(plan_text.find("SharedCteScan"), std::string::npos) << plan_text;
 
   // Same fixpoint rows as the relational path: 2, 3 filtered and projected.
   std::vector<Row> rows =

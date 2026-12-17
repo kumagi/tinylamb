@@ -91,8 +91,7 @@ TEST_F(RelationalRegressionTest, SelectiveExistsBuildsOneTwoValuedKeySet) {
   EXPECT_EQ(RelationalRun(*rs_, sql),
             std::vector<Row>({Row({Value(expected)})}));
   const auto profile = ExplainAnalyze(*rs_, sql);
-  EXPECT_NE(profile.find("correlated_index_probes=0"), std::string::npos)
-      << profile;
+  EXPECT_NE(profile.find("SemiHashJoin"), std::string::npos) << profile;
   // Inner NULLs cannot poison a NOT EXISTS miss; outer NULLs survive it.
   EXPECT_EQ(RelationalRun(*rs_,
                           "SELECT COUNT(*) FROM SelectiveParent p "

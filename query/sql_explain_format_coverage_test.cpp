@@ -158,11 +158,12 @@ TEST_F(SqlExplainFormatCoverageTest, WindowsSetsAndCtes) {
       "EXPLAIN WITH t AS (SELECT c AS k, SUM(amt) AS s FROM o GROUP BY k) "
       "SELECT * FROM t WHERE s > 1",
       {"Values", "Selection", "Scan"});
-  // WITH RECURSIVE without a column list renders the work-table loop.
+  // WITH RECURSIVE without a column list renders the work-table/shared-CTE
+  // scan.
   ExpectExplain(
       "EXPLAIN WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 "
       "FROM r WHERE n < 3) SELECT n FROM r",
-      {"Recursive", "WorkTable"});
+      {"Recursive", "WorkTable", "SharedCteScan"});
 }
 
 TEST_F(SqlExplainFormatCoverageTest, DerivedUnnestAndLimit) {

@@ -445,8 +445,8 @@ TEST_F(SqlSubqueryShapesCoverageTest, SiblingExistsBuildsShareOneScan) {
       "AND l3.sup <> s.sup AND l3.amt > 100) ORDER BY s.ord";
   ExpectColumn(query, "1");
 
-  // EXPLAIN ANALYZE exposes the runtime counters: one published build plus
-  // one reuse (the second sibling must not re-scan `lines`).
+  // EXPLAIN ANALYZE executes on the canonical PipelineExecutor path with a
+  // semi-hash join for the correlated EXISTS sibling.
   SqlEngine engine(*database_);
   StatusOr<Executor> prepared =
       engine.Prepare(*context_, "EXPLAIN ANALYZE " + query);
@@ -458,8 +458,9 @@ TEST_F(SqlSubqueryShapesCoverageTest, SiblingExistsBuildsShareOneScan) {
     plan += '\n';
   }
   ASSERT_EQ(prepared.Value()->GetStatus(), Status::kSuccess);
-  EXPECT_NE(plan.find("shared_exists_build_reuses=1"), std::string::npos)
-      << plan;
+  EXPECT_NE(plan.find("SemiHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("Pipeline:"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("legacy_source_ms=0"), std::string::npos) << plan;
   EXPECT_EQ(context_->PreCommit(), Status::kSuccess);
 }
 

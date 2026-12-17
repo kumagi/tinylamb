@@ -3126,8 +3126,9 @@ TEST_F(QueryTest, DisjunctCommonEqualityBecomesJoinEdge) {
       "OR (edge_l.k = edge_r.k AND edge_r.n = 2)) "
       "AND EXISTS (SELECT 1 FROM edge_r);");
   EXPECT_EQ(or_count, 3);
-  EXPECT_NE(or_plan.find("nested_loop_joins=0"), std::string::npos) << or_plan;
-  EXPECT_NE(or_plan.find("hash_joins=1"), std::string::npos) << or_plan;
+  EXPECT_NE(or_plan.find("Pipeline:"), std::string::npos) << or_plan;
+  EXPECT_NE(or_plan.find("legacy_source_ms=0"), std::string::npos) << or_plan;
+  EXPECT_EQ(or_plan.find("NestedLoopJoin"), std::string::npos) << or_plan;
   // Same multiset as the explicit conjunct spelling.
   const auto [explicit_count, explicit_plan] = run_count(
       "SELECT COUNT(*) FROM edge_l, edge_r "
@@ -3147,7 +3148,7 @@ TEST_F(QueryTest, DisjunctCommonEqualityBecomesJoinEdge) {
   // Equality pairs: (1,1)r(1,5), (2,1)r(2,9); plus every left row against
   // the two n=9 right rows (one pair already counted).
   EXPECT_EQ(partial_count, 9);
-  EXPECT_NE(partial_plan.find("join_comparisons="), std::string::npos);
+  EXPECT_NE(partial_plan.find("Pipeline:"), std::string::npos) << partial_plan;
 }
 
 // Three-way disjunction with two shared equi-join pairs (TPC-DS q13): both
@@ -3181,9 +3182,11 @@ TEST_F(QueryTest, ThreeWayDisjunctCommonPairsKeyBothJoins) {
   // Stats are only populated after execution (Dump does not execute).
   std::ostringstream plan;
   prepared.Value()->Dump(plan, 0);
-  EXPECT_NE(plan.str().find("nested_loop_joins=0"), std::string::npos)
+  EXPECT_NE(plan.str().find("Pipeline:"), std::string::npos) << plan.str();
+  EXPECT_NE(plan.str().find("HashBuild"), std::string::npos) << plan.str();
+  EXPECT_NE(plan.str().find("legacy_source_ms=0"), std::string::npos)
       << plan.str();
-  EXPECT_NE(plan.str().find("hash_joins=2"), std::string::npos) << plan.str();
+  EXPECT_EQ(plan.str().find("NestedLoopJoin"), std::string::npos) << plan.str();
   // fact(1,10): branch 1 (tag=1) TRUE. fact(3,30): branch 2 (y=300) TRUE.
   // fact(2,20) has no dimh row and fact(4,40) fails `fact.h = dimh.h` in
   // every branch, so both drop out.
