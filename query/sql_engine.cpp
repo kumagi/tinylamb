@@ -7833,6 +7833,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           return true;
         }
       }
+      for (const auto& br : st.UnionAll()) {
+        if (br && self(self, *br)) {
+          return true;
+        }
+      }
       return false;
     };
     // Rewrite uncorrelated `x IN (SELECT col FROM ...)` referencing a CTE in
@@ -7959,7 +7964,13 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       for (SelSrc& s : rw_srcs) {
         if (s.query && !s.is_lateral) {
           auto copied = make_shared<SelStmt>(*s.query);
-          if (rewrite_cte_in_where(copied.get())) {
+          bool sub_rw = rewrite_cte_in_where(copied.get());
+          for (const auto& br : copied->UnionAll()) {
+            if (br && rewrite_cte_in_where(const_cast<SelStmt*>(br.get()))) {
+              sub_rw = true;
+            }
+          }
+          if (sub_rw) {
             s.query = std::move(copied);
             rw_src_changed = true;
           }
