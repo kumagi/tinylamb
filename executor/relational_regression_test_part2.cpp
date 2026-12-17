@@ -24,6 +24,7 @@ namespace {
 
 void RunWideIntegerCodesKeepGroupingAndDistinct(Database& db,
                                                 int64_t cardinality) {
+  ScopedEnvVar no_analyze_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
   const std::string name = "IntCodeInput" + std::to_string(cardinality);
   RelationalRun(db, "CREATE TABLE " + name + "(n INT64,k INT64,d DATE)");
   const int64_t rows = cardinality == 300 ? 12000 : cardinality * 3;
@@ -136,6 +137,7 @@ TEST_F(RelationalRegressionTest, WideIntegerCodesKeepGroupingAndDistinctLarge) {
 
 TEST_F(RelationalRegressionTest,
        IntegerMembershipPreservesSnapshotAndCandidates) {
+  ScopedEnvVar no_analyze_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
   RelationalRun(*rs_, "CREATE TABLE MembershipInput(k INT64,v INT64)");
   {
     auto setup = rs_->BeginContext();

@@ -761,7 +761,7 @@ TEST_F(DatabaseExtraTest,
     ASSERT_SUCCESS(ctx.PreCommit());
   }
   {
-    AnalyzeTlcsEnvGuard off_guard(nullptr);
+    AnalyzeTlcsEnvGuard off_guard("0");
     {
       TransactionContext ctx = db_->BeginContext();
       ASSERT_TRUE(RunStatement(&engine, &ctx, "ANALYZE analyze_auto;"));
@@ -775,7 +775,7 @@ TEST_F(DatabaseExtraTest,
     }
   }
 
-  AnalyzeTlcsEnvGuard on_guard("1");
+  AnalyzeTlcsEnvGuard default_on_guard(nullptr);
   {
     TransactionContext ctx = db_->BeginContext();
     ASSERT_TRUE(RunStatement(&engine, &ctx, "ANALYZE analyze_auto;"));
@@ -1312,7 +1312,7 @@ TEST_F(DatabaseExtraTest,
     TransactionContext ctx = db_->BeginContext();
     EXPECT_FALSE(
         db_->AutoCompactTableForAnalyze(ctx, "nonexistent_tlcs_table"));
-    EXPECT_FALSE(db_->AutoCompactTableForAnalyze(ctx, "tlcs_hyd_cov"));
+    EXPECT_TRUE(db_->AutoCompactTableForAnalyze(ctx, "tlcs_hyd_cov"));
     ASSERT_SUCCESS(ctx.PreCommit());
   }
   ASSERT_SUCCESS(db_->CompactAllTablesToTlcs());

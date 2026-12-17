@@ -288,6 +288,7 @@ TEST_F(RelationalRegressionTest,
 }
 
 TEST_F(RelationalRegressionTest, WideStringCodesKeepGroupingAndFilters) {
+  ScopedEnvVar no_analyze_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
   RelationalRun(*rs_,
                 "CREATE TABLE WideCodeInput(k INT64,s STRING,v INT64,d DATE)");
   {
@@ -530,6 +531,7 @@ TEST_F(RelationalRegressionTest,
 }
 
 TEST_F(RelationalRegressionTest, DictionaryCountTopNWith32BitCodes) {
+  ScopedEnvVar no_analyze_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
   RelationalRun(*rs_, "CREATE TABLE Code32Input(k INT64,s STRING,g INT64)");
   {
     auto setup = rs_->BeginContext();
@@ -744,6 +746,7 @@ TEST_F(RelationalRegressionTest,
 
 TEST_F(RelationalRegressionTest,
        LiteralLikeFiltersKeepDictionaryAndRowAnswers) {
+  ScopedEnvVar no_analyze_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
   RelationalRun(
       *rs_,
       "CREATE TABLE LikeInput(k INT64,s STRING,t STRING,label STRING,n INT64)");

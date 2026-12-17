@@ -644,7 +644,7 @@ def main(suite="tpcds"):
             raise ValueError('native fixture has no matching dataset provenance; load a fresh fixture without --fixture')
     if not a.fixture:
         with (out / 'load.log').open('w') as log:
-            subprocess.run([str(binary), str(fixture), '--load', str(dataset)], stdout=log, stderr=log, check=True)
+            subprocess.run([str(binary), str(fixture), '--load-compact', str(dataset)], stdout=log, stderr=log, check=True)
         dump(fixture_metadata, data_identity)
     if a.prepare_only:
         print('prepared', dataset, fixture); return

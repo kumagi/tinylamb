@@ -4508,9 +4508,10 @@ bool Database::AutoCompactTableForAnalyze(TransactionContext& ctx,
                                           std::string_view schema_name) {
   const char* analyze_tlcs =
       ::tinylamb::platform::GetEnv("TINYLAMB_ANALYZE_AUTO_TLCS");
-  return analyze_tlcs != nullptr && analyze_tlcs[0] != '\0' &&
-         analyze_tlcs[0] != '0' && AutoTlcsEnabled() &&
-         TryAutoCompactTable(ctx, schema_name);
+  const bool enabled =
+      analyze_tlcs == nullptr || analyze_tlcs[0] == '\0' ||
+      ::tinylamb::platform::EnvTruthy("TINYLAMB_ANALYZE_AUTO_TLCS");
+  return enabled && AutoTlcsEnabled() && TryAutoCompactTable(ctx, schema_name);
 }
 
 void Database::OnBulkInsertCommitted(std::string_view table_name) {

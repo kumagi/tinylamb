@@ -1211,6 +1211,8 @@ class TinylambEngine(QueryEngine):
                 if len(batch) >= 100:
                     flush()
             flush()
+        with self.conn.cursor() as cur:
+            cur.execute(f"ANALYZE {table.name}")
 
     def _open_conn(self):
         import psycopg2
