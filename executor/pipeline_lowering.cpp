@@ -22,6 +22,7 @@
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/scan_filter.hpp"
+#include "executor/detail/search_predicate.hpp"
 #include "executor/full_scan.hpp"
 #include "executor/index_only_scan.hpp"
 #include "executor/index_scan.hpp"
@@ -2188,6 +2189,51 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     }
     RETURN_IF_FAIL(lower(sel->Src(), out));
     bool enforced = sel->ChildAppliesPredicate();
+    if (!enforced && sel->Predicate() != nullptr) {
+      const bool only_renames = rg::all_of(out->operators, [](const auto& op) {
+        return Dyn<const RenameOp>(op.get()) != nullptr;
+      });
+      if (only_renames) {
+        if (auto* ptss = Dyn<ParallelTableScanSource>(out->source.get());
+            ptss != nullptr && ptss->TablePtr() != nullptr &&
+            ptss->TablePtr()->SearchIndexCount() > 0 &&
+            !EnvOff("TINYLAMB_DISABLE_SEARCH_INDEX")) {
+          const Table& tbl = *ptss->TablePtr();
+          const Schema& filter_sc = sel->Src()->GetSchema();
+          const auto& proj = ptss->ProjectionSlots();
+          for (const Expression& conj : SplitConjuncts(sel->Predicate())) {
+            const auto matched =
+                relational_detail::MatchSearchIndexPredicate(conj);
+            if (!matched) {
+              continue;
+            }
+            const int off = filter_sc.Offset(matched->column);
+            if (off < 0 || (proj.has_value() &&
+                            static_cast<size_t>(off) >= proj->size())) {
+              continue;
+            }
+            const slot_t tcol = proj.has_value()
+                                    ? (*proj)[static_cast<size_t>(off)]
+                                    : static_cast<slot_t>(off);
+            if (!matched->exact &&
+                tbl.GetSchema().GetColumn(tcol).GetCollation() != 0) {
+              continue;
+            }
+            bool bound = false;
+            for (size_t i = 0; i < tbl.SearchIndexCount(); ++i) {
+              if (tbl.GetSearchIndex(i).sc_.key_.front() == tcol) {
+                ptss->SetSearchIndexHint(i, matched->query, matched->exact);
+                bound = true;
+                break;
+              }
+            }
+            if (bound) {
+              break;
+            }
+          }
+        }
+      }
+    }
     if (!enforced && out->operators.empty()) {
       if (auto* ses = Dyn<StreamingExecutorSource>(out->source.get())) {
         if (const auto* idx = Dyn<const IndexScan>(ses->Underlying().get())) {

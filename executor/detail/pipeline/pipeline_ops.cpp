@@ -8,6 +8,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "table/search_index.hpp"
+
 #if defined(__AVX2__)
 #include <immintrin.h>
 #elif defined(__ARM_NEON)
@@ -1932,9 +1934,70 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
   rejected_by_membership_ = false;
   use_full_scan_tlcs_ = false;
   lstable_fast_path_ = false;
+  used_search_index_ = false;
+  search_rows_.clear();
+  search_positions_.clear();
+  search_cursor_ = 0;
   next_lstable_block_.store(0, std::memory_order_relaxed);
   lstable_fast_generation_ = 0;
   lstable_fast_first_pid_ = 0;
+  if (search_hint_.has_value() && table_ != nullptr && ctx != nullptr &&
+      ctx->txn != nullptr &&
+      search_hint_->index_pos < table_->SearchIndexCount() &&
+      !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_SEARCH_INDEX")) {
+    const Index& sidx = table_->GetSearchIndex(search_hint_->index_pos);
+    auto idx_guard = ctx->txn->txn_.AcquireIndexReadGuard(sidx.Root());
+    if (!ctx->txn->txn_.IndexKeysMayBeStale(sidx.Root())) {
+      constexpr size_t kLikeCandidateShare = 4;
+      const size_t approx_rows = estimated_rows_.value_or(0);
+      const size_t budget =
+          !search_hint_->exact && approx_rows != 0
+              ? std::max<size_t>(approx_rows / kLikeCandidateShare * 4, 4096)
+              : std::max<size_t>(size_t{1} << 16, approx_rows);
+      ASSIGN_OR_RETURN(SearchCandidates, candidates,
+                       CollectSearchCandidates(ctx->txn->txn_, sidx,
+                                               search_hint_->query, budget));
+      if (!search_hint_->exact && approx_rows != 0 &&
+          candidates.positions.size() * kLikeCandidateShare > approx_rows) {
+        candidates.over_budget = true;
+      }
+      if (!candidates.over_budget) {
+        search_rows_.reserve(candidates.positions.size());
+        search_positions_.reserve(candidates.positions.size());
+        for (const RowPosition& pos : candidates.positions) {
+          StatusOr<Row> read = table_->Read(ctx->txn->txn_, pos);
+          if (!read.HasValue()) {
+            if (read.GetStatus() == Status::kNotExists) {
+              continue;
+            }
+            return read.GetStatus();
+          }
+          Row full = read.MoveValue();
+          if (projection_.has_value()) {
+            std::vector<Value> projected;
+            projected.reserve(projection_->size());
+            for (const slot_t col : *projection_) {
+              if (col >= full.Count()) {
+                return StatusError(StatusCode::kCorrupt,
+                                   "search index projection out of bounds");
+              }
+              projected.push_back(std::move(full.values_[col]));
+            }
+            search_rows_.emplace_back(std::move(projected));
+          } else {
+            search_rows_.push_back(std::move(full));
+          }
+          search_positions_.push_back(pos);
+        }
+        used_search_index_ = true;
+        active_workers_ = std::max<size_t>(1, worker_count);
+        workers_.clear();
+        workers_.resize(active_workers_);
+        opened_ = true;
+        return Status::kSuccess;
+      }
+    }
+  }
   if (worker_count <= 1 && table_ != nullptr && ctx != nullptr &&
       ctx->txn != nullptr && table_->GetBackingTlcsStore() != nullptr &&
       HasRuntimeFilters() && row_filter_ == nullptr) {
@@ -3097,6 +3160,23 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
   if (w.eof) {
     return false;
   }
+  if (used_search_index_) {
+    if (worker_id != 0 || search_cursor_ >= search_rows_.size()) {
+      w.eof = true;
+      return false;
+    }
+    out->Reset(output_schema_);
+    while (search_cursor_ < search_rows_.size() && out->Size() < max_rows) {
+      out->Append(search_rows_[search_cursor_],
+                  capture_positions_ ? search_positions_[search_cursor_]
+                                     : RowPosition());
+      ++search_cursor_;
+    }
+    if (search_cursor_ >= search_rows_.size()) {
+      w.eof = true;
+    }
+    return out->Size() > 0;
+  }
   if (lstable_fast_path_ && lstable_store_ != nullptr &&
       !w.lstable_mvcc_fallback) {
     return NextBatchLSTableFast(ctx, worker_id, out, max_rows);
@@ -3313,6 +3393,9 @@ void ParallelTableScanSource::DumpExplain(std::ostream& out, int indent) const {
   }
   if (row_filter_ != nullptr) {
     out << " worker-filter";
+  }
+  if (used_search_index_) {
+    out << " search_index_scans=1";
   }
   if (!runtime_filters_.empty()) {
     out << " (runtime filter: " << runtime_filters_[0].group->Describe()

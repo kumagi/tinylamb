@@ -692,8 +692,9 @@ bool ConsumeKeyword(SV* in, SV kw, bool allow_lparen = false) {
   return true;
 }
 
-ExecOr ExecuteNestedArrayUpdate(Txn& ctx, const UpdateStatement& update,
-                                Table* table) {
+ExecOr ExecuteNestedArrayUpdate(
+    Txn& ctx, const UpdateStatement& update, Table* table,
+    const PipelineContext::SubqueryExecuteFn& subq_exec) {
   const Schema& schema = table->GetSchema();
   struct ResolvedItem {
     size_t offset;
@@ -820,8 +821,7 @@ ExecOr ExecuteNestedArrayUpdate(Txn& ctx, const UpdateStatement& update,
           break;
         case NestedDmlItem::Kind::kInsert:
           if (item.insert_query) {
-            auto produced =
-                rd::ExecuteQuery(ctx, *item.insert_query, &outer, {});
+            auto produced = subq_exec(ctx, *item.insert_query, &outer, {});
             if (!produced) {
               return InvArg(produced.GetStatus().GetMessage());
             }
@@ -1496,9 +1496,11 @@ bool TableHasIndex(const Table& tbl, SV lowered) {
          any(tbl.VectorIndexCount(),
              [&](size_t i) { return tbl.GetVectorIndex(i).sc.name_; });
 }
-StatusOr<Schema> MaterializeQueryRows(Txn& ctx, const SelectStatement& query,
-                                      vector<Row>* rows, Str* err) {
-  auto res = rd::ExecuteQuery(ctx, query, nullptr, {});
+StatusOr<Schema> MaterializeQueryRows(
+    Txn& ctx, const SelectStatement& query,
+    const PipelineContext::SubqueryExecuteFn& subq_exec, vector<Row>* rows,
+    Str* err) {
+  auto res = subq_exec(ctx, query, nullptr, {});
   if (!res) {
     return MaterializeFailure(res.GetStatus(), err);
   }
@@ -2086,7 +2088,7 @@ ExecOr SqlEngine::ExecuteMerge(Txn& ctx, const MergeStatement& merge) {
   const Str& tgt_qual =
       merge.TargetAlias().empty() ? merge.TargetTable() : merge.TargetAlias();
   ASSIGN_OR_RETURN(rd::Relation, src_rel,
-                   rd::ExecuteQuery(ctx, *merge.Source(), nullptr, {}));
+                   MakeSubqueryExecutor()(ctx, *merge.Source(), nullptr, {}));
   RETURN_IF_FAIL(src_rel.GetStatus());
   const Str src_alias = !merge.SourceAlias().empty() ? merge.SourceAlias()
                         : IdEq(tgt_qual, "__merge_source")
@@ -2849,7 +2851,8 @@ ExecOr SqlEngine::ExecuteCreateTable(Txn& ctx,
   if (create.IsAsSelect()) {
     ASSIGN_OR_RETURN(
         Schema, mat_schema,
-        MaterializeQueryRows(ctx, *create.AsQuery(), &rows, &last_error_));
+        MaterializeQueryRows(ctx, *create.AsQuery(), MakeSubqueryExecutor(),
+                             &rows, &last_error_));
     if (!create.Columns().empty()) {
       if (mat_schema.ColumnCount() != create.Columns().size()) {
         return FailInvCode(&last_error_,
@@ -2991,9 +2994,10 @@ ExecOr SqlEngine::ExecuteInsert(Txn& ctx, InsertStatement& insert) {
       RETURN_IF_FAIL(check_width(sel->SelectList().size(), true));
     }
     clear_plan_cache_candidate();
-    RETURN_IF_FAIL(
-        MaterializeQueryRows(ctx, *insert.Query(), &rows, &last_error_)
-            .GetStatus());
+    RETURN_IF_FAIL(MaterializeQueryRows(ctx, *insert.Query(),
+                                        MakeSubqueryExecutor(), &rows,
+                                        &last_error_)
+                       .GetStatus());
   } else {
     if (insert.Values().empty()) {
       return FailInvCode(&last_error_,
@@ -3250,7 +3254,8 @@ ExecOr SqlEngine::ExecuteUpdate(Txn& ctx, UpdateStatement& update) {
   ASSIGN_OR_RETURN(TablePtr, table, GetTableOrErr(ctx, tname, &last_error_));
   last_dml_table_ = tname;
   if (update.HasNestedDml()) {
-    return ExecuteNestedArrayUpdate(ctx, update, table.get());
+    return ExecuteNestedArrayUpdate(ctx, update, table.get(),
+                                    MakeSubqueryExecutor());
   }
   const Schema& schema = table->GetSchema();
   const bool single = schema.ColumnCount() == 1;
@@ -3472,7 +3477,8 @@ ExecOr SqlEngine::ExecuteCreateMaterializedView(
   vector<Row> rows;
   ASSIGN_OR_RETURN(
       Schema, mat_schema,
-      MaterializeQueryRows(ctx, *create.Query(), &rows, &last_error_));
+      MaterializeQueryRows(ctx, *create.Query(), MakeSubqueryExecutor(), &rows,
+                           &last_error_));
   ASSIGN_OR_RETURN(vector<Column>, cols,
                    InferDerivedColumns(mat_schema, rows, false, &last_error_));
   ASSIGN_OR_RETURN(Table, table,

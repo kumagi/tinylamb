@@ -1220,39 +1220,6 @@ const Column* FindColumnCi(const Schema& schema, string_view name) {
   return idx ? &schema.GetColumn(*idx) : nullptr;
 }
 
-bool WhereUsesSearchIndex(const SelStmt& select, TxnCtx& ctx) {
-  if (!select.WhereClause() || select.Sources().empty()) {
-    return false;
-  }
-  for (const Expr& conjunct : SplitConjuncts(select.WhereClause())) {
-    const auto m = rd::MatchSearchIndexPredicate(conjunct, /*shape_only=*/true);
-    if (!m) {
-      continue;
-    }
-    for (const SelSrc& src : select.Sources()) {
-      if (src.table.empty() || src.query || src.unnest ||
-          (!m->column.schema.empty() &&
-           !SourceMatchesQualifier(src, m->column.schema))) {
-        continue;
-      }
-      auto tbl = ctx.GetTable(src.table);
-      if (!tbl.HasValue() || tbl.Value()->SearchIndexCount() == 0) {
-        continue;
-      }
-      const Schema& sc = tbl.Value()->GetSchema();
-      if (auto idx = FindColumnIdxCi(sc, m->column.name);
-          idx && (m->exact || sc.GetColumn(*idx).GetCollation() == 0)) {
-        for (size_t k = 0; k < tbl.Value()->SearchIndexCount(); ++k) {
-          if (tbl.Value()->GetSearchIndex(k).sc_.key_.front() == *idx) {
-            return true;
-          }
-        }
-      }
-    }
-  }
-  return false;
-}
-
 bool PostRewriteNeedsRelational(
     const SelStmt& select, const LiftedCtes* lifted = nullptr,
     bool include_grouping = true,
@@ -7345,10 +7312,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       return emit_relational();
     }
     return ExecuteSetOperation(sel, ctx);
-  }
-  if (!force_relational_fallback_ && !for_update && !has_table_sample &&
-      !sel.AsStruct() && WhereUsesSearchIndex(sel, ctx)) {
-    return emit_relational();
   }
   // Lift uncorrelated scalar-aggregate subqueries in WHERE or HAVING
   // (guaranteed to produce exactly 1 row) to a derived CROSS JOIN so Cascades

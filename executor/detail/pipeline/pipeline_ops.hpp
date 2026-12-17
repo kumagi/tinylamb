@@ -263,6 +263,17 @@ class ParallelTableScanSource final : public PipelineSource {
   void SetCapturePositions(bool capture) noexcept {
     capture_positions_ = capture;
   }
+  void SetSearchIndexHint(size_t search_index_pos, std::string query,
+                          bool exact) {
+    search_hint_ = SearchHint{.index_pos = search_index_pos,
+                              .query = std::move(query),
+                              .exact = exact};
+  }
+  [[nodiscard]] const Table* TablePtr() const noexcept { return table_; }
+  [[nodiscard]] const std::optional<std::vector<slot_t>>& ProjectionSlots()
+      const noexcept {
+    return projection_;
+  }
 
  private:
   struct IntRuntimeFilterEntry {
@@ -348,6 +359,12 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] Status FillTypedBatch(Iterator* iter, TypedCellBatch* batch,
                                       DataChunk* out, size_t max_rows) const;
 
+  struct SearchHint {
+    size_t index_pos{0};
+    std::string query;
+    bool exact{false};
+  };
+
   const Table* table_{nullptr};
   Schema output_schema_;
   std::optional<std::vector<slot_t>> projection_;
@@ -383,6 +400,11 @@ class ParallelTableScanSource final : public PipelineSource {
   mutable std::atomic<size_t> next_lstable_block_{0};
   uint64_t lstable_fast_generation_{0};
   page_id_t lstable_fast_first_pid_{0};
+  std::optional<SearchHint> search_hint_;
+  bool used_search_index_{false};
+  std::vector<Row> search_rows_;
+  std::vector<RowPosition> search_positions_;
+  size_t search_cursor_{0};
   bool opened_{false};
   size_t active_workers_{1};
   std::vector<WorkerState> workers_;
