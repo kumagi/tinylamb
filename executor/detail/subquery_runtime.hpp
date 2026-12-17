@@ -246,12 +246,7 @@ struct ExecutionRuntime {
   size_t base_scan_cache_hits{0}, aggregate_input_rows{0};
   size_t aggregate_groups{0}, aggregate_updates{0};
   double aggregate_ms{0}, planning_ms{0}, join_estimate_ms{0};
-  size_t partitioned_aggregate_merges{0}, partitioned_numeric_aggregations{0};
-  size_t dictionary_aggregations{0}, dictionary_summary_aggregations{0};
-  size_t dictionary_aggregate_rows{0}, partitioned_dictionary_aggregations{0};
-  size_t pushed_group_rows{0}, pushed_group_joins{0};
-  size_t transfer_seed_rows{0}, transfer_scan_tested{0};
-  size_t transfer_scan_rejected{0}, streamed_grouped_joins{0};
+  size_t streamed_grouped_joins{0};
   size_t selective_index_scans{0}, selective_index_rows{0};
   size_t search_index_scans{0}, search_index_candidates{0};
   size_t search_index_fallbacks{0}, search_index_postings{0};

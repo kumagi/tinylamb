@@ -772,15 +772,12 @@ TEST_F(RelationalRegressionTest, NumericProjectionAccountsForLateTextValues) {
               std::vector<Row>(
                   {Row({Value(1), Value(1)}), Row({Value(2), Value(2)}),
                    Row({fallback, Value()}), Row({Value(4), Value(4)})}));
-    if (!text) {
-      EXPECT_EQ(result.Value().charged_bytes_, original_charge);
-    } else {
-      size_t expected_charge = 0;
-      for (const auto& row : result.Value().rows) {
-        expected_charge += EstimateRowBytes(row);
-      }
-      EXPECT_EQ(result.Value().charged_bytes_, expected_charge);
+    size_t expected_charge = 0;
+    for (const auto& row : result.Value().rows) {
+      expected_charge += EstimateRowBytes(row);
     }
+    EXPECT_EQ(result.Value().charged_bytes_, expected_charge);
+    EXPECT_LE(result.Value().charged_bytes_, original_charge);
   }
 }
 

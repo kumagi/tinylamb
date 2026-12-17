@@ -2984,18 +2984,7 @@ void RelationalExecutor::Dump(std::ostream& output, int /*indent*/) const {
   kv("topn_finish_input_rows", rt.topn_finish_input_rows);
   kv("planning_ms", rt.planning_ms);
   kv("join_estimate_ms", rt.join_estimate_ms);
-  kv("dictionary_aggregations", rt.dictionary_aggregations);
-  kv("dictionary_summary_aggregations", rt.dictionary_summary_aggregations);
-  kv("dictionary_aggregate_rows", rt.dictionary_aggregate_rows);
-  kv("partitioned_dictionary_aggregations",
-     rt.partitioned_dictionary_aggregations);
-  kv("partitioned_numeric_aggregations", rt.partitioned_numeric_aggregations);
   kv("aggregate_ms", rt.aggregate_ms);
-  kv("pushed_group_rows", rt.pushed_group_rows);
-  kv("pushed_group_joins", rt.pushed_group_joins);
-  kv("transfer_seed_rows", rt.transfer_seed_rows);
-  kv("transfer_scan_tested", rt.transfer_scan_tested);
-  kv("transfer_scan_rejected", rt.transfer_scan_rejected);
   kv("streamed_grouped_joins", rt.streamed_grouped_joins);
   kv("selective_index_scans", rt.selective_index_scans);
   kv("selective_index_rows", rt.selective_index_rows);
