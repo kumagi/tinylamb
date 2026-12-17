@@ -190,8 +190,6 @@ bool TupleDataCollection::AppendChunk(const DataChunk& chunk) {
   }
   const size_t w = layout_.RowWidth();
   const size_t ncols = layout_.ColumnCount();
-  const bool has_sel = chunk.HasSelection();
-  const uint32_t* sel = has_sel ? chunk.Selection().data() : nullptr;
 
   size_t done = 0;
   while (done < n) {
@@ -212,31 +210,34 @@ bool TupleDataCollection::AppendChunk(const DataChunk& chunk) {
       if (col.Type() != expected) {
         return false;
       }
-      const bool has_nulls = !col.NullBitmap().empty();
+      const UnifiedVectorFormat uvf = col.ToUnifiedFormat(&chunk);
+      const bool has_nulls = uvf.format == VectorFormat::kConstant
+                                 ? uvf.const_is_null
+                                 : (uvf.null_bitmap != nullptr);
       switch (expected) {
         case ValueType::kInt64:
         case ValueType::kDate: {
-          const int64_t* src = col.IntegerData().data();
           for (size_t i = 0; i < take; ++i) {
-            const size_t r = has_sel ? sel[done + i] : (done + i);
+            const size_t lr = done + i;
             uint8_t* row = base + i * w;
-            if (has_nulls && col.IsNull(r)) {
+            if (has_nulls && uvf.IsNull(lr)) {
               TupleRowLayout::SetNullBit(row, c);
             } else {
-              std::memcpy(row + off, &src[r], sizeof(int64_t));
+              const int64_t v = uvf.IntAt(lr);
+              std::memcpy(row + off, &v, sizeof(int64_t));
             }
           }
           break;
         }
         case ValueType::kDouble: {
-          const double* src = col.DoubleData().data();
           for (size_t i = 0; i < take; ++i) {
-            const size_t r = has_sel ? sel[done + i] : (done + i);
+            const size_t lr = done + i;
             uint8_t* row = base + i * w;
-            if (has_nulls && col.IsNull(r)) {
+            if (has_nulls && uvf.IsNull(lr)) {
               TupleRowLayout::SetNullBit(row, c);
             } else {
-              std::memcpy(row + off, &src[r], sizeof(double));
+              const double v = uvf.DoubleAt(lr);
+              std::memcpy(row + off, &v, sizeof(double));
             }
           }
           break;
@@ -244,12 +245,12 @@ bool TupleDataCollection::AppendChunk(const DataChunk& chunk) {
         case ValueType::kVarChar:
         case ValueType::kBytes: {
           for (size_t i = 0; i < take; ++i) {
-            const size_t r = has_sel ? sel[done + i] : (done + i);
+            const size_t lr = done + i;
             uint8_t* row = base + i * w;
-            if (has_nulls && col.IsNull(r)) {
+            if (has_nulls && uvf.IsNull(lr)) {
               TupleRowLayout::SetNullBit(row, c);
             } else {
-              const std::string_view sv = col.StringViewAt(r);
+              const std::string_view sv = uvf.StringViewAt(lr);
               StringSlice sl;
               if (sv.size() <= StringSlice::kInlineLimit) {
                 sl = StringSlice::MakeInline(sv);

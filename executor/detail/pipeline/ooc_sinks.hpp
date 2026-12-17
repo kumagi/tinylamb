@@ -69,6 +69,9 @@ class OocSortSink final : public PipelineSink {
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
     return true;
   }
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return true;
+  }
   [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
     return size_t{256} << 10;
   }
@@ -953,6 +956,9 @@ class OocHashBuildSink final : public PipelineSink {
   [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
     return size_t{64} << 10;
   }
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return true;
+  }
   [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
   Status Init(PipelineContext* ctx, size_t worker_count) override;
   Status Consume(PipelineContext* ctx, size_t worker_id,
@@ -1405,6 +1411,9 @@ class OocWindowSink final : public PipelineSink {
     return runtime_streamed_partitions_->load(std::memory_order_relaxed);
   }
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return true;
+  }
   [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
     return size_t{256} << 10;
   }
@@ -2302,6 +2311,9 @@ class OocSharedCteSink final : public PipelineSink {
   ~OocSharedCteSink() override;
 
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
+    return true;
+  }
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return true;
   }
   Status Init(PipelineContext* ctx, size_t worker_count) override;

@@ -3220,17 +3220,23 @@ void FillVecTruthyAndNull(const VecSlot& s, size_t n,
 bool EmitVecSlotToColumn(const VecSlot& top, size_t n, ColumnVector* out) {
   if (top.is_scalar) {
     if (top.scalar_null) {
-      out->AppendNullBatch(n);
+      out->SetConstant(Value(), n);
       return true;
     }
-    if (top.type == VT::kInt64 || top.type == VT::kDate) {
-      std::vector<int64_t> vals(n, top.scalar_int);
-      out->AppendIntBatch(top.type, false, vals.data(), nullptr, n);
+    if (top.type == VT::kInt64) {
+      out->SetConstant(Value(top.scalar_int), n);
+      return true;
+    }
+    if (top.type == VT::kDate) {
+      out->SetConstant(Value::DateFromDays(top.scalar_int), n);
       return true;
     }
     if (top.type == VT::kDouble) {
-      std::vector<double> vals(n, top.scalar_double);
-      out->AppendDoubleBatch(vals.data(), nullptr, n);
+      out->SetConstant(Value(top.scalar_double), n);
+      return true;
+    }
+    if (top.type == VT::kVarChar) {
+      out->SetConstant(Value(std::string(top.scalar_varchar)), n);
       return true;
     }
     return false;

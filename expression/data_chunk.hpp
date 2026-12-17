@@ -140,6 +140,69 @@ class StringArena {
   size_t offset_{0};
 };
 
+class DataChunk;
+
+enum class VectorFormat : uint8_t {
+  kFlat = 0,
+  kConstant = 1,
+  kDict8 = 2,
+};
+
+// Unified read-only view over Flat, Constant, and Dict8 ColumnVectors
+// (optionally combined with a DataChunk's SelectionVector).
+struct UnifiedVectorFormat {
+  VectorFormat format{VectorFormat::kFlat};
+  ValueType type{ValueType::kNull};
+  bool is_unsigned{false};
+  bool const_is_null{false};
+  const uint32_t* sel{nullptr};
+  const uint64_t* null_bitmap{nullptr};
+  size_t null_words{0};
+  const int64_t* ints{nullptr};
+  const double* doubles{nullptr};
+  const StringSlice* strings{nullptr};
+  const uint8_t* dict_codes{nullptr};
+  const std::vector<std::string>* dict_entries{nullptr};
+
+  [[nodiscard]] size_t RowIndex(size_t logical_row) const noexcept {
+    if (format == VectorFormat::kConstant) {
+      return 0;
+    }
+    return sel != nullptr ? static_cast<size_t>(sel[logical_row]) : logical_row;
+  }
+
+  [[nodiscard]] bool IsNull(size_t logical_row) const noexcept {
+    if (format == VectorFormat::kConstant) {
+      return const_is_null;
+    }
+    if (null_bitmap == nullptr) {
+      return false;
+    }
+    const size_t idx = RowIndex(logical_row);
+    const size_t w = idx >> 6;
+    return w < null_words && ((null_bitmap[w] >> (idx & 63U)) & 1U) != 0U;
+  }
+
+  [[nodiscard]] int64_t IntAt(size_t logical_row) const noexcept {
+    return ints[RowIndex(logical_row)];
+  }
+
+  [[nodiscard]] double DoubleAt(size_t logical_row) const noexcept {
+    return doubles[RowIndex(logical_row)];
+  }
+
+  [[nodiscard]] std::string_view StringViewAt(
+      size_t logical_row) const noexcept {
+    const size_t idx = RowIndex(logical_row);
+    if (format == VectorFormat::kDict8 && dict_entries != nullptr) {
+      const uint8_t c = dict_codes[idx];
+      return c < dict_entries->size() ? std::string_view((*dict_entries)[c])
+                                      : std::string_view{};
+    }
+    return strings[idx].View();
+  }
+};
+
 class ColumnVector {
  public:
   explicit ColumnVector(ValueType type = ValueType::kNull,
@@ -171,6 +234,13 @@ class ColumnVector {
       const std::shared_ptr<const std::vector<std::string>>& dict,
       const uint8_t* codes, const uint8_t* nulls, size_t count,
       ZoneMap* zone_map = nullptr);
+  // Initializes this column as an O(1) constant vector repeating `value`
+  // `count` times without allocating per-row buffers.
+  void SetConstant(const Value& value, size_t count);
+  [[nodiscard]] bool IsConstant() const noexcept { return is_constant_; }
+  void MaterializeConstant() const;
+  [[nodiscard]] UnifiedVectorFormat ToUnifiedFormat(
+      const DataChunk* chunk = nullptr) const noexcept;
   void Reset();
   void Reserve(size_t capacity);
   void ReserveAdditional(size_t extra);
@@ -181,15 +251,27 @@ class ColumnVector {
   [[nodiscard]] bool IsNull(size_t index) const;
   [[nodiscard]] Value ValueAt(size_t index) const;
   [[nodiscard]] const std::vector<uint64_t>& NullBitmap() const {
+    if (is_constant_) {
+      MaterializeConstant();
+    }
     return null_bitmap_;
   }
   [[nodiscard]] const std::vector<int64_t>& IntegerData() const {
+    if (is_constant_) {
+      MaterializeConstant();
+    }
     return integers_;
   }
   [[nodiscard]] const std::vector<double>& DoubleData() const {
+    if (is_constant_) {
+      MaterializeConstant();
+    }
     return doubles_;
   }
   [[nodiscard]] const std::vector<std::string>& StringData() const {
+    if (is_constant_) {
+      MaterializeConstant();
+    }
     if (!dict_materialized_) {
       MaterializeDictStrings();
     }
@@ -199,6 +281,9 @@ class ColumnVector {
     return strings_;
   }
   [[nodiscard]] const std::vector<StringSlice>& StringSlices() const {
+    if (is_constant_) {
+      MaterializeConstant();
+    }
     if (!dict_materialized_) {
       MaterializeDictStrings();
     }
@@ -206,6 +291,10 @@ class ColumnVector {
   }
   [[nodiscard]] std::string_view StringViewAt(size_t index) const noexcept {
     assert(index < size_ && "ColumnVector::StringViewAt out of range");
+    if (is_constant_) {
+      return string_slices_.empty() ? std::string_view{}
+                                    : string_slices_[0].View();
+    }
     if (!dict_materialized_ && dict_entries_ != nullptr) {
       const uint8_t c = dict_codes_[index];
       return c < dict_entries_->size() ? std::string_view((*dict_entries_)[c])
@@ -263,6 +352,8 @@ class ColumnVector {
     std::vector<uint8_t>().swap(dict_codes_);
     dict_entries_.reset();
     dict_materialized_ = true;
+    is_constant_ = false;
+    const_is_null_ = false;
     std::vector<Value>().swap(nested_);
     return true;
   }
@@ -323,9 +414,11 @@ class ColumnVector {
   bool observed_collation_{false};
   bool mixed_collation_{false};
   size_t size_{0};
-  std::vector<uint64_t> null_bitmap_;
-  std::vector<int64_t> integers_;
-  std::vector<double> doubles_;
+  mutable bool is_constant_{false};
+  bool const_is_null_{false};
+  mutable std::vector<uint64_t> null_bitmap_;
+  mutable std::vector<int64_t> integers_;
+  mutable std::vector<double> doubles_;
   mutable std::vector<StringSlice> string_slices_;
   mutable std::shared_ptr<StringArena> string_arena_;
   mutable std::vector<std::shared_ptr<const StringArena>> retained_arenas_;
@@ -334,7 +427,7 @@ class ColumnVector {
   std::shared_ptr<const std::vector<std::string>> dict_entries_;
   std::vector<uint8_t> dict_codes_;
   mutable bool dict_materialized_{true};
-  std::vector<Value> nested_;
+  mutable std::vector<Value> nested_;
 };
 
 // A fixed-schema, column-oriented batch. Row positions travel with the batch

@@ -1257,7 +1257,8 @@ Status OocSortSink::Consume(PipelineContext* ctx, size_t worker_id,
     }
     const size_t bytes = BufferedChunkBytes(input);
     const size_t held = columnar_memory_->HeldBytes();
-    if (worker_id == 0 && input.HasLayout(input_schema_) &&
+    if (worker_id == 0 && !input.HasSelection() &&
+        input.HasLayout(input_schema_) &&
         input.Size() <= std::numeric_limits<uint32_t>::max() &&
         input.ColumnAt(*key_slot).Type() == ValueType::kInt64 &&
         !input.ColumnAt(*key_slot).IsUnsigned() &&

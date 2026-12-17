@@ -4034,6 +4034,9 @@ Status OocSharedCteSink::Combine(PipelineContext* ctx) {
           // Materialize dictionary-encoded string columns before publishing
           // chunks for concurrent read-only parallel scans.
           for (size_t c = 0; c < ch.ColumnCount(); ++c) {
+            if (ch.ColumnAt(c).IsConstant()) {
+              ch.ColumnAt(c).MaterializeConstant();
+            }
             if (ch.ColumnAt(c).HasDictCodes()) {
               (void)ch.ColumnAt(c).StringViewAt(0);
             }

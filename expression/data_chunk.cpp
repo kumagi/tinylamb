@@ -369,6 +369,9 @@ void ColumnVector::RetainArenasFrom(const ColumnVector& source) {
 }
 
 void ColumnVector::PromoteToHeterogeneous() {
+  if (is_constant_) {
+    MaterializeConstant();
+  }
   if (!dict_materialized_) {
     MaterializeDictStrings();
   }
@@ -424,6 +427,9 @@ bool ColumnVector::PrepareAppendScalar(ValueType in_type, bool in_unsigned,
 
 template <typename ValRef>
 void ColumnVector::AppendImpl(ValRef&& value) {
+  if (is_constant_) {
+    MaterializeConstant();
+  }
   if (!dict_materialized_) {
     MaterializeDictStrings();
   }
@@ -483,6 +489,13 @@ void ColumnVector::Append(Value&& value) { AppendImpl(std::move(value)); }
 
 void ColumnVector::AppendFrom(const ColumnVector& source, size_t index) {
   assert(index < source.Size() && "ColumnVector::AppendFrom out of range");
+  if (is_constant_) {
+    MaterializeConstant();
+  }
+  if (source.is_constant_) {
+    Append(source.ValueAt(0));
+    return;
+  }
   if (!dict_materialized_) {
     MaterializeDictStrings();
   }
@@ -590,6 +603,24 @@ void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
                                      IdxFn&& index_at) {
   if (count == 0) {
     return;
+  }
+  if (source.is_constant_) {
+    if (size_ == 0 && !heterogeneous_ &&
+        (type_ == ValueType::kNull || type_ == source.type_)) {
+      SetConstant(source.ValueAt(0), count);
+      return;
+    }
+    if (is_constant_) {
+      MaterializeConstant();
+    }
+    const Value cv = source.ValueAt(0);
+    for (size_t i = 0; i < count; ++i) {
+      Append(cv);
+    }
+    return;
+  }
+  if (is_constant_) {
+    MaterializeConstant();
   }
   if (!dict_materialized_) {
     MaterializeDictStrings();
@@ -723,6 +754,9 @@ void ColumnVector::AppendNullBatch(size_t count, ZoneMap* zone_map) {
   if (count == 0) {
     return;
   }
+  if (is_constant_) {
+    MaterializeConstant();
+  }
   if (!dict_materialized_) {
     MaterializeDictStrings();
   }
@@ -813,6 +847,9 @@ void VisitColStorage(ValueType type, bool hetero, std::vector<int64_t>& ints,
 
 bool ColumnVector::PrepareTypedBatch(ValueType vt, bool want_unsigned,
                                      bool check_plain_text) {
+  if (is_constant_) {
+    MaterializeConstant();
+  }
   if (!heterogeneous_ && type_ == ValueType::kNull) {
     type_ = vt;
     unsigned_ = want_unsigned;
@@ -1046,6 +1083,9 @@ void ColumnVector::AppendDictCodeBatch(
   if (count == 0 || codes == nullptr || dict == nullptr || dict->empty()) {
     return;
   }
+  if (is_constant_) {
+    MaterializeConstant();
+  }
   if (size_ == 0 && !heterogeneous_ &&
       (type_ == ValueType::kVarChar || type_ == ValueType::kNull) &&
       collation_ == Collation::kNone && !mixed_collation_) {
@@ -1140,8 +1180,155 @@ void ColumnVector::AppendDictCodeBatch(
   AppendStringViewBatch(views.data(), nulls, count, zone_map);
 }
 
+void ColumnVector::SetConstant(const Value& value, size_t count) {
+  Reset();
+  if (count == 0) {
+    type_ = value.type;
+    unsigned_ = value.IsUnsigned();
+    return;
+  }
+  if (value.IsInterval() || value.IsVector() || value.IsJson()) {
+    Reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      Append(value);
+    }
+    return;
+  }
+  size_ = count;
+  is_constant_ = true;
+  if (value.IsNull()) {
+    type_ = ValueType::kNull;
+    const_is_null_ = true;
+    return;
+  }
+  type_ = value.type;
+  unsigned_ = value.IsUnsigned();
+  const_is_null_ = false;
+  switch (type_) {
+    case ValueType::kInt64:
+      integers_.push_back(value.value.int_value);
+      break;
+    case ValueType::kDate:
+      integers_.push_back(value.DateDays());
+      break;
+    case ValueType::kDouble:
+      doubles_.push_back(value.value.double_value);
+      break;
+    case ValueType::kVarChar:
+      ObserveCollation(value);
+      PushRecycledString(value.value.varchar_value);
+      break;
+    case ValueType::kBytes:
+      PushRecycledString(value.value.varchar_value);
+      break;
+    case ValueType::kArray:
+    case ValueType::kStruct:
+    case ValueType::kNumeric:
+      nested_.push_back(value);
+      break;
+    case ValueType::kNull:
+      const_is_null_ = true;
+      break;
+  }
+}
+
+void ColumnVector::MaterializeConstant() const {
+  if (!is_constant_) {
+    return;
+  }
+  is_constant_ = false;
+  if (size_ == 0) {
+    return;
+  }
+  if (const_is_null_) {
+    const size_t words = (size_ + 63) / 64;
+    null_bitmap_.assign(words, ~uint64_t{0});
+    if ((size_ & 63U) != 0) {
+      null_bitmap_.back() = (uint64_t{1} << (size_ & 63U)) - 1;
+    }
+    if (type_ == ValueType::kInt64 || type_ == ValueType::kDate) {
+      integers_.assign(size_, 0);
+    } else if (type_ == ValueType::kDouble) {
+      doubles_.assign(size_, 0.0);
+    } else if (type_ == ValueType::kVarChar || type_ == ValueType::kBytes) {
+      string_slices_.assign(size_, StringSlice{});
+      strings_materialized_ = false;
+    } else if (type_ == ValueType::kArray || type_ == ValueType::kStruct ||
+               type_ == ValueType::kNumeric) {
+      nested_.assign(size_, Value{});
+    }
+    return;
+  }
+  null_bitmap_.clear();
+  switch (type_) {
+    case ValueType::kInt64:
+    case ValueType::kDate: {
+      const int64_t v = integers_.empty() ? 0 : integers_[0];
+      integers_.assign(size_, v);
+      break;
+    }
+    case ValueType::kDouble: {
+      const double v = doubles_.empty() ? 0.0 : doubles_[0];
+      doubles_.assign(size_, v);
+      break;
+    }
+    case ValueType::kVarChar:
+    case ValueType::kBytes: {
+      const StringSlice v =
+          string_slices_.empty() ? StringSlice{} : string_slices_[0];
+      string_slices_.assign(size_, v);
+      strings_materialized_ = false;
+      break;
+    }
+    case ValueType::kArray:
+    case ValueType::kStruct:
+    case ValueType::kNumeric: {
+      const Value v = nested_.empty() ? Value{} : nested_[0];
+      nested_.assign(size_, v);
+      break;
+    }
+    case ValueType::kNull:
+      break;
+  }
+}
+
+UnifiedVectorFormat ColumnVector::ToUnifiedFormat(
+    const DataChunk* chunk) const noexcept {
+  UnifiedVectorFormat uvf;
+  uvf.type = type_;
+  uvf.is_unsigned = unsigned_;
+  if (chunk != nullptr && chunk->HasSelection()) {
+    uvf.sel = chunk->Selection().data();
+  }
+  if (is_constant_) {
+    uvf.format = VectorFormat::kConstant;
+    uvf.const_is_null = const_is_null_;
+    uvf.ints = integers_.data();
+    uvf.doubles = doubles_.data();
+    uvf.strings = string_slices_.data();
+    return uvf;
+  }
+  if (!null_bitmap_.empty()) {
+    uvf.null_bitmap = null_bitmap_.data();
+    uvf.null_words = null_bitmap_.size();
+  }
+  if (HasDictCodes()) {
+    uvf.format = VectorFormat::kDict8;
+    uvf.dict_codes = dict_codes_.data();
+    uvf.dict_entries = dict_entries_.get();
+    return uvf;
+  }
+  uvf.format = VectorFormat::kFlat;
+  uvf.ints = integers_.data();
+  uvf.doubles = doubles_.data();
+  uvf.strings = string_slices_.data();
+  return uvf;
+}
+
 void ColumnVector::Reset() {
   size_ = 0;
+  is_constant_ = false;
+  const_is_null_ = false;
   unsigned_ = false;
   heterogeneous_ = false;
   collation_ = Collation::kNone;
@@ -1205,6 +1392,9 @@ void ColumnVector::EnsureNullBit(size_t index, bool is_null) {
 
 bool ColumnVector::IsNull(size_t index) const {
   assert(index < size_ && "ColumnVector::IsNull out of range");
+  if (is_constant_) {
+    return const_is_null_;
+  }
   if (index / 64 >= null_bitmap_.size()) {
     return false;
   }
@@ -1235,19 +1425,20 @@ Value ColumnVector::ValueAt(size_t index) const {
   if (IsNull(index)) {
     return {};
   }
+  const size_t idx = is_constant_ ? 0 : index;
   if (heterogeneous_) {
-    return nested_[index];
+    return nested_[idx];
   }
   switch (type_) {
     case ValueType::kInt64:
-      return unsigned_ ? Value(integers_[index]).WithUnsigned()
-                       : Value(integers_[index]);
+      return unsigned_ ? Value(integers_[idx]).WithUnsigned()
+                       : Value(integers_[idx]);
     case ValueType::kDate:
-      return Value::DateFromDays(integers_[index]);
+      return Value::DateFromDays(integers_[idx]);
     case ValueType::kDouble:
-      return Value(doubles_[index]);
+      return Value(doubles_[idx]);
     case ValueType::kVarChar: {
-      const std::string_view sv = StringViewAt(index);
+      const std::string_view sv = StringViewAt(idx);
       Value v{std::string(sv.data(), sv.size())};
       if (!mixed_collation_ && collation_ != Collation::kNone) {
         return v.WithCollation(static_cast<uint8_t>(collation_));
@@ -1255,13 +1446,13 @@ Value ColumnVector::ValueAt(size_t index) const {
       return v;
     }
     case ValueType::kBytes: {
-      const std::string_view sv = StringViewAt(index);
+      const std::string_view sv = StringViewAt(idx);
       return Value::Bytes(std::string(sv.data(), sv.size()));
     }
     case ValueType::kArray:
     case ValueType::kStruct:
     case ValueType::kNumeric:
-      return nested_[index];
+      return nested_[idx];
     case ValueType::kNull:
       return {};
   }
