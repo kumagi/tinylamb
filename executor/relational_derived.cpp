@@ -588,32 +588,6 @@ StmtPtr TryFlattenWindowQualify(const BoundaryCtx& c) {
                : Expr{};
   });
 }
-StmtPtr TryPushGroupKeyWhere(const BoundaryCtx& c) {
-  const Stmt& d = c.derived;
-  if (d.GroupBy().empty() || d.IsGroupAll() || d.HasLimit() ||
-      d.Offset() != 0 || d.Qualify() || !NoSetOps(d) ||
-      !d.WithQueries().empty() || HasWindowFunctions(d) ||
-      StatementContainsVolatileFunction(d)) {
-    return nullptr;
-  }
-  return c.PushWhere(false, [&](const Expr& p) {
-    auto is_k = [&](const CN& col) {
-      const auto i = FindProjIdx(d, col.name, true);
-      const CN* ic = i ? AsCol(d.SelectList()[*i].expression) : nullptr;
-      return ic && R::any_of(d.GroupBy(), [&](const Expr& k) {
-               return AsCol(k) && *AsCol(k) == *ic;
-             });
-    };
-    return (IsSimplePred(p) && R::all_of(p->TouchedColumns(), is_k))
-               ? SubstProjCols(p, d, c.src.alias)
-               : Expr{};
-  });
-}
-bool IsAllUnionAll(const Stmt& s) {
-  return !s.UnionDistinct() && R::all_of(s.SetOperationKinds(), [](SOK k) {
-    return k == SOK::kUnionAll;
-  });
-}
 bool NoCustomMatch(const Stmt& s, size_t i) {
   auto m = s.MatchFor(i);
   return !m.by_name && !m.corresponding && m.columns.empty();
@@ -679,146 +653,6 @@ StmtPtr TryPushUnionPreds(const BoundaryCtx& c, const string& alias,
                    true, false, rem)
              : nullptr;
 }
-StmtPtr TryPushUnionAllLimit(const BoundaryCtx& c) {
-  if (c.src.sample || c.stmt.WhereClause() || !NoClauses(c.stmt, false, true) ||
-      !c.stmt.OrderBy().empty() || c.stmt.WithTies() ||
-      !c.derived.OrderBy().empty() || c.derived.WithTies() ||
-      !c.stmt.HasLimit() || c.stmt.Limit() == 0 || !IsAllUnionAll(c.derived) ||
-      HasAgg(c.stmt.SelectList())) {
-    return nullptr;
-  }
-  const size_t cap = c.stmt.Limit();
-  bool changed = false;
-  auto r = RebuildUnion(
-      c,
-      [cap, &changed](const Stmt& br, bool, size_t) {
-        auto cp = std::make_shared<Stmt>(br);
-        if (!cp->HasLimit() && cp->Offset() == 0) {
-          cp->SetLimit(cap);
-          changed = true;
-        }
-        return cp;
-      },
-      false, true);
-  return changed ? r : nullptr;
-}
-bool IsFlatBranch(const Stmt& s, bool allow_set = false) {
-  return s.WithQueries().empty() && (allow_set || NoSetOps(s)) &&
-         NoClauses(s) && !s.WithTies() && s.OrderBy().empty() && !s.AsStruct();
-}
-StmtPtr TryPushUnionAllScalarAgg(const BoundaryCtx& c) {
-  if (!IsFlatBranch(c.stmt) || c.stmt.WhereClause() ||
-      c.stmt.SelectList().empty() || c.src.is_lateral ||
-      c.src.from_nested_join || !c.src.using_columns.empty() ||
-      c.src.join_condition || !IsFlatBranch(c.derived, true) ||
-      !IsAllUnionAll(c.derived) ||
-      c.derived.SetOperationKinds().size() > c.derived.UnionAll().size()) {
-    return nullptr;
-  }
-  vector<const Stmt*> brs{&c.derived};
-  for (size_t i = 0; i < c.derived.UnionAll().size(); ++i) {
-    brs.push_back(NoCustomMatch(c.derived, i) ? c.derived.UnionAll()[i].get()
-                                              : nullptr);
-  }
-  const size_t w = c.derived.SelectList().size();
-  if (w == 0 || R::any_of(brs, [&](const Stmt* b) {
-        return !b || !IsFlatBranch(*b, b == &c.derived) ||
-               b->SelectList().size() != w ||
-               R::any_of(b->SelectList(), [](const NE& it) {
-                 return BadItem(it) || ContainsAggregate(it.expression) ||
-                        ContainsQuery(it.expression);
-               });
-      })) {
-    return nullptr;
-  }
-  auto res = [&](const CN& col) -> optional<size_t> {
-    return (col.schema.empty() ||
-            (!c.src.alias.empty() && EqId(col.schema, c.src.alias)))
-               ? FindProjIdx(c.derived, col.name, true, false)
-               : nullopt;
-  };
-  vector<const AggregateExpression*> pushed;
-  std::unordered_map<const AggregateExpression*, size_t> a2i;
-  vector<bool> refs(w, false);
-  auto ucol = [](size_t i) { return "__tinylamb_uagg_a_" + std::to_string(i); };
-  // Do not push AVG: branch reconstruction alters ULP/overflow semantics.
-  auto collect = [&](auto& self, const Expr& n, bool in_agg) -> bool {
-    if (const CN* col = AsCol(n)) {
-      const auto i = in_agg ? res(*col) : nullopt;
-      if (i) {
-        refs[*i] = true;
-      }
-      return i.has_value();
-    }
-    if (n && n->Type() == TT::kAggregateExp && !ContainsParameterSlot(n)) {
-      const auto& a = n->AsAggregateExpression();
-      const AT op = a.GetType();
-      const bool st = IsCountStar(a);
-      if (in_agg || a.Distinct() || a.IgnoreNulls() || a.HavingCondition() ||
-          a.WhereFilter() || a.NeedsGroupContext() || a.HasInnerGroupBy() ||
-          !OneOf(op, AT::kCount, AT::kSum, AT::kMin, AT::kMax) ||
-          (!st && (!a.Child() || !self(self, a.Child(), true)))) {
-        return false;
-      }
-      if (a2i.emplace(&a, pushed.size()).second) {
-        pushed.push_back(&a);
-      }
-      return true;
-    }
-    return n &&
-           !OneOf(n->Type(), TT::kQueryExp, TT::kWindowFunctionExp,
-                  TT::kAggregateExp) &&
-           !ContainsParameterSlot(n) &&
-           R::all_of(ExpressionChildren(n),
-                     [&](const Expr& ch) { return self(self, ch, in_agg); });
-  };
-  if (R::any_of(c.stmt.SelectList(),
-                [&](const NE& i) {
-                  return !collect(collect, i.expression, false);
-                }) ||
-      pushed.empty() || !BranchesAgree(brs, refs, c.ctes, c.ctx)) {
-    return nullptr;
-  }
-  vector<NE> outer;
-  for (size_t i = 0; i < c.stmt.SelectList().size(); ++i) {
-    const NE& it = c.stmt.SelectList()[i];
-    outer.emplace_back(
-        it.name.empty() ? ProjectionName(it, i) : it.name,
-        RewriteTree(it.expression, [&](const Expr& n, bool* h) -> Expr {
-          const auto* a = (*h = (n->Type() == TT::kAggregateExp))
-                              ? &n->AsAggregateExpression()
-                              : nullptr;
-          return a ? AggregateExpressionExp(
-                         a->GetType() == AT::kCount ? AT::kSum : a->GetType(),
-                         ColumnValueExp(ucol(a2i.at(a))))
-                   : Expr{};
-        }));
-  }
-  return RebuildUnion(
-      c,
-      [&](const Stmt& br, bool, size_t) -> StmtPtr {
-        auto out = std::make_shared<Stmt>(br);
-        vector<NE> bs;
-        bool ok = true;
-        for (size_t i = 0; i < pushed.size(); ++i) {
-          const bool st = IsCountStar(*pushed[i]);
-          Expr ch =
-              st ? pushed[i]->Child()
-                 : RewriteTree(pushed[i]->Child(), [&](const Expr& n, bool* h) {
-                     const CN* col = AsCol(n);
-                     *h = (col != nullptr);
-                     const auto ci = col ? res(*col) : nullopt;
-                     return ci ? br.SelectList()[*ci].expression : Expr{};
-                   });
-          ok = ok && (st || ch);
-          bs.emplace_back(ucol(i), AggregateExpressionExp(pushed[i]->GetType(),
-                                                          std::move(ch)));
-        }
-        out->SetSelectList(std::move(bs));
-        return ok ? out : nullptr;
-      },
-      false, false, nullopt, std::move(outer));
-}
 }  // namespace
 size_t FlattenableProjectionDepth(const SelectStatement& statement) {
   return (statement.Sources().size() == 1 && statement.Sources()[0].query &&
@@ -860,7 +694,7 @@ StmtPtr OptimizeDerivedBoundaries(const SelectStatement& statement,
   }
   for (auto fn : {+[](const BoundaryCtx& x) { return TryFlatten(x, true); },
                   +[](const BoundaryCtx& x) { return TryFlatten(x, false); },
-                  +TryFlattenWindowQualify, +TryPushGroupKeyWhere}) {
+                  +TryFlattenWindowQualify}) {
     if (auto r = fn(c)) {
       return r;
     }
@@ -878,8 +712,7 @@ StmtPtr OptimizeDerivedBoundaries(const SelectStatement& statement,
       }
       return push.empty() ? nullptr : TryPushUnionPreds(c, u_alias, push, rem);
     }
-    auto r = TryPushUnionAllLimit(c);
-    return r ? r : TryPushUnionAllScalarAgg(c);
+    return nullptr;
   }
   if (!derived.UnionAll().empty() || derived.GetSetOperationTree()) {
     return nullptr;

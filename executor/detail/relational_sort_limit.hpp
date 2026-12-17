@@ -30,44 +30,6 @@ class TransactionContext;
 
 namespace tinylamb::relational_detail {
 
-struct TopNOutputSlot {
-  size_t col{0};
-  bool is_coalesce{false};
-  size_t fallback_col{0};
-  const BytecodeProgram* program{nullptr};
-};
-
-struct ColumnarTopNKey {
-  slot_t col{0};
-  bool is_coalesce{false};
-  slot_t fallback_col{0};
-  std::optional<BytecodeProgram> program;
-  ValueType result_type{ValueType::kNull};
-  bool result_unsigned{false};
-  bool result_interval{false};
-
-  static ColumnarTopNKey Direct(slot_t c) {
-    ColumnarTopNKey k;
-    k.col = c;
-    return k;
-  }
-  static ColumnarTopNKey Coalesce(slot_t c, slot_t fb) {
-    ColumnarTopNKey k;
-    k.col = c;
-    k.is_coalesce = true;
-    k.fallback_col = fb;
-    return k;
-  }
-  static ColumnarTopNKey Computed(BytecodeProgram p, const Column& res_col) {
-    ColumnarTopNKey k;
-    k.program = std::move(p);
-    k.result_type = res_col.Type();
-    k.result_unsigned = res_col.IsUnsigned();
-    k.result_interval = res_col.IsInterval();
-    return k;
-  }
-};
-
 struct KeyedRow {
   std::vector<Value> keys;
   Row row;
