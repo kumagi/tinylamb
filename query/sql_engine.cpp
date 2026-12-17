@@ -1132,12 +1132,16 @@ bool PostRewriteNeedsRelational(
                               !ContainsQueryExpression(select.Qualify()) &&
                               (!ExpressionContainsWindow(select.Qualify()) ||
                                WindowItemRoutable(select.Qualify()));
+  const bool distinct_on_blocked =
+      select.HasDistinctOn() &&
+      (select.WithTies() || rg::any_of(select.DistinctOn(), [&](const Expr& e) {
+         return !e || expr_blocked(e) || rd::ContainsAggregate(e);
+       }));
   return (rd::HasWindowFunctions(select) && !window_routed) ||
          (select.Qualify() && !qualify_routed) ||
          (include_grouping && (!select.GroupBy().empty() || select.Having())) ||
          !select.UnionAll().empty() ||
-         select.GetSetOperationTree() != nullptr || select.HasDistinctOn() ||
-         select.WithTies();
+         select.GetSetOperationTree() != nullptr || distinct_on_blocked;
 }
 
 bool ProjectionContainsUniqueKey(const Plan& plan,
@@ -2115,7 +2119,8 @@ StatusOr<Executor> LowerSelectPlanExecutor(
     const vector<KeySpec>& sort_keys, bool has_limit, size_t limit,
     size_t offset, bool with_ties, size_t visible_columns,
     size_t final_select_size, bool keep_plan_explain_text = false,
-    bool capture_explain = false, SubqFn subquery_executor = {}) {
+    bool capture_explain = false, SubqFn subquery_executor = {},
+    const vector<Expr>& distinct_on = {}) {
   if (rg::any_of(order_expressions, [](const Expr& expr) { return !expr; }) ||
       rg::any_of(sort_keys, [](const auto& key) { return !key.expression; })) {
     return StatusError(SC::kInvalidArgument,
@@ -2132,18 +2137,39 @@ StatusOr<Executor> LowerSelectPlanExecutor(
   auto opts = MakePipeOpts(PipelineRequestedDopForPlan(plan), capture_explain,
                            std::move(subquery_executor),
                            MakeGroupedPlanLowerer(), keep_plan_explain_text);
-  if (with_ties && need_limit && !sort_keys.empty()) {
+  if (!distinct_on.empty()) {
+    if (need_sort && !sort_keys.empty()) {
+      vector<SortKey> skeys;
+      skeys.reserve(sort_keys.size());
+      for (const KeySpec& ks : sort_keys) {
+        skeys.push_back(SortKey{
+            .expression = ks.expression,
+            .ascending = ks.ascending,
+            .nulls_first = ks.nulls_first,
+            .collation = ks.collation,
+        });
+      }
+      effective = make_shared<SortPlan>(std::move(effective), std::move(skeys));
+    }
+    effective = make_shared<DistinctPlan>(std::move(effective), distinct_on);
+    if (need_limit) {
+      if (has_limit) {
+        opts.post_limit = limit;
+      }
+      opts.post_offset = offset;
+    }
+  } else if (with_ties && need_limit && !sort_keys.empty()) {
     if (need_distinct) {
-      vector<Expr> distinct_on;
+      vector<Expr> vis_distinct_on;
       if (need_proj) {
         const Schema& schema = effective->GetSchema();
         for (size_t c = 0; c < visible_columns && c < schema.ColumnCount();
              ++c) {
-          distinct_on.push_back(ColumnValueExp(schema.GetColumn(c).Name()));
+          vis_distinct_on.push_back(ColumnValueExp(schema.GetColumn(c).Name()));
         }
       }
       effective = make_shared<DistinctPlan>(std::move(effective),
-                                            std::move(distinct_on));
+                                            std::move(vis_distinct_on));
     }
     effective = make_shared<TopNPlan>(std::move(effective),
                                       ToTopNKeys(sort_keys), limit, offset,
@@ -8939,9 +8965,63 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     sort_ascending.push_back(order.ascending);
     query.order_nulls_first_.push_back(order.nulls_first);
   }
+  vector<Expr> distinct_on_exprs;
+  if (sel.HasDistinctOn()) {
+    unordered_map<string, Expr> alias_map;
+    for (size_t i = 0; i < visible_columns && i < query.select_.size(); ++i) {
+      if (!query.select_[i].name.empty() && query.select_[i].expression) {
+        alias_map.emplace(AsciiToLower(query.select_[i].name),
+                          query.select_[i].expression);
+      }
+    }
+    auto subst_aliases = [&](auto&& self, const Expr& e) -> Expr {
+      if (!e) {
+        return e;
+      }
+      if (IsBareCol(e)) {
+        if (auto it = alias_map.find(AsciiToLower(AsCol(e).name));
+            it != alias_map.end()) {
+          return it->second;
+        }
+        return e;
+      }
+      vector<Expr> kids = ExpressionChildren(e);
+      bool ch = false;
+      for (Expr& k : kids) {
+        Expr nk = self(self, k);
+        if (nk != k) {
+          k = std::move(nk);
+          ch = true;
+        }
+      }
+      return ch ? WithExpressionChildren(e, std::move(kids)) : e;
+    };
+    distinct_on_exprs.reserve(sel.DistinctOn().size());
+    for (size_t i = 0; i < sel.DistinctOn().size(); ++i) {
+      Expr don = sel.DistinctOn()[i];
+      if (NamedExpr* selected = MatchProjectionForOrder(query.select_, don)) {
+        if (!selected->name.empty()) {
+          distinct_on_exprs.push_back(ColumnValueExp(CN(selected->name)));
+        } else if (IsCol(selected->expression)) {
+          distinct_on_exprs.push_back(selected->expression);
+        } else {
+          const auto sel_idx =
+              static_cast<size_t>(selected - query.select_.data());
+          selected->name = "$don" + to_string(sel_idx);
+          distinct_on_exprs.push_back(ColumnValueExp(CN(selected->name)));
+        }
+      } else {
+        Expr bound = subst_aliases(subst_aliases, don);
+        const string hidden = "$don" + to_string(i);
+        query.select_.emplace_back(hidden, std::move(bound));
+        distinct_on_exprs.push_back(ColumnValueExp(CN(hidden)));
+      }
+    }
+  }
   // Drop plan-side ordering for bare SELECT-list aliases so Sort is not pushed
   // below the projection that defines the alias; also hide LIMIT in that case
-  // (and for DISTINCT) so truncation never precedes dedup/sort.
+  // (and for DISTINCT / WITH TIES / DISTINCT ON) so truncation never precedes
+  // dedup/sort.
   const bool order_by_output_alias =
       rg::any_of(sel.OrderBy(), [&](const SelStmt::OrderByTerm& term) {
         if (!IsBareCol(term.expression)) {
@@ -8954,14 +9034,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                  item.expression->ToString() != tstr && EqCi(item.name, tname);
         });
       });
-  if (order_by_output_alias) {
+  if (order_by_output_alias || sel.HasDistinctOn()) {
     ClearOrder(query);
     order_needs_projection_binding = true;
   } else if (order_needs_projection_binding) {
     query.order_ascending_ = sort_ascending;
   }
   query.distinct_ = sel.Distinct() && visible_columns == query.select_.size();
-  const bool hide_limit = sel.Distinct() || order_by_output_alias;
+  const bool hide_limit = sel.Distinct() || order_by_output_alias ||
+                          sel.WithTies() || sel.HasDistinctOn();
   query.limit_count_ = hide_limit ? 0 : sel.Limit();
   query.limit_offset_ = hide_limit ? 0 : sel.Offset();
   RETURN_IF_FAIL(RewriteQueryData(&query, ctx, &last_error_));
@@ -8984,6 +9065,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       !plan->EnforcesDistinct();
   if (derived_plan_out != nullptr) {
     if ((sel.WithTies() && (sel.HasLimit() || sel.Offset() != 0)) ||
+        sel.HasDistinctOn() ||
         (needs_distinct && visible_columns != query.select_.size())) {
       return Status::kNotImplemented;
     }
@@ -9080,7 +9162,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           sel.HasLimit(), sel.Limit(), sel.Offset(), sel.WithTies(),
           visible_columns, query.select_.size(),
           /*keep_plan_explain_text=*/false, capture_pipeline_explain_,
-          MakeSubqueryExecutor()));
+          MakeSubqueryExecutor(), distinct_on_exprs));
   result_column_types_ = SchemaColumnTypes(plan->GetSchema());
   result_columns_ = SchemaColumns(plan->GetSchema());
   if (result_column_types_.size() > visible_columns) {
