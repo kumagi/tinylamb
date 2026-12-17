@@ -560,6 +560,7 @@ class OocGroupAggSink final : public PipelineSink {
   FlatInt64GroupMap int64_group_index_;
   std::optional<size_t> int64_null_group_id_;
   uint64_t int64_fast_key_rows_{0};
+  std::mutex non_combinable_mu_;
   std::vector<Row> raw_rows_;
   size_t mem_bytes_{0};
   size_t int64_index_bytes_{0};

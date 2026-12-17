@@ -4112,8 +4112,15 @@ Status OocGroupAggSink::OnSpillRequested(PipelineContext* ctx) {
       RETURN_IF_FAIL(EnsurePartitioner(ctx));
       RETURN_IF_FAIL(FlushPartialTableToPartitioner());
     }
-  } else if (!spilled_ && !raw_rows_.empty()) {
-    RETURN_IF_FAIL(TransitionNonCombinableToSpill(ctx));
+  } else {
+    std::lock_guard<std::mutex> lock(non_combinable_mu_);
+    if (!spilled_ && !raw_rows_.empty()) {
+      RETURN_IF_FAIL(TransitionNonCombinableToSpill(ctx));
+    }
+    if (grant_cache_.has_value()) {
+      grant_cache_->FlushUnusedCache();
+    }
+    return Status::kSuccess;
   }
   if (grant_cache_.has_value()) {
     grant_cache_->FlushUnusedCache();
@@ -5927,6 +5934,7 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
   // Non-combinable grouped aggregates (e.g. COUNT(DISTINCT), STRING_AGG,
   // ARRAY_AGG, STDDEV): buffer raw rows up to budget, spilling into
   // RecursivePartitioner once budget is exceeded.
+  std::lock_guard<std::mutex> non_combinable_lock(non_combinable_mu_);
   if (!spilled_ && always_spill) {
     RETURN_IF_FAIL(TransitionNonCombinableToSpill(ctx));
   }

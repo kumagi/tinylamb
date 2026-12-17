@@ -2391,8 +2391,11 @@ bool CanDecorrelateWhereClause(const Expr& where_clause,
           has_correlated_equi = true;
         }
       }
-      if (!is_equi && !(query.Exists() && !eff_negated)) {
-        return false;
+      if (!is_equi) {
+        if (!(query.Exists() && !eff_negated) ||
+            rg::all_of(ic->TouchedColumns(), is_outer_col)) {
+          return false;
+        }
       }
     }
     if (query.Exists() && !has_correlated_equi) {

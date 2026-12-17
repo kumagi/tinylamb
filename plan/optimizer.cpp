@@ -2084,6 +2084,11 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     for (const auto& [rel, tbl] : rctx.tables) {
       outer_sc.Add(rel, tbl->GetSchema());
     }
+    for (const auto& [rel, dp] : q.derived_plans_) {
+      if (dp) {
+        outer_sc.Add(rel, dp->GetSchema());
+      }
+    }
     std::vector<std::pair<DecorrSpec, Expr>> cands;
     Exprs kept;
     for (const Expr& c : SplitConjuncts(pred)) {
