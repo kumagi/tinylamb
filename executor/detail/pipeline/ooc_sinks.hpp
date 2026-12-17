@@ -2367,14 +2367,14 @@ class OocSharedCteSource final : public PipelineSource {
 
  private:
   struct alignas(64) ChunkWorkerCursor {
-    size_t chunk_idx{std::numeric_limits<size_t>::max()};
+    size_t chunk_idx{0};
+    size_t chunk_end{0};
     size_t row_in_chunk{0};
   };
 
   std::shared_ptr<const OocSharedCteState> state_;
   std::string label_;
   std::unique_ptr<PipelineSource> tuple_src_;
-  std::atomic<size_t> next_chunk_{0};
   size_t serial_chunk_idx_{0};
   size_t serial_chunk_row_{0};
   std::vector<ChunkWorkerCursor> chunk_cursors_;

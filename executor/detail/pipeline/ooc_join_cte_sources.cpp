@@ -3826,7 +3826,15 @@ Status OocSharedCteSink::Init(PipelineContext* ctx, size_t worker_count) {
   const size_t wcount = std::max<size_t>(1, worker_count);
   spill_store_ = &ctx->spill_store;
   guard_.emplace(&ctx->grant);
-  use_tuple_layout_ = state_->schema.ColumnCount() > 0 &&
+  bool has_unknown_null_col = false;
+  for (size_t i = 0; i < state_->schema.ColumnCount(); ++i) {
+    if (state_->schema.GetColumn(i).Type() == ValueType::kNull) {
+      has_unknown_null_col = true;
+      break;
+    }
+  }
+  use_tuple_layout_ = !has_unknown_null_col &&
+                      state_->schema.ColumnCount() > 0 &&
                       tuple_layout_.Initialize(state_->schema);
   workers_.clear();
   workers_.resize(wcount);
@@ -3892,16 +3900,28 @@ Status OocSharedCteSink::Consume(PipelineContext* ctx, size_t worker_id,
     return WriteDataChunk(w.active_writer.get(), input, &codec_buf);
   }
   if (use_tuple_layout_ && w.tuples != nullptr) {
-    w.tuples->AppendChunk(input);
-    const size_t now_bytes = w.tuples->MemoryBytes();
-    const size_t delta =
-        now_bytes > w.prev_tuple_bytes ? (now_bytes - w.prev_tuple_bytes) : 0;
-    w.prev_tuple_bytes = now_bytes;
-    if (delta > 0 && w.grant_cache.has_value() &&
-        !w.grant_cache->Reserve(delta)) {
-      return SpillWorker(ctx, &w);
+    if (w.tuples->AppendChunk(input)) {
+      const size_t now_bytes = w.tuples->MemoryBytes();
+      const size_t delta =
+          now_bytes > w.prev_tuple_bytes ? (now_bytes - w.prev_tuple_bytes) : 0;
+      w.prev_tuple_bytes = now_bytes;
+      if (delta > 0 && w.grant_cache.has_value() &&
+          !w.grant_cache->Reserve(delta)) {
+        return SpillWorker(ctx, &w);
+      }
+      return Status::kSuccess;
     }
-    return Status::kSuccess;
+    // Runtime chunk schema/type differs from planned schema (e.g. Window /
+    // heterogeneous column): fall back to chunk vector without losing rows.
+    for (size_t b = 0; b < w.tuples->BlockCount(); ++b) {
+      DataChunk tmp;
+      w.tuples->ScatterBlockToChunk(b, &tmp);
+      if (!tmp.Empty()) {
+        w.chunks.push_back(std::move(tmp));
+      }
+    }
+    w.tuples.reset();
+    w.prev_tuple_bytes = 0;
   }
   const size_t est_bytes =
       input.Size() * std::max<size_t>(1, input.ColumnCount()) * 24;
@@ -3983,7 +4003,12 @@ Status OocSharedCteSink::Combine(PipelineContext* ctx) {
   if (total_charged > 0) {
     (void)state_->grant_cache->Reserve(total_charged);
   }
-  if (use_tuple_layout_) {
+  const bool all_tuple_layout =
+      use_tuple_layout_ &&
+      std::ranges::all_of(workers_, [](const WorkerBuf& w) {
+        return w.chunks.empty() && (w.tuples != nullptr || w.rows == 0);
+      });
+  if (all_tuple_layout) {
     auto merged = std::make_shared<ooc::TupleDataCollection>(tuple_layout_);
     for (WorkerBuf& w : workers_) {
       if (w.tuples != nullptr && w.tuples->RowCount() > 0) {
@@ -3994,8 +4019,25 @@ Status OocSharedCteSink::Combine(PipelineContext* ctx) {
     state_->tuple_collection = std::move(merged);
   } else {
     for (WorkerBuf& w : workers_) {
+      if (w.tuples != nullptr && w.tuples->RowCount() > 0) {
+        for (size_t b = 0; b < w.tuples->BlockCount(); ++b) {
+          DataChunk tmp;
+          w.tuples->ScatterBlockToChunk(b, &tmp);
+          if (!tmp.Empty()) {
+            state_->chunks.push_back(std::move(tmp));
+          }
+        }
+        w.tuples.reset();
+      }
       for (DataChunk& ch : w.chunks) {
         if (!ch.Empty()) {
+          // Materialize dictionary-encoded string columns before publishing
+          // chunks for concurrent read-only parallel scans.
+          for (size_t c = 0; c < ch.ColumnCount(); ++c) {
+            if (ch.ColumnAt(c).HasDictCodes()) {
+              (void)ch.ColumnAt(c).StringViewAt(0);
+            }
+          }
           state_->chunks.push_back(std::move(ch));
         }
       }
@@ -4024,7 +4066,6 @@ Status OocSharedCteSource::Open(PipelineContext* ctx) {
   spill_leftover_row_ = 0;
   serial_chunk_idx_ = 0;
   serial_chunk_row_ = 0;
-  next_chunk_.store(0, std::memory_order_relaxed);
   if (state_ == nullptr) {
     return Status::kSuccess;
   }
@@ -4049,6 +4090,12 @@ Status OocSharedCteSource::OpenParallel(PipelineContext* ctx,
     return tuple_src_->OpenParallel(ctx, wcount);
   }
   chunk_cursors_.assign(wcount, ChunkWorkerCursor{});
+  const size_t total = state_ != nullptr ? state_->chunks.size() : 0;
+  for (size_t wi = 0; wi < wcount; ++wi) {
+    chunk_cursors_[wi].chunk_idx = (wi * total) / wcount;
+    chunk_cursors_[wi].chunk_end = ((wi + 1) * total) / wcount;
+    chunk_cursors_[wi].row_in_chunk = 0;
+  }
   return Status::kSuccess;
 }
 
@@ -4166,32 +4213,25 @@ StatusOr<bool> OocSharedCteSource::NextBatchParallel(PipelineContext* ctx,
     return InvalidArg("OocSharedCteSource worker_id out of range");
   }
   ChunkWorkerCursor& wc = chunk_cursors_[worker_id];
-  while (true) {
-    if (wc.chunk_idx < state_->chunks.size()) {
-      const DataChunk& cur = state_->chunks[wc.chunk_idx];
-      if (wc.row_in_chunk < cur.Size()) {
-        const size_t end =
-            wc.row_in_chunk + std::min(cur.Size() - wc.row_in_chunk, max_rows);
-        for (size_t r = wc.row_in_chunk; r < end; ++r) {
-          out->AppendFrom(cur, r);
-        }
-        wc.row_in_chunk = end;
-        if (wc.row_in_chunk >= cur.Size()) {
-          wc.chunk_idx = std::numeric_limits<size_t>::max();
-          wc.row_in_chunk = 0;
-        }
-        return true;
+  while (wc.chunk_idx < wc.chunk_end && wc.chunk_idx < state_->chunks.size()) {
+    const DataChunk& cur = state_->chunks[wc.chunk_idx];
+    if (wc.row_in_chunk < cur.Size()) {
+      const size_t end =
+          wc.row_in_chunk + std::min(cur.Size() - wc.row_in_chunk, max_rows);
+      for (size_t r = wc.row_in_chunk; r < end; ++r) {
+        out->AppendFrom(cur, r);
       }
-      wc.chunk_idx = std::numeric_limits<size_t>::max();
-      wc.row_in_chunk = 0;
+      wc.row_in_chunk = end;
+      if (wc.row_in_chunk >= cur.Size()) {
+        ++wc.chunk_idx;
+        wc.row_in_chunk = 0;
+      }
+      return true;
     }
-    const size_t next = next_chunk_.fetch_add(1, std::memory_order_relaxed);
-    if (next >= state_->chunks.size()) {
-      return false;
-    }
-    wc.chunk_idx = next;
+    ++wc.chunk_idx;
     wc.row_in_chunk = 0;
   }
+  return false;
 }
 
 }  // namespace tinylamb
