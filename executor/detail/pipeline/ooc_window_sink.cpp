@@ -7243,28 +7243,61 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     ooc::RadixSortRowIndices(norm_keys.data(), n, full_key_width, &order);
     if (any_varchar_key && n > 1) {
       // Exact tie-breaking for colliding 12-byte VARCHAR key prefixes.
-      auto cmp_varchar_exact = [&](uint32_t ia, uint32_t ib) noexcept -> bool {
+      // Any keys before the first VARCHAR key are exact fixed-width keys,
+      // so runs are delimited by the normalized prefix up to and including
+      // the first VARCHAR key; within a run that contains any string > 12B,
+      // compare all keys from first_varchar_idx onward (exact StringSlice
+      // for VARCHAR, normalized key bytes for fixed-width keys).
+      std::vector<size_t> key_norm_off(key_specs.size(), 0);
+      std::vector<size_t> key_norm_len(key_specs.size(), 0);
+      size_t first_varchar_idx = key_specs.size();
+      size_t cur_off = 0;
+      for (size_t k = 0; k < key_specs.size(); ++k) {
+        const size_t next_off = ooc::ComputeNormalizedKeyWidth(
+            in_layout,
+            std::span<const ooc::RadixSortKeySpec>(key_specs.data(), k + 1));
+        key_norm_off[k] = cur_off;
+        key_norm_len[k] = next_off - cur_off;
+        if (first_varchar_idx == key_specs.size() &&
+            in_layout.TypeAt(key_specs[k].col_idx) == ValueType::kVarChar) {
+          first_varchar_idx = k;
+        }
+        cur_off = next_off;
+      }
+      const size_t tie_prefix_width =
+          key_norm_off[first_varchar_idx] + key_norm_len[first_varchar_idx];
+      auto cmp_from_first_varchar = [&](uint32_t ia,
+                                        uint32_t ib) noexcept -> bool {
         const uint8_t* ra = row_ptrs[ia];
         const uint8_t* rb = row_ptrs[ib];
-        for (const ooc::RadixSortKeySpec& ks : key_specs) {
-          if (in_layout.TypeAt(ks.col_idx) != ValueType::kVarChar) {
-            continue;
-          }
-          const bool na = ooc::TupleRowLayout::IsNullBit(ra, ks.col_idx);
-          const bool nb = ooc::TupleRowLayout::IsNullBit(rb, ks.col_idx);
-          if (na != nb) {
-            return ks.nulls_first ? na : nb;
-          }
-          if (na) {
-            continue;
-          }
-          const size_t off = in_layout.OffsetAt(ks.col_idx);
-          StringSlice sa, sb;
-          std::memcpy(&sa, ra + off, sizeof(StringSlice));
-          std::memcpy(&sb, rb + off, sizeof(StringSlice));
-          const int c = sa.View().compare(sb.View());
-          if (c != 0) {
-            return ks.ascending ? (c < 0) : (c > 0);
+        const uint8_t* ka =
+            norm_keys.data() + static_cast<size_t>(ia) * full_key_width;
+        const uint8_t* kb =
+            norm_keys.data() + static_cast<size_t>(ib) * full_key_width;
+        for (size_t k = first_varchar_idx; k < key_specs.size(); ++k) {
+          const ooc::RadixSortKeySpec& ks = key_specs[k];
+          if (in_layout.TypeAt(ks.col_idx) == ValueType::kVarChar) {
+            const bool na = ooc::TupleRowLayout::IsNullBit(ra, ks.col_idx);
+            const bool nb = ooc::TupleRowLayout::IsNullBit(rb, ks.col_idx);
+            if (na != nb) {
+              return ks.nulls_first ? na : nb;
+            }
+            if (!na) {
+              const size_t off = in_layout.OffsetAt(ks.col_idx);
+              StringSlice sa, sb;
+              std::memcpy(&sa, ra + off, sizeof(StringSlice));
+              std::memcpy(&sb, rb + off, sizeof(StringSlice));
+              const int c = sa.View().compare(sb.View());
+              if (c != 0) {
+                return ks.ascending ? (c < 0) : (c > 0);
+              }
+            }
+          } else {
+            const int c = std::memcmp(ka + key_norm_off[k],
+                                      kb + key_norm_off[k], key_norm_len[k]);
+            if (c != 0) {
+              return c < 0;
+            }
           }
         }
         return false;
@@ -7278,13 +7311,32 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                             static_cast<size_t>(order[run_lo]) * full_key_width,
                         norm_keys.data() +
                             static_cast<size_t>(order[run_hi]) * full_key_width,
-                        full_key_width) == 0) {
+                        tie_prefix_width) == 0) {
           ++run_hi;
         }
         if (run_hi - run_lo > 1) {
-          std::stable_sort(order.begin() + static_cast<ptrdiff_t>(run_lo),
-                           order.begin() + static_cast<ptrdiff_t>(run_hi),
-                           cmp_varchar_exact);
+          bool needs_exact_sort = false;
+          for (size_t r = run_lo; r < run_hi && !needs_exact_sort; ++r) {
+            const uint8_t* rp = row_ptrs[order[r]];
+            for (size_t k = first_varchar_idx; k < key_specs.size(); ++k) {
+              const size_t col_idx = key_specs[k].col_idx;
+              if (in_layout.TypeAt(col_idx) == ValueType::kVarChar &&
+                  !ooc::TupleRowLayout::IsNullBit(rp, col_idx)) {
+                StringSlice sl;
+                std::memcpy(&sl, rp + in_layout.OffsetAt(col_idx),
+                            sizeof(StringSlice));
+                if (sl.View().size() > 12) {
+                  needs_exact_sort = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (needs_exact_sort) {
+            std::stable_sort(order.begin() + static_cast<ptrdiff_t>(run_lo),
+                             order.begin() + static_cast<ptrdiff_t>(run_hi),
+                             cmp_from_first_varchar);
+          }
         }
         run_lo = run_hi;
       }
