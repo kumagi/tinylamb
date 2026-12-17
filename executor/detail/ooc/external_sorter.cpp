@@ -17,6 +17,7 @@
 #include "common/value_type.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
+#include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/row_block_codec.hpp"
@@ -585,6 +586,171 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
   }
   if (TrySortRowsPackedTwoKey(rows, order_out)) {
     return;
+  }
+  // Universal normalized-key LSD Radix Sort for arbitrary composite
+  // int64/date/double/varchar keys (when not a tiny TopN partial sort).
+  if (n >= 256 && n <= std::numeric_limits<uint32_t>::max() &&
+      (!options_.limit.has_value() || keep_n * 4 >= n) &&
+      options_.keys.size() <= 8 && key_orders_.size() == options_.keys.size()) {
+    constexpr size_t kStrPrefix = 12;
+    std::vector<ValueType> ktypes(options_.keys.size(), ValueType::kNull);
+    std::vector<uint8_t> kuns(options_.keys.size(), 0);
+    bool radix_ok = true;
+    bool has_varchar = false;
+    bool need_str_tiebreak = false;
+    for (size_t k = 0; k < options_.keys.size() && radix_ok; ++k) {
+      if (options_.keys[k].collation != Collation::kNone ||
+          options_.keys[k].fold_ci_values) {
+        radix_ok = false;
+        break;
+      }
+      const size_t col = options_.keys[k].column_index;
+      for (size_t i = 0; i < n; ++i) {
+        if (col >= rows[i].Count()) {
+          continue;
+        }
+        const Value& v = rows[i][col];
+        if (v.IsNull()) {
+          continue;
+        }
+        if (v.IsInterval() || v.IsVector() || v.IsJson() ||
+            v.Collation() != 0 ||
+            !ooc::TupleRowLayout::IsSupportedType(v.type) ||
+            v.type == ValueType::kBytes) {
+          radix_ok = false;
+          break;
+        }
+        if (ktypes[k] == ValueType::kNull) {
+          ktypes[k] = v.type;
+          kuns[k] = v.IsUnsigned() ? 1 : 0;
+        } else if (ktypes[k] != v.type || kuns[k] != (v.IsUnsigned() ? 1 : 0)) {
+          radix_ok = false;
+          break;
+        }
+        if (v.type == ValueType::kVarChar) {
+          has_varchar = true;
+          const std::string_view s = v.value.varchar_value;
+          if (s.size() > kStrPrefix || s.find('\0') != std::string::npos) {
+            need_str_tiebreak = true;
+          }
+        }
+      }
+    }
+    if (radix_ok) {
+      size_t key_width = 0;
+      for (size_t k = 0; k < options_.keys.size(); ++k) {
+        if (ktypes[k] == ValueType::kNull) {
+          key_width += 1;
+        } else if (ktypes[k] == ValueType::kVarChar) {
+          key_width += 1 + kStrPrefix;
+        } else {
+          key_width += 1 + 8;
+        }
+      }
+      std::vector<uint8_t> norm(n * key_width, 0);
+      auto write_be64 = [](uint8_t* dst, uint64_t u) noexcept {
+        for (int b = 7; b >= 0; --b) {
+          dst[b] = static_cast<uint8_t>(u & 0xffU);
+          u >>= 8;
+        }
+      };
+      for (size_t i = 0; i < n; ++i) {
+        uint8_t* dst = norm.data() + i * key_width;
+        for (size_t k = 0; k < options_.keys.size(); ++k) {
+          const size_t col = options_.keys[k].column_index;
+          const bool asc = key_orders_[k].Ascending();
+          const bool nf = key_orders_[k].NullsFirst();
+          const bool is_null =
+              (col >= rows[i].Count()) || rows[i][col].IsNull();
+          *dst++ = is_null ? (nf ? uint8_t{0} : uint8_t{2}) : uint8_t{1};
+          if (ktypes[k] == ValueType::kNull) {
+            continue;
+          }
+          if (ktypes[k] == ValueType::kInt64 || ktypes[k] == ValueType::kDate) {
+            uint64_t u = 0;
+            if (!is_null) {
+              const int64_t v = rows[i][col].value.int_value;
+              u = (kuns[k] != 0)
+                      ? static_cast<uint64_t>(v)
+                      : (static_cast<uint64_t>(v) ^ (uint64_t{1} << 63));
+              if (!asc) {
+                u = ~u;
+              }
+            }
+            write_be64(dst, u);
+            dst += 8;
+          } else if (ktypes[k] == ValueType::kDouble) {
+            uint64_t u = 0;
+            if (!is_null) {
+              const double d = rows[i][col].value.double_value;
+              uint64_t bits = 0;
+              if (d == 0.0) {
+                bits = 0;
+              } else if (std::isnan(d)) {
+                bits = 0x7ff8000000000000ULL;
+              } else {
+                std::memcpy(&bits, &d, sizeof(bits));
+              }
+              const uint64_t mask = (static_cast<int64_t>(bits) < 0)
+                                        ? ~uint64_t{0}
+                                        : (uint64_t{1} << 63);
+              u = bits ^ mask;
+              if (!asc) {
+                u = ~u;
+              }
+            }
+            write_be64(dst, u);
+            dst += 8;
+          } else if (ktypes[k] == ValueType::kVarChar) {
+            std::memset(dst, asc ? 0 : 0xff, kStrPrefix);
+            if (!is_null) {
+              const std::string_view s = rows[i][col].value.varchar_value;
+              const size_t cn = std::min(s.size(), kStrPrefix);
+              if (asc) {
+                std::memcpy(dst, s.data(), cn);
+              } else {
+                for (size_t b = 0; b < cn; ++b) {
+                  dst[b] = static_cast<uint8_t>(~static_cast<uint8_t>(s[b]));
+                }
+              }
+            }
+            dst += kStrPrefix;
+          }
+        }
+      }
+      ooc::RadixSortRowIndices(norm.data(), n, key_width, order_out);
+      if (has_varchar && need_str_tiebreak) {
+        // Tie-break only contiguous runs with identical normalized prefix.
+        size_t run_start = 0;
+        while (run_start < n) {
+          size_t run_end = run_start + 1;
+          const uint8_t* base_k =
+              norm.data() +
+              static_cast<size_t>((*order_out)[run_start]) * key_width;
+          while (run_end < n &&
+                 std::memcmp(
+                     base_k,
+                     norm.data() +
+                         static_cast<size_t>((*order_out)[run_end]) * key_width,
+                     key_width) == 0) {
+            ++run_end;
+          }
+          if (run_end - run_start > 1) {
+            std::stable_sort(
+                order_out->begin() + static_cast<std::ptrdiff_t>(run_start),
+                order_out->begin() + static_cast<std::ptrdiff_t>(run_end),
+                [&](uint32_t a, uint32_t b) {
+                  return CompareRows(rows[a], rows[b]) < 0;
+                });
+          }
+          run_start = run_end;
+        }
+      }
+      if (keep_n < n) {
+        order_out->resize(keep_n);
+      }
+      return;
+    }
   }
 
   struct SortIndexEntry {
