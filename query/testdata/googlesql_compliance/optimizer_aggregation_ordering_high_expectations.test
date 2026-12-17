@@ -125,8 +125,9 @@ ARRAY<STRUCT<dept_id INT64, total INT64>>[{20, 350}, {30, 300}]
 ==
 
 [mode=explain]
-[plan_contains=GroupAgg Aggregate strategy=scalar]
-[plan_contains=FullScan: opt_sales columns=1/4]
+[plan_contains=IndexOnlyScan: opt_sales]
+[plan_contains=limit=1]
+[plan_not_contains=Aggregate]
 [name=min_primary_key_rewrites_to_ordered_limit]
 SELECT MIN(sale_id) AS first_id FROM opt_sales
 --
@@ -134,8 +135,9 @@ ARRAY<STRUCT<first_id INT64>>[{1}]
 ==
 
 [mode=explain]
-[plan_contains=GroupAgg Aggregate strategy=scalar]
-[plan_contains=FullScan: opt_sales columns=1/4]
+[plan_contains=IndexOnlyScan: opt_sales]
+[plan_contains=reverse]
+[plan_not_contains=Aggregate]
 [name=max_primary_key_rewrites_to_reverse_limit]
 SELECT MAX(sale_id) AS last_id FROM opt_sales
 --
@@ -237,7 +239,7 @@ ARRAY<STRUCT<INT64>>[{1}]
 
 [mode=explain]
 [plan_contains=HashJoin]
-[plan_contains=HashAggregate: [s.dept_id]]
+[plan_contains=Aggregate input=opt_sales]
 [plan_not_contains=Join before Aggregate]
 [name=eager_aggregation_preaggregates_fact_before_dimension_join]
 SELECT d.dept_name, SUM(s.amount) AS total_amount
