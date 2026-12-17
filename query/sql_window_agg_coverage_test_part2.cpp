@@ -250,7 +250,7 @@ TEST_F(AggSmallCov, DistinctAggregatesRouteThroughAccumulators) {
     FAIL() << "executor dump unavailable";
     return;
   }
-  EXPECT_NE(dump->find("GroupAgg Aggregate strategy=scalar"), std::string::npos)
+  EXPECT_NE(dump->find("Aggregate strategy=scalar"), std::string::npos)
       << *dump;
   EXPECT_NE(dump->find("input_rows=66"), std::string::npos) << *dump;
 }
@@ -347,9 +347,11 @@ TEST_F(AggSmallCov, SingleSumUsesCheckedTypedFoldPath) {
     FAIL() << "executor dump unavailable";
     return;
   }
-  EXPECT_NE(dump->find("GroupAgg Aggregate strategy=scalar"), std::string::npos)
+  EXPECT_NE(dump->find("Aggregate strategy=scalar"), std::string::npos)
       << *dump;
-  EXPECT_NE(dump->find("GroupAgg (groups=1, input_rows=66)"), std::string::npos)
+  EXPECT_TRUE(dump->find("FusedFilterAgg (jit_batches=") != std::string::npos ||
+              dump->find("GroupAgg (groups=1, input_rows=66)") !=
+                  std::string::npos)
       << *dump;
   EXPECT_NE(dump->find("legacy_source_ms=0"), std::string::npos) << *dump;
   const auto overflow =

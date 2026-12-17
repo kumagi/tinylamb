@@ -746,7 +746,8 @@ bool LookupOuterScopeValue(const CN& col, const rd::Scope* outer, Value* out) {
 void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
     TxnCtx& ctx, SelStmt* stmt, const rd::Scope* outer,
     const unordered_set<string>& shadow_rels,
-    const unordered_set<string>& shadow_cols) {
+    const unordered_set<string>& shadow_cols,
+    const unordered_map<string, Plan>* inherited_ctes = nullptr) {
   if (stmt == nullptr || outer == nullptr) {
     return;
   }
@@ -773,6 +774,14 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
         const Schema& sc = tbl.Value()->GetSchema();
         for (slot_t c = 0; c < sc.ColumnCount(); ++c) {
           inner_cols.insert(AsciiToLower(sc.GetColumn(c).Name().name));
+        }
+      } else if (inherited_ctes != nullptr) {
+        if (auto cit = inherited_ctes->find(s.table);
+            cit != inherited_ctes->end() && cit->second) {
+          const Schema& sc = cit->second->GetSchema();
+          for (slot_t c = 0; c < sc.ColumnCount(); ++c) {
+            inner_cols.insert(AsciiToLower(sc.GetColumn(c).Name().name));
+          }
         }
       }
     }
@@ -863,7 +872,7 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
       if (new_sub) {
         auto sub_copy = make_shared<SelStmt>(*new_sub);
         BindOuterScopeInStatement(ctx, sub_copy.get(), outer, inner_rels,
-                                  inner_cols);
+                                  inner_cols, inherited_ctes);
         new_sub = std::move(sub_copy);
       }
       auto cloned = make_shared<QueryExpression>(
@@ -980,7 +989,7 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
       if (s.query) {
         auto qcopy = make_shared<SelStmt>(*s.query);
         BindOuterScopeInStatement(ctx, qcopy.get(), outer, inner_rels,
-                                  inner_cols);
+                                  inner_cols, inherited_ctes);
         s.query = std::move(qcopy);
       }
     }
@@ -993,7 +1002,7 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
       if (br) {
         auto copy = make_shared<SelStmt>(*br);
         BindOuterScopeInStatement(ctx, copy.get(), outer, shadow_rels,
-                                  shadow_cols);
+                                  shadow_cols, inherited_ctes);
         new_branches.push_back(std::move(copy));
       } else {
         new_branches.push_back(nullptr);
@@ -1102,7 +1111,8 @@ SubqFn SqlEngine::MakeSubqueryExecutor() const {
     }
     auto bound = make_unique<SelStmt>(stmt);
     if (outer != nullptr) {
-      BindOuterScopeInStatement(sub_ctx, bound.get(), outer, {}, {});
+      BindOuterScopeInStatement(sub_ctx, bound.get(), outer, {}, {},
+                                &sub_engine.inherited_shared_ctes_);
     }
     ASSIGN_OR_RETURN(Executor, exec,
                      sub_engine.PrepareStatement(sub_ctx, std::move(bound)));
@@ -3815,6 +3825,12 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       SqlEngine branch_engine(*database_);
       branch_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
       branch_engine.inherited_shared_ctes_ = preplanned_ctes;
+      for (const auto& [wn, unused_body] : select.WithQueries()) {
+        (void)unused_body;
+        if (preplanned_ctes.contains(wn)) {
+          branch_engine.preplanned_from_setop_.insert(wn);
+        }
+      }
       branch_engine.inherited_cte_scalars_ = shared_cte_scalars;
       Plan cand_plan;
       if (branch_engine
@@ -7536,6 +7552,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     if (s0.query || s0.unnest || s0.sample || s0.is_lateral ||
         s0.join_type != JT::kCross || s0.join_condition ||
         !s0.using_columns.empty() || s0.from_nested_join ||
+        inherited_shared_ctes_.contains(s0.table) ||
         !sel.WithQueries().empty() || !sel.GroupBy().empty() ||
         sel.IsGroupAll() || sel.Having() || sel.Qualify() ||
         !sel.OrderBy().empty() || sel.Distinct() || sel.HasDistinctOn() ||
@@ -7547,32 +7564,22 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                               !AsConst(sel.WhereClause()).Truthy())) {
       return false;
     }
-    auto is_simple_scalar_agg_expr = [](auto&& self, const Expr& e) -> bool {
-      if (!e) {
+    auto is_simple_scalar_agg_expr = [](const Expr& e) -> bool {
+      if (!e || e->Type() != TT::kAggregateExp) {
         return false;
       }
-      const TypeTag t = e->Type();
-      if (t == TT::kAggregateExp) {
-        const auto& a = AsAgg(e);
-        const auto k = a.GetType();
-        if (a.HasWhereFilter() || a.NeedsGroupContext() ||
-            a.HasInnerGroupBy() ||
-            (k != AT::kCount && k != AT::kSum && k != AT::kMin &&
-             k != AT::kMax && k != AT::kAvg)) {
-          return false;
-        }
-        return !a.Child() || self(self, a.Child());
-      }
-      if (t != TT::kColumnValue && t != TT::kConstantValue &&
-          t != TT::kBinaryExp && t != TT::kUnaryExp) {
+      const auto& a = AsAgg(e);
+      const auto k = a.GetType();
+      if (a.HasWhereFilter() || a.NeedsGroupContext() || a.HasInnerGroupBy() ||
+          (k != AT::kCount && k != AT::kSum && k != AT::kMin && k != AT::kMax &&
+           k != AT::kAvg)) {
         return false;
       }
-      return rg::all_of(ExpressionChildren(e),
-                        [&](const auto& c) { return self(self, c); });
+      return !a.Child() || a.Child()->Type() == TT::kColumnValue ||
+             a.Child()->Type() == TT::kConstantValue;
     };
     return rg::all_of(sel.SelectList(), [&](const NamedExpr& i) {
-      return i.expression && i.expression->Type() == TT::kAggregateExp &&
-             is_simple_scalar_agg_expr(is_simple_scalar_agg_expr, i.expression);
+      return is_simple_scalar_agg_expr(i.expression);
     });
   }();
   // Inline small-use non-recursive CTEs before set-operation lowering when all
@@ -9191,6 +9198,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         unordered_map<string, Plan> planned_ctes = inherited_shared_ctes_;
         unordered_map<string, Plan> local_ctes;
         for (const string& name : ordered_names) {
+          if (preplanned_from_setop_.contains(name)) {
+            if (auto it = inherited_shared_ctes_.find(name);
+                it != inherited_shared_ctes_.end() && it->second) {
+              planned_ctes[name] = it->second;
+              local_ctes.emplace(name, it->second);
+              continue;
+            }
+          }
           const auto& body = sel.WithQueries().at(name);
           if (stmt_expr_uses_cte(stmt_expr_uses_cte, *body)) {
             can_lazy_share = false;
