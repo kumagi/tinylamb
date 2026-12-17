@@ -9195,22 +9195,72 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         }
         return ch ? WithExpressionChildren(e, std::move(kids)) : e;
       };
+      unordered_map<string, Expr> rewritten_select_aliases;
       vector<NamedExpr> outer_sel = sel.SelectList();
       for (NamedExpr& ne : outer_sel) {
         ne.expression = rewrite_for_win(rewrite_for_win, ne.expression);
+        if (!ne.name.empty() && ne.expression) {
+          rewritten_select_aliases.emplace(AsciiToLower(ne.name),
+                                           ne.expression);
+        }
       }
-      Expr outer_qual = sel.Qualify()
-                            ? rewrite_for_win(rewrite_for_win, sel.Qualify())
-                            : Expr{};
+      auto rewrite_outer_clause = [&](auto&& self, const Expr& e) -> Expr {
+        if (!e || e->Type() == TT::kQueryExp) {
+          return e;
+        }
+        if (e->Type() == TT::kColumnValue && AsCol(e).schema.empty() &&
+            AsCol(e).name != "*") {
+          if (auto it =
+                  rewritten_select_aliases.find(AsciiToLower(AsCol(e).name));
+              it != rewritten_select_aliases.end()) {
+            return it->second;
+          }
+        }
+        if (e->Type() == TT::kAggregateExp) {
+          return intern_inner(e, "__tinylamb_gw_agg_");
+        }
+        if (e->Type() == TT::kColumnValue) {
+          if (AsCol(e).name == "*") {
+            return e;
+          }
+          return intern_inner(e, "__tinylamb_gw_col_");
+        }
+        vector<Expr> kids = ExpressionChildren(e);
+        bool ch = false;
+        for (Expr& k : kids) {
+          Expr nk = self(self, k);
+          if (nk != k) {
+            k = std::move(nk);
+            ch = true;
+          }
+        }
+        return ch ? WithExpressionChildren(e, std::move(kids)) : e;
+      };
+      Expr outer_qual = sel.Qualify() ? rewrite_outer_clause(
+                                            rewrite_outer_clause, sel.Qualify())
+                                      : Expr{};
       vector<SelStmt::OrderByTerm> outer_ord = sel.OrderBy();
       for (auto& t : outer_ord) {
-        t.expression = rewrite_for_win(rewrite_for_win, t.expression);
+        t.expression = rewrite_outer_clause(rewrite_outer_clause, t.expression);
       }
       if (!inner_select.empty()) {
         inner_agg.SetSelectList(std::move(inner_select));
         SqlEngine agg_engine(*database_);
         agg_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
         agg_engine.inherited_shared_ctes_ = inherited_shared_ctes_;
+        for (const auto& [da, dp] : derived_plans) {
+          if (dp) {
+            agg_engine.inherited_shared_ctes_[da] = dp;
+          }
+        }
+        vector<SelSrc> agg_srcs = inner_agg.Sources();
+        for (SelSrc& s : agg_srcs) {
+          if (s.query && !s.alias.empty() && derived_plans.contains(s.alias)) {
+            s.table = s.alias;
+            s.query.reset();
+          }
+        }
+        inner_agg.SetSources(std::move(agg_srcs));
         Plan agg_plan;
         if (agg_engine
                 .BuildSelectPlan(ctx, make_unique<SelStmt>(inner_agg),
