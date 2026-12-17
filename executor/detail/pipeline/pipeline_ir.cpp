@@ -509,6 +509,7 @@ PipelineExecutor::~PipelineExecutor() {
   root_batch_scratch_ = DataChunk{};
   scratch_chunk_ = DataChunk{};
   graph_.stages.clear();
+  graph_.shared_cte_states.clear();
   ctx_.reset();
 }
 

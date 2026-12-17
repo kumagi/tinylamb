@@ -554,7 +554,7 @@ TEST(GoogleSqlAstTest, InSubqueryAndScalarSubquery) {
   const auto& in_select = dynamic_cast<const SelectStatement&>(*in_subquery);
   ASSERT_TRUE(in_select.WhereClause());
   EXPECT_EQ(in_select.WhereClause()->Type(), TypeTag::kQueryExp);
-  EXPECT_TRUE(in_select.RequiresRelationalEvaluation());
+  EXPECT_FALSE(in_select.RequiresRelationalEvaluation());
 
   auto scalar = VisitSql("SELECT (SELECT 1);");
   ASSERT_TRUE(scalar);
@@ -568,7 +568,7 @@ TEST(GoogleSqlAstTest, InSubqueryAndScalarSubquery) {
   const auto& exists_select = dynamic_cast<const SelectStatement&>(*exists);
   ASSERT_TRUE(exists_select.WhereClause());
   EXPECT_EQ(exists_select.WhereClause()->Type(), TypeTag::kQueryExp);
-  EXPECT_TRUE(exists_select.RequiresRelationalEvaluation());
+  EXPECT_FALSE(exists_select.RequiresRelationalEvaluation());
 }
 
 TEST(GoogleSqlAstTest, CaseExtractIntervalAndUnary) {
@@ -597,7 +597,7 @@ TEST(GoogleSqlAstTest, CaseExtractIntervalAndUnary) {
   ASSERT_EQ(interval_select.SelectList().size(), 1);
   EXPECT_EQ(interval_select.SelectList()[0].expression->Type(),
             TypeTag::kIntervalExp);
-  EXPECT_TRUE(interval_select.RequiresRelationalEvaluation());
+  EXPECT_FALSE(interval_select.RequiresRelationalEvaluation());
 
   auto unary = VisitSql("SELECT -5;");
   ASSERT_TRUE(unary);
@@ -886,7 +886,8 @@ TEST(GoogleSqlAstTest, CaseWhenConditionNeedsRelationalEvaluation) {
   const auto& select = dynamic_cast<const SelectStatement&>(*statement);
   ASSERT_EQ(select.SelectList().size(), 1);
   EXPECT_EQ(select.SelectList()[0].expression->Type(), TypeTag::kCaseExp);
-  EXPECT_TRUE(select.RequiresRelationalEvaluation());
+  // General scalar functions such as RAND() now evaluate on PipelineExecutor.
+  EXPECT_FALSE(select.RequiresRelationalEvaluation());
 }
 
 TEST(GoogleSqlAstTest, ArrayConstructor) {

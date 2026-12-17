@@ -208,9 +208,9 @@ TEST_F(OptimizerTest, OuterJoinSliceKeepsFullWhereAboveJoin) {
 }
 
 TEST_F(OptimizerTest, OuterJoinSliceRejectsChainsAndAggregates) {
-  // A left-deep LEFT chain plans through Cascades. RIGHT/FULL chains stay
-  // on the relational path, as do single outer joins under aggregation:
-  // the optimizer reports kNotImplemented instead of planning them unsoundly.
+  // Left-deep LEFT/RIGHT/FULL outer-join chains plan through Cascades.
+  // Single outer joins under aggregation still return kNotImplemented here
+  // (handled via grouped pipeline lowering instead of this Cascades slice).
   for (uint8_t kind : {uint8_t{0}, uint8_t{1}, uint8_t{2}}) {
     QueryData query{{"Sc1", "Sc2", "Sc3"},
                     ConstantValueExp(Value(true)),
@@ -226,11 +226,7 @@ TEST_F(OptimizerTest, OuterJoinSliceRejectsChainsAndAggregates) {
     TransactionContext context = rs_->BeginContext();
     ASSERT_SUCCESS(query.Rewrite(context));
     const Status status = Optimizer::Optimize(query, context).GetStatus();
-    if (kind == 0) {
-      EXPECT_EQ(status, Status::kSuccess);
-    } else {
-      EXPECT_EQ(status, Status::kNotImplemented);
-    }
+    EXPECT_EQ(status, Status::kSuccess);
   }
   for (uint8_t kind : {uint8_t{0}, uint8_t{1}, uint8_t{2}}) {
     QueryData query{

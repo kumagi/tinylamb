@@ -221,12 +221,12 @@ TEST_F(TableSampleTest, DerivedRelationUsesRelationalSamplePath) {
       "REPEATABLE(42)";
   ASSERT_EQ(RunSql(*engine_, *context_, sql).size(), 2U);
   const auto plan = RunSql(*engine_, *context_, "EXPLAIN ANALYZE " + sql);
-  bool used_relational = false;
+  bool used_sample = false;
   for (const Row& row : plan) {
-    used_relational |= row[0].AsStringView().find("RelationalExecutor") !=
-                       std::string_view::npos;
+    const std::string_view line = row[0].AsStringView();
+    used_sample |= line.find("Sample") != std::string_view::npos;
   }
-  EXPECT_TRUE(used_relational);
+  EXPECT_TRUE(used_sample);
 }
 
 // A correlated EXISTS/IN whose subquery source carries a TABLESAMPLE must

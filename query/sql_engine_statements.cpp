@@ -2140,6 +2140,27 @@ class DmlEvaluationContext final : public EvaluationContext {
   PipelineContext::SubqueryExecuteFn fn_;
 };
 
+class DmlEvalContextExecutor final : public ExecutorBase {
+ public:
+  DmlEvalContextExecutor(Executor inner, Txn& txn,
+                         PipelineContext::SubqueryExecuteFn fn)
+      : inner_(std::move(inner)), eval_ctx_(txn, std::move(fn)) {}
+  size_t NextBatch(DataChunk* chunk, size_t max_rows) override {
+    ScopedThreadEvaluationContext guard(&eval_ctx_);
+    return inner_->NextBatch(chunk, max_rows);
+  }
+  [[nodiscard]] Status GetStatus() const override {
+    return inner_->GetStatus();
+  }
+  void Dump(std::ostream& o, int indent) const override {
+    inner_->Dump(o, indent);
+  }
+
+ private:
+  Executor inner_;
+  DmlEvaluationContext eval_ctx_;
+};
+
 ExecOr SqlEngine::ExecuteMerge(Txn& ctx, const MergeStatement& merge) {
   DmlEvaluationContext dml_eval_ctx(ctx, MakeSubqueryExecutor());
   ScopedThreadEvaluationContext eval_guard(&dml_eval_ctx);
@@ -3448,6 +3469,10 @@ ExecOr SqlEngine::ExecuteUpdate(Txn& ctx, UpdateStatement& update) {
   Executor exec = make_shared<Update>(ctx.txn_, table.get(), std::move(src),
                                       update.AssertRowsModified(), touches_pk,
                                       std::move(fks), std::move(refs));
+  if (has_subq) {
+    exec = make_shared<DmlEvalContextExecutor>(std::move(exec), ctx,
+                                               MakeSubqueryExecutor());
+  }
   return cached ? RetainCompiledPlan(std::move(exec), cached) : exec;
 }
 
@@ -3489,6 +3514,10 @@ ExecOr SqlEngine::ExecuteDelete(Txn& ctx, const DeleteStatement& remove) {
   Executor exec =
       make_shared<DeleteExecutor>(ctx.txn_, *table, std::move(src),
                                   remove.AssertRowsModified(), std::move(refs));
+  if (has_subq) {
+    exec = make_shared<DmlEvalContextExecutor>(std::move(exec), ctx,
+                                               MakeSubqueryExecutor());
+  }
   return cached ? RetainCompiledPlan(std::move(exec), cached) : exec;
 }
 

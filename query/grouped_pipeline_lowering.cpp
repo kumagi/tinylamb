@@ -687,6 +687,7 @@ struct PreparedGroupedPlan {
   Schema final_schema;
   bool use_stream_agg{false};
   bool distinct{false};
+  bool with_ties{false};
   optional<size_t> opt_limit;
   size_t offset{0};
   bool has_limit{false};
@@ -698,9 +699,9 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
     const std::function<Expr(const Expr&)>& resolve_alias,
     const Schema* override_output_schema = nullptr,
     const Plan& core_plan = nullptr) {
-  if (select.WithTies() || select.HasDistinctOn() || select.AsStruct() ||
-      select.IsGroupByAll() || select.ForUpdate() ||
-      !select.UnionAll().empty() || select.GetSetOperationTree() != nullptr ||
+  if (select.HasDistinctOn() || select.AsStruct() || select.IsGroupByAll() ||
+      select.ForUpdate() || !select.UnionAll().empty() ||
+      select.GetSetOperationTree() != nullptr ||
       rd::HasWindowFunctions(select) ||
       (override_output_schema != nullptr &&
        override_output_schema->ColumnCount() != select.SelectList().size())) {
@@ -1035,6 +1036,7 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
                           : Schema("group_out", std::move(final_cols)),
       .use_stream_agg = use_stream_agg,
       .distinct = select.Distinct(),
+      .with_ties = select.WithTies(),
       .opt_limit = opt_limit,
       .offset = select.Offset(),
       .has_limit = select.HasLimit(),
@@ -1233,7 +1235,8 @@ Status EmitPreparedGroupedStages(PreparedGroupedPlan* prep,
         make_shared<OocSortSink>(
             std::move(prep->order_keys), stream->schema,
             apply_limit_in_sort ? prep->opt_limit : nullopt,
-            apply_limit_in_sort ? prep->offset : 0, label),
+            apply_limit_in_sort ? prep->offset : 0, label,
+            apply_limit_in_sort && prep->with_ties),
         label, stream->schema));
     stream->operators.push_back(make_shared<ProjectOp>(
         std::move(prep->strip_items), prep->effective_proj_schema));

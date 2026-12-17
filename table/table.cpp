@@ -1523,15 +1523,52 @@ StatusOr<std::vector<std::pair<Row, double>>> Table::VectorSearch(
 }
 
 namespace {
-thread_local SplitVectorScanStats last_split_vector_scan_stats_{};
+struct AtomicSplitVectorScanStats {
+  std::atomic<uint64_t> rows_scanned{0};
+  std::atomic<uint64_t> null_or_zero_rows{0};
+  std::atomic<uint64_t> decided_by_hi_only{0};
+  std::atomic<uint64_t> accepted_by_hi_only{0};
+  std::atomic<uint64_t> rejected_by_hi_only{0};
+  std::atomic<uint64_t> reconstructed_rows{0};
+  std::atomic<uint64_t> hi_bytes_read{0};
+  std::atomic<uint64_t> lo_bytes_read{0};
+
+  void Store(const SplitVectorScanStats& s) noexcept {
+    rows_scanned.store(s.rows_scanned, std::memory_order_relaxed);
+    null_or_zero_rows.store(s.null_or_zero_rows, std::memory_order_relaxed);
+    decided_by_hi_only.store(s.decided_by_hi_only, std::memory_order_relaxed);
+    accepted_by_hi_only.store(s.accepted_by_hi_only, std::memory_order_relaxed);
+    rejected_by_hi_only.store(s.rejected_by_hi_only, std::memory_order_relaxed);
+    reconstructed_rows.store(s.reconstructed_rows, std::memory_order_relaxed);
+    hi_bytes_read.store(s.hi_bytes_read, std::memory_order_relaxed);
+    lo_bytes_read.store(s.lo_bytes_read, std::memory_order_relaxed);
+  }
+  [[nodiscard]] SplitVectorScanStats Load() const noexcept {
+    return SplitVectorScanStats{
+        .rows_scanned = rows_scanned.load(std::memory_order_relaxed),
+        .null_or_zero_rows = null_or_zero_rows.load(std::memory_order_relaxed),
+        .decided_by_hi_only =
+            decided_by_hi_only.load(std::memory_order_relaxed),
+        .accepted_by_hi_only =
+            accepted_by_hi_only.load(std::memory_order_relaxed),
+        .rejected_by_hi_only =
+            rejected_by_hi_only.load(std::memory_order_relaxed),
+        .reconstructed_rows =
+            reconstructed_rows.load(std::memory_order_relaxed),
+        .hi_bytes_read = hi_bytes_read.load(std::memory_order_relaxed),
+        .lo_bytes_read = lo_bytes_read.load(std::memory_order_relaxed),
+    };
+  }
+};
+AtomicSplitVectorScanStats last_split_vector_scan_stats_{};
 }  // namespace
 
 SplitVectorScanStats Table::LastSplitVectorScanStats() {
-  return last_split_vector_scan_stats_;
+  return last_split_vector_scan_stats_.Load();
 }
 
 void Table::ResetLastSplitVectorScanStats() {
-  last_split_vector_scan_stats_ = SplitVectorScanStats{};
+  last_split_vector_scan_stats_.Store(SplitVectorScanStats{});
 }
 
 StatusOr<bool> Table::TrySplitVectorRangeScan(
@@ -1630,7 +1667,7 @@ StatusOr<bool> Table::TrySplitVectorRangeScan(
   if (is_stale()) {
     return bail_stale();
   }
-  last_split_vector_scan_stats_ = local_stats;
+  last_split_vector_scan_stats_.Store(local_stats);
   if (stats != nullptr) {
     *stats = local_stats;
   }
