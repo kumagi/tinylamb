@@ -2494,4 +2494,39 @@ TEST_F(OptimizerTest, OptimizeGroupingForwardsOptimizerOptions) {
   EXPECT_EQ(custom_agg->Memory().memory_budget_bytes, kCustomBudgetBytes);
 }
 
+TEST_F(OptimizerTest, UnstattedEquiJoinPrefersHashJoinOverMergeJoin) {
+  {
+    Schema left_sc("OptUnstattedLeft", {Column("k", ValueType::kInt64),
+                                        Column("v", ValueType::kInt64)});
+    Schema right_sc("OptUnstattedRight", {Column("k", ValueType::kInt64),
+                                          Column("w", ValueType::kInt64)});
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_TRUE(rs_->CreateTable(ctx, left_sc).HasValue());
+    ASSERT_TRUE(rs_->CreateTable(ctx, right_sc).HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  QueryData q{
+      {"OptUnstattedLeft", "OptUnstattedRight"},
+      BinaryExpressionExp(ColumnValueExp(ColumnName("OptUnstattedLeft", "k")),
+                          BinaryOperation::kEquals,
+                          ColumnValueExp(ColumnName("OptUnstattedRight", "k"))),
+      {NamedExpression("k",
+                       ColumnValueExp(ColumnName("OptUnstattedLeft", "k"))),
+       NamedExpression("v",
+                       ColumnValueExp(ColumnName("OptUnstattedLeft", "v"))),
+       NamedExpression("w",
+                       ColumnValueExp(ColumnName("OptUnstattedRight", "w")))}};
+  TransactionContext ctx = rs_->BeginContext();
+  ASSERT_SUCCESS(q.Rewrite(ctx));
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  std::ostringstream os;
+  plan->Dump(os, 0);
+  const std::string dumped = os.str();
+  EXPECT_NE(dumped.find("Hash Join"), std::string::npos) << dumped;
+  EXPECT_EQ(dumped.find("MergeJoin"), std::string::npos) << dumped;
+}
+
 }  // namespace tinylamb

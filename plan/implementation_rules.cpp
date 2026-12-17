@@ -1438,7 +1438,8 @@ double SortSpillCost(double rows, const SortMemoryPolicy& m) {
 
 bool EnsureOrderedInput(Plan* plan, double rows, const Exprs& ord,
                         const std::vector<Collation>* colls, const PP& exp,
-                        const RC& ctx, double* cost) {
+                        const RC& ctx, double* cost,
+                        double unknown_rows_floor = 0.0) {
   if (c::SatisfiesOrderingCollation(*plan, exp) &&
       (*plan)->IsOrderedBy(ord, Bools(ord.size(), true))) {
     return true;
@@ -1451,7 +1452,11 @@ bool EnsureOrderedInput(Plan* plan, double rows, const Exprs& ord,
   }
   const SortMemoryPolicy m = MakeSortMem((*plan)->GetSchema(), ctx);
   *plan = MakeSortPlan(std::move(*plan), std::move(keys), rows, m);
-  *cost += SortSpillCost(rows, m);
+  const double cost_rows =
+      (unknown_rows_floor > 0.0 && (std::isnan(rows) || rows < 1.0))
+          ? unknown_rows_floor
+          : rows;
+  *cost += SortSpillCost(cost_rows, m);
   return false;
 }
 
@@ -2323,10 +2328,11 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
   exp.collation = std::string(CollationName(ocoll));
   Plan lp = left.plan, rp = right.plan;
   double cost = left.estimated_rows + right.estimated_rows;
+  constexpr double kUnknownSortRowsFloor = 1000.0;
   const bool lo = EnsureOrderedInput(&lp, left.estimated_rows, ord_l, &colls,
-                                     exp, ctx, &cost);
+                                     exp, ctx, &cost, kUnknownSortRowsFloor);
   const bool ro = EnsureOrderedInput(&rp, right.estimated_rows, ord_r, &colls,
-                                     exp, ctx, &cost);
+                                     exp, ctx, &cost, kUnknownSortRowsFloor);
   if (lo && ro &&
       std::max(left.estimated_rows, right.estimated_rows) >= 1024.0) {
     cost *= 0.8;

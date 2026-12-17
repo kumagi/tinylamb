@@ -2208,5 +2208,146 @@ TEST_F(SelectRewritesTest,
   EXPECT_FALSE(unpruned->WithQueries().empty());
 }
 
+TEST_F(SelectRewritesTest, DecorrelatesCorrelatedScalarAggregateOverCte) {
+  for (const char* sql : {
+           "CREATE TABLE cte_sales (cid INT64, grp INT64, amt DOUBLE);",
+           "INSERT INTO cte_sales VALUES "
+           "(1, 10, 100.0), (2, 10, 50.0), (3, 10, 30.0), "
+           "(4, 20, 40.0), (5, 20, 40.0), "
+           "(6, NULL, 999.0), (7, NULL, 1.0);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  const std::string cte_sql =
+      "WITH totals AS ("
+      "  SELECT cid, grp, SUM(amt) AS tot FROM cte_sales GROUP BY cid, grp"
+      ") "
+      "SELECT t1.cid FROM totals t1 "
+      "WHERE t1.tot > ("
+      "  SELECT AVG(t2.tot) * 1.2 FROM totals t2 WHERE t1.grp = t2.grp"
+      ") ORDER BY t1.cid";
+  auto parsed = ParseSelect(cte_sql);
+  ASSERT_NE(parsed, nullptr);
+  EXPECT_TRUE(DecorrelateCorrelatedSumComparisons(parsed.get(), *ctx_));
+
+  auto res = engine_->Execute(*ctx_, cte_sql);
+  ASSERT_TRUE(res.HasValue()) << engine_->LastError();
+  std::vector<Row> rows;
+  Row row;
+  while (res.Value().Next(&row)) {
+    rows.push_back(std::move(row));
+    row = Row();
+  }
+  ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess);
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+
+  auto explain = engine_->Execute(*ctx_, "EXPLAIN " + cte_sql);
+  ASSERT_TRUE(explain.HasValue()) << engine_->LastError();
+  std::string plan_text;
+  while (explain.Value().Next(&row)) {
+    if (row.Size() > 0) {
+      plan_text.append(row[0].value.varchar_value);
+      plan_text.push_back('\n');
+    }
+    row = Row();
+  }
+  EXPECT_EQ(plan_text.find("SCALAR_SUBQUERY"), std::string::npos) << plan_text;
+  EXPECT_NE(plan_text.find("SharedCteScan"), std::string::npos) << plan_text;
+
+  // COUNT(*) does not return NULL on empty input: must NOT decorrelate.
+  auto count_parsed = ParseSelect(
+      "WITH totals AS ("
+      "  SELECT cid, grp, SUM(amt) AS tot FROM cte_sales GROUP BY cid, grp"
+      ") "
+      "SELECT t1.cid FROM totals t1 "
+      "WHERE t1.tot > ("
+      "  SELECT COUNT(t2.tot) FROM totals t2 WHERE t1.grp = t2.grp"
+      ")");
+  ASSERT_NE(count_parsed, nullptr);
+  EXPECT_FALSE(DecorrelateCorrelatedSumComparisons(count_parsed.get(), *ctx_));
+
+  // IS NOT DISTINCT FROM is not null-rejecting: must NOT decorrelate.
+  auto indf_parsed = ParseSelect(
+      "WITH totals AS ("
+      "  SELECT cid, grp, SUM(amt) AS tot FROM cte_sales GROUP BY cid, grp"
+      ") "
+      "SELECT t1.cid FROM totals t1 "
+      "WHERE t1.tot IS NOT DISTINCT FROM ("
+      "  SELECT AVG(t2.tot) FROM totals t2 WHERE t1.grp = t2.grp"
+      ")");
+  ASSERT_NE(indf_parsed, nullptr);
+  EXPECT_FALSE(DecorrelateCorrelatedSumComparisons(indf_parsed.get(), *ctx_));
+}
+
+TEST_F(SelectRewritesTest,
+       DecorrelatesDisjunctiveExistsGuardsUngroupedAggregate) {
+  for (const char* sql : {
+           "CREATE TABLE dex_o (k INT64);",
+           "CREATE TABLE dex_a (k INT64);",
+           "CREATE TABLE dex_b (k INT64);",
+           "INSERT INTO dex_o VALUES (1), (2), (3), (NULL);",
+           "INSERT INTO dex_a VALUES (1), (NULL);",
+           "INSERT INTO dex_b VALUES (3);",
+       }) {
+    auto r = engine_->Execute(*ctx_, sql);
+    ASSERT_TRUE(r.HasValue()) << engine_->LastError();
+    r.Value().Drain();
+    ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
+  }
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
+
+  const std::string ok_sql =
+      "SELECT o.k FROM dex_o o "
+      "WHERE (EXISTS (SELECT * FROM dex_a a WHERE o.k = a.k) "
+      "    OR EXISTS (SELECT * FROM dex_b b WHERE o.k = b.k)) "
+      "ORDER BY o.k";
+  auto ok_parsed = ParseSelect(ok_sql);
+  ASSERT_NE(ok_parsed, nullptr);
+  EXPECT_TRUE(
+      DecorrelateDisjunctiveExistsToDerivedJoin(ok_parsed.get(), *ctx_));
+
+  auto ok_res = engine_->Execute(*ctx_, ok_sql);
+  ASSERT_TRUE(ok_res.HasValue()) << engine_->LastError();
+  std::vector<Row> ok_rows;
+  Row row;
+  while (ok_res.Value().Next(&row)) {
+    ok_rows.push_back(std::move(row));
+    row = Row();
+  }
+  ASSERT_EQ(ok_res.Value().GetStatus(), Status::kSuccess);
+  ASSERT_EQ(ok_rows.size(), 2U);
+  EXPECT_EQ(ok_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(ok_rows[1][0], Value(int64_t{3}));
+
+  // Ungrouped COUNT(*) in EXISTS always produces 1 row (EXISTS is always TRUE):
+  // must NOT be rewritten into a key-union join.
+  const std::string agg_sql =
+      "SELECT o.k FROM dex_o o "
+      "WHERE (EXISTS (SELECT COUNT(*) FROM dex_a a WHERE o.k = a.k AND 1 = 0) "
+      "    OR EXISTS (SELECT COUNT(*) FROM dex_b b WHERE o.k = b.k AND 1 = 0))";
+  auto agg_parsed = ParseSelect(agg_sql);
+  ASSERT_NE(agg_parsed, nullptr);
+  EXPECT_FALSE(
+      DecorrelateDisjunctiveExistsToDerivedJoin(agg_parsed.get(), *ctx_));
+
+  auto agg_res = engine_->Execute(*ctx_, agg_sql);
+  ASSERT_TRUE(agg_res.HasValue()) << engine_->LastError();
+  size_t agg_count = 0;
+  while (agg_res.Value().Next(&row)) {
+    ++agg_count;
+    row = Row();
+  }
+  ASSERT_EQ(agg_res.Value().GetStatus(), Status::kSuccess);
+  EXPECT_EQ(agg_count, 4U);
+}
+
 }  // namespace
 }  // namespace tinylamb

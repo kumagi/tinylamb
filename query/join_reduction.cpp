@@ -48,6 +48,7 @@ using ExprMap = std::unordered_map<Str, Expr>;
 using ExprVec = vector<Expr>;
 using StmtPtr = std::shared_ptr<Stmt>;
 using CteMap = std::unordered_map<Str, StmtPtr>;
+using CteDefMap = std::unordered_map<Str, const Stmt*>;
 
 constexpr auto& IdEq = IdentifierEquals;
 constexpr auto& OutName = ExplicitOrColumnOutputName;
@@ -275,6 +276,7 @@ struct ColRef {
 };
 struct ResolveOpts {
   bool derived{false}, join_cond{true}, no_rf{false};
+  const CteDefMap* cte_defs{nullptr};
 };
 
 optional<ColRef> ResolveCol(const CN& cn, RelSpan rels, bool unique = true) {
@@ -322,29 +324,61 @@ bool ResolveSources(const Stmt& stmt, const StrSet* ctes, Txn& ctx,
         (opts.no_rf && i > 0 && IsRF(src.join_type))) {
       return false;
     }
-    if (src.query) {
+    const Stmt* cte_body = nullptr;
+    if (!src.query && !src.table.empty() && opts.cte_defs != nullptr) {
+      if (auto it = opts.cte_defs->find(Low(src.table));
+          it != opts.cte_defs->end() && it->second != nullptr) {
+        cte_body = it->second;
+      }
+    }
+    if (src.query || cte_body != nullptr) {
+      const Stmt& body = src.query ? *src.query : *cte_body;
+      Str qual = src.query ? src.alias : SourceEffectiveName(src);
       StrIdx di;
       vector<Str> dn;
-      if (!opts.derived || src.alias.empty() || HasStar(*src.query) ||
-          IsSetOp(*src.query) || !seen.insert(Low(src.alias)).second ||
-          !BuildOutIdx(*src.query, false, &di, &dn)) {
+      if ((src.query && !opts.derived) || qual.empty() || HasStar(body) ||
+          IsSetOp(body) || !seen.insert(Low(qual)).second ||
+          !BuildOutIdx(body, false, &di, &dn)) {
         return false;
       }
+      ResolveOpts child_opts = opts;
+      child_opts.join_cond = true;
+      CteDefMap child_ctes;
+      if (opts.cte_defs != nullptr) {
+        child_ctes = *opts.cte_defs;
+        if (cte_body != nullptr) {
+          child_ctes.erase(Low(src.table));
+        }
+        for (const auto& [wn, wb] : body.WithQueries()) {
+          if (wb && !body.IsRecursiveWith(wn)) {
+            child_ctes[Low(wn)] = wb.get();
+          } else {
+            child_ctes.erase(Low(wn));
+          }
+        }
+        child_opts.cte_defs = &child_ctes;
+      }
       vector<Rel> srels;
-      bool sok = ResolveSources(*src.query, ctes, ctx, &srels);
+      bool sok = ResolveSources(body, ctes, ctx, &srels, child_opts);
       vector<Column> dcols;
       for (size_t si = 0; si < dn.size(); ++si) {
         Column dc(dn[si], VT::kNull);
-        const Expr& se = src.query->SelectList()[si].expression;
+        const Expr& se = body.SelectList()[si].expression;
         if (auto sr = sok && IsCol(se) ? ResolveCol(Col(se), srels) : nullopt) {
           const Column& bc = srels[sr->rel].GetCol(sr->slot);
           dc = Column(dn[si], bc.Type());
           dc.SetUnsigned(bc.IsUnsigned());
           dc.SetInterval(bc.IsInterval());
+          dc.SetCollation(bc.GetCollation());
+          dc.SetTextDomain(bc.GetTextDomain());
         }
         dcols.push_back(std::move(dc));
       }
-      out->push_back({i, src.alias, nullptr, {src.alias, std::move(dcols)}});
+      Str schema_name = qual;
+      out->push_back({i,
+                      std::move(qual),
+                      nullptr,
+                      {std::move(schema_name), std::move(dcols)}});
       continue;
     }
     if (src.table.empty() ||
@@ -930,11 +964,12 @@ bool SynthesizeTransitiveOne(Stmt* st, const StrSet& ctes, Txn& ctx) {
 
 struct Scaled {
   Expr core, scale;
+  BO op{BO::kMultiply};
   bool left{true};
   [[nodiscard]] Expr Apply(Expr b) const {
     return !scale ? b
-           : left ? BinExp(scale, BO::kMultiply, std::move(b))
-                  : BinExp(std::move(b), BO::kMultiply, scale);
+           : left ? BinExp(scale, op, std::move(b))
+                  : BinExp(std::move(b), op, scale);
   }
 };
 optional<Scaled> MatchScaled(const Expr& e, auto&& is_core, auto&& is_const) {
@@ -942,17 +977,35 @@ optional<Scaled> MatchScaled(const Expr& e, auto&& is_core, auto&& is_const) {
     return nullopt;
   }
   if (is_core(e)) {
-    return Scaled{.core = e, .scale = nullptr, .left = true};
+    return Scaled{
+        .core = e, .scale = nullptr, .op = BO::kMultiply, .left = true};
   }
-  if (!IsBin(e) || Bin(e).Op() != BO::kMultiply) {
+  if (!IsBin(e)) {
+    return nullopt;
+  }
+  const BO op = Bin(e).Op();
+  if (!In(op, BO::kMultiply, BO::kAdd, BO::kSubtract, BO::kDivide)) {
     return nullopt;
   }
   const Expr &l = Bin(e).Left(), &r = Bin(e).Right();
-  if (is_const(l) && is_core(r)) {
-    return Scaled{.core = r, .scale = l, .left = true};
+  if (op != BO::kDivide && is_const(l) && is_core(r)) {
+    return Scaled{.core = r, .scale = l, .op = op, .left = true};
   }
   if (is_core(l) && is_const(r)) {
-    return Scaled{.core = l, .scale = r, .left = false};
+    if (op == BO::kDivide) {
+      if (!IsConst(r)) {
+        return nullopt;
+      }
+      const Value& v = Val(r);
+      const bool nonzero =
+          (v.type == VT::kInt64 && v.value.int_value != 0) ||
+          (v.type == VT::kDouble && std::isfinite(v.value.double_value) &&
+           v.value.double_value != 0.0);
+      if (!nonzero) {
+        return nullopt;
+      }
+    }
+    return Scaled{.core = l, .scale = r, .op = op, .left = false};
   }
   return nullopt;
 }
@@ -1032,13 +1085,14 @@ bool ClassifyCorrWhere(const Expr& w, RelSpan in, RelSpan out, bool req_safe,
   return true;
 }
 
-bool DecorrelateSumOne(Stmt* st, const StrSet& ctes, Txn& ctx, size_t* seq,
-                       StrSet* used) {
+bool DecorrelateSumOne(Stmt* st, const StrSet& ctes, const CteDefMap& cte_defs,
+                       Txn& ctx, size_t* seq, StrSet* used) {
   vector<Rel> outer;
   if ((st == nullptr) || st->Sources().empty() || !st->WhereClause() ||
       st->ForUpdate() || HasStar(*st) || !AllInner(*st) ||
-      !ResolveSources(*st, &ctes, ctx, &outer,
-                      {.derived = true, .join_cond = false})) {
+      !ResolveSources(
+          *st, &ctes, ctx, &outer,
+          {.derived = true, .join_cond = false, .cte_defs = &cte_defs})) {
     return false;
   }
   auto new_srcs = st->Sources();
@@ -1080,8 +1134,9 @@ bool DecorrelateSumOne(Stmt* st, const StrSet& ctes, Txn& ctx, size_t* seq,
     const Stmt& sub = *qexp.Query();
     vector<Rel> inner;
     if (!IsPlainAggSub(sub, /*allow_multi=*/true) || !AllInner(sub) ||
-        !ResolveSources(sub, &ctes, ctx, &inner,
-                        {.derived = true, .join_cond = false}) ||
+        !ResolveSources(
+            sub, &ctes, ctx, &inner,
+            {.derived = true, .join_cond = false, .cte_defs = &cte_defs}) ||
         inner.empty()) {
       return false;
     }
@@ -1742,7 +1797,7 @@ bool DecorrelateCorrelatedSumComparisons(Stmt* select, Txn& ctx) {
     CollectAliasesInUse(*select, &used);
   }
   auto walk_where_subqueries = [&](auto&& self, Stmt* s, const StrSet& c,
-                                   Txn& tx) -> bool {
+                                   const CteDefMap& defs, Txn& tx) -> bool {
     bool ch = false;
     if (s != nullptr && s->WhereClause()) {
       for (const Expr& conj : SplitConjuncts(s->WhereClause())) {
@@ -1753,19 +1808,52 @@ bool DecorrelateCorrelatedSumComparisons(Stmt* select, Txn& ctx) {
                (qe.Mode() == QuantifierMode::kAny && qe.Op() == BO::kEquals)) &&
               qe.Query()) {
             Stmt* sub = const_cast<Stmt*>(qe.Query().get());
-            ch |= self(self, sub, c, tx);
-            ch |= DecorrelateSumOne(sub, c, tx, &seq, &used);
+            ch |= self(self, sub, c, defs, tx);
+            ch |= DecorrelateSumOne(sub, c, defs, tx, &seq, &used);
           }
         }
       }
     }
     return ch;
   };
-  return WalkCte(select, {}, false, false, ctx, [&](Stmt* s, auto& c, Txn& tx) {
-    bool ch = walk_where_subqueries(walk_where_subqueries, s, c, tx);
-    ch |= DecorrelateSumOne(s, c, tx, &seq, &used);
+  auto walk = [&](auto&& self, Stmt* st, StrSet ctes, CteDefMap defs) -> bool {
+    if (st == nullptr) {
+      return false;
+    }
+    const CteDefMap outer_defs = defs;
+    for (const auto& [nm, body] : st->WithQueries()) {
+      const Str lo = Low(nm);
+      ctes.insert(lo);
+      if (body && !st->IsRecursiveWith(nm)) {
+        defs[lo] = body.get();
+      } else {
+        defs.erase(lo);
+      }
+    }
+    bool ch = false;
+    for (const auto& [nm, body] : st->WithQueries()) {
+      if (!body || st->IsRecursiveWith(nm)) {
+        continue;
+      }
+      CteDefMap body_defs = defs;
+      const Str lo = Low(nm);
+      if (auto it = outer_defs.find(lo); it != outer_defs.end()) {
+        body_defs[lo] = it->second;
+      } else {
+        body_defs.erase(lo);
+      }
+      ch |= self(self, body.get(), ctes, std::move(body_defs));
+    }
+    for (const Src& s : st->Sources()) {
+      if (!s.is_lateral && s.query) {
+        ch |= self(self, s.query.get(), ctes, defs);
+      }
+    }
+    ch |= walk_where_subqueries(walk_where_subqueries, st, ctes, defs, ctx);
+    ch |= DecorrelateSumOne(st, ctes, defs, ctx, &seq, &used);
     return ch;
-  });
+  };
+  return walk(walk, select, {}, {});
 }
 bool RewriteCorrelatedPositiveCountToInSubquery(Stmt* select, Txn& ctx) {
   return WalkCte(select, {}, true, true, ctx, RewritePosCountOne);
@@ -1846,7 +1934,11 @@ bool DecorrelateDisjunctiveExistsOne(Stmt* st, const StrSet& /*ctes*/, Txn& ctx,
           sub.Having() || sub.Qualify() || sub.Offset() != 0 ||
           (sub.HasLimit() && sub.Limit() <= 0) || sub.Sources().empty() ||
           !sub.WhereClause() ||
-          relational_detail::ContainsQuery(sub.WhereClause())) {
+          relational_detail::ContainsQuery(sub.WhereClause()) ||
+          (sub.GroupBy().empty() &&
+           rg::any_of(sub.SelectList(), [](const NE& item) {
+             return item.expression && rd::ContainsAggregate(item.expression);
+           }))) {
         all_ok = false;
         break;
       }
