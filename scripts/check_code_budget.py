@@ -57,7 +57,6 @@ DEFAULT_BASELINE: dict[str, int] = {
     "executor/relational_derived.cpp": 894,
     "executor/relational_factory.cpp": 744,
     "executor/relational_projection.cpp": 2653,
-    "executor/relational_set_ops.cpp": 466,
 }
 
 

@@ -42,7 +42,6 @@
 #include "executor/detail/relation.hpp"
 #include "executor/detail/relational_fast_paths.hpp"
 #include "executor/detail/relational_projection.hpp"
-#include "executor/detail/relational_set_ops.hpp"
 #include "executor/detail/relational_sort_limit.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/spill_file.hpp"
@@ -1229,33 +1228,14 @@ Status FoldSetRelations(std::span<Relation*> inputs, SK operation,
   }
 }
 
+constexpr bool IsPresenceOnlySetOperation(SK op) noexcept {
+  return op == SK::kUnion || op == SK::kIntersect || op == SK::kExcept;
+}
+
 StatusOr<Relation> ApplySetPair(Relation left, Relation right, SK op,
                                 Txn& context) {
   RETURN_IF_FAIL(left.EnsureRowsMaterialized());
   RETURN_IF_FAIL(right.EnsureRowsMaterialized());
-  if (NormalizeMovableSetInputs(left, right)) {
-    const bool is_union_all = op == SK::kUnionAll;
-    if (auto charge = is_union_all ? nullopt : ResidentSetCharge(left, right);
-        is_union_all || charge) {
-      RETURN_IF_FAIL(left.GetStatus());
-      RETURN_IF_FAIL(right.GetStatus());
-      if (is_union_all || op == SK::kUnion) {
-        left.MergeInMemoryShard(std::move(right));
-        right = Relation(context.execution_runtime());
-        if (op == SK::kUnion && !left.HasSpill()) {
-          RETURN_IF_FAIL(DistinctResidentRows(left));
-        }
-        RETURN_IF_FAIL(left.FinishSpill());
-        RETURN_IF_FAIL(left.GetStatus());
-        if (is_union_all || !left.HasSpill()) {
-          return left;
-        }
-      } else {
-        RETURN_IF_FAIL(ReduceResidentRows(left, right, op));
-        return left;
-      }
-    }
-  }
   Relation folded(context.execution_runtime());
   std::array inputs{&left, &right};
   RETURN_IF_FAIL(FoldSetRelations(inputs, op, folded));

@@ -15,7 +15,6 @@
  */
 
 #include "common/test_util.hpp"
-#include "executor/detail/relational_set_ops.hpp"
 #include "executor/relational_regression_test.hpp"
 
 namespace tinylamb {
@@ -1138,87 +1137,6 @@ TEST_F(RelationalRegressionTest, ResidentSetOperationsPreserveMultiplicities) {
     query.append(operation).append(right).append(" ORDER BY n NULLS FIRST");
     EXPECT_EQ(RelationalRun(*rs_, query), expected) << operation;
   }
-}
-
-TEST(ResidentSetOperationTest,
-     ParallelPartitionsPreserveNullAndDuplicateCounts) {
-  using relational_detail::Relation;
-  constexpr int64_t kKeys = 6000;
-  constexpr int64_t kFirstSharedKey = kKeys / 2;
-  const Schema schema("t", {Column("k", ValueType::kInt64)});
-  const auto make_input = [&](int64_t first_key, int copies) {
-    Relation result;
-    result.schema = schema;
-    for (int copy = 0; copy < copies; ++copy) {
-      for (int64_t i = 0; i < kKeys; ++i) {
-        const int64_t key = first_key + ((i * 13) % kKeys);
-        result.rows.push_back(Row({Value(key)}));
-      }
-      result.rows.push_back(Row({Value()}));
-    }
-    return result;
-  };
-  const Relation right = make_input(kFirstSharedKey, 2);
-  std::atomic<size_t> active{0};
-  const ScopedQueryParallelismBudget parallelism(&active, 4);
-  struct Case {
-    SetOperationKind kind;
-    size_t left_only_count;
-    size_t shared_count;
-  };
-  const std::array cases{Case{.kind = SetOperationKind::kIntersect,
-                              .left_only_count = 0,
-                              .shared_count = 1},
-                         Case{.kind = SetOperationKind::kIntersectAll,
-                              .left_only_count = 0,
-                              .shared_count = 2},
-                         Case{.kind = SetOperationKind::kExcept,
-                              .left_only_count = 1,
-                              .shared_count = 0},
-                         Case{.kind = SetOperationKind::kExceptAll,
-                              .left_only_count = 7,
-                              .shared_count = 5}};
-
-  for (const auto& [kind, left_only_count, shared_count] : cases) {
-    SCOPED_TRACE(static_cast<int>(kind));
-    Relation left = make_input(0, 7);
-
-    const Status status =
-        relational_detail::ReduceResidentRows(left, right, kind);
-
-    ASSERT_SUCCESS(status);
-    std::vector<size_t> counts(kKeys + 1);
-    for (const Row& row : left.rows) {
-      const int64_t key = row[0].IsNull() ? kKeys : row[0].AsInt64();
-      ASSERT_GE(key, 0);
-      ASSERT_LE(key, kKeys);
-      ++counts[static_cast<size_t>(key)];
-    }
-    std::vector<size_t> expected(kKeys + 1, shared_count);
-    std::fill_n(expected.begin(), kFirstSharedKey, left_only_count);
-    EXPECT_EQ(counts, expected);
-  }
-}
-
-TEST(ResidentSetOperationTest, ParallelDistinctKeepsFirstOccurrence) {
-  constexpr int64_t kKeys = 6000;
-  relational_detail::Relation relation;
-  relation.schema = Schema("t", {Column("k", ValueType::kInt64)});
-  for (int64_t i = 0; i < kKeys; ++i) {
-    relation.rows.push_back(Row({Value((i * 13) % kKeys)}));
-  }
-  relation.rows.insert(relation.rows.begin() + 1, Row({Value()}));
-  const auto expected = relation.rows;
-  for (size_t copy = 0; copy < 6; ++copy) {
-    relation.rows.insert(relation.rows.end(), expected.begin(), expected.end());
-  }
-  std::atomic<size_t> active{0};
-  const ScopedQueryParallelismBudget parallelism(&active, 4);
-
-  const Status status = relational_detail::DistinctResidentRows(relation);
-
-  ASSERT_SUCCESS(status);
-  EXPECT_EQ(relation.rows, expected);
 }
 
 TEST_F(RelationalRegressionTest, PackedJoinCountPreservesPairsAndWideKeys) {

@@ -651,7 +651,6 @@ tinylamb_add_layer(tinylamb_executor
         executor/unnest.cpp
         executor/relational.cpp
         executor/relational_derived.cpp
-        executor/relational_set_ops.cpp
         executor/relational_projection.cpp
         executor/relational_factory.cpp
         executor/pipeline_lowering.cpp
