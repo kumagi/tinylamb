@@ -698,10 +698,9 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
     const std::function<Expr(const Expr&)>& resolve_alias,
     const Schema* override_output_schema = nullptr,
     const Plan& core_plan = nullptr) {
-  if (select.WithTies() || select.Qualify() != nullptr ||
-      select.HasDistinctOn() || select.AsStruct() || select.IsGroupByAll() ||
-      select.ForUpdate() || !select.UnionAll().empty() ||
-      select.GetSetOperationTree() != nullptr ||
+  if (select.WithTies() || select.HasDistinctOn() || select.AsStruct() ||
+      select.IsGroupByAll() || select.ForUpdate() ||
+      !select.UnionAll().empty() || select.GetSetOperationTree() != nullptr ||
       rd::HasWindowFunctions(select) ||
       (override_output_schema != nullptr &&
        override_output_schema->ColumnCount() != select.SelectList().size())) {
@@ -810,6 +809,16 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
     if (alias_overflow || !rewriter.valid) {
       return nullopt;
     }
+  }
+  if (select.Qualify()) {
+    Expr qual_rw = rewriter.Rewrite(expand(expand, select.Qualify(), 0));
+    if (alias_overflow || !rewriter.valid) {
+      return nullopt;
+    }
+    having_rewritten = having_rewritten
+                           ? BinaryExpressionExp(std::move(having_rewritten),
+                                                 BO::kAnd, std::move(qual_rw))
+                           : std::move(qual_rw);
   }
   unordered_set<string> reserved;
   for (const auto& item : proj_items) {
@@ -1340,6 +1349,12 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
                           .output_binding = nullptr});
   graph.output_schema = std::move(stream.schema);
 
+  const bool is_pure_scalar_agg =
+      prep->group_keys.empty() && !has_distinct_or_collection &&
+      graph.stages.size() == 2 && graph.stages[0].sink != nullptr &&
+      graph.stages[1].sink == nullptr &&
+      (graph.stages[1].source == nullptr ||
+       !graph.stages[1].source->RequiresBufferMemoryGrant());
   const size_t raw_rows = core_plan->EmitRowCount();
   const size_t rows = std::max<size_t>(raw_rows, 1024);
   const size_t cols = std::max<size_t>(1, core_schema.ColumnCount());
@@ -1374,6 +1389,12 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   const size_t min_grant = std::clamp<size_t>(cols, 64, 256) << 10U;
   PipelineLowering::FinalizeGraphPasses(core_plan, &graph, est, min_grant,
                                         /*force_blocking_grant=*/true);
+  if (is_pure_scalar_agg) {
+    // Pure scalar aggregates without DISTINCT/collection accumulators hold O(1)
+    // state per worker and do not need a multi-MiB pre-reserved query grant.
+    graph.estimated_grant_bytes = 0;
+    graph.min_grant_bytes = 0;
+  }
   const auto& budget = ProcessMemoryBudget::Global();
   if (budget.AlwaysSpillEnabled()) {
     graph.requested_dop = 1;

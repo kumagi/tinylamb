@@ -664,8 +664,8 @@ TEST_F(FlockCppTest, ShardsJoinRespectsQueryMemoryBudget) {
   }
 
   ASSERT_FALSE(res.HasValue());
-  EXPECT_NE(ToString(res.GetStatus()).find("MEMORY_LIMIT_EXCEEDED"),
-            std::string::npos);
+  EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded)
+      << ToString(res.GetStatus());
   EXPECT_EQ(QueryMemoryBudget::Global().Used(), baseline_used);
 
   n0.Stop();

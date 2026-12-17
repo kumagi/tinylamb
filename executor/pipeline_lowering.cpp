@@ -624,10 +624,6 @@ size_t EstimatePlanMemoryBytes(  // NOLINT(misc-no-recursion)
             own = std::max<size_t>(own, size_t{256U} << 20U);
           }
         }
-      } else if (child_mem == 0 && EstimateStreamMemoryBytes(child) == 0 &&
-                 !IsKnownZeroRowPlan(child)) {
-        // Scalar agg over unanalyzed scan reports 1 row; keep unknown floor.
-        own = kUnknownCardinalityGrantFloor;
       }
       return SaturatingAdd(child_mem, own);
     }

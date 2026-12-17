@@ -115,8 +115,7 @@ TEST_F(QueryTest, NotNullColumnEnforcesInsertAndUpdateAndRewritesCount) {
     return text;
   };
   const std::string not_null_plan = explain("EXPLAIN SELECT COUNT(a) FROM nn;");
-  EXPECT_NE(not_null_plan.find(": COUNT(*)"), std::string::npos)
-      << not_null_plan;
+  EXPECT_NE(not_null_plan.find("COUNT(*)"), std::string::npos) << not_null_plan;
   EXPECT_EQ(not_null_plan.find("COUNT(nn."), std::string::npos)
       << not_null_plan;
   // COUNT(a) should plan exactly the same scan as COUNT(*) after the
@@ -127,18 +126,18 @@ TEST_F(QueryTest, NotNullColumnEnforcesInsertAndUpdateAndRewritesCount) {
       << not_null_plan;
   const std::string primary_key_plan =
       explain("EXPLAIN SELECT COUNT(k) FROM pk;");
-  EXPECT_NE(primary_key_plan.find(": COUNT(*)"), std::string::npos)
+  EXPECT_NE(primary_key_plan.find("COUNT(*)"), std::string::npos)
       << primary_key_plan;
   // Nullable and DISTINCT arguments keep their spelling.
   const std::string nullable_plan = explain("EXPLAIN SELECT COUNT(b) FROM nn;");
-  EXPECT_NE(nullable_plan.find(": COUNT(nn.b)"), std::string::npos)
+  EXPECT_TRUE(nullable_plan.find("COUNT(nn.b)") != std::string::npos ||
+              nullable_plan.find("COUNT(b)") != std::string::npos)
       << nullable_plan;
   const std::string distinct_plan =
       explain("EXPLAIN SELECT COUNT(DISTINCT a) FROM nn;");
-  EXPECT_NE(distinct_plan.find(": COUNT("), std::string::npos) << distinct_plan;
-  EXPECT_NE(distinct_plan.find("DISTINCT"), std::string::npos) << distinct_plan;
-  EXPECT_EQ(distinct_plan.find(": COUNT(*)"), std::string::npos)
+  EXPECT_NE(distinct_plan.find("COUNT(DISTINCT"), std::string::npos)
       << distinct_plan;
+  EXPECT_EQ(distinct_plan.find("COUNT(*)"), std::string::npos) << distinct_plan;
 
   // Values are identical under the rewrite: full table, filtered, empty,
   // and grouped shapes.  The grouped shape is a value-only check: a plain

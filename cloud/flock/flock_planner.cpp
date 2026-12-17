@@ -783,6 +783,27 @@ StatusOr<proto::QueryPlan> FlockPlanner::CompileJoinPlan(
   const size_t build_idx = (bytes[0] <= bytes[1]) ? 0 : 1,
                probe_idx = 1 - build_idx;
   const auto &bm = *scope[build_idx].meta, &pm = *scope[probe_idx].meta;
+  std::array<std::vector<std::string>, 2> side_preds;
+  if (stmt->Sources()[1].join_condition && stmt->WhereClause()) {
+    std::vector<Expression> conjuncts;
+    SplitConjuncts(stmt->WhereClause(), conjuncts);
+    for (const auto& c : conjuncts) {
+      RETURN_IF_FAIL(
+          Require(!HasSubquery(c), "CompileJoinPlan: subquery in WHERE"));
+      std::set<size_t> touched;
+      for (const auto& cn : c->TouchedColumns()) {
+        ASSIGN_OR_RETURN(ResolvedCol, rc, ResolveCol(cn, scope));
+        touched.insert(rc.scope_idx);
+      }
+      if (touched.empty()) {
+        side_preds[probe_idx].push_back(FormatSqlExpr(c));
+      } else if (touched.size() == 1) {
+        side_preds[*touched.begin()].push_back(FormatSqlExpr(c));
+      } else {
+        return Inv("CompileJoinPlan: unsupported cross-table WHERE predicate");
+      }
+    }
+  }
   const uint64_t n = std::max<uint32_t>(1, options.world_size);
   const bool bcast =
       n > 1 && options.broadcast_budget_bytes > 0 &&
@@ -793,8 +814,12 @@ StatusOr<proto::QueryPlan> FlockPlanner::CompileJoinPlan(
   auto* jp = plan.mutable_join_plan();
   jp->set_build_table(bm.name());
   jp->set_probe_table(pm.name());
-  jp->set_build_sql(BuildShardScanSql(bm.name(), "", cols[build_idx]));
-  jp->set_probe_sql(BuildShardScanSql(pm.name(), "", cols[probe_idx]));
+  jp->set_build_sql(BuildShardScanSql(
+      bm.name(), side_preds[build_idx].empty() ? "" : scope[build_idx].alias,
+      cols[build_idx], side_preds[build_idx]));
+  jp->set_probe_sql(BuildShardScanSql(
+      pm.name(), side_preds[probe_idx].empty() ? "" : scope[probe_idx].alias,
+      cols[probe_idx], side_preds[probe_idx]));
   jp->set_build_types(types[build_idx]);
   jp->set_probe_types(types[probe_idx]);
   jp->set_strategy(bcast ? "broadcast" : "shuffle");

@@ -5585,6 +5585,7 @@ Type ResolveType(const FunctionCallExpression& call, ArgTypeFn&& eval_arg_t,
     RET_IF(num, {TT::kNumeric});
     return ext ? fv : (id == SF::kSafeDivide ? Type{TT::kDouble} : first_t());
   }
+  RET_IF(id == SF::kInternalQuantified, {TT::kBigInt});
   RET_IF(In(id, SF::kInternalGetFieldSafe, SF::kGetField),
          GetFieldResultType(a));
   if (In(id, SF::kCoalesce, SF::kIfnull)) {

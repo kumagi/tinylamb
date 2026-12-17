@@ -229,7 +229,17 @@ Expr BindColumnQualifiedFieldReads(const Expr& expr, const RewriteScope& sc) {
     if (name.schema.empty() || name.name.empty() || name.name == "*") {
       return nullptr;
     }
-    if (FindRelation(sc.relations, name.schema) != sc.relations.end()) {
+    if (const auto rel_it = FindRelation(sc.relations, name.schema);
+        rel_it != sc.relations.end()) {
+      if (const size_t dot = name.name.find('.'); dot != Str::npos) {
+        const SV base = SV(name.name).substr(0, dot);
+        const SV tail = SV(name.name).substr(dot + 1);
+        for (const CN& c : sc.all_cols) {
+          if (IdEq(c.schema, *rel_it) && IdEq(c.name, base)) {
+            return ChainFieldReads(ColumnValueExp(c), tail, true);
+          }
+        }
+      }
       const auto pr = FindRelation(sc.proto_value_relations, name.schema);
       if (pr == sc.proto_value_relations.end()) {
         return nullptr;

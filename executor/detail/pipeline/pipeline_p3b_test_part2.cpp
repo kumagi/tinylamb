@@ -2051,7 +2051,9 @@ TEST(PipelineP3bTest, DisjunctiveCrossJoinSkewSetOpAndWindowEdgeCoverage) {
   //    EvalDequeFallbackFrame, ParseRangeBoundSpec (INTERVAL & numeric), and
   //    RangeFrameScanner + OocRecursiveCteSource adopt_column_type.
   {
-    TestKnobsGuard guard(16ULL << 10, true);
+    // Always-spill forces SkewCallStream; 128 KiB (64 KiB deque cap) fits the
+    // ~135-row RANGE sliding frame over 320-row p3b_skew while still spilling.
+    TestKnobsGuard guard(128ULL << 10, true);
     for (const char* sql : {
              "SELECT id, "
              "  ROW_NUMBER() OVER (ORDER BY k, id), "
@@ -6183,6 +6185,18 @@ TEST(PipelineP3bTest, OocApplySourceInnerLoadFailureRetriesSameOuterRow) {
       std::nullopt, outer_schema, inner_query, "i", nullptr,
       JoinKind::kLeftOuter, out_schema);
   PipelineContext ctx(&txn, QueryMemoryGrant{});
+  const Schema inner_schema("i", {Column("y", ValueType::kInt64)});
+  ctx.subquery_executor =
+      [&](TransactionContext& /*tx*/, const SelectStatement& /*stmt*/,
+          const relational_detail::Scope* /*outer*/,
+          const std::unordered_map<
+              std::string, std::shared_ptr<relational_detail::Relation>>&
+          /*ctes*/) -> StatusOr<relational_detail::Relation> {
+    relational_detail::Relation rel;
+    rel.schema = inner_schema;
+    rel.rows.push_back(Row({Value(int64_t{10})}));
+    return rel;
+  };
   ASSERT_EQ(apply.Open(&ctx), Status::kSuccess);
 
   std::vector<Row> actual;

@@ -1671,6 +1671,9 @@ class OocSession {
     std::string sql;
     std::vector<std::string> expected;
     bool ordered{true};
+    // Collection aggregates (e.g. STRING_AGG) buffer an entire group in memory
+    // and legitimately return kTooBigData when a single group exceeds opmem.
+    bool heavy{false};
   };
 
   static std::string SumOrNull(int64_t count, int64_t sum) {
@@ -1723,6 +1726,9 @@ class OocSession {
       if (((injecting_ || TempCapped()) && TolerableUnderInjection(code)) ||
           (injecting_ && o.why.find("injected") != std::string::npos) ||
           code == StatusCode::kMemoryLimitExceeded ||
+          (spec.heavy &&
+           ProcessMemoryBudget::Global().OpMemoryOverrideBytes() > 0 &&
+           code == StatusCode::kTooBigData) ||
           (code == StatusCode::kNotImplemented &&
            o.why.find("Unsupported streaming window aggregate") !=
                std::string::npos)) {
@@ -2063,6 +2069,7 @@ class OocSession {
       groups[r.g].emplace_back(k, r.tag);
     }
     CheckSpec s;
+    s.heavy = true;
     s.sql =
         "SELECT g, LENGTH(STRING_AGG(t, ',' ORDER BY k DESC)), "
         "SUBSTR(STRING_AGG(t, ',' ORDER BY k DESC), 1, 24), COUNT(t) "

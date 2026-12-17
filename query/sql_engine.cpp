@@ -721,6 +721,21 @@ bool LookupOuterScopeValue(const CN& col, const rd::Scope* outer, Value* out) {
           return true;
         }
       }
+      // Single-column value-table relation reference (e.g. `SELECT p` where
+      // `p` is a proto/value-table alias in the outer FROM scope).
+      size_t rel_matches = 0;
+      slot_t rel_slot = 0;
+      for (slot_t i = 0; i < cur->schema->ColumnCount(); ++i) {
+        const CN& sc = cur->schema->GetColumn(i).Name();
+        if (EqCi(sc.schema, col.name) || EqCi(cur->schema->Name(), col.name)) {
+          ++rel_matches;
+          rel_slot = i;
+        }
+      }
+      if (rel_matches == 1 && rel_slot < cur->row->Count()) {
+        *out = (*cur->row)[rel_slot];
+        return true;
+      }
     }
   }
   return false;
@@ -786,6 +801,28 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
       Value v;
       if (LookupOuterScopeValue(c, outer, &v)) {
         return ConstantValueExp(std::move(v));
+      }
+      if (const size_t dot = c.name.find('.'); dot != string::npos) {
+        const CN base(c.schema, c.name.substr(0, dot));
+        if (LookupOuterScopeValue(base, outer, &v)) {
+          Expr cur = ConstantValueExp(std::move(v));
+          string_view tail = string_view(c.name).substr(dot + 1);
+          while (!tail.empty()) {
+            const size_t next = tail.find('.');
+            const string_view seg =
+                next == string_view::npos ? tail : tail.substr(0, next);
+            if (!seg.empty()) {
+              cur = FunctionCallExp(
+                  "__get_field_safe",
+                  {std::move(cur), ConstantValueExp(Value(string(seg)))});
+            }
+            if (next == string_view::npos) {
+              break;
+            }
+            tail.remove_prefix(next + 1);
+          }
+          return cur;
+        }
       }
       return e;
     }
@@ -856,6 +893,54 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
   if (!stmt->Sources().empty()) {
     vector<SelSrc> srcs = stmt->Sources();
     for (SelSrc& s : srcs) {
+      if (!s.unnest && !s.query && !s.table.empty()) {
+        if (const size_t dot = s.table.find('.'); dot != string::npos) {
+          const string head = s.table.substr(0, dot);
+          const string rest = s.table.substr(dot + 1);
+          if (!inner_rels.contains(AsciiToLower(head)) &&
+              !inner_cols.contains(AsciiToLower(head))) {
+            const size_t dot2 = rest.find('.');
+            const string seg1 =
+                dot2 == string::npos ? rest : rest.substr(0, dot2);
+            string_view tail = dot2 == string_view::npos
+                                   ? string_view{}
+                                   : string_view(rest).substr(dot2 + 1);
+            Value v;
+            Expr bound_path;
+            if (LookupOuterScopeValue(CN(head, seg1), outer, &v)) {
+              bound_path = ConstantValueExp(std::move(v));
+            } else if (LookupOuterScopeValue(CN("", head), outer, &v)) {
+              bound_path = ConstantValueExp(std::move(v));
+              tail = rest;
+            }
+            if (bound_path) {
+              while (!tail.empty()) {
+                const size_t next = tail.find('.');
+                const string_view seg =
+                    next == string_view::npos ? tail : tail.substr(0, next);
+                if (!seg.empty()) {
+                  bound_path =
+                      FunctionCallExp("__get_field_safe",
+                                      {std::move(bound_path),
+                                       ConstantValueExp(Value(string(seg)))});
+                }
+                if (next == string_view::npos) {
+                  break;
+                }
+                tail.remove_prefix(next + 1);
+              }
+              if (s.alias.empty()) {
+                const size_t last_dot = s.table.rfind('.');
+                s.alias = last_dot == string::npos
+                              ? s.table
+                              : s.table.substr(last_dot + 1);
+              }
+              s.unnest = std::move(bound_path);
+              s.table.clear();
+            }
+          }
+        }
+      }
       if (s.join_condition) {
         s.join_condition = bind_expr(bind_expr, s.join_condition);
       }
@@ -3675,13 +3760,16 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     if (terms[i] && terms[i]->SelectList().size() == btypes.size()) {
       for (size_t c = 0; c < btypes.size(); ++c) {
         const Expr& item_expr = terms[i]->SelectList()[c].expression;
-        if (item_expr && item_expr->Type() == TT::kCastExp &&
-            item_expr->AsCastExpression().Child() &&
-            item_expr->AsCastExpression().Child()->Type() ==
-                TT::kConstantValue &&
-            AsConst(item_expr->AsCastExpression().Child()).IsNull()) {
-          // Typed NULL literal (e.g. CAST(NULL AS TestEnum / STRUCT)) produces
-          // NULL at runtime; defer type unification to non-null branches.
+        if ((item_expr && item_expr->Type() == TT::kCastExp &&
+             item_expr->AsCastExpression().Child() &&
+             item_expr->AsCastExpression().Child()->Type() ==
+                 TT::kConstantValue &&
+             AsConst(item_expr->AsCastExpression().Child()).IsNull()) ||
+            (item_expr && item_expr->Type() == TT::kFunctionCallExp &&
+             (AsFn(item_expr).FuncName() == "__get_field_safe" ||
+              AsFn(item_expr).FuncName() == "get_field"))) {
+          // Typed NULL literal or dynamically-typed struct/proto field read:
+          // defer type unification to runtime values / other branches.
           btypes[c] = VT::kNull;
         } else if (btypes[c] == VT::kNull) {
           btypes[c] = infer_expr_type(infer_expr_type, item_expr);
@@ -5324,7 +5412,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
 
   Expr filter_pred = select.WhereClause();
   for (const SelSrc& src : select.Sources()) {
-    if (src.join_condition) {
+    if (src.join_condition && !src.query) {
       filter_pred = filter_pred ? BinaryExpressionExp(filter_pred, BO::kAnd,
                                                       src.join_condition)
                                 : src.join_condition;
@@ -5391,18 +5479,43 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
       return FailCode(&last_error_, Status::kNotImplemented,
                       "cascades unnest core optimization failed");
     }
+    const Schema& core_sc = best->plan->GetSchema();
+    SelStmt gb_stmt(select);
+    bool expanded_star = false;
+    vector<NamedExpr> gb_sel;
+    gb_sel.reserve(select.SelectList().size());
+    for (const NamedExpr& item : select.SelectList()) {
+      if (item.expression && item.star_modifiers == nullptr &&
+          IsStarColumn(item.expression)) {
+        const string& qual = AsCol(item.expression).schema;
+        for (slot_t c = 0; c < core_sc.ColumnCount(); ++c) {
+          const CN& cn = core_sc.GetColumn(c).Name();
+          if (!qual.empty() && !EqCi(cn.schema, qual) &&
+              !EqCi(core_sc.Name(), qual)) {
+            continue;
+          }
+          gb_sel.emplace_back(cn.name, ColumnValueExp(cn));
+        }
+        expanded_star = true;
+      } else {
+        gb_sel.push_back(item);
+      }
+    }
+    if (expanded_star) {
+      gb_stmt.SetSelectList(std::move(gb_sel));
+    }
     vector<string> gb_names = result_column_names_;
-    if (gb_names.size() != select.SelectList().size()) {
+    if (gb_names.size() != gb_stmt.SelectList().size()) {
       gb_names.clear();
-      gb_names.reserve(select.SelectList().size());
-      for (size_t i = 0; i < select.SelectList().size(); ++i) {
-        const auto& item = select.SelectList()[i];
+      gb_names.reserve(gb_stmt.SelectList().size());
+      for (size_t i = 0; i < gb_stmt.SelectList().size(); ++i) {
+        const auto& item = gb_stmt.SelectList()[i];
         gb_names.push_back(item.name.empty() ? ("$col" + to_string(i))
                                              : item.name);
       }
     }
     Plan finish = make_shared<GroupByPlan>(
-        best->plan, make_shared<SelStmt>(select),
+        best->plan, make_shared<SelStmt>(std::move(gb_stmt)),
         Schema("", MakeNullColumns(gb_names)), !select.GroupBy().empty(),
         FiniteLimit(select));
     finish->SetExplainInfo(best->plan->ExplainInfo());
@@ -6942,13 +7055,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       return wrapped;
     }
   }
-  const auto has_complex_join = [&](bool allow_unnest_on) {
-    return rg::any_of(sel.Sources(), [&](const SelSrc& s) {
-      return IsOuterJoinType(s.join_type) || !s.using_columns.empty() ||
-             s.from_nested_join ||
-             (s.join_condition != nullptr && !(allow_unnest_on && s.unnest));
-    });
-  };
   const bool has_unnest = rg::any_of(sel.Sources(), [](const SelSrc& s) {
     return static_cast<bool>(s.unnest);
   });
@@ -6963,7 +7069,15 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                !s.using_columns.empty();
       });
   const bool lateral_or_rec_needs_relational =
-      (has_lateral || has_recursive_cte) && has_complex_join(false);
+      (has_lateral || has_recursive_cte) &&
+      rg::any_of(sel.Sources(), [](const SelSrc& s) {
+        if (s.is_lateral && s.query && !s.from_nested_join &&
+            s.using_columns.empty()) {
+          return false;
+        }
+        return IsOuterJoinType(s.join_type) || !s.using_columns.empty() ||
+               s.from_nested_join || s.join_condition != nullptr;
+      });
   const bool simple_count_star = [&] {
     if (sel.Sources().size() != 1 || sel.SelectList().size() != 1) {
       return false;
@@ -6983,9 +7097,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
            (!sel.WhereClause() ||
             sel.WhereClause()->Type() == TT::kConstantValue);
   }();
-  const bool has_value_table_operand = rg::any_of(
-      sel.SelectList(),
-      [](const NamedExpr& i) { return IsValueTableCall(i.expression); });
   // Inline small-use non-recursive CTEs before set-operation lowering when all
   // references are plain FROM sources or subqueries in WHERE/HAVING, so they
   // lower directly into the OOC pipeline.
@@ -7232,8 +7343,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
        rg::all_of(sel.WithQueries(), [&](const auto& kv) {
          return static_cast<bool>(kv.second);
        }));
-  if (!sel.UnionAll().empty() && !has_value_table_operand && setop_with_ok &&
-      sources_setop_safe) {
+  if (!sel.UnionAll().empty() && setop_with_ok && sources_setop_safe) {
     const auto non_pos = [](const SetOperationMatch& m) {
       return m.by_name || m.corresponding || !m.columns.empty();
     };
@@ -8142,7 +8252,16 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                     break;
                   }
                 } else if (cs == b_side) {
-                  if (at == AggregationType::kSum ||
+                  bool b_sum_ok = true;
+                  if (at == AggregationType::kSum) {
+                    const int bcoff = b_sc.Offset(CN("", cc.name));
+                    if (bcoff < 0 ||
+                        b_sc.GetColumn(static_cast<size_t>(bcoff)).Type() ==
+                            VT::kInt64) {
+                      b_sum_ok = false;
+                    }
+                  }
+                  if ((at == AggregationType::kSum && b_sum_ok) ||
                       at == AggregationType::kCount ||
                       at == AggregationType::kMin ||
                       at == AggregationType::kMax) {
@@ -8216,8 +8335,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
   }
   unordered_map<string, Plan> derived_plans;
-  const bool wrap_as_struct = sel.AsStruct() && !HasSetOps(sel);
-  if (wrap_as_struct) {
+  const bool wrap_as_struct = false;
+  if (sel.AsStruct() && !HasSetOps(sel)) {
     sel.SetAsStruct(false);
     clear_plan_cache_candidate();
   }
@@ -9243,6 +9362,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       for (auto& t : outer_ord) {
         t.expression = rewrite_outer_clause(rewrite_outer_clause, t.expression);
       }
+      if (inner_select.empty()) {
+        inner_select.emplace_back("__tinylamb_gw_dummy",
+                                  ConstantValueExp(Value(int64_t{1})));
+      }
       if (!inner_select.empty()) {
         inner_agg.SetSelectList(std::move(inner_select));
         SqlEngine agg_engine(*database_);
@@ -9288,9 +9411,58 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
     }
     if (!has_table_sample && has_grouping && !simple_count_star &&
-        !sel.Qualify() && !has_windows && sel.WithQueries().empty() &&
+        !has_windows && sel.WithQueries().empty() &&
         sources_effectively_plain && outer_bridge_slice_eff &&
         !has_star_modifiers) {
+      if (rg::none_of(sel.Sources(), [](const SelSrc& s) {
+            return IsOuterJoinType(s.join_type);
+          })) {
+        vector<NamedExpr> sel_items = sel.SelectList();
+        bool rewrote_nn_count = false;
+        for (NamedExpr& item : sel_items) {
+          if (!item.expression ||
+              item.expression->Type() != TT::kAggregateExp) {
+            continue;
+          }
+          const auto& agg = AsAgg(item.expression);
+          if (agg.GetType() != AggregationType::kCount || agg.Distinct() ||
+              agg.HasWhereFilter() || agg.HasInnerGroupBy() ||
+              agg.NeedsGroupContext() || !agg.Child() || !IsCol(agg.Child())) {
+            continue;
+          }
+          const CN& col = AsCol(agg.Child());
+          if (col.name.empty() || col.name == "*") {
+            continue;
+          }
+          int matches = 0;
+          bool is_not_null = false;
+          for (const SelSrc& src : sel.Sources()) {
+            if (!col.schema.empty() &&
+                !SourceMatchesQualifier(src, col.schema)) {
+              continue;
+            }
+            shared_ptr<Table> holder;
+            const Schema* s =
+                ResolveSourceSchema(src, ctx, &lifted, &derived_plans, &holder);
+            if (!s) {
+              continue;
+            }
+            const int off = s->Offset(CN("", col.name));
+            if (off >= 0) {
+              ++matches;
+              is_not_null = s->GetColumn(static_cast<size_t>(off)).IsNotNull();
+            }
+          }
+          if (matches == 1 && is_not_null) {
+            item.expression =
+                AggregateExpressionExp(AggregationType::kCount, Expr{});
+            rewrote_nn_count = true;
+          }
+        }
+        if (rewrote_nn_count) {
+          sel.SetSelectList(std::move(sel_items));
+        }
+      }
       return ExecuteGroupedSelect(sel, ctx, &lifted, &derived_plans,
                                   derived_plan_out);
     }
