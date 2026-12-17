@@ -657,8 +657,20 @@ void InferJoinPredicates(Memo& memo, const Expr& join_pred) {
         !memo.ContainsRelation({from.schema, to.schema})) {
       return;
     }
-    const Expr f = memo.Get(memo.EnsureGroup({from.schema})).filter;
+    const GroupId from_gid = memo.EnsureGroup({from.schema});
+    const Group& from_grp = memo.Get(from_gid);
+    const Expr f = from_grp.filter;
     if (!f) {
+      return;
+    }
+    std::string infer_key;
+    infer_key.reserve(from.schema.size() + from.name.size() + to.schema.size() +
+                      to.name.size() + 4);
+    infer_key.append(from.schema).push_back('.');
+    infer_key.append(from.name).append("->");
+    infer_key.append(to.schema).push_back('.');
+    infer_key.append(to.name);
+    if (!memo.MarkJoinFilterInferred(infer_key, from_grp.filter_version)) {
       return;
     }
     bool inferred_eq = false;
@@ -1256,6 +1268,7 @@ StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
     if (g.relations.size() == 1) {
       if (const Expr ref = ScanFilterFor(g); !SameExpr(g.filter, ref)) {
         g.filter = ref;
+        ++g.filter_version;
         changed = true;
       }
     } else if (g.relations.size() > 1) {
@@ -1356,6 +1369,7 @@ bool Memo::MergeScanFilter(GroupId group, const Expr& pred) {
       tgt.filter ? BinaryExpressionExp(tgt.filter, BO::kAnd, pred) : pred);
   if (!SameExpr(tgt.filter, next)) {
     tgt.filter = next;
+    ++tgt.filter_version;
     tgt.logical_properties_expression_count.reset();
     tgt.logical_properties_stale = true;
     ++revision_;
@@ -1781,8 +1795,8 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
   }
   const uint64_t within = m.Get(g).relation_mask;
   const bool connected = m.InducedSubgraphConnected(within);
-  const bool cap = m.RelationCount() > 12 && n < m.RelationCount();
-  const auto hit_cap = [&] { return cap && m.GroupCount() >= 512; };
+  const bool cap = m.RelationCount() > 10 && n < m.RelationCount();
+  const auto hit_cap = [&] { return cap && m.GroupCount() >= 256; };
   const auto commute = [&] {
     m.AddExpression(g, m.NewJoin(e.children[1], e.children[0]));
   };
@@ -1837,7 +1851,7 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
   stack.reserve(n * 2);
   stack.push_back({1, 0, true});
   const uint64_t full = (uint64_t{1} << n) - 1;
-  const size_t max_pairs = n <= kMaxJoinEnumerationRelations ? 2048 : 256;
+  const size_t max_pairs = n <= 8 ? 2048 : (n <= 12 ? 256 : 64);
   size_t emitted = 0;
   while (!stack.empty() && emitted < max_pairs && !hit_cap()) {
     const Frame fr = stack.back();

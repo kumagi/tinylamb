@@ -866,7 +866,10 @@ void ProbeTag(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   constexpr SV pfx = IsDynamic ? "bloom_probe:" : "semi_reduce_probe:";
   if (!expr.predicate.has_value() || !*expr.predicate || pid == g ||
       Tagged(m, pid, pfx) || m.Get(pid).sample_barrier ||
-      (IsDynamic ? (grp.relations.size() < 2 || prels.empty())
+      (IsDynamic ? (grp.relations.size() < 2 || prels.empty() ||
+                    (prels.size() > 1 &&
+                     (Tagged(m, g, pfx) ||
+                      (m.RelationCount() > 8 && m.GroupCount() >= 192))))
                  : (grp.relations.size() != 2 || prels.size() != 1 ||
                     grp.tag.find("semi_reduce") != Str::npos))) {
     return;
@@ -895,7 +898,12 @@ void ProbeTag(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     InheritBranchLocal(m, dp, pid);
     (IsDynamic ? m.Get(dp).dynamic_filter_keys
                : m.Get(dp).semi_reduction_probe_keys) = keys;
-    rg::for_each(seeds, [&](const LE& s) { m.AddExpression(dp, s); });
+    if (IsDynamic && prels.size() > 1 && m.JoinEnumerationClaimed(pid)) {
+      (void)m.ClaimJoinEnumeration(dp);
+    }
+    if (m.Get(dp).expressions.size() < seeds.size()) {
+      rg::for_each(seeds, [&](const LE& s) { m.AddExpression(dp, s); });
+    }
     LE rw = expr;
     rw.children[IsDynamic ? 1 : 0] = dp;
     m.AddExpression(g, std::move(rw));

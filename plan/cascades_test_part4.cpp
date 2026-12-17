@@ -3247,4 +3247,44 @@ TEST(CascadesTest, PrefixHashDedupRejectsDuplicatesAndHonorsCap) {
   EXPECT_FALSE(memo.Degraded());
 }
 
+TEST(CascadesTest, InferJoinPredicatesRepropagatesAfterScanFilterVersionBump) {
+  Memo memo;
+  const Expression eq = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "id")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("b", "id")));
+  const Expression f1 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "id")), BinaryOperation::kGreaterThan,
+      ConstantValueExp(Value(int64_t{10})));
+  const GroupId root = memo.Build(
+      {"a", "b"}, {ConjunctInfo{.conjunct = eq, .relations = {"a", "b"}},
+                   ConjunctInfo{.conjunct = f1, .relations = {"a"}}});
+
+  RuleSet rules;
+  for (const Rule& rule : RuleSet::Default().Rules()) {
+    if (rule.Name() == "infer_join_predicates") {
+      rules.Add(rule);
+    }
+  }
+  SearchEngine search(memo, rules);
+  search.Explore(root);
+
+  const GroupId gb = search.GetMemo().EnsureGroup({"b"});
+  ASSERT_TRUE(search.GetMemo().Get(gb).filter);
+  EXPECT_NE(search.GetMemo().Get(gb).filter->ToString().find("10"),
+            std::string::npos);
+
+  const GroupId ga = search.GetMemo().EnsureGroup({"a"});
+  const Expression f2 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "id")), BinaryOperation::kLessThan,
+      ConstantValueExp(Value(int64_t{50})));
+  ASSERT_TRUE(search.GetMemo().MergeScanFilter(ga, f2));
+
+  const LogicalExpression join_expr = search.GetMemo().Get(root).expressions[0];
+  EXPECT_TRUE(rules.Rules().front().Apply(search.GetMemo(), root, join_expr));
+
+  ASSERT_TRUE(search.GetMemo().Get(gb).filter);
+  EXPECT_NE(search.GetMemo().Get(gb).filter->ToString().find("50"),
+            std::string::npos);
+}
+
 }  // namespace tinylamb::cascades

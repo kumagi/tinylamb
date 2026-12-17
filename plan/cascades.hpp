@@ -164,6 +164,7 @@ struct Group {
   std::vector<std::string> relations{};
   LogicalExpressionList expressions{};
   Expression filter{};
+  uint64_t filter_version{0};
   uint64_t relation_mask{0};
   std::string tag{};
   std::vector<ColumnName> dynamic_filter_keys{};
@@ -225,6 +226,15 @@ class Memo {
                                                       Expression on_condition,
                                                       uint8_t join_type);
   bool MergeScanFilter(GroupId group, const Expression& predicate);
+  bool MarkJoinFilterInferred(const std::string& key, uint64_t filter_version) {
+    auto [it, inserted] =
+        inferred_join_filter_versions_.emplace(key, filter_version);
+    if (!inserted && it->second == filter_version) {
+      return false;
+    }
+    it->second = filter_version;
+    return true;
+  }
 
   [[nodiscard]] bool CutConnected(uint64_t left_mask,
                                   uint64_t within_mask) const;
@@ -301,6 +311,7 @@ class Memo {
   bool has_snapshot_proof_{false};
   std::unordered_map<std::string, double> relation_rows_;
   std::vector<uint8_t> join_enumerated_;
+  std::unordered_map<std::string, uint64_t> inferred_join_filter_versions_;
   const size_t expression_cap_;
   size_t revision_{0};
   bool degraded_{false};
