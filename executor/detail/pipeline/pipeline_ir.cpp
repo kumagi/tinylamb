@@ -267,7 +267,11 @@ Status ConsumeStageBatch(PipelineContext* ctx, PipelineSink* sink,
   if (ctx->grant.SpillRequested()) {
     RETURN_IF_FAIL(single_worker ? sink->OnSpillRequested(ctx)
                                  : sink->OnSpillRequested(ctx, worker_id));
-    (void)ctx->grant.ReleaseUnusedGrantForReclaim();
+    const size_t min_retain =
+        ctx->grant.GrantedBytes() >= (size_t{8} << 20)
+            ? std::max<size_t>(size_t{2} << 20, sink->MinWorkerBudgetBytes())
+            : std::max<size_t>(size_t{64} << 10, sink->MinWorkerBudgetBytes());
+    (void)ctx->grant.ReleaseUnusedGrantForReclaim(min_retain);
   }
   return Status::kSuccess;
 }
@@ -581,7 +585,13 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
         // Cooperative intra-stage reclaim so a memory-bearing source can
         // allocate its next slice.
         RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx_.get()));
-        (void)ctx_->grant.ReleaseUnusedGrantForReclaim();
+        const size_t min_retain =
+            ctx_->grant.GrantedBytes() >= (size_t{8} << 20)
+                ? std::max<size_t>(size_t{2} << 20,
+                                   stage->sink->MinWorkerBudgetBytes())
+                : std::max<size_t>(size_t{64} << 10,
+                                   stage->sink->MinWorkerBudgetBytes());
+        (void)ctx_->grant.ReleaseUnusedGrantForReclaim(min_retain);
         batch.Reset();
         next_or = stage->source->NextBatch(ctx_.get(), &batch);
       }
@@ -680,7 +690,13 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
     }
     if (ctx_->grant.SpillRequested()) {
       RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx_.get()));
-      (void)ctx_->grant.ReleaseUnusedGrantForReclaim();
+      const size_t min_retain =
+          ctx_->grant.GrantedBytes() >= (size_t{8} << 20)
+              ? std::max<size_t>(size_t{2} << 20,
+                                 stage->sink->MinWorkerBudgetBytes())
+              : std::max<size_t>(size_t{64} << 10,
+                                 stage->sink->MinWorkerBudgetBytes());
+      (void)ctx_->grant.ReleaseUnusedGrantForReclaim(min_retain);
     }
   }
 

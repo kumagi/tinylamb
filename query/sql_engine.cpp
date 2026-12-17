@@ -5718,7 +5718,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   } else {
     lifted.fully_covered = true;
   }
-  if ((features & (SF::kHasSubquery | SF::kHasDerivedSource)) != 0U &&
+  if ((features & (SF::kHasSubquery | SF::kHasDerivedSource | SF::kHasWith)) !=
+          0U &&
       !force_relational_fallback_ && !sel.ForUpdate()) {
     auto is_pure_uncorr_scalar_agg = [&](const SelStmt& sub) -> bool {
       if (!sub.WithQueries().empty() || HasSetOps(sub) || sub.Qualify() ||
@@ -5945,6 +5946,28 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         target->SetSources(std::move(srcs));
         stmt_changed = true;
       }
+      if (!target->WithQueries().empty()) {
+        vector<string> wnames = target->WithQueryOrder();
+        for (const auto& [wn, _] : target->WithQueries()) {
+          if (rg::find(wnames, wn) == wnames.end()) {
+            wnames.push_back(wn);
+          }
+        }
+        for (const string& wn : wnames) {
+          if (target->IsRecursiveWith(wn)) {
+            continue;
+          }
+          auto wit = target->WithQueries().find(wn);
+          if (wit == target->WithQueries().end() || !wit->second) {
+            continue;
+          }
+          auto copied = make_shared<SelStmt>(*wit->second);
+          if (self(self, copied.get(), depth + 1)) {
+            target->ReplaceWithQuery(wn, std::move(copied));
+            stmt_changed = true;
+          }
+        }
+      }
       return stmt_changed;
     };
     (void)fold_stmt(fold_stmt, &sel, 0);
@@ -6014,6 +6037,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   unordered_map<string, size_t> referenced_tables;
   rd::CountStatementTables(sel, &referenced_tables);
   for (const auto& [table_name, _] : referenced_tables) {
+    if (inherited_shared_ctes_.contains(table_name)) {
+      continue;
+    }
     if (auto table = ctx.GetTable(table_name); !table.HasValue()) {
       last_error_ = "table " + table_name + " not found";
       return table.GetStatus();
@@ -7313,29 +7339,113 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
   }
   unordered_map<string, Plan> derived_plans;
-  // Phase 3B: Lazy Shared-CTE DAG lowering. Plan non-recursive CTE bodies once
-  // without speculative execution and share one OocSharedCteSink across all
-  // FROM references via RelationRenamePlan(shared_cte=true).
+  // Bind any FROM references to inherited Shared-CTE plans passed from a
+  // parent statement (multi-stage CTEs or nested derived tables over CTEs).
+  if (!force_relational_fallback_ && !inherited_shared_ctes_.empty() &&
+      !HasSetOps(sel) && !has_table_sample && !for_update) {
+    bool bound_any = false;
+    vector<SelSrc> updated_sources = sel.Sources();
+    for (SelSrc& s : updated_sources) {
+      if (s.query || s.unnest || s.is_lateral || s.sample ||
+          !s.using_columns.empty() || s.from_nested_join || s.table.empty()) {
+        continue;
+      }
+      auto it = inherited_shared_ctes_.find(s.table);
+      if (it == inherited_shared_ctes_.end() || !it->second) {
+        continue;
+      }
+      const string eff = s.alias.empty() ? s.table : s.alias;
+      if (derived_plans.contains(eff)) {
+        continue;
+      }
+      auto rp = make_shared<RelationRenamePlan>(it->second, eff, "");
+      rp->SetSharedCte(true);
+      derived_plans.emplace(eff, std::move(rp));
+      s.query = make_shared<SelStmt>();
+      s.alias = eff;
+      s.table.clear();
+      bound_any = true;
+    }
+    if (bound_any) {
+      sel.SetSources(std::move(updated_sources));
+      clear_plan_cache_candidate();
+    }
+  }
+  // Phase 3B+: Lazy Multi-Stage & Nested Shared-CTE DAG lowering. Plan
+  // non-recursive CTE bodies once in WithQueryOrder() without speculative
+  // execution, sharing one OocSharedCteSink across all FROM references
+  // (top-level, later CTEs, and nested derived tables).
   if (!force_relational_fallback_ && !sel.WithQueries().empty() &&
       !lifted.fully_covered && lifted.cells.empty() && !HasSetOps(sel) &&
       !has_table_sample && !for_update && database_ != nullptr) {
     bool can_lazy_share = true;
     unordered_set<string> cte_names;
+    vector<string> ordered_names;
+    for (const string& name : sel.WithQueryOrder()) {
+      if (sel.WithQueries().contains(name)) {
+        ordered_names.push_back(name);
+      }
+    }
     for (const auto& [name, body] : sel.WithQueries()) {
       if (sel.IsRecursiveWith(name) || !body) {
         can_lazy_share = false;
         break;
       }
       cte_names.insert(name);
-    }
-    if (can_lazy_share && !cte_names.empty()) {
-      unordered_map<string, size_t> total_refs;
-      sr::CountCteReferencesInStatement(sel, cte_names, &total_refs);
-      size_t top_total = 0;
-      size_t grand_total = 0;
-      for (const auto& [_, c] : total_refs) {
-        grand_total += c;
+      if (rg::find(ordered_names, name) == ordered_names.end()) {
+        ordered_names.push_back(name);
       }
+    }
+    // Ensure no CTE is referenced inside an expression subquery (WHERE/HAVING/
+    // SELECT/ON); FROM references (top-level, later CTEs, derived tables) are
+    // all supported via inherited_shared_ctes_.
+    auto expr_uses_cte = [&](auto&& self, const Expr& e) -> bool {
+      if (!e || !rd::ContainsQuery(e)) {
+        return false;
+      }
+      if (e->Type() == TT::kQueryExp) {
+        const auto& qe = e->AsQueryExpression();
+        if (qe.Query()) {
+          unordered_map<string, size_t> sub_refs;
+          sr::CountCteReferencesInStatement(*qe.Query(), cte_names, &sub_refs);
+          if (rg::any_of(sub_refs,
+                         [](const auto& kv) { return kv.second > 0; })) {
+            return true;
+          }
+        }
+        return self(self, qe.Test());
+      }
+      for (const Expr& c : ExpressionChildren(e)) {
+        if (self(self, c)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    auto stmt_expr_uses_cte = [&](auto&& self, const SelStmt& st) -> bool {
+      if (expr_uses_cte(expr_uses_cte, st.WhereClause()) ||
+          expr_uses_cte(expr_uses_cte, st.Having()) ||
+          expr_uses_cte(expr_uses_cte, st.Qualify())) {
+        return true;
+      }
+      for (const NamedExpr& ne : st.SelectList()) {
+        if (expr_uses_cte(expr_uses_cte, ne.expression)) {
+          return true;
+        }
+      }
+      for (const SelSrc& s : st.Sources()) {
+        if (expr_uses_cte(expr_uses_cte, s.join_condition) ||
+            expr_uses_cte(expr_uses_cte, s.unnest)) {
+          return true;
+        }
+        if (s.query && self(self, *s.query)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (can_lazy_share && !cte_names.empty() &&
+        !stmt_expr_uses_cte(stmt_expr_uses_cte, sel)) {
       unordered_set<string> site_aliases;
       for (const SelSrc& s : sel.Sources()) {
         if (!s.table.empty() && cte_names.contains(s.table)) {
@@ -7349,25 +7459,20 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             can_lazy_share = false;
             break;
           }
-          ++top_total;
         }
       }
-      if (can_lazy_share && top_total > 0 && top_total == grand_total) {
-        unordered_map<string, Plan> planned_ctes;
-        for (const string& name : cte_names) {
-          if (total_refs[name] == 0) {
-            continue;
-          }
+      if (can_lazy_share) {
+        unordered_map<string, Plan> planned_ctes = inherited_shared_ctes_;
+        unordered_map<string, Plan> local_ctes;
+        for (const string& name : ordered_names) {
           const auto& body = sel.WithQueries().at(name);
-          unordered_map<string, size_t> body_refs;
-          sr::CountCteReferencesInStatement(*body, cte_names, &body_refs);
-          if (rg::any_of(body_refs,
-                         [](const auto& kv) { return kv.second > 0; })) {
+          if (stmt_expr_uses_cte(stmt_expr_uses_cte, *body)) {
             can_lazy_share = false;
             break;
           }
           SqlEngine cte_engine(*database_);
           cte_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+          cte_engine.inherited_shared_ctes_ = planned_ctes;
           Plan cte_plan;
           if (!cte_engine
                    .BuildSelectPlan(ctx, make_unique<SelStmt>(*body), &cte_plan)
@@ -7389,13 +7494,52 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           if (!can_lazy_share) {
             break;
           }
-          planned_ctes.emplace(name, std::move(cte_plan));
+          planned_ctes[name] = cte_plan;
+          local_ctes.emplace(name, std::move(cte_plan));
         }
-        if (can_lazy_share && !planned_ctes.empty()) {
+        // If any derived table in sel.Sources() references a local CTE, plan
+        // it now with `planned_ctes` so we only clear WithQueries() when every
+        // reference is resolved.
+        unordered_map<string, Plan> cte_derived_plans;
+        if (can_lazy_share && !local_ctes.empty()) {
+          for (const SelSrc& s : sel.Sources()) {
+            if (!s.query || s.alias.empty() || !s.table.empty()) {
+              continue;
+            }
+            unordered_map<string, size_t> d_refs;
+            sr::CountCteReferencesInStatement(*s.query, cte_names, &d_refs);
+            if (rg::none_of(d_refs,
+                            [](const auto& kv) { return kv.second > 0; })) {
+              continue;
+            }
+            if (s.unnest || s.is_lateral || s.sample ||
+                !s.using_columns.empty() || s.from_nested_join) {
+              can_lazy_share = false;
+              break;
+            }
+            SqlEngine derived_engine(*database_);
+            derived_engine.allow_snapshot_proof_scans_ =
+                allow_snapshot_proof_scans_;
+            derived_engine.inherited_shared_ctes_ = planned_ctes;
+            Plan inner_plan;
+            if (!derived_engine
+                     .BuildSelectPlan(ctx, make_unique<SelStmt>(*s.query),
+                                      &inner_plan)
+                     .ok() ||
+                !inner_plan || inner_plan->GetSchema().ColumnCount() == 0) {
+              can_lazy_share = false;
+              break;
+            }
+            cte_derived_plans.emplace(
+                s.alias, make_shared<RelationRenamePlan>(std::move(inner_plan),
+                                                         s.alias, ""));
+          }
+        }
+        if (can_lazy_share && !local_ctes.empty()) {
           vector<SelSrc> updated_sources = sel.Sources();
           for (SelSrc& s : updated_sources) {
-            auto pit = planned_ctes.find(s.table);
-            if (pit == planned_ctes.end()) {
+            auto pit = local_ctes.find(s.table);
+            if (pit == local_ctes.end()) {
               continue;
             }
             const string eff = s.alias.empty() ? s.table : s.alias;
@@ -7405,6 +7549,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             s.query = sel.WithQueries().at(s.table);
             s.alias = eff;
             s.table.clear();
+          }
+          for (auto& [alias, plan] : cte_derived_plans) {
+            derived_plans.emplace(alias, std::move(plan));
           }
           sel.SetSources(std::move(updated_sources));
           sel.ClearWithQueries();
@@ -7425,6 +7572,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
       SqlEngine derived_engine(*database_);
       derived_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
+      derived_engine.inherited_shared_ctes_ = inherited_shared_ctes_;
       Plan inner_plan;
       if (!derived_engine
                .BuildSelectPlan(ctx, make_unique<SelStmt>(*s.query),

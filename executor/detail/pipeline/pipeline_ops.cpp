@@ -1419,6 +1419,11 @@ Status TupleCollectionSource::OpenParallel(PipelineContext* /*ctx*/,
   serial_leftover_row_ = 0;
   worker_cursors_.clear();
   worker_cursors_.resize(wcount);
+  const size_t nblocks = collection_ != nullptr ? collection_->BlockCount() : 0;
+  for (size_t w = 0; w < wcount; ++w) {
+    worker_cursors_[w].block_next = (nblocks * w) / wcount;
+    worker_cursors_[w].block_end = (nblocks * (w + 1)) / wcount;
+  }
   return Status::kSuccess;
 }
 
@@ -1442,11 +1447,8 @@ StatusOr<bool> TupleCollectionSource::NextBatchParallel(
     }
     return true;
   }
-  while (true) {
-    const size_t blk = next_block_.fetch_add(1, std::memory_order_relaxed);
-    if (blk >= collection_->BlockCount()) {
-      return false;
-    }
+  while (wc.block_next < wc.block_end) {
+    const size_t blk = wc.block_next++;
     const size_t rows = collection_->RowsInBlock(blk);
     if (rows == 0) {
       continue;
@@ -1461,6 +1463,7 @@ StatusOr<bool> TupleCollectionSource::NextBatchParallel(
     EmitChunkSlice(wc.leftover, &wc.leftover_row, max_rows, out);
     return true;
   }
+  return false;
 }
 
 // --- ParallelTableScanSource (`PIPE-02`) ---

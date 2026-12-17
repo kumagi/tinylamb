@@ -278,6 +278,7 @@ class SqlEngine {
   std::optional<StatementType> last_statement_type_;
   bool last_query_is_literal_constant_{false};
   bool allow_snapshot_proof_scans_{true};
+  std::unordered_map<std::string, Plan> inherited_shared_ctes_;
   std::string last_dml_table_;
   std::vector<std::string> result_column_names_;
   std::vector<ValueType> result_column_types_;

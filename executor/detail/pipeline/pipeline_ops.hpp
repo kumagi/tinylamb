@@ -176,6 +176,8 @@ class TupleCollectionSource final : public PipelineSource {
 
  private:
   struct alignas(64) WorkerCursor {
+    size_t block_next{0};
+    size_t block_end{0};
     DataChunk leftover;
     size_t leftover_row{0};
   };

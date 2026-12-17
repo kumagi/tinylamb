@@ -635,6 +635,13 @@ class SelectStatement : public Statement {
     std::erase(with_query_order_, name);
     runtime_id_.Bump();
   }
+  void ReplaceWithQuery(const std::string& name,
+                        std::shared_ptr<SelectStatement> query) {
+    if (auto it = with_queries_.find(name); it != with_queries_.end()) {
+      it->second = std::move(query);
+      runtime_id_.Bump();
+    }
+  }
   void ClearWithQueries() {
     with_queries_.clear();
     with_query_order_.clear();
