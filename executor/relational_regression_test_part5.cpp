@@ -1028,8 +1028,8 @@ TEST_F(RelationalRegressionTest, PackedTimestampGroupsKeepFallbacksAndOrder) {
     for (const std::string_view unit : {"SECOND", "MINUTE", "DAY"}) {
       for (const std::string_view tail :
            {" ORDER BY m NULLS FIRST LIMIT 11 OFFSET 3",
-            " ORDER BY m DESC NULLS LAST LIMIT 13", " ORDER BY c DESC LIMIT 7",
-            " LIMIT 0"}) {
+            " ORDER BY m DESC NULLS LAST LIMIT 13",
+            " ORDER BY c DESC, m NULLS FIRST LIMIT 7", " LIMIT 0"}) {
         EXPECT_EQ(RelationalRun(*rs_, query("s", unit, "n>=0", tail)),
                   RelationalRun(*rs_, query("s||''", unit, "n>=0", tail)));
       }
