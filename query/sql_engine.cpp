@@ -748,9 +748,10 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
   for (const SelSrc& s : stmt->Sources()) {
     if (!s.alias.empty()) {
       inner_rels.insert(AsciiToLower(s.alias));
+    } else if (!s.table.empty()) {
+      inner_rels.insert(AsciiToLower(s.table));
     }
     if (!s.table.empty()) {
-      inner_rels.insert(AsciiToLower(s.table));
       if (auto tbl = ctx.GetTable(s.table); tbl.HasValue() && tbl.Value()) {
         const Schema& sc = tbl.Value()->GetSchema();
         for (slot_t c = 0; c < sc.ColumnCount(); ++c) {
@@ -3598,12 +3599,26 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       for (const string& wn : select.WithQueryOrder()) {
         if (auto it = select.WithQueries().find(wn);
             it != select.WithQueries().end() && it->second) {
-          term_copy->AddWithQuery(wn, it->second);
+          if (select.IsRecursiveWith(wn)) {
+            term_copy->AddRecursiveWithQuery(wn, it->second);
+            if (const auto* ds = select.RecursiveDepthOf(wn)) {
+              term_copy->SetRecursiveDepth(wn, *ds);
+            }
+          } else {
+            term_copy->AddWithQuery(wn, it->second);
+          }
         }
       }
       for (const auto& [wn, body] : select.WithQueries()) {
         if (body && !term_copy->WithQueries().contains(wn)) {
-          term_copy->AddWithQuery(wn, body);
+          if (select.IsRecursiveWith(wn)) {
+            term_copy->AddRecursiveWithQuery(wn, body);
+            if (const auto* ds = select.RecursiveDepthOf(wn)) {
+              term_copy->SetRecursiveDepth(wn, *ds);
+            }
+          } else {
+            term_copy->AddWithQuery(wn, body);
+          }
         }
       }
     }
@@ -5078,7 +5093,18 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
         return Executor{};
       }
     }
-    return Status::kNotImplemented;
+    vector<string> gb_names;
+    gb_names.reserve(select.SelectList().size());
+    for (size_t i = 0; i < select.SelectList().size(); ++i) {
+      const auto& item = select.SelectList()[i];
+      gb_names.push_back(item.name.empty() ? ("$col" + to_string(i))
+                                           : item.name);
+    }
+    *derived_plan_out = make_shared<GroupByPlan>(
+        core_plan, make_shared<SelStmt>(select),
+        Schema("", MakeNullColumns(gb_names)), !select.GroupBy().empty(),
+        FiniteLimit(select));
+    return Executor{};
   }
   bool tried_grouped_pipeline = false;
   if (grouped_pipeline_enabled) {
@@ -7204,7 +7230,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       sel.WithQueries().empty() ||
       (!for_update && !has_table_sample &&
        rg::all_of(sel.WithQueries(), [&](const auto& kv) {
-         return kv.second && !sel.IsRecursiveWith(kv.first);
+         return static_cast<bool>(kv.second);
        }));
   if (!sel.UnionAll().empty() && !has_value_table_operand && setop_with_ok &&
       sources_setop_safe) {
@@ -9229,8 +9255,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   const bool has_plain_cte = rg::any_of(sel.WithQueries(), [&](const auto& kv) {
     return !sel.IsRecursiveWith(kv.first);
   });
-  const bool pure_recursive =
-      has_recursive_cte && !has_plain_cte && !touches_query;
+  const bool pure_recursive = !sel.WithQueries().empty() && has_recursive_cte &&
+                              !has_plain_cte && !touches_query;
   if ((has_unnest || has_lateral || pure_recursive) &&
       !unnest_join_needs_relational && !lateral_or_rec_needs_relational) {
     StatusOr<Executor> unnest_exec =
@@ -10579,8 +10605,10 @@ void SqlEngine::LiftRecursiveCtes(SelStmt* outer, LiftedCtes* lifted) {
     }
     RecursiveCteRef ref;
     ref.body = body;
-    ref.output_schema = MakeQualifiedNullSchema(alias, body->SelectList());
-    if (const RecursiveDepthSpec* depth = outer->RecursiveDepthOf(name)) {
+    const RecursiveDepthSpec* depth = outer->RecursiveDepthOf(name);
+    ref.output_schema =
+        MakeQualifiedNullSchema(alias, body->SelectList(), depth);
+    if (depth != nullptr) {
       ref.depth_spec = *depth;
     }
     lifted->recursive.emplace(alias, std::move(ref));
