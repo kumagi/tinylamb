@@ -8,6 +8,7 @@
 #include <cstring>
 #include <numeric>
 
+#include "common/container_util.hpp"
 #include "common/hash.hpp"
 
 namespace tinylamb::ooc {
@@ -289,9 +290,8 @@ void TupleDataCollection::AdoptFrom(TupleDataCollection&& other) {
     other.Clear();
     return;
   }
-  blocks_.reserve(blocks_.size() + other.blocks_.size());
-  block_row_counts_.reserve(block_row_counts_.size() +
-                            other.block_row_counts_.size());
+  ReserveGeometric(blocks_, other.blocks_.size());
+  ReserveGeometric(block_row_counts_, other.block_row_counts_.size());
   for (size_t i = 0; i < other.blocks_.size(); ++i) {
     blocks_.push_back(std::move(other.blocks_[i]));
     block_row_counts_.push_back(other.block_row_counts_[i]);

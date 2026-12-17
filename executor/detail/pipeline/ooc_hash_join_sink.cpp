@@ -3178,8 +3178,8 @@ Status OocHashBuildSink::TransitionWorkerToSpill(PipelineContext* ctx,
   }
   if (w->columnar_mode && w->build_chunk.has_value()) {
     const DataChunk& bc = *w->build_chunk;
-    w->build_rows.reserve(w->build_rows.size() + bc.Size());
-    w->build_positions.reserve(w->build_positions.size() + bc.Size());
+    ReserveGeometric(w->build_rows, bc.Size());
+    ReserveGeometric(w->build_positions, bc.Size());
     for (size_t i = 0; i < bc.Size(); ++i) {
       w->build_rows.push_back(bc.RowAt(i));
       w->build_positions.push_back(bc.PositionAt(i));
@@ -3555,8 +3555,8 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
       WorkerState& w = workers_[wi];
       if (w.columnar_mode && w.build_chunk.has_value()) {
         const DataChunk& bc = *w.build_chunk;
-        w.build_rows.reserve(w.build_rows.size() + bc.Size());
-        w.build_positions.reserve(w.build_positions.size() + bc.Size());
+        ReserveGeometric(w.build_rows, bc.Size());
+        ReserveGeometric(w.build_positions, bc.Size());
         for (size_t i = 0; i < bc.Size(); ++i) {
           w.build_rows.push_back(bc.RowAt(i));
           w.build_positions.push_back(bc.PositionAt(i));

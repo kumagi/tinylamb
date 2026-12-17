@@ -1375,6 +1375,94 @@ StatusOr<bool> RowVectorSource::NextBatchParallel(PipelineContext* /*ctx*/,
   return true;
 }
 
+StatusOr<bool> TupleCollectionSource::NextBatch(PipelineContext* /*ctx*/,
+                                                DataChunk* out,
+                                                size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0 || collection_ == nullptr) {
+    return false;
+  }
+  if (serial_leftover_row_ < serial_leftover_.Size()) {
+    EmitChunkSlice(serial_leftover_, &serial_leftover_row_, max_rows, out);
+    if (serial_leftover_row_ >= serial_leftover_.Size()) {
+      serial_leftover_.Reset();
+      serial_leftover_row_ = 0;
+    }
+    return true;
+  }
+  while (true) {
+    const size_t blk = next_block_.fetch_add(1, std::memory_order_relaxed);
+    if (blk >= collection_->BlockCount()) {
+      return false;
+    }
+    const size_t rows = collection_->RowsInBlock(blk);
+    if (rows == 0) {
+      continue;
+    }
+    if (rows <= max_rows) {
+      collection_->ScatterBlockToChunk(blk, out);
+      return true;
+    }
+    serial_leftover_.Reset();
+    collection_->ScatterBlockToChunk(blk, &serial_leftover_);
+    serial_leftover_row_ = 0;
+    EmitChunkSlice(serial_leftover_, &serial_leftover_row_, max_rows, out);
+    return true;
+  }
+}
+
+Status TupleCollectionSource::OpenParallel(PipelineContext* /*ctx*/,
+                                           size_t worker_count) {
+  const size_t wcount = std::max<size_t>(1, worker_count);
+  next_block_.store(0, std::memory_order_relaxed);
+  serial_leftover_.Reset();
+  serial_leftover_row_ = 0;
+  worker_cursors_.clear();
+  worker_cursors_.resize(wcount);
+  return Status::kSuccess;
+}
+
+StatusOr<bool> TupleCollectionSource::NextBatchParallel(
+    PipelineContext* /*ctx*/, size_t worker_id, DataChunk* out,
+    size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0 || collection_ == nullptr) {
+    return false;
+  }
+  if (worker_id >= worker_cursors_.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "TupleCollectionSource worker_id out of range");
+  }
+  WorkerCursor& wc = worker_cursors_[worker_id];
+  if (wc.leftover_row < wc.leftover.Size()) {
+    EmitChunkSlice(wc.leftover, &wc.leftover_row, max_rows, out);
+    if (wc.leftover_row >= wc.leftover.Size()) {
+      wc.leftover.Reset();
+      wc.leftover_row = 0;
+    }
+    return true;
+  }
+  while (true) {
+    const size_t blk = next_block_.fetch_add(1, std::memory_order_relaxed);
+    if (blk >= collection_->BlockCount()) {
+      return false;
+    }
+    const size_t rows = collection_->RowsInBlock(blk);
+    if (rows == 0) {
+      continue;
+    }
+    if (rows <= max_rows) {
+      collection_->ScatterBlockToChunk(blk, out);
+      return true;
+    }
+    wc.leftover.Reset();
+    collection_->ScatterBlockToChunk(blk, &wc.leftover);
+    wc.leftover_row = 0;
+    EmitChunkSlice(wc.leftover, &wc.leftover_row, max_rows, out);
+    return true;
+  }
+}
+
 // --- ParallelTableScanSource (`PIPE-02`) ---
 
 ParallelTableScanSource::ParallelTableScanSource(

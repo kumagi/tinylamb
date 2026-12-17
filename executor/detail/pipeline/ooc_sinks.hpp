@@ -1198,6 +1198,9 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   ~OocAdaptiveHashProbeSource() override;
   Status Open(PipelineContext* ctx) override;
   [[nodiscard]] bool SupportsParallelPull() const noexcept override;
+  [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
+    return SupportsParallelPull();
+  }
   Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
@@ -2047,6 +2050,9 @@ class
   ~OocCrossJoinProbeSource() override;
   Status Open(PipelineContext* ctx) override;
   [[nodiscard]] bool SupportsParallelPull() const noexcept override;
+  [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
+    return SupportsParallelPull();
+  }
   Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;

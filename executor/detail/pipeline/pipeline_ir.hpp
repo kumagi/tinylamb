@@ -120,6 +120,11 @@ class PipelineSource {
   [[nodiscard]] virtual bool SupportsParallelPull() const noexcept {
     return false;
   }
+  // True when unordered parallel pulls are safe even at the root stage
+  // (e.g. ParallelTableScanSource, OocAdaptiveHashProbeSource).
+  [[nodiscard]] virtual bool SupportsParallelRoot() const noexcept {
+    return false;
+  }
   [[nodiscard]] virtual Status OpenParallel(PipelineContext* ctx,
                                             size_t /*worker_count*/) {
     return Open(ctx);
@@ -289,6 +294,9 @@ class DeferredPipelineSource final : public PipelineSource {
                            size_t max_rows) override;
   [[nodiscard]] bool SupportsParallelPull() const noexcept override {
     return bound_ != nullptr && bound_->SupportsParallelPull();
+  }
+  [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
+    return bound_ != nullptr && bound_->SupportsParallelRoot();
   }
   Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
   StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
@@ -494,6 +502,12 @@ class PipelineExecutor final : public ExecutorBase {
 
   std::shared_ptr<PipelineSource> root_source_;
   std::vector<std::shared_ptr<PipelineOperator>> root_ops_;
+  size_t root_parallel_dop_{1};
+  std::vector<std::vector<std::shared_ptr<PipelineOperator>>> root_worker_ops_;
+  std::vector<uint8_t> root_worker_eof_;
+  std::vector<DataChunk> root_prefetch_chunks_;
+  size_t root_prefetch_idx_{0};
+  size_t root_prefetch_row_{0};
   bool initialized_{false};
   bool root_exhausted_{false};
   DataChunk root_batch_scratch_;

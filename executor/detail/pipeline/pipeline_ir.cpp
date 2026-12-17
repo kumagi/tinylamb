@@ -496,6 +496,8 @@ void PipelineExecutor::EnsureStageDescriptions() const {
 PipelineExecutor::~PipelineExecutor() {
   root_source_.reset();
   root_ops_.clear();
+  root_worker_ops_.clear();
+  root_prefetch_chunks_.clear();
   root_batch_scratch_ = DataChunk{};
   scratch_chunk_ = DataChunk{};
   graph_.stages.clear();
@@ -768,9 +770,53 @@ Status PipelineExecutor::Initialize() {
     return StatusError(StatusCode::kRuntimeError,
                        "pipeline root stage has null source");
   }
-  RETURN_IF_FAIL(root_source_->Open(ctx_.get()));
-  for (const auto& op : root_ops_) {
-    RETURN_IF_FAIL(op->Open(ctx_.get()));
+  size_t root_dop = 1;
+  if (root.sink == nullptr && ctx_->permitted_dop > 1 &&
+      root_source_->SupportsParallelRoot() &&
+      root_source_->SupportsParallelPull()) {
+    const bool all_root_ops_parallel =
+        std::ranges::all_of(root_ops_, [](const auto& op) {
+          return op != nullptr && op->IsParallelSafe() &&
+                 !op->MaxInputDemand().has_value();
+        });
+    if (all_root_ops_parallel) {
+      root_dop = ctx_->permitted_dop;
+      if (const std::optional<size_t> max_w =
+              root_source_->MaxParallelWorkers(ctx_.get());
+          max_w.has_value()) {
+        root_dop = std::min(root_dop, std::max<size_t>(1, *max_w));
+      }
+      const std::optional<uint64_t> est_rows =
+          root_source_->EstimatedRowCount().has_value()
+              ? root_source_->EstimatedRowCount()
+              : root.estimated_input_rows;
+      if (est_rows.has_value() && *est_rows > 0) {
+        constexpr uint64_t kRootRowsPerWorker = 2048;
+        if (*est_rows < kRootRowsPerWorker * 2) {
+          root_dop = 1;
+        } else {
+          root_dop = std::min(
+              root_dop,
+              std::max<size_t>(
+                  1, static_cast<size_t>((*est_rows + kRootRowsPerWorker - 1) /
+                                         kRootRowsPerWorker)));
+        }
+      }
+    }
+  }
+  if (root_dop > 1) {
+    RETURN_IF_FAIL(root_source_->OpenParallel(ctx_.get(), root_dop));
+    ASSIGN_OR_RETURN(std::vector<OpVec>, wops,
+                     BuildWorkerOpChains(ctx_.get(), root_ops_, root_dop));
+    root_worker_ops_ = std::move(wops);
+    root_worker_eof_.assign(root_dop, 0);
+    root_parallel_dop_ = root_dop;
+    ctx_->effective_dop = std::max(ctx_->effective_dop, root_dop);
+  } else {
+    RETURN_IF_FAIL(root_source_->Open(ctx_.get()));
+    for (const auto& op : root_ops_) {
+      RETURN_IF_FAIL(op->Open(ctx_.get()));
+    }
   }
   completed_metrics_ = ctx_->Snapshot();
   initialized_ = true;
@@ -788,50 +834,171 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
         if (!initialized_) {
           RETURN_IF_FAIL(Initialize());
         }
-        if (root_exhausted_ || !root_source_) {
+        if ((root_exhausted_ &&
+             root_prefetch_idx_ >= root_prefetch_chunks_.size()) ||
+            !root_source_) {
           return Status::kSuccess;
         }
 
         OocQueryScope ooc_scope(&ctx_->ooc_metrics);
-        while (destination->Empty() && !root_exhausted_) {
-          RETURN_IF_FAIL(ctx_->CheckCancelled());
-          size_t fetch_rows = max_rows;
-          for (const auto& op : root_ops_) {
-            if (const auto demand = op->MaxInputDemand(); demand.has_value()) {
-              fetch_rows = std::min(fetch_rows, *demand);
+        if (root_parallel_dop_ > 1) {
+          while (destination->Empty()) {
+            while (root_prefetch_idx_ < root_prefetch_chunks_.size()) {
+              DataChunk& cur = root_prefetch_chunks_[root_prefetch_idx_];
+              if (cur.Empty() || root_prefetch_row_ >= cur.Size()) {
+                cur.Reset();
+                ++root_prefetch_idx_;
+                root_prefetch_row_ = 0;
+                continue;
+              }
+              if (root_prefetch_row_ == 0 && cur.Size() <= max_rows) {
+                std::swap(*destination, cur);
+                cur.Reset();
+                ++root_prefetch_idx_;
+              } else {
+                const size_t end =
+                    root_prefetch_row_ +
+                    std::min(cur.Size() - root_prefetch_row_, max_rows);
+                for (size_t r = root_prefetch_row_; r < end; ++r) {
+                  destination->AppendFrom(cur, r);
+                }
+                root_prefetch_row_ = end;
+                if (root_prefetch_row_ >= cur.Size()) {
+                  cur.Reset();
+                  ++root_prefetch_idx_;
+                  root_prefetch_row_ = 0;
+                }
+              }
               break;
             }
-            if (!op->IsRowPreserving()) {
+            if (!destination->Empty() || root_exhausted_) {
               break;
             }
+            RETURN_IF_FAIL(ctx_->CheckCancelled());
+            root_prefetch_chunks_.clear();
+            root_prefetch_idx_ = 0;
+            root_prefetch_row_ = 0;
+            constexpr size_t kBatchesPerWorkerWave = 4;
+            const int64_t deadline_ns =
+                Transaction::ThreadStatementDeadlineNs();
+            std::vector<std::vector<DataChunk>> worker_chunks(
+                root_parallel_dop_);
+            std::vector<Status> worker_statuses(root_parallel_dop_,
+                                                Status::kSuccess);
+            std::atomic<bool> stop_wave{false};
+            const Status wave_st =
+                RunParallelTasks(root_parallel_dop_, [&](size_t worker_id) {
+                  if (root_worker_eof_[worker_id] != 0) {
+                    return;
+                  }
+                  Transaction::ScopedThreadStatementDeadline deadline_guard(
+                      deadline_ns);
+                  OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics);
+                  DataChunk batch;
+                  DataChunk scratch;
+                  const Status run_st = RunExceptionSafe(
+                      [&]() -> Status {
+                        for (size_t b = 0; b < kBatchesPerWorkerWave; ++b) {
+                          if (stop_wave.load(std::memory_order_acquire)) {
+                            break;
+                          }
+                          RETURN_IF_FAIL(ctx_->CheckCancelled());
+                          batch.Reset();
+                          ASSIGN_OR_RETURN(bool, has_next,
+                                           root_source_->NextBatchParallel(
+                                               ctx_.get(), worker_id, &batch));
+                          if (!has_next) {
+                            root_worker_eof_[worker_id] = 1;
+                            break;
+                          }
+                          bool exhausted = false;
+                          RETURN_IF_FAIL(ApplyOperatorChain(
+                              ctx_.get(), root_worker_ops_[worker_id], &batch,
+                              &scratch, &exhausted));
+                          if (!batch.Empty()) {
+                            worker_chunks[worker_id].push_back(
+                                std::move(batch));
+                            batch = DataChunk{};
+                          }
+                          if (exhausted) {
+                            root_worker_eof_[worker_id] = 1;
+                            break;
+                          }
+                        }
+                        return Status::kSuccess;
+                      },
+                      "pipeline parallel root wave out of memory");
+                  if (!run_st.ok()) {
+                    worker_statuses[worker_id] = run_st;
+                    stop_wave.store(true, std::memory_order_release);
+                  }
+                });
+            RETURN_IF_FAIL(wave_st);
+            for (const Status& st : worker_statuses) {
+              RETURN_IF_FAIL(st);
+            }
+            for (auto& vec : worker_chunks) {
+              for (auto& ch : vec) {
+                if (!ch.Empty()) {
+                  root_prefetch_chunks_.push_back(std::move(ch));
+                }
+              }
+            }
+            const bool all_eof = std::ranges::all_of(
+                root_worker_eof_, [](uint8_t f) { return f != 0; });
+            if (all_eof) {
+              root_exhausted_ = true;
+            }
           }
-          if (fetch_rows == 0) {
-            root_exhausted_ = true;
-            break;
+          if (root_exhausted_ &&
+              root_prefetch_idx_ >= root_prefetch_chunks_.size()) {
+            root_prefetch_chunks_.clear();
+            root_worker_ops_.clear();
+            root_batch_scratch_ = DataChunk{};
+            scratch_chunk_ = DataChunk{};
           }
-          root_batch_scratch_.Reset();
-          ASSIGN_OR_RETURN(bool, has_next,
-                           root_source_->NextBatch(
-                               ctx_.get(), &root_batch_scratch_, fetch_rows));
-          if (!has_next) {
-            root_exhausted_ = true;
-            break;
+        } else {
+          while (destination->Empty() && !root_exhausted_) {
+            RETURN_IF_FAIL(ctx_->CheckCancelled());
+            size_t fetch_rows = max_rows;
+            for (const auto& op : root_ops_) {
+              if (const auto demand = op->MaxInputDemand();
+                  demand.has_value()) {
+                fetch_rows = std::min(fetch_rows, *demand);
+                break;
+              }
+              if (!op->IsRowPreserving()) {
+                break;
+              }
+            }
+            if (fetch_rows == 0) {
+              root_exhausted_ = true;
+              break;
+            }
+            root_batch_scratch_.Reset();
+            ASSIGN_OR_RETURN(bool, has_next,
+                             root_source_->NextBatch(
+                                 ctx_.get(), &root_batch_scratch_, fetch_rows));
+            if (!has_next) {
+              root_exhausted_ = true;
+              break;
+            }
+            bool exhausted = false;
+            RETURN_IF_FAIL(
+                ApplyOperators(root_ops_, &root_batch_scratch_, &exhausted));
+            if (exhausted) {
+              root_exhausted_ = true;
+            }
+            if (!root_batch_scratch_.Empty()) {
+              // Swap keeps destination's previous column storage in
+              // `root_batch_scratch_` for the next `NextBatch` call.
+              std::swap(*destination, root_batch_scratch_);
+            }
           }
-          bool exhausted = false;
-          RETURN_IF_FAIL(
-              ApplyOperators(root_ops_, &root_batch_scratch_, &exhausted));
-          if (exhausted) {
-            root_exhausted_ = true;
+          if (root_exhausted_) {
+            root_batch_scratch_ = DataChunk{};
+            scratch_chunk_ = DataChunk{};
           }
-          if (!root_batch_scratch_.Empty()) {
-            // Swap keeps destination's previous column storage in
-            // `root_batch_scratch_` for the next `NextBatch` call.
-            std::swap(*destination, root_batch_scratch_);
-          }
-        }
-        if (root_exhausted_) {
-          root_batch_scratch_ = DataChunk{};
-          scratch_chunk_ = DataChunk{};
         }
         completed_metrics_ = ctx_->Snapshot();
         produced = destination->Size();
@@ -840,6 +1007,9 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
       "pipeline NextBatch out of memory");
   if (!batch_st.ok()) {
     destination->Reset();
+    root_prefetch_chunks_.clear();
+    root_prefetch_idx_ = 0;
+    root_prefetch_row_ = 0;
     root_batch_scratch_ = DataChunk{};
     scratch_chunk_ = DataChunk{};
     root_exhausted_ = true;

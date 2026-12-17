@@ -12,6 +12,7 @@
 
 #include "common/runtime_filter.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
+#include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/projection.hpp"
@@ -132,6 +133,61 @@ class RowVectorSource final : public PipelineSource {
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 };
 
+// Lock-free reusable source over an immutable TupleDataCollection.
+// Supports both parallel block claiming via fetch_add and Reset() for
+// multi-consumer Shared-CTE scans.
+class TupleCollectionSource final : public PipelineSource {
+ public:
+  explicit TupleCollectionSource(
+      std::shared_ptr<const ooc::TupleDataCollection> collection,
+      std::string label = "TupleCollection")
+      : collection_(std::move(collection)), label_(std::move(label)) {}
+
+  [[nodiscard]] bool CanReset() const noexcept override { return true; }
+  Status Open(PipelineContext* /*ctx*/) override {
+    next_block_.store(0, std::memory_order_relaxed);
+    serial_leftover_.Reset();
+    serial_leftover_row_ = 0;
+    return Status::kSuccess;
+  }
+  Status Reset(PipelineContext* ctx) override { return Open(ctx); }
+  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
+                           size_t max_rows) override;
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+    return true;
+  }
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
+  StatusOr<bool> NextBatchParallel(PipelineContext* ctx, size_t worker_id,
+                                   DataChunk* out, size_t max_rows) override;
+  [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+      const noexcept override {
+    return collection_ != nullptr
+               ? std::optional<uint64_t>(collection_->RowCount())
+               : std::optional<uint64_t>(0);
+  }
+  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+      PipelineContext* /*ctx*/) override {
+    if (collection_ == nullptr || collection_->BlockCount() == 0) {
+      return size_t{1};
+    }
+    return collection_->BlockCount();
+  }
+  [[nodiscard]] std::string Describe() const override { return label_; }
+
+ private:
+  struct alignas(64) WorkerCursor {
+    DataChunk leftover;
+    size_t leftover_row{0};
+  };
+
+  std::shared_ptr<const ooc::TupleDataCollection> collection_;
+  std::atomic<size_t> next_block_{0};
+  DataChunk serial_leftover_;
+  size_t serial_leftover_row_{0};
+  std::vector<WorkerCursor> worker_cursors_;
+  std::string label_;
+};
+
 // Lock-free morsel-driven parallel table scan source (`PIPE-02`).
 class ParallelTableScanSource final : public PipelineSource {
  public:
@@ -149,6 +205,9 @@ class ParallelTableScanSource final : public PipelineSource {
   ~ParallelTableScanSource() override = default;
 
   [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+    return true;
+  }
+  [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
     return true;
   }
   Status Open(PipelineContext* ctx) override;
