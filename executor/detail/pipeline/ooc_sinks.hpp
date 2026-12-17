@@ -897,9 +897,16 @@ struct OocHashJoinContext {
   std::optional<QueryMemoryGrant::LocalBatchCache> semi_domain_grant_cache;
   mutable std::mutex materialize_mu;
   [[nodiscard]] size_t BuildRowCount() const noexcept {
-    return (!build_rows.empty() || !build_chunk.has_value())
-               ? build_rows.size()
-               : build_chunk->Size();
+    if (!build_rows.empty()) {
+      return build_rows.size();
+    }
+    if (build_chunk.has_value()) {
+      return build_chunk->Size();
+    }
+    if (build_tuples.has_value()) {
+      return build_tuples->RowCount();
+    }
+    return 0;
   }
   void ReleaseResidentMemory() noexcept;
 };
@@ -977,6 +984,7 @@ class OocHashBuildSink final : public PipelineSink {
     std::vector<Row> build_rows;
     std::vector<RowPosition> build_positions;
     std::optional<DataChunk> build_chunk;
+    std::optional<ooc::TupleDataCollection> build_tuples;
     std::vector<uint8_t> build_key_ci;
     uint64_t build_total_rows{0};
     uint64_t total_build_bytes{0};
@@ -985,6 +993,7 @@ class OocHashBuildSink final : public PipelineSink {
     uint64_t semi_duplicate_keys_pruned{0};
     bool build_has_null_key{false};
     bool columnar_mode{false};
+    bool tuple_mode{false};
     bool columnar_disabled{false};
     size_t budget_bytes{0};
     size_t refill_bytes{0};

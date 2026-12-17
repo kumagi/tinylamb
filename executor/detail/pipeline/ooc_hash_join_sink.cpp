@@ -575,6 +575,65 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
 
 constexpr uint32_t kTupleNil = std::numeric_limits<uint32_t>::max();
 
+void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
+                                       ooc::TupleDataCollection collection) {
+  const Spec& spec = jc.spec;
+  const auto& bcols = BuildCols(spec);
+  const auto& pcols = ProbeCols(spec);
+  const size_t bn = collection.RowCount();
+  if (bn == 0 || bn > std::numeric_limits<uint32_t>::max() - 1) {
+    return;
+  }
+  std::vector<const uint8_t*> ptrs;
+  collection.BuildRowIndex(&ptrs);
+
+  // Build 16-bit salted open-chaining hash table over TupleDataCollection.
+  size_t nbuckets = 16;
+  while (nbuckets < bn * 2) {
+    nbuckets <<= 1;
+  }
+  const size_t mask = nbuckets - 1;
+  std::vector<uint32_t> heads(nbuckets, kTupleNil);
+  std::vector<uint32_t> next(bn, kTupleNil);
+  std::vector<uint16_t> salt(bn, 0);
+  std::vector<size_t> bkey_cols(bcols.begin(), bcols.end());
+  std::vector<size_t> pkey_cols(pcols.begin(), pcols.end());
+
+  std::vector<uint64_t> hashes;
+  std::vector<uint8_t> has_null;
+  size_t row_base = 0;
+  DataChunk blk;
+  for (size_t b = 0; b < collection.BlockCount(); ++b) {
+    collection.ScatterBlockToChunk(b, &blk);
+    const size_t cnt = blk.Size();
+    hashes.resize(cnt);
+    has_null.resize(cnt);
+    ooc::HashTupleKeys(blk, bkey_cols, hashes.data(), has_null.data());
+    for (size_t i = 0; i < cnt; ++i) {
+      if (has_null[i] != 0) {
+        jc.build_has_null_key = true;
+        continue;
+      }
+      const uint32_t rid = static_cast<uint32_t>(row_base + i);
+      const uint64_t h = hashes[i];
+      salt[rid] = static_cast<uint16_t>(h >> 48);
+      const size_t bucket = static_cast<size_t>(h) & mask;
+      next[rid] = heads[bucket];
+      heads[bucket] = rid;
+    }
+    row_base += cnt;
+  }
+
+  jc.build_tuples.emplace(std::move(collection));
+  jc.build_tuple_ptrs = std::move(ptrs);
+  jc.tuple_ht_heads = std::move(heads);
+  jc.tuple_ht_next = std::move(next);
+  jc.tuple_ht_salt = std::move(salt);
+  jc.tuple_build_keys = std::move(bkey_cols);
+  jc.tuple_probe_keys = std::move(pkey_cols);
+  jc.tuple_index_ready = true;
+}
+
 void TryBuildTupleJoinIndex(OocHashJoinContext& jc) {
   const Spec& spec = jc.spec;
   if (jc.build_chunk.has_value() || jc.build_rows.empty() || jc.any_null_safe ||
@@ -641,63 +700,13 @@ void TryBuildTupleJoinIndex(OocHashJoinContext& jc) {
   if (!tmp.Empty() && !collection.AppendChunk(tmp)) {
     return;
   }
-  const size_t bn = collection.RowCount();
-  if (bn == 0 || bn > std::numeric_limits<uint32_t>::max() - 1) {
-    return;
-  }
-  std::vector<const uint8_t*> ptrs;
-  collection.BuildRowIndex(&ptrs);
-
-  // Build 16-bit salted open-chaining hash table over TupleDataCollection.
-  size_t nbuckets = 16;
-  while (nbuckets < bn * 2) {
-    nbuckets <<= 1;
-  }
-  const size_t mask = nbuckets - 1;
-  std::vector<uint32_t> heads(nbuckets, kTupleNil);
-  std::vector<uint32_t> next(bn, kTupleNil);
-  std::vector<uint16_t> salt(bn, 0);
-  std::vector<size_t> bkey_cols(bcols.begin(), bcols.end());
-  std::vector<size_t> pkey_cols(pcols.begin(), pcols.end());
-
-  std::vector<uint64_t> hashes;
-  std::vector<uint8_t> has_null;
-  size_t row_base = 0;
-  DataChunk blk;
-  for (size_t b = 0; b < collection.BlockCount(); ++b) {
-    collection.ScatterBlockToChunk(b, &blk);
-    const size_t cnt = blk.Size();
-    hashes.resize(cnt);
-    has_null.resize(cnt);
-    ooc::HashTupleKeys(blk, bkey_cols, hashes.data(), has_null.data());
-    for (size_t i = 0; i < cnt; ++i) {
-      if (has_null[i] != 0) {
-        continue;
-      }
-      const uint32_t rid = static_cast<uint32_t>(row_base + i);
-      const uint64_t h = hashes[i];
-      salt[rid] = static_cast<uint16_t>(h >> 48);
-      const size_t bucket = static_cast<size_t>(h) & mask;
-      next[rid] = heads[bucket];
-      heads[bucket] = rid;
-    }
-    row_base += cnt;
-  }
-
-  jc.build_tuples.emplace(std::move(collection));
-  jc.build_tuple_ptrs = std::move(ptrs);
-  jc.tuple_ht_heads = std::move(heads);
-  jc.tuple_ht_next = std::move(next);
-  jc.tuple_ht_salt = std::move(salt);
-  jc.tuple_build_keys = std::move(bkey_cols);
-  jc.tuple_probe_keys = std::move(pkey_cols);
-  jc.tuple_index_ready = true;
+  BuildTupleJoinIndexFromCollection(jc, std::move(collection));
 }
 
 bool CanProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
-                        const DataChunk& out_chunk) noexcept {
+                        const DataChunk& /*out_chunk*/) noexcept {
   if (!jc.tuple_index_ready || !jc.build_tuples.has_value() ||
-      jc.build_tuple_ptrs.empty() || probe_chunk.HasSelection() ||
+      jc.build_tuple_ptrs.empty() ||
       !ooc::TupleRowLayout::CanRepresent(probe_chunk)) {
     return false;
   }
@@ -715,7 +724,7 @@ bool CanProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
       return false;
     }
   }
-  return out_chunk.Empty();
+  return true;
 }
 
 template <typename Stats = JoinCtx>
@@ -858,8 +867,15 @@ void ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
   for (size_t c = 0; c < right.ColumnCount(); ++c) {
     cols.push_back(std::move(const_cast<DataChunk&>(right).ColumnAt(c)));
   }
-  out->AdoptColumns(std::move(cols), psel->size(), /*pos_source=*/nullptr,
-                    /*populate_zone_maps=*/false);
+  if (out->Empty()) {
+    out->AdoptColumns(std::move(cols), psel->size(), /*pos_source=*/nullptr,
+                      /*populate_zone_maps=*/false);
+  } else {
+    DataChunk tmp;
+    tmp.AdoptColumns(std::move(cols), psel->size(), /*pos_source=*/nullptr,
+                     /*populate_zone_maps=*/false);
+    out->AppendChunk(tmp);
+  }
 }
 
 bool ShouldCountSmallBuildRf(const JoinCtx& jc) noexcept {
@@ -1726,23 +1742,157 @@ Status DrainUnmatchedBuildChunk(const PipelineContext* ctx,
   return Status::kSuccess;
 }
 
+Status DrainUnmatchedBuildTuples(const PipelineContext* ctx,
+                                 const OocHashJoinSpec& spec,
+                                 const ooc::TupleDataCollection& tuples,
+                                 const std::vector<const uint8_t*>& ptrs,
+                                 const std::vector<uint8_t>& matched,
+                                 size_t* cursor, DataChunk* out,
+                                 size_t max_rows) {
+  const size_t n = ptrs.size();
+  const size_t cap = max_rows > out->Size() ? (max_rows - out->Size()) : 0;
+  if (cap == 0 || *cursor >= n) {
+    return Status::kSuccess;
+  }
+  std::vector<const uint8_t*> batch_ptrs;
+  batch_ptrs.reserve(std::min(cap, n - *cursor));
+  size_t iter = 0;
+  while (batch_ptrs.size() < cap && *cursor < n) {
+    RETURN_IF_FAIL(PollCancel(ctx, iter++));
+    const size_t bi = (*cursor)++;
+    if (matched[bi] == 0) {
+      batch_ptrs.push_back(ptrs[bi]);
+    }
+  }
+  if (batch_ptrs.empty()) {
+    return Status::kSuccess;
+  }
+  const size_t take = batch_ptrs.size();
+  DataChunk build_out;
+  tuples.GatherRowsToChunk(batch_ptrs, &build_out);
+  const Schema& pschema = ProbeSchema(spec);
+  std::vector<ColumnVector> cols;
+  cols.reserve(pschema.ColumnCount() + build_out.ColumnCount());
+  auto append_null_probe_cols = [&]() {
+    for (size_t c = 0; c < pschema.ColumnCount(); ++c) {
+      const Column& col = pschema.GetColumn(c);
+      ColumnVector nv(col.Type(), col.IsUnsigned());
+      nv.Reserve(take);
+      for (size_t i = 0; i < take; ++i) {
+        nv.Append(Value());
+      }
+      cols.push_back(std::move(nv));
+    }
+  };
+  if (spec.build_left) {
+    for (size_t c = 0; c < build_out.ColumnCount(); ++c) {
+      cols.push_back(std::move(build_out.ColumnAt(c)));
+    }
+    append_null_probe_cols();
+  } else {
+    append_null_probe_cols();
+    for (size_t c = 0; c < build_out.ColumnCount(); ++c) {
+      cols.push_back(std::move(build_out.ColumnAt(c)));
+    }
+  }
+  if (out->Empty()) {
+    out->AdoptColumns(std::move(cols), take, /*pos_source=*/nullptr,
+                      /*populate_zone_maps=*/false);
+  } else {
+    DataChunk tmp;
+    tmp.AdoptColumns(std::move(cols), take, /*pos_source=*/nullptr,
+                     /*populate_zone_maps=*/false);
+    out->AppendChunk(tmp);
+  }
+  return Status::kSuccess;
+}
+
+void DemoteTupleCollectionToRows(const ooc::TupleDataCollection& tuples,
+                                 std::vector<Row>* out_rows,
+                                 std::vector<RowPosition>* out_positions) {
+  const size_t bn = tuples.RowCount();
+  ReserveGeometric(*out_rows, bn);
+  ReserveGeometric(*out_positions, bn);
+  DataChunk blk;
+  for (size_t b = 0; b < tuples.BlockCount(); ++b) {
+    tuples.ScatterBlockToChunk(b, &blk);
+    for (size_t r = 0; r < blk.Size(); ++r) {
+      out_rows->push_back(blk.RowAt(r));
+      out_positions->push_back(RowPosition());
+    }
+  }
+}
+
 void EnsureBuildRowsMaterialized(JoinCtx& jc) {
-  if (!jc.build_rows.empty() || !jc.build_chunk.has_value() ||
-      jc.build_chunk->Empty()) {
+  if (!jc.build_rows.empty()) {
     return;
   }
-  std::scoped_lock lock(jc.materialize_mu);
-  if (!jc.build_rows.empty() || !jc.build_chunk.has_value() ||
-      jc.build_chunk->Empty()) {
+  if (jc.build_chunk.has_value() && !jc.build_chunk->Empty()) {
+    std::scoped_lock lock(jc.materialize_mu);
+    if (!jc.build_rows.empty() || !jc.build_chunk.has_value() ||
+        jc.build_chunk->Empty()) {
+      return;
+    }
+    const size_t bn = jc.build_chunk->Size();
+    jc.build_rows.reserve(bn);
+    jc.build_positions.reserve(bn);
+    for (size_t i = 0; i < bn; ++i) {
+      jc.build_rows.push_back(jc.build_chunk->RowAt(i));
+      jc.build_positions.push_back(jc.build_chunk->PositionAt(i));
+    }
     return;
   }
-  const size_t bn = jc.build_chunk->Size();
-  jc.build_rows.reserve(bn);
-  jc.build_positions.reserve(bn);
-  for (size_t i = 0; i < bn; ++i) {
-    jc.build_rows.push_back(jc.build_chunk->RowAt(i));
-    jc.build_positions.push_back(jc.build_chunk->PositionAt(i));
+  if (jc.build_tuples.has_value() && !jc.build_tuples->Empty()) {
+    std::scoped_lock lock(jc.materialize_mu);
+    if (!jc.build_rows.empty() || !jc.build_tuples.has_value() ||
+        jc.build_tuples->Empty()) {
+      return;
+    }
+    DemoteTupleCollectionToRows(*jc.build_tuples, &jc.build_rows,
+                                &jc.build_positions);
   }
+}
+
+bool CanUseColumnarBuild(const OocHashJoinContext& jc) noexcept;
+
+bool CanUseDirectTupleBuild(const OocHashJoinContext& jc) noexcept {
+  const Spec& spec = jc.spec;
+  if (jc.any_null_safe || jc.semi_intake_completed ||
+      spec.residual_predicate != nullptr || spec.dynamic_filter ||
+      CanUseColumnarBuild(jc)) {
+    return false;
+  }
+  const bool is_semi = (spec.kind == JoinKind::kSemi && !spec.build_left);
+  const bool is_anti = !spec.build_left && spec.kind == JoinKind::kAnti;
+  const bool is_outer =
+      (spec.kind == JoinKind::kLeftOuter ||
+       spec.kind == JoinKind::kRightOuter || spec.kind == JoinKind::kFullOuter);
+  if (spec.kind != JoinKind::kInner && !is_semi && !is_anti && !is_outer) {
+    return false;
+  }
+  const auto& bcols = BuildCols(spec);
+  const auto& pcols = ProbeCols(spec);
+  const Schema& bschema = BuildSchema(spec);
+  const Schema& pschema = ProbeSchema(spec);
+  if (bcols.empty() || bcols.size() != pcols.size() ||
+      bschema.ColumnCount() == 0 || pschema.ColumnCount() == 0 ||
+      !ooc::TupleRowLayout::CanRepresent(bschema) ||
+      !ooc::TupleRowLayout::CanRepresent(pschema)) {
+    return false;
+  }
+  for (size_t k = 0; k < bcols.size(); ++k) {
+    if (bcols[k] >= bschema.ColumnCount() ||
+        pcols[k] >= pschema.ColumnCount()) {
+      return false;
+    }
+    const Column& bc = bschema.GetColumn(bcols[k]);
+    const Column& pc = pschema.GetColumn(pcols[k]);
+    if (bc.Type() != pc.Type() || bc.IsUnsigned() != pc.IsUnsigned() ||
+        bc.GetCollation() != 0 || pc.GetCollation() != 0) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool CanUseColumnarBuild(const OocHashJoinContext& jc) noexcept {
@@ -3196,6 +3346,13 @@ Status OocHashBuildSink::TransitionWorkerToSpill(PipelineContext* ctx,
   if (w->spilled) {
     return Status::kSuccess;
   }
+  if (w->tuple_mode && w->build_tuples.has_value()) {
+    DemoteTupleCollectionToRows(*w->build_tuples, &w->build_rows,
+                                &w->build_positions);
+    w->build_tuples.reset();
+    w->tuple_mode = false;
+    w->columnar_disabled = true;
+  }
   if (w->columnar_mode && w->build_chunk.has_value()) {
     const DataChunk& bc = *w->build_chunk;
     ReserveGeometric(w->build_rows, bc.Size());
@@ -3273,6 +3430,13 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
       w->columnar_mode = true;
       w->build_chunk.emplace(bschema);
     }
+    if (w->tuple_mode && w->build_tuples.has_value()) {
+      DemoteTupleCollectionToRows(*w->build_tuples, &w->build_rows,
+                                  &w->build_positions);
+      w->build_tuples.reset();
+      w->tuple_mode = false;
+      w->columnar_disabled = true;
+    }
     if (w->columnar_mode && w->build_chunk.has_value()) {
       const size_t chunk_n = input.Size();
       const size_t est_bytes = EstimateChunkMemBytes(input);
@@ -3305,6 +3469,60 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
       }
       w->build_chunk.reset();
       w->columnar_mode = false;
+      w->columnar_disabled = true;
+    }
+  }
+  if (!w->spilled && !semi_filter && !w->columnar_disabled &&
+      !w->columnar_mode && CanUseDirectTupleBuild(jc)) {
+    const Schema& bschema = BuildSchema(jc.spec);
+    if (!w->tuple_mode && w->build_rows.empty()) {
+      ooc::TupleRowLayout layout;
+      if (layout.Initialize(bschema)) {
+        w->tuple_mode = true;
+        w->build_tuples.emplace(std::move(layout));
+      }
+    }
+    if (w->tuple_mode && w->build_tuples.has_value()) {
+      const size_t chunk_n = input.Size();
+      const size_t est_bytes = chunk_n * w->build_tuples->Layout().RowWidth();
+      const size_t next_rows = w->build_tuples->RowCount() + chunk_n;
+      const size_t idx_est = EstimateJoinHashIndexBytes(next_rows);
+      const bool fits_budget =
+          !WillAddExceed(w->mem_bytes, est_bytes + idx_est, effective_budget);
+      const size_t before_bytes = w->build_tuples->MemoryBytes();
+      if (fits_budget &&
+          (w->grant_cache == nullptr || w->grant_cache->Reserve(est_bytes)) &&
+          w->build_tuples->AppendChunk(input)) {
+        RETURN_IF_FAIL(PollCancel(ctx, w->build_total_rows));
+        const size_t actual_delta =
+            w->build_tuples->MemoryBytes() >= before_bytes
+                ? (w->build_tuples->MemoryBytes() - before_bytes)
+                : 0;
+        if (w->grant_cache != nullptr) {
+          if (actual_delta > est_bytes) {
+            (void)w->grant_cache->Reserve(actual_delta - est_bytes);
+          } else if (est_bytes > actual_delta) {
+            w->grant_cache->Release(est_bytes - actual_delta);
+          }
+        }
+        w->mem_bytes += actual_delta;
+        w->build_total_rows += chunk_n;
+        FlushOocPeakMemory(w->mem_bytes, &w->last_reported_peak_bytes);
+        if (w->mem_bytes > w->reported_shared_bytes) {
+          shared_worker_mem_bytes_.fetch_add(
+              w->mem_bytes - w->reported_shared_bytes,
+              std::memory_order_relaxed);
+          w->reported_shared_bytes = w->mem_bytes;
+        }
+        return Status::kSuccess;
+      }
+      if (w->grant_cache != nullptr && fits_budget) {
+        w->grant_cache->Release(est_bytes);
+      }
+      DemoteTupleCollectionToRows(*w->build_tuples, &w->build_rows,
+                                  &w->build_positions);
+      w->build_tuples.reset();
+      w->tuple_mode = false;
       w->columnar_disabled = true;
     }
   }
@@ -3469,6 +3687,7 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
   }
   bool any_spilled = false;
   bool all_columnar = true;
+  bool all_tuple = true;
   size_t total_rows = 0;
   size_t total_bytes = 0;
   std::vector<size_t> active_workers;
@@ -3477,7 +3696,9 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
     WorkerState& w = workers_[wi];
     const size_t w_rows = (w.columnar_mode && w.build_chunk.has_value())
                               ? w.build_chunk->Size()
-                              : w.build_rows.size();
+                              : ((w.tuple_mode && w.build_tuples.has_value())
+                                     ? w.build_tuples->RowCount()
+                                     : w.build_rows.size());
     FlushOocPeakMemory(w.mem_bytes + EstimateJoinHashIndexBytes(w_rows),
                        &w.last_reported_peak_bytes);
     join_ctx_->build_total_rows += w.build_total_rows;
@@ -3496,6 +3717,9 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
       active_workers.push_back(wi);
       if (!w.columnar_mode || !w.build_chunk.has_value()) {
         all_columnar = false;
+      }
+      if (!w.tuple_mode || !w.build_tuples.has_value()) {
+        all_tuple = false;
       }
     }
   }
@@ -3571,8 +3795,63 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
       }
       all_columnar = false;
     }
+    if (all_tuple) {
+      if (active_workers.size() == 1) {
+        WorkerState& only = workers_[active_workers[0]];
+        if (only.grant_cache != nullptr) {
+          join_ctx_->resident_grant_cache = std::move(only.grant_cache);
+        }
+        mem_bytes_ = std::exchange(only.mem_bytes, 0);
+        join_ctx_->build_tuples = std::move(only.build_tuples);
+        workers_.clear();
+        return Status::kSuccess;
+      }
+      mem_bytes_ = total_bytes;
+      WorkerState& w0 = workers_[active_workers[0]];
+      size_t remaining = mem_bytes_;
+      auto& res_cache = join_ctx_->resident_grant_cache;
+      if (res_cache != nullptr && w0.grant_cache != nullptr) {
+        res_cache->ReleaseAll();
+        res_cache = std::move(w0.grant_cache);
+        remaining =
+            mem_bytes_ >= w0.mem_bytes ? (mem_bytes_ - w0.mem_bytes) : 0;
+      }
+      bool reserved_ok = res_cache == nullptr || remaining == 0 ||
+                         res_cache->Reserve(remaining);
+      release_worker_caches();
+      if (!reserved_ok && res_cache != nullptr && remaining > 0) {
+        reserved_ok = res_cache->Reserve(remaining);
+      }
+      if (reserved_ok) {
+        ooc::TupleDataCollection merged = std::move(*w0.build_tuples);
+        w0.build_tuples.reset();
+        for (size_t idx = 1; idx < active_workers.size(); ++idx) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+          WorkerState& w = workers_[active_workers[idx]];
+          merged.AdoptFrom(std::move(*w.build_tuples));
+          w.build_tuples.reset();
+        }
+        join_ctx_->build_tuples = std::move(merged);
+        workers_.clear();
+        return Status::kSuccess;
+      }
+      for (const size_t wi : active_workers) {
+        WorkerState& w = workers_[wi];
+        DemoteTupleCollectionToRows(*w.build_tuples, &w.build_rows,
+                                    &w.build_positions);
+        w.build_tuples.reset();
+        w.tuple_mode = false;
+      }
+      all_tuple = false;
+    }
     for (const size_t wi : active_workers) {
       WorkerState& w = workers_[wi];
+      if (w.tuple_mode && w.build_tuples.has_value()) {
+        DemoteTupleCollectionToRows(*w.build_tuples, &w.build_rows,
+                                    &w.build_positions);
+        w.build_tuples.reset();
+        w.tuple_mode = false;
+      }
       if (w.columnar_mode && w.build_chunk.has_value()) {
         const DataChunk& bc = *w.build_chunk;
         ReserveGeometric(w.build_rows, bc.Size());
@@ -3702,7 +3981,9 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
     WorkerState& w = workers_[wi];
     Status st = (!w.spilled && (!w.build_rows.empty() ||
                                 (w.columnar_mode && w.build_chunk.has_value() &&
-                                 !w.build_chunk->Empty())))
+                                 !w.build_chunk->Empty()) ||
+                                (w.tuple_mode && w.build_tuples.has_value() &&
+                                 !w.build_tuples->Empty())))
                     ? TransitionWorkerToSpill(ctx, &w)
                     : Status::kSuccess;
     worker_buckets[wi].resize(fanout);
@@ -3951,6 +4232,25 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
   }
 
   jc.spilled = false;
+  if (jc.build_rows.empty() && jc.build_tuples.has_value() &&
+      !jc.build_tuples->Empty()) {
+    ooc::TupleDataCollection merged = std::move(*jc.build_tuples);
+    jc.build_tuples.reset();
+    BuildTupleJoinIndexFromCollection(jc, std::move(merged));
+    if (jc.tuple_index_ready) {
+      jc.finalized = true;
+      if (KeepBuildUnmatched(spec)) {
+        const size_t bn = jc.build_tuple_ptrs.size();
+        if (bn > 0 && jc.resident_grant_cache != nullptr) {
+          (void)jc.resident_grant_cache->Reserve(bn);
+        }
+        jc.build_matched.assign(bn, 0);
+      }
+      jc.resident_guard = std::move(consumer_guard_);
+      return EmptySource("BuildComplete");
+    }
+    EnsureBuildRowsMaterialized(jc);
+  }
   if (jc.build_rows.empty() && jc.build_chunk.has_value() &&
       !jc.build_chunk->Empty()) {
     const DataChunk& bchunk = *jc.build_chunk;
@@ -5752,6 +6052,13 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatchParallel(
         if (unmatched_build_idx_ >= jc.build_chunk->Size()) {
           break;
         }
+      } else if (jc.build_rows.empty() && jc.build_tuples.has_value()) {
+        RETURN_IF_FAIL(DrainUnmatchedBuildTuples(
+            ctx, spec, *jc.build_tuples, jc.build_tuple_ptrs, jc.build_matched,
+            &unmatched_build_idx_, out, max_rows));
+        if (unmatched_build_idx_ >= jc.build_tuple_ptrs.size()) {
+          break;
+        }
       } else {
         RETURN_IF_FAIL(DrainUnmatchedBuildRows(
             ctx, spec, jc.build_rows, jc.build_positions, jc.build_matched,
@@ -5960,6 +6267,13 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
             ctx, spec, *jc.build_chunk, jc.build_matched, &unmatched_build_idx_,
             out, max_rows));
         if (unmatched_build_idx_ >= jc.build_chunk->Size()) {
+          break;
+        }
+      } else if (jc.build_rows.empty() && jc.build_tuples.has_value()) {
+        RETURN_IF_FAIL(DrainUnmatchedBuildTuples(
+            ctx, spec, *jc.build_tuples, jc.build_tuple_ptrs, jc.build_matched,
+            &unmatched_build_idx_, out, max_rows));
+        if (unmatched_build_idx_ >= jc.build_tuple_ptrs.size()) {
           break;
         }
       } else {
