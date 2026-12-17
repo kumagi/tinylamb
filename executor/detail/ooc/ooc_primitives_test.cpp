@@ -23,6 +23,7 @@
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
+#include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "expression/data_chunk.hpp"
 #include "transaction/transaction.hpp"
 
@@ -2577,6 +2578,69 @@ TEST(SpillableStoreTest, NextChunkViewManagesGrantCharge) {
 
   verify_mode(/*force_spill=*/false);
   verify_mode(/*force_spill=*/true);
+}
+
+TEST(TupleRowLayoutTest, AppendAdoptGatherHashEqualAndRadixSort) {
+  Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("d", ValueType::kDouble),
+            Column("s", ValueType::kVarChar)});
+  ooc::TupleRowLayout layout;
+  ASSERT_TRUE(layout.Initialize(schema));
+
+  DataChunk c1(schema), c2(schema);
+  c1.Append(Row({Value(int64_t{30}), Value(-0.0), Value("short")}));
+  c1.Append(Row({Value(int64_t{10}), Value(2.5),
+                 Value("a_very_long_string_exceeding_12_bytes")}));
+  c2.Append(Row({Value(), Value(1.25), Value("mid_len_str_12345")}));
+  c2.Append(Row({Value(int64_t{10}), Value(0.0), Value("short")}));
+
+  ooc::TupleDataCollection col1(layout), col2(layout);
+  ASSERT_TRUE(col1.AppendChunk(c1));
+  ASSERT_TRUE(col2.AppendChunk(c2));
+  col1.AdoptFrom(std::move(col2));
+  ASSERT_EQ(col1.RowCount(), 4U);
+
+  std::vector<const uint8_t*> ptrs;
+  col1.BuildRowIndex(&ptrs);
+  ASSERT_EQ(ptrs.size(), 4U);
+
+  // Verify composite key hashing + equality (including -0.0 == 0.0 and >12B).
+  const std::array<size_t, 2> kcols = {0, 2};
+  std::vector<uint64_t> hashes(c1.Size());
+  ooc::HashTupleKeys(c1, kcols, hashes.data());
+  EXPECT_TRUE(ooc::TupleRowKeysEqual(layout, ptrs[0], c1, 0, kcols, kcols));
+  EXPECT_TRUE(ooc::TupleRowKeysEqual(layout, ptrs[1], c1, 1, kcols, kcols));
+  EXPECT_FALSE(ooc::TupleRowKeysEqual(layout, ptrs[0], c1, 1, kcols, kcols));
+
+  // Verify universal LSD Radix Sort on (k ASC NULLS LAST, d DESC).
+  const std::array<ooc::RadixSortKeySpec, 2> sort_specs = {
+      ooc::RadixSortKeySpec{
+          .col_idx = 0, .ascending = true, .nulls_first = false},
+      ooc::RadixSortKeySpec{
+          .col_idx = 1, .ascending = false, .nulls_first = false}};
+  const size_t kw = ooc::ComputeNormalizedKeyWidth(layout, sort_specs);
+  ASSERT_GT(kw, 0U);
+  std::vector<uint8_t> norm(ptrs.size() * kw);
+  ooc::EncodeNormalizedSortKeys(layout, ptrs, sort_specs, kw, norm.data());
+  std::vector<uint32_t> order;
+  ooc::RadixSortRowIndices(norm.data(), ptrs.size(), kw, &order);
+
+  std::vector<const uint8_t*> sorted_ptrs;
+  sorted_ptrs.reserve(order.size());
+  for (uint32_t idx : order) {
+    sorted_ptrs.push_back(ptrs[idx]);
+  }
+  DataChunk out;
+  col1.GatherRowsToChunk(sorted_ptrs, &out);
+  ASSERT_EQ(out.Size(), 4U);
+  // Expected order: (10, 2.5), (10, 0.0), (30, -0.0), (NULL, 1.25).
+  EXPECT_EQ(out.RowAt(0)[0], Value(int64_t{10}));
+  EXPECT_EQ(out.RowAt(0)[1], Value(2.5));
+  EXPECT_EQ(out.RowAt(0)[2], Value("a_very_long_string_exceeding_12_bytes"));
+  EXPECT_EQ(out.RowAt(1)[0], Value(int64_t{10}));
+  EXPECT_EQ(out.RowAt(1)[1], Value(0.0));
+  EXPECT_EQ(out.RowAt(2)[0], Value(int64_t{30}));
+  EXPECT_TRUE(out.RowAt(3)[0].IsNull());
 }
 
 }  // namespace

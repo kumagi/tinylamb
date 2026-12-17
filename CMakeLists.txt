@@ -674,6 +674,7 @@ tinylamb_add_layer(tinylamb_executor
         executor/detail/ooc/spillable_store.cpp
         executor/detail/ooc/external_sorter.cpp
         executor/detail/ooc/recursive_partitioner.cpp
+        executor/detail/ooc/tuple_row_layout.cpp
         executor/detail/pipeline/pipeline_ir.cpp
         executor/detail/pipeline/pipeline_ops.cpp
         executor/detail/pipeline/ooc_sort_distinct_sink.cpp

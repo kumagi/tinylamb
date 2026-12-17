@@ -1,0 +1,725 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include "executor/detail/ooc/tuple_row_layout.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <numeric>
+
+#include "common/hash.hpp"
+
+namespace tinylamb::ooc {
+
+namespace {
+
+inline size_t AlignUp8(size_t n) noexcept { return (n + 7U) & ~size_t{7}; }
+
+inline uint64_t CanonicalDoubleBits(double d) noexcept {
+  if (d == 0.0) {
+    return 0;  // Fold -0.0 into +0.0.
+  }
+  if (std::isnan(d)) {
+    return 0x7ff8000000000000ULL;  // Canonical quiet NaN.
+  }
+  return std::bit_cast<uint64_t>(d);
+}
+
+inline uint64_t DoubleToSortableU64(double d) noexcept {
+  uint64_t bits = CanonicalDoubleBits(d);
+  // IEEE-754 order-preserving transform:
+  // negative (sign bit 1) -> flip all bits; positive (sign bit 0) -> flip sign.
+  const uint64_t mask =
+      (static_cast<int64_t>(bits) < 0) ? ~uint64_t{0} : (uint64_t{1} << 63);
+  return bits ^ mask;
+}
+
+inline void WriteBe64(uint8_t* dst, uint64_t v) noexcept {
+  for (int i = 7; i >= 0; --i) {
+    dst[i] = static_cast<uint8_t>(v & 0xffU);
+    v >>= 8;
+  }
+}
+
+}  // namespace
+
+bool TupleRowLayout::CanRepresent(const Schema& schema) noexcept {
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    const Column& col = schema.GetColumn(i);
+    if (!IsSupportedType(col.Type()) || col.GetCollation() != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool TupleRowLayout::CanRepresent(const DataChunk& chunk) noexcept {
+  for (size_t c = 0; c < chunk.ColumnCount(); ++c) {
+    const ColumnVector& cv = chunk.ColumnAt(c);
+    if (cv.IsHeterogeneous() || !IsSupportedType(cv.Type()) ||
+        cv.HasMixedCollation() || cv.ColumnCollation() != Collation::kNone) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool TupleRowLayout::Initialize(const Schema& schema) {
+  std::vector<ValueType> types;
+  std::vector<uint8_t> uns;
+  types.reserve(schema.ColumnCount());
+  uns.reserve(schema.ColumnCount());
+  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+    const Column& col = schema.GetColumn(i);
+    if (col.GetCollation() != 0) {
+      return false;
+    }
+    types.push_back(col.Type());
+    uns.push_back(col.IsUnsigned() ? 1 : 0);
+  }
+  return Initialize(types, uns);
+}
+
+bool TupleRowLayout::Initialize(std::span<const ValueType> types,
+                                std::span<const uint8_t> is_unsigned) {
+  types_.assign(types.begin(), types.end());
+  is_unsigned_.assign(types.size(), 0);
+  for (size_t i = 0; i < std::min(types.size(), is_unsigned.size()); ++i) {
+    is_unsigned_[i] = is_unsigned[i];
+  }
+  offsets_.assign(types.size(), 0);
+  has_varlen_ = false;
+  validity_bytes_ = AlignUp8((types.size() + 7U) / 8U);
+  size_t off = validity_bytes_;
+  for (size_t i = 0; i < types.size(); ++i) {
+    if (!IsSupportedType(types[i])) {
+      return false;
+    }
+    offsets_[i] = off;
+    switch (types[i]) {
+      case ValueType::kInt64:
+      case ValueType::kDate:
+      case ValueType::kDouble:
+        off += 8;
+        break;
+      case ValueType::kVarChar:
+      case ValueType::kBytes:
+        off += sizeof(StringSlice);
+        has_varlen_ = true;
+        break;
+      case ValueType::kNull:
+        break;
+      default:
+        return false;
+    }
+  }
+  row_width_ = std::max<size_t>(8, AlignUp8(off));
+  return true;
+}
+
+TupleDataCollection::TupleDataCollection(TupleRowLayout layout) {
+  Reset(std::move(layout));
+}
+
+void TupleDataCollection::Reset(TupleRowLayout layout) {
+  Clear();
+  layout_ = std::move(layout);
+  const size_t w = std::max<size_t>(8, layout_.RowWidth());
+  rows_per_block_ = std::max<size_t>(1, kBlockBytes / w);
+}
+
+void TupleDataCollection::Clear() {
+  blocks_.clear();
+  block_row_counts_.clear();
+  total_rows_ = 0;
+  memory_bytes_ = 0;
+  arena_.reset();
+  retained_arenas_.clear();
+}
+
+void TupleDataCollection::RetainArena(
+    const std::shared_ptr<const StringArena>& arena) {
+  if (!arena || arena.get() == arena_.get()) {
+    return;
+  }
+  for (const auto& existing : retained_arenas_) {
+    if (existing.get() == arena.get()) {
+      return;
+    }
+  }
+  retained_arenas_.push_back(arena);
+}
+
+uint8_t* TupleDataCollection::AllocateRows(size_t count, size_t* out_block_idx,
+                                           size_t* out_start_in_block) {
+  const size_t w = layout_.RowWidth();
+  if (!blocks_.empty()) {
+    const size_t bi = blocks_.size() - 1;
+    const size_t used = block_row_counts_[bi];
+    if (used + count <= rows_per_block_) {
+      *out_block_idx = bi;
+      *out_start_in_block = used;
+      block_row_counts_[bi] = used + count;
+      total_rows_ += count;
+      uint8_t* ptr = blocks_[bi].data() + used * w;
+      std::memset(ptr, 0, count * w);
+      return ptr;
+    }
+  }
+  const size_t cap_rows = std::max(rows_per_block_, count);
+  const size_t bytes = cap_rows * w;
+  blocks_.emplace_back(bytes, uint8_t{0});
+  block_row_counts_.push_back(count);
+  memory_bytes_ += bytes;
+  total_rows_ += count;
+  *out_block_idx = blocks_.size() - 1;
+  *out_start_in_block = 0;
+  return blocks_.back().data();
+}
+
+bool TupleDataCollection::AppendChunk(const DataChunk& chunk) {
+  const size_t n = chunk.Size();
+  if (n == 0) {
+    return true;
+  }
+  if (chunk.ColumnCount() != layout_.ColumnCount() ||
+      !TupleRowLayout::CanRepresent(chunk)) {
+    return false;
+  }
+  const size_t w = layout_.RowWidth();
+  const size_t ncols = layout_.ColumnCount();
+  const bool has_sel = chunk.HasSelection();
+  const uint32_t* sel = has_sel ? chunk.Selection().data() : nullptr;
+
+  size_t done = 0;
+  while (done < n) {
+    const size_t take = std::min(n - done, rows_per_block_);
+    size_t bi = 0, start = 0;
+    uint8_t* base = AllocateRows(take, &bi, &start);
+
+    for (size_t c = 0; c < ncols; ++c) {
+      const ColumnVector& col = chunk.ColumnAt(c);
+      const ValueType expected = layout_.TypeAt(c);
+      const size_t off = layout_.OffsetAt(c);
+      if (col.Type() == ValueType::kNull || expected == ValueType::kNull) {
+        for (size_t i = 0; i < take; ++i) {
+          TupleRowLayout::SetNullBit(base + i * w, c);
+        }
+        continue;
+      }
+      if (col.Type() != expected) {
+        return false;
+      }
+      const bool has_nulls = !col.NullBitmap().empty();
+      switch (expected) {
+        case ValueType::kInt64:
+        case ValueType::kDate: {
+          const int64_t* src = col.IntegerData().data();
+          for (size_t i = 0; i < take; ++i) {
+            const size_t r = has_sel ? sel[done + i] : (done + i);
+            uint8_t* row = base + i * w;
+            if (has_nulls && col.IsNull(r)) {
+              TupleRowLayout::SetNullBit(row, c);
+            } else {
+              std::memcpy(row + off, &src[r], sizeof(int64_t));
+            }
+          }
+          break;
+        }
+        case ValueType::kDouble: {
+          const double* src = col.DoubleData().data();
+          for (size_t i = 0; i < take; ++i) {
+            const size_t r = has_sel ? sel[done + i] : (done + i);
+            uint8_t* row = base + i * w;
+            if (has_nulls && col.IsNull(r)) {
+              TupleRowLayout::SetNullBit(row, c);
+            } else {
+              std::memcpy(row + off, &src[r], sizeof(double));
+            }
+          }
+          break;
+        }
+        case ValueType::kVarChar:
+        case ValueType::kBytes: {
+          for (size_t i = 0; i < take; ++i) {
+            const size_t r = has_sel ? sel[done + i] : (done + i);
+            uint8_t* row = base + i * w;
+            if (has_nulls && col.IsNull(r)) {
+              TupleRowLayout::SetNullBit(row, c);
+            } else {
+              const std::string_view sv = col.StringViewAt(r);
+              StringSlice sl;
+              if (sv.size() <= StringSlice::kInlineLimit) {
+                sl = StringSlice::MakeInline(sv);
+              } else {
+                if (!arena_) {
+                  arena_ = std::make_shared<StringArena>();
+                }
+                const char* ptr = arena_->Store(sv);
+                memory_bytes_ += sv.size();
+                sl = StringSlice::MakePointer(ptr,
+                                              static_cast<uint32_t>(sv.size()));
+              }
+              std::memcpy(row + off, &sl, sizeof(StringSlice));
+            }
+          }
+          break;
+        }
+        default:
+          return false;
+      }
+    }
+    done += take;
+  }
+  return true;
+}
+
+void TupleDataCollection::AdoptFrom(TupleDataCollection&& other) {
+  if (other.Empty()) {
+    return;
+  }
+  if (blocks_.empty()) {
+    blocks_ = std::move(other.blocks_);
+    block_row_counts_ = std::move(other.block_row_counts_);
+    total_rows_ = other.total_rows_;
+    memory_bytes_ = other.memory_bytes_;
+    arena_ = std::move(other.arena_);
+    retained_arenas_ = std::move(other.retained_arenas_);
+    other.Clear();
+    return;
+  }
+  blocks_.reserve(blocks_.size() + other.blocks_.size());
+  block_row_counts_.reserve(block_row_counts_.size() +
+                            other.block_row_counts_.size());
+  for (size_t i = 0; i < other.blocks_.size(); ++i) {
+    blocks_.push_back(std::move(other.blocks_[i]));
+    block_row_counts_.push_back(other.block_row_counts_[i]);
+  }
+  total_rows_ += other.total_rows_;
+  memory_bytes_ += other.memory_bytes_;
+  if (other.arena_) {
+    RetainArena(other.arena_);
+  }
+  for (const auto& a : other.retained_arenas_) {
+    RetainArena(a);
+  }
+  other.Clear();
+}
+
+void TupleDataCollection::BuildRowIndex(
+    std::vector<const uint8_t*>* out_ptrs) const {
+  out_ptrs->clear();
+  out_ptrs->reserve(total_rows_);
+  const size_t w = layout_.RowWidth();
+  for (size_t b = 0; b < blocks_.size(); ++b) {
+    const uint8_t* base = blocks_[b].data();
+    const size_t cnt = block_row_counts_[b];
+    for (size_t i = 0; i < cnt; ++i) {
+      out_ptrs->push_back(base + i * w);
+    }
+  }
+}
+
+void TupleDataCollection::ScatterBlockToChunk(size_t block_idx,
+                                              DataChunk* out) const {
+  const size_t cnt = block_row_counts_[block_idx];
+  if (cnt == 0) {
+    out->Reset();
+    return;
+  }
+  const size_t w = layout_.RowWidth();
+  const uint8_t* base = blocks_[block_idx].data();
+  std::vector<const uint8_t*> ptrs(cnt);
+  for (size_t i = 0; i < cnt; ++i) {
+    ptrs[i] = base + i * w;
+  }
+  GatherRowsToChunk(ptrs, out);
+}
+
+void TupleDataCollection::GatherRowsToChunk(
+    std::span<const uint8_t* const> row_ptrs, DataChunk* out) const {
+  const size_t n = row_ptrs.size();
+  if (n == 0) {
+    out->Reset();
+    return;
+  }
+  const size_t ncols = layout_.ColumnCount();
+  std::vector<ColumnVector> cols;
+  cols.reserve(ncols);
+  std::vector<uint8_t> nulls(n);
+
+  for (size_t c = 0; c < ncols; ++c) {
+    const ValueType vt = layout_.TypeAt(c);
+    const size_t off = layout_.OffsetAt(c);
+    ColumnVector col(vt, n);
+    if (vt == ValueType::kNull) {
+      col.AppendNullBatch(n);
+      cols.push_back(std::move(col));
+      continue;
+    }
+    bool any_null = false;
+    for (size_t i = 0; i < n; ++i) {
+      const bool is_null = TupleRowLayout::IsNullBit(row_ptrs[i], c);
+      nulls[i] = is_null ? 1 : 0;
+      any_null |= is_null;
+    }
+    const uint8_t* null_ptr = any_null ? nulls.data() : nullptr;
+    switch (vt) {
+      case ValueType::kInt64:
+      case ValueType::kDate: {
+        std::vector<int64_t> vals(n);
+        for (size_t i = 0; i < n; ++i) {
+          if (!any_null || nulls[i] == 0) {
+            std::memcpy(&vals[i], row_ptrs[i] + off, sizeof(int64_t));
+          }
+        }
+        col.AppendIntBatch(vt, layout_.IsUnsignedAt(c), vals.data(), null_ptr,
+                           n);
+        break;
+      }
+      case ValueType::kDouble: {
+        std::vector<double> vals(n);
+        for (size_t i = 0; i < n; ++i) {
+          if (!any_null || nulls[i] == 0) {
+            std::memcpy(&vals[i], row_ptrs[i] + off, sizeof(double));
+          }
+        }
+        col.AppendDoubleBatch(vals.data(), null_ptr, n);
+        break;
+      }
+      case ValueType::kVarChar: {
+        std::vector<std::string_view> views(n);
+        for (size_t i = 0; i < n; ++i) {
+          if (!any_null || nulls[i] == 0) {
+            StringSlice sl;
+            std::memcpy(&sl, row_ptrs[i] + off, sizeof(StringSlice));
+            views[i] = sl.View();
+          }
+        }
+        col.AppendStringViewBatch(views.data(), null_ptr, n);
+        break;
+      }
+      case ValueType::kBytes: {
+        for (size_t i = 0; i < n; ++i) {
+          if (any_null && nulls[i] != 0) {
+            col.Append(Value());
+          } else {
+            StringSlice sl;
+            std::memcpy(&sl, row_ptrs[i] + off, sizeof(StringSlice));
+            const std::string_view sv = sl.View();
+            col.Append(Value::Bytes(std::string(sv.data(), sv.size())));
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    cols.push_back(std::move(col));
+  }
+  out->AdoptColumns(std::move(cols), n, /*pos_source=*/nullptr,
+                    /*populate_zone_maps=*/false);
+}
+
+void HashTupleKeys(const DataChunk& chunk, std::span<const size_t> key_cols,
+                   uint64_t* out_hashes, uint8_t* out_has_null) {
+  const size_t n = chunk.Size();
+  const bool has_sel = chunk.HasSelection();
+  const uint32_t* sel = has_sel ? chunk.Selection().data() : nullptr;
+  std::fill_n(out_hashes, n, uint64_t{0});
+  if (out_has_null != nullptr) {
+    std::fill_n(out_has_null, n, uint8_t{0});
+  }
+  for (size_t ki = 0; ki < key_cols.size(); ++ki) {
+    const ColumnVector& col = chunk.ColumnAt(key_cols[ki]);
+    const ValueType vt = col.Type();
+    const bool has_nulls = !col.NullBitmap().empty();
+    const bool first = (ki == 0);
+    if (vt == ValueType::kNull) {
+      if (out_has_null != nullptr) {
+        std::fill_n(out_has_null, n, uint8_t{1});
+      }
+      for (size_t i = 0; i < n; ++i) {
+        out_hashes[i] =
+            first ? 0x9e3779b97f4a7c15ULL
+                  : HashCombine64(out_hashes[i], 0x9e3779b97f4a7c15ULL);
+      }
+      continue;
+    }
+    switch (vt) {
+      case ValueType::kInt64:
+      case ValueType::kDate: {
+        const int64_t* data = col.IntegerData().data();
+        for (size_t i = 0; i < n; ++i) {
+          const size_t r = has_sel ? sel[i] : i;
+          uint64_t h = 0;
+          if (has_nulls && col.IsNull(r)) {
+            if (out_has_null != nullptr) {
+              out_has_null[i] = 1;
+            }
+            h = 0x9e3779b97f4a7c15ULL;
+          } else {
+            h = SplitMix64(static_cast<uint64_t>(data[r]));
+          }
+          out_hashes[i] = first ? h : HashCombine64(out_hashes[i], h);
+        }
+        break;
+      }
+      case ValueType::kDouble: {
+        const double* data = col.DoubleData().data();
+        for (size_t i = 0; i < n; ++i) {
+          const size_t r = has_sel ? sel[i] : i;
+          uint64_t h = 0;
+          if (has_nulls && col.IsNull(r)) {
+            if (out_has_null != nullptr) {
+              out_has_null[i] = 1;
+            }
+            h = 0x9e3779b97f4a7c15ULL;
+          } else {
+            h = SplitMix64(CanonicalDoubleBits(data[r]));
+          }
+          out_hashes[i] = first ? h : HashCombine64(out_hashes[i], h);
+        }
+        break;
+      }
+      case ValueType::kVarChar:
+      case ValueType::kBytes: {
+        for (size_t i = 0; i < n; ++i) {
+          const size_t r = has_sel ? sel[i] : i;
+          uint64_t h = 0;
+          if (has_nulls && col.IsNull(r)) {
+            if (out_has_null != nullptr) {
+              out_has_null[i] = 1;
+            }
+            h = 0x9e3779b97f4a7c15ULL;
+          } else {
+            h = Fnv1a64(col.StringViewAt(r));
+          }
+          out_hashes[i] = first ? h : HashCombine64(out_hashes[i], h);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+}
+
+bool TupleRowKeysEqual(const TupleRowLayout& build_layout,
+                       const uint8_t* build_row, const DataChunk& probe,
+                       size_t probe_logical_row,
+                       std::span<const size_t> build_key_cols,
+                       std::span<const size_t> probe_key_cols,
+                       bool null_safe) noexcept {
+  const size_t pr = probe.MapRowIndex(probe_logical_row);
+  for (size_t k = 0; k < build_key_cols.size(); ++k) {
+    const size_t bc = build_key_cols[k];
+    const size_t pc = probe_key_cols[k];
+    const ColumnVector& pcol = probe.ColumnAt(pc);
+    const bool b_null = TupleRowLayout::IsNullBit(build_row, bc);
+    const bool p_null = (pcol.Type() == ValueType::kNull) ||
+                        (!pcol.NullBitmap().empty() && pcol.IsNull(pr));
+    if (b_null || p_null) {
+      if (!null_safe || b_null != p_null) {
+        return false;
+      }
+      continue;
+    }
+    const ValueType vt = build_layout.TypeAt(bc);
+    const size_t off = build_layout.OffsetAt(bc);
+    switch (vt) {
+      case ValueType::kInt64:
+      case ValueType::kDate: {
+        int64_t bv = 0;
+        std::memcpy(&bv, build_row + off, sizeof(int64_t));
+        if (bv != pcol.IntegerData()[pr]) {
+          return false;
+        }
+        break;
+      }
+      case ValueType::kDouble: {
+        double bv = 0.0;
+        std::memcpy(&bv, build_row + off, sizeof(double));
+        const double pv = pcol.DoubleData()[pr];
+        if (std::isnan(bv) || std::isnan(pv)) {
+          if (!null_safe || !std::isnan(bv) || !std::isnan(pv)) {
+            return false;
+          }
+        } else if (bv != pv) {
+          return false;
+        }
+        break;
+      }
+      case ValueType::kVarChar:
+      case ValueType::kBytes: {
+        StringSlice bs;
+        std::memcpy(&bs, build_row + off, sizeof(StringSlice));
+        if (pcol.HasDictCodes()) {
+          if (bs.View() != pcol.StringViewAt(pr)) {
+            return false;
+          }
+        } else {
+          if (!bs.Equals(pcol.StringSlices()[pr])) {
+            return false;
+          }
+        }
+        break;
+      }
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+size_t ComputeNormalizedKeyWidth(const TupleRowLayout& layout,
+                                 std::span<const RadixSortKeySpec> keys,
+                                 size_t str_prefix_len) noexcept {
+  size_t width = 0;
+  for (const auto& k : keys) {
+    if (k.col_idx >= layout.ColumnCount()) {
+      return 0;
+    }
+    switch (layout.TypeAt(k.col_idx)) {
+      case ValueType::kInt64:
+      case ValueType::kDate:
+      case ValueType::kDouble:
+        width += 1 + 8;  // 1B null tag + 8B big-endian payload
+        break;
+      case ValueType::kVarChar:
+      case ValueType::kBytes:
+        width += 1 + str_prefix_len;  // 1B null tag + fixed prefix
+        break;
+      case ValueType::kNull:
+        width += 1;
+        break;
+      default:
+        return 0;
+    }
+  }
+  return width;
+}
+
+void EncodeNormalizedSortKeys(const TupleRowLayout& layout,
+                              std::span<const uint8_t* const> row_ptrs,
+                              std::span<const RadixSortKeySpec> keys,
+                              size_t key_width, uint8_t* out_keys,
+                              size_t str_prefix_len) noexcept {
+  const size_t n = row_ptrs.size();
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t* row = row_ptrs[i];
+    uint8_t* dst = out_keys + i * key_width;
+    for (const auto& k : keys) {
+      const bool is_null = TupleRowLayout::IsNullBit(row, k.col_idx);
+      const uint8_t null_byte =
+          is_null ? (k.nulls_first ? uint8_t{0} : uint8_t{2}) : uint8_t{1};
+      *dst++ = null_byte;
+      const ValueType vt = layout.TypeAt(k.col_idx);
+      const size_t off = layout.OffsetAt(k.col_idx);
+      switch (vt) {
+        case ValueType::kInt64:
+        case ValueType::kDate: {
+          uint64_t u = 0;
+          if (!is_null) {
+            int64_t v = 0;
+            std::memcpy(&v, row + off, sizeof(int64_t));
+            u = layout.IsUnsignedAt(k.col_idx)
+                    ? static_cast<uint64_t>(v)
+                    : (static_cast<uint64_t>(v) ^ (uint64_t{1} << 63));
+            if (!k.ascending) {
+              u = ~u;
+            }
+          }
+          WriteBe64(dst, u);
+          dst += 8;
+          break;
+        }
+        case ValueType::kDouble: {
+          uint64_t u = 0;
+          if (!is_null) {
+            double d = 0.0;
+            std::memcpy(&d, row + off, sizeof(double));
+            u = DoubleToSortableU64(d);
+            if (!k.ascending) {
+              u = ~u;
+            }
+          }
+          WriteBe64(dst, u);
+          dst += 8;
+          break;
+        }
+        case ValueType::kVarChar:
+        case ValueType::kBytes: {
+          std::memset(dst, k.ascending ? 0 : 0xff, str_prefix_len);
+          if (!is_null) {
+            StringSlice sl;
+            std::memcpy(&sl, row + off, sizeof(StringSlice));
+            const std::string_view sv = sl.View();
+            const size_t copy_n = std::min(sv.size(), str_prefix_len);
+            if (k.ascending) {
+              std::memcpy(dst, sv.data(), copy_n);
+            } else {
+              for (size_t b = 0; b < copy_n; ++b) {
+                dst[b] = static_cast<uint8_t>(~static_cast<uint8_t>(sv[b]));
+              }
+            }
+          }
+          dst += str_prefix_len;
+          break;
+        }
+        case ValueType::kNull:
+          break;
+        default:
+          break;
+      }
+    }
+  }
+}
+
+void RadixSortRowIndices(const uint8_t* norm_keys, size_t count,
+                         size_t key_width, std::vector<uint32_t>* out_order) {
+  out_order->resize(count);
+  std::iota(out_order->begin(), out_order->end(), uint32_t{0});
+  if (count <= 1 || key_width == 0) {
+    return;
+  }
+  std::vector<uint32_t> tmp(count);
+  std::array<size_t, 256> counts{};
+  uint32_t* src = out_order->data();
+  uint32_t* dst = tmp.data();
+
+  for (size_t pass = key_width; pass-- > 0;) {
+    counts.fill(0);
+    for (size_t i = 0; i < count; ++i) {
+      ++counts[norm_keys[static_cast<size_t>(src[i]) * key_width + pass]];
+    }
+    // Skip pass if all keys share the exact same byte (common for null tags
+    // and high bytes of small integers).
+    size_t non_zero_buckets = 0;
+    size_t sum = 0;
+    for (size_t b = 0; b < 256; ++b) {
+      const size_t c = counts[b];
+      if (c > 0) {
+        ++non_zero_buckets;
+      }
+      counts[b] = sum;
+      sum += c;
+    }
+    if (non_zero_buckets <= 1) {
+      continue;
+    }
+    for (size_t i = 0; i < count; ++i) {
+      const uint32_t idx = src[i];
+      const uint8_t byte =
+          norm_keys[static_cast<size_t>(idx) * key_width + pass];
+      dst[counts[byte]++] = idx;
+    }
+    std::swap(src, dst);
+  }
+  if (src != out_order->data()) {
+    std::memcpy(out_order->data(), src, count * sizeof(uint32_t));
+  }
+}
+
+}  // namespace tinylamb::ooc
