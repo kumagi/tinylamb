@@ -525,7 +525,40 @@ bool IsKnownZeroRowPlan(  // NOLINT(misc-no-recursion)
   }
 }
 
+bool HasOpaqueExecutorPlan(  // NOLINT(misc-no-recursion)
+    const PlanBase* base, size_t depth = 0) noexcept {
+  if (base == nullptr || depth >= 64) {
+    return false;
+  }
+  if (const PlanBase* c = StreamingUnaryChild(base)) {
+    return HasOpaqueExecutorPlan(c, depth + 1);
+  }
+  if (const PlanBase* c = WholeChildBufferedInput(base)) {
+    return HasOpaqueExecutorPlan(c, depth + 1);
+  }
+  switch (base->NodeKind()) {
+    case PK::kOther:
+      return true;
+    case PK::kSetOperation:
+      return rg::any_of(As<SetOperationPlan>(base)->Children(),
+                        [depth](const Plan& ch) {
+                          return HasOpaqueExecutorPlan(ch.get(), depth + 1);
+                        });
+    case PK::kTopN:
+      return HasOpaqueExecutorPlan(As<TopNPlan>(base)->Child().get(),
+                                   depth + 1);
+    case PK::kDistinct:
+      return HasOpaqueExecutorPlan(As<DistinctPlan>(base)->Child().get(),
+                                   depth + 1);
+    default:
+      return false;
+  }
+}
+
 size_t FloorIfUnknown(size_t own, const PlanBase* child) noexcept {
+  if (HasOpaqueExecutorPlan(child)) {
+    return std::max(own, kUnknownCardinalityGrantFloor);
+  }
   return own == 0 && !IsKnownZeroRowPlan(child) ? kUnknownCardinalityGrantFloor
                                                 : own;
 }
@@ -548,15 +581,22 @@ size_t EstimatePlanMemoryBytes(  // NOLINT(misc-no-recursion)
     case PK::kTopN: {
       const auto* topn = As<TopNPlan>(base);
       const PlanBase* child = topn->Child().get();
+      const bool opaque_child = HasOpaqueExecutorPlan(child);
       const size_t child_rows = child != nullptr ? child->EmitRowCount() : 0;
       const size_t keep_cap = SaturatingAdd(topn->Limit(), topn->Offset());
       const size_t buffered =
-          topn->WithTies() ? child_rows : std::min(child_rows, keep_cap);
+          topn->WithTies()
+              ? child_rows
+              : (opaque_child ? keep_cap : std::min(child_rows, keep_cap));
       const size_t cols =
           (child != nullptr ? child : base)->GetSchema().ColumnCount();
       size_t own = EstimateRowSetMemoryBytes(buffered, cols);
       if (topn->WithTies()) {
         own = FloorIfUnknown(own, child);
+      } else if (opaque_child) {
+        // Opaque child executors (e.g. PreparedExecutorPlan) report dummy
+        // cardinality; give bounded TopN enough headroom for wide VARCHAR rows.
+        own = std::max<size_t>(own, size_t{4} << 20);
       }
       return SaturatingAdd(EstimatePlanMemoryBytes(child, depth + 1), own);
     }
@@ -3596,10 +3636,18 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
   PushStage(&graph, "Output", std::move(stream.source),
             std::move(stream.operators), nullptr);
   graph.output_schema = std::move(stream.schema);
-  const size_t extra_est =
+  size_t extra_est =
       (options.apply_post_distinct || !options.post_sort_keys.empty())
           ? EstimateStreamMemoryBytes(plan.get())
           : 0;
+  if ((options.apply_post_distinct || !options.post_sort_keys.empty()) &&
+      HasOpaqueExecutorPlan(plan.get())) {
+    const size_t opaque_floor =
+        (!options.apply_post_distinct && options.post_limit.has_value())
+            ? size_t{4} << 20
+            : kUnknownCardinalityGrantFloor;
+    extra_est = std::max(extra_est, opaque_floor);
+  }
   FinalizeGraphPasses(plan, &graph, extra_est, size_t{64} << 10,
                       /*force_blocking_grant=*/false);
   graph.shared_cte_states.clear();

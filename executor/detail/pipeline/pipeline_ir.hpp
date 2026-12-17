@@ -528,6 +528,7 @@ class PipelineExecutor final : public ExecutorBase {
   size_t root_prefetch_row_{0};
   bool initialized_{false};
   bool root_exhausted_{false};
+  bool grant_released_{false};
   DataChunk root_batch_scratch_;
   DataChunk scratch_chunk_;
   mutable std::mutex stage_meta_mu_;

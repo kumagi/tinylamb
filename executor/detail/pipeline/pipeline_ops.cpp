@@ -3829,8 +3829,20 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
         std::make_shared<Projection>(expressions_, input_schema_, nullptr);
     if (BytecodeEnabled() && explain_proj->CseUseCounts().empty()) {
       compiled->bytecodes.reserve(expressions_.size());
+      compiled->item_direct_slots.reserve(expressions_.size());
       bool all_ok = !expressions_.empty();
       for (const NamedExpression& named : expressions_) {
+        int slot = -1;
+        if (named.expression != nullptr &&
+            named.expression->Type() == TypeTag::kColumnValue) {
+          slot = input_schema_.Offset(
+              named.expression->AsColumnValue().GetColumnName());
+        }
+        compiled->item_direct_slots.push_back(slot);
+        if (slot >= 0) {
+          compiled->bytecodes.emplace_back(std::nullopt);
+          continue;
+        }
         std::optional<BytecodeProgram> bc =
             BytecodeCompiler::Compile(named.expression, input_schema_);
         if (!bc.has_value()) {
@@ -3884,11 +3896,18 @@ Status ProjectOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
     return Status::kSuccess;
   }
   if (compiled_->all_bytecode_direct && !input.HasSelection() &&
-      input.Size() < JitDefaultThresholdRows()) {
+      input.HasLayout(input_schema_)) {
     RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     std::vector<ColumnVector> cols;
     cols.reserve(compiled_->bytecodes.size());
-    for (const std::optional<BytecodeProgram>& program : compiled_->bytecodes) {
+    for (size_t i = 0; i < compiled_->bytecodes.size(); ++i) {
+      if (i < compiled_->item_direct_slots.size() &&
+          compiled_->item_direct_slots[i] >= 0) {
+        cols.push_back(input.ColumnAt(
+            static_cast<size_t>(compiled_->item_direct_slots[i])));
+        continue;
+      }
+      const std::optional<BytecodeProgram>& program = compiled_->bytecodes[i];
       if (!program.has_value()) {
         return StatusError(StatusCode::kRuntimeError,
                            "missing bytecode program in projection");

@@ -64,10 +64,9 @@ bool IsTransferableKeyType(const Column& col) noexcept {
   if (col.IsUnsigned() || col.IsInterval()) {
     return false;
   }
-  if (col.Type() == ValueType::kVarChar) {
-    return CollationOf(col.GetCollation()) != Collation::kCaseInsensitive &&
-           col.GetTextDomain() != TextDomain::kTimestamp;
-  }
+  // Standalone OocTransferFilterBuildSink folds VarChar keys via
+  // FoldCaseForCollation while DrainStringSetsToFilter builds a case-sensitive
+  // filter, which would reject any probe value containing uppercase characters.
   return col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate;
 }
 

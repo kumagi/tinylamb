@@ -550,6 +550,7 @@ class ProjectOp final : public PipelineOperator {
     bool is_direct{false};
     bool has_query{false};
     std::vector<size_t> direct_cols;
+    std::vector<int> item_direct_slots;
     std::vector<std::optional<BytecodeProgram>> bytecodes;
     bool all_bytecode_direct{false};
     std::shared_ptr<const Projection> explain_projection;

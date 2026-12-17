@@ -1352,6 +1352,12 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
           }
         }
         completed_metrics_ = ctx_->Snapshot();
+        if (root_exhausted_ &&
+            root_prefetch_idx_ >= root_prefetch_chunks_.size() &&
+            !grant_released_) {
+          ctx_->grant.ReleaseGrant();
+          grant_released_ = true;
+        }
         produced = destination->Size();
         return Status::kSuccess;
       },
@@ -1366,6 +1372,10 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
     root_exhausted_ = true;
     if (ctx_ != nullptr) {
       completed_metrics_ = ctx_->Snapshot();
+      if (!grant_released_) {
+        ctx_->grant.ReleaseGrant();
+        grant_released_ = true;
+      }
     }
     FailWith(batch_st);
     return 0;
@@ -1405,7 +1415,7 @@ std::string PipelineExecutor::ExplainPipeline() const {
 }
 
 PipelineExecutionMetrics PipelineExecutor::Metrics() const {
-  if (ctx_ != nullptr) {
+  if (ctx_ != nullptr && !grant_released_) {
     return ctx_->Snapshot();
   }
   return completed_metrics_;

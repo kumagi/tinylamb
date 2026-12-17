@@ -854,6 +854,57 @@ TEST_F(RptEndToEndSqlTest, OuterSemiAntiAndNullSafeInMultiTableQueries) {
       "WHERE d2.flag = 1");
 }
 
+TEST_F(RptEndToEndSqlTest,
+       SelfJoinMixedCaseVarcharDisjunctionMatchesDisabledRpt) {
+  {
+    TransactionContext setup = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, cd,
+        database_->CreateTable(
+            setup, Schema("cd", {Column("sk", ValueType::kInt64),
+                                 Column("marital", ValueType::kVarChar),
+                                 Column("edu", ValueType::kVarChar)})));
+    const char* maritals[] = {"M", "S", "W", "D", "U"};
+    const char* edus[] = {"Advanced Degree", "College", "2 yr Degree",
+                          "Primary", "Unknown"};
+    for (int64_t i = 0; i < 500; ++i) {
+      ASSERT_SUCCESS(
+          cd.Insert(setup.txn_,
+                    Row({Value(i), Value(maritals[i % 5]), Value(edus[i % 5])}))
+              .GetStatus());
+    }
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, wr,
+        database_->CreateTable(
+            setup, Schema("wr", {Column("ref_sk", ValueType::kInt64),
+                                 Column("ret_sk", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 2000; ++i) {
+      ASSERT_SUCCESS(
+          wr.Insert(setup.txn_, Row({Value(i % 500), Value((i + 5) % 500)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+    std::vector<Row> analyzed;
+    ASSERT_SUCCESS(Run("ANALYZE", &analyzed));
+  }
+
+  const std::vector<Row> rows = RunAndAssertMatchesDisabledRpt(
+      "SELECT COUNT(*) "
+      "FROM wr, cd AS cd1, cd AS cd2 "
+      "WHERE cd1.sk = wr.ref_sk "
+      "  AND cd2.sk = wr.ret_sk "
+      "  AND ("
+      "    (cd1.marital = 'M' AND cd1.marital = cd2.marital "
+      "     AND cd1.edu = 'Advanced Degree' AND cd1.edu = cd2.edu) "
+      "    OR (cd1.marital = 'S' AND cd1.marital = cd2.marital "
+      "        AND cd1.edu = 'College' AND cd1.edu = cd2.edu) "
+      "    OR (cd1.marital = 'W' AND cd1.marital = cd2.marital "
+      "        AND cd1.edu = '2 yr Degree' AND cd1.edu = cd2.edu)"
+      "  )");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_GT(rows[0][0].value.int_value, 0);
+}
+
 TEST_F(RptTransferPassTest,
        BoundaryMergeJoinRecursesAndSpecialTextKeysAreExcluded) {
   Plan fact_scan = std::make_shared<FullScanPlan>(
