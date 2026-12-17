@@ -6,6 +6,32 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-18 — Post-`RelationalExecutor` Deletion Stabilization & General Bottleneck Fixes (`fe5260d1`)
+
+- **Host & build**: AMD Ryzen 9 9950X3D (32 CPUs, 121.12 GiB RAM); Clang `RelWithDebInfo`, Ninja + mold, DuckDB `2.0.1` reference.
+- **Changes verified (`671d1e9b`, `6b9b3a69`, `f12dc66c`, `fe5260d1`)**:
+  - Excluded `kVarChar` from standalone RPT transfer (`plan/rpt_transfer_pass.cpp`) where case-folding build keys mismatched case-sensitive filter probes (fixing TPC-DS Q85 `0 -> 6` exact rows).
+  - Released `QueryMemoryGrant` immediately on `PipelineExecutor::NextBatch` drain and floored unknown-cardinality grants over opaque `PK::kOther` children (`executor/detail/pipeline/pipeline_ir.*`, `executor/pipeline_lowering.cpp`), eliminating Q22's spurious spill (`5.9 MiB -> 0 B`, `4,151 ms -> 1,556 ms`, `2.67×`).
+  - Removed the inverted `input.Size() < JitDefaultThresholdRows()` gate in `ProjectOp::Process` and added zero-copy passthrough slots for direct columns in mixed projections (`executor/detail/pipeline/pipeline_ops.*`).
+  - Floored `EnsureOrderedInput` sort cost at `1000` rows for unknown/sub-1 cardinality estimates in `MergeJoinAlternative` (`plan/implementation_rules.cpp`), preventing `MergeJoin(BufferedSort, BufferedSort)` from beating `PartitionedHashJoin` on unstatted tables.
+  - Generalized `DecorrelateCorrelatedSumComparisons` (`query/join_reduction.cpp`) to resolve visible non-recursive CTEs and arithmetic wrappers (TPC-DS Q1 `>30,000 ms -> 176.6 ms`, Q30 `1,966 ms -> 63.8 ms`, Q81 `3,782 ms -> 133.5 ms`) and guarded `DecorrelateDisjunctiveExistsOne` against ungrouped aggregates.
+  - Fixed `table/tlcs_file.cpp` zeroing `m->for_base` when `Enc::kZstdNumeric` compressed FOR-packed integer offsets (fixing 20 TLCS-compacted TPC-DS mismatches -> `99/99` exact multiset match), guarded `ParallelTableScanSource::RejectedByIntegerMembership` on block-lazy stores, and made `FlatIntSet::Insert` lock-free in hash mode via 3-state CAS.
+- **A/B Benchmark Results (8 threads, warmup=1, repeats=3)**:
+  - **TPC-DS SF=1 (99 queries vs DuckDB `2.0.1`, `sum_median_ms = 950.8 ms`)**:
+    - Uncompacted baseline (`38572823`): `97/99` matched (Q1 >30s timeout, Q85 mismatch), sum `51,787 ms` (97q; `>81.8 s` incl. Q1), geomean `7.33×`.
+    - Uncompacted after (`6b9b3a69`): **`99/99` exact multiset match**, sum `44,500 ms`, geomean `6.49×`.
+    - TLCS-compacted after (`f12dc66c`): **`99/99` exact multiset match** (0 failures, 0 timeouts), sum **`14,694 ms`** (`3.03×` faster than uncompacted, `>5.5×` faster than baseline), geomean **`5.66×`**.
+  - **BigBench SF=5 (`analytics_bench.py`, B1–B5, 8T vs DuckDB `2.0.1` `71.1 ms` total)**:
+    - Baseline (`38572823`): `1,955.3 ms` total (`B1=49.0`, `B2=866.0`, `B3=469.3`, `B4=3.9`, `B5=567.1 ms`).
+    - After (`f12dc66c`): **`380.3 ms` total (`5.14×` faster, `5/5` exact match)** — `B1=48.0 ms` (`1.11×` vs DuckDB), `B2=251.7 ms` (`3.44×` faster), `B3=73.9 ms` (`6.35×` faster), `B4=3.1 ms` (`1.94×` vs DuckDB), `B5=3.5 ms` (**`162×` faster**, `1.46×` vs DuckDB `2.4 ms`).
+  - **`scripts/roadmap_bench.py` (`sql_micro` 100k rows & `ooc_sql` 512M/1G)**: flat / slight improvement (`0.99×–1.01×` geomean across 1T–32T, `3/3` OOC SQL OK with `0 B` spill, `136.2 MiB` peak RSS).
+- **Governance & test verification**:
+  - `scripts/check_layering.py`: `13` upward edges (all allowlisted).
+  - `scripts/check_ooc_invariants.py --strict-stale`: `10` allowlisted occurrences across 6 entries.
+  - `scripts/check_perf_antipatterns.py --strict-stale`: `20` allowlisted across 11 entries (`raw_thread=20`).
+  - `scripts/check_code_budget.py --strict-stale`: `1` frozen file (`738/738` lines).
+  - `scripts/check_tlaplus.py`: `15` modules, `79` configs.
+
 ## 2026-12-13 — Roadmap Phase 0–3 Overhaul (`roadmap-p0-p3`, `phase3-complete`)
 
 - **Host & build**: 48-CPU Xeon @ 2.60 GHz, 117.91 GiB RAM; Clang 19.1.7, `RelWithDebInfo`, `-march=native -fno-omit-frame-pointer`, jemalloc, Zstandard, LLVM 19.1.7 ORC JIT.
