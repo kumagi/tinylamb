@@ -10,6 +10,7 @@
 
 #include "common/container_util.hpp"
 #include "common/hash.hpp"
+#include "common/parallel_work.hpp"
 
 namespace tinylamb::ooc {
 
@@ -361,7 +362,8 @@ void TupleDataCollection::GatherRowsToChunk(
     }
     bool any_null = false;
     for (size_t i = 0; i < n; ++i) {
-      const bool is_null = TupleRowLayout::IsNullBit(row_ptrs[i], c);
+      const bool is_null =
+          row_ptrs[i] == nullptr || TupleRowLayout::IsNullBit(row_ptrs[i], c);
       nulls[i] = is_null ? 1 : 0;
       any_null |= is_null;
     }
@@ -686,37 +688,81 @@ void RadixSortRowIndices(const uint8_t* norm_keys, size_t count,
     return;
   }
   std::vector<uint32_t> tmp(count);
-  std::array<size_t, 256> counts{};
   uint32_t* src = out_order->data();
   uint32_t* dst = tmp.data();
 
-  for (size_t pass = key_width; pass-- > 0;) {
-    counts.fill(0);
-    for (size_t i = 0; i < count; ++i) {
-      ++counts[norm_keys[static_cast<size_t>(src[i]) * key_width + pass]];
-    }
-    // Skip pass if all keys share the exact same byte (common for null tags
-    // and high bytes of small integers).
-    size_t non_zero_buckets = 0;
-    size_t sum = 0;
-    for (size_t b = 0; b < 256; ++b) {
-      const size_t c = counts[b];
-      if (c > 0) {
-        ++non_zero_buckets;
+  const size_t workers =
+      count >= 32768 ? ParallelWorkerCount(count / 8192) : size_t{1};
+  if (workers <= 1) {
+    std::array<size_t, 256> counts{};
+    for (size_t pass = key_width; pass-- > 0;) {
+      counts.fill(0);
+      for (size_t i = 0; i < count; ++i) {
+        ++counts[norm_keys[static_cast<size_t>(src[i]) * key_width + pass]];
       }
-      counts[b] = sum;
-      sum += c;
+      size_t non_zero_buckets = 0;
+      size_t sum = 0;
+      for (size_t b = 0; b < 256; ++b) {
+        const size_t c = counts[b];
+        if (c > 0) {
+          ++non_zero_buckets;
+        }
+        counts[b] = sum;
+        sum += c;
+      }
+      if (non_zero_buckets <= 1) {
+        continue;
+      }
+      for (size_t i = 0; i < count; ++i) {
+        const uint32_t idx = src[i];
+        const uint8_t byte =
+            norm_keys[static_cast<size_t>(idx) * key_width + pass];
+        dst[counts[byte]++] = idx;
+      }
+      std::swap(src, dst);
     }
-    if (non_zero_buckets <= 1) {
-      continue;
+  } else {
+    std::vector<std::array<size_t, 256>> worker_counts(workers);
+    for (size_t pass = key_width; pass-- > 0;) {
+      RunParallelTasks(workers, [&](size_t t) {
+        auto& local = worker_counts[t];
+        local.fill(0);
+        const size_t start = (t * count) / workers;
+        const size_t end = ((t + 1) * count) / workers;
+        for (size_t i = start; i < end; ++i) {
+          ++local[norm_keys[static_cast<size_t>(src[i]) * key_width + pass]];
+        }
+      });
+      size_t non_zero_buckets = 0;
+      size_t sum = 0;
+      for (size_t b = 0; b < 256; ++b) {
+        size_t bucket_total = 0;
+        for (size_t t = 0; t < workers; ++t) {
+          const size_t c = worker_counts[t][b];
+          worker_counts[t][b] = sum;
+          sum += c;
+          bucket_total += c;
+        }
+        if (bucket_total > 0) {
+          ++non_zero_buckets;
+        }
+      }
+      if (non_zero_buckets <= 1) {
+        continue;
+      }
+      RunParallelTasks(workers, [&](size_t t) {
+        auto& offsets = worker_counts[t];
+        const size_t start = (t * count) / workers;
+        const size_t end = ((t + 1) * count) / workers;
+        for (size_t i = start; i < end; ++i) {
+          const uint32_t idx = src[i];
+          const uint8_t byte =
+              norm_keys[static_cast<size_t>(idx) * key_width + pass];
+          dst[offsets[byte]++] = idx;
+        }
+      });
+      std::swap(src, dst);
     }
-    for (size_t i = 0; i < count; ++i) {
-      const uint32_t idx = src[i];
-      const uint8_t byte =
-          norm_keys[static_cast<size_t>(idx) * key_width + pass];
-      dst[counts[byte]++] = idx;
-    }
-    std::swap(src, dst);
   }
   if (src != out_order->data()) {
     std::memcpy(out_order->data(), src, count * sizeof(uint32_t));

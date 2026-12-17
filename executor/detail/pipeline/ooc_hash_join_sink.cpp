@@ -586,8 +586,11 @@ void TryBuildTupleJoinIndex(OocHashJoinContext& jc) {
       !spec.build_left &&
       (spec.kind == JoinKind::kAnti ||
        (spec.kind == JoinKind::kNullAwareAnti && !jc.build_has_null_key));
+  const bool is_probe_outer =
+      (spec.kind == JoinKind::kLeftOuter && !spec.build_left) ||
+      (spec.kind == JoinKind::kRightOuter && spec.build_left);
   if (spec.kind != JoinKind::kInner && spec.kind != JoinKind::kSemi &&
-      !is_anti) {
+      !is_anti && !is_probe_outer) {
     return;
   }
   const auto& bcols = BuildCols(spec);
@@ -736,6 +739,9 @@ void ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
       !jc.spec.build_left &&
       (kind == JoinKind::kAnti ||
        (kind == JoinKind::kNullAwareAnti && !jc.build_has_null_key));
+  const bool is_probe_outer =
+      (kind == JoinKind::kLeftOuter && !jc.spec.build_left) ||
+      (kind == JoinKind::kRightOuter && jc.spec.build_left);
 
   std::vector<uint64_t> hashes(n);
   std::vector<uint8_t> has_null(n);
@@ -762,6 +768,9 @@ void ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
           psel->push_back(static_cast<uint32_t>(r));
           ++matched_count;
         }
+      } else if (is_probe_outer) {
+        psel->push_back(static_cast<uint32_t>(r));
+        bptrs_out->push_back(nullptr);
       }
       ++r;
       cur_entry = kTupleNil;
@@ -769,7 +778,8 @@ void ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
     }
     const uint64_t h = hashes[r];
     const uint16_t salt = static_cast<uint16_t>(h >> 48);
-    if (cur_entry == kTupleNil) {
+    const bool resumed = (cur_entry != kTupleNil);
+    if (!resumed) {
       cur_entry = jc.tuple_ht_heads[static_cast<size_t>(h) & mask];
     }
     if (is_semi || is_anti) {
@@ -792,7 +802,8 @@ void ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
       cur_entry = kTupleNil;
       continue;
     }
-    // Inner join: emit all matching build tuples up to `cap`.
+    // Inner / probe-outer join: emit all matching build tuples up to `cap`.
+    bool matched = resumed;
     while (cur_entry != kTupleNil && psel->size() < cap) {
       if (jc.tuple_ht_salt[cur_entry] == salt &&
           ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[cur_entry],
@@ -801,10 +812,15 @@ void ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
         psel->push_back(static_cast<uint32_t>(r));
         bptrs_out->push_back(jc.build_tuple_ptrs[cur_entry]);
         ++matched_count;
+        matched = true;
       }
       cur_entry = jc.tuple_ht_next[cur_entry];
     }
     if (cur_entry == kTupleNil) {
+      if (is_probe_outer && !matched) {
+        psel->push_back(static_cast<uint32_t>(r));
+        bptrs_out->push_back(nullptr);
+      }
       ++r;
     }
   }

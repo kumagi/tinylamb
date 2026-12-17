@@ -2490,7 +2490,7 @@ struct OocGroupAggSink::CompactState {
     has_varchar_key = false;
     std::vector<uint32_t>().swap(dense_gids);
     std::vector<int64_t>().swap(keys);
-    std::vector<uint8_t>().swap(key_nulls);
+    std::vector<uint16_t>().swap(key_nulls);
     std::vector<uint64_t>().swap(key_hashes);
     std::vector<CompactAggSlot>().swap(slots);
     std::vector<uint8_t>().swap(slot_meta);
@@ -2520,7 +2520,7 @@ struct OocGroupAggSink::CompactState {
     return true;
   }
 
-  [[nodiscard]] uint32_t DenseFind(int64_t key, uint8_t null_mask,
+  [[nodiscard]] uint32_t DenseFind(int64_t key, uint16_t null_mask,
                                    bool* in_domain) const noexcept {
     if (null_mask != 0U) {
       *in_domain = true;
@@ -2538,7 +2538,7 @@ struct OocGroupAggSink::CompactState {
     return kEmptyBucket;
   }
 
-  uint32_t DenseInsertInDomain(int64_t key, uint8_t null_mask) {
+  uint32_t DenseInsertInDomain(int64_t key, uint16_t null_mask) {
     const auto gid = static_cast<uint32_t>(num_groups++);
     keys.push_back(key);
     key_nulls.push_back(null_mask);
@@ -2577,7 +2577,7 @@ struct OocGroupAggSink::CompactState {
     return cap;
   }
 
-  [[nodiscard]] static uint64_t MixKey(const int64_t* kvals, uint8_t null_mask,
+  [[nodiscard]] static uint64_t MixKey(const int64_t* kvals, uint16_t null_mask,
                                        size_t ng) noexcept {
     uint64_t h = 0x9e3779b97f4a7c15ULL ^ null_mask;
     for (size_t i = 0; i < ng; ++i) {
@@ -2588,7 +2588,7 @@ struct OocGroupAggSink::CompactState {
   }
 
   [[nodiscard]] static uint64_t MixKeyWithStrings(
-      const int64_t* kvals, const std::string_view* strs, uint8_t null_mask,
+      const int64_t* kvals, const std::string_view* strs, uint16_t null_mask,
       size_t ng, const ValueType* ktypes) noexcept {
     uint64_t h = 0x9e3779b97f4a7c15ULL ^ null_mask;
     for (size_t i = 0; i < ng; ++i) {
@@ -2606,7 +2606,7 @@ struct OocGroupAggSink::CompactState {
 
   [[nodiscard]] uint64_t MixStoredKey(size_t gid) const noexcept {
     const int64_t* kv = &keys[gid * ng];
-    const uint8_t nm = key_nulls[gid];
+    const uint16_t nm = key_nulls[gid];
     if (!has_varchar_key) {
       return MixKey(kv, nm, ng);
     }
@@ -2659,7 +2659,7 @@ struct OocGroupAggSink::CompactState {
   }
 
   [[nodiscard]] size_t ProbeBucketIndex(
-      const int64_t* kvals, uint8_t null_mask, uint64_t hash,
+      const int64_t* kvals, uint16_t null_mask, uint64_t hash,
       const std::string_view* strs = nullptr) const noexcept {
     const size_t mask = buckets.size() - 1;
     size_t idx = static_cast<size_t>(hash) & mask;
@@ -2672,7 +2672,7 @@ struct OocGroupAggSink::CompactState {
   }
 
   [[nodiscard]] uint32_t FindWithHash(
-      const int64_t* kvals, uint8_t null_mask, uint64_t hash,
+      const int64_t* kvals, uint16_t null_mask, uint64_t hash,
       const std::string_view* strs = nullptr) const noexcept {
     if (buckets.empty()) {
       return kEmptyBucket;
@@ -2681,7 +2681,7 @@ struct OocGroupAggSink::CompactState {
   }
 
   [[nodiscard]] uint32_t Find(
-      const int64_t* kvals, uint8_t null_mask,
+      const int64_t* kvals, uint16_t null_mask,
       const std::string_view* strs = nullptr) const noexcept {
     if (dense_active && ng == 1) {
       bool unused_in_domain = false;
@@ -2706,7 +2706,7 @@ struct OocGroupAggSink::CompactState {
   }
 
   [[nodiscard]] bool KeysMatch(
-      uint32_t gid, const int64_t* kvals, uint8_t null_mask,
+      uint32_t gid, const int64_t* kvals, uint16_t null_mask,
       const std::string_view* strs = nullptr) const noexcept {
     if (key_nulls[gid] != null_mask) {
       return false;
@@ -2747,7 +2747,7 @@ struct OocGroupAggSink::CompactState {
     return true;
   }
 
-  uint32_t FindOrInsertWithHash(const int64_t* kvals, uint8_t null_mask,
+  uint32_t FindOrInsertWithHash(const int64_t* kvals, uint16_t null_mask,
                                 uint64_t hash, bool* inserted,
                                 const std::string_view* strs = nullptr) {
     if ((num_groups + 1) * 10 >= buckets.size() * 7) {
@@ -2776,7 +2776,8 @@ struct OocGroupAggSink::CompactState {
     return gid;
   }
 
-  uint32_t FindOrInsert(const int64_t* kvals, uint8_t null_mask, bool* inserted,
+  uint32_t FindOrInsert(const int64_t* kvals, uint16_t null_mask,
+                        bool* inserted,
                         const std::string_view* strs = nullptr) {
     if (dense_active && ng == 1) {
       bool in_domain = false;
@@ -2972,7 +2973,7 @@ struct OocGroupAggSink::CompactState {
     }
   }
 
-  static constexpr size_t kMaxCompactKeys = 8;
+  static constexpr size_t kMaxCompactKeys = 16;
 
   void ExtractOtherStrings(
       const CompactState& other, size_t src_gid,
@@ -2981,7 +2982,7 @@ struct OocGroupAggSink::CompactState {
       return;
     }
     const int64_t* kv = &other.keys[src_gid * ng];
-    const uint8_t nm = other.key_nulls[src_gid];
+    const uint16_t nm = other.key_nulls[src_gid];
     for (size_t k = 0; k < ng; ++k) {
       if ((nm & (1U << k)) == 0U && other.key_types[k] == VT::kVarChar &&
           !IsInlineString(kv[k])) {
@@ -3215,7 +3216,7 @@ struct OocGroupAggSink::CompactState {
         }
         if (key_types[k] == VT::kDouble) {
           bool any_valid = false;
-          const auto mask = static_cast<uint8_t>(1U << k);
+          const auto mask = static_cast<uint16_t>(1U << k);
           for (size_t i = 0; i < count; ++i) {
             const size_t g = gids[base + i];
             const bool is_null = (key_nulls[g] & mask) != 0U;
@@ -3232,7 +3233,7 @@ struct OocGroupAggSink::CompactState {
           continue;
         }
         bool any_valid = false;
-        const auto mask = static_cast<uint8_t>(1U << k);
+        const auto mask = static_cast<uint16_t>(1U << k);
         for (size_t i = 0; i < count; ++i) {
           const size_t g = gids[base + i];
           const bool is_null = (key_nulls[g] & mask) != 0U;
@@ -3430,7 +3431,7 @@ struct OocGroupAggSink::CompactState {
     for (const TopKHintKey& tk : topk.keys) {
       const size_t s = tk.agg_output_slot;
       if (s < ng) {
-        const auto mask = static_cast<uint8_t>(1U << s);
+        const auto mask = static_cast<uint16_t>(1U << s);
         const bool a_null = (key_nulls[ga] & mask) != 0U;
         const bool b_null = (key_nulls[gb] & mask) != 0U;
         if (a_null || b_null) {
@@ -3619,7 +3620,7 @@ struct OocGroupAggSink::CompactState {
   uint32_t dense_null_gid{kEmptyBucket};
   std::vector<uint32_t> dense_gids;
   std::vector<int64_t> keys;
-  std::vector<uint8_t> key_nulls;
+  std::vector<uint16_t> key_nulls;
   std::vector<uint64_t> key_hashes;
   std::vector<CompactAggSlot> slots;
   std::vector<uint8_t> slot_meta;
@@ -5248,7 +5249,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           input_has_sel ? static_cast<size_t>(compact_phys_rows_[i]) : lr;
       const bool isn = hn && kc->IsNull(pr);
       const int64_t kv = isn ? 0 : kp[pr];
-      const uint8_t nm = isn ? uint8_t{1} : uint8_t{0};
+      const uint16_t nm = isn ? uint16_t{1} : uint16_t{0};
       compact_hashes_[i] = CompactState::MixKey(&kv, nm, 1);
     }
   }
@@ -5262,7 +5263,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     const size_t phys_r = input_has_sel
                               ? static_cast<size_t>(compact_phys_rows_[idx])
                               : logical_r;
-    uint8_t null_mask = 0;
+    uint16_t null_mask = 0;
     size_t extra_str_bytes = 0;
     if (!use_varchar_keys) {
       if (ng == 1) {
@@ -5287,7 +5288,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           const bool is_null = key_all_null[k] || (key_has_nulls[k] &&
                                                    key_cols[k]->IsNull(phys_r));
           if (is_null) {
-            null_mask |= static_cast<uint8_t>(1U << k);
+            null_mask |= static_cast<uint16_t>(1U << k);
             kvals[k] = 0;
           } else if (key_dbl_ptrs[k] != nullptr) {
             kvals[k] =
@@ -5302,7 +5303,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         const bool is_null = key_all_null[k] ||
                              (key_has_nulls[k] && key_cols[k]->IsNull(phys_r));
         if (is_null) {
-          null_mask |= static_cast<uint8_t>(1U << k);
+          null_mask |= static_cast<uint16_t>(1U << k);
           kvals[k] = 0;
         } else if (key_dict_codes[k] != nullptr) {
           const uint8_t code = key_dict_codes[k][phys_r];
