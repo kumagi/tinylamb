@@ -7980,34 +7980,54 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         candidate.SetSources(std::move(rw_srcs));
       }
     }
-    // Check if any remaining CTE reference in HAVING is a pure uncorrelated
-    // scalar aggregate subquery (e.g. `HAVING SUM(x) > (SELECT AVG(x) FROM
-    // cte)`).
-    auto has_only_foldable_cte_having = [&]() -> bool {
-      if (!candidate.Having() ||
-          !expr_uses_cte(expr_uses_cte, candidate.Having())) {
-        return false;
+    // Check if any remaining CTE reference in HAVING (top-level or inside
+    // derived FROM / UNION ALL branches) is a pure uncorrelated scalar
+    // subquery (e.g. `HAVING SUM(x) > (SELECT AVG(x) FROM cte)`).
+    auto stmt_non_having_uses_cte = [&](auto&& self,
+                                        const SelStmt& st) -> bool {
+      if (expr_uses_cte(expr_uses_cte, st.WhereClause()) ||
+          expr_uses_cte(expr_uses_cte, st.Qualify())) {
+        return true;
       }
-      if (expr_uses_cte(expr_uses_cte, candidate.WhereClause()) ||
-          expr_uses_cte(expr_uses_cte, candidate.Qualify())) {
-        return false;
-      }
-      for (const NamedExpr& ne : candidate.SelectList()) {
+      for (const NamedExpr& ne : st.SelectList()) {
         if (expr_uses_cte(expr_uses_cte, ne.expression)) {
-          return false;
+          return true;
         }
       }
-      for (const SelSrc& s : candidate.Sources()) {
+      for (const SelSrc& s : st.Sources()) {
         if (expr_uses_cte(expr_uses_cte, s.join_condition) ||
             expr_uses_cte(expr_uses_cte, s.unnest) ||
-            (s.query && stmt_expr_uses_cte(stmt_expr_uses_cte, *s.query))) {
-          return false;
+            (s.query && self(self, *s.query))) {
+          return true;
         }
       }
-      return true;
+      for (const auto& br : st.UnionAll()) {
+        if (br && self(self, *br)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    auto stmt_having_uses_cte = [&](auto&& self, const SelStmt& st) -> bool {
+      if (st.Having() && expr_uses_cte(expr_uses_cte, st.Having())) {
+        return true;
+      }
+      for (const SelSrc& s : st.Sources()) {
+        if (s.query && self(self, *s.query)) {
+          return true;
+        }
+      }
+      for (const auto& br : st.UnionAll()) {
+        if (br && self(self, *br)) {
+          return true;
+        }
+      }
+      return false;
     };
     const bool fold_cte_having =
-        can_lazy_share && !cte_names.empty() && has_only_foldable_cte_having();
+        can_lazy_share && !cte_names.empty() &&
+        stmt_having_uses_cte(stmt_having_uses_cte, candidate) &&
+        !stmt_non_having_uses_cte(stmt_non_having_uses_cte, candidate);
     if (can_lazy_share && !cte_names.empty() &&
         (!stmt_expr_uses_cte(stmt_expr_uses_cte, candidate) ||
          fold_cte_having)) {
@@ -8063,7 +8083,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           local_ctes.emplace(name, std::move(cte_plan));
         }
         Expr folded_having_expr;
-        if (can_lazy_share && fold_cte_having && sel.Having()) {
+        if (can_lazy_share && fold_cte_having) {
+          unordered_map<string, optional<Value>> cte_scalar_cache;
           auto fold_cte_expr = [&](auto&& self, const Expr& e) -> Expr {
             if (!e || !rd::ContainsQuery(e)) {
               return e;
@@ -8074,6 +8095,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                   !qe.ArrayResult() && qe.Query() &&
                   qe.Query()->SelectList().size() == 1 &&
                   !qe.Query()->Sources().empty()) {
+                std::ostringstream key_oss;
+                qe.Query()->Dump(key_oss);
+                const string cache_key = key_oss.str();
+                if (auto it = cte_scalar_cache.find(cache_key);
+                    it != cte_scalar_cache.end()) {
+                  return it->second.has_value() ? ConstantValueExp(*it->second)
+                                                : e;
+                }
                 SqlEngine sub_engine(*database_);
                 sub_engine.allow_snapshot_proof_scans_ =
                     allow_snapshot_proof_scans_;
@@ -8088,16 +8117,14 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                   if (DrainBatches(*planned.Value(), &ctx.txn_, rows, &types, 1,
                                    2, &aborted)
                           .ok() &&
-                      !aborted && rows.size() <= 1) {
-                    Value val =
-                        rows.empty()
-                            ? Value()
-                            : (rows[0].Count() == 1 ? rows[0][0] : Value());
-                    if (rows.empty() || rows[0].Count() == 1) {
-                      return ConstantValueExp(std::move(val));
-                    }
+                      !aborted && rows.size() <= 1 &&
+                      (rows.empty() || rows[0].Count() == 1)) {
+                    Value val = rows.empty() ? Value() : rows[0][0];
+                    cte_scalar_cache.emplace(cache_key, val);
+                    return ConstantValueExp(std::move(val));
                   }
                 }
+                cte_scalar_cache.emplace(cache_key, nullopt);
               }
               return e;
             }
@@ -8112,10 +8139,39 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             }
             return ch ? WithExpressionChildren(e, std::move(kids)) : e;
           };
-          folded_having_expr = fold_cte_expr(fold_cte_expr, sel.Having());
-          if (expr_uses_cte(expr_uses_cte, folded_having_expr)) {
-            can_lazy_share = false;
-          }
+          auto fold_stmt_having = [&](auto&& self, SelStmt* st) -> void {
+            if (st == nullptr || !can_lazy_share) {
+              return;
+            }
+            if (st->Having() && expr_uses_cte(expr_uses_cte, st->Having())) {
+              Expr fh = fold_cte_expr(fold_cte_expr, st->Having());
+              if (expr_uses_cte(expr_uses_cte, fh)) {
+                can_lazy_share = false;
+                return;
+              }
+              st->SetHaving(std::move(fh));
+            }
+            vector<SelSrc> srcs = st->Sources();
+            bool src_ch = false;
+            for (SelSrc& s : srcs) {
+              if (s.query && !s.is_lateral &&
+                  stmt_having_uses_cte(stmt_having_uses_cte, *s.query)) {
+                auto copied = make_shared<SelStmt>(*s.query);
+                self(self, copied.get());
+                s.query = std::move(copied);
+                src_ch = true;
+              }
+            }
+            if (src_ch) {
+              st->SetSources(std::move(srcs));
+            }
+            for (const auto& br : st->UnionAll()) {
+              if (br) {
+                self(self, const_cast<SelStmt*>(br.get()));
+              }
+            }
+          };
+          fold_stmt_having(fold_stmt_having, &candidate);
         }
         // If any derived table in sel.Sources() references a local CTE, plan
         // it now with `planned_ctes` so we only clear WithQueries() when every
