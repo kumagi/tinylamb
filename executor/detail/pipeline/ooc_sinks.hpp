@@ -30,6 +30,7 @@
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
+#include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/bytecode.hpp"
@@ -866,6 +867,14 @@ struct OocHashJoinContext {
   std::string dynamic_filter_description;
   PipelineJoinHashIndex hash_index;
   std::optional<DataChunk> build_chunk;
+  std::optional<ooc::TupleDataCollection> build_tuples;
+  std::vector<const uint8_t*> build_tuple_ptrs;
+  std::vector<uint32_t> tuple_ht_heads;
+  std::vector<uint32_t> tuple_ht_next;
+  std::vector<uint16_t> tuple_ht_salt;
+  std::vector<size_t> tuple_build_keys;
+  std::vector<size_t> tuple_probe_keys;
+  bool tuple_index_ready{false};
   OocHashJoinSpec spec;
   uint32_t root_fanout_bits{4};
   bool finalized{false};

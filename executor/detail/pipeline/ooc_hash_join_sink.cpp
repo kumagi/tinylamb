@@ -573,6 +573,275 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
   return Status::kSuccess;
 }
 
+constexpr uint32_t kTupleNil = std::numeric_limits<uint32_t>::max();
+
+void TryBuildTupleJoinIndex(OocHashJoinContext& jc) {
+  const Spec& spec = jc.spec;
+  if (jc.build_chunk.has_value() || jc.build_rows.empty() || jc.any_null_safe ||
+      spec.residual_predicate != nullptr || KeepProbeUnmatched(spec) ||
+      KeepBuildUnmatched(spec)) {
+    return;
+  }
+  const bool is_anti =
+      !spec.build_left &&
+      (spec.kind == JoinKind::kAnti ||
+       (spec.kind == JoinKind::kNullAwareAnti && !jc.build_has_null_key));
+  if (spec.kind != JoinKind::kInner && spec.kind != JoinKind::kSemi &&
+      !is_anti) {
+    return;
+  }
+  const auto& bcols = BuildCols(spec);
+  const auto& pcols = ProbeCols(spec);
+  if (bcols.empty() || bcols.size() != pcols.size()) {
+    return;
+  }
+  for (uint8_t ci : jc.build_key_ci) {
+    if (ci != 0) {
+      return;
+    }
+  }
+  const Schema& bschema = BuildSchema(spec);
+  const Schema& pschema = ProbeSchema(spec);
+  if (bschema.ColumnCount() == 0 ||
+      !ooc::TupleRowLayout::CanRepresent(bschema)) {
+    return;
+  }
+  for (size_t k = 0; k < bcols.size(); ++k) {
+    if (bcols[k] >= bschema.ColumnCount() ||
+        pcols[k] >= pschema.ColumnCount()) {
+      return;
+    }
+    const Column& bc = bschema.GetColumn(bcols[k]);
+    const Column& pc = pschema.GetColumn(pcols[k]);
+    if (bc.Type() != pc.Type() || bc.IsUnsigned() != pc.IsUnsigned() ||
+        bc.GetCollation() != 0 || pc.GetCollation() != 0) {
+      return;
+    }
+  }
+  ooc::TupleRowLayout layout;
+  if (!layout.Initialize(bschema)) {
+    return;
+  }
+  ooc::TupleDataCollection collection(layout);
+  DataChunk tmp(bschema, std::min<size_t>(jc.build_rows.size(), 1024));
+  for (const Row& r : jc.build_rows) {
+    if (r.Count() != bschema.ColumnCount()) {
+      return;
+    }
+    tmp.Append(r);
+    if (tmp.Size() >= 1024) {
+      if (!collection.AppendChunk(tmp)) {
+        return;
+      }
+      tmp.Reset();
+    }
+  }
+  if (!tmp.Empty() && !collection.AppendChunk(tmp)) {
+    return;
+  }
+  const size_t bn = collection.RowCount();
+  if (bn == 0 || bn > std::numeric_limits<uint32_t>::max() - 1) {
+    return;
+  }
+  std::vector<const uint8_t*> ptrs;
+  collection.BuildRowIndex(&ptrs);
+
+  // Build 16-bit salted open-chaining hash table over TupleDataCollection.
+  size_t nbuckets = 16;
+  while (nbuckets < bn * 2) {
+    nbuckets <<= 1;
+  }
+  const size_t mask = nbuckets - 1;
+  std::vector<uint32_t> heads(nbuckets, kTupleNil);
+  std::vector<uint32_t> next(bn, kTupleNil);
+  std::vector<uint16_t> salt(bn, 0);
+  std::vector<size_t> bkey_cols(bcols.begin(), bcols.end());
+  std::vector<size_t> pkey_cols(pcols.begin(), pcols.end());
+
+  std::vector<uint64_t> hashes;
+  std::vector<uint8_t> has_null;
+  size_t row_base = 0;
+  DataChunk blk;
+  for (size_t b = 0; b < collection.BlockCount(); ++b) {
+    collection.ScatterBlockToChunk(b, &blk);
+    const size_t cnt = blk.Size();
+    hashes.resize(cnt);
+    has_null.resize(cnt);
+    ooc::HashTupleKeys(blk, bkey_cols, hashes.data(), has_null.data());
+    for (size_t i = 0; i < cnt; ++i) {
+      if (has_null[i] != 0) {
+        continue;
+      }
+      const uint32_t rid = static_cast<uint32_t>(row_base + i);
+      const uint64_t h = hashes[i];
+      salt[rid] = static_cast<uint16_t>(h >> 48);
+      const size_t bucket = static_cast<size_t>(h) & mask;
+      next[rid] = heads[bucket];
+      heads[bucket] = rid;
+    }
+    row_base += cnt;
+  }
+
+  jc.build_tuples.emplace(std::move(collection));
+  jc.build_tuple_ptrs = std::move(ptrs);
+  jc.tuple_ht_heads = std::move(heads);
+  jc.tuple_ht_next = std::move(next);
+  jc.tuple_ht_salt = std::move(salt);
+  jc.tuple_build_keys = std::move(bkey_cols);
+  jc.tuple_probe_keys = std::move(pkey_cols);
+  jc.tuple_index_ready = true;
+}
+
+bool CanProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
+                        const DataChunk& out_chunk) noexcept {
+  if (!jc.tuple_index_ready || !jc.build_tuples.has_value() ||
+      jc.build_tuple_ptrs.empty() || probe_chunk.HasSelection() ||
+      !ooc::TupleRowLayout::CanRepresent(probe_chunk)) {
+    return false;
+  }
+  const auto& bl = jc.build_tuples->Layout();
+  for (size_t k = 0; k < jc.tuple_probe_keys.size(); ++k) {
+    const size_t pc = jc.tuple_probe_keys[k];
+    const size_t bc = jc.tuple_build_keys[k];
+    if (pc >= probe_chunk.ColumnCount()) {
+      return false;
+    }
+    const ColumnVector& pcol = probe_chunk.ColumnAt(pc);
+    if (pcol.Type() != ValueType::kNull &&
+        (pcol.Type() != bl.TypeAt(bc) ||
+         pcol.IsUnsigned() != bl.IsUnsignedAt(bc))) {
+      return false;
+    }
+  }
+  return out_chunk.Empty();
+}
+
+template <typename Stats = JoinCtx>
+void ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
+                     size_t max_rows, size_t* rcur, size_t* ccur,
+                     std::vector<uint32_t>* psel,
+                     std::vector<const uint8_t*>* bptrs_out, DataChunk* out,
+                     Stats* stats = nullptr, bool count_matches = false) {
+  if (!jc.tuple_index_ready || *rcur >= probe_chunk.Size() ||
+      out->Size() >= max_rows) {
+    return;
+  }
+  const size_t n = probe_chunk.Size();
+  const size_t cap = max_rows - out->Size();
+  const auto& bl = jc.build_tuples->Layout();
+  const size_t mask = jc.tuple_ht_heads.size() - 1;
+  const JoinKind kind = jc.spec.kind;
+  const bool is_semi = (kind == JoinKind::kSemi && !jc.spec.build_left);
+  const bool is_anti =
+      !jc.spec.build_left &&
+      (kind == JoinKind::kAnti ||
+       (kind == JoinKind::kNullAwareAnti && !jc.build_has_null_key));
+
+  std::vector<uint64_t> hashes(n);
+  std::vector<uint8_t> has_null(n);
+  ooc::HashTupleKeys(probe_chunk, jc.tuple_probe_keys, hashes.data(),
+                     has_null.data());
+
+  psel->clear();
+  bptrs_out->clear();
+  psel->reserve(std::min(cap, n - *rcur));
+  if (!is_semi && !is_anti) {
+    bptrs_out->reserve(std::min(cap, n - *rcur));
+  }
+
+  const size_t start_r = *rcur;
+  size_t r = start_r;
+  uint32_t cur_entry =
+      (*ccur == kNil) ? kTupleNil : static_cast<uint32_t>(*ccur);
+  uint64_t matched_count = 0;
+
+  while (r < n && psel->size() < cap) {
+    if (has_null[r] != 0) {
+      if (is_anti) {
+        if (kind == JoinKind::kAnti) {
+          psel->push_back(static_cast<uint32_t>(r));
+          ++matched_count;
+        }
+      }
+      ++r;
+      cur_entry = kTupleNil;
+      continue;
+    }
+    const uint64_t h = hashes[r];
+    const uint16_t salt = static_cast<uint16_t>(h >> 48);
+    if (cur_entry == kTupleNil) {
+      cur_entry = jc.tuple_ht_heads[static_cast<size_t>(h) & mask];
+    }
+    if (is_semi || is_anti) {
+      bool found = false;
+      while (cur_entry != kTupleNil) {
+        if (jc.tuple_ht_salt[cur_entry] == salt &&
+            ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[cur_entry],
+                                   probe_chunk, r, jc.tuple_build_keys,
+                                   jc.tuple_probe_keys)) {
+          found = true;
+          break;
+        }
+        cur_entry = jc.tuple_ht_next[cur_entry];
+      }
+      if ((is_semi && found) || (is_anti && !found)) {
+        psel->push_back(static_cast<uint32_t>(r));
+        ++matched_count;
+      }
+      ++r;
+      cur_entry = kTupleNil;
+      continue;
+    }
+    // Inner join: emit all matching build tuples up to `cap`.
+    while (cur_entry != kTupleNil && psel->size() < cap) {
+      if (jc.tuple_ht_salt[cur_entry] == salt &&
+          ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[cur_entry],
+                                 probe_chunk, r, jc.tuple_build_keys,
+                                 jc.tuple_probe_keys)) {
+        psel->push_back(static_cast<uint32_t>(r));
+        bptrs_out->push_back(jc.build_tuple_ptrs[cur_entry]);
+        ++matched_count;
+      }
+      cur_entry = jc.tuple_ht_next[cur_entry];
+    }
+    if (cur_entry == kTupleNil) {
+      ++r;
+    }
+  }
+  *rcur = r;
+  *ccur = (cur_entry == kTupleNil) ? kNil : static_cast<size_t>(cur_entry);
+
+  if (stats != nullptr) {
+    stats->actual_probe_rows += static_cast<uint64_t>(r - start_r);
+    if (count_matches) {
+      stats->join_matches += matched_count;
+    }
+  }
+  if (psel->empty()) {
+    return;
+  }
+  if (is_semi || is_anti) {
+    out->AppendGather(probe_chunk, psel->data(), psel->size());
+    return;
+  }
+  DataChunk b_out;
+  jc.build_tuples->GatherRowsToChunk(*bptrs_out, &b_out);
+  DataChunk p_out;
+  p_out.AppendGather(probe_chunk, psel->data(), psel->size());
+  const DataChunk& left = jc.spec.build_left ? b_out : p_out;
+  const DataChunk& right = jc.spec.build_left ? p_out : b_out;
+  std::vector<ColumnVector> cols;
+  cols.reserve(left.ColumnCount() + right.ColumnCount());
+  for (size_t c = 0; c < left.ColumnCount(); ++c) {
+    cols.push_back(std::move(const_cast<DataChunk&>(left).ColumnAt(c)));
+  }
+  for (size_t c = 0; c < right.ColumnCount(); ++c) {
+    cols.push_back(std::move(const_cast<DataChunk&>(right).ColumnAt(c)));
+  }
+  out->AdoptColumns(std::move(cols), psel->size(), /*pos_source=*/nullptr,
+                    /*populate_zone_maps=*/false);
+}
+
 bool ShouldCountSmallBuildRf(const JoinCtx& jc) noexcept {
   return jc.small_build_runtime_filter && !jc.dynamic_filter_published &&
          jc.runtime_filter == nullptr && jc.spec.kind == JoinKind::kInner;
@@ -3790,6 +4059,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     jc.build_matched.assign(n, 0);
   }
   RETURN_IF_FAIL(TryBuildColumnarBuildChunk(ctx, jc, mem_bytes_));
+  TryBuildTupleJoinIndex(jc);
   jc.resident_guard = std::move(consumer_guard_);
   return EmptySource("BuildComplete");
 }
@@ -5508,6 +5778,17 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatchParallel(
         }
         continue;
       }
+      if (CanProbeTupleBatch(jc, pw.active_probe_chunk, *out)) {
+        std::vector<const uint8_t*> bptrs;
+        ProbeTupleBatch(jc, pw.active_probe_chunk, max_rows,
+                        &pw.active_probe_row, &pw.batch_chain_cursor,
+                        &pw.probe_match_indices, &bptrs, out,
+                        static_cast<JoinCtx*>(nullptr), false);
+        if (out->Size() >= max_rows) {
+          break;
+        }
+        continue;
+      }
       bool skipped = false;
       RETURN_IF_FAIL(PrepareProbeChunkRow(
           ctx, jc, probe_cols, pw.active_probe_chunk, &pw.active_probe_row,
@@ -5751,6 +6032,16 @@ StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
                         &probe_match_indices_, &build_match_indices_, out, &jc,
                         false,
                         KeepBuildUnmatched(spec) ? &jc.build_matched : nullptr);
+        if (out->Size() >= max_rows) {
+          break;
+        }
+        continue;
+      }
+      if (CanProbeTupleBatch(jc, active_probe_chunk_, *out)) {
+        std::vector<const uint8_t*> bptrs;
+        ProbeTupleBatch(jc, active_probe_chunk_, max_rows, &active_probe_row_,
+                        &batch_chain_cursor_, &probe_match_indices_, &bptrs,
+                        out, &jc, false);
         if (out->Size() >= max_rows) {
           break;
         }
@@ -6248,6 +6539,20 @@ Status OocFusedHashProbeAggSink::ConsumeInMemory(PipelineContext* ctx,
                       &w->build_match_indices, &w->joined_scratch, w,
                       /*count_matches=*/true, /*build_matched=*/nullptr,
                       /*update_zone_maps=*/false);
+      if (w->joined_scratch.Size() >= kDefaultVectorSize) {
+        RETURN_IF_FAIL(FlushJoinedChunk(ctx, worker_id, w));
+      }
+    }
+    return FlushJoinedChunk(ctx, worker_id, w);
+  }
+  if (CanProbeTupleBatch(jc, input, w->joined_scratch)) {
+    size_t row_cursor = 0, chain_cursor = kNil;
+    std::vector<const uint8_t*> bptrs;
+    while (row_cursor < input.Size()) {
+      RETURN_IF_FAIL(CheckOocCancel(ctx));
+      ProbeTupleBatch(jc, input, kDefaultVectorSize, &row_cursor, &chain_cursor,
+                      &w->probe_match_indices, &bptrs, &w->joined_scratch, w,
+                      /*count_matches=*/true);
       if (w->joined_scratch.Size() >= kDefaultVectorSize) {
         RETURN_IF_FAIL(FlushJoinedChunk(ctx, worker_id, w));
       }

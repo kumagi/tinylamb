@@ -392,9 +392,9 @@ void TupleDataCollection::GatherRowsToChunk(
         std::vector<std::string_view> views(n);
         for (size_t i = 0; i < n; ++i) {
           if (!any_null || nulls[i] == 0) {
-            StringSlice sl;
-            std::memcpy(&sl, row_ptrs[i] + off, sizeof(StringSlice));
-            views[i] = sl.View();
+            const auto* sl =
+                reinterpret_cast<const StringSlice*>(row_ptrs[i] + off);
+            views[i] = sl->View();
           }
         }
         col.AppendStringViewBatch(views.data(), null_ptr, n);
