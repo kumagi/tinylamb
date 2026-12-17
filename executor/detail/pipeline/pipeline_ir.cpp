@@ -12,6 +12,10 @@
 #include "database/transaction_context.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
+#include "executor/detail/relation.hpp"
+#include "executor/detail/subquery_runtime.hpp"
+#include "expression/evaluation_context.hpp"
+#include "expression/statement.hpp"
 
 namespace tinylamb {
 
@@ -514,11 +518,90 @@ Status PipelineExecutor::ApplyOperators(
   return ApplyOperatorChain(ctx_.get(), ops, chunk, &scratch_chunk_, exhausted);
 }
 
+class PipelineEvaluationContext final : public EvaluationContext {
+ public:
+  explicit PipelineEvaluationContext(PipelineContext* ctx) noexcept
+      : ctx_(ctx) {}
+
+  StatusOr<std::vector<Value>> RunSubquery(const SelectStatement& statement,
+                                           const Row* outer_row) override {
+    ASSIGN_OR_RETURN(SubqueryResult, res,
+                     RunSubqueryWithSchema(statement, outer_row, nullptr));
+    return std::move(res.values);
+  }
+
+  StatusOr<SubqueryResult> RunSubqueryWithSchema(
+      const SelectStatement& statement, const Row* outer_row,
+      const Schema* outer_schema) override {
+    if (ctx_ == nullptr || !ctx_->subquery_executor || ctx_->txn == nullptr) {
+      return StatusError(StatusCode::kRuntimeError,
+                         "query expression requires subquery executor");
+    }
+    relational_detail::Scope outer_scope;
+    const relational_detail::Scope* outer_ptr = nullptr;
+    if (outer_row != nullptr && outer_schema != nullptr) {
+      outer_scope.row = outer_row;
+      outer_scope.schema = outer_schema;
+      outer_ptr = &outer_scope;
+    }
+    ASSIGN_OR_RETURN(
+        relational_detail::Relation, rel,
+        ctx_->subquery_executor(*ctx_->txn, statement, outer_ptr, {}));
+    SubqueryResult out;
+    const bool as_struct = statement.AsStruct();
+    if (!as_struct && rel.schema.ColumnCount() == 1) {
+      const ValueType t = rel.schema.GetColumn(0).Type();
+      if (t == ValueType::kInt64) {
+        out.element_type_hint = "INT64";
+      } else if (t == ValueType::kDouble) {
+        out.element_type_hint = "FLOAT64";
+      } else if (t == ValueType::kVarChar) {
+        out.element_type_hint = "STRING";
+      } else if (t == ValueType::kDate) {
+        out.element_type_hint = "DATE";
+      }
+    }
+    RETURN_IF_FAIL(rel.ForEachRow([&](const Row& r) {
+      if (as_struct) {
+        std::vector<std::pair<std::string, Value>> fields;
+        fields.reserve(r.Count());
+        for (size_t c = 0; c < r.Count(); ++c) {
+          std::string fname = c < rel.schema.ColumnCount()
+                                  ? rel.schema.GetColumn(c).Name().name
+                                  : "";
+          fields.emplace_back(std::move(fname), r[c]);
+        }
+        out.values.push_back(Value::Struct(std::move(fields)));
+      } else if (r.Count() >= 1) {
+        out.values.push_back(r[0]);
+      } else {
+        out.values.emplace_back();
+      }
+    }));
+    return out;
+  }
+
+  const AggregateResultMap* CurrentAggregates() const override {
+    return nullptr;
+  }
+
+  Status GetOrAddFunction(std::string_view /*function_name*/,
+                          int /*argument_count*/) override {
+    return Status::kSuccess;
+  }
+
+ private:
+  PipelineContext* ctx_{nullptr};
+};
+
 Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
   if (!stage->source || !stage->sink) {
     return StatusError(StatusCode::kRuntimeError,
                        "blocking pipeline stage missing source or sink");
   }
+  PipelineEvaluationContext stage_eval_ctx(ctx_.get());
+  ScopedThreadEvaluationContext stage_eval_guard(
+      ctx_->subquery_executor ? &stage_eval_ctx : nullptr);
   struct StageCleanupGuard {
     explicit StageCleanupGuard(PipelineStage* s) : stage(s) {}
     StageCleanupGuard(const StageCleanupGuard&) = delete;
@@ -625,6 +708,9 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
     const Status parallel_status = RunParallelTasks(dop, [&](size_t worker_id) {
       Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
       OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics);
+      PipelineEvaluationContext worker_eval_ctx(ctx_.get());
+      ScopedThreadEvaluationContext worker_eval_guard(
+          ctx_->subquery_executor ? &worker_eval_ctx : nullptr);
       DataChunk batch;
       DataChunk scratch;
       auto fail_worker = [&](const Status& st) {
@@ -893,6 +979,9 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
         }
 
         OocQueryScope ooc_scope(&ctx_->ooc_metrics);
+        PipelineEvaluationContext root_eval_ctx(ctx_.get());
+        ScopedThreadEvaluationContext root_eval_guard(
+            ctx_->subquery_executor ? &root_eval_ctx : nullptr);
         if (root_parallel_dop_ > 1) {
           while (destination->Empty()) {
             while (root_prefetch_idx_ < root_prefetch_chunks_.size()) {

@@ -14,6 +14,7 @@ namespace tinylamb {
 
 class AggregateExpression;
 struct Row;
+class Schema;
 class SelectStatement;
 
 // Prepared aggregation results; keep synced with
@@ -54,9 +55,44 @@ class EvaluationContext {
         .element_type_hint = SubqueryElementTypeHint(statement)};
   }
 
+  [[nodiscard]] virtual StatusOr<SubqueryResult> RunSubqueryWithSchema(
+      const SelectStatement& statement, const Row* outer_row,
+      const Schema* /*outer_schema*/) {
+    return RunSubqueryDetailed(statement, outer_row);
+  }
+
   [[nodiscard]] virtual const AggregateResultMap* CurrentAggregates() const = 0;
   [[nodiscard]] virtual Status GetOrAddFunction(std::string_view function_name,
                                                 int argument_count) = 0;
+};
+
+inline EvaluationContext*& ActiveThreadEvaluationContextSlot() noexcept {
+  thread_local EvaluationContext* active = nullptr;
+  return active;
+}
+
+inline EvaluationContext* ActiveThreadEvaluationContext() noexcept {
+  return ActiveThreadEvaluationContextSlot();
+}
+
+class ScopedThreadEvaluationContext {
+ public:
+  explicit ScopedThreadEvaluationContext(EvaluationContext* ctx) noexcept
+      : prev_(ActiveThreadEvaluationContextSlot()) {
+    ActiveThreadEvaluationContextSlot() = ctx;
+  }
+  ScopedThreadEvaluationContext(const ScopedThreadEvaluationContext&) = delete;
+  ScopedThreadEvaluationContext& operator=(
+      const ScopedThreadEvaluationContext&) = delete;
+  ScopedThreadEvaluationContext(ScopedThreadEvaluationContext&&) = delete;
+  ScopedThreadEvaluationContext& operator=(ScopedThreadEvaluationContext&&) =
+      delete;
+  ~ScopedThreadEvaluationContext() noexcept {
+    ActiveThreadEvaluationContextSlot() = prev_;
+  }
+
+ private:
+  EvaluationContext* prev_{nullptr};
 };
 
 }  // namespace tinylamb

@@ -99,8 +99,12 @@ StatusOr<Value> TryEvaluateQuantifiedComparison(
   return saw_unknown ? Value() : Value(is_all);
 }
 
-StatusOr<Value> QueryExpression::TryEvaluate(const Row& /*row*/,
-                                             const Schema& /*schema*/) const {
+StatusOr<Value> QueryExpression::TryEvaluate(const Row& row,
+                                             const Schema& schema) const {
+  if (EvaluationContext* active = ActiveThreadEvaluationContext();
+      active != nullptr) {
+    return TryEvaluate(row, schema, *active);
+  }
   return StatusError(StatusCode::kRuntimeError,
                      "query expression requires relational evaluation");
 }
@@ -133,7 +137,7 @@ StatusOr<Value> QueryExpression::TryEvaluate(const Row& row,
                        "subquery expression has null query");
   }
   StatusOr<EvaluationContext::SubqueryResult> rows =
-      context.RunSubqueryDetailed(*query_, &row);
+      context.RunSubqueryWithSchema(*query_, &row, &schema);
   if (!rows.HasValue()) {
     return StatusError(rows.GetStatus().GetCode(),
                        "subquery execution failed: " +

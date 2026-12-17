@@ -700,20 +700,224 @@ StatusOr<QueryResult> SqlEngine::Execute(TxnCtx& ctx, string_view sql) {
       &cte_materialization_attempts_, [&]() { return Prepare(ctx, sql); });
 }
 
+namespace {
+
+bool LookupOuterScopeValue(const CN& col, const rd::Scope* outer, Value* out) {
+  for (const rd::Scope* cur = outer; cur != nullptr; cur = cur->outer) {
+    if (cur->schema == nullptr || cur->row == nullptr) {
+      continue;
+    }
+    const int off = cur->schema->Offset(col);
+    if (off >= 0 && static_cast<size_t>(off) < cur->row->Count()) {
+      *out = (*cur->row)[static_cast<size_t>(off)];
+      return true;
+    }
+    if (!col.schema.empty()) {
+      for (slot_t i = 0; i < cur->schema->ColumnCount(); ++i) {
+        const CN& sc = cur->schema->GetColumn(i).Name();
+        if (EqCi(sc.schema, col.schema) && EqCi(sc.name, col.name) &&
+            i < cur->row->Count()) {
+          *out = (*cur->row)[i];
+          return true;
+        }
+      }
+    } else {
+      for (slot_t i = 0; i < cur->schema->ColumnCount(); ++i) {
+        const CN& sc = cur->schema->GetColumn(i).Name();
+        if (EqCi(sc.name, col.name) && i < cur->row->Count()) {
+          *out = (*cur->row)[i];
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
+    TxnCtx& ctx, SelStmt* stmt, const rd::Scope* outer,
+    const unordered_set<string>& shadow_rels,
+    const unordered_set<string>& shadow_cols) {
+  if (stmt == nullptr || outer == nullptr) {
+    return;
+  }
+  unordered_set<string> inner_rels = shadow_rels;
+  unordered_set<string> inner_cols = shadow_cols;
+  for (const auto& [cte_name, cte_body] : stmt->WithQueries()) {
+    inner_rels.insert(AsciiToLower(cte_name));
+    if (cte_body) {
+      for (const NamedExpr& ne : cte_body->SelectList()) {
+        if (!ne.name.empty()) {
+          inner_cols.insert(AsciiToLower(ne.name));
+        }
+      }
+    }
+  }
+  for (const SelSrc& s : stmt->Sources()) {
+    if (!s.alias.empty()) {
+      inner_rels.insert(AsciiToLower(s.alias));
+    }
+    if (!s.table.empty()) {
+      inner_rels.insert(AsciiToLower(s.table));
+      if (auto tbl = ctx.GetTable(s.table); tbl.HasValue() && tbl.Value()) {
+        const Schema& sc = tbl.Value()->GetSchema();
+        for (slot_t c = 0; c < sc.ColumnCount(); ++c) {
+          inner_cols.insert(AsciiToLower(sc.GetColumn(c).Name().name));
+        }
+      }
+    }
+    if (s.query) {
+      for (const NamedExpr& ne : s.query->SelectList()) {
+        if (!ne.name.empty()) {
+          inner_cols.insert(AsciiToLower(ne.name));
+        }
+      }
+    }
+  }
+  auto bind_expr = [&](auto&& self, const Expr& e) -> Expr {
+    if (!e) {
+      return e;
+    }
+    if (e->Type() == TT::kColumnValue) {
+      const CN& c = AsCol(e);
+      if (c.name == "*") {
+        return e;
+      }
+      if (!c.schema.empty()) {
+        if (inner_rels.contains(AsciiToLower(c.schema))) {
+          return e;
+        }
+      } else if (inner_cols.contains(AsciiToLower(c.name))) {
+        return e;
+      }
+      Value v;
+      if (LookupOuterScopeValue(c, outer, &v)) {
+        return ConstantValueExp(std::move(v));
+      }
+      return e;
+    }
+    if (e->Type() == TT::kQueryExp) {
+      const auto& qe = e->AsQueryExpression();
+      Expr new_test = qe.Test() ? self(self, qe.Test()) : qe.Test();
+      shared_ptr<SelStmt> new_sub = qe.Query();
+      if (new_sub) {
+        auto sub_copy = make_shared<SelStmt>(*new_sub);
+        BindOuterScopeInStatement(ctx, sub_copy.get(), outer, inner_rels,
+                                  inner_cols);
+        new_sub = std::move(sub_copy);
+      }
+      auto cloned = make_shared<QueryExpression>(
+          std::move(new_sub), std::move(new_test), qe.Exists(), qe.Negated(),
+          qe.Op(), qe.Mode());
+      if (qe.ArrayResult()) {
+        cloned->SetArrayResult(true);
+        cloned->SetArrayElementSqlType(qe.ArrayElementSqlType());
+      }
+      return cloned;
+    }
+    vector<Expr> kids = ExpressionChildren(e);
+    bool ch = false;
+    for (Expr& k : kids) {
+      Expr nk = self(self, k);
+      if (nk != k) {
+        k = std::move(nk);
+        ch = true;
+      }
+    }
+    return ch ? WithExpressionChildren(e, std::move(kids)) : e;
+  };
+  if (stmt->WhereClause()) {
+    stmt->SetWhereClause(bind_expr(bind_expr, stmt->WhereClause()));
+  }
+  if (stmt->Having()) {
+    stmt->SetHaving(bind_expr(bind_expr, stmt->Having()));
+  }
+  if (stmt->Qualify()) {
+    stmt->SetQualify(bind_expr(bind_expr, stmt->Qualify()));
+  }
+  if (!stmt->SelectList().empty()) {
+    vector<NamedExpr> sl = stmt->SelectList();
+    for (NamedExpr& ne : sl) {
+      ne.expression = bind_expr(bind_expr, ne.expression);
+    }
+    stmt->SetSelectList(std::move(sl));
+  }
+  if (!stmt->GroupBy().empty()) {
+    vector<Expr> gb = stmt->GroupBy();
+    for (Expr& g : gb) {
+      g = bind_expr(bind_expr, g);
+    }
+    stmt->SetGroupBy(std::move(gb));
+  }
+  if (!stmt->OrderBy().empty()) {
+    vector<SelStmt::OrderByTerm> ob = stmt->OrderBy();
+    for (auto& t : ob) {
+      Expr ne = bind_expr(bind_expr, t.expression);
+      if (ne != t.expression) {
+        t.expression = std::move(ne);
+        t.ordinal_resolved = true;
+      }
+    }
+    stmt->SetOrderBy(std::move(ob));
+  }
+  if (!stmt->Sources().empty()) {
+    vector<SelSrc> srcs = stmt->Sources();
+    for (SelSrc& s : srcs) {
+      if (s.join_condition) {
+        s.join_condition = bind_expr(bind_expr, s.join_condition);
+      }
+      if (s.unnest) {
+        s.unnest = bind_expr(bind_expr, s.unnest);
+      }
+      if (s.query) {
+        auto qcopy = make_shared<SelStmt>(*s.query);
+        BindOuterScopeInStatement(ctx, qcopy.get(), outer, inner_rels,
+                                  inner_cols);
+        s.query = std::move(qcopy);
+      }
+    }
+    stmt->SetSources(std::move(srcs));
+  }
+  for (const auto& br : stmt->UnionAll()) {
+    if (br) {
+      BindOuterScopeInStatement(ctx, const_cast<SelStmt*>(br.get()), outer,
+                                shadow_rels, shadow_cols);
+    }
+  }
+}
+
+}  // namespace
+
 SubqFn SqlEngine::MakeSubqueryExecutor() const {
   return [db = database_, allow_snapshot_proof = allow_snapshot_proof_scans_,
           force_relational = force_relational_fallback_](
              TxnCtx& sub_ctx, const SelStmt& stmt, const rd::Scope* outer,
              const rd::CteMap& inherited_ctes) -> StatusOr<rd::Relation> {
-    if (outer != nullptr || !inherited_ctes.empty() || db == nullptr) {
+    if (db == nullptr || force_relational) {
       return rd::ExecuteQuery(sub_ctx, stmt, outer, inherited_ctes);
     }
     SqlEngine sub_engine(*db);
     sub_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof;
-    sub_engine.SetForceRelationalFallback(force_relational);
-    ASSIGN_OR_RETURN(
-        Executor, exec,
-        sub_engine.PrepareStatement(sub_ctx, make_unique<SelStmt>(stmt)));
+    for (const auto& [cte_name, cte_rel] : inherited_ctes) {
+      if (!cte_rel) {
+        continue;
+      }
+      vector<Row> cte_rows;
+      if (!cte_rel->HasSpill()) {
+        cte_rows = cte_rel->rows;
+      } else {
+        RETURN_IF_FAIL(
+            cte_rel->ForEachRow([&](const Row& r) { cte_rows.push_back(r); }));
+      }
+      sub_engine.RegisterPrebuiltCte(cte_name, std::move(cte_rows),
+                                     cte_rel->schema);
+    }
+    auto bound = make_unique<SelStmt>(stmt);
+    if (outer != nullptr) {
+      BindOuterScopeInStatement(sub_ctx, bound.get(), outer, {}, {});
+    }
+    ASSIGN_OR_RETURN(Executor, exec,
+                     sub_engine.PrepareStatement(sub_ctx, std::move(bound)));
     const auto& names = sub_engine.result_column_names_;
     const auto& types = sub_engine.result_column_types_;
     const auto& col_defs = sub_engine.result_columns_;
