@@ -21,8 +21,4 @@ StatusOr<Relation> LateralExpandRelation(TransactionContext& context,
                                          Relation& prefix, const Scope* outer,
                                          const CteMap& ctes);
 
-std::shared_ptr<SelectStatement> RestrictUnionInput(
-    TransactionContext& context, const SelectStatement& parent, size_t target,
-    const CteMap& ctes);
-
 }  // namespace tinylamb::relational_detail
