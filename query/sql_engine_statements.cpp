@@ -2771,7 +2771,8 @@ StatusOr<Expr> SqlEngine::DecorateDmlWhere(Txn& ctx, const Expr& expr) {
     if (row.values_.empty()) {
       return expr;
     }
-    bool as_struct = q.Query()->AsStruct();
+    bool as_struct = q.Query()->AsStruct() &&
+                     !(row.values_.size() == 1 && row.values_[0].IsStruct());
     if (!as_struct && row.values_.size() != 1) {
       const Expr& p = q.Test();
       const bool row_probe =

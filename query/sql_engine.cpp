@@ -2264,6 +2264,22 @@ StatusOr<Executor> OptimizeAndLowerRelational(
                       std::move(subq), out_types, out_cols, fallback_reason);
 }
 
+vector<NamedExpr> BuildAsStructProjection(const Schema& schema,
+                                          size_t visible_columns,
+                                          const vector<string>& names) {
+  const size_t n = std::min<size_t>(visible_columns, schema.ColumnCount());
+  vector<Expr> args;
+  args.reserve(n * 2);
+  for (size_t i = 0; i < n; ++i) {
+    const CN& col_name = schema.GetColumn(i).Name();
+    string field =
+        (i < names.size() && !names[i].empty()) ? names[i] : col_name.name;
+    args.push_back(ConstantValueExp(Value(std::move(field))));
+    args.push_back(ColumnValueExp(col_name));
+  }
+  return {NamedExpr("", FunctionCallExp("__struct_json__", std::move(args)))};
+}
+
 StatusOr<Executor> LowerSelectPlanExecutor(
     const Plan& plan, TxnCtx& ctx, bool distinct,
     const vector<Expr>& order_expressions, const vector<bool>& order_ascending,
@@ -2272,7 +2288,8 @@ StatusOr<Executor> LowerSelectPlanExecutor(
     size_t offset, bool with_ties, size_t visible_columns,
     size_t final_select_size, bool keep_plan_explain_text = false,
     bool capture_explain = false, SubqFn subquery_executor = {},
-    const vector<Expr>& distinct_on = {}) {
+    const vector<Expr>& distinct_on = {}, bool wrap_as_struct = false,
+    const vector<string>& as_struct_names = {}) {
   if (rg::any_of(order_expressions, [](const Expr& expr) { return !expr; }) ||
       rg::any_of(sort_keys, [](const auto& key) { return !key.expression; })) {
     return StatusError(SC::kInvalidArgument,
@@ -2344,7 +2361,11 @@ StatusOr<Executor> LowerSelectPlanExecutor(
       opts.post_offset = offset;
     }
   }
-  if (need_proj) {
+  if (wrap_as_struct) {
+    opts.post_projection = BuildAsStructProjection(
+        plan->GetSchema(), visible_columns, as_struct_names);
+    opts.post_projection_schema = Schema("", {Column("", VT::kStruct)});
+  } else if (need_proj) {
     AppendVisiblePostProjection(&opts, plan->GetSchema(), visible_columns);
   }
   return PipelineLowering::LowerToExecutor(effective, ctx, opts);
@@ -8150,6 +8171,31 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
   }
   unordered_map<string, Plan> derived_plans;
+  const bool wrap_as_struct = sel.AsStruct() && !HasSetOps(sel);
+  if (wrap_as_struct) {
+    sel.SetAsStruct(false);
+    clear_plan_cache_candidate();
+  }
+  if (!force_relational_fallback_ && sel.Sources().empty() && !HasSetOps(sel)) {
+    if (rg::any_of(sel.SelectList(), [](const NamedExpr& item) {
+          return item.expression &&
+                 IsStarColumn(UnwrapValueTableStar(item.expression));
+        })) {
+      return Fail(&last_error_, SC::kInvalidArgument,
+                  "SELECT * requires a FROM clause");
+    }
+    derived_plans.emplace(
+        "__tinylamb_dual",
+        make_shared<ValuesPlan>(
+            Schema("__tinylamb_dual",
+                   {Column("__tinylamb_dual_col", VT::kInt64)}),
+            vector<Row>{Row({Value(int64_t{1})})}));
+    SelSrc dual;
+    dual.alias = "__tinylamb_dual";
+    dual.query = make_shared<SelStmt>();
+    sel.SetSources({std::move(dual)});
+    clear_plan_cache_candidate();
+  }
   // Bind any FROM references to inherited Shared-CTE plans passed from a
   // parent statement (multi-stage CTEs or nested derived tables over CTEs).
   if (!force_relational_fallback_ && !inherited_shared_ctes_.empty() &&
@@ -9383,7 +9429,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       result =
           make_shared<LimitPlan>(std::move(result), sel.Limit(), sel.Offset());
     }
-    if (visible_columns != query.select_.size()) {
+    if (wrap_as_struct) {
+      result = make_shared<ProjectionPlan>(
+          std::move(result),
+          BuildAsStructProjection(result->GetSchema(), visible_columns,
+                                  result_column_names_));
+    } else if (visible_columns != query.select_.size()) {
       vector<NamedExpr> visible;
       visible.reserve(visible_columns);
       for (size_t i = 0; i < visible_columns; ++i) {
@@ -9449,25 +9500,32 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           sel.HasLimit(), sel.Limit(), sel.Offset(), sel.WithTies(),
           visible_columns, query.select_.size(),
           /*keep_plan_explain_text=*/false, capture_pipeline_explain_,
-          MakeSubqueryExecutor(), distinct_on_exprs));
-  result_column_types_ = SchemaColumnTypes(plan->GetSchema());
-  result_columns_ = SchemaColumns(plan->GetSchema());
-  if (result_column_types_.size() > visible_columns) {
-    result_column_types_.resize(visible_columns);
-  }
-  if (result_columns_.size() > visible_columns) {
-    result_columns_.resize(visible_columns);
-  }
-  if (result_column_types_.size() == result_column_names_.size()) {
-    const bool same_width =
-        result_column_names_.size() == sel.SelectList().size();
-    for (size_t c = 0; c < result_column_types_.size(); ++c) {
-      if (result_column_types_[c] == VT::kNull) {
-        result_column_types_[c] = declared_cast_type(c);
-      }
-      if (same_width && c < result_columns_.size()) {
-        EnrichColumnFromExpr(sel.SelectList()[c].expression, nullptr,
-                             &result_columns_[c], &result_column_types_[c]);
+          MakeSubqueryExecutor(), distinct_on_exprs, wrap_as_struct,
+          result_column_names_));
+  if (wrap_as_struct) {
+    result_column_names_ = {""};
+    result_column_types_ = {VT::kStruct};
+    result_columns_ = {Column("", VT::kStruct)};
+  } else {
+    result_column_types_ = SchemaColumnTypes(plan->GetSchema());
+    result_columns_ = SchemaColumns(plan->GetSchema());
+    if (result_column_types_.size() > visible_columns) {
+      result_column_types_.resize(visible_columns);
+    }
+    if (result_columns_.size() > visible_columns) {
+      result_columns_.resize(visible_columns);
+    }
+    if (result_column_types_.size() == result_column_names_.size()) {
+      const bool same_width =
+          result_column_names_.size() == sel.SelectList().size();
+      for (size_t c = 0; c < result_column_types_.size(); ++c) {
+        if (result_column_types_[c] == VT::kNull) {
+          result_column_types_[c] = declared_cast_type(c);
+        }
+        if (same_width && c < result_columns_.size()) {
+          EnrichColumnFromExpr(sel.SelectList()[c].expression, nullptr,
+                               &result_columns_[c], &result_column_types_[c]);
+        }
       }
     }
   }
