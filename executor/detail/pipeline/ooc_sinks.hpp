@@ -1480,6 +1480,9 @@ class OocWindowSink final : public PipelineSink {
       PipelineContext* ctx);
   Status TransitionToOoc(PipelineContext* ctx);
   Status FlushCurrentStreamPartition(PipelineContext* ctx);
+  void MaterializeTuplesToRows();
+  StatusOr<std::shared_ptr<PipelineSource>> TryFinalizeTupleWindow(
+      PipelineContext* ctx, bool* handled);
   Schema input_schema_;
   Schema output_schema_;
   std::vector<NamedExpression> outputs_;
@@ -1499,6 +1502,7 @@ class OocWindowSink final : public PipelineSink {
   uint64_t next_seq_{0};
   uint64_t input_rows_{0};
   size_t buffered_bytes_{0};
+  std::optional<ooc::TupleDataCollection> in_mem_tuples_;
   std::vector<Row> in_mem_rows_;
   std::unique_ptr<ExternalSorter> stage0_sorter_;
   std::unique_ptr<SpillableStore> passthrough_store_;

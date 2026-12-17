@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <numeric>
 #include <optional>
 #include <ostream>
 #include <span>
@@ -36,6 +37,7 @@
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
+#include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -6331,7 +6333,15 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
   next_seq_ = 0;
   input_rows_ = 0;
   buffered_bytes_ = 0;
+  in_mem_tuples_.reset();
   in_mem_rows_.clear();
+  if (!partition_stream_mode_ && !row_number_topk_active_ &&
+      ooc::TupleRowLayout::CanRepresent(input_schema_)) {
+    ooc::TupleRowLayout layout;
+    if (layout.Initialize(input_schema_)) {
+      in_mem_tuples_.emplace(std::move(layout));
+    }
+  }
   stage0_sorter_.reset();
   passthrough_store_.reset();
   have_cur_part_key_ = false;
@@ -6952,12 +6962,672 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRowNumberTopK(
       std::move(grant_cache_), outputs_.size(), "Window");
 }
 
+void OocWindowSink::MaterializeTuplesToRows() {
+  if (!in_mem_tuples_.has_value()) {
+    return;
+  }
+  const size_t total = in_mem_tuples_->RowCount();
+  in_mem_rows_.reserve(in_mem_rows_.size() + total);
+  DataChunk chunk;
+  for (size_t b = 0; b < in_mem_tuples_->BlockCount(); ++b) {
+    in_mem_tuples_->ScatterBlockToChunk(b, &chunk);
+    for (size_t r = 0; r < chunk.Size(); ++r) {
+      in_mem_rows_.push_back(chunk.RowAt(r));
+    }
+  }
+  in_mem_tuples_.reset();
+}
+
+StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
+    PipelineContext* ctx, bool* handled) {
+  *handled = false;
+  if (!in_mem_tuples_.has_value()) {
+    return std::shared_ptr<PipelineSource>{};
+  }
+  const size_t n = in_mem_tuples_->RowCount();
+  if (n == 0) {
+    ooc::TupleRowLayout out_layout;
+    if (!out_layout.Initialize(output_schema_)) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    in_mem_tuples_.reset();
+    grant_cache_.reset();
+    *handled = true;
+    auto empty_col = std::make_shared<ooc::TupleDataCollection>(out_layout);
+    return std::make_shared<TupleCollectionSource>(std::move(empty_col),
+                                                   "Window");
+  }
+  if (groups_.empty()) {
+    RecordPeakRows(*runtime_peak_resident_rows_, n);
+    runtime_partitions_->store(1, std::memory_order_relaxed);
+    auto col =
+        std::make_shared<ooc::TupleDataCollection>(std::move(*in_mem_tuples_));
+    in_mem_tuples_.reset();
+    grant_cache_.reset();
+    *handled = true;
+    return std::make_shared<TupleCollectionSource>(std::move(col), "Window");
+  }
+  if (groups_.size() != 1 ||
+      output_schema_.ColumnCount() !=
+          input_schema_.ColumnCount() + outputs_.size() ||
+      !ooc::TupleRowLayout::CanRepresent(output_schema_)) {
+    return std::shared_ptr<PipelineSource>{};
+  }
+
+  const SpecGroup& grp = groups_[0];
+  const ooc::TupleRowLayout& in_layout = in_mem_tuples_->Layout();
+  std::vector<ooc::RadixSortKeySpec> key_specs;
+  key_specs.reserve(grp.partition_by.size() + grp.order_by.size());
+
+  auto resolve_fixed_key_col = [&](const Expression& expr,
+                                   size_t* out_col) -> bool {
+    if (expr == nullptr || expr->Type() != TypeTag::kColumnValue) {
+      return false;
+    }
+    const int off = input_schema_.Offset(expr->AsColumnValue().GetColumnName());
+    if (off < 0 || static_cast<size_t>(off) >= in_layout.ColumnCount()) {
+      return false;
+    }
+    const auto col_idx = static_cast<size_t>(off);
+    const ValueType vt = in_layout.TypeAt(col_idx);
+    if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
+        vt != ValueType::kDouble) {
+      return false;
+    }
+    *out_col = col_idx;
+    return true;
+  };
+
+  for (const Expression& pe : grp.partition_by) {
+    size_t col_idx = 0;
+    if (!resolve_fixed_key_col(pe, &col_idx)) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    key_specs.push_back(ooc::RadixSortKeySpec{
+        .col_idx = col_idx, .ascending = true, .nulls_first = true});
+  }
+  const size_t part_key_count = key_specs.size();
+  for (const WindowOrderTerm& ot : grp.order_by) {
+    size_t col_idx = 0;
+    if (!resolve_fixed_key_col(ot.expression, &col_idx)) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    const bool nf = ot.nulls_first.value_or(ot.ascending);
+    key_specs.push_back(ooc::RadixSortKeySpec{
+        .col_idx = col_idx, .ascending = ot.ascending, .nulls_first = nf});
+  }
+
+  enum class TupleWinKind : uint8_t {
+    kRowNumber,
+    kRank,
+    kDenseRank,
+    kCountStar,
+    kCountCol,
+    kSumInt,
+    kSumDouble,
+    kAvgInt,
+    kAvgDouble,
+    kMinInt,
+    kMaxInt,
+    kMinDouble,
+    kMaxDouble,
+  };
+  enum class TupleFrameKind : uint8_t {
+    kWholePartition,
+    kRowsUnboundedToCurrent,
+    kRangeUnboundedToCurrent,
+  };
+  struct TupleWinCall {
+    TupleWinKind kind{TupleWinKind::kRowNumber};
+    TupleFrameKind frame{TupleFrameKind::kWholePartition};
+    size_t arg_col{0};
+    ValueType out_type{ValueType::kInt64};
+  };
+
+  std::vector<TupleWinCall> calls;
+  calls.reserve(outputs_.size());
+  for (size_t oi = 0; oi < outputs_.size(); ++oi) {
+    const Expression& expr = outputs_[oi].expression;
+    if (expr == nullptr || expr->Type() != TypeTag::kWindowFunctionExp) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    const auto& wf = static_cast<const WindowFunctionCallExpression&>(*expr);
+    if (wf.distinct || wf.where_filter != nullptr ||
+        !wf.inner_order_by.empty() || wf.inner_limit.has_value() ||
+        wf.exclusion != WindowFrameExclusion::kNone || wf.ignore_nulls) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    std::string fn = wf.function;
+    for (char& ch : fn) {
+      ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+
+    TupleWinCall call;
+    call.out_type =
+        output_schema_.GetColumn(input_schema_.ColumnCount() + oi).Type();
+    if (fn == "ROW_NUMBER") {
+      if (!wf.args.empty()) {
+        return std::shared_ptr<PipelineSource>{};
+      }
+      call.kind = TupleWinKind::kRowNumber;
+      call.frame = TupleFrameKind::kRowsUnboundedToCurrent;
+    } else if (fn == "RANK") {
+      if (!wf.args.empty()) {
+        return std::shared_ptr<PipelineSource>{};
+      }
+      call.kind = TupleWinKind::kRank;
+      call.frame = TupleFrameKind::kRangeUnboundedToCurrent;
+    } else if (fn == "DENSE_RANK") {
+      if (!wf.args.empty()) {
+        return std::shared_ptr<PipelineSource>{};
+      }
+      call.kind = TupleWinKind::kDenseRank;
+      call.frame = TupleFrameKind::kRangeUnboundedToCurrent;
+    } else if (fn == "COUNT" || fn == "SUM" || fn == "AVG" || fn == "MIN" ||
+               fn == "MAX") {
+      if (!wf.has_frame) {
+        call.frame = grp.order_by.empty()
+                         ? TupleFrameKind::kWholePartition
+                         : TupleFrameKind::kRangeUnboundedToCurrent;
+      } else {
+        if (wf.frame_start.type != WindowFrameBoundType::kUnboundedPreceding) {
+          return std::shared_ptr<PipelineSource>{};
+        }
+        if (wf.frame_end.type == WindowFrameBoundType::kUnboundedFollowing) {
+          call.frame = TupleFrameKind::kWholePartition;
+        } else if (wf.frame_end.type == WindowFrameBoundType::kCurrentRow) {
+          if (wf.frame_unit == WindowFrameUnit::kRows) {
+            call.frame = TupleFrameKind::kRowsUnboundedToCurrent;
+          } else if (wf.frame_unit == WindowFrameUnit::kRange ||
+                     wf.frame_unit == WindowFrameUnit::kDefault) {
+            call.frame = TupleFrameKind::kRangeUnboundedToCurrent;
+          } else {
+            return std::shared_ptr<PipelineSource>{};
+          }
+        } else {
+          return std::shared_ptr<PipelineSource>{};
+        }
+      }
+      if (fn == "COUNT" && wf.args.empty()) {
+        call.kind = TupleWinKind::kCountStar;
+      } else {
+        if (wf.args.size() != 1 || wf.args[0] == nullptr ||
+            wf.args[0]->Type() != TypeTag::kColumnValue) {
+          return std::shared_ptr<PipelineSource>{};
+        }
+        const int off =
+            input_schema_.Offset(wf.args[0]->AsColumnValue().GetColumnName());
+        if (off < 0 || static_cast<size_t>(off) >= in_layout.ColumnCount()) {
+          return std::shared_ptr<PipelineSource>{};
+        }
+        call.arg_col = static_cast<size_t>(off);
+        const ValueType avt = in_layout.TypeAt(call.arg_col);
+        if (in_layout.IsUnsignedAt(call.arg_col)) {
+          return std::shared_ptr<PipelineSource>{};
+        }
+        if (fn == "COUNT") {
+          call.kind = TupleWinKind::kCountCol;
+        } else if (fn == "SUM") {
+          if (avt == ValueType::kInt64 && call.out_type == ValueType::kInt64) {
+            call.kind = TupleWinKind::kSumInt;
+          } else if (avt == ValueType::kDouble &&
+                     call.out_type == ValueType::kDouble) {
+            call.kind = TupleWinKind::kSumDouble;
+          } else {
+            return std::shared_ptr<PipelineSource>{};
+          }
+        } else if (fn == "AVG") {
+          if (avt == ValueType::kInt64 && call.out_type == ValueType::kDouble) {
+            call.kind = TupleWinKind::kAvgInt;
+          } else if (avt == ValueType::kDouble &&
+                     call.out_type == ValueType::kDouble) {
+            call.kind = TupleWinKind::kAvgDouble;
+          } else {
+            return std::shared_ptr<PipelineSource>{};
+          }
+        } else if (fn == "MIN") {
+          if ((avt == ValueType::kInt64 || avt == ValueType::kDate) &&
+              call.out_type == avt) {
+            call.kind = TupleWinKind::kMinInt;
+          } else if (avt == ValueType::kDouble &&
+                     call.out_type == ValueType::kDouble) {
+            call.kind = TupleWinKind::kMinDouble;
+          } else {
+            return std::shared_ptr<PipelineSource>{};
+          }
+        } else if (fn == "MAX") {
+          if ((avt == ValueType::kInt64 || avt == ValueType::kDate) &&
+              call.out_type == avt) {
+            call.kind = TupleWinKind::kMaxInt;
+          } else if (avt == ValueType::kDouble &&
+                     call.out_type == ValueType::kDouble) {
+            call.kind = TupleWinKind::kMaxDouble;
+          } else {
+            return std::shared_ptr<PipelineSource>{};
+          }
+        }
+      }
+    } else {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    calls.push_back(call);
+  }
+
+  const size_t part_key_width =
+      part_key_count > 0
+          ? ooc::ComputeNormalizedKeyWidth(
+                in_layout, std::span(key_specs).first(part_key_count))
+          : 0;
+  const size_t full_key_width =
+      !key_specs.empty() ? ooc::ComputeNormalizedKeyWidth(in_layout, key_specs)
+                         : 0;
+
+  std::vector<const uint8_t*> row_ptrs;
+  in_mem_tuples_->BuildRowIndex(&row_ptrs);
+  std::vector<uint8_t> norm_keys;
+  std::vector<uint32_t> order;
+  if (full_key_width > 0) {
+    norm_keys.resize(n * full_key_width);
+    ooc::EncodeNormalizedSortKeys(in_layout, row_ptrs, key_specs,
+                                  full_key_width, norm_keys.data());
+    ooc::RadixSortRowIndices(norm_keys.data(), n, full_key_width, &order);
+  } else {
+    order.resize(n);
+    std::iota(order.begin(), order.end(), uint32_t{0});
+  }
+
+  auto same_partition = [&](size_t a, size_t b) noexcept -> bool {
+    if (part_key_width == 0) {
+      return true;
+    }
+    return std::memcmp(norm_keys.data() +
+                           static_cast<size_t>(order[a]) * full_key_width,
+                       norm_keys.data() +
+                           static_cast<size_t>(order[b]) * full_key_width,
+                       part_key_width) == 0;
+  };
+  auto same_peer = [&](size_t a, size_t b) noexcept -> bool {
+    if (full_key_width == part_key_width) {
+      return true;
+    }
+    return std::memcmp(norm_keys.data() +
+                           static_cast<size_t>(order[a]) * full_key_width +
+                           part_key_width,
+                       norm_keys.data() +
+                           static_cast<size_t>(order[b]) * full_key_width +
+                           part_key_width,
+                       full_key_width - part_key_width) == 0;
+  };
+
+  struct OutBuffer {
+    std::vector<int64_t> ints;
+    std::vector<double> dbls;
+    std::vector<uint8_t> nulls;
+    bool is_double{false};
+  };
+  std::vector<OutBuffer> out_bufs(calls.size());
+  for (size_t ci = 0; ci < calls.size(); ++ci) {
+    out_bufs[ci].is_double = (calls[ci].out_type == ValueType::kDouble);
+    if (out_bufs[ci].is_double) {
+      out_bufs[ci].dbls.resize(n, 0.0);
+    } else {
+      out_bufs[ci].ints.resize(n, 0);
+    }
+    out_bufs[ci].nulls.resize(n, 1);
+  }
+
+  uint64_t part_count = 0;
+  size_t p_start = 0;
+  while (p_start < n) {
+    if ((part_count & 63U) == 0 && ctx != nullptr) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+    }
+    size_t p_end = p_start + 1;
+    while (p_end < n && same_partition(p_start, p_end)) {
+      ++p_end;
+    }
+    ++part_count;
+
+    for (size_t ci = 0; ci < calls.size(); ++ci) {
+      const TupleWinCall& call = calls[ci];
+      OutBuffer& ob = out_bufs[ci];
+      const size_t col_off = in_layout.OffsetAt(call.arg_col);
+      auto read_int = [&](size_t pos, int64_t* v) noexcept -> bool {
+        const uint8_t* rp = row_ptrs[order[pos]];
+        if (ooc::TupleRowLayout::IsNullBit(rp, call.arg_col)) {
+          return false;
+        }
+        std::memcpy(v, rp + col_off, sizeof(int64_t));
+        return true;
+      };
+      auto read_dbl = [&](size_t pos, double* v) noexcept -> bool {
+        const uint8_t* rp = row_ptrs[order[pos]];
+        if (ooc::TupleRowLayout::IsNullBit(rp, call.arg_col)) {
+          return false;
+        }
+        std::memcpy(v, rp + col_off, sizeof(double));
+        return true;
+      };
+
+      if (call.kind == TupleWinKind::kRowNumber) {
+        for (size_t i = p_start; i < p_end; ++i) {
+          ob.ints[i] = static_cast<int64_t>(i - p_start + 1);
+          ob.nulls[i] = 0;
+        }
+        continue;
+      }
+      if (call.kind == TupleWinKind::kRank ||
+          call.kind == TupleWinKind::kDenseRank) {
+        int64_t dense = 0;
+        size_t pos = p_start;
+        while (pos < p_end) {
+          size_t peer_end = pos + 1;
+          while (peer_end < p_end && same_peer(pos, peer_end)) {
+            ++peer_end;
+          }
+          ++dense;
+          const int64_t rank_val = (call.kind == TupleWinKind::kRank)
+                                       ? static_cast<int64_t>(pos - p_start + 1)
+                                       : dense;
+          for (size_t j = pos; j < peer_end; ++j) {
+            ob.ints[j] = rank_val;
+            ob.nulls[j] = 0;
+          }
+          pos = peer_end;
+        }
+        continue;
+      }
+
+      // Accumulator state for COUNT/SUM/AVG/MIN/MAX.
+      int64_t cnt = 0;
+      __int128 sum_i = 0;
+      double sum_d = 0.0;
+      int64_t ext_i = 0;
+      double ext_d = 0.0;
+      bool has_val = false;
+      auto step_row = [&](size_t pos) noexcept -> bool {
+        switch (call.kind) {
+          case TupleWinKind::kCountStar:
+            ++cnt;
+            return true;
+          case TupleWinKind::kCountCol: {
+            const uint8_t* rp = row_ptrs[order[pos]];
+            if (!ooc::TupleRowLayout::IsNullBit(rp, call.arg_col)) {
+              ++cnt;
+            }
+            return true;
+          }
+          case TupleWinKind::kSumInt:
+          case TupleWinKind::kAvgInt: {
+            int64_t v = 0;
+            if (read_int(pos, &v)) {
+              sum_i += v;
+              ++cnt;
+              has_val = true;
+            }
+            return true;
+          }
+          case TupleWinKind::kSumDouble:
+          case TupleWinKind::kAvgDouble: {
+            double v = 0.0;
+            if (read_dbl(pos, &v)) {
+              sum_d += v;
+              ++cnt;
+              has_val = true;
+            }
+            return true;
+          }
+          case TupleWinKind::kMinInt: {
+            int64_t v = 0;
+            if (read_int(pos, &v)) {
+              if (!has_val || v < ext_i) {
+                ext_i = v;
+                has_val = true;
+              }
+            }
+            return true;
+          }
+          case TupleWinKind::kMaxInt: {
+            int64_t v = 0;
+            if (read_int(pos, &v)) {
+              if (!has_val || v > ext_i) {
+                ext_i = v;
+                has_val = true;
+              }
+            }
+            return true;
+          }
+          case TupleWinKind::kMinDouble: {
+            double v = 0.0;
+            if (read_dbl(pos, &v)) {
+              if (std::isnan(v)) {
+                return false;
+              }
+              if (!has_val || v < ext_d) {
+                ext_d = v;
+                has_val = true;
+              }
+            }
+            return true;
+          }
+          case TupleWinKind::kMaxDouble: {
+            double v = 0.0;
+            if (read_dbl(pos, &v)) {
+              if (std::isnan(v)) {
+                return false;
+              }
+              if (!has_val || v > ext_d) {
+                ext_d = v;
+                has_val = true;
+              }
+            }
+            return true;
+          }
+          default:
+            return false;
+        }
+      };
+      auto emit_range = [&](size_t lo, size_t hi) noexcept -> bool {
+        switch (call.kind) {
+          case TupleWinKind::kCountStar:
+          case TupleWinKind::kCountCol:
+            for (size_t j = lo; j < hi; ++j) {
+              ob.ints[j] = cnt;
+              ob.nulls[j] = 0;
+            }
+            return true;
+          case TupleWinKind::kSumInt:
+            if (!has_val) {
+              return true;
+            }
+            if (sum_i < std::numeric_limits<int64_t>::min() ||
+                sum_i > std::numeric_limits<int64_t>::max()) {
+              return false;
+            }
+            for (size_t j = lo; j < hi; ++j) {
+              ob.ints[j] = static_cast<int64_t>(sum_i);
+              ob.nulls[j] = 0;
+            }
+            return true;
+          case TupleWinKind::kSumDouble:
+            if (!has_val) {
+              return true;
+            }
+            for (size_t j = lo; j < hi; ++j) {
+              ob.dbls[j] = sum_d;
+              ob.nulls[j] = 0;
+            }
+            return true;
+          case TupleWinKind::kAvgInt:
+            if (cnt == 0) {
+              return true;
+            }
+            for (size_t j = lo; j < hi; ++j) {
+              ob.dbls[j] =
+                  static_cast<double>(sum_i) / static_cast<double>(cnt);
+              ob.nulls[j] = 0;
+            }
+            return true;
+          case TupleWinKind::kAvgDouble:
+            if (cnt == 0) {
+              return true;
+            }
+            for (size_t j = lo; j < hi; ++j) {
+              ob.dbls[j] = sum_d / static_cast<double>(cnt);
+              ob.nulls[j] = 0;
+            }
+            return true;
+          case TupleWinKind::kMinInt:
+          case TupleWinKind::kMaxInt:
+            if (!has_val) {
+              return true;
+            }
+            for (size_t j = lo; j < hi; ++j) {
+              ob.ints[j] = ext_i;
+              ob.nulls[j] = 0;
+            }
+            return true;
+          case TupleWinKind::kMinDouble:
+          case TupleWinKind::kMaxDouble:
+            if (!has_val) {
+              return true;
+            }
+            for (size_t j = lo; j < hi; ++j) {
+              ob.dbls[j] = ext_d;
+              ob.nulls[j] = 0;
+            }
+            return true;
+          default:
+            return false;
+        }
+      };
+
+      if (call.frame == TupleFrameKind::kWholePartition) {
+        for (size_t i = p_start; i < p_end; ++i) {
+          if (!step_row(i)) {
+            return std::shared_ptr<PipelineSource>{};
+          }
+        }
+        if (!emit_range(p_start, p_end)) {
+          return std::shared_ptr<PipelineSource>{};
+        }
+      } else if (call.frame == TupleFrameKind::kRowsUnboundedToCurrent) {
+        for (size_t i = p_start; i < p_end; ++i) {
+          if (!step_row(i) || !emit_range(i, i + 1)) {
+            return std::shared_ptr<PipelineSource>{};
+          }
+        }
+      } else {
+        size_t pos = p_start;
+        while (pos < p_end) {
+          size_t peer_end = pos + 1;
+          while (peer_end < p_end && same_peer(pos, peer_end)) {
+            ++peer_end;
+          }
+          for (size_t j = pos; j < peer_end; ++j) {
+            if (!step_row(j)) {
+              return std::shared_ptr<PipelineSource>{};
+            }
+          }
+          if (!emit_range(pos, peer_end)) {
+            return std::shared_ptr<PipelineSource>{};
+          }
+          pos = peer_end;
+        }
+      }
+    }
+    p_start = p_end;
+  }
+
+  // Pack output columns into an immutable TupleDataCollection.
+  ooc::TupleRowLayout out_layout;
+  if (!out_layout.Initialize(output_schema_)) {
+    return std::shared_ptr<PipelineSource>{};
+  }
+  auto out_col = std::make_shared<ooc::TupleDataCollection>(out_layout);
+  std::vector<uint32_t> inv_order;
+  if (preserve_input_order_) {
+    inv_order.resize(n);
+    for (size_t pos = 0; pos < n; ++pos) {
+      inv_order[order[pos]] = static_cast<uint32_t>(pos);
+    }
+  }
+  std::vector<const uint8_t*> batch_ptrs;
+  batch_ptrs.reserve(kDefaultVectorSize);
+  DataChunk chunk;
+  for (size_t base = 0; base < n; base += kDefaultVectorSize) {
+    const size_t take = std::min(kDefaultVectorSize, n - base);
+    batch_ptrs.resize(take);
+    for (size_t i = 0; i < take; ++i) {
+      const size_t orig_idx =
+          preserve_input_order_ ? (base + i) : order[base + i];
+      batch_ptrs[i] = row_ptrs[orig_idx];
+    }
+    in_mem_tuples_->GatherRowsToChunk(batch_ptrs, &chunk);
+    std::vector<ColumnVector> all_cols;
+    all_cols.reserve(input_schema_.ColumnCount() + calls.size());
+    for (size_t c = 0; c < chunk.ColumnCount(); ++c) {
+      all_cols.push_back(std::move(chunk.ColumnAt(c)));
+    }
+    for (size_t ci = 0; ci < calls.size(); ++ci) {
+      const OutBuffer& ob = out_bufs[ci];
+      ColumnVector wcol(calls[ci].out_type, /*is_unsigned=*/false);
+      wcol.Reserve(take);
+      if (preserve_input_order_) {
+        std::vector<uint8_t> bnulls(take);
+        if (ob.is_double) {
+          std::vector<double> bdbls(take);
+          for (size_t i = 0; i < take; ++i) {
+            const size_t spos = inv_order[base + i];
+            bdbls[i] = ob.dbls[spos];
+            bnulls[i] = ob.nulls[spos];
+          }
+          wcol.AppendDoubleBatch(bdbls.data(), bnulls.data(), take);
+        } else {
+          std::vector<int64_t> bints(take);
+          for (size_t i = 0; i < take; ++i) {
+            const size_t spos = inv_order[base + i];
+            bints[i] = ob.ints[spos];
+            bnulls[i] = ob.nulls[spos];
+          }
+          wcol.AppendIntBatch(calls[ci].out_type, false, bints.data(),
+                              bnulls.data(), take);
+        }
+      } else {
+        if (ob.is_double) {
+          wcol.AppendDoubleBatch(ob.dbls.data() + base, ob.nulls.data() + base,
+                                 take);
+        } else {
+          wcol.AppendIntBatch(calls[ci].out_type, false, ob.ints.data() + base,
+                              ob.nulls.data() + base, take);
+        }
+      }
+      all_cols.push_back(std::move(wcol));
+    }
+    chunk.AdoptColumns(std::move(all_cols), take, /*pos_source=*/nullptr,
+                       /*populate_zone_maps=*/false);
+    if (!out_col->AppendChunk(chunk)) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+  }
+
+  RecordPeakRows(*runtime_peak_resident_rows_, n);
+  runtime_partitions_->store(part_count, std::memory_order_relaxed);
+  in_mem_tuples_.reset();
+  grant_cache_.reset();
+  *handled = true;
+  return std::make_shared<TupleCollectionSource>(std::move(out_col), "Window");
+}
+
 Status OocWindowSink::TransitionToOoc(PipelineContext* ctx) {
   if (ooc_mode_) {
     return Status::kSuccess;
   }
   if (topk_state_ != nullptr) {
     return TransitionTopKToOoc(ctx);
+  }
+  if (in_mem_tuples_.has_value()) {
+    MaterializeTuplesToRows();
   }
   if (groups_.empty()) {
     auto local_store = MakeWindowSpillStore(
@@ -7026,7 +7696,9 @@ Status OocWindowSink::OnSpillRequested(PipelineContext* ctx) {
     }
     return Status::kSuccess;
   }
-  if (!ooc_mode_ && (!in_mem_rows_.empty() || topk_state_ != nullptr)) {
+  if (!ooc_mode_ && (!in_mem_rows_.empty() ||
+                     (in_mem_tuples_.has_value() && !in_mem_tuples_->Empty()) ||
+                     topk_state_ != nullptr)) {
     RETURN_IF_FAIL(TransitionToOoc(ctx));
   }
   if (stage0_sorter_ != nullptr) {
@@ -7332,6 +8004,43 @@ Status OocWindowSink::Consume(PipelineContext* ctx, size_t worker_id,
     return Status::kSuccess;
   }
 
+  if (!ooc_mode_ && in_mem_tuples_.has_value()) {
+    const size_t est_bytes = input.Size() * in_mem_tuples_->Layout().RowWidth();
+    if (always_spill ||
+        WillAddExceed(buffered_bytes_, est_bytes, in_mem_budget_) ||
+        (grant_cache_.has_value() && !grant_cache_->Reserve(est_bytes))) {
+      RETURN_IF_FAIL(TransitionToOoc(ctx));
+    } else {
+      const size_t before_bytes = in_mem_tuples_->MemoryBytes();
+      if (in_mem_tuples_->AppendChunk(input)) {
+        const size_t actual_delta =
+            in_mem_tuples_->MemoryBytes() >= before_bytes
+                ? (in_mem_tuples_->MemoryBytes() - before_bytes)
+                : 0;
+        if (grant_cache_.has_value()) {
+          if (actual_delta > est_bytes) {
+            if (!grant_cache_->Reserve(actual_delta - est_bytes)) {
+              buffered_bytes_ += est_bytes;
+              RETURN_IF_FAIL(TransitionToOoc(ctx));
+              return Status::kSuccess;
+            }
+          } else if (est_bytes > actual_delta) {
+            grant_cache_->Release(est_bytes - actual_delta);
+          }
+        }
+        buffered_bytes_ += actual_delta;
+        if (buffered_bytes_ > in_mem_budget_) {
+          RETURN_IF_FAIL(TransitionToOoc(ctx));
+        }
+        return Status::kSuccess;
+      }
+      if (grant_cache_.has_value()) {
+        grant_cache_->Release(est_bytes);
+      }
+      MaterializeTuplesToRows();
+    }
+  }
+
   // OocWindowSink buffers materialized `Row` objects in `in_mem_rows_`, which
   // are 4-8x larger than packed columnar `DataChunk` storage; charge the
   // materialized row footprint so tight grants trigger `TransitionToOoc`
@@ -7439,6 +8148,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
   if (!ooc_mode_) {
     if (row_number_topk_active_ && topk_state_ != nullptr) {
       return FinalizeRowNumberTopK(ctx);
+    }
+    if (in_mem_tuples_.has_value()) {
+      bool handled = false;
+      ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, tuple_src,
+                       TryFinalizeTupleWindow(ctx, &handled));
+      if (handled) {
+        return tuple_src;
+      }
+      MaterializeTuplesToRows();
     }
     bool output_exceeded_budget = false;
     if (!in_mem_rows_.empty() && !groups_.empty()) {
