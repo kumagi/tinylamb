@@ -238,11 +238,7 @@ class PipelineGroupTable {
   [[nodiscard]] StatusOr<Row> Finish(size_t group);
   [[nodiscard]] size_t size() const { return keys_.size(); }
   [[nodiscard]] bool empty() const { return keys_.empty(); }
-  [[nodiscard]] const Row& Key(size_t group) const {
-    const Row* key = keys_.at(group);
-    assert(key != nullptr);
-    return *key;
-  }
+  [[nodiscard]] const Row& Key(size_t group) const { return keys_.at(group); }
   [[nodiscard]] size_t AggregateCount() const {
     return keys_.empty() ? aggregates_->size() : aggregate_count_;
   }
@@ -266,11 +262,16 @@ class PipelineGroupTable {
     }
     states_.back()->emplace_back(std::forward<Args>(args)...);
   }
+  struct KeySlot {
+    uint32_t group_plus_1{0};
+    uint32_t hash32{0};
+  };
+  void RehashTable(size_t min_capacity);
   const Schema* input_schema_;
   const std::vector<const AggregateExpression*>* aggregates_;
   size_t aggregate_count_{0};
-  relational_detail::GroupKeyMap index_{};
-  std::vector<const Row*> keys_;
+  std::vector<KeySlot> table_;
+  std::deque<Row> keys_;
   static constexpr size_t kStateBlockElements = 512;
   std::vector<
       std::unique_ptr<std::vector<relational_detail::AggregateAccumulator>>>

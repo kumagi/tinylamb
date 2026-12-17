@@ -2267,28 +2267,78 @@ void PipelineGroupTable::AppendGroupStates() {
   }
 }
 
+void PipelineGroupTable::RehashTable(size_t min_capacity) {
+  size_t cap = 16;
+  while (cap < min_capacity) {
+    cap <<= 1U;
+  }
+  std::vector<KeySlot> next(cap);
+  const size_t mask = cap - 1;
+  const relational_detail::GroupKeyTransparentHash hasher{};
+  for (size_t gid = 0; gid < keys_.size(); ++gid) {
+    const size_t h = hasher(keys_[gid]);
+    const auto h32 = static_cast<uint32_t>((h >> 32) ^ h);
+    size_t slot = h & mask;
+    while (next[slot].group_plus_1 != 0) {
+      slot = (slot + 1) & mask;
+    }
+    next[slot] =
+        KeySlot{.group_plus_1 = static_cast<uint32_t>(gid + 1), .hash32 = h32};
+  }
+  table_.swap(next);
+}
+
 StatusOr<size_t> PipelineGroupTable::FindOrCreate(
     const std::vector<Value>& canonical_key) {
   RETURN_IF_FAIL(CheckAggregateList());
-  const auto found = index_.find(canonical_key);
-  if (found != index_.end()) {
-    return found->second;
+  if ((keys_.size() + 1) * 10 >= table_.size() * 7) {
+    RehashTable(std::max<size_t>(16, table_.size() * 2));
+  }
+  const relational_detail::GroupKeyTransparentHash hasher{};
+  const relational_detail::GroupKeyTransparentEqual eq{};
+  const size_t h = hasher(canonical_key);
+  const auto h32 = static_cast<uint32_t>((h >> 32) ^ h);
+  const size_t mask = table_.size() - 1;
+  size_t slot = h & mask;
+  while (table_[slot].group_plus_1 != 0) {
+    const size_t gid = static_cast<size_t>(table_[slot].group_plus_1 - 1);
+    if (table_[slot].hash32 == h32 && eq(canonical_key, keys_[gid])) {
+      return gid;
+    }
+    slot = (slot + 1) & mask;
   }
   const size_t group = keys_.size();
-  const auto node = index_.emplace(Row(canonical_key), group).first;
-  keys_.push_back(&node->first);
+  keys_.emplace_back(canonical_key);
+  table_[slot] =
+      KeySlot{.group_plus_1 = static_cast<uint32_t>(group + 1), .hash32 = h32};
   AppendGroupStates();
   return group;
 }
 
 StatusOr<size_t> PipelineGroupTable::FindOrCreate(Row key) {
   RETURN_IF_FAIL(CheckAggregateList());
-  auto [iterator, inserted] = index_.emplace(std::move(key), keys_.size());
-  if (inserted) {
-    keys_.push_back(&iterator->first);
-    AppendGroupStates();
+  if ((keys_.size() + 1) * 10 >= table_.size() * 7) {
+    RehashTable(std::max<size_t>(16, table_.size() * 2));
   }
-  return iterator->second;
+  const relational_detail::GroupKeyTransparentHash hasher{};
+  const relational_detail::GroupKeyTransparentEqual eq{};
+  const size_t h = hasher(key);
+  const auto h32 = static_cast<uint32_t>((h >> 32) ^ h);
+  const size_t mask = table_.size() - 1;
+  size_t slot = h & mask;
+  while (table_[slot].group_plus_1 != 0) {
+    const size_t gid = static_cast<size_t>(table_[slot].group_plus_1 - 1);
+    if (table_[slot].hash32 == h32 && eq(key, keys_[gid])) {
+      return gid;
+    }
+    slot = (slot + 1) & mask;
+  }
+  const size_t group = keys_.size();
+  keys_.push_back(std::move(key));
+  table_[slot] =
+      KeySlot{.group_plus_1 = static_cast<uint32_t>(group + 1), .hash32 = h32};
+  AppendGroupStates();
+  return group;
 }
 
 Status PipelineGroupTable::Accumulate(size_t group, const Row& row) {
@@ -2386,7 +2436,7 @@ StatusOr<Row> PipelineGroupTable::Finish(size_t group) {
 }
 
 void PipelineGroupTable::Clear() {
-  index_.clear();
+  table_.clear();
   keys_.clear();
   if (states_.size() > 1) {
     states_.resize(1);
@@ -7059,6 +7109,22 @@ OocGroupAggSink::TryConsumeExactRowCount(PipelineContext* /*ctx*/,
     grant_cache_->ReleaseAll();
   }
   consumer_guard_.reset();
+  if (!out_rows.empty() &&
+      output_schema_.ColumnCount() == out_rows.front().Count()) {
+    std::vector<DataChunk> chunks;
+    chunks.reserve((out_rows.size() + kDefaultVectorSize - 1) /
+                   kDefaultVectorSize);
+    for (size_t base = 0; base < out_rows.size(); base += kDefaultVectorSize) {
+      const size_t take = std::min(kDefaultVectorSize, out_rows.size() - base);
+      DataChunk chunk(output_schema_, take);
+      for (size_t i = 0; i < take; ++i) {
+        chunk.Append(std::move(out_rows[base + i]));
+      }
+      chunks.push_back(std::move(chunk));
+    }
+    return std::make_shared<ChunkVectorSource>(std::move(chunks),
+                                               label_ + "Output");
+  }
   return std::make_shared<RowVectorSource>(std::move(out_rows),
                                            label_ + "Output");
 }
