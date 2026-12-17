@@ -143,7 +143,7 @@ bool PredEnforcedByEquiJoin(const Plan& plan, const Schema& root_sc, int o1,
       (prod->Kind() != JK::kInner && prod->Kind() != JK::kSemi)) {
     return false;
   }
-  if (!prod->LeftKeys().empty() &&
+  if (prod->RightIndex() == nullptr && !prod->LeftKeys().empty() &&
       prod->LeftKeys().size() == prod->RightKeys().size()) {
     for (size_t i = 0; i < prod->LeftKeys().size(); ++i) {
       if (i < prod->KeyNullSafe().size() && prod->KeyNullSafe()[i]) {

@@ -1729,9 +1729,9 @@ Status ParallelTableScanSource::PrepareMorsels(PipelineContext* ctx) {
     for (const auto& blk : lstable_store_->blocks) {
       total_rows += blk.row_count;
     }
-    if (n_blocks < 16 && total_rows >= 65536) {
+    if (n_blocks < 32 && total_rows >= 32768) {
       const uint32_t slice_rows = std::max<uint32_t>(
-          16384U, static_cast<uint32_t>(((total_rows / 16U) + 1023U) & ~1023U));
+          8192U, static_cast<uint32_t>(((total_rows / 32U) + 1023U) & ~1023U));
       for (size_t bi = 0; bi < n_blocks; ++bi) {
         const uint32_t rc = lstable_store_->blocks[bi].row_count;
         for (uint32_t r0 = 0; r0 < rc; r0 += slice_rows) {

@@ -24,9 +24,9 @@ class Encoder;
 class Decoder;
 class TableStatistics;
 
-inline constexpr size_t kHistogramBucketCount = 16;
+inline constexpr size_t kHistogramBucketCount = 64;
 inline constexpr size_t kBoundaryValueCount = 5;
-inline constexpr size_t kMostCommonValueCount = 5;
+inline constexpr size_t kMostCommonValueCount = 16;
 
 struct ValueFrequency {
   Value value;

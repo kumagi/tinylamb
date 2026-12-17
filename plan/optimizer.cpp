@@ -1448,9 +1448,10 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
   const bool exists = qe.Exists();
   neg = neg != qe.Negated();
   const SelectStatement& sub = *qe.Query();
-  if (!sub.WithQueries().empty() || !sub.GroupBy().empty() || sub.Having() ||
-      sub.HasLimit() || sub.Offset() != 0 || sub.Distinct() ||
-      sub.Sources().empty() || (exists && qe.Test()) ||
+  const bool limit_ok =
+      !sub.HasLimit() || (exists && sub.Offset() == 0 && sub.Limit() > 0);
+  if (!sub.WithQueries().empty() || sub.Having() || !limit_ok ||
+      sub.Offset() != 0 || sub.Sources().empty() || (exists && qe.Test()) ||
       (!exists && (sub.SelectList().size() != 1 ||
                    !IsCol(sub.SelectList().front().expression))) ||
       rg::any_of(sub.SelectList(), [](const Named& i) {
