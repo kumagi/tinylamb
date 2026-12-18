@@ -196,6 +196,67 @@ TEST(DataChunkTest, JoinedGatherMapsBothSidesAndKeepsPositions) {
   EXPECT_EQ(out.PositionAt(1), RowPosition(1, 2));
 }
 
+TEST(DataChunkTest, JoinedGatherNullExtendsOuterRowsAndComposesOnce) {
+  OocQueryMetrics metrics;
+  OocQueryScope scope(&metrics);
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  DataChunk left(schema, 3), right(schema, 2), out;
+  left.Append(Row({Value(1), Value("L0")}), RowPosition(2, 0));
+  left.Append(Row({Value(2), Value("L1")}), RowPosition(2, 1));
+  left.Append(Row({Value(3), Value("L2")}), RowPosition(2, 2));
+  right.Append(Row({Value(1), Value("R0")}), RowPosition(5, 0));
+  right.Append(Row({Value(3), Value("R1")}), RowPosition(5, 1));
+  left.SetSelection(std::array<uint32_t, 2>{2, 0});
+  const uint32_t li[] = {0, 1, kNullRowIndex};
+  const uint32_t ri[] = {1, kNullRowIndex, 0};
+
+  out.AppendJoinedGather(left, right, JoinMatches{li, ri}, true);
+
+  ASSERT_EQ(out.Size(), 3U);
+  EXPECT_EQ(out.RowAt(0), Row({Value(3), Value("L2"), Value(3), Value("R1")}));
+  EXPECT_EQ(out.RowAt(1), Row({Value(1), Value("L0"), Value(), Value()}));
+  EXPECT_EQ(out.RowAt(2), Row({Value(), Value(), Value(1), Value("R0")}));
+  EXPECT_EQ(out.PositionAt(0), RowPosition(2, 2));
+  EXPECT_EQ(out.PositionAt(1), RowPosition(2, 0));
+  EXPECT_EQ(out.PositionAt(2), RowPosition());
+  const auto snap = metrics.Snapshot();
+  EXPECT_GT(snap.copied_bytes, 0U);
+  EXPECT_EQ(snap.row_conversions, 3U);
+}
+
+TEST(DataChunkTest, UnifiedFormatTracksLifetimeAndComposeRowMapping) {
+  ColumnVector col(ValueType::kInt64);
+  col.Append(Value(int64_t{10}));
+  col.Append(Value(int64_t{20}));
+  col.Append(Value(int64_t{30}));
+  const UnifiedVectorFormat uvf = col.ToUnifiedFormat();
+  EXPECT_TRUE(uvf.IsValid());
+  EXPECT_EQ(uvf.IntAt(1), 20);
+
+  const uint32_t inner_idx[] = {2, 0, kNullRowIndex};
+  const uint32_t outer_idx[] = {1, 0, 2, kNullRowIndex, 0};
+  std::vector<uint32_t> composed;
+  ComposeRowMapping(RowMapping{0, inner_idx}, outer_idx, &composed);
+  ASSERT_EQ(composed.size(), 5U);
+  EXPECT_EQ(composed[0], 0U);
+  EXPECT_EQ(composed[1], 2U);
+  EXPECT_EQ(composed[2], kNullRowIndex);
+  EXPECT_EQ(composed[3], kNullRowIndex);
+  EXPECT_EQ(composed[4], 2U);
+
+  UnifiedVectorFormat null_ext = col.ToUnifiedFormat();
+  null_ext.rows = RowMapping{0, composed.data()};
+  EXPECT_FALSE(null_ext.IsNull(0));
+  EXPECT_EQ(null_ext.IntAt(1), 30);
+  EXPECT_TRUE(null_ext.IsNull(2));
+  EXPECT_TRUE(null_ext.IsNull(3));
+
+  col.Reset();
+  EXPECT_FALSE(uvf.IsValid());
+  EXPECT_FALSE(null_ext.IsValid());
+}
+
 TEST(DataChunkTest, EmptyReboundColumnDoesNotAdvertiseCollation) {
   ColumnVector column(ValueType::kNull);
   column.RebindEmptyType(ValueType::kVarChar, false,

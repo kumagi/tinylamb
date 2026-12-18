@@ -102,7 +102,13 @@ void UpdateZoneMapIndexed(const ColumnVector& column, size_t count,
   }
   if (column.IsConstant()) {
     const Value v = column.ValueAt(0);
-    for (size_t i = 0; i < count; ++i) zone_map->Add(v);
+    for (size_t i = 0; i < count; ++i) {
+      if (index_at(i) == kNullRowIndex) {
+        zone_map->AddNulls(1);
+      } else {
+        zone_map->Add(v);
+      }
+    }
     return;
   }
   const VT t = column.Type();
@@ -111,7 +117,12 @@ void UpdateZoneMapIndexed(const ColumnVector& column, size_t count,
       t == VT::kBytes || t == VT::kArray || t == VT::kStruct ||
       t == VT::kNumeric) {
     for (size_t i = 0; i < count; ++i) {
-      UpdateZoneMapFrom(column, index_at(i), zone_map);
+      const size_t row = index_at(i);
+      if (row == kNullRowIndex) {
+        zone_map->AddNulls(1);
+      } else {
+        UpdateZoneMapFrom(column, row, zone_map);
+      }
     }
     return;
   }
@@ -131,7 +142,7 @@ void UpdateZoneMapIndexed(const ColumnVector& column, size_t count,
   auto scan_col = [&](auto&& on_non_null) {
     for (size_t i = 0; i < count; ++i) {
       const size_t row = index_at(i);
-      if (any_null_word && column.IsNull(row)) {
+      if (row == kNullRowIndex || (any_null_word && column.IsNull(row))) {
         ++null_cnt;
         continue;
       }
@@ -239,7 +250,7 @@ template <typename Fn>
 void WithPhysicalSelection(const DataChunk& source, const uint32_t* selection,
                            size_t count, Fn&& fn) {
   for (size_t i = 0; i < count; ++i) {
-    if (selection[i] >= source.Size()) {
+    if (selection[i] != kNullRowIndex && selection[i] >= source.Size()) {
       CHECK_MSG(false, "data chunk append row out of range");
     }
   }
@@ -251,14 +262,16 @@ void WithPhysicalSelection(const DataChunk& source, const uint32_t* selection,
   if (count <= kDefaultVectorSize) {
     std::array<uint32_t, kDefaultVectorSize> phys{};
     for (size_t i = 0; i < count; ++i) {
-      phys[i] = src_sel[selection[i]];
+      phys[i] =
+          selection[i] == kNullRowIndex ? kNullRowIndex : src_sel[selection[i]];
     }
     fn(phys.data());
     return;
   }
   std::vector<uint32_t> phys(count);
   for (size_t i = 0; i < count; ++i) {
-    phys[i] = src_sel[selection[i]];
+    phys[i] =
+        selection[i] == kNullRowIndex ? kNullRowIndex : src_sel[selection[i]];
   }
   fn(phys.data());
 }
@@ -604,8 +617,17 @@ void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
   if (count == 0) {
     return;
   }
+  bool has_null_sentinel = false;
+  if (selection != nullptr) {
+    for (size_t i = 0; i < count; ++i) {
+      if (selection[i] == kNullRowIndex) {
+        has_null_sentinel = true;
+        break;
+      }
+    }
+  }
   if (source.is_constant_) {
-    if (size_ == 0 && !heterogeneous_ &&
+    if (!has_null_sentinel && size_ == 0 && !heterogeneous_ &&
         (type_ == ValueType::kNull || type_ == source.type_)) {
       SetConstant(source.ValueAt(0), count);
       return;
@@ -615,7 +637,11 @@ void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
     }
     const Value cv = source.ValueAt(0);
     for (size_t i = 0; i < count; ++i) {
-      Append(cv);
+      if (has_null_sentinel && selection[i] == kNullRowIndex) {
+        Append(Value{});
+      } else {
+        Append(cv);
+      }
     }
     return;
   }
@@ -633,7 +659,8 @@ void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
     source.MaterializeDictStrings();
   if (&source == this || source.IsHeterogeneous() || heterogeneous_) {
     for (size_t i = 0; i < count; ++i) {
-      Append(source.ValueAt(index_at(i)));
+      const size_t idx = index_at(i);
+      Append(idx == kNullRowIndex ? Value{} : source.ValueAt(idx));
     }
     return;
   }
@@ -643,13 +670,26 @@ void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
   }
   if (!PrepareBatchAppend(source)) {
     for (size_t i = 0; i < count; ++i) {
-      AppendFrom(source, index_at(i));
+      const size_t idx = index_at(i);
+      if (idx == kNullRowIndex) {
+        Append(Value{});
+      } else {
+        AppendFrom(source, idx);
+      }
     }
     return;
   }
   const size_t old_size = size_;
   ResizeBitmapForAppend(count);
-  if (!source.null_bitmap_.empty()) {
+  if (has_null_sentinel) {
+    const bool src_has_nulls = !source.null_bitmap_.empty();
+    for (size_t i = 0; i < count; ++i) {
+      const uint32_t idx = selection[i];
+      if (idx == kNullRowIndex || (src_has_nulls && source.IsNull(idx))) {
+        EnsureNullBit(old_size + i, true);
+      }
+    }
+  } else if (!source.null_bitmap_.empty()) {
     if (selection == nullptr && (old_size % 64) == 0 && (offset % 64) == 0) {
       const size_t dst_word = old_size / 64;
       const size_t src_word_base = offset / 64;
@@ -688,8 +728,16 @@ void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
     dict_materialized_ = false;
     strings_materialized_ = false;
     dict_codes_.resize(size_);
-    for (size_t i = 0; i < count; ++i)
-      dict_codes_[old_size + i] = source.dict_codes_[index_at(i)];
+    if (has_null_sentinel) {
+      for (size_t i = 0; i < count; ++i) {
+        const uint32_t idx = selection[i];
+        dict_codes_[old_size + i] =
+            idx == kNullRowIndex ? uint8_t{0} : source.dict_codes_[idx];
+      }
+    } else {
+      for (size_t i = 0; i < count; ++i)
+        dict_codes_[old_size + i] = source.dict_codes_[index_at(i)];
+    }
     ObserveSourceCollation(source);
     return;
   }
@@ -704,6 +752,14 @@ void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
     dst_vec.resize(old_size + count);
     auto* dst = dst_vec.data() + old_size;
     const auto* src = src_vec.data();
+    if (has_null_sentinel) {
+      using Elem = std::decay_t<decltype(dst[0])>;
+      for (size_t i = 0; i < count; ++i) {
+        const uint32_t idx = selection[i];
+        dst[i] = idx == kNullRowIndex ? Elem{} : src[idx];
+      }
+      return;
+    }
     for (size_t i = 0; i < count; ++i) {
       dst[i] = src[selection[i]];
     }
@@ -724,6 +780,14 @@ void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
         string_slices_.insert(string_slices_.end(),
                               source.string_slices_.begin() + begin_off,
                               source.string_slices_.begin() + end_off);
+      } else if (has_null_sentinel) {
+        ReserveGeometric(string_slices_, count);
+        for (size_t i = 0; i < count; ++i) {
+          const uint32_t idx = selection[i];
+          string_slices_.push_back(idx == kNullRowIndex
+                                       ? StringSlice{}
+                                       : source.string_slices_[idx]);
+        }
       } else {
         ReserveGeometric(string_slices_, count);
         for (size_t i = 0; i < count; ++i) {
@@ -1315,6 +1379,8 @@ UnifiedVectorFormat ColumnVector::ToUnifiedFormat(
   UnifiedVectorFormat uvf;
   uvf.type = type_;
   uvf.is_unsigned = unsigned_;
+  uvf.source = this;
+  uvf.generation = generation_;
   if (chunk != nullptr && chunk->HasSelection()) {
     uvf.rows = chunk->Rows();
   }
@@ -1344,6 +1410,7 @@ UnifiedVectorFormat ColumnVector::ToUnifiedFormat(
 }
 
 void ColumnVector::Reset() {
+  ++generation_;
   size_ = 0;
   is_constant_ = false;
   const_is_null_ = false;
@@ -1879,7 +1946,9 @@ void DataChunk::AppendPositionsGather(const DataChunk& source,
                                       const uint32_t* selection, size_t count) {
   ReserveGeometric(positions_, count);
   for (size_t i = 0; i < count; ++i) {
-    positions_.push_back(source.PositionAtPhysical(selection[i]));
+    const uint32_t idx = selection[i];
+    positions_.push_back(idx == kNullRowIndex ? RowPosition{}
+                                              : source.PositionAtPhysical(idx));
   }
 }
 
@@ -2097,6 +2166,12 @@ void DataChunk::AppendJoinedGather(const DataChunk& left,
     const ValueType t = col.Type();
     return t == ValueType::kInt64 || t == ValueType::kDate;
   };
+  const bool track_copy = OocQueryScope::CurrentScope() != nullptr;
+  size_t bytes_before = 0;
+  if (track_copy) {
+    bytes_before = positions_.size() * sizeof(RowPosition);
+    for (const auto& col : columns_) bytes_before += col.BufferBytes();
+  }
   WithPhysicalSelection(
       left, matches.left.data(), count, [&](const uint32_t* left_sel) {
         WithPhysicalSelection(
@@ -2114,6 +2189,13 @@ void DataChunk::AppendJoinedGather(const DataChunk& left,
                                     count);
             });
       });
+  if (track_copy) {
+    size_t bytes_after = positions_.size() * sizeof(RowPosition);
+    for (const auto& col : columns_) bytes_after += col.BufferBytes();
+    if (bytes_after > bytes_before) {
+      OocQueryScope::RecordCopy(bytes_after - bytes_before);
+    }
+  }
   size_ += count;
 }
 
@@ -2271,6 +2353,7 @@ void DataChunk::ProjectColumnsInPlace(std::span<const size_t> projected_cols) {
 
 Row DataChunk::RowAt(size_t row_index) const {
   assert(row_index < Size() && "DataChunk::RowAt out of range");
+  OocQueryScope::RecordRowConversion(1);
   const size_t phys = MapRowIndex(row_index);
   std::vector<Value> values;
   values.reserve(columns_.size());

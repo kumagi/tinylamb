@@ -183,6 +183,10 @@ struct UnifiedVectorFormat {
   const StringSlice* strings{nullptr};
   const uint8_t* dict_codes{nullptr};
   const std::vector<std::string>* dict_entries{nullptr};
+  const ColumnVector* source{nullptr};
+  uint64_t generation{0};
+
+  [[nodiscard]] bool IsValid() const noexcept;
 
   [[nodiscard]] size_t RowIndex(size_t logical_row) const noexcept {
     if (format == VectorFormat::kConstant) {
@@ -192,6 +196,9 @@ struct UnifiedVectorFormat {
   }
 
   [[nodiscard]] bool IsNull(size_t logical_row) const noexcept {
+    if (rows.IsNullRow(logical_row)) {
+      return true;
+    }
     if (format == VectorFormat::kConstant) {
       return const_is_null;
     }
@@ -341,6 +348,10 @@ class ColumnVector {
   [[nodiscard]] const std::vector<std::string>& DictEntries() const noexcept {
     return *dict_entries_;
   }
+  [[nodiscard]] const void* DictIdentity() const noexcept {
+    return dict_entries_.get();
+  }
+  [[nodiscard]] uint64_t Generation() const noexcept { return generation_; }
   [[nodiscard]] const std::vector<Value>& NestedData() const noexcept {
     return nested_;
   }
@@ -384,6 +395,7 @@ class ColumnVector {
     is_constant_ = false;
     const_is_null_ = false;
     std::vector<Value>().swap(nested_);
+    ++generation_;
     return true;
   }
   // VARCHAR only: shared collator across all rows (degrades to kNone on mix).
@@ -457,7 +469,12 @@ class ColumnVector {
   std::vector<uint8_t> dict_codes_;
   mutable bool dict_materialized_{true};
   mutable std::vector<Value> nested_;
+  uint64_t generation_{0};
 };
+
+inline bool UnifiedVectorFormat::IsValid() const noexcept {
+  return source != nullptr && source->Generation() == generation;
+}
 
 // A fixed-schema, column-oriented batch. Row positions travel with the batch
 // so mutation and index operators can retain tuple identity.

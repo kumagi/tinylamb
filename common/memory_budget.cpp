@@ -199,6 +199,8 @@ OocTelemetrySnapshot OocQueryMetrics::Snapshot() const noexcept {
   return {.selection_compactions = selection_compactions.load(kAcq),
           .compacted_rows = compacted_rows.load(kAcq),
           .compacted_bytes = compacted_bytes.load(kAcq),
+          .copied_bytes = copied_bytes.load(kAcq),
+          .row_conversions = row_conversions.load(kAcq),
           .op_peak_bytes = op_peak_bytes.load(kAcq),
           .spill_bytes = spill_bytes.load(kAcq),
           .spill_ops = spill_ops.load(kAcq),
@@ -209,10 +211,31 @@ OocTelemetrySnapshot OocQueryMetrics::Snapshot() const noexcept {
 }
 
 void OocQueryScope::RecordCompaction(size_t rows, size_t bytes) noexcept {
+  if (tl_ooc_query_scope == nullptr) {
+    return;
+  }
   ForEachQuery([&](OocQueryMetrics& metrics) {
     metrics.selection_compactions.fetch_add(1, kRlx);
     metrics.compacted_rows.fetch_add(rows, kRlx);
     metrics.compacted_bytes.fetch_add(bytes, kRlx);
+  });
+}
+
+void OocQueryScope::RecordCopy(size_t bytes) noexcept {
+  if (bytes == 0 || tl_ooc_query_scope == nullptr) {
+    return;
+  }
+  ForEachQuery([&](OocQueryMetrics& metrics) {
+    metrics.copied_bytes.fetch_add(bytes, kRlx);
+  });
+}
+
+void OocQueryScope::RecordRowConversion(size_t rows) noexcept {
+  if (rows == 0 || tl_ooc_query_scope == nullptr) {
+    return;
+  }
+  ForEachQuery([&](OocQueryMetrics& metrics) {
+    metrics.row_conversions.fetch_add(rows, kRlx);
   });
 }
 

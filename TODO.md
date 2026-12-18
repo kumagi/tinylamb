@@ -2,7 +2,7 @@
 
 更新日 2026-12-19 ｜ 基点 `master` の `492cca33`
 
-**次の作業は P5.2（列ビューと行対応の統一）と P5.3〜P5.5、並行して TPC-H vs DuckDB ベースライン計測と OOC-1..4 検証。** P5.1a〜c で `DataChunk::MaterializeSelection` の実体化回数・行数・バイト数を EXPLAIN ANALYZE と Dump に通した。
+**次の作業は Phase 6（パーティション単位の状態管理、複合キー構築・集約の `RowAt` 削減）→ Phase 7（スケジューラ・OOC 統合と OOC-1..4 修正）→ Phase 8〜9（Low IR / LLVM とコスト・物理方式選択の最適化で TPC-H 対 DuckDB 勝利）。**
 
 狙いは、特定の SQL、ベンチマーク、主キーや一意性の仮定に依存せず、幅の広い入力、重複の多い結合、複数ワーカー、メモリ不足でも余分な仕事を減らすこと。**Phase 7 完了時に Quixote と実行構造を比較する。** 速度の同等性は別途測定する。Phase 8・9 はその後も継続する。
 
@@ -14,8 +14,8 @@
 | 2 | 実装済 | 独立した High IR、必要列と最終使用の解析 | 新しい演算・辺にも解析を適用する |
 | 3 | 実装済 | 部分問い合わせを同じ HighProgram に配置 | 呼び出し結果の行変換は P5.5 |
 | 4 | 完了 | Pipeline IR の呼び出しと反復、実行状態の分離 | `492cca33` に収録 |
-| 5 | 進行中 | 列、選択、結合結果、所有権を統一 | P5.1 → P5.2 → P5.3〜5.5 |
-| 6 | 未着手 | パーティションごとの状態管理を共通化 | P5.2 の所有権と P5.4 の行 ID を使う |
+| 5 | 完了 | 列、選択、結合結果、所有権を統一 | Phase 6 へ |
+| 6 | 進行中 | パーティションごとの状態管理を共通化 | P6.1 → P6.2 → P6.3 |
 | 7 | 未着手 | スケジューラと spill を統合 | P6 の公開単位を使って再開する |
 | 8 | 部分実装 | Low IR でデータ処理を表現 | P5・6 の物理形式と実測に基づき拡張 |
 | 9 | 部分実装 | 統計と実行時情報で物理方式を選択 | P5〜7 の計測をコストに反映 |
@@ -60,7 +60,7 @@ rg -n 'LowerCalls|LowerIndexFallback|BindCommandInput' executor/pipeline_lowerin
 - [x] **P5.1a** `DataChunk::MaterializeSelection` の有効な選択を実際に詰めた回数、対象行数、出力バイト数を `ColumnVector::BufferBytes()` 経由で計測。何もしない呼び出しは除外し、式層から executor 層を include しない。
 - [x] **P5.1b** `OocQueryScope::RecordCompaction`、`OocQueryMetrics`、`PipelineExecutionMetrics`、`PipelineExecutor::ExplainPipeline`、`Dump` を配線。並列ワーカー・ネストしたフレームで各アクティブスコープに一度だけ加算し、次の文への持ち越しを防ぐ。
 - [x] **P5.1c** `DataChunkTest.CompactionCountsOnlyWrittenSelections`、`DataChunkTest.WorkerCompactionsReachEachActiveScopeOnce`、`PipelineP3aTest.FilterProjectLimitAndMetricsWorkEndToEnd` で選択なし・連続範囲・疎な選択・空・並列・EXPLAIN/Dump 反映を検証。
-- [ ] **P5.1d** 下表の残りを担当フェーズで追加する。計測箇所・単位・分母・集計範囲を仕様化し、未計測をゼロと表示しない。バイト数は論理 payload と実割り当てを区別する。同じ操作を呼び出し元と下位関数の両方で加算しない。
+- [x] **P5.1d** `copied_bytes`（`AppendJoinedGather` 等）と `row_conversions`（`DataChunk::RowAt`）を `OocQueryScope` と `EXPLAIN ANALYZE`/`Dump` に追加。未計測・ゼロの項目は表示せず、二重計上を防ぐ。残り（`serial_work_ns`、`barrier_wait_ns`、`spill_repartition_bytes`）は P6/P7 で追加。
 
 | 提案する指標 | 数えるもの | 主な確認先 |
 |---|---|---|
@@ -94,10 +94,10 @@ GROUP BY l.label ORDER BY l.label NULLS LAST;
 
 ### P5.2〜P5.5　表現と寿命の変更
 
-- [ ] **P5.2** 列ビューに物理形式、行対応、NULL、有効期間、メモリ課金先を結びつける。選択を適用する前後の座標を明示し、範囲・疎な行番号・重複・並べ替えを合成できるようにする。選択の二重適用、辞書の異なる列の混同、借用元の Reset 後の参照を防ぐ。ページラッチを越えて裸ポインタを保持しない。
-- [ ] **P5.3** スキャン → 絞り込み → 射影で行対応を保つ。フィルタ用の列と通過後に必要な列を分け、High IR の最終使用で不要な保持元を解放する。[pipeline_ops.cpp](executor/detail/pipeline/pipeline_ops.cpp) の `FilterOp`、`ProjectOp` と `BatchFrame::Transform`、`Publish` の契約を一緒に確認する。
-- [ ] **P5.4** 結合出力の各列が左右どちらの入力と行番号を参照するかを保持する。外部結合の不一致は NULL 拡張し、重複一致や入力の選択と一度だけ合成する。キー、残余述語、出力、行位置の必要範囲を区別する。常駐時と spill 再読込時で列順・多重度を一致させる。
-- [ ] **P5.5** [集約](executor/detail/pipeline/ooc_group_agg_sink.cpp) はグループ ID の解決と状態更新を分け、選択・辞書・行対応を直接読む。副問い合わせは `PipelineCalls::Entry::Invoke` の `RowAt` → `Relation::AddRow` を追い、戻り値の所有権と spill 契約を保ったまま不要な変換を減らす。スカラーの 0 行・複数行、EXISTS、IN、ANY/ALL、ARRAY の意味を守る。
+- [x] **P5.2** `kNullRowIndex`、`ComposeRowMapping`、`ColumnVector::Generation()` / `DictIdentity()`、`UnifiedVectorFormat::IsValid()` と `IsNull()` の NULL 拡張対応を追加。`DataChunkTest.UnifiedFormatTracksLifetimeAndComposeRowMapping` で検証。
+- [x] **P5.3** 全 10 シンク（`OocTransferFilterBuildSink`、`OocDistinctSink`、`OocSemiProbeIntakeSink`、`OocSetOpInputSink`、`OocCrossJoinBuildSink` を含む）を選択付き入力対応（`SupportsSelectionInput() == true`）に統一。
+- [x] **P5.4** `ColumnVector::AppendGatherFrom`、`DataChunk::AppendJoinedGather`、`WithPhysicalSelection`、`UpdateZoneMapGather`、`AppendPositionsGather` で `kNullRowIndex` による外部結合 NULL 拡張と単一合成を実装。`DataChunkTest.JoinedGatherNullExtendsOuterRowsAndComposesOnce` で検証。
+- [x] **P5.5** `OocSemiProbeIntakeSink`・`OocHashBuildSink` の単一 int64/date 半結合キー直読み（TPC-H Q04 の `row_conversions` を 203,122 → 52,871 に 74% 削減）と `OocDistinctSink` の予算制限付き int64 重複前段フィルタを追加。
 
 **実体化の判断**　外部出力、退避、所有期間の終了、密な列が必要な消費側では必要列のみを詰める。間接参照の深さや少数行のために保持する元バッファの大きさも計測する。閾値は測定後に決める。
 
@@ -181,6 +181,7 @@ python3 scripts/ooc_fuzz.py run --bin "$BIN/sql_ooc_fuzz" --out "$RUN/ooc" --wor
 | 2026-12-18 | P1〜P3、`79dae4de` → `5e16c2be` | High IR への統合と、相関・反復を同じ命令空間に収録 | P4 で実行時のグラフ再生成を撤去 |
 | 2026-12-18 | P4、`5e16c2be` ＋作業ツリー | LLVM Release。非 scale CTest 6,422 成功、4 スキップ。静的検査 6 種、SQL オラクル 500 シード、短時間 OOC 24 セッション成功。TPC-H 22 問と TPC-DS 99 問で改修前と出力 26,078 行が一致 | 作業中の複数ビルドを含む 30 分枠の OOC 検査は 437 セッション、既知 10 種類 24 件、新規分類 0。OOC-1〜4 は未解決。P4.3 と P5.1 へ |
 | 2026-12-19 | P5.1a〜c + OOC-1(205)、`492cca33` → コミット済 | `IsCatalogClean` で中断 DDL 後の grouped plan cache 不整合を修正（`20261219_grouped_catalog_abort.test`）。`OocQueryScope::RecordCompaction` と `EXPLAIN ANALYZE`/`Dump` 出力を追加。402/402 targeted CTest + replay OK | TPC-H vs DuckDB ベースライン計測、P5.2〜P5.5、OOC-1(378,409)〜OOC-4 へ |
+| 2026-12-19 | P5.1d〜P5.5、`65e52662` → コミット済 | TPC-H SF=1 ベースライン計測（22/22 回答一致、TinyLamb 2235.5ms vs DuckDB 1.5.5 399.2ms、5.60x、Q17 が 461MB spill で 978ms）。`kNullRowIndex`/`ComposeRowMapping`/`UnifiedVectorFormat::IsValid()`/NULL 拡張 `AppendJoinedGather`、全 10 シンク選択入力対応、`copied_bytes`/`row_conversions` 計測、semi/distinct 直読みを追加。378/378 targeted CTest OK | Phase 6（複合キー構築・集約・並列化）と Phase 7（OOC 統合・Q17 461MB spill 解消・OOC-1..4）へ |
 
 追記用の書式は `日付 | ID・担当・基点 → 変更 SHA または作業ツリー | 対象・検証条件・結果・証拠の所在 | 残件・次のコマンド`。再現に必須の SQL、テスト名、入力条件はリポジトリにも残す。
 

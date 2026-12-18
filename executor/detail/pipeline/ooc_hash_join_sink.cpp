@@ -2805,40 +2805,75 @@ Status OocSemiProbeIntakeSink::Consume(PipelineContext* ctx,
   }
   const auto& pcols = ProbeCols(jc.spec);
   const auto* ns = NullSafePtr(jc.spec, jc.any_null_safe);
-  if (semi_rf_ok_ && pcols.size() == 1 && pcols[0] < input.ColumnCount()) {
+  bool direct_int_key = false;
+  Vt direct_int_type = Vt::kNull;
+  const int64_t* direct_keys = nullptr;
+  const std::vector<uint64_t>* direct_nulls = nullptr;
+  if (pcols.size() == 1 && !jc.any_null_safe &&
+      pcols[0] < input.ColumnCount()) {
     const ColumnVector& pcol = input.ColumnAt(pcols[0]);
     const Vt pt = pcol.Type();
     if (pt == Vt::kNull && !pcol.IsHeterogeneous()) {
-      // All-NULL batch contributes no keys to runtime filter.
+      // All-NULL batch contributes no keys to runtime filter or domain.
+      return Status::kSuccess;
     } else if (!pcol.IsHeterogeneous() && !pcol.IsUnsigned() &&
                (pt == Vt::kInt64 || pt == Vt::kDate) &&
-               pcol.IntegerData().size() >= pcol.Size() &&
-               (semi_rf_type_ == Vt::kNull || semi_rf_type_ == pt)) {
-      semi_rf_type_ = pt;
-      const int64_t* keys = pcol.IntegerData().data();
-      const auto& nulls = pcol.NullBitmap();
-      const bool has_nulls = !nulls.empty();
-      for (size_t r = 0; r < input.Size(); ++r) {
-        const size_t pr = input.MapRowIndex(r);
-        const size_t nw = pr >> 6;
-        if (!has_nulls || nw >= nulls.size() ||
-            ((nulls[nw] >> (pr & 63U)) & 1U) == 0U) {
-          semi_rf_builder_.Observe(keys[pr]);
+               pcol.IntegerData().size() >= input.PhysicalSize()) {
+      direct_int_key = true;
+      direct_int_type = pt;
+      direct_keys = pcol.IntegerData().data();
+      direct_nulls = &pcol.NullBitmap();
+      if (semi_rf_ok_ && (semi_rf_type_ == Vt::kNull || semi_rf_type_ == pt)) {
+        semi_rf_type_ = pt;
+        const bool has_nulls = !direct_nulls->empty();
+        for (size_t r = 0; r < input.Size(); ++r) {
+          const size_t pr = input.MapRowIndex(r);
+          const size_t nw = pr >> 6;
+          if (!has_nulls || nw >= direct_nulls->size() ||
+              (((*direct_nulls)[nw] >> (pr & 63U)) & 1U) == 0U) {
+            semi_rf_builder_.Observe(direct_keys[pr]);
+          }
         }
+      } else {
+        semi_rf_ok_ = false;
       }
     } else {
       semi_rf_ok_ = false;
     }
+  } else {
+    semi_rf_ok_ = false;
   }
   const size_t cap = budget_bytes_ > 0
                          ? std::max<size_t>(budget_bytes_ / 2, 32768)
                          : std::numeric_limits<size_t>::max();
+  const bool direct_has_nulls =
+      direct_nulls != nullptr && !direct_nulls->empty();
   for (size_t r = 0; r < input.Size(); ++r) {
     RETURN_IF_FAIL(PollCancel(ctx, r));
-    const ExtractedJoinKey k =
-        ExtractJoinKey(input.RowAt(r), pcols, KeyMode::kBytes, Vt::kInt64,
-                       &key_scratch_, ns, jc.any_null_safe, nullptr, true);
-    if (!k.valid || domain_->Find(k.hash, 0, key_scratch_) != kNil) {
+    uint64_t key_hash = 0;
+    if (direct_int_key) {
+      const size_t pr = input.MapRowIndex(r);
+      const size_t nw = pr >> 6;
+      if (direct_has_nulls && nw < direct_nulls->size() &&
+          (((*direct_nulls)[nw] >> (pr & 63U)) & 1U) != 0U) {
+        continue;
+      }
+      key_scratch_.clear();
+      const Value v = direct_int_type == Vt::kDate
+                          ? Value::DateFromDays(direct_keys[pr])
+                          : Value(direct_keys[pr]);
+      AppendJoinComparableValue(v, &key_scratch_, false);
+      key_hash = HashBytesKey(key_scratch_);
+    } else {
+      const ExtractedJoinKey k =
+          ExtractJoinKey(input.RowAt(r), pcols, KeyMode::kBytes, Vt::kInt64,
+                         &key_scratch_, ns, jc.any_null_safe, nullptr, true);
+      if (!k.valid) {
+        continue;
+      }
+      key_hash = k.hash;
+    }
+    if (domain_->Find(key_hash, 0, key_scratch_) != kNil) {
       continue;
     }
     const size_t est = key_scratch_.size() + 48;
@@ -2851,7 +2886,7 @@ Status OocSemiProbeIntakeSink::Consume(PipelineContext* ctx,
       ReleaseCache(CachePtr(grant_cache_));
       break;
     }
-    domain_->Insert(k.hash, 0, key_scratch_, domain_keys_++);
+    domain_->Insert(key_hash, 0, key_scratch_, domain_keys_++);
     domain_bytes_ += est;
     ObserveOocPeakMemory(domain_bytes_, &last_reported_peak_bytes_);
   }
@@ -3306,6 +3341,30 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
       if (semi_rf->Reject(semi_rf_keys[pr])) {
         ++w->semi_build_rows;
         continue;
+      }
+      // Direct int64/date probe against semi_probe_domain before RowAt(r).
+      if (!jc.any_null_safe && !null_aware_anti &&
+          jc.semi_reduction_probe_keys > 0 && jc.semi_probe_domain != nullptr) {
+        w->key_scratch.clear();
+        const Value kv = input.ColumnAt(bcols[0]).Type() == Vt::kDate
+                             ? Value::DateFromDays(semi_rf_keys[pr])
+                             : Value(semi_rf_keys[pr]);
+        AppendJoinComparableValue(kv, &w->key_scratch, false);
+        const uint64_t kh = HashBytesKey(w->key_scratch);
+        const size_t entry = jc.semi_probe_domain->Find(kh, 0, w->key_scratch);
+        if (entry == kNil) {
+          ++w->semi_build_rows;
+          continue;
+        }
+        if (!jc.spec.residual_predicate) {
+          const size_t ord = jc.semi_probe_domain->RowIndex(entry);
+          std::atomic_ref<uint8_t> kept_flag(jc.semi_kept_ordinals[ord]);
+          if (kept_flag.load(std::memory_order_relaxed) != 0U) {
+            ++w->semi_build_rows;
+            ++w->semi_duplicate_keys_pruned;
+            continue;
+          }
+        }
       }
     }
     Row row = input.RowAt(r);
@@ -4261,6 +4320,7 @@ Status OocTransferFilterBuildSink::Consume(PipelineContext* ctx,
   WorkerState& w = workers_[worker_id];
   EnsureWorkerInitialized(ctx, &w);
   const size_t n_rows = input.Size();
+  const size_t phys_rows = input.PhysicalSize();
   const size_t n_cols = input.ColumnCount();
   w.rows_consumed += n_rows;
 
@@ -4315,35 +4375,38 @@ Status OocTransferFilterBuildSink::Consume(PipelineContext* ctx,
     const ColumnVector& cv = input.ColumnAt(meta.src_slot);
     col_vecs[ci] = &cv;
     const bool is_int = IsIntOrDate(meta.type);
-    if (is_int && IsDirectIntCol(cv, meta.type, n_rows)) {
+    if (is_int && IsDirectIntCol(cv, meta.type, phys_rows)) {
       const int64_t* data = cv.IntegerData().data();
       int_ptrs[ci] = data;
       for (size_t r = 0; r < n_rows; ++r) {
-        if (cv.IsNull(r)) {
+        const size_t pr = input.MapRowIndex(r);
+        if (cv.IsNull(pr)) {
           col.saw_null = true;
         } else {
-          obs_int(col, data[r]);
+          obs_int(col, data[pr]);
         }
       }
       continue;
     }
-    if (meta.type == Vt::kVarChar && IsDirectStrCol(cv, n_rows)) {
+    if (meta.type == Vt::kVarChar && IsDirectStrCol(cv, phys_rows)) {
       const StringSlice* sdata = cv.StringSlices().data();
       str_ptrs[ci] = sdata;
       if (col.str_overflowed) {
         continue;
       }
       for (size_t r = 0; r < n_rows; ++r) {
-        if (cv.IsNull(r)) {
+        const size_t pr = input.MapRowIndex(r);
+        if (cv.IsNull(pr)) {
           col.saw_null = true;
-        } else if (!obs_str(col, sdata[r].View())) {
+        } else if (!obs_str(col, sdata[pr].View())) {
           break;
         }
       }
       continue;
     }
     for (size_t r = 0; r < n_rows; ++r) {
-      const Value v = cv.ValueAt(r);
+      const size_t pr = input.MapRowIndex(r);
+      const Value v = cv.ValueAt(pr);
       if (v.IsNull()) {
         col.saw_null = true;
       } else if (is_int && !v.IsUnsigned() && v.type == meta.type) {
@@ -4375,22 +4438,23 @@ Status OocTransferFilterBuildSink::Consume(PipelineContext* ctx,
         FreeContainer(w.tuple_keys);
         break;
       }
+      const size_t pr = input.MapRowIndex(r);
       w.tuple_scratch.clear();
       bool any_null = false;
       for (size_t ci = 0; ci < num_key_cols; ++ci) {
         const ColumnVector* cv = col_vecs[ci];
         if (int_ptrs[ci] != nullptr || str_ptrs[ci] != nullptr) {
-          if (cv->IsNull(r)) {
+          if (cv->IsNull(pr)) {
             any_null = true;
             break;
           }
           if (int_ptrs[ci] != nullptr) {
-            AppendTupleKeyInt64(&w.tuple_scratch, int_ptrs[ci][r]);
+            AppendTupleKeyInt64(&w.tuple_scratch, int_ptrs[ci][pr]);
           } else {
-            AppendTupleKeyString(&w.tuple_scratch, str_ptrs[ci][r].View(),
+            AppendTupleKeyString(&w.tuple_scratch, str_ptrs[ci][pr].View(),
                                  true);
           }
-        } else if (!AppendTupleKeyValue(cv->ValueAt(r), column_metas_[ci].type,
+        } else if (!AppendTupleKeyValue(cv->ValueAt(pr), column_metas_[ci].type,
                                         &w.tuple_scratch, &any_null)) {
           w.tuple_compatible = false;
           break;

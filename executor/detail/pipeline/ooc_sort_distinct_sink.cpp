@@ -1563,6 +1563,9 @@ Status OocDistinctSink::TransitionWorkerToSpill(PipelineContext* ctx,
   w->partitioner = std::move(candidate);
   w->next_seq = std::max<uint64_t>(w->next_seq, w->unique_rows.size());
   ClearDistinctMem(w->index, w->unique_rows, w->mem_bytes, w->grant_cache);
+  w->int_seen = FlatHashMap<int64_t, uint8_t>{};
+  w->int_null_seen = false;
+  w->int_seen_disabled = true;
   w->spilled = true;
   return Status::kSuccess;
 }
@@ -1583,7 +1586,61 @@ Status OocDistinctSink::Consume(PipelineContext* ctx, size_t worker_id,
   }
   const DistinctKeySpec spec{
       .schema = input_schema_, .cols = key_cols_, .exprs = distinct_on_exprs_};
+  constexpr size_t kMaxIntSeenEntries = 65536;
+  const size_t int_seen_cap =
+      w.budget_bytes > 0
+          ? std::min<size_t>(kMaxIntSeenEntries, w.budget_bytes / 128)
+          : kMaxIntSeenEntries;
+  bool use_int_prefilter = false;
+  const int64_t* int_keys = nullptr;
+  const std::vector<uint64_t>* int_nulls = nullptr;
+  if (!w.spilled && !w.int_seen_disabled && distinct_on_exprs_.empty() &&
+      ((key_cols_.empty() && input.ColumnCount() == 1) ||
+       key_cols_.size() == 1)) {
+    const slot_t kcol = key_cols_.empty() ? 0 : key_cols_[0];
+    if (kcol < input.ColumnCount()) {
+      const ColumnVector& cv = input.ColumnAt(kcol);
+      const ValueType vt = cv.Type();
+      if (!cv.IsHeterogeneous() && !cv.IsUnsigned() &&
+          (vt == ValueType::kInt64 || vt == ValueType::kDate) &&
+          cv.IntegerData().size() >= input.PhysicalSize()) {
+        if (w.int_seen_type == ValueType::kNull) {
+          w.int_seen_type = vt;
+        }
+        if (w.int_seen_type == vt) {
+          use_int_prefilter = true;
+          int_keys = cv.IntegerData().data();
+          int_nulls = &cv.NullBitmap();
+        } else {
+          w.int_seen.clear();
+          w.int_seen_disabled = true;
+        }
+      } else if (vt != ValueType::kNull || cv.IsHeterogeneous()) {
+        w.int_seen.clear();
+        w.int_seen_disabled = true;
+      }
+    }
+  }
+  const bool int_has_nulls = int_nulls != nullptr && !int_nulls->empty();
   for (size_t r = 0; r < input.Size(); ++r) {
+    bool row_is_int_null = false;
+    int64_t row_int_key = 0;
+    if (use_int_prefilter && !w.spilled) {
+      const size_t pr = input.MapRowIndex(r);
+      const size_t nw = pr >> 6;
+      row_is_int_null = int_has_nulls && nw < int_nulls->size() &&
+                        (((*int_nulls)[nw] >> (pr & 63U)) & 1U) != 0U;
+      if (row_is_int_null) {
+        if (w.int_null_seen) {
+          continue;
+        }
+      } else {
+        row_int_key = int_keys[pr];
+        if (w.int_seen.find(row_int_key) != w.int_seen.end()) {
+          continue;
+        }
+      }
+    }
     Row row = input.RowAt(r);
     if (!w.spilled) {
       ASSIGN_OR_RETURN(
@@ -1594,6 +1651,13 @@ Status OocDistinctSink::Consume(PipelineContext* ctx, size_t worker_id,
         if (res == DistinctInsertOutcome::kInserted) {
           ++w.next_seq;
           ObserveOocPeakMemory(w.mem_bytes, &w.last_reported_peak_bytes);
+          if (use_int_prefilter) {
+            if (row_is_int_null) {
+              w.int_null_seen = true;
+            } else if (w.int_seen.size() < int_seen_cap) {
+              w.int_seen.emplace(row_int_key, uint8_t{1});
+            }
+          }
         }
         continue;
       }

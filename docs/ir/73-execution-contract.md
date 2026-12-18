@@ -111,7 +111,9 @@ PipelineIR %3 call=%21 stages=2 captures=1
 
 ## 行の参照
 
-[RowMapping](../../expression/selection_vector.hpp) は連続範囲とインデックス列を同じ方法で参照する。JoinMatches の左右は入力ごとの論理行番号であり、入力選択との合成を一度だけ行う。辞書、定数、通常の列は UnifiedVectorFormat で参照できる。圧縮ブロックの範囲を選ぶ際にも行の対応を使う。全コーデックの展開を省略できるわけではない。
+[RowMapping](../../expression/selection_vector.hpp) は連続範囲とインデックス列を同じ方法で参照し、`kNullRowIndex` で外部結合の NULL 拡張スロットを表す。`ComposeRowMapping` は範囲・疎選択・重複・並べ替え・NULL 拡張を一度に合成する。JoinMatches の左右は入力ごとの論理行番号であり、入力選択との合成を一度だけ行う。辞書、定数、通常の列は UnifiedVectorFormat で参照でき、`ColumnVector::Generation()` と `UnifiedVectorFormat::IsValid()` により `Reset()` 後の借用参照を検出できる。圧縮ブロックの範囲を選ぶ際にも行の対応を使う。全コーデックの展開を省略できるわけではない。
+
+`OocQueryScope` は実体化とコピーの計測として `selection_compactions` / `compacted_rows` / `compacted_bytes`（`DataChunk::MaterializeSelection` の論理 payload バイト数）、`copied_bytes`（`AppendJoinedGather` 等でのコピー）、`row_conversions`（`DataChunk::RowAt` の変換行数）を集計し、EXPLAIN ANALYZE と Dump では未計測の項目をゼロ表示しない。全 10 種のパイプラインシンク（`OocSortSink`、`OocDistinctSink`、`OocGroupAggSink`、`OocSemiProbeIntakeSink`、`OocHashBuildSink`、`OocTransferFilterBuildSink`、`OocWindowSink`、`OocSetOpInputSink`、`OocCrossJoinBuildSink`、`OocSharedCteSink`）は選択付き入力を受け入れる。
 
 [LowerBatch](../../executor/detail/pipeline/pipeline_ir.cpp) は通常のステージと結合の probe などの内部の演算列を共通の規則で変換する。各命令が選択行を直接扱えるときは、選択した行番号と列バッファを次へ渡す。連続した入力が必要な命令の直前で選択行を詰める。集約は入力選択と自身のフィルタを合成し、列へのアクセスには物理行番号、RowAt には論理行番号を使う。選択外の行で式を評価しないよう、選択に対応しない計算は行評価に戻す。
 

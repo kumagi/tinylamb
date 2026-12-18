@@ -1745,6 +1745,12 @@ static void ExplainCompaction(std::ostream& out,
   out << " selection_compactions=" << m.selection_compactions
       << " compacted_rows=" << m.compacted_rows
       << " compacted_bytes=" << m.compacted_bytes << "B";
+  if (m.copied_bytes > 0) {
+    out << " copied_bytes=" << m.copied_bytes << "B";
+  }
+  if (m.row_conversions > 0) {
+    out << " row_conversions=" << m.row_conversions;
+  }
 }
 
 std::string PipelineExecutor::ExplainPipeline() const {

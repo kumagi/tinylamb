@@ -11,17 +11,55 @@
 
 namespace tinylamb {
 
+// Sentinel row index representing a NULL-extended slot (e.g. outer join
+// mismatch). Preserved across selection composition without indexing source
+// column buffers.
+inline constexpr uint32_t kNullRowIndex = ~uint32_t{0};
+
 // Borrowed for the duration of one batch. Offsets are relative to the
-// current block. Repeated indices preserve join multiplicity.
+// current block. Repeated indices preserve join multiplicity, and
+// kNullRowIndex represents a NULL-extended row.
 struct RowMapping {
   size_t base{0};
   const uint32_t* indices{nullptr};
+  [[nodiscard]] bool IsNullRow(size_t i) const noexcept {
+    return indices != nullptr && indices[i] == kNullRowIndex;
+  }
   [[nodiscard]] size_t operator[](size_t i) const noexcept {
     return base + (indices ? indices[i] : i);
   }
 };
 
+// Composes `outer` logical row indices (which may contain duplicates,
+// permutations, or `kNullRowIndex`) through `inner` in a single pass,
+// writing the resulting physical row indices into `*out`.
+inline void ComposeRowMapping(const RowMapping& inner,
+                              std::span<const uint32_t> outer,
+                              std::vector<uint32_t>* out) {
+  out->resize(outer.size());
+  uint32_t* dst = out->data();
+  if (inner.indices == nullptr) {
+    const uint32_t base = static_cast<uint32_t>(inner.base);
+    for (size_t i = 0; i < outer.size(); ++i) {
+      const uint32_t idx = outer[i];
+      dst[i] = idx == kNullRowIndex ? kNullRowIndex : base + idx;
+    }
+    return;
+  }
+  const uint32_t base = static_cast<uint32_t>(inner.base);
+  for (size_t i = 0; i < outer.size(); ++i) {
+    const uint32_t idx = outer[i];
+    if (idx == kNullRowIndex) {
+      dst[i] = kNullRowIndex;
+    } else {
+      const uint32_t mapped = inner.indices[idx];
+      dst[i] = mapped == kNullRowIndex ? kNullRowIndex : base + mapped;
+    }
+  }
+}
+
 // The two ordinal spaces are independent, even for a self join.
+// Either side may contain `kNullRowIndex` for NULL-extended outer join rows.
 struct JoinMatches {
   std::span<const uint32_t> left;
   std::span<const uint32_t> right;

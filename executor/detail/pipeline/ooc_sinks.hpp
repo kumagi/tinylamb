@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/flat_hash_map.hpp"
 #include "common/hash.hpp"
 #include "common/join_kind.hpp"
 #include "common/query_grant.hpp"
@@ -157,6 +158,9 @@ class OocDistinctSink final : public PipelineSink {
                   std::string label = "Distinct",
                   std::vector<Expression> distinct_on_exprs = {},
                   bool preserve_input_order = false);
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return true;
+  }
   OocDistinctSink(const OocDistinctSink&) = delete;
   OocDistinctSink& operator=(const OocDistinctSink&) = delete;
   OocDistinctSink(OocDistinctSink&&) = delete;
@@ -196,6 +200,10 @@ class OocDistinctSink final : public PipelineSink {
     std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
     DistinctFlatIndex index;
     std::vector<Row> unique_rows;
+    FlatHashMap<int64_t, uint8_t> int_seen;
+    ValueType int_seen_type{ValueType::kNull};
+    bool int_null_seen{false};
+    bool int_seen_disabled{false};
     size_t mem_bytes{0};
     size_t last_reported_peak_bytes{0};
     size_t budget_bytes{0};
@@ -846,6 +854,9 @@ class OocSemiProbeIntakeSink final : public PipelineSink {
  public:
   explicit OocSemiProbeIntakeSink(std::shared_ptr<OocHashJoinContext> join_ctx,
                                   std::string label = "SemiProbeIntakeSink");
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return true;
+  }
   OocSemiProbeIntakeSink(const OocSemiProbeIntakeSink&) = delete;
   OocSemiProbeIntakeSink& operator=(const OocSemiProbeIntakeSink&) = delete;
   OocSemiProbeIntakeSink(OocSemiProbeIntakeSink&&) = delete;
@@ -984,6 +995,9 @@ class OocTransferFilterBuildSink final : public PipelineSink {
                              std::vector<slot_t> dst_key_slots,
                              std::vector<ValueType> key_types,
                              std::string label = "RptTransferBuild");
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return true;
+  }
   OocTransferFilterBuildSink(const OocTransferFilterBuildSink&) = delete;
   OocTransferFilterBuildSink& operator=(const OocTransferFilterBuildSink&) =
       delete;
@@ -1440,6 +1454,9 @@ class OocSetOpInputSink final : public PipelineSink {
   OocSetOpInputSink(std::shared_ptr<OocSetOpCoordinator> coord,
                     size_t source_idx, bool is_final,
                     const std::shared_ptr<PipelineSource>& explain_src);
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return true;
+  }
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
     return true;
   }
@@ -1827,6 +1844,9 @@ struct OocCrossJoinContext {
 class OocCrossJoinBuildSink final : public PipelineSink {
  public:
   explicit OocCrossJoinBuildSink(std::shared_ptr<OocCrossJoinContext> ctx);
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return true;
+  }
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
     return true;
   }
