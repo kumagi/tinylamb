@@ -854,6 +854,9 @@ class OocSemiProbeIntakeSink final : public PipelineSink {
  public:
   explicit OocSemiProbeIntakeSink(std::shared_ptr<OocHashJoinContext> join_ctx,
                                   std::string label = "SemiProbeIntakeSink");
+  [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
+    return true;
+  }
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return true;
   }
@@ -889,6 +892,7 @@ class OocSemiProbeIntakeSink final : public PipelineSink {
   ValueType semi_rf_type_{ValueType::kNull};
   RuntimeFilterBuilder semi_rf_builder_;
   std::string key_scratch_;
+  std::mutex consume_mu_;
 };
 
 class OocHashBuildSink final : public PipelineSink {

@@ -2890,6 +2890,7 @@ Status OocSemiProbeIntakeSink::Consume(PipelineContext* ctx,
   if (input.Empty()) {
     return Status::kSuccess;
   }
+  std::scoped_lock lock(consume_mu_);
   if (jc.reduced_probe_store != nullptr) {
     RETURN_IF_FAIL(jc.reduced_probe_store->AppendChunk(input));
   }
@@ -2987,6 +2988,7 @@ Status OocSemiProbeIntakeSink::Consume(PipelineContext* ctx,
 }
 
 Status OocSemiProbeIntakeSink::OnSpillRequested(PipelineContext* /*ctx*/) {
+  std::scoped_lock lock(consume_mu_);
   if (join_ctx_ != nullptr && join_ctx_->reduced_probe_store != nullptr) {
     RETURN_IF_FAIL(join_ctx_->reduced_probe_store->ForceSpill());
   }
@@ -5564,8 +5566,9 @@ Status OocAdaptiveHashProbeSource::Open(PipelineContext* ctx) {
 
 bool OocAdaptiveHashProbeSource::SupportsParallelPull() const noexcept {
   if (join_ctx_ == nullptr || !join_ctx_->finalized || join_ctx_->spilled ||
-      join_ctx_->semi_intake_completed || probe_source_ == nullptr ||
-      !probe_source_->SupportsParallelPull()) {
+      (join_ctx_->semi_intake_completed &&
+       join_ctx_->reduced_probe_store != nullptr) ||
+      probe_source_ == nullptr || !probe_source_->SupportsParallelPull()) {
     return false;
   }
   const OocHashJoinSpec& spec = join_ctx_->spec;
