@@ -159,9 +159,14 @@ std::vector<ColumnOrigin> CollectComponent(
       }
       return origins;
     }
-    case PlanKind::kSelection:
-      passthrough(As<SelectionPlan>(node)->Src(), true);
+    case PlanKind::kSelection: {
+      const auto* sel = As<SelectionPlan>(node);
+      const bool selective =
+          sel->Src() == nullptr ||
+          sel->EmitRowCount() * 10 < sel->Src()->EmitRowCount() * 9;
+      passthrough(sel->Src(), selective);
       return origins;
+    }
     case PlanKind::kRelationRename:
       passthrough(As<RelationRenamePlan>(node)->GetSource(), false);
       return origins;

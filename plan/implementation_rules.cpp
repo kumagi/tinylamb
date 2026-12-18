@@ -1561,6 +1561,13 @@ bool DynamicFilterIsProfitable(const Plan& build, const Cols& bcols,
           brows, build ? build->GetSchema() : Schema{}, ctx)) {
     return false;
   }
+  // Pushing an unfiltered build side into a grouped aggregation cannot narrow
+  // the foreign-key domain and risks flipping the build side away from a
+  // selective HAVING/filter on the aggregate output.
+  if (grouped_probe && build != nullptr && build->AccessRowCount() > 0 &&
+      build->EmitRowCount() * 10 >= build->AccessRowCount() * 9) {
+    return false;
+  }
   double surv =
       DynamicFilterSurvivalRate(build, bcols, brows, probe, pcols, prows);
   if (grouped_probe && pcols.size() == 1) {

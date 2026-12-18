@@ -122,15 +122,18 @@ RptGraphSolveResult SolveRptTransferGraph(
     const size_t ge_idx = parent_edge[u];
     const RptGraphEdge& ge = edges[ge_idx];
     const bool u_is_src = parent_edge_u_is_child[u];
+    const bool can_piggyback =
+        u_is_src ? ge.can_piggyback_u_to_v : ge.can_piggyback_v_to_u;
     const bool smaller =
         src_node.est_rows > 0 &&
         src_node.est_rows * options.min_reduction_ratio <= dst_node.est_rows;
-    if (!subtree_pruned[u] && !smaller) {
+    // An unfiltered table with no incoming pruning filter has 100% key domain
+    // coverage against a foreign-key fact table; never spawn a standalone
+    // RptTransferBuild scan for it.
+    if (!subtree_pruned[u] && (!can_piggyback || !smaller)) {
       ++out.edges_pruned_unselective;
       continue;
     }
-    const bool can_piggyback =
-        u_is_src ? ge.can_piggyback_u_to_v : ge.can_piggyback_v_to_u;
     const bool covered_by_df = u_is_src ? ge.covered_by_existing_df_u_to_v
                                         : ge.covered_by_existing_df_v_to_u;
     RptSolvedEdge solved = MakeSolvedEdge(
