@@ -116,17 +116,12 @@ TEST(PlanCacheOptTogglesTest, RuntimeOptimizerEnvVarsAffectToggleBits) {
     }
   };
   const ScopedEnv clear_scalar("TINYLAMB_SCALAR_FN_CASCADES", nullptr);
-  const ScopedEnv clear_cte("TINYLAMB_DISABLE_EAGER_CTE_COST_GUARD", nullptr);
   const ScopedEnv clear_dis("TINYLAMB_DISABLE_GROUPED_PIPELINE", nullptr);
   const ScopedEnv clear_route("TINYLAMB_GROUPED_ROUTE", nullptr);
   const uint64_t baseline = CurrentPlanOptToggleBits();
 
   {
     const ScopedEnv e("TINYLAMB_SCALAR_FN_CASCADES", "1");
-    EXPECT_NE(CurrentPlanOptToggleBits(), baseline);
-  }
-  {
-    const ScopedEnv e("TINYLAMB_DISABLE_EAGER_CTE_COST_GUARD", "1");
     EXPECT_NE(CurrentPlanOptToggleBits(), baseline);
   }
   {

@@ -1205,13 +1205,22 @@ TEST_F(QueryTest, LargeCteAvoidsDiscardedSpeculativeExecution) {
   }
   ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "cte_cost"));
   SqlEngine engine(*db_);
+  engine.SetCapturePipelineExplain(true);
   for (const bool bounded : {false, true}) {
     const std::string sql =
         "WITH c AS (SELECT k, SUM(v) AS v FROM cte_cost GROUP BY k" +
         std::string(bounded ? " ORDER BY k LIMIT 3" : "") +
         ") SELECT x.k,x.v,y.v FROM c x JOIN c y ON x.k=y.k ORDER BY x.k";
     ASSIGN_OR_ASSERT_FAIL(Executor, prepared, engine.Prepare(ctx, sql));
-    EXPECT_EQ(engine.LastCteMaterializationAttempts(), bounded ? 1U : 0U);
+    EXPECT_EQ(engine.LastCteMaterializationAttempts(), 0U);
+    std::ostringstream plan;
+    prepared->Dump(plan, 0);
+    const auto text = plan.str();
+    EXPECT_NE(text.find("op=reduce"), std::string::npos) << text;
+    const auto first = text.find("SharedCteScan");
+    ASSERT_NE(first, std::string::npos) << text;
+    EXPECT_NE(text.find("SharedCteScan", first + 1), std::string::npos) << text;
+    EXPECT_EQ(text.find("ValuesExecutor"), std::string::npos) << text;
     DataChunk chunk;
     size_t count = 0;
     while (prepared->NextBatch(&chunk) != 0) {

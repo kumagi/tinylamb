@@ -179,6 +179,107 @@ TEST_F(SqlEngineExtraTest,
               {Row({Value(1)}), Row({Value(2)})});
 }
 
+TEST_F(SqlEngineExtraTest, SubqueryRegionsUseOneInstructionSpace) {
+  engine_->SetCapturePipelineExplain(true);
+  auto dump = [&](const std::string& sql) {
+    auto prepared = engine_->Prepare(*context_, sql);
+    EXPECT_TRUE(prepared.HasValue()) << sql << engine_->LastError();
+    std::ostringstream out;
+    if (prepared.HasValue()) prepared.Value()->Dump(out, 0);
+    return out.str();
+  };
+  const std::string correlated =
+      "SELECT x.k, (SELECT MAX(y.k) FROM t y WHERE y.k < x.k) FROM t x ORDER "
+      "BY x.k";
+  const std::string recursive =
+      "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n+1 FROM r WHERE "
+      "n<3) SELECT n FROM r ORDER BY n";
+  const std::string scalar =
+      "SELECT k, (SELECT MAX(k) FROM t) FROM t ORDER BY k";
+  const std::string nested =
+      "WITH c AS (SELECT 2 AS cutoff) "
+      "SELECT x.n, (SELECT COUNT(*) FROM t z WHERE z.k<x.n AND "
+      "z.k<=(SELECT cutoff FROM c)) FROM "
+      "(WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n+1 FROM r "
+      "WHERE n<4) SELECT n FROM r) x ORDER BY x.n";
+
+  auto calls = dump(correlated);
+  auto loop = dump(recursive);
+  auto once = dump(scalar);
+  auto combined = dump(nested);
+
+  for (const auto* text : {&calls, &loop, &once, &combined}) {
+    const auto zero = text->find("HighIR %0 ");
+    ASSERT_NE(zero, std::string::npos) << *text;
+    EXPECT_EQ(text->find("HighIR %0 ", zero + 1), std::string::npos) << *text;
+    EXPECT_EQ(text->find("deferred_error"), std::string::npos) << *text;
+  }
+  EXPECT_NE(calls.find("call=%"), std::string::npos) << calls;
+  EXPECT_NE(calls.find("capture=["), std::string::npos) << calls;
+  EXPECT_EQ(once.find("capture=["), std::string::npos) << once;
+  EXPECT_NE(once.find("call=%"), std::string::npos) << once;
+  EXPECT_NE(once.find("op=reduce"), std::string::npos) << once;
+  EXPECT_NE(loop.find("anchor=%"), std::string::npos) << loop;
+  EXPECT_NE(loop.find("step=%"), std::string::npos) << loop;
+  EXPECT_NE(loop.find("op=delta feedback=%"), std::string::npos) << loop;
+  const auto first_call = combined.find("call=%");
+  ASSERT_NE(first_call, std::string::npos) << combined;
+  EXPECT_NE(combined.find("call=%", first_call + 1), std::string::npos)
+      << combined;
+  EXPECT_NE(combined.find("capture=["), std::string::npos) << combined;
+  EXPECT_NE(combined.find("op=delta feedback=%"), std::string::npos)
+      << combined;
+  ExpectQuery(nested, {Row({Value(1), Value(0)}), Row({Value(2), Value(1)}),
+                       Row({Value(3), Value(2)}), Row({Value(4), Value(2)})});
+  ExpectQuery(correlated, {Row({Value(1), Value()}), Row({Value(2), Value(1)}),
+                           Row({Value(3), Value(2)})});
+  ExpectQuery(recursive, {Row({Value(1)}), Row({Value(2)}), Row({Value(3)})});
+  ExpectQuery(scalar, {Row({Value(1), Value(3)}), Row({Value(2), Value(3)}),
+                       Row({Value(3), Value(3)})});
+}
+
+TEST_F(SqlEngineExtraTest, CommandInputsShareTheCommandInstructionSpace) {
+  engine_->SetCapturePipelineExplain(true);
+  auto result = engine_->Prepare(
+      *context_, "INSERT INTO t (k,s,f) SELECT 4, 'c', (SELECT MAX(f) FROM t)");
+  ASSERT_TRUE(result.HasValue()) << engine_->LastError();
+  auto exec = result.MoveValue();
+
+  std::ostringstream out;
+  exec->Dump(out, 0);
+  const auto dump = out.str();
+  DataChunk batch;
+  while (exec->NextBatch(&batch)) batch.Reset();
+
+  ASSERT_SUCCESS(exec->GetStatus());
+  EXPECT_NE(dump.find("op=command Insert call=%"), std::string::npos) << dump;
+  EXPECT_NE(dump.find("op=map call=%"), std::string::npos) << dump;
+  EXPECT_NE(dump.find("op=reduce"), std::string::npos) << dump;
+  ExpectQuery("SELECT f FROM t WHERE k=4", {Row({Value(3.5)})});
+}
+
+TEST_F(SqlEngineExtraTest, RecursiveInsertRebasesFeedbackWithItsCommand) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE generated_ids(id INT64)");
+
+  RunSql(
+      engine_.get(), context_.get(),
+      "INSERT INTO generated_ids WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL "
+      "SELECT n+1 FROM r WHERE n<3) SELECT n FROM r");
+
+  ExpectQuery("SELECT id FROM generated_ids ORDER BY id",
+              {Row({Value(1)}), Row({Value(2)}), Row({Value(3)})});
+}
+
+TEST_F(SqlEngineExtraTest, NestedScalarRegionCapturesItsLocalCte) {
+  const std::string sql =
+      "SELECT x.k, (WITH local_rows AS (SELECT y.k FROM t y WHERE y.k<x.k "
+      "LIMIT 2) "
+      "SELECT (SELECT COUNT(*) FROM local_rows)) FROM t x ORDER BY x.k";
+
+  ExpectQuery(sql, {Row({Value(1), Value(0)}), Row({Value(2), Value(1)}),
+                    Row({Value(3), Value(2)})});
+}
+
 TEST_F(SqlEngineExtraTest, CorrelatedWritesKeepTargetPositionsAndAliases) {
   RunSql(engine_.get(), context_.get(), "CREATE TABLE src (id INT64, v INT64)");
   RunSql(engine_.get(), context_.get(),

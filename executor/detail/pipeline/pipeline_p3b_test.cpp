@@ -1232,7 +1232,9 @@ TEST(PipelineP3bTest,
     rel.rows.push_back(Row({Value(int64_t{42})}));
     return rel;
   };
-  OocRecursiveCteSource cte("r_cte", dummy_query, std::nullopt, inner_schema);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const RecursiveTerms>, terms,
+                        RecursiveTerms::Bind("r_cte", dummy_query, false));
+  OocRecursiveCteSource cte("r_cte", terms, std::nullopt, inner_schema);
   ASSERT_EQ(cte.Open(&cte_ctx), Status::kSuccess);
   std::vector<Row> cte_out;
   while (true) {

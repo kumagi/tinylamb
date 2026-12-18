@@ -60,9 +60,10 @@ class PipelineLowering : public HighLowering {
                                         const HighBinder& custom_hook,
                                         PipelineGraph* graph,
                                         LoweredStream* out);
-  [[nodiscard]] static HighQuery Bind(const Plan& plan, TransactionContext& ctx,
-                                      const HighBinder& binder = {},
-                                      HighProgram::Tail tail = {});
+  [[nodiscard]] static HighQuery Bind(
+      const Plan& plan, TransactionContext& ctx, const HighBinder& binder = {},
+      HighProgram::Tail tail = {},
+      const PipelineContext::SubqueryExecuteFn& scope = {});
 };
 }  // namespace tinylamb
 #endif

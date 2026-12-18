@@ -461,6 +461,8 @@ struct ExprEq {
 
 struct GroupedRewriter {
   const Schema& core_schema;
+  TransactionContext* ctx;
+  const PipelineContext::SubqueryExecuteFn* scope;
   vector<Expr> group_keys;
   unordered_map<Expr, size_t, ExprHash, ExprEq> group_by_expr;
   unordered_map<slot_t, size_t> group_by_core_slot;
@@ -597,6 +599,28 @@ struct GroupedRewriter {
                   unordered_set<string> shadow_cols) -> shared_ptr<SelStmt> {
             auto copy = make_shared<SelStmt>(st);
             for (const auto& s : copy->Sources()) {
+              // Inner source columns shadow SELECT aliases of the enclosing
+              // group.
+              if (!s.table.empty() && !s.query && !s.unnest) {
+                const Schema* sc = scope && scope->inherited_schema
+                                       ? scope->inherited_schema(st, s.table)
+                                       : nullptr;
+                if (!sc && ctx) {
+                  auto table = ctx->GetTable(s.table);
+                  if (table.HasValue() && table.Value())
+                    sc = &table.Value()->GetSchema();
+                }
+                if (sc) {
+                  for (size_t i = 0; i < sc->ColumnCount(); ++i)
+                    shadow_cols.insert(
+                        AsciiToLower(sc->GetColumn(i).Name().name));
+                }
+                if (auto it = st.WithQueries().find(s.table);
+                    it != st.WithQueries().end() && it->second)
+                  for (auto& col : it->second->SelectList())
+                    if (!col.name.empty())
+                      shadow_cols.insert(AsciiToLower(col.name));
+              }
               if (!s.alias.empty()) {
                 shadow_rels.insert(AsciiToLower(s.alias));
               } else if (!s.table.empty()) {
@@ -804,7 +828,8 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
     const SelStmt& select, const Schema& core_schema,
     const std::function<Expr(const Expr&)>& resolve_alias,
     const Schema* override_output_schema = nullptr,
-    const Plan& core_plan = nullptr) {
+    const Plan& core_plan = nullptr, TransactionContext* ctx = nullptr,
+    const PipelineContext::SubqueryExecuteFn* scope = nullptr) {
   if (select.AsStruct() || select.IsGroupByAll() || select.ForUpdate() ||
       !select.UnionAll().empty() || select.GetSetOperationTree() != nullptr ||
       rd::HasWindowFunctions(select) ||
@@ -827,6 +852,8 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
     }
   }
   GroupedRewriter rewriter{.core_schema = core_schema,
+                           .ctx = ctx,
+                           .scope = scope,
                            .group_keys = {},
                            .group_by_expr = {},
                            .group_by_core_slot = {},
@@ -1495,10 +1522,12 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
 }  // namespace
 
 Plan BindGroupedPlan(const SelectStatement& select, const Plan& core,
+                     TransactionContext& ctx,
+                     const PipelineContext::SubqueryExecuteFn& scope,
                      const std::function<Expr(const Expr&)>& resolve_alias) {
   const auto& schema = core->GetSchema();
-  auto prep =
-      TryPrepareGroupedPlan(select, schema, resolve_alias, nullptr, core);
+  auto prep = TryPrepareGroupedPlan(select, schema, resolve_alias, nullptr,
+                                    core, &ctx, &scope);
   return prep ? BindHighTail(core, BindGroupedInstructions(&*prep, core))
               : Plan{};
 }
@@ -1522,19 +1551,20 @@ HighBinder MakeGroupedBinder(HighBinder fallback) {
 StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     const SelStmt& select, const Plan& core_plan, TransactionContext& ctx,
     std::function<string()> explain_text_producer,
-    const std::function<Expr(const Expr&)>& resolve_alias,
-    bool capture_explain) {
+    const std::function<Expr(const Expr&)>& resolve_alias, bool capture_explain,
+    PipelineContext::SubqueryExecuteFn subquery) {
   if (!core_plan) {
     return optional<PipelineGraph>(nullopt);
   }
   const Schema& core_schema = core_plan->GetSchema();
   auto prep = TryPrepareGroupedPlan(select, core_schema, resolve_alias, nullptr,
-                                    core_plan);
+                                    core_plan, &ctx, &subquery);
   if (!prep.has_value()) {
     return optional<PipelineGraph>(nullopt);
   }
   PipelineGraph graph;
   graph.capture_explain = capture_explain;
+  graph.subquery_executor = std::move(subquery);
   if (capture_explain) {
     graph.plan_explain_producer = std::move(explain_text_producer);
   }
@@ -1545,9 +1575,9 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   constexpr size_t kMax = std::numeric_limits<size_t>::max();
   const size_t min_grant = std::clamp<size_t>(cols, 64, 256) << 10U;
   const auto work = std::max(core_plan->AccessRowCount(), raw_rows);
-  auto query =
-      PipelineLowering::Bind(core_plan, ctx, MakeGroupedBinder(),
-                             BindGroupedInstructions(&*prep, core_plan));
+  auto query = PipelineLowering::Bind(
+      core_plan, ctx, MakeGroupedBinder(),
+      BindGroupedInstructions(&*prep, core_plan), graph.subquery_executor);
   query.memory.minimum = min_grant;
   query.memory.force_blocking = true;
   RETURN_IF_FAIL(PipelineLowering::LowerHigh(query, ctx, &graph));

@@ -37,6 +37,8 @@ const char* OpName(HighOp op) {
       return "multiindexcoveringscan";
     case HighOp::kMinMaxIndex:
       return "minmaxindex";
+    case HighOp::kDelta:
+      return "delta";
     case HighOp::kValues:
       return "values";
     case HighOp::kDummyScan:
@@ -92,10 +94,13 @@ const char* OpName(HighOp op) {
 }
 void All(Mask& mask) { std::ranges::fill(mask, uint8_t{1}); }
 
-bool Opaque(const Expression& e) {
+bool Opaque(const Expression& e, bool bound) {
   return e &&
-         (e->Type() == TypeTag::kQueryExp || e->Type() == TypeTag::kLambdaExp ||
-          std::ranges::any_of(ExpressionChildren(e), Opaque));
+         ((!bound && e->Type() == TypeTag::kQueryExp) ||
+          e->Type() == TypeTag::kLambdaExp ||
+          std::ranges::any_of(ExpressionChildren(e), [bound](const auto& kid) {
+            return Opaque(kid, bound);
+          }));
 }
 
 void Require(Mask& mask, const Schema& schema, const ColumnName& name) {
@@ -107,13 +112,23 @@ void Require(Mask& mask, const Schema& schema, const ColumnName& name) {
   }
 }
 
-void Read(Mask& mask, const Schema& schema, const Expression& e) {
+void Read(Mask& mask, const Schema& schema, const Expression& e,
+          const HighProgram::Node& node) {
   if (!e) return;
-  if (Opaque(e)) {
+  if (Opaque(e, !node.regions.empty())) {
     All(mask);
     return;
   }
   for (const auto& col : e->TouchedColumns()) Require(mask, schema, col);
+  for (const auto& r : node.regions) {
+    for (auto slot : r.captures) {
+      if (slot >= mask.size()) {
+        All(mask);
+        return;
+      }
+      mask[slot] = 1;
+    }
+  }
 }
 
 bool ValidOperands(const HighProgram::Node& n) {
@@ -159,6 +174,8 @@ bool ValidOperands(const HighProgram::Node& n) {
       return !arity && n.rows;
     case HighOp::kInvalid:
       return false;
+    case HighOp::kDelta:
+      return !arity && !n.label.empty();
     case HighOp::kDummyScan:
     case HighOp::kEmpty:
       return !arity;
@@ -200,6 +217,10 @@ HighProgram::HighProgram(std::vector<Node> instructions)
                             "HighIR %" + std::to_string(index) + " " +
                                 OpName(n.op) + ": " + reason);
     };
+    if (!n.regions.empty() || n.feedback || n.recursion) {
+      fail("region edges must be bound by the program");
+      return;
+    }
     if (n.op == HighOp::kCommand && nodes_.size() != 1) {
       fail("a statement effect must be the entire program");
       return;
@@ -224,10 +245,23 @@ HighProgram::HighProgram(std::vector<Node> instructions)
     }
     ++index;
   }
-  const size_t id = nodes_.size() - 1;
-  auto& live_out = nodes_[id].live;
+  output_.producer = nodes_.size() - 1;
+  AnalyzeLiveness();
+}
+
+void HighProgram::AnalyzeLiveness() {
+  for (auto& n : nodes_) {
+    n.projection.clear();
+    std::ranges::fill(n.live, uint8_t{0});
+    for (auto& e : n.inputs) std::ranges::fill(e.required, uint8_t{0});
+  }
+  auto& live_out = nodes_[output_.producer].live;
   All(live_out);
-  output_ = {id, live_out, live_out};
+  output_.required = output_.last_use = live_out;
+  // A call returns a relation. Its caller may inspect arity and every field.
+  for (const auto& n : nodes_)
+    for (const auto& r : n.regions)
+      if (r.error.ok()) All(nodes_[r.root].live);
   // Postorder IDs guarantee every consumer has contributed before a shared
   // producer is visited, including uses on different branches of the DAG.
   for (auto it = nodes_.rbegin(); it != nodes_.rend(); ++it) {
@@ -309,7 +343,7 @@ void HighProgram::Propagate(Node& node) {
   auto& in = node.inputs.front().required;
   const Schema& schema = nodes_[node.inputs.front().producer].schema;
   auto read_all = [&](const auto& expressions) {
-    for (const auto& e : expressions) Read(in, schema, e.expression);
+    for (const auto& e : expressions) Read(in, schema, e.expression, node);
   };
   switch (node.op) {
     case HighOp::kMap: {
@@ -398,13 +432,13 @@ void HighProgram::Propagate(Node& node) {
     case HighOp::kTopN:
       if (node.live.size() != in.size()) break;
       in = node.live;
-      Read(in, schema, node.predicate);
+      Read(in, schema, node.predicate, node);
       for (const auto* terms : {&node.order, &node.suffix})
         for (const auto& term : *terms) {
           if (term.column_slot)
             in[*term.column_slot] = 1;
           else
-            Read(in, schema, term.expression);
+            Read(in, schema, term.expression, node);
         }
       return;
     default:
@@ -412,6 +446,47 @@ void HighProgram::Propagate(Node& node) {
   }
   // Opaque or multiplicity-sensitive boundary, e.g. DISTINCT and set ops.
   for (auto& edge : node.inputs) All(edge.required);
+}
+
+std::optional<size_t> HighRegion::PhysicalSlot(size_t i,
+                                               const Schema& schema) const {
+  if (i >= captures.size() || captures[i] >= outer.ColumnCount())
+    return std::nullopt;
+  const size_t slot = captures[i];
+  if (schema.ColumnCount() == outer.ColumnCount()) return slot;
+  const auto& name = outer.GetColumn(slot).Name();
+  int off = schema.Offset(name);
+  // A DML alias renames the logical input, while the compact storage
+  // projection still bears the catalog relation name.
+  if (off < 0 && !outer.Name().empty() && !schema.Name().empty())
+    off = schema.Offset(ColumnName("", name.name));
+  return off < 0 ? std::nullopt : std::optional<size_t>(off);
+}
+
+Status HighProgram::AppendRegion(size_t caller, Region region,
+                                 HighProgram body) {
+  RETURN_IF_FAIL(body.GetStatus());
+  if (!region.statement || caller >= nodes_.size() || body.nodes_.empty() ||
+      body.nodes_.front().op == HighOp::kCommand)
+    return Status::kInvalidArgument;
+  for (auto slot : region.captures)
+    if (slot >= region.outer.ColumnCount()) return Status::kInvalidArgument;
+  region.caller = caller;
+  region.begin = nodes_.size();
+  region.root = region.begin + body.output_.producer;
+  for (auto& n : body.nodes_) {
+    for (auto& edge : n.inputs) edge.producer += region.begin;
+    if (n.feedback) *n.feedback += region.begin;
+    for (auto& call : n.regions) {
+      call.caller += region.begin;
+      if (!call.error.ok()) continue;
+      call.begin += region.begin;
+      call.root += region.begin;
+    }
+    nodes_.push_back(std::move(n));
+  }
+  nodes_[caller].regions.push_back(std::move(region));
+  return Status::kSuccess;
 }
 
 std::string HighProgram::Explain() const {
@@ -438,6 +513,25 @@ std::string HighProgram::Explain() const {
       out << " " << StatementTypeName(n.command->opcode);
       if (n.command->mode == HighCommand::Mode::kReplay) out << " replay";
       if (n.command->mode == HighCommand::Mode::kExplain) out << " explain";
+    }
+    if (n.feedback) out << " feedback=%" << *n.feedback;
+    for (const auto& region : n.regions) {
+      if (!region.error.ok()) {
+        out << " deferred_error";
+        continue;
+      }
+      out << (region.kind == Region::Kind::kAnchor ? " anchor=%"
+              : region.kind == Region::Kind::kStep ? " step=%"
+                                                   : " call=%")
+          << region.root;
+      if (!region.captures.empty()) {
+        out << " capture=[";
+        for (size_t j = 0; j < region.captures.size(); ++j) {
+          if (j) out << ",";
+          out << region.captures[j];
+        }
+        out << "]";
+      }
     }
     out << "\n";
   }

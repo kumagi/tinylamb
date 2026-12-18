@@ -26,6 +26,7 @@
 #include "executor/detail/query_memory.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/search_predicate.hpp"
+#include "executor/detail/subquery_runtime.hpp"
 #include "executor/full_scan.hpp"
 #include "executor/high_lowering.hpp"
 #include "executor/index_only_scan.hpp"
@@ -1114,6 +1115,330 @@ Status HighLowering::BreakWithSink(PipelineGraph* graph, LoweredStream* stream,
   return Status::kSuccess;
 }
 
+namespace {
+using SubqueryFn = PipelineContext::SubqueryExecuteFn;
+using Region = HighProgram::Region;
+using Relation = relational_detail::Relation;
+
+// Delta readers are independent even when the same working relation occurs
+// more than once in the recursive term. Never copy spilled rows into a plan.
+class DeltaSource final : public PipelineSource {
+ public:
+  explicit DeltaSource(shared_ptr<const Relation> data)
+      : data_(std::move(data)) {}
+  string Describe() const override { return "WorkTableScan"; }
+  bool CanReset() const noexcept override { return true; }
+  Status Reset(PipelineContext* ctx) override { return Open(ctx); }
+  Status Open(PipelineContext*) override {
+    file_ = row_ = 0;
+    reader_.reset();
+    return data_->GetStatus();
+  }
+  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
+                           size_t max_rows) override {
+    out->Reset();
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+    while (out->Size() < max_rows) {
+      if (reader_) {
+        Row row;
+        bool has = false;
+        RETURN_IF_FAIL(reader_->Next(&row, &has));
+        if (has) {
+          out->Append(std::move(row));
+          continue;
+        }
+        reader_.reset();
+      }
+      if (file_ < data_->extra_spills.size() + 2) {
+        size_t i = file_++;
+        auto f = i == 0                            ? data_->spill
+                 : i <= data_->extra_spills.size() ? data_->extra_spills[i - 1]
+                                                   : data_->spill_tail_;
+        if (f) {
+          ASSIGN_OR_RETURN(SpillFile::RowReader, r, f->OpenRowReader());
+          reader_.emplace(std::move(r));
+        }
+        continue;
+      }
+      auto rows = data_->InMemoryRows();
+      if (row_ >= rows.size()) break;
+      out->Append(rows[row_++]);
+    }
+    return !out->Empty();
+  }
+
+ private:
+  shared_ptr<const Relation> data_;
+  optional<SpillFile::RowReader> reader_;
+  size_t file_{}, row_{};
+};
+
+template <class F>
+void VisitOperands(HighProgram::Node& n, F visit) {
+  visit(n.predicate);
+  for (auto* list : {&n.columns, &n.groups})
+    for (auto& column : *list) visit(column.expression);
+  for (auto* list : {&n.order, &n.suffix})
+    for (auto& key : *list) visit(key.expression);
+  for (auto& expr : n.readers) visit(expr);
+  if (n.scan && (n.scan->where || !n.scan->select.empty())) {
+    auto scan = make_shared<HighScan>(*n.scan);
+    visit(scan->where);
+    for (auto& col : scan->select) visit(col.expression);
+    n.scan = std::move(scan);
+  }
+}
+
+// Each invocation owns its parameter values, sources and operator state.
+// Regions share the immutable instruction array, including nested calls.
+SubqueryFn RegionExecutor(shared_ptr<const HighProgram> program, size_t begin,
+                          size_t end,
+                          shared_ptr<const PipelineGraph::RegionFrame> parent) {
+  SubqueryFn result;
+  auto lookup = [program, begin,
+                 end](const SelectStatement& stmt) -> const Region* {
+    const auto code = program->Instructions();
+    for (size_t i = begin; i < end; ++i)
+      for (const auto& r : code[i].regions)
+        if (r.statement.get() == &stmt) return &r;
+    return nullptr;
+  };
+  result.lookup = lookup;
+  result.execute = [program, lookup, parent](
+                       TransactionContext& txn, const SelectStatement& stmt,
+                       const relational_detail::Scope* outer,
+                       const SubqueryFn::Ctes& ctes) -> StatusOr<Relation> {
+    const auto code = program->Instructions();
+    auto* call = lookup(stmt);
+    if (!call) return Err(SC::kInvalidArgument, "unbound High IR region");
+    RETURN_IF_FAIL(call->error);
+    auto frame = parent ? parent->captures : vector<Value>{};
+    if (frame.size() != call->capture_base)
+      return Err(SC::kInvalidArgument, "invalid lexical frame");
+    for (size_t i = 0; i < call->captures.size(); ++i) {
+      if (!outer || !outer->row || !outer->schema)
+        return Err(SC::kInvalidArgument, "missing outer row");
+      const auto slot = call->PhysicalSlot(i, *outer->schema);
+      if (!slot || *slot >= outer->row->Count())
+        return Err(SC::kInvalidArgument, "missing outer slot");
+      frame.push_back((*outer->row)[*slot]);
+    }
+    auto activation = make_shared<PipelineGraph::RegionFrame>();
+    activation->captures = std::move(frame);
+    if (parent) activation->deltas = parent->deltas;
+    if (call->kind == Region::Kind::kStep) {
+      auto it = ctes.find(call->work_table);
+      if (it == ctes.end() || !it->second)
+        return Err(SC::kInvalidArgument, "recursive step requires a delta");
+      activation->deltas[call->caller] = it->second;
+    }
+    PipelineGraph graph;
+    graph.frame = std::move(activation);
+    graph.subquery_executor =
+        RegionExecutor(program, call->begin, call->root + 1, graph.frame);
+    LoweredStream output;
+    RETURN_IF_FAIL(HighLowering::LowerInstruction(*program, call->root, txn,
+                                                  &graph, &output));
+    PushStage(&graph, "Output", std::move(output.source),
+              std::move(output.operators), nullptr);
+    graph.output_schema = std::move(output.schema);
+    HighMemory memory;
+    for (size_t i = call->begin; i <= call->root; ++i)
+      memory.working_set =
+          SaturatingAdd(memory.working_set, code[i].working_set_bytes);
+    HighLowering::FinalizeGraphPasses(memory, &graph);
+    Relation rel;
+    rel.schema = graph.output_schema;
+    PipelineExecutor exec(&txn, std::move(graph));
+    DataChunk batch;
+    while (exec.NextBatch(&batch)) {
+      for (size_t i = 0; i < batch.Size(); ++i) rel.AddRow(batch.RowAt(i));
+      RETURN_IF_FAIL(rel.GetStatus());
+      batch.Reset();
+    }
+    RETURN_IF_FAIL(exec.GetStatus());
+    RETURN_IF_FAIL(rel.FinishSpill());
+    return rel;
+  };
+  return result;
+}
+}  // namespace
+
+// A command may discover the input schema only after resolving its target
+// or source (for example MERGE). Bind each lexical body once for that schema.
+// Only the synchronous command handler can extend this program.
+StatusOr<shared_ptr<const SelectStatement>> HighProgram::BindCommandInput(
+    TransactionContext& ctx, const SelectStatement& stmt, const Schema& outer,
+    const RegionBinder& binder) {
+  if (!Valid() || nodes_.empty() || nodes_.front().op != HighOp::kCommand ||
+      !binder)
+    return Status::kInvalidArgument;
+  for (const auto& call : nodes_.front().regions) {
+    if (call.outer == outer &&
+        call.statement->Fingerprint() == stmt.Fingerprint())
+      return call.statement;
+  }
+  Region region{};
+  region.kind = Region::Kind::kSubquery;
+  region.outer = outer;
+  region.statement = make_shared<SelectStatement>(stmt);
+  HighRegionScope nested;
+  ASSIGN_OR_RETURN(shared_ptr<HighProgram>, body,
+                   binder(ctx, stmt, region, {}, nested));
+  if (!body) return Status::kInvalidArgument;
+  body->BindRegions(ctx, nested.bind ? nested.bind : binder, nullptr,
+                    region.captures.size());
+  RETURN_IF_FAIL(AppendRegion(0, std::move(region), std::move(*body)));
+  return nodes_.front().regions.back().statement;
+}
+
+void PipelineContext::SubqueryExecuteFn::BindCommand(
+    shared_ptr<HighProgram> program) {
+  auto run = RegionExecutor(program, 0, 1, nullptr);
+  execute = [program, run = std::move(run), binder = bind](
+                TransactionContext& ctx, const SelectStatement& stmt,
+                const relational_detail::Scope* outer,
+                const Ctes& work) -> StatusOr<Relation> {
+    const Schema schema = outer && outer->schema ? *outer->schema : Schema{};
+    ASSIGN_OR_RETURN(shared_ptr<const SelectStatement>, body,
+                     program->BindCommandInput(ctx, stmt, schema, binder));
+    return run(ctx, *body, outer, work);
+  };
+}
+
+void HighProgram::BindRegions(TransactionContext& ctx,
+                              const RegionBinder& binder,
+                              const Schema* outer_alias, size_t base) {
+  if (!binder || !Valid() || nodes_.empty()) return;
+  if (output_.producer + 1 != nodes_.size()) {
+    status_ = Err(SC::kInvalidArgument, "High IR regions already bound");
+    return;
+  }
+  status_ = BuildRegions(ctx, binder, outer_alias, base);
+  if (Valid() &&
+      (output_.producer + 1 != nodes_.size() ||
+       rg::any_of(nodes_, [](const Node& n) { return !n.regions.empty(); })))
+    AnalyzeLiveness();
+}
+
+Status HighProgram::BuildRegions(TransactionContext& ctx,
+                                 const RegionBinder& binder,
+                                 const Schema* outer_alias,
+                                 size_t capture_base) {
+  struct Scope {
+    size_t begin, end, base, depth, parent;
+    string name;
+    Schema work;
+    optional<size_t> feedback;
+    RegionBinder bind;
+  };
+  vector<Scope> scopes{
+      {0, nodes_.size(), capture_base, 0, 0, {}, {}, {}, binder}};
+  for (size_t s = 0; s < scopes.size(); ++s) {
+    const auto scope = scopes[s];
+    if (scope.depth > 128)
+      return Err(SC::kInvalidArgument, "subquery nesting limit");
+    for (size_t i = scope.begin; i < scope.end; ++i) {
+      const auto source = nodes_[i].source;
+      const auto op = nodes_[i].op;
+      if (op == HighOp::kDelta) {
+        size_t owner = s;
+        while (owner && scopes[owner].name != nodes_[i].label)
+          owner = scopes[owner].parent;
+        const auto& loop = scopes[owner];
+        if (!loop.feedback || *loop.feedback >= scope.begin ||
+            nodes_[*loop.feedback].op != HighOp::kRecursiveCte ||
+            loop.work.ColumnCount() != nodes_[i].schema.ColumnCount())
+          return Err(SC::kInvalidArgument, "invalid High IR feedback edge");
+        nodes_[i].feedback = loop.feedback;
+      }
+      Schema outer = nodes_[i].inputs.empty()
+                         ? nodes_[i].schema
+                         : nodes_[nodes_[i].inputs[0].producer].schema;
+      if (nodes_[i].inputs.size() == 2 && op != HighOp::kApply)
+        outer = outer + nodes_[nodes_[i].inputs[1].producer].schema;
+      if (!s && outer_alias) outer = *outer_alias;
+      auto add = [&](shared_ptr<const SelectStatement> stmt, Region::Kind kind,
+                     const Schema& captures, const string& name,
+                     const Schema& work) -> Status {
+        if (!stmt) return Status::kInvalidArgument;
+        for (const auto& r : nodes_[i].regions)
+          if (r.statement == stmt) return Status::kSuccess;
+        if (kind == Region::Kind::kSubquery &&
+            !relational_detail::StatementContainsVolatileFunction(*stmt)) {
+          for (const auto& r : nodes_[i].regions) {
+            if (r.kind == kind &&
+                r.statement->Fingerprint() == stmt->Fingerprint()) {
+              auto shared = r;
+              shared.statement = stmt;
+              nodes_[i].regions.push_back(std::move(shared));
+              return Status::kSuccess;
+            }
+          }
+        }
+        Region region{};
+        region.kind = kind;
+        region.statement = stmt;
+        region.outer = captures;
+        region.capture_base = scope.base;
+        region.work_table = name;
+        region.cacheable =
+            kind == Region::Kind::kSubquery &&
+            !relational_detail::StatementContainsVolatileFunction(*stmt);
+        HighRegionScope nested;
+        auto bound = scope.bind(ctx, *stmt, region, work, nested);
+        if (!bound.HasValue()) {
+          // An unreachable branch must not raise its diagnostic.
+          region.error = bound.GetStatus();
+          nodes_[i].regions.push_back(std::move(region));
+          return Status::kSuccess;
+        }
+        auto body = bound.MoveValue();
+        if (!body) return Status::kInvalidArgument;
+        const size_t begin = nodes_.size();
+        const size_t base = scope.base + region.captures.size();
+        RETURN_IF_FAIL(AppendRegion(i, std::move(region), std::move(*body)));
+        scopes.push_back(
+            {begin, nodes_.size(), base, scope.depth + 1, s, name, work,
+             kind == Region::Kind::kStep ? optional<size_t>(i) : nullopt,
+             nested.bind ? std::move(nested.bind) : scope.bind});
+        return Status::kSuccess;
+      };
+      vector<shared_ptr<const SelectStatement>> exprs;
+      auto collect = [&](auto&& self, const Expression& e) -> void {
+        if (!e) return;
+        if (e->Type() == TT::kQueryExp)
+          exprs.push_back(e->AsQueryExpression().Query());
+        for (auto& k : ExpressionChildren(e)) self(self, k);
+      };
+      VisitOperands(nodes_[i],
+                    [&](const Expression& e) { collect(collect, e); });
+      if (op == HighOp::kApply && source && source->query)
+        exprs.push_back(source->query);
+      for (auto& stmt : exprs)
+        RETURN_IF_FAIL(add(stmt, Region::Kind::kSubquery, outer, {}, {}));
+      if (op == HighOp::kRecursiveCte && source && source->query) {
+        ASSIGN_OR_RETURN(shared_ptr<const RecursiveTerms>, terms,
+                         RecursiveTerms::Bind(source->name, source->query,
+                                              source->depth.has_value()));
+        nodes_[i].recursion = terms;
+        RETURN_IF_FAIL(add(terms->anchor, Region::Kind::kAnchor, {}, {}, {}));
+        if (!nodes_[i].regions.back().error.ok()) continue;
+        Schema work = nodes_.back().schema;
+        if (source->depth)
+          work = work +
+                 Schema("", {Column(source->depth->column, ValueType::kInt64)});
+        for (auto& b : terms->anchors)
+          RETURN_IF_FAIL(add(b.stmt, Region::Kind::kAnchor, {}, {}, {}));
+        for (auto& b : terms->steps)
+          RETURN_IF_FAIL(
+              add(b.stmt, Region::Kind::kStep, {}, source->name, work));
+      }
+    }
+  }
+  return Status::kSuccess;
+}
+
 Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
                                       TransactionContext& ctx,
                                       PipelineGraph* graph, LoweredStream* out,
@@ -1122,11 +1447,46 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
   RETURN_IF_FAIL(high.GetStatus());
   if (id >= code.size())
     return Err(SC::kInvalidArgument, "invalid High IR instruction");
-  const auto& ins = code[id];
+  optional<HighProgram::Node> instantiated;
+  if (graph->frame && !graph->frame->captures.empty()) {
+    const auto& frame = graph->frame->captures;
+    bool missing = false;
+    auto bind = [&](auto&& self, const Expression& e) -> Expression {
+      if (!e) return e;
+      if (auto* slot = dynamic_cast<const ParameterSlot*>(e.get());
+          slot && slot->UsesPreparedValues()) {
+        if (slot->Index() >= frame.size()) {
+          missing = true;
+          return e;
+        }
+        return ConstantValueExp(frame[slot->Index()]);
+      }
+      auto kids = ExpressionChildren(e);
+      bool changed = false;
+      for (auto& kid : kids) {
+        auto next = self(self, kid);
+        changed |= next != kid;
+        kid = std::move(next);
+      }
+      return changed ? WithExpressionChildren(e, std::move(kids)) : e;
+    };
+    instantiated.emplace(code[id]);
+    VisitOperands(*instantiated, [&](Expression& e) { e = bind(bind, e); });
+    if (missing) return Err(SC::kInvalidArgument, "unbound outer slot");
+  }
+  const auto& ins = instantiated ? *instantiated : code[id];
   const HighOp kind = ins.op;
   auto input_schema = [&](size_t i = 0) -> const Schema& {
     return code[ins.inputs[i].producer].schema;
   };
+  if (kind == HighOp::kDelta) {
+    if (!graph->frame || !ins.feedback)
+      return Err(SC::kInvalidArgument, "unbound recursive delta");
+    auto it = graph->frame->deltas.find(*ins.feedback);
+    if (it == graph->frame->deltas.end() || !it->second)
+      return Err(SC::kInvalidArgument, "missing recursive delta");
+    return ReturnSource(out, make_shared<DeltaSource>(it->second), ins.schema);
+  }
   if (kind == HighOp::kVectorScan) {
     ASSIGN_OR_RETURN(Executor, cursor, OpenVectorScan(ins, ctx));
     return ReturnSource(
@@ -2122,7 +2482,7 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
   if (kind == HighOp::kRecursiveCte) {
     return ReturnSource(
         out,
-        make_shared<OocRecursiveCteSource>(ins.source->name, ins.source->query,
+        make_shared<OocRecursiveCteSource>(ins.source->name, ins.recursion,
                                            ins.source->depth, ins.schema),
         ins.schema);
   }
@@ -2373,8 +2733,16 @@ Status HighLowering::LowerOutput(TransactionContext& ctx, PipelineGraph* graph,
 Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
                                PipelineGraph* graph) {
   if (!graph) return Status::kInvalidArgument;
+  RETURN_IF_FAIL(query.program.GetStatus());
   const auto& high = query.program;
-  RETURN_IF_FAIL(high.GetStatus());
+  // Lowering owns only bound IR. No callback to the SQL planner survives.
+  if (rg::any_of(high.Instructions(),
+                 [](const auto& n) { return !n.regions.empty(); })) {
+    graph->subquery_executor =
+        RegionExecutor(make_shared<const HighProgram>(high), 0,
+                       high.Output().producer + 1, graph->frame);
+  } else if (graph->subquery_executor.bind)
+    graph->subquery_executor = SubqueryFn{};
   for (const auto& edge : query.transfers) {
     if (edge.input) RETURN_IF_FAIL(edge.input->GetStatus());
     if (!edge.target || edge.input.has_value() == bool(edge.build) ||

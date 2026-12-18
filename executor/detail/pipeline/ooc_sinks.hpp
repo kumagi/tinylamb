@@ -38,6 +38,7 @@
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "page/row_position.hpp"
 #include "type/collation.hpp"
@@ -1990,10 +1991,23 @@ class OocLazyCrossJoinSource final : public PipelineSource {
   bool right_cursor_needs_reseek_{false};
 };
 
+struct RecursiveTerms {
+  struct Branch {
+    std::shared_ptr<const SelectStatement> stmt;
+    SetOperationMatch match;
+  };
+  std::shared_ptr<const SelectStatement> anchor;
+  std::vector<Branch> anchors, steps;
+  bool distinct{}, by_name{}, single{};
+  static StatusOr<std::shared_ptr<const RecursiveTerms>> Bind(
+      const std::string& name, std::shared_ptr<const SelectStatement> body,
+      bool track_depth);
+};
+
 class OocRecursiveCteSource final : public PipelineSource {
  public:
   OocRecursiveCteSource(std::string cte_name,
-                        std::shared_ptr<const SelectStatement> body,
+                        std::shared_ptr<const RecursiveTerms> terms,
                         std::optional<RecursiveDepthSpec> depth_spec,
                         Schema output_schema);
   OocRecursiveCteSource(const OocRecursiveCteSource&) = delete;
@@ -2014,7 +2028,7 @@ class OocRecursiveCteSource final : public PipelineSource {
 
  private:
   std::string cte_name_;
-  std::shared_ptr<const SelectStatement> body_;
+  std::shared_ptr<const RecursiveTerms> terms_;
   std::optional<RecursiveDepthSpec> depth_spec_;
   Schema output_schema_;
   std::unique_ptr<SpillableStore> result_store_;

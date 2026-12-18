@@ -36,6 +36,9 @@ namespace tinylamb {
 
 class EvaluationContext;
 class SpillableStore;
+class HighProgram;
+struct HighRegion;
+struct HighRegionScope;
 struct HighCommand;
 struct HighInput;
 enum class StatementType : uint8_t;
@@ -79,6 +82,14 @@ class PipelineContext {
         TransactionContext&, const SelectStatement&,
         const relational_detail::Scope*, const Ctes&)>;
     Callback execute;
+    // Compile a lexical body with typed capture and work-table inputs.
+    using Binder = std::function<StatusOr<std::shared_ptr<HighProgram>>(
+        TransactionContext&, const SelectStatement&, HighRegion&, const Schema&,
+        HighRegionScope&)>;
+    Binder bind;
+    void BindCommand(std::shared_ptr<HighProgram> program);
+    std::function<const HighRegion*(const SelectStatement&)> lookup;
+    std::optional<Schema> outer_alias;
     std::function<const Schema*(const SelectStatement&, const std::string&)>
         inherited_schema;
     SubqueryExecuteFn() = default;
@@ -86,7 +97,7 @@ class PipelineContext {
       requires(!std::same_as<std::remove_cvref_t<F>, SubqueryExecuteFn>)
     SubqueryExecuteFn(F&& fn) : execute(std::forward<F>(fn)) {}
     explicit operator bool() const noexcept {
-      return static_cast<bool>(execute);
+      return static_cast<bool>(execute) || static_cast<bool>(bind);
     }
     StatusOr<relational_detail::Relation> operator()(
         TransactionContext&, const SelectStatement&,
@@ -552,7 +563,8 @@ struct PipelineGraph {
   using CommandHandler = std::function<StatusOr<Executor>(StatementType)>;
   [[nodiscard]] static StatusOr<Executor> ExecuteCommand(
       const HighCommand& command, TransactionContext& ctx,
-      const CommandHandler& handler);
+      const CommandHandler& handler,
+      PipelineContext::SubqueryExecuteFn* inputs = nullptr);
 
   // Bind a live edge before constructing the consumer. physical_to_logical
   // describes the stream on entry and the consumer's input on return.
@@ -575,6 +587,15 @@ struct PipelineGraph {
   size_t requested_dop{1};
   bool capture_explain{true};
   PipelineContext::SubqueryExecuteFn subquery_executor{};
+  struct RegionFrame {
+    std::vector<Value> captures;
+    // Indexed by the controlling recursive instruction, including when
+    // nested WITH clauses shadow an enclosing name.
+    std::unordered_map<size_t,
+                       std::shared_ptr<const relational_detail::Relation>>
+        deltas;
+  };
+  std::shared_ptr<const RegionFrame> frame;
   // Moved to the statement context when execution begins.
   SharedCteStates shared_cte_states;
 };

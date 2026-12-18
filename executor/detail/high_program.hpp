@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -43,6 +44,7 @@ enum class HighOp : uint8_t {
   kMultiIndexCoveringScan,
   kMinMaxIndex,
   kValues,
+  kDelta,
   kDummyScan,
   kEmpty,
   kFilter,
@@ -89,11 +91,39 @@ struct HighInput {
 struct HighScan;
 struct HighJoin;
 struct HighSource;
+struct RecursiveTerms;
+class SelectStatement;
+class TransactionContext;
+struct HighRegionScope;
+struct HighRegion {
+  enum class Kind { kSubquery, kAnchor, kStep };
+  Kind kind;
+  std::shared_ptr<const SelectStatement> statement;
+  size_t caller{}, begin{}, root{}, capture_base{};
+  Schema outer;
+  std::string work_table;
+  std::vector<slot_t> captures;
+  bool cacheable{};
+  // Captures are logical slots of the caller, remapped when the input is
+  // compacted.
+  [[nodiscard]] std::optional<size_t> PhysicalSlot(size_t i,
+                                                   const Schema& schema) const;
+  Status error{Status::kSuccess};
+};
 class HighProgram {
  public:
   using Mask = std::vector<uint8_t>;
   using Input = HighInput;
+  using Region = HighRegion;
+  using RegionBinder = std::function<StatusOr<std::shared_ptr<HighProgram>>(
+      TransactionContext&, const SelectStatement&, HighRegion&, const Schema&,
+      HighRegionScope&)>;
   struct Node {
+    std::vector<Region> regions;
+    std::shared_ptr<const RecursiveTerms> recursion;
+    // A delta reads the previous iteration, never the current output.
+    std::optional<size_t> feedback;
+
     HighOp op{HighOp::kInvalid};
     std::optional<HighCommand> command;
     Schema schema;
@@ -136,13 +166,29 @@ class HighProgram {
   [[nodiscard]] const Status& GetStatus() const { return status_; }
   [[nodiscard]] const Input& Output() const { return output_; }
   [[nodiscard]] std::string Explain() const;
+  [[nodiscard]] StatusOr<std::shared_ptr<const SelectStatement>>
+  BindCommandInput(TransactionContext& ctx, const SelectStatement& stmt,
+                   const Schema& outer, const RegionBinder& binder);
+  void BindRegions(TransactionContext& ctx, const RegionBinder& binder,
+                   const Schema* outer_alias = nullptr,
+                   size_t capture_base = 0);
 
  private:
+  [[nodiscard]] Status AppendRegion(size_t caller, Region region,
+                                    HighProgram body);
+  [[nodiscard]] Status BuildRegions(TransactionContext&, const RegionBinder&,
+                                    const Schema*, size_t);
+  void AnalyzeLiveness();
   void Propagate(Node& node);
   Status BindOperands(Node& node);
   Status status_{Status::kSuccess};
   Input output_{};
   std::vector<Node> nodes_;
+};
+
+// Only the binder owns lexical CTE plans. Child scopes expire before lowering.
+struct HighRegionScope {
+  HighProgram::RegionBinder bind;
 };
 
 // Transfer filters may read an independent input program or reuse a build.

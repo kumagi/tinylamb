@@ -64,6 +64,7 @@
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/proto_schema.hpp"
 #include "expression/proto_text.hpp"
 #include "expression/query_expression.hpp"
@@ -233,38 +234,6 @@ string StrOf(const Status& s) {
   std::ostringstream oss;
   oss << s;
   return oss.str();
-}
-Status DrainBatches(ExecutorBase& exec, Transaction* txn, vector<Row>& out,
-                    vector<VT>* infer_types = nullptr,
-                    size_t expected_width = 0, size_t max_rows = 0,
-                    bool* aborted = nullptr) {
-  DataChunk batch;
-  size_t drained = 0;
-  while (exec.NextBatch(&batch) != 0) {
-    if (txn != nullptr && txn->HasStatementTimeout()) {
-      RETURN_IF_FAIL(txn->CheckStatementTimeout());
-    }
-    for (size_t i = 0; i < batch.Size(); ++i) {
-      Row row = batch.RowAt(i);
-      if ((expected_width > 0 && row.values_.size() != expected_width) ||
-          (max_rows > 0 && ++drained > max_rows)) {
-        if (aborted != nullptr) {
-          *aborted = true;
-        }
-        return Status::kSuccess;
-      }
-      if (infer_types != nullptr) {
-        const size_t n = std::min(infer_types->size(), row.values_.size());
-        for (size_t c = 0; c < n; ++c) {
-          if ((*infer_types)[c] == VT::kNull && !row.values_[c].IsNull()) {
-            (*infer_types)[c] = row.values_[c].type;
-          }
-        }
-      }
-      out.push_back(std::move(row));
-    }
-  }
-  return exec.GetStatus();
 }
 template <typename Map>
 auto CollectMapValues(const Map& m) {
@@ -693,60 +662,64 @@ StatusOr<QueryResult> SqlEngine::Execute(TxnCtx& ctx, string_view sql) {
 
 namespace {
 
-bool LookupOuterScopeValue(const CN& col, const rd::Scope* outer, Value* out) {
-  for (const rd::Scope* cur = outer; cur != nullptr; cur = cur->outer) {
-    if (cur->schema == nullptr || cur->row == nullptr) {
-      continue;
-    }
-    const int off = cur->schema->Offset(col);
-    if (off >= 0 && static_cast<size_t>(off) < cur->row->Count()) {
-      *out = (*cur->row)[static_cast<size_t>(off)];
-      return true;
-    }
-    if (!col.schema.empty()) {
-      for (slot_t i = 0; i < cur->schema->ColumnCount(); ++i) {
-        const CN& sc = cur->schema->GetColumn(i).Name();
-        if ((EqCi(sc.schema, col.schema) ||
-             EqCi(cur->schema->Name(), col.schema)) &&
-            EqCi(sc.name, col.name) && i < cur->row->Count()) {
-          *out = (*cur->row)[i];
-          return true;
-        }
-      }
-    } else {
-      for (slot_t i = 0; i < cur->schema->ColumnCount(); ++i) {
-        const CN& sc = cur->schema->GetColumn(i).Name();
-        if (EqCi(sc.name, col.name) && i < cur->row->Count()) {
-          *out = (*cur->row)[i];
-          return true;
-        }
-      }
-      // Single-column value-table relation reference (e.g. `SELECT p` where
-      // `p` is a proto/value-table alias in the outer FROM scope).
-      size_t rel_matches = 0;
-      slot_t rel_slot = 0;
-      for (slot_t i = 0; i < cur->schema->ColumnCount(); ++i) {
-        const CN& sc = cur->schema->GetColumn(i).Name();
-        if (EqCi(sc.schema, col.name) || EqCi(cur->schema->Name(), col.name)) {
-          ++rel_matches;
-          rel_slot = i;
-        }
-      }
-      if (rel_matches == 1 && rel_slot < cur->row->Count()) {
-        *out = (*cur->row)[rel_slot];
+bool BindCapture(const CN& col, HighRegion& region, Expr* out) {
+  const auto& schema = region.outer;
+  const auto width = schema.ColumnCount();
+  auto read = [&](size_t slot) -> Expr {
+    auto& slots = region.captures;
+    const auto it = rg::find(slots, slot);
+    const size_t param = static_cast<size_t>(it - slots.begin());
+    if (it == slots.end()) slots.push_back(static_cast<slot_t>(slot));
+    return make_shared<ParameterSlot>(region.capture_base + param,
+                                      schema.GetColumn(slot).Type(), nullptr);
+  };
+  const int off = schema.Offset(col);
+  if (off >= 0 && static_cast<size_t>(off) < width) {
+    *out = read(static_cast<size_t>(off));
+    return true;
+  }
+  if (!col.schema.empty()) {
+    for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
+      const CN& sc = schema.GetColumn(i).Name();
+      if ((EqCi(sc.schema, col.schema) || EqCi(schema.Name(), col.schema)) &&
+          EqCi(sc.name, col.name) && i < width) {
+        *out = read(i);
         return true;
       }
+    }
+  } else {
+    for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
+      const CN& sc = schema.GetColumn(i).Name();
+      if (EqCi(sc.name, col.name) && i < width) {
+        *out = read(i);
+        return true;
+      }
+    }
+    // Single-column value-table relation reference (e.g. `SELECT p` where
+    // `p` is a proto/value-table alias in the outer FROM scope).
+    size_t rel_matches = 0;
+    slot_t rel_slot = 0;
+    for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
+      const CN& sc = schema.GetColumn(i).Name();
+      if (EqCi(sc.schema, col.name) || EqCi(schema.Name(), col.name)) {
+        ++rel_matches;
+        rel_slot = i;
+      }
+    }
+    if (rel_matches == 1 && rel_slot < width) {
+      *out = read(rel_slot);
+      return true;
     }
   }
   return false;
 }
 
 void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
-    TxnCtx& ctx, SelStmt* stmt, const rd::Scope* outer,
+    TxnCtx& ctx, SelStmt* stmt, HighRegion& outer,
     const unordered_set<string>& shadow_rels,
     const unordered_set<string>& shadow_cols,
-    const unordered_map<string, Plan>* inherited_ctes = nullptr) {
-  if (stmt == nullptr || outer == nullptr) {
+    const unordered_map<string, Plan>* inherited_ctes) {
+  if (stmt == nullptr) {
     return;
   }
   unordered_set<string> inner_rels = shadow_rels;
@@ -815,14 +788,14 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
       } else if (inner_cols.contains(AsciiToLower(c.name))) {
         return e;
       }
-      Value v;
-      if (LookupOuterScopeValue(c, outer, &v)) {
-        return ConstantValueExp(std::move(v));
+      Expr v;
+      if (BindCapture(c, outer, &v)) {
+        return v;
       }
       if (const size_t dot = c.name.find('.'); dot != string::npos) {
         const CN base(c.schema, c.name.substr(0, dot));
-        if (LookupOuterScopeValue(base, outer, &v)) {
-          Expr cur = ConstantValueExp(std::move(v));
+        if (BindCapture(base, outer, &v)) {
+          Expr cur = std::move(v);
           string_view tail = string_view(c.name).substr(dot + 1);
           while (!tail.empty()) {
             const size_t next = tail.find('.');
@@ -841,9 +814,8 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
           return cur;
         }
       }
-      if (!c.schema.empty() &&
-          LookupOuterScopeValue(CN("", c.schema), outer, &v)) {
-        Expr cur = ConstantValueExp(std::move(v));
+      if (!c.schema.empty() && BindCapture(CN("", c.schema), outer, &v)) {
+        Expr cur = std::move(v);
         string_view tail = c.name;
         while (!tail.empty()) {
           const size_t next = tail.find('.');
@@ -942,12 +914,12 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
             string_view tail = dot2 == string_view::npos
                                    ? string_view{}
                                    : string_view(rest).substr(dot2 + 1);
-            Value v;
+            Expr v;
             Expr bound_path;
-            if (LookupOuterScopeValue(CN(head, seg1), outer, &v)) {
-              bound_path = ConstantValueExp(std::move(v));
-            } else if (LookupOuterScopeValue(CN("", head), outer, &v)) {
-              bound_path = ConstantValueExp(std::move(v));
+            if (BindCapture(CN(head, seg1), outer, &v)) {
+              bound_path = std::move(v);
+            } else if (BindCapture(CN("", head), outer, &v)) {
+              bound_path = std::move(v);
               tail = rest;
             }
             if (bound_path) {
@@ -1026,7 +998,7 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
       }
       auto copy = make_shared<SelStmt>(*it->second);
       BindOuterScopeInStatement(ctx, copy.get(), outer, shadow_rels,
-                                shadow_cols);
+                                shadow_cols, inherited_ctes);
       copied_ctes.emplace_back(cte_name, std::move(copy));
     }
     for (const auto& [cte_name, cte_body] : stmt->WithQueries()) {
@@ -1037,7 +1009,7 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
       }
       auto copy = make_shared<SelStmt>(*cte_body);
       BindOuterScopeInStatement(ctx, copy.get(), outer, shadow_rels,
-                                shadow_cols);
+                                shadow_cols, inherited_ctes);
       copied_ctes.emplace_back(cte_name, std::move(copy));
     }
     unordered_set<string> rec_names;
@@ -1066,11 +1038,12 @@ void BindOuterScopeInStatement(  // NOLINT(misc-no-recursion)
 
 }  // namespace
 
-SubqFn SqlEngine::MakeSubqueryExecutor() const {
+SubqFn SqlEngine::MakeSubqueryExecutor(
+    const unordered_map<string, Plan>* scope) const {
   using Bindings = unordered_map<string, Plan>;
-  auto captured = inherited_shared_ctes_.empty()
-                      ? shared_ptr<const Bindings>{}
-                      : make_shared<const Bindings>(inherited_shared_ctes_);
+  const auto& bindings = scope ? *scope : inherited_shared_ctes_;
+  auto captured = bindings.empty() ? shared_ptr<const Bindings>{}
+                                   : make_shared<const Bindings>(bindings);
   auto visible = [](const SelStmt& stmt, const string& name, const Plan& plan) {
     return plan && !stmt.WithQueries().contains(name) &&
            (plan->NodeKind() != PlanKind::kRecursiveCte ||
@@ -1088,63 +1061,58 @@ SubqFn SqlEngine::MakeSubqueryExecutor() const {
                  : nullptr;
     };
   }
-  fn.execute = [db = database_,
-                allow_snapshot_proof = allow_snapshot_proof_scans_, captured,
-                visible](
-                   TxnCtx& sub_ctx, const SelStmt& stmt, const rd::Scope* outer,
-                   const rd::CteMap& inherited_ctes) -> StatusOr<rd::Relation> {
-    if (db == nullptr) {
-      return StatusError(SC::kRuntimeError,
-                         "subquery execution requires an active Database");
-    }
-    SqlEngine sub_engine(*db);
-    sub_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof;
+  fn.bind = [db = database_, captured, visible,
+             proof = allow_snapshot_proof_scans_](
+                TxnCtx& ctx, const SelStmt& stmt, HighRegion& region,
+                const Schema& work_schema,
+                HighRegionScope& nested) -> StatusOr<shared_ptr<HighProgram>> {
+    if (!db) return Status::kInvalidArgument;
+    SqlEngine binder(*db);
+    binder.allow_snapshot_proof_scans_ = proof;
     if (captured) {
-      for (const auto& [name, plan] : *captured) {
-        if (visible(stmt, name, plan)) {
-          sub_engine.inherited_shared_ctes_.emplace(name, plan);
-        }
-      }
+      for (const auto& [name, plan] : *captured)
+        if (visible(stmt, name, plan))
+          binder.inherited_shared_ctes_.emplace(name, plan);
     }
-    for (const auto& [cte_name, cte_rel] : inherited_ctes) {
-      if (!cte_rel) {
-        continue;
-      }
-      vector<Row> cte_rows;
-      if (!cte_rel->HasSpill()) {
-        cte_rows = cte_rel->rows;
-      } else {
-        RETURN_IF_FAIL(
-            cte_rel->ForEachRow([&](const Row& r) { cte_rows.push_back(r); }));
-      }
-      sub_engine.RegisterPrebuiltCte(cte_name, std::move(cte_rows),
-                                     cte_rel->schema);
+    const auto& work_name = region.work_table;
+    if (!work_name.empty() && !stmt.WithQueries().contains(work_name)) {
+      HighProgram::Node delta;
+      delta.op = HighOp::kDelta;
+      delta.label = work_name;
+      delta.schema = work_schema;
+      binder.inherited_shared_ctes_[work_name] = BindHighLeaf(std::move(delta));
     }
-    auto bound = make_unique<SelStmt>(stmt);
-    if (outer != nullptr) {
-      BindOuterScopeInStatement(sub_ctx, bound.get(), outer, {}, {},
-                                &sub_engine.inherited_shared_ctes_);
-    }
-    ASSIGN_OR_RETURN(Executor, exec,
-                     sub_engine.PrepareStatement(sub_ctx, std::move(bound)));
-    const auto& names = sub_engine.result_column_names_;
-    const auto& types = sub_engine.result_column_types_;
-    const auto& col_defs = sub_engine.result_columns_;
-    vector<Column> cols;
-    cols.reserve(names.size());
-    for (size_t i = 0; i < names.size(); ++i) {
-      if (col_defs.size() == names.size()) {
-        Column c = col_defs[i];
-        c.Name() = CN("", names[i]);
-        cols.push_back(std::move(c));
-      } else {
-        cols.emplace_back(names[i], i < types.size() ? types[i] : VT::kNull);
+    auto body = make_unique<SelStmt>(stmt);
+    if (region.outer.ColumnCount())
+      BindOuterScopeInStatement(ctx, body.get(), region, {}, {},
+                                &binder.inherited_shared_ctes_);
+    Plan plan;
+    auto status = binder.BuildSelectPlan(ctx, std::move(body), &plan);
+    if (!status.ok())
+      return binder.LastError().empty()
+                 ? status
+                 : StatusError(status.GetCode(), binder.LastError());
+    if (!plan) return Status::kNotImplemented;
+    if (!binder.inherited_shared_ctes_.empty() || captured)
+      nested.bind = binder.MakeSubqueryExecutor().bind;
+    HighProgram::Tail tail;
+    const auto& names = binder.result_column_names_;
+    if (!names.empty() && names.size() == plan->GetSchema().ColumnCount()) {
+      vector<Column> columns;
+      for (size_t i = 0; i < names.size(); ++i) {
+        auto col = binder.result_columns_.size() == names.size()
+                       ? binder.result_columns_[i]
+                       : plan->GetSchema().GetColumn(i);
+        col.Name() = CN("", names[i]);
+        columns.push_back(std::move(col));
       }
+      auto& alias = tail.emplace_back();
+      alias.op = HighOp::kAlias;
+      alias.source = make_shared<HighSource>();
+      alias.schema = Schema("", std::move(columns));
     }
-    rd::Relation rel;
-    rel.schema = Schema("", std::move(cols));
-    RETURN_IF_FAIL(DrainBatches(*exec, nullptr, rel.rows));
-    return rel;
+    return make_shared<HighProgram>(
+        ImportHigh(plan, std::move(tail), MakeGroupedBinder()));
   };
   return fn;
 }
@@ -3688,13 +3656,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
   };
 
   unordered_map<string, Plan> preplanned_ctes = inherited_shared_ctes_;
-  shared_ptr<unordered_map<string, optional<Value>>> shared_cte_scalars =
-      inherited_cte_scalars_;
   if (!select.WithQueries().empty() && database_ != nullptr) {
-    if (!shared_cte_scalars) {
-      shared_cte_scalars =
-          make_shared<unordered_map<string, optional<Value>>>();
-    }
     vector<string> ordered_names;
     for (const string& wn : select.WithQueryOrder()) {
       if (select.WithQueries().contains(wn)) {
@@ -3729,7 +3691,6 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       SqlEngine cte_engine(*database_);
       cte_engine.allow_snapshot_proof_scans_ = allow_snapshot_proof_scans_;
       cte_engine.inherited_shared_ctes_ = preplanned_ctes;
-      cte_engine.inherited_cte_scalars_ = shared_cte_scalars;
       Plan cte_plan;
       if (cte_engine.BuildSelectPlan(ctx, std::move(body_copy), &cte_plan)
               .ok() &&
@@ -3817,7 +3778,6 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       if (preplanned_ctes.contains(wn))
         branch_engine.preplanned_from_setop_.insert(wn);
     }
-    branch_engine.inherited_cte_scalars_ = shared_cte_scalars;
     Plan direct_plan;
     auto status =
         branch_engine.BuildSelectPlan(ctx, std::move(term_copy), &direct_plan);
@@ -4077,8 +4037,9 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     root_plan = make_shared<SetOperationPlan>(std::move(children), op);
   }
 
-  auto opts = MakePipeOpts(0, capture_pipeline_explain_, MakeSubqueryExecutor(),
-                           MakeGroupedBinder());
+  auto opts =
+      MakePipeOpts(0, capture_pipeline_explain_,
+                   MakeSubqueryExecutor(&preplanned_ctes), MakeGroupedBinder());
   auto apply_limit = [&] {
     if (select.HasLimit()) {
       opts.post_limit = select.Limit();
@@ -4197,6 +4158,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     result_columns_.push_back(std::move(col));
   }
   if (output) {
+    inherited_shared_ctes_ = std::move(preplanned_ctes);
     *output =
         BindHighTail(root_plan, PipelineLowering::BindOutput(root_plan, opts));
     return Executor{};
@@ -5246,11 +5208,11 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     ASSIGN_OR_RETURN(optional<PipelineGraph>, grouped_graph,
                      TryLowerGroupedStatementToPipeline(
                          *stmt, plan_core, ctx, std::move(explain_producer),
-                         substitute_aliases, capture_pipeline_explain_));
+                         substitute_aliases, capture_pipeline_explain_,
+                         MakeSubqueryExecutor()));
     if (!grouped_graph.has_value()) {
       return Executor{};
     }
-    grouped_graph->subquery_executor = MakeSubqueryExecutor();
     Plan explain_plan = target_plan;
     if (explain_plan == nullptr) {
       explain_plan = make_shared<GroupByPlan>(
@@ -5270,7 +5232,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       return Status::kNotImplemented;
     }
     const Plan& core_plan = core_plan_or.Value();
-    auto group = BindGroupedPlan(select, core_plan, substitute_aliases);
+    auto group = BindGroupedPlan(select, core_plan, ctx, MakeSubqueryExecutor(),
+                                 substitute_aliases);
     if (!group) return Status::kNotImplemented;
     result_columns_ = infer_grouped_cols(core_plan->GetSchema());
     HighProgram::Node alias;
@@ -5940,15 +5903,19 @@ StatusOr<Executor> SqlEngine::PrepareStatement(
   }
 
   const HighCommand command{statement->Type()};
+  auto inputs =
+      command.opcode == ST::kSelect ? SubqFn{} : MakeSubqueryExecutor();
   return PipelineGraph::ExecuteCommand(
-      command, ctx, [&](ST opcode) -> StatusOr<Executor> {
+      command, ctx,
+      [&](ST opcode) -> StatusOr<Executor> {
         switch (opcode) {
           case ST::kCreateTable:
             return ExecuteCreateTable(
-                ctx, dynamic_cast<const CreateTableStatement&>(*statement));
+                ctx, dynamic_cast<const CreateTableStatement&>(*statement),
+                inputs);
           case ST::kInsert:
-            return ExecuteInsert(ctx,
-                                 dynamic_cast<InsertStatement&>(*statement));
+            return ExecuteInsert(
+                ctx, dynamic_cast<InsertStatement&>(*statement), inputs);
           case ST::kSelect: {
             auto* select_ptr = dynamic_cast<SelStmt*>(statement.get());
             if (select_ptr == nullptr) {
@@ -5961,21 +5928,23 @@ StatusOr<Executor> SqlEngine::PrepareStatement(
                          dynamic_cast<SelStmt*>(statement.release())));
           }
           case ST::kUpdate:
-            return ExecuteUpdate(ctx,
-                                 dynamic_cast<UpdateStatement&>(*statement));
+            return ExecuteUpdate(
+                ctx, dynamic_cast<UpdateStatement&>(*statement), inputs);
           case ST::kMerge:
             return ExecuteMerge(
-                ctx, dynamic_cast<const MergeStatement&>(*statement));
+                ctx, dynamic_cast<const MergeStatement&>(*statement), inputs);
           case ST::kDelete:
             return ExecuteDelete(
-                ctx, dynamic_cast<const DeleteStatement&>(*statement));
+                ctx, dynamic_cast<const DeleteStatement&>(*statement), inputs);
           case ST::kDropTable:
             return ExecuteDropTable(
                 ctx, dynamic_cast<const DropTableStatement&>(*statement));
           case ST::kCreateMaterializedView:
             return ExecuteCreateMaterializedView(
-                ctx, dynamic_cast<const CreateMaterializedViewStatement&>(
-                         *statement));
+                ctx,
+                dynamic_cast<const CreateMaterializedViewStatement&>(
+                    *statement),
+                inputs);
           case ST::kDropMaterializedView:
             return ExecuteDropMaterializedView(
                 ctx,
@@ -6004,7 +5973,8 @@ StatusOr<Executor> SqlEngine::PrepareStatement(
                             "ANALYZE is handled before statement binding");
         }
         return Status::kNotImplemented;
-      });
+      },
+      &inputs);
 }
 
 void SqlEngine::RegisterPrebuiltCte(string name, vector<Row> rows,
@@ -6424,340 +6394,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   LiftedCtes lifted;
   if ((features & SF::kHasWith) != 0U) {
     cte_restriction_pushdowns_ += PushSharedCteRestrictions(&sel, ctx);
-    const size_t before = cte_materialization_attempts_;
-    ScopedEagerExecutionTimer cte_timer(*this, /*auto_commit=*/false);
-    MaterializeCtes(&sel, ctx, &lifted);
-    if (cte_materialization_attempts_ > before) {
-      cte_timer.Commit();
-    }
     LiftRecursiveCtes(&sel, &lifted);
   } else {
     lifted.fully_covered = true;
-  }
-  if ((features & (SF::kHasSubquery | SF::kHasDerivedSource | SF::kHasWith)) !=
-          0U &&
-      !sel.ForUpdate()) {
-    auto is_pure_uncorr_scalar_agg = [&](const SelStmt& sub) -> bool {
-      if (sub.AsStruct() || !sub.WithQueries().empty() || HasSetOps(sub) ||
-          sub.Qualify() || sub.Offset() != 0 || sub.SelectList().size() != 1 ||
-          sub.Sources().empty()) {
-        return false;
-      }
-      const Expr& se = sub.SelectList()[0].expression;
-      if (!se || rd::ContainsQuery(se) || ContainsVolatileCall(se)) {
-        return false;
-      }
-      const bool has_agg = HasAnySelectAggregate(sub);
-      const bool has_limit_one =
-          sub.HasLimit() && !sub.WithTies() && sub.Limit() <= 1;
-      if (!has_agg && !has_limit_one && sub.Sources().size() != 1) {
-        return false;
-      }
-      if (sub.Having() && (rd::ContainsQuery(sub.Having()) ||
-                           ContainsVolatileCall(sub.Having()))) {
-        return false;
-      }
-      if (sub.WhereClause() && (rd::ContainsQuery(sub.WhereClause()) ||
-                                ContainsVolatileCall(sub.WhereClause()))) {
-        return false;
-      }
-      vector<pair<string, string>> src_names;
-      vector<Schema> src_schemas;
-      src_names.reserve(sub.Sources().size());
-      src_schemas.reserve(sub.Sources().size());
-      for (const SelSrc& ss : sub.Sources()) {
-        if (ss.query || ss.unnest || ss.is_lateral || ss.table.empty()) {
-          return false;
-        }
-        if (ss.join_condition && rd::ContainsQuery(ss.join_condition)) {
-          return false;
-        }
-        auto tbl_or = ctx.GetTable(ss.table);
-        if (!tbl_or.HasValue() || !tbl_or.Value()) {
-          return false;
-        }
-        const string eff = ss.alias.empty() ? ss.table : ss.alias;
-        src_names.emplace_back(eff, ss.table);
-        src_schemas.push_back(tbl_or.Value()->GetSchema());
-      }
-      auto col_ok = [&](const CN& c) {
-        if (c.name == "*") {
-          return true;
-        }
-        for (size_t i = 0; i < src_names.size(); ++i) {
-          if ((c.schema.empty() || EqCi(c.schema, src_names[i].first) ||
-               EqCi(c.schema, src_names[i].second)) &&
-              src_schemas[i].Offset(CN("", c.name)) >= 0) {
-            return true;
-          }
-        }
-        return false;
-      };
-      for (const SelSrc& ss : sub.Sources()) {
-        if (ss.join_condition &&
-            !rg::all_of(ss.join_condition->TouchedColumns(), col_ok)) {
-          return false;
-        }
-      }
-      if (sub.WhereClause() &&
-          !rg::all_of(sub.WhereClause()->TouchedColumns(), col_ok)) {
-        return false;
-      }
-      for (const Expr& g : sub.GroupBy()) {
-        if (!g || rd::ContainsQuery(g) ||
-            !rg::all_of(g->TouchedColumns(), col_ok)) {
-          return false;
-        }
-      }
-      if (sub.Having() && !rg::all_of(sub.Having()->TouchedColumns(), col_ok)) {
-        return false;
-      }
-      return rg::all_of(se->TouchedColumns(), col_ok);
-    };
-    unordered_map<string, optional<Value>> scalar_subq_cache;
-    auto eval_scalar_subq = [&](const SelStmt& sub) -> optional<Value> {
-      std::ostringstream key_oss;
-      sub.Dump(key_oss);
-      const string cache_key = key_oss.str();
-      if (auto it = scalar_subq_cache.find(cache_key);
-          it != scalar_subq_cache.end()) {
-        return it->second;
-      }
-      SqlEngine sub_engine(*database_);
-      auto sub_copy = make_unique<SelStmt>(sub);
-      StatusOr<Executor> planned =
-          sub_engine.PrepareStatement(ctx, std::move(sub_copy));
-      if (!planned.HasValue()) {
-        scalar_subq_cache.emplace(cache_key, nullopt);
-        return nullopt;
-      }
-      vector<Row> rows;
-      vector<VT> types(1, VT::kNull);
-      bool aborted = false;
-      if (!DrainBatches(*planned.Value(), &ctx.txn_, rows, &types, 1, 2,
-                        &aborted)
-               .ok() ||
-          aborted || rows.size() > 1) {
-        scalar_subq_cache.emplace(cache_key, nullopt);
-        return nullopt;
-      }
-      optional<Value> result =
-          rows.empty()
-              ? optional<Value>(Value())
-              : (rows[0].Count() == 1 ? optional<Value>(rows[0][0]) : nullopt);
-      scalar_subq_cache.emplace(cache_key, result);
-      return result;
-    };
-    auto eval_small_in_subq =
-        [&](const SelStmt& sub) -> optional<vector<Value>> {
-      constexpr size_t kMaxFoldInRows = 64;
-      SqlEngine sub_engine(*database_);
-      auto sub_copy = make_unique<SelStmt>(sub);
-      StatusOr<Executor> planned =
-          sub_engine.PrepareStatement(ctx, std::move(sub_copy));
-      if (!planned.HasValue()) {
-        return nullopt;
-      }
-      vector<Row> rows;
-      vector<VT> types(1, VT::kNull);
-      bool aborted = false;
-      if (!DrainBatches(*planned.Value(), &ctx.txn_, rows, &types, 1,
-                        kMaxFoldInRows + 1, &aborted)
-               .ok() ||
-          aborted || rows.size() > kMaxFoldInRows) {
-        return nullopt;
-      }
-      vector<Value> vals;
-      vals.reserve(rows.size());
-      for (const Row& r : rows) {
-        if (r.Count() != 1) {
-          return nullopt;
-        }
-        vals.push_back(r[0]);
-      }
-      return vals;
-    };
-    bool folded_scalar = false;
-    std::function<bool(SelStmt*, int)> fold_stmt_fn;
-    auto fold_expr = [&](auto&& self, const Expr& e, int depth) -> Expr {
-      if (!e || !rd::ContainsQuery(e)) {
-        return e;
-      }
-      if (e->Type() == TT::kQueryExp) {
-        const auto& qe = e->AsQueryExpression();
-        if (!qe.Exists() && !qe.Test() && !qe.Negated() && !qe.ArrayResult() &&
-            qe.Query() && is_pure_uncorr_scalar_agg(*qe.Query())) {
-          if (auto val = eval_scalar_subq(*qe.Query()); val.has_value()) {
-            folded_scalar = true;
-            return ConstantValueExp(std::move(*val));
-          }
-        }
-        if (qe.Query() && !qe.ArrayResult() && depth < 4 && fold_stmt_fn) {
-          auto sub_copy = make_shared<SelStmt>(*qe.Query());
-          const bool sub_changed = fold_stmt_fn(sub_copy.get(), depth + 1);
-          Expr ntest = qe.Test() ? self(self, qe.Test(), depth) : qe.Test();
-          if (!qe.Exists() && ntest && !qe.Negated() &&
-              qe.Mode() == QuantifierMode::kIn &&
-              !ContainsVolatileCall(ntest) &&
-              is_pure_uncorr_scalar_agg(*sub_copy)) {
-            if (auto vals = eval_small_in_subq(*sub_copy); vals.has_value()) {
-              folded_scalar = true;
-              if (vals->empty()) {
-                return ConstantValueExp(Value(false));
-              }
-              vector<Expr> in_list;
-              in_list.reserve(vals->size());
-              for (Value& v : *vals) {
-                in_list.push_back(ConstantValueExp(std::move(v)));
-              }
-              return InExpressionExp(std::move(ntest), std::move(in_list));
-            }
-          }
-          if (sub_changed || ntest != qe.Test()) {
-            if (!qe.Exists() && !ntest && !qe.Negated() &&
-                is_pure_uncorr_scalar_agg(*sub_copy)) {
-              if (auto val = eval_scalar_subq(*sub_copy); val.has_value()) {
-                folded_scalar = true;
-                return ConstantValueExp(std::move(*val));
-              }
-            }
-            return QueryExpressionExp(std::move(sub_copy), std::move(ntest),
-                                      qe.Exists(), qe.Negated(), qe.Op(),
-                                      qe.Mode());
-          }
-        }
-        return e;
-      }
-      if (e->Type() == TT::kCaseExp) {
-        const auto& ce = e->AsCaseExpression();
-        bool changed = false;
-        vector<pair<Expr, Expr>> whens;
-        whens.reserve(ce.when_clauses_.size());
-        for (const auto& [cond, res] : ce.when_clauses_) {
-          Expr ncond = self(self, cond, depth);
-          if (ncond != cond) {
-            changed = true;
-          }
-          if (ncond && !rd::ContainsQuery(ncond) &&
-              ncond->TouchedColumns().empty()) {
-            StatusOr<Value> cv = ncond->TryEvaluate(Row{}, Schema{});
-            if (cv.HasValue()) {
-              if (!cv.Value().IsNull() && cv.Value().Truthy()) {
-                Expr nres = self(self, res, depth);
-                folded_scalar = true;
-                return nres;
-              }
-              changed = true;
-              continue;
-            }
-          }
-          Expr nres = self(self, res, depth);
-          if (nres != res) {
-            changed = true;
-          }
-          whens.emplace_back(std::move(ncond), std::move(nres));
-        }
-        Expr nelse = self(self, ce.else_clause_, depth);
-        if (nelse != ce.else_clause_) {
-          changed = true;
-        }
-        if (whens.empty()) {
-          folded_scalar = true;
-          return nelse ? nelse : ConstantValueExp(Value());
-        }
-        if (!changed) {
-          return e;
-        }
-        return CaseExpressionExp(std::move(whens), std::move(nelse));
-      }
-      vector<Expr> kids = ExpressionChildren(e);
-      bool changed = false;
-      for (Expr& c : kids) {
-        Expr nc = self(self, c, depth);
-        if (nc != c) {
-          changed = true;
-          c = std::move(nc);
-        }
-      }
-      return changed ? WithExpressionChildren(e, std::move(kids)) : e;
-    };
-    fold_stmt_fn = [&](SelStmt* target, int depth) -> bool {
-      if (target == nullptr || depth > 4) {
-        return false;
-      }
-      bool stmt_changed = false;
-      vector<NamedExpr> new_sl = target->SelectList();
-      bool sl_changed = false;
-      for (NamedExpr& item : new_sl) {
-        Expr nf = fold_expr(fold_expr, item.expression, depth);
-        if (nf != item.expression) {
-          item.expression = std::move(nf);
-          sl_changed = true;
-        }
-      }
-      if (sl_changed) {
-        target->SetSelectList(std::move(new_sl));
-        stmt_changed = true;
-      }
-      if (target->Having() && rd::ContainsQuery(target->Having())) {
-        Expr nh = fold_expr(fold_expr, target->Having(), depth);
-        if (nh != target->Having()) {
-          target->SetHaving(std::move(nh));
-          stmt_changed = true;
-        }
-      }
-      if (target->WhereClause() && rd::ContainsQuery(target->WhereClause())) {
-        Expr nw = fold_expr(fold_expr, target->WhereClause(), depth);
-        if (nw != target->WhereClause()) {
-          target->SetWhereClause(std::move(nw));
-          stmt_changed = true;
-        }
-      }
-      bool src_changed = false;
-      vector<SelSrc> srcs = target->Sources();
-      for (SelSrc& s : srcs) {
-        if (s.query && !s.is_lateral) {
-          auto copied = make_shared<SelStmt>(*s.query);
-          if (fold_stmt_fn(copied.get(), depth + 1)) {
-            s.query = std::move(copied);
-            src_changed = true;
-          }
-        }
-      }
-      if (src_changed) {
-        target->SetSources(std::move(srcs));
-        stmt_changed = true;
-      }
-      if (!target->WithQueries().empty()) {
-        vector<string> wnames = target->WithQueryOrder();
-        for (const auto& [wn, _] : target->WithQueries()) {
-          if (rg::find(wnames, wn) == wnames.end()) {
-            wnames.push_back(wn);
-          }
-        }
-        for (const string& wn : wnames) {
-          if (target->IsRecursiveWith(wn)) {
-            continue;
-          }
-          auto wit = target->WithQueries().find(wn);
-          if (wit == target->WithQueries().end() || !wit->second) {
-            continue;
-          }
-          auto copied = make_shared<SelStmt>(*wit->second);
-          if (fold_stmt_fn(copied.get(), depth + 1)) {
-            target->ReplaceWithQuery(wn, std::move(copied));
-            stmt_changed = true;
-          }
-        }
-      }
-      return stmt_changed;
-    };
-    (void)fold_stmt_fn(&sel, 0);
-    if (folded_scalar) {
-      dml_fold_applied_ = true;
-      clear_plan_cache_candidate();
-      features = ComputeStatementFeatures(sel);
-    }
   }
   if ((features & SF::kHasDerivedSource) != 0U) {
     (void)FlattenDerivedSources(&sel, ctx, &lifted);
@@ -7086,7 +6725,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   const bool has_table_sample = rg::any_of(
       sel.Sources(),
       [](const SelSrc& source) { return source.sample.has_value(); });
-  optional<SelStmt> pre_lazy_cte_sel;
   if (sel.HasLimit() && sel.Limit() == 0) {
     const SelSrc* source =
         sel.Sources().size() == 1 ? &sel.Sources().front() : nullptr;
@@ -8683,6 +8321,16 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   // non-recursive CTE bodies once in WithQueryOrder() without speculative
   // execution, sharing one OocSharedCteSink across all FROM references
   // (top-level, later CTEs, and nested derived tables).
+  struct SharedCteScopeGuard {
+    unordered_map<string, Plan>* slot;
+    unordered_map<string, Plan> saved;
+    bool active{false};
+    ~SharedCteScopeGuard() {
+      if (active && slot != nullptr) {
+        *slot = std::move(saved);
+      }
+    }
+  } shared_cte_guard{&inherited_shared_ctes_, {}, false};
   if (!sel.WithQueries().empty() && !lifted.fully_covered &&
       lifted.cells.empty() && !HasSetOps(sel) && !has_table_sample &&
       !for_update && database_ != nullptr) {
@@ -8897,57 +8545,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         candidate.SetSources(std::move(rw_srcs));
       }
     }
-    // Check if any remaining CTE reference in HAVING (top-level or inside
-    // derived FROM / UNION ALL branches) is a pure uncorrelated scalar
-    // subquery (e.g. `HAVING SUM(x) > (SELECT AVG(x) FROM cte)`).
-    auto stmt_non_having_uses_cte = [&](auto&& self,
-                                        const SelStmt& st) -> bool {
-      if (expr_uses_cte(expr_uses_cte, st.WhereClause()) ||
-          expr_uses_cte(expr_uses_cte, st.Qualify())) {
-        return true;
-      }
-      for (const NamedExpr& ne : st.SelectList()) {
-        if (expr_uses_cte(expr_uses_cte, ne.expression)) {
-          return true;
-        }
-      }
-      for (const SelSrc& s : st.Sources()) {
-        if (expr_uses_cte(expr_uses_cte, s.join_condition) ||
-            expr_uses_cte(expr_uses_cte, s.unnest) ||
-            (s.query && self(self, *s.query))) {
-          return true;
-        }
-      }
-      for (const auto& br : st.UnionAll()) {
-        if (br && self(self, *br)) {
-          return true;
-        }
-      }
-      return false;
-    };
-    auto stmt_having_uses_cte = [&](auto&& self, const SelStmt& st) -> bool {
-      if (st.Having() && expr_uses_cte(expr_uses_cte, st.Having())) {
-        return true;
-      }
-      for (const SelSrc& s : st.Sources()) {
-        if (s.query && self(self, *s.query)) {
-          return true;
-        }
-      }
-      for (const auto& br : st.UnionAll()) {
-        if (br && self(self, *br)) {
-          return true;
-        }
-      }
-      return false;
-    };
-    const bool fold_cte_having =
-        can_lazy_share && !cte_names.empty() &&
-        stmt_having_uses_cte(stmt_having_uses_cte, candidate) &&
-        !stmt_non_having_uses_cte(stmt_non_having_uses_cte, candidate);
     if (can_lazy_share && !cte_names.empty() &&
-        (!stmt_expr_uses_cte(stmt_expr_uses_cte, candidate) ||
-         fold_cte_having)) {
+        !stmt_expr_uses_cte(stmt_expr_uses_cte, candidate)) {
       unordered_set<string> site_aliases;
       for (const SelSrc& s : candidate.Sources()) {
         if (!s.table.empty() && cte_names.contains(s.table)) {
@@ -9007,100 +8606,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           planned_ctes[name] = cte_plan;
           local_ctes.emplace(name, std::move(cte_plan));
         }
-        Expr folded_having_expr;
-        if (can_lazy_share && fold_cte_having) {
-          unordered_map<string, optional<Value>> local_cte_scalar_cache;
-          auto& cte_scalar_cache = inherited_cte_scalars_
-                                       ? *inherited_cte_scalars_
-                                       : local_cte_scalar_cache;
-          auto fold_cte_expr = [&](auto&& self, const Expr& e) -> Expr {
-            if (!e || !rd::ContainsQuery(e)) {
-              return e;
-            }
-            if (e->Type() == TT::kQueryExp) {
-              const auto& qe = e->AsQueryExpression();
-              if (!qe.Exists() && !qe.Test() && !qe.Negated() &&
-                  !qe.ArrayResult() && qe.Query() && !qe.Query()->AsStruct() &&
-                  qe.Query()->SelectList().size() == 1 &&
-                  !qe.Query()->Sources().empty()) {
-                std::ostringstream key_oss;
-                qe.Query()->Dump(key_oss);
-                const string cache_key = key_oss.str();
-                if (auto it = cte_scalar_cache.find(cache_key);
-                    it != cte_scalar_cache.end()) {
-                  return it->second.has_value() ? ConstantValueExp(*it->second)
-                                                : e;
-                }
-                SqlEngine sub_engine(*database_);
-                sub_engine.allow_snapshot_proof_scans_ =
-                    allow_snapshot_proof_scans_;
-                sub_engine.inherited_shared_ctes_ = planned_ctes;
-                auto sub_copy = make_unique<SelStmt>(*qe.Query());
-                StatusOr<Executor> planned =
-                    sub_engine.PrepareStatement(ctx, std::move(sub_copy));
-                if (planned.HasValue()) {
-                  vector<Row> rows;
-                  vector<VT> types(1, VT::kNull);
-                  bool aborted = false;
-                  if (DrainBatches(*planned.Value(), &ctx.txn_, rows, &types, 1,
-                                   2, &aborted)
-                          .ok() &&
-                      !aborted && rows.size() <= 1 &&
-                      (rows.empty() || rows[0].Count() == 1)) {
-                    Value val = rows.empty() ? Value() : rows[0][0];
-                    cte_scalar_cache.emplace(cache_key, val);
-                    return ConstantValueExp(std::move(val));
-                  }
-                }
-                cte_scalar_cache.emplace(cache_key, nullopt);
-              }
-              return e;
-            }
-            vector<Expr> kids = ExpressionChildren(e);
-            bool ch = false;
-            for (Expr& k : kids) {
-              Expr nk = self(self, k);
-              if (nk != k) {
-                k = std::move(nk);
-                ch = true;
-              }
-            }
-            return ch ? WithExpressionChildren(e, std::move(kids)) : e;
-          };
-          auto fold_stmt_having = [&](auto&& self, SelStmt* st) -> void {
-            if (st == nullptr || !can_lazy_share) {
-              return;
-            }
-            if (st->Having() && expr_uses_cte(expr_uses_cte, st->Having())) {
-              Expr fh = fold_cte_expr(fold_cte_expr, st->Having());
-              if (expr_uses_cte(expr_uses_cte, fh)) {
-                can_lazy_share = false;
-                return;
-              }
-              st->SetHaving(std::move(fh));
-            }
-            vector<SelSrc> srcs = st->Sources();
-            bool src_ch = false;
-            for (SelSrc& s : srcs) {
-              if (s.query && !s.is_lateral &&
-                  stmt_having_uses_cte(stmt_having_uses_cte, *s.query)) {
-                auto copied = make_shared<SelStmt>(*s.query);
-                self(self, copied.get());
-                s.query = std::move(copied);
-                src_ch = true;
-              }
-            }
-            if (src_ch) {
-              st->SetSources(std::move(srcs));
-            }
-            for (const auto& br : st->UnionAll()) {
-              if (br) {
-                self(self, const_cast<SelStmt*>(br.get()));
-              }
-            }
-          };
-          fold_stmt_having(fold_stmt_having, &candidate);
-        }
         // If any derived table in sel.Sources() references a local CTE, plan
         // it now with `planned_ctes` so we only clear WithQueries() when every
         // reference is resolved.
@@ -9153,7 +8658,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           }
         }
         if (can_lazy_share && !local_ctes.empty()) {
-          pre_lazy_cte_sel = sel;
+          shared_cte_guard.saved = std::move(inherited_shared_ctes_);
+          shared_cte_guard.active = derived_plan_out == nullptr;
+          inherited_shared_ctes_ = std::move(planned_ctes);
           sel = std::move(candidate);
           vector<SelSrc> updated_sources = sel.Sources();
           for (SelSrc& s : updated_sources) {
@@ -9172,9 +8679,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           for (auto& [alias, plan] : cte_derived_plans) {
             derived_plans.emplace(alias, std::move(plan));
           }
-          if (folded_having_expr) {
-            sel.SetHaving(std::move(folded_having_expr));
-          }
           sel.SetSources(std::move(updated_sources));
           sel.ClearWithQueries();
           (void)SynthesizeTransitiveEquijoins(&sel, ctx);
@@ -9183,16 +8687,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
     }
   }
-  struct SharedCteScopeGuard {
-    unordered_map<string, Plan>* slot;
-    unordered_map<string, Plan> saved;
-    bool active{false};
-    ~SharedCteScopeGuard() {
-      if (active && slot != nullptr) {
-        *slot = std::move(saved);
-      }
-    }
-  } shared_cte_guard{&inherited_shared_ctes_, {}, false};
   if (!sel.WithQueries().empty() && !HasSetOps(sel) && !has_table_sample &&
       !for_update && database_ != nullptr) {
     unordered_set<string> cte_names;
@@ -9282,7 +8776,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     }
     if (all_planned && !local_planned.empty()) {
       shared_cte_guard.saved = std::move(inherited_shared_ctes_);
-      shared_cte_guard.active = true;
+      shared_cte_guard.active = derived_plan_out == nullptr;
       inherited_shared_ctes_ = std::move(planned_ctes);
       vector<SelSrc> updated_sources = sel.Sources();
       for (SelSrc& s : updated_sources) {
@@ -11036,217 +10530,6 @@ uint32_t ComputeStatementFeatures(  // NOLINT(misc-no-recursion)
       select, /*include_with=*/true,
       [&](const SelStmt& ch) { flags |= ComputeStatementFeatures(ch); });
   return flags;
-}
-
-void SqlEngine::MaterializeCtes(SelStmt* outer, TxnCtx& ctx,
-                                LiftedCtes* lifted) {
-  constexpr size_t kMaxMaterializedCteRows = 1024;
-  if ((outer == nullptr) || (lifted == nullptr) ||
-      outer->WithQueries().empty() || !outer->GroupBy().empty() ||
-      HasAnySelectAggregate(*outer) ||
-      NeedsRelationalEvaluation(outer->WhereClause()) ||
-      rd::HasWindowFunctions(*outer) || outer->Having() || outer->Qualify() ||
-      HasSetOps(*outer) || outer->HasDistinctOn() || outer->WithTies() ||
-      AnySelectOrOrderExpr(
-          *outer, [](const Expr& e) { return NeedsRelationalEvaluation(e); }) ||
-      rg::any_of(
-          outer->SelectList(),
-          [](const auto& i) { return IsValueTableCall(i.expression); }) ||
-      rg::any_of(outer->Sources(), [](const SelSrc& s) {
-        return !IsPlainJoinEdge(s) || IsRightOrFull(s.join_type);
-      })) {
-    return;
-  }
-  vector<string> names;
-  names.reserve(outer->WithQueries().size());
-  for (const string& name : outer->WithQueryOrder()) {
-    if (outer->WithQueries().contains(name)) {
-      names.push_back(name);
-    }
-  }
-  for (const auto& [name, _] : outer->WithQueries()) {
-    if (!outer->IsRecursiveWith(name) && rg::find(names, name) == names.end()) {
-      names.push_back(name);
-    }
-  }
-  vector<string> plain_names;
-  for (const string& name : names) {
-    if (!outer->IsRecursiveWith(name)) {
-      plain_names.push_back(name);
-    }
-  }
-  if (plain_names.empty()) {
-    return;
-  }
-  unordered_set<string> name_set(names.begin(), names.end());
-  unordered_map<string, size_t> total_refs;
-  sr::CountCteReferencesInStatement(*outer, name_set, &total_refs);
-  unordered_map<string, vector<size_t>> top_sites;
-  size_t top_total = 0;
-  for (size_t i = 0; i < outer->Sources().size(); ++i) {
-    const string& table = outer->Sources()[i].table;
-    if (name_set.contains(table)) {
-      top_sites[table].push_back(i);
-      ++top_total;
-    }
-  }
-  size_t grand_total = 0;
-  for (const auto& [_, count] : total_refs) {
-    grand_total += count;
-  }
-  if (top_total != grand_total) {
-    return;
-  }
-  unordered_set<string> all_site_aliases;
-  for (const string& name : plain_names) {
-    const auto sites_it = top_sites.find(name);
-    const auto body_it = outer->WithQueries().find(name);
-    if (sites_it == top_sites.end() || sites_it->second.empty() ||
-        body_it == outer->WithQueries().end() || !body_it->second ||
-        !body_it->second->UnionAll().empty() ||
-        body_it->second->GetSetOperationTree() ||
-        body_it->second->SelectList().empty()) {
-      return;
-    }
-    for (size_t index : sites_it->second) {
-      const string& alias = outer->Sources()[index].alias;
-      if (!all_site_aliases.insert(AsciiToLower(alias.empty() ? name : alias))
-               .second) {
-        return;
-      }
-    }
-    unordered_map<string, size_t> body_refs;
-    sr::CountCteReferencesInStatement(*body_it->second, name_set, &body_refs);
-    if (rg::any_of(body_refs, [](const auto& kv) { return kv.second > 0; })) {
-      return;
-    }
-    unordered_set<string> output_names;
-    for (const NamedExpr& item : body_it->second->SelectList()) {
-      if (item.name.empty() ||
-          !output_names.insert(AsciiToLower(item.name)).second) {
-        return;
-      }
-    }
-  }
-  static const bool cost_guard_disabled =
-      pl::GetEnv("TINYLAMB_DISABLE_EAGER_CTE_COST_GUARD") != nullptr;
-  if (!cost_guard_disabled) {
-    for (const auto& name : plain_names) {
-      const auto& body = *outer->WithQueries().at(name);
-      const bool bounded_limit = body.HasLimit() && !body.WithTies() &&
-                                 body.Limit() <= kMaxMaterializedCteRows;
-      if (bounded_limit ||
-          (body.GroupBy().empty() && HasAnySelectAggregate(body))) {
-        continue;
-      }
-      unordered_map<string, size_t> tables;
-      rd::CountStatementTables(body, &tables);
-      size_t estimated_rows = 0;
-      for (const auto& [table, references] : tables) {
-        const auto stats = ctx.GetStats(table);
-        if (!stats.HasValue()) {
-          continue;
-        }
-        const size_t rows = stats.Value()->Rows();
-        if (references != 0 &&
-            rows > (kMaxMaterializedCteRows - estimated_rows) / references) {
-          return;
-        }
-        estimated_rows += rows * references;
-      }
-    }
-  }
-  SqlEngine body_engine(*database_);
-  struct LiftedRows {
-    string name;
-    vector<string> labels;
-    vector<VT> column_types;
-    vector<Row> rows;
-  };
-  vector<LiftedRows> lifted_rows;
-  lifted_rows.reserve(plain_names.size());
-  for (const string& name : plain_names) {
-    const auto body_it = outer->WithQueries().find(name);
-    if (body_it == outer->WithQueries().end() || body_it->second == nullptr) {
-      return;
-    }
-    auto restricted = rd::PushSingleUseCtePredicates(ctx, *outer, name);
-    restricted = restricted
-                     ? restricted
-                     : rd::PushSharedGroupedCtePredicates(ctx, *outer, name);
-    restricted = restricted
-                     ? restricted
-                     : rd::PushGroupedCteJoinDomains(ctx, *outer, name, {});
-    restricted =
-        restricted ? restricted : rd::GroupPresenceOnlyCte(*outer, name, &ctx);
-    auto body_copy =
-        make_unique<SelStmt>(restricted ? *restricted : *body_it->second);
-    {
-      vector<string> site_aliases;
-      for (const SelSrc& source : outer->Sources()) {
-        if (source.table == name) {
-          site_aliases.push_back(source.alias.empty() ? name : source.alias);
-        }
-      }
-      TryNarrowCteBody(body_copy.get(), *outer, site_aliases);
-    }
-    ++cte_materialization_attempts_;
-    StatusOr<Executor> planned =
-        body_engine.PrepareStatement(ctx, std::move(body_copy));
-    if (!planned.HasValue()) {
-      return;
-    }
-    const vector<string>& labels = body_engine.ResultColumnNames();
-    if (labels.empty()) {
-      return;
-    }
-    LiftedRows lifted_body;
-    lifted_body.name = name;
-    lifted_body.labels = labels;
-    lifted_body.column_types.assign(labels.size(), VT::kNull);
-    bool aborted = false;
-    if (!DrainBatches(*planned.Value(), &ctx.txn_, lifted_body.rows,
-                      &lifted_body.column_types, labels.size(),
-                      kMaxMaterializedCteRows, &aborted)
-             .ok() ||
-        aborted) {
-      return;
-    }
-    lifted_rows.push_back(std::move(lifted_body));
-  }
-  unordered_map<string, shared_ptr<MaterializedCte>> cells;
-  vector<SelSrc> sources = outer->Sources();
-  for (LiftedRows& lb : lifted_rows) {
-    auto shared_rows = make_shared<const vector<Row>>(std::move(lb.rows));
-    for (SelSrc& source : sources) {
-      if (source.table != lb.name) {
-        continue;
-      }
-      const string alias = source.alias.empty() ? lb.name : source.alias;
-      source.alias = alias;
-      vector<Column> columns;
-      columns.reserve(lb.labels.size());
-      for (size_t c = 0; c < lb.labels.size(); ++c) {
-        columns.emplace_back(CN(alias, lb.labels[c]), lb.column_types[c]);
-      }
-      auto cell = make_shared<MaterializedCte>();
-      cell->schema = Schema(alias, std::move(columns));
-      cell->rows = shared_rows;
-      if (!cells.emplace(alias, std::move(cell)).second) {
-        return;
-      }
-    }
-  }
-  outer->SetSources(std::move(sources));
-  lifted->cells = std::move(cells);
-  for (const auto& [name, _] : outer->WithQueries()) {
-    if (!outer->IsRecursiveWith(name)) {
-      lifted->covered.insert(name);
-    }
-  }
-  if (!lifted->cells.empty()) {
-    clear_plan_cache_candidate();
-  }
 }
 
 void SqlEngine::LiftRecursiveCtes(SelStmt* outer, LiftedCtes* lifted) {

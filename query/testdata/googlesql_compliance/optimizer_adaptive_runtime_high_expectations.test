@@ -115,7 +115,8 @@ ARRAY<STRUCT<k INT64, n INT64>>[unknown order:
 ==
 
 [mode=explain_analyze]
-[plan_contains=99 AS max_k]
+[plan_contains=op=map call=%]
+[plan_contains=correlated_result_cache_hits=7]
 [plan_contains=Actual Rows: 8]
 [name=uncorrelated_scalar_subquery_profile_proves_single_execution]
 SELECT id, (SELECT MAX(k) FROM opt_build) AS max_k

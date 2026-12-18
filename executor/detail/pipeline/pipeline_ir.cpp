@@ -25,6 +25,8 @@ StatusOr<relational_detail::Relation>
 PipelineContext::SubqueryExecuteFn::operator()(
     TransactionContext& ctx, const SelectStatement& stmt,
     const relational_detail::Scope* outer, const Ctes& ctes) const {
+  if (!execute)
+    return StatusError(StatusCode::kInvalidArgument, "unbound High IR call");
   return execute(ctx, stmt, outer, ctes);
 }
 
@@ -411,13 +413,16 @@ Status ApplyOperatorChain(PipelineContext* ctx, std::span<const OpPtr> ops,
 
 StatusOr<Executor> PipelineGraph::ExecuteCommand(
     const HighCommand& request, TransactionContext& ctx,
-    const CommandHandler& handler) {
+    const CommandHandler& handler, PipelineContext::SubqueryExecuteFn* inputs) {
   HighProgram::Node effect;
   effect.op = HighOp::kCommand;
   effect.command = request;
-  const HighProgram program({std::move(effect)});
+  auto owner =
+      std::make_shared<HighProgram>(HighProgram::Tail{std::move(effect)});
+  const auto& program = *owner;
   RETURN_IF_FAIL(program.GetStatus());
   const auto command = *program.Instructions().front().command;
+  if (inputs && inputs->bind) inputs->BindCommand(owner);
   struct CommandFrame {
     TransactionContext& ctx;
     const CommandHandler& handler;
@@ -797,184 +802,18 @@ class PipelineEvaluationContext final : public EvaluationContext {
     }
     std::string cache_key;
     bool can_cache = false;
-    if (!relational_detail::StatementContainsVolatileFunction(statement)) {
+    const auto& lookup = ctx_->subquery_executor.lookup;
+    const auto* call = lookup ? lookup(statement) : nullptr;
+    if (call && call->cacheable && call->error.ok()) {
       const auto make_key = [&]() -> std::optional<std::string> {
         std::string key;
-        const auto ptr_val = reinterpret_cast<uintptr_t>(&statement);
-        key.append(reinterpret_cast<const char*>(&ptr_val), sizeof(ptr_val));
-        if (outer_row == nullptr || outer_schema == nullptr) {
-          return key;
-        }
-        std::unordered_set<std::string> inner_rels;
-        std::unordered_set<std::string> inner_cols;
-        for (const auto& s : statement.Sources()) {
-          if (!s.alias.empty()) {
-            inner_rels.insert(AsciiToLower(s.alias));
-          }
-          if (!s.table.empty()) {
-            inner_rels.insert(AsciiToLower(s.table));
-            if (auto tbl = ctx_->txn->GetTable(s.table);
-                tbl.HasValue() && tbl.Value()) {
-              const Schema& sc = tbl.Value()->GetSchema();
-              for (slot_t c = 0; c < sc.ColumnCount(); ++c) {
-                inner_cols.insert(AsciiToLower(sc.GetColumn(c).Name().name));
-              }
-            } else if (const auto& resolve =
-                           ctx_->subquery_executor.inherited_schema;
-                       resolve) {
-              if (const Schema* schema = resolve(statement, s.table)) {
-                for (size_t c = 0; c < schema->ColumnCount(); ++c) {
-                  inner_cols.insert(
-                      AsciiToLower(schema->GetColumn(c).Name().name));
-                }
-              }
-            }
-          }
-          if (s.query) {
-            for (const auto& ne : s.query->SelectList()) {
-              if (!ne.name.empty()) {
-                inner_cols.insert(AsciiToLower(ne.name));
-              }
-            }
-          }
-          if (!s.offset_alias.empty()) {
-            inner_rels.insert(AsciiToLower(s.offset_alias));
-            inner_cols.insert(AsciiToLower(s.offset_alias));
-          }
-        }
-        std::vector<slot_t> outer_slots;
-        bool unresolved_qualifier = false;
-        auto add_outer_match = [&](const ColumnName& cn) {
-          auto find_slot = [&](const ColumnName& probe) -> int {
-            const int exact = outer_schema->Offset(probe);
-            if (exact >= 0 && static_cast<size_t>(exact) < outer_row->Count()) {
-              return exact;
-            }
-            for (slot_t i = 0; i < outer_schema->ColumnCount(); ++i) {
-              if (i >= outer_row->Count()) {
-                break;
-              }
-              const ColumnName& sc = outer_schema->GetColumn(i).Name();
-              if (AsciiToLower(sc.name) != AsciiToLower(probe.name)) {
-                continue;
-              }
-              if (probe.schema.empty() ||
-                  AsciiToLower(sc.schema) == AsciiToLower(probe.schema) ||
-                  AsciiToLower(outer_schema->Name()) ==
-                      AsciiToLower(probe.schema)) {
-                return static_cast<int>(i);
-              }
-            }
-            return -1;
-          };
-          int off = find_slot(cn);
-          if (off < 0) {
-            if (const size_t dot = cn.name.find('.');
-                dot != std::string::npos) {
-              off = find_slot(ColumnName(cn.schema, cn.name.substr(0, dot)));
-            }
-          }
-          // A binder may resolve a qualifier in an enclosing scope (for
-          // example, a write target alias). Its value is not represented
-          // by this physical schema, so a cache key here would be incomplete.
-          if (off < 0 && !cn.schema.empty()) {
-            unresolved_qualifier = true;
-            return;
-          }
-          if (off >= 0) {
-            outer_slots.push_back(static_cast<slot_t>(off));
-          } else if (cn.schema.empty() && !cn.name.empty()) {
-            const std::string low = AsciiToLower(cn.name);
-            for (slot_t i = 0; i < outer_schema->ColumnCount(); ++i) {
-              const ColumnName& sc = outer_schema->GetColumn(i).Name();
-              if (AsciiToLower(sc.schema) == low ||
-                  AsciiToLower(outer_schema->Name()) == low) {
-                outer_slots.push_back(i);
-              }
-            }
-          }
-        };
-        auto scan_stmt = [&](auto&& self_s, const SelectStatement& st) -> void {
-          auto scan_expr = [&](auto&& self_e, const Expression& e) -> void {
-            if (!e) {
-              return;
-            }
-            if (e->Type() == TypeTag::kColumnValue) {
-              const ColumnName& cn = e->AsColumnValue().GetColumnName();
-              if (!cn.schema.empty() &&
-                  inner_rels.contains(AsciiToLower(cn.schema))) {
-                return;
-              }
-              if (cn.schema.empty() &&
-                  inner_cols.contains(AsciiToLower(cn.name))) {
-                return;
-              }
-              add_outer_match(cn);
-              return;
-            }
-            if (e->Type() == TypeTag::kQueryExp) {
-              const auto& qe = e->AsQueryExpression();
-              self_e(self_e, qe.Test());
-              if (qe.Query()) {
-                self_s(self_s, *qe.Query());
-              }
-              return;
-            }
-            for (const auto& c : ExpressionChildren(e)) {
-              self_e(self_e, c);
-            }
-          };
-          for (const auto& it : st.SelectList()) {
-            scan_expr(scan_expr, it.expression);
-          }
-          scan_expr(scan_expr, st.WhereClause());
-          scan_expr(scan_expr, st.Having());
-          scan_expr(scan_expr, st.Qualify());
-          for (const auto& g : st.GroupBy()) {
-            scan_expr(scan_expr, g);
-          }
-          for (const auto& o : st.OrderBy()) {
-            scan_expr(scan_expr, o.expression);
-          }
-          for (const auto& s : st.Sources()) {
-            if (!s.unnest && !s.query && !s.table.empty()) {
-              if (const size_t dot = s.table.find('.');
-                  dot != std::string::npos) {
-                const std::string head = s.table.substr(0, dot);
-                const std::string rest = s.table.substr(dot + 1);
-                const size_t dot2 = rest.find('.');
-                const std::string seg1 =
-                    dot2 == std::string::npos ? rest : rest.substr(0, dot2);
-                add_outer_match(ColumnName(head, seg1));
-                add_outer_match(ColumnName("", head));
-              }
-            }
-            scan_expr(scan_expr, s.join_condition);
-            scan_expr(scan_expr, s.unnest);
-            if (s.query) {
-              self_s(self_s, *s.query);
-            }
-          }
-          for (const auto& br : st.UnionAll()) {
-            if (br) {
-              self_s(self_s, *br);
-            }
-          }
-          for (const auto& [cte_n, cte_b] : st.WithQueries()) {
-            (void)cte_n;
-            if (cte_b) {
-              self_s(self_s, *cte_b);
-            }
-          }
-        };
-        scan_stmt(scan_stmt, statement);
-        if (unresolved_qualifier) return std::nullopt;
-        std::sort(outer_slots.begin(), outer_slots.end());
-        outer_slots.erase(std::unique(outer_slots.begin(), outer_slots.end()),
-                          outer_slots.end());
         Encoder enc(key);
-        for (slot_t off : outer_slots) {
-          enc << off << (*outer_row)[static_cast<size_t>(off)];
+        enc << static_cast<uint64_t>(call->root);
+        for (size_t i = 0; i < call->captures.size(); ++i) {
+          if (!outer_row || !outer_schema) return std::nullopt;
+          auto off = call->PhysicalSlot(i, *outer_schema);
+          if (!off || *off >= outer_row->Count()) return std::nullopt;
+          enc << (*outer_row)[*off];
         }
         return key;
       };

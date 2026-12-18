@@ -239,16 +239,16 @@ TEST_F(ExecutorTest, RelationalExplainResultOnlyAndDerivedAlias) {
 }
 
 TEST_F(ExecutorTest, RelationalExplainWithClauseCteScan) {
-  // A tiny multiply-referenced CTE lifts into shared eager cells (M4): both
-  // sites scan the same rows with no CTE-scan node. The map-scoped rescan
-  // path stays covered by over-budget shapes (see
-  // QueryTest.SqlEngineOverBudgetCteKeepsRescanPath).
+  // The two references must read one producer in the enclosing program.
   const std::string plan = RelationalExplain(
       *rs_,
       "WITH w AS (SELECT 1 AS x) SELECT * FROM w AS a JOIN w AS b ON "
       "a.x = b.x;");
   EXPECT_EQ(plan.find("CteOrMissingScan"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("ValuesExecutor"), std::string::npos) << plan;
+  const auto first = plan.find("SharedCteScan");
+  ASSERT_NE(first, std::string::npos) << plan;
+  EXPECT_NE(plan.find("SharedCteScan", first + 1), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("ValuesExecutor"), std::string::npos) << plan;
 }
 
 TEST_F(ExecutorTest, RelationalExplainNestedLoopUnknownRows) {

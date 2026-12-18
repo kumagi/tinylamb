@@ -18,8 +18,8 @@ ARRAY<STRUCT<x INT64>>[]
 ==
 
 [mode=explain]
-[plan_contains=6 AS ceiling]
-[plan_not_contains=opt_small]
+[plan_contains=op=map call=%]
+[plan_contains=op=reduce]
 [plan_not_contains=CorrelatedSubquery]
 [name=uncorrelated_scalar_subquery_executes_once]
 SELECT n, (SELECT MAX(n) FROM opt_small) AS ceiling
@@ -50,7 +50,8 @@ ARRAY<STRUCT<n INT64>>[]
 ==
 
 [mode=explain]
-[plan_contains=IndexScan: opt_numbers x3 points]
+[plan_contains=op=join]
+[plan_contains=LookupJoin: right=opt_numbers]
 [plan_not_contains=Subquery]
 [name=uncorrelated_in_becomes_semi_join]
 SELECT n FROM opt_numbers WHERE n IN (SELECT n FROM opt_small) ORDER BY n
@@ -103,9 +104,9 @@ ARRAY<STRUCT<n INT64>>[{4}, {5}]
 ==
 
 [mode=explain]
-# M4: a multiply-referenced small CTE lifts into one shared eager cell
-# scanned from every site (single evaluation, shared rows, no rescan node).
-[plan_contains=ValuesExecutor]
+# Both aliases consume one shared producer at execution.
+[plan_contains=SharedCteScan]
+[plan_not_contains=ValuesExecutor]
 [plan_not_contains=CteOrMissingScan]
 [plan_not_contains=CteMaterialize]
 [name=multi_use_cte_is_materialized_once]
@@ -236,9 +237,9 @@ ARRAY<STRUCT<n INT64, same_kind INT64>>[
 ==
 
 [mode=explain]
-[plan_contains=EmptyResult]
-[plan_not_contains=opt_numbers]
-[name=scalar_subquery_proven_empty_folds_to_null_comparison]
+[plan_contains=op=filter call=%]
+[plan_contains=op=empty]
+[name=scalar_subquery_empty_region_yields_null_comparison]
 SELECT n FROM opt_numbers
 WHERE n = (SELECT n FROM opt_small WHERE false)
 --
@@ -262,15 +263,13 @@ SELECT n, kind FROM numbers_view WHERE n = 3
 ARRAY<STRUCT<n INT64, kind STRING>>[{3, "odd"}]
 ==
 
-# Single-use join CTE materializes a shared cell and filters above it:
-# When an outer query filters on a CTE that contains an inner join, the
-# multi-table body lifts into a shared cell and the outer predicate applies
-# above it (no per-input pushdown through the cell boundary).
+# The join is in the CTE producer. Its consumer applies the outer predicate.
 [mode=explain]
-[plan_contains=ValuesExecutor]
+[plan_contains=SharedCteScan]
+[plan_not_contains=ValuesExecutor]
 [plan_contains=(joined_cte.n = 2)]
 [plan_not_contains=CteOrMissingScan]
-[name=single_use_cte_join_materializes_cell_then_filters_above]
+[name=single_use_cte_join_filters_above_shared_input]
 WITH joined_cte AS (
   SELECT o.n, o.kind, s.n AS small_n
   FROM opt_numbers o JOIN opt_small s ON o.n = s.n

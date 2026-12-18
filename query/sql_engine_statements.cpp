@@ -387,9 +387,6 @@ Expr BindStructOrProto(const Expr& root, const Schema& schema, const Str& table,
     return e;
   });
 }
-Expr NegateIf(Expr e, bool neg) {
-  return neg ? UnaryExpressionExp(std::move(e), UnaryOperation::kNot) : e;
-}
 vector<NE> AllColSelect(const Str& table, const Schema& schema,
                         bool explicit_alias = false) {
   vector<NE> out;
@@ -1202,18 +1199,12 @@ ExecOr BuildDmlSource(Txn& ctx, const Database* db, const TablePtr& table,
       map.schema = schema;
     }
     if (!alias.empty() && !IdEq(alias, schema.Name())) {
-      subquery.execute =
-          [run = std::move(subquery.execute), named = schema.WithName(alias)](
-              Txn& txn, const SelectStatement& stmt, const Scope* outer,
-              const PipelineContext::SubqueryExecuteFn::Ctes& ctes) {
-            if (!outer || !outer->row) return run(txn, stmt, outer, ctes);
-            const auto aliased = MakeScope(outer->row, &named, outer);
-            return run(txn, stmt, &aliased, ctes);
-          };
+      subquery.outer_alias = schema.WithName(alias);
     }
     PipelineGraph graph;
     graph.subquery_executor = std::move(subquery);
-    auto query = PipelineLowering::Bind(scan, ctx, {}, std::move(tail));
+    auto query = PipelineLowering::Bind(scan, ctx, {}, std::move(tail),
+                                        graph.subquery_executor);
     RETURN_IF_FAIL(PipelineLowering::LowerHigh(query, ctx, &graph));
     return Executor(make_shared<PipelineExecutor>(&ctx, std::move(graph)));
   }
@@ -2201,8 +2192,10 @@ class DmlEvaluationContext final : public EvaluationContext {
   PipelineContext::SubqueryExecuteFn fn_;
 };
 
-ExecOr SqlEngine::ExecuteMerge(Txn& ctx, const MergeStatement& merge) {
-  DmlEvaluationContext dml_eval_ctx(ctx, MakeSubqueryExecutor());
+ExecOr SqlEngine::ExecuteMerge(
+    Txn& ctx, const MergeStatement& merge,
+    const PipelineContext::SubqueryExecuteFn& inputs) {
+  DmlEvaluationContext dml_eval_ctx(ctx, inputs);
   ScopedThreadEvaluationContext eval_guard(&dml_eval_ctx);
   const auto& clauses = merge.Clauses();
   const MergeWhenClause *ins_clause = nullptr, *by_src_clause = nullptr;
@@ -2214,7 +2207,7 @@ ExecOr SqlEngine::ExecuteMerge(Txn& ctx, const MergeStatement& merge) {
   const Str& tgt_qual =
       merge.TargetAlias().empty() ? merge.TargetTable() : merge.TargetAlias();
   ASSIGN_OR_RETURN(rd::Relation, src_rel,
-                   MakeSubqueryExecutor()(ctx, *merge.Source(), nullptr, {}));
+                   inputs(ctx, *merge.Source(), nullptr, {}));
   RETURN_IF_FAIL(src_rel.GetStatus());
   const Str src_alias = !merge.SourceAlias().empty() ? merge.SourceAlias()
                         : IdEq(tgt_qual, "__merge_source")
@@ -2784,66 +2777,6 @@ ExecOr SqlEngine::ExecuteMerge(Txn& ctx, const MergeStatement& merge) {
   return TagResult(merge.DesugaredFromUpdate() ? "Update Rows" : "Merge Rows",
                    modified);
 }
-// Fold uncorrelated `x op ANY/ALL (SELECT ...)` when comparisons cannot error.
-StatusOr<Expr> SqlEngine::FoldQuantifiedComparison(
-    Txn& ctx, const QueryExpression& query) {
-  auto keep = [&]() -> Expr {
-    return make_shared<QueryExpression>(
-        make_shared<SelectStatement>(*query.Query()), query.Test(),
-        query.Exists(), query.Negated(), query.Op(), query.Mode());
-  };
-  NestedPrepareState nested(*this);
-  auto exec =
-      PrepareStatement(ctx, std::make_unique<SelectStatement>(*query.Query()));
-  if (!exec) {
-    return keep();
-  }
-  vector<Value> cands;
-  Row row;
-  while (exec.Value()->Next(&row, nullptr)) {
-    if (row.values_.size() != 1) {
-      return keep();
-    }
-    cands.push_back(row[0]);
-  }
-  if (exec.Value()->GetStatus() != kOk) {
-    return keep();
-  }
-  const bool is_like = query.Op() == BinaryOperation::kLike ||
-                       query.Op() == BinaryOperation::kNotLike;
-  optional<VT> ctype;
-  for (const Value& c : cands) {
-    if (c.IsNull()) {
-      continue;
-    }
-    if (c.type == VT::kArray || (ctype && *ctype != c.type)) {
-      return keep();
-    }
-    if (is_like && c.type == VT::kVarChar &&
-        SV(c.value.varchar_value).find_first_of("_%") != kNpos) {
-      return keep();
-    }
-    ctype = c.type;
-  }
-  dml_fold_applied_ = true;
-  if (platform::GetEnv("TINYLAMB_FOLD_TRACE") != nullptr) {
-    (void)std::fprintf(stderr, "[fold] quant cands=%zu neg=%d\n", cands.size(),
-                       static_cast<int>(query.Negated()));
-  }
-  const bool is_all = query.Mode() == QuantifierMode::kAll;
-  if (cands.empty()) {
-    return ConstantValueExp(Value(query.Negated() ? !is_all : is_all));
-  }
-  vector<Expr> terms;
-  terms.reserve(cands.size());
-  for (const Value& c : cands) {
-    terms.push_back(
-        BinaryExpressionExp(query.Test(), query.Op(), ConstantValueExp(c)));
-  }
-  return NegateIf(
-      is_all ? CombineConjuncts(terms) : rd::CombineDisjuncts(terms),
-      query.Negated());
-}
 StatusOr<Expr> SqlEngine::DecorateDmlWhere(Txn& ctx, const Expr& expr) {
   if (!expr) {
     return expr;
@@ -2859,89 +2792,12 @@ StatusOr<Expr> SqlEngine::DecorateDmlWhere(Txn& ctx, const Expr& expr) {
         SC::kNotImplemented,
         "WITH clauses under subquery in DML statement are not supported");
   }
-  if (!rd::ContainsOnlyUncorrelatedQueries(ctx, expr, {})) {
-    return expr;
-  }
-  if (!q.ArrayResult() && q.Test() &&
-      (q.Mode() == QuantifierMode::kAny || q.Mode() == QuantifierMode::kAll)) {
-    return FoldQuantifiedComparison(ctx, q);
-  }
-  const bool is_scalar = !q.Exists() && !q.Test() && !q.ArrayResult();
-  const bool is_in = !q.Exists() && !q.ArrayResult() && q.Test() &&
-                     q.Mode() == QuantifierMode::kIn &&
-                     q.Op() == BinaryOperation::kEquals;
-  if (!q.Exists() && !is_scalar && !is_in) {
-    return expr;
-  }
-  NestedPrepareState nested(*this);
-  auto exec =
-      PrepareStatement(ctx, std::make_unique<SelectStatement>(*q.Query()));
-  if (!exec) {
-    return expr;
-  }
-  Row row;
-  if (q.Exists()) {
-    const bool any = exec.Value()->Next(&row, nullptr);
-    if (exec.Value()->GetStatus() != kOk) {
-      return expr;
-    }
-    dml_fold_applied_ = true;
-    return ConstantValueExp(Value(q.Negated() ? !any : any));
-  }
-  if (is_scalar) {
-    vector<Value> picked;
-    while (exec.Value()->Next(&row, nullptr)) {
-      if (row.values_.size() != 1 || picked.size() >= 2) {
-        return expr;
-      }
-      picked.push_back(row[0]);
-    }
-    if (exec.Value()->GetStatus() != kOk || picked.size() != 1) {
-      return expr;
-    }
-    dml_fold_applied_ = true;
-    return ConstantValueExp(picked[0]);
-  }
-  vector<Expr> vals;
-  while (exec.Value()->Next(&row, nullptr)) {
-    if (row.values_.empty()) {
-      return expr;
-    }
-    bool as_struct = q.Query()->AsStruct() &&
-                     !(row.values_.size() == 1 && row.values_[0].IsStruct());
-    if (!as_struct && row.values_.size() != 1) {
-      const Expr& p = q.Test();
-      const bool row_probe =
-          (p->Type() == TT::kArrayExp &&
-           !p->AsArrayExpression().Elements().empty()) ||
-          (p->Type() == TT::kFunctionCallExp &&
-           p->AsFunctionCallExpression().FuncName() == "__struct_json__") ||
-          (p->Type() == TT::kConstantValue && [&] {
-            const Value& v = p->AsConstantValue().GetValue();
-            return v.type == VT::kStruct ||
-                   (v.type == VT::kVarChar &&
-                    v.value.varchar_value.size() >= 2 &&
-                    v.value.varchar_value.front() == '{');
-          }());
-      if (!row_probe) {
-        return InvArg("Subquery of type IN must have only one output column");
-      }
-      as_struct = true;
-    }
-    vals.emplace_back(
-        ConstantValueExp(rd::ProjectSubqueryRow(row, as_struct, nullptr)));
-  }
-  if (exec.Value()->GetStatus() != kOk) {
-    return expr;
-  }
-  dml_fold_applied_ = true;
-  return vals.empty() ? ConstantValueExp(Value(q.Negated()))
-                      : NegateIf(InExpressionExp(q.Test(), std::move(vals)),
-                                 q.Negated());
+  return expr;
 }
 
-ExecOr SqlEngine::ExecuteCreateTable(Txn& ctx,
-                                     const CreateTableStatement& create) {
+ExecOr SqlEngine::ExecuteCreateTable(
+    Txn& ctx, const CreateTableStatement& create,
+    const PipelineContext::SubqueryExecuteFn& inputs) {
   const Str& name = create.TableName();
   last_dml_table_ = name;
   const Str lowered = Low(name);
@@ -2986,10 +2842,9 @@ ExecOr SqlEngine::ExecuteCreateTable(Txn& ctx,
   vector<Column> columns =
       create.IsAsSelect() ? vector<Column>{} : create.Columns();
   if (create.IsAsSelect()) {
-    ASSIGN_OR_RETURN(
-        Schema, mat_schema,
-        MaterializeQueryRows(ctx, *create.AsQuery(), MakeSubqueryExecutor(),
-                             &rows, &last_error_));
+    ASSIGN_OR_RETURN(Schema, mat_schema,
+                     MaterializeQueryRows(ctx, *create.AsQuery(), inputs, &rows,
+                                          &last_error_));
     if (!create.Columns().empty()) {
       if (mat_schema.ColumnCount() != create.Columns().size()) {
         return FailInvCode(&last_error_,
@@ -3082,8 +2937,10 @@ ExecOr SqlEngine::ExecuteCreateTable(Txn& ctx,
   return TagResult("CREATE TABLE", static_cast<int64_t>(rows.size()));
 }
 
-ExecOr SqlEngine::ExecuteInsert(Txn& ctx, InsertStatement& insert) {
-  DmlEvaluationContext dml_eval_ctx(ctx, MakeSubqueryExecutor());
+ExecOr SqlEngine::ExecuteInsert(
+    Txn& ctx, InsertStatement& insert,
+    const PipelineContext::SubqueryExecuteFn& inputs) {
+  DmlEvaluationContext dml_eval_ctx(ctx, inputs);
   ScopedThreadEvaluationContext eval_guard(&dml_eval_ctx);
   ASSIGN_OR_RETURN(TablePtr, table,
                    GetTableOrErr(ctx, insert.TableName(), &last_error_));
@@ -3137,10 +2994,9 @@ ExecOr SqlEngine::ExecuteInsert(Txn& ctx, InsertStatement& insert) {
       RETURN_IF_FAIL(check_width(sel->SelectList().size(), true));
     }
     clear_plan_cache_candidate();
-    RETURN_IF_FAIL(MaterializeQueryRows(ctx, *insert.Query(),
-                                        MakeSubqueryExecutor(), &rows,
-                                        &last_error_)
-                       .GetStatus());
+    RETURN_IF_FAIL(
+        MaterializeQueryRows(ctx, *insert.Query(), inputs, &rows, &last_error_)
+            .GetStatus());
   } else {
     if (insert.Values().empty()) {
       return FailInvCode(&last_error_,
@@ -3394,8 +3250,10 @@ ExecOr SqlEngine::ExecuteInsert(Txn& ctx, InsertStatement& insert) {
                                       std::move(oc_cfg), std::move(returning)));
 }
 
-ExecOr SqlEngine::ExecuteUpdate(Txn& ctx, UpdateStatement& update) {
-  DmlEvaluationContext dml_eval_ctx(ctx, MakeSubqueryExecutor());
+ExecOr SqlEngine::ExecuteUpdate(
+    Txn& ctx, UpdateStatement& update,
+    const PipelineContext::SubqueryExecuteFn& inputs) {
+  DmlEvaluationContext dml_eval_ctx(ctx, inputs);
   ScopedThreadEvaluationContext eval_guard(&dml_eval_ctx);
   const uint64_t fill_epoch = database_->SchemaEpoch();
   const Str& tname = update.TableName();
@@ -3403,8 +3261,7 @@ ExecOr SqlEngine::ExecuteUpdate(Txn& ctx, UpdateStatement& update) {
   ASSIGN_OR_RETURN(TablePtr, table, GetTableOrErr(ctx, tname, &last_error_));
   last_dml_table_ = tname;
   if (update.HasNestedDml()) {
-    return ExecuteNestedArrayUpdate(ctx, update, table.get(),
-                                    MakeSubqueryExecutor());
+    return ExecuteNestedArrayUpdate(ctx, update, table.get(), inputs);
   }
   const Schema& schema = table->GetSchema();
   const bool single = schema.ColumnCount() == 1;
@@ -3516,14 +3373,13 @@ ExecOr SqlEngine::ExecuteUpdate(Txn& ctx, UpdateStatement& update) {
   ASSIGN_OR_RETURN(vector<RefFK>, refs,
                    ResolveReferencedByChecks(database_, ctx, *table));
   CompiledPlanPtr cached;
-  // Do not cache plans with prepare-time folded subqueries (Bug 57).
+  // A subquery carries a statement-local lexical environment.
   ASSIGN_OR_RETURN(
       Executor, src,
       BuildDmlSource(ctx, database_, table, tname, alias, std::move(dec_where),
                      std::move(output), true,
-                     has_subq ? MakeSubqueryExecutor()
-                              : PipelineContext::SubqueryExecuteFn{},
-                     !update.HasAssert() && !dml_fold_applied_ &&
+                     has_subq ? inputs : PipelineContext::SubqueryExecuteFn{},
+                     !has_subq && !update.HasAssert() && !dml_fold_applied_ &&
                          !CompliancePrimaryKeyMode(),
                      plan_cache_fingerprint_, fill_epoch,
                      plan_cache_parameters_, CompiledPlan::Kind::kUpdate,
@@ -3534,8 +3390,10 @@ ExecOr SqlEngine::ExecuteUpdate(Txn& ctx, UpdateStatement& update) {
   return cached ? RetainCompiledPlan(std::move(exec), cached) : exec;
 }
 
-ExecOr SqlEngine::ExecuteDelete(Txn& ctx, const DeleteStatement& remove) {
-  DmlEvaluationContext dml_eval_ctx(ctx, MakeSubqueryExecutor());
+ExecOr SqlEngine::ExecuteDelete(
+    Txn& ctx, const DeleteStatement& remove,
+    const PipelineContext::SubqueryExecuteFn& inputs) {
+  DmlEvaluationContext dml_eval_ctx(ctx, inputs);
   ScopedThreadEvaluationContext eval_guard(&dml_eval_ctx);
   const uint64_t fill_epoch = database_->SchemaEpoch();
   const Str& tname = remove.TableName();
@@ -3566,11 +3424,10 @@ ExecOr SqlEngine::ExecuteDelete(Txn& ctx, const DeleteStatement& remove) {
       Executor, src,
       BuildDmlSource(
           ctx, database_, table, tname, alias, std::move(dec_where), {}, false,
-          has_subq ? MakeSubqueryExecutor()
-                   : PipelineContext::SubqueryExecuteFn{},
-          !remove.HasAssert() && !dml_fold_applied_, plan_cache_fingerprint_,
-          fill_epoch, plan_cache_parameters_, CompiledPlan::Kind::kDelete,
-          &cached, &last_error_));
+          has_subq ? inputs : PipelineContext::SubqueryExecuteFn{},
+          !has_subq && !remove.HasAssert() && !dml_fold_applied_,
+          plan_cache_fingerprint_, fill_epoch, plan_cache_parameters_,
+          CompiledPlan::Kind::kDelete, &cached, &last_error_));
   Executor exec =
       make_shared<DeleteExecutor>(ctx.txn_, *table, std::move(src),
                                   remove.AssertRowsModified(), std::move(refs));
@@ -3614,7 +3471,8 @@ ExecOr SqlEngine::ExecuteDropTable(Txn& ctx, const DropTableStatement& drop) {
 }
 
 ExecOr SqlEngine::ExecuteCreateMaterializedView(
-    Txn& ctx, const CreateMaterializedViewStatement& create) {
+    Txn& ctx, const CreateMaterializedViewStatement& create,
+    const PipelineContext::SubqueryExecuteFn& inputs) {
   const Str& name = create.ViewName();
   last_dml_table_ = name;
   clear_plan_cache_candidate();
@@ -3634,8 +3492,7 @@ ExecOr SqlEngine::ExecuteCreateMaterializedView(
   vector<Row> rows;
   ASSIGN_OR_RETURN(
       Schema, mat_schema,
-      MaterializeQueryRows(ctx, *create.Query(), MakeSubqueryExecutor(), &rows,
-                           &last_error_));
+      MaterializeQueryRows(ctx, *create.Query(), inputs, &rows, &last_error_));
   ASSIGN_OR_RETURN(vector<Column>, cols,
                    InferDerivedColumns(mat_schema, rows, false, &last_error_,
                                        create.Query().get()));

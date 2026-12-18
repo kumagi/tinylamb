@@ -653,13 +653,19 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
   return LowerOutput(ctx, graph, out, ImportHigh(plan, {}, hook));
 }
 
-HighQuery PipelineLowering::Bind(const Plan& plan, TransactionContext& /*ctx*/,
-                                 const HighBinder& binder,
-                                 HighProgram::Tail tail) {
+HighQuery PipelineLowering::Bind(
+    const Plan& plan, TransactionContext& ctx, const HighBinder& binder,
+    HighProgram::Tail tail, const PipelineContext::SubqueryExecuteFn& scope) {
   HighQuery query{ImportHigh(plan, std::move(tail), binder), {}, {}};
+  query.program.BindRegions(ctx, scope.bind,
+                            scope.outer_alias ? &*scope.outer_alias : nullptr);
   query.memory.working_set = EstimatePlanMemoryBytes(plan.get());
   // A shared producer contributes once, even across multiple set inputs.
-  for (const auto& node : query.program.Instructions()) {
+  const auto main_end =
+      query.program.Valid() && !query.program.Instructions().empty()
+          ? query.program.Output().producer + 1
+          : 0;
+  for (const auto& node : query.program.Instructions().first(main_end)) {
     query.memory.working_set =
         SaturatingAdd(query.memory.working_set, node.working_set_bytes);
   }
@@ -753,7 +759,8 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
             : kUnknownCardinalityGrantFloor;
     extra_est = std::max(extra_est, unknown_floor);
   }
-  auto query = Bind(plan, ctx, options.bind_high, std::move(tail));
+  auto query = Bind(plan, ctx, options.bind_high, std::move(tail),
+                    graph.subquery_executor);
   query.memory.extra = extra_est;
   RETURN_IF_FAIL(LowerHigh(query, ctx, &graph));
   return graph;

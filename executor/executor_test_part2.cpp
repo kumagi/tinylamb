@@ -846,7 +846,17 @@ TEST_F(ExecutorTest, RelationalIdenticalUncorrelatedSubqueriesShareResult) {
       "(SELECT MAX(key) FROM SampleTable) AS second_value "
       "FROM SampleTable ORDER BY key;",
       /*analyze=*/true, /*force_relational=*/true);
-  EXPECT_NE(plan.find("3 AS first_value, 3 AS second_value"), std::string::npos)
+  const auto first = plan.find("call=%");
+  ASSERT_NE(first, std::string::npos) << plan;
+  const auto second = plan.find("call=%", first + 1);
+  ASSERT_NE(second, std::string::npos) << plan;
+  EXPECT_LT(second, plan.find('\n', first)) << plan;
+  auto target = [&](size_t i) {
+    const auto pos = i + 6;
+    return plan.substr(pos, plan.find_first_not_of("0123456789", pos) - pos);
+  };
+  EXPECT_EQ(target(first), target(second)) << plan;
+  EXPECT_NE(plan.find("correlated_result_cache_hits="), std::string::npos)
       << plan;
   EXPECT_NE(plan.find("Pipeline:"), std::string::npos) << plan;
 }

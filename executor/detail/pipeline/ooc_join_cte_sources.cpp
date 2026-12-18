@@ -2856,10 +2856,10 @@ StatusOr<relational_detail::Relation> ExecuteSubqueryWithContext(
 }  // namespace
 
 OocRecursiveCteSource::OocRecursiveCteSource(
-    std::string cte_name, std::shared_ptr<const SelectStatement> body,
+    std::string cte_name, std::shared_ptr<const RecursiveTerms> terms,
     std::optional<RecursiveDepthSpec> depth_spec, Schema output_schema)
     : cte_name_(std::move(cte_name)),
-      body_(std::move(body)),
+      terms_(std::move(terms)),
       depth_spec_(std::move(depth_spec)),
       output_schema_(std::move(output_schema)) {}
 
@@ -3011,6 +3011,73 @@ Status MergeCteSpilledCandidates(PipelineContext* ctx, ExternalSorter* cand_s,
 
 }  // namespace
 
+StatusOr<std::shared_ptr<const RecursiveTerms>> RecursiveTerms::Bind(
+    const std::string& cte_name, std::shared_ptr<const SelectStatement> body,
+    bool track_depth) {
+  if (!body) return Status::kInvalidArgument;
+  auto result = std::make_shared<RecursiveTerms>();
+  if (body->UnionAll().empty() ||
+      (!track_depth && !StatementReferencesCte(*body, cte_name))) {
+    result->single = true;
+    result->anchor = std::move(body);
+    return std::shared_ptr<const RecursiveTerms>(std::move(result));
+  }
+  const auto* tree = body->GetSetOperationTree().get();
+  const bool grouped = tree != nullptr && tree->grouped &&
+                       tree->first != nullptr &&
+                       !StatementReferencesCte(*tree->first, cte_name);
+  const auto& union_branches = grouped ? tree->branches : body->UnionAll();
+  const auto& raw_kinds = grouped ? tree->kinds : body->SetOperationKinds();
+  const SetOperationKind default_kind = body->UnionDistinct()
+                                            ? SetOperationKind::kUnion
+                                            : SetOperationKind::kUnionAll;
+  bool distinct = body->UnionDistinct();
+  std::vector<SetOperationMatch> term_matches;
+  term_matches.reserve(union_branches.size());
+  for (size_t i = 0; i < union_branches.size(); ++i) {
+    const SetOperationKind kind =
+        i < raw_kinds.size() ? raw_kinds[i] : default_kind;
+    if (kind != SetOperationKind::kUnionAll &&
+        kind != SetOperationKind::kUnion) {
+      return InvalidArg("recursive CTE " + cte_name +
+                        " only supports UNION ALL and UNION");
+    }
+    distinct = distinct || kind == SetOperationKind::kUnion;
+    SetOperationMatch m;
+    if (!grouped) {
+      m = body->MatchFor(i);
+    } else if (i < tree->matches.size() &&
+               (body->HasExplicitMatches() || tree->matches[i].by_name ||
+                tree->matches[i].corresponding ||
+                !tree->matches[i].columns.empty())) {
+      m = tree->matches[i];
+    } else {
+      m.by_name = body->UnionByName();
+    }
+    term_matches.push_back(std::move(m));
+  }
+  SelectStatement anchor = grouped ? *tree->first : *body;
+  if (!grouped) {
+    anchor.ClearUnionAll();
+    anchor.SetOrderBy({});
+    anchor.SetLimit(std::nullopt);
+    anchor.SetOffset(0);
+  }
+  result->anchor = std::make_shared<SelectStatement>(std::move(anchor));
+  result->distinct = distinct;
+  result->by_name = std::any_of(
+      term_matches.begin(), term_matches.end(),
+      [](const SetOperationMatch& m) { return m.by_name || m.corresponding; });
+  for (size_t bi = 0; bi < union_branches.size(); ++bi) {
+    const auto& b = union_branches[bi];
+    if (b != nullptr) {
+      (StatementReferencesCte(*b, cte_name) ? result->steps : result->anchors)
+          .push_back(Branch{.stmt = b, .match = term_matches[bi]});
+    }
+  }
+  return std::shared_ptr<const RecursiveTerms>(std::move(result));
+}
+
 Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
   pending_chunk_.Reset();
   pending_offset_ = 0;
@@ -3020,11 +3087,7 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
   initialized_ = false;
   const size_t budget = JoinBudget(ctx);
   result_store_ = MakeSpillStore(ctx, budget / 2, AlwaysSpill(), true);
-  if (!body_) {
-    RETURN_IF_FAIL(result_store_->Seal());
-    initialized_ = true;
-    return Status::kSuccess;
-  }
+  if (!terms_ || !terms_->anchor) return InvalidArg("unbound recursive CTE");
   auto finish_store = [&]() -> Status {
     RETURN_IF_FAIL(result_store_->Seal());
     RETURN_IF_FAIL(result_store_->ResetCursor());
@@ -3033,56 +3096,15 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
   };
   constexpr size_t kMaxIterations = 1024;
   constexpr size_t kMaxRows = 10'000'000;
-  if (body_->UnionAll().empty() ||
-      (!depth_spec_.has_value() &&
-       !StatementReferencesCte(*body_, cte_name_))) {
-    ASSIGN_OR_RETURN(
-        relational_detail::Relation, executed,
-        ExecuteSubqueryWithContext(ctx, *ctx->txn, *body_, nullptr, {}));
+  if (terms_->single) {
+    ASSIGN_OR_RETURN(relational_detail::Relation, executed,
+                     ExecuteSubqueryWithContext(ctx, *ctx->txn, *terms_->anchor,
+                                                nullptr, {}));
     RETURN_IF_FAIL(AppendRelationToStore(ctx, executed, result_store_.get()));
     return finish_store();
   }
-  const auto* tree = body_->GetSetOperationTree().get();
-  const bool grouped = tree != nullptr && tree->grouped &&
-                       tree->first != nullptr &&
-                       !StatementReferencesCte(*tree->first, cte_name_);
-  const auto& union_branches = grouped ? tree->branches : body_->UnionAll();
-  const auto& raw_kinds = grouped ? tree->kinds : body_->SetOperationKinds();
-  const SetOperationKind default_kind = body_->UnionDistinct()
-                                            ? SetOperationKind::kUnion
-                                            : SetOperationKind::kUnionAll;
-  bool distinct = body_->UnionDistinct();
-  std::vector<SetOperationMatch> term_matches;
-  term_matches.reserve(union_branches.size());
-  for (size_t i = 0; i < union_branches.size(); ++i) {
-    const SetOperationKind kind =
-        i < raw_kinds.size() ? raw_kinds[i] : default_kind;
-    if (kind != SetOperationKind::kUnionAll &&
-        kind != SetOperationKind::kUnion) {
-      return InvalidArg("recursive CTE " + cte_name_ +
-                        " only supports UNION ALL and UNION");
-    }
-    distinct = distinct || kind == SetOperationKind::kUnion;
-    SetOperationMatch m;
-    if (!grouped) {
-      m = body_->MatchFor(i);
-    } else if (i < tree->matches.size() &&
-               (body_->HasExplicitMatches() || tree->matches[i].by_name ||
-                tree->matches[i].corresponding ||
-                !tree->matches[i].columns.empty())) {
-      m = tree->matches[i];
-    } else {
-      m.by_name = body_->UnionByName();
-    }
-    term_matches.push_back(std::move(m));
-  }
-  SelectStatement anchor = grouped ? *tree->first : *body_;
-  if (!grouped) {
-    anchor.ClearUnionAll();
-    anchor.SetOrderBy({});
-    anchor.SetLimit(std::nullopt);
-    anchor.SetOffset(0);
-  }
+  const bool distinct = terms_->distinct;
+  const auto& anchor = *terms_->anchor;
   ASSIGN_OR_RETURN(
       relational_detail::Relation, anchor_res,
       ExecuteSubqueryWithContext(ctx, *ctx->txn, anchor, nullptr, {}));
@@ -3280,18 +3302,8 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
       }
       return ingest_row(r, 0, anchor_sorter, delta.get(), &cur_db, nullptr);
     }));
-    struct BranchEntry {
-      std::shared_ptr<SelectStatement> stmt;
-      SetOperationMatch match;
-    };
-    std::vector<BranchEntry> anchor_branches, rec_branches;
-    for (size_t bi = 0; bi < union_branches.size(); ++bi) {
-      const auto& b = union_branches[bi];
-      if (b != nullptr) {
-        (StatementReferencesCte(*b, cte_name_) ? rec_branches : anchor_branches)
-            .push_back(BranchEntry{.stmt = b, .match = term_matches[bi]});
-      }
-    }
+    const auto& anchor_branches = terms_->anchors;
+    const auto& rec_branches = terms_->steps;
     auto eq_ci_str = [](std::string_view a, std::string_view b) {
       return a.size() == b.size() &&
              std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
@@ -3299,11 +3311,7 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
                       std::tolower(static_cast<unsigned char>(y));
              });
     };
-    const bool any_name_match =
-        std::any_of(term_matches.begin(), term_matches.end(),
-                    [](const SetOperationMatch& m) {
-                      return m.by_name || m.corresponding;
-                    });
+    const bool any_name_match = terms_->by_name;
     if (any_name_match) {
       for (size_t c = 0; c < wcols; ++c) {
         const std::string& wname = work_schema.GetColumn(c).Name().name;

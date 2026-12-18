@@ -16,6 +16,7 @@
 #include "executor/pipeline_lowering.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
@@ -158,6 +159,59 @@ TEST(HighProgramTest, RejectsInconsistentSetInputWidthBeforeLowering) {
   auto high = ImportHigh(Input("t"), {node});
 
   EXPECT_EQ(high.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+}
+
+TEST(HighProgramTest, CorrelatedRegionRetainsOnlyCapturedColumnsAfterBinding) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("region_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  size_t binds = 0;
+  auto query = [&] {
+    HighProgram::Node caller;
+    caller.op = HighOp::kMap;
+    caller.schema = Schema("", {Column("v", ValueType::kInt64)});
+    caller.columns.emplace_back(
+        "v", QueryExpressionExp(std::make_shared<SelectStatement>()));
+    PipelineContext::SubqueryExecuteFn scope;
+    scope.bind =
+        [&](TransactionContext&, const SelectStatement&, HighRegion& region,
+            const Schema&,
+            HighRegionScope&) -> StatusOr<std::shared_ptr<HighProgram>> {
+      ++binds;
+      region.captures.push_back(2);
+      HighProgram::Tail body(2);
+      body[0].op = HighOp::kDummyScan;
+      body[1].op = HighOp::kMap;
+      body[1].schema = caller.schema;
+      body[1].inputs = {{0, {}, {}}};
+      body[1].columns.emplace_back(
+          "v", std::make_shared<ParameterSlot>(region.capture_base,
+                                               ValueType::kInt64, nullptr));
+      return std::make_shared<HighProgram>(std::move(body));
+    };
+    return PipelineLowering::Bind(Input("t"), ctx, {}, {caller}, scope);
+  }();
+
+  ASSERT_SUCCESS(query.program.GetStatus());
+  const auto code = query.program.Instructions();
+  ASSERT_EQ(code.size(), 4U);
+  EXPECT_EQ(query.program.Output().producer, 1U);
+  EXPECT_EQ(code[0].live, HighProgram::Mask({0, 0, 1}));
+  EXPECT_EQ(code[1].regions.at(0).root, 3U);
+  EXPECT_EQ(code[3].inputs.at(0).producer, 2U);
+  for (int run = 0; run < 2; ++run) {
+    PipelineGraph graph;
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));
+    PipelineExecutor exec(&ctx, std::move(graph));
+    Row row;
+    std::vector<int64_t> values;
+    while (exec.Next(&row, nullptr)) values.push_back(row[0].AsInt64());
+    ASSERT_SUCCESS(exec.GetStatus());
+    EXPECT_EQ(values, (std::vector<int64_t>{5, 7, 9}));
+  }
+  EXPECT_EQ(binds, 1U);
+  ASSERT_SUCCESS(ctx.Abort());
 }
 
 TEST(HighProgramTest, UnionAndMapExecuteAfterReleasingAllPlans) {

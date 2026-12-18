@@ -139,7 +139,6 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_FUSION_DEBUG` | Trace grouped-join fusion decisions. |
 | `TINYLAMB_DEBUG_TLCS` | Presence-based: print TLCS columnar fast-path / partitioned-aggregate diagnostics. |
 | `TINYLAMB_DEBUG_GS` | Trace GROUPING SETS routing. |
-| `TINYLAMB_FOLD_TRACE` | Trace expression fold decisions in the engine. |
 | `TINYLAMB_TRACE_ROUTE` | Log why `PostRewriteNeedsRelational` kept a statement on the relational route (source shape). |
 | `TINYLAMB_SCALAR_FN_CASCADES` | A/B hatch (default off; requires the literal value `1`): ordinary scalar functions cross the Cascades bridge instead of forcing the relational route, and the M5+ join-core derived-table flattener fires (TPC-H Q9 reaches `GroupByFinish`). Known-incomplete: TPC-DS rank-boundary determinism and cross-product avoidance fail under it, and Q9 runs ~1.7x slower than the relational route (bridge join-order quality), so keep it off outside A/B runs. |
 | `TINYLAMB_FUSE_SIBLING_AGG` | `=0` disables sibling derived-aggregate fusion in `query/sql_normalizer.cpp` (`FuseSiblingDerivedAggregates`; same-group derived tables aggregated in separate members are rewritten into one fused scan). The rewrite is invoked from `query/sql_engine.cpp`. Unlike the `DISABLE_*` hatches this one is on by default and opted out with `=0`. |
@@ -235,7 +234,6 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_COUNT_STAR_FUSION` | Disable COUNT(*) join fusion. |
 | `TINYLAMB_DISABLE_DEFERRED_DIMENSION_PRELOAD` | Retired (historical `build_input.cpp` deleted with `RelationalExecutor`). |
 | `TINYLAMB_DISABLE_DEFERRED_MULTI_PAYLOAD` | Retired (historical `build_input.cpp` deleted with `RelationalExecutor`). |
-| `TINYLAMB_DISABLE_EAGER_CTE_COST_GUARD` | Presence-based A/B hatch: disable speculative eager CTE materialization cost guard in `query/sql_engine.cpp` (tracked in `query/plan_cache.hpp`). |
 | `TINYLAMB_DISABLE_EXACT_ROLLUP` | Disable the exact integer grouping-sets rollup plan in typed column eval. |
 | `TINYLAMB_DISABLE_FUSED_PARTITION_MERGE` | Disable the fused grouped-join partition merge. |
 | `TINYLAMB_DISABLE_GROUPING_SET_EMIT_SPLIT` | Disable splitting grouped-set emission across contiguous group ranges in the typed stream aggregate. |

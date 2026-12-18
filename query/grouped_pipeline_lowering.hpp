@@ -24,10 +24,12 @@ TryLowerGroupedStatementToPipeline(
     TransactionContext& ctx,
     std::function<std::string()> explain_text_producer = {},
     const std::function<Expression(const Expression&)>& resolve_alias = {},
-    bool capture_explain = false);
+    bool capture_explain = false,
+    PipelineContext::SubqueryExecuteFn subquery = {});
 
 [[nodiscard]] Plan BindGroupedPlan(
-    const SelectStatement& select, const Plan& core,
+    const SelectStatement& select, const Plan& core, TransactionContext& ctx,
+    const PipelineContext::SubqueryExecuteFn& scope,
     const std::function<Expression(const Expression&)>& resolve_alias);
 
 [[nodiscard]] HighBinder MakeGroupedBinder(HighBinder fallback = {});

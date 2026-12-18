@@ -204,10 +204,9 @@ Completed 2026-08 unless noted. Routing contract after this phase:
   outer side — into ON); singly-referenced
   non-recursive single-table CTEs (M4 slice: inlined by
   `InlineSingleUseCtes` into derived sources, then flattened by M5);
-  multiply-referenced small CTEs (M4 slice: lifted by `MaterializeCtes`
-  into one shared eager cell scanned through kValues leaves); singly-
-  referenced recursive CTEs (M4 slice: opaque kRecursiveCte memo leaves in
-  `LiftRecursiveCtes`, fixpoint still on the worktable driver); window
+  multiply-referenced CTEs through shared High IR producers, including
+  bounded inputs. Recursive CTEs expose the anchor, recursive steps and
+  delta inputs in [the same program](ir/73-execution-contract.md). Window
   functions over flat queries without grouping (M-window slice: hoisted by
   `ExtractWindowCalls` into kWindow nodes with a `WindowExecutor`
   delegating to the canonical evaluator; QUALIFY lowers to a Selection
@@ -220,8 +219,7 @@ Completed 2026-08 unless noted. Routing contract after this phase:
   JOIN chains (single RIGHT/FULL edges route through Cascades since M6+1),
   mixed outer+inner graphs / USING / nested joins / outer joins with grouping,
   FROM-subqueries with aggregation, outer stars, correlation or multiple tables,
-  multiply-referenced or recursive CTEs that miss the M4 gates (over-budget,
-  CTE-dependent, nested placements), multi-table GROUP BY/HAVING (and
+  multi-table GROUP BY/HAVING (and
   single-table grouped shapes that fall back from the grouped pipeline), and
   non-decorrelated subquery expressions
   (`NeedsRelationalEvaluation`; OR is no longer a routing boundary, and

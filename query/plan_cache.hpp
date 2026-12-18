@@ -887,14 +887,14 @@ namespace plan_cache_detail {
   if (!bytecode_enabled) {
     bits |= uint64_t{1} << 8U;
   }
-  enum class M : uint8_t { kOn, kStarts1, kSet, kEq0, kTruthy, kEq1 };
+  enum class M : uint8_t { kOn, kStarts1, kEq0, kTruthy, kEq1 };
   struct Entry {
     constexpr Entry(const char* n, uint8_t b, M m) : name(n), bit(b), mode(m) {}
     const char* name;
     uint8_t bit;
     M mode;
   };
-  static constexpr std::array<Entry, 11> kToggles = {{
+  static constexpr std::array<Entry, 10> kToggles = {{
       {"TINYLAMB_DISABLE_QUALIFY_PUSHDOWN", 9, M::kOn},
       {"TINYLAMB_DISABLE_DISTINCT_ON_TOP1", 10, M::kStarts1},
       {"TINYLAMB_DISABLE_OUTER_OR_BRANCHES", 11, M::kStarts1},
@@ -904,7 +904,6 @@ namespace plan_cache_detail {
       {"TINYLAMB_FUSE_SIBLING_AGG", 26, M::kEq0},
       {"TINYLAMB_DISABLE_LPBOUND", 30, M::kTruthy},
       {"TINYLAMB_SCALAR_FN_CASCADES", 32, M::kEq1},
-      {"TINYLAMB_DISABLE_EAGER_CTE_COST_GUARD", 33, M::kSet},
       {"TINYLAMB_DISABLE_GROUPED_PIPELINE", 34, M::kOn},
   }};
   for (const Entry& e : kToggles) {
@@ -913,8 +912,7 @@ namespace plan_cache_detail {
       hit = ::tinylamb::platform::EnvTruthy(e.name);
     } else if (const char* v = ::tinylamb::platform::GetEnv(e.name);
                v != nullptr) {
-      hit = (e.mode == M::kSet) ||
-            (e.mode == M::kOn && v[0] != '\0' && v[0] != '0') ||
+      hit = (e.mode == M::kOn && v[0] != '\0' && v[0] != '0') ||
             (e.mode == M::kStarts1 && v[0] == '1') ||
             (e.mode == M::kEq0 && std::string_view(v) == "0") ||
             (e.mode == M::kEq1 && std::string_view(v) == "1");

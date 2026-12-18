@@ -172,12 +172,14 @@ class SqlEngine {
   StatusOr<Executor> PrepareStatement(TransactionContext& ctx,
                                       std::unique_ptr<Statement> statement);
   // Implemented in query/sql_engine_statements.cpp.
-  StatusOr<Executor> ExecuteCreateTable(TransactionContext& ctx,
-                                        const CreateTableStatement& create);
+  StatusOr<Executor> ExecuteCreateTable(
+      TransactionContext& ctx, const CreateTableStatement& create,
+      const PipelineContext::SubqueryExecuteFn& inputs);
   StatusOr<Executor> ExecuteDropTable(TransactionContext& ctx,
                                       const DropTableStatement& drop);
   StatusOr<Executor> ExecuteCreateMaterializedView(
-      TransactionContext& ctx, const CreateMaterializedViewStatement& create);
+      TransactionContext& ctx, const CreateMaterializedViewStatement& create,
+      const PipelineContext::SubqueryExecuteFn& inputs);
   StatusOr<Executor> ExecuteDropMaterializedView(
       TransactionContext& ctx, const DropMaterializedViewStatement& drop);
   StatusOr<Executor> ExecuteCreateView(TransactionContext& ctx,
@@ -192,14 +194,18 @@ class SqlEngine {
                                       const DropIndexStatement& drop);
   StatusOr<Executor> ExecuteAlterTable(TransactionContext& ctx,
                                        const AlterTableStatement& alter);
-  StatusOr<Executor> ExecuteInsert(TransactionContext& ctx,
-                                   InsertStatement& insert);
-  StatusOr<Executor> ExecuteUpdate(TransactionContext& ctx,
-                                   UpdateStatement& update);
-  StatusOr<Executor> ExecuteDelete(TransactionContext& ctx,
-                                   const DeleteStatement& remove);
-  StatusOr<Executor> ExecuteMerge(TransactionContext& ctx,
-                                  const MergeStatement& merge);
+  StatusOr<Executor> ExecuteInsert(
+      TransactionContext& ctx, InsertStatement& insert,
+      const PipelineContext::SubqueryExecuteFn& inputs);
+  StatusOr<Executor> ExecuteUpdate(
+      TransactionContext& ctx, UpdateStatement& update,
+      const PipelineContext::SubqueryExecuteFn& inputs);
+  StatusOr<Executor> ExecuteDelete(
+      TransactionContext& ctx, const DeleteStatement& remove,
+      const PipelineContext::SubqueryExecuteFn& inputs);
+  StatusOr<Executor> ExecuteMerge(
+      TransactionContext& ctx, const MergeStatement& merge,
+      const PipelineContext::SubqueryExecuteFn& inputs);
   StatusOr<Executor> ExecuteExplain(
       TransactionContext& ctx, std::string_view sql,
       const ExplainRequest& explain, std::unique_ptr<Statement> statement,
@@ -218,13 +224,10 @@ class SqlEngine {
   [[nodiscard]] Status BuildSelectPlan(TransactionContext& ctx,
                                        std::unique_ptr<SelectStatement> select,
                                        Plan* plan_out);
-  [[nodiscard]] PipelineContext::SubqueryExecuteFn MakeSubqueryExecutor() const;
+  [[nodiscard]] PipelineContext::SubqueryExecuteFn MakeSubqueryExecutor(
+      const std::unordered_map<std::string, Plan>* scope = nullptr) const;
   StatusOr<Expression> DecorateDmlWhere(TransactionContext& ctx,
                                         const Expression& expression);
-  StatusOr<Expression> FoldQuantifiedComparison(TransactionContext& ctx,
-                                                const QueryExpression& query);
-  void MaterializeCtes(SelectStatement* outer, TransactionContext& ctx,
-                       LiftedCtes* lifted);
   void LiftRecursiveCtes(SelectStatement* outer, LiftedCtes* lifted);
   StatusOr<Executor> ExecuteSetOperation(const SelectStatement& select,
                                          TransactionContext& ctx, Plan* output);
@@ -279,8 +282,6 @@ class SqlEngine {
   bool allow_snapshot_proof_scans_{true};
   std::unordered_map<std::string, Plan> inherited_shared_ctes_;
   std::unordered_set<std::string> preplanned_from_setop_;
-  std::shared_ptr<std::unordered_map<std::string, std::optional<Value>>>
-      inherited_cte_scalars_;
   std::string last_dml_table_;
   std::vector<std::string> result_column_names_;
   std::vector<ValueType> result_column_types_;
