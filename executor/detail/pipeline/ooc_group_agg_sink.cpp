@@ -2959,6 +2959,13 @@ struct OocGroupAggSink::CompactState {
     }
     const uint8_t dk = *dst_meta & kKindMask;
     if (sk == kKindExact || dk == kKindExact) {
+      if (dk == kKindEmpty && sk == kKindExact) {
+        auto& sum = sums.emplace_back(*src.exact);
+        dst->exact = &sum;
+        *dst_meta = kKindExact;
+        dst->count += src.count;
+        return Status::kSuccess;
+      }
       if (dk != kKindExact) {
         auto& sum = sums.emplace_back();
         if (dk == kKindInt64) sum.Add(static_cast<double>(dst->i64));
@@ -3433,26 +3440,81 @@ struct OocGroupAggSink::CompactState {
                         const Schema& output_schema,
                         std::optional<size_t> output_limit,
                         std::vector<DataChunk>* out_chunks,
-                        size_t* out_group_count) const {
+                        size_t* out_group_count,
+                        const BytecodeProgram* having_bc = nullptr) const {
     const size_t total = output_limit.has_value()
                              ? std::min(num_groups, *output_limit)
                              : num_groups;
-    *out_group_count = total;
+    *out_group_count = 0;
     if (total == 0) {
       return Status::kSuccess;
     }
-    const size_t nchunks =
-        (total + kDefaultVectorSize - 1) / kDefaultVectorSize;
-    ReserveGeometric(*out_chunks, nchunks);
+    if (having_bc == nullptr) {
+      *out_group_count = total;
+      const size_t nchunks =
+          (total + kDefaultVectorSize - 1) / kDefaultVectorSize;
+      ReserveGeometric(*out_chunks, nchunks);
+      std::array<uint32_t, kDefaultVectorSize> gids_buf{};
+      for (size_t base = 0; base < total; base += kDefaultVectorSize) {
+        const size_t count = std::min(kDefaultVectorSize, total - base);
+        for (size_t i = 0; i < count; ++i) {
+          gids_buf[i] = static_cast<uint32_t>(base + i);
+        }
+        RETURN_IF_FAIL(EmitChunkForGids(
+            ctx, aggs, output_schema,
+            std::span<const uint32_t>(gids_buf.data(), count), out_chunks));
+      }
+      return Status::kSuccess;
+    }
     std::array<uint32_t, kDefaultVectorSize> gids_buf{};
+    std::vector<DataChunk> scratch_vec;
+    scratch_vec.reserve(1);
+    std::vector<uint32_t> keep_sel;
+    keep_sel.reserve(kDefaultVectorSize);
+    DataChunk compact_scratch;
     for (size_t base = 0; base < total; base += kDefaultVectorSize) {
       const size_t count = std::min(kDefaultVectorSize, total - base);
       for (size_t i = 0; i < count; ++i) {
         gids_buf[i] = static_cast<uint32_t>(base + i);
       }
+      scratch_vec.clear();
       RETURN_IF_FAIL(EmitChunkForGids(
           ctx, aggs, output_schema,
-          std::span<const uint32_t>(gids_buf.data(), count), out_chunks));
+          std::span<const uint32_t>(gids_buf.data(), count), &scratch_vec));
+      if (scratch_vec.empty()) {
+        continue;
+      }
+      DataChunk& dc = scratch_vec[0];
+      ASSIGN_OR_RETURN(ColumnVector, pred_col, having_bc->TryEvaluateBatch(dc));
+      keep_sel.clear();
+      const size_t n = dc.Size();
+      if (pred_col.Type() == ValueType::kInt64 && !pred_col.IsHeterogeneous() &&
+          pred_col.IntegerData().size() == n) {
+        const int64_t* bits = pred_col.IntegerData().data();
+        const bool has_nulls = !pred_col.NullBitmap().empty();
+        for (size_t i = 0; i < n; ++i) {
+          if ((!has_nulls || !pred_col.IsNull(i)) && bits[i] != 0) {
+            keep_sel.push_back(static_cast<uint32_t>(i));
+          }
+        }
+      } else {
+        for (size_t i = 0; i < n; ++i) {
+          const Value v = pred_col.ValueAt(i);
+          if (!v.IsNull() && v.type == ValueType::kInt64 &&
+              v.value.int_value != 0) {
+            keep_sel.push_back(static_cast<uint32_t>(i));
+          }
+        }
+      }
+      if (keep_sel.empty()) {
+        continue;
+      }
+      if (keep_sel.size() < n) {
+        dc.SetSelection(keep_sel);
+        dc.MaterializeSelection(&compact_scratch);
+      }
+      *out_group_count += dc.Size();
+      out_chunks->push_back(std::move(dc));
     }
     return Status::kSuccess;
   }
@@ -6210,13 +6272,22 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               group_keys_.size() + aggregates_.size() ==
                   output_schema_.ColumnCount();
 
+          std::optional<BytecodeProgram> having_bc;
+          if (having_predicate_ && BytecodeEnabled() &&
+              !relational_detail::ContainsQuery(having_predicate_)) {
+            having_bc =
+                BytecodeCompiler::Compile(having_predicate_, output_schema_);
+          }
           const bool emit_compact_chunks =
-              !having_predicate_ && !output_limit_.has_value() &&
+              (!having_predicate_ || having_bc.has_value()) &&
+              !output_limit_.has_value() &&
               group_keys_.size() + aggregates_.size() ==
                   output_schema_.ColumnCount();
           if (emit_compact_chunks) {
             std::vector<std::vector<DataChunk>> part_out_chunks(num_parts);
             std::vector<size_t> part_group_counts(num_parts, 0);
+            const BytecodeProgram* having_bc_ptr =
+                having_bc.has_value() ? &(*having_bc) : nullptr;
             RETURN_IF_FAIL(run_compact_merge(
                 [&](size_t p, const CompactState& lc) -> Status {
                   if (use_topk_hint) {
@@ -6226,7 +6297,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   }
                   return lc.FinishToChunks(ctx, aggregates_, output_schema_,
                                            std::nullopt, &part_out_chunks[p],
-                                           &part_group_counts[p]);
+                                           &part_group_counts[p],
+                                           having_bc_ptr);
                 }));
             size_t total_out_groups = 0;
             size_t total_out_chunks = 0;

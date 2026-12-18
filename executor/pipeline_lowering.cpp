@@ -1886,6 +1886,35 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     }
     if (!enforced && ins.predicate && !late) {
       TryPushSelectionRowNumberLimit(ins, *graph, *out);
+      if (out->operators.empty() && !ContainsQuery(ins.predicate) &&
+          !ins.inputs.empty()) {
+        const size_t prod_id = ins.inputs[0].producer;
+        const auto& pred_ins = high.Instructions()[prod_id];
+        size_t consumers = 0;
+        for (const auto& other : high.Instructions()) {
+          for (const auto& inp : other.inputs) {
+            if (inp.producer == prod_id) ++consumers;
+          }
+        }
+        if (pred_ins.op == HighOp::kReduce && pred_ins.shared_cte == 0 &&
+            consumers == 1 && !pred_ins.ordered) {
+          auto agg_sink = FindUpstreamSink<OocGroupAggSink>(graph, *out);
+          if (agg_sink != nullptr && !agg_sink->OutputLimit().has_value() &&
+              agg_sink->OutputSchema().ColumnCount() ==
+                  out->schema.ColumnCount()) {
+            Expression merged =
+                agg_sink->HavingPredicate()
+                    ? BinaryExpressionExp(agg_sink->HavingPredicate(),
+                                          BinaryOperation::kAnd, ins.predicate)
+                    : ins.predicate;
+            ConfigureState(*graph, agg_sink,
+                           [h = std::move(merged)](OocGroupAggSink& s) {
+                             s.SetHavingPredicate(h);
+                           });
+            enforced = true;
+          }
+        }
+      }
     }
     if (!enforced) {
       out->operators.push_back(
