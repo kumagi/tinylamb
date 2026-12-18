@@ -202,6 +202,8 @@ OocTelemetrySnapshot OocQueryMetrics::Snapshot() const noexcept {
           .copied_bytes = copied_bytes.load(kAcq),
           .row_conversions = row_conversions.load(kAcq),
           .serial_work_ns = serial_work_ns.load(kAcq),
+          .barrier_wait_ns = barrier_wait_ns.load(kAcq),
+          .spill_repartition_bytes = spill_repartition_bytes.load(kAcq),
           .op_peak_bytes = op_peak_bytes.load(kAcq),
           .spill_bytes = spill_bytes.load(kAcq),
           .spill_ops = spill_ops.load(kAcq),
@@ -246,6 +248,24 @@ void OocQueryScope::RecordSerialWorkNs(uint64_t ns) noexcept {
   }
   ForEachQuery([&](OocQueryMetrics& metrics) {
     metrics.serial_work_ns.fetch_add(ns, kRlx);
+  });
+}
+
+void OocQueryScope::RecordBarrierWaitNs(uint64_t ns) noexcept {
+  if (ns == 0 || tl_ooc_query_scope == nullptr) {
+    return;
+  }
+  ForEachQuery([&](OocQueryMetrics& metrics) {
+    metrics.barrier_wait_ns.fetch_add(ns, kRlx);
+  });
+}
+
+void OocQueryScope::RecordSpillRepartition(size_t bytes) noexcept {
+  if (bytes == 0 || tl_ooc_query_scope == nullptr) {
+    return;
+  }
+  ForEachQuery([&](OocQueryMetrics& metrics) {
+    metrics.spill_repartition_bytes.fetch_add(bytes, kRlx);
   });
 }
 

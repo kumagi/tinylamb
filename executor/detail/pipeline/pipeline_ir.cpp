@@ -1754,6 +1754,12 @@ static void ExplainCompaction(std::ostream& out,
   if (m.serial_work_ns > 0) {
     out << " serial_work_ns=" << m.serial_work_ns;
   }
+  if (m.barrier_wait_ns > 0) {
+    out << " barrier_wait_ns=" << m.barrier_wait_ns;
+  }
+  if (m.spill_repartition_bytes > 0) {
+    out << " spill_repartition_bytes=" << m.spill_repartition_bytes << "B";
+  }
 }
 
 std::string PipelineExecutor::ExplainPipeline() const {

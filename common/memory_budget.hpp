@@ -52,6 +52,8 @@ struct OocTelemetrySnapshot {
   uint64_t copied_bytes{0};
   uint64_t row_conversions{0};
   uint64_t serial_work_ns{0};
+  uint64_t barrier_wait_ns{0};
+  uint64_t spill_repartition_bytes{0};
   size_t op_peak_bytes{0};
   uint64_t spill_bytes{0};
   uint64_t spill_ops{0};
@@ -68,6 +70,8 @@ struct OocQueryMetrics {
   std::atomic<uint64_t> copied_bytes{0};
   std::atomic<uint64_t> row_conversions{0};
   std::atomic<uint64_t> serial_work_ns{0};
+  std::atomic<uint64_t> barrier_wait_ns{0};
+  std::atomic<uint64_t> spill_repartition_bytes{0};
   alignas(64) std::atomic<size_t> op_peak_bytes{0};
   alignas(64) std::atomic<uint64_t> spill_bytes{0};
   std::atomic<uint64_t> spill_ops{0};
@@ -102,6 +106,11 @@ class OocQueryScope {
   static void RecordRowConversion(size_t rows = 1) noexcept;
   // Records time spent in defined serial Combine/Finalize/index-build sections.
   static void RecordSerialWorkNs(uint64_t ns) noexcept;
+  // Records per-worker synchronization / barrier wait time (summed across
+  // workers, distinct from wall-clock duration).
+  static void RecordBarrierWaitNs(uint64_t ns) noexcept;
+  // Records logical bytes rewritten during recursive spill repartitioning.
+  static void RecordSpillRepartition(size_t bytes) noexcept;
 
   [[nodiscard]] static OocQueryMetrics* Current() noexcept;
   [[nodiscard]] static OocQueryScope* CurrentScope() noexcept;

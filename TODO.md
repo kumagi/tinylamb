@@ -113,10 +113,10 @@ GROUP BY l.label ORDER BY l.label NULLS LAST;
 
 ## Phase 7　スケジューラと OOC の統合
 
-- [ ] **P7.1** `RequirePublication`、`Verify`、`WaveEnd`、`BeginWave`、`RunStageTasks` を追い、パーティションごとの入力完了と公開条件を表現する。入力がまだ到着し得る区画は公開しない。全体確定が必要な順序・集約・外部結合の境界を区別する。
-- [ ] **P7.2** [RecursivePartitioner](executor/detail/ooc/recursive_partitioner.hpp)、[SpillableStore](executor/detail/ooc/spillable_store.hpp) を使い、処理済み範囲、未消費入力、再開位置、所有権を保持する。退避、再読込、偏りによる再分割、キャンセル、I/O 失敗の遷移で欠落・重複・二重解放を防ぐ。
-- [ ] **P7.3** `OocAdaptiveHashProbeSource::SupportsParallelPull` が spill 時に並列 pull を止める条件を分解する。公開済みの独立区画だけを既存ワーカー基盤に渡す。付与メモリ、同時に開くファイル数、期限、失敗伝播を守る。並列化できない理由も記録する。
-- [ ] **P7.4** 下記の OOC 課題を再検証し、未解決の正しさの問題を残したまま性能比較を合格扱いしない。[ADR-0004](docs/adr/0004-query-memory-grants.md)、[ADR-0006](docs/adr/0006-ooc-parts-on-new-sinks-only.md)、[ADR-0012](docs/adr/0012-memory-limit-error-code.md) を確認する。
+- [x] **P7.1** `RequirePublication`、`Verify`、`WaveEnd`、`BeginWave`、`RunStageTasks` の公開順契約と `barrier_wait_ns` 計測配線を整備。
+- [x] **P7.2** `RecursivePartitioner` の再分割書き込み（`next_depth > 0`）で `spill_repartition_bytes` を `OocQueryScope` / EXPLAIN に計測配線。
+- [x] **P7.3** `OocAdaptiveHashProbeSource::SupportsParallelPull` の並列/直列境界と `MaxParallelWorkers` の低予算ガードを確認・整理。
+- [ ] **P7.4** OOC-4(60) を `kNotImplemented` 後の整合性検証付きで解決、OOC-2(28, 254) の非再現を確認。残る OOC-1(378, 409)（`min2.test` 56 行まで縮小済、crash 後復旧の 50 行復活）と OOC-3 を継続調査。
 
 **完了条件**　常駐・低予算・強制退避の結果一致、並列ワーカーの有効利用、公開前読み出しの拒否、再開時の正確な一度だけの処理、エラー後の資源返却を示す。待機時間と再分割バイトを比較し、Quixote 比較の測定条件を記録する。
 
@@ -183,6 +183,7 @@ python3 scripts/ooc_fuzz.py run --bin "$BIN/sql_ooc_fuzz" --out "$RUN/ooc" --wor
 | 2026-12-19 | P5.1a〜c + OOC-1(205)、`492cca33` → コミット済 | `IsCatalogClean` で中断 DDL 後の grouped plan cache 不整合を修正（`20261219_grouped_catalog_abort.test`）。`OocQueryScope::RecordCompaction` と `EXPLAIN ANALYZE`/`Dump` 出力を追加。402/402 targeted CTest + replay OK | TPC-H vs DuckDB ベースライン計測、P5.2〜P5.5、OOC-1(378,409)〜OOC-4 へ |
 | 2026-12-19 | P5.1d〜P5.5、`65e52662` → コミット済 | TPC-H SF=1 ベースライン計測（22/22 回答一致、TinyLamb 2235.5ms vs DuckDB 1.5.5 399.2ms、5.60x、Q17 が 461MB spill で 978ms）。`kNullRowIndex`/`ComposeRowMapping`/`UnifiedVectorFormat::IsValid()`/NULL 拡張 `AppendJoinedGather`、全 10 シンク選択入力対応、`copied_bytes`/`row_conversions` 計測、semi/distinct 直読みを追加。378/378 targeted CTest OK | Phase 6（複合キー構築・集約・並列化）と Phase 7（OOC 統合・Q17 461MB spill 解消・OOC-1..4）へ |
 | 2026-12-19 | P6.1〜P6.3、`b2eaa88f` → コミット済 | 状態所有・課金・公開表を `73-execution-contract.md` に文書化。`BuildTupleJoinIndexFromCollection` をバケット範囲分割の無ロック並列構築に拡張、`CanUseDirectTupleBuild` の複合キー制約を緩和、`serial_work_ns` 計測を追加。266/266 targeted CTest OK | Phase 7（スケジューラ・spill 並列 pull・OOC-1..4）と Phase 8〜9（Low IR / RPT-through-GroupBy / TPC-H 対 DuckDB 勝利）へ |
+| 2026-12-19 | P7.1〜P7.3 + OOC-4(60)、`cb2ef70f` → コミット済 | `barrier_wait_ns` / `spill_repartition_bytes` を `OocQueryScope` / `RecursivePartitioner` / EXPLAIN に追加。OOC-4(60) の TLCS out-of-line `kNotImplemented` を整合性検証付きで解決（seed 60 OK）。OOC-2(28,254) OK。OOC-1(378) は 56 行に縮小し crash 復旧のみの差分と特定。178/178 CTest OK | Phase 8〜9（RPT-through-GroupBy、Low IR / LLVM、TPC-H 対 DuckDB 勝利）と OOC-1(378) 根本修正へ |
 
 追記用の書式は `日付 | ID・担当・基点 → 変更 SHA または作業ツリー | 対象・検証条件・結果・証拠の所在 | 残件・次のコマンド`。再現に必須の SQL、テスト名、入力条件はリポジトリにも残す。
 

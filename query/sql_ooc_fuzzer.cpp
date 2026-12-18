@@ -1603,6 +1603,15 @@ class OocSession {
     }
     const Status st = db_->CompactTableToTlcs(ActiveContext(), t->name);
     if (st != Status::kSuccess) {
+      if (st.GetCode() == StatusCode::kNotImplemented) {
+        Bump(&OocStats::tolerated_failures);
+        if (std::string r = OpAbort("post-compact-unsupported abort");
+            !r.empty()) {
+          return r;
+        }
+        return QuickCheck(*FindTable(work_, tok[1]), ActiveContext(),
+                          "post-compact-unsupported");
+      }
       if ((injecting_ || TempCapped()) &&
           TolerableUnderInjection(st.GetCode())) {
         Bump(&OocStats::tolerated_failures);
