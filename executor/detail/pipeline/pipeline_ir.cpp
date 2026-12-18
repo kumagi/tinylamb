@@ -1751,6 +1751,9 @@ static void ExplainCompaction(std::ostream& out,
   if (m.row_conversions > 0) {
     out << " row_conversions=" << m.row_conversions;
   }
+  if (m.serial_work_ns > 0) {
+    out << " serial_work_ns=" << m.serial_work_ns;
+  }
 }
 
 std::string PipelineExecutor::ExplainPipeline() const {

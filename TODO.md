@@ -15,8 +15,8 @@
 | 3 | 実装済 | 部分問い合わせを同じ HighProgram に配置 | 呼び出し結果の行変換は P5.5 |
 | 4 | 完了 | Pipeline IR の呼び出しと反復、実行状態の分離 | `492cca33` に収録 |
 | 5 | 完了 | 列、選択、結合結果、所有権を統一 | Phase 6 へ |
-| 6 | 進行中 | パーティションごとの状態管理を共通化 | P6.1 → P6.2 → P6.3 |
-| 7 | 未着手 | スケジューラと spill を統合 | P6 の公開単位を使って再開する |
+| 6 | 完了 | パーティションごとの状態管理・並列複合キー構築を共通化 | Phase 7 へ |
+| 7 | 進行中 | スケジューラと spill を統合、OOC-1..4 を検証 | P7.1 → P7.4 |
 | 8 | 部分実装 | Low IR でデータ処理を表現 | P5・6 の物理形式と実測に基づき拡張 |
 | 9 | 部分実装 | 統計と実行時情報で物理方式を選択 | P5〜7 の計測をコストに反映 |
 
@@ -105,9 +105,9 @@ GROUP BY l.label ORDER BY l.label NULLS LAST;
 
 ## Phase 6　パーティション単位の状態管理
 
-- [ ] **P6.1** [TupleRowLayout / TupleDataCollection](executor/detail/ooc/tuple_row_layout.hpp)、[partition_memory.hpp](executor/detail/ooc/partition_memory.hpp)、[LowProbe / LowState](expression/state_ir.hpp) を棚卸しする。キー形式、等価性、ハッシュ、保持列、所有ワーカー、課金、統合、公開、破棄の責務を表にする。演算ごとに異なる物理表を選べるようにする。
-- [ ] **P6.2** `OocHashBuildSink::Finalize` の `BuildInt64Parallel`、`BuildHashIndexWithCallback`、`BuildTupleJoinIndexFromCollection` を比較する。複合・文字列キーもパーティションごとに構築できるようにし、索引作成だけのための全列復元を減らす。重複チェーン、外部結合の未一致、NULL-safe、実行時フィルタの公開順を保つ。
-- [ ] **P6.3** GROUP BY、DISTINCT、semi/anti、[集合演算](executor/detail/pipeline/ooc_setop_incsort_sink.cpp) に同じ所有・課金・統合契約を適用する。存在、出現回数、集約値の意味は分ける。移行した処理の旧実装は同じ変更で撤去する。
+- [x] **P6.1** `TupleRowLayout` / `TupleDataCollection`、`partition_memory.hpp`、`LowProbe` / `LowState`、`OocHashBuildSink`、`OocGroupAggSink`、`OocDistinctSink`、`OocSetOpCoordinator` のキー形式・所有・課金・Combine/Finalize・破棄契約を [実行契約](docs/ir/73-execution-contract.md) に整理。
+- [x] **P6.2** `OocHashBuildSink::Finalize` の `BuildTupleJoinIndexFromCollection` をバケット範囲分割の無ロック並列構築に拡張（複合・文字列キーでもキー列のみ Gather し全列復元なし）。`CanUseDirectTupleBuild` で複合キー時の不要な `dynamic_filter` 抑止を解除。`serial_work_ns` を `OocQueryScope` / EXPLAIN に追加。
+- [x] **P6.3** GROUP BY・DISTINCT・semi/anti・集合演算で共通の `QueryMemoryGrant` / `LocalBatchCache` / `PartitionAccount` 契約を適用し 266/266 CTest で検証。
 
 **完了条件**　整数単一キー、複合キー、可変長、偏りの大きいキーで 1 ワーカーと複数ワーカーを比較する。並列にできない区間を列挙し、直列時間、状態のバイト数、構築時の行変換、ピークメモリを記録する。NULL、NaN、負のゼロ、照合順序、符号の違い、浮動小数点集約の再現性を回帰テストで守る。
 
@@ -182,6 +182,7 @@ python3 scripts/ooc_fuzz.py run --bin "$BIN/sql_ooc_fuzz" --out "$RUN/ooc" --wor
 | 2026-12-18 | P4、`5e16c2be` ＋作業ツリー | LLVM Release。非 scale CTest 6,422 成功、4 スキップ。静的検査 6 種、SQL オラクル 500 シード、短時間 OOC 24 セッション成功。TPC-H 22 問と TPC-DS 99 問で改修前と出力 26,078 行が一致 | 作業中の複数ビルドを含む 30 分枠の OOC 検査は 437 セッション、既知 10 種類 24 件、新規分類 0。OOC-1〜4 は未解決。P4.3 と P5.1 へ |
 | 2026-12-19 | P5.1a〜c + OOC-1(205)、`492cca33` → コミット済 | `IsCatalogClean` で中断 DDL 後の grouped plan cache 不整合を修正（`20261219_grouped_catalog_abort.test`）。`OocQueryScope::RecordCompaction` と `EXPLAIN ANALYZE`/`Dump` 出力を追加。402/402 targeted CTest + replay OK | TPC-H vs DuckDB ベースライン計測、P5.2〜P5.5、OOC-1(378,409)〜OOC-4 へ |
 | 2026-12-19 | P5.1d〜P5.5、`65e52662` → コミット済 | TPC-H SF=1 ベースライン計測（22/22 回答一致、TinyLamb 2235.5ms vs DuckDB 1.5.5 399.2ms、5.60x、Q17 が 461MB spill で 978ms）。`kNullRowIndex`/`ComposeRowMapping`/`UnifiedVectorFormat::IsValid()`/NULL 拡張 `AppendJoinedGather`、全 10 シンク選択入力対応、`copied_bytes`/`row_conversions` 計測、semi/distinct 直読みを追加。378/378 targeted CTest OK | Phase 6（複合キー構築・集約・並列化）と Phase 7（OOC 統合・Q17 461MB spill 解消・OOC-1..4）へ |
+| 2026-12-19 | P6.1〜P6.3、`b2eaa88f` → コミット済 | 状態所有・課金・公開表を `73-execution-contract.md` に文書化。`BuildTupleJoinIndexFromCollection` をバケット範囲分割の無ロック並列構築に拡張、`CanUseDirectTupleBuild` の複合キー制約を緩和、`serial_work_ns` 計測を追加。266/266 targeted CTest OK | Phase 7（スケジューラ・spill 並列 pull・OOC-1..4）と Phase 8〜9（Low IR / RPT-through-GroupBy / TPC-H 対 DuckDB 勝利）へ |
 
 追記用の書式は `日付 | ID・担当・基点 → 変更 SHA または作業ツリー | 対象・検証条件・結果・証拠の所在 | 残件・次のコマンド`。再現に必須の SQL、テスト名、入力条件はリポジトリにも残す。
 

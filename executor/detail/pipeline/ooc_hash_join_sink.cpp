@@ -544,7 +544,8 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
 constexpr uint32_t kTupleNil = std::numeric_limits<uint32_t>::max();
 
 void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
-                                       ooc::TupleDataCollection collection) {
+                                       ooc::TupleDataCollection collection,
+                                       size_t parallel_dop = 1) {
   const Spec& spec = jc.spec;
   const auto& bcols = BuildCols(spec);
   const auto& pcols = ProbeCols(spec);
@@ -552,6 +553,7 @@ void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
   if (bn == 0 || bn > std::numeric_limits<uint32_t>::max() - 1) {
     return;
   }
+  const auto t_start = std::chrono::steady_clock::now();
   std::vector<const uint8_t*> ptrs;
   collection.BuildRowIndex(&ptrs);
 
@@ -566,14 +568,99 @@ void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
   std::vector<uint16_t> salt(bn, 0);
   std::vector<size_t> bkey_cols(bcols.begin(), bcols.end());
   std::vector<size_t> pkey_cols(pcols.begin(), pcols.end());
+  std::vector<size_t> key_ordinals(bkey_cols.size());
+  std::iota(key_ordinals.begin(), key_ordinals.end(), size_t{0});
+
+  const size_t nblocks = collection.BlockCount();
+  const size_t workers = (bn >= 32768 && parallel_dop > 1 && nblocks > 1)
+                             ? std::min(parallel_dop, nblocks)
+                             : 1;
+  if (workers > 1) {
+    std::vector<size_t> block_bases(nblocks, 0);
+    for (size_t b = 1; b < nblocks; ++b) {
+      block_bases[b] = block_bases[b - 1] + collection.RowsInBlock(b - 1);
+    }
+    // Partition buckets into `nparts` disjoint power-of-two ranges so each
+    // partition's open-chaining heads[] are written without locks.
+    size_t nparts = 1;
+    while (nparts * 2 <= workers * 2 && nparts * 2 <= nbuckets) {
+      nparts <<= 1;
+    }
+    const size_t part_shift = std::countr_zero(nbuckets / nparts);
+    struct BucketEntry {
+      uint32_t bucket;
+      uint32_t rid;
+    };
+    std::vector<std::vector<std::vector<BucketEntry>>> staged(workers);
+    for (auto& ws : staged) {
+      ws.resize(nparts);
+    }
+    std::atomic<bool> any_null{false};
+    const Status hash_st = RunParallelTasks(workers, [&](size_t tid) {
+      const size_t b_lo = (nblocks * tid) / workers;
+      const size_t b_hi = (nblocks * (tid + 1)) / workers;
+      DataChunk blk;
+      std::vector<uint64_t> hashes;
+      std::vector<uint8_t> has_null;
+      auto& local_parts = staged[tid];
+      bool local_null = false;
+      for (size_t b = b_lo; b < b_hi; ++b) {
+        const size_t row_base = block_bases[b];
+        const size_t cnt = collection.RowsInBlock(b);
+        collection.GatherRowsToChunk(std::span(ptrs).subspan(row_base, cnt),
+                                     &blk, std::span(bkey_cols));
+        hashes.resize(cnt);
+        has_null.resize(cnt);
+        ooc::HashTupleKeys(blk, key_ordinals, hashes.data(), has_null.data());
+        for (size_t i = 0; i < cnt; ++i) {
+          if (has_null[i] != 0) {
+            local_null = true;
+            continue;
+          }
+          const uint32_t rid = static_cast<uint32_t>(row_base + i);
+          const uint64_t h = hashes[i];
+          salt[rid] = static_cast<uint16_t>(h >> 48);
+          const uint32_t bucket = static_cast<uint32_t>(h & mask);
+          local_parts[bucket >> part_shift].push_back({bucket, rid});
+        }
+      }
+      if (local_null) {
+        any_null.store(true, std::memory_order_relaxed);
+      }
+    });
+    if (hash_st.ok()) {
+      if (any_null.load(std::memory_order_relaxed)) {
+        jc.build_has_null_key = true;
+      }
+      const Status link_st = RunParallelTasks(nparts, [&](size_t p) {
+        for (size_t tid = 0; tid < workers; ++tid) {
+          for (const BucketEntry& e : staged[tid][p]) {
+            next[e.rid] = heads[e.bucket];
+            heads[e.bucket] = e.rid;
+          }
+        }
+      });
+      if (link_st.ok()) {
+        jc.build_tuples.emplace(std::move(collection));
+        jc.build_tuple_ptrs = std::move(ptrs);
+        jc.tuple_ht_heads = std::move(heads);
+        jc.tuple_ht_next = std::move(next);
+        jc.tuple_ht_salt = std::move(salt);
+        jc.tuple_build_keys = std::move(bkey_cols);
+        jc.tuple_probe_keys = std::move(pkey_cols);
+        jc.tuple_index_ready = true;
+        return;
+      }
+    }
+    heads.assign(nbuckets, kTupleNil);
+    next.assign(bn, kTupleNil);
+  }
 
   std::vector<uint64_t> hashes;
   std::vector<uint8_t> has_null;
-  std::vector<size_t> key_ordinals(bkey_cols.size());
-  std::iota(key_ordinals.begin(), key_ordinals.end(), size_t{0});
   size_t row_base = 0;
   DataChunk blk;
-  for (size_t b = 0; b < collection.BlockCount(); ++b) {
+  for (size_t b = 0; b < nblocks; ++b) {
     const size_t cnt = collection.RowsInBlock(b);
     collection.GatherRowsToChunk(std::span(ptrs).subspan(row_base, cnt), &blk,
                                  std::span(bkey_cols));
@@ -594,6 +681,11 @@ void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
     }
     row_base += cnt;
   }
+  const auto elapsed_ns = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - t_start)
+          .count());
+  OocQueryScope::RecordSerialWorkNs(elapsed_ns);
 
   jc.build_tuples.emplace(std::move(collection));
   jc.build_tuple_ptrs = std::move(ptrs);
@@ -1826,7 +1918,8 @@ bool CanUseColumnarBuild(const OocHashJoinContext& jc) noexcept;
 bool CanUseDirectTupleBuild(const OocHashJoinContext& jc) noexcept {
   const Spec& spec = jc.spec;
   if (jc.any_null_safe || jc.semi_intake_completed ||
-      spec.residual_predicate != nullptr || spec.dynamic_filter ||
+      spec.residual_predicate != nullptr ||
+      (spec.dynamic_filter && BuildCols(spec).size() == 1) ||
       CanUseColumnarBuild(jc)) {
     return false;
   }
@@ -4037,7 +4130,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
       !jc.build_tuples->Empty()) {
     ooc::TupleDataCollection merged = std::move(*jc.build_tuples);
     jc.build_tuples.reset();
-    BuildTupleJoinIndexFromCollection(jc, std::move(merged));
+    const size_t tuple_dop = (ctx != nullptr && ctx->permitted_dop > 1)
+                                 ? ParallelWorkerCount(ctx->permitted_dop)
+                                 : 1;
+    BuildTupleJoinIndexFromCollection(jc, std::move(merged), tuple_dop);
     if (jc.tuple_index_ready) {
       jc.finalized = true;
       if (KeepBuildUnmatched(spec)) {

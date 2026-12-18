@@ -139,6 +139,14 @@ PipelineIR %3 call=%21 stages=2 captures=1
 
 PartitionState は常駐、分割済み、再読み込み中の三状態を持つ。Hash Join は入力を保持しながらワーカーの結合表をバケットへ転送する。書き込みが成功してから所有権を移す。Group Agg と Hash Join は再読み込みに同じ Reload を使い、失敗時は未確定の状態を破棄する。集約のキー単位のマージと結合の照合済みビットは各演算子に属する。双方のディスク上のレコード形式には互換性を要求しない。
 
+| 演算・状態 | キー形式・ハッシュ | 所有・課金 | Combine / Finalize と公開 | 破棄 |
+|---|---|---|---|---|
+| `OocHashBuildSink`（整数単一キー） | `KeyMode::kInt64` + `LowProbe` / `BuildInt64Parallel` | ワーカー別 `DataChunk` / `PartitionAccount` + `QueryMemoryGrant` | バケット範囲分割の無ロック並列構築、動的フィルタ公開後に `finalized=true` | `OocHashJoinContext` 終了時または spill 移行時 |
+| `OocHashBuildSink`（複合・文字列キー） | `TupleDataCollection` + `ooc::HashTupleKeys`（16-bit salt） | ワーカー別 `TupleDataCollection` + `PartitionAccount` | `BuildTupleJoinIndexFromCollection` でキー列のみ並列ハッシュ・分割バケット鎖構築（全列復元なし） | `build_tuples` / `build_tuple_ptrs` 解放時 |
+| `OocGroupAggSink` | 固定幅 `LowState`（≤16列）/ `TupleRowLayout` / 汎用 `Row` | ワーカー別ハッシュ表 + `PartitionAccount` + `QueryMemoryGrant` | グループ ID 解決と状態更新を分離、並列 `Combine` 後に `Finalize` で公開 | `workers_` クリア・spill 退避時 |
+| `OocDistinctSink` | `DistinctFlatIndex` + 予算上限付き int64 前段フィルタ / `RecursivePartitioner` | ワーカー別 `LocalBatchCache` | ワーカー別一意行統合またはパーティション葉セット公開 | `Finalize` の `workers_.clear()` 時 |
+| `OocSetOpCoordinator` | 照合順序対応キー + 出現回数（ALL）/ 存在（DISTINCT） | `OocSetOpCoordinator` + `LocalBatchCache` | 全入力消費後に `Finalize` で出力ソース公開 | 出力ソース完了・破棄時 |
+
 ## タスク
 
 `PipelineGraph::WaveEnd` は完了済みステージが先頭から連続することを利用する。`ready_after` は必要な完了済みステージ数を表す。未指定なら直列境界、0 なら先行条件なしとする。直接接続した実行時フィルタや転送フィルタの生成元が複数あるときは最大のステージ番号に 1 を足す。EXPLAIN の `after` は生成元の番号を表示する。開始前に `Verify` が遅延入力の生成元と公開順を検査する。実行時依存を持つソースなど、引き続き単独で実行するステージもある。

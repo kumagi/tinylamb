@@ -201,6 +201,7 @@ OocTelemetrySnapshot OocQueryMetrics::Snapshot() const noexcept {
           .compacted_bytes = compacted_bytes.load(kAcq),
           .copied_bytes = copied_bytes.load(kAcq),
           .row_conversions = row_conversions.load(kAcq),
+          .serial_work_ns = serial_work_ns.load(kAcq),
           .op_peak_bytes = op_peak_bytes.load(kAcq),
           .spill_bytes = spill_bytes.load(kAcq),
           .spill_ops = spill_ops.load(kAcq),
@@ -236,6 +237,15 @@ void OocQueryScope::RecordRowConversion(size_t rows) noexcept {
   }
   ForEachQuery([&](OocQueryMetrics& metrics) {
     metrics.row_conversions.fetch_add(rows, kRlx);
+  });
+}
+
+void OocQueryScope::RecordSerialWorkNs(uint64_t ns) noexcept {
+  if (ns == 0 || tl_ooc_query_scope == nullptr) {
+    return;
+  }
+  ForEachQuery([&](OocQueryMetrics& metrics) {
+    metrics.serial_work_ns.fetch_add(ns, kRlx);
   });
 }
 
