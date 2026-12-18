@@ -17,6 +17,7 @@
 
 #include "common/container_util.hpp"
 #include "common/log_message.hpp"
+#include "common/memory_budget.hpp"
 #include "common/value_type.hpp"
 #include "expression/selection_vector.hpp"
 #include "expression/zone_map.hpp"
@@ -1713,6 +1714,9 @@ void DataChunk::MaterializeSelection(DataChunk* scratch) {
         remapped.push_back(PositionAtPhysical(idx));
       }
       positions_.swap(remapped);
+      if (sel_count)
+        OocQueryScope::RecordCompaction(
+            sel_count, positions_.size() * sizeof(RowPosition));
     }
     size_ = sel_count;
     clear_sel();
@@ -1772,6 +1776,11 @@ void DataChunk::MaterializeSelection(DataChunk* scratch) {
   dst->rebind_on_first_row_ = false;
 
   dst->AppendGatherPhysical(*this, selection_.data(), sel_count);
+  if (OocQueryScope::CurrentScope()) {
+    size_t bytes = dst->positions_.size() * sizeof(RowPosition);
+    for (const auto& col : dst->columns_) bytes += col.BufferBytes();
+    OocQueryScope::RecordCompaction(sel_count, bytes);
+  }
   dst->schema_fixed_ = schema_fixed_;
   dst->rebind_on_first_row_ = rebind_on_first_row_;
   std::swap(*this, *dst);

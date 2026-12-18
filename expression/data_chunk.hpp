@@ -257,6 +257,15 @@ class ColumnVector {
   // Initializes this column as an O(1) constant vector repeating `value`
   // `count` times without allocating per-row buffers.
   void SetConstant(const Value& value, size_t count);
+  // Occupied vector slots, excluding capacity, backing arenas and indirect
+  // payloads. Reading this must never flatten a constant or dictionary.
+  [[nodiscard]] size_t BufferBytes() const noexcept {
+    return integers_.size() * sizeof(int64_t) +
+           doubles_.size() * sizeof(double) +
+           string_slices_.size() * sizeof(StringSlice) + dict_codes_.size() +
+           nested_.size() * sizeof(Value) +
+           null_bitmap_.size() * sizeof(uint64_t);
+  }
   [[nodiscard]] bool IsConstant() const noexcept { return is_constant_; }
   void MaterializeConstant() const;
   [[nodiscard]] UnifiedVectorFormat ToUnifiedFormat(

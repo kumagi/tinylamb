@@ -46,6 +46,9 @@ using ReclaimCallback = std::function<size_t(size_t target_bytes)>;
 using ReleaseNotifyCallback = std::function<void()>;
 
 struct OocTelemetrySnapshot {
+  uint64_t selection_compactions{0};
+  uint64_t compacted_rows{0};
+  uint64_t compacted_bytes{0};
   size_t op_peak_bytes{0};
   uint64_t spill_bytes{0};
   uint64_t spill_ops{0};
@@ -56,6 +59,9 @@ struct OocTelemetrySnapshot {
 };
 
 struct OocQueryMetrics {
+  std::atomic<uint64_t> selection_compactions{0};
+  std::atomic<uint64_t> compacted_rows{0};
+  std::atomic<uint64_t> compacted_bytes{0};
   alignas(64) std::atomic<size_t> op_peak_bytes{0};
   alignas(64) std::atomic<uint64_t> spill_bytes{0};
   std::atomic<uint64_t> spill_ops{0};
@@ -80,6 +86,9 @@ class OocQueryScope {
   OocQueryScope(OocQueryScope&&) = delete;
   OocQueryScope& operator=(OocQueryScope&&) = delete;
   ~OocQueryScope();
+
+  // One update per compacted batch, including enclosing query frames.
+  static void RecordCompaction(size_t rows, size_t bytes) noexcept;
 
   [[nodiscard]] static OocQueryMetrics* Current() noexcept;
   [[nodiscard]] static OocQueryScope* CurrentScope() noexcept;

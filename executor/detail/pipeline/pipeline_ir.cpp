@@ -1740,6 +1740,13 @@ bool PipelineExecutor::AttachCompositeRuntimeFilter(
                                   group, columns, types, case_insensitive);
 }
 
+static void ExplainCompaction(std::ostream& out,
+                              const OocTelemetrySnapshot& m) {
+  out << " selection_compactions=" << m.selection_compactions
+      << " compacted_rows=" << m.compacted_rows
+      << " compacted_bytes=" << m.compacted_bytes << "B";
+}
+
 std::string PipelineExecutor::ExplainPipeline() const {
   EnsureStageDescriptions();
   const PipelineExecutionMetrics m = Metrics();
@@ -1754,6 +1761,7 @@ std::string PipelineExecutor::ExplainPipeline() const {
       << " llvm_stages=" << m.native_stages
       << " interpreted_stages=" << m.interpreted_stages
       << " legacy_source_ms=" << m.legacy_source_ms;
+  ExplainCompaction(oss, m.ooc);
   return oss.str();
 }
 
@@ -1841,6 +1849,7 @@ void PipelineExecutor::Dump(std::ostream& output, int indent) const {
          << " llvm_stages=" << m.native_stages
          << " interpreted_stages=" << m.interpreted_stages
          << " legacy_source_ms=" << m.legacy_source_ms;
+  ExplainCompaction(output, m.ooc);
   if (m.subquery_cache_hits > 0) {
     output << " correlated_result_cache_hits=" << m.subquery_cache_hits;
   }

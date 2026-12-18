@@ -1,35 +1,192 @@
-# tinylamb の未決事項と判断材料
+# TinyLamb 実行基盤ロードマップ
 
-2026-12-14 時点（`roadmap-p0-p3` / `phase3-complete` `a7d53cc0` 以降）における未解決の設計判断・構造課題・横断負債の整理。2026-12-07 時点（`master` `61f3ddfd`）の旧 Tracker 票のうち、Phase 0〜3 で修正・収束済みの項目は末尾に記録して整理した。
+更新日 2026-12-19 ｜ 基点 `master` の `492cca33`
 
-**優先して決めたい軸は 3 つ**: (1) オンディスク互換性と ADR 不変条件の厳守範囲、(2) BYTES・STRUCT・NUMERIC・collation の全レイヤ一貫性、(3) 3 系統実行スタック／3 系統オプティマイザの統合と並列 OOC の仕上げ順。
+**次の作業は P5.2（列ビューと行対応の統一）と P5.3〜P5.5、並行して TPC-H vs DuckDB ベースライン計測と OOC-1..4 検証。** P5.1a〜c で `DataChunk::MaterializeSelection` の実体化回数・行数・バイト数を EXPLAIN ANALYZE と Dump に通した。
 
-## 判断・方針整理が必要な項目
+狙いは、特定の SQL、ベンチマーク、主キーや一意性の仮定に依存せず、幅の広い入力、重複の多い結合、複数ワーカー、メモリ不足でも余分な仕事を減らすこと。**Phase 7 完了時に Quixote と実行構造を比較する。** 速度の同等性は別途測定する。Phase 8・9 はその後も継続する。
 
-| 項目 / 票 | 現状 | 決めること・確認方法 |
-| --- | --- | --- |
-| `#15057` JSON と不正 UTF-8 | `ToJsonText` の VARCHAR/BYTES 境界と不正 UTF-8 検証の厳格化。 | STRING と BYTES の識別境界、不正 UTF-8 を拒否する位置を決め、GoogleSQL とリテラル・列・`FROM_HEX` 一致を確認する。 |
-| `#9238` spill 行のデコード | `type/row_block_codec.cpp` の初期 reserve 上限は 4,096 済み。 | 巨大 payload 展開に予算課金（`ProcessMemoryBudget`）を課すかを決め、破損入力と予算超過の `Status` 分離を確認する。 |
-| `#15392` Lean 監査・TCB 整理 | `CheckProofs.lean` は `TinylambOpt` + `flock` を監査（`check_unimported_proofs.py` 導入済）。一方 `ResearchProofs/` の肥大化・`native_decide` が残存。 | 未接続モデルと本番 C++ の検証接続方針、`native_decide` / `maxHeartbeats 0` の許容上限を決める。 |
-| `EvictedPageTable` Stage 2（`#38637` 残余） | `checkpoint_disk_fixups` の `SpillStore` 退避は完了済み。一方 `EvictedPageTable` 自体は `std::map` で ADR-0009 Stage 2（外部化）が未実装。 | 1 TiB 級の常駐メモリ上限に備え Stage 2 を実装するか、ADR-0009 の対象範囲を改定するかを決める。 |
-| ADR-0004 / 0005 / 0007 残余 | シンク無し 0 B 付与・`kSpillableQuery` 登録・`ProcessMemoryBudget::ResolveTempDirectory()` 委譲は完了。一方 `Sink::MinWorkerBudgetBytes()` と 1 セグメント/ページ `'TUPO'`・圧縮 ADR 整理が残存。 | `plan/*_plan.hpp` の固定 64 MiB 定数撤廃と、チャンク圧縮（`chunk_codec.cpp`）の ADR 整備を行う。 |
-| `#38569` 一時表予約 prefix | 一時表キャッシュ分離（`SQL-001`）とセッション管理（`TXN-004`）は整備途上。 | DDL での予約済み temp prefix 拒否とキャッシュ消去キー統一を確認する。 |
-| `#38623` クエリキャンセル伝播 | `SRV-002` で `committed && cancelled` 誤応答は抑止済みだが、1 ms タイムアウト流用と一部葉・OOC ループの `CheckCancelled` 漏れが残存。 | 直接キャンセルフラグの伝播へ置換し、全葉・OOC ループに展開する。 |
+## 進捗と更新方法
 
-## 残存する性能・構造課題
+| Phase | 状態 | 到達点 | 次の判断 |
+|---|---|---|---|
+| 1 | 完了 | SQL の実行入口を統一 | 別経路の再導入を防ぐ |
+| 2 | 実装済 | 独立した High IR、必要列と最終使用の解析 | 新しい演算・辺にも解析を適用する |
+| 3 | 実装済 | 部分問い合わせを同じ HighProgram に配置 | 呼び出し結果の行変換は P5.5 |
+| 4 | 完了 | Pipeline IR の呼び出しと反復、実行状態の分離 | `492cca33` に収録 |
+| 5 | 進行中 | 列、選択、結合結果、所有権を統一 | P5.1 → P5.2 → P5.3〜5.5 |
+| 6 | 未着手 | パーティションごとの状態管理を共通化 | P5.2 の所有権と P5.4 の行 ID を使う |
+| 7 | 未着手 | スケジューラと spill を統合 | P6 の公開単位を使って再開する |
+| 8 | 部分実装 | Low IR でデータ処理を表現 | P5・6 の物理形式と実測に基づき拡張 |
+| 9 | 部分実装 | 統計と実行時情報で物理方式を選択 | P5〜7 の計測をコストに反映 |
 
-| 項目 | 内容・次の一手 |
-| --- | --- |
-| 3 系統オプティマイザ統合（`OPT-01`, `OPT-03`） | `query/*_rewrites.cpp` / `plan/` Cascades / `executor/detail/{build_input,planning_heuristics}` の 3 分割と `HashJoin` 構築側判定の統合。`multi_relation && has_aggregate` の Cascades バイパス縮小と `ProductPlan::BuildLeft()` 共通化を進める。 |
-| 3 系統実行スタック・二重演算子整理 | Legacy Volcano / `relational*.cpp` / Pipeline (`executor/detail/pipeline/`) の統合推進、`typed_stream_aggregate*.cpp` と `window_eval*.cpp` の重複集約・コード予算超過抑制、`MaterializeRelation` の不要コピー削減（`#38374`, `#38376`）。 |
-| `#38382` BandJoin / Cross / BNL | `OocCrossJoinProbeSource` の真の BNLJ 化と `BandJoin` 右側保持範囲の整理。 |
-| `#38401` スキャン列刈り込み既定 ON | `TINYLAMB_SCAN_PROJECTION` 既定 OFF の原因となった回帰（TPC-H Q19 等）を切り分け、既定 ON 条件を確定する。 |
-| 並列 OOC・コールド I/O・ファザー基盤 | 残りシンクの並列 `Combine()`/`Finalize()`・並列プル対応、32+ コア/マルチスレッド並行 DB ファザー追加、`BenchmarkHistory.md` への SF=100 最新実測反映（[既存の測定記録](benchmark/comparison/reports/sf100/measurements.jsonl)）。 |
+- 各作業の ID は固定する。着手時に該当行を `[ ]` のまま「進行中」にし、担当、ブランチまたは作業ツリー、基点 SHA を追記する。競合する作業があれば先に差分を確認する。
+- 実装と対象テストが揃ったら `[x]` にし、末尾の作業記録に変更、検証、残件を残す。未コミットかどうかは別に示す。着手不能なら「保留」と理由・再開条件を書く。フェーズの完了条件を満たした時だけ表を更新する。
+- 作業を終えるときは冒頭の「次に着手」と記録を更新する。仕様変更は同じ変更内で [実行契約](docs/ir/73-execution-contract.md) などの規範文書にも反映する。
+- ルートの [AGENTS.md](AGENTS.md)、存在する場合は `AGENTS.local.md`、編集先の各 `AGENTS.md` を先に読む。現在の実装と実行契約を確認する。[Quixote 比較メモ](docs/review/quixote_execution_architecture.md) と [Pipeline IR の設計履歴](docs/ir/70-pipeline-ir-v0.1.md) は旧実装についての記述を含む。
 
-## 2026-12-07 時点からの完了・収束済み項目
+## 再開時の確認
 
-Phase 0〜3（`f9fa74e2`..`a7d53cc0`）までに以下は実装・修正済み（一部ハードニングは継続タスクへ移行）：
-- オンディスク安全化・TLCS: `#38518`（旧チェックポイント明示拒否）、`#38769`（stub 化済み `.tlcs` 保護と fail-closed）、`#38637` 前半（`checkpoint_disk_fixups` の `SpillStore` 退避）、`#38542`–`#38545`（TLCS 高速経路端ケース）。
-- 型・SQL 意味論・準拠: `#34028`（STRUCT 内 ARRAY 型保持）、`#37674`（analytic compliance 有効化）、`#38502`/`#38503`/`#38547`/`#38583`/`#38584`（BYTES 一貫性）、`#38616`/`#38659`/`#38675`（set-op/agg/WITH TIES 修正）、`#38431`/`#38581`/`#38632`（`GROUPS`・`SGROUP/EGROUP`・DOUBLE 結合順）。
-- セッション・DML・サーバ・EXPLAIN: `#38592`（部分書込み時 `MarkFailed`）、`#38506`（一時表プランキャッシュ分離）、`#38536`/`#38586`/`#38589`/`#38771`（PGWire Parse/Describe・pre-auth・起動 GUC・CLI EOF exit 1）、`#38617`/`#38619`/`#38620`（EXPLAIN 時間計測分離・パイプライン低下表示）。
-- 並列実行・JIT・CI・テスト: `#1847`（`effective_dop` 配線）、`#38352`/`#38389`/`#38390`（`JitBranchlessProgram`・`JitStageProgram`・`OocFusedHashProbeAggSink`）、`#38740`/`#38750`/`#38499`/`#38603`（ベンチマーク照合・指紋）、`#38500`/`#38562`/`#38612`/`#38613`/`#38651`/`#38783`/`#38784`/`#38790`/`#38754`（ファザー・Lean `flock` 監査・distcomp）、`#4294`（TPC-DS 日付検証）。
+```bash
+git status --short --branch
+git log -4 --oneline
+git diff --stat -- executor expression query docs/ir
+git ls-files --others --exclude-standard -- executor expression query docs/ir
+rg -n 'PipelineCall|PipelineLoop|PipelineStageState|CompileRegionControl' executor/detail/pipeline
+rg -n 'LowerCalls|LowerIndexFallback|BindCommandInput' executor/pipeline_lowering.cpp
+```
+
+- Phase 4 は `492cca33`。別の作業ツリーでは [pipeline_state.hpp](executor/detail/pipeline/pipeline_state.hpp) と回帰テストの有無を確認する。
+- 既存の `benchmark/comparison/` の ADBC 関連変更は別作業。混ぜてステージしない。成果物の保管場所と作業ツリーを区別する。この環境では `/mnt/sandbox` のマウント不成立を確認した。使用前に `mountpoint /mnt/sandbox` と `findmnt -T /mnt/sandbox` を確認し、過去の一時ディレクトリが残っていることを前提にしない。
+- 経路は **SQL → High IR → Pipeline IR → Low IR → LLVM または既存の実行バックエンド**。演算子の組み合わせを検出する融合、別の実行器、既定 OFF の試作を追加しない。DDL・DML の効果、MVCC、メモリ管理、退避などは C++ が担う。LLVM ステージ数だけではデータ処理のコンパイル範囲は分からない。
+
+## Phase 1〜4　維持する契約
+
+- [x] **P1.1** [SQL 入口](query/sql_engine.cpp) と [Plan の実行入口](executor/relational_factory.cpp) を既存の lowering に集約。SQL の互換機能を増やす場合も同じ経路を使う。書き込みは再オープンや失敗時のリプレイで二重適用しない。
+- [x] **P2.1** [High IR への変換](executor/high_ir.cpp) と [HighProgram](executor/detail/high_program.cpp) で命令、入力辺、必要列、最終使用、共有生成元を表現。共有元の要求は全消費者の和集合とし、辺ごとの列配置を保つ。物理プランを破棄した後も実行できる。
+- [x] **P3.1** `BindRegions` と `AppendRegion` で相関、スカラー副問い合わせ、APPLY、再帰の各項を同一命令空間に配置。小規模 CTE やスカラー副問い合わせを準備時に実行しない。未評価の CASE 分岐のエラー、別名の遮蔽、揮発性、NULL を保つ。入力スキーマが遅れて判明する文では `BindCommandInput` で同じプログラムに接続する。
+- [x] **P4.1** [LowerCalls](executor/pipeline_lowering.cpp) が [PipelineCall](executor/detail/pipeline/pipeline_ir.hpp) と [PipelineLoop](executor/detail/pipeline/ooc_sinks.hpp) の参照先を確定。反復項へは前回の差分を直接渡す。相関行・反復ごとに High IR を再走査してステージを作らない。索引が古い場合の順序復元も事前に構築する。
+- [x] **P4.2** [PipelineStatePlan](executor/detail/pipeline/pipeline_state.hpp) がスロットを割り当て、[Activate](executor/detail/pipeline/pipeline_ir.cpp) が呼び出しごとに引数、カーソル、シンクなどを束縛。ステージ構成と反復用 LowControl は共有する。公開済み CTE は直接読まない中間スコープにも引き継ぐ。実行フレーム、集約状態、spill ファイルは呼び出し間で混用しない。
+- [x] **P4.3** `492cca33` で実装・ヘッダ・仕様・テストの収録を確認。 別ブランチで作業する場合は特に新規ヘッダの収録を確認する。
+
+**維持テスト**　[high_ir_test.cpp](executor/high_ir_test.cpp) の `CorrelatedRegionRetainsOnlyCapturedColumnsAfterBinding` と `RecursiveStepReusesCompiledStagesWithIndependentDeltaReaders`、[sql_engine_extra_test.cpp](query/sql_engine_extra_test.cpp) の `SubqueryRegionsUseOneInstructionSpace`、`RecursiveInsertRebasesFeedbackWithItsCommand`、`CallsReusePublishedVolatileCteRows` を実行する。EXPLAIN では HighIR の命令番号と PipelineIR の `call`、`anchor`、`step`、`feedback` の対応を確認する。番号自体は固定しない。
+
+## Phase 5　列と行の対応を消費側まで保つ
+
+**現状**　[RowMapping と JoinMatches](expression/selection_vector.hpp)、[UnifiedVectorFormat と DataChunk](expression/data_chunk.hpp)、`BindInputColumns`、`BindOutputColumns` は存在する。辞書列、定数列、選択、左右の行番号を扱える。現状でも [BatchFrame](executor/detail/pipeline/pipeline_ir.cpp) は密な入力が必要な境界で選択を詰め直し、[結合](executor/detail/pipeline/ooc_hash_join_sink.cpp) は一致後に Gather や Row 変換を行う。既存の部品を拡張し、同じ役割の型を並立させない。
+
+### P5.1　最初の変更で計測を通す
+
+- [x] **P5.1a** `DataChunk::MaterializeSelection` の有効な選択を実際に詰めた回数、対象行数、出力バイト数を `ColumnVector::BufferBytes()` 経由で計測。何もしない呼び出しは除外し、式層から executor 層を include しない。
+- [x] **P5.1b** `OocQueryScope::RecordCompaction`、`OocQueryMetrics`、`PipelineExecutionMetrics`、`PipelineExecutor::ExplainPipeline`、`Dump` を配線。並列ワーカー・ネストしたフレームで各アクティブスコープに一度だけ加算し、次の文への持ち越しを防ぐ。
+- [x] **P5.1c** `DataChunkTest.CompactionCountsOnlyWrittenSelections`、`DataChunkTest.WorkerCompactionsReachEachActiveScopeOnce`、`PipelineP3aTest.FilterProjectLimitAndMetricsWorkEndToEnd` で選択なし・連続範囲・疎な選択・空・並列・EXPLAIN/Dump 反映を検証。
+- [ ] **P5.1d** 下表の残りを担当フェーズで追加する。計測箇所・単位・分母・集計範囲を仕様化し、未計測をゼロと表示しない。バイト数は論理 payload と実割り当てを区別する。同じ操作を呼び出し元と下位関数の両方で加算しない。
+
+| 提案する指標 | 数えるもの | 主な確認先 |
+|---|---|---|
+| `selection_compactions` | 行の選択を詰め直した回数 | P5、DataChunk |
+| `materialized_bytes` | 参照から新しく実体化した値・有効性のバイト数 | P5、出力境界 |
+| `copied_bytes` | 実際に複製したバッファのバイト数。実体化と重なり得る | P5、Gather・コピー |
+| `decoded_bytes` | 圧縮表現から展開して書いたバイト数 | P5、スキャン・デコード |
+| `row_conversions` | 列形式から汎用 Row に変換した行数 | P5、結合・副問い合わせ・退避 |
+| `serial_work_ns` | 定義した直列区間の処理時間 | P6、索引構築・統合 |
+| `barrier_wait_ns` | ワーカー別の同期待ち時間の合計。壁時計時間とは分ける | P7、公開・待機 |
+| `spill_repartition_bytes` | 初回退避後に再分割で書き直したバイト数 | P7、再分割 |
+
+### 最初の動作確認に使う SQL
+
+空のテスト DB で実行する。重複キー、左右の NULL、外部結合の不一致、集約に不要な列を同時に含む。まず EXPLAIN ANALYZE を外して結果を照合し、次に付けて必要列と実体化の位置を追う。
+
+```sql
+CREATE TABLE facts (k INT64, v INT64, unused STRING(MAX));
+CREATE TABLE labels (k INT64, label STRING(MAX));
+INSERT INTO facts VALUES (1, 10, 'a'), (1, 20, 'b'), (2, NULL, 'c'),
+                         (3, 30, 'd'), (NULL, 40, 'e');
+INSERT INTO labels VALUES (1, 'A'), (1, 'B'), (2, 'C'), (NULL, 'D');
+EXPLAIN ANALYZE
+SELECT l.label, COUNT(*) AS n, SUM(f.v) AS total
+FROM facts f LEFT JOIN labels l ON f.k = l.k
+WHERE f.v >= 20 OR f.v IS NULL
+GROUP BY l.label ORDER BY l.label NULLS LAST;
+```
+
+期待値は順に `('A',1,20)`、`('B',1,20)`、`('C',1,NULL)`、`(NULL,2,70)`。不要列の幅だけを増やした場合と、射影にその列を追加した場合を別々に調べる。小入力では物理方式が変わり得るので、特定の演算子名やコピー回数をこの SQL の正解条件にしない。計測値の厳密な検査は P5.1c で行う。
+
+### P5.2〜P5.5　表現と寿命の変更
+
+- [ ] **P5.2** 列ビューに物理形式、行対応、NULL、有効期間、メモリ課金先を結びつける。選択を適用する前後の座標を明示し、範囲・疎な行番号・重複・並べ替えを合成できるようにする。選択の二重適用、辞書の異なる列の混同、借用元の Reset 後の参照を防ぐ。ページラッチを越えて裸ポインタを保持しない。
+- [ ] **P5.3** スキャン → 絞り込み → 射影で行対応を保つ。フィルタ用の列と通過後に必要な列を分け、High IR の最終使用で不要な保持元を解放する。[pipeline_ops.cpp](executor/detail/pipeline/pipeline_ops.cpp) の `FilterOp`、`ProjectOp` と `BatchFrame::Transform`、`Publish` の契約を一緒に確認する。
+- [ ] **P5.4** 結合出力の各列が左右どちらの入力と行番号を参照するかを保持する。外部結合の不一致は NULL 拡張し、重複一致や入力の選択と一度だけ合成する。キー、残余述語、出力、行位置の必要範囲を区別する。常駐時と spill 再読込時で列順・多重度を一致させる。
+- [ ] **P5.5** [集約](executor/detail/pipeline/ooc_group_agg_sink.cpp) はグループ ID の解決と状態更新を分け、選択・辞書・行対応を直接読む。副問い合わせは `PipelineCalls::Entry::Invoke` の `RowAt` → `Relation::AddRow` を追い、戻り値の所有権と spill 契約を保ったまま不要な変換を減らす。スカラーの 0 行・複数行、EXISTS、IN、ANY/ALL、ARRAY の意味を守る。
+
+**実体化の判断**　外部出力、退避、所有期間の終了、密な列が必要な消費側では必要列のみを詰める。間接参照の深さや少数行のために保持する元バッファの大きさも計測する。閾値は測定後に決める。
+
+**完了条件**　狭い列と広い列、選択率の高低、重複・不一致のある結合、集約、相関、強制退避で結果を照合する。借用と実体化の理由を説明でき、対象の中間コピー・行変換が減り、保持によるピーク RSS や spill の悪化がないかを数値で判断できる。既存の `MatchesComposeLogicalSelectionsOnBothSides` と `JoinedGatherMapsBothSidesAndKeepsPositions` に寿命・NULL 拡張のケースを加える。
+
+## Phase 6　パーティション単位の状態管理
+
+- [ ] **P6.1** [TupleRowLayout / TupleDataCollection](executor/detail/ooc/tuple_row_layout.hpp)、[partition_memory.hpp](executor/detail/ooc/partition_memory.hpp)、[LowProbe / LowState](expression/state_ir.hpp) を棚卸しする。キー形式、等価性、ハッシュ、保持列、所有ワーカー、課金、統合、公開、破棄の責務を表にする。演算ごとに異なる物理表を選べるようにする。
+- [ ] **P6.2** `OocHashBuildSink::Finalize` の `BuildInt64Parallel`、`BuildHashIndexWithCallback`、`BuildTupleJoinIndexFromCollection` を比較する。複合・文字列キーもパーティションごとに構築できるようにし、索引作成だけのための全列復元を減らす。重複チェーン、外部結合の未一致、NULL-safe、実行時フィルタの公開順を保つ。
+- [ ] **P6.3** GROUP BY、DISTINCT、semi/anti、[集合演算](executor/detail/pipeline/ooc_setop_incsort_sink.cpp) に同じ所有・課金・統合契約を適用する。存在、出現回数、集約値の意味は分ける。移行した処理の旧実装は同じ変更で撤去する。
+
+**完了条件**　整数単一キー、複合キー、可変長、偏りの大きいキーで 1 ワーカーと複数ワーカーを比較する。並列にできない区間を列挙し、直列時間、状態のバイト数、構築時の行変換、ピークメモリを記録する。NULL、NaN、負のゼロ、照合順序、符号の違い、浮動小数点集約の再現性を回帰テストで守る。
+
+## Phase 7　スケジューラと OOC の統合
+
+- [ ] **P7.1** `RequirePublication`、`Verify`、`WaveEnd`、`BeginWave`、`RunStageTasks` を追い、パーティションごとの入力完了と公開条件を表現する。入力がまだ到着し得る区画は公開しない。全体確定が必要な順序・集約・外部結合の境界を区別する。
+- [ ] **P7.2** [RecursivePartitioner](executor/detail/ooc/recursive_partitioner.hpp)、[SpillableStore](executor/detail/ooc/spillable_store.hpp) を使い、処理済み範囲、未消費入力、再開位置、所有権を保持する。退避、再読込、偏りによる再分割、キャンセル、I/O 失敗の遷移で欠落・重複・二重解放を防ぐ。
+- [ ] **P7.3** `OocAdaptiveHashProbeSource::SupportsParallelPull` が spill 時に並列 pull を止める条件を分解する。公開済みの独立区画だけを既存ワーカー基盤に渡す。付与メモリ、同時に開くファイル数、期限、失敗伝播を守る。並列化できない理由も記録する。
+- [ ] **P7.4** 下記の OOC 課題を再検証し、未解決の正しさの問題を残したまま性能比較を合格扱いしない。[ADR-0004](docs/adr/0004-query-memory-grants.md)、[ADR-0006](docs/adr/0006-ooc-parts-on-new-sinks-only.md)、[ADR-0012](docs/adr/0012-memory-limit-error-code.md) を確認する。
+
+**完了条件**　常駐・低予算・強制退避の結果一致、並列ワーカーの有効利用、公開前読み出しの拒否、再開時の正確な一度だけの処理、エラー後の資源返却を示す。待機時間と再分割バイトを比較し、Quixote 比較の測定条件を記録する。
+
+## Phase 8〜9　データ処理命令と物理方式の選択
+
+- [x] **P8.1** [LowControl](expression/control_ir.hpp) の制御フロー、LowState、LowProbe、[LLVM ORC](expression/jit.cpp) の生成基盤がある。制御ブロックから C++ の関数表を呼ぶ区間が残る。
+- [ ] **P8.2** P5 の計測で変換が多い区間から、列ロード、デコード、有効性、比較、選択、ハッシュ、検索、Gather、状態更新、出力の意味を既存 Low IR に追加する。式の評価順、短絡、オーバーフロー、エラー抑制を AST と照合する。LLVM 有無で結果を揃え、コンパイル時間、コード再利用、カーネル内の処理量を測る。
+- [x] **P9.1** [表統計](table/table_statistics.hpp)、[出力統計](plan/output_statistics.hpp)、[物理演算の選択](plan/implementation_rules.cpp) と [プランキャッシュ](query/plan_cache.hpp) がある。
+- [ ] **P9.2** 推定と実測の行数、列幅、選択率、キーの偏り、コピー・退避コストを対応づける。結合の構築側、分割数、実体化位置、並列度を同じ尺度で比較する。観測された順序を無条件に再利用しない。統計更新、スナップショット、`LayoutGeneration` 変更、キャッシュ再実行を検証する。
+
+**完了条件**　P8 は LLVM と参照経路の意味一致と、対象区間のデータ処理が実際に生成コードへ移った証拠を残す。P9 は統計の欠落・陳腐化・偏りのある入力でも正しい結果を保ち、方式の選択理由と推定誤差を説明できるようにする。
+
+## 正しさの追跡　フェーズをまたぐ未解決事項
+
+下記は 2026-12-18 の検出例。seed は探索の手掛かりで、同じ操作列を保証しない。操作列が手元になければ再生成し、失敗を再確認してから [OOC ファズ手順](docs/ooc_fuzzing.md) に従って縮小・回帰テスト化する。既知の問題も未解決として扱う。
+
+| ID | 優先度 | 症状と再現の手掛かり | 次の作業 |
+|---|---|---|---|
+| OOC-1 | 最優先 | クラッシュ後の COUNT / SUM 不一致（378、409）。以前の検査で集約結果の欠落（205） | 同じ操作列を変更前後で再生し、復旧直後の素の行集合と集約を別々に照合。WAL・MVCC・集約のどこで差が生じたかを記録 |
+| OOC-2 | 高 | 削除済み一時ファイルの FD が残る（28、254） | 終了・例外・早期終了でカーソル、grant、spill 所有者の解放順を確認 |
+| OOC-3 | 高 | 更新・走査・commit・abort・問い合わせのタイムアウト（47、89、111、346、351、418） | 進捗、ロック待ち、再分割、期限の伝播を記録。遅い処理と停止を区別 |
+| OOC-4 | 要分類 | TLCS 変換の未対応入力（60）、一時領域上限で PreCommit が失敗（126） | 未対応条件と資源上限の仕様、返却 Status、失敗後の整合性、オラクルの期待を切り分ける |
+
+## 検証と引き継ぎ
+
+ビルドディレクトリは環境に合わせる。以下はリポジトリルートからの例。初回は `EXPLAIN ANALYZE` とプロファイルで対象の処理量を確認し、変更前のリビジョン・ビルド設定・入力条件を記録する。
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build -j --target data_chunk_test high_ir_test pipeline_p3a_test pipeline_p3b_test sql_engine_extra_test differential_test
+ctest --test-dir build -j"$(nproc)" --output-on-failure -R '^(DataChunkTest|HighProgramTest|PipelineP3aTest|PipelineP3bTest|SqlEngineExtraTest|DifferentialTest)\.'
+cmake --build build -j
+ctest --test-dir build -j"$(nproc)" --output-on-failure -LE scale
+python3 scripts/check_layering.py
+python3 scripts/check_ooc_invariants.py --strict-stale
+python3 scripts/check_perf_antipatterns.py --strict-stale
+python3 scripts/check_code_budget.py --strict-stale
+python3 scripts/check_docs_links.py
+python3 scripts/check_tlaplus.py
+```
+
+実行器・式・オプティマイザの変更では [AGENTS.md の検証手順](AGENTS.md) に従い SQL オラクルと OOC ファズも行う。次は短いオラクル確認と OOC 検査の例。長時間ファズの代替にはしない。検査結果は既存の findings と混ぜず、必要な再現ファイルを永続的な場所に保存する。
+
+```bash
+cmake --build build -j --target sql_oracle_fuzzer_test sql_ooc_fuzz
+BIN="$(realpath build)"
+RUN="$(mktemp -d)"
+(cd "$RUN" && TINYLAMB_ORACLE_ITERS=500 "$BIN/sql_oracle_fuzzer_test" --gtest_filter=SqlOracleFuzzer.SeededIterationsHoldOraclesShard0)
+python3 scripts/ooc_fuzz.py run --bin "$BIN/sql_ooc_fuzz" --out "$RUN/ooc" --work "$RUN/work" --minutes 30 --minimize
+```
+
+性能変更の比較は [roadmap_bench.py](scripts/roadmap_bench.py) の `list-lanes`、`run`、`compare` と [bench_gate.py](scripts/bench_gate.py) を使う。ゲートには対応する指標名のフラットな測定結果を渡す。結果は [BenchmarkHistory.md](BenchmarkHistory.md) に記録する。
+
+- Tinylamb 内の A/B では同じデータ、SQL、コンパイラ、CPU 割当、ワーカー数、予算、ウォームアップ条件を固定する。計画・コンパイルと純実行時間を分ける。幾何平均、中央値、p90、勝率、最大改善 1 件を除く集計、1T → 多スレッド、ピーク RSS、追跡外メモリ、spill を併記する。
+- Quixote とは同じ SQL・データ・結果の取り出し範囲を揃え、手書きプランの測定を分離する。入力形式、索引・制約、更新可視性、数値精度、キャッシュ状態など揃わない条件を明記する。TPC-H、TPC-DS と演算単位の試験を併用し、過去の速度比を現在の基準値に流用しない。
+- 結果はスキーマ、値、NULL、多重度、エラーを比較する。順序が定まる場合は順序も照合する。並列・退避時の浮動小数点集約は [ExactF64Sum](expression/exact_sum.hpp) の再現性を保つ。未解決、未検証、スキップを成功件数に含めない。
+
+### 作業記録
+
+| 日付 | ID・基点 | 変更と検証 | 残件・次の一手 |
+|---|---|---|---|
+| 2026-12-18 | P1〜P3、`79dae4de` → `5e16c2be` | High IR への統合と、相関・反復を同じ命令空間に収録 | P4 で実行時のグラフ再生成を撤去 |
+| 2026-12-18 | P4、`5e16c2be` ＋作業ツリー | LLVM Release。非 scale CTest 6,422 成功、4 スキップ。静的検査 6 種、SQL オラクル 500 シード、短時間 OOC 24 セッション成功。TPC-H 22 問と TPC-DS 99 問で改修前と出力 26,078 行が一致 | 作業中の複数ビルドを含む 30 分枠の OOC 検査は 437 セッション、既知 10 種類 24 件、新規分類 0。OOC-1〜4 は未解決。P4.3 と P5.1 へ |
+| 2026-12-19 | P5.1a〜c + OOC-1(205)、`492cca33` → コミット済 | `IsCatalogClean` で中断 DDL 後の grouped plan cache 不整合を修正（`20261219_grouped_catalog_abort.test`）。`OocQueryScope::RecordCompaction` と `EXPLAIN ANALYZE`/`Dump` 出力を追加。402/402 targeted CTest + replay OK | TPC-H vs DuckDB ベースライン計測、P5.2〜P5.5、OOC-1(378,409)〜OOC-4 へ |
+
+追記用の書式は `日付 | ID・担当・基点 → 変更 SHA または作業ツリー | 対象・検証条件・結果・証拠の所在 | 残件・次のコマンド`。再現に必須の SQL、テスト名、入力条件はリポジトリにも残す。
+
+### 旧 TODO の参照
+
+旧版は `git show 5e16c2be:TODO.md` で読める。旧 S0〜S10 や旧 Phase 0〜3 はこの台帳と別の番号体系。旧票を完了扱いにはしない。再開時には現在の実装と照合する。
+
+- 関連する旧票は P5 に #38374、#38376、#38401、P6 に #38382、P7 に #9238、#38623 と ADR-0004/0005/0007 の残件、P9 に OPT-01、OPT-03。
+- 別件は JSON・UTF-8（#15057）、Lean 監査（#15392）、ページディレクトリ外部化（#38637）、一時表の予約名（#38569）。詳細は旧版と [ADR 一覧](docs/adr/) を参照する。

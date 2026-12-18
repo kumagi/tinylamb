@@ -212,6 +212,20 @@ TEST(PipelineP3aTest, FilterProjectLimitAndMetricsWorkEndToEnd) {
   }
   const PipelineExecutionMetrics m = exec.Metrics();
   EXPECT_DOUBLE_EQ(m.legacy_source_ms, 0.0);
+  EXPECT_GT(m.ooc.selection_compactions, 0U);
+  EXPECT_GE(m.ooc.compacted_rows, out.size());
+  EXPECT_GT(m.ooc.compacted_bytes, 0U);
+  std::ostringstream dump;
+  exec.Dump(dump, 0);
+  for (const auto& report : {exec.ExplainPipeline(), dump.str()}) {
+    EXPECT_NE(
+        report.find(
+            " selection_compactions=" +
+            std::to_string(m.ooc.selection_compactions) +
+            " compacted_rows=" + std::to_string(m.ooc.compacted_rows) +
+            " compacted_bytes=" + std::to_string(m.ooc.compacted_bytes) + "B"),
+        std::string::npos);
+  }
   EXPECT_EQ(m.ooc.spill_bytes, 0U);
   EXPECT_NE(exec.ExplainPipeline().find("Pipeline:"), std::string::npos);
 

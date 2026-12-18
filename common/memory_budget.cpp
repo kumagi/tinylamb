@@ -66,8 +66,7 @@ std::filesystem::path g_default_temp_dir;
 thread_local OocQueryScope* tl_ooc_query_scope = nullptr;
 
 template <typename Fn>
-void NotifyTelemetry(OocQueryMetrics& global, Fn&& fn) noexcept {
-  fn(global);
+void ForEachQuery(Fn&& fn) noexcept {
   for (OocQueryScope* s = tl_ooc_query_scope; s != nullptr;
        s = s->PrevScope()) {
     OocQueryMetrics* m = s->Metrics();
@@ -85,6 +84,12 @@ void NotifyTelemetry(OocQueryMetrics& global, Fn&& fn) noexcept {
       fn(*m);
     }
   }
+}
+
+template <typename Fn>
+void NotifyTelemetry(OocQueryMetrics& global, Fn&& fn) noexcept {
+  fn(global);
+  ForEachQuery(fn);
 }
 
 template <typename T>
@@ -191,13 +196,24 @@ void OocQueryMetrics::RecordReclaim(size_t bytes) noexcept {
 }
 
 OocTelemetrySnapshot OocQueryMetrics::Snapshot() const noexcept {
-  return {.op_peak_bytes = op_peak_bytes.load(kAcq),
+  return {.selection_compactions = selection_compactions.load(kAcq),
+          .compacted_rows = compacted_rows.load(kAcq),
+          .compacted_bytes = compacted_bytes.load(kAcq),
+          .op_peak_bytes = op_peak_bytes.load(kAcq),
           .spill_bytes = spill_bytes.load(kAcq),
           .spill_ops = spill_ops.load(kAcq),
           .max_partition_depth = max_partition_depth.load(kAcq),
           .skew_fallbacks = skew_fallbacks.load(kAcq),
           .reclaim_calls = reclaim_calls.load(kAcq),
           .reclaim_bytes = reclaim_bytes.load(kAcq)};
+}
+
+void OocQueryScope::RecordCompaction(size_t rows, size_t bytes) noexcept {
+  ForEachQuery([&](OocQueryMetrics& metrics) {
+    metrics.selection_compactions.fetch_add(1, kRlx);
+    metrics.compacted_rows.fetch_add(rows, kRlx);
+    metrics.compacted_bytes.fetch_add(bytes, kRlx);
+  });
 }
 
 OocQueryScope::OocQueryScope(OocQueryMetrics* metrics) noexcept

@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/value_type.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/selection.hpp"
@@ -31,6 +33,68 @@
 #include "type/value.hpp"
 
 namespace tinylamb {
+
+TEST(DataChunkTest, CompactionCountsOnlyWrittenSelections) {
+  OocQueryMetrics metrics;
+  OocQueryScope scope(&metrics);
+  const Schema schema("t", {Column("id", ValueType::kInt64)});
+  DataChunk chunk(schema, 4), scratch;
+  auto fill = [&] {
+    chunk.Reset();
+    for (int64_t i = 0; i < 4; ++i)
+      chunk.Append(Row({i == 2 ? Value() : Value(i)}),
+                   RowPosition(1, static_cast<uint16_t>(i)));
+  };
+  fill();
+
+  chunk.MaterializeSelection();
+  chunk.SetSelection(std::array<uint32_t, 4>{0, 1, 2, 3});
+  chunk.MaterializeSelection();
+  chunk.SetSelection({});
+  chunk.MaterializeSelection();
+  EXPECT_EQ(metrics.Snapshot().selection_compactions, 0U);
+  EXPECT_EQ(chunk.Size(), 0U);
+
+  fill();
+  chunk.SliceInPlace(1, 2);
+  chunk.MaterializeSelection(&scratch);
+  EXPECT_EQ(chunk.PositionAt(1).slot, 2U);
+  EXPECT_EQ(metrics.Snapshot().compacted_bytes,
+            2 * (sizeof(int64_t) + sizeof(RowPosition)) + sizeof(uint64_t));
+
+  fill();
+  chunk.SetSelection(std::array<uint32_t, 3>{3, 2, 3});
+  chunk.MaterializeSelection(&scratch);
+  chunk.MaterializeSelection(&scratch);
+  EXPECT_EQ(chunk.PositionAt(2).slot, 3U);
+  EXPECT_TRUE(chunk.RowAt(1)[0].IsNull());
+  auto m = metrics.Snapshot();
+  EXPECT_EQ(m.selection_compactions, 2U);
+  EXPECT_EQ(m.compacted_rows, 5U);
+  EXPECT_EQ(m.compacted_bytes,
+            5 * (sizeof(int64_t) + sizeof(RowPosition)) + 2 * sizeof(uint64_t));
+}
+
+TEST(DataChunkTest, WorkerCompactionsReachEachActiveScopeOnce) {
+  OocQueryMetrics parent, child;
+  {
+    OocQueryScope outer(&parent), nested(&child), repeated(&parent);
+    auto status = RunParallelTasks(12, [](size_t) {
+      DataChunk chunk;
+      chunk.Append(Row({Value(int64_t{0})}));
+      chunk.Append(Row({Value(int64_t{1})}));
+      chunk.SliceInPlace(1, 1);
+      chunk.MaterializeSelection();
+    });
+    ASSERT_EQ(status, Status::kSuccess);
+  }
+
+  OocQueryMetrics next;
+  OocQueryScope scope(&next);
+  EXPECT_EQ(parent.Snapshot().selection_compactions, 12U);
+  EXPECT_EQ(child.Snapshot().compacted_rows, 12U);
+  EXPECT_EQ(next.Snapshot().compacted_bytes, 0U);
+}
 
 TEST(DataChunkTest, GatherKeepsDictionaryAcrossRunsAndReleasesDroppedSlots) {
   auto dict = std::make_shared<const std::vector<std::string>>(
