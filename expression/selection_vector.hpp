@@ -6,9 +6,26 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace tinylamb {
+
+// Borrowed for the duration of one batch. Offsets are relative to the
+// current block. Repeated indices preserve join multiplicity.
+struct RowMapping {
+  size_t base{0};
+  const uint32_t* indices{nullptr};
+  [[nodiscard]] size_t operator[](size_t i) const noexcept {
+    return base + (indices ? indices[i] : i);
+  }
+};
+
+// The two ordinal spaces are independent, even for a self join.
+struct JoinMatches {
+  std::span<const uint32_t> left;
+  std::span<const uint32_t> right;
+};
 
 class SelectionVector;
 
@@ -101,6 +118,9 @@ class SelectionVector {
   [[nodiscard]] uint32_t Get(size_t index) const { return (*this)[index]; }
   void Set(size_t index, uint32_t row_idx) { (*this)[index] = row_idx; }
 
+  [[nodiscard]] RowMapping Rows() const noexcept {
+    return {0, indices_.data()};
+  }
   [[nodiscard]] const uint32_t* Data() const { return indices_.data(); }
   [[nodiscard]] uint32_t* Data() { return indices_.data(); }
   [[nodiscard]] const std::vector<uint32_t>& Indices() const {

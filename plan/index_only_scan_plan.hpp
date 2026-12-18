@@ -32,7 +32,6 @@ class IndexOnlyScanPlan : public PlanBase {
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kIndexOnlyScan;
   }
-  Executor EmitExecutor(TransactionContext& txn) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,
                              size_t* cursor,

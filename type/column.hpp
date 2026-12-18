@@ -28,6 +28,10 @@ enum class AccessHint : uint8_t {
 
 enum class TextDomain : uint8_t { kUnspecified, kString, kTimestamp };
 
+// The declared civil type of a VARCHAR column that holds DATETIME or TIME
+// text. Keep the declaration available when binding nested fields.
+enum class CivilKind : uint8_t { kNone, kDatetime, kTime };
+
 enum class DeclaredNumericKind : uint8_t {
   kNone = 0,
   kFloat32 = 1,
@@ -47,10 +51,17 @@ class Column {
 
   [[nodiscard]] const ColumnName& Name() const { return col_name_; }
   ColumnName& Name() { return col_name_; }
+  // Preserve the complete declared domain across aliases, including
+  // immutable nested fields. Constraints belong to the source relation.
+  [[nodiscard]] Column Projected(ColumnName name) const;
   [[nodiscard]] ValueType Type() const { return type_; }
   void SetType(ValueType type) {
+    if (type != type_) {
+      nested_.reset();
+    }
     type_ = type;
     if (type_ != ValueType::kVarChar) {
+      civil_kind_ = CivilKind::kNone;
       text_domain_ = TextDomain::kUnspecified;
       interval_ = false;
       collation_ = 0;
@@ -84,14 +95,23 @@ class Column {
                        ? domain
                        : TextDomain::kUnspecified;
     if (text_domain_ == TextDomain::kTimestamp) {
+      civil_kind_ = CivilKind::kNone;
       max_length_ = 0;
     }
+  }
+  [[nodiscard]] CivilKind GetCivilKind() const { return civil_kind_; }
+  void SetCivilKind(CivilKind kind) {
+    civil_kind_ = type_ == ValueType::kVarChar && !interval_ &&
+                          text_domain_ != TextDomain::kTimestamp
+                      ? kind
+                      : CivilKind::kNone;
   }
   [[nodiscard]] bool IsUnsigned() const { return unsigned_; }
   [[nodiscard]] bool IsInterval() const { return interval_; }
   void SetInterval(bool value) {
     interval_ = value && type_ == ValueType::kVarChar;
     if (interval_) {
+      civil_kind_ = CivilKind::kNone;
       text_domain_ = TextDomain::kUnspecified;
       collation_ = 0;
       max_length_ = 0;
@@ -189,7 +209,27 @@ class Column {
             max_length_ > 0);
   }
   [[nodiscard]] std::string CastTargetTypeName() const;
+  // SQL name the engine gives a value of this type, without length or
+  // precision parameters: "INT32", "TIMESTAMP", "ARRAY<STRUCT<INT64, BOOL>>".
+  [[nodiscard]] std::string RuntimeSqlTypeName() const;
+  // The column an engine type name describes, the inverse of
+  // RuntimeSqlTypeName ("ARRAY<STRUCT<a INT64, DATE>>"; length or precision
+  // parameters are dropped). nullopt for names it cannot record (JSON, PROTO,
+  // ARRAY of ARRAY).
+  [[nodiscard]] static std::optional<Column> OfRuntimeSqlTypeName(
+      std::string_view name);
   [[nodiscard]] Status ValidateAndCoerceValue(Value* value) const;
+
+  // Declared element column of an ARRAY or field columns of a STRUCT. Empty
+  // when the type of the parts was not recorded (columns made by CREATE TABLE
+  // AS); such columns accept any array or struct.
+  static constexpr size_t kMaxNestingDepth = 32;
+  static constexpr uint32_t kMaxStructColumnFields = 10000;
+  [[nodiscard]] bool HasNestedType() const { return nested_ != nullptr; }
+  [[nodiscard]] const std::vector<Column>& NestedColumns() const;
+  // Children must suit the type: one unnamed non-ARRAY element for kArray,
+  // one or more fields for kStruct; returns kInvalidArgument otherwise.
+  [[nodiscard]] Status SetNestedColumns(std::vector<Column> children);
 
   [[nodiscard]] bool IsVector() const {
     return type_ == ValueType::kBytes && is_vector_ && max_length_ > 0;
@@ -202,7 +242,7 @@ class Column {
       is_vector_ = false;
       return;
     }
-    type_ = ValueType::kBytes;
+    SetType(ValueType::kBytes);
     is_vector_ = true;
     max_length_ = dim;
   }
@@ -255,11 +295,16 @@ class Column {
   friend Decoder& DecodeLegacyColumn(Decoder& e, Column& c);
 
  private:
+  friend Decoder& DecodeColumnAt(Decoder& e, Column& c, size_t depth);
+  [[nodiscard]] bool NestedEqual(const Column& rhs) const;
+  [[nodiscard]] Status CoerceNestedValue(Value* value) const;
+
   [[nodiscard]] auto Key() const {
     return std::tie(type_, unsigned_, is_bool_, interval_, is_vector_,
                     col_name_, constraint_, not_null_, default_value_,
-                    integer_bits_, text_domain_, collation_, numeric_kind_,
-                    max_length_, numeric_precision_, numeric_scale_);
+                    integer_bits_, text_domain_, civil_kind_, collation_,
+                    numeric_kind_, max_length_, numeric_precision_,
+                    numeric_scale_);
   }
 
   ColumnName col_name_;
@@ -267,6 +312,7 @@ class Column {
   bool unsigned_{false};
   bool interval_{false};
   TextDomain text_domain_{TextDomain::kUnspecified};
+  CivilKind civil_kind_{CivilKind::kNone};
   uint8_t integer_bits_{64};
   uint8_t collation_{0};
   DeclaredNumericKind numeric_kind_{DeclaredNumericKind::kNone};
@@ -280,10 +326,11 @@ class Column {
   std::optional<Value> default_value_{std::nullopt};
   AccessHint hint_{AccessHint::kUnknown};
   uint8_t scale_{0};
+  std::shared_ptr<const std::vector<Column>> nested_;
 };
 
 inline bool Column::operator==(const Column& rhs) const {
-  return Key() == rhs.Key();
+  return Key() == rhs.Key() && NestedEqual(rhs);
 }
 
 }  // namespace tinylamb

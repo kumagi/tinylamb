@@ -18,8 +18,10 @@
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "column_name.hpp"
 #include "common/log_message.hpp"
@@ -402,4 +404,174 @@ TEST(ColumnTest, NumericColumnSurvivesCurrentAndLegacyDecoding) {
   EXPECT_TRUE(bad_dec.Failed());
   EXPECT_EQ(bad_out.Type(), ValueType::kNull);
 }
+
+namespace {
+
+Column NestedArrayColumn(std::string_view name, Column element) {
+  Column c(name, ValueType::kArray);
+  EXPECT_EQ(c.SetNestedColumns({std::move(element)}), Status::kSuccess);
+  return c;
+}
+
+Column PointStructColumn() {
+  Column x("x", ValueType::kInt64);
+  Column y("y", ValueType::kVarChar);
+  y.SetMaxLength(2);
+  Column st("p", ValueType::kStruct);
+  EXPECT_EQ(st.SetNestedColumns({x, y}), Status::kSuccess);
+  return st;
+}
+
+}  // namespace
+
+TEST(ColumnTest, UnversionedCompositeCannotBeReadAsCurrent) {
+  std::stringstream bytes;
+  Encoder enc(bytes);
+  enc << Column("a", ValueType::kArray);
+  auto raw = bytes.str();
+  ASSERT_FALSE(raw.empty());
+  ASSERT_EQ(static_cast<uint8_t>(raw.back()), 0x80U);
+  raw.back() = 0;
+  std::stringstream prior(raw);
+  Decoder dec(prior);
+  Column out;
+
+  dec >> out;
+
+  EXPECT_TRUE(dec.Failed());
+}
+
+TEST(ColumnTest, NestedTypesSurviveSerialization) {
+  Column i32("", ValueType::kInt64);
+  i32.SetIntegerBits(32);
+  Column points("ps", ValueType::kArray);
+  Column element = PointStructColumn();
+  element.Name().name = "";
+
+  ASSERT_EQ(points.SetNestedColumns({element}), Status::kSuccess);
+
+  SerializeDeserializeTest(NestedArrayColumn("a", i32));
+  SerializeDeserializeTest(points);
+  SerializeDeserializeTest(PointStructColumn());
+  EXPECT_EQ(points.RuntimeSqlTypeName(), "ARRAY<STRUCT<INT64, STRING>>");
+  EXPECT_EQ(NestedArrayColumn("a", i32).RuntimeSqlTypeName(), "ARRAY<INT32>");
+  EXPECT_NE(NestedArrayColumn("a", i32),
+            NestedArrayColumn("a", Column("", ValueType::kInt64)));
+  EXPECT_NE(NestedArrayColumn("a", i32), Column("a", ValueType::kArray));
+}
+
+TEST(ColumnTest, NestedTypesRejectShapesTheyCannotHave) {
+  Column arr("a", ValueType::kArray);
+  Column st("s", ValueType::kStruct);
+  Column inner_array("", ValueType::kArray);
+  Column named("e", ValueType::kInt64);
+  Column plain("", ValueType::kInt64);
+
+  EXPECT_NE(arr.SetNestedColumns({}), Status::kSuccess);
+  EXPECT_NE(arr.SetNestedColumns({plain, plain}), Status::kSuccess);
+  EXPECT_NE(arr.SetNestedColumns({inner_array}), Status::kSuccess);
+  EXPECT_NE(arr.SetNestedColumns({named}), Status::kSuccess);
+  EXPECT_NE(st.SetNestedColumns({}), Status::kSuccess);
+  EXPECT_NE(plain.SetNestedColumns({plain}), Status::kSuccess);
+  EXPECT_FALSE(arr.HasNestedType());
+}
+
+TEST(ColumnTest, NestedDecoderRejectsTooDeepAndWrongCounts) {
+  Column deep("", ValueType::kInt64);
+  for (size_t i = 0; i < Column::kMaxNestingDepth; ++i) {
+    Column st(i + 1 == Column::kMaxNestingDepth ? "top" : "",
+              ValueType::kStruct);
+    Column field = deep;
+    field.Name().name = "f";
+    ASSERT_EQ(st.SetNestedColumns({field}), Status::kSuccess);
+    deep = st;
+  }
+  std::stringstream deep_ss;
+  Encoder deep_enc(deep_ss);
+  deep_enc << deep;
+  std::stringstream count_ss;
+  Encoder count_enc(count_ss);
+  count_enc << ColumnName("", "a") << static_cast<uint8_t>(ValueType::kArray)
+            << static_cast<uint8_t>(0) << static_cast<uint8_t>(64)
+            << static_cast<uint64_t>(0) << static_cast<uint8_t>(0)
+            << Column::kUnspecifiedNumericScale << Constraint()
+            << static_cast<uint8_t>(0xC0U) << static_cast<uint32_t>(2)
+            << Column("", ValueType::kInt64) << Column("", ValueType::kInt64);
+
+  Decoder deep_dec(deep_ss);
+  Column deep_out;
+  deep_dec >> deep_out;
+  Decoder count_dec(count_ss);
+  Column count_out;
+  count_dec >> count_out;
+
+  EXPECT_TRUE(deep_dec.Failed());
+  EXPECT_TRUE(count_dec.Failed());
+}
+
+TEST(ColumnTest, NestedValuesAreCheckedAndCoercedToTheDeclaredParts) {
+  Column dbl("", ValueType::kDouble);
+  Column i8("", ValueType::kInt64);
+  i8.SetIntegerBits(8);
+  const Column doubles = NestedArrayColumn("d", dbl);
+  const Column bytes8 = NestedArrayColumn("b", i8);
+  const Column point = PointStructColumn();
+  Value ints = Value::Array({Value(int64_t{1}), Value()}, "INT64");
+  Value empty = Value::Array({}, "INT64");
+  Value texts = Value::Array({Value("a")}, "STRING");
+  Value too_big = Value::Array({Value(int64_t{300})}, "INT64");
+  Value renamed = Value::Struct({{"q", Value(int64_t{5})}, {"r", Value("ab")}});
+  Value long_text =
+      Value::Struct({{"q", Value(int64_t{5})}, {"r", Value("abc")}});
+  Value short_struct = Value::Struct({{"q", Value(int64_t{5})}});
+  Value not_array(int64_t{1});
+
+  ASSERT_EQ(doubles.ValidateAndCoerceValue(&ints), Status::kSuccess);
+  ASSERT_EQ(doubles.ValidateAndCoerceValue(&empty), Status::kSuccess);
+  ASSERT_EQ(point.ValidateAndCoerceValue(&renamed), Status::kSuccess);
+
+  EXPECT_EQ(ints.ArrayElementSqlType(), "FLOAT64");
+  EXPECT_EQ(ints.ArrayElements()[0], Value(1.0));
+  EXPECT_TRUE(ints.ArrayElements()[1].IsNull());
+  EXPECT_EQ(empty.ArrayElementSqlType(), "FLOAT64");
+  EXPECT_EQ(renamed.StructFields()[0].first, "x");
+  EXPECT_EQ(renamed.StructFields()[1].first, "y");
+  EXPECT_NE(doubles.ValidateAndCoerceValue(&texts), Status::kSuccess);
+  EXPECT_NE(bytes8.ValidateAndCoerceValue(&too_big), Status::kSuccess);
+  EXPECT_NE(point.ValidateAndCoerceValue(&long_text), Status::kSuccess);
+  EXPECT_NE(point.ValidateAndCoerceValue(&short_struct), Status::kSuccess);
+  EXPECT_NE(doubles.ValidateAndCoerceValue(&not_array), Status::kSuccess);
+}
+
+TEST(ColumnTest, RuntimeTypeNamesReadBackToColumns) {
+  const std::vector<std::string> names = {
+      "INT64",
+      "UINT32",
+      "BOOL",
+      "FLOAT32",
+      "BIGNUMERIC",
+      "TIMESTAMP",
+      "INTERVAL",
+      "TIME",
+      "ARRAY<DATE>",
+      "ARRAY<STRUCT<INT64, ARRAY<STRING>>>",
+      "STRUCT<BYTES, DATETIME>",
+  };
+
+  for (const std::string& name : names) {
+    const std::optional<Column> c = Column::OfRuntimeSqlTypeName(name);
+    ASSERT_TRUE(c.has_value()) << name;
+    EXPECT_EQ(c->RuntimeSqlTypeName(), name);
+  }
+  const auto named =
+      Column::OfRuntimeSqlTypeName("STRUCT<A INT64, B STRING(3)>");
+  ASSERT_TRUE(named.has_value());
+  EXPECT_EQ(named->NestedColumns()[0].Name().name, "A");
+  EXPECT_EQ(named->RuntimeSqlTypeName(), "STRUCT<INT64, STRING>");
+  EXPECT_FALSE(Column::OfRuntimeSqlTypeName("JSON").has_value());
+  EXPECT_FALSE(Column::OfRuntimeSqlTypeName("ARRAY<ARRAY<INT64>>").has_value());
+  EXPECT_FALSE(Column::OfRuntimeSqlTypeName("ARRAY<INT64").has_value());
+  EXPECT_FALSE(Column::OfRuntimeSqlTypeName("INT7").has_value());
+}
+
 }  // namespace tinylamb

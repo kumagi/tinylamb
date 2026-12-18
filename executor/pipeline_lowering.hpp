@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,8 @@
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/executor_base.hpp"
+#include "executor/high_ir.hpp"
+#include "executor/high_lowering.hpp"
 #include "expression/named_expression.hpp"
 #include "plan/plan.hpp"
 #include "type/column_name.hpp"
@@ -21,28 +24,6 @@
 namespace tinylamb {
 
 class TransactionContext;
-
-struct LoweredStream {
-  std::shared_ptr<PipelineSource> source;
-  std::vector<std::shared_ptr<PipelineOperator>> operators;
-  Schema schema;
-
-  // Dynamic runtime-filter tracing back to each leaf scan's physical columns.
-  struct LeafRef {
-    std::shared_ptr<PipelineSource> leaf_source;
-    Schema leaf_schema;
-  };
-  struct ScanOrigin {
-    std::vector<LeafRef> leaves;
-    std::vector<size_t> output_to_leaf_idx;
-    std::vector<ColumnName> output_to_leaf_col;
-  };
-  std::optional<ScanOrigin> scan_origin;
-};
-
-using CustomPlanLowerer =
-    std::function<StatusOr<bool>(const Plan& plan, TransactionContext& ctx,
-                                 PipelineGraph* graph, LoweredStream* out)>;
 
 struct PipelineLoweringOptions {
   bool apply_post_distinct{false};
@@ -57,14 +38,15 @@ struct PipelineLoweringOptions {
   // True for EXPLAIN/Dump callers so blocking stages snapshot explain text.
   bool capture_explain{false};
   size_t requested_dop{1};
-  CustomPlanLowerer custom_plan_lowerer{};
+  HighBinder bind_high{};
   PipelineContext::SubqueryExecuteFn subquery_executor{};
 };
 
-// Recursively lowers a physical Plan into a topological DAG of PipelineStages
-// feeding a pullable root `PipelineExecutor`.
-class PipelineLowering {
+// Import optimizer decisions once. LowerHigh consumes only bound instructions.
+class PipelineLowering : public HighLowering {
  public:
+  [[nodiscard]] static HighProgram::Tail BindOutput(
+      const Plan& plan, const PipelineLoweringOptions& options);
   [[nodiscard]] static StatusOr<PipelineGraph> Lower(
       const Plan& plan, TransactionContext& ctx,
       const PipelineLoweringOptions& options = {});
@@ -75,30 +57,12 @@ class PipelineLowering {
 
   [[nodiscard]] static Status LowerNode(const Plan& plan,
                                         TransactionContext& ctx,
-                                        const CustomPlanLowerer& custom_hook,
+                                        const HighBinder& custom_hook,
                                         PipelineGraph* graph,
                                         LoweredStream* out);
-
-  [[nodiscard]] static Status LowerRootStream(
-      const Plan& plan, TransactionContext& ctx,
-      const CustomPlanLowerer& custom_hook, PipelineGraph* graph,
-      LoweredStream* out);
-
-  static void FinalizeGraphPasses(const Plan& plan, PipelineGraph* graph,
-                                  size_t extra_est_bytes = 0,
-                                  size_t min_grant_bytes = size_t{64} << 10,
-                                  bool force_blocking_grant = false);
-
-  static Status BreakWithSink(PipelineGraph* graph, LoweredStream* stream,
-                              std::shared_ptr<PipelineSink> sink,
-                              const std::string& stage_name,
-                              const Schema& out_schema,
-                              bool preserve_scan_origin = false);
-
-  static void SetSemiReductionMaxDomainKeysForTest(size_t keys);
-  [[nodiscard]] static size_t SemiReductionMaxDomainKeysForTest();
+  [[nodiscard]] static HighQuery Bind(const Plan& plan, TransactionContext& ctx,
+                                      const HighBinder& binder = {},
+                                      HighProgram::Tail tail = {});
 };
-
 }  // namespace tinylamb
-
-#endif  // TINYLAMB_EXECUTOR_PIPELINE_LOWERING_HPP
+#endif

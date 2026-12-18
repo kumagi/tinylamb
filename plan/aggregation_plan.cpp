@@ -15,6 +15,7 @@
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/parameter_slot.hpp"
+#include "plan/output_statistics.hpp"
 
 namespace tinylamb {
 namespace {
@@ -148,19 +149,25 @@ TableStatistics AggregationPlan::GenerateOutputStats() const {
                : static_cast<size_t>(cap);
   }
   const size_t out_rows = (rows == 0 && group_keys_.empty()) ? 1 : rows;
+  return plan_detail::GroupedStats(child_->GetStats(), child_->GetSchema(),
+                                   group_keys_, schema_, out_rows);
+}
+
+TableStatistics plan_detail::GroupedStats(
+    const TableStatistics& in_stats, const Schema& in_sc,
+    const std::vector<NamedExpression>& keys, const Schema& output,
+    size_t out_rows) {
   std::vector<ColumnStats> cols;
-  cols.reserve(schema_.ColumnCount());
-  const Schema& in_sc = child_->GetSchema();
-  const TableStatistics& in_stats = child_->GetStats();
-  const bool single_key = group_keys_.size() == 1;
-  for (size_t i = 0; i < schema_.ColumnCount(); ++i) {
-    const ValueType vt = schema_.GetColumn(i).Type();
-    if (i < group_keys_.size() && out_rows > 0) {
+  cols.reserve(output.ColumnCount());
+  const bool single_key = keys.size() == 1;
+  for (size_t i = 0; i < output.ColumnCount(); ++i) {
+    const ValueType vt = output.GetColumn(i).Type();
+    if (i < keys.size() && out_rows > 0) {
       const ColumnStats* child_col = nullptr;
-      if (group_keys_[i].expression &&
-          group_keys_[i].expression->Type() == TypeTag::kColumnValue) {
-        const int off = in_sc.Offset(
-            group_keys_[i].expression->AsColumnValue().GetColumnName());
+      if (keys[i].expression &&
+          keys[i].expression->Type() == TypeTag::kColumnValue) {
+        const int off =
+            in_sc.Offset(keys[i].expression->AsColumnValue().GetColumnName());
         if (off >= 0 && std::cmp_less(off, in_stats.Columns()) &&
             !in_stats.Column(static_cast<size_t>(off)).Unmeasured()) {
           child_col = &in_stats.Column(static_cast<size_t>(off));
@@ -193,7 +200,7 @@ TableStatistics AggregationPlan::GenerateOutputStats() const {
     }
     cols.emplace_back(vt);
   }
-  TableStatistics stats(schema_);
+  TableStatistics stats(output);
   stats.Assign(out_rows, std::move(cols));
   return stats;
 }

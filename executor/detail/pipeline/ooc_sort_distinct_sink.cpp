@@ -59,10 +59,6 @@ std::string Pad(int indent) {
   std::string s(static_cast<size_t>(std::max(0, indent)), ' ');
   return s;
 }
-size_t SplitWorkerBudget(size_t total, size_t workers) noexcept {
-  return workers > 1 ? std::max<size_t>(kMinWorkerBudget, total / workers)
-                     : total;
-}
 Status InvalidArg(const char* m) {
   return StatusError(StatusCode::kInvalidArgument, m);
 }
@@ -1106,8 +1102,8 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
       ColumnarKeySlot().has_value() && !AlwaysSpill()) {
     columnar_memory_.emplace(&ctx->grant, kMinWorkerBudget);
   }
-  per_worker_budget_ =
-      SplitWorkerBudget(ctx->OperatorBudgetBytes(), worker_count_);
+  per_worker_budget_ = PipelineContext::WorkerBudgetBytes(
+      ctx->OperatorBudgetBytes(), worker_count_);
   workers_.clear();
   workers_.resize(worker_count_);
   for (size_t i = 0; i < keys_.size(); ++i) {
@@ -1478,7 +1474,8 @@ Status OocDistinctSink::Init(PipelineContext* ctx, size_t worker_count) {
   budget_bytes_ = ctx->OperatorBudgetBytes();
   worker_count_ = std::max<size_t>(1, worker_count);
   combined_ = false;
-  const size_t per_budget = SplitWorkerBudget(budget_bytes_, worker_count_);
+  const size_t per_budget =
+      PipelineContext::WorkerBudgetBytes(budget_bytes_, worker_count_);
   const size_t refill = ComputeOocGrantRefillBytes(per_budget);
   workers_.clear();
   workers_.resize(worker_count_);

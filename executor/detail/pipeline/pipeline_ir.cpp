@@ -10,7 +10,9 @@
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/high_program.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
+#include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -18,6 +20,13 @@
 #include "expression/statement.hpp"
 
 namespace tinylamb {
+
+StatusOr<relational_detail::Relation>
+PipelineContext::SubqueryExecuteFn::operator()(
+    TransactionContext& ctx, const SelectStatement& stmt,
+    const relational_detail::Scope* outer, const Ctes& ctes) const {
+  return execute(ctx, stmt, outer, ctes);
+}
 
 PipelineContext::PipelineContext(TransactionContext* txn_in,
                                  QueryMemoryGrant grant_in, size_t dop_in,
@@ -33,8 +42,12 @@ size_t PipelineContext::OperatorBudgetBytes(size_t b_min) const noexcept {
   if (override_bytes > 0) {
     return b_min > 0 ? std::max(override_bytes, b_min) : override_bytes;
   }
+  auto share = [&](size_t budget) {
+    return wave_share_ ? std::max(b_min, std::min(wave_share_, budget))
+                       : budget;
+  };
   if (!grant.Unlimited()) {
-    return grant.OperatorBudgetBytes(b_min);
+    return share(grant.OperatorBudgetBytes(b_min));
   }
   // Unlimited grants still take a 1/(4 * active) slice of the query pool
   // so concurrent OOC sinks cannot each buffer up to the entire pool.
@@ -42,9 +55,9 @@ size_t PipelineContext::OperatorBudgetBytes(size_t b_min) const noexcept {
       MemoryPoolKind::kQuery);
   if (pool_max > 0) {
     const size_t active = std::max<size_t>(1, grant.ActiveConsumerCount());
-    return std::max<size_t>(b_min, pool_max / (4 * active));
+    return share(std::max<size_t>(b_min, pool_max / (4 * active)));
   }
-  return std::max<size_t>(b_min, size_t{64} << 20);
+  return share(std::max<size_t>(b_min, size_t{64} << 20));
 }
 
 Status PipelineContext::CheckCancelled() const noexcept {
@@ -65,6 +78,8 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
   m.grant_wait_ms = static_cast<double>(grant.WaitNs()) / 1e6;
   m.granted_bytes = grant.GrantedBytes();
   m.operator_budget_bytes = OperatorBudgetBytes();
+  m.native_stages = native_stages;
+  m.interpreted_stages = interpreted_stages;
   m.effective_dop = effective_dop;
   m.permitted_dop = permitted_dop;
   m.subquery_cache_hits = subquery_cache_hits.load(std::memory_order_relaxed);
@@ -197,6 +212,8 @@ std::string FormatStageDescription(const PipelineStage& s) {
   if (!s.name.empty()) {
     out.append(" (").append(s.name).push_back(')');
   }
+  if (s.ready_after && *s.ready_after)
+    out.append(" after=").append(std::to_string(*s.ready_after - 1));
   out.append(": ");
   if (s.source) {
     out.append(s.source->Describe());
@@ -226,63 +243,278 @@ class ScopedRenderExecutor {
   const PipelineExecutor* prev_{nullptr};
 };
 
-Status ApplyOperatorChain(PipelineContext* ctx, const OpVec& ops,
-                          DataChunk* chunk, DataChunk* scratch, bool* exhausted,
-                          bool materialize_selection = true) {
-  for (const auto& op : ops) {
-    if (chunk->Empty()) {
-      break;
-    }
-    if (op->IsPassThrough()) {
-      continue;
-    }
-    if (op->SupportsSelectionInput()) {
-      bool handled = false;
-      RETURN_IF_FAIL(
-          op->ProcessInPlaceSelection(ctx, chunk, exhausted, &handled));
-      if (handled) {
-        continue;
+}  // namespace
+
+namespace {
+struct BatchFrame {
+  PipelineContext* ctx;
+  std::span<const OpPtr> ops;
+  DataChunk* batch;
+  DataChunk* scratch;
+  bool* exhausted;
+  PipelineSource* source{};
+  PipelineSink* sink{};
+  size_t worker{};
+  bool parallel{};
+  size_t demand{kDefaultVectorSize};
+  std::mutex* source_mu{};
+  std::atomic<bool>* stop{};
+  bool pulled{};
+  bool failed_pull{};
+  Status status{Status::kSuccess};
+
+  std::unique_ptr<SpillableStore>* output{};
+  size_t budget{};
+  size_t remaining{};
+  bool* retry_pull{};
+
+  StatusOr<bool> Begin(uint32_t) {
+    if (stop && stop->load(std::memory_order_acquire)) return false;
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+    batch->Reset();
+    *exhausted = false;
+    return true;
+  }
+  StatusOr<bool> Pull(uint32_t) {
+    size_t fetch = demand;
+    if (!sink && !output) {
+      for (const auto& op : ops) {
+        if (auto n = op->MaxInputDemand()) {
+          fetch = std::min(fetch, *n);
+          break;
+        }
+        if (!op->IsRowPreserving()) break;
+      }
+      if (!fetch) {
+        pulled = false;
+        return false;
       }
     }
-    if (chunk->HasSelection()) {
-      chunk->MaterializeSelection(scratch);
+    auto read = [&]() -> StatusOr<bool> {
+      if (parallel) return source->NextBatchParallel(ctx, worker, batch, fetch);
+      if (!source_mu) return source->NextBatch(ctx, batch, fetch);
+      std::scoped_lock lock(*source_mu);
+      if (stop->load(std::memory_order_acquire)) return false;
+      return source->NextBatch(ctx, batch, fetch);
+    };
+    auto next = read();
+    if (!next.HasValue()) {
+      failed_pull = true;
+      return next.GetStatus();
     }
-    bool passed_through = false;
+    if (retry_pull) *retry_pull = false;
+    pulled = next.Value();
+    return pulled;
+  }
+  StatusOr<bool> Select(uint32_t slot) {
+    bool handled = false;
+    RETURN_IF_FAIL(
+        ops[slot]->ProcessInPlaceSelection(ctx, batch, exhausted, &handled));
+    return !handled;
+  }
+  StatusOr<bool> Transform(uint32_t slot) {
+    if (batch->HasSelection()) batch->MaterializeSelection(scratch);
+    bool passed = false;
     scratch->Reset();
-    RETURN_IF_FAIL(op->ProcessPassThrough(ctx, *chunk, scratch, exhausted,
-                                          &passed_through));
-    if (!passed_through) {
-      // Swap so `scratch` retains allocated column storage across calls.
-      std::swap(*chunk, *scratch);
+    RETURN_IF_FAIL(
+        ops[slot]->ProcessOwned(ctx, batch, scratch, exhausted, &passed));
+    if (!passed) {
+      std::swap(*batch, *scratch);
       scratch->Reset();
     }
+    return true;
   }
-  if (chunk->HasSelection()) {
-    if (chunk->Empty()) {
-      chunk->Reset();
-    } else if (materialize_selection) {
-      chunk->MaterializeSelection(scratch);
+  StatusOr<bool> Publish(uint32_t dense) {
+    if (batch->Empty()) {
+      if (batch->HasSelection()) batch->Reset();
+      return false;
     }
+    if (dense && batch->HasSelection()) batch->MaterializeSelection(scratch);
+    if (sink) RETURN_IF_FAIL(sink->Consume(ctx, worker, *batch));
+    if (output) {
+      if (!*output)
+        *output = std::make_unique<SpillableStore>(
+            SpillableStore::Options{.spill_store = &ctx->spill_store,
+                                    .memory_budget_bytes = budget,
+                                    .grant = &ctx->grant,
+                                    .register_consumer_guard = false});
+      RETURN_IF_FAIL((*output)->AppendChunk(std::move(*batch)));
+      *batch = DataChunk{};
+    }
+    return true;
   }
+  StatusOr<bool> Yield(uint32_t) {
+    if (sink) {
+      if (*exhausted) stop->store(true, std::memory_order_release);
+      if (!batch->Empty() && ctx->grant.SpillRequested()) {
+        *batch = DataChunk{};
+        *scratch = DataChunk{};
+        RETURN_IF_FAIL(ctx->Reclaim(
+            *sink, source_mu ? std::optional{worker} : std::nullopt));
+      }
+    }
+    if (*exhausted) return true;
+    if (!sink && !output) return !batch->Empty();
+    return --remaining == 0;
+  }
+  static int32_t NonEmpty(void* ptr, uint32_t) noexcept {
+    return !static_cast<BatchFrame*>(ptr)->batch->Empty();
+  }
+  template <auto Method>
+  static int32_t Invoke(void* ptr, uint32_t slot) noexcept {
+    auto& frame = *static_cast<BatchFrame*>(ptr);
+    auto result = RunExceptionSafe([&] { return (frame.*Method)(slot); },
+                                   "pipeline instruction failed");
+    if (result.HasValue()) return result.Value();
+    frame.status = result.GetStatus();
+    return -1;
+  }
+};
+
+// Lower the sequence by each instruction's input contract. A successful
+// selection bypasses only that instruction's dense implementation. Empty
+// batches branch directly to publication, even across arbitrary chain lengths.
+LowControl LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense) {
+  using F = BatchFrame;
+  std::vector<LowControl::Block> blocks;
+  std::vector<size_t> tests;
+  if (pull) {
+    blocks.push_back({F::Invoke<&F::Begin>, 0, LowControl::kExit});
+    blocks.push_back({F::Invoke<&F::Pull>, 0, LowControl::kExit});
+  }
+  for (uint32_t i = 0; i < ops.size(); ++i) {
+    if (ops[i]->IsPassThrough()) continue;
+    tests.push_back(blocks.size());
+    blocks.push_back({F::NonEmpty, 0, 0});
+    if (ops[i]->SupportsSelectionInput())
+      blocks.push_back(
+          {F::Invoke<&F::Select>, i, static_cast<uint32_t>(blocks.size() + 2)});
+    blocks.push_back({F::Invoke<&F::Transform>, i, LowControl::kExit});
+  }
+  for (auto pc : tests)
+    blocks[pc].alternate = static_cast<uint32_t>(blocks.size());
+  // Empty and nonempty batches both reach the scheduling boundary.
+  auto next = static_cast<uint32_t>(blocks.size() + 1);
+  blocks.push_back({F::Invoke<&F::Publish>, dense, next});
+  if (pull) blocks.push_back({F::Invoke<&F::Yield>, 0, 0});
+  return LowControl(blocks);
+}
+}  // namespace
+
+Status ApplyOperatorChain(PipelineContext* ctx, std::span<const OpPtr> ops,
+                          DataChunk* chunk, DataChunk* scratch, bool* exhausted,
+                          bool materialize_selection) {
+  BatchFrame frame{ctx, ops, chunk, scratch, exhausted};
+  LowerBatch(ops, false, materialize_selection).Run(&frame);
+  return frame.status;
+}
+
+StatusOr<Executor> PipelineGraph::ExecuteCommand(
+    const HighCommand& request, TransactionContext& ctx,
+    const CommandHandler& handler) {
+  HighProgram::Node effect;
+  effect.op = HighOp::kCommand;
+  effect.command = request;
+  const HighProgram program({std::move(effect)});
+  RETURN_IF_FAIL(program.GetStatus());
+  const auto command = *program.Instructions().front().command;
+  struct CommandFrame {
+    TransactionContext& ctx;
+    const CommandHandler& handler;
+    const HighProgram& program;
+    StatusOr<Executor> result{Status::kUnknown};
+    std::exception_ptr exception;
+    static int32_t Check(void* f, uint32_t) noexcept {
+      auto& frame = *static_cast<CommandFrame*>(f);
+      auto status = frame.ctx.txn_.CheckStatementTimeout();
+      if (status.ok()) return 1;
+      frame.result = std::move(status);
+      return -1;
+    }
+    static int32_t Execute(void* f, uint32_t opcode) noexcept {
+      auto& frame = *static_cast<CommandFrame*>(f);
+      try {
+        frame.result = frame.handler(static_cast<StatementType>(opcode));
+        return frame.result.HasValue() ? 1 : -1;
+      } catch (...) {
+        frame.exception = std::current_exception();
+        return -1;
+      }
+    }
+    // A write cursor may perform the mutation on its first pull. Keep that
+    // pull lazy, including on cache hits. Effects are single-consumer sources
+    // with no reset factory, so the scheduler can never reopen a write.
+    static int32_t BindResult(void* f, uint32_t opcode) noexcept {
+      auto& frame = *static_cast<CommandFrame*>(f);
+      try {
+        if (!frame.result.Value()) return 1;
+        PipelineGraph graph;
+        auto label = StatementTypeName(static_cast<StatementType>(opcode));
+        graph.column_flow = frame.program.Explain();
+        auto& output = graph.stages.emplace_back();
+        output.id = 0;
+        output.name = "Output";
+        output.source = std::make_shared<StreamingExecutorSource>(
+            frame.result.MoveValue(), std::move(label));
+        frame.result = Executor(
+            std::make_shared<PipelineExecutor>(&frame.ctx, std::move(graph)));
+        return 1;
+      } catch (...) {
+        frame.exception = std::current_exception();
+        return -1;
+      }
+    }
+  };
+  // DDL and DML can change the transaction during preparation. Check the
+  // deadline before entering the runtime and never retry a completed effect.
+  CommandFrame frame{ctx, handler, program, Status::kUnknown, {}};
+  const std::array<LowControl::Block, 3> blocks{
+      {{CommandFrame::Check, static_cast<uint32_t>(command.mode),
+        LowControl::kExit},
+       {CommandFrame::Execute, static_cast<uint32_t>(command.opcode),
+        LowControl::kExit},
+       {CommandFrame::BindResult, static_cast<uint32_t>(command.opcode),
+        LowControl::kExit}}};
+  const bool relational = command.opcode == StatementType::kSelect &&
+                          command.mode != HighCommand::Mode::kExplain;
+  LowControl(
+      std::span<const LowControl::Block>(blocks).first(relational ? 2 : 3))
+      .Run(&frame);
+  if (frame.exception) std::rethrow_exception(frame.exception);
+  return std::move(frame.result);
+}
+
+void PipelineContext::BeginWave(
+    std::span<const PipelineStage> stages) noexcept {
+  wave_share_ = wave_floor_ = 0;
+  if (stages.empty()) return;
+  for (const auto& stage : stages) {
+    if (stage.sink) wave_floor_ += stage.sink->MinWorkerBudgetBytes();
+  }
+  // Budget before Init registers consumers. Otherwise the first independent
+  // build can plan against the entire grant while its siblings are opening.
+  const size_t granted = grant.GrantedBytes();
+  if (granted) {
+    const size_t available = granted - std::min(grant.UsedBytes(), granted);
+    wave_share_ = std::max<size_t>(1, available / stages.size());
+  } else if (stages.size() > 1 && grant.Unlimited()) {
+    wave_share_ = std::max<size_t>(1, OperatorBudgetBytes() / stages.size());
+  }
+}
+
+Status PipelineContext::Reclaim(PipelineSink& sink,
+                                std::optional<size_t> worker) {
+  RETURN_IF_FAIL(worker ? sink.OnSpillRequested(this, *worker)
+                        : sink.OnSpillRequested(this));
+  const size_t floor = grant.GrantedBytes() >= (size_t{8} << 20)
+                           ? size_t{2} << 20
+                           : size_t{64} << 10;
+  (void)grant.ReleaseUnusedGrantForReclaim(
+      std::max({floor, wave_floor_, sink.MinWorkerBudgetBytes()}));
   return Status::kSuccess;
 }
 
-Status ConsumeStageBatch(PipelineContext* ctx, PipelineSink* sink,
-                         size_t worker_id, bool single_worker,
-                         const DataChunk& chunk) {
-  RETURN_IF_FAIL(sink->Consume(ctx, worker_id, chunk));
-  if (ctx->grant.SpillRequested()) {
-    RETURN_IF_FAIL(single_worker ? sink->OnSpillRequested(ctx)
-                                 : sink->OnSpillRequested(ctx, worker_id));
-    const size_t min_retain =
-        ctx->grant.GrantedBytes() >= (size_t{8} << 20)
-            ? std::max<size_t>(size_t{2} << 20, sink->MinWorkerBudgetBytes())
-            : std::max<size_t>(size_t{64} << 10, sink->MinWorkerBudgetBytes());
-    (void)ctx->grant.ReleaseUnusedGrantForReclaim(min_retain);
-  }
-  return Status::kSuccess;
-}
-
+namespace {
 StatusOr<std::vector<OpVec>> BuildWorkerOpChains(PipelineContext* ctx,
                                                  const OpVec& ops, size_t dop) {
   std::vector<OpVec> worker_ops(dop);
@@ -307,26 +539,27 @@ StatusOr<std::vector<OpVec>> BuildWorkerOpChains(PipelineContext* ctx,
 }
 
 size_t ComputeStageDop(PipelineContext* ctx, const PipelineStage& stage) {
-  const bool all_ops_parallel = std::ranges::all_of(
-      stage.operators,
-      [](const auto& op) { return op != nullptr && op->IsParallelSafe(); });
-  if (ctx->permitted_dop <= 1 || !stage.sink->SupportsParallelConsume() ||
-      !all_ops_parallel) {
+  const bool output = !stage.sink;
+  if (ctx->permitted_dop <= 1 || !stage.source ||
+      (output ? !stage.source->SupportsParallelRoot() ||
+                    !stage.source->SupportsParallelPull()
+              : !stage.sink->SupportsParallelConsume()))
     return 1;
-  }
-  const size_t min_dop_bytes =
-      std::max<size_t>(size_t{64} << 10, stage.sink->MinWorkerBudgetBytes());
+  for (const auto& op : stage.operators)
+    if (!op || !op->IsParallelSafe() || (output && op->MaxInputDemand()))
+      return 1;
+  const size_t min_dop_bytes = std::max<size_t>(
+      size_t{64} << 10, output ? 0 : stage.sink->MinWorkerBudgetBytes());
   size_t budget = ctx->OperatorBudgetBytes();
-  if (ctx->grant.GrantedBytes() > 0) {
-    const size_t rem =
-        ctx->grant.GrantedBytes() > ctx->grant.UsedBytes()
-            ? (ctx->grant.GrantedBytes() - ctx->grant.UsedBytes())
-            : 0;
-    budget = std::min(budget, rem);
+  const auto granted = ctx->grant.GrantedBytes();
+  if (granted) {
+    const size_t used = ctx->grant.UsedBytes();
+    // ComputeEffectiveDop interprets zero as unlimited.
+    if (used >= granted) return 1;
+    budget = std::min(budget, granted - used);
   }
-  if (stage.source != nullptr && stage.source->RequiresBufferMemoryGrant()) {
-    budget /= 2;
-  }
+  if (stage.source->RequiresBufferMemoryGrant()) budget /= 2;
+  if (!budget && !ctx->grant.Unlimited()) return 1;
   size_t dop = QueryMemoryGrant::ComputeEffectiveDop(ctx->permitted_dop, budget,
                                                      min_dop_bytes);
   if (dop <= 1) {
@@ -339,23 +572,15 @@ size_t ComputeStageDop(PipelineContext* ctx, const PipelineStage& stage) {
   if (dop <= 1) {
     return dop;
   }
-  const std::optional<uint64_t> est_rows =
-      stage.source->EstimatedRowCount().has_value()
-          ? stage.source->EstimatedRowCount()
-          : (stage.estimated_input_rows.has_value()
-                 ? stage.estimated_input_rows
-                 : stage.source->TryExactUnfilteredRowCount(ctx));
-  if (est_rows.has_value()) {
-    // 0-row estimate with >1 morsels means missing stats, not an empty input.
-    const bool zero_est_with_parallel_work =
-        *est_rows == 0 && max_w.has_value() && *max_w > 1;
-    constexpr uint64_t kRowsPerWorker = 1024;
-    if (!zero_est_with_parallel_work &&
-        *est_rows < static_cast<uint64_t>(dop) * kRowsPerWorker) {
-      dop = std::max<size_t>(
-          1, static_cast<size_t>((*est_rows + kRowsPerWorker - 1) /
-                                 kRowsPerWorker));
-    }
+  auto rows = stage.source->EstimatedRowCount();
+  if (!rows) rows = stage.estimated_input_rows;
+  if (!rows && !output) rows = stage.source->TryExactUnfilteredRowCount(ctx);
+  if (!rows || (*rows == 0 && (output || (max_w && *max_w > 1)))) return dop;
+  const size_t rows_per_worker = output ? 2048 : 1024;
+  if (output && *rows < 2 * rows_per_worker) return 1;
+  if (*rows / rows_per_worker < dop) {
+    dop = std::max<size_t>(
+        1, *rows / rows_per_worker + (*rows % rows_per_worker != 0));
   }
   return dop;
 }
@@ -398,6 +623,8 @@ Status DeferredPipelineSource::RequireBound(const char* action) const {
 }
 
 Status DeferredPipelineSource::Open(PipelineContext* ctx) {
+  if (!bound_ && on_demand_ && ctx && ctx->publish_stage && upstream_stage_id_)
+    RETURN_IF_FAIL(ctx->publish_stage(*upstream_stage_id_));
   RETURN_IF_FAIL(RequireBound("opened"));
   return bound_->Open(ctx);
 }
@@ -505,21 +732,31 @@ void PipelineExecutor::EnsureStageDescriptions() const {
 }
 
 PipelineExecutor::~PipelineExecutor() {
-  root_source_.reset();
-  root_ops_.clear();
-  root_worker_ops_.clear();
-  root_prefetch_chunks_.clear();
-  root_batch_scratch_ = DataChunk{};
-  scratch_chunk_ = DataChunk{};
-  graph_.stages.clear();
-  graph_.shared_cte_states.clear();
+  ReleaseExecutionState();
   ctx_.reset();
 }
 
-Status PipelineExecutor::ApplyOperators(
-    const std::vector<std::shared_ptr<PipelineOperator>>& ops, DataChunk* chunk,
-    bool* exhausted) {
-  return ApplyOperatorChain(ctx_.get(), ops, chunk, &scratch_chunk_, exhausted);
+void PipelineExecutor::ReleaseExecutionState() noexcept {
+  root_eval_ctx_.reset();
+  root_code_.reset();
+  root_source_.reset();
+  root_ops_.clear();
+  root_worker_ops_.clear();
+  root_outputs_.clear();
+  root_batch_scratch_ = DataChunk{};
+  scratch_chunk_ = DataChunk{};
+  for (auto& stage : graph_.stages) {
+    stage.operators.clear();
+    stage.source.reset();
+    stage.sink.reset();
+    stage.output_binding.reset();
+  }
+  graph_.shared_cte_states.clear();
+  if (ctx_ && !grant_released_) {
+    ctx_->shared_cte_states.clear();
+    ctx_->grant.ReleaseGrant();
+    grant_released_ = true;
+  }
 }
 
 class PipelineEvaluationContext final : public EvaluationContext {
@@ -527,6 +764,7 @@ class PipelineEvaluationContext final : public EvaluationContext {
   explicit PipelineEvaluationContext(PipelineContext* ctx) noexcept
       : ctx_(ctx) {}
   ~PipelineEvaluationContext() override { FlushHits(); }
+  PipelineContext* Context() const noexcept { return ctx_; }
 
   void FlushHits() noexcept {
     if (ctx_ != nullptr && local_cache_hits_ > 0) {
@@ -581,6 +819,15 @@ class PipelineEvaluationContext final : public EvaluationContext {
               for (slot_t c = 0; c < sc.ColumnCount(); ++c) {
                 inner_cols.insert(AsciiToLower(sc.GetColumn(c).Name().name));
               }
+            } else if (const auto& resolve =
+                           ctx_->subquery_executor.inherited_schema;
+                       resolve) {
+              if (const Schema* schema = resolve(statement, s.table)) {
+                for (size_t c = 0; c < schema->ColumnCount(); ++c) {
+                  inner_cols.insert(
+                      AsciiToLower(schema->GetColumn(c).Name().name));
+                }
+              }
             }
           }
           if (s.query) {
@@ -596,6 +843,7 @@ class PipelineEvaluationContext final : public EvaluationContext {
           }
         }
         std::vector<slot_t> outer_slots;
+        bool unresolved_qualifier = false;
         auto add_outer_match = [&](const ColumnName& cn) {
           auto find_slot = [&](const ColumnName& probe) -> int {
             const int exact = outer_schema->Offset(probe);
@@ -626,8 +874,12 @@ class PipelineEvaluationContext final : public EvaluationContext {
               off = find_slot(ColumnName(cn.schema, cn.name.substr(0, dot)));
             }
           }
+          // A binder may resolve a qualifier in an enclosing scope (for
+          // example, a write target alias). Its value is not represented
+          // by this physical schema, so a cache key here would be incomplete.
           if (off < 0 && !cn.schema.empty()) {
-            off = find_slot(ColumnName("", cn.schema));
+            unresolved_qualifier = true;
+            return;
           }
           if (off >= 0) {
             outer_slots.push_back(static_cast<slot_t>(off));
@@ -716,6 +968,7 @@ class PipelineEvaluationContext final : public EvaluationContext {
           }
         };
         scan_stmt(scan_stmt, statement);
+        if (unresolved_qualifier) return std::nullopt;
         std::sort(outer_slots.begin(), outer_slots.end());
         outer_slots.erase(std::unique(outer_slots.begin(), outer_slots.end()),
                           outer_slots.end());
@@ -797,6 +1050,208 @@ class PipelineEvaluationContext final : public EvaluationContext {
   std::unordered_map<std::string, SubqueryResult> subquery_cache_;
 };
 
+std::shared_ptr<OocSharedCteState> PipelineContext::InheritedCte(
+    TransactionContext& txn, uint64_t identity) {
+  const auto* eval = dynamic_cast<const PipelineEvaluationContext*>(
+      ActiveThreadEvaluationContext());
+  const auto* parent = eval ? eval->Context() : nullptr;
+  if (!parent || parent->txn != &txn) return {};
+  const auto& states = parent->shared_cte_states;
+  const auto it = states.find(identity);
+  return it != states.end() ? it->second : nullptr;
+}
+
+namespace {
+// A ready task owns its logical worker slot across dispatches. Only the
+// dispatcher transfers ownership, after the sink has committed a whole batch.
+struct StageTask {
+  DataChunk batch;
+  DataChunk scratch;
+  Status status{Status::kSuccess};
+  bool retry_pull{false};
+};
+
+Status RunStageTasks(PipelineContext* ctx, PipelineStage* stage, size_t dop,
+                     bool parallel_pull, const LowControl& code) {
+  std::vector<OpVec> chains;
+  if (dop == 1) {
+    for (const auto& op : stage->operators) {
+      RETURN_IF_FAIL(op->Open(ctx));
+    }
+  } else {
+    ASSIGN_OR_RETURN(std::vector<OpVec>, opened,
+                     BuildWorkerOpChains(ctx, stage->operators, dop));
+    chains = std::move(opened);
+  }
+  std::vector<StageTask> tasks(dop);
+  std::vector<size_t> ready;
+  ready.reserve(dop);
+  size_t head = 0, queued = dop;
+  for (size_t id = 0; id < dop; ++id) ready.push_back(id);
+  std::mutex queue_mu;
+  std::mutex source_mu;
+  std::atomic<bool> stop{false};
+  const auto deadline = Transaction::ThreadStatementDeadlineNs();
+  auto resume = [&](size_t id) -> StatusOr<bool> {
+    StageTask& task = tasks[id];
+    auto& ops = dop == 1 ? stage->operators : chains[id];
+    bool exhausted = false;
+    BatchFrame frame{ctx,
+                     ops,
+                     &task.batch,
+                     &task.scratch,
+                     &exhausted,
+                     stage->source.get(),
+                     stage->sink.get(),
+                     id,
+                     parallel_pull,
+                     kDefaultVectorSize,
+                     dop > 1 ? &source_mu : nullptr,
+                     &stop};
+    frame.remaining = 32;
+    frame.retry_pull = &task.retry_pull;
+    code.Run(&frame);
+    if (!frame.status.ok()) {
+      // Retry only an uncommitted serial pull. Never replay a consumer.
+      if (!frame.failed_pull || dop != 1 || task.retry_pull ||
+          frame.status.GetCode() != StatusCode::kMemoryLimitExceeded)
+        return frame.status;
+      task.retry_pull = true;
+      RETURN_IF_FAIL(ctx->Reclaim(*stage->sink));
+      return true;
+    }
+    if (!frame.pulled) {
+      if (!parallel_pull) stop.store(true, std::memory_order_release);
+      return false;
+    }
+    return !stop.load(std::memory_order_acquire);
+  };
+  auto dispatch = [&](size_t) {
+    Transaction::ScopedThreadStatementDeadline deadline_guard(deadline);
+    OocQueryScope worker_ooc_scope(&ctx->ooc_metrics);
+    PipelineEvaluationContext eval(ctx);
+    ScopedThreadEvaluationContext eval_guard(ctx->subquery_executor ? &eval
+                                                                    : nullptr);
+    while (!stop.load(std::memory_order_acquire)) {
+      size_t id;
+      {
+        std::scoped_lock lock(queue_mu);
+        if (queued == 0) return;
+        id = ready[head];
+        head = (head + 1) % dop;
+        --queued;
+      }
+      bool requeue = false;
+      tasks[id].status = RunExceptionSafe(
+          [&]() -> Status {
+            ASSIGN_OR_RETURN(bool, again, resume(id));
+            requeue = again;
+            return Status::kSuccess;
+          },
+          "pipeline stage task out of memory");
+      if (!tasks[id].status.ok()) {
+        stop.store(true, std::memory_order_release);
+      } else if (!requeue) {
+        // Only the owner can retire the slot. Other workers may still be
+        // reading the same producer through their own batch references.
+        tasks[id].batch = DataChunk{};
+        tasks[id].scratch = DataChunk{};
+        if (dop > 1) chains[id].clear();
+      } else {
+        std::scoped_lock lock(queue_mu);
+        ready[(head + queued) % dop] = id;
+        ++queued;
+      }
+    }
+  };
+  if (dop == 1) {
+    dispatch(0);
+  } else {
+    RETURN_IF_FAIL(RunParallelTasks(dop, dispatch));
+  }
+  for (const auto& task : tasks) {
+    RETURN_IF_FAIL(task.status);
+  }
+  if (dop > 1 && ctx->grant.SpillRequested())
+    RETURN_IF_FAIL(ctx->Reclaim(*stage->sink));
+  return Status::kSuccess;
+}
+
+// The driver owns the publication barrier. A failed operation branches
+// directly out of the compiled program, never through Combine or Finalize.
+struct StageFrame {
+  PipelineContext* ctx;
+  PipelineStage* stage;
+  const LowControl& batch;
+  size_t dop{1};
+  bool parallel{};
+  Status status{Status::kSuccess};
+  std::shared_ptr<PipelineSource> output;
+
+  StatusOr<bool> Count() {
+    if (!stage->operators.empty()) return true;
+    auto rows = stage->source->TryExactUnfilteredRowCount(ctx);
+    if (!rows) return true;
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
+                     stage->sink->TryConsumeExactRowCount(ctx, *rows));
+    output = std::move(src);
+    return !output;
+  }
+  StatusOr<bool> Init() {
+    dop = ComputeStageDop(ctx, *stage);
+    RETURN_IF_FAIL(stage->sink->Init(ctx, dop));
+    return true;
+  }
+  StatusOr<bool> Open() {
+    parallel = dop > 1 && stage->source->SupportsParallelPull();
+    RETURN_IF_FAIL(parallel ? stage->source->OpenParallel(ctx, dop)
+                            : stage->source->Open(ctx));
+    return true;
+  }
+  StatusOr<bool> Consume() {
+    RETURN_IF_FAIL(RunStageTasks(ctx, stage, dop, parallel, batch));
+    return true;
+  }
+  StatusOr<bool> Combine() {
+    RETURN_IF_FAIL(stage->sink->Combine(ctx));
+    return true;
+  }
+  StatusOr<bool> Finalize() {
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
+                     stage->sink->Finalize(ctx));
+    output = std::move(src);
+    return true;
+  }
+  StatusOr<bool> Publish() {
+    if (stage->output_binding) stage->output_binding->Bind(std::move(output));
+    return true;
+  }
+  template <auto Method>
+  static int32_t Invoke(void* opaque, uint32_t) noexcept {
+    auto& frame = *static_cast<StageFrame*>(opaque);
+    auto rc = RunExceptionSafe([&] { return (frame.*Method)(); },
+                               "pipeline stage failed");
+    if (rc.HasValue()) return rc.Value();
+    frame.status = rc.GetStatus();
+    return -1;
+  }
+};
+
+LowControl LowerBarrier() {
+  using F = StageFrame;
+  constexpr auto exit = LowControl::kExit;
+  const std::array<LowControl::Block, 7> code{
+      {{F::Invoke<&F::Count>, 0, 6},
+       {F::Invoke<&F::Init>, 0, exit},
+       {F::Invoke<&F::Open>, 0, exit},
+       {F::Invoke<&F::Consume>, 0, exit},
+       {F::Invoke<&F::Combine>, 0, exit},
+       {F::Invoke<&F::Finalize>, 0, exit},
+       {F::Invoke<&F::Publish>, 0, exit}}};
+  return LowControl(code);
+}
+}  // namespace
+
 Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
   if (!stage->source || !stage->sink) {
     return StatusError(StatusCode::kRuntimeError,
@@ -812,6 +1267,9 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
     StageCleanupGuard(StageCleanupGuard&&) = delete;
     StageCleanupGuard& operator=(StageCleanupGuard&&) = delete;
     ~StageCleanupGuard() {
+      // Downstream edges own the binding after publication. The producer
+      // must not pin its output beyond the last actual reader.
+      stage->output_binding.reset();
       stage->operators.clear();
       stage->source.reset();
       stage->sink.reset();
@@ -834,180 +1292,76 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
       stage_source_dumps_[stage->id] = oss.str();
     }
   };
-  if (stage->operators.empty()) {
-    if (const std::optional<uint64_t> exact_rows =
-            stage->source->TryExactUnfilteredRowCount(ctx_.get());
-        exact_rows.has_value()) {
-      ASSIGN_OR_RETURN(
-          std::shared_ptr<PipelineSource>, fast_src,
-          stage->sink->TryConsumeExactRowCount(ctx_.get(), *exact_rows));
-      if (fast_src != nullptr) {
-        if (stage->output_binding != nullptr) {
-          stage->output_binding->Bind(std::move(fast_src));
-        }
-        capture_stage_explain();
-        return Status::kSuccess;
-      }
-    }
-  }
-  const size_t dop = ComputeStageDop(ctx_.get(), *stage);
+  const auto batch = LowerBatch(stage->operators, true,
+                                !stage->sink->SupportsSelectionInput());
+  const auto barrier = LowerBarrier();
+  StageFrame frame{ctx_.get(), stage, batch, 1, false, Status::kSuccess, {}};
+  barrier.Run(&frame);
+  RETURN_IF_FAIL(frame.status);
   {
     std::scoped_lock lock(stage_meta_mu_);
-    ctx_->effective_dop = std::max(ctx_->effective_dop, dop);
-  }
-
-  RETURN_IF_FAIL(stage->sink->Init(ctx_.get(), dop));
-  const bool parallel_pull = dop > 1 && stage->source->SupportsParallelPull();
-  RETURN_IF_FAIL(parallel_pull ? stage->source->OpenParallel(ctx_.get(), dop)
-                               : stage->source->Open(ctx_.get()));
-  if (dop == 1) {
-    for (const auto& op : stage->operators) {
-      RETURN_IF_FAIL(op->Open(ctx_.get()));
-    }
-    DataChunk batch;
-    DataChunk local_scratch;
-    bool exhausted = false;
-    while (!exhausted) {
-      RETURN_IF_FAIL(ctx_->CheckCancelled());
-      batch.Reset();
-      StatusOr<bool> next_or = stage->source->NextBatch(ctx_.get(), &batch);
-      if (!next_or.HasValue() &&
-          next_or.GetStatus().GetCode() == StatusCode::kMemoryLimitExceeded) {
-        // Cooperative intra-stage reclaim so a memory-bearing source can
-        // allocate its next slice.
-        RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx_.get()));
-        const size_t min_retain =
-            ctx_->grant.GrantedBytes() >= (size_t{8} << 20)
-                ? std::max<size_t>(size_t{2} << 20,
-                                   stage->sink->MinWorkerBudgetBytes())
-                : std::max<size_t>(size_t{64} << 10,
-                                   stage->sink->MinWorkerBudgetBytes());
-        (void)ctx_->grant.ReleaseUnusedGrantForReclaim(min_retain);
-        batch.Reset();
-        next_or = stage->source->NextBatch(ctx_.get(), &batch);
-      }
-      if (!next_or.HasValue()) {
-        return next_or.GetStatus();
-      }
-      if (!next_or.Value()) {
-        break;
-      }
-      RETURN_IF_FAIL(ApplyOperatorChain(
-          ctx_.get(), stage->operators, &batch, &local_scratch, &exhausted,
-          !stage->sink->SupportsSelectionInput()));
-      if (!batch.Empty()) {
-        RETURN_IF_FAIL(ConsumeStageBatch(ctx_.get(), stage->sink.get(), 0,
-                                         /*single_worker=*/true, batch));
-      }
-    }
-  } else {
-    ASSIGN_OR_RETURN(std::vector<OpVec>, worker_ops,
-                     BuildWorkerOpChains(ctx_.get(), stage->operators, dop));
-    const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
-    std::mutex source_mu;
-    std::atomic<bool> stop{false};
-    std::vector<Status> worker_statuses(dop, Status::kSuccess);
-
-    const Status parallel_status = RunParallelTasks(dop, [&](size_t worker_id) {
-      Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
-      OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics);
-      PipelineEvaluationContext worker_eval_ctx(ctx_.get());
-      ScopedThreadEvaluationContext worker_eval_guard(
-          ctx_->subquery_executor ? &worker_eval_ctx : nullptr);
-      DataChunk batch;
-      DataChunk scratch;
-      auto fail_worker = [&](const Status& st) {
-        worker_statuses[worker_id] = st;
-        stop.store(true, std::memory_order_release);
-      };
-      const Status worker_run_st = RunExceptionSafe(
-          [&]() -> Status {
-            while (!stop.load(std::memory_order_acquire)) {
-              if (const Status st = ctx_->CheckCancelled(); !st.ok()) {
-                fail_worker(st);
-                break;
-              }
-              StatusOr<bool> next_or = false;
-              if (parallel_pull) {
-                batch.Reset();
-                next_or = stage->source->NextBatchParallel(ctx_.get(),
-                                                           worker_id, &batch);
-              } else {
-                std::scoped_lock lock(source_mu);
-                if (stop.load(std::memory_order_acquire)) {
-                  break;
-                }
-                batch.Reset();
-                next_or = stage->source->NextBatch(ctx_.get(), &batch);
-              }
-              if (!next_or.HasValue()) {
-                fail_worker(next_or.GetStatus());
-                break;
-              }
-              if (!next_or.Value()) {
-                if (!parallel_pull) {
-                  stop.store(true, std::memory_order_release);
-                }
-                break;
-              }
-              bool exhausted = false;
-              if (const Status st = ApplyOperatorChain(
-                      ctx_.get(), worker_ops[worker_id], &batch, &scratch,
-                      &exhausted, !stage->sink->SupportsSelectionInput());
-                  !st.ok()) {
-                fail_worker(st);
-                break;
-              }
-              if (exhausted) {
-                stop.store(true, std::memory_order_release);
-              }
-              if (!batch.Empty()) {
-                if (const Status st = ConsumeStageBatch(
-                        ctx_.get(), stage->sink.get(), worker_id,
-                        /*single_worker=*/false, batch);
-                    !st.ok()) {
-                  fail_worker(st);
-                  break;
-                }
-              }
-            }
-            return Status::kSuccess;
-          },
-          "pipeline stage worker out of memory");
-      if (!worker_run_st.ok()) {
-        fail_worker(worker_run_st);
-      }
-    });
-    RETURN_IF_FAIL(parallel_status);
-    for (const Status& st : worker_statuses) {
-      RETURN_IF_FAIL(st);
-    }
-    if (ctx_->grant.SpillRequested()) {
-      RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx_.get()));
-      const size_t min_retain =
-          ctx_->grant.GrantedBytes() >= (size_t{8} << 20)
-              ? std::max<size_t>(size_t{2} << 20,
-                                 stage->sink->MinWorkerBudgetBytes())
-              : std::max<size_t>(size_t{64} << 10,
-                                 stage->sink->MinWorkerBudgetBytes());
-      (void)ctx_->grant.ReleaseUnusedGrantForReclaim(min_retain);
-    }
-  }
-
-  RETURN_IF_FAIL(stage->sink->Combine(ctx_.get()));
-  ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, out_src,
-                   stage->sink->Finalize(ctx_.get()));
-  if (stage->output_binding != nullptr) {
-    stage->output_binding->Bind(std::move(out_src));
+    ctx_->effective_dop = std::max(ctx_->effective_dop, frame.dop);
+    ++(batch.Native() && barrier.Native() ? ctx_->native_stages
+                                          : ctx_->interpreted_stages);
   }
   capture_stage_explain();
   return Status::kSuccess;
+}
+
+// Sink publication happens at the end of a wave. The largest predecessor
+// suffices because completed stages always form a prefix of the graph.
+void PipelineGraph::RequirePublication(size_t writer,
+                                       const PipelineSource* reader) {
+  if (!reader) return;
+  for (auto& stage : stages)
+    if (stage.source.get() == reader && stage.ready_after)
+      stage.ready_after = std::max(*stage.ready_after, writer + 1);
+}
+
+Status PipelineGraph::Verify() const {
+  for (size_t i = 0; i < stages.size(); ++i) {
+    const auto& st = stages[i];
+    auto invalid = [&](const std::string& why) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "Pipeline stage " + std::to_string(i) + ": " + why);
+    };
+    if (st.ready_after && *st.ready_after > i)
+      return invalid("reader precedes publication");
+    if (st.output_binding) {
+      auto owner = st.output_binding->UpstreamStageId();
+      if (owner && *owner != i)
+        return invalid("output belongs to a different writer");
+    }
+    auto* source = dynamic_cast<const DeferredPipelineSource*>(st.source.get());
+    if (!source) continue;
+    auto owner = source->UpstreamStageId();
+    if (!owner) continue;
+    if (*owner >= i || stages[*owner].output_binding.get() != source ||
+        !stages[*owner].sink)
+      return invalid("invalid deferred input writer");
+    if (st.ready_after && *st.ready_after <= *owner)
+      return invalid("missing deferred input dependency");
+  }
+  return Status::kSuccess;
+}
+
+size_t PipelineGraph::WaveEnd(size_t begin) const {
+  size_t end = begin;
+  while (end + 1 < stages.size()) {
+    const auto& st = stages[end];
+    if (!st.ready_after || *st.ready_after > begin || !st.source ||
+        st.source->HasRuntimeFilterDependency() || st.output_binding)
+      break;
+    ++end;
+  }
+  return std::max(begin + 1, end);
 }
 
 Status PipelineExecutor::Initialize() {
   if (initialized_) {
     return Status::kSuccess;
   }
+  RETURN_IF_FAIL(graph_.Verify());
   // Publish initialization only after all stages open successfully.
   // NextBatch records any initialization failure as a sticky executor error.
   QueryMemoryGrant grant;
@@ -1024,6 +1378,7 @@ Status PipelineExecutor::Initialize() {
   // Derive DOP from OperatorBudgetBytes() so DOP matches sink budgets.
   ctx_ = std::make_unique<PipelineContext>(txn_, std::move(grant));
   ctx_->subquery_executor = graph_.subquery_executor;
+  ctx_->shared_cte_states = std::move(graph_.shared_cte_states);
 
   const size_t min_dop_bytes = size_t{64} << 10;
   ctx_->permitted_dop = QueryMemoryGrant::ComputeEffectiveDop(
@@ -1033,19 +1388,6 @@ Status PipelineExecutor::Initialize() {
   if (graph_.stages.empty()) {
     return StatusError(StatusCode::kRuntimeError,
                        "pipeline graph has no stages");
-  }
-
-  if (graph_.try_fused_root) {
-    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, source,
-                     graph_.try_fused_root(*ctx_));
-    graph_.try_fused_root = {};
-    if (source) {
-      stage_descriptions_.clear();
-      pipeline_summary_cache_.clear();
-      stage_descriptions_built_ = false;
-      graph_.stages.clear();
-      graph_.stages.emplace_back().source = std::move(source);
-    }
   }
 
   const bool has_blocking_stage =
@@ -1060,20 +1402,22 @@ Status PipelineExecutor::Initialize() {
     }
   }
 
-  auto is_independent_wave_stage = [&](size_t idx) -> bool {
-    const PipelineStage& st = graph_.stages[idx];
-    return st.independent_build && st.source != nullptr &&
-           !st.source->HasRuntimeFilterDependency() &&
-           st.output_binding == nullptr;
+  ctx_->publish_stage = [this](size_t id) -> Status {
+    if (id >= graph_.stages.size()) return Status::kInvalidArgument;
+    auto& stage = graph_.stages[id];
+    if (!stage.output_binding || !stage.output_binding->OnDemand())
+      return Status::kInvalidArgument;
+    RETURN_IF_FAIL(ctx_->CheckCancelled());
+    return ExecuteBlockingStage(&stage);
   };
   for (size_t i = 0; i + 1 < graph_.stages.size();) {
-    size_t wave_end = i;
-    if (ctx_->permitted_dop > 1 && is_independent_wave_stage(i)) {
-      while (wave_end + 1 < graph_.stages.size() &&
-             is_independent_wave_stage(wave_end)) {
-        ++wave_end;
-      }
+    const auto& binding = graph_.stages[i].output_binding;
+    if (binding && binding->OnDemand()) {
+      ++i;
+      continue;
     }
+    const size_t wave_end = ctx_->permitted_dop > 1 ? graph_.WaveEnd(i) : i + 1;
+    ctx_->BeginWave(std::span(graph_.stages).subspan(i, wave_end - i));
     if (wave_end > i + 1) {
       const size_t wave_len = wave_end - i;
       std::vector<Status> wave_statuses(wave_len, Status::kSuccess);
@@ -1096,6 +1440,7 @@ Status PipelineExecutor::Initialize() {
   }
 
   PipelineStage& root = graph_.stages.back();
+  ctx_->BeginWave(std::span(graph_.stages).last(1));
   if (root.sink != nullptr) {
     auto binding = std::make_shared<DeferredPipelineSource>("RootSinkOutput");
     root.output_binding = binding;
@@ -1111,40 +1456,7 @@ Status PipelineExecutor::Initialize() {
     return StatusError(StatusCode::kRuntimeError,
                        "pipeline root stage has null source");
   }
-  size_t root_dop = 1;
-  if (root.sink == nullptr && ctx_->permitted_dop > 1 &&
-      root_source_->SupportsParallelRoot() &&
-      root_source_->SupportsParallelPull()) {
-    const bool all_root_ops_parallel =
-        std::ranges::all_of(root_ops_, [](const auto& op) {
-          return op != nullptr && op->IsParallelSafe() &&
-                 !op->MaxInputDemand().has_value();
-        });
-    if (all_root_ops_parallel) {
-      root_dop = ctx_->permitted_dop;
-      if (const std::optional<size_t> max_w =
-              root_source_->MaxParallelWorkers(ctx_.get());
-          max_w.has_value()) {
-        root_dop = std::min(root_dop, std::max<size_t>(1, *max_w));
-      }
-      const std::optional<uint64_t> est_rows =
-          root_source_->EstimatedRowCount().has_value()
-              ? root_source_->EstimatedRowCount()
-              : root.estimated_input_rows;
-      if (est_rows.has_value() && *est_rows > 0) {
-        constexpr uint64_t kRootRowsPerWorker = 2048;
-        if (*est_rows < kRootRowsPerWorker * 2) {
-          root_dop = 1;
-        } else {
-          root_dop = std::min(
-              root_dop,
-              std::max<size_t>(
-                  1, static_cast<size_t>((*est_rows + kRootRowsPerWorker - 1) /
-                                         kRootRowsPerWorker)));
-        }
-      }
-    }
-  }
+  const size_t root_dop = root.sink ? 1 : ComputeStageDop(ctx_.get(), root);
   if (root_dop > 1) {
     RETURN_IF_FAIL(root_source_->OpenParallel(ctx_.get(), root_dop));
     ASSIGN_OR_RETURN(std::vector<OpVec>, wops,
@@ -1159,6 +1471,8 @@ Status PipelineExecutor::Initialize() {
       RETURN_IF_FAIL(op->Open(ctx_.get()));
     }
   }
+  root_code_.emplace(LowerBatch(root_ops_, true, root_dop == 1));
+  ++(root_code_->Native() ? ctx_->native_stages : ctx_->interpreted_stages);
   completed_metrics_ = ctx_->Snapshot();
   initialized_ = true;
   return Status::kSuccess;
@@ -1175,8 +1489,7 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
         if (!initialized_) {
           RETURN_IF_FAIL(Initialize());
         }
-        if ((root_exhausted_ &&
-             root_prefetch_idx_ >= root_prefetch_chunks_.size()) ||
+        if ((root_exhausted_ && root_prefetch_idx_ >= root_outputs_.size()) ||
             !root_source_) {
           return Status::kSuccess;
         }
@@ -1189,46 +1502,31 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
         ScopedThreadEvaluationContext root_eval_guard(root_eval_ctx_.get());
         if (root_parallel_dop_ > 1) {
           while (destination->Empty()) {
-            while (root_prefetch_idx_ < root_prefetch_chunks_.size()) {
-              DataChunk& cur = root_prefetch_chunks_[root_prefetch_idx_];
-              if (cur.Empty() || root_prefetch_row_ >= cur.Size()) {
-                cur.Reset();
+            while (root_prefetch_idx_ < root_outputs_.size()) {
+              auto& output = root_outputs_[root_prefetch_idx_];
+              if (output)
+                RETURN_IF_FAIL(output->DrainBatch(destination, max_rows));
+              if (!output || output->Empty()) {
+                output.reset();
                 ++root_prefetch_idx_;
-                root_prefetch_row_ = 0;
-                continue;
               }
-              if (root_prefetch_row_ == 0 && cur.Size() <= max_rows) {
-                std::swap(*destination, cur);
-                cur.Reset();
-                ++root_prefetch_idx_;
-              } else {
-                const size_t end =
-                    root_prefetch_row_ +
-                    std::min(cur.Size() - root_prefetch_row_, max_rows);
-                for (size_t r = root_prefetch_row_; r < end; ++r) {
-                  destination->AppendFrom(cur, r);
-                }
-                root_prefetch_row_ = end;
-                if (root_prefetch_row_ >= cur.Size()) {
-                  cur.Reset();
-                  ++root_prefetch_idx_;
-                  root_prefetch_row_ = 0;
-                }
-              }
+              if (destination->Empty()) continue;
               break;
             }
             if (!destination->Empty() || root_exhausted_) {
               break;
             }
             RETURN_IF_FAIL(ctx_->CheckCancelled());
-            root_prefetch_chunks_.clear();
+            root_outputs_.clear();
             root_prefetch_idx_ = 0;
-            root_prefetch_row_ = 0;
+            root_outputs_.resize(root_parallel_dop_);
+            // Divide the remaining wave budget before dispatch. Workers own
+            // disjoint output stores until RunParallelTasks joins them.
+            const auto budget = PipelineContext::WorkerBudgetBytes(
+                ctx_->OperatorBudgetBytes(), root_parallel_dop_);
             constexpr size_t kBatchesPerWorkerWave = 4;
             const int64_t deadline_ns =
                 Transaction::ThreadStatementDeadlineNs();
-            std::vector<std::vector<DataChunk>> worker_chunks(
-                root_parallel_dop_);
             std::vector<Status> worker_statuses(root_parallel_dop_,
                                                 Status::kSuccess);
             std::atomic<bool> stop_wave{false};
@@ -1242,38 +1540,20 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
                   OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics);
                   DataChunk batch;
                   DataChunk scratch;
-                  const Status run_st = RunExceptionSafe(
-                      [&]() -> Status {
-                        for (size_t b = 0; b < kBatchesPerWorkerWave; ++b) {
-                          if (stop_wave.load(std::memory_order_acquire)) {
-                            break;
-                          }
-                          RETURN_IF_FAIL(ctx_->CheckCancelled());
-                          batch.Reset();
-                          ASSIGN_OR_RETURN(bool, has_next,
-                                           root_source_->NextBatchParallel(
-                                               ctx_.get(), worker_id, &batch));
-                          if (!has_next) {
-                            root_worker_eof_[worker_id] = 1;
-                            break;
-                          }
-                          bool exhausted = false;
-                          RETURN_IF_FAIL(ApplyOperatorChain(
-                              ctx_.get(), root_worker_ops_[worker_id], &batch,
-                              &scratch, &exhausted));
-                          if (!batch.Empty()) {
-                            worker_chunks[worker_id].push_back(
-                                std::move(batch));
-                            batch = DataChunk{};
-                          }
-                          if (exhausted) {
-                            root_worker_eof_[worker_id] = 1;
-                            break;
-                          }
-                        }
-                        return Status::kSuccess;
-                      },
-                      "pipeline parallel root wave out of memory");
+                  bool exhausted = false;
+                  BatchFrame frame{ctx_.get(), root_worker_ops_[worker_id],
+                                   &batch,     &scratch,
+                                   &exhausted, root_source_.get(),
+                                   nullptr,    worker_id,
+                                   true};
+                  frame.stop = &stop_wave;
+                  frame.output = &root_outputs_[worker_id];
+                  frame.budget = budget;
+                  frame.remaining = kBatchesPerWorkerWave;
+                  root_code_->Run(&frame);
+                  if (!frame.pulled || exhausted)
+                    root_worker_eof_[worker_id] = 1;
+                  const auto& run_st = frame.status;
                   if (!run_st.ok()) {
                     worker_statuses[worker_id] = run_st;
                     stop_wave.store(true, std::memory_order_release);
@@ -1283,12 +1563,13 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
             for (const Status& st : worker_statuses) {
               RETURN_IF_FAIL(st);
             }
-            for (auto& vec : worker_chunks) {
-              for (auto& ch : vec) {
-                if (!ch.Empty()) {
-                  root_prefetch_chunks_.push_back(std::move(ch));
-                }
-              }
+            for (size_t id = 0; id < root_parallel_dop_; ++id) {
+              if (root_worker_eof_[id]) root_worker_ops_[id].clear();
+              auto& store = root_outputs_[id];
+              if (!store) continue;
+              if (ctx_->grant.SpillRequested())
+                RETURN_IF_FAIL(store->ForceSpill());
+              RETURN_IF_FAIL(store->Seal());
             }
             const bool all_eof = std::ranges::all_of(
                 root_worker_eof_, [](uint8_t f) { return f != 0; });
@@ -1296,43 +1577,22 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
               root_exhausted_ = true;
             }
           }
-          if (root_exhausted_ &&
-              root_prefetch_idx_ >= root_prefetch_chunks_.size()) {
-            root_prefetch_chunks_.clear();
+          if (root_exhausted_ && root_prefetch_idx_ >= root_outputs_.size()) {
+            root_outputs_.clear();
             root_worker_ops_.clear();
             root_batch_scratch_ = DataChunk{};
             scratch_chunk_ = DataChunk{};
           }
         } else {
-          while (destination->Empty() && !root_exhausted_) {
-            RETURN_IF_FAIL(ctx_->CheckCancelled());
-            size_t fetch_rows = max_rows;
-            for (const auto& op : root_ops_) {
-              if (const auto demand = op->MaxInputDemand();
-                  demand.has_value()) {
-                fetch_rows = std::min(fetch_rows, *demand);
-                break;
-              }
-              if (!op->IsRowPreserving()) {
-                break;
-              }
-            }
-            if (fetch_rows == 0) {
-              root_exhausted_ = true;
-              break;
-            }
-            root_batch_scratch_.Reset();
-            ASSIGN_OR_RETURN(bool, has_next,
-                             root_source_->NextBatch(
-                                 ctx_.get(), &root_batch_scratch_, fetch_rows));
-            if (!has_next) {
-              root_exhausted_ = true;
-              break;
-            }
+          if (destination->Empty() && !root_exhausted_) {
             bool exhausted = false;
-            RETURN_IF_FAIL(
-                ApplyOperators(root_ops_, &root_batch_scratch_, &exhausted));
-            if (exhausted) {
+            BatchFrame frame{ctx_.get(),      root_ops_,  &root_batch_scratch_,
+                             &scratch_chunk_, &exhausted, root_source_.get(),
+                             nullptr,         0,          false,
+                             max_rows};
+            root_code_->Run(&frame);
+            RETURN_IF_FAIL(frame.status);
+            if (!frame.pulled || exhausted) {
               root_exhausted_ = true;
             }
             if (!root_batch_scratch_.Empty()) {
@@ -1354,11 +1614,18 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
           }
         }
         completed_metrics_ = ctx_->Snapshot();
-        if (root_exhausted_ &&
-            root_prefetch_idx_ >= root_prefetch_chunks_.size() &&
+        if (root_exhausted_ && root_prefetch_idx_ >= root_outputs_.size() &&
             !grant_released_) {
-          ctx_->grant.ReleaseGrant();
-          grant_released_ = true;
+          if (graph_.capture_explain) {
+            EnsureStageDescriptions();
+            ScopedRenderExecutor render_guard(this);
+            stage_source_dumps_.resize(graph_.stages.size());
+            std::ostringstream tree;
+            RenderStageTree(graph_.stages.size() - 1, tree, 0, true);
+            stage_source_dumps_.back() = tree.str();
+          }
+          // Release downstream owners before returning the query grant.
+          ReleaseExecutionState();
         }
         produced = destination->Size();
         return Status::kSuccess;
@@ -1366,19 +1633,9 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
       "pipeline NextBatch out of memory");
   if (!batch_st.ok()) {
     destination->Reset();
-    root_prefetch_chunks_.clear();
-    root_prefetch_idx_ = 0;
-    root_prefetch_row_ = 0;
-    root_batch_scratch_ = DataChunk{};
-    scratch_chunk_ = DataChunk{};
     root_exhausted_ = true;
-    if (ctx_ != nullptr) {
-      completed_metrics_ = ctx_->Snapshot();
-      if (!grant_released_) {
-        ctx_->grant.ReleaseGrant();
-        grant_released_ = true;
-      }
-    }
+    if (ctx_) completed_metrics_ = ctx_->Snapshot();
+    ReleaseExecutionState();
     FailWith(batch_st);
     return 0;
   }
@@ -1412,6 +1669,8 @@ std::string PipelineExecutor::ExplainPipeline() const {
       << " dop=" << m.effective_dop << " granted=" << m.granted_bytes
       << "B op_budget=" << m.operator_budget_bytes
       << "B grant_wait_ms=" << m.grant_wait_ms
+      << " llvm_stages=" << m.native_stages
+      << " interpreted_stages=" << m.interpreted_stages
       << " legacy_source_ms=" << m.legacy_source_ms;
   return oss.str();
 }
@@ -1491,11 +1750,14 @@ void PipelineExecutor::Dump(std::ostream& output, int indent) const {
     }
   }
   const PipelineExecutionMetrics m = Metrics();
+  output << graph_.column_flow;
   output << pad << "Pipeline: " << pipeline_summary_cache_
          << " dop=" << m.effective_dop << " granted=" << m.granted_bytes
          << "B op_budget=" << m.operator_budget_bytes
          << "B spill_bytes=" << m.ooc.spill_bytes
          << "B grant_wait_ms=" << m.grant_wait_ms
+         << " llvm_stages=" << m.native_stages
+         << " interpreted_stages=" << m.interpreted_stages
          << " legacy_source_ms=" << m.legacy_source_ms;
   if (m.subquery_cache_hits > 0) {
     output << " correlated_result_cache_hits=" << m.subquery_cache_hits;
@@ -1506,6 +1768,8 @@ void PipelineExecutor::Explain(std::ostream& output, int indent) const {
   ScopedRenderExecutor render_guard(this);
   indent = std::max(0, indent);
   const std::string& plan_text = PlanExplainText();
+  if (!plan_text.empty() || !graph_.stages.empty())
+    output << graph_.column_flow;
   if (!plan_text.empty()) {
     output << plan_text;
     return;

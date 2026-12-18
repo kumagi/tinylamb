@@ -152,6 +152,32 @@ TEST_F(ExecutorTest, RelationalGroupBySpillKeepsNullKeys) {
   EXPECT_EQ(rows[0][1], Value(int64_t{200}));
 }
 
+TEST_F(ExecutorTest, SharedCteColumnsShadowOuterValuesInSubqueryCache) {
+  CreateWideTable(*rs_, "CteInput", 32);
+  const std::string prefix =
+      "WITH totals AS (SELECT key AS k, SUM(key) AS v FROM CteInput GROUP BY "
+      "key) ";
+  const std::string query = prefix +
+                            "SELECT k FROM totals o WHERE v = (SELECT MAX(v) "
+                            "FROM totals) ORDER BY k;";
+
+  const auto rows = RelationalRun(*rs_, query);
+  const auto plan = RelationalExplain(*rs_, query, /*analyze=*/true);
+  const auto correlated = RelationalRun(
+      *rs_, prefix +
+                "SELECT o.k, (SELECT MAX(v) FROM totals i WHERE i.k < o.k) "
+                "FROM totals o ORDER BY o.k;");
+
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows.front()[0], Value(int64_t{31}));
+  EXPECT_GT(StatsValue(plan, "correlated_result_cache_hits="), 0) << plan;
+  ASSERT_EQ(correlated.size(), 32U);
+  EXPECT_TRUE(correlated.front()[1].IsNull());
+  for (size_t i = 1; i < correlated.size(); ++i) {
+    EXPECT_EQ(correlated[i][1], Value(static_cast<int64_t>(i - 1)));
+  }
+}
+
 TEST_F(ExecutorTest, RelationalCorrelatedExistsCrossJoinSpillsUnderBudget) {
   // A correlated EXISTS under a finite budget where the inner source still
   // fits in memory; the correlated index stays populated and the result cache

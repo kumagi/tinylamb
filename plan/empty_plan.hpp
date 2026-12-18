@@ -19,7 +19,6 @@ class EmptyPlan final : public PlanBase {
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kEmpty;
   }
-  Executor EmitExecutor(TransactionContext& ctx) const override;
 
   [[nodiscard]] const Table* ScanSource() const override {
     return child_->ScanSource();

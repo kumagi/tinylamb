@@ -6,6 +6,7 @@
 #include <optional>
 
 #include "expression/expression.hpp"
+#include "expression/lookup_seek.hpp"
 #include "plan/plan.hpp"
 #include "table/table_statistics.hpp"
 
@@ -16,16 +17,6 @@ enum class HashJoinMode : uint8_t;
 enum class JoinKind : uint8_t;
 
 class ExecutorBase;
-
-// Logical probe descriptor for lookup join aligned with right index key order.
-struct LookupSeek {
-  std::vector<ColumnName> left_columns;
-  std::vector<ColumnName> right_columns;
-  std::optional<size_t> range_position;
-  BinaryOperation range_operation{BinaryOperation::kLessThan};
-  std::optional<ColumnName> second_range_left_column;
-  std::optional<BinaryOperation> second_range_operation;
-};
 
 [[nodiscard]] bool IsLowerLookupRange(BinaryOperation operation);
 // INT64/DATE bounds whose memcomparable order matches Value::operator<.
@@ -71,7 +62,6 @@ class ProductPlan final : public PlanBase {
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kProduct;
   }
-  Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,
                              size_t* cursor,

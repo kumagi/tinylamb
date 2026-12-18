@@ -28,6 +28,7 @@
 #include "common/status_or.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
+#include "executor/detail/ooc/partition_memory.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/ooc/tuple_row_layout.hpp"
@@ -96,6 +97,9 @@ class OocSortSink final : public PipelineSink {
   }
   [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
   [[nodiscard]] size_t PreferredColumnarGrantBytes() const;
+  [[nodiscard]] size_t PreferredGrantBytes(size_t) const override {
+    return PreferredColumnarGrantBytes();
+  }
   void SetOutputProjection(std::vector<slot_t> output_slots,
                            Schema output_schema);
   [[nodiscard]] bool HasOutputProjection() const noexcept {
@@ -291,7 +295,12 @@ class OocGroupAggSink final : public PipelineSink {
   OocGroupAggSink(OocGroupAggSink&&) = delete;
   OocGroupAggSink& operator=(OocGroupAggSink&&) = delete;
   ~OocGroupAggSink() override;
+  void SetGroupEstimate(size_t domain, size_t rows);
+  [[nodiscard]] size_t PreferredGrantBytes(size_t workers) const override;
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return true;
+  }
   [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
     return size_t{64} << 10;
   }
@@ -469,6 +478,7 @@ class OocGroupAggSink final : public PipelineSink {
     std::vector<Entry> table;
     size_t count{0};
   };
+  struct CompactLayout;
   struct CompactState;
   [[nodiscard]] StatusOr<std::shared_ptr<PipelineSource>>
   FinalizeBufferedOutput(
@@ -484,8 +494,6 @@ class OocGroupAggSink final : public PipelineSink {
   void ChargeMemBytes(size_t delta) noexcept;
   void ReleaseMemBytes(size_t delta) noexcept;
   void ResetAllMemBytes() noexcept;
-  void FlushSharedMemDelta() noexcept;
-  [[nodiscard]] size_t ReadSharedMemBytes() const noexcept;
   [[nodiscard]] bool HasPendingGroups() const noexcept;
   [[nodiscard]] Status DemoteCompactToAggTable();
   [[nodiscard]] Status FlushCompactInto(RecursivePartitioner* target);
@@ -525,12 +533,13 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<std::optional<slot_t>> group_key_slots_;
   std::vector<std::optional<BytecodeProgram>> group_key_bytecode_;
   std::vector<std::optional<JitBranchlessProgram>> group_key_jit_;
+  void BindAggregateInputs();
+  size_t group_domain_{}, input_rows_estimate_{};
   std::vector<DirectAggSlot> agg_direct_slots_;
   std::vector<std::optional<BytecodeProgram>> agg_child_bytecode_;
   std::vector<std::optional<JitBranchlessProgram>> agg_child_jit_;
   std::optional<JitGroupAggKernel> group_agg_jit_;
   std::vector<JitGroupAggSpec> group_agg_jit_specs_;
-  std::vector<std::vector<uint8_t>> group_agg_jit_nulls_;
   uint64_t group_agg_jit_batches_{0};
   bool all_aggregates_direct_{false};
   bool all_combinable_{false};
@@ -543,11 +552,11 @@ class OocGroupAggSink final : public PipelineSink {
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
   size_t budget_bytes_{0};
-  bool spilled_{false};
   bool finalized_{false};
   uint64_t total_input_rows_{0};
   std::shared_ptr<std::atomic<size_t>> output_groups_;
   std::unique_ptr<PipelineGroupTable> agg_table_;
+  std::shared_ptr<const CompactLayout> compact_layout_;
   std::unique_ptr<CompactState> compact_;
   std::vector<ColumnVector> compact_key_eval_cols_;
   std::vector<ColumnVector> compact_eval_cols_;
@@ -565,11 +574,8 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<Row> raw_rows_;
   size_t mem_bytes_{0};
   size_t int64_index_bytes_{0};
-  static constexpr size_t kSharedMemFlushStepBytes = size_t{64} << 10;
-  std::atomic<size_t> shared_worker_mem_bytes_{0};
-  std::atomic<size_t>* shared_mem_counter_{nullptr};
-  int64_t pending_shared_mem_delta_{0};
-  size_t parent_budget_bytes_{0};
+  ooc::PartitionBudget partition_budget_;
+  ooc::PartitionAccount partition_;
   size_t last_reported_peak_bytes_{0};
   size_t flushed_groups_{0};
   std::unique_ptr<RecursivePartitioner> partitioner_;
@@ -579,104 +585,6 @@ class OocGroupAggSink final : public PipelineSink {
   bool combined_{false};
   std::vector<std::unique_ptr<OocGroupAggSink>> workers_;
   std::vector<std::optional<PartitionLeafSet>> combined_worker_leaves_;
-};
-
-class OocFusedFilterAggSink final : public PipelineSink {
- public:
-  struct ColumnarAggInput {
-    AggregationType type{AggregationType::kCount};
-    bool is_count_star{false};
-    std::optional<slot_t> direct_slot;
-    std::optional<BytecodeProgram> eval_bytecode;
-  };
-  OocFusedFilterAggSink(JitStageProgram stage_jit,
-                        std::vector<JitStageAggKind> agg_kinds,
-                        std::shared_ptr<PipelineOperator> fallback_filter,
-                        std::shared_ptr<PipelineOperator> fallback_project,
-                        Schema raw_input_schema, Schema agg_input_schema,
-                        std::vector<Expression> agg_expressions,
-                        Expression having_predicate, Schema output_schema,
-                        std::string label = "FusedFilterAgg",
-                        std::string explain_header = "");
-  OocFusedFilterAggSink(std::optional<BytecodeProgram> pred_bytecode,
-                        std::vector<ColumnarAggInput> columnar_inputs,
-                        std::shared_ptr<PipelineOperator> fallback_filter,
-                        std::shared_ptr<PipelineOperator> fallback_project,
-                        Schema raw_input_schema, Schema agg_input_schema,
-                        std::vector<Expression> agg_expressions,
-                        Expression having_predicate, Schema output_schema,
-                        std::string label = "FusedFilterAgg",
-                        std::string explain_header = "");
-  [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
-  [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
-    return size_t{64} << 10;
-  }
-  [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
-  [[nodiscard]] uint64_t JitBatches() const noexcept { return jit_batches_; }
-  [[nodiscard]] uint64_t FallbackBatches() const noexcept {
-    return fallback_batches_;
-  }
-  Status Init(PipelineContext* ctx, size_t worker_count) override;
-  Status Consume(PipelineContext* ctx, size_t worker_id,
-                 const DataChunk& input) override;
-  Status Combine(PipelineContext* ctx) override;
-  Status OnSpillRequested(PipelineContext* ctx) override;
-  Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
-  StatusOr<std::shared_ptr<PipelineSource>> Finalize(
-      PipelineContext* ctx) override;
-  [[nodiscard]] StatusOr<std::shared_ptr<PipelineSource>>
-  TryConsumeExactRowCount(PipelineContext* ctx, uint64_t row_count) override;
-  [[nodiscard]] std::string Describe() const override { return label_; }
-  void Explain(std::ostream& out, int indent) const override;
-  void DumpExplain(std::ostream& out, int indent) const override;
-
- private:
-  struct alignas(64) WorkerState {
-    std::vector<JitStageAggState> jit_states;
-    std::vector<relational_detail::AggregateAccumulator> fallback_accs;
-    bool has_fallback_data{false};
-    bool has_columnar_data{false};
-    std::shared_ptr<PipelineOperator> filter_op;
-    std::shared_ptr<PipelineOperator> project_op;
-    DataChunk selected_chunk;
-    DataChunk projected_chunk;
-    std::vector<JitColumnInput> col_inputs;
-    std::vector<std::vector<uint8_t>> unpacked_nulls;
-    std::vector<uint32_t> selected_rows;
-    std::vector<ColumnVector> eval_cols;
-    uint64_t jit_batches{0};
-    uint64_t columnar_batches{0};
-    uint64_t fallback_batches{0};
-  };
-  [[nodiscard]] bool TryConsumeJit(WorkerState* w, const DataChunk& input);
-  [[nodiscard]] bool TryConsumeColumnar(PipelineContext* ctx, WorkerState* w,
-                                        const DataChunk& input,
-                                        Status* fatal_status);
-  [[nodiscard]] Status ConsumeFallback(PipelineContext* ctx, WorkerState* w,
-                                       const DataChunk& input);
-  std::optional<JitStageProgram> stage_jit_;
-  std::vector<JitStageAggKind> agg_kinds_;
-  std::optional<BytecodeProgram> pred_bytecode_;
-  std::vector<ColumnarAggInput> columnar_inputs_;
-  std::shared_ptr<PipelineOperator> fallback_filter_;
-  std::shared_ptr<PipelineOperator> fallback_project_;
-  Schema raw_input_schema_;
-  Schema agg_input_schema_;
-  std::vector<Expression> aggregate_owners_;
-  std::vector<const AggregateExpression*> aggregates_;
-  Expression having_predicate_;
-  std::vector<Expression> having_conjuncts_;
-  Schema output_schema_;
-  std::string label_;
-  std::string explain_header_;
-  size_t worker_count_{1};
-  bool combined_{false};
-  std::vector<WorkerState> workers_;
-  std::vector<JitStageAggState> merged_jit_;
-  std::vector<relational_detail::AggregateAccumulator> merged_accs_;
-  uint64_t jit_batches_{0};
-  uint64_t columnar_batches_{0};
-  uint64_t fallback_batches_{0};
 };
 
 class OocStreamGroupAggSource final : public PipelineSource {
@@ -737,7 +645,17 @@ class PipelineJoinHashIndex {
     const int64_t* keys;
     size_t mask;
   };
-  void Init(KeyMode mode, size_t expected_entries);
+  // A join can reload thousands of slices under cache pressure. Bind
+  // each layout once for that join, including a failed compile attempt.
+  struct Kernels {
+    struct Binding {
+      std::once_flag once;
+      JitProbe probe;
+    };
+    Binding integers, bytes;
+    JitProbe Bind(KeyMode mode);
+  };
+  void Init(KeyMode mode, size_t expected_entries, Kernels* kernels = nullptr);
   void Insert(uint64_t hash, int64_t int_key, std::string_view byte_key,
               size_t row_index);
   Status BuildInt64Parallel(const std::vector<Row>& rows, slot_t key_col,
@@ -748,6 +666,7 @@ class PipelineJoinHashIndex {
                             std::string_view byte_key) const;
   [[nodiscard]] size_t ChainNext(size_t entry) const;
   [[nodiscard]] size_t RowIndex(size_t entry) const;
+  const JitProbe& Probe() const { return probe_; }
   [[nodiscard]] Int64Slots ViewInt64Slots() const;
   void PrefetchInt64(uint64_t hash) const;
   [[nodiscard]] size_t AllocatedBytes() const;
@@ -755,14 +674,15 @@ class PipelineJoinHashIndex {
   [[nodiscard]] static uint64_t HashBytes(std::string_view key);
 
  private:
-  struct Entry {
-    size_t row;
-    size_t next;
-  };
-  void StoreSlotKey(size_t slot, int64_t int_key, std::string_view byte_key);
+  using Entry = LowProbe::Entry;
+  template <class KeyAt>
+  Status BuildIntegers(size_t n, size_t dop, RuntimeFilterBuilder* rf_builder,
+                       KeyAt key_at);
   [[nodiscard]] bool SlotKeyEquals(size_t slot, int64_t int_key,
                                    std::string_view byte_key) const;
   void Grow();
+  [[nodiscard]] size_t Bucket(uint64_t, int64_t, std::string_view) const;
+  JitProbe probe_;
   KeyMode mode_{KeyMode::kBytes};
   std::vector<size_t> slots_;
   size_t mask_{0};
@@ -770,7 +690,13 @@ class PipelineJoinHashIndex {
   std::vector<Entry> entries_;
   std::vector<int64_t> slot_int_keys_;
   std::string arena_;
-  std::vector<std::pair<size_t, size_t>> slot_byte_keys_;
+  std::vector<LowProbe::Slice> slot_byte_keys_;
+};
+
+struct JoinOutputLayout {
+  std::vector<size_t> slots;
+  std::vector<size_t> build;
+  std::vector<size_t> probe;
 };
 
 struct OocHashJoinSpec {
@@ -864,6 +790,7 @@ struct OocHashJoinContext {
   std::string probe_explain_snapshot;
   std::string semi_reduction_description;
   std::string dynamic_filter_description;
+  PipelineJoinHashIndex::Kernels kernels;
   PipelineJoinHashIndex hash_index;
   std::optional<DataChunk> build_chunk;
   std::optional<ooc::TupleDataCollection> build_tuples;
@@ -875,6 +802,9 @@ struct OocHashJoinContext {
   std::vector<size_t> tuple_probe_keys;
   bool tuple_index_ready{false};
   OocHashJoinSpec spec;
+  // Bound once before execution. Ordinary probes, fused consumers and
+  // partition replay share the same output contract.
+  JoinOutputLayout output_layout;
   uint32_t root_fanout_bits{4};
   bool finalized{false};
   bool spilled{false};
@@ -998,10 +928,9 @@ class OocHashBuildSink final : public PipelineSink {
     size_t budget_bytes{0};
     size_t refill_bytes{0};
     size_t mem_bytes{0};
-    size_t reported_shared_bytes{0};
+    ooc::PartitionAccount partition;
     size_t last_reported_peak_bytes{0};
     bool initialized{false};
-    bool spilled{false};
     std::unique_ptr<QueryMemoryGrant::LocalBatchCache> grant_cache;
     std::vector<std::unique_ptr<SpillSegmentWriter>> bucket_writers;
     std::vector<DataChunk> bucket_chunks;
@@ -1027,9 +956,9 @@ class OocHashBuildSink final : public PipelineSink {
   size_t budget_bytes_{0};
   size_t worker_count_{1};
   size_t mem_bytes_{0};
-  std::atomic<size_t> shared_worker_mem_bytes_{0};
+  ooc::PartitionBudget partition_budget_;
   size_t last_reported_peak_bytes_{0};
-  bool spilled_{false};
+  ooc::PartitionState partition_;
   bool hybrid_p0_active_{false};
   size_t hybrid_p0_budget_bytes_{0};
   bool combined_{false};
@@ -1146,36 +1075,6 @@ class OocTransferFilterBuildSink final : public PipelineSink {
   std::string filter_description_;
 };
 
-class FilteredHashProbe {
- public:
-  enum class Mode { kDirect, kCompact };
-  [[nodiscard]] static Mode ChooseMode(const PipelineJoinHashIndex& index,
-                                       const int64_t* filter, size_t count,
-                                       BinaryOperation op, int64_t constant);
-  void Start(Mode mode, const JitInt64Kernels& kernel,
-             const PipelineJoinHashIndex& index, const int64_t* filter,
-             const int64_t* keys, size_t count, int64_t constant);
-  [[nodiscard]] size_t Next(size_t* row, size_t* accepted);
-
- private:
-  struct Candidate {
-    size_t row;
-    uint64_t hash;
-  };
-  const JitInt64Kernels* kernel_{nullptr};
-  const PipelineJoinHashIndex* index_{nullptr};
-  PipelineJoinHashIndex::Int64Slots slots_{};
-  const int64_t* filter_{nullptr};
-  const int64_t* keys_{nullptr};
-  size_t count_{0};
-  int64_t constant_{0};
-  size_t next_{0};
-  uint64_t direct_cursor_{0};
-  Mode mode_{Mode::kDirect};
-  std::vector<uint8_t> mask_;
-  std::vector<Candidate> candidates_;
-};
-
 class OocAdaptiveHashProbeSource final : public PipelineSource {
  public:
   struct ActiveProbeRowState {
@@ -1207,6 +1106,8 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   OocAdaptiveHashProbeSource(OocAdaptiveHashProbeSource&&) = delete;
   OocAdaptiveHashProbeSource& operator=(OocAdaptiveHashProbeSource&&) = delete;
   ~OocAdaptiveHashProbeSource() override;
+  bool BindOutputColumns(const std::vector<size_t>& slots,
+                         size_t input_width) override;
   Status Open(PipelineContext* ctx) override;
   [[nodiscard]] bool SupportsParallelPull() const noexcept override;
   [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
@@ -1225,6 +1126,11 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
 
  private:
   void RenderTree(std::ostream& out, int indent, bool is_dump) const;
+  StatusOr<bool> ReadBatch(PipelineContext* ctx, DataChunk* out,
+                           size_t max_rows);
+  StatusOr<bool> ReadBatchParallel(PipelineContext* ctx, size_t worker_id,
+                                   DataChunk* out, size_t max_rows);
+  StatusOr<bool> FinishOutput(StatusOr<bool> result, DataChunk* out) const;
   struct PendingJoinPair {
     std::vector<SpillSegmentId> build_segs;
     uint64_t build_rows{0};
@@ -1240,8 +1146,6 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   struct HybridGraceProbeState;
   struct ParallelProbeWorkerState;
   [[nodiscard]] Status PullNextProbeChunk(PipelineContext* ctx, DataChunk* out);
-  void EnableFilteredProbe();
-  [[nodiscard]] bool StartFilteredProbe(const DataChunk& batch);
   [[nodiscard]] Status OpenHybridGraceProbe(PipelineContext* ctx);
   [[nodiscard]] Status FinishHybridGracePartitioning(PipelineContext* ctx);
   [[nodiscard]] Status PrepareGracePartitions(PipelineContext* ctx);
@@ -1266,122 +1170,10 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   std::vector<uint32_t> build_match_indices_;
   ActiveProbeRowState active_probe_state_;
   std::string key_scratch_;
-  struct FilteredProbePredicate {
-    slot_t column;
-    slot_t key;
-    BinaryOperation operation;
-    int64_t constant;
-  };
-  std::optional<FilteredProbePredicate> filtered_probe_predicate_;
-  const Schema* filtered_probe_input_{nullptr};
-  size_t filtered_probe_filter_idx_{0};
-  std::vector<slot_t> filtered_probe_output_slots_;
-  std::optional<FilteredHashProbe::Mode> forced_probe_mode_;
-  std::optional<JitInt64Kernels> direct_probe_kernel_;
-  std::optional<JitInt64Kernels> compact_probe_kernel_;
-  FilteredHashProbe filtered_probe_;
-  size_t filtered_probe_rows_seen_{0};
-  size_t direct_probe_batches_{0};
-  size_t compact_probe_batches_{0};
-  bool filtered_probe_active_{false};
-  bool filtered_probe_exact_runtime_filter_{false};
   std::vector<PendingJoinPair> pending_pairs_;
   std::unique_ptr<GracePartitionCursor> active_pair_cursor_;
   std::unique_ptr<HybridGraceProbeState> hybrid_state_;
   std::vector<std::unique_ptr<ParallelProbeWorkerState>> parallel_workers_;
-  std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
-  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
-  friend class OocFusedHashProbeAggSink;
-};
-
-class OocFusedHashProbeAggSink final : public PipelineSink {
- public:
-  OocFusedHashProbeAggSink(
-      std::shared_ptr<OocHashJoinContext> join_ctx,
-      std::vector<std::shared_ptr<PipelineOperator>> post_join_ops,
-      std::shared_ptr<OocGroupAggSink> agg_sink,
-      std::string label = "FusedHashProbeAgg");
-  OocFusedHashProbeAggSink(const OocFusedHashProbeAggSink&) = delete;
-  OocFusedHashProbeAggSink& operator=(const OocFusedHashProbeAggSink&) = delete;
-  OocFusedHashProbeAggSink(OocFusedHashProbeAggSink&&) = delete;
-  OocFusedHashProbeAggSink& operator=(OocFusedHashProbeAggSink&&) = delete;
-  ~OocFusedHashProbeAggSink() override;
-  [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
-  [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
-    return size_t{64} << 10;
-  }
-  [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
-  [[nodiscard]] OocGroupAggSink* AggSink() noexcept { return agg_sink_.get(); }
-  [[nodiscard]] const OocGroupAggSink* AggSink() const noexcept {
-    return agg_sink_.get();
-  }
-  Status Init(PipelineContext* ctx, size_t worker_count) override;
-  Status Consume(PipelineContext* ctx, size_t worker_id,
-                 const DataChunk& input) override;
-  Status Combine(PipelineContext* ctx) override;
-  Status OnSpillRequested(PipelineContext* ctx) override;
-  Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
-  StatusOr<std::shared_ptr<PipelineSource>> Finalize(
-      PipelineContext* ctx) override;
-  [[nodiscard]] std::string Describe() const override { return label_; }
-  void Explain(std::ostream& out, int indent) const override;
-  void DumpExplain(std::ostream& out, int indent) const override;
-
- private:
-  struct FastScalarAggSpec {
-    enum class Kind : uint8_t { kCountStar, kCountCol, kSumInt64 };
-    Kind kind{Kind::kCountStar};
-    slot_t probe_col{0};
-  };
-  struct FastScalarAggState {
-    uint64_t count{0};
-    int64_t int_sum{0};
-  };
-  struct alignas(64) WorkerState {
-    DataChunk joined_scratch;
-    DataChunk post_scratch;
-    std::vector<std::shared_ptr<PipelineOperator>> post_ops;
-    std::string key_scratch;
-    OocAdaptiveHashProbeSource::ActiveProbeRowState probe_state;
-    std::vector<uint32_t> probe_match_indices;
-    std::vector<uint32_t> build_match_indices;
-    std::vector<FastScalarAggState> fast_aggs;
-    size_t actual_probe_rows{0};
-    size_t join_matches{0};
-    size_t dynamic_filter_probe_rows{0};
-    size_t dynamic_filter_rejected{0};
-    size_t dynamic_filter_null_rejected{0};
-  };
-  struct SpilledGraceState;
-  [[nodiscard]] bool RebuildChainCounts(PipelineContext* ctx,
-                                        std::string* key_scratch);
-  void ReleaseChainCounts() noexcept;
-  [[nodiscard]] Status ConsumeFastScalar(PipelineContext* ctx, WorkerState* w,
-                                         const DataChunk& input);
-  [[nodiscard]] Status FlushJoinedChunk(PipelineContext* ctx, size_t worker_id,
-                                        WorkerState* w);
-  [[nodiscard]] Status ConsumeInMemory(PipelineContext* ctx, size_t worker_id,
-                                       const DataChunk& input);
-  [[nodiscard]] Status ConsumeSpilled(PipelineContext* ctx,
-                                      const DataChunk& input);
-  void RenderTree(std::ostream& out, int indent, bool is_dump) const;
-  std::shared_ptr<OocHashJoinContext> join_ctx_;
-  std::vector<std::shared_ptr<PipelineOperator>> post_join_ops_;
-  std::shared_ptr<OocGroupAggSink> agg_sink_;
-  std::string label_;
-  size_t worker_count_{1};
-  bool spilled_build_{false};
-  bool hybrid_p0_active_{false};
-  bool skip_empty_build_{false};
-  bool probe_only_scalar_fast_path_{false};
-  bool has_possible_varchar_probe_key_{false};
-  std::atomic<bool> all_varchar_keys_ci_{false};
-  std::vector<FastScalarAggSpec> fast_agg_specs_;
-  std::vector<uint32_t> chain_len_by_head_row_;
-  size_t chain_len_bytes_{0};
-  std::vector<WorkerState> workers_;
-  std::shared_mutex ci_index_mu_;
-  std::unique_ptr<SpilledGraceState> spilled_state_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 };
@@ -2308,6 +2100,8 @@ struct OocSharedCteState {
   OocSharedCteState(OocSharedCteState&&) = delete;
   OocSharedCteState& operator=(OocSharedCteState&&) = delete;
 
+  // Readers in nested pipelines may only attach after successful finalize.
+  std::atomic<bool> published{false};
   Schema schema;
   std::shared_ptr<const ooc::TupleDataCollection> tuple_collection;
   std::vector<DataChunk> chunks;

@@ -11,7 +11,6 @@
 #include <optional>
 #include <ostream>
 #include <sstream>
-#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -482,9 +481,6 @@ size_t Projection::ProjectChunk(const DataChunk& input,
       jit.attempted = true;
       if (jit.eligible && cse_bytecodes_.empty()) {
         jit.kernel = JitInt64Kernels::CompileProjectionChecked();
-        if (!jit.kernel) {
-          jit.kernel = JitInt64Kernels::CompileProjection();
-        }
       }
       // Lean proof: lean/TinylambOpt/BranchlessJitCodegen.lean
       //   (if_conversion_sound_and_complete,
@@ -529,24 +525,10 @@ size_t Projection::ProjectChunk(const DataChunk& input,
         expression_input->ZoneMapAt(jit.column).NullCount() == 0) {
       jit_out_values_.resize(expression_input->Size());
       bool mul_overflow = false, add_overflow = false;
-      try {
-        jit.kernel->ProjectChecked(
-            expression_input->ColumnAt(jit.column).IntegerData().data(),
-            jit_out_values_.data(), jit_out_values_.size(), jit.multiplier,
-            jit.addend, &mul_overflow, &add_overflow);
-      } catch (const std::logic_error&) {
-        const auto& inputs =
-            expression_input->ColumnAt(jit.column).IntegerData();
-        for (size_t r = 0; r < inputs.size() && !mul_overflow && !add_overflow;
-             ++r) {
-          int64_t prod = 0;
-          mul_overflow =
-              __builtin_mul_overflow(inputs[r], jit.multiplier, &prod);
-          add_overflow =
-              !mul_overflow &&
-              __builtin_add_overflow(prod, jit.addend, &jit_out_values_[r]);
-        }
-      }
+      jit.kernel->ProjectChecked(
+          expression_input->ColumnAt(jit.column).IntegerData().data(),
+          jit_out_values_.data(), jit_out_values_.size(), jit.multiplier,
+          jit.addend, &mul_overflow, &add_overflow);
       if (mul_overflow || add_overflow) {
         FailWith(StatusError(StatusCode::kInvalidArgument,
                              mul_overflow ? "integer overflow on '*'"

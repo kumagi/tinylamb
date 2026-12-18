@@ -15,7 +15,7 @@
 - 対象: lakeserve レポート（[`benchmark/comparison/reports/lakeserve/`](../../benchmark/comparison/reports/lakeserve/README.md)）の 12 スイートのうち、規模を変えられる 8 スイート（TPC-H 22、TPC-DS 99、ClickBench 43、JOB 5、STATS-CEB 5、H2O 6、LDBC-SNB 5、BigBench 5 の計 190 クエリ）。Cloud/BI 4 スイートは SF100 でもクエリ 1 本が数 ms で、優先順位に影響しないので外した。
 - プランの取得: 各クエリの先頭に `EXPLAIN ANALYZE` を付け、`tinylamb_tpcds_compare DB --serve` で 8 スレッドで実行した。小さい規模のデータを使った（TPC-H SF1、TPC-DS SF1、ClickBench 500 万行、Analytics 5 は `analytics_bench.py` のジェネレータで SF10）。データは TLCS に圧縮済み（[30](30-scheme-census.md) と同じ手順）。
 - 時間の重み: 小さい規模ではプランの構造だけを取り、時間はレポートに保存されている **SF100・32 スレッドのクエリごとの実測時間**（`per_query_sf100_32t.json`、tinylamb と DuckDB の両方）を使った。合計 74,086 ms（レポートの表の合計と一致）。「DuckDB との差」は、クエリごとの `max(0, tinylamb − DuckDB)` の合計 27,946 ms。
-- 道具: `exp/pax-scheme-census` ブランチの `scripts/explain_inventory_run.sh`、`scripts/explain_inventory_report.py`、`scripts/analytics_to_dataset.py`。
+- 道具: `exp/pax-scheme-census` ブランチの `git show 9304dc56:scripts/explain_inventory_run.sh`、`git show 9304dc56:scripts/explain_inventory_report.py`、`git show 9304dc56:scripts/analytics_to_dataset.py`。
 
 ### 1.1 読み方の注意
 
@@ -60,7 +60,7 @@
 - 条件: evo-x2、`bin/v7/tinylamb_tpcds_compare`（12-10 の v7 ビルド）、SF100（TLCS v5）、30 スレッド、メモリ上限 18GiB。1 回目でキャッシュを温め、2 回目だけを `perf record -F 299 -p` で記録した。
 - 時間: TPC-H は 1 回目 44 秒・記録した回 43 秒（22 問。Q10 は記録した回で空のエラーで失敗）。TPC-DS は 1 回目 137 秒・記録した回 130 秒（99 問）。
 - 注意: 計測中、同じ evo-x2 で別のエージェントが ClickBench の fixture を作り直していた。カーネルの割合はその影響を受けている可能性がある。`kptr_restrict` のため、カーネルの関数名は解決できていない。
-- 分類は `scripts/perf_classify.py`（関数名の正規表現。`exp/pax-scheme-census` ブランチ）。生データは `census-run/perf/`。
+- 分類は 調査時の補助スクリプト `perf_classify.py`（現行ツリー外）（関数名の正規表現。`exp/pax-scheme-census` ブランチ）。生データは `census-run/perf/`。
 
 | 区分 | TPC-H | TPC-DS |
 |---|---:|---:|

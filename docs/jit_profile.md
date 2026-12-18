@@ -95,28 +95,10 @@ Q10 の交互測定は 337.2 ms から 201.7 ms。Q31 は同じバイナリで�
 交互測定で、297.5 ms から 185.9 ms になった。Q23 でフィルタとすべての集約を一度の走査にまとめた試作は、
 二段集約の 547.2 ms に対して 767.0 ms かかったため、二段集約を使用する。
 
-## 2026-11-20 — Adaptive Filter → HashProbe
+## Hash table operations
 
-A resident inner equi-join on one signed INT64 key can consume a probe
-filter comparing an INT64 column to a literal. The filter may include an
-`IS NOT NULL` check on the join key and may be followed by column-only
-projections or aliases. The direct LLVM cursor compares eight rows at a
-time, pops matching lanes in order and probes the resident hash index
-immediately. It stores the unfinished comparison in one machine word.
-The compact route uses a SIMD filter and an ordered array of passing row
-ordinals and hashes so it can prefetch 16 candidates ahead. Both routes
-construct probe output rows only at a hit and hand duplicate chains to
-the existing resumable emitter.
+[LowProbe](../expression/state_ir.hpp) represents a collision loop, key checks, bounded insertion and probing over a selected integer column. The selection and join keep separate logical positions. The join owns the duplicate chain cursor and resumes it after each output batch. The former direct filter and hash probe kernel has been removed. The timings below describe the earlier implementation.
 
-The automatic policy starts after 65,536 eligible input rows. It samples
-16 adjacent predicate values from each quarter of a batch and uses the
-estimated passing fraction, adjacent transitions and hash-slot footprint.
-Mostly rejected batches favor direct probing. Small hash tables also
-favor direct probing on frequently alternating predicates near half
-selectivity. Otherwise the policy uses compact probing. Runtime filters
-published to the scan run upstream. A join-local exact set shares the
-index's domain, so its rejection counts come from the same probe. NULL
-inputs, spill and unsupported shapes use the ordinary pipeline.
 The historical `FilterHashProbe.lean` model (pruned during the `lean/`
 reorganization; superseded by the core vectorized filter/join proofs in
 [`VectorizedJoinAndPruning.lean`](../lean/TinylambOpt/Execution/VectorizedJoinAndPruning.lean))

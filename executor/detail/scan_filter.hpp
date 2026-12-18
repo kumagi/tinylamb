@@ -155,9 +155,6 @@ int MatchScanFilterWorker(const Row& row, const Schema& schema,
                           const CompiledScanFilter& filter,
                           const WorkerScanFilterPrograms& programs);
 
-StatusOr<Relation> ApplyTableSample(TransactionContext& context,
-                                    const SelectSource& source, Relation input);
-
 StatusOr<Relation> LoadSource(
     TransactionContext& context, const SelectSource& source, const Scope* outer,
     const CteMap& ctes, const std::vector<slot_t>* projection = nullptr,

@@ -19,6 +19,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/constant_executor.hpp"
+#include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
@@ -443,7 +444,11 @@ TEST(ZigZagJoinTest, RuleRequiresTwoOrderedIndexesAndRejectsResiduals) {
   EXPECT_TRUE(plan->IsOrderedBy({ColumnValueExp(left_key)}, {true}));
 
   Executor executor = plan->EmitExecutor(read_context);
-  EXPECT_NE(std::dynamic_pointer_cast<ZigZagJoin>(executor), nullptr);
+  ASSERT_NE(dynamic_cast<PipelineExecutor*>(executor.get()), nullptr);
+  std::ostringstream pipeline;
+  executor->Dump(pipeline, 0);
+  EXPECT_NE(pipeline.str().find("op=zigzagjoin"), std::string::npos)
+      << pipeline.str();
   const std::vector<Row> output = Drain(executor.get());
   ASSERT_EQ(output.size(), 4U);
   EXPECT_EQ(output[0], (Row({Value(1), Value(1)})));

@@ -1,0 +1,12 @@
+-- sql_ooc_fuzzer regression
+-- seed: 7
+-- profile: pool=0 columnar=65536 opmem=0 spill=0 temp=0 route=0
+-- failure: crash / SIGABRT FATAL / q / in JitInt64Kernels::ProjectChecked(long const*, long*, unsigned long, long, long, bool*, bool
+create t0 42 4 8
+create t2 9 8 10
+ins_bulk t0 1 4358 497
+ins_bulk t2 1 5399 688
+commit
+analyze t2
+q ord=0 heavy=0 take=-1 nv=2 vs=825859300 ex=1 snap=0 :: SELECT LENGTH(pad) AS c1, MIN(pad) AS c2 FROM t0 GROUP BY 1
+q ord=0 heavy=0 take=31 nv=1 vs=625666384 ex=0 snap=0 :: SELECT a.k AS c1, b.k AS c2, LENGTH(b.pad) AS c3, SUBSTR(a.pad, 1, 1) AS c4 FROM (SELECT * FROM t0 WHERE k BETWEEN 70 AND 1656) a LEFT JOIN (SELECT * FROM t0 WHERE k BETWEEN 3286 AND 4872) b ON a.g = b.g

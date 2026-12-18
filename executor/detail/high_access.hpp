@@ -1,0 +1,73 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#ifndef TINYLAMB_EXECUTOR_DETAIL_HIGH_ACCESS_HPP
+#define TINYLAMB_EXECUTOR_DETAIL_HIGH_ACCESS_HPP
+#include <limits>
+
+#include "common/late_materialization.hpp"
+#include "executor/detail/high_program.hpp"
+#include "expression/lookup_seek.hpp"
+#include "expression/statement.hpp"
+#include "expression/table_sample_spec.hpp"
+#include "table/full_scan_iterator.hpp"
+namespace tinylamb {
+class Index;
+class Table;
+class ExecutorBase;
+class TransactionContext;
+
+// Table and index addresses are catalog bindings scoped to the transaction.
+// Reset binds a new cursor to the same access description and snapshot.
+struct HighScan {
+  struct Range {
+    const Index* index;
+    std::vector<Value> begin_key, end_key;
+  };
+  struct VectorSearch {
+    std::string index_name;
+    Value query;
+    size_t top_k{}, ef_search{};
+  };
+  std::optional<VectorSearch> vector_search;
+  const Table* table{};
+  const Index* index{};
+  size_t max_rows{SIZE_MAX}, estimated_rows{}, stats_rows{}, generation{};
+  slot_t clustered{std::numeric_limits<slot_t>::max()};
+  bool parallel_size{}, lock_rows{}, wait{true}, ascending{true},
+      reports_order{}, intersect{};
+  std::optional<std::vector<slot_t>> projection;
+  std::vector<IntegerPeekCompare> peek;
+  std::vector<Value> begin, end;
+  std::vector<std::pair<std::vector<Value>, std::vector<Value>>> points;
+  std::vector<Range> ranges;
+  std::vector<slot_t> covered;
+  Expression where;
+  std::vector<NamedExpression> select;
+  Schema schema;
+  std::shared_ptr<ExecutorBase> Open(HighOp op, TransactionContext& txn) const;
+  std::shared_ptr<ExecutorBase> OpenIndex(TransactionContext& txn) const;
+  std::shared_ptr<ExecutorBase> OpenCovering(TransactionContext& txn) const;
+  std::shared_ptr<ExecutorBase> OpenDistinct(TransactionContext& txn) const;
+};
+struct HighJoin {
+  const Table* table{};
+  const Index *index{}, *left_index{};
+  std::optional<LookupSeek> lookup;
+  std::vector<bool> null_safe;
+  bool build_left{}, dynamic_filter{}, semi_reduction{}, nested_loop{},
+      unique{};
+  size_t left_rows{}, right_rows{};
+  BinaryOperation comparison{};
+  LateMaterializationIdentity identity{};
+  LateMaterializationRowIdBinding row_id{};
+  std::vector<slot_t> projection;
+};
+struct HighSource {
+  std::string name, alias;
+  std::shared_ptr<const SelectStatement> query;
+  std::optional<RecursiveDepthSpec> depth;
+  std::optional<TableSampleSpec> sample;
+  Schema section;
+  bool has_outer{}, has_inner{}, left_outer{};
+};
+}  // namespace tinylamb
+#endif

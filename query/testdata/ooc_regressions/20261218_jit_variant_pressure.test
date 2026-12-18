@@ -1,0 +1,19 @@
+-- sql_ooc_fuzzer regression
+-- seed: 286
+-- profile: pool=65536 columnar=65536 opmem=1048576 spill=1 temp=0 route=0
+-- failure: repeated LLVM compilation of a rejected variant stalled aggregation under columnar memory pressure
+create t1 43 155 1876
+create t2 18 42 1051
+ins_bulk t1 1 238 879
+commit
+ins_bulk t1 239 662 335
+ins_bulk t2 1 103 358
+commit
+ins_bulk t2 104 177 434
+commit
+ins_bulk t2 178 587 185
+commit
+q ord=1 heavy=0 take=-1 nv=2 vs=384800414 ex=0 snap=0 :: SELECT g, k, v FROM t2 ORDER BY g, k DESC LIMIT 37 OFFSET 428
+compact t1
+evict 182701
+q ord=0 heavy=0 take=-1 nv=2 vs=543412019 ex=0 snap=0 :: SELECT COUNT(*), SUM(a.k * b.k), SUM(LENGTH(a.pad) + LENGTH(b.pad)), COUNT(a.v + b.v) FROM (SELECT * FROM t1 WHERE k BETWEEN 158 AND 391) a CROSS JOIN (SELECT * FROM t2 WHERE k BETWEEN 94 AND 349) b

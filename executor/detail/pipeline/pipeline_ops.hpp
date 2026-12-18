@@ -205,6 +205,8 @@ class ParallelTableScanSource final : public PipelineSource {
   ParallelTableScanSource(ParallelTableScanSource&&) = delete;
   ParallelTableScanSource& operator=(ParallelTableScanSource&&) = delete;
   ~ParallelTableScanSource() override = default;
+  bool BindOutputColumns(const std::vector<size_t>& slots,
+                         size_t input_width) override;
 
   [[nodiscard]] bool SupportsParallelPull() const noexcept override {
     return true;
@@ -518,12 +520,13 @@ class FilterOp final : public PipelineOperator {
 // single-chunk adapter without materializing upstream or downstream batches.
 class ProjectOp final : public PipelineOperator {
  public:
-  ProjectOp(std::vector<NamedExpression> expressions, Schema input_schema);
+  ProjectOp(std::vector<NamedExpression> expressions, Schema input_schema,
+            std::span<const uint8_t> last_use = {});
 
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
-    return compiled_->is_direct;
+    return compiled_->is_direct || compiled_->all_bytecode_direct;
   }
   Status ProcessInPlaceSelection(PipelineContext* ctx, DataChunk* chunk,
                                  bool* exhausted, bool* handled) override;
@@ -554,12 +557,18 @@ class ProjectOp final : public PipelineOperator {
     std::vector<int> item_direct_slots;
     std::vector<std::optional<BytecodeProgram>> bytecodes;
     bool all_bytecode_direct{false};
+    std::vector<std::optional<JitBranchlessProgram>> kernels;
+    std::vector<std::pair<size_t, size_t>> transfers;
     std::shared_ptr<const Projection> explain_projection;
   };
 
   ProjectOp(std::vector<NamedExpression> expressions, Schema input_schema,
             std::shared_ptr<const SharedCompiledProject> compiled);
   Projection* EnsureProjection();
+  Status EvaluateColumns(const DataChunk& input, DataChunk* output,
+                         DataChunk* owned);
+  Status ProcessOwned(PipelineContext* ctx, DataChunk* input, DataChunk* output,
+                      bool* exhausted, bool* passed) override;
 
   std::vector<NamedExpression> expressions_;
   Schema input_schema_;
@@ -568,92 +577,6 @@ class ProjectOp final : public PipelineOperator {
   std::unique_ptr<Projection> projection_;
 };
 
-// Fused Selection + Projection operator (pure-column gather or narrow-row
-// eval).
-class FusedFilterProjectOp final : public PipelineOperator {
- public:
-  FusedFilterProjectOp(Expression predicate,
-                       std::vector<NamedExpression> expressions,
-                       std::vector<size_t> projected_cols, Schema input_schema,
-                       Schema output_schema);
-
-  FusedFilterProjectOp(Expression predicate,
-                       std::vector<NamedExpression> expressions,
-                       std::vector<size_t> needed_cols, Schema input_schema,
-                       Schema narrow_schema, Schema output_schema,
-                       bool evaluate_expressions);
-
-  Status Process(PipelineContext* ctx, const DataChunk& input,
-                 DataChunk* output, bool* exhausted) override;
-  [[nodiscard]] std::string Describe() const override {
-    return "FusedFilterProject";
-  }
-  [[nodiscard]] const Expression& Predicate() const noexcept {
-    return predicate_;
-  }
-  [[nodiscard]] const std::vector<NamedExpression>& Expressions()
-      const noexcept {
-    return expressions_;
-  }
-  [[nodiscard]] const Schema& InputSchema() const noexcept {
-    return input_schema_;
-  }
-  [[nodiscard]] size_t GatheredColumnCount() const noexcept {
-    return projected_cols_.size();
-  }
-  [[nodiscard]] bool EvaluatesExpressions() const noexcept {
-    return evaluate_expressions_;
-  }
-  [[nodiscard]] bool HasStageJit() const noexcept {
-    return stage_jit_ != nullptr;
-  }
-  [[nodiscard]] const JitStageProgram* StageJitForTest() const noexcept {
-    return stage_jit_.get();
-  }
-  void DumpExplain(std::ostream& out, int indent) const override;
-  [[nodiscard]] bool IsParallelSafe() const noexcept override {
-    return !has_query_;
-  }
-  [[nodiscard]] bool BlocksRuntimeFilterPushdown() const noexcept override {
-    return true;
-  }
-  [[nodiscard]] std::unique_ptr<PipelineOperator> CloneForWorker()
-      const override;
-
- private:
-  FusedFilterProjectOp(Expression predicate,
-                       std::vector<NamedExpression> expressions,
-                       std::vector<size_t> needed_cols, Schema input_schema,
-                       Schema narrow_schema, Schema output_schema,
-                       bool evaluate_expressions,
-                       std::shared_ptr<const JitStageProgram> shared_jit,
-                       Schema jit_output_schema);
-  [[nodiscard]] bool TryProcessJit(const DataChunk& input, DataChunk* output);
-
-  Expression predicate_;
-  std::vector<NamedExpression> expressions_;
-  std::vector<size_t> projected_cols_;
-  Schema input_schema_;
-  Schema narrow_schema_;
-  Schema output_schema_;
-  bool evaluate_expressions_{false};
-  bool has_query_{false};
-  std::unique_ptr<Selection> selection_;
-  std::unique_ptr<Projection> projection_;
-  std::shared_ptr<const JitStageProgram> stage_jit_;
-  Schema jit_output_schema_;
-  DataChunk narrow_scratch_;
-  std::vector<JitColumnInput> jit_col_inputs_;
-  std::vector<int64_t*> jit_out_val_ptrs_;
-  std::vector<uint8_t*> jit_out_null_ptrs_;
-  std::vector<uint32_t> jit_selected_indices_;
-  std::vector<std::vector<uint8_t>> jit_in_nulls_;
-  std::vector<std::vector<int64_t>> jit_out_values_;
-  std::vector<std::vector<uint8_t>> jit_out_nulls_;
-  std::vector<uint8_t> jit_any_nulls_;
-};
-
-// Metadata-only pass-through preserving alias boundaries in EXPLAIN trees.
 class RenameOp final : public PipelineOperator {
  public:
   RenameOp(std::string physical, std::string relation)

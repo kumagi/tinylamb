@@ -3290,10 +3290,6 @@ TEST_F(SqlStatementSweepTest, ErrorTable) {
       "SELECT GROUP BY ()",
       "SELECT NATURAL? FROM t",
       "SELECT * FROM t x NATURAL JOIN t y",
-      "SELECT * FROM (SELECT a FROM t UNION SELECT k FROM g) ORDER BY 1",
-      "SELECT * FROM (SELECT a FROM t INTERSECT SELECT k FROM g) ORDER BY 1",
-      "SELECT * FROM (SELECT a FROM t EXCEPT SELECT k FROM g) ORDER BY 1",
-      "SELECT * FROM (SELECT a FROM t UNION SELECT a FROM t) ORDER BY 1",
       "INSERT INTO tiny SELECT a FROM g",
       "INSERT INTO t (a, c) VALUES STRUCT(11 AS a, 'kumquat' AS c)",
       "TRUNCATE TABLE no_such_table",
@@ -3312,6 +3308,21 @@ TEST_F(SqlStatementSweepTest, ErrorTable) {
     SCOPED_TRACE(sql);
     EXPECT_THROW(
         { RunSql(engine_.get(), context_.get(), sql); }, std::exception);
+  }
+}
+
+// Standard SQL's bare set operations mean DISTINCT; the frontend rewrites
+// them (docs/ir/71), so they answer like the GoogleSQL spelling.
+TEST_F(SqlStatementSweepTest, BareSetOperationsMeanDistinct) {
+  for (const char* op : {"UNION", "INTERSECT", "EXCEPT"}) {
+    const std::string bare = std::string("SELECT * FROM (SELECT a FROM t ") +
+                             op + " SELECT k FROM g) ORDER BY 1";
+    const std::string distinct =
+        std::string("SELECT * FROM (SELECT a FROM t ") + op +
+        " DISTINCT SELECT k FROM g) ORDER BY 1";
+    SCOPED_TRACE(bare);
+    EXPECT_EQ(RunSql(engine_.get(), context_.get(), bare),
+              RunSql(engine_.get(), context_.get(), distinct));
   }
 }
 

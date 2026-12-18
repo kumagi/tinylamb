@@ -91,7 +91,7 @@
 
 ### 5.1 旧 `ParallelIndexScan` の位置づけ（Waves 9b–9c で削除済み）
 
-旧並列索引走査 `ParallelIndexScan`（`executor/parallel_index_scan.*`、Wave 9b で削除済み）と `LsmIndex::ScanPartitionBoundaries`（Wave 9c で削除済み）は廃止された。現在の `IndexScanPlan::EmitExecutor`（`executor/relational_factory.cpp`）は直列の `IndexScan` を返し、`PipelineLowering` では `StreamingExecutorSource` として供給される（モーセル分割や並列読取は行わない）。
+旧並列索引走査 `ParallelIndexScan`（`executor/parallel_index_scan.*`、Wave 9b で削除済み）と `LsmIndex::ScanPartitionBoundaries`（Wave 9c で削除済み）は廃止された。現在は `IndexScanPlan` を High IR の `indexscan` に変換し、直列の `IndexScan` を `StreamingExecutorSource` として供給する（モーセル分割や並列読取は行わない）。
 
 ## 6. `IndexOnlyScan`：索引のみ走査
 
@@ -190,7 +190,7 @@
 
 `MultiIndexCoveringScan`（`executor/multi_index_covering_scan.*`）は、二つ以上の索引範囲を**物理行位置**で交差させ、単一索引では届かない被覆列の組み合わせを読む。各参加索引のエントリが版チェーンを持たないページ由来であれば索引イメージ（キーと INCLUDE 列の像）だけから出力行を組み立てる。一方、版チェーンを持つページを含む候補（`TryReadIndexOnly` が失敗し `heap_needed = true` となった行）では、索引イメージが現在スナップショットの版と証明できないため、`table_.Read(txn_, pos)` と `AssembleFromHeap` によるヒープフォールバックで MVCC 可視性を解決する（現在スナップショットで削除済みまたは後続挿入の行はスキップする）。
 
-最も狭い範囲の参加者のエントリを実体化し、残りの範囲に含まれない行位置は捨てる。交差結果は「すべての参加条件が認める行」の上位集合であり、生き残った行は被覆列に対する述語で再検査される。呼び出し側は全参加索引の読み取りガードを保持し、狭い順に渡す契約である（`plan/implementation_rules.cpp` の登録規則と `relational_factory.cpp` の `EmitExecutor` が配線する）。
+最も狭い範囲の参加者のエントリを実体化し、残りの範囲に含まれない行位置は捨てる。交差結果は「すべての参加条件が認める行」の上位集合であり、生き残った行は被覆列に対する述語で再検査される。呼び出し側は全参加索引の読み取りガードを保持し、狭い順に渡す契約である（`plan/implementation_rules.cpp` の登録規則と `executor/pipeline_lowering.cpp` の `HighLowering` が配線する）。
 
 ## 15. `TableSampleExecutor`：表サンプル
 

@@ -23,6 +23,7 @@
 #include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/full_scan.hpp"
 #include "expression/binary_expression.hpp"
@@ -358,7 +359,13 @@ TEST_F(FullScanClusteredOrderTest, ParallelShapeKeepsAndDmlSourceWithholds) {
   {
     FullScanPlan plan(*table, *stats);
     Executor executor = plan.EmitExecutor(ctx);
-    EXPECT_NE(dynamic_cast<FullScan*>(executor.get()), nullptr);
+    ASSERT_NE(dynamic_cast<PipelineExecutor*>(executor.get()), nullptr);
+    std::ostringstream pipeline;
+    executor->Dump(pipeline, 0);
+    EXPECT_NE(pipeline.str().find("op=scan"), std::string::npos)
+        << pipeline.str();
+    EXPECT_EQ(pipeline.str().find("ParallelScan"), std::string::npos)
+        << pipeline.str();
   }
   // A DML source scan resolves head versions under a write intent: not the
   // snapshot order this claim is about.

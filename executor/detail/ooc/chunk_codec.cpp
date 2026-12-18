@@ -990,6 +990,7 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out) {
 }
 
 size_t EstimateEncodedRowBytes(const DataChunk& chunk, size_t r) {
+  r = chunk.MapRowIndex(r);
   size_t bytes = RowPosition::Size();
   for (size_t c = 0; c < chunk.ColumnCount(); ++c) {
     const ColumnVector& col = chunk.ColumnAt(c);
@@ -1006,7 +1007,7 @@ size_t EstimateEncodedRowBytes(const DataChunk& chunk, size_t r) {
         break;
       case ValueType::kVarChar:
       case ValueType::kBytes:
-        bytes += 4 + (col.IsNull(r) ? 0 : col.StringData()[r].size());
+        bytes += 4 + (col.IsNull(r) ? 0 : col.StringViewAt(r).size());
         break;
       case ValueType::kNull:
       case ValueType::kArray:
@@ -1034,10 +1035,8 @@ Status WriteRowRange(SpillSegmentWriter* writer, const DataChunk& chunk,
     buf->resize(sizeof(uint32_t));
     const DataChunk* payload = &chunk;
     DataChunk sub;
-    if (range.begin != 0 || range.end != chunk.Size()) {
-      for (size_t r = range.begin; r < range.end; ++r) {
-        sub.AppendFrom(chunk, r);
-      }
+    if (chunk.HasSelection() || range.begin != 0 || range.end != chunk.Size()) {
+      sub.AppendSlice(chunk, range.begin, range.end - range.begin);
       payload = &sub;
     }
     RETURN_IF_FAIL(EncodeDataChunk(*payload, buf));
@@ -1064,7 +1063,15 @@ Status WriteDataChunkImpl(SpillSegmentWriter* writer, const DataChunk& chunk,
   if (writer == nullptr) {
     return InvalidArg("null writer in WriteDataChunk");
   }
-  RETURN_IF_FAIL(ValidateChunkColumns(chunk));
+  // Split by logical row size before gathering. The scratch chunk in
+  // WriteRowRange holds at most one frame, even for repeated selections.
+  if (chunk.HasSelection()) {
+    for (size_t c = 0; c < chunk.ColumnCount(); ++c)
+      if (chunk.ColumnAt(c).Size() != chunk.PhysicalSize())
+        return InvalidArg("inconsistent column width in selected spill input");
+  } else {
+    RETURN_IF_FAIL(ValidateChunkColumns(chunk));
+  }
   std::string local;
   std::string* buf = (scratch_buffer != nullptr) ? scratch_buffer : &local;
   if (chunk.Size() <= kMaxFrameRows &&
@@ -1100,11 +1107,29 @@ Status WriteDataChunkImpl(SpillSegmentWriter* writer, const DataChunk& chunk,
 }  // namespace
 
 size_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
-  size_t total = sizeof(DataChunk) + (chunk.Size() * sizeof(RowPosition));
+  size_t total = sizeof(DataChunk) +
+                 chunk.PhysicalSize() * sizeof(RowPosition) +
+                 chunk.Selection().size_bytes();
   for (size_t c = 0; c < chunk.ColumnCount(); ++c) {
     const ColumnVector& col = chunk.ColumnAt(c);
-    total +=
-        sizeof(ColumnVector) + (col.NullBitmap().size() * sizeof(uint64_t));
+    // A budget probe must not expand a constant or decode a dictionary.
+    total += sizeof(ColumnVector);
+    if (col.IsConstant()) {
+      if (!col.NestedData().empty())
+        total += EstimateValueMemoryBytes(col.NestedData().front());
+      else if (col.Type() == ValueType::kVarChar ||
+               col.Type() == ValueType::kBytes)
+        total += sizeof(StringSlice) + col.StringViewAt(0).size();
+      else
+        total += sizeof(int64_t);
+      continue;
+    }
+    total += col.NullBitmap().size() * sizeof(uint64_t);
+    if (col.HasDictCodes()) {
+      total += col.Size() + col.DictEntries().size() * sizeof(std::string);
+      for (const auto& entry : col.DictEntries()) total += entry.size();
+      continue;
+    }
     if (IsNestedOrHetero(col)) {
       const auto& nested = col.NestedData();
       const size_t n = std::min(col.Size(), nested.size());
@@ -1127,10 +1152,9 @@ size_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
         break;
       case ValueType::kVarChar:
       case ValueType::kBytes:
-        total += col.StringData().size() * sizeof(std::string);
-        for (const std::string& s : col.StringData()) {
-          total += s.size();
-        }
+        total += col.Size() * sizeof(std::string);
+        for (size_t r = 0; r < col.Size(); ++r)
+          total += col.StringViewAt(r).size();
         break;
       case ValueType::kNull:
       case ValueType::kArray:

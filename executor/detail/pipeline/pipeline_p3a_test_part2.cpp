@@ -715,8 +715,8 @@ TEST(PipelineP3aTest, NonCombinableGroupAggFinalizeChargesFinishedOutput) {
   EXPECT_EQ(pctx.grant.UsedBytes(), 0U);
 }
 
-TEST(PipelineP3aTest, FusedHashProbeAggExplainAndParityAllJoinKinds) {
-  auto db_or = Database::Create("fused_probe_agg_" + RandomString());
+TEST(PipelineP3aTest, HashProbeThenAggregateExplainAndParityAllJoinKinds) {
+  auto db_or = Database::Create("probe_agg_" + RandomString());
   ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
   auto db = db_or.MoveValue();
   auto txn = db->BeginContext();
@@ -754,7 +754,7 @@ TEST(PipelineP3aTest, FusedHashProbeAggExplainAndParityAllJoinKinds) {
     return out;
   };
 
-  auto verify_plan = [&](const Plan& plan, bool expect_fused) {
+  auto verify_plan = [&](const Plan& plan, bool expect_aggregate) {
     PipelineLoweringOptions explain_opts;
     explain_opts.capture_explain = true;
     auto exec_or = PipelineLowering::LowerToExecutor(plan, txn, explain_opts);
@@ -763,12 +763,13 @@ TEST(PipelineP3aTest, FusedHashProbeAggExplainAndParityAllJoinKinds) {
 
     std::ostringstream explain_out;
     exec->Explain(explain_out, 0);
-    if (expect_fused) {
-      EXPECT_NE(explain_out.str().find("FusedHashProbeAgg"), std::string::npos)
+    if (expect_aggregate) {
+      EXPECT_NE(explain_out.str().find("Aggregate strategy="),
+                std::string::npos)
           << explain_out.str();
     }
 
-    auto fused_rows = DrainExecutor(exec.get());
+    auto pipeline_rows = DrainExecutor(exec.get());
     ASSERT_EQ(exec->GetStatus(), Status::kSuccess) << exec->GetStatus();
 
     auto legacy_exec = plan->EmitExecutor(txn);
@@ -776,7 +777,7 @@ TEST(PipelineP3aTest, FusedHashProbeAggExplainAndParityAllJoinKinds) {
     ASSERT_EQ(legacy_exec->GetStatus(), Status::kSuccess)
         << legacy_exec->GetStatus();
 
-    EXPECT_EQ(normalize(fused_rows), normalize(legacy_rows))
+    EXPECT_EQ(normalize(pipeline_rows), normalize(legacy_rows))
         << explain_out.str();
   };
 
@@ -803,11 +804,11 @@ TEST(PipelineP3aTest, FusedHashProbeAggExplainAndParityAllJoinKinds) {
                   .group_keys = {NamedExpression("grp", ColumnValueExp("grp"))},
                   .aggregates = aggs,
               });
-    verify_plan(grouped, /*expect_fused=*/true);
+    verify_plan(grouped, /*expect_aggregate=*/true);
 
     auto scalar = std::make_shared<HashAggregatePlan>(
         join, AggregatePayload{.group_keys = {}, .aggregates = aggs});
-    verify_plan(scalar, /*expect_fused=*/true);
+    verify_plan(scalar, /*expect_aggregate=*/true);
   }
 
   // INNER with build_left = true (left smaller than right).
@@ -828,13 +829,14 @@ TEST(PipelineP3aTest, FusedHashProbeAggExplainAndParityAllJoinKinds) {
     auto grouped = std::make_shared<HashAggregatePlan>(
         join, AggregatePayload{
                   .group_keys = {NamedExpression("grp", ColumnValueExp("grp"))},
-                  .aggregates = {
-                      NamedExpression("sum_rv", AggregateExpressionExp(
-                                                    AggregationType::kSum,
-                                                    ColumnValueExp("rv"))),
-                  },
+                  .aggregates =
+                      {
+                          NamedExpression("sum_rv", AggregateExpressionExp(
+                                                        AggregationType::kSum,
+                                                        ColumnValueExp("rv"))),
+                      },
               });
-    verify_plan(grouped, /*expect_fused=*/true);
+    verify_plan(grouped, /*expect_aggregate=*/true);
   }
 
   // Residual predicate + rename + pre-agg filter + projection + HAVING.
@@ -865,19 +867,20 @@ TEST(PipelineP3aTest, FusedHashProbeAggExplainAndParityAllJoinKinds) {
         projected,
         AggregatePayload{
             .group_keys = {NamedExpression("grp", ColumnValueExp("grp"))},
-            .aggregates = {
-                NamedExpression("cnt",
-                                AggregateExpressionExp(AggregationType::kCount,
-                                                       ColumnValueExp("lv"))),
-                NamedExpression("sum_rv",
-                                AggregateExpressionExp(AggregationType::kSum,
-                                                       ColumnValueExp("rv"))),
-            },
+            .aggregates =
+                {
+                    NamedExpression(
+                        "cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                      ColumnValueExp("lv"))),
+                    NamedExpression(
+                        "sum_rv", AggregateExpressionExp(AggregationType::kSum,
+                                                         ColumnValueExp("rv"))),
+                },
             .having = BinaryExpressionExp(ColumnValueExp("cnt"),
                                           BinaryOperation::kGreaterThanEquals,
                                           ConstantValueExp(Value(int64_t{1}))),
         });
-    verify_plan(grouped, /*expect_fused=*/true);
+    verify_plan(grouped, /*expect_aggregate=*/true);
   }
 
   // Empty build and empty probe.
@@ -894,7 +897,8 @@ TEST(PipelineP3aTest, FusedHashProbeAggExplainAndParityAllJoinKinds) {
       auto j_empty_probe = std::make_shared<ProductPlan>(
           empty_l, std::vector<ColumnName>{ColumnName("lk")}, full_r,
           std::vector<ColumnName>{ColumnName("rk")}, kind);
-      for (const auto& [j, expect_fused] : std::vector<std::pair<Plan, bool>>{
+      for (const auto& [j, expect_aggregate] :
+           std::vector<std::pair<Plan, bool>>{
                {Plan(j_empty_build), true},
                {Plan(j_empty_probe), kind != JoinKind::kLeftOuter},
            }) {
@@ -905,7 +909,7 @@ TEST(PipelineP3aTest, FusedHashProbeAggExplainAndParityAllJoinKinds) {
                        "cnt", AggregateExpressionExp(AggregationType::kCount,
                                                      ColumnValueExp("lv")))},
                });
-        verify_plan(scalar, expect_fused);
+        verify_plan(scalar, expect_aggregate);
         auto grouped = std::make_shared<HashAggregatePlan>(
             j,
             AggregatePayload{
@@ -914,14 +918,14 @@ TEST(PipelineP3aTest, FusedHashProbeAggExplainAndParityAllJoinKinds) {
                     "cnt", AggregateExpressionExp(AggregationType::kCount,
                                                   ColumnValueExp("lv")))},
             });
-        verify_plan(grouped, expect_fused);
+        verify_plan(grouped, expect_aggregate);
       }
     }
   }
 }
 
-TEST(PipelineP3aTest, FusedHashProbeAggParallelDop4Parity) {
-  auto db_or = Database::Create("fused_probe_agg_dop4_" + RandomString());
+TEST(PipelineP3aTest, HashProbeThenAggregateParallelDop4Parity) {
+  auto db_or = Database::Create("probe_agg_dop4_" + RandomString());
   ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
   auto db = db_or.MoveValue();
   auto txn = db->BeginContext();
@@ -983,19 +987,19 @@ TEST(PipelineP3aTest, FusedHashProbeAggParallelDop4Parity) {
     PipelineGraph graph = graph_or.MoveValue();
     graph.requested_dop = 4;
     PipelineExecutor exec(&txn, std::move(graph));
-    auto fused_rows = DrainExecutor(&exec);
+    auto pipeline_rows = DrainExecutor(&exec);
     ASSERT_EQ(exec.GetStatus(), Status::kSuccess) << exec.GetStatus();
     EXPECT_GT(exec.Metrics().effective_dop, 1U);
 
     auto legacy_exec = grouped->EmitExecutor(txn);
     auto legacy_rows = DrainExecutor(legacy_exec.get());
     ASSERT_EQ(legacy_exec->GetStatus(), Status::kSuccess);
-    EXPECT_EQ(normalize(fused_rows), normalize(legacy_rows));
+    EXPECT_EQ(normalize(pipeline_rows), normalize(legacy_rows));
   }
 }
 
-TEST(PipelineP3aTest, FusedHashProbeAggAlwaysSpillFallbackParity) {
-  auto db_or = Database::Create("fused_probe_agg_spill_" + RandomString());
+TEST(PipelineP3aTest, HashProbeThenAggregateAlwaysSpillFallbackParity) {
+  auto db_or = Database::Create("probe_agg_spill_" + RandomString());
   ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
   auto db = db_or.MoveValue();
   auto txn = db->BeginContext();
@@ -1069,25 +1073,26 @@ TEST(PipelineP3aTest, FusedHashProbeAggAlwaysSpillFallbackParity) {
     PipelineGraph graph = graph_or.MoveValue();
     graph.requested_dop = 4;
     PipelineExecutor exec(&txn, std::move(graph));
-    auto fused_rows = DrainExecutor(&exec);
+    auto pipeline_rows = DrainExecutor(&exec);
     ASSERT_EQ(exec.GetStatus(), Status::kSuccess) << exec.GetStatus();
     EXPECT_GT(exec.Metrics().ooc.spill_bytes, 0U);
     std::ostringstream dump_out;
     exec.Dump(dump_out, 0);
-    EXPECT_NE(dump_out.str().find("FusedHashProbeAgg"), std::string::npos)
+    EXPECT_NE(dump_out.str().find("Aggregate strategy="), std::string::npos)
         << dump_out.str();
-    EXPECT_NE(dump_out.str().find("spilled_build=true"), std::string::npos)
+    EXPECT_NE(dump_out.str().find("HashJoin"), std::string::npos)
         << dump_out.str();
 
     auto legacy_exec = grouped->EmitExecutor(txn);
     auto legacy_rows = DrainExecutor(legacy_exec.get());
     ASSERT_EQ(legacy_exec->GetStatus(), Status::kSuccess);
-    EXPECT_EQ(normalize(fused_rows), normalize(legacy_rows));
+    EXPECT_EQ(normalize(pipeline_rows), normalize(legacy_rows));
   }
 }
 
-TEST(PipelineP3aTest, FusedHashProbeAggC4LeftJoinNullVarcharDop32AndSpill) {
-  auto db_or = Database::Create("fused_probe_agg_c4_" + RandomString());
+TEST(PipelineP3aTest,
+     HashProbeThenAggregateC4LeftJoinNullVarcharDop32AndSpill) {
+  auto db_or = Database::Create("probe_agg_c4_" + RandomString());
   ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
   auto db = db_or.MoveValue();
   auto txn = db->BeginContext();
@@ -1157,17 +1162,19 @@ TEST(PipelineP3aTest, FusedHashProbeAggC4LeftJoinNullVarcharDop32AndSpill) {
         lplan, std::vector<ColumnName>{ColumnName("tags")}, rplan,
         std::vector<ColumnName>{ColumnName("tag_name")}, JoinKind::kLeftOuter);
     auto agg = std::make_shared<HashAggregatePlan>(
-        join, AggregatePayload{
-                  .group_keys = {},
-                  .aggregates = {
-                      NamedExpression(
-                          "n", AggregateExpressionExp(AggregationType::kCount,
-                                                      ColumnValueExp("*"))),
-                      NamedExpression("v", AggregateExpressionExp(
-                                               AggregationType::kSum,
-                                               ColumnValueExp("view_count"))),
-                  },
-              });
+        join,
+        AggregatePayload{
+            .group_keys = {},
+            .aggregates =
+                {
+                    NamedExpression(
+                        "n", AggregateExpressionExp(AggregationType::kCount,
+                                                    ColumnValueExp("*"))),
+                    NamedExpression("v", AggregateExpressionExp(
+                                             AggregationType::kSum,
+                                             ColumnValueExp("view_count"))),
+                },
+        });
 
     auto graph_or = PipelineLowering::Lower(agg, txn);
     ASSERT_TRUE(graph_or.HasValue()) << graph_or.GetStatus();
@@ -1199,8 +1206,9 @@ TEST(PipelineP3aTest, FusedHashProbeAggC4LeftJoinNullVarcharDop32AndSpill) {
            /*grant_limit_bytes=*/1ULL << 20);
 }
 
-TEST(PipelineP3aTest, FusedHashProbeAggTpchQ10ShapeDop32AndTightGrantSpill) {
-  auto db_or = Database::Create("fused_probe_agg_q10_" + RandomString());
+TEST(PipelineP3aTest,
+     HashProbeThenAggregateTpchQ10ShapeDop32AndTightGrantSpill) {
+  auto db_or = Database::Create("probe_agg_q10_" + RandomString());
   ASSERT_TRUE(db_or.HasValue()) << db_or.GetStatus();
   auto db = db_or.MoveValue();
   auto txn = db->BeginContext();
@@ -1259,22 +1267,25 @@ TEST(PipelineP3aTest, FusedHashProbeAggTpchQ10ShapeDop32AndTightGrantSpill) {
                             BinaryOperation::kSubtract,
                             ColumnValueExp("l_discount")));
     return std::make_shared<HashAggregatePlan>(
-        join, AggregatePayload{
-                  .group_keys = {
-                      NamedExpression("c_custkey", ColumnValueExp("c_custkey")),
-                      NamedExpression("c_name", ColumnValueExp("c_name")),
-                      NamedExpression("c_acctbal", ColumnValueExp("c_acctbal")),
-                      NamedExpression("c_phone", ColumnValueExp("c_phone")),
-                      NamedExpression("n_name", ColumnValueExp("n_name")),
-                      NamedExpression("c_address", ColumnValueExp("c_address")),
-                      NamedExpression("c_comment", ColumnValueExp("c_comment")),
-                  },
-                  .aggregates = {
-                      NamedExpression("revenue", AggregateExpressionExp(
-                                                     AggregationType::kSum,
-                                                     std::move(rev_expr))),
-                  },
-              });
+        join,
+        AggregatePayload{
+            .group_keys =
+                {
+                    NamedExpression("c_custkey", ColumnValueExp("c_custkey")),
+                    NamedExpression("c_name", ColumnValueExp("c_name")),
+                    NamedExpression("c_acctbal", ColumnValueExp("c_acctbal")),
+                    NamedExpression("c_phone", ColumnValueExp("c_phone")),
+                    NamedExpression("n_name", ColumnValueExp("n_name")),
+                    NamedExpression("c_address", ColumnValueExp("c_address")),
+                    NamedExpression("c_comment", ColumnValueExp("c_comment")),
+                },
+            .aggregates =
+                {
+                    NamedExpression(
+                        "revenue", AggregateExpressionExp(AggregationType::kSum,
+                                                          std::move(rev_expr))),
+                },
+        });
   };
 
   auto grouped = build_plan();
@@ -1304,7 +1315,7 @@ TEST(PipelineP3aTest, FusedHashProbeAggTpchQ10ShapeDop32AndTightGrantSpill) {
   const auto expected = normalize(legacy_rows);
 
   // Tight grant + 32 threads (no op_guard): forces OocHashBuildSink spill at
-  // dop=32 AND OocFusedHashProbeAggSink Grace probe alongside OocGroupAggSink
+  // dop=32 AND Grace probe alongside OocGroupAggSink
   // spill.
   ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
   const ScopeExit mb_guard([&mb] { mb.ResetForTest(0); });
@@ -1320,11 +1331,11 @@ TEST(PipelineP3aTest, FusedHashProbeAggTpchQ10ShapeDop32AndTightGrantSpill) {
   auto g_or = coord.AcquireGrant(grant_bytes, grant_bytes);
   ASSERT_TRUE(g_or.HasValue()) << g_or.GetStatus();
   PipelineExecutor exec(&txn, std::move(graph), g_or.MoveValue());
-  auto fused_rows = DrainExecutor(&exec);
+  auto pipeline_rows = DrainExecutor(&exec);
   ASSERT_EQ(exec.GetStatus(), Status::kSuccess) << exec.GetStatus();
   EXPECT_GE(exec.Metrics().effective_dop, 16U);
   EXPECT_GT(exec.Metrics().ooc.spill_bytes, 0U);
-  EXPECT_EQ(normalize(fused_rows), expected);
+  EXPECT_EQ(normalize(pipeline_rows), expected);
 }
 
 TEST(PipelineP3aTest,

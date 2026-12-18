@@ -34,24 +34,6 @@ struct alignas(64) PaddedAtomicBool {
   std::atomic<bool> value{false};
 };
 
-struct NeumaierSum {
-  double sum{0.0}, comp{0.0};
-  void Add(double v) noexcept {
-    const double next = sum + v;
-    if (!std::isfinite(next)) {
-      comp = 0.0;
-    } else if (std::fabs(sum) >= std::fabs(v)) {
-      comp += (sum - next) + v;
-    } else {
-      comp += (v - next) + sum;
-    }
-    sum = next;
-  }
-  [[nodiscard]] double Result() const noexcept {
-    return std::isfinite(sum) ? (sum + comp) : sum;
-  }
-};
-
 [[nodiscard]] inline double FinalizeWindowInt128Avg(platform::Int128 total,
                                                     int64_t count) noexcept {
   using EF = platform::ExtendedFloat;

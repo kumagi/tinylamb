@@ -2865,7 +2865,7 @@ bool PrevalidateVectorized(const DataChunk& in_chunk,
                            const std::vector<BytecodeInstruction>& insns,
                            const std::vector<Value>& consts,
                            const std::vector<Int64RangeSpec>& ranges) {
-  const size_t n = in_chunk.Size();
+  const size_t n = in_chunk.PhysicalSize();
   std::vector<size_t> db(insns.size() + 1, 0);
   size_t depth = 0;
   bool has_jumps = false;
@@ -2882,11 +2882,14 @@ bool PrevalidateVectorized(const DataChunk& in_chunk,
         if (col.IsHeterogeneous() || col.IsUnsigned() || col.Size() != n ||
             (vt != VT::kInt64 && vt != VT::kDouble && vt != VT::kDate &&
              vt != VT::kVarChar && vt != VT::kNull) ||
-            ((vt == VT::kInt64 || vt == VT::kDate) &&
+            (!col.IsConstant() && (vt == VT::kInt64 || vt == VT::kDate) &&
              col.IntegerData().size() < n) ||
-            (vt == VT::kDouble && col.DoubleData().size() < n) ||
+            (vt == VT::kDouble && !col.IsConstant() &&
+             col.DoubleData().size() < n) ||
             (vt == VT::kVarChar &&
-             (col.StringSlices().size() < n || col.HasMixedCollation() ||
+             ((!col.IsConstant() && !col.HasDictCodes() &&
+               col.StringSlices().size() < n) ||
+              col.HasMixedCollation() ||
               col.ColumnCollation() != Collation::kNone))) {
           return false;
         }
@@ -3290,6 +3293,9 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
     stack.pop_back();
     return s;
   };
+  // Slice descriptors borrow bytes from the input for the duration of this
+  // evaluation. A dictionary never has to build a flat string column.
+  std::vector<std::vector<StringSlice>> gathered_strings;
   std::vector<double> l_dbl, r_dbl;
   std::vector<uint8_t> lt_buf, ln_buf, rt_buf, rn_buf;
 
@@ -3301,8 +3307,53 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
           stack.push_back(VecSlot::ScalarNull());
           break;
         }
+        const auto view = col.ToUnifiedFormat(&input);
+        if (col.IsConstant()) {
+          if (view.IsNull(0))
+            stack.push_back(VecSlot::ScalarNull());
+          else if (col.Type() == VT::kDouble)
+            stack.push_back(VecSlot::ScalarDouble(view.DoubleAt(0)));
+          else if (col.Type() == VT::kVarChar)
+            stack.push_back(VecSlot::ScalarVarchar(view.StringViewAt(0)));
+          else
+            stack.push_back(VecSlot::ScalarInt(view.IntAt(0), col.Type()));
+          break;
+        }
         VecSlot slot;
         slot.type = col.Type();
+        if (input.HasSelection() || col.HasDictCodes()) {
+          // Gather only loaded operands in logical order. In particular,
+          // checked arithmetic must never visit a filtered-out row.
+          slot.nulls.resize(n);
+          for (size_t i = 0; i < n; ++i) {
+            slot.nulls[i] = view.IsNull(i);
+            slot.has_null |= slot.nulls[i] != 0;
+          }
+          if (slot.type == VT::kVarChar) {
+            auto& slices = gathered_strings.emplace_back(n);
+            for (size_t i = 0; i < n; ++i) {
+              if (slot.nulls[i]) continue;
+              const auto sv = view.StringViewAt(i);
+              if (sv.size() > std::numeric_limits<uint32_t>::max())
+                return false;
+              slices[i] =
+                  sv.size() <= StringSlice::kInlineLimit
+                      ? StringSlice::MakeInline(sv)
+                      : StringSlice::MakePointer(
+                            sv.data(), static_cast<uint32_t>(sv.size()));
+            }
+            slot.borrowed_strings = slices.data();
+          } else if (slot.type == VT::kDouble) {
+            slot.owned_doubles.resize(n);
+            for (size_t i = 0; i < n; ++i)
+              slot.owned_doubles[i] = view.DoubleAt(i);
+          } else {
+            slot.owned_ints.resize(n);
+            for (size_t i = 0; i < n; ++i) slot.owned_ints[i] = view.IntAt(i);
+          }
+          stack.push_back(std::move(slot));
+          break;
+        }
         if (col.Type() == VT::kInt64 || col.Type() == VT::kDate) {
           slot.borrowed_ints = col.IntegerData().data();
         } else if (col.Type() == VT::kDouble) {
@@ -4054,7 +4105,7 @@ StatusOr<ColumnVector> BytecodeProgram::TryEvaluateBatch(
             return StatusError(SC::kCorrupt,
                                "bytecode column operand out of range");
           }
-          return input.ColumnAt(operand).ValueAt(row);
+          return input.ColumnAt(operand).ValueAt(input.MapRowIndex(row));
         }));
     result.Append(stack.back());
   }

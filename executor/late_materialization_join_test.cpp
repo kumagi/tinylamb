@@ -18,6 +18,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/constant_executor.hpp"
+#include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/full_scan.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
@@ -366,9 +367,12 @@ TEST_F(LateMaterializationJoinTest, RowIdIdentityFetchesThePayloadLater) {
       std::vector<slot_t>{0, 1, 2, 3, 4, 5},
       LateMaterializationRowIdBinding{.page_column = 0, .slot_column = 1});
   Executor factory_executor = late_plan->EmitExecutor(*context_);
-  EXPECT_NE(
-      std::dynamic_pointer_cast<LateMaterializationJoin>(factory_executor),
-      nullptr);
+  ASSERT_NE(dynamic_cast<PipelineExecutor*>(factory_executor.get()), nullptr);
+  std::ostringstream pipeline;
+  factory_executor->Dump(pipeline, 0);
+  EXPECT_NE(pipeline.str().find("op=latematerializationjoin"),
+            std::string::npos)
+      << pipeline.str();
   EXPECT_EQ(Drain(factory_executor.get()).size(), identity_rows.size());
   EXPECT_EQ(factory_executor->GetStatus(), Status::kSuccess);
 }
@@ -419,8 +423,12 @@ TEST_F(LateMaterializationJoinTest, FactoryEmitsLateMaterializationJoin) {
       std::vector<ColumnName>{ColumnName("LMRight", "k")}, *right_statistics_,
       nullptr, output, std::vector<slot_t>{0, 1, 2, 3, 4, 5}, false, 5U);
   Executor executor = plan->EmitExecutor(*context_);
-  EXPECT_NE(std::dynamic_pointer_cast<LateMaterializationJoin>(executor),
-            nullptr);
+  ASSERT_NE(dynamic_cast<PipelineExecutor*>(executor.get()), nullptr);
+  std::ostringstream pipeline;
+  executor->Dump(pipeline, 0);
+  EXPECT_NE(pipeline.str().find("op=latematerializationjoin"),
+            std::string::npos)
+      << pipeline.str();
   EXPECT_EQ(Drain(executor.get()).size(), 5U);
   EXPECT_EQ(executor->GetStatus(), Status::kSuccess);
 }

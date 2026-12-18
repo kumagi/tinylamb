@@ -183,7 +183,7 @@ If both are zero, q-error = 1; if exactly one is zero, q-error is unbounded.
 
 ## 12. パイプライン実行と OOC シンク（現在の統合実行経路）
 
-`SqlEngine` は（旧 `TINYLAMB_EXEC_ENGINE=legacy` の Volcano プル型演算子群および `ColumnarTlcsScanExecutor` は Wave 9b で削除済みのため）以下のパイプライン実行経路を使用する（最上位は引き続き `ExecutorBase::NextBatch` 互換のプルカーソルとして公開され、`executor/relational_factory.cpp` の旧物理 `Plan::EmitExecutor` も `EmitViaPipeline` 経由で `PipelineLowering::LowerToExecutor` に合流する）。
+`SqlEngine` は（旧 `TINYLAMB_EXEC_ENGINE=legacy` の Volcano プル型演算子群および `ColumnarTlcsScanExecutor` は Wave 9b で削除済みのため）以下のパイプライン実行経路を使用する（最上位は引き続き `ExecutorBase::NextBatch` 互換のプルカーソルとして公開され、`executor/relational_factory.cpp` の `PlanBase::EmitExecutor` も `PipelineLowering::LowerToExecutor` から [High IR](../ir/73-execution-contract.md) を経由する）。
 
 - **パイプライン低下 (`PipelineLowering` / `TryLowerGroupedStatementToPipeline`)**: `executor/pipeline_lowering.hpp` と `query/grouped_pipeline_lowering.hpp` が物理 `Plan` 木を `PipelineGraph`（`executor/detail/pipeline/pipeline_ir.hpp`）のステージ DAG へ変換する。ストリーミング葉（`FullScan`、`IndexScan` 等）は `StreamingExecutorSource` としてバッファなしで供給し、ブロッキング演算子は `executor/detail/pipeline/ooc_*.cpp` の OOC シンク/ソース（`OocSortSink`, `OocDistinctSink`, `OocHashBuildSink`, `OocGroupAggSink`, `OocWindowSink`, `OocSetOpInputSink`, `IncrementalSortSource`, `OocMergeJoinSource`, `OocBandJoinSource`, `OocRecursiveCteSource`, `OocApplySource` 等）へ低下する。
 - **単一パイプライン統合**: 旧 `RelationalExecutor` / `RelationalPlan` は完全削除済みであり、全クエリが `PipelineLowering` / `TryLowerGroupedStatementToPipeline` 経由で `PipelineExecutor` に統一されている。

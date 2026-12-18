@@ -1589,9 +1589,8 @@ class StreamingWindowAggState {
         return Value(static_cast<int64_t>(s_.uint_sum)).WithUnsigned();
       }
       if (s_.any_double) {
-        return Value(s_.double_sum + (s_.sum_is_uint64
-                                          ? static_cast<double>(s_.uint_sum)
-                                          : 0.0));
+        return Value(s_.double_sum.RoundWith(
+            s_.sum_is_uint64 ? static_cast<double>(s_.uint_sum) : 0.0));
       }
       return Value(s_.int_sum);
     }
@@ -1603,8 +1602,8 @@ class StreamingWindowAggState {
                               : Value(s_.numeric_sum.ToDouble() /
                                       static_cast<double>(s_.non_null_count));
       }
-      const double sum =
-          s_.any_double ? s_.double_sum : static_cast<double>(s_.int_sum);
+      const double sum = s_.any_double ? s_.double_sum.Round()
+                                       : static_cast<double>(s_.int_sum);
       return Value(sum / static_cast<double>(s_.non_null_count));
     }
     if (fn_ == "MIN" || fn_ == "MAX") {
@@ -1663,7 +1662,7 @@ class StreamingWindowAggState {
     int64_t int_sum{0};
     uint64_t uint_sum{0};
     bool sum_is_uint64{false};
-    double double_sum{0.0};
+    ExactF64Sum double_sum;
     Numeric128 numeric_sum{Numeric128::Zero(0)};
     int64_t bit_acc{0};
     int64_t bit_unsigned_count{0};
@@ -1710,10 +1709,11 @@ class StreamingWindowAggState {
            fn == "STDDEV_POP" || fn == "STDDEV_SAMP" || fn == "STDDEV";
   }
 
-  void PromoteIntSumToDouble() noexcept {
+  void PromoteIntSumToDouble() {
     if (!s_.any_double) {
-      s_.double_sum = s_.sum_is_uint64 ? static_cast<double>(s_.uint_sum)
-                                       : static_cast<double>(s_.int_sum);
+      if (s_.uint_sum || s_.int_sum)
+        s_.double_sum.Add(s_.sum_is_uint64 ? static_cast<double>(s_.uint_sum)
+                                           : static_cast<double>(s_.int_sum));
       s_.int_sum = 0;
       s_.uint_sum = 0;
       s_.sum_is_uint64 = false;
@@ -1772,7 +1772,7 @@ class StreamingWindowAggState {
     if (v.type == VT::kNumeric) {
       if (s_.any_double ||
           (fn_ == "AVG" && s_.non_null_count > 1 && !s_.any_numeric)) {
-        s_.double_sum += v.value.numeric_value.ToDouble();
+        s_.double_sum.Add(v.value.numeric_value.ToDouble());
         s_.any_double = true;
         return Status::kSuccess;
       }
@@ -1793,14 +1793,14 @@ class StreamingWindowAggState {
     }
     if (v.type == VT::kDouble) {
       if (s_.any_numeric) {
-        s_.double_sum += s_.numeric_sum.ToDouble();
+        s_.double_sum.Add(s_.numeric_sum.ToDouble());
         s_.numeric_sum = Numeric128::Zero(0);
         s_.any_numeric = false;
         s_.any_double = true;
       } else {
         PromoteIntSumToDouble();
       }
-      s_.double_sum += v.value.double_value;
+      s_.double_sum.Add(v.value.double_value);
       return Status::kSuccess;
     }
     if (s_.any_numeric) {
@@ -1811,7 +1811,7 @@ class StreamingWindowAggState {
     }
     if (fn_ == "AVG" || s_.any_double) {
       PromoteIntSumToDouble();
-      s_.double_sum += NumericValueOf(v);
+      s_.double_sum.Add(NumericValueOf(v));
       return Status::kSuccess;
     }
     if (s_.sum_is_uint64 || v.IsUnsigned()) {
@@ -7482,11 +7482,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
       // Accumulator state for COUNT/SUM/AVG/MIN/MAX.
       int64_t cnt = 0;
       __int128 sum_i = 0;
-      double sum_d = 0.0;
+      ExactF64Sum sum_d;
       int64_t ext_i = 0;
       double ext_d = 0.0;
       bool has_val = false;
-      auto step_row = [&](size_t pos) noexcept -> bool {
+      auto step_row = [&](size_t pos) -> bool {
         switch (call.kind) {
           case TupleWinKind::kCountStar:
             ++cnt;
@@ -7512,7 +7512,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
           case TupleWinKind::kAvgDouble: {
             double v = 0.0;
             if (read_dbl(pos, &v)) {
-              sum_d += v;
+              sum_d.Add(v);
               ++cnt;
               has_val = true;
             }
@@ -7595,7 +7595,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               return true;
             }
             for (size_t j = lo; j < hi; ++j) {
-              ob.dbls[j] = sum_d;
+              ob.dbls[j] = sum_d.Round();
               ob.nulls[j] = 0;
             }
             return true;
@@ -7614,7 +7614,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               return true;
             }
             for (size_t j = lo; j < hi; ++j) {
-              ob.dbls[j] = sum_d / static_cast<double>(cnt);
+              ob.dbls[j] = sum_d.Round() / static_cast<double>(cnt);
               ob.nulls[j] = 0;
             }
             return true;

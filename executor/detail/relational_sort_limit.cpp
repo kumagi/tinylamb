@@ -302,20 +302,7 @@ Status RunMergePass(std::span<SpillFile> runs, size_t kc,
 }  // namespace
 
 Column ProjectionDomainColumn(std::string_view name, const Column& source) {
-  Column r(name, source.Type());
-  r.SetUnsigned(source.IsUnsigned());
-  r.SetIntegerBits(source.IntegerBits());
-  r.SetInterval(source.IsInterval());
-  r.SetTextDomain(source.GetTextDomain());
-  r.SetCollation(source.GetCollation());
-  r.SetDeclaredNumericKind(source.GetDeclaredNumericKind());
-  r.SetNumericParameters(source.NumericPrecision(), source.NumericScale());
-  r.SetMaxLength(source.MaxLength());
-  if (source.IsVector()) {
-    r.SetVectorDimension(source.VectorDimension());
-  }
-  r.SetScale(source.Scale());
-  return r;
+  return source.Projected(ColumnName("", std::string(name)));
 }
 
 Column ProjectionExpressionColumn(std::string_view name, const Expr& expr,

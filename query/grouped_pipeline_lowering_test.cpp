@@ -461,7 +461,7 @@ TEST(GroupedPipelineLoweringTest, LowersNestedGroupByPlanAndHandlesBailout) {
   const ScopeExit cleanup([&] { db->DeleteAll(); });
   auto ctx = db->BeginReadOnlyContext();
   PipelineLoweringOptions opts;
-  opts.custom_plan_lowerer = MakeGroupedPlanLowerer();
+  opts.bind_high = MakeGroupedBinder();
   opts.requested_dop = 4;
 
   ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
@@ -498,17 +498,7 @@ TEST(GroupedPipelineLoweringTest, LowersNestedGroupByPlanAndHandlesBailout) {
   auto bail_gb = std::make_shared<GroupByPlan>(
       values, std::make_shared<SelectStatement>(bail_stmt), inner_out,
       /*grouped=*/true);
-  PipelineGraph untouched_graph;
-  untouched_graph.requested_dop = 7;
-  LoweredStream untouched_stream;
-  untouched_stream.schema = base_schema;
-  ASSIGN_OR_ASSERT_FAIL(
-      bool, handled,
-      TryLowerGroupedPlanNode(bail_gb, ctx, {}, &untouched_graph,
-                              &untouched_stream));
-  EXPECT_FALSE(handled);
-  EXPECT_TRUE(untouched_graph.stages.empty());
-  EXPECT_EQ(untouched_graph.requested_dop, 7U);
+  EXPECT_TRUE(MakeGroupedBinder()(bail_gb).empty());
   EXPECT_EQ(ctx.Abort(), Status::kSuccess);
 }
 
@@ -543,11 +533,17 @@ TEST(GroupedPipelineLoweringTest, GroupedSelectOrderLimitSetsTopKHint) {
 
   ASSIGN_OR_ASSERT_FAIL(
       std::optional<PipelineGraph>, graph_opt,
-      TryLowerGroupedStatementToPipeline(select, core_plan, ctx));
+      TryLowerGroupedStatementToPipeline(select, core_plan, ctx, {}, {}, true));
   if (!graph_opt.has_value()) {
     FAIL() << "graph_opt missing";
     return;
   }
+  const auto& flow = graph_opt->column_flow;
+  const auto grouped = flow.find("op=reduce");
+  ASSERT_NE(grouped, std::string::npos) << flow;
+  const auto projected = flow.find("op=map", grouped);
+  ASSERT_NE(projected, std::string::npos) << flow;
+  EXPECT_NE(flow.find("op=topn", projected), std::string::npos) << flow;
   PipelineExecutor exec(&ctx, std::move(*graph_opt));
   std::vector<Row> got;
   DataChunk out;

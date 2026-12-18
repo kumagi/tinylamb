@@ -228,6 +228,114 @@ bool HasUnexpandedStar(const NamedVec& items) {
   });
 }
 
+// GoogleSQL resolves an unqualified name in ORDER BY to the SELECT-list
+// alias of that name before the FROM clause's columns, at any depth: inside
+// arithmetic, CASE, aggregate arguments and window specifications alike
+// (`SELECT b AS a FROM t ORDER BY -a` sorts by -b; `... GROUP BY b ORDER BY
+// SUM(a)` sums b).  A bare name is left as it is: every route resolves a
+// lone ORDER BY name against the output names first.  A compound term is
+// rewritten here, once, so no route can bind the name to the input column.
+// Subqueries and lambdas keep their own scopes.
+Expression SubstituteOrderByAliases(
+    const std::vector<NamedExpression>& projections,
+    const Expression& order_expression) {
+  if (order_expression == nullptr ||
+      order_expression->Type() == TypeTag::kColumnValue) {
+    return order_expression;
+  }
+  const auto alias_of = [&](const std::string& name) -> const Expression* {
+    for (const NamedExpression& item : projections) {
+      if (!item.name.empty() && item.expression != nullptr &&
+          AsciiToLower(item.name) == AsciiToLower(name)) {
+        return &item.expression;
+      }
+    }
+    return nullptr;
+  };
+  std::function<Expression(const Expression&)> rewrite =
+      [&](const Expression& e) -> Expression {
+    if (e == nullptr) {
+      return e;
+    }
+    switch (e->Type()) {
+      case TypeTag::kQueryExp:
+      case TypeTag::kLambdaExp:
+        return e;
+      case TypeTag::kColumnValue: {
+        const ColumnName& col = e->AsColumnValue().GetColumnName();
+        if (!col.schema.empty()) {
+          return e;
+        }
+        const Expression* alias = alias_of(col.name);
+        return alias != nullptr ? *alias : e;
+      }
+      default:
+        break;
+    }
+    std::vector<Expression> children;
+    bool changed = false;
+    for (const Expression& child : ExpressionChildren(e)) {
+      children.push_back(rewrite(child));
+      changed = changed || children.back().get() != child.get();
+    }
+    return changed ? WithExpressionChildren(e, std::move(children)) : e;
+  };
+  return rewrite(order_expression);
+}
+
+// The SELECT-list item a bare ORDER BY name (possibly under COLLATE) names
+// as its alias, when exactly one item carries that alias, no `*` hides
+// further output names, and another item spells the name as its expression.
+std::optional<size_t> BareOrderByAliasItem(
+    const std::vector<NamedExpression>& projections,
+    const Expression& order_expression) {
+  const Expression* bare = &order_expression;
+  if (*bare && (*bare)->Type() == TypeTag::kFunctionCallExp) {
+    const auto& call = (*bare)->AsFunctionCallExpression();
+    if (call.FuncName() != "collate" || call.Args().size() != 2 ||
+        !call.Args()[0]) {
+      return std::nullopt;
+    }
+    bare = &call.Args()[0];
+  }
+  if (!*bare || (*bare)->Type() != TypeTag::kColumnValue ||
+      !(*bare)->AsColumnValue().GetColumnName().schema.empty()) {
+    return std::nullopt;
+  }
+  const std::string name =
+      AsciiToLower((*bare)->AsColumnValue().GetColumnName().name);
+  std::optional<size_t> found;
+  for (size_t i = 0; i < projections.size(); ++i) {
+    const NamedExpression& item = projections[i];
+    if (IsUnexpandedStar(item.expression)) {
+      return std::nullopt;
+    }
+    if (!item.name.empty() && item.expression != nullptr &&
+        AsciiToLower(item.name) == name) {
+      if (found.has_value()) {
+        return std::nullopt;
+      }
+      found = i;
+    }
+  }
+  if (!found.has_value()) {
+    return std::nullopt;
+  }
+  // Only where another item spells the name itself (`SELECT a AS b, b AS a
+  // ... ORDER BY a`): there a route that matches the term's expression first
+  // would take that item. Elsewhere the bare name already resolves to the
+  // alias on every route, and the name keeps the shapes the planner's
+  // pattern matchers look for.
+  const std::string spelled = (*bare)->ToString();
+  for (size_t i = 0; i < projections.size(); ++i) {
+    if (i != *found && projections[i].expression != nullptr &&
+        projections[i].expression->ToString() == spelled) {
+      return found;
+    }
+  }
+  return std::nullopt;
+}
+
 constexpr size_t kMaxUdfExpansionDepth = 64;
 constexpr size_t kMaxSubstitutionDepth = 512;
 constexpr size_t kMaxViewExpansionDepth = 16;
@@ -2553,7 +2661,20 @@ StatusOr<SelectPtr> VisitQuery(const Node& query) {
       } else if (const auto nm = AmbiguousOrderByName(projs, p.expression)) {
         return AstStatus("Column name " + *nm + " is ambiguous");
       }
-      order_by.push_back({std::move(p.expression), p.ascending, p.nulls_first});
+      // A bare name that is one SELECT-list alias sorts by that item, as its
+      // ordinal would: every route honours a resolved ordinal, while some
+      // resolve a bare name against the input columns first.
+      if (const std::optional<size_t> item =
+              BareOrderByAliasItem(projs, p.expression);
+          item.has_value()) {
+        order_by.push_back(
+            {ReapplyCollation(projs[*item].expression, p.expression),
+             p.ascending, p.nulls_first, /*ordinal_resolved=*/true,
+             /*resolved_ordinal=*/*item + 1});
+        continue;
+      }
+      order_by.push_back({SubstituteOrderByAliases(projs, p.expression),
+                          p.ascending, p.nulls_first});
     }
   }
 

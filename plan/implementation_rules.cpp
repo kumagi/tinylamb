@@ -65,6 +65,7 @@
 #include "zigzag_join_plan.hpp"
 
 namespace tinylamb {
+
 namespace {
 
 namespace c = cascades;
@@ -302,12 +303,6 @@ double ComputeFullScanLocalCost(const Table& tbl, const TS& st,
   return 16.0 + (ToD(access_rows) * wscale * pfac * tfac * dfac);
 }
 
-bool ScanProjectionEnabled() {
-  const char* raw = platform::GetEnv("TINYLAMB_SCAN_PROJECTION");
-  const std::string_view v(raw != nullptr ? raw : "");
-  return raw == nullptr || (v != "0" && !IdentifierEquals(v, "false") &&
-                            !IdentifierEquals(v, "off"));
-}
 bool JoinCardinalityDebug() {
   static const bool on =
       platform::GetEnv("TINYLAMB_JOIN_CARD_DEBUG") != nullptr;

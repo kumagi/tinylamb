@@ -38,9 +38,8 @@ value. NULL never jumps (three-valued logic evaluates the right operand
 through `EvaluateBinary`). Consequently `FALSE AND rhs` and `TRUE OR rhs`
 never evaluate `rhs`, so a division-by-zero or other error in `rhs` is
 suppressed on exactly the rows the AST suppresses it on. The VM runs under a
-program counter (previously a range-for) to support these jumps. The scalar JIT kernels (`CompileFilter`, `CompileProjection`, `CompileProjectionChecked`,
-and `CompileFilterHashProbe`) do not
-compile AND/OR (they are comparison/projection/hash-probe filter only); `JitBranchlessProgram`
+program counter (previously a range-for) to support these jumps. The scalar JIT kernels (`CompileFilter`, `CompileProjection` and `CompileProjectionChecked`) do not
+compile AND/OR (they are comparison/projection only); `JitBranchlessProgram`
 (table below) gates compilation via `ValidateForBranchlessJit`, which accepts
 AND/OR subtrees including fallible integer operations (`has_fallible_ops`) by
 emitting checked kernels that report guarded runtime errors and fall back to
@@ -133,7 +132,9 @@ bytecode programs:
 | INT64 filter (narrow) | `LoadColumn`, `LoadConstant`, `BinaryInt64` compare | `JitInt64Kernels::CompileFilter`; Selection derives `column`, `constant`, and `op` from bytecode (`selection.cpp`). Used only when the batch has **no NULLs** in that column (see `docs/jit_profile.md`). |
 | Branchless INT64 program | forward-jumping signed-INT64 DAG (`AND`/`OR`, `XOR`, `CASE`, `COALESCE`, `IN (...)`, `IS [NOT] NULL/TRUE/FALSE`, `IS [NOT] DISTINCT FROM`, `ABS`, unary `-`/`~`/`NOT`, `+`/`-`/`*`/`%`, range/constant div-mod, comparisons) | `JitBranchlessProgram::Compile`/`Filter`/`Evaluate` takes per-column 0/1 NULL bytes (`JitColumnInput::nulls`) and applies the same 3-valued logic as bytecode, so NULL-bearing batches are supported. Used by `Selection` (filtering) and `Projection` (INT64 result expressions). |
 | INT64 projection | linear `LoadColumn` + `BinaryInt64` multiply/add | Projection fast path |
-| SUM | aggregate over INT64 column | `JitStageProgram::CompileFilterAggregate` (`expression/jit.hpp`, `expression/jit.cpp`), lowered via `PipelineLowering` (`TryFuseFilterStageAggregate`) into `OocFusedFilterAggSink` (`executor/detail/pipeline/ooc_group_agg_sink.cpp`). Standalone `JitInt64Kernels::Compile{Sum,MaskedSum,SumChecked,FilterProjectSum}` and legacy `AggregationExecutor` / `ParallelAggregationExecutor` were retired in Waves 9b–9c. |
+| Aggregation | group keys and aggregate arguments | `OocGroupAggSink` compiles eligible expressions through `JitBranchlessProgram::CompileForChunk` and uses `JitGroupAggKernel` for supported updates. The preceding filter remains an independent operation. |
+
+[Pipeline control](ir/73-execution-contract.md) uses a separate LowControl program for the batch loop and stage barriers. Its compilation is independent of expression promotion thresholds. The scalar LowProgram compiler verifies the SQL type domain before emitting numeric instructions. In particular, integer opcodes cannot implicitly reinterpret dates and a FLOAT32 cast must preserve narrowing and overflow checks.
 
 Promotion rules (default: `JitDefaultThresholdRows()` = 65,536 rows, or early promotion at `JitEarlyPromotionRows()` = 16,384 rows on a full 1,024-row batch, overridable via `TINYLAMB_JIT_THRESHOLD_ROWS` / `TINYLAMB_JIT_EARLY_PROMOTION_ROWS`) live in executor
 code and `docs/jit_profile.md`. **New JIT shapes must be justified against an
@@ -164,3 +165,17 @@ new bytecode→JIT mappings are introduced.
 負の年と 5 桁の年も省略せず、AST・Bytecode・高速 VM は同じ値を返す。
 文字列を固定位置で切り出す既存の互換処理は VARCHAR 入力だけに適用する。
 回帰: `DifferentialTest.AuditDateExtractKeepsSignedAndWideYears`。
+
+
+### Operator state
+
+[LowProbe and LowState](../expression/state_ir.cpp) lower hash lookups and compact aggregate updates into memory instructions. Input addresses belong to the caller. Integer probe batches and group updates honor logical selection order, including repeated physical indices. The group kernel reads the packed NULL bitmap using the physical index and indexes group IDs by logical input position. Its commit barrier protects all slots in a row. Arithmetic failure returns the number of completed rows so the generic evaluator resumes at the first untouched row. See the [execution contract](ir/73-execution-contract.md) for supported layouts and limits.
+
+For floating SUM and AVG the committed LowState instruction updates the
+[ExactF64Sum](../expression/exact_sum.cpp) digits directly in LLVM. It uses
+integer arithmetic on the significand. The accumulator handles range changes,
+special values, subnormals and periodic carries. Direct inputs with the same
+slot and update instruction share one state. Partial states merge before
+rounding, including after spill. A failed allocation in the JIT callback
+returns SIZE_MAX and stops the query with a memory error. Only arithmetic
+failures before commit permit resuming at the failed row.

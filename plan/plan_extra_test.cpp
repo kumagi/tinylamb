@@ -92,9 +92,6 @@ std::string DumpToString(const PlanBase& plan, int indent = 0) {
 // RecursiveCte/Product-style plans produce, to pin SamplePlan's narrowing.
 class SaturatedRowsPlan final : public PlanBase {
  public:
-  Executor EmitExecutor(TransactionContext& /*ctx*/) const override {
-    return nullptr;
-  }
   [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
   [[nodiscard]] const TableStatistics& GetStats() const override {
     return Stats();

@@ -14,6 +14,7 @@
 
 #include "common/log_message.hpp"
 #include "common/value_type.hpp"
+#include "expression/selection_vector.hpp"
 #include "expression/zone_map.hpp"
 #include "page/row_position.hpp"
 #include "type/collation.hpp"
@@ -24,7 +25,6 @@
 namespace tinylamb {
 
 class ColumnVector;
-class SelectionVector;
 
 inline constexpr size_t kDefaultVectorSize = 1024;
 
@@ -92,6 +92,28 @@ static_assert(sizeof(StringSlice) == 16, "StringSlice must be 16 bytes");
 class StringArena {
  public:
   static constexpr size_t kDefaultSlabBytes = 4096;
+  // Predict consecutive Store calls on an append-only arena without
+  // allocating slabs. The same growth rule drives actual allocation.
+  struct AppendCursor {
+    size_t capacity{};
+    size_t remaining{};
+    size_t Consume(size_t n) {
+      if (n <= remaining) {
+        remaining -= n;
+        return 0;
+      }
+      capacity =
+          std::max(n, capacity == 0 ? kDefaultSlabBytes
+                                    : std::min(capacity, size_t{131072}) * 2);
+      remaining = capacity - n;
+      return capacity;
+    }
+  };
+  [[nodiscard]] AppendCursor Cursor() const noexcept {
+    return slabs_.empty() ? AppendCursor{}
+                          : AppendCursor{slabs_.back().size(),
+                                         slabs_[active_slab_].size() - offset_};
+  }
   const char* Store(std::string_view sv) {
     const size_t n = sv.size();
     if (n == 0) {
@@ -111,9 +133,7 @@ class StringArena {
       std::memcpy(slabs_[active_slab_].data(), sv.data(), n);
       return slabs_[active_slab_].data();
     }
-    const size_t slab_bytes = std::max(
-        n, slabs_.empty() ? kDefaultSlabBytes
-                          : std::min(slabs_.back().size() * 2, size_t{262144}));
+    const size_t slab_bytes = Cursor().Consume(n);
     slabs_.emplace_back(slab_bytes);
     active_slab_ = slabs_.size() - 1;
     offset_ = n;
@@ -155,7 +175,7 @@ struct UnifiedVectorFormat {
   ValueType type{ValueType::kNull};
   bool is_unsigned{false};
   bool const_is_null{false};
-  const uint32_t* sel{nullptr};
+  RowMapping rows;
   const uint64_t* null_bitmap{nullptr};
   size_t null_words{0};
   const int64_t* ints{nullptr};
@@ -168,7 +188,7 @@ struct UnifiedVectorFormat {
     if (format == VectorFormat::kConstant) {
       return 0;
     }
-    return sel != nullptr ? static_cast<size_t>(sel[logical_row]) : logical_row;
+    return rows[logical_row];
   }
 
   [[nodiscard]] bool IsNull(size_t logical_row) const noexcept {
@@ -464,16 +484,16 @@ class DataChunk {
   // chunk the layout is inferred from the source column types.
   void AppendGather(const DataChunk& source, const uint32_t* selection,
                     size_t count);
-  // Appends joined rows gathered from `(left[left_sel[i]] ||
-  // right[right_sel[i]])` column-wise without materializing intermediate Rows.
-  // Both inputs must be materialized (`!HasSelection()`).
-  void AppendJoinedGather(const DataChunk& left, const uint32_t* left_sel,
-                          const DataChunk& right, const uint32_t* right_sel,
-                          size_t count, bool position_from_left,
-                          bool update_zone_maps = true);
+  // Match indices refer to logical rows, including any source selections.
+  void AppendJoinedGather(const DataChunk& left, const DataChunk& right,
+                          JoinMatches matches, bool position_from_left,
+                          bool update_zone_maps = true,
+                          std::span<const size_t> output_columns = {});
   // Appends all rows of `source` column-wise (slice copy + zone-map merge),
   // inferring layout and column names on an empty chunk.
   void AppendChunk(const DataChunk& source);
+  // Offset and count refer to logical rows, including repeated selections.
+  void AppendSlice(const DataChunk& source, size_t offset, size_t count);
   void AppendGatherProjected(const DataChunk& source, const uint32_t* selection,
                              size_t count,
                              std::span<const size_t> projected_cols);
@@ -518,9 +538,11 @@ class DataChunk {
   [[nodiscard]] std::span<const uint32_t> Selection() const noexcept {
     return selection_;
   }
+  [[nodiscard]] RowMapping Rows() const noexcept {
+    return {0, has_selection_ ? selection_.data() : nullptr};
+  }
   [[nodiscard]] size_t MapRowIndex(size_t logical_index) const noexcept {
-    return has_selection_ ? static_cast<size_t>(selection_[logical_index])
-                          : logical_index;
+    return Rows()[logical_index];
   }
   // Attaches physical row indices `[0, PhysicalSize())` lazily.
   void SetSelection(std::span<const uint32_t> physical_indices);
@@ -543,7 +565,14 @@ class DataChunk {
   }
   [[nodiscard]] const ZoneMap& ZoneMapAt(size_t index) const {
     CHECK_MSG(index < zone_maps_.size(), "DataChunk::ZoneMapAt out of range");
-    return zone_maps_[index];
+    const auto& zone = zone_maps_[index];
+    // Appending to a batch adopted without statistics can populate only
+    // the suffix. A partial envelope proves nothing about the whole column.
+    if (zone.ValueCount() + zone.NullCount() != size_) {
+      static const ZoneMap unknown;
+      return unknown;
+    }
+    return zone;
   }
   // Borrows zone_maps_; valid only within the current batch-append scope.
   [[nodiscard]] ZoneMap* MutableZoneMapAt(size_t index) {

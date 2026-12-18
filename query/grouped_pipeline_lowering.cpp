@@ -27,6 +27,7 @@
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/window_eval.hpp"
+#include "executor/high_ir.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
@@ -96,10 +97,8 @@ ValueType InferExprValueType(  // NOLINT(misc-no-recursion)
       }
       break;
     case TT::kConstantValue:
-      if (const Value& v = AsConst(expr); !v.IsNull()) {
-        return v.type;
-      }
-      break;
+      // Untyped NULL adopts its domain from the other set operands.
+      return AsConst(expr).type;
     case TT::kCastExp:
       return expr->AsCastExpression().TargetValueType();
     case TT::kFunctionCallExp: {
@@ -765,60 +764,6 @@ struct GroupedRewriter {
   }
 };
 
-class GroupedAggregateReportingSink final : public PipelineSink {
- public:
-  explicit GroupedAggregateReportingSink(shared_ptr<OocGroupAggSink> inner)
-      : inner_(std::move(inner)) {}
-  [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
-    return inner_->SupportsParallelConsume();
-  }
-  [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
-    return inner_->MinWorkerBudgetBytes();
-  }
-  Status Init(PipelineContext* ctx, size_t w = 1) override {
-    return inner_->Init(ctx, w);
-  }
-  Status Consume(PipelineContext* ctx, size_t id,
-                 const DataChunk& in) override {
-    return inner_->Consume(ctx, id, in);
-  }
-  Status Combine(PipelineContext* ctx) override { return inner_->Combine(ctx); }
-  Status OnSpillRequested(PipelineContext* ctx) override {
-    return inner_->OnSpillRequested(ctx);
-  }
-  Status OnSpillRequested(PipelineContext* ctx, size_t id) override {
-    return inner_->OnSpillRequested(ctx, id);
-  }
-  StatusOr<shared_ptr<PipelineSource>> Finalize(PipelineContext* ctx) override {
-    return inner_->Finalize(ctx);
-  }
-  StatusOr<shared_ptr<PipelineSource>> TryConsumeExactRowCount(
-      PipelineContext* ctx, uint64_t n) override {
-    return inner_->TryConsumeExactRowCount(ctx, n);
-  }
-  [[nodiscard]] string Describe() const override { return inner_->Describe(); }
-  void Explain(std::ostream& out, int indent) const override {
-    inner_->Explain(out, indent);
-  }
-  void DumpExplain(std::ostream& out, int indent) const override {
-    inner_->DumpExplain(out, indent);
-    if (!inner_->Finalized()) {
-      return;
-    }
-    out << string(static_cast<size_t>(std::max(0, indent)), ' ')
-        << "Aggregate input_rows=" << inner_->TotalInputRows() << " groups=";
-    if (inner_->HasDeferredGroupCount()) {
-      out << "deferred";
-    } else {
-      out << inner_->OutputGroupsSnapshot();
-    }
-    out << '\n';
-  }
-
- private:
-  shared_ptr<OocGroupAggSink> inner_;
-};
-
 bool CanStreamGroupKeys(const vector<Expr>& group_keys,
                         const Schema& core_schema) {
   return !group_keys.empty() && rg::all_of(group_keys, [&](const Expr& key) {
@@ -844,7 +789,6 @@ struct PreparedGroupedPlan {
   Schema effective_proj_schema;
   vector<OocSortSink::KeySpec> order_keys;
   vector<NamedExpr> strip_items;
-  optional<OocGroupAggSink::TopKHint> topk_hint;
   Schema final_schema;
   bool use_stream_agg{false};
   bool distinct{false};
@@ -1300,35 +1244,6 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
   }
   const optional<size_t> opt_limit =
       select.HasLimit() ? optional<size_t>(select.Limit()) : nullopt;
-  optional<OocGroupAggSink::TopKHint> topk_hint;
-  if (!rewriter.group_keys.empty() && !having_rewritten && !select.Distinct() &&
-      !select.HasDistinctOn() && !select.WithTies() && !order_keys.empty() &&
-      opt_limit.has_value()) {
-    constexpr size_t kMax = std::numeric_limits<size_t>::max();
-    OocGroupAggSink::TopKHint cand;
-    cand.keep_count = *opt_limit <= kMax - select.Offset()
-                          ? *opt_limit + select.Offset()
-                          : kMax;
-    cand.keys.reserve(order_keys.size());
-    bool ok = true;
-    for (size_t i = 0; i < order_keys.size(); ++i) {
-      const int off = ColOffset(order_rw[i], agg_schema);
-      if (off < 0) {
-        ok = false;
-        break;
-      }
-      cand.keys.push_back({
-          .agg_output_slot = static_cast<size_t>(off),
-          .ascending = order_keys[i].ascending,
-          .nulls_first =
-              order_keys[i].nulls_first.value_or(order_keys[i].ascending),
-          .collation = order_keys[i].collation,
-      });
-    }
-    if (ok) {
-      topk_hint = std::move(cand);
-    }
-  }
   return PreparedGroupedPlan{
       .group_keys = std::move(rewriter.group_keys),
       .agg_exprs = std::move(rewriter.agg_exprs),
@@ -1338,7 +1253,6 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
       .effective_proj_schema = std::move(eff_proj),
       .order_keys = std::move(order_keys),
       .strip_items = std::move(strip_items),
-      .topk_hint = std::move(topk_hint),
       .final_schema = override_output_schema != nullptr
                           ? *override_output_schema
                           : Schema("group_out", std::move(final_cols)),
@@ -1353,33 +1267,94 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
   };
 }
 
-Status EmitPreparedGroupedStages(PreparedGroupedPlan* prep,
-                                 const Schema& core_schema,
-                                 PipelineGraph* graph, LoweredStream* stream) {
-  if (auto* ptss =
-          dynamic_cast<ParallelTableScanSource*>(stream->source.get())) {
-    const bool ok = rg::all_of(stream->operators, [](const auto& op) {
-      return op &&
-             (dynamic_cast<const FilterOp*>(op.get()) != nullptr ||
-              dynamic_cast<const ProjectOp*>(op.get()) != nullptr ||
-              dynamic_cast<const FusedFilterProjectOp*>(op.get()) != nullptr ||
-              dynamic_cast<const RenameOp*>(op.get()) != nullptr ||
-              dynamic_cast<const LimitOp*>(op.get()) != nullptr);
-    });
-    if (ok) {
-      ptss->SetCapturePositions(false);
+bool RetainsGroupValues(const PreparedGroupedPlan& prep) {
+  return std::ranges::any_of(prep.agg_exprs, [](const Expr& e) {
+    if (!e || e->Type() != TypeTag::kAggregateExp) {
+      return false;
+    }
+    const auto& ae = e->AsAggregateExpression();
+    return ae.Distinct() || ae.NeedsGroupContext();
+  });
+}
+size_t GroupedWorkingSet(const PreparedGroupedPlan& prep,
+                         const Plan& core_plan) {
+  const Schema& core_schema = core_plan->GetSchema();
+  const bool has_varchar_group_key =
+      std::ranges::any_of(prep.group_keys, [&](const Expr& gk) {
+        return InferExprValueType(gk, core_schema) == ValueType::kVarChar;
+      });
+  const size_t raw_rows = core_plan->EmitRowCount();
+  const size_t rows = std::max<size_t>(raw_rows, 1024);
+  const size_t cols = std::max<size_t>(1, core_schema.ColumnCount());
+  constexpr size_t kBytesPerCell = 24;
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  size_t est =
+      rows > kMax / kBytesPerCell / cols ? kMax : rows * cols * kBytesPerCell;
+  if (has_varchar_group_key) {
+    // Wide/VARCHAR group keys (e.g. URL/Title/Referer) need headroom above
+    // selective-filter or unknown EmitRowCount estimates so multi-worker
+    // GroupAgg does not spill unnecessarily when memory is plentiful.
+    const size_t acc = core_plan->AccessRowCount();
+    if (acc > rows) {
+      const size_t vc_bpr = std::max<size_t>(128, cols * 48);
+      const size_t vc_est = acc > kMax / vc_bpr ? kMax : acc * vc_bpr;
+      est = std::max(est, vc_est);
+    }
+    if (raw_rows == 0 || acc >= 4096) {
+      est = std::max<size_t>(est, size_t{256U} << 20U);
     }
   }
-  if (prep->use_stream_agg) {
-    stream->source = make_shared<OocStreamGroupAggSource>(
-        std::move(stream->source), std::move(stream->operators), core_schema,
-        std::move(prep->group_keys), std::move(prep->agg_exprs), Expr{},
-        prep->agg_schema, "StreamAggregate", /*explain_header=*/"",
-        /*require_ordered_input=*/true);
-    stream->operators.clear();
-    stream->schema = prep->agg_schema;
-    stream->scan_origin.reset();
-  } else {
+  if (RetainsGroupValues(prep)) {
+    // DISTINCT/collection aggregates retain per-group sets across parallel
+    // workers; size headroom against AccessRowCount/2 so join underestimation
+    // does not force unnecessary disk spills when memory is available.
+    const size_t acc_rows = std::max(rows, core_plan->AccessRowCount() / 2);
+    // An ordered collection can retain the input payload and its sort keys.
+    const size_t bytes_per_row = std::max<size_t>(128, cols * 128);
+    const size_t dist_est =
+        acc_rows > kMax / bytes_per_row ? kMax : acc_rows * bytes_per_row;
+    est = std::max(est, dist_est);
+  }
+  // EmitRowCount()==0 also means unknown cardinality; keep a 64 MiB floor.
+  est = std::max<size_t>(est, size_t{raw_rows == 0 ? 64U : 4U} << 20U);
+  return est;
+}
+
+HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
+                                          const Plan& core_plan) {
+  const Schema& core_schema = core_plan->GetSchema();
+  const size_t working_set = GroupedWorkingSet(*prep, core_plan);
+  HighProgram::Tail tail;
+  auto append = [&](HighOp op, const Schema& schema) -> auto& {
+    auto& n = tail.emplace_back();
+    n.op = op;
+    n.schema = schema;
+    return n;
+  };
+  auto reduce = [&](const Schema& schema, const vector<Expr>& keys,
+                    const vector<Expr>& aggs, const char* label) {
+    auto& n = append(HighOp::kReduce, schema);
+    n.stream_aggregate = prep->use_stream_agg;
+    n.ordered = prep->use_stream_agg;
+    n.label = label;
+    n.input_rows = core_plan->EmitRowCount();
+    n.group_domain = keys.empty() ? 1 : std::max<size_t>(1, n.input_rows / 4);
+    if (keys.size() == 1 && keys.front() &&
+        keys.front()->Type() == TT::kColumnValue) {
+      const int slot = core_schema.Offset(AsCol(keys.front()));
+      const auto& stats = core_plan->GetStats();
+      if (slot >= 0 && std::cmp_less(slot, stats.Columns())) {
+        const auto& key = stats.Column(static_cast<size_t>(slot));
+        if (!key.Unmeasured() && key.Distinct() > 1)
+          n.group_domain = n.input_rows
+                               ? std::min<size_t>(n.input_rows, key.Distinct())
+                               : key.Distinct();
+      }
+    }
+    for (const auto& key : keys) n.groups.emplace_back("", key);
+    for (const auto& agg : aggs) n.columns.emplace_back("", agg);
+  };
+  if (!prep->use_stream_agg) {
     // 2-phase distinct aggregation lowering: when every aggregate is a plain
     // COUNT/SUM/AVG(DISTINCT col) over the same CompactState-eligible column
     // and (group_keys + 1) <= 8, deduplicate (group_keys..., col) first on
@@ -1440,26 +1415,6 @@ Status EmitPreparedGroupedStages(PreparedGroupedPlan* prep,
       }
     }
 
-    auto maybe_fuse_filter = [&](OocGroupAggSink* sink) {
-      if (!pl::EnvTruthy("TINYLAMB_DISABLE_FUSED_FILTER_AGG") &&
-          !stream->operators.empty()) {
-        if (const auto* fop =
-                dynamic_cast<const FilterOp*>(stream->operators.back().get());
-            fop != nullptr && fop->Predicate() != nullptr &&
-            !rd::ContainsQuery(fop->Predicate())) {
-          const Schema& fs = fop->InputSchema();
-          bool match = fs.ColumnCount() == core_schema.ColumnCount();
-          for (size_t i = 0; match && i < fs.ColumnCount(); ++i) {
-            match = fs.GetColumn(i).Name() == core_schema.GetColumn(i).Name();
-          }
-          if (match) {
-            sink->SetInputFilter(fop->Predicate());
-            stream->operators.pop_back();
-          }
-        }
-      }
-    };
-
     if (two_phase_distinct_slot.has_value()) {
       const size_t ng = prep->group_keys.size();
       const Column& dc = core_schema.GetColumn(*two_phase_distinct_slot);
@@ -1472,14 +1427,7 @@ Status EmitPreparedGroupedStages(PreparedGroupedPlan* prep,
       }
       dedup_cols.emplace_back("__tinylamb_distinct_val", dc.Type());
       Schema dedup_schema("", std::move(dedup_cols));
-      auto dedup_sink = make_shared<OocGroupAggSink>(
-          core_schema, std::move(dedup_keys), vector<Expr>{}, dedup_schema,
-          "DistinctPreAgg");
-      maybe_fuse_filter(dedup_sink.get());
-      RETURN_IF_FAIL(
-          PipelineLowering::BreakWithSink(graph, stream, std::move(dedup_sink),
-                                          "DistinctPreAgg", dedup_schema));
-
+      reduce(dedup_schema, dedup_keys, {}, "DistinctPreAgg");
       vector<Expr> stage2_keys;
       stage2_keys.reserve(ng);
       for (size_t k = 0; k < ng; ++k) {
@@ -1493,149 +1441,82 @@ Status EmitPreparedGroupedStages(PreparedGroupedPlan* prep,
             agg.GetType(), ColumnValueExp("__tinylamb_distinct_val"),
             /*distinct=*/false));
       }
-      auto inner = make_shared<OocGroupAggSink>(
-          dedup_schema, std::move(stage2_keys), std::move(stage2_aggs),
-          prep->agg_schema, "GroupAgg");
-      if (prep->topk_hint.has_value()) {
-        inner->SetTopKHint(std::move(*prep->topk_hint));
-      }
-      RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
-          graph, stream,
-          make_shared<GroupedAggregateReportingSink>(std::move(inner)),
-          "GroupAgg", prep->agg_schema));
-    } else {
-      auto inner = make_shared<OocGroupAggSink>(
-          core_schema, std::move(prep->group_keys), std::move(prep->agg_exprs),
-          prep->agg_schema, "GroupAgg");
-      if (prep->topk_hint.has_value()) {
-        inner->SetTopKHint(std::move(*prep->topk_hint));
-      }
-      maybe_fuse_filter(inner.get());
-      RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
-          graph, stream,
-          make_shared<GroupedAggregateReportingSink>(std::move(inner)),
-          "GroupAgg", prep->agg_schema));
+      prep->group_keys = std::move(stage2_keys);
+      prep->agg_exprs = std::move(stage2_aggs);
     }
   }
-  if (prep->having_rewritten) {
-    stream->operators.push_back(
-        make_shared<FilterOp>(prep->having_rewritten, prep->agg_schema));
+  reduce(prep->agg_schema, prep->group_keys, prep->agg_exprs,
+         prep->use_stream_agg ? "StreamAggregate" : "GroupAgg");
+  tail.back().working_set_bytes = working_set;
+  if (prep->having_rewritten)
+    append(HighOp::kFilter, prep->agg_schema).predicate =
+        prep->having_rewritten;
+  const bool on = !prep->distinct_on_slots.empty();
+  const bool sort = !prep->order_keys.empty();
+  const bool hidden = !on && prep->distinct && sort &&
+                      prep->effective_proj_schema.ColumnCount() >
+                          prep->final_schema.ColumnCount();
+  const Schema& projected =
+      sort || on ? prep->effective_proj_schema : prep->final_schema;
+  append(HighOp::kMap, projected).columns = std::move(prep->proj_items);
+  if (!on && prep->distinct && !hidden) append(HighOp::kDistinct, projected);
+  const bool slice_in_sort = sort && !hidden && !on;
+  if (sort) {
+    auto& n = append(
+        slice_in_sort && prep->opt_limit ? HighOp::kTopN : HighOp::kOrder,
+        projected);
+    n.label = "Sort";
+    if (slice_in_sort) {
+      n.has_limit = prep->has_limit;
+      n.limit = prep->limit;
+      n.offset = prep->offset;
+      n.with_ties = prep->with_ties;
+    }
+    for (const auto& k : prep->order_keys)
+      n.order.push_back({k.expression, k.ascending, k.nulls_first, k.collation,
+                         k.column_slot});
   }
-  stream->operators.push_back(
-      make_shared<ProjectOp>(std::move(prep->proj_items), prep->agg_schema));
-  const bool has_distinct_on = !prep->distinct_on_slots.empty();
-  const bool distinct_over_hidden_order =
-      !has_distinct_on && prep->distinct && !prep->order_keys.empty() &&
-      prep->effective_proj_schema.ColumnCount() >
-          prep->final_schema.ColumnCount();
-  if (!has_distinct_on && prep->distinct && !distinct_over_hidden_order) {
-    RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
-        graph, stream,
-        make_shared<OocDistinctSink>(prep->effective_proj_schema,
-                                     vector<slot_t>{}, "Distinct"),
-        "Distinct", prep->effective_proj_schema));
+  if (on)
+    append(HighOp::kDistinct, projected).key_slots =
+        std::move(prep->distinct_on_slots);
+  if (sort || on)
+    append(HighOp::kMap, prep->final_schema).columns =
+        std::move(prep->strip_items);
+  if (hidden) append(HighOp::kDistinct, prep->final_schema);
+  if (!slice_in_sort && (prep->has_limit || prep->offset)) {
+    auto& n = append(HighOp::kSlice, prep->final_schema);
+    n.has_limit = prep->has_limit;
+    n.limit = prep->limit;
+    n.offset = prep->offset;
   }
-  stream->schema = prep->effective_proj_schema;
-  if (!prep->order_keys.empty()) {
-    const bool apply_limit_in_sort =
-        !distinct_over_hidden_order && !has_distinct_on;
-    const string label =
-        (apply_limit_in_sort && prep->opt_limit.has_value()) ? "TopN" : "Sort";
-    RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
-        graph, stream,
-        make_shared<OocSortSink>(
-            std::move(prep->order_keys), stream->schema,
-            apply_limit_in_sort ? prep->opt_limit : nullopt,
-            apply_limit_in_sort ? prep->offset : 0, label,
-            apply_limit_in_sort && prep->with_ties),
-        label, stream->schema));
-    if (has_distinct_on) {
-      RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
-          graph, stream,
-          make_shared<OocDistinctSink>(
-              stream->schema, std::move(prep->distinct_on_slots), "DistinctOn"),
-          "DistinctOn", stream->schema));
-    }
-    stream->operators.push_back(make_shared<ProjectOp>(
-        std::move(prep->strip_items), prep->effective_proj_schema));
-    if (distinct_over_hidden_order) {
-      RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
-          graph, stream,
-          make_shared<OocDistinctSink>(prep->final_schema, vector<slot_t>{},
-                                       "Distinct"),
-          "Distinct", prep->final_schema));
-    }
-    if ((distinct_over_hidden_order || has_distinct_on) &&
-        (prep->opt_limit.has_value() || prep->offset > 0)) {
-      stream->operators.push_back(
-          make_shared<LimitOp>(prep->limit, prep->offset, prep->has_limit));
-    }
-  } else {
-    if (has_distinct_on) {
-      RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
-          graph, stream,
-          make_shared<OocDistinctSink>(
-              stream->schema, std::move(prep->distinct_on_slots), "DistinctOn"),
-          "DistinctOn", stream->schema));
-      stream->operators.push_back(make_shared<ProjectOp>(
-          std::move(prep->strip_items), prep->effective_proj_schema));
-    }
-    if (prep->opt_limit.has_value() || prep->offset > 0) {
-      stream->operators.push_back(
-          make_shared<LimitOp>(prep->limit, prep->offset, prep->has_limit));
-    }
-  }
-  stream->schema = prep->final_schema;
-  stream->scan_origin.reset();
-  return Status::kSuccess;
+  return tail;
 }
 
 }  // namespace
 
-StatusOr<bool> TryLowerGroupedPlanNode(const Plan& plan,
-                                       TransactionContext& ctx,
-                                       const CustomPlanLowerer& custom_hook,
-                                       PipelineGraph* graph,
-                                       LoweredStream* out) {
-  const auto* gb = plan && plan->NodeKind() == PlanKind::kGroupBy
-                       ? dynamic_cast<const GroupByPlan*>(plan.get())
-                       : nullptr;
-  if (gb == nullptr || graph == nullptr || out == nullptr || !gb->Child() ||
-      !gb->Statement()) {
-    return false;
-  }
-  const Schema& core_schema = gb->Child()->GetSchema();
-  auto prep = TryPrepareGroupedPlan(*gb->Statement(), core_schema, {},
-                                    &gb->GetSchema(), gb->Child());
-  if (!prep.has_value()) {
-    return false;
-  }
-  LoweredStream child_stream;
-  RETURN_IF_FAIL(PipelineLowering::LowerNode(gb->Child(), ctx, custom_hook,
-                                             graph, &child_stream));
-  RETURN_IF_FAIL(
-      EmitPreparedGroupedStages(&*prep, core_schema, graph, &child_stream));
-  *out = std::move(child_stream);
-  return true;
+Plan BindGroupedPlan(const SelectStatement& select, const Plan& core,
+                     const std::function<Expr(const Expr&)>& resolve_alias) {
+  const auto& schema = core->GetSchema();
+  auto prep =
+      TryPrepareGroupedPlan(select, schema, resolve_alias, nullptr, core);
+  return prep ? BindHighTail(core, BindGroupedInstructions(&*prep, core))
+              : Plan{};
 }
 
-CustomPlanLowerer MakeGroupedPlanLowerer(CustomPlanLowerer fallback) {
-  auto box = make_shared<CustomPlanLowerer>();
-  std::weak_ptr<CustomPlanLowerer> weak = box;
-  *box = [weak, fallback = std::move(fallback)](
-             const Plan& plan, TransactionContext& ctx, PipelineGraph* graph,
-             LoweredStream* out) -> StatusOr<bool> {
-    const auto locked = weak.lock();
-    ASSIGN_OR_RETURN(
-        bool, handled,
-        TryLowerGroupedPlanNode(
-            plan, ctx, locked ? *locked : CustomPlanLowerer{}, graph, out));
-    return handled ? StatusOr<bool>(true)
-                   : (fallback ? fallback(plan, ctx, graph, out)
-                               : StatusOr<bool>(false));
-  };
-  return [box](const Plan& plan, TransactionContext& ctx, PipelineGraph* graph,
-               LoweredStream* out) { return (*box)(plan, ctx, graph, out); };
+HighBinder MakeGroupedBinder(HighBinder fallback) {
+  return
+      [fallback = std::move(fallback)](const Plan& plan) -> HighProgram::Tail {
+        if (plan && plan->NodeKind() == PlanKind::kGroupBy) {
+          const auto& gb = static_cast<const GroupByPlan&>(*plan);
+          if (gb.Child() && gb.Statement()) {
+            const auto& schema = gb.Child()->GetSchema();
+            auto prep = TryPrepareGroupedPlan(*gb.Statement(), schema, {},
+                                              &gb.GetSchema(), gb.Child());
+            if (prep) return BindGroupedInstructions(&*prep, gb.Child());
+          }
+        }
+        return fallback ? fallback(plan) : HighProgram::Tail{};
+      };
 }
 
 StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
@@ -1657,71 +1538,24 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   if (capture_explain) {
     graph.plan_explain_producer = std::move(explain_text_producer);
   }
-  const bool has_varchar_group_key =
-      std::ranges::any_of(prep->group_keys, [&](const Expr& gk) {
-        return InferExprValueType(gk, core_schema) == ValueType::kVarChar;
-      });
-  const bool has_distinct_or_collection =
-      std::ranges::any_of(prep->agg_exprs, [](const Expr& e) {
-        if (!e || e->Type() != TypeTag::kAggregateExp) {
-          return false;
-        }
-        const auto& ae = e->AsAggregateExpression();
-        return ae.Distinct() || ae.NeedsGroupContext();
-      });
-  LoweredStream stream;
-  RETURN_IF_FAIL(PipelineLowering::LowerRootStream(
-      core_plan, ctx, MakeGroupedPlanLowerer(), &graph, &stream));
-  RETURN_IF_FAIL(
-      EmitPreparedGroupedStages(&*prep, core_schema, &graph, &stream));
-  graph.stages.push_back({.id = graph.stages.size(),
-                          .name = "Output",
-                          .source = std::move(stream.source),
-                          .operators = std::move(stream.operators),
-                          .sink = nullptr,
-                          .output_binding = nullptr});
-  graph.output_schema = std::move(stream.schema);
-
+  const bool scalar = prep->group_keys.empty();
+  const bool has_distinct_or_collection = RetainsGroupValues(*prep);
+  const size_t raw_rows = core_plan->EmitRowCount();
+  const size_t cols = core_schema.ColumnCount();
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
+  const size_t min_grant = std::clamp<size_t>(cols, 64, 256) << 10U;
+  const auto work = std::max(core_plan->AccessRowCount(), raw_rows);
+  auto query =
+      PipelineLowering::Bind(core_plan, ctx, MakeGroupedBinder(),
+                             BindGroupedInstructions(&*prep, core_plan));
+  query.memory.minimum = min_grant;
+  query.memory.force_blocking = true;
+  RETURN_IF_FAIL(PipelineLowering::LowerHigh(query, ctx, &graph));
   const bool is_pure_scalar_agg =
-      prep->group_keys.empty() && !has_distinct_or_collection &&
-      graph.stages.size() == 2 && graph.stages[0].sink != nullptr &&
-      graph.stages[1].sink == nullptr &&
+      scalar && !has_distinct_or_collection && graph.stages.size() == 2 &&
+      graph.stages[0].sink != nullptr && graph.stages[1].sink == nullptr &&
       (graph.stages[1].source == nullptr ||
        !graph.stages[1].source->RequiresBufferMemoryGrant());
-  const size_t raw_rows = core_plan->EmitRowCount();
-  const size_t rows = std::max<size_t>(raw_rows, 1024);
-  const size_t cols = std::max<size_t>(1, core_schema.ColumnCount());
-  constexpr size_t kBytesPerCell = 24;
-  constexpr size_t kMax = std::numeric_limits<size_t>::max();
-  size_t est =
-      rows > kMax / kBytesPerCell / cols ? kMax : rows * cols * kBytesPerCell;
-  if (has_varchar_group_key) {
-    // Wide/VARCHAR group keys (e.g. URL/Title/Referer) need headroom above
-    // selective-filter or unknown EmitRowCount estimates so multi-worker
-    // GroupAgg does not spill unnecessarily when memory is plentiful.
-    const size_t acc = core_plan->AccessRowCount();
-    if (acc > rows) {
-      const size_t vc_bpr = std::max<size_t>(128, cols * 48);
-      const size_t vc_est = acc > kMax / vc_bpr ? kMax : acc * vc_bpr;
-      est = std::max(est, vc_est);
-    }
-    if (raw_rows == 0 || acc >= 4096) {
-      est = std::max<size_t>(est, size_t{256U} << 20U);
-    }
-  }
-  if (has_distinct_or_collection) {
-    // DISTINCT/collection aggregates retain per-group sets across parallel
-    // workers; size headroom against AccessRowCount/2 so join underestimation
-    // does not force unnecessary disk spills when memory is available.
-    const size_t acc_rows = std::max(rows, core_plan->AccessRowCount() / 2);
-    const size_t dist_est = acc_rows > kMax / 128 ? kMax : acc_rows * 128;
-    est = std::max(est, dist_est);
-  }
-  // EmitRowCount()==0 also means unknown cardinality; keep a 64 MiB floor.
-  est = std::max<size_t>(est, size_t{raw_rows == 0 ? 64U : 4U} << 20U);
-  const size_t min_grant = std::clamp<size_t>(cols, 64, 256) << 10U;
-  PipelineLowering::FinalizeGraphPasses(core_plan, &graph, est, min_grant,
-                                        /*force_blocking_grant=*/true);
   if (is_pure_scalar_agg) {
     // Pure scalar aggregates without DISTINCT/collection accumulators hold O(1)
     // state per worker and do not need a multi-MiB pre-reserved query grant.
@@ -1732,7 +1566,6 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   if (budget.AlwaysSpillEnabled()) {
     graph.requested_dop = 1;
   } else {
-    const size_t work = std::max(core_plan->AccessRowCount(), raw_rows);
     size_t dop = ParallelWorkerCount(
         work == 0 ? kMax : std::max<size_t>(1, work / 4096));
     if (budget.OpMemoryOverrideBytes() > 0) {

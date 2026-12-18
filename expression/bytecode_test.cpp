@@ -31,6 +31,42 @@
 
 namespace tinylamb {
 
+TEST(BytecodeTest, LogicalSelectionMatchesAstForConstantAndRowFallback) {
+  const Schema schema(
+      "t", {Column("v", ValueType::kDouble), Column("c", ValueType::kDouble),
+            Column("u", ValueType::kInt64)});
+  std::vector<ColumnVector> cols(3);
+  cols[0].Append(Value(2.5));
+  cols[0].Append(Value());
+  cols[0].Append(Value(3.5));
+  cols[1].SetConstant(Value(10.0), 3);
+  for (int x : {1, 2, 3}) cols[2].Append(Value(x).WithUnsigned());
+  DataChunk src;
+  src.AdoptColumns(std::move(cols), 3);
+  src.SetSelection(std::array<uint32_t, 5>{2, 1, 2, 0, 2});
+
+  for (const auto& expr :
+       {BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kAdd,
+                            ColumnValueExp("c")),
+        ColumnValueExp("u")}) {
+    auto program = BytecodeCompiler::Compile(expr, schema);
+    ASSERT_TRUE(program.has_value());
+
+    auto result = program->TryEvaluateBatch(src);
+
+    ASSERT_TRUE(result.HasValue());
+    ASSERT_EQ(result.Value().Size(), src.Size());
+    EXPECT_TRUE(src.ColumnAt(1).IsConstant());
+    for (size_t i = 0; i < src.Size(); ++i) {
+      auto expected = expr->TryEvaluate(src.RowAt(i), schema);
+      ASSERT_TRUE(expected.HasValue());
+      EXPECT_EQ(result.Value().ValueAt(i), expected.Value());
+      EXPECT_EQ(result.Value().ValueAt(i).IsUnsigned(),
+                expected.Value().IsUnsigned());
+    }
+  }
+}
+
 TEST(BytecodeTest, StringSetBoundsProbesAndArenaReads) {
   StringSetSpec set;
   set.arena = "ab";

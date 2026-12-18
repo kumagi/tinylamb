@@ -4,6 +4,7 @@
 #define TINYLAMB_PLAN_HPP
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
@@ -75,6 +76,24 @@ enum class PlanKind : uint8_t {
 class PlanBase {
  public:
   PlanBase() = default;
+  // Stable across distinct imports of a shared CTE or transfer edge. No
+  // pointer into the optimizer arena escapes through execution identities.
+  [[nodiscard]] uint64_t ResourceId() const noexcept {
+    auto id = resource_id_.load(std::memory_order_relaxed);
+    if (!id) {
+      static std::atomic<uint64_t> next{1};
+      auto fresh = next.fetch_add(1, std::memory_order_relaxed);
+      if (resource_id_.compare_exchange_strong(id, fresh,
+                                               std::memory_order_relaxed))
+        return fresh;
+    }
+    return id;
+  }
+
+ private:
+  mutable std::atomic<uint64_t> resource_id_{};
+
+ public:
   PlanBase(const PlanBase&) = delete;
   PlanBase& operator=(const PlanBase&) = delete;
   PlanBase(PlanBase&&) = delete;
@@ -85,7 +104,8 @@ class PlanBase {
     return PlanKind::kOther;
   }
 
-  virtual Executor EmitExecutor(TransactionContext& txn) const = 0;
+  // All built-in physical nodes enter the same High IR importer.
+  Executor EmitExecutor(TransactionContext& txn) const;
 
   // True when this node or a descendant still holds a ParameterSlot.
   [[nodiscard]] virtual bool ContainsParameterSlots() const { return false; }

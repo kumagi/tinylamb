@@ -1132,7 +1132,7 @@ TEST_F(SqlUdfTest, DmlWhereNonFoldableSubqueryUsesRelationalEval) {
   EXPECT_EQ(after_delete[0][0], Value(int64_t{2}));
 }
 
-TEST_F(SqlUdfTest, ParenthesizedExplainOptionsAndNonPipelineMarker) {
+TEST_F(SqlUdfTest, ParenthesizedExplainOptionsAndEmptyPipeline) {
   const auto analyzed =
       RunSql(engine_.get(), context_.get(), "EXPLAIN (ANALYZE) SELECT 1");
   EXPECT_FALSE(analyzed.empty());
@@ -1147,14 +1147,13 @@ TEST_F(SqlUdfTest, ParenthesizedExplainOptionsAndNonPipelineMarker) {
   EXPECT_NE(engine_->LastError().find("FORMAT"), std::string::npos);
 
   RunSql(engine_.get(), context_.get(), "CREATE TABLE expl_nonpipe (x INT64)");
-  const auto non_pipe =
+  const auto empty_pipeline =
       RunSql(engine_.get(), context_.get(),
              "EXPLAIN PIPELINE SELECT x FROM expl_nonpipe LIMIT 0");
   bool saw_marker = false;
-  for (const Row& row : non_pipe) {
+  for (const Row& row : empty_pipeline) {
     if (row.Size() > 0 && row[0].type == ValueType::kVarChar &&
-        row[0].value.varchar_value.find("not lowered to pipeline") !=
-            std::string::npos) {
+        row[0].value.varchar_value.find("Stage 0") != std::string::npos) {
       saw_marker = true;
     }
   }

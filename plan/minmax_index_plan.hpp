@@ -20,7 +20,6 @@ class MinMaxIndexPlan final : public PlanBase {
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kMinMaxIndex;
   }
-  Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override {
     return child_ && child_->ContainsParameterSlots();
   }

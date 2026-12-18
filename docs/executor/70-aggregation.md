@@ -134,7 +134,7 @@
 
 フィルタまたは `DISTINCT` がある場合は、行単位の汎用処理へ切り替える。ワーカーごとの重複除去用集合を併合時に値として再入力するため、複数のワーカーに現れた重複も一度だけ数える。汎用処理は、これらに加えて `LOGICAL_AND` と `LOGICAL_OR` を扱う。
 
-並列方式の選択は入力規模だけでなく、`relational_factory.cpp` の対応集約・修飾の条件で制限する。`LOGICAL_AND` / `LOGICAL_OR` は型付き基本集約へ分類せず、実装済みの汎用蓄積・併合経路を使う。グループ文脈を必要とする集約や未対応の拡張集約は逐次の共通集約器へ送る。
+並列方式の選択は入力規模だけでなく、`executor/detail/pipeline/ooc_group_agg_sink.cpp` の対応集約・修飾の条件で制限する。`LOGICAL_AND` / `LOGICAL_OR` は型付き基本集約へ分類せず、実装済みの汎用蓄積・併合経路を使う。グループ文脈を必要とする集約や未対応の拡張集約は逐次の共通集約器へ送る。
 
 SUM の状態併合は共通集約器の検査を通し、整数範囲や有限値のオーバーフローをエラーとして扱う。
 
@@ -162,7 +162,7 @@ SUM の状態併合は共通集約器の検査を通し、整数範囲や有限�
 
 ## 10. `GroupedAggregate` の三方式
 
-旧 `executor/grouped_aggregate.cpp` は Wave 9a で廃止され、現在は統合パイプライン側の `OocGroupAggSink`（`executor/detail/pipeline/ooc_group_agg_sink.cpp`、`executor/pipeline_lowering.cpp` および `executor/relational_factory.cpp` から接続）が三つの論理戦略（ハッシュ集約・整列集約・ストリーム集約）とグループキー正規化規則（`NULL` は一グループ、`NaN` は一peer、-0 は +0 へ折り畳み、大文字小文字を区別しないキーは折り畳み）を担う。
+旧 `executor/grouped_aggregate.cpp` は Wave 9a で廃止され、現在は統合パイプライン側の `OocGroupAggSink`（`executor/detail/pipeline/ooc_group_agg_sink.cpp`、`executor/pipeline_lowering.cpp` から接続）が三つの論理戦略（ハッシュ集約・整列集約・ストリーム集約）とグループキー正規化規則（`NULL` は一グループ、`NaN` は一peer、-0 は +0 へ折り畳み、大文字小文字を区別しないキーは折り畳み）を担う。
 
 - **HashAggregate**（`HashAggregateExecutor`）: 一つのハッシュ表に全グループを畳み込む。出力順の保証はない。グループ表がメモリ予算（計画の `AggregateMemoryPolicy` から受ける）に達すると、それまでに読んだ入力行をキーハッシュでスピル区分に振り分け、区分ごとに再集約する。この再分割スピルにより、どのグループも必ず一つの区分に留まる。位置 fast path（列キー + `COUNT(*)` / 列引数のみ）が成立するときは、ワーカー並列の turn-taking ビルドに入る。ワーカーごとの部分表をワーカー番号順に併合するため、結果は入力の決定論的関数になる（浮動小数点の加算順もワーカー競合に依存しない）。
 - **SortAggregate**（`SortAggregateExecutor`）: 入力をグループキー順に整列し（必要なら `SortExecutor` が外部マージスピルを担う）、同値キーの連続を一回の走査で畳み込む。常駐状態は読み出し中の一群だけなので、グループ数に依存しないメモリで完了する。出力はグループキー昇順（`NULLS FIRST`）。

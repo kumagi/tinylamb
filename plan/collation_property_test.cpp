@@ -85,9 +85,6 @@ const TableStatistics& Stats() {
 // that every storage-produced ordering delivers.
 class LeafPlan final : public PlanBase {
  public:
-  Executor EmitExecutor(TransactionContext& /*ctx*/) const override {
-    return nullptr;
-  }
   [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
   [[nodiscard]] const TableStatistics& GetStats() const override {
     return Stats();

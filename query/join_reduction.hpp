@@ -50,8 +50,9 @@ bool SynthesizeTransitiveEquijoins(SelectStatement* select,
 // rejecting `COUNT` and `COALESCE` (Lean: JoinAndAggregatePushdown.lean
 // correlated_gt_sum_decorrelate_to_inner_join_sound,
 // correlated_gt_count_demotes_to_inner_join_bug).
-bool DecorrelateCorrelatedSumComparisons(SelectStatement* select,
-                                         TransactionContext& ctx);
+// ARRAY expressions use a left join to preserve missing and NULL keys.
+bool DecorrelateGroupedSubqueries(SelectStatement* select,
+                                  TransactionContext& ctx);
 
 // Factors common conjuncts inside correlated scalar `COUNT(*)` subqueries and
 // rewrites top-level WHERE `(SELECT COUNT(*) FROM S WHERE inner_k = outer_k

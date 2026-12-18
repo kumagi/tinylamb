@@ -74,7 +74,6 @@ class AggregationPlan : public PlanBase {
     return PlanKind::kAggregation;
   }
   [[nodiscard]] const Schema& GetSchema() const override;
-  [[nodiscard]] Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,
                              size_t* cursor,
@@ -142,7 +141,6 @@ class HashAggregatePlan final : public AggregationPlan {
       : AggregationPlan(std::move(child), std::move(aggregates),
                         AggregationStrategy::kHash) {}
 
-  Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] std::string StrategyName() const override {
     return "HashAggregate";
   }
@@ -161,7 +159,6 @@ class SortAggregatePlan final : public AggregationPlan {
       : AggregationPlan(std::move(child), std::move(aggregates),
                         AggregationStrategy::kSort) {}
 
-  Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] std::string StrategyName() const override {
     return "SortAggregate";
   }
@@ -188,7 +185,6 @@ class StreamAggregatePlan final : public AggregationPlan {
       : AggregationPlan(std::move(child), std::move(aggregates),
                         AggregationStrategy::kStream) {}
 
-  Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] std::string StrategyName() const override {
     return "StreamAggregate";
   }

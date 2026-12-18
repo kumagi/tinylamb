@@ -2166,6 +2166,135 @@ void InjectWithTies(string& ast) {
   }
 }
 
+// Standard spellings accepted by the RelProgram frontend. Reuse the SQL
+// masks and balanced-delimiter scanner, and never re-evaluate an argument.
+// Only used on a syntax failure, so native calls, UDF names and * EXCEPT
+// keep the GoogleSQL parser's interpretation.
+string StandardSpelling(string_view sql) {
+  const SqlMasks m(sql);
+  const auto& mask = m.lower_mask;
+  const auto next = [&](size_t pos) {
+    return SkipChars(m.comment_mask, pos, kSqlWs);
+  };
+  const auto prev = [&](size_t pos) {
+    return SkipCharsBack(m.comment_mask, pos, kSqlWs);
+  };
+  auto top = [&](size_t start, size_t end, string_view word) {
+    for (size_t j = start; j < end;) {
+      if (word == "," && mask[j] == ',') return j;
+      if (mask[j] == '(' || mask[j] == '[') {
+        j = ScanBalanced(mask, j, mask[j], mask[j] == '(' ? ')' : ']');
+      } else if (IsIdent(mask[j])) {
+        if (MatchWordAt(mask, j, word)) return j;
+        j = ScanIdentEnd(mask, j);
+      } else
+        ++j;
+    }
+    return end;
+  };
+  string out;
+  size_t copied = 0;
+  auto replace = [&](size_t b, size_t e, string_view text) {
+    out.append(sql.substr(copied, b - copied));
+    out.append(text);
+    copied = e;
+  };
+  for (size_t i = 0; i < mask.size();) {
+    if (!IsIdent(mask[i])) {
+      ++i;
+      continue;
+    }
+    const size_t b = i;
+    i = ScanIdentEnd(mask, b);
+    const auto w = string_view(mask).substr(b, i - b);
+    const size_t p = prev(b), open = next(i);
+    if (p && mask[p - 1] == '.') continue;
+    if (w == "union" || w == "intersect" || w == "except") {
+      size_t q = open;
+      while (q < mask.size() && mask[q] == '(') q = next(q + 1);
+      if (MatchWordAt(mask, q, "select") || MatchWordAt(mask, q, "with"))
+        replace(i, i, " DISTINCT ");
+      continue;
+    }
+    if (open >= mask.size() || mask[open] != '(') continue;
+    if (w == "filter" && p > copied && mask[p - 1] == ')') {
+      const auto start = ScanBalanced(mask, p - 1, '(', ')', false);
+      const auto where = next(open + 1);
+      const auto end = ScanBalanced(mask, open, '(', ')');
+      if (start == kNpos || start < copied || end == kNpos ||
+          !MatchWordAt(mask, where, "where"))
+        continue;
+      // Native aggregate WHERE excludes rows, including from ARRAY_AGG.
+      // It belongs before an aggregate-local ORDER BY or LIMIT.
+      auto at = top(start + 1, p - 1, "order");
+      at = top(start + 1, at, "limit");
+      if (top(start + 1, at, "where") != at) continue;
+      replace(at, at, " ");
+      out.append(sql.substr(open + 1, end - open - 2));
+      out.append(" ").append(sql.substr(at, p - at));
+      copied = i = end;
+      continue;
+    }
+    if (w != "substring" && w != "position" && w != "trim" && w != "listagg")
+      continue;
+    const size_t end = ScanBalanced(mask, open, '(', ')');
+    if (end == kNpos) continue;
+    if (w == "listagg") {
+      const size_t group =
+          MatchPhrase(mask, m.comment_mask, next(end), {"within", "group"});
+      if (group == kNpos) continue;
+      const size_t o = next(group);
+      if (o >= mask.size() || mask[o] != '(' ||
+          MatchPhrase(mask, m.comment_mask, next(o + 1), {"order", "by"}) ==
+              kNpos)
+        continue;
+      const auto close = ScanBalanced(mask, o, '(', ')');
+      if (close == kNpos) continue;
+      replace(b, close, "STRING_AGG(");
+      out.append(sql.substr(open + 1, end - open - 2));
+      if (top(open + 1, end - 1, ",") == end - 1) out.append(", ''");
+      out.append(" ").append(sql.substr(o + 1, close - o - 1));
+      copied = i = close;
+      continue;
+    }
+    const size_t sep = top(open + 1, end - 1, w == "position" ? "in" : "from");
+    if (sep == end - 1) continue;
+    if (w == "substring") {
+      const size_t count = top(sep + 4, end - 1, "for");
+      replace(b, end, "SUBSTR(");
+      out.append(sql.substr(open + 1, sep - open - 1))
+          .append(",")
+          .append(sql.substr(sep + 4, count - sep - 4));
+      if (count < end - 1)
+        out.append(",").append(sql.substr(count + 3, end - 1 - count - 3));
+    } else if (w == "position") {
+      replace(b, end, "STRPOS(");
+      out.append(sql.substr(sep + 2, end - 1 - sep - 2))
+          .append(",")
+          .append(sql.substr(open + 1, sep - open - 1));
+    } else {
+      auto first = next(open + 1);
+      string_view fn = "TRIM(";
+      if (MatchWordAt(mask, first, "leading")) {
+        fn = "LTRIM(";
+        first = next(first + 7);
+      } else if (MatchWordAt(mask, first, "trailing")) {
+        fn = "RTRIM(";
+        first = next(first + 8);
+      } else if (MatchWordAt(mask, first, "both"))
+        first = next(first + 4);
+      replace(b, end, fn);
+      out.append(sql.substr(sep + 4, end - 1 - sep - 4));
+      if (first < sep) out.append(",").append(sql.substr(first, sep - first));
+    }
+    out.push_back(')');
+    i = end;
+  }
+  if (!copied) return {};
+  out.append(sql.substr(copied));
+  return out;
+}
+
 Result ParseViaSubprocess(string_view sql, size_t depth = 0) {
   constexpr const char* kDepthErr =
       "ERROR: DISTINCT ON nesting depth exceeds limit";
@@ -2220,6 +2349,15 @@ Result ParseViaSubprocess(string_view sql, size_t depth = 0) {
   const bool is_fetch = ExtractFetchWithTies(cur, &rewritten, &with_ties);
   string& target = is_fetch ? rewritten : cur;
   Result res = ParseRawWithWindowExclude(target);
+  if (!res.ok && !res.retryable && !IsStatementTimedOut(Clock::now())) {
+    if (auto standard = StandardSpelling(target); !standard.empty()) {
+      auto converted = ParseRawWithWindowExclude(standard);
+      if (converted.ok || converted.retryable) {
+        target = std::move(standard);
+        res = std::move(converted);
+      }
+    }
+  }
   if (res.ok) {
     if (is_fetch && with_ties) {
       InjectWithTies(res.ast);

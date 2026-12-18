@@ -23,7 +23,6 @@ class RelationRenamePlan final : public PlanBase {
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kRelationRename;
   }
-  Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override {
     return src_->ContainsParameterSlots();
   }

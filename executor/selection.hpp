@@ -32,6 +32,8 @@ class Selection : public ExecutorBase {
   Selection& operator=(Selection&&) = delete;
   ~Selection() override = default;
 
+  // For an owned dense batch, retain payloads and bind matching rows only.
+  Status SelectInPlace(DataChunk* input);
   void AppendSelected(const DataChunk& input, DataChunk* destination);
   void AppendSelectedProjected(const DataChunk& input,
                                std::span<const size_t> projected_cols,
@@ -51,6 +53,8 @@ class Selection : public ExecutorBase {
   [[nodiscard]] size_t SimdBatches() const { return simd_batches_; }
 
  private:
+  template <typename Emit>
+  void SelectRows(const DataChunk& input, Emit&& gather_matching);
   void AppendSelectedImpl(const DataChunk& input,
                           std::span<const size_t> projected_cols,
                           bool use_projection, DataChunk* destination);

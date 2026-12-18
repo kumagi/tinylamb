@@ -6,6 +6,359 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-18 — Exact group states, batch updates and memory grants
+
+The baseline already includes reproducible floating SUM and AVG. Both
+binaries use LLVM release builds from the same workspace. The third binary
+in the SQL session comparison predates the exact-sum integration.
+
+With hardware counters unavailable, a 1 ms CPU timer sampled instruction
+pointers on a single pinned core. Including startup, the ordinary accumulator
+accounted for 32.1% of samples on TPC-H Q1 and 18.2% on low-cardinality
+grouping. After the change, the runtime helper accounted for 0.7% and
+0.1% respectively. Normal additions now execute inside the LLVM kernel,
+so the helper percentages exclude that work. Ungrouped scan/filter
+aggregation still uses the C++ accumulator (13.2% → 13.1%). On the integer
+high-cardinality grouping, the environment lookup fell from 8.8% to 0.1%.
+New keys previously ended a batch, triggering repeated kernel setup and
+another hash probe. Group IDs now survive growth until a flush or chunk end.
+
+The SQL session lane used `roadmap_bench.py run` and `compare` on CPUs
+0–7 with 200k rows, three warmups and 15 repeats, reversing the order of
+the three binaries on alternate runs. The table uses the median per query
+across four runs. Row counts and digests matched in all runs. Both
+comparisons passed all six `bench_gate.py` metrics at 10%. The ratio of
+1T to 8T totals improved from 3.21× to 3.47×. Untracked RSS was unavailable.
+Concurrent fuzzing makes small timing differences hard to interpret.
+
+| Build | 1T geomean ms | 8T geomean ms | 1T total ms | 8T total ms | 1T peak RSS MiB | 8T peak RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Before exact integration | 3.933 | 1.284 | 37.61 | 11.49 | 164.66 | 161.14 |
+| Exact baseline | 4.143 | 1.357 | 38.29 | 11.93 | 165.34 | 160.87 |
+| Revised | 3.367 | 1.094 | 31.33 | 9.02 | 164.30 | 159.78 |
+
+A separate rotation on CPU 3 excluded preparation and discarded two warmups.
+Median Q1 time over eight runs was 184.20 / 258.29 / 183.64 ms in the
+same build order. Q6 was 64.71 / 64.76 / 64.66 ms. High-cardinality full
+grouping took 9.89 / 10.04 / 6.28 ms over 39 runs. On the 450k-row test
+below, the 1T default-budget JIT group calls fell from 20,432 to 440.
+
+The paired suites used one warmup and six alternating samples per query
+and binary, excluding preparation. Ratios are revised / exact baseline.
+Drop best excludes the largest relative speedup. Spill is the maximum
+per execution in bytes. The last results of every pair matched as unordered
+rows with numeric tolerances of 1e-7 absolute and 1e-9 relative. Q67 also
+matched across four repeats per binary and thread setting.
+
+| Suite | Threads | Sum of medians (ms) | Geomean | Median | p90 | Wins | Drop best | Peak spill |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| TPC-H SF1 | 1 | 2603.1 → 2533.0 | 0.9671 | 0.9983 | 1.0320 | 12/22 | 0.9812 | 1606317 → 1606317 |
+| TPC-H SF1 | 8 | 581.2 → 503.1 | 0.9039 | 0.9774 | 1.0091 | 19/22 | 0.9604 | 15703204 → 0 |
+| TPC-DS SF0.1 | 1 | 3836.8 → 3811.9 | 0.9544 | 0.9745 | 1.0142 | 78/99 | 0.9564 | 32270205 → 32271795 |
+| TPC-DS SF0.1 | 8 | 1717.9 → 1718.5 | 0.9829 | 0.9852 | 1.0228 | 70/99 | 0.9843 | 24915257 → 24923823 |
+
+TPC-H Q1 fell from 250.29 to 178.62 ms at 1T. At 8T, Q15 fell from
+77.09 to 19.50 ms. TPC-DS totals at 8T were essentially flat. Individual
+regressions included Q28 at 1T (84.80 → 92.53 ms), Q43 at 8T (11.10 →
+12.87 ms) and Q91 at 8T (1.76 → 2.13 ms).
+
+Q15 retained 10,000 groups despite a filtered estimate of 1,989. The
+unfiltered key statistics and physical state sizes let the graph request
+about 11 MiB at 8T, up from 8 MiB under the same ceiling.
+
+A separate 450,000-row test used 20,011 keys and eight aggregate outputs
+with six physical updates. Ordered output was byte-identical across both
+builds at 1T and 8T with the default, 8 MiB and 4 MiB query budgets. At 8T
+the default grant was 64 MiB for both builds. Spill fell from 254,845,968
+bytes to zero. Under the two smaller caps both versions still spilled
+roughly 648 and 654 MB. A 150,000-row test also matched across stage JIT
+settings and forced spill. Forced spill chose one worker even at 8T.
+
+Validation caveat: a 30-minute OOC campaign on an intermediate build
+completed 417 sessions with 11 failure signatures, all present in the
+earlier campaign. Replays on both the exact baseline and the revised
+binary reproduced leaked temporary descriptors (28), TLCS compaction
+failure (60), PreCommit failure (126), an integer aggregate mismatch after
+abort (205), and a count mismatch after crash recovery (378). These remain
+open. Trace minimization was stopped after collection. A separate final
+build sweep of seeds 1–24 found no failures.
+
+## 2026-12-18 — Nested schemas, exact sums and grouped ARRAY subqueries
+
+Pre-integration workspace and LLVM release build, CPU affinity 0–7.
+
+The final `roadmap_bench.py run` and `compare` SQL session lane used 200k
+rows, four alternating pairs, three warmups and 15 repeats per pair.
+Digests matched. The first 1T geomean exceeded the 10% regression gate
+(+12.5%). Splitting a signed significand once per addition lowered the
+final 1T geomean difference to +9.4% (3.864 → 4.227 ms). At 8T the
+difference was +6.2% (0.947 → 1.005 ms). Median per-query totals went
+from 36.98 → 39.59 ms at 1T and 8.42 → 8.97 ms at 8T (4.39× → 4.41×
+scaling). Peak RSS was 164.76 → 164.49 and 160.32 → 160.56 MiB. Untracked
+RSS was unavailable. All six final `bench_gate.py` metrics passed at 10%.
+
+The paired suite below measures the integrated group-state changes before
+the final elementwise, signed-zero and nested collection fixes. One warmup
+then six samples in alternating order, excluding preparation. Ratios are
+after/before. Peak spill is the maximum reported per execution in bytes.
+
+| Suite | Threads | Sum of medians (ms) | Geomean | Median | p90 | Wins | Drop best | Peak spill |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| TPC-H SF1 | 1 | 2442.1 → 2552.7 | 1.0363 | 1.0089 | 1.0514 | 6/22 | 1.0385 | 1606317 → 1606317 |
+| TPC-H SF1 | 8 | 554.4 → 629.1 | 1.0866 | 1.0051 | 1.2482 | 9/22 | 1.0982 | 0 → 15038050 |
+| TPC-DS SF0.1 | 1 | 4500.3 → 4495.9 | 1.0149 | 1.0034 | 1.1143 | 42/99 | 1.0180 | 28926728 → 32270205 |
+| TPC-DS SF0.1 | 8 | 2906.4 → 2980.2 | 1.0097 | .9995 | 1.0884 | 50/99 | 1.0107 | 13822170 → 24120715 |
+
+All last-sample row counts matched. The only multiset discrepancy above
+1e-7 absolute or 1e-9 relative tolerance was Q67 at 8T. Four repetitions
+per binary at each thread count on the final build confirmed that the 8T
+rank changes occurred only in the baseline. The new ranks matched 1T.
+Exact accumulation costs CPU and increases the state footprint. Concurrent
+fuzzing limits the precision of these timing and spill comparisons.
+
+The SQL feature census yielded 286 successful statements out of 322, with
+identical CLI output for the prior 285. The STRUCT setup and read now
+succeed. For 3,000 parents and 20,000 children, the sum of lengths and sums
+at offsets 0 and 100 matched an independent calculation (594062, 155268,
+30455268). EXPLAIN ANALYZE reported four LLVM stages and zero interpreted
+stages. Randomized binary64 comparisons against Python math.fsum with a
+rational fallback matched for 18,200 cases including partial-state reload.
+
+The 453-session OOC run during integration reported 13 buckets. Replays
+on both revisions reproduced the abort/aggregate, compaction, precommit,
+and crash-recovery count failures. Seed 135 also terminated with SIGABRT
+intermittently on both. The underlying issues and the remaining timeout
+and temporary-file findings are unresolved.
+
+## 2026-12-18 — High IR operand binding and publication order
+
+Fresh pre-port workspace vs. integration of selected changes through
+`ir/relprogram-core@3e83bb90`, LLVM release builds on CPUs 0–7. Measurements
+precede the final fix for an omitted LISTAGG separator. No workload below
+uses that spelling. Concurrent verification makes these regression checks
+unsuitable for claims of speedup.
+
+- `roadmap_bench.py run` and `compare`, sql_session, 200k rows, four
+  alternating pairs, 3 warmups and 15 repeats. Median per-query medians,
+  matching digests. Execution totals 37.28 → 37.74 ms (1T), 9.05 → 8.84 ms
+  (8T), scaling 4.12× → 4.27×. Peak RSS 164.49 → 164.14 and 160.31 → 160.55
+  MiB. The six metrics passed `bench_gate.py` at 10%. Untracked RSS was
+  unavailable.
+- Paired SQL runs, one warmup and six samples alternating order. Times
+  exclude preparation. Ratios are after/before. The last column is maximum
+  reported spill bytes per execution.
+
+| Suite | Threads | Sum of medians (ms) | Geomean | Median | p90 | Wins | Drop best | Peak spill |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| TPC-H SF1 | 1 | 2512.5 → 2496.6 | .9960 | .9948 | 1.0158 | 13/22 | .9981 | 1606317 → 1606317 |
+| TPC-H SF1 | 8 | 787.7 → 531.5 | .8584 | .9918 | 1.0305 | 13/22 | .9941 | 0 → 0 |
+| TPC-DS SF0.1 | 1 | 3789.4 → 3831.4 | 1.0124 | 1.0090 | 1.0375 | 25/99 | 1.0135 | 28926728 → 28926728 |
+| TPC-DS SF0.1 | 8 | 1706.3 → 1708.3 | .9598 | 1.0012 | 1.0288 | 48/99 | .9988 | 15985213 → 16900459 |
+
+All last-sample row counts matched. Multisets matched within 1e-7 absolute
+or 1e-9 relative tolerance except TPC-DS Q67 at 8T. Four repeats per binary
+and thread count reproduced variable ranks on both 8T builds with small
+floating SUM differences. Both 1T builds agreed. The discrepancy remains open.
+
+The final CLI also ran the 322 statements from
+`ir/relprogram-core@3e83bb90:ir/testdata/sql_feature_probes.sql` in file
+order with the setup blocks on separate fresh databases for each binary.
+All 274 previously successful statements retained identical CLI output.
+Eleven more succeeded, including FILTER, LISTAGG and bare set operations.
+Of 285 successes, 284 also reported HighIR and LLVM stages under EXPLAIN
+ANALYZE, with zero interpreted stages reported. CTAS ran directly. The
+remaining 37 include intentional errors. One additional STRUCT setup
+statement failed in both builds. These counts measure execution coverage,
+not agreement with a SQL reference engine.
+
+## 2026-12-18 — Plan-independent High IR and native operator state
+
+The comparison uses binaries built from the working tree immediately before
+this change and from the final implementation. Both used Clang Release with
+LLVM and the same local data. CPU affinity was 0–7. Separate OOC fuzzers ran
+on other CPUs. The results measure this refactor within Tinylamb.
+
+The SQL session lane used `roadmap_bench.py run` and `compare`, 200,000 rows,
+3 warmups, 15 timed repetitions and 12 alternating pairs after the build and
+CTest finished. Each query contributes its median execution time across
+pairs. All result counts and digests matched. The 10% `bench_gate.py`
+threshold passed for both thread counts on the geometric mean, total, and
+peak RSS. The 1T to 8T total time speedup changed from 4.36× to 4.35×.
+
+| Lane | Total exec ms before → after | Geomean ratio | Median ratio | p90 ratio | Faster | Geomean excluding best |
+|---|---:|---:|---:|---:|---:|---:|
+| Session 1T | 36.21 → 37.08 | 1.0148 | 1.0083 | 1.0528 | 2/6 | 1.0221 |
+| Session 8T | 8.30 → 8.52 | 1.0104 | 0.9988 | 1.0629 | 3/6 | 1.0181 |
+| TPC-H SF1 1T | 2670.1 → 2679.1 | 1.0058 | 1.0095 | 1.0367 | 8/22 | 1.0109 |
+| TPC-H SF1 8T | 1074.5 → 1092.4 | 1.0103 | 1.0106 | 1.0741 | 10/22 | 1.0147 |
+| TPC-DS SF0.1 1T | 4467.7 → 4481.0 | 0.9980 | 1.0013 | 1.0857 | 47/99 | 1.0002 |
+| TPC-DS SF0.1 8T | 1817.4 → 1850.2 | 1.0598 | 1.0074 | 1.0910 | 40/99 | 1.0613 |
+
+Ratios are after divided by before, with p90 taken by nearest rank.
+High-cardinality grouping followed by top-k regressed by 5.3% at 1T and
+6.3% at 8T. The initial four-pair trial before batched lookup regressed
+11.3% on the 8T session total and missed the gate. Before the partition
+reload fix, another twelve-pair trial showed a 14.3% 8T top-k regression
+and a 0.4% decrease in the 8T session total. The final measurements do
+not demonstrate a general speedup.
+
+The TPC runs used persistent comparison processes, one warmup and six
+alternating timed samples per query. Execution time is elapsed time less
+preparation time. Compilation and fuzzing overlapped these runs. The final
+sample for each query had the same row count on both sides. Multiset
+comparison with relative tolerance 1e-9 and absolute tolerance 1e-7 found
+one difference in TPC-DS Q67 at 8T. Four repetitions per binary and thread
+count reproduced rank variation in column 10 on both binaries at 8T.
+At 1T the results agreed across repetitions. The 8T TPC-DS geometric mean
+includes Q93, whose six-sample medians were 0.139 and 8.12 ms. Both binaries
+had samples below 0.15 ms and above 7 ms. An additional 60 paired samples
+of Q93 had medians of 7.68 and 7.78 ms. Both returned zero rows.
+
+Median session peak RSS in MiB changed from 164.78 to 164.21 at 1T and
+160.99 to 160.38 at 8T. Separate 8T EXPLAIN ANALYZE runs reported maximum
+sampled RSS / unaccounted RSS of 1581.84 / 759.17 → 1624.03 / 801.34 MiB
+for TPC-H and 416.57 / 232.23 → 417.63 / 233.25 MiB for TPC-DS. Summing
+the OOC summary lines gave zero spill bytes on both TPC-H runs and
+11,424,772 → 17,082,187 bytes on TPC-DS. Every query exposed High IR.
+The final runs reported 168 and 1,946 LLVM control stages respectively
+and no interpreted control stages. These counters do not measure the
+fraction of operator work in native code. A separate JOIN / GROUP BY
+smoke test produced LLVM IR and object files for bucket lookup, chain
+updates, column probing and aggregate state updates.
+
+OOC seed 252 exposed repeated probe compilation when each partition
+reload displaced the cache entry. The intermediate binary timed out
+three times at 120 seconds. In a separate diagnostic run it generated
+1,570 probe modules in 16 seconds. Binding once per join and key layout
+reduced this to 15 modules across the complete trace. Three alternating
+replays took 3.62–3.82 seconds after the fix and 3.82–4.02 seconds on
+the reference. The [regression trace](query/testdata/ooc_regressions/20261218_hash_probe_reload.test)
+runs in CTest. An additional sweep of seeds 247–274 found the existing
+deleted-file descriptor issue on seed 254, reproducible on both binaries.
+
+## 2026-12-18 — High IR instructions and compiled pipeline control
+
+The reference binaries came from the working tree immediately before the
+compiler change. Both sides used the same local data. This comparison covers
+the removal of operator-pair fusion, the new instruction import and column
+analysis, LLVM control flow, and changes to expression validation.
+
+The initial four pairs of SQL session runs shared physical cores with fuzz
+workers. The eight-thread total grew from 9.974 to 11.422 ms and failed the
+10% gate. For the repeat, benchmarks ran on CPUs 0–7 and the fuzz workers on
+separate physical cores. Eight alternating pairs used 200,000 rows, three
+warmups and 15 measured samples per query. The table uses the median of
+per-run medians for each query. Ratios are new execution time divided by
+reference execution time. Drop best omits the largest relative improvement.
+
+| SQL session | Total ms before → after | Geomean | Median | p90 | Wins | Drop best | Peak RSS MiB before → after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 thread | 36.15 → 36.05 | 0.996 | 1.000 | 1.007 | 3/6 | 1.001 | 164.1 → 164.6 |
+| 8 threads | 8.86 → 9.56 | 1.093 | 1.088 | 1.140 | 0/6 | 1.102 | 161.0 → 159.8 |
+
+All row counts and digests matched. The repeated bench gate passed for
+geomean, total and RSS. Scaling dropped from 4.08× to 3.77×. The eight-thread
+slowdown merits investigation, particularly scan/filter/aggregate (+14%).
+These runs do not isolate which part of the change caused it.
+
+The comparison runner alternated binaries per query, with one warmup and
+six timed executions. Totals sum the medians of elapsed time minus prepare
+time. The spill column shows the largest reported spill in bytes. There is
+no per-query RSS breakdown in this runner.
+
+| Suite | Total ms before → after | Geomean | Median | p90 | Wins | Drop best | Peak spill before → after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| TPC-H SF1 1T | 2573.2 → 2554.2 | 1.002 | 0.999 | 1.036 | 12/22 | 1.004 | 1606317 → 1606317 |
+| TPC-H SF1 8T | 776.6 → 771.6 | 0.978 | 0.988 | 1.020 | 16/22 | 0.984 | 0 → 0 |
+| TPC-DS SF0.1 1T | 3811.6 → 4026.3 | 1.024 | 1.011 | 1.059 | 23/99 | 1.025 | 28926728 → 28926728 |
+| TPC-DS SF0.1 8T | 1705.3 → 1734.2 | 0.939 | 0.983 | 1.039 | 68/99 | 0.944 | 16878639 → 16004939 |
+
+The last result sets had identical row counts in all 242 comparisons.
+Multiset comparison with relative tolerance 1e-9 and absolute tolerance
+1e-7 found a rank difference in TPC-DS Q67 at eight threads. Four repeats
+of each build also varied in the rank column at eight threads. This remains
+an open correctness issue. EXPLAIN ANALYZE showed High IR for all 121
+queries and zero interpreted pipeline stages. These counts describe control
+flow only. Runtime functions and scalar expression fallback still execute.
+
+These measurements precede the follow-up fix for repeated JIT compilation
+after a memory reservation failed. The full OOC trace for seed 286 exceeded
+120 seconds during the change. After the fix it completed in 1.81 seconds in
+three replays. The reduced regression is `20261218_jit_variant_pressure.test`.
+
+After the memory-pressure fix, four further SQL session pairs passed
+the 10% gate with matching digests. The total was 35.80 → 36.13 ms at 1T
+and 8.52 → 8.60 ms at 8T. The corresponding geometric mean ratios were
+1.007 and 1.055. Peak RSS was 164.2 → 164.4 and 162.3 → 161.2 MiB.
+The final comparison repeated the same sampling method and reproduced
+the Q67 discrepancy with no row count differences.
+
+| Final build | Total ms before → after | Geomean | Median | p90 | Wins | Drop best | Peak spill before → after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| TPC-H SF1 1T | 2480.8 → 2480.7 | 1.0008 | 1.0017 | 1.0093 | 9/22 | 1.0017 | 1606317 → 1606317 |
+| TPC-H SF1 8T | 727.5 → 737.5 | 0.9887 | 0.9839 | 1.0252 | 16/22 | 0.9914 | 0 → 0 |
+| TPC-DS SF0.1 1T | 3717.3 → 3783.8 | 1.013 | 1.0084 | 1.0297 | 27/99 | 1.0138 | 28926728 → 28926728 |
+| TPC-DS SF0.1 8T | 1628.8 → 1670.2 | 0.9041 | 0.9838 | 1.035 | 63/99 | 0.9447 | 7568570 → 15942335 |
+
+## 2026-12-18 — Pipeline output memory and selection lifetime
+
+Thunder, Release, CPU affinity 0–7. The baseline includes the uncommitted High IR
+and worker lifetime changes present at the start of this iteration. Both versions
+used copies of the same native fixtures. A sequential run showed a large shift
+in elapsed time partway through the suite. For the paired run below, the two
+binaries alternated first place for each query, with one warmup and six measured
+executions each. Sums use median execution time excluding preparation. Ratios
+are candidate / baseline. OOC fuzzing ran concurrently.
+
+| Suite | Threads | Before ms | After ms | Geomean | Median | p90 | Wins | Geomean excluding best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| TPC-H SF1 | 1 | 2511.8 | 2512.3 | 1.004 | 1.003 | 1.021 | 8/22 | 1.006 |
+| TPC-H SF1 | 8 | 754.8 | 784.6 | 1.003 | 1.009 | 1.039 | 7/22 | 1.009 |
+| TPC-DS SF0.1 | 1 | 3779.2 | 3819.3 | 1.011 | 1.007 | 1.036 | 24/99 | 1.011 |
+| TPC-DS SF0.1 | 8 | 1659.6 | 1667.3 | 1.002 | 1.004 | 1.035 | 42/99 | 1.003 |
+
+All row counts matched. Comparing result multisets with numeric tolerances
+(relative 1e-9, absolute 1e-7) found varying ranks in TPC-DS Q67 at 8T.
+Four repeats per binary reproduced the variation on each side. At 1T both
+versions agreed. TPC-H Q20 accounted for 26 ms of the 30 ms 8T difference.
+A second run with the database copies exchanged and 20 measured samples per
+binary gave 268.1 ms before and 266.5 ms after for Q20. Spill per suite averaged
+1.53 MiB at 1T and zero at 8T for TPC-H. TPC-DS was 29.01 MiB at 1T on both
+versions and 8.69 versus 10.75 MiB at 8T, with variation in Q51.
+
+The roadmap sql_session lane used 200k rows, four alternating pairs, three
+warmups and 15 samples per query. Digests matched. The six-metric gate passed.
+Geomean execution time went from 3.929 to 4.055 ms at 1T and 1.265 to
+1.270 ms at 8T. Median peak RSS went from 163.71 to 163.71 MiB at 1T and
+162.80 to 162.07 MiB at 8T. These measurements show no general speedup.
+
+## 2026-12-18 — High IR column binding in PipelineGraph
+
+Thunder, Release, working tree at ce409a20 including the preceding uncommitted
+IR changes. Both binaries used the same native fixtures. Each entry sums
+per-query medians of three warm executions after one warmup, excluding
+preparation. Ratios are candidate / baseline. OOC fuzzing ran concurrently,
+so these measurements do not establish a general speedup.
+
+| Suite | Threads | Before ms | After ms | Geomean | Median | p90 | Wins | Geomean excluding best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| TPC-H SF1 | 1 | 2644.26 | 2589.40 | 0.941 | 0.983 | 1.023 | 17/22 | 0.976 |
+| TPC-H SF1 | 8 | 890.17 | 876.31 | 0.922 | 0.933 | 1.066 | 14/22 | 0.947 |
+| TPC-DS SF0.1 | 1 | 4690.59 | 4361.79 | 0.949 | 0.979 | 1.100 | 60/99 | 0.962 |
+| TPC-DS SF0.1 | 8 | 2151.00 | 1958.72 | 0.968 | 1.019 | 1.146 | 40/99 | 0.981 |
+
+Row counts matched throughout. At 8 threads, Q77 in TPC-DS differed in
+floating-point rounding and Q67 had varying ranks on repeated runs of both
+binaries. At 1 thread both queries agreed. Spill volume stayed similar
+(TPC-H 8T zero, TPC-DS 8T about 20.23 MiB per run). Separate 8T EXPLAIN
+ANALYZE runs showed explicit HighIR edge narrowing in 3/22 and 38/99 queries.
+
+The roadmap sql_session lane used 200k rows, CPUs 0–7, four alternating A/B
+pairs, three warmups and 15 samples per query. Across run medians, 1T/8T
+geomeans went from 3.802/1.176 to 3.805/1.051 ms and peak RSS from
+164.5/161.9 to 163.8/161.1 MiB. Digests matched. The six-metric gate passed.
+Individual 8T geomean ratios ranged from 0.77 to 1.01.
+
 ## 2026-12-18 — Post-`RelationalExecutor` Deletion Stabilization & General Bottleneck Fixes (`fe5260d1`)
 
 - **Host & build**: AMD Ryzen 9 9950X3D (32 CPUs, 121.12 GiB RAM); Clang `RelWithDebInfo`, Ninja + mold, DuckDB `2.0.1` reference.

@@ -17,7 +17,9 @@
 #include <cstdlib>
 #include <string_view>
 
+#include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
+#include "common/scope_exit.hpp"
 #include "common/unwind_guard.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "query/query_test.hpp"
@@ -3857,7 +3859,225 @@ TEST_F(QueryTest, UsingJoinCoalescedColumnInWhereAndGroupBy) {
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
-TEST_F(QueryTest, WithTiesExpressionOrderByDoesNotRebindShadowedAlias) {
+// GoogleSQL resolves `m` in ORDER BY to the SELECT-list alias (v * 100), also
+// inside an expression; the input column m it shadows is not the key.
+// Cases from ir/relprogram-core, with concrete results on the SQL path.
+TEST_F(QueryTest, BoundWindowFramesAndFilteredAggregates) {
+  auto ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE wf(id INT64,j STRING)");
+  RunSql(ctx, *db_,
+         "INSERT INTO wf VALUES (1,'a'),(2,'b'),(3,NULL),(4,'d'),(5,'a')");
+
+  const auto frames = RunPrepared(
+      &engine, &ctx,
+      "SELECT id, COUNT(*) FILTER(WHERE id>2) OVER(ORDER BY id ROWS BETWEEN "
+      "1 PRECEDING AND CURRENT ROW), SUM(id) OVER(ORDER BY id RANGE BETWEEN "
+      "1 PRECEDING AND 1 FOLLOWING) FROM wf ORDER BY id");
+  const auto grouped = RunPrepared(
+      &engine, &ctx,
+      "SELECT COUNT(DISTINCT j) FILTER(WHERE id>3), ARRAY_AGG(j ORDER BY id) "
+      "FILTER (WHERE id>=3), LISTAGG(j, ',') WITHIN GROUP (ORDER BY id DESC), "
+      "LISTAGG(CONCAT(j, '!')) WITHIN GROUP (ORDER BY id) FROM wf");
+
+  EXPECT_EQ(frames, (std::vector<Row>{Row({Value(1), Value(0), Value(3)}),
+                                      Row({Value(2), Value(0), Value(6)}),
+                                      Row({Value(3), Value(1), Value(9)}),
+                                      Row({Value(4), Value(2), Value(12)}),
+                                      Row({Value(5), Value(2), Value(9)})}));
+  ASSERT_EQ(grouped.size(), 1U);
+  EXPECT_EQ(grouped[0][0], Value(2));
+  EXPECT_EQ(grouped[0][1].ArrayElements(),
+            (std::vector<Value>{Value(), Value("d"), Value("a")}));
+  EXPECT_EQ(grouped[0][2], Value("a,d,b,a"));
+  EXPECT_EQ(grouped[0][3], Value("a!b!d!a!"));
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, ExactFloatAggregationSurvivesSpillAndCancellation) {
+  auto ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE values_to_sum(g INT64,x FLOAT64)");
+  RunSql(ctx, *db_,
+         "INSERT INTO values_to_sum VALUES "
+         "(1,1e20),(2,-1e20),(1,1.0),(2,1e20),(1,-1e20),(2,1.0),(3,NULL)");
+  auto& memory = ProcessMemoryBudget::Global();
+  const bool original = memory.AlwaysSpillEnabled();
+  ScopeExit restore([&] { memory.SetTestAlwaysSpill(original); });
+  for (bool disk : {false, true}) {
+    memory.SetTestAlwaysSpill(disk);
+    const auto groups = RunPrepared(
+        &engine, &ctx,
+        "SELECT g,SUM(x),AVG(x) FROM values_to_sum GROUP BY g ORDER BY g");
+    const auto total =
+        RunPrepared(&engine, &ctx,
+                    "SELECT SUM(x),SUM(DISTINCT x),AVG(x) FROM values_to_sum");
+    const auto lanes =
+        RunPrepared(&engine, &ctx,
+                    "SELECT ELEMENTWISE_SUM([x]), ELEMENTWISE_AVG([x]) FROM "
+                    "values_to_sum WHERE g=1");
+    ASSERT_EQ(lanes.size(), 1U);
+    EXPECT_EQ(lanes[0][0].ArrayElements(), (std::vector<Value>{Value(1.0)}));
+    EXPECT_EQ(lanes[0][1].ArrayElements(),
+              (std::vector<Value>{Value(1.0 / 3)}));
+    const auto window = RunPrepared(
+        &engine, &ctx,
+        "SELECT SUM(x) OVER (PARTITION BY g) FROM values_to_sum WHERE g=1");
+
+    EXPECT_EQ(groups,
+              (std::vector<Row>{Row({Value(1), Value(1.0), Value(1.0 / 3)}),
+                                Row({Value(2), Value(1.0), Value(1.0 / 3)}),
+                                Row({Value(3), Value(), Value()})}));
+    EXPECT_EQ(
+        total,
+        (std::vector<Row>{Row({Value(2.0), Value(1.0), Value(1.0 / 3)})}));
+    ASSERT_EQ(window.size(), 3U);
+    for (const auto& row : window) EXPECT_EQ(row[0], Value(1.0));
+  }
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, ArrayExpressionsLowerToGroupedLeftJoin) {
+  auto ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE parents(k INT64)");
+  RunSql(ctx, *db_, "INSERT INTO parents VALUES(1),(2),(3),(NULL)");
+  RunSql(ctx, *db_, "CREATE TABLE children(k INT64,j INT64,v STRING)");
+  RunSql(ctx, *db_,
+         "INSERT INTO children VALUES "
+         "(1,1,'a'),(1,2,'b'),(1,3,NULL),(2,4,NULL),(NULL,1,'c')");
+  const std::string query =
+      "SELECT k, ARRAY(SELECT v FROM children c WHERE c.k=p.k AND j>1 ORDER BY "
+      "j DESC)[SAFE_OFFSET(1)] FROM parents p WHERE ARRAY_LENGTH(ARRAY(SELECT "
+      "j FROM children c WHERE c.k=p.k))>0 ORDER BY k";
+
+  const auto plan = RunPrepared(&engine, &ctx, "EXPLAIN ANALYZE " + query);
+  std::string text;
+  for (const auto& line : plan) text += line[0].AsString();
+  const auto rows = RunPrepared(&engine, &ctx, query);
+
+  EXPECT_NE(text.find("op=reduce"), std::string::npos) << text;
+  EXPECT_NE(text.find("op=join"), std::string::npos) << text;
+  EXPECT_NE(text.find("HashJoin"), std::string::npos) << text;
+  EXPECT_EQ(rows, (std::vector<Row>{Row({Value(1), Value("b")}),
+                                    Row({Value(2), Value()})}));
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, CorrelatedArrayUsesBothKeysAndPreservesEmptyAndNull) {
+  auto ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+  RunSql(ctx, *db_, "CREATE TABLE ct(id INT64,k INT64,j STRING)");
+  RunSql(ctx, *db_,
+         "INSERT INTO ct "
+         "VALUES(1,1,'a'),(2,1,'b'),(3,2,NULL),(4,NULL,'d'),(5,1,'a')");
+  RunSql(ctx, *db_, "CREATE TABLE cu(k INT64,j STRING,x INT64)");
+  RunSql(ctx, *db_,
+         "INSERT INTO cu "
+         "VALUES(1,'a',10),(1,'a',5),(2,NULL,NULL),(3,'c',7),(NULL,'a',9),(1,'"
+         "b',5)");
+
+  const auto rows = RunPrepared(
+      &engine, &ctx,
+      "SELECT ARRAY(SELECT x FROM cu WHERE cu.k=ct.k AND cu.j=ct.j ORDER BY x),"
+      "ARRAY(SELECT x FROM cu WHERE cu.k=ct.k ORDER BY x) FROM ct ORDER BY id");
+
+  ASSERT_EQ(rows.size(), 5U);
+  EXPECT_EQ(rows[0][0].ArrayElements(),
+            (std::vector<Value>{Value(5), Value(10)}));
+  EXPECT_EQ(rows[1][0].ArrayElements(), (std::vector<Value>{Value(5)}));
+  EXPECT_TRUE(rows[2][0].ArrayElements().empty());
+  ASSERT_EQ(rows[2][1].ArrayElements().size(), 1U);
+  EXPECT_TRUE(rows[2][1].ArrayElements().front().IsNull());
+  EXPECT_TRUE(rows[3][1].ArrayElements().empty());
+  EXPECT_EQ(rows[4], rows[0]);
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+TEST_F(QueryTest, StandardCallsKeepQuotedDelimitersAndComments) {
+  auto ctx = db_->BeginContext();
+  SqlEngine engine(*db_);
+
+  const auto rows = RunPrepared(
+      &engine, &ctx,
+      "SELECT TRIM(BOTH 'a' FROM 'aaabba'),POSITION('an' IN 'banana'),"
+      "SUBSTRING(CONCAT('x','from') /* FROM */ FROM 2 FOR 2), "
+      "'UNION SELECT FILTER (WHERE x)'");
+
+  EXPECT_EQ(rows,
+            (std::vector<Row>{Row({Value("bb"), Value(2), Value("fr"),
+                                   Value("UNION SELECT FILTER (WHERE x)")})}));
+  ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+}
+
+// ORDER BY names follow GoogleSQL: a SELECT-list alias wins over an input
+// column of the same name, bare or inside an expression, aggregate or window.
+// Expected rows are what GoogleSQL's reference implementation returns.
+TEST_F(QueryTest, OrderByNamesFollowGoogleSql) {
+  {
+    TransactionContext ctx = db_->BeginContext();
+    RunSql(ctx, *db_, "CREATE TABLE ob (a INT64, b INT64);");
+    RunSql(ctx, *db_, "INSERT INTO ob VALUES (1, 30), (2, 20), (3, 10);");
+    (void)ctx.txn_.PreCommit();
+  }
+  struct Case {
+    const char* sql;
+    const char* want;  // rows joined by ';', cells by ' '; or "ERR"
+  };
+  const std::vector<Case> cases = {
+      {"SELECT a AS b, b AS a FROM ob ORDER BY a", "3 10;2 20;1 30"},
+      {"SELECT a AS b FROM ob ORDER BY b", "1;2;3"},
+      {"SELECT b AS a FROM ob ORDER BY a+0", "10;20;30"},
+      {"SELECT b AS a FROM ob ORDER BY -a", "30;20;10"},
+      {"SELECT b AS a FROM ob ORDER BY ob.a", "30;20;10"},
+      {"SELECT a AS b, a+10 AS a FROM ob ORDER BY a DESC", "3 13;2 12;1 11"},
+      {"SELECT b AS a FROM ob GROUP BY b ORDER BY SUM(a)", "10;20;30"},
+      {"SELECT b AS a, SUM(a) AS s FROM ob GROUP BY b ORDER BY SUM(a)",
+       "10 3;20 2;30 1"},
+      {"SELECT b AS a FROM ob ORDER BY SUM(a) OVER (ORDER BY a ROWS "
+       "UNBOUNDED PRECEDING)",
+       "10;20;30"},
+      {"SELECT b AS a FROM ob ORDER BY ROW_NUMBER() OVER (ORDER BY a)",
+       "10;20;30"},
+      {"SELECT DISTINCT b AS a FROM ob ORDER BY -a", "30;20;10"},
+      {"SELECT a + 100 AS a FROM ob ORDER BY -a", "103;102;101"},
+      {"SELECT b AS A FROM ob ORDER BY a", "10;20;30"},
+      {"SELECT a AS x FROM ob ORDER BY b", "3;2;1"},
+      {"SELECT a AS b, b AS a FROM (SELECT a, b FROM ob UNION ALL SELECT 4, "
+       "0) d ORDER BY a",
+       "4 0;3 10;2 20;1 30"},
+      {"SELECT a AS b, b AS a FROM (SELECT a, b FROM ob UNION ALL SELECT 4, "
+       "0) d ORDER BY a LIMIT 2",
+       "4 0;3 10"},
+      {"SELECT a AS b, b AS a FROM ob ORDER BY a DESC LIMIT 1", "1 30"},
+      {"SELECT a AS b, b FROM ob ORDER BY b", "ERR"},
+      {"SELECT *, b AS a FROM ob ORDER BY a", "ERR"},
+  };
+  SqlEngine engine(*db_);
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.sql);
+    auto ctx = db_->BeginContext();
+    auto result = engine.Execute(ctx, c.sql);
+    std::string got;
+    if (result.HasValue()) {
+      auto rows = result.Value().Collect();
+      for (const auto& row : rows) {
+        if (!got.empty()) got += ';';
+        for (size_t i = 0; i < row.Count(); ++i) {
+          if (i) got += ' ';
+          ASSERT_EQ(row[i].type, ValueType::kInt64);
+          got += std::to_string(row[i].AsInt64());
+        }
+      }
+      if (!result.Value().GetStatus().ok()) got = "ERR";
+    } else
+      got = "ERR";
+    EXPECT_EQ(got, c.want) << engine.LastError();
+    EXPECT_EQ(ctx.Abort(), Status::kSuccess);
+  }
+}
+
+TEST_F(QueryTest, WithTiesExpressionOrderByUsesTheSelectAlias) {
   TransactionContext ctx = db_->BeginContext();
   SqlEngine engine(*db_);
   RunSql(ctx, *db_, "CREATE TABLE ties_expr_n (v INT64, m INT64);");
@@ -3877,8 +4097,7 @@ TEST_F(QueryTest, WithTiesExpressionOrderByDoesNotRebindShadowedAlias) {
             });
 
   EXPECT_EQ(rows,
-            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{100})}),
-                              Row({Value(int64_t{1}), Value(int64_t{300})})}));
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{100})})}));
   EXPECT_EQ(hidden_key_rows, (std::vector<Row>{Row({Value(int64_t{1})}),
                                                Row({Value(int64_t{3})})}));
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);

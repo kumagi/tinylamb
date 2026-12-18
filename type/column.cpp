@@ -3,11 +3,13 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <ostream>
+#include <string>
 #include <utility>
 
 #include "common/decoder.hpp"
@@ -58,7 +60,9 @@ Column::Column(std::string_view name, ValueType type, Constraint cst,
 std::ostream& operator<<(std::ostream& o, const Column& c) {
   o << c.col_name_;
   if (c.type_ != ValueType::kNull) {
-    o << ": " << ValueTypeToString(c.type_);
+    o << ": "
+      << (c.HasNestedType() ? c.RuntimeSqlTypeName()
+                            : std::string(ValueTypeToString(c.type_)));
   }
   if (!c.constraint_.IsNothing()) {
     o << "(" << c.constraint_ << ")";
@@ -92,6 +96,225 @@ bool Column::IntegerValueFits(const Value& value) const {
                                std::cmp_less_equal(n, max));
 }
 
+Column Column::Projected(ColumnName name) const {
+  Column out = *this;
+  out.col_name_ = std::move(name);
+  out.not_null_ = false;
+  out.default_value_.reset();
+  out.constraint_ = Constraint();
+  out.hint_ = AccessHint::kUnknown;
+  return out;
+}
+
+const std::vector<Column>& Column::NestedColumns() const {
+  static const std::vector<Column> kNone;
+  return nested_ != nullptr ? *nested_ : kNone;
+}
+
+Status Column::SetNestedColumns(std::vector<Column> children) {
+  const bool ok = type_ == VT::kArray
+                      ? children.size() == 1 &&
+                            children[0].type_ != VT::kArray &&
+                            children[0].col_name_.name.empty()
+                      : type_ == VT::kStruct && !children.empty() &&
+                            children.size() <= kMaxStructColumnFields;
+  if (!ok) {
+    return InvArg("invalid element types for column " + col_name_.name);
+  }
+  nested_ = std::make_shared<const std::vector<Column>>(std::move(children));
+  return Status::kSuccess;
+}
+
+bool Column::NestedEqual(const Column& rhs) const {
+  if (nested_ == rhs.nested_) {
+    return true;
+  }
+  return nested_ != nullptr && rhs.nested_ != nullptr &&
+         *nested_ == *rhs.nested_;
+}
+
+std::string Column::RuntimeSqlTypeName() const {
+  switch (type_) {
+    case VT::kInt64:
+      return is_bool_
+                 ? "BOOL"
+                 : (unsigned_ ? "UINT" : "INT") + std::to_string(integer_bits_);
+    case VT::kDouble:
+      return numeric_kind_ == NK::kFloat32 ? "FLOAT32" : "FLOAT64";
+    case VT::kNumeric:
+      return numeric_kind_ == NK::kBigNumeric ? "BIGNUMERIC" : "NUMERIC";
+    case VT::kVarChar:
+      return interval_                                ? "INTERVAL"
+             : text_domain_ == TextDomain::kTimestamp ? "TIMESTAMP"
+             : civil_kind_ == CivilKind::kDatetime    ? "DATETIME"
+             : civil_kind_ == CivilKind::kTime        ? "TIME"
+                                                      : "STRING";
+    case VT::kBytes:
+      return "BYTES";
+    case VT::kDate:
+      return "DATE";
+    case VT::kArray:
+      return "ARRAY<" +
+             (HasNestedType() ? NestedColumns()[0].RuntimeSqlTypeName()
+                              : std::string("INT64")) +
+             ">";
+    case VT::kStruct: {
+      std::string out = "STRUCT<";
+      for (size_t i = 0; i < NestedColumns().size(); ++i) {
+        out += (i == 0 ? "" : ", ") + NestedColumns()[i].RuntimeSqlTypeName();
+      }
+      return out + ">";
+    }
+    default:
+      return "STRING";
+  }
+}
+
+namespace {
+
+// Reads engine type names for Column::OfRuntimeSqlTypeName.
+class RuntimeTypeReader {
+ public:
+  explicit RuntimeTypeReader(std::string_view text) : text_(text) {}
+  std::optional<Column> Whole() {
+    auto c = Type(0);
+    Space();
+    return pos_ == text_.size() ? c : std::nullopt;
+  }
+
+ private:
+  void Space() {
+    while (pos_ < text_.size() && text_[pos_] == ' ') {
+      ++pos_;
+    }
+  }
+  bool Take(char c) {
+    Space();
+    const bool hit = pos_ < text_.size() && text_[pos_] == c;
+    pos_ += hit ? 1 : 0;
+    return hit;
+  }
+  std::string Word() {
+    Space();
+    const size_t from = pos_;
+    while (pos_ < text_.size() &&
+           (std::isalnum(static_cast<unsigned char>(text_[pos_])) != 0 ||
+            text_[pos_] == '_')) {
+      ++pos_;
+    }
+    return std::string(text_.substr(from, pos_ - from));
+  }
+  // Skips "(3)" or "(10, 2)" after a type word.
+  bool SkipParameters() {
+    if (!Take('(')) {
+      return true;
+    }
+    while (pos_ < text_.size() && text_[pos_] != ')') {
+      ++pos_;
+    }
+    return Take(')');
+  }
+  std::optional<Column> Type(size_t depth) { return Named(Word(), depth); }
+  std::optional<Column> Named(std::string word, size_t depth) {
+    if (depth + 1 >= Column::kMaxNestingDepth) {
+      return std::nullopt;
+    }
+    std::ranges::transform(word, word.begin(), [](unsigned char c) {
+      return static_cast<char>(std::toupper(c));
+    });
+    if (word == "ARRAY" || word == "STRUCT") {
+      const bool is_array = word == "ARRAY";
+      if (!Take('<')) {
+        return std::nullopt;
+      }
+      std::vector<Column> parts;
+      while (!Take('>')) {
+        if (!parts.empty() && !Take(',')) {
+          return std::nullopt;
+        }
+        // STRUCT fields read `name TYPE` or `TYPE`.
+        std::string word1 = Word();
+        const size_t after = pos_;
+        std::string name;
+        if (!is_array) {
+          std::string word2 = Word();
+          if (word2.empty()) {
+            pos_ = after;
+          } else {
+            name = std::move(word1);
+            word1 = std::move(word2);
+          }
+        }
+        auto part = Named(std::move(word1), depth + 1);
+        if (!part) {
+          return std::nullopt;
+        }
+        part->Name().name = std::move(name);
+        parts.push_back(std::move(*part));
+      }
+      Column c("", is_array ? VT::kArray : VT::kStruct);
+      if (c.SetNestedColumns(std::move(parts)) != Status::kSuccess) {
+        return std::nullopt;
+      }
+      return c;
+    }
+    if (!SkipParameters()) {
+      return std::nullopt;
+    }
+    return Scalar(word);
+  }
+  static std::optional<Column> Scalar(const std::string& w) {
+    Column c("", VT::kInt64);
+    if (w == "BOOL") {
+      c.SetBool(true);
+    } else if ((w.starts_with("INT") && w != "INTERVAL") ||
+               w.starts_with("UINT")) {
+      const bool u = w.starts_with("U");
+      const std::string bits = w.substr(u ? 4 : 3);
+      if (bits != "8" && bits != "16" && bits != "32" && bits != "64") {
+        return std::nullopt;
+      }
+      c.SetIntegerBits(static_cast<uint8_t>(std::stoi(bits)));
+      c.SetUnsigned(u);
+    } else if (w == "FLOAT64" || w == "DOUBLE" || w == "FLOAT32" ||
+               w == "FLOAT") {
+      c.SetType(VT::kDouble);
+      if (w == "FLOAT32" || w == "FLOAT") {
+        c.SetDeclaredNumericKind(NK::kFloat32);
+      }
+    } else if (w == "NUMERIC" || w == "BIGNUMERIC") {
+      c.SetType(VT::kNumeric);
+      c.SetDeclaredNumericKind(w == "NUMERIC" ? NK::kNumeric : NK::kBigNumeric);
+    } else if (w == "STRING" || w == "TIMESTAMP" || w == "DATETIME" ||
+               w == "TIME" || w == "INTERVAL") {
+      c.SetType(VT::kVarChar);
+      c.SetInterval(w == "INTERVAL");
+      c.SetTextDomain(w == "TIMESTAMP" ? TextDomain::kTimestamp
+                      : w == "STRING"  ? TextDomain::kString
+                                       : TextDomain::kUnspecified);
+      c.SetCivilKind(w == "DATETIME" ? CivilKind::kDatetime
+                     : w == "TIME"   ? CivilKind::kTime
+                                     : CivilKind::kNone);
+    } else if (w == "BYTES") {
+      c.SetType(VT::kBytes);
+    } else if (w == "DATE") {
+      c.SetType(VT::kDate);
+    } else {
+      return std::nullopt;
+    }
+    return c;
+  }
+
+  std::string_view text_;
+  size_t pos_{0};
+};
+
+}  // namespace
+
+std::optional<Column> Column::OfRuntimeSqlTypeName(std::string_view name) {
+  return RuntimeTypeReader(name).Whole();
+}
+
 std::string Column::CastTargetTypeName() const {
   switch (type_) {
     case VT::kInt64:
@@ -121,14 +344,81 @@ std::string Column::CastTargetTypeName() const {
       return FormatSizedType(IsVector() ? "VECTOR" : "BYTES", max_length_);
     case VT::kDate:
       return "DATE";
+    case VT::kArray:
+    case VT::kStruct:
+      return RuntimeSqlTypeName();
     default:
       return "STRING";
   }
 }
 
+namespace {
+
+// Coerces one element or field to its declared column, as INSERT does for a
+// top-level value: DATE text is parsed and any other type mismatch fails.
+Status CoercePart(const Column& part, const std::string& owner, Value* v) {
+  if (!v->IsNull() && part.Type() == VT::kDate && v->type == VT::kVarChar) {
+    StatusOr<Value> parsed = Value::TryDate(v->value.varchar_value);
+    if (!parsed.HasValue()) {
+      return InvArg("invalid DATE value in column " + owner);
+    }
+    *v = parsed.MoveValue();
+  }
+  if (Status st = part.ValidateAndCoerceValue(v); !st.ok()) {
+    // Repeat under the owning column's name so the message names it.
+    Column named = part;
+    named.Name().name = owner;
+    Status again = named.ValidateAndCoerceValue(v);
+    return again.ok() ? st : again;
+  }
+  if (!v->IsNull() && v->type != part.Type()) {
+    return InvArg("cannot coerce " + std::string(ValueTypeToString(v->type)) +
+                  " to " + part.RuntimeSqlTypeName() + " in column " + owner);
+  }
+  return Status::kSuccess;
+}
+
+}  // namespace
+
+Status Column::CoerceNestedValue(Value* value) const {
+  const std::string what = RuntimeSqlTypeName();
+  if (value->type != type_) {
+    return InvArg("cannot coerce " +
+                  std::string(ValueTypeToString(value->type)) + " to " + what +
+                  " for column " + col_name_.name);
+  }
+  const std::vector<Column>& kids = *nested_;
+  if (type_ == VT::kArray) {
+    std::vector<Value> elems = value->ArrayElements();
+    for (Value& e : elems) {
+      RETURN_IF_FAIL(CoercePart(kids[0], col_name_.name, &e));
+    }
+    *value = Value::Array(std::move(elems), kids[0].RuntimeSqlTypeName());
+    return Status::kSuccess;
+  }
+  const auto& fields = value->StructFields();
+  if (fields.size() != kids.size()) {
+    return InvArg("cannot coerce a STRUCT with " +
+                  std::to_string(fields.size()) + " fields to " + what +
+                  " for column " + col_name_.name);
+  }
+  std::vector<std::pair<std::string, Value>> out;
+  out.reserve(kids.size());
+  for (size_t i = 0; i < kids.size(); ++i) {
+    Value f = fields[i].second;
+    RETURN_IF_FAIL(CoercePart(kids[i], col_name_.name, &f));
+    out.emplace_back(kids[i].col_name_.name, std::move(f));
+  }
+  *value = Value::Struct(std::move(out));
+  return Status::kSuccess;
+}
+
 Status Column::ValidateAndCoerceValue(Value* value) const {
   if (value == nullptr || value->IsNull()) {
     return Status::kSuccess;
+  }
+  if (HasNestedType()) {
+    return CoerceNestedValue(value);
   }
   if (IsVector()) {
     if (value->IsVector()) {
@@ -265,14 +555,28 @@ Encoder& operator<<(Encoder& a, const Column& c) {
       ((static_cast<uint8_t>(c.numeric_kind_) & 0x03U) << 6U));
   const auto attr_flags = static_cast<uint8_t>(
       (c.not_null_ ? 0x01U : 0U) | (c.default_value_.has_value() ? 0x02U : 0U) |
-      (c.is_vector_ ? 0x04U : 0U) | (c.is_bool_ ? 0x08U : 0U));
+      (c.is_vector_ ? 0x04U : 0U) | (c.is_bool_ ? 0x08U : 0U) |
+      ((static_cast<uint8_t>(c.civil_kind_) & 0x03U) << 4U) |
+      (c.HasNestedType() ? 0x40U : 0U) |
+      ((c.type_ == VT::kArray || c.type_ == VT::kStruct) ? 0x80U : 0U));
   a << c.col_name_ << static_cast<uint8_t>(c.type_) << flags << c.integer_bits_
     << c.max_length_ << c.numeric_precision_ << c.numeric_scale_
     << c.constraint_ << attr_flags;
-  return c.default_value_.has_value() ? (a << *c.default_value_) : a;
+  if (c.default_value_.has_value()) {
+    a << *c.default_value_;
+  }
+  if (c.HasNestedType()) {
+    a << static_cast<uint32_t>(c.nested_->size());
+    for (const Column& child : *c.nested_) {
+      a << child;
+    }
+  }
+  return a;
 }
 
-Decoder& operator>>(Decoder& e, Column& c) {
+Decoder& operator>>(Decoder& e, Column& c) { return DecodeColumnAt(e, c, 0); }
+
+Decoder& DecodeColumnAt(Decoder& e, Column& c, size_t depth) {
   uint8_t raw_type = 0, flags = 0, prec = 0, attr = 0;
   uint8_t scale = Column::kUnspecifiedNumericScale;
   c.SetType(VT::kNull);
@@ -284,6 +588,23 @@ Decoder& operator>>(Decoder& e, Column& c) {
     e >> v;
     c.SetDefaultValue(std::move(v));
   }
+  std::vector<Column> children;
+  if ((attr & 0x40U) != 0U) {
+    uint32_t count = 0;
+    e >> count;
+    const bool fits = depth + 1 < Column::kMaxNestingDepth && count > 0 &&
+                      count <= (raw_type == static_cast<uint8_t>(VT::kArray)
+                                    ? 1U
+                                    : Column::kMaxStructColumnFields);
+    if (!fits) {
+      e.Fail();
+    }
+    for (uint32_t i = 0; fits && i < count && !e.Failed(); ++i) {
+      Column child;
+      DecodeColumnAt(e, child, depth + 1);
+      children.push_back(std::move(child));
+    }
+  }
   const auto td = static_cast<uint8_t>((flags >> 2U) & 0x03U);
   c.type_ = static_cast<VT>(raw_type);
   c.unsigned_ = (flags & 0x01U) != 0U;
@@ -294,11 +615,13 @@ Decoder& operator>>(Decoder& e, Column& c) {
   c.not_null_ = (attr & 0x01U) != 0U;
   c.is_vector_ = (attr & 0x04U) != 0U;
   c.is_bool_ = (attr & 0x08U) != 0U;
+  const auto civil = static_cast<uint8_t>((attr >> 4U) & 3U);
+  c.civil_kind_ = static_cast<CivilKind>(civil);
   c.SetNumericParameters(prec, scale);
   const bool is_int = c.type_ == VT::kInt64, is_var = c.type_ == VT::kVarChar,
              is_bytes = c.type_ == VT::kBytes, is_num = c.type_ == VT::kNumeric,
              plain_var = is_var && !c.interval_;
-  const bool valid =
+  bool valid =
       raw_type <= static_cast<uint8_t>(VT::kNumeric) &&
       (!c.unsigned_ || is_int) && (!c.interval_ || is_var) && td <= 2 &&
       c.collation_ <= 2 && (plain_var || (td == 0 && c.collation_ == 0)) &&
@@ -308,10 +631,18 @@ Decoder& operator>>(Decoder& e, Column& c) {
       (c.max_length_ == 0 || is_bytes ||
        (plain_var && c.text_domain_ != TextDomain::kTimestamp)) &&
       c.numeric_precision_ == prec && c.numeric_scale_ == scale &&
-      (attr & ~0x0FU) == 0U &&
+      ((attr & 0x80U) != 0U) ==
+          (c.type_ == VT::kArray || c.type_ == VT::kStruct) &&
+      !e.Failed() &&
+      (civil == 0 ||
+       (civil <= 2 && plain_var && c.text_domain_ != TextDomain::kTimestamp)) &&
       (!c.is_vector_ || (is_bytes && c.max_length_ > 0 &&
                          c.max_length_ <= kMaxVectorDimension)) &&
       (!c.is_bool_ || (is_int && !c.unsigned_ && c.integer_bits_ == 64));
+  if (valid && !children.empty() &&
+      c.SetNestedColumns(std::move(children)) != Status::kSuccess) {
+    valid = false;
+  }
   if (!valid) {
     e.Fail();
     c.SetType(VT::kNull);
@@ -368,12 +699,15 @@ uint64_t std::hash<tinylamb::Column>::operator()(
                          (c.HasDefault() ? 8U : 0U) | (c.IsBool() ? 16U : 0U);
   for (const uint64_t v : std::initializer_list<uint64_t>{
            std::hash<tinylamb::ValueType>()(c.Type()), flags, c.IntegerBits(),
-           static_cast<uint64_t>(c.GetTextDomain()), c.GetCollation(),
+           static_cast<uint64_t>(c.GetTextDomain()),
+           static_cast<uint64_t>(c.GetCivilKind()), c.GetCollation(),
            static_cast<uint64_t>(c.GetDeclaredNumericKind()), c.MaxLength(),
            c.NumericPrecision(), c.NumericScale(),
            std::hash<tinylamb::Constraint>()(c.GetConstraint())}) {
     h = tinylamb::HashCombine64(h, v);
   }
+  for (const auto& part : c.NestedColumns())
+    h = tinylamb::HashCombine64(h, (*this)(part));
   if (const auto def = c.DefaultValue(); def.has_value()) {
     h = tinylamb::HashCombine64(h, std::hash<tinylamb::Value>()(*def));
   }

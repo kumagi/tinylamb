@@ -36,7 +36,6 @@
 #include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/constant_executor.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -55,6 +54,7 @@
 #include "plan/plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/topn_plan.hpp"
+#include "plan/values_plan.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -125,14 +125,10 @@ Expression HavingGreaterThan(const std::string& column, double threshold) {
 // A leaf that reports no order (standing in for a scan) and hands its rows to
 // the operator, so the plan -> factory -> operator path can be driven without
 // a table.
-class LeafPlan final : public PlanBase {
+class LeafPlan final : public ValuesPlan {
  public:
-  LeafPlan() = default;
-  explicit LeafPlan(std::vector<Row> rows) : rows_(std::move(rows)) {}
-
-  Executor EmitExecutor(TransactionContext& /*ctx*/) const override {
-    return std::make_shared<ConstantExecutor>(rows_);
-  }
+  explicit LeafPlan(std::vector<Row> rows = {})
+      : ValuesPlan(LeafSchema(), std::move(rows)) {}
   [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
   [[nodiscard]] const TableStatistics& GetStats() const override {
     return Stats();
@@ -140,15 +136,12 @@ class LeafPlan final : public PlanBase {
   [[nodiscard]] const Schema& GetSchema() const override {
     return LeafSchema();
   }
-  [[nodiscard]] size_t AccessRowCount() const override { return rows_.size(); }
-  [[nodiscard]] size_t EmitRowCount() const override { return rows_.size(); }
+  [[nodiscard]] size_t AccessRowCount() const override { return Rows().size(); }
+  [[nodiscard]] size_t EmitRowCount() const override { return Rows().size(); }
   void Dump(std::ostream& out, int indent) const override {
     out << Indent(static_cast<size_t>(indent)) << "Leaf\n";
   }
   [[nodiscard]] std::string ToString() const override { return "Leaf"; }
-
- private:
-  std::vector<Row> rows_{};
 };
 
 Plan Leaf() { return std::make_shared<LeafPlan>(); }
@@ -162,14 +155,12 @@ Plan LeafWith(std::vector<Row> rows) {
 // looks like; a huge one is the case the hash table cannot hold, because its
 // groups outgrow the memory budget's group capacity and it has to partition.
 Plan WideLeaf(size_t rows) {
-  class WideLeafPlan final : public PlanBase {
+  class WideLeafPlan final : public ValuesPlan {
    public:
     explicit WideLeafPlan(size_t rows)
-        : rows_(rows),
+        : ValuesPlan(LeafSchema(), std::vector<Row>{}),
+          rows_(rows),
           stats_(TableStatistics(LeafSchema()).ScaleToRows(rows)) {}
-    Executor EmitExecutor(TransactionContext& /*ctx*/) const override {
-      return std::make_shared<ConstantExecutor>(std::vector<Row>{});
-    }
     [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
     [[nodiscard]] const TableStatistics& GetStats() const override {
       return stats_;
@@ -193,11 +184,9 @@ Plan WideLeaf(size_t rows) {
 
 // An ordered leaf, so the stream shape's input-order contract can hold.
 Plan OrderedLeaf() {
-  class OrderedLeafPlan final : public PlanBase {
+  class OrderedLeafPlan final : public ValuesPlan {
    public:
-    Executor EmitExecutor(TransactionContext& ctx) const override {
-      return Leaf()->EmitExecutor(ctx);
-    }
+    OrderedLeafPlan() : ValuesPlan(LeafSchema(), std::vector<Row>{}) {}
     [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
     [[nodiscard]] const TableStatistics& GetStats() const override {
       return Stats();
@@ -1361,16 +1350,17 @@ TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnOperator) {
 
 TEST_F(AggregateShapeTest, EachShapeEmitsItsOwnStrategySettings) {
   constexpr size_t kManyRows = 4 * kParallelAggregationMinRows;
-  class ManyRowLeafPlan final : public PlanBase {
+  class ManyRowLeafPlan final : public ValuesPlan {
    public:
-    Executor EmitExecutor(TransactionContext& /*ctx*/) const override {
-      std::vector<Row> rows;
-      rows.reserve(kManyRows);
-      for (int64_t i = 0; std::cmp_less(i, kManyRows); ++i) {
-        rows.emplace_back(Row({Value(i), Value("row"), Value(1.0)}));
-      }
-      return std::make_shared<ConstantExecutor>(std::move(rows));
-    }
+    ManyRowLeafPlan()
+        : ValuesPlan(LeafSchema(), [] {
+            std::vector<Row> rows;
+            rows.reserve(kManyRows);
+            for (int64_t i = 0; std::cmp_less(i, kManyRows); ++i) {
+              rows.emplace_back(Row({Value(i), Value("row"), Value(1.0)}));
+            }
+            return rows;
+          }()) {}
     [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
     [[nodiscard]] const TableStatistics& GetStats() const override {
       return Stats();
@@ -1482,16 +1472,18 @@ TEST_F(AggregateShapeTest, AKeylessShapeKeepsTheHistoricalScalarOperators) {
     EXPECT_FALSE(executor->Next(&row, nullptr)) << plan->ToString();
     EXPECT_EQ(executor->GetStatus(), Status::kSuccess) << plan->ToString();
   }
-  class ManyRowLeafPlan final : public PlanBase {
+  class ManyRowLeafPlan final : public ValuesPlan {
    public:
-    Executor EmitExecutor(TransactionContext& /*ctx*/) const override {
-      std::vector<Row> rows;
-      rows.reserve(kParallelAggregationMinRows);
-      for (int64_t i = 0; std::cmp_less(i, kParallelAggregationMinRows); ++i) {
-        rows.emplace_back(Row({Value(i), Value("row"), Value(1.0)}));
-      }
-      return std::make_shared<ConstantExecutor>(std::move(rows));
-    }
+    ManyRowLeafPlan()
+        : ValuesPlan(LeafSchema(), [] {
+            std::vector<Row> rows;
+            rows.reserve(kParallelAggregationMinRows);
+            for (int64_t i = 0; std::cmp_less(i, kParallelAggregationMinRows);
+                 ++i) {
+              rows.emplace_back(Row({Value(i), Value("row"), Value(1.0)}));
+            }
+            return rows;
+          }()) {}
     [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
     [[nodiscard]] const TableStatistics& GetStats() const override {
       return Stats();
@@ -1538,7 +1530,8 @@ TEST_F(AggregateShapeTest, AKeylessShapeKeepsTheHistoricalScalarOperators) {
 // TIES cannot lift an empty bound -- the old `limit_ == 0 && !with_ties_`
 // early-return let the estimate report the full input row count.
 TEST(TopNEmitRowCountTest, ZeroLimitWithTiesEstimatesZero) {
-  const Plan input = LeafWith(std::vector<Row>(10));
+  const Plan input =
+      LeafWith(std::vector<Row>(10, Row({Value(), Value(), Value()})));
   const Expression key = ColumnValueExp(ColumnName("k"));
   const std::vector<TopNKey> keys{{key, true, std::nullopt}};
   EXPECT_EQ(TopNPlan(input, keys, /*limit=*/0, /*offset=*/0,
@@ -1555,7 +1548,8 @@ TEST(TopNEmitRowCountTest, ZeroLimitWithTiesEstimatesZero) {
 }
 
 TEST(TopNEmitRowCountTest, PriorOffsetIsAlreadySkippedByChild) {
-  const Plan input = LeafWith(std::vector<Row>(15));
+  const Plan input =
+      LeafWith(std::vector<Row>(15, Row({Value(), Value(), Value()})));
   const Expression key = ColumnValueExp(ColumnName("k"));
   const std::vector<TopNKey> keys{{key, true, std::nullopt}};
 

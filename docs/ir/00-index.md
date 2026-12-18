@@ -1,12 +1,14 @@
 # TinylambIR — 圧縮列を直接扱う実行用の中間表現
 
-状態: **設計中（未実装）**。2026-12-06 時点の調査・計測・決定事項をまとめたもの。実装に合わせて更新する。
+**一部実装済み**。2026-12-06 時点の設計案を起点に、既存の PipelineGraph へ段階的に組み込んでいる。
+
+現行の実装範囲と設計案との差分は [実行時の契約](73-execution-contract.md) に記載する。
 
 ## 目的
 
 圧縮実行・JIT・SIMD・push 型の実行を一つの仕組みで扱うために、LLVM-IR の手前に独自の中間表現（TinylambIR）を置く。やりたいことを一言で言えば、**圧縮済みの Structure of Arrays（SoA）を入力に取り、SoA を出力する処理**を、圧縮方式ごと・クエリの形ごとに手書きせず、合成と書き換えで作ることである。
 
-現状の問題（`table/pax_chunk/` と `expression/pax_jit.cpp`）:
+調査時点の問題（`table/pax_chunk/` と 旧版の `pax_jit.cpp`（`1b170998`））:
 
 - PAX の圧縮方式は 68 通り（`PaxChunk::Scheme` の 0〜67）。圧縮したままの述語評価や集約は、方式 × 演算子ごとに手書きのカーネル（`XxxRegionCountSum`、`XxxCompareMask` など）になっている。
 - `pax_jit.cpp` の LLVM JIT も、圧縮したまま直接処理できるのは一部の方式だけで、式の形（`PaxDoubleAggShape`）や TPC-H Q1 専用の結果（`PaxJitQ1DoubleResult`）まで列挙している。
@@ -39,6 +41,7 @@ TinylambIR-Low（Umbra IR 型の平らな SSA。ベクタ型・マスク・検�
 | [50-pipeline-layer.md](50-pipeline-layer.md) | TinylambIR-High のパイプラインの層の方針（コンパイル範囲、シンクとの境界、状態の型、スピルと再開、融合、コンパイルの判断とキャッシュ） |
 | [60-operator-inventory.md](60-operator-inventory.md) | 12 ベンチの演算子・状態・式の棚卸し（実行経路、時間の配分、状態の型の優先順位、IR の入口の選択肢） |
 | [70-pipeline-ir-v0.1.md](70-pipeline-ir-v0.1.md) | **パイプライン IR v0.1**（案 1: RelationalExecutor の経路を入口にした `RelProgram`。型・命令・TPC-H Q1/Q3/Q6 の IR の例・Low への下ろし方） |
+| [72-nested-types.md](72-nested-types.md) | ARRAY と STRUCT を IR の値にする（型、値の置き方、`unnest` と `seg.agg`、進める順）。段階 1・2 は実装済み |
 | [80-low-spec-v0.1.md](80-low-spec-v0.1.md) | **TinylambIR-Low v0.1**（平らな SSA。型・命令・C ABI・LLVM への下ろし方・Low のインタプリタ） |
 
 ## 決定事項
@@ -72,6 +75,18 @@ TinylambIR-Low（Umbra IR 型の平らな SSA。ベクタ型・マスク・検�
 | 2026-12-10 | IR の意味をエンジンの行の順序の約束に合わせる: SUM(INT64) は途中の和の溢れでエラー、SUM(DOUBLE)・AVG は行の順に 1 つずつ足す（1 ワーカー）、グループは最初に現れた順、述語の f64 は IEEE、溢れは `kIsInfinity`、CASE は選んだ腕だけ、WHERE は寛容。ワーカーは連続した範囲を受け持ち、範囲の順に併合する | [70 §8.8](70-pipeline-ir-v0.1.md) |
 
 | 2026-12-11 | SUM(DOUBLE) は正確さにこだわらない（範囲ごとの部分和を並列に）。連続した塊の動的な割り当て、集約表の区画ごとの並列併合、整数キーの `agg.upsert` と文字列の比較のインライン化、CASE の腕のマスクつき算術、結合をまたぐ例外を出しうる WHERE、LIKE、辞書符号化された文字列の上での絞り込み。evo-x2 の TPC-H SF1・SF30 で 22 問の結果が一致 | [70 §8.10](70-pipeline-ir-v0.1.md)、[80 §11](80-low-spec-v0.1.md) |
+| 2026-12-17 | ARRAY / STRUCT: 列の要素の型をカタログに記録して INSERT で検査する（段階 4 で実装）。ORDER BY の ARRAY / STRUCT は IR で並べず実行器に任せる。値はスロット形式から始める。段階 1・2（リテラル、生成、読み出し、UNNEST）を実装 | [72 §9・§10](72-nested-types.md)、[70 §8.26](70-pipeline-ir-v0.1.md) |
+| 2026-12-17 | 配列の上の副問い合わせ（72 の段階 3）を、結合も状態も使わず `unnest` と `seg.id` / `seg.agg` / `seg.collect` で畳む形で実装。相関のあるものは行ごとに、ないものは 1 度だけ計算する | [72 §10](72-nested-types.md)、[70 §8.27](70-pipeline-ir-v0.1.md) |
+| 2026-12-18 | すぐ広げる配列は作らず、`unnest %d, N` と `unnest.elem %m, x0, …` で要素を直接流す。新しい命令は足さない | [70 §8.28](70-pipeline-ir-v0.1.md) |
+| 2026-12-18 | master を取り込む。IR に入るのは利用者の文だけとし、内側の文はエンジンに任せる | [70 §8.29](70-pipeline-ir-v0.1.md) |
+| 2026-12-18 | 段階 4：ARRAY・STRUCT の列は部分の型をカタログに持ち、INSERT・UPDATE・MERGE で検査する。IR は型の分かる列を読む | [70 §8.30](70-pipeline-ir-v0.1.md) |
+| 2026-12-18 | 段階 5 の一部：ARRAY_AGG と、表から読む相関のない ARRAY(SELECT …) を IR で動かす | [70 §8.31](70-pipeline-ir-v0.1.md) |
+| 2026-12-18 | 段階 5 の続き：ANY_VALUE・LOGICAL・BIT・COUNTIF・STRING_AGG・ARRAY_CONCAT_AGG と集約の DISTINCT を IR で動かす | [70 §8.32](70-pipeline-ir-v0.1.md) |
+| 2026-12-18 | 段階 5 の続き：ROWS・RANGE の枠と、ウィンドウの ARRAY_AGG・STRING_AGG・FIRST/LAST/NTH_VALUE・COUNTIF を IR で動かす | [70 §8.33](70-pipeline-ir-v0.1.md) |
+| 2026-12-18 | 段階 5 の続き：等号で相関する ARRAY(SELECT …) を左外部結合にして IR で動かす | [70 §8.34](70-pipeline-ir-v0.1.md) |
+| 2026-12-18 | 段階 5 の続き：集約の中の ORDER BY（並べた導出表）と LIMIT（状態の上限 `agg_limits`） | [70 §8.35](70-pipeline-ir-v0.1.md) |
+| 2026-12-18 | DISTINCT の書き換えの AVG：整数は double の部分和に、NUMERIC はエンジンへ | [70 §8.36](70-pipeline-ir-v0.1.md) |
+| 2026-12-18 | 段階 5 の続き：集約ごとに入力を並べる（`agg_orders`）。ORDER BY の違う集約が並ぶ文が IR で動く | [70 §8.37](70-pipeline-ir-v0.1.md) |
 
 ## 未決・実測待ち
 

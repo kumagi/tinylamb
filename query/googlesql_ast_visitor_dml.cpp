@@ -456,6 +456,7 @@ struct ColumnTypeInfo {
   uint8_t integer_bits{64};
   bool is_interval{false};
   TextDomain text_domain{TextDomain::kUnspecified};
+  CivilKind civil_kind{CivilKind::kNone};
   DeclaredNumericKind numeric_kind{DeclaredNumericKind::kNone};
   uint64_t max_length{0};
   uint16_t vector_dimension{0};
@@ -558,13 +559,23 @@ Status ParseColumnTypeParameters(const Node& type_params, const string& type,
   return AstErr("type " + type + " does not accept type parameters");
 }
 
-StatusOr<ColumnTypeInfo> ColumnType(const Node& def) {
-  const Node* schema = def.Child("SimpleColumnSchema");
+const Node* ColumnSchemaOf(const Node& def) {
+  return ChildAny(
+      def, {"SimpleColumnSchema", "ArrayColumnSchema", "StructColumnSchema"});
+}
+
+StatusOr<ColumnTypeInfo> ColumnType(const Node* schema) {
   if (schema == nullptr) {
-    if (def.Child("ArrayColumnSchema") != nullptr) {
-      return ColumnTypeInfo{.type = ValueType::kArray};
-    }
     return AstErr("column type missing");
+  }
+  if (schema->kind == "ArrayColumnSchema") {
+    return ColumnTypeInfo{.type = ValueType::kArray};
+  }
+  if (schema->kind == "StructColumnSchema") {
+    return ColumnTypeInfo{.type = ValueType::kStruct};
+  }
+  if (schema->kind != "SimpleColumnSchema") {
+    return AstErr("unsupported column type " + schema->kind);
   }
   ASSIGN_OR_RETURN(string, raw, ReqPathAst(*schema, "column type missing"));
   std::erase(raw, '`');
@@ -634,6 +645,9 @@ StatusOr<ColumnTypeInfo> ColumnType(const Node& def) {
             .is_interval = (it->flags & 4) != 0,
             .text_domain = it->td,
             .numeric_kind = it->nk};
+    if (t == "datetime" || t == "time")
+      info.civil_kind =
+          t == "datetime" ? CivilKind::kDatetime : CivilKind::kTime;
   } else if (t == "array" || t.starts_with("array<")) {
     info.type = VT::kArray;
   } else {
@@ -648,6 +662,76 @@ StatusOr<ColumnTypeInfo> ColumnType(const Node& def) {
         "VECTOR(n)");
   }
   return info;
+}
+
+Column ColumnOfInfo(const string& name, const ColumnTypeInfo& info) {
+  Column col(ColumnName("", name), info.type);
+  col.SetIntegerBits(info.integer_bits);
+  col.SetInterval(info.is_interval);
+  col.SetUnsigned(info.is_unsigned);
+  col.SetBool(info.is_bool);
+  col.SetTextDomain(info.text_domain);
+  col.SetCivilKind(info.civil_kind);
+  col.SetDeclaredNumericKind(info.numeric_kind);
+  col.SetMaxLength(info.max_length);
+  if (info.vector_dimension > 0) {
+    col.SetVectorDimension(info.vector_dimension);
+  }
+  col.SetNumericParameters(info.numeric_precision, info.numeric_scale);
+  return col;
+}
+
+// Records the element type of an ARRAY column or the field types of a STRUCT
+// column, so INSERT can check values and readers know the element type.
+Status AttachNestedColumns(const Node& schema, Column* col, size_t depth) {
+  if (depth + 1 >= Column::kMaxNestingDepth) {
+    return AstErr("column type nests too deeply");
+  }
+  auto part = [&](const Node* part_schema,
+                  const string& name) -> StatusOr<Column> {
+    if (part_schema != nullptr &&
+        part_schema->Child("ColumnAttributeList") != nullptr) {
+      return AstErr(
+          "attributes inside ARRAY or STRUCT types are not supported");
+    }
+    ASSIGN_OR_RETURN(ColumnTypeInfo, info, ColumnType(part_schema));
+    Column c = ColumnOfInfo(name, info);
+    if (c.IsVector()) {
+      return AstErr("VECTOR is not supported inside ARRAY or STRUCT types");
+    }
+    if (info.type == ValueType::kArray || info.type == ValueType::kStruct) {
+      RETURN_IF_FAIL(AttachNestedColumns(*part_schema, &c, depth + 1));
+    }
+    return c;
+  };
+  std::vector<Column> parts;
+  if (schema.kind == "ArrayColumnSchema") {
+    const Node* elem = nullptr;
+    for (const auto& c : schema.children) {
+      if (c->kind.ends_with("ColumnSchema")) {
+        elem = c.get();
+        break;
+      }
+    }
+    if (elem != nullptr && elem->kind == "ArrayColumnSchema") {
+      return AstErr("ARRAY of ARRAY is not supported");
+    }
+    ASSIGN_OR_RETURN(Column, e, part(elem, ""));
+    parts.push_back(std::move(e));
+  } else {
+    for (const Node* f : schema.Children("StructColumnField")) {
+      string name;
+      if (const Node* id = f->Child("Identifier")) {
+        ASSIGN_OR_RETURN(string, n, Identifier(*id));
+        name = std::move(n);
+      }
+      ASSIGN_OR_RETURN(Column, fc, part(ColumnSchemaOf(*f), name));
+      parts.push_back(std::move(fc));
+    }
+  }
+  return col->SetNestedColumns(std::move(parts)) == Status::kSuccess
+             ? Status::kSuccess
+             : AstErr("invalid ARRAY or STRUCT column type");
 }
 
 StatusOr<ForeignKeyDef::Action> ParseForeignKeyAction(const Node& ref,
@@ -1465,18 +1549,17 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
   for (const Node* def : elems->Children("ColumnDefinition")) {
     ASSIGN_OR_RETURN(const Node*, nn,
                      ReqChildAst(*def, "Identifier", "unnamed column"));
-    ASSIGN_OR_RETURN(ColumnTypeInfo, info, ColumnType(*def));
+    const Node* cs = ColumnSchemaOf(*def);
+    ASSIGN_OR_RETURN(ColumnTypeInfo, info, ColumnType(cs));
     ASSIGN_OR_RETURN(string, col_name, Identifier(*nn));
     std::optional<Value> def_val;
     std::optional<Collation> coll;
     bool saw_def = false;
-    const Node* cs =
-        ChildAny(*def, {"SimpleColumnSchema", "ArrayColumnSchema"});
     if (cs != nullptr) {
       for (const auto& c : cs->children) {
         const string& k = c->kind;
-        if (In(k, {"PathExpression", "TypeParameterList",
-                   "ColumnAttributeList"}) ||
+        if (In(k, {"PathExpression", "TypeParameterList", "ColumnAttributeList",
+                   "StructColumnField"}) ||
             k.ends_with("ColumnSchema")) {
           continue;
         }
@@ -1511,18 +1594,10 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
         }
       }
     }
-    Column col(ColumnName("", col_name), info.type);
-    col.SetIntegerBits(info.integer_bits);
-    col.SetInterval(info.is_interval);
-    col.SetUnsigned(info.is_unsigned);
-    col.SetBool(info.is_bool);
-    col.SetTextDomain(info.text_domain);
-    col.SetDeclaredNumericKind(info.numeric_kind);
-    col.SetMaxLength(info.max_length);
-    if (info.vector_dimension > 0) {
-      col.SetVectorDimension(info.vector_dimension);
+    Column col = ColumnOfInfo(col_name, info);
+    if (info.type == ValueType::kArray || info.type == ValueType::kStruct) {
+      RETURN_IF_FAIL(AttachNestedColumns(*cs, &col, 0));
     }
-    col.SetNumericParameters(info.numeric_precision, info.numeric_scale);
     if (coll.has_value()) {
       if (col.Type() != ValueType::kVarChar || col.IsInterval()) {
         return AstErr("COLLATE is only supported on STRING columns");

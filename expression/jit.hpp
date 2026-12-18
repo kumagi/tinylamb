@@ -14,6 +14,7 @@
 #include "common/constants.hpp"
 #include "common/hash.hpp"
 #include "expression/expression.hpp"
+#include "expression/state_ir.hpp"
 
 namespace tinylamb {
 
@@ -82,9 +83,6 @@ class JitInt64Kernels {
   using FilterFn = void (*)(const int64_t*, uint8_t*, uint64_t, int64_t);
   using ProjectionFn = void (*)(const int64_t*, int64_t*, uint64_t, int64_t,
                                 int64_t);
-  using FilterHashProbeFn = size_t (*)(const int64_t*, const int64_t*, size_t,
-                                       int64_t, const size_t*, const int64_t*,
-                                       size_t, uint64_t*, size_t*, size_t*);
   // Overflow-checked variant: the trailing out-params report whether any
   // lane wrapped, so callers can throw exactly like the AST evaluator
   // instead of silently returning wrapped values.
@@ -94,8 +92,6 @@ class JitInt64Kernels {
   [[nodiscard]] static bool Available() noexcept;
   static std::optional<JitInt64Kernels> CompileFilter(BinaryOperation op);
   static std::optional<JitInt64Kernels> CompileProjection();
-  static std::optional<JitInt64Kernels> CompileFilterHashProbe(
-      BinaryOperation op);
   static std::optional<JitInt64Kernels> CompileProjectionChecked();
 
   JitInt64Kernels(JitInt64Kernels&&) noexcept;
@@ -108,16 +104,6 @@ class JitInt64Kernels {
               int64_t constant) const;
   void Project(const int64_t* input, int64_t* output, size_t count,
                int64_t multiplier, int64_t addend) const;
-  // Cursor starts at zero and retains the block end and its pending mask.
-  // Return the first matching chain head and its row, or SIZE_MAX on
-  // exhaustion. count must fit in the upper 56 bits of the cursor.
-  // *accepted reports the number of predicate hits consumed by this call.
-  [[nodiscard]] size_t FilterHashProbe(const int64_t* filter,
-                                       const int64_t* keys, size_t count,
-                                       int64_t constant, const size_t* heads,
-                                       const int64_t* slot_keys,
-                                       size_t slot_mask, uint64_t* cursor,
-                                       size_t* row, size_t* accepted) const;
   void ProjectChecked(const int64_t* input, int64_t* output, size_t count,
                       int64_t multiplier, int64_t addend,
                       bool* multiply_overflowed, bool* add_overflowed) const;
@@ -232,19 +218,6 @@ class JitBranchlessProgram {
   std::vector<int64_t> bound_consts_;
 };
 
-// Scalar aggregate operation lowered into a fused stage-wide ORC JIT loop.
-enum class JitStageAggKind : uint8_t {
-  kCountStar = 0,
-  kCountExpr = 1,
-  kSumInt64 = 2,
-  kMinInt64 = 3,
-  kMaxInt64 = 4,
-  kSumDouble = 5,
-  kMinDouble = 6,
-  kMaxDouble = 7,
-  kAvgDouble = 8,
-};
-
 // Compile-time specification of one scalar aggregate inside `JitStageProgram`.
 struct JitStageAggSpec {
   JitStageAggKind kind{JitStageAggKind::kCountStar};
@@ -333,20 +306,62 @@ class JitStageProgram {
 // `OocGroupAggSink::CompactState::CompactAggSlot`.
 struct JitGroupAggSlot {
   int64_t count{0};
-  int64_t value{0};  // int64_t or std::bit_cast<int64_t>(double)
+  // SUM(double) and AVG hold a borrowed ExactF64Sum pointer, initialized
+  // by the group owner. Other aggregates store their scalar bits here.
+  int64_t value{0};
 };
 static_assert(sizeof(JitGroupAggSlot) == 16);
 
-// Compile-time specification of one aggregate in a fused `JitGroupAggKernel`.
-struct JitGroupAggSpec {
-  JitStageAggKind kind{JitStageAggKind::kCountStar};
-  // Meta tag byte written on first non-null value for a group (e.g.
-  // kKindInt64 / kKindDate / kKindDouble). Ignored for kCountStar / kCountExpr.
-  uint8_t meta_kind_byte{0};
-  // True when input column holds int64_t values for kAvgDouble (needs sitofp).
-  bool input_is_int64{false};
-  // True when the aggregate column may contain nulls in this batch.
-  bool nullable{false};
+class JitProbe {
+ public:
+  JitProbe() = default;
+  explicit JitProbe(LowProbe probe);
+  [[nodiscard]] explicit operator bool() const noexcept {
+    return fn_ != nullptr;
+  }
+  [[nodiscard]] size_t Bucket(const void* heads, size_t mask, uint64_t hash,
+                              const int64_t* keys, const int64_t* needle,
+                              const uint64_t* hashes = nullptr,
+                              const uint16_t* nulls = nullptr,
+                              uint16_t null_mask = 0) const noexcept;
+
+  [[nodiscard]] size_t PackedBucket(const uint32_t* heads, size_t mask,
+                                    uint64_t hash, const int64_t* keys,
+                                    const LowProbe::PackedKey& needle,
+                                    const uint64_t* hashes,
+                                    const uint16_t* nulls,
+                                    uint16_t null_mask) const noexcept;
+
+  // A nonzero limit is the exclusive end of a worker's partition.
+  // Overflow leaves the table unchanged for the serial wraparound pass.
+  [[nodiscard]] LowProbe::InsertResult Link(size_t* heads, size_t mask,
+                                            int64_t* keys,
+                                            LowProbe::Entry* entries,
+                                            size_t entry, size_t row,
+                                            uint64_t hash, int64_t key,
+                                            size_t limit = 0) const noexcept;
+  size_t ByteBucket(const size_t* heads, size_t mask, uint64_t hash,
+                    const LowProbe::Slice* slices, const char* arena,
+                    std::string_view key) const noexcept;
+  // Output for NULL rows is ignored by the consumer, which applies its
+  // own NULL policy. The input integers are the physical column storage.
+  bool FindBatch(const size_t* heads, size_t mask, const int64_t* keys,
+                 const int64_t* column, const uint32_t* selection, size_t base,
+                 size_t begin, size_t count, size_t* out) const noexcept;
+
+ private:
+  using LinkFn = uint64_t (*)(size_t*, uint64_t, int64_t*, LowProbe::Entry*,
+                              uint64_t, uint64_t, uint64_t, const int64_t*,
+                              uint64_t);
+  using BatchFn = void (*)(const size_t*, uint64_t, const int64_t*,
+                           const int64_t*, const uint32_t*, uint64_t, uint64_t,
+                           uint64_t, size_t*);
+  struct Module;
+  using Fn = uint64_t (*)(const void*, uint64_t, uint64_t, const void*,
+                          const void*, const void*, const void*, uint64_t,
+                          uint64_t);
+  std::shared_ptr<const Module> module_;
+  Fn fn_{};
 };
 
 // Whole-Stage LLVM ORC JIT kernel that fuses all `specs.size()` grouped
@@ -367,11 +382,13 @@ class JitGroupAggKernel {
   // Processes rows `[0, count)`. Returns the number of rows cleanly applied;
   // `< count` means row `ret` encountered int64/double overflow or non-finite
   // double and was NOT applied (caller resumes scalar fallback at `ret`).
+  // SIZE_MAX indicates allocation failure during commit. Abort the query.
   [[nodiscard]] size_t Execute(const uint32_t* gids, size_t count,
                                const int64_t* const* col_vals,
-                               const uint8_t* const* col_nulls,
-                               JitGroupAggSlot* slots,
-                               uint8_t* metas) const noexcept;
+                               const uint64_t* const* col_nulls,
+                               JitGroupAggSlot* slots, uint8_t* metas,
+                               const uint32_t* mapping = nullptr,
+                               size_t offset = 0) const noexcept;
 
   [[nodiscard]] size_t AggCount() const noexcept;
   [[nodiscard]] double CompileMilliseconds() const noexcept;

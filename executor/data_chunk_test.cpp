@@ -32,6 +32,106 @@
 
 namespace tinylamb {
 
+TEST(DataChunkTest, GatherKeepsDictionaryAcrossRunsAndReleasesDroppedSlots) {
+  auto dict = std::make_shared<const std::vector<std::string>>(
+      std::vector<std::string>{"x", "a long dictionary entry"});
+  std::weak_ptr<const std::vector<std::string>> weak = dict;
+  const std::array<uint8_t, 4> codes{0, 1, 1, 0}, nulls{0, 0, 1, 0};
+  ColumnVector src(ValueType::kVarChar), dst(ValueType::kVarChar);
+  src.AppendDictCodeBatch(dict, codes.data(), nulls.data(), 4);
+  const std::array<uint32_t, 3> selected{2, 1, 1};
+
+  dst.AppendGatherFrom(src, selected.data(), 3);
+  dst.AppendSlice(src, 0, 1);
+
+  ASSERT_TRUE(src.HasDictCodes());
+  ASSERT_TRUE(dst.HasDictCodes());
+  EXPECT_TRUE(dst.IsNull(0));
+  EXPECT_EQ(dst.StringViewAt(1), dict->at(1));
+  EXPECT_EQ(dst.StringViewAt(2), dict->at(1));
+  EXPECT_EQ(dst.StringViewAt(3), "x");
+  DataChunk batch;
+  ColumnVector ids(ValueType::kInt64);
+  ids.SetConstant(Value(9), 4);
+  batch.AdoptColumns({std::move(dst), std::move(ids)}, 4, nullptr, false);
+  src.Reset();
+  dict.reset();
+  EXPECT_FALSE(weak.expired());
+  batch.ProjectColumnsInPlace(std::array<size_t, 1>{1});
+  EXPECT_TRUE(weak.expired());
+  EXPECT_TRUE(batch.ColumnAt(0).IsConstant());
+}
+
+TEST(DataChunkTest, AppendingUnrelatedDictionariesPreservesValues) {
+  ColumnVector dst(ValueType::kVarChar);
+  for (const auto& str : {"one", "two"}) {
+    auto dict = std::make_shared<const std::vector<std::string>>(
+        std::vector<std::string>{str});
+    ColumnVector src(ValueType::kVarChar);
+    uint8_t code = 0;
+    src.AppendDictCodeBatch(dict, &code, nullptr, 1);
+
+    dst.AppendSlice(src, 0, 1);
+  }
+
+  EXPECT_EQ(dst.StringViewAt(0), "one");
+  EXPECT_EQ(dst.StringViewAt(1), "two");
+}
+
+TEST(DataChunkTest, SuffixStatisticsCannotProveAdoptedPrefixNullFree) {
+  ColumnVector col(ValueType::kInt64, 1);
+  col.AppendNullBatch(1);
+  DataChunk batch;
+  batch.AdoptColumns({std::move(col)}, 1, nullptr, false);
+  DataChunk tail;
+  tail.Append(Row({Value(7)}));
+
+  batch.AppendChunk(tail);
+
+  EXPECT_TRUE(batch.ColumnAt(0).IsNull(0));
+  const auto& zone = batch.ZoneMapAt(0);
+  EXPECT_TRUE(!zone.Initialized() || zone.NullCount() == 1);
+}
+
+TEST(DataChunkTest, MatchesComposeLogicalSelectionsOnBothSides) {
+  const Schema schema("t", {Column("v", ValueType::kInt64)});
+  DataChunk left(schema, 3), right(schema, 3), out;
+  for (int i = 0; i < 3; ++i) {
+    left.Append(Row({Value(i)}));
+    right.Append(Row({Value(10 + i)}), RowPosition(4, static_cast<slot_t>(i)));
+  }
+  left.SetSelection(std::array<uint32_t, 2>{2, 0});
+  right.SetSelection(std::array<uint32_t, 2>{1, 2});
+  const uint32_t li[] = {0, 1, 0}, ri[] = {1, 0, 0};
+
+  out.AppendJoinedGather(left, right, JoinMatches{li, ri}, false);
+
+  EXPECT_TRUE(left.HasSelection());
+  EXPECT_TRUE(right.HasSelection());
+  ASSERT_EQ(out.Size(), 3U);
+  EXPECT_EQ(out.RowAt(0), Row({Value(2), Value(12)}));
+  EXPECT_EQ(out.RowAt(1), Row({Value(0), Value(11)}));
+  EXPECT_EQ(out.RowAt(2), Row({Value(2), Value(11)}));
+  EXPECT_EQ(out.PositionAt(0), RowPosition(4, 2));
+}
+
+TEST(DataChunkTest, JoinedGatherMapsBothSidesAndKeepsPositions) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  DataChunk a(schema, 2), b(schema, 2), out;
+  a.Append(Row({Value(1), Value("left")}), RowPosition(1, 2));
+  b.Append(Row({Value(1), Value("right")}));
+  b.Append(Row({Value(1), Value()}));
+  const uint32_t left[] = {0, 0}, right[] = {1, 0};
+  const size_t slots[] = {3, 1, 3};
+
+  out.AppendJoinedGather(a, b, JoinMatches{left, right}, true, true, slots);
+
+  EXPECT_EQ(out.RowAt(0), Row({Value(), Value("left"), Value()}));
+  EXPECT_EQ(out.RowAt(1), Row({Value("right"), Value("left"), Value("right")}));
+  EXPECT_EQ(out.PositionAt(1), RowPosition(1, 2));
+}
+
 TEST(DataChunkTest, EmptyReboundColumnDoesNotAdvertiseCollation) {
   ColumnVector column(ValueType::kNull);
   column.RebindEmptyType(ValueType::kVarChar, false,
@@ -727,6 +827,26 @@ TEST(DataChunkTest, ZoneMapStringExtremesStayCorrectUnderBufferReuse) {
   EXPECT_EQ(map.ValueCount(), 6U);
 }
 
+TEST(DataChunkTest, IntegerBatchBoundsAccumulateAcrossNullGaps) {
+  ColumnVector ints(ValueType::kInt64);
+  ZoneMap stats;
+  const std::array<int64_t, 4> values{13, -88, 27, 99};
+  const std::array<uint8_t, 4> nulls{0, 1, 0, 1};
+  const std::array<int64_t, 3> more{-4, 6, 22};
+
+  ints.AppendIntBatch(ValueType::kInt64, false, values.data(), nulls.data(),
+                      values.size(), &stats);
+  ints.AppendIntBatch(ValueType::kInt64, false, more.data(), nullptr,
+                      more.size(), &stats);
+
+  EXPECT_EQ(stats.Minimum(), Value(-4));
+  EXPECT_EQ(stats.Maximum(), Value(27));
+  EXPECT_EQ(stats.ValueCount(), 5U);
+  EXPECT_EQ(stats.NullCount(), 2U);
+  EXPECT_TRUE(ints.IsNull(1));
+  EXPECT_TRUE(ints.IsNull(3));
+}
+
 // T1938: the batch append APIs must not dereference a null value buffer.
 // nulls == nullptr legitimately means "no nulls"; values == nullptr with
 // count > 0 is a contract violation and becomes a defined no-op instead of
@@ -948,7 +1068,7 @@ TEST(DataChunkTest, NullableSimdSelectionMatchesScalarAcrossNullRatios) {
   }
 }
 
-TEST(DataChunkTest, FusedFilterProjectMatchesUnfusedOnWideInput) {
+TEST(DataChunkTest, CompiledChainMatchesSeparateOperatorsOnWideInput) {
   std::vector<Column> cols;
   cols.emplace_back("k", ValueType::kInt64);
   for (int c = 1; c <= 14; ++c) {
@@ -990,9 +1110,9 @@ TEST(DataChunkTest, FusedFilterProjectMatchesUnfusedOnWideInput) {
 
     FilterOp filter_op(pred, wide_schema);
     ProjectOp project_op(proj_exprs, wide_schema);
-    FusedFilterProjectOp fused_op(pred, proj_exprs, proj_cols, wide_schema,
-                                  narrow_schema);
-
+    std::vector<std::shared_ptr<PipelineOperator>> chain{
+        std::make_shared<FilterOp>(pred, wide_schema),
+        std::make_shared<ProjectOp>(proj_exprs, wide_schema)};
     DataChunk mid;
     DataChunk unfused_out;
     DataChunk fused_out;
@@ -1008,13 +1128,15 @@ TEST(DataChunkTest, FusedFilterProjectMatchesUnfusedOnWideInput) {
     }
     const auto t1 = std::chrono::steady_clock::now();
     for (int it = 0; it < kIters; ++it) {
-      ASSERT_EQ(fused_op.Process(nullptr, input, &fused_out, &exhausted),
-                Status::kSuccess);
+      fused_out = input;
+      ASSERT_EQ(
+          ApplyOperatorChain(nullptr, chain, &fused_out, &mid, &exhausted),
+          Status::kSuccess);
     }
     const auto t2 = std::chrono::steady_clock::now();
 
     ASSERT_EQ(fused_out.Size(), unfused_out.Size()) << "sel_pct=" << sel_pct;
-    ASSERT_EQ(fused_out.ColumnCount(), 2U);
+    if (!fused_out.Empty()) ASSERT_EQ(fused_out.ColumnCount(), 2U);
     for (size_t r = 0; r < fused_out.Size(); ++r) {
       EXPECT_EQ(fused_out.RowAt(r), unfused_out.RowAt(r));
     }

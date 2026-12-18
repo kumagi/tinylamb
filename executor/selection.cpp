@@ -3,6 +3,7 @@
 #include "selection.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -301,7 +302,7 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
                                    std::span<const size_t> projected_cols,
                                    bool use_projection,
                                    DataChunk* destination) {
-  auto gather_matching = [&](const uint32_t* indices, size_t count) {
+  SelectRows(input, [&](const uint32_t* indices, size_t count) {
     const size_t n_dst =
         use_projection
             ? std::min(destination->ColumnCount(), projected_cols.size())
@@ -319,7 +320,23 @@ void Selection::AppendSelectedImpl(const DataChunk& input,
     } else {
       destination->AppendGather(input, indices, count);
     }
-  };
+  });
+}
+
+Status Selection::SelectInPlace(DataChunk* input) {
+  assert(!input->HasSelection());
+  std::span<const uint32_t> rows;
+  SelectRows(*input, [&](const uint32_t* indices, size_t count) {
+    rows = {indices, count};
+  });
+  RETURN_IF_FAIL(GetStatus());
+  rows_selected_ += rows.size();
+  if (rows.size() != input->Size()) input->SetSelection(rows);
+  return Status::kSuccess;
+}
+
+template <typename Emit>
+void Selection::SelectRows(const DataChunk& input, Emit&& gather_matching) {
   if (!BatchMayMatch(exp_, schema_, input)) {
     ++skipped_batches_;
     return;

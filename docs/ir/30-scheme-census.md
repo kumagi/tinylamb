@@ -28,7 +28,7 @@
     - `R <型 I|D|S> <方式> <行数> <元のバイト数> <符号化後のバイト数> <再選択か> <内側の方式 1> <内側の方式 2>`: PAX の各領域（1,024 行の行グループ × 列）ごと。「再選択か」が 0 の行は、列ごとのヒント（直前の方式）の使い回し。
     - `C <列番号> <型> <TLCS 符号化> <行数> <元のバイト数> <符号化後のバイト数>`: TLCS の各列ブロックごと。
   - `tinylamb_tpcds_compare` の `--compact-all` は、表ごとに `T <表名>` の行を挟む。
-  - 集計は `scripts/pax_census_report.py`、Public BI の変換は `scripts/mlb11_to_dataset.py`（どちらも同じブランチ）。
+  - 集計は `git show 9304dc56:scripts/pax_census_report.py`、Public BI の変換は `git show 9304dc56:scripts/mlb11_to_dataset.py`（どちらも同じブランチ）。
 - 手順:
 
 ```sh

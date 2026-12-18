@@ -607,6 +607,8 @@ tinylamb_add_layer(tinylamb_expression
         expression/zone_map.cpp
 
         expression/bytecode.cpp
+        expression/state_ir.cpp
+        expression/exact_sum.cpp
         expression/jit.cpp
         expression/column_value.cpp
         expression/expression.cpp
@@ -650,6 +652,9 @@ tinylamb_add_layer(tinylamb_executor
         executor/values.cpp
         executor/unnest.cpp
         executor/relational_factory.cpp
+        executor/detail/high_program.cpp
+        executor/high_access.cpp
+        executor/high_ir.cpp
         executor/pipeline_lowering.cpp
         executor/detail/relation.cpp
         executor/detail/relational_sort_limit.cpp
@@ -1438,6 +1443,7 @@ add_simple_test(query/query_test_part1.cpp
         query/query_test_part2.cpp
         query/query_test_part3.cpp)
 add_simple_test(query/date_array_and_compare_test.cpp)
+add_simple_test(query/nested_column_type_test.cpp)
 add_simple_test(query/late_materialization_sql_test.cpp)
 add_simple_test(query/sql_clustered_order_test.cpp)
 add_simple_test(query/sql_collation_test.cpp)
@@ -1586,6 +1592,7 @@ if(TARGET tinylamb::flock)
     add_simple_test(cloud/flock/flock_cpp_test.cpp LIBS tinylamb::flock)
 endif()
 add_simple_test(executor/detail/ooc/ooc_primitives_test.cpp)
+add_simple_test(executor/high_ir_test.cpp)
 add_simple_test(executor/detail/pipeline/pipeline_p3a_test.cpp
         SOURCES executor/detail/pipeline/pipeline_p3a_test_part2.cpp)
 add_simple_test(executor/detail/pipeline/pipeline_p3b_test.cpp

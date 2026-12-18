@@ -75,7 +75,7 @@ void UpdateZoneMapFrom(const ColumnVector& column, size_t index,
       if (column.ColumnCollation() != Collation::kNone) {
         zone_map->Add(column.ValueAt(index));
       } else {
-        zone_map->AddString(column.StringData()[index]);
+        zone_map->AddString(column.StringViewAt(index));
       }
       break;
     case VT::kBytes:
@@ -97,6 +97,11 @@ template <typename IdxFn>
 void UpdateZoneMapIndexed(const ColumnVector& column, size_t count,
                           ZoneMap* zone_map, IdxFn&& index_at) {
   if (count == 0) {
+    return;
+  }
+  if (column.IsConstant()) {
+    const Value v = column.ValueAt(0);
+    for (size_t i = 0; i < count; ++i) zone_map->Add(v);
     return;
   }
   const VT t = column.Type();
@@ -198,15 +203,9 @@ inline void AccumulateBitOp(BitAggKind op, uint64_t* acc, uint64_t bits) {
 
 template <typename Fn>
 void ForEachSelected(size_t size, const SelectionVector* sel, Fn&& step) {
-  if (sel == nullptr) {
-    for (size_t i = 0; i < size; ++i) {
-      step(i);
-    }
-    return;
-  }
-  for (size_t i = 0; i < sel->Size(); ++i) {
-    step((*sel)[i]);
-  }
+  const RowMapping rows = sel ? sel->Rows() : RowMapping{};
+  const size_t count = sel ? sel->Size() : size;
+  for (size_t i = 0; i < count; ++i) step(rows[i]);
 }
 
 Value AggregateBitHeterogeneous(const ColumnVector& col,
@@ -622,12 +621,15 @@ void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
   if (is_constant_) {
     MaterializeConstant();
   }
-  if (!dict_materialized_) {
-    MaterializeDictStrings();
-  }
-  if (!source.dict_materialized_) {
+  // One codebook can span multiple runs, including a permuted selection.
+  // A different dictionary or a flat append ends the encoded run.
+  const bool keep_codes =
+      &source != this && source.HasDictCodes() && !heterogeneous_ &&
+      (type_ == ValueType::kVarChar || type_ == ValueType::kNull) &&
+      (size_ == 0 || (HasDictCodes() && dict_entries_ == source.dict_entries_));
+  if (!keep_codes && !dict_materialized_) MaterializeDictStrings();
+  if (!keep_codes && !source.dict_materialized_)
     source.MaterializeDictStrings();
-  }
   if (&source == this || source.IsHeterogeneous() || heterogeneous_) {
     for (size_t i = 0; i < count; ++i) {
       Append(source.ValueAt(index_at(i)));
@@ -679,6 +681,16 @@ void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
         }
       }
     }
+  }
+  if (keep_codes) {
+    dict_entries_ = source.dict_entries_;
+    dict_materialized_ = false;
+    strings_materialized_ = false;
+    dict_codes_.resize(size_);
+    for (size_t i = 0; i < count; ++i)
+      dict_codes_[old_size + i] = source.dict_codes_[index_at(i)];
+    ObserveSourceCollation(source);
+    return;
   }
   const auto begin_off = static_cast<ptrdiff_t>(offset);
   const auto end_off = static_cast<ptrdiff_t>(offset + count);
@@ -890,22 +902,27 @@ void ColumnVector::AppendIntBatch(ValueType type, bool is_unsigned,
   ResizeBitmapForAppend(count);
   ReserveGeometric(integers_, count);
   size_t null_cnt = 0, non_null = 0;
-  int64_t mn = 0, mx = 0;
+  int64_t mn = std::numeric_limits<int64_t>::max();
+  int64_t mx = std::numeric_limits<int64_t>::min();
   AppendTypedBatchValues(old_size, null_bitmap_, integers_, values, nulls,
                          count, int64_t{0}, &null_cnt,
                          [&](const int64_t* p, size_t n) {
-                           if (zone_map == nullptr) {
+                           if (!zone_map) return;
+                           if (want_unsigned) {
+                             for (size_t i = 0; i < n; ++i)
+                               zone_map->Add(Value(p[i]).WithUnsigned());
                              return;
                            }
+                           // Reduce each contiguous run in registers. Publish
+                           // its bounds once.
+                           auto lo = mn, hi = mx;
                            for (size_t i = 0; i < n; ++i) {
-                             if (want_unsigned) {
-                               zone_map->Add(Value(p[i]).WithUnsigned());
-                             } else {
-                               mn = (non_null == 0) ? p[i] : std::min(mn, p[i]);
-                               mx = (non_null == 0) ? p[i] : std::max(mx, p[i]);
-                               ++non_null;
-                             }
+                             lo = std::min(lo, p[i]);
+                             hi = std::max(hi, p[i]);
                            }
+                           mn = lo;
+                           mx = hi;
+                           non_null += n;
                          });
   if (zone_map != nullptr) {
     zone_map->AddNulls(null_cnt);
@@ -1298,7 +1315,7 @@ UnifiedVectorFormat ColumnVector::ToUnifiedFormat(
   uvf.type = type_;
   uvf.is_unsigned = unsigned_;
   if (chunk != nullptr && chunk->HasSelection()) {
-    uvf.sel = chunk->Selection().data();
+    uvf.rows = chunk->Rows();
   }
   if (is_constant_) {
     uvf.format = VectorFormat::kConstant;
@@ -1349,6 +1366,7 @@ void ColumnVector::Reset() {
   strings_.clear();
   strings_materialized_ = true;
   dict_codes_.clear();
+  dict_entries_.reset();
   dict_materialized_ = true;
   nested_.clear();
 }
@@ -1524,6 +1542,7 @@ void DataChunk::InitializeImpl(size_t n, TypeFn&& type_at,
     }
     for (ColumnVector& c : pool) {
       if (spare_columns_.size() < 16) {
+        c.Reset();
         spare_columns_.push_back(std::move(c));
       }
     }
@@ -1991,6 +2010,11 @@ void DataChunk::AppendGatherColsPhysical(const DataChunk& source,
   if (!runs.empty() && runs.size() * 4 <= count) {
     for (size_t dst_c = 0; dst_c < dst_cols; ++dst_c) {
       const ColumnVector& column = source.ColumnAt(src_col_at(dst_c));
+      if (column.IsConstant()) {
+        columns_[dst_c].AppendGatherFrom(column, selection, count);
+        UpdateZoneMapGather(column, selection, count, &zone_maps_[dst_c]);
+        continue;
+      }
       columns_[dst_c].ReserveAdditional(count);
       for (const auto [start, len] : runs) {
         columns_[dst_c].AppendSlice(column, start, len);
@@ -2024,28 +2048,31 @@ void DataChunk::AppendGatherPhysical(const DataChunk& source,
 }
 
 void DataChunk::AppendJoinedGather(const DataChunk& left,
-                                   const uint32_t* left_sel,
-                                   const DataChunk& right,
-                                   const uint32_t* right_sel, size_t count,
+                                   const DataChunk& right, JoinMatches matches,
                                    bool position_from_left,
-                                   bool update_zone_maps) {
+                                   bool update_zone_maps,
+                                   std::span<const size_t> output_columns) {
+  const size_t count = matches.left.size();
+  CHECK_MSG(count == matches.right.size(), "unpaired join matches");
   if (has_selection_) {
     MaterializeSelection();
   }
   if (count == 0) {
     return;
   }
-  CHECK_MSG(!left.has_selection_,
-            "AppendJoinedGather requires materialized source chunks");
-  CHECK_MSG(!right.has_selection_,
-            "AppendJoinedGather requires materialized source chunks");
   const size_t ln = left.ColumnCount();
   const size_t rn = right.ColumnCount();
-  const size_t total_cols = ln + rn;
+  const size_t total_cols =
+      output_columns.empty() ? ln + rn : output_columns.size();
+  auto source_slot = [&](size_t i) {
+    return output_columns.empty() ? i : output_columns[i];
+  };
   const bool rebound =
       (size_ == 0 && (columns_.empty() || rebind_on_first_row_));
   auto col_at = [&](size_t i) -> const ColumnVector& {
-    return i < ln ? left.ColumnAt(i) : right.ColumnAt(i - ln);
+    const size_t src = source_slot(i);
+    CHECK_MSG(src < ln + rn, "joined gather slot out of range");
+    return src < ln ? left.ColumnAt(src) : right.ColumnAt(src - ln);
   };
   EnsureColumnsLayout(
       total_cols, [&](size_t i) { return col_at(i).Type(); },
@@ -2061,37 +2088,42 @@ void DataChunk::AppendJoinedGather(const DataChunk& left,
     const ValueType t = col.Type();
     return t == ValueType::kInt64 || t == ValueType::kDate;
   };
-  for (size_t i = 0; i < ln; ++i) {
-    const ColumnVector& col = left.ColumnAt(i);
-    columns_[i].AppendGatherFrom(col, left_sel, count);
-    if (should_update_zm(col)) {
-      UpdateZoneMapGather(col, left_sel, count, &zone_maps_[i]);
-    }
-  }
-  for (size_t i = 0; i < rn; ++i) {
-    const ColumnVector& col = right.ColumnAt(i);
-    columns_[ln + i].AppendGatherFrom(col, right_sel, count);
-    if (should_update_zm(col)) {
-      UpdateZoneMapGather(col, right_sel, count, &zone_maps_[ln + i]);
-    }
-  }
-  AppendPositionsGather(position_from_left ? left : right,
-                        position_from_left ? left_sel : right_sel, count);
+  WithPhysicalSelection(
+      left, matches.left.data(), count, [&](const uint32_t* left_sel) {
+        WithPhysicalSelection(
+            right, matches.right.data(), count, [&](const uint32_t* right_sel) {
+              for (size_t i = 0; i < total_cols; ++i) {
+                const ColumnVector& col = col_at(i);
+                const auto* selection =
+                    source_slot(i) < ln ? left_sel : right_sel;
+                columns_[i].AppendGatherFrom(col, selection, count);
+                if (should_update_zm(col))
+                  UpdateZoneMapGather(col, selection, count, &zone_maps_[i]);
+              }
+              AppendPositionsGather(position_from_left ? left : right,
+                                    position_from_left ? left_sel : right_sel,
+                                    count);
+            });
+      });
   size_ += count;
 }
 
 void DataChunk::AppendChunk(const DataChunk& source) {
-  if (has_selection_) {
-    MaterializeSelection();
-  }
-  const size_t count = source.Size();
+  AppendSlice(source, 0, source.Size());
+}
+
+void DataChunk::AppendSlice(const DataChunk& source, size_t offset,
+                            size_t count) {
+  CHECK_MSG(offset <= source.Size() && count <= source.Size() - offset,
+            "DataChunk slice outside source");
+  if (has_selection_) MaterializeSelection();
   if (count == 0) {
     return;
   }
   if (source.has_selection_) {
     const bool will_rebind =
         (size_ == 0 && (columns_.empty() || rebind_on_first_row_));
-    AppendGatherPhysical(source, source.selection_.data(), count);
+    AppendGatherPhysical(source, source.selection_.data() + offset, count);
     if (will_rebind && column_names_ != source.column_names_) {
       column_names_ = source.column_names_;
     }
@@ -2108,14 +2140,14 @@ void DataChunk::AppendChunk(const DataChunk& source) {
   }
   for (size_t c = 0; c < columns_.size(); ++c) {
     const ColumnVector& column = source.ColumnAt(c);
-    columns_[c].AppendSlice(column, 0, count);
-    if (source.ZoneMapAt(c).Initialized()) {
+    columns_[c].AppendSlice(column, offset, count);
+    if (count == source.Size() && source.ZoneMapAt(c).Initialized()) {
       zone_maps_[c].Merge(source.ZoneMapAt(c));
     } else {
-      UpdateZoneMapRange(column, 0, count, &zone_maps_[c]);
+      UpdateZoneMapRange(column, offset, count, &zone_maps_[c]);
     }
   }
-  AppendPositionsSlice(source, 0, count);
+  AppendPositionsSlice(source, offset, count);
   size_ += count;
 }
 
@@ -2217,6 +2249,7 @@ void DataChunk::ProjectColumnsInPlace(std::span<const size_t> projected_cols) {
   for (size_t s = 0; s < src_count; ++s) {
     if (moved_to[s] == std::numeric_limits<size_t>::max() &&
         spare_columns_.size() < 16) {
+      columns_[s].Reset();
       spare_columns_.push_back(std::move(columns_[s]));
     }
   }
@@ -2262,8 +2295,9 @@ Value ColumnVector::AggregateLogical(bool is_and,
     }
   } else {
     const size_t count = (sel == nullptr) ? size_ : sel->Size();
+    const RowMapping rows = sel ? sel->Rows() : RowMapping{};
     for (size_t i = 0; i < count; ++i) {
-      const size_t idx = (sel == nullptr) ? i : (*sel)[i];
+      const size_t idx = rows[i];
       if (idx < size_ && !IsNull(idx)) {
         has_non_null = true;
         const bool truthy = ValueAt(idx).Truthy();

@@ -34,7 +34,9 @@
 #include "common/platform/process.hpp"
 #include "common/value_type.hpp"
 #include "expression/bytecode.hpp"
+#include "expression/control_ir.hpp"
 #include "expression/data_chunk.hpp"
+#include "expression/exact_sum.hpp"
 #include "expression/jit_runtime.hpp"
 #include "type/date.hpp"
 #include "type/schema.hpp"
@@ -434,7 +436,6 @@ struct JitInt64Kernels::Impl {
 #endif
   FilterFn filter{nullptr};
   ProjectionFn projection{nullptr};
-  FilterHashProbeFn filter_hash_probe{nullptr};
   ProjectionCheckedFn projection_checked{nullptr};
   double compile_ms{0};
 };
@@ -554,78 +555,6 @@ OptK CompileProjT(uint8_t kind, const char* sym, bool checked) {
     RetV(u);
   });
 }
-void BuildFilterHashProbe(IrUnit& u, llvm::CmpInst::Predicate pred) {
-  auto* fn = u.CreateFn(
-      u.i64,
-      {u.ptr, u.ptr, u.i64, u.i64, u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr},
-      "tinylamb_filter_hash_probe");
-  Val *flt = fn->getArg(0), *keys = fn->getArg(1), *cnt = fn->getArg(2),
-      *cst = fn->getArg(3), *heads = fn->getArg(4), *skeys = fn->getArg(5),
-      *mask = fn->getArg(6), *cur = fn->getArg(7), *orow = fn->getArg(8),
-      *acc = fn->getArg(9), *z = u.I64(0), *one = u.I64(1), *w8 = u.I64(8),
-      *empty = u.I64(UINT64_MAX);
-  auto *entry = u.Entry(fn), *loop = u.BB(fn, "ml"), *rf = u.BB(fn, "rf"),
-       *tw = u.BB(fn, "tw"), *cv = u.BB(fn, "cv"), *ct = u.BB(fn, "ct"),
-       *hk = u.BB(fn, "hk"), *sl = u.BB(fn, "sl"), *tk = u.BB(fn, "tk"),
-       *coll = u.BB(fn, "co"), *done = u.BB(fn, "dn");
-  Val* packed = u.Load(u.i64, cur);
-  Val *init_end = u.LShr(packed, w8), *init_pend = u.And(packed, u.I64(255));
-  Br(u, loop);
-  SetIP(u, loop);
-  auto *bend = u.b.CreatePHI(u.i64, 4), *pend = u.b.CreatePHI(u.i64, 4),
-       *kept = u.b.CreatePHI(u.i64, 4);
-  auto inc = [&](Val* e, Val* p, Val* k, BB* from) {
-    bend->addIncoming(e, from);
-    pend->addIncoming(p, from);
-    kept->addIncoming(k, from);
-  };
-  inc(init_end, init_pend, z, entry);
-  CBr(u, u.Ne(pend, z), hk, rf);
-  SetIP(u, rf);
-  CBr(u, u.Ult(bend, cnt), tw, done);
-  SetIP(u, tw);
-  CBr(u, u.b.CreateICmpUGE(u.Sub(cnt, bend), w8), cv, ct);
-  SetIP(u, cv);
-  auto icmp = [&](auto p, Val* a, Val* b) { return u.b.CreateICmp(p, a, b); };
-  auto* v8 = llvm::FixedVectorType::get(u.i64, 8);
-  Val* pv = icmp(pred, u.Load(v8, Gep(u, u.i64, flt, bend), 8),
-                 u.b.CreateVectorSplat(8, cst));
-  inc(u.Add(bend, w8), u.Z64(u.b.CreateBitCast(pv, u.i8)), kept, cv);
-  Br(u, loop);
-  SetIP(u, ct);
-  Val* s_ok = icmp(pred, u.LoadAt(u.i64, flt, bend), cst);
-  inc(u.Add(bend, one), u.Sel(s_ok, u.I64(128), z), kept, ct);
-  Br(u, loop);
-  SetIP(u, hk);
-  Val *row = u.Sub(bend, u.Sub(w8, u.Cttz(pend))),
-      *rem = u.And(pend, u.Sub(pend, one)), *nkept = u.Add(kept, one),
-      *key = u.LoadAt(u.i64, keys, row);
-  Val* h = u.Mul(key, u.I64(kJoinHashMultiplier1));
-  h = u.Mul(u.Xor(h, u.LShr(h, u.I64(kJoinHashShift1))),
-            u.I64(kJoinHashMultiplier2));
-  h = u.Xor(h, u.LShr(h, u.I64(kJoinHashShift2)));
-  Val* init_slot = u.And(h, mask);
-  Br(u, sl);
-  SetIP(u, sl);
-  auto* slot = u.b.CreatePHI(u.i64, 2);
-  slot->addIncoming(init_slot, hk);
-  Val* head = u.LoadAt(u.i64, heads, slot);
-  inc(bend, rem, nkept, sl);
-  CBr(u, u.Eq(head, empty), loop, tk);
-  SetIP(u, tk);
-  CBr(u, u.Eq(u.LoadAt(u.i64, skeys, slot), key), done, coll);
-  SetIP(u, coll);
-  slot->addIncoming(u.And(u.Add(slot, one), mask), coll);
-  Br(u, sl);
-  SetIP(u, done);
-  auto p2 = [&](Val* a, Val* b) { return u.Phi2(u.i64, a, rf, b, tk); };
-  Val *d_rem = p2(z, rem), *d_row = p2(cnt, row), *d_kept = p2(kept, nkept),
-      *d_head = p2(empty, head);
-  u.Store(u.Or(u.Shl(bend, w8), d_rem), cur);
-  u.Store(d_row, orow);
-  u.Store(d_kept, acc);
-  Ret(u, d_head);
-}
 }  // namespace
 #endif
 JitInt64Kernels::JitInt64Kernels(shared_ptr<Impl> impl)
@@ -644,7 +573,6 @@ bool JitInt64Kernels::Available() noexcept {
 #ifndef TINYLAMB_HAS_LLVM
 OptK JitInt64Kernels::CompileFilter(BO) { return std::nullopt; }
 OptK JitInt64Kernels::CompileProjection() { return std::nullopt; }
-OptK JitInt64Kernels::CompileFilterHashProbe(BO) { return std::nullopt; }
 OptK JitInt64Kernels::CompileProjectionChecked() { return std::nullopt; }
 #else
 OptK JitInt64Kernels::CompileFilter(BO op) {
@@ -676,19 +604,7 @@ OptK JitInt64Kernels::CompileProjectionChecked() {
   return CompileProjT<&Impl::projection_checked>(6, "tinylamb_project_checked",
                                                  true);
 }
-// Lean model: TinylambOpt.FilterHashProbe.
-OptK JitInt64Kernels::CompileFilterHashProbe(BO op) {
-  const auto pred = CmpPred(op);
-  if (sizeof(size_t) != sizeof(uint64_t) ||
-      std::endian::native != std::endian::little || !pred) {
-    return std::nullopt;
-  }
-  return CompileInt64Kernel(
-      KKey(5, static_cast<uint8_t>(op)), "tinylamb_filter_hash_probe",
-      &Impl::filter_hash_probe,
-      [pr = *pred](IrUnit& u) { BuildFilterHashProbe(u, pr); },
-      "filter_hash_probe");
-}
+
 #endif  // TINYLAMB_HAS_LLVM
 TINYLAMB_JIT_CALL_BOUNDARY
 void JitInt64Kernels::Filter(const int64_t* input, uint8_t* output,
@@ -704,16 +620,7 @@ void JitInt64Kernels::Project(const int64_t* input, int64_t* output,
   impl_->projection(input, output, U64(count), multiplier, addend);
 }
 TINYLAMB_JIT_CALL_BOUNDARY
-size_t JitInt64Kernels::FilterHashProbe(const int64_t* filter,
-                                        const int64_t* keys, size_t count,
-                                        int64_t constant, const size_t* heads,
-                                        const int64_t* slot_keys,
-                                        size_t slot_mask, uint64_t* cursor,
-                                        size_t* row, size_t* accepted) const {
-  CHECK_MSG(impl_ && impl_->filter_hash_probe, "not a fused hash probe kernel");
-  return impl_->filter_hash_probe(filter, keys, count, constant, heads,
-                                  slot_keys, slot_mask, cursor, row, accepted);
-}
+
 TINYLAMB_JIT_CALL_BOUNDARY
 void JitInt64Kernels::ProjectChecked(const int64_t* input, int64_t* output,
                                      size_t count, int64_t multiplier,
@@ -740,7 +647,23 @@ struct DictVarcharPred {
   BO op{BO::kEquals};
   string pattern;
 };
+// Values and activation masks share a topologically ordered ID space. An
+// instruction refers back to its validated opcode for types and literal slots,
+// never to a bound value (compiled programs may be rebound).
+struct LowProgram {
+  using Id = uint32_t;
+  enum class Kind : uint8_t { Entry, Eval, Taken, Fall, Union, Select, Truth };
+  struct Inst {
+    Kind kind;
+    Id pc, mask, lhs, rhs;
+    bool live;
+  };
+  vector<Inst> code;
+  Id result{};
+};
+
 struct ValidatedProgram {
+  LowProgram low;
   static constexpr size_t kUnreached = std::numeric_limits<size_t>::max();
   vector<BytecodeInstruction> instructions;
   vector<Value> constants;
@@ -895,6 +818,7 @@ bool IsSupportedDictVarcharBinary(BO op) noexcept {
 }
 // Static Bytecode DAG & Stack-Depth Verifier (`ValidStackDepths`,
 // `stepInst_forward` in `lean/TinylambOpt/BranchlessJitCodegen.lean`).
+LowProgram LowerToLowProgram(const ValidatedProgram& spec);
 optional<ValidatedProgram> ValidateForBranchlessJit(
     const BytecodeProgram& program, const Schema& schema,
     span<const EncSpec> schema_encs, bool allow_dict_varchar = false) {
@@ -1084,7 +1008,9 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
         ok = prop(pc + 1, cur);
       }
     } else if (op == kCast && in.operand < out.casts.size() &&
-               out.casts[in.operand].target_value_type == ValueType::kDouble) {
+               out.casts[in.operand].target_value_type == ValueType::kDouble &&
+               (out.casts[in.operand].target_type_name == "FLOAT64" ||
+                out.casts[in.operand].target_type_name == "DOUBLE")) {
       out.has_double_ops = true;
       if (!live) {
         ok = true;
@@ -1104,8 +1030,16 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
       if (op_ok) {
         if (!live) {
           ok = true;
-        } else if (d >= 2 && is_int_or_date(cur[d - 2].kind) &&
-                   is_int_or_date(cur[d - 1].kind)) {
+        } else if (d >= 2) {
+          // INT64 and DATE share a machine word, but SQL does not permit
+          // their implicit interchange. Keep invalid operations observable.
+          const auto expected =
+              op == kBinaryDate ? SlotKind::kDate : SlotKind::kInt;
+          if ((cur[d - 2].kind != expected &&
+               cur[d - 2].kind != SlotKind::kNull) ||
+              (cur[d - 1].kind != expected &&
+               cur[d - 1].kind != SlotKind::kNull))
+            return std::nullopt;
           cur.pop_back();
           cur.back() = {SlotKind::kInt, 0};
           ok = prop(pc + 1, cur);
@@ -1236,6 +1170,7 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
   k.push_back(';');
   AppendProgramInstructionsKey(out, {}, out.use_const_pool ? &out : nullptr,
                                &k);
+  out.low = LowerToLowProgram(out);
   return out;
 }
 #endif  // TINYLAMB_HAS_LLVM
@@ -1247,6 +1182,84 @@ void ApplyStackMove(Op op, uint32_t operand, vector<T>& stk) {
     stk.push_back(stk[stk.size() - 1 - operand]);
   }
 }
+#ifdef TINYLAMB_HAS_LLVM
+// Translate the VM stack to SSA once for all LLVM kernel variants. Only
+// branches copy a stack. A merge selects whole nullable values under a mask.
+LowProgram LowerToLowProgram(const ValidatedProgram& spec) {
+  using enum Op;
+  using Id = LowProgram::Id;
+  using K = LowProgram::Kind;
+  struct State {
+    Id mask;
+    vector<Id> stack;
+  };
+  LowProgram out;
+  const size_t n = spec.instructions.size();
+  out.code.reserve(n + 1);
+  vector<optional<State>> pending(n + 1);
+  for (size_t pc = 0; pc <= n; ++pc) {
+    auto emit = [&](K kind, Id mask = 0, Id lhs = 0, Id rhs = 0,
+                    bool effect = false) {
+      const auto id = static_cast<Id>(out.code.size());
+      out.code.push_back({kind, static_cast<Id>(pc), mask, lhs, rhs, effect});
+      return id;
+    };
+    if (pc == 0) pending[0] = State{emit(K::Entry), {}};
+    if (!pending[pc]) continue;
+    auto [mask, stack] = std::move(*pending[pc]);
+    if (pc == n) {
+      out.result = stack.back();
+      break;
+    }
+    auto send = [&](size_t target, Id guard, vector<Id> values) {
+      auto& dst = pending[target];
+      if (!dst) {
+        dst = State{guard, std::move(values)};
+        return;
+      }
+      for (size_t i = 0; i < values.size(); ++i) {
+        auto& prev = dst->stack[i];
+        if (values[i] != prev) prev = emit(K::Select, guard, values[i], prev);
+      }
+      dst->mask = emit(K::Union, 0, guard, dst->mask);
+    };
+    const auto& in = spec.instructions[pc];
+    const Op op = in.opcode;
+    if (op == kJump) {
+      send(pc + in.jump_target, mask, std::move(stack));
+      continue;
+    }
+    if (op == kJumpIfFalse || op == kJumpIfTrue || op == kJumpIfNotNull) {
+      auto taken = stack;
+      const Id cond = emit(K::Taken, mask, stack.back(), 0,
+                           op != kJumpIfNotNull && in.operand != 0);
+      if (op != kJumpIfNotNull) taken.back() = emit(K::Truth);
+      send(pc + in.jump_target, cond, std::move(taken));
+      mask = emit(K::Fall, mask, cond);
+    } else if (op == kPop || op == kDup) {
+      ApplyStackMove(op, in.operand, stack);
+    } else if (op == kLoadColumn || op == kLoadConstant) {
+      stack.push_back(emit(K::Eval));
+    } else {
+      Id rhs = 0;
+      if (op == kBinaryVarchar || op == kBinaryInt64 || op == kBinaryDouble ||
+          op == kBinaryDate) {
+        rhs = stack.back();
+        stack.pop_back();
+      }
+      // Retain computations even when popped if they could raise SQL errors.
+      stack.back() = emit(K::Eval, mask, stack.back(), rhs, true);
+    }
+    send(pc + 1, mask, std::move(stack));
+  }
+  out.code[out.result].live = true;
+  for (auto it = out.code.rbegin(); it != out.code.rend(); ++it) {
+    if (!it->live) continue;
+    for (auto id : {it->mask, it->lhs, it->rhs}) out.code[id].live = true;
+  }
+  return out;
+}
+#endif
 pair<int64_t, uint64_t> ResolveInRangeSpec(const ValidatedProgram& spec,
                                            size_t pc,
                                            span<const int64_t> bound) {
@@ -1453,6 +1466,9 @@ struct JitBranchlessProgram::Impl {
   }
 #ifdef TINYLAMB_HAS_LLVM
   alignas(64) array<std::mutex, 8> variant_mu_;
+  // A new binding can retry after memory pressure has subsided. Batches of
+  // an existing binding must not run the optimizer again after rejection.
+  std::atomic<uint8_t> unavailable_{0};
 #endif
   std::atomic<uint64_t> compile_ns_{0};
   std::atomic<size_t> compiled_variants_{0}, charged_bytes_{4096};
@@ -1481,11 +1497,6 @@ struct SsaLane {
   SsaLane() = default;
   SsaLane(Val* b, Val* n, bool dbl = false) noexcept
       : bits(b), is_null(n), is_double(dbl) {}
-};
-struct SsaCutEdge {
-  size_t target{0};
-  Val* cond{nullptr};
-  vector<SsaLane> stk;
 };
 struct StageInputArgs {
   array<vector<Val*>, 4> slots;  // 0:data, 1:null, 2:dict, 3:scalar
@@ -1894,164 +1905,104 @@ SsaLane EmitExtractDatePartSsa(IrUnit& u, uint16_t part, const SsaLane& c,
   }
   return {res, c.is_null, false};
 }
-void MergeSsaEdges(IrUnit& u, vector<SsaCutEdge>& edges, size_t pc,
-                   size_t def_d, const SsaLane& kNull, Val** out_act,
-                   vector<SsaLane>* out_stk) {
-  Val* act = BFalse(u);
-  vector<SsaLane> acc(def_d, kNull);
-  DrainEdgesForPc(edges, pc, [&](SsaCutEdge& e) {
-    if (e.cond == BFalse(u)) {
-      return;
-    }
-    if (act == BFalse(u)) {
-      act = e.cond;
-      acc = std::move(e.stk);
-      return;
-    }
-    act = u.Or(e.cond, act);
-    const size_t d = std::max(e.stk.size(), acc.size());
-    acc.resize(d, kNull);
-    for (size_t s = 0; s < d; ++s) {
-      const SsaLane t = s < e.stk.size() ? e.stk[s] : kNull, f = acc[s];
-      const bool merged_dbl = t.is_double || f.is_double;
-      Val* tb = t.bits;
-      Val* fb = f.bits;
-      if (merged_dbl && !t.is_double && t.is_null != BTrue(u)) {
-        tb = u.b.CreateBitCast(u.b.CreateSIToFP(tb, u.b.getDoubleTy()), u.i64);
-      }
-      if (merged_dbl && !f.is_double && f.is_null != BTrue(u)) {
-        fb = u.b.CreateBitCast(u.b.CreateSIToFP(fb, u.b.getDoubleTy()), u.i64);
-      }
-      acc[s] = {tb == fb ? tb : u.Sel(e.cond, tb, fb),
-                t.is_null == f.is_null ? t.is_null
-                                       : u.Sel(e.cond, t.is_null, f.is_null),
-                merged_dbl};
-    }
-  });
-  *out_act = act;
-  *out_stk = std::move(acc);
-}
-// Lowers a `ValidatedProgram` into straight-line branchless SSA.
-optional<pair<SsaLane, Val*>> EmitValidatedBytecodeExpr(
-    IrUnit& u, const ValidatedProgram& spec, span<const SsaLane> cols,
-    bool checked, span<Val* const> pool = {}) {
+// Emit a flat predicated program. Activation masks are i1, payload lanes
+// retain their exact i64 bit patterns and a separate validity bit.
+optional<pair<SsaLane, Val*>> EmitLowProgram(IrUnit& u,
+                                             const ValidatedProgram& spec,
+                                             span<const SsaLane> cols,
+                                             bool checked,
+                                             span<Val* const> pool = {}) {
   using enum Op;
+  using K = LowProgram::Kind;
   const span<Val* const> bp = spec.use_const_pool ? pool : span<Val* const>{};
-  Val *row_err = BFalse(u), *z = u.I64(0), *one = u.I64(1);
+  Val *row_err = BFalse(u), *z = u.I64(0);
   const SsaLane kNull{z, BTrue(u)};
-  const size_t n = spec.instructions.size();
-  vector<SsaCutEdge> edges{{.target = 0, .cond = BTrue(u), .stk = {}}};
-  edges.reserve(n);
-  // Lean: DemandSSA_All (IdenticalArms.Projection, IdenticalArms.ReuseBudget).
-  for (size_t pc = 0; pc < n; ++pc) {
-    const size_t depth = spec.depths[pc];
-    if (depth == ValidatedProgram::kUnreached) {
+  vector<SsaLane> lanes(spec.low.code.size(), kNull);
+  for (size_t i = 0; i < spec.low.code.size(); ++i) {
+    const auto& node = spec.low.code[i];
+    if (!node.live) continue;
+    auto& dst = lanes[i];
+    const auto& a = lanes[node.lhs];
+    const auto& b = lanes[node.rhs];
+    Val* act = lanes[node.mask].bits;
+    if (node.kind == K::Entry) {
+      dst.bits = BTrue(u);
       continue;
     }
-    Val* act = nullptr;
-    vector<SsaLane> stk;
-    MergeSsaEdges(u, edges, pc, depth, kNull, &act, &stk);
-    if (stk.size() != depth) {
-      return std::nullopt;
+    if (node.kind == K::Union || node.kind == K::Fall) {
+      dst.bits = node.kind == K::Union ? u.Or(a.bits, b.bits)
+                                       : u.And(act, u.Not(a.bits));
+      continue;
     }
+    if (node.kind == K::Select) {
+      const bool dbl = a.is_double || b.is_double;
+      auto bits = [&](const SsaLane& v) {
+        return dbl && !v.is_double && v.is_null != BTrue(u)
+                   ? u.b.CreateBitCast(
+                         u.b.CreateSIToFP(v.bits, u.b.getDoubleTy()), u.i64)
+                   : v.bits;
+      };
+      dst = {u.Sel(act, bits(a), bits(b)), u.Sel(act, a.is_null, b.is_null),
+             dbl};
+      continue;
+    }
+    const size_t pc = node.pc;
     const auto& in = spec.instructions[pc];
-    const Op op = in.opcode;
-    const size_t jt = pc + static_cast<size_t>(in.jump_target);
-    Val* lerr = BFalse(u);
-    auto push = [&](size_t tgt, Val* c, vector<SsaLane> ns) {
-      edges.push_back({tgt, c, std::move(ns)});
-    };
-    auto branch = [&](Val* dec, vector<SsaLane> taken) {
-      push(jt, u.And(act, dec), std::move(taken));
-      push(pc + 1, u.And(act, u.Not(dec)), std::move(stk));
-    };
-    if (op == kJump) {
-      push(jt, act, std::move(stk));
-      continue;
-    }
-    bool fall = true;
-    if (op == kLoadColumn) {
-      stk.push_back(spec.inst_dense_col[pc] < cols.size()
-                        ? cols[spec.inst_dense_col[pc]]
-                        : kNull);
+    const auto op = in.opcode;
+    Val* err = BFalse(u);
+    if (node.kind == K::Taken) {
+      Val* take = u.Not(a.is_null);
+      if (op != kJumpIfNotNull) {
+        if (in.operand != 0) err = EmitNonBool(u, a);
+        take =
+            u.And(take, op == kJumpIfTrue ? u.Ne(a.bits, z) : u.Eq(a.bits, z));
+      }
+      dst.bits = u.And(act, take);
+    } else if (node.kind == K::Truth) {
+      dst = {u.I64(op == kJumpIfTrue ? 1 : 0), BFalse(u)};
+    } else if (op == kLoadColumn || op == kBinaryVarchar) {
+      if (spec.inst_dense_col[pc] < cols.size())
+        dst = cols[spec.inst_dense_col[pc]];
     } else if (op == kLoadConstant) {
       const Value& c = spec.constants[in.operand];
-      if (c.IsNull() || c.type == ValueType::kVarChar) {
-        stk.push_back(kNull);
-      } else {
-        const bool is_dbl = (c.type == ValueType::kDouble);
-        const uint64_t raw =
-            is_dbl ? U64(std::bit_cast<int64_t>(c.value.double_value))
-                   : U64(c.type == ValueType::kDate ? c.DateDays()
-                                                    : c.value.int_value);
-        Val* v = !bp.empty() ? bp[spec.inst_const_slot[pc]] : u.I64(raw);
-        stk.push_back(SsaLane(v, BFalse(u), is_dbl));
+      if (!c.IsNull() && c.type != ValueType::kVarChar) {
+        const bool dbl = c.type == ValueType::kDouble;
+        const auto raw =
+            dbl ? U64(std::bit_cast<int64_t>(c.value.double_value))
+                : U64(c.type == ValueType::kDate ? c.DateDays()
+                                                 : c.value.int_value);
+        dst = {bp.empty() ? u.I64(raw) : bp[spec.inst_const_slot[pc]],
+               BFalse(u), dbl};
       }
-    } else if (op == kBinaryVarchar) {
-      stk.pop_back();
-      stk.back() = cols[spec.inst_dense_col[pc]];
     } else if (op == kExtractDatePart) {
-      stk.back() = EmitExtractDatePartSsa(u, in.operand, stk.back(), &lerr);
+      dst = EmitExtractDatePartSsa(u, in.operand, a, &err);
     } else if (op == kCast) {
-      SsaLane& c = stk.back();
-      Val* f = EmitLaneToF64(u, c);
-      c = {u.b.CreateBitCast(f, u.i64), c.is_null, true};
-    } else if (op == kPop || op == kDup) {
-      ApplyStackMove(op, in.operand, stk);
-    } else if (op == kJumpIfFalse || op == kJumpIfTrue) {
-      const SsaLane& top = stk.back();
-      if (in.operand != 0) {
-        lerr = EmitNonBool(u, top);
-      }
-      const bool is_t = op == kJumpIfTrue;
-      Val* tz = u.Ne(top.bits, z);
-      auto taken = stk;
-      taken.back() = {is_t ? one : z, BFalse(u), false};
-      branch(u.And(u.Not(top.is_null), is_t ? tz : u.Not(tz)),
-             std::move(taken));
-      fall = false;
-    } else if (op == kJumpIfNotNull) {
-      branch(u.Not(stk.back().is_null), stk);
-      fall = false;
+      dst = {u.b.CreateBitCast(EmitLaneToF64(u, a), u.i64), a.is_null, true};
     } else if (op == kAbs) {
-      SsaLane& c = stk.back();
-      Val* mask = u.b.CreateAShr(c.bits, 63);
-      if (checked) {
-        lerr = u.And(u.Not(c.is_null), u.Eq(c.bits, u.I64(U64(kI64Min))));
-      }
-      c.bits = u.Xor(u.Add(c.bits, mask), mask);
+      Val* mask = u.b.CreateAShr(a.bits, 63);
+      if (checked)
+        err = u.And(u.Not(a.is_null), u.Eq(a.bits, u.I64(U64(kI64Min))));
+      dst = {u.Xor(u.Add(a.bits, mask), mask), a.is_null, a.is_double};
     } else if (op == kUnaryInt64) {
-      stk.back() = EmitUnarySsa(u, in.unary, stk.back(), checked, &lerr);
+      dst = EmitUnarySsa(u, in.unary, a, checked, &err);
     } else if (op == kUnaryDouble) {
-      stk.back() = EmitUnaryDoubleSsa(u, in.unary, stk.back());
+      dst = EmitUnaryDoubleSsa(u, in.unary, a);
     } else if (op == kBinaryInt64 || op == kBinaryDate) {
-      const SsaLane r = stk.back();
-      stk.pop_back();
-      stk.back() = EmitBinarySsa(u, in.binary, stk.back(), r, checked, &lerr);
+      dst = EmitBinarySsa(u, in.binary, a, b, checked, &err);
     } else if (op == kBinaryDouble) {
-      const SsaLane r = stk.back();
-      stk.pop_back();
-      stk.back() = EmitBinaryDoubleSsa(u, in.binary, stk.back(), r, &lerr);
-    } else if (op == kInt64InRange) {
-      stk.back().bits = EmitBranchlessInRange(u, spec, pc, bp, stk.back().bits);
-    } else if (op == kDivInt64Const || op == kModInt64Const) {
-      stk.back().bits =
-          EmitBranchlessConstDivMod(u, spec, pc, bp, stk.back().bits);
+      dst = EmitBinaryDoubleSsa(u, in.binary, a, b, &err);
+    } else if (op == kInt64InRange || op == kDivInt64Const ||
+               op == kModInt64Const) {
+      dst = a;
+      dst.bits = op == kInt64InRange
+                     ? EmitBranchlessInRange(u, spec, pc, bp, a.bits)
+                     : EmitBranchlessConstDivMod(u, spec, pc, bp, a.bits);
     } else {
       return std::nullopt;
     }
-    if (fall) {
-      push(pc + 1, act, std::move(stk));
-    }
-    row_err = u.Or(row_err, u.And(act, lerr));
+    if (err != BFalse(u)) row_err = u.Or(row_err, u.And(act, err));
   }
-  Val* end_act = nullptr;
-  vector<SsaLane> end_stk;
-  MergeSsaEdges(u, edges, n, 1, kNull, &end_act, &end_stk);
-  if (end_stk.size() != 1) {
-    return std::nullopt;
-  }
-  return pair<SsaLane, Val*>{end_stk[0], row_err};
+  return pair<SsaLane, Val*>{lanes[spec.low.result], row_err};
 }
 // Emits an `internal noinline` inner loop with direct `NoAlias` output pointers
 // plus an external wrapper accepting a `CompiledColDesc` array.
@@ -2083,7 +2034,7 @@ bool EmitBranchlessKernelPair(IrUnit& u, const ValidatedProgram& spec,
                                          c, idx, &row_err);
       cols[c].is_double = (spec.col_is_double[c] != 0);
     }
-    auto er = EmitValidatedBytecodeExpr(u, spec, cols, checked, pre);
+    auto er = EmitLowProgram(u, spec, cols, checked, pre);
     if (!er) {
       ok = false;
       return vector<Val*>(inits.size(), BFalse(u));
@@ -2124,6 +2075,8 @@ void* JitBranchlessProgram::Impl::EnsureVariant(bool nullable_cols,
   if (void* c = variant_fns_[idx].load(std::memory_order_acquire)) {
     return c;
   }
+  const auto bit = static_cast<uint8_t>(1U << idx);
+  if (unavailable_.load(kRelaxed) & bit) return nullptr;
   static constexpr array<const char*, 8> kSyms{
       "tinylamb_bc_eval_nonnull_checked",
       "tinylamb_bc_eval_nullable_checked",
@@ -2140,17 +2093,22 @@ void* JitBranchlessProgram::Impl::EnsureVariant(bool nullable_cols,
     if (void* c = variant_fns_[idx].load(std::memory_order_acquire)) {
       return c;
     }
+    if (unavailable_.load(kRelaxed) & bit) return nullptr;
+    auto reject = [&]() -> void* {
+      unavailable_.fetch_or(bit, kRelaxed);
+      return nullptr;
+    };
     InitializeLlvm();
     const auto t0 = Clock::now();
     IrUnit u("tinylamb_branchless_bytecode");
     if (!EmitBranchlessKernelPair(u, spec, nullable_cols, eff, filter_only,
                                   kSyms[idx])) {
-      return nullptr;
+      return reject();
     }
     auto handle = u.Compile("tinylamb_branchless_bc");
     fn = handle ? handle->LookupRaw(kSyms[idx]) : nullptr;
     if (fn == nullptr) {
-      return nullptr;
+      return reject();
     }
     bytes = handle->ChargedBytes();
     variant_handles_[idx] = std::move(handle);
@@ -2186,7 +2144,12 @@ JitBranchlessProgram::JitBranchlessProgram(shared_ptr<Impl> impl,
                                            vector<int64_t> bound_consts)
     : impl_(std::move(impl)),
       referenced_columns_(std::move(referenced_columns)),
-      bound_consts_(std::move(bound_consts)) {}
+      bound_consts_(std::move(bound_consts)) {
+#ifdef TINYLAMB_HAS_LLVM
+  if (impl_ && impl_->unavailable_.load(kRelaxed))
+    impl_->unavailable_.store(0, kRelaxed);
+#endif
+}
 JitBranchlessProgram::JitBranchlessProgram(JitBranchlessProgram&&) noexcept =
     default;
 JitBranchlessProgram& JitBranchlessProgram::operator=(
@@ -2865,7 +2828,7 @@ optional<pair<SsaLane, Val*>> EmitStageExpr(IrUnit& u,
     ln.is_double = (p.col_is_double[i] != 0);
     g.push_back(ln);
   }
-  return EmitValidatedBytecodeExpr(u, p, g, true);
+  return EmitLowProgram(u, p, g, true);
 }
 struct StageKernelFrame {
   LFn* inner_fn{nullptr};
@@ -3520,10 +3483,316 @@ size_t ParseJitRowThresholdEnv(const char* name, size_t fallback) noexcept {
              : static_cast<size_t>(v);
 }
 }  // namespace
+struct JitProbe::Module {
+#ifdef TINYLAMB_HAS_LLVM
+  shared_ptr<const jit_detail::CompiledModuleHandle> code;
+#endif
+  Fn fn{};
+  BatchFn batch{};
+  LinkFn link{};
+};
+
+#ifdef TINYLAMB_HAS_LLVM
+namespace {
+void EmitLink(IrUnit& u, LFn* lookup) {
+  auto* fn = u.CreateFn(
+      u.i64, {u.ptr, u.i64, u.ptr, u.ptr, u.i64, u.i64, u.i64, u.ptr, u.i64},
+      "tinylamb_link");
+  auto it = fn->arg_begin();
+  Val *heads = it++, *mask = it++, *keys = it++, *entries = it++, *entry = it++,
+      *row = it++, *hash = it++, *key = it++, *limit = it++;
+  u.Entry(fn);
+  auto* nil = llvm::Constant::getNullValue(u.ptr);
+  auto* pos = u.b.CreateCall(
+      lookup, {heads, mask, hash, keys, key, nil, nil, u.I64(0), limit});
+  auto* full = u.BB(fn, "partition_overflow");
+  auto* write = u.BB(fn, "link");
+  CBr(u, u.Eq(pos, u.I64(UINT64_MAX)), full, write);
+  SetIP(u, full);
+  Ret(u, u.I64(static_cast<uint64_t>(LowProbe::InsertResult::kOverflow)));
+  SetIP(u, write);
+  auto* prev = u.LoadAt(u.i64, heads, pos);
+  auto* base = u.Mul(entry, u.I64(2));
+  u.StoreAt(u.i64, u.Load(u.i64, key), keys, pos);
+  u.StoreAt(u.i64, row, entries, base);
+  u.StoreAt(u.i64, prev, entries, u.Add(base, u.I64(1)));
+  u.StoreAt(u.i64, entry, heads, pos);
+  Ret(u, u.Z64(u.Eq(prev, u.I64(UINT64_MAX))));
+}
+void EmitProbeBatch(IrUnit& u, LFn* lookup) {
+  auto* fn = u.CreateFn(
+      u.void_ty,
+      {u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.i64, u.i64, u.i64, u.ptr},
+      "tinylamb_probe_batch");
+  auto it = fn->arg_begin();
+  Val *heads = it++, *mask = it++, *keys = it++, *column = it++,
+      *selection = it++, *base = it++, *begin = it++, *count = it++,
+      *out = it++;
+  auto *entry = u.Entry(fn), *loop = u.BB(fn, "rows"),
+       *read = u.BB(fn, "column"), *gather = u.BB(fn, "gather"),
+       *probe = u.BB(fn, "probe"), *done = u.BB(fn, "done");
+  auto* nil = llvm::Constant::getNullValue(u.ptr);
+  auto* dense = u.Eq(selection, nil);
+  Br(u, loop);
+  SetIP(u, loop);
+  auto* i = u.b.CreatePHI(u.i64, 2);
+  i->addIncoming(u.I64(0), entry);
+  CBr(u, u.Ult(i, count), read, done);
+  SetIP(u, read);
+  auto* ordinal = u.Add(begin, i);
+  CBr(u, dense, probe, gather);
+  SetIP(u, gather);
+  auto* mapped = u.Z64(u.LoadAt(u.i32, selection, ordinal));
+  Br(u, probe);
+  SetIP(u, probe);
+  auto* index = u.Add(base, u.Phi2(u.i64, ordinal, read, mapped, gather));
+  auto* address = Gep(u, u.i64, column, index);
+  Val* h = u.Mul(u.Load(u.i64, address), u.I64(kJoinHashMultiplier1));
+  h = u.Mul(u.Xor(h, u.LShr(h, u.I64(kJoinHashShift1))),
+            u.I64(kJoinHashMultiplier2));
+  h = u.Xor(h, u.LShr(h, u.I64(kJoinHashShift2)));
+  auto* pos = u.b.CreateCall(
+      lookup, {heads, mask, h, keys, address, nil, nil, u.I64(0), u.I64(0)});
+  u.StoreAt(u.i64, u.LoadAt(u.i64, heads, pos), out, i);
+  i->addIncoming(u.Add(i, u.I64(1)), probe);
+  Br(u, loop);
+  SetIP(u, done);
+  RetV(u);
+}
+}  // namespace
+#endif
+
+JitProbe::JitProbe(LowProbe probe) {
+#ifdef TINYLAMB_HAS_LLVM
+  if (!probe.width || probe.width > LowProbe::kMaxKeys || sizeof(size_t) != 8)
+    return;
+  using Handle = shared_ptr<const Module>;
+  static auto* const cache =
+      new jit_detail::SingleflightJitCache<size_t, Handle>(32, 2U << 20);
+  module_ = cache->GetOrCompile(
+      probe.width * 4 + static_cast<size_t>(probe.layout),
+      [&]() -> Handle {
+        InitializeLlvm();
+        IrUnit u("tinylamb_probe");
+        auto* fn = u.CreateFn(
+            u.i64,
+            {u.ptr, u.i64, u.i64, u.ptr, u.ptr, u.ptr, u.ptr, u.i64, u.i64},
+            "tinylamb_probe");
+        auto* it = fn->arg_begin();
+        Val *heads = it++, *mask = it++, *hash = it++, *keys = it++,
+            *needle = it++, *hashes = it++, *nulls = it++, *nm = it++,
+            *limit = it++;
+        const auto program = probe.Lower();
+        if (program.empty()) return nullptr;
+        using ProbeOp = LowProbe::Op;
+        auto* entry = u.Entry(fn);
+        auto* loop = u.BB(fn, "bucket");
+        auto* cmp = u.BB(fn, "equal");
+        auto* next = u.BB(fn, "collision");
+        auto* done = u.BB(fn, "found_or_empty");
+        llvm::PHINode* pos = nullptr;
+        Val *row = nullptr, *base = nullptr, *equal = BTrue(u);
+        // Both serialized join keys and compact group keys compare bytes
+        // in the generated loop. Do not read either pointer for length zero.
+        auto compare_bytes = [&](Val* storage, Val* off, Val* len, Val* data,
+                                 Val* size, BB* match) {
+          auto* from = u.b.GetInsertBlock();
+          auto* test = u.BB(fn, "length");
+          auto* compare = u.BB(fn, "compare_byte");
+          CBr(u, u.Eq(len, size), test, next);
+          SetIP(u, test);
+          auto* j = u.b.CreatePHI(u.i64, 2);
+          j->addIncoming(u.I64(0), from);
+          CBr(u, u.Eq(j, len), match, compare);
+          SetIP(u, compare);
+          auto* same = u.Eq(u.LoadAt(u.i8, storage, u.Add(off, j)),
+                            u.LoadAt(u.i8, data, j));
+          j->addIncoming(u.Add(j, u.I64(1)), compare);
+          CBr(u, same, test, next);
+        };
+        bool batch = false;
+        for (auto ins : program) {
+          switch (ins.op) {
+            case ProbeOp::kStart: {
+              auto* start = u.And(hash, mask);
+              Br(u, loop);
+              SetIP(u, loop);
+              pos = u.b.CreatePHI(u.i64, 2, "bucket_index");
+              pos->addIncoming(start, entry);
+              break;
+            }
+            case ProbeOp::kLoadHead:
+            case ProbeOp::kLoadGroup: {
+              const bool indirect = ins.op == ProbeOp::kLoadGroup;
+              auto* head = u.LoadAt(indirect ? u.i32 : u.i64, heads, pos);
+              CBr(u,
+                  u.Eq(head, indirect ? u.I32(UINT32_MAX) : u.I64(UINT64_MAX)),
+                  done, cmp);
+              SetIP(u, cmp);
+              row = indirect ? u.Z64(head) : pos;
+              break;
+            }
+            case ProbeOp::kCheckHash:
+              equal = u.And(equal, u.Eq(u.LoadAt(u.i64, hashes, row), hash));
+              break;
+            case ProbeOp::kCheckNulls: {
+              equal =
+                  u.And(equal, u.Eq(u.Z64(u.LoadAt(u.i16, nulls, row)), nm));
+              auto* check = u.BB(fn, "key");
+              CBr(u, equal, check, next);
+              SetIP(u, check);
+              equal = BTrue(u);
+              break;
+            }
+            case ProbeOp::kCompareBytes: {
+              // The arena base is passed in the hashes operand. Length is a
+              // full word and empty strings never dereference a data pointer.
+              static_assert(sizeof(LowProbe::Slice) == 16);
+              auto* off = u.Mul(pos, u.I64(2));
+              auto* length = u.LoadAt(u.i64, keys, u.Add(off, u.I64(1)));
+              auto* offset = u.LoadAt(u.i64, keys, off);
+              compare_bytes(hashes, offset, length, needle, nm, done);
+              break;
+            }
+            case ProbeOp::kComparePacked: {
+              using Key = LowProbe::PackedKey;
+              auto* pass = u.BB(fn, "next_key");
+              auto* read = u.BB(fn, "read_key");
+              auto* word = u.BB(fn, "inline_word");
+              auto* bytes = u.BB(fn, "arena_string");
+              auto* k = u.I64(ins.arg);
+              auto* bit = u.I64(uint64_t{1} << ins.arg);
+              CBr(u, u.Eq(u.And(nm, bit), u.I64(0)), read, pass);
+              SetIP(u, read);
+              auto field = [&](Ty* ty, size_t offset) {
+                return u.Load(ty, Gep(u, u.i8, needle, u.I64(offset)));
+              };
+              const auto part =
+                  offsetof(Key, parts) + sizeof(Key::Part) * ins.arg;
+              auto* size = field(u.i64, part + offsetof(Key::Part, length));
+              auto* stored = u.LoadAt(u.i64, keys, u.Add(base, k));
+              CBr(u, u.Eq(size, u.I64(0)), word, bytes);
+              SetIP(u, word);
+              auto* words = field(u.ptr, offsetof(Key, words));
+              CBr(u, u.Eq(stored, u.LoadAt(u.i64, words, k)), pass, next);
+              SetIP(u, bytes);
+              // An inline handle's sign bit makes this length larger
+              // than every legal arena string, so no arena access follows.
+              compare_bytes(field(u.ptr, offsetof(Key, arena)),
+                            u.And(stored, u.I64(LowProbe::kOffsetMask)),
+                            u.LShr(stored, u.I64(LowProbe::kOffsetBits)),
+                            field(u.ptr, part + offsetof(Key::Part, bytes)),
+                            size, pass);
+              SetIP(u, pass);
+              break;
+            }
+            case ProbeOp::kKeyOffset:
+              base = u.Mul(row, u.I64(ins.arg));
+              break;
+            case ProbeOp::kCompareWord: {
+              auto* k = u.I64(ins.arg);
+              equal = u.And(equal, u.Eq(u.LoadAt(u.i64, keys, u.Add(base, k)),
+                                        u.LoadAt(u.i64, needle, k)));
+              break;
+            }
+            case ProbeOp::kMatch:
+              CBr(u, equal, done, next);
+              break;
+            case ProbeOp::kAdvance: {
+              SetIP(u, next);
+              auto* past = u.Add(pos, u.I64(1));
+              pos->addIncoming(u.And(past, mask), next);
+              auto* overflow = u.BB(fn, "limit");
+              CBr(u, u.Eq(past, limit), overflow, loop);
+              SetIP(u, overflow);
+              Ret(u, u.I64(UINT64_MAX));
+              break;
+            }
+            case ProbeOp::kReturnBucket:
+              SetIP(u, done);
+              Ret(u, pos);
+              break;
+            case ProbeOp::kLinkEntry:
+              EmitLink(u, fn);
+              break;
+            case ProbeOp::kProbeColumn:
+              batch = true;
+              break;
+          }
+        }
+        if (batch) EmitProbeBatch(u, fn);
+        auto code = u.Compile("tinylamb_probe");
+        auto entry_fn = code ? code->Lookup<Fn>("tinylamb_probe") : nullptr;
+        if (!entry_fn) return nullptr;
+        auto batch_fn =
+            batch ? code->Lookup<BatchFn>("tinylamb_probe_batch") : nullptr;
+        return std::make_shared<Module>(
+            Module{code, entry_fn, batch_fn,
+                   batch ? code->Lookup<LinkFn>("tinylamb_link") : nullptr});
+      },
+      [](const Handle& h) { return h->code->ChargedBytes(); });
+  if (module_) fn_ = module_->fn;
+#else
+  (void)probe;
+#endif
+}
+size_t JitProbe::Bucket(const void* heads, size_t mask, uint64_t hash,
+                        const int64_t* keys, const int64_t* needle,
+                        const uint64_t* hashes, const uint16_t* nulls,
+                        uint16_t null_mask) const noexcept {
+  return CallJit(fn_, heads, U64(mask), hash, keys, needle, hashes, nulls,
+                 U64(null_mask), U64(0));
+}
+size_t JitProbe::PackedBucket(const uint32_t* heads, size_t mask, uint64_t hash,
+                              const int64_t* keys,
+                              const LowProbe::PackedKey& needle,
+                              const uint64_t* hashes, const uint16_t* nulls,
+                              uint16_t null_mask) const noexcept {
+  return CallJit(fn_, heads, U64(mask), hash, keys, &needle, hashes, nulls,
+                 U64(null_mask), U64(0));
+}
+size_t JitProbe::ByteBucket(const size_t* heads, size_t mask, uint64_t hash,
+                            const LowProbe::Slice* slices, const char* arena,
+                            std::string_view key) const noexcept {
+  return CallJit(fn_, heads, U64(mask), hash, slices, key.data(), arena,
+                 nullptr, U64(key.size()), U64(0));
+}
+bool JitProbe::FindBatch(const size_t* heads, size_t mask, const int64_t* keys,
+                         const int64_t* column, const uint32_t* selection,
+                         size_t base, size_t begin, size_t count,
+                         size_t* out) const noexcept {
+  if (!module_ || !module_->batch) return false;
+  CallJit(module_->batch, heads, U64(mask), keys, column, selection, U64(base),
+          U64(begin), U64(count), out);
+  return true;
+}
+
+LowProbe::InsertResult JitProbe::Link(size_t* heads, size_t mask, int64_t* keys,
+                                      LowProbe::Entry* entries, size_t entry,
+                                      size_t row, uint64_t hash, int64_t key,
+                                      size_t limit) const noexcept {
+  using Result = LowProbe::InsertResult;
+  if (module_ && module_->link) {
+    return static_cast<Result>(CallJit(module_->link, heads, U64(mask), keys,
+                                       entries, U64(entry), U64(row), hash,
+                                       &key, U64(limit)));
+  }
+  size_t pos = hash & mask;
+  while (heads[pos] != SIZE_MAX && keys[pos] != key) {
+    if (pos + 1 == limit) return Result::kOverflow;
+    pos = (pos + 1) & mask;
+  }
+  const size_t head = heads[pos];
+  keys[pos] = key;
+  entries[entry] = {row, head};
+  heads[pos] = entry;
+  return head == SIZE_MAX ? Result::kNew : Result::kExisting;
+}
+
 struct JitGroupAggKernel::Impl {
   using ExecFn = uint64_t (*)(const uint32_t*, uint64_t, const int64_t* const*,
-                              const uint8_t* const*, JitGroupAggSlot*,
-                              uint8_t*);
+                              const uint64_t* const*, JitGroupAggSlot*,
+                              uint8_t*, const uint32_t*, uint64_t);
 #ifdef TINYLAMB_HAS_LLVM
   shared_ptr<const jit_detail::CompiledModuleHandle> jit;
 #endif
@@ -3538,131 +3807,198 @@ using GroupAggCache = jit_detail::SingleflightJitCache<string, GroupAggImplPtr>;
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 GroupAggCache& group_agg_cache = *new GroupAggCache(128, size_t{8} << 20);
 
-bool EmitGroupAggKernel(IrUnit& u, span<const JitGroupAggSpec> specs,
-                        string_view fn_name) {
-  const size_t na = specs.size();
+// Lower the mutable integer digits of kAddExactF64 after the commit
+// barrier. Window changes, carries and exceptional inputs stay in the
+// accumulator runtime. No SQL operand or group cardinality is inspected.
+BB* EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
+  using L = ExactF64Sum::Layout;
+  auto* start = u.BB(fn, "exact.valid");
+  auto* update = u.BB(fn, "exact.add");
+  auto* runtime = u.BB(fn, "exact.maintain");
+  auto* fail = u.BB(fn, "allocation_failed");
+  auto* next = u.BB(fn, "continue_commit");
+  CBr(u, valid, start, next);
+  SetIP(u, start);
+  auto at = [&](size_t off) { return Gep(u, u.i8, state, u.I64(off)); };
+  auto* shift = u.Sub(u.And(u.LShr(bits, u.I64(52)), u.I64(2047)), u.I64(1));
+  auto* word = u.LShr(shift, u.I64(5));
+  auto* base = u.Z64(u.Load(u.i8, at(L::base)));
+  auto* last = u.Z64(u.Load(u.i8, at(L::last)));
+  auto* count = u.Load(u.i32, at(L::pending));
+  auto* inside = u.And(u.Ule(base, word), u.Ule(word, last));
+  // Zero/subnormal exponents underflow the unsigned shift. An empty
+  // window has base 255 so cannot pass this check.
+  auto* regular =
+      u.And(u.Ult(shift, u.I64(2046)), u.Ult(count, u.I32(L::carry - 1)));
+  CBr(u, u.And(inside, regular), update, runtime);
+  SetIP(u, update);
+  auto* wide = u.Load(u.ptr, at(L::wide));
+  auto* digits =
+      u.Sel(u.Eq(wide, llvm::ConstantPointerNull::get(u.b.getPtrTy())),
+            at(L::digits), wide);
+  auto* addr = Gep(u, u.i64, digits, u.Sub(word, base));
+  auto* upper = Gep(u, u.i64, addr, u.I64(1));
+  auto* m = u.Or(u.And(bits, u.I64((uint64_t{1} << 52) - 1)),
+                 u.I64(uint64_t{1} << 52));
+  auto* signed_m = u.Sel(u.Slt(bits, u.I64(0)), u.b.CreateNeg(m), m);
+  auto* off = u.And(shift, u.I64(31));
+  auto* low = u.And(u.Shl(signed_m, off), u.I64(0xffffffffULL));
+  auto* high = u.b.CreateAShr(signed_m, u.Sub(u.I64(32), off));
+  u.Store(u.Add(u.Load(u.i64, addr), low), addr);
+  u.Store(u.Add(u.Load(u.i64, upper), high), upper);
+  u.Store(u.Add(count, u.I32(1)), at(L::pending));
+  auto* flags = at(L::flags);
+  u.Store(u.Or(u.Load(u.i8, flags), I8(u, L::finite)), flags);
+  Br(u, next);
+  SetIP(u, runtime);
+  auto* sig = llvm::FunctionType::get(u.i64, {u.ptr, u.i64, u.i64}, false);
+  auto* ptr = u.b.CreateIntToPtr(
+      u.I64(reinterpret_cast<uintptr_t>(&ExactF64Sum::TryAddBits)), u.ptr);
+  auto* ok = u.b.CreateCall(sig, ptr, {state, bits, u.I64(1)});
+  CBr(u, u.Eq(ok, u.I64(0)), fail, next);
+  SetIP(u, fail);
+  Ret(u, u.I64(UINT64_MAX));
+  SetIP(u, next);
+  return next;
+}
+
+bool EmitGroupAggKernel(IrUnit& u, const LowState& p, string_view fn_name) {
+  if (!p.stride) return false;
+  using O = LowState::Op;
   auto* slot_ty = llvm::StructType::get(*u.ctx, {u.i64, u.i64});
-  auto* fn = u.CreateFn(u.i64, {u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr},
-                        fn_name, LFn::ExternalLinkage, {}, {0, 2, 3});
+  auto* fn = u.CreateFn(
+      u.i64, {u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr, u.ptr, u.i64}, fn_name,
+      LFn::ExternalLinkage, {}, {0, 2, 3});
   auto* it = fn->arg_begin();
-  Val *gids = it++, *count = it++, *col_vals = it++, *col_nulls = it++,
-      *slots = it++, *metas = it++;
-  auto md = [&](uint32_t w) { return llvm::ConstantAsMetadata::get(u.I32(w)); };
-  llvm::MDNode* unlikely = llvm::MDNode::get(
-      *u.ctx,
-      {llvm::MDString::get(*u.ctx, "branch_weights"), md(1), md(100000)});
-
+  Val *gids = it++, *count = it++, *values = it++, *nulls = it++, *slots = it++,
+      *tags = it++, *mapping = it++, *offset = it++;
   BB *entry = u.BB(fn, "entry"), *loop = u.BB(fn, "loop"),
-     *body = u.BB(fn, "body"), *store_bb = u.BB(fn, "store"),
-     *err_bb = u.BB(fn, "err"), *exit_bb = u.BB(fn, "exit");
-
+     *body = u.BB(fn, "body"), *store = u.BB(fn, "commit"),
+     *error = u.BB(fn, "reject"), *done = u.BB(fn, "done");
   SetIP(u, entry);
-  vector<Val*> val_ptrs(na, nullptr), null_ptrs(na, nullptr);
-  for (size_t a = 0; a < na; ++a) {
-    if (specs[a].kind != Agg::kCountStar) {
-      val_ptrs[a] = u.LoadAt(u.ptr, col_vals, u.I64(a));
-      if (specs[a].nullable) {
-        null_ptrs[a] = u.LoadAt(u.ptr, col_nulls, u.I64(a));
+  auto* dense = u.Eq(mapping, llvm::ConstantPointerNull::get(u.b.getPtrTy()));
+  Br(u, loop);
+  SetIP(u, loop);
+  auto* i = u.b.CreatePHI(u.i64, 2, "logical_row");
+  i->addIncoming(u.I64(0), entry);
+  CBr(u, u.Ult(i, count), body, done);
+  SetIP(u, body);
+  vector<Val*> v;
+  Val* failed = BFalse(u);
+  Ty* f64 = u.b.getDoubleTy();
+  for (const auto& ins : p.code) {
+    auto idx = [&] {
+      return u.Add(u.Mul(v[ins.x], u.I64(p.stride)), u.I64(ins.slot));
+    };
+    auto addr = [&](unsigned field) {
+      return Gep(u, slot_ty, slots, {idx(), u.I32(field)});
+    };
+    Val* res = nullptr;
+    switch (ins.op) {
+      case O::kLogicalRow:
+        res = u.Add(i, offset);
+        break;
+      case O::kPhysicalRow: {
+        auto* logical = v[ins.x];
+        auto* indirect = u.BB(fn, "gather");
+        auto* merge = u.BB(fn, "physical");
+        CBr(u, dense, merge, indirect);
+        SetIP(u, indirect);
+        auto* phys = u.Z64(u.LoadAt(u.i32, mapping, logical));
+        Br(u, merge);
+        SetIP(u, merge);
+        auto* row = u.b.CreatePHI(u.i64, 2, "physical_row");
+        row->addIncoming(logical, body);
+        row->addIncoming(phys, indirect);
+        res = row;
+        break;
+      }
+      case O::kGroupId:
+        res = u.Z64(u.LoadAt(u.i32, gids, i));
+        break;
+      case O::kLoadColumn:
+        res =
+            u.LoadAt(u.i64, u.LoadAt(u.ptr, values, u.I64(ins.slot)), v[ins.x]);
+        break;
+      case O::kValid: {
+        res = BTrue(u);
+        if (ins.immediate) {
+          auto* row = v[ins.x];
+          auto* bits = u.LoadAt(u.ptr, nulls, u.I64(ins.slot));
+          auto* word = u.LoadAt(u.i64, bits, u.LShr(row, u.I64(6)));
+          res = u.Eq(u.And(u.LShr(word, u.And(row, u.I64(63))), u.I64(1)),
+                     u.I64(0));
+        }
+        break;
+      }
+      case O::kLoadCount:
+      case O::kLoadValue:
+        res = u.Load(u.i64, addr(ins.op == O::kLoadValue));
+        break;
+      case O::kIncrement: {
+        auto [updated, overflow] =
+            EmitOvf(u, Intr::sadd_with_overflow, v[ins.x], u.Z64(v[ins.y]));
+        failed = u.Or(failed, overflow);
+        res = updated;
+        break;
+      }
+      case O::kCommit:
+        CBr(u, failed, error, store);
+        SetIP(u, store);
+        break;
+      case O::kAddExactF64: {
+        auto* bits = ins.immediate ? u.b.CreateBitCast(
+                                         u.b.CreateSIToFP(v[ins.y], f64), u.i64)
+                                   : v[ins.y];
+        store = EmitExactAdd(u, fn, u.b.CreateIntToPtr(v[ins.x], u.ptr), bits,
+                             v[ins.z]);
+        break;
+      }
+      case O::kStoreCount:
+      case O::kStoreValue:
+        u.Store(v[ins.y], addr(ins.op == O::kStoreValue));
+        break;
+      case O::kStoreTag: {
+        auto* first = u.And(v[ins.z], u.Eq(v[ins.y], u.I64(0)));
+        u.StoreAt(
+            u.i8,
+            u.Sel(first, I8(u, ins.immediate), u.LoadAt(u.i8, tags, idx())),
+            tags, idx());
+        break;
+      }
+      default: {
+        auto* old = v[ins.x];
+        auto* raw = v[ins.y];
+        auto* first = u.Eq(v[ins.z], u.I64(0));
+        auto* nn = v[ins.w];
+        auto reject = [&](Val* bad) { failed = u.Or(failed, u.And(nn, bad)); };
+        if (ins.op == O::kSumI64) {
+          auto [sum, ov] = EmitOvf(u, Intr::sadd_with_overflow,
+                                   u.Sel(first, u.I64(0), old), raw);
+          reject(ov);
+          res = u.Sel(nn, sum, old);
+        } else {
+          Val* better = nullptr;
+          if (ins.op == O::kMinI64 || ins.op == O::kMaxI64)
+            better = ins.op == O::kMinI64 ? u.Slt(raw, old) : u.Sgt(raw, old);
+          else {
+            auto* val = u.b.CreateBitCast(raw, f64);
+            auto* prev = u.b.CreateBitCast(old, f64);
+            reject(u.b.CreateFCmpUNO(val, val));
+            better = ins.op == O::kMinF64 ? u.b.CreateFCmpOLT(val, prev)
+                                          : u.b.CreateFCmpOGT(val, prev);
+          }
+          res = u.Sel(u.And(nn, u.Or(first, better)), raw, old);
+        }
       }
     }
+    v.push_back(res);
   }
+  i->addIncoming(u.Add(i, u.I64(1)), store);
   Br(u, loop);
-
-  SetIP(u, loop);
-  Phi* idx = u.b.CreatePHI(u.i64, 2, "idx");
-  idx->addIncoming(u.I64(0), entry);
-  CBr(u, u.Ult(idx, count), body, exit_bb);
-
-  SetIP(u, body);
-  Val* gid = u.Z64(u.LoadAt(u.i32, gids, idx));
-  Val* base_off = na == 1 ? gid : u.Mul(gid, u.I64(na));
-  Val* row_err = BFalse(u);
-  Ty* f64 = u.b.getDoubleTy();
-  Val* f64_zero = llvm::ConstantFP::get(f64, 0.0);
-
-  vector<Val*> offs(na), new_cnts(na), new_vals(na), write_metas(na);
-  for (size_t a = 0; a < na; ++a) {
-    const auto& sp = specs[a];
-    Val* off = a == 0 ? base_off : u.Add(base_off, u.I64(a));
-    offs[a] = off;
-    Val* cnt_ptr = Gep(u, slot_ty, slots, {off, u.I32(0)});
-    Val* val_ptr = Gep(u, slot_ty, slots, {off, u.I32(1)});
-    Val* old_cnt = u.Load(u.i64, cnt_ptr);
-    if (sp.kind == Agg::kCountStar) {
-      new_cnts[a] = u.Add(old_cnt, u.I64(1));
-      new_vals[a] = nullptr;
-      write_metas[a] = BFalse(u);
-      continue;
-    }
-    Val* nn = sp.nullable ? u.Eq(u.LoadAt(u.i8, null_ptrs[a], idx), I8(u, 0))
-                          : BTrue(u);
-    Val* inc = u.Z64(nn);
-    new_cnts[a] = u.Add(old_cnt, inc);
-    if (sp.kind == Agg::kCountExpr) {
-      new_vals[a] = nullptr;
-      write_metas[a] = BFalse(u);
-      continue;
-    }
-    Val* old_val = u.Load(u.i64, val_ptr);
-    Val* raw = u.LoadAt(u.i64, val_ptrs[a], idx);
-    Val* first = u.Eq(old_cnt, u.I64(0));
-    write_metas[a] = sp.meta_kind_byte != 0 ? u.And(nn, first) : BFalse(u);
-    if (sp.kind == Agg::kSumInt64) {
-      Val* cur = u.Sel(first, u.I64(0), old_val);
-      auto [sv, so] = EmitOvf(u, Intr::sadd_with_overflow, cur, raw);
-      row_err = u.Or(row_err, u.And(nn, so));
-      new_vals[a] = u.Sel(nn, sv, old_val);
-    } else if (sp.kind == Agg::kMinInt64 || sp.kind == Agg::kMaxInt64) {
-      Val* better =
-          sp.kind == Agg::kMinInt64 ? u.Slt(raw, old_val) : u.Sgt(raw, old_val);
-      new_vals[a] = u.Sel(u.And(nn, u.Or(first, better)), raw, old_val);
-    } else if (sp.kind == Agg::kSumDouble || sp.kind == Agg::kAvgDouble) {
-      Val* val_f = sp.input_is_int64 ? u.b.CreateSIToFP(raw, f64)
-                                     : u.b.CreateBitCast(raw, f64);
-      Val* val_b = u.b.CreateBitCast(val_f, u.i64);
-      Val* cur_f = u.Sel(first, f64_zero, u.b.CreateBitCast(old_val, f64));
-      Val* sum_f = u.b.CreateFAdd(cur_f, val_f);
-      Val* sum_b = u.b.CreateBitCast(sum_f, u.i64);
-      Val* bad = u.Or(u.Not(EmitIsFiniteBits(u, val_b)),
-                      u.Not(EmitIsFiniteBits(u, sum_b)));
-      row_err = u.Or(row_err, u.And(nn, bad));
-      new_vals[a] = u.Sel(nn, sum_b, old_val);
-    } else if (sp.kind == Agg::kMinDouble || sp.kind == Agg::kMaxDouble) {
-      Val* val_f = u.b.CreateBitCast(raw, f64);
-      Val* cur_f = u.b.CreateBitCast(old_val, f64);
-      Val* is_nan = u.b.CreateFCmpUNO(val_f, val_f);
-      row_err = u.Or(row_err, u.And(nn, is_nan));
-      Val* better = sp.kind == Agg::kMinDouble
-                        ? u.b.CreateFCmpOLT(val_f, cur_f)
-                        : u.b.CreateFCmpOGT(val_f, cur_f);
-      new_vals[a] = u.Sel(u.And(nn, u.Or(first, better)), raw, old_val);
-    } else {
-      return false;
-    }
-  }
-  CBr(u, row_err, err_bb, store_bb, unlikely);
-
-  SetIP(u, store_bb);
-  for (size_t a = 0; a < na; ++a) {
-    Val* off = offs[a];
-    u.Store(new_cnts[a], Gep(u, slot_ty, slots, {off, u.I32(0)}));
-    if (new_vals[a] != nullptr) {
-      u.Store(new_vals[a], Gep(u, slot_ty, slots, {off, u.I32(1)}));
-    }
-    if (specs[a].meta_kind_byte != 0) {
-      Val* old_m = u.LoadAt(u.i8, metas, off);
-      Val* new_m = u.Sel(write_metas[a], I8(u, specs[a].meta_kind_byte), old_m);
-      u.StoreAt(u.i8, new_m, metas, off);
-    }
-  }
-  Val* next_idx = u.Add(idx, u.I64(1));
-  idx->addIncoming(next_idx, store_bb);
-  Br(u, loop);
-
-  SetIP(u, err_bb);
-  Ret(u, idx);
-
-  SetIP(u, exit_bb);
+  SetIP(u, error);
+  Ret(u, i);
+  SetIP(u, done);
   Ret(u, count);
   return true;
 }
@@ -3692,7 +4028,7 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
   for (const auto& sp : specs) {
     key.append(Str(sp.kind) + ":" + Str(sp.meta_kind_byte) + ":" +
                (sp.input_is_int64 ? '1' : '0') + (sp.nullable ? '1' : '0') +
-               ';');
+               (sp.logical ? '1' : '0') + ';');
   }
   auto impl = group_agg_cache.GetOrCompile(
       key,
@@ -3700,7 +4036,8 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
         InitializeLlvm();
         const auto t0 = Clock::now();
         IrUnit u("tinylamb_group_agg");
-        if (!EmitGroupAggKernel(u, specs, "tinylamb_group_agg_exec")) {
+        if (!EmitGroupAggKernel(u, LowState::Lower(specs),
+                                "tinylamb_group_agg_exec")) {
           return nullptr;
         }
         auto jit = u.Compile("tinylamb_group_agg");
@@ -3726,14 +4063,16 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
 
 size_t JitGroupAggKernel::Execute(const uint32_t* gids, size_t count,
                                   const int64_t* const* col_vals,
-                                  const uint8_t* const* col_nulls,
-                                  JitGroupAggSlot* slots,
-                                  uint8_t* metas) const noexcept {
+                                  const uint64_t* const* col_nulls,
+                                  JitGroupAggSlot* slots, uint8_t* metas,
+                                  const uint32_t* mapping,
+                                  size_t offset) const noexcept {
   if (!impl_ || impl_->fn == nullptr || count == 0) {
     return count;
   }
-  return static_cast<size_t>(
-      CallJit(impl_->fn, gids, U64(count), col_vals, col_nulls, slots, metas));
+  return static_cast<size_t>(CallJit(impl_->fn, gids, U64(count), col_vals,
+                                     col_nulls, slots, metas, mapping,
+                                     U64(offset)));
 }
 
 size_t JitGroupAggKernel::AggCount() const noexcept {
@@ -3749,6 +4088,86 @@ size_t JitDefaultThresholdRows() noexcept {
 }
 size_t JitEarlyPromotionRows() noexcept {
   return ParseJitRowThresholdEnv("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", 16'384);
+}
+struct LowControl::Module {
+#ifdef TINYLAMB_HAS_LLVM
+  std::shared_ptr<const jit_detail::CompiledModuleHandle> code;
+#endif
+  Entry fn{};
+};
+
+LowControl::LowControl(std::span<const Block> blocks) {
+  calls_.reserve(blocks.size());
+  for (const auto& step : blocks) calls_.push_back(step.call);
+#ifdef TINYLAMB_HAS_LLVM
+  using Handle = std::shared_ptr<const Module>;
+  // Cache the control flow, not the query. This also permits execution of a
+  // prepared program against different schemas, parameter values and workers.
+  static auto* const cache =
+      new jit_detail::SingleflightJitCache<std::string, Handle>(256, 8U << 20);
+  std::string key;
+  for (const auto& step : blocks) {
+    key.append(reinterpret_cast<const char*>(&step.operand),
+               sizeof(step.operand));
+    key.append(reinterpret_cast<const char*>(&step.alternate),
+               sizeof(step.alternate));
+  }
+  module_ = cache->GetOrCompile(
+      key,
+      [&]() -> Handle {
+        jit_detail::IrUnit u("tinylamb_control");
+        auto* fn = u.CreateFn(u.void_ty, {u.ptr, u.ptr}, "tinylamb_control");
+        auto* sig = llvm::FunctionType::get(u.i32, {u.ptr, u.i32}, false);
+        auto* entry_block = u.BB(fn, "entry");
+        std::vector<llvm::BasicBlock*> labels;
+        for (size_t i = 0; i < blocks.size(); ++i)
+          labels.push_back(u.BB(fn, "step"));
+        auto* done = u.BB(fn, "return");
+        labels.push_back(done);
+        // Block zero can be a loop header. LLVM forbids predecessors on entry.
+        u.b.SetInsertPoint(entry_block);
+        u.b.CreateBr(labels.front());
+        for (size_t i = 0; i < blocks.size(); ++i) {
+          const auto& step = blocks[i];
+          u.b.SetInsertPoint(labels[i]);
+          auto* ptr = u.b.CreateGEP(u.ptr, fn->getArg(1), u.b.getInt64(i));
+          auto* call = u.b.CreateLoad(u.ptr, ptr);
+          auto* result = u.b.CreateCall(
+              sig, call, {fn->getArg(0), u.b.getInt32(step.operand)});
+          auto* next = labels[i + 1];
+          if (step.alternate >= blocks.size()) {
+            u.b.CreateCondBr(u.b.CreateICmpSGT(result, u.b.getInt32(0)), next,
+                             done);
+          } else {
+            auto* branch = u.BB(fn, "branch");
+            u.b.CreateCondBr(u.b.CreateICmpSLT(result, u.b.getInt32(0)), done,
+                             branch);
+            u.b.SetInsertPoint(branch);
+            u.b.CreateCondBr(u.b.CreateICmpEQ(result, u.b.getInt32(0)),
+                             labels[step.alternate], next);
+          }
+        }
+        u.b.SetInsertPoint(done);
+        u.b.CreateRetVoid();
+        auto code = u.Compile("tinylamb_control");
+        auto entry = code ? code->Lookup<Entry>("tinylamb_control") : nullptr;
+        if (!entry) return nullptr;
+        return std::make_shared<Module>(Module{std::move(code), entry});
+      },
+      [](const Handle& m) { return m->code->ChargedBytes(); });
+  if (module_) entry_ = module_->fn;
+#endif
+  if (!entry_) interpreted_.assign(blocks.begin(), blocks.end());
+}
+
+void LowControl::Run(void* frame) const noexcept {
+  if (entry_) return entry_(frame, calls_.data());
+  for (size_t pc = 0; pc < interpreted_.size();) {
+    const Block& step = interpreted_[pc];
+    const int32_t rc = step.call(frame, step.operand);
+    if (rc < 0) return;
+    pc = rc ? pc + 1 : step.alternate;
+  }
 }
 }  // namespace tinylamb
 

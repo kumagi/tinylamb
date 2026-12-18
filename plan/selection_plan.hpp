@@ -27,7 +27,6 @@ class SelectionPlan final : public PlanBase {
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kSelection;
   }
-  Executor EmitExecutor(TransactionContext& ctx) const override;
   // Preserve logical selectivity while avoiding a repeated scan residual.
   [[nodiscard]] bool ChildAppliesPredicate() const;
   [[nodiscard]] bool ContainsParameterSlots() const override;

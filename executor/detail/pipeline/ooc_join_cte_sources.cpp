@@ -3934,6 +3934,7 @@ Status OocSharedCteSink::Init(PipelineContext* ctx, size_t worker_count) {
   if (ctx == nullptr || state_ == nullptr) {
     return InvalidArg("OocSharedCteSink requires valid context and state");
   }
+  state_->published.store(false, std::memory_order_relaxed);
   const size_t wcount = std::max<size_t>(1, worker_count);
   spill_store_ = &ctx->spill_store;
   guard_.emplace(&ctx->grant);
@@ -4165,7 +4166,9 @@ Status OocSharedCteSink::Combine(PipelineContext* ctx) {
 
 StatusOr<std::shared_ptr<PipelineSource>> OocSharedCteSink::Finalize(
     PipelineContext* /*ctx*/) {
-  return std::make_shared<EmptyPipelineSource>();
+  auto empty = std::make_shared<EmptyPipelineSource>();
+  state_->published.store(true, std::memory_order_release);
+  return empty;
 }
 
 OocSharedCteSource::OocSharedCteSource(

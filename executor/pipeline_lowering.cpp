@@ -1,6 +1,4 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
-#include "executor/pipeline_lowering.hpp"
-
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -18,12 +16,18 @@
 #include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/constant_executor.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/high_access.hpp"
+#include "executor/detail/high_utils.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
+#include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "executor/detail/query_memory.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/search_predicate.hpp"
 #include "executor/full_scan.hpp"
+#include "executor/high_lowering.hpp"
 #include "executor/index_only_scan.hpp"
 #include "executor/index_scan.hpp"
 #include "executor/late_materialization_join.hpp"
@@ -44,45 +48,13 @@
 #include "expression/jit.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
-#include "plan/aggregation_plan.hpp"
-#include "plan/apply_plan.hpp"
-#include "plan/band_join_plan.hpp"
-#include "plan/bitmap_scan_plan.hpp"
-#include "plan/distinct_plan.hpp"
-#include "plan/empty_plan.hpp"
-#include "plan/full_scan_plan.hpp"
-#include "plan/group_by_plan.hpp"
-#include "plan/incremental_sort_plan.hpp"
-#include "plan/index_only_scan_plan.hpp"
-#include "plan/index_scan_plan.hpp"
-#include "plan/index_skip_scan_plan.hpp"
-#include "plan/late_materialization_join_plan.hpp"
-#include "plan/limit_plan.hpp"
-#include "plan/merge_join_plan.hpp"
-#include "plan/minmax_index_plan.hpp"
-#include "plan/multi_index_covering_scan_plan.hpp"
-#include "plan/product_plan.hpp"
-#include "plan/projection_plan.hpp"
-#include "plan/recursive_cte_plan.hpp"
-#include "plan/relation_rename_plan.hpp"
-#include "plan/rpt_transfer_pass.hpp"
-#include "plan/sample_plan.hpp"
-#include "plan/selection_plan.hpp"
-#include "plan/set_operation_plan.hpp"
-#include "plan/skip_scan_distinct_plan.hpp"
-#include "plan/sort_distinct_plan.hpp"
-#include "plan/sort_plan.hpp"
-#include "plan/topn_plan.hpp"
-#include "plan/unnest_plan.hpp"
-#include "plan/values_plan.hpp"
-#include "plan/window_plan.hpp"
-#include "plan/zigzag_join_plan.hpp"
+#include "expression/scan_access.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb {
+using namespace high_detail;
 namespace {
 
-using PK = PlanKind;
 using TT = TypeTag;
 using VT = ValueType;
 using JK = JoinKind;
@@ -106,16 +78,12 @@ using std::vector;
 inline Status Err(SC c, const char* msg) { return StatusError(c, msg); }
 struct LowerCtx {
   TransactionContext& ctx;
-  const CustomPlanLowerer& hook;
   PipelineGraph* graph;
-  Status operator()(const Plan& p, LoweredStream* o) const {
-    return PipelineLowering::LowerNode(p, ctx, hook, graph, o);
-  }
+  const HighProgram& high;
+  const HighProgram::Node* consumer;
+  Status Input(LoweredStream* stream, vector<size_t>* layout = nullptr,
+               size_t edge = 0) const;
 };
-template <typename T>
-const T* As(const PlanBase* b) noexcept {
-  return static_cast<const T*>(b);
-}
 template <typename T, typename U>
 T* Dyn(U* p) noexcept {
   return dynamic_cast<T*>(p);
@@ -125,22 +93,21 @@ Executor MakeStreamExec(PipelineContext* pctx, SrcPtr src, OpVec ops,
                         const char* name);
 
 std::atomic<size_t> g_semi_reduction_max_domain_keys{size_t{1} << 20};
-constexpr size_t kUnknownCardinalityGrantFloor = size_t{64} << 20;
-constexpr size_t kMaxSizeT = std::numeric_limits<size_t>::max();
 
 struct RptLoweringTracker {
   struct JoinBuildRecord {
     shared_ptr<OocHashJoinContext> join_ctx;
     size_t build_stage_id{0};
+    std::span<const slot_t> logical_keys;
   };
   bool recording_transfer_scan{false};
-  std::unordered_map<const PlanBase*, vector<SrcPtr>> main_leaf_sources;
-  std::unordered_map<const PlanBase*, size_t> main_leaf_first_stage;
-  std::unordered_map<const PlanBase*, vector<SrcPtr>> transfer_leaf_sources;
-  std::unordered_map<const ProductPlan*, JoinBuildRecord> join_builds;
-  void RecordLeafSource(const PlanBase* leaf, const SrcPtr& src,
+  std::unordered_map<uint64_t, vector<SrcPtr>> main_leaf_sources;
+  std::unordered_map<uint64_t, size_t> main_leaf_first_stage;
+  std::unordered_map<uint64_t, vector<SrcPtr>> transfer_leaf_sources;
+  std::unordered_map<uint64_t, JoinBuildRecord> join_builds;
+  void RecordLeafSource(uint64_t leaf, const SrcPtr& src,
                         size_t cur_stage_count) {
-    if (leaf == nullptr || src == nullptr) {
+    if (!leaf || src == nullptr) {
       return;
     }
     if (recording_transfer_scan) {
@@ -154,84 +121,16 @@ struct RptLoweringTracker {
 
 thread_local RptLoweringTracker* g_rpt_tracker = nullptr;
 
-size_t SaturatingAdd(size_t a, size_t b) noexcept {
-  return a > kMaxSizeT - b ? kMaxSizeT : a + b;
-}
-
-size_t SaturatingMul(size_t a, size_t b) noexcept {
-  return b != 0 && a > kMaxSizeT / b ? kMaxSizeT : a * b;
-}
-
-bool IsStreamingLeafPlan(const PlanBase* base) noexcept {
-  if (base == nullptr) {
-    return false;
-  }
-  switch (base->NodeKind()) {
-    case PK::kFullScan:
-    case PK::kIndexScan:
-    case PK::kIndexOnlyScan:
-    case PK::kValues:
-    case PK::kEmpty:
-    case PK::kDummyScan:
-    case PK::kSkipScanDistinct:
+bool IsStreamingLeaf(HighOp kind) noexcept {
+  switch (kind) {
+    case HighOp::kScan:
+    case HighOp::kIndexScan:
+    case HighOp::kIndexOnlyScan:
+    case HighOp::kSkipScanDistinct:
       return true;
     default:
       return false;
   }
-}  // namespace
-
-bool SupportsScanFilterOrigin(const PlanBase* base) noexcept {
-  if (base == nullptr) {
-    return false;
-  }
-  const PlanKind k = base->NodeKind();
-  return k == PK::kFullScan || k == PK::kIndexScan || k == PK::kIndexOnlyScan;
-}
-
-optional<size_t> ResolveColumnOffset(const Schema& schema,
-                                     const ColumnName& name) {
-  const int off = schema.Offset(name);
-  if (off < 0 || std::cmp_greater_equal(off, schema.ColumnCount())) {
-    return nullopt;
-  }
-  return static_cast<size_t>(off);
-}
-
-optional<size_t> ResolveColumnExprOffset(const Schema& schema,
-                                         const Expression& expr) {
-  if (!expr || expr->Type() != TT::kColumnValue) {
-    return nullopt;
-  }
-  return ResolveColumnOffset(schema, expr->AsColumnValue().GetColumnName());
-}
-
-bool TryResolveSimpleColumns(const Schema& schema,
-                             const vector<NamedExpression>& cols,
-                             vector<size_t>* out) {
-  out->clear();
-  out->reserve(cols.size());
-  for (const NamedExpression& ne : cols) {
-    const auto off = ResolveColumnExprOffset(schema, ne.expression);
-    if (!off.has_value()) {
-      return false;
-    }
-    out->push_back(*off);
-  }
-  return !cols.empty();
-}
-
-bool ResolveKeyOffsets(const Schema& schema, const vector<ColumnName>& cols,
-                       vector<slot_t>* out) {
-  out->clear();
-  out->reserve(cols.size());
-  for (const ColumnName& col : cols) {
-    const auto off = ResolveColumnOffset(schema, col);
-    if (!off.has_value()) {
-      return false;
-    }
-    out->push_back(static_cast<slot_t>(*off));
-  }
-  return true;
 }
 
 bool SameColumnNames(const Schema& a, const Schema& b) {
@@ -240,19 +139,6 @@ bool SameColumnNames(const Schema& a, const Schema& b) {
   }
   for (size_t i = 0; i < a.ColumnCount(); ++i) {
     if (a.GetColumn(i).Name() != b.GetColumn(i).Name()) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool SchemasMatchColumns(const Schema& a, const Schema& b) {
-  if (!SameColumnNames(a, b)) {
-    return false;
-  }
-  for (size_t i = 0; i < a.ColumnCount(); ++i) {
-    if (a.GetColumn(i).Type() != b.GetColumn(i).Type() ||
-        a.GetColumn(i).IsUnsigned() != b.GetColumn(i).IsUnsigned()) {
       return false;
     }
   }
@@ -270,13 +156,14 @@ Status ReturnSource(LoweredStream* out, SrcPtr src, Schema schema) {
   return Status::kSuccess;
 }
 
-void RecordSingleLeafOrigin(const PlanBase* base, SrcPtr src,
+void RecordSingleLeafOrigin(const HighProgram::Node& ins, SrcPtr src,
                             const PipelineGraph* graph, LoweredStream* out) {
-  if (!SupportsScanFilterOrigin(base)) {
+  if (ins.op != HighOp::kScan && ins.op != HighOp::kIndexScan &&
+      ins.op != HighOp::kIndexOnlyScan) {
     return;
   }
   if (g_rpt_tracker != nullptr) {
-    g_rpt_tracker->RecordLeafSource(base, src, graph->stages.size());
+    g_rpt_tracker->RecordLeafSource(ins.resource_id, src, graph->stages.size());
   }
   LoweredStream::ScanOrigin origin;
   origin.leaves.push_back(LoweredStream::LeafRef{.leaf_source = std::move(src),
@@ -298,18 +185,26 @@ InStream ToInputStream(LoweredStream s, optional<Schema> override_schema = {}) {
   };
 }
 
-template <typename KeyT>
-vector<KeySpec> ToSortKeySpecs(const vector<KeyT>& keys) {
+// Translate a verified logical slot exactly once at its physical boundary.
+StatusOr<slot_t> PhysicalSlot(size_t logical, const vector<size_t>* layout) {
+  if (!layout || layout->empty()) return static_cast<slot_t>(logical);
+  const auto it = rg::lower_bound(*layout, logical);
+  if (it == layout->end() || *it != logical)
+    return Err(SC::kInvalidArgument, "HighIR lost a required key");
+  return static_cast<slot_t>(it - layout->begin());
+}
+StatusOr<vector<KeySpec>> ToSortKeySpecs(
+    const vector<HighOrderKey>& keys, const vector<size_t>* layout = nullptr) {
   vector<KeySpec> specs;
   specs.reserve(keys.size());
-  for (const KeyT& k : keys) {
-    specs.push_back(KeySpec{
-        .expression = k.expression,
-        .ascending = k.ascending,
-        .nulls_first = k.nulls_first,
-        .collation = k.collation,
-        .column_slot = nullopt,
-    });
+  for (const auto& k : keys) {
+    auto slot = k.column_slot;
+    if (slot) {
+      ASSIGN_OR_RETURN(slot_t, physical, PhysicalSlot(*slot, layout));
+      slot = physical;
+    }
+    specs.push_back(
+        {k.expression, k.ascending, k.nulls_first, k.collation, slot});
   }
   return specs;
 }
@@ -353,14 +248,7 @@ SinkT* FindUpstreamSink(const PipelineGraph* graph,
 
 OocGroupAggSink* FindUpstreamGroupAgg(const PipelineGraph* graph,
                                       const LoweredStream& stream) {
-  PipelineSink* raw = FindUpstreamSinkRaw(graph, stream);
-  if (auto* agg = Dyn<OocGroupAggSink>(raw)) {
-    return agg;
-  }
-  if (auto* fused = Dyn<OocFusedHashProbeAggSink>(raw)) {
-    return fused->AggSink();
-  }
-  return nullptr;
+  return FindUpstreamSink<OocGroupAggSink>(graph, stream);
 }
 
 void SetPrimaryRfBinding(OocHashJoinSpec* spec, size_t key_count) {
@@ -376,11 +264,11 @@ void SetPrimaryRfBinding(OocHashJoinSpec* spec, size_t key_count) {
   }
 }
 
-void AttachJoinDynamicFilter(const ProductPlan& prod,
+void AttachJoinDynamicFilter(const HighJoin& prod,
                              const vector<slot_t>& probe_cols,
                              const LoweredStream& probe_stream,
                              OocHashJoinSpec* spec) {
-  if (!prod.PrefersDynamicFilter() || probe_cols.empty() ||
+  if (!prod.dynamic_filter || probe_cols.empty() ||
       !probe_stream.scan_origin.has_value() ||
       rg::any_of(spec->key_null_safe, [](bool s) { return s; })) {
     return;
@@ -429,447 +317,6 @@ void AttachJoinDynamicFilter(const ProductPlan& prod,
   SetPrimaryRfBinding(spec, probe_cols.size());
 }
 
-size_t EstimateRowSetMemoryBytes(size_t rows, size_t cols,
-                                 size_t extra_per_row = 0) noexcept {
-  if (rows == 0) {
-    return 0;
-  }
-  constexpr size_t kEstCellBytes = 48;
-  constexpr size_t kEstRowOverhead = 64;
-  const size_t per_row = SaturatingAdd(
-      SaturatingAdd(SaturatingMul(std::max<size_t>(1, cols), kEstCellBytes),
-                    kEstRowOverhead),
-      extra_per_row);
-  return SaturatingMul(rows, per_row);
-}
-
-size_t EstimateStreamMemoryBytes(const PlanBase* plan,
-                                 size_t extra_per_row = 0) noexcept {
-  return plan == nullptr ? 0
-                         : EstimateRowSetMemoryBytes(
-                               plan->EmitRowCount(),
-                               plan->GetSchema().ColumnCount(), extra_per_row);
-}
-
-const PlanBase* StreamingUnaryChild(const PlanBase* base) noexcept {
-  switch (base->NodeKind()) {
-    case PK::kRelationRename:
-      return As<RelationRenamePlan>(base)->GetSource().get();
-    case PK::kSelection:
-      return As<SelectionPlan>(base)->Src().get();
-    case PK::kProjection:
-      return As<ProjectionPlan>(base)->GetSource().get();
-    case PK::kLimit:
-      return As<LimitPlan>(base)->Src().get();
-    case PK::kSortDistinct:
-      return As<SortDistinctPlan>(base)->Child().get();
-    default:
-      return nullptr;
-  }
-}
-
-const PlanBase* WholeChildBufferedInput(const PlanBase* base) noexcept {
-  switch (base->NodeKind()) {
-    case PK::kSort:
-      return As<SortPlan>(base)->Child().get();
-    case PK::kWindow:
-      return As<WindowPlan>(base)->GetSource().get();
-    case PK::kIncrementalSort:
-      return As<IncrementalSortPlan>(base)->Child().get();
-    default:
-      return nullptr;
-  }
-}
-
-bool IsKnownZeroRowPlan(  // NOLINT(misc-no-recursion)
-    const PlanBase* base, size_t depth = 0) noexcept {
-  if (base == nullptr || depth >= 64) {
-    return base == nullptr;
-  }
-  if (const PlanBase* c = StreamingUnaryChild(base)) {
-    return IsKnownZeroRowPlan(c, depth + 1);
-  }
-  if (const PlanBase* c = WholeChildBufferedInput(base)) {
-    return IsKnownZeroRowPlan(c, depth + 1);
-  }
-  switch (base->NodeKind()) {
-    case PK::kEmpty:
-      return true;
-    case PK::kValues:
-      return base->EmitRowCount() == 0;
-    case PK::kTopN:
-      return IsKnownZeroRowPlan(As<TopNPlan>(base)->Child().get(), depth + 1);
-    case PK::kDistinct:
-      return IsKnownZeroRowPlan(As<DistinctPlan>(base)->Child().get(),
-                                depth + 1);
-    case PK::kSample:
-      return IsKnownZeroRowPlan(As<SamplePlan>(base)->Child().get(), depth + 1);
-    case PK::kUnnest: {
-      const auto* u = As<UnnestPlan>(base);
-      return u->Child() != nullptr &&
-             IsKnownZeroRowPlan(u->Child().get(), depth + 1);
-    }
-    case PK::kAggregation: {
-      const auto* agg = As<AggregationPlan>(base);
-      // Scalar aggregation always emits 1 row even on 0 input rows.
-      return !agg->GroupKeys().empty() &&
-             IsKnownZeroRowPlan(agg->Child().get(), depth + 1);
-    }
-    case PK::kGroupBy: {
-      const auto* gb = As<GroupByPlan>(base);
-      return gb->EmitRowCount() == 0 &&
-             IsKnownZeroRowPlan(gb->Child().get(), depth + 1);
-    }
-    default:
-      return false;
-  }
-}
-
-bool HasOpaqueExecutorPlan(  // NOLINT(misc-no-recursion)
-    const PlanBase* base, size_t depth = 0) noexcept {
-  if (base == nullptr || depth >= 64) {
-    return false;
-  }
-  if (const PlanBase* c = StreamingUnaryChild(base)) {
-    return HasOpaqueExecutorPlan(c, depth + 1);
-  }
-  if (const PlanBase* c = WholeChildBufferedInput(base)) {
-    return HasOpaqueExecutorPlan(c, depth + 1);
-  }
-  switch (base->NodeKind()) {
-    case PK::kOther:
-      return true;
-    case PK::kSetOperation:
-      return rg::any_of(As<SetOperationPlan>(base)->Children(),
-                        [depth](const Plan& ch) {
-                          return HasOpaqueExecutorPlan(ch.get(), depth + 1);
-                        });
-    case PK::kTopN:
-      return HasOpaqueExecutorPlan(As<TopNPlan>(base)->Child().get(),
-                                   depth + 1);
-    case PK::kDistinct:
-      return HasOpaqueExecutorPlan(As<DistinctPlan>(base)->Child().get(),
-                                   depth + 1);
-    default:
-      return false;
-  }
-}
-
-size_t FloorIfUnknown(size_t own, const PlanBase* child) noexcept {
-  if (HasOpaqueExecutorPlan(child)) {
-    return std::max(own, kUnknownCardinalityGrantFloor);
-  }
-  return own == 0 && !IsKnownZeroRowPlan(child) ? kUnknownCardinalityGrantFloor
-                                                : own;
-}
-
-// Recursively sums blocking working-set estimates across `base` so outer scalar
-// aggregates or LIMIT wrappers do not crush the memory grant.
-size_t EstimatePlanMemoryBytes(  // NOLINT(misc-no-recursion)
-    const PlanBase* base, size_t depth = 0) noexcept {
-  if (base == nullptr || depth >= 256) {
-    return 0;
-  }
-  if (const PlanBase* c = StreamingUnaryChild(base)) {
-    return EstimatePlanMemoryBytes(c, depth + 1);
-  }
-  if (const PlanBase* c = WholeChildBufferedInput(base)) {
-    return SaturatingAdd(EstimatePlanMemoryBytes(c, depth + 1),
-                         FloorIfUnknown(EstimateStreamMemoryBytes(c), c));
-  }
-  switch (base->NodeKind()) {
-    case PK::kTopN: {
-      const auto* topn = As<TopNPlan>(base);
-      const PlanBase* child = topn->Child().get();
-      const bool opaque_child = HasOpaqueExecutorPlan(child);
-      const size_t child_rows = child != nullptr ? child->EmitRowCount() : 0;
-      const size_t keep_cap = SaturatingAdd(topn->Limit(), topn->Offset());
-      const size_t buffered =
-          topn->WithTies()
-              ? child_rows
-              : (opaque_child ? keep_cap : std::min(child_rows, keep_cap));
-      const size_t cols =
-          (child != nullptr ? child : base)->GetSchema().ColumnCount();
-      size_t own = EstimateRowSetMemoryBytes(buffered, cols);
-      if (topn->WithTies()) {
-        own = FloorIfUnknown(own, child);
-      } else if (opaque_child) {
-        // Opaque child executors (e.g. PreparedExecutorPlan) report dummy
-        // cardinality; give bounded TopN enough headroom for wide VARCHAR rows.
-        own = std::max<size_t>(own, size_t{4} << 20);
-      }
-      return SaturatingAdd(EstimatePlanMemoryBytes(child, depth + 1), own);
-    }
-    case PK::kDistinct: {
-      const PlanBase* child = As<DistinctPlan>(base)->Child().get();
-      const size_t own =
-          FloorIfUnknown(std::max(EstimateStreamMemoryBytes(base, 32),
-                                  EstimateStreamMemoryBytes(child, 32)),
-                         child);
-      return SaturatingAdd(EstimatePlanMemoryBytes(child, depth + 1), own);
-    }
-    case PK::kAggregation: {
-      const auto* agg = As<AggregationPlan>(base);
-      const PlanBase* child = agg->Child().get();
-      const size_t child_mem = EstimatePlanMemoryBytes(child, depth + 1);
-      const bool needs_full_buf =
-          rg::any_of(agg->Aggregates(), [](const NamedExpression& ne) {
-            if (!ne.expression || ne.expression->Type() != TT::kAggregateExp) {
-              return false;
-            }
-            const auto& ae = ne.expression->AsAggregateExpression();
-            return ae.Distinct() || ae.NeedsGroupContext();
-          });
-      size_t own = 0;
-      if (!agg->GroupKeys().empty() || needs_full_buf) {
-        size_t est = EstimateStreamMemoryBytes(base, 64);
-        if (needs_full_buf) {
-          const size_t full_est = EstimateStreamMemoryBytes(child, 128);
-          est =
-              std::max(est, full_est > (std::numeric_limits<size_t>::max() / 4)
-                                ? std::numeric_limits<size_t>::max()
-                                : full_est * 4);
-        } else if (agg->Having() != nullptr && child != nullptr &&
-                   child->EmitRowCount() > 0) {
-          // HAVING filters after building the full pre-HAVING group table.
-          const size_t pre_having_groups =
-              std::max<size_t>(1, child->EmitRowCount() / 4);
-          est = std::max(
-              est, EstimateRowSetMemoryBytes(
-                       pre_having_groups, base->GetSchema().ColumnCount(), 64));
-        }
-        own = FloorIfUnknown(est, child);
-        const bool has_varchar_key =
-            rg::any_of(agg->GroupKeys(), [&](const NamedExpression& ne) {
-              if (!ne.expression) {
-                return false;
-              }
-              const Schema& cs = base->GetSchema();
-              for (size_t i = 0;
-                   i < agg->GroupKeys().size() && i < cs.ColumnCount(); ++i) {
-                if (cs.GetColumn(i).Type() == ValueType::kVarChar) {
-                  return true;
-                }
-              }
-              return false;
-            });
-        if (has_varchar_key) {
-          const size_t acc_rows =
-              child != nullptr ? child->AccessRowCount() : 0;
-          if (acc_rows > 0) {
-            const size_t vc_bpr =
-                std::max<size_t>(128, base->GetSchema().ColumnCount() * 48);
-            own = std::max(own, SaturatingMul(acc_rows, vc_bpr));
-          } else {
-            own = std::max<size_t>(own, size_t{256U} << 20U);
-          }
-        }
-      }
-      return SaturatingAdd(child_mem, own);
-    }
-    case PK::kGroupBy: {
-      const PlanBase* child = As<GroupByPlan>(base)->Child().get();
-      return SaturatingAdd(
-          EstimatePlanMemoryBytes(child, depth + 1),
-          FloorIfUnknown(EstimateStreamMemoryBytes(base, 64), child));
-    }
-    case PK::kProduct: {
-      const auto* prod = As<ProductPlan>(base);
-      size_t total = SaturatingAdd(
-          EstimatePlanMemoryBytes(prod->Left().get(), depth + 1),
-          EstimatePlanMemoryBytes(prod->Right().get(), depth + 1));
-      if (prod->Right() != nullptr) {
-        const bool is_equi =
-            !prod->LeftKeys().empty() &&
-            prod->LeftKeys().size() == prod->RightKeys().size();
-        const PlanBase* side = (is_equi && prod->BuildLeft())
-                                   ? prod->Left().get()
-                                   : prod->Right().get();
-        // OocHashBuildSink spills at budget_bytes_ / 2 and join build inputs
-        // can exceed cardinality / VARCHAR-width estimates; request 4x headroom
-        // (clamped by QueryMemoryCoordinator to available query pool capacity).
-        size_t build_est = FloorIfUnknown(
-            EstimateStreamMemoryBytes(side, is_equi ? 32 : 0), side);
-        if (side != nullptr && side->NodeKind() != PK::kFullScan &&
-            side->EmitRowCount() <= 16 && !IsKnownZeroRowPlan(side)) {
-          build_est = std::max(build_est, kUnknownCardinalityGrantFloor);
-        }
-        const size_t headroom =
-            (side != nullptr && side->NodeKind() == PK::kProduct) ? 16 : 4;
-        total = SaturatingAdd(total, SaturatingMul(build_est, headroom));
-      }
-      return total;
-    }
-    case PK::kSetOperation: {
-      const auto* setop = As<SetOperationPlan>(base);
-      const bool buffers = setop->Operation() != SetOperationKind::kUnionAll;
-      size_t total = 0;
-      for (const Plan& child : setop->Children()) {
-        total = SaturatingAdd(total,
-                              EstimatePlanMemoryBytes(child.get(), depth + 1));
-        if (buffers) {
-          total = SaturatingAdd(
-              total, FloorIfUnknown(EstimateStreamMemoryBytes(child.get(), 32),
-                                    child.get()));
-        }
-      }
-      return total;
-    }
-    case PK::kMergeJoin: {
-      const auto* mj = As<MergeJoinPlan>(base);
-      return SaturatingAdd(
-          EstimatePlanMemoryBytes(mj->Left().get(), depth + 1),
-          EstimatePlanMemoryBytes(mj->Right().get(), depth + 1));
-    }
-    case PK::kBandJoin: {
-      const auto* bj = As<BandJoinPlan>(base);
-      return SaturatingAdd(
-          EstimatePlanMemoryBytes(bj->Left().get(), depth + 1),
-          EstimatePlanMemoryBytes(bj->Right().get(), depth + 1));
-    }
-    case PK::kLateMaterializationJoin:
-      return EstimatePlanMemoryBytes(
-          As<LateMaterializationJoinPlan>(base)->Left().get(), depth + 1);
-    case PK::kZigZagJoin: {
-      const auto* zz = As<ZigZagJoinPlan>(base);
-      return SaturatingAdd(
-          EstimatePlanMemoryBytes(zz->Left().get(), depth + 1),
-          EstimatePlanMemoryBytes(zz->Right().get(), depth + 1));
-    }
-    case PK::kApply: {
-      const auto* app = As<ApplyPlan>(base);
-      const size_t total = SaturatingAdd(
-          EstimatePlanMemoryBytes(app->Child().get(), depth + 1),
-          EstimatePlanMemoryBytes(app->InnerChild().get(), depth + 1));
-      return SaturatingAdd(
-          total,
-          FloorIfUnknown(EstimateStreamMemoryBytes(base), app->Child().get()));
-    }
-    case PK::kRecursiveCte: {
-      const size_t est = EstimateStreamMemoryBytes(base, 32);
-      return est == 0 ? kUnknownCardinalityGrantFloor : est;
-    }
-    case PK::kBitmapScan:
-    case PK::kMultiIndexCoveringScan:
-      return EstimateRowSetMemoryBytes(base->EmitRowCount(), 1);
-    case PK::kSample: {
-      const auto* samp = As<SamplePlan>(base);
-      const PlanBase* child = samp->Child().get();
-      const size_t child_mem = EstimatePlanMemoryBytes(child, depth + 1);
-      if (samp->Spec().method != TableSampleMethod::kReservoir) {
-        return child_mem;
-      }
-      return SaturatingAdd(
-          child_mem,
-          FloorIfUnknown(EstimateStreamMemoryBytes(base, 32), child));
-    }
-    case PK::kUnnest:
-      return EstimatePlanMemoryBytes(As<UnnestPlan>(base)->Child().get(),
-                                     depth + 1);
-    default:
-      return 0;
-  }
-}
-
-bool ChildHasAnyOrder(const Plan& child) {
-  if (!child) {
-    return false;
-  }
-  const Schema& schema = child->GetSchema();
-  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    const Expression col = ColumnValueExp(schema.GetColumn(i).Name());
-    if (child->IsOrderedBy({col}, {true}) ||
-        child->IsOrderedBy({col}, {false})) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool ChildOrderedOnPermutation(const Plan& child,
-                               const vector<Expression>& keys) {
-  const size_t n = keys.size();
-  vector<bool> used(n, false);
-  vector<Expression> prefix;
-  vector<bool> dirs;
-  prefix.reserve(n);
-  dirs.reserve(n);
-  for (size_t step = 0; step < n; ++step) {
-    bool matched = false;
-    for (size_t i = 0; i < n; ++i) {
-      if (used[i]) {
-        continue;
-      }
-      prefix.push_back(keys[i]);
-      dirs.push_back(true);
-      if (child->IsOrderedBy(prefix, dirs)) {
-        used[i] = true;
-        matched = true;
-        break;
-      }
-      dirs.back() = false;
-      if (child->IsOrderedBy(prefix, dirs)) {
-        used[i] = true;
-        matched = true;
-        break;
-      }
-      prefix.pop_back();
-      dirs.pop_back();
-    }
-    if (!matched) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool ChildOrderedOnAllColumns(const Plan& child) {
-  if (!child || child->OrderCollation() != Collation::kBinary) {
-    return false;
-  }
-  const Schema& schema = child->GetSchema();
-  const size_t n = schema.ColumnCount();
-  if (n == 0 || n > 16) {
-    return false;
-  }
-  vector<Expression> col_exprs;
-  col_exprs.reserve(n);
-  for (size_t i = 0; i < n; ++i) {
-    const ColumnName& name = schema.GetColumn(i).Name();
-    if (schema.Offset(name) != static_cast<int>(i)) {
-      return false;
-    }
-    col_exprs.push_back(ColumnValueExp(name));
-  }
-  return ChildOrderedOnPermutation(child, col_exprs);
-}
-
-bool ChildOrderedOnExpressions(const Plan& child,
-                               const vector<Expression>& keys) {
-  if (!child || keys.empty() || keys.size() > 16) {
-    return false;
-  }
-  const Schema& schema = child->GetSchema();
-  bool any_ci = false;
-  for (const Expression& k : keys) {
-    if (!k) {
-      return false;
-    }
-    if (CollationOfExpression(k) == Collation::kCaseInsensitive) {
-      any_ci = true;
-      continue;
-    }
-    if (const auto off = ResolveColumnExprOffset(schema, k);
-        off.has_value() &&
-        static_cast<Collation>(schema.GetColumn(*off).GetCollation()) ==
-            Collation::kCaseInsensitive) {
-      any_ci = true;
-    }
-  }
-  const bool child_ci = child->OrderCollation() == Collation::kCaseInsensitive;
-  return any_ci == child_ci && ChildOrderedOnPermutation(child, keys);
-}
-
 bool CanStreamCombineAggregates(const vector<Expression>& agg_owners,
                                 const Schema& input_schema) {
   for (const Expression& expr : agg_owners) {
@@ -891,202 +338,32 @@ bool CanStreamCombineAggregates(const vector<Expression>& agg_owners,
   return true;
 }
 
-bool ContainsOpaqueCapture(  // NOLINT(misc-no-recursion)
-    const Expression& expr) {
-  if (!expr) {
-    return false;
-  }
-  if (expr->Type() == TT::kQueryExp || expr->Type() == TT::kLambdaExp) {
-    return true;
-  }
-  return rg::any_of(ExpressionChildren(expr), ContainsOpaqueCapture);
-}
-
-Schema BuildSimpleProjectionSchema(const Schema& src_schema,
-                                   const vector<NamedExpression>& projections,
-                                   const vector<size_t>& proj_cols) {
+// An empty map means identity. Otherwise each physical slot names its
+// original logical ordinal. Consumers bind expressions against stream.schema.
+Schema SelectSchema(const Schema& source, const vector<size_t>& slots) {
+  if (slots.empty()) return source;
   vector<Column> cols;
-  cols.reserve(projections.size());
-  for (size_t i = 0; i < projections.size(); ++i) {
-    const Column& source = src_schema.GetColumn(proj_cols[i]);
-    if (projections[i].name.empty()) {
-      cols.push_back(source);
-    } else {
-      Column out(projections[i].name);
-      out.SetType(source.Type());
-      out.SetUnsigned(source.IsUnsigned());
-      cols.push_back(std::move(out));
-    }
-  }
-  return {"", std::move(cols)};
+  cols.reserve(slots.size());
+  for (size_t slot : slots) cols.push_back(source.GetColumn(slot));
+  return Schema(source.Name(), std::move(cols));
 }
 
-bool TryFuseFilterProjectIntoRange(OpVec* operators, size_t end_idx,
-                                   const vector<NamedExpression>& projections,
-                                   const Schema& src_schema,
-                                   const Schema* out_schema_opt) {
-  if (end_idx == 0 || projections.empty() ||
-      EnvOff("TINYLAMB_DISABLE_FUSED_FILTER_PROJECT")) {
-    return false;
-  }
-  size_t filter_idx = end_idx;
-  bool crossed_limit = false;
-  for (size_t i = end_idx; i > 0; --i) {
-    const auto* op = (*operators)[i - 1].get();
-    if (Dyn<const RenameOp>(op) != nullptr) {
-      continue;
-    }
-    if (Dyn<const LimitOp>(op) != nullptr) {
-      crossed_limit = true;
-      continue;
-    }
-    if (Dyn<const FilterOp>(op) != nullptr) {
-      filter_idx = i - 1;
-    }
-    break;
-  }
-  if (filter_idx == end_idx) {
-    return false;
-  }
-  const auto* filter_op = Dyn<const FilterOp>((*operators)[filter_idx].get());
-  if (filter_op == nullptr ||
-      filter_op->InputSchema().ColumnCount() != src_schema.ColumnCount()) {
-    return false;
-  }
-  vector<size_t> proj_cols;
-  if (TryResolveSimpleColumns(src_schema, projections, &proj_cols)) {
-    Expression pred = filter_op->Predicate();
-    Schema f_in_schema = filter_op->InputSchema();
-    Schema out_schema =
-        out_schema_opt != nullptr
-            ? *out_schema_opt
-            : BuildSimpleProjectionSchema(src_schema, projections, proj_cols);
-    (*operators)[filter_idx] = make_shared<FusedFilterProjectOp>(
-        std::move(pred), projections, std::move(proj_cols),
-        std::move(f_in_schema), std::move(out_schema));
-    return true;
-  }
-  // Expression projections must not cross LimitOp (fallible expressions).
-  if (crossed_limit) {
-    return false;
-  }
-  vector<size_t> needed_cols;
-  vector<std::pair<ColumnName, size_t>> touched_offsets;
-  for (const auto& named : projections) {
-    if (!named.expression || ContainsOpaqueCapture(named.expression)) {
-      return false;
-    }
-    for (const ColumnName& col_name : named.expression->TouchedColumns()) {
-      const auto off = ResolveColumnOffset(src_schema, col_name);
-      if (!off.has_value()) {
-        return false;
-      }
-      needed_cols.push_back(*off);
-      touched_offsets.emplace_back(col_name, *off);
-    }
-  }
-  rg::sort(needed_cols);
-  needed_cols.erase(std::unique(needed_cols.begin(), needed_cols.end()),
-                    needed_cols.end());
-  if (needed_cols.size() >= src_schema.ColumnCount()) {
-    bool can_stage_jit =
-        BytecodeEnabled() && !EnvOff("TINYLAMB_DISABLE_STAGE_JIT");
-    if (can_stage_jit) {
-      vector<Expression> proj_exprs;
-      proj_exprs.reserve(projections.size());
-      for (const auto& named : projections) {
-        if (!named.expression) {
-          can_stage_jit = false;
-          break;
-        }
-        proj_exprs.push_back(named.expression);
-      }
-      can_stage_jit =
-          can_stage_jit && JitStageProgram::TryCompileFilterProject(
-                               filter_op->Predicate(), proj_exprs, src_schema)
-                               .has_value();
-    }
-    if (!can_stage_jit) {
-      return false;
-    }
-  }
-  vector<Column> narrow_cols;
-  narrow_cols.reserve(needed_cols.size());
-  for (const size_t c : needed_cols) {
-    narrow_cols.push_back(src_schema.GetColumn(c));
-  }
-  Schema narrow_schema(string(src_schema.Name()), std::move(narrow_cols));
-  for (const auto& [col_name, orig_off] : touched_offsets) {
-    const int noff = narrow_schema.Offset(col_name);
-    if (noff < 0 || static_cast<size_t>(noff) >= needed_cols.size() ||
-        needed_cols[static_cast<size_t>(noff)] != orig_off) {
-      return false;
-    }
-  }
-  Expression pred = filter_op->Predicate();
-  Schema f_in_schema = filter_op->InputSchema();
-  Schema out_schema =
-      out_schema_opt != nullptr ? *out_schema_opt : Schema("", {});
-  (*operators)[filter_idx] = make_shared<FusedFilterProjectOp>(
-      std::move(pred), projections, std::move(needed_cols),
-      std::move(f_in_schema), std::move(narrow_schema), std::move(out_schema),
-      /*evaluate_expressions=*/true);
-  return true;
-}
-
-void FusePipelineStageOperators(PipelineGraph* graph) {
-  if (graph == nullptr || EnvOff("TINYLAMB_DISABLE_FUSED_FILTER_PROJECT")) {
-    return;
-  }
-  for (PipelineStage& stage : graph->stages) {
-    for (size_t i = 0; i < stage.operators.size();) {
-      const auto* proj_op = Dyn<const ProjectOp>(stage.operators[i].get());
-      if (proj_op != nullptr && TryFuseFilterProjectIntoRange(
-                                    &stage.operators, i, proj_op->Expressions(),
-                                    proj_op->InputSchema(), nullptr)) {
-        stage.operators.erase(stage.operators.begin() +
-                              static_cast<std::ptrdiff_t>(i));
-      } else {
-        ++i;
-      }
-    }
-  }
-}
-
-bool TryFuseSortOutputProjection(PipelineGraph* graph, LoweredStream* stream,
-                                 const vector<NamedExpression>& columns,
-                                 const Schema& src_schema,
-                                 const Schema& out_schema) {
-  if (stream == nullptr || !stream->operators.empty() || columns.empty()) {
-    return false;
-  }
-  auto* sort_sink = FindUpstreamSink<OocSortSink>(graph, *stream);
-  if (sort_sink == nullptr ||
-      !SameColumnNames(sort_sink->OutputSchema(), src_schema)) {
-    return false;
-  }
-  vector<size_t> raw_slots;
-  if (!TryResolveSimpleColumns(src_schema, columns, &raw_slots)) {
-    return false;
-  }
-  vector<slot_t> slots;
-  slots.reserve(raw_slots.size());
-  const auto& existing_proj = sort_sink->OutputProjection();
-  for (const size_t off : raw_slots) {
-    if (off > std::numeric_limits<slot_t>::max()) {
-      return false;
-    }
-    if (existing_proj.has_value()) {
-      if (off >= existing_proj->size()) {
-        return false;
-      }
-      slots.push_back((*existing_proj)[off]);
-    } else {
-      slots.push_back(static_cast<slot_t>(off));
-    }
-  }
-  sort_sink->SetOutputProjection(std::move(slots), out_schema);
-  return true;
+// Only consumers which can rebind their inputs request a layout. Opaque
+// boundaries (including external hooks) keep their declared positional ABI.
+Status LowerCtx::Input(LoweredStream* stream, vector<size_t>* layout,
+                       size_t edge) const {
+  if (edge >= consumer->inputs.size())
+    return Err(SC::kInvalidArgument, "missing High IR operand");
+  const auto& input = consumer->inputs[edge];
+  const auto count = static_cast<size_t>(rg::count(input.required, uint8_t{1}));
+  if (layout) layout->clear();
+  const bool narrow = layout && count && count != input.required.size();
+  RETURN_IF_FAIL(HighLowering::LowerInstruction(
+      high, input.producer, ctx, graph, stream, narrow ? layout : nullptr));
+  if (!narrow) return Status::kSuccess;
+  return graph->BindInputColumns(input, *stream, *layout,
+                                 consumer->op == HighOp::kMap,
+                                 g_rpt_tracker != nullptr);
 }
 
 bool AreOperatorsRescannable(const OpVec& ops) {
@@ -1094,25 +371,8 @@ bool AreOperatorsRescannable(const OpVec& ops) {
     const PipelineOperator* p = op.get();
     return p != nullptr && (Dyn<const FilterOp>(p) != nullptr ||
                             Dyn<const ProjectOp>(p) != nullptr ||
-                            Dyn<const FusedFilterProjectOp>(p) != nullptr ||
                             Dyn<const RenameOp>(p) != nullptr);
   });
-}
-
-const Index* ZigZagIndexOf(const Plan& plan) {
-  if (!plan) {
-    return nullptr;
-  }
-  switch (plan->NodeKind()) {
-    case PK::kIndexScan:
-      return &As<IndexScanPlan>(plan.get())->GetIndex();
-    case PK::kIndexOnlyScan:
-      return &As<IndexOnlyScanPlan>(plan.get())->GetIndex();
-    case PK::kIndexSkipScan:
-      return ZigZagIndexOf(As<IndexSkipScanPlan>(plan.get())->GetSource());
-    default:
-      return nullptr;
-  }
 }
 
 void DumpWrappedStreamExplain(std::ostream& os, int indent,
@@ -1253,295 +513,8 @@ class LazyAdaptedPipelineSource final : public PipelineSource {
   Executor exec_;
 };
 
-Expression SubstituteProjectColumns(  // NOLINT(misc-no-recursion)
-    const Expression& expr, const Schema& proj_schema,
-    const vector<NamedExpression>& proj_cols) {
-  if (!expr) {
-    return nullptr;
-  }
-  switch (expr->Type()) {
-    case TT::kConstantValue:
-      return expr;
-    case TT::kColumnValue: {
-      const int off = proj_schema.Offset(expr->AsColumnValue().GetColumnName());
-      return (off >= 0 && static_cast<size_t>(off) < proj_cols.size())
-                 ? proj_cols[static_cast<size_t>(off)].expression
-                 : nullptr;
-    }
-    case TT::kBinaryExp: {
-      const auto& bin = expr->AsBinaryExpression();
-      Expression lhs =
-          SubstituteProjectColumns(bin.Left(), proj_schema, proj_cols);
-      Expression rhs =
-          SubstituteProjectColumns(bin.Right(), proj_schema, proj_cols);
-      return (lhs && rhs)
-                 ? BinaryExpressionExp(std::move(lhs), bin.Op(), std::move(rhs))
-                 : nullptr;
-    }
-    case TT::kUnaryExp: {
-      const auto& un = expr->AsUnaryExpression();
-      Expression child =
-          SubstituteProjectColumns(un.Child(), proj_schema, proj_cols);
-      return child ? UnaryExpressionExp(std::move(child), un.Op()) : nullptr;
-    }
-    case TT::kCastExp: {
-      const auto& cast = expr->AsCastExpression();
-      Expression child =
-          SubstituteProjectColumns(cast.Child(), proj_schema, proj_cols);
-      return child ? make_shared<CastExpression>(std::move(child),
-                                                 cast.TargetTypeName(),
-                                                 cast.ReturnNullOnError())
-                   : nullptr;
-    }
-    default:
-      return nullptr;
-  }
-}
-
-SinkPtr TryFuseFilterStageAggregate(const AggregationPlan& plan,
-                                    const vector<Expression>& agg_owners,
-                                    LoweredStream* stream) {
-  if (EnvOff("TINYLAMB_DISABLE_FUSED_FILTER_AGG") || !BytecodeEnabled() ||
-      !plan.GroupKeys().empty() || plan.Aggregates().empty() ||
-      plan.Aggregates().size() > 32 || plan.Child() == nullptr) {
-    return nullptr;
-  }
-  const Schema agg_input_schema = plan.Child()->GetSchema();
-  const Schema& out_schema = plan.GetSchema();
-  if (out_schema.ColumnCount() != plan.Aggregates().size()) {
-    return nullptr;
-  }
-  bool all_out_jit_ok = true;
-  for (size_t i = 0; i < out_schema.ColumnCount(); ++i) {
-    const Column& col = out_schema.GetColumn(i);
-    if ((col.Type() == VT::kInt64 && !col.IsUnsigned()) ||
-        col.Type() == VT::kDouble) {
-      continue;
-    }
-    all_out_jit_ok = false;
-    if (col.Type() != VT::kDate) {
-      return nullptr;
-    }
-  }
-  size_t op_count = stream->operators.size();
-  while (op_count > 0 &&
-         Dyn<const RenameOp>(stream->operators[op_count - 1].get()) !=
-             nullptr) {
-    --op_count;
-  }
-  const size_t skipped_renames = stream->operators.size() - op_count;
-  size_t tail = 0;
-  Expression predicate;
-  const vector<NamedExpression>* proj_exprs = nullptr;
-  Schema raw_schema = agg_input_schema;
-  OpPtr fallback_filter;
-  OpPtr fallback_project;
-  if (op_count > 0) {
-    const PipelineOperator* last = stream->operators[op_count - 1].get();
-    if (const auto* fused_fp = Dyn<const FusedFilterProjectOp>(last)) {
-      tail = 1 + skipped_renames;
-      predicate = fused_fp->Predicate();
-      proj_exprs = &fused_fp->Expressions();
-      raw_schema = fused_fp->InputSchema();
-      fallback_filter = make_shared<FilterOp>(predicate, raw_schema);
-      fallback_project = make_shared<ProjectOp>(*proj_exprs, raw_schema);
-    } else if (const auto* proj_op = Dyn<const ProjectOp>(last)) {
-      proj_exprs = &proj_op->Expressions();
-      raw_schema = proj_op->InputSchema();
-      fallback_project = stream->operators[op_count - 1];
-      tail = 1 + skipped_renames;
-      if (op_count >= 2) {
-        if (const auto* filter_op =
-                Dyn<const FilterOp>(stream->operators[op_count - 2].get());
-            filter_op != nullptr &&
-            SchemasMatchColumns(filter_op->InputSchema(),
-                                proj_op->InputSchema())) {
-          tail = 2 + skipped_renames;
-          predicate = filter_op->Predicate();
-          raw_schema = filter_op->InputSchema();
-          fallback_filter = stream->operators[op_count - 2];
-        }
-      }
-    } else if (const auto* filter_op = Dyn<const FilterOp>(last);
-               filter_op != nullptr &&
-               SchemasMatchColumns(filter_op->InputSchema(),
-                                   agg_input_schema)) {
-      tail = 1 + skipped_renames;
-      predicate = filter_op->Predicate();
-      raw_schema = filter_op->InputSchema();
-      fallback_filter = stream->operators[op_count - 1];
-    }
-  }
-  if (predicate && ContainsQuery(predicate)) {
-    return nullptr;
-  }
-  optional<BytecodeProgram> pred_bc;
-  if (predicate) {
-    pred_bc = BytecodeCompiler::Compile(predicate, raw_schema);
-    if (!pred_bc || pred_bc->ResultType() != VT::kInt64) {
-      return nullptr;
-    }
-  }
-  vector<JitStageAggKind> agg_kinds;
-  vector<optional<BytecodeProgram>> agg_bcs;
-  vector<OocFusedFilterAggSink::ColumnarAggInput> columnar_inputs;
-  agg_kinds.reserve(plan.Aggregates().size());
-  agg_bcs.reserve(plan.Aggregates().size());
-  columnar_inputs.reserve(plan.Aggregates().size());
-  bool all_count_star = true;
-  bool jit_capable = !EnvOff("TINYLAMB_DISABLE_STAGE_JIT") && all_out_jit_ok;
-  for (const NamedExpression& named : plan.Aggregates()) {
-    if (!named.expression || named.expression->Type() != TT::kAggregateExp) {
-      return nullptr;
-    }
-    const auto& ae = named.expression->AsAggregateExpression();
-    if (ae.Distinct() || ae.HasWhereFilter() || ae.NeedsGroupContext() ||
-        ae.HasInnerGroupBy() || ae.Having() != AggregateHavingModifier::kNone ||
-        ae.InnerLimit() || !ae.InnerOrderBy().empty() || ae.SecondaryArg() ||
-        !ae.ExtraArgs().empty() || !ae.TrailingArgs().empty()) {
-      return nullptr;
-    }
-    const AggregationType agg_type = ae.GetType();
-    const bool count_star =
-        agg_type == AT::kCount &&
-        (ae.Child() == nullptr ||
-         (ae.Child()->Type() == TT::kColumnValue &&
-          ae.Child()->AsColumnValue().GetColumnName().name == "*"));
-    JitStageAggKind kind = JitStageAggKind::kCountStar;
-    switch (agg_type) {
-      case AT::kCount:
-        kind = count_star ? JitStageAggKind::kCountStar
-                          : JitStageAggKind::kCountExpr;
-        break;
-      case AT::kSum:
-        kind = JitStageAggKind::kSumInt64;
-        break;
-      case AT::kAvg:
-        kind = JitStageAggKind::kAvgDouble;
-        break;
-      case AT::kMin:
-        kind = JitStageAggKind::kMinInt64;
-        break;
-      case AT::kMax:
-        kind = JitStageAggKind::kMaxInt64;
-        break;
-      default:
-        return nullptr;
-    }
-    if (!count_star && ae.Child() == nullptr) {
-      return nullptr;
-    }
-    OocFusedFilterAggSink::ColumnarAggInput col_in;
-    col_in.type = agg_type;
-    col_in.is_count_star = count_star;
-    agg_kinds.push_back(kind);
-    if (count_star) {
-      agg_bcs.emplace_back(nullopt);
-      columnar_inputs.push_back(std::move(col_in));
-      continue;
-    }
-    all_count_star = false;
-    Expression arg = ae.Child();
-    if (proj_exprs != nullptr) {
-      arg = SubstituteProjectColumns(arg, agg_input_schema, *proj_exprs);
-      if (!arg) {
-        return nullptr;
-      }
-    }
-    auto set_slot_if_valid = [&](const Expression& e, bool check_numeric) {
-      const auto off = ResolveColumnExprOffset(raw_schema, e);
-      if (!off.has_value() || *off > std::numeric_limits<slot_t>::max()) {
-        return;
-      }
-      if (check_numeric) {
-        const Column& cdef = raw_schema.GetColumn(*off);
-        if (cdef.IsBool() ||
-            (cdef.Type() != VT::kInt64 && cdef.Type() != VT::kDouble)) {
-          return;
-        }
-      }
-      col_in.direct_slot = static_cast<slot_t>(*off);
-    };
-    if (arg->Type() == TT::kColumnValue) {
-      set_slot_if_valid(arg, /*check_numeric=*/false);
-    } else if (agg_type == AT::kAvg && arg->Type() == TT::kCastExp) {
-      const auto& cast = arg->AsCastExpression();
-      if (cast.TargetValueType() == VT::kDouble) {
-        set_slot_if_valid(cast.Child(), /*check_numeric=*/true);
-      }
-    }
-    optional<BytecodeProgram> bc;
-    if (jit_capable || !col_in.direct_slot.has_value()) {
-      bc = BytecodeCompiler::Compile(arg, raw_schema);
-      if (!bc) {
-        if (!col_in.direct_slot.has_value()) {
-          return nullptr;
-        }
-        jit_capable = false;
-      } else {
-        const ValueType rtype = bc->ResultType();
-        if (rtype == VT::kDouble) {
-          if (agg_type == AT::kSum) {
-            agg_kinds.back() = JitStageAggKind::kSumDouble;
-          } else if (agg_type == AT::kMin) {
-            agg_kinds.back() = JitStageAggKind::kMinDouble;
-          } else if (agg_type == AT::kMax) {
-            agg_kinds.back() = JitStageAggKind::kMaxDouble;
-          }
-          jit_capable =
-              jit_capable && (agg_type == AT::kSum || agg_type == AT::kAvg ||
-                              agg_type == AT::kMin || agg_type == AT::kMax ||
-                              agg_type == AT::kCount);
-        } else if (rtype == VT::kInt64) {
-          jit_capable = jit_capable && true;
-        } else {
-          jit_capable = false;
-        }
-        if (!col_in.direct_slot.has_value()) {
-          if (rtype != VT::kInt64 && rtype != VT::kDouble &&
-              rtype != VT::kDate) {
-            return nullptr;
-          }
-          col_in.eval_bytecode = BytecodeProgram(*bc);
-        }
-      }
-    }
-    agg_bcs.push_back(std::move(bc));
-    columnar_inputs.push_back(std::move(col_in));
-  }
-  // Keep unfiltered COUNT(*) on OocGroupAggSink::TryConsumeExactRowCount.
-  if (tail == 0 && all_count_star) {
-    return nullptr;
-  }
-  if (jit_capable) {
-    vector<JitStageAggSpec> specs;
-    specs.reserve(agg_kinds.size());
-    for (size_t i = 0; i < agg_kinds.size(); ++i) {
-      specs.push_back(JitStageAggSpec{
-          .kind = agg_kinds[i],
-          .expr = agg_bcs[i].has_value() ? &*agg_bcs[i] : nullptr,
-      });
-    }
-    if (auto compiled = JitStageProgram::CompileFilterAggregate(
-            pred_bc ? &*pred_bc : nullptr, specs, raw_schema)) {
-      stream->operators.resize(stream->operators.size() - tail);
-      return make_shared<OocFusedFilterAggSink>(
-          std::move(*compiled), std::move(agg_kinds),
-          std::move(fallback_filter), std::move(fallback_project),
-          std::move(raw_schema), agg_input_schema, agg_owners, plan.Having(),
-          out_schema, "FusedFilterAgg", plan.ToString());
-    }
-  }
-  stream->operators.resize(stream->operators.size() - tail);
-  return make_shared<OocFusedFilterAggSink>(
-      std::move(pred_bc), std::move(columnar_inputs),
-      std::move(fallback_filter), std::move(fallback_project),
-      std::move(raw_schema), agg_input_schema, agg_owners, plan.Having(),
-      out_schema, "FusedFilterAgg", plan.ToString());
-}
-
 optional<size_t> TraceColumnThroughOperators(const OpVec& ops, size_t col_idx,
-                                             bool allow_filter_and_fused) {
+                                             bool allow_filter) {
   auto trace_proj = [&](const vector<NamedExpression>& exprs,
                         const Schema& in_schema) -> optional<size_t> {
     if (col_idx >= exprs.size()) {
@@ -1552,16 +525,12 @@ optional<size_t> TraceColumnThroughOperators(const OpVec& ops, size_t col_idx,
   for (size_t oi = ops.size(); oi > 0; --oi) {
     const PipelineOperator* op = ops[oi - 1].get();
     if (Dyn<const RenameOp>(op) != nullptr ||
-        (allow_filter_and_fused && Dyn<const FilterOp>(op) != nullptr)) {
+        (allow_filter && Dyn<const FilterOp>(op) != nullptr)) {
       continue;
     }
     optional<size_t> next;
     if (const auto* proj = Dyn<const ProjectOp>(op)) {
       next = trace_proj(proj->Expressions(), proj->InputSchema());
-    } else if (const auto* fused = allow_filter_and_fused
-                                       ? Dyn<const FusedFilterProjectOp>(op)
-                                       : nullptr) {
-      next = trace_proj(fused->Expressions(), fused->InputSchema());
     }
     if (!next.has_value()) {
       return nullopt;
@@ -1571,17 +540,17 @@ optional<size_t> TraceColumnThroughOperators(const OpVec& ops, size_t col_idx,
   return col_idx;
 }
 
-void TryPushSelectionRowNumberLimit(const SelectionPlan& sel,
+void TryPushSelectionRowNumberLimit(const HighProgram::Node& sel,
                                     const PipelineGraph& graph,
                                     const LoweredStream& stream) {
-  if (sel.Src() == nullptr || sel.Predicate() == nullptr) {
+  if (sel.inputs.empty() || sel.predicate == nullptr) {
     return;
   }
   auto* win_sink = FindUpstreamSink<OocWindowSink>(&graph, stream);
   if (win_sink == nullptr) {
     return;
   }
-  const Schema& sel_src_schema = sel.Src()->GetSchema();
+  const Schema& sel_src_schema = sel.schema;
   const size_t win_input_cols = win_sink->InputSchema().ColumnCount();
   auto read_signed_const = [](const Expression& e, int64_t* out) {
     if (!e || e->Type() != TT::kConstantValue) {
@@ -1594,7 +563,7 @@ void TryPushSelectionRowNumberLimit(const SelectionPlan& sel,
     *out = v.value.int_value;
     return true;
   };
-  for (const Expression& conjunct : SplitConjuncts(sel.Predicate())) {
+  for (const Expression& conjunct : SplitConjuncts(sel.predicate)) {
     if (!conjunct || conjunct->Type() != TT::kBinaryExp) {
       continue;
     }
@@ -1630,7 +599,7 @@ void TryPushSelectionRowNumberLimit(const SelectionPlan& sel,
         ResolveColumnOffset(sel_src_schema, col_expr->GetColumnName());
     const auto traced = start.has_value() ? TraceColumnThroughOperators(
                                                 stream.operators, *start,
-                                                /*allow_filter_and_fused=*/true)
+                                                /*allow_filter=*/true)
                                           : nullopt;
     if (traced.has_value() && *traced >= win_input_cols) {
       (void)win_sink->TryEnableRowNumberLimit(*traced - win_input_cols, *upper);
@@ -1664,11 +633,10 @@ void TryPushTopNHintToGroupAgg(PipelineGraph* graph,
         ks.column_slot.has_value()
             ? ks.column_slot
             : ResolveColumnExprOffset(stream.schema, ks.expression);
-    const auto traced =
-        start.has_value()
-            ? TraceColumnThroughOperators(stream.operators, *start,
-                                          /*allow_filter_and_fused=*/false)
-            : nullopt;
+    const auto traced = start.has_value() ? TraceColumnThroughOperators(
+                                                stream.operators, *start,
+                                                /*allow_filter=*/false)
+                                          : nullopt;
     if (!traced.has_value() || *traced >= agg_schema.ColumnCount()) {
       return;
     }
@@ -1682,107 +650,100 @@ void TryPushTopNHintToGroupAgg(PipelineGraph* graph,
   agg_sink->SetTopKHint(std::move(hint));
 }
 
-bool TryBuildSplitVectorScan(const SelectionPlan& sel, TransactionContext& ctx,
-                             PipelineGraph* graph, LoweredStream* out) {
-  if (sel.ChildAppliesPredicate() ||
-      EnvOff("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN")) {
+bool TryBuildSplitVectorScan(const HighProgram& high,
+                             const HighProgram::Node& sel,
+                             TransactionContext& ctx, PipelineGraph* graph,
+                             LoweredStream* out) {
+  if (sel.predicate_enforced || sel.inputs.empty() ||
+      EnvOff("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN"))
     return false;
-  }
-  Plan scan_ref = sel.Src();
-  const PlanBase* scan_node = scan_ref.get();
-  if (scan_node != nullptr && scan_node->NodeKind() == PK::kRelationRename) {
-    if (const auto& inner = As<RelationRenamePlan>(scan_node)->GetSource()) {
-      scan_ref = inner;
-      scan_node = scan_ref.get();
-    }
-  }
-  if (scan_node == nullptr || scan_node->NodeKind() != PK::kFullScan) {
+  auto code = high.Instructions();
+  auto* child = &code[sel.inputs.front().producer];
+  if (child->op == HighOp::kAlias && !child->inputs.empty())
+    child = &code[child->inputs.front().producer];
+  if (child->op != HighOp::kScan || !child->scan || child->scan->lock_rows)
     return false;
-  }
-  const auto* fsp = As<FullScanPlan>(scan_node);
+  const auto& fsp = child->scan;
   CosineRangeFilter vrf;
-  if (fsp->ScanSource() == nullptr ||
-      !TryExtractCosineRangeFilter(sel.Predicate(), sel.Src()->GetSchema(),
-                                   &vrf)) {
+  if (fsp->table == nullptr ||
+      !TryExtractCosineRangeFilter(sel.predicate, sel.schema, &vrf)) {
     return false;
   }
   slot_t table_col = vrf.schema_col;
-  if (const auto& proj = fsp->Projection(); proj.has_value()) {
+  if (const auto& proj = fsp->projection; proj.has_value()) {
     if (vrf.schema_col >= proj->size()) {
       return false;
     }
     table_col = (*proj)[vrf.schema_col];
   }
-  auto build_scan = [src_plan = scan_ref, table_col, query = vrf.query,
-                     threshold = vrf.threshold, strict_less = vrf.strict_less](
-                        TransactionContext& tctx) -> Executor {
-    const auto* sp = As<FullScanPlan>(src_plan.get());
+  auto build_scan =
+      [sp = fsp, table_col, query = vrf.query, threshold = vrf.threshold,
+       strict_less = vrf.strict_less](TransactionContext& tctx) -> Executor {
     optional<ColumnName> clustered_order;
-    if (const slot_t c = sp->ClusteredColumn(); c != kNoClusteredColumn) {
-      clustered_order = sp->ScanSource()->GetSchema().GetColumn(c).Name();
+    if (const slot_t c = sp->clustered;
+        c != std::numeric_limits<slot_t>::max()) {
+      clustered_order = sp->table->GetSchema().GetColumn(c).Name();
     }
     auto full_scan = make_shared<FullScan>(
-        tctx.txn_, *sp->ScanSource(), sp->MaxRows(), sp->LockRows(),
-        sp->WaitForWriteIntent(), std::move(clustered_order), sp->Projection());
+        tctx.txn_, *sp->table, sp->max_rows, sp->lock_rows, sp->wait,
+        std::move(clustered_order), sp->projection);
     full_scan->SetVectorRangeFilter(table_col, query, threshold, strict_less);
     return full_scan;
   };
   auto src = make_shared<StreamingExecutorSource>(
-      build_scan(ctx), sel.Src()->ToString(),
+      build_scan(ctx), child->label,
       [build_scan](PipelineContext* pctx) -> Executor {
         return (pctx != nullptr && pctx->txn != nullptr)
                    ? build_scan(*pctx->txn)
                    : nullptr;
       });
-  SetStreamSource(out, src, sel.Src()->GetSchema());
-  RecordSingleLeafOrigin(fsp, std::move(src), graph, out);
-  out->operators.push_back(
-      make_shared<FilterOp>(sel.Predicate(), sel.Src()->GetSchema()));
-  out->schema = sel.GetSchema();
+  SetStreamSource(out, src, sel.schema);
+  RecordSingleLeafOrigin(*child, std::move(src), graph, out);
+  out->operators.push_back(make_shared<FilterOp>(sel.predicate, sel.schema));
+  out->schema = sel.schema;
   return true;
 }
 
-OocHashJoinSpec BuildEquiHashJoinSpec(const ProductPlan& prod,
+OocHashJoinSpec BuildEquiHashJoinSpec(const HighProgram::Node& ins,
+                                      const Schema& left, const Schema& right,
                                       vector<slot_t> left_slots,
-                                      vector<slot_t> right_slots,
-                                      bool allow_semi_reduction) {
+                                      vector<slot_t> right_slots) {
   OocHashJoinSpec spec;
   spec.left_cols = std::move(left_slots);
   spec.right_cols = std::move(right_slots);
-  spec.left_schema = prod.Left()->GetSchema();
-  spec.right_schema = prod.Right()->GetSchema();
-  spec.kind = prod.Kind();
-  spec.key_null_safe = prod.KeyNullSafe();
-  spec.semi_reduction = allow_semi_reduction && prod.PrefersSemiReduction();
+  const auto& prod = *ins.join;
+  spec.left_schema = left;
+  spec.right_schema = right;
+  spec.kind = ins.join_kind;
+  spec.key_null_safe = prod.null_safe;
+  spec.semi_reduction = prod.semi_reduction;
   if (spec.semi_reduction) {
     spec.semi_reduction_max_domain_keys =
-        PipelineLowering::SemiReductionMaxDomainKeysForTest();
+        HighLowering::SemiReductionMaxDomainKeysForTest();
   }
   const bool any_null_safe =
       rg::any_of(spec.key_null_safe, [](bool s) { return s; });
-  spec.dynamic_filter = prod.PrefersDynamicFilter() &&
-                        spec.kind == JK::kInner && !any_null_safe &&
-                        !spec.left_cols.empty() &&
+  spec.dynamic_filter = prod.dynamic_filter && spec.kind == JK::kInner &&
+                        !any_null_safe && !spec.left_cols.empty() &&
                         spec.left_cols.size() == spec.right_cols.size();
-  if (prod.ResidualNote() &&
+  if (ins.predicate &&
       (spec.kind == JK::kLeftOuter || spec.kind == JK::kRightOuter ||
        spec.kind == JK::kFullOuter || spec.kind == JK::kInner ||
        spec.kind == JK::kSemi || spec.kind == JK::kAnti ||
        spec.kind == JK::kNullAwareAnti)) {
-    spec.residual_predicate = prod.ResidualNote();
+    spec.residual_predicate = ins.predicate;
     spec.residual_schema = spec.left_schema + spec.right_schema;
   }
-  spec.build_left = prod.BuildLeft();
-  const Plan& build_plan = spec.build_left ? prod.Left() : prod.Right();
-  const Plan& probe_plan = spec.build_left ? prod.Right() : prod.Left();
-  spec.estimated_build_bytes =
-      EstimateStreamMemoryBytes(build_plan.get(), /*extra_per_row=*/32);
+  spec.build_left = prod.build_left;
+  spec.estimated_build_bytes = EstimateRowSetMemoryBytes(
+      spec.build_left ? prod.left_rows : prod.right_rows,
+      (spec.build_left ? left : right).ColumnCount(), 32);
   spec.estimated_probe_rows =
-      std::max<size_t>(1, probe_plan ? probe_plan->EmitRowCount() : 1);
+      std::max<size_t>(1, spec.build_left ? prod.right_rows : prod.left_rows);
   return spec;
 }
 
-void ScheduleHashBuild(PipelineGraph* graph, const ProductPlan* prod,
+void ScheduleHashBuild(PipelineGraph* graph, const HighProgram::Node& producer,
                        const shared_ptr<OocHashJoinContext>& join_ctx,
                        SrcPtr src, OpVec ops, bool record_rpt) {
   const char* label = join_ctx->spec.build_left ? "HashBuildLeft" : "HashBuild";
@@ -1793,63 +754,45 @@ void ScheduleHashBuild(PipelineGraph* graph, const ProductPlan* prod,
   const size_t sid =
       PushStage(graph, "", std::move(src), std::move(ops), std::move(sink));
   if (is_leaf_scan && join_ctx->semi_probe_domain == nullptr) {
-    graph->stages[sid].independent_build = true;
+    graph->stages[sid].ready_after = 0;
   }
-  if (record_rpt && prod != nullptr && g_rpt_tracker != nullptr &&
+  if (record_rpt && producer.resource_id && g_rpt_tracker != nullptr &&
       !g_rpt_tracker->recording_transfer_scan) {
-    g_rpt_tracker->join_builds[prod] = RptLoweringTracker::JoinBuildRecord{
-        .join_ctx = join_ctx, .build_stage_id = sid};
+    g_rpt_tracker->join_builds[producer.resource_id] =
+        RptLoweringTracker::JoinBuildRecord{
+            .join_ctx = join_ctx,
+            .build_stage_id = sid,
+            .logical_keys =
+                producer.inputs[join_ctx->spec.build_left ? 0 : 1].keys};
   }
 }
 
-vector<Expression> ExtractGroupKeyExprs(
-    const vector<NamedExpression>& group_keys) {
-  vector<Expression> exprs;
-  exprs.reserve(group_keys.size());
-  for (const NamedExpression& gk : group_keys) {
-    exprs.push_back(gk.expression);
-  }
-  return exprs;
-}
-
-shared_ptr<OocGroupAggSink> MakeAggSink(const AggregationPlan& agg,
+shared_ptr<OocGroupAggSink> MakeAggSink(const HighProgram::Node& agg,
+                                        const Schema& input_schema,
                                         vector<Expression> group_key_exprs,
                                         vector<Expression> agg_owners,
                                         const Schema& agg_schema) {
   auto sink = make_shared<OocGroupAggSink>(
-      agg.Child()->GetSchema(), std::move(group_key_exprs),
-      std::move(agg_owners), agg_schema, agg.StrategyName());
-  sink->SetExplainHeader(agg.ToString());
-  if (agg.Having()) {
-    sink->SetHavingPredicate(agg.Having());
+      input_schema, std::move(group_key_exprs), std::move(agg_owners),
+      agg_schema, agg.label);
+  sink->SetGroupEstimate(agg.group_domain, agg.input_rows);
+  sink->SetExplainHeader(agg.explain);
+  if (agg.predicate) {
+    sink->SetHavingPredicate(agg.predicate);
   }
   return sink;
 }
 
-void TryFoldTrailingFilterIntoAgg(OpVec* ops, const Schema& child_schema,
-                                  OocGroupAggSink* agg_sink) {
-  if (EnvOff("TINYLAMB_DISABLE_FUSED_FILTER_AGG") || ops->empty()) {
-    return;
-  }
-  const auto* filter_op = Dyn<const FilterOp>(ops->back().get());
-  if (filter_op != nullptr && filter_op->Predicate() != nullptr &&
-      !ContainsQuery(filter_op->Predicate()) &&
-      SameColumnNames(filter_op->InputSchema(), child_schema)) {
-    agg_sink->SetInputFilter(filter_op->Predicate());
-    ops->pop_back();
-  }
-}
-
 Status AppendAggOrderSortIfNeeded(PipelineGraph* graph, LoweredStream* out,
-                                  const AggregationPlan& agg,
+                                  const HighProgram::Node& agg,
                                   const Schema& agg_schema) {
-  if (agg.GroupKeys().empty() || agg.Strategy() == AggregationStrategy::kHash) {
+  if (agg.groups.empty() || !agg.ordered) {
     return Status::kSuccess;
   }
   // SortAggregate/StreamAggregate promise ascending NULLS FIRST by group keys.
   vector<KeySpec> order_keys;
-  order_keys.reserve(agg.GroupKeys().size());
-  for (size_t i = 0; i < agg.GroupKeys().size(); ++i) {
+  order_keys.reserve(agg.groups.size());
+  for (size_t i = 0; i < agg.groups.size(); ++i) {
     order_keys.push_back(KeySpec{
         .expression = ColumnValueExp(agg_schema.GetColumn(i).Name()),
         .ascending = true,
@@ -1860,20 +803,18 @@ Status AppendAggOrderSortIfNeeded(PipelineGraph* graph, LoweredStream* out,
   }
   auto sort_sink = make_shared<OocSortSink>(std::move(order_keys), agg_schema,
                                             nullopt, 0, "AggregateOrder");
-  return PipelineLowering::BreakWithSink(graph, out, std::move(sort_sink),
-                                         "AggregateOrder", agg_schema);
+  return HighLowering::BreakWithSink(graph, out, std::move(sort_sink),
+                                     "AggregateOrder", agg_schema);
 }
 
 optional<LoweredStream::ScanOrigin> ProjectGroupKeyScanOrigin(
-    const AggregationPlan& agg, const vector<Expression>& group_key_exprs,
-    const Schema& agg_schema,
+    const HighProgram::Node& agg, const vector<Expression>& group_key_exprs,
+    const Schema& agg_schema, const Schema& child_schema,
     const optional<LoweredStream::ScanOrigin>& child_origin) {
   if (group_key_exprs.empty() || !child_origin.has_value() ||
-      agg.Child() == nullptr ||
-      agg.OrderCollation() == Collation::kCaseInsensitive) {
+      agg.inputs.empty() || agg.case_insensitive) {
     return nullopt;
   }
-  const Schema& child_schema = agg.Child()->GetSchema();
   const size_t out_cols = agg_schema.ColumnCount();
   LoweredStream::ScanOrigin next_origin;
   next_origin.leaves = child_origin->leaves;
@@ -1996,121 +937,170 @@ OocHashJoinSpec BuildRightTableHashSpec(
   return spec;
 }
 
-bool TryBuildHashProbeAgg(const AggregationPlan& agg,
-                          vector<Expression>* agg_owners,
-                          TransactionContext& ctx,
-                          const CustomPlanLowerer& custom_hook,
-                          PipelineGraph* graph, LoweredStream* out,
-                          Status* status_out) {
-  if (EnvOff("TINYLAMB_DISABLE_FUSED_HASH_PROBE_AGG")) {
-    return false;
-  }
-  const PlanBase* cur = agg.Child().get();
-  OpVec rev_post_ops;
-  while (cur != nullptr) {
-    if (cur->NodeKind() == PK::kRelationRename) {
-      const auto* rename = As<RelationRenamePlan>(cur);
-      if (rename->IsSharedCte()) {
-        return false;
-      }
-      if (!rename->RelationName().empty() || !rename->PhysicalName().empty()) {
-        rev_post_ops.push_back(make_shared<RenameOp>(rename->PhysicalName(),
-                                                     rename->RelationName()));
-      }
-      cur = rename->GetSource().get();
-    } else if (cur->NodeKind() == PK::kSelection) {
-      const auto* sel = As<SelectionPlan>(cur);
-      if (!sel->Predicate() || ContainsQuery(sel->Predicate())) {
-        return false;
-      }
-      rev_post_ops.push_back(
-          make_shared<FilterOp>(sel->Predicate(), sel->Src()->GetSchema()));
-      cur = sel->Src().get();
-    } else if (cur->NodeKind() == PK::kProjection) {
-      const auto* proj = As<ProjectionPlan>(cur);
-      if (rg::any_of(proj->Columns(), [](const NamedExpression& ne) {
-            return ne.expression && ContainsQuery(ne.expression);
-          })) {
-        return false;
-      }
-      rev_post_ops.push_back(make_shared<ProjectOp>(
-          proj->Columns(), proj->GetSource()->GetSchema()));
-      cur = proj->GetSource().get();
-    } else {
-      break;
+class VectorIndexScanExecutor final : public ExecutorBase {
+ public:
+  VectorIndexScanExecutor(string dump_label, Schema output_schema,
+                          vector<Row> rows, QueryMemoryCharge memory_charge)
+      : dump_label_(std::move(dump_label)),
+        output_schema_(std::move(output_schema)),
+        rows_(std::move(rows)),
+        memory_charge_(std::move(memory_charge)) {}
+  size_t NextBatch(DataChunk* destination, size_t max_rows) override {
+    destination->Reset(output_schema_);
+    if (max_rows == 0) {
+      return 0;
     }
+    size_t count = 0;
+    while (cursor_ < rows_.size() && count < max_rows) {
+      destination->Append(rows_[cursor_++]);
+      ++count;
+    }
+    if (cursor_ >= rows_.size() && !rows_.empty()) {
+      vector<Row>{}.swap(rows_);
+      cursor_ = 0;
+      memory_charge_.ReleaseAll();
+    }
+    return count;
   }
-  if (cur == nullptr || cur->NodeKind() != PK::kProduct) {
-    return false;
+  void Dump(std::ostream& o, int indent) const override {
+    o << Indent(indent) << dump_label_;
   }
-  const auto* prod = As<ProductPlan>(cur);
-  const JoinKind jk = prod->Kind();
-  vector<slot_t> left_slots;
-  vector<slot_t> right_slots;
-  const bool eligible =
-      (jk == JK::kInner || jk == JK::kLeftOuter || jk == JK::kSemi ||
-       jk == JK::kAnti) &&
-      prod->Right() != nullptr && !prod->Lookup().has_value() &&
-      !prod->LeftKeys().empty() && !prod->RightKeys().empty() &&
-      (!prod->PrefersSemiReduction() || (jk != JK::kSemi && jk != JK::kAnti)) &&
-      (!prod->ResidualNote() || !ContainsQuery(prod->ResidualNote())) &&
-      (jk == JK::kInner || !prod->BuildLeft()) &&
-      ResolveKeyOffsets(prod->Left()->GetSchema(), prod->LeftKeys(),
-                        &left_slots) &&
-      ResolveKeyOffsets(prod->Right()->GetSchema(), prod->RightKeys(),
-                        &right_slots);
-  if (!eligible) {
-    return false;
+
+ private:
+  string dump_label_;
+  Schema output_schema_;
+  vector<Row> rows_;
+  QueryMemoryCharge memory_charge_;
+  size_t cursor_{0};
+};
+
+StatusOr<Executor> OpenVectorScan(const HighProgram::Node& ins,
+                                  TransactionContext& ctx) {
+  const auto& table = *ins.scan->table;
+  const auto& spec = *ins.scan->vector_search;
+  const auto& pushed_where = ins.scan->where;
+  Status pred_error = Status::kSuccess;
+  std::function<bool(const Row&)> pred_fn;
+  if (pushed_where) {
+    const Schema& tbl_schema = table.GetSchema();
+    pred_fn = [&pushed_where, &tbl_schema,
+               &pred_error](const Row& row) -> bool {
+      if (!pred_error.ok()) {
+        return false;
+      }
+      try {
+        const Value v = pushed_where->Evaluate(row, tbl_schema);
+        return !v.IsNull() && v.type == VT::kInt64 && v.value.int_value != 0;
+      } catch (const std::exception& e) {
+        pred_error = StatusError(SC::kInvalidArgument, e.what());
+        return false;
+      }
+    };
   }
-  *status_out = [&]() -> Status {
-    OocHashJoinSpec spec = BuildEquiHashJoinSpec(
-        *prod, std::move(left_slots), std::move(right_slots),
-        /*allow_semi_reduction=*/false);
-    const Plan& build_plan = spec.build_left ? prod->Left() : prod->Right();
-    const Plan& probe_plan = spec.build_left ? prod->Right() : prod->Left();
-    LoweredStream build_stream;
-    RETURN_IF_FAIL(PipelineLowering::LowerNode(build_plan, ctx, custom_hook,
-                                               graph, &build_stream));
-    auto join_ctx = make_shared<OocHashJoinContext>(std::move(spec));
-    join_ctx->build_source_weak = build_stream.source;
-    join_ctx->SetBuildOpsExplain(build_stream.operators);
-    ScheduleHashBuild(graph, prod, join_ctx, std::move(build_stream.source),
-                      std::move(build_stream.operators), /*record_rpt=*/true);
-    LoweredStream probe_stream;
-    RETURN_IF_FAIL(PipelineLowering::LowerNode(probe_plan, ctx, custom_hook,
-                                               graph, &probe_stream));
-    AttachJoinDynamicFilter(*prod,
-                            join_ctx->spec.build_left
-                                ? join_ctx->spec.right_cols
-                                : join_ctx->spec.left_cols,
-                            probe_stream, &join_ctx->spec);
-    const Schema& agg_schema = agg.GetSchema();
-    auto agg_sink = MakeAggSink(agg, ExtractGroupKeyExprs(agg.GroupKeys()),
-                                std::move(*agg_owners), agg_schema);
-    OpVec post_join_ops(std::make_move_iterator(rev_post_ops.rbegin()),
-                        std::make_move_iterator(rev_post_ops.rend()));
-    TryFoldTrailingFilterIntoAgg(&post_join_ops, agg.Child()->GetSchema(),
-                                 agg_sink.get());
-    auto fused_sink = make_shared<OocFusedHashProbeAggSink>(
-        std::move(join_ctx), std::move(post_join_ops), std::move(agg_sink),
-        "FusedHashProbeAgg");
-    *out = std::move(probe_stream);
-    RETURN_IF_FAIL(PipelineLowering::BreakWithSink(
-        graph, out, std::move(fused_sink), "FusedHashProbeAgg", agg_schema));
-    RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, agg, agg_schema));
-    out->schema = agg_schema;
-    return Status::kSuccess;
-  }();
-  return true;
+
+  auto hits_or = table.VectorSearch(ctx.txn_, spec.index_name,
+                                    spec.query.value.varchar_value, spec.top_k,
+                                    spec.ef_search, pred_fn);
+  RETURN_IF_FAIL(pred_error);
+  RETURN_IF_FAIL(hits_or.GetStatus());
+  const size_t base_cols = table.GetSchema().ColumnCount();
+  vector<Row> search_rows;
+  QueryMemoryCharge search_charge;
+  search_rows.reserve(hits_or.Value().size());
+  for (auto& [row, dist] : hits_or.Value()) {
+    row.values_.resize(base_cols + 1);
+    row.values_[base_cols] = Value(dist);
+    if (!search_charge.TryAdd(EstimateRowBytes(row))) {
+      return Err(SC::kMemoryLimitExceeded,
+                 "VECTOR_SEARCH result exceeds query memory budget");
+    }
+    search_rows.emplace_back(std::move(row));
+  }
+
+  return Executor(make_shared<VectorIndexScanExecutor>(
+      ins.label, ins.schema, std::move(search_rows), std::move(search_charge)));
 }
 
 }  // namespace
 
-Status PipelineLowering::BreakWithSink(PipelineGraph* graph,
-                                       LoweredStream* stream, SinkPtr sink,
-                                       const string& stage_name,
-                                       const Schema& out_schema,
-                                       bool preserve_scan_origin) {
+Status PipelineGraph::BindInputColumns(const HighInput& input,
+                                       LoweredStream& stream,
+                                       vector<size_t>& layout,
+                                       bool projects_input,
+                                       bool fixed_scan_slots) {
+  const auto& required = input.required;
+  const size_t count = rg::count(required, uint8_t{1});
+  const size_t width = stream.schema.ColumnCount();
+  if ((!layout.empty() && layout.size() != width) ||
+      (layout.empty() && width != required.size()))
+    return Err(SC::kInvalidArgument, "HighIR input layout width mismatch");
+  vector<size_t> physical, logical;
+  for (size_t i = 0; i < width; ++i) {
+    const auto slot = layout.empty() ? i : layout[i];
+    if (slot < required.size() && required[slot]) {
+      physical.push_back(i);
+      logical.push_back(slot);
+    }
+  }
+  if (physical.size() != count)
+    return Err(SC::kInvalidArgument, "HighIR input lost a required column");
+  if (physical.size() == width) return Status::kSuccess;
+
+  Schema compact = SelectSchema(stream.schema, physical);
+  auto* scan = Dyn<ParallelTableScanSource>(stream.source.get());
+  // RPT addresses scans by their pre-lowering output slots.
+  const bool bound =
+      stream.operators.empty() && stream.source &&
+      !(scan && (fixed_scan_slots || !ScanProjectionEnabled())) &&
+      stream.source->BindOutputColumns(physical, width);
+  if (!bound) {
+    // Let a downstream projection consume the original input directly if
+    // the producer cannot gather. Never insert back-to-back projections.
+    if (projects_input) return Status::kSuccess;
+    vector<NamedExpression> cols;
+    for (auto i : physical) {
+      const auto& name = stream.schema.GetColumn(i).Name();
+      if (stream.schema.Offset(name) != static_cast<int>(i))
+        return Status::kSuccess;
+      cols.emplace_back(name.name, name);
+    }
+    stream.operators.push_back(
+        make_shared<ProjectOp>(std::move(cols), stream.schema));
+  }
+  if (stream.scan_origin) {
+    auto& origin = *stream.scan_origin;
+    if (bound && scan && origin.leaves.size() == 1)
+      origin.leaves.front().leaf_schema = compact;
+    if (origin.output_to_leaf_col.size() != width ||
+        origin.output_to_leaf_idx.size() != width) {
+      stream.scan_origin.reset();
+    } else {
+      for (size_t i = 0; i < physical.size(); ++i) {
+        const size_t src = physical[i];
+        origin.output_to_leaf_idx[i] = origin.output_to_leaf_idx[src];
+        if (i != src)
+          origin.output_to_leaf_col[i] =
+              std::move(origin.output_to_leaf_col[src]);
+      }
+      origin.output_to_leaf_col.resize(count);
+      origin.output_to_leaf_idx.resize(count);
+    }
+  }
+  if (capture_explain) {
+    column_flow += "HighIR edge %" + std::to_string(input.producer) +
+                   " width=" + std::to_string(count) + "/" +
+                   std::to_string(width) +
+                   (bound ? " producer\n" : " projection\n");
+  }
+  stream.schema = std::move(compact);
+  layout = std::move(logical);
+  return Status::kSuccess;
+}
+
+Status HighLowering::BreakWithSink(PipelineGraph* graph, LoweredStream* stream,
+                                   SinkPtr sink, const string& stage_name,
+                                   const Schema& out_schema,
+                                   bool preserve_scan_origin) {
   auto binding = make_shared<DeferredPipelineSource>(stage_name + "Output");
   binding->SetUpstreamStageId(graph->stages.size());
   PushStage(graph, stage_name, std::move(stream->source),
@@ -2124,108 +1114,121 @@ Status PipelineLowering::BreakWithSink(PipelineGraph* graph,
   return Status::kSuccess;
 }
 
-Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
-                                   const CustomPlanLowerer& custom_hook,
-                                   PipelineGraph* graph, LoweredStream* out) {
-  if (!plan) {
-    return ReturnSource(out, make_shared<EmptyPipelineSource>(), Schema());
+Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
+                                      TransactionContext& ctx,
+                                      PipelineGraph* graph, LoweredStream* out,
+                                      vector<size_t>* output_slots) {
+  const auto code = high.Instructions();
+  RETURN_IF_FAIL(high.GetStatus());
+  if (id >= code.size())
+    return Err(SC::kInvalidArgument, "invalid High IR instruction");
+  const auto& ins = code[id];
+  const HighOp kind = ins.op;
+  auto input_schema = [&](size_t i = 0) -> const Schema& {
+    return code[ins.inputs[i].producer].schema;
+  };
+  if (kind == HighOp::kVectorScan) {
+    ASSIGN_OR_RETURN(Executor, cursor, OpenVectorScan(ins, ctx));
+    return ReturnSource(
+        out, make_shared<StreamingExecutorSource>(std::move(cursor), ins.label),
+        ins.schema);
   }
-  if (custom_hook) {
-    ASSIGN_OR_RETURN(bool, handled, custom_hook(plan, ctx, graph, out));
-    if (handled) {
-      return Status::kSuccess;
-    }
+  // The immutable literal payload belongs to the program, including when
+  // two consumers request independent cursors over a shared producer.
+  if (kind == HighOp::kValues || kind == HighOp::kEmpty ||
+      kind == HighOp::kDummyScan) {
+    auto open = [kind, rows = ins.rows](PipelineContext*) -> Executor {
+      if (kind == HighOp::kEmpty) return make_shared<EmptyResultExecutor>();
+      if (kind == HighOp::kDummyScan)
+        return make_shared<ValuesExecutor>(vector<Row>{Row({})});
+      return make_shared<ValuesExecutor>(rows ? *rows : vector<Row>{});
+    };
+    const auto count =
+        ins.rows ? ins.rows->size() : size_t(kind == HighOp::kDummyScan);
+    return ReturnSource(out,
+                        make_shared<StreamingExecutorSource>(
+                            open(nullptr), ins.label, open, count),
+                        ins.schema);
   }
-  const PlanBase* base = plan.get();
   // 1. Streaming leaf sources.
-  if (base->NodeKind() == PK::kFullScan) {
-    const auto* fsp = As<FullScanPlan>(base);
-    if (fsp->ScanSource() != nullptr && !fsp->LockRows() &&
-        fsp->MaxRows() == kMaxSizeT && !fsp->ReportsClusteredOrder() &&
+  if (kind == HighOp::kScan) {
+    const auto& fsp = ins.scan;
+    if (fsp->table != nullptr && !fsp->lock_rows &&
+        fsp->max_rows == kMaxSizeT && !fsp->reports_order &&
         !EnvOff("TINYLAMB_DISABLE_PARALLEL_SCAN")) {
-      const bool explain_as_parallel =
-          fsp->GetStats().Rows() >= kParallelScanMinRows;
-      const bool fresh_stats = fsp->GetStats().Rows() > 0 &&
-                               fsp->GetStats().LayoutGeneration() ==
-                                   fsp->ScanSource()->LayoutGeneration();
+      const bool explain_as_parallel = fsp->parallel_size;
+      const bool fresh_stats =
+          fsp->stats_rows > 0 &&
+          fsp->generation == fsp->table->LayoutGeneration();
       auto src = make_shared<ParallelTableScanSource>(
-          fsp->ScanSource(), fsp->GetSchema(), fsp->Projection(),
-          explain_as_parallel ? fsp->PeekCompares()
-                              : vector<IntegerPeekCompare>{},
+          fsp->table, ins.schema, fsp->projection,
+          explain_as_parallel ? fsp->peek : vector<IntegerPeekCompare>{},
           /*pages_per_morsel=*/8, explain_as_parallel,
-          fresh_stats ? optional<size_t>(fsp->GetStats().Rows()) : nullopt,
-          fsp->ToString());
-      SetStreamSource(out, src, plan->GetSchema());
-      RecordSingleLeafOrigin(base, std::move(src), graph, out);
+          fresh_stats ? optional<size_t>(fsp->stats_rows) : nullopt, ins.label);
+      SetStreamSource(out, src, ins.schema);
+      RecordSingleLeafOrigin(ins, std::move(src), graph, out);
       return Status::kSuccess;
     }
   }
-  if (IsStreamingLeafPlan(base)) {
-    optional<uint64_t> exact_leaf_rows;
-    if (base->NodeKind() == PK::kEmpty) {
-      exact_leaf_rows = 0;
-    } else if (base->NodeKind() == PK::kDummyScan) {
-      exact_leaf_rows = 1;
-    } else if (base->NodeKind() == PK::kValues) {
-      exact_leaf_rows = As<ValuesPlan>(base)->EmitRowCount();
-    }
+  if (IsStreamingLeaf(kind)) {
     auto src = make_shared<StreamingExecutorSource>(
-        plan->EmitExecutor(ctx), plan->ToString(),
-        [plan](PipelineContext* pctx) -> Executor {
+        ins.scan->Open(kind, ctx), ins.label,
+        [scan = ins.scan, kind](PipelineContext* pctx) -> Executor {
           return (pctx != nullptr && pctx->txn != nullptr)
-                     ? plan->EmitExecutor(*pctx->txn)
+                     ? scan->Open(kind, *pctx->txn)
                      : nullptr;
-        },
-        exact_leaf_rows);
-    SetStreamSource(out, src, plan->GetSchema());
-    RecordSingleLeafOrigin(base, std::move(src), graph, out);
+        });
+    SetStreamSource(out, src, ins.schema);
+    RecordSingleLeafOrigin(ins, std::move(src), graph, out);
     return Status::kSuccess;
   }
-  const LowerCtx lower{.ctx = ctx, .hook = custom_hook, .graph = graph};
-  const PK kind = base->NodeKind();
-  if (kind == PK::kRelationRename) {
-    const auto* rename = As<RelationRenamePlan>(base);
-    if (rename->IsSharedCte() && rename->GetSource() != nullptr) {
-      const void* cte_key = rename->GetSource().get();
-      shared_ptr<OocSharedCteState> cte_state;
-      if (auto it = graph->shared_cte_states.find(cte_key);
-          it != graph->shared_cte_states.end()) {
-        cte_state = static_pointer_cast<OocSharedCteState>(it->second);
-      } else {
-        cte_state =
-            make_shared<OocSharedCteState>(rename->GetSource()->GetSchema());
-        graph->shared_cte_states.emplace(cte_key, cte_state);
-        LoweredStream cte_stream;
-        RETURN_IF_FAIL(lower(rename->GetSource(), &cte_stream));
-        PushStage(graph, "SharedCteMaterialize", std::move(cte_stream.source),
-                  std::move(cte_stream.operators),
-                  make_shared<OocSharedCteSink>(cte_state));
+  const LowerCtx lower{
+      .ctx = ctx, .graph = graph, .high = high, .consumer = &ins};
+
+  if (kind == HighOp::kAlias) {
+    const auto& rename = ins.source;
+    if (ins.shared_cte) {
+      const auto& cte_key = ins.shared_cte;
+      auto [it, inserted] = graph->shared_cte_states.try_emplace(cte_key);
+      auto& cte_state = it->second;
+      if (inserted) {
+        auto inherited = PipelineContext::InheritedCte(ctx, cte_key);
+        if (inherited && inherited->published.load(std::memory_order_acquire)) {
+          cte_state = std::move(inherited);
+        } else {
+          cte_state = make_shared<OocSharedCteState>(input_schema());
+          LoweredStream cte_stream;
+          RETURN_IF_FAIL(lower.Input(&cte_stream));
+          PushStage(graph, "SharedCteMaterialize", std::move(cte_stream.source),
+                    std::move(cte_stream.operators),
+                    make_shared<OocSharedCteSink>(cte_state));
+        }
       }
       SetStreamSource(out, make_shared<OocSharedCteSource>(cte_state),
-                      rename->GetSchema());
-      if (!rename->RelationName().empty() || !rename->PhysicalName().empty()) {
-        out->operators.push_back(make_shared<RenameOp>(rename->PhysicalName(),
-                                                       rename->RelationName()));
+                      ins.schema);
+      if (!rename->alias.empty() || !rename->name.empty()) {
+        out->operators.push_back(
+            make_shared<RenameOp>(rename->name, rename->alias));
       }
-      out->schema = rename->GetSchema();
+      out->schema = ins.schema;
       return Status::kSuccess;
     }
-    RETURN_IF_FAIL(lower(rename->GetSource(), out));
-    if (!rename->RelationName().empty() || !rename->PhysicalName().empty()) {
-      out->operators.push_back(make_shared<RenameOp>(rename->PhysicalName(),
-                                                     rename->RelationName()));
+    RETURN_IF_FAIL(lower.Input(out, output_slots));
+    if (!rename->alias.empty() || !rename->name.empty()) {
+      out->operators.push_back(
+          make_shared<RenameOp>(rename->name, rename->alias));
     }
-    out->schema = rename->GetSchema();
+    out->schema =
+        output_slots ? SelectSchema(ins.schema, *output_slots) : ins.schema;
     return Status::kSuccess;
   }
-  if (kind == PK::kSelection) {
-    const auto* sel = As<SelectionPlan>(base);
-    if (TryBuildSplitVectorScan(*sel, ctx, graph, out)) {
+  if (kind == HighOp::kFilter) {
+    if (TryBuildSplitVectorScan(high, ins, ctx, graph, out)) {
       return Status::kSuccess;
     }
-    RETURN_IF_FAIL(lower(sel->Src(), out));
-    bool enforced = sel->ChildAppliesPredicate();
-    if (!enforced && sel->Predicate() != nullptr) {
+    RETURN_IF_FAIL(lower.Input(out, output_slots));
+    bool enforced = ins.predicate_enforced;
+    if (!enforced && ins.predicate != nullptr) {
       const bool only_renames = rg::all_of(out->operators, [](const auto& op) {
         return Dyn<const RenameOp>(op.get()) != nullptr;
       });
@@ -2235,9 +1238,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
             ptss->TablePtr()->SearchIndexCount() > 0 &&
             !EnvOff("TINYLAMB_DISABLE_SEARCH_INDEX")) {
           const Table& tbl = *ptss->TablePtr();
-          const Schema& filter_sc = sel->Src()->GetSchema();
+          const Schema& filter_sc = out->schema;
           const auto& proj = ptss->ProjectionSlots();
-          for (const Expression& conj : SplitConjuncts(sel->Predicate())) {
+          for (const Expression& conj : SplitConjuncts(ins.predicate)) {
             const auto matched =
                 relational_detail::MatchSearchIndexPredicate(conj);
             if (!matched) {
@@ -2273,13 +1276,13 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     if (!enforced && out->operators.empty()) {
       if (auto* ses = Dyn<StreamingExecutorSource>(out->source.get())) {
         if (const auto* idx = Dyn<const IndexScan>(ses->Underlying().get())) {
-          enforced = idx->EnforcesIntegerPredicate(sel->Predicate());
+          enforced = idx->EnforcesIntegerPredicate(ins.predicate);
         }
       } else if (auto* ptss = Dyn<ParallelTableScanSource>(out->source.get());
                  ptss != nullptr && ptss->ExplainAsParallel() &&
                  !EnvOff("TINYLAMB_DISABLE_WORKER_SCAN_FILTER") &&
-                 !ContainsQuery(sel->Predicate()) && BytecodeEnabled()) {
-        vector<Expression> conjuncts = SplitConjuncts(sel->Predicate());
+                 !ContainsQuery(ins.predicate) && BytecodeEnabled()) {
+        vector<Expression> conjuncts = SplitConjuncts(ins.predicate);
         if (ptss->HasRowFilter()) {
           const auto& existing = ptss->RowFilterConjuncts();
           const bool all_covered =
@@ -2296,10 +1299,10 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
             enforced = true;
           }
         } else {
-          auto filter = relational_detail::CompileScanFilter(
-              conjuncts, sel->Src()->GetSchema());
-          auto programs = relational_detail::CompileWorkerFilter(
-              filter, sel->Src()->GetSchema());
+          auto filter =
+              relational_detail::CompileScanFilter(conjuncts, out->schema);
+          auto programs =
+              relational_detail::CompileWorkerFilter(filter, out->schema);
           if (programs.complete) {
             ptss->SetRowFilter(std::move(conjuncts), std::move(filter),
                                std::move(programs));
@@ -2308,54 +1311,60 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         }
       }
     }
-    if (!enforced && out->operators.empty() && sel->Predicate() != nullptr) {
-      if (auto* agg_sink = FindUpstreamGroupAgg(graph, *out);
-          agg_sink != nullptr && !agg_sink->OutputLimit().has_value() &&
-          SameColumnNames(sel->Src()->GetSchema(), agg_sink->OutputSchema())) {
-        agg_sink->SetHavingPredicate(
-            agg_sink->HavingPredicate()
-                ? BinaryExpressionExp(agg_sink->HavingPredicate(), BO::kAnd,
-                                      sel->Predicate())
-                : sel->Predicate());
-        enforced = true;
-      }
-    }
-    if (!enforced && sel->Predicate() != nullptr) {
-      TryPushSelectionRowNumberLimit(*sel, *graph, *out);
+    if (!enforced && ins.predicate != nullptr) {
+      TryPushSelectionRowNumberLimit(ins, *graph, *out);
     }
     if (!enforced) {
       out->operators.push_back(
-          make_shared<FilterOp>(sel->Predicate(), sel->Src()->GetSchema()));
+          make_shared<FilterOp>(ins.predicate, out->schema));
     }
-    out->schema = sel->GetSchema();
     return Status::kSuccess;
   }
-  if (kind == PK::kProjection) {
-    const auto* proj = As<ProjectionPlan>(base);
-    RETURN_IF_FAIL(lower(proj->GetSource(), out));
+  if (kind == HighOp::kMap) {
+    vector<size_t> input_slots;
+    const auto* node = lower.consumer;
+    const bool direct = node && !node->projection.empty();
+    const bool partial =
+        direct && rg::find(node->live, uint8_t{0}) != node->live.end();
+    // A fixed-width caller (e.g. a materialized CTE) needs the complete
+    // projection even when ordinary consumers only request part of it.
+    RETURN_IF_FAIL(
+        lower.Input(out, partial && !output_slots ? nullptr : &input_slots));
+    vector<NamedExpression> retained;
+    if (partial && output_slots) {
+      for (size_t i = 0; i < node->live.size(); ++i) {
+        if (node->live[i]) {
+          output_slots->push_back(i);
+          retained.push_back(ins.columns[i]);
+        }
+      }
+    }
+    const auto& columns = retained.empty() ? ins.columns : retained;
+    const auto schema =
+        retained.empty() ? ins.schema : SelectSchema(ins.schema, *output_slots);
     if (auto* ses = Dyn<StreamingExecutorSource>(out->source.get())) {
       if (auto* idx = Dyn<IndexScan>(ses->Underlying().get())) {
         if (out->operators.empty()) {
-          if (idx->TrySetSparseProjection(proj->Columns())) {
+          if (idx->TrySetSparseProjection(columns)) {
             ses->DisableReset();
           }
         } else if (out->operators.size() == 1) {
           if (const auto* fop = Dyn<const FilterOp>(out->operators[0].get());
               fop != nullptr &&
-              idx->TrySetSparseProjection(proj->Columns(), fop->Predicate())) {
+              idx->TrySetSparseProjection(columns, fop->Predicate())) {
             ses->DisableReset();
           }
         }
       }
     }
-    const Schema& src_schema = proj->GetSource()->GetSchema();
+    const Schema& src_schema = out->schema;
     if (out->scan_origin.has_value()) {
       LoweredStream::ScanOrigin next_origin = std::move(*out->scan_origin);
-      vector<size_t> remapped_idx(proj->Columns().size(), 0U);
-      vector<ColumnName> remapped_col(proj->Columns().size());
-      for (size_t i = 0; i < proj->Columns().size(); ++i) {
+      vector<size_t> remapped_idx(columns.size(), 0U);
+      vector<ColumnName> remapped_col(columns.size());
+      for (size_t i = 0; i < columns.size(); ++i) {
         const auto off =
-            ResolveColumnExprOffset(src_schema, proj->Columns()[i].expression);
+            ResolveColumnExprOffset(src_schema, columns[i].expression);
         if (off.has_value() && *off < next_origin.output_to_leaf_col.size() &&
             *off < next_origin.output_to_leaf_idx.size()) {
           remapped_idx[i] = next_origin.output_to_leaf_idx[*off];
@@ -2366,120 +1375,88 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       next_origin.output_to_leaf_col = std::move(remapped_col);
       out->scan_origin = std::move(next_origin);
     }
-    bool fused = TryFuseSortOutputProjection(graph, out, proj->Columns(),
-                                             src_schema, proj->GetSchema()) ||
-                 TryFuseFilterProjectIntoRange(
-                     &out->operators, out->operators.size(), proj->Columns(),
-                     src_schema, &proj->GetSchema());
-    if (!fused && out->operators.empty()) {
-      if (auto* ptss = Dyn<ParallelTableScanSource>(out->source.get());
-          ptss != nullptr && ptss->HasRowFilter() &&
-          !ptss->RowFilterConjuncts().empty()) {
-        vector<size_t> dummy;
-        if (!TryResolveSimpleColumns(src_schema, proj->Columns(), &dummy)) {
-          Expression pred = ptss->RowFilterConjuncts()[0];
-          for (size_t ci = 1; ci < ptss->RowFilterConjuncts().size(); ++ci) {
-            pred = (pred && ptss->RowFilterConjuncts()[ci])
-                       ? BinaryExpressionExp(std::move(pred), BO::kAnd,
-                                             ptss->RowFilterConjuncts()[ci])
-                       : nullptr;
-          }
-          if (pred) {
-            OpVec probe_ops{make_shared<FilterOp>(std::move(pred), src_schema)};
-            if (TryFuseFilterProjectIntoRange(&probe_ops, 1, proj->Columns(),
-                                              src_schema, &proj->GetSchema())) {
-              ptss->ClearRowFilter();
-              out->operators.push_back(std::move(probe_ops[0]));
-              fused = true;
-            }
-          }
-        }
-      }
-    }
-    if (!fused) {
-      out->operators.push_back(
-          make_shared<ProjectOp>(proj->Columns(), src_schema));
-    }
-    out->schema = proj->GetSchema();
-    return Status::kSuccess;
-  }
-  if (kind == PK::kLimit) {
-    const auto* lim = As<LimitPlan>(base);
-    RETURN_IF_FAIL(lower(lim->Src(), out));
-    const bool has_limit = lim->LimitCount() > 0;
-    if (has_limit && lim->LimitOffset() == 0 && out->operators.empty()) {
-      if (auto* agg_sink = FindUpstreamGroupAgg(graph, *out)) {
-        agg_sink->SetOutputLimit(
-            agg_sink->OutputLimit().has_value()
-                ? std::min(*agg_sink->OutputLimit(), lim->LimitCount())
-                : lim->LimitCount());
-      }
-    }
-    out->operators.push_back(
-        make_shared<LimitOp>(lim->LimitCount(), lim->LimitOffset(), has_limit));
-    out->schema = lim->GetSchema();
-    out->scan_origin.reset();
-    return Status::kSuccess;
-  }
-  if (kind == PK::kSortDistinct) {
-    const auto* sd = As<SortDistinctPlan>(base);
-    RETURN_IF_FAIL(lower(sd->Child(), out));
-    out->operators.push_back(make_shared<AdjacentDistinctOp>());
-    out->schema = sd->GetSchema();
-    out->scan_origin.reset();
-    return Status::kSuccess;
-  }
-  if (kind == PK::kSort) {
-    const auto* sort = As<SortPlan>(base);
-    RETURN_IF_FAIL(lower(sort->Child(), out));
-    auto sink = make_shared<OocSortSink>(ToSortKeySpecs(sort->Keys()),
-                                         sort->Child()->GetSchema(), nullopt, 0,
-                                         sort->StrategyName());
-    return BreakWithSink(graph, out, std::move(sink), sort->StrategyName(),
-                         sort->GetSchema());
-  }
-  if (kind == PK::kTopN) {
-    const auto* topn = As<TopNPlan>(base);
-    RETURN_IF_FAIL(lower(topn->Child(), out));
-    auto keys = ToSortKeySpecs(topn->Keys());
-    const char* label = topn->WithTies() ? "TopNWithTies" : "TopN";
-    TryPushTopNHintToGroupAgg(graph, *out, keys, topn->Limit(), topn->Offset(),
-                              topn->WithTies());
-    auto sink = make_shared<OocSortSink>(
-        std::move(keys), topn->Child()->GetSchema(), topn->Limit(),
-        topn->Offset(), label, topn->WithTies());
-    return BreakWithSink(graph, out, std::move(sink), label, topn->GetSchema());
-  }
-  if (kind == PK::kDistinct) {
-    const auto* dist = As<DistinctPlan>(base);
-    RETURN_IF_FAIL(lower(dist->Child(), out));
-    if (!dist->HasDistinctOn() && ChildOrderedOnAllColumns(dist->Child())) {
-      out->operators.push_back(make_shared<AdjacentDistinctOp>());
-      out->schema = dist->GetSchema();
-      out->scan_origin.reset();
+    // A producer may already have supplied the projection in logical order.
+    // Reordered/duplicate columns still go through the normal ProjectOp.
+    if (direct && columns.size() == input_slots.size() &&
+        rg::equal(columns, input_slots, [&](const auto& col, size_t slot) {
+          return code[ins.inputs.front().producer].schema.Offset(
+                     col.expression->AsColumnValue().GetColumnName()) ==
+                 static_cast<int>(slot);
+        })) {
+      out->schema = schema;
       return Status::kSuccess;
     }
-    // Preserve child order across spilled hash partitioning when ordered.
-    auto sink = make_shared<OocDistinctSink>(
-        dist->Child()->GetSchema(), vector<slot_t>{}, "Distinct",
-        dist->DistinctOn(), ChildHasAnyOrder(dist->Child()));
-    return BreakWithSink(graph, out, std::move(sink), "Distinct",
-                         dist->GetSchema());
+    {
+      vector<uint8_t> last_use;
+      if (!direct && node && !node->inputs.empty()) {
+        const auto& edge = node->inputs.front();
+        if (input_slots.empty())
+          last_use = edge.last_use;
+        else
+          for (size_t slot : input_slots)
+            last_use.push_back(edge.last_use[slot]);
+      }
+      out->operators.push_back(
+          make_shared<ProjectOp>(columns, src_schema, last_use));
+    }
+    out->schema = schema;
+    return Status::kSuccess;
   }
-  if (kind == PK::kAggregation) {
-    const auto* agg = As<AggregationPlan>(base);
+  if (kind == HighOp::kSlice) {
+    RETURN_IF_FAIL(lower.Input(out, output_slots));
+    const bool has_limit = ins.has_limit;
+    out->operators.push_back(
+        make_shared<LimitOp>(ins.limit, ins.offset, has_limit));
+    out->scan_origin.reset();
+    return Status::kSuccess;
+  }
+  if (kind == HighOp::kUniqueAdjacent) {
+    RETURN_IF_FAIL(lower.Input(out));
+    out->operators.push_back(make_shared<AdjacentDistinctOp>());
+    out->schema = ins.schema;
+    out->scan_origin.reset();
+    return Status::kSuccess;
+  }
+  if (kind == HighOp::kOrder) {
+    RETURN_IF_FAIL(lower.Input(out, output_slots));
+    ASSIGN_OR_RETURN(vector<KeySpec>, keys,
+                     ToSortKeySpecs(ins.order, output_slots));
+    auto sink = make_shared<OocSortSink>(std::move(keys), out->schema, nullopt,
+                                         ins.offset, ins.label);
+    return BreakWithSink(graph, out, std::move(sink), ins.label, out->schema);
+  }
+  if (kind == HighOp::kTopN) {
+    RETURN_IF_FAIL(lower.Input(out, output_slots));
+    ASSIGN_OR_RETURN(vector<KeySpec>, keys,
+                     ToSortKeySpecs(ins.order, output_slots));
+    const char* label = ins.with_ties ? "TopNWithTies" : "TopN";
+    TryPushTopNHintToGroupAgg(graph, *out, keys, ins.limit, ins.offset,
+                              ins.with_ties);
+    auto sink =
+        make_shared<OocSortSink>(std::move(keys), out->schema, ins.limit,
+                                 ins.offset, label, ins.with_ties);
+    return BreakWithSink(graph, out, std::move(sink), label, out->schema);
+  }
+  if (kind == HighOp::kDistinct) {
+    RETURN_IF_FAIL(lower.Input(out));
+    const string label = ins.key_slots.empty() ? "Distinct" : "DistinctOn";
+    auto sink = make_shared<OocDistinctSink>(out->schema, ins.key_slots, label,
+                                             ins.readers, ins.ordered);
+    return BreakWithSink(graph, out, std::move(sink), label, ins.schema);
+  }
+  if (kind == HighOp::kReduce) {
     const bool has_compound_agg =
-        rg::any_of(agg->Aggregates(), [](const NamedExpression& ne) {
+        rg::any_of(ins.columns, [](const NamedExpression& ne) {
           return !ne.expression || ne.expression->Type() != TT::kAggregateExp;
         });
     if (has_compound_agg) {
       vector<Expression> agg_owners;
       vector<NamedExpression> post_proj;
-      const size_t gk_count = agg->GroupKeys().size();
-      const Schema& final_schema = agg->GetSchema();
+      const size_t gk_count = ins.groups.size();
+      const Schema& final_schema = ins.schema;
       vector<Column> raw_cols;
-      raw_cols.reserve(gk_count + agg->Aggregates().size());
-      post_proj.reserve(gk_count + agg->Aggregates().size());
+      raw_cols.reserve(gk_count + ins.columns.size());
+      post_proj.reserve(gk_count + ins.columns.size());
       for (size_t i = 0; i < gk_count && i < final_schema.ColumnCount(); ++i) {
         const Column& col = final_schema.GetColumn(i);
         raw_cols.push_back(col);
@@ -2517,35 +1494,35 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         }
         return WithExpressionChildren(expr, std::move(new_kids));
       };
-      for (const NamedExpression& ne : agg->Aggregates()) {
+      for (const NamedExpression& ne : ins.columns) {
         ASSIGN_OR_RETURN(Expression, rewritten,
                          extract_aggs(extract_aggs, ne.expression));
         post_proj.emplace_back(ne.name, std::move(rewritten));
       }
       Expression rewritten_having;
-      if (agg->Having()) {
+      if (ins.predicate) {
         ASSIGN_OR_RETURN(Expression, rh,
-                         extract_aggs(extract_aggs, agg->Having()));
+                         extract_aggs(extract_aggs, ins.predicate));
         rewritten_having = std::move(rh);
       }
       const Schema raw_schema(final_schema.Name(), std::move(raw_cols));
-      RETURN_IF_FAIL(lower(agg->Child(), out));
+      vector<size_t> input_slots;
+      RETURN_IF_FAIL(lower.Input(out, &input_slots));
       if (auto* ptss = Dyn<ParallelTableScanSource>(out->source.get());
           ptss != nullptr && AreOperatorsRescannable(out->operators)) {
         ptss->SetCapturePositions(false);
       }
-      auto group_key_exprs = ExtractGroupKeyExprs(agg->GroupKeys());
+      auto group_key_exprs = ExtractGroupKeyExprs(ins.groups);
       auto group_key_origin = ProjectGroupKeyScanOrigin(
-          *agg, group_key_exprs, final_schema, out->scan_origin);
+          ins, group_key_exprs, final_schema, out->schema, out->scan_origin);
       auto sink = make_shared<OocGroupAggSink>(
-          agg->Child()->GetSchema(), std::move(group_key_exprs),
-          std::move(agg_owners), raw_schema, agg->StrategyName());
-      sink->SetExplainHeader(agg->ToString());
-      TryFoldTrailingFilterIntoAgg(&out->operators, agg->Child()->GetSchema(),
-                                   sink.get());
-      RETURN_IF_FAIL(BreakWithSink(graph, out, std::move(sink),
-                                   agg->StrategyName(), raw_schema));
-      RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, *agg, raw_schema));
+          out->schema, std::move(group_key_exprs), std::move(agg_owners),
+          raw_schema, ins.label);
+      sink->SetGroupEstimate(ins.group_domain, ins.input_rows);
+      sink->SetExplainHeader(ins.explain);
+      RETURN_IF_FAIL(
+          BreakWithSink(graph, out, std::move(sink), ins.label, raw_schema));
+      RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, ins, raw_schema));
       if (rewritten_having) {
         out->operators.push_back(
             make_shared<FilterOp>(std::move(rewritten_having), raw_schema));
@@ -2557,41 +1534,29 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       return Status::kSuccess;
     }
     vector<Expression> agg_owners;
-    agg_owners.reserve(agg->Aggregates().size());
-    for (const NamedExpression& ne : agg->Aggregates()) {
-      if (!ne.expression || ne.expression->Type() != TT::kAggregateExp ||
-          ne.expression->AsAggregateExpression().HasInnerGroupBy()) {
+    agg_owners.reserve(ins.columns.size());
+    for (const NamedExpression& ne : ins.columns) {
+      if (!ne.expression || ne.expression->Type() != TT::kAggregateExp) {
         return Err(SC::kNotImplemented,
                    "Unsupported aggregate expression shape");
       }
       agg_owners.push_back(ne.expression);
     }
-    Status fused_status = Status::kSuccess;
-    if (TryBuildHashProbeAgg(*agg, &agg_owners, ctx, custom_hook, graph, out,
-                             &fused_status)) {
-      return fused_status;
-    }
-    RETURN_IF_FAIL(lower(agg->Child(), out));
+    vector<size_t> input_slots;
+    RETURN_IF_FAIL(lower.Input(out, &input_slots));
     if (auto* ptss = Dyn<ParallelTableScanSource>(out->source.get());
         ptss != nullptr && AreOperatorsRescannable(out->operators)) {
       ptss->SetCapturePositions(false);
     }
-    auto group_key_exprs = ExtractGroupKeyExprs(agg->GroupKeys());
-    const Schema& agg_schema = agg->GetSchema();
+    auto group_key_exprs = ExtractGroupKeyExprs(ins.groups);
+    const Schema& agg_schema = ins.schema;
     auto group_key_origin = ProjectGroupKeyScanOrigin(
-        *agg, group_key_exprs, agg_schema, out->scan_origin);
-    if (auto fused_stage = TryFuseFilterStageAggregate(*agg, agg_owners, out)) {
-      RETURN_IF_FAIL(BreakWithSink(graph, out, std::move(fused_stage),
-                                   "FusedFilterAgg", agg_schema));
-      out->scan_origin = std::move(group_key_origin);
-      return Status::kSuccess;
-    }
-    if (agg->GroupKeys().empty() && agg->Aggregates().size() == 1 &&
-        agg->Child()->GetSchema().ColumnCount() == 1 &&
-        out->operators.empty()) {
-      const auto& ae = agg->Aggregates()[0].expression->AsAggregateExpression();
+        ins, group_key_exprs, agg_schema, out->schema, out->scan_origin);
+    if (ins.groups.empty() && ins.columns.size() == 1 &&
+        out->schema.ColumnCount() == 1 && out->operators.empty()) {
+      const auto& ae = ins.columns[0].expression->AsAggregateExpression();
       if (ae.GetType() == AT::kCount && ae.Distinct() &&
-          ResolveColumnExprOffset(agg->Child()->GetSchema(), ae.Child()) == 0) {
+          ResolveColumnExprOffset(out->schema, ae.Child()) == 0) {
         if (auto* ses = Dyn<StreamingExecutorSource>(out->source.get())) {
           if (auto* cov = Dyn<IndexOnlyScan>(ses->Underlying().get());
               cov != nullptr && cov->TryEnableKeyDeduplication()) {
@@ -2600,79 +1565,78 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         }
       }
     }
-    if (!group_key_exprs.empty() &&
-        agg->Strategy() == AggregationStrategy::kStream &&
-        agg->Child() != nullptr &&
-        CanStreamCombineAggregates(agg_owners, agg->Child()->GetSchema())) {
-      const bool agg_ci = agg->OrderCollation() == Collation::kCaseInsensitive;
-      const bool child_ci =
-          agg->Child()->OrderCollation() == Collation::kCaseInsensitive;
-      if (agg_ci == child_ci &&
-          agg->Child()->IsOrderedBy(
-              group_key_exprs, vector<bool>(group_key_exprs.size(), true),
-              vector<optional<bool>>(group_key_exprs.size(), true))) {
-        RETURN_IF_FAIL(ReturnSource(
-            out,
-            make_shared<OocStreamGroupAggSource>(
-                std::move(out->source), std::move(out->operators),
-                agg->Child()->GetSchema(), std::move(group_key_exprs),
-                std::move(agg_owners), agg->Having(), agg_schema,
-                agg->StrategyName(), agg->ToString(),
-                /*require_ordered_input=*/true),
-            agg_schema));
-        out->scan_origin = std::move(group_key_origin);
-        return Status::kSuccess;
-      }
+    if (ins.stream_aggregate && !group_key_exprs.empty() &&
+        CanStreamCombineAggregates(agg_owners, out->schema)) {
+      RETURN_IF_FAIL(ReturnSource(
+          out,
+          make_shared<OocStreamGroupAggSource>(
+              std::move(out->source), std::move(out->operators), out->schema,
+              std::move(group_key_exprs), std::move(agg_owners), ins.predicate,
+              agg_schema, ins.label, ins.explain,
+              /*require_ordered_input=*/true),
+          agg_schema));
+      out->scan_origin = std::move(group_key_origin);
+      return Status::kSuccess;
     }
-    auto sink = MakeAggSink(*agg, std::move(group_key_exprs),
+    auto sink = MakeAggSink(ins, out->schema, std::move(group_key_exprs),
                             std::move(agg_owners), agg_schema);
-    TryFoldTrailingFilterIntoAgg(&out->operators, agg->Child()->GetSchema(),
-                                 sink.get());
-    RETURN_IF_FAIL(BreakWithSink(graph, out, std::move(sink),
-                                 agg->StrategyName(), agg_schema));
-    RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, *agg, agg_schema));
+    const auto label = sink->Describe();
+    RETURN_IF_FAIL(
+        BreakWithSink(graph, out, std::move(sink), label, agg_schema));
+    RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, ins, agg_schema));
     out->schema = agg_schema;
     out->scan_origin = std::move(group_key_origin);
     return Status::kSuccess;
   }
-  if (kind == PK::kProduct) {
-    const auto* prod = As<ProductPlan>(base);
-    vector<slot_t> left_slots;
-    vector<slot_t> right_slots;
-    if (prod->Right() != nullptr && !prod->Lookup().has_value() &&
-        prod->Kind() != JK::kSingle && prod->Kind() != JK::kMark &&
-        !prod->LeftKeys().empty() && !prod->RightKeys().empty() &&
-        ResolveKeyOffsets(prod->Left()->GetSchema(), prod->LeftKeys(),
-                          &left_slots) &&
-        ResolveKeyOffsets(prod->Right()->GetSchema(), prod->RightKeys(),
-                          &right_slots)) {
-      OocHashJoinSpec spec = BuildEquiHashJoinSpec(
-          *prod, std::move(left_slots), std::move(right_slots),
-          /*allow_semi_reduction=*/true);
+  if (kind == HighOp::kJoin) {
+    const auto& prod = ins.join;
+    if (ins.inputs.size() == 2 && !prod->lookup.has_value() &&
+        ins.join_kind != JK::kSingle && ins.join_kind != JK::kMark &&
+        !ins.inputs[0].keys.empty()) {
+      OocHashJoinSpec spec =
+          BuildEquiHashJoinSpec(ins, input_schema(), input_schema(1),
+                                ins.inputs[0].keys, ins.inputs[1].keys);
       const bool build_left = spec.build_left;
       const bool use_semi = spec.semi_reduction &&
                             (spec.kind == JK::kSemi || spec.kind == JK::kAnti ||
                              spec.kind == JK::kNullAwareAnti);
-      const Plan& build_plan = build_left ? prod->Left() : prod->Right();
-      const Plan& probe_plan = build_left ? prod->Right() : prod->Left();
+      vector<size_t> left_layout, right_layout;
+      auto lower_side = [&](bool left, LoweredStream* stream,
+                            OocHashJoinSpec& join) -> Status {
+        auto& layout = left ? left_layout : right_layout;
+        RETURN_IF_FAIL(lower.Input(stream, output_slots ? &layout : nullptr,
+                                   left ? 0 : 1));
+        if (layout.empty()) return Status::kSuccess;
+        auto& keys = left ? join.left_cols : join.right_cols;
+        for (auto& key : keys) {
+          ASSIGN_OR_RETURN(slot_t, physical, PhysicalSlot(key, &layout));
+          key = physical;
+        }
+        (left ? join.left_schema : join.right_schema) = stream->schema;
+        return Status::kSuccess;
+      };
       LoweredStream build_stream;
-      RETURN_IF_FAIL(lower(build_plan, &build_stream));
+      RETURN_IF_FAIL(lower_side(build_left, &build_stream, spec));
       auto join_ctx = make_shared<OocHashJoinContext>(std::move(spec));
       join_ctx->build_source_weak = build_stream.source;
       join_ctx->SetBuildOpsExplain(build_stream.operators);
+      const size_t build_stage = graph->stages.size();
       if (!use_semi) {
         // Schedule outer HashBuild before lowering probe_plan so dynamic
         // filters publish before any inner HashBuild scans its leaf.
-        ScheduleHashBuild(graph, prod, join_ctx, std::move(build_stream.source),
+        ScheduleHashBuild(graph, ins, join_ctx, std::move(build_stream.source),
                           std::move(build_stream.operators),
                           /*record_rpt=*/true);
       }
       LoweredStream probe_stream;
-      RETURN_IF_FAIL(lower(probe_plan, &probe_stream));
+      RETURN_IF_FAIL(lower_side(!build_left, &probe_stream, join_ctx->spec));
       AttachJoinDynamicFilter(
           *prod,
           build_left ? join_ctx->spec.right_cols : join_ctx->spec.left_cols,
           probe_stream, &join_ctx->spec);
+      if (!use_semi)
+        for (const auto& binding : join_ctx->spec.runtime_filter_bindings)
+          graph->RequirePublication(build_stage, binding.probe_target.get());
       if (use_semi) {
         const auto& bcols =
             build_left ? join_ctx->spec.left_cols : join_ctx->spec.right_cols;
@@ -2717,9 +1681,19 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
             rescan ? probe_stream.source : std::move(probe_stream.source),
             rescan ? probe_stream.operators : std::move(probe_stream.operators),
             std::move(semi_sink));
-        ScheduleHashBuild(graph, prod, join_ctx, std::move(build_stream.source),
+        ScheduleHashBuild(graph, ins, join_ctx, std::move(build_stream.source),
                           std::move(build_stream.operators),
                           /*record_rpt=*/false);
+      }
+      const size_t lw = join_ctx->spec.left_schema.ColumnCount();
+      if (!left_layout.empty() || !right_layout.empty()) {
+        const size_t rw = join_ctx->spec.right_schema.ColumnCount();
+        const size_t offset = input_schema().ColumnCount();
+        for (size_t i = 0; i < lw; ++i)
+          output_slots->push_back(left_layout.empty() ? i : left_layout[i]);
+        for (size_t i = 0; i < rw; ++i)
+          output_slots->push_back(offset +
+                                  (right_layout.empty() ? i : right_layout[i]));
       }
       const bool pass_probe = !use_semi || join_ctx->semi_probe_rescan;
       SetStreamSource(
@@ -2729,9 +1703,9 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
               pass_probe ? std::move(probe_stream.source) : nullptr,
               pass_probe ? std::move(probe_stream.operators) : OpVec{},
               "HashJoin"),
-          prod->GetSchema());
-      if (!use_semi && (prod->Kind() == JK::kInner ||
-                        (prod->Kind() == JK::kSemi && !build_left))) {
+          output_slots ? SelectSchema(ins.schema, *output_slots) : ins.schema);
+      if (!use_semi && (ins.join_kind == JK::kInner ||
+                        (ins.join_kind == JK::kSemi && !build_left))) {
         LoweredStream::ScanOrigin next_origin;
         const size_t ncols = out->schema.ColumnCount();
         next_origin.output_to_leaf_idx.assign(ncols, 0U);
@@ -2754,9 +1728,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
             }
           }
         };
-        const size_t lw = prod->Left()->GetSchema().ColumnCount();
         merge_side(probe_stream.scan_origin, build_left ? lw : 0);
-        if (prod->Kind() == JK::kInner) {
+        if (ins.join_kind == JK::kInner) {
           merge_side(build_stream.scan_origin, build_left ? 0 : lw);
         }
         if (!next_origin.leaves.empty()) {
@@ -2766,46 +1739,44 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
       return Status::kSuccess;
     }
     const bool empty_key_cross =
-        prod->Right() != nullptr && !prod->Lookup().has_value() &&
-        prod->LeftKeys().empty() && prod->RightKeys().empty();
+        ins.inputs.size() == 2 && !prod->lookup.has_value() &&
+        ins.left_keys.empty() && ins.right_keys.empty();
     const bool keyed_single_or_mark =
-        prod->Right() != nullptr && !prod->Lookup().has_value() &&
-        (prod->Kind() == JK::kSingle || prod->Kind() == JK::kMark) &&
-        !prod->LeftKeys().empty() && !prod->RightKeys().empty();
+        ins.inputs.size() == 2 && !prod->lookup.has_value() &&
+        (ins.join_kind == JK::kSingle || ins.join_kind == JK::kMark) &&
+        !ins.left_keys.empty() && !ins.right_keys.empty();
     if (empty_key_cross || keyed_single_or_mark) {
-      if (prod->Kind() == JK::kNullAwareAnti && empty_key_cross) {
+      if (ins.join_kind == JK::kNullAwareAnti && empty_key_cross) {
         return Err(SC::kInvalidArgument,
                    "Cross/BNL join does not support NullAwareAnti");
       }
       if (keyed_single_or_mark &&
-          prod->LeftKeys().size() != prod->RightKeys().size()) {
-        return Err(SC::kInvalidArgument,
-                   "Mismatched ProductPlan join key count");
+          ins.left_keys.size() != ins.right_keys.size()) {
+        return Err(SC::kInvalidArgument, "Mismatched join join key count");
       }
       LoweredStream left_stream;
-      RETURN_IF_FAIL(lower(prod->Left(), &left_stream));
+      RETURN_IF_FAIL(lower.Input(&left_stream));
       LoweredStream right_stream;
-      RETURN_IF_FAIL(lower(prod->Right(), &right_stream));
-      Expression residual = prod->ResidualNote();
+      RETURN_IF_FAIL(lower.Input(&right_stream, nullptr, 1));
+      Expression residual = ins.predicate;
       if (keyed_single_or_mark) {
-        for (size_t i = 0; i < prod->LeftKeys().size(); ++i) {
-          const bool ns =
-              i < prod->KeyNullSafe().size() && prod->KeyNullSafe()[i];
+        for (size_t i = 0; i < ins.left_keys.size(); ++i) {
+          const bool ns = i < prod->null_safe.size() && prod->null_safe[i];
           const Expression eq =
-              BinaryExpressionExp(ColumnValueExp(prod->LeftKeys()[i]),
+              BinaryExpressionExp(ColumnValueExp(ins.left_keys[i]),
                                   ns ? BO::kIsNotDistinctFrom : BO::kEquals,
-                                  ColumnValueExp(prod->RightKeys()[i]));
+                                  ColumnValueExp(ins.right_keys[i]));
           residual =
               residual ? BinaryExpressionExp(eq, BO::kAnd, residual) : eq;
         }
       }
-      const bool prefer_bnl = prod->PrefersBatchNestedLoop() ||
-                              residual != nullptr || prod->Kind() != JK::kInner;
-      auto cross_ctx = MakeCrossJoinContext(
-          prod->Kind(), prod->Left()->GetSchema(), prod->Right()->GetSchema(),
-          prod->GetSchema(), std::move(residual), prefer_bnl,
-          right_stream.source, right_stream.operators);
-      if (prod->Kind() == JK::kRightOuter || prod->Kind() == JK::kFullOuter) {
+      const bool prefer_bnl = prod->nested_loop || residual != nullptr ||
+                              ins.join_kind != JK::kInner;
+      auto cross_ctx =
+          MakeCrossJoinContext(ins.join_kind, input_schema(), input_schema(1),
+                               ins.schema, std::move(residual), prefer_bnl,
+                               right_stream.source, right_stream.operators);
+      if (ins.join_kind == JK::kRightOuter || ins.join_kind == JK::kFullOuter) {
         auto build_sink = make_shared<OocCrossJoinBuildSink>(cross_ctx);
         PushStage(graph, "", std::move(right_stream.source),
                   std::move(right_stream.operators), std::move(build_sink));
@@ -2813,48 +1784,44 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
             out,
             make_shared<OocCrossJoinProbeSource>(
                 std::move(cross_ctx), ToInputStream(std::move(left_stream))),
-            prod->GetSchema());
+            ins.schema);
       } else {
         SetStreamSource(
             out,
             make_shared<OocLazyCrossJoinSource>(
                 std::move(cross_ctx), ToInputStream(std::move(left_stream)),
                 ToInputStream(std::move(right_stream))),
-            prod->GetSchema());
+            ins.schema);
       }
       return Status::kSuccess;
     }
-    if (prod->RightTable() != nullptr) {
+    if (prod->table != nullptr) {
       vector<slot_t> lkeys;
       vector<slot_t> rkeys;
-      const bool ok_keys = ResolveKeyOffsets(prod->Left()->GetSchema(),
-                                             prod->LeftKeys(), &lkeys) &&
-                           ResolveKeyOffsets(prod->RightTable()->GetSchema(),
-                                             prod->RightKeys(), &rkeys);
-      const bool any_ns =
-          rg::any_of(prod->KeyNullSafe(), [](bool s) { return s; });
-      if (prod->RightIndex() != nullptr && ok_keys && !any_ns &&
-          !ctx.txn_.IndexKeysMayBeStale(prod->RightIndex()->Root()) &&
-          prod->Lookup().has_value()) {
-        const LookupSeek seek = *prod->Lookup();
+      const bool ok_keys =
+          ResolveKeyOffsets(input_schema(), ins.left_keys, &lkeys) &&
+          ResolveKeyOffsets(prod->table->GetSchema(), ins.right_keys, &rkeys);
+      const bool any_ns = rg::any_of(prod->null_safe, [](bool s) { return s; });
+      if (prod->index != nullptr && ok_keys && !any_ns &&
+          !ctx.txn_.IndexKeysMayBeStale(prod->index->Root()) &&
+          prod->lookup.has_value()) {
+        const LookupSeek seek = *prod->lookup;
         vector<slot_t> probe_left;
         vector<slot_t> probe_right;
-        if (ResolveKeyOffsets(prod->Left()->GetSchema(), seek.left_columns,
-                              &probe_left) &&
-            ResolveKeyOffsets(prod->RightTable()->GetSchema(),
-                              seek.right_columns, &probe_right)) {
+        if (ResolveKeyOffsets(input_schema(), seek.left_columns, &probe_left) &&
+            ResolveKeyOffsets(prod->table->GetSchema(), seek.right_columns,
+                              &probe_right)) {
           LoweredStream left_stream;
-          RETURN_IF_FAIL(lower(prod->Left(), &left_stream));
+          RETURN_IF_FAIL(lower.Input(&left_stream));
           optional<slot_t> second_range_col;
           if (seek.second_range_left_column.has_value()) {
-            if (const auto off =
-                    ResolveColumnOffset(prod->Left()->GetSchema(),
-                                        *seek.second_range_left_column)) {
+            if (const auto off = ResolveColumnOffset(
+                    input_schema(), *seek.second_range_left_column)) {
               second_range_col = static_cast<slot_t>(*off);
             }
           }
-          const Table* rtbl = prod->RightTable();
-          const Index* ridx = prod->RightIndex();
+          const Table* rtbl = prod->table;
+          const Index* ridx = prod->index;
           string header =
               "LookupJoin: right=" + string(rtbl->GetSchema().Name());
           if (!ridx->sc_.name_.empty()) {
@@ -2869,9 +1836,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
               make_shared<LazyAdaptedPipelineSource>(
                   [lsrc = std::move(lsrc), lops = std::move(lops),
                    lkeys = std::move(lkeys), rkeys = std::move(rkeys),
-                   kind = prod->Kind(), key_null_safe = prod->KeyNullSafe(),
-                   residual = prod->ResidualNote(),
-                   left_schema = prod->Left()->GetSchema(),
+                   kind = ins.join_kind, key_null_safe = prod->null_safe,
+                   residual = ins.predicate, left_schema = input_schema(),
                    probe_left = std::move(probe_left), rtbl, ridx,
                    probe_right = std::move(probe_right), seek,
                    second_range_col](
@@ -2914,179 +1880,186 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                   "LookupJoin",
                   MakeWrappedExplain(std::move(header), std::move(explain_lsrc),
                                      std::move(explain_lops))),
-              prod->GetSchema());
+              ins.schema);
         }
       }
       if (ok_keys && !lkeys.empty()) {
         OocHashJoinSpec spec = BuildRightTableHashSpec(
-            lkeys, rkeys, prod->Left()->GetSchema(),
-            prod->RightTable()->GetSchema(), prod->Kind(), prod->KeyNullSafe(),
-            prod->ResidualNote());
-        spec.estimated_probe_rows = std::max<size_t>(
-            1, prod->Left() ? prod->Left()->EmitRowCount() : 1);
+            lkeys, rkeys, input_schema(), prod->table->GetSchema(),
+            ins.join_kind, prod->null_safe, ins.predicate);
+        spec.estimated_probe_rows = std::max<size_t>(1, prod->left_rows);
         LoweredStream probe_stream;
-        RETURN_IF_FAIL(lower(prod->Left(), &probe_stream));
+        RETURN_IF_FAIL(lower.Input(&probe_stream));
         auto join_ctx = make_shared<OocHashJoinContext>(std::move(spec));
         ScheduleHashBuild(
-            graph, nullptr, join_ctx,
+            graph, ins, join_ctx,
             make_shared<StreamingExecutorSource>(
-                make_shared<FullScan>(ctx.txn_, *prod->RightTable()),
-                "FullScan"),
+                make_shared<FullScan>(ctx.txn_, *prod->table), "FullScan"),
             {}, /*record_rpt=*/false);
         return ReturnSource(
             out,
             make_shared<OocAdaptiveHashProbeSource>(
                 std::move(join_ctx), std::move(probe_stream.source),
                 std::move(probe_stream.operators), "HashJoin"),
-            prod->GetSchema());
+            ins.schema);
       }
-      return Err(SC::kInvalidArgument,
-                 "Unresolved ProductPlan right-table join keys");
+      return Err(SC::kInvalidArgument, "Unresolved join right-table join keys");
     }
-    return Err(SC::kInvalidArgument, "Unsupported ProductPlan join shape");
+    return Err(SC::kInvalidArgument, "Unsupported join join shape");
   }
-  if (kind == PK::kWindow) {
-    const auto* win = As<WindowPlan>(base);
-    RETURN_IF_FAIL(lower(win->GetSource(), out));
-    bool part_ordered = false;
-    if (win->CallsShareOnePartitionKey() && !win->WindowOutputs().empty()) {
-      const Expression& first = win->WindowOutputs()[0].expression;
-      if (first && first->Type() == TT::kWindowFunctionExp) {
-        part_ordered = ChildOrderedOnExpressions(
-            win->GetSource(),
-            first->AsWindowFunctionCallExpression().partition_by);
-      }
+  if (kind == HighOp::kWindow) {
+    RETURN_IF_FAIL(lower.Input(out, output_slots));
+    if (output_slots && !output_slots->empty()) {
+      for (size_t i = input_schema().ColumnCount();
+           i < ins.schema.ColumnCount(); ++i)
+        output_slots->push_back(i);
     }
+    const auto window_schema =
+        output_slots ? SelectSchema(ins.schema, *output_slots) : ins.schema;
     auto sink = make_shared<OocWindowSink>(
-        win->GetSource()->GetSchema(), win->GetSchema(), win->WindowOutputs(),
-        !win->SpillCapable() && ChildHasAnyOrder(win->GetSource()),
-        win->SpillCapable(), win->Memory().memory_budget_bytes, part_ordered);
-    return BreakWithSink(graph, out, std::move(sink), "Window",
-                         win->GetSchema());
+        out->schema, window_schema, ins.columns, ins.ordered, ins.spill_capable,
+        ins.budget, ins.partition_ordered);
+    return BreakWithSink(graph, out, std::move(sink), "Window", window_schema);
   }
-  if (kind == PK::kIncrementalSort) {
-    const auto* inc = As<IncrementalSortPlan>(base);
-    RETURN_IF_FAIL(lower(inc->Child(), out));
+  if (kind == HighOp::kIncrementalSort) {
+    RETURN_IF_FAIL(lower.Input(out, output_slots));
+    ASSIGN_OR_RETURN(vector<KeySpec>, keys,
+                     ToSortKeySpecs(ins.order, output_slots));
+    ASSIGN_OR_RETURN(vector<KeySpec>, suffix,
+                     ToSortKeySpecs(ins.suffix, output_slots));
     return ReturnSource(out,
                         make_shared<IncrementalSortSource>(
                             std::move(out->source), std::move(out->operators),
-                            inc->GetSchema(), ToSortKeySpecs(inc->PrefixKeys()),
-                            ToSortKeySpecs(inc->SuffixKeys())),
-                        inc->GetSchema());
+                            out->schema, std::move(keys), std::move(suffix)),
+                        out->schema);
   }
-  if (kind == PK::kSetOperation) {
-    const auto* setop = As<SetOperationPlan>(base);
-    const auto& children = setop->Children();
+  if (kind == HighOp::kSet) {
+    ASSIGN_OR_RETURN(vector<KeySpec>, keys, ToSortKeySpecs(ins.order));
+    const auto& children = ins.inputs;
     if (children.empty()) {
       return ReturnSource(
           out, make_shared<RowVectorSource>(vector<Row>{}, "SetOperationEmpty"),
-          setop->GetSchema());
+          ins.schema);
     }
-    if (setop->Operation() == SetOperationKind::kUnionAll) {
+    if (ins.set_operation == SetOperationKind::kUnionAll) {
       vector<InStream> streams;
       streams.reserve(children.size());
-      for (const Plan& child : children) {
+      for (size_t i = 0; i < children.size(); ++i) {
         LoweredStream cs;
-        RETURN_IF_FAIL(lower(child, &cs));
+        vector<size_t> child_layout;
+        RETURN_IF_FAIL(
+            lower.Input(&cs, output_slots ? &child_layout : nullptr, i));
+        if (output_slots) {
+          if (i == 0)
+            *output_slots = std::move(child_layout);
+          else if (*output_slots != child_layout)
+            return Err(SC::kInvalidArgument,
+                       "HighIR inconsistent UNION ALL layout");
+        }
+        // Concatenation opens inputs in order. Keep single-consumer
+        // barriers dormant until the reader actually opens this input.
+        if (ins.order.empty()) {
+          auto* producer = Dyn<DeferredPipelineSource>(cs.source.get());
+          while (producer && producer->UpstreamStageId()) {
+            auto& writer = graph->stages[*producer->UpstreamStageId()];
+            if (writer.output_binding.get() != producer) break;
+            producer->DeferUntilOpen();
+            producer = Dyn<DeferredPipelineSource>(writer.source.get());
+          }
+        }
         streams.push_back(ToInputStream(std::move(cs)));
       }
+      const auto schema =
+          output_slots ? SelectSchema(ins.schema, *output_slots) : ins.schema;
       SrcPtr src =
-          setop->OrderKeys().empty()
+          ins.order.empty()
               ? std::static_pointer_cast<PipelineSource>(
-                    make_shared<OocConcatSource>(std::move(streams),
-                                                 setop->GetSchema()))
-              : make_shared<OocMergeAppendSource>(
-                    std::move(streams), ToSortKeySpecs(setop->OrderKeys()),
-                    setop->GetSchema());
-      return ReturnSource(out, std::move(src), setop->GetSchema());
+                    make_shared<OocConcatSource>(std::move(streams), schema))
+              : make_shared<OocMergeAppendSource>(std::move(streams),
+                                                  std::move(keys), schema);
+      return ReturnSource(out, std::move(src), schema);
     }
     vector<Schema> child_schemas;
     child_schemas.reserve(children.size());
-    for (const Plan& child : children) {
-      child_schemas.push_back(child->GetSchema());
+    for (const auto& child : children) {
+      child_schemas.push_back(code[child.producer].schema);
     }
-    auto coord = make_shared<OocSetOpCoordinator>(
-        setop->Operation(), setop->GetSchema(), std::move(child_schemas));
+    auto coord = make_shared<OocSetOpCoordinator>(ins.set_operation, ins.schema,
+                                                  std::move(child_schemas));
     for (size_t c = 0; c < children.size(); ++c) {
       const bool is_final = c + 1 == children.size();
       LoweredStream cs;
-      RETURN_IF_FAIL(lower(children[c], &cs));
+      RETURN_IF_FAIL(lower.Input(&cs, nullptr, c));
       auto sink = make_shared<OocSetOpInputSink>(coord, c, is_final, nullptr);
       RETURN_IF_FAIL(BreakWithSink(
           graph, &cs, std::move(sink),
-          is_final ? "SetOperation" : "SetOperationInput", setop->GetSchema()));
+          is_final ? "SetOperation" : "SetOperationInput", ins.schema));
       if (!is_final) {
         coord->RegisterExplainSource(cs.source);
       } else {
         *out = std::move(cs);
       }
     }
-    if (!setop->OrderKeys().empty()) {
-      auto sort_sink =
-          make_shared<OocSortSink>(ToSortKeySpecs(setop->OrderKeys()),
-                                   setop->GetSchema(), nullopt, 0, "Sort");
-      RETURN_IF_FAIL(BreakWithSink(graph, out, std::move(sort_sink), "Sort",
-                                   setop->GetSchema()));
+    if (!ins.order.empty()) {
+      auto sort_sink = make_shared<OocSortSink>(std::move(keys), ins.schema,
+                                                nullopt, 0, "Sort");
+      RETURN_IF_FAIL(
+          BreakWithSink(graph, out, std::move(sort_sink), "Sort", ins.schema));
     }
     return Status::kSuccess;
   }
-  if (kind == PK::kIndexSkipScan) {
-    const auto* skip = As<IndexSkipScanPlan>(base);
-    RETURN_IF_FAIL(lower(skip->GetSource(), out));
-    return ReturnSource(out,
-                        make_shared<IndexSkipScanSource>(
-                            std::move(out->source), std::move(out->operators),
-                            skip->GetSchema()),
-                        skip->GetSchema());
+  if (kind == HighOp::kIndexSkipScan) {
+    RETURN_IF_FAIL(lower.Input(out));
+    return ReturnSource(
+        out,
+        make_shared<IndexSkipScanSource>(std::move(out->source),
+                                         std::move(out->operators), ins.schema),
+        ins.schema);
   }
-  if (kind == PK::kMinMaxIndex) {
-    const auto* mm = As<MinMaxIndexPlan>(base);
-    RETURN_IF_FAIL(lower(mm->Child(), out));
+  if (kind == HighOp::kMinMaxIndex) {
+    RETURN_IF_FAIL(lower.Input(out));
     return ReturnSource(out,
                         make_shared<MinMaxIndexSource>(
                             std::move(out->source), std::move(out->operators),
-                            mm->GetSchema(), mm->ValueSlot()),
-                        mm->GetSchema());
+                            ins.schema, ins.offset),
+                        ins.schema);
   }
-  if (kind == PK::kBitmapScan) {
-    const auto* bms = As<BitmapScanPlan>(base);
-    if (ContainsParameterSlot(bms->Where())) {
+  if (kind == HighOp::kBitmapScan) {
+    if (ContainsParameterSlot(ins.scan->where)) {
       SetStreamSource(
           out,
           make_shared<StreamingExecutorSource>(
-              make_shared<FullScan>(ctx.txn_, bms->GetTable()), "FullScan"),
-          bms->GetSchema());
-      if (bms->Where()) {
-        out->operators.push_back(
-            make_shared<FilterOp>(bms->Where(), bms->GetTable().GetSchema()));
+              make_shared<FullScan>(ctx.txn_, (*ins.scan->table)), "FullScan"),
+          ins.schema);
+      if (ins.scan->where) {
+        out->operators.push_back(make_shared<FilterOp>(
+            ins.scan->where, (*ins.scan->table).GetSchema()));
       }
       return Status::kSuccess;
     }
     vector<OocIndexRange> ranges;
-    ranges.reserve(bms->Ranges().size());
-    for (const BitmapIndexRange& r : bms->Ranges()) {
+    ranges.reserve(ins.scan->ranges.size());
+    for (const HighScan::Range& r : ins.scan->ranges) {
       ranges.push_back(OocIndexRange{
           .index = r.index, .begin_key = r.begin_key, .end_key = r.end_key});
     }
     return ReturnSource(
         out,
         make_shared<OocBitmapScanSource>(
-            &bms->GetTable(), std::move(ranges),
-            bms->Combine() == BitmapCombine::kAnd, bms->Where(),
-            bms->GetSchema(),
-            MakeFullScanFallbackFactory(&bms->GetTable(), bms->Where())),
-        bms->GetSchema());
+            &(*ins.scan->table), std::move(ranges), ins.scan->intersect,
+            ins.scan->where, ins.schema,
+            MakeFullScanFallbackFactory(&(*ins.scan->table), ins.scan->where)),
+        ins.schema);
   }
-  if (kind == PK::kMultiIndexCoveringScan) {
-    const auto* mic = As<MultiIndexCoveringScanPlan>(base);
+  if (kind == HighOp::kMultiIndexCoveringScan) {
     vector<OocIndexRange> participants;
     bool force_fallback = false;
-    const bool has_param = ContainsParameterSlot(mic->Where());
-    participants.reserve(mic->Ranges().size());
-    for (const BitmapIndexRange& r : mic->Ranges()) {
+    const bool has_param = ContainsParameterSlot(ins.scan->where);
+    participants.reserve(ins.scan->ranges.size());
+    for (const HighScan::Range& r : ins.scan->ranges) {
       if (has_param) {
         ReboundIndexKeys rebound = ReboundIndexKeysFromPredicate(
-            mic->Where(), mic->GetTable().GetSchema(), *r.index,
+            ins.scan->where, (*ins.scan->table).GetSchema(), *r.index,
             /*want_points=*/false);
         if (rebound.begin_key.empty() && rebound.end_key.empty()) {
           force_fallback = true;
@@ -3105,126 +2078,111 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
     return ReturnSource(
         out,
         make_shared<OocMultiIndexCoveringSource>(
-            &mic->GetTable(), std::move(participants), mic->Where(),
-            mic->CoveredSlots(), mic->GetSchema(), force_fallback,
-            MakeFullScanFallbackFactory(&mic->GetTable(), mic->Where(),
-                                        mic->GetSchema())),
-        mic->GetSchema());
+            &(*ins.scan->table), std::move(participants), ins.scan->where,
+            ins.scan->covered, ins.schema, force_fallback,
+            MakeFullScanFallbackFactory(&(*ins.scan->table), ins.scan->where,
+                                        ins.schema)),
+        ins.schema);
   }
-  if (kind == PK::kMergeJoin) {
-    const auto* mj = As<MergeJoinPlan>(base);
-    vector<slot_t> lcols;
-    vector<slot_t> rcols;
-    if (!ResolveKeyOffsets(mj->Left()->GetSchema(), mj->LeftKeys(), &lcols) ||
-        !ResolveKeyOffsets(mj->Right()->GetSchema(), mj->RightKeys(), &rcols)) {
-      return Err(SC::kInvalidArgument, "Unresolved MergeJoin keys");
-    }
+  if (kind == HighOp::kMergeJoin) {
+    const auto& lcols = ins.inputs[0].keys;
+    const auto& rcols = ins.inputs[1].keys;
     LoweredStream lstream;
-    RETURN_IF_FAIL(lower(mj->Left(), &lstream));
+    RETURN_IF_FAIL(lower.Input(&lstream));
     LoweredStream rstream;
-    RETURN_IF_FAIL(lower(mj->Right(), &rstream));
+    RETURN_IF_FAIL(lower.Input(&rstream, nullptr, 1));
     return ReturnSource(
         out,
         make_shared<OocMergeJoinSource>(
             ToInputStream(std::move(lstream)),
-            ToInputStream(std::move(rstream)), std::move(lcols),
-            std::move(rcols), mj->Kind(), mj->Left()->GetSchema().ColumnCount(),
-            mj->Right()->GetSchema().ColumnCount(), mj->Residual(),
-            mj->Residual() ? mj->Left()->GetSchema() + mj->Right()->GetSchema()
-                           : Schema(),
-            mj->GetSchema()),
-        mj->GetSchema());
+            ToInputStream(std::move(rstream)), lcols, rcols, ins.join_kind,
+            input_schema().ColumnCount(), input_schema(1).ColumnCount(),
+            ins.predicate,
+            ins.predicate ? input_schema() + input_schema(1) : Schema(),
+            ins.schema),
+        ins.schema);
   }
-  if (kind == PK::kBandJoin) {
-    const auto* bj = As<BandJoinPlan>(base);
-    vector<slot_t> lcols;
-    vector<slot_t> rcols;
-    if (!ResolveKeyOffsets(bj->Left()->GetSchema(), bj->LeftKeys(), &lcols) ||
-        !ResolveKeyOffsets(bj->Right()->GetSchema(), bj->RightKeys(), &rcols) ||
-        lcols.size() != 1 || rcols.size() != 1) {
-      return Err(SC::kInvalidArgument, "Invalid BandJoin keys");
-    }
+  if (kind == HighOp::kBandJoin) {
+    const auto& lcols = ins.inputs[0].keys;
+    const auto& rcols = ins.inputs[1].keys;
     LoweredStream lstream;
-    RETURN_IF_FAIL(lower(bj->Left(), &lstream));
+    RETURN_IF_FAIL(lower.Input(&lstream));
     LoweredStream rstream;
-    RETURN_IF_FAIL(lower(bj->Right(), &rstream));
+    RETURN_IF_FAIL(lower.Input(&rstream, nullptr, 1));
+    return ReturnSource(out,
+                        make_shared<OocBandJoinSource>(
+                            ToInputStream(std::move(lstream)),
+                            ToInputStream(std::move(rstream)), lcols.front(),
+                            rcols.front(), ins.join->comparison, ins.predicate,
+                            input_schema() + input_schema(1), ins.join_kind,
+                            input_schema().ColumnCount(),
+                            input_schema(1).ColumnCount(), ins.schema),
+                        ins.schema);
+  }
+  if (kind == HighOp::kRecursiveCte) {
     return ReturnSource(
         out,
-        make_shared<OocBandJoinSource>(
-            ToInputStream(std::move(lstream)),
-            ToInputStream(std::move(rstream)), lcols.front(), rcols.front(),
-            bj->Comparison(), bj->Predicate(),
-            bj->Left()->GetSchema() + bj->Right()->GetSchema(), bj->Kind(),
-            bj->Left()->GetSchema().ColumnCount(),
-            bj->Right()->GetSchema().ColumnCount(), bj->GetSchema()),
-        bj->GetSchema());
+        make_shared<OocRecursiveCteSource>(ins.source->name, ins.source->query,
+                                           ins.source->depth, ins.schema),
+        ins.schema);
   }
-  if (kind == PK::kRecursiveCte) {
-    const auto* rec = As<RecursiveCtePlan>(base);
-    return ReturnSource(
-        out,
-        make_shared<OocRecursiveCteSource>(rec->CteName(), rec->Body(),
-                                           rec->DepthSpec(), rec->GetSchema()),
-        rec->GetSchema());
-  }
-  if (kind == PK::kApply) {
-    const auto* app = As<ApplyPlan>(base);
+  if (kind == HighOp::kApply) {
     const Schema outer_schema =
-        app->Child() ? app->Child()->GetSchema() : Schema();
+        ins.source->has_outer ? input_schema() : Schema();
     LoweredStream outer_stream;
-    if (app->Child() != nullptr) {
-      RETURN_IF_FAIL(lower(app->Child(), &outer_stream));
+    if (ins.source->has_outer) {
+      RETURN_IF_FAIL(lower.Input(&outer_stream));
     } else {
       outer_stream.source = MakeSingleRowSource();
     }
     optional<InStream> inner_in;
-    if (app->InnerChild() != nullptr && app->InnerQuery() == nullptr) {
+    if (ins.source->has_inner && ins.source->query == nullptr) {
       LoweredStream inner_stream;
-      RETURN_IF_FAIL(lower(app->InnerChild(), &inner_stream));
+      RETURN_IF_FAIL(
+          lower.Input(&inner_stream, nullptr, ins.source->has_outer ? 1 : 0));
       inner_in = ToInputStream(std::move(inner_stream),
-                               app->InnerChild()->GetSchema());
+                               input_schema(ins.source->has_outer ? 1 : 0));
     }
     return ReturnSource(
         out,
         make_shared<OocApplySource>(
             ToInputStream(std::move(outer_stream), outer_schema),
-            std::move(inner_in), outer_schema, app->InnerQuery(), app->Alias(),
-            app->Predicate(), app->Kind(), app->GetSchema()),
-        app->GetSchema());
+            std::move(inner_in), outer_schema, ins.source->query,
+            ins.source->alias, ins.predicate, ins.join_kind, ins.schema),
+        ins.schema);
   }
-  if (kind == PK::kLateMaterializationJoin) {
-    const auto* lm = As<LateMaterializationJoinPlan>(base);
-    if (lm->RightTable() == nullptr) {
+  if (kind == HighOp::kLateMaterializationJoin) {
+    if (ins.join->table == nullptr) {
       return Err(SC::kInvalidArgument,
-                 "LateMaterializationJoinPlan missing right table");
+                 "late materialization join missing right table");
     }
-    const Table* rtbl = lm->RightTable();
-    const Index* ridx = lm->RightIndex();
+    const Table* rtbl = ins.join->table;
+    const Index* ridx = ins.join->index;
     const bool use_lookup =
-        lm->Identity() == LateMaterializationIdentity::kRowId ||
+        ins.join->identity == LateMaterializationIdentity::kRowId ||
         (ridx != nullptr && !ctx.txn_.IndexKeysMayBeStale(ridx->Root()));
     if (!use_lookup) {
       LoweredStream lstream;
-      RETURN_IF_FAIL(lower(lm->Left(), &lstream));
+      RETURN_IF_FAIL(lower.Input(&lstream));
       return ReturnSource(
           out,
-          BuildLateMatCrossFallback(ctx.txn_, *rtbl, lm->RightProjection(),
-                                    lm->Left()->GetSchema(), lm->GetSchema(),
-                                    lm->Predicate(), std::move(lstream.source),
+          BuildLateMatCrossFallback(ctx.txn_, *rtbl, ins.join->projection,
+                                    input_schema(), ins.schema, ins.predicate,
+                                    std::move(lstream.source),
                                     std::move(lstream.operators), "FullScan"),
-          lm->GetSchema());
+          ins.schema);
     }
     vector<slot_t> lcols;
     vector<slot_t> rcols;
-    if (lm->Identity() != LateMaterializationIdentity::kRowId &&
-        (!ResolveKeyOffsets(lm->Left()->GetSchema(), lm->LeftKeys(), &lcols) ||
-         !ResolveKeyOffsets(rtbl->GetSchema(), lm->RightKeys(), &rcols) ||
+    if (ins.join->identity != LateMaterializationIdentity::kRowId &&
+        (!ResolveKeyOffsets(input_schema(), ins.left_keys, &lcols) ||
+         !ResolveKeyOffsets(rtbl->GetSchema(), ins.right_keys, &rcols) ||
          lcols.empty() || lcols.size() != rcols.size())) {
       return Err(SC::kInvalidArgument,
                  "Unresolved late materialization join keys");
     }
     LoweredStream lstream;
-    RETURN_IF_FAIL(lower(lm->Left(), &lstream));
+    RETURN_IF_FAIL(lower.Input(&lstream));
     auto lsrc = std::move(lstream.source);
     auto lops = std::move(lstream.operators);
     string tail = "LateMaterializePayload: " + string(rtbl->GetSchema().Name());
@@ -3238,11 +2196,11 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         make_shared<LazyAdaptedPipelineSource>(
             [lsrc = std::move(lsrc), lops = std::move(lops), rtbl, ridx,
              lcols = std::move(lcols), rcols = std::move(rcols),
-             ident = lm->Identity(), rowid = lm->RowId(),
-             rproj = lm->RightProjection(), pred = lm->Predicate(),
-             unique = lm->UniqueWinner(), left_schema = lm->Left()->GetSchema(),
+             ident = ins.join->identity, rowid = ins.join->row_id,
+             rproj = ins.join->projection, pred = ins.predicate,
+             unique = ins.join->unique, left_schema = input_schema(),
              out_schema =
-                 lm->GetSchema()](PipelineContext* pctx) -> StatusOr<Executor> {
+                 ins.schema](PipelineContext* pctx) -> StatusOr<Executor> {
               if (ident == LateMaterializationIdentity::kRowId) {
                 return Executor(make_shared<LateMaterializationJoin>(
                     pctx->txn->txn_,
@@ -3267,29 +2225,23 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                   std::move(guard)));
             },
             "LateMaterializationJoin",
-            MakeWrappedExplain(lm->ToString(), std::move(explain_lsrc),
+            MakeWrappedExplain(ins.label, std::move(explain_lsrc),
                                std::move(explain_lops), std::move(tail))),
-        lm->GetSchema());
+        ins.schema);
     return Status::kSuccess;
   }
-  if (kind == PK::kZigZagJoin) {
-    const auto* zz = As<ZigZagJoinPlan>(base);
-    vector<slot_t> lcols;
-    vector<slot_t> rcols;
-    if (!ResolveKeyOffsets(zz->Left()->GetSchema(), zz->LeftKeys(), &lcols) ||
-        !ResolveKeyOffsets(zz->Right()->GetSchema(), zz->RightKeys(), &rcols) ||
-        lcols.empty() || rcols.empty()) {
-      return Err(SC::kInvalidArgument, "Unresolved ZigZagJoin keys");
-    }
-    const Index* li = ZigZagIndexOf(zz->Left());
-    const Index* ri = ZigZagIndexOf(zz->Right());
+  if (kind == HighOp::kZigZagJoin) {
+    const auto& lcols = ins.inputs[0].keys;
+    const auto& rcols = ins.inputs[1].keys;
+    const Index* li = ins.join->left_index;
+    const Index* ri = ins.join->index;
     const bool stale =
         (li != nullptr && ctx.txn_.IndexKeysMayBeStale(li->Root())) ||
         (ri != nullptr && ctx.txn_.IndexKeysMayBeStale(ri->Root()));
     LoweredStream lstream;
-    RETURN_IF_FAIL(lower(zz->Left(), &lstream));
+    RETURN_IF_FAIL(lower.Input(&lstream));
     LoweredStream rstream;
-    RETURN_IF_FAIL(lower(zz->Right(), &rstream));
+    RETURN_IF_FAIL(lower.Input(&rstream, nullptr, 1));
     if (!stale) {
       SetStreamSource(
           out,
@@ -3298,40 +2250,38 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                lops = std::move(lstream.operators),
                rsrc = std::move(rstream.source),
                rops = std::move(rstream.operators), lcol = lcols.front(),
-               rcol = rcols.front(), op = zz->Operation(),
-               pred = zz->Predicate(),
-               residual_schema =
-                   zz->Left()->GetSchema() + zz->Right()->GetSchema(),
-               out_schema = zz->GetSchema()](
-                  PipelineContext* pctx) -> StatusOr<Executor> {
+               rcol = rcols.front(), op = ins.join->comparison,
+               pred = ins.predicate,
+               residual_schema = input_schema() + input_schema(1),
+               out_schema =
+                   ins.schema](PipelineContext* pctx) -> StatusOr<Executor> {
                 return Executor(make_shared<ZigZagJoin>(
                     MakeStreamExec(pctx, lsrc, lops, "PipelineLeft"), lcol,
                     MakeStreamExec(pctx, rsrc, rops, "PipelineRight"), rcol, op,
                     pred, residual_schema, out_schema));
               },
               "ZigZagJoin"),
-          zz->GetSchema());
+          ins.schema);
     } else {
-      auto cross_ctx = MakeCrossJoinContext(
-          JK::kInner, zz->Left()->GetSchema(), zz->Right()->GetSchema(),
-          zz->GetSchema(), zz->Predicate(), /*prefer_bnl=*/true, rstream.source,
-          rstream.operators);
+      auto cross_ctx =
+          MakeCrossJoinContext(JK::kInner, input_schema(), input_schema(1),
+                               ins.schema, ins.predicate, /*prefer_bnl=*/true,
+                               rstream.source, rstream.operators);
       SetStreamSource(
           out,
           make_shared<OocLazyCrossJoinSource>(
               std::move(cross_ctx), ToInputStream(std::move(lstream)),
               ToInputStream(std::move(rstream))),
-          zz->GetSchema());
+          ins.schema);
     }
     return Status::kSuccess;
   }
-  if (kind == PK::kSample && As<SamplePlan>(base)->Child() != nullptr) {
-    const auto* samp = As<SamplePlan>(base);
+  if (kind == HighOp::kSample && !ins.inputs.empty()) {
     LoweredStream cs;
-    RETURN_IF_FAIL(lower(samp->Child(), &cs));
+    RETURN_IF_FAIL(lower.Input(&cs));
     std::ostringstream oss;
     oss << "Sample: ";
-    samp->Spec().Dump(oss);
+    (*ins.source->sample).Dump(oss);
     auto csrc = std::move(cs.source);
     auto cops = std::move(cs.operators);
     auto explain_csrc = csrc;
@@ -3340,8 +2290,8 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         out,
         make_shared<LazyAdaptedPipelineSource>(
             [csrc = std::move(csrc), cops = std::move(cops),
-             child_schema = samp->Child()->GetSchema(),
-             spec = samp->Spec()](PipelineContext* pctx) -> StatusOr<Executor> {
+             child_schema = input_schema(), spec = (*ins.source->sample)](
+                PipelineContext* pctx) -> StatusOr<Executor> {
               if (pctx == nullptr || pctx->txn == nullptr) {
                 return Err(
                     SC::kInvalidArgument,
@@ -3355,27 +2305,24 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
             "TableSample",
             MakeWrappedExplain(oss.str(), std::move(explain_csrc),
                                std::move(explain_cops)),
-            samp->Spec().method == TableSampleMethod::kReservoir),
-        samp->GetSchema());
+            (*ins.source->sample).method == TableSampleMethod::kReservoir),
+        ins.schema);
   }
-  if (kind == PK::kUnnest) {
-    const auto* unnest = As<UnnestPlan>(base);
+  if (kind == HighOp::kUnnest) {
     LoweredStream cs;
-    const Schema child_schema =
-        unnest->Child() ? unnest->Child()->GetSchema() : Schema();
-    if (unnest->Child() != nullptr) {
-      RETURN_IF_FAIL(lower(unnest->Child(), &cs));
+    const Schema child_schema = !ins.inputs.empty() ? input_schema() : Schema();
+    if (!ins.inputs.empty()) {
+      RETURN_IF_FAIL(lower.Input(&cs));
     } else {
       cs.source = MakeSingleRowSource();
     }
     string header =
-        "Unnest: " +
-        (unnest->UnnestExpr() ? unnest->UnnestExpr()->ToString() : string());
-    if (!unnest->Alias().empty()) {
-      header += " AS " + unnest->Alias();
+        "Unnest: " + (ins.predicate ? ins.predicate->ToString() : string());
+    if (!ins.source->name.empty()) {
+      header += " AS " + ins.source->name;
     }
-    if (!unnest->OffsetAlias().empty()) {
-      header += " WITH OFFSET " + unnest->OffsetAlias();
+    if (!ins.source->alias.empty()) {
+      header += " WITH OFFSET " + ins.source->alias;
     }
     auto csrc = std::move(cs.source);
     auto cops = std::move(cs.operators);
@@ -3385,10 +2332,10 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
         out,
         make_shared<LazyAdaptedPipelineSource>(
             [csrc = std::move(csrc), cops = std::move(cops), child_schema,
-             expr = unnest->UnnestExpr(), alias = unnest->Alias(),
-             offset_alias = unnest->OffsetAlias(),
-             left_outer = unnest->LeftOuter(),
-             section = unnest->UnnestSection()](
+             expr = ins.predicate, alias = ins.source->name,
+             offset_alias = ins.source->alias,
+             left_outer = ins.source->left_outer,
+             section = ins.source->section](
                 PipelineContext* pctx) -> StatusOr<Executor> {
               if (pctx == nullptr || pctx->txn == nullptr) {
                 return Err(
@@ -3403,52 +2350,59 @@ Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
             "Unnest",
             MakeWrappedExplain(std::move(header), std::move(explain_csrc),
                                std::move(explain_cops))),
-        unnest->GetSchema());
+        ins.schema);
   }
-  return ReturnSource(
-      out, make_shared<LegacySource>(plan->EmitExecutor(ctx), plan->ToString()),
-      plan->GetSchema());
+  return Err(SC::kInvalidArgument, "invalid High IR source");
 }
 
-Status PipelineLowering::LowerRootStream(const Plan& plan,
-                                         TransactionContext& ctx,
-                                         const CustomPlanLowerer& custom_hook,
-                                         PipelineGraph* graph,
-                                         LoweredStream* out) {
-  if (graph == nullptr || out == nullptr) {
-    return Status::kInvalidArgument;
+Status HighLowering::LowerOutput(TransactionContext& ctx, PipelineGraph* graph,
+                                 LoweredStream* out, const HighProgram& high) {
+  RETURN_IF_FAIL(high.GetStatus());
+  if (high.Instructions().empty())
+    return ReturnSource(out, make_shared<EmptyPipelineSource>(), Schema());
+  const auto& input = high.Output();
+  if (rg::find(input.required, uint8_t{0}) == input.required.end())
+    return LowerInstruction(high, input.producer, ctx, graph, out);
+  vector<size_t> layout;
+  RETURN_IF_FAIL(
+      LowerInstruction(high, input.producer, ctx, graph, out, &layout));
+  return graph->BindInputColumns(input, *out, layout, false,
+                                 g_rpt_tracker != nullptr);
+}
+
+Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
+                               PipelineGraph* graph) {
+  if (!graph) return Status::kInvalidArgument;
+  const auto& high = query.program;
+  RETURN_IF_FAIL(high.GetStatus());
+  for (const auto& edge : query.transfers) {
+    if (edge.input) RETURN_IF_FAIL(edge.input->GetStatus());
+    if (!edge.target || edge.input.has_value() == bool(edge.build) ||
+        edge.src_key_slots.empty() ||
+        edge.src_key_slots.size() != edge.dst_key_slots.size() ||
+        edge.src_key_slots.size() != edge.key_types.size())
+      return Err(SC::kInvalidArgument, "invalid High IR transfer declaration");
   }
-  RptTransferPlan rpt_plan;
-  if (plan != nullptr && !EnvOff("TINYLAMB_DISABLE_RPT")) {
-    RptTransferOptions rpt_opts;
-    if (EnvOff("TINYLAMB_DISABLE_RPT_BACKWARD")) {
-      rpt_opts.enable_backward = false;
-    }
-    rpt_plan = ExtractRptForwardPlan(plan, rpt_opts);
-  }
+  if (graph->capture_explain) graph->column_flow = high.Explain();
+  LoweredStream output;
   RptLoweringTracker tracker;
-  vector<std::pair<shared_ptr<OocTransferFilterBuildSink>, const PlanBase*>>
+  vector<std::pair<shared_ptr<OocTransferFilterBuildSink>, uint64_t>>
       standalone_sinks;
   {
     RptLoweringTracker* prev = g_rpt_tracker;
-    g_rpt_tracker = rpt_plan.empty() ? nullptr : &tracker;
+    g_rpt_tracker = query.transfers.empty() ? nullptr : &tracker;
     const ScopeExit restore([prev] { g_rpt_tracker = prev; });
-    for (const RptTransferEdge& edge : rpt_plan.edges) {
-      if (edge.producer_join != nullptr || !edge.src_subtree ||
-          edge.src_leaf == nullptr || edge.dst_leaf == nullptr ||
-          edge.src_key_slots.empty()) {
-        continue;
-      }
+    for (const HighTransfer& edge : query.transfers) {
+      if (!edge.input) continue;
       tracker.recording_transfer_scan = true;
       tracker.transfer_leaf_sources.clear();
       LoweredStream xfer;
-      RETURN_IF_FAIL(
-          LowerNode(edge.src_subtree, ctx, custom_hook, graph, &xfer));
+      RETURN_IF_FAIL(LowerOutput(ctx, graph, &xfer, *edge.input));
       tracker.recording_transfer_scan = false;
-      if (const auto it = tracker.transfer_leaf_sources.find(edge.src_leaf);
+      if (const auto it = tracker.transfer_leaf_sources.find(edge.source);
           it != tracker.transfer_leaf_sources.end()) {
         for (const auto& [prev_sink, dst_leaf] : standalone_sinks) {
-          if (dst_leaf == edge.src_leaf) {
+          if (dst_leaf == edge.source) {
             for (const auto& src : it->second) {
               prev_sink->AddTarget(src);
             }
@@ -3457,14 +2411,12 @@ Status PipelineLowering::LowerRootStream(const Plan& plan,
       }
       auto sink = make_shared<OocTransferFilterBuildSink>(
           edge.src_key_slots, edge.dst_key_slots, edge.key_types,
-          edge.direction == RptTransferDirection::kBackward
-              ? "RptTransferBuildBwd"
-              : "RptTransferBuild");
+          edge.backward ? "RptTransferBuildBwd" : "RptTransferBuild");
       PushStage(graph, "", std::move(xfer.source), std::move(xfer.operators),
                 sink);
-      standalone_sinks.emplace_back(std::move(sink), edge.dst_leaf);
+      standalone_sinks.emplace_back(std::move(sink), edge.target);
     }
-    RETURN_IF_FAIL(LowerNode(plan, ctx, custom_hook, graph, out));
+    RETURN_IF_FAIL(LowerOutput(ctx, graph, &output, high));
   }
   for (const auto& [sink, dst_leaf] : standalone_sinks) {
     if (const auto it = tracker.main_leaf_sources.find(dst_leaf);
@@ -3474,14 +2426,11 @@ Status PipelineLowering::LowerRootStream(const Plan& plan,
       }
     }
   }
-  for (const RptTransferEdge& edge : rpt_plan.edges) {
-    if (edge.producer_join == nullptr || edge.dst_leaf == nullptr ||
-        edge.src_key_slots.empty()) {
-      continue;
-    }
-    const auto jb_it = tracker.join_builds.find(edge.producer_join);
-    const auto dst_it = tracker.main_leaf_sources.find(edge.dst_leaf);
-    const auto st_it = tracker.main_leaf_first_stage.find(edge.dst_leaf);
+  for (const HighTransfer& edge : query.transfers) {
+    if (!edge.build) continue;
+    const auto jb_it = tracker.join_builds.find(edge.build);
+    const auto dst_it = tracker.main_leaf_sources.find(edge.target);
+    const auto st_it = tracker.main_leaf_first_stage.find(edge.target);
     if (jb_it == tracker.join_builds.end() ||
         dst_it == tracker.main_leaf_sources.end() ||
         st_it == tracker.main_leaf_first_stage.end()) {
@@ -3490,17 +2439,15 @@ Status PipelineLowering::LowerRootStream(const Plan& plan,
     const auto& jb = jb_it->second;
     if (jb.build_stage_id >= st_it->second || jb.join_ctx == nullptr ||
         jb.join_ctx->any_null_safe ||
-        jb.join_ctx->spec.build_left != edge.producer_builds_left) {
+        jb.join_ctx->spec.build_left != edge.build_left) {
       continue;
     }
     OocHashJoinSpec& spec = jb.join_ctx->spec;
-    const vector<slot_t>& build_cols =
-        spec.build_left ? spec.left_cols : spec.right_cols;
+    // RPT expresses keys in the pre-compaction schema. Only their ordinal
+    // within the key tuple is stable across input layout changes.
+    const auto build_cols = jb.logical_keys;
     bool any_added = false;
-    for (size_t k = 0;
-         k < edge.src_key_slots.size() && k < edge.dst_key_slots.size() &&
-         k < edge.key_types.size();
-         ++k) {
+    for (size_t k = 0; k < edge.src_key_slots.size(); ++k) {
       const auto bit = rg::find(build_cols, edge.src_key_slots[k]);
       if (bit == build_cols.end()) {
         continue;
@@ -3515,6 +2462,7 @@ Status PipelineLowering::LowerRootStream(const Plan& plan,
             })) {
           continue;
         }
+        graph->RequirePublication(jb.build_stage_id, dst_src.get());
         spec.runtime_filter_bindings.push_back(
             OocHashJoinSpec::RuntimeFilterBinding{
                 .key_index = key_idx,
@@ -3530,20 +2478,20 @@ Status PipelineLowering::LowerRootStream(const Plan& plan,
       SetPrimaryRfBinding(&spec, build_cols.size());
     }
   }
+  PushStage(graph, "Output", std::move(output.source),
+            std::move(output.operators), nullptr);
+  graph->output_schema = std::move(output.schema);
+  FinalizeGraphPasses(query.memory, graph);
   return Status::kSuccess;
 }
 
-void PipelineLowering::FinalizeGraphPasses(const Plan& plan,
-                                           PipelineGraph* graph,
-                                           size_t extra_est_bytes,
-                                           size_t min_grant_bytes,
-                                           bool force_blocking_grant) {
+void HighLowering::FinalizeGraphPasses(const HighMemory& memory,
+                                       PipelineGraph* graph) {
   if (graph == nullptr) {
     return;
   }
-  FusePipelineStageOperators(graph);
   const bool has_blocking =
-      force_blocking_grant || graph->stages.size() > 1 ||
+      memory.force_blocking || graph->stages.size() > 1 ||
       (!graph->stages.empty() && graph->stages.back().source != nullptr &&
        graph->stages.back().source->RequiresBufferMemoryGrant());
   if (!has_blocking) {
@@ -3551,11 +2499,10 @@ void PipelineLowering::FinalizeGraphPasses(const Plan& plan,
     graph->min_grant_bytes = 0;
     return;
   }
-  size_t raw_est = std::max(
-      SaturatingAdd(EstimatePlanMemoryBytes(plan.get()), extra_est_bytes),
-      EstimateStreamMemoryBytes(plan.get()));
-  raw_est = FloorIfUnknown(raw_est, plan.get());
-  if (graph->requested_dop > 1 && !IsKnownZeroRowPlan(plan.get())) {
+  size_t raw_est =
+      std::max(SaturatingAdd(memory.working_set, memory.extra), memory.stream);
+  if (!raw_est && !memory.known_empty) raw_est = kUnknownCardinalityGrantFloor;
+  if (graph->requested_dop > 1 && !memory.known_empty) {
     for (const PipelineStage& stage : graph->stages) {
       if (stage.sink != nullptr && stage.sink->SupportsParallelConsume()) {
         const size_t wmin = std::max<size_t>(
@@ -3568,104 +2515,19 @@ void PipelineLowering::FinalizeGraphPasses(const Plan& plan,
     }
   }
   for (const PipelineStage& stage : graph->stages) {
-    if (const auto* sort = Dyn<const OocSortSink>(stage.sink.get())) {
-      raw_est = std::max(raw_est, sort->PreferredColumnarGrantBytes());
-    }
+    if (stage.sink)
+      raw_est = std::max(raw_est,
+                         stage.sink->PreferredGrantBytes(graph->requested_dop));
   }
   graph->estimated_grant_bytes = PipelineGrantRequestBytes(raw_est);
-  graph->min_grant_bytes = std::max<size_t>(size_t{64} << 10, min_grant_bytes);
+  graph->min_grant_bytes = std::max<size_t>(size_t{64} << 10, memory.minimum);
 }
 
-StatusOr<PipelineGraph> PipelineLowering::Lower(
-    const Plan& plan, TransactionContext& ctx,
-    const PipelineLoweringOptions& options) {
-  PipelineGraph graph;
-  graph.requested_dop = std::max<size_t>(1, options.requested_dop);
-  graph.capture_explain = options.capture_explain;
-  graph.subquery_executor = options.subquery_executor;
-  if (options.keep_plan_explain_text && plan != nullptr) {
-    std::ostringstream oss;
-    plan->Dump(oss, 0);
-    graph.plan_explain_text = oss.str();
-  }
-  LoweredStream stream;
-  RETURN_IF_FAIL(
-      LowerRootStream(plan, ctx, options.custom_plan_lowerer, &graph, &stream));
-  if (options.apply_post_distinct &&
-      (plan == nullptr || !plan->EnforcesDistinct())) {
-    if (options.post_distinct_key_cols.empty() &&
-        ChildOrderedOnAllColumns(plan)) {
-      stream.operators.push_back(make_shared<AdjacentDistinctOp>());
-      stream.scan_origin.reset();
-    } else {
-      auto dist_sink = make_shared<OocDistinctSink>(
-          stream.schema, options.post_distinct_key_cols, "Distinct",
-          vector<Expression>{},
-          options.post_sort_keys.empty() && ChildHasAnyOrder(plan));
-      RETURN_IF_FAIL(BreakWithSink(&graph, &stream, std::move(dist_sink),
-                                   "Distinct", stream.schema));
-    }
-  }
-  if (!options.post_sort_keys.empty()) {
-    const string sort_label = options.post_limit.has_value() ? "TopN" : "Sort";
-    TryPushTopNHintToGroupAgg(&graph, stream, options.post_sort_keys,
-                              options.post_limit, options.post_offset,
-                              /*with_ties=*/false);
-    auto sort_sink = make_shared<OocSortSink>(options.post_sort_keys,
-                                              stream.schema, options.post_limit,
-                                              options.post_offset, sort_label);
-    RETURN_IF_FAIL(BreakWithSink(&graph, &stream, std::move(sort_sink),
-                                 sort_label, stream.schema));
-  } else if (options.post_limit.has_value() || options.post_offset > 0) {
-    stream.operators.push_back(make_shared<LimitOp>(
-        options.post_limit.value_or(0), options.post_offset,
-        options.post_limit.has_value()));
-  }
-  if (!options.post_projection.empty()) {
-    if (!TryFuseSortOutputProjection(&graph, &stream, options.post_projection,
-                                     stream.schema,
-                                     options.post_projection_schema) &&
-        !TryFuseFilterProjectIntoRange(
-            &stream.operators, stream.operators.size(), options.post_projection,
-            stream.schema, &options.post_projection_schema)) {
-      stream.operators.push_back(
-          make_shared<ProjectOp>(options.post_projection, stream.schema));
-    }
-    stream.schema = options.post_projection_schema;
-  }
-  PushStage(&graph, "Output", std::move(stream.source),
-            std::move(stream.operators), nullptr);
-  graph.output_schema = std::move(stream.schema);
-  size_t extra_est =
-      (options.apply_post_distinct || !options.post_sort_keys.empty())
-          ? EstimateStreamMemoryBytes(plan.get())
-          : 0;
-  if ((options.apply_post_distinct || !options.post_sort_keys.empty()) &&
-      HasOpaqueExecutorPlan(plan.get())) {
-    const size_t opaque_floor =
-        (!options.apply_post_distinct && options.post_limit.has_value())
-            ? size_t{4} << 20
-            : kUnknownCardinalityGrantFloor;
-    extra_est = std::max(extra_est, opaque_floor);
-  }
-  FinalizeGraphPasses(plan, &graph, extra_est, size_t{64} << 10,
-                      /*force_blocking_grant=*/false);
-  graph.shared_cte_states.clear();
-  return graph;
-}
-
-StatusOr<Executor> PipelineLowering::LowerToExecutor(
-    const Plan& plan, TransactionContext& ctx,
-    const PipelineLoweringOptions& options) {
-  ASSIGN_OR_RETURN(PipelineGraph, graph, Lower(plan, ctx, options));
-  return Executor(make_shared<PipelineExecutor>(&ctx, std::move(graph)));
-}
-
-void PipelineLowering::SetSemiReductionMaxDomainKeysForTest(size_t keys) {
+void HighLowering::SetSemiReductionMaxDomainKeysForTest(size_t keys) {
   g_semi_reduction_max_domain_keys.store(keys, std::memory_order_relaxed);
 }
 
-size_t PipelineLowering::SemiReductionMaxDomainKeysForTest() {
+size_t HighLowering::SemiReductionMaxDomainKeysForTest() {
   return g_semi_reduction_max_domain_keys.load(std::memory_order_relaxed);
 }
 

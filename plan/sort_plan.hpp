@@ -69,7 +69,6 @@ class SortPlan : public PlanBase {
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kSort;
   }
-  Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,
                              size_t* cursor,
@@ -132,7 +131,6 @@ class BufferedSortPlan final : public SortPlan {
                    SortMemoryPolicy memory = SortMemoryPolicy{})
       : SortPlan(std::move(child), std::move(keys), memory) {}
 
-  Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] SortStrategy Strategy() const override {
     return SortStrategy::kBuffered;
   }
@@ -148,7 +146,6 @@ class ExternalMergeSortPlan final : public SortPlan {
                         SortMemoryPolicy memory = SortMemoryPolicy{})
       : SortPlan(std::move(child), std::move(keys), memory) {}
 
-  Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] SortStrategy Strategy() const override {
     return SortStrategy::kExternalMerge;
   }

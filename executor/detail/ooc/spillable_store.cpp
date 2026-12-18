@@ -449,6 +449,9 @@ Status SpillableStore::Seal() {
 }
 
 Status SpillableStore::ResetCursor() {
+  if (draining_)
+    return StatusError(StatusCode::kInvalidArgument,
+                       "cannot rewind a draining store");
   if (failure_status_ != Status::kSuccess) {
     return failure_status_;
   }
@@ -473,6 +476,13 @@ Status SpillableStore::ResetCursor() {
 }
 
 StatusOr<bool> SpillableStore::NextChunk(DataChunk* chunk_out) {
+  if (draining_)
+    return StatusError(StatusCode::kInvalidArgument,
+                       "cannot read a draining store");
+  return ReadNextChunk(chunk_out);
+}
+
+StatusOr<bool> SpillableStore::ReadNextChunk(DataChunk* chunk_out) {
   if (failure_status_ != Status::kSuccess || chunk_out == nullptr) {
     return failure_status_ != Status::kSuccess
                ? failure_status_
@@ -517,6 +527,9 @@ StatusOr<bool> SpillableStore::NextChunkView(const DataChunk** chunk_out,
   if (failure_status_ != Status::kSuccess) {
     return failure_status_;
   }
+  if (draining_)
+    return StatusError(StatusCode::kInvalidArgument,
+                       "cannot view a draining store");
   if (chunk_out == nullptr || spill_scratch == nullptr) {
     return StatusError(StatusCode::kInvalidArgument,
                        "null output in SpillableStore::NextChunkView");
@@ -540,7 +553,65 @@ StatusOr<bool> SpillableStore::NextChunkView(const DataChunk** chunk_out,
   return got;
 }
 
+Status SpillableStore::DrainBatch(DataChunk* out, size_t max_rows) {
+  if (!out || !max_rows)
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid drain destination or capacity");
+  if (!failure_status_.ok()) return failure_status_;
+  out->Reset();
+  if (Empty()) return Status::kSuccess;
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  return RunAllocSafe(
+      [&]() -> Status {
+        if (!draining_) {
+          if (mem_cursor_idx_ || reader_)
+            return StatusError(StatusCode::kInvalidArgument,
+                               "cannot drain a partially read store");
+          RETURN_IF_FAIL(ResetCursor());
+          draining_ = true;
+        }
+        // Seal has flushed the append buffer. Reuse it for one decoded frame.
+        if (spilled_ && staging_chunk_.Empty()) {
+          ASSIGN_OR_RETURN(bool, got, ReadNextChunk(&staging_chunk_));
+          if (!got)
+            return StatusError(StatusCode::kCorrupt, "short spill stream");
+        }
+        if (!spilled_ && mem_cursor_idx_ >= mem_chunks_.size())
+          return StatusError(StatusCode::kCorrupt, "short in-memory stream");
+        auto& cur = spilled_ ? staging_chunk_ : mem_chunks_[mem_cursor_idx_];
+        if (cur.Size() <= drain_offset_ ||
+            cur.Size() - drain_offset_ > total_rows_)
+          return StatusError(StatusCode::kCorrupt, "invalid drain frame size");
+        const size_t n = std::min(max_rows, cur.Size() - drain_offset_);
+        const bool last = drain_offset_ + n == cur.Size();
+        const size_t charge =
+            last && !spilled_
+                ? std::min(mem_bytes_, EstimateChunkMemoryBytes(cur))
+                : 0;
+        if (last && drain_offset_ == 0 && !cur.HasSelection())
+          std::swap(*out, cur);
+        else
+          out->AppendSlice(cur, drain_offset_, n);
+        total_rows_ -= n;
+        drain_offset_ += n;
+        if (last) {
+          cur = DataChunk{};
+          drain_offset_ = 0;
+          if (!spilled_) {
+            ++mem_cursor_idx_;
+            mem_bytes_ -= charge;
+            ReleaseIfHeld(&grant_cache_, charge);
+          }
+        }
+        if (Empty()) Reset();
+        return Status::kSuccess;
+      },
+      "SpillableStore drain out of memory");
+}
+
 void SpillableStore::Reset() noexcept {
+  draining_ = false;
+  drain_offset_ = 0;
   reader_.reset();
   const SpillSegmentId owned = segment_id_;
   segment_id_ = kInvalidSpillSegmentId;

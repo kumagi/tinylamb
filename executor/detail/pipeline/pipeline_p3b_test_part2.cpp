@@ -1599,17 +1599,14 @@ TEST(PipelineP3bTest,
   }
 
   // LimitOp (LIMIT / OFFSET / LIMIT+OFFSET), AdjacentDistinctOp,
-  // FusedFilterProjectOp, and unknown custom operators must block pushdown.
+  // and unknown custom operators must block pushdown.
   const std::vector<std::shared_ptr<PipelineOperator>> blocking_ops = {
       std::make_shared<LimitOp>(10, 0, true),
       std::make_shared<LimitOp>(0, 5, false),
       std::make_shared<LimitOp>(10, 5, true),
       std::make_shared<AdjacentDistinctOp>(),
-      std::make_shared<FusedFilterProjectOp>(
-          Expression{},
-          std::vector<NamedExpression>{{"a", ColumnValueExp("a")}},
-          std::vector<size_t>{0}, schema,
-          Schema("p", {Column("a", ValueType::kInt64)})),
+      std::make_shared<ProjectOp>(
+          std::vector<NamedExpression>{{"a", ColumnValueExp("a")}}, schema),
       std::make_shared<CustomOpaqueOp>(),
   };
   for (const auto& op : blocking_ops) {
@@ -4036,8 +4033,8 @@ TEST(PipelineP3bTest,
 }
 
 TEST(PipelineP3bTest,
-     FusedFilterExpressionProjectionGathersOnlyNeededColsAndPreservesErrors) {
-  const std::string prefix = "p3b_fused_expr_proj_" + RandomString();
+     FilterExpressionProjectionGathersOnlyNeededColsAndPreservesErrors) {
+  const std::string prefix = "p3b_expr_proj_" + RandomString();
   std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
 
   std::vector<Column> cols = {
@@ -4072,8 +4069,7 @@ TEST(PipelineP3bTest,
     ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
   }
 
-  // Verify PipelineLowering emits FusedFilterProjectOp gathering only 2 of 10
-  // columns for `SELECT a + b FROM wide_t WHERE k >= 100`.
+  // The scan reads k, a, b. Only a and b survive the filter.
   {
     TransactionContext rctx = db->BeginReadOnlyContext();
     ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(rctx, "wide_t"));
@@ -4091,19 +4087,20 @@ TEST(PipelineP3bTest,
     ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
                           PipelineLowering::Lower(proj, rctx));
 
-    bool found_fused_expr = false;
+    bool found_projection = false;
     for (const auto& stage : graph.stages) {
       for (const auto& op : stage.operators) {
-        if (const auto* ffp =
-                dynamic_cast<const FusedFilterProjectOp*>(op.get());
-            ffp != nullptr && ffp->EvaluatesExpressions()) {
-          found_fused_expr = true;
-          EXPECT_EQ(ffp->InputSchema().ColumnCount(), 10U);
-          EXPECT_EQ(ffp->GatheredColumnCount(), 2U);
+        if (const auto* ffp = dynamic_cast<const ProjectOp*>(op.get());
+            ffp != nullptr && ffp->InputSchema().ColumnCount() == 3) {
+          found_projection = true;
+          ASSERT_EQ(ffp->InputSchema().ColumnCount(), 3U);
+          EXPECT_EQ(ffp->InputSchema().Offset(ColumnName("k")), 0);
+          EXPECT_EQ(ffp->InputSchema().Offset(ColumnName("a")), 1);
+          EXPECT_EQ(ffp->InputSchema().Offset(ColumnName("b")), 2);
         }
       }
     }
-    EXPECT_TRUE(found_fused_expr);
+    EXPECT_TRUE(found_projection);
   }
 
   SqlEngine eng(*db);
@@ -5243,11 +5240,13 @@ TEST(PipelineP3bTest, PipelineLoweringFusesFilterIntoGroupAggSink) {
                         PipelineLowering::Lower(agg, txn));
 
   ASSERT_GE(graph.stages.size(), 2U);
-  EXPECT_TRUE(graph.stages[0].operators.empty());
+  ASSERT_EQ(graph.stages[0].operators.size(), 1U);
+  EXPECT_NE(dynamic_cast<FilterOp*>(graph.stages[0].operators.front().get()),
+            nullptr);
   const auto* agg_sink =
       dynamic_cast<const OocGroupAggSink*>(graph.stages[0].sink.get());
   ASSERT_NE(agg_sink, nullptr);
-  EXPECT_NE(agg_sink->InputFilter(), nullptr);
+  EXPECT_EQ(agg_sink->InputFilter(), nullptr);
 
   PipelineExecutor exec(&txn, std::move(graph));
   std::vector<Row> out = DrainExecutor(&exec);
@@ -5522,8 +5521,11 @@ TEST(PipelineP3bTest,
     const auto* sort_sink =
         dynamic_cast<const OocSortSink*>(graph.stages[0].sink.get());
     ASSERT_NE(sort_sink, nullptr);
-    EXPECT_TRUE(sort_sink->HasOutputProjection());
-    EXPECT_TRUE(graph.stages.back().operators.empty());
+    EXPECT_FALSE(sort_sink->HasOutputProjection());
+    ASSERT_FALSE(graph.stages.back().operators.empty());
+    EXPECT_NE(
+        dynamic_cast<ProjectOp*>(graph.stages.back().operators.back().get()),
+        nullptr);
 
     PipelineExecutor exec(&txn, std::move(graph));
     const std::vector<Row> actual = DrainExecutor(&exec);
@@ -5553,8 +5555,11 @@ TEST(PipelineP3bTest,
   const auto* post_sort_sink =
       dynamic_cast<const OocSortSink*>(post_graph.stages[0].sink.get());
   ASSERT_NE(post_sort_sink, nullptr);
-  EXPECT_TRUE(post_sort_sink->HasOutputProjection());
-  EXPECT_TRUE(post_graph.stages.back().operators.empty());
+  EXPECT_FALSE(post_sort_sink->HasOutputProjection());
+  ASSERT_FALSE(post_graph.stages.back().operators.empty());
+  EXPECT_NE(
+      dynamic_cast<ProjectOp*>(post_graph.stages.back().operators.back().get()),
+      nullptr);
 
   PipelineExecutor post_exec(&txn, std::move(post_graph));
   const std::vector<Row> post_actual = DrainExecutor(&post_exec);
@@ -6003,6 +6008,35 @@ TEST(PipelineP3bTest, SetOpOutputSourceSkewBuildFailureRetriesLeaf) {
 
   EXPECT_TRUE(injected_hit);
   EXPECT_EQ(seen.size(), static_cast<size_t>(kKeys));
+}
+
+TEST(PipelineP3bTest,
+     DistinctWorkersKeepParentStateFormatUnderSmallLocalBudget) {
+  const TestKnobsGuard knobs(1ULL << 20, false);
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  auto count = std::make_shared<AggregateExpression>(AggregationType::kCount,
+                                                     ColumnValueExp("v"), true);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  OocGroupAggSink sink(schema, {ColumnValueExp("k")},
+                       std::vector<Expression>{count}, schema);
+  ASSERT_EQ(sink.Init(&ctx, 8), Status::kSuccess);
+  DataChunk input(schema, 2);
+  input.Append(Row({Value(1), Value(5)}));
+  input.Append(Row({Value(1), Value()}));
+
+  ASSERT_EQ(sink.Consume(&ctx, 0, input), Status::kSuccess);
+  ASSERT_EQ(sink.Consume(&ctx, 7, input), Status::kSuccess);
+  ASSERT_EQ(sink.Combine(&ctx), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                        sink.Finalize(&ctx));
+  ASSERT_EQ(source->Open(&ctx), Status::kSuccess);
+  DataChunk result;
+  ASSIGN_OR_ASSERT_FAIL(bool, has, source->NextBatch(&ctx, &result, 16));
+
+  ASSERT_TRUE(has);
+  ASSERT_EQ(result.Size(), 1U);
+  EXPECT_EQ(result.RowAt(0), Row({Value(1), Value(1)}));
 }
 
 TEST(PipelineP3bTest, GroupAggSkewAndMultiDistinctRetryPreservesAllGroups) {
@@ -6874,7 +6908,7 @@ TEST(PipelineP3bTest,
   db->DeleteAll();
 }
 
-TEST(PipelineP3bTest, StageJitFusedFilterProjectEndToEndAndErrorSemantics) {
+TEST(PipelineP3bTest, FilterProjectEndToEndAndErrorSemantics) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create(RandomString()));
   SqlEngine eng(*db);
@@ -6895,11 +6929,12 @@ TEST(PipelineP3bTest, StageJitFusedFilterProjectEndToEndAndErrorSemantics) {
     ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
   }
 
-  auto run_query = [&](const char* sql, bool unfused) -> std::vector<Row> {
+  auto run_query = [&](const char* sql,
+                       bool disable_bytecode) -> std::vector<Row> {
     const ScopedEnvVar no_jit("TINYLAMB_DISABLE_STAGE_JIT",
-                              unfused ? "1" : nullptr);
-    const ScopedEnvVar no_fuse("TINYLAMB_DISABLE_FUSED_FILTER_PROJECT",
-                               unfused ? "1" : nullptr);
+                              disable_bytecode ? "1" : nullptr);
+    const ScopedEnvVar no_bytecode("TINYLAMB_DISABLE_BYTECODE",
+                                   disable_bytecode ? "1" : nullptr);
     auto ctx = db->BeginReadOnlyContext();
     auto res = eng.Execute(ctx, sql);
     EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
@@ -6937,20 +6972,12 @@ TEST(PipelineP3bTest, StageJitFusedFilterProjectEndToEndAndErrorSemantics) {
   db->DeleteAll();
 }
 
-TEST(PipelineP3bTest, FusedFilterAggSharesStatelessWorkerFallbacks) {
+TEST(PipelineP3bTest, FilterAggregateSharesStatelessWorkerFallbacks) {
   const Schema schema("t", {Column("x", ValueType::kInt64)});
-  const std::array<JitStageAggSpec, 1> specs{
-      {{.kind = JitStageAggKind::kCountStar, .expr = nullptr}}};
-  auto program =
-      JitStageProgram::CompileFilterAggregate(nullptr, specs, schema);
-  if (!program) {
-    GTEST_SKIP() << "stage JIT unavailable";
-  }
-  auto op = std::make_shared<RenameOp>("x", "t");
-  OocFusedFilterAggSink sink(
-      std::move(*program), {JitStageAggKind::kCountStar}, op, op, schema,
-      schema, {AggregateExpressionExp(AggregationType::kCount, nullptr)},
-      nullptr, schema);
+  OocGroupAggSink sink(schema, {},
+                       std::vector<Expression>{AggregateExpressionExp(
+                           AggregationType::kCount, nullptr)},
+                       schema);
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
 
   const auto status = sink.Init(&ctx, 2);
@@ -6959,8 +6986,7 @@ TEST(PipelineP3bTest, FusedFilterAggSharesStatelessWorkerFallbacks) {
   EXPECT_EQ(sink.WorkerCount(), 2U);
 }
 
-TEST(PipelineP3bTest,
-     StageJitFusedFilterScalarAggEndToEndEmptyOverflowAndParallel) {
+TEST(PipelineP3bTest, FilterScalarAggEndToEndEmptyOverflowAndParallel) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create(RandomString()));
   SqlEngine eng(*db);
@@ -6995,11 +7021,12 @@ TEST(PipelineP3bTest,
     ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
   }
 
-  auto run_query = [&](const char* sql, bool unfused) -> std::vector<Row> {
+  auto run_query = [&](const char* sql,
+                       bool disable_bytecode) -> std::vector<Row> {
     const ScopedEnvVar no_jit("TINYLAMB_DISABLE_STAGE_JIT",
-                              unfused ? "1" : nullptr);
-    const ScopedEnvVar no_fuse("TINYLAMB_DISABLE_FUSED_FILTER_AGG",
-                               unfused ? "1" : nullptr);
+                              disable_bytecode ? "1" : nullptr);
+    const ScopedEnvVar no_bytecode("TINYLAMB_DISABLE_BYTECODE",
+                                   disable_bytecode ? "1" : nullptr);
     auto ctx = db->BeginReadOnlyContext();
     auto res = eng.Execute(ctx, sql);
     EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
@@ -7045,7 +7072,7 @@ TEST(PipelineP3bTest,
     EXPECT_EQ(ctx.Abort(), Status::kSuccess);
   }
 
-  // Multi-worker parallel execution test on OocFusedFilterAggSink directly.
+  // Exercise filtering before parallel aggregation.
   const Schema schema(
       "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
   auto pred_expr =
@@ -7077,12 +7104,7 @@ TEST(PipelineP3bTest,
         AggregateExpressionExp(AggregationType::kMin, sum_arg),
         AggregateExpressionExp(AggregationType::kMax, sum_arg),
     };
-    OocFusedFilterAggSink sink(
-        std::move(*compiled),
-        {JitStageAggKind::kCountStar, JitStageAggKind::kSumInt64,
-         JitStageAggKind::kMinInt64, JitStageAggKind::kMaxInt64},
-        std::make_shared<FilterOp>(pred_expr, schema), nullptr, schema, schema,
-        std::move(agg_owners), nullptr, out_schema);
+    OocGroupAggSink sink(schema, {}, std::move(agg_owners), out_schema);
     EXPECT_TRUE(sink.SupportsParallelConsume());
 
     PipelineContext pctx(nullptr, QueryMemoryGrant{});
@@ -7106,6 +7128,12 @@ TEST(PipelineP3bTest,
           exp_max = std::max(exp_max, v);
         }
       }
+      DataChunk scratch;
+      bool exhausted = false;
+      std::array<std::shared_ptr<PipelineOperator>, 1> ops{
+          std::make_shared<FilterOp>(pred_expr, schema)};
+      ASSERT_SUCCESS(
+          ApplyOperatorChain(&pctx, ops, &chunk, &scratch, &exhausted, false));
       ASSERT_EQ(sink.Consume(&pctx, w, chunk), Status::kSuccess);
     }
 
@@ -7118,8 +7146,7 @@ TEST(PipelineP3bTest,
     ASSERT_EQ(out_chunk.Size(), 1U);
     EXPECT_EQ(out_chunk.RowAt(0), Row({Value(exp_cnt), Value(exp_sum),
                                        Value(exp_min), Value(exp_max)}));
-    EXPECT_EQ(sink.JitBatches(), 4U);
-    EXPECT_EQ(sink.FallbackBatches(), 0U);
+    EXPECT_EQ(sink.WorkerCount(), 4U);
   }
 
   db->DeleteAll();
@@ -7843,7 +7870,7 @@ TEST(PipelineP3bTest, WindowSinkChargesMaterializedRowBytesAndSpillsTight) {
   db->DeleteAll();
 }
 
-TEST(PipelineP3bTest, FusedFilterProjectCloneSharesStageJitAndMatchesResults) {
+TEST(PipelineP3bTest, FilterProjectCloneMatchesResults) {
   const Schema in_schema(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
   const Schema out_schema("out", {Column("sum_ab", ValueType::kInt64)});
@@ -7854,20 +7881,15 @@ TEST(PipelineP3bTest, FusedFilterProjectCloneSharesStageJitAndMatchesResults) {
   exprs.emplace_back(
       "sum_ab", BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kAdd,
                                     ColumnValueExp("b")));
-  FusedFilterProjectOp orig(pred, exprs, std::vector<size_t>{0, 1}, in_schema,
-                            in_schema, out_schema,
-                            /*evaluate_expressions=*/true);
-
-  std::unique_ptr<PipelineOperator> clone_base = orig.CloneForWorker();
-  ASSERT_NE(clone_base, nullptr);
-  auto* clone = dynamic_cast<FusedFilterProjectOp*>(clone_base.get());
-  ASSERT_NE(clone, nullptr);
-
-  if (orig.HasStageJit()) {
-    EXPECT_TRUE(clone->HasStageJit());
-    EXPECT_EQ(clone->StageJitForTest(), orig.StageJitForTest());
+  std::vector<std::shared_ptr<PipelineOperator>> orig{
+      std::make_shared<FilterOp>(pred, in_schema),
+      std::make_shared<ProjectOp>(exprs, in_schema)};
+  std::vector<std::shared_ptr<PipelineOperator>> clone;
+  for (const auto& op : orig) {
+    auto worker = op->CloneForWorker();
+    ASSERT_NE(worker, nullptr);
+    clone.emplace_back(std::move(worker));
   }
-
   DataChunk input(in_schema, 32);
   for (int64_t i = 0; i < 32; ++i) {
     input.Append(Row({Value(i), Value(i * 3)}), RowPosition());
@@ -7876,9 +7898,12 @@ TEST(PipelineP3bTest, FusedFilterProjectCloneSharesStageJitAndMatchesResults) {
   DataChunk out_clone;
   bool ex1 = false;
   bool ex2 = false;
-  ASSERT_EQ(orig.Process(nullptr, input, &out_orig, &ex1), Status::kSuccess);
-  ASSERT_EQ(clone->Process(nullptr, input, &out_clone, &ex2), Status::kSuccess);
-
+  DataChunk scratch;
+  out_orig = input;
+  out_clone = input;
+  ASSERT_SUCCESS(ApplyOperatorChain(nullptr, orig, &out_orig, &scratch, &ex1));
+  ASSERT_SUCCESS(
+      ApplyOperatorChain(nullptr, clone, &out_clone, &scratch, &ex2));
   ASSERT_EQ(out_orig.Size(), 21U);
   ASSERT_EQ(out_clone.Size(), 21U);
   for (size_t r = 0; r < out_orig.Size(); ++r) {
@@ -9308,20 +9333,12 @@ TEST(PipelineP3bTest, MergeJoinRightBitsetAndCancelBudget) {
   EXPECT_EQ(cancel_st.GetCode(), StatusCode::kQueryCanceled);
 }
 
-TEST(PipelineP3bTest, FusedFilterAggSpillCallbackAndCombine) {
+TEST(PipelineP3bTest, FilterAggregateSpillCallbackAndCombine) {
   const Schema schema("t", {Column("x", ValueType::kInt64)});
-  const std::array<JitStageAggSpec, 1> specs{
-      {{.kind = JitStageAggKind::kCountStar, .expr = nullptr}}};
-  auto program =
-      JitStageProgram::CompileFilterAggregate(nullptr, specs, schema);
-  if (!program) {
-    GTEST_SKIP() << "stage JIT unavailable";
-  }
-  auto op = std::make_shared<RenameOp>("x", "t");
-  OocFusedFilterAggSink sink(
-      std::move(*program), {JitStageAggKind::kCountStar}, op, op, schema,
-      schema, {AggregateExpressionExp(AggregationType::kCount, nullptr)},
-      nullptr, schema);
+  OocGroupAggSink sink(schema, {},
+                       std::vector<Expression>{AggregateExpressionExp(
+                           AggregationType::kCount, nullptr)},
+                       schema);
   PipelineContext ctx(nullptr, QueryMemoryGrant{}, 2);
   ASSERT_EQ(sink.Init(&ctx, 2), Status::kSuccess);
   DataChunk chunk0(schema, 5);

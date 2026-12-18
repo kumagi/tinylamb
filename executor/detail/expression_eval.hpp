@@ -19,6 +19,7 @@
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/column_value.hpp"
+#include "expression/exact_sum.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/statement.hpp"
@@ -207,7 +208,12 @@ struct AggregateAccumulator {
  public:
   int64_t count = 0;
   int64_t int_total = 0;
-  double total = 0.0;
+  std::unique_ptr<ExactF64Sum> total;
+  ExactF64Sum& Floating() {
+    if (!total) total = std::make_unique<ExactF64Sum>();
+    return *total;
+  }
+  double Rounded() const { return total ? total->Round() : 0.0; }
   uint64_t uint_total = 0;
 
  private:

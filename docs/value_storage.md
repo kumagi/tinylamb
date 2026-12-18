@@ -61,7 +61,19 @@ Current `Column` encoding (`type/column.cpp` `operator<<`/`>>`) writes the full
 `flags` (`unsigned_`, `interval_`, `text_domain_`, `collation_`,
 `numeric_kind_`), `integer_bits_`, `max_length_`, `numeric_precision_`,
 `numeric_scale_`, `constraint_`, and `attr_flags` (`not_null_`,
-`default_value_`, `is_vector_`, `is_bool_`). Legacy catalog schemas are decoded
+`default_value_`, `is_vector_`, `is_bool_`, `civil_kind_` in bits 4–5, and bit
+6 for recorded parts, bit 7 for the nested column format version). After the default value, a column with bit 6 set writes
+a `u32` count and then its parts as columns of the same encoding: one unnamed
+element for an ARRAY, the fields in order for a STRUCT, nested at most
+`Column::kMaxNestingDepth` (32) deep. INSERT, UPDATE and MERGE coerce each
+element or field to its part (`Column::ValidateAndCoerceValue`) and reject
+other types. CREATE TABLE AS copies the parts of a selected column, and for an
+ARRAY made from values reads them from the element type names the values carry
+when the non-empty arrays agree (`Column::OfRuntimeSqlTypeName`). Columns
+without bit 6 have no declared parts to coerce, for example a derived
+STRUCT without field metadata. Bit 7 is required for ARRAY and STRUCT even
+when bit 6 is clear, and forbidden for scalar columns. Reading an unversioned
+nested column fails decoding. The scalar encoding is unchanged. Legacy catalog schemas are decoded
 via `DecodeLegacyColumn`, where bit 3 marks INTERVAL, bits 0–2 hold `ValueType`,
 bit 7 marks unsignedness (for INT64), bits 4–5 encode integer width
 (0=64, 1=8, 2=16, 3=32), and bit 6 marks a declared text domain (with bit 4

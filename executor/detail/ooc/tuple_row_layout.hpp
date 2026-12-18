@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -110,6 +111,7 @@ class TupleDataCollection {
 
   // Appends all logical rows of `chunk` (honoring SelectionVector if set).
   // Returns false if `chunk` contains unsupported/heterogeneous columns.
+  [[nodiscard]] size_t AppendAllocationBytes(const DataChunk& chunk) const;
   bool AppendChunk(const DataChunk& chunk);
 
   // Zero-copy logical merge of another collection with identical layout.
@@ -123,10 +125,10 @@ class TupleDataCollection {
   // multiple workers on distinct `block_idx` values.
   void ScatterBlockToChunk(size_t block_idx, DataChunk* out) const;
 
-  // Gathers arbitrary rows specified by `row_ptrs` into `out` (columnar,
-  // zero-copy StringSlice arena retention).
-  void GatherRowsToChunk(std::span<const uint8_t* const> row_ptrs,
-                         DataChunk* out) const;
+  // A present projection can be empty (preserve only multiplicity).
+  void GatherRowsToChunk(
+      std::span<const uint8_t* const> row_ptrs, DataChunk* out,
+      std::optional<std::span<const size_t>> projection = std::nullopt) const;
 
   // Appends a subset of columns from `row_ptrs` into `out` (or all columns).
   [[nodiscard]] const std::shared_ptr<StringArena>& Arena() const noexcept {

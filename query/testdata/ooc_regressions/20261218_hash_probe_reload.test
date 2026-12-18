@@ -1,0 +1,29 @@
+-- sql_ooc_fuzzer regression
+-- seed: 252
+-- profile: pool=65536 columnar=65536 opmem=1048576 spill=1 temp=0 route=0
+-- failure: repeated hash probe compilation on partition reload under columnar memory pressure
+create t0 6 239 840
+create t1 2 47 1 7 11 1
+create t2 2 6 23 1 2 0
+index t1 ix0 g
+ins_bulk t0 1 69 237
+ins_bulk t0 70 477 551
+ins_bulk t0 478 525 721
+commit
+ins_bulk t0 526 881 181
+ins_bulk t1 1 3082 518
+ins_bulk t2 1 5452 728
+commit
+q ord=0 heavy=0 take=-1 nv=1 vs=744855353 ex=0 snap=0 :: SELECT SUBSTR(pad, 1, 3) AS c1 FROM t2 WHERE v BETWEEN 1 AND 2 AND v IS NOT NULL UNION ALL SELECT SUBSTR(pad, 1, 3) AS c1 FROM t1
+compact t0
+q ord=1 heavy=0 take=-1 nv=1 vs=540940895 ex=1 snap=0 :: SELECT c2, COUNT(*), SUM(k), MIN(k) FROM (SELECT k, NTILE(23) OVER (ORDER BY pad DESC, k) AS c2 FROM t1) GROUP BY c2 ORDER BY c2
+q ord=0 heavy=0 take=-1 nv=2 vs=308187403 ex=1 snap=0 :: SELECT a.k AS c1, a.v AS c2 FROM t1 a WHERE a.k BETWEEN 162 AND 301 AND a.v > (SELECT AVG(b.v) FROM t2 b WHERE b.g = a.g AND b.k BETWEEN 1579 AND 4078)
+check joink t1 t0
+checkpoint
+ins_copy t0 t2 943 1140 198
+upd t0 range 612 744 1 0 gmod 79 0 none 0 0
+q ord=0 heavy=0 take=-1 nv=1 vs=548143241 ex=0 snap=0 :: SELECT k AS c1, LENGTH(LAG(pad, 3) OVER (PARTITION BY g ORDER BY IFNULL(v, 0) + g, k)) AS c2, NTH_VALUE(k, 25) OVER (PARTITION BY MOD(k, 96) ORDER BY SUBSTR(pad, 1, 3), k ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) AS c3, COUNT(*) OVER (PARTITION BY t ORDER BY SUBSTR(pad, 1, 3), k DESC ROWS BETWEEN 29566 PRECEDING AND 192 FOLLOWING) AS c4 FROM t1
+ins_bulk t1 3083 4687 735
+q ord=0 heavy=0 take=-1 nv=1 vs=731038938 ex=0 snap=0 :: SELECT a.k AS c1, b.k AS c2, a.v AS c3, b.t AS c4 FROM t0 a JOIN t0 b ON a.v BETWEEN b.v - 0 AND b.v + 0
+q ord=0 heavy=0 take=-1 nv=1 vs=970643684 ex=0 snap=0 :: SELECT DISTINCT CONCAT(IFNULL(t, '-'), CAST(g AS STRING)) AS c1 FROM t1
+q ord=0 heavy=0 take=-1 nv=3 vs=145726056 ex=0 snap=0 :: SELECT a.k AS c1, b.v AS c2, c.k AS c3, c.t AS c4 FROM t1 a JOIN t1 b ON a.k = b.k JOIN (SELECT * FROM t2 WHERE k BETWEEN 2160 AND 2184) c ON b.g = c.g WHERE LENGTH(a.pad) > 29

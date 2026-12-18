@@ -1,0 +1,7 @@
+-- sql_ooc_fuzzer regression
+-- seed: 401
+-- profile: pool=0 columnar=0 opmem=0 spill=1 temp=0 route=0
+-- failure: budget-invariance mismatch [fulljoin] (same query, different memory knobs) :: op 2 `q ord=0 heavy=0 take=-1 nv=1 vs=631090839 ex=0 snap=0 :: SELECT a.k AS c1, b.k AS c2, a.v AS c3, CONCAT(IFNULL(b.t, '-'), CAST(b.g AS STRING)) AS c4, IFNULL(b.v...(307B)`: budget-invariance mismatch [fulljoin] (same query, different memory knobs): SELECT a.k AS c1, b.k AS c2, a.v AS c3, CONCAT(IFNULL(b.t, '-'), CAST(b.g AS STRING)) AS c4, IFNULL(b.v, -1) + b.g AS c5 FROM (SELECT * FROM t0 WHERE k BETWEEN 1608 AND 2096) a FULL JOIN (SELECT * FROM t0 WHERE k BETWEEN 1024 AND 1512) b ON a.t = b.t |   reference {op
+create t0 8 5 16
+ins_bulk t0 1269 2246 619
+q ord=0 heavy=0 take=-1 nv=1 vs=631090839 ex=0 snap=0 :: SELECT a.k AS c1, b.k AS c2, a.v AS c3, CONCAT(IFNULL(b.t, '-'), CAST(b.g AS STRING)) AS c4, IFNULL(b.v, -1) + b.g AS c5 FROM (SELECT * FROM t0 WHERE k BETWEEN 1608 AND 2096) a FULL JOIN (SELECT * FROM t0 WHERE k BETWEEN 1024 AND 1512) b ON a.t = b.t

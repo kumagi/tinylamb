@@ -227,7 +227,7 @@ class SqlEngine {
                        LiftedCtes* lifted);
   void LiftRecursiveCtes(SelectStatement* outer, LiftedCtes* lifted);
   StatusOr<Executor> ExecuteSetOperation(const SelectStatement& select,
-                                         TransactionContext& ctx);
+                                         TransactionContext& ctx, Plan* output);
   StatusOr<Executor> ExecuteGroupedSelect(
       const SelectStatement& select, TransactionContext& ctx,
       const LiftedCtes* lifted = nullptr,

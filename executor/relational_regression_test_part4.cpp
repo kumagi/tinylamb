@@ -526,10 +526,13 @@ TEST_F(RelationalRegressionTest,
   input.Append(Row({Value(int64_t{1})}), RowPosition(11, 3));
   input.Append(Row({Value(int64_t{2})}), RowPosition(22, 4));
 
-  FusedFilterProjectOp op(pred, exprs, std::vector<size_t>{0}, schema, schema);
-  DataChunk output;
+  std::vector<std::shared_ptr<PipelineOperator>> chain{
+      std::make_shared<FilterOp>(pred, schema),
+      std::make_shared<ProjectOp>(exprs, schema)};
+  DataChunk output = std::move(input), scratch;
   bool exhausted = false;
-  ASSERT_EQ(op.Process(nullptr, input, &output, &exhausted), Status::kSuccess);
+  ASSERT_SUCCESS(
+      ApplyOperatorChain(nullptr, chain, &output, &scratch, &exhausted));
 
   ASSERT_EQ(output.Size(), 1U);
   EXPECT_EQ(output.RowAt(0), Row({Value(int64_t{2})}));

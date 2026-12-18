@@ -1,0 +1,8 @@
+-- sql_ooc_fuzzer regression
+-- seed: 37
+-- profile: pool=0 columnar=0 opmem=1048576 spill=0 temp=0 route=0
+-- failure: budget-invariance mismatch [groupby+distinct] (same query, different memory knobs)
+create t1 2 4921 3 1 11 1
+ins_bulk t1 1 306 379
+knob spill 0
+q ord=0 heavy=0 take=-1 nv=1 vs=30325027 ex=1 snap=0 :: SELECT k AS c1, COUNT(DISTINCT t) AS c2, SUM(k * g) AS c3 FROM t1 GROUP BY 1

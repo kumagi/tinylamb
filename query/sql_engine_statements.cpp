@@ -26,8 +26,8 @@
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "executor/full_scan.hpp"
 #include "executor/insert.hpp"
+#include "executor/pipeline_lowering.hpp"
 #include "executor/update.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
@@ -38,7 +38,9 @@
 #include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
 #include "page/page_manager.hpp"
+#include "plan/full_scan_plan.hpp"
 #include "plan/optimizer.hpp"
+#include "plan/values_plan.hpp"
 #include "query/googlesql_ast.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_ast_visitor_internal.hpp"
@@ -721,7 +723,8 @@ ExecOr ExecuteNestedArrayUpdate(
       OptimizeDmlSource(ctx, update.TableName(), update.WhereClause(),
                         AllColSelect(update.TableName(), schema, true), true,
                         nullptr));
-  Executor source = plan->EmitExecutor(ctx);
+  ASSIGN_OR_RETURN(Executor, source,
+                   PipelineLowering::LowerToExecutor(plan, ctx, {}));
   // Sibling nested UPDATEs read from `baseline` and reject double-edits.
   struct EditState {
     vector<Value> working, baseline;
@@ -1016,6 +1019,17 @@ StatusOr<optional<Value>> SetStructPathByOrdinals(const Value& cur,
   return Value(std::move(rebuilt));
 }
 
+// Every DML target is a positioned pipeline input. Locking scans keep
+// their original wait policy, including subqueries in predicates and SET.
+ExecOr ScanDmlTarget(Txn& ctx, const Table& table, bool lock_rows = false,
+                     bool wait = true, optional<slot_t> column = {}) {
+  auto scan = make_shared<FullScanPlan>(
+      table, TableStatistics(table.GetSchema()),
+      std::numeric_limits<size_t>::max(), lock_rows, wait);
+  if (column) scan = make_shared<FullScanPlan>(*scan, vector<slot_t>{*column});
+  return PipelineLowering::LowerToExecutor(scan, ctx, {});
+}
+
 ExecOr ExecuteStructFieldUpdate(Txn& ctx, const UpdateStatement& update,
                                 Table* table) {
   const Schema& schema = table->GetSchema();
@@ -1089,15 +1103,19 @@ ExecOr ExecuteStructFieldUpdate(Txn& ctx, const UpdateStatement& update,
     t.value = map_expr(t.value);
   }
   vector<pair<Row, RowPosition>> pending;
-  auto src = table->BeginFullScan(ctx.txn_);
-  for (; src.IsValid(); ++src) {
-    Row row = *src;
-    ASSIGN_OR_RETURN(bool, ok, EvalCond(where, MakeScope(&row, &schema), ctx));
-    if (ok) {
-      pending.emplace_back(std::move(row), src.Position());
+  ASSIGN_OR_RETURN(Executor, src, ScanDmlTarget(ctx, *table));
+  DataChunk targets_batch;
+  while (src->NextBatch(&targets_batch)) {
+    for (size_t i = 0; i < targets_batch.Size(); ++i) {
+      Row row = targets_batch.RowAt(i);
+      ASSIGN_OR_RETURN(bool, ok,
+                       EvalCond(where, MakeScope(&row, &schema), ctx));
+      if (ok) {
+        pending.emplace_back(std::move(row), targets_batch.PositionAt(i));
+      }
     }
   }
-  RETURN_IF_FAIL(src.GetStatus());
+  RETURN_IF_FAIL(src->GetStatus());
   // Resolve fallback ordinals from any matched row with explicit field names.
   for (auto& t : targets) {
     t.ordinals.assign(t.segs.size(), -1);
@@ -1156,93 +1174,48 @@ ExecOr ExecuteStructFieldUpdate(Txn& ctx, const UpdateStatement& update,
                                  update.AssertRowsModified(), modified));
   return TagResult("Update Rows", modified);
 }
-class RelationalDmlSourceExecutor : public ExecutorBase {
- public:
-  RelationalDmlSourceExecutor(Txn& ctx, TablePtr table, SV alias, Expr where,
-                              vector<NE> proj, bool wait)
-      : ctx_(ctx),
-        table_(std::move(table)),
-        scan_(make_shared<FullScan>(
-            ctx.txn_, *table_, std::numeric_limits<size_t>::max(), true, wait)),
-        has_alias_(!alias.empty() && !IdEq(alias, table_->GetSchema().Name())),
-        alias_schema_(has_alias_ ? table_->GetSchema().WithName(alias)
-                                 : Schema()),
-        where_(std::move(where)),
-        proj_(std::move(proj)) {}
-  size_t NextBatch(DataChunk* dst, size_t max_rows) override {
-    dst->Reset();
-    if (!ok() || max_rows == 0) {
-      return 0;
-    }
-    auto fail = [&](const Status& st) -> size_t {
-      FailWith(st);
-      dst->Reset();
-      return 0;
-    };
-    while (dst->Size() < max_rows) {
-      if (idx_ >= chunk_.Size()) {
-        idx_ = 0;
-        if (scan_->NextBatch(&chunk_, max_rows) == 0) {
-          if (scan_->GetStatus() != kOk) {
-            FailWith(scan_->GetStatus());
-          }
-          break;
-        }
-      }
-      const Row row = chunk_.RowAt(idx_);
-      const RowPosition pos = chunk_.PositionAt(idx_++);
-      const Scope base = MakeScope(&row, &table_->GetSchema());
-      const Scope aliased = MakeScope(&row, &alias_schema_, &base);
-      const Scope& sc = has_alias_ ? aliased : base;
-      auto m = EvalCond(where_, sc, ctx_);
-      if (!m) {
-        return fail(m.GetStatus());
-      }
-      if (!m.Value()) {
-        continue;
-      }
-      if (proj_.empty()) {
-        dst->Append(row, pos);
-        continue;
-      }
-      vector<Value> vals;
-      vals.reserve(proj_.size());
-      for (const NE& e : proj_) {
-        auto v = EvalExpr(e.expression, sc, ctx_);
-        if (!v) {
-          return fail(v.GetStatus());
-        }
-        vals.push_back(v.MoveValue());
-      }
-      dst->Append(Row(std::move(vals)), pos);
-    }
-    return dst->Size();
-  }
-  void Dump(std::ostream& o, int indent) const override {
-    o << Str(indent, ' ') << "RelationalDmlSource("
-      << table_->GetSchema().Name() << ")\n";
-  }
-
- private:
-  Txn& ctx_;
-  TablePtr table_;
-  std::shared_ptr<FullScan> scan_;
-  bool has_alias_{false};
-  Schema alias_schema_;
-  Expr where_;
-  vector<NE> proj_;
-  DataChunk chunk_;
-  size_t idx_{0};
-};
 ExecOr BuildDmlSource(Txn& ctx, const Database* db, const TablePtr& table,
                       const Str& tname, const Str& alias, Expr where,
-                      vector<NE> select, bool wait, bool has_subquery,
+                      vector<NE> select, bool wait,
+                      PipelineContext::SubqueryExecuteFn subquery,
                       bool cache_ok, const Str& fp, uint64_t epoch,
                       const vector<Value>& params, CompiledPlan::Kind kind,
                       CompiledPlanPtr* cached, Str* err) {
-  if (has_subquery) {
-    return Executor(make_shared<RelationalDmlSourceExecutor>(
-        ctx, table, alias, std::move(where), std::move(select), wait));
+  if (subquery) {
+    // Keep correlated expressions in the same filter/map instructions as
+    // SELECT. Only the scan locks rows. Projection retains their positions.
+    const auto& schema = table->GetSchema();
+    Plan scan = make_shared<FullScanPlan>(*table, TableStatistics(schema),
+                                          std::numeric_limits<size_t>::max(),
+                                          true, wait);
+    HighProgram::Tail tail;
+    if (where) {
+      auto& filter = tail.emplace_back();
+      filter.op = HighOp::kFilter;
+      filter.predicate = std::move(where);
+      filter.schema = schema;
+    }
+    if (!select.empty()) {
+      auto& map = tail.emplace_back();
+      map.op = HighOp::kMap;
+      map.columns = std::move(select);
+      map.schema = schema;
+    }
+    if (!alias.empty() && !IdEq(alias, schema.Name())) {
+      subquery.execute =
+          [run = std::move(subquery.execute), named = schema.WithName(alias)](
+              Txn& txn, const SelectStatement& stmt, const Scope* outer,
+              const PipelineContext::SubqueryExecuteFn::Ctes& ctes) {
+            if (!outer || !outer->row) return run(txn, stmt, outer, ctes);
+            const auto aliased = MakeScope(outer->row, &named, outer);
+            return run(txn, stmt, &aliased, ctes);
+          };
+    }
+    PipelineGraph graph;
+    graph.subquery_executor = std::move(subquery);
+    auto query = PipelineLowering::Bind(scan, ctx, {}, std::move(tail));
+    RETURN_IF_FAIL(PipelineLowering::LowerHigh(query, ctx, &graph));
+    return Executor(make_shared<PipelineExecutor>(&ctx, std::move(graph)));
   }
   if (select.empty()) {
     select = AllColSelect(tname, table->GetSchema());
@@ -1257,7 +1230,7 @@ ExecOr BuildDmlSource(Txn& ctx, const Database* db, const TablePtr& table,
                                         db, ctx, std::move(slots));
     }
   }
-  return plan->EmitExecutor(ctx);
+  return PipelineLowering::LowerToExecutor(plan, ctx, {});
 }
 template <typename A, typename B>
 struct PairHash {
@@ -1527,6 +1500,67 @@ Status InsertCoercedRows(Table& table, Transaction& txn, vector<Row>* rows,
   }
   return kOk;
 }
+// Gives the STRUCT parts of `part` the field names `v` spells (engine type
+// names upper-case them or leave them out).
+void NameFieldsLike(Column* part, const Value& v) {
+  if (v.IsNull() || !part->HasNestedType()) {
+    return;
+  }
+  vector<Column> kids = part->NestedColumns();
+  if (part->Type() == VT::kArray && v.IsArray()) {
+    for (const Value& e : v.ArrayElements()) {
+      if (!e.IsNull()) {
+        NameFieldsLike(&kids[0], e);
+        break;
+      }
+    }
+  } else if (part->Type() == VT::kStruct && v.IsStruct() &&
+             v.StructFields().size() == kids.size()) {
+    for (size_t i = 0; i < kids.size(); ++i) {
+      kids[i].Name().name = v.StructFields()[i].first;
+      NameFieldsLike(&kids[i], v.StructFields()[i].second);
+    }
+  } else {
+    return;
+  }
+  (void)part->SetNestedColumns(std::move(kids));  // same shape: cannot fail
+}
+
+// The recorded ARRAY type of derived column `col` from the element type
+// names of its values: non-empty arrays must agree (an empty literal names
+// INT64), and the type must be one a column can record. nullopt otherwise.
+std::optional<Column> ArrayTypeOfValues(const vector<Row>& rows, size_t col) {
+  std::optional<Str> filled, empty;
+  const Value* named = nullptr;
+  for (const Row& row : rows) {
+    if (col >= row.Count() || !row[col].IsArray()) {
+      continue;
+    }
+    const Value& v = row[col];
+    std::optional<Str>& seen = v.ArrayElements().empty() ? empty : filled;
+    if (seen.has_value() && *seen != v.ArrayElementSqlType()) {
+      if (&seen == &filled) {
+        return std::nullopt;
+      }
+      continue;
+    }
+    seen = v.ArrayElementSqlType();
+    if (named == nullptr && !v.ArrayElements().empty()) {
+      named = &v;
+    }
+  }
+  const std::optional<Str>& element = filled.has_value() ? filled : empty;
+  if (!element.has_value()) {
+    return std::nullopt;
+  }
+  std::optional<Column> c =
+      Column::OfRuntimeSqlTypeName("ARRAY<" + *element + ">");
+  if (c.has_value() && named != nullptr) {
+    NameFieldsLike(&*c, *named);
+  }
+  return c;
+}
+
 StatusOr<vector<Column>> InferDerivedColumns(
     const Schema& src_schema, const vector<Row>& rows, bool first_col_pk,
     Str* err, const SelectStatement* query = nullptr) {
@@ -1591,12 +1625,21 @@ StatusOr<vector<Column>> InferDerivedColumns(
     dst.SetDeclaredNumericKind(src.GetDeclaredNumericKind());
     dst.SetNumericParameters(src.NumericPrecision(), src.NumericScale());
     dst.SetTextDomain(src.GetTextDomain());
+    dst.SetCivilKind(src.GetCivilKind());
+    dst.SetBool(src.IsBool());
     dst.SetCollation(src.GetCollation());
     dst.SetMaxLength(src.MaxLength());
     if (src.IsVector()) {
       dst.SetVectorDimension(src.VectorDimension());
     }
     dst.SetInterval(src.IsInterval() || any_iv);
+    if (src.HasNestedType() && vt == src.Type()) {
+      RETURN_IF_FAIL(dst.SetNestedColumns(src.NestedColumns()));
+    } else if (vt == VT::kArray) {
+      if (const std::optional<Column> typed = ArrayTypeOfValues(rows, i)) {
+        RETURN_IF_FAIL(dst.SetNestedColumns(typed->NestedColumns()));
+      }
+    }
   }
   return cols;
 }
@@ -2037,11 +2080,13 @@ optional<Executor> ServeCompiledInsert(Txn& ctx, const CompiledPlan& compiled,
   if (!fks) {
     return nullopt;
   }
-  return Executor(
-      make_shared<Insert>(ctx.txn_, shape.table.get(),
-                          make_shared<ConstantExecutor>(std::move(rows)),
-                          InsertExecutionMode::kDefault, false,
-                          vector<size_t>{}, -1, fks.MoveValue()));
+  auto input = PipelineLowering::LowerToExecutor(
+      make_shared<ValuesPlan>(shape.schema, std::move(rows)), ctx, {});
+  if (!input.HasValue()) return nullopt;
+  return Executor(make_shared<Insert>(ctx.txn_, shape.table.get(),
+                                      input.MoveValue(),
+                                      InsertExecutionMode::kDefault, false,
+                                      vector<size_t>{}, -1, fks.MoveValue()));
 }
 vector<Expr> InstallPlanSlots(const Plan& plan,
                               const vector<Value>& parameters) {
@@ -2154,27 +2199,6 @@ class DmlEvaluationContext final : public EvaluationContext {
  private:
   Txn& txn_;
   PipelineContext::SubqueryExecuteFn fn_;
-};
-
-class DmlEvalContextExecutor final : public ExecutorBase {
- public:
-  DmlEvalContextExecutor(Executor inner, Txn& txn,
-                         PipelineContext::SubqueryExecuteFn fn)
-      : inner_(std::move(inner)), eval_ctx_(txn, std::move(fn)) {}
-  size_t NextBatch(DataChunk* chunk, size_t max_rows) override {
-    ScopedThreadEvaluationContext guard(&eval_ctx_);
-    return inner_->NextBatch(chunk, max_rows);
-  }
-  [[nodiscard]] Status GetStatus() const override {
-    return inner_->GetStatus();
-  }
-  void Dump(std::ostream& o, int indent) const override {
-    inner_->Dump(o, indent);
-  }
-
- private:
-  Executor inner_;
-  DmlEvaluationContext eval_ctx_;
 };
 
 ExecOr SqlEngine::ExecuteMerge(Txn& ctx, const MergeStatement& merge) {
@@ -2429,74 +2453,80 @@ ExecOr SqlEngine::ExecuteMerge(Txn& ctx, const MergeStatement& merge) {
     all_cands.resize(src_rows.size());
     std::iota(all_cands.begin(), all_cands.end(), size_t{0});
   }
-  auto source = table->BeginFullScan(ctx.txn_);
-  for (; source.IsValid(); ++source) {
-    const Row& row = *source;
-    const RowPosition pos = source.Position();
-    std::span<const size_t> cands = all_cands;
-    if (use_hash && encode_key(row, false, &key_buf) > 0) {
-      if (auto it = src_index.find(key_buf); it != src_index.end()) {
-        cands = it->second;
-      }
-    }
-    vector<size_t> matches;
-    matches.reserve(cands.size());
-    for (size_t ri : cands) {
-      const Scope ss = MakeScope(&src_rows[ri], &src_schema);
-      ASSIGN_OR_RETURN(bool, m,
-                       EvalCond(on_cond, MakeScope(&row, &schema, &ss), ctx));
-      if (m) {
-        matches.push_back(ri);
-      }
-    }
-    if (matches.empty()) {
-      if (by_src_clause != nullptr) {
-        const Scope ts = MakeScope(&row, &schema);
-        ASSIGN_OR_RETURN(bool, ok, EvalCond(by_src_clause->condition, ts, ctx));
-        if (ok) {
-          RETURN_IF_FAIL(queue_action(row, pos, by_src_clause->action, ts));
+  ASSIGN_OR_RETURN(Executor, source, ScanDmlTarget(ctx, *table));
+  DataChunk targets_batch;
+  while (source->NextBatch(&targets_batch)) {
+    for (size_t target = 0; target < targets_batch.Size(); ++target) {
+      const Row row = targets_batch.RowAt(target);
+      const RowPosition pos = targets_batch.PositionAt(target);
+      std::span<const size_t> cands = all_cands;
+      if (use_hash && encode_key(row, false, &key_buf) > 0) {
+        if (auto it = src_index.find(key_buf); it != src_index.end()) {
+          cands = it->second;
         }
       }
-      continue;
-    }
-    // Reject multiple source rows triggering UPDATE/DELETE on one target row.
-    const MergeWhenClause* chosen = nullptr;
-    size_t chosen_src = 0;
-    for (size_t ri : matches) {
-      src_matched[ri] = true;
-      const Scope ss = MakeScope(&src_rows[ri], &src_schema);
-      const Scope ts = MakeScope(&row, &schema, &ss);
-      for (const MergeWhenClause& c : bound_clauses) {
-        if (c.match_type != MergeWhenClause::MatchType::kMatched) {
-          continue;
+      vector<size_t> matches;
+      matches.reserve(cands.size());
+      for (size_t ri : cands) {
+        const Scope ss = MakeScope(&src_rows[ri], &src_schema);
+        ASSIGN_OR_RETURN(bool, m,
+                         EvalCond(on_cond, MakeScope(&row, &schema, &ss), ctx));
+        if (m) {
+          matches.push_back(ri);
         }
-        ASSIGN_OR_RETURN(bool, ok, EvalCond(c.condition, ts, ctx));
-        if (!ok) {
-          continue;
-        }
-        if (In(c.action.kind, MergeActionKind::kUpdate,
-               MergeActionKind::kDelete)) {
-          if (chosen != nullptr) {
-            return InvArg(
-                merge.DesugaredFromUpdate()
-                    ? "UPDATE ... FROM attempted to update the same target row "
-                      "more than once (matched multiple source rows)"
-                    : "MERGE attempted to UPDATE or DELETE the same target row "
-                      "more than once (matched multiple source rows)");
+      }
+      if (matches.empty()) {
+        if (by_src_clause != nullptr) {
+          const Scope ts = MakeScope(&row, &schema);
+          ASSIGN_OR_RETURN(bool, ok,
+                           EvalCond(by_src_clause->condition, ts, ctx));
+          if (ok) {
+            RETURN_IF_FAIL(queue_action(row, pos, by_src_clause->action, ts));
           }
-          chosen = &c;
-          chosen_src = ri;
         }
-        break;
+        continue;
       }
-    }
-    if (chosen != nullptr) {
-      const Scope ss = MakeScope(&src_rows[chosen_src], &src_schema);
-      RETURN_IF_FAIL(queue_action(row, pos, chosen->action,
-                                  MakeScope(&row, &schema, &ss)));
+      // Reject multiple source rows triggering UPDATE/DELETE on one target row.
+      const MergeWhenClause* chosen = nullptr;
+      size_t chosen_src = 0;
+      for (size_t ri : matches) {
+        src_matched[ri] = true;
+        const Scope ss = MakeScope(&src_rows[ri], &src_schema);
+        const Scope ts = MakeScope(&row, &schema, &ss);
+        for (const MergeWhenClause& c : bound_clauses) {
+          if (c.match_type != MergeWhenClause::MatchType::kMatched) {
+            continue;
+          }
+          ASSIGN_OR_RETURN(bool, ok, EvalCond(c.condition, ts, ctx));
+          if (!ok) {
+            continue;
+          }
+          if (In(c.action.kind, MergeActionKind::kUpdate,
+                 MergeActionKind::kDelete)) {
+            if (chosen != nullptr) {
+              return InvArg(
+                  merge.DesugaredFromUpdate()
+                      ? "UPDATE ... FROM attempted to update the same target "
+                        "row "
+                        "more than once (matched multiple source rows)"
+                      : "MERGE attempted to UPDATE or DELETE the same target "
+                        "row "
+                        "more than once (matched multiple source rows)");
+            }
+            chosen = &c;
+            chosen_src = ri;
+          }
+          break;
+        }
+      }
+      if (chosen != nullptr) {
+        const Scope ss = MakeScope(&src_rows[chosen_src], &src_schema);
+        RETURN_IF_FAIL(queue_action(row, pos, chosen->action,
+                                    MakeScope(&row, &schema, &ss)));
+      }
     }
   }
-  RETURN_IF_FAIL(source.GetStatus());
+  RETURN_IF_FAIL(source->GetStatus());
   if (ins_clause != nullptr) {
     for (size_t ri = 0; ri < src_rows.size(); ++ri) {
       if (src_matched[ri]) {
@@ -2581,29 +2611,33 @@ ExecOr SqlEngine::ExecuteMerge(Txn& ctx, const MergeStatement& merge) {
             }
           }
         }
-        auto scan = table->BeginFullScan(ctx.txn_, {static_cast<slot_t>(poff)});
-        for (size_t steps = 0; scan.IsValid(); ++scan) {
-          if ((++steps & 255U) == 0 && ctx.txn_.HasStatementTimeout()) {
-            RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
-          }
-          const Value* pk = NonNullAt(*scan, 0);
-          if (pk == nullptr) {
-            continue;
-          }
-          auto it = vacated.find(ForeignKeyString(*pk));
-          if (it == vacated.end()) {
-            continue;
-          }
-          if (it->second > 0) {
-            --it->second;
-            continue;
-          }
-          vacated.erase(it);
-          if (vacated.empty()) {
-            break;
+        ASSIGN_OR_RETURN(
+            Executor, scan,
+            ScanDmlTarget(ctx, *table, false, true, static_cast<slot_t>(poff)));
+        DataChunk keys;
+        while (!vacated.empty() && scan->NextBatch(&keys)) {
+          RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+          for (size_t i = 0; i < keys.Size(); ++i) {
+            const Row key = keys.RowAt(i);
+            const Value* pk = NonNullAt(key, 0);
+            if (pk == nullptr) {
+              continue;
+            }
+            auto it = vacated.find(ForeignKeyString(*pk));
+            if (it == vacated.end()) {
+              continue;
+            }
+            if (it->second > 0) {
+              --it->second;
+              continue;
+            }
+            vacated.erase(it);
+            if (vacated.empty()) {
+              break;
+            }
           }
         }
-        RETURN_IF_FAIL(scan.GetStatus());
+        RETURN_IF_FAIL(scan->GetStatus());
         if (vacated.empty()) {
           continue;
         }
@@ -3349,11 +3383,15 @@ ExecOr SqlEngine::ExecuteInsert(Txn& ctx, InsertStatement& insert) {
                      ResolveReferencedByChecks(database_, ctx, *table));
     refs = std::move(r);
   }
-  return Executor(make_shared<Insert>(
-      ctx.txn_, table.get(), make_shared<ConstantExecutor>(std::move(rows)),
-      exec_mode, CompliancePrimaryKeyMode(), offsets,
-      insert.AssertRowsModified(), std::move(fks), std::move(refs),
-      std::move(oc_cfg), std::move(returning)));
+  ASSIGN_OR_RETURN(
+      Executor, input,
+      PipelineLowering::LowerToExecutor(
+          make_shared<ValuesPlan>(schema, std::move(rows)), ctx, {}));
+  return Executor(make_shared<Insert>(ctx.txn_, table.get(), std::move(input),
+                                      exec_mode, CompliancePrimaryKeyMode(),
+                                      offsets, insert.AssertRowsModified(),
+                                      std::move(fks), std::move(refs),
+                                      std::move(oc_cfg), std::move(returning)));
 }
 
 ExecOr SqlEngine::ExecuteUpdate(Txn& ctx, UpdateStatement& update) {
@@ -3429,7 +3467,9 @@ ExecOr SqlEngine::ExecuteUpdate(Txn& ctx, UpdateStatement& update) {
       if (IdEq(t.name, col.Name().name) &&
           (t.schema.empty() || t.schema == tname)) {
         expr = set_clause[j].second;
-        if (col.NeedsWriteValidation()) {
+        // A scalar subquery can supply an integer to a FLOAT64 slot.
+        // Convert before the write sees the target's physical schema.
+        if (col.NeedsWriteValidation() || col.Type() == VT::kDouble) {
           expr = make_shared<CastExpression>(std::move(expr),
                                              col.CastTargetTypeName(), false);
         }
@@ -3480,7 +3520,9 @@ ExecOr SqlEngine::ExecuteUpdate(Txn& ctx, UpdateStatement& update) {
   ASSIGN_OR_RETURN(
       Executor, src,
       BuildDmlSource(ctx, database_, table, tname, alias, std::move(dec_where),
-                     std::move(output), true, has_subq,
+                     std::move(output), true,
+                     has_subq ? MakeSubqueryExecutor()
+                              : PipelineContext::SubqueryExecuteFn{},
                      !update.HasAssert() && !dml_fold_applied_ &&
                          !CompliancePrimaryKeyMode(),
                      plan_cache_fingerprint_, fill_epoch,
@@ -3489,10 +3531,6 @@ ExecOr SqlEngine::ExecuteUpdate(Txn& ctx, UpdateStatement& update) {
   Executor exec = make_shared<Update>(ctx.txn_, table.get(), std::move(src),
                                       update.AssertRowsModified(), touches_pk,
                                       std::move(fks), std::move(refs));
-  if (has_subq) {
-    exec = make_shared<DmlEvalContextExecutor>(std::move(exec), ctx,
-                                               MakeSubqueryExecutor());
-  }
   return cached ? RetainCompiledPlan(std::move(exec), cached) : exec;
 }
 
@@ -3528,16 +3566,14 @@ ExecOr SqlEngine::ExecuteDelete(Txn& ctx, const DeleteStatement& remove) {
       Executor, src,
       BuildDmlSource(
           ctx, database_, table, tname, alias, std::move(dec_where), {}, false,
-          has_subq, !remove.HasAssert() && !dml_fold_applied_,
-          plan_cache_fingerprint_, fill_epoch, plan_cache_parameters_,
-          CompiledPlan::Kind::kDelete, &cached, &last_error_));
+          has_subq ? MakeSubqueryExecutor()
+                   : PipelineContext::SubqueryExecuteFn{},
+          !remove.HasAssert() && !dml_fold_applied_, plan_cache_fingerprint_,
+          fill_epoch, plan_cache_parameters_, CompiledPlan::Kind::kDelete,
+          &cached, &last_error_));
   Executor exec =
       make_shared<DeleteExecutor>(ctx.txn_, *table, std::move(src),
                                   remove.AssertRowsModified(), std::move(refs));
-  if (has_subq) {
-    exec = make_shared<DmlEvalContextExecutor>(std::move(exec), ctx,
-                                               MakeSubqueryExecutor());
-  }
   return cached ? RetainCompiledPlan(std::move(exec), cached) : exec;
 }
 

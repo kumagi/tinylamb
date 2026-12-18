@@ -1286,21 +1286,18 @@ TEST(ExecutorCoverageTest, DirectExecutorsAndPipelineLoweringCoverage) {
     opts.post_limit = 5;
     opts.post_offset = 1;
     opts.keep_plan_explain_text = true;
-    opts.custom_plan_lowerer =
-        [](const Plan& /*pl*/, TransactionContext& /*tx*/, PipelineGraph* /*g*/,
-           LoweredStream* /*o*/) -> StatusOr<bool> { return false; };
+    opts.bind_high = [](const Plan&) { return HighProgram::Tail{}; };
     EXPECT_EQ(run_plan(ro, fsl, opts), 5U);
 
     PipelineLoweringOptions hook_hit;
-    hook_hit.custom_plan_lowerer =
-        [&](const Plan& pl, TransactionContext& /*tx*/, PipelineGraph* /*g*/,
-            LoweredStream* o) -> StatusOr<bool> {
-      o->source = std::make_shared<StreamingExecutorSource>(
-          std::make_shared<ConstantExecutor>(std::vector<Row>{
-              Row({Value(int64_t{1}), Value(int64_t{2}), Value("x")})}),
-          "Hook");
-      o->schema = pl->GetSchema();
-      return true;
+    hook_hit.bind_high = [](const Plan& plan) {
+      HighProgram::Tail replacement(1);
+      auto& node = replacement.front();
+      node.op = HighOp::kValues;
+      node.schema = plan->GetSchema();
+      node.rows = std::make_shared<const std::vector<Row>>(std::vector<Row>{
+          Row({Value(int64_t{1}), Value(int64_t{2}), Value("x")})});
+      return replacement;
     };
     EXPECT_EQ(run_plan(ro, fsl, hook_hit), 1U);
     ASSERT_SUCCESS(ro.Abort());

@@ -21,7 +21,6 @@ class IndexSkipScanPlan final : public PlanBase {
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kIndexSkipScan;
   }
-  Executor EmitExecutor(TransactionContext& txn) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override {
     return inner_->ContainsParameterSlots();
   }

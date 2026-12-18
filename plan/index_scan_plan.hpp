@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "expression/scan_access.hpp"
 #include "plan/plan.hpp"
 #include "table/table_statistics.hpp"
 #include "type/column_name.hpp"
@@ -48,13 +49,20 @@ class IndexScanPlan final : public PlanBase {
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kIndexScan;
   }
-  Executor EmitExecutor(TransactionContext& txn) const override;
 
   [[nodiscard]] const Table* ScanSource() const override { return &table_; }
   [[nodiscard]] const Index& GetIndex() const { return index_; }
   [[nodiscard]] const Expression& ScanPredicate() const { return where_; }
   // A downstream LIMIT expects a short prefix. This is a scheduling hint,
   // never a cap on visited rows: residual predicates can reject any prefix.
+  [[nodiscard]] const auto& BeginKey() const { return begin_key_; }
+  [[nodiscard]] const auto& EndKey() const { return end_key_; }
+  [[nodiscard]] const auto& PointRanges() const { return point_ranges_; }
+  [[nodiscard]] bool IsAscending() const { return ascending_; }
+  [[nodiscard]] bool LockRows() const { return lock_rows_; }
+  [[nodiscard]] bool WaitForWriteIntent() const {
+    return wait_for_write_intent_;
+  }
   [[nodiscard]] size_t LimitHint() const { return limit_hint_; }
   [[nodiscard]] const Schema& GetSchema() const override;
   [[nodiscard]] const TableStatistics& GetStats() const override {
@@ -96,16 +104,6 @@ class IndexScanPlan final : public PlanBase {
   Expression where_;
   std::vector<ColumnName> provided_order_;
 };
-
-struct ReboundIndexKeys {
-  std::vector<Value> begin_key;
-  std::vector<Value> end_key;
-  std::vector<std::pair<std::vector<Value>, std::vector<Value>>> point_ranges;
-};
-
-[[nodiscard]] ReboundIndexKeys ReboundIndexKeysFromPredicate(
-    const Expression& predicate, const Schema& schema, const Index& index,
-    bool want_points);
 
 namespace plan_detail {
 struct FilterRange {

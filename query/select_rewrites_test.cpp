@@ -1120,7 +1120,7 @@ TEST_F(SelectRewritesTest, TpchSf10DiscoveryRulesAndAllSemanticTraps) {
   {
     auto parsed = ParseSelect(corr_sum_top_sql);
     ASSERT_NE(parsed, nullptr);
-    EXPECT_TRUE(DecorrelateCorrelatedSumComparisons(parsed.get(), *ctx_));
+    EXPECT_TRUE(DecorrelateGroupedSubqueries(parsed.get(), *ctx_));
   }
   EXPECT_EQ(run_rows(false, corr_sum_top_sql),
             run_rows(true, corr_sum_top_sql));
@@ -1135,7 +1135,7 @@ TEST_F(SelectRewritesTest, TpchSf10DiscoveryRulesAndAllSemanticTraps) {
   {
     auto parsed = ParseSelect(trap6a_count_top_sql);
     ASSERT_NE(parsed, nullptr);
-    EXPECT_FALSE(DecorrelateCorrelatedSumComparisons(parsed.get(), *ctx_));
+    EXPECT_FALSE(DecorrelateGroupedSubqueries(parsed.get(), *ctx_));
   }
   EXPECT_EQ(run_rows(false, trap6a_count_top_sql),
             run_rows(true, trap6a_count_top_sql));
@@ -1157,7 +1157,7 @@ TEST_F(SelectRewritesTest, TpchSf10DiscoveryRulesAndAllSemanticTraps) {
   {
     auto parsed = ParseSelect(q20_sql);
     ASSERT_NE(parsed, nullptr);
-    EXPECT_TRUE(DecorrelateCorrelatedSumComparisons(parsed.get(), *ctx_));
+    EXPECT_TRUE(DecorrelateGroupedSubqueries(parsed.get(), *ctx_));
   }
   EXPECT_EQ(run_rows(false, q20_sql), run_rows(true, q20_sql));
 }
@@ -2234,7 +2234,7 @@ TEST_F(SelectRewritesTest, DecorrelatesCorrelatedScalarAggregateOverCte) {
       ") ORDER BY t1.cid";
   auto parsed = ParseSelect(cte_sql);
   ASSERT_NE(parsed, nullptr);
-  EXPECT_TRUE(DecorrelateCorrelatedSumComparisons(parsed.get(), *ctx_));
+  EXPECT_TRUE(DecorrelateGroupedSubqueries(parsed.get(), *ctx_));
 
   auto res = engine_->Execute(*ctx_, cte_sql);
   ASSERT_TRUE(res.HasValue()) << engine_->LastError();
@@ -2271,7 +2271,7 @@ TEST_F(SelectRewritesTest, DecorrelatesCorrelatedScalarAggregateOverCte) {
       "  SELECT COUNT(t2.tot) FROM totals t2 WHERE t1.grp = t2.grp"
       ")");
   ASSERT_NE(count_parsed, nullptr);
-  EXPECT_FALSE(DecorrelateCorrelatedSumComparisons(count_parsed.get(), *ctx_));
+  EXPECT_FALSE(DecorrelateGroupedSubqueries(count_parsed.get(), *ctx_));
 
   // IS NOT DISTINCT FROM is not null-rejecting: must NOT decorrelate.
   auto indf_parsed = ParseSelect(
@@ -2283,7 +2283,7 @@ TEST_F(SelectRewritesTest, DecorrelatesCorrelatedScalarAggregateOverCte) {
       "  SELECT AVG(t2.tot) FROM totals t2 WHERE t1.grp = t2.grp"
       ")");
   ASSERT_NE(indf_parsed, nullptr);
-  EXPECT_FALSE(DecorrelateCorrelatedSumComparisons(indf_parsed.get(), *ctx_));
+  EXPECT_FALSE(DecorrelateGroupedSubqueries(indf_parsed.get(), *ctx_));
 }
 
 TEST_F(SelectRewritesTest,

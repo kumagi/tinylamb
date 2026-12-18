@@ -37,7 +37,6 @@ class GroupByPlan final : public PlanBase {
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kGroupBy;
   }
-  Executor EmitExecutor(TransactionContext& context) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override {
     return child_->ContainsParameterSlots();
   }

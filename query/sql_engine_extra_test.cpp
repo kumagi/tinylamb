@@ -128,6 +128,75 @@ class SqlEngineExtraTest : public ::testing::Test {
   std::unique_ptr<SqlEngine> engine_;
 };
 
+TEST_F(SqlEngineExtraTest,
+       CommandsAndSetBranchesExposeVerifiedHighInstructions) {
+  engine_->SetCapturePipelineExplain(true);
+  auto dump = [&](const std::string& sql) {
+    auto result = engine_->Prepare(*context_, sql);
+    EXPECT_TRUE(result.HasValue()) << sql << " " << engine_->LastError();
+    if (!result.HasValue()) return std::string{};
+    std::ostringstream out;
+    result.Value()->Dump(out, 0);
+    DataChunk batch;
+    while (result.Value()->NextBatch(&batch)) {
+    }
+    EXPECT_EQ(result.Value()->GetStatus(), Status::kSuccess);
+    return out.str();
+  };
+
+  const auto ddl = dump("CREATE TABLE cmd_src (k INT64)");
+  const auto insert = dump("INSERT INTO cmd_src VALUES (1), (2)");
+  const auto set = dump("SELECT k FROM cmd_src UNION ALL SELECT k FROM t");
+  const auto explain = dump("EXPLAIN DELETE FROM cmd_src");
+
+  EXPECT_NE(ddl.find("op=command CreateTable"), std::string::npos) << ddl;
+  EXPECT_NE(insert.find("op=command Insert"), std::string::npos) << insert;
+  EXPECT_NE(explain.find("op=command Delete explain"), std::string::npos)
+      << explain;
+  EXPECT_NE(set.find("op=set"), std::string::npos) << set;
+  EXPECT_EQ(set.find("op=external"), std::string::npos) << set;
+  const std::string grouped_sql =
+      "SELECT k, SUM(f) AS total FROM t GROUP BY k UNION ALL "
+      "SELECT 9 AS k, SUM(f) AS total FROM t WHERE k > 100 ORDER BY k";
+  const auto grouped = dump(grouped_sql);
+  auto first = grouped.find("HighIR %0 ");
+  ASSERT_NE(first, std::string::npos) << grouped;
+  EXPECT_EQ(grouped.find("HighIR %0 ", first + 1), std::string::npos)
+      << grouped;
+  auto reduce = grouped.find("op=reduce");
+  ASSERT_NE(reduce, std::string::npos) << grouped;
+  auto second = grouped.find("op=reduce", reduce + 1);
+  ASSERT_NE(second, std::string::npos) << grouped;
+  ASSERT_NE(grouped.find("op=set", second), std::string::npos) << grouped;
+  EXPECT_EQ(grouped.find("op=external"), std::string::npos) << grouped;
+  ExpectQuery(grouped_sql,
+              {Row({Value(1), Value(1.5)}), Row({Value(2), Value(2.5)}),
+               Row({Value(3), Value(3.5)}), Row({Value(9), Value()})});
+  const auto first_scan = set.find("op=scan");
+  ASSERT_NE(first_scan, std::string::npos) << set;
+  EXPECT_NE(set.find("op=scan", first_scan + 1), std::string::npos) << set;
+  ExpectQuery("SELECT k FROM cmd_src ORDER BY k",
+              {Row({Value(1)}), Row({Value(2)})});
+}
+
+TEST_F(SqlEngineExtraTest, CorrelatedWritesKeepTargetPositionsAndAliases) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE src (id INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO src VALUES (1,11), (3,33)");
+
+  RunSql(engine_.get(), context_.get(),
+         "UPDATE t AS dst SET f = (SELECT MAX(v) FROM src WHERE src.id = "
+         "dst.k) WHERE k <> 2");
+  ExpectQuery("SELECT k, f FROM t ORDER BY k",
+              {Row({Value(1), Value(11.0)}), Row({Value(2), Value(2.5)}),
+               Row({Value(3), Value(33.0)})});
+  RunSql(engine_.get(), context_.get(),
+         "DELETE FROM t AS dst WHERE NOT EXISTS (SELECT 1 FROM src WHERE "
+         "src.id = dst.k)");
+
+  ExpectQuery("SELECT k FROM t ORDER BY k", {Row({Value(1)}), Row({Value(3)})});
+}
+
 TEST_F(SqlEngineExtraTest, SqlCreateIndexMaintainsDuplicatesAndSurvivesReopen) {
   RunSql(engine_.get(), context_.get(), "CREATE INDEX by_s ON t(s) STORING(f)");
   ExpectQuery("SELECT k FROM t WHERE s = 'a' ORDER BY k",
@@ -2892,6 +2961,15 @@ TEST_F(SqlEngineExtraTest, VectorSearchDeferredDrainAndStarAndOrderByAlias) {
   // #39706: SELECT * and ORDER BY select-alias on VECTOR_SEARCH.
   {
     TransactionContext ro = database_->BeginReadOnlyContext();
+    const auto plan =
+        RunSql(engine_.get(), &ro,
+               "EXPLAIN SELECT * FROM VECTOR_SEARCH(TABLE vs_39706, 'v', "
+               "CAST('[1,0]' AS VECTOR(2)), top_k => 2)");
+    std::string text;
+    for (const Row& row : plan) text += row[0].AsString();
+    EXPECT_NE(text.find("op=vector_scan"), std::string::npos) << text;
+    EXPECT_EQ(text.find("op=external"), std::string::npos) << text;
+
     const auto star_rows =
         RunSql(engine_.get(), &ro,
                "SELECT * FROM VECTOR_SEARCH(TABLE vs_39706, 'v', "

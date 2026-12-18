@@ -7,7 +7,7 @@
 - 列挙は 0〜67 の **68 値**（コメントや TLCS 側では「67-scheme」と呼んでいる）。ほぼすべてが **約 21 個の部品**の合成として書ける。
 - コード自身がそれを示している。`kD2Pfor`・`kDeltaSimd`・`kFastPfor`・`kDeltaFastPfor` のコメントには「derivative × inner-codec 表の空きマス」「(locality × patching) 表の空きマス」を埋めるために足した、とある。**68 方式は、部品の組み合わせを 1 マスずつ手で実体化した結果**であり、重ねがけ（カスケード圧縮）の妥協解と言える。
 - 一般的な重ねがけは浅い。`kRleX` / `kDictX` は葉の許可リスト（PLAIN/CONST/RLE/FORBA/DICT/BITWEAVE）に限った深さ 1。ほかに `EncodeInnerI64` で内側の列を選び直すのは、例外列（Freq・ALP・Arith など）、RLE の値と長さ、辞書のコード列だけ。それ以外の組み合わせはすべて専用の方式番号として固められている。
-- 圧縮実行のカーネルは**方式 × 演算子ごとの手書き**。`table/pax_chunk/*.cpp` は合計約 53.7k 行あり、`XxxRegionCountSum`・`XxxCompareMask`・`XxxSelectedSum` が方式ごとに並ぶ。[`expression/pax_jit.cpp`](../../expression/pax_jit.cpp)（約 15.1k 行）の LLVM JIT も、圧縮したまま直接処理できるのは主に Plain/Const/Dict/OpDict/BitWeave/ALP 系に限られ、式の形（`PaxDoubleAggShape`）やクエリ専用の結果（`PaxJitQ1DoubleResult`）まで列挙している。
+- 圧縮実行のカーネルは**方式 × 演算子ごとの手書き**。`table/pax_chunk/*.cpp` は合計約 53.7k 行あり、`XxxRegionCountSum`・`XxxCompareMask`・`XxxSelectedSum` が方式ごとに並ぶ。旧版の `pax_jit.cpp`（削除前のコミット `1b170998`）（約 15.1k 行）の LLVM JIT も、圧縮したまま直接処理できるのは主に Plain/Const/Dict/OpDict/BitWeave/ALP 系に限られ、式の形（`PaxDoubleAggShape`）やクエリ専用の結果（`PaxJitQ1DoubleResult`）まで列挙している。
 - [`docs/BtrBlock.md`](../BtrBlock.md) の `kBtrCascade` 案（節点 = scheme・type・children の木）は、そのまま部品の木の器として使える。節点の種類を「方式」ではなく「部品」にし、各部品に下記の規則を持たせればよい。
 
 ## 1. 部品の一覧

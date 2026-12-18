@@ -48,6 +48,7 @@
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/exact_sum.hpp"
 #include "expression/expression.hpp"
 #include "expression/interval_expression.hpp"
 #include "expression/named_expression.hpp"
@@ -677,7 +678,7 @@ optional<double> ParseExactDoubleString(std::string_view sv) {
 StatusOr<Value> ComputeWindowNumericSumOrAvg(const string& fn,
                                              const vector<Value>& non_null) {
   const bool is_avg = fn == "AVG";
-  NeumaierSum dacc;
+  ExactF64Sum dacc;
   Numeric128 num = Numeric128::Zero(0);
   I128 i128 = 0;
   uint64_t u_tot = 0;
@@ -730,9 +731,9 @@ StatusOr<Value> ComputeWindowNumericSumOrAvg(const string& fn,
         is_num = false;
       } else if (is_avg && all_int && seen > 0) {
         const auto hi = static_cast<double>(i128);
-        dacc.sum = hi;
-        dacc.comp = static_cast<double>(static_cast<ExtF>(i128) -
-                                        static_cast<ExtF>(hi));
+        dacc.Add(hi);
+        dacc.Add(static_cast<double>(static_cast<ExtF>(i128) -
+                                     static_cast<ExtF>(hi)));
       }
       all_int = false;
       dacc.Add(v.value.double_value);
@@ -771,14 +772,14 @@ StatusOr<Value> ComputeWindowNumericSumOrAvg(const string& fn,
   }
   if (is_avg) {
     return all_int ? Value(FinalizeWindowInt128Avg(i128, n))
-                   : Value(dacc.Result() / static_cast<double>(n));
+                   : Value(dacc.Round() / static_cast<double>(n));
   }
   if (!is_dbl) {
     return sum_u64 ? Value(static_cast<int64_t>(u_tot)).WithUnsigned()
                    : Value(i_tot);
   }
-  dacc.Add(sum_u64 ? static_cast<double>(u_tot) : static_cast<double>(i_tot));
-  return Value(dacc.Result());
+  return Value(dacc.RoundWith(sum_u64 ? static_cast<double>(u_tot)
+                                      : static_cast<double>(i_tot)));
 }
 
 StatusOr<Value> ComputeWindowPairAggregate(const string& fn, const WExpr& win,
@@ -1068,7 +1069,7 @@ StatusOr<Value> EvalElementwiseArrayWindow(const string& fn,
     bool any_dbl = false;
     int64_t int_sum = 0, seen = 0;
     I128 avg_i128 = 0;
-    NeumaierSum dacc;
+    ExactF64Sum dacc;
     for (const Value& v : non_null) {
       if (v.IsNull() || !v.IsArray() || pos >= v.ArrayElements().size() ||
           v.ArrayElements()[pos].IsNull()) {
@@ -1100,12 +1101,11 @@ StatusOr<Value> EvalElementwiseArrayWindow(const string& fn,
       if (!any_dbl) {
         out.emplace_back(FinalizeWindowInt128Avg(avg_i128, seen));
       } else {
-        dacc.Add(static_cast<double>(avg_i128));
-        out.emplace_back(dacc.Result() / static_cast<double>(seen));
+        out.emplace_back(dacc.RoundWith(static_cast<double>(avg_i128)) /
+                         static_cast<double>(seen));
       }
     } else if (any_dbl) {
-      dacc.Add(static_cast<double>(int_sum));
-      out.emplace_back(dacc.Result());
+      out.emplace_back(dacc.RoundWith(static_cast<double>(int_sum)));
     } else {
       out.emplace_back(Value(int_sum));  // NOLINT(modernize-use-emplace)
     }
@@ -2662,7 +2662,7 @@ StatusOr<bool> ComputeTypedScalarPrefix(const string& fn,
   constexpr bool kIsDbl = std::is_same_v<ValueT, double>;
   constexpr VT kExp = kIsDbl ? VT::kDouble : VT::kInt64;
   constexpr bool kSumAvg = kOp == PrefixOp::kSum || kOp == PrefixOp::kAvg;
-  NeumaierSum dsum;
+  ExactF64Sum dsum;
   int64_t isum = 0, count = 0;
   I128 avg_i128 = 0;
   ValueT best{};
@@ -2714,8 +2714,8 @@ StatusOr<bool> ComputeTypedScalarPrefix(const string& fn,
       return {};
     } else if constexpr (kIsDbl) {
       return Value(kOp == PrefixOp::kAvg
-                       ? dsum.Result() / static_cast<double>(count)
-                       : dsum.Result());
+                       ? dsum.Round() / static_cast<double>(count)
+                       : dsum.Round());
     } else {
       return kOp == PrefixOp::kAvg
                  ? Value(FinalizeWindowInt128Avg(avg_i128, count))
@@ -3639,7 +3639,8 @@ struct CoEvalTask {
 struct CoEvalState {
   int64_t count{0}, int_acc{0};
   I128 int128_acc{0};
-  NeumaierSum dbl_acc;
+  ExactF64Sum dbl_acc;
+  double extreme{};
   bool has_best{false}, best_nan{false};
 };
 
@@ -3733,7 +3734,7 @@ inline bool AdvanceCoEvalAgg(const CoEvalTask& task, CoEvalState& st,
     ++st.count;
   } else {
     UpdateDoubleExtreme(task.op == CoEvalOp::kMin, st.has_best, st.best_nan,
-                        st.dbl_acc.sum, v.value.double_value);
+                        st.extreme, v.value.double_value);
   }
   return true;
 }
@@ -3745,7 +3746,7 @@ inline Value FinalizeCoEvalAgg(const CoEvalTask& task, const CoEvalState& st) {
   if (task.op == CoEvalOp::kMin || task.op == CoEvalOp::kMax) {
     return !st.has_best
                ? Value()
-               : (task.is_double ? Value(st.dbl_acc.sum) : Value(st.int_acc));
+               : (task.is_double ? Value(st.extreme) : Value(st.int_acc));
   }
   if (st.count == 0) {
     return {};
@@ -3756,8 +3757,8 @@ inline Value FinalizeCoEvalAgg(const CoEvalTask& task, const CoEvalState& st) {
                : Value(st.int_acc);
   }
   return Value(task.op == CoEvalOp::kAvg
-                   ? st.dbl_acc.Result() / static_cast<double>(st.count)
-                   : st.dbl_acc.Result());
+                   ? st.dbl_acc.Round() / static_cast<double>(st.count)
+                   : st.dbl_acc.Round());
 }
 
 struct CoEvalGroup {

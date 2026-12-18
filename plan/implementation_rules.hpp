@@ -6,6 +6,7 @@
 
 #include "common/status_or.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/scan_access.hpp"
 #include "plan/cascades.hpp"
 
 namespace tinylamb {

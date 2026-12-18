@@ -9,6 +9,7 @@
 #include "expression/column_value.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "plan/output_statistics.hpp"
 
 namespace tinylamb {
 namespace {
@@ -49,9 +50,11 @@ int ColOffset(const Expression& e, const Schema& sc) {
              ? sc.Offset(e->AsColumnValue().GetColumnName())
              : -1;
 }
-TableStatistics ProjectedStats(const TableStatistics& src, const Schema& src_sc,
-                               const std::vector<NamedExpression>& targets,
-                               const Schema& out_sc) {
+}  // namespace
+
+TableStatistics plan_detail::ProjectedStats(
+    const TableStatistics& src, const Schema& src_sc,
+    const std::vector<NamedExpression>& targets, const Schema& out_sc) {
   std::vector<ColumnStats> cols;
   cols.reserve(targets.size());
   for (size_t i = 0; i < targets.size(); ++i) {
@@ -82,15 +85,13 @@ TableStatistics ProjectedStats(const TableStatistics& src, const Schema& src_sc,
   return res;
 }
 
-}  // namespace
-
 ProjectionPlan::ProjectionPlan(Plan src,
                                std::vector<NamedExpression> project_columns)
     : src_(std::move(src)),
       columns_(std::move(project_columns)),
       output_schema_(CalcSchema()),
-      stats_(ProjectedStats(src_->GetStats(), src_->GetSchema(), columns_,
-                            output_schema_)) {}
+      stats_(plan_detail::ProjectedStats(src_->GetStats(), src_->GetSchema(),
+                                         columns_, output_schema_)) {}
 ProjectionPlan::ProjectionPlan(Plan src,
                                const std::vector<ColumnName>& project_columns)
     : ProjectionPlan(std::move(src),
@@ -112,15 +113,7 @@ Schema ProjectionPlan::CalcSchema() const {
     }
     Column out(item.name.empty() ? "$col" + std::to_string(i) : item.name);
     if (off >= 0) {
-      const Column& s = orig.GetColumn(static_cast<size_t>(off));
-      out.SetType(s.Type());
-      out.SetUnsigned(s.IsUnsigned());
-      out.SetIntegerBits(s.IntegerBits());
-      out.SetBool(s.IsBool());
-      out.SetInterval(s.IsInterval());
-      out.SetTextDomain(s.GetTextDomain());
-      out.SetCollation(s.GetCollation());
-      out.SetDeclaredNumericKind(s.GetDeclaredNumericKind());
+      out = orig.GetColumn(static_cast<size_t>(off)).Projected(out.Name());
     } else if (e) {
       out.SetType(StaticResultValueType(e, orig));
       if (e->Type() == TypeTag::kConstantValue) {

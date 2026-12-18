@@ -180,6 +180,36 @@ uint8_t* TupleDataCollection::AllocateRows(size_t count, size_t* out_block_idx,
   return blocks_.back().data();
 }
 
+size_t TupleDataCollection::AppendAllocationBytes(
+    const DataChunk& chunk) const {
+  size_t bytes = 0;
+  size_t free_rows =
+      blocks_.empty() ? 0 : rows_per_block_ - block_row_counts_.back();
+  auto cursor = arena_ ? arena_->Cursor() : StringArena::AppendCursor{};
+  for (size_t done = 0; done < chunk.Size();) {
+    const size_t take = std::min(chunk.Size() - done, rows_per_block_);
+    if (take > free_rows) {
+      bytes += rows_per_block_ * layout_.RowWidth();
+      free_rows = rows_per_block_;
+    }
+    free_rows -= take;
+    for (size_t c = 0; c < chunk.ColumnCount(); ++c) {
+      const auto& col = chunk.ColumnAt(c);
+      if (col.IsHeterogeneous() || (col.Type() != ValueType::kVarChar &&
+                                    col.Type() != ValueType::kBytes))
+        continue;
+      const auto view = col.ToUnifiedFormat(&chunk);
+      for (size_t i = done; i < done + take; ++i) {
+        if (view.IsNull(i)) continue;
+        const size_t n = view.StringViewAt(i).size();
+        if (n > StringSlice::kInlineLimit) bytes += cursor.Consume(n);
+      }
+    }
+    done += take;
+  }
+  return bytes;
+}
+
 bool TupleDataCollection::AppendChunk(const DataChunk& chunk) {
   const size_t n = chunk.Size();
   if (n == 0) {
@@ -268,8 +298,8 @@ bool TupleDataCollection::AppendChunk(const DataChunk& chunk) {
                 if (!arena_) {
                   arena_ = std::make_shared<StringArena>();
                 }
+                memory_bytes_ += arena_->Cursor().Consume(sv.size());
                 const char* ptr = arena_->Store(sv);
-                memory_bytes_ += sv.size();
                 sl = StringSlice::MakePointer(ptr,
                                               static_cast<uint32_t>(sv.size()));
               }
@@ -349,18 +379,20 @@ void TupleDataCollection::ScatterBlockToChunk(size_t block_idx,
 }
 
 void TupleDataCollection::GatherRowsToChunk(
-    std::span<const uint8_t* const> row_ptrs, DataChunk* out) const {
+    std::span<const uint8_t* const> row_ptrs, DataChunk* out,
+    std::optional<std::span<const size_t>> projection) const {
   const size_t n = row_ptrs.size();
   if (n == 0) {
     out->Reset();
     return;
   }
-  const size_t ncols = layout_.ColumnCount();
+  const size_t ncols = projection ? projection->size() : layout_.ColumnCount();
   std::vector<ColumnVector> cols;
   cols.reserve(ncols);
   std::vector<uint8_t> nulls(n);
 
-  for (size_t c = 0; c < ncols; ++c) {
+  for (size_t dst = 0; dst < ncols; ++dst) {
+    const size_t c = projection ? (*projection)[dst] : dst;
     const ValueType vt = layout_.TypeAt(c);
     const size_t off = layout_.OffsetAt(c);
     ColumnVector col(vt, n);
@@ -437,81 +469,35 @@ void TupleDataCollection::GatherRowsToChunk(
 void HashTupleKeys(const DataChunk& chunk, std::span<const size_t> key_cols,
                    uint64_t* out_hashes, uint8_t* out_has_null) {
   const size_t n = chunk.Size();
-  const bool has_sel = chunk.HasSelection();
-  const uint32_t* sel = has_sel ? chunk.Selection().data() : nullptr;
   std::fill_n(out_hashes, n, uint64_t{0});
-  if (out_has_null != nullptr) {
-    std::fill_n(out_has_null, n, uint8_t{0});
-  }
+  if (out_has_null) std::fill_n(out_has_null, n, uint8_t{0});
   for (size_t ki = 0; ki < key_cols.size(); ++ki) {
-    const ColumnVector& col = chunk.ColumnAt(key_cols[ki]);
-    const ValueType vt = col.Type();
-    const bool has_nulls = !col.NullBitmap().empty();
-    const bool first = (ki == 0);
-    if (vt == ValueType::kNull) {
-      if (out_has_null != nullptr) {
-        std::fill_n(out_has_null, n, uint8_t{1});
-      }
+    const auto view = chunk.ColumnAt(key_cols[ki]).ToUnifiedFormat(&chunk);
+    auto hash_column = [&](auto hash) {
       for (size_t i = 0; i < n; ++i) {
-        out_hashes[i] =
-            first ? 0x9e3779b97f4a7c15ULL
-                  : HashCombine64(out_hashes[i], 0x9e3779b97f4a7c15ULL);
+        const bool missing = view.type == ValueType::kNull || view.IsNull(i);
+        if (missing && out_has_null) out_has_null[i] = 1;
+        const uint64_t h = missing ? 0x9e3779b97f4a7c15ULL : hash(i);
+        out_hashes[i] = ki == 0 ? h : HashCombine64(out_hashes[i], h);
       }
-      continue;
-    }
-    switch (vt) {
+    };
+    switch (view.type) {
+      case ValueType::kNull:
       case ValueType::kInt64:
-      case ValueType::kDate: {
-        const int64_t* data = col.IntegerData().data();
-        for (size_t i = 0; i < n; ++i) {
-          const size_t r = has_sel ? sel[i] : i;
-          uint64_t h = 0;
-          if (has_nulls && col.IsNull(r)) {
-            if (out_has_null != nullptr) {
-              out_has_null[i] = 1;
-            }
-            h = 0x9e3779b97f4a7c15ULL;
-          } else {
-            h = SplitMix64(static_cast<uint64_t>(data[r]));
-          }
-          out_hashes[i] = first ? h : HashCombine64(out_hashes[i], h);
-        }
+      case ValueType::kDate:
+        hash_column([&](size_t i) {
+          return SplitMix64(static_cast<uint64_t>(view.IntAt(i)));
+        });
         break;
-      }
-      case ValueType::kDouble: {
-        const double* data = col.DoubleData().data();
-        for (size_t i = 0; i < n; ++i) {
-          const size_t r = has_sel ? sel[i] : i;
-          uint64_t h = 0;
-          if (has_nulls && col.IsNull(r)) {
-            if (out_has_null != nullptr) {
-              out_has_null[i] = 1;
-            }
-            h = 0x9e3779b97f4a7c15ULL;
-          } else {
-            h = SplitMix64(CanonicalDoubleBits(data[r]));
-          }
-          out_hashes[i] = first ? h : HashCombine64(out_hashes[i], h);
-        }
+      case ValueType::kDouble:
+        hash_column([&](size_t i) {
+          return SplitMix64(CanonicalDoubleBits(view.DoubleAt(i)));
+        });
         break;
-      }
       case ValueType::kVarChar:
-      case ValueType::kBytes: {
-        for (size_t i = 0; i < n; ++i) {
-          const size_t r = has_sel ? sel[i] : i;
-          uint64_t h = 0;
-          if (has_nulls && col.IsNull(r)) {
-            if (out_has_null != nullptr) {
-              out_has_null[i] = 1;
-            }
-            h = 0x9e3779b97f4a7c15ULL;
-          } else {
-            h = Fnv1a64(col.StringViewAt(r));
-          }
-          out_hashes[i] = first ? h : HashCombine64(out_hashes[i], h);
-        }
+      case ValueType::kBytes:
+        hash_column([&](size_t i) { return Fnv1a64(view.StringViewAt(i)); });
         break;
-      }
       default:
         break;
     }

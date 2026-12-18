@@ -26,16 +26,11 @@ TryLowerGroupedStatementToPipeline(
     const std::function<Expression(const Expression&)>& resolve_alias = {},
     bool capture_explain = false);
 
-// Lowers a `PlanKind::kGroupBy` node onto `graph`/`out`; returns false without
-// mutating either on bailout.
-[[nodiscard]] StatusOr<bool> TryLowerGroupedPlanNode(
-    const Plan& plan, TransactionContext& ctx,
-    const CustomPlanLowerer& custom_hook, PipelineGraph* graph,
-    LoweredStream* out);
+[[nodiscard]] Plan BindGroupedPlan(
+    const SelectStatement& select, const Plan& core,
+    const std::function<Expression(const Expression&)>& resolve_alias);
 
-[[nodiscard]] CustomPlanLowerer MakeGroupedPlanLowerer(
-    CustomPlanLowerer fallback = {});
+[[nodiscard]] HighBinder MakeGroupedBinder(HighBinder fallback = {});
 
 }  // namespace tinylamb
-
-#endif  // TINYLAMB_QUERY_GROUPED_PIPELINE_LOWERING_HPP
+#endif

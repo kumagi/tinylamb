@@ -32,7 +32,6 @@ class BitmapScanPlan final : public PlanBase {
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kBitmapScan;
   }
-  Executor EmitExecutor(TransactionContext& context) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override;
   bool InstallParameterSlots(const std::vector<Value>& parameters,
                              size_t* cursor,

@@ -258,7 +258,7 @@ SUM(Int64) の途中経過は Int128 で持ち、最終値が Int64 に収まら
 ## 8. 既存実装との関係と移行
 
 - 持ち上げは `table/` の新しいモジュール（仮称 `table/enc_tree/`）に置き、TLCS の `ColumnMeta` と PAX のヘッダを読む。書き込み経路には触らない。
-- [`expression/pax_jit.cpp`](../../expression/pax_jit.cpp) の方式ごと・クエリ形ごとの経路（`PaxDoubleRangePred`、`PaxJitQ1DoubleResult` など）は、v0.1 の規則で同じ結果が出ることを差分試験で確認した後、段階的に置き換える。
+- 旧版の `pax_jit.cpp`（削除前のコミット `1b170998`） の方式ごと・クエリ形ごとの経路（`PaxDoubleRangePred`、`PaxJitQ1DoubleResult` など）は、v0.1 の規則で同じ結果が出ることを差分試験で確認した後、段階的に置き換える。
 - **最初の縦切り**: TPC-H Q6 と Q1 の lineitem（日付は BitWeave または EliasFano、数値は ALP または共有辞書、フラグは共有辞書）。持ち上げ → `Filter` → `Aggregate`（COUNT / SUM / MIN / MAX）を通し、現行の結果と一致すること（SUM(DOUBLE) は 6.2 の新しい定義での一致）、速度が現行の `pax_jit` 経路以上であることを確認する。EliasFano は v0.1 では `Opaque` なので、そこで展開経路が正しく働くことの確認にもなる。
 
 ## 9. 決定事項と残り

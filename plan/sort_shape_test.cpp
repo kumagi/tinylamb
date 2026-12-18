@@ -28,7 +28,6 @@
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/constant_executor.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "executor/executor_base.hpp"
@@ -50,6 +49,7 @@
 #include "plan/set_operation_plan.hpp"
 #include "plan/sort_distinct_plan.hpp"
 #include "plan/sort_plan.hpp"
+#include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
 #include "table/table_statistics.hpp"
 #include "type/collation.hpp"
@@ -117,14 +117,11 @@ SortKey CiKey() {
 // A leaf that reports no order (standing in for a scan) and hands its rows to
 // the operator, so the plan -> factory -> operator path can be driven without
 // a table.
-class LeafPlan final : public PlanBase {
+class LeafPlan final : public ValuesPlan {
  public:
-  LeafPlan() = default;
-  explicit LeafPlan(std::vector<Row> rows) : rows_(std::move(rows)) {}
-
-  Executor EmitExecutor(TransactionContext& /*ctx*/) const override {
-    return std::make_shared<ConstantExecutor>(rows_);
-  }
+  bool EnforcesDistinct() const override { return false; }
+  explicit LeafPlan(std::vector<Row> rows = {})
+      : ValuesPlan(LeafSchema(), std::move(rows)) {}
   [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
   [[nodiscard]] const TableStatistics& GetStats() const override {
     return Stats();
@@ -132,15 +129,12 @@ class LeafPlan final : public PlanBase {
   [[nodiscard]] const Schema& GetSchema() const override {
     return LeafSchema();
   }
-  [[nodiscard]] size_t AccessRowCount() const override { return rows_.size(); }
-  [[nodiscard]] size_t EmitRowCount() const override { return rows_.size(); }
+  [[nodiscard]] size_t AccessRowCount() const override { return Rows().size(); }
+  [[nodiscard]] size_t EmitRowCount() const override { return Rows().size(); }
   void Dump(std::ostream& out, int indent) const override {
     out << Indent(static_cast<size_t>(indent)) << "Leaf\n";
   }
   [[nodiscard]] std::string ToString() const override { return "Leaf"; }
-
- private:
-  std::vector<Row> rows_{};
 };
 
 Plan Leaf() { return std::make_shared<LeafPlan>(); }

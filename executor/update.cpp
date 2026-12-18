@@ -143,9 +143,13 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
             std::min(updated_row.values_.size(),
                      static_cast<size_t>(target_schema.ColumnCount()));
         for (size_t c = 0; c < n; ++c) {
+          const Column& col = target_schema.GetColumn(c);
           if (updated_row.values_[c].type == ValueType::kStruct &&
-              target_schema.GetColumn(c).Type() == ValueType::kVarChar) {
+              col.Type() == ValueType::kVarChar) {
             updated_row.values_[c] = Value(updated_row.values_[c].AsString());
+          } else if (col.HasNestedType()) {
+            // ARRAY / STRUCT columns check their parts as INSERT does.
+            RETURN_IF_FAIL(col.ValidateAndCoerceValue(&updated_row.values_[c]));
           }
         }
         RETURN_IF_FAIL(pending.PushBack(std::move(updated_row), pos));

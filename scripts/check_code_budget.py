@@ -54,7 +54,7 @@ TEST_FILE_RE = re.compile(r"_test(?:_part\d+)?\.cpp$")
 # Exact per-file line-count ceilings locked after Wave 9c slimming.
 # Never raise these values; shrink or delete entries as legacy code shrinks.
 DEFAULT_BASELINE: dict[str, int] = {
-    "executor/relational_factory.cpp": 738,
+    "executor/relational_factory.cpp": 17,
 }
 
 

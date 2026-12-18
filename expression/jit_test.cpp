@@ -20,16 +20,83 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/regex_guard.hpp"
+#include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "expression/bytecode.hpp"
+#include "expression/control_ir.hpp"
+#include "expression/exact_sum.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit_runtime.hpp"
 #include "gtest/gtest.h"
 
 namespace tinylamb {
+
+TEST(JitTest, ControlProgramBranchesAndRebindsFrames) {
+  struct Frame {
+    int32_t decision{};
+    uint32_t seen{};
+    static int32_t Step(void* state, uint32_t bit) noexcept {
+      auto& frame = *static_cast<Frame*>(state);
+      frame.seen |= bit;
+      return bit == 1 ? frame.decision : 1;
+    }
+  };
+  const std::array<LowControl::Block, 3> blocks{
+      {{Frame::Step, 1, 2},
+       {Frame::Step, 2, LowControl::kExit},
+       {Frame::Step, 4, LowControl::kExit}}};
+  LowControl compiled(blocks);
+
+  EXPECT_EQ(compiled.Native(), JitInt64Kernels::Available());
+  for (int32_t decision : {-2, -1, 0, 1}) {
+    Frame frame{decision};
+    compiled.Run(&frame);
+    EXPECT_EQ(frame.seen, decision < 0 ? 1U : decision == 0 ? 5U : 7U);
+  }
+}
+
+TEST(JitTest, ControlLoopCanReturnToBlockZeroAndAbort) {
+  struct Frame {
+    int32_t remaining;
+    bool published{};
+    static int32_t Pull(void* ptr, uint32_t) noexcept {
+      auto& frame = *static_cast<Frame*>(ptr);
+      if (frame.remaining < 0) return -1;
+      return --frame.remaining == 0;
+    }
+    static int32_t Publish(void* ptr, uint32_t) noexcept {
+      static_cast<Frame*>(ptr)->published = true;
+      return 1;
+    }
+  };
+  const std::array<LowControl::Block, 2> blocks{
+      {{Frame::Pull, 0, 0}, {Frame::Publish, 0, LowControl::kExit}}};
+  LowControl code(blocks);
+  Frame many{1024}, error{-1};
+
+  code.Run(&many);
+  code.Run(&error);
+
+  EXPECT_EQ(code.Native(), JitInt64Kernels::Available());
+  EXPECT_EQ(many.remaining, 0);
+  EXPECT_TRUE(many.published);
+  EXPECT_FALSE(error.published);
+}
+
+TEST(JitTest, ValidationPreservesSqlDateAndNumericDomains) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("d", ValueType::kDate)});
+  for (auto op : {BinaryOperation::kSubtract, BinaryOperation::kEquals}) {
+    const auto expr =
+        BinaryExpressionExp(ColumnValueExp("k"), op, ColumnValueExp("d"));
+    const auto bc = BytecodeCompiler::Compile(expr, schema);
+    if (bc) EXPECT_FALSE(JitBranchlessProgram::CompileForChunk(*bc, schema));
+  }
+}
 
 TEST(JitTest, BranchlessProgramsSurviveCacheEviction) {
   const Schema schema("input", {Column("x", ValueType::kInt64)});
@@ -294,6 +361,10 @@ TEST(JitTest, JitFrontiersDisjointOutputGuard) {
     return;
   }
   auto prog = JitBranchlessProgram::Compile(*bc, schema);
+  if (!JitInt64Kernels::Available()) {
+    EXPECT_FALSE(prog.has_value());
+    return;
+  }
   if (!prog.has_value()) {
     ADD_FAILURE() << "branchless JIT compilation failed";
     return;
@@ -450,24 +521,95 @@ TEST(JitTest, BranchlessWrapsInt64MinWithoutPoisonAndRejectsDoubleInRange) {
   }
 }
 
-TEST(JitTest, KernelFilterHashProbeCoversBranches) {
-  auto kernels =
-      JitInt64Kernels::CompileFilterHashProbe(BinaryOperation::kGreaterThan);
-  if (!kernels) {
-    GTEST_SKIP() << "LLVM JIT unavailable";
+TEST(JitTest, LowMemoryProgramsExposeKeyReadsAndCommitBarrier) {
+  const JitGroupAggSpec specs[] = {
+      {.kind = JitStageAggKind::kSumInt64, .nullable = true},
+      {.kind = JitStageAggKind::kCountStar}};
+  using P = LowProbe::Op;
+  using S = LowState::Op;
+
+  const auto probe = LowProbe{LowProbe::Layout::kGroupId, 3}.Lower();
+  const auto state = LowState::Lower(specs);
+
+  ASSERT_FALSE(probe.empty());
+  EXPECT_EQ(probe.front().op, P::kStart);
+  EXPECT_EQ(probe.back().op, P::kReturnBucket);
+  EXPECT_EQ(
+      std::ranges::count(probe, P::kCompareWord, &LowProbe::Instruction::op),
+      3);
+  EXPECT_EQ(
+      std::ranges::count(probe, P::kCheckNulls, &LowProbe::Instruction::op), 1);
+  EXPECT_EQ(state.stride, 2U);
+  bool committed = false;
+  size_t writes = 0;
+  for (auto ins : state.code) {
+    if (ins.op == S::kCommit) {
+      EXPECT_FALSE(committed);
+      committed = true;
+      continue;
+    }
+    bool write = ins.op == S::kStoreCount || ins.op == S::kStoreValue ||
+                 ins.op == S::kStoreTag;
+    EXPECT_EQ(write, committed);
+    writes += write;
   }
-  const std::vector<int64_t> vals = {10, 20, 30, 40, 5, 6, 7, 8, 9, 10};
-  const std::vector<uint8_t> null_mask = {0, 1, 0, 1, 0, 0, 0, 0, 0, 1};
-  const std::vector<int64_t> keys = {1, 2, 1, 2, 1, 2, 1, 2, 1, 2};
-  std::vector<size_t> heads = {0, 1, 2, 3};
-  std::vector<int64_t> slot_keys = {0, 1, 0, 2};
-  uint64_t cursor = 0;
-  size_t matched_row = 0;
-  size_t accepted = 0;
-  size_t head = kernels->FilterHashProbe(vals.data(), keys.data(), vals.size(),
-                                         9, heads.data(), slot_keys.data(), 3,
-                                         &cursor, &matched_row, &accepted);
-  EXPECT_NE(head, SIZE_MAX);
+  EXPECT_EQ(writes, 3U);
+}
+
+TEST(JitTest, BatchProbeUsesPhysicalRowMappingAndBase) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  JitProbe probe({LowProbe::Layout::kInline, 1});
+  const size_t heads[] = {11, SIZE_MAX, SIZE_MAX, SIZE_MAX};
+  const int64_t keys[] = {0, 0, 0, 0}, input[] = {1, 0, -9};
+  const uint32_t sel[] = {1, 0, 1, 0};
+  size_t out[3]{};
+
+  ASSERT_TRUE(probe.FindBatch(heads, 3, keys, input, sel, 1, 1, 3, out));
+
+  EXPECT_EQ(out[0], 11U);
+  EXPECT_EQ(out[1], SIZE_MAX);
+  EXPECT_EQ(out[2], 11U);
+}
+
+TEST(JitTest, HashLinkHonorsPartitionBoundaryAndDuplicateChain) {
+  using Result = LowProbe::InsertResult;
+  for (bool native : {false, true}) {
+    const auto probe =
+        native ? JitProbe({LowProbe::Layout::kInline, 1}) : JitProbe{};
+    size_t heads[] = {SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
+    int64_t keys[4]{};
+    LowProbe::Entry entries[3]{};
+
+    ASSERT_EQ(probe.Link(heads, 3, keys, entries, 0, 9, 3, 22, 4),
+              Result::kNew);
+    ASSERT_EQ(probe.Link(heads, 3, keys, entries, 1, 11, 3, 22, 4),
+              Result::kExisting);
+    ASSERT_EQ(probe.Link(heads, 3, keys, entries, 2, 12, 3, 23, 4),
+              Result::kOverflow);
+
+    EXPECT_EQ(heads[0], SIZE_MAX);
+    EXPECT_EQ(heads[3], 1U);
+    EXPECT_EQ(entries[1].next, 0U);
+    EXPECT_EQ(entries[0].next, SIZE_MAX);
+    EXPECT_EQ(entries[2].row, 0U);
+    ASSERT_EQ(probe.Link(heads, 3, keys, entries, 2, 12, 3, 23), Result::kNew);
+    EXPECT_EQ(heads[0], 2U);
+    EXPECT_EQ(keys[0], 23);
+    EXPECT_EQ(entries[2].row, 12U);
+  }
+}
+
+TEST(JitTest, ByteProbeUsesLengthAndEmbeddedZeros) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  JitProbe probe({LowProbe::Layout::kBytes, 1});
+  ASSERT_TRUE(probe);
+  const size_t heads[] = {1, 2, SIZE_MAX, 0};
+  const LowProbe::Slice spans[] = {{3, 3}, {6, 0}, {0, 0}, {0, 3}};
+  const char arena[] = "a\0ba\0c";
+
+  EXPECT_EQ(probe.ByteBucket(heads, 3, 3, spans, arena, {arena + 3, 3}), 0U);
+  EXPECT_EQ(probe.ByteBucket(heads, 3, 3, spans, arena, {}), 1U);
+  EXPECT_EQ(probe.ByteBucket(heads, 3, 3, spans, arena, "a"), 2U);
 }
 
 TEST(JitTest, BranchlessCachePreservesReferencedColumnsAcrossColumnOffsets) {
@@ -1450,6 +1592,43 @@ TEST(JitTest, StageFilterAggregateMergeDetectsIntermediateSumOverflow) {
   EXPECT_EQ(n0_state[0].overflow, 1);
 }
 
+TEST(JitTest, LowProgramMergesNullabilityAndMasksInactiveOverflow) {
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  BytecodeProgram program;
+  program.SetResultType(ValueType::kInt64);
+  using enum BytecodeOp;
+  program.AddInstruction({.opcode = kLoadColumn, .operand = 0});
+  program.AddInstruction({.opcode = kJumpIfNotNull, .jump_target = 4});
+  program.AddInstruction({.opcode = kPop, .operand = 0});
+  program.AddInstruction({.opcode = kLoadColumn, .operand = 1});
+  program.AddInstruction({.opcode = kAbs});
+  auto jit = JitBranchlessProgram::Compile(program, schema);
+  if (!JitInt64Kernels::CompileFilter(BinaryOperation::kEquals)) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+  ASSERT_TRUE(jit);
+  const std::array<int64_t, 3> x{7, 0, 0};
+  const std::array<int64_t, 3> y{std::numeric_limits<int64_t>::min(), -9, 0};
+  std::array<uint8_t, 3> xn{0, 1, 1};
+  const std::array<uint8_t, 3> yn{0, 0, 1};
+  const std::array<JitColumnInput, 2> cols{
+      {{.values = x.data(), .nulls = xn.data(), .has_nulls = true},
+       {.values = y.data(), .nulls = yn.data(), .has_nulls = true}}};
+  std::array<int64_t, 3> values{};
+  std::array<uint8_t, 3> nulls{};
+  bool any = false;
+
+  ASSERT_TRUE(jit->Evaluate(cols, 3, values.data(), nulls.data(), &any));
+
+  EXPECT_EQ(values[0], 7);
+  EXPECT_EQ(values[1], 9);
+  EXPECT_TRUE(any);
+  EXPECT_EQ(nulls, (std::array<uint8_t, 3>{0, 0, 1}));
+  xn[0] = 1;
+  EXPECT_FALSE(jit->Evaluate(cols, 3, values.data(), nulls.data(), &any));
+}
+
 TEST(JitTest, CacheKeyDistinguishesJumpStrictBoolOperand) {
   const Schema schema(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
@@ -1564,6 +1743,33 @@ TEST(JitTest, StageFilterProjectReturnsSelectedInputIndices) {
   EXPECT_EQ(sel_idx[1], 3U);
 }
 
+TEST(JitTest, RejectedVariantFallsBackUntilRebound) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const Schema schema("pressure", {Column("a", ValueType::kInt64)});
+  const auto expr =
+      BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kMultiply,
+                          ConstantValueExp(Value(int64_t{13})));
+  auto prog = JitBranchlessProgram::TryCompile(expr, schema);
+  ASSERT_TRUE(prog.has_value());
+  auto& budget = ProcessMemoryBudget::Global();
+  const auto saved = budget.ColumnarPoolLimit();
+  const ScopeExit restore([&] { budget.SetColumnarPoolLimitForTest(saved); });
+  int64_t input = 4, output = 0;
+  uint8_t null = 0;
+  bool any_null = false;
+  const std::array<JitColumnInput, 1> cols{{{.values = &input}}};
+
+  budget.SetColumnarPoolLimitForTest(1);
+  EXPECT_FALSE(prog->Evaluate(cols, 1, &output, &null, &any_null));
+  budget.SetColumnarPoolLimitForTest(saved);
+  EXPECT_FALSE(prog->Evaluate(cols, 1, &output, &null, &any_null));
+  auto rebound = JitBranchlessProgram::TryCompile(expr, schema);
+
+  ASSERT_TRUE(rebound.has_value());
+  ASSERT_TRUE(rebound->Evaluate(cols, 1, &output, &null, &any_null));
+  EXPECT_EQ(output, 52);
+}
+
 TEST(JitTest, BranchlessProgramCompilesVariantsOnDemand) {
   const Schema schema("lazy_var", {Column("a", ValueType::kInt64),
                                    Column("b", ValueType::kInt64)});
@@ -1658,6 +1864,16 @@ TEST(JitTest, SharedLlvmSingleflightParallelCompileAndBudgetReclaim) {
   const size_t reclaimed =
       jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
 
+  if (!JitInt64Kernels::Available()) {
+    EXPECT_EQ(before_reclaim_bytes, 0U);
+    EXPECT_EQ(reclaimed, 0U);
+    for (size_t wid = 0; wid < kWorkers; ++wid) {
+      EXPECT_FALSE(held_progs[wid]);
+      EXPECT_EQ(shared_out[wid], 0);
+      EXPECT_EQ(distinct_out[wid], 0);
+    }
+    return;
+  }
   for (size_t wid = 0; wid < kWorkers; ++wid) {
     EXPECT_EQ(shared_out[wid], static_cast<int64_t>(((wid + 1) * 19) + 5));
     auto expected_distinct = static_cast<int64_t>(wid + 1);
@@ -2004,6 +2220,189 @@ TEST(JitTest, ExtractDatePartAndDictVarcharCaseMatchAst) {
   EXPECT_DOUBLE_EQ(case_out.ValueAt(3).AsDouble(), 0.0);
 }
 
+TEST(JitTest, HashProbeWrapsAndResolvesNullAndKeyCollisions) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const JitProbe direct({LowProbe::Layout::kInline, 1});
+  const JitProbe indirect({LowProbe::Layout::kGroupId, 2});
+  ASSERT_TRUE(direct);
+  ASSERT_TRUE(indirect);
+  const uint64_t heads[] = {1, UINT64_MAX, UINT64_MAX, 0};
+  const int64_t keys[] = {22, 0, 0, 11};
+  const int64_t hit = 22, miss = 33;
+  const uint32_t ids[] = {1, 2, UINT32_MAX, 0};
+  const int64_t tuples[] = {0, 1, 0, 3, 0, 3};
+  const uint64_t hashes[] = {3, 3, 3};
+  uint16_t nulls[] = {1, 0, 1};
+
+  EXPECT_EQ(direct.Bucket(heads, 3, 3, keys, &hit), 0U);
+  EXPECT_EQ(direct.Bucket(heads, 3, 3, keys, &miss), 1U);
+  EXPECT_EQ(indirect.Bucket(ids, 3, 3, tuples, tuples + 4, hashes, nulls, 1),
+            1U);
+  nulls[2] = 0;
+  EXPECT_EQ(indirect.Bucket(ids, 3, 3, tuples, tuples + 4, hashes, nulls, 1),
+            2U);
+}
+
+TEST(JitTest, CounterOverflowLeavesAllStateUntouched) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const JitGroupAggSpec specs[] = {{.kind = JitStageAggKind::kCountStar},
+                                   {.kind = JitStageAggKind::kCountStar}};
+  auto kernel = JitGroupAggKernel::Compile(specs);
+  ASSERT_TRUE(kernel);
+  const uint32_t group = 0;
+  JitGroupAggSlot slots[2] = {{.count = 15}, {.count = INT64_MAX}};
+  uint8_t tags[2]{};
+
+  auto done = kernel->Execute(&group, 1, nullptr, nullptr, slots, tags);
+
+  EXPECT_EQ(done, 0U);
+  EXPECT_EQ(slots[0].count, 15);
+  EXPECT_EQ(slots[1].count, INT64_MAX);
+}
+
+TEST(JitTest, GroupStateGathersWithOffsetAndCommitsOnlySuccessfulRows) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const JitGroupAggSpec specs[] = {{.kind = JitStageAggKind::kCountStar},
+                                   {.kind = JitStageAggKind::kSumInt64,
+                                    .meta_kind_byte = 1,
+                                    .nullable = true}};
+  const auto kernel = JitGroupAggKernel::Compile(specs);
+  ASSERT_TRUE(kernel);
+  int64_t data[66] = {};
+  data[63] = data[65] = std::numeric_limits<int64_t>::max();
+  data[64] = 7;
+  const uint64_t bits[] = {uint64_t{1} << 63, 0};
+  const uint32_t mapping[] = {65, 63, 64, 64, 65}, gids[] = {0, 0, 0, 0};
+  const int64_t* values[] = {nullptr, data};
+  const uint64_t* nulls[] = {nullptr, bits};
+  JitGroupAggSlot slots[2]{};
+  uint8_t tags[2]{};
+
+  auto done = kernel->Execute(gids, 4, values, nulls, slots, tags, mapping, 1);
+
+  EXPECT_EQ(done, 3U);
+  EXPECT_EQ(slots[0].count, 3);
+  EXPECT_EQ(slots[1].count, 2);
+  EXPECT_EQ(slots[1].value, 14);
+}
+
+TEST(JitTest, ExactStateMatchesSerializedScalarDigitsAcrossWindows) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const JitGroupAggSpec spec{.kind = JitStageAggKind::kSumDouble,
+                             .meta_kind_byte = 5,
+                             .nullable = true};
+  const auto kernel = JitGroupAggKernel::Compile(std::span(&spec, 1));
+  ASSERT_TRUE(kernel);
+  constexpr size_t size = 8192;
+  std::array<int64_t, size> data;
+  std::array<uint32_t, size> groups, mapping;
+  std::array<uint64_t, size / 64> nulls{};
+  for (size_t i = 0; i < size; ++i) {
+    groups[i] = i % 3;
+    mapping[i] = static_cast<uint32_t>(size - 1 - i);
+    const int e = i % 3 == 0 ? static_cast<int>(i % 2046) - 1022
+                             : static_cast<int>(i % 32) - 30;
+    data[i] = std::bit_cast<int64_t>(
+        std::ldexp((i & 1) ? -0x1.fffffffffffffp0 : 1.25, e));
+    if (i % 13 == 2) nulls[i / 64] |= uint64_t{1} << (i % 64);
+  }
+  data[3] = std::bit_cast<int64_t>(-0.0);
+  data[6] = std::bit_cast<int64_t>(std::numeric_limits<double>::denorm_min());
+  data[9] = std::bit_cast<int64_t>(std::numeric_limits<double>::infinity());
+  std::array<ExactF64Sum, 3> reference, actual;
+  std::array<JitGroupAggSlot, 3> slots{};
+  std::array<uint8_t, 3> tags{};
+  for (size_t i = 0; i < 3; ++i)
+    slots[i].value = reinterpret_cast<intptr_t>(&actual[i]);
+  for (size_t i = 0; i < size; ++i) {
+    const size_t r = mapping[i];
+    if (!(nulls[r / 64] & (uint64_t{1} << (r % 64))))
+      reference[groups[i]].Add(std::bit_cast<double>(data[r]));
+  }
+  const int64_t* values[] = {data.data()};
+  const uint64_t* validity[] = {nulls.data()};
+
+  ASSERT_EQ(kernel->Execute(groups.data(), size, values, validity, slots.data(),
+                            tags.data(), mapping.data()),
+            size);
+
+  for (size_t i = 0; i < 3; ++i) {
+    std::string a, b;
+    reference[i].Append(&a);
+    actual[i].Append(&b);
+    EXPECT_EQ(a, b) << i;
+  }
+}
+
+TEST(ExactF64SumTest, MergeIsIndependentOfOrderAndPreservesLowerBitsOnSpill) {
+  const double large = std::numeric_limits<double>::max();
+  const double tiny = std::numeric_limits<double>::denorm_min();
+  ExactF64Sum lhs, rhs;
+  lhs.Add(large);
+  lhs.Add(large);
+  lhs.Add(tiny);
+  rhs.Add(-large);
+  rhs.Add(-large);
+  std::string frame;
+  rhs.Append(&frame);
+  std::string_view encoded(frame);
+  ExactF64Sum restored;
+
+  ASSERT_TRUE(restored.Read(&encoded));
+  EXPECT_TRUE(encoded.empty());
+  restored.Merge(lhs);
+  lhs.Merge(rhs);
+
+  EXPECT_EQ(lhs.Round(), tiny);
+  EXPECT_EQ(restored.Round(), tiny);
+  for (size_t len = 0; len < frame.size(); ++len) {
+    std::string_view truncated(frame.data(), len);
+    EXPECT_FALSE(restored.Read(&truncated));
+  }
+}
+
+TEST(ExactF64SumTest, SignedCarriesCrossEveryShiftAndMergeBoundary) {
+  const double tiny = std::numeric_limits<double>::denorm_min();
+  ASSERT_TRUE(ExactF64Sum::TryAddBits(nullptr, 0, 0));
+  for (int shift = 0; shift < 32; ++shift) {
+    // Exponent 2 is aligned to a digit. Use every fraction bit.
+    const double v = std::ldexp(0x1.fffffffffffffp0, shift + 2);
+    ExactF64Sum a, b;
+    for (int i = 0; i < 2047; ++i) {
+      a.Add(v);
+      b.Add(-v);
+    }
+    a.Add(tiny);
+    std::string encoded;
+    a.Append(&encoded);
+    std::string_view src(encoded);
+    ExactF64Sum merged;
+
+    ASSERT_TRUE(merged.Read(&src));
+    merged.Merge(b);
+
+    EXPECT_EQ(merged.Round(), tiny) << shift;
+    EXPECT_EQ(a.Round(), v * 2047) << shift;
+    EXPECT_EQ(b.Round(), -v * 2047) << shift;
+  }
+}
+
+TEST(ExactF64SumTest, RoundsTiesToEvenAndPreservesIeeeSpecialValues) {
+  ExactF64Sum sum, zero;
+  zero.Add(-0.0);
+  sum.Add(1);
+  sum.Add(0x1p-53);
+
+  EXPECT_TRUE(std::signbit(zero.Round()));
+  EXPECT_EQ(sum.Round(), 1.0);
+  sum.Add(0x1p-52);
+  EXPECT_EQ(sum.Round(), 1.0 + 0x1p-51);
+  sum.Add(std::numeric_limits<double>::infinity());
+  EXPECT_TRUE(std::isinf(sum.Round()));
+  sum.Add(-std::numeric_limits<double>::infinity());
+  EXPECT_TRUE(std::isnan(sum.Round()));
+}
+
 TEST(JitTest, GroupAggKernelFusesCountSumAvgMinMaxAndHandlesOverflow) {
   if (!JitInt64Kernels::Available()) {
     GTEST_SKIP() << "LLVM JIT unavailable";
@@ -2030,14 +2429,17 @@ TEST(JitTest, GroupAggKernelFusesCountSumAvgMinMaxAndHandlesOverflow) {
 
   const std::array<uint32_t, 4> gids = {0, 1, 0, 1};
   const std::array<int64_t, 4> i64_col = {10, 20, 30, 40};
-  const std::array<uint8_t, 4> i64_nulls = {0, 1, 0, 0};
+  const std::array<uint64_t, 1> i64_nulls = {2};
   const std::array<double, 4> dbl_col = {3.5, 1.25, 2.5, 4.75};
   const std::array<const int64_t*, 5> col_vals = {
       nullptr, i64_col.data(), i64_col.data(),
       reinterpret_cast<const int64_t*>(dbl_col.data()), i64_col.data()};
-  const std::array<const uint8_t*, 5> col_nulls = {nullptr, i64_nulls.data(),
-                                                   nullptr, nullptr, nullptr};
+  const std::array<const uint64_t*, 5> col_nulls = {nullptr, i64_nulls.data(),
+                                                    nullptr, nullptr, nullptr};
   std::array<JitGroupAggSlot, 10> slots{};
+  ExactF64Sum sums[3];
+  slots[2].value = reinterpret_cast<intptr_t>(&sums[0]);
+  slots[7].value = reinterpret_cast<intptr_t>(&sums[1]);
   std::array<uint8_t, 10> metas{};
 
   const size_t done =
@@ -2050,14 +2452,14 @@ TEST(JitTest, GroupAggKernelFusesCountSumAvgMinMaxAndHandlesOverflow) {
   EXPECT_EQ(slots[1].value, 40);
   EXPECT_EQ(metas[1], 1U);
   EXPECT_EQ(slots[2].count, 2);
-  EXPECT_DOUBLE_EQ(std::bit_cast<double>(slots[2].value), 40.0);
+  EXPECT_DOUBLE_EQ(sums[0].Round(), 40.0);
   EXPECT_DOUBLE_EQ(std::bit_cast<double>(slots[3].value), 2.5);
   EXPECT_EQ(slots[4].value, 30);
   // Group 1: rows 1 (null for agg1), 3
   EXPECT_EQ(slots[5].count, 2);
   EXPECT_EQ(slots[6].count, 1);
   EXPECT_EQ(slots[6].value, 40);
-  EXPECT_DOUBLE_EQ(std::bit_cast<double>(slots[7].value), 60.0);
+  EXPECT_DOUBLE_EQ(sums[1].Round(), 60.0);
   EXPECT_DOUBLE_EQ(std::bit_cast<double>(slots[8].value), 1.25);
   EXPECT_EQ(slots[9].value, 40);
 
@@ -2065,19 +2467,21 @@ TEST(JitTest, GroupAggKernelFusesCountSumAvgMinMaxAndHandlesOverflow) {
   const std::array<int64_t, 2> ovf_col = {std::numeric_limits<int64_t>::max(),
                                           1};
   const std::array<uint32_t, 2> ovf_gids = {0, 0};
-  const std::array<uint8_t, 2> no_nulls = {0, 0};
+  const std::array<uint64_t, 2> no_nulls = {0, 0};
   const std::array<double, 2> ok_dbl = {1.0, 2.0};
   const std::array<const int64_t*, 5> ovf_vals = {
       nullptr, ovf_col.data(), ovf_col.data(),
       reinterpret_cast<const int64_t*>(ok_dbl.data()), ovf_col.data()};
-  const std::array<const uint8_t*, 5> ovf_nulls = {nullptr, no_nulls.data(),
-                                                   nullptr, nullptr, nullptr};
+  const std::array<const uint64_t*, 5> ovf_nulls = {nullptr, no_nulls.data(),
+                                                    nullptr, nullptr, nullptr};
   std::array<JitGroupAggSlot, 5> ovf_slots{};
+  ovf_slots[2].value = reinterpret_cast<intptr_t>(&sums[2]);
   std::array<uint8_t, 5> ovf_metas{};
   const size_t ovf_done =
       kernel->Execute(ovf_gids.data(), 2, ovf_vals.data(), ovf_nulls.data(),
                       ovf_slots.data(), ovf_metas.data());
   EXPECT_EQ(ovf_done, 1U);
+  EXPECT_DOUBLE_EQ(sums[2].Round(), static_cast<double>(ovf_col[0]));
   EXPECT_EQ(ovf_slots[0].count, 1);
   EXPECT_EQ(ovf_slots[1].value, std::numeric_limits<int64_t>::max());
 }

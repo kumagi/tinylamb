@@ -277,8 +277,9 @@ TEST_F(RelationalRegressionTest, UnionAggregateArgumentsKeepPromotionAndOrder) {
     EXPECT_EQ(RelationalRun(*rs_, prefix + terms + " WHERE a<0) u"),
               RelationalRun(*rs_, prefix + terms + " WHERE a<0 LIMIT 1000) u"));
   }
+  // Exact cancellation leaves both unit terms in A plus 3+3+8 in B.
   EXPECT_EQ(RelationalRun(*rs_, "SELECT SUM(x*y) FROM (" + terms + ") u"),
-            std::vector<Row>{Row({Value(15.0)})});
+            std::vector<Row>{Row({Value(16.0)})});
   EXPECT_EQ(
       RelationalRun(*rs_,
                     "SELECT AVG(x*y) FROM (SELECT x,y FROM UnionArgumentA "

@@ -5,15 +5,19 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <ostream>
+#include <span>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -24,12 +28,20 @@
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/control_ir.hpp"
 #include "expression/data_chunk.hpp"
 #include "type/schema.hpp"
 
 namespace tinylamb {
 
 class EvaluationContext;
+class SpillableStore;
+struct HighCommand;
+struct HighInput;
+enum class StatementType : uint8_t;
+struct OocSharedCteState;
+using SharedCteStates = std::map<uint64_t, std::shared_ptr<OocSharedCteState>>;
+
 class SelectStatement;
 class TransactionContext;
 
@@ -47,17 +59,39 @@ struct PipelineExecutionMetrics {
   size_t effective_dop{1};
   size_t permitted_dop{1};
   uint64_t subquery_cache_hits{0};
+  size_t native_stages{0};
+  size_t interpreted_stages{0};
   OocTelemetrySnapshot ooc;
 };
 
 // Shared execution state for one compiled PipelineGraph execution.
+struct PipelineStage;
+class PipelineSink;
 class PipelineContext {
  public:
-  using SubqueryExecuteFn = std::function<StatusOr<relational_detail::Relation>(
-      TransactionContext&, const SelectStatement&,
-      const relational_detail::Scope*,
-      const std::unordered_map<std::string,
-                               std::shared_ptr<relational_detail::Relation>>&)>;
+  // Execution and dependency analysis share the lexical scope captured by
+  // the SQL binder. A CTE may shadow an outer column of the same name.
+  struct SubqueryExecuteFn {
+    using Ctes =
+        std::unordered_map<std::string,
+                           std::shared_ptr<relational_detail::Relation>>;
+    using Callback = std::function<StatusOr<relational_detail::Relation>(
+        TransactionContext&, const SelectStatement&,
+        const relational_detail::Scope*, const Ctes&)>;
+    Callback execute;
+    std::function<const Schema*(const SelectStatement&, const std::string&)>
+        inherited_schema;
+    SubqueryExecuteFn() = default;
+    template <class F>
+      requires(!std::same_as<std::remove_cvref_t<F>, SubqueryExecuteFn>)
+    SubqueryExecuteFn(F&& fn) : execute(std::forward<F>(fn)) {}
+    explicit operator bool() const noexcept {
+      return static_cast<bool>(execute);
+    }
+    StatusOr<relational_detail::Relation> operator()(
+        TransactionContext&, const SelectStatement&,
+        const relational_detail::Scope*, const Ctes&) const;
+  };
 
   PipelineContext(TransactionContext* txn_in, QueryMemoryGrant grant_in,
                   size_t dop_in = 1, SpillStoreOptions spill_options = {});
@@ -69,6 +103,18 @@ class PipelineContext {
   PipelineContext& operator=(PipelineContext&&) = delete;
 
   [[nodiscard]] size_t OperatorBudgetBytes(size_t b_min = 0) const noexcept;
+  // Divide a stage's authorized share once. The minimum covers staging
+  // buffers only, actual reservations still go through the query grant.
+  [[nodiscard]] static size_t WorkerBudgetBytes(size_t stage_budget,
+                                                size_t workers) noexcept {
+    return workers <= 1
+               ? stage_budget
+               : std::max<size_t>(size_t{16} << 10, stage_budget / workers);
+  }
+  // Published before dispatch. No stage mutates the wave while workers run.
+  void BeginWave(std::span<const PipelineStage> stages) noexcept;
+  [[nodiscard]] Status Reclaim(PipelineSink& sink,
+                               std::optional<size_t> worker = {});
   [[nodiscard]] Status CheckCancelled() const noexcept;
   [[nodiscard]] PipelineExecutionMetrics Snapshot() const noexcept;
 
@@ -77,11 +123,24 @@ class PipelineContext {
   TransactionContext* txn{nullptr};
   size_t effective_dop{1};
   size_t permitted_dop{1};
+  size_t native_stages{0};
+  size_t interpreted_stages{0};
   std::atomic<uint64_t> legacy_source_ns{0};
   std::atomic<uint64_t> subquery_cache_hits{0};
   // Optional subquery/CTE executor injected by upper layers (e.g. SqlEngine).
   SubqueryExecuteFn subquery_executor;
+  // Only valid during the owning graph's execution.
+  std::function<Status(size_t)> publish_stage;
   QueryMemoryGrant grant;
+
+ private:
+  size_t wave_share_{0};
+  size_t wave_floor_{0};
+
+ public:
+  SharedCteStates shared_cte_states;
+  static std::shared_ptr<OocSharedCteState> InheritedCte(
+      TransactionContext& txn, uint64_t identity);
 };
 
 // Pull-based chunk producer starting a pipeline.
@@ -106,6 +165,13 @@ class PipelineSource {
   [[nodiscard]] virtual StatusOr<bool> NextBatch(
       PipelineContext* ctx, DataChunk* out,
       size_t max_rows = kDefaultVectorSize) = 0;
+
+  // Called during lowering, before Open. On acceptance all output batches,
+  // including spill replay, expose exactly these input slots in this order.
+  virtual bool BindOutputColumns(const std::vector<size_t>& /*slots*/,
+                                 size_t /*input_width*/) {
+    return false;
+  }
 
   virtual bool AttachRuntimeFilter(
       const std::shared_ptr<const RuntimeFilterGroup>& /*group*/,
@@ -189,6 +255,12 @@ class PipelineOperator {
     *passed_through = false;
     return Process(ctx, input, output, exhausted);
   }
+  // Only the chain holding an exclusive worker batch can donate storage.
+  [[nodiscard]] virtual Status ProcessOwned(PipelineContext* ctx,
+                                            DataChunk* input, DataChunk* output,
+                                            bool* exhausted, bool* passed) {
+    return ProcessPassThrough(ctx, *input, output, exhausted, passed);
+  }
   [[nodiscard]] virtual bool SupportsSelectionInput() const noexcept {
     return false;
   }
@@ -259,6 +331,11 @@ class PipelineSink {
   TryConsumeExactRowCount(PipelineContext* /*ctx*/, uint64_t /*row_count*/) {
     return std::shared_ptr<PipelineSource>{};
   }
+  // Preferred residency is a hint for admission. The coordinator can grant
+  // less, and consumers still account and spill against the actual grant.
+  [[nodiscard]] virtual size_t PreferredGrantBytes(size_t /*workers*/) const {
+    return 0;
+  }
   [[nodiscard]] virtual size_t MinWorkerBudgetBytes() const noexcept {
     return size_t{64} << 10;
   }
@@ -281,6 +358,8 @@ class DeferredPipelineSource final : public PipelineSource {
   void Bind(std::shared_ptr<PipelineSource> bound) {
     bound_ = std::move(bound);
   }
+  void DeferUntilOpen() noexcept { on_demand_ = true; }
+  [[nodiscard]] bool OnDemand() const noexcept { return on_demand_; }
   void SetUpstreamStageId(size_t stage_id) noexcept {
     upstream_stage_id_ = stage_id;
   }
@@ -332,6 +411,7 @@ class DeferredPipelineSource final : public PipelineSource {
   [[nodiscard]] Status RequireBound(const char* action) const;
 
   std::string label_;
+  bool on_demand_{};
   std::optional<size_t> upstream_stage_id_;
   std::shared_ptr<PipelineSource> bound_;
 };
@@ -425,6 +505,13 @@ class LegacySource final : public PipelineSource {
   std::string label_;
 };
 
+// All operator chains, including those nested in a probe, use this ownership
+// boundary. Only a consumer that needs dense rows asks for materialization.
+[[nodiscard]] Status ApplyOperatorChain(
+    PipelineContext* ctx,
+    std::span<const std::shared_ptr<PipelineOperator>> ops, DataChunk* chunk,
+    DataChunk* scratch, bool* exhausted, bool materialize_selection = true);
+
 struct PipelineStage {
   size_t id{0};
   std::string name;
@@ -433,10 +520,47 @@ struct PipelineStage {
   std::shared_ptr<PipelineSink> sink;
   std::shared_ptr<DeferredPipelineSource> output_binding;
   std::optional<uint64_t> estimated_input_rows{std::nullopt};
-  bool independent_build{false};
+  // Number of preceding stages that must have published before this task
+  // can start. Unspecified dependencies make a serial boundary.
+  std::optional<size_t> ready_after{};
+};
+
+struct LoweredStream {
+  std::shared_ptr<PipelineSource> source;
+  std::vector<std::shared_ptr<PipelineOperator>> operators;
+  Schema schema;
+
+  // Dynamic runtime-filter tracing back to each leaf scan's physical columns.
+  struct LeafRef {
+    std::shared_ptr<PipelineSource> leaf_source;
+    Schema leaf_schema;
+  };
+  struct ScanOrigin {
+    std::vector<LeafRef> leaves;
+    std::vector<size_t> output_to_leaf_idx;
+    std::vector<ColumnName> output_to_leaf_col;
+  };
+  std::optional<ScanOrigin> scan_origin;
 };
 
 struct PipelineGraph {
+  [[nodiscard]] Status Verify() const;
+  [[nodiscard]] size_t WaveEnd(size_t begin) const;
+  void RequirePublication(size_t writer, const PipelineSource* reader);
+
+  // A synchronous command has one transaction-bound effect, no morsels.
+  using CommandHandler = std::function<StatusOr<Executor>(StatementType)>;
+  [[nodiscard]] static StatusOr<Executor> ExecuteCommand(
+      const HighCommand& command, TransactionContext& ctx,
+      const CommandHandler& handler);
+
+  // Bind a live edge before constructing the consumer. physical_to_logical
+  // describes the stream on entry and the consumer's input on return.
+  [[nodiscard]] Status BindInputColumns(
+      const HighInput& input, LoweredStream& stream,
+      std::vector<size_t>& physical_to_logical, bool projects_input,
+      bool fixed_scan_slots);
+
   // Stages sorted in topological execution order; the final stage feeds root
   // `PipelineExecutor::NextBatch()` (either directly from its streaming
   // source+operators or via its `sink->Finalize()` source).
@@ -444,17 +568,15 @@ struct PipelineGraph {
   Schema output_schema;
   // Optional lazy plan dump text rendered in Explain().
   std::string plan_explain_text;
+  std::string column_flow;
   std::function<std::string()> plan_explain_producer;
   size_t estimated_grant_bytes{0};
   size_t min_grant_bytes{0};
   size_t requested_dop{1};
   bool capture_explain{true};
-  std::function<StatusOr<std::shared_ptr<PipelineSource>>(PipelineContext&)>
-      try_fused_root{};
   PipelineContext::SubqueryExecuteFn subquery_executor{};
-  // Lowering-time deduplication map from shared CTE PlanBase* to
-  // OocSharedCteState. Cleared before execution starts.
-  std::unordered_map<const void*, std::shared_ptr<void>> shared_cte_states;
+  // Moved to the statement context when execution begins.
+  SharedCteStates shared_cte_states;
 };
 
 // Preferred grant clamped to [256 KiB, max(256 KiB, per-query ceiling)].
@@ -503,9 +625,8 @@ class PipelineExecutor final : public ExecutorBase {
   friend class DeferredPipelineSource;
   [[nodiscard]] Status Initialize();
   [[nodiscard]] Status ExecuteBlockingStage(PipelineStage* stage);
-  [[nodiscard]] Status ApplyOperators(
-      const std::vector<std::shared_ptr<PipelineOperator>>& ops,
-      DataChunk* chunk, bool* exhausted);
+  std::optional<LowControl> root_code_;
+  void ReleaseExecutionState() noexcept;
   void EnsureStageDescriptions() const;
   void RenderStageTree(size_t stage_idx, std::ostream& out, int indent,
                        bool is_dump) const;
@@ -524,9 +645,8 @@ class PipelineExecutor final : public ExecutorBase {
   size_t root_parallel_dop_{1};
   std::vector<std::vector<std::shared_ptr<PipelineOperator>>> root_worker_ops_;
   std::vector<uint8_t> root_worker_eof_;
-  std::vector<DataChunk> root_prefetch_chunks_;
+  std::vector<std::unique_ptr<SpillableStore>> root_outputs_;
   size_t root_prefetch_idx_{0};
-  size_t root_prefetch_row_{0};
   bool initialized_{false};
   bool root_exhausted_{false};
   bool grant_released_{false};

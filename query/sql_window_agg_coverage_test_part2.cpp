@@ -339,9 +339,6 @@ TEST_F(AggSmallCov, SingleSumUsesCheckedTypedFoldPath) {
   const auto rows = TryRunSql(engine_.get(), context_.get(), sql);
   ASSERT_TRUE(rows.HasValue()) << rows.GetStatus().GetMessage();
   EXPECT_EQ(rows.Value()[0][0], Value(int64_t{2080}));
-  // A lone SUM over a scanned column folds through OocFusedFilterAggSink
-  // (fused-jit / fused-columnar) on the unified OOC pipeline, which is what
-  // makes the overflow below safe.
   const auto dump = DumpSql(engine_.get(), context_.get(), sql);
   if (!dump.has_value()) {
     FAIL() << "executor dump unavailable";
@@ -349,10 +346,7 @@ TEST_F(AggSmallCov, SingleSumUsesCheckedTypedFoldPath) {
   }
   EXPECT_NE(dump->find("Aggregate strategy=scalar"), std::string::npos)
       << *dump;
-  EXPECT_TRUE(dump->find("FusedFilterAgg (jit_batches=") != std::string::npos ||
-              dump->find("GroupAgg (groups=1, input_rows=66)") !=
-                  std::string::npos)
-      << *dump;
+  EXPECT_NE(dump->find("groups=1, input_rows=66"), std::string::npos) << *dump;
   EXPECT_NE(dump->find("legacy_source_ms=0"), std::string::npos) << *dump;
   const auto overflow =
       TryRunSql(engine_.get(), context_.get(),
@@ -695,7 +689,7 @@ TEST_F(AggBigCov, ParallelScanAppliesSimpleAndResidualFilters) {
     return;
   }
   EXPECT_NE(dump->find("ParallelScan: big ("), std::string::npos) << *dump;
-  EXPECT_NE(dump->find("FusedFilterProject"), std::string::npos) << *dump;
+  EXPECT_NE(dump->find("Projection"), std::string::npos) << *dump;
   EXPECT_NE(dump->find("Aggregate input_rows=10000 groups=1"),
             std::string::npos)
       << *dump;

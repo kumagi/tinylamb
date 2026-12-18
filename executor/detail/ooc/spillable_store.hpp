@@ -51,6 +51,9 @@ class SpillableStore {
   [[nodiscard]] StatusOr<bool> NextChunk(DataChunk* chunk_out);
   [[nodiscard]] StatusOr<bool> NextChunkView(const DataChunk** chunk_out,
                                              DataChunk* spill_scratch);
+  // Single-consumer cursor. Releases each batch as it is delivered and
+  // resets the store after the last row. Cannot mix with rewindable reads.
+  [[nodiscard]] Status DrainBatch(DataChunk* out, size_t max_rows);
   void Reset() noexcept;
 
   [[nodiscard]] bool Spilled() const noexcept { return spilled_; }
@@ -108,6 +111,9 @@ class SpillableStore {
   // Sequential read cursor state:
   std::unique_ptr<SpillSegmentReader> reader_;
   size_t mem_cursor_idx_{0};
+  bool draining_{false};
+  size_t drain_offset_{0};
+  [[nodiscard]] StatusOr<bool> ReadNextChunk(DataChunk* chunk_out);
 };
 
 }  // namespace tinylamb

@@ -14,7 +14,7 @@ LLVM-IR → ORC JIT（第 1 段）／ Low のインタプリタ（試験用）�
 ```
 
 - **速く作れること**: Umbra IR と同じく、命令を密な配列に置き、追加するときに畳み込む。最適化は High で済ませ、Low では DCE だけを行う。
-- **ベクタとビット操作を明示すること**: 今の JIT（`expression/jit.cpp`、`expression/pax_jit.cpp`）は主にスカラーの IR を出して LLVM の自動ベクタ化に頼っている。Low では、SIMD・マスク・ビット詰めの展開・圧縮（compress）・プリフェッチを命令として持ち、LLVM の最適化に頼らずに狙ったコードを出す。
+- **ベクタとビット操作を明示すること**: 調査時点の JIT（`expression/jit.cpp`、旧版の `pax_jit.cpp`（`1b170998`））は主にスカラーの IR を出して LLVM の自動ベクタ化に頼っている。Low では、SIMD・マスク・ビット詰めの展開・圧縮（compress）・プリフェッチを命令として持ち、LLVM の最適化に頼らずに狙ったコードを出す。
 - **x86-64 と AArch64 の両方**: 命令は ISA に依存しない形で定め、ISA ごとの選択はバックエンドで行う（Umbra が後から苦労した点を先回りする。[10 §2.3](10-background-survey.md)）。
 - **LLVM の版の違いを 1 か所に閉じ込める**: Linux（LLVM 18）と macOS（LLVM 23）の違いは、Low → LLVM-IR の変換層だけが知る。
 - **例外を使わない**: エラーは Status を返して関数を抜ける出口として表す。

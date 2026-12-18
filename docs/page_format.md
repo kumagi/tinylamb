@@ -6,6 +6,11 @@
 partitioned across 64 cache-line-aligned block-table shards indexed by
 `SplitMix64(pid) & 63` under ascending shard lock order; see [lock order](lock_order.md)).
 
+Catalog rows use the [column encoding](value_storage.md). ARRAY and STRUCT
+require the version marker in attribute bit 7. Bit 6 indicates a recursively
+encoded child list. Unversioned nested columns fail catalog decoding.
+This version applies to the column payload only.
+
 ## `PageType` (`page/page_type.hpp`)
 
 - **`PageType::kUnknown` (0)** — uninitialized placeholder.

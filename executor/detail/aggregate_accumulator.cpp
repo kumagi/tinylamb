@@ -19,6 +19,7 @@
 
 #include "common/digest.hpp"
 #include "common/hash.hpp"
+#include "common/memory_budget.hpp"
 #include "common/platform/endian.hpp"
 #include "common/platform/extended_float.hpp"
 #include "common/platform/int128_conversion.hpp"
@@ -320,22 +321,22 @@ Numeric128 AsNumericTotal(const Acc& a) {
 }
 void FlushNumericToDouble(Acc& a) {
   if (a.total_is_numeric) {
-    a.total += a.numeric_total.ToDouble();
+    a.Floating().Add(a.numeric_total.ToDouble());
     a.numeric_total = Numeric128::Zero(0);
     a.total_is_numeric = false;
   }
 }
 double SumAsDouble(const Acc& a) {
-  return a.total_is_numeric
-             ? a.numeric_total.ToDouble()
-             : a.total + (a.sum_is_uint64 ? static_cast<double>(a.uint_total)
-                                          : static_cast<double>(a.int_total));
+  if (a.total_is_numeric) return a.numeric_total.ToDouble();
+  const double integer = a.sum_is_uint64 ? static_cast<double>(a.uint_total)
+                                         : static_cast<double>(a.int_total);
+  return a.total ? a.total->RoundWith(integer) : integer;
 }
 Status ApplySumAvg(Acc& a, bool is_avg, const Value& v) {
   if (v.type == kNumeric) {
     const Numeric128& nv = v.value.numeric_value;
     if (a.total_is_double || (is_avg && a.count > 0 && !a.total_is_numeric)) {
-      a.total += nv.ToDouble();
+      a.Floating().Add(nv.ToDouble());
       a.total_is_double = a.total_is_double || is_avg;
     } else if (!a.total_is_numeric && (is_avg || a.count == 0)) {
       SetNumericTotal(a, nv);
@@ -347,7 +348,7 @@ Status ApplySumAvg(Acc& a, bool is_avg, const Value& v) {
     a.sum_saw_infinite_input_ = a.sum_saw_infinite_input_ ||
                                 (!is_avg && std::isinf(v.value.double_value));
     FlushNumericToDouble(a);
-    a.total += v.value.double_value;
+    a.Floating().Add(v.value.double_value);
     a.total_is_double = true;
   } else if (OneOf(v.type, kInt64, kDate)) {
     const int64_t iv = v.value.int_value;
@@ -359,7 +360,7 @@ Status ApplySumAvg(Acc& a, bool is_avg, const Value& v) {
       ASSIGN_OR_RETURN(Numeric128, u, Numeric128::Add(a.numeric_total, in));
       a.numeric_total = u;
     } else if (is_avg) {
-      a.total += uns ? static_cast<double>(uv) : static_cast<double>(iv);
+      a.Floating().Add(uns ? static_cast<double>(uv) : static_cast<double>(iv));
     } else {
       RETURN_IF_FAIL(AddCheckedSum(a, uns, iv, uv));
     }
@@ -377,7 +378,11 @@ Status MergeSumAvg(Acc& a, const Acc& b, bool is_avg) {
                                     (!b.total_is_numeric && b.count > 0)));
     if (to_dbl) {
       FlushNumericToDouble(a);
-      a.total += SumAsDouble(b);
+      if (b.total) a.Floating().Merge(*b.total);
+      if (b.total_is_numeric || b.sum_is_uint64 || b.int_total)
+        a.Floating().Add(b.total_is_numeric ? b.numeric_total.ToDouble()
+                         : b.sum_is_uint64  ? static_cast<double>(b.uint_total)
+                                            : static_cast<double>(b.int_total));
       a.total_is_double = true;
       a.sum_saw_infinite_input_ =
           a.sum_saw_infinite_input_ || (!is_avg && b.sum_saw_infinite_input_);
@@ -396,7 +401,7 @@ Status MergeSumAvg(Acc& a, const Acc& b, bool is_avg) {
       a.sum_saw_infinite_input_ =
           a.sum_saw_infinite_input_ || b.sum_saw_infinite_input_;
     }
-    a.total += b.total;
+    if (b.total) a.Floating().Merge(*b.total);
   }
   a.count += b.count;
   return Ok();
@@ -716,7 +721,7 @@ StatusOr<Value> FinishColdState(auto& cold, AT type, int64_t n) {
     VV elems;
     elems.reserve(cold.ew_.size());
     for (const auto& l : cold.ew_) {
-      const double s = l.double_sum + static_cast<double>(l.int_sum);
+      const double s = l.double_sum.RoundWith(static_cast<double>(l.int_sum));
       elems.push_back(l.count == 0   ? Value()
                       : is_avg       ? Value(s / static_cast<double>(l.count))
                       : l.saw_double ? Value(s)
@@ -855,7 +860,7 @@ struct Acc::ColdState {
   };
   struct EwLane {
     int64_t int_sum = 0, count = 0;
-    double double_sum = 0.0;
+    ExactF64Sum double_sum;
     bool saw_double = false;
   };
 
@@ -869,6 +874,7 @@ struct Acc::ColdState {
   std::unique_ptr<std::vector<AggregateInput>> buffer_;
   VV array_values_, percentile_originals_;
   std::vector<double> percentile_values_;
+  ProcessMemoryCharge lane_charge;
   std::vector<EwLane> ew_;
   std::vector<TopEntry> top_;
   std::vector<std::pair<Value, int64_t>> mode_entries_;
@@ -1049,6 +1055,9 @@ Status Acc::TryElementwiseApply(const Value& arr) {
   }
   const auto& elems = arr.ArrayElements();
   if (elems.size() > cold.ew_.size()) {
+    if (!cold.lane_charge.TryAdd((elems.size() - cold.ew_.size()) *
+                                 sizeof(ColdState::EwLane)))
+      return Status::kMemoryLimitExceeded;
     cold.ew_.resize(elems.size());
   }
   for (size_t i = 0; i < elems.size(); ++i) {
@@ -1059,14 +1068,14 @@ Status Acc::TryElementwiseApply(const Value& arr) {
     ColdState::EwLane& lane = cold.ew_[i];
     if (elem.type == kDouble) {
       lane.saw_double = true;
-      lane.double_sum += elem.value.double_value;
+      lane.double_sum.Add(elem.value.double_value);
     } else if (OneOf(elem.type, kInt64, kDate)) {
       int64_t next = 0;
       if (__builtin_add_overflow(lane.int_sum, elem.value.int_value, &next)) {
         if (is_sum && !lane.saw_double) {
           return OverflowErr("integer overflow in ELEMENTWISE_SUM");
         }
-        lane.double_sum += static_cast<double>(elem.value.int_value);
+        lane.double_sum.Add(static_cast<double>(elem.value.int_value));
       } else {
         lane.int_sum = next;
       }
@@ -1585,7 +1594,9 @@ Status Acc::SerializePartialState(std::string* dst) const {
     const auto flags = static_cast<uint8_t>(
         (sum_is_uint64 ? 1U : 0U) | (total_is_double ? 2U : 0U) |
         (sum_saw_infinite_input_ ? 4U : 0U) | (total_is_numeric ? 8U : 0U));
-    AppendPods(dst, count, int_total, uint_total, total, flags);
+    AppendPods(dst, count, int_total, uint_total,
+               static_cast<uint8_t>(flags | (total ? 16U : 0U)));
+    if (total) total->Append(dst);
     if (total_is_numeric) {
       AppendPods(dst, numeric_total.RawHi(), numeric_total.RawLo(),
                  numeric_total.Scale());
@@ -1641,8 +1652,10 @@ Status Acc::MergeSerializedPartialState(SV* src, const Shape& shape) {
   if (OneOf(core_type_, kSum, kAvg)) {
     Acc tmp(expression, shape);
     uint8_t flags = 0;
-    RETURN_IF_FAIL(ReadPods(src, &tmp.count, &tmp.int_total, &tmp.uint_total,
-                            &tmp.total, &flags));
+    RETURN_IF_FAIL(
+        ReadPods(src, &tmp.count, &tmp.int_total, &tmp.uint_total, &flags));
+    if (flags >= 32 || ((flags & 16U) && !tmp.Floating().Read(src)))
+      return Status::kCorrupt;
     tmp.sum_is_uint64 = (flags & 1U) != 0U;
     tmp.total_is_double = (flags & 2U) != 0U;
     tmp.sum_saw_infinite_input_ = (flags & 4U) != 0U;
@@ -1759,7 +1772,7 @@ StatusOr<Value> Acc::TryFinish() {
     }
     if (t == kAvg) {
       if (!total_is_numeric) {
-        return Value((total + static_cast<double>(int_total)) /
+        return Value((Rounded() + static_cast<double>(int_total)) /
                      static_cast<double>(count));
       }
       ASSIGN_OR_RETURN(
@@ -1770,7 +1783,7 @@ StatusOr<Value> Acc::TryFinish() {
     if (total_is_numeric) {
       return Value::Numeric(numeric_total);
     }
-    if (!total_is_double && (sum_is_uint64 || total == 0.0)) {
+    if (!total_is_double && (sum_is_uint64 || !total)) {
       return sum_is_uint64
                  ? Value(static_cast<int64_t>(uint_total)).WithUnsigned()
                  : Value(int_total);

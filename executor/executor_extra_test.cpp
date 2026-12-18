@@ -1091,7 +1091,7 @@ TEST(PipelineLoweringExtraTest, LimitPlanClearsScanOrigin) {
   PipelineGraph graph;
   LoweredStream stream;
 
-  ASSERT_SUCCESS(PipelineLowering::LowerNode(limit, reader, CustomPlanLowerer{},
+  ASSERT_SUCCESS(PipelineLowering::LowerNode(limit, reader, HighBinder{},
                                              &graph, &stream));
 
   EXPECT_FALSE(stream.scan_origin.has_value());

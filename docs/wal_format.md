@@ -4,6 +4,11 @@ Current implementation, verified against `recovery/log_record.hpp`,
 `recovery/log_record.cpp`, `recovery/logger.cpp`, and
 `recovery/recovery_manager.cpp` on 2026-12-13.
 
+Catalog rows use the [column encoding](value_storage.md). ARRAY and STRUCT
+require the version marker in attribute bit 7. Bit 6 indicates a recursively
+encoded child list. Unversioned nested columns fail catalog decoding.
+This version applies to the column payload only.
+
 ## Segments and checkpoints
 
 `Logger` writes segment 0 to `<db>.log` itself (the unsuffixed legacy base

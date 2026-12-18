@@ -190,20 +190,17 @@ bool CanDecodeTypedParallelScan(
 template <typename PredFn>
 void FilterIndices(size_t n, bool first_pred, std::vector<uint32_t>* sel,
                    PredFn&& pred) {
-  if (first_pred) {
-    sel->reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-      if (pred(i)) {
-        sel->push_back(static_cast<uint32_t>(i));
-      }
-    }
-    return;
-  }
+  // The write cursor never passes the current input. Compact in place,
+  // preserving row order, without a data-dependent branch per predicate.
+  if (first_pred) sel->resize(n);
+  const size_t size = sel->size();
+  uint32_t* rows = sel->data();
   size_t write = 0;
-  for (const uint32_t r : *sel) {
-    if (pred(r)) {
-      (*sel)[write++] = r;
-    }
+  for (size_t i = 0; i < size; ++i) {
+    const uint32_t row = first_pred ? static_cast<uint32_t>(i) : rows[i];
+    const bool keep = pred(row);
+    rows[write] = row;
+    write += keep;
   }
   sel->resize(write);
 }
@@ -1489,6 +1486,30 @@ ParallelTableScanSource::ParallelTableScanSource(
       estimated_rows_(estimated_rows),
       label_(std::move(label)) {}
 
+bool ParallelTableScanSource::BindOutputColumns(
+    const std::vector<size_t>& slots, size_t input_width) {
+  // Filters installed on the existing output have already bound their slots.
+  if (opened_ || !table_ || HasRowFilter() || HasRuntimeFilters() ||
+      slots.empty() || slots.size() >= input_width ||
+      input_width != output_schema_.ColumnCount() ||
+      input_width != OutputColumnCount())
+    return false;
+  std::vector<slot_t> physical;
+  std::vector<Column> columns;
+  for (const auto i : slots) {
+    if (i >= input_width) return false;
+    const auto slot = TableColumnSlot(i);
+    if (!physical.empty() && physical.back() >= slot) return false;
+    physical.push_back(slot);
+    columns.push_back(output_schema_.GetColumn(i));
+  }
+  projection_ = std::move(physical);
+  output_schema_ = Schema(output_schema_.Name(), std::move(columns));
+  typed_decode_ok_ =
+      CanDecodeTypedParallelScan(table_->GetSchema(), projection_);
+  return true;
+}
+
 bool ParallelTableScanSource::ResolveFilterSlot(slot_t out_col,
                                                 slot_t* tcol) const noexcept {
   if (out_col >= OutputColumnCount()) {
@@ -2319,6 +2340,7 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
   if (count == 0) {
     return Status::kSuccess;
   }
+  const RowMapping rows{r0, IsGather ? rel_sel : nullptr};
   const size_t base_pos = dst->Size();
   const size_t col_count = output_schema_.ColumnCount();
   std::array<int64_t, kDefaultVectorSize> ints{};
@@ -2359,18 +2381,11 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
                      ? (cb.Nulls().data() + r0)
                      : nullptr;
     }
-    auto row_off = [&](size_t i) noexcept -> uint32_t {
-      if constexpr (IsGather) {
-        return r0 + rel_sel[i];
-      } else {
-        return r0 + static_cast<uint32_t>(i);
-      }
-    };
     if (col_type == ValueType::kVarChar) {
       for (size_t i = 0; i < count; ++i) {
         strings[i] = (null_ptr != nullptr && null_ptr[i] != 0U)
                          ? std::string_view{}
-                         : cb.VarcharAt(row_off(i));
+                         : cb.VarcharAt(rows[i]);
       }
       values.AppendStringViewBatch(strings.data(), null_ptr, count, zone);
     } else if (col_type == ValueType::kDouble) {
@@ -2404,7 +2419,7 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
         }
       } else {
         for (size_t i = 0; i < count; ++i) {
-          ints[i] = cb.IntAt(r0 + rel_sel[i]);
+          ints[i] = cb.IntAt(rows[i]);
         }
       }
       values.AppendIntBatch(col_type, /*is_unsigned=*/false, ints.data(),
@@ -2414,8 +2429,7 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
   dst->CommitBatchAppend(count);
   if (capture_positions_) {
     for (size_t i = 0; i < count; ++i) {
-      const uint32_t off =
-          IsGather ? (r0 + rel_sel[i]) : (r0 + static_cast<uint32_t>(i));
+      const auto off = static_cast<uint32_t>(rows[i]);
       dst->SetPositionAt(base_pos + i,
                          RowPosition{block.page_id, block.SlotAt(off)});
     }
@@ -3801,7 +3815,7 @@ void FilterOp::DumpExplain(std::ostream& out, int indent) const {
 }
 
 ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
-                     Schema input_schema)
+                     Schema input_schema, std::span<const uint8_t> last_use)
     : expressions_(std::move(expressions)),
       input_schema_(std::move(input_schema)) {
   auto compiled = std::make_shared<SharedCompiledProject>();
@@ -3854,6 +3868,26 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
         compiled->bytecodes.push_back(std::move(bc));
       }
       compiled->all_bytecode_direct = all_ok;
+      if (all_ok) {
+        compiled->kernels.resize(compiled->bytecodes.size());
+        for (size_t i = 0; i < compiled->bytecodes.size(); ++i)
+          if (const auto& bc = compiled->bytecodes[i])
+            compiled->kernels[i] =
+                JitBranchlessProgram::CompileForChunk(*bc, input_schema_);
+      }
+      if (all_ok && last_use.size() == input_schema_.ColumnCount()) {
+        // Repeated references copy all but the last output. No input moves
+        // until every expression has succeeded.
+        std::vector<uint8_t> available(last_use.begin(), last_use.end());
+        for (size_t i = expressions_.size(); i-- > 0;) {
+          int slot = compiled->item_direct_slots[i];
+          if (slot >= 0 && available[slot]) {
+            compiled->transfers.emplace_back(i, slot);
+            available[slot] = 0;
+          }
+        }
+        std::ranges::reverse(compiled->transfers);
+      }
     }
     compiled->explain_projection = std::move(explain_proj);
   }
@@ -3898,29 +3932,8 @@ Status ProjectOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
                                   compiled_->direct_cols);
     return Status::kSuccess;
   }
-  if (compiled_->all_bytecode_direct && !input.HasSelection() &&
-      input.HasLayout(input_schema_)) {
-    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-    std::vector<ColumnVector> cols;
-    cols.reserve(compiled_->bytecodes.size());
-    for (size_t i = 0; i < compiled_->bytecodes.size(); ++i) {
-      if (i < compiled_->item_direct_slots.size() &&
-          compiled_->item_direct_slots[i] >= 0) {
-        cols.push_back(input.ColumnAt(
-            static_cast<size_t>(compiled_->item_direct_slots[i])));
-        continue;
-      }
-      const std::optional<BytecodeProgram>& program = compiled_->bytecodes[i];
-      if (!program.has_value()) {
-        return StatusError(StatusCode::kRuntimeError,
-                           "missing bytecode program in projection");
-      }
-      ASSIGN_OR_RETURN(ColumnVector, col, program->TryEvaluateBatch(input));
-      cols.push_back(std::move(col));
-    }
-    output->AdoptColumns(std::move(cols), input.Size(), &input,
-                         /*populate_zone_maps=*/false);
-    return Status::kSuccess;
+  if (compiled_->all_bytecode_direct && input.HasLayout(input_schema_)) {
+    return EvaluateColumns(input, output, nullptr);
   }
   output->Reserve(input.Size());
   Projection* proj = EnsureProjection();
@@ -3928,9 +3941,77 @@ Status ProjectOp::Process(PipelineContext* /*ctx*/, const DataChunk& input,
   return proj->GetStatus();
 }
 
+Status ProjectOp::ProcessOwned(PipelineContext* ctx, DataChunk* input,
+                               DataChunk* output, bool* exhausted,
+                               bool* passed) {
+  *passed = false;
+  if (!compiled_->transfers.empty() && !input->HasSelection() &&
+      input->HasLayout(input_schema_) && !input->Empty())
+    return EvaluateColumns(*input, output, input);
+  return Process(ctx, *input, output, exhausted);
+}
+
+Status ProjectOp::EvaluateColumns(const DataChunk& input, DataChunk* output,
+                                  DataChunk* owned) {
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  std::vector<ColumnVector> cols;
+  cols.reserve(compiled_->bytecodes.size());
+  auto next = compiled_->transfers.begin();
+  for (size_t i = 0; i < compiled_->bytecodes.size(); ++i) {
+    if (owned && next != compiled_->transfers.end() && next->first == i) {
+      cols.emplace_back();
+      ++next;
+      continue;
+    }
+    if (i < compiled_->item_direct_slots.size() &&
+        compiled_->item_direct_slots[i] >= 0) {
+      const auto& src =
+          input.ColumnAt(static_cast<size_t>(compiled_->item_direct_slots[i]));
+      if (input.HasSelection()) {
+        auto& dst = cols.emplace_back();
+        dst.SetAllowHeterogeneous(src.AllowHeterogeneous() ||
+                                  src.IsHeterogeneous());
+        dst.AppendGatherFrom(src, input.Selection().data(), input.Size());
+      } else {
+        cols.push_back(src);
+      }
+      continue;
+    }
+    const std::optional<BytecodeProgram>& program = compiled_->bytecodes[i];
+    if (!program.has_value()) {
+      return StatusError(StatusCode::kRuntimeError,
+                         "missing bytecode program in projection");
+    }
+    if (const auto& kernel = compiled_->kernels[i]) {
+      ColumnVector value;
+      if (TryEvaluateChunkWithJit(*kernel, input, &value)) {
+        cols.push_back(std::move(value));
+        continue;
+      }
+    }
+    ASSIGN_OR_RETURN(ColumnVector, col, program->TryEvaluateBatch(input));
+    cols.push_back(std::move(col));
+  }
+  if (owned) {
+    for (auto [dst, src] : compiled_->transfers)
+      cols[dst] = std::move(owned->ColumnAt(src));
+  }
+  output->AdoptColumns(std::move(cols), input.Size(), &input,
+                       /*populate_zone_maps=*/false);
+  return Status::kSuccess;
+}
+
 Status ProjectOp::ProcessInPlaceSelection(PipelineContext* /*ctx*/,
                                           DataChunk* chunk, bool* /*exhausted*/,
                                           bool* handled) {
+  if (chunk && chunk->HasSelection() && compiled_->all_bytecode_direct &&
+      chunk->HasLayout(input_schema_)) {
+    DataChunk result;
+    RETURN_IF_FAIL(EvaluateColumns(*chunk, &result, nullptr));
+    *chunk = std::move(result);
+    *handled = true;
+    return Status::kSuccess;
+  }
   if (!compiled_->is_direct || chunk == nullptr ||
       !chunk->HasLayout(input_schema_)) {
     *handled = false;
@@ -3962,250 +4043,6 @@ void ProjectOp::DumpExplain(std::ostream& out, int indent) const {
       out << expressions_[i];
     }
     out << "]\n";
-  }
-}
-
-FusedFilterProjectOp::FusedFilterProjectOp(
-    Expression predicate, std::vector<NamedExpression> expressions,
-    std::vector<size_t> projected_cols, Schema input_schema,
-    Schema output_schema)
-    : FusedFilterProjectOp(std::move(predicate), std::move(expressions),
-                           std::move(projected_cols), std::move(input_schema),
-                           Schema("", {}), std::move(output_schema),
-                           /*evaluate_expressions=*/false) {}
-
-FusedFilterProjectOp::FusedFilterProjectOp(
-    Expression predicate, std::vector<NamedExpression> expressions,
-    std::vector<size_t> needed_cols, Schema input_schema, Schema narrow_schema,
-    Schema output_schema, bool evaluate_expressions)
-    : FusedFilterProjectOp(std::move(predicate), std::move(expressions),
-                           std::move(needed_cols), std::move(input_schema),
-                           std::move(narrow_schema), std::move(output_schema),
-                           evaluate_expressions, nullptr, Schema("", {})) {
-  if (!BytecodeEnabled() ||
-      ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") ||
-      expressions_.empty()) {
-    return;
-  }
-  if (output_schema_.ColumnCount() == expressions_.size()) {
-    for (size_t i = 0; i < output_schema_.ColumnCount(); ++i) {
-      const Column& col = output_schema_.GetColumn(i);
-      if (col.Type() != ValueType::kInt64 || col.IsUnsigned()) {
-        return;
-      }
-    }
-  } else if (output_schema_.ColumnCount() != 0) {
-    return;
-  }
-  std::vector<Expression> proj_exprs;
-  proj_exprs.reserve(expressions_.size());
-  for (const NamedExpression& named : expressions_) {
-    if (!named.expression) {
-      return;
-    }
-    proj_exprs.push_back(named.expression);
-  }
-  auto compiled = JitStageProgram::TryCompileFilterProject(
-      predicate_, proj_exprs, input_schema_);
-  if (!compiled.has_value()) {
-    return;
-  }
-  stage_jit_ = std::make_shared<const JitStageProgram>(std::move(*compiled));
-  if (output_schema_.ColumnCount() == expressions_.size()) {
-    jit_output_schema_ = output_schema_;
-  } else {
-    std::vector<Column> cols;
-    cols.reserve(expressions_.size());
-    for (size_t i = 0; i < expressions_.size(); ++i) {
-      std::string col_name = expressions_[i].name.empty()
-                                 ? ("col_" + std::to_string(i))
-                                 : expressions_[i].name;
-      cols.emplace_back(std::move(col_name), ValueType::kInt64);
-    }
-    jit_output_schema_ = Schema("", std::move(cols));
-  }
-}
-
-FusedFilterProjectOp::FusedFilterProjectOp(
-    Expression predicate, std::vector<NamedExpression> expressions,
-    std::vector<size_t> needed_cols, Schema input_schema, Schema narrow_schema,
-    Schema output_schema, bool evaluate_expressions,
-    std::shared_ptr<const JitStageProgram> shared_jit, Schema jit_output_schema)
-    : predicate_(std::move(predicate)),
-      expressions_(std::move(expressions)),
-      projected_cols_(std::move(needed_cols)),
-      input_schema_(std::move(input_schema)),
-      narrow_schema_(std::move(narrow_schema)),
-      output_schema_(std::move(output_schema)),
-      evaluate_expressions_(evaluate_expressions),
-      has_query_(ExprContainsQuery(predicate_) ||
-                 std::ranges::any_of(expressions_,
-                                     [](const NamedExpression& named) {
-                                       return ExprContainsQuery(
-                                           named.expression);
-                                     })),
-      selection_(
-          std::make_unique<Selection>(predicate_, input_schema_, nullptr)),
-      projection_(std::make_unique<Projection>(
-          expressions_, evaluate_expressions_ ? narrow_schema_ : input_schema_,
-          nullptr)),
-      stage_jit_(std::move(shared_jit)),
-      jit_output_schema_(std::move(jit_output_schema)) {}
-
-std::unique_ptr<PipelineOperator> FusedFilterProjectOp::CloneForWorker() const {
-  return std::unique_ptr<FusedFilterProjectOp>(new FusedFilterProjectOp(
-      predicate_, expressions_, projected_cols_, input_schema_, narrow_schema_,
-      output_schema_, evaluate_expressions_, stage_jit_, jit_output_schema_));
-}
-
-bool FusedFilterProjectOp::TryProcessJit(const DataChunk& input,
-                                         DataChunk* output) {
-  if (stage_jit_ == nullptr ||
-      input.ColumnCount() < input_schema_.ColumnCount()) {
-    return false;
-  }
-  const size_t n = input.Size();
-  const auto& refs = stage_jit_->ReferencedColumns();
-  const size_t k = refs.size();
-  const size_t m = stage_jit_->OutputCount();
-
-  if (jit_in_nulls_.size() < k) {
-    jit_in_nulls_.resize(k);
-  }
-  jit_col_inputs_.resize(k);
-  for (size_t u = 0; u < k; ++u) {
-    const uint16_t col_idx = refs[u];
-    if (col_idx >= input.ColumnCount()) {
-      return false;
-    }
-    const ColumnVector& cv = input.ColumnAt(col_idx);
-    if (cv.IsHeterogeneous() || cv.Size() != n) {
-      return false;
-    }
-    JitColumnInput ci{};
-    if ((cv.Type() == ValueType::kInt64 && !cv.IsUnsigned()) ||
-        cv.Type() == ValueType::kDate) {
-      if (cv.IntegerData().size() != n) {
-        return false;
-      }
-      ci.values = cv.IntegerData().data();
-    } else if (cv.Type() == ValueType::kDouble) {
-      if (cv.DoubleData().size() != n) {
-        return false;
-      }
-      ci.values = reinterpret_cast<const int64_t*>(cv.DoubleData().data());
-    } else {
-      return false;
-    }
-    ci.encoding = JitColumnEncoding::kFlat;
-    if (!cv.NullBitmap().empty()) {
-      jit_in_nulls_[u].resize(n);
-      UnpackNullBitmapToBytes(cv.NullBitmap(), n, jit_in_nulls_[u].data());
-      ci.nulls = jit_in_nulls_[u].data();
-      ci.has_nulls = true;
-    } else {
-      ci.nulls = nullptr;
-      ci.has_nulls = false;
-    }
-    jit_col_inputs_[u] = ci;
-  }
-
-  if (jit_out_values_.size() < m) {
-    jit_out_values_.resize(m);
-    jit_out_nulls_.resize(m);
-  }
-  jit_any_nulls_.assign(m, 0);
-  jit_out_val_ptrs_.resize(m);
-  jit_out_null_ptrs_.resize(m);
-  for (size_t j = 0; j < m; ++j) {
-    if (jit_out_values_[j].size() < n) {
-      jit_out_values_[j].resize(n);
-    }
-    if (jit_out_nulls_[j].size() < n) {
-      jit_out_nulls_[j].resize(n);
-    }
-    jit_out_val_ptrs_[j] = jit_out_values_[j].data();
-    jit_out_null_ptrs_[j] = jit_out_nulls_[j].data();
-  }
-
-  bool has_valid_positions = false;
-  for (size_t i = 0; i < n; ++i) {
-    if (input.PositionAt(i).IsValid()) {
-      has_valid_positions = true;
-      break;
-    }
-  }
-  if (has_valid_positions && jit_selected_indices_.size() < n) {
-    jit_selected_indices_.resize(n);
-  }
-
-  size_t out_count = 0;
-  if (!stage_jit_->ExecuteFilterProject(
-          jit_col_inputs_, n, jit_out_val_ptrs_, jit_out_null_ptrs_, &out_count,
-          jit_any_nulls_,
-          has_valid_positions ? jit_selected_indices_.data() : nullptr)) {
-    return false;
-  }
-  output->Reset(jit_output_schema_, out_count);
-  if (out_count > 0) {
-    for (size_t j = 0; j < m; ++j) {
-      const uint8_t* nulls =
-          jit_any_nulls_[j] != 0 ? jit_out_nulls_[j].data() : nullptr;
-      const ValueType ot = stage_jit_->OutputType(j);
-      if (ot == ValueType::kDouble) {
-        output->ColumnAt(j).AppendDoubleBatch(
-            reinterpret_cast<const double*>(jit_out_values_[j].data()), nulls,
-            out_count, output->MutableZoneMapAt(j));
-      } else {
-        output->ColumnAt(j).AppendIntBatch(
-            ot, /*is_unsigned=*/false, jit_out_values_[j].data(), nulls,
-            out_count, output->MutableZoneMapAt(j));
-      }
-    }
-    output->CommitBatchAppend(out_count);
-    if (has_valid_positions) {
-      for (size_t i = 0; i < out_count; ++i) {
-        output->SetPositionAt(i, input.PositionAt(jit_selected_indices_[i]));
-      }
-    }
-  }
-  return true;
-}
-
-Status FusedFilterProjectOp::Process(PipelineContext* /*ctx*/,
-                                     const DataChunk& input, DataChunk* output,
-                                     bool* /*exhausted*/) {
-  output->Reset();
-  if (input.Empty()) {
-    return Status::kSuccess;
-  }
-  if (stage_jit_ != nullptr && TryProcessJit(input, output)) {
-    selection_->RecordEvaluated(input.Size(), output->Size());
-    return Status::kSuccess;
-  }
-  output->Reset();
-  DataChunk* dst = evaluate_expressions_ ? &narrow_scratch_ : output;
-  dst->Reset(evaluate_expressions_ ? narrow_schema_ : output_schema_,
-             input.Size());
-  selection_->AppendSelectedProjected(input, projected_cols_, dst);
-  if (selection_->GetStatus() != Status::kSuccess) {
-    return selection_->GetStatus();
-  }
-  if (!evaluate_expressions_ || narrow_scratch_.Empty()) {
-    return Status::kSuccess;
-  }
-  projection_->ProjectChunk(narrow_scratch_, output);
-  return projection_->GetStatus();
-}
-
-void FusedFilterProjectOp::DumpExplain(std::ostream& out, int indent) const {
-  if (projection_ != nullptr) {
-    projection_->DumpHeader(out, indent, /*leading_indent=*/true);
-    out << "\n";
-  }
-  if (selection_ != nullptr) {
-    selection_->DumpHeader(out, indent + 2, /*leading_indent=*/true);
-    out << "\n";
   }
 }
 

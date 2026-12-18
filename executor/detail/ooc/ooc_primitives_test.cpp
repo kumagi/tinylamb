@@ -21,6 +21,7 @@
 #include "common/test_util.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
+#include "executor/detail/ooc/partition_memory.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/ooc/tuple_row_layout.hpp"
@@ -67,6 +68,181 @@ Status DrainStoreRows(SpillableStore& store, std::vector<Row>* rows,
       }
     }
   }
+}
+
+TEST(ChunkCodecTest, SplitFramesRespectRepeatedLogicalRows) {
+  SpillStore store;
+  SpillSegmentWriter writer(&store, 16384);
+  DataChunk src;
+  src.Append(Row({Value("one")}), RowPosition(3, 1));
+  src.Append(Row({Value(std::string(10000, 'x'))}), RowPosition(3, 2));
+  src.Append(Row({Value("three")}), RowPosition(3, 3));
+  src.SetSelection(std::array<uint32_t, 6>{2, 0, 2, 1, 0, 2});
+
+  ASSERT_SUCCESS(WriteDataChunk(&writer, src, nullptr, 128));
+  ASSIGN_OR_ASSERT_FAIL(SpillSegmentId, id, writer.Finish());
+  SpillSegmentReader reader(&store, id, 8192);
+  size_t seen = 0, frames = 0;
+  DataChunk frame;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, got, ReadDataChunk(&reader, &frame));
+    if (!got) break;
+    ++frames;
+    for (size_t i = 0; i < frame.Size(); ++i, ++seen) {
+      ASSERT_LT(seen, src.Size());
+      EXPECT_EQ(frame.RowAt(i), src.RowAt(seen));
+      EXPECT_EQ(frame.PositionAt(i), src.PositionAt(seen));
+    }
+  }
+  EXPECT_EQ(seen, src.Size());
+  EXPECT_GT(frames, 1U);
+  EXPECT_TRUE(src.HasSelection());
+}
+
+TEST(SpillableStoreTest,
+     DrainSelectedFramesRetiresChargesAndPreservesPositions) {
+  SpillStore spill;
+  QueryMemoryGrant grant;
+  auto dict = std::make_shared<const std::vector<std::string>>(
+      std::vector<std::string>{"red", "a long blue string"});
+  const uint8_t codes[] = {0, 1, 1}, nulls[] = {0, 1, 0};
+  std::vector<ColumnVector> cols(2);
+  cols[0].SetConstant(Value(17), 3);
+  cols[1].AppendDictCodeBatch(dict, codes, nulls, 3);
+  DataChunk src;
+  src.AdoptColumns(std::move(cols), 3);
+  src.SetPositionAt(2, RowPosition(9, 7));
+  src.SetSelection(std::array<uint32_t, 4>{2, 1, 0, 2});
+
+  for (bool disk : {false, true}) {
+    SpillableStore store(
+        {.spill_store = &spill, .grant = &grant, .force_spill = disk});
+    ASSERT_SUCCESS(store.AppendChunk(src));
+    ASSERT_SUCCESS(store.AppendChunk(src));
+    ASSERT_SUCCESS(store.Seal());
+    EXPECT_EQ(store.Spilled(), disk);
+    EXPECT_TRUE(src.ColumnAt(0).IsConstant());
+    EXPECT_TRUE(src.ColumnAt(1).HasDictCodes());
+    const auto bytes = store.InMemoryBytes();
+    DataChunk dst;
+
+    ASSERT_SUCCESS(store.DrainBatch(&dst, 2));
+    ASSERT_EQ(dst.Size(), 2U);
+    EXPECT_EQ(dst.PositionAt(0), RowPosition(9, 7));
+    EXPECT_TRUE(dst.ColumnAt(1).IsNull(1));
+    EXPECT_FALSE(store.ResetCursor().ok());
+    ASSERT_SUCCESS(store.DrainBatch(&dst, 8));
+    ASSERT_EQ(dst.Size(), 2U);
+    if (!disk) {
+      EXPECT_LT(store.InMemoryBytes(), bytes);
+      EXPECT_TRUE(dst.ColumnAt(0).IsConstant());
+      EXPECT_TRUE(dst.ColumnAt(1).HasDictCodes());
+    }
+    EXPECT_EQ(dst.RowAt(0)[1], Value("red"));
+    EXPECT_EQ(dst.RowAt(1)[1], Value("a long blue string"));
+    ASSERT_SUCCESS(store.DrainBatch(&dst, 4));
+    ASSERT_EQ(dst.Size(), 4U);
+    EXPECT_TRUE(store.Empty());
+    EXPECT_EQ(grant.UsedBytes(), 0U);
+    EXPECT_EQ(dst.RowAt(3)[1], Value("a long blue string"));
+  }
+}
+
+TEST(PartitionAccountTest, FailedReloadRetainsCheckpointForRetry) {
+  ooc::PartitionAccount state;
+  state.PublishSpill();
+  int rollbacks = 0;
+  {
+    ooc::PartitionState::Reload attempt(state, [&] { ++rollbacks; });
+    EXPECT_TRUE(state.Reloading());
+  }
+  EXPECT_TRUE(state.Partitioned());
+  EXPECT_EQ(rollbacks, 1);
+  {
+    ooc::PartitionState::Reload attempt(state, [&] { ++rollbacks; });
+    attempt.Commit();
+  }
+  EXPECT_FALSE(state.Partitioned());
+  EXPECT_FALSE(state.Reloading());
+  EXPECT_EQ(rollbacks, 1);
+}
+
+TEST(PartitionAccountTest, ContributionsFollowOwnershipAndLeaveOnAbort) {
+  ooc::PartitionBudget pool;
+  pool.SetLimit(1U << 20);
+  ooc::PartitionAccount left;
+  left.Attach(pool);
+  left.Publish(100);
+  {
+    ooc::PartitionAccount right;
+    right.Attach(pool);
+    right.Observe(1);
+    EXPECT_EQ(pool.Resident(), 100U);
+    right.Observe(65536);
+    EXPECT_EQ(left.OtherBytes(), 65536U);
+    EXPECT_EQ(right.TotalWith(12), 112U);
+    EXPECT_EQ(right.TotalWith(std::numeric_limits<size_t>::max()),
+              std::numeric_limits<size_t>::max());
+    ooc::PartitionAccount merged(std::move(right));
+    EXPECT_FALSE(right.Shared());
+    merged = std::move(left);
+    EXPECT_EQ(pool.Resident(), 100U);
+    EXPECT_EQ(merged.Limit(), 1U << 20);
+  }
+  EXPECT_EQ(pool.Resident(), 0U);
+  left.Attach(pool);
+  left.Publish(42);
+  left.Detach();
+  left.Detach();
+  EXPECT_EQ(pool.Resident(), 0U);
+}
+
+TEST(TupleRowLayoutTest, ReserveActualBlockAndStringSlabGrowth) {
+  const Schema schema("t", {Column("v", ValueType::kVarChar)});
+  ooc::TupleRowLayout layout;
+  ASSERT_TRUE(layout.Initialize(schema));
+  ooc::TupleDataCollection tuples(layout);
+  DataChunk batch(schema, 3);
+  batch.Append(Row({Value(std::string(50, 'x'))}));
+  batch.Append(Row({Value()}));
+  batch.Append(Row({Value(std::string(9000, 'y'))}));
+  batch.SetSelection(std::array<uint32_t, 3>{2, 1, 0});
+
+  for (int i = 0; i < 3; ++i) {
+    const size_t before = tuples.MemoryBytes();
+    const size_t delta = tuples.AppendAllocationBytes(batch);
+    if (i == 0) EXPECT_GE(delta, ooc::TupleDataCollection::kBlockBytes + 9050);
+    ASSERT_TRUE(tuples.AppendChunk(batch));
+    EXPECT_EQ(tuples.MemoryBytes(), before + delta);
+  }
+}
+
+TEST(TupleRowLayoutTest, SelectedDictionaryAndConstantHashLikeFlatKeys) {
+  const auto dict = std::make_shared<const std::vector<std::string>>(
+      std::vector<std::string>{"red", "blue"});
+  const uint8_t codes[] = {0, 1, 1}, nulls[] = {0, 1, 0};
+  std::vector<ColumnVector> cols;
+  cols.emplace_back();
+  cols.back().SetConstant(Value(17), 3);
+  cols.emplace_back();
+  cols.back().AppendDictCodeBatch(dict, codes, nulls, 3);
+  DataChunk selected, flat;
+  selected.AdoptColumns(std::move(cols), 3);
+  selected.SetSelection(std::array<uint32_t, 3>{2, 1, 0});
+  flat.Append(Row({Value(17), Value("blue")}));
+  flat.Append(Row({Value(17), Value()}));
+  flat.Append(Row({Value(17), Value("red")}));
+  std::array<uint64_t, 3> actual{}, expected{};
+  std::array<uint8_t, 3> missing{};
+  const size_t keys[] = {0, 1};
+
+  ooc::HashTupleKeys(selected, keys, actual.data(), missing.data());
+  ooc::HashTupleKeys(flat, keys, expected.data());
+
+  EXPECT_EQ(actual, expected);
+  EXPECT_EQ(missing, (std::array<uint8_t, 3>{0, 1, 0}));
+  EXPECT_TRUE(selected.ColumnAt(0).IsConstant());
+  EXPECT_TRUE(selected.ColumnAt(1).HasDictCodes());
 }
 
 TEST(ChunkCodecTest, RoundTripsTypedNullHeteroPositionsAndLargeStrings) {

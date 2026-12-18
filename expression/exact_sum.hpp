@@ -1,0 +1,108 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#ifndef TINYLAMB_EXPRESSION_EXACT_SUM_HPP
+#define TINYLAMB_EXPRESSION_EXACT_SUM_HPP
+
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <new>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace tinylamb {
+
+// A signed integer in units of 2^-1074. Each limb carries 32 useful bits
+// and has headroom for lazy carries. The top limb is signed. Keep the
+// occupied window inline unless the inputs span distant exponents.
+class ExactF64Sum {
+ public:
+  ExactF64Sum() noexcept;
+  ExactF64Sum(const ExactF64Sum&);
+  ExactF64Sum& operator=(const ExactF64Sum&);
+  ExactF64Sum(ExactF64Sum&&) noexcept;
+  ExactF64Sum& operator=(ExactF64Sum&&) noexcept;
+  ~ExactF64Sum();
+
+  struct Layout;
+  // LowState and the ordinary accumulators share one nonthrowing update.
+  // A masked lane need not have a destination. Zero reports allocation failure.
+  static uint64_t TryAddBits(ExactF64Sum* dst, uint64_t bits,
+                             uint64_t valid) noexcept;
+  void Add(double v) {
+    if (!TryAddBits(this, std::bit_cast<uint64_t>(v), 1))
+      throw std::bad_alloc();
+  }
+  void Merge(const ExactF64Sum& other);
+  [[nodiscard]] double Round() const noexcept;
+  // Integer lanes are held separately until finalization. Include their
+  // contribution before rounding without modifying a reusable window state.
+  [[nodiscard]] double RoundWith(double extra) const {
+    if (extra == 0.0) return Round();
+    auto merged = *this;
+    merged.Add(extra);
+    return merged.Round();
+  }
+  [[nodiscard]] bool InfiniteInput() const {
+    return flags_ & (kPosInf | kNegInf);
+  }
+  void Append(std::string* dst) const;
+  bool Read(std::string_view* src);
+
+ private:
+  // A 53-bit mantissa with a 31-bit shift, plus 63 bits of count, can
+  // occupy 147 bits. Two adjacent starting limbs fit in 179 bits, below
+  // 4 * 32 + 63. Limbs above the fifth are needed only for a wider span.
+  static constexpr int kInline = 5, kLimbs = 72, kEmpty = -1;
+  enum : uint8_t {
+    kNan = 1,
+    kPosInf = 2,
+    kNegInf = 4,
+    kNonNegativeZero = 8,
+    kSeen = 16
+  };
+  static constexpr uint32_t kNormalizeEvery = 1U << 10;
+  struct Wide;
+  // Keep a standard-layout owner. The generated code borrows the digits,
+  // while allocation, moves and release stay with the C++ accumulator.
+  struct Storage {
+    Wide* buffer{};
+    Storage() noexcept = default;
+    ~Storage();
+    Storage(Storage&& other) noexcept
+        : buffer(std::exchange(other.buffer, nullptr)) {}
+    Storage& operator=(Storage&& other) noexcept {
+      std::swap(buffer, other.buffer);
+      return *this;
+    }
+  };
+  bool ExtendAndAdd(uint64_t bits, int k) noexcept;
+  void Normalize() noexcept;
+  void Cover(int first, int last);
+  std::span<int64_t> Parts() noexcept;
+  std::span<const int64_t> Parts() const noexcept;
+  std::array<int64_t, kInline> local_{};
+  Storage wide_;
+  uint32_t pending_{};
+  int8_t base_{kEmpty}, last_{kEmpty};
+  uint8_t flags_{};
+};
+
+// Byte offsets for the LowState backend. Digit zero is the first field of
+// both the inline and expanded representations.
+struct ExactF64Sum::Layout {
+  static constexpr size_t digits = offsetof(ExactF64Sum, local_);
+  static constexpr size_t wide =
+      offsetof(ExactF64Sum, wide_) + offsetof(Storage, buffer);
+  static constexpr size_t base = offsetof(ExactF64Sum, base_);
+  static constexpr size_t last = offsetof(ExactF64Sum, last_);
+  static constexpr size_t flags = offsetof(ExactF64Sum, flags_);
+  static constexpr size_t pending = offsetof(ExactF64Sum, pending_);
+  static constexpr uint8_t finite = kSeen | kNonNegativeZero;
+  static constexpr uint32_t carry = kNormalizeEvery;
+};
+
+}  // namespace tinylamb
+#endif

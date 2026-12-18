@@ -29,7 +29,6 @@ class UnnestPlan final : public PlanBase {
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kUnnest;
   }
-  Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override {
     return (child_ && child_->ContainsParameterSlots()) ||
            ContainsParameterSlot(unnest_expr_);

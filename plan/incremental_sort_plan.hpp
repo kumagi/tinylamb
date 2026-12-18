@@ -19,7 +19,6 @@ class IncrementalSortPlan final : public PlanBase {
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kIncrementalSort;
   }
-  Executor EmitExecutor(TransactionContext& ctx) const override;
   [[nodiscard]] bool ContainsParameterSlots() const override {
     return child_->ContainsParameterSlots();
   }

@@ -366,11 +366,7 @@ bool ResolveSources(const Stmt& stmt, const StrSet* ctes, Txn& ctx,
         const Expr& se = body.SelectList()[si].expression;
         if (auto sr = sok && IsCol(se) ? ResolveCol(Col(se), srels) : nullopt) {
           const Column& bc = srels[sr->rel].GetCol(sr->slot);
-          dc = Column(dn[si], bc.Type());
-          dc.SetUnsigned(bc.IsUnsigned());
-          dc.SetInterval(bc.IsInterval());
-          dc.SetCollation(bc.GetCollation());
-          dc.SetTextDomain(bc.GetTextDomain());
+          dc = bc.Projected(dc.Name());
         }
         dcols.push_back(std::move(dc));
       }
@@ -1085,6 +1081,113 @@ bool ClassifyCorrWhere(const Expr& w, RelSpan in, RelSpan out, bool req_safe,
   return true;
 }
 
+// A collection projection is a grouped relation over the correlation keys.
+// Retain outer duplicates and empty groups independently of input ordering.
+bool LiftCollections(Stmt* st, const StrSet& ctes, Txn& ctx, size_t* seq,
+                     StrSet* used) {
+  if (!st || st->ForUpdate() || HasStar(*st) || st->Sources().empty() ||
+      st->IsGroupAll() || !st->GroupBy().empty() || st->Having())
+    return false;
+  auto has_collection = [](const Expr& e) {
+    return AnyExpressionNode(
+        e,
+        [](const Expr& n) {
+          return Is(n, TT::kQueryExp) && n->AsQueryExpression().ArrayResult();
+        },
+        false);
+  };
+  if (!has_collection(st->WhereClause()) &&
+      !rg::any_of(st->SelectList(),
+                  [&](const NE& n) { return has_collection(n.expression); }))
+    return false;
+  vector<Rel> outer;
+  if (!ResolveSources(*st, &ctes, ctx, &outer)) return false;
+  auto items = st->SelectList();
+  auto sources = st->Sources();
+  auto lift = [&](const Expr& expr, bool* stop) -> optional<Expr> {
+    if (!Is(expr, TT::kQueryExp)) return expr;
+    *stop = true;
+    const auto& q = expr->AsQueryExpression();
+    if (!q.ArrayResult() || !q.Query()) return expr;
+    const auto& sub = *q.Query();
+    vector<Rel> inner;
+    if (!IsPlainAggSub(sub) || !SimpleSingleSrc(sub) ||
+        !ResolveSources(sub, &ctes, ctx, &inner) || sub.Sources()[0].query)
+      return expr;
+    // Computing a group no outer row needs must not introduce errors or
+    // volatile evaluation. Only lift total, locally resolved arguments.
+    const auto& arg = sub.SelectList()[0].expression;
+    if (!IsCol(arg)) return expr;
+    auto elem = ResolveScoped(Col(arg), inner, outer);
+    if (!elem || !elem->first) return expr;
+    const auto& col = inner[0].GetCol(elem->second.slot);
+    if (col.Type() == VT::kArray || col.Type() == VT::kNull ||
+        (col.Type() == VT::kStruct && !col.HasNestedType()))
+      return expr;
+    // Empty groups have no value from which to recover fields or BOOL.
+    // Bind the same declared element type for the aggregate and its default.
+    const auto element_type = col.RuntimeSqlTypeName();
+    vector<CorrPair> pairs;
+    ExprVec local, keys, on;
+    if (!ClassifyCorrWhere(sub.WhereClause(), inner, outer, true, true, &pairs,
+                           &local) ||
+        pairs.empty())
+      return expr;
+    vector<WindowOrderTerm> order;
+    for (const auto& term : sub.OrderBy()) {
+      const auto& key = term.ordinal_resolved ? arg : term.expression;
+      if (!IsCol(key)) break;
+      auto bound = RewriteInner(key, inner, outer, true);
+      if (!bound) break;
+      order.push_back({*bound, term.ascending, term.nulls_first});
+    }
+    if (order.size() != sub.OrderBy().size()) return expr;
+    Src src;
+    do {
+      src.alias = "__collection_" + to_string((*seq)++);
+    } while (!used->insert(Low(src.alias)).second);
+    vector<NE> projected;
+    for (const auto& pair : pairs) {
+      auto key = inner[pair.in_rel].ColExpr(pair.in_slot);
+      const auto name = src.alias + "_key_" + to_string(keys.size());
+      keys.push_back(key);
+      projected.emplace_back(name, key);
+      local.push_back(UnaryExpressionExp(key, UO::kIsNotNull));
+      on.push_back(BinExp(outer[pair.out_ref.rel].ColExpr(pair.out_ref.slot),
+                          BO::kEquals, ColExp(src.alias, name)));
+    }
+    auto agg = std::make_shared<AggregateExpression>(
+        AT::kArrayAgg, inner[0].ColExpr(elem->second.slot), false);
+    agg->SetInnerOrderBy(std::move(order));
+    agg->SetArrayElementSqlType(element_type);
+    const auto payload = src.alias + "_elements";
+    projected.emplace_back(payload, agg);
+    src.query = std::make_shared<Stmt>();
+    src.query->SetSources(sub.Sources());
+    src.query->SetSelectList(std::move(projected));
+    src.query->SetGroupBy(std::move(keys));
+    src.query->SetWhereClause(CombineConjuncts(local));
+    src.join_type = JT::kLeft;
+    src.join_condition = CombineConjuncts(on);
+    auto replacement = FunctionCallExp(
+        "coalesce", {ColExp(src.alias, payload),
+                     ConstantValueExp(Value::Array({}, element_type))});
+    sources.push_back(std::move(src));
+    return replacement;
+  };
+  // Do not move references across the lexical scope of another subquery.
+  auto rewrite = [&](const Expr& e) {
+    return TryMapExpression(e, Always, lift).value_or(e);
+  };
+  for (auto& item : items) item.expression = rewrite(item.expression);
+  auto predicate = rewrite(st->WhereClause());
+  if (sources.size() == st->Sources().size()) return false;
+  st->SetSources(std::move(sources));
+  st->SetWhereClause(std::move(predicate));
+  st->SetSelectList(std::move(items));
+  return true;
+}
+
 bool DecorrelateSumOne(Stmt* st, const StrSet& ctes, const CteDefMap& cte_defs,
                        Txn& ctx, size_t* seq, StrSet* used) {
   vector<Rel> outer;
@@ -1790,7 +1893,7 @@ bool FactorAndEnvelopeDisjunctiveWhere(Stmt* select, Txn& ctx) {
 bool SynthesizeTransitiveEquijoins(Stmt* select, Txn& ctx) {
   return WalkCte(select, {}, false, false, ctx, SynthesizeTransitiveOne);
 }
-bool DecorrelateCorrelatedSumComparisons(Stmt* select, Txn& ctx) {
+bool DecorrelateGroupedSubqueries(Stmt* select, Txn& ctx) {
   size_t seq = 0;
   StrSet used;
   if (select != nullptr) {
@@ -1851,6 +1954,7 @@ bool DecorrelateCorrelatedSumComparisons(Stmt* select, Txn& ctx) {
     }
     ch |= walk_where_subqueries(walk_where_subqueries, st, ctes, defs, ctx);
     ch |= DecorrelateSumOne(st, ctes, defs, ctx, &seq, &used);
+    ch |= LiftCollections(st, ctes, ctx, &seq, &used);
     return ch;
   };
   return walk(walk, select, {}, {});
