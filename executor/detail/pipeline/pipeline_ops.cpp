@@ -889,9 +889,23 @@ bool TryFilterTypedChunkSimple(
       return false;
     }
     const ColumnVector& col = chunk.ColumnAt(m.column);
-    if (col.IsHeterogeneous() || col.Size() != n ||
-        !IsSupportedIntMembership(m, col.Type(), col.IsUnsigned()) ||
-        col.IntegerData().size() < n) {
+    if (col.IsHeterogeneous() || col.Size() != n) {
+      return false;
+    }
+    if (IsSupportedIntMembership(m, col.Type(), col.IsUnsigned())) {
+      if (col.IntegerData().size() < n) {
+        return false;
+      }
+      continue;
+    }
+    const bool is_str_membership =
+        !m.packed_pair_col2.has_value() &&
+        m.distinct_witness_minmax == nullptr && !m.existence &&
+        m.string_values != nullptr && m.domain_type == ValueType::kVarChar &&
+        col.Type() == ValueType::kVarChar &&
+        col.ColumnCollation() == Collation::kNone && !col.HasMixedCollation() &&
+        (col.HasDictCodes() || col.StringSlices().size() >= n);
+    if (!is_str_membership) {
       return false;
     }
   }
@@ -984,6 +998,39 @@ bool TryFilterTypedChunkSimple(
   for (const auto& m : filter.prebuilt_membership) {
     const ColumnVector& col = chunk.ColumnAt(m.column);
     const bool lnulls = HasAnyNullWord(col.NullBitmap());
+    if (m.string_values != nullptr) {
+      if ((m.negated && m.contains_null) ||
+          (!m.negated && m.string_values->empty())) {
+        out_sel->clear();
+        return true;
+      }
+      if (col.HasDictCodes()) {
+        const auto& entries = col.DictEntries();
+        std::array<uint8_t, 256> code_ok{};
+        for (size_t c = 0; c < entries.size() && c < 256; ++c) {
+          const bool in_set = m.string_values->contains(entries[c]);
+          code_ok[c] = (m.negated ? !in_set : in_set) ? 1U : 0U;
+        }
+        const uint8_t* codes = col.DictCodes();
+        FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
+          return (!lnulls || !col.IsNull(r)) && code_ok[codes[r]] != 0U;
+        });
+      } else {
+        const StringSlice* sd = col.StringSlices().data();
+        FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
+          if (lnulls && col.IsNull(r)) {
+            return false;
+          }
+          const bool in_set = m.string_values->contains(sd[r].View());
+          return m.negated ? !in_set : in_set;
+        });
+      }
+      first = false;
+      if (out_sel->empty()) {
+        return true;
+      }
+      continue;
+    }
     ApplyIntMembershipFilter(
         n, lnulls, [&](size_t i) noexcept { return col.IsNull(i); },
         col.IntegerData().data(), m, first, out_sel);
@@ -2527,7 +2574,17 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
         continue;
       }
       if (!IsSupportedIntMembership(m, sc.Type(), sc.IsUnsigned())) {
-        return false;
+        const bool is_dict_str_membership =
+            !m.packed_pair_col2.has_value() &&
+            m.distinct_witness_minmax == nullptr && !m.existence &&
+            m.string_values != nullptr &&
+            m.domain_type == ValueType::kVarChar &&
+            sc.Type() == ValueType::kVarChar && sc.GetCollation() == 0 &&
+            cb.dict != nullptr && cb.dict->active &&
+            cb.dict_codes.size() >= r0 + take;
+        if (!is_dict_str_membership) {
+          return false;
+        }
       }
     }
     for (const slot_t nc : row_filter_->not_null_columns) {
@@ -2732,6 +2789,37 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
       const uint8_t* nulls = (cb.has_null && cb.Nulls().size() >= r0 + take)
                                  ? (cb.Nulls().data() + r0)
                                  : nullptr;
+      if (m.string_values != nullptr) {
+        if ((m.negated && m.contains_null) ||
+            (!m.negated && m.string_values->empty())) {
+          out_sel->clear();
+          return true;
+        }
+        const size_t entry_count = cb.dict->StringEntryCount();
+        std::array<uint8_t, 256> code_ok{};
+        for (size_t c = 0; c < entry_count && c < 255; ++c) {
+          const bool in_set =
+              m.string_values->contains(cb.dict->StringEntryAt(c));
+          code_ok[c] = (m.negated ? !in_set : in_set) ? 1U : 0U;
+        }
+        const uint8_t* codes = cb.dict_codes.data() + r0;
+        if (nulls != nullptr) {
+          FilterIndices(take, first, out_sel,
+                        [codes, nulls, &code_ok](size_t r) noexcept {
+                          return nulls[r] == 0U && code_ok[codes[r]] != 0U;
+                        });
+        } else {
+          FilterIndices(take, first, out_sel,
+                        [codes, &code_ok](size_t r) noexcept {
+                          return code_ok[codes[r]] != 0U;
+                        });
+        }
+        first = false;
+        if (out_sel->empty()) {
+          return true;
+        }
+        continue;
+      }
       auto is_null = [nulls](size_t i) noexcept { return nulls[i] != 0U; };
       const int64_t* data = nullptr;
       if (!cb.int_cells.empty()) {
