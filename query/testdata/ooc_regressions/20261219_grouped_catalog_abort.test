@@ -1,0 +1,13 @@
+-- sql_ooc_fuzzer regression
+-- seed: 205
+-- profile: pool=0 columnar=0 opmem=0 spill=0 temp=0 route=0
+-- failure: check agg(t#) mismatch :: op 8 `check agg t2`: check agg(t2) mismatch: SELECT g, COUNT(*), COUNT(v), SUM(v), MIN(k), MAX(k), SUM(LENGTH(pad)), MAX(t) FROM t2 GROUP BY g ORDER BY g |   expected 1 rows, engine returned 0 |   row 0: expected [I:0|I:6|I:6|I:6|I:5995|I:6000|I:27|S:dddd] got [<none>]
+create t2 1 4 2 3 11 1
+ins_bulk t2 5995 6000 610
+commit
+index t2 ix0 uk
+check agg t2
+abort
+check scan t2
+check count t2
+check agg t2

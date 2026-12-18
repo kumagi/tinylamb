@@ -5036,8 +5036,7 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   const bool can_thread_cache_core =
       !shared_core && !core_fingerprint.empty() && database_ != nullptr &&
       !rd::ContainsQuery(core.where_) && !HasSessionLocalDefinitions() &&
-      ctx.txn_.SnapshotTimestamp() >= database_->LastCatalogCommitTimestamp() &&
-      !AnyResolvedTableHasClusteredOrder(ctx);
+      IsCatalogClean(ctx, *database_) && !AnyResolvedTableHasClusteredOrder(ctx);
   string core_cache_key;
   if (can_thread_cache_core) {
     std::ostringstream ks;
@@ -10169,9 +10168,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     compiled->kind = CompiledPlan::Kind::kSelect;
     compiled->database = database_;
     compiled->epoch = database_->SchemaEpoch();
-    const bool snapshot_current =
-        ctx.txn_.SnapshotTimestamp() >= database_->LastCatalogCommitTimestamp();
-    if (!snapshot_current) {
+    if (!IsCatalogClean(ctx, *database_)) {
       return WithPlanExplain(std::move(executor), std::move(plan));
     }
     compiled->opt_bits = CurrentPlanOptToggleBits();
