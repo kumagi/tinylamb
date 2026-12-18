@@ -1539,6 +1539,8 @@ bool PlanHasGroupedAggregation(const Plan& p) {
         return !agg->GroupKeys().empty() &&
                agg->OrderCollation() != Collation::kCaseInsensitive;
       }
+      case PlanKind::kOther:
+        return cur->HasGroupedAggregation();
       default:
         return false;
     }
@@ -1562,20 +1564,67 @@ bool DynamicFilterIsProfitable(const Plan& build, const Cols& bcols,
   double surv =
       DynamicFilterSurvivalRate(build, bcols, brows, probe, pcols, prows);
   if (grouped_probe && pcols.size() == 1) {
-    const PlanBase* cur = probe.get();
-    while (cur != nullptr && cur->NodeKind() != PlanKind::kAggregation) {
-      if (cur->NodeKind() == PlanKind::kRelationRename) {
-        cur = static_cast<const RelationRenamePlan*>(cur)->GetSource().get();
-      } else if (cur->NodeKind() == PlanKind::kProjection) {
-        cur = static_cast<const ProjectionPlan*>(cur)->GetSource().get();
-      } else if (cur->NodeKind() == PlanKind::kSelection) {
-        cur = static_cast<const SelectionPlan*>(cur)->Src().get();
+    Plan cur_plan = probe;
+    std::optional<CN> traced_col = pcols[0];
+    while (cur_plan != nullptr &&
+           cur_plan->NodeKind() != PlanKind::kAggregation) {
+      if (cur_plan->NodeKind() == PlanKind::kRelationRename) {
+        const auto* rn = static_cast<const RelationRenamePlan*>(cur_plan.get());
+        const int off = cur_plan->GetSchema().Offset(*traced_col);
+        cur_plan = rn->GetSource();
+        if (off >= 0 &&
+            static_cast<size_t>(off) < cur_plan->GetSchema().ColumnCount()) {
+          traced_col = cur_plan->GetSchema().GetColumn(off).Name();
+        }
+      } else if (cur_plan->NodeKind() == PlanKind::kProjection) {
+        const auto* pr = static_cast<const ProjectionPlan*>(cur_plan.get());
+        const int off = cur_plan->GetSchema().Offset(*traced_col);
+        cur_plan = pr->GetSource();
+        if (off >= 0 && static_cast<size_t>(off) < pr->Columns().size() &&
+            pr->Columns()[off].expression &&
+            pr->Columns()[off].expression->Type() == TT::kColumnValue) {
+          traced_col =
+              pr->Columns()[off].expression->AsColumnValue().GetColumnName();
+        }
+      } else if (cur_plan->NodeKind() == PlanKind::kSelection) {
+        cur_plan = static_cast<const SelectionPlan*>(cur_plan.get())->Src();
+      } else if (cur_plan->NodeKind() == PlanKind::kOther) {
+        std::vector<size_t> slot_map;
+        Plan child = cur_plan->FilterTransparentChild(&slot_map);
+        if (!child) {
+          cur_plan = nullptr;
+          break;
+        }
+        const int off = cur_plan->GetSchema().Offset(*traced_col);
+        if (off >= 0 && static_cast<size_t>(off) < slot_map.size() &&
+            slot_map[static_cast<size_t>(off)] <
+                child->GetSchema().ColumnCount()) {
+          traced_col = child->GetSchema()
+                           .GetColumn(slot_map[static_cast<size_t>(off)])
+                           .Name();
+        } else {
+          traced_col.reset();
+        }
+        cur_plan = std::move(child);
+        if (!cur_plan->HasGroupedAggregation()) {
+          if (traced_col.has_value()) {
+            const double child_dom =
+                JoinKeyDomainEstimate(cur_plan, {*traced_col});
+            const double bd = JoinKeyDomainEstimate(build, bcols);
+            const double eb = bd >= 1.0 ? std::min(bd, brows) : brows;
+            if (child_dom >= 1.0) {
+              surv = std::clamp(eb / child_dom, 0.0, 1.0);
+            }
+          }
+          cur_plan = nullptr;
+          break;
+        }
       } else {
-        cur = nullptr;
+        cur_plan = nullptr;
       }
     }
-    if (cur != nullptr) {
-      const auto* agg = static_cast<const AggregationPlan*>(cur);
+    if (cur_plan != nullptr) {
+      const auto* agg = static_cast<const AggregationPlan*>(cur_plan.get());
       if (agg->Child() && agg->GroupKeys().size() == 1 &&
           agg->GroupKeys()[0].expression &&
           agg->GroupKeys()[0].expression->Type() == TT::kColumnValue) {

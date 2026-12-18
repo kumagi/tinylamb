@@ -9,6 +9,7 @@
 
 #include "common/join_kind.hpp"
 #include "expression/column_value.hpp"
+#include "expression/statement.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/apply_plan.hpp"
 #include "plan/band_join_plan.hpp"
@@ -248,15 +249,91 @@ std::vector<ColumnOrigin> CollectComponent(
       }
       return origins;
     }
-      RPT_PUSH1(kAggregation, AggregationPlan, Child);
-      RPT_PUSH1(kGroupBy, GroupByPlan, Child);
+    case PlanKind::kAggregation: {
+      const auto* agg = As<AggregationPlan>(node);
+      if (agg->GroupKeys().empty()) {
+        push(agg->Child());
+        return origins;
+      }
+      std::optional<size_t> leaf;
+      const auto co = CollectComponent(agg->Child(), comp, nested, &leaf);
+      const Schema& cs = agg->Child()->GetSchema();
+      const auto& gkeys = agg->GroupKeys();
+      for (size_t i = 0; i < gkeys.size() && i < origins.size(); ++i) {
+        const Expression& e = gkeys[i].expression;
+        if (e && e->NodeKind() == TypeTag::kColumnValue) {
+          const int off = cs.Offset(e->AsColumnValue().GetColumnName());
+          if (off >= 0 && static_cast<size_t>(off) < co.size()) {
+            origins[i] = co[static_cast<size_t>(off)];
+          }
+        }
+      }
+      return origins;
+    }
+    case PlanKind::kGroupBy: {
+      const auto* gb = As<GroupByPlan>(node);
+      const auto& stmt = gb->Statement();
+      auto has_window = [](const auto& self, const Expression& e) -> bool {
+        if (!e) return false;
+        if (e->NodeKind() == TypeTag::kWindowFunctionExp) return true;
+        for (const Expression& ch : ExpressionChildren(e)) {
+          if (self(self, ch)) return true;
+        }
+        return false;
+      };
+      const bool can_propagate =
+          stmt != nullptr && !stmt->IsGroupAll() && !stmt->GroupBy().empty() &&
+          !stmt->HasLimit() && stmt->Offset() == 0 &&
+          stmt->Qualify() == nullptr &&
+          std::ranges::none_of(stmt->SelectList(), [&](const auto& ne) {
+            return has_window(has_window, ne.expression);
+          });
+      if (!can_propagate) {
+        push(gb->Child());
+        return origins;
+      }
+      std::optional<size_t> leaf;
+      const auto co = CollectComponent(gb->Child(), comp, nested, &leaf);
+      const Schema& cs = gb->Child()->GetSchema();
+      std::vector<size_t> group_slots;
+      group_slots.reserve(stmt->GroupBy().size());
+      for (const Expression& ge : stmt->GroupBy()) {
+        if (ge && ge->NodeKind() == TypeTag::kColumnValue) {
+          const int off = cs.Offset(ge->AsColumnValue().GetColumnName());
+          if (off >= 0 && static_cast<size_t>(off) < co.size()) {
+            group_slots.push_back(static_cast<size_t>(off));
+          }
+        }
+      }
+      const auto& sl = stmt->SelectList();
+      for (size_t i = 0; i < sl.size() && i < origins.size(); ++i) {
+        const Expression& e = sl[i].expression;
+        if (e && e->NodeKind() == TypeTag::kColumnValue) {
+          const int off = cs.Offset(e->AsColumnValue().GetColumnName());
+          if (off >= 0 && static_cast<size_t>(off) < co.size() &&
+              std::ranges::find(group_slots, static_cast<size_t>(off)) !=
+                  group_slots.end()) {
+            origins[i] = co[static_cast<size_t>(off)];
+          }
+        }
+      }
+      return origins;
+    }
       RPT_PUSH1(kMinMaxIndex, MinMaxIndexPlan, Child);
       RPT_PUSH1(kIndexSkipScan, IndexSkipScanPlan, GetSource);
       RPT_PUSH1(kSort, SortPlan, Child);
       RPT_PUSH1(kIncrementalSort, IncrementalSortPlan, Child);
       RPT_PUSH1(kTopN, TopNPlan, Child);
       RPT_PUSH1(kLimit, LimitPlan, Src);
-      RPT_PUSH1(kDistinct, DistinctPlan, Child);
+    case PlanKind::kDistinct: {
+      const auto* dist = As<DistinctPlan>(node);
+      if (dist->HasDistinctOn()) {
+        push(dist->Child());
+        return origins;
+      }
+      std::optional<size_t> leaf;
+      return CollectComponent(dist->Child(), comp, nested, &leaf);
+    }
       RPT_PUSH1(kSortDistinct, SortDistinctPlan, Child);
       RPT_PUSH1(kWindow, WindowPlan, GetSource);
       RPT_PUSH1(kSample, SamplePlan, Child);
@@ -278,8 +355,21 @@ std::vector<ColumnOrigin> CollectComponent(
     case PlanKind::kDummyScan:
     case PlanKind::kEmpty:
     case PlanKind::kSkipScanDistinct:
-    case PlanKind::kOther:
-      break;
+    case PlanKind::kOther: {
+      std::vector<size_t> slot_map;
+      Plan child = node->FilterTransparentChild(&slot_map);
+      if (!child) {
+        break;
+      }
+      std::optional<size_t> leaf;
+      const auto co = CollectComponent(child, comp, nested, &leaf);
+      for (size_t i = 0; i < slot_map.size() && i < origins.size(); ++i) {
+        if (slot_map[i] < co.size()) {
+          origins[i] = co[slot_map[i]];
+        }
+      }
+      return origins;
+    }
   }
 #undef RPT_PUSH1
 #undef RPT_PUSH2

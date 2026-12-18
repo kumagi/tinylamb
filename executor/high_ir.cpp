@@ -179,6 +179,88 @@ class BoundFragment final : public PlanBase {
   std::string ToString() const override {
     return code.back().label.empty() ? "High IR" : code.back().label;
   }
+  bool HasGroupedAggregation() const noexcept override {
+    if (!child) return false;
+    bool saw_reduce = false;
+    for (const auto& op : code) {
+      switch (op.op) {
+        case HighOp::kFilter:
+        case HighOp::kAlias:
+        case HighOp::kMap:
+          break;
+        case HighOp::kReduce:
+          if (op.groups.empty()) return false;
+          saw_reduce = true;
+          break;
+        case HighOp::kDistinct:
+          if (!op.columns.empty()) return false;
+          break;
+        default:
+          return false;
+      }
+    }
+    return saw_reduce || child->HasGroupedAggregation();
+  }
+  Plan FilterTransparentChild(
+      std::vector<size_t>* out_to_child_slot) const override {
+    if (!child) return nullptr;
+    constexpr size_t kNoSlot = std::numeric_limits<size_t>::max();
+    const Schema* cur_schema = &child->GetSchema();
+    std::vector<size_t> cur_map(cur_schema->ColumnCount());
+    for (size_t i = 0; i < cur_map.size(); ++i) cur_map[i] = i;
+    for (const auto& op : code) {
+      switch (op.op) {
+        case HighOp::kFilter:
+        case HighOp::kAlias:
+          cur_schema = &op.schema;
+          break;
+        case HighOp::kDistinct:
+          if (!op.columns.empty()) return nullptr;
+          cur_schema = &op.schema;
+          break;
+        case HighOp::kMap: {
+          std::vector<size_t> next_map(op.schema.ColumnCount(), kNoSlot);
+          for (size_t i = 0; i < op.columns.size() && i < next_map.size();
+               ++i) {
+            const Expression& e = op.columns[i].expression;
+            if (e && e->NodeKind() == TypeTag::kColumnValue) {
+              const int off =
+                  cur_schema->Offset(e->AsColumnValue().GetColumnName());
+              if (off >= 0 && static_cast<size_t>(off) < cur_map.size()) {
+                next_map[i] = cur_map[static_cast<size_t>(off)];
+              }
+            }
+          }
+          cur_map = std::move(next_map);
+          cur_schema = &op.schema;
+          break;
+        }
+        case HighOp::kReduce: {
+          if (op.groups.empty()) return nullptr;
+          std::vector<size_t> next_map(op.schema.ColumnCount(), kNoSlot);
+          for (size_t i = 0; i < op.groups.size() && i < next_map.size(); ++i) {
+            const Expression& e = op.groups[i].expression;
+            if (e && e->NodeKind() == TypeTag::kColumnValue) {
+              const int off =
+                  cur_schema->Offset(e->AsColumnValue().GetColumnName());
+              if (off >= 0 && static_cast<size_t>(off) < cur_map.size()) {
+                next_map[i] = cur_map[static_cast<size_t>(off)];
+              }
+            }
+          }
+          cur_map = std::move(next_map);
+          cur_schema = &op.schema;
+          break;
+        }
+        default:
+          return nullptr;
+      }
+    }
+    if (out_to_child_slot != nullptr) {
+      *out_to_child_slot = std::move(cur_map);
+    }
+    return child;
+  }
   const Plan child;
   const HighProgram::Tail code;
 

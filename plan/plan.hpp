@@ -104,6 +104,22 @@ class PlanBase {
     return PlanKind::kOther;
   }
 
+  // True when this node (or a filter-transparent wrapper around it) performs a
+  // grouped aggregation whose group keys can safely receive dynamic / RPT
+  // filters from an enclosing inner or semi join.
+  [[nodiscard]] virtual bool HasGroupedAggregation() const noexcept {
+    return false;
+  }
+
+  // When this node is a filter-transparent wrapper (such as a High IR fragment
+  // of Map/Filter/Alias/Reduce/Distinct), returns its child plan and fills
+  // `out_to_child_slot[i]` with the child slot flowing to output slot `i`
+  // (or `std::numeric_limits<size_t>::max()` for non-passthrough columns).
+  [[nodiscard]] virtual std::shared_ptr<PlanBase> FilterTransparentChild(
+      std::vector<size_t>* /*out_to_child_slot*/) const {
+    return nullptr;
+  }
+
   // All built-in physical nodes enter the same High IR importer.
   Executor EmitExecutor(TransactionContext& txn) const;
 
