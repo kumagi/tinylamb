@@ -104,10 +104,6 @@ struct HighRegion {
   std::string work_table;
   std::vector<slot_t> captures;
   bool cacheable{};
-  // Captures are logical slots of the caller, remapped when the input is
-  // compacted.
-  [[nodiscard]] std::optional<size_t> PhysicalSlot(size_t i,
-                                                   const Schema& schema) const;
   Status error{Status::kSuccess};
 };
 class HighProgram {

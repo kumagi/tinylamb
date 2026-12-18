@@ -35,6 +35,7 @@
 #include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/window_eval.hpp"
+#include "executor/pipeline_lowering.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
@@ -44,6 +45,7 @@
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "index/index_schema.hpp"
+#include "plan/recursive_cte_plan.hpp"
 #include "query/sql_engine.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
@@ -1175,12 +1177,10 @@ TEST(PipelineP3bTest,
 
   int apply_calls = 0;
   PipelineContext apply_ctx(&txn, QueryMemoryGrant{});
-  apply_ctx.subquery_executor =
-      [&](TransactionContext& /*tx*/, const SelectStatement& /*stmt*/,
-          const relational_detail::Scope* outer,
-          const std::unordered_map<
-              std::string, std::shared_ptr<relational_detail::Relation>>&
-          /*ctes*/) -> StatusOr<relational_detail::Relation> {
+  apply_ctx.subquery_executor = [&](TransactionContext& /*tx*/,
+                                    const SelectStatement& /*stmt*/,
+                                    const relational_detail::Scope* outer)
+      -> StatusOr<relational_detail::Relation> {
     ++apply_calls;
     relational_detail::Relation rel;
     rel.schema = inner_schema;
@@ -1218,39 +1218,44 @@ TEST(PipelineP3bTest,
   EXPECT_EQ(apply_out[0], Row({Value(int64_t{3}), Value(int64_t{300})}));
   EXPECT_EQ(apply_out[1], Row({Value(int64_t{7}), Value(int64_t{700})}));
 
-  int cte_calls = 0;
-  PipelineContext cte_ctx(&txn, QueryMemoryGrant{});
-  cte_ctx.subquery_executor =
-      [&](TransactionContext& /*tx*/, const SelectStatement& /*stmt*/,
-          const relational_detail::Scope* /*outer*/,
-          const std::unordered_map<
-              std::string, std::shared_ptr<relational_detail::Relation>>&
-          /*ctes*/) -> StatusOr<relational_detail::Relation> {
-    ++cte_calls;
-    relational_detail::Relation rel;
-    rel.schema = inner_schema;
-    rel.rows.push_back(Row({Value(int64_t{42})}));
-    return rel;
+  int binds = 0;
+  PipelineContext::SubqueryExecuteFn scope;
+  scope.bind = [&](TransactionContext&, const SelectStatement&, HighRegion&,
+                   const Schema&,
+                   HighRegionScope&) -> StatusOr<std::shared_ptr<HighProgram>> {
+    ++binds;
+    HighProgram::Node values;
+    values.op = HighOp::kValues;
+    values.schema = inner_schema;
+    values.rows = std::make_shared<const std::vector<Row>>(
+        std::vector<Row>{Row({Value(42)})});
+    return std::make_shared<HighProgram>(HighProgram::Tail{std::move(values)});
   };
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const RecursiveTerms>, terms,
-                        RecursiveTerms::Bind("r_cte", dummy_query, false));
-  OocRecursiveCteSource cte("r_cte", terms, std::nullopt, inner_schema);
-  ASSERT_EQ(cte.Open(&cte_ctx), Status::kSuccess);
-  std::vector<Row> cte_out;
-  while (true) {
-    DataChunk batch;
-    ASSIGN_OR_ASSERT_FAIL(bool, got, cte.NextBatch(&cte_ctx, &batch, 16));
-    if (!got) {
-      break;
-    }
-    for (size_t r = 0; r < batch.Size(); ++r) {
-      cte_out.push_back(batch.RowAt(r));
-    }
-  }
+  auto plan = std::make_shared<RecursiveCtePlan>(nullptr, "r_cte", dummy_query,
+                                                 std::nullopt, inner_schema);
+  auto high = PipelineLowering::Bind(plan, txn, {}, {}, scope);
+  PipelineGraph graph;
+  ASSERT_EQ(PipelineLowering::LowerHigh(high, txn, &graph), Status::kSuccess);
+  ASSERT_EQ(graph.loops.size(), 1u);
+  const auto& anchor = graph.loops.front()->anchor;
+  ASSERT_NE(anchor.target, nullptr);
+  ASSERT_EQ(anchor.target->stages.size(), 1u);
+  const auto* source = anchor.target->stages.front().source.get();
 
-  EXPECT_EQ(cte_calls, 1);
-  ASSERT_EQ(cte_out.size(), 1U);
-  EXPECT_EQ(cte_out[0], Row({Value(int64_t{42})}));
+  for (int run = 0; run < 2; ++run) {
+    ASSIGN_OR_ASSERT_FAIL(relational_detail::Relation, result,
+                          anchor.Invoke(txn, nullptr));
+    ASSERT_EQ(result.InMemoryRows().size(), 1u);
+    EXPECT_EQ(result.InMemoryRows()[0], Row({Value(42)}));
+    EXPECT_EQ(anchor.target->stages.front().source.get(), source);
+  }
+  PipelineExecutor cte(&txn, std::move(graph));
+  Row row;
+  ASSERT_TRUE(cte.Next(&row, nullptr));
+  EXPECT_EQ(row, Row({Value(42)}));
+  EXPECT_FALSE(cte.Next(&row, nullptr));
+  ASSERT_EQ(cte.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(binds, 1);
   EXPECT_EQ(txn.Abort(), Status::kSuccess);
 }
 

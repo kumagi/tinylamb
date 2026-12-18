@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #ifndef TINYLAMB_EXECUTOR_DETAIL_HIGH_ACCESS_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_HIGH_ACCESS_HPP
+#include <functional>
 #include <limits>
 
 #include "common/late_materialization.hpp"
@@ -43,10 +44,16 @@ struct HighScan {
   Expression where;
   std::vector<NamedExpression> select;
   Schema schema;
-  std::shared_ptr<ExecutorBase> Open(HighOp op, TransactionContext& txn) const;
-  std::shared_ptr<ExecutorBase> OpenIndex(TransactionContext& txn) const;
-  std::shared_ptr<ExecutorBase> OpenCovering(TransactionContext& txn) const;
-  std::shared_ptr<ExecutorBase> OpenDistinct(TransactionContext& txn) const;
+  using Fallback =
+      std::function<std::shared_ptr<ExecutorBase>(TransactionContext&)>;
+  std::shared_ptr<ExecutorBase> Open(HighOp op, TransactionContext& txn,
+                                     const Fallback& fallback) const;
+  std::shared_ptr<ExecutorBase> OpenIndex(TransactionContext& txn,
+                                          const Fallback& fallback) const;
+  std::shared_ptr<ExecutorBase> OpenCovering(TransactionContext& txn,
+                                             const Fallback& fallback) const;
+  std::shared_ptr<ExecutorBase> OpenDistinct(TransactionContext& txn,
+                                             const Fallback& fallback) const;
 };
 struct HighJoin {
   const Table* table{};

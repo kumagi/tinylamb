@@ -1409,11 +1409,8 @@ TEST(PipelineP3aTest, FusedColumnarFilterAggSupportsAvgDoubleDateAndOverflow) {
   PipelineLoweringOptions opts;
   opts.capture_explain = true;
   opts.requested_dop = 4;
-  opts.subquery_executor =
-      [](TransactionContext&, const SelectStatement&,
-         const relational_detail::Scope*,
-         const std::unordered_map<
-             std::string, std::shared_ptr<relational_detail::Relation>>&)
+  opts.subquery_executor = [](TransactionContext&, const SelectStatement&,
+                              const relational_detail::Scope*)
       -> StatusOr<relational_detail::Relation> {
     return StatusError(StatusCode::kNotImplemented, "sentinel");
   };

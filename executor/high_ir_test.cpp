@@ -12,7 +12,9 @@
 #include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
+#include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "executor/detail/relation.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -24,6 +26,7 @@
 #include "plan/full_scan_plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
+#include "plan/recursive_cte_plan.hpp"
 #include "plan/set_operation_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
@@ -203,14 +206,114 @@ TEST(HighProgramTest, CorrelatedRegionRetainsOnlyCapturedColumnsAfterBinding) {
   for (int run = 0; run < 2; ++run) {
     PipelineGraph graph;
     ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));
+    ASSERT_NE(graph.subquery_executor.calls, nullptr);
+    ASSERT_EQ(graph.subquery_executor.calls->entries.size(), 1u);
+    const auto& call = graph.subquery_executor.calls->entries.front();
+    ASSERT_NE(call.target, nullptr);
+    const auto body = call.target;
+    ASSERT_EQ(body->stages.size(), 1u);
+    ASSERT_EQ(body->batches.size(), 1u);
+    const auto* code_address = &body->batches.front();
+    auto first = std::make_shared<PipelineFrame>();
+    auto second = std::make_shared<PipelineFrame>();
+    first->captures = {Value(11)};
+    second->captures = {Value(13)};
+    PipelineExecutor left(&ctx, body, first);
+    PipelineExecutor right(&ctx, body, second);
+    Row sample;
+    ASSERT_TRUE(left.Next(&sample, nullptr));
+    EXPECT_EQ(sample, Row({Value(11)}));
+    ASSERT_TRUE(right.Next(&sample, nullptr));
+    EXPECT_EQ(sample, Row({Value(13)}));
+    EXPECT_FALSE(left.Next(&sample, nullptr));
+    EXPECT_FALSE(right.Next(&sample, nullptr));
+    ASSERT_SUCCESS(left.GetStatus());
+    ASSERT_SUCCESS(right.GetStatus());
+
     PipelineExecutor exec(&ctx, std::move(graph));
     Row row;
     std::vector<int64_t> values;
     while (exec.Next(&row, nullptr)) values.push_back(row[0].AsInt64());
     ASSERT_SUCCESS(exec.GetStatus());
     EXPECT_EQ(values, (std::vector<int64_t>{5, 7, 9}));
+    EXPECT_EQ(&body->batches.front(), code_address);
+    ASSERT_SUCCESS(body->Verify());
   }
   EXPECT_EQ(binds, 1U);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST(HighProgramTest,
+     RecursiveStepReusesCompiledStagesWithIndependentDeltaReaders) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("step_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const Schema schema("r", {Column("n", ValueType::kInt64)});
+  auto body = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{
+          NamedExpression("n", ConstantValueExp(Value(1)))},
+      std::vector<std::string>{}, nullptr);
+  body->AddUnionAll(std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{NamedExpression("n", ColumnValueExp("n"))},
+      std::vector<std::string>{"r"}, nullptr));
+  auto plan = std::make_shared<RecursiveCtePlan>(nullptr, "r", body,
+                                                 std::nullopt, schema);
+  PipelineContext::SubqueryExecuteFn scope;
+  size_t binds = 0;
+  scope.bind = [&](TransactionContext&, const SelectStatement&,
+                   HighRegion& call, const Schema&,
+                   HighRegionScope&) -> StatusOr<std::shared_ptr<HighProgram>> {
+    ++binds;
+    HighProgram::Node input;
+    input.schema = schema;
+    if (call.kind == HighRegion::Kind::kAnchor) {
+      input.op = HighOp::kValues;
+      input.rows = std::make_shared<const std::vector<Row>>(
+          std::vector<Row>{Row({Value(1)})});
+      return std::make_shared<HighProgram>(HighProgram::Tail{input});
+    }
+    input.op = HighOp::kDelta;
+    input.label = call.work_table;
+    HighProgram::Node sort;
+    sort.op = HighOp::kOrder;
+    sort.schema = schema;
+    sort.order.push_back({ColumnValueExp("r.n"), true, true, Collation::kNone});
+    sort.inputs = {{0, {}, {}}};
+    return std::make_shared<HighProgram>(HighProgram::Tail{input, sort});
+  };
+  PipelineGraph graph;
+  {
+    auto high = PipelineLowering::Bind(plan, ctx, {}, {}, scope);
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(high, ctx, &graph));
+  }
+  ASSERT_EQ(graph.loops.size(), 1u);
+  ASSERT_EQ(graph.loops.front()->steps.size(), 1u);
+  const auto& step = graph.loops.front()->steps.front().call;
+  ASSERT_NE(step.target, nullptr);
+  ASSERT_EQ(step.target->stages.size(), 2u);
+  ASSERT_EQ(step.target->batches.size(), 2u);
+  ASSERT_TRUE(step.target->barrier.has_value());
+  const auto* barrier = &*step.target->barrier;
+  const auto* writer = step.target->stages.front().output_binding.get();
+  ASSERT_NE(writer, nullptr);
+
+  EXPECT_FALSE(step.Invoke(ctx, nullptr).HasValue());
+  for (int n : {9, 4, 7}) {
+    auto delta = std::make_shared<relational_detail::Relation>();
+    delta->schema = schema;
+    delta->rows = {Row({Value(n)}), Row({Value(n - 1)})};
+    ASSIGN_OR_ASSERT_FAIL(relational_detail::Relation, result,
+                          step.Invoke(ctx, nullptr, nullptr, delta));
+    ASSERT_EQ(result.InMemoryRows().size(), 2u);
+    EXPECT_EQ(result.InMemoryRows()[0], Row({Value(n - 1)}));
+    EXPECT_EQ(result.InMemoryRows()[1], Row({Value(n)}));
+    EXPECT_EQ(step.target->stages.front().output_binding.get(), writer);
+    EXPECT_EQ(writer->Bound(), nullptr);
+    EXPECT_EQ(&*step.target->barrier, barrier);
+    ASSERT_SUCCESS(step.target->Verify());
+  }
+  EXPECT_EQ(binds, 2u);
   ASSERT_SUCCESS(ctx.Abort());
 }
 
@@ -673,7 +776,7 @@ TEST(HighProgramTest, WaveBudgetsAccountForResidentStateBeforeWorkersStart) {
       QueryMemoryGrant, grant,
       QueryMemoryCoordinator::Global().AcquireGrant(4U << 20, 1U << 20));
   PipelineContext ctx(nullptr, std::move(grant));
-  std::array<PipelineStage, 2> wave;
+  std::array<PipelineStageState, 2> wave;
   auto full = ctx.OperatorBudgetBytes();
   ASSERT_GT(full, 0U);
 

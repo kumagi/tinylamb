@@ -2839,24 +2839,8 @@ void OocLazyCrossJoinSource::DumpExplain(std::ostream& out, int indent) const {
 
 // --- 4. OocRecursiveCteSource ---
 
-namespace {
-
-StatusOr<relational_detail::Relation> ExecuteSubqueryWithContext(
-    PipelineContext* ctx, TransactionContext& txn,
-    const SelectStatement& statement, const relational_detail::Scope* outer,
-    const relational_detail::CteMap& inherited_ctes) {
-  if (ctx != nullptr && ctx->subquery_executor) {
-    return ctx->subquery_executor(txn, statement, outer, inherited_ctes);
-  }
-  return StatusError(
-      StatusCode::kRuntimeError,
-      "recursive CTE requires PipelineContext::subquery_executor");
-}
-
-}  // namespace
-
 OocRecursiveCteSource::OocRecursiveCteSource(
-    std::string cte_name, std::shared_ptr<const RecursiveTerms> terms,
+    std::string cte_name, std::shared_ptr<const PipelineLoop> terms,
     std::optional<RecursiveDepthSpec> depth_spec, Schema output_schema)
     : cte_name_(std::move(cte_name)),
       terms_(std::move(terms)),
@@ -3087,7 +3071,8 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
   initialized_ = false;
   const size_t budget = JoinBudget(ctx);
   result_store_ = MakeSpillStore(ctx, budget / 2, AlwaysSpill(), true);
-  if (!terms_ || !terms_->anchor) return InvalidArg("unbound recursive CTE");
+  if (!terms_ || !terms_->anchor.binding)
+    return InvalidArg("unbound recursive CTE");
   auto finish_store = [&]() -> Status {
     RETURN_IF_FAIL(result_store_->Seal());
     RETURN_IF_FAIL(result_store_->ResetCursor());
@@ -3096,18 +3081,14 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
   };
   constexpr size_t kMaxIterations = 1024;
   constexpr size_t kMaxRows = 10'000'000;
+  const auto& parent = ctx->subquery_executor.frame;
+  ASSIGN_OR_RETURN(relational_detail::Relation, anchor_res,
+                   terms_->anchor.Invoke(*ctx->txn, parent));
   if (terms_->single) {
-    ASSIGN_OR_RETURN(relational_detail::Relation, executed,
-                     ExecuteSubqueryWithContext(ctx, *ctx->txn, *terms_->anchor,
-                                                nullptr, {}));
-    RETURN_IF_FAIL(AppendRelationToStore(ctx, executed, result_store_.get()));
+    RETURN_IF_FAIL(AppendRelationToStore(ctx, anchor_res, result_store_.get()));
     return finish_store();
   }
   const bool distinct = terms_->distinct;
-  const auto& anchor = *terms_->anchor;
-  ASSIGN_OR_RETURN(
-      relational_detail::Relation, anchor_res,
-      ExecuteSubqueryWithContext(ctx, *ctx->txn, anchor, nullptr, {}));
   RETURN_IF_FAIL(anchor_res.FinishSpill());
 
   const bool track_depth = depth_spec_.has_value();
@@ -3426,9 +3407,8 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
       });
     };
     for (const auto& entry : anchor_branches) {
-      ASSIGN_OR_RETURN(
-          relational_detail::Relation, branch,
-          ExecuteSubqueryWithContext(ctx, *ctx->txn, *entry.stmt, nullptr, {}));
+      ASSIGN_OR_RETURN(relational_detail::Relation, branch,
+                       entry.call.Invoke(*ctx->txn, parent));
       RETURN_IF_FAIL(ingest_rel(branch, entry.match, false, 0, anchor_sorter,
                                 delta.get(), &cur_db, nullptr));
     }
@@ -3448,7 +3428,7 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
         converged = true;
         break;
       }
-      relational_detail::CteMap loop_ctes{{cte_name_, delta}};
+
       ClearCteExecRuntimeCaches(ctx->txn->execution_runtime());
       auto next_delta = std::make_shared<relational_detail::Relation>(
           ctx->txn->execution_runtime());
@@ -3493,8 +3473,7 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
       uint64_t added = 0;
       for (const auto& entry : rec_branches) {
         ASSIGN_OR_RETURN(relational_detail::Relation, branch,
-                         ExecuteSubqueryWithContext(ctx, *ctx->txn, *entry.stmt,
-                                                    nullptr, loop_ctes));
+                         entry.call.Invoke(*ctx->txn, parent, nullptr, delta));
         RETURN_IF_FAIL(promote_ci(branch));
         RETURN_IF_FAIL(ingest_rel(branch, entry.match, true, depth, cand_sorter,
                                   next_delta.get(), &next_db, &added));
@@ -3707,9 +3686,9 @@ StatusOr<bool> OocApplySource::NextBatch(PipelineContext* ctx, DataChunk* out,
         if (!hit) {
           relational_detail::Scope scope{.row = &cur_outer_row_,
                                          .schema = &outer_schema_};
-          ASSIGN_OR_RETURN(relational_detail::Relation, rel,
-                           ExecuteSubqueryWithContext(ctx, *txn_, *inner_query_,
-                                                      &scope, {}));
+          ASSIGN_OR_RETURN(
+              relational_detail::Relation, rel,
+              ctx->subquery_executor(*txn_, *inner_query_, &scope));
           if (inner_schema_.ColumnCount() == 0) {
             inner_schema_ = inner_alias_.empty()
                                 ? rel.schema

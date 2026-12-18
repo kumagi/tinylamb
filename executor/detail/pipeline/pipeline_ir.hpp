@@ -69,18 +69,29 @@ struct PipelineExecutionMetrics {
 
 // Shared execution state for one compiled PipelineGraph execution.
 struct PipelineStage;
+struct PipelineStageState;
+struct PipelineGraph;
+struct PipelineCall;
+struct PipelineCalls;
+struct PipelineLoop;
+struct PipelineStatePlan;
+struct PipelineFrame {
+  // Forward publications through scopes that do not themselves read the CTE.
+  // The publishing context owns the relation, grant and spill store.
+  std::map<uint64_t, std::weak_ptr<OocSharedCteState>> publications;
+  std::vector<Value> captures;
+  std::unordered_map<size_t, std::shared_ptr<const relational_detail::Relation>>
+      deltas;
+};
 class PipelineSink;
 class PipelineContext {
  public:
   // Execution and dependency analysis share the lexical scope captured by
   // the SQL binder. A CTE may shadow an outer column of the same name.
   struct SubqueryExecuteFn {
-    using Ctes =
-        std::unordered_map<std::string,
-                           std::shared_ptr<relational_detail::Relation>>;
     using Callback = std::function<StatusOr<relational_detail::Relation>(
         TransactionContext&, const SelectStatement&,
-        const relational_detail::Scope*, const Ctes&)>;
+        const relational_detail::Scope*)>;
     Callback execute;
     // Compile a lexical body with typed capture and work-table inputs.
     using Binder = std::function<StatusOr<std::shared_ptr<HighProgram>>(
@@ -88,7 +99,9 @@ class PipelineContext {
         HighRegionScope&)>;
     Binder bind;
     void BindCommand(std::shared_ptr<HighProgram> program);
-    std::function<const HighRegion*(const SelectStatement&)> lookup;
+    std::shared_ptr<const PipelineCalls> calls;
+    std::shared_ptr<const PipelineFrame> frame;
+    const PipelineCall* Lookup(const SelectStatement&) const;
     std::optional<Schema> outer_alias;
     std::function<const Schema*(const SelectStatement&, const std::string&)>
         inherited_schema;
@@ -97,11 +110,12 @@ class PipelineContext {
       requires(!std::same_as<std::remove_cvref_t<F>, SubqueryExecuteFn>)
     SubqueryExecuteFn(F&& fn) : execute(std::forward<F>(fn)) {}
     explicit operator bool() const noexcept {
-      return static_cast<bool>(execute) || static_cast<bool>(bind);
+      return calls != nullptr || static_cast<bool>(execute) ||
+             static_cast<bool>(bind);
     }
     StatusOr<relational_detail::Relation> operator()(
         TransactionContext&, const SelectStatement&,
-        const relational_detail::Scope*, const Ctes&) const;
+        const relational_detail::Scope*) const;
   };
 
   PipelineContext(TransactionContext* txn_in, QueryMemoryGrant grant_in,
@@ -123,7 +137,7 @@ class PipelineContext {
                : std::max<size_t>(size_t{16} << 10, stage_budget / workers);
   }
   // Published before dispatch. No stage mutates the wave while workers run.
-  void BeginWave(std::span<const PipelineStage> stages) noexcept;
+  void BeginWave(std::span<const PipelineStageState> stages) noexcept;
   [[nodiscard]] Status Reclaim(PipelineSink& sink,
                                std::optional<size_t> worker = {});
   [[nodiscard]] Status CheckCancelled() const noexcept;
@@ -150,8 +164,6 @@ class PipelineContext {
 
  public:
   SharedCteStates shared_cte_states;
-  static std::shared_ptr<OocSharedCteState> InheritedCte(
-      TransactionContext& txn, uint64_t identity);
 };
 
 // Pull-based chunk producer starting a pipeline.
@@ -536,6 +548,17 @@ struct PipelineStage {
   std::optional<size_t> ready_after{};
 };
 
+// Per-execution storage. Dependencies, scheduling metadata and compiled
+// control always belong to the immutable stage at the same ordinal.
+struct PipelineStageState {
+  const PipelineStage* layout{};
+  bool inherited{};
+  std::shared_ptr<PipelineSource> source;
+  std::vector<std::shared_ptr<PipelineOperator>> operators;
+  std::shared_ptr<PipelineSink> sink;
+  std::shared_ptr<DeferredPipelineSource> output_binding;
+};
+
 struct LoweredStream {
   std::shared_ptr<PipelineSource> source;
   std::vector<std::shared_ptr<PipelineOperator>> operators;
@@ -587,17 +610,57 @@ struct PipelineGraph {
   size_t requested_dop{1};
   bool capture_explain{true};
   PipelineContext::SubqueryExecuteFn subquery_executor{};
-  struct RegionFrame {
-    std::vector<Value> captures;
-    // Indexed by the controlling recursive instruction, including when
-    // nested WITH clauses shadow an enclosing name.
-    std::unordered_map<size_t,
-                       std::shared_ptr<const relational_detail::Relation>>
-        deltas;
-  };
-  std::shared_ptr<const RegionFrame> frame;
+  // Only repeatable bodies have a state plan. Their stages are immutable
+  // templates and never own an open cursor or a caller's data.
+  std::shared_ptr<PipelineStatePlan> state_plan;
+  std::vector<std::shared_ptr<const PipelineLoop>> loops;
+  void CompileRegionControl();
+  std::vector<LowControl> batches;
+  std::optional<LowControl> barrier;
+  Status Activate(TransactionContext&,
+                  const std::shared_ptr<const PipelineFrame>&,
+                  std::vector<PipelineStageState>&, SharedCteStates&) const;
   // Moved to the statement context when execution begins.
   SharedCteStates shared_cte_states;
+};
+
+// A statement is only an identity token for expression evaluation. Execution
+// consumes physical operands and a compiled target, never a HighProgram.
+struct PipelineCall {
+  enum class Kind { kCall, kAnchor, kStep };
+  struct Capture {
+    size_t logical;
+    ColumnName name;
+  };
+  Kind kind{Kind::kCall};
+  size_t caller{}, root{}, capture_base{}, outer_width{};
+  bool named_outer{}, cacheable{};
+  std::vector<Capture> captures;
+  Status error{Status::kSuccess};
+  [[nodiscard]] std::optional<size_t> PhysicalSlot(size_t i,
+                                                   const Schema& schema) const;
+};
+
+// Each entry names a call site. Entries can share a compiled target.
+// Anchor and step entries belong to a loop identified by binding->caller.
+struct PipelineCalls {
+  struct Entry {
+    std::shared_ptr<const PipelineCall> binding;
+    std::shared_ptr<const PipelineGraph> target;
+    [[nodiscard]] StatusOr<relational_detail::Relation> Invoke(
+        TransactionContext& txn,
+        const std::shared_ptr<const PipelineFrame>& parent,
+        const relational_detail::Scope* outer = nullptr,
+        std::shared_ptr<const relational_detail::Relation> delta = {}) const;
+  };
+  std::vector<Entry> entries;
+  void Add(std::shared_ptr<const SelectStatement> site, Entry entry);
+  void Explain(std::ostream& out) const;
+  const Entry* Find(const SelectStatement& stmt) const;
+
+ private:
+  std::vector<std::shared_ptr<const SelectStatement>> sites_;
+  std::unordered_map<const SelectStatement*, size_t> index_;
 };
 
 // Preferred grant clamped to [256 KiB, max(256 KiB, per-query ceiling)].
@@ -617,6 +680,9 @@ class PipelineExecutor final : public ExecutorBase {
   PipelineExecutor(
       TransactionContext* txn, PipelineGraph graph,
       std::optional<QueryMemoryGrant> pre_acquired_grant = std::nullopt);
+  PipelineExecutor(TransactionContext* txn,
+                   std::shared_ptr<const PipelineGraph> body,
+                   std::shared_ptr<const PipelineFrame> frame);
   ~PipelineExecutor() override;
 
   PipelineExecutor(const PipelineExecutor&) = delete;
@@ -645,8 +711,9 @@ class PipelineExecutor final : public ExecutorBase {
  private:
   friend class DeferredPipelineSource;
   [[nodiscard]] Status Initialize();
-  [[nodiscard]] Status ExecuteBlockingStage(PipelineStage* stage);
-  std::optional<LowControl> root_code_;
+  [[nodiscard]] Status ExecuteBlockingStage(PipelineStageState* stage);
+  std::optional<LowControl> local_root_code_;
+  const LowControl* root_code_{};
   void ReleaseExecutionState() noexcept;
   void EnsureStageDescriptions() const;
   void RenderStageTree(size_t stage_idx, std::ostream& out, int indent,
@@ -654,7 +721,13 @@ class PipelineExecutor final : public ExecutorBase {
   [[nodiscard]] const std::string& PlanExplainText() const;
 
   TransactionContext* txn_{nullptr};
-  PipelineGraph graph_;
+  std::unique_ptr<PipelineGraph> owned_graph_;
+  std::shared_ptr<const PipelineGraph> target_;
+  Status verification_{Status::kSuccess};
+  const PipelineGraph& graph_;
+  std::shared_ptr<const PipelineFrame> frame_;
+  std::vector<PipelineStageState> stages_;
+  SharedCteStates shared_cte_states_;
   mutable std::once_flag plan_explain_once_;
   mutable std::string lazy_plan_explain_text_;
   std::optional<QueryMemoryGrant> pre_acquired_grant_;

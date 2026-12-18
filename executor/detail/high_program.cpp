@@ -448,21 +448,6 @@ void HighProgram::Propagate(Node& node) {
   for (auto& edge : node.inputs) All(edge.required);
 }
 
-std::optional<size_t> HighRegion::PhysicalSlot(size_t i,
-                                               const Schema& schema) const {
-  if (i >= captures.size() || captures[i] >= outer.ColumnCount())
-    return std::nullopt;
-  const size_t slot = captures[i];
-  if (schema.ColumnCount() == outer.ColumnCount()) return slot;
-  const auto& name = outer.GetColumn(slot).Name();
-  int off = schema.Offset(name);
-  // A DML alias renames the logical input, while the compact storage
-  // projection still bears the catalog relation name.
-  if (off < 0 && !outer.Name().empty() && !schema.Name().empty())
-    off = schema.Offset(ColumnName("", name.name));
-  return off < 0 ? std::nullopt : std::optional<size_t>(off);
-}
-
 Status HighProgram::AppendRegion(size_t caller, Region region,
                                  HighProgram body) {
   RETURN_IF_FAIL(body.GetStatus());

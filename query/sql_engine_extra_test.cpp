@@ -222,6 +222,8 @@ TEST_F(SqlEngineExtraTest, SubqueryRegionsUseOneInstructionSpace) {
   EXPECT_NE(loop.find("anchor=%"), std::string::npos) << loop;
   EXPECT_NE(loop.find("step=%"), std::string::npos) << loop;
   EXPECT_NE(loop.find("op=delta feedback=%"), std::string::npos) << loop;
+  EXPECT_NE(combined.find("PipelineIR %"), std::string::npos) << combined;
+  EXPECT_NE(combined.find(" captures=1"), std::string::npos) << combined;
   const auto first_call = combined.find("call=%");
   ASSERT_NE(first_call, std::string::npos) << combined;
   EXPECT_NE(combined.find("call=%", first_call + 1), std::string::npos)
@@ -268,6 +270,18 @@ TEST_F(SqlEngineExtraTest, RecursiveInsertRebasesFeedbackWithItsCommand) {
 
   ExpectQuery("SELECT id FROM generated_ids ORDER BY id",
               {Row({Value(1)}), Row({Value(2)}), Row({Value(3)})});
+}
+
+TEST_F(SqlEngineExtraTest, CallsReusePublishedVolatileCteRows) {
+  const std::string sql =
+      "WITH c AS (SELECT k, RAND() AS v FROM t ORDER BY k LIMIT 3) "
+      "SELECT x.k, x.v=(SELECT y.v FROM c y WHERE x.k=y.k), "
+      "x.v=(SELECT (SELECT y.v FROM c y WHERE x.k=y.k)) "
+      "FROM c x ORDER BY x.k";
+
+  ExpectQuery(sql, {Row({Value(1), Value(1), Value(1)}),
+                    Row({Value(2), Value(1), Value(1)}),
+                    Row({Value(3), Value(1), Value(1)})});
 }
 
 TEST_F(SqlEngineExtraTest, NestedScalarRegionCapturesItsLocalCte) {

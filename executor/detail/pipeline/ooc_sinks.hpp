@@ -2004,10 +2004,22 @@ struct RecursiveTerms {
       bool track_depth);
 };
 
+// Direct Pipeline IR edges. No SELECT lookup or work-table name resolution
+// is needed after lowering. Each branch retains its column correspondence.
+struct PipelineLoop {
+  struct Branch {
+    PipelineCalls::Entry call;
+    SetOperationMatch match;
+  };
+  PipelineCalls::Entry anchor;
+  std::vector<Branch> anchors, steps;
+  bool distinct{}, by_name{}, single{};
+};
+
 class OocRecursiveCteSource final : public PipelineSource {
  public:
   OocRecursiveCteSource(std::string cte_name,
-                        std::shared_ptr<const RecursiveTerms> terms,
+                        std::shared_ptr<const PipelineLoop> terms,
                         std::optional<RecursiveDepthSpec> depth_spec,
                         Schema output_schema);
   OocRecursiveCteSource(const OocRecursiveCteSource&) = delete;
@@ -2028,7 +2040,7 @@ class OocRecursiveCteSource final : public PipelineSource {
 
  private:
   std::string cte_name_;
-  std::shared_ptr<const RecursiveTerms> terms_;
+  std::shared_ptr<const PipelineLoop> terms_;
   std::optional<RecursiveDepthSpec> depth_spec_;
   Schema output_schema_;
   std::unique_ptr<SpillableStore> result_store_;

@@ -14,8 +14,6 @@
 #include "common/constants.hpp"
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
-#include "executor/detail/pipeline/ooc_sinks.hpp"
-#include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/full_scan.hpp"
 #include "executor/high_lowering.hpp"
@@ -84,99 +82,37 @@ Executor ScanAndFilter(Transaction& txn, const Table& table,
   return scan;
 }
 
-Executor WrapWithSink(TransactionContext& ctx, Executor scan,
-                      std::shared_ptr<PipelineSink> sink,
-                      const std::string& stage_name, const Schema& schema) {
-  PipelineGraph graph;
-  graph.capture_explain = true;
-  LoweredStream stream;
-  stream.source =
-      std::make_shared<StreamingExecutorSource>(std::move(scan), stage_name);
-  stream.schema = schema;
-  if (const Status st = HighLowering::BreakWithSink(
-          &graph, &stream, std::move(sink), stage_name, schema);
-      st != Status::kSuccess) {
-    return std::make_shared<FailedScanExecutor>(st);
-  }
-  graph.stages.push_back(PipelineStage{
-      .id = graph.stages.size(),
-      .name = "Output",
-      .source = std::move(stream.source),
-      .operators = std::move(stream.operators),
-      .sink = nullptr,
-      .output_binding = nullptr,
-  });
-  graph.output_schema = schema;
-  HighLowering::FinalizeGraphPasses(
-      {.extra = size_t{64} << 20, .force_blocking = true}, &graph);
-  return std::make_shared<PipelineExecutor>(&ctx, std::move(graph));
-}
-
-// Restores index-key ordering when a stale-index fallback replaces an ordered
-// index walk with a heap scan.
-Executor SortedByIndexKey(TransactionContext& ctx, Executor scan,
-                          const Schema& output_schema, const Table& table,
-                          const Index& index, bool ascending) {
-  std::vector<OocSortSink::KeySpec> keys;
-  keys.reserve(index.sc_.key_.size());
-  for (size_t i = 0; i < index.sc_.key_.size(); ++i) {
-    keys.push_back(OocSortSink::KeySpec{
-        .expression = ColumnValueExp(
-            table.GetSchema().GetColumn(index.sc_.key_[i]).Name()),
-        .ascending = ascending,
-        .collation = index.sc_.KeyCollation(i),
-    });
-  }
-  if (keys.empty()) {
-    return scan;
-  }
-  auto sink = std::make_shared<OocSortSink>(std::move(keys), output_schema,
-                                            std::nullopt, 0, "Sort");
-  return WrapWithSink(ctx, std::move(scan), std::move(sink), "Sort",
-                      output_schema);
-}
-
 }  // namespace
 Executor HighLowering::Failed(Status status) {
   return std::make_shared<FailedScanExecutor>(std::move(status));
 }
-Executor HighScan::Open(HighOp op, TransactionContext& txn) const {
+Executor HighScan::Open(HighOp op, TransactionContext& txn,
+                        const Fallback& fallback) const {
   switch (op) {
     case HighOp::kScan:
       return MakeFullScan(txn.txn_, *table, max_rows, lock_rows, wait,
                           clustered, projection);
     case HighOp::kIndexScan:
-      return OpenIndex(txn);
+      return OpenIndex(txn, fallback);
     case HighOp::kIndexOnlyScan:
-      return OpenCovering(txn);
+      return OpenCovering(txn, fallback);
     case HighOp::kSkipScanDistinct:
-      return OpenDistinct(txn);
+      return OpenDistinct(txn, fallback);
     default:
       return std::make_shared<FailedScanExecutor>(Status::kInvalidArgument);
   }
 }
 
-Executor HighScan::OpenDistinct(TransactionContext& txn) const {
+Executor HighScan::OpenDistinct(TransactionContext& txn,
+                                const Fallback& fallback) const {
   const auto& relation = *table;
   const auto& access = *index;
-  auto stale_fallback = [&]() -> Executor {
-    Executor scan =
-        SortedByIndexKey(txn, std::make_shared<FullScan>(txn.txn_, relation),
-                         relation.GetSchema(), relation, access, ascending);
-    Executor projected = std::make_shared<Projection>(
-        select, relation.GetSchema(), std::move(scan));
-    auto distinct = std::make_shared<OocDistinctSink>(
-        schema, std::vector<slot_t>{}, "Distinct", std::vector<Expression>{},
-        /*preserve_input_order=*/true);
-    return WrapWithSink(txn, std::move(projected), std::move(distinct),
-                        "Distinct", schema);
-  };
   if (txn.txn_.IndexKeysMayBeStale(access.Root())) {
-    return stale_fallback();
+    return fallback(txn);
   }
   auto index_read_guard = txn.txn_.AcquireIndexReadGuard(access.Root());
   if (txn.txn_.IndexKeysMayBeStale(access.Root())) {
-    return stale_fallback();
+    return fallback(txn);
   }
   Executor scan = std::make_shared<SkipScanDistinct>(
       txn.txn_, relation, access, std::vector<Value>{}, std::vector<Value>{},
@@ -186,7 +122,8 @@ Executor HighScan::OpenDistinct(TransactionContext& txn) const {
                                       std::move(scan));
 }
 
-Executor HighScan::OpenIndex(TransactionContext& txn) const {
+Executor HighScan::OpenIndex(TransactionContext& txn,
+                             const Fallback& fallback) const {
   const auto& relation = *table;
   const auto& access = *index;
   std::vector<Value> begin_key = begin;
@@ -207,15 +144,6 @@ Executor HighScan::OpenIndex(TransactionContext& txn) const {
       point_ranges.clear();
     }
   }
-  auto stale_fallback = [&]() -> Executor {
-    Executor scan = ScanAndFilter(txn.txn_, relation, where, lock_rows, wait);
-    // DML scans need row positions (dropped by sort) and ignore key order.
-    if (lock_rows) {
-      return scan;
-    }
-    return SortedByIndexKey(txn, std::move(scan), relation.GetSchema(),
-                            relation, access, ascending);
-  };
   auto index_read_guard = txn.txn_.AcquireIndexReadGuard(access.Root());
   bool stale = txn.txn_.IndexKeysMayBeStale(access.Root());
   if (stale && !lock_rows) {
@@ -244,7 +172,10 @@ Executor HighScan::OpenIndex(TransactionContext& txn) const {
     }
     if (!owned_point) {
       index_read_guard = TransactionManager::IndexReadGuard();
-      return stale_fallback();
+      // DML needs row positions and ignores index-key order.
+      if (lock_rows)
+        return ScanAndFilter(txn.txn_, relation, where, true, wait);
+      return fallback(txn);
     }
   }
   const bool unbounded = max_rows == std::numeric_limits<size_t>::max();
@@ -261,7 +192,8 @@ Executor HighScan::OpenIndex(TransactionContext& txn) const {
       unbounded && estimated_rows > kDefaultVectorSize);
 }
 
-Executor HighScan::OpenCovering(TransactionContext& txn) const {
+Executor HighScan::OpenCovering(TransactionContext& txn,
+                                const Fallback& fallback) const {
   const auto& relation = *table;
   const auto& access = *index;
   std::vector<Value> begin_key = begin;
@@ -272,45 +204,13 @@ Executor HighScan::OpenCovering(TransactionContext& txn) const {
     begin_key = rebound.begin_key;
     end_key = rebound.end_key;
   }
-  auto stale_fallback = [&] {
-    Executor executor = ScanAndFilter(txn.txn_, relation, where);
-    const size_t cap = access.sc_.key_.size() + access.sc_.include_.size();
-    std::vector<NamedExpression> columns;
-    std::vector<Column> projected_columns;
-    columns.reserve(cap);
-    projected_columns.reserve(cap);
-    std::vector<bool> seen(relation.GetSchema().ColumnCount(), false);
-    const auto add_slot = [&](slot_t offset) {
-      if (offset < seen.size() && seen[offset]) {
-        return;
-      }
-      if (offset < seen.size()) {
-        seen[offset] = true;
-      }
-      const Column& col = relation.GetSchema().GetColumn(offset);
-      columns.emplace_back(col.Name());
-      projected_columns.push_back(col);
-    };
-    for (slot_t offset : access.sc_.key_) {
-      add_slot(offset);
-    }
-    for (slot_t offset : access.sc_.include_) {
-      add_slot(offset);
-    }
-    Executor projected = std::make_shared<Projection>(
-        std::move(columns), relation.GetSchema(), std::move(executor));
-    return SortedByIndexKey(
-        txn, std::move(projected),
-        Schema(relation.GetSchema().Name(), std::move(projected_columns)),
-        relation, access, ascending);
-  };
   if (txn.txn_.IndexKeysMayBeStale(access.Root())) {
-    return stale_fallback();
+    return fallback(txn);
   }
   auto index_read_guard = txn.txn_.AcquireIndexReadGuard(access.Root());
   if (!index_read_guard.HoldsLock() ||
       txn.txn_.IndexKeysMayBeStale(access.Root())) {
-    return stale_fallback();
+    return fallback(txn);
   }
   return std::make_shared<IndexOnlyScan>(
       txn.txn_, relation, access, begin_key, end_key, ascending, where,

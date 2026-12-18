@@ -23,6 +23,7 @@
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "executor/detail/pipeline/pipeline_state.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/detail/search_predicate.hpp"
@@ -89,6 +90,74 @@ template <typename T, typename U>
 T* Dyn(U* p) noexcept {
   return dynamic_cast<T*>(p);
 }
+template <class T, class F>
+shared_ptr<T> RegisterState(PipelineGraph* graph, shared_ptr<T> object,
+                            F create) {
+  if (graph->state_plan) {
+    const size_t slot = graph->state_plan->Declare(object);
+    graph->state_plan->Add(
+        [slot, create = std::move(create)](PipelineSlots& slots) {
+          slots.values[slot] = create(slots);
+        });
+  }
+  return object;
+}
+
+// The same constructors describe both single-use stages and repeatable
+// region state. Freeze constructor operands only for a repeatable body.
+template <class T, class... Args>
+shared_ptr<T> MakeState(PipelineGraph* graph, Args&&... args) {
+  if (!graph->state_plan) return make_shared<T>(std::forward<Args>(args)...);
+  auto object = make_shared<T>(args...);
+  return RegisterState(
+      graph, std::move(object),
+      [... values = std::forward<Args>(args)](PipelineSlots& slots) {
+        return make_shared<T>(slots.Bind(values)...);
+      });
+}
+
+template <class F, class... Args>
+auto BuildState(PipelineGraph* graph, F factory, Args... args) {
+  if (!graph->state_plan) return factory(std::move(args)...);
+  auto prototype = factory(args...);
+  return RegisterState(
+      graph, std::move(prototype),
+      [factory = std::move(factory), ... values = std::move(args)](
+          PipelineSlots& slots) { return factory(slots.Bind(values)...); });
+}
+
+// Settings established after construction must apply to every activation,
+// in the same order as the optimizer selected them on the prototype.
+template <class T, class Configure>
+void ConfigureState(const PipelineGraph& graph, const shared_ptr<T>& object,
+                    Configure configure) {
+  if (graph.state_plan)
+    graph.state_plan->Add([object, configure](PipelineSlots& slots) {
+      if (auto local = slots.Get(object)) configure(*local);
+    });
+  configure(*object);
+}
+
+template <class Open>
+shared_ptr<StreamingExecutorSource> ScanState(PipelineGraph* graph,
+                                              TransactionContext& txn,
+                                              string label, Open open,
+                                              bool rescannable = false) {
+  auto create = [open = std::move(open), label = std::move(label),
+                 rescannable](TransactionContext* ctx) {
+    StreamingExecutorSource::ResetFactory reset;
+    if (rescannable)
+      reset = [open](PipelineContext* pctx) -> Executor {
+        return pctx && pctx->txn ? open(*pctx->txn) : nullptr;
+      };
+    return make_shared<StreamingExecutorSource>(ctx ? open(*ctx) : nullptr,
+                                                label, std::move(reset));
+  };
+  return RegisterState(
+      graph, create(graph->state_plan ? nullptr : &txn),
+      [create](PipelineSlots& slots) { return create(&slots.txn); });
+}
+
 bool EnvOff(const char* name) { return platform::EnvTruthy(name); }
 Executor MakeStreamExec(PipelineContext* pctx, SrcPtr src, OpVec ops,
                         const char* name);
@@ -224,32 +293,17 @@ size_t PushStage(PipelineGraph* graph, string name, SrcPtr src, OpVec ops,
       .sink = std::move(sink),
       .output_binding = std::move(binding),
   });
+  if (graph->state_plan) graph->state_plan->BindStage(graph->stages.back());
   return id;
 }
 
-PipelineSink* FindUpstreamSinkRaw(const PipelineGraph* graph,
-                                  const LoweredStream& stream) {
-  if (graph == nullptr || stream.source == nullptr) {
-    return nullptr;
-  }
+template <typename T>
+shared_ptr<T> FindUpstreamSink(const PipelineGraph* graph,
+                               const LoweredStream& stream) {
   const auto* deferred = Dyn<const DeferredPipelineSource>(stream.source.get());
-  const auto stage_id =
-      deferred != nullptr ? deferred->UpstreamStageId() : nullopt;
-  if (!stage_id.has_value() || *stage_id >= graph->stages.size()) {
-    return nullptr;
-  }
-  return graph->stages[*stage_id].sink.get();
-}
-
-template <typename SinkT>
-SinkT* FindUpstreamSink(const PipelineGraph* graph,
-                        const LoweredStream& stream) {
-  return Dyn<SinkT>(FindUpstreamSinkRaw(graph, stream));
-}
-
-OocGroupAggSink* FindUpstreamGroupAgg(const PipelineGraph* graph,
-                                      const LoweredStream& stream) {
-  return FindUpstreamSink<OocGroupAggSink>(graph, stream);
+  const auto id = deferred ? deferred->UpstreamStageId() : nullopt;
+  if (!id || *id >= graph->stages.size()) return {};
+  return std::dynamic_pointer_cast<T>(graph->stages[*id].sink);
 }
 
 void SetPrimaryRfBinding(OocHashJoinSpec* spec, size_t key_count) {
@@ -390,9 +444,11 @@ void DumpWrappedStreamExplain(std::ostream& os, int indent,
   }
 }
 
-SrcPtr MakeSingleRowSource() {
-  return make_shared<StreamingExecutorSource>(
-      make_shared<ValuesExecutor>(vector<Row>{Row({})}), "Values");
+SrcPtr MakeSingleRowSource(PipelineGraph* graph) {
+  return BuildState(graph, [] {
+    return make_shared<StreamingExecutorSource>(
+        make_shared<ValuesExecutor>(vector<Row>{Row({})}), "Values");
+  });
 }
 
 class PipelineStreamExecutor final : public ExecutorBase {
@@ -547,7 +603,7 @@ void TryPushSelectionRowNumberLimit(const HighProgram::Node& sel,
   if (sel.inputs.empty() || sel.predicate == nullptr) {
     return;
   }
-  auto* win_sink = FindUpstreamSink<OocWindowSink>(&graph, stream);
+  auto win_sink = FindUpstreamSink<OocWindowSink>(&graph, stream);
   if (win_sink == nullptr) {
     return;
   }
@@ -603,7 +659,11 @@ void TryPushSelectionRowNumberLimit(const HighProgram::Node& sel,
                                                 /*allow_filter=*/true)
                                           : nullopt;
     if (traced.has_value() && *traced >= win_input_cols) {
-      (void)win_sink->TryEnableRowNumberLimit(*traced - win_input_cols, *upper);
+      ConfigureState(graph, win_sink,
+                     [slot = *traced - win_input_cols,
+                      limit = *upper](OocWindowSink& sink) {
+                       (void)sink.TryEnableRowNumberLimit(slot, limit);
+                     });
     }
   }
 }
@@ -616,7 +676,7 @@ void TryPushTopNHintToGroupAgg(PipelineGraph* graph,
   if (with_ties || !limit.has_value() || keys.empty()) {
     return;
   }
-  auto* agg_sink = FindUpstreamGroupAgg(graph, stream);
+  auto agg_sink = FindUpstreamSink<OocGroupAggSink>(graph, stream);
   if (agg_sink == nullptr || agg_sink->HavingPredicate() ||
       agg_sink->OutputLimit().has_value() || agg_sink->GroupKeys().empty()) {
     return;
@@ -648,7 +708,10 @@ void TryPushTopNHintToGroupAgg(PipelineGraph* graph,
         .collation = ks.collation,
     });
   }
-  agg_sink->SetTopKHint(std::move(hint));
+  ConfigureState(*graph, agg_sink,
+                 [hint = std::move(hint)](OocGroupAggSink& sink) {
+                   sink.SetTopKHint(hint);
+                 });
 }
 
 bool TryBuildSplitVectorScan(const HighProgram& high,
@@ -656,6 +719,7 @@ bool TryBuildSplitVectorScan(const HighProgram& high,
                              TransactionContext& ctx, PipelineGraph* graph,
                              LoweredStream* out) {
   if (sel.predicate_enforced || sel.inputs.empty() ||
+      (graph->state_plan && ContainsParameterSlot(sel.predicate)) ||
       EnvOff("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN"))
     return false;
   auto code = high.Instructions();
@@ -691,16 +755,11 @@ bool TryBuildSplitVectorScan(const HighProgram& high,
     full_scan->SetVectorRangeFilter(table_col, query, threshold, strict_less);
     return full_scan;
   };
-  auto src = make_shared<StreamingExecutorSource>(
-      build_scan(ctx), child->label,
-      [build_scan](PipelineContext* pctx) -> Executor {
-        return (pctx != nullptr && pctx->txn != nullptr)
-                   ? build_scan(*pctx->txn)
-                   : nullptr;
-      });
+  auto src = ScanState(graph, ctx, child->label, std::move(build_scan), true);
   SetStreamSource(out, src, sel.schema);
   RecordSingleLeafOrigin(*child, std::move(src), graph, out);
-  out->operators.push_back(make_shared<FilterOp>(sel.predicate, sel.schema));
+  out->operators.push_back(
+      MakeState<FilterOp>(graph, sel.predicate, sel.schema));
   out->schema = sel.schema;
   return true;
 }
@@ -744,6 +803,19 @@ OocHashJoinSpec BuildEquiHashJoinSpec(const HighProgram::Node& ins,
   return spec;
 }
 
+shared_ptr<OocHashJoinContext> MakeHashState(PipelineGraph* graph,
+                                             OocHashJoinSpec spec) {
+  auto join = make_shared<OocHashJoinContext>(std::move(spec));
+  return RegisterState(graph, join, [join](PipelineSlots& slots) {
+    auto local = join->spec;
+    local.residual_predicate = slots.Bind(local.residual_predicate);
+    // Probe slots are produced later than the build context.
+    auto state = make_shared<OocHashJoinContext>(std::move(local));
+    state->semi_probe_rescan = join->semi_probe_rescan;
+    return state;
+  });
+}
+
 void ScheduleHashBuild(PipelineGraph* graph, const HighProgram::Node& producer,
                        const shared_ptr<OocHashJoinContext>& join_ctx,
                        SrcPtr src, OpVec ops, bool record_rpt) {
@@ -751,7 +823,7 @@ void ScheduleHashBuild(PipelineGraph* graph, const HighProgram::Node& producer,
   const bool is_leaf_scan =
       Dyn<const ParallelTableScanSource>(src.get()) != nullptr ||
       Dyn<const StreamingExecutorSource>(src.get()) != nullptr;
-  auto sink = make_shared<OocHashBuildSink>(join_ctx, label);
+  auto sink = MakeState<OocHashBuildSink>(graph, join_ctx, label);
   const size_t sid =
       PushStage(graph, "", std::move(src), std::move(ops), std::move(sink));
   if (is_leaf_scan && join_ctx->semi_probe_domain == nullptr) {
@@ -768,20 +840,29 @@ void ScheduleHashBuild(PipelineGraph* graph, const HighProgram::Node& producer,
   }
 }
 
-shared_ptr<OocGroupAggSink> MakeAggSink(const HighProgram::Node& agg,
+shared_ptr<OocGroupAggSink> MakeAggSink(PipelineGraph* graph,
+                                        const HighProgram::Node& agg,
                                         const Schema& input_schema,
                                         vector<Expression> group_key_exprs,
                                         vector<Expression> agg_owners,
-                                        const Schema& agg_schema) {
-  auto sink = make_shared<OocGroupAggSink>(
-      input_schema, std::move(group_key_exprs), std::move(agg_owners),
-      agg_schema, agg.label);
-  sink->SetGroupEstimate(agg.group_domain, agg.input_rows);
-  sink->SetExplainHeader(agg.explain);
-  if (agg.predicate) {
-    sink->SetHavingPredicate(agg.predicate);
-  }
-  return sink;
+                                        const Schema& agg_schema,
+                                        bool compound = false) {
+  return BuildState(
+      graph,
+      [input_schema, agg_schema, label = agg.label, domain = agg.group_domain,
+       rows = agg.input_rows, explain = agg.explain](vector<Expression> groups,
+                                                     vector<Expression> owners,
+                                                     Expression having) {
+        auto sink =
+            make_shared<OocGroupAggSink>(input_schema, std::move(groups),
+                                         std::move(owners), agg_schema, label);
+        sink->SetGroupEstimate(domain, rows);
+        sink->SetExplainHeader(explain);
+        if (having) sink->SetHavingPredicate(std::move(having));
+        return sink;
+      },
+      std::move(group_key_exprs), std::move(agg_owners),
+      compound ? Expression{} : agg.predicate);
 }
 
 Status AppendAggOrderSortIfNeeded(PipelineGraph* graph, LoweredStream* out,
@@ -802,8 +883,8 @@ Status AppendAggOrderSortIfNeeded(PipelineGraph* graph, LoweredStream* out,
         .column_slot = i,
     });
   }
-  auto sort_sink = make_shared<OocSortSink>(std::move(order_keys), agg_schema,
-                                            nullopt, 0, "AggregateOrder");
+  auto sort_sink = MakeState<OocSortSink>(
+      graph, std::move(order_keys), agg_schema, nullopt, 0, "AggregateOrder");
   return HighLowering::BreakWithSink(graph, out, std::move(sort_sink),
                                      "AggregateOrder", agg_schema);
 }
@@ -844,26 +925,32 @@ optional<LoweredStream::ScanOrigin> ProjectGroupKeyScanOrigin(
 }
 
 shared_ptr<OocCrossJoinContext> MakeCrossJoinContext(
-    JoinKind kind, const Schema& left_schema, const Schema& right_schema,
-    const Schema& output_schema, Expression residual, bool prefer_bnl,
-    const SrcPtr& right_src, const OpVec& right_ops) {
-  auto ctx = make_shared<OocCrossJoinContext>();
-  ctx->kind = kind;
-  ctx->left_width = left_schema.ColumnCount();
-  ctx->right_width = right_schema.ColumnCount();
-  ctx->left_schema = left_schema;
-  ctx->right_schema = right_schema;
-  ctx->combined_schema = left_schema + right_schema;
-  ctx->output_schema = output_schema;
-  ctx->residual = std::move(residual);
-  ctx->residual_conjuncts = SplitConjuncts(ctx->residual);
-  ctx->prefer_bnl = prefer_bnl;
-  ctx->SetRightExplain(right_src, right_ops);
-  return ctx;
+    PipelineGraph* graph, JoinKind kind, const Schema& left_schema,
+    const Schema& right_schema, const Schema& output_schema,
+    Expression residual, bool prefer_bnl, const SrcPtr& right_src,
+    const OpVec& right_ops) {
+  auto create = [kind, left_schema, right_schema, output_schema, prefer_bnl](
+                    Expression residual, SrcPtr right_src, OpVec right_ops) {
+    auto ctx = make_shared<OocCrossJoinContext>();
+    ctx->kind = kind;
+    ctx->left_width = left_schema.ColumnCount();
+    ctx->right_width = right_schema.ColumnCount();
+    ctx->left_schema = left_schema;
+    ctx->right_schema = right_schema;
+    ctx->combined_schema = left_schema + right_schema;
+    ctx->output_schema = output_schema;
+    ctx->residual = std::move(residual);
+    ctx->residual_conjuncts = SplitConjuncts(ctx->residual);
+    ctx->prefer_bnl = prefer_bnl;
+    ctx->SetRightExplain(right_src, right_ops);
+    return ctx;
+  };
+  if (!graph) return create(std::move(residual), right_src, right_ops);
+  return BuildState(graph, create, std::move(residual), right_src, right_ops);
 }
 
 shared_ptr<OocLazyCrossJoinSource> BuildLateMatCrossFallback(
-    Transaction& txn, const Table& rtbl, const vector<slot_t>& rproj,
+    Transaction* txn, const Table& rtbl, const vector<slot_t>& rproj,
     const Schema& left_schema, const Schema& out_schema, const Expression& pred,
     SrcPtr lsrc, OpVec lops, const char* scan_label) {
   const Schema& right_phys = rtbl.GetSchema();
@@ -881,13 +968,15 @@ shared_ptr<OocLazyCrossJoinSource> BuildLateMatCrossFallback(
         right_out.GetColumn(i).Name().ToString(),
         ColumnValueExp(right_phys.GetColumn(rproj[i]).Name()));
   }
-  Executor right_scan = make_shared<Projection>(
-      std::move(proj_items), right_phys, make_shared<FullScan>(txn, rtbl));
+  Executor right_scan;
+  if (txn)
+    right_scan = make_shared<Projection>(std::move(proj_items), right_phys,
+                                         make_shared<FullScan>(*txn, rtbl));
   auto rsrc =
       make_shared<StreamingExecutorSource>(std::move(right_scan), scan_label);
-  auto cross_ctx =
-      MakeCrossJoinContext(JK::kInner, left_schema, right_out, out_schema, pred,
-                           /*prefer_bnl=*/true, rsrc, {});
+  auto cross_ctx = MakeCrossJoinContext(nullptr, JK::kInner, left_schema,
+                                        right_out, out_schema, pred,
+                                        /*prefer_bnl=*/true, rsrc, {});
   return make_shared<OocLazyCrossJoinSource>(
       std::move(cross_ctx),
       InStream{.source = std::move(lsrc),
@@ -975,11 +1064,12 @@ class VectorIndexScanExecutor final : public ExecutorBase {
   size_t cursor_{0};
 };
 
-StatusOr<Executor> OpenVectorScan(const HighProgram::Node& ins,
+StatusOr<Executor> OpenVectorScan(const HighScan& scan, const string& label,
+                                  const Schema& schema,
                                   TransactionContext& ctx) {
-  const auto& table = *ins.scan->table;
-  const auto& spec = *ins.scan->vector_search;
-  const auto& pushed_where = ins.scan->where;
+  const auto& table = *scan.table;
+  const auto& spec = *scan.vector_search;
+  const auto& pushed_where = scan.where;
   Status pred_error = Status::kSuccess;
   std::function<bool(const Row&)> pred_fn;
   if (pushed_where) {
@@ -1019,7 +1109,7 @@ StatusOr<Executor> OpenVectorScan(const HighProgram::Node& ins,
   }
 
   return Executor(make_shared<VectorIndexScanExecutor>(
-      ins.label, ins.schema, std::move(search_rows), std::move(search_charge)));
+      label, schema, std::move(search_rows), std::move(search_charge)));
 }
 
 }  // namespace
@@ -1054,6 +1144,14 @@ Status PipelineGraph::BindInputColumns(const HighInput& input,
       stream.operators.empty() && stream.source &&
       !(scan && (fixed_scan_slots || !ScanProjectionEnabled())) &&
       stream.source->BindOutputColumns(physical, width);
+  if (bound && state_plan)
+    state_plan->Add(
+        [source = stream.source, physical, width](PipelineSlots& slots) {
+          auto local = slots.Get(source);
+          if (!local || !local->BindOutputColumns(physical, width))
+            slots.status =
+                Err(SC::kInvalidArgument, "region column layout changed");
+        });
   if (!bound) {
     // Let a downstream projection consume the original input directly if
     // the producer cannot gather. Never insert back-to-back projections.
@@ -1066,7 +1164,7 @@ Status PipelineGraph::BindInputColumns(const HighInput& input,
       cols.emplace_back(name.name, name);
     }
     stream.operators.push_back(
-        make_shared<ProjectOp>(std::move(cols), stream.schema));
+        MakeState<ProjectOp>(this, std::move(cols), stream.schema));
   }
   if (stream.scan_origin) {
     auto& origin = *stream.scan_origin;
@@ -1102,7 +1200,15 @@ Status HighLowering::BreakWithSink(PipelineGraph* graph, LoweredStream* stream,
                                    SinkPtr sink, const string& stage_name,
                                    const Schema& out_schema,
                                    bool preserve_scan_origin) {
-  auto binding = make_shared<DeferredPipelineSource>(stage_name + "Output");
+  auto binding =
+      MakeState<DeferredPipelineSource>(graph, stage_name + "Output");
+  if (graph->state_plan)
+    graph->state_plan->Add([binding](PipelineSlots& slots) {
+      auto local = slots.Get(binding);
+      if (!local) return;
+      local->SetUpstreamStageId(*binding->UpstreamStageId());
+      if (binding->OnDemand()) local->DeferUntilOpen();
+    });
   binding->SetUpstreamStageId(graph->stages.size());
   PushStage(graph, stage_name, std::move(stream->source),
             std::move(stream->operators), std::move(sink), binding);
@@ -1189,78 +1295,143 @@ void VisitOperands(HighProgram::Node& n, F visit) {
   }
 }
 
-// Each invocation owns its parameter values, sources and operator state.
-// Regions share the immutable instruction array, including nested calls.
-SubqueryFn RegionExecutor(shared_ptr<const HighProgram> program, size_t begin,
-                          size_t end,
-                          shared_ptr<const PipelineGraph::RegionFrame> parent) {
-  SubqueryFn result;
-  auto lookup = [program, begin,
-                 end](const SelectStatement& stmt) -> const Region* {
-    const auto code = program->Instructions();
-    for (size_t i = begin; i < end; ++i)
-      for (const auto& r : code[i].regions)
-        if (r.statement.get() == &stmt) return &r;
-    return nullptr;
-  };
-  result.lookup = lookup;
-  result.execute = [program, lookup, parent](
-                       TransactionContext& txn, const SelectStatement& stmt,
-                       const relational_detail::Scope* outer,
-                       const SubqueryFn::Ctes& ctes) -> StatusOr<Relation> {
-    const auto code = program->Instructions();
-    auto* call = lookup(stmt);
-    if (!call) return Err(SC::kInvalidArgument, "unbound High IR region");
-    RETURN_IF_FAIL(call->error);
-    auto frame = parent ? parent->captures : vector<Value>{};
-    if (frame.size() != call->capture_base)
-      return Err(SC::kInvalidArgument, "invalid lexical frame");
-    for (size_t i = 0; i < call->captures.size(); ++i) {
-      if (!outer || !outer->row || !outer->schema)
-        return Err(SC::kInvalidArgument, "missing outer row");
-      const auto slot = call->PhysicalSlot(i, *outer->schema);
-      if (!slot || *slot >= outer->row->Count())
-        return Err(SC::kInvalidArgument, "missing outer slot");
-      frame.push_back((*outer->row)[*slot]);
+// An index guard can discover a stale key on any open or rescan. Lower its
+// order-restoring alternative once, including the projection and distinct
+// barrier of a skip scan. Runtime visibility checks select a cursor only.
+StatusOr<shared_ptr<const PipelineGraph>> LowerIndexFallback(
+    HighOp kind, const HighScan& scan) {
+  if (kind == HighOp::kScan || (kind == HighOp::kIndexScan && scan.lock_rows))
+    return shared_ptr<const PipelineGraph>{};
+  if (!scan.table || !scan.index) return Status::kInvalidArgument;
+  const auto& schema = scan.table->GetSchema();
+  const auto& index = scan.index->sc_;
+  auto body = make_shared<PipelineGraph>();
+  body->capture_explain = false;
+  body->state_plan = make_shared<PipelineStatePlan>();
+  LoweredStream stream;
+  stream.schema = schema;
+  stream.source = RegisterState(
+      body.get(), make_shared<StreamingExecutorSource>(nullptr, "FullScan"),
+      [table = scan.table](PipelineSlots& slots) {
+        return make_shared<StreamingExecutorSource>(
+            make_shared<FullScan>(slots.txn.txn_, *table), "FullScan");
+      });
+  if (kind != HighOp::kSkipScanDistinct && scan.where)
+    stream.operators.push_back(
+        MakeState<FilterOp>(body.get(), scan.where, schema));
+  if (kind == HighOp::kIndexOnlyScan) {
+    vector<NamedExpression> columns;
+    vector<Column> projected;
+    vector<bool> seen(schema.ColumnCount());
+    for (const auto* list : {&index.key_, &index.include_}) {
+      for (auto slot : *list) {
+        if (slot >= seen.size()) return Status::kInvalidArgument;
+        if (seen[slot]) continue;
+        seen[slot] = true;
+        const auto& col = schema.GetColumn(slot);
+        columns.emplace_back(col.Name());
+        projected.push_back(col);
+      }
     }
-    auto activation = make_shared<PipelineGraph::RegionFrame>();
-    activation->captures = std::move(frame);
-    if (parent) activation->deltas = parent->deltas;
-    if (call->kind == Region::Kind::kStep) {
-      auto it = ctes.find(call->work_table);
-      if (it == ctes.end() || !it->second)
-        return Err(SC::kInvalidArgument, "recursive step requires a delta");
-      activation->deltas[call->caller] = it->second;
+    stream.operators.push_back(
+        MakeState<ProjectOp>(body.get(), std::move(columns), schema));
+    stream.schema = Schema(schema.Name(), std::move(projected));
+  }
+  vector<KeySpec> keys;
+  for (size_t i = 0; i < index.key_.size(); ++i)
+    keys.push_back(
+        {.expression = ColumnValueExp(schema.GetColumn(index.key_[i]).Name()),
+         .ascending = scan.ascending,
+         .collation = index.KeyCollation(i)});
+  if (!keys.empty()) {
+    auto sink = MakeState<OocSortSink>(body.get(), std::move(keys),
+                                       stream.schema, nullopt, 0, "Sort");
+    RETURN_IF_FAIL(HighLowering::BreakWithSink(
+        body.get(), &stream, std::move(sink), "Sort", stream.schema));
+  }
+  if (kind == HighOp::kSkipScanDistinct) {
+    stream.operators.push_back(
+        MakeState<ProjectOp>(body.get(), scan.select, schema));
+    auto sink =
+        MakeState<OocDistinctSink>(body.get(), scan.schema, vector<slot_t>{},
+                                   "Distinct", vector<Expression>{}, true);
+    RETURN_IF_FAIL(HighLowering::BreakWithSink(
+        body.get(), &stream, std::move(sink), "Distinct", scan.schema));
+  }
+  PushStage(body.get(), "Output", std::move(stream.source),
+            std::move(stream.operators), nullptr);
+  body->output_schema = std::move(stream.schema);
+  HighLowering::FinalizeGraphPasses(
+      {.extra = size_t{64} << 20, .force_blocking = true}, body.get());
+  RETURN_IF_FAIL(body->Verify());
+  body->CompileRegionControl();
+  return shared_ptr<const PipelineGraph>(std::move(body));
+}
+
+// Compile every lexical body before the first row is pulled. A failed
+// body remains an edge with a deferred diagnostic for short-circuit SQL.
+void LowerCalls(const HighProgram& high, TransactionContext& txn, size_t begin,
+                size_t end, PipelineCalls& calls) {
+  const auto code = high.Instructions();
+  for (size_t i = begin; i < end; ++i) {
+    for (const auto& call : code[i].regions) {
+      if (calls.Find(*call.statement)) continue;
+      auto binding = make_shared<PipelineCall>();
+      binding->kind =
+          call.kind == Region::Kind::kStep     ? PipelineCall::Kind::kStep
+          : call.kind == Region::Kind::kAnchor ? PipelineCall::Kind::kAnchor
+                                               : PipelineCall::Kind::kCall;
+      binding->caller = i;
+      binding->root = call.root;
+      binding->capture_base = call.capture_base;
+      binding->outer_width = call.outer.ColumnCount();
+      binding->named_outer = !call.outer.Name().empty();
+      binding->cacheable = call.cacheable;
+      binding->error = call.error;
+      for (auto slot : call.captures) {
+        if (slot >= binding->outer_width) {
+          binding->error = Err(SC::kInvalidArgument, "invalid capture slot");
+          break;
+        }
+        binding->captures.push_back({slot, call.outer.GetColumn(slot).Name()});
+      }
+      if (binding->error.ok() && (call.begin < end || call.begin > call.root ||
+                                  call.root >= code.size() || call.caller != i))
+        binding->error = Err(SC::kInvalidArgument, "invalid region extent");
+      shared_ptr<const PipelineGraph> target;
+      if (binding->error.ok()) {
+        for (const auto& prior : calls.entries)
+          if (prior.target && prior.binding->root == call.root)
+            target = prior.target;
+        if (!target) {
+          auto body = make_shared<PipelineGraph>();
+          body->capture_explain = false;
+          body->state_plan = make_shared<PipelineStatePlan>();
+          auto nested = make_shared<PipelineCalls>();
+          LowerCalls(high, txn, call.begin, call.root + 1, *nested);
+          if (!nested->entries.empty())
+            body->subquery_executor.calls = std::move(nested);
+          LoweredStream output;
+          binding->error = HighLowering::LowerInstruction(high, call.root, txn,
+                                                          body.get(), &output);
+          if (binding->error.ok()) {
+            PushStage(body.get(), "Output", std::move(output.source),
+                      std::move(output.operators), nullptr);
+            body->output_schema = std::move(output.schema);
+            HighMemory memory;
+            for (size_t j = call.begin; j <= call.root; ++j)
+              memory.working_set =
+                  SaturatingAdd(memory.working_set, code[j].working_set_bytes);
+            HighLowering::FinalizeGraphPasses(memory, body.get());
+            binding->error = body->Verify();
+            if (binding->error.ok()) body->CompileRegionControl();
+            target = std::move(body);
+          }
+        }
+      }
+      calls.Add(call.statement, {std::move(binding), std::move(target)});
     }
-    PipelineGraph graph;
-    graph.frame = std::move(activation);
-    graph.subquery_executor =
-        RegionExecutor(program, call->begin, call->root + 1, graph.frame);
-    LoweredStream output;
-    RETURN_IF_FAIL(HighLowering::LowerInstruction(*program, call->root, txn,
-                                                  &graph, &output));
-    PushStage(&graph, "Output", std::move(output.source),
-              std::move(output.operators), nullptr);
-    graph.output_schema = std::move(output.schema);
-    HighMemory memory;
-    for (size_t i = call->begin; i <= call->root; ++i)
-      memory.working_set =
-          SaturatingAdd(memory.working_set, code[i].working_set_bytes);
-    HighLowering::FinalizeGraphPasses(memory, &graph);
-    Relation rel;
-    rel.schema = graph.output_schema;
-    PipelineExecutor exec(&txn, std::move(graph));
-    DataChunk batch;
-    while (exec.NextBatch(&batch)) {
-      for (size_t i = 0; i < batch.Size(); ++i) rel.AddRow(batch.RowAt(i));
-      RETURN_IF_FAIL(rel.GetStatus());
-      batch.Reset();
-    }
-    RETURN_IF_FAIL(exec.GetStatus());
-    RETURN_IF_FAIL(rel.FinishSpill());
-    return rel;
-  };
-  return result;
+  }
 }
 }  // namespace
 
@@ -1294,15 +1465,17 @@ StatusOr<shared_ptr<const SelectStatement>> HighProgram::BindCommandInput(
 
 void PipelineContext::SubqueryExecuteFn::BindCommand(
     shared_ptr<HighProgram> program) {
-  auto run = RegionExecutor(program, 0, 1, nullptr);
-  execute = [program, run = std::move(run), binder = bind](
+  auto compiled = make_shared<PipelineCalls>();
+  execute = [program, compiled, binder = bind](
                 TransactionContext& ctx, const SelectStatement& stmt,
-                const relational_detail::Scope* outer,
-                const Ctes& work) -> StatusOr<Relation> {
+                const relational_detail::Scope* outer) -> StatusOr<Relation> {
     const Schema schema = outer && outer->schema ? *outer->schema : Schema{};
     ASSIGN_OR_RETURN(shared_ptr<const SelectStatement>, body,
                      program->BindCommandInput(ctx, stmt, schema, binder));
-    return run(ctx, *body, outer, work);
+    if (!compiled->Find(*body)) LowerCalls(*program, ctx, 0, 1, *compiled);
+    SubqueryFn run;
+    run.calls = compiled;
+    return run(ctx, *body, outer);
   };
 }
 
@@ -1447,48 +1620,46 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
   RETURN_IF_FAIL(high.GetStatus());
   if (id >= code.size())
     return Err(SC::kInvalidArgument, "invalid High IR instruction");
-  optional<HighProgram::Node> instantiated;
-  if (graph->frame && !graph->frame->captures.empty()) {
-    const auto& frame = graph->frame->captures;
-    bool missing = false;
-    auto bind = [&](auto&& self, const Expression& e) -> Expression {
-      if (!e) return e;
-      if (auto* slot = dynamic_cast<const ParameterSlot*>(e.get());
-          slot && slot->UsesPreparedValues()) {
-        if (slot->Index() >= frame.size()) {
-          missing = true;
-          return e;
-        }
-        return ConstantValueExp(frame[slot->Index()]);
-      }
-      auto kids = ExpressionChildren(e);
-      bool changed = false;
-      for (auto& kid : kids) {
-        auto next = self(self, kid);
-        changed |= next != kid;
-        kid = std::move(next);
-      }
-      return changed ? WithExpressionChildren(e, std::move(kids)) : e;
-    };
-    instantiated.emplace(code[id]);
-    VisitOperands(*instantiated, [&](Expression& e) { e = bind(bind, e); });
-    if (missing) return Err(SC::kInvalidArgument, "unbound outer slot");
-  }
-  const auto& ins = instantiated ? *instantiated : code[id];
+  const auto& ins = code[id];
   const HighOp kind = ins.op;
   auto input_schema = [&](size_t i = 0) -> const Schema& {
     return code[ins.inputs[i].producer].schema;
   };
   if (kind == HighOp::kDelta) {
-    if (!graph->frame || !ins.feedback)
+    if (!graph->state_plan || !ins.feedback)
       return Err(SC::kInvalidArgument, "unbound recursive delta");
-    auto it = graph->frame->deltas.find(*ins.feedback);
-    if (it == graph->frame->deltas.end() || !it->second)
-      return Err(SC::kInvalidArgument, "missing recursive delta");
-    return ReturnSource(out, make_shared<DeltaSource>(it->second), ins.schema);
+    auto source = RegisterState(
+        graph, make_shared<DeltaSource>(nullptr),
+        [loop = *ins.feedback](PipelineSlots& slots) {
+          auto it = slots.frame->deltas.find(loop);
+          if (it == slots.frame->deltas.end() || !it->second) {
+            slots.status = Err(SC::kInvalidArgument, "missing recursive delta");
+            return shared_ptr<DeltaSource>{};
+          }
+          return make_shared<DeltaSource>(it->second);
+        });
+    return ReturnSource(out, std::move(source), ins.schema);
   }
   if (kind == HighOp::kVectorScan) {
-    ASSIGN_OR_RETURN(Executor, cursor, OpenVectorScan(ins, ctx));
+    if (graph->state_plan) {
+      auto source = RegisterState(
+          graph, make_shared<StreamingExecutorSource>(nullptr, ins.label),
+          [scan = ins.scan, label = ins.label,
+           schema = ins.schema](PipelineSlots& slots) {
+            auto access = *scan;
+            access.where = slots.Bind(access.where);
+            auto cursor = OpenVectorScan(access, label, schema, slots.txn);
+            if (!cursor.HasValue()) {
+              slots.status = cursor.GetStatus();
+              return shared_ptr<StreamingExecutorSource>{};
+            }
+            return make_shared<StreamingExecutorSource>(cursor.MoveValue(),
+                                                        label);
+          });
+      return ReturnSource(out, std::move(source), ins.schema);
+    }
+    ASSIGN_OR_RETURN(Executor, cursor,
+                     OpenVectorScan(*ins.scan, ins.label, ins.schema, ctx));
     return ReturnSource(
         out, make_shared<StreamingExecutorSource>(std::move(cursor), ins.label),
         ins.schema);
@@ -1505,10 +1676,14 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     };
     const auto count =
         ins.rows ? ins.rows->size() : size_t(kind == HighOp::kDummyScan);
-    return ReturnSource(out,
-                        make_shared<StreamingExecutorSource>(
-                            open(nullptr), ins.label, open, count),
-                        ins.schema);
+    return ReturnSource(
+        out,
+        BuildState(graph,
+                   [open, label = ins.label, count] {
+                     return make_shared<StreamingExecutorSource>(
+                         open(nullptr), label, open, count);
+                   }),
+        ins.schema);
   }
   // 1. Streaming leaf sources.
   if (kind == HighOp::kScan) {
@@ -1520,8 +1695,8 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
       const bool fresh_stats =
           fsp->stats_rows > 0 &&
           fsp->generation == fsp->table->LayoutGeneration();
-      auto src = make_shared<ParallelTableScanSource>(
-          fsp->table, ins.schema, fsp->projection,
+      auto src = MakeState<ParallelTableScanSource>(
+          graph, fsp->table, ins.schema, fsp->projection,
           explain_as_parallel ? fsp->peek : vector<IntegerPeekCompare>{},
           /*pages_per_morsel=*/8, explain_as_parallel,
           fresh_stats ? optional<size_t>(fsp->stats_rows) : nullopt, ins.label);
@@ -1531,12 +1706,33 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     }
   }
   if (IsStreamingLeaf(kind)) {
-    auto src = make_shared<StreamingExecutorSource>(
-        ins.scan->Open(kind, ctx), ins.label,
-        [scan = ins.scan, kind](PipelineContext* pctx) -> Executor {
-          return (pctx != nullptr && pctx->txn != nullptr)
-                     ? scan->Open(kind, *pctx->txn)
-                     : nullptr;
+    ASSIGN_OR_RETURN(shared_ptr<const PipelineGraph>, recovery,
+                     LowerIndexFallback(kind, *ins.scan));
+    auto open = [kind, label = ins.label, recovery](
+                    TransactionContext* txn, shared_ptr<const HighScan> scan,
+                    shared_ptr<const PipelineFrame> parent) {
+      HighScan::Fallback fallback =
+          [recovery, parent](TransactionContext& tx) -> Executor {
+        if (!recovery) return HighLowering::Failed(Status::kInvalidArgument);
+        return make_shared<PipelineExecutor>(
+            &tx, recovery, parent ? parent : make_shared<PipelineFrame>());
+      };
+      return make_shared<StreamingExecutorSource>(
+          txn ? scan->Open(kind, *txn, fallback) : nullptr, label,
+          [scan, kind, fallback](PipelineContext* pctx) -> Executor {
+            return pctx && pctx->txn ? scan->Open(kind, *pctx->txn, fallback)
+                                     : nullptr;
+          });
+    };
+    auto src = RegisterState(
+        graph, open(graph->state_plan ? nullptr : &ctx, ins.scan, nullptr),
+        [scan = ins.scan, open](PipelineSlots& slots) {
+          if (!scan->where && scan->select.empty())
+            return open(&slots.txn, scan, slots.frame);
+          auto access = make_shared<HighScan>(*scan);
+          access->where = slots.Bind(access->where);
+          access->select = slots.Bind(access->select);
+          return open(&slots.txn, std::move(access), slots.frame);
         });
     SetStreamSource(out, src, ins.schema);
     RecordSingleLeafOrigin(ins, std::move(src), graph, out);
@@ -1552,23 +1748,25 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
       auto [it, inserted] = graph->shared_cte_states.try_emplace(cte_key);
       auto& cte_state = it->second;
       if (inserted) {
-        auto inherited = PipelineContext::InheritedCte(ctx, cte_key);
-        if (inherited && inherited->published.load(std::memory_order_acquire)) {
-          cte_state = std::move(inherited);
-        } else {
-          cte_state = make_shared<OocSharedCteState>(input_schema());
-          LoweredStream cte_stream;
-          RETURN_IF_FAIL(lower.Input(&cte_stream));
-          PushStage(graph, "SharedCteMaterialize", std::move(cte_stream.source),
-                    std::move(cte_stream.operators),
-                    make_shared<OocSharedCteSink>(cte_state));
-        }
+        cte_state = make_shared<OocSharedCteState>(input_schema());
+        auto* plan = graph->state_plan.get();
+        if (plan) plan->Declare(cte_state);
+        const auto previous =
+            plan ? std::exchange(plan->current_producer, cte_key) : 0;
+        ScopeExit restore([&] {
+          if (plan) plan->current_producer = previous;
+        });
+        LoweredStream cte_stream;
+        RETURN_IF_FAIL(lower.Input(&cte_stream));
+        PushStage(graph, "SharedCteMaterialize", std::move(cte_stream.source),
+                  std::move(cte_stream.operators),
+                  MakeState<OocSharedCteSink>(graph, cte_state));
       }
-      SetStreamSource(out, make_shared<OocSharedCteSource>(cte_state),
+      SetStreamSource(out, MakeState<OocSharedCteSource>(graph, cte_state),
                       ins.schema);
       if (!rename->alias.empty() || !rename->name.empty()) {
         out->operators.push_back(
-            make_shared<RenameOp>(rename->name, rename->alias));
+            MakeState<RenameOp>(graph, rename->name, rename->alias));
       }
       out->schema = ins.schema;
       return Status::kSuccess;
@@ -1576,7 +1774,7 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     RETURN_IF_FAIL(lower.Input(out, output_slots));
     if (!rename->alias.empty() || !rename->name.empty()) {
       out->operators.push_back(
-          make_shared<RenameOp>(rename->name, rename->alias));
+          MakeState<RenameOp>(graph, rename->name, rename->alias));
     }
     out->schema =
         output_slots ? SelectSchema(ins.schema, *output_slots) : ins.schema;
@@ -1588,7 +1786,10 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     }
     RETURN_IF_FAIL(lower.Input(out, output_slots));
     bool enforced = ins.predicate_enforced;
-    if (!enforced && ins.predicate != nullptr) {
+    // Optimizer parameter slots in a root are already bound. A repeatable
+    // body may still read the activation, so its predicate must stay live.
+    const bool late = graph->state_plan && ContainsParameterSlot(ins.predicate);
+    if (!enforced && ins.predicate && !late) {
       const bool only_renames = rg::all_of(out->operators, [](const auto& op) {
         return Dyn<const RenameOp>(op.get()) != nullptr;
       });
@@ -1621,7 +1822,14 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
             bool bound = false;
             for (size_t i = 0; i < tbl.SearchIndexCount(); ++i) {
               if (tbl.GetSearchIndex(i).sc_.key_.front() == tcol) {
-                ptss->SetSearchIndexHint(i, matched->query, matched->exact);
+                ConfigureState(
+                    *graph,
+                    std::static_pointer_cast<ParallelTableScanSource>(
+                        out->source),
+                    [i, query = matched->query,
+                     exact = matched->exact](auto& scan) {
+                      scan.SetSearchIndexHint(i, query, exact);
+                    });
                 bound = true;
                 break;
               }
@@ -1633,7 +1841,7 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
         }
       }
     }
-    if (!enforced && out->operators.empty()) {
+    if (!enforced && out->operators.empty() && !late) {
       if (auto* ses = Dyn<StreamingExecutorSource>(out->source.get())) {
         if (const auto* idx = Dyn<const IndexScan>(ses->Underlying().get())) {
           enforced = idx->EnforcesIntegerPredicate(ins.predicate);
@@ -1664,19 +1872,24 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
           auto programs =
               relational_detail::CompileWorkerFilter(filter, out->schema);
           if (programs.complete) {
-            ptss->SetRowFilter(std::move(conjuncts), std::move(filter),
-                               std::move(programs));
+            ConfigureState(
+                *graph,
+                std::static_pointer_cast<ParallelTableScanSource>(out->source),
+                [conjuncts = std::move(conjuncts), filter = std::move(filter),
+                 programs = std::move(programs)](auto& scan) {
+                  scan.SetRowFilter(conjuncts, filter, programs);
+                });
             enforced = true;
           }
         }
       }
     }
-    if (!enforced && ins.predicate != nullptr) {
+    if (!enforced && ins.predicate && !late) {
       TryPushSelectionRowNumberLimit(ins, *graph, *out);
     }
     if (!enforced) {
       out->operators.push_back(
-          make_shared<FilterOp>(ins.predicate, out->schema));
+          MakeState<FilterOp>(graph, ins.predicate, out->schema));
     }
     return Status::kSuccess;
   }
@@ -1757,7 +1970,7 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
             last_use.push_back(edge.last_use[slot]);
       }
       out->operators.push_back(
-          make_shared<ProjectOp>(columns, src_schema, last_use));
+          MakeState<ProjectOp>(graph, columns, src_schema, last_use));
     }
     out->schema = schema;
     return Status::kSuccess;
@@ -1766,13 +1979,13 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     RETURN_IF_FAIL(lower.Input(out, output_slots));
     const bool has_limit = ins.has_limit;
     out->operators.push_back(
-        make_shared<LimitOp>(ins.limit, ins.offset, has_limit));
+        MakeState<LimitOp>(graph, ins.limit, ins.offset, has_limit));
     out->scan_origin.reset();
     return Status::kSuccess;
   }
   if (kind == HighOp::kUniqueAdjacent) {
     RETURN_IF_FAIL(lower.Input(out));
-    out->operators.push_back(make_shared<AdjacentDistinctOp>());
+    out->operators.push_back(MakeState<AdjacentDistinctOp>(graph));
     out->schema = ins.schema;
     out->scan_origin.reset();
     return Status::kSuccess;
@@ -1781,8 +1994,8 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     RETURN_IF_FAIL(lower.Input(out, output_slots));
     ASSIGN_OR_RETURN(vector<KeySpec>, keys,
                      ToSortKeySpecs(ins.order, output_slots));
-    auto sink = make_shared<OocSortSink>(std::move(keys), out->schema, nullopt,
-                                         ins.offset, ins.label);
+    auto sink = MakeState<OocSortSink>(graph, std::move(keys), out->schema,
+                                       nullopt, ins.offset, ins.label);
     return BreakWithSink(graph, out, std::move(sink), ins.label, out->schema);
   }
   if (kind == HighOp::kTopN) {
@@ -1793,15 +2006,15 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     TryPushTopNHintToGroupAgg(graph, *out, keys, ins.limit, ins.offset,
                               ins.with_ties);
     auto sink =
-        make_shared<OocSortSink>(std::move(keys), out->schema, ins.limit,
-                                 ins.offset, label, ins.with_ties);
+        MakeState<OocSortSink>(graph, std::move(keys), out->schema, ins.limit,
+                               ins.offset, label, ins.with_ties);
     return BreakWithSink(graph, out, std::move(sink), label, out->schema);
   }
   if (kind == HighOp::kDistinct) {
     RETURN_IF_FAIL(lower.Input(out));
     const string label = ins.key_slots.empty() ? "Distinct" : "DistinctOn";
-    auto sink = make_shared<OocDistinctSink>(out->schema, ins.key_slots, label,
-                                             ins.readers, ins.ordered);
+    auto sink = MakeState<OocDistinctSink>(graph, out->schema, ins.key_slots,
+                                           label, ins.readers, ins.ordered);
     return BreakWithSink(graph, out, std::move(sink), label, ins.schema);
   }
   if (kind == HighOp::kReduce) {
@@ -1870,25 +2083,26 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
       RETURN_IF_FAIL(lower.Input(out, &input_slots));
       if (auto* ptss = Dyn<ParallelTableScanSource>(out->source.get());
           ptss != nullptr && AreOperatorsRescannable(out->operators)) {
-        ptss->SetCapturePositions(false);
+        ConfigureState(
+            *graph,
+            std::static_pointer_cast<ParallelTableScanSource>(out->source),
+            [](auto& scan) { scan.SetCapturePositions(false); });
       }
       auto group_key_exprs = ExtractGroupKeyExprs(ins.groups);
       auto group_key_origin = ProjectGroupKeyScanOrigin(
           ins, group_key_exprs, final_schema, out->schema, out->scan_origin);
-      auto sink = make_shared<OocGroupAggSink>(
-          out->schema, std::move(group_key_exprs), std::move(agg_owners),
-          raw_schema, ins.label);
-      sink->SetGroupEstimate(ins.group_domain, ins.input_rows);
-      sink->SetExplainHeader(ins.explain);
+      auto sink =
+          MakeAggSink(graph, ins, out->schema, std::move(group_key_exprs),
+                      std::move(agg_owners), raw_schema, true);
       RETURN_IF_FAIL(
           BreakWithSink(graph, out, std::move(sink), ins.label, raw_schema));
       RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, ins, raw_schema));
       if (rewritten_having) {
-        out->operators.push_back(
-            make_shared<FilterOp>(std::move(rewritten_having), raw_schema));
+        out->operators.push_back(MakeState<FilterOp>(
+            graph, std::move(rewritten_having), raw_schema));
       }
       out->operators.push_back(
-          make_shared<ProjectOp>(std::move(post_proj), raw_schema));
+          MakeState<ProjectOp>(graph, std::move(post_proj), raw_schema));
       out->schema = final_schema;
       out->scan_origin = std::move(group_key_origin);
       return Status::kSuccess;
@@ -1906,7 +2120,10 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     RETURN_IF_FAIL(lower.Input(out, &input_slots));
     if (auto* ptss = Dyn<ParallelTableScanSource>(out->source.get());
         ptss != nullptr && AreOperatorsRescannable(out->operators)) {
-      ptss->SetCapturePositions(false);
+      ConfigureState(
+          *graph,
+          std::static_pointer_cast<ParallelTableScanSource>(out->source),
+          [](auto& scan) { scan.SetCapturePositions(false); });
     }
     auto group_key_exprs = ExtractGroupKeyExprs(ins.groups);
     const Schema& agg_schema = ins.schema;
@@ -1929,16 +2146,16 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
         CanStreamCombineAggregates(agg_owners, out->schema)) {
       RETURN_IF_FAIL(ReturnSource(
           out,
-          make_shared<OocStreamGroupAggSource>(
-              std::move(out->source), std::move(out->operators), out->schema,
-              std::move(group_key_exprs), std::move(agg_owners), ins.predicate,
-              agg_schema, ins.label, ins.explain,
+          MakeState<OocStreamGroupAggSource>(
+              graph, std::move(out->source), std::move(out->operators),
+              out->schema, std::move(group_key_exprs), std::move(agg_owners),
+              ins.predicate, agg_schema, ins.label, ins.explain,
               /*require_ordered_input=*/true),
           agg_schema));
       out->scan_origin = std::move(group_key_origin);
       return Status::kSuccess;
     }
-    auto sink = MakeAggSink(ins, out->schema, std::move(group_key_exprs),
+    auto sink = MakeAggSink(graph, ins, out->schema, std::move(group_key_exprs),
                             std::move(agg_owners), agg_schema);
     const auto label = sink->Describe();
     RETURN_IF_FAIL(
@@ -1977,7 +2194,7 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
       };
       LoweredStream build_stream;
       RETURN_IF_FAIL(lower_side(build_left, &build_stream, spec));
-      auto join_ctx = make_shared<OocHashJoinContext>(std::move(spec));
+      auto join_ctx = MakeHashState(graph, std::move(spec));
       join_ctx->build_source_weak = build_stream.source;
       join_ctx->SetBuildOpsExplain(build_stream.operators);
       const size_t build_stage = graph->stages.size();
@@ -2034,8 +2251,8 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
                             probe_stream.source->CanReset() &&
                             AreOperatorsRescannable(probe_stream.operators);
         join_ctx->semi_probe_rescan = rescan;
-        auto semi_sink =
-            make_shared<OocSemiProbeIntakeSink>(join_ctx, "SemiProbeIntake");
+        auto semi_sink = MakeState<OocSemiProbeIntakeSink>(graph, join_ctx,
+                                                           "SemiProbeIntake");
         PushStage(
             graph, "",
             rescan ? probe_stream.source : std::move(probe_stream.source),
@@ -2045,6 +2262,17 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
                           std::move(build_stream.operators),
                           /*record_rpt=*/false);
       }
+      if (graph->state_plan)
+        graph->state_plan->Add([join_ctx](PipelineSlots& slots) {
+          auto context = slots.Get(join_ctx);
+          if (!context) return;
+          auto& local = context->spec;
+          local.runtime_filter_probe_target =
+              slots.Get(local.runtime_filter_probe_target);
+          local.semi_build_rf_target = slots.Get(local.semi_build_rf_target);
+          for (auto& binding : local.runtime_filter_bindings)
+            binding.probe_target = slots.Get(binding.probe_target);
+        });
       const size_t lw = join_ctx->spec.left_schema.ColumnCount();
       if (!left_layout.empty() || !right_layout.empty()) {
         const size_t rw = join_ctx->spec.right_schema.ColumnCount();
@@ -2058,8 +2286,8 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
       const bool pass_probe = !use_semi || join_ctx->semi_probe_rescan;
       SetStreamSource(
           out,
-          make_shared<OocAdaptiveHashProbeSource>(
-              std::move(join_ctx),
+          MakeState<OocAdaptiveHashProbeSource>(
+              graph, std::move(join_ctx),
               pass_probe ? std::move(probe_stream.source) : nullptr,
               pass_probe ? std::move(probe_stream.operators) : OpVec{},
               "HashJoin"),
@@ -2132,26 +2360,26 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
       }
       const bool prefer_bnl = prod->nested_loop || residual != nullptr ||
                               ins.join_kind != JK::kInner;
-      auto cross_ctx =
-          MakeCrossJoinContext(ins.join_kind, input_schema(), input_schema(1),
-                               ins.schema, std::move(residual), prefer_bnl,
-                               right_stream.source, right_stream.operators);
+      auto cross_ctx = MakeCrossJoinContext(
+          graph, ins.join_kind, input_schema(), input_schema(1), ins.schema,
+          std::move(residual), prefer_bnl, right_stream.source,
+          right_stream.operators);
       if (ins.join_kind == JK::kRightOuter || ins.join_kind == JK::kFullOuter) {
-        auto build_sink = make_shared<OocCrossJoinBuildSink>(cross_ctx);
+        auto build_sink = MakeState<OocCrossJoinBuildSink>(graph, cross_ctx);
         PushStage(graph, "", std::move(right_stream.source),
                   std::move(right_stream.operators), std::move(build_sink));
-        SetStreamSource(
-            out,
-            make_shared<OocCrossJoinProbeSource>(
-                std::move(cross_ctx), ToInputStream(std::move(left_stream))),
-            ins.schema);
+        SetStreamSource(out,
+                        MakeState<OocCrossJoinProbeSource>(
+                            graph, std::move(cross_ctx),
+                            ToInputStream(std::move(left_stream))),
+                        ins.schema);
       } else {
-        SetStreamSource(
-            out,
-            make_shared<OocLazyCrossJoinSource>(
-                std::move(cross_ctx), ToInputStream(std::move(left_stream)),
-                ToInputStream(std::move(right_stream))),
-            ins.schema);
+        SetStreamSource(out,
+                        MakeState<OocLazyCrossJoinSource>(
+                            graph, std::move(cross_ctx),
+                            ToInputStream(std::move(left_stream)),
+                            ToInputStream(std::move(right_stream))),
+                        ins.schema);
       }
       return Status::kSuccess;
     }
@@ -2193,53 +2421,63 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
           auto explain_lops = lops;
           return ReturnSource(
               out,
-              make_shared<LazyAdaptedPipelineSource>(
-                  [lsrc = std::move(lsrc), lops = std::move(lops),
-                   lkeys = std::move(lkeys), rkeys = std::move(rkeys),
+              BuildState(
+                  graph,
+                  [lkeys = std::move(lkeys), rkeys = std::move(rkeys),
                    kind = ins.join_kind, key_null_safe = prod->null_safe,
-                   residual = ins.predicate, left_schema = input_schema(),
+                   left_schema = input_schema(),
                    probe_left = std::move(probe_left), rtbl, ridx,
-                   probe_right = std::move(probe_right), seek,
-                   second_range_col](
-                      PipelineContext* pctx) -> StatusOr<Executor> {
-                    auto guard =
-                        pctx->txn->txn_.AcquireIndexReadGuard(ridx->Root());
-                    if (!guard.HoldsLock() ||
-                        pctx->txn->txn_.IndexKeysMayBeStale(ridx->Root())) {
-                      guard = {};
-                      auto join_ctx = make_shared<OocHashJoinContext>(
-                          BuildRightTableHashSpec(lkeys, rkeys, left_schema,
-                                                  rtbl->GetSchema(), kind,
-                                                  key_null_safe, residual));
-                      auto build_sink =
-                          make_shared<OocHashBuildSink>(join_ctx, "HashBuild");
-                      RETURN_IF_FAIL(build_sink->Init(pctx, 1));
-                      FullScan full_right(pctx->txn->txn_, *rtbl);
-                      DataChunk chunk(rtbl->GetSchema(), kDefaultVectorSize);
-                      while (full_right.NextBatch(&chunk, kDefaultVectorSize) >
-                             0) {
-                        RETURN_IF_FAIL(build_sink->Consume(pctx, 0, chunk));
-                        chunk.Reset();
-                      }
-                      RETURN_IF_FAIL(full_right.GetStatus());
-                      RETURN_IF_FAIL(build_sink->Finalize(pctx).GetStatus());
-                      return MakeStreamExec(
-                          pctx,
-                          make_shared<OocAdaptiveHashProbeSource>(
-                              std::move(join_ctx), lsrc, lops, "HashJoin"),
-                          OpVec{}, "LookupHashFallback");
-                    }
-                    return Executor(make_shared<LookupJoin>(
-                        pctx->txn->txn_,
-                        MakeStreamExec(pctx, lsrc, lops, "PipelineLeft"),
-                        probe_left, *rtbl, *ridx, probe_right,
-                        seek.range_position, seek.range_operation,
-                        second_range_col, seek.second_range_operation,
-                        std::move(guard)));
+                   probe_right = std::move(probe_right), seek, second_range_col,
+                   explain = MakeWrappedExplain(std::move(header),
+                                                std::move(explain_lsrc),
+                                                std::move(explain_lops))](
+                      SrcPtr lsrc, OpVec lops, Expression residual) {
+                    return make_shared<LazyAdaptedPipelineSource>(
+                        [=](PipelineContext* pctx) -> StatusOr<Executor> {
+                          auto guard = pctx->txn->txn_.AcquireIndexReadGuard(
+                              ridx->Root());
+                          if (!guard.HoldsLock() ||
+                              pctx->txn->txn_.IndexKeysMayBeStale(
+                                  ridx->Root())) {
+                            guard = {};
+                            auto join_ctx = make_shared<OocHashJoinContext>(
+                                BuildRightTableHashSpec(
+                                    lkeys, rkeys, left_schema,
+                                    rtbl->GetSchema(), kind, key_null_safe,
+                                    residual));
+                            auto build_sink = make_shared<OocHashBuildSink>(
+                                join_ctx, "HashBuild");
+                            RETURN_IF_FAIL(build_sink->Init(pctx, 1));
+                            FullScan full_right(pctx->txn->txn_, *rtbl);
+                            DataChunk chunk(rtbl->GetSchema(),
+                                            kDefaultVectorSize);
+                            while (full_right.NextBatch(
+                                       &chunk, kDefaultVectorSize) > 0) {
+                              RETURN_IF_FAIL(
+                                  build_sink->Consume(pctx, 0, chunk));
+                              chunk.Reset();
+                            }
+                            RETURN_IF_FAIL(full_right.GetStatus());
+                            RETURN_IF_FAIL(
+                                build_sink->Finalize(pctx).GetStatus());
+                            return MakeStreamExec(
+                                pctx,
+                                make_shared<OocAdaptiveHashProbeSource>(
+                                    std::move(join_ctx), lsrc, lops,
+                                    "HashJoin"),
+                                OpVec{}, "LookupHashFallback");
+                          }
+                          return Executor(make_shared<LookupJoin>(
+                              pctx->txn->txn_,
+                              MakeStreamExec(pctx, lsrc, lops, "PipelineLeft"),
+                              probe_left, *rtbl, *ridx, probe_right,
+                              seek.range_position, seek.range_operation,
+                              second_range_col, seek.second_range_operation,
+                              std::move(guard)));
+                        },
+                        "LookupJoin", explain);
                   },
-                  "LookupJoin",
-                  MakeWrappedExplain(std::move(header), std::move(explain_lsrc),
-                                     std::move(explain_lops))),
+                  std::move(lsrc), std::move(lops), ins.predicate),
               ins.schema);
         }
       }
@@ -2250,16 +2488,18 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
         spec.estimated_probe_rows = std::max<size_t>(1, prod->left_rows);
         LoweredStream probe_stream;
         RETURN_IF_FAIL(lower.Input(&probe_stream));
-        auto join_ctx = make_shared<OocHashJoinContext>(std::move(spec));
+        auto join_ctx = MakeHashState(graph, std::move(spec));
         ScheduleHashBuild(
             graph, ins, join_ctx,
-            make_shared<StreamingExecutorSource>(
-                make_shared<FullScan>(ctx.txn_, *prod->table), "FullScan"),
+            ScanState(graph, ctx, "FullScan",
+                      [table = prod->table](TransactionContext& tx) {
+                        return make_shared<FullScan>(tx.txn_, *table);
+                      }),
             {}, /*record_rpt=*/false);
         return ReturnSource(
             out,
-            make_shared<OocAdaptiveHashProbeSource>(
-                std::move(join_ctx), std::move(probe_stream.source),
+            MakeState<OocAdaptiveHashProbeSource>(
+                graph, std::move(join_ctx), std::move(probe_stream.source),
                 std::move(probe_stream.operators), "HashJoin"),
             ins.schema);
       }
@@ -2276,9 +2516,9 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     }
     const auto window_schema =
         output_slots ? SelectSchema(ins.schema, *output_slots) : ins.schema;
-    auto sink = make_shared<OocWindowSink>(
-        out->schema, window_schema, ins.columns, ins.ordered, ins.spill_capable,
-        ins.budget, ins.partition_ordered);
+    auto sink = MakeState<OocWindowSink>(
+        graph, out->schema, window_schema, ins.columns, ins.ordered,
+        ins.spill_capable, ins.budget, ins.partition_ordered);
     return BreakWithSink(graph, out, std::move(sink), "Window", window_schema);
   }
   if (kind == HighOp::kIncrementalSort) {
@@ -2287,18 +2527,20 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
                      ToSortKeySpecs(ins.order, output_slots));
     ASSIGN_OR_RETURN(vector<KeySpec>, suffix,
                      ToSortKeySpecs(ins.suffix, output_slots));
-    return ReturnSource(out,
-                        make_shared<IncrementalSortSource>(
-                            std::move(out->source), std::move(out->operators),
-                            out->schema, std::move(keys), std::move(suffix)),
-                        out->schema);
+    return ReturnSource(
+        out,
+        MakeState<IncrementalSortSource>(graph, std::move(out->source),
+                                         std::move(out->operators), out->schema,
+                                         std::move(keys), std::move(suffix)),
+        out->schema);
   }
   if (kind == HighOp::kSet) {
     ASSIGN_OR_RETURN(vector<KeySpec>, keys, ToSortKeySpecs(ins.order));
     const auto& children = ins.inputs;
     if (children.empty()) {
       return ReturnSource(
-          out, make_shared<RowVectorSource>(vector<Row>{}, "SetOperationEmpty"),
+          out,
+          MakeState<RowVectorSource>(graph, vector<Row>{}, "SetOperationEmpty"),
           ins.schema);
     }
     if (ins.set_operation == SetOperationKind::kUnionAll) {
@@ -2334,9 +2576,10 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
       SrcPtr src =
           ins.order.empty()
               ? std::static_pointer_cast<PipelineSource>(
-                    make_shared<OocConcatSource>(std::move(streams), schema))
-              : make_shared<OocMergeAppendSource>(std::move(streams),
-                                                  std::move(keys), schema);
+                    MakeState<OocConcatSource>(graph, std::move(streams),
+                                               schema))
+              : MakeState<OocMergeAppendSource>(graph, std::move(streams),
+                                                std::move(keys), schema);
       return ReturnSource(out, std::move(src), schema);
     }
     vector<Schema> child_schemas;
@@ -2344,13 +2587,14 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     for (const auto& child : children) {
       child_schemas.push_back(code[child.producer].schema);
     }
-    auto coord = make_shared<OocSetOpCoordinator>(ins.set_operation, ins.schema,
-                                                  std::move(child_schemas));
+    auto coord = MakeState<OocSetOpCoordinator>(
+        graph, ins.set_operation, ins.schema, std::move(child_schemas));
     for (size_t c = 0; c < children.size(); ++c) {
       const bool is_final = c + 1 == children.size();
       LoweredStream cs;
       RETURN_IF_FAIL(lower.Input(&cs, nullptr, c));
-      auto sink = make_shared<OocSetOpInputSink>(coord, c, is_final, nullptr);
+      auto sink =
+          MakeState<OocSetOpInputSink>(graph, coord, c, is_final, nullptr);
       RETURN_IF_FAIL(BreakWithSink(
           graph, &cs, std::move(sink),
           is_final ? "SetOperation" : "SetOperationInput", ins.schema));
@@ -2361,8 +2605,8 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
       }
     }
     if (!ins.order.empty()) {
-      auto sort_sink = make_shared<OocSortSink>(std::move(keys), ins.schema,
-                                                nullopt, 0, "Sort");
+      auto sort_sink = MakeState<OocSortSink>(graph, std::move(keys),
+                                              ins.schema, nullopt, 0, "Sort");
       RETURN_IF_FAIL(
           BreakWithSink(graph, out, std::move(sort_sink), "Sort", ins.schema));
     }
@@ -2372,28 +2616,30 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     RETURN_IF_FAIL(lower.Input(out));
     return ReturnSource(
         out,
-        make_shared<IndexSkipScanSource>(std::move(out->source),
-                                         std::move(out->operators), ins.schema),
+        MakeState<IndexSkipScanSource>(graph, std::move(out->source),
+                                       std::move(out->operators), ins.schema),
         ins.schema);
   }
   if (kind == HighOp::kMinMaxIndex) {
     RETURN_IF_FAIL(lower.Input(out));
     return ReturnSource(out,
-                        make_shared<MinMaxIndexSource>(
-                            std::move(out->source), std::move(out->operators),
-                            ins.schema, ins.offset),
+                        MakeState<MinMaxIndexSource>(
+                            graph, std::move(out->source),
+                            std::move(out->operators), ins.schema, ins.offset),
                         ins.schema);
   }
   if (kind == HighOp::kBitmapScan) {
     if (ContainsParameterSlot(ins.scan->where)) {
       SetStreamSource(
           out,
-          make_shared<StreamingExecutorSource>(
-              make_shared<FullScan>(ctx.txn_, (*ins.scan->table)), "FullScan"),
+          ScanState(graph, ctx, "FullScan",
+                    [table = ins.scan->table](TransactionContext& tx) {
+                      return make_shared<FullScan>(tx.txn_, *table);
+                    }),
           ins.schema);
       if (ins.scan->where) {
-        out->operators.push_back(make_shared<FilterOp>(
-            ins.scan->where, (*ins.scan->table).GetSchema()));
+        out->operators.push_back(MakeState<FilterOp>(
+            graph, ins.scan->where, (*ins.scan->table).GetSchema()));
       }
       return Status::kSuccess;
     }
@@ -2405,43 +2651,48 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     }
     return ReturnSource(
         out,
-        make_shared<OocBitmapScanSource>(
-            &(*ins.scan->table), std::move(ranges), ins.scan->intersect,
+        MakeState<OocBitmapScanSource>(
+            graph, &(*ins.scan->table), std::move(ranges), ins.scan->intersect,
             ins.scan->where, ins.schema,
             MakeFullScanFallbackFactory(&(*ins.scan->table), ins.scan->where)),
         ins.schema);
   }
   if (kind == HighOp::kMultiIndexCoveringScan) {
-    vector<OocIndexRange> participants;
-    bool force_fallback = false;
-    const bool has_param = ContainsParameterSlot(ins.scan->where);
-    participants.reserve(ins.scan->ranges.size());
-    for (const HighScan::Range& r : ins.scan->ranges) {
-      if (has_param) {
-        ReboundIndexKeys rebound = ReboundIndexKeysFromPredicate(
-            ins.scan->where, (*ins.scan->table).GetSchema(), *r.index,
-            /*want_points=*/false);
-        if (rebound.begin_key.empty() && rebound.end_key.empty()) {
-          force_fallback = true;
-          participants.clear();
-          break;
-        }
-        participants.push_back(
-            OocIndexRange{.index = r.index,
-                          .begin_key = std::move(rebound.begin_key),
-                          .end_key = std::move(rebound.end_key)});
-      } else {
-        participants.push_back(OocIndexRange{
-            .index = r.index, .begin_key = r.begin_key, .end_key = r.end_key});
-      }
-    }
     return ReturnSource(
         out,
-        make_shared<OocMultiIndexCoveringSource>(
-            &(*ins.scan->table), std::move(participants), ins.scan->where,
-            ins.scan->covered, ins.schema, force_fallback,
-            MakeFullScanFallbackFactory(&(*ins.scan->table), ins.scan->where,
-                                        ins.schema)),
+        BuildState(
+            graph,
+            [scan = ins.scan, schema = ins.schema](Expression where) {
+              vector<OocIndexRange> participants;
+              bool force_fallback = false;
+              const bool has_param = ContainsParameterSlot(where);
+              participants.reserve(scan->ranges.size());
+              for (const HighScan::Range& r : scan->ranges) {
+                if (has_param) {
+                  ReboundIndexKeys rebound = ReboundIndexKeysFromPredicate(
+                      where, (*scan->table).GetSchema(), *r.index,
+                      /*want_points=*/false);
+                  if (rebound.begin_key.empty() && rebound.end_key.empty()) {
+                    force_fallback = true;
+                    participants.clear();
+                    break;
+                  }
+                  participants.push_back(
+                      OocIndexRange{.index = r.index,
+                                    .begin_key = std::move(rebound.begin_key),
+                                    .end_key = std::move(rebound.end_key)});
+                } else {
+                  participants.push_back(OocIndexRange{.index = r.index,
+                                                       .begin_key = r.begin_key,
+                                                       .end_key = r.end_key});
+                }
+              }
+              return make_shared<OocMultiIndexCoveringSource>(
+                  &(*scan->table), std::move(participants), where,
+                  scan->covered, schema, force_fallback,
+                  MakeFullScanFallbackFactory(&(*scan->table), where, schema));
+            },
+            ins.scan->where),
         ins.schema);
   }
   if (kind == HighOp::kMergeJoin) {
@@ -2453,8 +2704,8 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     RETURN_IF_FAIL(lower.Input(&rstream, nullptr, 1));
     return ReturnSource(
         out,
-        make_shared<OocMergeJoinSource>(
-            ToInputStream(std::move(lstream)),
+        MakeState<OocMergeJoinSource>(
+            graph, ToInputStream(std::move(lstream)),
             ToInputStream(std::move(rstream)), lcols, rcols, ins.join_kind,
             input_schema().ColumnCount(), input_schema(1).ColumnCount(),
             ins.predicate,
@@ -2470,8 +2721,8 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     LoweredStream rstream;
     RETURN_IF_FAIL(lower.Input(&rstream, nullptr, 1));
     return ReturnSource(out,
-                        make_shared<OocBandJoinSource>(
-                            ToInputStream(std::move(lstream)),
+                        MakeState<OocBandJoinSource>(
+                            graph, ToInputStream(std::move(lstream)),
                             ToInputStream(std::move(rstream)), lcols.front(),
                             rcols.front(), ins.join->comparison, ins.predicate,
                             input_schema() + input_schema(1), ins.join_kind,
@@ -2480,10 +2731,40 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
                         ins.schema);
   }
   if (kind == HighOp::kRecursiveCte) {
+    const auto& terms = ins.recursion;
+    const auto& calls = graph->subquery_executor.calls;
+    if (!terms || !terms->anchor || !calls)
+      return Err(SC::kInvalidArgument, "missing loop targets");
+    auto loop = make_shared<PipelineLoop>();
+    const auto* anchor = calls->Find(*terms->anchor);
+    if (!anchor) return Err(SC::kInvalidArgument, "missing anchor target");
+    loop->anchor = *anchor;
+    loop->single = terms->single;
+    loop->distinct = terms->distinct;
+    loop->by_name = terms->by_name;
+    auto link = [&](const auto& source, auto& dest,
+                    PipelineCall::Kind expected) -> Status {
+      for (const auto& branch : source) {
+        const auto* call = calls->Find(*branch.stmt);
+        if (!call || call->binding->kind != expected ||
+            (call->binding->error.ok() && call->binding->caller != id))
+          return Err(SC::kInvalidArgument, "invalid loop branch");
+        dest.push_back({*call, branch.match});
+      }
+      return Status::kSuccess;
+    };
+    if (anchor->binding->error.ok()) {
+      RETURN_IF_FAIL(
+          link(terms->anchors, loop->anchors, PipelineCall::Kind::kAnchor));
+      RETURN_IF_FAIL(
+          link(terms->steps, loop->steps, PipelineCall::Kind::kStep));
+    }
+    graph->loops.push_back(loop);
     return ReturnSource(
         out,
-        make_shared<OocRecursiveCteSource>(ins.source->name, ins.recursion,
-                                           ins.source->depth, ins.schema),
+        MakeState<OocRecursiveCteSource>(graph, ins.source->name,
+                                         shared_ptr<const PipelineLoop>(loop),
+                                         ins.source->depth, ins.schema),
         ins.schema);
   }
   if (kind == HighOp::kApply) {
@@ -2493,7 +2774,7 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     if (ins.source->has_outer) {
       RETURN_IF_FAIL(lower.Input(&outer_stream));
     } else {
-      outer_stream.source = MakeSingleRowSource();
+      outer_stream.source = MakeSingleRowSource(graph);
     }
     optional<InStream> inner_in;
     if (ins.source->has_inner && ins.source->query == nullptr) {
@@ -2505,8 +2786,8 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     }
     return ReturnSource(
         out,
-        make_shared<OocApplySource>(
-            ToInputStream(std::move(outer_stream), outer_schema),
+        MakeState<OocApplySource>(
+            graph, ToInputStream(std::move(outer_stream), outer_schema),
             std::move(inner_in), outer_schema, ins.source->query,
             ins.source->alias, ins.predicate, ins.join_kind, ins.schema),
         ins.schema);
@@ -2522,15 +2803,26 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
         ins.join->identity == LateMaterializationIdentity::kRowId ||
         (ridx != nullptr && !ctx.txn_.IndexKeysMayBeStale(ridx->Root()));
     if (!use_lookup) {
-      LoweredStream lstream;
-      RETURN_IF_FAIL(lower.Input(&lstream));
-      return ReturnSource(
-          out,
-          BuildLateMatCrossFallback(ctx.txn_, *rtbl, ins.join->projection,
-                                    input_schema(), ins.schema, ins.predicate,
-                                    std::move(lstream.source),
-                                    std::move(lstream.operators), "FullScan"),
-          ins.schema);
+      LoweredStream left;
+      RETURN_IF_FAIL(lower.Input(&left));
+      auto make = [rtbl, proj = ins.join->projection, schema = input_schema(),
+                   out_schema = ins.schema](Transaction* txn,
+                                            Expression predicate, SrcPtr source,
+                                            OpVec ops) {
+        return BuildLateMatCrossFallback(txn, *rtbl, proj, schema, out_schema,
+                                         predicate, std::move(source),
+                                         std::move(ops), "FullScan");
+      };
+      auto prototype = make(graph->state_plan ? nullptr : &ctx.txn_,
+                            ins.predicate, left.source, left.operators);
+      auto source = RegisterState(
+          graph, std::move(prototype),
+          [make, predicate = ins.predicate, src = std::move(left.source),
+           ops = std::move(left.operators)](PipelineSlots& slots) {
+            return make(&slots.txn.txn_, slots.Bind(predicate), slots.Get(src),
+                        slots.Bind(ops));
+          });
+      return ReturnSource(out, std::move(source), ins.schema);
     }
     vector<slot_t> lcols;
     vector<slot_t> rcols;
@@ -2553,40 +2845,44 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     auto explain_lops = lops;
     SetStreamSource(
         out,
-        make_shared<LazyAdaptedPipelineSource>(
-            [lsrc = std::move(lsrc), lops = std::move(lops), rtbl, ridx,
-             lcols = std::move(lcols), rcols = std::move(rcols),
+        BuildState(
+            graph,
+            [rtbl, ridx, lcols = std::move(lcols), rcols = std::move(rcols),
              ident = ins.join->identity, rowid = ins.join->row_id,
-             rproj = ins.join->projection, pred = ins.predicate,
-             unique = ins.join->unique, left_schema = input_schema(),
-             out_schema =
-                 ins.schema](PipelineContext* pctx) -> StatusOr<Executor> {
-              if (ident == LateMaterializationIdentity::kRowId) {
-                return Executor(make_shared<LateMaterializationJoin>(
-                    pctx->txn->txn_,
-                    MakeStreamExec(pctx, lsrc, lops, "PipelineLeft"), *rtbl,
-                    out_schema, rowid, rproj, pred));
-              }
-              auto guard = pctx->txn->txn_.AcquireIndexReadGuard(ridx->Root());
-              if (!guard.HoldsLock() ||
-                  pctx->txn->txn_.IndexKeysMayBeStale(ridx->Root())) {
-                guard = {};
-                return MakeStreamExec(
-                    pctx,
-                    BuildLateMatCrossFallback(pctx->txn->txn_, *rtbl, rproj,
-                                              left_schema, out_schema, pred,
-                                              lsrc, lops, "RightScan"),
-                    OpVec{}, "LateMatCrossFallback");
-              }
-              return Executor(make_shared<LateMaterializationJoin>(
-                  pctx->txn->txn_,
-                  MakeStreamExec(pctx, lsrc, lops, "PipelineLeft"), lcols,
-                  *rtbl, *ridx, rcols, out_schema, pred, unique, rproj,
-                  std::move(guard)));
+             rproj = ins.join->projection, unique = ins.join->unique,
+             left_schema = input_schema(), out_schema = ins.schema,
+             explain = MakeWrappedExplain(
+                 ins.label, std::move(explain_lsrc), std::move(explain_lops),
+                 std::move(tail))](SrcPtr lsrc, OpVec lops, Expression pred) {
+              return make_shared<LazyAdaptedPipelineSource>(
+                  [=](PipelineContext* pctx) -> StatusOr<Executor> {
+                    if (ident == LateMaterializationIdentity::kRowId) {
+                      return Executor(make_shared<LateMaterializationJoin>(
+                          pctx->txn->txn_,
+                          MakeStreamExec(pctx, lsrc, lops, "PipelineLeft"),
+                          *rtbl, out_schema, rowid, rproj, pred));
+                    }
+                    auto guard =
+                        pctx->txn->txn_.AcquireIndexReadGuard(ridx->Root());
+                    if (!guard.HoldsLock() ||
+                        pctx->txn->txn_.IndexKeysMayBeStale(ridx->Root())) {
+                      guard = {};
+                      return MakeStreamExec(
+                          pctx,
+                          BuildLateMatCrossFallback(
+                              &pctx->txn->txn_, *rtbl, rproj, left_schema,
+                              out_schema, pred, lsrc, lops, "RightScan"),
+                          OpVec{}, "LateMatCrossFallback");
+                    }
+                    return Executor(make_shared<LateMaterializationJoin>(
+                        pctx->txn->txn_,
+                        MakeStreamExec(pctx, lsrc, lops, "PipelineLeft"), lcols,
+                        *rtbl, *ridx, rcols, out_schema, pred, unique, rproj,
+                        std::move(guard)));
+                  },
+                  "LateMaterializationJoin", explain);
             },
-            "LateMaterializationJoin",
-            MakeWrappedExplain(ins.label, std::move(explain_lsrc),
-                               std::move(explain_lops), std::move(tail))),
+            std::move(lsrc), std::move(lops), ins.predicate),
         ins.schema);
     return Status::kSuccess;
   }
@@ -2605,33 +2901,37 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     if (!stale) {
       SetStreamSource(
           out,
-          make_shared<LazyAdaptedPipelineSource>(
-              [lsrc = std::move(lstream.source),
-               lops = std::move(lstream.operators),
-               rsrc = std::move(rstream.source),
-               rops = std::move(rstream.operators), lcol = lcols.front(),
-               rcol = rcols.front(), op = ins.join->comparison,
-               pred = ins.predicate,
+          BuildState(
+              graph,
+              [lcol = lcols.front(), rcol = rcols.front(),
+               op = ins.join->comparison,
                residual_schema = input_schema() + input_schema(1),
-               out_schema =
-                   ins.schema](PipelineContext* pctx) -> StatusOr<Executor> {
-                return Executor(make_shared<ZigZagJoin>(
-                    MakeStreamExec(pctx, lsrc, lops, "PipelineLeft"), lcol,
-                    MakeStreamExec(pctx, rsrc, rops, "PipelineRight"), rcol, op,
-                    pred, residual_schema, out_schema));
+               out_schema = ins.schema](SrcPtr lsrc, OpVec lops, SrcPtr rsrc,
+                                        OpVec rops, Expression pred) {
+                return make_shared<LazyAdaptedPipelineSource>(
+                    [=](PipelineContext* pctx) -> StatusOr<Executor> {
+                      return Executor(make_shared<ZigZagJoin>(
+                          MakeStreamExec(pctx, lsrc, lops, "PipelineLeft"),
+                          lcol,
+                          MakeStreamExec(pctx, rsrc, rops, "PipelineRight"),
+                          rcol, op, pred, residual_schema, out_schema));
+                    },
+                    "ZigZagJoin");
               },
-              "ZigZagJoin"),
+              std::move(lstream.source), std::move(lstream.operators),
+              std::move(rstream.source), std::move(rstream.operators),
+              ins.predicate),
           ins.schema);
     } else {
-      auto cross_ctx =
-          MakeCrossJoinContext(JK::kInner, input_schema(), input_schema(1),
-                               ins.schema, ins.predicate, /*prefer_bnl=*/true,
-                               rstream.source, rstream.operators);
+      auto cross_ctx = MakeCrossJoinContext(graph, JK::kInner, input_schema(),
+                                            input_schema(1), ins.schema,
+                                            ins.predicate, /*prefer_bnl=*/true,
+                                            rstream.source, rstream.operators);
       SetStreamSource(
           out,
-          make_shared<OocLazyCrossJoinSource>(
-              std::move(cross_ctx), ToInputStream(std::move(lstream)),
-              ToInputStream(std::move(rstream))),
+          MakeState<OocLazyCrossJoinSource>(graph, std::move(cross_ctx),
+                                            ToInputStream(std::move(lstream)),
+                                            ToInputStream(std::move(rstream))),
           ins.schema);
     }
     return Status::kSuccess;
@@ -2648,24 +2948,28 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     auto explain_cops = cops;
     return ReturnSource(
         out,
-        make_shared<LazyAdaptedPipelineSource>(
-            [csrc = std::move(csrc), cops = std::move(cops),
-             child_schema = input_schema(), spec = (*ins.source->sample)](
-                PipelineContext* pctx) -> StatusOr<Executor> {
-              if (pctx == nullptr || pctx->txn == nullptr) {
-                return Err(
-                    SC::kInvalidArgument,
-                    "Sample pipeline source requires transaction context");
-              }
-              return Executor(make_shared<TableSampleExecutor>(
-                  *pctx->txn,
-                  MakeStreamExec(pctx, csrc, cops, "PipelineSampleChild"),
-                  child_schema, spec));
+        BuildState(
+            graph,
+            [child_schema = input_schema(), spec = (*ins.source->sample),
+             explain = MakeWrappedExplain(oss.str(), std::move(explain_csrc),
+                                          std::move(explain_cops))](
+                SrcPtr csrc, OpVec cops) {
+              return make_shared<LazyAdaptedPipelineSource>(
+                  [=](PipelineContext* pctx) -> StatusOr<Executor> {
+                    if (pctx == nullptr || pctx->txn == nullptr) {
+                      return Err(SC::kInvalidArgument,
+                                 "Sample pipeline source requires transaction "
+                                 "context");
+                    }
+                    return Executor(make_shared<TableSampleExecutor>(
+                        *pctx->txn,
+                        MakeStreamExec(pctx, csrc, cops, "PipelineSampleChild"),
+                        child_schema, spec));
+                  },
+                  "TableSample", explain,
+                  spec.method == TableSampleMethod::kReservoir);
             },
-            "TableSample",
-            MakeWrappedExplain(oss.str(), std::move(explain_csrc),
-                               std::move(explain_cops)),
-            (*ins.source->sample).method == TableSampleMethod::kReservoir),
+            std::move(csrc), std::move(cops)),
         ins.schema);
   }
   if (kind == HighOp::kUnnest) {
@@ -2674,7 +2978,7 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     if (!ins.inputs.empty()) {
       RETURN_IF_FAIL(lower.Input(&cs));
     } else {
-      cs.source = MakeSingleRowSource();
+      cs.source = MakeSingleRowSource(graph);
     }
     string header =
         "Unnest: " + (ins.predicate ? ins.predicate->ToString() : string());
@@ -2690,26 +2994,30 @@ Status HighLowering::LowerInstruction(const HighProgram& high, size_t id,
     auto explain_cops = cops;
     return ReturnSource(
         out,
-        make_shared<LazyAdaptedPipelineSource>(
-            [csrc = std::move(csrc), cops = std::move(cops), child_schema,
-             expr = ins.predicate, alias = ins.source->name,
+        BuildState(
+            graph,
+            [child_schema, alias = ins.source->name,
              offset_alias = ins.source->alias,
-             left_outer = ins.source->left_outer,
-             section = ins.source->section](
-                PipelineContext* pctx) -> StatusOr<Executor> {
-              if (pctx == nullptr || pctx->txn == nullptr) {
-                return Err(
-                    SC::kInvalidArgument,
-                    "Unnest pipeline source requires transaction context");
-              }
-              return Executor(make_shared<UnnestExecutor>(
-                  *pctx->txn, child_schema,
-                  MakeStreamExec(pctx, csrc, cops, "PipelineUnnestChild"), expr,
-                  alias, offset_alias, left_outer, section));
+             left_outer = ins.source->left_outer, section = ins.source->section,
+             explain =
+                 MakeWrappedExplain(std::move(header), std::move(explain_csrc),
+                                    std::move(explain_cops))](
+                SrcPtr csrc, OpVec cops, Expression expr) {
+              return make_shared<LazyAdaptedPipelineSource>(
+                  [=](PipelineContext* pctx) -> StatusOr<Executor> {
+                    if (pctx == nullptr || pctx->txn == nullptr) {
+                      return Err(SC::kInvalidArgument,
+                                 "Unnest pipeline source requires transaction "
+                                 "context");
+                    }
+                    return Executor(make_shared<UnnestExecutor>(
+                        *pctx->txn, child_schema,
+                        MakeStreamExec(pctx, csrc, cops, "PipelineUnnestChild"),
+                        expr, alias, offset_alias, left_outer, section));
+                  },
+                  "Unnest", explain);
             },
-            "Unnest",
-            MakeWrappedExplain(std::move(header), std::move(explain_csrc),
-                               std::move(explain_cops))),
+            std::move(csrc), std::move(cops), ins.predicate),
         ins.schema);
   }
   return Err(SC::kInvalidArgument, "invalid High IR source");
@@ -2738,9 +3046,10 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
   // Lowering owns only bound IR. No callback to the SQL planner survives.
   if (rg::any_of(high.Instructions(),
                  [](const auto& n) { return !n.regions.empty(); })) {
-    graph->subquery_executor =
-        RegionExecutor(make_shared<const HighProgram>(high), 0,
-                       high.Output().producer + 1, graph->frame);
+    auto calls = make_shared<PipelineCalls>();
+    LowerCalls(high, ctx, 0, high.Output().producer + 1, *calls);
+    graph->subquery_executor = SubqueryFn{};
+    graph->subquery_executor.calls = std::move(calls);
   } else if (graph->subquery_executor.bind)
     graph->subquery_executor = SubqueryFn{};
   for (const auto& edge : query.transfers) {
@@ -2751,7 +3060,14 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
         edge.src_key_slots.size() != edge.key_types.size())
       return Err(SC::kInvalidArgument, "invalid High IR transfer declaration");
   }
-  if (graph->capture_explain) graph->column_flow = high.Explain();
+  if (graph->capture_explain) {
+    graph->column_flow = high.Explain();
+    if (const auto& calls = graph->subquery_executor.calls) {
+      std::ostringstream text;
+      calls->Explain(text);
+      graph->column_flow += text.str();
+    }
+  }
   LoweredStream output;
   RptLoweringTracker tracker;
   vector<std::pair<shared_ptr<OocTransferFilterBuildSink>, uint64_t>>

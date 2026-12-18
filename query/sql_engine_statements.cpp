@@ -822,7 +822,7 @@ ExecOr ExecuteNestedArrayUpdate(
           break;
         case NestedDmlItem::Kind::kInsert:
           if (item.insert_query) {
-            auto produced = subq_exec(ctx, *item.insert_query, &outer, {});
+            auto produced = subq_exec(ctx, *item.insert_query, &outer);
             if (!produced) {
               return InvArg(produced.GetStatus().GetMessage());
             }
@@ -1465,7 +1465,7 @@ StatusOr<Schema> MaterializeQueryRows(
     Txn& ctx, const SelectStatement& query,
     const PipelineContext::SubqueryExecuteFn& subq_exec, vector<Row>* rows,
     Str* err) {
-  auto res = subq_exec(ctx, query, nullptr, {});
+  auto res = subq_exec(ctx, query, nullptr);
   if (!res) {
     return MaterializeFailure(res.GetStatus(), err);
   }
@@ -2152,7 +2152,7 @@ class DmlEvaluationContext final : public EvaluationContext {
       outer_scope.schema = outer_schema;
       outer_ptr = &outer_scope;
     }
-    ASSIGN_OR_RETURN(rd::Relation, rel, fn_(txn_, statement, outer_ptr, {}));
+    ASSIGN_OR_RETURN(rd::Relation, rel, fn_(txn_, statement, outer_ptr));
     SubqueryResult out;
     out.column_count = rel.schema.ColumnCount();
     const bool as_struct = statement.AsStruct();
@@ -2207,7 +2207,7 @@ ExecOr SqlEngine::ExecuteMerge(
   const Str& tgt_qual =
       merge.TargetAlias().empty() ? merge.TargetTable() : merge.TargetAlias();
   ASSIGN_OR_RETURN(rd::Relation, src_rel,
-                   inputs(ctx, *merge.Source(), nullptr, {}));
+                   inputs(ctx, *merge.Source(), nullptr));
   RETURN_IF_FAIL(src_rel.GetStatus());
   const Str src_alias = !merge.SourceAlias().empty() ? merge.SourceAlias()
                         : IdEq(tgt_qual, "__merge_source")

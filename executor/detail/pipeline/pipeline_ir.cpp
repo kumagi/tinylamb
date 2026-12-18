@@ -14,20 +14,198 @@
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
+#include "executor/detail/pipeline/pipeline_state.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/evaluation_context.hpp"
+#include "expression/parameter_slot.hpp"
+#include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
 
 namespace tinylamb {
 
+Expression PipelineSlots::Bind(const Expression& e) {
+  if (!e) return {};
+  if (const auto* param = dynamic_cast<const ParameterSlot*>(e.get());
+      param && param->UsesPreparedValues()) {
+    if (param->Index() >= frame->captures.size()) {
+      status = StatusError(StatusCode::kInvalidArgument, "unbound outer slot");
+      return e;
+    }
+    return ConstantValueExp(frame->captures[param->Index()]);
+  }
+  auto kids = ExpressionChildren(e);
+  bool changed = false;
+  for (auto& k : kids) {
+    auto next = Bind(k);
+    changed |= next != k;
+    k = std::move(next);
+  }
+  return changed ? WithExpressionChildren(e, std::move(kids)) : e;
+}
+
+void PipelineStatePlan::BindStage(const PipelineStage& stage) {
+  auto& binding = bindings.emplace_back();
+  binding.source = Index(stage.source);
+  binding.sink = Index(stage.sink);
+  binding.output = Index(stage.output_binding);
+  binding.producer = current_producer;
+  binding.operators.reserve(stage.operators.size());
+  for (const auto& op : stage.operators) binding.operators.push_back(Index(op));
+}
+
+Status PipelineGraph::Activate(
+    TransactionContext& txn, const std::shared_ptr<const PipelineFrame>& frame,
+    std::vector<PipelineStageState>& states, SharedCteStates& shared) const {
+  if (!state_plan || batches.size() != stages.size() ||
+      state_plan->bindings.size() != stages.size())
+    return Status::kInvalidArgument;
+  PipelineSlots slots{txn, frame, *state_plan, {}};
+  slots.values.resize(state_plan->symbols.size() + 1);
+  for (const auto& [key, state] : shared_cte_states) {
+    std::shared_ptr<OocSharedCteState> relation;
+    if (auto found = frame->publications.find(key);
+        found != frame->publications.end())
+      relation = found->second.lock();
+    if (!relation || !relation->published.load(std::memory_order_acquire))
+      relation = std::make_shared<OocSharedCteState>(state->schema);
+    shared.emplace(key, relation);
+    auto slot = state_plan->Index(state);
+    if (!slot || slot >= slots.values.size()) return Status::kInvalidArgument;
+    slots.values[slot] = std::move(relation);
+  }
+  auto published = [&](uint64_t key) {
+    if (!key) return false;
+    auto it = shared.find(key);
+    return it != shared.end() &&
+           it->second->published.load(std::memory_order_acquire);
+  };
+  for (const auto& init : state_plan->initialize) {
+    if (published(init.producer)) continue;
+    init.run(slots);
+    RETURN_IF_FAIL(slots.status);
+  }
+  states.resize(stages.size());
+  for (size_t i = 0; i < stages.size(); ++i) {
+    const auto& binding = state_plan->bindings[i];
+    auto& state = states[i];
+    state.layout = &stages[i];
+    if (published(binding.producer)) {
+      state.inherited = true;
+      continue;
+    }
+    state.source = slots.Read<PipelineSource>(binding.source);
+    state.operators.reserve(binding.operators.size());
+    for (auto op : binding.operators)
+      state.operators.push_back(slots.Read<PipelineOperator>(op));
+    state.sink = slots.Read<PipelineSink>(binding.sink);
+    state.output_binding = std::static_pointer_cast<DeferredPipelineSource>(
+        slots.Read<PipelineSource>(binding.output));
+  }
+  return slots.status;
+}
+
+std::optional<size_t> PipelineCall::PhysicalSlot(size_t i,
+                                                 const Schema& schema) const {
+  if (i >= captures.size()) return std::nullopt;
+  const auto& capture = captures[i];
+  if (schema.ColumnCount() == outer_width) return capture.logical;
+  int off = schema.Offset(capture.name);
+  // DML aliases can differ from the compact storage projection's name.
+  if (off < 0 && named_outer && !schema.Name().empty())
+    off = schema.Offset(ColumnName("", capture.name.name));
+  return off < 0 ? std::nullopt : std::optional<size_t>(off);
+}
+
+void PipelineCalls::Add(std::shared_ptr<const SelectStatement> site,
+                        Entry entry) {
+  index_.emplace(site.get(), entries.size());
+  sites_.push_back(std::move(site));
+  entries.push_back(std::move(entry));
+}
+
+const PipelineCalls::Entry* PipelineCalls::Find(
+    const SelectStatement& stmt) const {
+  auto it = index_.find(&stmt);
+  return it == index_.end() ? nullptr : &entries[it->second];
+}
+
+void PipelineCalls::Explain(std::ostream& out) const {
+  for (const auto& e : entries) {
+    const auto& call = *e.binding;
+    out << "PipelineIR %" << call.caller;
+    if (!call.error.ok() || !e.target) {
+      out << " deferred_error\n";
+      continue;
+    }
+    out << (call.kind == PipelineCall::Kind::kAnchor ? " anchor=%"
+            : call.kind == PipelineCall::Kind::kStep ? " step=%"
+                                                     : " call=%")
+        << call.root << " stages=" << e.target->stages.size()
+        << " captures=" << call.captures.size();
+    if (call.kind == PipelineCall::Kind::kStep)
+      out << " feedback=%" << call.caller;
+    out << "\n";
+    if (const auto& nested = e.target->subquery_executor.calls)
+      nested->Explain(out);
+  }
+}
+
+const PipelineCall* PipelineContext::SubqueryExecuteFn::Lookup(
+    const SelectStatement& stmt) const {
+  const auto* entry = calls ? calls->Find(stmt) : nullptr;
+  return entry ? entry->binding.get() : nullptr;
+}
+
 StatusOr<relational_detail::Relation>
 PipelineContext::SubqueryExecuteFn::operator()(
     TransactionContext& ctx, const SelectStatement& stmt,
-    const relational_detail::Scope* outer, const Ctes& ctes) const {
-  if (!execute)
-    return StatusError(StatusCode::kInvalidArgument, "unbound High IR call");
-  return execute(ctx, stmt, outer, ctes);
+    const relational_detail::Scope* outer) const {
+  if (execute) return execute(ctx, stmt, outer);
+  const auto* entry = calls ? calls->Find(stmt) : nullptr;
+  if (!entry)
+    return StatusError(StatusCode::kInvalidArgument,
+                       "unbound Pipeline IR call");
+  return entry->Invoke(ctx, frame, outer);
+}
+
+StatusOr<relational_detail::Relation> PipelineCalls::Entry::Invoke(
+    TransactionContext& ctx, const std::shared_ptr<const PipelineFrame>& frame,
+    const relational_detail::Scope* outer,
+    std::shared_ptr<const relational_detail::Relation> delta) const {
+  if (!binding) return Status::kInvalidArgument;
+  const auto& call = *binding;
+  RETURN_IF_FAIL(call.error);
+  if (!target) return Status::kInvalidArgument;
+  auto activation = std::make_shared<PipelineFrame>();
+  if (frame) *activation = *frame;
+  if (activation->captures.size() != call.capture_base)
+    return StatusError(StatusCode::kInvalidArgument, "invalid capture depth");
+  for (size_t i = 0; i < call.captures.size(); ++i) {
+    if (!outer || !outer->schema || !outer->row)
+      return Status::kInvalidArgument;
+    const auto slot = call.PhysicalSlot(i, *outer->schema);
+    if (!slot || *slot >= outer->row->Count()) return Status::kInvalidArgument;
+    activation->captures.push_back((*outer->row)[*slot]);
+  }
+  if (call.kind == PipelineCall::Kind::kStep) {
+    if (!delta)
+      return StatusError(StatusCode::kInvalidArgument,
+                         "recursive step requires a delta");
+    activation->deltas[call.caller] = std::move(delta);
+  }
+  relational_detail::Relation rel;
+  rel.schema = target->output_schema;
+  PipelineExecutor exec(&ctx, target, std::move(activation));
+  DataChunk batch;
+  while (exec.NextBatch(&batch)) {
+    for (size_t i = 0; i < batch.Size(); ++i) rel.AddRow(batch.RowAt(i));
+    RETURN_IF_FAIL(rel.GetStatus());
+    batch.Reset();
+  }
+  RETURN_IF_FAIL(exec.GetStatus());
+  RETURN_IF_FAIL(rel.FinishSpill());
+  return rel;
 }
 
 PipelineContext::PipelineContext(TransactionContext* txn_in,
@@ -207,15 +385,15 @@ StatusOr<bool> PullExecutorBatch(const Executor& exec,
   return n != 0;
 }
 
-std::string FormatStageDescription(const PipelineStage& s) {
+std::string FormatStageDescription(const PipelineStageState& s) {
   std::string out;
   out.reserve(96);
-  out.append("Stage ").append(std::to_string(s.id));
-  if (!s.name.empty()) {
-    out.append(" (").append(s.name).push_back(')');
+  out.append("Stage ").append(std::to_string(s.layout->id));
+  if (!s.layout->name.empty()) {
+    out.append(" (").append(s.layout->name).push_back(')');
   }
-  if (s.ready_after && *s.ready_after)
-    out.append(" after=").append(std::to_string(*s.ready_after - 1));
+  if (s.layout->ready_after && *s.layout->ready_after)
+    out.append(" after=").append(std::to_string(*s.layout->ready_after - 1));
   out.append(": ");
   if (s.source) {
     out.append(s.source->Describe());
@@ -331,7 +509,8 @@ struct BatchFrame {
       if (batch->HasSelection()) batch->Reset();
       return false;
     }
-    if (dense && batch->HasSelection()) batch->MaterializeSelection(scratch);
+    if (dense && !output && batch->HasSelection())
+      batch->MaterializeSelection(scratch);
     if (sink) RETURN_IF_FAIL(sink->Consume(ctx, worker, *batch));
     if (output) {
       if (!*output)
@@ -376,7 +555,8 @@ struct BatchFrame {
 // Lower the sequence by each instruction's input contract. A successful
 // selection bypasses only that instruction's dense implementation. Empty
 // batches branch directly to publication, even across arbitrary chain lengths.
-LowControl LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense) {
+LowControl LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense,
+                      bool reusable = false) {
   using F = BatchFrame;
   std::vector<LowControl::Block> blocks;
   std::vector<size_t> tests;
@@ -385,7 +565,9 @@ LowControl LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense) {
     blocks.push_back({F::Invoke<&F::Pull>, 0, LowControl::kExit});
   }
   for (uint32_t i = 0; i < ops.size(); ++i) {
-    if (ops[i]->IsPassThrough()) continue;
+    // Parameter substitution may change the truth of a filter. A reusable
+    // block cannot omit a transform based on the prototype's constants.
+    if (!reusable && ops[i]->IsPassThrough()) continue;
     tests.push_back(blocks.size());
     blocks.push_back({F::NonEmpty, 0, 0});
     if (ops[i]->SupportsSelectionInput())
@@ -490,7 +672,7 @@ StatusOr<Executor> PipelineGraph::ExecuteCommand(
 }
 
 void PipelineContext::BeginWave(
-    std::span<const PipelineStage> stages) noexcept {
+    std::span<const PipelineStageState> stages) noexcept {
   wave_share_ = wave_floor_ = 0;
   if (stages.empty()) return;
   for (const auto& stage : stages) {
@@ -543,7 +725,7 @@ StatusOr<std::vector<OpVec>> BuildWorkerOpChains(PipelineContext* ctx,
   return worker_ops;
 }
 
-size_t ComputeStageDop(PipelineContext* ctx, const PipelineStage& stage) {
+size_t ComputeStageDop(PipelineContext* ctx, const PipelineStageState& stage) {
   const bool output = !stage.sink;
   if (ctx->permitted_dop <= 1 || !stage.source ||
       (output ? !stage.source->SupportsParallelRoot() ||
@@ -578,7 +760,7 @@ size_t ComputeStageDop(PipelineContext* ctx, const PipelineStage& stage) {
     return dop;
   }
   auto rows = stage.source->EstimatedRowCount();
-  if (!rows) rows = stage.estimated_input_rows;
+  if (!rows) rows = stage.layout->estimated_input_rows;
   if (!rows && !output) rows = stage.source->TryExactUnfilteredRowCount(ctx);
   if (!rows || (*rows == 0 && (output || (max_w && *max_w > 1)))) return dop;
   const size_t rows_per_worker = output ? 2048 : 1024;
@@ -596,19 +778,18 @@ bool OperatorsAllowRuntimeFilterPushdown(const OpVec& ops) noexcept {
   });
 }
 
-PipelineSource* RuntimeFilterTarget(const PipelineGraph& graph,
+PipelineSource* RuntimeFilterTarget(std::span<const PipelineStageState> stages,
                                     const SrcPtr& root_source,
                                     const OpVec& root_ops) noexcept {
   if (root_source != nullptr) {
-    return (graph.stages.size() <= 1 &&
-            OperatorsAllowRuntimeFilterPushdown(root_ops))
+    return (stages.size() <= 1 && OperatorsAllowRuntimeFilterPushdown(root_ops))
                ? root_source.get()
                : nullptr;
   }
-  if (graph.stages.size() != 1) {
+  if (stages.size() != 1) {
     return nullptr;
   }
-  const PipelineStage& only = graph.stages.front();
+  const PipelineStageState& only = stages.front();
   if (only.sink != nullptr || !only.source ||
       !OperatorsAllowRuntimeFilterPushdown(only.operators)) {
     return nullptr;
@@ -712,21 +893,47 @@ PipelineExecutor::PipelineExecutor(
     TransactionContext* txn, PipelineGraph graph,
     std::optional<QueryMemoryGrant> pre_acquired_grant)
     : txn_(txn),
-      graph_(std::move(graph)),
-      pre_acquired_grant_(std::move(pre_acquired_grant)) {}
+      owned_graph_(std::make_unique<PipelineGraph>(std::move(graph))),
+      graph_(*owned_graph_),
+      pre_acquired_grant_(std::move(pre_acquired_grant)) {
+  // A single-use root transfers ownership into its activation. Verify before
+  // taking its bindings, retaining the stage layout for the scheduler.
+  verification_ = graph_.Verify();
+  auto& root = owned_graph_;
+  shared_cte_states_ = std::move(root->shared_cte_states);
+  stages_.reserve(root->stages.size());
+  for (auto& stage : root->stages)
+    stages_.push_back({&stage, false, std::move(stage.source),
+                       std::move(stage.operators), std::move(stage.sink),
+                       std::move(stage.output_binding)});
+}
+
+PipelineExecutor::PipelineExecutor(TransactionContext* txn,
+                                   std::shared_ptr<const PipelineGraph> body,
+                                   std::shared_ptr<const PipelineFrame> frame)
+    : txn_(txn),
+      target_(std::move(body)),
+      graph_(*target_),
+      frame_(std::move(frame)) {
+  // Bind cursors on entry, like a single-use root. EXPLAIN can inspect
+  // the selected access method even before the executor pulls a batch.
+  verification_ = txn_ && frame_ ? graph_.Activate(*txn_, frame_, stages_,
+                                                   shared_cte_states_)
+                                 : Status::kInvalidArgument;
+}
 
 void PipelineExecutor::EnsureStageDescriptions() const {
   if (stage_descriptions_built_) {
     return;
   }
-  const size_t n = graph_.stages.size();
+  const size_t n = stages_.size();
   if (stage_descriptions_.size() < n) {
     stage_descriptions_.resize(n);
   }
   pipeline_summary_cache_.clear();
   for (size_t i = 0; i < n; ++i) {
     if (stage_descriptions_[i].empty()) {
-      stage_descriptions_[i] = FormatStageDescription(graph_.stages[i]);
+      stage_descriptions_[i] = FormatStageDescription(stages_[i]);
     }
     if (i > 0) {
       pipeline_summary_cache_.append(" | ");
@@ -743,20 +950,21 @@ PipelineExecutor::~PipelineExecutor() {
 
 void PipelineExecutor::ReleaseExecutionState() noexcept {
   root_eval_ctx_.reset();
-  root_code_.reset();
+  root_code_ = nullptr;
+  local_root_code_.reset();
   root_source_.reset();
   root_ops_.clear();
   root_worker_ops_.clear();
   root_outputs_.clear();
   root_batch_scratch_ = DataChunk{};
   scratch_chunk_ = DataChunk{};
-  for (auto& stage : graph_.stages) {
+  for (auto& stage : stages_) {
     stage.operators.clear();
     stage.source.reset();
     stage.sink.reset();
     stage.output_binding.reset();
   }
-  graph_.shared_cte_states.clear();
+  shared_cte_states_.clear();
   if (ctx_ && !grant_released_) {
     ctx_->shared_cte_states.clear();
     ctx_->grant.ReleaseGrant();
@@ -769,7 +977,6 @@ class PipelineEvaluationContext final : public EvaluationContext {
   explicit PipelineEvaluationContext(PipelineContext* ctx) noexcept
       : ctx_(ctx) {}
   ~PipelineEvaluationContext() override { FlushHits(); }
-  PipelineContext* Context() const noexcept { return ctx_; }
 
   void FlushHits() noexcept {
     if (ctx_ != nullptr && local_cache_hits_ > 0) {
@@ -802,8 +1009,7 @@ class PipelineEvaluationContext final : public EvaluationContext {
     }
     std::string cache_key;
     bool can_cache = false;
-    const auto& lookup = ctx_->subquery_executor.lookup;
-    const auto* call = lookup ? lookup(statement) : nullptr;
+    const auto* call = ctx_->subquery_executor.Lookup(statement);
     if (call && call->cacheable && call->error.ok()) {
       const auto make_key = [&]() -> std::optional<std::string> {
         std::string key;
@@ -830,9 +1036,8 @@ class PipelineEvaluationContext final : public EvaluationContext {
         }
       }
     }
-    ASSIGN_OR_RETURN(
-        relational_detail::Relation, rel,
-        ctx_->subquery_executor(*ctx_->txn, statement, outer_ptr, {}));
+    ASSIGN_OR_RETURN(relational_detail::Relation, rel,
+                     ctx_->subquery_executor(*ctx_->txn, statement, outer_ptr));
     SubqueryResult out;
     out.column_count = rel.schema.ColumnCount();
     const bool as_struct = statement.AsStruct();
@@ -889,17 +1094,6 @@ class PipelineEvaluationContext final : public EvaluationContext {
   std::unordered_map<std::string, SubqueryResult> subquery_cache_;
 };
 
-std::shared_ptr<OocSharedCteState> PipelineContext::InheritedCte(
-    TransactionContext& txn, uint64_t identity) {
-  const auto* eval = dynamic_cast<const PipelineEvaluationContext*>(
-      ActiveThreadEvaluationContext());
-  const auto* parent = eval ? eval->Context() : nullptr;
-  if (!parent || parent->txn != &txn) return {};
-  const auto& states = parent->shared_cte_states;
-  const auto it = states.find(identity);
-  return it != states.end() ? it->second : nullptr;
-}
-
 namespace {
 // A ready task owns its logical worker slot across dispatches. Only the
 // dispatcher transfers ownership, after the sink has committed a whole batch.
@@ -910,8 +1104,8 @@ struct StageTask {
   bool retry_pull{false};
 };
 
-Status RunStageTasks(PipelineContext* ctx, PipelineStage* stage, size_t dop,
-                     bool parallel_pull, const LowControl& code) {
+Status RunStageTasks(PipelineContext* ctx, PipelineStageState* stage,
+                     size_t dop, bool parallel_pull, const LowControl& code) {
   std::vector<OpVec> chains;
   if (dop == 1) {
     for (const auto& op : stage->operators) {
@@ -1020,7 +1214,7 @@ Status RunStageTasks(PipelineContext* ctx, PipelineStage* stage, size_t dop,
 // directly out of the compiled program, never through Combine or Finalize.
 struct StageFrame {
   PipelineContext* ctx;
-  PipelineStage* stage;
+  PipelineStageState* stage;
   const LowControl& batch;
   size_t dop{1};
   bool parallel{};
@@ -1091,7 +1285,17 @@ LowControl LowerBarrier() {
 }
 }  // namespace
 
-Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
+void PipelineGraph::CompileRegionControl() {
+  batches.reserve(stages.size());
+  for (const auto& stage : stages) {
+    if (stage.sink && !barrier) barrier.emplace(LowerBarrier());
+    batches.push_back(
+        LowerBatch(stage.operators, true,
+                   !stage.sink || !stage.sink->SupportsSelectionInput(), true));
+  }
+}
+
+Status PipelineExecutor::ExecuteBlockingStage(PipelineStageState* stage) {
   if (!stage->source || !stage->sink) {
     return StatusError(StatusCode::kRuntimeError,
                        "blocking pipeline stage missing source or sink");
@@ -1100,7 +1304,7 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
   ScopedThreadEvaluationContext stage_eval_guard(
       ctx_->subquery_executor ? &stage_eval_ctx : nullptr);
   struct StageCleanupGuard {
-    explicit StageCleanupGuard(PipelineStage* s) : stage(s) {}
+    explicit StageCleanupGuard(PipelineStageState* s) : stage(s) {}
     StageCleanupGuard(const StageCleanupGuard&) = delete;
     StageCleanupGuard& operator=(const StageCleanupGuard&) = delete;
     StageCleanupGuard(StageCleanupGuard&&) = delete;
@@ -1113,27 +1317,31 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStage* stage) {
       stage->source.reset();
       stage->sink.reset();
     }
-    PipelineStage* stage{nullptr};
+    PipelineStageState* stage{nullptr};
   } cleanup_guard(stage);
   auto capture_stage_explain = [&]() {
     if (!graph_.capture_explain) {
       return;
     }
     std::scoped_lock lock(stage_meta_mu_);
-    if (stage->id < stage_descriptions_.size() &&
-        stage_descriptions_[stage->id].empty()) {
-      stage_descriptions_[stage->id] = FormatStageDescription(*stage);
+    if (stage->layout->id < stage_descriptions_.size() &&
+        stage_descriptions_[stage->layout->id].empty()) {
+      stage_descriptions_[stage->layout->id] = FormatStageDescription(*stage);
     }
-    if (stage->id < stage_source_dumps_.size()) {
+    if (stage->layout->id < stage_source_dumps_.size()) {
       ScopedRenderExecutor render_guard(this);
       std::ostringstream oss;
-      RenderStageTree(stage->id, oss, /*indent=*/0, /*is_dump=*/true);
-      stage_source_dumps_[stage->id] = oss.str();
+      RenderStageTree(stage->layout->id, oss, /*indent=*/0, /*is_dump=*/true);
+      stage_source_dumps_[stage->layout->id] = oss.str();
     }
   };
-  const auto batch = LowerBatch(stage->operators, true,
-                                !stage->sink->SupportsSelectionInput());
-  const auto barrier = LowerBarrier();
+  std::optional<LowControl> local_batch, local_barrier;
+  const auto& batch = frame_ ? graph_.batches[stage->layout->id]
+                             : local_batch.emplace(LowerBatch(
+                                   stage->operators, true,
+                                   !stage->sink->SupportsSelectionInput()));
+  const auto& barrier =
+      frame_ ? *graph_.barrier : local_barrier.emplace(LowerBarrier());
   StageFrame frame{ctx_.get(), stage, batch, 1, false, Status::kSuccess, {}};
   barrier.Run(&frame);
   RETURN_IF_FAIL(frame.status);
@@ -1158,6 +1366,20 @@ void PipelineGraph::RequirePublication(size_t writer,
 }
 
 Status PipelineGraph::Verify() const {
+  if (state_plan) {
+    if (state_plan->bindings.size() != stages.size())
+      return Status::kInvalidArgument;
+    auto invalid = [&](size_t id) { return id > state_plan->symbols.size(); };
+    for (size_t i = 0; i < stages.size(); ++i) {
+      const auto& b = state_plan->bindings[i];
+      if (stages[i].id != i || !b.source || invalid(b.source) ||
+          invalid(b.sink) || invalid(b.output) ||
+          std::ranges::any_of(b.operators, invalid))
+        return StatusError(StatusCode::kInvalidArgument,
+                           "invalid Pipeline IR stage slot");
+    }
+  }
+
   for (size_t i = 0; i < stages.size(); ++i) {
     const auto& st = stages[i];
     auto invalid = [&](const std::string& why) {
@@ -1184,23 +1406,31 @@ Status PipelineGraph::Verify() const {
   return Status::kSuccess;
 }
 
-size_t PipelineGraph::WaveEnd(size_t begin) const {
+static size_t StageWaveEnd(std::span<const PipelineStage> stages, size_t begin,
+                           std::span<const PipelineStageState> active = {}) {
   size_t end = begin;
   while (end + 1 < stages.size()) {
     const auto& st = stages[end];
-    if (!st.ready_after || *st.ready_after > begin || !st.source ||
-        st.source->HasRuntimeFilterDependency() || st.output_binding)
+    const auto& source = active.empty() ? st.source : active[end].source;
+    const auto& binding =
+        active.empty() ? st.output_binding : active[end].output_binding;
+    if (!st.ready_after || *st.ready_after > begin || !source ||
+        source->HasRuntimeFilterDependency() || binding)
       break;
     ++end;
   }
   return std::max(begin + 1, end);
 }
 
+size_t PipelineGraph::WaveEnd(size_t begin) const {
+  return StageWaveEnd(stages, begin);
+}
+
 Status PipelineExecutor::Initialize() {
   if (initialized_) {
     return Status::kSuccess;
   }
-  RETURN_IF_FAIL(graph_.Verify());
+  RETURN_IF_FAIL(verification_);
   // Publish initialization only after all stages open successfully.
   // NextBatch records any initialization failure as a sticky executor error.
   QueryMemoryGrant grant;
@@ -1217,46 +1447,56 @@ Status PipelineExecutor::Initialize() {
   // Derive DOP from OperatorBudgetBytes() so DOP matches sink budgets.
   ctx_ = std::make_unique<PipelineContext>(txn_, std::move(grant));
   ctx_->subquery_executor = graph_.subquery_executor;
-  ctx_->shared_cte_states = std::move(graph_.shared_cte_states);
+  ctx_->shared_cte_states = std::move(shared_cte_states_);
+  if (ctx_->subquery_executor.calls && !ctx_->shared_cte_states.empty()) {
+    auto scope = std::make_shared<PipelineFrame>();
+    if (frame_) *scope = *frame_;
+    for (const auto& [id, state] : ctx_->shared_cte_states)
+      scope->publications[id] = state;
+    ctx_->subquery_executor.frame = std::move(scope);
+  } else if (frame_)
+    ctx_->subquery_executor.frame = frame_;
 
   const size_t min_dop_bytes = size_t{64} << 10;
   ctx_->permitted_dop = QueryMemoryGrant::ComputeEffectiveDop(
       graph_.requested_dop, ctx_->OperatorBudgetBytes(), min_dop_bytes);
   OocQueryScope ooc_scope(&ctx_->ooc_metrics);
 
-  if (graph_.stages.empty()) {
+  if (stages_.empty()) {
     return StatusError(StatusCode::kRuntimeError,
                        "pipeline graph has no stages");
   }
 
   const bool has_blocking_stage =
-      graph_.stages.size() > 1 ||
-      (!graph_.stages.empty() && graph_.stages.back().sink != nullptr);
+      stages_.size() > 1 ||
+      (!stages_.empty() && stages_.back().sink != nullptr);
   if (graph_.capture_explain && has_blocking_stage) {
-    if (graph_.stages.size() > stage_source_dumps_.size()) {
-      stage_source_dumps_.resize(graph_.stages.size());
+    if (stages_.size() > stage_source_dumps_.size()) {
+      stage_source_dumps_.resize(stages_.size());
     }
-    if (graph_.stages.size() > stage_descriptions_.size()) {
-      stage_descriptions_.resize(graph_.stages.size());
+    if (stages_.size() > stage_descriptions_.size()) {
+      stage_descriptions_.resize(stages_.size());
     }
   }
 
   ctx_->publish_stage = [this](size_t id) -> Status {
-    if (id >= graph_.stages.size()) return Status::kInvalidArgument;
-    auto& stage = graph_.stages[id];
+    if (id >= stages_.size()) return Status::kInvalidArgument;
+    auto& stage = stages_[id];
     if (!stage.output_binding || !stage.output_binding->OnDemand())
       return Status::kInvalidArgument;
     RETURN_IF_FAIL(ctx_->CheckCancelled());
     return ExecuteBlockingStage(&stage);
   };
-  for (size_t i = 0; i + 1 < graph_.stages.size();) {
-    const auto& binding = graph_.stages[i].output_binding;
-    if (binding && binding->OnDemand()) {
+  for (size_t i = 0; i + 1 < stages_.size();) {
+    const auto& binding = stages_[i].output_binding;
+    if (stages_[i].inherited || (binding && binding->OnDemand())) {
       ++i;
       continue;
     }
-    const size_t wave_end = ctx_->permitted_dop > 1 ? graph_.WaveEnd(i) : i + 1;
-    ctx_->BeginWave(std::span(graph_.stages).subspan(i, wave_end - i));
+    const size_t wave_end = ctx_->permitted_dop > 1
+                                ? StageWaveEnd(graph_.stages, i, stages_)
+                                : i + 1;
+    ctx_->BeginWave(std::span(stages_).subspan(i, wave_end - i));
     if (wave_end > i + 1) {
       const size_t wave_len = wave_end - i;
       std::vector<Status> wave_statuses(wave_len, Status::kSuccess);
@@ -1264,8 +1504,7 @@ Status PipelineExecutor::Initialize() {
       const Status wave_st = RunParallelTasks(wave_len, [&](size_t offset) {
         Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
         OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics);
-        wave_statuses[offset] =
-            ExecuteBlockingStage(&graph_.stages[i + offset]);
+        wave_statuses[offset] = ExecuteBlockingStage(&stages_[i + offset]);
       });
       RETURN_IF_FAIL(wave_st);
       for (const Status& st : wave_statuses) {
@@ -1273,13 +1512,13 @@ Status PipelineExecutor::Initialize() {
       }
       i = wave_end;
     } else {
-      RETURN_IF_FAIL(ExecuteBlockingStage(&graph_.stages[i]));
+      RETURN_IF_FAIL(ExecuteBlockingStage(&stages_[i]));
       ++i;
     }
   }
 
-  PipelineStage& root = graph_.stages.back();
-  ctx_->BeginWave(std::span(graph_.stages).last(1));
+  PipelineStageState& root = stages_.back();
+  ctx_->BeginWave(std::span(stages_).last(1));
   if (root.sink != nullptr) {
     auto binding = std::make_shared<DeferredPipelineSource>("RootSinkOutput");
     root.output_binding = binding;
@@ -1310,7 +1549,9 @@ Status PipelineExecutor::Initialize() {
       RETURN_IF_FAIL(op->Open(ctx_.get()));
     }
   }
-  root_code_.emplace(LowerBatch(root_ops_, true, root_dop == 1));
+  root_code_ = frame_ ? &graph_.batches.back()
+                      : &local_root_code_.emplace(
+                            LowerBatch(root_ops_, true, root_dop == 1));
   ++(root_code_->Native() ? ctx_->native_stages : ctx_->interpreted_stages);
   completed_metrics_ = ctx_->Snapshot();
   initialized_ = true;
@@ -1458,9 +1699,9 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
           if (graph_.capture_explain) {
             EnsureStageDescriptions();
             ScopedRenderExecutor render_guard(this);
-            stage_source_dumps_.resize(graph_.stages.size());
+            stage_source_dumps_.resize(stages_.size());
             std::ostringstream tree;
-            RenderStageTree(graph_.stages.size() - 1, tree, 0, true);
+            RenderStageTree(stages_.size() - 1, tree, 0, true);
             stage_source_dumps_.back() = tree.str();
           }
           // Release downstream owners before returning the query grant.
@@ -1484,7 +1725,8 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
 bool PipelineExecutor::AttachRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group, slot_t column,
     ValueType type) {
-  PipelineSource* target = RuntimeFilterTarget(graph_, root_source_, root_ops_);
+  PipelineSource* target =
+      RuntimeFilterTarget(stages_, root_source_, root_ops_);
   return target != nullptr && target->AttachRuntimeFilter(group, column, type);
 }
 
@@ -1492,7 +1734,8 @@ bool PipelineExecutor::AttachCompositeRuntimeFilter(
     const std::shared_ptr<const RuntimeFilterGroup>& group,
     const std::vector<slot_t>& columns, const std::vector<ValueType>& types,
     const std::vector<bool>& case_insensitive) {
-  PipelineSource* target = RuntimeFilterTarget(graph_, root_source_, root_ops_);
+  PipelineSource* target =
+      RuntimeFilterTarget(stages_, root_source_, root_ops_);
   return target != nullptr && target->AttachCompositeRuntimeFilter(
                                   group, columns, types, case_insensitive);
 }
@@ -1523,7 +1766,7 @@ PipelineExecutionMetrics PipelineExecutor::Metrics() const {
 
 void PipelineExecutor::RenderStageTree(size_t stage_idx, std::ostream& out,
                                        int indent, bool is_dump) const {
-  if (stage_idx >= graph_.stages.size()) {
+  if (stage_idx >= stages_.size()) {
     return;
   }
   if (is_dump && stage_idx < stage_source_dumps_.size() &&
@@ -1531,7 +1774,7 @@ void PipelineExecutor::RenderStageTree(size_t stage_idx, std::ostream& out,
     WriteIndentedLines(out, indent, stage_source_dumps_[stage_idx]);
     return;
   }
-  const PipelineStage& stage = graph_.stages[stage_idx];
+  const PipelineStageState& stage = stages_[stage_idx];
   int cur_indent = indent;
   if (stage.sink != nullptr) {
     ExplainOrDump(*stage.sink, out, cur_indent, is_dump);
@@ -1542,8 +1785,8 @@ void PipelineExecutor::RenderStageTree(size_t stage_idx, std::ostream& out,
     cur_indent += 2;
   }
   const std::shared_ptr<PipelineSource>& src =
-      (stage_idx + 1 == graph_.stages.size() && root_source_) ? root_source_
-                                                              : stage.source;
+      (stage_idx + 1 == stages_.size() && root_source_) ? root_source_
+                                                        : stage.source;
   if (const auto* deferred =
           dynamic_cast<const DeferredPipelineSource*>(src.get())) {
     if (deferred->UpstreamStageId().has_value()) {
@@ -1580,9 +1823,9 @@ void PipelineExecutor::Dump(std::ostream& output, int indent) const {
   ScopedRenderExecutor render_guard(this);
   indent = std::max(0, indent);
   const std::string pad(static_cast<size_t>(indent), ' ');
-  if (!graph_.stages.empty()) {
+  if (!stages_.empty()) {
     std::ostringstream tree;
-    RenderStageTree(graph_.stages.size() - 1, tree, indent, /*is_dump=*/true);
+    RenderStageTree(stages_.size() - 1, tree, indent, /*is_dump=*/true);
     output << tree.str();
     if (!tree.str().empty() && tree.str().back() != '\n') {
       output << '\n';
@@ -1607,14 +1850,13 @@ void PipelineExecutor::Explain(std::ostream& output, int indent) const {
   ScopedRenderExecutor render_guard(this);
   indent = std::max(0, indent);
   const std::string& plan_text = PlanExplainText();
-  if (!plan_text.empty() || !graph_.stages.empty())
-    output << graph_.column_flow;
+  if (!plan_text.empty() || !stages_.empty()) output << graph_.column_flow;
   if (!plan_text.empty()) {
     output << plan_text;
     return;
   }
-  if (!graph_.stages.empty()) {
-    RenderStageTree(graph_.stages.size() - 1, output, indent,
+  if (!stages_.empty()) {
+    RenderStageTree(stages_.size() - 1, output, indent,
                     /*is_dump=*/false);
     return;
   }

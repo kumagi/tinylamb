@@ -6220,12 +6220,10 @@ TEST(PipelineP3bTest, OocApplySourceInnerLoadFailureRetriesSameOuterRow) {
       JoinKind::kLeftOuter, out_schema);
   PipelineContext ctx(&txn, QueryMemoryGrant{});
   const Schema inner_schema("i", {Column("y", ValueType::kInt64)});
-  ctx.subquery_executor =
-      [&](TransactionContext& /*tx*/, const SelectStatement& /*stmt*/,
-          const relational_detail::Scope* /*outer*/,
-          const std::unordered_map<
-              std::string, std::shared_ptr<relational_detail::Relation>>&
-          /*ctes*/) -> StatusOr<relational_detail::Relation> {
+  ctx.subquery_executor = [&](TransactionContext& /*tx*/,
+                              const SelectStatement& /*stmt*/,
+                              const relational_detail::Scope* /*outer*/)
+      -> StatusOr<relational_detail::Relation> {
     relational_detail::Relation rel;
     rel.schema = inner_schema;
     rel.rows.push_back(Row({Value(int64_t{10})}));
