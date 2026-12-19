@@ -281,6 +281,72 @@ TEST(HighProgramTest, FusedSelectionProjectsOnlyPassingLogicalRows) {
   EXPECT_EQ(ctx.lamb_fused_jit_batches.load(), calls);
 }
 
+TEST(HighProgramTest, FilterProjectResumesAtPullBoundariesAndStopsOnce) {
+  if (JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("pull_pair_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const bool jit = JitInt64Kernels::Available() && BytecodeEnabled();
+  const size_t warm =
+      (JitDefaultThresholdRows() / kDefaultVectorSize + 1) * kDefaultVectorSize;
+  for (bool overflow : {false, true}) {
+    auto tx = db->BeginReadOnlyContext();
+    std::vector<Row> rows(warm, Row({Value(1)}));
+    for (int64_t x : std::array<int64_t, 7>{INT64_MIN, 0, 2, 3, 4, 5,
+                                            overflow ? INT64_MAX : 6})
+      rows.emplace_back(Row({Value(x)}));
+    auto source = std::make_shared<ValuesPlan>(
+        Schema("t", {Column("k", ValueType::kInt64)}), std::move(rows));
+    Plan selected = std::make_shared<SelectionPlan>(
+        source,
+        BinaryExpressionExp(ColumnValueExp("t.k"),
+                            BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(0))),
+        source->GetStats());
+    Plan plan = std::make_shared<ProjectionPlan>(
+        selected, std::vector<NamedExpression>{
+                      {"v", BinaryExpressionExp(ColumnValueExp("t.k"),
+                                                BinaryOperation::kMultiply,
+                                                ConstantValueExp(Value(2)))}});
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(plan, tx));
+    PipelineExecutor exec(&tx, std::move(graph));
+    DataChunk out;
+    for (size_t i = 0; i < warm; i += kDefaultVectorSize)
+      ASSERT_EQ(exec.NextBatch(&out, kDefaultVectorSize), kDefaultVectorSize);
+    const auto before = exec.Metrics().lamb_fused_jit_batches;
+
+    // An entirely rejected batch must not look like EOF.
+    ASSERT_EQ(exec.NextBatch(&out, 2), 2U);
+    EXPECT_EQ(out.RowAt(0)[0], Value(4));
+    EXPECT_EQ(out.RowAt(1)[0], Value(6));
+    ASSERT_EQ(exec.NextBatch(&out, 1), 1U);
+    EXPECT_EQ(out.RowAt(0)[0], Value(8));
+    ASSERT_SUCCESS(exec.GetStatus());
+    EXPECT_EQ(exec.Metrics().lamb_fused_jit_batches, before + (jit ? 3 : 0));
+
+    // Overflow must discard the passing prefix when the pair falls back.
+    if (!overflow) {
+      ASSERT_EQ(exec.NextBatch(&out, 2), 2U);
+      EXPECT_EQ(out.RowAt(0)[0], Value(10));
+      EXPECT_EQ(out.RowAt(1)[0], Value(12));
+    }
+    EXPECT_EQ(exec.NextBatch(&out, 2), 0U);
+    EXPECT_TRUE(out.Empty());
+    const auto status = exec.GetStatus();
+    EXPECT_EQ(status.ok(), !overflow);
+    if (overflow) {
+      EXPECT_EQ(status.GetCode(), StatusCode::kIsInfinity);
+    }
+    EXPECT_EQ(exec.NextBatch(&out, 1), 0U);
+    EXPECT_TRUE(out.Empty());
+    EXPECT_EQ(exec.GetStatus().GetCode(), status.GetCode());
+    EXPECT_EQ(exec.Metrics().lamb_fused_jit_batches,
+              before + (jit ? (overflow ? 3 : 4) : 0));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+}
+
 TEST(HighProgramTest, SelectedFilterTracksLogicalRowsAndKeepsPhysicalIds) {
   if (!BytecodeEnabled()) GTEST_SKIP();
   const Schema schema("t", {Column("k", ValueType::kInt64)});
