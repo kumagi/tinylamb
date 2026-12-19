@@ -35,6 +35,29 @@ Worker spill was zero. Peak RSS across the main five-query runs changed from
 84,616 to 81,472 KiB on the client and 229,504 to 229,700 KiB on the worker.
 The measurement sources and logs are in `/mnt/sandbox/bigbench-b1/report`.
 
+## 2026-12-20 — Completion values for blocking reductions, TPC-H SF1
+
+Compared `f28598f5` with `6ca3b87f` using the same paired protocol as
+the nested-loop entry below. Each comparison matched all 352 result
+pairs, recorded zero spill and passed the benchmark gate. The first
+comparison overlapped compilation. The retest used the same executables
+after the build and full test suite finished. Fuzzing continued on
+separate cores of the same host.
+
+| Run | Threads | Warm exec ms | Geo | Median | p90 | Wins | Drop-best geo | Peak RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Initial | 1 | 2185.08 → 2225.23 | 1.019 | 1.015 | 1.041 | 2 | 1.020 | 1416.2 → 1416.1 |
+| Initial | 8 | 406.40 → 430.29 | 1.050 | 1.054 | 1.168 | 7 | 1.062 | 1401.9 → 1400.5 |
+| Retest | 1 | 2141.20 → 2158.68 | 1.010 | 1.004 | 1.032 | 6 | 1.012 | 1416.4 → 1416.9 |
+| Retest | 8 | 352.07 → 360.83 | 1.027 | 1.015 | 1.078 | 9 | 1.029 | 1400.1 → 1388.8 |
+
+The retest showed a possible execution regression of 0.8% at 1T and
+2.5% at 8T. Warm preparation changed from 6.17 to 6.12 ms at 1T
+and from 5.77 to 5.80 ms at 8T. Retest first-call totals including
+preparation were 3084.56 → 3077.58 ms and 1155.37 → 1157.43 ms.
+Both pairs were slower in warm execution. These runs do not isolate
+the cost of the additional publication checks.
+
 ## 2026-12-20 — LambIR column lifetime verification, TPC-H SF1
 
 Same paired protocol as the nested-loop entry below. All three pairs
