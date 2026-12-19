@@ -198,6 +198,29 @@ TEST_F(NestedColumnTypeTest, CivilCastsSurviveAliasesAndReopen) {
   EXPECT_TRUE(Sql("SELECT x, y FROM empty_civil").empty());
 }
 
+TEST_F(NestedColumnTypeTest, TemporalLiteralsKeepTheirDeclaredDomains) {
+  ASSERT_FALSE(
+      Fails(Sql("CREATE TABLE clock_values AS SELECT "
+                "DATETIME '2024-06-30 23:59:60' AS dt, TIME '01:02:03' AS tm, "
+                "TIMESTAMP '2024-06-30 12:00:00+02:00' AS ts, "
+                "'01:02:03' AS txt")));
+
+  Reopen();
+
+  auto table = context_->GetTable("clock_values");
+  ASSERT_TRUE(table.HasValue());
+  const auto& schema = table.Value()->GetSchema();
+  ASSERT_EQ(schema.ColumnCount(), 4U);
+  EXPECT_EQ(schema.GetColumn(0).RuntimeSqlTypeName(), "DATETIME");
+  EXPECT_EQ(schema.GetColumn(1).RuntimeSqlTypeName(), "TIME");
+  EXPECT_EQ(schema.GetColumn(2).RuntimeSqlTypeName(), "TIMESTAMP");
+  EXPECT_EQ(schema.GetColumn(3).RuntimeSqlTypeName(), "STRING");
+  EXPECT_EQ(
+      Sql("SELECT dt, tm, ts, txt FROM clock_values"),
+      std::vector<std::string>{
+          R"("2024-07-01 00:00:00" | "01:02:03" | "2024-06-30 10:00:00+00" | "01:02:03")"});
+}
+
 TEST_F(NestedColumnTypeTest, EmptyAliasesKeepNestedFieldsAfterReopen) {
   ASSERT_FALSE(Fails(
       Sql("CREATE TABLE projected AS SELECT p AS point, ps AS points FROM t")));

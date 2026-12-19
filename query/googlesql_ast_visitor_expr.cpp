@@ -2324,13 +2324,15 @@ ExprOr VisitDateOrTimeLiteral(const AstNode& node) {
         text = buf.data();
       }
     }
-    return StrConst(std::move(text));
+    return std::make_shared<ConstantValue>(Value(std::move(text)),
+                                           CivilKind::kDatetime);
   }
   if (node.detail == "TYPE_TIME") {
     if (!IsValidCivilTimeLiteral(text, false)) {
       return AstErr("invalid TIME literal " + text);
     }
-    return StrConst(std::move(text));
+    return std::make_shared<ConstantValue>(Value(std::move(text)),
+                                           CivilKind::kTime);
   }
   return MakeTimestampConst(text, "invalid TIMESTAMP literal " + text);
 }

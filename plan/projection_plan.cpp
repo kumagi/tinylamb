@@ -118,6 +118,7 @@ Schema ProjectionPlan::CalcSchema() const {
       out.SetType(StaticResultValueType(e, orig));
       if (e->Type() == TypeTag::kConstantValue) {
         out.SetTextDomain(e->AsConstantValue().GetTextDomain());
+        out.SetCivilKind(e->AsConstantValue().GetCivilKind());
       } else if (e->Type() == TypeTag::kCastExp) {
         std::string target = e->AsCastExpression().TargetTypeName();
         for (char& ch : target) {

@@ -114,7 +114,8 @@ bool TryEncodeCseSubtree(  // NOLINT(misc-no-recursion)
         return false;
       }
       *encoder << static_cast<uint64_t>(offset)
-               << static_cast<uint8_t>(col.GetTextDomain());
+               << static_cast<uint8_t>(col.GetTextDomain())
+               << static_cast<uint8_t>(col.GetCivilKind());
       return true;
     }
     case TypeTag::kConstantValue: {
@@ -125,7 +126,8 @@ bool TryEncodeCseSubtree(  // NOLINT(misc-no-recursion)
       }
       *encoder << val.IsNull() << static_cast<uint8_t>(val.type)
                << val.Collation()
-               << static_cast<uint8_t>(constant.GetTextDomain());
+               << static_cast<uint8_t>(constant.GetTextDomain())
+               << static_cast<uint8_t>(constant.GetCivilKind());
       if (val.IsNull()) {
         return true;
       }

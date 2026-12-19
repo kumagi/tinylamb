@@ -28,6 +28,10 @@ class ConstantValue : public ExpressionBase {
   explicit ConstantValue(Value v,
                          TextDomain text_domain = TextDomain::kUnspecified)
       : val_(std::move(v)), text_domain_(text_domain) {}
+  ConstantValue(Value v, CivilKind civil)
+      : val_(std::move(v)),
+        text_domain_(TextDomain::kUnspecified),
+        civil_kind_(civil) {}
   [[nodiscard]] TypeTag NodeKind() const override {
     return TypeTag::kConstantValue;
   }
@@ -43,6 +47,7 @@ class ConstantValue : public ExpressionBase {
   }
   [[nodiscard]] const Value& GetValue() const { return val_; }
   [[nodiscard]] TextDomain GetTextDomain() const { return text_domain_; }
+  [[nodiscard]] CivilKind GetCivilKind() const { return civil_kind_; }
   [[nodiscard]] tinylamb::Type ResultType(
       const Schema& /*unused*/) const override {
     return TypeForValue(val_.type);
@@ -80,6 +85,7 @@ class ConstantValue : public ExpressionBase {
   // type-interpretation path.
   void ResetValue(Value value) {
     text_domain_ = TextDomainForBoundValue(value);
+    civil_kind_ = CivilKind::kNone;
     val_ = std::move(value);
   }
 
@@ -110,6 +116,7 @@ class ConstantValue : public ExpressionBase {
  private:
   Value val_;
   TextDomain text_domain_;
+  CivilKind civil_kind_{CivilKind::kNone};
 };
 
 }  // namespace tinylamb

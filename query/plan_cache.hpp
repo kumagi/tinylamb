@@ -120,8 +120,8 @@ inline Expression CloneWithPreparedValues(  // NOLINT(misc-no-recursion)
       // SELECT lowering also reads ConstantValue::GetValue() when compiling
       // operators. Bind a private literal while preserving the slot identity.
       if (bind_literal)
-        return std::make_shared<ParameterSlot>(slot->Index(),
-                                               values->at(slot->Index()));
+        return std::make_shared<ParameterSlot>(
+            slot->Index(), values->at(slot->Index()), slot->GetTextDomain());
       return slot->Rebind(values);
     }
     case TypeTag::kColumnValue:

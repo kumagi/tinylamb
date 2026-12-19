@@ -379,6 +379,7 @@ Column ProjectionExpressionColumn(std::string_view name, const Expr& expr,
       r.SetUnsigned(c.IsUnsigned());
       r.SetInterval(c.IsInterval());
       r.SetTextDomain(expr->AsConstantValue().GetTextDomain());
+      r.SetCivilKind(expr->AsConstantValue().GetCivilKind());
       return r;
     }
     return Column(name, VT::kNull);

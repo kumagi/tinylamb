@@ -593,7 +593,8 @@ bool ExprAstEquals(const Expr& a, const Expr& b) {  // NOLINT(misc-no-recursion)
       }
       const auto &ca = a->AsConstantValue(), &cb = b->AsConstantValue();
       const Value &va = ca.GetValue(), &vb = cb.GetValue();
-      if (ca.GetTextDomain() != cb.GetTextDomain() || va.type != vb.type) {
+      if (ca.GetTextDomain() != cb.GetTextDomain() ||
+          ca.GetCivilKind() != cb.GetCivilKind() || va.type != vb.type) {
         return false;
       }
       if (va.IsNull() || vb.IsNull()) {

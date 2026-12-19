@@ -302,6 +302,25 @@ TEST(ParameterSlotTest, SamePrintedExpressionKeepsDistinctSubqueriesDistinct) {
                             UnaryExpressionExp(e2, UnaryOperation::kNot)));
 }
 
+TEST(ParameterSlotTest, TemporalLiteralsKeepDistinctMetadata) {
+  const Value text("01:02:03");
+  auto civil = std::make_shared<ConstantValue>(text, CivilKind::kTime);
+  auto timestamp = std::make_shared<ConstantValue>(
+      Value("2024-06-30 10:00:00+00"), TextDomain::kTimestamp);
+  const std::vector<Value> expected{timestamp->GetValue()};
+  size_t cursor = 0;
+  bool ok = true;
+
+  auto slotted = SlotizeLiterals(timestamp, &cursor, &ok, &expected);
+
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(slotted->AsConstantValue().GetTextDomain(), TextDomain::kTimestamp);
+  EXPECT_FALSE(SameQuerySubtrees(civil, ConstantValueExp(text)));
+  EXPECT_EQ(SlotizeLiterals(civil, &cursor, &ok), civil);
+  EXPECT_FALSE(ok);
+  EXPECT_EQ(cursor, 1U);
+}
+
 TEST(ParameterSlotTest, SameQuerySubtreesRespectsConstantTagsAndContainers) {
   const Value plain_int(int64_t{5});
   const Value unsigned_int = Value(int64_t{5}).WithUnsigned();

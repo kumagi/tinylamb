@@ -2146,9 +2146,10 @@ bool EncodeCompileTree(const Expression& expression, Encoder* encoder,
           return false;
         }
       }
-      *encoder << value << value.Collation()
-               << static_cast<uint8_t>(
-                      expression->AsConstantValue().GetTextDomain());
+      *encoder
+          << value << value.Collation()
+          << static_cast<uint8_t>(expression->AsConstantValue().GetTextDomain())
+          << static_cast<uint8_t>(expression->AsConstantValue().GetCivilKind());
       return true;
     }
     case TT::kBinaryExp: {

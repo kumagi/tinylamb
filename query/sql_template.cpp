@@ -143,6 +143,8 @@ struct Binder {
   StatusOr<Expr> BindExprImpl(const Expr& expr) {
     switch (expr->Type()) {
       case TT::kConstantValue: {
+        if (expr->AsConstantValue().GetCivilKind() != CivilKind::kNone)
+          return InvArg("civil time literals require parsing");
         const Value cur = expr->AsConstantValue().GetValue();
         if (cur.IsNull() || (!IsBindableLiteral(cur) && !cur.IsBytes())) {
           return expr;
