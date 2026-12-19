@@ -8,6 +8,17 @@
 
 ## 2026-12-20 — Scalar LLVM emission without LowProgram
 
+Native TPC-H SF1 on 1bcbbea9, CPUs 0–7, two warmups and seven measured
+executions. All 22 results matched DuckDB 1.5.5 at both thread counts.
+Pure execution subtracts each sample's preparation time before computing
+per-query medians. Native comparisons include preparation. No spill.
+Other cores were running builds and fuzz tests during this measurement.
+
+| Threads | Pure exec ms | Native ms | DuckDB ms | Geo | Median | p90 | Wins | Drop best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2449.53 | 2457.62 | 1899.65 | 1.872 | 2.195 | 3.021 | 3 | 2.063 |
+| 8 | 449.24 | 455.69 | 431.37 | 1.269 | 1.388 | 2.287 | 5 | 1.370 |
+
 Interleaved TPC-H SF1 warm execution against 8bbca80f on CPUs 0–7.
 The gate passed with zero row-count differences and zero spill. The
 thread counts moved in opposite directions during concurrent background
