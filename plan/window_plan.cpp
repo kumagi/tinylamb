@@ -11,6 +11,7 @@
 
 #include "common/constants.hpp"
 #include "common/value_type.hpp"
+#include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
@@ -23,8 +24,30 @@
 namespace tinylamb {
 namespace {
 
-// Keep window outputs kNull so dynamic evaluation remains the runtime type
-// authority (DataChunk adopts the first non-null computed type).
+// Preserve fixed window result types through projections and CTEs.
+// Leave value-dependent outputs dynamic for the first non-null value.
+ValueType WindowColumnType(const Expression& expr, const Schema& input) {
+  using VT = ValueType;
+  if (!expr || expr->Type() != TypeTag::kWindowFunctionExp) return VT::kNull;
+  const auto& call = expr->AsWindowFunctionCallExpression();
+  const auto& fn = call.function;
+  if (fn == "ROW_NUMBER" || fn == "RANK" || fn == "DENSE_RANK" ||
+      fn == "COUNT" || fn == "COUNTIF" || fn == "NTILE")
+    return VT::kInt64;
+  if (fn == "PERCENT_RANK" || fn == "CUME_DIST") return VT::kDouble;
+
+  if ((fn != "AVG" && fn != "SUM" && fn != "MIN" && fn != "MAX") ||
+      call.args.size() != 1 || !call.args[0] ||
+      call.args[0]->Type() != TypeTag::kColumnValue)
+    return VT::kNull;
+  const int slot = input.Offset(call.args[0]->AsColumnValue().GetColumnName());
+  if (slot < 0) return VT::kNull;
+  const auto arg = input.GetColumn(slot).Type();
+  if (arg == VT::kDouble || (fn == "AVG" && arg == VT::kInt64))
+    return VT::kDouble;
+  return VT::kNull;
+}
+
 Schema BuildWindowSchema(const Schema& input,
                          const std::vector<NamedExpression>& outputs) {
   std::vector<Column> columns;
@@ -33,7 +56,8 @@ Schema BuildWindowSchema(const Schema& input,
     columns.push_back(input.GetColumn(i));
   }
   for (const NamedExpression& item : outputs) {
-    columns.emplace_back(ColumnName("", item.name), ValueType::kNull);
+    columns.emplace_back(ColumnName("", item.name),
+                         WindowColumnType(item.expression, input));
   }
   return {"", std::move(columns)};
 }

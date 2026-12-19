@@ -110,6 +110,43 @@ TEST(WindowShapeTest, PolicyPicksTheShapeFromTheRowEstimate) {
             0U);
 }
 
+TEST(WindowShapeTest, FixedWindowTypesSurvivePlanning) {
+  auto rank = RowNumber("g", true);
+  rank->function = "RANK";
+  auto avg = RowNumber("g", false);
+  avg->function = "AVG";
+  avg->args = {ColumnValueExp(ColumnName("k"))};
+  auto lag = RowNumber("g", true);
+  lag->function = "LAG";
+  lag->args = avg->args;
+
+  WindowPlan plan(OrderedLeaf(), {Output("rn", rank), Output("mean", avg),
+                                  Output("prev", lag)});
+
+  EXPECT_EQ(plan.GetSchema().GetColumn(2).Type(), ValueType::kInt64);
+  EXPECT_EQ(plan.GetSchema().GetColumn(3).Type(), ValueType::kDouble);
+  EXPECT_EQ(plan.GetSchema().GetColumn(4).Type(), ValueType::kNull);
+}
+
+TEST(WindowShapeTest, DirectFloatingAggregatesPreserveType) {
+  const Schema schema(
+      "t", {Column("g", ValueType::kInt64), Column("v", ValueType::kDouble)});
+  auto leaf = std::make_shared<ValuesPlan>(
+      schema, std::vector<Row>{Row({Value(1), Value(2.5)})});
+  std::vector<NamedExpression> outputs;
+  for (const auto* fn : {"SUM", "MIN", "MAX", "AVG"}) {
+    auto call = RowNumber("g", false);
+    call->function = fn;
+    call->args = {ColumnValueExp(ColumnName("v"))};
+    outputs.push_back(Output(fn, call));
+  }
+
+  WindowPlan plan(leaf, outputs);
+
+  for (size_t i = 0; i < outputs.size(); ++i)
+    EXPECT_EQ(plan.GetSchema().GetColumn(i + 2).Type(), ValueType::kDouble);
+}
+
 TEST(WindowShapeTest, OnlyTheBufferedShapeKeepsTheChildOrderClaim) {
   const std::vector<Expression> required = {ColumnValueExp(ColumnName("k"))};
   const std::vector<bool> ascending = {true};
