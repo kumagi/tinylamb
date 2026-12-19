@@ -479,6 +479,7 @@ struct BatchFrame {
   std::atomic<bool>* stop{};
   bool pulled{};
   bool failed_pull{};
+  bool source_eof{};
   Status status{Status::kSuccess};
 
   std::unique_ptr<SpillableStore>* output{};
@@ -509,6 +510,7 @@ struct BatchFrame {
         return false;
       }
     }
+    bool skipped = false;
     auto read = [&]() -> StatusOr<bool> {
       if (weights) weights->size = 0;
       if (parallel || !source_mu)
@@ -516,7 +518,10 @@ struct BatchFrame {
             ctx, parallel ? std::optional{worker} : std::nullopt, batch, fetch,
             weights);
       std::scoped_lock lock(*source_mu);
-      if (stop->load(std::memory_order_acquire)) return false;
+      if (stop->load(std::memory_order_acquire)) {
+        skipped = true;
+        return false;
+      }
       return source->PullBatch(ctx, std::nullopt, batch, fetch, weights);
     };
     auto next = read();
@@ -526,6 +531,7 @@ struct BatchFrame {
     }
     if (retry_pull) *retry_pull = false;
     pulled = next.Value();
+    source_eof = !pulled && !skipped;
     return pulled;
   }
   StatusOr<bool> Select(uint32_t slot) {
@@ -1310,10 +1316,12 @@ struct StageTask {
   DataChunk scratch;
   Status status{Status::kSuccess};
   bool retry_pull{false};
+  bool source_eof{}, early_stop{};
 };
 
 Status RunStageTasks(PipelineContext* ctx, PipelineStageState* stage,
-                     size_t dop, bool parallel_pull, const LowControl& code) {
+                     size_t dop, bool parallel_pull, const LowControl& code,
+                     bool* drained) {
   std::vector<OpVec> chains;
   if (dop == 1) {
     for (const auto& op : stage->operators) {
@@ -1375,6 +1383,8 @@ Status RunStageTasks(PipelineContext* ctx, PipelineStageState* stage,
       RETURN_IF_FAIL(ctx->Reclaim(*stage->sink));
       return true;
     }
+    task.early_stop = exhausted;
+    task.source_eof = frame.source_eof;
     if (!frame.pulled) {
       if (!parallel_pull) stop.store(true, std::memory_order_release);
       return false;
@@ -1440,6 +1450,12 @@ Status RunStageTasks(PipelineContext* ctx, PipelineStageState* stage,
   }
   if (dop > 1 && ctx->grant.SpillRequested())
     RETURN_IF_FAIL(ctx->Reclaim(*stage->sink));
+  // A single locked cursor needs one real EOF. Independent readers must
+  // each reach EOF. A worker stopped by LIMIT cannot prove completeness.
+  *drained =
+      std::ranges::none_of(tasks, &StageTask::early_stop) &&
+      (parallel_pull ? std::ranges::all_of(tasks, &StageTask::source_eof)
+                     : std::ranges::any_of(tasks, &StageTask::source_eof));
   return Status::kSuccess;
 }
 
@@ -1453,6 +1469,7 @@ struct StageFrame {
   bool parallel{};
   Status status{Status::kSuccess};
   std::shared_ptr<PipelineSource> output;
+  bool drained{};
 
   StatusOr<bool> Count() {
     if (!stage->operators.empty()) return true;
@@ -1475,7 +1492,7 @@ struct StageFrame {
     return true;
   }
   StatusOr<bool> Consume() {
-    RETURN_IF_FAIL(RunStageTasks(ctx, stage, dop, parallel, batch));
+    RETURN_IF_FAIL(RunStageTasks(ctx, stage, dop, parallel, batch, &drained));
     return true;
   }
   StatusOr<bool> Combine() {
@@ -1583,6 +1600,9 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStageState* stage) {
     ctx_->effective_dop = std::max(ctx_->effective_dop, frame.dop);
     ++(batch.Native() && barrier.Native() ? ctx_->native_stages
                                           : ctx_->interpreted_stages);
+  }
+  if (frame.drained) {
+    for (const auto& op : stage->operators) op->OnInputDrained();
   }
   capture_stage_explain();
   return Status::kSuccess;
@@ -1796,7 +1816,7 @@ Status PipelineExecutor::Initialize() {
     ASSIGN_OR_RETURN(std::vector<OpVec>, wops,
                      BuildWorkerOpChains(ctx_.get(), root_ops_, root_dop));
     root_worker_ops_ = std::move(wops);
-    root_worker_eof_.assign(root_dop, 0);
+    root_workers_.assign(root_dop, PullState::kReading);
     root_parallel_dop_ = root_dop;
     ctx_->effective_dop = std::max(ctx_->effective_dop, root_dop);
   } else {
@@ -1868,7 +1888,7 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
             std::atomic<bool> stop_wave{false};
             const Status wave_st =
                 RunParallelTasks(root_parallel_dop_, [&](size_t worker_id) {
-                  if (root_worker_eof_[worker_id] != 0) {
+                  if (root_workers_[worker_id] != PullState::kReading) {
                     return;
                   }
                   Transaction::ScopedThreadStatementDeadline deadline_guard(
@@ -1889,7 +1909,9 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
                   frame.remaining = kBatchesPerWorkerWave;
                   root_code_->Run(&frame);
                   if (!frame.pulled || exhausted)
-                    root_worker_eof_[worker_id] = 1;
+                    root_workers_[worker_id] = frame.source_eof && !exhausted
+                                                   ? PullState::kEof
+                                                   : PullState::kStopped;
                   const auto& run_st = frame.status;
                   if (!run_st.ok()) {
                     worker_statuses[worker_id] = run_st;
@@ -1901,16 +1923,20 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
               RETURN_IF_FAIL(st);
             }
             for (size_t id = 0; id < root_parallel_dop_; ++id) {
-              if (root_worker_eof_[id]) root_worker_ops_[id].clear();
+              if (root_workers_[id] != PullState::kReading)
+                root_worker_ops_[id].clear();
               auto& store = root_outputs_[id];
               if (!store) continue;
               if (ctx_->grant.SpillRequested())
                 RETURN_IF_FAIL(store->ForceSpill());
               RETURN_IF_FAIL(store->Seal());
             }
-            const bool all_eof = std::ranges::all_of(
-                root_worker_eof_, [](uint8_t f) { return f != 0; });
-            if (all_eof) {
+            if (std::ranges::find(root_workers_, PullState::kReading) ==
+                root_workers_.end()) {
+              if (std::ranges::find(root_workers_, PullState::kStopped) ==
+                  root_workers_.end()) {
+                for (const auto& op : root_ops_) op->OnInputDrained();
+              }
               root_exhausted_ = true;
             }
           }
@@ -1930,6 +1956,9 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
             root_code_->Run(&frame);
             RETURN_IF_FAIL(frame.status);
             if (!frame.pulled || exhausted) {
+              if (frame.source_eof && !exhausted) {
+                for (const auto& op : root_ops_) op->OnInputDrained();
+              }
               root_exhausted_ = true;
             }
             if (!root_batch_scratch_.Empty()) {

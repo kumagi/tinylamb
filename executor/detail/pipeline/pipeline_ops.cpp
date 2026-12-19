@@ -3961,7 +3961,8 @@ std::optional<FilterOp::Observation> FilterOp::ObservedRows() const {
   const auto input = compiled_->input_rows.load(std::memory_order_relaxed);
   if (!input) return {};
   return Observation{*compiled_->estimate, input,
-                     compiled_->output_rows.load(std::memory_order_relaxed)};
+                     compiled_->output_rows.load(std::memory_order_relaxed),
+                     input_drained_};
 }
 
 Status FilterOp::ProcessInPlaceSelection(PipelineContext* ctx, DataChunk* chunk,
@@ -4127,8 +4128,8 @@ void FilterOp::DumpExplain(std::ostream& out, int indent) const {
     const auto& e = facts->estimate;
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
         << "  lamb_filter=" << e.origin.region << "." << e.origin.operation
-        << " observation=partial input_rows=" << facts->input
-        << " output_rows=" << facts->output;
+        << " observation=" << (facts->complete ? "complete" : "partial")
+        << " input_rows=" << facts->input << " output_rows=" << facts->output;
     if (e.input) out << " estimated_input_rows=" << *e.input;
     if (e.output) out << " estimated_output_rows=" << *e.output;
     out << "\n";

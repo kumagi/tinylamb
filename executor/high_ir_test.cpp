@@ -142,6 +142,54 @@ TEST(HighProgramTest, FilterObservationDistinguishesZeroOutputFromMissingData) {
   EXPECT_NE(dump.str().find("estimated_output_rows=0"), std::string::npos);
 }
 
+TEST(HighProgramTest, FilterObservationRequiresActualEofAfterWorkersFinish) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("observed_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto tx = db->BeginReadOnlyContext();
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  auto input = std::make_shared<ValuesPlan>(
+      schema,
+      std::vector<Row>{Row({Value(3)}), Row({Value(1)}), Row({Value(2)})});
+  Plan selected = std::make_shared<SelectionPlan>(
+      input,
+      BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(0))),
+      input->GetStats());
+  Plan sorted = std::make_shared<SortPlan>(
+      selected, std::vector<SortKey>{{.expression = ColumnValueExp("t.k"),
+                                      .ascending = true,
+                                      .nulls_first = false}});
+
+  for (bool blocking : {false, true}) {
+    PipelineLoweringOptions opts;
+    opts.capture_explain = true;
+    if (!blocking) opts.post_limit = 1;
+    ASSIGN_OR_ASSERT_FAIL(
+        PipelineGraph, graph,
+        PipelineLowering::Lower(blocking ? sorted : selected, tx, opts));
+    ASSERT_FALSE(graph.stages.empty());
+    ASSERT_FALSE(graph.stages.front().operators.empty());
+    const auto filter = std::dynamic_pointer_cast<FilterOp>(
+        graph.stages.front().operators.front());
+    ASSERT_TRUE(filter);
+    PipelineExecutor exec(&tx, std::move(graph));
+    DataChunk batch;
+    size_t total = 0;
+    while (exec.NextBatch(&batch, 1)) total += batch.Size();
+    ASSERT_SUCCESS(exec.GetStatus());
+    EXPECT_EQ(total, blocking ? 3U : 1U);
+    const auto facts = filter->ObservedRows();
+    ASSERT_TRUE(facts);
+    EXPECT_EQ(facts->complete, blocking);
+    std::ostringstream dump;
+    exec.Dump(dump, 0);
+    EXPECT_NE(dump.str().find(blocking ? "observation=complete"
+                                       : "observation=partial"),
+              std::string::npos);
+  }
+}
+
 TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("project_" + RandomString()));
@@ -269,11 +317,12 @@ TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
   ASSERT_TRUE(facts);
   EXPECT_EQ(facts->estimate.origin, origin);
   EXPECT_EQ(facts->estimate.output, estimate);
+  EXPECT_TRUE(facts->complete);
   EXPECT_EQ(facts->input, n);
   EXPECT_EQ(facts->output, n - 8 - (n - 1) / 11);
   std::ostringstream dump;
   filter->DumpExplain(dump, 0);
-  EXPECT_NE(dump.str().find("observation=partial input_rows=70003"),
+  EXPECT_NE(dump.str().find("observation=complete input_rows=70003"),
             std::string::npos);
   EXPECT_EQ(expected, n);
   EXPECT_EQ(exec.Metrics().lamb_select_jit_batches, filter->DirectJitBatches());

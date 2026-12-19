@@ -8358,7 +8358,7 @@ TEST(PipelineP3bTest, LockFreeParallelPullAndSmallInputDopScaleDown) {
     ASSERT_EQ(ctx.txn_.PreCommit(), Status::kSuccess);
   }
 
-  auto run_dop = [&](size_t dop) -> std::vector<Row> {
+  auto run_dop = [&](size_t dop, bool stream = false) -> std::vector<Row> {
     auto ro = db->BeginReadOnlyContext();
     auto tbl_or = db->GetTable(ro, "p2_t");
     EXPECT_TRUE(tbl_or.HasValue());
@@ -8385,9 +8385,30 @@ TEST(PipelineP3bTest, LockFreeParallelPullAndSmallInputDopScaleDown) {
             tbl.GetSchema()),
         .output_binding = nullptr,
     });
+    std::shared_ptr<FilterOp> filter;
+    if (stream) {
+      const auto predicate =
+          BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kLessThan,
+                              ConstantValueExp(Value(2500)));
+      filter = std::make_shared<FilterOp>(
+          predicate, tbl.GetSchema(),
+          LambFilterStage::Match(predicate, tbl.GetSchema()),
+          FilterOp::Estimate{{0, 1}, 5000, 2500});
+      g.stages.front().sink.reset();
+      g.stages.front().operators.push_back(filter);
+    }
     PipelineExecutor exec(&ro, std::move(g));
     std::vector<Row> out = DrainExecutor(&exec);
     EXPECT_EQ(exec.GetStatus(), Status::kSuccess);
+    if (filter) {
+      const auto observed = filter->ObservedRows();
+      EXPECT_TRUE(observed);
+      if (observed) {
+        EXPECT_TRUE(observed->complete);
+        EXPECT_EQ(observed->input, 5000U);
+        EXPECT_EQ(observed->output, 2500U);
+      }
+    }
     EXPECT_EQ(ro.Abort(), Status::kSuccess);
     return out;
   };
@@ -8397,6 +8418,8 @@ TEST(PipelineP3bTest, LockFreeParallelPullAndSmallInputDopScaleDown) {
 
   ASSERT_EQ(out_1t.size(), 5000U);
   EXPECT_EQ(out_8t, out_1t);
+  EXPECT_EQ(run_dop(1, true).size(), 2500U);
+  EXPECT_EQ(run_dop(8, true).size(), 2500U);
   db->DeleteAll();
 }
 

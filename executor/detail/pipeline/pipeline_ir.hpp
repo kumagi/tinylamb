@@ -313,6 +313,9 @@ class PipelineOperator {
                                             bool* exhausted, bool* passed) {
     return ProcessPassThrough(ctx, *input, output, exhausted, passed);
   }
+  // Called once on the stage prototype after all workers have joined and
+  // the physical input reached EOF without early termination.
+  virtual void OnInputDrained() noexcept {}
   [[nodiscard]] virtual bool SupportsSelectionInput() const noexcept {
     return false;
   }
@@ -793,7 +796,8 @@ class PipelineExecutor final : public ExecutorBase {
   std::vector<std::shared_ptr<PipelineOperator>> root_ops_;
   size_t root_parallel_dop_{1};
   std::vector<std::vector<std::shared_ptr<PipelineOperator>>> root_worker_ops_;
-  std::vector<uint8_t> root_worker_eof_;
+  enum class PullState : uint8_t { kReading, kStopped, kEof };
+  std::vector<PullState> root_workers_;
   std::vector<std::unique_ptr<SpillableStore>> root_outputs_;
   size_t root_prefetch_idx_{0};
   bool initialized_{false};

@@ -465,7 +465,9 @@ class FilterOp final : public PipelineOperator {
   struct Observation {
     Estimate estimate;
     uint64_t input, output;
+    bool complete;
   };
+  void OnInputDrained() noexcept override { input_drained_ = true; }
   [[nodiscard]] std::optional<Observation> ObservedRows() const;
   FilterOp(Expression predicate, Schema input_schema,
            std::optional<LambFilterStage> stage = std::nullopt,
@@ -554,6 +556,7 @@ class FilterOp final : public PipelineOperator {
   Expression predicate_;
   Schema input_schema_;
   std::shared_ptr<const SharedCompiledFilter> compiled_;
+  bool input_drained_{};
   std::unique_ptr<Selection> selection_;
   std::vector<BytecodeColumnView> sel_col_views_;
   std::vector<std::vector<uint8_t>> sel_null_bufs_;
