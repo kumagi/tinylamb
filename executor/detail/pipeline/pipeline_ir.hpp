@@ -3,6 +3,7 @@
 #define TINYLAMB_EXECUTOR_DETAIL_PIPELINE_PIPELINE_IR_HPP
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <concepts>
@@ -166,6 +167,15 @@ class PipelineContext {
   SharedCteStates shared_cte_states;
 };
 
+// Optional physical encoding for one pull. The frame owns the storage
+// through publication, including when another worker resumes the source.
+// A zero size denotes a plain chunk. Otherwise each representative has
+// a positive weight and operators must preserve its ordinal.
+struct PipelineWeights {
+  std::array<uint32_t, kDefaultVectorSize> values;
+  size_t size{};
+};
+
 // Pull-based chunk producer starting a pipeline.
 class PipelineSource {
  public:
@@ -193,6 +203,13 @@ class PipelineSource {
   // including spill replay, expose exactly these input slots in this order.
   virtual bool BindOutputColumns(const std::vector<size_t>& /*slots*/,
                                  size_t /*input_width*/) {
+    return false;
+  }
+
+  // Stronger than the output schema: no value in this slot can carry a
+  // runtime collation. Computed or mixed inputs must decline by default.
+  [[nodiscard]] virtual bool EmitsUncollatedVarchar(
+      slot_t /*slot*/) const noexcept {
     return false;
   }
 
@@ -225,6 +242,16 @@ class PipelineSource {
       PipelineContext* ctx, size_t /*worker_id*/, DataChunk* out,
       size_t max_rows = kDefaultVectorSize) {
     return NextBatch(ctx, out, max_rows);
+  }
+  // Called once after Open and before dispatching any workers. A source
+  // can decline without allocating auxiliary state for ordinary readers.
+  virtual StatusOr<bool> PrepareMultiplicity(PipelineContext*) { return false; }
+  [[nodiscard]] virtual StatusOr<bool> PullBatch(PipelineContext* ctx,
+                                                 std::optional<size_t> worker,
+                                                 DataChunk* out, size_t limit,
+                                                 PipelineWeights* /*weights*/) {
+    return worker ? NextBatchParallel(ctx, *worker, out, limit)
+                  : NextBatch(ctx, out, limit);
   }
   [[nodiscard]] virtual std::optional<uint64_t> EstimatedRowCount()
       const noexcept {
@@ -297,6 +324,9 @@ class PipelineOperator {
   [[nodiscard]] virtual std::string Describe() const = 0;
   [[nodiscard]] virtual bool IsRowPreserving() const noexcept { return false; }
   [[nodiscard]] virtual bool IsPassThrough() const noexcept { return false; }
+  [[nodiscard]] virtual bool PreservesMultiplicity() const noexcept {
+    return IsPassThrough();
+  }
   [[nodiscard]] virtual bool IsParallelSafe() const noexcept { return false; }
   // Fail-closed: only slot-preserving, row-independent ops return false.
   [[nodiscard]] virtual bool BlocksRuntimeFilterPushdown() const noexcept {
@@ -338,6 +368,12 @@ class PipelineSink {
                                     size_t worker_count = 1) = 0;
   [[nodiscard]] virtual Status Consume(PipelineContext* ctx, size_t worker_id,
                                        const DataChunk& input) = 0;
+  [[nodiscard]] virtual bool AcceptsMultiplicity() const { return false; }
+  // False is legal only before any input contribution has been committed.
+  [[nodiscard]] virtual StatusOr<bool> TryConsumeWeighted(
+      PipelineContext*, size_t, const DataChunk&, std::span<const uint32_t>) {
+    return false;
+  }
   [[nodiscard]] virtual Status Combine(PipelineContext* /*ctx*/) {
     return Status::kSuccess;
   }
@@ -535,6 +571,32 @@ class LegacySource final : public PipelineSource {
     std::span<const std::shared_ptr<PipelineOperator>> ops, DataChunk* chunk,
     DataChunk* scratch, bool* exhausted, bool materialize_selection = true);
 
+// Borrowed state operands. Weights are relative to this window, whereas
+// the selection and group map are indexed by absolute logical row. Windows
+// end at every spill/reset boundary. No per-query storage or hash table.
+struct PipelineStateBatch {
+  static constexpr size_t kCapacity = 256;
+  RowMapping rows;
+  const uint32_t* groups;
+  size_t begin, end;
+  uint32_t weights[kCapacity];
+
+  template <class Equal>
+  size_t BindMultiplicity(Equal equal) {
+    size_t saved = 0;
+    for (size_t i = begin; i < end;) {
+      size_t next = i + 1;
+      while (next < end && groups[next] == groups[i] &&
+             (rows[next] == rows[i] || equal(rows[i], rows[next])))
+        ++next;
+      weights[i - begin] = static_cast<uint32_t>(next - i);
+      saved += next - i - 1;
+      i = next;
+    }
+    return saved;
+  }
+};
+
 struct PipelineStage {
   size_t id{0};
   std::string name;
@@ -564,16 +626,14 @@ struct LoweredStream {
   std::vector<std::shared_ptr<PipelineOperator>> operators;
   Schema schema;
 
-  // Dynamic runtime-filter tracing back to each leaf scan's physical columns.
+  // Each output slot can originate from several scans through UNION ALL.
+  // Leaf slots follow the physical scan layout, independent of aliases.
   struct LeafRef {
-    std::shared_ptr<PipelineSource> leaf_source;
-    Schema leaf_schema;
+    std::shared_ptr<PipelineSource> source;
+    slot_t column;
+    ValueType type;
   };
-  struct ScanOrigin {
-    std::vector<LeafRef> leaves;
-    std::vector<size_t> output_to_leaf_idx;
-    std::vector<ColumnName> output_to_leaf_col;
-  };
+  using ScanOrigin = std::vector<std::vector<LeafRef>>;
   std::optional<ScanOrigin> scan_origin;
 };
 
@@ -588,13 +648,6 @@ struct PipelineGraph {
       const HighCommand& command, TransactionContext& ctx,
       const CommandHandler& handler,
       PipelineContext::SubqueryExecuteFn* inputs = nullptr);
-
-  // Bind a live edge before constructing the consumer. physical_to_logical
-  // describes the stream on entry and the consumer's input on return.
-  [[nodiscard]] Status BindInputColumns(
-      const HighInput& input, LoweredStream& stream,
-      std::vector<size_t>& physical_to_logical, bool projects_input,
-      bool fixed_scan_slots);
 
   // Stages sorted in topological execution order; the final stage feeds root
   // `PipelineExecutor::NextBatch()` (either directly from its streaming

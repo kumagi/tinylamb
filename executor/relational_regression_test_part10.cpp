@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
+#include <chrono>
 #include <cstdlib>
+#include <thread>
 
 #include "common/platform/process.hpp"
 #include "common/test_util.hpp"
@@ -72,10 +74,21 @@ TEST_F(RelationalRegressionTest, ProjectedColumnStoresKeepQueriesEquivalent) {
   for (const auto& query : queries) {
     expected.push_back(RelationalRun(*rs_, query));
   }
+  // A physical column view is eligible only after MVCC has reclaimed the
+  // insert versions. Wait before opening the snapshot used to test the cache.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (rs_->TransactionStats().version_chains != 0 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_EQ(rs_->TransactionStats().version_chains, 0U);
+
   for (const size_t workers : {size_t{1}, size_t{3}, size_t{7}}) {
     auto context = rs_->BeginReadOnlyContext();
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
                           context.GetTable("ProjectionCache"));
+    SCOPED_TRACE(workers);
     table->SetLSTableStore(nullptr);
     table->SetProjectedLSTableStore(nullptr);
     table->RejectLSTableCapacity(table->LayoutGeneration());
@@ -89,6 +102,38 @@ TEST_F(RelationalRegressionTest, ProjectedColumnStoresKeepQueriesEquivalent) {
     ASSERT_NE(table->GetProjectedLSTableStore(), nullptr);
     ASSERT_SUCCESS(context.PreCommit());
   }
+}
+
+TEST_F(RelationalRegressionTest, ProjectedStringFiltersAfterCompaction) {
+  RelationalRun(*rs_, "CREATE TABLE tags(id INT64, tag STRING, note STRING)");
+  {
+    auto ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table, ctx.GetTable("tags"));
+    for (int i = 0; i < 8192; ++i) {
+      ASSERT_SUCCESS(
+          table
+              ->Insert(ctx.txn_,
+                       Row({Value(i),
+                            i % 3 == 0 ? Value() : Value(i % 2 ? "a" : "b"),
+                            Value("unused")}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const std::string sql = "SELECT COUNT(*), SUM(id) FROM tags WHERE tag = 'a'";
+  const auto expected = RelationalRun(*rs_, sql);
+  {
+    auto ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->CompactTableToTlcs(ctx, "tags"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const auto cold = RelationalRun(*rs_, sql);
+  const auto warm = RelationalRun(*rs_, sql);
+
+  ASSERT_EQ(expected.size(), 1U);
+  EXPECT_EQ(cold, expected);
+  EXPECT_EQ(warm, expected);
 }
 
 TEST_F(RelationalRegressionTest, JoinTypeMismatchedEqualityStaysResidual) {

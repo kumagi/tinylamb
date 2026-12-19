@@ -555,7 +555,7 @@ StatusOr<Row> PackAggTableGroup(
 }
 
 // Reserve inline state for the group. Wider exponent ranges carry an
-// additional process memory charge for as long as they remain resident.
+// additional memory charge for as long as they remain resident.
 size_t SumStorage(const std::vector<const AggregateExpression*>& aggs,
                   std::span<const ValueType> types = {},
                   std::span<const size_t> updates = {}) noexcept {
@@ -592,7 +592,7 @@ Status RunParallelScoped(PipelineContext* ctx, size_t count, Fn&& fn) {
   std::vector<Status> statuses(count, Status::kSuccess);
   const Status par_st = RunParallelTasks(count, [&](size_t idx) {
     Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
-    OocQueryScope ooc_scope(&ctx->ooc_metrics);
+    OocQueryScope ooc_scope(&ctx->ooc_metrics, &ctx->grant);
     statuses[idx] = RunExceptionSafe([&]() -> Status { return fn(idx); });
   });
   RETURN_IF_FAIL(par_st);
@@ -2403,53 +2403,24 @@ void PipelineGroupTable::Clear() {
   }
 }
 
-// Each output reads one transition state. Only direct operands have
-// stable identity; computed expressions keep their evaluation order.
-// The result operation (e.g. division by count) is applied on readout.
-struct OocGroupAggSink::CompactLayout {
-  std::vector<size_t> states;
-  std::vector<size_t> updates;
-  std::vector<bool> exact_input;
-  CompactLayout(const Schema& schema,
-                const std::vector<const AggregateExpression*>& aggs,
-                const std::vector<DirectAggSlot>& direct)
-      : exact_input(aggs.size()) {
-    using Op = LowState::Op;
-    std::map<std::pair<slot_t, Op>, size_t> bindings;
-    for (size_t a = 0; a < aggs.size(); ++a) {
-      size_t id = updates.size();
-      if (aggs[a] && direct[a].child_slot) {
-        const auto column = *direct[a].child_slot;
-        const bool fp = schema.GetColumn(column).Type() == VT::kDouble;
-        Op op;
-        switch (aggs[a]->GetType()) {
-          case AT::kSum:
-            op = fp ? Op::kAddExactF64 : Op::kSumI64;
-            break;
-          case AT::kAvg:
-            op = Op::kAddExactF64;
-            break;
-          case AT::kMin:
-            op = fp ? Op::kMinF64 : Op::kMinI64;
-            break;
-          case AT::kMax:
-            op = fp ? Op::kMaxF64 : Op::kMaxI64;
-            break;
-          default:
-            op = Op::kIncrement;
-            break;
-        }
-        const auto [it, inserted] =
-            bindings.try_emplace(std::pair{column, op}, id);
-        id = it->second;
-        if (!inserted && fp && op == Op::kAddExactF64)
-          exact_input[updates[id]] = true;
-      }
-      if (id == updates.size()) updates.push_back(a);
-      states.push_back(id);
-    }
-  }
-};
+void OocGroupAggSink::BindReduction(
+    HighRows rows, HighMultiplicity multiplicity,
+    std::shared_ptr<const StateBindings> bindings) {
+  row_operand_ = rows;
+  weight_operand_ = multiplicity;
+  compact_layout_ = std::move(bindings);
+}
+
+// Direct Pipeline IR clients have no HighProgram. Bind their physical
+// operands with the same state allocator used for logical columns.
+void OocGroupAggSink::BuildLayout() {
+  auto plan = std::make_shared<StateBindings>();
+  for (size_t a = 0; a < aggregates_.size(); ++a)
+    plan->Define(aggregates_[a], input_schema_,
+                 agg_direct_slots_[a].child_slot);
+  plan->Seal();
+  compact_layout_ = std::move(plan);
+}
 
 struct OocGroupAggSink::CompactState {
   static constexpr uint32_t kEmptyBucket = std::numeric_limits<uint32_t>::max();
@@ -2480,7 +2451,7 @@ struct OocGroupAggSink::CompactState {
   }
 
   CompactState(size_t ng_in, const CompactLayout& bindings)
-      : probe(platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")
+      : probe(!ng_in || platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")
                   ? JitProbe{}
                   : JitProbe({LowProbe::Layout::kGroupId, ng_in})),
         ng(ng_in),
@@ -2951,7 +2922,7 @@ struct OocGroupAggSink::CompactState {
 
   static void AddDoubleExactLazy(CompactAggSlot* slot, uint8_t* meta,
                                  std::deque<ExactF64Sum>* exact_pool,
-                                 double x) noexcept {
+                                 double x) {
     const uint8_t kind = *meta & kKindMask;
     if (kind == kKindEmpty) {
       if (std::isfinite(x)) {
@@ -2969,11 +2940,7 @@ struct OocGroupAggSink::CompactState {
     }
     if (kind == kKindDouble) {
       const double cur = slot->f64;
-      const double s = cur + x;
-      const double bb = s - cur;
-      const double err = (cur - (s - bb)) + (x - bb);
-      if (std::isfinite(s) && err == 0.0) {
-        slot->f64 = s;
+      if (ExactF64Sum::TryInlineAdd(cur, x, &slot->f64)) {
         ++slot->count;
         return;
       }
@@ -2995,6 +2962,8 @@ struct OocGroupAggSink::CompactState {
     if (agg == nullptr) {
       return Status::kSuccess;
     }
+    if (src.count < 0 || dst->count > INT64_MAX - src.count)
+      return StatusError(SC::kIsInfinity, "aggregate count overflow");
     const AggregationType t = agg->GetType();
     if (t == AT::kCount) {
       dst->count += src.count;
@@ -3046,11 +3015,7 @@ struct OocGroupAggSink::CompactState {
               (dk == kKindDouble) ? dst->f64 : static_cast<double>(dst->i64);
           const double sval =
               (sk == kKindDouble) ? src.f64 : static_cast<double>(src.i64);
-          const double s = dval + sval;
-          const double bb = s - dval;
-          const double err = (dval - (s - bb)) + (sval - bb);
-          if (std::isfinite(s) && err == 0.0) {
-            dst->f64 = s;
+          if (ExactF64Sum::TryInlineAdd(dval, sval, &dst->f64)) {
             *dst_meta = kKindDouble;
           } else {
             auto& sum = sums.emplace_back();
@@ -3062,8 +3027,10 @@ struct OocGroupAggSink::CompactState {
           dst->count += src.count;
           return Status::kSuccess;
         }
-        if (__builtin_add_overflow(dst->i64, src.i64, &dst->i64))
+        int64_t merged;
+        if (__builtin_add_overflow(dst->i64, src.i64, &merged))
           return StatusError(SC::kIsInfinity, "integer overflow in SUM");
+        dst->i64 = merged;
         dst->count += src.count;
         return Status::kSuccess;
       case AT::kMin:
@@ -3966,15 +3933,12 @@ void OocGroupAggSink::SetGroupEstimate(size_t domain, size_t rows) {
   if (!domain || !rows || group_keys_.empty() ||
       group_keys_.size() > CompactState::kMaxCompactKeys)
     return;
-  if (!compact_layout_) {
-    BindAggregateInputs();
-    for (const auto* agg : aggregates_) {
-      if (!agg || !IsSimpleAggExpr(agg) || !IsCompactAggType(agg->GetType()))
-        return;
-    }
-    compact_layout_ = std::make_shared<const CompactLayout>(
-        input_schema_, aggregates_, agg_direct_slots_);
+  BindAggregateInputs();
+  for (const auto* agg : aggregates_) {
+    if (!agg || !IsSimpleAggExpr(agg) || !IsCompactAggType(agg->GetType()))
+      return;
   }
+  if (!compact_layout_) BuildLayout();
   group_domain_ = domain;
   input_rows_estimate_ = rows;
 }
@@ -4105,7 +4069,10 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   agg_child_jit_.clear();
   agg_child_jit_.resize(aggregates_.size());
   all_aggregates_direct_ = true;
-  compact_capable_ = all_combinable_ && !group_keys_.empty() &&
+  compact_capable_ = all_combinable_ &&
+                     (!group_keys_.empty() ||
+                      (weight_operand_ &&
+                       weight_operand_->use == HighMultiplicity::Use::kRuns)) &&
                      group_keys_.size() <= CompactState::kMaxCompactKeys;
   for (size_t ki = 0; ki < group_keys_.size(); ++ki) {
     if (!group_key_slots_[ki].has_value()) {
@@ -4160,9 +4127,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   ResetInt64KeyIndex();
   compact_active_ = compact_capable_;
   if (compact_active_) {
-    if (!compact_layout_)
-      compact_layout_ = std::make_shared<const CompactLayout>(
-          input_schema_, aggregates_, agg_direct_slots_);
+    if (!compact_layout_) BuildLayout();
     compact_ =
         std::make_unique<CompactState>(group_keys_.size(), *compact_layout_);
   } else {
@@ -4175,6 +4140,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   ResetAllMemBytes();
   last_reported_peak_bytes_ = 0;
   total_input_rows_ = 0;
+  folded_rows_ = represented_rows_ = representative_rows_ = 0;
   filtered_input_rows_ = 0;
   input_filter_selected_.clear();
   partition_.PublishResident();
@@ -4226,6 +4192,8 @@ Status OocGroupAggSink::EnsureWorkerInitialized(PipelineContext* ctx,
     child->SetInputFilter(input_filter_);
   }
   child->compact_layout_ = compact_layout_;
+  child->row_operand_ = row_operand_;
+  child->weight_operand_ = weight_operand_;
   child->partition_.Attach(partition_budget_);
   child->worker_count_ = worker_count_;
   RETURN_IF_FAIL(child->InitSingleWorker(ctx, per_worker_budget_,
@@ -4588,7 +4556,8 @@ Status OocGroupAggSink::TransitionNonCombinableToSpill(PipelineContext* ctx) {
 
 Status OocGroupAggSink::TryConsumeCompactChunk(
     PipelineContext* ctx, const DataChunk& input, size_t active_rows,
-    bool use_selection, bool always_spill, bool* handled) {
+    bool use_selection, bool always_spill, bool* handled,
+    std::span<const uint32_t> multiplicities) {
   *handled = false;
   if (!compact_active_ || compact_ == nullptr) {
     return Status::kSuccess;
@@ -4772,6 +4741,9 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     if (ctype == VT::kInt64 && col->IsUnsigned()) {
       return demote();
     }
+    if (!multiplicities.empty() && v.agg_type == AT::kSum &&
+        ctype != VT::kInt64)
+      return demote();
     const bool is_sum_avg = (v.agg_type == AT::kSum || v.agg_type == AT::kAvg);
     const bool is_min_max = (v.agg_type == AT::kMin || v.agg_type == AT::kMax);
     if (is_sum_avg || is_min_max) {
@@ -4823,12 +4795,17 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     restore_latched_types();
   }
 
-  auto physical_rows = input.Selection();
-  if (input_has_sel && use_selection) {
-    compact_phys_rows_.resize(active_rows);
-    for (size_t idx = 0; idx < active_rows; ++idx)
-      compact_phys_rows_[idx] = physical_rows[input_filter_selected_[idx]];
-    physical_rows = compact_phys_rows_;
+  if (row_operand_ &&
+      (!weight_operand_ || row_operand_->producer != weight_operand_->producer))
+    return StatusError(SC::kInvalidArgument, "incompatible reduction domains");
+  RowMapping rows{0, input_has_sel ? input.Selection().data() : nullptr};
+  if (use_selection) {
+    if (input_has_sel) {
+      ComposeRowMapping(rows, input_filter_selected_, &compact_phys_rows_);
+      rows.indices = compact_phys_rows_.data();
+    } else {
+      rows.indices = input_filter_selected_.data();
+    }
   }
 
   if (ng == 1 && !compact_->dense_active && !compact_->has_varchar_key &&
@@ -4838,12 +4815,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       active_rows > 0) {
     std::optional<int64_t> first_valid_key;
     for (size_t idx = 0; idx < active_rows; ++idx) {
-      const size_t phys_r =
-          input_has_sel
-              ? static_cast<size_t>(physical_rows[idx])
-              : (use_selection
-                     ? static_cast<size_t>(input_filter_selected_[idx])
-                     : idx);
+      const size_t phys_r = rows[idx];
       if (!(key_has_nulls[0] && key_cols[0]->IsNull(phys_r))) {
         first_valid_key = key_ptrs[0][phys_r];
         break;
@@ -4896,61 +4868,50 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     const uint32_t* gids = compact_gids_.data();
     CompactState::CompactAggSlot* slots = compact_->slots.data();
     uint8_t* metas = compact_->slot_meta.data();
-    const uint32_t* filt_sel =
-        use_selection ? input_filter_selected_.data() : nullptr;
-    const uint32_t* phys_sel = input_has_sel ? physical_rows.data() : nullptr;
-    auto apply_scalar_one_row = [&](size_t idx) -> Status {
+    auto apply_scalar_one_row = [&](size_t idx, uint32_t weight) -> Status {
+      const size_t r = rows[idx];
+      const size_t base = static_cast<size_t>(gids[idx]) * width;
+      auto active = [&](size_t a, const CompactAggInputView& av) {
+        return aggregates_[updates[a]] && !av.all_null &&
+               !(av.has_nulls && av.col->IsNull(r));
+      };
+      // Preflight every fallible transition before touching any mutable slot.
+      AggregateRunGuard guard(weight);
       for (size_t a = 0; a < width; ++a) {
-        if (aggregates_[updates[a]] == nullptr) {
-          continue;
-        }
-        const CompactAggInputView& av = compact_agg_views_[updates[a]];
-        if (av.is_count_star) {
-          slots[static_cast<size_t>(gids[idx]) * width + a].count += 1;
-          continue;
-        }
-        if (av.all_null) {
-          continue;
-        }
-        const size_t logical_r =
-            use_selection ? static_cast<size_t>(filt_sel[idx]) : idx;
-        const size_t phys_r =
-            input_has_sel ? static_cast<size_t>(phys_sel[idx]) : logical_r;
-        const size_t r = av.is_physical_col ? phys_r : logical_r;
-        if (av.has_nulls && av.col->IsNull(r)) {
-          continue;
-        }
-        const size_t off = (static_cast<size_t>(gids[idx]) * width) + a;
+        const auto& av = compact_agg_views_[updates[a]];
+        if (!active(a, av)) continue;
+        const auto& slot = slots[base + a];
+        guard.Count(slot.count);
+        if (av.agg_type == AT::kSum && av.i64)
+          guard.Sum(slot.count ? slot.i64 : 0, av.i64[r]);
+      }
+      RETURN_IF_FAIL(guard.Finish());
+      for (size_t a = 0; a < width; ++a) {
+        const auto& av = compact_agg_views_[updates[a]];
+        if (!active(a, av)) continue;
+        const size_t off = base + a;
         CompactState::CompactAggSlot& slot = slots[off];
         uint8_t& meta = metas[off];
         switch (av.agg_type) {
           case AT::kCount:
-            ++slot.count;
+            slot.count += weight;
             break;
           case AT::kSum:
             if (av.i64 != nullptr) {
-              const int64_t val = av.i64[r];
-              if ((meta & CompactState::kKindMask) ==
-                  CompactState::kKindEmpty) {
-                meta = CompactState::kKindInt64;
-                slot.i64 = val;
-                slot.count = 1;
-              } else {
-                int64_t next = 0;
-                if (__builtin_add_overflow(slot.i64, val, &next)) {
-                  return StatusError(SC::kIsInfinity,
-                                     "integer overflow in SUM");
-                }
-                slot.i64 = next;
-                ++slot.count;
-              }
+              const __int128_t sum =
+                  static_cast<__int128_t>(av.i64[r]) * weight +
+                  (slot.count ? slot.i64 : 0);
+              meta = CompactState::kKindInt64;
+              slot.i64 = static_cast<int64_t>(sum);
+              slot.count += weight;
               break;
             }
             [[fallthrough]];
           case AT::kAvg:
-            CompactState::AddDoubleExactLazy(
-                &slot, &meta, &compact_->sums,
-                av.f64 ? av.f64[r] : static_cast<double>(av.i64[r]));
+            for (uint32_t k = 0; k < weight; ++k)
+              CompactState::AddDoubleExactLazy(
+                  &slot, &meta, &compact_->sums,
+                  av.f64 ? av.f64[r] : static_cast<double>(av.i64[r]));
             break;
           case AT::kMin:
           case AT::kMax: {
@@ -4964,31 +4925,31 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                   CompactState::kKindEmpty) {
                 meta = kind;
                 slot.i64 = val;
-                slot.count = 1;
+                slot.count = weight;
               } else {
                 if (is_min ? (val < slot.i64) : (val > slot.i64)) {
                   slot.i64 = val;
                 }
-                ++slot.count;
+                slot.count += weight;
               }
             } else {
               const double val = av.f64[r];
               if (std::isnan(val)) {
                 meta = CompactState::kKindNan;
-                ++slot.count;
+                slot.count += weight;
               } else if ((meta & CompactState::kKindMask) ==
                          CompactState::kKindEmpty) {
                 meta = CompactState::kKindDouble;
                 slot.f64 = val;
-                slot.count = 1;
+                slot.count = weight;
               } else if ((meta & CompactState::kKindMask) ==
                          CompactState::kKindDouble) {
                 if (is_min ? (val < slot.f64) : (val > slot.f64)) {
                   slot.f64 = val;
                 }
-                ++slot.count;
+                slot.count += weight;
               } else {
-                ++slot.count;
+                slot.count += weight;
               }
             }
             break;
@@ -5000,12 +4961,14 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       }
       return Status::kSuccess;
     };
+    const JitGroupAggKernel* kernel = nullptr;
+    std::array<const int64_t*, 32> col_vals{};
+    std::array<const uint64_t*, 32> col_nulls{};
     if (jit_enabled) {
       static_assert(CompactState::kKindDouble == 3U);
       static_assert(CompactState::kKindExact == 5U);
       std::array<JitGroupAggSpec, 32> specs{};
-      std::array<const int64_t*, 32> col_vals{};
-      std::array<const uint64_t*, 32> col_nulls{};
+
       bool can_jit = true;
       for (size_t a = 0; a < width; ++a) {
         if (aggregates_[updates[a]] == nullptr) {
@@ -5100,190 +5063,90 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           group_agg_jit_ = JitGroupAggKernel::Compile(shape);
           group_agg_jit_specs_.assign(shape.begin(), shape.end());
         }
-        if (group_agg_jit_) {
-          static_assert(sizeof(CompactState::CompactAggSlot) ==
-                        sizeof(JitGroupAggSlot));
-          const uint32_t* mapping =
-              input_has_sel
-                  ? physical_rows.data()
-                  : (use_selection ? input_filter_selected_.data() : nullptr);
-          while (range_begin < range_end) {
-            const size_t batch_len = range_end - range_begin;
-            const size_t done = group_agg_jit_->Execute(
-                gids + range_begin, batch_len, col_vals.data(),
-                col_nulls.data(), reinterpret_cast<JitGroupAggSlot*>(slots),
-                metas, mapping, range_begin);
-            if (done == SIZE_MAX) return Status::kMemoryLimitExceeded;
-            ++group_agg_jit_batches_;
-            if (done == batch_len) {
-              return Status::kSuccess;
-            }
-            range_begin += done;
-            RETURN_IF_FAIL(apply_scalar_one_row(range_begin));
-            ++range_begin;
-          }
-          return Status::kSuccess;
-        }
+        if (group_agg_jit_) kernel = &*group_agg_jit_;
       }
     }
-    for (size_t a = 0; a < width; ++a) {
-      if (aggregates_[updates[a]] == nullptr) {
-        continue;
-      }
-      const CompactAggInputView& av = compact_agg_views_[updates[a]];
-      if (av.is_count_star) {
-        CompactState::CompactAggSlot* base = slots + a;
-        for (size_t idx = range_begin; idx < range_end; ++idx) {
-          base[static_cast<size_t>(gids[idx]) * width].count += 1;
+    // Group IDs and evaluated operands form the complete transition
+    // input. Compare only adjacent rows, retaining all SQL error order.
+    // Exact floating sums are never multiplied or reassociated.
+    const bool repeatable =
+        multiplicities.empty() &&
+        (weight_operand_ ? weight_operand_->use : compact_->layout.use) !=
+            HighMultiplicity::Use::kOrdered &&
+        std::ranges::none_of(updates, [&](size_t a) {
+          const auto& v = compact_agg_views_[a];
+          return v.agg_type == AT::kAvg || (v.agg_type == AT::kSum && v.f64);
+        });
+    auto equivalent = [&](size_t l, size_t r) {
+      for (const size_t a : updates) {
+        const auto& v = compact_agg_views_[a];
+        if (v.is_count_star || v.all_null) continue;
+        if (v.has_nulls) {
+          if (v.col->IsNull(l) != v.col->IsNull(r)) return false;
+          if (v.col->IsNull(l)) continue;
         }
-        continue;
+        if (v.agg_type == AT::kCount) continue;
+        if (v.i64 && v.i64[l] != v.i64[r]) return false;
+        if (v.f64 && std::bit_cast<uint64_t>(v.f64[l]) !=
+                         std::bit_cast<uint64_t>(v.f64[r]))
+          return false;
       }
-      if (av.all_null) {
-        continue;
-      }
-      const bool direct_idx = av.is_physical_col
-                                  ? (!input_has_sel && !use_selection)
-                                  : !use_selection;
-      if (av.agg_type == AT::kCount) {
-        CompactState::CompactAggSlot* base = slots + a;
-        if (!av.has_nulls) {
-          for (size_t idx = range_begin; idx < range_end; ++idx) {
-            base[static_cast<size_t>(gids[idx]) * width].count += 1;
-          }
-        } else if (direct_idx) {
-          for (size_t idx = range_begin; idx < range_end; ++idx) {
-            if (!av.col->IsNull(idx)) {
-              base[static_cast<size_t>(gids[idx]) * width].count += 1;
-            }
-          }
-        } else {
-          for (size_t idx = range_begin; idx < range_end; ++idx) {
-            const size_t r =
-                av.is_physical_col
-                    ? (input_has_sel ? static_cast<size_t>(phys_sel[idx])
-                                     : static_cast<size_t>(filt_sel[idx]))
-                    : static_cast<size_t>(filt_sel[idx]);
-            if (!av.col->IsNull(r)) {
-              base[static_cast<size_t>(gids[idx]) * width].count += 1;
-            }
-          }
+      return true;
+    };
+    static_assert(sizeof(CompactState::CompactAggSlot) ==
+                  sizeof(JitGroupAggSlot));
+    while (range_begin < range_end) {
+      PipelineStateBatch batch;
+      batch.rows = rows;
+      batch.groups = gids;
+      batch.begin = range_begin;
+      batch.end = repeatable
+                      ? std::min(range_end, range_begin + batch.kCapacity)
+                      : range_end;
+      const size_t saved = repeatable ? batch.BindMultiplicity(equivalent) : 0;
+      folded_rows_ += saved;
+      while (range_begin < batch.end) {
+        const auto* weights =
+            !multiplicities.empty() ? multiplicities.data() + range_begin
+            : saved ? batch.weights + (range_begin - batch.begin)
+                    : nullptr;
+        if (kernel) {
+          const size_t done = kernel->Execute(
+              gids + range_begin, batch.end - range_begin, col_vals.data(),
+              col_nulls.data(), reinterpret_cast<JitGroupAggSlot*>(slots),
+              metas, rows.indices, range_begin, weights,
+              multiplicities.empty()
+                  ? JitGroupAggKernel::Encoding::kExpanded
+                  : JitGroupAggKernel::Encoding::kRepresentatives);
+          if (done == SIZE_MAX) return Status::kMemoryLimitExceeded;
+          ++group_agg_jit_batches_;
+          range_begin += done;
+          if (range_begin == batch.end) break;
         }
-        continue;
-      }
-      if (av.agg_type == AT::kSum && !av.has_nulls && direct_idx) {
-        if (av.i64 != nullptr) {
-          const int64_t* vals = av.i64;
-          for (size_t idx = range_begin; idx < range_end; ++idx) {
-            const size_t off = (static_cast<size_t>(gids[idx]) * width) + a;
-            CompactState::CompactAggSlot& slot = slots[off];
-            uint8_t& meta = metas[off];
-            const int64_t val = vals[idx];
-            if (__builtin_expect((meta & CompactState::kKindMask) ==
-                                     CompactState::kKindEmpty,
-                                 0)) {
-              meta = CompactState::kKindInt64;
-              slot.i64 = val;
-              slot.count = 1;
-            } else {
-              int64_t next = 0;
-              if (__builtin_expect(__builtin_add_overflow(slot.i64, val, &next),
-                                   0)) {
-                return StatusError(SC::kIsInfinity, "integer overflow in SUM");
-              }
-              slot.i64 = next;
-              ++slot.count;
-            }
-          }
-          continue;
-        }
-      }
-      for (size_t idx = range_begin; idx < range_end; ++idx) {
-        const size_t logical_r =
-            use_selection ? static_cast<size_t>(filt_sel[idx]) : idx;
-        const size_t phys_r =
-            input_has_sel ? static_cast<size_t>(phys_sel[idx]) : logical_r;
-        const size_t r = av.is_physical_col ? phys_r : logical_r;
-        if (av.has_nulls && av.col->IsNull(r)) {
-          continue;
-        }
-        const size_t off = (static_cast<size_t>(gids[idx]) * width) + a;
-        CompactState::CompactAggSlot& slot = slots[off];
-        uint8_t& meta = metas[off];
-        switch (av.agg_type) {
-          case AT::kSum:
-            if (av.i64 != nullptr) {
-              const int64_t val = av.i64[r];
-              if ((meta & CompactState::kKindMask) ==
-                  CompactState::kKindEmpty) {
-                meta = CompactState::kKindInt64;
-                slot.i64 = val;
-                slot.count = 1;
-              } else {
-                int64_t next = 0;
-                if (__builtin_add_overflow(slot.i64, val, &next)) {
-                  return StatusError(SC::kIsInfinity,
-                                     "integer overflow in SUM");
-                }
-                slot.i64 = next;
-                ++slot.count;
-              }
-              break;
-            }
-            [[fallthrough]];
-          case AT::kAvg:
-            CompactState::AddDoubleExactLazy(
-                &slot, &meta, &compact_->sums,
-                av.f64 ? av.f64[r] : static_cast<double>(av.i64[r]));
-            break;
-          case AT::kMin:
-          case AT::kMax: {
-            const bool is_min = (av.agg_type == AT::kMin);
-            if (av.i64 != nullptr) {
-              const int64_t val = av.i64[r];
-              const uint8_t kind = (av.col_type == VT::kDate)
-                                       ? CompactState::kKindDate
-                                       : CompactState::kKindInt64;
-              if ((meta & CompactState::kKindMask) ==
-                  CompactState::kKindEmpty) {
-                meta = kind;
-                slot.i64 = val;
-                slot.count = 1;
-              } else {
-                if (is_min ? (val < slot.i64) : (val > slot.i64)) {
-                  slot.i64 = val;
-                }
-                ++slot.count;
-              }
-            } else {
-              const double val = av.f64[r];
-              if (std::isnan(val)) {
-                meta = CompactState::kKindNan;
-                ++slot.count;
-              } else if ((meta & CompactState::kKindMask) ==
-                         CompactState::kKindEmpty) {
-                meta = CompactState::kKindDouble;
-                slot.f64 = val;
-                slot.count = 1;
-              } else if ((meta & CompactState::kKindMask) ==
-                         CompactState::kKindDouble) {
-                if (is_min ? (val < slot.f64) : (val > slot.f64)) {
-                  slot.f64 = val;
-                }
-                ++slot.count;
-              } else {
-                ++slot.count;
-              }
-            }
-            break;
-          }
-          default:
-            return StatusError(SC::kInvalidArgument,
-                               "unsupported compact aggregate op");
-        }
+        const uint32_t weight =
+            multiplicities.empty()
+                ? (saved ? batch.weights[range_begin - batch.begin] : 1)
+                : multiplicities[range_begin];
+        RETURN_IF_FAIL(apply_scalar_one_row(range_begin, weight));
+        range_begin += multiplicities.empty() ? weight : 1;
       }
     }
     return Status::kSuccess;
   };
+  if (ng == 0) {
+    // The empty key has one state tuple and no hash table. The group ID
+    // vector is value-initialized and never receives nonzero IDs.
+    if (compact_->Empty()) {
+      if (grant_cache_ && !grant_cache_->Reserve(group_cost)) return demote();
+      ChargeMemBytes(group_cost);
+      compact_->slots.resize(width);
+      compact_->slot_meta.resize(width);
+      compact_->num_groups = 1;
+    }
+    RETURN_IF_FAIL(apply_aggregates(0, active_rows));
+    *handled = true;
+    return Status::kSuccess;
+  }
   // A group ID remains valid across hash growth. Drain the ordered input
   // prefix only when the table must be reset, or at the end of the chunk.
   auto spill_prefix = [&](size_t end) -> Status {
@@ -5365,10 +5228,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     const bool hn = key_has_nulls[0];
     const ColumnVector* kc = key_cols[0];
     for (size_t i = 0; i < active_rows; ++i) {
-      const size_t lr =
-          use_selection ? static_cast<size_t>(input_filter_selected_[i]) : i;
-      const size_t pr =
-          input_has_sel ? static_cast<size_t>(physical_rows[i]) : lr;
+      const size_t pr = rows[i];
       const bool isn = hn && kc->IsNull(pr);
       const int64_t kv = isn ? 0 : kp[pr];
       const uint16_t nm = isn ? uint16_t{1} : uint16_t{0};
@@ -5380,10 +5240,11 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     if ((idx & 4095U) == 0) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
     }
-    const size_t logical_r =
-        use_selection ? static_cast<size_t>(input_filter_selected_[idx]) : idx;
-    const size_t phys_r =
-        input_has_sel ? static_cast<size_t>(physical_rows[idx]) : logical_r;
+    const size_t phys_r = rows[idx];
+    if (rows.indices && idx > agg_batch_start && phys_r == rows[idx - 1]) {
+      compact_gids_[idx] = compact_gids_[idx - 1];
+      continue;
+    }
     uint16_t null_mask = 0;
     size_t extra_str_bytes = 0;
     if (!use_varchar_keys) {
@@ -5573,6 +5434,39 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   return Status::kSuccess;
 }
 
+bool OocGroupAggSink::AcceptsMultiplicity() const {
+  return !input_filter_ && compact_active_ && weight_operand_ &&
+         weight_operand_->use == HighMultiplicity::Use::kRuns;
+}
+
+StatusOr<bool> OocGroupAggSink::TryConsumeWeighted(
+    PipelineContext* ctx, size_t worker_id, const DataChunk& input,
+    std::span<const uint32_t> weights) {
+  if (input.Size() != weights.size() || weights.size() > kDefaultVectorSize)
+    return Status::kInvalidArgument;
+  if (!workers_.empty()) {
+    RETURN_IF_FAIL(EnsureWorkerInitialized(ctx, worker_id));
+    return workers_[worker_id]->TryConsumeWeighted(ctx, 0, input, weights);
+  }
+  RETURN_IF_FAIL(CheckOocCancel(ctx));
+  if (!all_combinable_ || !AcceptsMultiplicity()) return false;
+  uint64_t logical = 0;
+  for (auto weight : weights) {
+    if (!weight) return Status::kInvalidArgument;
+    logical += weight;
+  }
+  bool handled = false;
+  RETURN_IF_FAIL(TryConsumeCompactChunk(
+      ctx, input, input.Size(), false,
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled(), &handled, weights));
+  if (!handled) return false;
+  total_input_rows_ += logical;
+  represented_rows_ += logical;
+  representative_rows_ += weights.size();
+  folded_rows_ += logical - weights.size();
+  return true;
+}
+
 Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
                                 const DataChunk& input) {
   if (!workers_.empty()) {
@@ -5653,6 +5547,14 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
   }
   const bool always_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
 
+  if (compact_active_) {
+    bool handled = false;
+    RETURN_IF_FAIL(TryConsumeCompactChunk(
+        ctx, input, active_rows, use_selection, always_spill, &handled));
+    if (handled) {
+      return Status::kSuccess;
+    }
+  }
   if (group_keys_.empty() && all_combinable_) {
     // Ungrouped combinable scalar aggregation (`SELECT SUM(x), COUNT(*) FROM
     // t`): holds 1 accumulator tuple cleanly in O(1) memory.
@@ -5772,14 +5674,6 @@ Status OocGroupAggSink::Consume(PipelineContext* ctx, size_t worker_id,
   }
 
   if (all_combinable_) {
-    if (compact_active_) {
-      bool handled = false;
-      RETURN_IF_FAIL(TryConsumeCompactChunk(
-          ctx, input, active_rows, use_selection, always_spill, &handled));
-      if (handled) {
-        return Status::kSuccess;
-      }
-    }
     if (flushed_groups_ > 0) {
       RETURN_IF_FAIL(FlushPartialTableToPartitioner());
     }
@@ -6155,6 +6049,15 @@ OocGroupAggSink::FinalizeParallelOutRows(
 
 StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     PipelineContext* ctx) {
+  // Merge scalar workers through the accumulator contract. No group keys
+  // exist for a hash merge. Empty input also needs the default result row.
+  if (group_keys_.empty()) {
+    if (compact_active_ && (compact_->Empty() || !workers_.empty()))
+      RETURN_IF_FAIL(DemoteCompactToAggTable());
+    for (auto& worker : workers_)
+      if (worker && worker->compact_active_)
+        RETURN_IF_FAIL(worker->DemoteCompactToAggTable());
+  }
   FlushOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
   // Keeps an adopted worker alive (its `input_schema_` / `aggregates_` vectors
   // are referenced by `agg_table_`) until `agg_table_` is explicitly destroyed.
@@ -6225,6 +6128,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       FlushOocPeakMemory(w->mem_bytes_, &w->last_reported_peak_bytes_);
       total_input_rows_ += w->total_input_rows_;
       group_agg_jit_batches_ += w->group_agg_jit_batches_;
+      folded_rows_ += w->folded_rows_;
+      represented_rows_ += w->represented_rows_;
+      representative_rows_ += w->representative_rows_;
       filtered_input_rows_ += w->filtered_input_rows_;
       int64_fast_key_rows_ += w->int64_fast_key_rows_;
       any_spilled |= w->partition_.Partitioned();
@@ -7446,6 +7352,13 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
         compact_layout_->updates.size() != aggregates_.size())
       out << " [states=" << compact_layout_->updates.size() << "/"
           << aggregates_.size() << "]";
+    if (row_operand_ && weight_operand_)
+      out << " [rows=%" << row_operand_->producer << " multiplicity=%"
+          << weight_operand_->producer << " folded_rows=" << folded_rows_
+          << "]";
+    if (representative_rows_)
+      out << " [representatives=" << representative_rows_
+          << " represented_rows=" << represented_rows_ << "]";
     size_t jit_agg_cnt = 0;
     for (const auto& j : agg_child_jit_) {
       if (j.has_value()) {

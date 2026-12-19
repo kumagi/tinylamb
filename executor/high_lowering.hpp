@@ -7,11 +7,6 @@ namespace tinylamb {
 class HighLowering {
  public:
   [[nodiscard]] static Executor Failed(Status status);
-  [[nodiscard]] static Status LowerInstruction(
-      const HighProgram& high, size_t id, TransactionContext& ctx,
-      PipelineGraph* graph, LoweredStream* out,
-      std::vector<size_t>* output_slots = nullptr);
-
   [[nodiscard]] static Status LowerHigh(const HighQuery& query,
                                         TransactionContext& ctx,
                                         PipelineGraph* graph);

@@ -4576,10 +4576,9 @@ class SkewCallStream {
 };
 
 // Write the base row, its original sequence, and keys that need evaluation.
-Status EncodeRowForGroup(TransactionContext* txn, const Schema& input_schema,
-                         Row&& base_row, size_t base_col_count, uint64_t seq,
-                         const OocWindowSink::SpecGroup& group,
-                         ExternalSorter* sorter) {
+Status AppendWindowKeys(TransactionContext* txn, const Schema& input_schema,
+                        Row& base_row, size_t base_col_count, uint64_t seq,
+                        const OocWindowSink::SpecGroup& group) {
   base_row.values_.resize(base_col_count);
   base_row.values_.emplace_back(static_cast<int64_t>(seq));
   for (const Expression& key : group.computed_keys) {
@@ -4588,6 +4587,15 @@ Status EncodeRowForGroup(TransactionContext* txn, const Schema& input_schema,
     base_row.values_.push_back(
         ApplyKeyCollation(value, CollationOfExpression(key)));
   }
+  return Status::kSuccess;
+}
+
+Status EncodeRowForGroup(TransactionContext* txn, const Schema& input_schema,
+                         Row&& base_row, size_t base_col_count, uint64_t seq,
+                         const OocWindowSink::SpecGroup& group,
+                         ExternalSorter* sorter) {
+  RETURN_IF_FAIL(AppendWindowKeys(txn, input_schema, base_row, base_col_count,
+                                  seq, group));
   return sorter->AddRow(std::move(base_row));
 }
 
@@ -4686,7 +4694,7 @@ Status EvalInMemoryPartitionGroup(TransactionContext* txn,
   std::vector<const WindowFunctionCallExpression*> calls;
   calls.reserve(group.calls.size());
   for (const OocWindowSink::CallSpec& call : group.calls) {
-    calls.push_back(call.expr);
+    calls.push_back(call.expr.get());
   }
   ASSIGN_OR_RETURN(std::vector<std::vector<Value>>, computed_cols,
                    ComputeWindowValues(*txn, input_schema, calls, *part_rows));
@@ -5689,7 +5697,7 @@ void PackRowSliceToDataChunk(const Schema& output_schema, std::span<Row> slice,
 
 }  // namespace
 
-struct OocWindowSink::RowNumberTopKState {
+struct OocWindowSink::RankingTopKState {
   static constexpr uint64_t kDensePartSpan = 4096;
   static constexpr uint32_t kEmptyPart = std::numeric_limits<uint32_t>::max();
 
@@ -5779,13 +5787,12 @@ struct OocWindowSink::RowNumberTopKState {
   };
 
   size_t limit{0};
+  bool with_ties{false};
   size_t input_width{0};
   size_t base_cols{0};
   const SpecGroup* group{nullptr};
   std::optional<slot_t> fast_key0_slot;
   std::vector<SortKeyOrder> order_specs;
-  std::vector<Collation> part_collations;
-  std::vector<uint8_t> part_direct_col;
   bool unpartitioned{false};
   bool single_int_part{false};
   ValueType int_part_type{VT::kNull};
@@ -5823,7 +5830,8 @@ struct OocWindowSink::RowNumberTopKState {
     }
   }
 
-  [[nodiscard]] bool EntryPrecedes(const Entry& a, const Entry& b) const {
+  [[nodiscard]] bool EntryPrecedes(const Entry& a, const Entry& b,
+                                   bool break_ties = true) const {
     if (!order_specs.empty()) {
       size_t start_t = 0;
       if (a.fast_kind != FastKey0Kind::kNone &&
@@ -5869,7 +5877,7 @@ struct OocWindowSink::RowNumberTopKState {
         }
       }
     }
-    return a.seq < b.seq;
+    return break_ties && a.seq < b.seq;
   }
 
   size_t AllocatePartHeap() {
@@ -5929,21 +5937,45 @@ struct OocWindowSink::RowNumberTopKState {
       return EntryPrecedes(a, b);
     };
     const size_t rb = cand->row_bytes;
-    if (ph->rows.size() < limit) {
+    auto& rows = ph->rows;
+    const bool full = rows.size() >= limit;
+    bool keep_boundary = false;
+    bool peer = false;
+    if (full) {
+      if (!with_ties) {
+        if (!entry_less(*cand, rows.front())) return true;
+      } else {
+        // The first K entries form a max heap. The suffix holds every
+        // additional peer of the root. A second copy of the boundary key
+        // in the heap must occur at one of the root's children.
+        if (EntryPrecedes(rows.front(), *cand, false)) return true;
+        peer = !EntryPrecedes(*cand, rows.front(), false);
+        keep_boundary =
+            peer ||
+            (limit > 1 && !EntryPrecedes(rows[1], rows.front(), false)) ||
+            (limit > 2 && !EntryPrecedes(rows[2], rows.front(), false));
+      }
+    }
+    if (!full || keep_boundary) {
       if (WillAddExceed(*buffered_bytes, rb, in_mem_budget) ||
           (cache->has_value() && !(*cache)->Reserve(rb))) {
         return false;
       }
       *buffered_bytes += rb;
-      ph->rows.push_back(std::move(*cand));
-      std::push_heap(ph->rows.begin(), ph->rows.end(), entry_less);
+      rows.push_back(std::move(*cand));
+      if (!full) {
+        std::push_heap(rows.begin(), rows.end(), entry_less);
+      } else if (!peer) {
+        auto end = rows.begin() + limit;
+        std::pop_heap(rows.begin(), end, entry_less);
+        std::swap(rows[limit - 1], rows.back());
+        std::push_heap(rows.begin(), end, entry_less);
+      }
       ++peak_kept_rows;
       return true;
     }
-    if (!EntryPrecedes(*cand, ph->rows.front())) {
-      return true;
-    }
-    const size_t old_rb = ph->rows.front().row_bytes;
+    size_t old_rb = rows.front().row_bytes;
+    for (size_t i = limit; i < rows.size(); ++i) old_rb += rows[i].row_bytes;
     if (rb > old_rb) {
       const size_t delta = rb - old_rb;
       if (WillAddExceed(*buffered_bytes, delta, in_mem_budget) ||
@@ -5958,9 +5990,13 @@ struct OocWindowSink::RowNumberTopKState {
         (*cache)->Release(delta);
       }
     }
-    std::pop_heap(ph->rows.begin(), ph->rows.end(), entry_less);
-    ph->rows.back() = std::move(*cand);
-    std::push_heap(ph->rows.begin(), ph->rows.end(), entry_less);
+    if (rows.size() > limit) {
+      rows.resize(limit);
+      if (rows.capacity() / 2 > limit) rows.shrink_to_fit();
+    }
+    std::pop_heap(rows.begin(), rows.end(), entry_less);
+    rows.back() = std::move(*cand);
+    std::push_heap(rows.begin(), rows.end(), entry_less);
     return true;
   }
 
@@ -6039,9 +6075,8 @@ struct OocWindowSink::RowNumberTopKState {
       DemoteSingleIntToGeneric();
     }
     for (size_t i = 0; i < group->partition_by.size(); ++i) {
-      part_key_scratch[i] =
-          relational_detail::CanonicalDistinctValue(ApplyKeyCollation(
-              KeyAt(row, group->partition_slots[i]), part_collations[i]));
+      part_key_scratch[i] = relational_detail::CanonicalDistinctValue(
+          KeyAt(row, group->partition_slots[i]));
     }
     return LookupOrCreateGenericPart();
   }
@@ -6080,7 +6115,7 @@ struct OocWindowSink::RowNumberTopKState {
   }
 };
 
-struct OocWindowSink::RowNumberTopKWorker {
+struct OocWindowSink::RankingTopKWorker {
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
   size_t budget_bytes{0};
   size_t in_mem_budget{0};
@@ -6090,7 +6125,7 @@ struct OocWindowSink::RowNumberTopKWorker {
   size_t buffered_bytes{0};
   bool ooc_mode{false};
   bool spilled{false};
-  std::unique_ptr<RowNumberTopKState> topk_state;
+  std::unique_ptr<RankingTopKState> topk_state;
   std::unique_ptr<ExternalSorter> stage0_sorter;
 };
 
@@ -6109,19 +6144,24 @@ OocWindowSink::OocWindowSink(Schema input_schema, Schema output_schema,
 
 OocWindowSink::~OocWindowSink() = default;
 
-bool OocWindowSink::TryEnableRowNumberLimit(size_t win_idx, size_t limit) {
-  if (win_idx >= outputs_.size() || outputs_.empty()) {
+bool HighRankingLimit::Supports(std::span<const NamedExpression> outputs,
+                                size_t win_idx) {
+  if (win_idx >= outputs.size() || outputs.empty()) {
     return false;
   }
   std::string expected_key;
-  for (size_t i = 0; i < outputs_.size(); ++i) {
-    const Expression& expr = outputs_[i].expression;
+  std::string_view function;
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    const Expression& expr = outputs[i].expression;
     if (!expr || expr->Type() != TypeTag::kWindowFunctionExp) {
       return false;
     }
     const auto& call = expr->AsWindowFunctionCallExpression();
-    if (call.function != "ROW_NUMBER" || call.where_filter != nullptr ||
-        call.distinct || call.ignore_nulls) {
+    if (i == 0) function = call.function;
+    if ((function != "ROW_NUMBER" && function != "RANK") ||
+        call.function != function ||
+        (function == "RANK" && call.order_by.empty()) ||
+        call.where_filter != nullptr || call.distinct || call.ignore_nulls) {
       return false;
     }
     const std::string key =
@@ -6132,9 +6172,13 @@ bool OocWindowSink::TryEnableRowNumberLimit(size_t win_idx, size_t limit) {
       return false;
     }
   }
-  row_number_limit_ = row_number_limit_.has_value()
-                          ? std::min(*row_number_limit_, limit)
-                          : limit;
+  return true;
+}
+
+bool OocWindowSink::TryEnableRankingLimit(size_t win_idx, size_t limit) {
+  if (!HighRankingLimit::Supports(outputs_, win_idx)) return false;
+  ranking_limit_ =
+      ranking_limit_.has_value() ? std::min(*ranking_limit_, limit) : limit;
   return true;
 }
 
@@ -6152,6 +6196,7 @@ Status OocWindowSink::BuildGroups() {
     const WindowFunctionCallExpression& call =
         item.expression->AsWindowFunctionCallExpression();
     RETURN_IF_FAIL(relational_detail::ValidateWindowFunctionCall(call));
+    CallSpec spec{.output_idx = i, .expr = {item.expression, &call}};
     const std::string group_key =
         WindowOrderTermsKey(call.partition_by, call.order_by);
     auto it = std::find(group_keys.begin(), group_keys.end(), group_key);
@@ -6189,18 +6234,18 @@ Status OocWindowSink::BuildGroups() {
       for (const auto& term : grp.order_by) {
         RETURN_IF_FAIL(bind_key(term.expression, grp.order_slots));
       }
-      grp.calls.push_back(CallSpec{.output_idx = i, .expr = &call});
+      grp.calls.push_back(std::move(spec));
       groups_.push_back(std::move(grp));
     } else {
       const size_t gidx = static_cast<size_t>(it - group_keys.begin());
-      groups_[gidx].calls.push_back(CallSpec{.output_idx = i, .expr = &call});
+      groups_[gidx].calls.push_back(std::move(spec));
     }
   }
   return Status::kSuccess;
 }
 
 bool OocWindowSink::SupportsParallelConsume() const noexcept {
-  if (!row_number_limit_.has_value() || preserve_input_order_) {
+  if (!ranking_limit_.has_value() || preserve_input_order_) {
     return false;
   }
   for (const NamedExpression& item : outputs_) {
@@ -6252,12 +6297,13 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
     }
   }
   partition_stream_mode_ = input_partition_ordered_ && all_share_partition &&
-                           !row_number_limit_.has_value();
-  row_number_topk_active_ = false;
+                           !ranking_limit_.has_value();
+  ranking_topk_active_ = false;
   topk_state_.reset();
-  auto make_topk_state = [&]() -> std::unique_ptr<RowNumberTopKState> {
-    auto st = std::make_unique<RowNumberTopKState>();
-    st->limit = *row_number_limit_;
+  auto make_topk_state = [&]() -> std::unique_ptr<RankingTopKState> {
+    auto st = std::make_unique<RankingTopKState>();
+    st->limit = *ranking_limit_;
+    st->with_ties = groups_[0].calls.front().expr->function == "RANK";
     st->input_width = input_schema_.ColumnCount();
     st->base_cols = st->input_width + outputs_.size();
     st->group = groups_.data();
@@ -6272,61 +6318,41 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
         st->order_specs[0].KeyCollation() == Collation::kNone) {
       st->fast_key0_slot = groups_[0].order_slots[0];
     }
-    st->part_collations.reserve(groups_[0].partition_by.size());
-    st->part_direct_col.reserve(groups_[0].partition_by.size());
-    for (size_t i = 0; i < groups_[0].partition_by.size(); ++i) {
-      st->part_collations.push_back(
-          CollationOfExpression(groups_[0].partition_by[i]));
-      st->part_direct_col.push_back(
-          groups_[0].partition_slots[i] < st->input_width ? 1U : 0U);
-    }
     st->part_key_scratch.resize(groups_[0].partition_by.size());
     st->unpartitioned = groups_[0].partition_by.empty();
     st->single_int_part = !st->unpartitioned &&
                           groups_[0].partition_by.size() == 1 &&
-                          st->part_direct_col[0] != 0 &&
-                          st->part_collations[0] == Collation::kNone;
+                          groups_[0].partition_slots[0] < st->input_width;
     return st;
   };
-  if (row_number_limit_.has_value() && groups_.size() == 1 &&
-      !outputs_.empty()) {
-    bool all_row_number = true;
-    for (const CallSpec& cs : groups_[0].calls) {
-      if (cs.expr == nullptr || cs.expr->function != "ROW_NUMBER" ||
-          cs.expr->where_filter != nullptr || cs.expr->distinct ||
-          cs.expr->ignore_nulls) {
-        all_row_number = false;
-        break;
+  if (ranking_limit_.has_value() && groups_.size() == 1 && !outputs_.empty()) {
+    // TryEnableRankingLimit validated every output and the shared ordering.
+    ranking_topk_active_ = true;
+    if (worker_count_ > 1 && SupportsParallelConsume()) {
+      parallel_topk_mode_ = true;
+      const size_t per_worker_budget =
+          budget_bytes_ > 0 ? std::max<size_t>(size_t{16} << 10,
+                                               budget_bytes_ / worker_count_)
+                            : 0;
+      const size_t per_worker_in_mem =
+          per_worker_budget > 0
+              ? std::max<size_t>(per_worker_budget / 2, size_t{8} << 10)
+              : 0;
+      const size_t per_worker_refill =
+          ComputeOocGrantRefillBytes(per_worker_budget, size_t{16} << 10);
+      topk_workers_.resize(worker_count_);
+      for (size_t wi = 0; wi < worker_count_; ++wi) {
+        auto w = std::make_unique<RankingTopKWorker>();
+        w->budget_bytes = per_worker_budget;
+        w->in_mem_budget = per_worker_in_mem;
+        w->next_seq = wi;
+        w->seq_step = worker_count_;
+        w->topk_state = make_topk_state();
+        w->grant_cache.emplace(&ctx->grant, per_worker_refill);
+        topk_workers_[wi] = std::move(w);
       }
-    }
-    if (all_row_number) {
-      row_number_topk_active_ = true;
-      if (worker_count_ > 1 && SupportsParallelConsume()) {
-        parallel_topk_mode_ = true;
-        const size_t per_worker_budget =
-            budget_bytes_ > 0 ? std::max<size_t>(size_t{16} << 10,
-                                                 budget_bytes_ / worker_count_)
-                              : 0;
-        const size_t per_worker_in_mem =
-            per_worker_budget > 0
-                ? std::max<size_t>(per_worker_budget / 2, size_t{8} << 10)
-                : 0;
-        const size_t per_worker_refill =
-            ComputeOocGrantRefillBytes(per_worker_budget, size_t{16} << 10);
-        topk_workers_.resize(worker_count_);
-        for (size_t wi = 0; wi < worker_count_; ++wi) {
-          auto w = std::make_unique<RowNumberTopKWorker>();
-          w->budget_bytes = per_worker_budget;
-          w->in_mem_budget = per_worker_in_mem;
-          w->next_seq = wi;
-          w->seq_step = worker_count_;
-          w->topk_state = make_topk_state();
-          w->grant_cache.emplace(&ctx->grant, per_worker_refill);
-          topk_workers_[wi] = std::move(w);
-        }
-      } else {
-        topk_state_ = make_topk_state();
-      }
+    } else {
+      topk_state_ = make_topk_state();
     }
   }
   ooc_mode_ = false;
@@ -6335,7 +6361,7 @@ Status OocWindowSink::Init(PipelineContext* ctx, size_t worker_count) {
   buffered_bytes_ = 0;
   in_mem_tuples_.reset();
   in_mem_rows_.clear();
-  if (!partition_stream_mode_ && !row_number_topk_active_ &&
+  if (!partition_stream_mode_ && !ranking_topk_active_ &&
       ooc::TupleRowLayout::CanRepresent(input_schema_)) {
     ooc::TupleRowLayout layout;
     if (layout.Initialize(input_schema_)) {
@@ -6571,13 +6597,13 @@ Status OocWindowSink::TransitionTopKToOoc(PipelineContext* ctx) {
       ctx, input_schema_, outputs_.size(), groups_[0], budget_bytes_,
       &topk_state_, &stage0_sorter_, &buffered_bytes_, &grant_cache_,
       &ooc_mode_, nullptr, nullptr));
-  row_number_topk_active_ = false;
+  ranking_topk_active_ = false;
   return Status::kSuccess;
 }
 
 Status OocWindowSink::TransitionTopKWorkerToOoc(
     PipelineContext* ctx, const Schema& input_schema, size_t num_outputs,
-    const SpecGroup& group, RowNumberTopKWorker* w,
+    const SpecGroup& group, RankingTopKWorker* w,
     const std::shared_ptr<std::atomic<bool>>& runtime_spilled) {
   return DrainTopKStateToSorter(
       ctx, input_schema, num_outputs, group, w->budget_bytes, &w->topk_state,
@@ -6585,10 +6611,10 @@ Status OocWindowSink::TransitionTopKWorkerToOoc(
       &w->spilled, runtime_spilled.get());
 }
 
-Status OocWindowSink::ConsumeRowNumberTopKState(
+Status OocWindowSink::ConsumeRankingTopKState(
     PipelineContext* ctx, const Schema& input_schema, size_t num_outputs,
     const SpecGroup& grp, const DataChunk& input, bool always_spill,
-    RowNumberTopKState* st, uint64_t* next_seq, uint64_t seq_step,
+    RankingTopKState* st, uint64_t* next_seq, uint64_t seq_step,
     size_t* buffered_bytes, size_t in_mem_budget,
     std::optional<QueryMemoryGrant::LocalBatchCache>* grant_cache,
     const std::function<Status()>& transition_to_ooc,
@@ -6658,7 +6684,7 @@ Status OocWindowSink::ConsumeRowNumberTopKState(
 
   auto compare_col_cell_to_entry =
       [&](const ColumnVector& col, size_t phys_r, size_t t_idx,
-          const RowNumberTopKState::Entry& rhs_entry) -> int {
+          const RankingTopKState::Entry& rhs_entry) -> int {
     const SortKeyOrder& ord = st->order_specs[t_idx];
     const bool lhs_null = (col.Type() == VT::kNull) || col.IsNull(phys_r);
     auto cmp_i64 = [&](int64_t lv, int64_t rv) -> int {
@@ -6679,20 +6705,20 @@ Status OocWindowSink::ConsumeRowNumberTopKState(
       return (lhs_null == ord.NullsFirst()) ? -1 : 1;
     };
     if (t_idx == 0 &&
-        rhs_entry.fast_kind != RowNumberTopKState::FastKey0Kind::kNone) {
+        rhs_entry.fast_kind != RankingTopKState::FastKey0Kind::kNone) {
       const bool rhs_null =
-          rhs_entry.fast_kind == RowNumberTopKState::FastKey0Kind::kNull;
+          rhs_entry.fast_kind == RankingTopKState::FastKey0Kind::kNull;
       if (lhs_null || rhs_null) {
         return cmp_null(rhs_null);
       }
       if ((col.Type() == VT::kInt64 && !col.IsUnsigned() &&
-           rhs_entry.fast_kind == RowNumberTopKState::FastKey0Kind::kInt64) ||
+           rhs_entry.fast_kind == RankingTopKState::FastKey0Kind::kInt64) ||
           (col.Type() == VT::kDate &&
-           rhs_entry.fast_kind == RowNumberTopKState::FastKey0Kind::kDate)) {
+           rhs_entry.fast_kind == RankingTopKState::FastKey0Kind::kDate)) {
         return cmp_i64(col.IntegerData()[phys_r], rhs_entry.fast_i64);
       }
       if (col.Type() == VT::kDouble &&
-          rhs_entry.fast_kind == RowNumberTopKState::FastKey0Kind::kDouble) {
+          rhs_entry.fast_kind == RankingTopKState::FastKey0Kind::kDouble) {
         return cmp_f64(col.DoubleData()[phys_r], rhs_entry.fast_f64);
       }
     }
@@ -6722,7 +6748,7 @@ Status OocWindowSink::ConsumeRowNumberTopKState(
     const uint64_t seq = *next_seq;
     *next_seq += seq_step;
 
-    RowNumberTopKState::PartHeap* ph = nullptr;
+    RankingTopKState::PartHeap* ph = nullptr;
     if (st->unpartitioned) {
       ph = &st->global_heap;
     } else if (st->single_int_part && fast_part_col != nullptr) {
@@ -6735,53 +6761,36 @@ Status OocWindowSink::ConsumeRowNumberTopKState(
         ph = st->LookupOrCreateIntPart(fast_part_col->IntegerData()[phys_r],
                                        allow_dense_part);
       }
-    } else {
-      std::optional<Row> eval_row_cache;
-      for (size_t i = 0; i < grp.partition_by.size(); ++i) {
-        Value pv;
-        if (st->part_direct_col[i] != 0 &&
-            grp.partition_slots[i] < input.ColumnCount()) {
-          pv = input.ColumnAt(grp.partition_slots[i]).ValueAt(phys_r);
-        } else {
-          if (!eval_row_cache.has_value()) {
-            eval_row_cache = input.RowAt(r);
-          }
-          ASSIGN_OR_RETURN(Value, ev,
-                           EvalWindowExpr(grp.partition_by[i], *eval_row_cache,
-                                          input_schema, ctx->txn));
-          pv = std::move(ev);
-        }
+    } else if (chunk_fast_order_compare) {
+      // Direct slots can reject rows before copying the payload. Computed
+      // keys are evaluated once below and reused for merging and spilling.
+      for (size_t i = 0; i < grp.partition_slots.size(); ++i) {
         st->part_key_scratch[i] = relational_detail::CanonicalDistinctValue(
-            ApplyKeyCollation(pv, st->part_collations[i]));
+            input.ColumnAt(grp.partition_slots[i]).ValueAt(phys_r));
       }
       ph = st->LookupOrCreateGenericPart();
     }
 
-    if (chunk_fast_order_compare && ph->rows.size() == st->limit) {
-      const RowNumberTopKState::Entry& worst = ph->rows.front();
-      bool beats = false;
+    if (chunk_fast_order_compare && ph->rows.size() >= st->limit) {
+      const RankingTopKState::Entry& worst = ph->rows.front();
+      bool keep = st->with_ties;
       for (size_t t = 0; t < grp.order_slots.size(); ++t) {
         const int c = compare_col_cell_to_entry(
             input.ColumnAt(grp.order_slots[t]), phys_r, t, worst);
         if (c != 0) {
-          beats = (c < 0);
+          keep = (c < 0);
           break;
         }
       }
-      if (!beats) {
+      if (!keep) {
         continue;
       }
     }
 
     Row full_row = input.RowAt(r);
-    full_row.values_.resize(st->base_cols);
-    full_row.values_.emplace_back(static_cast<int64_t>(seq));
-    for (const Expression& key : grp.computed_keys) {
-      ASSIGN_OR_RETURN(Value, value,
-                       EvalWindowExpr(key, full_row, input_schema, ctx->txn));
-      full_row.values_.push_back(
-          ApplyKeyCollation(value, CollationOfExpression(key)));
-    }
+    RETURN_IF_FAIL(AppendWindowKeys(ctx->txn, input_schema, full_row,
+                                    st->base_cols, seq, grp));
+    if (!ph) ph = st->ResolvePartForRow(full_row, allow_dense_part);
     for (size_t t = 0; t < st->order_specs.size(); ++t) {
       RETURN_IF_FAIL(
           st->order_specs[t].Observe(KeyAt(full_row, grp.order_slots[t])));
@@ -6790,8 +6799,9 @@ Status OocWindowSink::ConsumeRowNumberTopKState(
       continue;
     }
 
-    const size_t rb = EstimateRowMemoryBytes(full_row);
-    RowNumberTopKState::Entry cand{
+    const size_t rb = EstimateRowMemoryBytes(full_row) +
+                      sizeof(RankingTopKState::Entry) - sizeof(Row);
+    RankingTopKState::Entry cand{
         .full_row = std::move(full_row), .seq = seq, .row_bytes = rb};
     st->StampFastKey0(&cand);
 
@@ -6808,10 +6818,10 @@ Status OocWindowSink::ConsumeRowNumberTopKState(
   return Status::kSuccess;
 }
 
-Status OocWindowSink::ConsumeRowNumberTopK(PipelineContext* ctx,
-                                           const DataChunk& input,
-                                           bool always_spill) {
-  return ConsumeRowNumberTopKState(
+Status OocWindowSink::ConsumeRankingTopK(PipelineContext* ctx,
+                                         const DataChunk& input,
+                                         bool always_spill) {
+  return ConsumeRankingTopKState(
       ctx, input_schema_, outputs_.size(), groups_[0], input, always_spill,
       topk_state_.get(), &next_seq_, /*seq_step=*/1, &buffered_bytes_,
       in_mem_budget_, &grant_cache_,
@@ -6819,11 +6829,11 @@ Status OocWindowSink::ConsumeRowNumberTopK(PipelineContext* ctx,
       [this]() { return stage0_sorter_.get(); }, runtime_spilled_, nullptr);
 }
 
-StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRowNumberTopK(
+StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRankingTopK(
     PipelineContext* ctx) {
   auto make_empty_output = [&]() -> std::shared_ptr<PipelineSource> {
     topk_state_.reset();
-    row_number_topk_active_ = false;
+    ranking_topk_active_ = false;
     buffered_bytes_ = 0;
     if (grant_cache_.has_value()) {
       grant_cache_->ReleaseAll();
@@ -6832,13 +6842,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRowNumberTopK(
         std::vector<DataChunk>{}, "WindowOutput", std::move(consumer_guard_),
         std::move(grant_cache_));
   };
-  RowNumberTopKState* st = topk_state_.get();
+  RankingTopKState* st = topk_state_.get();
   if (st == nullptr || st->limit == 0) {
     return make_empty_output();
   }
 
-  auto entry_less = [st](const RowNumberTopKState::Entry& a,
-                         const RowNumberTopKState::Entry& b) {
+  auto entry_less = [st](const RankingTopKState::Entry& a,
+                         const RankingTopKState::Entry& b) {
     return st->EntryPrecedes(a, b);
   };
   size_t total_rows = 0;
@@ -6902,14 +6912,22 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRowNumberTopK(
     }
   };
 
-  auto emit_part = [&](RowNumberTopKState::PartHeap& ph) -> Status {
+  auto emit_part = [&](RankingTopKState::PartHeap& ph) -> Status {
     if (ph.rows.empty()) {
       return Status::kSuccess;
     }
     RETURN_IF_FAIL(ctx->CheckCancelled());
-    std::sort(ph.rows.begin(), ph.rows.end(), entry_less);
+    // Every entry beyond the heap is tied with its last sorted entry.
+    const size_t prefix = std::min(ph.rows.size(), st->limit);
+    std::sort(ph.rows.begin(), ph.rows.begin() + prefix, entry_less);
+    size_t rank = 1;
     for (size_t i = 0; i < ph.rows.size(); ++i) {
-      const Value rn(static_cast<int64_t>(i + 1));
+      if ((i & 1023U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
+      const Value rn(static_cast<int64_t>(rank));
+      if (!st->with_ties ||
+          (i + 1 < prefix &&
+           st->EntryPrecedes(ph.rows[i], ph.rows[i + 1], false)))
+        rank = i + 2;
       for (const CallSpec& cs : st->group->calls) {
         ph.rows[i].full_row.values_[st->input_width + cs.output_idx] = rn;
       }
@@ -6921,7 +6939,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRowNumberTopK(
         emit_direct_row(std::move(trimmed));
       }
     }
-    std::vector<RowNumberTopKState::Entry>().swap(ph.rows);
+    std::vector<RankingTopKState::Entry>().swap(ph.rows);
     return Status::kSuccess;
   };
 
@@ -6949,7 +6967,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::FinalizeRowNumberTopK(
     }
   }
   topk_state_.reset();
-  row_number_topk_active_ = false;
+  ranking_topk_active_ = false;
   buffered_bytes_ = 0;
   if (emit_chunks) {
     flush_chunk_buf();
@@ -7004,10 +7022,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     auto col =
         std::make_shared<ooc::TupleDataCollection>(std::move(*in_mem_tuples_));
     in_mem_tuples_.reset();
-    grant_cache_.reset();
-    consumer_guard_.reset();
     *handled = true;
-    return std::make_shared<TupleCollectionSource>(std::move(col), "Window");
+    return std::make_shared<TupleCollectionSource>(std::move(col), "Window",
+                                                   std::move(consumer_guard_),
+                                                   std::move(grant_cache_));
   }
   if (groups_.size() != 1 ||
       output_schema_.ColumnCount() !=
@@ -7232,6 +7250,19 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
       !key_specs.empty() ? ooc::ComputeNormalizedKeyWidth(in_layout, key_specs)
                          : 0;
 
+  // Hold the index, normalized keys, radix workspace and result vectors
+  // only while computing. The output collection owns a separate charge.
+  const size_t per_row = sizeof(const uint8_t*) + full_key_width +
+                         2 * sizeof(uint32_t) +
+                         calls.size() * (sizeof(int64_t) + sizeof(uint8_t));
+  if (n > UINT32_MAX || n > SIZE_MAX / per_row || !ctx)
+    return std::shared_ptr<PipelineSource>{};
+  const size_t scratch_bytes = n * per_row;
+  QueryMemoryGrant::LocalBatchCache scratch(&ctx->grant, 0);
+  if (WillAddExceed(buffered_bytes_, scratch_bytes, budget_bytes_) ||
+      !scratch.Reserve(scratch_bytes))
+    return std::shared_ptr<PipelineSource>{};
+
   std::vector<const uint8_t*> row_ptrs;
   in_mem_tuples_->BuildRowIndex(&row_ptrs);
   std::vector<uint8_t> norm_keys;
@@ -7325,7 +7356,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                 StringSlice sl;
                 std::memcpy(&sl, rp + in_layout.OffsetAt(col_idx),
                             sizeof(StringSlice));
-                if (sl.View().size() > 12) {
+                if (sl.View().size() > 12 ||
+                    sl.View().find('\0') != std::string_view::npos) {
                   needs_exact_sort = true;
                   break;
                 }
@@ -7432,7 +7464,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     for (size_t ci = 0; ci < calls.size(); ++ci) {
       const TupleWinCall& call = calls[ci];
       OutBuffer& ob = out_bufs[ci];
-      const size_t col_off = in_layout.OffsetAt(call.arg_col);
+      // Argument-free calls can operate on a zero-column input.
+      const size_t col_off = call.arg_col < in_layout.ColumnCount()
+                                 ? in_layout.OffsetAt(call.arg_col)
+                                 : 0;
       auto read_int = [&](size_t pos, int64_t* v) noexcept -> bool {
         const uint8_t* rp = row_ptrs[order[pos]];
         if (ooc::TupleRowLayout::IsNullBit(rp, call.arg_col)) {
@@ -7452,8 +7487,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
 
       if (call.kind == TupleWinKind::kRowNumber) {
         for (size_t i = p_start; i < p_end; ++i) {
-          ob.ints[i] = static_cast<int64_t>(i - p_start + 1);
-          ob.nulls[i] = 0;
+          ob.ints[order[i]] = static_cast<int64_t>(i - p_start + 1);
+          ob.nulls[order[i]] = 0;
         }
         continue;
       }
@@ -7471,8 +7506,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                                        ? static_cast<int64_t>(pos - p_start + 1)
                                        : dense;
           for (size_t j = pos; j < peer_end; ++j) {
-            ob.ints[j] = rank_val;
-            ob.nulls[j] = 0;
+            ob.ints[order[j]] = rank_val;
+            ob.nulls[order[j]] = 0;
           }
           pos = peer_end;
         }
@@ -7573,8 +7608,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
           case TupleWinKind::kCountStar:
           case TupleWinKind::kCountCol:
             for (size_t j = lo; j < hi; ++j) {
-              ob.ints[j] = cnt;
-              ob.nulls[j] = 0;
+              ob.ints[order[j]] = cnt;
+              ob.nulls[order[j]] = 0;
             }
             return true;
           case TupleWinKind::kSumInt:
@@ -7586,8 +7621,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               return false;
             }
             for (size_t j = lo; j < hi; ++j) {
-              ob.ints[j] = static_cast<int64_t>(sum_i);
-              ob.nulls[j] = 0;
+              ob.ints[order[j]] = static_cast<int64_t>(sum_i);
+              ob.nulls[order[j]] = 0;
             }
             return true;
           case TupleWinKind::kSumDouble:
@@ -7595,8 +7630,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               return true;
             }
             for (size_t j = lo; j < hi; ++j) {
-              ob.dbls[j] = sum_d.Round();
-              ob.nulls[j] = 0;
+              ob.dbls[order[j]] = sum_d.Round();
+              ob.nulls[order[j]] = 0;
             }
             return true;
           case TupleWinKind::kAvgInt:
@@ -7604,9 +7639,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               return true;
             }
             for (size_t j = lo; j < hi; ++j) {
-              ob.dbls[j] =
+              ob.dbls[order[j]] =
                   static_cast<double>(sum_i) / static_cast<double>(cnt);
-              ob.nulls[j] = 0;
+              ob.nulls[order[j]] = 0;
             }
             return true;
           case TupleWinKind::kAvgDouble:
@@ -7614,8 +7649,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               return true;
             }
             for (size_t j = lo; j < hi; ++j) {
-              ob.dbls[j] = sum_d.Round() / static_cast<double>(cnt);
-              ob.nulls[j] = 0;
+              ob.dbls[order[j]] = sum_d.Round() / static_cast<double>(cnt);
+              ob.nulls[order[j]] = 0;
             }
             return true;
           case TupleWinKind::kMinInt:
@@ -7624,8 +7659,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               return true;
             }
             for (size_t j = lo; j < hi; ++j) {
-              ob.ints[j] = ext_i;
-              ob.nulls[j] = 0;
+              ob.ints[order[j]] = ext_i;
+              ob.nulls[order[j]] = 0;
             }
             return true;
           case TupleWinKind::kMinDouble:
@@ -7634,8 +7669,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               return true;
             }
             for (size_t j = lo; j < hi; ++j) {
-              ob.dbls[j] = ext_d;
-              ob.nulls[j] = 0;
+              ob.dbls[order[j]] = ext_d;
+              ob.nulls[order[j]] = 0;
             }
             return true;
           default:
@@ -7686,25 +7721,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     return std::shared_ptr<PipelineSource>{};
   }
   auto out_col = std::make_shared<ooc::TupleDataCollection>(out_layout);
-  std::vector<uint32_t> inv_order;
-  if (preserve_input_order_) {
-    inv_order.resize(n);
-    for (size_t pos = 0; pos < n; ++pos) {
-      inv_order[order[pos]] = static_cast<uint32_t>(pos);
-    }
-  }
-  std::vector<const uint8_t*> batch_ptrs;
-  batch_ptrs.reserve(kDefaultVectorSize);
+  // Buffered windows retain their input order, including under LIMIT.
+  QueryMemoryGrant::LocalBatchCache output_charge(&ctx->grant, 0);
   DataChunk chunk;
   for (size_t base = 0; base < n; base += kDefaultVectorSize) {
+    RETURN_IF_FAIL(ctx->CheckCancelled());
     const size_t take = std::min(kDefaultVectorSize, n - base);
-    batch_ptrs.resize(take);
-    for (size_t i = 0; i < take; ++i) {
-      const size_t orig_idx =
-          preserve_input_order_ ? (base + i) : order[base + i];
-      batch_ptrs[i] = row_ptrs[orig_idx];
-    }
-    in_mem_tuples_->GatherRowsToChunk(batch_ptrs, &chunk);
+    in_mem_tuples_->GatherRowsToChunk(std::span(row_ptrs).subspan(base, take),
+                                      &chunk);
     std::vector<ColumnVector> all_cols;
     all_cols.reserve(input_schema_.ColumnCount() + calls.size());
     for (size_t c = 0; c < chunk.ColumnCount(); ++c) {
@@ -7714,40 +7738,22 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
       const OutBuffer& ob = out_bufs[ci];
       ColumnVector wcol(calls[ci].out_type, /*is_unsigned=*/false);
       wcol.Reserve(take);
-      if (preserve_input_order_) {
-        std::vector<uint8_t> bnulls(take);
-        if (ob.is_double) {
-          std::vector<double> bdbls(take);
-          for (size_t i = 0; i < take; ++i) {
-            const size_t spos = inv_order[base + i];
-            bdbls[i] = ob.dbls[spos];
-            bnulls[i] = ob.nulls[spos];
-          }
-          wcol.AppendDoubleBatch(bdbls.data(), bnulls.data(), take);
-        } else {
-          std::vector<int64_t> bints(take);
-          for (size_t i = 0; i < take; ++i) {
-            const size_t spos = inv_order[base + i];
-            bints[i] = ob.ints[spos];
-            bnulls[i] = ob.nulls[spos];
-          }
-          wcol.AppendIntBatch(calls[ci].out_type, false, bints.data(),
-                              bnulls.data(), take);
-        }
+      if (ob.is_double) {
+        wcol.AppendDoubleBatch(ob.dbls.data() + base, ob.nulls.data() + base,
+                               take);
       } else {
-        if (ob.is_double) {
-          wcol.AppendDoubleBatch(ob.dbls.data() + base, ob.nulls.data() + base,
-                                 take);
-        } else {
-          wcol.AppendIntBatch(calls[ci].out_type, false, ob.ints.data() + base,
-                              ob.nulls.data() + base, take);
-        }
+        wcol.AppendIntBatch(calls[ci].out_type, false, ob.ints.data() + base,
+                            ob.nulls.data() + base, take);
       }
       all_cols.push_back(std::move(wcol));
     }
     chunk.AdoptColumns(std::move(all_cols), take, /*pos_source=*/nullptr,
                        /*populate_zone_maps=*/false);
-    if (!out_col->AppendChunk(chunk)) {
+    const auto bytes = out_col->AppendAllocationBytes(chunk);
+    if (WillAddExceed(SaturatingAddSize(buffered_bytes_ + scratch_bytes,
+                                        out_col->MemoryBytes()),
+                      bytes, budget_bytes_) ||
+        !output_charge.Reserve(bytes) || !out_col->AppendChunk(chunk)) {
       return std::shared_ptr<PipelineSource>{};
     }
   }
@@ -7756,9 +7762,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   runtime_partitions_->store(part_count, std::memory_order_relaxed);
   in_mem_tuples_.reset();
   grant_cache_.reset();
-  consumer_guard_.reset();
   *handled = true;
-  return std::make_shared<TupleCollectionSource>(std::move(out_col), "Window");
+  return std::make_shared<TupleCollectionSource>(std::move(out_col), "Window",
+                                                 std::move(consumer_guard_),
+                                                 std::move(output_charge));
 }
 
 Status OocWindowSink::TransitionToOoc(PipelineContext* ctx) {
@@ -7800,7 +7807,7 @@ Status OocWindowSink::TransitionToOoc(PipelineContext* ctx) {
 
 Status OocWindowSink::OnSpillRequested(PipelineContext* ctx, size_t worker_id) {
   if (parallel_topk_mode_ && worker_id < topk_workers_.size()) {
-    RowNumberTopKWorker* w = topk_workers_[worker_id].get();
+    RankingTopKWorker* w = topk_workers_[worker_id].get();
     if (w != nullptr) {
       if (!w->ooc_mode && w->topk_state != nullptr) {
         RETURN_IF_FAIL(TransitionTopKWorkerToOoc(ctx, input_schema_,
@@ -7896,7 +7903,7 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
     }
   }
 
-  auto drain_worker_into_sorter = [&](RowNumberTopKWorker* w,
+  auto drain_worker_into_sorter = [&](RankingTopKWorker* w,
                                       ExternalSorter* dst) -> Status {
     if (w == nullptr) {
       return Status::kSuccess;
@@ -7944,7 +7951,7 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
       runtime_spilled_->store(true, std::memory_order_relaxed);
     }
     stage0_sorter_ = std::move(merged_sorter);
-    row_number_topk_active_ = false;
+    ranking_topk_active_ = false;
     topk_state_.reset();
     buffered_bytes_ = 0;
     ooc_mode_ = true;
@@ -7963,7 +7970,7 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
   base.reset();
 
   if (topk_state_ != nullptr) {
-    RowNumberTopKState* st = topk_state_.get();
+    RankingTopKState* st = topk_state_.get();
     const SpecGroup& grp = *st->group;
     const bool allow_dense_part =
         (in_mem_budget_ == 0 || in_mem_budget_ >= (size_t{64} << 10));
@@ -7981,18 +7988,18 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
         w.reset();
         continue;
       }
-      auto merge_part_heap = [&](RowNumberTopKState::PartHeap& src_ph,
+      auto merge_part_heap = [&](RankingTopKState::PartHeap& src_ph,
                                  size_t remaining_start_wi) -> Status {
         for (size_t ei = 0; ei < src_ph.rows.size(); ++ei) {
           if ((ei & 1023U) == 0) {
             RETURN_IF_FAIL(ctx->CheckCancelled());
           }
-          RowNumberTopKState::Entry& cand = src_ph.rows[ei];
+          RankingTopKState::Entry& cand = src_ph.rows[ei];
           for (size_t t = 0; t < st->order_specs.size(); ++t) {
             RETURN_IF_FAIL(st->order_specs[t].Observe(
                 KeyAt(cand.full_row, grp.order_slots[t])));
           }
-          RowNumberTopKState::PartHeap* dst_ph =
+          RankingTopKState::PartHeap* dst_ph =
               st->ResolvePartForRow(cand.full_row, allow_dense_part);
 
           if (!st->TryPushCandidate(dst_ph, &cand, &buffered_bytes_,
@@ -8004,7 +8011,7 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
               RETURN_IF_FAIL(stage0_sorter_->AddRow(
                   std::move(src_ph.rows[r_ei].full_row)));
             }
-            std::vector<RowNumberTopKState::Entry>().swap(src_ph.rows);
+            std::vector<RankingTopKState::Entry>().swap(src_ph.rows);
             for (size_t rem_wi = remaining_start_wi;
                  rem_wi < topk_workers_.size(); ++rem_wi) {
               RETURN_IF_FAIL(drain_worker_into_sorter(
@@ -8019,7 +8026,7 @@ Status OocWindowSink::Combine(PipelineContext* ctx) {
             return Status::kSuccess;
           }
         }
-        std::vector<RowNumberTopKState::Entry>().swap(src_ph.rows);
+        std::vector<RankingTopKState::Entry>().swap(src_ph.rows);
         return Status::kSuccess;
       };
 
@@ -8059,10 +8066,10 @@ Status OocWindowSink::Consume(PipelineContext* ctx, size_t worker_id,
       return StatusError(SC::kInvalidArgument,
                          "window topk worker_id out of range");
     }
-    RowNumberTopKWorker* w = topk_workers_[worker_id].get();
+    RankingTopKWorker* w = topk_workers_[worker_id].get();
     w->input_rows += input.Size();
     if (!w->ooc_mode && w->topk_state != nullptr) {
-      return ConsumeRowNumberTopKState(
+      return ConsumeRankingTopKState(
           ctx, input_schema_, outputs_.size(), groups_[0], input, always_spill,
           w->topk_state.get(), &w->next_seq, w->seq_step, &w->buffered_bytes,
           w->in_mem_budget, &w->grant_cache,
@@ -8082,8 +8089,8 @@ Status OocWindowSink::Consume(PipelineContext* ctx, size_t worker_id,
 
   input_rows_ += input.Size();
 
-  if (!ooc_mode_ && row_number_topk_active_ && topk_state_ != nullptr) {
-    return ConsumeRowNumberTopK(ctx, input, always_spill);
+  if (!ooc_mode_ && ranking_topk_active_ && topk_state_ != nullptr) {
+    return ConsumeRankingTopK(ctx, input, always_spill);
   }
 
   if (partition_stream_mode_) {
@@ -8288,8 +8295,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
 
   // Fast in-memory path when all input stayed well within B_op / 2.
   if (!ooc_mode_) {
-    if (row_number_topk_active_ && topk_state_ != nullptr) {
-      return FinalizeRowNumberTopK(ctx);
+    if (ranking_topk_active_ && topk_state_ != nullptr) {
+      return FinalizeRankingTopK(ctx);
     }
     if (in_mem_tuples_.has_value()) {
       bool handled = false;

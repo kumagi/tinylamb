@@ -37,6 +37,9 @@ struct PipelineLoweringOptions {
   bool keep_plan_explain_text{false};
   // True for EXPLAIN/Dump callers so blocking stages snapshot explain text.
   bool capture_explain{false};
+  // SQL requests sizing after the last estimate-changing rewrite. Direct
+  // callers can still pin the maximum worker count explicitly.
+  static constexpr size_t kAutoDop = 0;
   size_t requested_dop{1};
   HighBinder bind_high{};
   PipelineContext::SubqueryExecuteFn subquery_executor{};

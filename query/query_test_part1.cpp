@@ -17,10 +17,41 @@
 #include <functional>
 
 #include "common/test_util.hpp"
+#include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "query/query_test.hpp"
 #include "query/sql_template.hpp"
 
 namespace tinylamb {
+
+TEST_F(QueryTest, PublishedInputShadowsCachedTableOnlyWithinItsEngine) {
+  {
+    auto ctx = db_->BeginContext();
+    RunSql(ctx, *db_, "CREATE TABLE published_rows (k INT64)");
+    RunSql(ctx, *db_, "INSERT INTO published_rows VALUES (1)");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  auto ctx = db_->BeginReadOnlyContext();
+  const std::string sql = "SELECT k FROM published_rows LIMIT 1";
+  const auto original = RunSql(ctx, *db_, sql);
+  auto state = std::make_shared<OocSharedCteState>(
+      Schema("published_rows", {Column("k", ValueType::kInt64)}));
+  state->chunks.emplace_back().Append(Row({Value(42)}));
+  state->total_rows = 1;
+  SqlEngine engine(*db_);
+
+  EXPECT_EQ(engine.RegisterPrebuiltCte("published_rows", state).GetCode(),
+            StatusCode::kInvalidArgument);
+  state->published.store(true);
+  ASSERT_SUCCESS(engine.RegisterPrebuiltCte("published_rows", state));
+  ASSIGN_OR_ASSERT_FAIL(QueryResult, result, engine.Execute(ctx, sql));
+  const auto actual = result.Collect();
+
+  ASSERT_SUCCESS(result.GetStatus());
+  EXPECT_EQ(actual, std::vector<Row>{Row({Value(42)})});
+  EXPECT_EQ(original, std::vector<Row>{Row({Value(1)})});
+  EXPECT_EQ(RunSql(ctx, *db_, sql), original);
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
 
 // Column DEFAULT clauses: the constant rides the column's reserved
 // Constraint::kDefault slot, the INSERT executor substitutes it for columns

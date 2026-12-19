@@ -7,15 +7,10 @@
 //    `..._anti_join` record the probe side's join-key columns on a derived
 //    probe group (Group::semi_reduction_probe_keys). Purely logical: which
 //    columns may bound the build side, never how the build is shrunk.
-//  * plan/implementation_rules.cpp turns that annotation into the physical
-//    marker ProductPlan::PreferSemiReduction(), but only for a semi/anti
-//    equi-join without a residual whose build side the reduction would
-//    actually shrink.
-//  * executor/relational_factory.cpp passes the marker to the executor.
-//  * executor/hash_join.cpp MaterializeSemiAntiReduced() builds the probe key
-//    domain FIRST, drops build rows outside it, keeps one build row per
-//    distinct key, and falls back to the unrestricted intake (dedup only)
-//    when the domain grows past its cap.
+//  * The optimizer can also request reduction for decorrelated EXISTS
+//    and NOT EXISTS joins with residual predicates.
+//  * The OOC hash join filters the build by the probe key domain. It can
+//    deduplicate by key only when there is no residual to evaluate.
 //
 // The invariant every case below defends: the reduction changes the hash
 // BUILD, never a result. Each executor case therefore runs the identical
@@ -409,10 +404,31 @@ TEST_F(HashSemiReductionSqlTest, NotExistsAndExistsMatchTheSameRows) {
   // NOT EXISTS keeps the NULL-key probe row: it matches nothing, so it is not
   // the "at least one match" case either.
   EXPECT_EQ(Text(rows), (std::vector<std::string>{"90", "99"}));
-  // A CORRELATED EXISTS stays on the relational IR route, which owns its own
-  // anti join; the reduction is a hash-build contract and does not reach there.
-  // The uncorrelated IN / NOT IN forms above do go through the semi/anti hash
-  // join and are covered by the other cases.
+}
+
+TEST_F(HashSemiReductionSqlTest, ResidualNeedsLaterRowsWithTheSameKey) {
+  // For each key build_dup has tags 0, 1, 2. Only the later tags can
+  // witness a match. The domain cap also exercises exact-key fallback.
+  const std::string sub =
+      "EXISTS (SELECT 1 FROM build_dup b WHERE b.k=p.k AND b.tag>=p.k) "
+      "ORDER BY p.v";
+  const std::string outer = "SELECT p.v FROM probe p WHERE ";
+  for (size_t cap : {100U, 1U}) {
+    ScopedDomainCap limit(cap);
+    std::vector<Row> semi, anti;
+
+    ASSERT_SUCCESS(Run(outer + sub, &semi));
+    ASSERT_SUCCESS(Run(outer + "NOT " + sub, &anti));
+    const std::string plan = Explain(outer + "NOT " + sub);
+
+    EXPECT_EQ(Text(semi), (std::vector<std::string>{"10", "11", "20"}));
+    EXPECT_EQ(Text(anti), (std::vector<std::string>{"90", "99"}));
+    EXPECT_NE(plan.find("AntiHashJoin residual:"), std::string::npos) << plan;
+    EXPECT_NE(plan.find(cap == 1 ? "fallback=domain_cap" : "probe_key_domain"),
+              std::string::npos)
+        << plan;
+    EXPECT_NE(plan.find("duplicate_keys_pruned=0"), std::string::npos) << plan;
+  }
 }
 
 TEST_F(HashSemiReductionSqlTest, EmptyInputsKeepTheAntiAndSemiShortcuts) {

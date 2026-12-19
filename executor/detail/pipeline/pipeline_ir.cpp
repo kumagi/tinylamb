@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <mutex>
 #include <sstream>
 
 #include "common/constants.hpp"
@@ -18,6 +19,7 @@
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
 #include "expression/evaluation_context.hpp"
+#include "expression/in_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
@@ -67,7 +69,14 @@ Status PipelineGraph::Activate(
     if (auto found = frame->publications.find(key);
         found != frame->publications.end())
       relation = found->second.lock();
-    if (!relation || !relation->published.load(std::memory_order_acquire))
+    // A concurrent call must never wait on its own worker team. If the
+    // first producer is still running, use the ordinary private state.
+    if (relation && relation->owner &&
+        (!frame->captures.empty() || !frame->deltas.empty() ||
+         relation->schema != state->schema))
+      relation.reset();
+    if (!relation || (!relation->published.load(std::memory_order_acquire) &&
+                      (!relation->owner || relation->claimed.test_and_set())))
       relation = std::make_shared<OocSharedCteState>(state->schema);
     shared.emplace(key, relation);
     auto slot = state_plan->Index(state);
@@ -186,6 +195,12 @@ static Status VisitCallBatches(
   if (!target) return Status::kInvalidArgument;
   auto activation = std::make_shared<PipelineFrame>();
   if (frame) *activation = *frame;
+  if (!call.cacheable) {
+    std::erase_if(activation->publications, [](const auto& item) {
+      auto state = item.second.lock();
+      return state && state->owner;
+    });
+  }
   if (activation->captures.size() != call.capture_base)
     return StatusError(StatusCode::kInvalidArgument, "invalid capture depth");
   for (size_t i = 0; i < call.captures.size(); ++i) {
@@ -466,6 +481,7 @@ struct BatchFrame {
   size_t budget{};
   size_t remaining{};
   bool* retry_pull{};
+  PipelineWeights* weights{};
 
   StatusOr<bool> Begin(uint32_t) {
     if (stop && stop->load(std::memory_order_acquire)) return false;
@@ -490,11 +506,14 @@ struct BatchFrame {
       }
     }
     auto read = [&]() -> StatusOr<bool> {
-      if (parallel) return source->NextBatchParallel(ctx, worker, batch, fetch);
-      if (!source_mu) return source->NextBatch(ctx, batch, fetch);
+      if (weights) weights->size = 0;
+      if (parallel || !source_mu)
+        return source->PullBatch(
+            ctx, parallel ? std::optional{worker} : std::nullopt, batch, fetch,
+            weights);
       std::scoped_lock lock(*source_mu);
       if (stop->load(std::memory_order_acquire)) return false;
-      return source->NextBatch(ctx, batch, fetch);
+      return source->PullBatch(ctx, std::nullopt, batch, fetch, weights);
     };
     auto next = read();
     if (!next.HasValue()) {
@@ -523,7 +542,43 @@ struct BatchFrame {
     }
     return true;
   }
+  Status PublishWeighted() {
+    if (!sink || weights->size != batch->Size() ||
+        weights->size > kDefaultVectorSize)
+      return Status::kInvalidArgument;
+    const auto counts = std::span(weights->values).first(weights->size);
+    ASSIGN_OR_RETURN(bool, consumed,
+                     sink->TryConsumeWeighted(ctx, worker, *batch, counts));
+    if (consumed) return Status::kSuccess;
+    // A runtime type change or a spill can invalidate a binding. Replay
+    // only the untouched batch as bounded selections over the same values.
+    std::array<uint32_t, kDefaultVectorSize> positions, selection;
+    for (size_t i = 0; i < counts.size(); ++i)
+      positions[i] = static_cast<uint32_t>(batch->MapRowIndex(i));
+    size_t used = 0;
+    auto drain = [&]() -> Status {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+      batch->SetSelection(std::span(selection).first(used));
+      used = 0;
+      return sink->Consume(ctx, worker, *batch);
+    };
+    for (size_t i = 0; i < counts.size(); ++i) {
+      for (size_t n = counts[i]; n;) {
+        const size_t take = std::min(n, selection.size() - used);
+        std::fill_n(selection.data() + used, take, positions[i]);
+        n -= take;
+        used += take;
+        if (used == selection.size()) RETURN_IF_FAIL(drain());
+      }
+    }
+    if (used) RETURN_IF_FAIL(drain());
+    return Status::kSuccess;
+  }
   StatusOr<bool> Publish(uint32_t dense) {
+    if (weights && weights->size) {
+      RETURN_IF_FAIL(PublishWeighted());
+      return true;
+    }
     if (batch->Empty()) {
       if (batch->HasSelection()) batch->Reset();
       return false;
@@ -993,8 +1048,16 @@ void PipelineExecutor::ReleaseExecutionState() noexcept {
 
 class PipelineEvaluationContext final : public EvaluationContext {
  public:
-  explicit PipelineEvaluationContext(PipelineContext* ctx) noexcept
-      : ctx_(ctx) {}
+  // Indexed by bound call site, with the lifetime of one parallel stage.
+  // Each worker still uses its local cache after its first lookup.
+  struct SharedScalar {
+    std::once_flag once;
+    std::optional<SubqueryResult> result;
+  };
+
+  explicit PipelineEvaluationContext(PipelineContext* ctx,
+                                     SharedScalar* shared = nullptr) noexcept
+      : ctx_(ctx), shared_(shared) {}
   ~PipelineEvaluationContext() override { FlushHits(); }
 
   void FlushHits() noexcept {
@@ -1026,35 +1089,97 @@ class PipelineEvaluationContext final : public EvaluationContext {
       outer_scope.schema = outer_schema;
       outer_ptr = &outer_scope;
     }
-    std::string cache_key;
-    bool can_cache = false;
-    const auto* call = ctx_->subquery_executor.Lookup(statement);
-    if (call && call->cacheable && call->error.ok()) {
-      const auto make_key = [&]() -> std::optional<std::string> {
-        std::string key;
-        Encoder enc(key);
-        enc << static_cast<uint64_t>(call->root);
-        for (size_t i = 0; i < call->captures.size(); ++i) {
-          if (!outer_row || !outer_schema) return std::nullopt;
-          auto off = call->PhysicalSlot(i, *outer_schema);
-          if (!off || *off >= outer_row->Count()) return std::nullopt;
-          enc << (*outer_row)[*off];
-        }
-        return key;
-      };
-      if (auto k = make_key()) {
-        cache_key = std::move(*k);
-        can_cache = true;
-        if (const auto it = subquery_cache_.find(cache_key);
-            it != subquery_cache_.end()) {
-          ++local_cache_hits_;
-          if (local_cache_hits_ >= 64) {
-            FlushHits();
-          }
-          return it->second;
+    auto cache_key = CacheKey(statement, outer_row, outer_schema);
+    if (cache_key) {
+      if (const auto it = subquery_cache_.find(*cache_key);
+          it != subquery_cache_.end() && it->second.result) {
+        RecordHit();
+        return *it->second.result;
+      }
+    }
+    ASSIGN_OR_RETURN(SubqueryResult, out,
+                     EvaluateCall(statement, outer_ptr, cache_key.has_value()));
+    if (cache_key && subquery_cache_.size() < 4096) {
+      auto [it, inserted] =
+          subquery_cache_.try_emplace(std::move(*cache_key), &ctx_->grant);
+      if (inserted) {
+        auto& entry = it->second;
+        if (out.values.size() <= 16384) {
+          entry.result = out;
+        } else {
+          // Large results can still provide a compact membership index.
+          // Other consumers must execute normally, never see an empty list.
+          entry.BuildIndex(out, ctx_->grant);
+          if (!entry.index) subquery_cache_.erase(it);
         }
       }
     }
+    return out;
+  }
+
+  std::optional<Value> ProbeCachedIn(const SelectStatement& stmt,
+                                     const Row& row, const Schema& schema,
+                                     const Value& probe) override {
+    if (subquery_cache_.empty() || InExpression::FastInDisabled() ||
+        (!probe.IsNull() &&
+         (probe.type != ValueType::kInt64 || probe.IsUnsigned())))
+      return {};
+    auto key = CacheKey(stmt, &row, &schema);
+    if (!key) return {};
+    auto it = subquery_cache_.find(*key);
+    if (it == subquery_cache_.end()) return {};
+    auto& entry = it->second;
+    if (!entry.attempted && entry.result)
+      entry.BuildIndex(*entry.result, ctx_->grant);
+    if (!entry.index) return {};
+    auto result = entry.index->Probe(probe);
+    if (result) RecordHit();
+    return result;
+  }
+
+  const AggregateResultMap* CurrentAggregates() const override {
+    return nullptr;
+  }
+
+  Status GetOrAddFunction(std::string_view /*function_name*/,
+                          int /*argument_count*/) override {
+    return Status::kSuccess;
+  }
+
+ private:
+  PipelineContext* ctx_{nullptr};
+  uint64_t local_cache_hits_{0};
+  SharedScalar* shared_;
+  StatusOr<SubqueryResult> EvaluateCall(
+      const SelectStatement& statement,
+      const relational_detail::Scope* outer_ptr, bool cacheable) {
+    const auto& fn = ctx_->subquery_executor;
+    const auto* site =
+        shared_ && cacheable ? fn.calls->Find(statement) : nullptr;
+    if (!site || !site->binding->captures.empty())
+      return ExecuteCall(statement, outer_ptr);
+
+    auto& slot = shared_[site - fn.calls->entries.data()];
+    std::optional<StatusOr<SubqueryResult>> first;
+    std::call_once(slot.once, [&] {
+      first.emplace(ExecuteCall(statement, outer_ptr));
+      if (!first->HasValue()) return;
+      const auto& result = first->Value();
+      if (result.column_count != 1 || result.values.size() != 1) return;
+      const auto type = result.values.front().type;
+      if (type == ValueType::kNull || type == ValueType::kInt64 ||
+          type == ValueType::kDouble || type == ValueType::kDate)
+        slot.result = result;
+    });
+    if (first) return std::move(*first);
+    if (!slot.result) return ExecuteCall(statement, outer_ptr);
+    RecordHit();
+    return *slot.result;
+  }
+
+  StatusOr<SubqueryResult> ExecuteCall(
+      const SelectStatement& statement,
+      const relational_detail::Scope* outer_ptr) {
     SubqueryResult out;
     const bool as_struct = statement.AsStruct();
     auto describe = [&](const Schema& schema) {
@@ -1116,26 +1241,61 @@ class PipelineEvaluationContext final : public EvaluationContext {
           }));
       describe(entry->target->output_schema);
     }
-    if (can_cache && subquery_cache_.size() < 4096 &&
-        out.values.size() <= 16384) {
-      subquery_cache_.emplace(std::move(cache_key), out);
-    }
     return out;
   }
 
-  const AggregateResultMap* CurrentAggregates() const override {
-    return nullptr;
+  struct CachedResult {
+    explicit CachedResult(QueryMemoryGrant* grant) : charge(grant) {}
+    std::optional<SubqueryResult> result;
+    QueryMemoryGrant::LocalBatchCache charge;
+    std::shared_ptr<const CompiledInConstantSet> index;
+    bool attempted{false};
+
+    void BuildIndex(const SubqueryResult& source, QueryMemoryGrant& grant) {
+      attempted = true;
+      const auto& values = source.values;
+      if (source.column_count != 1 || values.size() < 4 ||
+          values.size() > (size_t{1} << 28U) || grant.SpillRequested() ||
+          InExpression::FastInDisabled())
+        return;
+      // Include temporary keys and the next power-of-two hash capacity.
+      const size_t bytes =
+          sizeof(CompiledInConstantSet) + 128 +
+          values.size() * (sizeof(int64_t) + 4 * (sizeof(int64_t) + 1));
+      if (!charge.Reserve(bytes)) return;
+      index = CompiledInConstantSet::CompileIntegers(values);
+      const size_t retained = index ? index->EstimatedBytes() + 64 : 0;
+      if (retained > bytes) {
+        index.reset();
+        charge.ReleaseAll();
+        return;
+      }
+      charge.Release(bytes - retained);
+      charge.FlushUnusedCache();
+    }
+  };
+  std::unordered_map<std::string, CachedResult> subquery_cache_;
+
+  void RecordHit() {
+    if (++local_cache_hits_ >= 64) FlushHits();
   }
 
-  Status GetOrAddFunction(std::string_view /*function_name*/,
-                          int /*argument_count*/) override {
-    return Status::kSuccess;
+  std::optional<std::string> CacheKey(const SelectStatement& statement,
+                                      const Row* outer_row,
+                                      const Schema* outer_schema) const {
+    const auto* call = ctx_->subquery_executor.Lookup(statement);
+    if (!call || !call->cacheable || !call->error.ok()) return {};
+    std::string key;
+    Encoder enc(key);
+    enc << static_cast<uint64_t>(call->root);
+    for (size_t i = 0; i < call->captures.size(); ++i) {
+      if (!outer_row || !outer_schema) return {};
+      auto off = call->PhysicalSlot(i, *outer_schema);
+      if (!off || *off >= outer_row->Count()) return {};
+      enc << (*outer_row)[*off];
+    }
+    return key;
   }
-
- private:
-  PipelineContext* ctx_{nullptr};
-  uint64_t local_cache_hits_{0};
-  std::unordered_map<std::string, SubqueryResult> subquery_cache_;
 };
 
 namespace {
@@ -1159,6 +1319,18 @@ Status RunStageTasks(PipelineContext* ctx, PipelineStageState* stage,
     ASSIGN_OR_RETURN(std::vector<OpVec>, opened,
                      BuildWorkerOpChains(ctx, stage->operators, dop));
     chains = std::move(opened);
+  }
+  const bool requested =
+      stage->sink && stage->sink->SupportsSelectionInput() &&
+      stage->sink->AcceptsMultiplicity() &&
+      std::ranges::all_of(stage->operators, [](const auto& op) {
+        return op->PreservesMultiplicity();
+      });
+  bool weighted = false;
+  if (requested) {
+    ASSIGN_OR_RETURN(bool, ready_weights,
+                     stage->source->PrepareMultiplicity(ctx));
+    weighted = ready_weights;
   }
   std::vector<StageTask> tasks(dop);
   std::vector<size_t> ready;
@@ -1185,6 +1357,8 @@ Status RunStageTasks(PipelineContext* ctx, PipelineStageState* stage,
                      kDefaultVectorSize,
                      dop > 1 ? &source_mu : nullptr,
                      &stop};
+    PipelineWeights weights;
+    if (weighted) frame.weights = &weights;
     frame.remaining = 32;
     frame.retry_pull = &task.retry_pull;
     code.Run(&frame);
@@ -1203,10 +1377,21 @@ Status RunStageTasks(PipelineContext* ctx, PipelineStageState* stage,
     }
     return !stop.load(std::memory_order_acquire);
   };
+  using SharedScalar = PipelineEvaluationContext::SharedScalar;
+  QueryMemoryGrant::LocalBatchCache scalar_charge(&ctx->grant, 0);
+  std::unique_ptr<SharedScalar[]> shared;
+  const auto& fn = ctx->subquery_executor;
+  if (dop > 1 && fn.calls && !fn.execute && !ctx->grant.SpillRequested()) {
+    const size_t n = fn.calls->entries.size();
+    // One fixed-width value per slot and its allocation overhead.
+    if (n && n <= 4096 &&
+        scalar_charge.Reserve(n * (sizeof(SharedScalar) + sizeof(Value) + 64)))
+      shared = std::make_unique<SharedScalar[]>(n);
+  }
   auto dispatch = [&](size_t) {
     Transaction::ScopedThreadStatementDeadline deadline_guard(deadline);
-    OocQueryScope worker_ooc_scope(&ctx->ooc_metrics);
-    PipelineEvaluationContext eval(ctx);
+    OocQueryScope worker_ooc_scope(&ctx->ooc_metrics, &ctx->grant);
+    PipelineEvaluationContext eval(ctx, shared.get());
     ScopedThreadEvaluationContext eval_guard(ctx->subquery_executor ? &eval
                                                                     : nullptr);
     while (!stop.load(std::memory_order_acquire)) {
@@ -1492,6 +1677,29 @@ Status PipelineExecutor::Initialize() {
   ctx_ = std::make_unique<PipelineContext>(txn_, std::move(grant));
   ctx_->subquery_executor = graph_.subquery_executor;
   ctx_->shared_cte_states = std::move(shared_cte_states_);
+  // A CTE used only inside independent calls has no producer in the
+  // parent graph. Reserve a publication slot, but leave execution lazy
+  // so unreachable branches cannot raise errors.
+  const auto& calls = ctx_->subquery_executor.calls;
+  if (calls && calls->entries.size() > 1 &&
+      (!frame_ || (frame_->captures.empty() && frame_->deltas.empty()))) {
+    std::map<uint64_t, const Schema*> seen;
+    for (const auto& entry : calls->entries) {
+      if (!entry.target || !entry.binding || !entry.binding->cacheable ||
+          !entry.binding->captures.empty())
+        continue;
+      for (const auto& [id, state] : entry.target->shared_cte_states) {
+        if (ctx_->shared_cte_states.contains(id) ||
+            (frame_ && frame_->publications.contains(id)))
+          continue;
+        auto [it, inserted] = seen.emplace(id, &state->schema);
+        if (inserted || *it->second != state->schema) continue;
+        auto slot = std::make_shared<OocSharedCteState>(state->schema);
+        slot->owner = ctx_.get();
+        ctx_->shared_cte_states.emplace(id, std::move(slot));
+      }
+    }
+  }
   if (ctx_->subquery_executor.calls && !ctx_->shared_cte_states.empty()) {
     auto scope = std::make_shared<PipelineFrame>();
     if (frame_) *scope = *frame_;
@@ -1504,7 +1712,7 @@ Status PipelineExecutor::Initialize() {
   const size_t min_dop_bytes = size_t{64} << 10;
   ctx_->permitted_dop = QueryMemoryGrant::ComputeEffectiveDop(
       graph_.requested_dop, ctx_->OperatorBudgetBytes(), min_dop_bytes);
-  OocQueryScope ooc_scope(&ctx_->ooc_metrics);
+  OocQueryScope ooc_scope(&ctx_->ooc_metrics, &ctx_->grant);
 
   if (stages_.empty()) {
     return StatusError(StatusCode::kRuntimeError,
@@ -1547,7 +1755,7 @@ Status PipelineExecutor::Initialize() {
       const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
       const Status wave_st = RunParallelTasks(wave_len, [&](size_t offset) {
         Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
-        OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics);
+        OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics, &ctx_->grant);
         wave_statuses[offset] = ExecuteBlockingStage(&stages_[i + offset]);
       });
       RETURN_IF_FAIL(wave_st);
@@ -1618,7 +1826,7 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
           return Status::kSuccess;
         }
 
-        OocQueryScope ooc_scope(&ctx_->ooc_metrics);
+        OocQueryScope ooc_scope(&ctx_->ooc_metrics, &ctx_->grant);
         if (ctx_->subquery_executor && !root_eval_ctx_) {
           root_eval_ctx_ =
               std::make_unique<PipelineEvaluationContext>(ctx_.get());
@@ -1661,7 +1869,8 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
                   }
                   Transaction::ScopedThreadStatementDeadline deadline_guard(
                       deadline_ns);
-                  OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics);
+                  OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics,
+                                                 &ctx_->grant);
                   DataChunk batch;
                   DataChunk scratch;
                   bool exhausted = false;

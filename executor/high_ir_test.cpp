@@ -9,27 +9,38 @@
 
 #include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
+#include "common/runtime_filter.hpp"
 #include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
+#include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "executor/detail/pipeline/pipeline_state.hpp"
 #include "executor/detail/relation.hpp"
+#include "executor/detail/scan_filter.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "gtest/gtest.h"
 #include "plan/aggregation_plan.hpp"
+#include "plan/distinct_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/recursive_cte_plan.hpp"
+#include "plan/relation_rename_plan.hpp"
+#include "plan/selection_plan.hpp"
 #include "plan/set_operation_plan.hpp"
 #include "plan/sort_plan.hpp"
+#include "plan/topn_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "plan/window_plan.hpp"
+#include "type/vector.hpp"
 
 namespace tinylamb {
 namespace {
@@ -50,6 +61,41 @@ const HighProgram::Node* FindInstruction(const HighProgram& high,
   return nullptr;
 }
 
+TEST(HighProgramTest, PublishedInputRequiresSealAndReplaysIndependentCursors) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("published_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto tx = db->BeginReadOnlyContext();
+  auto state = std::make_shared<OocSharedCteState>(
+      Schema("t", {Column("k", ValueType::kInt64)}));
+  DataChunk batch;
+  batch.Append(Row({Value(42)}));
+  state->chunks.push_back(std::move(batch));
+  state->total_rows = 1;
+  HighProgram::Node leaf;
+  leaf.op = HighOp::kPublishedInput;
+  leaf.schema = state->schema;
+  leaf.published = state;
+  leaf.input_rows = state->total_rows;
+  auto plan = BindHighLeaf(std::move(leaf));
+
+  EXPECT_FALSE(PipelineLowering::LowerToExecutor(plan, tx).HasValue());
+  state->published.store(true);
+  ASSIGN_OR_ASSERT_FAIL(Executor, first,
+                        PipelineLowering::LowerToExecutor(plan, tx));
+  ASSIGN_OR_ASSERT_FAIL(Executor, second,
+                        PipelineLowering::LowerToExecutor(plan, tx));
+
+  for (auto& exec : {first, second}) {
+    DataChunk out;
+    ASSERT_EQ(exec->NextBatch(&out, 1), 1U);
+    EXPECT_EQ(out.RowAt(0)[0].AsInt64(), 42);
+    EXPECT_EQ(exec->NextBatch(&out, 1), 0U);
+    ASSERT_SUCCESS(exec->GetStatus());
+  }
+  ASSERT_SUCCESS(tx.PreCommit());
+}
+
 TEST(HighProgramTest, ReduceOwnsGroupDomainAndInputCardinality) {
   Plan root = std::make_shared<HashAggregatePlan>(
       Input("a"),
@@ -66,6 +112,340 @@ TEST(HighProgramTest, ReduceOwnsGroupDomainAndInputCardinality) {
   ASSERT_NE(reduce, nullptr);
   EXPECT_EQ(reduce->input_rows, 3U);
   EXPECT_EQ(reduce->group_domain, 2U);
+  // A measured small group count still needs local buffers and merge space.
+  EXPECT_GE(reduce->working_set_bytes, size_t{4} << 20);
+}
+
+TEST(HighProgramTest,
+     WeightedReductionOwnsTransitionsAndPreservesJoinDuplicates) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("weighted_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const ScopeExit restore(
+      [] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(false); });
+  auto join = std::make_shared<ProductPlan>(
+      Input("a"), std::vector<ColumnName>{ColumnName("a.k")}, Input("b"),
+      std::vector<ColumnName>{ColumnName("b.k")}, JoinKind::kInner);
+  const auto sum =
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("a.s"));
+  Plan plan = std::make_shared<HashAggregatePlan>(
+      join,
+      AggregatePayload{
+          .group_keys = {NamedExpression("k", ColumnValueExp("a.k"))},
+          .aggregates = {NamedExpression("s1", sum), NamedExpression("s2", sum),
+                         NamedExpression("n", AggregateExpressionExp(
+                                                  AggregationType::kCount,
+                                                  ColumnValueExp("*")))}});
+
+  const auto high = ImportHigh(plan);
+  const auto& reduce = high.Instructions().back();
+  const auto* pairs = FindInstruction(high, join.get());
+  ASSERT_NE(pairs, nullptr);
+  ASSERT_TRUE(pairs->repeat) << high.Explain();
+  EXPECT_EQ(pairs->repeat->rows, pairs->inputs[0].Rows());
+  EXPECT_EQ(pairs->repeat->matches.producer, pairs->inputs[1].producer);
+  EXPECT_EQ(pairs->repeat->matches.use, HighMultiplicity::Use::kRuns);
+  ASSERT_EQ(reduce.transitions.size(), 3U);
+  EXPECT_EQ(reduce.transitions[0].state, reduce.transitions[1].state);
+  EXPECT_NE(reduce.transitions[0].state, reduce.transitions[2].state);
+  EXPECT_EQ(reduce.inputs[0].Rows().producer,
+            reduce.inputs[0].Multiplicity().producer);
+  ASSERT_NE(reduce.bindings, nullptr);
+  EXPECT_EQ(reduce.bindings->updates.size(), 2U);
+  EXPECT_EQ(reduce.bindings->use, HighMultiplicity::Use::kRuns);
+  for (bool spill : {false, true}) {
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(spill);
+    PipelineLoweringOptions opts;
+    opts.capture_explain = true;
+    opts.requested_dop = 1;
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(plan, ctx, opts));
+    DataChunk out;
+    ASSERT_EQ(exec->NextBatch(&out), 1U);
+    const auto row = out.RowAt(0);
+    EXPECT_EQ(row[0], Value(1));
+    EXPECT_EQ(row[1], Value(8));
+    EXPECT_EQ(row[2], Value(8));
+    EXPECT_EQ(row[3], Value(4));
+    EXPECT_EQ(exec->NextBatch(&out), 0U);
+    ASSERT_SUCCESS(exec->GetStatus());
+    std::ostringstream dump;
+    exec->Dump(dump, 0);
+    if (!spill) {
+      EXPECT_NE(dump.str().find("representatives=2 represented_rows=4"),
+                std::string::npos)
+          << dump.str();
+    }
+  }
+}
+
+TEST(HighProgramTest,
+     MultiplicityCrossesBatchBoundariesWithoutEnumeratingPairs) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("many_matches_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  std::vector<Row> probes(1024, Row({Value(1), Value(-2)}));
+  probes.emplace_back(Row({Value(1), Value()}));
+  probes.emplace_back(Row({Value(2), Value(3)}));
+  probes.emplace_back(Row({Value(3), Value(5)}));
+  probes.emplace_back(Row({Value(), Value(7)}));
+  std::vector<Row> builds(2049, Row({Value(1)}));
+  builds.emplace_back(Row({Value(2)}));
+  builds.emplace_back(Row({Value()}));
+  auto join = std::make_shared<ProductPlan>(
+      std::make_shared<ValuesPlan>(
+          Schema("a", {Column("k", ValueType::kInt64),
+                       Column("x", ValueType::kInt64)}),
+          std::move(probes)),
+      std::vector<ColumnName>{ColumnName("a.k")},
+      std::make_shared<ValuesPlan>(
+          Schema("b", {Column("k", ValueType::kInt64)}), std::move(builds)),
+      std::vector<ColumnName>{ColumnName("b.k")}, JoinKind::kInner);
+  using A = AggregationType;
+  const int64_t logical = 1025 * 2049 + 1;
+  for (bool count_only : {false, true}) {
+    AggregatePayload payload;
+    payload.aggregates.emplace_back(
+        "n", AggregateExpressionExp(A::kCount, ColumnValueExp("*")));
+    if (!count_only) {
+      payload.aggregates.emplace_back(
+          "valid", AggregateExpressionExp(A::kCount, ColumnValueExp("a.x")));
+      payload.aggregates.emplace_back(
+          "s", AggregateExpressionExp(A::kSum, ColumnValueExp("a.x")));
+    }
+    auto plan = std::make_shared<HashAggregatePlan>(join, std::move(payload));
+    PipelineLoweringOptions opts;
+    opts.capture_explain = true;
+    opts.requested_dop = 1;
+
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(plan, ctx, opts));
+    DataChunk out;
+    ASSERT_EQ(exec->NextBatch(&out), 1U);
+    const auto row = out.RowAt(0);
+
+    EXPECT_EQ(row[0], Value(logical));
+    if (!count_only) {
+      EXPECT_EQ(row[1], Value(logical - 2049));
+      EXPECT_EQ(row[2], Value(-2 * 1024 * 2049 + 3));
+    }
+    EXPECT_EQ(exec->NextBatch(&out), 0U);
+    ASSERT_SUCCESS(exec->GetStatus());
+    std::ostringstream dump;
+    exec->Dump(dump, 0);
+    EXPECT_NE(dump.str().find("representatives=1026 represented_rows=" +
+                              std::to_string(logical)),
+              std::string::npos)
+        << dump.str();
+  }
+}
+
+TEST(HighProgramTest, WeightedGuardsRespectFirstRowAndSlotOrder) {
+  AggregateRunGuard earlier_sum(2), same_row(2), earlier_slot(2), fits(2);
+
+  earlier_sum.Count(INT64_MAX - 1);
+  earlier_sum.Sum(INT64_MAX, 1);
+  same_row.Count(INT64_MAX - 1);
+  same_row.Sum(INT64_MIN + 1, -1);
+  earlier_slot.Sum(0, INT64_MIN);
+  earlier_slot.Count(INT64_MAX - 1);
+  fits.Sum(-INT64_MAX, INT64_MAX);
+
+  EXPECT_EQ(earlier_sum.Finish().GetMessage(), "integer overflow in SUM");
+  EXPECT_EQ(same_row.Finish().GetMessage(), "aggregate count overflow");
+  EXPECT_EQ(earlier_slot.Finish().GetMessage(), "integer overflow in SUM");
+  ASSERT_SUCCESS(fits.Finish());
+}
+
+TEST(HighProgramTest, ScalarStateMergesWeightedAndPlainInputsAcrossWorkers) {
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  const Schema output(
+      "o", {Column("s", ValueType::kInt64), Column("n", ValueType::kInt64)});
+  const auto sum =
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("t.x"));
+  const auto count =
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("*"));
+  auto plan = std::make_shared<HashAggregatePlan>(
+      std::make_shared<ValuesPlan>(schema, std::vector<Row>{}),
+      AggregatePayload{.aggregates = {NamedExpression("s", sum),
+                                      NamedExpression("n", count)}});
+  const auto high = ImportHigh(plan);
+  const auto& reduce = high.Instructions().back();
+  ASSERT_TRUE(reduce.bindings);
+  const auto& edge = reduce.inputs.front();
+  DataChunk input(schema);
+  input.Append(Row({Value(5)}));
+  input.Append(Row({Value()}));
+  input.Append(Row({Value(-3)}));
+  input.SetSelection(std::array<uint32_t, 3>{2, 1, 0});
+
+  for (bool empty : {true, false}) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 3);
+    OocGroupAggSink sink(schema, {}, std::vector<Expression>{sum, count},
+                         output);
+    sink.BindReduction(edge.Rows(), edge.Multiplicity(reduce.bindings->use),
+                       reduce.bindings);
+    ASSERT_SUCCESS(sink.Init(&ctx, 3));
+    if (!empty) {
+      const std::array<uint32_t, 3> weights{3, 5, 7};
+      ASSIGN_OR_ASSERT_FAIL(bool, accepted,
+                            sink.TryConsumeWeighted(&ctx, 0, input, weights));
+      ASSERT_TRUE(accepted);
+      ASSERT_SUCCESS(sink.Consume(&ctx, 2, input));
+      ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(source->Open(&ctx));
+    DataChunk result;
+    ASSIGN_OR_ASSERT_FAIL(bool, got,
+                          source->NextBatch(&ctx, &result, kDefaultVectorSize));
+
+    ASSERT_TRUE(got);
+    ASSERT_EQ(result.Size(), 1U);
+    EXPECT_EQ(result.RowAt(0),
+              empty ? Row({Value(), Value(0)}) : Row({Value(28), Value(18)}));
+  }
+}
+
+TEST(HighProgramTest, CompositeMultiplicityChecksEveryKeyComponent) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("tuple_runs_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  auto input = [](std::string_view name, std::vector<Row> rows) {
+    return std::make_shared<ValuesPlan>(
+        Schema(name, {Column("k", ValueType::kInt64),
+                      Column("s", ValueType::kVarChar)}),
+        std::move(rows));
+  };
+  Row first({Value(1), Value("long-key-first-1")}),
+      second({Value(1), Value("long-key-first-2")});
+  std::vector<Row> builds(2051, first);
+  builds.emplace_back(Row({Value(), Value("long-key-first-2")}));
+  std::vector<Row> probes(2052, second);
+  probes.front() = probes.back() = first;
+  auto join = std::make_shared<ProductPlan>(
+      input("a", std::move(probes)),
+      std::vector<ColumnName>{ColumnName("a.k"), ColumnName("a.s")},
+      input("b", std::move(builds)),
+      std::vector<ColumnName>{ColumnName("b.k"), ColumnName("b.s")},
+      JoinKind::kInner);
+  auto plan = std::make_shared<HashAggregatePlan>(
+      join, AggregatePayload{
+                .group_keys = {NamedExpression("k", ColumnValueExp("a.k"))},
+                .aggregates = {NamedExpression(
+                    "n", AggregateExpressionExp(AggregationType::kCount,
+                                                ColumnValueExp("*")))}});
+
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+  opts.requested_dop = 1;
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(plan, ctx, opts));
+  DataChunk out;
+
+  ASSERT_EQ(exec->NextBatch(&out), 1U);
+  EXPECT_EQ(out.RowAt(0), Row({Value(1), Value(4102)}));
+  EXPECT_EQ(exec->NextBatch(&out), 0U);
+  ASSERT_SUCCESS(exec->GetStatus());
+  std::ostringstream dump;
+  exec->Dump(dump, 0);
+  EXPECT_NE(dump.str().find("representatives=2 represented_rows=4102"),
+            std::string::npos)
+      << dump.str();
+}
+
+TEST(HighProgramTest, RepresentativeBatchDemotionReplaysLogicalRowsOnce) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("demote_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  auto left = std::make_shared<ValuesPlan>(
+      Schema("a", {Column("k", ValueType::kInt64),
+                   Column("s", ValueType::kVarChar)}),
+      std::vector<Row>{Row({Value(1), Value("z")}), Row({Value(1), Value("a")}),
+                       Row({Value(1), Value()})});
+  auto right = std::make_shared<ValuesPlan>(
+      Schema("b", {Column("k", ValueType::kInt64)}),
+      std::vector<Row>(2049, Row({Value(1)})));
+  auto join = std::make_shared<ProductPlan>(
+      left, std::vector<ColumnName>{ColumnName("a.k")}, right,
+      std::vector<ColumnName>{ColumnName("b.k")}, JoinKind::kInner);
+  join->PreferDynamicFilter(/*build_left=*/false);
+  using A = AggregationType;
+  const auto plan = std::make_shared<HashAggregatePlan>(
+      join,
+      AggregatePayload{
+          .group_keys = {NamedExpression("k", ColumnValueExp("a.k"))},
+          .aggregates = {
+              NamedExpression(
+                  "n", AggregateExpressionExp(A::kCount, ColumnValueExp("*"))),
+              NamedExpression("valid", AggregateExpressionExp(
+                                           A::kCount, ColumnValueExp("a.s"))),
+              NamedExpression("m", AggregateExpressionExp(
+                                       A::kMin, ColumnValueExp("a.s")))}});
+
+  PipelineLoweringOptions opts;
+  opts.requested_dop = 1;
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(plan, ctx, opts));
+  DataChunk out;
+
+  ASSERT_EQ(exec->NextBatch(&out), 1U);
+  EXPECT_EQ(out.RowAt(0),
+            Row({Value(1), Value(6147), Value(4098), Value("a")}));
+  EXPECT_EQ(exec->NextBatch(&out), 0U);
+  ASSERT_SUCCESS(exec->GetStatus());
+}
+
+TEST(HighProgramTest, CompoundResultsReadSharedStatesAcrossBatchBoundaries) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("state_values_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  std::vector<Row> rows(1100, Row({Value(4), Value(5)}));
+  rows.emplace_back(Row({Value(4), Value()}));
+  rows.emplace_back(Row({Value(4), Value(-1)}));
+  auto source = std::make_shared<ValuesPlan>(
+      Schema("t",
+             {Column("g", ValueType::kInt64), Column("x", ValueType::kInt64)}),
+      std::move(rows));
+  auto agg = [](AggregationType type) {
+    return AggregateExpressionExp(type, ColumnValueExp("t.x"));
+  };
+  using A = AggregationType;
+  auto diff =
+      BinaryExpressionExp(agg(A::kSum), BinaryOperation::kAdd, agg(A::kCount));
+  Plan plan = std::make_shared<HashAggregatePlan>(
+      source, AggregatePayload{
+                  .group_keys = {NamedExpression("g", ColumnValueExp("t.g"))},
+                  .aggregates = {NamedExpression("score", diff),
+                                 NamedExpression("s", agg(A::kSum)),
+                                 NamedExpression("lo", agg(A::kMin)),
+                                 NamedExpression("hi", agg(A::kMax))}});
+  auto high = ImportHigh(plan);
+  const auto& reduction = high.Instructions().back();
+
+  ASSERT_EQ(reduction.finalizers.size(), 4U);
+  ASSERT_EQ(reduction.transitions.size(), 5U);
+  EXPECT_EQ(reduction.transitions[0].state, reduction.transitions[2].state);
+  EXPECT_NE(reduction.transitions[0].state, reduction.transitions[1].state);
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(plan, ctx, {}));
+  DataChunk output;
+  ASSERT_EQ(exec->NextBatch(&output), 1U);
+  const auto row = output.RowAt(0);
+  EXPECT_EQ(row[0], Value(4));
+  EXPECT_EQ(row[1], Value(6600));
+  EXPECT_EQ(row[2], Value(5499));
+  EXPECT_EQ(row[3], Value(-1));
+  EXPECT_EQ(row[4], Value(5));
+  EXPECT_EQ(exec->NextBatch(&output), 0U);
+  ASSERT_SUCCESS(exec->GetStatus());
 }
 
 TEST(HighProgramTest, InstructionsOwnDataFlowAfterPlanDestruction) {
@@ -91,6 +471,89 @@ TEST(HighProgramTest, InstructionsOwnDataFlowAfterPlanDestruction) {
       Row({Value(1), Value(2), Value(5)}), code[0].schema);
   ASSERT_TRUE(result.HasValue());
   EXPECT_EQ(result.Value(), Value(6));
+}
+
+TEST(HighProgramTest, FilterFactsRequireStableTypedIdentity) {
+  const auto source = Input("t");
+  auto redundant = [&](Expression lhs, Expression rhs) {
+    HighProgram::Tail tail(2);
+    for (auto& node : tail) {
+      node.op = HighOp::kFilter;
+      node.schema = source->GetSchema();
+    }
+    tail[0].predicate = BinaryExpressionExp(ColumnValueExp("t.x"),
+                                            BinaryOperation::kEquals, lhs);
+    tail[1].predicate = BinaryExpressionExp(ColumnValueExp("t.x"),
+                                            BinaryOperation::kEquals, rhs);
+    const auto high = ImportHigh(source, std::move(tail));
+    const bool removed = high.Instructions().back().predicate_enforced;
+    EXPECT_NE(high.Explain().find(removed ? "redundant_filter(rewritten=1)"
+                                          : "redundant_filter(rewritten=0)"),
+              std::string::npos);
+    return removed;
+  };
+  auto text = [](TextDomain domain) {
+    return std::make_shared<ConstantValue>(Value("2026-01-01 00:00:00"),
+                                           domain);
+  };
+  auto first = std::make_shared<ParameterSlot>(0, Value(5));
+  auto second = std::make_shared<ParameterSlot>(1, Value(5));
+
+  const bool dropped = redundant(first, second);
+  second->Bind(Value(7));
+
+  EXPECT_FALSE(dropped);
+  EXPECT_FALSE(
+      redundant(text(TextDomain::kTimestamp), text(TextDomain::kString)));
+  EXPECT_TRUE(
+      redundant(ConstantValueExp(Value(5)), ConstantValueExp(Value(5))));
+}
+
+TEST(HighProgramTest, SharedCteReplaysPartialBatchesAndIndependentWorkers) {
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  for (bool spill : {false, true}) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 2);
+    auto state = std::make_shared<OocSharedCteState>(schema);
+    OocSharedCteSink sink(state);
+    ASSERT_SUCCESS(sink.Init(&ctx, 2));
+    for (size_t w = 0; w < 2; ++w) {
+      DataChunk batch(schema);
+      for (int x : {1, 2, 3})
+        batch.Append(Row({Value(x + 3 * static_cast<int>(w))}));
+      ASSERT_SUCCESS(sink.Consume(&ctx, w, batch));
+    }
+    if (spill) {
+      ASSERT_SUCCESS(sink.OnSpillRequested(&ctx));
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    OocSharedCteSource source(state);
+    ASSERT_SUCCESS(source.Open(&ctx));
+
+    for (int pass = 0; pass < 2; ++pass) {
+      std::vector<int64_t> rows;
+      DataChunk out;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, got, source.NextBatch(&ctx, &out, 2));
+        if (!got) break;
+        ASSERT_LE(out.Size(), 2U);
+        for (size_t i = 0; i < out.Size(); ++i)
+          rows.push_back(out.RowAt(i)[0].AsInt64());
+      }
+      EXPECT_EQ(rows, (std::vector<int64_t>{1, 2, 3, 4, 5, 6}));
+      ASSERT_SUCCESS(source.Reset(&ctx));
+    }
+    ASSERT_TRUE(source.SupportsParallelPull());
+    for (int pass = 0; pass < 2; ++pass) {
+      ASSERT_SUCCESS(source.OpenParallel(&ctx, 2));
+      for (size_t w : {1U, 0U}) {
+        DataChunk out;
+        ASSIGN_OR_ASSERT_FAIL(bool, got,
+                              source.NextBatchParallel(&ctx, w, &out, 1));
+        ASSERT_TRUE(got);
+        EXPECT_EQ(out.RowAt(0)[0].AsInt64(), 1 + 3 * static_cast<int>(w));
+      }
+    }
+  }
 }
 
 TEST(HighProgramTest, BoundInstructionsParticipateInBackwardDataFlow) {
@@ -164,6 +627,111 @@ TEST(HighProgramTest, RejectsInconsistentSetInputWidthBeforeLowering) {
   EXPECT_EQ(high.GetStatus().GetCode(), StatusCode::kInvalidArgument);
 }
 
+TEST(HighProgramTest, IndependentCallsReuseOneCteProducerPerExecution) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("siblings_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  auto values = std::make_shared<ValuesPlan>(
+      Schema("inner", {Column("v", ValueType::kInt64)}),
+      std::vector<Row>{Row({Value(42)})});
+  auto alias = std::make_shared<RelationRenamePlan>(values, "c", "inner");
+  alias->SetSharedCte(true);
+  PipelineContext::SubqueryExecuteFn scope;
+  scope.bind = [&](TransactionContext&, const SelectStatement&, HighRegion&,
+                   const Schema&,
+                   HighRegionScope&) -> StatusOr<std::shared_ptr<HighProgram>> {
+    return std::make_shared<HighProgram>(ImportHigh(alias));
+  };
+  HighProgram::Node first, second;
+  first.op = second.op = HighOp::kMap;
+  first.schema = second.schema = Schema("", {Column("v", ValueType::kInt64)});
+  first.columns.emplace_back(
+      "v", QueryExpressionExp(std::make_shared<SelectStatement>()));
+  second.columns.emplace_back(
+      "v", BinaryExpressionExp(
+               ColumnValueExp("v"), BinaryOperation::kAdd,
+               QueryExpressionExp(std::make_shared<SelectStatement>())));
+  auto query =
+      PipelineLowering::Bind(Input("t"), ctx, {}, {first, second}, scope);
+
+  PipelineGraph graph;
+  ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));
+  ASSERT_NE(graph.subquery_executor.calls, nullptr);
+  const auto& calls = graph.subquery_executor.calls->entries;
+  ASSERT_EQ(calls.size(), 2U);
+  size_t producers = 0;
+  for (const auto& entry : calls) {
+    ASSERT_NE(entry.target, nullptr);
+    ASSERT_EQ(entry.target->shared_cte_states.size(), 1U);
+    auto id = entry.target->shared_cte_states.begin()->first;
+    entry.target->state_plan->initialize.push_back(
+        {id, [&](PipelineSlots&) { ++producers; }});
+  }
+
+  PipelineExecutor exec(&ctx, std::move(graph));
+  Row row;
+  for (size_t i = 0; i < 3; ++i) {
+    ASSERT_TRUE(exec.Next(&row, nullptr));
+    EXPECT_EQ(row, Row({Value(84)}));
+  }
+  EXPECT_FALSE(exec.Next(&row, nullptr));
+  ASSERT_SUCCESS(exec.GetStatus());
+  EXPECT_EQ(producers, 1U);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST(HighProgramTest, IndependentRegionKeepsItsOwnWorkerRequest) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("independent_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  HighProgram::Node caller;
+  caller.op = HighOp::kMap;
+  caller.schema = Schema("", {Column("v", ValueType::kInt64)});
+  caller.columns.emplace_back(
+      "v", QueryExpressionExp(std::make_shared<SelectStatement>()));
+  PipelineContext::SubqueryExecuteFn scope;
+  scope.bind = [](TransactionContext&, const SelectStatement&,
+                  HighRegion& region, const Schema&,
+                  HighRegionScope&) -> StatusOr<std::shared_ptr<HighProgram>> {
+    region.requested_dop = 3;
+    auto scalar = std::make_shared<ValuesPlan>(
+        Schema("inner", {Column("v", ValueType::kInt64)}),
+        std::vector<Row>{Row({Value(42)})});
+    return std::make_shared<HighProgram>(ImportHigh(scalar));
+  };
+  auto query = PipelineLowering::Bind(Input("t"), ctx, {}, {caller}, scope);
+
+  const auto code = query.program.Instructions();
+  ASSERT_EQ(code.size(), 3U);
+  EXPECT_EQ(code[0].origin, (LambOrigin{0, 0}));
+  EXPECT_EQ(code[2].origin, (LambOrigin{1, 0}));
+  EXPECT_EQ(query.program.Cardinality(2).rows, 1U);
+  EXPECT_EQ(query.program.Cardinality(1).rows, 3U);
+  EXPECT_NE(query.program.Explain().find("origin=1.0 rows_est=1"),
+            std::string::npos);
+
+  PipelineGraph graph;
+  ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));
+
+  EXPECT_EQ(graph.requested_dop, 1U);
+  ASSERT_NE(graph.subquery_executor.calls, nullptr);
+  const auto& calls = graph.subquery_executor.calls->entries;
+  ASSERT_EQ(calls.size(), 1U);
+  ASSERT_NE(calls.front().target, nullptr);
+  EXPECT_EQ(calls.front().target->requested_dop, 3U);
+  PipelineExecutor exec(&ctx, std::move(graph));
+  Row row;
+  for (size_t i = 0; i < 3; ++i) {
+    ASSERT_TRUE(exec.Next(&row, nullptr));
+    EXPECT_EQ(row, Row({Value(42)}));
+  }
+  EXPECT_FALSE(exec.Next(&row, nullptr));
+  ASSERT_SUCCESS(exec.GetStatus());
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 TEST(HighProgramTest, CorrelatedRegionRetainsOnlyCapturedColumnsAfterBinding) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("region_" + RandomString()));
@@ -211,6 +779,7 @@ TEST(HighProgramTest, CorrelatedRegionRetainsOnlyCapturedColumnsAfterBinding) {
     const auto& call = graph.subquery_executor.calls->entries.front();
     ASSERT_NE(call.target, nullptr);
     const auto body = call.target;
+    EXPECT_EQ(body->requested_dop, 1U);
     ASSERT_EQ(body->stages.size(), 1u);
     ASSERT_EQ(body->batches.size(), 1u);
     const auto* code_address = &body->batches.front();
@@ -383,6 +952,254 @@ TEST(HighProgramTest, PositionalOrderKeysSurvivePhysicalCompaction) {
   EXPECT_EQ(exec.NextBatch(&result), 0U);
   ASSERT_SUCCESS(exec.GetStatus());
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST(HighProgramTest, CardinalityInvalidatesAfterEditAndRebindsAggregate) {
+  const auto original = ImportHigh(Input("t"));
+  HighProgram::Tail nodes(4);
+  nodes[0] = original.Instructions()[0];
+  nodes[1] = nodes[0];
+  nodes[1].rows = std::make_shared<const std::vector<Row>>();
+  nodes[2].op = HighOp::kSlice;
+  nodes[2].schema = nodes[0].schema;
+  nodes[2].offset = 1;
+  nodes[2].inputs = {{0, {}, {}}};
+  nodes[3].op = HighOp::kReduce;
+  nodes[3].schema = Schema("", {Column("total", ValueType::kInt64)});
+  nodes[3].columns.emplace_back(
+      "total",
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("t.x")));
+  nodes[3].inputs = {{2, {}, {}}};
+  LambEditor editor(std::move(nodes));
+  ASSERT_SUCCESS(editor.GetStatus());
+  ASSERT_EQ(editor.Cardinalities()[2].rows, 2U);
+  ASSERT_FALSE(editor.ReplaceOperand({2, 0}, 3).ok());
+  ASSERT_EQ(editor.Cardinalities()[2].rows, 2U);
+
+  ASSERT_SUCCESS(editor.ReplaceOperand({2, 0}, 1));
+  ASSERT_TRUE(editor.Cardinalities()[2].KnownEmpty());
+  const auto high = std::move(editor).Finish();
+
+  ASSERT_SUCCESS(high.GetStatus());
+  EXPECT_EQ(high.Cardinality(0).rows, 3U);
+  EXPECT_EQ(high.Cardinality(2).access_rows, 0U);
+  EXPECT_EQ(high.Cardinality(3).basis, LambCardinality::Basis::kExact);
+  EXPECT_EQ(high.Cardinality(3).rows, 1U);
+  EXPECT_EQ(high.Instructions()[3].input_rows, 0U);
+}
+
+TEST(HighProgramTest, DuplicateFiltersPreserveEstimateButKeepResidual) {
+  auto build = [](bool residual) {
+    HighProgram::Tail nodes(4);
+    nodes[0].op = HighOp::kDelta;
+    nodes[0].label = "recursive";
+    nodes[0].schema = Input("t")->GetSchema();
+    nodes[0].access_rows = 10000;
+    const auto predicate =
+        BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(5)));
+    for (size_t i = 1; i <= 2; ++i) {
+      nodes[i].op = HighOp::kFilter;
+      nodes[i].inputs = {{i - 1, {}, {}}};
+      nodes[i].schema = nodes[0].schema;
+      nodes[i].predicate = predicate;
+      nodes[i].planned_rows = i == 1 ? 6000 : 35;
+    }
+    if (residual)
+      nodes[2].predicate = BinaryExpressionExp(
+          predicate, BinaryOperation::kAnd,
+          BinaryExpressionExp(ColumnValueExp("t.s"), BinaryOperation::kEquals,
+                              ConstantValueExp(Value(2))));
+    nodes[3].op = HighOp::kReduce;
+    nodes[3].inputs = {{2, {}, {}}};
+    nodes[3].schema = Schema("", {Column("k", ValueType::kInt64)});
+    nodes[3].groups.emplace_back("k", ColumnValueExp("t.k"));
+    nodes[3].input_rows = 35;
+    LambEditor edit(std::move(nodes));
+    EXPECT_EQ(edit.Cardinalities()[2].rows, 35U);
+    return std::move(edit).Finish();
+  };
+
+  const auto repeated = build(false);
+  const auto partial = build(true);
+
+  ASSERT_SUCCESS(repeated.GetStatus());
+  EXPECT_EQ(repeated.Cardinality(2).rows, 6000U);
+  EXPECT_EQ(repeated.Cardinality(2).access_rows, 10000U);
+  EXPECT_EQ(repeated.Instructions()[3].input_rows, 6000U);
+  EXPECT_EQ(repeated.Cardinality(2).basis, LambCardinality::Basis::kDerived);
+  EXPECT_FALSE(repeated.Cardinality(2).upper_bound.has_value());
+  ASSERT_SUCCESS(partial.GetStatus());
+  EXPECT_TRUE(partial.Instructions()[2].predicate);
+  EXPECT_FALSE(partial.Cardinality(2).rows.has_value());
+  EXPECT_FALSE(partial.Cardinality(2).KnownEmpty());
+  EXPECT_EQ(partial.Instructions()[3].input_rows, 0U);
+}
+
+TEST(HighProgramTest, ResidualUsesOnlyIndependentSelectivity) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  auto input = std::make_shared<ValuesPlan>(
+      schema, std::vector<Row>(10000, Row({Value(1), Value(2)})));
+  auto key =
+      BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(1)));
+  auto residual =
+      BinaryExpressionExp(ColumnValueExp("t.s"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(2)));
+  auto first = std::make_shared<SelectionPlan>(input, key, input->GetStats());
+  auto both = std::make_shared<SelectionPlan>(
+      first, BinaryExpressionExp(key, BinaryOperation::kAnd, residual),
+      first->GetStats());
+  const auto expected = first->GetStats().Filter(schema, residual).Rows();
+
+  auto program = ImportHigh(both);
+
+  ASSERT_SUCCESS(program.GetStatus());
+  ASSERT_GT(expected, 0U);
+  ASSERT_LT(expected, first->EmitRowCount());
+  EXPECT_TRUE(program.Instructions()[2].reduced_filter);
+  EXPECT_EQ(program.Cardinality(2).rows, expected);
+  EXPECT_EQ(program.Cardinality(2).basis, LambCardinality::Basis::kDerived);
+}
+
+TEST(HighProgramTest, EstimatedZeroAndTiesDoNotProveCardinality) {
+  HighProgram::Tail nodes(3);
+  nodes[0].op = HighOp::kDelta;
+  nodes[0].label = "recursive";
+  nodes[0].schema = Input("t")->GetSchema();
+  nodes[1].op = HighOp::kTopN;
+  nodes[1].inputs = {{0, {}, {}}};
+  nodes[1].schema = nodes[0].schema;
+  nodes[1].limit = 3;
+  nodes[1].with_ties = true;
+  nodes[2].op = HighOp::kSlice;
+  nodes[2].schema = nodes[0].schema;
+  nodes[2].inputs = {{1, {}, {}}};
+  nodes[2].offset = 20;
+  nodes[2].has_limit = true;
+  nodes[2].limit = 5;
+
+  const HighProgram unknown(nodes);
+  nodes[0].planned_rows = 10;
+  const HighProgram estimated(nodes);
+  nodes[1].with_ties = false;
+  const HighProgram bounded(nodes);
+
+  ASSERT_SUCCESS(unknown.GetStatus());
+  EXPECT_FALSE(unknown.Cardinality(0).rows.has_value());
+  EXPECT_FALSE(unknown.Cardinality(1).upper_bound.has_value());
+  EXPECT_EQ(unknown.Cardinality(2).upper_bound, 5U);
+  EXPECT_FALSE(unknown.Cardinality(2).KnownEmpty());
+  ASSERT_SUCCESS(estimated.GetStatus());
+  EXPECT_FALSE(estimated.Cardinality(2).KnownEmpty());
+  ASSERT_SUCCESS(bounded.GetStatus());
+  EXPECT_EQ(bounded.Cardinality(1).upper_bound, 3U);
+  EXPECT_TRUE(bounded.Cardinality(2).KnownEmpty());
+}
+
+TEST(HighProgramTest, EditorTracksEachUseAndRejectsCyclesAtomically) {
+  auto first = ImportHigh(Input("a"));
+  HighProgram::Tail code(3);
+  code[0] = first.Instructions().front();
+  code[1] = code[0];
+  code[2].op = HighOp::kSet;
+  code[2].schema = code[0].schema;
+  code[2].inputs = {{0, {}, {}}, {0, {}, {}}};
+  const HighProgram original(code);
+  LambEditor edit(std::move(code));
+  ASSERT_SUCCESS(edit.GetStatus());
+  ASSERT_EQ(edit.Users(0).size(), 2U);
+
+  ASSERT_SUCCESS(edit.ReplaceOperand({2, 1}, 1));
+  EXPECT_EQ(edit.Revision(), 1U);
+  ASSERT_EQ(edit.Users(0).size(), 1U);
+  ASSERT_EQ(edit.Users(1).size(), 1U);
+  EXPECT_EQ(edit.Users(0).front().operand, 0U);
+  EXPECT_EQ(edit.Users(1).front().operand, 1U);
+  EXPECT_FALSE(edit.ReplaceOperand({2, 0}, 2).ok());
+  EXPECT_FALSE(edit.ReplaceOperand({2, 2}, 1).ok());
+  ASSERT_SUCCESS(edit.ReplaceOperand({2, 1}, 1));
+  EXPECT_EQ(edit.Revision(), 1U);
+  const auto updated = std::move(edit).Finish();
+
+  ASSERT_SUCCESS(updated.GetStatus());
+  EXPECT_NE(updated.Explain().find("LambIR revision=1 uses=2"),
+            std::string::npos);
+  EXPECT_NE(original.Explain().find("LambIR revision=0 uses=2"),
+            std::string::npos);
+  EXPECT_EQ(original.Instructions()[2].inputs[1].producer, 0U);
+  EXPECT_EQ(updated.Instructions()[2].inputs[0].producer, 0U);
+  EXPECT_EQ(updated.Instructions()[2].inputs[1].producer, 1U);
+  EXPECT_EQ(updated.Instructions()[1].live, HighProgram::Mask({1, 1, 1}));
+  EXPECT_EQ(original.Instructions()[1].live, HighProgram::Mask({0, 0, 0}));
+}
+
+TEST(HighProgramTest, VerifyLambReadsBoundStatesWithoutRepair) {
+  Plan plan = std::make_shared<HashAggregatePlan>(
+      Input("t"),
+      AggregatePayload{
+          .group_keys = {NamedExpression("k", ColumnValueExp("t.k"))},
+          .aggregates = {NamedExpression(
+              "total", AggregateExpressionExp(AggregationType::kSum,
+                                              ColumnValueExp("t.x")))}});
+  const auto high = ImportHigh(plan);
+  ASSERT_SUCCESS(high.GetStatus());
+  auto view = high.Instructions();
+  HighProgram::Tail code(view.begin(), view.end());
+  ASSERT_EQ(code.back().transitions.size(), 1U);
+  const auto original = high.Explain();
+  ASSERT_SUCCESS(VerifyLamb(view, high.Output()));
+
+  code.back().transitions.front().state.producer = 0;
+  auto status = VerifyLamb(code, high.Output());
+
+  EXPECT_EQ(status.GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_NE(status.GetMessage().find("invalid transition"), std::string::npos);
+  EXPECT_EQ(code.back().transitions.front().state.producer, 0U);
+  EXPECT_EQ(high.Explain(), original);
+}
+
+TEST(HighProgramTest, VerifyLambRejectsScopeEscapesAndStaleBindings) {
+  HighProgram::Node order;
+  order.op = HighOp::kOrder;
+  order.schema = Input("t")->GetSchema();
+  order.order.push_back({ColumnValueExp("t.k"), true, true, Collation::kNone});
+  auto high = ImportHigh(Input("t"), {order});
+  ASSERT_SUCCESS(high.GetStatus());
+  auto view = high.Instructions();
+  HighProgram::Tail code(view.begin(), view.end());
+  ASSERT_EQ(code.size(), 2U);
+  auto output = high.Output();
+  HighRegion call{};
+  call.statement = std::make_shared<SelectStatement>();
+  call.caller = 1;
+  call.begin = 2;
+  call.root = 3;
+  call.outer = order.schema;
+  code[1].regions.push_back(call);
+  code.push_back(view[0]);
+  code.push_back(view[1]);
+  code[3].inputs.front().producer = 2;
+  ASSERT_SUCCESS(VerifyLamb(code, output));
+
+  auto rejects = [&] {
+    return VerifyLamb(code, output).GetCode() == StatusCode::kInvalidArgument;
+  };
+  code[3].inputs.front().producer = 0;
+  EXPECT_TRUE(rejects());
+  code[3].inputs.front().producer = 2;
+  code[1].regions.front().captures = {3};
+  EXPECT_TRUE(rejects());
+  code[1].regions.front().captures.clear();
+  code[2].feedback = 1;
+  EXPECT_TRUE(rejects());
+  code[2].feedback.reset();
+  code[3].order.front().column_slot = 3;
+  EXPECT_TRUE(rejects());
+  code[3].order.front().column_slot = 0;
+  code[3].inputs.front().last_use.clear();
+  EXPECT_TRUE(rejects());
 }
 
 TEST(HighProgramTest, VerifierReportsInstructionAndChecksStateOperands) {
@@ -816,6 +1633,265 @@ TEST(HighProgramTest, RootStateExpiresAtEndOfStreamAndExplainSurvives) {
   EXPECT_EQ(exec.NextBatch(&out), 0U);
 }
 
+TEST(HighProgramTest, SharedBlockingStateChargedOnceAcrossConsumers) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("shared_grant_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  auto sorted = std::make_shared<SortPlan>(
+      Input("t"), std::vector<SortKey>{{.expression = ColumnValueExp("t.k"),
+                                        .ascending = true,
+                                        .nulls_first = false}});
+  auto shared = std::make_shared<SetOperationPlan>(
+      std::vector<Plan>{sorted, sorted}, SetOperationKind::kUnionAll);
+
+  auto one = PipelineLowering::Bind(sorted, ctx);
+  auto both = PipelineLowering::Bind(shared, ctx);
+
+  ASSERT_SUCCESS(one.program.GetStatus());
+  ASSERT_SUCCESS(both.program.GetStatus());
+  ASSERT_GT(one.memory.working_set, 0U);
+  EXPECT_EQ(both.memory.working_set, one.memory.working_set);
+  EXPECT_EQ(both.memory.working_set,
+            both.program.Instructions()[1].working_set_bytes);
+  EXPECT_EQ(one.memory.input.WorkRows(), 3U);
+  EXPECT_EQ(one.memory.stream, one.memory.working_set);
+}
+
+TEST(HighProgramTest, OrderSurvivesProjectionOnlyThroughTheFirstMissingKey) {
+  auto sorted = std::make_shared<SortPlan>(
+      Input("t"), std::vector<SortKey>{{.expression = ColumnValueExp("t.k"),
+                                        .ascending = false,
+                                        .nulls_first = true},
+                                       {.expression = ColumnValueExp("t.x"),
+                                        .ascending = true,
+                                        .nulls_first = false}});
+  auto reordered = std::make_shared<ProjectionPlan>(
+      sorted, std::vector<ColumnName>{ColumnName("t.x"), ColumnName("t.k")});
+  auto suffix = std::make_shared<ProjectionPlan>(
+      sorted, std::vector<ColumnName>{ColumnName("t.x")});
+
+  auto complete = ImportHigh(std::make_shared<DistinctPlan>(reordered));
+  auto missing = ImportHigh(std::make_shared<DistinctPlan>(suffix));
+  auto partial = ImportHigh(std::make_shared<DistinctPlan>(sorted));
+  auto on = ImportHigh(std::make_shared<DistinctPlan>(
+      reordered, std::vector<Expression>{ColumnValueExp("t.x")}));
+
+  ASSERT_SUCCESS(complete.GetStatus());
+  const auto& root = complete.Instructions().back();
+  ASSERT_EQ(root.op, HighOp::kUniqueAdjacent);
+  ASSERT_EQ(root.provided_order.size(), 2U);
+  EXPECT_EQ(root.provided_order[0].slot, 1U);
+  EXPECT_FALSE(root.provided_order[0].ascending);
+  EXPECT_EQ(root.provided_order[0].nulls_first, true);
+  EXPECT_EQ(root.provided_order[1].slot, 0U);
+  EXPECT_EQ(root.working_set_bytes, 0U);
+  for (const auto* high : {&missing, &partial, &on}) {
+    ASSERT_SUCCESS(high->GetStatus());
+    EXPECT_EQ(high->Instructions().back().op, HighOp::kDistinct);
+  }
+  EXPECT_TRUE(missing.Instructions()[2].provided_order.empty());
+}
+
+TEST(HighProgramTest, InvalidAccessOrderIsRejectedBeforePropagation) {
+  HighProgram::Node leaf;
+  leaf.op = HighOp::kEmpty;
+  leaf.schema = Input("t")->GetSchema();
+  leaf.provided_order.push_back(
+      {leaf.schema.ColumnCount(), true, false, Collation::kBinary});
+
+  HighProgram invalid({leaf});
+
+  EXPECT_FALSE(invalid.Valid());
+}
+
+TEST(HighProgramTest, RebindingInvalidatesAdjacentDistinctProof) {
+  auto source = Input("t");
+  HighProgram::Node order;
+  order.op = HighOp::kOrder;
+  order.schema = source->GetSchema();
+  for (size_t i = 0; i < 3; ++i)
+    order.order.push_back({{}, true, false, Collation::kBinary, i});
+  HighProgram::Node distinct;
+  distinct.op = HighOp::kDistinct;
+  distinct.schema = order.schema;
+  auto ordered = ImportHigh(source, {order, distinct});
+  ASSERT_SUCCESS(ordered.GetStatus());
+  ASSERT_EQ(ordered.Instructions().back().op, HighOp::kUniqueAdjacent);
+
+  LambEditor edit(HighProgram::Tail(ordered.Instructions().begin(),
+                                    ordered.Instructions().end()));
+  ASSERT_SUCCESS(edit.ReplaceOperand({2, 0}, 0));
+  auto rebound = std::move(edit).Finish();
+  order.order[1].collation = Collation::kCaseInsensitive;
+  auto mixed = ImportHigh(source, {order, distinct});
+
+  ASSERT_SUCCESS(rebound.GetStatus());
+  ASSERT_SUCCESS(mixed.GetStatus());
+  EXPECT_EQ(rebound.Instructions().back().op, HighOp::kDistinct);
+  EXPECT_TRUE(rebound.Instructions().back().provided_order.empty());
+  EXPECT_EQ(mixed.Instructions().back().op, HighOp::kDistinct);
+}
+
+TEST(HighProgramTest, WorkerRequestUsesAccessRowsAndStructuralEmptiness) {
+  LambCardinality input;
+  input.rows = 1;
+  input.access_rows = 1000000;
+  LambCardinality narrow;
+  narrow.rows = 1;
+  LambCardinality empty = input;
+  empty.upper_bound = 0;
+  empty.rows = 0;
+
+  EXPECT_EQ(input.WorkRows(), 1000000U);
+  EXPECT_EQ(narrow.RequestedDop(), 1U);
+  EXPECT_EQ(empty.RequestedDop(), 1U);
+  EXPECT_GE(input.RequestedDop(), narrow.RequestedDop());
+}
+
+TEST(HighProgramTest, RankingBoundNeedsPrivateTransparentInputs) {
+  auto call = std::make_shared<WindowFunctionCallExpression>();
+  call->function = "RANK";
+  call->order_by.push_back({.expression = ColumnValueExp("t.x")});
+  auto window = std::make_shared<WindowPlan>(
+      Input("t"), std::vector<NamedExpression>{{"rank_col", call}},
+      WindowMemoryPolicy{});
+  auto projected = [&](Expression second) {
+    return std::make_shared<ProjectionPlan>(
+        window, std::vector<NamedExpression>{{"r", ColumnValueExp("rank_col")},
+                                             {"x", std::move(second)}});
+  };
+  auto filter = [](Plan input, Expression bound) {
+    return std::make_shared<SelectionPlan>(
+        input,
+        BinaryExpressionExp(bound, BinaryOperation::kGreaterThan,
+                            ColumnValueExp("r")),
+        input->GetStats());
+  };
+  auto plain = projected(ColumnValueExp("t.x"));
+  auto bound = ConstantValueExp(Value(4));
+  auto selection = filter(plain, bound);
+  auto both = std::make_shared<SetOperationPlan>(
+      std::vector<Plan>{selection, plain}, SetOperationKind::kUnionAll);
+  auto computed = projected(BinaryExpressionExp(ConstantValueExp(Value(1)),
+                                                BinaryOperation::kDivide,
+                                                ColumnValueExp("t.x")));
+
+  auto eligible = ImportHigh(selection);
+  auto shared = ImportHigh(both);
+  auto unsafe = ImportHigh(filter(computed, bound));
+  auto parameter =
+      ImportHigh(filter(plain, std::make_shared<ParameterSlot>(0, Value(4))));
+
+  ASSERT_SUCCESS(eligible.GetStatus());
+  ASSERT_TRUE(eligible.Instructions()[1].ranking_limit);
+  EXPECT_EQ(eligible.Instructions()[1].ranking_limit->slot, 0U);
+  EXPECT_EQ(eligible.Instructions()[1].ranking_limit->limit, 3U);
+  EXPECT_TRUE(eligible.Instructions().back().predicate);
+  for (const auto* high : {&shared, &unsafe, &parameter}) {
+    ASSERT_SUCCESS(high->GetStatus());
+    EXPECT_FALSE(high->Instructions()[1].ranking_limit);
+  }
+  auto alias = std::make_shared<RelationRenamePlan>(
+      plain, "c", std::string(plain->GetSchema().Name()));
+  alias->SetSharedCte(true);
+  auto cte = ImportHigh(filter(alias, bound));
+  ASSERT_SUCCESS(cte.GetStatus());
+  EXPECT_FALSE(cte.Instructions()[1].ranking_limit);
+}
+
+TEST(HighProgramTest, TopKUsesAggregateSlotsAndKeepsTheOuterLimit) {
+  Plan reduce = std::make_shared<HashAggregatePlan>(
+      Input("t"),
+      AggregatePayload{
+          .group_keys = {NamedExpression("k", ColumnValueExp("t.k"))},
+          .aggregates = {NamedExpression(
+              "total", AggregateExpressionExp(AggregationType::kSum,
+                                              ColumnValueExp("t.x")))}});
+  Plan map = std::make_shared<ProjectionPlan>(
+      reduce, std::vector<NamedExpression>{{"s", ColumnValueExp("total")},
+                                           {"g", ColumnValueExp("k")}});
+  const std::vector<TopNKey> order{{.expression = ColumnValueExp("s"),
+                                    .ascending = false,
+                                    .nulls_first = true},
+                                   {.expression = ColumnValueExp("g"),
+                                    .ascending = true,
+                                    .nulls_first = false}};
+  Plan limit = std::make_shared<TopNPlan>(map, order, 2, 1);
+  Plan both = std::make_shared<SetOperationPlan>(std::vector<Plan>{map, limit},
+                                                 SetOperationKind::kUnionAll);
+
+  auto high = ImportHigh(limit);
+  auto ties = ImportHigh(std::make_shared<TopNPlan>(map, order, 2, 1, true));
+  auto shared = ImportHigh(both);
+
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto& hint = high.Instructions()[1].topk_hint;
+  ASSERT_TRUE(hint);
+  EXPECT_EQ(hint->keep_count, 3U);
+  ASSERT_EQ(hint->keys.size(), 2U);
+  EXPECT_EQ(hint->keys[0].agg_output_slot, 1U);
+  EXPECT_FALSE(hint->keys[0].ascending);
+  EXPECT_TRUE(hint->keys[0].nulls_first);
+  EXPECT_EQ(hint->keys[1].agg_output_slot, 0U);
+  EXPECT_EQ(high.Instructions().back().op, HighOp::kTopN);
+  EXPECT_EQ(high.Instructions().back().offset, 1U);
+  ASSERT_SUCCESS(ties.GetStatus());
+  ASSERT_SUCCESS(shared.GetStatus());
+  EXPECT_FALSE(ties.Instructions()[1].topk_hint);
+  EXPECT_FALSE(shared.Instructions()[1].topk_hint);
+}
+
+TEST(HighProgramTest, VectorRangeStaysOnAPrivateProjectedScan) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("vector_range_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  Column vector("v", ValueType::kBytes);
+  vector.SetVectorDimension(2);
+  const Schema schema("t", {Column("id", ValueType::kInt64), vector});
+  std::string payload;
+  ASSERT_SUCCESS(EncodeVectorPayload(std::vector<float>{1, 0}, &payload));
+  const Value query = Value::VectorFromPayload(payload);
+  {
+    auto w = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(w, schema).HasValue());
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(w, "t"));
+    ASSERT_TRUE(table.Insert(w.txn_, Row({Value(1), query})).HasValue());
+    ASSERT_TRUE(table.Insert(w.txn_, Row({Value(2), Value()})).HasValue());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(ctx, "t"));
+  FullScanPlan full(table, TableStatistics(schema).ScaleToRows(2));
+  auto scan = std::make_shared<FullScanPlan>(full, std::vector<slot_t>{1});
+  auto predicate = BinaryExpressionExp(
+      FunctionCallExp("cosine_distance",
+                      {ColumnValueExp("v"), ConstantValueExp(query)}),
+      BinaryOperation::kLessThan, ConstantValueExp(Value(0.2)));
+  auto select =
+      std::make_shared<SelectionPlan>(scan, predicate, scan->GetStats());
+  auto both = std::make_shared<SetOperationPlan>(
+      std::vector<Plan>{select, scan}, SetOperationKind::kUnionAll);
+
+  auto high = ImportHigh(select);
+  auto shared = ImportHigh(both);
+
+  ASSERT_SUCCESS(high.GetStatus());
+  ASSERT_TRUE(high.Instructions()[0].vector_range);
+  EXPECT_EQ(high.Instructions()[0].vector_range->schema_col, 0U);
+  EXPECT_TRUE(high.Instructions()[0].vector_range->strict_less);
+  EXPECT_TRUE(high.Instructions()[1].predicate);
+  ASSERT_SUCCESS(shared.GetStatus());
+  EXPECT_FALSE(shared.Instructions()[0].vector_range);
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(select, ctx, {}));
+  Row row;
+  ASSERT_TRUE(exec->Next(&row, nullptr));
+  EXPECT_EQ(row[0], query);
+  EXPECT_FALSE(exec->Next(&row, nullptr));
+  ASSERT_SUCCESS(exec->GetStatus());
+}
+
 TEST(HighProgramTest, SharedSlotExpiresAtLastConsumer) {
   auto input = Input("t");
   auto root = std::make_shared<SetOperationPlan>(
@@ -1068,6 +2144,61 @@ TEST(HighProgramTest, RejectsUnboundScan) {
   HighProgram program({scan});
 
   EXPECT_FALSE(program.Valid());
+}
+
+TEST(HighProgramTest, UnionAllRoutesJoinFiltersToEachPhysicalKey) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("union_filter_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("unused", ValueType::kInt64),
+            Column("b", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(w, schema).HasValue());
+    ASSIGN_OR_ASSERT_FAIL(Table, t, db->GetTable(w, "t"));
+    for (const auto& row : {Row({Value(1), Value(0), Value(2)}),
+                            Row({Value(2), Value(0), Value(1)}),
+                            Row({Value(), Value(0), Value(1)})})
+      ASSERT_TRUE(t.Insert(w.txn_, row).HasValue());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, t, db->GetTable(ctx, "t"));
+  auto branch = [&](const char* key) -> Plan {
+    auto scan = std::make_shared<FullScanPlan>(
+        t, TableStatistics(schema).ScaleToRows(3));
+    return std::make_shared<ProjectionPlan>(
+        scan, std::vector<NamedExpression>{{"k", ColumnValueExp(key)}});
+  };
+  auto concat = std::make_shared<SetOperationPlan>(
+      std::vector<Plan>{branch("t.a"), branch("t.b")},
+      SetOperationKind::kUnionAll);
+  auto build = std::make_shared<ValuesPlan>(
+      Schema("dim", {Column("id", ValueType::kInt64)}),
+      std::vector<Row>{Row({Value(1)})});
+  auto join = std::make_shared<ProductPlan>(
+      concat, std::vector<ColumnName>{ColumnName("k")}, build,
+      std::vector<ColumnName>{ColumnName("dim.id")}, JoinKind::kInner);
+  join->PreferDynamicFilter(false);
+  ResetRuntimeFilterPushdownTelemetry();
+  const ScopeExit stop([] { DisableRuntimeFilterPushdownTelemetry(); });
+
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(join, ctx, {}));
+  Row row;
+  size_t rows = 0;
+  while (exec->Next(&row, nullptr)) {
+    EXPECT_EQ(row, Row({Value(1), Value(1)}));
+    ++rows;
+  }
+
+  ASSERT_SUCCESS(exec->GetStatus());
+  EXPECT_EQ(rows, 3U);
+  const auto filters = GetRuntimeFilterPushdownTelemetry();
+  ASSERT_EQ(filters.size(), 2U);
+  EXPECT_EQ(filters[0].columns, std::vector<slot_t>{0});
+  EXPECT_EQ(filters[1].columns, std::vector<slot_t>{2});
 }
 
 TEST(HighProgramTest, RunsAfterOptimizerTreeIsDestroyed) {

@@ -128,6 +128,31 @@ class SqlEngineExtraTest : public ::testing::Test {
   std::unique_ptr<SqlEngine> engine_;
 };
 
+TEST_F(SqlEngineExtraTest, SelectOnlyEnforcesKindBeforeReplayAndPreparation) {
+  ASSERT_SUCCESS(context_->PreCommit());
+  *context_ = database_->BeginContext();
+  const std::string write = "UPDATE t SET k = 4 WHERE k = 1";
+  RunSql(engine_.get(), context_.get(), write);
+  const std::string read = "SELECT k FROM t WHERE k > 0 ORDER BY k LIMIT 3";
+  const std::vector<Row> expected = {Row({Value(2)}), Row({Value(3)}),
+                                     Row({Value(4)})};
+  ExpectQuery(read, expected);
+
+  engine_->RestrictToSelect();
+  const auto before = PlanCacheStats().replays.load();
+  ExpectQuery(read, expected);
+  EXPECT_GT(PlanCacheStats().replays.load(), before);
+  for (const auto* sql :
+       {"UPDATE t SET k = 5 WHERE k = 4", "DELETE FROM t", "DROP TABLE t",
+        "ANALYZE t", "EXPLAIN ANALYZE DELETE FROM t"}) {
+    SCOPED_TRACE(sql);
+    EXPECT_EQ(engine_->Execute(*context_, sql).GetStatus().GetCode(),
+              StatusCode::kInvalidArgument);
+  }
+
+  ExpectQuery(read, expected);
+}
+
 TEST_F(SqlEngineExtraTest,
        CommandsAndSetBranchesExposeVerifiedHighInstructions) {
   engine_->SetCapturePipelineExplain(true);
@@ -177,6 +202,25 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_NE(set.find("op=scan", first_scan + 1), std::string::npos) << set;
   ExpectQuery("SELECT k FROM cmd_src ORDER BY k",
               {Row({Value(1)}), Row({Value(2)})});
+}
+
+TEST_F(SqlEngineExtraTest, JoinMultiplicityPreservesExactFloatingSum) {
+  auto run = [&](const std::string& sql) {
+    RunSql(engine_.get(), context_.get(), sql);
+  };
+  run("CREATE TABLE a(g INT64,k INT64,v FLOAT64)");
+  run("CREATE TABLE b(k INT64)");
+  run("INSERT INTO a VALUES "
+      "(1,1,9007199254740991.0),(1,2,-27021597764222972.0)");
+  run("INSERT INTO b VALUES (1),(1),(1),(2)");
+  const std::string sql =
+      "SELECT a.g,SUM(a.v),COUNT(*) FROM a JOIN b ON a.k=b.k GROUP BY a.g";
+
+  // Rounding the product of the first value and three before adding
+  // the second value would yield zero.
+  for (const auto& suffix : {"", " HAVING COUNT(*)>0"}) {
+    ExpectQuery(sql + suffix, {Row({Value(1), Value(1.0), Value(4)})});
+  }
 }
 
 TEST_F(SqlEngineExtraTest, HavingKeepsItsPipelineSelection) {

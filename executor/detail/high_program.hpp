@@ -2,9 +2,11 @@
 #ifndef TINYLAMB_EXECUTOR_DETAIL_HIGH_PROGRAM_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_HIGH_PROGRAM_HPP
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -14,7 +16,9 @@
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
 #include "common/set_operation.hpp"
+#include "expression/aggregate_expression.hpp"
 #include "expression/named_expression.hpp"
+#include "table/table_statistics.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -44,6 +48,7 @@ enum class HighOp : uint8_t {
   kMultiIndexCoveringScan,
   kMinMaxIndex,
   kValues,
+  kPublishedInput,
   kDelta,
   kDummyScan,
   kEmpty,
@@ -70,6 +75,12 @@ enum class HighOp : uint8_t {
   kApply,
   kRecursiveCte
 };
+struct LambOrderKey {
+  size_t slot;
+  bool ascending;
+  std::optional<bool> nulls_first;
+  Collation collation;
+};
 struct HighOrderKey {
   Expression expression;
   bool ascending;
@@ -78,8 +89,56 @@ struct HighOrderKey {
   std::optional<size_t> column_slot{};
 };
 
+// Independent result spaces. Row maps and weights are edge operands, not
+// hidden SQL columns. The producer ordinal is local to a HighProgram.
+struct HighRows {
+  size_t producer;
+  bool operator==(const HighRows&) const = default;
+};
+struct HighMultiplicity {
+  size_t producer;
+  // Evaluated runs require all expressions to run before equal adjacent
+  // transitions can be coalesced. Full runs can arrive as representatives.
+  enum class Use : uint8_t { kOrdered, kEvaluatedRuns, kRuns };
+  Use use{Use::kOrdered};
+  bool operator==(const HighMultiplicity&) const = default;
+};
+// A projected bag may retain one input row for many matches. Input
+// ordinal distinguishes the two axes even when both refer to one CTE.
+struct HighRepeat {
+  HighRows rows;
+  HighMultiplicity matches;
+  size_t axis;
+};
+struct HighState {
+  size_t producer, slot;
+  bool operator==(const HighState&) const = default;
+};
+
+// Transition identity is independent of finalization (e.g. SUM and AVG
+// over the same DOUBLE share the exact sum and its non-null count).
+struct StateBindings {
+  std::vector<size_t> states, updates;
+  // Repeated inputs may be scaled only when the transition permits it.
+  // Dynamic input types are checked again when the batch is bound.
+  HighMultiplicity::Use use{HighMultiplicity::Use::kRuns};
+  std::vector<bool> exact_input;
+  void Define(const AggregateExpression* agg, const Schema& schema,
+              std::optional<size_t> column);
+
+  void Seal() { decltype(keys_){}.swap(keys_); }
+
+ private:
+  std::map<std::pair<size_t, AggregationType>, size_t> keys_;
+};
+
 struct HighInput {
   size_t producer;
+  [[nodiscard]] HighRows Rows() const { return {producer}; }
+  [[nodiscard]] HighMultiplicity Multiplicity(
+      HighMultiplicity::Use use = HighMultiplicity::Use::kOrdered) const {
+    return {producer, use};
+  }
   std::vector<uint8_t> required;
   // Last logical consumer of each producer slot in postorder. Runtime
   // release still waits for all concurrent consumers of a shared producer.
@@ -88,6 +147,22 @@ struct HighInput {
   std::vector<slot_t> keys{};
 };
 
+struct OocSharedCteState;
+struct CosineRangeFilter;
+struct HighRankingLimit {
+  size_t slot, limit;
+  [[nodiscard]] static bool Supports(std::span<const NamedExpression> outputs,
+                                     size_t slot);
+};
+struct HighTopKHint {
+  struct Key {
+    size_t agg_output_slot{};
+    bool ascending{true}, nulls_first{true};
+    Collation collation{Collation::kNone};
+  };
+  std::vector<Key> keys;
+  size_t keep_count{};
+};
 struct HighScan;
 struct HighJoin;
 struct HighSource;
@@ -100,12 +175,33 @@ struct HighRegion {
   Kind kind;
   std::shared_ptr<const SelectStatement> statement;
   size_t caller{}, begin{}, root{}, capture_base{};
+  size_t requested_dop{1};
   Schema outer;
   std::string work_table;
   std::vector<slot_t> captures;
   bool cacheable{};
   Status error{Status::kSuccess};
 };
+// An operation is identified within its lexical region, even when the
+// surrounding flat instruction array is relocated during composition.
+struct LambOrigin {
+  size_t region{}, operation{};
+  auto operator<=>(const LambOrigin&) const = default;
+};
+
+struct LambCardinality {
+  enum class Basis : uint8_t { kUnknown, kStatistics, kDerived, kExact };
+  Basis basis{Basis::kUnknown};
+  std::optional<size_t> rows, upper_bound, access_rows;
+  [[nodiscard]] bool KnownEmpty() const { return upper_bound == 0; }
+  [[nodiscard]] size_t WorkRows() const;
+  [[nodiscard]] size_t RequestedDop(size_t minimum = size_t{64} << 10) const;
+};
+
+// Only a fresh, single-statement import may specialize parameter values.
+// Region bodies and standalone imports may be replayed with different slots.
+enum class LambBinding { kReusable, kStatement };
+class LambEditor;
 class HighProgram {
  public:
   using Mask = std::vector<uint8_t>;
@@ -124,6 +220,8 @@ class HighProgram {
     std::optional<HighCommand> command;
     Schema schema;
     uint64_t resource_id{}, shared_cte{};
+    // Sealed, replayable input. Each activation constructs its own cursor.
+    std::shared_ptr<const OocSharedCteState> published;
     std::shared_ptr<const HighScan> scan;
     std::shared_ptr<const HighJoin> join;
     std::shared_ptr<const HighSource> source;
@@ -132,10 +230,20 @@ class HighProgram {
     // Group domain before selective filters and rows entering the reduction.
     // Used only for sizing, never to exclude keys or rows.
     size_t group_domain{}, input_rows{};
+    // Zero in these legacy planner counters means unknown. Only the
+    // cardinality analysis may turn it into a proof of emptiness.
+    size_t planned_rows{}, access_rows{};
+    LambOrigin origin{};
+    bool reduced_filter{};
+    std::optional<HighRankingLimit> ranking_limit;
+    std::shared_ptr<const HighTopKHint> topk_hint;
+    std::shared_ptr<const CosineRangeFilter> vector_range;
     size_t working_set_bytes{};
     std::string explain;
     std::vector<NamedExpression> columns, groups;
     std::vector<HighOrderKey> order, suffix;
+    std::vector<LambOrderKey> provided_order;
+    bool derived_unique{};
     Expression predicate;
     std::vector<Expression> readers;
     std::vector<ColumnName> left_keys, right_keys;
@@ -151,6 +259,17 @@ class HighProgram {
     Mask live;
     // Total ordinal mapping when the node only renames/reorders input values.
     std::vector<size_t> projection;
+    // State definitions in expression order. Finalizers reference their
+    // transition by typed ID, including multiple reads of one transition.
+    struct Transition {
+      HighState state;
+      Expression aggregate;
+    };
+    std::optional<HighRepeat> repeat{};
+    std::vector<Transition> transitions{};
+    std::shared_ptr<const StateBindings> bindings{};
+    std::vector<NamedExpression> finalizers{};
+    Expression final_filter{};
   };
 
   // Append bound unary instructions before running backward data flow.
@@ -158,6 +277,9 @@ class HighProgram {
   using Tail = std::vector<Node>;
   explicit HighProgram(std::vector<Node> instructions);
   [[nodiscard]] std::span<const Node> Instructions() const { return nodes_; }
+  [[nodiscard]] const LambCardinality& Cardinality(size_t id) const {
+    return cardinality_.at(id);
+  }
   [[nodiscard]] bool Valid() const { return status_.ok(); }
   [[nodiscard]] const Status& GetStatus() const { return status_; }
   [[nodiscard]] const Input& Output() const { return output_; }
@@ -174,14 +296,78 @@ class HighProgram {
                                     HighProgram body);
   [[nodiscard]] Status BuildRegions(TransactionContext&, const RegionBinder&,
                                     const Schema*, size_t);
-  void EliminateRedundantFilters();
+  friend class LambEditor;
+  HighProgram() = default;
+  void RunLambPipeline(LambEditor&& edit);
+  struct PassStats {
+    size_t revision{}, rewritten_filters{}, uses{}, live_slots{};
+  } passes_;
+  void BindInstructions();
   void AnalyzeLiveness();
+  void AnalyzeOrder();
+  void PlanConsumerHints(const LambEditor& edit);
   void Propagate(Node& node);
   Status BindOperands(Node& node);
   Status status_{Status::kSuccess};
   Input output_{};
   std::vector<Node> nodes_;
+  std::vector<LambCardinality> cardinality_;
+  size_t region_count_{1};
 };
+
+// An edit owns a single imported region. Ordinals stay stable for the
+// lifetime of the edit. Publish only through HighProgram, which rebinds all
+// derived operands and verifies the result.
+class LambEditor {
+ public:
+  struct Use {
+    size_t user, operand;
+    auto operator<=>(const Use&) const = default;
+  };
+  // Input distributions are needed only while refining imported selections.
+  using FilterInputs = std::map<size_t, TableStatistics>;
+  explicit LambEditor(HighProgram::Tail code, FilterInputs filters = {},
+                      LambBinding binding = LambBinding::kReusable);
+  [[nodiscard]] const Status& GetStatus() const { return status_; }
+  [[nodiscard]] size_t Revision() const { return revision_; }
+  [[nodiscard]] std::span<const Use> Users(size_t producer) const {
+    return users_.at(producer);
+  }
+  [[nodiscard]] std::span<const LambCardinality> Cardinalities();
+  [[nodiscard]] Status ReplaceOperand(Use use, size_t producer);
+  [[nodiscard]] HighProgram Finish() &&;
+
+ private:
+  friend class HighProgram;
+  struct FilterEdit {
+    size_t id;
+    Expression predicate;
+  };
+  struct FilterFacts {
+    size_t revision;
+    std::vector<FilterEdit> redundant;
+  };
+  // Each editor owns one region. Results never survive a successful edit
+  // or escape to a different activation through a global cache.
+  struct LambAnalyses {
+    std::optional<FilterFacts> filters;
+    std::optional<std::vector<LambCardinality>> cardinality;
+  } analyses_;
+  void Changed();
+  [[nodiscard]] FilterFacts AnalyzeFilters() const;
+  [[nodiscard]] Status RemoveRedundantFilters(FilterFacts facts);
+  HighProgram::Tail nodes_;
+  FilterInputs filter_inputs_;
+  LambBinding binding_;
+  Status status_;
+  size_t revision_{};
+  std::vector<std::vector<Use>> users_;
+};
+
+// Before binding only the original instructions are in scope. After binding,
+// output identifies the main root, followed by zero or more lexical regions.
+[[nodiscard]] Status VerifyLamb(std::span<const HighProgram::Node> code,
+                                const HighInput& output);
 
 // Only the binder owns lexical CTE plans. Child scopes expire before lowering.
 struct HighRegionScope {
@@ -191,15 +377,16 @@ struct HighRegionScope {
 // Transfer filters may read an independent input program or reuse a build.
 // All resource IDs are values. No optimizer tree is kept alive by a transfer.
 struct HighTransfer {
-  std::optional<HighProgram> input;
+  std::optional<size_t> input;
   uint64_t source{}, target{}, build{};
   bool build_left{}, backward{};
   std::vector<slot_t> src_key_slots, dst_key_slots;
   std::vector<ValueType> key_types;
 };
 struct HighMemory {
-  size_t working_set{}, stream{}, extra{}, minimum{size_t{64} << 10};
-  bool known_empty{}, force_blocking{};
+  LambCardinality input;
+  size_t working_set{}, stream{}, minimum{size_t{64} << 10};
+  bool force_blocking{};
 };
 struct HighQuery {
   HighProgram program;

@@ -55,7 +55,6 @@ namespace tinylamb {
 using namespace high_detail;
 namespace {
 using PK = PlanKind;
-using TT = TypeTag;
 using std::make_shared;
 using std::optional;
 using std::vector;
@@ -65,88 +64,6 @@ const T* As(const PlanBase* b) noexcept {
   return static_cast<const T*>(b);
 }
 bool EnvOff(const char* name) { return platform::EnvTruthy(name); }
-size_t EstimateStreamMemoryBytes(const PlanBase* plan,
-                                 size_t extra_per_row = 0) noexcept {
-  return plan == nullptr ? 0
-                         : EstimateRowSetMemoryBytes(
-                               plan->EmitRowCount(),
-                               plan->GetSchema().ColumnCount(), extra_per_row);
-}
-
-const PlanBase* StreamingUnaryChild(const PlanBase* base) noexcept {
-  switch (base->NodeKind()) {
-    case PK::kRelationRename:
-      return As<RelationRenamePlan>(base)->GetSource().get();
-    case PK::kSelection:
-      return As<SelectionPlan>(base)->Src().get();
-    case PK::kProjection:
-      return As<ProjectionPlan>(base)->GetSource().get();
-    case PK::kLimit:
-      return As<LimitPlan>(base)->Src().get();
-    case PK::kSortDistinct:
-      return As<SortDistinctPlan>(base)->Child().get();
-    default:
-      return nullptr;
-  }
-}
-
-const PlanBase* WholeChildBufferedInput(const PlanBase* base) noexcept {
-  switch (base->NodeKind()) {
-    case PK::kSort:
-      return As<SortPlan>(base)->Child().get();
-    case PK::kWindow:
-      return As<WindowPlan>(base)->GetSource().get();
-    case PK::kIncrementalSort:
-      return As<IncrementalSortPlan>(base)->Child().get();
-    default:
-      return nullptr;
-  }
-}
-
-bool IsKnownZeroRowPlan(  // NOLINT(misc-no-recursion)
-    const PlanBase* base, size_t depth = 0) noexcept {
-  if (base == nullptr || depth >= 64) {
-    return base == nullptr;
-  }
-  if (const PlanBase* c = StreamingUnaryChild(base)) {
-    return IsKnownZeroRowPlan(c, depth + 1);
-  }
-  if (const PlanBase* c = WholeChildBufferedInput(base)) {
-    return IsKnownZeroRowPlan(c, depth + 1);
-  }
-  switch (base->NodeKind()) {
-    case PK::kEmpty:
-      return true;
-    case PK::kValues:
-      return base->EmitRowCount() == 0;
-    case PK::kTopN:
-      return IsKnownZeroRowPlan(As<TopNPlan>(base)->Child().get(), depth + 1);
-    case PK::kDistinct:
-      return IsKnownZeroRowPlan(As<DistinctPlan>(base)->Child().get(),
-                                depth + 1);
-    case PK::kSample:
-      return IsKnownZeroRowPlan(As<SamplePlan>(base)->Child().get(), depth + 1);
-    case PK::kUnnest: {
-      const auto* u = As<UnnestPlan>(base);
-      return u->Child() != nullptr &&
-             IsKnownZeroRowPlan(u->Child().get(), depth + 1);
-    }
-    case PK::kAggregation: {
-      const auto* agg = As<AggregationPlan>(base);
-      // Scalar aggregation always emits 1 row even on 0 input rows.
-      return !agg->GroupKeys().empty() &&
-             IsKnownZeroRowPlan(agg->Child().get(), depth + 1);
-    }
-    case PK::kGroupBy: {
-      const auto* gb = As<GroupByPlan>(base);
-      return gb->EmitRowCount() == 0 &&
-             IsKnownZeroRowPlan(gb->Child().get(), depth + 1);
-    }
-    default:
-      return false;
-  }
-}
-
 class BoundFragment final : public PlanBase {
  public:
   BoundFragment(Plan input, HighProgram::Tail instructions)
@@ -282,6 +199,9 @@ class BoundFragment final : public PlanBase {
  private:
   TableStatistics OutputStats() const {
     if (!child) {
+      if (code.front().op == HighOp::kPublishedInput)
+        return plan_detail::MakeSchemaStats(GetSchema(),
+                                            code.front().input_rows);
       const auto& scan = code.front().scan;
       return plan_detail::MakeSchemaStats(
           GetSchema(),
@@ -313,352 +233,39 @@ class BoundFragment final : public PlanBase {
   }
   TableStatistics stats_;
 };
-bool HasUnestimatedInput(  // NOLINT(misc-no-recursion)
-    const PlanBase* base, size_t depth = 0) noexcept {
-  if (base == nullptr || depth >= 64) {
-    return false;
-  }
-  if (const PlanBase* c = StreamingUnaryChild(base)) {
-    return HasUnestimatedInput(c, depth + 1);
-  }
-  if (const PlanBase* c = WholeChildBufferedInput(base)) {
-    return HasUnestimatedInput(c, depth + 1);
-  }
-  switch (base->NodeKind()) {
-    case PK::kOther:
-      return true;
-    case PK::kSetOperation:
-      return rg::any_of(As<SetOperationPlan>(base)->Children(),
-                        [depth](const Plan& ch) {
-                          return HasUnestimatedInput(ch.get(), depth + 1);
-                        });
-    case PK::kTopN:
-      return HasUnestimatedInput(As<TopNPlan>(base)->Child().get(), depth + 1);
-    case PK::kDistinct:
-      return HasUnestimatedInput(As<DistinctPlan>(base)->Child().get(),
-                                 depth + 1);
-    default:
-      return false;
-  }
-}
-
-size_t FloorIfUnknown(size_t own, const PlanBase* child) noexcept {
-  if (HasUnestimatedInput(child)) {
-    return std::max(own, kUnknownCardinalityGrantFloor);
-  }
-  return own == 0 && !IsKnownZeroRowPlan(child) ? kUnknownCardinalityGrantFloor
-                                                : own;
-}
-
-// Recursively sums blocking working-set estimates across `base` so outer scalar
-// aggregates or LIMIT wrappers do not crush the memory grant.
-size_t EstimatePlanMemoryBytes(  // NOLINT(misc-no-recursion)
-    const PlanBase* base, size_t depth = 0) noexcept {
-  if (base == nullptr || depth >= 256) {
-    return 0;
-  }
-  if (const PlanBase* c = StreamingUnaryChild(base)) {
-    return EstimatePlanMemoryBytes(c, depth + 1);
-  }
-  if (const PlanBase* c = WholeChildBufferedInput(base)) {
-    return SaturatingAdd(EstimatePlanMemoryBytes(c, depth + 1),
-                         FloorIfUnknown(EstimateStreamMemoryBytes(c), c));
-  }
-  switch (base->NodeKind()) {
-    case PK::kOther: {
-      const auto* part = dynamic_cast<const BoundFragment*>(base);
-      return part ? EstimatePlanMemoryBytes(part->child.get(), depth + 1) : 0;
-    }
-    case PK::kTopN: {
-      const auto* topn = As<TopNPlan>(base);
-      const PlanBase* child = topn->Child().get();
-      const bool unknown_child = HasUnestimatedInput(child);
-      const size_t child_rows = child != nullptr ? child->EmitRowCount() : 0;
-      const size_t keep_cap = SaturatingAdd(topn->Limit(), topn->Offset());
-      const size_t buffered =
-          topn->WithTies()
-              ? child_rows
-              : (unknown_child ? keep_cap : std::min(child_rows, keep_cap));
-      const size_t cols =
-          (child != nullptr ? child : base)->GetSchema().ColumnCount();
-      size_t own = EstimateRowSetMemoryBytes(buffered, cols);
-      if (topn->WithTies()) {
-        own = FloorIfUnknown(own, child);
-      } else if (unknown_child) {
-        // Bound fragments can have uncertain
-        // cardinality; give bounded TopN enough headroom for wide VARCHAR rows.
-        own = std::max<size_t>(own, size_t{4} << 20);
-      }
-      return SaturatingAdd(EstimatePlanMemoryBytes(child, depth + 1), own);
-    }
-    case PK::kDistinct: {
-      const PlanBase* child = As<DistinctPlan>(base)->Child().get();
-      const size_t own =
-          FloorIfUnknown(std::max(EstimateStreamMemoryBytes(base, 32),
-                                  EstimateStreamMemoryBytes(child, 32)),
-                         child);
-      return SaturatingAdd(EstimatePlanMemoryBytes(child, depth + 1), own);
-    }
-    case PK::kAggregation: {
-      const auto* agg = As<AggregationPlan>(base);
-      const PlanBase* child = agg->Child().get();
-      const size_t child_mem = EstimatePlanMemoryBytes(child, depth + 1);
-      const bool needs_full_buf =
-          rg::any_of(agg->Aggregates(), [](const NamedExpression& ne) {
-            if (!ne.expression || ne.expression->Type() != TT::kAggregateExp) {
-              return false;
-            }
-            const auto& ae = ne.expression->AsAggregateExpression();
-            return ae.Distinct() || ae.NeedsGroupContext();
-          });
-      size_t own = 0;
-      if (!agg->GroupKeys().empty() || needs_full_buf) {
-        size_t est = EstimateStreamMemoryBytes(base, 64);
-        if (needs_full_buf) {
-          const size_t full_est = EstimateStreamMemoryBytes(child, 128);
-          est =
-              std::max(est, full_est > (std::numeric_limits<size_t>::max() / 4)
-                                ? std::numeric_limits<size_t>::max()
-                                : full_est * 4);
-        } else if (agg->Having() != nullptr && child != nullptr &&
-                   child->EmitRowCount() > 0) {
-          // HAVING filters after building the full pre-HAVING group table.
-          const size_t pre_having_groups =
-              std::max<size_t>(1, child->EmitRowCount() / 4);
-          est = std::max(
-              est, EstimateRowSetMemoryBytes(
-                       pre_having_groups, base->GetSchema().ColumnCount(), 64));
-        }
-        own = FloorIfUnknown(est, child);
-        const bool has_varchar_key =
-            rg::any_of(agg->GroupKeys(), [&](const NamedExpression& ne) {
-              if (!ne.expression) {
-                return false;
-              }
-              const Schema& cs = base->GetSchema();
-              for (size_t i = 0;
-                   i < agg->GroupKeys().size() && i < cs.ColumnCount(); ++i) {
-                if (cs.GetColumn(i).Type() == ValueType::kVarChar) {
-                  return true;
-                }
-              }
-              return false;
-            });
-        if (has_varchar_key) {
-          const size_t acc_rows =
-              child != nullptr ? child->AccessRowCount() : 0;
-          if (acc_rows > 0) {
-            const size_t vc_bpr =
-                std::max<size_t>(128, base->GetSchema().ColumnCount() * 48);
-            own = std::max(own, SaturatingMul(acc_rows, vc_bpr));
-          } else {
-            own = std::max<size_t>(own, size_t{256U} << 20U);
-          }
-        }
-      }
-      return SaturatingAdd(child_mem, own);
-    }
-    case PK::kGroupBy: {
-      const PlanBase* child = As<GroupByPlan>(base)->Child().get();
-      return SaturatingAdd(
-          EstimatePlanMemoryBytes(child, depth + 1),
-          FloorIfUnknown(EstimateStreamMemoryBytes(base, 64), child));
-    }
-    case PK::kProduct: {
-      const auto* prod = As<ProductPlan>(base);
-      size_t total = SaturatingAdd(
-          EstimatePlanMemoryBytes(prod->Left().get(), depth + 1),
-          EstimatePlanMemoryBytes(prod->Right().get(), depth + 1));
-      if (prod->Right() != nullptr) {
-        const bool is_equi =
-            !prod->LeftKeys().empty() &&
-            prod->LeftKeys().size() == prod->RightKeys().size();
-        const PlanBase* side = (is_equi && prod->BuildLeft())
-                                   ? prod->Left().get()
-                                   : prod->Right().get();
-        // OocHashBuildSink spills at budget_bytes_ / 2 and join build inputs
-        // can exceed cardinality / VARCHAR-width estimates; request 4x headroom
-        // (clamped by QueryMemoryCoordinator to available query pool capacity).
-        size_t build_est = FloorIfUnknown(
-            EstimateStreamMemoryBytes(side, is_equi ? 32 : 0), side);
-        if (side != nullptr && side->NodeKind() != PK::kFullScan &&
-            side->EmitRowCount() <= 16 && !IsKnownZeroRowPlan(side)) {
-          build_est = std::max(build_est, kUnknownCardinalityGrantFloor);
-        }
-        const size_t headroom =
-            (side != nullptr && side->NodeKind() == PK::kProduct) ? 16 : 4;
-        total = SaturatingAdd(total, SaturatingMul(build_est, headroom));
-      }
-      return total;
-    }
-    case PK::kSetOperation: {
-      const auto* setop = As<SetOperationPlan>(base);
-      const bool buffers = setop->Operation() != SetOperationKind::kUnionAll;
-      size_t total = 0;
-      for (const Plan& child : setop->Children()) {
-        total = SaturatingAdd(total,
-                              EstimatePlanMemoryBytes(child.get(), depth + 1));
-        if (buffers) {
-          total = SaturatingAdd(
-              total, FloorIfUnknown(EstimateStreamMemoryBytes(child.get(), 32),
-                                    child.get()));
-        }
-      }
-      return total;
-    }
-    case PK::kMergeJoin: {
-      const auto* mj = As<MergeJoinPlan>(base);
-      return SaturatingAdd(
-          EstimatePlanMemoryBytes(mj->Left().get(), depth + 1),
-          EstimatePlanMemoryBytes(mj->Right().get(), depth + 1));
-    }
-    case PK::kBandJoin: {
-      const auto* bj = As<BandJoinPlan>(base);
-      return SaturatingAdd(
-          EstimatePlanMemoryBytes(bj->Left().get(), depth + 1),
-          EstimatePlanMemoryBytes(bj->Right().get(), depth + 1));
-    }
-    case PK::kLateMaterializationJoin:
-      return EstimatePlanMemoryBytes(
-          As<LateMaterializationJoinPlan>(base)->Left().get(), depth + 1);
-    case PK::kZigZagJoin: {
-      const auto* zz = As<ZigZagJoinPlan>(base);
-      return SaturatingAdd(
-          EstimatePlanMemoryBytes(zz->Left().get(), depth + 1),
-          EstimatePlanMemoryBytes(zz->Right().get(), depth + 1));
-    }
-    case PK::kApply: {
-      const auto* app = As<ApplyPlan>(base);
-      const size_t total = SaturatingAdd(
-          EstimatePlanMemoryBytes(app->Child().get(), depth + 1),
-          EstimatePlanMemoryBytes(app->InnerChild().get(), depth + 1));
-      return SaturatingAdd(
-          total,
-          FloorIfUnknown(EstimateStreamMemoryBytes(base), app->Child().get()));
-    }
-    case PK::kRecursiveCte: {
-      const size_t est = EstimateStreamMemoryBytes(base, 32);
-      return est == 0 ? kUnknownCardinalityGrantFloor : est;
-    }
-    case PK::kBitmapScan:
-    case PK::kMultiIndexCoveringScan:
-      return EstimateRowSetMemoryBytes(base->EmitRowCount(), 1);
-    case PK::kSample: {
-      const auto* samp = As<SamplePlan>(base);
-      const PlanBase* child = samp->Child().get();
-      const size_t child_mem = EstimatePlanMemoryBytes(child, depth + 1);
-      if (samp->Spec().method != TableSampleMethod::kReservoir) {
-        return child_mem;
-      }
-      return SaturatingAdd(
-          child_mem,
-          FloorIfUnknown(EstimateStreamMemoryBytes(base, 32), child));
-    }
-    case PK::kUnnest:
-      return EstimatePlanMemoryBytes(As<UnnestPlan>(base)->Child().get(),
-                                     depth + 1);
-    default:
-      return 0;
-  }
-}
-
-bool ChildHasAnyOrder(const Plan& child) {
-  if (!child) {
-    return false;
-  }
-  const Schema& schema = child->GetSchema();
-  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    const Expression col = ColumnValueExp(schema.GetColumn(i).Name());
-    if (child->IsOrderedBy({col}, {true}) ||
-        child->IsOrderedBy({col}, {false})) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool ChildOrderedOnPermutation(const Plan& child,
-                               const vector<Expression>& keys) {
-  const size_t n = keys.size();
-  vector<bool> used(n, false);
+// Ask opaque physical producers for a prefix once. Relational operations
+// above them derive their own order from LambIR slot mappings.
+std::vector<LambOrderKey> ImportOrder(const PlanBase& source) {
+  const auto& schema = source.GetSchema();
+  const auto width = schema.ColumnCount();
+  std::vector<LambOrderKey> result;
   vector<Expression> prefix;
-  vector<bool> dirs;
-  prefix.reserve(n);
-  dirs.reserve(n);
-  for (size_t step = 0; step < n; ++step) {
-    bool matched = false;
-    for (size_t i = 0; i < n; ++i) {
-      if (used[i]) {
-        continue;
+  vector<bool> ascending;
+  vector<bool> used(width);
+  while (result.size() < std::min<size_t>(width, 16)) {
+    const size_t before = result.size();
+    for (size_t slot = 0; slot < width; ++slot) {
+      if (used[slot]) continue;
+      const auto& name = schema.GetColumn(slot).Name();
+      if (schema.Offset(name) != static_cast<int>(slot)) continue;
+      prefix.push_back(ColumnValueExp(name));
+      ascending.push_back(true);
+      if (!source.IsOrderedBy(prefix, ascending)) {
+        ascending.back() = false;
+        if (!source.IsOrderedBy(prefix, ascending)) {
+          prefix.pop_back();
+          ascending.pop_back();
+          continue;
+        }
       }
-      prefix.push_back(keys[i]);
-      dirs.push_back(true);
-      if (child->IsOrderedBy(prefix, dirs)) {
-        used[i] = true;
-        matched = true;
-        break;
-      }
-      dirs.back() = false;
-      if (child->IsOrderedBy(prefix, dirs)) {
-        used[i] = true;
-        matched = true;
-        break;
-      }
-      prefix.pop_back();
-      dirs.pop_back();
+      result.push_back(
+          {slot, ascending.back(), std::nullopt, source.OrderCollation()});
+      used[slot] = true;
+      break;
     }
-    if (!matched) {
-      return false;
-    }
+    if (result.size() == before) break;
   }
-  return true;
-}
-
-bool ChildOrderedOnAllColumns(const Plan& child) {
-  if (!child || child->OrderCollation() != Collation::kBinary) {
-    return false;
-  }
-  const Schema& schema = child->GetSchema();
-  const size_t n = schema.ColumnCount();
-  if (n == 0 || n > 16) {
-    return false;
-  }
-  vector<Expression> col_exprs;
-  col_exprs.reserve(n);
-  for (size_t i = 0; i < n; ++i) {
-    const ColumnName& name = schema.GetColumn(i).Name();
-    if (schema.Offset(name) != static_cast<int>(i)) {
-      return false;
-    }
-    col_exprs.push_back(ColumnValueExp(name));
-  }
-  return ChildOrderedOnPermutation(child, col_exprs);
-}
-
-bool ChildOrderedOnExpressions(const Plan& child,
-                               const vector<Expression>& keys) {
-  if (!child || keys.empty() || keys.size() > 16) {
-    return false;
-  }
-  const Schema& schema = child->GetSchema();
-  bool any_ci = false;
-  for (const Expression& k : keys) {
-    if (!k) {
-      return false;
-    }
-    if (CollationOfExpression(k) == Collation::kCaseInsensitive) {
-      any_ci = true;
-      continue;
-    }
-    if (const auto off = ResolveColumnExprOffset(schema, k);
-        off.has_value() &&
-        static_cast<Collation>(schema.GetColumn(*off).GetCollation()) ==
-            Collation::kCaseInsensitive) {
-      any_ci = true;
-    }
-  }
-  const bool child_ci = child->OrderCollation() == Collation::kCaseInsensitive;
-  return any_ci == child_ci && ChildOrderedOnPermutation(child, keys);
+  return result;
 }
 
 const Index* ZigZagIndexOf(const Plan& plan) {
@@ -678,24 +285,10 @@ const Index* ZigZagIndexOf(const Plan& plan) {
 }
 
 void BindHighProperties(const PlanBase& plan, HighProgram::Node& ins) {
-  if (ins.op == HighOp::kDistinct) {
-    const auto& dist = static_cast<const DistinctPlan&>(plan);
-    if (!dist.HasDistinctOn() && ChildOrderedOnAllColumns(dist.Child()))
-      ins.op = HighOp::kUniqueAdjacent;
-    else
-      ins.ordered = ChildHasAnyOrder(dist.Child());
-  } else if (ins.op == HighOp::kWindow) {
+  if (ins.op == HighOp::kWindow) {
     const auto& win = static_cast<const WindowPlan&>(plan);
     ins.spill_capable = win.SpillCapable();
     ins.budget = win.Memory().memory_budget_bytes;
-    ins.ordered = !ins.spill_capable && ChildHasAnyOrder(win.GetSource());
-    if (win.CallsShareOnePartitionKey() && !ins.columns.empty()) {
-      const auto& first = ins.columns[0].expression;
-      if (first && first->Type() == TT::kWindowFunctionExp)
-        ins.partition_ordered = ChildOrderedOnExpressions(
-            win.GetSource(),
-            first->AsWindowFunctionCallExpression().partition_by);
-    }
   } else if (ins.op == HighOp::kReduce) {
     const auto& agg = static_cast<const AggregationPlan&>(plan);
     ins.label = agg.StrategyName();
@@ -747,16 +340,23 @@ void BindHighProperties(const PlanBase& plan, HighProgram::Node& ins) {
 Status PipelineLowering::LowerNode(const Plan& plan, TransactionContext& ctx,
                                    const HighBinder& hook, PipelineGraph* graph,
                                    LoweredStream* out) {
-  return LowerOutput(ctx, graph, out, ImportHigh(plan, {}, hook));
+  return LowerOutput(
+      ctx, graph, out,
+      ImportHigh(plan, {}, hook,
+                 graph && !graph->state_plan ? LambBinding::kStatement
+                                             : LambBinding::kReusable));
 }
 
 HighQuery PipelineLowering::Bind(
     const Plan& plan, TransactionContext& ctx, const HighBinder& binder,
     HighProgram::Tail tail, const PipelineContext::SubqueryExecuteFn& scope) {
-  HighQuery query{ImportHigh(plan, std::move(tail), binder), {}, {}};
+  const auto tail_size = tail.size();
+  HighQuery query{
+      ImportHigh(plan, std::move(tail), binder, LambBinding::kStatement),
+      {},
+      {}};
   query.program.BindRegions(ctx, scope.bind,
                             scope.outer_alias ? &*scope.outer_alias : nullptr);
-  query.memory.working_set = EstimatePlanMemoryBytes(plan.get());
   // A shared producer contributes once, even across multiple set inputs.
   const auto main_end =
       query.program.Valid() && !query.program.Instructions().empty()
@@ -766,24 +366,34 @@ HighQuery PipelineLowering::Bind(
     query.memory.working_set =
         SaturatingAdd(query.memory.working_set, node.working_set_bytes);
   }
-  query.memory.stream = EstimateStreamMemoryBytes(plan.get());
-  query.memory.known_empty = IsKnownZeroRowPlan(plan.get());
+  // The grant covers the input of the SQL tail, even if a later LIMIT or
+  // scalar aggregate emits only one row. Appended regions follow the root.
+  if (main_end > tail_size) {
+    const size_t id = main_end - tail_size - 1;
+    const auto& estimate = query.program.Cardinality(id);
+    query.memory.stream = EstimateRowSetMemoryBytes(
+        estimate.rows.value_or(0),
+        query.program.Instructions()[id].schema.ColumnCount());
+    query.memory.input = estimate;
+  } else if (!plan) {
+    query.memory.input.upper_bound = 0;
+  }
   if (!plan || EnvOff("TINYLAMB_DISABLE_RPT")) return query;
   RptTransferOptions options;
   if (EnvOff("TINYLAMB_DISABLE_RPT_BACKWARD")) options.enable_backward = false;
-  auto rpt = ExtractRptForwardPlan(plan, options);
+  auto rpt = ExtractRptForwardPlan(query.program, options);
   for (auto& edge : rpt.edges) {
     if (!edge.dst_leaf || edge.src_key_slots.empty()) continue;
     HighTransfer transfer;
-    if (const auto* join = edge.producer_join) {
-      transfer.build = join->ResourceId();
+    if (edge.producer_join) {
+      transfer.build = edge.producer_join;
       transfer.build_left = edge.producer_builds_left;
     } else {
-      if (!edge.src_subtree || !edge.src_leaf) continue;
-      transfer.source = edge.src_leaf->ResourceId();
-      transfer.input = ImportHigh(edge.src_subtree, {}, binder);
+      if (!edge.src_leaf) continue;
+      transfer.source = edge.src_leaf;
+      transfer.input = edge.src_subtree;
     }
-    transfer.target = edge.dst_leaf->ResourceId();
+    transfer.target = edge.dst_leaf;
     transfer.src_key_slots = std::move(edge.src_key_slots);
     transfer.dst_key_slots = std::move(edge.dst_key_slots);
     transfer.key_types = std::move(edge.key_types);
@@ -803,12 +413,8 @@ HighProgram::Tail PipelineLowering::BindOutput(
     return n;
   };
   if (options.apply_post_distinct && (!plan || !plan->EnforcesDistinct())) {
-    auto& n = append(options.post_distinct_key_cols.empty() &&
-                             ChildOrderedOnAllColumns(plan)
-                         ? HighOp::kUniqueAdjacent
-                         : HighOp::kDistinct);
+    auto& n = append(HighOp::kDistinct);
     n.key_slots = options.post_distinct_key_cols;
-    n.ordered = options.post_sort_keys.empty() && ChildHasAnyOrder(plan);
   }
   if (!options.post_sort_keys.empty() || options.post_limit ||
       options.post_offset) {
@@ -835,7 +441,6 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
     const Plan& plan, TransactionContext& ctx,
     const PipelineLoweringOptions& options) {
   PipelineGraph graph;
-  graph.requested_dop = std::max<size_t>(1, options.requested_dop);
   graph.capture_explain = options.capture_explain;
   graph.subquery_executor = options.subquery_executor;
   if (options.keep_plan_explain_text && plan != nullptr) {
@@ -844,21 +449,12 @@ StatusOr<PipelineGraph> PipelineLowering::Lower(
     graph.plan_explain_text = oss.str();
   }
   auto tail = BindOutput(plan, options);
-  size_t extra_est =
-      (options.apply_post_distinct || !options.post_sort_keys.empty())
-          ? EstimateStreamMemoryBytes(plan.get())
-          : 0;
-  if ((options.apply_post_distinct || !options.post_sort_keys.empty()) &&
-      HasUnestimatedInput(plan.get())) {
-    const size_t unknown_floor =
-        (!options.apply_post_distinct && options.post_limit.has_value())
-            ? size_t{4} << 20
-            : kUnknownCardinalityGrantFloor;
-    extra_est = std::max(extra_est, unknown_floor);
-  }
   auto query = Bind(plan, ctx, options.bind_high, std::move(tail),
                     graph.subquery_executor);
-  query.memory.extra = extra_est;
+  graph.requested_dop =
+      options.requested_dop == PipelineLoweringOptions::kAutoDop
+          ? query.memory.input.RequestedDop(query.memory.minimum)
+          : options.requested_dop;
   RETURN_IF_FAIL(LowerHigh(query, ctx, &graph));
   return graph;
 }
@@ -1033,6 +629,7 @@ struct Importer {
   using Node = HighProgram::Node;
   std::vector<Node> nodes_;
   std::unordered_map<const PlanBase*, size_t> ids_;
+  LambEditor::FilterInputs filters_;
   const HighBinder& binder;
   explicit Importer(const HighBinder& bind) : binder(bind) {}
   size_t Append(std::optional<size_t> input, HighProgram::Tail tail) {
@@ -1044,17 +641,27 @@ struct Importer {
     return *input;
   }
   size_t Add(const Plan& binding);
-  std::vector<Node> Build(const Plan& root, HighProgram::Tail tail) {
-    if (!root) return {};
-    Append(Add(root), std::move(tail));
-    return std::move(nodes_);
+  HighProgram Build(const Plan& root, HighProgram::Tail tail,
+                    LambBinding binding) {
+    if (root) Append(Add(root), std::move(tail));
+    if (rg::any_of(nodes_, [](const Node& n) {
+          return n.op == HighOp::kDistinct || n.op == HighOp::kWindow;
+        })) {
+      for (const auto& [source, id] : ids_) {
+        auto& n = nodes_[id];
+        if (n.inputs.empty() && n.scan &&
+            (n.scan->reports_order || n.scan->index))
+          n.provided_order = ImportOrder(*source);
+      }
+    }
+    return LambEditor(std::move(nodes_), std::move(filters_), binding).Finish();
   }
 };
 }  // namespace
 
 HighProgram ImportHigh(const Plan& plan, HighProgram::Tail tail,
-                       const HighBinder& binder) {
-  return HighProgram(Importer(binder).Build(plan, std::move(tail)));
+                       const HighBinder& binder, LambBinding binding) {
+  return Importer(binder).Build(plan, std::move(tail), binding);
 }
 
 size_t Importer::Add(const Plan& binding) {
@@ -1065,6 +672,8 @@ size_t Importer::Add(const Plan& binding) {
     if (child) producer = Add(child);
     const auto id = Append(producer, std::move(tail));
     nodes_[id].resource_id = p->ResourceId();
+    nodes_[id].planned_rows = p->EmitRowCount();
+    nodes_[id].access_rows = p->AccessRowCount();
     ids_.emplace(p, id);
     return id;
   };
@@ -1124,6 +733,8 @@ size_t Importer::Add(const Plan& binding) {
       node.predicate = ins.Predicate();
       node.predicate_enforced = ins.ChildAppliesPredicate();
       input(ins.Src());
+      if (ins.Src() && !node.predicate_enforced)
+        filters_.emplace(nodes_.size(), ins.Src()->GetStats());
       break;
     }
     case Kind::kLimit: {
@@ -1229,6 +840,7 @@ size_t Importer::Add(const Plan& binding) {
       join->null_safe = ins.KeyNullSafe();
       join->nested_loop = ins.PrefersBatchNestedLoop();
       join->dynamic_filter = ins.PrefersDynamicFilter();
+      join->filter_build_left = ins.DynamicFilterBuildsLeft();
       join->semi_reduction = ins.PrefersSemiReduction();
       join->build_left = ins.BuildLeft();
       join->left_rows = ins.Left() ? ins.Left()->EmitRowCount() : 1;
@@ -1325,6 +937,8 @@ size_t Importer::Add(const Plan& binding) {
     default:
       break;
   }
+  node.planned_rows = p->EmitRowCount();
+  node.access_rows = p->AccessRowCount();
   BindHighProperties(*p, node);
   const size_t id = nodes_.size();
   nodes_.push_back(std::move(node));

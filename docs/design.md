@@ -342,6 +342,9 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
   NULLをmatchさせない。
 - RIGHT/FULLでは、spill partitionに存在する未一致build rowもNULL paddingで出力する。
 - resident rowsとspill rowsを二重出力せず、どちらも欠落させない。
+- 列形式で保持したビルド側をプローブ中に全行展開しない。残余条件を行単位で
+  評価する場合はハッシュ表で一致した候補だけを展開し、残余条件が真になった時点で
+  一致を記録する。同じキーの候補がバッチ境界をまたいでもこの順序を保つ。
 - anti / null-aware antiでは、build側NULLの存在を全partitionから集約する。
 - memory budget超過時は正しくエラーまたは追加spillし、行を黙って捨てない。
 

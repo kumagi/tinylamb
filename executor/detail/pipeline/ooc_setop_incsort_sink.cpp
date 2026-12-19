@@ -283,10 +283,28 @@ bool SameSetRow(const Row& l, const Row& r, size_t cols,
 struct SetRowPrefixHash {
   size_t cols{0};
   std::vector<bool> ci{};
+  static uint64_t Integer(int64_t value) {
+    return SplitMix64(static_cast<uint64_t>(value));
+  }
+
+  static uint64_t HashIntegers(std::span<const UnifiedVectorFormat> keys,
+                               size_t r) {
+    uint64_t seed = keys.size();
+    for (const auto& key : keys) {
+      seed = HashCombine64(seed, key.IsNull(r) ? std::hash<Value>{}(Value())
+                                               : Integer(key.IntAt(r)));
+    }
+    return seed;
+  }
+
   size_t operator()(const Row& row) const {
     uint64_t seed = cols;
     for (size_t i = 0; i < cols && i < row.Count(); ++i) {
       const Value& v = row[i];
+      if (v.type == ValueType::kInt64 || v.type == ValueType::kDate) {
+        seed = HashCombine64(seed, Integer(v.value.int_value));
+        continue;
+      }
       const bool fold = v.type == ValueType::kVarChar && !v.IsInterval() &&
                         !v.IsJson() &&
                         ((i < ci.size() && ci[i]) || v.IsCaseInsensitive());
@@ -395,25 +413,30 @@ struct SetOpGroupTable {
     return pos;
   }
 
-  // Returns false only when `strict_reserve` is true and `cache` denies grant.
-  StatusOr<bool> AddRow(Row row, size_t src_idx, bool include_row_bytes,
-                        bool strict_reserve, OptCache& opt_cache,
-                        size_t* charged) {
-    const uint64_t hash = hasher(row);
-    if (!slots.empty()) {
-      const size_t mask = slots.size() - 1;
-      for (size_t pos = static_cast<size_t>(hash) & mask; slots[pos] != kEmpty;
-           pos = (pos + 1) & mask) {
-        const uint32_t idx = slots[pos];
-        if (hashes[idx] == hash &&
-            SameSetRow(entries[idx].row, row, width, hasher.ci)) {
-          if (src_idx < entries[idx].counts.size()) {
-            ++entries[idx].counts[src_idx];
-          }
-          return true;
-        }
+  template <typename Matches>
+  bool Accumulate(uint64_t hash, size_t src_idx, Matches matches) {
+    if (slots.empty()) return false;
+    const size_t mask = slots.size() - 1;
+    for (size_t pos = static_cast<size_t>(hash) & mask; slots[pos] != kEmpty;
+         pos = (pos + 1) & mask) {
+      const uint32_t idx = slots[pos];
+      if (hashes[idx] == hash && matches(entries[idx].row)) {
+        ++entries[idx].counts[src_idx];
+        return true;
       }
     }
+    return false;
+  }
+
+  // Grant denial leaves the row intact for the spill transition.
+  StatusOr<bool> AddRow(Row&& row, size_t src_idx, size_t budget,
+                        OptCache& opt_cache, size_t* charged,
+                        std::optional<uint64_t> probed = std::nullopt) {
+    const uint64_t hash = probed ? *probed : hasher(row);
+    if (!probed && Accumulate(hash, src_idx, [&](const Row& stored) {
+          return SameSetRow(stored, row, width, hasher.ci);
+        }))
+      return true;
     const size_t cur_cap = slots.size();
     const size_t new_cap =
         (cur_cap == 0 || (entries.size() + 1) * 10 >= cur_cap * 7)
@@ -422,17 +445,11 @@ struct SetOpGroupTable {
     const size_t add = ((new_cap - cur_cap) * sizeof(uint32_t)) +
                        VecGrowthBytes(hashes) + VecGrowthBytes(entries) +
                        (num_sources * sizeof(uint64_t)) + 16 +
-                       (include_row_bytes ? EstimateRowMemoryBytes(row) : 0);
+                       EstimateRowMemoryBytes(row);
     BatchCache* cache = opt_cache.has_value() ? &*opt_cache : nullptr;
-    if (cache != nullptr) {
-      if (strict_reserve) {
-        if (!cache->Reserve(add)) {
-          return false;
-        }
-      } else if (add > 0) {
-        (void)cache->Reserve(add);
-      }
-    }
+    if (WillAddExceed(*charged, add, budget) ||
+        (cache != nullptr && !cache->Reserve(add)))
+      return false;
     auto release = [&]() {
       if (cache != nullptr && add > 0) {
         cache->Release(add);
@@ -526,15 +543,17 @@ Status EmitGroupEntries(PipelineContext* ctx, SetOperationKind op,
         RETURN_IF_FAIL((*store_out)->AppendRow(rr));
       }
       FreeVec(ready);
-      ready_bytes = charged = 0;
-      ReleaseCache(cache);
+      // The unconsumed entries still own their rows and reservations.
+      ready_bytes = 0;
     }
     for (uint64_t i = 0; i < n; ++i) {
       RETURN_IF_FAIL(PollCancel(ctx, iter));
       RETURN_IF_FAIL((*store_out)->AppendRow(e.row));
     }
   }
+  groups.Reset();
   if (spill && *store_out != nullptr) {
+    ReleaseCache(cache);
     RETURN_IF_FAIL((*store_out)->Seal());
     RETURN_IF_FAIL((*store_out)->ResetCursor());
   } else if (cache.has_value() && charged > ready_bytes) {
@@ -769,7 +788,7 @@ class OocSetOpOutputSource final : public PipelineSource {
             RETURN_IF_FAIL(CoerceValuesToTypes(tagged.values_, common_types_));
           }
           ASSIGN_OR_RETURN(bool, ok,
-                           groups.AddRow(std::move(tagged), src_idx, true, true,
+                           groups.AddRow(std::move(tagged), src_idx, 0,
                                          grant_cache_, &leaf_reserved));
           if (!ok) {
             grant_exhausted = true;
@@ -792,7 +811,6 @@ class OocSetOpOutputSource final : public PipelineSource {
     if (overflow) {
       return fallback_skew();
     }
-    groups.Reset();
     cleanup.Release();
     return Status::kSuccess;
   }
@@ -870,6 +888,18 @@ OocConcatSource::OocConcatSource(std::vector<OocSetOpInputStream> inputs,
       inputs_.size(),
       [&](size_t i) -> const Schema& { return inputs_[i].schema; },
       &common_types_);
+}
+
+std::optional<size_t> OocConcatSource::MaxParallelWorkers(PipelineContext*) {
+  // Open() publishes the first input before worker dispatch. Later inputs
+  // are opened inside the serialized pull. Leave workers available to those
+  // producers instead of blocking them on the source mutex.
+  for (size_t i = 1; i < inputs_.size(); ++i) {
+    const auto* deferred =
+        dynamic_cast<const DeferredPipelineSource*>(inputs_[i].source.get());
+    if (deferred && deferred->OnDemand()) return 1;
+  }
+  return std::nullopt;
 }
 
 Status OocConcatSource::Open(PipelineContext* ctx) {
@@ -1069,13 +1099,37 @@ void OocMergeAppendSource::DumpExplain(std::ostream& out, int indent) const {
 
 // --- 3. OocSetOpCoordinator + OocSetOpInputSink ---
 
+struct OocSetOpCoordinator::ResidentGroups : SetOpGroupTable {
+  using SetOpGroupTable::SetOpGroupTable;
+
+  bool AccumulateIntegers(uint64_t hash, size_t src_idx,
+                          std::span<const UnifiedVectorFormat> keys, size_t r) {
+    return Accumulate(hash, src_idx, [&](const Row& stored) {
+      for (size_t c = 0; c < keys.size(); ++c) {
+        const auto& key = keys[c];
+        const auto& v = stored[c];
+        if (key.IsNull(r)) {
+          if (!v.IsNull()) return false;
+          continue;
+        }
+        if (v.type != key.type || v.value.int_value != key.IntAt(r))
+          return false;
+        // Only negative bit patterns have distinct signed/unsigned values.
+        if (key.type == ValueType::kInt64 && v.value.int_value < 0 &&
+            v.IsUnsigned() != key.is_unsigned)
+          return false;
+      }
+      return true;
+    });
+  }
+};
+
 OocSetOpCoordinator::OocSetOpCoordinator(SetOperationKind operation,
                                          Schema output_schema,
                                          std::vector<Schema> child_schemas)
     : operation_(operation),
       output_schema_(std::move(output_schema)),
-      num_sources_(child_schemas.size()),
-      in_mem_rows_(child_schemas.size()) {
+      num_sources_(child_schemas.size()) {
   if (!child_schemas.empty()) {
     width_ = child_schemas[0].ColumnCount();
     col_has_ci_.assign(*width_, false);
@@ -1096,7 +1150,7 @@ OocSetOpCoordinator::OocSetOpCoordinator(SetOperationKind operation,
 
 OocSetOpCoordinator::~OocSetOpCoordinator() {
   partitioner_.reset();
-  FreeVec(in_mem_rows_);
+  groups_.reset();
   ReleaseCache(grant_cache_, true);
 }
 
@@ -1112,12 +1166,6 @@ void OocSetOpCoordinator::RegisterExplainSource(
       {.source = src, .fallback_explain = std::move(fallback_explain)});
 }
 
-Status OocSetOpCoordinator::CoerceRow(Row* row, size_t expected_cols) const {
-  return common_types_.size() == expected_cols
-             ? CoerceValuesToTypes(row->values_, common_types_)
-             : Status::kSuccess;
-}
-
 Status OocSetOpCoordinator::TransitionToSpill(PipelineContext* ctx) {
   if (spilled_) {
     return Status::kSuccess;
@@ -1126,19 +1174,26 @@ Status OocSetOpCoordinator::TransitionToSpill(PipelineContext* ctx) {
       ctx, budget_bytes_, width_.value_or(output_schema_.ColumnCount()),
       col_has_ci_);
   size_t iter = 0;
-  for (size_t s = 0; s < in_mem_rows_.size(); ++s) {
-    for (Row& r : in_mem_rows_[s]) {
-      RETURN_IF_FAIL(PollCancel(ctx, iter));
-      Row out_row = r;
-      RETURN_IF_FAIL(CoerceValuesToTypes(out_row.values_, common_types_));
-      out_row.values_.emplace_back(static_cast<int64_t>(s));
-      RETURN_IF_FAIL(candidate->AddRow(std::move(out_row)));
+  // DISTINCT needs only presence per input. ALL must preserve multiplicities
+  // in the existing tagged spill format.
+  const bool all = operation_ == SetOperationKind::kIntersectAll ||
+                   operation_ == SetOperationKind::kExceptAll;
+  if (groups_) {
+    for (auto& entry : groups_->entries) {
+      RETURN_IF_FAIL(CoerceValuesToTypes(entry.row.values_, common_types_));
+      for (size_t s = 0; s < num_sources_; ++s) {
+        const uint64_t n = all ? entry.counts[s] : (entry.counts[s] != 0);
+        for (uint64_t i = 0; i < n; ++i) {
+          RETURN_IF_FAIL(PollCancel(ctx, iter));
+          Row tagged = entry.row;
+          tagged.values_.emplace_back(static_cast<int64_t>(s));
+          RETURN_IF_FAIL(candidate->AddRow(std::move(tagged)));
+        }
+      }
     }
+    groups_.reset();
   }
   partitioner_ = std::move(candidate);
-  for (auto& rows : in_mem_rows_) {
-    FreeVec(rows);
-  }
   mem_bytes_ = 0;
   ReleaseCache(grant_cache_);
   spilled_ = true;
@@ -1175,41 +1230,73 @@ Status OocSetOpCoordinator::ConsumeFromSource(PipelineContext* ctx,
   if (col_has_ci_.size() < cols) {
     col_has_ci_.resize(cols, false);
   }
+  if (source_idx >= num_sources_)
+    return InvalidArg("set operation source index out of range");
+  const bool force_spill = AlwaysSpill();
+  // Once the common type is known, probe directly from the batch. Only a
+  // new group or a spill needs an owned row. Widening still goes through the
+  // ordinary coercion and partition transition below.
+  QueryMemoryGrant::LocalBatchCache view_charge(&ctx->grant, 0);
+  std::vector<UnifiedVectorFormat> keys;
+  if (!spilled_ && !force_spill && cols && common_types_.size() == cols &&
+      std::ranges::all_of(common_types_,
+                          [](ValueType t) {
+                            return t == ValueType::kInt64 ||
+                                   t == ValueType::kDate;
+                          }) &&
+      view_charge.Reserve(cols * sizeof(UnifiedVectorFormat))) {
+    RETURN_IF_FAIL(RunAllocSafe([&] { keys.reserve(cols); }));
+    for (size_t c = 0; c < cols; ++c) {
+      const auto& col = input.ColumnAt(c);
+      if (col.IsHeterogeneous() || col.Type() != common_types_[c]) {
+        keys.clear();
+        break;
+      }
+      keys.push_back(col.ToUnifiedFormat(&input));
+    }
+  }
   for (size_t r = 0; r < input.Size(); ++r) {
+    std::optional<uint64_t> probed;
+    if (!spilled_ && groups_ && !keys.empty()) {
+      probed = SetRowPrefixHash::HashIntegers(keys, r);
+      if (groups_->AccumulateIntegers(*probed, source_idx, keys, r)) continue;
+    }
     Row row = input.RowAt(r);
+    bool widened = false;
     for (size_t c = 0; c < cols; ++c) {
       if (row[c].IsNull()) {
         continue;
       }
       if (row[c].IsCaseInsensitive()) {
-        type_widened_after_spill_ =
-            type_widened_after_spill_ || (spilled_ && !col_has_ci_[c]);
+        widened |= !col_has_ci_[c];
         col_has_ci_[c] = true;
       }
       const ValueType prev = common_types_[c];
       ASSIGN_OR_RETURN(ValueType, unified,
                        CommonSetValueType(prev, row[c].type));
-      type_widened_after_spill_ =
-          type_widened_after_spill_ ||
-          (spilled_ && prev != ValueType::kNull && prev != unified);
+      widened |= prev != ValueType::kNull && prev != unified;
       common_types_[c] = unified;
     }
     RETURN_IF_FAIL(CoerceValuesToTypes(row.values_, common_types_));
-    if (!spilled_) {
-      if (source_idx >= in_mem_rows_.size()) {
-        return InvalidArg("set operation source index out of range");
-      }
-      const size_t row_bytes = EstimateRowMemoryBytes(row) +
-                               VecGrowthBytes(in_mem_rows_[source_idx]) + 16;
-      if (!AlwaysSpill() &&
-          !WillAddExceed(mem_bytes_, row_bytes, in_mem_budget_) &&
-          (!grant_cache_.has_value() || grant_cache_->Reserve(row_bytes))) {
-        RETURN_IF_FAIL(PushRowWithRollback(
-            in_mem_rows_[source_idx], std::move(row), grant_cache_, row_bytes,
-            "set operation input buffer allocation failed",
-            "set operation input buffer is too large"));
-        mem_bytes_ += row_bytes;
-        continue;
+    // Existing hashes cannot be probed under widened keys. Reuse the same
+    // coercion and partitioning contract as a grant-driven transition.
+    if (spilled_) {
+      type_widened_after_spill_ |= widened;
+    } else {
+      if (!force_spill && !(widened && groups_)) {
+        if (!groups_) {
+          RETURN_IF_FAIL(RunAllocSafe(
+              [&] {
+                groups_ = std::make_unique<ResidentGroups>(cols, num_sources_,
+                                                           col_has_ci_);
+              },
+              "set operation group initialization failed"));
+        }
+        ASSIGN_OR_RETURN(
+            bool, accepted,
+            groups_->AddRow(std::move(row), source_idx, in_mem_budget_,
+                            grant_cache_, &mem_bytes_, probed));
+        if (accepted) continue;
       }
       RETURN_IF_FAIL(TransitionToSpill(ctx));
     }
@@ -1236,34 +1323,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSetOpCoordinator::Finalize(
         explain_sources_);
   };
   if (!spilled_) {
-    SetOpGroupTable groups(w, num_sources_, col_has_ci_);
-    size_t iter = 0;
-    size_t meta_bytes = 0;
-    for (size_t s = 0; s < in_mem_rows_.size(); ++s) {
-      for (Row& r : in_mem_rows_[s]) {
-        RETURN_IF_FAIL(PollCancel(ctx, iter));
-        RETURN_IF_FAIL(CoerceValuesToTypes(r.values_, common_types_));
-        const Status st = groups
-                              .AddRow(std::move(r), s, false, false,
-                                      grant_cache_, &meta_bytes)
-                              .GetStatus();
-        if (!st.ok()) {
-          groups.Reset();
-          FreeVec(in_mem_rows_);
-          ReleaseCache(grant_cache_);
-          return st;
-        }
-      }
-      FreeVec(in_mem_rows_[s]);
-    }
-    mem_bytes_ += meta_bytes;
     std::vector<Row> ready;
     StorePtr ready_store;
-    bool overflow = false;
-    RETURN_IF_FAIL(EmitGroupEntries(ctx, operation_, groups, budget_bytes_,
-                                    grant_cache_, 0, mem_bytes_, ready,
-                                    &ready_store, &overflow));
-    groups.Reset();
+    if (groups_) {
+      bool overflow = false;
+      RETURN_IF_FAIL(EmitGroupEntries(ctx, operation_, *groups_, budget_bytes_,
+                                      grant_cache_, mem_bytes_, mem_bytes_,
+                                      ready, &ready_store, &overflow));
+      groups_.reset();
+    }
     return make_output(nullptr, std::nullopt, std::move(ready),
                        std::move(ready_store));
   }

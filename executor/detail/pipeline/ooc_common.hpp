@@ -29,6 +29,40 @@
 
 namespace tinylamb {
 
+// Check a repeated row in logical row order, then aggregate order. A slot
+// can only displace a previous failure if it fails strictly earlier. Within
+// a slot the count increment precedes SUM (LowStateCommit in Lean).
+class AggregateRunGuard {
+ public:
+  explicit AggregateRunGuard(uint32_t weight) : safe_(weight) {}
+
+  void Count(int64_t count) {
+    if (count > INT64_MAX - safe_) {
+      safe_ = static_cast<uint32_t>(INT64_MAX - count);
+      error_ = "aggregate count overflow";
+    }
+  }
+
+  void Sum(int64_t old, int64_t x) {
+    const __int128_t delta = x;
+    const auto total = old + delta * safe_;
+    if (total >= INT64_MIN && total <= INT64_MAX) return;
+    // All increments have the same sign. Division is needed only on error.
+    const __int128_t limit = x > 0 ? INT64_MAX : INT64_MIN;
+    safe_ = static_cast<uint32_t>((limit - old) / delta);
+    error_ = "integer overflow in SUM";
+  }
+
+  [[nodiscard]] Status Finish() const {
+    if (error_) return StatusError(StatusCode::kIsInfinity, error_);
+    return Status::kSuccess;
+  }
+
+ private:
+  uint32_t safe_;
+  const char* error_{};
+};
+
 inline constexpr size_t kOocPeakReportStepBytes = size_t{64} << 10;
 
 [[nodiscard]] inline Status CheckOocCancel(

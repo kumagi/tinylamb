@@ -26,6 +26,7 @@
 #include "database/transaction_context.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "executor/executor_base.hpp"
+#include "executor/high_ir.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
@@ -35,6 +36,7 @@
 #include "plan/merge_join_plan.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
+#include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
@@ -214,19 +216,19 @@ TEST_F(RptTransferPassTest, SnowflakeThreeTableForwardOrder) {
       std::vector<ColumnName>{ColumnName("d2", "k")}, HashJoinMode::kInMemory,
       JoinKind::kInner);
 
-  const RptTransferPlan rpt = ExtractRptForwardPlan(join2);
+  const RptTransferPlan rpt = ExtractRptForwardPlan(ImportHigh(join2));
   EXPECT_EQ(rpt.components_analyzed, 1U);
   ASSERT_EQ(rpt.edges.size(), 2U);
 
   // Bottom-up Forward order: D2 -> D1 (hop 1) must precede D1 -> Fact (hop 2).
-  EXPECT_EQ(rpt.edges[0].src_leaf, d2_scan.get());
-  EXPECT_EQ(rpt.edges[0].dst_leaf, d1_scan.get());
+  EXPECT_EQ(rpt.edges[0].src_leaf, d2_scan->ResourceId());
+  EXPECT_EQ(rpt.edges[0].dst_leaf, d1_scan->ResourceId());
   EXPECT_EQ(rpt.edges[0].hop_depth, 1U);
   EXPECT_EQ(rpt.edges[0].src_key_slots, (std::vector<slot_t>{0}));
   EXPECT_EQ(rpt.edges[0].dst_key_slots, (std::vector<slot_t>{1}));
 
-  EXPECT_EQ(rpt.edges[1].src_leaf, d1_scan.get());
-  EXPECT_EQ(rpt.edges[1].dst_leaf, fact_scan.get());
+  EXPECT_EQ(rpt.edges[1].src_leaf, d1_scan->ResourceId());
+  EXPECT_EQ(rpt.edges[1].dst_leaf, fact_scan->ResourceId());
   EXPECT_EQ(rpt.edges[1].hop_depth, 2U);
   EXPECT_EQ(rpt.edges[1].src_key_slots, (std::vector<slot_t>{0}));
   EXPECT_EQ(rpt.edges[1].dst_key_slots, (std::vector<slot_t>{0}));
@@ -253,14 +255,14 @@ TEST_F(RptTransferPassTest, CyclicTriangleBreaksCycleViaSpanningTree) {
       std::vector<ColumnName>{ColumnName("d2", "k"), ColumnName("d2", "k")},
       HashJoinMode::kInMemory, JoinKind::kInner);
 
-  const RptTransferPlan rpt = ExtractRptForwardPlan(join2);
+  const RptTransferPlan rpt = ExtractRptForwardPlan(ImportHigh(join2));
   EXPECT_EQ(rpt.components_analyzed, 1U);
   // A 3-node spanning tree has at most 2 edges, with no duplicate pairs.
   EXPECT_LE(rpt.edges.size(), 2U);
   EXPECT_FALSE(rpt.edges.empty());
-  std::set<std::pair<const PlanBase*, const PlanBase*>> seen;
+  std::set<std::pair<uint64_t, uint64_t>> seen;
   for (const RptTransferEdge& edge : rpt.edges) {
-    EXPECT_NE(edge.src_leaf, fact_scan.get())
+    EXPECT_NE(edge.src_leaf, fact_scan->ResourceId())
         << "LargestRoot (fact) must be a sink, never a forward source";
     EXPECT_TRUE(seen.emplace(edge.src_leaf, edge.dst_leaf).second);
   }
@@ -277,7 +279,7 @@ TEST_F(RptTransferPassTest, LeftOuterJoinIsolatesPreservedSide) {
       std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
       JoinKind::kLeftOuter);
 
-  const RptTransferPlan rpt = ExtractRptForwardPlan(left_join);
+  const RptTransferPlan rpt = ExtractRptForwardPlan(ImportHigh(left_join));
   EXPECT_TRUE(rpt.empty());
 }
 
@@ -292,7 +294,7 @@ TEST_F(RptTransferPassTest, UnselectiveSourcePrunedByRatio) {
       std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
       JoinKind::kInner);
 
-  const RptTransferPlan rpt = ExtractRptForwardPlan(join);
+  const RptTransferPlan rpt = ExtractRptForwardPlan(ImportHigh(join));
   EXPECT_TRUE(rpt.empty());
   EXPECT_GE(rpt.edges_pruned_unselective, 1U);
 }
@@ -309,11 +311,45 @@ TEST_F(RptTransferPassTest, SmallJoinKeepsFilterLocalUntilProbeGrows) {
         JoinKind::kInner);
   };
 
-  const auto small = ExtractRptForwardPlan(make_join(8));
-  const auto large = ExtractRptForwardPlan(make_join(10000));
+  const auto small = ExtractRptForwardPlan(ImportHigh(make_join(8)));
+  const auto large = ExtractRptForwardPlan(ImportHigh(make_join(10000)));
 
   EXPECT_TRUE(small.empty());
   EXPECT_EQ(large.forward_edges, 1U);
+}
+
+TEST_F(RptTransferPassTest,
+       UsesBoundKeysAfterPlanDestructionAndStopsAtSharedCte) {
+  auto make_high = [&](bool shared) {
+    auto probe = std::make_shared<FullScanPlan>(
+        *fact_, MakeStats(fact_->GetSchema(), 10000));
+    auto scan =
+        std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 4));
+    auto alias = std::make_shared<RelationRenamePlan>(scan, "dim", "d1");
+    alias->SetSharedCte(shared);
+    return ImportHigh(std::make_shared<ProductPlan>(
+        probe, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, alias,
+        std::vector<ColumnName>{ColumnName("dim", "k")},
+        HashJoinMode::kInMemory, JoinKind::kInner));
+  };
+  auto local = make_high(false);
+  auto shared = make_high(true);
+  ASSERT_SUCCESS(local.GetStatus());
+  ASSERT_SUCCESS(shared.GetStatus());
+
+  const auto transfers = ExtractRptForwardPlan(local);
+  const auto isolated = ExtractRptForwardPlan(shared);
+
+  ASSERT_EQ(transfers.edges.size(), 1U);
+  const auto& edge = transfers.edges.front();
+  const auto code = local.Instructions();
+  ASSERT_LT(edge.src_subtree, code.size());
+  EXPECT_EQ(code[edge.src_subtree].op, HighOp::kAlias);
+  const auto& join = code[local.Output().producer];
+  EXPECT_EQ(edge.src_key_slots, join.inputs[1].keys);
+  EXPECT_EQ(edge.dst_key_slots, join.inputs[0].keys);
+  EXPECT_EQ(edge.dst_leaf, code[join.inputs[0].producer].resource_id);
+  EXPECT_TRUE(isolated.empty());
 }
 
 TEST_F(RptTransferPassTest, SemiReductionDoesNotRescanProbeKeys) {
@@ -326,9 +362,9 @@ TEST_F(RptTransferPassTest, SemiReductionDoesNotRescanProbeKeys) {
       std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
       JoinKind::kSemi);
 
-  const auto plain = ExtractRptForwardPlan(join);
+  const auto plain = ExtractRptForwardPlan(ImportHigh(join));
   join->PreferSemiReduction();
-  const auto reduced = ExtractRptForwardPlan(join);
+  const auto reduced = ExtractRptForwardPlan(ImportHigh(join));
 
   EXPECT_EQ(plain.forward_edges, 1U);
   EXPECT_TRUE(reduced.empty());
@@ -346,7 +382,7 @@ TEST_F(RptTransferPassTest, NullSafeEquiJoinIsExcluded) {
       JoinKind::kInner);
   join->SetJoinNotes({true}, Expression());
 
-  const RptTransferPlan rpt = ExtractRptForwardPlan(join);
+  const RptTransferPlan rpt = ExtractRptForwardPlan(ImportHigh(join));
   EXPECT_TRUE(rpt.empty());
 }
 
@@ -463,7 +499,7 @@ TEST_F(RptTransferPassTest,
       std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
       JoinKind::kInner);
 
-  const RptTransferPlan rpt = ExtractRptForwardPlan(join2);
+  const RptTransferPlan rpt = ExtractRptForwardPlan(ImportHigh(join2));
   EXPECT_EQ(rpt.components_analyzed, 1U);
   EXPECT_GE(rpt.forward_edges, 1U);
   EXPECT_EQ(rpt.backward_edges, 1U);
@@ -478,21 +514,23 @@ TEST_F(RptTransferPassTest,
     const RptTransferEdge& e = rpt.edges[i];
     if (e.direction == RptTransferDirection::kForward) {
       last_fwd_idx = i;
-      if (e.src_leaf == d2_scan.get() && e.dst_leaf == fact_scan.get()) {
+      if (e.src_leaf == d2_scan->ResourceId() &&
+          e.dst_leaf == fact_scan->ResourceId()) {
         saw_fwd_d2_to_fact = true;
-        EXPECT_EQ(e.producer_join, nullptr)
+        EXPECT_EQ(e.producer_join, 0U)
             << "Forward edge feeding a Backward source must be standalone";
       }
     } else {
       first_bwd_idx = std::min(first_bwd_idx, i);
-      EXPECT_EQ(e.producer_join, nullptr);
-      if (e.src_leaf == fact_scan.get() && e.dst_leaf == d1_scan.get()) {
+      EXPECT_EQ(e.producer_join, 0U);
+      if (e.src_leaf == fact_scan->ResourceId() &&
+          e.dst_leaf == d1_scan->ResourceId()) {
         saw_bwd_fact_to_d1 = true;
         EXPECT_EQ(e.hop_depth, 1U);
         EXPECT_EQ(e.src_key_slots, (std::vector<slot_t>{0}));
         EXPECT_EQ(e.dst_key_slots, (std::vector<slot_t>{0}));
       }
-      if (e.dst_leaf == d2_scan.get()) {
+      if (e.dst_leaf == d2_scan->ResourceId()) {
         saw_bwd_echo_to_d2 = true;
       }
     }
@@ -505,7 +543,8 @@ TEST_F(RptTransferPassTest,
 
   RptTransferOptions no_bwd_opts;
   no_bwd_opts.enable_backward = false;
-  const RptTransferPlan fwd_only = ExtractRptForwardPlan(join2, no_bwd_opts);
+  const RptTransferPlan fwd_only =
+      ExtractRptForwardPlan(ImportHigh(join2), no_bwd_opts);
   EXPECT_EQ(fwd_only.backward_edges, 0U);
 }
 
@@ -521,7 +560,7 @@ TEST_F(RptTransferPassTest, BackwardPassSingleBranchDoesNotEcho) {
       std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
       JoinKind::kInner);
 
-  const RptTransferPlan rpt = ExtractRptForwardPlan(join);
+  const RptTransferPlan rpt = ExtractRptForwardPlan(ImportHigh(join));
   EXPECT_EQ(rpt.backward_edges, 0U);
 }
 
@@ -551,7 +590,7 @@ TEST_F(RptTransferPassTest, BackwardPassTwoHopChainFromLargestRoot) {
       std::vector<ColumnName>{ColumnName("d2", "k")}, HashJoinMode::kInMemory,
       JoinKind::kInner);
 
-  const RptTransferPlan rpt = ExtractRptForwardPlan(join2);
+  const RptTransferPlan rpt = ExtractRptForwardPlan(ImportHigh(join2));
   EXPECT_EQ(rpt.backward_edges, 2U);
   std::vector<const RptTransferEdge*> bwd;
   for (const RptTransferEdge& e : rpt.edges) {
@@ -560,11 +599,11 @@ TEST_F(RptTransferPassTest, BackwardPassTwoHopChainFromLargestRoot) {
     }
   }
   ASSERT_EQ(bwd.size(), 2U);
-  EXPECT_EQ(bwd[0]->src_leaf, fact_scan.get());
-  EXPECT_EQ(bwd[0]->dst_leaf, d1_scan.get());
+  EXPECT_EQ(bwd[0]->src_leaf, fact_scan->ResourceId());
+  EXPECT_EQ(bwd[0]->dst_leaf, d1_scan->ResourceId());
   EXPECT_EQ(bwd[0]->hop_depth, 1U);
-  EXPECT_EQ(bwd[1]->src_leaf, d1_scan.get());
-  EXPECT_EQ(bwd[1]->dst_leaf, d2_scan.get());
+  EXPECT_EQ(bwd[1]->src_leaf, d1_scan->ResourceId());
+  EXPECT_EQ(bwd[1]->dst_leaf, d2_scan->ResourceId());
   EXPECT_EQ(bwd[1]->hop_depth, 2U);
 }
 
@@ -787,6 +826,44 @@ class RptEndToEndSqlTest : public ::testing::Test {
   std::unique_ptr<Database> database_;
 };
 
+TEST_F(RptEndToEndSqlTest, SelectiveBuildFiltersBothUnionAllInputs) {
+  const std::string sql =
+      "SELECT COUNT(*) FROM "
+      "(SELECT d1_id AS k FROM fact UNION ALL SELECT d2_id AS k FROM d1) u "
+      "JOIN d2 ON u.k = d2.id WHERE d2.flag = 1";
+  std::vector<Row> rows;
+  ResetRuntimeFilterPushdownTelemetry();
+
+  const auto status = Run(sql, &rows);
+  const auto filters = GetRuntimeFilterPushdownTelemetry();
+  DisableRuntimeFilterPushdownTelemetry();
+
+  ASSERT_SUCCESS(status);
+  int64_t expected = 31;  // Ten rows per selected d2_id plus duplicate id 5.
+  for (int i = 0; i < 12000; ++i) {
+    const int k = i % 1000;
+    if (i % 97 && (k == 5 || k == 17 || k == 42)) ++expected;
+  }
+  EXPECT_EQ(rows, std::vector<Row>{Row({Value(expected)})});
+  std::set<std::string> targets;
+  for (const auto& filter : filters) targets.insert(filter.table_name);
+  EXPECT_TRUE(targets.contains("fact"));
+  EXPECT_TRUE(targets.contains("d1"));
+}
+
+TEST_F(RptEndToEndSqlTest, UnionFilterDoesNotHideRejectedRowErrors) {
+  const std::string sql =
+      "SELECT SUM(u.v) FROM "
+      "(SELECT d1_id AS k, 1.0 / (d1_id - 10) AS v FROM fact "
+      "UNION ALL SELECT d2_id AS k, 1.0 AS v FROM d1) u "
+      "JOIN d2 ON u.k = d2.id WHERE d2.flag = 1";
+  std::vector<Row> rows;
+
+  const auto status = Run(sql, &rows);
+
+  EXPECT_EQ(status, Status::kIsInfinity);
+}
+
 TEST_F(RptEndToEndSqlTest, SnowflakeTwoHopInt64MatchesAndPrunes) {
   const std::vector<Row> rows = RunAndAssertMatchesDisabledRpt(
       "SELECT COUNT(*), SUM(f.v) "
@@ -926,7 +1003,7 @@ TEST_F(RptTransferPassTest,
       inner_join, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, d1_scan,
       std::vector<ColumnName>{ColumnName("d1", "k")}, JoinKind::kInner);
 
-  const RptTransferPlan nested = ExtractRptForwardPlan(boundary);
+  const RptTransferPlan nested = ExtractRptForwardPlan(ImportHigh(boundary));
 
   EXPECT_EQ(nested.components_analyzed, 1U);
   EXPECT_FALSE(nested.edges.empty());
@@ -966,7 +1043,8 @@ TEST_F(RptTransferPassTest,
                               ColumnName("SpecialR", "ts")},
       HashJoinMode::kInMemory, JoinKind::kInner);
 
-  const RptTransferPlan excluded = ExtractRptForwardPlan(special_join);
+  const RptTransferPlan excluded =
+      ExtractRptForwardPlan(ImportHigh(special_join));
 
   EXPECT_EQ(excluded.components_analyzed, 0U);
   EXPECT_TRUE(excluded.edges.empty());

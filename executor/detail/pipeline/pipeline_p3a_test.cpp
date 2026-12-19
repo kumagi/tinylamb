@@ -687,8 +687,8 @@ TEST(PipelineP3aTest, HashProbeKeepsOrderAndDuplicateChains) {
   const auto rows = DrainExecutor(&executor);
   ASSERT_TRUE(executor.GetStatus().ok()) << executor.GetStatus();
   ASSERT_EQ(rows.size(), 10U);
-  EXPECT_EQ(join->dynamic_filter_probe_rows, 1094U);
-  EXPECT_EQ(join->dynamic_filter_rejected, 1089U);
+  EXPECT_EQ(join->probe_stats.dynamic_filter_probe_rows, 1094U);
+  EXPECT_EQ(join->probe_stats.dynamic_filter_rejected, 1089U);
   constexpr std::array<int64_t, 5> kProbeTags{1, 1, 1, 2, 3};
   for (size_t i = 0; i < rows.size(); ++i) {
     EXPECT_EQ(rows[i][0].AsInt64(), kProbeTags[i / 2]);

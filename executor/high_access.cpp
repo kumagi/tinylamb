@@ -14,6 +14,7 @@
 #include "common/constants.hpp"
 #include "common/platform/process.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/scan_filter.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/full_scan.hpp"
 #include "executor/high_lowering.hpp"
@@ -87,11 +88,20 @@ Executor HighLowering::Failed(Status status) {
   return std::make_shared<FailedScanExecutor>(std::move(status));
 }
 Executor HighScan::Open(HighOp op, TransactionContext& txn,
-                        const Fallback& fallback) const {
+                        const Fallback& fallback,
+                        const CosineRangeFilter* range) const {
   switch (op) {
-    case HighOp::kScan:
-      return MakeFullScan(txn.txn_, *table, max_rows, lock_rows, wait,
-                          clustered, projection);
+    case HighOp::kScan: {
+      auto scan = MakeFullScan(txn.txn_, *table, max_rows, lock_rows, wait,
+                               clustered, projection);
+      if (range) {
+        const auto col =
+            projection ? projection->at(range->schema_col) : range->schema_col;
+        scan->SetVectorRangeFilter(col, range->query, range->threshold,
+                                   range->strict_less);
+      }
+      return scan;
+    }
     case HighOp::kIndexScan:
       return OpenIndex(txn, fallback);
     case HighOp::kIndexOnlyScan:

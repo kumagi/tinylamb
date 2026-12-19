@@ -9,21 +9,22 @@
 #include "common/constants.hpp"
 #include "common/value_type.hpp"
 #include "executor/detail/rpt_transfer_graph.hpp"
-#include "plan/plan.hpp"
 
 namespace tinylamb {
 
-class ProductPlan;
+class HighProgram;
 
 struct RptTransferEdge {
-  Plan src_subtree;
-  const PlanBase* src_leaf{nullptr};
+  // Instruction index in the same verified program. All other identities
+  // refer to runtime resources, never optimizer objects.
+  size_t src_subtree{};
+  uint64_t src_leaf{};
   std::vector<slot_t> src_key_slots;
-  const PlanBase* dst_leaf{nullptr};
+  uint64_t dst_leaf{};
   std::vector<slot_t> dst_key_slots;
   std::vector<ValueType> key_types;
-  // Non-null when piggybacking on a hash join's build sink (Forward only).
-  const ProductPlan* producer_join{nullptr};
+  // Nonzero when piggybacking on a hash join's build sink (Forward only).
+  uint64_t producer_join{};
   bool producer_builds_left{false};
   size_t src_est_rows{0};
   size_t dst_est_rows{0};
@@ -51,7 +52,7 @@ struct RptTransferOptions {
 };
 
 [[nodiscard]] RptTransferPlan ExtractRptForwardPlan(
-    const Plan& root, const RptTransferOptions& options = {});
+    const HighProgram& program, const RptTransferOptions& options = {});
 
 }  // namespace tinylamb
 #endif  // TINYLAMB_PLAN_RPT_TRANSFER_PASS_HPP

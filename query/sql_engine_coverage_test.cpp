@@ -13,8 +13,10 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/constant_executor.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/statement.hpp"
+#include "plan/values_plan.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/plan_cache.hpp"
 #include "query/sql_engine.hpp"
@@ -28,6 +30,28 @@
 namespace tinylamb {
 
 namespace {
+TEST(SqlEngineExplainTest, ExplanationOutlivesPhysicalPlan) {
+  Plan plan = std::make_shared<DummyScanPlan>();
+  plan->SetExplainInfo({.rule_name = "dummy",
+                        .physical_operator = "constant",
+                        .applied_rules = "fold",
+                        .fallback_reason = "no input"});
+  std::weak_ptr<PlanBase> lifetime = plan;
+  auto source = std::make_shared<ConstantExecutor>(Row{});
+
+  auto exec = WithPlanExplain(source, std::move(plan));
+  ASSERT_TRUE(lifetime.expired());
+  std::ostringstream out;
+  exec->Explain(out, 2);
+
+  const auto text = out.str();
+  EXPECT_NE(text.find("  Rule: dummy"), std::string::npos);
+  EXPECT_NE(text.find("  Physical operator: constant"), std::string::npos);
+  EXPECT_NE(text.find("  Applied rules: fold"), std::string::npos);
+  EXPECT_NE(text.find("  Estimated rows: rows~1"), std::string::npos);
+  EXPECT_NE(text.find("  Optimizer fallback: no input"), std::string::npos);
+}
+
 // Executes one statement and returns the materialized rows.  A prepare or
 // execution failure surfaces as a runtime_error carrying the diagnostic.
 // Routes through Execute() so the rows carry the projected user columns.

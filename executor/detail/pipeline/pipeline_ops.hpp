@@ -140,8 +140,13 @@ class TupleCollectionSource final : public PipelineSource {
  public:
   explicit TupleCollectionSource(
       std::shared_ptr<const ooc::TupleDataCollection> collection,
-      std::string label = "TupleCollection")
-      : collection_(std::move(collection)), label_(std::move(label)) {}
+      std::string label = "TupleCollection",
+      std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard = std::nullopt,
+      std::optional<QueryMemoryGrant::LocalBatchCache> charge = std::nullopt)
+      : guard_(std::move(guard)),
+        charge_(std::move(charge)),
+        collection_(std::move(collection)),
+        label_(std::move(label)) {}
 
   [[nodiscard]] bool CanReset() const noexcept override { return true; }
   Status Open(PipelineContext* /*ctx*/) override {
@@ -182,6 +187,8 @@ class TupleCollectionSource final : public PipelineSource {
     size_t leftover_row{0};
   };
 
+  std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
+  std::optional<QueryMemoryGrant::LocalBatchCache> charge_;
   std::shared_ptr<const ooc::TupleDataCollection> collection_;
   std::atomic<size_t> next_block_{0};
   DataChunk serial_leftover_;
@@ -205,6 +212,15 @@ class ParallelTableScanSource final : public PipelineSource {
   ParallelTableScanSource(ParallelTableScanSource&&) = delete;
   ParallelTableScanSource& operator=(ParallelTableScanSource&&) = delete;
   ~ParallelTableScanSource() override = default;
+  [[nodiscard]] bool EmitsUncollatedVarchar(
+      slot_t slot) const noexcept override {
+    if (!table_ || slot >= OutputColumnCount()) return false;
+    const auto physical = TableColumnSlot(slot);
+    const auto& schema = table_->GetSchema();
+    if (physical >= schema.ColumnCount()) return false;
+    const auto& col = schema.GetColumn(physical);
+    return col.Type() == ValueType::kVarChar && col.GetCollation() == 0;
+  }
   bool BindOutputColumns(const std::vector<size_t>& slots,
                          size_t input_width) override;
 
@@ -350,7 +366,9 @@ class ParallelTableScanSource final : public PipelineSource {
   void AttachFiltersToIterator(Iterator* iter) const;
   [[nodiscard]] Status EmitFilteredTypedChunk(WorkerState* w, DataChunk* out,
                                               bool* full_swap) const;
-  [[nodiscard]] Status OpenNextMorselIter(Transaction& txn, WorkerState* w);
+  [[nodiscard]] Status OpenNextMorselIter(Transaction& txn,
+                                          QueryMemoryGrant* grant,
+                                          WorkerState* w);
   [[nodiscard]] StatusOr<bool> NextBatchLSTableFast(PipelineContext* ctx,
                                                     size_t worker_id,
                                                     DataChunk* out,
@@ -522,6 +540,9 @@ class ProjectOp final : public PipelineOperator {
  public:
   ProjectOp(std::vector<NamedExpression> expressions, Schema input_schema,
             std::span<const uint8_t> last_use = {});
+  bool PreservesMultiplicity() const noexcept override {
+    return compiled_->is_direct;
+  }
 
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;

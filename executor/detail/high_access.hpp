@@ -47,7 +47,8 @@ struct HighScan {
   using Fallback =
       std::function<std::shared_ptr<ExecutorBase>(TransactionContext&)>;
   std::shared_ptr<ExecutorBase> Open(HighOp op, TransactionContext& txn,
-                                     const Fallback& fallback) const;
+                                     const Fallback& fallback,
+                                     const CosineRangeFilter* range) const;
   std::shared_ptr<ExecutorBase> OpenIndex(TransactionContext& txn,
                                           const Fallback& fallback) const;
   std::shared_ptr<ExecutorBase> OpenCovering(TransactionContext& txn,
@@ -60,8 +61,8 @@ struct HighJoin {
   const Index *index{}, *left_index{};
   std::optional<LookupSeek> lookup;
   std::vector<bool> null_safe;
-  bool build_left{}, dynamic_filter{}, semi_reduction{}, nested_loop{},
-      unique{};
+  bool build_left{}, dynamic_filter{}, filter_build_left{}, semi_reduction{},
+      nested_loop{}, unique{};
   size_t left_rows{}, right_rows{};
   BinaryOperation comparison{};
   LateMaterializationIdentity identity{};

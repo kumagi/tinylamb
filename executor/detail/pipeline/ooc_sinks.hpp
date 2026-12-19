@@ -28,6 +28,7 @@
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/high_program.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/ooc/partition_memory.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
@@ -304,6 +305,12 @@ class OocGroupAggSink final : public PipelineSink {
   OocGroupAggSink(OocGroupAggSink&&) = delete;
   OocGroupAggSink& operator=(OocGroupAggSink&&) = delete;
   ~OocGroupAggSink() override;
+  bool AcceptsMultiplicity() const override;
+  StatusOr<bool> TryConsumeWeighted(PipelineContext* ctx, size_t worker_id,
+                                    const DataChunk& input,
+                                    std::span<const uint32_t> weights) override;
+  void BindReduction(HighRows rows, HighMultiplicity multiplicity,
+                     std::shared_ptr<const StateBindings> bindings);
   void SetGroupEstimate(size_t domain, size_t rows);
   [[nodiscard]] size_t PreferredGrantBytes(size_t workers) const override;
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
@@ -343,16 +350,8 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] std::optional<size_t> OutputLimit() const noexcept {
     return output_limit_;
   }
-  struct TopKHintKey {
-    size_t agg_output_slot{0};  // 0..ng-1 = group key, ng..ng+na-1 = aggregate
-    bool ascending{true};
-    bool nulls_first{true};
-    Collation collation{Collation::kNone};
-  };
-  struct TopKHint {
-    std::vector<TopKHintKey> keys;
-    size_t keep_count{0};
-  };
+  using TopKHintKey = HighTopKHint::Key;
+  using TopKHint = HighTopKHint;
   void SetTopKHint(TopKHint hint) { topk_hint_ = std::move(hint); }
   [[nodiscard]] const std::optional<TopKHint>& GetTopKHint() const noexcept {
     return topk_hint_;
@@ -487,7 +486,10 @@ class OocGroupAggSink final : public PipelineSink {
     std::vector<Entry> table;
     size_t count{0};
   };
-  struct CompactLayout;
+  using CompactLayout = StateBindings;
+  void BuildLayout();
+  std::optional<HighRows> row_operand_;
+  std::optional<HighMultiplicity> weight_operand_;
   struct CompactState;
   [[nodiscard]] StatusOr<std::shared_ptr<PipelineSource>>
   FinalizeBufferedOutput(
@@ -506,11 +508,10 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] bool HasPendingGroups() const noexcept;
   [[nodiscard]] Status DemoteCompactToAggTable();
   [[nodiscard]] Status FlushCompactInto(RecursivePartitioner* target);
-  [[nodiscard]] Status TryConsumeCompactChunk(PipelineContext* ctx,
-                                              const DataChunk& input,
-                                              size_t active_rows,
-                                              bool use_selection,
-                                              bool always_spill, bool* handled);
+  [[nodiscard]] Status TryConsumeCompactChunk(
+      PipelineContext* ctx, const DataChunk& input, size_t active_rows,
+      bool use_selection, bool always_spill, bool* handled,
+      std::span<const uint32_t> weights = {});
   [[nodiscard]] Status FlushPartialTableToPartitioner();
   [[nodiscard]] Status FlushPartialTableInto(RecursivePartitioner* target);
   [[nodiscard]] Status TransitionNonCombinableToSpill(PipelineContext* ctx);
@@ -549,6 +550,8 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<std::optional<JitBranchlessProgram>> agg_child_jit_;
   std::optional<JitGroupAggKernel> group_agg_jit_;
   std::vector<JitGroupAggSpec> group_agg_jit_specs_;
+  size_t folded_rows_{};
+  uint64_t represented_rows_{}, representative_rows_{};
   uint64_t group_agg_jit_batches_{0};
   bool all_aggregates_direct_{false};
   bool all_combinable_{false};
@@ -736,12 +739,21 @@ struct OocHashJoinSpec {
   size_t estimated_build_bytes{0};
   size_t estimated_probe_rows{1};
   std::optional<size_t> semi_reduction_max_domain_keys;
+  std::optional<HighRepeat> repeat{};
 };
 
 struct OocBuildSpillBucket {
   std::vector<SpillSegmentId> segment_ids;
   uint64_t row_count{0};
   uint64_t estimated_bytes{0};
+};
+
+struct OocHashProbeStats {
+  size_t actual_probe_rows{0};
+  size_t join_matches{0};
+  size_t dynamic_filter_probe_rows{0};
+  size_t dynamic_filter_rejected{0};
+  size_t dynamic_filter_null_rejected{0};
 };
 
 struct OocHashJoinContext {
@@ -765,11 +777,7 @@ struct OocHashJoinContext {
   std::unique_ptr<PipelineJoinHashIndex> semi_probe_domain;
   size_t dynamic_filter_keys{0};
   size_t small_build_distinct_keys{0};
-  size_t actual_probe_rows{0};
-  size_t join_matches{0};
-  size_t dynamic_filter_probe_rows{0};
-  size_t dynamic_filter_rejected{0};
-  size_t dynamic_filter_null_rejected{0};
+  OocHashProbeStats probe_stats;
   size_t io_buf_bytes{16384};
   size_t serial_io_buf_bytes{16384};
   uint64_t total_build_bytes{0};
@@ -814,6 +822,12 @@ struct OocHashJoinContext {
   // Bound once before execution. Ordinary probes, fused consumers and
   // partition replay share the same output contract.
   JoinOutputLayout output_layout;
+  bool TryBindTupleResidual(const Expression& predicate, const Schema& schema);
+  JoinOutputLayout residual_layout;
+  std::optional<BytecodeProgram> tuple_residual;
+  // Indexed by chain head. Reserving the optional counts must never
+  // displace the resident join itself.
+  std::vector<uint32_t> match_counts;
   uint32_t root_fanout_bits{4};
   bool finalized{false};
   bool spilled{false};
@@ -997,7 +1011,6 @@ class OocHashBuildSink final : public PipelineSink {
 class OocTransferFilterBuildSink final : public PipelineSink {
  public:
   OocTransferFilterBuildSink(std::vector<slot_t> src_key_slots,
-                             std::vector<slot_t> dst_key_slots,
                              std::vector<ValueType> key_types,
                              std::string label = "RptTransferBuild");
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
@@ -1009,7 +1022,8 @@ class OocTransferFilterBuildSink final : public PipelineSink {
   OocTransferFilterBuildSink(OocTransferFilterBuildSink&&) = delete;
   OocTransferFilterBuildSink& operator=(OocTransferFilterBuildSink&&) = delete;
   ~OocTransferFilterBuildSink() override;
-  void AddTarget(std::shared_ptr<PipelineSource> target);
+  void AddTarget(std::shared_ptr<PipelineSource> target,
+                 std::vector<slot_t> slots);
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
     return true;
   }
@@ -1043,7 +1057,6 @@ class OocTransferFilterBuildSink final : public PipelineSink {
  private:
   struct ColumnMeta {
     slot_t src_slot{0};
-    slot_t dst_slot{0};
     ValueType type{ValueType::kNull};
     bool initial_compatible{true};
   };
@@ -1078,10 +1091,13 @@ class OocTransferFilterBuildSink final : public PipelineSink {
   [[nodiscard]] static bool ReserveWorkerBytes(WorkerState* w,
                                                size_t add_bytes);
   std::vector<slot_t> src_key_slots_;
-  std::vector<slot_t> dst_key_slots_;
   std::vector<ValueType> key_types_;
   std::string label_;
-  std::vector<std::shared_ptr<PipelineSource>> targets_;
+  struct Target {
+    std::shared_ptr<PipelineSource> source;
+    std::vector<slot_t> slots;
+  };
+  std::vector<Target> targets_;
   std::vector<ColumnMeta> column_metas_;
   std::vector<WorkerState> workers_;
   bool track_tuple_{false};
@@ -1126,6 +1142,10 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   OocAdaptiveHashProbeSource(OocAdaptiveHashProbeSource&&) = delete;
   OocAdaptiveHashProbeSource& operator=(OocAdaptiveHashProbeSource&&) = delete;
   ~OocAdaptiveHashProbeSource() override;
+  StatusOr<bool> PrepareMultiplicity(PipelineContext* ctx) override;
+  StatusOr<bool> PullBatch(PipelineContext* ctx, std::optional<size_t> worker,
+                           DataChunk* out, size_t limit,
+                           PipelineWeights* weights) override;
   bool BindOutputColumns(const std::vector<size_t>& slots,
                          size_t input_width) override;
   Status Open(PipelineContext* ctx) override;
@@ -1147,9 +1167,10 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
  private:
   void RenderTree(std::ostream& out, int indent, bool is_dump) const;
   StatusOr<bool> ReadBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows);
+                           size_t max_rows, PipelineWeights* weights = nullptr);
   StatusOr<bool> ReadBatchParallel(PipelineContext* ctx, size_t worker_id,
-                                   DataChunk* out, size_t max_rows);
+                                   DataChunk* out, size_t max_rows,
+                                   PipelineWeights* weights);
   StatusOr<bool> FinishOutput(StatusOr<bool> result, DataChunk* out) const;
   struct PendingJoinPair {
     std::vector<SpillSegmentId> build_segs;
@@ -1234,9 +1255,9 @@ class OocWindowSink final : public PipelineSink {
   [[nodiscard]] const std::vector<NamedExpression>& Outputs() const noexcept {
     return outputs_;
   }
-  [[nodiscard]] bool TryEnableRowNumberLimit(size_t win_idx, size_t limit);
-  [[nodiscard]] std::optional<size_t> RowNumberLimit() const noexcept {
-    return row_number_limit_;
+  [[nodiscard]] bool TryEnableRankingLimit(size_t win_idx, size_t limit);
+  [[nodiscard]] std::optional<size_t> RankingLimit() const noexcept {
+    return ranking_limit_;
   }
   void SetInputPartitionOrdered(bool ordered) noexcept {
     input_partition_ordered_ = ordered;
@@ -1274,7 +1295,8 @@ class OocWindowSink final : public PipelineSink {
   }
   struct CallSpec {
     size_t output_idx{0};
-    const WindowFunctionCallExpression* expr{nullptr};
+    // A spilled window source can outlive both the sink and the optimizer.
+    std::shared_ptr<const WindowFunctionCallExpression> expr;
   };
   struct SpecGroup {
     std::vector<Expression> partition_by;
@@ -1286,8 +1308,8 @@ class OocWindowSink final : public PipelineSink {
   };
 
  private:
-  struct RowNumberTopKState;
-  struct RowNumberTopKWorker;
+  struct RankingTopKState;
+  struct RankingTopKWorker;
   Status BuildGroups();
   Status AppendKeyedRow(PipelineContext* ctx, Row&& base_row, uint64_t seq,
                         const SpecGroup& group, ExternalSorter* sorter) const;
@@ -1298,21 +1320,21 @@ class OocWindowSink final : public PipelineSink {
   Status TransitionTopKToOoc(PipelineContext* ctx);
   static Status TransitionTopKWorkerToOoc(
       PipelineContext* ctx, const Schema& input_schema, size_t num_outputs,
-      const SpecGroup& group, RowNumberTopKWorker* w,
+      const SpecGroup& group, RankingTopKWorker* w,
       const std::shared_ptr<std::atomic<bool>>& runtime_spilled);
-  static Status ConsumeRowNumberTopKState(
+  static Status ConsumeRankingTopKState(
       PipelineContext* ctx, const Schema& input_schema, size_t num_outputs,
       const SpecGroup& grp, const DataChunk& input, bool always_spill,
-      RowNumberTopKState* st, uint64_t* next_seq, uint64_t seq_step,
+      RankingTopKState* st, uint64_t* next_seq, uint64_t seq_step,
       size_t* buffered_bytes, size_t in_mem_budget,
       std::optional<QueryMemoryGrant::LocalBatchCache>* grant_cache,
       const std::function<Status()>& transition_to_ooc,
       const std::function<ExternalSorter*()>& get_sorter,
       const std::shared_ptr<std::atomic<bool>>& runtime_spilled,
       bool* worker_spilled);
-  Status ConsumeRowNumberTopK(PipelineContext* ctx, const DataChunk& input,
-                              bool always_spill);
-  StatusOr<std::shared_ptr<PipelineSource>> FinalizeRowNumberTopK(
+  Status ConsumeRankingTopK(PipelineContext* ctx, const DataChunk& input,
+                            bool always_spill);
+  StatusOr<std::shared_ptr<PipelineSource>> FinalizeRankingTopK(
       PipelineContext* ctx);
   Status TransitionToOoc(PipelineContext* ctx);
   Status FlushCurrentStreamPartition(PipelineContext* ctx);
@@ -1326,9 +1348,9 @@ class OocWindowSink final : public PipelineSink {
   bool spill_capable_plan_{false};
   size_t plan_memory_budget_bytes_{0};
   bool input_partition_ordered_{false};
-  std::optional<size_t> row_number_limit_;
+  std::optional<size_t> ranking_limit_;
   bool partition_stream_mode_{false};
-  bool row_number_topk_active_{false};
+  bool ranking_topk_active_{false};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
   size_t budget_bytes_{0};
@@ -1349,8 +1371,8 @@ class OocWindowSink final : public PipelineSink {
   std::unique_ptr<ExternalSorter> cur_part_sorter_;
   std::unique_ptr<SpillableStore> streamed_output_store_;
   Status stream_flush_failure_{Status::kSuccess};
-  std::unique_ptr<RowNumberTopKState> topk_state_;
-  std::vector<std::unique_ptr<RowNumberTopKWorker>> topk_workers_;
+  std::unique_ptr<RankingTopKState> topk_state_;
+  std::vector<std::unique_ptr<RankingTopKWorker>> topk_workers_;
   bool parallel_topk_mode_{false};
   bool combined_{false};
   size_t worker_count_{1};
@@ -1374,6 +1396,8 @@ class OocConcatSource final : public PipelineSource {
  public:
   OocConcatSource(std::vector<OocSetOpInputStream> inputs, Schema output_schema,
                   const std::vector<ValueType>& common_types = {});
+  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+      PipelineContext*) override;
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
                            size_t max_rows) override;
@@ -1446,7 +1470,7 @@ class OocSetOpCoordinator {
 
  private:
   Status TransitionToSpill(PipelineContext* ctx);
-  Status CoerceRow(Row* row, size_t expected_cols) const;
+  struct ResidentGroups;
   std::mutex mu_;
   SetOperationKind operation_;
   Schema output_schema_;
@@ -1463,7 +1487,7 @@ class OocSetOpCoordinator {
   size_t mem_bytes_{0};
   bool spilled_{false};
   bool type_widened_after_spill_{false};
-  std::vector<std::vector<Row>> in_mem_rows_;
+  std::unique_ptr<ResidentGroups> groups_;
   std::unique_ptr<RecursivePartitioner> partitioner_;
   std::vector<OocSetOpExplainRef> explain_sources_;
 };
@@ -2186,14 +2210,17 @@ struct OocSharedCteState {
 
   // Readers in nested pipelines may only attach after successful finalize.
   std::atomic<bool> published{false};
+  // For a producer shared by sibling calls, the enclosing execution owns
+  // both the grant and spill files until all calls have returned.
+  PipelineContext* owner{nullptr};
+  std::atomic_flag claimed{};
   Schema schema;
-  std::shared_ptr<const ooc::TupleDataCollection> tuple_collection;
   std::vector<DataChunk> chunks;
   std::vector<SpillSegmentId> spill_segments;
   SpillStore* spill_store{nullptr};
   uint64_t total_rows{0};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard;
-  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
+  std::vector<QueryMemoryGrant::LocalBatchCache> charges;
 };
 
 // Lazy OOC-safe materialization sink for multi-reference CTEs.
@@ -2221,12 +2248,9 @@ class OocSharedCteSink final : public PipelineSink {
 
  private:
   struct WorkerBuf {
-    std::unique_ptr<ooc::TupleDataCollection> tuples;
     std::vector<DataChunk> chunks;
-    std::vector<SpillSegmentId> spill_segs;
     std::unique_ptr<SpillSegmentWriter> active_writer;
     std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
-    size_t prev_tuple_bytes{0};
     uint64_t rows{0};
     bool spilled{false};
   };
@@ -2235,10 +2259,7 @@ class OocSharedCteSink final : public PipelineSink {
 
   std::shared_ptr<OocSharedCteState> state_;
   std::string label_;
-  bool use_tuple_layout_{false};
-  ooc::TupleRowLayout tuple_layout_;
   std::vector<WorkerBuf> workers_;
-  SpillStore* spill_store_{nullptr};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> guard_;
 };
 
@@ -2275,18 +2296,19 @@ class OocSharedCteSource final : public PipelineSource {
     size_t chunk_idx{0};
     size_t chunk_end{0};
     size_t row_in_chunk{0};
+    std::unique_ptr<SpillSegmentReader> reader;
+    ProcessMemoryCharge charge{};
+    DataChunk leftover;
   };
 
   std::shared_ptr<const OocSharedCteState> state_;
   std::string label_;
-  std::unique_ptr<PipelineSource> tuple_src_;
-  size_t serial_chunk_idx_{0};
-  size_t serial_chunk_row_{0};
+  StatusOr<bool> Read(PipelineContext* ctx, ChunkWorkerCursor& cursor,
+                      DataChunk* out, size_t max_rows) const;
+  bool ReadResident(ChunkWorkerCursor& cursor, DataChunk* out,
+                    size_t max_rows) const;
+  ChunkWorkerCursor serial_;
   std::vector<ChunkWorkerCursor> chunk_cursors_;
-  size_t spill_seg_idx_{0};
-  std::unique_ptr<SpillSegmentReader> spill_reader_;
-  DataChunk spill_leftover_;
-  size_t spill_leftover_row_{0};
 };
 
 }  // namespace tinylamb

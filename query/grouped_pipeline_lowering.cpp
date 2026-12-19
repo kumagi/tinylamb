@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -18,7 +19,6 @@
 
 #include "common/hash.hpp"
 #include "common/log_message.hpp"
-#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/string_util.hpp"
 #include "executor/detail/expression_eval.hpp"
@@ -1303,54 +1303,9 @@ bool RetainsGroupValues(const PreparedGroupedPlan& prep) {
     return ae.Distinct() || ae.NeedsGroupContext();
   });
 }
-size_t GroupedWorkingSet(const PreparedGroupedPlan& prep,
-                         const Plan& core_plan) {
-  const Schema& core_schema = core_plan->GetSchema();
-  const bool has_varchar_group_key =
-      std::ranges::any_of(prep.group_keys, [&](const Expr& gk) {
-        return InferExprValueType(gk, core_schema) == ValueType::kVarChar;
-      });
-  const size_t raw_rows = core_plan->EmitRowCount();
-  const size_t rows = std::max<size_t>(raw_rows, 1024);
-  const size_t cols = std::max<size_t>(1, core_schema.ColumnCount());
-  constexpr size_t kBytesPerCell = 24;
-  constexpr size_t kMax = std::numeric_limits<size_t>::max();
-  size_t est =
-      rows > kMax / kBytesPerCell / cols ? kMax : rows * cols * kBytesPerCell;
-  if (has_varchar_group_key) {
-    // Wide/VARCHAR group keys (e.g. URL/Title/Referer) need headroom above
-    // selective-filter or unknown EmitRowCount estimates so multi-worker
-    // GroupAgg does not spill unnecessarily when memory is plentiful.
-    const size_t acc = core_plan->AccessRowCount();
-    if (acc > rows) {
-      const size_t vc_bpr = std::max<size_t>(128, cols * 48);
-      const size_t vc_est = acc > kMax / vc_bpr ? kMax : acc * vc_bpr;
-      est = std::max(est, vc_est);
-    }
-    if (raw_rows == 0 || acc >= 4096) {
-      est = std::max<size_t>(est, size_t{256U} << 20U);
-    }
-  }
-  if (RetainsGroupValues(prep)) {
-    // DISTINCT/collection aggregates retain per-group sets across parallel
-    // workers; size headroom against AccessRowCount/2 so join underestimation
-    // does not force unnecessary disk spills when memory is available.
-    const size_t acc_rows = std::max(rows, core_plan->AccessRowCount() / 2);
-    // An ordered collection can retain the input payload and its sort keys.
-    const size_t bytes_per_row = std::max<size_t>(128, cols * 128);
-    const size_t dist_est =
-        acc_rows > kMax / bytes_per_row ? kMax : acc_rows * bytes_per_row;
-    est = std::max(est, dist_est);
-  }
-  // EmitRowCount()==0 also means unknown cardinality; keep a 64 MiB floor.
-  est = std::max<size_t>(est, size_t{raw_rows == 0 ? 64U : 4U} << 20U);
-  return est;
-}
-
 HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
                                           const Plan& core_plan) {
   const Schema& core_schema = core_plan->GetSchema();
-  const size_t working_set = GroupedWorkingSet(*prep, core_plan);
   HighProgram::Tail tail;
   auto append = [&](HighOp op, const Schema& schema) -> auto& {
     auto& n = tail.emplace_back();
@@ -1366,16 +1321,27 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
     n.label = label;
     n.input_rows = core_plan->EmitRowCount();
     n.group_domain = keys.empty() ? 1 : std::max<size_t>(1, n.input_rows / 4);
-    if (keys.size() == 1 && keys.front() &&
-        keys.front()->Type() == TT::kColumnValue) {
-      const int slot = core_schema.Offset(AsCol(keys.front()));
+    // Only the first reduction sees the core schema. A second reduction
+    // after DISTINCT consumes a new distribution and new slot ordinals.
+    if (!keys.empty() && tail.size() == 1 && n.input_rows) {
       const auto& stats = core_plan->GetStats();
-      if (slot >= 0 && std::cmp_less(slot, stats.Columns())) {
-        const auto& key = stats.Column(static_cast<size_t>(slot));
-        if (!key.Unmeasured() && key.Distinct() > 1)
-          n.group_domain = n.input_rows
-                               ? std::min<size_t>(n.input_rows, key.Distinct())
-                               : key.Distinct();
+      vector<size_t> slots;
+      for (const auto& key : keys) {
+        if (!key || key->Type() != TT::kColumnValue) break;
+        const int slot = core_schema.Offset(AsCol(key));
+        if (slot < 0 || std::cmp_greater_equal(slot, stats.Columns())) break;
+        const auto index = static_cast<size_t>(slot);
+        if (stats.Column(index).Unmeasured()) break;
+        slots.push_back(index);
+      }
+      if (slots.size() == keys.size() && stats.Rows() == n.input_rows) {
+        const double groups = std::ceil(stats.EstimateDistinctRows(slots));
+        if (std::isfinite(groups) && groups > 0) {
+          n.planned_rows = groups >= static_cast<double>(n.input_rows)
+                               ? n.input_rows
+                               : static_cast<size_t>(groups);
+          n.group_domain = n.planned_rows;
+        }
       }
     }
     for (const auto& key : keys) n.groups.emplace_back("", key);
@@ -1474,7 +1440,6 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
   }
   reduce(prep->agg_schema, prep->group_keys, prep->agg_exprs,
          prep->use_stream_agg ? "StreamAggregate" : "GroupAgg");
-  tail.back().working_set_bytes = working_set;
   if (prep->having_rewritten)
     append(HighOp::kFilter, prep->agg_schema).predicate =
         prep->having_rewritten;
@@ -1570,14 +1535,12 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
   }
   const bool scalar = prep->group_keys.empty();
   const bool has_distinct_or_collection = RetainsGroupValues(*prep);
-  const size_t raw_rows = core_plan->EmitRowCount();
   const size_t cols = core_schema.ColumnCount();
-  constexpr size_t kMax = std::numeric_limits<size_t>::max();
   const size_t min_grant = std::clamp<size_t>(cols, 64, 256) << 10U;
-  const auto work = std::max(core_plan->AccessRowCount(), raw_rows);
   auto query = PipelineLowering::Bind(
       core_plan, ctx, MakeGroupedBinder(),
       BindGroupedInstructions(&*prep, core_plan), graph.subquery_executor);
+  graph.requested_dop = query.memory.input.RequestedDop(min_grant);
   query.memory.minimum = min_grant;
   query.memory.force_blocking = true;
   RETURN_IF_FAIL(PipelineLowering::LowerHigh(query, ctx, &graph));
@@ -1591,18 +1554,6 @@ StatusOr<optional<PipelineGraph>> TryLowerGroupedStatementToPipeline(
     // state per worker and do not need a multi-MiB pre-reserved query grant.
     graph.estimated_grant_bytes = 0;
     graph.min_grant_bytes = 0;
-  }
-  const auto& budget = ProcessMemoryBudget::Global();
-  if (budget.AlwaysSpillEnabled()) {
-    graph.requested_dop = 1;
-  } else {
-    size_t dop = ParallelWorkerCount(
-        work == 0 ? kMax : std::max<size_t>(1, work / 4096));
-    if (budget.OpMemoryOverrideBytes() > 0) {
-      dop = QueryMemoryGrant::ComputeEffectiveDop(
-          dop, budget.OpMemoryOverrideBytes(), graph.min_grant_bytes);
-    }
-    graph.requested_dop = std::max<size_t>(1, dop);
   }
   return optional<PipelineGraph>(std::move(graph));
 }

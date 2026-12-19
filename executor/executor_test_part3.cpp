@@ -43,6 +43,66 @@ TEST_F(ExecutorTest, RelationalInSubqueryKeepsSpilledRows) {
   EXPECT_EQ(rows.size(), 200U);
 }
 
+TEST_F(ExecutorTest,
+       StageScalarSubqueriesRespectCallSitesAndExecutionLifetime) {
+  CreateWideTable(*rs_, "Measures", 2048);
+  CreateWideTable(*rs_, "Bounds", 4);
+  const std::string sql =
+      "SELECT key, COUNT(*) FROM Measures GROUP BY key "
+      "HAVING key > (SELECT MAX(key) FROM Bounds) "
+      "AND key < (SELECT SUM(key) FROM Bounds) ORDER BY key";
+
+  const auto before = RelationalRun(*rs_, sql);
+  RelationalRun(*rs_, "INSERT INTO Bounds VALUES (4, 'new')");
+  const auto after = RelationalRun(*rs_, sql);
+
+  ASSERT_EQ(before.size(), 2U);
+  EXPECT_EQ(before.front()[0], Value(int64_t{4}));
+  EXPECT_EQ(before.back()[0], Value(int64_t{5}));
+  ASSERT_EQ(after.size(), 5U);
+  EXPECT_EQ(after.front()[0], Value(int64_t{5}));
+  EXPECT_EQ(after.back()[0], Value(int64_t{9}));
+}
+
+TEST_F(ExecutorTest, MembershipIndexOutlivesLargeCandidateVector) {
+  CreateWideTable(*rs_, "DomainKeys", 130);
+  CreateWideTable(*rs_, "Probes", 8);
+  const std::string sql =
+      "SELECT p.key, p.key IN (SELECT a.key * 2 FROM DomainKeys a "
+      "CROSS JOIN DomainKeys b) FROM Probes p ORDER BY p.key;";
+
+  const auto rows = RelationalRun(*rs_, sql);
+  const auto plan = RelationalExplain(*rs_, sql, /*analyze=*/true);
+
+  ASSERT_EQ(rows.size(), 8U);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    EXPECT_EQ(rows[i][1], Value(i % 2 == 0));
+  }
+  EXPECT_GT(StatsValue(plan, "correlated_result_cache_hits="), 0) << plan;
+}
+
+TEST_F(ExecutorTest, CachedMembershipKeepsUnknownAndNegation) {
+  CreateWideTable(*rs_, "ProbeInput", 12);
+  const std::string query =
+      "WITH candidates AS (SELECT CASE WHEN key = 5 THEN NULL ELSE key END "
+      "AS k FROM ProbeInput WHERE key <= 5) "
+      "SELECT key, key IN (SELECT k FROM candidates), "
+      "key NOT IN (SELECT k FROM candidates), "
+      "key NOT IN (SELECT k FROM candidates WHERE k IS NOT NULL) "
+      "FROM ProbeInput ORDER BY key;";
+
+  const auto rows = RelationalRun(*rs_, query);
+  const auto plan = RelationalExplain(*rs_, query, /*analyze=*/true);
+
+  ASSERT_EQ(rows.size(), 12U);
+  EXPECT_GT(StatsValue(plan, "correlated_result_cache_hits="), 0) << plan;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    EXPECT_EQ(rows[i][1], i < 5 ? Value(true) : Value());
+    EXPECT_EQ(rows[i][2], i < 5 ? Value(false) : Value());
+    EXPECT_EQ(rows[i][3], Value(i >= 5));
+  }
+}
+
 TEST_F(ExecutorTest, RelationalNotInSubqueryNullBuildKeyFiltersEverything) {
   // Regression guard: an uncorrelated NOT IN whose subquery emits a NULL key
   // turns every miss into UNKNOWN, so no outer row survives.  The NULL flag

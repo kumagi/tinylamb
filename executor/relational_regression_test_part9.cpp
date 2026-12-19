@@ -744,7 +744,7 @@ TEST_F(RelationalRegressionTest,
   RelationalRun(*rs_,
                 "INSERT INTO FrontierRegion VALUES (0,0),(1,1),(1,1),(NULL,1)");
   RelationalRun(*rs_, "CREATE TABLE FrontierDim (k INT64, r INT64)");
-  RelationalRun(*rs_, "CREATE TABLE FrontierFact (k INT64, v INT64, p STRING)");
+  RelationalRun(*rs_, "CREATE TABLE FrontierFact (p STRING, k INT64, v INT64)");
   int64_t expected_count = 0, expected_sum = 0;
   {
     auto setup = rs_->BeginContext();
@@ -760,9 +760,9 @@ TEST_F(RelationalRegressionTest,
                           setup.GetTable("FrontierFact"));
     for (int64_t i = 0; i < 20000; ++i) {
       ASSERT_TRUE(
-          fact->Insert(setup.txn_, Row({i % 17 == 0 ? Value() : Value(i % 100),
-                                        i % 13 == 0 ? Value() : Value(i % 7),
-                                        Value(std::string(128, 'p'))}))
+          fact->Insert(setup.txn_, Row({Value(std::string(128, 'p')),
+                                        i % 17 == 0 ? Value() : Value(i % 100),
+                                        i % 13 == 0 ? Value() : Value(i % 7)}))
               .HasValue());
       if (i % 17 != 0 && i % 13 != 0 && i % 10 == 1) {
         const int64_t multiplicity = i % 100 == 1 ? 4 : 2;
@@ -785,6 +785,11 @@ TEST_F(RelationalRegressionTest,
             std::string::npos)
       << profile;
   EXPECT_NE(profile.find("RptTransferBuild"), std::string::npos) << profile;
+
+  // Both k and v are integers. Reusing k's old output slot after dropping
+  // the leading payload would silently filter on v instead.
+  EXPECT_NE(profile.find("columns=2/3"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("on column 1)"), std::string::npos) << profile;
 
   // The LEFT join keeps the ordered loading path. Its null-supplying side
   // must not seed a filter; the preserved region -> dimension -> fact chain

@@ -1421,7 +1421,7 @@ TEST(PipelineP3bTest, WindowSinkRowNumberLimitTopKMatchesUnpushed) {
                                                 /*preserve_input_order=*/false,
                                                 /*spill_capable_plan=*/true);
     if (rn_limit.has_value()) {
-      EXPECT_TRUE(sink->TryEnableRowNumberLimit(0, *rn_limit));
+      EXPECT_TRUE(sink->TryEnableRankingLimit(0, *rn_limit));
     }
     PipelineContext ctx(&txn, QueryMemoryGrant(), 1);
     EXPECT_EQ(sink->Init(&ctx, 1), Status::kSuccess);

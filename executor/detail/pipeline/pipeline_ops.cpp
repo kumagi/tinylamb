@@ -1952,8 +1952,12 @@ void ParallelTableScanSource::PrepareLSTableStore(Transaction& txn) {
     std::sort(needed.begin(), needed.end());
     needed.erase(std::unique(needed.begin(), needed.end()), needed.end());
   }
+  // Simple comparisons can filter resident vectors before gathering payload
+  // columns. Keep block-lazy decoding for storage pruning and residuals
+  // that still require the worker expression evaluator.
   const bool allow_block_lazy =
-      !peek_compares_.empty() || HasRuntimeFilters() || row_filter_ != nullptr;
+      !peek_compares_.empty() || HasRuntimeFilters() ||
+      (row_filter_ && !HasOnlySimplePredicates(*row_filter_));
   lstable_store_ = GetOrBuildLSTableStore(
       txn, *table_, true, projection_ ? &needed : nullptr, allow_block_lazy);
   if (lstable_store_ != nullptr &&
@@ -2162,6 +2166,7 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
     TableScanOptions opts;
     opts.projection = projection_;
     opts.typed_batches_only = false;
+    opts.grant = &ctx->grant;
     active_workers_ = 1;
     workers_.clear();
     workers_.resize(1);
@@ -3232,7 +3237,8 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
               Table::ScanMorsel{
                   lstable_store_->blocks[w.lstable_block_idx].page_id},
               projection_, nullptr, std::nullopt,
-              peek_compares_.empty() ? nullptr : &peek_compares_));
+              peek_compares_.empty() ? nullptr : &peek_compares_, nullptr,
+              ValueType::kNull, &ctx->grant));
           AttachFiltersToIterator(&w.iter.value());
           if (const Status st = w.iter->GetStatus(); !st.ok()) {
             w.iter.reset();
@@ -3344,6 +3350,7 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
 }
 
 Status ParallelTableScanSource::OpenNextMorselIter(Transaction& txn,
+                                                   QueryMemoryGrant* grant,
                                                    WorkerState* w) {
   Table::ScanMorsel morsel;
   if (w->lstable_mvcc_fallback && lstable_store_ != nullptr) {
@@ -3367,7 +3374,8 @@ Status ParallelTableScanSource::OpenNextMorselIter(Transaction& txn,
   }
   Iterator& it = w->iter.emplace(table_->BeginMorselScan(
       txn, morsel, projection_, nullptr, std::nullopt,
-      peek_compares_.empty() ? nullptr : &peek_compares_));
+      peek_compares_.empty() ? nullptr : &peek_compares_, nullptr,
+      ValueType::kNull, grant));
   AttachFiltersToIterator(&it);
   if (const Status st = it.GetStatus(); !st.ok()) {
     w->iter.reset();
@@ -3471,7 +3479,7 @@ StatusOr<bool> ParallelTableScanSource::NextBatchWorker(PipelineContext* ctx,
         w.eof = true;
         return !out->Empty();
       }
-      RETURN_IF_FAIL(OpenNextMorselIter(txn, &w));
+      RETURN_IF_FAIL(OpenNextMorselIter(txn, &ctx->grant, &w));
       if (w.eof) {
         return !out->Empty();
       }

@@ -581,8 +581,8 @@ bool ExpandStructInsertValue(const Value& single, size_t width,
 }
 class PlannedExplainExecutor final : public ExecutorBase {
  public:
-  PlannedExplainExecutor(Executor inner, Plan plan)
-      : plan_(std::move(plan)), inner_(std::move(inner)) {}
+  PlannedExplainExecutor(Executor inner, PlanExplainInfo info, size_t rows)
+      : info_(std::move(info)), rows_(rows), inner_(std::move(inner)) {}
   size_t NextBatch(DataChunk* dst, size_t max_rows) override {
     return inner_->NextBatch(dst, max_rows);
   }
@@ -591,15 +591,7 @@ class PlannedExplainExecutor final : public ExecutorBase {
   }
   void Explain(std::ostream& out, int indent) const override {
     inner_->Explain(out, indent);
-    if (!plan_) {
-      return;
-    }
-    const PlanExplainInfo& info = plan_->ExplainInfo();
-    if (info.rule_name.empty() && info.physical_operator.empty() &&
-        info.required_properties.empty() && info.provided_properties.empty() &&
-        info.applied_rules.empty() && info.fallback_reason.empty()) {
-      return;
-    }
+    const auto& info = info_;
     const Str pad(static_cast<size_t>(std::max(indent, 0)), ' ');
     out << "\n"
         << pad << "Rule: " << info.rule_name << "\n"
@@ -610,7 +602,7 @@ class PlannedExplainExecutor final : public ExecutorBase {
       out << "\n" << pad << "Applied rules: " << info.applied_rules;
     }
     if (info.rule_name != "relational_ir") {
-      out << "\n" << pad << "Estimated rows: rows~" << plan_->EmitRowCount();
+      out << "\n" << pad << "Estimated rows: rows~" << rows_;
     }
     if (!info.fallback_reason.empty()) {
       out << "\n" << pad << "Optimizer fallback: " << info.fallback_reason;
@@ -620,7 +612,8 @@ class PlannedExplainExecutor final : public ExecutorBase {
   [[nodiscard]] const Executor& Inner() const noexcept { return inner_; }
 
  private:
-  Plan plan_;
+  PlanExplainInfo info_;
+  size_t rows_;
   Executor inner_;
 };
 const PipelineExecutor* UnwrapPipeline(const ExecutorBase* exec) {
@@ -1821,8 +1814,15 @@ Executor WithPlanExplain(Executor executor, Plan plan, vector<VT>* output_types,
   if (output_columns != nullptr) {
     *output_columns = SchemaColumns(plan->GetSchema());
   }
-  return make_shared<PlannedExplainExecutor>(std::move(executor),
-                                             std::move(plan));
+  const auto& info = plan->ExplainInfo();
+  if (info.rule_name.empty() && info.physical_operator.empty() &&
+      info.required_properties.empty() && info.provided_properties.empty() &&
+      info.applied_rules.empty() && info.fallback_reason.empty()) {
+    return executor;
+  }
+  const size_t rows =
+      info.rule_name == "relational_ir" ? 0 : plan->EmitRowCount();
+  return make_shared<PlannedExplainExecutor>(std::move(executor), info, rows);
 }
 optional<ExplainRequest> ParseExplain(SV sql) {
   SV rem = sql;

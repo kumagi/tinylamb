@@ -18,8 +18,9 @@ using HighBinder = std::function<HighProgram::Tail(const Plan&)>;
 // Compose frontend instructions with a producer before assigning SSA IDs.
 [[nodiscard]] Plan BindHighTail(Plan input, HighProgram::Tail tail);
 [[nodiscard]] HighScan ImportScan(const PlanBase& plan);
-[[nodiscard]] HighProgram ImportHigh(const Plan& root,
-                                     HighProgram::Tail tail = {},
-                                     const HighBinder& binder = {});
+[[nodiscard]] HighProgram ImportHigh(
+    const Plan& root, HighProgram::Tail tail = {},
+    const HighBinder& binder = {},
+    LambBinding binding = LambBinding::kReusable);
 }  // namespace tinylamb
 #endif

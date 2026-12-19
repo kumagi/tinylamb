@@ -478,7 +478,8 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
                           std::vector<uint8_t>* build_matched,
                           bool chunked_skew_mode, uint64_t build_total_rows,
                           std::vector<uint8_t>* probe_matched_bits,
-                          ProbeState* state, DataChunk* out, size_t max_rows) {
+                          ProbeState* state, DataChunk* out, size_t max_rows,
+                          const DataChunk* build_chunk = nullptr) {
   const bool exist = IsExistenceJoin(spec.kind);
   const bool reuse_combined = spec.residual_predicate && !exist;
   size_t chain_iter = 0;
@@ -486,7 +487,11 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
     RETURN_IF_FAIL(PollCancel(nullptr, chain_iter++));
     const size_t bi = index.RowIndex(state->next_entry);
     state->next_entry = index.ChainNext(state->next_entry);
-    const Row& brow = build_rows[bi];
+    // Probe workers share the immutable build. A scalar residual only
+    // needs the current candidate, including when a chain spans batches.
+    Row candidate;
+    if (build_chunk) candidate = build_chunk->RowAt(bi);
+    const Row& brow = build_chunk ? candidate : build_rows[bi];
     const Row& left_r = spec.build_left ? brow : state->row;
     const Row& right_r = spec.build_left ? state->row : brow;
     Row residual_combined;
@@ -519,7 +524,9 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
       break;
     }
     const RowPosition emit_pos =
-        spec.build_left ? build_positions[bi] : state->pos;
+        spec.build_left
+            ? (build_chunk ? build_chunk->PositionAt(bi) : build_positions[bi])
+            : state->pos;
     if (reuse_combined) {
       out->Append(std::move(residual_combined), emit_pos);
     } else {
@@ -700,7 +707,7 @@ void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
 void TryBuildTupleJoinIndex(OocHashJoinContext& jc) {
   const Spec& spec = jc.spec;
   if (jc.build_chunk.has_value() || jc.build_rows.empty() || jc.any_null_safe ||
-      spec.residual_predicate != nullptr) {
+      (spec.residual_predicate && !jc.tuple_residual)) {
     return;
   }
   const bool is_semi = (spec.kind == JoinKind::kSemi && !spec.build_left);
@@ -790,20 +797,100 @@ bool CanProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
   return true;
 }
 
-template <typename Stats = JoinCtx>
-void ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
-                     size_t max_rows, size_t* rcur, size_t* ccur,
-                     std::vector<uint32_t>* psel,
-                     std::vector<const uint8_t*>* bptrs_out, DataChunk* out,
-                     Stats* stats = nullptr, bool count_matches = false,
-                     std::vector<uint8_t>* build_matched = nullptr,
-                     const JoinOutputLayout* layout = nullptr) {
+// Encode repeated physical rows once, preserving the exact ordered bag
+// as a selection. The source may already have a selection of its own.
+// Reuse the match scratch after match accounting; never retain input pages.
+bool ProjectRepeatedRows(const JoinCtx& jc, const DataChunk& probe,
+                         std::vector<uint32_t>& matches, DataChunk* out) {
+  const auto& layout = jc.output_layout;
+  const auto& repeat = jc.spec.repeat;
+  if (!repeat || repeat->matches.use != HighMultiplicity::Use::kRuns ||
+      repeat->axis != 0 || jc.spec.build_left || !layout.build.empty() ||
+      layout.probe.empty() || !out->Empty() ||
+      matches.size() > kDefaultVectorSize ||
+      std::ranges::adjacent_find(matches) == matches.end())
+    return false;
+  std::array<uint32_t, kDefaultVectorSize> expansion;
+  size_t unique = 0;
+  for (size_t i = 0; i < matches.size(); ++i) {
+    const auto row = matches[i];
+    if (unique == 0 || matches[unique - 1] != row) matches[unique++] = row;
+    expansion[i] = static_cast<uint32_t>(unique - 1);
+  }
+  out->AppendGatherProjected(probe, matches.data(), unique, layout.probe);
+  out->SetSelection(std::span(expansion).first(matches.size()));
+  return true;
+}
+
+void SetJoinLayout(const Spec& spec, const std::vector<size_t>& slots,
+                   JoinOutputLayout& layout) {
+  layout = {};
+  layout.slots = slots;
+  const size_t left_width = spec.left_schema.ColumnCount();
+  for (size_t slot : slots) {
+    const bool left = slot < left_width;
+    auto& columns = left == spec.build_left ? layout.build : layout.probe;
+    columns.push_back(left ? slot : slot - left_width);
+  }
+}
+
+void GatherTuplePairs(const JoinCtx& jc, const DataChunk& probe_chunk,
+                      const std::vector<uint32_t>* psel,
+                      const std::vector<const uint8_t*>* bptrs_out,
+                      const JoinOutputLayout* layout, DataChunk* out) {
+  DataChunk b_out;
+  DataChunk p_out;
+  std::vector<ColumnVector> cols;
+  if (layout) {
+    jc.build_tuples->GatherRowsToChunk(*bptrs_out, &b_out,
+                                       std::span(layout->build));
+    p_out.AppendGatherProjected(probe_chunk, psel->data(), psel->size(),
+                                layout->probe);
+    cols.reserve(layout->slots.size());
+    size_t bi = 0, pi = 0;
+    for (size_t slot : layout->slots) {
+      bool build =
+          (slot < jc.spec.left_schema.ColumnCount()) == jc.spec.build_left;
+      cols.push_back(
+          std::move(build ? b_out.ColumnAt(bi++) : p_out.ColumnAt(pi++)));
+    }
+  } else {
+    jc.build_tuples->GatherRowsToChunk(*bptrs_out, &b_out);
+    p_out.AppendGather(probe_chunk, psel->data(), psel->size());
+    cols.reserve(b_out.ColumnCount() + p_out.ColumnCount());
+    for (DataChunk* chunk : {jc.spec.build_left ? &b_out : &p_out,
+                             jc.spec.build_left ? &p_out : &b_out}) {
+      for (size_t i = 0; i < chunk->ColumnCount(); ++i)
+        cols.push_back(std::move(chunk->ColumnAt(i)));
+    }
+  }
+  if (out->Empty()) {
+    out->AdoptColumns(std::move(cols), psel->size(), /*pos_source=*/nullptr,
+                      /*populate_zone_maps=*/false);
+  } else {
+    DataChunk tmp;
+    tmp.AdoptColumns(std::move(cols), psel->size(), /*pos_source=*/nullptr,
+                     /*populate_zone_maps=*/false);
+    out->AppendChunk(tmp);
+  }
+}
+
+Status ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
+                       size_t max_rows, size_t* rcur, size_t* ccur,
+                       std::vector<uint32_t>* psel,
+                       std::vector<const uint8_t*>* bptrs_out, DataChunk* out,
+                       OocHashProbeStats& stats,
+                       std::vector<uint8_t>* build_matched = nullptr,
+                       const JoinOutputLayout* layout = nullptr,
+                       PipelineWeights* weights = nullptr) {
   if (!jc.tuple_index_ready || *rcur >= probe_chunk.Size() ||
       out->Size() >= max_rows) {
-    return;
+    return Status::kSuccess;
   }
   const size_t n = probe_chunk.Size();
   const size_t cap = max_rows - out->Size();
+  const bool encode = weights && layout && jc.key_mode != KeyMode::kInt64 &&
+                      !jc.match_counts.empty() && cap <= weights->values.size();
   const auto& bl = jc.build_tuples->Layout();
   const size_t mask = jc.tuple_ht_heads.size() - 1;
   const JoinKind kind = jc.spec.kind;
@@ -873,6 +960,22 @@ void ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
       cur_entry = kTupleNil;
       continue;
     }
+    // A hash bucket can contain unrelated keys, even with the same salt.
+    // Only a proven identical bucket permits skipping its links.
+    if (encode && cur_entry != kTupleNil && jc.match_counts[cur_entry]) {
+      if (jc.tuple_ht_salt[cur_entry] == salt &&
+          ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[cur_entry],
+                                 probe_chunk, r, jc.tuple_build_keys,
+                                 jc.tuple_probe_keys)) {
+        const auto count = jc.match_counts[cur_entry];
+        weights->values[psel->size()] = count;
+        matched_count += count;
+        psel->push_back(static_cast<uint32_t>(r));
+      }
+      ++r;
+      cur_entry = kTupleNil;
+      continue;
+    }
     // Inner / probe-outer join: emit all matching build tuples up to `cap`.
     bool matched = resumed;
     while (cur_entry != kTupleNil && psel->size() < cap) {
@@ -881,7 +984,10 @@ void ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
                                  probe_chunk, r, jc.tuple_build_keys,
                                  jc.tuple_probe_keys)) {
         psel->push_back(static_cast<uint32_t>(r));
-        bptrs_out->push_back(jc.build_tuple_ptrs[cur_entry]);
+        if (encode)
+          weights->values[psel->size() - 1] = 1;
+        else
+          bptrs_out->push_back(jc.build_tuple_ptrs[cur_entry]);
         if (build_matched != nullptr && !build_matched->empty()) {
           std::atomic_ref<uint8_t> slot((*build_matched)[cur_entry]);
           if (slot.load(std::memory_order_relaxed) == 0) {
@@ -904,54 +1010,44 @@ void ProbeTupleBatch(const JoinCtx& jc, const DataChunk& probe_chunk,
   *rcur = r;
   *ccur = (cur_entry == kTupleNil) ? kNil : static_cast<size_t>(cur_entry);
 
-  if (stats != nullptr) {
-    stats->actual_probe_rows += static_cast<uint64_t>(r - start_r);
-    if (count_matches) {
-      stats->join_matches += matched_count;
+  // Only inner joins can discard a candidate without tracking unmatched
+  // rows. Evaluate on the matching pairs in chain order before copying
+  // payload columns. Both selections remain aligned across batch splits.
+  if (jc.tuple_residual && !psel->empty()) {
+    DataChunk inputs;
+    GatherTuplePairs(jc, probe_chunk, psel, bptrs_out, &jc.residual_layout,
+                     &inputs);
+    ASSIGN_OR_RETURN(ColumnVector, keep,
+                     jc.tuple_residual->TryEvaluateBatch(inputs));
+    size_t dst = 0;
+    for (size_t src = 0; src < psel->size(); ++src) {
+      if (!relational_detail::Truthy(keep.ValueAt(src))) continue;
+      (*psel)[dst] = (*psel)[src];
+      (*bptrs_out)[dst++] = (*bptrs_out)[src];
     }
+    psel->resize(dst);
+    bptrs_out->resize(dst);
+    matched_count = dst;
   }
+  stats.actual_probe_rows += r - start_r;
+  stats.join_matches += matched_count;
   if (psel->empty()) {
-    return;
+    return Status::kSuccess;
   }
   if (is_semi || is_anti) {
     out->AppendGather(probe_chunk, psel->data(), psel->size());
-    return;
+    return Status::kSuccess;
   }
-  DataChunk b_out;
-  DataChunk p_out;
-  std::vector<ColumnVector> cols;
-  if (layout) {
-    jc.build_tuples->GatherRowsToChunk(*bptrs_out, &b_out,
-                                       std::span(layout->build));
-    p_out.AppendGatherProjected(probe_chunk, psel->data(), psel->size(),
-                                layout->probe);
-    cols.reserve(layout->slots.size());
-    size_t bi = 0, pi = 0;
-    for (size_t slot : layout->slots) {
-      bool build =
-          (slot < jc.spec.left_schema.ColumnCount()) == jc.spec.build_left;
-      cols.push_back(
-          std::move(build ? b_out.ColumnAt(bi++) : p_out.ColumnAt(pi++)));
-    }
-  } else {
-    jc.build_tuples->GatherRowsToChunk(*bptrs_out, &b_out);
-    p_out.AppendGather(probe_chunk, psel->data(), psel->size());
-    cols.reserve(b_out.ColumnCount() + p_out.ColumnCount());
-    for (DataChunk* chunk : {jc.spec.build_left ? &b_out : &p_out,
-                             jc.spec.build_left ? &p_out : &b_out}) {
-      for (size_t i = 0; i < chunk->ColumnCount(); ++i)
-        cols.push_back(std::move(chunk->ColumnAt(i)));
-    }
+  if (encode) {
+    weights->size = psel->size();
+    out->AppendGatherProjected(probe_chunk, psel->data(), psel->size(),
+                               layout->probe);
+    return Status::kSuccess;
   }
-  if (out->Empty()) {
-    out->AdoptColumns(std::move(cols), psel->size(), /*pos_source=*/nullptr,
-                      /*populate_zone_maps=*/false);
-  } else {
-    DataChunk tmp;
-    tmp.AdoptColumns(std::move(cols), psel->size(), /*pos_source=*/nullptr,
-                     /*populate_zone_maps=*/false);
-    out->AppendChunk(tmp);
-  }
+  if (layout && ProjectRepeatedRows(jc, probe_chunk, *psel, out))
+    return Status::kSuccess;
+  GatherTuplePairs(jc, probe_chunk, psel, bptrs_out, layout, out);
+  return Status::kSuccess;
 }
 
 bool ShouldCountSmallBuildRf(const JoinCtx& jc) noexcept {
@@ -961,18 +1057,16 @@ bool ShouldCountSmallBuildRf(const JoinCtx& jc) noexcept {
 
 bool CanProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
                         const DataChunk& out_chunk, const Slots& probe_cols,
-                        bool allow_build_outer = false) {
+                        bool encode) {
   const JoinKind kind = jc.spec.kind;
-  const bool build_only_outer = allow_build_outer &&
-                                KeepBuildUnmatched(jc.spec) &&
-                                !KeepProbeUnmatched(jc.spec);
+  const bool build_only_outer =
+      KeepBuildUnmatched(jc.spec) && !KeepProbeUnmatched(jc.spec);
   const bool is_anti =
       !jc.spec.build_left &&
       (kind == JoinKind::kAnti ||
        (kind == JoinKind::kNullAwareAnti && !jc.build_has_null_key));
-  if (!jc.build_chunk.has_value() || jc.build_chunk->Empty() ||
-      jc.build_chunk->HasSelection() || jc.key_mode != KeyMode::kInt64 ||
-      jc.any_null_safe || jc.spec.residual_predicate != nullptr ||
+  if (jc.key_mode != KeyMode::kInt64 || jc.any_null_safe ||
+      jc.spec.residual_predicate != nullptr ||
       (!build_only_outer &&
        ((kind != JoinKind::kInner && kind != JoinKind::kSemi && !is_anti) ||
         KeepBuildUnmatched(jc.spec) || KeepProbeUnmatched(jc.spec))) ||
@@ -987,6 +1081,10 @@ bool CanProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
       return false;
     }
   }
+  if (encode) return true;
+  if (!jc.build_chunk || jc.build_chunk->Empty() ||
+      jc.build_chunk->HasSelection())
+    return false;
   if (out_chunk.ColumnCount() == 0 || out_chunk.RebindsOnFirstRow()) {
     return true;
   }
@@ -1010,24 +1108,27 @@ bool CanProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
          cols_match(0, left) && cols_match(left.ColumnCount(), right);
 }
 
-template <typename Stats = JoinCtx>
-void ProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
-                     slot_t kcol, size_t max_rows, bool check_rf, size_t* rcur,
-                     size_t* ccur, std::vector<uint32_t>* psel,
-                     std::vector<uint32_t>* bsel, DataChunk* out,
-                     Stats* stats = nullptr, bool count_matches = false,
-                     std::vector<uint8_t>* build_matched = nullptr,
-                     bool update_zone_maps = true,
-                     std::span<const size_t> output_columns = {}) {
-  if (!jc.build_chunk.has_value() || *rcur >= probe_chunk.Size() ||
-      out->Size() >= max_rows) {
-    return;
-  }
-  const DataChunk& build_chunk = *jc.build_chunk;
+bool TryProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
+                        const Slots& probe_cols, size_t max_rows, bool check_rf,
+                        size_t* rcur, size_t* ccur, std::vector<uint32_t>* psel,
+                        std::vector<uint32_t>* bsel, DataChunk* out,
+                        OocHashProbeStats& stats,
+                        std::vector<uint8_t>* build_matched = nullptr,
+                        bool update_zone_maps = true,
+                        std::span<const size_t> output_columns = {},
+                        PipelineWeights* weights = nullptr) {
+  if (*rcur >= probe_chunk.Size() || out->Size() >= max_rows) return false;
+  const bool encode = weights && !jc.match_counts.empty() &&
+                      !output_columns.empty() && out->Empty() &&
+                      max_rows <= weights->values.size() && *ccur == kNil;
+  if (!CanProbeInt64Batch(jc, probe_chunk, *out, probe_cols, encode))
+    return false;
+  const auto kcol = probe_cols[0];
   const PipelineJoinHashIndex& index = jc.hash_index;
   const RuntimeFilterGroup* rf = jc.runtime_filter.get();
-  const bool count_small = stats != nullptr && ShouldCountSmallBuildRf(jc);
+  const bool count_small = ShouldCountSmallBuildRf(jc);
   const size_t cap = max_rows - out->Size();
+  uint64_t logical_matches = 0;
   const size_t n = probe_chunk.Size();
   const size_t reserve_est = std::min(cap, n - *rcur);
   psel->clear();
@@ -1119,6 +1220,14 @@ void ProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
       ++(*rcur);
       continue;
     }
+    if (encode) {
+      const auto count = jc.match_counts[entry];
+      weights->values[psel->size()] = count;
+      logical_matches += count;
+      psel->push_back(static_cast<uint32_t>(r));
+      ++(*rcur);
+      continue;
+    }
     while (entry != kNil && psel->size() < cap) {
       psel->push_back(static_cast<uint32_t>(r));
       bsel->push_back(static_cast<uint32_t>(index.RowIndex(entry)));
@@ -1141,9 +1250,15 @@ void ProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
         }
       }
     }
-    if (is_semi || is_anti) {
+    if (encode) {
+      weights->size = emitted;
+      out->AppendGatherProjected(probe_chunk, psel->data(), emitted,
+                                 jc.output_layout.probe);
+    } else if (is_semi || is_anti) {
       out->AppendGather(probe_chunk, psel->data(), emitted);
-    } else {
+    } else if (output_columns.empty() ||
+               !ProjectRepeatedRows(jc, probe_chunk, *psel, out)) {
+      const auto& build_chunk = *jc.build_chunk;
       const bool bl = jc.spec.build_left;
       out->AppendJoinedGather(
           bl ? build_chunk : probe_chunk, bl ? probe_chunk : build_chunk,
@@ -1151,15 +1266,12 @@ void ProbeInt64Batch(const JoinCtx& jc, const DataChunk& probe_chunk,
           /*position_from_left=*/true, update_zone_maps, output_columns);
     }
   }
-  if (stats != nullptr) {
-    stats->actual_probe_rows += actual_probe;
-    stats->dynamic_filter_probe_rows += df_probe;
-    stats->dynamic_filter_null_rejected += df_null_rej;
-    stats->dynamic_filter_rejected += df_rej;
-    if (count_matches) {
-      stats->join_matches += emitted;
-    }
-  }
+  stats.actual_probe_rows += actual_probe;
+  stats.dynamic_filter_probe_rows += df_probe;
+  stats.dynamic_filter_null_rejected += df_null_rej;
+  stats.dynamic_filter_rejected += df_rej;
+  stats.join_matches += encode ? logical_matches : emitted;
+  return true;
 }
 
 size_t EstimateJoinHashIndexBytes(uint64_t row_count) noexcept {
@@ -1539,6 +1651,7 @@ struct JoinSide {
   KeyMode mode;
   Vt int_t;
   bool any_ns;
+  const DataChunk* chunk{nullptr};
 };
 
 JoinSide SideOf(JoinCtx& jc) noexcept {
@@ -1549,7 +1662,9 @@ JoinSide SideOf(JoinCtx& jc) noexcept {
           .kernels = &jc.kernels,
           .mode = jc.key_mode,
           .int_t = jc.int_key_type,
-          .any_ns = jc.any_null_safe};
+          .any_ns = jc.any_null_safe,
+          .chunk = jc.build_rows.empty() && jc.build_chunk ? &*jc.build_chunk
+                                                           : nullptr};
 }
 
 template <typename OnKey>
@@ -1609,9 +1724,10 @@ ExtractedJoinKey LookupProbeRow(const JoinSide& s, ProbeState& state,
   state.active = true;
   state.matched_any = false;
   state.has_non_safe_null = pk.has_non_safe_null;
-  state.next_entry = (pk.valid && !s.rows.empty())
-                         ? s.idx->Find(pk.hash, pk.int_key, *scratch)
-                         : kNil;
+  state.next_entry =
+      (pk.valid && (!s.rows.empty() || (s.chunk && !s.chunk->Empty())))
+          ? s.idx->Find(pk.hash, pk.int_key, *scratch)
+          : kNil;
   return pk;
 }
 
@@ -1620,7 +1736,7 @@ Status StepContextProbe(JoinCtx& jc, bool track_matched, ProbeState& state,
   return StepActiveProbeRow(
       jc.spec, jc.hash_index, jc.build_rows, jc.build_positions,
       track_matched ? &jc.build_matched : nullptr, false, jc.build_total_rows,
-      nullptr, &state, out, max_rows);
+      nullptr, &state, out, max_rows, SideOf(jc).chunk);
 }
 
 template <typename W, typename FlushFn>
@@ -1648,32 +1764,33 @@ DataChunk CopyChunkSuffix(const DataChunk& src, size_t from) {
   return dst;
 }
 
-bool HasUnpromotedVarcharProbeKey(const OocHashJoinSpec& spec,
-                                  const std::vector<uint8_t>& key_ci,
-                                  bool* has_any_varchar = nullptr) noexcept {
-  const Schema& ps = ProbeSchema(spec);
-  const auto& pc = ProbeCols(spec);
-  bool any_vc = false;
-  bool unpromoted = false;
-  for (size_t i = 0; i < pc.size(); ++i) {
-    if (pc[i] >= ps.ColumnCount() ||
-        ps.GetColumn(pc[i]).Type() == ValueType::kVarChar) {
-      any_vc = true;
-      if (i >= key_ci.size() || key_ci[i] == 0U) {
-        unpromoted = true;
-      }
-    }
+// A probe value tagged und:ci can force a rebuild of the shared byte
+// index. Only propagate the source guarantee through slot-preserving ops
+// that let the same runtime filter apply before and after the operator.
+bool ProbeMayPromoteCollation(const OocHashJoinSpec& spec,
+                              const std::vector<uint8_t>& key_ci,
+                              const PipelineSource& source,
+                              const OpVec& ops) noexcept {
+  const Schema& schema = ProbeSchema(spec);
+  const auto& keys = ProbeCols(spec);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (i < key_ci.size() && key_ci[i]) continue;
+    const auto slot = keys[i];
+    if (slot >= schema.ColumnCount()) return true;
+    const auto& col = schema.GetColumn(slot);
+    if (col.Type() != ValueType::kVarChar) continue;
+    if (col.GetCollation() != 0 || !source.EmitsUncollatedVarchar(slot) ||
+        std::ranges::any_of(ops, [](const auto& op) {
+          return op->BlocksRuntimeFilterPushdown();
+        }))
+      return true;
   }
-  if (has_any_varchar != nullptr) {
-    *has_any_varchar = any_vc;
-  }
-  return unpromoted;
+  return false;
 }
 
-template <typename Stats>
 bool CheckProbeRuntimeFilter(const JoinCtx& jc, bool enabled,
                              const DataChunk& chunk, const Slots& pcols,
-                             size_t r, Stats& st) {
+                             size_t r, OocHashProbeStats& st) {
   ++st.actual_probe_rows;
   if (!enabled) {
     return true;
@@ -1696,39 +1813,24 @@ bool CheckProbeRuntimeFilter(const JoinCtx& jc, bool enabled,
   return true;
 }
 
-template <typename Stats>
 void NoteSmallBuildMiss(const JoinCtx& jc, size_t head, bool valid,
-                        bool has_null, Stats& st) noexcept {
+                        bool has_null, OocHashProbeStats& st) noexcept {
   if (head == kNil && ShouldCountSmallBuildRf(jc)) {
     ++((!valid && has_null) ? st.dynamic_filter_null_rejected
                             : st.dynamic_filter_rejected);
   }
 }
 
-template <typename Stats>
 Status PrepareProbeChunkRow(PipelineContext* ctx, OocHashJoinContext& jc,
                             const Slots& pcols, const DataChunk& ch, size_t* r,
                             bool rf, bool prom, bool miss, ProbeState* ps,
-                            std::string* ks, Stats& st, bool* skipped) {
+                            std::string* ks, OocHashProbeStats& st,
+                            bool* skipped) {
   *skipped = false;
   if (!CheckProbeRuntimeFilter(jc, rf, ch, pcols, *r, st)) {
     ++(*r);
     *skipped = true;
     return Status::kSuccess;
-  }
-  if (jc.build_rows.empty() && jc.build_chunk.has_value() &&
-      !jc.build_chunk->Empty()) {
-    std::scoped_lock lock(jc.materialize_mu);
-    if (jc.build_rows.empty() && jc.build_chunk.has_value() &&
-        !jc.build_chunk->Empty()) {
-      const size_t bn = jc.build_chunk->Size();
-      jc.build_rows.reserve(bn);
-      jc.build_positions.reserve(bn);
-      for (size_t i = 0; i < bn; ++i) {
-        jc.build_rows.push_back(jc.build_chunk->RowAt(i));
-        jc.build_positions.push_back(jc.build_chunk->PositionAt(i));
-      }
-    }
   }
   ps->row = ch.RowAt(*r);
   ps->pos = ch.PositionAt((*r)++);
@@ -1938,7 +2040,6 @@ bool CanUseColumnarBuild(const OocHashJoinContext& jc) noexcept;
 bool CanUseDirectTupleBuild(const OocHashJoinContext& jc) noexcept {
   const Spec& spec = jc.spec;
   if (jc.any_null_safe || jc.semi_intake_completed ||
-      spec.residual_predicate != nullptr ||
       (spec.dynamic_filter && BuildCols(spec).size() == 1) ||
       CanUseColumnarBuild(jc)) {
     return false;
@@ -1981,8 +2082,7 @@ bool CanUseColumnarBuild(const OocHashJoinContext& jc) noexcept {
   const auto& bcols = BuildCols(spec);
   const Schema& bschema = BuildSchema(spec);
   if (jc.any_null_safe || jc.semi_intake_completed || bcols.size() != 1 ||
-      spec.residual_predicate != nullptr || bschema.ColumnCount() == 0 ||
-      bcols[0] >= bschema.ColumnCount()) {
+      bschema.ColumnCount() == 0 || bcols[0] >= bschema.ColumnCount()) {
     return false;
   }
   const Column& kc = bschema.GetColumn(bcols[0]);
@@ -2436,7 +2536,8 @@ std::string_view HashJoinKindName(JoinKind kind, bool full_names) noexcept {
 }
 
 void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
-                        const OocHashJoinContext& jc, bool full_details) {
+                        const OocHashJoinContext& jc,
+                        const OocHashProbeStats& stats, bool full_details) {
   const OocHashJoinSpec& spec = jc.spec;
   const std::string pad = IndentPad(indent);
   const std::string cpad = IndentPad(indent + 2);
@@ -2483,17 +2584,17 @@ void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
                                                  : "no_probe_target");
       }
       out << " " << jc.dynamic_filter_description << "\n"
-          << cpad << "probe_rows_scanned=" << jc.dynamic_filter_probe_rows
-          << " probe_rows_pruned=" << jc.dynamic_filter_rejected << "\n"
+          << cpad << "probe_rows_scanned=" << stats.dynamic_filter_probe_rows
+          << " probe_rows_pruned=" << stats.dynamic_filter_rejected << "\n"
           << cpad
-          << "probe_rows_null_rejected=" << jc.dynamic_filter_null_rejected
+          << "probe_rows_null_rejected=" << stats.dynamic_filter_null_rejected
           << "\n";
     }
   }
   if (jc.finalized && spec.kind == JoinKind::kInner) {
     out << cpad << "HashJoin actual_build_rows=" << jc.build_total_rows
-        << " actual_probe_rows=" << jc.actual_probe_rows
-        << " join_matches=" << jc.join_matches << "\n";
+        << " actual_probe_rows=" << stats.actual_probe_rows
+        << " join_matches=" << stats.join_matches << "\n";
     if (jc.build_total_rows == 0 && !jc.probe_opened) {
       out << cpad << "EmptyBuildShortCircuit probe_opened=false\n";
     }
@@ -2508,17 +2609,17 @@ void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
       out << cpad << "RuntimeFilter type=exact_set keys="
           << jc.small_build_distinct_keys << "\n"
           << cpad << "probe_rows_rejected="
-          << (jc.dynamic_filter_rejected + jc.dynamic_filter_null_rejected +
-              scan_rej)
+          << (stats.dynamic_filter_rejected +
+              stats.dynamic_filter_null_rejected + scan_rej)
           << "\n"
           << cpad
-          << "probe_rows_null_rejected=" << jc.dynamic_filter_null_rejected
+          << "probe_rows_null_rejected=" << stats.dynamic_filter_null_rejected
           << "\n";
     }
     if (full_details && !spec.dynamic_filter && !jc.spilled &&
         jc.small_build_runtime_filter &&
-        jc.actual_probe_rows > kNestedLoopProbeLimit &&
-        jc.actual_probe_rows < kAdaptiveParallelProbeLimit) {
+        stats.actual_probe_rows > kNestedLoopProbeLimit &&
+        stats.actual_probe_rows < kAdaptiveParallelProbeLimit) {
       out << cpad << "AdaptiveJoin initial=NestedLoop final=HashJoin\n"
           << cpad << "switch_reason=outer_rows_exceeded_threshold\n";
     }
@@ -2854,11 +2955,43 @@ void OocHashJoinContext::ReleaseResidentMemory() noexcept {
   build_chunk.reset();
   ReleaseRows(build_rows, build_positions);
   FreeContainer(build_matched);
+  FreeContainer(match_counts);
   hash_index = PipelineJoinHashIndex();
   hybrid_p0_resident = false;
   resident_grant_cache.reset();
   resident_guard.reset();
   ClearSemiDomain(*this);
+}
+
+bool OocHashJoinContext::TryBindTupleResidual(const Expression& predicate,
+                                              const Schema& schema) {
+  if (!predicate || spec.kind != JoinKind::kInner || spec.repeat ||
+      !BytecodeEnabled() ||
+      schema.ColumnCount() !=
+          spec.left_schema.ColumnCount() + spec.right_schema.ColumnCount() ||
+      !CanUseDirectTupleBuild(*this))
+    return false;
+  std::vector<size_t> slots;
+  for (const auto& name : predicate->TouchedColumns()) {
+    const int slot = schema.Offset(name);
+    if (slot < 0) return false;
+    slots.push_back(slot);
+  }
+  std::ranges::sort(slots);
+  slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+  if (slots.empty() || slots.size() == schema.ColumnCount()) return false;
+  std::vector<Column> columns;
+  for (size_t slot : slots) columns.push_back(schema.GetColumn(slot));
+  auto program = BytecodeCompiler::Compile(
+      predicate, Schema(schema.Name(), std::move(columns)),
+      BytecodeCompiler::Context::kFilter);
+  if (!program) return false;
+  SetJoinLayout(spec, slots, residual_layout);
+  tuple_residual = std::move(program);
+  // Row probing and recursive spill replay still need the unprojected schema.
+  spec.residual_predicate = predicate;
+  spec.residual_schema = schema;
+  return true;
 }
 
 OocHashJoinContext::~OocHashJoinContext() {
@@ -3399,7 +3532,8 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
     }
   }
   if (!w->partition.Partitioned() && !semi_filter && !w->columnar_disabled &&
-      !w->columnar_mode && CanUseDirectTupleBuild(jc)) {
+      !w->columnar_mode && (!jc.spec.residual_predicate || jc.tuple_residual) &&
+      CanUseDirectTupleBuild(jc)) {
     const Schema& bschema = BuildSchema(jc.spec);
     if (!w->tuple_mode && w->build_rows.empty()) {
       ooc::TupleRowLayout layout;
@@ -3585,8 +3719,8 @@ Status OocHashBuildSink::OnSpillRequested(PipelineContext* ctx,
   }
   WorkerState& w = workers_[worker_id];
   if (!w.partition.Partitioned() &&
-      (!w.build_rows.empty() || (w.columnar_mode && w.build_chunk.has_value() &&
-                                 !w.build_chunk->Empty()))) {
+      (!w.build_rows.empty() || (w.build_chunk && !w.build_chunk->Empty()) ||
+       (w.build_tuples && !w.build_tuples->Empty()))) {
     RETURN_IF_FAIL(TransitionWorkerToSpill(ctx, &w));
   }
   if (w.partition.Partitioned() && !w.bucket_writers.empty()) {
@@ -4005,7 +4139,9 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t worker_id,
         dedup_exact = std::ranges::any_of(build_cols, [&](slot_t c) {
           return c < row.Count() && row[c].type == ValueType::kVarChar;
         });
-        if (!dedup_exact) {
+        // Domain membership still filters keys, but rows sharing a key
+        // can disagree on the residual, including after a spill.
+        if (!dedup_exact && !join_ctx_->spec.residual_predicate) {
           const size_t ord = join_ctx_->semi_probe_domain->RowIndex(entry);
           if (join_ctx_->semi_kept_ordinals[ord] != 0U) {
             ++join_ctx_->semi_duplicate_keys_pruned;
@@ -4014,7 +4150,8 @@ Status OocHashBuildSink::Consume(PipelineContext* ctx, size_t worker_id,
           join_ctx_->semi_kept_ordinals[ord] = 1;
         }
       }
-      if (dedup_exact && !semi_seen_capped_) {
+      if (dedup_exact && !join_ctx_->spec.residual_predicate &&
+          !semi_seen_capped_) {
         if (!semi_seen_keys_) {
           semi_seen_keys_ = std::make_unique<PipelineJoinHashIndex>();
           semi_seen_keys_->Init(KeyMode::kBytes, 0);
@@ -4374,10 +4511,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
 // --- OocTransferFilterBuildSink ---
 
 OocTransferFilterBuildSink::OocTransferFilterBuildSink(
-    std::vector<slot_t> src_key_slots, std::vector<slot_t> dst_key_slots,
-    std::vector<ValueType> key_types, std::string label)
+    std::vector<slot_t> src_key_slots, std::vector<ValueType> key_types,
+    std::string label)
     : src_key_slots_(std::move(src_key_slots)),
-      dst_key_slots_(std::move(dst_key_slots)),
       key_types_(std::move(key_types)),
       label_(std::move(label)) {}
 
@@ -4391,9 +4527,11 @@ OocTransferFilterBuildSink::~OocTransferFilterBuildSink() {
 }
 
 void OocTransferFilterBuildSink::AddTarget(
-    std::shared_ptr<PipelineSource> target) {
-  if (target && std::ranges::find(targets_, target) == targets_.end()) {
-    targets_.push_back(std::move(target));
+    std::shared_ptr<PipelineSource> target, std::vector<slot_t> slots) {
+  if (target && slots.size() == src_key_slots_.size() &&
+      slots.size() == key_types_.size() &&
+      std::ranges::find(targets_, target, &Target::source) == targets_.end()) {
+    targets_.push_back({std::move(target), std::move(slots)});
   }
 }
 
@@ -4446,8 +4584,7 @@ bool OocTransferFilterBuildSink::ReserveWorkerBytes(WorkerState* w,
 
 Status OocTransferFilterBuildSink::Init(PipelineContext* ctx,
                                         size_t worker_count) {
-  const size_t n = std::min(
-      {src_key_slots_.size(), dst_key_slots_.size(), key_types_.size()});
+  const size_t n = std::min(src_key_slots_.size(), key_types_.size());
   column_metas_.clear();
   column_metas_.reserve(n);
   bool all_init_ok = n >= 2;
@@ -4455,7 +4592,7 @@ Status OocTransferFilterBuildSink::Init(PipelineContext* ctx,
     const ValueType vt = key_types_[i];
     const bool compat = IsIntOrDate(vt) || vt == ValueType::kVarChar;
     all_init_ok &= compat;
-    column_metas_.push_back({src_key_slots_[i], dst_key_slots_[i], vt, compat});
+    column_metas_.push_back({src_key_slots_[i], vt, compat});
   }
   track_tuple_ = all_init_ok;
   combined_ = false;
@@ -4701,7 +4838,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
                         std::string_view label) {
     bool any = false;
     for (const auto& t : targets_) {
-      if (attach_fn(*t)) {
+      if (attach_fn(t)) {
         any = true;
         ++targets_attached_;
       }
@@ -4772,8 +4909,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
     }
     attach_all(
         rf,
-        [&](PipelineSource& t) {
-          return t.AttachRuntimeFilter(rf, meta.dst_slot, meta.type);
+        [&](const Target& t) {
+          return t.source->AttachRuntimeFilter(rf, t.slots[ci], meta.type);
         },
         rf->Describe());
   }
@@ -4799,9 +4936,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
         }
         attach_all(
             trf,
-            [&](PipelineSource& t) {
-              return t.AttachCompositeRuntimeFilter(trf, dst_key_slots_,
-                                                    key_types_, ci_flags);
+            [&](const Target& t) {
+              return t.source->AttachCompositeRuntimeFilter(
+                  trf, t.slots, key_types_, ci_flags);
             },
             "tuple(" + trf->Describe() + ")");
       }
@@ -5248,6 +5385,7 @@ struct OocAdaptiveHashProbeSource::HybridGraceProbeState {
 };
 
 struct alignas(64) OocAdaptiveHashProbeSource::ParallelProbeWorkerState {
+  OocHashProbeStats stats;
   GraceWork grace;
   std::vector<std::shared_ptr<PipelineOperator>> probe_ops;
   DataChunk active_probe_chunk;
@@ -5699,7 +5837,8 @@ bool OocAdaptiveHashProbeSource::SupportsParallelPull() const noexcept {
   // Keep serial when a VARCHAR probe key could still trigger CI rebuild.
   return join_ctx_->key_mode != KeyMode::kBytes ||
          join_ctx_->build_rows.empty() ||
-         !HasUnpromotedVarcharProbeKey(spec, join_ctx_->build_key_ci);
+         !ProbeMayPromoteCollation(spec, join_ctx_->build_key_ci,
+                                   *probe_source_, probe_ops_);
 }
 
 std::optional<size_t> OocAdaptiveHashProbeSource::MaxParallelWorkers(
@@ -5809,14 +5948,7 @@ bool OocAdaptiveHashProbeSource::BindOutputColumns(
           spec.left_schema.ColumnCount() + spec.right_schema.ColumnCount() ||
       std::ranges::any_of(slots, [&](size_t i) { return i >= input_width; }))
     return false;
-  join_ctx_->output_layout.slots = slots;
-  const size_t left_width = spec.left_schema.ColumnCount();
-  for (size_t slot : slots) {
-    const bool left = slot < left_width;
-    auto& columns = left == spec.build_left ? join_ctx_->output_layout.build
-                                            : join_ctx_->output_layout.probe;
-    columns.push_back(left ? slot : slot - left_width);
-  }
+  SetJoinLayout(spec, slots, join_ctx_->output_layout);
   return true;
 }
 
@@ -5831,18 +5963,87 @@ StatusOr<bool> OocAdaptiveHashProbeSource::FinishOutput(StatusOr<bool> result,
   return result;
 }
 
+// The integer index chains are equality classes (collisions probe a
+// different slot). Count each class once after all writers have finished.
+// Keep the links intact for ordered readers, residuals and spill fallback.
+StatusOr<bool> OocAdaptiveHashProbeSource::PrepareMultiplicity(
+    PipelineContext* ctx) {
+  auto& jc = *join_ctx_;
+  if (jc.spilled || !jc.BuildRowCount() ||
+      (jc.key_mode != KeyMode::kInt64 && !jc.tuple_index_ready))
+    return false;
+  const auto n = jc.BuildRowCount();
+  if (!jc.spec.repeat ||
+      jc.spec.repeat->axis != static_cast<size_t>(jc.spec.build_left) ||
+      jc.spec.kind != JoinKind::kInner || jc.spec.residual_predicate ||
+      jc.any_null_safe || jc.output_layout.probe.empty() ||
+      !jc.output_layout.build.empty() || !jc.resident_grant_cache ||
+      n > UINT32_MAX || n > SIZE_MAX / sizeof(uint32_t))
+    return false;
+  const size_t bytes = n * sizeof(uint32_t);
+  if (!jc.resident_grant_cache->Reserve(bytes)) return false;
+  RETURN_IF_FAIL(RunAllocSafeWithRollback(
+      [&] { jc.match_counts.assign(n, 0); },
+      [&] { jc.resident_grant_cache->Release(bytes); }));
+  size_t visits = 0;
+  auto seal = [&](auto heads, auto nil, auto next, auto identical) -> Status {
+    size_t i = 0;
+    for (auto head : heads) {
+      RETURN_IF_FAIL(PollCancel(ctx, i++, 4095U));
+      if (head == nil) continue;
+      uint32_t count = 1;
+      for (auto entry = next(head); entry != nil; entry = next(entry)) {
+        RETURN_IF_FAIL(PollCancel(ctx, visits++, 4095U));
+        if (!identical(head, entry)) {
+          count = 0;
+          break;
+        }
+        ++count;
+      }
+      jc.match_counts[head] = count;
+    }
+    return Status::kSuccess;
+  };
+  if (jc.key_mode == KeyMode::kInt64) {
+    const auto index = jc.hash_index.ViewInt64Slots();
+    RETURN_IF_FAIL(seal(
+        std::span(index.heads, index.mask + 1), kNil,
+        [&](size_t i) { return jc.hash_index.ChainNext(i); },
+        [](size_t, size_t) { return true; }));
+  } else {
+    RETURN_IF_FAIL(seal(
+        std::span(jc.tuple_ht_heads), kTupleNil,
+        [&](uint32_t i) { return jc.tuple_ht_next[i]; },
+        [&](uint32_t a, uint32_t b) {
+          return jc.build_tuples->Layout().IdenticalKeys(jc.build_tuple_ptrs[a],
+                                                         jc.build_tuple_ptrs[b],
+                                                         jc.tuple_build_keys);
+        }));
+  }
+  return true;
+}
+
+StatusOr<bool> OocAdaptiveHashProbeSource::PullBatch(
+    PipelineContext* ctx, std::optional<size_t> worker, DataChunk* out,
+    size_t limit, PipelineWeights* weights) {
+  auto result = worker ? ReadBatchParallel(ctx, *worker, out, limit, weights)
+                       : ReadBatch(ctx, out, limit, weights);
+  return FinishOutput(std::move(result), out);
+}
+
 StatusOr<bool> OocAdaptiveHashProbeSource::NextBatchParallel(
     PipelineContext* ctx, size_t worker_id, DataChunk* out, size_t max_rows) {
-  return FinishOutput(ReadBatchParallel(ctx, worker_id, out, max_rows), out);
+  return PullBatch(ctx, worker_id, out, max_rows, nullptr);
 }
 StatusOr<bool> OocAdaptiveHashProbeSource::NextBatch(PipelineContext* ctx,
                                                      DataChunk* out,
                                                      size_t max_rows) {
-  return FinishOutput(ReadBatch(ctx, out, max_rows), out);
+  return PullBatch(ctx, std::nullopt, out, max_rows, nullptr);
 }
 
 StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatchParallel(
-    PipelineContext* ctx, size_t worker_id, DataChunk* out, size_t max_rows) {
+    PipelineContext* ctx, size_t worker_id, DataChunk* out, size_t max_rows,
+    PipelineWeights* weights) {
   out->Reset();
   if (max_rows == 0) {
     return false;
@@ -5926,17 +6127,15 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatchParallel(
       if (pw.probe_eof && pw.active_probe_row >= pw.active_probe_chunk.Size()) {
         break;
       }
-      if (CanProbeInt64Batch(jc, pw.active_probe_chunk, *out, probe_cols,
-                             /*allow_build_outer=*/true)) {
-        ProbeInt64Batch(
-            jc, pw.active_probe_chunk, probe_cols[0], max_rows, false,
-            &pw.active_probe_row, &pw.batch_chain_cursor,
-            &pw.probe_match_indices, &pw.build_match_indices, out,
-            static_cast<JoinCtx*>(nullptr), false,
-            parallel_drain_unmatched_ ? &jc.build_matched : nullptr, true,
-            out->Empty()
-                ? std::span<const size_t>(join_ctx_->output_layout.slots)
-                : std::span<const size_t>{});
+      if (TryProbeInt64Batch(
+              jc, pw.active_probe_chunk, probe_cols, max_rows, false,
+              &pw.active_probe_row, &pw.batch_chain_cursor,
+              &pw.probe_match_indices, &pw.build_match_indices, out, pw.stats,
+              parallel_drain_unmatched_ ? &jc.build_matched : nullptr, true,
+              out->Empty()
+                  ? std::span<const size_t>(join_ctx_->output_layout.slots)
+                  : std::span<const size_t>{},
+              weights)) {
         if ((!join_ctx_->output_layout.slots.empty() && !out->Empty()) ||
             out->Size() >= max_rows) {
           break;
@@ -5945,15 +6144,16 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatchParallel(
       }
       if (CanProbeTupleBatch(jc, pw.active_probe_chunk, *out)) {
         std::vector<const uint8_t*> bptrs;
-        ProbeTupleBatch(jc, pw.active_probe_chunk, max_rows,
-                        &pw.active_probe_row, &pw.batch_chain_cursor,
-                        &pw.probe_match_indices, &bptrs, out,
-                        static_cast<JoinCtx*>(nullptr), false,
-                        parallel_drain_unmatched_ ? &jc.build_matched : nullptr,
-                        !join_ctx_->output_layout.slots.empty() && out->Empty()
-                            ? &join_ctx_->output_layout
-                            : nullptr);
-        if ((!join_ctx_->output_layout.slots.empty() && !out->Empty()) ||
+        RETURN_IF_FAIL(ProbeTupleBatch(
+            jc, pw.active_probe_chunk, max_rows, &pw.active_probe_row,
+            &pw.batch_chain_cursor, &pw.probe_match_indices, &bptrs, out,
+            pw.stats, parallel_drain_unmatched_ ? &jc.build_matched : nullptr,
+            !join_ctx_->output_layout.slots.empty() && out->Empty()
+                ? &join_ctx_->output_layout
+                : nullptr,
+            weights));
+        if (((jc.tuple_residual || !join_ctx_->output_layout.slots.empty()) &&
+             !out->Empty()) ||
             out->Size() >= max_rows) {
           break;
         }
@@ -5962,7 +6162,8 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatchParallel(
       bool skipped = false;
       RETURN_IF_FAIL(PrepareProbeChunkRow(
           ctx, jc, probe_cols, pw.active_probe_chunk, &pw.active_probe_row,
-          false, false, false, &pw.probe_state, &pw.key_scratch, jc, &skipped));
+          false, false, false, &pw.probe_state, &pw.key_scratch, pw.stats,
+          &skipped));
     }
     if (out->Size() >= max_rows) {
       break;
@@ -5980,15 +6181,18 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatchParallel(
       }
       break;
     }
+    const auto before = out->Size();
     RETURN_IF_FAIL(StepContextProbe(jc, parallel_drain_unmatched_,
                                     pw.probe_state, out, max_rows));
+    pw.stats.join_matches += out->Size() - before;
   }
   return !out->Empty();
 }
 
 StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatch(PipelineContext* ctx,
                                                      DataChunk* out,
-                                                     size_t max_rows) {
+                                                     size_t max_rows,
+                                                     PipelineWeights* weights) {
   out->Reset();
   auto& jc = *join_ctx_;
   // Keep invalid-call guard ahead of empty-request fast path, like Open().
@@ -6130,16 +6334,15 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatch(PipelineContext* ctx,
         }
         break;
       }
-      if (CanProbeInt64Batch(jc, active_probe_chunk_, *out, probe_cols,
-                             /*allow_build_outer=*/true)) {
-        ProbeInt64Batch(
-            jc, active_probe_chunk_, probe_cols[0], max_rows, check_rf,
-            &active_probe_row_, &batch_chain_cursor_, &probe_match_indices_,
-            &build_match_indices_, out, &jc, false,
-            KeepBuildUnmatched(spec) ? &jc.build_matched : nullptr, true,
-            out->Empty()
-                ? std::span<const size_t>(join_ctx_->output_layout.slots)
-                : std::span<const size_t>{});
+      if (TryProbeInt64Batch(
+              jc, active_probe_chunk_, probe_cols, max_rows, check_rf,
+              &active_probe_row_, &batch_chain_cursor_, &probe_match_indices_,
+              &build_match_indices_, out, jc.probe_stats,
+              KeepBuildUnmatched(spec) ? &jc.build_matched : nullptr, true,
+              out->Empty()
+                  ? std::span<const size_t>(join_ctx_->output_layout.slots)
+                  : std::span<const size_t>{},
+              weights)) {
         if ((!join_ctx_->output_layout.slots.empty() && !out->Empty()) ||
             out->Size() >= max_rows) {
           break;
@@ -6148,14 +6351,17 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatch(PipelineContext* ctx,
       }
       if (CanProbeTupleBatch(jc, active_probe_chunk_, *out)) {
         std::vector<const uint8_t*> bptrs;
-        ProbeTupleBatch(jc, active_probe_chunk_, max_rows, &active_probe_row_,
-                        &batch_chain_cursor_, &probe_match_indices_, &bptrs,
-                        out, &jc, false,
-                        KeepBuildUnmatched(spec) ? &jc.build_matched : nullptr,
-                        !join_ctx_->output_layout.slots.empty() && out->Empty()
-                            ? &join_ctx_->output_layout
-                            : nullptr);
-        if ((!join_ctx_->output_layout.slots.empty() && !out->Empty()) ||
+        RETURN_IF_FAIL(ProbeTupleBatch(
+            jc, active_probe_chunk_, max_rows, &active_probe_row_,
+            &batch_chain_cursor_, &probe_match_indices_, &bptrs, out,
+            jc.probe_stats,
+            KeepBuildUnmatched(spec) ? &jc.build_matched : nullptr,
+            !join_ctx_->output_layout.slots.empty() && out->Empty()
+                ? &join_ctx_->output_layout
+                : nullptr,
+            weights));
+        if (((jc.tuple_residual || !join_ctx_->output_layout.slots.empty()) &&
+             !out->Empty()) ||
             out->Size() >= max_rows) {
           break;
         }
@@ -6164,8 +6370,8 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatch(PipelineContext* ctx,
       bool skipped = false;
       RETURN_IF_FAIL(PrepareProbeChunkRow(
           ctx, jc, probe_cols, active_probe_chunk_, &active_probe_row_,
-          check_rf, true, true, &active_probe_state_, &key_scratch_, jc,
-          &skipped));
+          check_rf, true, true, &active_probe_state_, &key_scratch_,
+          jc.probe_stats, &skipped));
       if (skipped) {
         continue;
       }
@@ -6179,7 +6385,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatch(PipelineContext* ctx,
     const size_t before_out = out->Size();
     RETURN_IF_FAIL(
         StepContextProbe(jc, true, active_probe_state_, out, max_rows));
-    jc.join_matches += (out->Size() - before_out);
+    jc.probe_stats.join_matches += (out->Size() - before_out);
   }
   if (out->Empty()) {
     jc.ReleaseResidentMemory();
@@ -6197,7 +6403,19 @@ void OocAdaptiveHashProbeSource::RenderTree(std::ostream& out, int indent,
         << "JoinOutput columns=" << join_ctx_->output_layout.slots.size() << "/"
         << spec.left_schema.ColumnCount() + spec.right_schema.ColumnCount()
         << "\n";
-  RenderHashJoinNode(out, indent, is_dump, *join_ctx_, /*full_details=*/true);
+  // Fold worker-local counters only when explaining the completed stage.
+  // A second rendering must not accumulate the same batches again.
+  auto stats = join_ctx_->probe_stats;
+  for (const auto& worker : parallel_workers_) {
+    stats.actual_probe_rows += worker->stats.actual_probe_rows;
+    stats.join_matches += worker->stats.join_matches;
+    stats.dynamic_filter_probe_rows += worker->stats.dynamic_filter_probe_rows;
+    stats.dynamic_filter_rejected += worker->stats.dynamic_filter_rejected;
+    stats.dynamic_filter_null_rejected +=
+        worker->stats.dynamic_filter_null_rejected;
+  }
+  RenderHashJoinNode(out, indent, is_dump, *join_ctx_, stats,
+                     /*full_details=*/true);
   auto render_build = [&]() {
     RenderStreamTree(out, indent + 2, is_dump, join_ctx_->build_ops_explain,
                      join_ctx_->build_source_weak,

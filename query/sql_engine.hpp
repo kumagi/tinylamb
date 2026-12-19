@@ -40,6 +40,7 @@ class DropMaterializedViewStatement;
 class DropTableStatement;
 class DropViewStatement;
 struct ExplainRequest;
+struct OocSharedCteState;
 class InsertStatement;
 class MergeStatement;
 class SelectStatement;
@@ -146,14 +147,17 @@ class SqlEngine {
 
   static void SetCompliancePrimaryKeyMode(bool enabled);
   [[nodiscard]] static bool CompliancePrimaryKeyMode();
-  void RegisterPrebuiltCte(std::string name, std::vector<Row> rows,
-                           Schema schema);
+  Status RegisterPrebuiltCte(std::string name,
+                             std::shared_ptr<const OocSharedCteState> state);
   void SetForceCascadesGroupedRoute(bool v) {
     force_cascades_grouped_route_ = v;
   }
   [[nodiscard]] bool ForceCascadesGroupedRoute() const {
     return force_cascades_grouped_route_;
   }
+  // Enforce the statement kind during preparation, before command execution
+  // or plan replay. Callers still supply a read-only transaction for reads.
+  void RestrictToSelect() noexcept { select_only_ = true; }
   void SetBypassTemplateCache(bool v) { bypass_template_cache_ = v; }
   void SetCapturePipelineExplain(bool v) noexcept {
     capture_pipeline_explain_ = v;
@@ -282,6 +286,7 @@ class SqlEngine {
   std::optional<StatementType> last_statement_type_;
   bool last_query_is_literal_constant_{false};
   bool allow_snapshot_proof_scans_{true};
+  bool select_only_{false};
   std::unordered_map<std::string, Plan> inherited_shared_ctes_;
   std::unordered_set<std::string> preplanned_from_setop_;
   std::string last_dml_table_;

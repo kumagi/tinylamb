@@ -7,16 +7,137 @@
 #include <utility>
 
 #include "common/join_kind.hpp"
+#include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
+#include "common/platform/process.hpp"
+#include "common/query_grant.hpp"
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
+#include "executor/detail/scan_filter.hpp"
 #include "executor/detail/window_eval.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/bytecode.hpp"
+#include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
 namespace tinylamb {
 namespace {
 using Mask = HighProgram::Mask;
+// Every producer owns its blocking state once. Per-input buffers (e.g.
+// INTERSECT's two inputs) are charged to the consuming instruction.
+size_t WorkingSet(const HighProgram& high, size_t id) {
+  using namespace high_detail;
+  const auto code = high.Instructions();
+  const auto& n = code[id];
+  const auto& out = high.Cardinality(id);
+  auto bytes = [&](size_t i, size_t extra = 0) {
+    return EstimateRowSetMemoryBytes(high.Cardinality(i).rows.value_or(0),
+                                     code[i].schema.ColumnCount(), extra);
+  };
+  auto floor = [&](size_t i, size_t estimate) {
+    const auto& c = high.Cardinality(i);
+    if (!c.KnownEmpty() && (!c.rows || !estimate))
+      return std::max(estimate, kUnknownCardinalityGrantFloor);
+    return estimate;
+  };
+  if (n.op == HighOp::kSet) {
+    size_t total = 0;
+    if (n.set_operation != SetOperationKind::kUnionAll)
+      for (const auto& e : n.inputs)
+        total = SaturatingAdd(total, floor(e.producer, bytes(e.producer, 32)));
+    return total;
+  }
+  if (n.op == HighOp::kRecursiveCte) return floor(id, bytes(id, 32));
+  if (n.op == HighOp::kBitmapScan || n.op == HighOp::kMultiIndexCoveringScan)
+    return EstimateRowSetMemoryBytes(out.rows.value_or(0), 1);
+  if (n.op == HighOp::kApply)
+    return n.inputs.empty() ? floor(id, bytes(id))
+                            : floor(n.inputs.front().producer, bytes(id));
+  if (n.inputs.empty()) return 0;
+  const size_t src = n.inputs.front().producer;
+  const auto& in = high.Cardinality(src);
+  const size_t cols = std::max<size_t>(1, code[src].schema.ColumnCount());
+  const size_t rows = in.rows.value_or(0);
+  switch (n.op) {
+    case HighOp::kOrder:
+    case HighOp::kWindow:
+    case HighOp::kIncrementalSort:
+      return floor(src, bytes(src));
+    case HighOp::kTopN: {
+      if (n.with_ties) return floor(src, bytes(src));
+      const size_t cap = SaturatingAdd(n.limit, n.offset);
+      size_t count = std::min(cap, in.rows.value_or(cap));
+      if (in.upper_bound) count = std::min(count, *in.upper_bound);
+      size_t est = EstimateRowSetMemoryBytes(count, cols);
+      return in.rows ? est : std::max(est, size_t{4} << 20);
+    }
+    case HighOp::kDistinct:
+      return floor(src, std::max(bytes(id, 32), bytes(src, 32)));
+    case HighOp::kSample:
+      return n.source->sample->method == TableSampleMethod::kReservoir
+                 ? floor(src, bytes(id, 32))
+                 : 0;
+    case HighOp::kJoin: {
+      if (n.inputs.size() != 2) return 0;
+      const bool equi =
+          !n.left_keys.empty() && n.left_keys.size() == n.right_keys.size();
+      const size_t side =
+          equi && n.join->build_left ? src : n.inputs[1].producer;
+      const auto& build = high.Cardinality(side);
+      size_t est = floor(side, bytes(side, equi ? 32 : 0));
+      if (code[side].op != HighOp::kScan && build.rows.value_or(0) <= 16 &&
+          !build.KnownEmpty())
+        est = std::max(est, kUnknownCardinalityGrantFloor);
+      // The hash sink spills at half its budget. A join input may expand.
+      return SaturatingMul(est, code[side].op == HighOp::kJoin ? 16 : 4);
+    }
+    case HighOp::kReduce: {
+      const bool retain = std::ranges::any_of(n.columns, [](const auto& col) {
+        if (!col.expression || col.expression->Type() != TypeTag::kAggregateExp)
+          return false;
+        const auto& agg = col.expression->AsAggregateExpression();
+        return agg.Distinct() || agg.NeedsGroupContext();
+      });
+      if (n.groups.empty() && !retain) return 0;
+      const size_t width = n.schema.ColumnCount();
+      const size_t access = in.access_rows.value_or(0);
+      // group_domain can be an allocation hint based on unfiltered keys.
+      // It is not a count of output rows.
+      const size_t groups = out.rows.value_or(0);
+      size_t est = EstimateRowSetMemoryBytes(groups, width, 64);
+      // Worker-local buffers and merging still need space when the
+      // expected number of distinct keys is very small.
+      if (!in.KnownEmpty()) {
+        est = std::max(est, SaturatingMul(SaturatingMul(rows, cols), 24));
+        est = std::max(est, size_t{4} << 20);
+      }
+      if (retain) {
+        est = std::max(est, SaturatingMul(bytes(src, 128), 4));
+        est = std::max(est, SaturatingMul(std::max(rows, access / 2),
+                                          SaturatingMul(cols, 128)));
+      } else if (n.predicate && rows) {
+        // HAVING filters after construction of the group table.
+        est = std::max(est, EstimateRowSetMemoryBytes(
+                                std::max<size_t>(1, rows / 4), width, 64));
+      }
+      for (size_t k = 0; k < std::min(n.groups.size(), width); ++k) {
+        if (n.schema.GetColumn(k).Type() != ValueType::kVarChar) continue;
+        size_t row_bytes = std::max<size_t>(128, SaturatingMul(cols, 48));
+        est = std::max(est, SaturatingMul(access, row_bytes));
+        if (!in.KnownEmpty() && (!access || !rows || access >= 4096))
+          est = std::max(est, size_t{256} << 20);
+        break;
+      }
+      return floor(src, est);
+    }
+    default:
+      return 0;
+  }
+}
+
 const char* OpName(HighOp op) {
   switch (op) {
     case HighOp::kCommand:
@@ -41,6 +162,8 @@ const char* OpName(HighOp op) {
       return "minmaxindex";
     case HighOp::kDelta:
       return "delta";
+    case HighOp::kPublishedInput:
+      return "published_input";
     case HighOp::kValues:
       return "values";
     case HighOp::kDummyScan:
@@ -121,7 +244,19 @@ void Read(Mask& mask, const Schema& schema, const Expression& e,
     All(mask);
     return;
   }
-  for (const auto& col : e->TouchedColumns()) Require(mask, schema, col);
+  // COUNT(*) consumes the row domain, not a column called "*". Keep
+  // dependencies of modifiers (FILTER, inner ORDER BY, etc.) and captures.
+  const auto* aggregate = e->Type() == TypeTag::kAggregateExp
+                              ? &e->AsAggregateExpression()
+                              : nullptr;
+  const bool star =
+      aggregate && aggregate->GetType() == AggregationType::kCount &&
+      aggregate->Child() &&
+      aggregate->Child()->Type() == TypeTag::kColumnValue &&
+      aggregate->Child()->AsColumnValue().GetColumnName().name == "*";
+  for (const auto& col : e->TouchedColumns()) {
+    if (!star || col.name != "*") Require(mask, schema, col);
+  }
   for (const auto& r : node.regions) {
     for (auto slot : r.captures) {
       if (slot >= mask.size()) {
@@ -172,6 +307,8 @@ bool ValidOperands(const HighProgram::Node& n) {
              std::ranges::all_of(n.scan->ranges, [](const auto& r) {
                return r.index != nullptr;
              });
+    case HighOp::kPublishedInput:
+      return !arity && n.published;
     case HighOp::kValues:
       return !arity && n.rows;
     case HighOp::kInvalid:
@@ -207,37 +344,383 @@ bool ValidOperands(const HighProgram::Node& n) {
       return arity == 1;
   }
 }
+Status InvalidInstruction(size_t index, HighOp op, const std::string& reason) {
+  return StatusError(
+      StatusCode::kInvalidArgument,
+      "HighIR %" + std::to_string(index) + " " + OpName(op) + ": " + reason);
+}
+
+bool HasJoinKeys(const HighProgram::Node& n) {
+  return n.inputs.size() == 2 &&
+         (n.op == HighOp::kJoin || n.op == HighOp::kMergeJoin ||
+          n.op == HighOp::kBandJoin || n.op == HighOp::kZigZagJoin);
+}
+
+Status VerifyShape(std::span<const HighProgram::Node> code, size_t index) {
+  const auto& n = code[index];
+  auto invalid = [&](const std::string& why) {
+    return InvalidInstruction(index, n.op, why);
+  };
+  for (const auto& key : n.provided_order)
+    if (key.slot >= n.schema.ColumnCount())
+      return invalid("provided order outside output");
+  const auto& input = n.inputs.empty() || n.op == HighOp::kSet
+                          ? n.schema
+                          : code[n.inputs[0].producer].schema;
+  if (n.op == HighOp::kSet || n.op == HighOp::kAlias) {
+    for (const auto& edge : n.inputs)
+      if (code[edge.producer].schema.ColumnCount() != n.schema.ColumnCount())
+        return invalid("input width differs from output");
+  }
+  for (auto* terms : {&n.order, &n.suffix}) {
+    for (const auto& term : *terms) {
+      if (term.column_slot && *term.column_slot >= input.ColumnCount())
+        return invalid("order slot outside input");
+      if (!term.column_slot && !term.expression)
+        return invalid("missing order operand");
+    }
+  }
+  for (auto slot : n.key_slots)
+    if (slot >= input.ColumnCount())
+      return invalid("distinct slot outside input");
+  if (HasJoinKeys(n)) {
+    if (n.left_keys.size() != n.right_keys.size())
+      return invalid("different join key counts");
+    if (n.op == HighOp::kBandJoin && n.left_keys.size() != 1)
+      return invalid("band join needs one key");
+    if (n.op == HighOp::kZigZagJoin && n.left_keys.empty())
+      return invalid("missing zigzag join key");
+  }
+  if (n.op == HighOp::kWindow) {
+    if (n.schema.ColumnCount() != input.ColumnCount() + n.columns.size())
+      return invalid("window output width mismatch");
+    for (const auto& item : n.columns) {
+      if (!item.expression ||
+          item.expression->Type() != TypeTag::kWindowFunctionExp)
+        return invalid("window output is not a window call");
+      auto st = relational_detail::ValidateWindowFunctionCall(
+          item.expression->AsWindowFunctionCallExpression());
+      if (!st.ok()) return invalid(st.GetMessage());
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status VerifyInput(std::span<const HighProgram::Node> code) {
+  for (size_t i = 0; i < code.size(); ++i) {
+    const auto& n = code[i];
+    if (!n.regions.empty() || n.feedback || n.recursion)
+      return InvalidInstruction(i, n.op,
+                                "region edges must be bound by the program");
+    if (n.op == HighOp::kCommand && code.size() != 1)
+      return InvalidInstruction(
+          i, n.op, "a statement effect must be the entire program");
+    if (!ValidOperands(n))
+      return InvalidInstruction(i, n.op,
+                                "invalid input count or missing binding");
+    for (const auto& edge : n.inputs)
+      if (edge.producer >= i)
+        return InvalidInstruction(i, n.op, "input does not precede its use");
+    RETURN_IF_FAIL(VerifyShape(code, i));
+  }
+  return Status::kSuccess;
+}
+
 }  // namespace
 
-HighProgram::HighProgram(std::vector<Node> instructions)
-    : nodes_(std::move(instructions)) {
-  if (nodes_.empty()) return;
+size_t LambCardinality::WorkRows() const {
+  return std::max(rows.value_or(0), access_rows.value_or(0));
+}
+
+size_t LambCardinality::RequestedDop(size_t minimum) const {
+  const auto& budget = ProcessMemoryBudget::Global();
+  if (budget.AlwaysSpillEnabled() || KnownEmpty()) return 1;
+  const auto work = WorkRows();
+  const auto tasks =
+      work ? std::max<size_t>(1, work / 4096) : high_detail::kMaxSizeT;
+  size_t requested = ParallelWorkerCount(tasks);
+  if (const auto bytes = budget.OpMemoryOverrideBytes(); bytes > 0)
+    requested =
+        QueryMemoryGrant::ComputeEffectiveDop(requested, bytes, minimum);
+  return std::max<size_t>(1, requested);
+}
+
+Status VerifyLamb(std::span<const HighProgram::Node> code,
+                  const HighInput& output) {
+  if (code.empty()) return Status::kSuccess;
+  if (output.producer >= code.size() ||
+      output.required.size() != code[output.producer].schema.ColumnCount() ||
+      output.last_use.size() != output.required.size())
+    return StatusError(StatusCode::kInvalidArgument, "invalid HighIR output");
+  // Region bodies are appended after their caller. Duplicate calls may
+  // reference the same body, but an ordinary operand cannot cross scopes.
+  std::vector<const HighRegion*> owner;
+  if (output.producer + 1 < code.size()) owner.resize(code.size());
+  for (size_t i = 0; i < code.size(); ++i) {
+    const auto& n = code[i];
+    auto invalid = [&](const std::string& reason) {
+      return InvalidInstruction(i, n.op, reason);
+    };
+    if (!ValidOperands(n) ||
+        (n.op == HighOp::kCommand && (i || output.producer)))
+      return invalid("invalid bound operands");
+    if (i > output.producer && !owner[i]) return invalid("unowned region");
+    const auto* scope = owner.empty() ? nullptr : owner[i];
+    if (n.live.size() != n.schema.ColumnCount())
+      return invalid("invalid live columns");
+    for (const auto& edge : n.inputs) {
+      if (edge.producer >= i ||
+          (!owner.empty() && owner[edge.producer] != scope))
+        return invalid("invalid producer scope");
+      const auto width = code[edge.producer].schema.ColumnCount();
+      if (edge.required.size() != width || edge.last_use.size() != width)
+        return invalid("invalid input mask width");
+      for (auto key : edge.keys)
+        if (key >= width) return invalid("key outside producer");
+    }
+    RETURN_IF_FAIL(VerifyShape(code, i));
+    if (HasJoinKeys(n)) {
+      for (size_t side = 0; side < 2; ++side) {
+        const auto& edge = n.inputs[side];
+        const auto& cols = side == 0 ? n.left_keys : n.right_keys;
+        if (edge.keys.size() != cols.size())
+          return invalid("missing bound join key");
+        for (size_t k = 0; k < cols.size(); ++k)
+          if (high_detail::ResolveColumnOffset(code[edge.producer].schema,
+                                               cols[k]) != edge.keys[k])
+            return invalid("stale bound join key");
+      }
+    }
+    if (n.repeat) {
+      const auto axis = n.repeat->axis;
+      if (n.op != HighOp::kJoin || n.inputs.size() != 2 || axis >= 2 ||
+          n.repeat->rows != n.inputs[axis].Rows() ||
+          n.repeat->matches !=
+              n.inputs[1 - axis].Multiplicity(HighMultiplicity::Use::kRuns))
+        return invalid("invalid repeat operands");
+    }
+    if (!n.projection.empty()) {
+      if (n.op != HighOp::kMap || n.projection.size() != n.live.size())
+        return invalid("invalid projection width");
+      for (auto slot : n.projection)
+        if (slot >= n.inputs.front().required.size())
+          return invalid("projection outside producer");
+    }
+    if (n.ranking_limit &&
+        (n.op != HighOp::kWindow || n.ranking_limit->slot >= n.columns.size()))
+      return invalid("ranking limit outside window");
+    if (n.topk_hint) {
+      if (n.op != HighOp::kReduce || n.groups.empty() ||
+          n.topk_hint->keys.empty())
+        return invalid("invalid aggregate top-k hint");
+      for (const auto& key : n.topk_hint->keys)
+        if (key.agg_output_slot >= n.schema.ColumnCount())
+          return invalid("top-k key outside aggregate");
+    }
+    if (n.vector_range &&
+        (n.op != HighOp::kScan || !n.scan ||
+         n.vector_range->schema_col >= n.schema.ColumnCount() ||
+         (n.scan->projection &&
+          n.vector_range->schema_col >= n.scan->projection->size())))
+      return invalid("vector range outside scan");
+    if ((n.op == HighOp::kReduce) != bool(n.bindings) ||
+        n.transitions.size() != (n.bindings ? n.bindings->states.size() : 0))
+      return invalid("invalid state bindings");
+    if (n.bindings) {
+      const auto& b = *n.bindings;
+      if (b.exact_input.size() != b.states.size())
+        return invalid("invalid state types");
+      for (size_t slot = 0; slot < b.updates.size(); ++slot)
+        if (b.updates[slot] >= b.states.size() ||
+            b.states[b.updates[slot]] != slot)
+          return invalid("invalid state update");
+    }
+    for (size_t j = 0; j < n.transitions.size(); ++j) {
+      const auto& t = n.transitions[j];
+      const auto& b = *n.bindings;
+      if (!t.aggregate || t.aggregate->Type() != TypeTag::kAggregateExp ||
+          t.state != HighState{i, b.states[j]} ||
+          t.state.slot >= b.updates.size() || b.updates[t.state.slot] > j)
+        return invalid("invalid transition");
+    }
+    for (const auto& r : n.regions) {
+      if (!r.error.ok()) continue;
+      if (!r.statement || r.caller != i ||
+          r.begin <= std::max(i, output.producer) || r.root < r.begin ||
+          r.root >= code.size())
+        return invalid("invalid region range");
+      for (auto slot : r.captures)
+        if (slot >= r.outer.ColumnCount())
+          return invalid("capture outside caller");
+      if (const auto* prev = owner[r.begin]) {
+        if (prev->begin != r.begin || prev->root != r.root ||
+            prev->caller != i || prev->kind != r.kind)
+          return invalid("overlapping regions");
+        continue;
+      }
+      for (size_t k = r.begin; k <= r.root; ++k) {
+        if (owner[k]) return invalid("overlapping regions");
+        owner[k] = &r;
+      }
+    }
+    if (n.feedback) {
+      if (n.op != HighOp::kDelta || *n.feedback >= i ||
+          code[*n.feedback].op != HighOp::kRecursiveCte)
+        return invalid("invalid feedback producer");
+      while (scope && scope->caller != *n.feedback)
+        scope = owner[scope->caller];
+      if (!scope || scope->kind != HighRegion::Kind::kStep ||
+          scope->work_table != n.label)
+        return invalid("feedback outside recursive step");
+    } else if (n.op == HighOp::kDelta && scope)
+      return invalid("unbound feedback");
+  }
+  return Status::kSuccess;
+}
+
+void StateBindings::Define(const AggregateExpression* agg, const Schema& schema,
+                           std::optional<size_t> column) {
+  const size_t output = states.size();
+  size_t state = updates.size();
+  exact_input.push_back(false);
+  using A = AggregationType;
+  using Use = HighMultiplicity::Use;
+  const bool simple = agg && !agg->Distinct() && !agg->HasWhereFilter() &&
+                      !agg->NeedsGroupContext() && !agg->HasInnerGroupBy() &&
+                      agg->InnerOrderBy().empty();
+  const bool direct = column && *column < schema.ColumnCount();
+  if (!simple || agg->GetType() == A::kAvg) {
+    use = Use::kOrdered;
+  } else if (use == Use::kRuns) {
+    const auto kind = agg->GetType();
+    const bool star =
+        kind == A::kCount &&
+        (!agg->Child() ||
+         (agg->Child()->Type() == TypeTag::kColumnValue &&
+          agg->Child()->AsColumnValue().GetColumnName().name == "*"));
+    if (!direct && !star)
+      use = Use::kEvaluatedRuns;
+    else if (kind == A::kSum) {
+      const auto& col = schema.GetColumn(*column);
+      if (col.Type() != ValueType::kInt64 || col.IsUnsigned() || col.IsBool())
+        use = Use::kOrdered;
+    } else if (kind != A::kCount && kind != A::kMin && kind != A::kMax)
+      use = Use::kOrdered;
+  }
+  if (simple && direct) {
+    auto kind = agg->GetType();
+    const bool exact = schema.GetColumn(*column).Type() == ValueType::kDouble &&
+                       (kind == A::kAvg || kind == A::kSum);
+    if (exact) kind = A::kSum;
+    if (kind == A::kSum || kind == A::kAvg || kind == A::kCount ||
+        kind == A::kMin || kind == A::kMax) {
+      const auto [it, inserted] =
+          keys_.try_emplace(std::pair{*column, kind}, state);
+      state = it->second;
+      if (!inserted && exact) exact_input[updates[state]] = true;
+    }
+  }
+  if (state == updates.size()) updates.push_back(output);
+  states.push_back(state);
+}
+
+LambEditor::LambEditor(HighProgram::Tail code, FilterInputs filters,
+                       LambBinding binding)
+    : nodes_(std::move(code)),
+      filter_inputs_(std::move(filters)),
+      binding_(binding),
+      status_(VerifyInput(nodes_)) {
+  if (!status_.ok()) return;
+  users_.resize(nodes_.size());
+  for (size_t i = 0; i < nodes_.size(); ++i) {
+    nodes_[i].origin = {0, i};
+    if (nodes_[i].derived_unique) {
+      nodes_[i].op = HighOp::kDistinct;
+      nodes_[i].derived_unique = false;
+    }
+    const auto& inputs = nodes_[i].inputs;
+    for (size_t j = 0; j < inputs.size(); ++j)
+      users_[inputs[j].producer].push_back({i, j});
+  }
+}
+
+Status LambEditor::ReplaceOperand(Use use, size_t producer) {
+  RETURN_IF_FAIL(status_);
+  if (use.user >= nodes_.size() || producer >= use.user ||
+      use.operand >= nodes_[use.user].inputs.size())
+    return Status::kInvalidArgument;
+  auto& edge = nodes_[use.user].inputs[use.operand];
+  if (edge.producer == producer) return Status::kSuccess;
+  if (nodes_[edge.producer].schema != nodes_[producer].schema)
+    return InvalidInstruction(use.user, nodes_[use.user].op,
+                              "input schema mismatch");
+  auto& old = users_[edge.producer];
+  auto& next = users_[producer];
+  auto it = std::ranges::lower_bound(old, use);
+  if (it == old.end() || *it != use) return Status::kInvalidArgument;
+  std::vector<bool> changed(nodes_.size());
+  next.insert(std::ranges::lower_bound(next, use), use);
+  old.erase(it);
+  edge = {producer, {}, {}};
+  // Estimates of a consumer depend on the entire upstream distribution.
+  // Invalidate only the affected closure, including shared descendants.
+  changed[use.user] = true;
+  for (size_t i = use.user; i < nodes_.size(); ++i) {
+    if (!changed[i]) continue;
+    auto& n = nodes_[i];
+    filter_inputs_.erase(i);
+    n.planned_rows = n.access_rows = n.input_rows = n.group_domain = 0;
+    for (auto next_use : Users(i)) changed[next_use.user] = true;
+  }
+  Changed();
+  return Status::kSuccess;
+}
+
+HighProgram LambEditor::Finish() && {
+  HighProgram result;
+  result.RunLambPipeline(std::move(*this));
+  return result;
+}
+
+HighProgram::HighProgram(std::vector<Node> instructions) {
+  RunLambPipeline(LambEditor(std::move(instructions)));
+}
+
+void HighProgram::RunLambPipeline(LambEditor&& edit) {
+  status_ = edit.GetStatus();
+  if (Valid() && !edit.nodes_.empty()) {
+    if (!edit.analyses_.filters) edit.analyses_.filters = edit.AnalyzeFilters();
+    auto facts = std::move(*edit.analyses_.filters);
+    passes_.rewritten_filters = facts.redundant.size();
+    status_ = edit.RemoveRedundantFilters(std::move(facts));
+    passes_.revision = edit.Revision();
+    if (Valid()) {
+      (void)edit.Cardinalities();
+      cardinality_ = std::move(*edit.analyses_.cardinality);
+    }
+  }
+  nodes_ = std::move(edit.nodes_);
+  if (!Valid() || nodes_.empty()) return;
+  BindInstructions();
+  if (!Valid()) return;
+  AnalyzeLiveness();
+  AnalyzeOrder();
+  PlanConsumerHints(edit);
+  for (size_t i = 0; i < nodes_.size(); ++i)
+    nodes_[i].working_set_bytes = WorkingSet(*this, i);
+  status_ = VerifyLamb(nodes_, output_);
+}
+
+void HighProgram::BindInstructions() {
   size_t index = 0;
   for (auto& n : nodes_) {
+    passes_.uses += n.inputs.size();
     auto fail = [&](const std::string& reason) {
-      status_ = StatusError(StatusCode::kInvalidArgument,
-                            "HighIR %" + std::to_string(index) + " " +
-                                OpName(n.op) + ": " + reason);
+      status_ = InvalidInstruction(index, n.op, reason);
     };
-    if (!n.regions.empty() || n.feedback || n.recursion) {
-      fail("region edges must be bound by the program");
-      return;
-    }
-    if (n.op == HighOp::kCommand && nodes_.size() != 1) {
-      fail("a statement effect must be the entire program");
-      return;
-    }
-    if (!ValidOperands(n)) {
-      fail("invalid input count or missing binding");
-      return;
-    }
     n.projection.clear();
     n.live.assign(n.schema.ColumnCount(), 0);
     for (auto& edge : n.inputs) {
-      if (edge.producer >= index) {
-        fail("input does not precede its use");
-        return;
-      }
       edge.keys.clear();
       edge.required.assign(nodes_[edge.producer].schema.ColumnCount(), 0);
     }
@@ -245,11 +728,58 @@ HighProgram::HighProgram(std::vector<Node> instructions)
       fail(st.GetMessage());
       return;
     }
+    n.transitions.clear();
+    n.bindings.reset();
+    if (n.op == HighOp::kReduce) {
+      const auto& rows = cardinality_[n.inputs.front().producer];
+      n.input_rows = rows.rows.value_or(0);
+      auto bindings = std::make_shared<StateBindings>();
+      const auto& input = nodes_[n.inputs.front().producer].schema;
+      for (const auto& group : n.groups) {
+        if (!high_detail::ResolveColumnExprOffset(input, group.expression))
+          bindings->use = HighMultiplicity::Use::kEvaluatedRuns;
+      }
+      n.finalizers.clear();
+      n.final_filter.reset();
+      const bool compound = std::ranges::any_of(n.columns, [](const auto& col) {
+        return !col.expression ||
+               col.expression->Type() != TypeTag::kAggregateExp;
+      });
+      // Bind each aggregate occurrence once, before lowering. The final
+      // expression reads its own result even when the transition is shared.
+      auto bind = [&](auto&& self, const Expression& e) -> Expression {
+        if (!e || e->Type() == TypeTag::kQueryExp) return e;
+        if (e->Type() == TypeTag::kAggregateExp) {
+          const auto& agg = e->AsAggregateExpression();
+          bindings->Define(
+              &agg, input,
+              high_detail::ResolveColumnExprOffset(input, agg.Child()));
+          const auto result = n.transitions.size();
+          n.transitions.push_back({{index, bindings->states.back()}, e});
+          if (!compound) return e;
+          return ColumnValueExp(
+              ColumnName("", "__agg_" + std::to_string(result)));
+        }
+        auto kids = ExpressionChildren(e);
+        if (kids.empty()) return e;
+        for (auto& child : kids) child = self(self, child);
+        return WithExpressionChildren(e, std::move(kids));
+      };
+      for (const auto& col : n.columns) {
+        if (!col.expression) {
+          fail("missing aggregate expression");
+          return;
+        }
+        auto result = bind(bind, col.expression);
+        if (compound) n.finalizers.emplace_back(col.name, std::move(result));
+      }
+      if (compound) n.final_filter = bind(bind, n.predicate);
+      bindings->Seal();
+      n.bindings = std::move(bindings);
+    }
     ++index;
   }
   output_.producer = nodes_.size() - 1;
-  EliminateRedundantFilters();
-  AnalyzeLiveness();
 }
 
 namespace {
@@ -316,19 +846,21 @@ Expression ShiftSlotExpr(  // NOLINT(misc-no-recursion)
 
 }  // namespace
 
-void HighProgram::EliminateRedundantFilters() {
+LambEditor::FilterFacts LambEditor::AnalyzeFilters() const {
+  FilterFacts facts{revision_, {}};
   using PredMap = std::unordered_map<std::string, Expression>;
   std::vector<PredMap> guaranteed(nodes_.size());
 
+  // Slot ordinals are already canonical. Printed SQL omits literal domains,
+  // and the current value of a parameter is not stable across executions.
   auto add_pred = [](PredMap& dst, const Expression& slot_expr) {
-    if (!slot_expr) {
-      return;
-    }
-    dst.emplace(slot_expr->ToString(), slot_expr);
+    if (!slot_expr || ContainsParameterSlot(slot_expr)) return false;
+    auto key = ScalarExpressionCacheKey({slot_expr}, Schema{});
+    return key && !dst.try_emplace(std::move(*key), slot_expr).second;
   };
 
   for (size_t i = 0; i < nodes_.size(); ++i) {
-    Node& n = nodes_[i];
+    const auto& n = nodes_[i];
     PredMap& cur = guaranteed[i];
     switch (n.op) {
       case HighOp::kFilter: {
@@ -355,23 +887,15 @@ void HighProgram::EliminateRedundantFilters() {
           if (!ContainsVolatileCall(c)) {
             canon = CanonicalizeSlotExpr(c, n.schema);
           }
-          if (canon) {
-            const std::string key = canon->ToString();
-            if (!n.predicate_enforced && cur.contains(key)) {
-              dropped_any = true;
-              continue;
-            }
-            cur.emplace(key, canon);
+          if (add_pred(cur, canon) && !n.predicate_enforced) {
+            dropped_any = true;
+            continue;
           }
           kept.push_back(c);
         }
         if (dropped_any && !n.predicate_enforced) {
-          if (kept.empty()) {
-            n.predicate = nullptr;
-            n.predicate_enforced = true;
-          } else {
-            n.predicate = CombineConjuncts(std::move(kept));
-          }
+          facts.redundant.push_back(
+              {i, kept.empty() ? nullptr : CombineConjuncts(std::move(kept))});
         }
         break;
       }
@@ -444,11 +968,368 @@ void HighProgram::EliminateRedundantFilters() {
       default:
         break;
     }
+    // Release facts only after the last consumer, including both sides of a
+    // self join. Each consumer has already copied the guarantees it retains.
+    for (size_t j = 0; j < n.inputs.size(); ++j) {
+      const size_t source = n.inputs[j].producer;
+      if (Users(source).back() == Use{i, j}) PredMap{}.swap(guaranteed[source]);
+    }
+  }
+  return facts;
+}
+
+Status LambEditor::RemoveRedundantFilters(FilterFacts facts) {
+  if (facts.revision != revision_) return Status::kInvalidArgument;
+  if (facts.redundant.empty()) return Status::kSuccess;
+  // All substitutions preserve the same outgoing facts. Commit the batch
+  // together so no analysis from the old revision is consulted mid-edit.
+  // A later selection may depend on statistics that already counted one
+  // of the removed predicates. Equal row counts alone do not prove freshness.
+  std::vector<bool> stale(nodes_.size());
+  for (auto& change : facts.redundant) {
+    auto& node = nodes_[change.id];
+    node.predicate = std::move(change.predicate);
+    node.predicate_enforced = !node.predicate;
+    node.reduced_filter = true;
+    for (auto use : Users(change.id)) stale[use.user] = true;
+  }
+  for (size_t i = 0; i < nodes_.size(); ++i) {
+    if (!stale[i]) continue;
+    filter_inputs_.erase(i);
+    for (auto use : Users(i)) stale[use.user] = true;
+  }
+  Changed();
+  return Status::kSuccess;
+}
+
+void LambEditor::Changed() {
+  ++revision_;
+  analyses_ = {};
+}
+
+std::span<const LambCardinality> LambEditor::Cardinalities() {
+  if (!status_.ok()) return {};
+  if (analyses_.cardinality) return *analyses_.cardinality;
+  auto& facts = analyses_.cardinality.emplace(nodes_.size());
+  using Basis = LambCardinality::Basis;
+  for (size_t i = 0; i < nodes_.size(); ++i) {
+    const auto& n = nodes_[i];
+    auto& out = facts[i];
+    if (n.access_rows) out.access_rows = n.access_rows;
+    if (n.planned_rows) {
+      out.rows = n.planned_rows;
+      out.basis = Basis::kStatistics;
+    }
+    auto exact = [&](size_t count) {
+      out.basis = Basis::kExact;
+      out.rows = out.upper_bound = count;
+    };
+    if (n.op == HighOp::kValues) {
+      exact(n.rows->size());
+      out.access_rows = n.rows->size();
+    } else if (n.op == HighOp::kEmpty) {
+      exact(0);
+      out.access_rows = 0;
+    } else if (n.op == HighOp::kDummyScan) {
+      exact(1);
+    } else if (n.inputs.size() == 1) {
+      const auto& in = facts[n.inputs[0].producer];
+      if (!out.access_rows) out.access_rows = in.access_rows;
+      auto preserve = [&] {
+        out.upper_bound = in.upper_bound;
+        if (in.rows) {
+          out.rows = in.rows;
+          out.basis =
+              in.basis == Basis::kExact ? Basis::kExact : Basis::kDerived;
+        }
+      };
+      switch (n.op) {
+        case HighOp::kAlias:
+        case HighOp::kMap:
+        case HighOp::kWindow:
+        case HighOp::kIncrementalSort:
+          preserve();
+          break;
+        case HighOp::kSlice:
+        case HighOp::kOrder:
+        case HighOp::kTopN: {
+          const bool bounded = (n.op == HighOp::kSlice && n.has_limit) ||
+                               (n.op == HighOp::kTopN && !n.with_ties);
+          auto slice = [&](size_t rows) {
+            rows -= std::min(rows, n.offset);
+            return bounded ? std::min(rows, n.limit) : rows;
+          };
+          if (in.upper_bound)
+            out.upper_bound = slice(*in.upper_bound);
+          else if (bounded)
+            out.upper_bound = n.limit;
+          if (in.rows) {
+            if (in.basis == Basis::kExact && !n.with_ties)
+              exact(slice(*in.rows));
+            else if (!n.with_ties) {
+              out.rows = slice(*in.rows);
+              out.basis = Basis::kDerived;
+            }
+          }
+          break;
+        }
+        case HighOp::kFilter:
+          out.upper_bound = in.upper_bound;
+          if (n.reduced_filter) {
+            // A residual conjunction no longer has the original selectivity.
+            // Never reuse its old coefficient for a different predicate.
+            out.rows.reset();
+            out.basis = Basis::kUnknown;
+            if (!n.predicate) {
+              preserve();
+            } else if (auto it = filter_inputs_.find(i);
+                       it != filter_inputs_.end() && in.rows &&
+                       *in.rows == it->second.Rows() &&
+                       n.schema.ColumnCount() == it->second.Columns()) {
+              const auto rows = it->second.Filter(n.schema, n.predicate).Rows();
+              if (rows) {
+                out.rows = rows;
+                out.basis = Basis::kDerived;
+              }
+            }
+          }
+          break;
+        case HighOp::kReduce:
+          if (n.groups.empty()) {
+            out.upper_bound = 1;
+            if (!n.predicate) exact(1);
+          } else
+            out.upper_bound = in.upper_bound;
+          break;
+        case HighOp::kUnnest:
+          if (in.KnownEmpty()) exact(0);
+          break;
+        case HighOp::kSample:
+        case HighOp::kDistinct:
+        case HighOp::kUniqueAdjacent:
+          out.upper_bound = in.upper_bound;
+          break;
+        default:
+          break;
+      }
+    }
+    if (out.KnownEmpty()) exact(0);
+    if (out.rows && out.upper_bound)
+      out.rows = std::min(*out.rows, *out.upper_bound);
+  }
+  return facts;
+}
+
+namespace {
+bool CoversDistinct(const Schema& schema, std::span<const LambOrderKey> keys) {
+  if (schema.ColumnCount() == 0 || keys.size() < schema.ColumnCount())
+    return false;
+  std::vector<bool> seen(schema.ColumnCount());
+  for (const auto& key : keys.first(schema.ColumnCount())) {
+    if (key.slot >= seen.size() || seen[key.slot]) return false;
+    const auto& column = schema.GetColumn(key.slot);
+    if (key.collation == Collation::kCaseInsensitive ||
+        static_cast<Collation>(column.GetCollation()) ==
+            Collation::kCaseInsensitive ||
+        column.Type() == ValueType::kArray ||
+        column.Type() == ValueType::kStruct)
+      return false;
+    seen[key.slot] = true;
+  }
+  return true;
+}
+
+bool CoversPartition(const HighProgram::Node& window,
+                     const HighProgram::Node& input) {
+  if (window.columns.empty() || input.provided_order.empty()) return false;
+  std::vector<const WindowFunctionCallExpression*> calls;
+  for (const auto& column : window.columns)
+    calls.push_back(&column.expression->AsWindowFunctionCallExpression());
+  const auto* parts = relational_detail::FindSharedPartitionKey(calls);
+  if (!parts || parts->empty() || parts->size() > input.provided_order.size())
+    return false;
+  std::vector<size_t> slots;
+  for (const auto& expr : *parts) {
+    const auto slot = high_detail::ResolveColumnExprOffset(input.schema, expr);
+    if (!slot || std::ranges::find(slots, *slot) != slots.end()) return false;
+    slots.push_back(*slot);
+  }
+  for (const auto& term :
+       std::span(input.provided_order).first(parts->size())) {
+    const auto found = std::ranges::find(slots, term.slot);
+    if (found == slots.end()) return false;
+    const auto& col = input.schema.GetColumn(term.slot);
+    const bool ci = static_cast<Collation>(col.GetCollation()) ==
+                        Collation::kCaseInsensitive ||
+                    CollationOfExpression((*parts)[found - slots.begin()]) ==
+                        Collation::kCaseInsensitive;
+    if (ci != (term.collation == Collation::kCaseInsensitive)) return false;
+    *found = high_detail::kMaxSizeT;
+  }
+  return true;
+}
+}  // namespace
+
+void HighProgram::AnalyzeOrder() {
+  for (auto& n : nodes_) {
+    if (n.inputs.empty()) continue;
+    const auto& input = nodes_[n.inputs[0].producer];
+    const auto& keys = input.provided_order;
+    auto& order = n.provided_order;
+    order.clear();
+    auto append = [&](const std::vector<HighOrderKey>& terms) {
+      for (const auto& term : terms) {
+        if (!term.column_slot) return false;
+        order.push_back({*term.column_slot, term.ascending, term.nulls_first,
+                         term.collation});
+      }
+      return true;
+    };
+    switch (n.op) {
+      case HighOp::kOrder:
+      case HighOp::kTopN:
+      case HighOp::kIncrementalSort:
+        if (append(n.order)) append(n.suffix);
+        break;
+      case HighOp::kAlias:
+      case HighOp::kFilter:
+      case HighOp::kSlice:
+      case HighOp::kUniqueAdjacent:
+        if (!n.shared_cte) order = keys;
+        break;
+      case HighOp::kMap:
+        for (auto key : keys) {
+          auto pos = std::ranges::find(n.projection, key.slot);
+          // Losing a leading key invalidates the whole remaining suffix.
+          if (pos == n.projection.end()) break;
+          key.slot = pos - n.projection.begin();
+          order.push_back(key);
+        }
+        break;
+      case HighOp::kDistinct:
+        n.ordered = !keys.empty();
+        if (n.key_slots.empty() && n.readers.empty() &&
+            CoversDistinct(n.schema, keys)) {
+          n.op = HighOp::kUniqueAdjacent;
+          n.derived_unique = true;
+          order = keys;
+        }
+        break;
+      case HighOp::kWindow:
+        n.ordered = !n.spill_capable && !keys.empty();
+        n.partition_ordered = CoversPartition(n, input);
+        if (n.ordered) order = keys;
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+// A consumer may constrain only producers on a private chain. A shared CTE
+// can have readers in another lexical region even with one local use.
+void HighProgram::PlanConsumerHints(const LambEditor& edit) {
+  using namespace high_detail;
+  for (auto& n : nodes_) {
+    n.ranking_limit.reset();
+    n.topk_hint.reset();
+    n.vector_range.reset();
+  }
+  for (const auto& n : nodes_) {
+    if (n.op != HighOp::kFilter && n.op != HighOp::kTopN) continue;
+    if (n.op == HighOp::kFilter && (!n.predicate || n.predicate_enforced ||
+                                    (edit.binding_ == LambBinding::kReusable &&
+                                     ContainsParameterSlot(n.predicate))))
+      continue;
+    size_t id = n.inputs.front().producer;
+    std::vector<const Node*> maps;
+    while (edit.Users(id).size() == 1 && !nodes_[id].shared_cte) {
+      const auto& step = nodes_[id];
+      if (step.op == HighOp::kMap && !step.projection.empty())
+        maps.push_back(&step);
+      else if (step.op != HighOp::kAlias)
+        break;
+      id = step.inputs.front().producer;
+    }
+    auto& target = nodes_[id];
+    if (edit.Users(id).size() != 1 || target.shared_cte) continue;
+    const auto& input = nodes_[n.inputs.front().producer].schema;
+    auto trace = [&](std::optional<size_t> slot) -> std::optional<size_t> {
+      if (!slot) return {};
+      for (const auto* map : maps) {
+        if (*slot >= map->projection.size()) return {};
+        slot = map->projection[*slot];
+      }
+      if (*slot >= target.schema.ColumnCount()) return {};
+      return slot;
+    };
+
+    if (n.op == HighOp::kTopN) {
+      if (target.op != HighOp::kReduce || n.with_ties || n.order.empty() ||
+          target.ordered || target.predicate || target.has_limit ||
+          target.groups.empty() || !target.finalizers.empty() ||
+          target.groups.size() + target.columns.size() !=
+              target.schema.ColumnCount())
+        continue;
+      auto hint = std::make_shared<HighTopKHint>();
+      hint->keep_count = SaturatingAdd(n.limit, n.offset);
+      for (const auto& key : n.order) {
+        const auto slot = trace(key.column_slot);
+        if (!slot) break;
+        hint->keys.push_back({*slot, key.ascending,
+                              key.nulls_first.value_or(key.ascending),
+                              key.collation});
+      }
+      if (hint->keys.size() == n.order.size())
+        target.topk_hint = std::move(hint);
+      continue;
+    }
+    if (target.op == HighOp::kWindow) {
+      if (n.predicate->Type() != TypeTag::kBinaryExp) continue;
+      const auto& bin = n.predicate->AsBinaryExpression();
+      const bool flipped =
+          bin.Left() && bin.Left()->Type() == TypeTag::kConstantValue;
+      const auto& literal = flipped ? bin.Left() : bin.Right();
+      if (!literal || literal->Type() != TypeTag::kConstantValue) continue;
+      const auto& v = literal->AsConstantValue().GetValue();
+      if (v.type != ValueType::kInt64 || v.IsUnsigned() || v.IsNull()) continue;
+      using Op = BinaryOperation;
+      const auto op = bin.Op();
+      const bool strict = op == (flipped ? Op::kGreaterThan : Op::kLessThan);
+      if (!strict && op != Op::kEquals &&
+          op != (flipped ? Op::kGreaterThanEquals : Op::kLessThanEquals))
+        continue;
+      auto slot = trace(
+          ResolveColumnExprOffset(input, flipped ? bin.Right() : bin.Left()));
+      const auto width = nodes_[target.inputs[0].producer].schema.ColumnCount();
+      if (!slot || *slot < width ||
+          !HighRankingLimit::Supports(target.columns, *slot - width))
+        continue;
+      const auto bound = v.value.int_value;
+      const auto cap =
+          bound <= 0 ? 0 : static_cast<size_t>(bound) - size_t(strict);
+      target.ranking_limit = HighRankingLimit{*slot - width, cap};
+      continue;
+    }
+    if (target.op != HighOp::kScan || !maps.empty() || !target.scan ||
+        !target.scan->table || target.scan->lock_rows ||
+        target.scan->max_rows != kMaxSizeT ||
+        platform::EnvTruthy("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN") ||
+        ContainsVolatileCall(n.predicate))
+      continue;
+    CosineRangeFilter range;
+    if (!TryExtractCosineRangeFilter(n.predicate, input, &range)) continue;
+    if (const auto& projection = target.scan->projection;
+        projection && range.schema_col >= projection->size())
+      continue;
+    target.vector_range = std::make_shared<CosineRangeFilter>(std::move(range));
   }
 }
 
 void HighProgram::AnalyzeLiveness() {
+  passes_.live_slots = 0;
   for (auto& n : nodes_) {
+    n.repeat.reset();
     n.projection.clear();
     std::ranges::fill(n.live, uint8_t{0});
     for (auto& e : n.inputs) std::ranges::fill(e.required, uint8_t{0});
@@ -464,6 +1345,7 @@ void HighProgram::AnalyzeLiveness() {
   // producer is visited, including uses on different branches of the DAG.
   for (auto it = nodes_.rbegin(); it != nodes_.rend(); ++it) {
     Propagate(*it);
+    passes_.live_slots += static_cast<size_t>(std::ranges::count(it->live, 1));
     for (auto& edge : it->inputs) {
       auto& live = nodes_[edge.producer].live;
       edge.last_use.resize(live.size());
@@ -475,61 +1357,23 @@ void HighProgram::AnalyzeLiveness() {
   }
 }
 
-// Like RelProgram's verifier, resolve operands in producer scope before
-// deriving liveness. A physical batch may subsequently have a different layout.
 Status HighProgram::BindOperands(Node& n) {
-  auto invalid = [](const std::string& why) {
-    return StatusError(StatusCode::kInvalidArgument, why);
-  };
   const auto& input = n.inputs.empty() || n.op == HighOp::kSet
                           ? n.schema
                           : nodes_[n.inputs[0].producer].schema;
-  if (n.op == HighOp::kSet || n.op == HighOp::kAlias) {
-    for (const auto& edge : n.inputs)
-      if (nodes_[edge.producer].schema.ColumnCount() != n.schema.ColumnCount())
-        return invalid("input width differs from output");
-  }
-  for (auto* terms : {&n.order, &n.suffix}) {
-    for (auto& term : *terms) {
+  for (auto* terms : {&n.order, &n.suffix})
+    for (auto& term : *terms)
       if (!term.column_slot)
         term.column_slot =
             high_detail::ResolveColumnExprOffset(input, term.expression);
-      if (term.column_slot && *term.column_slot >= input.ColumnCount())
-        return invalid("order slot outside input");
-      if (!term.column_slot && !term.expression)
-        return invalid("missing order operand");
-    }
-  }
-  for (auto slot : n.key_slots)
-    if (slot >= input.ColumnCount())
-      return invalid("distinct slot outside input");
-  if (n.inputs.size() == 2 &&
-      (n.op == HighOp::kJoin || n.op == HighOp::kMergeJoin ||
-       n.op == HighOp::kBandJoin || n.op == HighOp::kZigZagJoin)) {
-    if (n.left_keys.size() != n.right_keys.size())
-      return invalid("different join key counts");
-    if (n.op == HighOp::kBandJoin && n.left_keys.size() != 1)
-      return invalid("band join needs one key");
-    if (n.op == HighOp::kZigZagJoin && n.left_keys.empty())
-      return invalid("missing zigzag join key");
+  if (HasJoinKeys(n)) {
     for (size_t i = 0; i < 2; ++i) {
       auto& edge = n.inputs[i];
-      const auto& src = nodes_[edge.producer].schema;
-      if (!high_detail::ResolveKeyOffsets(
-              src, i == 0 ? n.left_keys : n.right_keys, &edge.keys))
-        return invalid("unbound join key on input " + std::to_string(i));
-    }
-  }
-  if (n.op == HighOp::kWindow) {
-    if (n.schema.ColumnCount() != input.ColumnCount() + n.columns.size())
-      return invalid("window output width mismatch");
-    for (const auto& item : n.columns) {
-      if (!item.expression ||
-          item.expression->Type() != TypeTag::kWindowFunctionExp)
-        return invalid("window output is not a window call");
-      auto st = relational_detail::ValidateWindowFunctionCall(
-          item.expression->AsWindowFunctionCallExpression());
-      if (!st.ok()) return st;
+      if (!high_detail::ResolveKeyOffsets(nodes_[edge.producer].schema,
+                                          i == 0 ? n.left_keys : n.right_keys,
+                                          &edge.keys))
+        return StatusError(StatusCode::kInvalidArgument,
+                           "unbound join key on input " + std::to_string(i));
     }
   }
   return Status::kSuccess;
@@ -599,9 +1443,14 @@ void HighProgram::Propagate(Node& node) {
     case HighOp::kReduce: {
       read_all(node.groups);
       read_all(node.columns);
-      if (node.predicate ||
-          std::ranges::none_of(in, [](uint8_t v) { return v; }))
+      if (node.predicate) {
         All(in);
+      } else if (!in.empty() &&
+                 std::ranges::none_of(in, [](uint8_t v) { return v; })) {
+        // A column-free reduction needs only the row domain. DataChunk
+        // currently requires one physical column to carry it.
+        in.front() = 1;
+      }
       return;
     }
     case HighOp::kJoin: {
@@ -617,6 +1466,17 @@ void HighProgram::Propagate(Node& node) {
       std::copy_n(node.live.begin(), in.size(), in.begin());
       std::copy_n(node.live.begin() + static_cast<ptrdiff_t>(in.size()),
                   right.size(), right.begin());
+      // Decide before adding the lookup keys. Keys used by the producer
+      // alone do not make an input payload observable downstream.
+      const bool l = std::ranges::any_of(in, [](auto x) { return x; });
+      const bool r = std::ranges::any_of(right, [](auto x) { return x; });
+      if (l != r) {
+        const size_t axis = l ? 0 : 1;
+        node.repeat = HighRepeat{
+            node.inputs[axis].Rows(),
+            node.inputs[1 - axis].Multiplicity(HighMultiplicity::Use::kRuns),
+            axis};
+      }
       for (auto& edge : node.inputs)
         for (auto key : edge.keys) edge.required[key] = 1;
       return;
@@ -657,8 +1517,18 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
   region.caller = caller;
   region.begin = nodes_.size();
   region.root = region.begin + body.output_.producer;
+  const size_t region_base = region_count_;
+  region_count_ += body.region_count_;
+  cardinality_.insert(cardinality_.end(), body.cardinality_.begin(),
+                      body.cardinality_.end());
   for (auto& n : body.nodes_) {
+    n.origin.region += region_base;
     for (auto& edge : n.inputs) edge.producer += region.begin;
+    if (n.repeat) {
+      n.repeat->rows.producer += region.begin;
+      n.repeat->matches.producer += region.begin;
+    }
+    for (auto& t : n.transitions) t.state.producer += region.begin;
     if (n.feedback) *n.feedback += region.begin;
     for (auto& call : n.regions) {
       call.caller += region.begin;
@@ -668,6 +1538,9 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
     }
     nodes_.push_back(std::move(n));
   }
+  passes_.uses += body.passes_.uses;
+  passes_.rewritten_filters += body.passes_.rewritten_filters;
+  passes_.live_slots += body.passes_.live_slots;
   nodes_[caller].regions.push_back(std::move(region));
   return Status::kSuccess;
 }
@@ -692,6 +1565,27 @@ std::string HighProgram::Explain() const {
       out << "]";
     }
     out << " op=" << OpName(n.op);
+    if (n.repeat)
+      out << " repeat(rows=%" << n.repeat->rows.producer << ",matches=%"
+          << n.repeat->matches.producer << ")";
+    if (n.bindings) {
+      const auto& input = n.inputs.front();
+      out << " rows=%" << input.Rows().producer << " multiplicity=%"
+          << input.Multiplicity().producer;
+      switch (n.bindings->use) {
+        case HighMultiplicity::Use::kRuns:
+          out << " accepts=representatives";
+          break;
+        case HighMultiplicity::Use::kEvaluatedRuns:
+          out << " accepts=evaluated_runs";
+          break;
+        case HighMultiplicity::Use::kOrdered:
+          out << " accepts=ordered";
+          break;
+      }
+      for (const auto& t : n.transitions)
+        out << " state=%" << t.state.producer << "." << t.state.slot;
+    }
     if (n.command) {
       out << " " << StatementTypeName(n.command->opcode);
       if (n.command->mode == HighCommand::Mode::kReplay) out << " replay";
@@ -716,8 +1610,53 @@ std::string HighProgram::Explain() const {
         out << "]";
       }
     }
+    const auto& estimate = cardinality_[i];
+    out << " origin=" << n.origin.region << "." << n.origin.operation;
+    if (n.reduced_filter)
+      out << (n.predicate ? " filter_residual" : " filter_redundant");
+    out << " rows_est=";
+    if (estimate.rows)
+      out << *estimate.rows;
+    else
+      out << "unknown";
+    if (!n.provided_order.empty()) {
+      out << " order=[";
+      for (const auto& key : n.provided_order) {
+        if (&key != &n.provided_order.front()) out << ",";
+        out << key.slot << (key.ascending ? "+" : "-");
+      }
+      out << "]";
+    }
+    if (n.ranking_limit)
+      out << " ranking_limit(slot=" << n.ranking_limit->slot
+          << ",limit=" << n.ranking_limit->limit << ")";
+    if (n.topk_hint) out << " topk_keep=" << n.topk_hint->keep_count;
+    if (n.vector_range)
+      out << " vector_range_slot=" << n.vector_range->schema_col;
+    if (n.working_set_bytes)
+      out << " working_set_bytes=" << n.working_set_bytes;
+    if (estimate.upper_bound) out << " rows_max=" << *estimate.upper_bound;
+    if (estimate.access_rows) out << " access_rows=" << *estimate.access_rows;
+    switch (estimate.basis) {
+      case LambCardinality::Basis::kExact:
+        out << " basis=exact";
+        break;
+      case LambCardinality::Basis::kDerived:
+        out << " basis=derived";
+        break;
+      case LambCardinality::Basis::kStatistics:
+        out << " basis=statistics";
+        break;
+      case LambCardinality::Basis::kUnknown:
+        break;
+    }
     out << "\n";
   }
+  if (!nodes_.empty())
+    out << "LambIR revision=" << passes_.revision << " uses=" << passes_.uses
+        << " filter_facts redundant_filter(rewritten="
+        << passes_.rewritten_filters
+        << ") liveness(live_slots=" << passes_.live_slots << ")\n";
   return out.str();
 }
 }  // namespace tinylamb

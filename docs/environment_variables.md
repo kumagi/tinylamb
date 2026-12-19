@@ -76,7 +76,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_DISABLE_RPT` | Any value, including `0` or an empty string, disables robust predicate transfer (`executor/pipeline_lowering.cpp`, `executor/detail/pipeline/ooc_hash_join_sink.cpp`). |
 | `TINYLAMB_DISABLE_RPT_BACKWARD` | Any value, including `0` or an empty string, disables only the backward pass of robust predicate transfer (`executor/pipeline_lowering.cpp`). |
 | `TINYLAMB_DISABLE_LPBOUND` | Any value, including `0` or an empty string, disables the Lp join cardinality bound at first use (`plan/implementation_rules.cpp`, cached for the process). |
-| `TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN` | Presence-based A/B hatch: disable the split-vector scan fast path (`executor/relational_factory.cpp`, `executor/pipeline_lowering.cpp`, `executor/full_scan.cpp`). |
+| `TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN` | Disable split-vector scan range extraction and use (`executor/detail/high_program.cpp`, `executor/high_access.cpp`, `executor/full_scan.cpp`). |
 | `TINYLAMB_DISABLE_INT_KEY_JOIN` | Fixed-width int-key fast path in the parallel hash join. |
 | `TINYLAMB_DISABLE_JOIN_FLIP` | Hash-join build/probe flip. |
 | `TINYLAMB_DISABLE_ORDERED_INNER_FLIP` | Retired (historical `row_join.cpp` deleted with `RelationalExecutor`). |
