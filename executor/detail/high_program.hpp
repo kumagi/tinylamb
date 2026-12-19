@@ -333,7 +333,6 @@ struct LambOp {
   std::vector<uint8_t> live;
   // Total ordinal mapping when the node only renames/reorders input values.
   std::vector<size_t> projection;
-  std::optional<HighRepeat> repeat{};
 
   [[nodiscard]] const LambWindow* Window() const {
     return std::get_if<LambWindow>(&attrs);
@@ -383,6 +382,7 @@ struct LambOp {
   [[nodiscard]] bool ContainsParameterSlots() const;
   // A sealed relation is distinct from a mutable hash or aggregate state.
   [[nodiscard]] bool HasReadyInput() const;
+  [[nodiscard]] std::optional<HighRepeat> Repeat() const;
   [[nodiscard]] bool HasHashBuild() const;
   // Direct hash-build filter. RPT transfers and semi reduction are separate.
   [[nodiscard]] bool HasProbeFilter() const;

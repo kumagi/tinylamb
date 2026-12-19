@@ -173,6 +173,27 @@ LambEvaluation LambOp::Evaluation(const Schema& input) const {
   return result;
 }
 
+// Only live output values make a payload observable. Required input columns
+// also include lookup keys, which by themselves do not need a payload.
+std::optional<HighRepeat> LambOp::Repeat() const {
+  if (op != HighOp::kJoin || inputs.size() != 2 || predicate ||
+      (join_kind != JoinKind::kInner && join_kind != JoinKind::kLeftOuter &&
+       join_kind != JoinKind::kRightOuter && join_kind != JoinKind::kFullOuter))
+    return std::nullopt;
+  const size_t split = inputs[0].required.size();
+  if (split > live.size() || inputs[1].required.size() != live.size() - split)
+    return std::nullopt;
+  const auto mask = std::span(live);
+  const auto observed = [](auto x) { return x != 0; };
+  const bool left = std::ranges::any_of(mask.first(split), observed);
+  const bool right = std::ranges::any_of(mask.subspan(split), observed);
+  if (left == right) return std::nullopt;
+  const size_t axis = left ? 0 : 1;
+  return HighRepeat{inputs[axis].Rows(),
+                    inputs[1 - axis].Multiplicity(HighMultiplicity::Use::kRuns),
+                    axis};
+}
+
 bool LambOp::HasHashBuild() const {
   const auto& join = Join();
   return op == HighOp::kJoin && inputs.size() == 2 && join && !join->lookup &&
@@ -877,14 +898,6 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
                                                cols[k]) != edge.keys[k])
             return invalid("stale bound join key");
       }
-    }
-    if (n.repeat) {
-      const auto axis = n.repeat->axis;
-      if (n.op != HighOp::kJoin || n.inputs.size() != 2 || axis >= 2 ||
-          n.repeat->rows != n.inputs[axis].Rows() ||
-          n.repeat->matches !=
-              n.inputs[1 - axis].Multiplicity(HighMultiplicity::Use::kRuns))
-        return invalid("invalid repeat operands");
     }
     if (!n.projection.empty()) {
       if (n.op != HighOp::kMap || n.projection.size() != n.live.size())
@@ -1794,7 +1807,6 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
 void HighProgram::AnalyzeLiveness() {
   passes_.live_slots = 0;
   for (auto& n : nodes_) {
-    n.repeat.reset();
     n.projection.clear();
     std::ranges::fill(n.live, uint8_t{0});
     for (auto& e : n.inputs) std::ranges::fill(e.required, uint8_t{0});
@@ -1945,17 +1957,6 @@ void HighProgram::Propagate(LambOp& node) {
       std::copy_n(node.live.begin(), in.size(), in.begin());
       std::copy_n(node.live.begin() + static_cast<ptrdiff_t>(in.size()),
                   right.size(), right.begin());
-      // Decide before adding the lookup keys. Keys used by the producer
-      // alone do not make an input payload observable downstream.
-      const bool l = std::ranges::any_of(in, [](auto x) { return x; });
-      const bool r = std::ranges::any_of(right, [](auto x) { return x; });
-      if (l != r) {
-        const size_t axis = l ? 0 : 1;
-        node.repeat = HighRepeat{
-            node.inputs[axis].Rows(),
-            node.inputs[1 - axis].Multiplicity(HighMultiplicity::Use::kRuns),
-            axis};
-      }
       for (auto& edge : node.inputs)
         for (auto key : edge.keys) edge.required[key] = 1;
       return;
@@ -2004,10 +2005,6 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
     n.origin.region += region_base;
     if (n.Stage()) n.Stage()->domain.producer += region.begin;
     for (auto& edge : n.inputs) edge.producer += region.begin;
-    if (n.repeat) {
-      n.repeat->rows.producer += region.begin;
-      n.repeat->matches.producer += region.begin;
-    }
     if (auto prior = n.Reduction(); prior && !prior->transitions.empty()) {
       auto local = std::make_shared<LambReduction>(*prior);
       for (auto& t : local->transitions) t.state.producer += region.begin;
@@ -2055,9 +2052,9 @@ std::string HighProgram::Explain() const {
       out << "]";
     }
     out << " op=" << OpName(n.op);
-    if (n.repeat)
-      out << " repeat(rows=%" << n.repeat->rows.producer << ",matches=%"
-          << n.repeat->matches.producer << ")";
+    if (auto repeat = n.Repeat())
+      out << " repeat(rows=%" << repeat->rows.producer << ",matches=%"
+          << repeat->matches.producer << ")";
     if (auto reduce = n.Reduction(); reduce && reduce->bindings) {
       const auto& input = n.inputs.front();
       out << " rows=%" << input.Rows().producer << " multiplicity=%"

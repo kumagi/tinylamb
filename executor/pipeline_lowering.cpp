@@ -602,7 +602,7 @@ OocHashJoinSpec BuildEquiHashJoinSpec(const LambOp& ins, const Schema& left,
   spec.left_schema = left;
   spec.right_schema = right;
   spec.kind = ins.join_kind;
-  spec.repeat = ins.repeat;
+  spec.repeat = ins.Repeat();
   spec.key_null_safe = prod.null_safe;
   spec.semi_reduction = prod.semi_reduction;
   if (spec.semi_reduction) {

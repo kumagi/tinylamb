@@ -1,6 +1,7 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "executor/high_ir.hpp"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <memory>
@@ -809,10 +810,23 @@ TEST(HighProgramTest,
   const auto& reduce = high.Instructions().back();
   const auto* pairs = FindInstruction(high, join.get());
   ASSERT_NE(pairs, nullptr);
-  ASSERT_TRUE(pairs->repeat) << high.Explain();
-  EXPECT_EQ(pairs->repeat->rows, pairs->inputs[0].Rows());
-  EXPECT_EQ(pairs->repeat->matches.producer, pairs->inputs[1].producer);
-  EXPECT_EQ(pairs->repeat->matches.use, HighMultiplicity::Use::kRuns);
+  const auto repeat = pairs->Repeat();
+  ASSERT_TRUE(repeat) << high.Explain();
+  EXPECT_EQ(repeat->rows, pairs->inputs[0].Rows());
+  EXPECT_EQ(repeat->matches.producer, pairs->inputs[1].producer);
+  EXPECT_EQ(repeat->matches.use, HighMultiplicity::Use::kRuns);
+
+  auto copy = *pairs;
+  copy.inputs[1].producer = copy.inputs[0].producer;
+  std::ranges::fill(copy.live, 0);
+  EXPECT_FALSE(copy.Repeat());
+  copy.live.back() = 1;
+  ASSERT_TRUE(copy.Repeat());
+  EXPECT_EQ(copy.Repeat()->axis, 1U);
+  EXPECT_EQ(copy.Repeat()->matches.producer, copy.inputs[0].producer);
+  copy.live.front() = 1;
+  EXPECT_FALSE(copy.Repeat());
+
   ASSERT_EQ(reduce.Reduction()->transitions.size(), 3U);
   EXPECT_EQ(reduce.Reduction()->transitions[0].state,
             reduce.Reduction()->transitions[1].state);
@@ -3280,7 +3294,7 @@ TEST(HighProgramTest, NestedLoopRetainsPredicateKeysAcrossNarrowedInputs) {
   ASSERT_TRUE(bound->predicate);
   EXPECT_EQ(bound->inputs[0].required, HighProgram::Mask({1, 0, 1}));
   EXPECT_EQ(bound->inputs[1].required, HighProgram::Mask({0, 0, 1}));
-  EXPECT_FALSE(bound->repeat);
+  EXPECT_FALSE(bound->Repeat());
   PipelineLoweringOptions options;
   options.capture_explain = true;
 
