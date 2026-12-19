@@ -223,7 +223,7 @@ bool HighQuery::CanRetain() const {
   // A region may carry a plan proven against the current snapshot.
   return program.Valid() &&
          std::ranges::none_of(program.Instructions(), [](const auto& n) {
-           return n.Published() || n.recursion || n.feedback ||
+           return n.Published() || n.Loop() || n.op == HighOp::kDelta ||
                   !n.regions.empty();
          });
 }
@@ -298,6 +298,10 @@ size_t HighQuery::EstimatedBytes() const noexcept {
       }
     }
     if (n.Source()) add(1, sizeof(HighSource));
+    if (n.Loop()) {
+      add(1, sizeof(LambLoop));
+      add(n.Loop()->work.ColumnCount(), sizeof(Column));
+    }
     if (n.Values())
       for (const auto& row : *n.Values()) add(EstimateRowMemoryBytes(row));
   }
@@ -596,7 +600,7 @@ bool ValidOperands(const LambOp& n) {
     case HighOp::kInvalid:
       return false;
     case HighOp::kDelta:
-      return plain && !arity && !n.label.empty();
+      return (plain || n.Feedback()) && !arity && !n.label.empty();
     case HighOp::kDummyScan:
     case HighOp::kEmpty:
       return plain && !arity;
@@ -618,7 +622,7 @@ bool ValidOperands(const LambOp& n) {
       return n.Source() &&
              arity == size_t(n.Source()->has_outer) + n.Source()->has_inner;
     case HighOp::kRecursiveCte:
-      return n.Source() && arity <= 2;
+      return n.Loop() && arity <= 2;
     case HighOp::kSet:
       return plain;
     case HighOp::kReduce:
@@ -696,7 +700,7 @@ Status VerifyShape(std::span<const LambOp> code, size_t index) {
 Status VerifyInput(std::span<const LambOp> code) {
   for (size_t i = 0; i < code.size(); ++i) {
     const auto& n = code[i];
-    if (!n.regions.empty() || n.feedback || n.recursion)
+    if (!n.regions.empty() || n.Feedback() || (n.Loop() && n.Loop()->terms))
       return InvalidInstruction(i, n.op,
                                 "region edges must be bound by the program");
     if (n.op == HighOp::kCommand && code.size() != 1)
@@ -892,11 +896,13 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         owner[k] = &r;
       }
     }
-    if (n.feedback) {
-      if (n.op != HighOp::kDelta || *n.feedback >= i ||
-          code[*n.feedback].op != HighOp::kRecursiveCte)
+    if (const auto* feedback = n.Feedback()) {
+      if (feedback->loop >= i || !code[feedback->loop].Loop())
         return invalid("invalid feedback producer");
-      while (scope && scope->caller != *n.feedback)
+      const auto& loop = *code[feedback->loop].Loop();
+      if (!loop.terms || loop.name != n.label || loop.work != n.schema)
+        return invalid("incompatible recursive input");
+      while (scope && scope->caller != feedback->loop)
         scope = owner[scope->caller];
       if (!scope || scope->kind != HighRegion::Kind::kStep ||
           scope->work_table != n.label)
@@ -1941,7 +1947,8 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
       for (auto& t : local->transitions) t.state.producer += region.begin;
       n.Stage()->attrs = std::move(local);
     }
-    if (n.feedback) *n.feedback += region.begin;
+    if (auto* feedback = std::get_if<LambFeedback>(&n.attrs))
+      feedback->loop += region.begin;
     for (auto& call : n.regions) {
       call.caller += region.begin;
       if (!call.error.ok()) continue;
@@ -2020,7 +2027,7 @@ std::string HighProgram::Explain() const {
       if (n.Command()->mode == HighCommand::Mode::kReplay) out << " replay";
       if (n.Command()->mode == HighCommand::Mode::kExplain) out << " explain";
     }
-    if (n.feedback) out << " feedback=%" << *n.feedback;
+    if (n.Feedback()) out << " feedback=%" << n.Feedback()->loop;
     for (const auto& region : n.regions) {
       if (!region.error.ok()) {
         out << " deferred_error";

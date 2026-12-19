@@ -70,10 +70,16 @@ struct HighJoin {
   LateMaterializationRowIdBinding row_id{};
   std::vector<slot_t> projection;
 };
+struct LambLoop {
+  std::string name;
+  std::shared_ptr<const SelectStatement> query;
+  std::optional<RecursiveDepthSpec> depth;
+  std::shared_ptr<const RecursiveTerms> terms;
+  Schema work;
+};
 struct HighSource {
   std::string name, alias;
   std::shared_ptr<const SelectStatement> query;
-  std::optional<RecursiveDepthSpec> depth;
   std::optional<TableSampleSpec> sample;
   Schema section;
   bool has_outer{}, has_inner{}, left_outer{};

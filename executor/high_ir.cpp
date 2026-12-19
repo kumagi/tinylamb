@@ -900,7 +900,7 @@ size_t Importer::Add(const Plan& binding) {
     }
     case Kind::kRecursiveCte: {
       const auto& cte = *static_cast<const RecursiveCtePlan*>(p);
-      auto source = std::make_shared<HighSource>();
+      auto source = std::make_shared<LambLoop>();
       source->query = cte.Body();
       source->name = cte.CteName();
       source->depth = cte.DepthSpec();

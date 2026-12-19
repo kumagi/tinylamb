@@ -220,6 +220,11 @@ struct HighScan;
 struct HighJoin;
 struct HighSource;
 struct RecursiveTerms;
+struct LambLoop;
+// A delta reads the named loop's previous iteration, never its current output.
+struct LambFeedback {
+  size_t loop;
+};
 class SelectStatement;
 class TransactionContext;
 struct HighRegionScope;
@@ -262,7 +267,8 @@ using LambAttrs =
                  std::shared_ptr<const HighJoin>,
                  std::shared_ptr<const HighSource>,
                  std::shared_ptr<const OocSharedCteState>,
-                 std::shared_ptr<const std::vector<Row>>, LambStage>;
+                 std::shared_ptr<const std::vector<Row>>, LambStage,
+                 std::shared_ptr<const LambLoop>, LambFeedback>;
 
 // Scope of the proof that an upstream filter may suppress evaluation.
 // A group proof never permits dropping individual members of a retained group.
@@ -283,9 +289,6 @@ struct LambEvaluation {
 
 struct LambOp {
   std::vector<HighRegion> regions;
-  std::shared_ptr<const RecursiveTerms> recursion;
-  // A delta reads the previous iteration, never the current output.
-  std::optional<size_t> feedback;
 
   HighOp op{HighOp::kInvalid};
   LambAttrs attrs;
@@ -335,6 +338,10 @@ struct LambOp {
   [[nodiscard]] const auto& Scan() const { return Get<HighScan>(); }
   [[nodiscard]] const auto& Join() const { return Get<HighJoin>(); }
   [[nodiscard]] const auto& Source() const { return Get<HighSource>(); }
+  [[nodiscard]] const auto& Loop() const { return Get<LambLoop>(); }
+  [[nodiscard]] const LambFeedback* Feedback() const {
+    return std::get_if<LambFeedback>(&attrs);
+  }
   [[nodiscard]] const auto& Published() const {
     return Get<OocSharedCteState>();
   }

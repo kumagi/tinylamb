@@ -1485,6 +1485,21 @@ TEST(HighProgramTest,
   PipelineGraph graph;
   {
     auto high = PipelineLowering::Bind(plan, ctx, {}, {}, scope);
+    ASSERT_SUCCESS(high.program.GetStatus());
+    const auto view = high.program.Instructions();
+    HighProgram::Tail code(view.begin(), view.end());
+    auto delta = std::ranges::find(code, HighOp::kDelta, &LambOp::op);
+    ASSERT_NE(delta, code.end());
+    ASSERT_TRUE(delta->Feedback());
+    EXPECT_EQ(delta->Feedback()->loop, high.program.Output().producer);
+    ASSERT_SUCCESS(VerifyLamb(code, high.program.Output()));
+
+    delta->schema = Schema("r", {Column("n", ValueType::kDouble)});
+    EXPECT_FALSE(VerifyLamb(code, high.program.Output()).ok());
+    delta->schema = schema;
+    delta->attrs = std::monostate{};
+    EXPECT_FALSE(VerifyLamb(code, high.program.Output()).ok());
+
     ASSERT_SUCCESS(PipelineLowering::LowerHigh(high, ctx, &graph));
   }
   ASSERT_EQ(graph.loops.size(), 1u);
@@ -2140,9 +2155,9 @@ TEST(HighProgramTest, VerifyLambRejectsScopeEscapesAndStaleBindings) {
   code[1].regions.front().captures = {3};
   EXPECT_TRUE(rejects());
   code[1].regions.front().captures.clear();
-  code[2].feedback = 1;
+  code[2].attrs = LambFeedback{1};
   EXPECT_TRUE(rejects());
-  code[2].feedback.reset();
+  code[2].attrs = view[0].attrs;
   code[3].order.front().column_slot = 3;
   EXPECT_TRUE(rejects());
   code[3].order.front().column_slot = 0;

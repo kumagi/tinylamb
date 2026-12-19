@@ -1431,12 +1431,10 @@ Status HighProgram::BuildRegions(TransactionContext& ctx,
   struct Scope {
     size_t begin, end, base, depth, parent;
     string name;
-    Schema work;
     optional<size_t> feedback;
     RegionBinder bind;
   };
-  vector<Scope> scopes{
-      {0, nodes_.size(), capture_base, 0, 0, {}, {}, {}, binder}};
+  vector<Scope> scopes{{0, nodes_.size(), capture_base, 0, 0, {}, {}, binder}};
   for (size_t s = 0; s < scopes.size(); ++s) {
     const auto scope = scopes[s];
     if (scope.depth > 128)
@@ -1449,11 +1447,9 @@ Status HighProgram::BuildRegions(TransactionContext& ctx,
         while (owner && scopes[owner].name != nodes_[i].label)
           owner = scopes[owner].parent;
         const auto& loop = scopes[owner];
-        if (!loop.feedback || *loop.feedback >= scope.begin ||
-            nodes_[*loop.feedback].op != HighOp::kRecursiveCte ||
-            loop.work.ColumnCount() != nodes_[i].schema.ColumnCount())
+        if (!loop.feedback || *loop.feedback >= scope.begin)
           return Err(SC::kInvalidArgument, "invalid High IR feedback edge");
-        nodes_[i].feedback = loop.feedback;
+        nodes_[i].attrs = LambFeedback{*loop.feedback};
       }
       Schema outer = nodes_[i].inputs.empty()
                          ? nodes_[i].schema
@@ -1502,7 +1498,7 @@ Status HighProgram::BuildRegions(TransactionContext& ctx,
         const size_t base = scope.base + region.captures.size();
         RETURN_IF_FAIL(AppendRegion(i, std::move(region), std::move(*body)));
         scopes.push_back(
-            {begin, nodes_.size(), base, scope.depth + 1, s, name, work,
+            {begin, nodes_.size(), base, scope.depth + 1, s, name,
              kind == Region::Kind::kStep ? optional<size_t>(i) : nullopt,
              nested.bind ? std::move(nested.bind) : scope.bind});
         return Status::kSuccess;
@@ -1520,22 +1516,25 @@ Status HighProgram::BuildRegions(TransactionContext& ctx,
         exprs.push_back(source->query);
       for (auto& stmt : exprs)
         RETURN_IF_FAIL(add(stmt, Region::Kind::kSubquery, outer, {}, {}));
-      if (op == HighOp::kRecursiveCte && source && source->query) {
+      if (const auto& spec = nodes_[i].Loop(); spec && spec->query) {
+        auto loop = make_shared<LambLoop>(*spec);
         ASSIGN_OR_RETURN(shared_ptr<const RecursiveTerms>, terms,
-                         RecursiveTerms::Bind(source->name, source->query,
-                                              source->depth.has_value()));
-        nodes_[i].recursion = terms;
+                         RecursiveTerms::Bind(loop->name, loop->query,
+                                              loop->depth.has_value()));
+        loop->terms = terms;
+        nodes_[i].attrs = loop;
         RETURN_IF_FAIL(add(terms->anchor, Region::Kind::kAnchor, {}, {}, {}));
         if (!nodes_[i].regions.back().error.ok()) continue;
-        Schema work = nodes_.back().schema;
-        if (source->depth)
-          work = work +
-                 Schema("", {Column(source->depth->column, ValueType::kInt64)});
+        loop->work = nodes_[nodes_[i].regions.back().root].schema;
+        if (loop->depth)
+          loop->work =
+              loop->work +
+              Schema("", {Column(loop->depth->column, ValueType::kInt64)});
         for (auto& b : terms->anchors)
           RETURN_IF_FAIL(add(b.stmt, Region::Kind::kAnchor, {}, {}, {}));
         for (auto& b : terms->steps)
           RETURN_IF_FAIL(
-              add(b.stmt, Region::Kind::kStep, {}, source->name, work));
+              add(b.stmt, Region::Kind::kStep, {}, loop->name, loop->work));
       }
     }
   }
@@ -1567,11 +1566,11 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         ins.schema);
   }
   if (kind == HighOp::kDelta) {
-    if (!graph->state_plan || !ins.feedback)
+    if (!graph->state_plan || !ins.Feedback())
       return Err(SC::kInvalidArgument, "unbound recursive delta");
     auto source = RegisterState(
         graph, make_shared<DeltaSource>(nullptr),
-        [loop = *ins.feedback](PipelineSlots& slots) {
+        [loop = ins.Feedback()->loop](PipelineSlots& slots) {
           auto it = slots.frame->deltas.find(loop);
           if (it == slots.frame->deltas.end() || !it->second) {
             slots.status = Err(SC::kInvalidArgument, "missing recursive delta");
@@ -2671,7 +2670,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                         ins.schema);
   }
   if (kind == HighOp::kRecursiveCte) {
-    const auto& terms = ins.recursion;
+    const auto& terms = ins.Loop()->terms;
     const auto& calls = graph->subquery_executor.calls;
     if (!terms || !terms->anchor || !calls)
       return Err(SC::kInvalidArgument, "missing loop targets");
@@ -2702,9 +2701,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     graph->loops.push_back(loop);
     return ReturnSource(
         out,
-        MakeState<OocRecursiveCteSource>(graph, ins.Source()->name,
+        MakeState<OocRecursiveCteSource>(graph, ins.Loop()->name,
                                          shared_ptr<const PipelineLoop>(loop),
-                                         ins.Source()->depth, ins.schema),
+                                         ins.Loop()->depth, ins.schema),
         ins.schema);
   }
   if (kind == HighOp::kApply) {
