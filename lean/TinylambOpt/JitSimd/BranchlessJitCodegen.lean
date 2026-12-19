@@ -583,7 +583,7 @@ decreasing_by
 
 /-- カット主補題: `pc ≤ uTarget ≤ prog.size` かつ `UniqueActiveEdge` が成り立つ状態から `runPredLoop` を回すと、
     `runSeqFrom prog row uTarget uStk` と **エラー有無・最終合流スタックが完全一致** する！ -/
-private theorem runPredLoop_simulates_seq {Row : Type} (prog : Array (DagInst Row))
+theorem runPredLoop_simulates_seq {Row : Type} (prog : Array (DagInst Row))
     (depths : Nat → Nat) (hValid : ValidStackDepths prog depths) (row : Row)
     (pc uTarget : Nat) (uStk : List JitLane) (edges : List CutEdge)
     (hOrder : pc ≤ uTarget ∧ uTarget ≤ prog.size)

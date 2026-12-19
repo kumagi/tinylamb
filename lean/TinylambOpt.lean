@@ -5,7 +5,7 @@ import TinylambOpt.Algebra.KeyGrouping
 import TinylambOpt.Algebra.NullableSum
 import TinylambOpt.Algebra.ThreeValued
 
--- Optimizer (28 modules)
+-- Optimizer (31 modules)
 import TinylambOpt.Optimizer.AnalyticsTotals
 import TinylambOpt.Optimizer.AvgMinMaxHavingDistinct
 import TinylambOpt.Optimizer.BinaryCollationStringEquiJoinElision
@@ -14,6 +14,8 @@ import TinylambOpt.Optimizer.DistinctAggMergeContract
 import TinylambOpt.Optimizer.FilterEvalOrder
 import TinylambOpt.Optimizer.GroupBeforeExprRewrite
 import TinylambOpt.Optimizer.GroupKeyAndDictionaryRewrites
+import TinylambOpt.Optimizer.GuaranteedPredicates
+import TinylambOpt.Optimizer.HighIrLiveness
 import TinylambOpt.Optimizer.JoinAndAggregatePushdown
 import TinylambOpt.Optimizer.JoinPreaggregation
 import TinylambOpt.Optimizer.LeftJoinPreservedToNullableFilterTransfer
@@ -29,13 +31,14 @@ import TinylambOpt.Optimizer.RollupAndJoinFilterRewrites
 import TinylambOpt.Optimizer.ScalarOverflowAndCoreAlgebra
 import TinylambOpt.Optimizer.SemijoinFiltersAndGroupThresholds
 import TinylambOpt.Optimizer.SetJoinAndScalarRewrites
+import TinylambOpt.Optimizer.SlotRebinding
 import TinylambOpt.Optimizer.SurrogateKeyRollupsAndSetCounts
 import TinylambOpt.Optimizer.TransitiveEquivPredicatePushdownAndDupKeyDrop
 import TinylambOpt.Optimizer.UnionAndJoinRewrites
 import TinylambOpt.Optimizer.UniqueKeyLeftJoinElisionAndMark
 import TinylambOpt.Optimizer.WindowTopNDecorrelate
 
--- Execution (68 modules)
+-- Execution (71 modules)
 import TinylambOpt.Execution.AdaptiveMemo
 import TinylambOpt.Execution.AdaptiveRadixReplay
 import TinylambOpt.Execution.AdaptiveSelection
@@ -70,6 +73,7 @@ import TinylambOpt.Execution.IncrementalRunOffset
 import TinylambOpt.Execution.IncrementalSortPage
 import TinylambOpt.Execution.IntervalCountSweep
 import TinylambOpt.Execution.JoinMultiplicityAndZoneFilters
+import TinylambOpt.Execution.JoinMultiplicityPropagation
 import TinylambOpt.Execution.LimitErrorFrontier
 import TinylambOpt.Execution.MaskToRanges
 import TinylambOpt.Execution.MonoContiguousFactSlice
@@ -90,6 +94,7 @@ import TinylambOpt.Execution.PullDemandFusion
 import TinylambOpt.Execution.QuantifiedRangeSummary
 import TinylambOpt.Execution.RangeDistinctIndex
 import TinylambOpt.Execution.RankScatter
+import TinylambOpt.Execution.RepresentativeRows
 import TinylambOpt.Execution.SelfJoinSharedScanDualFilterSplit
 import TinylambOpt.Execution.SkylineAntiJoin
 import TinylambOpt.Execution.SlidingWindowRetraction
@@ -102,15 +107,24 @@ import TinylambOpt.Execution.TupleAntiIndex
 import TinylambOpt.Execution.TwoLevelPartitionedAggMerge
 import TinylambOpt.Execution.TwoProbePackedBloom
 import TinylambOpt.Execution.VectorizedJoinAndPruning
+import TinylambOpt.Execution.WeightedAggregateTransition
 import TinylambOpt.Execution.WindowDistinctInverse
 import TinylambOpt.Execution.WindowHalo
 
--- JitSimd (15 modules)
+-- JitSimd (24 modules)
 import TinylambOpt.JitSimd.BranchlessJitCodegen
 import TinylambOpt.JitSimd.DeoptResume
+import TinylambOpt.JitSimd.EffectAwareDce
+import TinylambOpt.JitSimd.EmittedIrValidation
 import TinylambOpt.JitSimd.FirstErrorBallot
 import TinylambOpt.JitSimd.GeneratedExprTierSplit
 import TinylambOpt.JitSimd.IrTranslationValidation
+import TinylambOpt.JitSimd.LazyExactSum
+import TinylambOpt.JitSimd.LowControlRefinement
+import TinylambOpt.JitSimd.LowProbeRefinement
+import TinylambOpt.JitSimd.LowProgramSsa
+import TinylambOpt.JitSimd.LowStateCommit
+import TinylambOpt.JitSimd.LowStateWeightedArithmetic
 import TinylambOpt.JitSimd.MaskedLoadTail
 import TinylambOpt.JitSimd.PrefixSumEnvelope
 import TinylambOpt.JitSimd.ReciprocalDivMod
@@ -121,6 +135,7 @@ import TinylambOpt.JitSimd.SimdInRange
 import TinylambOpt.JitSimd.SubstrAsciiByteSliceEquiv
 import TinylambOpt.JitSimd.VectorTailPage
 import TinylambOpt.JitSimd.WordOverflowGuards
+import TinylambOpt.JitSimd.ZoneMapOverflow
 
 -- TextMatch (15 modules)
 import TinylambOpt.TextMatch.BoundaryAwareSubstringSearch
