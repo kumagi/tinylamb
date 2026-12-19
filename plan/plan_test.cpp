@@ -172,6 +172,28 @@ class PlanTest : public ::testing::Test {
 
 // SeekOf() is shared with optimizer_test.hpp (already included above), so the
 // clang-tidy optional-unwrap workaround lives in exactly one place.
+TEST(PlanCardinalityTest,
+     SemiReductionCostsRoundedProbeWithoutChangingItsEstimate) {
+  const auto input = [](const std::string& name, size_t n) {
+    return std::make_shared<ValuesPlan>(
+        Schema(name, {Column("k", ValueType::kInt64)}),
+        std::vector<Row>(n, Row({Value(1)})));
+  };
+  const std::vector<ColumnName> left{ColumnName("l", "k")};
+  const std::vector<ColumnName> right{ColumnName("r", "k")};
+  const std::vector<ColumnName> keys{ColumnName("b", "k")};
+  const auto probe = std::make_shared<ProductPlan>(
+      input("l", 2), left, input("r", 2), right, JoinKind::kInner, 0);
+  const auto build = input("b", 256);
+
+  const bool reduce = SemiReductionProfitable(probe, left, build, keys);
+
+  EXPECT_TRUE(reduce);
+  EXPECT_EQ(probe->EmitRowCount(), 0U);
+  EXPECT_FALSE(SemiReductionProfitable(input("l", 0), left, build, keys));
+  EXPECT_FALSE(SemiReductionProfitable(probe, left, input("b", 2), keys));
+}
+
 TEST_F(PlanTest, OuterJoinCardinalityDoesNotDoubleCountMatchedRows) {
   const Schema left_schema("left", {Column("id", ValueType::kInt64),
                                     Column("value", ValueType::kInt64)});

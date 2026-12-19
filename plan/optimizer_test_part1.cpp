@@ -1653,6 +1653,43 @@ TEST_F(OptimizerTest, NotComparisonPredicateExecutesAfterPushdown) {
   ASSERT_SUCCESS(context.PreCommit());
 }
 
+TEST_F(OptimizerTest, MissingStatisticsStillChargeCartesianPairWork) {
+  TransactionContext context = rs_->BeginContext();
+  cascades::RuleContext rules;
+  rules.transaction = &context;
+  cascades::Memo memo;
+  const auto root = memo.Build({"Sc1", "Sc2"});
+  cascades::LogicalExpression logical{
+      .operation = cascades::LogicalOperator::kCrossJoin,
+      .children = {memo.EnsureGroup({"Sc1"}), memo.EnsureGroup({"Sc2"})}};
+  std::vector<cascades::BestPlan> children;
+  for (const auto* name : {"Sc1", "Sc2"}) {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, table,
+                          context.GetTable(name));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                          context.GetStats(name));
+    rules.tables.emplace(name, table);
+    children.push_back({.plan = std::make_shared<FullScanPlan>(*table, *stats),
+                        .estimated_rows = 0});
+  }
+  const cascades::ImplementationRule* cross = nullptr;
+  for (const auto& rule : DefaultImplementationRules().Rules())
+    if (rule.Name() == "cross_join") cross = &rule;
+  ASSERT_NE(cross, nullptr);
+
+  const auto unknown = cross->Apply(memo, root, logical, children, {}, rules);
+  children[0].estimated_rows = 5;
+  children[1].estimated_rows = 7;
+  const auto known = cross->Apply(memo, root, logical, children, {}, rules);
+
+  ASSERT_EQ(unknown.size(), 1U);
+  ASSERT_EQ(known.size(), 1U);
+  EXPECT_GT(unknown[0].local_cost, 0);
+  EXPECT_EQ(known[0].local_cost, 5 + 7 + 5 * 7);
+  EXPECT_EQ(unknown[0].estimated_rows, known[0].estimated_rows);
+  ASSERT_SUCCESS(context.PreCommit());
+}
+
 TEST_F(OptimizerTest, HashJoinPreferredOverCrossProductForEquiJoin) {
   // Arrange: a 100x200 equality join. The Phase 6 cost model (|L|*|R| local
   // cost for cross products versus |L|+|R| for hash joins) must prefer a

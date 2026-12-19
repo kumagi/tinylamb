@@ -896,6 +896,33 @@ TEST_F(OptimizerTest, NotExistsBecomesAntiJoin) {
   EXPECT_EQ(CountRows(executor), 80);
 }
 
+TEST_F(OptimizerTest, NotExistsChecksResidualBeforeRejectingProbe) {
+  const auto key = BinaryExpressionExp(ColumnValueExp(ColumnName("Sc2", "d1")),
+                                       BinaryOperation::kEquals,
+                                       ColumnValueExp(ColumnName("Sc1", "c1")));
+  const auto residual = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("Sc2", "d4")), BinaryOperation::kGreaterThan,
+      ColumnValueExp(ColumnName("Sc1", "c1")));
+  QueryData query;
+  query.from_ = {"Sc1"};
+  query.where_ = ExistsSubquery(
+      {NamedExpression("d1")}, "Sc2",
+      BinaryExpressionExp(key, BinaryOperation::kAnd, residual), true);
+  query.select_ = {NamedExpression("c2")};
+  TransactionContext context = rs_->BeginContext();
+  ASSERT_SUCCESS(query.Rewrite(context));
+
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(query, context));
+  std::ostringstream logical;
+  logical << *plan;
+  Executor executor = plan->EmitExecutor(context);
+
+  EXPECT_NE(logical.str().find("Anti Join"), std::string::npos)
+      << logical.str();
+  // All keys match, but d4 = 16 only excludes c1 in [0, 16).
+  EXPECT_EQ(CountRows(executor), 84);
+}
+
 TEST_F(OptimizerTest, DistinctCorrelatedExistsConjunctsBothSurvive) {
   // Regression for sql_session_fuzz-repro-11321685160750415786 &
   // 17469116453365515993: two sibling EXISTS / NOT EXISTS conjuncts with

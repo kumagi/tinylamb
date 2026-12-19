@@ -1472,6 +1472,7 @@ ConjClass ClassifySubConj(const Expr& c, const ScopeMaps& in,
 
 // Lean proof: lean/TinylambOpt/WindowTopNDecorrelate.lean
 Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
+                               const Schema& outer_schema,
                                TransactionContext& ctx) {
   Expr cur = conj;
   bool neg = false;
@@ -1504,6 +1505,7 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
   DecorrSpec spec;
   spec.kind = neg ? AntiJoinKind() : SemiJoinKind();
   ScopeMaps inner_sc;
+  Schema inner_schema;
   Exprs jconds;
   for (const SelectSource& src : sub.Sources()) {
     if (src.query != nullptr || src.sample.has_value() ||
@@ -1526,13 +1528,17 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
       return nullopt;
     }
     inner_sc.Add(rel, tbl.Value()->GetSchema());
+    if (exists && neg) {
+      inner_schema = inner_schema + BuildRelSchema(tbl.Value()->GetSchema(),
+                                                   rel, true, nullptr);
+    }
   }
   const auto absorb = [&](const Exprs& list) {
     for (const Expr& e : list) {
       Expr ok, ik;
       const ConjClass cc = ClassifySubConj(e, inner_sc, outer_sc, &ok, &ik);
       if (cc == ConjClass::kReject) {
-        if (!exists || neg || HasQuery(e)) {
+        if (!exists || HasQuery(e)) {
           return false;
         }
         bool has_inner = false;
@@ -1605,6 +1611,20 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
   if (exists) {
     if (spec.outer_keys.empty()) {
       return nullopt;
+    }
+    if (neg && !spec.residual_conjs.empty()) {
+      // An anti join rejects a probe only on a TRUE residual. Building the
+      // inner side once may evaluate filters on rows never probed, and the
+      // hash chain may visit matches in a different order.
+      if (sub.Qualify() || !sub.UnionAll().empty() || grouped_exists) {
+        return nullopt;
+      }
+      const Schema combined = outer_schema + inner_schema;
+      const ScopedActiveRewriteSchema guard(&combined);
+      if (!rg::all_of(spec.inner_conjs, SafeNoThrow) ||
+          !rg::all_of(spec.residual_conjs, SafeNoThrow)) {
+        return nullopt;
+      }
     }
     if (sub.Having()) {
       if (!spec.residual_conjs.empty() || sub.GroupBy().empty()) {
@@ -2159,7 +2179,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     std::vector<std::pair<DecorrSpec, Expr>> cands;
     Exprs kept;
     for (const Expr& c : SplitConjuncts(pred)) {
-      if (auto spec = TryDecorrelate(c, outer_sc, ctx)) {
+      if (auto spec = TryDecorrelate(c, outer_sc, in_sc, ctx)) {
         if (rg::none_of(cands, [&](const auto& e) {
               return SameDecorr(e.first, *spec) ||
                      SamePrintedExpression(e.second, c);

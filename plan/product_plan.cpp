@@ -389,8 +389,12 @@ bool SemiReductionIsProfitable(double probe_rows, double build_rows,
 
 bool SemiReductionProfitable(const Plan& probe, const Cols& probe_keys,
                              const Plan& build, const Cols& build_keys) {
-  return probe && build &&
-         SemiReductionIsProfitable(static_cast<double>(probe->EmitRowCount()),
+  if (!probe || !build) return false;
+  // Selectivity estimates can round a derived input down to zero. Cost
+  // one probe row in that case. The runtime domain still uses actual keys.
+  size_t rows = probe->EmitRowCount();
+  if (!rows && !probe->ScanSource() && probe->AccessRowCount()) rows = 1;
+  return SemiReductionIsProfitable(static_cast<double>(rows),
                                    static_cast<double>(build->EmitRowCount()),
                                    JoinKeyDomainEstimate(probe, probe_keys),
                                    JoinKeyDomainEstimate(build, build_keys));

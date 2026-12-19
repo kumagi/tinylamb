@@ -1521,7 +1521,9 @@ double DynamicFilterSurvivalRate(const Plan& build, const Cols& bcols,
   return std::clamp(surv, 0.0, 1.0);
 }
 
-bool PlanHasGroupedAggregation(const Plan& p) {
+enum class FilterProbe { kOther, kGrouped, kUnionAll };
+
+FilterProbe FilterProbeKind(const Plan& p) {
   const PlanBase* cur = p.get();
   while (cur != nullptr) {
     switch (cur->NodeKind()) {
@@ -1537,22 +1539,33 @@ bool PlanHasGroupedAggregation(const Plan& p) {
       case PlanKind::kAggregation: {
         const auto* agg = static_cast<const AggregationPlan*>(cur);
         return !agg->GroupKeys().empty() &&
-               agg->OrderCollation() != Collation::kCaseInsensitive;
+                       agg->OrderCollation() != Collation::kCaseInsensitive
+                   ? FilterProbe::kGrouped
+                   : FilterProbe::kOther;
+      }
+      case PlanKind::kSetOperation: {
+        const auto* set = static_cast<const SetOperationPlan*>(cur);
+        return set->Operation() == SetOperationKind::kUnionAll &&
+                       set->OrderKeys().empty()
+                   ? FilterProbe::kUnionAll
+                   : FilterProbe::kOther;
       }
       case PlanKind::kOther:
-        return cur->HasGroupedAggregation();
+        return cur->HasGroupedAggregation() ? FilterProbe::kGrouped
+                                            : FilterProbe::kOther;
       default:
-        return false;
+        return FilterProbe::kOther;
     }
   }
-  return false;
+  return FilterProbe::kOther;
 }
 
 bool DynamicFilterIsProfitable(const Plan& build, const Cols& bcols,
                                double brows, const Plan& probe,
                                const Cols& pcols, double prows, const RC& ctx,
                                double* delta_out) {
-  const bool grouped_probe = probe && PlanHasGroupedAggregation(probe);
+  const auto probe_kind = FilterProbeKind(probe);
+  const bool grouped_probe = probe_kind == FilterProbe::kGrouped;
   const double eff_prows =
       grouped_probe ? std::max(prows, ToD(probe->AccessRowCount())) : prows;
   if (!(brows >= 1.0) || !(eff_prows > brows) || !std::isfinite(brows) ||
@@ -1561,11 +1574,11 @@ bool DynamicFilterIsProfitable(const Plan& build, const Cols& bcols,
           brows, build ? build->GetSchema() : Schema{}, ctx)) {
     return false;
   }
-  // Pushing an unfiltered build side into a grouped aggregation cannot narrow
-  // the foreign-key domain and risks flipping the build side away from a
-  // selective HAVING/filter on the aggregate output.
-  if (grouped_probe && build != nullptr && build->AccessRowCount() > 0 &&
-      build->EmitRowCount() * 10 >= build->AccessRowCount() * 9) {
+  // A nearly complete build domain rarely removes foreign keys. Avoid
+  // filtering early across aggregation or paying for every UNION ALL scan.
+  if (probe_kind != FilterProbe::kOther && build &&
+      build->AccessRowCount() > 0 &&
+      ToD(build->EmitRowCount()) >= 0.9 * ToD(build->AccessRowCount())) {
     return false;
   }
   double surv =
@@ -2029,7 +2042,18 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       }
     }
     const double rows = ToD(p->EmitRowCount());
-    out.push_back(MkAlt(std::move(p), (lr * rr) + lr + rr, rows));
+    // A zero estimate can mean missing statistics. Do not price a
+    // Cartesian product as free against a keyed join in the same group.
+    // Keep the floor local to work costing so the output estimate and
+    // structural emptiness proofs are unchanged.
+    const auto work = [](const BP& side) {
+      return side.estimated_rows == 0 &&
+                     side.plan->NodeKind() != PlanKind::kEmpty
+                 ? 1.0
+                 : side.estimated_rows;
+    };
+    const double pairs = work(left) * work(right);
+    out.push_back(MkAlt(std::move(p), pairs + lr + rr, rows));
   }
   if (eq.equi.empty()) {
     return out;
@@ -2091,12 +2115,12 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
             (right.group != c::kInvalidGroup &&
              KeysMatchAnnotation(memo.Get(right.group).dynamic_filter_keys,
                                  eq.rcols, true)) ||
-            PlanHasGroupedAggregation(right.plan);
+            FilterProbeKind(right.plan) != FilterProbe::kOther;
         if (!(r_ann && try_df(true, left.plan, eq.lcols, lr, right.plan,
                               eq.rcols, rr)) &&
             !r_hyb &&
             (left.plan->NodeKind() == PlanKind::kProduct ||
-             PlanHasGroupedAggregation(left.plan))) {
+             FilterProbeKind(left.plan) != FilterProbe::kOther)) {
           try_df(false, right.plan, eq.rcols, rr, left.plan, eq.lcols, lr);
         }
       }

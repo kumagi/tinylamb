@@ -452,15 +452,35 @@ TEST_F(SqlSubqueryShapesCoverageTest, SetOperandOrderDeterminesVolatility) {
   }
 }
 
-TEST_F(SqlSubqueryShapesCoverageTest, SiblingExistsBuildsShareOneScan) {
-  // TPC-H Q21 shape: an EXISTS/NOT EXISTS pair over the same base table with
-  // the same correlation column and the same required columns.  The first
-  // build publishes its keyed rows; the second reuses them and defers its
-  // own build-side conjunct (l3.amt > 100) to probe time.  Ground truth by
-  // hand: ord 1 = (sup 1, amt 10), (sup 2, amt 20); ord 2 = (sup 1, amt 10),
-  // (sup 2, amt 300); ord 3 = (sup 1, amt 10) only.  sup-1 lines qualifying:
-  // ord 1 (other-sup exists with amt < 1000, none > 100) yes; ord 2 excluded
-  // by the anti residual; ord 3 excluded by the semi.
+TEST_F(SqlSubqueryShapesCoverageTest, AntiJoinResidualNullsAndDuplicates) {
+  Query("INSERT INTO orders VALUES (6,10,NULL),(7,10,7.5),(8,NULL,10.0)");
+  const std::string sql =
+      "SELECT a.id FROM orders a WHERE NOT EXISTS "
+      "(SELECT 1 FROM orders b WHERE b.cust=a.cust AND b.amt>a.amt) "
+      "ORDER BY a.id";
+
+  const auto plan = JoinFirstColumn(Query("EXPLAIN ANALYZE " + sql));
+
+  EXPECT_NE(plan.find("AntiHashJoin residual:"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("call=%"), std::string::npos) << plan;
+  ExpectColumn(sql, "2,3,4,5,6,7,8");
+}
+
+TEST_F(SqlSubqueryShapesCoverageTest, UnsafeAntiJoinFiltersStayCorrelated) {
+  for (const auto* predicate :
+       {"b.amt / a.amt > 1", "b.amt > a.amt AND RAND() > 0.5"}) {
+    const std::string sql =
+        "SELECT a.id FROM orders a WHERE NOT EXISTS "
+        "(SELECT 1 FROM orders b WHERE b.cust=a.cust AND " +
+        std::string(predicate) + ")";
+
+    const auto plan = JoinFirstColumn(Query("EXPLAIN " + sql));
+
+    EXPECT_NE(plan.find("call=%"), std::string::npos) << plan;
+  }
+}
+
+TEST_F(SqlSubqueryShapesCoverageTest, SiblingExistsUseSemiAndAntiResiduals) {
   RunSql(engine_.get(), context_.get(),
          "CREATE TABLE lines(ord INT64, sup INT64, amt INT64)");
   RunSql(engine_.get(), context_.get(),
@@ -474,8 +494,6 @@ TEST_F(SqlSubqueryShapesCoverageTest, SiblingExistsBuildsShareOneScan) {
       "AND l3.sup <> s.sup AND l3.amt > 100) ORDER BY s.ord";
   ExpectColumn(query, "1");
 
-  // EXPLAIN ANALYZE executes on the canonical PipelineExecutor path with a
-  // semi-hash join for the correlated EXISTS sibling.
   SqlEngine engine(*database_);
   StatusOr<Executor> prepared =
       engine.Prepare(*context_, "EXPLAIN ANALYZE " + query);
@@ -487,7 +505,9 @@ TEST_F(SqlSubqueryShapesCoverageTest, SiblingExistsBuildsShareOneScan) {
     plan += '\n';
   }
   ASSERT_EQ(prepared.Value()->GetStatus(), Status::kSuccess);
-  EXPECT_NE(plan.find("SemiHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("SemiHashJoin residual:"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("AntiHashJoin residual:"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("call=%"), std::string::npos) << plan;
   EXPECT_NE(plan.find("Pipeline:"), std::string::npos) << plan;
   EXPECT_NE(plan.find("legacy_source_ms=0"), std::string::npos) << plan;
   EXPECT_EQ(context_->PreCommit(), Status::kSuccess);

@@ -290,9 +290,7 @@ and `plan/optimizer_test_part*.cpp` (`optimizer_test`).
   sort cost.
 - `PhysicalProperties` (`plan/cascades.hpp`) carries `require_row_position`,
   `wait_for_write_intent`, `ordering`, `sort_ascending`, `sort_nulls_first`,
-  `collation`, `limit_hint`, `access_method`, the reserved `distribution`,
-  `distinct`, `partition_by`, `bloom_filter_keys`, `is_unique`, and
-  `join_multiplicity`. Selection, projection, and limit forward ordering/position
+  `collation`, `limit_hint`, `access_method`, `distribution`, and `distinct`. Selection, projection, and limit forward ordering/position
   requirements as applicable; joins and aggregation drop them.
 - Logical exploration drives a dependency-aware worklist, bounded by
   `kMaxExploreSteps` (20000 worklist pops/group visits) and
@@ -321,6 +319,39 @@ and `plan/optimizer_test_part*.cpp` (`optimizer_test`).
   order. `Add` replaces an existing rule of the same name. Scalar rewriting is
   first-success per node and also supports literal function-call folding.
 
+
+## Cartesian pair cost with missing statistics
+
+A zero row estimate can denote missing statistics. For the pair term in
+the cost of a Cartesian product, charge at least one row for a zero
+estimate unless the input is an explicit empty plan. This prevents a
+free Cartesian product from winning a tie with a keyed join. The rule
+leaves estimated output cardinality unchanged.
+
+## Correlated existence predicates
+
+For a conjunctive `NOT EXISTS` with an equality correlation key,
+`TryDecorrelate` can attach a mixed inner/outer predicate to an anti hash
+join. The extra columns stay live until the join. Only a candidate with a
+TRUE residual excludes the probe row. FALSE and UNKNOWN leave the search
+open for another candidate. A NULL equality key has no match. This rule
+does not apply to `NOT IN`, whose NULL semantics differ.
+
+The residual anti join requires an ungrouped inner query without QUALIFY
+or set operations. Both the inner filters and the residuals must be
+immutable and provably safe to evaluate with the combined schema. Otherwise
+the correlated expression stays in the filter.
+
+When a derived probe has a zero output estimate but still accesses input
+rows, the semi-reduction cost test uses a one-row floor. This leaves the
+plan cardinality unchanged. The executor collects actual probe keys before
+filtering the build, even when the estimate rounded down to zero.
+
+For either semi or anti joins with a residual, the probe key domain can
+still discard unrelated build keys. All candidate rows for a retained key
+must survive, including when the domain exceeds its cap. Key-only
+deduplication could discard the only witness. See
+`HashSemiReductionSqlTest.ResidualNeedsLaterRowsWithTheSameKey`.
 
 ## Rule precondition gates and D5 audit (docs/design.md D5)
 
@@ -377,3 +408,108 @@ lives in `executor/executor_test_part*.cpp` (`executor_test`: `OptimizerAndRelat
 Re-adding a disabled rule requires re-establishing its precondition gate and a
 counterexample test; a rule may not be re-enabled just to recover an
 optimization opportunity.
+
+## Distributed exchange selection
+
+[Flock](cloud/flock.md) binds an inner equijoin tree or final grouped
+reduction. The [distribution rules](../plan/distribution.cpp) search the
+whole join tree in one Cascades memo. Each equality adds a relation to the
+logical tree. The physical rules accept connected splits with exactly one
+crossing equality, including splits into two nontrivial subtrees. The usual
+memo and search limits apply. Local searches keep their unconstrained
+distribution and existing implementation registry.
+
+`PhysicalProperties::Key` includes both the distribution requirement and
+the equality class of the requested partition key. Thus a join on B.x
+can reuse the partition of A.x after A.x = B.x, but a later join on B.y
+requires an independent placement decision. The scan rule selects a verified
+key layout when available. Grouped reduction compares single and hash input.
+
+For each split the optimizer compares two single inputs on rank 0, two hash
+inputs on the crossing key, and a partitioned input with a replicated input
+in either orientation. Broadcast preserves the partition of its probe, so
+the search also requests any partition that an ancestor could reuse. Each
+child charges the movement its consumer needs, including redistribution of
+intermediate results. The emitted postorder assigns that same cost to the
+consuming exchange for reporting. Each exchange cost includes local join
+work and both input motions. Summing these costs gives the tree estimate.
+
+### Distribution of a query block with replicated inputs
+
+For a verified full snapshot, the distributed implementation rule compares
+execution on one rank with each legal choice of a partitioned outer input.
+The other inputs and all nested scopes are evaluated over complete copies.
+Each joined tuple therefore belongs to exactly one partition even for a
+self-join. A correlated subquery sees all possible matches. This preserves
+scalar cardinality checks and three-valued membership tests. The local
+optimizer handles decorrelation inside the block.
+
+The memo prices the selected input divided by fanout, repeated scans and
+builds of the remaining relations, stream startup, transferred columns or
+group states, and final merge work. Group counts use column NDV estimates
+bounded by estimated input cardinality. The estimates affect cost only.
+The binder supplies legal cuts and maps the winning owner by source ordinal
+to the corresponding GoogleSQL table span. A missing state decomposition
+can still allow projection before exchange and aggregation after exchange.
+
+### Partial grouping inside a join tree
+
+For an aggregate consumer of a distributed inner equijoin tree, Cascades
+keys the memo by bag representation as well as layout and transfer policy.
+A child can deliver ordinary tuples, group its output before the next
+exchange, or carry counts produced by earlier groups. The two children make
+independent choices at each connected split. This allows grouping a leaf,
+either subtree of a bushy join, or an already grouped subtree again. A
+consumer that observes individual rows never requests this rewrite.
+
+The grouping key for a subset contains every column used by an equality
+crossing its boundary and every aggregate argument that must retain its
+value. A column consumed only by MIN or only by MAX can be replaced by that
+state once no remaining join needs it. Conflicting uses keep the value.
+Grouping appends a positive COUNT(*) factor and retains earlier factors as
+keys. Because group members have identical future matches, a joined tuple
+represents the product of its factors. No product or checked SUM is
+evaluated on an intermediate tuple that a later join might discard.
+
+Costing uses projected key and state widths, key NDVs, existing hash
+placement, grouping work and estimated spill, and propagates separate
+logical and representative cardinalities through joins. Missing join-key
+NDVs use the square root of the input size for grouping. Unknown payload
+NDVs receive no assumed compression. The estimates affect choices only.
+The search retains one winner per memo requirement, subject to the normal
+search limits. It does not enumerate all possible histograms of counts.
+
+The transfer policy is also a memo property. Automatic planning compares
+off, child-to-parent, and bidirectional passes across the whole join tree.
+Each policy propagates estimated surviving rows in worker traversal order.
+Local predicates currently use a selectivity of 0.25. A receiving column
+with known NDV uses the estimated fraction covered by the sending domain.
+Without a receiving NDV the rule takes no pruning credit. The root charges
+filter construction, probes and all-to-all traffic once, including the
+transition from exact keys to a 64 KiB Bloom filter above 2,048 local keys.
+A distributed scalar reduction compares sending joined rows with sending
+partial states. A single-rank join can finish the aggregate on that rank.
+
+For eligible single-table aggregates the implementation rule compares
+exchanging projected rows before aggregation with exchanging partial
+states. The state estimate uses group NDV (square root of input rows for
+an unknown single key), rank count and aggregate width. A matching key
+layout permits complete local groups. Top-N pricing includes local sorting,
+the exchange of winners and the final merge. For a bounded ordered result
+each rank retains at most LIMIT + OFFSET complete rows or groups. Only
+rank 0 applies OFFSET. The count threshold candidate additionally prices
+the bounds, candidate keys and exact counts. Its runtime fallback still
+gathers all partial counts when the candidate limit is exceeded.
+
+For N ranks and B projected bytes, uniform Gather and Shuffle move
+B × (N − 1) / N bytes. Broadcast moves B × (N − 1). The model adds a
+startup cost per directed stream (N − 1 for Gather, N × (N − 1) for the
+other exchanges) and local row work on the busiest rank assuming uniform
+partitioning. The join rule includes the existing hash spill estimate.
+Defaults of 64 byte equivalents per stream and 16 per row are heuristic.
+The estimates exclude RPC framing and final client delivery. Projected
+integer columns use 8 bytes and other columns use a conservative 32-byte
+estimate. Group estimates use column NDV when available. Join cardinality uses the input product divided by the larger available
+key NDV, bounded by surviving rows. Without NDVs it uses the larger input
+size for nonempty inputs. Skew, predicate selectivity
+and actual network throughput can therefore change which plan is fastest.
