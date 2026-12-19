@@ -81,7 +81,7 @@ class JitInt64Kernels {
   JitInt64Kernels& operator=(const JitInt64Kernels&) = delete;
   struct Impl;
   using SelectFn = uint64_t (*)(const int64_t*, const uint64_t*, uint32_t*,
-                                uint64_t, int64_t);
+                                uint64_t, int64_t, const uint32_t*);
   using FilterFn = void (*)(const int64_t*, uint8_t*, uint64_t, int64_t);
   using ProjectionFn = void (*)(const int64_t*, int64_t*, uint64_t, int64_t,
                                 int64_t);
@@ -92,14 +92,16 @@ class JitInt64Kernels {
                                        int64_t, int64_t, uint8_t*, uint8_t*);
 
   [[nodiscard]] static bool Available() noexcept;
-  // Compact logical row IDs into a caller-owned buffer. The literal and
-  // column addresses are runtime inputs, never embedded in the ORC module.
+  // Compact physical row IDs into a disjoint caller-owned buffer.
+  // An optional incoming selection defines logical order and multiplicity. The
+  // literal and column addresses are runtime inputs, never embedded in the ORC
+  // module.
   static std::optional<JitInt64Kernels> CompileSelection(BinaryOperation op,
                                                          bool nullable);
-  [[nodiscard]] std::optional<size_t> Select(std::span<const int64_t> input,
-                                             std::span<const uint64_t> nulls,
-                                             int64_t literal,
-                                             std::span<uint32_t> indices) const;
+  [[nodiscard]] std::optional<size_t> Select(
+      std::span<const int64_t> input, std::span<const uint64_t> nulls,
+      int64_t literal, std::span<uint32_t> indices,
+      std::optional<std::span<const uint32_t>> rows = std::nullopt) const;
   static std::optional<JitInt64Kernels> CompileFilter(BinaryOperation op);
   static std::optional<JitInt64Kernels> CompileProjection();
   static std::optional<JitInt64Kernels> CompileProjectionChecked();

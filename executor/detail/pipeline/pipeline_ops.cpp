@@ -3734,13 +3734,12 @@ Selection* FilterOp::EnsureSelection() {
 }
 
 bool FilterOp::TryDirectSelection(const DataChunk& input) {
-  if (!compiled_->stage || input.HasSelection() || input.Size() > UINT32_MAX)
-    return false;
+  if (!compiled_->stage || input.Size() > UINT32_MAX) return false;
   if (!input.HasNamedLayout(input_schema_)) return false;
   const auto& stage = *compiled_->stage;
   const auto& col = input.ColumnAt(stage.column);
   if (col.Type() != ValueType::kInt64 || col.IsConstant() || col.IsUnsigned() ||
-      col.IsHeterogeneous() || col.IntegerData().size() != input.Size())
+      col.IsHeterogeneous() || col.IntegerData().size() != input.PhysicalSize())
     return false;
   if (!promoted_) {
     const auto threshold = compiled_->threshold;
@@ -3758,8 +3757,9 @@ bool FilterOp::TryDirectSelection(const DataChunk& input) {
   }
   if (!kernel.code) return false;
   selection_vector_.resize(input.Size());
-  auto count = kernel.code->Select(col.IntegerData(), nulls, compiled_->literal,
-                                   selection_vector_);
+  auto count = kernel.code->Select(
+      col.IntegerData(), nulls, compiled_->literal, selection_vector_,
+      input.HasSelection() ? std::optional(input.Selection()) : std::nullopt);
   if (!count) {
     selection_vector_.clear();
     return false;
@@ -3772,7 +3772,7 @@ bool FilterOp::TryDirectSelection(const DataChunk& input) {
 bool FilterOp::EvalUnselected(PipelineContext* ctx, const DataChunk& input,
                               bool* empty, bool* all_pass) {
   const size_t n = input.Size();
-  if (!TryDirectSelection(input)) {
+  if (input.HasSelection() || !TryDirectSelection(input)) {
     if (!compiled_->bytecode) return false;
     auto batch = compiled_->bytecode->TryEvaluateBatch(input);
     if (!batch.HasValue()) return false;
@@ -4006,6 +4006,12 @@ Status FilterOp::TrySelect(PipelineContext* ctx, DataChunk* chunk,
     } else if (!all_pass) {
       chunk->SetSelection(selection_vector_);
     }
+    return Status::kSuccess;
+  }
+  if (TryDirectSelection(*chunk)) {
+    if (ctx)
+      ctx->lamb_select_jit_batches.fetch_add(1, std::memory_order_relaxed);
+    CommitSelectionResult(chunk, handled);
     return Status::kSuccess;
   }
   const std::optional<BytecodeProgram>& bytecode = compiled_->bytecode;

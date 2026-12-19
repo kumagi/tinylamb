@@ -150,6 +150,42 @@ TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
   EXPECT_EQ(ctx.lamb_select_jit_batches.load(), calls);
 }
 
+TEST(HighProgramTest, SelectedFilterTracksLogicalRowsAndKeepsPhysicalIds) {
+  if (!BytecodeEnabled()) GTEST_SKIP();
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  const auto predicate =
+      BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(42)));
+  FilterOp filter(predicate, schema, LambFilterStage::Match(predicate, schema),
+                  FilterOp::Estimate{{2, 7}, 100, 0});
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  if (JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
+  const size_t repeats = JitDefaultThresholdRows() / 5 + 1;
+  DataChunk input(schema);
+  input.Append(Row({Value(9)}));
+  input.Append(Row({Value()}));
+  input.Append(Row({Value(3)}));
+  input.Append(Row({Value(77)}));
+  std::vector<uint32_t> rows;
+  for (size_t i = 0; i < repeats; ++i) rows.insert(rows.end(), {2, 1, 0, 3, 2});
+  input.SetSelection(rows);
+  bool exhausted = false, handled = false;
+
+  ASSERT_SUCCESS(
+      filter.ProcessInPlaceSelection(&ctx, &input, &exhausted, &handled));
+
+  ASSERT_TRUE(handled);
+  ASSERT_EQ(input.Size(), 3 * repeats);
+  for (size_t i = 0; i < input.Size(); ++i)
+    EXPECT_EQ(input.MapRowIndex(i), i % 3 == 1 ? 0U : 2U);
+  EXPECT_EQ(ctx.lamb_select_jit_batches.load(),
+            JitInt64Kernels::Available() ? 1U : 0U);
+  const auto observed = filter.ObservedRows();
+  ASSERT_TRUE(observed);
+  EXPECT_EQ(observed->input, rows.size());
+  EXPECT_EQ(observed->output, input.Size());
+}
+
 TEST(HighProgramTest, FilterObservationDistinguishesZeroOutputFromMissingData) {
   const Schema schema("t", {Column("k", ValueType::kInt64)});
   FilterOp op(ConstantValueExp(Value(false)), schema, std::nullopt,

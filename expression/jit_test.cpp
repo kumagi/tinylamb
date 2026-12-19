@@ -42,6 +42,34 @@
 
 namespace tinylamb {
 
+TEST(JitTest, IndirectSelectionPreservesPhysicalOrderAndRejectsInvalidSpans) {
+  std::vector<int64_t> values(66, 7);
+  values[1] = -1;
+  const std::vector<uint64_t> nulls{1ULL << 63, 1};
+  std::vector<uint32_t> rows{65, 63, 0, 64, 1, 65};
+  std::vector<uint32_t> output(rows.size() + 1, UINT32_MAX);
+  auto kernel =
+      JitInt64Kernels::CompileSelection(BinaryOperation::kGreaterThan, true);
+  if (!kernel) {
+    ASSERT_FALSE(JitInt64Kernels::Available());
+    return;
+  }
+
+  auto count = kernel->Select(values, nulls, 0, output, rows);
+
+  ASSERT_EQ(count, 3U);
+  EXPECT_EQ(output[0], 65U);
+  EXPECT_EQ(output[1], 0U);
+  EXPECT_EQ(output[2], 65U);
+  EXPECT_EQ(output.back(), UINT32_MAX);
+  EXPECT_EQ(kernel->Select(values, nulls, 0, {}, std::span(rows).first(0)), 0U);
+  EXPECT_FALSE(kernel->Select(values, nulls, 0, rows, rows));
+  EXPECT_FALSE(
+      kernel->Select(values, nulls, 0, std::span(output).first(5), rows));
+  rows.back() = 66;
+  EXPECT_FALSE(kernel->Select(values, nulls, 0, output, rows));
+}
+
 TEST(JitTest, DirectSelectionCompactsNullableTailsAndRebindsLiterals) {
   using Op = BinaryOperation;
   std::vector<int64_t> input(131);

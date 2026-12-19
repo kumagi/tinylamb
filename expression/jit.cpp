@@ -542,26 +542,38 @@ class CodegenBuilder {
  public:
   explicit CodegenBuilder(IrUnit& unit) : u(unit) {}
   void EmitSelection(llvm::CmpInst::Predicate pred, bool nullable) {
-    auto* fn = u.CreateFn(u.i64, {u.ptr, u.ptr, u.ptr, u.i64, u.i64},
-                          "tinylamb_select", LFn::ExternalLinkage, {2}, {0, 1});
+    auto* fn =
+        u.CreateFn(u.i64, {u.ptr, u.ptr, u.ptr, u.i64, u.i64, u.ptr},
+                   "tinylamb_select", LFn::ExternalLinkage, {2}, {0, 1, 5});
     u.Entry(fn);
-    auto body = [&](Val* i, const auto& cursor) -> vector<Val*> {
-      Val* keep = u.b.CreateICmp(pred, u.LoadAt(u.i64, fn->getArg(0), i),
-                                 fn->getArg(4));
-      if (nullable) {
-        auto* word =
-            u.LoadAt(u.i64, fn->getArg(1), u.b.CreateLShr(i, u.I64(6)));
-        auto* bit = u.b.CreateLShr(word, u.b.CreateAnd(i, u.I64(63)));
-        keep = u.b.CreateAnd(keep, u.b.CreateNot(u.b.CreateTrunc(bit, u.i1)));
-      }
-      // cursor <= i < capacity, including a rejected final lane. Only the
-      // prefix returned by this function is visible to the downstream op.
-      u.StoreAt(u.i32, u.b.CreateTrunc(i, u.i32), fn->getArg(2), cursor[0]);
-      return {u.Add(cursor[0], u.b.CreateZExt(keep, u.i64))};
-    };
-    auto end = u.ForLoop(fn, u.I64(0), fn->getArg(3), u.I64(1), {u.I64(0)},
-                         nullptr, "select", body);
-    u.b.CreateRet(end[0]);
+    auto* dense = u.BB(fn, "dense");
+    auto* selected = u.BB(fn, "selected");
+    auto* rows = fn->getArg(5);
+    CBr(u, u.b.CreateIsNull(rows), dense, selected);
+    // Branch once per batch. The cursor counts logical rows, while loads,
+    // validity checks and output IDs all use physical positions.
+    for (bool indirect : {false, true}) {
+      SetIP(u, indirect ? selected : dense);
+      auto body = [&](Val* lane, const auto& cursor) -> vector<Val*> {
+        Val* i = indirect ? u.b.CreateZExt(u.LoadAt(u.i32, rows, lane), u.i64)
+                          : lane;
+        Val* keep = u.b.CreateICmp(pred, u.LoadAt(u.i64, fn->getArg(0), i),
+                                   fn->getArg(4));
+        if (nullable) {
+          auto* word =
+              u.LoadAt(u.i64, fn->getArg(1), u.b.CreateLShr(i, u.I64(6)));
+          auto* bit = u.b.CreateLShr(word, u.b.CreateAnd(i, u.I64(63)));
+          keep = u.b.CreateAnd(keep, u.b.CreateNot(u.b.CreateTrunc(bit, u.i1)));
+        }
+        // cursor <= lane < capacity, including a rejected final lane. Only the
+        // prefix returned by this function is visible to the downstream op.
+        u.StoreAt(u.i32, u.b.CreateTrunc(i, u.i32), fn->getArg(2), cursor[0]);
+        return {u.Add(cursor[0], u.b.CreateZExt(keep, u.i64))};
+      };
+      auto end = u.ForLoop(fn, u.I64(0), fn->getArg(3), u.I64(1), {u.I64(0)},
+                           nullptr, "select", body);
+      u.b.CreateRet(end[0]);
+    }
   }
 
   void EmitProjection(const char* sym, bool checked) {
@@ -668,16 +680,28 @@ OptK JitInt64Kernels::CompileProjectionChecked() {
 
 #endif  // TINYLAMB_HAS_LLVM
 TINYLAMB_JIT_CALL_BOUNDARY
-optional<size_t> JitInt64Kernels::Select(std::span<const int64_t> input,
-                                         std::span<const uint64_t> nulls,
-                                         int64_t literal,
-                                         std::span<uint32_t> indices) const {
-  if (!impl_ || input.size() > UINT32_MAX || indices.size() < input.size() ||
+optional<size_t> JitInt64Kernels::Select(
+    std::span<const int64_t> input, std::span<const uint64_t> nulls,
+    int64_t literal, std::span<uint32_t> indices,
+    std::optional<std::span<const uint32_t>> rows) const {
+  const size_t count = rows ? rows->size() : input.size();
+  if (!impl_ || input.size() > UINT32_MAX || count > UINT32_MAX ||
+      indices.size() < count ||
       (!nulls.empty() && nulls.size() < (input.size() + 63) / 64))
     return std::nullopt;
   auto fn = nulls.empty() ? impl_->select : impl_->select_nullable;
   if (!fn) return std::nullopt;
-  return fn(input.data(), nulls.data(), indices.data(), input.size(), literal);
+  if (rows && count != 0) {
+    const std::less<const uint32_t*> less;
+    if (less(indices.data(), rows->data() + count) &&
+        less(rows->data(), indices.data() + count))
+      return std::nullopt;
+    if (std::ranges::any_of(*rows,
+                            [&](uint32_t i) { return i >= input.size(); }))
+      return std::nullopt;
+  }
+  return fn(input.data(), nulls.data(), indices.data(), count, literal,
+            rows ? rows->data() : nullptr);
 }
 
 TINYLAMB_JIT_CALL_BOUNDARY
