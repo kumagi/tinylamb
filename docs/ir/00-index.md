@@ -6,7 +6,7 @@
 
 ## 目的
 
-圧縮実行・JIT・SIMD・push 型の実行を一つの仕組みで扱うために、LLVM-IR の手前に独自の中間表現（TinylambIR）を置く。やりたいことを一言で言えば、**圧縮済みの Structure of Arrays（SoA）を入力に取り、SoA を出力する処理**を、圧縮方式ごと・クエリの形ごとに手書きせず、合成と書き換えで作ることである。
+圧縮実行・JIT・SIMD・push 型の実行を一つの仕組みで扱うために、LLVM-IR の手前に独自の中間表現を置く。上位の IR は **LambIR の 1 層**にまとめ、最適化はすべて LambIR のパスとして積み上げる（[74](74-lambir.md)）。やりたいことを一言で言えば、**圧縮済みの Structure of Arrays（SoA）を入力に取り、SoA を出力する処理**を、圧縮方式ごと・クエリの形ごとに手書きせず、合成と書き換えで作ることである。
 
 調査時点の問題（`table/pax_chunk/` と 旧版の `pax_jit.cpp`（`1b170998`））:
 
@@ -16,19 +16,22 @@
 
 ## 層の構成
 
+2026-12-19 に改訂した。上位の IR は LambIR の 1 層とし、その土台は master の `HighProgram` である。圧縮列・パイプライン（ステージ）は別の層ではなく、LambIR の中の命令の種類として持つ。詳細は [74](74-lambir.md)。
+
 ```
-Cascades の物理プラン
-  ↓ （Tidy Tuples 型の生成器: 1 パス、生成しながら畳み込む）
-TinylambIR-High
-  ├ 圧縮列の層      … 1 ブロック × 1 列の圧縮データの型・部品・演算・書き換え規則（v0.1 で仕様化）
-  └ パイプラインの層 … 状態（ハッシュ表など）・融合範囲・ステージング点（作りながら決める）
-  ↓ （パターンで下ろす）
-TinylambIR-Low（Umbra IR 型の平らな SSA。ベクタ型・マスク・検査付き算術・Status 出口）
-  ↓
-バックエンド: LLVM-IR（既存の ORC JIT を流用）／将来は高速側（インタプリタ・TPDE など）／WASM（任意）
+Statement IR ─→ Cascades（memo、コストで候補を探す）
+                  ↓ 物理プラン（ImportLamb で 1 回だけ取り込み、ここで捨てる）
+LambIR（1 つの仕組み: 値と命令の表し方・検証・編集・分析・パスの並び）
+  ├ 関係の命令     scan / filter / map / join / reduce / window / …
+  ├ ステージの命令  sel / vec / gather / join.probe / agg.upsert / …（ブランチの RelProgram の命令）
+  └ 圧縮列の命令   部品の木への述語と集約の押し込み（40）
+  ↓ 出口 1: PipelineGraph（実行時のオブジェクト）
+  ↓ 出口 2: コード生成 Low（平らな SSA）→ LLVM ORC JIT
 ```
 
-最適化は High に集め、Low は「生成しながら畳み込む＋DCE」だけにする。理由と先行例は [10-background-survey.md](10-background-survey.md)。
+最適化は LambIR に集める。出口は 1 命令を実行時の部品やコードへ機械的に対応させるだけで、Low も「生成しながら畳み込む＋DCE」だけにする。理由と先行例は [10-background-survey.md](10-background-survey.md)。
+
+以前の文書の名前との対応: **TinylambIR-High** は LambIR、その「圧縮列の層」と「パイプラインの層」は LambIR の命令の種類、**TinylambIR-Low** は出口 2 の内部の形、**`RelProgram`** は LambIR のステージの命令に当たる。
 
 ## 文書の構成
 
@@ -42,6 +45,7 @@ TinylambIR-Low（Umbra IR 型の平らな SSA。ベクタ型・マスク・検�
 | [60-operator-inventory.md](60-operator-inventory.md) | 12 ベンチの演算子・状態・式の棚卸し（実行経路、時間の配分、状態の型の優先順位、IR の入口の選択肢） |
 | [70-pipeline-ir-v0.1.md](70-pipeline-ir-v0.1.md) | **パイプライン IR v0.1**（案 1: RelationalExecutor の経路を入口にした `RelProgram`。型・命令・TPC-H Q1/Q3/Q6 の IR の例・Low への下ろし方） |
 | [72-nested-types.md](72-nested-types.md) | ARRAY と STRUCT を IR の値にする（型、値の置き方、`unnest` と `seg.agg`、進める順）。段階 1・2 は実装済み |
+| [74-lambir.md](74-lambir.md) | **LambIR（設計案）**。上位の IR を HighProgram を土台にした 1 層にまとめ、関係・ステージ・圧縮列を同じ IR の命令の種類として持つ。検証・編集・分析・パスの並びと、Plan・lowering・ブランチの RelProgram から移すものの順番 |
 | [80-low-spec-v0.1.md](80-low-spec-v0.1.md) | **TinylambIR-Low v0.1**（平らな SSA。型・命令・C ABI・LLVM への下ろし方・Low のインタプリタ） |
 
 ## 決定事項
@@ -87,6 +91,7 @@ TinylambIR-Low（Umbra IR 型の平らな SSA。ベクタ型・マスク・検�
 | 2026-12-18 | 段階 5 の続き：集約の中の ORDER BY（並べた導出表）と LIMIT（状態の上限 `agg_limits`） | [70 §8.35](70-pipeline-ir-v0.1.md) |
 | 2026-12-18 | DISTINCT の書き換えの AVG：整数は double の部分和に、NUMERIC はエンジンへ | [70 §8.36](70-pipeline-ir-v0.1.md) |
 | 2026-12-18 | 段階 5 の続き：集約ごとに入力を並べる（`agg_orders`）。ORDER BY の違う集約が並ぶ文が IR で動く | [70 §8.37](70-pipeline-ir-v0.1.md) |
+| 2026-12-19 | 上位の IR は LambIR の 1 層にし、土台は master の `HighProgram` とする。圧縮列とステージは LambIR の命令の種類にし、Low はコード生成の内部の形とする。ブランチの `RelProgram` の命令はステージの命令として移し、ブランチの実行経路は閉じる | [74](74-lambir.md) |
 
 ## 未決・実測待ち
 

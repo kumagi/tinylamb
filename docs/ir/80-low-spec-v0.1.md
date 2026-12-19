@@ -5,6 +5,8 @@
 
 ## 0. 位置づけと目標
 
+> **2026-12-19 改訂**: Low は最適化の層ではなく、LambIR の出口 2（コード生成）の内部の形である（[74 §1.1](74-lambir.md)）。入力は LambIR の `stage` 命令の領域で、下の図の「TinylambIR-High（RelProgram）」はそれに読み替える。Low には最適化のルールを足さない。LLVM IR を直接出して Low をなくすかは [74 §11](74-lambir.md) の未決事項である。
+
 ```
 TinylambIR-High（RelProgram: パイプライン・状態・圧縮列）
   ↓ パターンで下ろす（§6）

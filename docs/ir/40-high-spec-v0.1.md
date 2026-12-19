@@ -1,5 +1,7 @@
 # 40. TinylambIR-High 仕様 v0.1: 圧縮列の層
 
+> **位置づけ（2026-12-19 改訂）**: 本書の「圧縮列の層」は独立した層ではなく、LambIR の圧縮列の命令の種類（値の型 `kEncCol`）である。5 章の書き換え規則は LambIR の局所的な書き換え規則（[74 §4.6](74-lambir.md)）として書く。
+
 状態: **案（未実装）**。2026-12-06 版。決定事項は [00-index.md](00-index.md) の表と本書 9 章にまとめる。
 関連: [10-background-survey.md](10-background-survey.md)（層構成の根拠）、[20-codec-primitives.md](20-codec-primitives.md)（部品分解）、[30-scheme-census.md](30-scheme-census.md)（実データでの採用状況）。
 

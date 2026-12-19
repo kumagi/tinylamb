@@ -3,6 +3,8 @@
 状態: **案（未実装）**。2026-12-07 版。
 前提: [60 §7](60-operator-inventory.md) の案 1 を採用した。IR の入口は Cascades の物理プランではなく、`RelationalExecutor` が選んだ実行経路。圧縮列の層は [40](40-high-spec-v0.1.md)、パイプラインの層の方針は [50](50-pipeline-layer.md)。
 
+> **位置づけ（2026-12-19 改訂）**: 上位の IR は LambIR の 1 層にまとめた（[74](74-lambir.md)）。本書の `RelProgram` は、LambIR のステージの命令（`stage` 命令の領域の中）に当たる。入口は `RelationalExecutor` の経路（案 1）ではなく、LambIR の関係の命令から `StageFormation` で下ろす形になる（`RelationalExecutor` は master で削除済み）。ブランチ `ir/relprogram-core` の組み立て・インタプリタ・実行経路は移さずに閉じ、命令・検証・コード生成（Low、LLVM）を LambIR に移す（[74 §6・§10](74-lambir.md)）。以下の本文は、その時点の設計と実装の記録として残す。
+
 ## 0. 要約
 
 - 1 つの SELECT 文の実行を、**`RelProgram`**（パイプラインの列と状態の集まり）として表す。
