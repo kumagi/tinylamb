@@ -546,25 +546,13 @@ class CodegenBuilder {
         u.CreateFn(u.i64, {u.ptr, u.ptr, u.ptr, u.i64, u.i64, u.ptr},
                    "tinylamb_select", LFn::ExternalLinkage, {2}, {0, 1, 5});
     u.Entry(fn);
-    auto* dense = u.BB(fn, "dense");
-    auto* selected = u.BB(fn, "selected");
-    auto* rows = fn->getArg(5);
-    CBr(u, u.b.CreateIsNull(rows), dense, selected);
-    // Branch once per batch. The cursor counts logical rows, while loads,
-    // validity checks and output IDs all use physical positions.
-    for (bool indirect : {false, true}) {
-      SetIP(u, indirect ? selected : dense);
+    SplitPointer(fn, fn->getArg(5), [&](Val* rows) {
       auto body = [&](Val* lane, const auto& cursor) -> vector<Val*> {
-        Val* i = indirect ? u.b.CreateZExt(u.LoadAt(u.i32, rows, lane), u.i64)
-                          : lane;
+        Val* i = PhysicalRow(rows, lane);
         Val* keep = u.b.CreateICmp(pred, u.LoadAt(u.i64, fn->getArg(0), i),
                                    fn->getArg(4));
-        if (nullable) {
-          auto* word =
-              u.LoadAt(u.i64, fn->getArg(1), u.b.CreateLShr(i, u.I64(6)));
-          auto* bit = u.b.CreateLShr(word, u.b.CreateAnd(i, u.I64(63)));
-          keep = u.b.CreateAnd(keep, u.b.CreateNot(u.b.CreateTrunc(bit, u.i1)));
-        }
+        if (nullable)
+          keep = u.b.CreateAnd(keep, u.b.CreateNot(IsNull(fn->getArg(1), i)));
         // cursor <= lane < capacity, including a rejected final lane. Only the
         // prefix returned by this function is visible to the downstream op.
         u.StoreAt(u.i32, u.b.CreateTrunc(i, u.i32), fn->getArg(2), cursor[0]);
@@ -573,42 +561,77 @@ class CodegenBuilder {
       auto end = u.ForLoop(fn, u.I64(0), fn->getArg(3), u.I64(1), {u.I64(0)},
                            nullptr, "select", body);
       u.b.CreateRet(end[0]);
-    }
+    });
   }
 
   void EmitProjection(const char* sym, bool checked) {
     vector<Ty*> pt{u.ptr, u.ptr, u.i64, u.i64, u.i64};
     vector<unsigned> na{0, 1};
     if (checked) {
-      pt.insert(pt.end(), {u.ptr, u.ptr});
-      na = {0, 1, 5, 6};
+      pt.insert(pt.end(), {u.ptr, u.ptr, u.ptr, u.ptr, u.ptr});
+      na = {0, 1, 5, 6, 7, 8, 9};
     }
     auto* fn = u.CreateFn(u.void_ty, pt, sym, LFn::ExternalLinkage, na);
     u.Entry(fn);
     Val *in = fn->getArg(0), *out = fn->getArg(1), *cnt = fn->getArg(2),
         *mul = fn->getArg(3), *add = fn->getArg(4);
-    auto body = [&](Val* i, const auto& acc) -> vector<Val*> {
-      Val* v = u.LoadAt(u.i64, in, i);
-      if (!checked) {
-        u.StoreAt(u.i64, u.Add(u.Mul(v, mul), add), out, i);
-        return {};
+    auto emit = [&](Val* rows, Val* bitmap) {
+      auto body = [&](Val* i, const auto& acc) -> vector<Val*> {
+        Val* physical = PhysicalRow(rows, i);
+        Val* v = u.LoadAt(u.i64, in, physical);
+        if (bitmap) {
+          Val* missing = IsNull(bitmap, physical);
+          u.StoreAt(u.i8, u.Z8(missing), fn->getArg(9), i);
+          // SQL NULL does not participate in either overflow reduction.
+          v = u.b.CreateSelect(missing, u.I64(0), v);
+        }
+        if (!checked) {
+          u.StoreAt(u.i64, u.Add(u.Mul(v, mul), add), out, i);
+          return {};
+        }
+        auto [mv, mo] = EmitOvf(u, Intr::smul_with_overflow, v, mul);
+        auto [av, ao] = EmitOvf(u, Intr::sadd_with_overflow, mv, add);
+        u.StoreAt(u.i64, av, out, i);
+        return {u.Or(acc[0], mo), u.Or(acc[1], ao)};
+      };
+      auto res = u.ForLoop(fn, u.I64(0), cnt, u.I64(1),
+                           vector<Val*>(checked ? 2 : 0, BFalse(u)), nullptr,
+                           "p", body);
+      if (checked) {
+        u.Store(u.Z8(res[0]), fn->getArg(5));
+        u.Store(u.Z8(res[1]), fn->getArg(6));
       }
-      auto [mv, mo] = EmitOvf(u, Intr::smul_with_overflow, v, mul);
-      auto [av, ao] = EmitOvf(u, Intr::sadd_with_overflow, mv, add);
-      u.StoreAt(u.i64, av, out, i);
-      return {u.Or(acc[0], mo), u.Or(acc[1], ao)};
+      RetV(u);
     };
-    auto res =
-        u.ForLoop(fn, u.I64(0), cnt, u.I64(1),
-                  vector<Val*>(checked ? 2 : 0, BFalse(u)), nullptr, "p", body);
-    if (checked) {
-      u.Store(u.Z8(res[0]), fn->getArg(5));
-      u.Store(u.Z8(res[1]), fn->getArg(6));
-    }
-    RetV(u);
+    if (!checked) return emit(nullptr, nullptr);
+    SplitPointer(fn, fn->getArg(7), [&](Val* rows) {
+      SplitPointer(fn, fn->getArg(8), [&](Val* bitmap) { emit(rows, bitmap); });
+    });
   }
 
  private:
+  // Specialize outside the loop. Each emitted branch ends in a return.
+  template <typename Emit>
+  void SplitPointer(LFn* fn, Val* ptr, Emit emit) {
+    auto* absent = u.BB(fn, "absent");
+    auto* present = u.BB(fn, "present");
+    CBr(u, u.b.CreateIsNull(ptr), absent, present);
+    SetIP(u, absent);
+    emit(nullptr);
+    SetIP(u, present);
+    emit(ptr);
+  }
+
+  Val* PhysicalRow(Val* rows, Val* lane) {
+    return rows ? u.b.CreateZExt(u.LoadAt(u.i32, rows, lane), u.i64) : lane;
+  }
+
+  Val* IsNull(Val* bitmap, Val* physical) {
+    auto* word = u.LoadAt(u.i64, bitmap, u.b.CreateLShr(physical, u.I64(6)));
+    auto* bit = u.b.CreateLShr(word, u.b.CreateAnd(physical, u.I64(63)));
+    return u.b.CreateTrunc(bit, u.i1);
+  }
+
   IrUnit& u;
 };
 template <auto Slot>
@@ -723,12 +746,16 @@ TINYLAMB_JIT_CALL_BOUNDARY
 void JitInt64Kernels::ProjectChecked(const int64_t* input, int64_t* output,
                                      size_t count, int64_t multiplier,
                                      int64_t addend, bool* multiply_overflowed,
-                                     bool* add_overflowed) const {
+                                     bool* add_overflowed, const uint32_t* rows,
+                                     const uint64_t* input_nulls,
+                                     uint8_t* output_nulls) const {
+  CHECK_MSG((input_nulls == nullptr) == (output_nulls == nullptr),
+            "mismatched projection null buffers");
   CHECK_MSG(impl_ && impl_->projection_checked,
             "not a checked projection kernel");
   uint8_t mo = 0, ao = 0;
   impl_->projection_checked(input, output, U64(count), multiplier, addend, &mo,
-                            &ao);
+                            &ao, rows, input_nulls, output_nulls);
   SetOpt(multiply_overflowed, mo != 0);
   SetOpt(add_overflowed, ao != 0);
 }

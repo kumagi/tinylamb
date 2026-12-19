@@ -42,6 +42,43 @@
 
 namespace tinylamb {
 
+TEST(JitTest, ProjectionMasksPhysicalNullsAndUnselectedOverflow) {
+  auto kernel = JitInt64Kernels::CompileProjectionChecked();
+  if (!kernel) {
+    ASSERT_FALSE(JitInt64Kernels::Available());
+    return;
+  }
+  std::vector<int64_t> input(67, 3);
+  input[63] = input[64] = INT64_MAX;
+  input[65] = -4;
+  input[66] = INT64_MIN;
+  const uint64_t bitmap[] = {1ULL << 63, 1};
+  std::vector<uint32_t> rows{65, 63, 0, 64, 65, 66};
+  std::vector<int64_t> output(7, 99);
+  std::vector<uint8_t> missing(7, 99);
+  bool mul = false, add = false;
+
+  kernel->ProjectChecked(input.data(), output.data(), 5, 2, 1, &mul, &add,
+                         rows.data(), bitmap, missing.data());
+
+  EXPECT_FALSE(mul);
+  EXPECT_FALSE(add);
+  EXPECT_EQ(missing, (std::vector<uint8_t>{0, 1, 0, 1, 0, 99, 99}));
+  EXPECT_EQ(output[0], -7);
+  EXPECT_EQ(output[2], 7);
+  EXPECT_EQ(output[4], -7);
+  EXPECT_EQ(output[5], 99);
+  kernel->ProjectChecked(input.data(), output.data(), 6, 2, 1, &mul, &add,
+                         rows.data(), bitmap, missing.data());
+  EXPECT_TRUE(mul);
+  EXPECT_EQ(missing[5], 0);
+  EXPECT_EQ(output[6], 99);
+  kernel->ProjectChecked(input.data(), output.data(), 6, 1, -1, &mul, &add,
+                         rows.data(), bitmap, missing.data());
+  EXPECT_FALSE(mul);
+  EXPECT_TRUE(add);
+}
+
 TEST(JitTest, IndirectSelectionPreservesPhysicalOrderAndRejectsInvalidSpans) {
   std::vector<int64_t> values(66, 7);
   values[1] = -1;

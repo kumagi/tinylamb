@@ -4317,9 +4317,9 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
   std::vector<ColumnVector> cols;
   cols.reserve(compiled_->bytecodes.size());
   auto direct = compiled_->projections.begin();
-  const bool flat =
-      direct != compiled_->projections.end() && !input.HasSelection() &&
-      input.HasNamedLayout(input_schema_) && input.Size() <= kDefaultVectorSize;
+  const bool can_project = direct != compiled_->projections.end() &&
+                           input.HasNamedLayout(input_schema_) &&
+                           input.Size() <= kDefaultVectorSize;
   auto next = compiled_->transfers.begin();
   for (size_t i = 0; i < compiled_->bytecodes.size(); ++i) {
     if (owned && next != compiled_->transfers.end() && next->first == i) {
@@ -4346,26 +4346,33 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
       return StatusError(StatusCode::kRuntimeError,
                          "missing bytecode program in projection");
     }
-    if (flat && direct != compiled_->projections.end() && direct->output == i) {
+    if (can_project && direct != compiled_->projections.end() &&
+        direct->output == i) {
       const auto& item = *direct++;
       const auto& col = input.ColumnAt(item.input);
       if (col.Type() == ValueType::kInt64 && !col.IsUnsigned() &&
           !col.IsHeterogeneous() && !col.IsConstant() &&
-          col.IntegerData().size() == input.Size() &&
-          std::ranges::all_of(col.NullBitmap(),
-                              [](uint64_t v) { return v == 0; })) {
+          col.IntegerData().size() == input.PhysicalSize() &&
+          (col.NullBitmap().empty() ||
+           col.NullBitmap().size() >= (input.PhysicalSize() + 63) / 64)) {
         std::array<int64_t, kDefaultVectorSize> scratch;
+        std::array<uint8_t, kDefaultVectorSize> nulls;
+        const auto* bitmap =
+            col.NullBitmap().empty() ? nullptr : col.NullBitmap().data();
+        auto* missing = bitmap ? nulls.data() : nullptr;
         bool mul = false, add = false;
         compiled_->checked->ProjectChecked(
             col.IntegerData().data(), scratch.data(), input.Size(), item.factor,
-            item.offset, &mul, &add);
+            item.offset, &mul, &add,
+            input.HasSelection() ? input.Selection().data() : nullptr, bitmap,
+            missing);
         if (ctx)
           ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
         // No output or last-use move is visible on overflow. The ordinary
         // evaluator supplies the original SQL error for this expression.
         if (!mul && !add) {
           cols.emplace_back(ValueType::kInt64, input.Size())
-              .AppendIntBatch(ValueType::kInt64, false, scratch.data(), nullptr,
+              .AppendIntBatch(ValueType::kInt64, false, scratch.data(), missing,
                               input.Size());
           continue;
         }

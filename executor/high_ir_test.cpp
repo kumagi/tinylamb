@@ -328,7 +328,20 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   ASSERT_EQ(batch.Size(), 1U);
   EXPECT_EQ(batch.RowAt(0)[0], Value(12));
   EXPECT_EQ(batch.RowAt(0)[1], Value(-14));
-  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), 0U);
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 4U : 0U);
+  input.SetSelection(std::array<uint32_t, 4>{1, 0, 0, 1});
+  bool handled = false;
+  ASSERT_SUCCESS(
+      op.ProcessInPlaceSelection(&ctx, &input, &exhausted, &handled));
+  if (BytecodeEnabled()) {
+    ASSERT_TRUE(handled);
+    ASSERT_EQ(input.Size(), 4U);
+    EXPECT_TRUE(input.RowAt(0)[0].IsNull());
+    EXPECT_EQ(input.RowAt(1)[0], Value(6));
+    EXPECT_EQ(input.RowAt(2)[1], Value(-2));
+    EXPECT_TRUE(input.RowAt(3)[1].IsNull());
+  }
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 6U : 0U);
   for (int64_t value : {INT64_MAX, INT64_MIN}) {
     DataChunk overflow(schema);
     overflow.Append(Row({Value(1)}));
@@ -336,7 +349,7 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
     EXPECT_NE(op.Process(&ctx, overflow, &batch, &exhausted), Status::kSuccess);
     EXPECT_TRUE(batch.Empty());
   }
-  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 3U : 0U);
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 9U : 0U);
 }
 
 TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
