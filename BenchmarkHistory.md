@@ -6,6 +6,34 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Direct LLVM probe and aggregate generation
+
+Revision e8e8cd5e. Native TPC-H SF1, CPUs 0–7, DuckDB 1.5.5, two warmups
+and seven measured executions. All 22 results matched at 1T and 8T.
+Times sum the per-query medians. Pure execution subtracts preparation
+from each sample. Native ratios and wins include warm preparation.
+
+| Threads | Pure exec ms | Native ms | DuckDB ms | Geo | Median | p90 | Wins | Drop best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2224.11 | 2230.16 | 1738.05 | 1.852 | 2.158 | 2.688 | 2 | 2.033 |
+| 8 | 367.03 | 372.58 | 374.73 | 1.230 | 1.323 | 2.236 | 5 | 1.333 |
+
+Separate EXPLAIN ANALYZE runs reported nonzero `jit_group_agg` for Q1,
+Q3–5, Q8–13, Q16–18, Q21 and Q22 at both thread counts. This confirms
+aggregate kernel use on 15 queries. The profiles do not give a separate
+hash probe count. No standalone or fused projection batches were recorded.
+
+An interleaved comparison with the build containing the window attribute
+change (7787d83e) includes the intervening scheduling and filter changes.
+Two runs per binary, reversed order on the second run, one warmup and
+three measured passes per run. All 352 result pairs matched, with zero
+spill. All four gates passed. Warm pure execution increased slightly.
+
+| Threads | Before ms | After ms | Geo | Median | p90 | Wins | Drop best | Peak RSS KiB before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2185.49 | 2212.51 | 1.011 | 1.006 | 1.029 | 7 | 1.012 | 1456060 / 1450620 |
+| 8 | 374.90 | 376.74 | 1.010 | 1.006 | 1.060 | 10 | 1.013 | 1447256 / 1437380 |
+
 ## 2026-12-20 — LambIR selection and checked projection fusion
 
 Revision 67d79d21. TPC-H SF1 on CPUs 0–7, native clients, DuckDB 1.5.5,
