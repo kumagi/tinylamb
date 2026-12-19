@@ -2167,7 +2167,9 @@ Status PublishDynamicFilters(const PipelineContext* ctx, OocHashJoinContext& jc,
     jc.dynamic_filter_published = pushed;
     jc.dynamic_filter_keys = rf->DistinctKeys();
     jc.dynamic_filter_description = rf->Describe();
-    if (keep_local && !pushed) {
+    if (pushed) {
+      jc.published_runtime_filter = rf;
+    } else if (keep_local) {
       jc.runtime_filter = std::move(rf);
     }
   };
@@ -2493,10 +2495,18 @@ void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
       out << cpad << "EmptyBuildShortCircuit probe_opened=false\n";
     }
     if (jc.small_build_runtime_filter) {
+      uint64_t scan_rej = 0;
+      if (jc.runtime_filter != nullptr) {
+        scan_rej = jc.runtime_filter->RejectedRows();
+      } else if (auto prf = jc.published_runtime_filter.lock();
+                 prf != nullptr) {
+        scan_rej = prf->RejectedRows();
+      }
       out << cpad << "RuntimeFilter type=exact_set keys="
           << jc.small_build_distinct_keys << "\n"
           << cpad << "probe_rows_rejected="
-          << (jc.dynamic_filter_rejected + jc.dynamic_filter_null_rejected)
+          << (jc.dynamic_filter_rejected + jc.dynamic_filter_null_rejected +
+              scan_rej)
           << "\n"
           << cpad
           << "probe_rows_null_rejected=" << jc.dynamic_filter_null_rejected

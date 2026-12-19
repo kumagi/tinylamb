@@ -161,15 +161,27 @@ std::vector<ColumnOrigin> CollectComponent(
     }
     case PlanKind::kSelection: {
       const auto* sel = As<SelectionPlan>(node);
+      const bool is_bare_not_null =
+          sel->Predicate() != nullptr &&
+          sel->Predicate()->Type() == TypeTag::kUnaryExp &&
+          sel->Predicate()->AsUnaryExpression().Op() ==
+              UnaryOperation::kIsNotNull;
       const bool selective =
           sel->Src() == nullptr ||
-          sel->EmitRowCount() * 10 < sel->Src()->EmitRowCount() * 9;
+          sel->EmitRowCount() * 10 < sel->Src()->EmitRowCount() * 9 ||
+          (!is_bare_not_null && sel->EmitRowCount() <= 16384);
       passthrough(sel->Src(), selective);
       return origins;
     }
-    case PlanKind::kRelationRename:
-      passthrough(As<RelationRenamePlan>(node)->GetSource(), false);
+    case PlanKind::kRelationRename: {
+      const auto* rn = As<RelationRenamePlan>(node);
+      if (rn->IsSharedCte()) {
+        push(rn->GetSource());
+        return origins;
+      }
+      passthrough(rn->GetSource(), false);
       return origins;
+    }
     case PlanKind::kProjection: {
       const auto* proj = As<ProjectionPlan>(node);
       std::optional<size_t> leaf;

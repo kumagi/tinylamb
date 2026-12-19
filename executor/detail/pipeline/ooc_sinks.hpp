@@ -825,6 +825,7 @@ struct OocHashJoinContext {
   bool semi_probe_rescan{false};
   bool semi_reduction_active{false};
   bool dynamic_filter_published{false};
+  std::weak_ptr<const RuntimeFilterGroup> published_runtime_filter;
   bool small_build_runtime_filter{false};
   mutable bool probe_opened{false};
   PipelineJoinHashIndex::KeyMode key_mode{

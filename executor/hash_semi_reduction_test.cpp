@@ -363,7 +363,9 @@ TEST_F(HashSemiReductionSqlTest, DuplicateBuildKeysAreDedupedNotCountedTwice) {
   EXPECT_NE(plan.find("PartitionedHashJoin"), std::string::npos) << plan;
   EXPECT_NE(plan.find("RuntimeFilter type=exact_set keys=3"), std::string::npos)
       << plan;
-  EXPECT_NE(plan.find("probe_rows_rejected=198"), std::string::npos) << plan;
+  // Dynamic filter pushdown through HashDistinct rejects all 594 non-matching
+  // rows (198 keys * 3 copies) directly at the build_dup scan.
+  EXPECT_NE(plan.find("probe_rows_rejected=594"), std::string::npos) << plan;
 }
 
 TEST_F(HashSemiReductionSqlTest, AntiJoinKeepsTheThreeValuedNotInRules) {

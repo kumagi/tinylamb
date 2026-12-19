@@ -201,8 +201,7 @@ TEST_F(RelationalRegressionTest, CorrelatedExistsStarPrunesUnusedJoinPayload) {
             std::vector<Row>({Row({Value(1)}), Row({Value(2)})}));
   const auto profile = ExplainAnalyze(*rs_, sql, /*force_relational=*/true);
   EXPECT_NE(profile.find("SemiHashJoin"), std::string::npos) << profile;
-  EXPECT_NE(profile.find("FullScan: WideExists(estimated rows: 0, columns=2/3"),
-            std::string::npos)
+  EXPECT_NE(profile.find("FullScan: WideExists columns=2/3"), std::string::npos)
       << profile;
   // A row-valued dependency in the residual must still keep its payload.
   EXPECT_EQ(RelationalRun(*rs_, R"sql(

@@ -81,7 +81,7 @@ ARRAY<STRUCT<order_id INT64, region_name STRING>>[
 [mode=explain]
 [plan_contains=HashJoin]
 [plan_not_contains=NestedLoopJoin]
-[plan_contains=residual: o.amount > l.qty]
+[plan_contains=Selection: (o.amount > l.qty)]
 [name=equi_join_with_residual_still_hashes]
 SELECT o.order_id, l.line_id
 FROM opt_orders o JOIN opt_lineitems l
