@@ -3723,14 +3723,114 @@ Selection* FilterOp::EnsureSelection() {
   return selection_.get();
 }
 
+static bool IsJitInt64Input(const ColumnVector& col, size_t rows) {
+  return col.Type() == ValueType::kInt64 && !col.IsUnsigned() &&
+         !col.IsConstant() && !col.IsHeterogeneous() &&
+         col.IntegerData().size() == rows &&
+         (col.NullBitmap().empty() ||
+          col.NullBitmap().size() >= (rows + 63) / 64);
+}
+
+bool FilterOp::CanFuse(const ProjectOp& project) const {
+  // Both descriptors have been matched against the bound expression and its
+  // physical input layout in the operator constructors.
+  return compiled_->stage && compiled_->bytecode && compiled_->estimate &&
+         project.compiled_->filter_origin == compiled_->estimate->origin &&
+         project.expressions_.size() == 1 &&
+         project.compiled_->projections.size() == 1 &&
+         project.compiled_->transfers.empty() &&
+         project.input_schema_ == input_schema_;
+}
+
+StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
+                                          const DataChunk& input,
+                                          ProjectOp& project,
+                                          DataChunk* output) {
+  const size_t n = input.Size();
+  if (!output || &input == output || !n || n > kDefaultVectorSize ||
+      input.PhysicalSize() > UINT32_MAX || !CanFuse(project))
+    return false;
+  auto check = [&]() {
+    return ctx ? ctx->CheckCancelled()
+               : Transaction::CheckThreadStatementTimeout();
+  };
+  RETURN_IF_FAIL(check());
+
+  // Below threshold the ordinary filter will account for this batch. Peek
+  // here without consuming the same eligibility credit twice.
+  if (!promoted_) {
+    const size_t before =
+        compiled_->eligible_rows.load(std::memory_order_relaxed);
+    if (before < compiled_->threshold && n < compiled_->threshold - before)
+      return false;
+  }
+  if (!input.HasNamedLayout(input_schema_)) return false;
+  const auto& stage = *compiled_->stage;
+  const auto& item = project.compiled_->projections.front();
+  const auto& predicate = input.ColumnAt(stage.column);
+  const auto& values = input.ColumnAt(item.input);
+  if (!IsJitInt64Input(predicate, input.PhysicalSize()) ||
+      !IsJitInt64Input(values, input.PhysicalSize()))
+    return false;
+  // Repeated physical indices are distinct logical rows, in selection order.
+  if (input.HasSelection() &&
+      std::ranges::any_of(input.Selection(), [&](uint32_t i) {
+        return i >= input.PhysicalSize();
+      }))
+    return false;
+
+  if (!fused_.attempted) {
+    fused_.attempted = true;
+    fused_.code = JitInt64Kernels::CompileSelectionProjection(stage.comparison);
+    RETURN_IF_FAIL(check());
+  }
+  if (!fused_.code) return false;
+  auto bitmap = [](const ColumnVector& col) {
+    return col.NullBitmap().empty() ? nullptr : col.NullBitmap().data();
+  };
+  std::array<int64_t, kDefaultVectorSize> result;
+  std::array<uint8_t, kDefaultVectorSize> nulls;
+  std::array<uint32_t, kDefaultVectorSize> logical;
+  const auto count = fused_.code->SelectProjectChecked(
+      predicate.IntegerData().data(), bitmap(predicate),
+      values.IntegerData().data(), bitmap(values),
+      input.HasSelection() ? input.Selection().data() : nullptr, n,
+      compiled_->literal, item.factor, item.offset, result.data(), nulls.data(),
+      logical.data());
+  RETURN_IF_FAIL(check());
+  if (count > n) return false;  // Includes the checked overflow sentinel.
+
+  std::vector<ColumnVector> cols;
+  cols.emplace_back(ValueType::kInt64, count)
+      .AppendIntBatch(ValueType::kInt64, false, result.data(), nulls.data(),
+                      count);
+  DataChunk batch;
+  batch.AdoptColumns(std::move(cols), count, nullptr, false);
+  for (size_t i = 0; i < count; ++i) {
+    if (logical[i] >= n) return Status::kInvalidArgument;
+    const auto& pos = input.PositionAt(logical[i]);
+    if (pos != RowPosition{}) batch.SetPositionAt(i, pos);
+  }
+  *output = std::move(batch);
+  if (!promoted_) {
+    compiled_->eligible_rows.fetch_add(n, std::memory_order_relaxed);
+    promoted_ = true;
+  }
+  if (selection_) selection_->RecordEvaluated(n, count);
+  if (!count) ++empty_batches_;
+  if (count == n) ++all_pass_batches_;
+  RecordBatch(n, count);
+  compiled_->fused_batches.fetch_add(1, std::memory_order_relaxed);
+  if (ctx) ctx->lamb_fused_jit_batches.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
 bool FilterOp::TryDirectSelection(const DataChunk& input) {
   if (!compiled_->stage || input.Size() > UINT32_MAX) return false;
   if (!input.HasNamedLayout(input_schema_)) return false;
   const auto& stage = *compiled_->stage;
   const auto& col = input.ColumnAt(stage.column);
-  if (col.Type() != ValueType::kInt64 || col.IsConstant() || col.IsUnsigned() ||
-      col.IsHeterogeneous() || col.IntegerData().size() != input.PhysicalSize())
-    return false;
+  if (!IsJitInt64Input(col, input.PhysicalSize())) return false;
   if (!promoted_) {
     const auto threshold = compiled_->threshold;
     const auto before = compiled_->eligible_rows.fetch_add(
@@ -4145,6 +4245,9 @@ void FilterOp::DumpExplain(std::ostream& out, int indent) const {
     }
     out << "\n";
   }
+  if (const auto batches = FusedJitBatches())
+    out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
+        << "  lamb_fused_jit_batches=" << batches << "\n";
   if (const auto batches = DirectJitBatches())
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
         << "  lamb_select_jit_batches=" << batches << "\n";
@@ -4210,6 +4313,8 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
         if (stage && JitInt64Kernels::Available()) {
           compiled->checked = JitInt64Kernels::CompileProjectionChecked();
           if (compiled->checked) {
+            if (stage->items.size() == 1)
+              compiled->filter_origin = stage->filter_origin;
             for (const auto& item : stage->items) {
               if (item.output >= expressions_.size()) continue;
               const auto& expr = expressions_[item.output].expression;
@@ -4348,11 +4453,7 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
         direct->output == i) {
       const auto& item = *direct++;
       const auto& col = input.ColumnAt(item.input);
-      if (col.Type() == ValueType::kInt64 && !col.IsUnsigned() &&
-          !col.IsHeterogeneous() && !col.IsConstant() &&
-          col.IntegerData().size() == input.PhysicalSize() &&
-          (col.NullBitmap().empty() ||
-           col.NullBitmap().size() >= (input.PhysicalSize() + 63) / 64)) {
+      if (IsJitInt64Input(col, input.PhysicalSize())) {
         std::array<int64_t, kDefaultVectorSize> scratch;
         std::array<uint8_t, kDefaultVectorSize> nulls;
         const auto* bitmap =

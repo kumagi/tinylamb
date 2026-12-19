@@ -16,6 +16,7 @@
 #include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
+#include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/pipeline_state.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
@@ -299,6 +300,8 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
       lamb_select_jit_batches.load(std::memory_order_relaxed);
   m.lamb_project_jit_batches =
       lamb_project_jit_batches.load(std::memory_order_relaxed);
+  m.lamb_fused_jit_batches =
+      lamb_fused_jit_batches.load(std::memory_order_relaxed);
   m.effective_dop = effective_dop;
   m.permitted_dop = permitted_dop;
   m.subquery_cache_hits = subquery_cache_hits.load(std::memory_order_relaxed);
@@ -542,6 +545,20 @@ struct BatchFrame {
     source_eof = !pulled && !skipped;
     return pulled;
   }
+  StatusOr<bool> TryPair(uint32_t slot) {
+    // A reusable frame can have different bindings from the prototype.
+    if (weights || slot + 1 >= ops.size()) return true;
+    auto* filter = dynamic_cast<FilterOp*>(ops[slot].get());
+    auto* project = dynamic_cast<ProjectOp*>(ops[slot + 1].get());
+    if (!filter || !project) return true;
+    scratch->Reset();
+    ASSIGN_OR_RETURN(bool, committed,
+                     filter->TrySelectProject(ctx, *batch, *project, scratch));
+    if (!committed) return true;
+    std::swap(*batch, *scratch);
+    scratch->Reset();
+    return false;
+  }
   StatusOr<bool> Select(uint32_t slot) {
     bool handled = false;
     RETURN_IF_FAIL(
@@ -651,7 +668,8 @@ constexpr JitBatchKernel::Calls kBatchCalls{
     BatchFrame::Invoke<&BatchFrame::Select>,
     BatchFrame::Invoke<&BatchFrame::Transform>,
     BatchFrame::Invoke<&BatchFrame::Publish>,
-    BatchFrame::Invoke<&BatchFrame::Yield>};
+    BatchFrame::Invoke<&BatchFrame::Yield>,
+    BatchFrame::Invoke<&BatchFrame::TryPair>};
 
 JitBatchKernel LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense,
                           bool reusable = false) {
@@ -665,6 +683,14 @@ JitBatchKernel LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense,
     else
       inputs.push_back(op->SupportsSelectionInput() ? Input::kSelection
                                                     : Input::kDense);
+  }
+  for (size_t i = 1; i < ops.size(); ++i) {
+    if (inputs[i - 1] != Input::kSelection || inputs[i] == Input::kPassThrough)
+      continue;
+    auto* filter = dynamic_cast<const FilterOp*>(ops[i - 1].get());
+    auto* project = dynamic_cast<const ProjectOp*>(ops[i].get());
+    if (filter && project && filter->CanFuse(*project))
+      inputs[i - 1] = Input::kFilterProject;
   }
   return JitBatchKernel(inputs, pull, dense);
 }
@@ -2135,6 +2161,7 @@ std::string PipelineExecutor::ExplainPipeline() const {
       << " llvm_stages=" << m.native_stages
       << " lamb_select_jit_batches=" << m.lamb_select_jit_batches
       << " lamb_project_jit_batches=" << m.lamb_project_jit_batches
+      << " lamb_fused_jit_batches=" << m.lamb_fused_jit_batches
       << " interpreted_stages=" << m.interpreted_stages
       << " legacy_source_ms=" << m.legacy_source_ms;
   ExplainCompaction(oss, m.ooc);
@@ -2225,6 +2252,7 @@ void PipelineExecutor::Dump(std::ostream& output, int indent) const {
          << " llvm_stages=" << m.native_stages
          << " lamb_select_jit_batches=" << m.lamb_select_jit_batches
          << " lamb_project_jit_batches=" << m.lamb_project_jit_batches
+         << " lamb_fused_jit_batches=" << m.lamb_fused_jit_batches
          << " interpreted_stages=" << m.interpreted_stages
          << " legacy_source_ms=" << m.legacy_source_ms;
   ExplainCompaction(output, m.ooc);

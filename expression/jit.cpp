@@ -448,10 +448,21 @@ struct JitInt64Kernels::Impl {
 #endif
   FilterFn filter{nullptr};
   SelectFn select{}, select_nullable{};
+  uint64_t (*select_project)(const int64_t*, const uint64_t*, const int64_t*,
+                             const uint64_t*, const uint32_t*, uint64_t,
+                             int64_t, int64_t, int64_t, int64_t*, uint8_t*,
+                             uint32_t*){};
   ProjectionFn projection{nullptr};
   ProjectionCheckedFn projection_checked{nullptr};
   double compile_ms{0};
 };
+namespace {
+bool IsPair(span<const JitBatchKernel::Input> inputs, size_t i) noexcept {
+  using Input = JitBatchKernel::Input;
+  return inputs[i] == Input::kFilterProject && i + 1 < inputs.size() &&
+         (inputs[i + 1] == Input::kDense || inputs[i + 1] == Input::kSelection);
+}
+}  // namespace
 #ifdef TINYLAMB_HAS_LLVM
 namespace {
 using jit_detail::IrUnit;
@@ -575,11 +586,10 @@ class CodegenBuilder {
       require(K::kBegin, 0);
       require(K::kPull, 0);
     }
-    for (uint32_t i = 0; i < inputs.size(); ++i) {
-      if (inputs[i] == K::Input::kPassThrough) continue;
-      branch_zero(K::kNonEmpty, 0, publish);
+    auto apply = [&](uint32_t i) {
       llvm::BasicBlock* handled = nullptr;
-      if (inputs[i] == K::Input::kSelection) {
+      if (inputs[i] == K::Input::kSelection ||
+          inputs[i] == K::Input::kFilterProject) {
         handled = u.BB(fn, "handled");
         branch_zero(K::kSelect, i, handled);
       }
@@ -587,6 +597,21 @@ class CodegenBuilder {
       if (handled) {
         u.b.CreateBr(handled);
         SetIP(u, handled);
+      }
+    };
+    for (uint32_t i = 0; i < inputs.size(); ++i) {
+      if (inputs[i] == K::Input::kPassThrough) continue;
+      branch_zero(K::kNonEmpty, 0, publish);
+      if (IsPair(inputs, i)) {
+        auto* committed = u.BB(fn, "pair.committed");
+        branch_zero(K::kTryPair, i, committed);
+        apply(i);
+        branch_zero(K::kNonEmpty, 0, publish);
+        apply(++i);
+        u.b.CreateBr(committed);
+        SetIP(u, committed);
+      } else {
+        apply(i);
       }
     }
     u.b.CreateBr(publish);
@@ -612,10 +637,9 @@ class CodegenBuilder {
     SplitPointer(fn, fn->getArg(5), [&](Val* rows) {
       auto body = [&](Val* lane, const auto& cursor) -> vector<Val*> {
         Val* i = PhysicalRow(rows, lane);
-        Val* keep = u.b.CreateICmp(pred, u.LoadAt(u.i64, fn->getArg(0), i),
-                                   fn->getArg(4));
-        if (nullable)
-          keep = u.b.CreateAnd(keep, u.b.CreateNot(IsNull(fn->getArg(1), i)));
+        Val* keep =
+            Matches(pred, fn->getArg(0), nullable ? fn->getArg(1) : nullptr, i,
+                    fn->getArg(4));
         // cursor <= lane < capacity, including a rejected final lane. Only the
         // prefix returned by this function is visible to the downstream op.
         u.StoreAt(u.i32, u.b.CreateTrunc(i, u.i32), fn->getArg(2), cursor[0]);
@@ -625,6 +649,51 @@ class CodegenBuilder {
                            nullptr, "select", body);
       u.b.CreateRet(end[0]);
     });
+  }
+
+  void EmitSelectionProjection(llvm::CmpInst::Predicate pred) {
+    auto* fn = u.CreateFn(u.i64,
+                          {u.ptr, u.ptr, u.ptr, u.ptr, u.ptr, u.i64, u.i64,
+                           u.i64, u.i64, u.ptr, u.ptr, u.ptr},
+                          "tinylamb_select_project", LFn::ExternalLinkage,
+                          {9, 10, 11}, {0, 1, 2, 3, 4});
+    u.Entry(fn);
+    auto* overflow = u.BB(fn, "overflow");
+    auto emit = [&](Val* rows, Val* filter_nulls, Val* value_nulls) {
+      auto body = [&](Val* lane, const auto& cursor) -> vector<Val*> {
+        Val* i = PhysicalRow(rows, lane);
+        auto* keep =
+            Matches(pred, fn->getArg(0), filter_nulls, i, fn->getArg(6));
+        auto project = [&] {
+          auto* missing = value_nulls ? IsNull(value_nulls, i) : BFalse(u);
+          auto* value = u.LoadAt(u.i64, fn->getArg(2), i);
+          auto [result, mo, ao] =
+              CheckedAffine(u.b.CreateSelect(missing, u.I64(0), value),
+                            fn->getArg(7), fn->getArg(8));
+          auto* store = u.BB(fn, "store");
+          CBr(u, u.Or(mo, ao), overflow, store);
+          SetIP(u, store);
+          u.StoreAt(u.i64, result, fn->getArg(9), cursor[0]);
+          u.StoreAt(u.i8, u.Z8(missing), fn->getArg(10), cursor[0]);
+          u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), fn->getArg(11),
+                    cursor[0]);
+          return u.Add(cursor[0], u.I64(1));
+        };
+        return {u.IfElse(keep, "keep", project, [&] { return cursor[0]; })};
+      };
+      auto end = u.ForLoop(fn, u.I64(0), fn->getArg(5), u.I64(1), {u.I64(0)},
+                           nullptr, "select_project", body);
+      Ret(u, end[0]);
+    };
+    SplitPointer(fn, fn->getArg(4), [&](Val* rows) {
+      SplitPointer(fn, fn->getArg(1), [&](Val* filter_nulls) {
+        SplitPointer(fn, fn->getArg(3), [&](Val* value_nulls) {
+          emit(rows, filter_nulls, value_nulls);
+        });
+      });
+    });
+    SetIP(u, overflow);
+    Ret(u, u.I64(UINT64_MAX));
   }
 
   void EmitProjection(const char* sym, bool checked) {
@@ -652,8 +721,7 @@ class CodegenBuilder {
           u.StoreAt(u.i64, u.Add(u.Mul(v, mul), add), out, i);
           return {};
         }
-        auto [mv, mo] = EmitOvf(u, Intr::smul_with_overflow, v, mul);
-        auto [av, ao] = EmitOvf(u, Intr::sadd_with_overflow, mv, add);
+        auto [av, mo, ao] = CheckedAffine(v, mul, add);
         u.StoreAt(u.i64, av, out, i);
         return {u.Or(acc[0], mo), u.Or(acc[1], ao)};
       };
@@ -689,6 +757,19 @@ class CodegenBuilder {
     return rows ? u.b.CreateZExt(u.LoadAt(u.i32, rows, lane), u.i64) : lane;
   }
 
+  Val* Matches(llvm::CmpInst::Predicate pred, Val* values, Val* bitmap, Val* i,
+               Val* literal) {
+    auto* keep = u.b.CreateICmp(pred, u.LoadAt(u.i64, values, i), literal);
+    return bitmap ? u.b.CreateAnd(keep, u.b.CreateNot(IsNull(bitmap, i)))
+                  : keep;
+  }
+
+  array<Val*, 3> CheckedAffine(Val* v, Val* mul, Val* add) {
+    auto [mv, mo] = EmitOvf(u, Intr::smul_with_overflow, v, mul);
+    auto [av, ao] = EmitOvf(u, Intr::sadd_with_overflow, mv, add);
+    return {av, mo, ao};
+  }
+
   Val* IsNull(Val* bitmap, Val* physical) {
     auto* word = u.LoadAt(u.i64, bitmap, u.b.CreateLShr(physical, u.I64(6)));
     auto* bit = u.b.CreateLShr(word, u.b.CreateAnd(physical, u.I64(63)));
@@ -720,6 +801,7 @@ bool JitInt64Kernels::Available() noexcept {
 }
 #ifndef TINYLAMB_HAS_LLVM
 OptK JitInt64Kernels::CompileSelection(BO, bool) { return std::nullopt; }
+OptK JitInt64Kernels::CompileSelectionProjection(BO) { return std::nullopt; }
 OptK JitInt64Kernels::CompileFilter(BO) { return std::nullopt; }
 OptK JitInt64Kernels::CompileProjection() { return std::nullopt; }
 OptK JitInt64Kernels::CompileProjectionChecked() { return std::nullopt; }
@@ -731,6 +813,16 @@ OptK JitInt64Kernels::CompileSelection(BO op, bool nullable) {
       KKey(7, static_cast<uint8_t>(op), nullable), "tinylamb_select",
       nullable ? &Impl::select_nullable : &Impl::select, [&](IrUnit& unit) {
         CodegenBuilder(unit).EmitSelection(*pred, nullable);
+      });
+}
+
+OptK JitInt64Kernels::CompileSelectionProjection(BO op) {
+  const auto pred = CmpPred(op);
+  if (!pred) return std::nullopt;
+  return CompileInt64Kernel(
+      KKey(8, static_cast<uint8_t>(op)), "tinylamb_select_project",
+      &Impl::select_project, [&](IrUnit& unit) {
+        CodegenBuilder(unit).EmitSelectionProjection(*pred);
       });
 }
 
@@ -788,6 +880,20 @@ optional<size_t> JitInt64Kernels::Select(
   }
   return fn(input.data(), nulls.data(), indices.data(), count, literal,
             rows ? rows->data() : nullptr);
+}
+
+TINYLAMB_JIT_CALL_BOUNDARY
+uint64_t JitInt64Kernels::SelectProjectChecked(
+    const int64_t* predicate, const uint64_t* predicate_nulls,
+    const int64_t* values, const uint64_t* value_nulls,
+    const uint32_t* selection, uint64_t count, int64_t literal, int64_t factor,
+    int64_t offset, int64_t* output, uint8_t* output_nulls,
+    uint32_t* logical_rows) const noexcept {
+  CHECK_MSG(impl_ && impl_->select_project,
+            "not a selection projection kernel");
+  return impl_->select_project(predicate, predicate_nulls, values, value_nulls,
+                               selection, count, literal, factor, offset,
+                               output, output_nulls, logical_rows);
 }
 
 TINYLAMB_JIT_CALL_BOUNDARY
@@ -4539,7 +4645,16 @@ void JitBatchKernel::Run(void* frame, const Calls& calls) const noexcept {
       const auto nonempty = calls[kNonEmpty](frame, 0);
       if (nonempty < 0) return;
       if (nonempty == 0) break;
-      if (inputs_[i] == Input::kSelection) {
+      if (IsPair(inputs_, i)) {
+        const auto result = calls[kTryPair](frame, i);
+        if (result < 0) return;
+        if (result == 0) {
+          ++i;
+          continue;
+        }
+      }
+      if (inputs_[i] == Input::kSelection ||
+          inputs_[i] == Input::kFilterProject) {
         const auto result = calls[kSelect](frame, i);
         if (result < 0) return;
         if (result == 0) continue;

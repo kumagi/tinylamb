@@ -66,7 +66,8 @@ struct PipelineExecutionMetrics {
   uint64_t subquery_cache_hits{0};
   size_t native_stages{0};
   size_t interpreted_stages{0};
-  uint64_t lamb_select_jit_batches{}, lamb_project_jit_batches{};
+  uint64_t lamb_select_jit_batches{}, lamb_project_jit_batches{},
+      lamb_fused_jit_batches{};
   OocTelemetrySnapshot ooc;
 };
 
@@ -153,7 +154,8 @@ class PipelineContext {
   size_t permitted_dop{1};
   size_t native_stages{0};
   size_t interpreted_stages{0};
-  std::atomic<uint64_t> lamb_select_jit_batches{}, lamb_project_jit_batches{};
+  std::atomic<uint64_t> lamb_select_jit_batches{}, lamb_project_jit_batches{},
+      lamb_fused_jit_batches{};
   std::atomic<uint64_t> legacy_source_ns{0};
   std::atomic<uint64_t> subquery_cache_hits{0};
   // Optional subquery/CTE executor injected by upper layers (e.g. SqlEngine).

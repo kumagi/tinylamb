@@ -42,6 +42,82 @@
 
 namespace tinylamb {
 
+TEST(JitTest, SelectionProjectionKeepsLogicalOrderAndMasksOverflow) {
+  using Op = BinaryOperation;
+  EXPECT_FALSE(JitInt64Kernels::CompileSelectionProjection(Op::kAdd));
+  auto kernel = JitInt64Kernels::CompileSelectionProjection(Op::kGreaterThan);
+  if (!kernel) {
+    ASSERT_FALSE(JitInt64Kernels::Available());
+    return;
+  }
+  std::array<int64_t, 67> predicate{}, values{};
+  predicate.fill(1);
+  predicate[1] = -2;
+  values[0] = -4;
+  values[1] = values[63] = values[64] = INT64_MAX;
+  values[65] = 3;
+  values[66] = INT64_MIN;
+  const uint64_t filter_nulls[] = {1ULL << 63, 0};
+  const uint64_t value_nulls[] = {0, 1};
+  const uint32_t selected[] = {65, 63, 0, 64, 1, 65, 66};
+  std::array<int64_t, 7> output{};
+  std::array<uint8_t, 7> missing{};
+  std::array<uint32_t, 7> logical{};
+  missing.fill(99);
+  logical.fill(99);
+  auto run = [&](uint64_t n, int64_t factor, int64_t offset) {
+    return kernel->SelectProjectChecked(
+        predicate.data(), filter_nulls, values.data(), value_nulls, selected, n,
+        0, factor, offset, output.data(), missing.data(), logical.data());
+  };
+
+  EXPECT_EQ(run(0, 2, 1), 0U);
+  ASSERT_EQ(run(6, 2, 1), 4U);
+
+  EXPECT_EQ(missing, (std::array<uint8_t, 7>{0, 0, 1, 0, 99, 99, 99}));
+  EXPECT_EQ(logical, (std::array<uint32_t, 7>{0, 2, 3, 5, 99, 99, 99}));
+  EXPECT_EQ(output[0], 7);
+  EXPECT_EQ(output[1], -7);
+  EXPECT_EQ(output[3], 7);
+  EXPECT_EQ(run(7, -1, -1), UINT64_MAX);
+  EXPECT_EQ(run(7, 1, -1), UINT64_MAX);
+}
+
+TEST(JitTest, SelectionProjectionAcceptsAliasedInputsAndReboundConstants) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  auto kernel = JitInt64Kernels::CompileSelectionProjection(
+      BinaryOperation::kLessThanEquals);
+  ASSERT_TRUE(kernel);
+  std::array<int64_t, 1024> input{}, output{};
+  std::iota(input.begin(), input.end(), -512);
+  std::array<uint8_t, 1024> missing{};
+  std::array<uint32_t, 1024> logical{};
+  const std::array<uint64_t, 16> bitmap{1ULL << 63, 1};
+
+  for (auto n : {1U, 63U, 64U, 65U, 1023U, 1024U}) {
+    for (unsigned mask = 0; mask < 4; ++mask) {
+      missing.fill(99);
+      const int64_t literal = 511 - mask;
+      const auto count = kernel->SelectProjectChecked(
+          input.data(), mask & 1 ? bitmap.data() : nullptr, input.data(),
+          mask & 2 ? bitmap.data() : nullptr, nullptr, n, literal, -2, mask,
+          output.data(), missing.data(), logical.data());
+
+      size_t expected = 0;
+      for (size_t i = 0; i < n; ++i) {
+        const bool bit = i == 63 || i == 64;
+        if (input[i] > literal || ((mask & 1) && bit)) continue;
+        EXPECT_EQ(logical[expected], i);
+        EXPECT_EQ(missing[expected], (mask & 2) && bit);
+        if (!missing[expected])
+          EXPECT_EQ(output[expected], input[i] * -2 + mask);
+        ++expected;
+      }
+      EXPECT_EQ(count, expected);
+    }
+  }
+}
+
 TEST(JitTest, ProjectionMasksPhysicalNullsAndUnselectedOverflow) {
   auto kernel = JitInt64Kernels::CompileProjectionChecked();
   if (!kernel) {
@@ -186,6 +262,111 @@ TEST(JitTest, BatchSelectionBranchesAndRebindsFrames) {
   Frame empty{1, 0, 0};
   compiled.Run(&empty, calls);
   EXPECT_EQ(empty.seen, 128U);
+}
+
+TEST(JitTest, FilterProjectCommitsOrFallsBackIndependentlyPerBatch) {
+  using K = JitBatchKernel;
+  using Event = std::pair<K::Callback, uint32_t>;
+  struct Batch {
+    int32_t pair;
+    int32_t select;
+    bool empty{}, empty_after{};
+  };
+  struct Frame {
+    std::span<const Batch> remaining;
+    std::vector<Event> events;
+    bool empty{};
+  };
+  K::Calls calls{};
+  calls[K::kBegin] = [](void* p, uint32_t) noexcept {
+    return static_cast<Frame*>(p)->remaining.empty() ? 0 : 1;
+  };
+  calls[K::kPull] = [](void* p, uint32_t) noexcept {
+    auto& f = *static_cast<Frame*>(p);
+    f.empty = f.remaining.front().empty;
+    return 1;
+  };
+  calls[K::kNonEmpty] = [](void* p, uint32_t) noexcept {
+    return static_cast<Frame*>(p)->empty ? 0 : 1;
+  };
+  calls[K::kTryPair] = [](void* p, uint32_t slot) noexcept {
+    auto& f = *static_cast<Frame*>(p);
+    f.events.emplace_back(K::kTryPair, slot);
+    const auto& batch = f.remaining.front();
+    if (!batch.pair) f.empty = batch.empty_after;
+    return batch.pair;
+  };
+  calls[K::kSelect] = [](void* p, uint32_t slot) noexcept {
+    auto& f = *static_cast<Frame*>(p);
+    f.events.emplace_back(K::kSelect, slot);
+    const auto& batch = f.remaining.front();
+    if (!batch.select) f.empty = batch.empty_after;
+    return batch.select;
+  };
+  calls[K::kTransform] = [](void* p, uint32_t slot) noexcept {
+    static_cast<Frame*>(p)->events.emplace_back(K::kTransform, slot);
+    return 1;
+  };
+  calls[K::kPublish] = [](void* p, uint32_t dense) noexcept {
+    static_cast<Frame*>(p)->events.emplace_back(K::kPublish, dense);
+    return 1;
+  };
+  calls[K::kYield] = [](void* p, uint32_t) noexcept {
+    auto& f = *static_cast<Frame*>(p);
+    f.remaining = f.remaining.subspan(1);
+    return 0;
+  };
+  const std::array inputs{K::Input::kPassThrough, K::Input::kFilterProject,
+                          K::Input::kDense, K::Input::kDense};
+  const K kernel(inputs, true, true);
+  const std::array batches{Batch{0, -1},
+                           Batch{1, 1},
+                           Batch{1, 0},
+                           Batch{-1, -1, true},
+                           Batch{0, -1, false, true},
+                           Batch{1, 0, false, true},
+                           Batch{-1, -1},
+                           Batch{0, 0}};
+  Frame frame{batches, {}};
+  frame.events.reserve(batches.size() * 6);
+
+  kernel.Run(&frame, calls);
+
+  EXPECT_EQ(kernel.Native(), JitInt64Kernels::Available());
+  const Event pair{K::kTryPair, 1}, select{K::kSelect, 1},
+      filter{K::kTransform, 1}, project{K::kTransform, 2},
+      next{K::kTransform, 3}, publish{K::kPublish, 1};
+  const std::vector<Event> expected{
+      pair,    next,    publish,  // Both slots committed.
+      pair,    select,  filter,  project, next,    publish,
+      pair,    select,  project, next,    publish,  // Filter handled.
+      publish,                                      // Empty input.
+      pair,    publish,                             // Empty fused result.
+      pair,    select,  publish,                    // Empty fallback selection.
+      pair};  // Error stops before publication.
+  EXPECT_EQ(frame.events, expected);
+  EXPECT_EQ(frame.remaining.size(), 2U);
+
+  // Only the second marker has a valid partner. The others must behave
+  // as ordinary filters even if a later pair falls back.
+  using I = K::Input;
+  const std::array malformed{I::kFilterProject, I::kFilterProject,
+                             I::kSelection,     I::kFilterProject,
+                             I::kPassThrough,   I::kFilterProject};
+  const K overlapping(malformed, true, true);
+  const std::array attempts{Batch{0, 0}, Batch{1, 0}};
+  Frame retry{attempts, {}};
+  retry.events.reserve(12);
+
+  overlapping.Run(&retry, calls);
+
+  EXPECT_EQ(overlapping.Native(), JitInt64Kernels::Available());
+  const Event first{K::kSelect, 0}, second{K::kSelect, 2},
+      before_pass{K::kSelect, 3}, last{K::kSelect, 5};
+  const std::vector<Event> valid_only{
+      first, pair,   before_pass, last,        publish, first,
+      pair,  select, second,      before_pass, last,    publish};
+  EXPECT_EQ(retry.events, valid_only);
 }
 
 TEST(JitTest, BatchLoopYieldsAfterEmptyPublicationAndAbortsOnError) {

@@ -448,6 +448,8 @@ class SpillableStoreSource final : public PipelineSource {
   std::string label_;
 };
 
+class ProjectOp;
+
 // Reuses tinylamb's battle-tested SIMD/JIT/Bytecode/CSE Selection evaluator on
 // a pull-pushed per-chunk adapter without buffering across chunks.
 class FilterOp final : public PipelineOperator {
@@ -474,6 +476,17 @@ class FilterOp final : public PipelineOperator {
   [[nodiscard]] size_t DirectJitBatches() const {
     return compiled_->direct_batches.load(std::memory_order_relaxed);
   }
+
+  [[nodiscard]] size_t FusedJitBatches() const {
+    return compiled_->fused_batches.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] bool CanFuse(const ProjectOp& project) const;
+  // False leaves both chunks and row observations untouched for ordinary
+  // replay.
+  [[nodiscard]] StatusOr<bool> TrySelectProject(PipelineContext* ctx,
+                                                const DataChunk& input,
+                                                ProjectOp& project,
+                                                DataChunk* output);
 
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
@@ -519,7 +532,7 @@ class FilterOp final : public PipelineOperator {
     mutable std::atomic<size_t> eligible_rows{};
     std::optional<Estimate> estimate;
     mutable std::atomic<uint64_t> input_rows{}, output_rows{};
-    mutable std::atomic<size_t> direct_batches{};
+    mutable std::atomic<size_t> direct_batches{}, fused_batches{};
     mutable std::atomic<bool> input_drained{};
     size_t threshold{};
     int64_t literal{};
@@ -547,7 +560,7 @@ class FilterOp final : public PipelineOperator {
     bool attempted{};
     std::optional<JitInt64Kernels> code;
   };
-  Kernel dense_, nullable_;
+  Kernel dense_, nullable_, fused_;
   bool EvalUnselected(PipelineContext* ctx, const DataChunk& input, bool* empty,
                       bool* all_pass);
   bool BuildSelectedColumnViews(const DataChunk& chunk,
@@ -611,6 +624,7 @@ class ProjectOp final : public PipelineOperator {
       const override;
 
  private:
+  friend class FilterOp;
   struct SharedCompiledProject {
     bool is_direct{false};
     bool has_query{false};
@@ -623,6 +637,7 @@ class ProjectOp final : public PipelineOperator {
       size_t output, input;
       int64_t factor, offset;
     };
+    std::optional<LambOrigin> filter_origin;
     std::vector<ProjectionKernel> projections;
     std::optional<JitInt64Kernels> checked;
     std::vector<std::pair<size_t, size_t>> transfers;

@@ -126,6 +126,13 @@ struct LambFilterStage {
       const Expression& predicate, const Schema& input);
 };
 
+// An operation is identified within its lexical region, even when the
+// surrounding flat instruction array is relocated during composition.
+struct LambOrigin {
+  size_t region{}, operation{};
+  auto operator<=>(const LambOrigin&) const = default;
+};
+
 struct LambProjectionStage {
   // Parameter values belong to the execution frame, never the shared stage.
   struct Coefficients {
@@ -138,6 +145,8 @@ struct LambProjectionStage {
     bool operator==(const Item&) const = default;
   };
   std::vector<Item> items;
+  // A fusion candidate, identified before lowering can absorb a predicate.
+  std::optional<LambOrigin> filter_origin{};
   static std::optional<Item> Match(size_t output, const Expression& expression,
                                    const Schema& schema,
                                    Coefficients* bound = nullptr);
@@ -240,13 +249,6 @@ struct HighRegion {
   bool cacheable{};
   Status error{Status::kSuccess};
 };
-// An operation is identified within its lexical region, even when the
-// surrounding flat instruction array is relocated during composition.
-struct LambOrigin {
-  size_t region{}, operation{};
-  auto operator<=>(const LambOrigin&) const = default;
-};
-
 struct LambCardinality {
   enum class Basis : uint8_t { kUnknown, kStatistics, kDerived, kExact };
   Basis basis{Basis::kUnknown};

@@ -804,6 +804,13 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         if (n.op != HighOp::kMap || !n.projection.empty() || !map ||
             map->items.empty())
           return invalid("invalid projection stage");
+        if (map->filter_origin) {
+          const auto& src = code[n.inputs.front().producer];
+          if (!src.FilterStage() || src.origin != *map->filter_origin ||
+              n.columns.size() != 1 || n.shared_cte || src.shared_cte ||
+              !src.regions.empty() || !n.regions.empty())
+            return invalid("invalid selection for projection");
+        }
         size_t next = 0;
         for (const auto& item : map->items) {
           if (!reads(item.input) || item.output < next ||
@@ -1107,8 +1114,16 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
           stage->items.push_back(*item);
         }
       }
-      if (stage)
+      if (stage) {
+        const size_t src = node.inputs.front().producer;
+        const auto& filter = nodes_[src];
+        if (node.columns.size() == 1 && !node.shared_cte &&
+            !filter.shared_cte && edit.Users(src).size() == 1 &&
+            filter.FilterStage() && filter.regions.empty() &&
+            node.regions.empty())
+          stage->filter_origin = filter.origin;
         node.attrs = LambStage{node.inputs.front().Rows(), std::move(stage)};
+      }
     }
     if (node.op == HighOp::kFilter && !node.predicate_enforced &&
         node.inputs.size() == 1) {
@@ -1967,6 +1982,11 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
       for (auto& t : local->transitions) t.state.producer += region.begin;
       n.Stage()->attrs = std::move(local);
     }
+    if (auto map = n.ProjectionStage(); map && map->filter_origin) {
+      auto local = std::make_shared<LambProjectionStage>(*map);
+      local->filter_origin->region += region_base;
+      n.Stage()->attrs = std::move(local);
+    }
     if (auto* feedback = std::get_if<LambFeedback>(&n.attrs))
       feedback->loop += region.begin;
     for (auto& call : n.regions) {
@@ -2034,6 +2054,8 @@ std::string HighProgram::Explain() const {
       out << " ready=%" << ready->producer << "." << ready->result << " done=%"
           << done->producer << "." << done->result;
     }
+    if (auto map = n.ProjectionStage(); map && map->filter_origin)
+      out << " select_project=%" << n.inputs.front().producer << ".1";
     if (auto map = n.ProjectionStage())
       for (const auto& item : map->items)
         out << " project_i64=%" << i << "." << item.output + 1

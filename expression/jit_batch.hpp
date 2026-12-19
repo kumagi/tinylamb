@@ -14,7 +14,12 @@ namespace tinylamb {
 // active frame cross the native ABI. Neither is part of the compiled code.
 class JitBatchKernel {
  public:
-  enum class Input : uint8_t { kPassThrough, kDense, kSelection };
+  enum class Input : uint8_t {
+    kPassThrough,
+    kDense,
+    kSelection,
+    kFilterProject
+  };
   enum Callback : uint8_t {
     kBegin,
     kPull,
@@ -23,6 +28,8 @@ class JitBatchKernel {
     kTransform,
     kPublish,
     kYield,
+    // Zero commits the pair. Positive resumes at the original filter.
+    kTryPair,
     kCount
   };
   using Call = int32_t (*)(void*, uint32_t) noexcept;

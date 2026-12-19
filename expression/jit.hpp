@@ -100,6 +100,18 @@ class JitInt64Kernels {
   // module.
   static std::optional<JitInt64Kernels> CompileSelection(BinaryOperation op,
                                                          bool nullable);
+  static std::optional<JitInt64Kernels> CompileSelectionProjection(
+      BinaryOperation op);
+  // Inputs may alias. Callers validate physical indices and provide three
+  // disjoint buffers for count <= UINT32_MAX rows. logical_rows holds input
+  // ordinals before applying selection. On UINT64_MAX (overflow) discard
+  // scratch results and replay the untouched input.
+  [[nodiscard]] uint64_t SelectProjectChecked(
+      const int64_t* predicate, const uint64_t* predicate_nulls,
+      const int64_t* values, const uint64_t* value_nulls,
+      const uint32_t* selection, uint64_t count, int64_t literal,
+      int64_t factor, int64_t offset, int64_t* output, uint8_t* output_nulls,
+      uint32_t* logical_rows) const noexcept;
   [[nodiscard]] std::optional<size_t> Select(
       std::span<const int64_t> input, std::span<const uint64_t> nulls,
       int64_t literal, std::span<uint32_t> indices,

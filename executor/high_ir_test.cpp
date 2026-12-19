@@ -208,6 +208,79 @@ TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
   EXPECT_EQ(ctx.lamb_select_jit_batches.load(), calls);
 }
 
+TEST(HighProgramTest, FusedSelectionProjectsOnlyPassingLogicalRows) {
+  if (JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("pair_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto tx = db->BeginReadOnlyContext();
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  auto source = std::make_shared<ValuesPlan>(
+      schema, std::vector<Row>{Row({Value(1), Value(9)})});
+  Plan selected = std::make_shared<SelectionPlan>(
+      source,
+      BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(0))),
+      source->GetStats());
+  Plan plan = std::make_shared<ProjectionPlan>(
+      selected, std::vector<NamedExpression>{
+                    {"v", BinaryExpressionExp(ColumnValueExp("t.x"),
+                                              BinaryOperation::kMultiply,
+                                              ConstantValueExp(Value(2)))}});
+  std::optional<HighQuery> retained;
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(plan, tx, {}, &retained));
+  ASSERT_TRUE(retained);
+  const auto view = retained->program.Instructions();
+  auto stage = view.back().ProjectionStage();
+  ASSERT_TRUE(stage && stage->filter_origin);
+  HighProgram::Tail broken(view.begin(), view.end());
+  auto invalid = std::make_shared<LambProjectionStage>(*stage);
+  ++invalid->filter_origin->operation;
+  broken.back().Stage()->attrs = invalid;
+  EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
+
+  ASSERT_FALSE(graph.stages.empty());
+  auto& ops = graph.stages.front().operators;
+  ASSERT_EQ(ops.size(), 2U);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  DataChunk scratch;
+  bool exhausted = false;
+  DataChunk warm(schema);
+  for (size_t i = 0; i < 1024; ++i) warm.Append(Row({Value(1), Value(4)}));
+  for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size()) {
+    auto batch = warm;
+    ASSERT_SUCCESS(ApplyOperatorChain(&ctx, ops, &batch, &scratch, &exhausted));
+    ASSERT_EQ(batch.Size(), warm.Size());
+  }
+  auto calls = ctx.lamb_fused_jit_batches.load();
+  DataChunk input(schema);
+  input.Append(Row({Value(-1), Value(INT64_MAX)}));
+  input.Append(Row({Value(2), Value(9)}));
+  input.Append(Row({Value(4), Value()}));
+  input.Append(Row({Value(), Value(INT64_MAX)}));
+  input.SetPositionAt(1, RowPosition{12, 7});
+  input.SetSelection(std::array<uint32_t, 5>{2, 0, 1, 3, 1});
+
+  ASSERT_SUCCESS(ApplyOperatorChain(&ctx, ops, &input, &scratch, &exhausted));
+
+  ASSERT_EQ(input.Size(), 3U);
+  EXPECT_TRUE(input.RowAt(0)[0].IsNull());
+  for (size_t i : {1U, 2U}) {
+    EXPECT_EQ(input.RowAt(i)[0], Value(18));
+    EXPECT_EQ(input.PositionAt(i), RowPosition(12, 7));
+  }
+  if (BytecodeEnabled() && JitInt64Kernels::Available()) ++calls;
+  EXPECT_EQ(ctx.lamb_fused_jit_batches.load(), calls);
+  DataChunk overflow(schema);
+  overflow.Append(Row({Value(1), Value(3)}));
+  overflow.Append(Row({Value(1), Value(INT64_MAX)}));
+  EXPECT_NE(ApplyOperatorChain(&ctx, ops, &overflow, &scratch, &exhausted),
+            Status::kSuccess);
+  EXPECT_EQ(ctx.lamb_fused_jit_batches.load(), calls);
+}
+
 TEST(HighProgramTest, SelectedFilterTracksLogicalRowsAndKeepsPhysicalIds) {
   if (!BytecodeEnabled()) GTEST_SKIP();
   const Schema schema("t", {Column("k", ValueType::kInt64)});

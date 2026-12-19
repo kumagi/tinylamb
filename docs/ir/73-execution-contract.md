@@ -263,11 +263,23 @@ PartitionState は常駐、分割済み、再読み込み中の三状態を持�
 
 ## バッチ制御と式のコード生成
 
-[JitBatchKernel](../../expression/jit_batch.hpp) はステージ内の各演算子について、通過、密な入力、選択ベクトルを受け取れる入力のいずれかを記録する。[CodegenBuilder::EmitBatch](../../expression/jit.cpp) はこの列と入力取得・出力実体化の条件から直接 LLVM IR を生成する。選択処理が完了した演算子だけ変換を省き、空バッチでも公開処理を通す。負の戻り値で直ちに終了する。関数表と実行フレームは呼び出し時に渡す。LLVM を利用できない場合は同じ条件で C++ のループを実行する。
+[JitBatchKernel](../../expression/jit_batch.hpp) はステージ内の各演算子について、通過、密な入力、選択ベクトルを受け取れる入力、直後の射影と融合できる選択のいずれかを記録する。[CodegenBuilder::EmitBatch](../../expression/jit.cpp) はこの列と入力取得・出力実体化の条件から直接 LLVM IR を生成する。選択処理が完了した演算子だけ変換を省き、空バッチでも公開処理を通す。負の戻り値で直ちに終了する。関数表と実行フレームは呼び出し時に渡す。LLVM を利用できない場合は同じ条件で C++ のループを実行する。
 
 ブロッキングステージの初期化、ワーカーの実行と合流、Combine、Finalize、公開は Executor の `StageFrame::Run` が順に実行する。途中で失敗した場合は出力やハッシュ表を公開しない。入力件数だけで確定した結果は同じ公開処理へ渡す。文の実行は期限を確認してハンドラを一度だけ呼び、遅延実行する更新カーソルを先読みしない。これらの制御はコンパイルしない。EXPLAIN ANALYZE の `llvm_stages` と `interpreted_stages` は実行したステージのバッチ制御がネイティブか C++ かを数える。文の効果や個々の式のコンパイル数は含まない。
 
-[LambIR の整数比較と射影](74-lambir.md) では `CodegenBuilder` から LLVM IR を直接生成する。EXPLAIN ANALYZE は整数比較の実行回数を `lamb_select_jit_batches`、整数射影の列別の実行回数を `lamb_project_jit_batches` に記録する。各値はカーネルの呼び出しを数え、制御フローのステージ数とは独立に集計する。射影で桁あふれが起きた場合も呼び出しを数え、未確定の結果を捨てて通常評価に戻る。
+[LambIR の整数比較と射影](74-lambir.md) は `CodegenBuilder` から LLVM IR を直接生成する。隣接する Filter と単一出力の Project が融合候補なら、先頭のスロットを `kFilterProject` として両方のスロットを残す。LLVM と C++ のどちらも、空入力では演算を省き、非空入力ではバッチごとに `kTryPair` の戻り値で実行を分ける。
+
+- 0 なら一時出力を採用済みなので、2 スロットを飛ばす。結果が空なら後続の演算を省き、公開処理へ進む。
+- 正なら入力を変更せず、元の Filter から処理する。個別の選択と射影にはそれぞれの JIT を利用できる。融合中の桁あふれも一時出力を破棄し、この経路でエラーを確定する。
+- 負ならキャンセルなどの失敗を伝え、そのバッチを再試行せず公開前に終了する。
+
+EXPLAIN ANALYZE の各カウンタはバッチ制御の `llvm_stages` と独立に集計する。
+
+| カウンタ | 計数単位 |
+|---|---|
+| `lamb_select_jit_batches` | 単独の整数比較カーネルの完了回数 |
+| `lamb_project_jit_batches` | 単独の整数射影カーネルの列ごとの呼び出し回数。桁あふれで破棄した分も含む |
+| `lamb_fused_jit_batches` | 融合結果を採用したバッチ数。全行を除外した場合も含む。個別の 2 カウンタには重複計上しない |
 
 [LowProbe と LowState](../../expression/state_ir.hpp) はメモリ操作を表す。[命令列の生成](../../expression/state_ir.cpp) は LLVM に依存しない。
 
