@@ -6,6 +6,1108 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Stream Flock results as columnar batches
+
+Relative measurements on strobo, BigBench scale 3, seed 20261123, 8 GiB
+query budget, 12 logical CPUs, one local gRPC worker. Each revision ran
+four times with both client orders, with the first of eight rounds excluded
+per order. The table shows the median of 56 warm samples per query and the sum of query
+medians. Loading, startup and output file writes are outside the timers.
+
+| Scope | Direct ms | Worker ms | Flock ms | Flock vs direct |
+|---|---:|---:|---:|---:|
+| B1 before | 46.76 | 45.82 | 52.64 | +12.58% |
+| B1 after | 46.89 | 43.40 | 44.01 | −6.13% |
+| Five queries before | 133.43 | 133.59 | 141.44 | +6.00% |
+| Five queries after | 134.00 | 130.94 | 132.71 | −0.97% |
+
+The 58,967 B1 rows took 1,639,970 bytes in one response before and
+834,913 bytes in 12 frames after, excluding protocol overhead. In separate
+instrumented runs, output conversion and encoding fell from 6.87 to 2.17 ms.
+Decode work grew from 6.03 to 7.90 ms and overlapped execution. The worker
+timer includes intermediate writes. The median paired gap from worker to
+client fell from 6.82 to 0.54 ms. B1 end-to-end p90 fell from 57.65 to
+49.11 ms. Flock won 48 of 56 pairs after the change. With both processes
+restricted to one logical CPU, B1 still took 79.00 vs 74.26 ms direct.
+
+All 640 main output pairs agreed, allowing for order within B1 revenue ties.
+Worker spill was zero. Peak RSS across the main five-query runs changed from
+84,616 to 81,472 KiB on the client and 229,504 to 229,700 KiB on the worker.
+The measurement sources and logs are in `/mnt/sandbox/bigbench-b1/report`.
+
+## 2026-12-20 — LambIR consumer hints, order, DOP and RPT, TPC-H SF1
+
+This checkpoint compares the previous cardinality build with the first
+LambIR RPT build, before the final safety checks on computed projections.
+It uses the same native LLVM Release runner and SF1 data as the entry below.
+For each thread count, two process pairs ran in opposite order. Each process
+warmed Q1–Q22 once and repeated them three times. Totals sum the per-query
+medians of six warmed `ms - prepare_ms` samples. Ratios are after / before.
+
+| Threads | Before ms | After ms | Geomean | Median | p90 | Wins | Drop best | Peak RSS KiB before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2274.22 | 2272.87 | 1.014 | 1.005 | 1.038 | 10/22 | 1.018 | 1452284 / 1451976 |
+| 8 | 433.29 | 434.99 | 1.004 | 1.010 | 1.130 | 10/22 | 1.018 | 1430260 / 1430568 |
+
+All 352 result pairs including warmups matched in row count, order and values
+with relative and absolute floating tolerance 1e-8. Spill was zero. Scaling
+from 1T to 8T was 5.25× before and 5.23× after. First-round totals including
+preparation averaged 3264.19 → 3325.22 ms at 1T and 1254.86 → 1261.04 ms at
+8T. All four warmed total and geomean metrics passed the 10% gate. Q2 at 1T
+and Q6 at 8T deserve another look on an idle host (1.27× and 1.25×).
+The one-minute load average fell from 18.45 to 12.35 with concurrent
+OOC fuzzing. There is no clear speedup. This checkpoint still uses the
+existing LLVM control JIT. Direct stage code generation requires a separate
+measurement with compiled function invocation counts.
+
+## 2026-12-20 — LambIR cardinality and memory estimates, TPC-H SF1
+
+The baseline was the editor build from the preceding LambIR experiment.
+Both binaries used the same compacted SF1 database, native runner and
+LLVM Release configuration. Each thread count used two pairs of processes
+in opposite order. Each process ran Q1–Q22 once to warm up and then three
+more times. The primary metric sums the per-query medians of six warmed
+`ms - prepare_ms` samples. Ratios are after / before. The p90 is the
+20th of 22 sorted ratios. Drop best omits the largest relative improvement.
+
+| Threads | Before ms | After ms | Geomean | Median | p90 | Wins | Drop best | Peak RSS KiB before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 4678.26 | 4659.05 | 1.008 | 0.999 | 1.120 | 11/22 | 1.017 | 1483004 / 1483044 |
+| 8 | 1085.29 | 874.67 | 0.794 | 0.829 | 0.861 | 22/22 | 0.807 | 1465252 / 1450908 |
+
+All 352 paired results including warmups matched in row count, order and
+values with relative and absolute floating tolerance 1e-8. Spill was zero.
+The first round including preparation averaged 6766.84 → 5245.47 ms at 1T
+and 2675.65 → 2161.82 ms at 8T. The warm 1T comparison reversed direction
+across the two blocks. The 8T totals were 1102.3 → 793.6 and 1082.8 →
+983.1 ms. The one-minute host load average was 57.64 at the start and
+47.97 at the end on 32 logical CPUs. Repeat on an idle host before
+attributing the 8T difference to the patch. The default 10% bench gate
+passed for warmed totals and geometric means against the paired baseline.
+The roadmap runner has no TPC-H lane.
+
+In separate 8T EXPLAIN ANALYZE runs, Q1 estimated five groups and returned
+four. Q6 estimated and returned one row. Q18 returned 57 rows under the
+TopN bound of 100. Grants for Q1, Q6 and Q18 stayed at 2,079,835,296,
+0 and 8,589,934,592 bytes respectively, with no spills. Sizing VARCHAR
+headroom by the aggregate output width had raised Q1's grant to
+2,947,692,064 bytes during development. The final estimate uses input
+width for that reserve.
+
+A small estimated group count had also removed buffer and merge headroom
+in the grouped path. The Q65 stage determinism test failed in 12 of 12
+repetitions. After preserving a 4 MiB request floor for nonempty or
+unknown inputs to stateful grouped operations, all 18 repetitions passed.
+The grant coordinator still enforces the actual budget.
+
+The host was shared with other jobs. Timing differences are observations
+under load. The existing control-flow JIT was in use. This run does not
+measure direct LLVM generation from LambIR. Local artifacts and the
+interleaved runner are in `/mnt/sandbox/lambrows.GBN0hq`.
+
+## 2026-12-19 — LambIR P0a verification baseline, TPC-H SF1
+
+Thunder, Release with LLVM, native `tinylamb_tpcds_compare` on the compacted
+SF1 dataset in `/mnt/sandbox/tpch-sf1-goal/dataset`. The before binary was
+built from the working tree over 24143dcf immediately before splitting the
+HighProgram verifier. Each process ran Q1–Q22 once to warm up and three more
+times with `--profile`. Times sum the per-query medians of `ms - prepare_ms`.
+Ratios use after / before. All 176 paired results matched in row count and
+order with absolute and relative floating tolerance 1e-8. Profiles reported
+zero spill bytes. Logs and binaries are in `/mnt/sandbox/lambir.pBM0tF`.
+
+| Threads | Before ms | P0a ms | Geomean | Median | p90 | Wins | Drop best |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2097.85 | 2056.11 | 0.982 | 0.979 | 1.001 | 19/22 | 0.983 |
+| 8 | 400.00 | 368.84 | 0.915 | 0.934 | 1.022 | 17/22 | 0.929 |
+
+These sequential runs establish a correctness baseline. Machine load varied
+between runs, so the timing differences do not establish a speedup. The
+existing `llvm_stages` metric counts control-flow compilation. Direct LambIR
+stage generation still requires separate instrumentation and measurement.
+
+After integrating the first region-local editor, filter facts and liveness
+passes, the same comparison against the original binary again matched all
+176 paired results. The warmed 1T total was 2130.84 ms (geomean ratio
+1.002, median 0.995, p90 1.025, 13 wins, drop best 1.004). The 8T total was
+399.41 ms (0.986, 1.028, 1.122, 10 wins, drop best 0.998). This variation
+reinforces the need for interleaved trials before attributing a change in
+runtime to a planning change.
+
+The final EXPLAIN spelling was checked in two blocks (before → editor,
+editor → before) at each thread count. Each process warmed up once and ran
+three measured rounds. Totals below sum the 22 medians over six measurements
+per query. All 352 paired results including warmups matched under the same
+tolerance. Spill was zero throughout. The editor build shows no speedup in
+this comparison. The local reproduction script is
+`/mnt/sandbox/lambir.pBM0tF/interleaved.py` (run in its own directory).
+
+| Threads | Before ms | Editor ms | Geomean | Median | p90 | Wins | Drop best | Peak RSS KiB before → editor |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2088.96 | 2101.50 | 1.003 | 1.001 | 1.015 | 10/22 | 1.004 | 1470448 → 1471100 |
+| 8 | 377.27 | 380.71 | 1.010 | 1.010 | 1.108 | 8/22 | 1.017 | 1449116 → 1450808 |
+
+## 2026-12-19 — Dynamic join filters through UNION ALL
+
+The optimizer now considers a selective build against an unordered UNION ALL.
+Lowering maps each eligible output position to the physical keys on all
+branches. A first attempt that only changed lowering regressed SF 3 Q5 from
+364 to 599 ms. The plan filtered by store and missed the selective date
+domain. The final change also costs the filter in both inner join orientations
+and avoids nearly unfiltered builds over a union.
+
+Native Q5 execution excluding prepare, eight threads, one warmup and six
+alternating samples per binary. All final vectors matched. SF 10 decoded
+2,093,092,007 → 699,972,572 bytes with no spill. The separate ADBC run at
+SF 10 still took 484.1 ms against DuckDB's 71.1 ms.
+
+| SF | Before ms | After ms | Ratio |
+|---:|---:|---:|---:|
+| 0.1 | 28.836 | 12.352 | 0.428 |
+| 1 | 171.346 | 45.677 | 0.267 |
+| 3 | 382.920 | 124.564 | 0.325 |
+| 10 | 5937.061 | 473.353 | 0.080 |
+
+Full native suite, four alternating samples after one warmup, eight threads.
+Each ratio uses the medians of execution time excluding prepare. All 198
+final result multisets matched across builds. Q5 accounts for most of the
+gain. The SF 0.1 Q7, Q8 and Q80 outliers measured 0.898, 1.007 and 1.008
+on a separate 30-sample rerun. SF 1 Q1 and Q46 measured 0.989 and 0.979.
+
+| SF | Geomean | Median | p90 | Wins | Without best |
+|---:|---:|---:|---:|---:|---:|
+| 0.1 | 0.9980 | 0.9940 | 1.0984 | 53/99 | 1.0087 |
+| 1 | 0.9820 | 1.0034 | 1.1110 | 47/99 | 0.9968 |
+
+The first four roadmap pairs overlapped the full build and tests. Eight of
+twelve comparisons failed the 10% gate (geomean 1.1112). Row counts and
+digests agreed. Raw logs are in `/mnt/sandbox/ds-inspect.EDOv/unionrf`.
+
+Four more roadmap pairs after CTest still failed three checks. The 1T
+low-cardinality aggregate and window TopK and 8T high-cardinality full
+aggregate measured 1.160, 1.138 and 1.124. The combined gate geomean was
+1.041. Across the six statements, baseline and candidate speedups from 1T
+to 8T were 3.93 and 3.86. Peak 8T RSS was 301 and 303 MiB. Digests and
+row counts matched. A separate interleaved comparison on identical compact
+fixtures (five warmups and 40 samples) measured 1.015, 0.978 and 0.999 for
+these checks. Its 8T low-cardinality aggregate measured 1.426, then 1.017
+over 300 alternating samples. The roadmap gate remains red.
+
+ADBC against DuckDB 2.0.0, eight threads, one warmup, three samples.
+Geomeans use the ratio of per-engine medians for matching answers only.
+
+| SF | Matches | Wins | Geomean | Median |
+|---:|---:|---:|---:|---:|
+| 0.1 | 99 | 50 | 0.993 | 0.956 |
+| 0.3 | 99 | 37 | 1.455 | 1.543 |
+| 1 | 99 | 15 | 2.333 | 2.191 |
+| 3 | 99 | 6 | 3.198 | 2.891 |
+| 10 | 97 | 3 | 5.343 | 5.538 |
+
+SF 10 Q44 and Q78 differed. In a separate diagnostic build, requesting
+at least 2 GiB of preferred memory through the coordinator eliminated
+836 MB and 281 MB of spill on SF 10 Q65 and Q97. Four native samples
+per build including the first execution, excluding prepare, gave medians
+of 3049 → 422 ms and 2654 → 1562 ms. All vectors matched. The diagnostic
+floor is absent from production. The grouped lowering for Q65 estimated
+34,892 input rows and 8,723 groups for the two-key aggregate. Counting
+the same input and groups yielded 5,443,210 rows and 2,311,243 groups.
+EXPLAIN showed 6,245,729 estimated join rows before a selection that
+reapplied the same date bounds and null checks as the join inputs. Q97
+showed the same pattern on both fact tables. See `granttrial` and
+`domaintrace` beside `unionrf`.
+
+## 2026-12-19 — FLOAT64 promotion in batch COALESCE
+
+The compiler emitted the promotion after the conditional jumps but rejected
+mixed input types during batch validation. This prevented all nine grouped
+aggregation stages in Q67 from using compact state. Allowing a validated
+FLOAT64 result and using vector selection for load-only fallbacks reduced
+Q67 conversions from 5,229,106 to 362,514 at SF 1 and from 15,256,783 to
+687,701 at SF 3. SF 3 still copied 2,777,539,200 bytes per execution.
+
+Native execution excluding prepare on CPUs 24–31, eight threads, one warmup
+and six alternating samples. Other workloads ran concurrently. All final
+vectors matched. The SF 1 subset had geomean 0.851, median 1.009, four
+wins in eight and 1.010 excluding Q67. The main gain came from Q67.
+
+| SF | Query | Before ms | After ms | Ratio |
+|---:|---:|---:|---:|---:|
+| 1 | 67 | 1703.209 | 437.168 | 0.257 |
+| 1 | 22 | 281.528 | 289.440 | 1.028 |
+| 1 | 5 | 240.014 | 251.460 | 1.048 |
+| 1 | 38 | 147.860 | 146.347 | 0.990 |
+| 1 | 75 | 393.469 | 373.934 | 0.950 |
+| 1 | 6 | 136.326 | 156.821 | 1.150 |
+| 1 | 14 | 410.384 | 426.897 | 1.040 |
+| 1 | 58 | 155.186 | 137.686 | 0.887 |
+| 3 | 67 | 8172.022 | 1651.718 | 0.202 |
+
+At SF 10 a single native Q67 execution matched all 100 DuckDB rows in
+10.714 s excluding prepare with 400,651,130 spill bytes. With stage JIT
+disabled, a separate 1T check of a grouped SUM over nullable products at
+SF 1 measured 473.56 ms with scalar bytecode and 108.98 ms with vector
+selection. With JIT enabled this check measured about 43 ms for both.
+Artifacts are under `/mnt/sandbox/ds-inspect.EDOv/colagg`.
+
+The 8T DuckDB comparison on CPUs 16–23 matched 99/99 at SF 0.1, 0.3, 1
+and 3. Median-of-three geomean ratios were 1.012, 1.409, 2.225 and 3.184.
+Q67 was still 4.54 times DuckDB at SF 3. Full-suite timings under load
+and on different CPU sets do not isolate changes between builds.
+
+On CPUs 0–7, four alternating timed native executions after warmup of
+all 99 SF 0.1 queries gave candidate/baseline geomean 0.989, median
+0.993, p90 1.172, 54 wins and 0.996 excluding Q67. Final result
+multisets agreed. The three worst ratios (Q27, Q14, Q95) were 1.000,
+0.995 and 1.008 in a 30-sample follow-up. Q67 was 0.452.
+
+In the roadmap session lane (1.2M rows, four alternating pairs, 15
+samples after three warmups), geomean ratios were 1.009 at 1T and
+1.004 at 8T, with no row-count or digest differences. Peak 8T RSS
+was 300.0 vs 297.1 MiB and scaling was 3.79x vs 3.81x.
+The gate failed for 8T groupby_high_card_topk (17.87 vs 20.62 ms).
+A separate replay alternating the same query on identical compacted
+fixtures for 100 samples per binary measured 17.73 vs 18.05 ms
+(1.018, identical results). The original gate remains a failure.
+
+## 2026-12-19 — Lazy CTE publication across independent calls
+
+SF 1 Q14 activated the same two producers three times each. Independent
+sibling calls now reuse a finalized result by producer identity within
+one execution. The enclosing context owns the reservations and spill files.
+
+Native execution excluding prepare, 8 threads on CPUs 8–15, one warmup
+and six alternating samples per binary. Final output vectors matched.
+The four SF 1 ratios had geometric mean 0.773 and median 0.942, with
+two wins. Removing Q14 gives 0.969. The largest gain was concentrated
+in Q14. Other workloads were active during these measurements.
+Logs are in `/mnt/sandbox/ds-inspect.EDOv/public/final{1,3}`.
+
+| SF | Query | Before ms | After ms | Ratio |
+|---:|---:|---:|---:|---:|
+| 1 | 14 | 804.333 | 315.871 | 0.393 |
+| 1 | 23 | 378.160 | 378.270 | 1.000 |
+| 1 | 58 | 141.283 | 124.922 | 0.884 |
+| 1 | 64 | 71.220 | 73.324 | 1.030 |
+| 3 | 14 | 2569.788 | 954.946 | 0.372 |
+
+DuckDB comparison using 8 threads on CPUs 0–7, one warmup and the median
+of three samples per query. All 99 results matched at each scale below.
+The last column sets the ten largest ratios to 1 while retaining all
+99 queries in the geometric mean. This measures how much of the gap
+would remain even after bringing the ten slowest ratios to parity.
+
+| SF | Wins | Geomean | Median | p90 | Excluding best | Top ten at parity |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0.1 | 50 | 1.015 | 0.985 | 4.471 | 1.038 | 0.855 |
+| 0.3 | 38 | 1.441 | 1.392 | 6.058 | 1.478 | 1.166 |
+| 1 | 16 | 2.338 | 2.256 | 6.897 | 2.381 | 1.828 |
+| 3 | 11 | 3.017 | 2.745 | 11.449 | 3.073 | 2.267 |
+
+In a separate SF 1 native profile, all 17 queries with over 100,000
+row conversions took more than twice DuckDB's time in the comparison.
+A diagnostic build sampled one DataChunk::RowAt caller per 2,048 calls
+per thread. Of 6,311 samples, 2,651 came from grouped aggregation
+(2,376 in Q67), 1,018 from DISTINCT, and 876 from hash build.
+Counts describe conversion frequency and do not measure CPU time.
+Q67 ran nine grouping stages over the same 540,754-row input.
+Q22 ran five over 2,340,000 rows. The profiles and per-query data are
+in `public/{signals,rows,duckdb}.csv` under the run directory above.
+
+The roadmap SQL session lane used four alternating pairs, 1.2M rows,
+three warmups and 15 samples. Taking the median per query across runs
+gave 1T and 8T geomean ratios of 0.974 and 0.896. Scaling rose from
+2.67x to 2.90x. Peak 8T RSS went from 311.6 to 320.1 MiB. Row counts
+and digests agreed. The 10% gate failed for 1T sort_window_topk
+(15.83 to 17.97 ms). A separate same-core alternating replay with
+identical compacted fixtures, five warmups and 100 samples each did
+not reproduce it (14.69 to 14.67 ms, identical results every time).
+The original gate remains a failure.
+
+A single SF 10 native check took 9.13 s excluding prepare. The SF 10
+ADBC comparison measured 21.93 s median for Q14 against DuckDB's
+0.256 s, with matching results. These timings have different scopes
+and system load. Earlier SF 10 runs showed unstable DuckDB output on
+Q44 and differing rounding on Q78.
+
+## 2026-12-19 — Worker requests for independent subqueries
+
+An uncorrelated, cacheable subquery now requests workers based on its
+own physical plan. Captured and recursive regions retain the serial
+default. The existing per-stage checks and memory limits still apply.
+
+Native execution excluding prepare, CPUs 0–7, 8T, SF 1, one warmup and
+six alternating repetitions. The final vectors matched for each pair.
+The selected seven queries had a geometric mean ratio of 0.847, median
+0.953, 5/7 wins and 0.970 excluding the largest speedup. This subset
+does not establish an overall gain. Artifacts under
+`/mnt/sandbox/ds-inspect.EDOv/subdop`.
+
+| Query | Before ms | After ms | Ratio |
+|---:|---:|---:|---:|
+| 9 | 328.522 | 124.058 | 0.378 |
+| 6 | 159.010 | 176.249 | 1.108 |
+| 58 | 120.240 | 114.147 | 0.949 |
+| 14 | 1794.617 | 1295.609 | 0.722 |
+| 11 | 187.647 | 183.148 | 0.976 |
+| 23 | 404.107 | 475.258 | 1.176 |
+| 88 | 64.459 | 61.421 | 0.953 |
+
+At SF 3, Q9 went from 1277.010 to 349.857 ms, Q14 from 5430.026 to
+4018.951 ms and Q58 from 610.282 to 487.783 ms. The final row vectors
+matched in each case. The two region tests and all
+six lints passed. All 63 comparisons against DuckDB at 1T, 4T and 4T
+forced spill matched. The embedded 8T run on CPUs 16–23 matched 99/99
+at SF 0.1, 0.3 and 1. Ratios were 0.9504 (52 wins), 1.4662 (38 wins)
+and 2.2060 (17 wins). The non-scale CTest run passed 6,526 tests
+with three skips.
+
+## 2026-12-19 — Semi-reduction cost for rounded probe estimates
+
+The SF 10 Q16 plan estimated zero rows for both derived probes while
+the build estimates were 1,439,749 and 14,401,261. HashBuild stage 1
+took 1025 ms of 1151 ms native execution. A one-row costing floor for
+derived probes with positive input work allowed the existing domain
+filter and runtime fallback to apply.
+
+Native execution medians excluding prepare, 8T on CPUs 8–15, one warmup
+then six alternating samples per binary. The control linked the original
+product_plan.cpp against the same libraries. Every final row vector
+matched. Artifacts are under `/mnt/sandbox/ds-inspect.EDOv/semi2`.
+
+| SF | Query | Before ms | After ms | Before copied bytes | After copied bytes |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 16 | 71.133 | 3.378 | 93,744,632 | 764,760 |
+| 1 | 94 | 40.151 | 3.576 | 46,486,264 | 85,976 |
+| 10 | 16 | 1901.457 | 29.063 | 931,609,944 | 2,728,600 |
+| 10 | 94 | 925.577 | 64.980 | 464,824,608 | 581,600 |
+
+Neither binary spilled on these queries. SF 1 controls Q10, Q35, Q69
+and Q95 had ratios 0.971, 0.996, 1.137 and 0.965. The 28 focused tests
+passed. All 30 DuckDB comparisons including residual EXISTS and NOT
+EXISTS matched at 1T, 4T and 4T with forced spill. The six lints passed.
+
+The embedded run with this change (8T, CPUs 16–23, one warmup and three
+samples) matched 99/99 at SF 0.1 and 0.3. The geometric means were
+1.0261 and 1.4070 with 50 and 37 wins. SF 1 and 3 matched 99/99 with
+ratios 2.2598 and 3.3396 and 17 and 5 wins. SF 10 Q16 took 14.57 ms
+vs DuckDB at 17.67 ms. The full non-scale CTest run had 6,525 passes
+and three skips. On 1.2M-row sql_session, four alternating pairs
+gave geometric mean 0.9611 and median 1.0085. The gate failed 1/12
+conditions (8T scan_filter_agg, 6.7858 to 7.5496 ms). Concurrent host
+load and CPU placement varied. SF 0.1 has yet to stay below parity across runs.
+
+## 2026-12-19 — Parallel replay of spilled shared CTEs
+
+The pre-change embedded run (`restyped-10`, same settings as the next
+section) finished all 99 queries. 97 matched and none of those beat DuckDB.
+The geometric mean over matches only was 6.3126. DuckDB returned different
+answers across Q44 repetitions. Q78 disagreed at the rounding boundary
+(78 / 80, 0.97 vs 0.98). These two queries remain unresolved. Q16, Q14,
+Q67, Q5 and Q39 took 92.0, 89.1, 56.6, 55.3 and 51.2 times DuckDB.
+
+In the native SF 10 profile, all nine downstream group stages in Q67
+used one worker when their shared input spilled. The reader now partitions
+the published segments among workers. In single runs on CPUs 16–23 with
+8 threads the elapsed times including prepare were 90.963 and 41.570 s.
+All 100 rows matched the previous result and DuckDB. Spill increased from
+1,306,534,462 to 2,307,833,422 bytes. Load varied, so the single samples
+do not establish a stable speedup. The 27 SQL comparisons (1T, 4T and
+4T forced spill) matched DuckDB. Artifacts are in
+`/mnt/sandbox/ds-inspect.EDOv/mom`.
+
+The post-change embedded SF 0.1 run (`cteread-0.1`, CPUs 24–31, 8T,
+one warmup and three samples) matched all 99 multisets with 53 wins,
+geometric mean 0.8870 and median 0.9532 relative to DuckDB. This used a
+different CPU set and a shared machine, so it does not isolate the effect
+of CTE replay. The six shared CTE tests passed after the parallel replay
+assertions were extended to spilled inputs.
+
+Four alternating measured repetitions after one warmup (CPUs 16–23,
+8T, native SF 10 Q67, excluding prepare) yielded medians of 83,469.987
+and 34,314.669 ms. All 100 final rows matched. Median spill increased
+from 1,306,532,730 to 2,307,818,542 bytes. The 1.2M-row sql_session
+gate on this build failed 7/12 conditions with geometric mean 1.1632
+and median 1.1385. Failures included all 8T metrics and 1T high-cardinality
+top-k. The full non-scale CTest run had 6,524 passes and three skips.
+
+The earlier 1.2M-row sql_session rerun of resfixed vs restyped passed
+all 12 gates, geometric mean 0.9292 and median 0.9479. The 120K failures
+below still stand. The pre-change ASAN runs finished 257 SQL oracle and
+22 OOC iterations. The separate pre-change OOC sweep timed out at seed
+24550 on a recursive statement.
+
+## 2026-12-19 — Direct floating window aggregates
+
+The window plan now retains DOUBLE through SUM, MIN and MAX on direct
+DOUBLE inputs. Artifacts under `/mnt/sandbox/ds-inspect.EDOv/resid/agg`.
+Testing this change alone at SF 1 (CPUs 16–23, 8 threads, six alternating
+samples after warmup) reduced Q51 from 999.910 to 260.079 ms, conversions
+from 3,720,782 to 640,842 and spill from 36,759,842 bytes to zero.
+Q47 and Q57 changed by factors of 0.994 and 0.991.
+
+A separate control (`bindab`, SF 1, CPUs 24–31) linked the previous window
+plan and pipeline lowering objects against the same current libraries as
+`restyped`. This holds the concurrent JIT changes constant and measures
+the combined effect of type propagation and residual binding. Native
+execution medians in ms exclude prepare. All final rows matched.
+
+| Query | bindbase | restyped | Ratio |
+|---:|---:|---:|---:|
+| 47 | 1998.537 | 535.586 | 0.268 |
+| 51 | 2017.952 | 975.840 | 0.484 |
+| 57 | 996.947 | 237.296 | 0.238 |
+
+The full SF 0.1 native comparison (`abfull`, resold to restyped) includes
+concurrent changes. All 99 final row vectors matched. On CPUs 24–31 the
+geometric mean was 0.9293, median 0.9497, p90 1.3181, 56 wins and 0.9406
+excluding the best. Shared host load varied substantially across runs.
+
+Embedded `restyped.so` vs DuckDB, CPUs 16–23, 8 threads, one warmup and
+three samples per query. Each ratio uses the two medians. The 99-query
+comparison checks multisets with floating-point tolerances.
+
+| SF | Matched | Wins | Tinylamb / DuckDB |
+|---:|---:|---:|---:|
+| 0.1 | 99/99 | 48 | 1.0371 |
+| 0.3 | 99/99 | 35 | 1.5122 |
+| 1 | 99/99 | 13 | 2.4361 |
+| 3 | 99/99 | 6 | 3.3607 |
+
+SF 3 Q14, Q39 and Q5 were 38.0, 29.1 and 23.2 times DuckDB respectively.
+The earlier `concat` SF 10 run matched 97/99 with a 6.7476 geometric mean
+over those matches. Q44 and Q78 differed. Separate native spot checks with
+`restyped` at SF 3 and SF 10 matched DuckDB for Q47, Q51 and Q57. At SF 10
+Q47 spilled 119,338,070 bytes and Q51/Q57 did not spill.
+
+The 120K sql_session gate, four alternating pairs, three warmups, 15
+samples and 1/8 threads on CPUs 24–31 failed. Comparing resfixed to
+restyped yielded geometric mean 1.1609, median 1.0493, p90 1.5012, 2/12
+wins and 1.1841 excluding the best. Failures affected the 8T star join and
+scan and both window metrics. Comparing resold to restyped yielded 1.1272,
+1.0721, 1.5668, 4/12 and 1.1822 respectively. Failures affected high-cardinality
+top-k and low-cardinality grouping at both thread counts, the 1T scan and
+the 8T window. Median peak RSS rose from 108.72 to 109.58 MiB at 1T and
+133.50 to 135.29 MiB at 8T. This does not establish a general speedup.
+
+The 20 additional window checks matched DuckDB at 1T, 4T and forced spill.
+CTest excluding scale passed 6518, skipped three and failed the same two
+nested-checkout lint tests. Strict OOC and performance lints passed on
+the tracked and nonignored source snapshot. The other four checks passed
+in the working tree.
+
+## 2026-12-19 — Typed window outputs and inner join residuals
+
+The SF 1 Q47/Q57 trace showed that both rank operands were described as
+NULL type. The filter compiler declined both expressions. Publishing rank
+types alone allowed compilation, but a dynamically typed AVG column still
+forced tuple builds to spill. The revised plan preserves fixed window types
+and the probe gathers only predicate columns before gathering surviving pairs.
+The buffered window scatters results back to the original row ordinals.
+
+Local artifacts under `/mnt/sandbox/ds-inspect.EDOv/resid`, shared machine,
+dirty tree based on bd7e7e22. Native 8-thread medians in ms exclude prepare,
+one warmup, six alternating repetitions with separate compact fixtures.
+All final row vectors matched. The two binaries also include concurrent
+working-tree changes, including a JIT rebuild. These ratios are indicative.
+
+| SF | Query | resold | resfixed | Ratio |
+|---:|---:|---:|---:|---:|
+| 0.1 | 47 | 156.929 | 36.939 | 0.235 |
+| 0.1 | 57 | 205.303 | 43.395 | 0.211 |
+| 1 | 47 | 1403.264 | 174.817 | 0.125 |
+| 1 | 57 | 715.231 | 105.755 | 0.148 |
+| 1 | 39 | 350.579 | 325.409 | 0.928 |
+| 1 | 51 | 1521.695 | 1569.308 | 1.031 |
+| 1 | 67 | 2405.396 | 2435.610 | 1.013 |
+
+The SF 0.1 native comparison on CPUs 24–31 covered all 99 queries with
+58 wins, geometric mean 0.9514, median 0.9815, p90 1.1803 and 0.9661 after
+dropping the largest win. SF 1 used CPUs 16–23. Before the window ordering
+fixes, a separate comparison on CPUs 16–23 isolated the effect of gathering
+predicate columns first, with both builds publishing window types. Q47
+fell from 256.448 to 189.131 ms, Q57 from 104.471 to 79.487 ms.
+Single-run SF 3 and 10 checks of Q39/47/57 matched DuckDB after fixes.
+Q47 spilled 119,234,893 bytes at SF 10. Q57 had no spill there.
+
+Embedded `resfixed.so`, 8 threads, CPUs 16–23, one warmup and three samples
+per query, ratio of medians. Load varied across runs.
+
+| SF | Matched | Wins | Tinylamb / DuckDB |
+|---:|---:|---:|---:|
+| 0.1 | 99/99 | 49 | 1.0374 |
+| 0.3 | 99/99 | 39 | 1.5017 |
+| 1 | 99/99 | 15 | 2.4673 |
+| 3 | 99/99 | 6 | 3.4874 |
+
+The compact sql_session gate (120K rows, four alternating pairs, three
+warmups, 15 samples, 1/8 threads) had 8/12 wins, geometric mean 0.9575,
+median 0.9642, p90 1.0920 and 0.9826 excluding the best. One failure,
+groupby_low_card_1t, grew from 1.2721 to 1.7473 ms. Median peak RSS in MiB
+went from 109.07 to 109.08 at 1T and 129.78 to 129.69 at 8T.
+
+The first full CTest run caught six regressions from activating the tuple
+window implementation. After correcting floating radix keys, zero-column
+access and output order, all six passed. The rerun excluding scale passed
+6517, skipped three and failed only the two nested checkout lint tests.
+Both strict lints passed against the tracked and nonignored source snapshot.
+Sixteen SQL residual checks matched DuckDB at 1T, 4T and forced spill.
+
+Scratch timings in `fixed/stageprof` on SF 1 put stage 9 of Q47/57 at
+32/15 ms. Q51 spent 796 ms in its second window with 36.8 MB total spill.
+The Q14 and Q58 traces contained repeated uncorrelated calls. A diagnostic
+using matching statement fingerprints across callers cut SF 1 Q14 from
+1523 to 1226 ms but increased Q58 from 119 to 141 ms. This experiment
+stays outside production. Printed expressions can lose literal domains
+and parameter identity.
+
+## 2026-12-19 — Deferred concatenation inputs and rank bounds
+
+The combined build (`concat` vs `rankold`, artifacts under
+`/mnt/sandbox/ds-inspect.EDOv/rank/end-*`) kept the first producer eligible
+for ordinary dispatch. When a later producer opens inside a serialized pull,
+only the reader uses one worker. Producers retain their own budgets and DOP.
+Native medians in ms exclude prepare. Separate compact fixtures, CPUs 24–31,
+8 threads, one warmup then six alternating runs. Final rows matched in
+each pair. High concurrent load limits the precision of small differences.
+
+| SF | Query | Before | After | Ratio |
+|---:|---:|---:|---:|---:|
+| 0.1 | 67 | 770.161 | 691.537 | 0.898 |
+| 0.1 | 70 | 86.575 | 83.437 | 0.964 |
+| 0.1 | 86 | 14.944 | 13.827 | 0.925 |
+| 0.3 | 67 | 3810.247 | 3334.222 | 0.875 |
+| 0.3 | 70 | 206.900 | 172.375 | 0.833 |
+| 0.3 | 86 | 27.469 | 27.005 | 0.983 |
+| 1 | 67 | 10382.204 | 7163.645 | 0.690 |
+| 1 | 70 | 137.621 | 136.671 | 0.993 |
+| 1 | 86 | 65.559 | 68.021 | 1.038 |
+
+Embedded `concat.so` on CPUs 16–23, one warmup, three samples, 8 threads.
+The last column replaces the ten highest ratios with 1 and recomputes the
+geometric mean over all 99 queries. This is a sensitivity calculation.
+
+| SF | Matched | Wins | Tinylamb / DuckDB | Ten slowest ratios set to 1 |
+|---:|---:|---:|---:|---:|
+| 0.1 | 99/99 | 50 | 0.9871 | 0.839 |
+| 0.3 | 99/99 | 38 | 1.5598 | 1.255 |
+| 1 | 99/99 | 12 | 2.3821 | 1.825 |
+| 3 | 99/99 | 7 | 3.5199 | 2.557 |
+
+From SF 0.1 the ratio increased for 84 queries at SF 1 and 92 at SF 3.
+At SF 3 the largest ratios were Q47 (34.3), Q57 (33.1), Q16 (30.2),
+Q14 (28.1) and Q39 (26.3). Concurrent load can
+distort scaling. For example DuckDB Q47 took 162.5 ms at 0.1 and 94.0 ms
+at 1. In the earlier `grant` runs, from SF 1 to 10 the ratio grew for 79
+of 95 common matches (geometric mean 2.596 to 6.020). SF 10 had a memory
+limit error on Q4, a 300 s timeout on Q14, unstable DuckDB output on Q44
+and a Q78 mismatch. No all-query ratio is available for that run.
+
+The 137 PipelineP3b tests passed. Sixteen additional rank comparisons
+matched DuckDB at 1T, 4T and with forced spill. The compact sql_session
+roadmap gate (120K rows, four alternating pairs, three warmups, 15 samples
+at 1/8 threads) had 8/12 wins, geometric mean 0.9066, median 0.9165,
+nearest-rank p90 1.2359 and 0.9562 excluding the best. Two failures in ms
+were groupby_high_card_topk_8t (26.7374 to 33.0457) and sort_window_topk_1t
+(2.9708 to 3.6761). Median peak RSS in MiB went from 109.22 to 109.76 at
+1T and 134.48 to 134.06 at 8T.
+
+CTest excluding scale passed 6513 tests, skipped three and failed two.
+The OOC and performance lint tests scanned a nested checkout under
+`.claude/worktrees/vigorous-ptolemy-8359c3`. Both strict checks passed on
+the snapshot of tracked and nonignored source files. The four other
+repository checks passed directly.
+
+At SF 1 the two join stages feeding the second shared CTE in Q47 and Q57
+both use hash equality on text dimensions followed by a filter comparing
+row numbers with an offset (`jointrace/prof`). The earlier stage profiles
+reported 251,705,576 and 118,967,760 copied bytes across each entire query
+respectively. Measuring bytes saved by evaluating the residual before
+gathering payloads would require a separate experiment.
+
+## 2026-12-19 — Rank bounds with ties
+
+Shared host, dirty tree based on bd7e7e22, artifacts under
+`/mnt/sandbox/ds-inspect.EDOv/rank`. The first rank build (`ranknew.so`,
+before the computed-key cleanup and deferred-input scheduling change)
+used 8 threads on CPUs 16–23 with one warmup and three samples per query.
+The embedded harness compared duplicate-sensitive multisets with float
+tolerances. These whole-suite snapshots had substantial concurrent load.
+
+| SF | Matched | Tinylamb wins | Tinylamb / DuckDB |
+|---:|---:|---:|---:|
+| 0.1 | 99/99 | 48 | 1.0325 |
+| 0.3 | 99/99 | 35 | 1.4304 |
+| 1 | 99/99 | 25 | 2.0832 |
+
+The earlier sub-1 result at SF 0.1 did not reproduce here. Q67 returned
+the same 100 rows as DuckDB at SF 3 and 10 in native spot checks. SF 10
+still spilled 1,306,537,532 bytes. The native SF 1 comparison on CPUs 24–31
+(one warmup, six alternating samples excluding prepare) matched all final
+rows on Q67/51/47/57/70/86. Q67 converted 5.29M vs 6.22M rows but slowed
+from 13.24 s to 18.05 s. Reversing the order on CPUs 16–23 after sharing
+computed window keys gave 896 to 1095 ms at SF 0.1, 4093 to 4384 ms at
+SF 0.3 and 11227 to 14501 ms at SF 1. A timed diagnostic showed the downstream TopN dropping from 1325
+to 4 ms at SF 1. The window stage includes the cost of opening deferred
+aggregate inputs inside a serialized pull. This motivated testing how the
+workers are allocated during that pull.
+
+An isolated control kept the input reader serial while allowing deferred
+producers to run in parallel. On CPUs 8–15, SF 1 Q67 fell from 14997 to
+11576 ms in six alternating samples after warmup, with identical final rows.
+The window stage including its nested producers took 12482 vs 11098 ms,
+and the downstream TopN took 1893 vs 9 ms. The production change limits
+the reader only when a later concatenation input opens a deferred stage.
+
+The compact sql_session roadmap gate (120K rows, four alternating pairs,
+three warmups and 15 samples at 1/8 threads) averaged 0.9257 geometrically,
+median 0.9399. One of 12 metrics failed. Single-thread sort_window_topk
+measured 1.8000 ms vs the 1.7970 ms threshold. The 16 rank comparisons at
+1T, 4T and forced spill all matched DuckDB after sharing key evaluation.
+
+## 2026-12-19 — Scan projection with RPT filter publication
+
+Artifacts under `/mnt/sandbox/ds-inspect.EDOv/rpt`. Shared, heavily loaded
+host. The scan now composes restrictions on its output slots before binding
+each RPT target. SF 1 Q6 switched four HighIR edges from projection to producer
+(2/13, 2/18, 2/28, 3/23). The previous execution reported 590,482,820
+decoded bytes. The projected execution omitted that counter. Both had
+272,843 row conversions and zero spill.
+
+Native 8-thread `rptold` vs `rptnew`, separate compact SF 1 fixtures,
+one warmup, six alternating measured executions excluding prepare. Q6 fell
+from 1962 to 551 ms on CPUs 24–31 and 434 to 240 ms reversing order on
+CPUs 0–7. Q48 rose 386 to 455 and 260 to 302 ms. Q48/85/91 EXPLAIN output
+matched apart from planning time. All 14 final results in `paired2` matched
+between binaries. Geomean 0.968, median 1.045, 5/14 wins, 1.065 excluding
+the best. SF 3 and 10 checks of Q6/48/85/91 matched DuckDB. An isolated
+experiment projecting only outgoing transfer keys (`keys`) averaged
+1.024 across 11 queries and was discarded.
+
+Embedded `rptnew.so` vs DuckDB, CPUs 16–23 (8–15 at SF 3), 8 threads, one warmup and
+three measured runs using the duplicate-sensitive comparator. Different
+CPU sets and concurrent work prevent a controlled comparison with earlier
+full-suite runs.
+
+| SF | Matched | Tinylamb wins | Tinylamb / DuckDB |
+|---:|---:|---:|---:|
+| 0.1 | 99/99 | 53 | 0.9675 |
+| 0.3 | 99/99 | 35 | 1.4242 |
+| 1 | 99/99 | 11 | 2.3990 |
+| 3 | 99/99 | 9 | 3.1852 |
+
+The compact sql_session roadmap gate at 120K rows (four alternating pairs,
+1/8 threads, three warmups, 15 repeats) failed 4/12 metrics, geometric
+mean 1.0777 and median 1.0743. Failures were full high-cardinality grouping
+and scan/filter/aggregate at 8T, high-cardinality top-k and star join at 1T.
+The previous beforeprobe vs vcompare 1.2M repeat failed five 8T metrics
+with geometric mean 1.1383. Neither gate establishes a general speedup.
+
+Scratch stage timers (`../stages/prof`) showed the two joins feeding the
+second shared CTE in Q47/57 took 3393/1465 ms, against 520/97 ms for
+their window stages combined. The single-worker window took 3450 ms in
+Q51 and 6643 ms in Q67. These are single-run diagnostic timings.
+
+The earlier `wide-10` run finished with 97/99 matches (6.6013 over the
+matches only). Besides Q44, Q78 differed on two ROUND results. The
+binary64 values for 78/80 and 71/40 lie just below 0.975 and 1.775.
+Exact rounding of the represented values gave 0.97 and 1.77. DuckDB
+returned 0.98 and 1.78. No change to the oracle or FLOAT64 rounding.
+
+## 2026-12-19 — Set operation key probes and vectorized membership predicates
+
+Shared host, dirty tree based on bd7e7e22. Artifacts under
+`/mnt/sandbox/ds-inspect.EDOv`. The embedded comparison used `vcompare.so`,
+DuckDB 2.0.0, 8 threads, CPUs 8–15, one warmup and three measured runs.
+Ratios use the geometric mean of per-query median times. The harness compares
+duplicate-sensitive multisets with float tolerances and ignores output order.
+
+| SF | Matched | Tinylamb wins | Tinylamb / DuckDB |
+|---:|---:|---:|---:|
+| 0.1 | 99/99 | 54 | 0.9453 |
+| 0.3 | 99/99 | 42 | 1.3642 |
+| 1 | 99/99 | 16 | 2.4172 |
+| 3 | 99/99 | 9 | 3.2391 |
+
+At SF 0.1 the sum of medians still favored DuckDB (6.98 vs 4.07 seconds).
+At SF 0.3 even bringing the ten worst ratios down to parity would leave
+1.085×. Host load was high throughout. Treat these as exploratory results.
+
+At SF 1 the nine queries containing ROLLUP averaged 5.76× geometrically.
+The twelve remaining queries with OVER averaged 2.94× and the other 78
+averaged 2.12×. Matching the ten slowest ratios would still leave 1.823×.
+Q67 alone took 8.58 s vs 0.27 s, out of 46.04 s vs 8.11 s summed medians.
+
+An isolated SF 1 Q6 experiment (`scalar/paired`, excluded from the table)
+bound an already cached scalar in subsequent filter batches. Conversions
+dropped from 272,843 to 1,080 but both plans decoded 590,482,820 bytes.
+Median native execution fell from 954 to 782 ms. Substituting the known
+scalar in the input SQL for diagnosis (`cost/check6`) allowed an earlier
+filter and took 55 vs 675 ms. Both experiments reproduced the same rows
+on this fixture. Neither substitution ships in the engine.
+
+Native SF 1 pairs used separate compact fixtures, 8 threads, one warmup
+and six alternating measurements excluding prepare. Final rows matched.
+
+* Probing integer/date keys before copying rows (`probe/paired`) cut Q14
+  from 4539 to 3963 ms and conversions from 9.28M to 0.48M. Q38 and Q87
+  changed by factors of 0.970 and 1.312. A second run with both changes on
+  different cores gave 0.679, 1.036 and 0.856 for Q14, Q38 and Q87.
+  SF 3 and 10 spot checks matched DuckDB on all three. SF 10 Q14 still
+  converted 80.38M rows and spilled 477,424,611 bytes.
+* Batch IN and string comparison (`vset/comparison`) cut Q48 from 519 to
+  142 ms and Q85 from 1076 to 455 ms. Across Q6/7/13/19/26/48/52/85 the
+  ratio was 0.792 geometric mean, 1.015 median, 4/8 wins, 0.922 excluding
+  the best. Q19 slowed by 19% and by 17% on the combined rerun.
+* The compact sql_session roadmap gate at 120K rows (four alternating
+  pairs, 1/8 threads, three warmups, 15 repeats) failed on high-cardinality
+  full grouping at both thread counts and top-k grouping at 1 thread.
+  Across 12 metrics the geometric mean was 1.0121 and median 1.0217.
+
+## 2026-12-19 — Parallel hash probes with stable VARCHAR collation
+
+The in-memory byte index can be probed in parallel when its unpromoted
+string keys come from uncollated stored columns through slot-preserving
+operators. The old guard serialized BigBench B2's probe even with a stage
+budget of 12 workers. EXPLAIN ANALYZE now folds worker-local counters on
+render. Both plans reported 261,130 probe rows, 5,508,732 join matches,
+five result rows and no spill. The probe scan used two workers after the
+change. CPU sampling suggested that the serial probe was sensitive
+to clock frequency. A dedicated request thread alone did not close the gap.
+
+Relative comparison on strobo, BigBench scale 3, seed 20261123, 8 GiB query
+budget. One local gRPC worker, identical source copies and 12 logical CPUs.
+Each revision ran twice in both client orders, excluding round zero of
+each eight-round run. Each query contributes its median of 28 warm runs.
+The 320 direct/Flock output pairs matched including ties on B1. Results
+also matched across revisions. Setup and output file writes are excluded.
+
+| Scope | Direct ms | Worker ms | Flock ms | Worker vs direct |
+|---|---:|---:|---:|---:|
+| B2 before | 146.29 | 223.02 | 223.57 | +52.45% |
+| B2 after | 67.00 | 67.43 | 67.76 | +0.63% |
+| Five queries before | 242.69 | 322.18 | 330.98 | +32.75% |
+| Five queries after | 133.56 | 132.56 | 140.59 | −0.75% |
+
+Independent affinity checks gave B2 worker medians of 105.31, 66.80 and
+68.05 ms on 1, 6 and 12 logical CPUs. B1 still returns 58,967 rows and
+accounts for most of the remaining end-to-end gap. Results and measurement
+sources are under `/mnt/sandbox/bigbench-b2/report`.
+
+## 2026-12-19 — Flock SELECT validation during SQL preparation
+
+Repeated the SF3 experiment below on strobo with the same converted
+snapshot, 12 logical CPUs and 8 GiB query budget. A separate instrumented
+run measured 9.99 ms median in the worker's redundant GoogleSQL parse
+across 154 warm requests (220 ms summed query medians). The worker now
+requires SELECT during SqlEngine preparation and compiled plan replay.
+This removes the extra frontend call even when the parse cache is empty.
+
+| Warm sum of 22 medians | Direct | Worker internal | Flock end to end | Flock/direct |
+|---|---:|---:|---:|---:|
+| Before | 4710.14 ms | 5087.66 ms | 5101.87 ms | 1.0832x |
+| After | 4723.16 ms | 4791.49 ms | 4804.95 ms | 1.0173x |
+
+Both orders contributed seven warm rounds each. The 352 ordered typed
+results including cold rounds matched byte for byte across modes and
+revisions. Workers reported no spills. After the change the per-query
+Flock/direct ratios had geometric mean 1.0124, median 1.0143, p90 1.0561
+and geometric mean 1.0153 excluding the best ratio. Flock won 7/22.
+Q18 and Q21 still took 47 and 23 ms longer end to end. Snapshot setup
+(440 ms for Flock) and S3 restore are excluded. Measurements and probes
+are under `/mnt/sandbox/flock-max.7Tc7/worker`.
+
+## 2026-12-19 — Single-worker Flock at TPC-H SF3 on strobo
+
+The largest identified TPC-H image on the local S3 service was
+`s3://tinylamb-flock-sf1/v5-tpch-sf3/rank-0.tar`. Its eight full tables
+include 17,996,609 lineitem and 4,500,000 orders rows. The current decoder
+reported corrupt native PAX numerics. Exported the full tables with the
+52092896 TLCS reader, excluded the three redundant shards and reimported
+with tinylamb_import. All eight table exports matched byte for byte after
+conversion. No source objects were modified.
+
+Same 12 CPU host, 8 GiB query budget, engine libraries and separate gRPC
+worker as the SF1 run. Both execution orders used private copies of one
+converted image on tmpfs. Each query contributed the median of 14 warm
+observations across both orders. The totals exclude S3 restore, conversion
+and setup. All 352 ordered typed outputs including first runs matched.
+
+| Direct | Flock | Flock/direct | Worker total | Outside worker |
+|---:|---:|---:|---:|---:|
+| 4710.14 ms | 5101.87 ms | 1.083 | 5087.66 ms | 12.68 ms |
+
+Direct-first and worker-first ratios were 1.082 and 1.081 respectively.
+Setup took 5.37 ms direct and 441.10 ms for PrepareCluster. No peer
+traffic or spill was recorded. Q18 (+59.2 ms) and Q21 (+48.5 ms) had
+the largest differences. The worker and outside-worker medians are
+computed independently.
+
+## 2026-12-19 — One Flock worker and direct execution on strobo
+
+Both clients independently fetched the same DBGEN DOUBLE TLCS archive from
+strobo's local S3 endpoint and extracted it on tmpfs. The worker ran in a
+separate process over loopback gRPC, with 12 CPUs available and an 8 GiB query
+budget. Both arms used the same frozen Release engine libraries. The SQL
+timer included planning, materialization and commit, plus dispatch and result
+decoding for Flock. It excluded download, extraction and cluster setup.
+
+| Scale and version | Direct | Flock | Flock/direct | Worker setup | Outside worker |
+|---|---:|---:|---:|---:|---:|
+| SF1 before | 822.43 ms | 838.32 ms | 1.019 | 88.232 s | 28.30 ms |
+| SF1 after | 821.92 ms | 835.10 ms | 1.016 | 0.308 s | 10.33 ms |
+| SF0.01 before | 47.42 ms | 57.76 ms | 1.218 | 0.964 s | 7.43 ms |
+| SF0.01 after | 47.93 ms | 54.92 ms | 1.146 | 0.024 s | 3.91 ms |
+
+Each total sums 22 per-query medians. The baseline used seven warm rounds.
+The revised build used seven in each execution order, with a separate cold
+round per pair. All ordered rows, types and values matched exactly. Outside
+worker sums medians of client elapsed minus worker total_us. It includes
+client work and transport. SF1 Flock/direct was 1.012 and 1.021 in the two
+orders. The change to the warm suite total is small compared with run
+variation. The clearest wins were setup and result transfer. Q16 (18,331 rows)
+went from 68.15 to 49.78 ms, against 46.05 ms direct after the change.
+
+The revised SF1 setup plus first pass took 2.518–2.543 s vs 2.430–2.431 s
+direct. A separate single `AttachDatabases` trial using the private restored
+copy took 234 ms to attach, then 832.21 ms warm vs 792.64 ms direct. The
+worker process was already listening in all trials. These are same-host
+comparisons, not multi-worker scaling results.
+
+## 2026-12-19 — Flock query-block distribution on strobo
+
+Relative single-host measurements on an i7-8700 (12 hardware threads), Release,
+2 loopback workers, local versitygw, TLCS snapshots with the cloud DOUBLE
+schema. Both configurations fetched the same S3 object for each scale and
+verified SHA-256. SQL times exclude initial staging. The SF1 GET and extraction
+took 0.38 s for Flock and 0.39 s for single-node execution. Cluster preparation
+still took 89.96 s. The coordinator benchmark capped query RPCs at 30 seconds.
+
+Sum of per-query medians over three passes after one warmup (seconds):
+
+| Queries | Earlier Flock | Current Flock | Current single |
+|---|---:|---:|---:|
+| SF1, 19 previously completed | 56.233 | 1.387 | 0.747 |
+| SF1, all 22 | 3 timeouts | 1.471 | 0.823 |
+| SF0.01, all 22 | 8.570 | 0.580 | 0.048 |
+
+Q4, Q20 and Q22 completed on the full copy at rank 0. Four plans used
+partitioned aggregation, two used partitioned projection, and sixteen used
+one replica. For the 19 common SF1 queries, worker-to-worker bytes dropped
+from 1,962,355,638 in the earlier statistics pass to 2,264,039 per pass.
+All 22 queries matched the current local engine in row order, types and
+values on all four passes at both scales (DOUBLE rtol 1e-8, atol 1e-6).
+Concurrent changes to the local engine mean this historical comparison
+cannot isolate the contribution of a single rule. The result measures
+relative costs on one machine and does not establish multi-host scaling.
+
+## 2026-12-19 — Accumulate set operation counts during consumption
+
+SF1 compacted native runs, CPUs 16–23, eight threads, alternating binaries
+with one warmup and six timed executions excluding prepare. The machine
+was busy with builds, fuzzing and other comparisons. These numbers are
+diagnostic only. The timing binary preceded the final output reservation
+lifetime fix. All three final result sets matched the preceding binary.
+
+| Query | Before ms | After ms | After / before |
+|---|---:|---:|---:|
+| Q14 | 9218.4 | 5788.3 | 0.628 |
+| Q38 | 642.8 | 685.2 | 1.066 |
+| Q87 | 1142.0 | 918.2 | 0.804 |
+
+Q14 spill fell from 365,927,856 bytes to zero. It still performed 9,275,021
+row conversions. Q38 and Q87 reported zero spill in both versions. The
+Q38 slowdown needs an isolated repeat. Single executions of these three
+queries with the updated output reservation lifetime matched DuckDB at
+both SF3 and SF10. SF10 Q14 still converted 168,504,834 rows and reported
+477,424,611 spill bytes.
+
+The updated driver completed all 99 SF0.1 comparisons against DuckDB
+2.0.0 with 51 wins, 99 matching result multisets and a geometric mean
+ratio of 1.00436. This was a concurrent embedded ADBC run on CPUs 16–23,
+eight threads, one warmup and three measured samples. The ratio is too
+close to parity to distinguish from run-to-run variation under load.
+
+The earlier SF10 full run also exposed a Q44 rank mismatch. Item 66772
+has one profit of −759.56. Item 91091 has −1478.58, −980.22 and 180.12.
+The correctly rounded means of those binary64 inputs tie at −759.56.
+DuckDB 2.0.0 returned −759.5600000000001 for the second item, splitting
+rank 8 into ranks 8 and 9. This remains a comparison failure.
+
+## 2026-12-19 — Columnar shared CTEs and grouping-set input reuse
+
+On Thunder, the SF1 compacted native fixture ran on CPUs 16–23 with eight
+threads. The working tree included concurrent changes. Each binary ran one
+warmup and six measured executions in alternating order. All five queries
+returned matching final rows. Times below exclude prepare.
+
+| Query | Before ms | After ms | After / before |
+|---|---:|---:|---:|
+| Q22 | 962.1 | 547.4 | 0.569 |
+| Q67 | 3222.1 | 2514.3 | 0.780 |
+| Q18 | 91.5 | 89.9 | 0.982 |
+| Q27 | 20.0 | 18.6 | 0.933 |
+| Q86 | 19.7 | 20.1 | 1.018 |
+
+For Q22, materialized bytes fell from 1,414 MB to 434 MB, but bytes copied
+increased from 1,414 MB to 1,678 MB because the five grouping branches
+still consume separate slices. Q67 reported 290 MB of spill before and
+zero after. Its materialized bytes fell from 1,170 MB to 184 MB.
+
+The concurrent embedded ADBC comparison against DuckDB 2.0.0 on CPUs
+8–15 used one warmup and three samples per query. The geometric mean
+of per-query median ratios was 1.009 at SF0.1, 1.623 at SF0.3 and 2.636
+at SF1, with 99/99 matches at each scale. These measurements precede
+the change to set operation grouping. At SF1 the nine queries containing
+ROLLUP averaged 8.63× geometrically. The other 90 also need improvement.
+Concurrent workloads limit reproducibility.
+
+## 2026-12-19 — TPC-DS conditional projections, IN cache and scan filters
+
+Thunder, Clang Release LLVM, working tree based on bd7e7e22 with concurrent
+uncommitted work. Paired SF1 diagnostics used the same CPUs (8–15) for both
+binaries, one warmup and six alternating samples per query, median execution
+time excluding prepare. Native compacted fixtures, binary64. All paired
+checks below returned matching final result rows.
+
+| Isolated change | Query | Before ms | After ms |
+|---|---|---:|---:|
+| Vector CASE with load-only arms | Q2 | 295.6 | 65.6 |
+| Vector CASE with load-only arms | Q43 | 91.7 | 11.2 |
+| Vector CASE with load-only arms | Q59 | 499.8 | 71.3 |
+| Resident projection for simple filters without block pruning | Q7 | 104.2 | 11.1 |
+| Same | Q26 | 97.0 | 5.9 |
+| Same | Q27 | 107.7 | 15.9 |
+| Same | Q13 | 36.8 | 38.7 |
+
+An earlier version also retained projected columns for complex residuals.
+It regressed Q13 from 78 to 373 ms and was withdrawn. A nullable scan
+experiment was also withdrawn after a 31-query ratio of 1.001.
+
+The sql_session roadmap lane (120k rows, compacted, 2 warmups, 7 repeats)
+had geometric ratios of 1.03 at 1T and 0.90 at 8T, p90 1.09 and 0.99,
+2/6 and 6/6 wins, drop-best-1 1.02 and 0.92. Peak RSS was 110.3 → 110.0
+and 121.9 → 121.7 MiB. The 12-metric bench_gate passed. This lane does
+not measure TPC-DS performance.
+
+Exploratory TPC-DS results (embedded ADBC on both engines, DuckDB 2.0.0,
+8 threads, one warmup + three repeats, geometric mean of per-query
+median ratios). Baseline driver 38f4f051b6 ran on logical CPUs 0–7.
+Candidate f18a7fb0f0 ran on 8–15. Both executed alongside other work,
+so use the paired diagnostics above for attributing improvements.
+
+| SF | Baseline / DuckDB | Candidate / DuckDB | Candidate matches |
+|---:|---:|---:|---:|
+| 0.1 | 1.287 | 1.176 | 99/99 |
+| 0.3 | 1.881 | 1.727 | 99/99 |
+| 1 | 3.545 | 2.721 | 99/99 |
+
+Q14 at SF1 fell from 19,922 to 4,095 ms. At SF3 the baseline timed out
+after 300 seconds. The materialized membership set had 32,578 keys,
+above the 16,384-row limit for caching full vectors. A subsequent build
+retained just a grant-backed membership index for large integer sets.
+Its single SF3 diagnostic completed in 18,938 ms and matched DuckDB's
+100 rows. At SF10 that diagnostic failed the columnar decode budget.
+The large-set change is outside the three complete runs in this table.
+Local artifacts are under `/mnt/sandbox/ds-inspect.EDOv` (base-*,
+simple-*, case-ab.log, simple-ab.log, large-*.out and compare.md).
+
+The next driver (537e76883d7d) included the large-set index and charged
+transient TLCS blocks to the active scan grant when possible. A trial
+charging transient blocks to spare columnar space had failed at SF10 and
+was removed. At the default budget, individual native runs of Q23, Q64
+and Q77 now matched DuckDB at both SF3 and SF10. Q14 at SF3 returned
+100 matching rows in 24.3 s and at SF10 in 208.6 s. See `grant3.out`, `grant10.out` and
+`verifygrant.log` in the same directory.
+
+The new ADBC run used CPUs 8–15 with concurrent test and build activity.
+Each cell below is the geometric mean of TinyLamb/DuckDB median latencies.
+The SQL text classification assigns ROLLUP first, then OVER, then the rest.
+The groups indicate where to profile and do not isolate operator costs.
+
+| SF | All 99 | ROLLUP (9) | Other windows (12) | Rest (78) | Matches |
+|---:|---:|---:|---:|---:|---:|
+| 0.1 | 1.109 | 3.16 | 0.89 | 1.02 | 99/99 |
+| 0.3 | 1.629 | 4.67 | 1.59 | 1.45 | 99/99 |
+| 1 | 2.708 | 9.16 | 3.35 | 2.28 | 99/99 |
+
+Replacing the ten highest SF1 ratios with 1.0 and keeping the remaining
+89 unchanged gives 1.972. This is a sensitivity calculation from the
+`grant-1/results.jsonl` samples, not a measured speedup.
+
+At SF3 the same grant driver completed 99/99 matches with a geometric
+ratio of 3.992 (ROLLUP 15.68, other windows 4.45, rest 3.35).
+SF1 EXPLAIN ANALYZE recorded five GroupAgg stages fed by repeated
+joins for Q22 and nine for Q67. Q67 spilled 294,871,897 bytes.
+
+### Residual joins and parallel scalar subqueries
+
+On CPUs 8–15, the parallel columnar hash build with candidate-only row
+conversion was compared with the preceding grant build. The SF1 native
+session used one warmup and six alternating runs, subtracting prepare
+time. Across the 99 median pairs, candidate/baseline was 0.975 geometric
+mean, 0.994 median, 1.073 p90, 54 wins and 0.985 after dropping the best
+query. All final rows matched. Q16 fell from 149.1 to 58.9 ms, Q94 from
+71.5 to 24.9 ms. An anti-join extension was withdrawn after mixed results.
+The separate ADBC run on CPUs 0–7 reported 1.186, 1.787 and 3.045 against
+DuckDB at SF0.1, SF0.3 and SF1 with 99/99 matches at each scale.
+These cross-engine ratios include concurrent jobs on the machine.
+
+The 120k-row sql_session lane failed the 10% per-metric gate on the
+8-thread scan without a join (0.192 to 0.225 ms). Four repeats alternating
+the order of the two binaries also failed that metric (0.217 to 0.266 ms).
+The median over all 12 metric ratios in the latter run was 1.004.
+
+Instrumenting SF1 Q14 showed three uncorrelated scalar call sites with
+three or four evaluations per site. After sharing single-value results
+within each parallel stage, Q14 dropped from 4,185 to 3,227 ms in a
+second paired run on CPUs 12–19. Q9, Q6, Q16 and Q47 ratios were 0.998,
+1.029, 1.036 and 0.997. All five final results matched. Local logs are
+`join-full.log`, `join-*/results.jsonl`, `repeat-gate.log` and `once-ab.log`
+in the directory above.
+
+A longer 1.2M-row sql_session cross-check (four pairs, alternating order,
+3 warmups and 21 timed iterations per binary, 1T and 8T) passed the same
+12-metric gate, geometric ratio 0.931 and median ratio 0.921. See
+`largegate/repeat-gate.log`. The 120k-row failure above remains recorded.
+
+Driver cd7b04ca12ca (shared scalar results) returned 99/99 matches at
+SF0.1, SF0.3 and SF1, with geometric ratios 1.085, 1.674 and 2.666 on
+CPUs 8–15. Its native SF10 Q14 diagnostic matched all 100 rows in
+87.6 seconds. A separate SF10 Q4 replay encountered intermittent memory
+errors. Allocation tracing on the scalar update showed an exception
+escaping a noexcept function when the exact SUM accumulator grew beyond
+its inline digits. The JIT path reported a memory error. After charging
+the wide buffer against the active grant and allowing the scalar error
+to reach the pipeline boundary, eight consecutive native Q4 executions
+matched 100 rows each (2.69–6.07 seconds under concurrent load). See
+`trace4.log`, `once10.log` and `wide-q4.out`. These are local diagnostics.
+
+## 2026-12-19 — Correlated NOT EXISTS with a join residual
+
+Thunder, Ryzen 9 9950X3D, Release, working tree based on `bd7e7e22`.
+TPC-H SF1 Q21 used the repository's PERU parameter with correlated
+`EXISTS` and `NOT EXISTS` in place of the two grouped derived tables.
+The old binary hit a 45 s process timeout before returning the first
+result at both thread counts. A stack sample showed a scan under
+`RunSubqueryWithSchema`. The new plan uses semi and anti hash joins with
+supplier inequality residuals. Serial execution now keeps all matching
+build keys' payloads for residual evaluation.
+
+| CPU threads | TinyLamb first (ms) | TinyLamb warm (ms) | Quixote warm (ms) |
+|---:|---:|---:|---:|
+| 1 | 328.5 | 217.3 | 134.1 |
+| 32 | 140.3 | 69.5 | 22.8 |
+
+Warm numbers are medians of five alternating runs through Arrow collection.
+TinyLamb used embedded ADBC and compacted TLCS, Quixote 0.5.1 used SQL
+over Zstd Parquet. Both used the same dbgen data, 24 GiB memory settings
+and no declared primary keys. All 100 ordered rows matched DuckDB 2.0.1.
+A separate 16 MiB query-budget run also matched with 78,336,277 bytes
+spilled in EXPLAIN ANALYZE. Background jobs varied during measurement.
+The timeout supplies no exact speedup. The standard 22-query suite still
+uses the grouped Q21 variant.
+
 ## 2026-12-19 — Intermediate IR & Pipeline Polish (Phases 5–9): TPC-H SF=1 Victory over DuckDB 1.5.5
 
 Measured via `benchmark/comparison/tpch.py` on TPC-H SF=1 (native compacted TLCS fixture vs DuckDB 1.5.5, 22/22 exact row-count and value matches, 0 diffs), pinned to idle CPUs 0–7 (`--threads 8`, 2 warmups, 5 repeats) and CPU 0 (`--threads 1`, 1 warmup, 3 repeats), Release LLVM ORC build (`clang++ 21.1.8`, `b339f19d`).

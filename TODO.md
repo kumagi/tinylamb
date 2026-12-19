@@ -8,24 +8,26 @@
 
 | ID | 状態 | 次の作業 |
 |---|---|---|
-| OOC-6 | 完了 | `627b56b4` で修正・回帰収録・検証完了（証拠台帳参照） |
-| OOC-7 | 完了 | `627b56b4` で修正・回帰収録・検証完了（証拠台帳参照） |
-| OOC-5 | 調査中 | `409.test` は ASan 3/3・Release(`glibc.malloc.check=3`) 10/10・監査バイナリ 3/3 とも非再現 `OK`。原因未特定のため固定条件に従い調査中を維持 |
-| P5.2 | 検証済み（部分） | `UnifiedFormatTracksLifetimeAndComposeRowMapping` 合格；ASan 下での期限切れ参照拒否・課金返却の追加証跡を補完 |
-| P5.3 | 部分実装 | 選択と最終使用を射影まで追跡・不要列幅別コピー量の定量比較を記録 |
-| P5.4 | 検証済み（部分） | `JoinedGatherMapsBothSidesAndKeepsPositions` 等合格；常駐・退避のコピー削減量を定量記録 |
-| P5.5 | 部分実装 | 再帰・集約・副問い合わせの行変換分類と削減実績を表形式で記録 |
-| P6.1 | 要照合 | 状態管理表と実装の差分・NULL/NaN/±0/照合順序の網羅表を補完 |
-| P6.2 | 検証待ち | 並列構築のワーカー別処理行数・直列区間・ピークメモリを計測 |
-| P6.3 | 検証済み（部分） | OOC-6/7・`GroupAggPartialSpillSkewPreservesDistinctCounts` 合格；集合演算・grant 残高の網羅検証を補完 |
-| P7.1 | 検証済み（部分） | `PublicationSeparatesReaderFromConcurrentWriters`・`JoinWaitReachesEnclosingQueryOnce` 合格；EXPLAIN 待機照合を補完 |
-| P7.2 | 検証済み（部分） | `ooc_primitives_test` 64/64 合格；再分割境界のキャンセル・I/O 注入・再分割量照合を補完 |
-| P7.3 | 検証済み（部分） | `SealedGracePairsHaveIndependentResumableOwners` 合格；SQL 強制退避での Grace/Hybrid 並列実績を定量記録 |
-| P7.4 | 未完了 | OOC-6/7 完了、OOC-2/3/4 検証済み；OOC-5 原因特定と 30 分ファズ全所見照合を残す |
-| P7 比較 | 保留 | Quixote 本体リポジトリ・バイナリが環境に不在（`tinylamb-wt-quixote` は TinyLamb 側ワークツリー）。Quixote 配置後に同条件比較を再開 |
-| P8.2 | 部分実装 | `differential_test` LLVM ON/OFF 26/26 合格；命令別 LLVM IR 対応表と実測を記録 |
-| P9.2 | 検証済み（部分） | `SqlClusteredOrderTest` 18/18・`LateMaterializationPlanTest` 5/5 合格；推定誤差と方式切替条件の比較表を補完 |
-| 統合検証 | 未完了 | `627b56b4` 非 scale CTest 6,452/6,454（失敗 2 件は `.claude/worktrees` 走査、スキップ 3 件）。OOC-5・30 分 OOC ファズ・LLVM OFF ビルド・roadmap_bench A/B を残す |
+| OOC-6 | 完了 | `627b56b4` で修正・回帰収録。再監査でも 987 原本・縮小版ともに OK |
+| OOC-7 | 完了 | `627b56b4` で修正・回帰収録。再監査でも 1203 原本・縮小版ともに OK。追加の 16 KiB 条件は下記参照 |
+| OOC-5 | 調査中 | 前回 16 回に加え今回も Release で 1 回非再現。破損の診断を取得し、原因・修正・回帰テストを結び付ける |
+| P5.2 | 部分実装 | Reset 後の世代不一致は検出。借用元の破棄・移動・再利用時の寿命保証を確認し、期限切れ参照と課金返却を ASan で検査する |
+| P5.3 | 部分実装 | 必要列と最終使用を射影まで伝達。判定専用列の解放位置、共有 CTE の保持量、不要列幅別のコピー量を比較する |
+| P5.4 | 検証済み（部分） | 左右の行対応と NULL 拡張の単体テストは合格。Gather が必要な境界を整理し、常駐・退避時の位置とコピー量を比較する |
+| P5.5 | 部分実装 | 副問い合わせにバッチ直接参照あり。集約・再帰を含めて消費者ごとに行変換を分類し、不要な変換を撤去して削減量を測る |
+| P6.1 | 要照合 | 状態管理表に semi/anti と実装箇所を補い、NULL・NaN・±0・符号混在・照合順序で等価性と区画割当を照合する |
+| P6.2 | 検証待ち | 整数・複合・文字列キーの並列構築を確認。各経路の適用条件、ワーカー別処理行数、直列時間、ピークメモリを記録する |
+| P6.3 | 部分実装 | 共通の課金部品と DISTINCT 回帰を確認。集合演算・semi/anti を含む所有移転と統合の規則を照合し、中断時を含め grant 残高を検査する |
+| P7.1 | 部分実装 | 公開依存はステージ単位。区画単位の公開条件を実装し、一部入力保留中の進行と EXPLAIN の待機計上を検証する |
+| P7.2 | 検証済み（部分） | 書き込み失敗・期限切れの個別試験は合格。再読込・子区画確定を含む障害注入、資源解放、再分割量の照合を補う |
+| P7.3 | 検証済み（部分） | 既存並列試験は演算子予算 2 MiB、grant 8 MiB。grant 2 MiB での直列動作と、並列可能な条件での Grace・Hybrid の SQL 実績を分けて記録する |
+| P7.4 | 未完了 | OOC-6・7 は再生成功。OOC-5 の原因特定、OOC-2〜4 の保存操作列ごとの証跡、30 分以上のファズ全所見の照合が残る |
+| P7 比較 | 保留 | `tinylamb-wt-quixote` は TinyLamb 側のワークツリー。Quixote 本体を取得・ビルドして同条件比較を再開する |
+| P8.2 | 部分実装 | LowProbe・LowState の LLVM 生成を確認。デコード・Gather・出力を含む命令別の生成範囲を広げ、実 SQL の生成コードと実測を ON/OFF で照合する |
+| P9.2 | 部分実装 | 常駐・Hybrid と spill 費用の比較あり。構築側・分割数・実体化位置・並列度を共通尺度で比較し、偏り・再分割を含む推定誤差と採否理由を記録する |
+| 統合検証 | 未完了 | 関連 CTest 203/204、静的検査 4/6。並列テストの再失敗と別ワークツリー走査を調査し、同一候補で全ゲートを再検証する |
+
+2026-12-19 再監査時点で完了は **2/18 件（11%）**。統合検証を含む台帳の件数で集計。部分実装・個別試験の合格は完了件数に含めない。
 
 ## 証拠台帳（追記用）
 
@@ -38,6 +40,31 @@
 | OOC-5・2026-12-19・Agent | `23ddb5d1` → `627b56b4` | 原因未特定（修正なし） | Thunder `build-asan-tpcds` (`sql_ooc_fuzz replay 409.test --op-timeout 300` ×3), `build-audit` (`GLIBC_TUNABLES=glibc.malloc.check=3` ×10), 監査同梱バイナリ (`$HOME/tinylamb-ooc-audit.RFEuX2/sql_ooc_fuzz` ×3) | 全 16/16 回 `OK`（異常終了 0・ASan 診断 0・結果差 0、各回 spill 2.8GB）。ただし過去の `corrupted size vs. prev_size` 原因未特定のため非再現扱い | 本台帳・**調査中（継続）** |
 | P5.2/P5.4/P6.3/P7.1-3/P8.2/P9.2・2026-12-19・Agent | `23ddb5d1` → `627b56b4` | `DataChunkTest` (3/3), `HighProgramTest` (`PublicationSeparatesReaderFromConcurrentWriters`), `ParallelWorkTest` (`JoinWaitReachesEnclosingQueryOnce`), `PipelineP3bTest` (4/4), `ooc_primitives_test` (64/64), `differential_test` (LLVM ON/OFF 各 26/26), `SqlClusteredOrderTest` (18/18), `LateMaterializationPlanTest` (5/5) | Thunder `build-audit` (`ctest -LE scale -j$(nproc)` および個別バイナリ実行) | 対象単体テストすべて PASS。全非 scale CTest 6,452/6,454 PASS（失敗 2 件は `.claude/worktrees/vigorous-ptolemy-8359c3` に対する Python lint、スキップ 3 件） | `627b56b4`・**個別検証済み（詳細表・定量記録は残件）** |
 | P7 比較・2026-12-19・Agent | `23ddb5d1` → `627b56b4` | 環境確認のみ | `ls -ld /home/kumagi/develop/*quixote*` | Quixote 実行ファイル・リポジトリ不在（`/home/kumagi/develop/tinylamb-wt-quixote` は TinyLamb `bench/duckdb-quixote` ブランチ）。再開条件: Quixote 本体を取得・ビルドし同 SQL・同入力で計測 | 本台帳・**保留（環境不足）** |
+| OOC-6・2026-12-19・Codex | `627b56b4` → 再監査環境（下記） | `ooc_group_agg_sink.cpp:2055`、`GroupAggPartialSpillSkewPreservesDistinctCounts` | 987 / seed-987 を再生 | 両方 OK。spill 13,358,893 / 70,676,071 B。原本のウィンドウ処理で追加条件 3 件が MemoryLimitExceeded として許容された | `987.log`、`seed-987.log`・完了維持。内側 SQL の独立計算は今回未再実施 |
+| OOC-7・2026-12-19・Codex | 同上 | 同じ DISTINCT 状態の修正・回帰試験 | 1203 / seed-1203 を再生 | 両方 OK。spill 29,096,437 / 123,781,999 B。各入力で追加の 16 KiB 条件 1 件は TooBigData。指定の 1 MiB とは別で、成功に数えない | `1203.log`、`seed-1203.log`・完了維持。51 / 53 の独立計算は今回未再実施 |
+| OOC-5・P7.4・2026-12-19・Codex | 同上 | `409.test` の最終検査まで再生 | Release 1 回、並列度未記録 | 終了 0、spill 2,807,537,186 B。異常終了・結果差なし。ASan 反復、既知操作列の全照合、30 分ファズは今回未実施 | `409.log`・原因未特定、調査継続 |
+| P5.2・P5.4・2026-12-19・Codex | 同上 | `expression/data_chunk.hpp:475`、`data_chunk.cpp:2141` | `DataChunkTest` 57/57。世代・行対応と JoinedGather 2 件を含む | Reset 後の無効化と左右の選択合成は合格。IsValid は借用元ポインタを参照するため、破棄後の安全性は世代比較だけでは確認できない | `tests.log`・ASan、課金返却、結合コピー削減量は未検証 |
+| P5.3・P5.5・2026-12-19・Codex | 同上 | `pipeline_lowering.cpp:2020`、`pipeline_ops.cpp:4101`、`pipeline_ir.cpp:213,1107` | 最終使用情報と VisitCallBatches の呼び出し先を静的照合 | ProjectOp に last_use を伝達。副問い合わせは MapRowIndex で直接読める経路があり、Entry::Invoke には RowAt → AddRow が残る | 左記コード・変換の要否と削減量は未確定 |
+| P6.1・P6.3・2026-12-19・Codex | 同上 | 実行契約「状態と再読み込み」、`ooc_{group_agg,hash_join,sort_distinct,setop_incsort}_sink.cpp` | 状態管理表と各演算子を照合。集合演算・偏りを含む追加 CTest 17/17 | 表に semi/anti の独立した対応記載なし。PartitionState::Reload や LocalBatchCache の使用を確認。全演算子での所有移転・返却の一致は未確認 | `additional.log`・部分検証 |
+| P6.2・2026-12-19・Codex | 同上 | `ooc_hash_join_sink.cpp:546,4195,4355` | 索引構築の分岐を静的照合 | 複合・文字列は 32,768 行以上、複数ブロック、DOP > 1 でキー列のみ並列処理。行形式の単一整数は 65,536 行以上などの条件で並列、それ以外はコールバック経路 | 左記コード・ワーカー別実績は未計測 |
+| P7.1・2026-12-19・Codex | 同上 | `pipeline_ir.cpp:1404–1470` | `PublicationSeparatesReaderFromConcurrentWriters`、`JoinWaitReachesEnclosingQueryOnce` | 両方合格。RequirePublication と WaveEnd は ready_after で先行ステージ数を管理。区画別の進行はこの試験では示せない | `tests.log`・区画公開と EXPLAIN 照合が残る |
+| P7.2・2026-12-19・Codex | 同上 | `ooc_hash_join_sink.cpp:5600–5614`、RecursivePartitioner、SpillableStore | `RecursivePartitionerFlushBucketFailureLatchesError`、`FinalizeCancelsOnExpiredThreadDeadline`、`SpillChunkIoFailureAbortsLatchesAndReleasesGrant` | 3 件合格。結合の再分割では両側の処理成功後に親を破棄。全境界の障害注入と書込量照合は未完 | `tests.log`・部分検証 |
+| P7.3・2026-12-19・Codex | 同上 | `ooc_hash_join_sink.cpp:5732`、`pipeline_p3b_test_part2.cpp:8329` | `SealedGracePairsHaveIndependentResumableOwners`、FULL OUTER、2 ワーカー、出力 7 行単位 | 合格。演算子予算 2 MiB、要求 grant 8 MiB。退避時に有限 grant が 4 MiB 未満なら MaxParallelWorkers は 1 を返す | `tests.log`・2 MiB grant の SQL 並列実績には含めない |
+| P7 比較・2026-12-19・Codex | 同上 | ローカル配置の再確認 | `ls -d ~/develop/*[Qq]uixote*` | TinyLamb 側のワークツリーのみ。比較未実施 | 本台帳・保留 |
+| P8.2・2026-12-19・Codex | 同上 | `expression/state_ir.hpp`、`jit.cpp:3565,3866` | LLVM ON の `DifferentialTest` 26/26 | 探索と集約更新の生成を確認。未コミット差分に kMultiplicity・kStateSlot・kScaleI64 等。命令別の実行量と今回の OFF 比較は未確認 | `tests.log`・部分実装 |
+| P9.2・2026-12-19・Codex | 同上 | `plan/implementation_rules.cpp:2047–2074` | `SqlClusteredOrderTest` 18/18、`LateMaterializationPlanTest` 5/5 | 常駐・Hybrid の費用に行数と spill を反映。分割数・並列度を含む候補全体の比較と実測誤差は未確認 | `tests.log`・部分実装 |
+| 統合検証・2026-12-19・Codex | 同上 | `common/parallel_work_test.cpp:77`、静的検査 6 種 | 関連 CTest 186/187 ＋ 17/17。失敗試験を単独で再試行 | `ParallelWorkTest.ReusesHelpersAndExecutesEveryIndex` は観測スレッド 1、期待 2 以上。単独でも 2 回合格後に 3 回目で再失敗。OOC・性能 lint は `.claude/worktrees/vigorous-ptolemy-8359c3` 配下で失敗、他 4 種合格 | `tests.log`、`additional.log`、`retry.log`、各 lint ログ・未完了 |
+
+**再監査環境（上表の Codex 行に共通）**　Thunder、HEAD `bd7e7e22` ＋未コミット差分。集約・結合・JIT 等の差分は監査時に保存していない。Release・LLVM ON の `build-audit` で Ninja は対象の再ビルド不要と判定。今回の記録は補足で、新規の完了判定には使用しない。一時ログは `/tmp/tmp.2VmLqOSm6L/`。
+
+- 固定条件の 5 入力は全 SHA-256 一致。収録済みの 987・1203 縮小版も一致。入力ごとに別の作業ディレクトリで `"$bin" replay "$traces/$name.test" --verbose --op-timeout 300` を実行し、全 5 件が終了 0。許容された追加条件は上表に区別した。
+- 関連 CTest の再現コマンドを以下に記す。再試行は 203/204 の集計外。静的検査は AGENTS.md §4 の指定どおり実施。全非 scale CTest、SQL オラクル、性能 A/B は今回未実施。
+
+```bash
+ctest --test-dir build-audit -j8 -LE scale --output-on-failure -R '^(DataChunkTest|HighProgramTest|ParallelWorkTest|SqlClusteredOrderTest|LateMaterializationPlanTest|.*Differential.*|.*PartitionerTest|SpillableStoreTest|OocPrimitivesTest)\.|^PipelineP3bTest\.(GroupAggPartialSpillSkewPreservesDistinctCounts|SealedGracePairsHaveIndependentResumableOwners)'
+ctest --test-dir build-audit -j6 -LE scale --output-on-failure -R '^PipelineP3bTest\..*(SetOp|ParallelGroupAgg|HybridHash|Grace|Semi|Anti|GroupAggSkew|DistinctOutput|Tuple|ExactF64)' -E 'SealedGracePairs'
+ctest --test-dir build-audit -j4 --output-on-failure -R '^ParallelWorkTest\.ReusesHelpersAndExecutesEveryIndex$' --repeat until-fail:10
+```
 
 初版の固定条件の SHA-256 は以下の値。初回コミット前も `sed -n '/^## 固定条件/,$p' TODO.md | sha256sum` で照合する。進捗更新時にこの値を再計算して書き換えない。
 
