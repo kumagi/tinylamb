@@ -3737,13 +3737,87 @@ static std::optional<UnifiedVectorFormat> BindInt64Input(const DataChunk& input,
   return view;
 }
 
+static bool BindStageInputs(const DataChunk& input,
+                            const LambProjectionStage::Item& stage,
+                            std::vector<LambScalar::Input>& views) {
+  views.reserve(stage.inputs.size());
+  for (auto slot : stage.inputs) {
+    auto col = BindInt64Input(input, slot, stage.guard);
+    if (!col) return false;
+    views.push_back({col->ints, col->null_bitmap});
+  }
+  return true;
+}
+
+StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
+    const DataChunk& input, const Schema& schema, bool* attempted) const {
+  *attempted = false;
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  if (input.ColumnCount() != schema.ColumnCount() ||
+      (input.HasSelection() &&
+       std::ranges::any_of(input.Selection(), [&](auto index) {
+         return index >= input.PhysicalSize();
+       })))
+    return Status::kInvalidArgument;
+  const auto* rows = input.HasSelection() ? input.Selection().data() : nullptr;
+  std::vector<LambScalar::Input> views;
+  if (kernel && input.Size() <= kDefaultVectorSize &&
+      input.HasNamedLayout(schema) && BindStageInputs(input, stage, views)) {
+    std::array<int64_t, kDefaultVectorSize> scratch;
+    std::array<uint8_t, kDefaultVectorSize> nulls;
+    auto count = kernel->RunStage(views.data(), literals.data(), rows,
+                                  input.Size(), scratch.data(), nulls.data());
+    *attempted = true;
+    if (count == input.Size()) {
+      ColumnVector result(ValueType::kInt64, count);
+      result.AppendIntBatch(ValueType::kInt64, false, scratch.data(),
+                            nulls.data(), count);
+      return result;
+    }
+  }
+  // Ordinary execution and overflow replay use the same ordered SSA.
+  // Values are private to one lane. No last-use move has occurred.
+  ColumnVector col(ValueType::kInt64, input.Size());
+  const auto& code = stage.program.code;
+  std::vector<Value> values(code.size());
+  for (size_t lane = 0; lane < input.Size(); ++lane) {
+    if (lane % kDefaultVectorSize == 0)
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    size_t id = 0;
+    for (const auto& inst : code) {
+      using enum LambScalar::Kind;
+      switch (inst.kind) {
+        case kInput:
+          values[id] = input.ColumnAt(stage.inputs[inst.lhs])
+                           .ValueAt(rows ? rows[lane] : lane);
+          break;
+        case kLiteral:
+          values[id] = Value(literals[inst.lhs]);
+          break;
+        case kBinary: {
+          ASSIGN_OR_RETURN(
+              Value, result,
+              TryEvaluateBinary(inst.op, values[inst.lhs], values[inst.rhs]));
+          values[id] = std::move(result);
+          break;
+        }
+      }
+      ++id;
+    }
+    col.Append(values.back());
+  }
+  return col;
+}
+
 bool FilterOp::CanFuse(const ProjectOp& project) const {
   // Both descriptors have been matched against the bound expression and its
   // physical input layout in the operator constructors.
   return compiled_->stage && compiled_->bytecode && compiled_->estimate &&
          project.compiled_->filter_origin == compiled_->estimate->origin &&
          project.expressions_.size() == 1 &&
-         project.compiled_->projections.size() == 1 &&
+         project.compiled_->outputs.size() == 1 &&
+         std::holds_alternative<LambProjectionStage::Bound>(
+             project.compiled_->outputs.front()) &&
          project.compiled_->transfers.empty() &&
          project.input_schema_ == input_schema_;
 }
@@ -3772,10 +3846,11 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
   }
   if (!input.HasNamedLayout(input_schema_)) return false;
   const auto& stage = *compiled_->stage;
-  const auto& item = project.compiled_->projections.front();
+  const auto& item =
+      std::get<LambProjectionStage::Bound>(project.compiled_->outputs.front());
   const auto predicate = BindInt64Input(input, stage.column, stage.guard);
-  const auto values = BindInt64Input(input, item.stage.input, item.stage.guard);
-  if (!predicate || !values) return false;
+  std::vector<LambScalar::Input> views;
+  if (!predicate || !BindStageInputs(input, item.stage, views)) return false;
   // Repeated physical indices are distinct logical rows, in selection order.
   if (input.HasSelection() &&
       std::ranges::any_of(input.Selection(), [&](uint32_t i) {
@@ -3783,20 +3858,21 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
       }))
     return false;
 
-  if (!fused_.attempted) {
+  if (!fused_.attempted || fused_program_ != item.stage.program) {
+    fused_program_ = item.stage.program;
     fused_.attempted = true;
-    fused_.code = JitInt64Kernels::CompileSelectionProjection(stage.comparison);
+    fused_.code =
+        JitInt64Kernels::CompileStage(fused_program_, stage.comparison);
     RETURN_IF_FAIL(check());
   }
   if (!fused_.code) return false;
   std::array<int64_t, kDefaultVectorSize> result;
   std::array<uint8_t, kDefaultVectorSize> nulls;
   std::array<uint32_t, kDefaultVectorSize> logical;
-  const auto count = fused_.code->SelectProjectChecked(
-      predicate->ints, predicate->null_bitmap, values->ints,
-      values->null_bitmap, predicate->rows.indices, n, compiled_->literal,
-      item.bound.factor, item.bound.offset, result.data(), nulls.data(),
-      logical.data());
+  const auto count = fused_.code->RunStage(
+      views.data(), item.literals.data(), predicate->rows.indices, n,
+      result.data(), nulls.data(), predicate->ints, predicate->null_bitmap,
+      compiled_->literal, logical.data());
   RETURN_IF_FAIL(check());
   if (count > n) return false;  // Includes the checked overflow sentinel.
 
@@ -4294,76 +4370,63 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
     compiled->is_direct = true;
   } else {
     compiled->direct_cols.clear();
-    auto explain_proj =
-        std::make_shared<Projection>(expressions_, input_schema_, nullptr);
-    if (BytecodeEnabled() && explain_proj->CseUseCounts().empty()) {
-      compiled->bytecodes.reserve(expressions_.size());
-      compiled->item_direct_slots.reserve(expressions_.size());
-      bool all_ok = !expressions_.empty();
-      for (const NamedExpression& named : expressions_) {
-        int slot = -1;
-        if (named.expression != nullptr &&
-            named.expression->Type() == TypeTag::kColumnValue) {
-          slot = input_schema_.Offset(
-              named.expression->AsColumnValue().GetColumnName());
-        }
-        compiled->item_direct_slots.push_back(slot);
-        if (slot >= 0) {
-          compiled->bytecodes.emplace_back(std::nullopt);
-          continue;
-        }
-        std::optional<BytecodeProgram> bc =
-            BytecodeCompiler::Compile(named.expression, input_schema_);
-        if (!bc.has_value()) {
-          all_ok = false;
-        }
-        compiled->bytecodes.push_back(std::move(bc));
-      }
-      compiled->all_bytecode_direct = all_ok;
-      if (all_ok) {
-        compiled->kernels.resize(compiled->bytecodes.size());
-        if (stage && JitInt64Kernels::Available()) {
-          compiled->checked = JitInt64Kernels::CompileProjectionChecked();
-          if (compiled->checked) {
-            if (stage->items.size() == 1)
-              compiled->filter_origin = stage->filter_origin;
-            for (const auto& item : stage->items) {
-              if (item.output >= expressions_.size()) continue;
-              const auto& expr = expressions_[item.output].expression;
-              LambProjectionStage::Coefficients bound;
-              if (LambProjectionStage::Match(item.output, expr, input_schema_,
-                                             &bound) != item)
-                continue;
-              compiled->projections.push_back({item, bound});
-            }
-          }
-        }
-        auto next = compiled->projections.begin();
-        for (size_t i = 0; i < compiled->bytecodes.size(); ++i) {
-          if (next != compiled->projections.end() && next->stage.output == i) {
-            ++next;
+    // A complete LambIR map needs no Projection or VM compilation.
+    if (!stage || stage->items.size() != expressions_.size())
+      compiled->explain_projection =
+          std::make_shared<Projection>(expressions_, input_schema_, nullptr);
+    if (BytecodeEnabled() &&
+        (!compiled->explain_projection ||
+         compiled->explain_projection->CseUseCounts().empty())) {
+      auto& outputs = compiled->outputs;
+      outputs.reserve(expressions_.size());
+      size_t cursor = 0;
+      for (size_t i = 0; i < expressions_.size(); ++i) {
+        const auto& expr = expressions_[i].expression;
+        if (expr && expr->Type() == TypeTag::kColumnValue) {
+          int slot =
+              input_schema_.Offset(expr->AsColumnValue().GetColumnName());
+          if (slot >= 0) {
+            outputs.emplace_back(static_cast<size_t>(slot));
             continue;
           }
-          if (const auto& bc = compiled->bytecodes[i])
-            compiled->kernels[i] =
-                JitBranchlessProgram::CompileForChunk(*bc, input_schema_);
         }
+        if (stage && cursor < stage->items.size() &&
+            stage->items[cursor].output == i) {
+          const auto& item = stage->items[cursor++];
+          std::vector<int64_t> literals;
+          if (LambProjectionStage::Match(i, expr, input_schema_, &literals) ==
+              item) {
+            outputs.emplace_back(LambProjectionStage::Bound{
+                item, std::move(literals),
+                JitInt64Kernels::CompileStage(item.program)});
+            if (expressions_.size() == 1)
+              compiled->filter_origin = stage->filter_origin;
+            continue;
+          }
+        }
+        auto bc = BytecodeCompiler::Compile(expr, input_schema_);
+        if (!bc) {
+          outputs.clear();
+          break;
+        }
+        auto kernel = JitBranchlessProgram::CompileForChunk(*bc, input_schema_);
+        outputs.emplace_back(SharedCompiledProject::ScalarFallback{
+            std::move(*bc), std::move(kernel)});
       }
-      if (all_ok && last_use.size() == input_schema_.ColumnCount()) {
+      if (!outputs.empty() && last_use.size() == input_schema_.ColumnCount()) {
         // Repeated references copy all but the last output. No input moves
         // until every expression has succeeded.
         std::vector<uint8_t> available(last_use.begin(), last_use.end());
         for (size_t i = expressions_.size(); i-- > 0;) {
-          int slot = compiled->item_direct_slots[i];
-          if (slot >= 0 && available[slot]) {
-            compiled->transfers.emplace_back(i, slot);
-            available[slot] = 0;
+          auto slot = std::get_if<size_t>(&outputs[i]);
+          if (slot && available[*slot]) {
+            compiled->transfers.emplace_back(i, *slot);
+            available[*slot] = 0;
           }
         }
         std::ranges::reverse(compiled->transfers);
       }
     }
-    compiled->explain_projection = std::move(explain_proj);
   }
   compiled_ = std::move(compiled);
 }
@@ -4406,7 +4469,7 @@ Status ProjectOp::Process(PipelineContext* ctx, const DataChunk& input,
                                   compiled_->direct_cols);
     return Status::kSuccess;
   }
-  if (compiled_->all_bytecode_direct && input.HasLayout(input_schema_)) {
+  if (!compiled_->outputs.empty() && input.HasLayout(input_schema_)) {
     return EvaluateColumns(ctx, input, output, nullptr);
   }
   if (compiled_->call_guard && input.Size() <= kDefaultVectorSize &&
@@ -4467,22 +4530,22 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
                                   DataChunk* output, DataChunk* owned) {
   RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
   std::vector<ColumnVector> cols;
-  cols.reserve(compiled_->bytecodes.size());
-  auto direct = compiled_->projections.begin();
-  const bool can_project = direct != compiled_->projections.end() &&
-                           input.HasNamedLayout(input_schema_) &&
-                           input.Size() <= kDefaultVectorSize;
+  cols.reserve(compiled_->outputs.size());
+  if (input.HasSelection() &&
+      std::ranges::any_of(input.Selection(), [&](auto index) {
+        return index >= input.PhysicalSize();
+      }))
+    return Status::kInvalidArgument;
   auto next = compiled_->transfers.begin();
-  for (size_t i = 0; i < compiled_->bytecodes.size(); ++i) {
+  for (size_t i = 0; i < compiled_->outputs.size(); ++i) {
     if (owned && next != compiled_->transfers.end() && next->first == i) {
       cols.emplace_back();
       ++next;
       continue;
     }
-    if (i < compiled_->item_direct_slots.size() &&
-        compiled_->item_direct_slots[i] >= 0) {
-      const auto& src =
-          input.ColumnAt(static_cast<size_t>(compiled_->item_direct_slots[i]));
+    const auto& binding = compiled_->outputs[i];
+    if (auto slot = std::get_if<size_t>(&binding)) {
+      const auto& src = input.ColumnAt(*slot);
       if (input.HasSelection()) {
         auto& dst = cols.emplace_back();
         dst.SetAllowHeterogeneous(src.AllowHeterogeneous() ||
@@ -4493,42 +4556,26 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
       }
       continue;
     }
-    const std::optional<BytecodeProgram>& program = compiled_->bytecodes[i];
-    if (!program.has_value()) {
-      return StatusError(StatusCode::kRuntimeError,
-                         "missing bytecode program in projection");
+    if (auto map = std::get_if<LambProjectionStage::Bound>(&binding)) {
+      bool attempted = false;
+      auto result = map->Evaluate(input, input_schema_, &attempted);
+      if (attempted && ctx)
+        ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
+      if (!result.HasValue()) return result.GetStatus();
+      cols.push_back(std::move(result.Value()));
+      continue;
     }
-    if (can_project && direct != compiled_->projections.end() &&
-        direct->stage.output == i) {
-      const auto& [item, bound] = *direct++;
-      if (auto col = BindInt64Input(input, item.input, item.guard)) {
-        std::array<int64_t, kDefaultVectorSize> scratch;
-        std::array<uint8_t, kDefaultVectorSize> nulls;
-        auto* missing = col->null_bitmap ? nulls.data() : nullptr;
-        bool mul = false, add = false;
-        compiled_->checked->ProjectChecked(
-            col->ints, scratch.data(), input.Size(), bound.factor, bound.offset,
-            &mul, &add, col->rows.indices, col->null_bitmap, missing);
-        if (ctx)
-          ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
-        // No output or last-use move is visible on overflow. The ordinary
-        // evaluator supplies the original SQL error for this expression.
-        if (!mul && !add) {
-          cols.emplace_back(ValueType::kInt64, input.Size())
-              .AppendIntBatch(ValueType::kInt64, false, scratch.data(), missing,
-                              input.Size());
-          continue;
-        }
-      }
-    }
-    if (const auto& kernel = compiled_->kernels[i]) {
+    const auto& fallback =
+        std::get<SharedCompiledProject::ScalarFallback>(binding);
+    if (const auto& kernel = fallback.kernel) {
       ColumnVector value;
       if (TryEvaluateChunkWithJit(*kernel, input, &value)) {
         cols.push_back(std::move(value));
         continue;
       }
     }
-    ASSIGN_OR_RETURN(ColumnVector, col, program->TryEvaluateBatch(input));
+    ASSIGN_OR_RETURN(ColumnVector, col,
+                     fallback.program.TryEvaluateBatch(input));
     cols.push_back(std::move(col));
   }
   if (owned) {
@@ -4543,7 +4590,7 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const DataChunk& input,
 Status ProjectOp::ProcessInPlaceSelection(PipelineContext* ctx,
                                           DataChunk* chunk, bool* /*exhausted*/,
                                           bool* handled) {
-  if (chunk && chunk->HasSelection() && compiled_->all_bytecode_direct &&
+  if (chunk && chunk->HasSelection() && !compiled_->outputs.empty() &&
       chunk->HasLayout(input_schema_)) {
     DataChunk result;
     RETURN_IF_FAIL(EvaluateColumns(ctx, *chunk, &result, nullptr));

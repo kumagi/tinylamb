@@ -61,27 +61,37 @@ std::optional<LambFilterStage> LambFilterStage::Match(
 
 std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     size_t output, const Expression& expression, const Schema& schema,
-    Coefficients* bound) {
+    std::vector<int64_t>* bound) {
   if (!expression || expression->Type() != TypeTag::kBinaryExp) return {};
-  const auto& b = expression->AsBinaryExpression();
-  const bool add = b.Op() == BinaryOperation::kAdd;
-  if (!add && b.Op() != BinaryOperation::kMultiply) return {};
-  const auto literal = SignedLiteral(b.Right());
-  if (!literal || !b.Left()) return {};
-  if (auto slot = SignedColumn(b.Left(), schema)) {
-    if (bound) *bound = {add ? 1 : *literal, add ? *literal : 0};
-    return Item{output, *slot, add ? Form::kAdd : Form::kMultiply};
-  }
-  // Preserve both checked operations in SQL order. Reassociating
-  // (x + c) * m would change the first observable overflow.
-  if (!add || b.Left()->Type() != TypeTag::kBinaryExp) return {};
-  const auto& product = b.Left()->AsBinaryExpression();
-  if (product.Op() != BinaryOperation::kMultiply) return {};
-  auto slot = SignedColumn(product.Left(), schema);
-  auto factor = SignedLiteral(product.Right());
-  if (!slot || !factor) return {};
-  if (bound) *bound = {*factor, *literal};
-  return Item{output, *slot, Form::kMultiplyAdd};
+  Item item{output};
+  auto& code = item.program.code;
+  std::vector<int64_t> literals;
+  // Emit in SQL evaluation order. In particular, a NULL sibling cannot
+  // suppress an earlier overflowing intermediate.
+  auto emit = [&](auto&& self, const Expression& expr) -> bool {
+    if (!expr || code.size() >= UINT32_MAX) return false;
+    if (auto slot = SignedColumn(expr, schema)) {
+      code.push_back({LambScalar::Kind::kInput,
+                      static_cast<uint32_t>(item.inputs.size())});
+      item.inputs.push_back(*slot);
+    } else if (auto literal = SignedLiteral(expr)) {
+      code.push_back(
+          {LambScalar::Kind::kLiteral, static_cast<uint32_t>(literals.size())});
+      literals.push_back(*literal);
+    } else {
+      if (expr->Type() != TypeTag::kBinaryExp) return false;
+      const auto& b = expr->AsBinaryExpression();
+      if (!self(self, b.Left())) return false;
+      const auto lhs = static_cast<uint32_t>(code.size() - 1);
+      if (!self(self, b.Right())) return false;
+      code.push_back({LambScalar::Kind::kBinary, lhs,
+                      static_cast<uint32_t>(code.size() - 1), b.Op()});
+    }
+    return true;
+  };
+  if (!emit(emit, expression) || !item.program.Valid()) return {};
+  if (bound) *bound = std::move(literals);
+  return item;
 }
 
 namespace {
@@ -335,6 +345,10 @@ size_t HighQuery::EstimatedBytes() const noexcept {
     if (auto map = n.ProjectionStage()) {
       add(1, sizeof(LambProjectionStage));
       add(map->items.capacity(), sizeof(LambProjectionStage::Item));
+      for (const auto& item : map->items) {
+        add(item.inputs.capacity(), sizeof(size_t));
+        add(item.program.code.capacity(), sizeof(LambScalar::Inst));
+      }
     }
     add(n.provided_order.capacity(), sizeof(LambOrderKey));
     if (auto r = n.Reduction()) {
@@ -897,7 +911,7 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         }
         size_t next = 0;
         for (const auto& item : map->items) {
-          if (!reads(item.input) || item.output < next ||
+          if (!std::ranges::all_of(item.inputs, reads) || item.output < next ||
               item.output >= n.columns.size() ||
               LambProjectionStage::Match(item.output,
                                          n.columns[item.output].expression,
@@ -1192,7 +1206,7 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
         if (auto item = LambProjectionStage::Match(
                 i, node.columns[i].expression, schema)) {
           if (!stage) stage = std::make_shared<LambProjectionStage>();
-          stage->items.push_back(*item);
+          stage->items.push_back(std::move(*item));
         }
       }
       if (stage) {
@@ -2126,7 +2140,8 @@ std::string HighProgram::Explain() const {
     if (auto map = n.ProjectionStage())
       for (const auto& item : map->items)
         out << " project_i64=%" << i << "." << item.output + 1
-            << " column=" << item.input;
+            << " column=" << item.inputs.front()
+            << " instructions=" << item.program.code.size();
     if (auto filter = n.FilterStage())
       out << " select_i64=%" << i << ".1 column=" << filter->column;
     if (n.Stage()) out << " domain=%" << n.Stage()->domain.producer;

@@ -444,10 +444,9 @@ struct JitInt64Kernels::Impl {
 #endif
   FilterFn filter{nullptr};
   SelectFn select{}, select_nullable{};
-  uint64_t (*select_project)(const int64_t*, const uint64_t*, const int64_t*,
-                             const uint64_t*, const uint32_t*, uint64_t,
-                             int64_t, int64_t, int64_t, int64_t*, uint8_t*,
-                             uint32_t*){};
+  uint64_t (*stage)(const LambScalar::Input*, const int64_t*, const uint32_t*,
+                    uint64_t, int64_t*, uint8_t*, const int64_t*,
+                    const uint64_t*, int64_t, uint32_t*){};
   ProjectionFn projection{nullptr};
   ProjectionCheckedFn projection_checked{nullptr};
   double compile_ms{0};
@@ -470,7 +469,7 @@ using Ty = llvm::Type;
 using Val = llvm::Value;
 using KernelImplPtr = shared_ptr<JitInt64Kernels::Impl>;
 using Int64KernelCache =
-    jit_detail::SingleflightJitCache<uint32_t, KernelImplPtr>;
+    jit_detail::SingleflightJitCache<string, KernelImplPtr>;
 inline double ElapsedMs(Clock::time_point t0) noexcept {
   return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
@@ -498,8 +497,8 @@ Int64KernelCache& Int64KernelsCache() {
   static auto* const cache = new Int64KernelCache(64, size_t{4} << 20);
   return *cache;
 }
-constexpr uint32_t KKey(uint8_t k, uint8_t op = 0, uint8_t f = 0) noexcept {
-  return (uint32_t{k} << 16U) | (uint32_t{op} << 8U) | f;
+string KKey(uint8_t k, uint8_t op = 0, uint8_t f = 0) {
+  return {static_cast<char>(k), static_cast<char>(op), static_cast<char>(f)};
 }
 void InitializeLlvm() { (void)jit_detail::SharedOrcJitEngine::Global(); }
 optional<llvm::CmpInst::Predicate> CmpPred(BO op) noexcept {
@@ -516,7 +515,7 @@ pair<Val*, Val*> EmitOvf(IrUnit& u, Intr::ID id, Val* a, Val* b) {
   return {u.b.CreateExtractValue(p, 0), u.b.CreateExtractValue(p, 1)};
 }
 template <typename FnPtr, typename BuildFn>
-OptK CompileInt64Kernel(uint32_t key, const char* sym,
+OptK CompileInt64Kernel(const string& key, const char* sym,
                         FnPtr JitInt64Kernels::Impl::* slot, BuildFn&& build_fn,
                         const char* mod = nullptr) {
   return JitInt64Kernels::Impl::Wrap(Int64KernelsCache().GetOrCompile(
@@ -660,50 +659,8 @@ class CodegenBuilder {
     });
   }
 
-  void EmitSelectionProjection(llvm::CmpInst::Predicate pred) {
-    auto* fn = u.CreateFn(u.i64,
-                          {u.ptr, u.ptr, u.ptr, u.ptr, u.ptr, u.i64, u.i64,
-                           u.i64, u.i64, u.ptr, u.ptr, u.ptr},
-                          "tinylamb_select_project", LFn::ExternalLinkage,
-                          {9, 10, 11}, {0, 1, 2, 3, 4});
-    u.Entry(fn);
-    auto* overflow = u.BB(fn, "overflow");
-    auto emit = [&](Val* rows, Val* filter_nulls, Val* value_nulls) {
-      auto body = [&](Val* lane, const auto& cursor) -> vector<Val*> {
-        Val* i = PhysicalRow(rows, lane);
-        auto* keep =
-            Matches(pred, fn->getArg(0), filter_nulls, i, fn->getArg(6));
-        auto project = [&] {
-          auto* missing = value_nulls ? IsNull(value_nulls, i) : BFalse(u);
-          auto* value = u.LoadAt(u.i64, fn->getArg(2), i);
-          auto [result, mo, ao] =
-              CheckedAffine(u.b.CreateSelect(missing, u.I64(0), value),
-                            fn->getArg(7), fn->getArg(8));
-          auto* store = u.BB(fn, "store");
-          CBr(u, u.Or(mo, ao), overflow, store);
-          SetIP(u, store);
-          u.StoreAt(u.i64, result, fn->getArg(9), cursor[0]);
-          u.StoreAt(u.i8, u.Z8(missing), fn->getArg(10), cursor[0]);
-          u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), fn->getArg(11),
-                    cursor[0]);
-          return u.Add(cursor[0], u.I64(1));
-        };
-        return {u.IfElse(keep, "keep", project, [&] { return cursor[0]; })};
-      };
-      auto end = u.ForLoop(fn, u.I64(0), fn->getArg(5), u.I64(1), {u.I64(0)},
-                           nullptr, "select_project", body);
-      Ret(u, end[0]);
-    };
-    SplitPointer(fn, fn->getArg(4), [&](Val* rows) {
-      SplitPointer(fn, fn->getArg(1), [&](Val* filter_nulls) {
-        SplitPointer(fn, fn->getArg(3), [&](Val* value_nulls) {
-          emit(rows, filter_nulls, value_nulls);
-        });
-      });
-    });
-    SetIP(u, overflow);
-    Ret(u, u.I64(UINT64_MAX));
-  }
+  void EmitStage(const LambScalar& program,
+                 optional<llvm::CmpInst::Predicate> pred);
 
   void EmitProjection(const char* sym, bool checked) {
     vector<Ty*> pt{u.ptr, u.ptr, u.i64, u.i64, u.i64};
@@ -810,7 +767,9 @@ bool JitInt64Kernels::Available() noexcept {
 }
 #ifndef TINYLAMB_HAS_LLVM
 OptK JitInt64Kernels::CompileSelection(BO, bool) { return std::nullopt; }
-OptK JitInt64Kernels::CompileSelectionProjection(BO) { return std::nullopt; }
+OptK JitInt64Kernels::CompileStage(const LambScalar&, optional<BO>) {
+  return std::nullopt;
+}
 OptK JitInt64Kernels::CompileFilter(BO) { return std::nullopt; }
 OptK JitInt64Kernels::CompileProjection() { return std::nullopt; }
 OptK JitInt64Kernels::CompileProjectionChecked() { return std::nullopt; }
@@ -825,14 +784,22 @@ OptK JitInt64Kernels::CompileSelection(BO op, bool nullable) {
       });
 }
 
-OptK JitInt64Kernels::CompileSelectionProjection(BO op) {
-  const auto pred = CmpPred(op);
-  if (!pred) return std::nullopt;
+OptK JitInt64Kernels::CompileStage(const LambScalar& program,
+                                   optional<BO> filter) {
+  const auto pred = filter ? CmpPred(*filter) : std::nullopt;
+  if (!program.Valid() || (filter && !pred)) return std::nullopt;
+  auto key =
+      KKey(8, static_cast<uint8_t>(filter.value_or(BO{})), filter.has_value());
+  // Fixed-width fields only. Never serialize padding or runtime bindings.
+  for (const auto& inst : program.code) {
+    key.push_back(static_cast<char>(inst.kind));
+    key.push_back(static_cast<char>(inst.op));
+    key.append(reinterpret_cast<const char*>(&inst.lhs), sizeof(inst.lhs));
+    key.append(reinterpret_cast<const char*>(&inst.rhs), sizeof(inst.rhs));
+  }
   return CompileInt64Kernel(
-      KKey(8, static_cast<uint8_t>(op)), "tinylamb_select_project",
-      &Impl::select_project, [&](IrUnit& unit) {
-        CodegenBuilder(unit).EmitSelectionProjection(*pred);
-      });
+      key, "tinylamb_scalar_stage", &Impl::stage,
+      [&](IrUnit& unit) { CodegenBuilder(unit).EmitStage(program, pred); });
 }
 
 OptK JitInt64Kernels::CompileFilter(BO op) {
@@ -892,17 +859,18 @@ optional<size_t> JitInt64Kernels::Select(
 }
 
 TINYLAMB_JIT_CALL_BOUNDARY
-uint64_t JitInt64Kernels::SelectProjectChecked(
-    const int64_t* predicate, const uint64_t* predicate_nulls,
-    const int64_t* values, const uint64_t* value_nulls,
-    const uint32_t* selection, uint64_t count, int64_t literal, int64_t factor,
-    int64_t offset, int64_t* output, uint8_t* output_nulls,
-    uint32_t* logical_rows) const noexcept {
-  CHECK_MSG(impl_ && impl_->select_project,
-            "not a selection projection kernel");
-  return impl_->select_project(predicate, predicate_nulls, values, value_nulls,
-                               selection, count, literal, factor, offset,
-                               output, output_nulls, logical_rows);
+uint64_t JitInt64Kernels::RunStage(const LambScalar::Input* inputs,
+                                   const int64_t* literals,
+                                   const uint32_t* selection, uint64_t count,
+                                   int64_t* output, uint8_t* output_nulls,
+                                   const int64_t* predicate,
+                                   const uint64_t* predicate_nulls,
+                                   int64_t predicate_literal,
+                                   uint32_t* logical_rows) const noexcept {
+  CHECK_MSG(impl_ && impl_->stage, "not a scalar stage kernel");
+  return impl_->stage(inputs, literals, selection, count, output, output_nulls,
+                      predicate, predicate_nulls, predicate_literal,
+                      logical_rows);
 }
 
 TINYLAMB_JIT_CALL_BOUNDARY
@@ -2015,6 +1983,79 @@ SsaLane EmitBinarySsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
   *err = BTrue(u);
   return {z, BTrue(u)};
 }
+void CodegenBuilder::EmitStage(const LambScalar& program,
+                               optional<llvm::CmpInst::Predicate> pred) {
+  auto* fn = u.CreateFn(
+      u.i64,
+      {u.ptr, u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr, u.i64, u.ptr},
+      "tinylamb_scalar_stage", LFn::ExternalLinkage, {4, 5, 9},
+      {0, 1, 2, 6, 7});
+  u.Entry(fn);
+  auto* overflow = u.BB(fn, "overflow");
+  auto emit = [&](Val* rows, Val* filter_nulls) {
+    auto body = [&](Val* lane, const auto& cursor) -> vector<Val*> {
+      Val* physical = PhysicalRow(rows, lane);
+      auto project = [&] {
+        vector<SsaLane> values;
+        values.reserve(program.code.size());
+        Val* error = BFalse(u);
+        for (const auto& inst : program.code) {
+          using enum LambScalar::Kind;
+          switch (inst.kind) {
+            case kInput: {
+              using Input = LambScalar::Input;
+              static_assert(sizeof(Input) == 2 * sizeof(void*) &&
+                            offsetof(Input, nulls) == sizeof(void*));
+              const auto base = uint64_t{inst.lhs} * 2;
+              auto* data = u.LoadAt(u.ptr, fn->getArg(0), u.I64(base));
+              auto* bitmap = u.LoadAt(u.ptr, fn->getArg(0), u.I64(base + 1));
+              auto* missing = u.IfElse(
+                  u.b.CreateIsNull(bitmap), "nulls", [&] { return BFalse(u); },
+                  [&] { return IsNull(bitmap, physical); });
+              values.emplace_back(u.LoadAt(u.i64, data, physical), missing);
+              break;
+            }
+            case kLiteral:
+              values.emplace_back(
+                  u.LoadAt(u.i64, fn->getArg(1), u.I64(inst.lhs)), BFalse(u));
+              break;
+            case kBinary: {
+              Val* failed = BFalse(u);
+              values.push_back(EmitBinarySsa(u, inst.op, values[inst.lhs],
+                                             values[inst.rhs], true, &failed));
+              // A NULL parent must not erase an overflow in a live child.
+              error = u.Or(error, failed);
+              break;
+            }
+          }
+        }
+        auto* store = u.BB(fn, "store");
+        CBr(u, error, overflow, store);
+        SetIP(u, store);
+        u.StoreAt(u.i64, values.back().bits, fn->getArg(4), cursor[0]);
+        u.StoreAt(u.i8, u.Z8(values.back().is_null), fn->getArg(5), cursor[0]);
+        if (pred)
+          u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), fn->getArg(9),
+                    cursor[0]);
+        return u.Add(cursor[0], u.I64(1));
+      };
+      if (!pred) return {project()};
+      auto* keep =
+          Matches(*pred, fn->getArg(6), filter_nulls, physical, fn->getArg(8));
+      return {u.IfElse(keep, "keep", project, [&] { return cursor[0]; })};
+    };
+    auto end = u.ForLoop(fn, u.I64(0), fn->getArg(3), u.I64(1), {u.I64(0)},
+                         nullptr, "scalar_stage", body);
+    Ret(u, end[0]);
+  };
+  SplitPointer(fn, fn->getArg(2), [&](Val* rows) {
+    if (!pred) return emit(rows, nullptr);
+    SplitPointer(fn, fn->getArg(7), [&](Val* nulls) { emit(rows, nulls); });
+  });
+  SetIP(u, overflow);
+  Ret(u, u.I64(UINT64_MAX));
+}
+
 Val* EmitIsInfBits(IrUnit& u, Val* bits) {
   return u.Eq(u.And(bits, u.I64(0x7FFFFFFFFFFFFFFFULL)),
               u.I64(0x7FF0000000000000ULL));

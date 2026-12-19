@@ -615,6 +615,54 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 9U : 0U);
 }
 
+TEST(HighProgramTest, ScalarStageKeepsOperandOrderAndReplaysLiveErrors) {
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  const auto expr = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kAdd,
+                          ConstantValueExp(Value(1))),
+      BinaryOperation::kSubtract, ColumnValueExp("t.y"));
+  auto high = ImportHigh(std::make_shared<ProjectionPlan>(
+      std::make_shared<ValuesPlan>(schema,
+                                   std::vector<Row>{Row({Value(1), Value(2)})}),
+      std::vector<NamedExpression>{{"v", expr}}));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto view = high.Instructions();
+  auto stage = view.back().ProjectionStage();
+  ASSERT_TRUE(stage);
+  ASSERT_EQ(stage->items.size(), 1U);
+  EXPECT_EQ(stage->items.front().inputs, (std::vector<size_t>{0, 1}));
+  HighProgram::Tail broken(view.begin(), view.end());
+  auto invalid = std::make_shared<LambProjectionStage>(*stage);
+  broken.back().Stage()->attrs = invalid;
+  auto& item = invalid->items.front();
+  item.program.code.back().rhs = 4;
+  EXPECT_FALSE(VerifyLamb(broken, high.Output()).ok());
+  item = stage->items.front();
+  std::swap(item.inputs[0], item.inputs[1]);
+  EXPECT_FALSE(VerifyLamb(broken, high.Output()).ok());
+
+  ProjectOp op({{"v", expr}}, schema, {}, stage);
+  DataChunk input(schema), out;
+  input.Append(Row({Value(INT64_MAX), Value()}));
+  input.Append(Row({Value(2), Value(7)}));
+  input.Append(Row({Value(3), Value()}));
+  input.SetSelection(std::array<uint32_t, 3>{1, 2, 1});
+  bool exhausted = false;
+  ASSERT_SUCCESS(op.Process(nullptr, input, &out, &exhausted));
+  ASSERT_EQ(out.Size(), 3U);
+  EXPECT_EQ(out.RowAt(0)[0], Value(-4));
+  EXPECT_TRUE(out.RowAt(1)[0].IsNull());
+  EXPECT_EQ(out.RowAt(2)[0], Value(-4));
+
+  input.SetSelection(std::array<uint32_t, 2>{1, 0});
+  const auto expected = expr->TryEvaluate(input.RowAt(1), schema);
+  ASSERT_FALSE(expected.HasValue());
+  EXPECT_EQ(op.Process(nullptr, input, &out, &exhausted).GetCode(),
+            expected.GetStatus().GetCode());
+  EXPECT_TRUE(out.Empty());
+}
+
 TEST(HighProgramTest, CheckedMultiplyAddPreservesIntermediateOverflow) {
   const Schema schema("t", {Column("k", ValueType::kInt64)});
   auto with_literal = [](Expression input, BinaryOperation op, int64_t n) {
@@ -633,8 +681,11 @@ TEST(HighProgramTest, CheckedMultiplyAddPreservesIntermediateOverflow) {
   auto stage = high.Instructions().back().ProjectionStage();
   ASSERT_TRUE(stage);
   ASSERT_EQ(stage->items.size(), 1U);
-  EXPECT_EQ(stage->items.front().form, LambProjectionStage::Form::kMultiplyAdd);
-  EXPECT_FALSE(LambProjectionStage::Match(
+  const auto& code = stage->items.front().program.code;
+  ASSERT_EQ(code.size(), 5U);
+  EXPECT_EQ(code[2].op, BinaryOperation::kMultiply);
+  EXPECT_EQ(code[4].op, BinaryOperation::kAdd);
+  EXPECT_TRUE(LambProjectionStage::Match(
       0,
       with_literal(
           with_literal(ColumnValueExp("t.k"), BinaryOperation::kAdd, 3),

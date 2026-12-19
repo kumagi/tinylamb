@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "common/runtime_filter.hpp"
@@ -560,6 +561,7 @@ class FilterOp final : public PipelineOperator {
     std::optional<JitInt64Kernels> code;
   };
   Kernel dense_, nullable_, fused_;
+  LambScalar fused_program_;
   bool EvalUnselected(PipelineContext* ctx, const DataChunk& input, bool* empty,
                       bool* all_pass);
   bool BuildSelectedColumnViews(const DataChunk& chunk,
@@ -599,7 +601,7 @@ class ProjectOp final : public PipelineOperator {
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
-    return compiled_->is_direct || compiled_->all_bytecode_direct;
+    return compiled_->is_direct || !compiled_->outputs.empty();
   }
   Status ProcessInPlaceSelection(PipelineContext* ctx, DataChunk* chunk,
                                  bool* exhausted, bool* handled) override;
@@ -630,17 +632,14 @@ class ProjectOp final : public PipelineOperator {
     bool is_direct{false};
     bool has_query{false};
     std::vector<size_t> direct_cols;
-    std::vector<int> item_direct_slots;
-    std::vector<std::optional<BytecodeProgram>> bytecodes;
-    bool all_bytecode_direct{false};
-    std::vector<std::optional<JitBranchlessProgram>> kernels;
-    struct ProjectionKernel {
-      LambProjectionStage::Item stage;
-      LambProjectionStage::Coefficients bound;
+    struct ScalarFallback {
+      BytecodeProgram program;
+      std::optional<JitBranchlessProgram> kernel;
     };
+    using Output =
+        std::variant<size_t, LambProjectionStage::Bound, ScalarFallback>;
+    std::vector<Output> outputs;
     std::optional<LambOrigin> filter_origin;
-    std::vector<ProjectionKernel> projections;
-    std::optional<JitInt64Kernels> checked;
     std::vector<std::pair<size_t, size_t>> transfers;
     std::shared_ptr<const Projection> explain_projection;
   };

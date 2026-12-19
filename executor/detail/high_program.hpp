@@ -20,6 +20,8 @@
 #include "executor/detail/lamb_value.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/data_chunk.hpp"
+#include "expression/jit.hpp"
+#include "expression/lamb_scalar.hpp"
 #include "expression/named_expression.hpp"
 #include "table/table_statistics.hpp"
 #include "type/collation.hpp"
@@ -146,15 +148,21 @@ struct LambOrigin {
 
 struct LambProjectionStage {
   // Parameter values belong to the execution frame, never the shared stage.
-  struct Coefficients {
-    int64_t factor, offset;
-  };
-  enum class Form : uint8_t { kAdd, kMultiply, kMultiplyAdd };
   struct Item {
-    size_t output, input;
-    Form form;
+    size_t output;
+    LambScalar program{};
+    std::vector<size_t> inputs{};
     LambInputGuard guard{};
     bool operator==(const Item&) const = default;
+  };
+  // Execution-local bindings. Only Item belongs to the retained program.
+  struct Bound {
+    Item stage;
+    std::vector<int64_t> literals;
+    std::optional<JitInt64Kernels> kernel;
+    [[nodiscard]] StatusOr<ColumnVector> Evaluate(const DataChunk& input,
+                                                  const Schema& schema,
+                                                  bool* attempted) const;
   };
   std::vector<Item> items;
   // A fusion candidate, identified before lowering can absorb a predicate.
@@ -166,7 +174,7 @@ struct LambProjectionStage {
                                                   const Schema& schema);
   static std::optional<Item> Match(size_t output, const Expression& expression,
                                    const Schema& schema,
-                                   Coefficients* bound = nullptr);
+                                   std::vector<int64_t>* bound = nullptr);
 };
 
 struct StateBindings;

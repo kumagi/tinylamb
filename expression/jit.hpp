@@ -14,6 +14,7 @@
 #include "common/constants.hpp"
 #include "common/hash.hpp"
 #include "expression/expression.hpp"
+#include "expression/lamb_scalar.hpp"
 #include "expression/state_ir.hpp"
 
 namespace tinylamb {
@@ -100,18 +101,18 @@ class JitInt64Kernels {
   // module.
   static std::optional<JitInt64Kernels> CompileSelection(BinaryOperation op,
                                                          bool nullable);
-  static std::optional<JitInt64Kernels> CompileSelectionProjection(
-      BinaryOperation op);
-  // Inputs may alias. Callers validate physical indices and provide three
-  // disjoint buffers for count <= UINT32_MAX rows. logical_rows holds input
-  // ordinals before applying selection. On UINT64_MAX (overflow) discard
-  // scratch results and replay the untouched input.
-  [[nodiscard]] uint64_t SelectProjectChecked(
-      const int64_t* predicate, const uint64_t* predicate_nulls,
-      const int64_t* values, const uint64_t* value_nulls,
-      const uint32_t* selection, uint64_t count, int64_t literal,
-      int64_t factor, int64_t offset, int64_t* output, uint8_t* output_nulls,
-      uint32_t* logical_rows) const noexcept;
+  static std::optional<JitInt64Kernels> CompileStage(
+      const LambScalar& program, std::optional<BinaryOperation> filter = {});
+  // The caller binds input and literal ordinals from the validated stage.
+  // Inputs may alias. Output buffers are disjoint. Only a filtered stage
+  // reads predicate and writes logical_rows (input ordinals before selection,
+  // count <= UINT32_MAX). Discard all output on UINT64_MAX and replay.
+  [[nodiscard]] uint64_t RunStage(
+      const LambScalar::Input* inputs, const int64_t* literals,
+      const uint32_t* selection, uint64_t count, int64_t* output,
+      uint8_t* output_nulls, const int64_t* predicate = nullptr,
+      const uint64_t* predicate_nulls = nullptr, int64_t predicate_literal = 0,
+      uint32_t* logical_rows = nullptr) const noexcept;
   [[nodiscard]] std::optional<size_t> Select(
       std::span<const int64_t> input, std::span<const uint64_t> nulls,
       int64_t literal, std::span<uint32_t> indices,

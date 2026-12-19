@@ -42,10 +42,81 @@
 
 namespace tinylamb {
 
-TEST(JitTest, SelectionProjectionKeepsLogicalOrderAndMasksOverflow) {
+static LambScalar AffineStage() {
+  using enum LambScalar::Kind;
+  return {{{kInput, 0},
+           {kLiteral, 0},
+           {kBinary, 0, 1, BinaryOperation::kMultiply},
+           {kLiteral, 1},
+           {kBinary, 2, 3, BinaryOperation::kAdd}}};
+}
+
+TEST(JitTest, ScalarStagePreservesChildErrorsAndValidatesOperands) {
+  using enum LambScalar::Kind;
   using Op = BinaryOperation;
-  EXPECT_FALSE(JitInt64Kernels::CompileSelectionProjection(Op::kAdd));
-  auto kernel = JitInt64Kernels::CompileSelectionProjection(Op::kGreaterThan);
+  LambScalar program{{{kInput, 0},
+                      {kInput, 1},
+                      {kLiteral, 0},
+                      {kBinary, 0, 2, Op::kAdd},
+                      {kBinary, 3, 1, Op::kSubtract}}};
+  auto invalid = program;
+  invalid.code[3].rhs = 3;
+  EXPECT_FALSE(JitInt64Kernels::CompileStage(invalid));
+  auto kernel = JitInt64Kernels::CompileStage(program);
+  if (!kernel) {
+    ASSERT_FALSE(JitInt64Kernels::Available());
+    return;
+  }
+  const int64_t a[] = {10, INT64_MAX, 2};
+  const int64_t b[] = {4, -1, INT64_MAX};
+  const uint64_t null_a = 2, null_b = 6;
+  LambScalar::Input inputs[] = {{a, nullptr}, {b, &null_b}};
+  const int64_t literals[] = {1};
+  int64_t out[3]{};
+  uint8_t nulls[3]{};
+
+  EXPECT_EQ(kernel->RunStage(inputs, literals, nullptr, 2, out, nulls),
+            UINT64_MAX);
+  inputs[0].nulls = &null_a;
+  ASSERT_EQ(kernel->RunStage(inputs, literals, nullptr, 3, out, nulls), 3U);
+
+  EXPECT_EQ(out[0], 7);
+  EXPECT_EQ(nulls[0], 0);
+  EXPECT_EQ(nulls[1], 1);
+  EXPECT_EQ(nulls[2], 1);
+}
+
+TEST(JitTest, ScalarStageCacheSeparatesOperandsAndOpcodes) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  const int64_t a[] = {1, 3}, b[] = {5, 9};
+  const LambScalar::Input inputs[] = {{a, nullptr}, {b, nullptr}};
+  const uint32_t selected[] = {1, 0, 1};
+  for (const auto& [op, lhs, rhs, expected] :
+       {std::tuple{Op::kSubtract, 0U, 1U, -6},
+        std::tuple{Op::kSubtract, 1U, 0U, 6},
+        std::tuple{Op::kMultiply, 1U, 0U, 27},
+        std::tuple{Op::kMultiply, 1U, 1U, 81}}) {
+    LambScalar program{{{kInput, 0}, {kInput, 1}, {kBinary, lhs, rhs, op}}};
+    auto kernel = JitInt64Kernels::CompileStage(program);
+    ASSERT_TRUE(kernel);
+    int64_t out[3]{};
+    uint8_t nulls[3]{99, 99, 99};
+
+    const auto n = kernel->RunStage(inputs, nullptr, selected, 3, out, nulls);
+
+    ASSERT_EQ(n, 3U);
+    EXPECT_EQ(out[0], expected);
+    EXPECT_EQ(out[2], expected);
+    for (auto bit : nulls) EXPECT_EQ(bit, 0);
+  }
+}
+
+TEST(JitTest, ScalarStageKeepsLogicalOrderAndMasksOverflow) {
+  using Op = BinaryOperation;
+  EXPECT_FALSE(JitInt64Kernels::CompileStage(AffineStage(), Op::kAdd));
+  auto kernel = JitInt64Kernels::CompileStage(AffineStage(), Op::kGreaterThan);
   if (!kernel) {
     ASSERT_FALSE(JitInt64Kernels::Available());
     return;
@@ -66,9 +137,11 @@ TEST(JitTest, SelectionProjectionKeepsLogicalOrderAndMasksOverflow) {
   missing.fill(99);
   logical.fill(99);
   auto run = [&](uint64_t n, int64_t factor, int64_t offset) {
-    return kernel->SelectProjectChecked(
-        predicate.data(), filter_nulls, values.data(), value_nulls, selected, n,
-        0, factor, offset, output.data(), missing.data(), logical.data());
+    const LambScalar::Input input{values.data(), value_nulls};
+    const int64_t literals[] = {factor, offset};
+    return kernel->RunStage(&input, literals, selected, n, output.data(),
+                            missing.data(), predicate.data(), filter_nulls, 0,
+                            logical.data());
   };
 
   EXPECT_EQ(run(0, 2, 1), 0U);
@@ -83,10 +156,10 @@ TEST(JitTest, SelectionProjectionKeepsLogicalOrderAndMasksOverflow) {
   EXPECT_EQ(run(7, 1, -1), UINT64_MAX);
 }
 
-TEST(JitTest, SelectionProjectionAcceptsAliasedInputsAndReboundConstants) {
+TEST(JitTest, ScalarStageAcceptsAliasedInputsAndReboundConstants) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  auto kernel = JitInt64Kernels::CompileSelectionProjection(
-      BinaryOperation::kLessThanEquals);
+  auto kernel = JitInt64Kernels::CompileStage(AffineStage(),
+                                              BinaryOperation::kLessThanEquals);
   ASSERT_TRUE(kernel);
   std::array<int64_t, 1024> input{}, output{};
   std::iota(input.begin(), input.end(), -512);
@@ -98,10 +171,13 @@ TEST(JitTest, SelectionProjectionAcceptsAliasedInputsAndReboundConstants) {
     for (unsigned mask = 0; mask < 4; ++mask) {
       missing.fill(99);
       const int64_t literal = 511 - mask;
-      const auto count = kernel->SelectProjectChecked(
-          input.data(), mask & 1 ? bitmap.data() : nullptr, input.data(),
-          mask & 2 ? bitmap.data() : nullptr, nullptr, n, literal, -2, mask,
-          output.data(), missing.data(), logical.data());
+      const LambScalar::Input column{input.data(),
+                                     mask & 2 ? bitmap.data() : nullptr};
+      const int64_t literals[] = {-2, mask};
+      const auto count = kernel->RunStage(
+          &column, literals, nullptr, n, output.data(), missing.data(),
+          input.data(), mask & 1 ? bitmap.data() : nullptr, literal,
+          logical.data());
 
       size_t expected = 0;
       for (size_t i = 0; i < n; ++i) {
@@ -1710,14 +1786,16 @@ TEST(JitTest, StageFilterProjectSelectedRowErrorSemantics) {
     }
   }
 
-  auto add = JitInt64Kernels::CompileSelectionProjection(Op::kLessThan);
+  auto add = JitInt64Kernels::CompileStage(AffineStage(), Op::kLessThan);
   ASSERT_TRUE(add);
   std::array<int64_t, 4> out{};
   std::array<uint8_t, 4> nulls{};
   auto run = [&](int64_t literal) {
-    return add->SelectProjectChecked(xs.data(), nullptr, xs.data(), nullptr,
-                                     nullptr, xs.size(), literal, 1, INT64_MAX,
-                                     out.data(), nulls.data(), rows.data());
+    const LambScalar::Input column{xs.data(), nullptr};
+    const int64_t literals[] = {1, INT64_MAX};
+    return add->RunStage(&column, literals, nullptr, xs.size(), out.data(),
+                         nulls.data(), xs.data(), nullptr, literal,
+                         rows.data());
   };
 
   ASSERT_EQ(run(1), 2U);
@@ -2122,17 +2200,19 @@ TEST(JitTest, BranchlessEvaluateRejectsAliasedOutputBuffers) {
 
 TEST(JitTest, StageFilterProjectReturnsSelectedInputIndices) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  auto kernel = JitInt64Kernels::CompileSelectionProjection(
-      BinaryOperation::kGreaterThan);
+  auto kernel = JitInt64Kernels::CompileStage(AffineStage(),
+                                              BinaryOperation::kGreaterThan);
   ASSERT_TRUE(kernel);
   const std::array<int64_t, 4> values{0, 5, 1, 9};
   std::array<int64_t, 4> output{};
   std::array<uint8_t, 4> nulls{};
   std::array<uint32_t, 4> indices{};
 
-  const auto count = kernel->SelectProjectChecked(
-      values.data(), nullptr, values.data(), nullptr, nullptr, values.size(), 1,
-      1, 0, output.data(), nulls.data(), indices.data());
+  const LambScalar::Input input{values.data(), nullptr};
+  const int64_t literals[] = {1, 0};
+  const auto count =
+      kernel->RunStage(&input, literals, nullptr, values.size(), output.data(),
+                       nulls.data(), values.data(), nullptr, 1, indices.data());
 
   ASSERT_EQ(count, 2U);
   EXPECT_EQ(output[0], 5);
