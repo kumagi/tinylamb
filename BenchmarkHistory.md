@@ -35,6 +35,85 @@ Worker spill was zero. Peak RSS across the main five-query runs changed from
 84,616 to 81,472 KiB on the client and 229,504 to 229,700 KiB on the worker.
 The measurement sources and logs are in `/mnt/sandbox/bigbench-b1/report`.
 
+## 2026-12-20 — Nested-loop column pruning and nullable LambIR stages
+
+TPC-H SF1, 22 queries, CPUs 0–7, the same binary64 data and embedded
+harness as the comparison below. Each A/B pair ran in both orders with
+one warmup and three measurements per query per order. Times sum
+per-query medians of elapsed time minus preparation, including collection.
+Ratios compare the new revision to its own baseline. Drop-best excludes
+the largest relative win. The p90 is the 20th of 22 sorted ratios.
+Revisions were measured under varying concurrent test and build load.
+Use paired comparisons only. In particular, the combined change uses the
+engine from `e0eb6b8f` as its baseline.
+
+| Change | Threads | Before → after ms | Geo | Median | p90 | Wins | Drop-best geo | Peak RSS MiB before → after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Chunk predicates 87033bde | 1 | 2361.99 → 2267.13 | 0.960 | 0.963 | 0.989 | 21 | 0.963 | 1416.4 → 1416.2 |
+| Chunk predicates 87033bde | 8 | 463.89 → 460.85 | 0.989 | 0.989 | 1.066 | 14 | 0.999 | 1398.2 → 1397.1 |
+| Selected filters d8180507 | 1 | 2284.40 → 2229.48 | 0.970 | 0.975 | 1.014 | 19 | 0.976 | 1416.4 → 1421.0 |
+| Selected filters d8180507 | 8 | 460.21 → 448.76 | 0.954 | 0.962 | 1.092 | 13 | 0.966 | 1398.1 → 1396.0 |
+| Disjoint recursive runs ca926729 | 1 | 2342.32 → 2321.13 | 1.002 | 1.001 | 1.059 | 11 | 1.007 | 1416.6 → 1416.2 |
+| Disjoint recursive runs ca926729 | 8 | 506.65 → 495.42 | 0.963 | 0.984 | 1.071 | 12 | 0.973 | 1389.6 → 1400.4 |
+| Decoded frame reuse 3fc3b63e | 1 | 2254.61 → 2323.35 | 1.017 | 1.021 | 1.050 | 6 | 1.020 | 1415.7 → 1416.4 |
+| Decoded frame reuse 3fc3b63e | 8 | 524.79 → 552.74 | 1.062 | 1.057 | 1.191 | 5 | 1.069 | 1397.8 → 1391.6 |
+| Join column pruning 6edff02e | 1 | 2441.03 → 2537.49 | 1.028 | 1.017 | 1.094 | 4 | 1.032 | 1416.2 → 1416.3 |
+| Join column pruning 6edff02e | 8 | 505.32 → 470.95 | 0.948 | 0.950 | 1.057 | 15 | 0.958 | 1396.2 → 1395.3 |
+| Nullable projection ac7f8d8a | 1 | 2559.73 → 2461.64 | 0.973 | 0.978 | 1.011 | 16 | 0.977 | 1415.8 → 1415.3 |
+| Nullable projection ac7f8d8a | 8 | 505.12 → 648.63 | 1.207 | 1.178 | 1.662 | 2 | 1.226 | 1395.6 → 1395.1 |
+| Projection retest | 1 | 2336.08 → 2393.43 | 1.027 | 1.018 | 1.072 | 4 | 1.030 | 1415.5 → 1416.6 |
+| Projection retest | 8 | 407.26 → 398.39 | 0.992 | 0.990 | 1.065 | 12 | 1.001 | 1392.9 → 1396.4 |
+| Projection retest 2 | 1 | 2214.13 → 2201.37 | 0.996 | 0.996 | 1.016 | 13 | 0.998 | 1416.3 → 1417.0 |
+| Projection retest 2 | 8 | 419.77 → 415.40 | 0.997 | 1.016 | 1.067 | 10 | 1.007 | 1395.2 → 1393.9 |
+| Combined | 1 | 2091.00 → 2073.57 | 0.990 | 0.995 | 1.014 | 15 | 0.992 | 1416.7 → 1416.7 |
+| Combined | 8 | 341.66 → 341.03 | 0.990 | 0.991 | 1.020 | 14 | 0.993 | 1396.4 → 1395.6 |
+
+Each pair matched across 352 comparisons including warmups (relative
+and absolute floating tolerance 1e-8). No TPC-H run spilled. The first
+nullable projection comparison failed the 8T performance gate. Neither
+binary called the direct projection kernel on that workload. The retest
+separated our fuzz workers from the benchmark cores and ran after CTest.
+
+A separate SQL check used 4,096 rows with an INT64 NULL every seventh
+row. Adding five and multiplying by two produced all expected values.
+The direct projection count rose from zero to eight calls, or four
+calls when filtering to the first 2,048 rows. In two orders with 60 warm
+samples per variant, 1T medians changed from 194.2 to 194.9 µs and
+126.8 to 125.6 µs respectively. This shows coverage. The latency changes
+were small and p90 rose in both cases.
+
+The OOC fault sweep from seed 232 originally exceeded the unchanged
+120 s operation watchdog. With chunk predicates alone a separate
+diagnostic replay with a longer watchdog took 175.90 s and spilled
+93,351,639,368 bytes. After narrowing the join, replay at the original
+limit completed in 102.45 s with 77,418,848,379 bytes spilled, 1,677
+statements and 438 checks. A shortened 24-point sweep on 797 rows
+isolates repeated recursive DISTINCT writes. Appending disjoint runs
+cut spill from 1,616,972,040 to 136,127,424 bytes. After column pruning
+it reached 119,881,776 bytes, and time fell from 10.82 to 4.21 s relative
+to decoded frame reuse alone. These are diagnostic runs on a shared host.
+
+
+### Native comparison at ac7f8d8a
+
+Both engines returned matching answers on all 22 queries at both
+thread counts. The setup follows the native comparison below with two
+warmups and seven measured runs. Fuzz workers and compilation ran on
+other cores of the same machine. The execution column excludes tinylamb
+preparation. The paired columns include preparation and collection.
+First invocation totals sum each query's first call.
+
+| Threads | Warm exec ms | Warm ms tinylamb / DuckDB | First ms tinylamb / DuckDB | Wins | Geo / median / p90 | Drop-best geo |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 2043.51 | 2048.62 / 1643.66 | 2982.09 / 1898.17 | 4 | 1.681 / 2.187 / 2.524 | 1.840 |
+| 8 | 369.23 | 374.38 / 381.22 | 1193.61 / 438.93 | 6 | 1.162 / 1.379 / 1.985 | 1.253 |
+
+Q21 alone accounted for the 8T lead (28.82 vs 121.29 ms).
+Excluding Q21, totals were 345.56 vs 259.92 ms. Q18 was the largest
+8T loss (47.6 vs 26.4 ms). The 1T totals without Q21 were 1877.99
+vs 969.60 ms. Native logs recorded 81 and 72 direct selection calls
+at 1T and 8T respectively, zero direct projection calls and zero spill.
+
 ## 2026-12-20 — LambIR and DuckDB, TPC-H SF1
 
 Native embedded comparison on CPUs 0–7, tinylamb engine `c19151f9`
