@@ -1,0 +1,10 @@
+-- tinylamb-expr-oracle-test v1
+-- seed: 1638439125117626292
+-- sql: SELECT ((SIGN(-1) AND CHAR_LENGTH('b')) OR ENDS_WITH(UPPER(REPLACE('%', '_\'', 'b')), ''));
+-- sexpr: (or (and (sign (i -1)) (char_length (s 'b'))) (ends_with (upper (replace (s '%') (s '_''') (s 'b'))) (s '')))
+-- reference: THROW(AND requires BOOL operands)
+-- actual: REWRITE-MISMATCH shrunk=((0 AND NULL) OR NULL) | engine=1 | rel_engine=1
+-- engine_ran: true
+-- extended_ops: true
+-- failure: rewrite equivalence failed + engine mismatch + relational engine mismatch
+-- cross-check: printf '%s' '(or (and (sign (i -1)) (char_length (s '\''b'\''))) (ends_with (upper (replace (s '\''%'\'') (s '\''_'\'''\'''\'') (s '\''b'\''))) (s '\'''\'')))' | python3 scripts/expr_oracle.py

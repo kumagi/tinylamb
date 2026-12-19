@@ -1780,6 +1780,19 @@ TEST(ExpressionRewriteTest, FactorCommonAndFromOr) {
   EXPECT_EQ(rewritten->AsBinaryExpression().Op(), BinaryOperation::kAnd);
 }
 
+TEST(ExpressionRewriteTest, FactoringPreservesInvalidBooleanOperand) {
+  const auto invalid = ConstantValueExp(Value(int64_t{-1}));
+  const auto yes = ConstantValueExp(Value(true));
+  const auto original = BinaryExpressionExp(
+      BinaryExpressionExp(invalid, BinaryOperation::kAnd, yes),
+      BinaryOperation::kOr, yes);
+
+  const auto result =
+      ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(original);
+
+  EXPECT_FALSE(result->TryEvaluate(Row{}, Schema{}).HasValue());
+}
+
 TEST(ExpressionRewriteTest, FactorCommonAndShortCircuitThrow) {
   ExpressionRewriter rewriter(ExpressionRuleSet::Default());
   Expression x = ColumnValueExp("x");
@@ -3304,12 +3317,15 @@ TEST(ExpressionRewriteTest, CanonicalizeBooleanRejectsNonBooleanColumn) {
 }
 
 TEST(ExpressionRewriteTest, DistributeOrOverAndBudgeted) {
-  const Expression distributed =
-      ExpressionRewriter(ExpressionRuleSet::Default())
-          .Rewrite(BinaryExpressionExp(
-              BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kAnd,
-                                  ColumnValueExp("y")),
-              BinaryOperation::kOr, ColumnValueExp("z")));
+  const Schema schema(
+      "t", {BooleanColumn("x"), BooleanColumn("y"), BooleanColumn("z")});
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+
+  const Expression distributed = rewriter.Rewrite(BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kAnd,
+                          ColumnValueExp("y")),
+      BinaryOperation::kOr, ColumnValueExp("z")));
   // (x AND y) OR z -> (x OR z) AND (y OR z).
   ASSERT_EQ(distributed->Type(), TypeTag::kBinaryExp);
   EXPECT_EQ(distributed->AsBinaryExpression().Op(), BinaryOperation::kAnd);

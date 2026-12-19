@@ -1537,6 +1537,9 @@ E FlattenFn(const FunctionCallExpression& fn, size_t min_n) {
   return (changed && args.size() >= 2) ? FnExp(fn.FuncName(), std::move(args))
                                        : E{};
 }
+// Moving a predicate across a short circuit can also skip its BOOL check.
+bool SafeBooleanOperand(const E& e) { return !NonBool(e) && NoThrow(e); }
+
 E R_FactorAnd(const E& expr) {
   const auto& bin = AsBin(expr);
   const VE left = SplitConjuncts(bin.Left());
@@ -1558,13 +1561,13 @@ E R_FactorAnd(const E& expr) {
           found = true;
           break;
         }
-        r_throw |= !NoThrow(right[ri]);
+        r_throw |= !SafeBooleanOperand(right[ri]);
       }
     }
     if (!found) {
       l_rest.push_back(l);
     }
-    l_throw |= !NoThrow(l);
+    l_throw |= !SafeBooleanOperand(l);
   }
   if (common.empty()) {
     return {};
@@ -1575,7 +1578,7 @@ E R_FactorAnd(const E& expr) {
     }
   }
   if (l_rest.empty() || r_rest.empty()) {
-    return (AllOf(l_rest.empty() ? r_rest : l_rest, NoThrow) &&
+    return (AllOf(l_rest.empty() ? r_rest : l_rest, SafeBooleanOperand) &&
             (common.size() != 1 || !NonBool(common[0])))
                ? CombineConjuncts(common)
                : E{};
@@ -1997,8 +2000,8 @@ E R_DistOrAnd(const E& expr) {
   }
   const VE& and_s = la ? l : r;
   const E& o = la ? bin.Right() : bin.Left();
-  if (and_s.size() > 4 || !NoThrow(o) || !SafeDup(o) ||
-      !AllOf(and_s, NoThrow)) {
+  if (and_s.size() > 4 || !SafeBooleanOperand(o) || !SafeDup(o) ||
+      !AllOf(and_s, SafeBooleanOperand)) {
     return {};
   }
   VE dist;
