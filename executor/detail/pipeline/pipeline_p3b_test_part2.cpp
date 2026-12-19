@@ -9857,5 +9857,139 @@ TEST(PipelineP3bTest, ParallelRowNumberTopKSupportsRenameAndOocSpill) {
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
+TEST(PipelineP3bTest, GroupAggPartialSpillSkewPreservesDistinctCounts) {
+  // Regression for OOC-6 (seed 987) and OOC-7 (seed 1203): when partial_mode_
+  // spills into PumpSkewSorter with shared strippable DISTINCT aggregates,
+  // skew_table_ must retain the original distinct_mode accumulators rather than
+  // the DISTINCT-stripped clones used only by raw-row single_cd sorting.
+  const Schema in_schema(
+      "t",
+      {Column("t", ValueType::kVarChar), Column("pad", ValueType::kVarChar),
+       Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  std::vector<Row> input_rows;
+  input_rows.reserve(256);
+  std::unordered_set<std::string> expected_distinct_pads;
+  int64_t expected_sum_k = 0;
+  int64_t expected_max_k = -1;
+  int64_t expected_xor_k = 0;
+  for (int64_t i = 0; i < 256; ++i) {
+    const std::string pad =
+        "p" + std::to_string(i % 51) + "_" + std::string(120, 'x');
+    expected_distinct_pads.insert(pad);
+    expected_sum_k += i;
+    expected_max_k = std::max(expected_max_k, i);
+    expected_xor_k ^= i;
+    input_rows.push_back(
+        Row({Value("dddd"), Value(std::string(pad)), Value(i), Value(1)}));
+  }
+
+  auto make_cd_pad = []() {
+    return std::make_shared<AggregateExpression>(
+        AggregationType::kCount, ColumnValueExp(ColumnName("t", "pad")),
+        /*distinct=*/true);
+  };
+  auto run_case = [&](const std::vector<Expression>& aggs, size_t op_budget,
+                      bool force_spill, size_t workers,
+                      uint64_t* spill_bytes_out) -> std::vector<Row> {
+    const TestKnobsGuard knobs(op_budget, force_spill);
+    std::vector<Column> out_cols{Column("t", ValueType::kVarChar)};
+    for (size_t i = 0; i < aggs.size(); ++i) {
+      out_cols.emplace_back("a" + std::to_string(i), ValueType::kInt64);
+    }
+    const Schema out_schema("out", std::move(out_cols));
+    auto sink = std::make_shared<OocGroupAggSink>(
+        in_schema,
+        std::vector<Expression>{ColumnValueExp(ColumnName("t", "t"))}, aggs,
+        out_schema, "GroupAggPartialDistinct");
+    PipelineContext pctx(nullptr, QueryMemoryGrant{});
+    EXPECT_EQ(sink->Init(&pctx, workers), Status::kSuccess);
+    for (size_t w = 0; w < workers; ++w) {
+      DataChunk dc(in_schema, 256);
+      for (size_t i = w; i < input_rows.size(); i += workers) {
+        dc.Append(input_rows[i]);
+      }
+      if (dc.Size() > 0) {
+        EXPECT_EQ(sink->Consume(&pctx, w, dc), Status::kSuccess);
+      }
+      if (force_spill) {
+        EXPECT_EQ(sink->OnSpillRequested(&pctx, w), Status::kSuccess);
+      }
+    }
+    EXPECT_EQ(sink->Combine(&pctx), Status::kSuccess);
+    auto src_or = sink->Finalize(&pctx);
+    EXPECT_TRUE(src_or.HasValue()) << src_or.GetStatus();
+    if (!src_or.HasValue()) {
+      return {};
+    }
+    std::shared_ptr<PipelineSource> src = src_or.MoveValue();
+    EXPECT_EQ(src->Open(&pctx), Status::kSuccess);
+    std::vector<Row> rows;
+    DataChunk out_dc(out_schema, 64);
+    while (true) {
+      auto next = src->NextBatch(&pctx, &out_dc, 64);
+      EXPECT_TRUE(next.HasValue()) << next.GetStatus();
+      if (!next.HasValue() || !next.Value()) {
+        break;
+      }
+      for (size_t r = 0; r < out_dc.Size(); ++r) {
+        rows.push_back(out_dc.RowAt(r));
+      }
+      out_dc.Reset();
+    }
+    if (spill_bytes_out != nullptr) {
+      *spill_bytes_out = pctx.spill_store.Stats().bytes_written;
+    }
+    return rows;
+  };
+
+  // Both duplicate COUNT(DISTINCT pad) (OOC-7) and single COUNT(DISTINCT pad)
+  // (OOC-6) must match the independent expected set cardinality (51) across
+  // in-memory, low-budget, and force-spill for 1 worker and 4 workers.
+  const std::vector<Expression> dup_aggs{
+      make_cd_pad(), make_cd_pad(),
+      std::make_shared<AggregateExpression>(
+          AggregationType::kSum, ColumnValueExp(ColumnName("t", "k"))),
+      std::make_shared<AggregateExpression>(
+          AggregationType::kMax, ColumnValueExp(ColumnName("t", "k")))};
+  const std::vector<Expression> single_aggs{
+      make_cd_pad(),
+      std::make_shared<AggregateExpression>(
+          AggregationType::kCount, ColumnValueExp(ColumnName("t", "v"))),
+      std::make_shared<AggregateExpression>(
+          AggregationType::kBitXor, ColumnValueExp(ColumnName("t", "k")))};
+
+  const int64_t expected_cd =
+      static_cast<int64_t>(expected_distinct_pads.size());
+  for (const size_t workers : {size_t{1}, size_t{4}}) {
+    for (const auto& [budget, force] : std::vector<std::pair<size_t, bool>>{
+             {0, false}, {65536, false}, {32768, true}}) {
+      uint64_t dup_spill_bytes = 0;
+      const std::vector<Row> dup_rows =
+          run_case(dup_aggs, budget, force, workers, &dup_spill_bytes);
+      if (force) {
+        EXPECT_GT(dup_spill_bytes, 0U);
+      }
+      ASSERT_EQ(dup_rows.size(), 1U);
+      EXPECT_EQ(dup_rows[0][0], Value("dddd"));
+      EXPECT_EQ(dup_rows[0][1], Value(expected_cd));
+      EXPECT_EQ(dup_rows[0][2], Value(expected_cd));
+      EXPECT_EQ(dup_rows[0][3], Value(expected_sum_k));
+      EXPECT_EQ(dup_rows[0][4], Value(expected_max_k));
+
+      uint64_t single_spill_bytes = 0;
+      const std::vector<Row> single_rows =
+          run_case(single_aggs, budget, force, workers, &single_spill_bytes);
+      if (force) {
+        EXPECT_GT(single_spill_bytes, 0U);
+      }
+      ASSERT_EQ(single_rows.size(), 1U);
+      EXPECT_EQ(single_rows[0][0], Value("dddd"));
+      EXPECT_EQ(single_rows[0][1], Value(expected_cd));
+      EXPECT_EQ(single_rows[0][2], Value(int64_t{256}));
+      EXPECT_EQ(single_rows[0][3], Value(expected_xor_k));
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

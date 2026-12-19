@@ -2046,10 +2046,13 @@ class
 
       if (!have_active_skew_key_) {
         active_skew_key_ = std::move(cur_key);
+        // Only use the DISTINCT-stripped clones on the single_cd raw-sort path.
+        // In partial_mode_, MergePackedPartialStates merges serialized DISTINCT
+        // partial states using shapes_[a], so skew_table_ must hold the
+        // original distinct_mode accumulators (otherwise Finish() returns
+        // count_ == 0).
         skew_table_ = std::make_unique<PipelineGroupTable>(
-            &input_schema_, !skew_strip_aggregates_.empty()
-                                ? &skew_table_aggregates_
-                                : &aggregates_);
+            &input_schema_, single_cd ? &skew_table_aggregates_ : &aggregates_);
         ASSIGN_OR_RETURN(size_t, gid,
                          skew_table_->FindOrCreate(active_skew_key_));
         (void)gid;

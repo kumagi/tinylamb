@@ -1,0 +1,14 @@
+-- sql_ooc_fuzzer regression
+-- seed: 987
+-- profile: pool=0 columnar=65536 opmem=0 spill=0 temp=0 route=0
+-- failure: budget-invariance mismatch [groupby+distinct] (same query, different memory knobs) :: op 9 `q ord=0 heavy=1 take=-1 nv=2 vs=192307290 ex=0 snap=0 :: SELECT COUNT(*), SUM(MOD(FARM_FINGERPRINT(s), 1000003)), BIT_XOR(FARM_FINGERPRINT(s)) FROM (SELECT CONC...(484B)`: budget-invariance mismatch [groupby+distinct] (same query, different memory knobs): SELECT COUNT(*), SUM(MOD(FARM_FINGERPRINT(s), 1000003)), BIT_XOR(FARM_FINGERPRINT(s)) FROM (SELECT CONCAT(IFNULL(c1, '~'), '|', IFNULL(CAST(c2 AS STRING), '~'), '|', IFNULL(CAST(c3 AS STRING), '~'), '|', IFNULL(CAST(c4 AS STRING), '~'), '|', IFNULL(CAS
+create t0 1 7 2 3 1 1
+create t1 2 182 2097
+ins_bulk t0 4683 7705 706
+ins_bulk t1 1 189 782
+ins_bulk t1 190 464 427
+ins_bulk t1 465 758 492
+ins_bulk t1 759 1228 899
+ins_copy t1 t0 5527 5677 151
+compact t1
+q ord=0 heavy=1 take=-1 nv=2 vs=192307290 ex=0 snap=0 :: SELECT COUNT(*), SUM(MOD(FARM_FINGERPRINT(s), 1000003)), BIT_XOR(FARM_FINGERPRINT(s)) FROM (SELECT CONCAT(IFNULL(c1, '~'), '|', IFNULL(CAST(c2 AS STRING), '~'), '|', IFNULL(CAST(c3 AS STRING), '~'), '|', IFNULL(CAST(c4 AS STRING), '~'), '|', IFNULL(CAST(c5 AS STRING), '~'), '|') AS s FROM (SELECT pad AS c1, COUNT(v) AS c2, SUM(k * g) AS c3, COUNT(DISTINCT pad) AS c4, BIT_XOR(k) AS c5 FROM t1 GROUP BY 1 HAVING COUNT(*) > 3))

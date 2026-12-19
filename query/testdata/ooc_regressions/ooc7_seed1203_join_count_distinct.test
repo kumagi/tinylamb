@@ -1,0 +1,12 @@
+-- sql_ooc_fuzzer regression
+-- seed: 1203
+-- profile: pool=0 columnar=65536 opmem=0 spill=0 temp=0 route=0
+-- failure: budget-invariance mismatch [join+groupby+distinct+orderby] (same query, different memory knobs) :: op 7 `q ord=1 heavy=1 take=-1 nv=2 vs=560846905 ex=0 snap=0 :: SELECT a.t AS c1, COUNT(DISTINCT a.pad) AS c2, COUNT(DISTINCT a.pad) AS c3, SUM(LENGTH(a.pad)) AS c4, M...(247B)`: budget-invariance mismatch [join+groupby+distinct+orderby] (same query, different memory knobs): SELECT a.t AS c1, COUNT(DISTINCT a.pad) AS c2, COUNT(DISTINCT a.pad) AS c3, SUM(LENGTH(a.pad)) AS c4, MAX(a.k) AS c5 FROM t1 a JOIN t0 b ON a.k = b.k WHERE a.t = 'dddd' GROUP BY 1 ORDER BY 1 |   reference {opmem=0 spill=0 temp
+create t0 39 6 23
+create t1 2 21847 2271
+ins_bulk t0 1 3742 145
+ins_bulk t1 1 259 79
+commit
+checkpoint
+knob opmem 1048576
+q ord=1 heavy=1 take=-1 nv=2 vs=560846905 ex=0 snap=0 :: SELECT a.t AS c1, COUNT(DISTINCT a.pad) AS c2, COUNT(DISTINCT a.pad) AS c3, SUM(LENGTH(a.pad)) AS c4, MAX(a.k) AS c5 FROM t1 a JOIN t0 b ON a.k = b.k WHERE a.t = 'dddd' GROUP BY 1 ORDER BY 1
