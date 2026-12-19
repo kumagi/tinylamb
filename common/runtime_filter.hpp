@@ -246,6 +246,125 @@ class
     }
     return rejected;
   }
+
+  // Batch-evaluate the filter over `n` rows (`first == true` initializes
+  // `out_sel` from `0..n-1`; `first == false` filters `out_sel` in place).
+  // Hoists adaptive mode and filter pointers out of the per-row loop.
+  void FilterBatch(const int64_t* __restrict keys,
+                   const uint8_t* __restrict nulls, size_t n, bool first,
+                   std::vector<uint32_t>* out_sel) const noexcept {
+    if (reject_all_) [[unlikely]] {
+      out_sel->clear();
+      return;
+    }
+    const uint8_t amode = adaptive_mode_.load(std::memory_order_acquire);
+    if (amode == Mode(AdaptiveMode::kBypassed)) {
+      const size_t cnt = first ? n : out_sel->size();
+      adaptive_bypass_saved_.fetch_add(cnt, std::memory_order_relaxed);
+      if (first) {
+        out_sel->resize(n);
+        if (nulls == nullptr) {
+          for (size_t i = 0; i < n; ++i) {
+            (*out_sel)[i] = static_cast<uint32_t>(i);
+          }
+        } else {
+          size_t out_n = 0;
+          for (size_t i = 0; i < n; ++i) {
+            if (nulls[i] == 0U) {
+              (*out_sel)[out_n++] = static_cast<uint32_t>(i);
+            }
+          }
+          out_sel->resize(out_n);
+        }
+      } else if (nulls != nullptr) {
+        size_t out_n = 0;
+        for (const uint32_t r : *out_sel) {
+          if (nulls[r] == 0U) {
+            (*out_sel)[out_n++] = r;
+          }
+        }
+        out_sel->resize(out_n);
+      }
+      return;
+    }
+    auto run_loop = [&](auto&& keep_key) noexcept {
+      if (first) {
+        out_sel->clear();
+        if (nulls == nullptr) {
+          for (size_t i = 0; i < n; ++i) {
+            if (keep_key(keys[i])) {
+              out_sel->push_back(static_cast<uint32_t>(i));
+            }
+          }
+        } else {
+          for (size_t i = 0; i < n; ++i) {
+            if (nulls[i] == 0U && keep_key(keys[i])) {
+              out_sel->push_back(static_cast<uint32_t>(i));
+            }
+          }
+        }
+      } else {
+        size_t out_n = 0;
+        if (nulls == nullptr) {
+          for (const uint32_t r : *out_sel) {
+            if (keep_key(keys[r])) {
+              (*out_sel)[out_n++] = r;
+            }
+          }
+        } else {
+          for (const uint32_t r : *out_sel) {
+            if (nulls[r] == 0U && keep_key(keys[r])) {
+              (*out_sel)[out_n++] = r;
+            }
+          }
+        }
+        out_sel->resize(out_n);
+      }
+    };
+    if (amode == Mode(AdaptiveMode::kSampling)) [[unlikely]] {
+      run_loop([this](int64_t k) noexcept { return !Reject(k); });
+      return;
+    }
+    const bool bounds = has_bounds_;
+    const int64_t lo = lo_;
+    const int64_t hi = hi_;
+    if (has_dense_bits_) {
+      const uint64_t* __restrict bits = dense_bits_.data();
+      const uint64_t lo_u = static_cast<uint64_t>(lo);
+      run_loop([bounds, lo, hi, lo_u, bits](int64_t k) noexcept {
+        if (bounds && (k < lo || k > hi)) {
+          return false;
+        }
+        const uint64_t off = static_cast<uint64_t>(k) - lo_u;
+        return (bits[off >> 6] & (uint64_t{1} << (off & 63U))) != 0;
+      });
+      return;
+    }
+    if (blocked_bloom_only_) {
+      const uint64_t* __restrict words = blocked_bloom_words_;
+      const uint64_t mask = blocked_bloom_mask_;
+      run_loop([bounds, lo, hi, words, mask](int64_t k) noexcept {
+        if (bounds && (k < lo || k > hi)) {
+          return false;
+        }
+        const uint64_t z = BlockedBloomRuntimeFilter::MixKey(k);
+        const uint64_t m = BlockedBloomRuntimeFilter::WordMask(z);
+        return (words[(z >> 32U) & mask] & m) == m;
+      });
+      return;
+    }
+    run_loop([this, bounds, lo, hi](int64_t k) noexcept {
+      if (bounds && (k < lo || k > hi)) {
+        return false;
+      }
+      for (const auto& part : parts_) {
+        if (part->Reject(k)) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }
   [[nodiscard]] bool RejectRange(int64_t min_key,
                                  int64_t max_key) const noexcept;
 

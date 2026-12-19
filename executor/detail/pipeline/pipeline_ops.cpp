@@ -3015,9 +3015,7 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
         cb.MaterializeIntSlice(r0, take, tmp_ints.data());
         data = tmp_ints.data();
       }
-      FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
-        return (nulls == nullptr || nulls[r] == 0U) && !grp.Reject(data[r]);
-      });
+      grp.FilterBatch(data, nulls, take, first, out_sel);
       first = false;
       if (before > out_sel->size()) {
         grp.RecordRejected(before - out_sel->size());
@@ -3045,26 +3043,39 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
       const uint8_t* rnulls = (rcb.has_null && rcb.Nulls().size() >= r0 + take)
                                   ? (rcb.Nulls().data() + r0)
                                   : nullptr;
-      const int64_t* ld = nullptr;
-      if (!cb.int_cells.empty()) {
-        ld = cb.int_cells.data() + r0;
+      if (!first && out_sel->size() * 4 < take) {
+        size_t out_n = 0;
+        for (const uint32_t r : *out_sel) {
+          if ((nulls == nullptr || nulls[r] == 0U) &&
+              (rnulls == nullptr || rnulls[r] == 0U) &&
+              relational_detail::ComparePositional(p.op, cb.IntValueAt(r0 + r),
+                                                   rcb.IntValueAt(r0 + r))) {
+            (*out_sel)[out_n++] = r;
+          }
+        }
+        out_sel->resize(out_n);
       } else {
-        cb.MaterializeIntSlice(r0, take, tmp_ints.data());
-        ld = tmp_ints.data();
+        const int64_t* ld = nullptr;
+        if (!cb.int_cells.empty()) {
+          ld = cb.int_cells.data() + r0;
+        } else {
+          cb.MaterializeIntSlice(r0, take, tmp_ints.data());
+          ld = tmp_ints.data();
+        }
+        const int64_t* rd = nullptr;
+        if (!rcb.int_cells.empty()) {
+          rd = rcb.int_cells.data() + r0;
+        } else {
+          rcb.MaterializeIntSlice(r0, take, tmp_rints.data());
+          rd = tmp_rints.data();
+        }
+        FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
+          return (nulls == nullptr || nulls[r] == 0U) &&
+                 (rnulls == nullptr || rnulls[r] == 0U) &&
+                 relational_detail::ComparePositional(p.op, ld[r], rd[r]);
+        });
+        first = false;
       }
-      const int64_t* rd = nullptr;
-      if (!rcb.int_cells.empty()) {
-        rd = rcb.int_cells.data() + r0;
-      } else {
-        rcb.MaterializeIntSlice(r0, take, tmp_rints.data());
-        rd = tmp_rints.data();
-      }
-      FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
-        return (nulls == nullptr || nulls[r] == 0U) &&
-               (rnulls == nullptr || rnulls[r] == 0U) &&
-               relational_detail::ComparePositional(p.op, ld[r], rd[r]);
-      });
-      first = false;
       if (out_sel->empty()) {
         return true;
       }
