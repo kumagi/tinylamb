@@ -175,6 +175,24 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
 }
 
 namespace {
+// The kernel produces every computed value. Only direct references can
+// be gathered from its logical selection without evaluating more SQL.
+bool CoversProjection(const LambProjectionStage& stage, const LambOp& map,
+                      const Schema& input) {
+  size_t item = 0;
+  const auto& required = map.inputs.front().required;
+  for (size_t i = 0; i < map.columns.size(); ++i) {
+    if (item < stage.items.size() && stage.items[item].output == i) {
+      ++item;
+      continue;
+    }
+    auto slot =
+        high_detail::ResolveColumnExprOffset(input, map.columns[i].expression);
+    if (!slot || *slot >= required.size() || required[*slot] != 1) return false;
+  }
+  return item != 0 && item == stage.items.size();
+}
+
 bool SimpleAggregate(const AggregateExpression& agg) {
   return !agg.Distinct() && !agg.HasWhereFilter() && !agg.NeedsGroupContext() &&
          !agg.HasInnerGroupBy() && agg.InnerOrderBy().empty();
@@ -1052,8 +1070,8 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         if (map->filter_origin) {
           const auto& src = code[n.inputs.front().producer];
           if (!src.FilterStage() || src.origin != *map->filter_origin ||
-              n.columns.size() != 1 || n.shared_cte || src.shared_cte ||
-              !src.regions.empty() || !n.regions.empty())
+              !CoversProjection(*map, n, input) || n.shared_cte ||
+              src.shared_cte || !src.regions.empty() || !n.regions.empty())
             return invalid("invalid selection for projection");
         }
         size_t next = 0;
@@ -1376,7 +1394,7 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
       if (stage) {
         const size_t src = node.inputs.front().producer;
         const auto& filter = nodes_[src];
-        if (node.columns.size() == 1 && !node.shared_cte &&
+        if (CoversProjection(*stage, node, schema) && !node.shared_cte &&
             !filter.shared_cte && edit.Users(src).size() == 1 &&
             filter.FilterStage() && filter.regions.empty() &&
             node.regions.empty())

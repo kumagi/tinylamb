@@ -299,13 +299,13 @@ PartitionState は常駐、分割済み、再読み込み中の三状態を持�
 
 ブロッキングステージの初期化、ワーカーの実行と合流、Combine、Finalize、公開は Executor の `StageFrame::Run` が順に実行する。途中で失敗した場合は出力やハッシュ表を公開しない。入力件数だけで確定した結果は同じ公開処理へ渡す。文の実行は期限を確認してハンドラを一度だけ呼び、遅延実行する更新カーソルを先読みしない。これらの制御はコンパイルしない。EXPLAIN ANALYZE の `llvm_stages` と `interpreted_stages` は実行したステージのバッチ制御がネイティブか C++ かを数える。文の効果や個々の式のコンパイル数は含まない。
 
-[LambIR の整数比較と射影](74-lambir.md) は `CodegenBuilder` から LLVM IR を直接生成する。隣接する Filter と単一出力の Project が融合候補なら、先頭のスロットを `kFilterProject` として両方のスロットを残す。LLVM と C++ のどちらも、空入力では演算を省き、非空入力ではバッチごとに `kTryPair` の戻り値で実行を分ける。
+[LambIR の数値比較と射影](74-lambir.md) は `CodegenBuilder` から LLVM IR を直接生成する。隣接する Filter と Project が融合候補なら、先頭のスロットを `kFilterProject` として両方のスロットを残す。LLVM と C++ のどちらも、空入力では演算を省き、非空入力ではバッチごとに `kTryPair` の戻り値で実行を分ける。
 
 - 0 なら一時出力を採用済みなので、2 スロットを飛ばす。結果が空なら後続の演算を省き、公開処理へ進む。
 - 正なら入力を変更せず、元の Filter から処理する。個別の選択と射影にはそれぞれの JIT を利用できる。融合中の桁あふれも一時出力を破棄し、この経路でエラーを確定する。
 - 負ならキャンセルなどの失敗を伝え、そのバッチを再試行せず公開前に終了する。
 
-旧 `JitStageProgram` は本番の呼び出し元がなく、廃止した。現在の融合は符号付き INT64 列と定数の比較、および通過行から単一列を作る検査付き射影までである。複数出力の射影は個別に実行する。後続の集約では [OocGroupAggSink](../../executor/detail/pipeline/ooc_group_agg_sink.cpp) がグループと引数列を準備し、対応する状態更新だけを `JitGroupAggKernel` に渡す。フィルタからスカラー集約までを一括生成する経路はない。
+旧 `JitStageProgram` は本番の呼び出し元がなく、廃止した。選択単独、単一射影、複数射影の LLVM 生成器と ABI は共通である。融合時は全計算列を同じループで生成し、直接参照列は通過した物理行の順で読み出す。複数出力の作業領域が grant に収まらない場合、または一つでも式が失敗した場合は、入力を維持したまま個別の実行へ戻す。後続の集約では [OocGroupAggSink](../../executor/detail/pipeline/ooc_group_agg_sink.cpp) がグループと引数列を準備し、対応する状態更新だけを `JitGroupAggKernel` に渡す。フィルタからスカラー集約までを一括生成する経路はない。
 
 EXPLAIN ANALYZE の各カウンタはバッチ制御の `llvm_stages` と独立に集計する。
 

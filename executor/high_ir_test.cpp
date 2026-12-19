@@ -218,6 +218,43 @@ TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
   EXPECT_EQ(ctx.lamb_select_jit_batches.load(), calls);
 }
 
+TEST(HighProgramTest, FusionRequiresCompleteComputedAndDirectOutputCoverage) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  auto source = std::make_shared<ValuesPlan>(
+      schema, std::vector<Row>{Row({Value(2), Value("str")})});
+  auto key = ColumnValueExp("t.k");
+  auto zero = ConstantValueExp(Value(0));
+  Plan filter = std::make_shared<SelectionPlan>(
+      source, BinaryExpressionExp(key, BinaryOperation::kGreaterThan, zero),
+      source->GetStats());
+  std::vector<NamedExpression> columns{
+      {"a", BinaryExpressionExp(key, BinaryOperation::kSubtract, zero)},
+      {"s", ColumnValueExp("t.s")},
+      {"b", BinaryExpressionExp(key, BinaryOperation::kMultiply, key)}};
+
+  auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, columns));
+  ASSERT_SUCCESS(high.GetStatus());
+  auto code = high.Instructions();
+  auto stage = code.back().ProjectionStage();
+  ASSERT_TRUE(stage && stage->filter_origin);
+  ASSERT_EQ(stage->items.size(), 2U);
+  EXPECT_EQ(stage->items[1].output, 2U);
+
+  HighProgram::Tail broken(code.begin(), code.end());
+  auto missing = std::make_shared<LambProjectionStage>(*stage);
+  missing->items.pop_back();
+  broken.back().Stage()->attrs = missing;
+  EXPECT_FALSE(VerifyLamb(broken, high.Output()).ok());
+
+  columns.emplace_back("constant", zero);
+  auto partial = ImportHigh(std::make_shared<ProjectionPlan>(filter, columns));
+  ASSERT_SUCCESS(partial.GetStatus());
+  auto subset = partial.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(subset);
+  EXPECT_FALSE(subset->filter_origin);
+}
+
 TEST(HighProgramTest, FusedSelectionProjectsOnlyPassingLogicalRows) {
   if (JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
@@ -355,6 +392,119 @@ TEST(HighProgramTest, FilterProjectResumesAtPullBoundariesAndStopsOnce) {
               before + (jit ? (overflow ? 3 : 4) : 0));
     ASSERT_SUCCESS(tx.PreCommit());
   }
+}
+
+TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {
+  if (JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("n", ValueType::kInt64),
+            Column("d", ValueType::kDouble), Column("s", ValueType::kVarChar)});
+  auto predicate =
+      BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(0)));
+  std::vector<NamedExpression> outputs{
+      {"s1", ColumnValueExp("t.s")},
+      {"half",
+       BinaryExpressionExp(ColumnValueExp("t.d"), BinaryOperation::kMultiply,
+                           ConstantValueExp(Value(0.5)))},
+      {"original", ColumnValueExp("t.n")},
+      {"s2", ColumnValueExp("t.s")},
+      {"inc", BinaryExpressionExp(ColumnValueExp("t.n"), BinaryOperation::kAdd,
+                                  ConstantValueExp(Value(1)))}};
+  auto source = std::make_shared<ValuesPlan>(
+      schema,
+      std::vector<Row>{Row({Value(1), Value(7), Value(2.5), Value("abc")})});
+  auto filter =
+      std::make_shared<SelectionPlan>(source, predicate, source->GetStats());
+  auto high = ImportHigh(std::make_shared<ProjectionPlan>(filter, outputs));
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto stage = high.Instructions().back().ProjectionStage();
+  ASSERT_TRUE(stage && stage->filter_origin);
+  ASSERT_EQ(stage->items.size(), 2U);
+  EXPECT_EQ(stage->items[0].output, 1U);
+  EXPECT_EQ(stage->items[1].output, 4U);
+  FilterOp select(predicate, schema, LambFilterStage::Match(predicate, schema),
+                  FilterOp::Estimate{*stage->filter_origin, 6, 4});
+  ProjectOp project(outputs, schema, std::array<uint8_t, 4>{1, 1, 1, 1}, stage);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  DataChunk warm(schema), out;
+  bool exhausted = false;
+  for (size_t i = 0; i < kDefaultVectorSize; ++i)
+    warm.Append(Row({Value(1), Value(4), Value(4.0), Value("w")}));
+  for (size_t i = 0; i < JitDefaultThresholdRows(); i += warm.Size())
+    ASSERT_SUCCESS(select.Process(&ctx, warm, &out, &exhausted));
+  DataChunk input(schema);
+  input.Append(Row({Value(-1), Value(INT64_MAX), Value(2.0), Value("reject")}));
+  input.Append(Row({Value(), Value(INT64_MAX), Value(4.0), Value("unknown")}));
+  input.Append(Row({Value(1), Value(7), Value(2.5),
+                    Value("a long string beyond inline storage")}));
+  input.Append(Row({Value(2), Value(), Value(8.0), Value()}));
+  input.Append(Row({Value(3), Value(4), Value(), Value("xyz")}));
+  input.Append(
+      Row({Value(4), Value(INT64_MAX), Value(1.0), Value("overflow")}));
+  input.SetPositionAt(2, RowPosition{12, 7});
+  input.SetPositionAt(3, RowPosition{23, 8});
+  input.SetPositionAt(4, RowPosition{34, 9});
+  input.SetSelection(std::array<uint32_t, 6>{4, 0, 2, 3, 1, 2});
+  const auto before = select.ObservedRows();
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, small, coord.AcquireGrant(1));
+  PipelineContext tight(nullptr, std::move(small));
+  ASSIGN_OR_ASSERT_FAIL(bool, admitted,
+                        select.TrySelectProject(&tight, input, project, &out));
+  EXPECT_FALSE(admitted);
+  EXPECT_EQ(tight.grant.UsedBytes(), 0U);
+  EXPECT_EQ(select.FusedJitBatches(), 0U);
+
+  ASSIGN_OR_ASSERT_FAIL(bool, fused,
+                        select.TrySelectProject(&ctx, input, project, &out));
+
+  const bool jit = BytecodeEnabled() && JitInt64Kernels::Available();
+  ASSERT_EQ(fused, jit);
+  if (!jit) return;
+  ASSERT_EQ(out.Size(), 4U);
+  ASSERT_EQ(out.ColumnCount(), outputs.size());
+  EXPECT_EQ(out.RowAt(0),
+            Row({Value("xyz"), Value(), Value(4), Value("xyz"), Value(5)}));
+  EXPECT_EQ(out.PositionAt(0), RowPosition(34, 9));
+  EXPECT_EQ(out.RowAt(2),
+            Row({Value(), Value(4.0), Value(), Value(), Value()}));
+  EXPECT_EQ(out.PositionAt(2), RowPosition(23, 8));
+  const Value text("a long string beyond inline storage");
+  for (size_t i : {1U, 3U}) {
+    EXPECT_EQ(out.RowAt(i), Row({text, Value(1.25), Value(7), text, Value(8)}));
+    EXPECT_EQ(out.PositionAt(i), RowPosition(12, 7));
+  }
+  auto observed = select.ObservedRows();
+  ASSERT_TRUE(observed);
+  EXPECT_EQ(observed->input, (before ? before->input : 0) + 6);
+  EXPECT_EQ(observed->output, (before ? before->output : 0) + 4);
+
+  // Only the last expression fails. Nothing from this call may replace
+  // the previous output or become visible in observations before replay.
+  const auto previous = out;
+  input.SetSelection(std::array<uint32_t, 3>{3, 5, 2});
+  ASSIGN_OR_ASSERT_FAIL(bool, committed,
+                        select.TrySelectProject(&ctx, input, project, &out));
+
+  EXPECT_FALSE(committed);
+  ASSERT_EQ(out.Size(), previous.Size());
+  for (size_t i = 0; i < out.Size(); ++i) {
+    EXPECT_EQ(out.RowAt(i), previous.RowAt(i));
+    EXPECT_EQ(out.PositionAt(i), previous.PositionAt(i));
+  }
+  ASSERT_TRUE(select.ObservedRows());
+  EXPECT_EQ(select.ObservedRows()->input, observed->input);
+  EXPECT_EQ(select.ObservedRows()->output, observed->output);
+  EXPECT_EQ(select.FusedJitBatches(), 1U);
+  EXPECT_EQ(ctx.lamb_fused_jit_batches.load(), 1U);
+  EXPECT_EQ(ctx.lamb_project_jit_batches.load(), 0U);
+  ASSERT_EQ(input.Size(), 3U);
+  EXPECT_EQ(input.MapRowIndex(1), 5U);
+  EXPECT_EQ(input.RowAt(1)[3], Value("overflow"));
+  EXPECT_EQ(project.Process(&ctx, input, &out, &exhausted).GetCode(),
+            StatusCode::kIsInfinity);
+  EXPECT_TRUE(out.Empty());
 }
 
 TEST(HighProgramTest, TypedScalarStageBindsMixedInputsBeforeFusion) {

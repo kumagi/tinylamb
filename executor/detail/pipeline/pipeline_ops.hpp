@@ -559,8 +559,9 @@ class FilterOp final : public PipelineOperator {
     bool attempted{};
     std::optional<JitInt64Kernels> code;
   };
-  Kernel predicate_code_, fused_;
-  LambScalar fused_program_;
+  Kernel predicate_code_;
+  std::optional<JitInt64Kernels> fused_;
+  std::weak_ptr<const void> fused_project_;
   bool EvalUnselected(PipelineContext* ctx, const DataChunk& input, bool* empty,
                       bool* all_pass);
   bool BuildSelectedColumnViews(const DataChunk& chunk,
@@ -638,6 +639,7 @@ class ProjectOp final : public PipelineOperator {
     using Output =
         std::variant<size_t, LambProjectionStage::Bound, ScalarFallback>;
     std::vector<Output> outputs;
+    size_t bound_count{};
     std::optional<LambOrigin> filter_origin;
     std::vector<std::pair<size_t, size_t>> transfers;
     std::shared_ptr<const Projection> explain_projection;

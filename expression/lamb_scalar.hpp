@@ -18,6 +18,12 @@ struct LambScalar {
     const void* values;  // int64_t[] or double[] according to the input type.
     const uint64_t* nulls;
   };
+  struct Output {
+    const Input* inputs;
+    const int64_t* literals;
+    int64_t* values;
+    uint8_t* nulls;
+  };
   // kSelect consumes condition (lhs), THEN (rhs), ELSE (previous ID).
   // kCoalesce returns lhs unless it is NULL, then rhs.
   enum class Kind : uint8_t {

@@ -55,6 +55,95 @@ static LambScalar PredicateStage(BinaryOperation op) {
   using enum LambScalar::Kind;
   return {{{kInput, 0}, {kLiteral, 0}, {kBinary, 0, 1, op}}};
 }
+TEST(JitTest, MultiOutputStageCompactsMixedTypesAndRejectsPartialResults) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  const auto filter = PredicateStage(Op::kGreaterThan);
+  const auto affine = AffineStage();
+  const LambScalar divide{{{kInput, 0},
+                           {kInput, 1},
+                           {kBinary, 0, 1, Op::kDivide, ValueType::kDouble}}};
+  const LambScalar* programs[] = {&affine, &divide};
+  auto kernel = JitInt64Kernels::CompileStage(programs, &filter);
+  ASSERT_TRUE(kernel);
+  int64_t guards[] = {1, -1, 1, 1, 1};
+  const int64_t numbers[] = {7, 8, 12, 9, 10};
+  const int64_t divisors[] = {2, 0, 3, 0, 0};
+  const uint64_t guard_null = 1ULL << 3, numerator_null = 1ULL << 4;
+  const int64_t params[] = {2, 1}, zero = 0;
+  const LambScalar::Input guard{guards, &guard_null}, number{numbers, nullptr};
+  const LambScalar::Input div_inputs[] = {{numbers, &numerator_null},
+                                          {divisors, nullptr}};
+  const uint32_t selection[] = {2, 3, 0, 1, 4, 2};
+  uint32_t rows[6]{};
+  int64_t integers[6]{}, bits[6]{};
+  uint8_t int_nulls[6]{}, div_nulls[6]{};
+  const LambScalar::Output outputs[] = {{&number, params, integers, int_nulls},
+                                        {div_inputs, nullptr, bits, div_nulls}};
+  auto run = [&] {
+    return kernel->RunStage(outputs, selection, 6, &guard, &zero, rows);
+  };
+
+  ASSERT_EQ(run(), 4U);
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(rows[i], (std::array{0U, 2U, 4U, 5U})[i]);
+    EXPECT_EQ(integers[i], (std::array{25, 15, 21, 25})[i]);
+    EXPECT_EQ(int_nulls[i], 0);
+    EXPECT_EQ(div_nulls[i], i == 2);
+    if (i != 2) {
+      EXPECT_EQ(std::bit_cast<double>(bits[i]), i == 1 ? 3.5 : 4.0);
+    }
+  }
+
+  // Failure in the second projection invalidates the whole batch.
+  guards[1] = 1;
+  EXPECT_EQ(run(), UINT64_MAX);
+  guards[1] = -1;
+  EXPECT_EQ(run(), 4U);
+  EXPECT_EQ(kernel->RunStage(outputs, selection, 6, &guard, &zero), UINT64_MAX);
+  EXPECT_EQ(kernel->RunStage(&number, params, selection, 6, integers, int_nulls,
+                             &guard, &zero, rows),
+            UINT64_MAX);
+}
+
+TEST(JitTest, MultiOutputStageCacheSeparatesShapeAndRebindsEachColumn) {
+  using Op = BinaryOperation;
+  const auto add = PredicateStage(Op::kAdd),
+             sub = PredicateStage(Op::kSubtract);
+  const LambScalar invalid{};
+  const LambScalar* bad[] = {&add, &invalid};
+  EXPECT_FALSE(JitInt64Kernels::CompileStage(bad));
+  bad[1] = nullptr;
+  EXPECT_FALSE(JitInt64Kernels::CompileStage(bad));
+  EXPECT_FALSE(
+      JitInt64Kernels::CompileStage(std::span<const LambScalar* const>{}));
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const int64_t x = 10, a = 2, b = 3;
+  const LambScalar::Input input{&x, nullptr};
+  int64_t first{}, second{};
+  uint8_t n1{}, n2{};
+  LambScalar::Output outputs[] = {{&input, &a, &first, &n1},
+                                  {&input, &b, &second, &n2}};
+  const LambScalar* programs[] = {&add, &sub};
+  auto kernel = JitInt64Kernels::CompileStage(programs);
+  auto single = JitInt64Kernels::CompileStage(add);
+  std::swap(programs[0], programs[1]);
+  auto reverse = JitInt64Kernels::CompileStage(programs);
+  ASSERT_TRUE(kernel && single && reverse);
+
+  EXPECT_EQ(single->RunStage(outputs, nullptr, 1), UINT64_MAX);
+  ASSERT_EQ(kernel->RunStage(outputs, nullptr, 1), 1U);
+  EXPECT_EQ(first, 12);
+  EXPECT_EQ(second, 7);
+  ASSERT_EQ(reverse->RunStage(outputs, nullptr, 1), 1U);
+  EXPECT_EQ(first, 8);
+  EXPECT_EQ(second, 13);
+  std::swap(outputs[0].literals, outputs[1].literals);
+  ASSERT_EQ(kernel->RunStage(outputs, nullptr, 1), 1U);
+  EXPECT_EQ(first, 13);
+  EXPECT_EQ(second, 8);
+}
 
 TEST(JitTest, ConditionalAndCoalesceStagesMatchLazyAstBranches) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();

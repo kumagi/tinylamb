@@ -3873,11 +3873,7 @@ bool FilterOp::CanFuse(const ProjectOp& project) const {
   // physical input layout in the operator constructors.
   return compiled_->stage && compiled_->estimate &&
          project.compiled_->filter_origin == compiled_->estimate->origin &&
-         project.expressions_.size() == 1 &&
-         project.compiled_->outputs.size() == 1 &&
-         std::holds_alternative<LambProjectionStage::Bound>(
-             project.compiled_->outputs.front()) &&
-         project.compiled_->transfers.empty() &&
+         project.compiled_->bound_count != 0 &&
          project.input_schema_ == input_schema_;
 }
 
@@ -3905,48 +3901,106 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
   }
   if (!input.HasNamedLayout(input_schema_)) return false;
   const auto& stage = *compiled_->stage;
-  const auto& item =
-      std::get<LambProjectionStage::Bound>(project.compiled_->outputs.front());
+  const auto& projection = *project.compiled_;
+  const auto maps = projection.bound_count;
+  struct Scratch {
+    std::array<int64_t, kDefaultVectorSize> values;
+    std::array<uint8_t, kDefaultVectorSize> nulls;
+  };
+  size_t slots = 0;
+  for (const auto& binding : projection.outputs) {
+    if (auto item = std::get_if<LambProjectionStage::Bound>(&binding)) {
+      if (item->stage.inputs.size() > SIZE_MAX - slots) return false;
+      slots += item->stage.inputs.size();
+    } else if (input.ColumnAt(std::get<size_t>(binding)).Size() !=
+               input.PhysicalSize()) {
+      return false;
+    }
+  }
+  // The fixed single-result scratch fits on the stack. For wider maps
+  // reserve the full working set before allocating or invoking LLVM.
+  QueryMemoryGrant::LocalBatchCache charge;
+  if (projection.outputs.size() > 1) {
+    constexpr size_t per_map = sizeof(Scratch) + sizeof(LambScalar::Output) +
+                               sizeof(const LambScalar*);
+    if (!ctx || ctx->grant.SpillRequested() || maps > SIZE_MAX / per_map ||
+        slots > (SIZE_MAX - maps * per_map) / sizeof(LambScalar::Input))
+      return false;
+    charge = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
+    if (!charge.Reserve(maps * per_map + slots * sizeof(LambScalar::Input)))
+      return false;
+  }
   std::vector<LambScalar::Input> predicates, views;
-  if (!BindStageInputs(input, stage.stage, predicates) ||
-      !BindStageInputs(input, item.stage, views))
-    return false;
+  if (!BindStageInputs(input, stage.stage, predicates)) return false;
   // Repeated physical indices are distinct logical rows, in selection order.
   if (input.HasSelection() &&
       std::ranges::any_of(input.Selection(), [&](uint32_t i) {
         return i >= input.PhysicalSize();
       }))
     return false;
-
-  if (!fused_.attempted || fused_program_ != item.stage.program) {
-    fused_program_ = item.stage.program;
-    fused_.attempted = true;
-    fused_.code =
-        JitInt64Kernels::CompileStage(fused_program_, &stage.stage.program);
+  Scratch first;
+  std::unique_ptr<Scratch[]> extra;
+  if (maps > 1) extra = std::make_unique_for_overwrite<Scratch[]>(maps - 1);
+  std::vector<LambScalar::Output> results;
+  results.reserve(maps);
+  views.reserve(
+      slots);  // Output descriptors borrow slices until RunStage returns.
+  const bool compile = fused_project_.lock() != project.compiled_;
+  std::vector<const LambScalar*> programs;
+  if (compile) programs.reserve(maps);
+  for (const auto& binding : projection.outputs) {
+    const auto* item = std::get_if<LambProjectionStage::Bound>(&binding);
+    if (!item) continue;
+    const auto base = views.size();
+    if (!BindStageInputs(input, item->stage, views)) return false;
+    if (compile) programs.push_back(&item->stage.program);
+    auto& scratch = results.empty() ? first : extra[results.size() - 1];
+    results.push_back({views.data() + base, item->literals.data(),
+                       scratch.values.data(), scratch.nulls.data()});
+  }
+  if (compile) {
+    fused_ = JitInt64Kernels::CompileStage(programs, &stage.stage.program);
+    fused_project_ = project.compiled_;
     RETURN_IF_FAIL(check());
   }
-  if (!fused_.code) return false;
-  std::array<int64_t, kDefaultVectorSize> result;
-  std::array<uint8_t, kDefaultVectorSize> nulls;
-  std::array<uint32_t, kDefaultVectorSize> logical;
-  const auto count = fused_.code->RunStage(
-      views.data(), item.literals.data(),
-      input.HasSelection() ? input.Selection().data() : nullptr, n,
-      result.data(), nulls.data(), predicates.data(), stage.literals.data(),
-      logical.data());
+  if (!fused_) return false;
+  std::array<uint32_t, kDefaultVectorSize> logical, physical;
+  const auto count = fused_->RunStage(
+      results, input.HasSelection() ? input.Selection().data() : nullptr, n,
+      predicates.data(), stage.literals.data(), logical.data());
   RETURN_IF_FAIL(check());
   if (count > n) return false;  // Includes the checked overflow sentinel.
+  for (size_t i = 0; i < count; ++i) {
+    if (logical[i] >= n) return Status::kInvalidArgument;
+    physical[i] = static_cast<uint32_t>(input.MapRowIndex(logical[i]));
+  }
 
+  // Gather even last-use references. Publication must leave the original
+  // batch available to replay every output on failure.
   std::vector<ColumnVector> cols;
-  cols.push_back(StageResult(item.stage.program.code.back().type, result.data(),
-                             nulls.data(), count));
+  cols.reserve(projection.outputs.size());
+  size_t index = 0;
+  for (const auto& binding : projection.outputs) {
+    if (const auto* slot = std::get_if<size_t>(&binding)) {
+      const auto& src = input.ColumnAt(*slot);
+      auto& dst = cols.emplace_back(src.Type(), count);
+      dst.SetAllowHeterogeneous(src.AllowHeterogeneous() ||
+                                src.IsHeterogeneous());
+      dst.AppendGatherFrom(src, physical.data(), count);
+    } else {
+      const auto& result = results[index++];
+      const auto& item = std::get<LambProjectionStage::Bound>(binding);
+      cols.push_back(StageResult(item.stage.program.code.back().type,
+                                 result.values, result.nulls, count));
+    }
+  }
   DataChunk batch;
   batch.AdoptColumns(std::move(cols), count, nullptr, false);
   for (size_t i = 0; i < count; ++i) {
-    if (logical[i] >= n) return Status::kInvalidArgument;
     const auto& pos = input.PositionAt(logical[i]);
     if (pos != RowPosition{}) batch.SetPositionAt(i, pos);
   }
+  RETURN_IF_FAIL(check());
   *output = std::move(batch);
   if (!promoted_) {
     compiled_->eligible_rows.fetch_add(n, std::memory_order_relaxed);
@@ -4444,27 +4498,20 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
             std::make_unique<BytecodeProgram>(std::move(*guard));
     }
   }
-  bool direct_ok = !expressions_.empty();
   for (const NamedExpression& named : expressions_) {
-    if (!named.expression ||
-        named.expression->Type() != TypeTag::kColumnValue) {
-      direct_ok = false;
-      break;
-    }
+    if (!named.expression || named.expression->Type() != TypeTag::kColumnValue)
+      continue;
     const int slot =
         input_schema_.Offset(named.expression->AsColumnValue().GetColumnName());
-    if (slot < 0) {
-      direct_ok = false;
-      break;
-    }
-    compiled->direct_cols.push_back(static_cast<size_t>(slot));
+    if (slot >= 0) compiled->direct_cols.push_back(static_cast<size_t>(slot));
   }
-  if (direct_ok) {
+  const size_t direct = compiled->direct_cols.size();
+  if (direct && direct == expressions_.size()) {
     compiled->is_direct = true;
   } else {
     compiled->direct_cols.clear();
     // A complete LambIR map needs no Projection or VM compilation.
-    if (!stage || stage->items.size() != expressions_.size())
+    if (!stage || stage->items.size() != expressions_.size() - direct)
       compiled->explain_projection =
           std::make_shared<Projection>(expressions_, input_schema_, nullptr);
     if (BytecodeEnabled() &&
@@ -4492,8 +4539,7 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
             outputs.emplace_back(LambProjectionStage::Bound{
                 item, std::move(literals),
                 JitInt64Kernels::CompileStage(item.program)});
-            if (expressions_.size() == 1)
-              compiled->filter_origin = stage->filter_origin;
+            ++compiled->bound_count;
             continue;
           }
         }
@@ -4506,6 +4552,11 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
         outputs.emplace_back(SharedCompiledProject::ScalarFallback{
             std::move(*bc), std::move(kernel)});
       }
+      // A stale descriptor or any bytecode fallback invalidates the pair.
+      if (stage && compiled->bound_count == stage->items.size() &&
+          compiled->bound_count + direct == outputs.size() &&
+          outputs.size() == expressions_.size())
+        compiled->filter_origin = stage->filter_origin;
       if (!outputs.empty() && last_use.size() == input_schema_.ColumnCount()) {
         // Repeated references copy all but the last output. No input moves
         // until every expression has succeeded.

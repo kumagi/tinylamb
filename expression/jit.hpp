@@ -89,7 +89,11 @@ class JitInt64Kernels {
       const LambScalar& filter);
   static std::optional<JitInt64Kernels> CompileStage(
       const LambScalar& program, const LambScalar* filter = nullptr);
-  // Both entry points require valid input/literal bindings and selection
+  static std::optional<JitInt64Kernels> CompileStage(
+      std::span<const LambScalar* const> programs,
+      const LambScalar* filter = nullptr);
+  // Bind one Output per compiled projection in program order.
+  // All entry points require valid input/literal bindings and selection
   // indices. DOUBLE literals and outputs use bit_cast<int64_t> storage.
   // Inputs may alias. Output buffers are disjoint and hold count
   // elements. A filter writes the input logical ordinals of true lanes
@@ -103,6 +107,11 @@ class JitInt64Kernels {
       const LambScalar::Input* inputs, const int64_t* literals,
       const uint32_t* selection, uint64_t count, int64_t* output,
       uint8_t* output_nulls, const LambScalar::Input* filter_inputs = nullptr,
+      const int64_t* filter_literals = nullptr,
+      uint32_t* logical_rows = nullptr) const noexcept;
+  [[nodiscard]] uint64_t RunStage(
+      std::span<const LambScalar::Output> outputs, const uint32_t* selection,
+      uint64_t count, const LambScalar::Input* filter_inputs = nullptr,
       const int64_t* filter_literals = nullptr,
       uint32_t* logical_rows = nullptr) const noexcept;
   static std::optional<JitInt64Kernels> CompileFilter(BinaryOperation op);

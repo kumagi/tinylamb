@@ -443,11 +443,12 @@ struct JitInt64Kernels::Impl {
   shared_ptr<const jit_detail::CompiledModuleHandle> jit;
 #endif
   FilterFn filter{nullptr};
-  using StageFn = uint64_t (*)(const LambScalar::Input*, const int64_t*,
-                               const uint32_t*, uint64_t, int64_t*, uint8_t*,
-                               const LambScalar::Input*, const int64_t*,
-                               uint32_t*);
-  StageFn select{}, stage{};
+  using StageFn = uint64_t (*)(const LambScalar::Output*, const uint32_t*,
+                               uint64_t, const LambScalar::Input*,
+                               const int64_t*, uint32_t*);
+  StageFn stage{};
+  size_t output_count{};
+  bool filtered{};
   double compile_ms{0};
 };
 namespace {
@@ -516,13 +517,13 @@ pair<Val*, Val*> EmitOvf(IrUnit& u, Intr::ID id, Val* a, Val* b) {
 template <typename FnPtr, typename BuildFn>
 OptK CompileInt64Kernel(const string& key, const char* sym,
                         FnPtr JitInt64Kernels::Impl::* slot, BuildFn&& build_fn,
-                        const char* mod = nullptr) {
+                        size_t output_count = 0, bool filtered = false) {
   return JitInt64Kernels::Impl::Wrap(Int64KernelsCache().GetOrCompile(
       key,
       [&]() -> KernelImplPtr {
         InitializeLlvm();
         const auto t0 = Clock::now();
-        IrUnit u(mod ? mod : sym);
+        IrUnit u(sym);
         build_fn(u);
         auto jit = u.Compile(sym);
         auto fn = jit ? jit->Lookup<FnPtr>(sym) : nullptr;
@@ -532,6 +533,8 @@ OptK CompileInt64Kernel(const string& key, const char* sym,
         auto impl = std::make_shared<JitInt64Kernels::Impl>();
         impl->jit = std::move(jit);
         impl.get()->*slot = fn;
+        impl->output_count = output_count;
+        impl->filtered = filtered;
         impl->compile_ms = ElapsedMs(t0);
         return impl;
       },
@@ -636,7 +639,8 @@ class CodegenBuilder {
     SetIP(u, done);
     RetV(u);
   }
-  void EmitStage(const LambScalar* projection, const LambScalar* filter);
+  void EmitStage(span<const LambScalar* const> programs,
+                 const LambScalar* filter);
 
  private:
   // Specialize outside the loop. Each emitted branch ends in a return.
@@ -678,28 +682,33 @@ bool JitInt64Kernels::Available() noexcept {
   return false;
 #endif
 }
-#ifndef TINYLAMB_HAS_LLVM
-OptK JitInt64Kernels::CompileSelection(const LambScalar&) {
-  return std::nullopt;
+OptK JitInt64Kernels::CompileSelection(const LambScalar& filter) {
+  return CompileStage(span<const LambScalar* const>{}, &filter);
 }
-OptK JitInt64Kernels::CompileStage(const LambScalar&, const LambScalar*) {
+OptK JitInt64Kernels::CompileStage(const LambScalar& program,
+                                   const LambScalar* filter) {
+  const LambScalar* programs[] = {&program};
+  return CompileStage(programs, filter);
+}
+#ifndef TINYLAMB_HAS_LLVM
+OptK JitInt64Kernels::CompileStage(span<const LambScalar* const>,
+                                   const LambScalar*) {
   return std::nullopt;
 }
 OptK JitInt64Kernels::CompileFilter(BO) { return std::nullopt; }
 #else
-namespace {
-OptK CompileScalarKernel(const LambScalar* projection,
-                         const LambScalar* filter) {
-  if ((projection && !projection->Valid()) ||
+OptK JitInt64Kernels::CompileStage(span<const LambScalar* const> programs,
+                                   const LambScalar* filter) {
+  if ((!filter && programs.empty()) ||
       (filter && (!filter->Valid() || !filter->IsPredicate())))
     return std::nullopt;
   auto key = KKey(8);
-  // Prefix each program with its instruction count to distinguish the
-  // filter/projection boundary. Bindings and struct padding are excluded.
-  for (const auto* program : {filter, projection}) {
+  // Length-prefix the optional filter and each projection in order.
+  // The full key determines the output count but excludes all bindings.
+  auto append = [&](const LambScalar* program) {
     const auto n = program ? static_cast<uint32_t>(program->code.size()) : 0U;
     key.append(reinterpret_cast<const char*>(&n), sizeof(n));
-    if (!program) continue;
+    if (!program) return;
     for (const auto& inst : program->code) {
       key.push_back(static_cast<char>(inst.kind));
       key.push_back(static_cast<char>(inst.op));
@@ -707,21 +716,16 @@ OptK CompileScalarKernel(const LambScalar* projection,
       key.append(reinterpret_cast<const char*>(&inst.lhs), sizeof(inst.lhs));
       key.append(reinterpret_cast<const char*>(&inst.rhs), sizeof(inst.rhs));
     }
+  };
+  append(filter);
+  for (const auto* program : programs) {
+    if (!program || !program->Valid()) return std::nullopt;
+    append(program);
   }
-  using Impl = JitInt64Kernels::Impl;
   return CompileInt64Kernel(
-      key, "tinylamb_scalar_stage", projection ? &Impl::stage : &Impl::select,
-      [&](IrUnit& unit) {
-        CodegenBuilder(unit).EmitStage(projection, filter);
-      });
-}
-}  // namespace
-OptK JitInt64Kernels::CompileSelection(const LambScalar& filter) {
-  return CompileScalarKernel(nullptr, &filter);
-}
-OptK JitInt64Kernels::CompileStage(const LambScalar& program,
-                                   const LambScalar* filter) {
-  return CompileScalarKernel(&program, filter);
+      key, "tinylamb_scalar_stage", &Impl::stage,
+      [&](IrUnit& unit) { CodegenBuilder(unit).EmitStage(programs, filter); },
+      programs.size(), filter != nullptr);
 }
 OptK JitInt64Kernels::CompileFilter(BO op) {
   const auto pred = CmpPred(op);
@@ -746,19 +750,17 @@ OptK JitInt64Kernels::CompileFilter(BO op) {
       });
 }
 #endif  // TINYLAMB_HAS_LLVM
-TINYLAMB_JIT_CALL_BOUNDARY
 uint64_t JitInt64Kernels::RunSelection(const LambScalar::Input* inputs,
                                        const int64_t* literals,
                                        const uint32_t* selection,
                                        uint64_t count,
                                        uint32_t* logical_rows) const noexcept {
-  CHECK_MSG(impl_ && impl_->select, "not a selection kernel");
-  if (count > UINT32_MAX) return UINT64_MAX;
-  return impl_->select(nullptr, nullptr, selection, count, nullptr, nullptr,
-                       inputs, literals, logical_rows);
+  CHECK_MSG(impl_ && impl_->stage && !impl_->output_count,
+            "not a selection kernel");
+  return RunStage(span<const LambScalar::Output>{}, selection, count, inputs,
+                  literals, logical_rows);
 }
 
-TINYLAMB_JIT_CALL_BOUNDARY
 uint64_t JitInt64Kernels::RunStage(const LambScalar::Input* inputs,
                                    const int64_t* literals,
                                    const uint32_t* selection, uint64_t count,
@@ -766,10 +768,24 @@ uint64_t JitInt64Kernels::RunStage(const LambScalar::Input* inputs,
                                    const LambScalar::Input* filter_inputs,
                                    const int64_t* filter_literals,
                                    uint32_t* logical_rows) const noexcept {
+  const LambScalar::Output outputs[] = {
+      {inputs, literals, output, output_nulls}};
+  return RunStage(outputs, selection, count, filter_inputs, filter_literals,
+                  logical_rows);
+}
+
+TINYLAMB_JIT_CALL_BOUNDARY
+uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
+                                   const uint32_t* selection, uint64_t count,
+                                   const LambScalar::Input* filter_inputs,
+                                   const int64_t* filter_literals,
+                                   uint32_t* logical_rows) const noexcept {
   CHECK_MSG(impl_ && impl_->stage, "not a scalar stage kernel");
-  if (logical_rows && count > UINT32_MAX) return UINT64_MAX;
-  return impl_->stage(inputs, literals, selection, count, output, output_nulls,
-                      filter_inputs, filter_literals, logical_rows);
+  if (outputs.size() != impl_->output_count ||
+      (impl_->filtered && (count > UINT32_MAX || (count && !logical_rows))))
+    return UINT64_MAX;
+  return impl_->stage(outputs.data(), selection, count, filter_inputs,
+                      filter_literals, logical_rows);
 }
 
 TINYLAMB_JIT_CALL_BOUNDARY
@@ -1858,13 +1874,29 @@ SsaLane EmitBinarySsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
 }
 SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
                             const SsaLane& r, Val** err);
-void CodegenBuilder::EmitStage(const LambScalar* projection,
+void CodegenBuilder::EmitStage(span<const LambScalar* const> programs,
                                const LambScalar* filter) {
-  auto* fn = u.CreateFn(
-      u.i64, {u.ptr, u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr, u.ptr},
-      "tinylamb_scalar_stage", LFn::ExternalLinkage, {4, 5, 8},
-      {0, 1, 2, 6, 7});
+  auto* fn = u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.ptr, u.ptr, u.ptr},
+                        "tinylamb_scalar_stage", LFn::ExternalLinkage, {5},
+                        {0, 1, 3, 4});
   u.Entry(fn);
+  // Load descriptors once, outside both the dense and selected loops.
+  using Output = LambScalar::Output;
+  static_assert(sizeof(Output) == 4 * sizeof(void*) &&
+                offsetof(Output, literals) == sizeof(void*) &&
+                offsetof(Output, values) == 2 * sizeof(void*) &&
+                offsetof(Output, nulls) == 3 * sizeof(void*));
+  struct Binding {
+    Val *inputs, *literals, *values, *nulls;
+  };
+  vector<Binding> bindings;
+  bindings.reserve(programs.size());
+  for (size_t i = 0; i < programs.size(); ++i) {
+    auto field = [&](size_t slot) {
+      return u.LoadAt(u.ptr, fn->getArg(0), u.I64(4 * i + slot));
+    };
+    bindings.push_back({field(0), field(1), field(2), field(3)});
+  }
   auto* overflow = u.BB(fn, "overflow");
   auto evaluate =
       [&](const LambScalar& program, Val* inputs, Val* literals,
@@ -1953,25 +1985,28 @@ void CodegenBuilder::EmitStage(const LambScalar* projection,
         SetIP(u, valid);
         return values.back().value;
       };
-  SplitPointer(fn, fn->getArg(2), [&](Val* rows) {
+  SplitPointer(fn, fn->getArg(1), [&](Val* rows) {
     auto body = [&](Val* lane, const auto& cursor) -> vector<Val*> {
       Val* physical = PhysicalRow(rows, lane);
       auto record = [&] {
-        u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), fn->getArg(8),
+        u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), fn->getArg(5),
                   cursor[0]);
       };
       auto project = [&] {
-        auto result =
-            evaluate(*projection, fn->getArg(0), fn->getArg(1), physical);
-        u.StoreAt(u.i64, result.bits, fn->getArg(4), cursor[0]);
-        u.StoreAt(u.i8, u.Z8(result.is_null), fn->getArg(5), cursor[0]);
+        for (size_t i = 0; i < programs.size(); ++i) {
+          const auto& out = bindings[i];
+          auto result =
+              evaluate(*programs[i], out.inputs, out.literals, physical);
+          u.StoreAt(u.i64, result.bits, out.values, cursor[0]);
+          u.StoreAt(u.i8, u.Z8(result.is_null), out.nulls, cursor[0]);
+        }
         if (filter) record();
         return u.Add(cursor[0], u.I64(1));
       };
       if (!filter) return {project()};
-      auto test = evaluate(*filter, fn->getArg(6), fn->getArg(7), physical);
+      auto test = evaluate(*filter, fn->getArg(3), fn->getArg(4), physical);
       auto* keep = u.And(u.Not(test.is_null), u.Ne(test.bits, u.I64(0)));
-      if (!projection) {
+      if (programs.empty()) {
         // Rejected lanes overwrite only the unpublished tail.
         record();
         return {u.Add(cursor[0], u.Z64(keep))};
@@ -1979,7 +2014,7 @@ void CodegenBuilder::EmitStage(const LambScalar* projection,
       // Projection errors are only observable on passing lanes.
       return {u.IfElse(keep, "keep", project, [&] { return cursor[0]; })};
     };
-    auto end = u.ForLoop(fn, u.I64(0), fn->getArg(3), u.I64(1), {u.I64(0)},
+    auto end = u.ForLoop(fn, u.I64(0), fn->getArg(2), u.I64(1), {u.I64(0)},
                          nullptr, "scalar_stage", body);
     Ret(u, end[0]);
   });
