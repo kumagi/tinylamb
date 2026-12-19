@@ -1774,13 +1774,102 @@ bool WindowLayoutNeedsOrderValues(const WExpr& window, bool* need_peer_end) {
   return !pure_rows;
 }
 
+// A total order (including the input ordinal) gives identical peer order
+// for serial sorting and for any run count. Merge adjacent runs in disjoint
+// output ranges, including the last level with just one pair of runs.
+template <class Less>
+Status SortWindowIndices(span<size_t> order, bool split, Less less) {
+  const size_t n = order.size();
+  const size_t tasks = split ? RowWorkers(n) : 1;
+  auto* scope = OocQueryScope::CurrentScope();
+  auto* grant = scope ? scope->Grant() : nullptr;
+  QueryMemoryGrant::LocalBatchCache charge(grant, 0);
+  if (tasks <= 1 || !grant || grant->SpillRequested() ||
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
+      !charge.Reserve(n * sizeof(size_t))) {
+    R::sort(order, less);
+    return CheckTimeout();
+  }
+  vector<size_t> scratch;
+  try {
+    scratch.resize(n);
+  } catch (const std::bad_alloc&) {
+    return Status::kMemoryLimitExceeded;
+  }
+  auto boundary = [&](size_t i) {
+    return (n / tasks) * i + std::min(i, n % tasks);
+  };
+  RETURN_IF_FAIL(ForEachPartitionParallel(tasks, tasks, [&](size_t, size_t i) {
+    R::sort(order.subspan(boundary(i), boundary(i + 1) - boundary(i)), less);
+    return !TimedOut();
+  }));
+  span<size_t> src = order, dst = scratch;
+  for (size_t width = 1; width < tasks; width *= 2) {
+    RETURN_IF_FAIL(
+        ForEachPartitionParallel(tasks, tasks, [&](size_t, size_t i) {
+          const size_t base = i / (2 * width) * (2 * width);
+          const size_t first = boundary(base),
+                       mid = boundary(std::min(tasks, base + width));
+          const size_t end = boundary(std::min(tasks, base + 2 * width));
+          auto left = src.subspan(first, mid - first),
+               right = src.subspan(mid, end - mid);
+          // Number of left-run records in the first k merged outputs.
+          auto cut = [&](size_t k) {
+            size_t lo = k > right.size() ? k - right.size() : 0;
+            size_t hi = std::min(k, left.size());
+            while (lo < hi) {
+              const size_t a = lo + (hi - lo) / 2;
+              if (less(right[k - a - 1], left[a]))
+                hi = a;
+              else
+                lo = a + 1;
+            }
+            return lo;
+          };
+          const size_t start = boundary(i) - first,
+                       stop = boundary(i + 1) - first;
+          const size_t a = cut(start), b = cut(stop);
+          R::merge(left.subspan(a, b - a),
+                   right.subspan(start - a, (stop - b) - (start - a)),
+                   dst.data() + first + start, less);
+          return !TimedOut();
+        }));
+    std::swap(src, dst);
+  }
+  if (src.data() != order.data()) R::copy(src, order.begin());
+  return CheckTimeout();
+}
+
+template <class Fn>
+Status SortWindowPartitions(size_t workers, size_t parts, Fn sort) {
+  if (workers == 1) {
+    for (size_t i = 0; i < parts; ++i) {
+      RETURN_IF_FAIL(CheckTimeout());
+      RETURN_IF_FAIL(sort(i));
+    }
+    return Status::kSuccess;
+  }
+  // An existing partition worker sorts locally, without nested dispatch.
+  Status error = Status::kSuccess;
+  std::mutex error_mutex;
+  RETURN_IF_FAIL(
+      ForEachPartitionParallel(workers, parts, [&](size_t, size_t i) {
+        if (auto status = sort(i); !status.ok()) {
+          std::lock_guard lock(error_mutex);
+          if (error.ok()) error = std::move(status);
+        }
+        return true;
+      }));
+  return error;
+}
+
 template <bool kHasNull>
-void SortEncodedNumericPartition(WLayout& layout, WPart& part,
-                                 vector<Row>& rows,
-                                 const vector<uint64_t>& keys,
-                                 const vector<uint8_t>& nulls, size_t slot,
-                                 bool asc, bool nf, bool need_ov,
-                                 bool need_peer) {
+Status SortEncodedNumericPartition(WLayout& layout, WPart& part,
+                                   vector<Row>& rows,
+                                   const vector<uint64_t>& keys,
+                                   const vector<uint8_t>& nulls, size_t slot,
+                                   bool asc, bool nf, bool need_ov,
+                                   bool need_peer, bool split) {
   span<size_t> ordered = layout.MutableOrdered(part);
   const size_t n = ordered.size();
   if (n <= 1) {
@@ -1790,57 +1879,29 @@ void SortEncodedNumericPartition(WLayout& layout, WPart& part,
     if (need_peer && n == 1) {
       part.peer_end.assign(1, 0);
     }
-    return;
+    return Status::kSuccess;
   }
-  struct PlainItem {
-    uint64_t key;
-    size_t row;
-  };
-  struct NullItem {
-    uint64_t key;
-    size_t row;
-    uint8_t nr;
-  };
-  using Item = std::conditional_t<kHasNull, NullItem, PlainItem>;
-  vector<Item> items(n);
-  const uint8_t npos = nf ? 0 : 1, vpos = nf ? 1 : 0;
-  for (size_t k = 0; k < n; ++k) {
-    const size_t r = ordered[k];
-    const uint64_t key = asc ? keys[r] : ~keys[r];
+  auto same_rank = [&](size_t a, size_t b) {
     if constexpr (kHasNull) {
-      items[k] = {key, r, nulls[r] != 0 ? npos : vpos};
-    } else {
-      items[k] = {key, r};
+      if (nulls[a] != nulls[b]) return false;
     }
-  }
-  auto same_rank = [](const Item& a, const Item& b) {
-    if constexpr (kHasNull) {
-      if (a.nr != b.nr) {
-        return false;
-      }
-    }
-    return a.key == b.key;
+    return keys[a] == keys[b];
   };
-  auto less = [](const Item& a, const Item& b) {
+  RETURN_IF_FAIL(SortWindowIndices(ordered, split, [&](size_t a, size_t b) {
     if constexpr (kHasNull) {
-      if (a.nr != b.nr) {
-        return a.nr < b.nr;
-      }
+      if (nulls[a] != nulls[b]) return (nulls[a] != 0) == nf;
     }
-    return a.key != b.key ? a.key < b.key : a.row < b.row;
-  };
-  R::sort(items, less);
-  for (size_t k = 0; k < items.size(); ++k) {
-    ordered[k] = items[k].row;
-  }
+    if (keys[a] == keys[b]) return a < b;
+    return asc ? keys[a] < keys[b] : keys[a] > keys[b];
+  }));
   if (need_ov) {
     part.order_values = WindowOrderValues(rows, ordered, slot);
   }
   if (need_peer) {
-    part.peer_end.resize(items.size());
-    for (size_t first = 0, sz = items.size(); first < sz;) {
+    part.peer_end.resize(ordered.size());
+    for (size_t first = 0, sz = ordered.size(); first < sz;) {
       size_t end = first + 1;
-      while (end < sz && same_rank(items[end], items[first])) {
+      while (end < sz && same_rank(ordered[end], ordered[first])) {
         ++end;
       }
       std::fill(part.peer_end.begin() + static_cast<std::ptrdiff_t>(first),
@@ -1849,6 +1910,7 @@ void SortEncodedNumericPartition(WLayout& layout, WPart& part,
       first = end;
     }
   }
+  return Status::kSuccess;
 }
 
 void ComputePartitionPeerEnd(WPart& partition, size_t m) {
@@ -2358,11 +2420,11 @@ StatusOr<bool> TrySortNumericEncodedOrder(const WExpr& window,
       ParallelPartitionWorkers(rows.size(), layout.partitions.size());
   auto sorter = has_null.load(kRelaxed) ? &SortEncodedNumericPartition<true>
                                         : &SortEncodedNumericPartition<false>;
-  RETURN_IF_FAIL(ForEachPartitionParallel(
-      workers, layout.partitions.size(), [&](size_t /*w*/, size_t part_i) {
-        sorter(layout, layout.partitions[part_i], rows, num_keys, num_nulls,
-               *p.integer_order_slot, asc, nf, need_ov, need_peer);
-        return true;
+  RETURN_IF_FAIL(SortWindowPartitions(
+      workers, layout.partitions.size(), [&](size_t part_i) {
+        return sorter(layout, layout.partitions[part_i], rows, num_keys,
+                      num_nulls, *p.integer_order_slot, asc, nf, need_ov,
+                      need_peer, workers == 1);
       }));
   return true;
 }
@@ -2425,21 +2487,22 @@ StatusOr<WLayout> BuildWindowOrderLayout(const WExpr& window, vector<Row>& rows,
   if (p.direct_order || window.order_by.empty()) {
     const size_t workers =
         ParallelPartitionWorkers(rows.size(), layout.partitions.size());
-    RETURN_IF_FAIL(ForEachPartitionParallel(
-        workers, layout.partitions.size(), [&](size_t /*w*/, size_t part_i) {
+    RETURN_IF_FAIL(SortWindowPartitions(
+        workers, layout.partitions.size(), [&](size_t part_i) -> Status {
           auto& part = layout.partitions[part_i];
           span<size_t> ordered = layout.MutableOrdered(part);
           if (p.direct_order) {
-            R::sort(ordered, [&](size_t a, size_t b) {
-              for (size_t t = 0; t < p.order_offsets.size(); ++t) {
-                const auto &lhs = rows[a][*p.order_offsets[t]],
-                           &rhs = rows[b][*p.order_offsets[t]];
-                if (!ValuesEqual(lhs, rhs)) {
-                  return WindowOrderLess(lhs, rhs, window.order_by[t]);
-                }
-              }
-              return a < b;
-            });
+            RETURN_IF_FAIL(SortWindowIndices(
+                ordered, workers == 1, [&](size_t a, size_t b) {
+                  for (size_t t = 0; t < p.order_offsets.size(); ++t) {
+                    const auto &lhs = rows[a][*p.order_offsets[t]],
+                               &rhs = rows[b][*p.order_offsets[t]];
+                    if (!ValuesEqual(lhs, rhs)) {
+                      return WindowOrderLess(lhs, rhs, window.order_by[t]);
+                    }
+                  }
+                  return a < b;
+                }));
           }
           const bool build_ov =
               need_order_values || (need_peer_end && !window.order_by.empty());
@@ -2453,7 +2516,7 @@ StatusOr<WLayout> BuildWindowOrderLayout(const WExpr& window, vector<Row>& rows,
             }
           }
           finish_peers(part, ordered.size(), build_ov);
-          return true;
+          return Status::kSuccess;
         }));
     return layout;
   }
@@ -2488,15 +2551,18 @@ StatusOr<WLayout> BuildWindowOrderLayout(const WExpr& window, vector<Row>& rows,
     }
     vector<size_t> pos(ordered.size());
     std::iota(pos.begin(), pos.end(), 0);
-    std::stable_sort(pos.begin(), pos.end(), [&](size_t a, size_t b) {
+    RETURN_IF_FAIL(SortWindowIndices(pos, true, [&](size_t a, size_t b) {
       for (size_t t = 0; t < window.order_by.size(); ++t) {
         if (!ValuesEqual(part.order_values[a][t], part.order_values[b][t])) {
-          return WindowOrderLess(part.order_values[a][t],
-                                 part.order_values[b][t], window.order_by[t]);
+          const auto& x = part.order_values[a][t];
+          const auto& y = part.order_values[b][t];
+          if (WindowOrderLess(x, y, window.order_by[t])) return true;
+          if (WindowOrderLess(y, x, window.order_by[t])) return false;
+          return a < b;
         }
       }
-      return false;
-    });
+      return a < b;
+    }));
     vector<size_t> sorted_members(ordered.size());
     WindowOrderValues sorted_values(ordered.size(), window.order_by.size());
     for (size_t k = 0; k < pos.size(); ++k) {

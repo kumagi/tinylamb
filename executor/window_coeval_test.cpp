@@ -24,12 +24,14 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
 #include "common/test_util.hpp"
@@ -153,6 +155,70 @@ TEST_F(WindowCoEvalTest, ExactParityMixedRankingPrefixAndWholePartition) {
       }
     }
   }
+}
+
+TEST_F(WindowCoEvalTest, LargePartitionSortPreservesStableRowNumbers) {
+  constexpr size_t n = 10243;
+  const Schema schema(
+      "t", {Column("g", ValueType::kInt64), Column("ts", ValueType::kDouble),
+            Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  // Explicit ASC NULLS LAST ranks keep the reference independent of the
+  // numeric key encoder. NaNs and signed zeros form two sets of peers.
+  const auto nan = std::numeric_limits<double>::quiet_NaN();
+  const auto inf = std::numeric_limits<double>::infinity();
+  const std::array<Value, 9> keys{Value(nan),  Value(-nan), Value(-inf),
+                                  Value(-2.5), Value(-0.0), Value(+0.0),
+                                  Value(1.25), Value(inf),  Value()};
+  constexpr std::array<int, 9> ranks{0, 0, 1, 2, 3, 3, 4, 5, 6};
+  auto index = [&](size_t i) { return (i * 7) % keys.size(); };
+  auto rank = [&](size_t i) { return ranks[index(i)]; };
+  auto a = [](size_t i) { return static_cast<int64_t>(i * 5 % 13); };
+  auto b = [](size_t i) { return static_cast<int64_t>(i * 3 % 17); };
+  std::vector<Row> rows;
+  rows.reserve(n);
+  for (size_t i = 0; i < n; ++i)
+    rows.emplace_back(
+        Row({Value(1), keys[index(i)], Value(a(i)), Value(b(i))}));
+
+  QueryMemoryCoordinator coordinator(nullptr);
+  auto check = [&](std::vector<WindowOrderTerm> terms, auto less) {
+    auto window = MakeWindow("ROW_NUMBER", "", false, false);
+    window->order_by = std::move(terms);
+    std::vector<size_t> order(n);
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::stable_sort(order.begin(), order.end(), less);
+    for (size_t bytes : {size_t{1}, size_t{2} << 20}) {
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                            coordinator.AcquireGrant(bytes));
+      OocQueryMetrics metrics;
+      OocQueryScope scope(&metrics, &grant);
+      std::vector<Value> actual;
+
+      ASSERT_SUCCESS(relational_detail::ComputeOneWindow(
+          *context_, *window, rows, schema, nullptr, {}, &actual));
+
+      EXPECT_EQ(grant.UsedBytes(), 0U);
+      if (bytes == 1)
+        EXPECT_EQ(metrics.op_peak_bytes.load(), 0U);
+      else if (ParallelWorkerCount(n / 2048) > 1)
+        EXPECT_GT(metrics.op_peak_bytes.load(), 0U);
+      ASSERT_EQ(actual.size(), n);
+      for (size_t k = 0; k < n; ++k)
+        ASSERT_EQ(actual[order[k]], Value(static_cast<int64_t>(k + 1)))
+            << "input row " << order[k] << " grant " << bytes;
+    }
+  };
+
+  check({{ColumnValueExp("ts"), true, false}},
+        [&](size_t i, size_t j) { return rank(i) < rank(j); });
+  check({{ColumnValueExp("ts"), false, true}, {ColumnValueExp("a"), true}},
+        [&](size_t i, size_t j) {
+          return rank(i) != rank(j) ? rank(i) > rank(j) : a(i) < a(j);
+        });
+  check({{BinaryExpressionExp(ColumnValueExp("a"), BinaryOperation::kSubtract,
+                              ColumnValueExp("b")),
+          false}},
+        [&](size_t i, size_t j) { return a(i) - b(i) > a(j) - b(j); });
 }
 
 TEST_F(WindowCoEvalTest, SlidingExtremaRespectFramesAndGrant) {
