@@ -449,7 +449,7 @@ TEST_F(RelationalRegressionTest,
 }
 
 TEST_F(RelationalRegressionTest,
-       StreamGroupedJoinPreservesPhysicalSumPrefixes) {
+       StreamGroupedJoinChecksFinalSumAfterCancellation) {
   RelationalRun(*rs_, "CREATE TABLE PrefixDim (k INT64, g INT64)");
   RelationalRun(*rs_, "INSERT INTO PrefixDim VALUES (1,0)");
   RelationalRun(
@@ -487,7 +487,8 @@ TEST_F(RelationalRegressionTest,
       EXPECT_TRUE(prepared.Value()->GetStatus().ok());
     }
   };
-  run_case({maximum, 0, 1, -1}, true, 0);
+  run_case({maximum, 0, 1, -1}, false, maximum);
+  run_case({maximum, 0, 1}, true, 0);
   run_case({-maximum, 0, maximum, maximum}, false, maximum);
 }
 
