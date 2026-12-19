@@ -35,6 +35,60 @@ Worker spill was zero. Peak RSS across the main five-query runs changed from
 84,616 to 81,472 KiB on the client and 229,504 to 229,700 KiB on the worker.
 The measurement sources and logs are in `/mnt/sandbox/bigbench-b1/report`.
 
+## 2026-12-20 — Unmeasured builds and checked integer multiply-add, TPC-H SF1
+
+Compared `a4e8f334` → `d1a6e459` (build choice) and `d1a6e459` →
+`6ae12149` (projection) with the paired protocol below. All three
+comparisons passed the gate with 352 matching result pairs each and
+zero spill. Other tests ran on this host. The direction of the build
+choice delta changed on retest. No speedup can be attributed to either
+change from these timings alone.
+
+| Change | Threads | Warm exec ms | Geo | Median | p90 | Wins | Drop-best geo | Peak RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Build choice | 1 | 2124.20 → 2170.09 | 1.025 | 1.020 | 1.057 | 1 | 1.026 | 1416.1 → 1416.8 |
+| Build choice | 8 | 463.26 → 498.64 | 1.072 | 1.060 | 1.164 | 3 | 1.078 | 1398.1 → 1391.1 |
+| Build retest | 1 | 2167.21 → 2163.37 | 0.997 | 1.000 | 1.016 | 11 | 0.999 | 1417.2 → 1417.6 |
+| Build retest | 8 | 432.20 → 418.43 | 0.979 | 0.998 | 1.081 | 11 | 0.986 | 1398.3 → 1387.5 |
+| Projection | 1 | 2167.43 → 2132.08 | 0.986 | 0.986 | 0.998 | 21 | 0.987 | 1417.2 → 1417.6 |
+| Projection | 8 | 426.03 → 404.45 | 0.967 | 0.973 | 1.029 | 15 | 0.973 | 1388.5 → 1395.4 |
+
+The build retest first-call totals including preparation were
+3136.84 → 3099.53 ms and 1248.80 → 1278.64 ms. Projection first-call
+totals were 3074.05 → 3044.16 ms and 1253.88 → 1260.28 ms. Separate
+nullable SQL checks on `k * 2 + 5` and `k * 3 + 1` verified results
+for 4096 and 2048 selected rows with eight and four direct kernel calls.
+The 60-sample medians varied across repetitions.
+
+### Native comparison at `6ae12149`
+
+Using the same DuckDB 1.5.5 protocol below, all 22 results matched at
+both thread counts. A diagnostic sanitizer replay ran concurrently
+on separate cores. The 8T total changed direction from the previous
+comparison. Q21 took 29.60 vs 120.84 ms. Without Q21 the warm elapsed
+totals were 360.68 vs 262.82 ms. Q18 was the largest 8T loss (41.6 vs
+26.9 ms). Tinylamb reported zero spill, 81 and 72 direct selection
+batches and no direct projection batches.
+
+| Threads | tinylamb exec ms | tinylamb ms | DuckDB ms | Geo | Median | p90 | Wins | Drop-best geo |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2067.01 | 2072.13 | 1607.29 | 1.704 | 2.187 | 2.486 | 3 | 1.860 |
+| 8 | 385.43 | 390.28 | 383.66 | 1.206 | 1.405 | 2.380 | 5 | 1.302 |
+
+### OOC failure injection with unknown input statistics
+
+Replayed seed 54749834612655347 (libFuzzer bytes `0a fa`) before and
+after the build choice change. EXPLAIN ANALYZE showed 3000 build rows
+instead of 60000, preserving all 60000 matches. With the original sweep
+cap of 236 the native replay took 117.45 → 71.27 s and spilled
+3514180019 → 1150934609 bytes. The second sweep stopped after 171 attempts
+when the injection no longer fired. With both capped at 12 successful
+injections, time was 6.01 → 4.22 s, spill 179798675 → 82853540 bytes,
+maximum partition depth 7 → 3 and skew fallbacks 360 → 0.
+The isolated instrumented input still exceeded the 90 s libFuzzer limit.
+A separate single-input diagnostic replay at `d1a6e459` with libFuzzer's
+default timeout finished successfully in 528.65 s. The 90 s issue remains open.
+
 ## 2026-12-20 — Completion values for unary blocking stages, TPC-H SF1
 
 Compared the `6ca3b87f` executable with `94932d12` using the paired
