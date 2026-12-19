@@ -35,6 +35,23 @@ Worker spill was zero. Peak RSS across the main five-query runs changed from
 84,616 to 81,472 KiB on the client and 229,504 to 229,700 KiB on the worker.
 The measurement sources and logs are in `/mnt/sandbox/bigbench-b1/report`.
 
+## 2026-12-20 — SELECT slot binding and stage row domains, TPC-H SF1
+
+Two consecutive A/B runs using the alternating protocol below. Each
+matched 352 result pairs with zero spill and passed the aggregate gate.
+The 8T p90 increase for slot binding warrants a quieter follow-up. A
+separate sequence of 30 SQL statements alternating three integer literal
+sets matched reference calculations before and after binding changes.
+The variant and row domain left `sizeof(HighProgram::Node)` at 952 bytes
+on this x86-64 Clang build.
+
+| Revision pair | Threads | Warm sum ms | Geo / median / p90 ratios | Wins | Drop best | First incl. prepare ms | Peak RSS KiB |
+|---|---|---|---|---|---|---|---|
+| `76cbab0d` → `d097153f` | 1 | 2250.76 → 2281.79 | 1.006 / 1.005 / 1.038 | 8/22 | 1.009 | 3258.55 → 3254.33 | 1454920 → 1449972 |
+| `76cbab0d` → `d097153f` | 8 | 439.10 → 461.65 | 1.045 / 1.038 / 1.197 | 7/22 | 1.055 | 1303.85 → 1312.44 | 1433876 → 1430472 |
+| `d097153f` → `bc56b419` | 1 | 2075.01 → 2078.08 | 1.003 / 1.002 / 1.018 | 7/22 | 1.004 | 2959.03 → 2957.42 | 1451084 → 1450160 |
+| `d097153f` → `bc56b419` | 8 | 338.16 → 340.08 | 1.005 / 1.010 / 1.021 | 10/22 | 1.007 | 1107.74 → 1113.42 | 1431164 → 1432444 |
+
 ## 2026-12-20 — Verify input exhaustion for filter observations, TPC-H SF1
 
 Two independent alternating comparisons of `ff6b413e` and `76cbab0d` under
