@@ -3686,6 +3686,7 @@ FilterOp::FilterOp(Expression predicate, Schema input_schema,
     if (stage && JitInt64Kernels::Available() &&
         LambFilterStage::Match(predicate_, input_schema_) == stage) {
       compiled->stage = stage;
+      compiled->threshold = JitDefaultThresholdRows();
       compiled->literal = predicate_->AsBinaryExpression()
                               .Right()
                               ->AsConstantValue()
@@ -3732,13 +3733,19 @@ Selection* FilterOp::EnsureSelection() {
 bool FilterOp::TryDirectSelection(const DataChunk& input) {
   if (!compiled_->stage || input.HasSelection() || input.Size() > UINT32_MAX)
     return false;
-  promotion_rows_ -= std::min(promotion_rows_, input.Size());
-  if (promotion_rows_ || !input.HasNamedLayout(input_schema_)) return false;
+  if (!input.HasNamedLayout(input_schema_)) return false;
   const auto& stage = *compiled_->stage;
   const auto& col = input.ColumnAt(stage.column);
   if (col.Type() != ValueType::kInt64 || col.IsConstant() || col.IsUnsigned() ||
       col.IsHeterogeneous() || col.IntegerData().size() != input.Size())
     return false;
+  if (!promoted_) {
+    const auto threshold = compiled_->threshold;
+    const auto before = compiled_->eligible_rows.fetch_add(
+        input.Size(), std::memory_order_relaxed);
+    if (before < threshold && input.Size() < threshold - before) return false;
+    promoted_ = true;
+  }
   const auto& nulls = col.NullBitmap();
   auto& kernel = nulls.empty() ? dense_ : nullable_;
   if (!kernel.attempted) {

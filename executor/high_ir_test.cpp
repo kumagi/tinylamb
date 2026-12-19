@@ -61,6 +61,46 @@ const HighProgram::Node* FindInstruction(const HighProgram& high,
   return nullptr;
 }
 
+TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
+  const Schema schema("t", {Column("k", ValueType::kInt64)});
+  const auto predicate =
+      BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(42)));
+  const auto stage = LambFilterStage::Match(predicate, schema);
+  ASSERT_TRUE(stage);
+  FilterOp root(predicate, schema, stage);
+  auto a = root.CloneForWorker();
+  auto b = root.CloneForWorker();
+  FilterOp next(predicate, schema, stage);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  const size_t threshold = JitDefaultThresholdRows();
+  if (threshold < 2 || threshold > 1000000)
+    GTEST_SKIP() << "nonstandard promotion threshold";
+  const size_t count = (threshold + 1) / 2;
+  DataChunk batch;
+  batch.Reset(schema, count);
+  for (size_t i = 0; i < count; ++i) batch.Append(Row({Value(int64_t(i))}));
+
+  auto run = [&](PipelineOperator& op) {
+    auto copy = batch;
+    bool exhausted = false, handled = false;
+    ASSERT_SUCCESS(
+        op.ProcessInPlaceSelection(&ctx, &copy, &exhausted, &handled));
+    if (BytecodeEnabled()) {
+      ASSERT_TRUE(handled);
+      EXPECT_EQ(copy.Size(), std::min(count, size_t{42}));
+    }
+  };
+  run(*a);
+  EXPECT_EQ(ctx.lamb_select_jit_batches.load(), 0U);
+  run(*b);
+  const auto calls =
+      JitInt64Kernels::Available() && BytecodeEnabled() ? 1U : 0U;
+  EXPECT_EQ(ctx.lamb_select_jit_batches.load(), calls);
+  run(next);
+  EXPECT_EQ(ctx.lamb_select_jit_batches.load(), calls);
+}
+
 TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("direct_" + RandomString()));

@@ -35,6 +35,19 @@ Worker spill was zero. Peak RSS across the main five-query runs changed from
 84,616 to 81,472 KiB on the client and 229,504 to 229,700 KiB on the worker.
 The measurement sources and logs are in `/mnt/sandbox/bigbench-b1/report`.
 
+## 2026-12-20 — Share selection promotion across workers, TPC-H SF1
+
+Same alternating protocol as below against `88918543`. All 352 paired
+results matched with zero spill. Q21 now invokes the direct selection
+kernel eight times per execution at 8T (previously zero), and nine at 1T.
+No other query invoked it. The 10% aggregate gate passed. Concurrent fuzzing
+and mixed per-query changes preclude a speedup claim.
+
+| Threads | Warm sum ms | Geo / median / p90 ratios | Wins | Drop best | First incl. prepare ms | Peak RSS KiB |
+|---|---|---|---|---|---|---|
+| 1 | 2275.29 → 2308.19 | 1.011 / 1.014 / 1.041 | 7/22 | 1.014 | 3303.67 → 3312.79 | 1450332 → 1450148 |
+| 8 | 441.70 → 436.50 | 0.997 / 0.984 / 1.123 | 13/22 | 1.004 | 1265.41 → 1281.31 | 1432408 → 1430988 |
+
 ## 2026-12-20 — First direct LambIR integer selection, TPC-H SF1
 
 The native Release runner compared the pre-frame binary at `7b36a99f`

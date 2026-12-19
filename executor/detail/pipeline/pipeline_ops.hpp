@@ -500,6 +500,9 @@ class FilterOp final : public PipelineOperator {
  private:
   struct SharedCompiledFilter {
     std::optional<LambFilterStage> stage;
+    // The prototype and all its workers belong to one graph activation.
+    mutable std::atomic<size_t> eligible_rows{};
+    size_t threshold{};
     int64_t literal{};
     bool always_true{false};
     bool always_false{false};
@@ -515,7 +518,7 @@ class FilterOp final : public PipelineOperator {
   Selection* EnsureSelection();
   QuickEval ClassifyBatch(size_t n, size_t col_count);
   bool TryDirectSelection(const DataChunk& input);
-  size_t promotion_rows_{JitDefaultThresholdRows()};
+  bool promoted_{};
   size_t direct_batches_{};
   struct Kernel {
     bool attempted{};
