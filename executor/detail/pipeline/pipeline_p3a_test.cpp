@@ -774,6 +774,56 @@ TEST(PipelineP3aTest, ReleaseResidentMemoryDropsTupleIndexWithGrant) {
   EXPECT_EQ(join.tuple_ht_salt.capacity(), 0U);
 }
 
+TEST(PipelineP3aTest, ParallelIndexOwnsDisjointRangesWithinGrant) {
+  using Index = PipelineJoinHashIndex;
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(16384, 0));
+  PipelineContext ctx(nullptr, std::move(grant), 3);
+  DataChunk chunk(Schema("t", {Column("key", ValueType::kInt64)}));
+  for (int64_t k = 0; k < 193; ++k) chunk.Append(Row({Value(k)}));
+  chunk.Append(Row({Value()}));
+  // Uneven ranges, repeated logical references, empty and skewed buckets.
+  std::vector<uint32_t> selected(1021);
+  for (size_t i = 0; i < selected.size(); ++i)
+    selected[i] = i % 3 ? static_cast<uint32_t>(i % 194) : 42;
+  chunk.SetSelection(selected);
+
+  for (bool exhausted : {false, true}) {
+    const auto held = exhausted ? ctx.grant.GrantedBytes() : 0;
+    ASSERT_TRUE(ctx.grant.TryConsume(held));
+    Index index;
+    RuntimeFilterBuilder filter;
+
+    ASSERT_SUCCESS(index.BuildInt64Parallel(chunk, 0, 3, &filter, &ctx));
+
+    EXPECT_EQ(ctx.grant.UsedBytes(), held);
+    ctx.grant.ReleaseConsumed(held);
+    EXPECT_TRUE(filter.saw_null());
+    const auto group = filter.Build();
+    ASSERT_TRUE(group);
+    for (uint32_t key = 0; key < 193; ++key) {
+      EXPECT_FALSE(group->Reject(key));
+      auto entry = index.Find(Index::HashInt64(key), key, {});
+      for (size_t r = selected.size(); r-- > 0;) {
+        if (selected[r] != key) continue;
+        ASSERT_NE(entry, Index::kNil);
+        EXPECT_EQ(index.RowIndex(entry), r);
+        entry = index.ChainNext(entry);
+      }
+      EXPECT_EQ(entry, Index::kNil);
+    }
+  }
+  Index cancelled;
+  RuntimeFilterBuilder unpublished;
+  Transaction::ScopedThreadStatementDeadline expired(1);
+  EXPECT_EQ(
+      cancelled.BuildInt64Parallel(chunk, 0, 3, &unpublished, &ctx).GetCode(),
+      StatusCode::kQueryCanceled);
+  EXPECT_TRUE(unpublished.empty());
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
 TEST(PipelineP3aTest, ParallelIndexLinksLogicalRowsAcrossPartitionOverflow) {
   using Index = PipelineJoinHashIndex;
   const Schema schema("t", {Column("key", ValueType::kInt64)});

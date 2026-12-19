@@ -675,9 +675,11 @@ class PipelineJoinHashIndex {
   void Insert(uint64_t hash, int64_t int_key, std::string_view byte_key,
               size_t row_index);
   Status BuildInt64Parallel(const std::vector<Row>& rows, slot_t key_col,
-                            size_t dop, RuntimeFilterBuilder* rf_builder);
+                            size_t dop, RuntimeFilterBuilder* rf_builder,
+                            PipelineContext* ctx = nullptr);
   Status BuildInt64Parallel(const DataChunk& chunk, slot_t key_col, size_t dop,
-                            RuntimeFilterBuilder* rf_builder);
+                            RuntimeFilterBuilder* rf_builder,
+                            PipelineContext* ctx = nullptr);
   [[nodiscard]] size_t Find(uint64_t hash, int64_t int_key,
                             std::string_view byte_key) const;
   [[nodiscard]] size_t ChainNext(size_t entry) const;
@@ -697,7 +699,7 @@ class PipelineJoinHashIndex {
   using Entry = LowProbe::Entry;
   template <class KeyAt>
   Status BuildIntegers(size_t n, size_t dop, RuntimeFilterBuilder* rf_builder,
-                       KeyAt key_at);
+                       PipelineContext* ctx, KeyAt key_at);
   [[nodiscard]] bool SlotKeyEquals(size_t slot, int64_t int_key,
                                    std::string_view byte_key) const;
   void Grow();

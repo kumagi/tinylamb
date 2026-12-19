@@ -2733,9 +2733,10 @@ void PipelineJoinHashIndex::Insert(uint64_t hash, int64_t int_key,
 
 Status PipelineJoinHashIndex::BuildInt64Parallel(
     const std::vector<Row>& rows, slot_t key_col, size_t dop,
-    RuntimeFilterBuilder* rf_builder) {
+    RuntimeFilterBuilder* rf_builder, PipelineContext* ctx) {
   return BuildIntegers(
-      rows.size(), dop, rf_builder, [&](size_t r) -> std::optional<int64_t> {
+      rows.size(), dop, rf_builder, ctx,
+      [&](size_t r) -> std::optional<int64_t> {
         const auto& row = rows[r];
         if (key_col >= row.Count() || !IsIntOrDate(row[key_col].type))
           return std::nullopt;
@@ -2744,13 +2745,13 @@ Status PipelineJoinHashIndex::BuildInt64Parallel(
 }
 Status PipelineJoinHashIndex::BuildInt64Parallel(
     const DataChunk& chunk, slot_t key_col, size_t dop,
-    RuntimeFilterBuilder* rf_builder) {
+    RuntimeFilterBuilder* rf_builder, PipelineContext* ctx) {
   if (chunk.Empty()) {
     Init(KeyMode::kInt64, 0);
     return Status::kSuccess;
   }
   const auto view = chunk.ColumnAt(key_col).ToUnifiedFormat(&chunk);
-  return BuildIntegers(chunk.Size(), dop, rf_builder,
+  return BuildIntegers(chunk.Size(), dop, rf_builder, ctx,
                        [&](size_t r) -> std::optional<int64_t> {
                          if (view.IsNull(r)) return std::nullopt;
                          return view.IntAt(r);
@@ -2760,15 +2761,28 @@ Status PipelineJoinHashIndex::BuildInt64Parallel(
 template <class KeyAt>
 Status PipelineJoinHashIndex::BuildIntegers(size_t n, size_t dop,
                                             RuntimeFilterBuilder* rf_builder,
+                                            PipelineContext* ctx,
                                             KeyAt key_at) {
+  RETURN_IF_FAIL(CheckOocCancel(ctx));
   Init(KeyMode::kInt64, n);
   if (n == 0) {
     return Status::kSuccess;
   }
   const size_t cap = slots_.size();
   constexpr size_t kParts = 64;
-  if (cap < kParts * 16 || dop <= 1) {
+  struct Range {
+    size_t cursor{}, end{};
+  };
+  struct Writer {
+    std::array<Range, kParts> ranges{};
+    Status status{Status::kSuccess};
+  };
+  const size_t workers = std::min(dop, kParts);
+  const size_t bytes = workers * sizeof(Writer);
+  if (cap < kParts * 16 || workers <= 1 ||
+      (ctx && !ctx->grant.TryConsume(bytes))) {
     for (size_t r = 0; r < n; ++r) {
+      RETURN_IF_FAIL(PollCancel(ctx, r));
       auto key = key_at(r);
       if (!key) {
         if (rf_builder != nullptr) {
@@ -2784,94 +2798,122 @@ Status PipelineJoinHashIndex::BuildIntegers(size_t n, size_t dop,
     }
     return Status::kSuccess;
   }
-  entries_.assign(n, Entry{.row = 0, .next = kNil});
+  ScopeExit release([&] {
+    if (ctx) ctx->grant.ReleaseConsumed(bytes);
+  });
+  std::vector<Writer> writers;
+  RETURN_IF_FAIL(RunAllocSafe([&] { writers.resize(workers); }));
+  auto phase = [&](auto task) -> Status {
+    RETURN_IF_FAIL(RunParallelTasks(
+        workers, [&](size_t w) { writers[w].status = task(w); }));
+    for (const auto& writer : writers) RETURN_IF_FAIL(writer.status);
+    return Status::kSuccess;
+  };
+
+  // Count in input order. Until linking, next is the source row's
+  // destination and row is the exclusive scatter target. Both are already
+  // charged to the index and have disjoint scalar storage.
+  entries_.resize(n);
   const size_t part_size = cap / kParts;
   const auto shift = static_cast<unsigned>(std::countr_zero(part_size));
-  struct KeyItem {
-    size_t row_idx;
-    int64_t key;
-    uint64_t hash;
-  };
-  const size_t workers = std::min(dop, kParts);
-  std::vector<std::array<std::vector<KeyItem>, kParts>> worker_parts(workers);
-  std::vector<uint8_t> worker_saw_null(workers, 0);
-  const size_t rows_per_worker = (n + workers - 1) / workers;
-  RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
-    const size_t begin = w * rows_per_worker;
-    const size_t end = std::min(n, begin + rows_per_worker);
-    if (begin >= end) {
-      return;
-    }
-    auto& parts = worker_parts[w];
-    const size_t est = ((end - begin) / kParts) + 16;
-    for (size_t p = 0; p < kParts; ++p) {
-      parts[p].reserve(est);
-    }
-    bool saw_null = false;
-    for (size_t r = begin; r < end; ++r) {
+  const size_t stride = n / workers + (n % workers != 0);
+  RETURN_IF_FAIL(phase([&](size_t w) -> Status {
+    auto& ranges = writers[w].ranges;
+    const auto end = std::min(n, (w + 1) * stride);
+    for (size_t r = w * stride; r < end; ++r) {
+      RETURN_IF_FAIL(PollCancel(ctx, r));
       auto key = key_at(r);
       if (!key) {
-        saw_null = true;
+        entries_[r].next = kNil;
         continue;
       }
-      const int64_t k = *key;
-      const uint64_t h = HashInt64(k);
-      const size_t p = (h & mask_) >> shift;
-      parts[p].push_back(KeyItem{.row_idx = r, .key = k, .hash = h});
+      const auto p = (HashInt64(*key) & mask_) >> shift;
+      entries_[r].next = p;
+      ++ranges[p].end;
     }
-    if (saw_null) {
-      worker_saw_null[w] = 1;
+    return Status::kSuccess;
+  }));
+  std::array<size_t, kParts + 1> base{};
+  for (size_t p = 0; p < kParts; ++p) {
+    auto end = base[p];
+    for (auto& writer : writers) {
+      auto& range = writer.ranges[p];
+      if (range.end > n - end) return StatusCode::kCorrupt;
+      range.cursor = end;
+      end += range.end;
+      range.end = end;
     }
+    base[p + 1] = end;
+  }
+  RETURN_IF_FAIL(phase([&](size_t w) -> Status {
+    auto& ranges = writers[w].ranges;
+    const auto end = std::min(n, (w + 1) * stride);
+    for (size_t r = w * stride; r < end; ++r) {
+      RETURN_IF_FAIL(PollCancel(ctx, r));
+      const size_t p = entries_[r].next;
+      if (p == kNil) continue;
+      auto& range = ranges[p];
+      if (range.cursor >= range.end) return StatusCode::kCorrupt;
+      entries_[range.cursor++].row = r;
+    }
+    for (const auto& range : ranges)
+      if (range.cursor != range.end) return StatusCode::kCorrupt;
+    return Status::kSuccess;
   }));
 
-  std::array<std::vector<KeyItem>, kParts> overflows;
-  std::array<size_t, kParts> part_occ{};
+  // Owners mutate only their entry interval and slot range. An unlinked
+  // entry can carry its own deferred-list link until the owner barrier.
+  struct Owner {
+    size_t occupied{}, deferred{kNil};
+  };
+  std::array<Owner, kParts> owners{};
+  auto link = [&](size_t i, size_t p, size_t limit) {
+    const auto row = entries_[i].row;
+    const auto key = key_at(row);
+    if (!key) return LowProbe::InsertResult::kOverflow;
+    const auto hash = HashInt64(*key);
+    if (((hash & mask_) >> shift) != p)
+      return LowProbe::InsertResult::kOverflow;
+    return probe_.Link(slots_.data(), mask_, slot_int_keys_.data(),
+                       entries_.data(), i, row, hash, *key, limit);
+  };
   std::atomic<size_t> next_p{0};
-  RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t /*w*/) {
+  RETURN_IF_FAIL(phase([&](size_t) -> Status {
     for (;;) {
       const size_t p = next_p.fetch_add(1, std::memory_order_relaxed);
-      if (p >= kParts) {
-        break;
-      }
-      const size_t slot_begin = p * part_size;
-      const size_t slot_end = slot_begin + part_size;
-      size_t local_occ = 0;
-      auto& ovf = overflows[p];
-      for (size_t w = 0; w < workers; ++w) {
-        for (const KeyItem& item : worker_parts[w][p]) {
-          const auto result = probe_.Link(
-              slots_.data(), mask_, slot_int_keys_.data(), entries_.data(),
-              item.row_idx, item.row_idx, item.hash, item.key, slot_end);
-          local_occ += result == LowProbe::InsertResult::kNew;
-          if (result == LowProbe::InsertResult::kOverflow) {
-            ovf.push_back(item);
-          }
+      if (p >= kParts) return Status::kSuccess;
+      auto& owner = owners[p];
+      auto* tail = &owner.deferred;
+      for (size_t i = base[p]; i < base[p + 1]; ++i) {
+        RETURN_IF_FAIL(PollCancel(ctx, i));
+        const auto result = link(i, p, (p + 1) * part_size);
+        owner.occupied += result == LowProbe::InsertResult::kNew;
+        if (result == LowProbe::InsertResult::kOverflow) {
+          *tail = i;
+          tail = &entries_[i].next;
         }
-        std::vector<KeyItem>().swap(worker_parts[w][p]);
       }
-      part_occ[p] = local_occ;
+      *tail = kNil;
     }
   }));
-
   for (size_t p = 0; p < kParts; ++p) {
-    occupied_slots_ += part_occ[p];
-    for (const KeyItem& item : overflows[p]) {
-      occupied_slots_ +=
-          probe_.Link(slots_.data(), mask_, slot_int_keys_.data(),
-                      entries_.data(), item.row_idx, item.row_idx, item.hash,
-                      item.key) == LowProbe::InsertResult::kNew;
+    occupied_slots_ += owners[p].occupied;
+    size_t visits = 0;
+    for (size_t i = owners[p].deferred; i != kNil;) {
+      RETURN_IF_FAIL(PollCancel(ctx, visits++));
+      const auto next = entries_[i].next;
+      const auto result = link(i, p, 0);
+      if (result == LowProbe::InsertResult::kOverflow)
+        return StatusCode::kCorrupt;
+      occupied_slots_ += result == LowProbe::InsertResult::kNew;
+      i = next;
     }
   }
-
   if (rf_builder != nullptr) {
-    for (uint8_t sn : worker_saw_null) {
-      if (sn != 0U) {
-        rf_builder->ObserveNull();
-        break;
-      }
-    }
+    if (base.back() != n) rf_builder->ObserveNull();
     rf_builder->Reserve(occupied_slots_);
     for (size_t s = 0; s < cap; ++s) {
+      RETURN_IF_FAIL(PollCancel(ctx, s));
       if (slots_[s] != kNil) {
         rf_builder->Observe(slot_int_keys_[s]);
       }
@@ -4473,7 +4515,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
                                     : 1;
     if (!small_rf && bn >= 65536 && parallel_dop > 1) {
       RETURN_IF_FAIL(jc.hash_index.BuildInt64Parallel(
-          bchunk, bcols[0], parallel_dop, collect_rf ? &rf_builder : nullptr));
+          bchunk, bcols[0], parallel_dop, collect_rf ? &rf_builder : nullptr,
+          ctx));
     } else {
       jc.hash_index.Init(KeyMode::kInt64, bn, &jc.kernels);
       if (collect_rf) {
@@ -4541,9 +4584,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
                                   : 1;
   if (jc.key_mode == KeyMode::kInt64 && !small_rf && !jc.any_null_safe &&
       bcols.size() == 1 && jc.build_rows.size() >= 65536 && parallel_dop > 1) {
-    RETURN_IF_FAIL(
-        jc.hash_index.BuildInt64Parallel(jc.build_rows, bcols[0], parallel_dop,
-                                         collect_rf ? &rf_builder : nullptr));
+    RETURN_IF_FAIL(jc.hash_index.BuildInt64Parallel(
+        jc.build_rows, bcols[0], parallel_dop,
+        collect_rf ? &rf_builder : nullptr, ctx));
   } else {
     if (collect_rf) {
       rf_builder.Reserve(jc.build_rows.size());
