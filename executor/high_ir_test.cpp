@@ -1576,7 +1576,12 @@ TEST(HighProgramTest, RelationAndAggregateStateResultsAreNotInterchangeable) {
 
   EXPECT_EQ(reduce.ResultType(0), LambType::kRelation);
   EXPECT_EQ(reduce.ResultType(1), LambType::kState);
-  EXPECT_FALSE(reduce.ResultType(2));
+  EXPECT_EQ(reduce.ResultType(2), LambType::kDone);
+  EXPECT_FALSE(reduce.ResultType(3));
+  EXPECT_EQ(reduce.Completion(output.producer),
+            (LambValue{output.producer, 2}));
+  output.result = 2;
+  EXPECT_FALSE(VerifyLamb(code, output).ok());
   EXPECT_EQ(reduce.transitions.front().state,
             LambValue::State(output.producer, 0));
   output.result = 1;
@@ -1589,6 +1594,45 @@ TEST(HighProgramTest, RelationAndAggregateStateResultsAreNotInterchangeable) {
   reduce.inputs.front().result = 1;
   EXPECT_FALSE(VerifyLamb(code, output).ok());
   EXPECT_FALSE(HighProgram(std::move(code)).Valid());
+}
+
+TEST(HighProgramTest, ReductionPublishesOnlyItsOwnCompletedUpdates) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("high_done_" + RandomString()));
+  auto tx = db->BeginReadOnlyContext();
+  auto plan = std::make_shared<HashAggregatePlan>(
+      Input("t"),
+      AggregatePayload{
+          .group_keys = {},
+          .aggregates = {NamedExpression(
+              "total", AggregateExpressionExp(AggregationType::kSum,
+                                              ColumnValueExp("t.x")))}});
+
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(plan, tx, {}));
+  ASSERT_SUCCESS(graph.Verify());
+  ASSERT_GE(graph.stages.size(), 2U);
+  auto& stage = graph.stages.front();
+  ASSERT_TRUE(stage.output_binding);
+  ASSERT_TRUE(stage.completion);
+  auto done = *stage.completion;
+  EXPECT_EQ(done.result, 2U);
+  EXPECT_EQ(stage.output_binding->RequiredCompletion(), done);
+  auto wrong = done;
+  ++wrong.producer;
+  stage.completion = wrong;
+  EXPECT_FALSE(graph.Verify().ok());
+  EXPECT_FALSE(stage.output_binding->Bind(stage.source, wrong).ok());
+  EXPECT_FALSE(stage.output_binding->Bound());
+  stage.completion = done;
+
+  PipelineExecutor exec(&tx, std::move(graph));
+  DataChunk batch;
+  ASSERT_TRUE(exec.NextBatch(&batch));
+  ASSERT_EQ(batch.Size(), 1U);
+  EXPECT_EQ(batch.RowAt(0)[0], Value(21));
+  EXPECT_FALSE(exec.NextBatch(&batch));
+  ASSERT_SUCCESS(exec.GetStatus());
 }
 
 TEST(HighProgramTest, VerifyLambReadsBoundStatesWithoutRepair) {

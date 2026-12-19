@@ -28,6 +28,7 @@
 #include "common/runtime_filter.hpp"
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
+#include "executor/detail/lamb_value.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/control_ir.hpp"
 #include "expression/data_chunk.hpp"
@@ -419,8 +420,17 @@ class DeferredPipelineSource final : public PipelineSource {
   explicit DeferredPipelineSource(std::string label = "SinkOutput")
       : label_(std::move(label)) {}
 
-  void Bind(std::shared_ptr<PipelineSource> bound) {
+  void RequireCompletion(std::optional<LambValue> value) {
+    required_done_ = value;
+  }
+  [[nodiscard]] std::optional<LambValue> RequiredCompletion() const {
+    return required_done_;
+  }
+  [[nodiscard]] Status Bind(std::shared_ptr<PipelineSource> bound,
+                            std::optional<LambValue> done) {
+    if (done != required_done_) return Status::kInvalidArgument;
     bound_ = std::move(bound);
+    return Status::kSuccess;
   }
   void DeferUntilOpen() noexcept { on_demand_ = true; }
   [[nodiscard]] bool OnDemand() const noexcept { return on_demand_; }
@@ -477,6 +487,7 @@ class DeferredPipelineSource final : public PipelineSource {
   std::string label_;
   bool on_demand_{};
   std::optional<size_t> upstream_stage_id_;
+  std::optional<LambValue> required_done_;
   std::shared_ptr<PipelineSource> bound_;
 };
 
@@ -613,6 +624,7 @@ struct PipelineStage {
   // Number of preceding stages that must have published before this task
   // can start. Unspecified dependencies make a serial boundary.
   std::optional<size_t> ready_after{};
+  std::optional<LambValue> completion{};
 };
 
 // Per-execution storage. Dependencies, scheduling metadata and compiled

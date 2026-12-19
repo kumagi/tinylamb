@@ -1470,6 +1470,11 @@ struct StageFrame {
   Status status{Status::kSuccess};
   std::shared_ptr<PipelineSource> output;
   bool drained{};
+  // This activation owns the completion. Nothing is shared between
+  // concurrent invocations of the same immutable region.
+  std::optional<LambValue> done{};
+  enum class Phase { kWriting, kDone, kCombined, kFinalized };
+  Phase phase{Phase::kWriting};
 
   StatusOr<bool> Count() {
     if (!stage->operators.empty()) return true;
@@ -1478,6 +1483,10 @@ struct StageFrame {
     ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
                      stage->sink->TryConsumeExactRowCount(ctx, *rows));
     output = std::move(src);
+    if (output) {
+      done = stage->layout->completion;
+      phase = Phase::kFinalized;
+    }
     return !output;
   }
   StatusOr<bool> Init() {
@@ -1493,20 +1502,28 @@ struct StageFrame {
   }
   StatusOr<bool> Consume() {
     RETURN_IF_FAIL(RunStageTasks(ctx, stage, dop, parallel, batch, &drained));
+    done = stage->layout->completion;
+    phase = Phase::kDone;
     return true;
   }
   StatusOr<bool> Combine() {
+    if (phase != Phase::kDone) return Status::kInvalidArgument;
     RETURN_IF_FAIL(stage->sink->Combine(ctx));
+    phase = Phase::kCombined;
     return true;
   }
   StatusOr<bool> Finalize() {
+    if (phase != Phase::kCombined) return Status::kInvalidArgument;
     ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
                      stage->sink->Finalize(ctx));
     output = std::move(src);
+    phase = Phase::kFinalized;
     return true;
   }
   StatusOr<bool> Publish() {
-    if (stage->output_binding) stage->output_binding->Bind(std::move(output));
+    if (phase != Phase::kFinalized) return Status::kInvalidArgument;
+    if (stage->output_binding)
+      RETURN_IF_FAIL(stage->output_binding->Bind(std::move(output), done));
     return true;
   }
   template <auto Method>
@@ -1641,7 +1658,12 @@ Status PipelineGraph::Verify() const {
     };
     if (st.ready_after && *st.ready_after > i)
       return invalid("reader precedes publication");
+    if (st.completion &&
+        (!st.sink || !st.output_binding || !st.completion->result))
+      return invalid("completion without a writer");
     if (st.output_binding) {
+      if (st.output_binding->RequiredCompletion() != st.completion)
+        return invalid("mismatched completion before publication");
       auto owner = st.output_binding->UpstreamStageId();
       if (owner && *owner != i)
         return invalid("output belongs to a different writer");

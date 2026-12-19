@@ -1843,6 +1843,8 @@ std::string HighProgram::Explain() const {
       for (const auto& t : n.transitions)
         out << " state=%" << t.state.producer << "." << t.state.result;
     }
+    if (auto done = n.Completion(i))
+      out << " done=%" << done->producer << "." << done->result;
     if (auto map = n.ProjectionStage())
       for (const auto& item : map->items)
         out << " project_i64=%" << i << "." << item.output + 1

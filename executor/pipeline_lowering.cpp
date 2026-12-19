@@ -1082,6 +1082,7 @@ Status HighLowering::BreakWithSink(PipelineGraph* graph, LoweredStream* stream,
       auto local = slots.Get(binding);
       if (!local) return;
       local->SetUpstreamStageId(*binding->UpstreamStageId());
+      local->RequireCompletion(binding->RequiredCompletion());
       if (binding->OnDemand()) local->DeferUntilOpen();
     });
   binding->SetUpstreamStageId(graph->stages.size());
@@ -1923,6 +1924,11 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   if (kind == HighOp::kReduce) {
     if (!ins.bindings || ins.bindings->states.size() != ins.transitions.size())
       return Err(SC::kInvalidArgument, "unbound reduction");
+    auto bind_completion = [&] {
+      auto& stage = graph->stages.back();
+      stage.completion = ins.Completion(id);
+      stage.output_binding->RequireCompletion(stage.completion);
+    };
     vector<Expression> agg_owners;
     agg_owners.reserve(ins.transitions.size());
     for (const auto& transition : ins.transitions) {
@@ -1970,6 +1976,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                       std::move(agg_owners), raw_schema, true);
       RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
                                                  ins.label, raw_schema));
+      bind_completion();
       RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, ins, raw_schema));
       if (rewritten_having) {
         out->operators.push_back(MakeState<FilterOp>(
@@ -2025,6 +2032,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     const auto label = sink->Describe();
     RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
                                                label, agg_schema));
+    bind_completion();
     RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, ins, agg_schema));
     out->schema = agg_schema;
     out->scan_origin = std::move(group_key_origin);

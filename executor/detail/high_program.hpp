@@ -17,6 +17,7 @@
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
 #include "common/set_operation.hpp"
+#include "executor/detail/lamb_value.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "table/table_statistics.hpp"
@@ -114,7 +115,7 @@ struct HighRepeat {
 // A producer defines one ordered result space. A relation is result zero,
 // followed by one state definition per distinct aggregate update. Multiple
 // finalizers can consume the same definition without sharing runtime state.
-enum class LambType : uint8_t { kRelation, kState, kSel, kVec, kReady };
+enum class LambType : uint8_t { kRelation, kState, kSel, kVec, kDone, kReady };
 // One input block, one ordered selection in that block's row domain.
 // This stage has no observable effects until its entire batch is committed.
 struct LambFilterStage {
@@ -142,14 +143,6 @@ struct LambStage {
   using Project = std::shared_ptr<const LambProjectionStage>;
   HighRows domain;
   std::variant<LambFilterStage, Project> attrs;
-};
-
-struct LambValue {
-  size_t producer, result;
-  bool operator==(const LambValue&) const = default;
-  static LambValue State(size_t producer, size_t slot) {
-    return {producer, slot + 1};
-  }
 };
 
 // Transition identity is independent of finalization (e.g. SUM and AVG
@@ -330,6 +323,12 @@ class HighProgram {
       return {};
     }
 
+    // One completion covers all updates, including a key-only reduction.
+    [[nodiscard]] std::optional<LambValue> Completion(size_t producer) const {
+      if (op != HighOp::kReduce || !bindings) return {};
+      return LambValue{producer, bindings->updates.size() + 1};
+    }
+
     [[nodiscard]] std::optional<LambType> ResultType(size_t index) const {
       if (index == 0) return LambType::kRelation;
       if (index == 1 && op == HighOp::kPublishedInput && HasReadyInput())
@@ -342,9 +341,10 @@ class HighProgram {
       }
       if (index == 1 && op == HighOp::kFilter && FilterStage())
         return LambType::kSel;
-      if (op == HighOp::kReduce && bindings &&
-          index <= bindings->updates.size())
-        return LambType::kState;
+      if (op == HighOp::kReduce && bindings) {
+        if (index <= bindings->updates.size()) return LambType::kState;
+        if (index == bindings->updates.size() + 1) return LambType::kDone;
+      }
       return std::nullopt;
     }
   };
