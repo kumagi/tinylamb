@@ -463,12 +463,17 @@ class FilterOp final : public PipelineOperator {
     uint64_t input, output;
     bool complete;
   };
-  void OnInputDrained() noexcept override { input_drained_ = true; }
+  void OnInputDrained() noexcept override {
+    if (!worker_)
+      compiled_->input_drained.store(true, std::memory_order_release);
+  }
   [[nodiscard]] std::optional<Observation> ObservedRows() const;
   FilterOp(Expression predicate, Schema input_schema,
            std::optional<LambFilterStage> stage = std::nullopt,
            std::optional<Estimate> estimate = std::nullopt);
-  [[nodiscard]] size_t DirectJitBatches() const { return direct_batches_; }
+  [[nodiscard]] size_t DirectJitBatches() const {
+    return compiled_->direct_batches.load(std::memory_order_relaxed);
+  }
 
   Status Process(PipelineContext* ctx, const DataChunk& input,
                  DataChunk* output, bool* exhausted) override;
@@ -514,6 +519,8 @@ class FilterOp final : public PipelineOperator {
     mutable std::atomic<size_t> eligible_rows{};
     std::optional<Estimate> estimate;
     mutable std::atomic<uint64_t> input_rows{}, output_rows{};
+    mutable std::atomic<size_t> direct_batches{};
+    mutable std::atomic<bool> input_drained{};
     size_t threshold{};
     int64_t literal{};
     bool always_true{false};
@@ -535,7 +542,7 @@ class FilterOp final : public PipelineOperator {
   QuickEval ClassifyBatch(size_t n, size_t col_count);
   bool TryDirectSelection(const DataChunk& input);
   bool promoted_{};
-  size_t direct_batches_{};
+  bool worker_{};
   struct Kernel {
     bool attempted{};
     std::optional<JitInt64Kernels> code;
@@ -552,7 +559,6 @@ class FilterOp final : public PipelineOperator {
   Expression predicate_;
   Schema input_schema_;
   std::shared_ptr<const SharedCompiledFilter> compiled_;
-  bool input_drained_{};
   std::unique_ptr<Selection> selection_;
   std::vector<BytecodeColumnView> sel_col_views_;
   std::vector<std::vector<uint8_t>> sel_null_bufs_;

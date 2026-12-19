@@ -135,7 +135,7 @@ TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
                           ConstantValueExp(Value(42)));
   const auto stage = LambFilterStage::Match(predicate, schema);
   ASSERT_TRUE(stage);
-  const FilterOp::Estimate estimate{{2, 7}, 100, 0};
+  const FilterOp::Estimate estimate{{2, 7}, SIZE_MAX, 0};
   FilterOp root(predicate, schema, stage, estimate);
   EXPECT_FALSE(root.ObservedRows());
   auto a = root.CloneForWorker();
@@ -178,9 +178,32 @@ TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
   EXPECT_EQ(observed->estimate.output, 0U);
   EXPECT_EQ(observed->input, count * 2);
   EXPECT_EQ(observed->output, std::min(count, size_t{42}) * 2);
+  EXPECT_EQ(root.DirectJitBatches(), calls);
+  EXPECT_EQ(next.DirectJitBatches(), 0U);
+  a->OnInputDrained();
+  ASSERT_TRUE(root.ObservedRows());
+  EXPECT_FALSE(root.ObservedRows()->complete);
+  std::ostringstream partial;
+  root.DumpExplain(partial, 0);
+  EXPECT_EQ(partial.str().find("rows_delta="), std::string::npos);
+
+  root.OnInputDrained();
+  EXPECT_TRUE(static_cast<FilterOp&>(*b).ObservedRows()->complete);
+  std::ostringstream complete;
+  root.DumpExplain(complete, 0);
+  EXPECT_NE(complete.str().find("input_rows_delta=-" +
+                                std::to_string(SIZE_MAX - count * 2)),
+            std::string::npos);
+  EXPECT_NE(complete.str().find("output_rows_delta=" +
+                                std::to_string(observed->output)),
+            std::string::npos);
+  if (calls)
+    EXPECT_NE(complete.str().find("lamb_select_jit_batches=1"),
+              std::string::npos);
   run(next);
   ASSERT_TRUE(next.ObservedRows());
   EXPECT_EQ(next.ObservedRows()->input, count);
+  EXPECT_FALSE(next.ObservedRows()->complete);
   EXPECT_EQ(root.ObservedRows()->input, count * 2);
   EXPECT_EQ(ctx.lamb_select_jit_batches.load(), calls);
 }
@@ -243,6 +266,11 @@ TEST(HighProgramTest, FilterObservationDistinguishesZeroOutputFromMissingData) {
   op.DumpExplain(dump, 0);
   EXPECT_EQ(dump.str().find("estimated_input_rows="), std::string::npos);
   EXPECT_NE(dump.str().find("estimated_output_rows=0"), std::string::npos);
+  op.OnInputDrained();
+  std::ostringstream complete;
+  op.DumpExplain(complete, 0);
+  EXPECT_EQ(complete.str().find("input_rows_delta="), std::string::npos);
+  EXPECT_NE(complete.str().find("output_rows_delta=0"), std::string::npos);
 }
 
 TEST(HighProgramTest, FilterObservationRequiresActualEofAfterWorkersFinish) {

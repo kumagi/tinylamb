@@ -3705,7 +3705,8 @@ FilterOp::FilterOp(Expression predicate, Schema input_schema,
 
 FilterOp::FilterOp(Expression predicate, Schema input_schema,
                    std::shared_ptr<const SharedCompiledFilter> compiled)
-    : predicate_(std::move(predicate)),
+    : worker_(true),
+      predicate_(std::move(predicate)),
       input_schema_(std::move(input_schema)),
       compiled_(std::move(compiled)) {}
 
@@ -3754,7 +3755,7 @@ bool FilterOp::TryDirectSelection(const DataChunk& input) {
     return false;
   }
   selection_vector_.resize(*count);
-  ++direct_batches_;
+  compiled_->direct_batches.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -3947,11 +3948,13 @@ void FilterOp::RecordBatch(size_t input, size_t output) const {
 // Read after workers join. A missing filter or unvisited input is not zero.
 std::optional<FilterOp::Observation> FilterOp::ObservedRows() const {
   if (!compiled_->estimate) return {};
+  const bool complete =
+      compiled_->input_drained.load(std::memory_order_acquire);
   const auto input = compiled_->input_rows.load(std::memory_order_relaxed);
   if (!input) return {};
   return Observation{*compiled_->estimate, input,
                      compiled_->output_rows.load(std::memory_order_relaxed),
-                     input_drained_};
+                     complete};
 }
 
 Status FilterOp::ProcessInPlaceSelection(PipelineContext* ctx, DataChunk* chunk,
@@ -4127,11 +4130,24 @@ void FilterOp::DumpExplain(std::ostream& out, int indent) const {
         << " input_rows=" << facts->input << " output_rows=" << facts->output;
     if (e.input) out << " estimated_input_rows=" << *e.input;
     if (e.output) out << " estimated_output_rows=" << *e.output;
+    // A prefix may be biased. Compare only drained input with a whole-input
+    // estimate. Subtract unsigned magnitudes so zero and large counts work.
+    if (facts->complete) {
+      auto delta = [&](const char* label, uint64_t actual, uint64_t estimate) {
+        out << label;
+        if (actual < estimate)
+          out << '-' << (estimate - actual);
+        else
+          out << (actual - estimate);
+      };
+      if (e.input) delta(" input_rows_delta=", facts->input, *e.input);
+      if (e.output) delta(" output_rows_delta=", facts->output, *e.output);
+    }
     out << "\n";
   }
-  if (direct_batches_)
+  if (const auto batches = DirectJitBatches())
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
-        << "  lamb_select_jit_batches=" << direct_batches_ << "\n";
+        << "  lamb_select_jit_batches=" << batches << "\n";
 }
 
 ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
