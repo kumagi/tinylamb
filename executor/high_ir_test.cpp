@@ -710,10 +710,17 @@ TEST(HighProgramTest, PublishedInputRequiresSealAndReplaysIndependentCursors) {
   leaf.schema = state->schema;
   leaf.attrs = state;
   leaf.input_rows = state->total_rows;
-  auto plan = BindHighLeaf(std::move(leaf));
+  auto invalid = BindHighLeaf(std::move(leaf));
 
-  EXPECT_FALSE(PipelineLowering::LowerToExecutor(plan, tx).HasValue());
-  state->published.store(true);
+  EXPECT_FALSE(MakePublishedInput("cte", nullptr).HasValue());
+  EXPECT_FALSE(MakePublishedInput("cte", state).HasValue());
+  EXPECT_FALSE(PipelineLowering::LowerToExecutor(invalid, tx).HasValue());
+
+  state->published.store(true, std::memory_order_release);
+  ASSIGN_OR_ASSERT_FAIL(LambOp, ready, MakePublishedInput("cte", state));
+  EXPECT_EQ(ready.label, "cte");
+  EXPECT_EQ(ready.Published(), state);
+  auto plan = BindHighLeaf(std::move(ready));
   const auto program = ImportHigh(plan);
   ASSERT_SUCCESS(program.GetStatus());
   const auto code = program.Instructions();
@@ -735,9 +742,7 @@ TEST(HighProgramTest, PublishedInputRequiresSealAndReplaysIndependentCursors) {
 
   auto empty = std::make_shared<OocSharedCteState>(state->schema);
   empty->published.store(true, std::memory_order_release);
-  auto zero = code[0];
-  zero.attrs = empty;
-  zero.input_rows = 0;
+  ASSIGN_OR_ASSERT_FAIL(LambOp, zero, MakePublishedInput("empty", empty));
   const auto known_empty = ImportHigh(BindHighLeaf(std::move(zero)));
   ASSERT_SUCCESS(known_empty.GetStatus());
   EXPECT_TRUE(known_empty.Cardinality(0).KnownEmpty());

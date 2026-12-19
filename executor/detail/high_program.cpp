@@ -188,6 +188,20 @@ bool LambOp::HasProbeFilter() const {
                               [](bool safe) { return safe; });
 }
 
+StatusOr<LambOp> MakePublishedInput(
+    std::string label, std::shared_ptr<const OocSharedCteState> state) {
+  if (!state || !state->published.load(std::memory_order_acquire))
+    return Status::kInvalidArgument;
+  if (!std::in_range<size_t>(state->total_rows)) return Status::kTooBigData;
+  LambOp leaf;
+  leaf.op = HighOp::kPublishedInput;
+  leaf.label = std::move(label);
+  leaf.schema = state->schema;
+  leaf.input_rows = state->total_rows;
+  leaf.attrs = std::move(state);
+  return leaf;
+}
+
 bool LambOp::HasReadyInput() const {
   const auto& published = Published();
   return op == HighOp::kPublishedInput && published &&

@@ -451,6 +451,11 @@ struct LambOp {
   }
 };
 
+// The caller keeps the publication's grant and spill store alive for all
+// readers.
+[[nodiscard]] StatusOr<LambOp> MakePublishedInput(
+    std::string label, std::shared_ptr<const OocSharedCteState> state);
+
 class HighProgram {
  public:
   using Mask = std::vector<uint8_t>;

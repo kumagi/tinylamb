@@ -5997,14 +5997,9 @@ StatusOr<Executor> SqlEngine::PrepareStatement(
 
 Status SqlEngine::RegisterPrebuiltCte(
     string name, shared_ptr<const OocSharedCteState> state) {
-  if (!state || !state->published.load(std::memory_order_acquire))
-    return Status::kInvalidArgument;
-  LambOp leaf;
-  leaf.op = HighOp::kPublishedInput;
-  leaf.label = "PublishedInput(" + name + ")";
-  leaf.schema = state->schema;
-  leaf.input_rows = state->total_rows;
-  leaf.attrs = std::move(state);
+  ASSIGN_OR_RETURN(
+      LambOp, leaf,
+      MakePublishedInput("PublishedInput(" + name + ")", std::move(state)));
   inherited_shared_ctes_[std::move(name)] = BindHighLeaf(std::move(leaf));
   return Status::kSuccess;
 }
