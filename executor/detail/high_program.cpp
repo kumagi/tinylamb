@@ -281,6 +281,9 @@ bool LambOp::ContainsParameterSlots() const {
   if (ContainsParameterSlot(predicate) ||
       std::ranges::any_of(readers, ContainsParameterSlot))
     return true;
+  if (auto* w = Window();
+      w && w->spec && std::ranges::any_of(w->spec->outputs, has_slot))
+    return true;
   if (auto r = Reduction()) {
     if (ContainsParameterSlot(r->final_filter) ||
         std::ranges::any_of(r->transitions, ContainsParameterSlot,
@@ -349,6 +352,10 @@ size_t HighQuery::EstimatedBytes() const noexcept {
         add(item.inputs.capacity(), sizeof(size_t));
         add(item.program.code.capacity(), sizeof(LambScalar::Inst));
       }
+    }
+    if (const auto* w = n.Window(); w && w->spec) {
+      add(1, sizeof(LambWindow::Spec));
+      add(w->spec->outputs.capacity(), sizeof(NamedExpression) + 96);
     }
     add(n.provided_order.capacity(), sizeof(LambOrderKey));
     if (auto r = n.Reduction()) {
@@ -727,7 +734,7 @@ bool ValidOperands(const LambOp& n) {
              (plain || (n.Ordering() && (n.op == HighOp::kIncrementalSort ||
                                          n.SuffixKeys().empty())));
     case HighOp::kWindow:
-      return arity == 1 && n.Window();
+      return arity == 1 && n.Window() && n.Window()->spec;
     case HighOp::kReduce:
       return arity == 1 && (plain || n.Reduction());
     case HighOp::kFilter:
@@ -786,9 +793,10 @@ Status VerifyShape(std::span<const LambOp> code, size_t index) {
       return invalid("missing zigzag join key");
   }
   if (n.op == HighOp::kWindow) {
-    if (n.schema.ColumnCount() != input.ColumnCount() + n.columns.size())
+    if (n.schema.ColumnCount() !=
+        input.ColumnCount() + n.Window()->spec->outputs.size())
       return invalid("window output width mismatch");
-    for (const auto& item : n.columns) {
+    for (const auto& item : n.Window()->spec->outputs) {
       if (!item.expression ||
           item.expression->Type() != TypeTag::kWindowFunctionExp)
         return invalid("window output is not a window call");
@@ -959,7 +967,8 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
     }
     if (auto* window = n.Window()) {
       if (window->ranking_limit &&
-          !HighRankingLimit::Supports(n.columns, window->ranking_limit->slot))
+          !HighRankingLimit::Supports(window->spec->outputs,
+                                      window->ranking_limit->slot))
         return invalid("unsupported window ranking limit");
       if (window->partition_ordered &&
           !CoversPartition(n, code[n.inputs.front().producer]))
@@ -1665,9 +1674,10 @@ bool CoversDistinct(const Schema& schema, std::span<const LambOrderKey> keys) {
 }
 
 bool CoversPartition(const LambOp& window, const LambOp& input) {
-  if (window.columns.empty() || input.provided_order.empty()) return false;
+  if (window.Window()->spec->outputs.empty() || input.provided_order.empty())
+    return false;
   std::vector<const WindowFunctionCallExpression*> calls;
-  for (const auto& column : window.columns)
+  for (const auto& column : window.Window()->spec->outputs)
     calls.push_back(&column.expression->AsWindowFunctionCallExpression());
   const auto* parts = relational_detail::FindSharedPartitionKey(calls);
   if (!parts || parts->empty() || parts->size() > input.provided_order.size())
@@ -1740,9 +1750,9 @@ void HighProgram::AnalyzeOrder() {
         }
         break;
       case HighOp::kWindow:
-        n.ordered = !n.spill_capable && !keys.empty();
+        n.Window()->ordered = !n.Window()->spec->spill_capable && !keys.empty();
         n.Window()->partition_ordered = CoversPartition(n, input);
-        if (n.ordered) order = keys;
+        if (n.Window()->ordered) order = keys;
         break;
       default:
         break;
@@ -1832,7 +1842,8 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
           ResolveColumnExprOffset(input, flipped ? bin.Right() : bin.Left()));
       const auto width = nodes_[target.inputs[0].producer].schema.ColumnCount();
       if (!slot || *slot < width ||
-          !HighRankingLimit::Supports(target.columns, *slot - width))
+          !HighRankingLimit::Supports(target.Window()->spec->outputs,
+                                      *slot - width))
         continue;
       const auto bound = v.value.int_value;
       const auto cap =
@@ -1941,7 +1952,7 @@ void HighProgram::Propagate(LambOp& node) {
     case HighOp::kWindow: {
       if (node.live.size() < in.size()) break;
       std::copy_n(node.live.begin(), in.size(), in.begin());
-      read_all(node.columns);
+      read_all(node.Window()->spec->outputs);
       return;
     }
     case HighOp::kSet: {

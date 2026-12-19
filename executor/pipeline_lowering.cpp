@@ -1191,6 +1191,8 @@ void VisitOperands(LambOp& n, F visit) {
   if (auto* order = n.Ordering())
     for (auto* list : {&order->keys, &order->suffix})
       for (auto& key : *list) visit(key.expression);
+  if (const auto* window = n.Window())
+    for (const auto& output : window->spec->outputs) visit(output.expression);
   for (auto& expr : n.readers) visit(expr);
   if (n.Scan() && (n.Scan()->where || !n.Scan()->select.empty())) {
     auto scan = make_shared<HighScan>(*n.Scan());
@@ -2403,15 +2405,16 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     }
     const auto window_schema =
         output_slots ? SelectSchema(ins.schema, *output_slots) : ins.schema;
+    const auto& window = *ins.Window();
     auto sink = MakeState<OocWindowSink>(
-        graph, out->schema, window_schema, ins.columns, ins.ordered,
-        ins.spill_capable, ins.budget, ins.Window()->partition_ordered);
-    if (ins.Window()->ranking_limit) {
-      ConfigureState(
-          *graph, sink,
-          [hint = *ins.Window()->ranking_limit](OocWindowSink& state) {
-            (void)state.TryEnableRankingLimit(hint.slot, hint.limit);
-          });
+        graph, out->schema, window_schema, window.spec->outputs, window.ordered,
+        window.spec->spill_capable, window.spec->budget,
+        window.partition_ordered);
+    if (window.ranking_limit) {
+      ConfigureState(*graph, sink,
+                     [hint = *window.ranking_limit](OocWindowSink& state) {
+                       (void)state.TryEnableRankingLimit(hint.slot, hint.limit);
+                     });
     }
     return HighLowering::BreakWithSink(graph, out, std::move(sink), "Window",
                                        window_schema, false,
@@ -3048,6 +3051,11 @@ std::unique_ptr<LambOp> LambExecutionFrame::Instantiate(
   bind_list(node.columns);
   bind_list(node.groups);
 
+  if (auto* window = node.Window()) {
+    auto local = make_shared<LambWindow::Spec>(*window->spec);
+    bind_list(local->outputs);
+    window->spec = std::move(local);
+  }
   if (auto* order = node.Ordering()) {
     bind_list(order->keys);
     bind_list(order->suffix);

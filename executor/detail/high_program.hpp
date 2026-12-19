@@ -242,8 +242,14 @@ struct HighRankingLimit {
                                      size_t slot);
 };
 struct LambWindow {
+  struct Spec {
+    std::vector<NamedExpression> outputs;
+    size_t budget{};
+    bool spill_capable{};
+  };
+  std::shared_ptr<const Spec> spec;
   std::optional<HighRankingLimit> ranking_limit;
-  bool partition_ordered{};
+  bool ordered{}, partition_ordered{};
 };
 struct HighTopKHint {
   struct Key {
@@ -328,8 +334,7 @@ struct LambOp {
   LambAttrs attrs;
   Schema schema;
   uint64_t resource_id{}, shared_cte{};
-  bool case_insensitive{}, spill_capable{};
-  size_t budget{};
+  bool case_insensitive{};
   // Group domain before selective filters and rows entering the reduction.
   // Used only for sizing, never to exclude keys or rows.
   size_t group_domain{}, input_rows{};

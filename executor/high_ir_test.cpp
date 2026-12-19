@@ -2857,14 +2857,15 @@ TEST(HighProgramTest, VerifierReportsInstructionAndChecksStateOperands) {
       {{}, true, std::nullopt, Collation::kNone, 3});
   LambOp window;
   window.op = HighOp::kWindow;
-  window.attrs.emplace<LambWindow>();
   window.schema =
       input->GetSchema() + Schema("out", {Column("r", ValueType::kInt64)});
   auto call = std::make_shared<WindowFunctionCallExpression>();
   call->function = "SUM";
   call->has_frame = true;
   call->frame_start.type = WindowFrameBoundType::kUnboundedFollowing;
-  window.columns.emplace_back("r", call);
+  auto spec = std::make_shared<LambWindow::Spec>();
+  spec->outputs.emplace_back("r", call);
+  window.attrs.emplace<LambWindow>().spec = std::move(spec);
 
   auto bad_slot = ImportHigh(input, {order});
   auto bad_frame = ImportHigh(input, {window});
@@ -3440,7 +3441,10 @@ TEST(HighProgramTest, RankingBoundNeedsPrivateTransparentInputs) {
   EXPECT_FALSE(VerifyLamb(broken, eligible.Output()).ok());
   broken[1].Window()->partition_ordered = false;
   ASSERT_TRUE(eligible.Instructions()[1].Window()->ranking_limit);
-  broken[1].Window()->ranking_limit->slot = broken[1].columns.size();
+  broken[1].Window()->ranking_limit->slot =
+      broken[1].Window()->spec->outputs.size();
+  EXPECT_FALSE(VerifyLamb(broken, eligible.Output()).ok());
+  broken[1].Window()->spec.reset();
   EXPECT_FALSE(VerifyLamb(broken, eligible.Output()).ok());
   broken[1].attrs = std::monostate{};
   EXPECT_FALSE(VerifyLamb(broken, eligible.Output()).ok());

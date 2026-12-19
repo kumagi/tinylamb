@@ -206,12 +206,7 @@ const Index* ZigZagIndexOf(const Plan& plan) {
 }
 
 void BindHighProperties(const PlanBase& plan, LambOp& ins) {
-  if (ins.op == HighOp::kWindow) {
-    ins.attrs.emplace<LambWindow>();
-    const auto& win = static_cast<const WindowPlan&>(plan);
-    ins.spill_capable = win.SpillCapable();
-    ins.budget = win.Memory().memory_budget_bytes;
-  } else if (ins.op == HighOp::kReduce) {
+  if (ins.op == HighOp::kReduce) {
     const auto& agg = static_cast<const AggregationPlan&>(plan);
     ins.label = agg.StrategyName();
     if (agg.Child() && !agg.GroupKeys().empty()) {
@@ -734,7 +729,10 @@ size_t Importer::Add(const Plan& binding) {
     }
     case Kind::kWindow: {
       const auto& ins = *static_cast<const WindowPlan*>(p);
-      node.columns = ins.WindowOutputs();
+      node.attrs.emplace<LambWindow>().spec =
+          std::make_shared<const LambWindow::Spec>(
+              ins.WindowOutputs(), ins.Memory().memory_budget_bytes,
+              ins.SpillCapable());
       input(ins.GetSource());
       break;
     }
