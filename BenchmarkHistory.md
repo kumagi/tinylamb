@@ -35,6 +35,24 @@ Worker spill was zero. Peak RSS across the main five-query runs changed from
 84,616 to 81,472 KiB on the client and 229,504 to 229,700 KiB on the worker.
 The measurement sources and logs are in `/mnt/sandbox/bigbench-b1/report`.
 
+## 2026-12-20 — Verify input exhaustion for filter observations, TPC-H SF1
+
+Two independent alternating comparisons of `ff6b413e` and `76cbab0d` under
+shared load. Both 10% aggregate gates passed, 704 pairs matched, zero
+spill. The 8T warm sum increased by 5.2% and 1.3% respectively, with
+p90 ratios near 1.15 in both. Treat this as an overhead risk. At 1T and
+8T EXPLAIN ANALYZE confirmed complete input for Q21 filter `0.30`.
+Its input came from join `0.29` (130,236 estimated, 4,227 observed).
+All 4,227 rows passed the residual. The three nested observations
+`0.3`, `0.8` and `0.24` remained partial.
+
+| Trial | Threads | Warm sum ms | Geo / median / p90 ratios | Wins | Drop best | First incl. prepare ms | Peak RSS KiB |
+|---|---|---|---|---|---|---|---|
+| 1 | 1 | 2418.28 → 2424.59 | 1.009 / 1.000 / 1.043 | 11/22 | 1.012 | 3481.52 → 3465.66 | 1450568 → 1449944 |
+| 1 | 8 | 480.80 → 505.82 | 1.030 / 1.040 / 1.153 | 7/22 | 1.048 | 1377.68 → 1380.67 | 1432272 → 1430788 |
+| 2 | 1 | 2206.33 → 2241.89 | 1.016 / 1.018 / 1.037 | 4/22 | 1.020 | 3221.56 → 3186.34 | 1450200 → 1450056 |
+| 2 | 8 | 387.24 → 392.10 | 1.031 / 1.022 / 1.150 | 8/22 | 1.043 | 1200.16 → 1231.43 | 1432312 → 1431652 |
+
 ## 2026-12-20 — Partial filter observations, TPC-H SF1
 
 Against `9438b25d`, using the alternating protocol below. All 352 result
