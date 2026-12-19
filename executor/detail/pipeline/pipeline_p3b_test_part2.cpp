@@ -235,6 +235,31 @@ TEST(PipelineP3bTest, OocRecursiveCteUnionDistinctSpillBoundaryKeepsRow) {
   EXPECT_EQ(tight, oracle);
 }
 
+TEST(PipelineP3bTest, RecursiveCteSpilledRangeCanOverlapAgainAfterAppend) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("p3b_ranges_" + RandomString()));
+  TestKnobsGuard guard(16ULL << 10, true);
+  TransactionContext ctx = db->BeginContext();
+  SqlEngine eng(*db);
+  // Append two disjoint deltas, then revisit the first and last keys
+  // alongside an unseen peer with the same leading key.
+  const std::string sql =
+      "WITH RECURSIVE r AS (SELECT 1 AS n, 0 AS v UNION DISTINCT "
+      "SELECT n + 1, v FROM r WHERE n < 3 UNION DISTINCT "
+      "SELECT 1, 0 FROM r WHERE n = 3 UNION DISTINCT "
+      "SELECT 3, 1 FROM r WHERE n = 3) SELECT n, v FROM r ORDER BY n, v";
+
+  auto result = eng.Execute(ctx, sql);
+  ASSERT_TRUE(result.HasValue()) << eng.LastError();
+  const auto rows = result.Value().Collect();
+
+  ASSERT_EQ(result.Value().GetStatus(), Status::kSuccess);
+  EXPECT_EQ(rows, (std::vector<Row>{
+                      Row({Value(1), Value(0)}), Row({Value(2), Value(0)}),
+                      Row({Value(3), Value(0)}), Row({Value(3), Value(1)})}));
+  EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
+}
+
 TEST(PipelineP3bTest, MergeJoinUsesSortOrderForMixedTypes) {
   Schema input("input", {Column("k", ValueType::kVarChar)});
   Schema output("output", {Column("lk", ValueType::kVarChar),

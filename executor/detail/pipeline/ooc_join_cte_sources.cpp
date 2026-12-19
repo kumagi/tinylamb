@@ -215,22 +215,37 @@ struct BufferedRowSegmentWriter {
   std::vector<Row> blk;
   std::string scratch;
 
-  explicit BufferedRowSegmentWriter(SpillStore* store)
-      : writer(store, SpillStore::kBlockSize) {}
+  SpillStore* store;
+  SpillSegmentId existing;
+
+  explicit BufferedRowSegmentWriter(
+      SpillStore* owner, SpillSegmentId append_to = kInvalidSpillSegmentId)
+      : writer(owner, SpillStore::kBlockSize),
+        store(owner),
+        existing(append_to) {}
+
+  Status Flush() {
+    if (blk.empty()) return Status::kSuccess;
+    scratch.clear();
+    RETURN_IF_FAIL(EncodeRowBlock(blk, &scratch));
+    if (existing == kInvalidSpillSegmentId) {
+      RETURN_IF_FAIL(writer.Write(scratch.data(), scratch.size()));
+    } else {
+      RETURN_IF_FAIL(store->Append(existing, scratch.data(), scratch.size()));
+    }
+    blk.clear();
+    return Status::kSuccess;
+  }
 
   Status Push(Row&& r) {
     blk.push_back(std::move(r));
-    if (blk.size() >= 128) {
-      RETURN_IF_FAIL(WriteRowBlock(&writer, blk, &scratch));
-      blk.clear();
-    }
+    if (blk.size() >= 128) return Flush();
     return Status::kSuccess;
   }
 
   StatusOr<SpillSegmentId> Finish() {
-    if (!blk.empty()) {
-      RETURN_IF_FAIL(WriteRowBlock(&writer, blk, &scratch));
-    }
+    RETURN_IF_FAIL(Flush());
+    if (existing != kInvalidSpillSegmentId) return existing;
     return writer.Finish(true);
   }
 };
@@ -3164,15 +3179,29 @@ StatusOr<Row> CoerceCteTermRow(const Row& row, size_t wcols,
   return out;
 }
 
+// Only retain a fixed-width leading sort key. A missing bound forces the
+// ordinary merge, including after a change of comparison semantics.
+struct ReachedRun {
+  SpillSegmentId id = kInvalidSpillSegmentId;
+  std::optional<int64_t> last_key;
+
+  static std::optional<int64_t> LeadingKey(const Row& row) {
+    if (row.Count() == 0 || row[0].type != ValueType::kInt64 ||
+        row[0].IsUnsigned() || row[0].IsInterval())
+      return {};
+    return row[0].value.int_value;
+  }
+};
+
 template <typename EmitFn>
 Status MergeCteSpilledCandidates(PipelineContext* ctx, ExternalSorter* cand_s,
                                  size_t ncols, const std::vector<bool>& ci,
-                                 SpillSegmentId* rseg, int64_t depth,
+                                 ReachedRun* reached, int64_t depth,
                                  relational_detail::Relation* nd,
                                  size_t* tbytes, uint64_t* ncnt,
                                  EmitFn&& emit) {
   RETURN_IF_FAIL(cand_s->Finish());
-  BufferedRowSegmentWriter mw(&ctx->spill_store);
+
   std::unique_ptr<SpillSegmentReader> rdr;
   std::optional<RowBlockStreamReader> rs;
   bool r_valid = false;
@@ -3182,13 +3211,6 @@ Status MergeCteSpilledCandidates(PipelineContext* ctx, ExternalSorter* cand_s,
     r_valid = got;
     return Status::kSuccess;
   };
-  if (*rseg != kInvalidSpillSegmentId) {
-    rdr = std::make_unique<SpillSegmentReader>(&ctx->spill_store, *rseg,
-                                               SpillStore::kBlockSize);
-    RETURN_IF_FAIL(rdr->Open());
-    rs.emplace(rdr.get());
-    RETURN_IF_FAIL(adv_r());
-  }
   auto cmp = [&](const Row& a, const Row& b) {
     for (size_t c = 0; c < ncols; ++c) {
       const Collation col = (c < ci.size() && ci[c])
@@ -3219,17 +3241,37 @@ Status MergeCteSpilledCandidates(PipelineContext* ctx, ExternalSorter* cand_s,
     }
   };
   RETURN_IF_FAIL(adv_c());
+  if (!c_valid) return Status::kSuccess;
+  // Both streams are sorted by the same keys. Strict separation proves
+  // there are no prior peers, even for multi-column rows. The segment is
+  // private to Open(), whose scope guard drops it on any partial failure.
+  const auto first = ReachedRun::LeadingKey(cand);
+  const bool append = reached->id != kInvalidSpillSegmentId && first &&
+                      reached->last_key && *first > *reached->last_key;
+  BufferedRowSegmentWriter mw(&ctx->spill_store,
+                              append ? reached->id : kInvalidSpillSegmentId);
+  if (!append && reached->id != kInvalidSpillSegmentId) {
+    rdr = std::make_unique<SpillSegmentReader>(&ctx->spill_store, reached->id,
+                                               SpillStore::kBlockSize);
+    RETURN_IF_FAIL(rdr->Open());
+    rs.emplace(rdr.get());
+    RETURN_IF_FAIL(adv_r());
+  }
+  auto push = [&](Row&& r) {
+    reached->last_key = ReachedRun::LeadingKey(r);
+    return mw.Push(std::move(r));
+  };
   size_t iter = 0;
   while (c_valid || r_valid) {
     RETURN_IF_FAIL(PollCancel(ctx, iter));
     const int cm = !r_valid ? -1 : (!c_valid ? 1 : cmp(cand, r_cur));
     if (cm < 0) {
       RETURN_IF_FAIL(emit(cand, depth, nd, tbytes, ncnt));
-      RETURN_IF_FAIL(mw.Push(std::move(cand)));
+      RETURN_IF_FAIL(push(std::move(cand)));
       cand = Row();
       RETURN_IF_FAIL(adv_c());
     } else {
-      RETURN_IF_FAIL(mw.Push(std::move(r_cur)));
+      RETURN_IF_FAIL(push(std::move(r_cur)));
       r_cur = Row();
       RETURN_IF_FAIL(adv_r());
       if (cm == 0) {
@@ -3238,10 +3280,10 @@ Status MergeCteSpilledCandidates(PipelineContext* ctx, ExternalSorter* cand_s,
     }
   }
   ASSIGN_OR_RETURN(SpillSegmentId, new_id, mw.Finish());
-  if (*rseg != kInvalidSpillSegmentId) {
-    ctx->spill_store.DropSegment(*rseg);
+  if (!append && reached->id != kInvalidSpillSegmentId) {
+    ctx->spill_store.DropSegment(reached->id);
   }
-  *rseg = new_id;
+  reached->id = new_id;
   return Status::kSuccess;
 }
 
@@ -3371,11 +3413,11 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
     size_t cur_db = 0, next_db = 0, mem_seen_b = 0, total_emitted = 0;
     bool spilled = false;
     relational_detail::WorkTableIndex work_index(true);
-    SpillSegmentId reached_seg = kInvalidSpillSegmentId;
+    ReachedRun reached;
     ScopeExit cleanup_guard([&]() {
-      if (reached_seg != kInvalidSpillSegmentId) {
-        ctx->spill_store.DropSegment(reached_seg);
-        reached_seg = kInvalidSpillSegmentId;
+      if (reached.id != kInvalidSpillSegmentId) {
+        ctx->spill_store.DropSegment(reached.id);
+        reached = {};
       }
       delta_cache.ReleaseAll();
       seen_cache.ReleaseAll();
@@ -3437,7 +3479,7 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
       mem_seen_b = 0;
       RETURN_IF_FAIL(sorter->Finish());
       ASSIGN_OR_RETURN(SpillSegmentId, id, WriteSorterToSegment(ctx, *sorter));
-      reached_seg = id;
+      reached.id = id;
       return Status::kSuccess;
     };
     auto accept_seen = [&](const Row& payload) -> StatusOr<bool> {
@@ -3666,8 +3708,8 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
     }
     if (spilled && anchor_sorter != nullptr) {
       RETURN_IF_FAIL(MergeCteSpilledCandidates(
-          ctx, anchor_sorter.get(), wcols, col_has_ci, &reached_seg, 0,
-          delta.get(), &cur_db, nullptr, emit_row));
+          ctx, anchor_sorter.get(), wcols, col_has_ci, &reached, 0, delta.get(),
+          &cur_db, nullptr, emit_row));
     }
     RETURN_IF_FAIL(delta->FinishSpill());
 
@@ -3702,10 +3744,10 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
           }));
           cand_sorter = std::move(resorted);
         }
-        if (reached_seg != kInvalidSpillSegmentId) {
+        if (reached.id != kInvalidSpillSegmentId) {
           ASSIGN_OR_RETURN(SorterPtr, resort, make_sorter(true));
           {
-            SpillSegmentReader rdr(&ctx->spill_store, reached_seg,
+            SpillSegmentReader rdr(&ctx->spill_store, reached.id,
                                    SpillStore::kBlockSize);
             RETURN_IF_FAIL(rdr.Open());
             RowBlockStreamReader stream(&rdr);
@@ -3713,12 +3755,12 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
               return resort->AddRow(std::move(r));
             }));
           }
-          ctx->spill_store.DropSegment(reached_seg);
-          reached_seg = kInvalidSpillSegmentId;
+          ctx->spill_store.DropSegment(reached.id);
+          reached = {};
           RETURN_IF_FAIL(resort->Finish());
           ASSIGN_OR_RETURN(SpillSegmentId, new_id,
                            WriteSorterToSegment(ctx, *resort));
-          reached_seg = new_id;
+          reached.id = new_id;
         }
         return Status::kSuccess;
       };
@@ -3732,7 +3774,7 @@ Status OocRecursiveCteSource::Open(PipelineContext* ctx) {
       }
       if (spilled && cand_sorter != nullptr) {
         RETURN_IF_FAIL(MergeCteSpilledCandidates(
-            ctx, cand_sorter.get(), wcols, col_has_ci, &reached_seg, depth,
+            ctx, cand_sorter.get(), wcols, col_has_ci, &reached, depth,
             next_delta.get(), &next_db, &added, emit_row));
       }
       RETURN_IF_FAIL(next_delta->FinishSpill());
