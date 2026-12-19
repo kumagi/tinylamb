@@ -829,7 +829,8 @@ bool TryFilterTypedChunkSimple(
   const size_t n = chunk.Size();
   for (const auto& p : filter.simple) {
     const bool is_like = (p.op == BO::kLike || p.op == BO::kNotLike);
-    if (p.column >= chunk.ColumnCount() || p.constant.IsNull() ||
+    if (p.column >= chunk.ColumnCount() ||
+        (!p.column_payload && p.constant.IsNull()) ||
         (!IsSimpleCmpOp(p.op) && !is_like)) {
       return false;
     }
@@ -2548,10 +2549,12 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
           return false;
         }
       } else if (p.plain_string_payload || is_like) {
+        const bool has_dict = cb.dict != nullptr && cb.dict->active &&
+                              cb.dict_codes.size() >= r0 + take;
+        const bool has_flat = cb.VarcharEnds().size() >= r0 + take;
         if (sc.Type() != ValueType::kVarChar ||
             p.constant.type != ValueType::kVarChar || sc.GetCollation() != 0 ||
-            p.constant.IsCaseInsensitive() || cb.dict == nullptr ||
-            !cb.dict->active || cb.dict_codes.size() < r0 + take) {
+            p.constant.IsCaseInsensitive() || (!has_dict && !has_flat)) {
           return false;
         }
       } else {
@@ -2574,15 +2577,17 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
         continue;
       }
       if (!IsSupportedIntMembership(m, sc.Type(), sc.IsUnsigned())) {
-        const bool is_dict_str_membership =
+        const bool has_dict = cb.dict != nullptr && cb.dict->active &&
+                              cb.dict_codes.size() >= r0 + take;
+        const bool has_flat = cb.VarcharEnds().size() >= r0 + take;
+        const bool is_str_membership =
             !m.packed_pair_col2.has_value() &&
             m.distinct_witness_minmax == nullptr && !m.existence &&
             m.string_values != nullptr &&
             m.domain_type == ValueType::kVarChar &&
             sc.Type() == ValueType::kVarChar && sc.GetCollation() == 0 &&
-            cb.dict != nullptr && cb.dict->active &&
-            cb.dict_codes.size() >= r0 + take;
-        if (!is_dict_str_membership) {
+            (has_dict || has_flat);
+        if (!is_str_membership) {
           return false;
         }
       }
@@ -2720,46 +2725,54 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
         first = false;
       } else {
         const std::string_view rhs = p.constant.value.varchar_value;
-        const size_t entry_count = cb.dict->StringEntryCount();
-        std::array<uint8_t, 256> code_ok{};
-        for (size_t c = 0; c < entry_count && c < 255; ++c) {
-          const std::string_view lhs = cb.dict->StringEntryAt(c);
-          bool ok = false;
+        auto match_str = [&](std::string_view lhs) noexcept -> bool {
           switch (p.op) {
             case BO::kEquals:
-              ok = (lhs == rhs);
-              break;
+              return lhs == rhs;
             case BO::kNotEquals:
-              ok = (lhs != rhs);
-              break;
+              return lhs != rhs;
             case BO::kLessThan:
-              ok = (lhs < rhs);
-              break;
+              return lhs < rhs;
             case BO::kLessThanEquals:
-              ok = (lhs <= rhs);
-              break;
+              return lhs <= rhs;
             case BO::kGreaterThan:
-              ok = (lhs > rhs);
-              break;
+              return lhs > rhs;
             case BO::kGreaterThanEquals:
-              ok = (lhs >= rhs);
-              break;
+              return lhs >= rhs;
             case BO::kLike:
-              ok = relational_detail::FastLikeMatch(lhs, rhs);
-              break;
+              return relational_detail::FastLikeMatch(lhs, rhs);
             case BO::kNotLike:
-              ok = !relational_detail::FastLikeMatch(lhs, rhs);
-              break;
+              return !relational_detail::FastLikeMatch(lhs, rhs);
             default:
               return false;
           }
-          code_ok[c] = ok ? 1U : 0U;
+        };
+        if (cb.dict != nullptr && cb.dict->active &&
+            cb.dict_codes.size() >= r0 + take) {
+          const size_t entry_count = cb.dict->StringEntryCount();
+          std::array<uint8_t, 256> code_ok{};
+          for (size_t c = 0; c < entry_count && c < 255; ++c) {
+            code_ok[c] = match_str(cb.dict->StringEntryAt(c)) ? 1U : 0U;
+          }
+          const uint8_t* codes = cb.dict_codes.data() + r0;
+          FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
+            return (nulls == nullptr || nulls[r] == 0U) &&
+                   code_ok[codes[r]] != 0U;
+          });
+        } else {
+          const std::span<const uint8_t> bytes = cb.VarcharBytes();
+          const std::span<const uint32_t> ends = cb.VarcharEnds();
+          const auto* bdata = reinterpret_cast<const char*>(bytes.data());
+          FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
+            if (nulls != nullptr && nulls[r] != 0U) {
+              return false;
+            }
+            const size_t idx = r0 + r;
+            const uint32_t start = idx == 0 ? 0U : ends[idx - 1];
+            const uint32_t end = ends[idx];
+            return match_str(std::string_view(bdata + start, end - start));
+          });
         }
-        const uint8_t* codes = cb.dict_codes.data() + r0;
-        FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
-          return (nulls == nullptr || nulls[r] == 0U) &&
-                 code_ok[codes[r]] != 0U;
-        });
         first = false;
       }
       if (!first && out_sel->empty()) {
@@ -2795,24 +2808,44 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
           out_sel->clear();
           return true;
         }
-        const size_t entry_count = cb.dict->StringEntryCount();
-        std::array<uint8_t, 256> code_ok{};
-        for (size_t c = 0; c < entry_count && c < 255; ++c) {
-          const bool in_set =
-              m.string_values->contains(cb.dict->StringEntryAt(c));
-          code_ok[c] = (m.negated ? !in_set : in_set) ? 1U : 0U;
-        }
-        const uint8_t* codes = cb.dict_codes.data() + r0;
-        if (nulls != nullptr) {
-          FilterIndices(take, first, out_sel,
-                        [codes, nulls, &code_ok](size_t r) noexcept {
-                          return nulls[r] == 0U && code_ok[codes[r]] != 0U;
-                        });
+        if (cb.dict != nullptr && cb.dict->active &&
+            cb.dict_codes.size() >= r0 + take) {
+          const size_t entry_count = cb.dict->StringEntryCount();
+          std::array<uint8_t, 256> code_ok{};
+          for (size_t c = 0; c < entry_count && c < 255; ++c) {
+            const bool in_set =
+                m.string_values->contains(cb.dict->StringEntryAt(c));
+            code_ok[c] = (m.negated ? !in_set : in_set) ? 1U : 0U;
+          }
+          const uint8_t* codes = cb.dict_codes.data() + r0;
+          if (nulls != nullptr) {
+            FilterIndices(take, first, out_sel,
+                          [codes, nulls, &code_ok](size_t r) noexcept {
+                            return nulls[r] == 0U && code_ok[codes[r]] != 0U;
+                          });
+          } else {
+            FilterIndices(take, first, out_sel,
+                          [codes, &code_ok](size_t r) noexcept {
+                            return code_ok[codes[r]] != 0U;
+                          });
+          }
         } else {
-          FilterIndices(take, first, out_sel,
-                        [codes, &code_ok](size_t r) noexcept {
-                          return code_ok[codes[r]] != 0U;
-                        });
+          const std::span<const uint8_t> bytes = cb.VarcharBytes();
+          const std::span<const uint32_t> ends = cb.VarcharEnds();
+          const auto* bdata = reinterpret_cast<const char*>(bytes.data());
+          const auto& sv_set = *m.string_values;
+          const bool neg = m.negated;
+          FilterIndices(take, first, out_sel, [&](size_t r) noexcept {
+            if (nulls != nullptr && nulls[r] != 0U) {
+              return false;
+            }
+            const size_t idx = r0 + r;
+            const uint32_t start = idx == 0 ? 0U : ends[idx - 1];
+            const uint32_t end = ends[idx];
+            const bool in_set =
+                sv_set.contains(std::string_view(bdata + start, end - start));
+            return neg ? !in_set : in_set;
+          });
         }
         first = false;
         if (out_sel->empty()) {
