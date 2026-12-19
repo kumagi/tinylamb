@@ -2096,6 +2096,43 @@ TEST(HighProgramTest, ReductionPublishesOnlyItsOwnCompletedUpdates) {
   ASSERT_SUCCESS(exec.GetStatus());
 }
 
+TEST(HighProgramTest, RejectsIncompatibleSharedAggregateState) {
+  auto column = ColumnValueExp("t.x");
+  auto plan = std::make_shared<HashAggregatePlan>(
+      Input("t"),
+      AggregatePayload{
+          .group_keys = {NamedExpression("k", ColumnValueExp("t.k"))},
+          .aggregates = {
+              NamedExpression(
+                  "s", AggregateExpressionExp(AggregationType::kSum, column)),
+              NamedExpression("m", AggregateExpressionExp(AggregationType::kMin,
+                                                          column))}});
+  const auto high = ImportHigh(plan);
+  ASSERT_SUCCESS(high.GetStatus());
+  auto view = high.Instructions();
+  HighProgram::Tail code(view.begin(), view.end());
+  auto reduction = std::make_shared<LambReduction>(*code.back().Reduction());
+  auto bindings = std::make_shared<StateBindings>(*reduction->bindings);
+  reduction->bindings = bindings;
+  code.back().Stage()->attrs = reduction;
+  ASSERT_EQ(bindings->updates.size(), 2U);
+  ASSERT_SUCCESS(VerifyLamb(code, high.Output()));
+
+  bindings->exact_input[0] = true;
+  EXPECT_FALSE(VerifyLamb(code, high.Output()).ok());
+  bindings->exact_input[0] = false;
+  bindings->use = HighMultiplicity::Use::kOrdered;
+  EXPECT_FALSE(VerifyLamb(code, high.Output()).ok());
+  bindings->use = HighMultiplicity::Use::kRuns;
+  ASSERT_SUCCESS(VerifyLamb(code, high.Output()));
+
+  bindings->updates.pop_back();
+  bindings->states[1] = 0;
+  reduction->transitions[1].state = reduction->transitions[0].state;
+
+  EXPECT_FALSE(VerifyLamb(code, high.Output()).ok());
+}
+
 TEST(HighProgramTest, VerifyLambReadsBoundStatesWithoutRepair) {
   Plan plan = std::make_shared<HashAggregatePlan>(
       Input("t"),

@@ -697,6 +697,20 @@ Status VerifyShape(std::span<const LambOp> code, size_t index) {
   return Status::kSuccess;
 }
 
+void BindGroupKeys(StateBindings& bindings, const LambOp& op,
+                   const Schema& input) {
+  for (const auto& group : op.groups) {
+    if (!high_detail::ResolveColumnExprOffset(input, group.expression))
+      bindings.use = HighMultiplicity::Use::kEvaluatedRuns;
+  }
+}
+
+void BindAggregate(StateBindings& bindings, const AggregateExpression& agg,
+                   const Schema& input) {
+  bindings.Define(&agg, input,
+                  high_detail::ResolveColumnExprOffset(input, agg.Child()));
+}
+
 Status VerifyInput(std::span<const LambOp> code) {
   for (size_t i = 0; i < code.size(); ++i) {
     const auto& n = code[i];
@@ -861,20 +875,21 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
           reduce->transitions.size() != reduce->bindings->states.size())
         return invalid("invalid state bindings");
       const auto& b = *reduce->bindings;
-      if (b.exact_input.size() != b.states.size())
-        return invalid("invalid state types");
-      for (size_t slot = 0; slot < b.updates.size(); ++slot)
-        if (b.updates[slot] >= b.states.size() ||
-            b.states[b.updates[slot]] != slot)
-          return invalid("invalid state update");
-      for (size_t j = 0; j < reduce->transitions.size(); ++j) {
-        const auto& t = reduce->transitions[j];
-        if (!t.aggregate || t.aggregate->Type() != TypeTag::kAggregateExp ||
-            n.ResultType(t.state.result) != LambType::kState ||
-            t.state != LambValue::State(i, b.states[j]) ||
-            b.updates[t.state.result - 1] > j)
+      // Consistent slot numbers alone do not prove that the updates may
+      // share an accumulator or consume multiplicities from the input.
+      const auto& input = code[n.inputs.front().producer].schema;
+      StateBindings expected;
+      BindGroupKeys(expected, n, input);
+      for (const auto& t : reduce->transitions) {
+        if (!t.aggregate || t.aggregate->Type() != TypeTag::kAggregateExp)
+          return invalid("invalid transition");
+        BindAggregate(expected, t.aggregate->AsAggregateExpression(), input);
+        if (t.state != LambValue::State(i, expected.states.back()))
           return invalid("invalid transition");
       }
+      if (b.states != expected.states || b.updates != expected.updates ||
+          b.exact_input != expected.exact_input || b.use != expected.use)
+        return invalid("incompatible aggregate state bindings");
     }
     for (const auto& r : n.regions) {
       if (!r.error.ok()) continue;
@@ -1122,10 +1137,7 @@ void HighProgram::BindInstructions() {
       n.input_rows = rows.rows.value_or(0);
       auto bindings = std::make_shared<StateBindings>();
       const auto& input = nodes_[n.inputs.front().producer].schema;
-      for (const auto& group : n.groups) {
-        if (!high_detail::ResolveColumnExprOffset(input, group.expression))
-          bindings->use = HighMultiplicity::Use::kEvaluatedRuns;
-      }
+      BindGroupKeys(*bindings, n, input);
       auto reduce = std::make_shared<LambReduction>();
       const bool compound = std::ranges::any_of(n.columns, [](const auto& col) {
         return !col.expression ||
@@ -1137,9 +1149,7 @@ void HighProgram::BindInstructions() {
         if (!e || e->Type() == TypeTag::kQueryExp) return e;
         if (e->Type() == TypeTag::kAggregateExp) {
           const auto& agg = e->AsAggregateExpression();
-          bindings->Define(
-              &agg, input,
-              high_detail::ResolveColumnExprOffset(input, agg.Child()));
+          BindAggregate(*bindings, agg, input);
           const auto result = reduce->transitions.size();
           reduce->transitions.push_back(
               {LambValue::State(index, bindings->states.back()), e});
