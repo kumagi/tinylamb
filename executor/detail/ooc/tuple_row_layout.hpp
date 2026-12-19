@@ -23,6 +23,7 @@ namespace tinylamb::ooc {
 //   [offsets[c], ...)   : column c fixed slot:
 //                           kInt64 / kDate   -> 8B int64_t
 //                           kDouble          -> 8B double
+//                           kNumeric         -> native Numeric128 incl. scale
 //                           kVarChar / Bytes -> 16B StringSlice (<=12B inline,
 //                                               >12B 4B prefix + 8B arena ptr)
 //                           kNull            -> 0B (always NULL via bitmask)
@@ -33,7 +34,8 @@ class TupleRowLayout {
   static bool IsSupportedType(ValueType t) noexcept {
     return t == ValueType::kInt64 || t == ValueType::kDate ||
            t == ValueType::kDouble || t == ValueType::kVarChar ||
-           t == ValueType::kBytes || t == ValueType::kNull;
+           t == ValueType::kBytes || t == ValueType::kNumeric ||
+           t == ValueType::kNull;
   }
 
   static bool CanRepresent(const Schema& schema) noexcept;
@@ -182,7 +184,7 @@ struct RadixSortKeySpec {
 
 // Encodes fixed-width big-endian normalized sort keys (for LSD/MSD Radix Sort)
 // for every row in `row_ptrs`. Returns bytes per key (> 0) if all key columns
-// are fixed-width numeric/date or fixed-prefix varchar (up to `str_prefix_len`
+// are int64/double/date or fixed-prefix varchar (up to `str_prefix_len`
 // bytes), or 0 if not representable.
 size_t ComputeNormalizedKeyWidth(const TupleRowLayout& layout,
                                  std::span<const RadixSortKeySpec> keys,

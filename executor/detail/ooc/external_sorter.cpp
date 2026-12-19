@@ -616,7 +616,7 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
         }
         if (v.IsInterval() || v.IsVector() || v.IsJson() ||
             v.Collation() != 0 ||
-            !ooc::TupleRowLayout::IsSupportedType(v.type) ||
+            !ooc::TupleRowLayout::IsSupportedType(v.type) || v.IsNumeric() ||
             v.type == ValueType::kBytes) {
           radix_ok = false;
           break;

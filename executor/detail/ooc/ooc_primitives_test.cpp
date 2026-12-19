@@ -218,6 +218,90 @@ TEST(TupleRowLayoutTest, ReserveActualBlockAndStringSlabGrowth) {
   }
 }
 
+TEST(TupleRowLayoutTest, NumericKeysRespectScaleSelectionAndChunkCodec) {
+  const auto wide = Numeric128::FromInt64(-9007199254740993LL, 9);
+  const auto near = Numeric128::FromInt64(-9007199254740992LL, 9);
+  const auto equal = Numeric128::FromInt64(-9007199254740993LL, 0);
+  std::vector<ColumnVector> cols(2);
+  cols[0].Append(Value::Numeric(wide));
+  cols[0].Append(Value{});
+  cols[0].Append(Value::Numeric(near));
+  cols[0].Append(Value::Numeric(equal));
+  cols[1].SetConstant(Value::Numeric(wide), 4);
+  DataChunk input;
+  input.AdoptColumns(std::move(cols), 4);
+  input.SetSelection(std::array<uint32_t, 4>{3, 1, 2, 0});
+  const size_t keys[] = {0, 1};
+  ooc::TupleRowLayout layout;
+  ASSERT_TRUE(
+      layout.Initialize(Schema("t", {Column("k", ValueType::kNumeric),
+                                     Column("c", ValueType::kNumeric)})));
+  ASSERT_TRUE(ooc::TupleRowLayout::CanRepresent(input));
+  ASSERT_FALSE(layout.HasVarLen());
+  ooc::TupleDataCollection tuples(layout);
+  std::array<uint64_t, 4> hashes{};
+  std::array<uint8_t, 4> missing{};
+  std::vector<const uint8_t*> rows;
+
+  ASSERT_TRUE(tuples.AppendChunk(input));
+  tuples.BuildRowIndex(&rows);
+  ooc::HashTupleKeys(input, keys, hashes.data(), missing.data());
+
+  ASSERT_EQ(rows.size(), 4U);
+  EXPECT_EQ(hashes[0], hashes[3]);
+  EXPECT_EQ(missing, (std::array<uint8_t, 4>{0, 1, 0, 0}));
+  EXPECT_TRUE(layout.IdenticalKeys(rows[0], rows[3], keys));
+  EXPECT_FALSE(layout.IdenticalKeys(rows[0], rows[2], keys));
+  EXPECT_TRUE(ooc::TupleRowKeysEqual(layout, rows[0], input, 3, keys, keys));
+  EXPECT_FALSE(ooc::TupleRowKeysEqual(layout, rows[0], input, 2, keys, keys));
+  EXPECT_FALSE(ooc::TupleRowKeysEqual(layout, rows[1], input, 1, keys, keys));
+  EXPECT_TRUE(
+      ooc::TupleRowKeysEqual(layout, rows[1], input, 1, keys, keys, true));
+  const ooc::RadixSortKeySpec spec[] = {{.col_idx = 0}};
+  EXPECT_EQ(ooc::ComputeNormalizedKeyWidth(layout, spec), 0U);
+
+  rows.push_back(nullptr);
+  DataChunk gathered, decoded;
+  tuples.GatherRowsToChunk(rows, &gathered);
+  std::string encoded;
+  ASSERT_EQ(EncodeDataChunk(gathered, &encoded), Status::kSuccess);
+  std::string_view bytes(encoded);
+  ASSERT_EQ(DecodeDataChunk(&bytes, &decoded), Status::kSuccess);
+
+  ASSERT_EQ(decoded.Size(), 5U);
+  for (size_t i = 0; i < input.Size(); ++i)
+    EXPECT_EQ(decoded.RowAt(i), input.RowAt(i));
+  EXPECT_EQ(decoded.ColumnAt(0).ValueAt(0).AsNumeric().Scale(), 0);
+  EXPECT_EQ(decoded.ColumnAt(0).ValueAt(3).AsNumeric().Scale(), 9);
+  EXPECT_TRUE(decoded.ColumnAt(0).IsNull(4));
+  EXPECT_TRUE(decoded.ColumnAt(1).IsNull(4));
+}
+
+TEST(OocPrimitivesSorterTest, NumericSortDoesNotUseEightByteRadixKeys) {
+  TempDirGuard dir("numeric_sort");
+  SpillStore store(SpillStoreOptions{.temp_dir = dir.path});
+  ExternalSorter sorter(ExternalSorter::Options{
+      .spill_store = &store,
+      .memory_budget_bytes = 4ULL << 20,
+      .keys = {OocSortKey{.column_index = 0, .ascending = true}},
+      .limit = std::nullopt});
+  constexpr int64_t base = 9007199254740992LL;
+  for (int i = 255; i >= 0; --i) {
+    ASSERT_EQ(sorter.AddRow(Row(
+                  {Value::Numeric(Numeric128::FromInt64(base + i, i % 10))})),
+              Status::kSuccess);
+  }
+
+  ASSERT_EQ(sorter.Finish(), Status::kSuccess);
+
+  for (int i = 0; i < 256; ++i) {
+    Row r;
+    auto next = sorter.NextRow(&r);
+    ASSERT_TRUE(next.HasValue() && next.Value());
+    EXPECT_EQ(r[0].AsNumeric(), Numeric128::FromInt64(base + i));
+  }
+}
+
 TEST(TupleRowLayoutTest, SelectedDictionaryAndConstantHashLikeFlatKeys) {
   const auto dict = std::make_shared<const std::vector<std::string>>(
       std::vector<std::string>{"red", "blue"});

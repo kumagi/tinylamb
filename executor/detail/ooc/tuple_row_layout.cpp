@@ -7,16 +7,26 @@
 #include <cmath>
 #include <cstring>
 #include <numeric>
+#include <type_traits>
 
 #include "common/container_util.hpp"
 #include "common/hash.hpp"
 #include "common/parallel_work.hpp"
+#include "type/numeric.hpp"
 
 namespace tinylamb::ooc {
 
 namespace {
 
 inline size_t AlignUp8(size_t n) noexcept { return (n + 7U) & ~size_t{7}; }
+
+// These slots are process-local. Spill still goes through the chunk codec.
+static_assert(std::is_trivially_copyable_v<Numeric128>);
+Numeric128 ReadNumeric(const uint8_t* slot) noexcept {
+  Numeric128 n;
+  std::memcpy(&n, slot, sizeof(n));
+  return n;
+}
 
 inline uint64_t CanonicalDoubleBits(double d) noexcept {
   if (d == 0.0) {
@@ -106,6 +116,9 @@ bool TupleRowLayout::Initialize(std::span<const ValueType> types,
       case ValueType::kDate:
       case ValueType::kDouble:
         off += 8;
+        break;
+      case ValueType::kNumeric:
+        off += AlignUp8(sizeof(Numeric128));
         break;
       case ValueType::kVarChar:
       case ValueType::kBytes:
@@ -257,6 +270,19 @@ bool TupleDataCollection::AppendChunk(const DataChunk& chunk) {
                                  ? uvf.const_is_null
                                  : (uvf.null_bitmap != nullptr);
       switch (expected) {
+        case ValueType::kNumeric: {
+          for (size_t i = 0; i < take; ++i) {
+            const size_t lr = done + i;
+            uint8_t* row = base + i * w;
+            if (uvf.IsNull(lr)) {
+              TupleRowLayout::SetNullBit(row, c);
+            } else {
+              const auto v = col.ValueAt(uvf.RowIndex(lr)).AsNumeric();
+              std::memcpy(row + off, &v, sizeof(v));
+            }
+          }
+          break;
+        }
         case ValueType::kInt64:
         case ValueType::kDate: {
           for (size_t i = 0; i < take; ++i) {
@@ -412,6 +438,12 @@ void TupleDataCollection::GatherRowsToChunk(
     }
     const uint8_t* null_ptr = any_null ? nulls.data() : nullptr;
     switch (vt) {
+      case ValueType::kNumeric:
+        for (size_t i = 0; i < n; ++i) {
+          col.Append(nulls[i] ? Value{}
+                              : Value::Numeric(ReadNumeric(row_ptrs[i] + off)));
+        }
+        break;
       case ValueType::kInt64:
       case ValueType::kDate: {
         std::vector<int64_t> vals(n);
@@ -484,6 +516,11 @@ void HashTupleKeys(const DataChunk& chunk, std::span<const size_t> key_cols,
       }
     };
     switch (view.type) {
+      case ValueType::kNumeric:
+        hash_column([&](size_t i) {
+          return view.source->ValueAt(view.RowIndex(i)).AsNumeric().Hash();
+        });
+        break;
       case ValueType::kNull:
       case ValueType::kInt64:
       case ValueType::kDate:
@@ -513,6 +550,9 @@ bool TupleRowLayout::IdenticalKeys(
     if (IsNullBit(a, col) || IsNullBit(b, col)) return false;
     const auto off = OffsetAt(col);
     switch (TypeAt(col)) {
+      case ValueType::kNumeric:
+        if (ReadNumeric(a + off) != ReadNumeric(b + off)) return false;
+        break;
       case ValueType::kInt64:
       case ValueType::kDate:
       case ValueType::kDouble:
@@ -556,6 +596,11 @@ bool TupleRowKeysEqual(const TupleRowLayout& build_layout,
     const ValueType vt = build_layout.TypeAt(bc);
     const size_t off = build_layout.OffsetAt(bc);
     switch (vt) {
+      case ValueType::kNumeric:
+        if (pcol.Type() != vt ||
+            ReadNumeric(build_row + off) != pcol.ValueAt(pr).AsNumeric())
+          return false;
+        break;
       case ValueType::kInt64:
       case ValueType::kDate: {
         int64_t bv = 0;

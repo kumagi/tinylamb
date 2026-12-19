@@ -64,6 +64,7 @@
 #include "query/sql_engine.hpp"
 #include "table/tlcs_file.hpp"
 #include "type/collation.hpp"
+#include "type/numeric.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 #include "type/value.hpp"
@@ -9126,6 +9127,64 @@ TEST(PipelineP3bTest, ParallelTableScanRowFilterTypedBatchParity) {
     EXPECT_EQ(rows[i][1].value.int_value, expected[i].second);
   }
   db->DeleteAll();
+}
+
+TEST(PipelineP3bTest, NumericJoinKeysPreserveExactScaleAcrossSpill) {
+  const Schema left("l", {Column("lk", ValueType::kNumeric)});
+  const Schema right("r", {Column("rk", ValueType::kNumeric)});
+  const auto key = [](int64_t value, uint8_t scale) {
+    return Value::Numeric(Numeric128::FromInt64(value, scale));
+  };
+  constexpr int64_t large = 9007199254740993LL;
+  DataChunk l(left, 4), r(right, 2);
+  l.Append(Row({key(large, 9)}));
+  l.Append(Row({key(large, 2)}));
+  l.Append(Row({key(large - 1, 0)}));
+  l.Append(Row({Value()}));
+  r.Append(Row({key(large, 0)}));
+  r.Append(Row({Value()}));
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("numeric_join_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ro = db->BeginReadOnlyContext();
+
+  for (bool build_left : {false, true})
+    for (bool spill : {false, true}) {
+      OocHashJoinSpec spec;
+      spec.left_cols = spec.right_cols = {0};
+      spec.left_schema = left;
+      spec.right_schema = right;
+      spec.build_left = build_left;
+      auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+      PipelineContext ctx(&ro, QueryMemoryGrant(), 2);
+      OocHashBuildSink sink(jc, "Build");
+      ASSERT_SUCCESS(sink.Init(&ctx, 2));
+      ASSERT_SUCCESS(sink.Consume(&ctx, 0, build_left ? l : r));
+      if (spill) ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+      ASSERT_SUCCESS(sink.Combine(&ctx));
+      ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
+      EXPECT_EQ(jc->spilled, spill);
+      if (!spill) EXPECT_TRUE(jc->build_tuples.has_value());
+      auto input = std::make_shared<ChunkVectorSource>(
+          std::vector<DataChunk>{build_left ? r : l});
+      OocAdaptiveHashProbeSource source(jc, input, {}, "Probe");
+      ASSERT_SUCCESS(source.Open(&ctx));
+      DataChunk output;
+      size_t matches = 0;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(bool, more, source.NextBatch(&ctx, &output, 1));
+        if (!more) break;
+        for (size_t i = 0; i < output.Size(); ++i) {
+          const auto row = output.RowAt(i);
+          EXPECT_EQ(row[0], key(large, 9));
+          EXPECT_EQ(row[1], key(large, 0));
+          ++matches;
+        }
+      }
+
+      EXPECT_EQ(matches, 2U);
+    }
+  ASSERT_SUCCESS(ro.Abort());
 }
 
 TEST(PipelineP3bTest, TupleResidualFiltersPairsBeforeProjectionAndAfterSpill) {

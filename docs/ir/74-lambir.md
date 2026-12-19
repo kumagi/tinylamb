@@ -1013,6 +1013,7 @@ JIT コードとストレージが温まった 2 回目以降の実行におい�
 2. **ウォーム狭幅キャッシュ・Compressed Materialization・固定小数点 `Decimal64` / `Decimal128`。**
    - **ウォーム狭幅・圧縮キャッシュ**: [`TlcsFile`](../../table/tlcs_file.hpp) の `StreamCacheShard` で 1/2/4 バイト列や `ForBitPack` / `DictCodes` を 8 バイト `int64_t` ベクタへ膨張させず、狭幅または正規圧縮表現のまま保持してメモリ帯域と AVX2 / NEON の実効レーン数（8〜32 レーン）を活かす。
    - **全型対応・狭幅パックの `TupleRowLayout`**: [`TupleRowLayout`](../../executor/detail/ooc/tuple_row_layout.hpp) を `NUMERIC`・時刻型・`ARRAY`・`STRUCT` まで拡張してブロッキング演算子の `Row` フォールバックを 0 にする。さらに列の値域証明・ブロック要約から HashJoin / GroupAgg / Sort / Window のキーとペイロードを 1/2/4 バイトの狭幅スロットや単一 `u64` / `u128` 複合キー語へ詰める（Compressed Materialization）。キャッシュ当たりの保持行数を 2〜4 倍に増やし、`SpillStore` への退避量もそのまま縮小する。
+     現在は `NUMERIC` をプロセス内でスケール込みの `Numeric128` 固定幅スロットに保存できる。ハッシュと等値判定はスケールが異なる同値を一致させる。退避には既存のチャンクコーデックを使い、8 バイトの基数キーに収まらない NUMERIC のソートは比較で行う。狭幅化と専用の JIT 算術は別途進める。
    - **固定小数点 `NUMERIC`**: 精度に応じた `Decimal64` / `Decimal128` で Tier 1 JIT 算術と整数集約を行う（6.5）。
 3. **ブロッキング演算子の高速アルゴリズム（「Proxy のまま」からの脱却）。**
    [50 §1・§10](50-pipeline-layer.md) の初期前提を見直し、集約併合・ソート・窓関数が支配的なクエリでも死角を作らない。
