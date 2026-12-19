@@ -7,6 +7,9 @@
 create t0 57 277 9
 create t1 2 144 550 1 2 0
 index t0 ix0 pad
+-- Stage the bulk input alongside uncommitted page overlays. Restore the
+-- original cap before the next fault injection.
+knob temp 2097152
 ins_bulk t0 1 439 962
 ins_bulk t0 440 857 685
 ins_bulk t1 1 57 783
@@ -14,6 +17,7 @@ ins_bulk t1 58 155 880
 ins_bulk t1 156 296 591
 ins_bulk t1 297 787 41
 commit
+knob temp 121856
 commit
 sweep mem 16 :: ins_bulk t0 858 1355 343
 inject mem 90
@@ -41,7 +45,10 @@ checkpoint
 q ord=0 heavy=0 take=-1 nv=2 vs=538399835 ex=0 snap=0 :: SELECT a.k AS c1, b.k AS c2, a.v AS c3, b.t AS c4 FROM t1 a JOIN t3 b ON b.k BETWEEN a.k - 0 AND a.k + 3
 snap open ro
 checkpoint
+-- Restore the cap immediately after staging the wide rows for t3.
+knob temp 2097152
 ins_bulk t3 1 330 427
+knob temp 121856
 sweep io 21 :: checkpoint
 sweep mem 16 :: del t0 padgt 1692 0 1 0
 upd t0 range 262 334 2 1 padapp 0 0 tag 4 0
@@ -86,4 +93,7 @@ sweep io 62 :: ins_copy t3 t0 783 857 327
 abort
 ins_values t3 1110 1111 463
 abort
+-- Reopen the committed image after the abort so old spill segments cannot
+-- exhaust the two-block cap before the aggregate issues its first write.
+reopen
 sweep io 16 :: q ord=0 heavy=0 take=-1 nv=1 vs=595257859 ex=0 snap=0 :: SELECT g AS c1, t AS c2, COUNT(v) AS c3, COUNTIF(v > 281) AS c4, COUNT(DISTINCT v) AS c5, COUNT(DISTINCT v) AS c6 FROM t3 GROUP BY 1, 2
