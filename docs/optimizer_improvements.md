@@ -4,10 +4,10 @@ This document tracks the incremental work required to turn tinylamb's Cascades
 framework into a production-grade query optimizer, replacing the remaining
 hand-written portions of `plan/optimizer.cpp`.
 
-> Revision 2026-08 (handover): audited against the working tree after the
-> previous implementer departed. Phases 1–9 are complete; four correctness
-> defects were found and fixed during the handover (see Handover Log). Remaining
-> routing limitations and capability follow-ups are noted in the sections below.
+> Revision 2026-12: Phases 1–9 are complete (audited during the 2026-08/09
+> handovers; see Handover Logs below). Phase 10 records the unified full-query
+> Memo and general subquery-unnesting roadmap required for warm-execution parity
+> alongside LambIR ([`docs/ir/74-lambir.md`](ir/74-lambir.md)).
 
 ## Handover Log (2026-08)
 
@@ -299,6 +299,44 @@ relational executor; each needs its own design note):
       executable plan after the engine's Sort/Limit safety-net semantics.
       `PhysicalRuleSubsetsPreserveOrderedLimitResults` covers alternative
       scan and join combinations and reproduces failures by a fixed seed.
+
+## Phase 10 — Unified Full-Query Memo & General Subquery Unnesting (LambIR Warm-Parity Prerequisite)
+
+To ensure zero structural blind spots on cached warm executions alongside LambIR
+([`docs/ir/74-lambir.md`](ir/74-lambir.md) §3, §6.7), Cascades must optimize the
+entire query algebra inside a single Memo and decorrelate arbitrary subqueries
+before `ImportLamb`:
+
+- [ ] **10.1 Unified Full-Query Cascades Memo (Retire Post-Cascades Grouped-Tail Split)**:
+      - Model multi-table `GROUP BY` (including `GROUPING SETS` / `ROLLUP` /
+        `CUBE`), `HAVING`, `WINDOW`, `QUALIFY`, `DISTINCT`, and `ORDER BY` /
+        `LIMIT` directly as logical and physical groups inside the single
+        Cascades `Memo`, retiring the split `core_plan` + post-hoc
+        `BindGroupedTail` attachment in [`plan/optimizer.hpp`](../plan/optimizer.hpp)
+        and [`query/grouped_pipeline_lowering.hpp`](../query/grouped_pipeline_lowering.hpp).
+      - Enable cost-based multi-table **Eager / Partial Aggregation Pushdown
+        (`EagerAggOverJoin`)** across key-preserving and functional-dependency
+        joins, cost-based `SortAggregate` vs `HashAggregate` physical order
+        delivery into parent joins and window operators, and unified cost
+        comparison of `groupjoin` / `HighRepeat` weight propagation via the
+        shared `PhysicalFacts` and `AggregateCapabilities` contract in
+        `executor/detail/`.
+- [ ] **10.2 Neumann-Kemper General Subquery Unnesting & Magic Sets**:
+      - Generalize dependent-join (`kApply`) pushdown rules beyond canonical
+        top-level `WHERE IN` / `EXISTS` conjuncts (`TryDecorrelate`) so
+        arbitrary correlated subqueries — including correlation inside `OR` /
+        `CASE` / `SELECT` projections, multi-level correlation, non-equi
+        predicates, and `GROUP BY` / `HAVING` subqueries (e.g., TPC-H Q18) —
+        unnest into set-oriented semi/anti/outer/group joins inside the Memo,
+        preserving 3-valued logic, empty-group semantics, and single-row scalar
+        subquery cardinality checks.
+      - Introduce **Magic Sets** (sideways information passing of deduplicated
+        outer correlation-key domains into expensive grouped or multi-join inner
+        subqueries during unnesting) so inner aggregations never scan or group
+        irrelevant partitions.
+      - Restrict LambIR's `active_mask`-gated `PipelineCall`
+        ([`docs/ir/74-lambir.md`](ir/74-lambir.md) §6.5) strictly to genuinely
+        non-unnestable shapes (e.g., volatile or recursive dependent subqueries).
 
 ## Executor regression status
 
