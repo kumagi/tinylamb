@@ -29,6 +29,7 @@
 #include "common/platform/extended_float.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_grant.hpp"
 #include "common/query_parallelism.hpp"
 #include "common/status_or.hpp"
 #include "common/string_util.hpp"
@@ -2523,21 +2524,6 @@ void UpdateDoubleExtreme(bool is_min, bool& has_best, bool& best_nan,
   }
 }
 
-bool IsColumnOrLiteralWindowArg(const Expression& arg, const Schema* schema) {
-  if (!arg) {
-    return false;
-  }
-  if (arg->Type() == TypeTag::kConstantValue &&
-      dynamic_cast<const ParameterSlot*>(arg.get()) == nullptr) {
-    return true;
-  }
-  if (arg->Type() != TypeTag::kColumnValue) {
-    return false;
-  }
-  const auto& cname = arg->AsColumnValue().GetColumnName();
-  return cname.name != "*" && LocalColumnOffset(*schema, cname).has_value();
-}
-
 bool ParseSlidingRowsBounds(const WindowFunctionCallExpression& window,
                             int64_t* start_off, int64_t* end_off) {
   auto parse_side = [&](const WindowFrameBound& bound, int64_t* out) {
@@ -2611,48 +2597,6 @@ bool IsCountStarWindow(const WindowFunctionCallExpression& window) {
           (window.args.size() == 1 && window.args[0] &&
            window.args[0]->Type() == TypeTag::kColumnValue &&
            window.args[0]->AsColumnValue().GetColumnName().name == "*"));
-}
-
-template <typename ResetFn, typename AddFn, typename RemFn>
-bool SlideFrameRange(size_t lo, size_t hi, bool& valid, size_t& sl_lo,
-                     size_t& sl_hi, ResetFn&& reset_fn, AddFn&& add_fn,
-                     RemFn&& rem_fn) {
-  if (lo > hi) {
-    if (valid) {
-      reset_fn();
-      valid = false;
-    }
-    return true;
-  }
-  if (!valid || lo > sl_hi || hi < sl_lo) {
-    if (valid) {
-      reset_fn();
-    }
-    for (size_t p = lo; p <= hi; ++p) {
-      add_fn(p);
-    }
-    sl_lo = lo;
-    sl_hi = hi;
-    valid = true;
-    return true;
-  }
-  while (sl_lo < lo) {
-    if (!rem_fn(sl_lo++)) {
-      return false;
-    }
-  }
-  while (sl_hi > hi) {
-    if (!rem_fn(sl_hi--)) {
-      return false;
-    }
-  }
-  while (sl_lo > lo) {
-    add_fn(--sl_lo);
-  }
-  while (sl_hi < hi) {
-    add_fn(++sl_hi);
-  }
-  return true;
 }
 
 template <typename ValueT, PrefixOp kOp, bool kUniform, typename EmitFn>
@@ -2832,23 +2776,6 @@ StatusOr<bool> TryComputeColumnPrefix(
       [out](size_t r, Value&& val) { (*out)[r] = std::move(val); });
 }
 
-template <typename CheckFn>
-StatusOr<bool> EvalSingleWindowArg(const WindowFunctionCallExpression& window,
-                                   const vector<Row>& rows,
-                                   span<const size_t> ordered,
-                                   const WindowRuntime& runtime,
-                                   vector<Value>* out_vals, CheckFn&& check) {
-  out_vals->reserve(ordered.size());
-  for (size_t row_idx : ordered) {
-    ASSIGN_OR_RETURN(Value, v, (runtime.EvalAt(window.args[0], rows, row_idx)));
-    if (!check(v)) {
-      return false;
-    }
-    out_vals->push_back(std::move(v));
-  }
-  return true;
-}
-
 StatusOr<bool> TryComputeSlidingRetractableRows(const WExpr& window,
                                                 const vector<Row>& rows,
                                                 span<const size_t> ordered,
@@ -2863,119 +2790,184 @@ StatusOr<bool> TryComputeSlidingRetractableRows(const WExpr& window,
              is_avg = op == PrefixOp::kAvg,
              is_ext = op == PrefixOp::kMin || op == PrefixOp::kMax;
   const bool is_cnt_star = IsCountStarWindow(window);
-  if (!is_cnt_star &&
-      (window.args.size() != 1 ||
-       !IsColumnOrLiteralWindowArg(window.args[0], runtime.schema))) {
-    return false;
-  }
   int64_t soff = 0, eoff = 0;
-  if (!ParseSlidingRowsBounds(window, &soff, &eoff)) {
-    return false;
-  }
+  if (!ParseSlidingRowsBounds(window, &soff, &eoff)) return false;
   const size_t m = ordered.size();
-  if (m == 0) {
-    return true;
+  if (!m) return true;
+  if (m > INT64_MAX) return Status::kTooBigData;
+  optional<size_t> slot;
+  const Value* literal = nullptr;
+  if (!is_cnt_star) {
+    if (window.args.size() != 1 || !window.args.front()) return false;
+    const auto& arg = window.args.front();
+    if (arg->Type() == TypeTag::kConstantValue &&
+        dynamic_cast<const ParameterSlot*>(arg.get()) == nullptr) {
+      literal = &arg->AsConstantValue().GetValue();
+    } else if (arg->Type() == TypeTag::kColumnValue) {
+      const auto& name = arg->AsColumnValue().GetColumnName();
+      if (name.name == "*") return false;
+      slot = LocalColumnOffset(*runtime.schema, name);
+      if (!slot) return false;
+    } else
+      return false;
   }
-  if (is_cnt_star) {
+  // Borrow immutable arguments from the partition. Validate the domain
+  // before any worker can publish a result or read a raw integer.
+  auto at = [&](size_t k) -> const Value& {
+    return literal ? *literal : rows[ordered[k]][*slot];
+  };
+  VT type = VT::kNull;
+  if (!is_cnt_star) {
     for (size_t k = 0; k < m; ++k) {
-      const auto [lo, hi] = ComputePhysicalRowsBounds(
-          k, m, window.frame_start.type, soff, window.frame_end.type, eoff);
-      (*out)[ordered[k]] =
-          Value((lo > hi) ? int64_t{0} : static_cast<int64_t>(hi - lo + 1));
+      if ((k & 1023U) == 0) RETURN_IF_FAIL(CheckTimeout());
+      if (slot && *slot >= rows[ordered[k]].Size()) return false;
+      const auto& v = at(k);
+      if (is_cnt || v.IsNull()) continue;
+      if (v.IsUnsigned() ||
+          (v.type != VT::kInt64 && !(is_ext && v.type == VT::kDate)) ||
+          (type != VT::kNull && v.type != type) ||
+          (is_avg && v.value.int_value == INT64_MIN))
+        return false;
+      type = v.type;
     }
-    return true;
   }
-  vector<Value> vals;
-  VT etype = VT::kNull;
-  ASSIGN_OR_RETURN(
-      bool, ok_vals,
-      (EvalSingleWindowArg(
-          window, rows, ordered, runtime, &vals, [&](const Value& v) {
-            if (v.IsNull()) {
-              return true;
-            }
-            if (is_sum || is_avg) {
-              if (v.type != VT::kInt64 || v.IsUnsigned() ||
-                  (is_avg &&
-                   v.value.int_value == std::numeric_limits<int64_t>::min()))
-                return false;
-            } else if (is_ext && (v.IsUnsigned() || (v.type != VT::kInt64 &&
-                                                     v.type != VT::kDate))) {
-              return false;
-            }
-            if (etype == VT::kNull) {
-              etype = v.type;
-            } else if (etype != v.type && !is_cnt) {
-              return false;
-            }
-            return true;
-          })));
-  if (!ok_vals) return false;
+  struct Summary {
+    I128 value{};
+    int64_t count{};
+  };
+  auto merge = [&](Summary& dst, const Summary& src) {
+    if (!src.count) return;
+    if (is_ext) {
+      if (!dst.count || (op == PrefixOp::kMin ? src.value < dst.value
+                                              : src.value > dst.value))
+        dst.value = src.value;
+    } else
+      dst.value += src.value;
+    dst.count += src.count;
+  };
+  auto one = [&](size_t i) -> Summary {
+    const auto& v = at(i);
+    if (v.IsNull()) return {};
+    return {is_cnt ? 0 : v.value.int_value, 1};
+  };
 
-  bool cur_ok = false, ext_ok = false, need_rescan = false;
-  size_t clo = 1, chi = 0;
-  int64_t nn = 0, ext = 0;
-  I128 sum = 0;
-  auto upd_ext = [&](int64_t iv) {
-    if (!ext_ok || (op == PrefixOp::kMin ? (iv < ext) : (iv > ext))) {
-      ext = iv;
-      ext_ok = true;
+  // Immutable block leaves and a compact bottom-up tree. A worker seeds
+  // its first frame from the tree and only revisits it when an extremum
+  // leaves a sliding frame. Without a grant the same range fold reads rows.
+  constexpr size_t block = 64;
+  const size_t leaves = 1 + (m - 1) / block;
+  auto* scope = OocQueryScope::CurrentScope();
+  auto* grant = scope ? scope->Grant() : nullptr;
+  QueryMemoryGrant::LocalBatchCache charge(grant, 0);
+  vector<Summary> tree;
+  const size_t workers = RowWorkers(m);
+  if (!is_cnt_star && m >= 4096 && (is_ext || workers > 1) && grant &&
+      !grant->SpillRequested() &&
+      !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+      leaves <= tree.max_size() / 2 &&
+      charge.Reserve(2 * leaves * sizeof(Summary))) {
+    try {
+      tree.resize(2 * leaves);
+    } catch (const std::bad_alloc&) {
+      return Status::kMemoryLimitExceeded;
     }
-  };
-  auto step = [&](size_t idx, int d) {
-    const Value& v = vals[idx];
-    if (v.IsNull()) {
-      return true;
+    for (size_t k = 0; k < m; ++k) {
+      if ((k & 1023U) == 0) RETURN_IF_FAIL(CheckTimeout());
+      merge(tree[leaves + k / block], one(k));
     }
-    nn += d;
-    if (is_sum || is_avg) {
-      sum += d * static_cast<I128>(v.value.int_value);
-    } else if (is_ext) {
-      if (d > 0) {
-        upd_ext(v.value.int_value);
-      } else if (nn == 0) {
-        ext_ok = false;
-      } else if (v.value.int_value == ext) {
-        need_rescan = true;
+    for (size_t i = leaves; --i;) {
+      if ((i & 1023U) == 0) RETURN_IF_FAIL(CheckTimeout());
+      merge(tree[i], tree[2 * i]);
+      merge(tree[i], tree[2 * i + 1]);
+    }
+  }
+  auto fold = [&](Summary& dst, size_t l, size_t r) {
+    if (!tree.empty()) {
+      while (l < r && l % block) merge(dst, one(l++));
+      while (l < r && r % block) merge(dst, one(--r));
+      l = leaves + l / block;
+      r = leaves + r / block;
+      while (l < r) {
+        if (l & 1) merge(dst, tree[l++]);
+        if (r & 1) merge(dst, tree[--r]);
+        l /= 2;
+        r /= 2;
+      }
+    } else {
+      for (; l < r; ++l) {
+        if ((l & 1023U) == 0 && TimedOut()) return false;
+        merge(dst, one(l));
       }
     }
     return true;
   };
-  for (size_t k = 0; k < m; ++k) {
-    need_rescan = false;
-    const auto [lo, hi] = ComputePhysicalRowsBounds(
-        k, m, window.frame_start.type, soff, window.frame_end.type, eoff);
-    SlideFrameRange(
-        lo, hi, cur_ok, clo, chi,
-        [&]() {
-          nn = 0;
-          sum = 0;
-          ext = 0;
-          ext_ok = need_rescan = false;
-        },
-        [&](size_t idx) { step(idx, 1); },
-        [&](size_t idx) { return step(idx, -1); });
-    if (need_rescan && nn > 0) {
-      ext_ok = false;
-      for (size_t i = clo; i <= chi; ++i) {
-        if (!vals[i].IsNull()) {
-          upd_ext(vals[i].value.int_value);
+  // Each worker owns disjoint output rows in the partition permutation.
+  // Frame endpoints for ROWS are monotone. Empty frames break the run.
+  const size_t tasks = tree.empty() && !is_cnt_star ? 1 : workers;
+  std::atomic<bool> overflow{false};
+  RETURN_IF_FAIL(
+      ForEachPartitionParallel(tasks, tasks, [&](size_t, size_t part) {
+        auto boundary = [&](size_t i) {
+          return (m / tasks) * i + std::min(i, m % tasks);
+        };
+        const size_t end = boundary(part + 1);
+        Summary acc;
+        size_t left = 0, right = 0;
+        for (size_t k = boundary(part); k < end; ++k) {
+          if ((k & 1023U) == 0 && TimedOut()) return false;
+          const auto [lo, hi] = ComputePhysicalRowsBounds(
+              k, m, window.frame_start.type, soff, window.frame_end.type, eoff);
+          auto& result = (*out)[ordered[k]];
+          if (is_cnt_star) {
+            result =
+                Value(lo > hi ? int64_t{0} : static_cast<int64_t>(hi - lo + 1));
+            continue;
+          }
+          if (lo > hi) {
+            acc = {};
+            left = right = 0;
+          } else {
+            bool restart = right <= lo;
+            while (!restart && left < lo) {
+              if ((left & 1023U) == 0 && TimedOut()) return false;
+              const auto old = one(left++);
+              if (!old.count) continue;
+              if (is_ext)
+                restart = acc.value == old.value;
+              else
+                acc.value -= old.value;
+              --acc.count;
+            }
+            if (restart) {
+              acc = {};
+              left = right = lo;
+            }
+            if (!fold(acc, right, hi + 1)) return false;
+            right = hi + 1;
+          }
+          if (is_cnt)
+            result = Value(acc.count);
+          else if (!acc.count)
+            result = Value();
+          else if (is_sum) {
+            auto checked = FinalizeInt64Sum(acc.value);
+            if (!checked.HasValue()) {
+              overflow.store(true, kRelaxed);
+              break;
+            }
+            result = checked.MoveValue();
+          } else if (is_avg)
+            result = Value(static_cast<double>(acc.value) /
+                           static_cast<double>(acc.count));
+          else
+            result = type == VT::kDate
+                         ? Value::DateFromDays(static_cast<int64_t>(acc.value))
+                         : Value(static_cast<int64_t>(acc.value));
         }
-      }
-    }
-    auto& value = (*out)[ordered[k]];
-    if (is_cnt)
-      value = Value(nn);
-    else if (nn == 0)
-      value = Value();
-    else if (is_sum) {
-      ASSIGN_OR_RETURN(Value, result, FinalizeInt64Sum(sum));
-      value = std::move(result);
-    } else if (is_avg)
-      value = Value(static_cast<double>(sum) / static_cast<double>(nn));
-    else
-      value = etype == VT::kDate ? Value::DateFromDays(ext) : Value(ext);
-  }
+        return true;
+      }));
+  if (overflow.load(kRelaxed))
+    return StatusError(StatusCode::kIsInfinity, "integer overflow in SUM");
   return true;
 }
 

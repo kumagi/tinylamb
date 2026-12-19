@@ -24,10 +24,13 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
 
+#include "common/memory_budget.hpp"
+#include "common/query_grant.hpp"
 #include "common/random_string.hpp"
 #include "common/test_util.hpp"
 #include "common/value_type.hpp"
@@ -147,6 +150,83 @@ TEST_F(WindowCoEvalTest, ExactParityMixedRankingPrefixAndWholePartition) {
             << "w=" << w << " r=" << r;
       } else {
         EXPECT_EQ(a, b) << "w=" << w << " r=" << r;
+      }
+    }
+  }
+}
+
+TEST_F(WindowCoEvalTest, SlidingExtremaRespectFramesAndGrant) {
+  constexpr size_t n = 8193;
+  constexpr size_t start = 2051, end = 3;
+  QueryMemoryCoordinator coordinator(nullptr);
+  for (const auto type : {ValueType::kInt64, ValueType::kDate}) {
+    const Schema schema(
+        "t", {Column("g", ValueType::kInt64), Column("ts", ValueType::kInt64),
+              Column("v", type)});
+    const auto typed = [type](int64_t x) {
+      return type == ValueType::kDate ? Value::DateFromDays(x) : Value(x);
+    };
+    // Every logical position occurs once, in a different physical order.
+    const auto position = [](size_t row) { return row * 37 % n; };
+    std::vector<std::optional<int64_t>> ordered(n);
+    std::vector<Row> rows;
+    rows.reserve(n);
+    for (size_t r = 0; r < n; ++r) {
+      const size_t k = position(r);
+      // A complete frame of NULLs between nonempty ranges.
+      if ((k < 2048 || k > 4096) && k % 29 != 0) {
+        auto x = static_cast<int64_t>(k * 101 % 4001) - 2000;
+        if (k == 1023) x = type == ValueType::kDate ? -3000 : INT64_MIN;
+        if (k == 1024) x = type == ValueType::kDate ? 3000 : INT64_MAX;
+        ordered[k] = x;
+      }
+      rows.emplace_back(Row({Value(1), Value(static_cast<int64_t>(n - k)),
+                             ordered[k] ? typed(*ordered[k]) : Value()}));
+    }
+    for (bool minimum : {false, true}) {
+      auto window = MakeWindow(minimum ? "MIN" : "MAX", "v", true, true);
+      window->order_by.front().ascending = false;
+      // A second key avoids a separate encoded-key sort allocation.
+      window->order_by.push_back({ColumnValueExp("g")});
+      window->frame_start = {
+          WindowFrameBoundType::kOffsetPreceding,
+          ConstantValueExp(Value(static_cast<int64_t>(start)))};
+      window->frame_end = {WindowFrameBoundType::kOffsetPreceding,
+                           ConstantValueExp(Value(static_cast<int64_t>(end)))};
+      std::vector<Value> expected(n);
+      for (size_t r = 0; r < n; ++r) {
+        const size_t k = position(r);
+        if (k < end) continue;
+        std::optional<int64_t> best;
+        for (size_t j = k > start ? k - start : 0; j <= k - end; ++j) {
+          if (ordered[j] &&
+              (!best || (minimum ? *ordered[j] < *best : *ordered[j] > *best)))
+            best = ordered[j];
+        }
+        if (best) expected[r] = typed(*best);
+      }
+
+      for (size_t bytes : {size_t{2} << 20, size_t{1}}) {
+        ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                              coordinator.AcquireGrant(bytes));
+        OocQueryMetrics metrics;
+        OocQueryScope scope(&metrics, &grant);
+        std::vector<Value> actual;
+
+        ASSERT_SUCCESS(relational_detail::ComputeOneWindow(
+            *context_, *window, rows, schema, nullptr, {}, &actual));
+
+        EXPECT_EQ(grant.UsedBytes(), 0U);
+        if (bytes == 1)
+          EXPECT_EQ(metrics.op_peak_bytes.load(), 0U);
+        else
+          EXPECT_GT(metrics.op_peak_bytes.load(), 0U);
+        ASSERT_EQ(actual.size(), n);
+        for (size_t r = 0; r < n; ++r) {
+          ASSERT_EQ(actual[r].type, expected[r].type)
+              << "position " << position(r);
+          ASSERT_EQ(actual[r], expected[r]) << "position " << position(r);
+        }
       }
     }
   }

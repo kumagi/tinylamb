@@ -83,6 +83,85 @@ TEST_F(SqlWindowAggCoverageTest, Smoke) {
   EXPECT_EQ(rows[0][0], Value(int64_t{1}));
 }
 
+namespace {
+// NOLINTNEXTLINE(cppcoreguidelines-special-member-functions) RAII knob guard
+struct WindowBudgetGuard {
+  WindowBudgetGuard()
+      : always_spill(ProcessMemoryBudget::Global().AlwaysSpillEnabled()),
+        op_bytes(ProcessMemoryBudget::Global().OpMemoryOverrideBytes()) {}
+  WindowBudgetGuard(const WindowBudgetGuard&) = delete;
+  WindowBudgetGuard& operator=(const WindowBudgetGuard&) = delete;
+  WindowBudgetGuard(WindowBudgetGuard&&) = delete;
+  WindowBudgetGuard& operator=(WindowBudgetGuard&&) = delete;
+  ~WindowBudgetGuard() {
+    auto& b = ProcessMemoryBudget::Global();
+    b.SetTestAlwaysSpill(always_spill);
+    b.SetTestOpMemoryBytes(op_bytes);
+  }
+  bool always_spill;
+  size_t op_bytes;
+};
+}  // namespace
+
+TEST_F(SqlWindowAggCoverageTest,
+       OnePartitionSlidingFramesAcrossWorkerBoundaries) {
+  constexpr int64_t n = 4103;
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE wr (k INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO wr SELECT k, CASE WHEN k BETWEEN 2051 AND 2079 OR "
+         "MOD(k, 11) = 0 THEN NULL ELSE MOD(k * 37, 101) - 50 END "
+         "FROM UNNEST(GENERATE_ARRAY(1, " +
+             std::to_string(n) + ")) AS k");
+  // No PARTITION BY or final sort. Only the window can spill. Finite
+  // bounds force sliding evaluation, and DESC reverses the row map.
+  const std::string frame =
+      " OVER (ORDER BY k DESC ROWS BETWEEN 11 PRECEDING AND 5 FOLLOWING)";
+  const std::string sql = "SELECT k, MIN(v)" + frame + ", MAX(v)" + frame +
+                          ", SUM(v)" + frame + ", AVG(v)" + frame +
+                          ", COUNT(v)" + frame + ", COUNT(*)" + frame +
+                          " FROM wr";
+  WindowBudgetGuard guard;
+  auto& budget = ProcessMemoryBudget::Global();
+
+  for (bool spill : {false, true}) {
+    SCOPED_TRACE(spill ? "spill" : "resident");
+    budget.SetTestAlwaysSpill(spill);
+    budget.SetTestOpMemoryBytes(spill ? (64ULL << 10) : (64ULL << 20));
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics);
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rows,
+                          TryRunSql(engine_.get(), context_.get(), sql));
+
+    ASSERT_EQ(rows.size(), static_cast<size_t>(n));
+    EXPECT_EQ(metrics.Snapshot().spill_bytes != 0, spill);
+    std::vector<bool> seen(n + 1);
+    for (const Row& row : rows) {
+      ASSERT_EQ(row[0].type, ValueType::kInt64);
+      const int64_t k = row[0].value.int_value;
+      ASSERT_GE(k, 1);
+      ASSERT_LE(k, n);
+      ASSERT_FALSE(seen[k]);
+      seen[k] = true;
+      const auto lo = std::max<int64_t>(1, k - 5), hi = std::min(n, k + 11);
+      int64_t mn = INT64_MAX, mx = INT64_MIN, sum = 0, count = 0;
+      for (int64_t i = lo; i <= hi; ++i) {
+        if ((i >= 2051 && i <= 2079) || i % 11 == 0) continue;
+        const int64_t v = i * 37 % 101 - 50;
+        mn = std::min(mn, v);
+        mx = std::max(mx, v);
+        sum += v;
+        ++count;
+      }
+      ASSERT_EQ(row,
+                Row({Value(k), count ? Value(mn) : Value(),
+                     count ? Value(mx) : Value(), count ? Value(sum) : Value(),
+                     count ? Value(static_cast<double>(sum) / count) : Value(),
+                     Value(count), Value(hi - lo + 1)}))
+          << "k=" << k;
+    }
+  }
+}
+
 // Check the final frame after both removals and insertions.
 TEST_F(SqlWindowAggCoverageTest, SlidingSumIgnoresTransientFrameOverflow) {
   RunSql(engine_.get(), context_.get(),
@@ -92,23 +171,7 @@ TEST_F(SqlWindowAggCoverageTest, SlidingSumIgnoresTransientFrameOverflow) {
          "(1, 9223372036854775807), (2, -1), (3, 9223372036854775807);");
 
   auto& budget = ProcessMemoryBudget::Global();
-  // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions) RAII knob guard
-  struct ResetGuard {
-    ResetGuard()
-        : always_spill(ProcessMemoryBudget::Global().AlwaysSpillEnabled()),
-          op_bytes(ProcessMemoryBudget::Global().OpMemoryOverrideBytes()) {}
-    ResetGuard(const ResetGuard&) = delete;
-    ResetGuard& operator=(const ResetGuard&) = delete;
-    ResetGuard(ResetGuard&&) = delete;
-    ResetGuard& operator=(ResetGuard&&) = delete;
-    ~ResetGuard() {
-      auto& b = ProcessMemoryBudget::Global();
-      b.SetTestAlwaysSpill(always_spill);
-      b.SetTestOpMemoryBytes(op_bytes);
-    }
-    bool always_spill;
-    size_t op_bytes;
-  } guard;
+  WindowBudgetGuard guard;
   budget.SetTestOpMemoryBytes(64ULL << 10);
   budget.SetTestAlwaysSpill(true);
 
