@@ -6,6 +6,53 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Hash publication, direct batch control and residual filters
+
+TPC-H SF1, LLVM, CPUs 0–7, all 22 queries. Each A/B trial ran both
+binary orders, with one warmup and three timed runs per order. The third
+hash trial used four rounds. Times sum per-query medians after subtracting
+prepare time. Ratios are after / before. Drop removes the best ratio.
+All 352 result pairs per trial (704 for the third hash trial) matched and
+no spill was reported. RSS is the maximum process RSS in MiB.
+
+| Change | Threads | Before ms | After ms | Geo | Median | p90 | Wins | Drop | RSS before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Hash ae2d74d1 | 1 | 2195.50 | 2146.90 | 0.977 | 0.984 | 1.004 | 18 | 0.979 | 1416.0 / 1416.6 |
+| Hash ae2d74d1 | 8 | 448.40 | 473.34 | 1.057 | 1.046 | 1.140 | 3 | 1.062 | 1392.2 / 1395.5 |
+| Hash repeat | 1 | 2133.15 | 2125.85 | 0.994 | 0.996 | 1.002 | 18 | 0.995 | 1416.7 / 1416.6 |
+| Hash repeat | 8 | 372.79 | 410.17 | 1.097 | 1.099 | 1.218 | 2 | 1.105 | 1397.7 / 1401.5 |
+| Hash four rounds | 1 | 2194.22 | 2148.94 | 0.977 | 0.982 | 0.993 | 21 | 0.979 | 1416.3 / 1416.8 |
+| Hash four rounds | 8 | 422.54 | 417.46 | 0.985 | 0.984 | 1.046 | 13 | 0.989 | 1394.8 / 1399.2 |
+| Barrier c338da40 | 1 | 2208.12 | 2165.31 | 0.984 | 0.984 | 1.005 | 17 | 0.985 | 1417.1 / 1416.4 |
+| Barrier c338da40 | 8 | 473.65 | 470.10 | 0.989 | 0.984 | 1.057 | 14 | 0.995 | 1383.3 / 1395.5 |
+| Batch 7b9b7d91 | 1 | 2199.07 | 2215.34 | 1.010 | 1.007 | 1.023 | 6 | 1.010 | 1416.7 / 1416.6 |
+| Batch 7b9b7d91 | 8 | 464.42 | 466.60 | 1.010 | 0.997 | 1.110 | 11 | 1.015 | 1398.4 / 1399.0 |
+| Residual 971fdd77 | 1 | 2207.47 | 2194.65 | 1.013 | 0.990 | 1.009 | 17 | 1.015 | 1416.0 / 1416.9 |
+| Residual 971fdd77 | 8 | 366.27 | 368.73 | 1.018 | 1.005 | 1.053 | 8 | 1.022 | 1393.2 / 1385.3 |
+
+The second hash trial failed the 10% gate at 8 threads (+10.03%).
+The four-round repeat passed. The sign changed across runs on this shared
+host, so these results do not establish a speedup. The batch comparison
+starts from c338da40 and includes 364c4a79, the empty VARCHAR sort key
+fix. A preliminary batch trial overlapped compilation (8 threads,
+2035.57 → 1913.15 ms) and was excluded. The residual fix preserves a
+predicate when a column named `5` prints identically to the integer 5.
+The old binary returned two rows where one qualified.
+
+Native comparison at 971fdd77 against DuckDB 1.5.5 used two warmups and
+seven samples per query with the same CPU set. All 22 results agreed at
+both thread counts. The ratios and wins include preparation on both sides.
+
+| Threads | tinylamb exec ms | tinylamb warm ms | DuckDB warm ms | Geo | Median | p90 | Wins | Drop |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2222.25 | 2228.11 | 1802.26 | 1.719 | 2.098 | 2.515 | 2 | 1.883 |
+| 8 | 444.44 | 449.68 | 435.89 | 1.259 | 1.394 | 2.276 | 5 | 1.350 |
+
+Excluding Q21, the 8-thread totals were 405.07 and 281.56 ms respectively.
+The largest deficits were Q18 (+28.9 ms) and Q1 (+23.5 ms). The profiles
+reported 81 and 73 direct integer selection batches at 1 and 8 threads,
+zero direct integer projection batches and zero spill bytes.
+
 ## 2026-12-20 — Stream Flock results as columnar batches
 
 Relative measurements on strobo, BigBench scale 3, seed 20261123, 8 GiB
