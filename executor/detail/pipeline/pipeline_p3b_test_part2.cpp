@@ -7077,6 +7077,37 @@ TEST(PipelineP3bTest,
       EXPECT_FALSE(more);
     }
 
+    // A complete spilled right frame is decoded once while scanning many
+    // nonmatching left rows in one request. Still emit the last match.
+    {
+      std::vector<Row> left(64, Row({Value(-1)}));
+      left.emplace_back(Row({Value(2)}));
+      const std::vector<Row> right{Row({Value(1)}), Row({Value(2)})};
+      OocLazyCrossJoinSource join(
+          make_ctx(JoinKind::kInner,
+                   BinaryExpressionExp(ColumnValueExp("lk"),
+                                       BinaryOperation::kEquals,
+                                       ColumnValueExp("rk"))),
+          {.source = std::make_shared<RowVectorSource>(left),
+           .operators = {},
+           .schema = side},
+          {.source = std::make_shared<RowVectorSource>(right),
+           .operators = {},
+           .schema = side});
+      PipelineContext pctx(nullptr, QueryMemoryGrant{});
+      ASSERT_SUCCESS(join.Open(&pctx));
+      DataChunk batch;
+
+      ASSIGN_OR_ASSERT_FAIL(bool, got, join.NextBatch(&pctx, &batch, 4));
+
+      ASSERT_TRUE(got);
+      ASSERT_EQ(batch.Size(), 1U);
+      EXPECT_EQ(batch.RowAt(0), left.back() + right.back());
+      EXPECT_EQ(pctx.spill_store.PhysicalReadOps(), always_spill ? 1U : 0U);
+      ASSIGN_OR_ASSERT_FAIL(bool, more, join.NextBatch(&pctx, &batch, 4));
+      EXPECT_FALSE(more);
+    }
+
     // Cross a resident chunk boundary with a partially filled output, then
     // resume in the middle of that chunk on the next request.
     {

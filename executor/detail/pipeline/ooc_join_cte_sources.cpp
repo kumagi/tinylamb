@@ -2938,6 +2938,10 @@ void OocLazyCrossJoinSource::EmitUnmatchedLeftRow(DataChunk* out) const {
 StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
                                                  DataChunk* out,
                                                  size_t max_rows) {
+  // A single decoded frame may cover the entire sealed right input. It
+  // already occupies the grant-backed read slot. Reuse it within this pull
+  // only, without retaining borrowed views or adding a second buffer.
+  bool complete_frame = false;
   auto finish_left = [&](bool emit_unmatched) {
     if (emit_unmatched) {
       EmitUnmatchedLeftRow(out);
@@ -2976,7 +2980,10 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
       }
     }
     if (right_phase_ == RightScanPhase::kIdle) {
-      if (!right_cache_->Empty()) {
+      if (complete_frame) {
+        cur_right_idx_ = cur_right_gidx_ = 0;
+        right_phase_ = RightScanPhase::kReplayCache;
+      } else if (!right_cache_->Empty()) {
         ASSIGN_OR_RETURN(
             bool, yield,
             RewindAppendCacheIfReady(*right_cache_, out, &cur_right_chunk_,
@@ -3012,6 +3019,10 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
       while (out->Size() < max_rows) {
         RETURN_IF_FAIL(PollCancel(ctx, evals, 1023U));
         if (cur_right_idx_ >= view->Size()) {
+          if (complete_frame) {
+            exhausted = true;
+            break;
+          }
           ASSIGN_OR_RETURN(
               CacheStep, cs,
               RefillCacheChunk(*right_cache_, !out->Empty(), &cur_right_chunk_,
@@ -3025,6 +3036,9 @@ StatusOr<bool> OocLazyCrossJoinSource::NextBatch(PipelineContext* ctx,
             exhausted = true;
             break;
           }
+          complete_frame = view == &cur_right_chunk_ && right_stream_eof_ &&
+                           cur_right_gidx_ == 0 &&
+                           view->Size() == right_cache_->RowCount();
         }
         ++cur_right_gidx_;
         ASSIGN_OR_RETURN(bool, hit_sc, eval_and_emit(*view, cur_right_idx_++));
