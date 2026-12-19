@@ -17,6 +17,7 @@
 
 #include "common/memory_budget.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
@@ -317,6 +318,86 @@ TEST_F(SqlEngineExtraTest, CommandInputsShareTheCommandInstructionSpace) {
   EXPECT_NE(dump.find("op=map call=%"), std::string::npos) << dump;
   EXPECT_NE(dump.find("op=reduce"), std::string::npos) << dump;
   ExpectQuery("SELECT f FROM t WHERE k=4", {Row({Value(3.5)})});
+}
+
+TEST_F(SqlEngineExtraTest, InsertSelectSpillsBeforeWritingAndReadsSelfOnce) {
+  auto& budget = ProcessMemoryBudget::Global();
+  const bool forced = budget.AlwaysSpillEnabled();
+  const ScopeExit reset([&] { budget.SetTestAlwaysSpill(forced); });
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE copies(k INT64, flag INT64 DEFAULT 42, s STRING(MAX))");
+  const auto before = budget.TempBytesUsed();
+  budget.SetTestAlwaysSpill(true);
+
+  auto pending =
+      engine_->Prepare(*context_,
+                       "INSERT INTO copies(s,k) SELECT IF(n = 1, NULL, 'v'), n "
+                       "FROM UNNEST(GENERATE_ARRAY(1, 1025)) AS n");
+  ASSERT_TRUE(pending.HasValue()) << engine_->LastError();
+  auto write = pending.MoveValue();
+  EXPECT_GT(budget.TempBytesUsed(), before);
+  DataChunk batch;
+  while (write->NextBatch(&batch)) batch.Reset();
+  ASSERT_SUCCESS(write->GetStatus());
+  EXPECT_EQ(budget.TempBytesUsed(), before);
+
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO copies SELECT k + 1025, flag + 1, s FROM copies");
+  ExpectQuery(
+      "SELECT flag, COUNT(*), COUNT(s), MIN(k), MAX(k) FROM copies "
+      "GROUP BY flag ORDER BY flag",
+      {Row({Value(42), Value(1025), Value(1024), Value(1), Value(1025)}),
+       Row({Value(43), Value(1025), Value(1024), Value(1026), Value(2050)})});
+}
+
+TEST_F(SqlEngineExtraTest, InsertSelectRejectsLateCoercionBeforeWriting) {
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE dates(d DATE)");
+  auto& budget = ProcessMemoryBudget::Global();
+  const bool forced = budget.AlwaysSpillEnabled();
+  const ScopeExit reset([&] { budget.SetTestAlwaysSpill(forced); });
+  const auto before = budget.TempBytesUsed();
+  budget.SetTestAlwaysSpill(true);
+
+  auto failed = engine_->Prepare(
+      *context_,
+      "INSERT INTO dates SELECT IF(n = 1025, 'invalid', '2025-01-01') "
+      "FROM UNNEST(GENERATE_ARRAY(1, 1025)) AS n");
+
+  ASSERT_FALSE(failed.HasValue());
+  EXPECT_NE(engine_->LastError().find("invalid DATE"), std::string::npos)
+      << engine_->LastError();
+  EXPECT_EQ(budget.TempBytesUsed(), before);
+  ExpectScalar("SELECT COUNT(*) FROM dates", Value(0));
+}
+
+TEST_F(SqlEngineExtraTest, InsertSelectSpillFailureAndAbandonReleaseStorage) {
+  auto& budget = ProcessMemoryBudget::Global();
+  const auto limit = budget.TempLimitBytes();
+  const bool forced = budget.AlwaysSpillEnabled();
+  const ScopeExit reset([&] {
+    budget.SetTestTempLimitBytes(limit);
+    budget.SetTestAlwaysSpill(forced);
+  });
+  const auto before = budget.TempBytesUsed();
+  budget.SetTestAlwaysSpill(true);
+  budget.SetTestTempLimitBytes(1);
+
+  auto full = engine_->Prepare(
+      *context_,
+      "INSERT INTO t(k) SELECT n FROM UNNEST(GENERATE_ARRAY(1, 16384)) AS n");
+
+  ASSERT_FALSE(full.HasValue());
+  EXPECT_EQ(full.GetStatus().GetCode(), StatusCode::kNoSpace);
+  EXPECT_EQ(budget.TempBytesUsed(), before);
+
+  budget.SetTestTempLimitBytes(limit);
+  {
+    auto pending = engine_->Prepare(*context_, "INSERT INTO t(k) SELECT 7");
+    ASSERT_TRUE(pending.HasValue()) << engine_->LastError();
+    EXPECT_GT(budget.TempBytesUsed(), before);
+  }
+  EXPECT_EQ(budget.TempBytesUsed(), before);
+  ExpectScalar("SELECT COUNT(*) FROM t", Value(3));
 }
 
 TEST_F(SqlEngineExtraTest, RecursiveInsertRebasesFeedbackWithItsCommand) {

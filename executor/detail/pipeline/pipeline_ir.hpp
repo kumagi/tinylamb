@@ -104,6 +104,15 @@ class PipelineContext {
         HighRegionScope&)>;
     Binder bind;
     void BindCommand(std::shared_ptr<HighProgram> program);
+    // Commands can bind further inputs synchronously as their schemas become
+    // available. Both relation consumers and batch writers use the same site.
+    std::function<StatusOr<std::shared_ptr<const SelectStatement>>(
+        TransactionContext&, const SelectStatement&, const Schema&)>
+        resolve;
+    using BatchMap = std::function<Status(const DataChunk&, DataChunk*)>;
+    [[nodiscard]] StatusOr<Executor> StageInput(TransactionContext&,
+                                                const SelectStatement&,
+                                                const BatchMap&) const;
     std::shared_ptr<const PipelineCalls> calls;
     std::shared_ptr<const PipelineFrame> frame;
     const PipelineCall* Lookup(const SelectStatement&) const;
@@ -800,7 +809,11 @@ class PipelineExecutor final : public ExecutorBase {
   [[nodiscard]] Status ExecuteBlockingStage(PipelineStageState* stage);
   std::optional<JitBatchKernel> local_root_code_;
   const JitBatchKernel* root_code_{};
-  void ReleaseExecutionState() noexcept;
+  friend struct PipelineContext::SubqueryExecuteFn;
+  [[nodiscard]] Status StageBatches(
+      const PipelineContext::SubqueryExecuteFn::BatchMap&);
+  size_t PullBatch(DataChunk*, size_t max_rows, bool release_grant);
+  void ReleaseExecutionState(bool release_grant = true) noexcept;
   void EnsureStageDescriptions() const;
   void RenderStageTree(size_t stage_idx, std::ostream& out, int indent,
                        bool is_dump) const;

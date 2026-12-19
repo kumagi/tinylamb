@@ -173,22 +173,25 @@ PipelineContext::SubqueryExecuteFn::operator()(
     TransactionContext& ctx, const SelectStatement& stmt,
     const relational_detail::Scope* outer) const {
   if (execute) return execute(ctx, stmt, outer);
-  const auto* entry = calls ? calls->Find(stmt) : nullptr;
+  std::shared_ptr<const SelectStatement> site;
+  if (resolve) {
+    const Schema schema = outer && outer->schema ? *outer->schema : Schema{};
+    ASSIGN_OR_RETURN(std::shared_ptr<const SelectStatement>, body,
+                     resolve(ctx, stmt, schema));
+    site = std::move(body);
+  }
+  const auto* entry = calls ? calls->Find(site ? *site : stmt) : nullptr;
   if (!entry)
     return StatusError(StatusCode::kInvalidArgument,
                        "unbound Pipeline IR call");
   return entry->Invoke(ctx, frame, outer);
 }
 
-// The execution frame is shared by all consumers. Borrow each batch only
-// until consume returns. Relation owners decide when to spill retained rows.
-template <class Consumer>
-static Status VisitCallBatches(
-    const PipelineCalls::Entry& entry, TransactionContext& ctx,
+static StatusOr<std::shared_ptr<PipelineFrame>> BindActivation(
+    const PipelineCalls::Entry& entry,
     const std::shared_ptr<const PipelineFrame>& frame,
     const relational_detail::Scope* outer,
-    std::shared_ptr<const relational_detail::Relation> delta,
-    Consumer&& consume) {
+    std::shared_ptr<const relational_detail::Relation> delta) {
   const auto& binding = entry.binding;
   const auto& target = entry.target;
   if (!binding) return Status::kInvalidArgument;
@@ -218,7 +221,37 @@ static Status VisitCallBatches(
                          "recursive step requires a delta");
     activation->deltas[call.caller] = std::move(delta);
   }
-  PipelineExecutor exec(&ctx, target, std::move(activation));
+  return activation;
+}
+
+StatusOr<Executor> PipelineContext::SubqueryExecuteFn::StageInput(
+    TransactionContext& ctx, const SelectStatement& stmt,
+    const BatchMap& map) const {
+  if (!resolve || !calls || !map) return Status::kInvalidArgument;
+  ASSIGN_OR_RETURN(std::shared_ptr<const SelectStatement>, site,
+                   resolve(ctx, stmt, {}));
+  const auto* entry = calls->Find(*site);
+  if (!entry) return Status::kInvalidArgument;
+  ASSIGN_OR_RETURN(std::shared_ptr<PipelineFrame>, activation,
+                   BindActivation(*entry, frame, nullptr, {}));
+  auto exec = std::make_shared<PipelineExecutor>(&ctx, entry->target,
+                                                 std::move(activation));
+  RETURN_IF_FAIL(exec->StageBatches(map));
+  return Executor(std::move(exec));
+}
+
+// The execution frame is shared by all consumers. Borrow each batch only
+// until consume returns. Relation owners decide when to spill retained rows.
+template <class Consumer>
+static Status VisitCallBatches(
+    const PipelineCalls::Entry& entry, TransactionContext& ctx,
+    const std::shared_ptr<const PipelineFrame>& frame,
+    const relational_detail::Scope* outer,
+    std::shared_ptr<const relational_detail::Relation> delta,
+    Consumer&& consume) {
+  ASSIGN_OR_RETURN(std::shared_ptr<PipelineFrame>, activation,
+                   BindActivation(entry, frame, outer, std::move(delta)));
+  PipelineExecutor exec(&ctx, entry.target, std::move(activation));
   DataChunk batch;
   while (exec.NextBatch(&batch)) {
     RETURN_IF_FAIL(consume(std::as_const(batch)));
@@ -1031,7 +1064,7 @@ PipelineExecutor::~PipelineExecutor() {
   ctx_.reset();
 }
 
-void PipelineExecutor::ReleaseExecutionState() noexcept {
+void PipelineExecutor::ReleaseExecutionState(bool release_grant) noexcept {
   root_eval_ctx_.reset();
   root_code_ = nullptr;
   local_root_code_.reset();
@@ -1050,6 +1083,7 @@ void PipelineExecutor::ReleaseExecutionState() noexcept {
   shared_cte_states_.clear();
   if (ctx_ && !grant_released_) {
     ctx_->shared_cte_states.clear();
+    if (!release_grant) return;
     ctx_->grant.ReleaseGrant();
     grant_released_ = true;
   }
@@ -1226,7 +1260,7 @@ class PipelineEvaluationContext final : public EvaluationContext {
       out.values.push_back(Value::Struct(std::move(fields)));
     };
     const auto& fn = ctx_->subquery_executor;
-    if (fn.execute) {
+    if (fn.execute || fn.resolve) {
       ASSIGN_OR_RETURN(relational_detail::Relation, rel,
                        fn(*ctx_->txn, statement, outer_ptr));
       describe(rel.schema);
@@ -1394,7 +1428,8 @@ Status RunStageTasks(PipelineContext* ctx, PipelineStageState* stage,
   QueryMemoryGrant::LocalBatchCache scalar_charge(&ctx->grant, 0);
   std::unique_ptr<SharedScalar[]> shared;
   const auto& fn = ctx->subquery_executor;
-  if (dop > 1 && fn.calls && !fn.execute && !ctx->grant.SpillRequested()) {
+  if (dop > 1 && fn.calls && !fn.execute && !fn.resolve &&
+      !ctx->grant.SpillRequested()) {
     const size_t n = fn.calls->entries.size();
     // One fixed-width value per slot and its allocation overhead.
     if (n && n <= 4096 &&
@@ -1964,7 +1999,56 @@ Status PipelineExecutor::Initialize() {
   return Status::kSuccess;
 }
 
+// Complete the SELECT before the command can mutate its target. Keep one
+// grant and spill store across the read and replay phases. Only sealed output
+// reaches the normal root output cursor, in logical input order.
+Status PipelineExecutor::StageBatches(
+    const PipelineContext::SubqueryExecuteFn::BatchMap& map) {
+  return RunExceptionSafe(
+      [&]() -> Status {
+        std::unique_ptr<SpillableStore> ready;
+        Status conversion = Status::kSuccess;
+        DataChunk batch;
+        while (PullBatch(&batch, kDefaultVectorSize, false)) {
+          OocQueryScope scope(&ctx_->ooc_metrics, &ctx_->grant);
+          RETURN_IF_FAIL(ctx_->CheckCancelled());
+          // As with materialized inputs, SELECT errors precede coercion errors.
+          if (!conversion.ok()) continue;
+          DataChunk mapped;
+          conversion = map(batch, &mapped);
+          if (!conversion.ok()) {
+            ready.reset();
+            continue;
+          }
+          if (!ready)
+            ready = std::make_unique<SpillableStore>(SpillableStore::Options{
+                .spill_store = &ctx_->spill_store,
+                .memory_budget_bytes = ctx_->OperatorBudgetBytes(),
+                .grant = &ctx_->grant});
+          RETURN_IF_FAIL(ready->AppendChunk(std::move(mapped)));
+        }
+        RETURN_IF_FAIL(GetStatus());
+        RETURN_IF_FAIL(conversion);
+        if (!ready) {
+          ReleaseExecutionState();
+          return Status::kSuccess;
+        }
+        OocQueryScope scope(&ctx_->ooc_metrics, &ctx_->grant);
+        RETURN_IF_FAIL(ctx_->CheckCancelled());
+        RETURN_IF_FAIL(ready->Seal());
+        root_prefetch_idx_ = 0;
+        root_outputs_.push_back(std::move(ready));
+        return Status::kSuccess;
+      },
+      "pipeline command staging out of memory");
+}
+
 size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
+  return PullBatch(destination, max_rows, true);
+}
+
+size_t PipelineExecutor::PullBatch(DataChunk* destination, size_t max_rows,
+                                   bool release_grant) {
   destination->Reset();
   if (max_rows == 0 || GetStatus() != Status::kSuccess) {
     return 0;
@@ -1976,7 +2060,7 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
           RETURN_IF_FAIL(Initialize());
         }
         if ((root_exhausted_ && root_prefetch_idx_ >= root_outputs_.size()) ||
-            !root_source_) {
+            (!root_source_ && root_outputs_.empty())) {
           return Status::kSuccess;
         }
 
@@ -1986,9 +2070,10 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
               std::make_unique<PipelineEvaluationContext>(ctx_.get());
         }
         ScopedThreadEvaluationContext root_eval_guard(root_eval_ctx_.get());
-        if (root_parallel_dop_ > 1) {
+        if (root_parallel_dop_ > 1 || root_exhausted_) {
           while (destination->Empty()) {
             while (root_prefetch_idx_ < root_outputs_.size()) {
+              RETURN_IF_FAIL(ctx_->CheckCancelled());
               auto& output = root_outputs_[root_prefetch_idx_];
               if (output)
                 RETURN_IF_FAIL(output->DrainBatch(destination, max_rows));
@@ -2112,7 +2197,7 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
         completed_metrics_ = ctx_->Snapshot();
         if (root_exhausted_ && root_prefetch_idx_ >= root_outputs_.size() &&
             !grant_released_) {
-          if (graph_.capture_explain) {
+          if (graph_.capture_explain && root_source_) {
             EnsureStageDescriptions();
             ScopedRenderExecutor render_guard(this);
             stage_source_dumps_.resize(stages_.size());
@@ -2121,7 +2206,7 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
             stage_source_dumps_.back() = tree.str();
           }
           // Release downstream owners before returning the query grant.
-          ReleaseExecutionState();
+          ReleaseExecutionState(release_grant);
         }
         produced = destination->Size();
         return Status::kSuccess;
@@ -2131,7 +2216,7 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
     destination->Reset();
     root_exhausted_ = true;
     if (ctx_) completed_metrics_ = ctx_->Snapshot();
-    ReleaseExecutionState();
+    ReleaseExecutionState(release_grant);
     FailWith(batch_st);
     return 0;
   }

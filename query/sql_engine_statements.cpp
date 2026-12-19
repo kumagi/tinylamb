@@ -2975,6 +2975,31 @@ ExecOr SqlEngine::ExecuteInsert(
     }
   }
   ScopedEagerExecutionTimer eager_timer(*this);
+  // Apply defaults and coercions in destination order. VALUES and SELECT
+  // differ only in their physical input and output vectors.
+  vector<size_t> source(width, kNpos);
+  if (named) {
+    for (size_t i = 0; i < offsets.size(); ++i) source[offsets[i]] = i;
+  } else {
+    std::iota(source.begin(), source.end(), size_t{0});
+  }
+  auto convert = [&](size_t n, auto get, auto put) -> Status {
+    RETURN_IF_FAIL(check_width(n, true));
+    vector<Value> expanded;
+    if (!named && n == 1 && width > 1 &&
+        !ExpandStructInsertValue(get(0), width, &expanded))
+      return check_width(n, false);
+    for (size_t c = 0; c < width; ++c) {
+      const auto& col = schema.GetColumn(c);
+      Value v = !expanded.empty()    ? std::move(expanded[c])
+                : source[c] == kNpos ? ColDefault(col)
+                                     : get(source[c]);
+      RETURN_IF_FAIL(CoerceColValue(col, &v, true, &last_error_));
+      put(c, std::move(v));
+    }
+    return kOk;
+  };
+  Executor input;
   vector<Row> rows;
   if (insert.Query()) {
     // Reject obvious static-arity mismatches before materializing the SELECT.
@@ -2994,9 +3019,29 @@ ExecOr SqlEngine::ExecuteInsert(
       RETURN_IF_FAIL(check_width(sel->SelectList().size(), true));
     }
     clear_plan_cache_candidate();
-    RETURN_IF_FAIL(
-        MaterializeQueryRows(ctx, *insert.Query(), inputs, &rows, &last_error_)
-            .GetStatus());
+    auto staged = inputs.StageInput(
+        ctx, *insert.Query(),
+        [&](const DataChunk& batch, DataChunk* out) -> Status {
+          vector<ColumnVector> columns;
+          columns.reserve(width);
+          for (size_t c = 0; c < width; ++c)
+            columns.emplace_back(schema.GetColumn(c).Type(), batch.Size());
+          for (size_t i = 0; i < batch.Size(); ++i) {
+            const auto row = batch.MapRowIndex(i);
+            auto st = convert(
+                batch.ColumnCount(),
+                [&](size_t c) { return batch.ColumnAt(c).ValueAt(row); },
+                [&](size_t c, Value v) { columns[c].Append(std::move(v)); });
+            if (!st.ok())
+              return st.GetMessage().empty() && !last_error_.empty()
+                         ? StatusError(st.GetCode(), last_error_)
+                         : st;
+          }
+          out->AdoptColumns(std::move(columns), batch.Size());
+          return kOk;
+        });
+    if (!staged) return MaterializeFailure(staged.GetStatus(), &last_error_);
+    input = staged.MoveValue();
   } else {
     if (insert.Values().empty()) {
       return FailInvCode(&last_error_,
@@ -3020,23 +3065,12 @@ ExecOr SqlEngine::ExecuteInsert(
       }
       rows.emplace_back(std::move(row));
     }
-  }
-  for (Row& row : rows) {
-    RETURN_IF_FAIL(check_width(row.values_.size(), true));
-    if (named) {
-      row = Row(ReorderWithDefaults(schema, offsets, row.values_));
-    } else {
-      if (row.values_.size() == 1 && width > 1) {
-        vector<Value> expanded;
-        if (ExpandStructInsertValue(row[0], width, &expanded)) {
-          row = Row(std::move(expanded));
-        }
-      }
-      RETURN_IF_FAIL(check_width(row.values_.size(), false));
-    }
-    for (size_t i = 0; i < row.values_.size(); ++i) {
-      RETURN_IF_FAIL(
-          CoerceColValue(schema.GetColumn(i), &row[i], true, &last_error_));
+    for (Row& row : rows) {
+      vector<Value> result(width);
+      RETURN_IF_FAIL(convert(
+          row.Count(), [&](size_t c) { return std::move(row[c]); },
+          [&](size_t c, Value v) { result[c] = std::move(v); }));
+      row = Row(std::move(result));
     }
   }
   // Fill parametric INSERT cache for plain, deterministic, non-folded VALUES.
@@ -3239,10 +3273,13 @@ ExecOr SqlEngine::ExecuteInsert(
                      ResolveReferencedByChecks(database_, ctx, *table));
     refs = std::move(r);
   }
-  ASSIGN_OR_RETURN(
-      Executor, input,
-      PipelineLowering::LowerToExecutor(
-          make_shared<ValuesPlan>(schema, std::move(rows)), ctx, {}));
+  if (!input) {
+    ASSIGN_OR_RETURN(
+        Executor, values,
+        PipelineLowering::LowerToExecutor(
+            make_shared<ValuesPlan>(schema, std::move(rows)), ctx, {}));
+    input = std::move(values);
+  }
   return Executor(make_shared<Insert>(ctx.txn_, table.get(), std::move(input),
                                       exec_mode, CompliancePrimaryKeyMode(),
                                       offsets, insert.AssertRowsModified(),

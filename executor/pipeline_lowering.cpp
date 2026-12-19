@@ -1386,16 +1386,15 @@ StatusOr<shared_ptr<const SelectStatement>> HighProgram::BindCommandInput(
 void PipelineContext::SubqueryExecuteFn::BindCommand(
     shared_ptr<HighProgram> program) {
   auto compiled = make_shared<PipelineCalls>();
-  execute = [program, compiled, binder = bind](
-                TransactionContext& ctx, const SelectStatement& stmt,
-                const relational_detail::Scope* outer) -> StatusOr<Relation> {
-    const Schema schema = outer && outer->schema ? *outer->schema : Schema{};
+  calls = compiled;
+  resolve =
+      [program, compiled, binder = bind](
+          TransactionContext& ctx, const SelectStatement& stmt,
+          const Schema& schema) -> StatusOr<shared_ptr<const SelectStatement>> {
     ASSIGN_OR_RETURN(shared_ptr<const SelectStatement>, body,
                      program->BindCommandInput(ctx, stmt, schema, binder));
     if (!compiled->Find(*body)) LowerCalls(*program, ctx, 0, 1, *compiled);
-    SubqueryFn run;
-    run.calls = compiled;
-    return run(ctx, *body, outer);
+    return body;
   };
 }
 
