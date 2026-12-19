@@ -557,6 +557,8 @@ void Read(Mask& mask, const Schema& schema, const Expression& e,
   }
 }
 
+bool CoversPartition(const LambOp& window, const LambOp& input);
+
 bool ValidOperands(const LambOp& n) {
   const auto arity = n.inputs.size();
   const bool plain = std::holds_alternative<std::monostate>(n.attrs);
@@ -633,6 +635,8 @@ bool ValidOperands(const LambOp& n) {
       return (n.op == HighOp::kSet || arity == 1) &&
              (plain || (n.Ordering() && (n.op == HighOp::kIncrementalSort ||
                                          n.SuffixKeys().empty())));
+    case HighOp::kWindow:
+      return arity == 1 && n.Window();
     case HighOp::kReduce:
       return arity == 1 && (plain || n.Reduction());
     case HighOp::kFilter:
@@ -867,9 +871,14 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         if (slot >= n.inputs.front().required.size())
           return invalid("projection outside producer");
     }
-    if (n.ranking_limit &&
-        (n.op != HighOp::kWindow || n.ranking_limit->slot >= n.columns.size()))
-      return invalid("ranking limit outside window");
+    if (auto* window = n.Window()) {
+      if (window->ranking_limit &&
+          !HighRankingLimit::Supports(n.columns, window->ranking_limit->slot))
+        return invalid("unsupported window ranking limit");
+      if (window->partition_ordered &&
+          !CoversPartition(n, code[n.inputs.front().producer]))
+        return invalid("unproven window partition order");
+    }
     if (n.topk_hint) {
       if (n.op != HighOp::kReduce || n.groups.empty() ||
           n.topk_hint->keys.empty())
@@ -1646,7 +1655,7 @@ void HighProgram::AnalyzeOrder() {
         break;
       case HighOp::kWindow:
         n.ordered = !n.spill_capable && !keys.empty();
-        n.partition_ordered = CoversPartition(n, input);
+        n.Window()->partition_ordered = CoversPartition(n, input);
         if (n.ordered) order = keys;
         break;
       default:
@@ -1657,7 +1666,7 @@ void HighProgram::AnalyzeOrder() {
 
 void HighProgram::DiscardStatementHints() {
   for (auto& node : nodes_) {
-    node.ranking_limit.reset();
+    if (auto* window = node.Window()) window->ranking_limit.reset();
     node.vector_range.reset();
   }
 }
@@ -1742,7 +1751,7 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
       const auto bound = v.value.int_value;
       const auto cap =
           bound <= 0 ? 0 : static_cast<size_t>(bound) - size_t(strict);
-      target.ranking_limit = HighRankingLimit{*slot - width, cap};
+      target.Window()->ranking_limit = HighRankingLimit{*slot - width, cap};
       continue;
     }
     if (target.op != HighOp::kScan || !maps.empty() || !target.Scan() ||
@@ -2105,9 +2114,9 @@ std::string HighProgram::Explain() const {
       }
       out << "]";
     }
-    if (n.ranking_limit)
-      out << " ranking_limit(slot=" << n.ranking_limit->slot
-          << ",limit=" << n.ranking_limit->limit << ")";
+    if (auto* window = n.Window(); window && window->ranking_limit)
+      out << " ranking_limit(slot=" << window->ranking_limit->slot
+          << ",limit=" << window->ranking_limit->limit << ")";
     if (n.topk_hint) out << " topk_keep=" << n.topk_hint->keep_count;
     if (n.vector_range)
       out << " vector_range_slot=" << n.vector_range->schema_col;

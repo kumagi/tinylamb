@@ -216,6 +216,10 @@ struct HighRankingLimit {
   [[nodiscard]] static bool Supports(std::span<const NamedExpression> outputs,
                                      size_t slot);
 };
+struct LambWindow {
+  std::optional<HighRankingLimit> ranking_limit;
+  bool partition_ordered{};
+};
 struct HighTopKHint {
   struct Key {
     size_t agg_output_slot{};
@@ -268,13 +272,12 @@ struct LambOrdering {
 
 // Exactly one operation payload. A scan, a command and a bound stage
 // cannot coexist on an instruction, including in a copied execution frame.
-using LambAttrs =
-    std::variant<std::monostate, HighCommand, std::shared_ptr<const HighScan>,
-                 std::shared_ptr<const HighJoin>,
-                 std::shared_ptr<const HighSource>,
-                 std::shared_ptr<const OocSharedCteState>,
-                 std::shared_ptr<const std::vector<Row>>, LambStage,
-                 std::shared_ptr<const LambLoop>, LambFeedback, LambOrdering>;
+using LambAttrs = std::variant<
+    std::monostate, HighCommand, std::shared_ptr<const HighScan>,
+    std::shared_ptr<const HighJoin>, std::shared_ptr<const HighSource>,
+    std::shared_ptr<const OocSharedCteState>,
+    std::shared_ptr<const std::vector<Row>>, LambStage,
+    std::shared_ptr<const LambLoop>, LambFeedback, LambOrdering, LambWindow>;
 
 // Scope of the proof that an upstream filter may suppress evaluation.
 // A group proof never permits dropping individual members of a retained group.
@@ -300,7 +303,7 @@ struct LambOp {
   LambAttrs attrs;
   Schema schema;
   uint64_t resource_id{}, shared_cte{};
-  bool case_insensitive{}, partition_ordered{}, spill_capable{};
+  bool case_insensitive{}, spill_capable{};
   size_t budget{};
   // Group domain before selective filters and rows entering the reduction.
   // Used only for sizing, never to exclude keys or rows.
@@ -310,7 +313,6 @@ struct LambOp {
   size_t planned_rows{}, access_rows{};
   LambOrigin origin{};
   bool reduced_filter{};
-  std::optional<HighRankingLimit> ranking_limit;
   std::shared_ptr<const HighTopKHint> topk_hint;
   std::shared_ptr<const CosineRangeFilter> vector_range;
   size_t working_set_bytes{};
@@ -333,6 +335,10 @@ struct LambOp {
   std::vector<size_t> projection;
   std::optional<HighRepeat> repeat{};
 
+  [[nodiscard]] const LambWindow* Window() const {
+    return std::get_if<LambWindow>(&attrs);
+  }
+  [[nodiscard]] LambWindow* Window() { return std::get_if<LambWindow>(&attrs); }
   [[nodiscard]] const LambOrdering* Ordering() const {
     return std::get_if<LambOrdering>(&attrs);
   }

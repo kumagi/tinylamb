@@ -70,7 +70,7 @@ LambIR の土台になる `HighProgram` は、SELECT のすべての経路で作
 |---|---|
 | `RunLambPipeline` が述語の分析と書き換え、束縛、生存列の分析、検証を順序付ける。汎用の分析管理と再生は未実装 | [high_program.cpp](../../executor/detail/high_program.cpp) |
 | `LambEditor` は取り込み中の単一領域を扱う。領域の追加後に安定 ID を保って再構成する仕組みは未実装 | [high_program.hpp](../../executor/detail/high_program.hpp) |
-| `LambOp` は命令ごとの入力属性とステージ属性を `LambAttrs` で区別する。値は命令番号と結果番号で参照する。左右の結合キー名は結合属性に保持し、二入力の結合では各入力辺の列番号と照合する。並べ替えの指定は `LambOrdering` が保持し、増分ソートだけが追加の整列キーを持つ。順序の保証は `provided_order` として別に導出する | 同上 |
+| `LambOp` は命令ごとの入力属性とステージ属性を `LambAttrs` で区別する。値は命令番号と結果番号で参照する。左右の結合キー名は結合属性に保持し、二入力の結合では各入力辺の列番号と照合する。並べ替えの指定は `LambOrdering` が保持し、増分ソートだけが追加の整列キーを持つ。順序の保証は `provided_order` として別に導出する。`LambWindow` が順位上限と区画順の有無を保持し、対象のウィンドウ関数と入力の順序保証を検証する | 同上 |
 | 順位上限、集約への TopN、ベクトル範囲は生存列分析後に利用者から入力へ伝える。候補の費用比較と選択理由の記録が残る | [high_program.cpp](../../executor/detail/high_program.cpp) |
 | RPT は命令の入力辺から転送を決める。通常の結合フィルタとの統合と公開順序の明示が残る | [rpt_transfer_pass.cpp](../../plan/rpt_transfer_pass.cpp) |
 

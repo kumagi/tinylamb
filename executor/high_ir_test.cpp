@@ -2334,6 +2334,7 @@ TEST(HighProgramTest, VerifierReportsInstructionAndChecksStateOperands) {
       {{}, true, std::nullopt, Collation::kNone, 3});
   LambOp window;
   window.op = HighOp::kWindow;
+  window.attrs.emplace<LambWindow>();
   window.schema =
       input->GetSchema() + Schema("out", {Column("r", ValueType::kInt64)});
   auto call = std::make_shared<WindowFunctionCallExpression>();
@@ -2909,20 +2910,30 @@ TEST(HighProgramTest, RankingBoundNeedsPrivateTransparentInputs) {
       ImportHigh(filter(plain, std::make_shared<ParameterSlot>(0, Value(4))));
 
   ASSERT_SUCCESS(eligible.GetStatus());
-  ASSERT_TRUE(eligible.Instructions()[1].ranking_limit);
-  EXPECT_EQ(eligible.Instructions()[1].ranking_limit->slot, 0U);
-  EXPECT_EQ(eligible.Instructions()[1].ranking_limit->limit, 3U);
+  const auto view = eligible.Instructions();
+  ASSERT_TRUE(view[1].Window());
+  HighProgram::Tail broken(view.begin(), view.end());
+  broken[1].Window()->partition_ordered = true;
+  EXPECT_FALSE(VerifyLamb(broken, eligible.Output()).ok());
+  broken[1].Window()->partition_ordered = false;
+  ASSERT_TRUE(eligible.Instructions()[1].Window()->ranking_limit);
+  broken[1].Window()->ranking_limit->slot = broken[1].columns.size();
+  EXPECT_FALSE(VerifyLamb(broken, eligible.Output()).ok());
+  broken[1].attrs = std::monostate{};
+  EXPECT_FALSE(VerifyLamb(broken, eligible.Output()).ok());
+  EXPECT_EQ(eligible.Instructions()[1].Window()->ranking_limit->slot, 0U);
+  EXPECT_EQ(eligible.Instructions()[1].Window()->ranking_limit->limit, 3U);
   EXPECT_TRUE(eligible.Instructions().back().predicate);
   for (const auto* high : {&shared, &unsafe, &parameter}) {
     ASSERT_SUCCESS(high->GetStatus());
-    EXPECT_FALSE(high->Instructions()[1].ranking_limit);
+    EXPECT_FALSE(high->Instructions()[1].Window()->ranking_limit);
   }
   auto alias = std::make_shared<RelationRenamePlan>(
       plain, "c", std::string(plain->GetSchema().Name()));
   alias->SetSharedCte(true);
   auto cte = ImportHigh(filter(alias, bound));
   ASSERT_SUCCESS(cte.GetStatus());
-  EXPECT_FALSE(cte.Instructions()[1].ranking_limit);
+  EXPECT_FALSE(cte.Instructions()[1].Window()->ranking_limit);
 }
 
 TEST(HighProgramTest, TopKUsesAggregateSlotsAndKeepsTheOuterLimit) {

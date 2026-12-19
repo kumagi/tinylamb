@@ -277,6 +277,7 @@ const Index* ZigZagIndexOf(const Plan& plan) {
 
 void BindHighProperties(const PlanBase& plan, LambOp& ins) {
   if (ins.op == HighOp::kWindow) {
+    ins.attrs.emplace<LambWindow>();
     const auto& win = static_cast<const WindowPlan&>(plan);
     ins.spill_capable = win.SpillCapable();
     ins.budget = win.Memory().memory_budget_bytes;

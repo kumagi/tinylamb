@@ -2412,12 +2412,13 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         output_slots ? SelectSchema(ins.schema, *output_slots) : ins.schema;
     auto sink = MakeState<OocWindowSink>(
         graph, out->schema, window_schema, ins.columns, ins.ordered,
-        ins.spill_capable, ins.budget, ins.partition_ordered);
-    if (ins.ranking_limit) {
-      ConfigureState(*graph, sink,
-                     [hint = *ins.ranking_limit](OocWindowSink& state) {
-                       (void)state.TryEnableRankingLimit(hint.slot, hint.limit);
-                     });
+        ins.spill_capable, ins.budget, ins.Window()->partition_ordered);
+    if (ins.Window()->ranking_limit) {
+      ConfigureState(
+          *graph, sink,
+          [hint = *ins.Window()->ranking_limit](OocWindowSink& state) {
+            (void)state.TryEnableRankingLimit(hint.slot, hint.limit);
+          });
     }
     return HighLowering::BreakWithSink(graph, out, std::move(sink), "Window",
                                        window_schema, false,
