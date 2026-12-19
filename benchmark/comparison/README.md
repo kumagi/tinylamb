@@ -58,6 +58,24 @@ python benchmark/comparison/run_12suites_adbc.py \
   --clickhouse /path/to/clickhouse --lakeserve /path/to/lakeserve
 ```
 
+`prepare_adbc_fixtures.py` と `run_12suites_adbc.py` はどちらも `--scales 300`
+を明示した場合に SF300 を扱う。生成の既定は SF0.1〜10、測定の既定は SF0.1〜100。
+大規模な比較では TSV、両 DB、退避先の空き容量を確認し、スイートごとに新しい
+作業ディレクトリ `WORK` を用意する。以下は TPC-H のローカルファイル比較例。
+測定はウォームアップ 1 回の後に Arrow の最終行までを 3 回計時する。
+メモリ上限とクエリ期限は測定時の指定で、生成時には適用されない。
+
+```bash
+python benchmark/comparison/prepare_adbc_fixtures.py "${WORK:?}/data" \
+  --loader build-ir/tinylamb_tpcds_compare --threads 32 --suites tpch --scales 300
+python benchmark/comparison/run_12suites_adbc.py \
+  --dataset-root "$WORK/data" --output "$WORK/results" --bi-cache "$WORK/bi-cache" \
+  --engines duckdb tinylamb --timeout 300 \
+  --suites tpch --scales 300 --threads 32 --memory-mib 24576 --repeats 3 \
+  --tinylamb-server build-ir/tinylamb_server \
+  --tinylamb-adbc-library build-ir/libadbc_driver_tinylamb.so
+```
+
 縮小確認は `--scales 0.1 --threads 4 --repeats 1` を追加する。入力は既存の
 EVO-X2 のスナップショットとクエリを再利用する。ClickHouse のスナップショットのコピーと
 Lakeserve のテーブル作成用 Parquet を格納できる領域に出力先を置く。

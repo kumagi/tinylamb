@@ -10,6 +10,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
+# Explicit fixture and measurement scales. Each CLI retains its own defaults.
+ADBC_SCALES = (0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0, 300.0)
 OLTP = (
     "noop", "point_read", "nonkey_read", "range_read", "update",
     "hot_update", "transfer", "read_write", "insert_delete", "rollback", "htap",

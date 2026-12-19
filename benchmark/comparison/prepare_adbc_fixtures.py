@@ -60,17 +60,22 @@ def prepare_clickbench(root, scale, args):
                                            threads=args.threads))
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset_root", type=Path)
     parser.add_argument("--loader", required=True, type=Path, help="tinylamb_tpcds_compare")
     parser.add_argument("--scales", type=float, nargs="+", default=[.1, .3, 1, 3, 10],
-                        choices=[.1, .3, 1, 3, 10])
+                        choices=workloads.ADBC_SCALES)
     parser.add_argument("--suites", nargs="+", choices=["tpch", "tpcds", "clickbench"],
                         default=["tpch", "tpcds", "clickbench"])
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--upstream", type=Path, help="pinned ClickBench checkout")
     parser.add_argument("--parquet", type=Path, help="directory containing hits_0.parquet etc.")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     if "clickbench" in args.suites and not (args.parquet and args.upstream):
         parser.error("ClickBench needs --parquet and --upstream")

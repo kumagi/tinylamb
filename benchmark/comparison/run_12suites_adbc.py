@@ -24,6 +24,7 @@ import clickbench
 import cloud_bi_bench as cloud
 import suite_metrics
 import tpcds
+import workloads
 from reports.lakeserve import run_lakeserve_12suites as lakeserve
 
 ENGINES = ("duckdb", "tinylamb", "clickhouse", "lakeserve")
@@ -501,7 +502,7 @@ def write_group(output, suite, scale, records, sizes=None, engines=ENGINES):
     return summary
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path, default=Path.home() / "evo-bench-12suites")
     parser.add_argument("--engines", nargs="+", choices=ENGINES, default=ENGINES)
@@ -515,7 +516,7 @@ def main():
     parser.add_argument("--timeout", type=float, default=300)
     parser.add_argument("--memory-mib", type=int, default=DEFAULT_MEMORY_MIB,
                         help="set engine memory budgets in MiB")
-    parser.add_argument("--scales", type=float, nargs="+", choices=lakeserve.ALL_SFS,
+    parser.add_argument("--scales", type=float, nargs="+", choices=workloads.ADBC_SCALES,
                         default=lakeserve.ALL_SFS)
     parser.add_argument("--suites", nargs="+", choices=SUITES, default=SUITES)
     parser.add_argument("--seed", type=int, default=analytics.build_parser().parse_args([]).seed)
@@ -526,6 +527,11 @@ def main():
     parser.add_argument("--clickbench-sf100", type=Path,
                         default=Path.home() / "tinylamb-bench/ch-server-100m")
     parser.add_argument("--bi-cache", type=Path, default=Path.home() / ".cache/tinylamb-cloud-bi")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     if args.threads < 1 or args.repeats < 1 or not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("threads, repeats and timeout must be positive")

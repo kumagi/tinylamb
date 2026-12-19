@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import cloud_bi_bench as cloud
+import prepare_adbc_fixtures as fixtures
 import run_12suites_adbc as runner
 import tpcds
 from reports.lakeserve import plot_12suites_adbc
@@ -13,6 +14,24 @@ from reports.lakeserve.run_lakeserve_12suites import adapt_sql_for_lakeserve
 
 
 class StrictAdbcTest(unittest.TestCase):
+    def test_large_scales_require_explicit_selection(self):
+        prepare = fixtures.build_parser()
+        measure = runner.build_parser()
+        load_args = ["data", "--loader", "loader"]
+        run_args = ["--output", "results", "--tinylamb-server", "server",
+                    "--tinylamb-adbc-library", "library"]
+        scales = ["--scales", "30", "100", "300"]
+
+        requested = prepare.parse_args(load_args + scales).scales
+        measured = measure.parse_args(run_args + scales).scales
+
+        self.assertEqual(requested, [30, 100, 300])
+        self.assertEqual(measured, requested)
+        self.assertEqual(prepare.parse_args(load_args).scales, [.1, .3, 1, 3, 10])
+        self.assertEqual(measure.parse_args(run_args).scales, [.1, .3, 1, 3, 10, 30, 100])
+        self.assertEqual(runner.group_path(Path("results"), "tpch", measured[-1]),
+                         Path("results/tpch-sf300.json"))
+
     def test_clickbench_regex_uses_postgres_literal_escaping_on_pgwire(self):
         tiny = r"SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/[\\s\\S]*$', '\\1') FROM hits"
 
