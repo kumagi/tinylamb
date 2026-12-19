@@ -65,6 +65,8 @@ INSERT、MERGE、CREATE TABLE AS SELECT などの入力に必要なスキーマ�
 
 [名前解決](../../query/sql_engine.cpp) で外側の参照を型付き引数に変換し、各呼び出しの参照列を必要列解析と結果キャッシュで共有する。内側の表、CTE、別名による遮蔽を考慮する。同一の呼び出し元で構造が等しい非揮発性の副問い合わせは出力命令を共有できる。実行中に列依存を SQL 文から推測しない。
 
+High IR で独立した HAVING の filter 命令は、集約出力を受け取る通常の Selection として残す。lowering で前段の種類と消費者数を調べて集約シンクへ移動しない。集約状態の内部レイアウトを述語の評価に使わない。
+
 #### Pipeline IR での呼び出しと反復
 
 [LowerCalls](../../executor/pipeline_lowering.cpp) は、各呼び出し先のステージ構成、依存関係、メモリ見積もり、バッチとバリアの LowControl を最初の入力行より前に確定する。文ハンドラ内で初めて入力スキーマが判明する場合は、そのスキーマで初めて入力を束縛するときに確定する。同じスコープで出力命令を共有する呼び出しは同じ PipelineGraph を参照する。未到達の CASE 分岐などでエラーを早く報告しないため、呼び出し先の診断をその辺に保持する。
@@ -78,6 +80,8 @@ PipelineIR %0 anchor=%7 stages=1 captures=0
 PipelineIR %0 step=%12 stages=2 captures=0 feedback=%0
 PipelineIR %3 call=%21 stages=2 captures=1
 ```
+
+[VisitCallBatches](../../executor/detail/pipeline/pipeline_ir.cpp) が呼び出しごとのフレームを束縛して、各バッチを次の pull まで貸し出す。式は選択を一度だけ物理位置に変換して値を所有し、空の結果でも出力スキーマから型を取得する。再帰の差分など関係全体の保持が必要な消費者は Relation の課金と退避を使い、最終バッチ後のエラーも伝播する。
 
 #### 呼び出しごとの状態
 
@@ -113,7 +117,9 @@ PipelineIR %3 call=%21 stages=2 captures=1
 
 [RowMapping](../../expression/selection_vector.hpp) は連続範囲とインデックス列を同じ方法で参照し、`kNullRowIndex` で外部結合の NULL 拡張スロットを表す。`ComposeRowMapping` は範囲・疎選択・重複・並べ替え・NULL 拡張を一度に合成する。JoinMatches の左右は入力ごとの論理行番号であり、入力選択との合成を一度だけ行う。辞書、定数、通常の列は UnifiedVectorFormat で参照でき、`ColumnVector::Generation()` と `UnifiedVectorFormat::IsValid()` により `Reset()` 後の借用参照を検出できる。圧縮ブロックの範囲を選ぶ際にも行の対応を使う。全コーデックの展開を省略できるわけではない。
 
-`OocQueryScope` は実体化とコピーの計測として `selection_compactions` / `compacted_rows` / `compacted_bytes`（`DataChunk::MaterializeSelection` の論理 payload バイト数）、`copied_bytes`（`AppendJoinedGather` 等でのコピー）、`row_conversions`（`DataChunk::RowAt` の変換行数）を集計し、EXPLAIN ANALYZE と Dump では未計測の項目をゼロ表示しない。全 10 種のパイプラインシンク（`OocSortSink`、`OocDistinctSink`、`OocGroupAggSink`、`OocSemiProbeIntakeSink`、`OocHashBuildSink`、`OocTransferFilterBuildSink`、`OocWindowSink`、`OocSetOpInputSink`、`OocCrossJoinBuildSink`、`OocSharedCteSink`）は選択付き入力を受け入れる。
+`OocQueryScope` は実体化とコピーの計測として `selection_compactions` / `compacted_rows` / `compacted_bytes`（`DataChunk::MaterializeSelection` の出力バッファの使用バイト数）、`copied_bytes`（バッチの Gather、結合 Gather、Slice で増えた出力バッファの使用バイト数）、`row_conversions`（`DataChunk::RowAt` の変換行数）を集計し、EXPLAIN ANALYZE と Dump では未計測の項目をゼロ表示しない。コピーのうち行対応を解決して書き込んだ分が `materialized_bytes`、そのうち選択を詰めた分が `compacted_bytes` で、これらの数値は加算しない。列の値・文字列スライス・辞書コード・NULL ビットマップと行位置が対象で、共用する辞書本体、文字列の参照先、未使用の予約容量は含めない。`decoded_bytes` は TLCS のブロック列のデコードで生成した数値、辞書コード、文字列本体、終端オフセット、NULL 配列の使用バイト数。選択行だけをデコードした場合も生成したバッファを数える。キャッシュヒット、圧縮入力の読み込み量、単一行取得の Value は含めない。各値は対象ステートメントとその子フレームで累積する。
+
+全 10 種のパイプラインシンク（`OocSortSink`、`OocDistinctSink`、`OocGroupAggSink`、`OocSemiProbeIntakeSink`、`OocHashBuildSink`、`OocTransferFilterBuildSink`、`OocWindowSink`、`OocSetOpInputSink`、`OocCrossJoinBuildSink`、`OocSharedCteSink`）は選択付き入力を受け入れる。
 
 [LowerBatch](../../executor/detail/pipeline/pipeline_ir.cpp) は通常のステージと結合の probe などの内部の演算列を共通の規則で変換する。各命令が選択行を直接扱えるときは、選択した行番号と列バッファを次へ渡す。連続した入力が必要な命令の直前で選択行を詰める。集約は入力選択と自身のフィルタを合成し、列へのアクセスには物理行番号、RowAt には論理行番号を使う。選択外の行で式を評価しないよう、選択に対応しない計算は行評価に戻す。
 
@@ -153,6 +159,10 @@ PartitionState は常駐、分割済み、再読み込み中の三状態を持�
 
 [RunStageTasks](../../executor/detail/pipeline/pipeline_ir.cpp) はブロッキングステージの実行を論理ワーカー単位で管理する。32 バッチを上限にキューへ戻し、ワーカー番号、演算子、入力位置を引き継ぐ。同じスロットを同時に実行しない。直列入力のメモリ不足時は回収後に未完了の pull を一度だけ再試行する。確定済みの Consume を再実行しない。Combine と Finalize は全タスクの終了後に実行する。ルートのストリームは呼び出し側が NextBatch で再開する。同期 I/O の途中でスレッドを解放する機能は含まない。
 
+[RunParallelTasks](../../common/parallel_work.cpp) ではヘルパーは処理終了後すぐプールに戻る。参加スレッドのうち完了条件を待つ呼び出し元の待機時間を `barrier_wait_ns` として各クエリスコープに一度加算する。タスク処理、未取得タスクの回収、すでに完了している場合は含めない。
+
+[Grace ハッシュ結合](../../executor/detail/pipeline/ooc_hash_join_sink.cpp) はビルド側の確定とプローブ側の全入力消費、書き込み完了後に区画を公開する。ハイブリッド結合の常駐区画は単一の読み手が入力の振り分けと未一致行の出力を終えてから、退避した兄弟区画を公開する。各論理ワーカーは未処理の区画対、再分割した子、読み出しカーソル、付与メモリのキャッシュを所有する。再分割の両側を確定するまで親を破棄しない。`spill_repartition_bytes` は再分割で確定したセグメントの書き込みバイト数を両側で数える。入力に相関する残余述語、安全に共有できない処理、区画数や付与メモリの不足では直列処理を維持する。
+
 ## Low IR
 
 [LowControl](../../expression/control_ir.hpp) の各ブロックには実行時関数、オペランド、分岐先がある。関数の戻り値が正なら次へ、ゼロなら分岐先へ進み、負なら実行を打ち切る。バッチの取得、各命令、出力、次のバッチへのループをこの形式に変換する。ブロッキングステージには初期化、ワーカーの実行、結合、確定、公開を制御するブロックがある。演算子の組み合わせ別の融合クラスは作らない。
@@ -174,3 +184,5 @@ PartitionState は常駐、分割済み、再読み込み中の三状態を持�
 - [HighProgram::EliminateRedundantFilters](../../executor/detail/high_program.cpp) は `AnalyzeLiveness()` の前に前方データフローで支配的な述語集合を追跡し、上流の `kScan` / `kFilter` / `kJoin` で既に保証された重複述語を除去する（パラメータスロットを含む述語や非決定的な式は対象外）。
 - [PlanBase::DependsOnClusteredOrder](../../plan/plan.hpp) は、実測クラスタ順序に依存するプラン（根の `OrderIsMeasured()`、クラスタ走査への `LIMIT` 畳み込み、`MergeJoin` / `IncrementalSort` / `Limit` / `Window` / `Distinct` による実測順序の消費）およびスナップショット証明（`DependsOnSnapshotProof()`）を判定する。これらに該当するプランはキャッシュしない。
 - [CompiledPlan](../../query/plan_cache.hpp) は単一表のスロット化 SELECT に加え、複数表・派生表 SELECT および集約 SELECT（`CompiledPlan::Kind::kGroupedSelect`）をスレッドローカルに完全一致リテラル（`parameter_slots` 空）でキャッシュする。カタログ清浄性（`IsCatalogClean`）、`SchemaEpoch()`、`IsCurrentIncarnation()`、`opt_bits`、メモリ設定、`inherited_shared_ctes_.empty()`、`lifted_ctes_` 空、および `TimedSelectReuse` による劣化退避をすべて維持し、再実行時は常に新しいトランザクションのスナップショット上でパイプラインを生成する。
+- [FullScanIterator](../../table/full_scan_iterator.cpp) の初期化（`InitScan`）は `typed_batches_only` 時を含めページ共有ラッチ（`PageRef`）を戻す前に必ず解放する。`PageRef` のスレッドローカル共有ラッチ表はスレッド固有であり、別ワーカーが初回バッチを読む際にラッチを解放して元スレッドでリーク・自己デッドロックすることを防ぐ。
+- [HighOp::kLateMaterializationJoin](../../executor/pipeline_lowering.cpp) はトランザクション内で索引が陳腐化（`IndexKeysMayBeStale`）した場合、等値キーを右射影へ対応付けられる限り交差結合ではなく標準の `OocHashJoin`（`OocHashBuildSink` + `OocAdaptiveHashProbeSource`）へフォールバックする。また [implementation_rules.cpp](../../plan/implementation_rules.cpp) の `LateMaterializationAlternative` と `AddIndexJoinAlts` は、統計未収集（`rst->Rows() == 0`）の非一意索引を点検索と仮定せず、候補ファンアウトと残余・内側フィルタを `kIndexHeapFetchCost` で見積もる。

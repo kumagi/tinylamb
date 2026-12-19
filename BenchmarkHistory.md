@@ -15,14 +15,15 @@ Measured via `benchmark/comparison/tpch.py` on TPC-H SF=1 (native compacted TLCS
 | Revision / Milestone | TinyLamb Total (ms) | DuckDB 1.5.5 Total (ms) | Total Ratio | Geomean | Drop-best-1 | Median | p90 | Wins |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Baseline (`65e52662`, pre-Phase 5.2) | 2,235.46 | 399.20 | 5.600× | 3.007× | — | — | — | 0/22 |
-| Final (`b339f19d`, Phases 5–9 complete) | **345.02** | 361.40 | **0.955× (-16.38 ms)** | **1.164×** | **1.259×** | **1.207×** | **2.030×** | **4/22** |
+| Phases 5–9 (`b339f19d`) | 345.02 | 361.40 | 0.955× (-16.38 ms) | 1.164× | 1.259× | 1.207× | 2.030× | 4/22 |
+| Final (`OOC-2..5` + `HAVING` fusion removal + parallel Grace) | **342.89** | 355.68 | **0.964× (-12.79 ms)** | **1.158×** | **1.250×** | **1.227×** | **1.963×** | **4/22** |
 
-### Scaling (1T → 8T, `b339f19d`)
+### Scaling (1T → 8T, Final)
 
 | Engine | 1T Total (ms) | 8T Total (ms) | 1T → 8T Speedup |
 |---|---:|---:|---:|
-| TinyLamb (`b339f19d`) | 2,533.51 | **345.02** | **7.34×** (7.24× at `69b453de`) |
-| DuckDB 1.5.5 | 2,237.47 | 361.40 | 6.19× |
+| TinyLamb (Final) | **2,138.22** | **342.89** | **6.24×** (7.34× at `b339f19d`) |
+| DuckDB 1.5.5 | 1,602.07 | 355.68 | 4.50× |
 
 ### Key Canonical Improvements Contributing to the 6.48× Speedup
 - **High IR & Optimizer (Phases 5, 9)**: `HighProgram::EliminateRedundantFilters()` forward-dataflow pass; `FilterTransparentChild` through `GroupBy`/`Distinct` with shared-CTE RPT barrier and selectivity guard; inner-join residual predicate lifting to vectorized `FilterOp`; exact-literal plan caching for multi-relation/derived-plan and grouped (`kGroupedSelect`) queries guarded by `PlanBase::DependsOnClusteredOrder()`.
