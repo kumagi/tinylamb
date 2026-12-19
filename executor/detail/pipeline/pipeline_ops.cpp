@@ -3795,11 +3795,23 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
   const auto& code = stage.program.code;
   ColumnVector col(code.back().type, input.Size());
   std::vector<Value> values(code.size());
+  // Verified postorder puts the entire right subtree between the left
+  // result and its logical parent. Zero cannot be a parent instruction.
+  std::vector<uint32_t> logical_parent;
+  if (stage.program.HasShortCircuit()) {
+    logical_parent.resize(code.size());
+    for (size_t id = 0; id < code.size(); ++id) {
+      const auto& inst = code[id];
+      if (inst.kind == LambScalar::Kind::kBinary &&
+          LambScalar::IsLogical(inst.op))
+        logical_parent[inst.lhs] = static_cast<uint32_t>(id);
+    }
+  }
   for (size_t lane = 0; lane < input.Size(); ++lane) {
     if (lane % kDefaultVectorSize == 0)
       RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-    size_t id = 0;
-    for (const auto& inst : code) {
+    for (size_t id = 0; id < code.size(); ++id) {
+      const auto& inst = code[id];
       using enum LambScalar::Kind;
       switch (inst.kind) {
         case kInput:
@@ -3819,7 +3831,16 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
           break;
         }
       }
-      ++id;
+      // A skipped parent can itself be a left operand. NULL always needs
+      // the right subtree and the ordinary three-valued binary operation.
+      while (!logical_parent.empty() && logical_parent[id]) {
+        const auto parent = logical_parent[id];
+        const auto op = code[parent].op;
+        ASSIGN_OR_RETURN(bool, active, NeedsBooleanRight(op, values[id]));
+        if (active) break;
+        values[parent] = Value(op == BinaryOperation::kOr);
+        id = parent;
+      }
     }
     col.Append(values.back());
   }

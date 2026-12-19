@@ -27,6 +27,17 @@ struct LambScalar {
     ValueType type{ValueType::kInt64};
     bool operator==(const Inst&) const = default;
   };
+  [[nodiscard]] static bool IsLogical(BinaryOperation op) noexcept {
+    return op == BinaryOperation::kAnd || op == BinaryOperation::kOr;
+  }
+  [[nodiscard]] static bool Predicate(const Inst& inst) noexcept {
+    return inst.kind == Kind::kBinary &&
+           (IsComparison(inst.op) || IsLogical(inst.op));
+  }
+  [[nodiscard]] bool HasShortCircuit() const noexcept {
+    return !code.empty() && code.back().kind == Kind::kBinary &&
+           IsLogical(code.back().op);
+  }
   std::vector<Inst> code;
   bool operator==(const LambScalar&) const = default;
   [[nodiscard]] static std::optional<ValueType> BinaryResult(
@@ -34,6 +45,10 @@ struct LambScalar {
     using enum ValueType;
     if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))
       return {};
+    if (IsLogical(op)) {
+      if (lhs != kInt64 || rhs != kInt64) return {};
+      return kInt64;
+    }
     if (IsComparison(op)) return kInt64;
     if (op == BinaryOperation::kDivide) return kDouble;
     if (op != BinaryOperation::kAdd && op != BinaryOperation::kSubtract &&
@@ -42,12 +57,18 @@ struct LambScalar {
     return lhs == kDouble || rhs == kDouble ? kDouble : kInt64;
   }
   [[nodiscard]] bool IsPredicate() const noexcept {
-    return !code.empty() && code.back().kind == Kind::kBinary &&
-           IsComparison(code.back().op);
+    return !code.empty() && Predicate(code.back());
   }
   [[nodiscard]] bool Valid() const noexcept {
     uint32_t inputs = 0, literals = 0, id = 0;
     if (code.empty() || code.size() > UINT32_MAX) return false;
+    // A short circuit skips a whole right subtree. Require contiguous
+    // postorder for these trees only. Numeric DAGs may still share operands.
+    const bool tree = HasShortCircuit();
+    auto first = [&](uint32_t node) {
+      while (code[node].kind == Kind::kBinary) node = code[node].lhs;
+      return node;
+    };
     for (const auto& inst : code) {
       switch (inst.kind) {
         case Kind::kInput:
@@ -60,7 +81,11 @@ struct LambScalar {
           break;
         case Kind::kBinary:
           if (inst.lhs >= id || inst.rhs >= id ||
-              (id + 1 != code.size() && IsComparison(inst.op)) ||
+              (!tree && id + 1 != code.size() && Predicate(inst)) ||
+              Predicate(code[inst.lhs]) != IsLogical(inst.op) ||
+              Predicate(code[inst.rhs]) != IsLogical(inst.op) ||
+              (tree &&
+               (inst.rhs != id - 1 || first(inst.rhs) != inst.lhs + 1)) ||
               BinaryResult(inst.op, code[inst.lhs].type, code[inst.rhs].type) !=
                   inst.type)
             return false;
@@ -70,7 +95,8 @@ struct LambScalar {
       }
       ++id;
     }
-    return inputs != 0 && code.back().kind == Kind::kBinary;
+    return inputs != 0 && code.back().kind == Kind::kBinary &&
+           (!tree || first(id - 1) == 0);
   }
 };
 static_assert(sizeof(LambScalar::Inst) <= 16);

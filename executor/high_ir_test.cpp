@@ -421,6 +421,175 @@ TEST(HighProgramTest, TypedScalarStageBindsMixedInputsBeforeFusion) {
   EXPECT_TRUE(out.Empty());
 }
 
+TEST(HighProgramTest, NestedLogicalStagesShortCircuitInSelectionOrder) {
+  using enum BinaryOperation;
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("d", ValueType::kInt64)});
+  auto positive = [](Expression expr) {
+    return BinaryExpressionExp(expr, kGreaterThan, ConstantValueExp(Value(0)));
+  };
+  const auto quotient = BinaryExpressionExp(ConstantValueExp(Value(12)),
+                                            kDivide, ColumnValueExp("t.d"));
+  for (const auto outer : {kAnd, kOr}) {
+    SCOPED_TRACE(outer == kAnd ? "AND/OR" : "OR/AND");
+    const auto inner = outer == kAnd ? kOr : kAnd;
+    const auto predicate =
+        BinaryExpressionExp(positive(ColumnValueExp("t.a")), outer,
+                            BinaryExpressionExp(positive(ColumnValueExp("t.b")),
+                                                inner, positive(quotient)));
+    std::vector<int64_t> literals;
+    auto filter = LambFilterStage::Match(predicate, schema, &literals);
+    ASSERT_TRUE(filter);
+    const auto& program = filter->predicate->program;
+    ASSERT_TRUE(program.Valid());
+    ASSERT_TRUE(program.IsPredicate());
+    ASSERT_EQ(program.code.size(), 13U);
+    EXPECT_EQ(program.code[11],
+              (LambScalar::Inst{LambScalar::Kind::kBinary, 5, 10, inner,
+                                ValueType::kInt64}));
+    EXPECT_EQ(program.code[12],
+              (LambScalar::Inst{LambScalar::Kind::kBinary, 2, 11, outer,
+                                ValueType::kInt64}));
+    auto invalid = program;
+    invalid.code[11].op = kAdd;
+    EXPECT_FALSE(invalid.Valid());
+    invalid = program;
+    invalid.code[5].op = kAdd;
+    EXPECT_FALSE(invalid.Valid());
+
+    DataChunk input(schema);
+    std::vector<uint32_t> safe, errors;
+    const std::array<Value, 3> truth{Value(), Value(0), Value(1)};
+    for (const auto& a : truth)
+      for (const auto& b : truth)
+        for (const auto& d : {Value(), Value(0), Value(-1), Value(1)}) {
+          Row row({a, b, d});
+          auto result = predicate->TryEvaluate(row, schema);
+          (result.GetStatus().ok() ? safe : errors).push_back(input.Size());
+          input.Append(row);
+        }
+    // A NULL left operand still needs the right side. Only the two
+    // decisive truth values (outer or inner) can skip division by zero.
+    ASSERT_EQ(errors.size(), 4U);
+    std::ranges::reverse(safe);
+    safe.push_back(safe.front());
+    input.SetSelection(safe);
+    std::vector<Value> expected;
+    std::vector<uint32_t> passed;
+    for (size_t i = 0; i < input.Size(); ++i) {
+      ASSIGN_OR_ASSERT_FAIL(Value, flag,
+                            predicate->TryEvaluate(input.RowAt(i), schema));
+      expected.push_back(flag);
+      if (!flag.IsNull() && flag.Truthy()) passed.push_back(safe[i]);
+    }
+
+    LambProjectionStage::Bound bound{*filter->predicate, literals, {}};
+    for (bool jit : {false, true}) {
+      if (jit) {
+        if (!JitInt64Kernels::Available()) break;
+        bound.kernel = JitInt64Kernels::CompileStage(program);
+        ASSERT_TRUE(bound.kernel);
+      }
+      bool attempted = false;
+      input.SetSelection(safe);
+      ASSIGN_OR_ASSERT_FAIL(ColumnVector, flags,
+                            bound.Evaluate(input, schema, &attempted));
+      EXPECT_EQ(attempted, jit);
+      for (size_t i = 0; i < expected.size(); ++i) {
+        if (expected[i].IsNull())
+          EXPECT_TRUE(flags.ValueAt(i).IsNull()) << i;
+        else
+          EXPECT_EQ(flags.ValueAt(i), expected[i]) << i;
+      }
+      for (auto bad : errors) {
+        input.SetSelection(
+            std::array<uint32_t, 3>{safe.front(), bad, safe.back()});
+        const auto ast = predicate->TryEvaluate(input.RowAt(1), schema);
+        EXPECT_EQ(
+            bound.Evaluate(input, schema, &attempted).GetStatus().GetCode(),
+            ast.GetStatus().GetCode());
+        EXPECT_EQ(attempted, jit);
+      }
+    }
+
+    if (!BytecodeEnabled() || !JitInt64Kernels::Available() ||
+        JitDefaultThresholdRows() > 1000000)
+      continue;
+    const auto increment = BinaryExpressionExp(ColumnValueExp("t.d"), kAdd,
+                                               ConstantValueExp(Value(1)));
+    const auto item = LambProjectionStage::Match(0, increment, schema);
+    ASSERT_TRUE(item);
+    auto project = std::make_shared<LambProjectionStage>();
+    project->filter_origin = LambOrigin{3, 7};
+    project->items.push_back(*item);
+    ProjectOp map({{"v", increment}}, schema, {}, project);
+    FilterOp select(predicate, schema, filter,
+                    FilterOp::Estimate{*project->filter_origin, 36, 12});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    bool exhausted = false, handled = false;
+    DataChunk output;
+    input.SetSelection(safe);
+    for (size_t i = 0; i < JitDefaultThresholdRows(); i += safe.size())
+      ASSERT_SUCCESS(select.Process(&ctx, input, &output, &exhausted));
+    ASSIGN_OR_ASSERT_FAIL(bool, fused,
+                          select.TrySelectProject(&ctx, input, map, &output));
+    ASSERT_TRUE(fused);
+    ASSERT_EQ(output.Size(), passed.size());
+    ASSERT_SUCCESS(
+        select.ProcessInPlaceSelection(&ctx, &input, &exhausted, &handled));
+    ASSERT_TRUE(handled);
+    EXPECT_GT(select.DirectJitBatches(), 0U);
+    ASSERT_EQ(input.Size(), passed.size());
+    for (size_t i = 0; i < passed.size(); ++i) {
+      EXPECT_EQ(input.MapRowIndex(i), passed[i]);
+      ASSIGN_OR_ASSERT_FAIL(Value, value,
+                            increment->TryEvaluate(input.RowAt(i), schema));
+      if (value.IsNull())
+        EXPECT_TRUE(output.RowAt(i)[0].IsNull());
+      else
+        EXPECT_EQ(output.RowAt(i)[0], value);
+    }
+  }
+}
+
+TEST(HighProgramTest, SkippedLogicalParentCanShortCircuitItsParent) {
+  using enum BinaryOperation;
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  auto positive = [](Expression expr) {
+    return BinaryExpressionExp(expr, kGreaterThan, ConstantValueExp(Value(0)));
+  };
+  auto a = ColumnValueExp("t.a");
+  auto division =
+      positive(BinaryExpressionExp(ConstantValueExp(Value(1)), kDivide, a));
+  auto predicate = BinaryExpressionExp(
+      BinaryExpressionExp(positive(a), kAnd, division), kAnd, division);
+  LambProjectionStage::Bound bound{};
+  ASSIGN_OR_ASSERT_FAIL(Value, zero,
+                        predicate->TryEvaluate(Row({Value(0)}), schema));
+  auto stage = LambFilterStage::Match(predicate, schema, &bound.literals);
+  ASSERT_TRUE(stage);
+  bound.stage = *stage->predicate;
+  DataChunk input(schema);
+  input.Append(Row({Value(1)}));
+  input.Append(Row({Value(0)}));
+
+  for (bool jit : {false, true}) {
+    if (jit) {
+      if (!JitInt64Kernels::Available()) break;
+      bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
+      ASSERT_TRUE(bound.kernel);
+    }
+    bool attempted = false;
+    ASSIGN_OR_ASSERT_FAIL(ColumnVector, flags,
+                          bound.Evaluate(input, schema, &attempted));
+
+    EXPECT_EQ(attempted, jit);
+    EXPECT_TRUE(flags.ValueAt(0).Truthy());
+    EXPECT_EQ(flags.ValueAt(1), zero);
+  }
+}
+
 TEST(HighProgramTest, SelectionEvaluatesBothScalarOperandsInLogicalOrder) {
   if (!BytecodeEnabled() || JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
   const Schema schema(

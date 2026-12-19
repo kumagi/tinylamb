@@ -35,9 +35,9 @@ static bool StageNumber(ValueType type) {
 std::optional<LambFilterStage> LambFilterStage::Match(
     const Expression& predicate, const Schema& input,
     std::vector<int64_t>* literals) {
-  if (!predicate || predicate->Type() != TypeTag::kBinaryExp ||
-      !IsComparison(predicate->AsBinaryExpression().Op()))
-    return {};
+  if (!predicate || predicate->Type() != TypeTag::kBinaryExp) return {};
+  const auto op = predicate->AsBinaryExpression().Op();
+  if (!IsComparison(op) && !LambScalar::IsLogical(op)) return {};
   auto item = LambProjectionStage::Match(0, predicate, input, literals);
   if (!item) return {};
   return LambFilterStage{

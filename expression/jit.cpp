@@ -1869,11 +1869,20 @@ void CodegenBuilder::EmitStage(const LambScalar* projection,
   auto evaluate =
       [&](const LambScalar& program, Val* inputs, Val* literals,
           Val* physical) {
-        vector<SsaLane> values;
+        struct Checked {
+          SsaLane value;
+          Val* failed;
+        };
+        // Numeric DAGs can contain unused checked instructions. They run
+        // eagerly in the interpreter, including their error checks.
+        Val* eager_error = BFalse(u);
+        const bool masked = program.HasShortCircuit();
+        vector<Checked> values;
         values.reserve(program.code.size());
-        Val* error = BFalse(u);
         for (const auto& inst : program.code) {
           using enum LambScalar::Kind;
+          SsaLane value;
+          Val* failed = BFalse(u);
           switch (inst.kind) {
             case kInput: {
               using Input = LambScalar::Input;
@@ -1885,33 +1894,46 @@ void CodegenBuilder::EmitStage(const LambScalar* projection,
               auto* missing = u.IfElse(
                   u.b.CreateIsNull(bitmap), "nulls", [&] { return BFalse(u); },
                   [&] { return IsNull(bitmap, physical); });
-              values.emplace_back(u.LoadAt(u.i64, data, physical), missing,
-                                  inst.type == ValueType::kDouble);
+              value = {u.LoadAt(u.i64, data, physical), missing,
+                       inst.type == ValueType::kDouble};
               break;
             }
             case kLiteral:
-              values.emplace_back(u.LoadAt(u.i64, literals, u.I64(inst.lhs)),
-                                  BFalse(u), inst.type == ValueType::kDouble);
+              value = {u.LoadAt(u.i64, literals, u.I64(inst.lhs)), BFalse(u),
+                       inst.type == ValueType::kDouble};
               break;
             case kBinary: {
-              Val* failed = BFalse(u);
-              const auto& lhs = values[inst.lhs];
-              const auto& rhs = values[inst.rhs];
-              values.push_back(
-                  inst.type == ValueType::kDouble || lhs.is_double ||
-                          rhs.is_double
-                      ? EmitBinaryDoubleSsa(u, inst.op, lhs, rhs, &failed)
-                      : EmitBinarySsa(u, inst.op, lhs, rhs, true, &failed));
-              // A NULL parent must not erase an overflow in a live child.
-              error = u.Or(error, failed);
+              const auto& lhs = values[inst.lhs].value;
+              const auto& rhs = values[inst.rhs].value;
+              const bool floating = inst.type == ValueType::kDouble ||
+                                    lhs.is_double || rhs.is_double;
+              value = floating
+                          ? EmitBinaryDoubleSsa(u, inst.op, lhs, rhs, &failed)
+                          : EmitBinarySsa(u, inst.op, lhs, rhs, true, &failed);
+              if (!masked) {
+                eager_error = u.Or(eager_error, failed);
+                break;
+              }
+              auto* right_error = values[inst.rhs].failed;
+              if (LambScalar::IsLogical(inst.op)) {
+                // NeedsBooleanRight: NULL on the left still evaluates the
+                // right subtree. Suppress errors only on short-circuited lanes.
+                auto* active =
+                    u.Or(lhs.is_null, inst.op == BO::kAnd
+                                          ? u.Ne(lhs.bits, u.I64(0))
+                                          : u.Eq(lhs.bits, u.I64(0)));
+                right_error = u.And(active, right_error);
+              }
+              failed = u.Or(failed, u.Or(values[inst.lhs].failed, right_error));
               break;
             }
           }
+          values.push_back({value, failed});
         }
         auto* valid = u.BB(fn, "valid");
-        CBr(u, error, overflow, valid);
+        CBr(u, masked ? values.back().failed : eager_error, overflow, valid);
         SetIP(u, valid);
-        return values.back();
+        return values.back().value;
       };
   SplitPointer(fn, fn->getArg(2), [&](Val* rows) {
     auto body = [&](Val* lane, const auto& cursor) -> vector<Val*> {

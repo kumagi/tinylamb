@@ -56,6 +56,181 @@ static LambScalar PredicateStage(BinaryOperation op) {
   return {{{kInput, 0}, {kLiteral, 0}, {kBinary, 0, 1, op}}};
 }
 
+TEST(JitTest, LogicalStagesMatchThreeValuedTruthTablesAndSelectionOrder) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  const int64_t x[] = {0, 0, 0, 1, 1, 1, 1, 1, 1};
+  const int64_t y[] = {0, 1, 1, 0, 1, 1, 0, 1, 1};
+  const uint64_t null_x = 0b111000000, null_y = 0b100100100;
+  const LambScalar::Input inputs[] = {{x, &null_x}, {y, &null_y}};
+  const int64_t literals[] = {0, 0};
+  const uint32_t order[] = {8, 2, 4, 3, 7, 6, 5, 1, 0, 4};
+  constexpr auto count = std::size(order);
+  int64_t values[count]{};
+  uint8_t missing[count]{};
+  uint32_t rows[count]{};
+  for (auto op : {Op::kAnd, Op::kOr}) {
+    LambScalar predicate{{{kInput, 0},
+                          {kLiteral, 0},
+                          {kBinary, 0, 1, Op::kGreaterThan},
+                          {kInput, 1},
+                          {kLiteral, 1},
+                          {kBinary, 3, 4, Op::kGreaterThan},
+                          {kBinary, 2, 5, op}}};
+    auto project = JitInt64Kernels::CompileStage(predicate);
+    auto select = JitInt64Kernels::CompileSelection(predicate);
+    ASSERT_TRUE(project);
+    ASSERT_TRUE(select);
+
+    ASSERT_EQ(
+        project->RunStage(inputs, literals, order, count, values, missing),
+        count);
+    std::vector<uint32_t> expected;
+    for (uint32_t lane = 0; lane < count; ++lane) {
+      const auto physical = order[lane];
+      auto result =
+          TryEvaluateBinary(op, physical >= 6 ? Value() : Value(x[physical]),
+                            physical % 3 == 2 ? Value() : Value(y[physical]));
+      ASSERT_TRUE(result.HasValue());
+      ASSERT_EQ(missing[lane], result.Value().IsNull());
+      if (missing[lane]) continue;
+      EXPECT_EQ(values[lane], result.Value().Truthy());
+      if (result.Value().Truthy()) expected.push_back(lane);
+    }
+    ASSERT_EQ(select->RunSelection(inputs, literals, order, count, rows),
+              expected.size());
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), rows));
+  }
+}
+
+TEST(JitTest, LogicalStageMasksOnlyInactiveRightSubtreeErrors) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64),
+            Column("z", ValueType::kInt64)});
+  auto positive = [](Expression expr) {
+    return BinaryExpressionExp(std::move(expr), Op::kGreaterThan,
+                               ConstantValueExp(Value(0)));
+  };
+  const int64_t x[] = {0, 0, 0, 1, 1, 1, 0, 0, 0};
+  const int64_t y[] = {0, 1, 0, 0, 1, 0, 0, 1, 0};
+  const int64_t z[] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+  const uint64_t null_x = 0b111000000, null_y = 0b100100100;
+  const LambScalar::Input inputs[] = {{x, &null_x}, {y, &null_y}, {z, nullptr}};
+  const int64_t literals[] = {0, 0, 1, 0}, affine[] = {1, 0};
+  for (auto outer : {Op::kAnd, Op::kOr}) {
+    const auto inner = outer == Op::kAnd ? Op::kOr : Op::kAnd;
+    // x > 0 AND (y > 0 OR 1 / z > 0), and its OR/AND counterpart.
+    const auto ast = BinaryExpressionExp(
+        positive(ColumnValueExp("x")), outer,
+        BinaryExpressionExp(
+            positive(ColumnValueExp("y")), inner,
+            positive(BinaryExpressionExp(ConstantValueExp(Value(1)),
+                                         Op::kDivide, ColumnValueExp("z")))));
+    LambScalar predicate{{{kInput, 0},
+                          {kLiteral, 0},
+                          {kBinary, 0, 1, Op::kGreaterThan},
+                          {kInput, 1},
+                          {kLiteral, 1},
+                          {kBinary, 3, 4, Op::kGreaterThan},
+                          {kLiteral, 2},
+                          {kInput, 2},
+                          {kBinary, 6, 7, Op::kDivide, ValueType::kDouble},
+                          {kLiteral, 3},
+                          {kBinary, 8, 9, Op::kGreaterThan},
+                          {kBinary, 5, 10, inner},
+                          {kBinary, 2, 11, outer}}};
+    auto project = JitInt64Kernels::CompileStage(predicate);
+    auto select = JitInt64Kernels::CompileSelection(predicate);
+    auto fused = JitInt64Kernels::CompileStage(AffineStage(), &predicate);
+    ASSERT_TRUE(project);
+    ASSERT_TRUE(select);
+    ASSERT_TRUE(fused);
+
+    for (uint32_t i = 0; i < std::size(x); ++i) {
+      SCOPED_TRACE(i);
+      int64_t out = 0;
+      uint8_t missing = 99;
+      uint32_t row = 99;
+      const auto result = ast->TryEvaluate(
+          Row({i >= 6 ? Value() : Value(x[i]),
+               i % 3 == 2 ? Value() : Value(y[i]), Value(z[i])}),
+          schema);
+      const auto n = project->RunStage(inputs, literals, &i, 1, &out, &missing);
+
+      ASSERT_EQ(n, result.HasValue() ? 1U : UINT64_MAX);
+      if (result.HasValue()) {
+        ASSERT_EQ(missing, result.Value().IsNull());
+        if (!missing) {
+          EXPECT_EQ(out, result.Value().Truthy());
+        }
+      }
+      const auto expected =
+          result.HasValue()
+              ? uint64_t{!result.Value().IsNull() && result.Value().Truthy()}
+              : UINT64_MAX;
+      EXPECT_EQ(select->RunSelection(inputs, literals, &i, 1, &row), expected);
+      EXPECT_EQ(fused->RunStage(inputs, affine, &i, 1, &out, &missing, inputs,
+                                literals, &row),
+                expected);
+    }
+  }
+}
+
+TEST(JitTest, LogicalStageNeverMasksAnOverflowInTheLeftOperand) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  const int64_t max = INT64_MAX;
+  const LambScalar::Input inputs[] = {{&max, nullptr}, {&max, nullptr}};
+  for (auto op : {Op::kAnd, Op::kOr}) {
+    const int64_t literals[] = {1, 0, op == Op::kAnd ? INT64_MAX : 0};
+    LambScalar test{{{kInput, 0},
+                     {kLiteral, 0},
+                     {kBinary, 0, 1, Op::kAdd},
+                     {kLiteral, 1},
+                     {kBinary, 2, 3, Op::kGreaterThan},
+                     {kInput, 1},
+                     {kLiteral, 2},
+                     {kBinary, 5, 6, Op::kGreaterThan},
+                     {kBinary, 4, 7, op}}};
+    auto kernel = JitInt64Kernels::CompileSelection(test);
+    ASSERT_TRUE(kernel);
+    uint32_t row = 0;
+
+    EXPECT_EQ(kernel->RunSelection(inputs, literals, nullptr, 1, &row),
+              UINT64_MAX);
+  }
+}
+
+TEST(JitTest, LogicalStageRequiresIndependentContiguousOperands) {
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  LambScalar program{{{kInput, 0},
+                      {kLiteral, 0},
+                      {kBinary, 0, 1, Op::kEquals},
+                      {kInput, 1},
+                      {kLiteral, 1},
+                      {kBinary, 3, 4, Op::kLessThan},
+                      {kBinary, 2, 5, Op::kOr}}};
+  ASSERT_TRUE(program.Valid());
+  ASSERT_TRUE(program.HasShortCircuit());
+
+  for (auto bad : {0U, 1U, 2U, 4U}) {
+    auto shared = program;
+    shared.code[5].lhs = bad;
+    EXPECT_FALSE(shared.Valid());
+  }
+  program.code.back().rhs = 2;
+  EXPECT_FALSE(program.Valid());
+  program.code.back().rhs = 5;
+  program.code[5].op = Op::kMultiply;
+  EXPECT_FALSE(program.Valid());
+}
+
 TEST(JitTest, NumericStageTypesAndMixedComparisonsMatchAst) {
   using enum LambScalar::Kind;
   using enum ValueType;
@@ -387,6 +562,25 @@ TEST(JitTest, ScalarStagePreservesChildErrorsAndValidatesOperands) {
   EXPECT_EQ(nulls[0], 0);
   EXPECT_EQ(nulls[1], 1);
   EXPECT_EQ(nulls[2], 1);
+}
+
+TEST(JitTest, ScalarDagRetainsErrorsFromUnusedInstructions) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  const LambScalar program{{{kInput, 0},
+                            {kLiteral, 0},
+                            {kBinary, 0, 1, Op::kAdd},
+                            {kBinary, 0, 1, Op::kSubtract}}};
+  auto kernel = JitInt64Kernels::CompileStage(program);
+  ASSERT_TRUE(kernel);
+  const int64_t x = INT64_MAX, one = 1;
+  const LambScalar::Input input{&x, nullptr};
+  int64_t out = 0;
+  uint8_t missing = 0;
+
+  EXPECT_EQ(kernel->RunStage(&input, &one, nullptr, 1, &out, &missing),
+            UINT64_MAX);
 }
 
 TEST(JitTest, ScalarStageCacheSeparatesOperandsAndOpcodes) {
