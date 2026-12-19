@@ -1787,17 +1787,34 @@ Status DrainUnmatchedBuildChunk(const PipelineContext* ctx,
                                 const std::vector<uint8_t>& matched,
                                 size_t* cursor, DataChunk* out,
                                 size_t max_rows) {
-  const size_t null_w = ProbeSchema(spec).ColumnCount();
   const size_t n = build_chunk.Size();
+  const size_t cap = max_rows > out->Size() ? (max_rows - out->Size()) : 0;
+  if (cap == 0 || *cursor >= n) {
+    return Status::kSuccess;
+  }
+  std::vector<uint32_t> unmatched_idx;
+  unmatched_idx.reserve(std::min(cap, n - *cursor));
   size_t iter = 0;
-  while (out->Size() < max_rows && *cursor < n) {
+  while (unmatched_idx.size() < cap && *cursor < n) {
     RETURN_IF_FAIL(PollCancel(ctx, iter++));
     const size_t bi = (*cursor)++;
     if (matched[bi] == 0) {
-      AppendNullPaddedRowToChunk(
-          out, build_chunk.RowAt(bi), null_w, !spec.build_left,
-          spec.build_left ? build_chunk.PositionAt(bi) : RowPosition());
+      unmatched_idx.push_back(static_cast<uint32_t>(bi));
     }
+  }
+  if (unmatched_idx.empty()) {
+    return Status::kSuccess;
+  }
+  DataChunk empty_probe(ProbeSchema(spec), 0);
+  std::vector<uint32_t> null_idx(unmatched_idx.size(), kNullRowIndex);
+  if (spec.build_left) {
+    out->AppendJoinedGather(build_chunk, empty_probe,
+                            JoinMatches{unmatched_idx, null_idx},
+                            /*position_from_left=*/true);
+  } else {
+    out->AppendJoinedGather(empty_probe, build_chunk,
+                            JoinMatches{null_idx, unmatched_idx},
+                            /*position_from_left=*/false);
   }
   return Status::kSuccess;
 }
