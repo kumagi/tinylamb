@@ -4155,6 +4155,64 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     BuildTupleJoinIndexFromCollection(jc, std::move(merged), tuple_dop);
     if (jc.tuple_index_ready) {
       jc.finalized = true;
+      const bool rf_kind_ok =
+          spec.kind == JoinKind::kInner ||
+          (spec.kind == JoinKind::kSemi && !spec.build_left);
+      if (spec.dynamic_filter && !jc.any_null_safe && rf_kind_ok &&
+          !spec.runtime_filter_bindings.empty() &&
+          jc.build_tuples.has_value()) {
+        bool any_pushed = false;
+        size_t total_keys = 0;
+        std::string desc;
+        DataChunk key_chunk;
+        const size_t bn = jc.build_tuple_ptrs.size();
+        for (const auto& b : spec.runtime_filter_bindings) {
+          const auto& target = b.probe_target
+                                   ? b.probe_target
+                                   : spec.runtime_filter_probe_target;
+          if (b.key_index >= bcols.size() || !target ||
+              !IsIntOrDate(b.probe_type)) {
+            continue;
+          }
+          const size_t bcol = bcols[b.key_index];
+          const ValueType bt = BuildSchema(spec).GetColumn(bcol).Type();
+          if (!IsIntOrDate(bt) || bt != b.probe_type) {
+            continue;
+          }
+          std::array<size_t, 1> single_col = {bcol};
+          jc.build_tuples->GatherRowsToChunk(
+              std::span<const uint8_t* const>(jc.build_tuple_ptrs), &key_chunk,
+              single_col);
+          if (key_chunk.ColumnCount() != 1 || key_chunk.Size() != bn) {
+            continue;
+          }
+          const ColumnVector& cv = key_chunk.ColumnAt(0);
+          if (cv.IsHeterogeneous() || cv.IntegerData().size() < bn) {
+            continue;
+          }
+          RuntimeFilterBuilder cb(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
+          cb.Reserve(bn);
+          const int64_t* vals = cv.IntegerData().data();
+          const bool has_nulls = !cv.NullBitmap().empty();
+          for (size_t i = 0; i < bn; ++i) {
+            if (!has_nulls || !cv.IsNull(i)) {
+              cb.Observe(vals[i]);
+            }
+          }
+          if (RfGroupPtr rf = cb.Build(/*allow_reject_all=*/true);
+              rf != nullptr && !rf->empty() &&
+              target->AttachRuntimeFilter(rf, b.probe_leaf_col, b.probe_type)) {
+            any_pushed = true;
+            total_keys += rf->DistinctKeys();
+            AppendFilterDesc(desc, rf->Describe());
+          }
+        }
+        if (any_pushed) {
+          jc.dynamic_filter_published = true;
+          jc.dynamic_filter_keys = total_keys;
+          jc.dynamic_filter_description = std::move(desc);
+        }
+      }
       if (KeepBuildUnmatched(spec)) {
         const size_t bn = jc.build_tuple_ptrs.size();
         if (bn > 0 && jc.resident_grant_cache != nullptr) {
