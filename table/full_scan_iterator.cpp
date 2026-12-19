@@ -321,7 +321,11 @@ struct FullScanInternal {
       return;
     }
     // Always take a shared latch even in writable txns; row-level unpinning
-    // keeps same-thread mutations safe.
+    // keeps same-thread mutations safe. Never leave a shared PageRef pinned
+    // across InitScan return: PipelineExecutor may pull the first batch on a
+    // different worker thread, and PageRef's TLS shared-latch table is
+    // thread-affine.
+    const ScopeExit release_latch([&it] { it.DropPageLatch(); });
     if (!it.PinPage(it.pos_.page_id)) {
       it.pos_.page_id = ~0ULL;
       return;

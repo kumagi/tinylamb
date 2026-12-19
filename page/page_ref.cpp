@@ -51,6 +51,7 @@ void ReleaseTlsSharedPageLatch(std::shared_mutex* page_lock) noexcept {
       return;
     }
   }
+  assert(false && "PageRef shared latch released on a different thread");
 }
 
 }  // namespace

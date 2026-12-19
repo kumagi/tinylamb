@@ -351,5 +351,48 @@ TEST_F(LateMaterializationPlanTest,
   EXPECT_NE(idx_dump.str().find("via lmp_right_k"), std::string::npos);
 }
 
+TEST_F(LateMaterializationPlanTest,
+       RuleAvoidsLateMaterializationForUnanalyzedNonUniqueIndex) {
+  auto setup = database_->BeginContext();
+  const Schema wide_schema(
+      "LMPWideUnanalyzed",
+      {Column("k", ValueType::kInt64), Column("a", ValueType::kInt64),
+       Column("b", ValueType::kInt64), Column("c", ValueType::kInt64),
+       Column("d", ValueType::kInt64), Column("e", ValueType::kInt64),
+       Column("f", ValueType::kInt64)});
+  ASSERT_SUCCESS(database_->CreateTable(setup, wide_schema).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(Table, wide_table,
+                        database_->GetTable(setup, "LMPWideUnanalyzed"));
+  for (int64_t i = 0; i < 64; ++i) {
+    ASSERT_SUCCESS(
+        wide_table
+            .Insert(setup.txn_, Row({Value(i % 4), Value(i), Value(i), Value(i),
+                                     Value(i), Value(i), Value(i)}))
+            .GetStatus());
+  }
+  ASSERT_SUCCESS(database_->CreateIndex(
+      setup, "LMPWideUnanalyzed",
+      IndexSchema("lmp_wide_unanalyzed_k", {0}, {}, IndexMode::kNonUnique)));
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+
+  auto reader = database_->BeginContext();
+  QueryData query(
+      {"LMPLeft", "LMPWideUnanalyzed"},
+      BinaryExpressionExp(ColumnValueExp(ColumnName("LMPLeft", "k")),
+                          BinaryOperation::kEquals,
+                          ColumnValueExp(ColumnName("LMPWideUnanalyzed", "k"))),
+      {NamedExpression("left_k", ColumnValueExp(ColumnName("LMPLeft", "k"))),
+       NamedExpression("right_a",
+                       ColumnValueExp(ColumnName("LMPWideUnanalyzed", "a")))});
+  ASSERT_SUCCESS(query.Rewrite(reader));
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(query, reader));
+  std::ostringstream dump;
+  dump << *plan;
+
+  EXPECT_EQ(dump.str().find("LateMaterializationJoin"), std::string::npos)
+      << dump.str();
+  ASSERT_SUCCESS(reader.txn_.PreCommit());
+}
+
 }  // namespace
 }  // namespace tinylamb

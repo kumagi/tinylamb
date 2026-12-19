@@ -2083,4 +2083,45 @@ TEST_F(FullScanIteratorTest,
   ASSERT_SUCCESS(reader.PreCommit());
 }
 
+TEST_F(FullScanIteratorTest,
+       TypedBatchesOnlyScanDropsPageLatchBeforeCrossThreadRead) {
+  page_id_t first_pid = 0;
+  {
+    auto setup = db_->BeginContext();
+    const Schema schema(
+        "CrossThreadLatchTbl",
+        {Column("id", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    ASSERT_SUCCESS(db_->CreateTable(setup, schema).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, table,
+                          db_->GetTable(setup, "CrossThreadLatchTbl"));
+    first_pid = table.FirstPageId();
+    for (int64_t i = 0; i < 16; ++i) {
+      ASSERT_SUCCESS(
+          table.Insert(setup.txn_, Row({Value(i), Value(i * 10)})).GetStatus());
+    }
+    ASSERT_SUCCESS(setup.PreCommit());
+  }
+
+  auto ctx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table,
+                        db_->GetTable(ctx, "CrossThreadLatchTbl"));
+  TableScanOptions opts;
+  opts.typed_batches_only = true;
+  Iterator iter = table.BeginFullScan(ctx.txn_, opts);
+
+  TypedCellBatch batch;
+  batch.Configure(2, {ValueType::kInt64, ValueType::kInt64}, {false, false});
+  const size_t rows = std::async(std::launch::async, [&]() {
+                        return iter.DecodeNextTypedBatch(&batch, 64);
+                      }).get();
+
+  EXPECT_EQ(rows, 16U);
+  EXPECT_EQ(iter.GetStatus(), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(PageRef, excl,
+                        ctx.txn_.GetPageManager()->GetPage(first_pid, false));
+  EXPECT_TRUE(excl.IsValid());
+  excl.PageUnlock();
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 }  // namespace tinylamb

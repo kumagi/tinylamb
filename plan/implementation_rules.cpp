@@ -1912,10 +1912,12 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
     const std::vector<size_t> pslots(
         idx.sc_.key_.begin(),
         idx.sc_.key_.begin() + static_cast<ptrdiff_t>(plen));
+    const bool has_stats = rst->Rows() > 0;
     const double doms = std::max(1.0, rst->EstimateDistinctRows(pslots));
-    const double per = (pt && idx.StoresSingleValue())
-                           ? 1.0
-                           : std::max(1.0, ToD(rst->Rows()) / doms);
+    const double per =
+        (pt && idx.StoresSingleValue())
+            ? 1.0
+            : (has_stats ? std::max(1.0, ToD(rst->Rows()) / doms) : 16.0);
     const double crows = std::max(equi_est, std::max(1.0, l_rows) * per);
     double cost = 12.0 + (l_rows * pfac) + (crows * kIndexHeapFetchCost);
     cost = adopted ? std::max(1.0, cost * RangeClusteringPenalty(*rst, rslot))
@@ -2237,10 +2239,40 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
     double est = JoinCardinality(left, right, eqs, eff);
     const bool uniq = idx.StoresSingleValue() &&
                       probe->right_columns.size() == idx.sc_.key_.size();
+    const bool has_stats = rst->Rows() > 0;
+    if (!uniq && !has_stats) {
+      continue;
+    }
+    const size_t plen = probe->right_columns.size();
+    const std::vector<size_t> pslots(
+        idx.sc_.key_.begin(),
+        idx.sc_.key_.begin() + static_cast<ptrdiff_t>(plen));
+    const double doms = std::max(1.0, rst->EstimateDistinctRows(pslots));
+    const double per = uniq ? 1.0 : std::max(1.0, ToD(rst->Rows()) / doms);
+    ColPairs probe_eqs;
+    probe_eqs.reserve(plen);
+    for (size_t k = 0; k < eqs.size(); ++k) {
+      if (rg::find(probe->right_columns, prcols[k]) !=
+          probe->right_columns.end()) {
+        probe_eqs.push_back(eqs[k]);
+      }
+    }
+    const double probe_scale =
+        (inf && right.estimated_rows > 0.0)
+            ? std::max(1.0, ToD(rst->Rows()) / right.estimated_rows)
+            : 1.0;
+    const double cands =
+        std::max(est, JoinCardinality(left, right, probe_eqs) * probe_scale);
     Plan late = make_shared<LateMaterializationJoinPlan>(
         left.plan, probe->left_columns, *rtbl, idx, probe->right_columns, *rst,
         eff, decl, rproj, uniq, RowEstimate(est));
-    double cost = (lr * 0.5) + (est * 0.5);
+    // Match AddIndexJoinAlts when the index probe fans out over non-unique
+    // keys or bypasses an inner filter.
+    const bool selective_point_probe =
+        (uniq || per <= 2.0) && !inf && cands <= std::max(est * 1.5, lr);
+    double cost = selective_point_probe
+                      ? (lr * 0.5) + (cands * 0.5)
+                      : 12.0 + lr + (cands * kIndexHeapFetchCost);
     ApplyLimitHint(late, req, ctx, 1.0, &cost, &est);
     alts.push_back(MkAlt(std::move(late), cost, est, left.cost));
   }
