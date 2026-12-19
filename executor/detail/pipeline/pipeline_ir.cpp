@@ -1584,13 +1584,13 @@ Status PipelineGraph::Verify() const {
       input = probe->ProbeInput();
     }
     if (st.output_binding) {
-      if (st.output_binding->RequiredCompletion() != st.completion)
+      if (!st.output_binding->CanPublish(st.completion))
         return invalid("mismatched completion before publication");
       auto owner = st.output_binding->UpstreamStageId();
       if (owner && *owner != i)
         return invalid("output belongs to a different writer");
     }
-    auto* source = dynamic_cast<const DeferredPipelineSource*>(st.source.get());
+    auto* source = dynamic_cast<const DeferredPipelineSource*>(input);
     if (!source) continue;
     auto owner = source->UpstreamStageId();
     if (!owner) continue;

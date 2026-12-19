@@ -1511,7 +1511,7 @@ TEST(HighProgramTest,
     EXPECT_EQ(step.target->stages.front().output_binding.get(), writer);
     EXPECT_EQ(writer->Bound(), nullptr);
     EXPECT_EQ(step.target->batches.data(), batches);
-    EXPECT_EQ(writer->RequiredCompletion(), completion);
+    EXPECT_EQ(writer->RequiredReady(), LambValue::ReadyAfter(completion));
     ASSERT_SUCCESS(step.target->Verify());
   }
   EXPECT_EQ(binds, 2u);
@@ -1795,7 +1795,10 @@ TEST(HighProgramTest, RelationAndAggregateStateResultsAreNotInterchangeable) {
   EXPECT_EQ(reduce.ResultType(0), LambType::kRelation);
   EXPECT_EQ(reduce.ResultType(1), LambType::kState);
   EXPECT_EQ(reduce.ResultType(2), LambType::kDone);
-  EXPECT_FALSE(reduce.ResultType(3));
+  EXPECT_EQ(reduce.ResultType(3), LambType::kReady);
+  EXPECT_FALSE(reduce.ResultType(4));
+  output.result = 3;
+  EXPECT_FALSE(VerifyLamb(code, output).ok());
   EXPECT_EQ(reduce.Completion(output.producer),
             (LambValue{output.producer, 2}));
   output.result = 2;
@@ -1951,7 +1954,8 @@ TEST(HighProgramTest, BlockingStagesRejectAnotherWritersCompletion) {
   for (const auto& n : high.Instructions()) {
     if (n.op != HighOp::kDistinct && n.op != HighOp::kTopN) continue;
     EXPECT_EQ(n.ResultType(1), LambType::kDone);
-    EXPECT_FALSE(n.ResultType(2));
+    EXPECT_EQ(n.ResultType(2), LambType::kReady);
+    EXPECT_FALSE(n.ResultType(3));
   }
 
   ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
@@ -1981,6 +1985,27 @@ TEST(HighProgramTest, BlockingStagesRejectAnotherWritersCompletion) {
   ASSERT_SUCCESS(exec.GetStatus());
 }
 
+TEST(HighProgramTest, ProbeCannotHideADeferredDependency) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("deferred_probe_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto tx = db->BeginReadOnlyContext();
+  Plan distinct = std::make_shared<DistinctPlan>(Input("t"));
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(distinct, tx, {}));
+  ASSERT_EQ(graph.stages.size(), 2U);
+  auto& reader = graph.stages.back();
+  ASSERT_EQ(reader.source, graph.stages.front().output_binding);
+
+  reader.source = std::make_shared<OocAdaptiveHashProbeSource>(
+      std::make_shared<OocHashJoinContext>(OocHashJoinSpec{}), reader.source,
+      std::vector<std::shared_ptr<PipelineOperator>>{});
+  ASSERT_SUCCESS(graph.Verify());
+  reader.ready_after = 0;
+
+  EXPECT_FALSE(graph.Verify().ok());
+}
+
 TEST(HighProgramTest, ReductionPublishesOnlyItsOwnCompletedUpdates) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("high_done_" + RandomString()));
@@ -2002,7 +2027,13 @@ TEST(HighProgramTest, ReductionPublishesOnlyItsOwnCompletedUpdates) {
   ASSERT_TRUE(stage.completion);
   auto done = *stage.completion;
   EXPECT_EQ(done.result, 2U);
-  EXPECT_EQ(stage.output_binding->RequiredCompletion(), done);
+  const LambValue ready{done.producer, 3};
+  EXPECT_EQ(stage.output_binding->RequiredReady(), ready);
+  EXPECT_FALSE(stage.output_binding->Bind(nullptr, done).ok());
+  stage.output_binding->RequireReady(done);
+  EXPECT_FALSE(graph.Verify().ok());
+  EXPECT_FALSE(stage.output_binding->Bind(stage.source, done).ok());
+  stage.output_binding->RequireReady(ready);
   auto wrong = done;
   ++wrong.producer;
   stage.completion = wrong;
@@ -2010,6 +2041,12 @@ TEST(HighProgramTest, ReductionPublishesOnlyItsOwnCompletedUpdates) {
   EXPECT_FALSE(stage.output_binding->Bind(stage.source, wrong).ok());
   EXPECT_FALSE(stage.output_binding->Bound());
   stage.completion = done;
+
+  DeferredPipelineSource local;
+  local.RequireReady(ready);
+  ASSERT_SUCCESS(local.Bind(stage.source, done));
+  EXPECT_FALSE(local.Bind(stage.source, done).ok());
+  EXPECT_EQ(local.Bound(), stage.source);
 
   PipelineExecutor exec(&tx, std::move(graph));
   DataChunk batch;

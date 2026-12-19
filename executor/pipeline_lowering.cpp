@@ -1121,11 +1121,11 @@ Status HighLowering::BreakWithSink(PipelineGraph* graph, LoweredStream* stream,
       auto local = slots.Get(binding);
       if (!local) return;
       local->SetUpstreamStageId(*binding->UpstreamStageId());
-      local->RequireCompletion(binding->RequiredCompletion());
+      local->RequireReady(binding->RequiredReady());
       if (binding->OnDemand()) local->DeferUntilOpen();
     });
   binding->SetUpstreamStageId(graph->stages.size());
-  binding->RequireCompletion(completion);
+  binding->RequireReady(LambValue::ReadyAfter(completion));
   const auto writer =
       PushStage(graph, stage_name, std::move(stream->source),
                 std::move(stream->operators), std::move(sink), binding);

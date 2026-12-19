@@ -389,8 +389,6 @@ struct LambOp {
 
   [[nodiscard]] std::optional<LambType> ResultType(size_t index) const {
     if (index == 0) return LambType::kRelation;
-    if (index == LambHashBuild{0}.Ready().result && HasHashBuild())
-      return LambType::kReady;
     if (index == 1 && op == HighOp::kPublishedInput && HasReadyInput())
       return LambType::kReady;
     if (op == HighOp::kMap && index <= columns.size()) {
@@ -403,6 +401,7 @@ struct LambOp {
       return LambType::kSel;
     if (auto done = CompletionIndex()) {
       if (index == *done) return LambType::kDone;
+      if (index == *done + 1) return LambType::kReady;
       if (index < *done) return LambType::kState;
     }
     return std::nullopt;

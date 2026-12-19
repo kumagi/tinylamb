@@ -420,15 +420,19 @@ class DeferredPipelineSource final : public PipelineSource {
   explicit DeferredPipelineSource(std::string label = "SinkOutput")
       : label_(std::move(label)) {}
 
-  void RequireCompletion(std::optional<LambValue> value) {
-    required_done_ = value;
+  void RequireReady(std::optional<LambValue> value) { required_ready_ = value; }
+  [[nodiscard]] std::optional<LambValue> RequiredReady() const {
+    return required_ready_;
   }
-  [[nodiscard]] std::optional<LambValue> RequiredCompletion() const {
-    return required_done_;
+  [[nodiscard]] bool CanPublish(std::optional<LambValue> done) const {
+    return (!done ||
+            (done->result && required_ready_ && required_ready_->result)) &&
+           LambValue::ReadyAfter(done) == required_ready_;
   }
   [[nodiscard]] Status Bind(std::shared_ptr<PipelineSource> bound,
                             std::optional<LambValue> done) {
-    if (done != required_done_) return Status::kInvalidArgument;
+    if (!CanPublish(done) || (done && (!bound || bound_)))
+      return Status::kInvalidArgument;
     bound_ = std::move(bound);
     return Status::kSuccess;
   }
@@ -487,7 +491,7 @@ class DeferredPipelineSource final : public PipelineSource {
   std::string label_;
   bool on_demand_{};
   std::optional<size_t> upstream_stage_id_;
-  std::optional<LambValue> required_done_;
+  std::optional<LambValue> required_ready_;
   std::shared_ptr<PipelineSource> bound_;
 };
 

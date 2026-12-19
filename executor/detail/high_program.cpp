@@ -1991,11 +1991,13 @@ std::string HighProgram::Explain() const {
     }
     if (n.HasHashBuild()) {
       const LambHashBuild build{i};
-      out << " state=%" << i << "." << build.State().result << " ready=%" << i
-          << "." << build.Ready().result;
+      out << " state=%" << i << "." << build.State().result;
     }
-    if (auto done = n.Completion(i))
-      out << " done=%" << done->producer << "." << done->result;
+    if (auto done = n.Completion(i)) {
+      auto ready = LambValue::ReadyAfter(done);
+      out << " ready=%" << ready->producer << "." << ready->result << " done=%"
+          << done->producer << "." << done->result;
+    }
     if (auto map = n.ProjectionStage())
       for (const auto& item : map->items)
         out << " project_i64=%" << i << "." << item.output + 1
