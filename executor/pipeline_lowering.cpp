@@ -1763,23 +1763,10 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                  ptss != nullptr && ptss->ExplainAsParallel() &&
                  !EnvOff("TINYLAMB_DISABLE_WORKER_SCAN_FILTER") &&
                  !ContainsQuery(ins.predicate) && BytecodeEnabled()) {
-        vector<Expression> conjuncts = SplitConjuncts(ins.predicate);
-        if (ptss->HasRowFilter()) {
-          const auto& existing = ptss->RowFilterConjuncts();
-          const bool all_covered =
-              rg::all_of(conjuncts, [&](const Expression& c) {
-                if (!c) {
-                  return true;
-                }
-                const string cs = c->ToString();
-                return rg::any_of(existing, [&](const Expression& e) {
-                  return e && e->ToString() == cs;
-                });
-              });
-          if (all_covered) {
-            enforced = true;
-          }
-        } else {
+        // Only LambEditor can prove a redundant filter. An existing worker
+        // filter covers its own instruction, never a later residual.
+        if (!ptss->HasRowFilter()) {
+          auto conjuncts = SplitConjuncts(ins.predicate);
           auto filter =
               relational_detail::CompileScanFilter(conjuncts, out->schema);
           auto programs =

@@ -1114,8 +1114,17 @@ LambEditor::FilterFacts LambEditor::AnalyzeFilters() const {
 
   // Slot ordinals are already canonical. Printed SQL omits literal domains,
   // and the current value of a parameter is not stable across executions.
+  // Check effects before replacing column names with ordinals. The
+  // non-throwing proof needs the original schema, including signedness.
+  auto reusable = [](const Expression& expr,
+                     const Schema& schema) -> Expression {
+    if (!expr || ContainsParameterSlot(expr) ||
+        !SafeToReduceEvaluationCountWithSchema(expr, schema))
+      return nullptr;
+    return CanonicalizeSlotExpr(expr, schema);
+  };
   auto add_pred = [](PredMap& dst, const Expression& slot_expr) {
-    if (!slot_expr || ContainsParameterSlot(slot_expr)) return false;
+    if (!slot_expr) return false;
     auto key = ScalarExpressionCacheKey({slot_expr}, Schema{});
     return key && !dst.try_emplace(std::move(*key), slot_expr).second;
   };
@@ -1144,11 +1153,7 @@ LambEditor::FilterFacts LambEditor::AnalyzeFilters() const {
           if (!c) {
             continue;
           }
-          Expression canon = nullptr;
-          if (!ContainsVolatileCall(c)) {
-            canon = CanonicalizeSlotExpr(c, n.schema);
-          }
-          if (add_pred(cur, canon) && !n.predicate_enforced) {
+          if (add_pred(cur, reusable(c, n.schema)) && !n.predicate_enforced) {
             dropped_any = true;
             continue;
           }
@@ -1205,9 +1210,7 @@ LambEditor::FilterFacts LambEditor::AnalyzeFilters() const {
         }
         if (n.predicate && n.join_kind == JoinKind::kInner) {
           for (const Expression& c : SplitConjuncts(n.predicate)) {
-            if (c && !ContainsVolatileCall(c)) {
-              add_pred(cur, CanonicalizeSlotExpr(c, n.schema));
-            }
+            add_pred(cur, reusable(c, n.schema));
           }
         }
         break;

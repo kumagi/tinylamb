@@ -968,6 +968,72 @@ TEST(HighProgramTest, FilterFactsRequireStableTypedIdentity) {
       redundant(ConstantValueExp(Value(5)), ConstantValueExp(Value(5))));
 }
 
+TEST(HighProgramTest, FilterFactsRetainPotentiallyThrowingEvaluations) {
+  const auto input = Input("t");
+  const auto quotient = BinaryExpressionExp(
+      ColumnValueExp("t.s"), BinaryOperation::kDivide, ColumnValueExp("t.k"));
+  const auto checked = BinaryExpressionExp(quotient, BinaryOperation::kEquals,
+                                           ConstantValueExp(Value(2)));
+  const auto safe =
+      BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(5)));
+  const auto both = BinaryExpressionExp(safe, BinaryOperation::kAnd, checked);
+  const auto first =
+      std::make_shared<SelectionPlan>(input, both, input->GetStats());
+  const auto second =
+      std::make_shared<SelectionPlan>(first, both, first->GetStats());
+
+  const auto high = ImportHigh(second);
+
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto& residual = high.Instructions().back();
+  EXPECT_TRUE(residual.reduced_filter);
+  EXPECT_FALSE(residual.predicate_enforced);
+  ASSERT_TRUE(residual.predicate);
+  EXPECT_EQ(residual.predicate->ToString(), checked->ToString());
+}
+
+TEST(HighProgramTest, WorkerFilterCannotProveResidualByPrintedText) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("filter_identity_" + RandomString()));
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("5", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(w, schema).HasValue());
+    ASSIGN_OR_ASSERT_FAIL(Table, t, db->GetTable(w, "t"));
+    for (int v : {4, 5})
+      ASSERT_TRUE(t.Insert(w.txn_, Row({Value(5), Value(v)})).HasValue());
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, t, db->GetTable(ctx, "t"));
+  auto scan = std::make_shared<FullScanPlan>(
+      t, TableStatistics(schema).ScaleToRows(10000));
+  auto equals = [](Expression rhs) {
+    return BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kEquals,
+                               std::move(rhs));
+  };
+  const auto literal = equals(ConstantValueExp(Value(5)));
+  const auto column = equals(ColumnValueExp("5"));
+  ASSERT_EQ(literal->ToString(), column->ToString());
+  auto first = std::make_shared<SelectionPlan>(scan, literal, scan->GetStats());
+  auto second =
+      std::make_shared<SelectionPlan>(first, column, first->GetStats());
+
+  auto query = PipelineLowering::Bind(second, ctx);
+  PipelineGraph graph;
+  graph.requested_dop = 2;
+  ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));
+  PipelineExecutor exec(&ctx, std::move(graph));
+  DataChunk batch;
+
+  ASSERT_EQ(exec.NextBatch(&batch), 1U);
+  EXPECT_EQ(batch.ColumnAt(1).ValueAt(0), Value(5));
+  EXPECT_EQ(exec.NextBatch(&batch), 0U);
+  ASSERT_SUCCESS(exec.GetStatus());
+}
+
 TEST(HighProgramTest, SharedCteReplaysPartialBatchesAndIndependentWorkers) {
   const Schema schema("t", {Column("x", ValueType::kInt64)});
   for (bool spill : {false, true}) {

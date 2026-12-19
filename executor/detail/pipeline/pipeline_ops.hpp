@@ -272,10 +272,6 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] bool HasRowFilter() const noexcept {
     return row_filter_ != nullptr;
   }
-  [[nodiscard]] const std::vector<Expression>& RowFilterConjuncts()
-      const noexcept {
-    return row_filter_conjuncts_;
-  }
   [[nodiscard]] bool ExplainAsParallel() const noexcept {
     return explain_as_parallel_;
   }
