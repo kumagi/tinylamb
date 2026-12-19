@@ -55,12 +55,14 @@ using namespace pipeline_p3a_test;
 TEST(PipelineP3aTest, FilterConsumersWaitForAllNamedHashPublications) {
   struct Reader final : PipelineSource {
     std::vector<std::shared_ptr<OocHashJoinContext>> writers;
-    bool fail{}, opened{};
+    Status failure{Status::kSuccess};
+    bool opened{}, opaque{};
+    bool HasRuntimeFilterDependency() const noexcept override { return opaque; }
     size_t share{};
     Status Open(PipelineContext* ctx) override {
       opened = true;
       share = ctx->OperatorBudgetBytes();
-      if (fail) return Status::kNoSpace;
+      RETURN_IF_FAIL(failure);
       for (const auto& writer : writers)
         if (writer->published_ready != writer->publication->build.Ready())
           return Status::kInvalidArgument;
@@ -71,9 +73,19 @@ TEST(PipelineP3aTest, FilterConsumersWaitForAllNamedHashPublications) {
     }
     std::string Describe() const override { return "Reader"; }
   };
-  for (bool fail : {false, true}) {
+  // Either 0 and 1 start together, or 1 waits on 0 while 2 can start.
+  struct Case {
+    size_t dependent, dop;
+    bool fail, blocked{};
+  };
+  for (auto [dependent, dop, fail, blocked] :
+       {Case{2, 4, false}, Case{2, 4, true}, Case{1, 2, false},
+        Case{1, 2, true}, Case{1, 1, false}, Case{1, 1, true},
+        Case{1, 2, false, true}}) {
+    SCOPED_TRACE(testing::Message()
+                 << dependent << "/" << dop << "/" << fail << "/" << blocked);
     PipelineGraph graph;
-    graph.requested_dop = 4;
+    graph.requested_dop = dop;
     graph.output_schema = Schema("t", {Column("k", ValueType::kInt64)});
     std::vector<std::shared_ptr<OocHashJoinContext>> writers;
     std::vector<std::shared_ptr<Reader>> readers;
@@ -98,7 +110,12 @@ TEST(PipelineP3aTest, FilterConsumersWaitForAllNamedHashPublications) {
     // unnamed prefix, so its memory must stay outside this group.
     graph.stages[5].ready_after = 3;
     root.source = std::make_shared<RowVectorSource>(std::vector<Row>{});
-    readers[0]->fail = fail;
+    readers[2]->opaque = blocked;
+    if (fail) {
+      readers[0]->failure = Status::kNoSpace;
+      // An independent failure cannot supersede the earlier writer.
+      readers[4]->failure = Status::kInvalidArgument;
+    }
 
     // Preserve a stronger legacy fence even when a later direct edge
     // happens to have a larger ordinal.
@@ -110,9 +127,10 @@ TEST(PipelineP3aTest, FilterConsumersWaitForAllNamedHashPublications) {
     EXPECT_EQ(opaque.stages[3].ready_after, 3U);
     EXPECT_TRUE(opaque.stages[3].publications.empty());
 
-    readers[2]->writers = {writers[0]};
+    readers[dependent]->writers = {writers[0]};
     readers[3]->writers = {writers[1], writers[2]};
-    graph.RequirePublication(0, readers[2].get());
+    graph.RequirePublication(0, readers[dependent].get());
+    EXPECT_EQ(graph.WaveEnd(0), dependent);
     graph.RequirePublication(2, readers[3].get());
     graph.RequirePublication(1, readers[3].get());
     graph.RequirePublication(2, readers[3].get());
@@ -129,15 +147,16 @@ TEST(PipelineP3aTest, FilterConsumersWaitForAllNamedHashPublications) {
     EXPECT_TRUE(DrainExecutor(&exec).empty());
     EXPECT_EQ(exec.GetStatus().GetCode(),
               fail ? StatusCode::kNoSpace : StatusCode::kSuccess);
-    EXPECT_EQ(readers[2]->opened, !fail);
+    EXPECT_EQ(readers[dependent]->opened, !fail);
     EXPECT_EQ(readers[3]->opened, !fail);
     EXPECT_EQ(writers[3]->published_ready.has_value(), !fail);
     if (!fail && budget / 5 >= (size_t{64} << 10) &&
         !ProcessMemoryBudget::Global().OpMemoryOverrideBytes()) {
       // BeginWave divides the budget before dispatch. This observes the
       // admitted set even with one pool worker, without timing assumptions.
-      EXPECT_EQ(readers[0]->share, budget / 5);
-      EXPECT_EQ(readers[4]->share, budget / 5);
+      const bool grouped = dop > 1 && !blocked;
+      EXPECT_EQ(readers[0]->share, grouped ? budget / 5 : budget);
+      if (grouped) EXPECT_EQ(readers[4]->share, budget / 5);
     }
     EXPECT_EQ(readers[5]->opened, !fail);
   }

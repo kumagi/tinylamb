@@ -1697,6 +1697,12 @@ size_t ExtendBuildGroup(std::span<const PipelineStageState> active,
   if (end + 1 >= active.size() || active[end].layout->publications.empty() ||
       ctx.grant.SpillRequested())
     return end;
+  // Look past one blocked build for a second ready task. Do not repeatedly
+  // scan the entire suffix of a serial dependency chain.
+  const bool singleton = end == begin + 1;
+  if (singleton &&
+      (end + 2 >= active.size() || active[end + 1].layout->ready_after != 0))
+    return end;
   const size_t granted = ctx.grant.GrantedBytes();
   const size_t available =
       ctx.grant.Unlimited()
@@ -1720,14 +1726,16 @@ size_t ExtendBuildGroup(std::span<const PipelineStageState> active,
     if (!HasExactPublications(layout)) break;
     ++end;
   }
-  return end;
+  // If the independent build did not pass admission, keep the original
+  // serial budget and allow the next wave to form after its writer commits.
+  return singleton && end < begin + 3 ? begin + 1 : end;
 }
 
 // All workers can drain newly released stages. No worker blocks waiting for
 // a predecessor, including when the pool admits only one worker.
 template <class Execute>
 Status RunBuildGroup(std::span<const PipelineStageState> active, size_t begin,
-                     size_t end, Execute execute) {
+                     size_t end, size_t dop, Execute execute) {
   struct Node {
     size_t pending{};
     std::vector<size_t> readers;
@@ -1747,7 +1755,7 @@ Status RunBuildGroup(std::span<const PipelineStageState> active, size_t begin,
   }
   std::mutex mu;
   size_t next = 0;
-  const size_t initial = ready.size();
+  const size_t initial = std::min(dop, ready.size());
   if (!initial) return Status::kInvalidArgument;
   RETURN_IF_FAIL(RunParallelTasks(initial, [&](size_t) {
     for (;;) {
@@ -1865,7 +1873,7 @@ Status PipelineExecutor::Initialize() {
     const size_t initial_end = ctx_->permitted_dop > 1
                                    ? StageWaveEnd(graph_.stages, i, stages_)
                                    : i + 1;
-    const size_t end = initial_end > i + 1 && !frame_
+    const size_t end = ctx_->permitted_dop > 1 && !frame_
                            ? ExtendBuildGroup(stages_, i, initial_end, *ctx_)
                            : initial_end;
     ctx_->BeginWave(std::span(stages_).subspan(i, end - i));
@@ -1877,7 +1885,8 @@ Status PipelineExecutor::Initialize() {
         return ExecuteBlockingStage(&stages_[id]);
       };
       if (end > initial_end) {
-        RETURN_IF_FAIL(RunBuildGroup(stages_, i, end, execute));
+        RETURN_IF_FAIL(
+            RunBuildGroup(stages_, i, end, ctx_->permitted_dop, execute));
       } else {
         std::vector<Status> statuses(end - i, Status::kSuccess);
         RETURN_IF_FAIL(RunParallelTasks(end - i, [&](size_t offset) {
