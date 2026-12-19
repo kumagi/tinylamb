@@ -303,6 +303,8 @@ class HighProgram {
     std::vector<NamedExpression> finalizers{};
     Expression final_filter{};
 
+    [[nodiscard]] bool ContainsParameterSlots() const;
+
     [[nodiscard]] std::optional<LambType> ResultType(size_t index) const {
       if (index == 0) return LambType::kRelation;
       if (op == HighOp::kMap && projection_stage && index <= columns.size()) {

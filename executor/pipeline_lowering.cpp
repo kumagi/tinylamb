@@ -1504,11 +1504,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   RETURN_IF_FAIL(high.GetStatus());
   if (id >= code.size())
     return Err(SC::kInvalidArgument, "invalid High IR instruction");
-  std::unique_ptr<HighProgram::Node> instance;
-  if (frame) {
-    instance =
-        std::make_unique<HighProgram::Node>(frame->Instantiate(code[id]));
-  }
+  auto instance = frame ? frame->Instantiate(code[id]) : nullptr;
   const auto& ins = instance ? *instance : code[id];
   const HighOp kind = ins.op;
   auto input_schema = [&](size_t i = 0) -> const Schema& {
@@ -2991,9 +2987,11 @@ Status LowerCtx::Output(LoweredStream* out) const {
   return BindInputColumns(input, *out, layout, false);
 }
 
-HighProgram::Node LambExecutionFrame::Instantiate(
+std::unique_ptr<HighProgram::Node> LambExecutionFrame::Instantiate(
     const HighProgram::Node& source) const {
-  auto node = source;
+  if (!source.ContainsParameterSlots()) return nullptr;
+  auto instance = std::make_unique<HighProgram::Node>(source);
+  auto& node = *instance;
   auto bind_list = [&](auto& list) {
     for (auto& item : list) item.expression = bind(item.expression);
   };
@@ -3021,7 +3019,7 @@ HighProgram::Node LambExecutionFrame::Instantiate(
     for (auto& key : sample.partition_by) key = bind(key);
     node.source = std::move(src);
   }
-  return node;
+  return instance;
 }
 
 Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,

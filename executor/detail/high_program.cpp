@@ -61,6 +61,30 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   return Item{output, *slot, op};
 }
 
+bool HighProgram::Node::ContainsParameterSlots() const {
+  auto has_slot = [](const auto& item) {
+    return ContainsParameterSlot(item.expression);
+  };
+  if (ContainsParameterSlot(predicate) || ContainsParameterSlot(final_filter) ||
+      std::ranges::any_of(readers, ContainsParameterSlot) ||
+      std::ranges::any_of(transitions, ContainsParameterSlot,
+                          &Transition::aggregate))
+    return true;
+  for (const auto* list : {&columns, &groups, &finalizers})
+    if (std::ranges::any_of(*list, has_slot)) return true;
+  for (const auto* list : {&order, &suffix})
+    if (std::ranges::any_of(*list, has_slot)) return true;
+  if (scan && (ContainsParameterSlot(scan->where) ||
+               std::ranges::any_of(scan->select, has_slot)))
+    return true;
+  if (!source || !source->sample) return false;
+  const auto& sample = *source->sample;
+  return ContainsParameterSlot(sample.size) ||
+         (sample.repeatable_seed &&
+          ContainsParameterSlot(*sample.repeatable_seed)) ||
+         std::ranges::any_of(sample.partition_by, ContainsParameterSlot);
+}
+
 bool HighQuery::CanRetain() const {
   // Published data and recursive feedback belong to a particular activation.
   // A region may carry a plan proven against the current snapshot.

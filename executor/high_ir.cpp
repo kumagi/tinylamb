@@ -14,7 +14,6 @@
 #include "expression/aggregate_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
-#include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
 #include "plan/aggregation_plan.hpp"
@@ -78,16 +77,8 @@ class BoundFragment final : public PlanBase {
   }
   size_t EmitRowCount() const override { return stats_.Rows(); }
   bool ContainsParameterSlots() const override {
-    if (child && child->ContainsParameterSlots()) return true;
-    for (const auto& n : code) {
-      if (ContainsParameterSlot(n.predicate)) return true;
-      for (const auto* list : {&n.groups, &n.columns})
-        for (const auto& v : *list)
-          if (ContainsParameterSlot(v.expression)) return true;
-      for (const auto& term : n.order)
-        if (ContainsParameterSlot(term.expression)) return true;
-    }
-    return false;
+    return (child && child->ContainsParameterSlots()) ||
+           rg::any_of(code, &HighProgram::Node::ContainsParameterSlots);
   }
   void Dump(std::ostream& o, int indent) const override {
     o << Indent(indent) << ToString() << '\n';

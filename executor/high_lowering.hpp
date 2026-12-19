@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXECUTOR_HIGH_LOWERING_HPP
 #define TINYLAMB_EXECUTOR_HIGH_LOWERING_HPP
 #include <functional>
+#include <memory>
 
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
@@ -10,7 +11,9 @@ namespace tinylamb {
 // the callback, and the shared program retains no activation state.
 struct LambExecutionFrame {
   std::function<Expression(const Expression&)> bind;
-  [[nodiscard]] HighProgram::Node Instantiate(const HighProgram::Node&) const;
+  // A null result borrows the immutable source instruction.
+  [[nodiscard]] std::unique_ptr<HighProgram::Node> Instantiate(
+      const HighProgram::Node&) const;
 };
 
 class HighLowering {

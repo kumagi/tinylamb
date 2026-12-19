@@ -13,12 +13,14 @@
 #include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
 #include "database/database.hpp"
+#include "executor/detail/high_access.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/detail/pipeline/pipeline_state.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/scan_filter.hpp"
+#include "executor/high_lowering.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -59,6 +61,36 @@ const HighProgram::Node* FindInstruction(const HighProgram& high,
   for (const auto& n : high.Instructions())
     if (n.resource_id == plan->ResourceId()) return &n;
   return nullptr;
+}
+
+TEST(HighProgramTest, ExecutionFrameBorrowsSlotFreeInstructions) {
+  HighProgram::Node node;
+  node.op = HighOp::kMap;
+  node.columns.emplace_back("k", ColumnValueExp("t.k"));
+  auto scan = std::make_shared<HighScan>();
+  scan->where = ConstantValueExp(Value(true));
+  node.scan = scan;
+  size_t calls = 0;
+  const auto slot = std::make_shared<ParameterSlot>(0, Value(5));
+  LambExecutionFrame frame{[&](const Expression& e) -> Expression {
+    ++calls;
+    return e == slot ? ConstantValueExp(Value(7)) : e;
+  }};
+
+  EXPECT_FALSE(frame.Instantiate(node));
+  EXPECT_EQ(calls, 0U);
+  scan->where = slot;
+  auto bound = frame.Instantiate(node);
+  ASSERT_TRUE(bound);
+  EXPECT_EQ(bound->scan->where->AsConstantValue().GetValue(), Value(7));
+  EXPECT_EQ(scan->where, slot);
+  EXPECT_FALSE(bound->ContainsParameterSlots());
+  node.scan.reset();
+  node.final_filter = slot;
+  bound = frame.Instantiate(node);
+  ASSERT_TRUE(bound);
+  EXPECT_EQ(bound->final_filter->AsConstantValue().GetValue(), Value(7));
+  EXPECT_EQ(node.final_filter, slot);
 }
 
 TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
