@@ -433,6 +433,13 @@ std::string FormatStageDescription(const PipelineStageState& s) {
   }
   if (s.layout->ready_after && *s.layout->ready_after)
     out.append(" after=").append(std::to_string(*s.layout->ready_after - 1));
+  for (const auto& edge : s.layout->publications)
+    out.append(" waits=")
+        .append(std::to_string(edge.writer))
+        .append("/%")
+        .append(std::to_string(edge.ready.producer))
+        .append(".")
+        .append(std::to_string(edge.ready.result));
   out.append(": ");
   if (s.source) {
     out.append(s.source->Describe());
@@ -1518,14 +1525,38 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStageState* stage) {
   return Status::kSuccess;
 }
 
-// Sink publication happens at the end of a wave. The largest predecessor
-// suffices because completed stages always form a prefix of the graph.
+static bool HasExactPublications(const PipelineStage& stage) {
+  size_t prefix = 0;
+  for (const auto& edge : stage.publications)
+    prefix = std::max(prefix, edge.writer + 1);
+  return stage.ready_after == prefix;
+}
+
+// Record every producer, including multiple filters targeting one scan.
+// Consumers behind an opaque binding keep their serial fence.
 void PipelineGraph::RequirePublication(size_t writer,
                                        const PipelineSource* reader) {
   if (!reader) return;
-  for (auto& stage : stages)
-    if (stage.source.get() == reader && stage.ready_after)
-      stage.ready_after = std::max(*stage.ready_after, writer + 1);
+  for (auto& stage : stages) {
+    if (stage.source.get() != reader || !stage.ready_after) continue;
+    if (writer >= stages.size()) {
+      stage.ready_after = stages.size();  // Verify rejects invalid ordinals.
+      continue;
+    }
+    const auto ready = LambValue::ReadyAfter(stages[writer].completion);
+    // A manually supplied prefix may include unnamed predecessors, even if
+    // this next writer has a higher ordinal. Never replace it by a subset.
+    const bool exact = ready && HasExactPublications(stage);
+    stage.ready_after = std::max(*stage.ready_after, writer + 1);
+    if (!exact) {
+      stage.publications.clear();
+      continue;
+    }
+    if (std::ranges::find(stage.publications, writer,
+                          &PipelineStage::Publication::writer) ==
+        stage.publications.end())
+      stage.publications.push_back({writer, *ready});
+  }
 }
 
 Status PipelineGraph::Verify() const {
@@ -1551,6 +1582,15 @@ Status PipelineGraph::Verify() const {
     };
     if (st.ready_after && *st.ready_after > i)
       return invalid("reader precedes publication");
+    for (const auto& edge : st.publications) {
+      if (!st.ready_after || edge.writer >= *st.ready_after ||
+          edge.ready != LambValue::ReadyAfter(stages[edge.writer].completion))
+        return invalid("invalid filter publication");
+      const auto* writer =
+          dynamic_cast<const OocHashBuildSink*>(stages[edge.writer].sink.get());
+      if (!writer || !writer->State() || !writer->State()->publication)
+        return invalid("filter publication without hash writer");
+    }
     const auto* hash = dynamic_cast<const OocHashBuildSink*>(st.sink.get());
     if (hash && hash->State() && hash->State()->publication) {
       const auto& publication = *hash->State()->publication;
@@ -1622,6 +1662,87 @@ static size_t StageWaveEnd(std::span<const PipelineStage> stages, size_t begin,
 size_t PipelineGraph::WaveEnd(size_t begin) const {
   return StageWaveEnd(stages, begin);
 }
+
+namespace {
+// Admit only directly bound hash builds, with enough budget for all of the
+// admitted sinks. The caller preserves the prefix fence at both boundaries.
+size_t ExtendBuildGroup(std::span<const PipelineStageState> active,
+                        size_t begin, size_t end, const PipelineContext& ctx) {
+  if (end + 1 >= active.size() || active[end].layout->publications.empty() ||
+      ctx.grant.SpillRequested())
+    return end;
+  const size_t granted = ctx.grant.GrantedBytes();
+  const size_t available =
+      ctx.grant.Unlimited()
+          ? ctx.OperatorBudgetBytes()
+          : granted - std::min(granted, ctx.grant.UsedBytes());
+  size_t floor = 0;
+  for (size_t i = begin; i + 1 < active.size(); ++i) {
+    const auto& st = active[i];
+    const auto& layout = *st.layout;
+    const auto* sink = dynamic_cast<const OocHashBuildSink*>(st.sink.get());
+    if (!sink || !sink->State() || !sink->State()->publication ||
+        !layout.ready_after || st.inherited || st.output_binding ||
+        !st.source || st.source->HasRuntimeFilterDependency())
+      break;
+    floor = std::max(floor, sink->MinWorkerBudgetBytes());
+    if (available / (i + 1 - begin) < floor) break;
+    if (i < end) continue;
+    // Do not cross a prefix-only dependency or a lazy/opaque boundary.
+    if (layout.publications.empty() || !HasExactPublications(layout)) break;
+    ++end;
+  }
+  return end;
+}
+
+// All workers can drain newly released stages. No worker blocks waiting for
+// a predecessor, including when the pool admits only one worker.
+template <class Execute>
+Status RunBuildGroup(std::span<const PipelineStageState> active, size_t begin,
+                     size_t end, Execute execute) {
+  struct Node {
+    size_t pending{};
+    std::vector<size_t> readers;
+    Status status{Status::kSuccess};
+  };
+  std::vector<Node> nodes(end - begin);
+  std::vector<size_t> ready;
+  ready.reserve(nodes.size());
+  for (size_t i = begin; i < end; ++i) {
+    for (const auto& edge : active[i].layout->publications) {
+      if (edge.writer < begin) continue;
+      if (edge.writer >= i) return Status::kInvalidArgument;
+      nodes[edge.writer - begin].readers.push_back(i - begin);
+      ++nodes[i - begin].pending;
+    }
+    if (nodes[i - begin].pending == 0) ready.push_back(i - begin);
+  }
+  std::mutex mu;
+  size_t next = 0;
+  const size_t initial = ready.size();
+  if (!initial) return Status::kInvalidArgument;
+  RETURN_IF_FAIL(RunParallelTasks(initial, [&](size_t) {
+    for (;;) {
+      size_t slot;
+      {
+        std::scoped_lock lock(mu);
+        if (next == ready.size()) return;
+        slot = ready[next++];
+      }
+      auto& node = nodes[slot];
+      node.status = execute(begin + slot);
+      if (!node.status.ok() || node.readers.empty()) continue;
+      // Publish() succeeded. The ready queue mutex publishes the effects
+      // of every writer to the worker which opens the reader.
+      std::scoped_lock lock(mu);
+      for (size_t reader : node.readers)
+        if (--nodes[reader].pending == 0) ready.push_back(reader);
+    }
+  }));
+  for (const auto& node : nodes) RETURN_IF_FAIL(node.status);
+  return next == nodes.size() ? Status::kSuccess : Status::kInvalidArgument;
+}
+}  // namespace
 
 Status PipelineExecutor::Initialize() {
   if (initialized_) {
@@ -1713,28 +1834,33 @@ Status PipelineExecutor::Initialize() {
       ++i;
       continue;
     }
-    const size_t wave_end = ctx_->permitted_dop > 1
-                                ? StageWaveEnd(graph_.stages, i, stages_)
-                                : i + 1;
-    ctx_->BeginWave(std::span(stages_).subspan(i, wave_end - i));
-    if (wave_end > i + 1) {
-      const size_t wave_len = wave_end - i;
-      std::vector<Status> wave_statuses(wave_len, Status::kSuccess);
+    const size_t initial_end = ctx_->permitted_dop > 1
+                                   ? StageWaveEnd(graph_.stages, i, stages_)
+                                   : i + 1;
+    const size_t end = initial_end > i + 1 && !frame_
+                           ? ExtendBuildGroup(stages_, i, initial_end, *ctx_)
+                           : initial_end;
+    ctx_->BeginWave(std::span(stages_).subspan(i, end - i));
+    if (end > i + 1) {
       const int64_t deadline_ns = Transaction::ThreadStatementDeadlineNs();
-      const Status wave_st = RunParallelTasks(wave_len, [&](size_t offset) {
+      auto execute = [&](size_t id) {
         Transaction::ScopedThreadStatementDeadline deadline_guard(deadline_ns);
         OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics, &ctx_->grant);
-        wave_statuses[offset] = ExecuteBlockingStage(&stages_[i + offset]);
-      });
-      RETURN_IF_FAIL(wave_st);
-      for (const Status& st : wave_statuses) {
-        RETURN_IF_FAIL(st);
+        return ExecuteBlockingStage(&stages_[id]);
+      };
+      if (end > initial_end) {
+        RETURN_IF_FAIL(RunBuildGroup(stages_, i, end, execute));
+      } else {
+        std::vector<Status> statuses(end - i, Status::kSuccess);
+        RETURN_IF_FAIL(RunParallelTasks(end - i, [&](size_t offset) {
+          statuses[offset] = execute(i + offset);
+        }));
+        for (const Status& st : statuses) RETURN_IF_FAIL(st);
       }
-      i = wave_end;
     } else {
       RETURN_IF_FAIL(ExecuteBlockingStage(&stages_[i]));
-      ++i;
     }
+    i = end;
   }
 
   PipelineStageState& root = stages_.back();

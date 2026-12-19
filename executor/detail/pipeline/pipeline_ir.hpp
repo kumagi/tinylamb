@@ -629,6 +629,13 @@ struct PipelineStage {
   // can start. Unspecified dependencies make a serial boundary.
   std::optional<size_t> ready_after{};
   std::optional<LambValue> completion{};
+  // Direct filter dependencies. ready_after remains a conservative prefix
+  // fence for callers that cannot identify the individual publications.
+  struct Publication {
+    size_t writer;
+    LambValue ready;
+  };
+  std::vector<Publication> publications{};
 };
 
 // Per-execution storage. Dependencies, scheduling metadata and compiled

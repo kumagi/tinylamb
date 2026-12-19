@@ -52,6 +52,82 @@ namespace tinylamb {
 namespace {
 using namespace pipeline_p3a_test;
 
+TEST(PipelineP3aTest, FilterConsumersWaitForAllNamedHashPublications) {
+  struct Reader final : PipelineSource {
+    std::vector<std::shared_ptr<OocHashJoinContext>> writers;
+    bool fail{}, opened{};
+    Status Open(PipelineContext*) override {
+      opened = true;
+      if (fail) return Status::kNoSpace;
+      for (const auto& writer : writers)
+        if (writer->published_ready != writer->publication->build.Ready())
+          return Status::kInvalidArgument;
+      return Status::kSuccess;
+    }
+    StatusOr<bool> NextBatch(PipelineContext*, DataChunk*, size_t) override {
+      return false;
+    }
+    std::string Describe() const override { return "Reader"; }
+  };
+  for (bool fail : {false, true}) {
+    PipelineGraph graph;
+    graph.requested_dop = 4;
+    graph.output_schema = Schema("t", {Column("k", ValueType::kInt64)});
+    std::vector<std::shared_ptr<OocHashJoinContext>> writers;
+    std::vector<std::shared_ptr<Reader>> readers;
+    for (size_t i = 0; i < 4; ++i) {
+      OocHashJoinSpec spec;
+      spec.left_schema = spec.right_schema = graph.output_schema;
+      spec.left_cols = spec.right_cols = {0};
+      auto state = std::make_shared<OocHashJoinContext>(std::move(spec));
+      const LambHashBuild build{10 + i};
+      state->publication = OocHashJoinContext::Publication{build, i};
+      writers.push_back(state);
+      auto& stage = graph.stages.emplace_back();
+      stage.id = i;
+      stage.source = readers.emplace_back(std::make_shared<Reader>());
+      stage.sink = std::make_shared<OocHashBuildSink>(state);
+      stage.ready_after = 0;
+      stage.completion = build.Done();
+    }
+    auto& root = graph.stages.emplace_back();
+    root.id = 4;
+    root.source = std::make_shared<RowVectorSource>(std::vector<Row>{});
+    readers[0]->fail = fail;
+
+    // Preserve a stronger legacy fence even when a later direct edge
+    // happens to have a larger ordinal.
+    auto opaque = graph;
+    opaque.stages[3].ready_after = 1;
+    opaque.RequirePublication(2, readers[3].get());
+    opaque.RequirePublication(1, readers[3].get());
+    ASSERT_SUCCESS(opaque.Verify());
+    EXPECT_EQ(opaque.stages[3].ready_after, 3U);
+    EXPECT_TRUE(opaque.stages[3].publications.empty());
+
+    readers[2]->writers = {writers[0]};
+    readers[3]->writers = {writers[1], writers[2]};
+    graph.RequirePublication(0, readers[2].get());
+    graph.RequirePublication(2, readers[3].get());
+    graph.RequirePublication(1, readers[3].get());
+    graph.RequirePublication(2, readers[3].get());
+
+    auto& publications = graph.stages[3].publications;
+    ASSERT_EQ(publications.size(), 2U);
+    ASSERT_SUCCESS(graph.Verify());
+    std::swap(publications[0].ready, publications[1].ready);
+    EXPECT_FALSE(graph.Verify().ok());
+    std::swap(publications[0].ready, publications[1].ready);
+    PipelineExecutor exec(nullptr, std::move(graph));
+    EXPECT_TRUE(DrainExecutor(&exec).empty());
+    EXPECT_EQ(exec.GetStatus().GetCode(),
+              fail ? StatusCode::kNoSpace : StatusCode::kSuccess);
+    EXPECT_EQ(readers[2]->opened, !fail);
+    EXPECT_EQ(readers[3]->opened, !fail);
+    EXPECT_EQ(writers[3]->published_ready.has_value(), !fail);
+  }
+}
+
 TEST(PipelineP3aTest, ResumePreservesPendingInputAndCommittedPrefix) {
   class PressureSource final : public PipelineSource {
    public:
