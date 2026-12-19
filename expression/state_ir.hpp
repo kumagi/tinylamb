@@ -43,9 +43,14 @@ struct JitGroupAggSpec {
 // precede a single commit barrier so a checked failure can replay the row.
 struct LowState {
   enum class Op : uint8_t {
+    kRunHead,
     kLogicalRow,
     kPhysicalRow,
+    kMultiplicity,
+    kRunLength,
     kGroupId,
+    kStateSlot,
+    kScaleI64,
     kValid,
     kLoadColumn,
     kLoadCount,

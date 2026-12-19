@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cfenv>
+#include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -10,9 +12,41 @@
 #include <new>
 #include <type_traits>
 
+#if defined(__SSE2__)
+#include <xmmintrin.h>
+#endif
+
 #include "common/memory_budget.hpp"
+#include "common/query_grant.hpp"
 
 namespace tinylamb {
+
+bool ExactF64Sum::CanUseTwoSum() noexcept {
+#if defined(__FAST_MATH__) || FLT_EVAL_METHOD != 0
+  return false;
+#elif defined(__SSE2__)
+  // MXCSR controls SSE binary64, even when the x87 control word differs.
+  constexpr unsigned kDenormalsAreZero = 1U << 6;
+  return (_mm_getcsr() &
+          (_MM_ROUND_MASK | _MM_FLUSH_ZERO_MASK | kDenormalsAreZero)) == 0;
+#else
+  // Test both subnormal input and output without changing the worker mode.
+  volatile double tiny = std::numeric_limits<double>::denorm_min();
+  return std::fegetround() == FE_TONEAREST &&
+         std::bit_cast<uint64_t>(tiny + tiny) == 2;
+#endif
+}
+
+bool ExactF64Sum::TryInlineAdd(double a, double b, double* out) noexcept {
+  if (!CanUseTwoSum() || !std::isfinite(a) || !std::isfinite(b)) return false;
+  const double sum = a + b;
+  if (!std::isfinite(sum)) return false;
+  const double bb = sum - a;
+  if ((a - (sum - bb)) + (b - bb) != 0.0) return false;
+  *out = sum;
+  return true;
+}
+
 namespace {
 constexpr int64_t kDigit = int64_t{1} << 32;
 
@@ -52,6 +86,17 @@ double Rounded(std::span<int64_t> a, int base, bool negative) {
          std::ranges::any_of(a.first(guard), [](auto x) { return x != 0; })))
       ++mantissa;
   }
+  // The magnitude is in units of 2^-1074. Handle both ends as bits:
+  // ldexp can flush subnormals or saturate overflow under directed rounding.
+  const unsigned width = high + static_cast<unsigned>(base) * 32;
+  if (width <= 52)
+    return std::bit_cast<double>((uint64_t{negative} << 63) |
+                                 (mantissa << (base * 32)));
+  // A rounding carry may raise the top bit from exponent 1023 to 1024.
+  if (width > 2098 || (width == 2098 && mantissa == (uint64_t{1} << 53)))
+    return negative ? -std::numeric_limits<double>::infinity()
+                    : std::numeric_limits<double>::infinity();
+  // Scaling to a normal, finite value is exact in every rounding mode.
   const auto v = std::ldexp(static_cast<double>(mantissa),
                             base * 32 + static_cast<int>(shift) - 1074);
   return negative ? -v : v;
@@ -60,10 +105,15 @@ double Rounded(std::span<int64_t> a, int base, bool negative) {
 
 struct ExactF64Sum::Wide {
   std::array<int64_t, kLimbs> digits{};
-  ProcessMemoryCharge charge{MemoryPoolKind::kQuery, sizeof(Wide)};
-  Wide() {
+  ProcessMemoryCharge charge;
+  QueryMemoryGrant::LocalBatchCache reservation;
+  explicit Wide(QueryMemoryGrant* grant) : reservation(grant, 0) {
     static_assert(offsetof(Wide, digits) == 0);
-    if (!charge.Ok()) throw std::bad_alloc();
+    if (grant && !grant->Unlimited()) {
+      if (!reservation.Reserve(sizeof(Wide))) throw std::bad_alloc();
+    } else if (!charge.TryAdd(sizeof(Wide))) {
+      throw std::bad_alloc();
+    }
   }
 };
 
@@ -92,7 +142,8 @@ void ExactF64Sum::Cover(int first, int last) {
   const int lo = base_ == kEmpty ? first : std::min<int>(first, base_);
   const int hi = std::max<int>(last, last_);
   if (hi - lo > 1) {
-    auto full = std::make_unique<Wide>();
+    const auto* scope = OocQueryScope::CurrentScope();
+    auto full = std::make_unique<Wide>(scope ? scope->Grant() : nullptr);
     if (base_ != kEmpty)
       std::copy(local_.begin(), local_.end(), full->digits.begin() + base_);
     wide_.buffer = full.release();

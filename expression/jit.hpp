@@ -231,7 +231,7 @@ struct JitStageAggSpec {
 struct JitStageAggState {
   int64_t value{0};       // count, sum, min, or max
   uint64_t count{0};      // non-null count (0 => NULL result for SUM/MIN/MAX)
-  uint8_t overflow{0};    // set to 1 on checked int64 SUM overflow
+  uint8_t overflow{0};    // set on checked count or SUM overflow
   int64_t min_prefix{0};  // min running SUM prefix seen on this worker
   int64_t max_prefix{0};  // max running SUM prefix seen on this worker
 };
@@ -266,8 +266,8 @@ class JitStageProgram {
       std::span<const JitColumnEncodingSpec> column_encodings = {});
 
   // Merges `src` into `dst` for parallel worker finalization. Returns `false`
-  // (and sets `dst->overflow = 1`) iff `kind == kSumInt64` overflows signed
-  // INT64 or `src.overflow != 0` / `dst->overflow != 0`.
+  // on a failed merge. Count and SUM overflow leave the value and count
+  // unchanged and set `dst->overflow = 1`.
   [[nodiscard]] static bool MergeAggState(JitStageAggKind kind,
                                           JitStageAggState* dst,
                                           const JitStageAggState& src) noexcept;
@@ -319,6 +319,8 @@ class JitProbe {
   [[nodiscard]] explicit operator bool() const noexcept {
     return fn_ != nullptr;
   }
+  // Bucket lookups return SIZE_MAX after a full cycle without a match or
+  // vacancy.
   [[nodiscard]] size_t Bucket(const void* heads, size_t mask, uint64_t hash,
                               const int64_t* keys, const int64_t* needle,
                               const uint64_t* hashes = nullptr,
@@ -383,12 +385,18 @@ class JitGroupAggKernel {
   // `< count` means row `ret` encountered int64/double overflow or non-finite
   // double and was NOT applied (caller resumes scalar fallback at `ret`).
   // SIZE_MAX indicates allocation failure during commit. Abort the query.
-  [[nodiscard]] size_t Execute(const uint32_t* gids, size_t count,
-                               const int64_t* const* col_vals,
-                               const uint64_t* const* col_nulls,
-                               JitGroupAggSlot* slots, uint8_t* metas,
-                               const uint32_t* mapping = nullptr,
-                               size_t offset = 0) const noexcept;
+  // multiplicities gives a positive run length at each run head relative
+  // to gids (null means all ones). No run may straddle count. A rejected
+  // run leaves every slot untouched. With kRepresentatives, one input
+  // position carries the entire weight. Return offsets always index input
+  // positions, independently of how many logical rows they represent.
+  enum class Encoding : uint8_t { kExpanded, kRepresentatives };
+  [[nodiscard]] size_t Execute(
+      const uint32_t* gids, size_t count, const int64_t* const* col_vals,
+      const uint64_t* const* col_nulls, JitGroupAggSlot* slots, uint8_t* metas,
+      const uint32_t* mapping = nullptr, size_t offset = 0,
+      const uint32_t* multiplicities = nullptr,
+      Encoding encoding = Encoding::kExpanded) const noexcept;
 
   [[nodiscard]] size_t AggCount() const noexcept;
   [[nodiscard]] double CompileMilliseconds() const noexcept;

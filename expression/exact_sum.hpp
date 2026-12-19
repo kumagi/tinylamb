@@ -26,6 +26,12 @@ class ExactF64Sum {
   ExactF64Sum& operator=(ExactF64Sum&&) noexcept;
   ~ExactF64Sum();
 
+  // TwoSum requires separate binary64 operations, nearest rounding and
+  // gradual underflow on the executing thread (LazyExactSum.lean).
+  [[nodiscard]] static bool CanUseTwoSum() noexcept;
+  [[nodiscard]] static bool TryInlineAdd(double a, double b,
+                                         double* out) noexcept;
+
   struct Layout;
   // LowState and the ordinary accumulators share one nonthrowing update.
   // A masked lane need not have a destination. Zero reports allocation failure.

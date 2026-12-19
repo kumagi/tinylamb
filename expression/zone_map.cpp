@@ -55,7 +55,9 @@ void ZoneMap::Add(const Value& value) {
   ++value_count_;
   has_collated_values_ =
       has_collated_values_ || CollationOf(value) == Collation::kCaseInsensitive;
-  if (value.IsArray()) {
+  // Nested fields can have incompatible types across rows. As in the
+  // column append path, count containers without ordering their payloads.
+  if (value.IsArray() || value.IsStruct()) {
     return;
   }
   // Exclude NaN from the min/max envelope so a leading NaN does not poison it.

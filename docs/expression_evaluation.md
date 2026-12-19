@@ -18,6 +18,14 @@ subtrees into a **`BytecodeProgram`** via `BytecodeCompiler`:
    matching the `StatusOr<Value>` AST ground-truth helpers. (`EvaluateBatch`
    is a thin compatibility wrapper.)
 
+The batch evaluator probes compiled string and integer IN sets in logical
+row order. A null input or a miss against a nonempty set containing NULL
+produces an unknown result. Short or dynamic lists can reuse the operand
+through the same stack duplication and removal instructions as the row VM.
+For uncollated text with no interval metadata, vector comparisons defer
+to the row VM when both operands have timestamp syntax. Ordinary labels
+with a numeric prefix and spaces remain byte-comparable.
+
 If bytecode compilation fails, the executor falls back to per-row
 `Expression::Evaluate`.
 
@@ -65,6 +73,20 @@ types must unify (CaseExpression::ResultType kInvalid fails Compile, as
 before — such shapes stay on the AST evaluator). The fast interpreter supports the lowering's jumps and Pop operations; VARCHAR/DATE kernels delegate to canonical scalar evaluation. The `IS [NOT] NULL` unary ops are type-agnostic on both legs; `IS [NOT] TRUE/FALSE` compile into the same `kUnaryInt64` opcode for any operand type, but at evaluation time both the bytecode VM and AST require the `INT64` `BOOL` carrier (or `NULL`) and return `kInvalidArgument` for non-BOOL operands. Coverage:
 `bytecode_test.cpp` (`SearchedCase_*`) and `differential_test.cpp`.
 
+For a terminal single-WHEN CASE whose two arms only load columns or
+constants, the batch evaluator can select numeric or date values using the
+predicate vector. NULL conditions select ELSE. It validates both loads and
+the optional FLOAT64 promotion before selecting in logical row order.
+An arm containing a computation retains conditional execution.
+
+A terminal two-argument `COALESCE` or `IFNULL` can use the same vector
+selection when the fallback is a column or constant. A non-NULL first
+argument wins even when its value is zero. Computed fallbacks retain the
+short-circuit jumps. Mixed numeric arguments with a common FLOAT64 type
+can use batch bytecode because the compiler emits a promotion after the
+branches converge. Mixed NUMERIC results still require the existing
+fallback to avoid changing decimal scale.
+
 The VARCHAR/DATE fast kernels only cover non-collated, non-interval operands:
 `FastSlotFromValue` reports `kUnsupported` for collated or interval VARCHAR, so
 the fast evaluator first returns to the canonical bytecode VM, which in turn
@@ -88,6 +110,22 @@ their errors exactly like the AST's early return. `kPop` takes the depth of
 the element to drop (0 = top, its historical behaviour); `kDup` pushes a
 copy of the element at that depth. Coverage: `bytecode_test.cpp`
 (`InList_*`) and `differential_test.cpp`.
+
+Within a parallel stage, workers can share a cacheable uncorrelated
+subquery result at the same bound call site. The first evaluation still
+happens on demand. Only one-column, one-row results containing NULL,
+INT64, FLOAT64 or DATE are shared. Slots are charged to the query grant
+and released after the workers finish. Captured inputs, volatile calls,
+errors and multi-row results are never published to other workers.
+
+For IN subqueries, repeated probes of a cached single-column signed INT64
+result may reuse the same dense or sparse membership representation as a
+constant list. The index belongs to the evaluation context and the cache key
+includes captured values. Above the result cache row limit, only the index
+can be retained. A consumer requiring the original values must execute the
+subquery again. A NULL candidate makes a miss unknown, including
+under NOT IN. Unsupported domains and insufficient grant space retain the
+ordinary comparison loop.
 
 **Bytecode is the authoritative description of what a batch kernel may assume**
 about an expression (column slots, constants, operators, result type).
@@ -136,6 +174,23 @@ bytecode programs:
 
 [Pipeline control](ir/73-execution-contract.md) uses a separate LowControl program for the batch loop and stage barriers. Its compilation is independent of expression promotion thresholds. The scalar LowProgram compiler verifies the SQL type domain before emitting numeric instructions. In particular, integer opcodes cannot implicitly reinterpret dates and a FLOAT32 cast must preserve narrowing and overflow checks.
 
+Dictionary comparisons use a lookup table for the comparison result. Its source
+bitmap records NULL strings in the column. The generated comparison also checks
+both operands' SSA validity bits because a branch can select NULL in place of
+either the column or the literal pattern. When both strings look like timestamps,
+the row interpreter and dictionary lookup builder use the AST comparison rules.
+Valid timestamps compare by instant (including offsets and nanoseconds). If
+parsing fails, normal string comparison applies. The dictionary JIT excludes
+INTERVAL columns and literals because byte strings alone cannot preserve
+INTERVAL comparison rules or type errors.
+
+ORC checks the process and columnar limits on a code cache miss. If
+either finite limit falls below the existing 4 MiB minimum JIT cache
+budget, the caller uses its normal fallback for cold code. Resident
+code remains reusable. This avoids repeatedly optimizing modules under
+severe cache pressure. The module must be destroyed before its LLVM
+context on every exit, including rejected compilations.
+
 Promotion rules (default: `JitDefaultThresholdRows()` = 65,536 rows, or early promotion at `JitEarlyPromotionRows()` = 16,384 rows on a full 1,024-row batch, overridable via `TINYLAMB_JIT_THRESHOLD_ROWS` / `TINYLAMB_JIT_EARLY_PROMOTION_ROWS`) live in executor
 code and `docs/jit_profile.md`. **New JIT shapes must be justified against an
 existing bytecode program**, not against ad-hoc AST rewrites.
@@ -177,5 +232,16 @@ integer arithmetic on the significand. The accumulator handles range changes,
 special values, subnormals and periodic carries. Direct inputs with the same
 slot and update instruction share one state. Partial states merge before
 rounding, including after spill. A failed allocation in the JIT callback
-returns SIZE_MAX and stops the query with a memory error. Only arithmetic
-failures before commit permit resuming at the failed row.
+returns SIZE_MAX and stops the query with a memory error. A pre-commit arithmetic
+failure permits resuming at the failed row. Lazy TwoSum also checks the
+executing thread for round-to-nearest and gradual underflow before the
+first row. If either condition fails, scalar evaluation starts at row zero
+and uses the exact accumulator for additions and merges. Final rounding
+preserves subnormal results and rounds overflow to signed infinity even
+under directed rounding.
+
+When the exponent range grows beyond the inline digits, the accumulator
+charges its wide buffer to the active limited query grant. Outside such a
+scope it reserves space from the process query pool. The reservation lasts
+until that buffer is destroyed. The scalar compact update also propagates
+allocation failure to the pipeline error boundary.

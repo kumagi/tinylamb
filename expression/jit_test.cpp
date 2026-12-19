@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -19,10 +20,15 @@
 #include <utility>
 #include <vector>
 
+#if defined(__SSE2__)
+#include <xmmintrin.h>
+#endif
+
 #include "common/constants.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
+#include "common/query_grant.hpp"
 #include "common/regex_guard.hpp"
 #include "common/scope_exit.hpp"
 #include "common/test_util.hpp"
@@ -96,6 +102,107 @@ TEST(JitTest, ValidationPreservesSqlDateAndNumericDomains) {
     const auto bc = BytecodeCompiler::Compile(expr, schema);
     if (bc) EXPECT_FALSE(JitBranchlessProgram::CompileForChunk(*bc, schema));
   }
+}
+
+TEST(JitTest, RejectsIncompatibleDateAndAggregateInputs) {
+  const Schema schema(
+      "t", {Column("d", ValueType::kDate), Column("x", ValueType::kDouble)});
+  auto date = BytecodeCompiler::Compile(ColumnValueExp("d"), schema);
+  auto number = BytecodeCompiler::Compile(ColumnValueExp("x"), schema);
+  ASSERT_TRUE(date);
+  ASSERT_TRUE(number);
+  const JitStageAggSpec specs[] = {
+      {.kind = JitStageAggKind::kSumInt64, .expr = &*date},
+      {.kind = JitStageAggKind::kMinInt64, .expr = &*number}};
+  for (const auto& spec : specs) {
+    EXPECT_FALSE(JitStageProgram::CompileFilterAggregate(
+        nullptr, std::span(&spec, 1), schema));
+  }
+
+  uint16_t offset = 0;
+  ASSERT_TRUE(date->AddInt64Range({.lo = 0, .hi = 1}, &offset));
+  date->AddInstruction(
+      {.opcode = BytecodeOp::kInt64InRange, .operand = offset});
+  date->SetResultType(ValueType::kInt64);
+
+  EXPECT_FALSE(JitBranchlessProgram::Compile(*date, schema));
+}
+
+TEST(JitTest, RejectsMismatchedResultLaneAfterMerge) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kDouble)});
+  BytecodeProgram program;
+  using enum BytecodeOp;
+  program.AddInstruction({.opcode = kLoadColumn, .operand = 0});
+  program.AddInstruction({.opcode = kJumpIfNotNull, .jump_target = 3});
+  program.AddInstruction({.opcode = kPop});
+  program.AddInstruction({.opcode = kLoadColumn, .operand = 1});
+
+  program.SetResultType(ValueType::kInt64);
+  EXPECT_FALSE(JitBranchlessProgram::Compile(program, schema));
+  program.SetResultType(ValueType::kDouble);
+  auto jit = JitBranchlessProgram::Compile(program, schema);
+  ASSERT_TRUE(jit);
+  const int64_t a[] = {7, 0, 0}, b[] = {0, std::bit_cast<int64_t>(-0.5), 0};
+  const uint8_t an[] = {0, 1, 1}, bn[] = {0, 0, 1};
+  const JitColumnInput inputs[] = {
+      {.values = a, .nulls = an, .has_nulls = true},
+      {.values = b, .nulls = bn, .has_nulls = true}};
+  int64_t out[3]{};
+  uint8_t nulls[3]{};
+  bool any = false;
+
+  ASSERT_TRUE(jit->Evaluate(inputs, 3, out, nulls, &any));
+  EXPECT_EQ(out[0], std::bit_cast<int64_t>(7.0));
+  EXPECT_EQ(out[1], b[1]);
+  EXPECT_EQ(nulls[2], 1);
+}
+
+TEST(JitTest, RejectsInconsistentConstantDivisorBounds) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  using enum BytecodeOp;
+  for (auto op : {kDivInt64Const, kModInt64Const}) {
+    auto compile = [&](ReciprocalDivModSpec spec) {
+      BytecodeProgram program;
+      program.SetResultType(ValueType::kInt64);
+      uint16_t slot{};
+      EXPECT_TRUE(program.AddReciprocal(spec, &slot));
+      program.AddInstruction({.opcode = kLoadColumn});
+      program.AddInstruction({.opcode = op, .operand = slot});
+      return JitBranchlessProgram::Compile(program, schema);
+    };
+    auto spec = ReciprocalDivModSpec::FromDivisor(-7);
+
+    EXPECT_TRUE(compile(spec));
+    spec.abs_d = 2;
+    EXPECT_FALSE(compile(spec));
+    spec.abs_d = 7;
+    spec.recip = 0;
+    EXPECT_FALSE(compile(spec));
+  }
+}
+
+TEST(JitTest, PoppedOverflowRemainsLive) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  BytecodeProgram program;
+  using enum BytecodeOp;
+  program.SetResultType(ValueType::kInt64);
+  program.AddInstruction({.opcode = kLoadColumn});
+  program.AddInstruction({.opcode = kDup});
+  program.AddInstruction({.opcode = kAbs});
+  program.AddInstruction({.opcode = kPop});
+  auto jit = JitBranchlessProgram::Compile(program, schema);
+  ASSERT_TRUE(jit);
+  const int64_t value = INT64_MIN;
+  const JitColumnInput inputs[] = {{.values = &value}};
+  int64_t out{};
+  uint8_t flag{};
+  bool any = false;
+
+  EXPECT_FALSE(jit->Evaluate(inputs, 1, &out, &flag, &any));
 }
 
 TEST(JitTest, BranchlessProgramsSurviveCacheEviction) {
@@ -540,11 +647,26 @@ TEST(JitTest, LowMemoryProgramsExposeKeyReadsAndCommitBarrier) {
   EXPECT_EQ(
       std::ranges::count(probe, P::kCheckNulls, &LowProbe::Instruction::op), 1);
   EXPECT_EQ(state.stride, 2U);
+  for (const auto& ins : state.code) {
+    if (ins.op == S::kScaleI64)
+      EXPECT_EQ(state.code.at(ins.y).op, S::kMultiplicity);
+    if (ins.op == S::kLoadCount || ins.op == S::kStoreCount ||
+        ins.op == S::kLoadValue || ins.op == S::kStoreValue)
+      EXPECT_EQ(state.code.at(ins.x).op, S::kStateSlot);
+  }
+  EXPECT_EQ(
+      std::ranges::count(state.code, S::kScaleI64, &LowState::Instruction::op),
+      1);
+  EXPECT_EQ(
+      std::ranges::count(state.code, S::kStateSlot, &LowState::Instruction::op),
+      2);
   bool committed = false;
   size_t writes = 0;
   for (auto ins : state.code) {
     if (ins.op == S::kCommit) {
       EXPECT_FALSE(committed);
+      EXPECT_EQ(state.code.at(ins.y).op, S::kRunLength);
+      EXPECT_EQ(state.code.at(ins.y).x, ins.x);
       committed = true;
       continue;
     }
@@ -1547,6 +1669,86 @@ TEST(JitTest, StageFilterAggregateAllOpsEmptyNullOverflowAndMultiChunk) {
   EXPECT_EQ(w1.overflow, 1);
 }
 
+TEST(JitTest, FilterUsesTypedTruthAndStageCachePreservesOutputType) {
+  if (!JitInt64Kernels::CompileFilter(BinaryOperation::kEquals)) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+  for (const auto type :
+       {ValueType::kInt64, ValueType::kDate, ValueType::kDouble}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    const Schema schema("t", {Column("x", type)});
+    const auto bc = BytecodeCompiler::Compile(ColumnValueExp("x"), schema);
+    ASSERT_TRUE(bc);
+    const auto jit = JitBranchlessProgram::Compile(*bc, schema);
+    ASSERT_TRUE(jit);
+    const auto stage =
+        JitStageProgram::CompileFilterProject(&*bc, std::span(&*bc, 1), schema);
+    ASSERT_TRUE(stage);
+    EXPECT_EQ(stage->OutputType(0), type);
+    const bool dbl = type == ValueType::kDouble;
+    const std::array<int64_t, 4> values{
+        0, dbl ? std::bit_cast<int64_t>(-0.0) : 1,
+        dbl ? std::bit_cast<int64_t>(std::numeric_limits<double>::quiet_NaN())
+            : 2,
+        3};
+    const std::array<uint8_t, 4> nulls{0, 0, 0, 1};
+    const std::array<JitColumnInput, 1> cols{
+        {{.values = values.data(), .nulls = nulls.data(), .has_nulls = true}}};
+    std::array<uint8_t, 4> keep{}, out_nulls{};
+    std::array<int64_t, 4> out{};
+    std::array<int64_t*, 1> outputs{out.data()};
+    std::array<uint8_t*, 1> flags{out_nulls.data()};
+    std::array<uint8_t, 1> any_null{};
+    size_t count = 0;
+
+    ASSERT_TRUE(jit->Filter(cols, values.size(), keep.data()));
+    ASSERT_TRUE(stage->ExecuteFilterProject(cols, values.size(), outputs, flags,
+                                            &count, any_null));
+
+    const std::array<uint8_t, 4> expected{type == ValueType::kDate, !dbl, 1, 0};
+    EXPECT_EQ(keep, expected);
+    size_t n = 0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      if (expected[i]) {
+        EXPECT_EQ(out[n++], values[i]);
+      }
+    }
+    EXPECT_EQ(count, n);
+  }
+}
+
+TEST(JitTest, StageCounterFailureLeavesAllResultsUnpublished) {
+  using Kind = JitStageAggKind;
+  JitStageAggState merged{.value = 5, .count = INT64_MAX};
+  const JitStageAggState one{.value = 1, .count = 1};
+
+  EXPECT_FALSE(JitStageProgram::MergeAggState(Kind::kMinInt64, &merged, one));
+  EXPECT_EQ(merged.value, 5);
+  EXPECT_EQ(merged.count, INT64_MAX);
+  EXPECT_EQ(merged.overflow, 1);
+  if (!JitInt64Kernels::Available()) return;
+
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  const auto bc = BytecodeCompiler::Compile(ColumnValueExp("x"), schema,
+                                            BytecodeCompiler::Context::kValue);
+  ASSERT_TRUE(bc);
+  const JitStageAggSpec specs[] = {{.kind = Kind::kCountStar},
+                                   {.kind = Kind::kCountExpr, .expr = &*bc}};
+  auto stage = JitStageProgram::CompileFilterAggregate(nullptr, specs, schema);
+  ASSERT_TRUE(stage);
+  const int64_t x = 1;
+  const JitColumnInput cols[] = {{.values = &x}};
+  JitStageAggState states[] = {{}, {.value = INT64_MAX, .count = INT64_MAX}};
+
+  const bool success = stage->ExecuteFilterAggregate(cols, 1, states);
+
+  EXPECT_FALSE(success);
+  EXPECT_EQ(states[0].count, 0U);
+  EXPECT_EQ(states[1].value, INT64_MAX);
+  EXPECT_EQ(states[1].count, INT64_MAX);
+  EXPECT_EQ(states[1].overflow, 1);
+}
+
 TEST(JitTest, StageFilterAggregateMergeDetectsIntermediateSumOverflow) {
   const Schema schema("t", {Column("x", ValueType::kInt64)});
   const auto x_bc = BytecodeCompiler::Compile(
@@ -1741,6 +1943,32 @@ TEST(JitTest, StageFilterProjectReturnsSelectedInputIndices) {
   EXPECT_EQ(out_v[1], 9);
   EXPECT_EQ(sel_idx[0], 1U);
   EXPECT_EQ(sel_idx[1], 3U);
+}
+
+TEST(JitTest, TightPoolReusesResidentCodeAndDefersColdCompilation) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  auto& budget = ProcessMemoryBudget::Global();
+  const auto saved = budget.ColumnarPoolLimit();
+  const ScopeExit restore([&] { budget.SetColumnarPoolLimitForTest(saved); });
+  auto step = +[](void* frame, uint32_t value) noexcept -> int32_t {
+    *static_cast<uint32_t*>(frame) = value;
+    return 1;
+  };
+  const LowControl::Block cached[] = {{step, 134, LowControl::kExit}};
+  const LowControl::Block fresh[] = {{step, 135, LowControl::kExit}};
+  ASSERT_TRUE(LowControl(cached).Native());
+
+  budget.SetColumnarPoolLimitForTest(
+      jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes - 1);
+  LowControl hit(cached), miss(fresh);
+  uint32_t value = 0;
+  miss.Run(&value);
+  budget.SetColumnarPoolLimitForTest(saved);
+
+  EXPECT_TRUE(hit.Native());
+  EXPECT_FALSE(miss.Native());
+  EXPECT_EQ(value, 135U);
+  EXPECT_TRUE(LowControl(fresh).Native());
 }
 
 TEST(JitTest, RejectedVariantFallsBackUntilRebound) {
@@ -1964,13 +2192,16 @@ TEST(JitTest, BranchlessParameterizesInRangeDivAndModConstants) {
   ASSERT_TRUE(JitBranchlessProgram::IsFastComposeEnabled());
 
   auto make_in_range_bc = [&](int64_t lo, int64_t hi) {
-    std::vector<Expression> elems;
-    for (int64_t v = lo; v <= hi; ++v) {
-      elems.push_back(ConstantValueExp(Value(v)));
-    }
-    const Expression expr =
-        InExpressionExp(ColumnValueExp("x"), std::move(elems));
-    auto bc = BytecodeCompiler::Compile(expr, schema);
+    const Expression expr = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp("x"),
+                            BinaryOperation::kGreaterThanEquals,
+                            ConstantValueExp(Value(lo))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp("x"),
+                            BinaryOperation::kLessThanEquals,
+                            ConstantValueExp(Value(hi))));
+    auto bc = BytecodeCompiler::Compile(expr, schema,
+                                        BytecodeCompiler::Context::kFilter);
     if (!bc.has_value()) {
       ADD_FAILURE() << "expected bytecode for IN range";
       return BytecodeProgram{};
@@ -2220,6 +2451,199 @@ TEST(JitTest, ExtractDatePartAndDictVarcharCaseMatchAst) {
   EXPECT_DOUBLE_EQ(case_out.ValueAt(3).AsDouble(), 0.0);
 }
 
+TEST(JitTest, DictionaryComparisonPreservesCaseOperandNulls) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("l", ValueType::kInt64),
+            Column("r", ValueType::kInt64)});
+  DataChunk input(schema);
+  auto dict = std::make_shared<std::vector<std::string>>(
+      std::vector<std::string>{"alpha", "bravo"});
+  const uint8_t codes[] = {0, 1, 0, 1, 0, 0};
+  const uint8_t nulls[] = {0, 0, 0, 0, 1, 0};
+  const int64_t lhs[] = {1, 1, 0, 1, 1, 0};
+  const int64_t rhs[] = {1, 1, 1, 0, 1, 0};
+  input.ColumnAt(0).AppendDictCodeBatch(dict, codes, nulls, 6);
+  input.ColumnAt(1).AppendIntBatch(ValueType::kInt64, false, lhs, nullptr, 6,
+                                   nullptr);
+  input.ColumnAt(2).AppendIntBatch(ValueType::kInt64, false, rhs, nullptr, 6,
+                                   nullptr);
+  input.CommitBatchAppend(6);
+  const auto expr = BinaryExpressionExp(
+      CaseExpressionExp({{ColumnValueExp("l"), ColumnValueExp("s")}},
+                        ConstantValueExp(Value())),
+      BinaryOperation::kEquals,
+      CaseExpressionExp(
+          {{ColumnValueExp("r"), ConstantValueExp(Value("alpha"))}},
+          ConstantValueExp(Value())));
+  const auto bc = BytecodeCompiler::Compile(expr, schema);
+  ASSERT_TRUE(bc);
+  const auto jit = JitBranchlessProgram::CompileForChunk(*bc, schema);
+  ASSERT_TRUE(jit);
+  ASSERT_TRUE(jit->HasDictVarcharPreds());
+  ColumnVector out;
+
+  ASSERT_TRUE(TryEvaluateChunkWithJit(*jit, input, &out));
+
+  for (size_t i = 0; i < input.Size(); ++i) {
+    SCOPED_TRACE(i);
+    const auto row = input.RowAt(i);
+    ASSIGN_OR_ASSERT_FAIL(Value, expected, expr->TryEvaluate(row, schema));
+    ASSIGN_OR_ASSERT_FAIL(Value, interpreted, bc->TryEvaluateRow(row));
+    EXPECT_EQ(interpreted.IsNull(), expected.IsNull());
+    ASSERT_EQ(out.IsNull(i), expected.IsNull());
+    if (!expected.IsNull()) {
+      EXPECT_EQ(interpreted.AsInt64(), expected.AsInt64());
+      EXPECT_EQ(out.ValueAt(i).AsInt64(), expected.AsInt64());
+    }
+  }
+}
+
+TEST(JitTest, DictionaryComparisonPreservesIntervalTypeError) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const Value interval = Value("0-0 1 0:0:0").WithInterval();
+  const Value text("plain");
+  for (bool interval_column : {false, true}) {
+    SCOPED_TRACE(interval_column);
+    Column column("s", ValueType::kVarChar);
+    column.SetInterval(interval_column);
+    const Schema schema("t", {column});
+    const auto expr = BinaryExpressionExp(
+        ColumnValueExp("s"), BinaryOperation::kEquals,
+        ConstantValueExp(interval_column ? text : interval));
+    const auto bc = BytecodeCompiler::Compile(expr, schema);
+    ASSERT_TRUE(bc);
+    const Row row({interval_column ? interval : text});
+
+    const auto expected = expr->TryEvaluate(row, schema);
+    const auto interpreted = TryEvaluateRowAuto(*bc, row);
+    const auto jit = JitBranchlessProgram::CompileForChunk(*bc, schema);
+
+    ASSERT_FALSE(expected.HasValue());
+    EXPECT_EQ(expected.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+    ASSERT_FALSE(interpreted.HasValue());
+    EXPECT_EQ(interpreted.GetStatus().GetCode(),
+              expected.GetStatus().GetCode());
+    EXPECT_FALSE(jit);
+  }
+}
+
+TEST(JitTest, DictionaryTimestampComparisonsMatchAst) {
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  DataChunk input(schema);
+  auto dict =
+      std::make_shared<std::vector<std::string>>(std::vector<std::string>{
+          "2021-01-01 00:00:00+05:30", "2021-01-01 00:00:00+08:00",
+          "2020-12-31 18:30:00.000000001Z", "2021-01-01 00:00:00bad", "plain"});
+  const uint8_t codes[] = {0, 1, 2, 3, 4, 0};
+  const uint8_t nulls[] = {0, 0, 0, 0, 0, 1};
+  input.ColumnAt(0).AppendDictCodeBatch(dict, codes, nulls, 6);
+  input.CommitBatchAppend(6);
+
+  for (auto op :
+       {BinaryOperation::kEquals, BinaryOperation::kNotEquals,
+        BinaryOperation::kLessThan, BinaryOperation::kLessThanEquals,
+        BinaryOperation::kGreaterThan, BinaryOperation::kGreaterThanEquals}) {
+    SCOPED_TRACE(static_cast<int>(op));
+    const auto expr =
+        BinaryExpressionExp(ColumnValueExp("s"), op,
+                            ConstantValueExp(Value("2020-12-31 18:30:00Z")));
+    const auto bc = BytecodeCompiler::Compile(expr, schema);
+    ASSERT_TRUE(bc);
+
+    ASSIGN_OR_ASSERT_FAIL(ColumnVector, batch, bc->TryEvaluateBatch(input));
+    ColumnVector out;
+    if (JitInt64Kernels::Available()) {
+      const auto jit = JitBranchlessProgram::CompileForChunk(*bc, schema);
+      ASSERT_TRUE(jit);
+      ASSERT_TRUE(jit->HasDictVarcharPreds());
+      ASSERT_TRUE(TryEvaluateChunkWithJit(*jit, input, &out));
+    }
+
+    for (size_t i = 0; i < input.Size(); ++i) {
+      SCOPED_TRACE(i);
+      const auto row = input.RowAt(i);
+      ASSIGN_OR_ASSERT_FAIL(Value, expected, expr->TryEvaluate(row, schema));
+      ASSIGN_OR_ASSERT_FAIL(Value, interpreted, TryEvaluateRowAuto(*bc, row));
+      EXPECT_EQ(interpreted, expected);
+      EXPECT_EQ(batch.ValueAt(i), expected);
+      if (JitInt64Kernels::Available()) {
+        EXPECT_EQ(out.ValueAt(i), expected);
+      }
+    }
+  }
+}
+
+TEST(JitTest, DictionaryCacheDistinguishesEqualLengthPatterns) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const Schema schema("t", {Column("s", ValueType::kVarChar)});
+  DataChunk input(schema);
+  auto dict = std::make_shared<std::vector<std::string>>(
+      std::vector<std::string>{"alpha", "bravo"});
+  const uint8_t codes[] = {0, 1};
+  input.ColumnAt(0).AppendDictCodeBatch(dict, codes, nullptr, 2, nullptr);
+  input.CommitBatchAppend(2);
+
+  for (size_t i : {0U, 1U, 0U}) {
+    auto expr =
+        BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(std::string((*dict)[i]))));
+    auto bc = BytecodeCompiler::Compile(expr, schema);
+    ASSERT_TRUE(bc);
+    auto jit = JitBranchlessProgram::CompileForChunk(*bc, schema);
+    ASSERT_TRUE(jit);
+    ColumnVector out;
+    ASSERT_TRUE(TryEvaluateChunkWithJit(*jit, input, &out));
+
+    EXPECT_EQ(out.ValueAt(i).AsInt64(), 1);
+    EXPECT_EQ(out.ValueAt(1 - i).AsInt64(), 0);
+  }
+}
+
+TEST(JitTest, FullProbeStopsAfterOneCycleWithoutWriting) {
+  size_t heads[] = {0, 1};
+  int64_t keys[] = {11, 22};
+  LowProbe::Entry entries[3]{};
+  const int64_t miss = 33;
+  const JitProbe compiled({LowProbe::Layout::kInline, 1});
+
+  EXPECT_EQ(compiled.Link(heads, 1, keys, entries, 2, 7, 1, miss, 0),
+            LowProbe::InsertResult::kOverflow);
+  EXPECT_EQ(JitProbe().Link(heads, 1, keys, entries, 2, 7, 1, miss, 0),
+            LowProbe::InsertResult::kOverflow);
+  if (compiled) {
+    EXPECT_EQ(compiled.Bucket(heads, 1, 1, keys, &miss), SIZE_MAX);
+    size_t out = 0;
+    ASSERT_TRUE(
+        compiled.FindBatch(heads, 1, keys, &miss, nullptr, 0, 0, 1, &out));
+    EXPECT_EQ(out, SIZE_MAX);
+  }
+  EXPECT_EQ(heads[0], 0U);
+  EXPECT_EQ(heads[1], 1U);
+}
+
+TEST(JitTest, PackedProbeSkipsNullPayloadAndChecksArenaBytes) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const JitProbe probe({LowProbe::Layout::kPackedGroup, 3});
+  ASSERT_TRUE(probe);
+  const uint32_t heads[] = {0, UINT32_MAX};
+  const uint64_t hashes[] = {2};
+  const uint16_t nulls[] = {1};
+  const int64_t keys[] = {17, 42, (int64_t{8} << LowProbe::kOffsetBits) | 1};
+  const int64_t words[] = {99, 42, 0};
+  LowProbe::PackedKey key{.words = words, .arena = "_abcd\0efg", .parts = {}};
+  auto lookup = [&] {
+    return probe.PackedBucket(heads, 1, 2, keys, key, hashes, nulls, 1);
+  };
+
+  key.parts[2] = {"abcd\0efg", 8};
+  EXPECT_EQ(lookup(), 0U);
+  key.parts[2] = {"abcd\0efx", 8};
+  EXPECT_EQ(lookup(), 1U);
+  key.parts[2] = {"abcd\0efgh", 9};
+  EXPECT_EQ(lookup(), 1U);
+}
+
 TEST(JitTest, HashProbeWrapsAndResolvesNullAndKeyCollisions) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   const JitProbe direct({LowProbe::Layout::kInline, 1});
@@ -2241,6 +2665,64 @@ TEST(JitTest, HashProbeWrapsAndResolvesNullAndKeyCollisions) {
   nulls[2] = 0;
   EXPECT_EQ(indirect.Bucket(ids, 3, 3, tuples, tuples + 4, hashes, nulls, 1),
             2U);
+}
+
+TEST(JitTest, WeightedRowsComposeSelectionAndCommitWholeRuns) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const JitGroupAggSpec specs[] = {{.kind = JitStageAggKind::kCountStar},
+                                   {.kind = JitStageAggKind::kSumInt64,
+                                    .meta_kind_byte = 1,
+                                    .nullable = true}};
+  const auto kernel = JitGroupAggKernel::Compile(specs);
+  ASSERT_TRUE(kernel);
+  const uint32_t groups[] = {0, 0, 1, 1, 0};
+  const uint32_t weights[] = {2, 0, 2, 0, 1};
+  const uint32_t rows[] = {0, 1, 1, 0, 0, 2};
+  const int64_t data[] = {7, INT64_MAX, 1};
+  const uint64_t nulls[] = {1};
+  const int64_t* cols[] = {nullptr, data};
+  const uint64_t* bits[] = {nullptr, nulls};
+  JitGroupAggSlot slots[4] = {{1, 0}, {1, -INT64_MAX}, {}, {}};
+  uint8_t tags[4] = {0, 1, 0, 0};
+
+  const auto done =
+      kernel->Execute(groups, 5, cols, bits, slots, tags, rows, 1, weights);
+
+  EXPECT_EQ(done, 4U);
+  EXPECT_EQ(slots[0].count, 3);
+  EXPECT_EQ(slots[1].count, 3);
+  EXPECT_EQ(slots[1].value, INT64_MAX);
+  EXPECT_EQ(slots[2].count, 2);
+  EXPECT_EQ(slots[3].count, 0);
+  EXPECT_EQ(tags[3], 0);
+  EXPECT_EQ(
+      kernel->Execute(groups, 1, cols, bits, slots, tags, rows, 1, weights),
+      0U);
+  EXPECT_EQ(slots[0].count, 3);
+}
+
+TEST(JitTest, RepresentativeRowsAdvanceOnePositionAndCommitAtomically) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const JitGroupAggSpec specs[] = {
+      {.kind = JitStageAggKind::kCountStar},
+      {.kind = JitStageAggKind::kSumInt64, .meta_kind_byte = 1}};
+  const auto kernel = JitGroupAggKernel::Compile(specs);
+  ASSERT_TRUE(kernel);
+  const uint32_t groups[] = {0, 0, 0}, weights[] = {4097, 3, 2},
+                 mapping[] = {1, 0, 2};
+  const int64_t data[] = {-1, 5, INT64_MAX};
+  const int64_t* cols[] = {nullptr, data};
+  JitGroupAggSlot slots[2]{};
+  uint8_t tags[2]{};
+
+  auto done =
+      kernel->Execute(groups, 3, cols, nullptr, slots, tags, mapping, 0,
+                      weights, JitGroupAggKernel::Encoding::kRepresentatives);
+
+  EXPECT_EQ(done, 2U);
+  EXPECT_EQ(slots[0].count, 4100);
+  EXPECT_EQ(slots[1].count, 4100);
+  EXPECT_EQ(slots[1].value, 4097 * 5 - 3);
 }
 
 TEST(JitTest, CounterOverflowLeavesAllStateUntouched) {
@@ -2332,6 +2814,37 @@ TEST(JitTest, ExactStateMatchesSerializedScalarDigitsAcrossWindows) {
     actual[i].Append(&b);
     EXPECT_EQ(a, b) << i;
   }
+}
+
+TEST(ExactF64SumTest, WideAllocationUsesActiveGrantAndCanRetryAfterDenial) {
+  auto& budget = ProcessMemoryBudget::Global();
+  QueryMemoryCoordinator coordinator(&budget);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coordinator.AcquireGrant(1U << 20));
+  ASSERT_FALSE(grant.Unlimited());
+  OocQueryMetrics metrics;
+  OocQueryScope scope(&metrics, &grant);
+  QueryMemoryGrant::LocalBatchCache blocker(&grant, 0);
+  const auto bytes = budget.QueryUsed();
+  const double tiny = std::numeric_limits<double>::denorm_min();
+
+  {
+    ExactF64Sum sum;
+    sum.Add(1.0);
+    ASSERT_TRUE(blocker.Reserve(grant.GrantedBytes()));
+    EXPECT_EQ(ExactF64Sum::TryAddBits(&sum, std::bit_cast<uint64_t>(tiny), 1),
+              0U);
+    EXPECT_EQ(sum.Round(), 1.0);
+    blocker.ReleaseAll();
+
+    sum.Add(tiny);
+    sum.Add(-1.0);
+
+    EXPECT_EQ(sum.Round(), tiny);
+    EXPECT_GT(grant.UsedBytes(), 0U);
+    EXPECT_EQ(budget.QueryUsed(), bytes);
+  }
+  EXPECT_EQ(grant.UsedBytes(), 0U);
 }
 
 TEST(ExactF64SumTest, MergeIsIndependentOfOrderAndPreservesLowerBitsOnSpill) {
@@ -2486,6 +2999,87 @@ TEST(JitTest, GroupAggKernelFusesCountSumAvgMinMaxAndHandlesOverflow) {
   EXPECT_EQ(ovf_slots[1].value, std::numeric_limits<int64_t>::max());
 }
 
+TEST(ExactF64SumTest,
+     InlineUpdatesRequireExactArithmeticAndLeaveStateOnRejection) {
+  std::fenv_t saved;
+  ASSERT_EQ(std::fegetenv(&saved), 0);
+  const ScopeExit restore([&] { std::fesetenv(&saved); });
+  const double tiny = std::numeric_limits<double>::denorm_min();
+  double sum = 11;
+
+  ASSERT_EQ(std::fesetround(FE_DOWNWARD), 0);
+  EXPECT_FALSE(ExactF64Sum::TryInlineAdd(1.0, 2.0, &sum));
+  ASSERT_EQ(std::fesetenv(&saved), 0);
+  EXPECT_FALSE(ExactF64Sum::TryInlineAdd(1.0, tiny, &sum));
+  EXPECT_FALSE(ExactF64Sum::TryInlineAdd(
+      1.0, std::numeric_limits<double>::infinity(), &sum));
+  EXPECT_FALSE(ExactF64Sum::TryInlineAdd(
+      1.0, std::numeric_limits<double>::quiet_NaN(), &sum));
+  EXPECT_EQ(sum, 11);
+  ASSERT_TRUE(ExactF64Sum::TryInlineAdd(tiny, tiny, &sum));
+  EXPECT_EQ(std::bit_cast<uint64_t>(sum), 2U);
+}
+
+TEST(ExactF64SumTest, ScalarFallbackRoundsAtBothBinary64Boundaries) {
+  ExactF64Sum tiny, huge, overflow;
+  tiny.Add(-0x1p-1074);
+  tiny.Add(-0x1p-1074);
+  huge.Add(std::numeric_limits<double>::max());
+  huge.Add(0x1p970);  // Half an ulp, ties to infinity.
+  overflow.Add(std::numeric_limits<double>::max());
+  overflow.Add(std::numeric_limits<double>::max());
+  std::fenv_t saved;
+  ASSERT_EQ(std::fegetenv(&saved), 0);
+  const ScopeExit restore([&] { std::fesetenv(&saved); });
+
+  ASSERT_EQ(std::fesetround(FE_DOWNWARD), 0);
+#if defined(__SSE2__)
+  _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+#endif
+
+  EXPECT_EQ(std::bit_cast<uint64_t>(tiny.Round()), (uint64_t{1} << 63) | 2);
+  EXPECT_EQ(huge.Round(), std::numeric_limits<double>::infinity());
+  EXPECT_EQ(overflow.Round(), std::numeric_limits<double>::infinity());
+}
+
+TEST(JitTest, LazySumChecksWorkerEnvironmentBeforeCommit) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const JitGroupAggSpec specs[] = {
+      {.kind = JitStageAggKind::kCountStar},
+      {.kind = JitStageAggKind::kSumDouble, .lazy_exact_f64 = true}};
+  const auto kernel = JitGroupAggKernel::Compile(specs);
+  ASSERT_TRUE(kernel);
+  const uint32_t ids[] = {0};
+  const int64_t tiny = 1;  // Least positive binary64 subnormal, as bits.
+  const int64_t* values[] = {nullptr, &tiny};
+  const uint64_t* nulls[] = {nullptr, nullptr};
+  JitGroupAggSlot slots[2]{};
+  uint8_t tags[2]{};
+  auto run = [&] {
+    return kernel->Execute(ids, 1, values, nulls, slots, tags);
+  };
+  std::fenv_t saved;
+  ASSERT_EQ(std::fegetenv(&saved), 0);
+  const ScopeExit restore([&] { std::fesetenv(&saved); });
+
+  ASSERT_EQ(std::fesetround(FE_UPWARD), 0);
+  EXPECT_EQ(run(), 0U);
+  EXPECT_EQ(slots[0].count, 0);
+  EXPECT_EQ(tags[1], 0);
+  ASSERT_EQ(std::fesetenv(&saved), 0);
+#if defined(__SSE2__)
+  _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+  EXPECT_EQ(run(), 0U);
+  EXPECT_EQ(slots[0].count, 0);
+  ASSERT_EQ(std::fesetenv(&saved), 0);
+#endif
+
+  ASSERT_EQ(run(), 1U);
+  ASSERT_EQ(run(), 1U);
+  EXPECT_EQ(slots[0].count, 2);
+  EXPECT_EQ(slots[1].value, 2);
+}
+
 TEST(JitTest, GroupAggKernelLazyExactF64StaysInlineAndPromotesAtomically) {
   if (!JitInt64Kernels::Available()) {
     GTEST_SKIP() << "LLVM JIT unavailable";
@@ -2508,6 +3102,14 @@ TEST(JitTest, GroupAggKernelLazyExactF64StaysInlineAndPromotesAtomically) {
   const std::array<const uint64_t*, 2> col_nulls = {nullptr, nullptr};
   std::array<JitGroupAggSlot, 4> slots{};
   std::array<uint8_t, 4> metas{};
+
+  const uint32_t repeated[] = {2, 0};
+  EXPECT_EQ(kernel->Execute(gids.data(), 2, col_vals.data(), col_nulls.data(),
+                            slots.data(), metas.data(), nullptr, 0, repeated),
+            0U);
+  EXPECT_EQ(slots[0].count, 0);
+  EXPECT_EQ(slots[1].count, 0);
+  EXPECT_EQ(metas[1], 0U);
 
   // Rows 0,1 (10.0 + 20.0) and row 2 (0.1 into empty) succeed inline; row 3
   // (0.1 + 0.2 has non-zero TwoSum rounding error) bails out atomically before

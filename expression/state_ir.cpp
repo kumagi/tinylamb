@@ -37,9 +37,12 @@ LowState LowState::Lower(std::span<const JitGroupAggSpec> specs) {
   using O = LowState::Op;
   LowState p;
   p.stride = specs.size();
-  auto logical = p.Emit({O::kLogicalRow, 0});
+  auto head = p.Emit({O::kRunHead, 0});
+  auto logical = p.Emit({O::kLogicalRow, 0, head});
   auto physical = p.Emit({O::kPhysicalRow, 0, logical});
-  auto gid = p.Emit({O::kGroupId, 0});
+  auto weight = p.Emit({O::kMultiplicity, 0, head});
+  auto step = p.Emit({O::kRunLength, 0, weight});
+  auto gid = p.Emit({O::kGroupId, 0, head});
   std::vector<LowState::Instruction> writes;
   for (size_t a = 0; a < specs.size(); ++a) {
     const auto& s = specs[a];
@@ -47,9 +50,10 @@ LowState LowState::Lower(std::span<const JitGroupAggSpec> specs) {
     auto nn =
         p.Emit({O::kValid, a, row, 0, 0, 0,
                 static_cast<uint8_t>(s.nullable && s.kind != Agg::kCountStar)});
-    auto cnt = p.Emit({O::kLoadCount, a, gid});
-    auto next = p.Emit({O::kIncrement, a, cnt, nn});
-    writes.push_back({O::kStoreCount, a, gid, next});
+    auto slot = p.Emit({O::kStateSlot, a, gid});
+    auto cnt = p.Emit({O::kLoadCount, a, slot});
+    auto next = p.Emit({O::kIncrement, a, cnt, nn, weight});
+    writes.push_back({O::kStoreCount, a, slot, next});
     O op;
     switch (s.kind) {
       case Agg::kCountStar:
@@ -78,13 +82,14 @@ LowState LowState::Lower(std::span<const JitGroupAggSpec> specs) {
         return {};
     }
     auto val = p.Emit({O::kLoadColumn, a, row});
-    auto old = p.Emit({O::kLoadValue, a, gid});
+    if (op == O::kSumI64) val = p.Emit({O::kScaleI64, a, val, weight});
+    auto old = p.Emit({O::kLoadValue, a, slot});
     // Mutable exact sums are touched only after every fallible update of
     // this input row has passed. A rejected row can then be replayed once.
     if (op == O::kAddExactF64 && s.lazy_exact_f64) {
-      auto cand = p.Emit({O::kTwoSumF64, a, gid, old, val, nn,
+      auto cand = p.Emit({O::kTwoSumF64, a, slot, old, val, nn,
                           static_cast<uint8_t>(s.input_is_int64)});
-      writes.push_back({O::kAddLazyExactF64, a, gid, val, nn, cand,
+      writes.push_back({O::kAddLazyExactF64, a, slot, val, nn, cand,
                         static_cast<uint8_t>(s.input_is_int64)});
       continue;
     }
@@ -94,12 +99,15 @@ LowState LowState::Lower(std::span<const JitGroupAggSpec> specs) {
     } else {
       auto update = p.Emit(
           {op, a, old, val, cnt, nn, static_cast<uint8_t>(s.input_is_int64)});
-      writes.push_back({O::kStoreValue, a, gid, update});
+      writes.push_back({O::kStoreValue, a, slot, update});
     }
     if (s.meta_kind_byte)
-      writes.push_back({O::kStoreTag, a, gid, cnt, nn, 0, s.meta_kind_byte});
+      writes.push_back({O::kStoreTag, a, slot, cnt, nn, 0, s.meta_kind_byte});
   }
-  p.Emit({O::kCommit, 0});
+  bool exact = false;
+  for (const auto& w : writes)
+    exact |= w.op == O::kAddExactF64 || w.op == O::kAddLazyExactF64;
+  p.Emit({O::kCommit, 0, weight, step, 0, 0, static_cast<uint8_t>(exact)});
   for (auto write : writes) p.Emit(write);
   return p;
 }

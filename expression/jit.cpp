@@ -33,6 +33,7 @@
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "common/value_type.hpp"
+#include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
 #include "expression/control_ir.hpp"
 #include "expression/data_chunk.hpp"
@@ -202,9 +203,22 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
   jit_ = std::move(*jit);
 }
 std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
-    unique_ptr<llvm::Module> module, unique_ptr<llvm::LLVMContext> context,
+    unique_ptr<llvm::Module> input, unique_ptr<llvm::LLVMContext> context,
     std::string_view dump_tag) {
+  // All exits must destroy the module before its context, independent of
+  // the compiler's parameter destruction order.
+  auto module = std::move(input);
   if (!jit_ || !jtmb_ || !module || !context) {
+    return nullptr;
+  }
+  // Cache hits never reach this point. If the entire pool cannot hold
+  // even the minimum code cache, compiling on every correlated activation
+  // can dominate execution while repeatedly displacing other live data.
+  const auto& budget = ProcessMemoryBudget::Global();
+  const size_t columnar = budget.ColumnarPoolLimit();
+  if ((columnar && columnar < JitCacheRegistry::kMinGlobalBudgetBytes) ||
+      (!budget.Unlimited() &&
+       budget.Limit() < JitCacheRegistry::kMinGlobalBudgetBytes)) {
     return nullptr;
   }
   auto machine = jtmb_->createTargetMachine();
@@ -726,6 +740,7 @@ void AppendProgramInstructionsKey(const ValidatedProgram& prog,
                                   span<const uint16_t> col_map,
                                   ValidatedProgram* bind, string* key) {
   using enum Op;
+  key->append("rt=" + Str(prog.result_type) + ";");
   auto slot = [&](size_t pc, std::initializer_list<int64_t> vals) {
     const auto idx = static_cast<uint32_t>(bind->bound_consts.size());
     bind->inst_const_slot[pc] = idx;
@@ -746,6 +761,11 @@ void AppendProgramInstructionsKey(const ValidatedProgram& prog,
       const Value& c = prog.constants[in.operand];
       if (c.IsNull()) {
         key->append("N");
+      } else if (c.type == ValueType::kVarChar) {
+        // The dictionary predicate is stored in the shared compiled spec.
+        // Length-prefix the bytes, including embedded NULs and key delimiters.
+        const auto text = c.value.varchar_value;
+        key->append("S" + Str(text.size()) + ":").append(text);
       } else if (c.type == ValueType::kDouble) {
         const auto bits = std::bit_cast<int64_t>(c.value.double_value);
         key->append(bind != nullptr ? ("D" + slot(pc, {bits}))
@@ -827,6 +847,8 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
   if ((rt != ValueType::kInt64 && rt != ValueType::kDate &&
        rt != ValueType::kDouble) ||
       program.Instructions().empty() ||
+      // Constant binding reserves at most three uint32-indexed words per PC.
+      program.Instructions().size() > UINT32_MAX / 3 ||
       (!schema_encs.empty() && schema_encs.size() != schema.ColumnCount())) {
     return std::nullopt;
   }
@@ -857,8 +879,8 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
     uint16_t aux{0};
   };
   vector<vector<SlotInfo>> slot_kinds(n + 1);
-  auto is_int_or_date = [](SlotKind k) noexcept {
-    return k == SlotKind::kNull || k == SlotKind::kInt || k == SlotKind::kDate;
+  auto is_int_lane = [](SlotKind k) noexcept {
+    return k == SlotKind::kNull || k == SlotKind::kInt;
   };
   auto is_numeric = [](SlotKind k) noexcept {
     return k == SlotKind::kNull || k == SlotKind::kInt ||
@@ -909,7 +931,7 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
       const bool is_dbl = (c.Type() == ValueType::kDouble);
       const bool is_vc =
           (allow_dict_varchar && c.Type() == ValueType::kVarChar &&
-           c.GetCollation() == 0);
+           c.GetCollation() == 0 && !c.IsInterval());
       if (is_vc) {
         if (!live) {
           ok = true;
@@ -949,7 +971,7 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
       const bool is_dbl = !is_null && c.type == ValueType::kDouble;
       const bool is_vc = !is_null && allow_dict_varchar &&
                          c.type == ValueType::kVarChar &&
-                         !c.IsCaseInsensitive();
+                         !c.IsCaseInsensitive() && !c.IsInterval();
       if (is_null || is_int || is_date || is_dbl || is_vc) {
         if (is_dbl) {
           out.has_double_ops = true;
@@ -1066,7 +1088,10 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
       if (IsSupportedBranchlessUnary(in.unary)) {
         if (!live) {
           ok = true;
-        } else if (d >= 1 && is_int_or_date(cur.back().kind)) {
+        } else if (d >= 1 && (is_int_lane(cur.back().kind) ||
+                              (cur.back().kind == SlotKind::kDate &&
+                               (in.unary == UO::kIsNull ||
+                                in.unary == UO::kIsNotNull)))) {
           cur.back() = {SlotKind::kInt, 0};
           ok = prop(pc + 1, cur);
         }
@@ -1086,7 +1111,7 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
       out.has_fallible_ops = true;
       if (!live) {
         ok = true;
-      } else if (d >= 1 && is_int_or_date(cur.back().kind)) {
+      } else if (d >= 1 && is_int_lane(cur.back().kind)) {
         cur.back() = {SlotKind::kInt, 0};
         ok = prop(pc + 1, cur);
       }
@@ -1097,7 +1122,11 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
           r.lo <= r.hi) {
         if (!live) {
           ok = true;
-        } else if (d >= 1 && is_int_or_date(cur.back().kind)) {
+        } else if (d >= 1 &&
+                   (cur.back().kind == SlotKind::kNull ||
+                    cur.back().kind == (r.expected_type == ValueType::kDate
+                                            ? SlotKind::kDate
+                                            : SlotKind::kInt))) {
           cur.back() = {SlotKind::kInt, 0};
           ok = prop(pc + 1, cur);
         }
@@ -1105,10 +1134,14 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
     } else if ((op == kDivInt64Const || op == kModInt64Const) &&
                in.operand < out.reciprocals.size()) {
       const auto& r = out.reciprocals[in.operand];
-      if (r.abs_d >= 2 && r.divisor != 0 && r.divisor != 1 && r.divisor != -1) {
+      // ModInterval relies on the emitted quotient using this exact divisor.
+      // A hand-built bytecode side table can disagree with the divisor.
+      const auto expected = ReciprocalDivModSpec::FromDivisor(r.divisor);
+      if (expected.abs_d >= 2 && r.abs_d == expected.abs_d &&
+          r.recip == expected.recip) {
         if (!live) {
           ok = true;
-        } else if (d >= 1 && is_int_or_date(cur.back().kind)) {
+        } else if (d >= 1 && is_int_lane(cur.back().kind)) {
           cur.back() = {SlotKind::kInt, 0};
           ok = prop(pc + 1, cur);
         }
@@ -1136,8 +1169,7 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
           ok = prop(jt, cur);
         } else if (d >= 1 && cur.back().kind != SlotKind::kVarcharCol &&
                    cur.back().kind != SlotKind::kVarcharConst &&
-                   ((op != kJumpIfFalse && op != kJumpIfTrue) ||
-                    cur.back().kind != SlotKind::kDouble)) {
+                   (op == kJumpIfNotNull || is_int_lane(cur.back().kind))) {
           ok = prop(jt, cur) && prop(pc + 1, cur);
         }
       }
@@ -1146,8 +1178,14 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
       return std::nullopt;
     }
   }
-  if (depths[n] != 1 || slot_kinds[n][0].kind == SlotKind::kVarcharCol ||
-      slot_kinds[n][0].kind == SlotKind::kVarcharConst ||
+  // Select promotes mixed numeric edges. Every non-NULL exit must have
+  // the representation consumed by the stage and its output buffers.
+  const auto expected_result = rt == ValueType::kDouble ? SlotKind::kDouble
+                               : rt == ValueType::kDate ? SlotKind::kDate
+                                                        : SlotKind::kInt;
+  if (depths[n] != 1 ||
+      (slot_kinds[n][0].kind != SlotKind::kNull &&
+       slot_kinds[n][0].kind != expected_result) ||
       !ResolveColumnEncodings(out.referenced_columns, schema_encs,
                               &out.column_encodings)) {
     return std::nullopt;
@@ -1160,7 +1198,7 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
   string& k = out.cache_key;
   k.reserve((n * 12) + (out.column_encodings.size() * 8) + 64);
   k.append(out.use_const_pool ? "fc=1;" : "fc=0;");
-  k.append("rt=" + Str(out.result_type) + ";dt=");
+  k.append("dt=");
   for (uint8_t is_d : out.col_is_double) {
     k.push_back(is_d != 0 ? '1' : '0');
   }
@@ -1171,6 +1209,7 @@ optional<ValidatedProgram> ValidateForBranchlessJit(
   AppendProgramInstructionsKey(out, {}, out.use_const_pool ? &out : nullptr,
                                &k);
   out.low = LowerToLowProgram(out);
+  if (out.low.code.empty()) return std::nullopt;
   return out;
 }
 #endif  // TINYLAMB_HAS_LLVM
@@ -1252,6 +1291,9 @@ LowProgram LowerToLowProgram(const ValidatedProgram& spec) {
     }
     send(pc + 1, mask, std::move(stack));
   }
+  // A many-way merge can emit more IDs than there are bytecodes. Reject
+  // unrepresentable graphs before the first use of an ID as an index.
+  if (out.code.size() > std::numeric_limits<Id>::max()) return {};
   out.code[out.result].live = true;
   for (auto it = out.code.rbegin(); it != out.code.rend(); ++it) {
     if (!it->live) continue;
@@ -1960,12 +2002,21 @@ optional<pair<SsaLane, Val*>> EmitLowProgram(IrUnit& u,
       dst.bits = u.And(act, take);
     } else if (node.kind == K::Truth) {
       dst = {u.I64(op == kJumpIfTrue ? 1 : 0), BFalse(u)};
-    } else if (op == kLoadColumn || op == kBinaryVarchar) {
-      if (spec.inst_dense_col[pc] < cols.size())
-        dst = cols[spec.inst_dense_col[pc]];
+    } else if (op == kBinaryVarchar) {
+      // The lookup column carries the source bitmap. A Select on either
+      // operand can choose SQL NULL (LowProgramSsa.dictionaryValidity).
+      dst = cols[spec.inst_dense_col[pc]];
+      dst.is_null = u.Or(dst.is_null, u.Or(a.is_null, b.is_null));
+    } else if (op == kLoadColumn) {
+      const auto slot = spec.inst_dense_col[pc];
+      // A dictionary reference has no numeric payload. Track whether this
+      // arm selected the reference until the comparison consumes it.
+      dst = slot < cols.size() ? cols[slot] : SsaLane{z, BFalse(u)};
     } else if (op == kLoadConstant) {
       const Value& c = spec.constants[in.operand];
-      if (!c.IsNull() && c.type != ValueType::kVarChar) {
+      if (!c.IsNull() && c.type == ValueType::kVarChar) {
+        dst = {z, BFalse(u)};
+      } else if (!c.IsNull()) {
         const bool dbl = c.type == ValueType::kDouble;
         const auto raw =
             dbl ? U64(std::bit_cast<int64_t>(c.value.double_value))
@@ -2006,6 +2057,19 @@ optional<pair<SsaLane, Val*>> EmitLowProgram(IrUnit& u,
 }
 // Emits an `internal noinline` inner loop with direct `NoAlias` output pointers
 // plus an external wrapper accepting a `CompiledColDesc` array.
+// Match Value::Truthy, including both signed zeros, NaN and day zero.
+Val* EmitFilterKeep(IrUnit& u, const SsaLane& lane, ValueType type) {
+  Val* present = u.Not(lane.is_null);
+  if (type == ValueType::kDate) {
+    return present;
+  }
+  Val* bits = lane.bits;
+  if (type == ValueType::kDouble) {
+    bits = u.And(bits, u.I64(0x7fffffffffffffffULL));
+  }
+  return u.And(present, u.Ne(bits, u.I64(0)));
+}
+
 bool EmitBranchlessKernelPair(IrUnit& u, const ValidatedProgram& spec,
                               bool nullable, bool checked, bool filter_only,
                               string_view outer_name) {
@@ -2042,7 +2106,7 @@ bool EmitBranchlessKernelPair(IrUnit& u, const ValidatedProgram& spec,
     const SsaLane& fl = er->first;
     Val* ne = u.Or(acc[0], u.Or(row_err, er->second));
     if (filter_only) {
-      Val* keep = u.And(u.Not(fl.is_null), u.Ne(fl.bits, u.I64(0)));
+      Val* keep = EmitFilterKeep(u, fl, spec.result_type);
       u.StoreAt(u.i8, u.Z8(keep), outs[0], idx);
       return {ne};
     }
@@ -2336,7 +2400,21 @@ bool TryEvaluateChunkWithJit(const JitBranchlessProgram& jit,
         return false;
       }
       auto& lut = dict_luts[dpred_idx];
+      // Resolve timestamp semantics once per dictionary entry, before LLVM
+      // sees only the lookup table and codes.
+      const bool timestamp =
+          IsComparison(dpred->op) && LooksLikeTimestampText(dpred->pattern);
+      const Value rhs = timestamp ? Value(string(dpred->pattern)) : Value();
       for (size_t e = 0; e < entries.size(); ++e) {
+        if (timestamp && LooksLikeTimestampText(entries[e])) {
+          auto result =
+              TryEvaluateBinary(dpred->op, Value(string(entries[e])), rhs);
+          if (!result.HasValue() || result.Value().IsNull()) {
+            return false;
+          }
+          lut[e] = result.Value().AsInt64();
+          continue;
+        }
         lut[e] =
             EvalDictVarcharPred(dpred->op, entries[e], dpred->pattern) ? 1 : 0;
       }
@@ -2898,7 +2976,7 @@ struct StageKernelFrame {
       }
       CBr(u, u.Or(pred_err, pr->second), err_bb, pred_chk, unlikely);
       SetIP(u, pred_chk);
-      CBr(u, u.And(u.Not(pr->first.is_null), u.Ne(pr->first.bits, u.I64(0))),
+      CBr(u, EmitFilterKeep(u, pr->first, st.predicate->result_type),
           survive_bb, latch_bb);
     } else {
       CBr(u, pred_err, err_bb, survive_bb, unlikely);
@@ -3211,6 +3289,17 @@ OptS JitStageProgram::CompileFilterAggregate(
     if (!v) {
       return std::nullopt;
     }
+    // COUNT only inspects nullness. Other kernels must agree with the
+    // input representation, including DATE extrema stored as signed days.
+    const auto type = v->result_type;
+    if (agg.kind != Agg::kCountExpr &&
+        ((type == ValueType::kDate && agg.kind != Agg::kMinInt64 &&
+          agg.kind != Agg::kMaxInt64) ||
+         (type == ValueType::kDouble &&
+          (agg.kind == Agg::kMinInt64 || agg.kind == Agg::kMaxInt64 ||
+           agg.kind == Agg::kSumInt64)))) {
+      return std::nullopt;
+    }
     stage.exprs.push_back(std::move(*v));
   }
   return CompileStageModule(std::move(stage), schema, column_encodings,
@@ -3251,7 +3340,8 @@ bool JitStageProgram::MergeAggState(Agg kind, AggState* dst,
     }
     return false;
   };
-  if (dst == nullptr || dst->overflow != 0 || src.overflow != 0) {
+  if (dst == nullptr || dst->overflow != 0 || src.overflow != 0 ||
+      dst->count > INT64_MAX || src.count > INT64_MAX - dst->count) {
     return fail();
   }
   if (kind == Agg::kCountStar || kind == Agg::kCountExpr) {
@@ -3437,8 +3527,9 @@ bool JitStageProgram::ExecuteFilterAggregate(
     return true;
   }
   if (!ValidateRuntimeColumns(st.column_encodings, columns) ||
-      std::ranges::any_of(states,
-                          [](const auto& s) { return s.overflow != 0; })) {
+      std::ranges::any_of(states, [](const auto& s) {
+        return s.overflow != 0 || s.count > INT64_MAX;
+      })) {
     return false;
   }
   const bool any_nulls = AnyInputHasNulls(columns);
@@ -3456,6 +3547,17 @@ bool JitStageProgram::ExecuteFilterAggregate(
         }
       }
       return false;
+    }
+    // Counts are monotone within a slice. Check the staged endpoints before
+    // publishing any slot, including the signed SQL result of COUNT.
+    for (size_t a = 0; a < na; ++a) {
+      const auto kind = st.agg_kinds[a];
+      if (work[a].count > INT64_MAX ||
+          ((kind == Agg::kCountStar || kind == Agg::kCountExpr) &&
+           work[a].value < 0)) {
+        states[a].overflow = 1;
+        return false;
+      }
     }
     total_sel += s_sel;
     return true;
@@ -3553,7 +3655,9 @@ void EmitProbeBatch(IrUnit& u, LFn* lookup) {
   h = u.Xor(h, u.LShr(h, u.I64(kJoinHashShift2)));
   auto* pos = u.b.CreateCall(
       lookup, {heads, mask, h, keys, address, nil, nil, u.I64(0), u.I64(0)});
-  u.StoreAt(u.i64, u.LoadAt(u.i64, heads, pos), out, i);
+  auto* exhausted = u.Eq(pos, u.I64(UINT64_MAX));
+  auto* head = u.LoadAt(u.i64, heads, u.Sel(exhausted, u.I64(0), pos));
+  u.StoreAt(u.i64, u.Sel(exhausted, u.I64(UINT64_MAX), head), out, i);
   i->addIncoming(u.Add(i, u.I64(1)), probe);
   Br(u, loop);
   SetIP(u, done);
@@ -3591,6 +3695,7 @@ JitProbe::JitProbe(LowProbe probe) {
         auto* next = u.BB(fn, "collision");
         auto* done = u.BB(fn, "found_or_empty");
         llvm::PHINode* pos = nullptr;
+        Val* start = nullptr;
         Val *row = nullptr, *base = nullptr, *equal = BTrue(u);
         // Both serialized join keys and compact group keys compare bytes
         // in the generated loop. Do not read either pointer for length zero.
@@ -3614,7 +3719,7 @@ JitProbe::JitProbe(LowProbe probe) {
         for (auto ins : program) {
           switch (ins.op) {
             case ProbeOp::kStart: {
-              auto* start = u.And(hash, mask);
+              start = u.And(hash, mask);
               Br(u, loop);
               SetIP(u, loop);
               pos = u.b.CreatePHI(u.i64, 2, "bucket_index");
@@ -3701,9 +3806,11 @@ JitProbe::JitProbe(LowProbe probe) {
             case ProbeOp::kAdvance: {
               SetIP(u, next);
               auto* past = u.Add(pos, u.I64(1));
-              pos->addIncoming(u.And(past, mask), next);
+              auto* following = u.And(past, mask);
+              pos->addIncoming(following, next);
               auto* overflow = u.BB(fn, "limit");
-              CBr(u, u.Eq(past, limit), overflow, loop);
+              CBr(u, u.Or(u.Eq(past, limit), u.Eq(following, start)), overflow,
+                  loop);
               SetIP(u, overflow);
               Ret(u, u.I64(UINT64_MAX));
               break;
@@ -3777,10 +3884,12 @@ LowProbe::InsertResult JitProbe::Link(size_t* heads, size_t mask, int64_t* keys,
                                        entries, U64(entry), U64(row), hash,
                                        &key, U64(limit)));
   }
-  size_t pos = hash & mask;
+  const size_t start = hash & mask;
+  size_t pos = start;
   while (heads[pos] != SIZE_MAX && keys[pos] != key) {
     if (pos + 1 == limit) return Result::kOverflow;
     pos = (pos + 1) & mask;
+    if (pos == start) return Result::kOverflow;
   }
   const size_t head = heads[pos];
   keys[pos] = key;
@@ -3792,12 +3901,14 @@ LowProbe::InsertResult JitProbe::Link(size_t* heads, size_t mask, int64_t* keys,
 struct JitGroupAggKernel::Impl {
   using ExecFn = uint64_t (*)(const uint32_t*, uint64_t, const int64_t* const*,
                               const uint64_t* const*, JitGroupAggSlot*,
-                              uint8_t*, const uint32_t*, uint64_t);
+                              uint8_t*, const uint32_t*, uint64_t,
+                              const uint32_t*, uint64_t);
 #ifdef TINYLAMB_HAS_LLVM
   shared_ptr<const jit_detail::CompiledModuleHandle> jit;
 #endif
   ExecFn fn{nullptr};
   size_t agg_count{0};
+  bool uses_two_sum{};
   double compile_ms{0.0};
 };
 #ifdef TINYLAMB_HAS_LLVM
@@ -3867,11 +3978,13 @@ bool EmitGroupAggKernel(IrUnit& u, const LowState& p, string_view fn_name) {
   using O = LowState::Op;
   auto* slot_ty = llvm::StructType::get(*u.ctx, {u.i64, u.i64});
   auto* fn = u.CreateFn(
-      u.i64, {u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr, u.ptr, u.i64}, fn_name,
-      LFn::ExternalLinkage, {}, {0, 2, 3});
+      u.i64,
+      {u.ptr, u.i64, u.ptr, u.ptr, u.ptr, u.ptr, u.ptr, u.i64, u.ptr, u.i64},
+      fn_name, LFn::ExternalLinkage, {}, {0, 2, 3});
   auto* it = fn->arg_begin();
   Val *gids = it++, *count = it++, *values = it++, *nulls = it++, *slots = it++,
-      *tags = it++, *mapping = it++, *offset = it++;
+      *tags = it++, *mapping = it++, *offset = it++, *weights = it++,
+      *packed = it++;
   BB *entry = u.BB(fn, "entry"), *loop = u.BB(fn, "loop"),
      *body = u.BB(fn, "body"), *store = u.BB(fn, "commit"),
      *error = u.BB(fn, "reject"), *done = u.BB(fn, "done");
@@ -3886,17 +3999,18 @@ bool EmitGroupAggKernel(IrUnit& u, const LowState& p, string_view fn_name) {
   vector<Val*> v;
   Val* failed = BFalse(u);
   Ty* f64 = u.b.getDoubleTy();
+  Val* step = nullptr;
   for (const auto& ins : p.code) {
-    auto idx = [&] {
-      return u.Add(u.Mul(v[ins.x], u.I64(p.stride)), u.I64(ins.slot));
-    };
     auto addr = [&](unsigned field) {
-      return Gep(u, slot_ty, slots, {idx(), u.I32(field)});
+      return Gep(u, slot_ty, slots, {v[ins.x], u.I32(field)});
     };
     Val* res = nullptr;
     switch (ins.op) {
+      case O::kRunHead:
+        res = i;
+        break;
       case O::kLogicalRow:
-        res = u.Add(i, offset);
+        res = u.Add(v[ins.x], offset);
         break;
       case O::kPhysicalRow: {
         auto* logical = v[ins.x];
@@ -3913,9 +4027,39 @@ bool EmitGroupAggKernel(IrUnit& u, const LowState& p, string_view fn_name) {
         res = row;
         break;
       }
-      case O::kGroupId:
-        res = u.Z64(u.LoadAt(u.i32, gids, i));
+      case O::kMultiplicity: {
+        auto* unit = u.b.GetInsertBlock();
+        auto* read = u.BB(fn, "read.weight");
+        auto* join = u.BB(fn, "weighted");
+        CBr(u, u.Eq(weights, llvm::ConstantPointerNull::get(u.b.getPtrTy())),
+            join, read);
+        SetIP(u, read);
+        auto* length = u.Z64(u.LoadAt(u.i32, weights, v[ins.x]));
+        Br(u, join);
+        SetIP(u, join);
+        auto* m = u.b.CreatePHI(u.i64, 2, "multiplicity");
+        m->addIncoming(u.I64(1), unit);
+        m->addIncoming(length, read);
+        res = m;
+        failed = u.Eq(m, u.I64(0));
         break;
+      }
+      case O::kRunLength:
+        res = u.Sel(u.Eq(packed, u.I64(0)), v[ins.x], u.I64(1));
+        failed = u.Or(failed, u.Ult(u.b.CreateSub(count, i), res));
+        break;
+      case O::kGroupId:
+        res = u.Z64(u.LoadAt(u.i32, gids, v[ins.x]));
+        break;
+      case O::kStateSlot:
+        res = u.Add(u.Mul(v[ins.x], u.I64(p.stride)), u.I64(ins.slot));
+        break;
+      case O::kScaleI64: {
+        auto* wide = u.b.getInt128Ty();
+        res = u.b.CreateMul(u.b.CreateSExt(v[ins.x], wide),
+                            u.b.CreateZExt(v[ins.y], wide));
+        break;
+      }
       case O::kLoadColumn:
         res =
             u.LoadAt(u.i64, u.LoadAt(u.ptr, values, u.I64(ins.slot)), v[ins.x]);
@@ -3937,7 +4081,8 @@ bool EmitGroupAggKernel(IrUnit& u, const LowState& p, string_view fn_name) {
         break;
       case O::kIncrement: {
         auto [updated, overflow] =
-            EmitOvf(u, Intr::sadd_with_overflow, v[ins.x], u.Z64(v[ins.y]));
+            EmitOvf(u, Intr::sadd_with_overflow, v[ins.x],
+                    u.Sel(v[ins.y], v[ins.z], u.I64(0)));
         failed = u.Or(failed, overflow);
         res = updated;
         break;
@@ -3947,7 +4092,7 @@ bool EmitGroupAggKernel(IrUnit& u, const LowState& p, string_view fn_name) {
         // tag == 5 (kKindExact): already promoted, skip TwoSum completely.
         // tag == 0 (kKindEmpty): inline if x is finite.
         // tag == 3 (kKindDouble): inline if sum is finite and TwoSum err == 0.
-        auto* tag = u.And(u.LoadAt(u.i8, tags, idx()), I8(u, 7));
+        auto* tag = u.And(u.LoadAt(u.i8, tags, v[ins.x]), I8(u, 7));
         auto* is_exact = u.Eq(tag, I8(u, 5));
         auto* check_bb = u.BB(fn, "twosum.check");
         auto* merge_bb = u.BB(fn, "twosum.merge");
@@ -3985,6 +4130,10 @@ bool EmitGroupAggKernel(IrUnit& u, const LowState& p, string_view fn_name) {
         break;
       }
       case O::kCommit:
+        step = v[ins.y];
+        // Exact sums consume the original sequence, never a scaled double.
+        if (ins.immediate)
+          failed = u.Or(failed, u.Not(u.Eq(v[ins.x], u.I64(1))));
         CBr(u, failed, error, store);
         SetIP(u, store);
         break;
@@ -4003,7 +4152,7 @@ bool EmitGroupAggKernel(IrUnit& u, const LowState& p, string_view fn_name) {
         auto* done_bb = u.BB(fn, "lazy.done");
         CBr(u, v[ins.z], valid_bb, done_bb);
         SetIP(u, valid_bb);
-        auto* slot_i = idx();
+        auto* slot_i = v[ins.x];
         auto* tag = u.And(u.LoadAt(u.i8, tags, slot_i), I8(u, 7));
         CBr(u, u.Eq(tag, I8(u, 5)), exact_bb, inline_bb);
         SetIP(u, inline_bb);
@@ -4030,8 +4179,8 @@ bool EmitGroupAggKernel(IrUnit& u, const LowState& p, string_view fn_name) {
         auto* first = u.And(v[ins.z], u.Eq(v[ins.y], u.I64(0)));
         u.StoreAt(
             u.i8,
-            u.Sel(first, I8(u, ins.immediate), u.LoadAt(u.i8, tags, idx())),
-            tags, idx());
+            u.Sel(first, I8(u, ins.immediate), u.LoadAt(u.i8, tags, v[ins.x])),
+            tags, v[ins.x]);
         break;
       }
       default: {
@@ -4041,8 +4190,13 @@ bool EmitGroupAggKernel(IrUnit& u, const LowState& p, string_view fn_name) {
         auto* nn = v[ins.w];
         auto reject = [&](Val* bad) { failed = u.Or(failed, u.And(nn, bad)); };
         if (ins.op == O::kSumI64) {
-          auto [sum, ov] = EmitOvf(u, Intr::sadd_with_overflow,
-                                   u.Sel(first, u.I64(0), old), raw);
+          // A repeated add is monotone. Test the final value in wide
+          // arithmetic: the product alone can overflow while the sum fits.
+          auto* wide = u.b.getInt128Ty();
+          auto* total = u.b.CreateAdd(
+              u.b.CreateSExt(u.Sel(first, u.I64(0), old), wide), raw);
+          auto* sum = u.b.CreateTrunc(total, u.i64);
+          auto* ov = u.b.CreateICmpNE(total, u.b.CreateSExt(sum, wide));
           reject(ov);
           res = u.Sel(nn, sum, old);
         } else {
@@ -4062,7 +4216,7 @@ bool EmitGroupAggKernel(IrUnit& u, const LowState& p, string_view fn_name) {
     }
     v.push_back(res);
   }
-  i->addIncoming(u.Add(i, u.I64(1)), store);
+  i->addIncoming(u.Add(i, step), store);
   Br(u, loop);
   SetIP(u, error);
   Ret(u, i);
@@ -4119,6 +4273,8 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
         out->jit = std::move(jit);
         out->fn = fn;
         out->agg_count = specs.size();
+        out->uses_two_sum =
+            std::ranges::any_of(specs, &JitGroupAggSpec::lazy_exact_f64);
         out->compile_ms = ElapsedMs(t0);
         return out;
       },
@@ -4134,14 +4290,18 @@ size_t JitGroupAggKernel::Execute(const uint32_t* gids, size_t count,
                                   const int64_t* const* col_vals,
                                   const uint64_t* const* col_nulls,
                                   JitGroupAggSlot* slots, uint8_t* metas,
-                                  const uint32_t* mapping,
-                                  size_t offset) const noexcept {
+                                  const uint32_t* mapping, size_t offset,
+                                  const uint32_t* multiplicities,
+                                  Encoding encoding) const noexcept {
   if (!impl_ || impl_->fn == nullptr || count == 0) {
     return count;
   }
-  return static_cast<size_t>(CallJit(impl_->fn, gids, U64(count), col_vals,
-                                     col_nulls, slots, metas, mapping,
-                                     U64(offset)));
+  // A cached kernel can run on a different worker than the compiler.
+  // Reject before the first commit so scalar replay starts at row zero.
+  if (impl_->uses_two_sum && !ExactF64Sum::CanUseTwoSum()) return 0;
+  return static_cast<size_t>(CallJit(
+      impl_->fn, gids, U64(count), col_vals, col_nulls, slots, metas, mapping,
+      U64(offset), multiplicities, static_cast<uint64_t>(encoding)));
 }
 
 size_t JitGroupAggKernel::AggCount() const noexcept {
