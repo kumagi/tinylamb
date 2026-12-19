@@ -131,16 +131,27 @@ bool BuildKeyProjection(const Schema& schema,
   return true;
 }
 
-bool RowHasKey(const Row& row, const std::vector<size_t>& offsets,
+// Borrow the physical row only while a worker prepares key columns.
+// Logical selections may repeat or reorder the same physical row.
+struct KeyColumns {
+  const DataChunk& input;
+  size_t physical;
+  size_t Count() const { return input.ColumnCount(); }
+  Value operator[](size_t slot) const {
+    return input.ColumnAt(slot).ValueAt(physical);
+  }
+};
+
+bool RowHasKey(const auto& row, const std::vector<size_t>& offsets,
                bool is_primary_key) {
-  return !offsets.empty() && !row.values_.empty() &&
+  return !offsets.empty() && row.Count() != 0 &&
          std::ranges::all_of(offsets, [&](size_t offset) {
-           return offset < row.values_.size() &&
+           return offset < row.Count() &&
                   (is_primary_key || !row[offset].IsNull());
          });
 }
 
-std::string EncodeRowKeyByOffsets(const Row& row,
+std::string EncodeRowKeyByOffsets(const auto& row,
                                   const std::vector<size_t>& offsets) {
   if (offsets.size() == 1) {
     return KeyString(row[offsets[0]]);
@@ -195,11 +206,11 @@ struct UniqueKeyTracker {
   std::unordered_map<std::string, RowPosition> existing_positions;
   bool full_table_scanned{false};
 
-  [[nodiscard]] bool HasKeyColumns(const Row& row) const {
+  [[nodiscard]] bool HasKeyColumns(const auto& row) const {
     return RowHasKey(row, key_offsets, is_primary_key);
   }
 
-  [[nodiscard]] std::string RowKey(const Row& row) const {
+  [[nodiscard]] std::string RowKey(const auto& row) const {
     return EncodeRowKeyByOffsets(row, key_offsets);
   }
 
@@ -482,17 +493,16 @@ Status ChargeBudget(QueryMemoryCharge* charge, size_t bytes, const char* what) {
 Status CheckChildRowFk(const Table* target, const std::string& target_name,
                        const std::vector<ForeignKeyCheck>& checks,
                        const std::vector<ForeignKeyCounts>& counts,
-                       const Row& row) {
+                       const auto& row) {
   for (size_t c = 0; c < checks.size(); ++c) {
     const ForeignKeyCheck& chk = checks[c];
-    if (chk.child_offset >= row.values_.size()) {
+    if (chk.child_offset >= row.Count()) {
       return StatusError(StatusCode::kInvalidArgument,
                          "foreign key child column outside input row");
     }
     const Value& child_key = row[chk.child_offset];
     if (IsSelfRef(target, target_name, chk.parent) && !child_key.IsNull() &&
-        chk.parent_offset < row.values_.size() &&
-        !row[chk.parent_offset].IsNull() &&
+        chk.parent_offset < row.Count() && !row[chk.parent_offset].IsNull() &&
         ForeignKeyString(row[chk.parent_offset]) ==
             ForeignKeyString(child_key)) {
       continue;
@@ -594,7 +604,7 @@ class InsertRunner {
     return IsSelfRef(target, target_name, other);
   }
 
-  Status CheckChild(const Row& row) const {
+  Status CheckChild(const auto& row) const {
     return CheckChildRowFk(target, target_name, fk_checks, fk_counts, row);
   }
 
@@ -1339,31 +1349,62 @@ class InsertRunner {
             allow_par && n >= 512 && (!key_offsets.empty() || par_fk)
                 ? ParallelWorkerCount((n + 255) / 256)
                 : 1;
-        if (workers > 1) {
-          std::vector<Row> rows(n);
-          std::vector<uint8_t> has_k(n, 0);
-          std::vector<std::string> keys(n);
-          std::vector<Status> fk_st(par_fk ? n : 0, Status::kSuccess);
+        struct PreparedRange {
+          QueryMemoryCharge charge;
+          size_t end{};
+          Status last_fk{Status::kSuccess};
+        };
+        const size_t key_count = key_offsets.empty() ? 0 : n;
+        QueryMemoryCharge scratch;
+        if (workers > 1 && scratch.TryAdd(workers * sizeof(PreparedRange) +
+                                          key_count * sizeof(std::string))) {
+          std::vector<PreparedRange> ranges(workers);
+          std::vector<std::string> keys(key_count);
           RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t w) {
-            const size_t begin = (n * w) / workers,
-                         end = (n * (w + 1)) / workers;
-            for (size_t i = begin; i < end; ++i) {
-              Row r = src_batch.RowAt(i);
-              if (!key_offsets.empty() && pk_tracker.HasKeyColumns(r)) {
-                has_k[i] = 1;
-                keys[i] = pk_tracker.RowKey(r);
+            auto& part = ranges[w];
+            const size_t end = (n * (w + 1)) / workers;
+            size_t available = 0;
+            part.end = (n * w) / workers;
+            for (size_t i = part.end; i < end; ++i) {
+              const KeyColumns row{src_batch, src_batch.MapRowIndex(i)};
+              if (pk_tracker.HasKeyColumns(row)) {
+                auto key = pk_tracker.RowKey(row);
+                const size_t need = key.capacity() + 1;
+                if (need > available) {
+                  const size_t refill = std::max(need, part.charge.Bytes());
+                  if (!part.charge.TryAdd(refill)) break;
+                  available += refill;
+                }
+                available -= need;
+                keys[i] = std::move(key);
               }
+              part.end = i + 1;
               if (par_fk) {
-                fk_st[i] = CheckChild(r);
+                part.last_fk = CheckChild(row);
+                if (!part.last_fk.ok()) break;
               }
-              rows[i] = std::move(r);
             }
           }));
-          for (size_t i = 0; i < n; ++i) {
-            RETURN_IF_FAIL(CheckTimeoutStep(&step_count, *txn));
-            RETURN_IF_FAIL(InsertDefaultRow(
-                rows[i], has_k[i] != 0, keys[i],
-                par_fk ? std::optional<Status>(fk_st[i]) : std::nullopt));
+          // Only the writer observes errors, in input order and after PK
+          // lookup. A denied key reservation leaves a serial suffix.
+          for (size_t w = 0; w < workers; ++w) {
+            auto& part = ranges[w];
+            const size_t end = (n * (w + 1)) / workers;
+            for (size_t i = (n * w) / workers; i < end; ++i) {
+              if (i >= part.end) {
+                RETURN_IF_FAIL(ProcessRow(src_batch.RowAt(i)));
+                continue;
+              }
+              RETURN_IF_FAIL(CheckTimeoutStep(&step_count, *txn));
+              const Row row = src_batch.RowAt(i);
+              std::optional<Status> fk;
+              if (par_fk)
+                fk = i + 1 == part.end ? part.last_fk : Status::kSuccess;
+              const std::string empty;
+              RETURN_IF_FAIL(
+                  InsertDefaultRow(row, pk_tracker.HasKeyColumns(row),
+                                   keys.empty() ? empty : keys[i], fk));
+            }
           }
           continue;
         }

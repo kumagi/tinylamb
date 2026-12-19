@@ -20,6 +20,7 @@
 #include "common/join_kind.hpp"
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
+#include "common/scope_exit.hpp"
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
 #include "common/test_util.hpp"
@@ -1009,6 +1010,54 @@ TEST(ExecutorDirectCoverageTest,
     ASSERT_SUCCESS(ctx.PreCommit());
     ForeignKeyCounts::SetBudgetBytesForTest(0);
   }
+}
+
+TEST(ExecutorDirectCoverageTest, BulkInsertChecksSelectedKeysInWriteOrder) {
+  class SelectedRows final : public ConstantExecutor {
+   public:
+    using ConstantExecutor::ConstantExecutor;
+    size_t NextBatch(DataChunk* out, size_t limit) override {
+      const size_t n = ConstantExecutor::NextBatch(out, limit);
+      if (!n) return 0;
+      std::vector<uint32_t> selected;
+      for (size_t i = 1; i < n; ++i) selected.push_back(i);
+      selected.push_back(1);
+      out->SetSelection(selected);
+      return out->Size();
+    }
+  };
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("bulk-keys-" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginContext();
+  Schema parents("parents", {Column("p", ValueType::kInt64)});
+  Schema children("children", {Column("p", ValueType::kInt64),
+                               Column("k", ValueType::kVarChar,
+                                      Constraint(Constraint::kPrimaryKey))});
+  ASSIGN_OR_ASSERT_FAIL(Table, parent, db->CreateTable(ctx, parents));
+  ASSIGN_OR_ASSERT_FAIL(Table, child, db->CreateTable(ctx, children));
+  ASSERT_SUCCESS(parent.Insert(ctx.txn_, Row({Value(1)})).GetStatus());
+  std::vector<Row> rows;
+  // The only invalid FK is outside the selection. The repeated logical row
+  // at the end must report a duplicate, after all distinct keys were written.
+  rows.push_back(Row({Value(0), Value("excluded")}));
+  for (int i = 0; i < 600; ++i)
+    rows.push_back(
+        Row({Value(1), Value(std::string(48, 'x') + std::to_string(i))}));
+  Insert insert(ctx.txn_, &child,
+                std::make_shared<SelectedRows>(std::move(rows)),
+                InsertExecutionMode::kDefault, false, {}, -1,
+                {ForeignKeyCheck{
+                    .child_offset = 0, .parent = &parent, .parent_offset = 0}});
+
+  const auto result = DrainExecutor(&insert);
+
+  EXPECT_TRUE(result.empty());
+  EXPECT_EQ(insert.GetStatus().GetCode(), StatusCode::kDuplicates);
+  size_t written = 0;
+  for (auto it = child.BeginFullScan(ctx.txn_); it.IsValid(); ++it) ++written;
+  EXPECT_EQ(written, 600U);
+  ASSERT_SUCCESS(ctx.Abort());
 }
 
 TEST(ExecutorDirectCoverageTest,
