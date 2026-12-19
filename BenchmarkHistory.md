@@ -6,6 +6,37 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Multiple outputs and grouped aggregate kernels
+
+Native TPC-H SF1 at 2621e998 on CPUs 0–7, two warmups and seven samples.
+All 22 results matched DuckDB 1.5.5 at both thread counts. Totals sum
+query medians in ms. Pure execution subtracts preparation per sample.
+Ratios divide TinyLamb native time by DuckDB native time, including
+preparation. Concurrent fuzzing on separate CPUs shared I/O and memory.
+Treat small differences as noise.
+
+| Threads | Pure execution | Native | DuckDB | Geomean | Median | p90 | Wins | Geomean excluding best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2258.28 | 2263.98 | 1655.61 | 1.879 | 2.285 | 2.662 | 3/22 | 2.060 |
+| 8 | 374.51 | 379.91 | 381.30 | 1.220 | 1.358 | 2.116 | 5/22 | 1.319 |
+
+Across warmups and samples, selection JIT processed 12,699 / 12,726
+batches and projection JIT processed 36 / 36. Grouped aggregate JIT
+attempts covered 118,098 / 118,098 and 118,286 / 118,286 batches.
+Attempts include possible fallback. No fused batches or spill were
+recorded. These runs do not demonstrate a workload benefit from fusion.
+
+Separate interleaved comparison against b180bb9a, pure execution, no
+row-count differences or spills. All four 10% regression checks passed.
+
+| Threads | Before ms | After ms | Geomean | Median | p90 | Wins | Excluding best | Peak RSS before → after KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2294.62 | 2318.04 | 1.013 | 1.008 | 1.044 | 7/22 | 1.014 | 1481932 → 1481028 |
+| 8 | 401.30 | 402.59 | 1.009 | 1.008 | 1.052 | 9/22 | 1.012 | 1457808 → 1452468 |
+
+The separate ADBC SF0.1 comparison verified all 22 TPC-H and 99 TPC-DS
+results at four threads with a 2 GiB limit.
+
 ## 2026-12-20 — Shared scalar SSA for selection and projection
 
 Native TPC-H SF1 on caac585c, CPUs 0–7, two warmups and seven measured
