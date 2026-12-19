@@ -1259,6 +1259,81 @@ TEST(PipelineP3bTest,
   EXPECT_EQ(txn.Abort(), Status::kSuccess);
 }
 
+TEST(PipelineP3bTest, CompactRadixMergeReservesBeforePublishingWideSums) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  constexpr size_t groups = 3 * kDefaultVectorSize;
+  // Enough for the worker tables and the merge, but not a second charge
+  // for the already resident tables.
+  constexpr size_t grant_bytes = 1ULL << 20;
+  enum class Mode { kAdmit, kDenyGrant, kDenyBudget };
+  for (auto mode : {Mode::kAdmit, Mode::kDenyGrant, Mode::kDenyBudget}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    TestKnobsGuard knobs(mode == Mode::kDenyBudget ? 512ULL << 10
+                                                   : grant_bytes);
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(grant_bytes));
+    PipelineContext ctx(nullptr, std::move(grant), 2);
+    {
+      OocGroupAggSink sink(schema, {ColumnValueExp("k")},
+                           std::vector<Expression>{AggregateExpressionExp(
+                               AggregationType::kSum, ColumnValueExp("v"))},
+                           schema);
+      ASSERT_EQ(sink.Init(&ctx, 2), Status::kSuccess);
+      // Overlap every key. One worker's partial is outside INT64 until
+      // the other worker's contribution is merged.
+      for (size_t start = 0; start < groups; start += kDefaultVectorSize) {
+        for (int64_t value : std::array<int64_t, 3>{INT64_MAX, 1, -1}) {
+          DataChunk chunk(schema);
+          for (size_t i = 0; i < kDefaultVectorSize; ++i)
+            chunk.Append(
+                Row({Value(static_cast<int64_t>(start + i)), Value(value)}));
+          ASSERT_EQ(sink.Consume(&ctx, value < 0 ? 1 : 0, chunk),
+                    Status::kSuccess);
+        }
+      }
+      ASSERT_EQ(sink.Combine(&ctx), Status::kSuccess);
+      const size_t resident = ctx.grant.UsedBytes();
+      ASSERT_GT(resident, 0U);
+      const size_t held = mode == Mode::kDenyGrant ? grant_bytes - resident : 0;
+      ASSERT_TRUE(ctx.grant.TryConsume(held));
+      OocQueryMetrics metrics;
+      OocQueryScope scope(&metrics);
+
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&ctx));
+      ctx.grant.ReleaseConsumed(held);
+
+      EXPECT_EQ(metrics.Snapshot().op_peak_bytes > resident,
+                mode == Mode::kAdmit);
+      EXPECT_LT(ctx.grant.UsedBytes(), resident);
+      ASSERT_EQ(src->Open(&ctx), Status::kSuccess);
+      DataChunk output;
+      std::vector<bool> seen(groups);
+      size_t rows = 0;
+      for (;;) {
+        ASSIGN_OR_ASSERT_FAIL(
+            bool, got, src->NextBatch(&ctx, &output, kDefaultVectorSize));
+        if (!got) break;
+        for (size_t i = 0; i < output.Size(); ++i) {
+          const auto row = output.RowAt(i);
+          ASSERT_EQ(row[0].type, ValueType::kInt64);
+          const auto key = static_cast<size_t>(row[0].value.int_value);
+          ASSERT_LT(key, groups);
+          ASSERT_FALSE(seen[key]);
+          seen[key] = true;
+          ASSERT_EQ(row[1], Value(INT64_MAX));
+          ++rows;
+        }
+      }
+      EXPECT_EQ(rows, groups);
+      EXPECT_EQ(metrics.Snapshot().spill_bytes, 0U);
+    }
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 TEST(PipelineP3bTest, GroupAggSelectedScalarFastPathAndCompactChunks) {
   const std::string prefix = "p3b_agg_fast_" + RandomString();
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,

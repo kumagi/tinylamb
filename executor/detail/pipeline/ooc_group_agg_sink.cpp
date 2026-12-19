@@ -6261,9 +6261,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
              (!having_predicate_ ||
               !relational_detail::ContainsQuery(having_predicate_));
     };
+    constexpr size_t kMaxRadixParts = 32;
     auto compute_radix_parts = [&]() -> size_t {
       size_t num_parts = 4;
-      const size_t max_parts = std::min<size_t>(active_indices.size(), 32);
+      const size_t max_parts = std::min(active_indices.size(), kMaxRadixParts);
       while (num_parts * 2 <= max_parts &&
              total_partial_groups / (num_parts * 2) >= 256) {
         num_parts *= 2;
@@ -6311,14 +6312,49 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         adopt_worker(active_indices[0], all_compact);
         workers_.clear();
       } else if (all_compact) {
-        if (can_parallel_radix_merge()) {
-          const size_t num_parts = compute_radix_parts();
-          const size_t num_active = active_indices.size();
-          struct ScatterEntry {
-            uint32_t gid;
-            uint64_t hash;
-          };
-
+        struct ScatterEntry {
+          uint32_t gid;
+          uint64_t hash;
+        };
+        const size_t num_parts = compute_radix_parts();
+        const size_t num_active = active_indices.size();
+        constexpr size_t kRangeWords = 16;
+        QueryMemoryGrant::LocalBatchCache scratch;
+        auto reserve_merge = [&] {
+          if (!ctx || ctx->grant.SpillRequested()) return false;
+          // Source groups stay charged until all partitions finish. Reserve
+          // only the additional scatter and destination storage, assuming
+          // no duplicate keys. GroupBytes includes one gid per input.
+          constexpr size_t kWorkerBytes =
+              2 * kRangeWords * sizeof(uint64_t) + 2 * sizeof(int64_t) +
+              2 * sizeof(uint8_t) +
+              sizeof(std::vector<std::vector<ScatterEntry>>);
+          using Wide = platform::UInt128;
+          Wide bytes =
+              static_cast<Wide>(num_active) *
+              (kWorkerBytes + num_parts * sizeof(std::vector<ScatterEntry>));
+          // HashCapacityForGroups rounds (10*n/7 + 8) up to a power of two.
+          bytes += (Wide{3} * total_partial_groups + 16 * num_parts) *
+                   sizeof(uint32_t);
+          for (size_t wi : active_indices) {
+            auto& worker = *workers_[wi];
+            const auto& src = *worker.compact_;
+            bytes += static_cast<Wide>(src.Size()) *
+                     (src.GroupCostBytes() + sizeof(ScatterEntry) +
+                      SumStorage(aggregates_, src.agg_expected_types,
+                                 src.layout.updates));
+            // A growing arena can temporarily hold old and new storage.
+            bytes += Wide{3} * src.str_arena.size();
+            if (worker.grant_cache_) worker.grant_cache_->FlushUnusedCache();
+          }
+          if (bytes > SIZE_MAX ||
+              WillAddExceed(total_partial_bytes, static_cast<size_t>(bytes),
+                            budget_bytes_))
+            return false;
+          scratch = QueryMemoryGrant::LocalBatchCache(&ctx->grant, 0);
+          return scratch.Reserve(static_cast<size_t>(bytes));
+        };
+        if (can_parallel_radix_merge() && reserve_merge()) {
           const bool use_topk_hint =
               topk_hint_.has_value() && !topk_hint_->keys.empty() &&
               topk_hint_->keep_count <= 16384 && !having_predicate_ &&
@@ -6343,6 +6379,20 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           std::vector<std::vector<std::vector<ScatterEntry>>> buckets(
               num_active, std::vector<std::vector<ScatterEntry>>(num_parts));
 
+          // Count before scattering so skew never grows a vector past
+          // the single reserved entry per source group.
+          auto reserve_buckets = [&](size_t ai,
+                                     const CompactState& wc) -> Status {
+            std::array<size_t, kMaxRadixParts> counts{};
+            for (size_t g = 0; g < wc.Size(); ++g) {
+              if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+              ++counts[(wc.key_hashes[g] >> 56) & (num_parts - 1)];
+            }
+            for (size_t p = 0; p < num_parts; ++p)
+              buckets[ai][p].reserve(counts[p]);
+            return Status::kSuccess;
+          };
+
           const bool can_check_range_disjoint =
               emit_compact_chunks && !use_topk_hint &&
               group_keys_.size() == 1 && total_partial_groups >= 4096 &&
@@ -6353,7 +6403,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                workers_[active_indices[0]]->compact_->key_types[0] ==
                    ValueType::kDate);
           if (can_check_range_disjoint) {
-            constexpr size_t kRangeWords = 16;  // 1024 buckets = 128 bytes
             constexpr size_t kRangeBits = kRangeWords * 64;
             std::vector<int64_t> w_min(num_active,
                                        std::numeric_limits<int64_t>::max());
@@ -6481,6 +6530,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                                                  &disjoint_out_chunks[ai],
                                                  &disjoint_group_counts[ai]);
                       }
+                      RETURN_IF_FAIL(reserve_buckets(ai, wc));
                       std::vector<uint32_t> unique_gids;
                       unique_gids.reserve(ng);
                       const int64_t* kptr = wc.keys.data();
@@ -6528,10 +6578,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   const CompactState& wc = *w->compact_;
                   const size_t ng = wc.Size();
                   auto& wb = buckets[ai];
-                  const size_t est_per_part = (ng / num_parts) + 8;
-                  for (size_t p = 0; p < num_parts; ++p) {
-                    wb[p].reserve(est_per_part);
-                  }
+                  RETURN_IF_FAIL(reserve_buckets(ai, wc));
                   for (size_t g = 0; g < ng; ++g) {
                     if ((g & 4095U) == 0) {
                       RETURN_IF_FAIL(CheckOocCancel(ctx));
@@ -6546,6 +6593,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
           }
 
           auto run_compact_merge = [&](auto&& finish_part) -> Status {
+            const ScopeExit release([&]() noexcept {
+              decltype(buckets){}.swap(buckets);
+              scratch.ReleaseAll();
+              release_all_workers();
+            });
             bool any_bucket_nonempty = false;
             for (size_t ai = 0; ai < num_active && !any_bucket_nonempty; ++ai) {
               for (size_t p = 0; p < num_parts; ++p) {
@@ -6556,7 +6608,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               }
             }
             if (!any_bucket_nonempty) {
-              release_all_workers();
               return Status::kSuccess;
             }
             const Status st =
@@ -6602,7 +6653,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                   }
                   return finish_part(p, local_compact);
                 });
-            release_all_workers();
             return st;
           };
 
