@@ -3477,45 +3477,97 @@ struct OocGroupAggSink::CompactState {
       for (size_t i = 0; i < count; ++i) {
         gids_buf[i] = static_cast<uint32_t>(base + i);
       }
-      scratch_vec.clear();
-      RETURN_IF_FAIL(EmitChunkForGids(
+      RETURN_IF_FAIL(EmitFilteredGidBatch(
           ctx, aggs, output_schema,
-          std::span<const uint32_t>(gids_buf.data(), count), &scratch_vec));
-      if (scratch_vec.empty()) {
-        continue;
-      }
-      DataChunk& dc = scratch_vec[0];
-      ASSIGN_OR_RETURN(ColumnVector, pred_col, having_bc->TryEvaluateBatch(dc));
-      keep_sel.clear();
-      const size_t n = dc.Size();
-      if (pred_col.Type() == ValueType::kInt64 && !pred_col.IsHeterogeneous() &&
-          pred_col.IntegerData().size() == n) {
-        const int64_t* bits = pred_col.IntegerData().data();
-        const bool has_nulls = !pred_col.NullBitmap().empty();
-        for (size_t i = 0; i < n; ++i) {
-          if ((!has_nulls || !pred_col.IsNull(i)) && bits[i] != 0) {
-            keep_sel.push_back(static_cast<uint32_t>(i));
-          }
-        }
-      } else {
-        for (size_t i = 0; i < n; ++i) {
-          const Value v = pred_col.ValueAt(i);
-          if (!v.IsNull() && v.type == ValueType::kInt64 &&
-              v.value.int_value != 0) {
-            keep_sel.push_back(static_cast<uint32_t>(i));
-          }
-        }
-      }
-      if (keep_sel.empty()) {
-        continue;
-      }
-      if (keep_sel.size() < n) {
-        dc.SetSelection(keep_sel);
-        dc.MaterializeSelection(&compact_scratch);
-      }
-      *out_group_count += dc.Size();
-      out_chunks->push_back(std::move(dc));
+          std::span<const uint32_t>(gids_buf.data(), count), having_bc,
+          &scratch_vec, &keep_sel, &compact_scratch, out_chunks,
+          out_group_count));
     }
+    return Status::kSuccess;
+  }
+
+  Status FinishGidsToChunks(PipelineContext* ctx,
+                            std::span<const uint32_t> gids,
+                            const std::vector<const AggregateExpression*>& aggs,
+                            const Schema& output_schema,
+                            std::vector<DataChunk>* out_chunks,
+                            size_t* out_group_count,
+                            const BytecodeProgram* having_bc = nullptr) const {
+    *out_group_count = 0;
+    const size_t total = gids.size();
+    if (total == 0) {
+      return Status::kSuccess;
+    }
+    if (having_bc == nullptr) {
+      *out_group_count = total;
+      const size_t nchunks =
+          (total + kDefaultVectorSize - 1) / kDefaultVectorSize;
+      ReserveGeometric(*out_chunks, nchunks);
+      for (size_t base = 0; base < total; base += kDefaultVectorSize) {
+        const size_t count = std::min(kDefaultVectorSize, total - base);
+        RETURN_IF_FAIL(EmitChunkForGids(ctx, aggs, output_schema,
+                                        gids.subspan(base, count), out_chunks));
+      }
+      return Status::kSuccess;
+    }
+    std::vector<DataChunk> scratch_vec;
+    scratch_vec.reserve(1);
+    std::vector<uint32_t> keep_sel;
+    keep_sel.reserve(kDefaultVectorSize);
+    DataChunk compact_scratch;
+    for (size_t base = 0; base < total; base += kDefaultVectorSize) {
+      const size_t count = std::min(kDefaultVectorSize, total - base);
+      RETURN_IF_FAIL(EmitFilteredGidBatch(
+          ctx, aggs, output_schema, gids.subspan(base, count), having_bc,
+          &scratch_vec, &keep_sel, &compact_scratch, out_chunks,
+          out_group_count));
+    }
+    return Status::kSuccess;
+  }
+
+  Status EmitFilteredGidBatch(
+      PipelineContext* ctx, const std::vector<const AggregateExpression*>& aggs,
+      const Schema& output_schema, std::span<const uint32_t> batch_gids,
+      const BytecodeProgram* having_bc, std::vector<DataChunk>* scratch_vec,
+      std::vector<uint32_t>* keep_sel, DataChunk* compact_scratch,
+      std::vector<DataChunk>* out_chunks, size_t* out_group_count) const {
+    scratch_vec->clear();
+    RETURN_IF_FAIL(
+        EmitChunkForGids(ctx, aggs, output_schema, batch_gids, scratch_vec));
+    if (scratch_vec->empty()) {
+      return Status::kSuccess;
+    }
+    DataChunk& dc = (*scratch_vec)[0];
+    ASSIGN_OR_RETURN(ColumnVector, pred_col, having_bc->TryEvaluateBatch(dc));
+    keep_sel->clear();
+    const size_t n = dc.Size();
+    if (pred_col.Type() == ValueType::kInt64 && !pred_col.IsHeterogeneous() &&
+        pred_col.IntegerData().size() == n) {
+      const int64_t* bits = pred_col.IntegerData().data();
+      const bool has_nulls = !pred_col.NullBitmap().empty();
+      for (size_t i = 0; i < n; ++i) {
+        if ((!has_nulls || !pred_col.IsNull(i)) && bits[i] != 0) {
+          keep_sel->push_back(static_cast<uint32_t>(i));
+        }
+      }
+    } else {
+      for (size_t i = 0; i < n; ++i) {
+        const Value v = pred_col.ValueAt(i);
+        if (!v.IsNull() && v.type == ValueType::kInt64 &&
+            v.value.int_value != 0) {
+          keep_sel->push_back(static_cast<uint32_t>(i));
+        }
+      }
+    }
+    if (keep_sel->empty()) {
+      return Status::kSuccess;
+    }
+    if (keep_sel->size() < n) {
+      dc.SetSelection(*keep_sel);
+      dc.MaterializeSelection(compact_scratch);
+    }
+    *out_group_count += dc.Size();
+    out_chunks->push_back(std::move(dc));
     return Status::kSuccess;
   }
 
@@ -6196,35 +6248,258 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             uint32_t gid;
             uint64_t hash;
           };
+
+          const bool use_topk_hint =
+              topk_hint_.has_value() && !topk_hint_->keys.empty() &&
+              topk_hint_->keep_count <= 16384 && !having_predicate_ &&
+              !output_limit_.has_value() &&
+              group_keys_.size() + aggregates_.size() ==
+                  output_schema_.ColumnCount();
+
+          std::optional<BytecodeProgram> having_bc;
+          if (having_predicate_ && BytecodeEnabled() &&
+              !relational_detail::ContainsQuery(having_predicate_)) {
+            having_bc =
+                BytecodeCompiler::Compile(having_predicate_, output_schema_);
+          }
+          const bool emit_compact_chunks =
+              (!having_predicate_ || having_bc.has_value()) &&
+              !output_limit_.has_value() &&
+              group_keys_.size() + aggregates_.size() ==
+                  output_schema_.ColumnCount();
+
+          // Range-disjoint fast finalize for single integer/date group keys:
+          // partition [global_min, global_max] into up to 1024 power-of-two
+          // buckets (one 128-byte bitmap per worker). Any group whose bucket
+          // bit is 0 in all other workers is guaranteed globally unique and is
+          // finalized directly without scattering or rebuilding a second hash
+          // table; only keys in shared buckets go through radix merge.
+          bool used_range_disjoint = false;
+          std::vector<std::vector<DataChunk>> disjoint_out_chunks;
+          std::vector<size_t> disjoint_group_counts;
           std::vector<std::vector<std::vector<ScatterEntry>>> buckets(
               num_active, std::vector<std::vector<ScatterEntry>>(num_parts));
-          RETURN_IF_FAIL(
-              RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
-                OocGroupAggSink* w = workers_[active_indices[ai]].get();
-                const CompactState& wc = *w->compact_;
-                const size_t ng = wc.Size();
-                auto& wb = buckets[ai];
-                const size_t est_per_part = (ng / num_parts) + 8;
-                for (size_t p = 0; p < num_parts; ++p) {
-                  wb[p].reserve(est_per_part);
-                }
-                for (size_t g = 0; g < ng; ++g) {
-                  if ((g & 4095U) == 0) {
-                    RETURN_IF_FAIL(CheckOocCancel(ctx));
+
+          const bool can_check_range_disjoint =
+              emit_compact_chunks && !use_topk_hint &&
+              group_keys_.size() == 1 && total_partial_groups >= 4096 &&
+              !workers_[active_indices[0]]->compact_->has_varchar_key &&
+              !workers_[active_indices[0]]->compact_->key_types.empty() &&
+              (workers_[active_indices[0]]->compact_->key_types[0] ==
+                   ValueType::kInt64 ||
+               workers_[active_indices[0]]->compact_->key_types[0] ==
+                   ValueType::kDate);
+          if (can_check_range_disjoint) {
+            constexpr size_t kRangeWords = 16;  // 1024 buckets = 128 bytes
+            constexpr size_t kRangeBits = kRangeWords * 64;
+            std::vector<int64_t> w_min(num_active,
+                                       std::numeric_limits<int64_t>::max());
+            std::vector<int64_t> w_max(num_active,
+                                       std::numeric_limits<int64_t>::min());
+            std::vector<uint8_t> w_has_nonnull(num_active, 0);
+            std::vector<uint8_t> w_has_null(num_active, 0);
+            RETURN_IF_FAIL(
+                RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
+                  const CompactState& wc =
+                      *workers_[active_indices[ai]]->compact_;
+                  const size_t ng = wc.Size();
+                  int64_t lo = std::numeric_limits<int64_t>::max();
+                  int64_t hi = std::numeric_limits<int64_t>::min();
+                  bool has_nn = false;
+                  bool has_null = false;
+                  const int64_t* kptr = wc.keys.data();
+                  const uint16_t* nptr = wc.key_nulls.data();
+                  for (size_t g = 0; g < ng; ++g) {
+                    if ((nptr[g] & 1U) != 0U) {
+                      has_null = true;
+                    } else {
+                      const int64_t v = kptr[g];
+                      if (v < lo) lo = v;
+                      if (v > hi) hi = v;
+                      has_nn = true;
+                    }
                   }
-                  const uint64_t h = wc.key_hashes[g];
-                  const auto p =
-                      static_cast<size_t>((h >> 56) & (num_parts - 1));
-                  wb[p].push_back(ScatterEntry{static_cast<uint32_t>(g), h});
+                  w_min[ai] = lo;
+                  w_max[ai] = hi;
+                  w_has_nonnull[ai] = has_nn ? 1 : 0;
+                  w_has_null[ai] = has_null ? 1 : 0;
+                  return Status::kSuccess;
+                }));
+
+            int64_t global_min = std::numeric_limits<int64_t>::max();
+            int64_t global_max = std::numeric_limits<int64_t>::min();
+            bool any_nonnull = false;
+            size_t null_worker_count = 0;
+            for (size_t ai = 0; ai < num_active; ++ai) {
+              null_worker_count += w_has_null[ai];
+              if (w_has_nonnull[ai]) {
+                if (w_min[ai] < global_min) global_min = w_min[ai];
+                if (w_max[ai] > global_max) global_max = w_max[ai];
+                any_nonnull = true;
+              }
+            }
+            const bool nulls_overlap = null_worker_count > 1;
+            const uint64_t global_min_u = static_cast<uint64_t>(global_min);
+            const uint64_t span =
+                any_nonnull ? (static_cast<uint64_t>(global_max) - global_min_u)
+                            : 0;
+            if (any_nonnull && span > 0) {
+              unsigned bucket_shift = 0;
+              while ((span >> bucket_shift) >= kRangeBits) {
+                ++bucket_shift;
+              }
+              std::vector<std::array<uint64_t, kRangeWords>> w_masks(
+                  num_active);
+              for (auto& m : w_masks) m.fill(0);
+              RETURN_IF_FAIL(
+                  RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
+                    const CompactState& wc =
+                        *workers_[active_indices[ai]]->compact_;
+                    const size_t ng = wc.Size();
+                    const int64_t* kptr = wc.keys.data();
+                    const uint16_t* nptr = wc.key_nulls.data();
+                    auto& mask = w_masks[ai];
+                    for (size_t g = 0; g < ng; ++g) {
+                      if ((nptr[g] & 1U) == 0U) {
+                        const size_t b = static_cast<size_t>(
+                            (static_cast<uint64_t>(kptr[g]) - global_min_u) >>
+                            bucket_shift);
+                        mask[b >> 6] |= (uint64_t{1} << (b & 63U));
+                      }
+                    }
+                    return Status::kSuccess;
+                  }));
+
+              std::vector<std::array<uint64_t, kRangeWords>> other_masks(
+                  num_active);
+              size_t total_bits = 0;
+              size_t disjoint_bits = 0;
+              for (size_t ai = 0; ai < num_active; ++ai) {
+                other_masks[ai].fill(0);
+                for (size_t aj = 0; aj < num_active; ++aj) {
+                  if (aj == ai) continue;
+                  for (size_t w = 0; w < kRangeWords; ++w) {
+                    other_masks[ai][w] |= w_masks[aj][w];
+                  }
                 }
-                return Status::kSuccess;
-              }));
+                for (size_t w = 0; w < kRangeWords; ++w) {
+                  total_bits +=
+                      static_cast<size_t>(__builtin_popcountll(w_masks[ai][w]));
+                  disjoint_bits += static_cast<size_t>(__builtin_popcountll(
+                      w_masks[ai][w] & ~other_masks[ai][w]));
+                }
+              }
+
+              // Use the range-disjoint path whenever at least 25% of occupied
+              // worker buckets are globally unique.
+              if (total_bits > 0 && disjoint_bits * 4 >= total_bits) {
+                used_range_disjoint = true;
+                disjoint_out_chunks.resize(num_active);
+                disjoint_group_counts.assign(num_active, 0);
+                const BytecodeProgram* having_bc_ptr =
+                    having_bc.has_value() ? &(*having_bc) : nullptr;
+                RETURN_IF_FAIL(RunParallelScoped(
+                    ctx, num_active, [&](size_t ai) -> Status {
+                      const CompactState& wc =
+                          *workers_[active_indices[ai]]->compact_;
+                      const size_t ng = wc.Size();
+                      const auto& omask = other_masks[ai];
+                      auto& wb = buckets[ai];
+                      bool any_ov = (nulls_overlap && w_has_null[ai]);
+                      if (!any_ov) {
+                        for (size_t w = 0; w < kRangeWords; ++w) {
+                          if ((w_masks[ai][w] & omask[w]) != 0) {
+                            any_ov = true;
+                            break;
+                          }
+                        }
+                      }
+                      if (!any_ov) {
+                        return wc.FinishToChunks(
+                            ctx, aggregates_, output_schema_, std::nullopt,
+                            &disjoint_out_chunks[ai],
+                            &disjoint_group_counts[ai], having_bc_ptr);
+                      }
+                      std::vector<uint32_t> unique_gids;
+                      unique_gids.reserve(ng);
+                      const int64_t* kptr = wc.keys.data();
+                      const uint16_t* nptr = wc.key_nulls.data();
+                      for (size_t g = 0; g < ng; ++g) {
+                        if ((g & 4095U) == 0) {
+                          RETURN_IF_FAIL(CheckOocCancel(ctx));
+                        }
+                        bool is_overlap = false;
+                        if ((nptr[g] & 1U) != 0U) {
+                          is_overlap = nulls_overlap;
+                        } else {
+                          const size_t b = static_cast<size_t>(
+                              (static_cast<uint64_t>(kptr[g]) - global_min_u) >>
+                              bucket_shift);
+                          is_overlap =
+                              ((omask[b >> 6] >> (b & 63U)) & 1ULL) != 0ULL;
+                        }
+                        if (is_overlap) {
+                          const uint64_t h = wc.key_hashes[g];
+                          const auto p =
+                              static_cast<size_t>((h >> 56) & (num_parts - 1));
+                          wb[p].push_back(
+                              ScatterEntry{static_cast<uint32_t>(g), h});
+                        } else {
+                          unique_gids.push_back(static_cast<uint32_t>(g));
+                        }
+                      }
+                      if (!unique_gids.empty()) {
+                        RETURN_IF_FAIL(wc.FinishGidsToChunks(
+                            ctx, unique_gids, aggregates_, output_schema_,
+                            &disjoint_out_chunks[ai],
+                            &disjoint_group_counts[ai], having_bc_ptr));
+                      }
+                      return Status::kSuccess;
+                    }));
+              }
+            }
+          }
+
+          if (!used_range_disjoint) {
+            RETURN_IF_FAIL(
+                RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
+                  OocGroupAggSink* w = workers_[active_indices[ai]].get();
+                  const CompactState& wc = *w->compact_;
+                  const size_t ng = wc.Size();
+                  auto& wb = buckets[ai];
+                  const size_t est_per_part = (ng / num_parts) + 8;
+                  for (size_t p = 0; p < num_parts; ++p) {
+                    wb[p].reserve(est_per_part);
+                  }
+                  for (size_t g = 0; g < ng; ++g) {
+                    if ((g & 4095U) == 0) {
+                      RETURN_IF_FAIL(CheckOocCancel(ctx));
+                    }
+                    const uint64_t h = wc.key_hashes[g];
+                    const auto p =
+                        static_cast<size_t>((h >> 56) & (num_parts - 1));
+                    wb[p].push_back(ScatterEntry{static_cast<uint32_t>(g), h});
+                  }
+                  return Status::kSuccess;
+                }));
+          }
 
           auto run_compact_merge = [&](auto&& finish_part) -> Status {
+            bool any_bucket_nonempty = false;
+            for (size_t ai = 0; ai < num_active && !any_bucket_nonempty; ++ai) {
+              for (size_t p = 0; p < num_parts; ++p) {
+                if (!buckets[ai][p].empty()) {
+                  any_bucket_nonempty = true;
+                  break;
+                }
+              }
+            }
+            if (!any_bucket_nonempty) {
+              release_all_workers();
+              return Status::kSuccess;
+            }
             const Status st =
                 RunParallelScoped(ctx, num_parts, [&](size_t p) -> Status {
-                  CompactState local_compact(group_keys_.size(),
-                                             *compact_layout_);
                   size_t max_ai = 0;
                   size_t max_len = 0;
                   size_t sum_len = 0;
@@ -6236,6 +6511,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                       max_ai = ai;
                     }
                   }
+                  if (sum_len == 0) {
+                    return Status::kSuccess;
+                  }
+                  CompactState local_compact(group_keys_.size(),
+                                             *compact_layout_);
                   local_compact.ReserveGroups(
                       std::min<size_t>(sum_len, total_partial_groups));
                   size_t step_iter = 0;
@@ -6265,24 +6545,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             return st;
           };
 
-          const bool use_topk_hint =
-              topk_hint_.has_value() && !topk_hint_->keys.empty() &&
-              topk_hint_->keep_count <= 16384 && !having_predicate_ &&
-              !output_limit_.has_value() &&
-              group_keys_.size() + aggregates_.size() ==
-                  output_schema_.ColumnCount();
-
-          std::optional<BytecodeProgram> having_bc;
-          if (having_predicate_ && BytecodeEnabled() &&
-              !relational_detail::ContainsQuery(having_predicate_)) {
-            having_bc =
-                BytecodeCompiler::Compile(having_predicate_, output_schema_);
-          }
-          const bool emit_compact_chunks =
-              (!having_predicate_ || having_bc.has_value()) &&
-              !output_limit_.has_value() &&
-              group_keys_.size() + aggregates_.size() ==
-                  output_schema_.ColumnCount();
           if (emit_compact_chunks) {
             std::vector<std::vector<DataChunk>> part_out_chunks(num_parts);
             std::vector<size_t> part_group_counts(num_parts, 0);
@@ -6302,6 +6564,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 }));
             size_t total_out_groups = 0;
             size_t total_out_chunks = 0;
+            for (size_t ai = 0; ai < disjoint_out_chunks.size(); ++ai) {
+              total_out_groups += disjoint_group_counts[ai];
+              total_out_chunks += disjoint_out_chunks[ai].size();
+            }
             for (size_t p = 0; p < num_parts; ++p) {
               total_out_groups += part_group_counts[p];
               total_out_chunks += part_out_chunks[p].size();
@@ -6311,6 +6577,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                                     (sizeof(int64_t) + 1));
             std::vector<DataChunk> all_chunks;
             all_chunks.reserve(total_out_chunks);
+            for (auto& dc_vec : disjoint_out_chunks) {
+              for (DataChunk& dc : dc_vec) {
+                all_chunks.push_back(std::move(dc));
+              }
+              std::vector<DataChunk>().swap(dc_vec);
+            }
+            disjoint_out_chunks.clear();
             for (auto& pc : part_out_chunks) {
               for (DataChunk& dc : pc) {
                 all_chunks.push_back(std::move(dc));
