@@ -6,6 +6,20 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Typed reduction attributes
+
+Against 971fdd77, the fixed size of HighProgram::Node on x86-64 fell from
+952 to 872 bytes. Reduction stages now own the separate payload. These
+sizes exclude heap storage. With the SF1 A/B protocol below all 352 pairs
+matched and spill remained zero. Both totals rose, especially at eight
+threads (+6.3%). The 10% gate passed. This change establishes the typed
+input contract and has no demonstrated execution speedup.
+
+| Threads | Before ms | After ms | Geo | Median | p90 | Wins | Drop | Peak RSS MiB before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2261.86 | 2292.17 | 1.012 | 1.012 | 1.034 | 7 | 1.014 | 1416.2 / 1417.1 |
+| 8 | 433.46 | 460.79 | 1.066 | 1.058 | 1.131 | 3 | 1.072 | 1401.1 / 1388.9 |
+
 ## 2026-12-20 — Hash publication, direct batch control and residual filters
 
 TPC-H SF1, LLVM, CPUs 0–7, all 22 queries. Each A/B trial ran both

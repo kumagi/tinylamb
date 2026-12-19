@@ -86,11 +86,15 @@ TEST(HighProgramTest, ExecutionFrameBorrowsSlotFreeInstructions) {
   EXPECT_EQ(scan->where, slot);
   EXPECT_FALSE(bound->ContainsParameterSlots());
   node.scan.reset();
-  node.final_filter = slot;
+  node.op = HighOp::kReduce;
+  auto reduction = std::make_shared<LambReduction>();
+  reduction->final_filter = slot;
+  node.stage = LambStage{HighRows{0}, reduction};
   bound = frame.Instantiate(node);
   ASSERT_TRUE(bound);
-  EXPECT_EQ(bound->final_filter->AsConstantValue().GetValue(), Value(7));
-  EXPECT_EQ(node.final_filter, slot);
+  EXPECT_EQ(bound->Reduction()->final_filter->AsConstantValue().GetValue(),
+            Value(7));
+  EXPECT_EQ(node.Reduction()->final_filter, slot);
 }
 
 TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
@@ -605,14 +609,16 @@ TEST(HighProgramTest,
   EXPECT_EQ(pairs->repeat->rows, pairs->inputs[0].Rows());
   EXPECT_EQ(pairs->repeat->matches.producer, pairs->inputs[1].producer);
   EXPECT_EQ(pairs->repeat->matches.use, HighMultiplicity::Use::kRuns);
-  ASSERT_EQ(reduce.transitions.size(), 3U);
-  EXPECT_EQ(reduce.transitions[0].state, reduce.transitions[1].state);
-  EXPECT_NE(reduce.transitions[0].state, reduce.transitions[2].state);
+  ASSERT_EQ(reduce.Reduction()->transitions.size(), 3U);
+  EXPECT_EQ(reduce.Reduction()->transitions[0].state,
+            reduce.Reduction()->transitions[1].state);
+  EXPECT_NE(reduce.Reduction()->transitions[0].state,
+            reduce.Reduction()->transitions[2].state);
   EXPECT_EQ(reduce.inputs[0].Rows().producer,
             reduce.inputs[0].Multiplicity().producer);
-  ASSERT_NE(reduce.bindings, nullptr);
-  EXPECT_EQ(reduce.bindings->updates.size(), 2U);
-  EXPECT_EQ(reduce.bindings->use, HighMultiplicity::Use::kRuns);
+  ASSERT_NE(reduce.Reduction()->bindings, nullptr);
+  EXPECT_EQ(reduce.Reduction()->bindings->updates.size(), 2U);
+  EXPECT_EQ(reduce.Reduction()->bindings->use, HighMultiplicity::Use::kRuns);
   for (bool spill : {false, true}) {
     ProcessMemoryBudget::Global().SetTestAlwaysSpill(spill);
     PipelineLoweringOptions opts;
@@ -732,7 +738,7 @@ TEST(HighProgramTest, ScalarStateMergesWeightedAndPlainInputsAcrossWorkers) {
                                       NamedExpression("n", count)}});
   const auto high = ImportHigh(plan);
   const auto& reduce = high.Instructions().back();
-  ASSERT_TRUE(reduce.bindings);
+  ASSERT_TRUE(reduce.Reduction()->bindings);
   const auto& edge = reduce.inputs.front();
   DataChunk input(schema);
   input.Append(Row({Value(5)}));
@@ -744,8 +750,9 @@ TEST(HighProgramTest, ScalarStateMergesWeightedAndPlainInputsAcrossWorkers) {
     PipelineContext ctx(nullptr, QueryMemoryGrant{}, 3);
     OocGroupAggSink sink(schema, {}, std::vector<Expression>{sum, count},
                          output);
-    sink.BindReduction(edge.Rows(), edge.Multiplicity(reduce.bindings->use),
-                       reduce.bindings);
+    sink.BindReduction(edge.Rows(),
+                       edge.Multiplicity(reduce.Reduction()->bindings->use),
+                       reduce.Reduction()->bindings);
     ASSERT_SUCCESS(sink.Init(&ctx, 3));
     if (!empty) {
       const std::array<uint32_t, 3> weights{3, 5, 7};
@@ -889,10 +896,12 @@ TEST(HighProgramTest, CompoundResultsReadSharedStatesAcrossBatchBoundaries) {
   auto high = ImportHigh(plan);
   const auto& reduction = high.Instructions().back();
 
-  ASSERT_EQ(reduction.finalizers.size(), 4U);
-  ASSERT_EQ(reduction.transitions.size(), 5U);
-  EXPECT_EQ(reduction.transitions[0].state, reduction.transitions[2].state);
-  EXPECT_NE(reduction.transitions[0].state, reduction.transitions[1].state);
+  ASSERT_EQ(reduction.Reduction()->finalizers.size(), 4U);
+  ASSERT_EQ(reduction.Reduction()->transitions.size(), 5U);
+  EXPECT_EQ(reduction.Reduction()->transitions[0].state,
+            reduction.Reduction()->transitions[2].state);
+  EXPECT_NE(reduction.Reduction()->transitions[0].state,
+            reduction.Reduction()->transitions[1].state);
   ASSIGN_OR_ASSERT_FAIL(Executor, exec,
                         PipelineLowering::LowerToExecutor(plan, ctx, {}));
   DataChunk output;
@@ -1698,7 +1707,16 @@ TEST(HighProgramTest, RelationAndAggregateStateResultsAreNotInterchangeable) {
   HighProgram::Tail code(view.begin(), view.end());
   auto output = high.Output();
   auto& reduce = code.back();
-  ASSERT_EQ(reduce.transitions.size(), 1U);
+  ASSERT_TRUE(reduce.Reduction());
+  ASSERT_EQ(reduce.Reduction()->transitions.size(), 1U);
+  auto saved = reduce.stage;
+  reduce.stage.reset();
+  EXPECT_FALSE(VerifyLamb(code, output).ok());
+  reduce.stage = saved;
+  reduce.stage->domain = HighRows{output.producer};
+  EXPECT_FALSE(VerifyLamb(code, output).ok());
+  reduce.stage = saved;
+  ASSERT_SUCCESS(VerifyLamb(code, output));
 
   EXPECT_EQ(reduce.ResultType(0), LambType::kRelation);
   EXPECT_EQ(reduce.ResultType(1), LambType::kState);
@@ -1708,14 +1726,16 @@ TEST(HighProgramTest, RelationAndAggregateStateResultsAreNotInterchangeable) {
             (LambValue{output.producer, 2}));
   output.result = 2;
   EXPECT_FALSE(VerifyLamb(code, output).ok());
-  EXPECT_EQ(reduce.transitions.front().state,
+  EXPECT_EQ(reduce.Reduction()->transitions.front().state,
             LambValue::State(output.producer, 0));
   output.result = 1;
   EXPECT_FALSE(VerifyLamb(code, output).ok());
   output.result = 0;
-  reduce.transitions.front().state.result = 0;
+  auto altered = std::make_shared<LambReduction>(*reduce.Reduction());
+  reduce.stage->attrs = altered;
+  altered->transitions.front().state.result = 0;
   EXPECT_FALSE(VerifyLamb(code, output).ok());
-  reduce.transitions.front().state.result = 1;
+  altered->transitions.front().state.result = 1;
   ASSERT_FALSE(reduce.inputs.empty());
   reduce.inputs.front().result = 1;
   EXPECT_FALSE(VerifyLamb(code, output).ok());
@@ -1938,16 +1958,18 @@ TEST(HighProgramTest, VerifyLambReadsBoundStatesWithoutRepair) {
   ASSERT_SUCCESS(high.GetStatus());
   auto view = high.Instructions();
   HighProgram::Tail code(view.begin(), view.end());
-  ASSERT_EQ(code.back().transitions.size(), 1U);
+  ASSERT_EQ(code.back().Reduction()->transitions.size(), 1U);
   const auto original = high.Explain();
   ASSERT_SUCCESS(VerifyLamb(view, high.Output()));
 
-  code.back().transitions.front().state.producer = 0;
+  auto altered = std::make_shared<LambReduction>(*code.back().Reduction());
+  code.back().stage->attrs = altered;
+  altered->transitions.front().state.producer = 0;
   auto status = VerifyLamb(code, high.Output());
 
   EXPECT_EQ(status.GetCode(), StatusCode::kInvalidArgument);
   EXPECT_NE(status.GetMessage().find("invalid transition"), std::string::npos);
-  EXPECT_EQ(code.back().transitions.front().state.producer, 0U);
+  EXPECT_EQ(code.back().Reduction()->transitions.front().state.producer, 0U);
   EXPECT_EQ(high.Explain(), original);
 }
 

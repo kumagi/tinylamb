@@ -97,12 +97,17 @@ bool HighProgram::Node::ContainsParameterSlots() const {
   auto has_slot = [](const auto& item) {
     return ContainsParameterSlot(item.expression);
   };
-  if (ContainsParameterSlot(predicate) || ContainsParameterSlot(final_filter) ||
-      std::ranges::any_of(readers, ContainsParameterSlot) ||
-      std::ranges::any_of(transitions, ContainsParameterSlot,
-                          &Transition::aggregate))
+  if (ContainsParameterSlot(predicate) ||
+      std::ranges::any_of(readers, ContainsParameterSlot))
     return true;
-  for (const auto* list : {&columns, &groups, &finalizers})
+  if (auto r = Reduction()) {
+    if (ContainsParameterSlot(r->final_filter) ||
+        std::ranges::any_of(r->transitions, ContainsParameterSlot,
+                            &LambReduction::Transition::aggregate) ||
+        std::ranges::any_of(r->finalizers, has_slot))
+      return true;
+  }
+  for (const auto* list : {&columns, &groups})
     if (std::ranges::any_of(*list, has_slot)) return true;
   for (const auto* list : {&order, &suffix})
     if (std::ranges::any_of(*list, has_slot)) return true;
@@ -147,7 +152,7 @@ size_t HighQuery::EstimatedBytes() const noexcept {
     add(n.explain.capacity());
     add(n.live.capacity());
     add(n.projection.capacity(), sizeof(size_t));
-    add(n.columns.capacity() + n.groups.capacity() + n.finalizers.capacity(),
+    add(n.columns.capacity() + n.groups.capacity(),
         sizeof(NamedExpression) + 96);
     add(n.readers.capacity() + size_t(bool(n.predicate)),
         sizeof(Expression) + 96);
@@ -157,7 +162,17 @@ size_t HighQuery::EstimatedBytes() const noexcept {
       add(map->items.capacity(), sizeof(LambProjectionStage::Item));
     }
     add(n.provided_order.capacity(), sizeof(LambOrderKey));
-    add(n.transitions.capacity(), sizeof(HighProgram::Node::Transition));
+    if (auto r = n.Reduction()) {
+      add(1, sizeof(LambReduction));
+      add(r->transitions.capacity(), sizeof(LambReduction::Transition));
+      add(r->finalizers.capacity(), sizeof(NamedExpression) + 96);
+      if (r->bindings) {
+        const auto& b = *r->bindings;
+        add(1, sizeof(StateBindings));
+        add(b.states.capacity() + b.updates.capacity(), sizeof(size_t));
+        add(b.exact_input.capacity() / 8);
+      }
+    }
     if (n.scan) {
       add(1, sizeof(HighScan));
       add(n.scan->schema.ColumnCount(), sizeof(Column));
@@ -649,6 +664,9 @@ Status VerifyLamb(std::span<const HighProgram::Node> code,
             !reads(filter->column) ||
             filter != LambFilterStage::Match(n.predicate, input))
           return invalid("filter stage does not match input");
+      } else if (std::holds_alternative<LambStage::Reduce>(n.stage->attrs)) {
+        if (n.op != HighOp::kReduce || !n.Reduction())
+          return invalid("invalid reduction stage");
       } else {
         auto map = n.ProjectionStage();
         if (n.op != HighOp::kMap || !n.projection.empty() || !map ||
@@ -726,26 +744,26 @@ Status VerifyLamb(std::span<const HighProgram::Node> code,
          (n.scan->projection &&
           n.vector_range->schema_col >= n.scan->projection->size())))
       return invalid("vector range outside scan");
-    if ((n.op == HighOp::kReduce) != bool(n.bindings) ||
-        n.transitions.size() != (n.bindings ? n.bindings->states.size() : 0))
-      return invalid("invalid state bindings");
-    if (n.bindings) {
-      const auto& b = *n.bindings;
+    if (n.op == HighOp::kReduce) {
+      const auto reduce = n.Reduction();
+      if (!reduce || !reduce->bindings ||
+          reduce->transitions.size() != reduce->bindings->states.size())
+        return invalid("invalid state bindings");
+      const auto& b = *reduce->bindings;
       if (b.exact_input.size() != b.states.size())
         return invalid("invalid state types");
       for (size_t slot = 0; slot < b.updates.size(); ++slot)
         if (b.updates[slot] >= b.states.size() ||
             b.states[b.updates[slot]] != slot)
           return invalid("invalid state update");
-    }
-    for (size_t j = 0; j < n.transitions.size(); ++j) {
-      const auto& t = n.transitions[j];
-      const auto& b = *n.bindings;
-      if (!t.aggregate || t.aggregate->Type() != TypeTag::kAggregateExp ||
-          n.ResultType(t.state.result) != LambType::kState ||
-          t.state != LambValue::State(i, b.states[j]) ||
-          b.updates[t.state.result - 1] > j)
-        return invalid("invalid transition");
+      for (size_t j = 0; j < reduce->transitions.size(); ++j) {
+        const auto& t = reduce->transitions[j];
+        if (!t.aggregate || t.aggregate->Type() != TypeTag::kAggregateExp ||
+            n.ResultType(t.state.result) != LambType::kState ||
+            t.state != LambValue::State(i, b.states[j]) ||
+            b.updates[t.state.result - 1] > j)
+          return invalid("invalid transition");
+      }
     }
     for (const auto& r : n.regions) {
       if (!r.error.ok()) continue;
@@ -944,7 +962,6 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
   AnalyzeOrder();
   PlanConsumerHints(edit);
   for (auto& node : nodes_) {
-    node.stage.reset();
     if (node.op == HighOp::kMap && node.inputs.size() == 1 &&
         node.projection.empty()) {
       const auto& schema = nodes_[node.inputs.front().producer].schema;
@@ -988,8 +1005,7 @@ void HighProgram::BindInstructions() {
       fail(st.GetMessage());
       return;
     }
-    n.transitions.clear();
-    n.bindings.reset();
+    n.stage.reset();
     if (n.op == HighOp::kReduce) {
       const auto& rows = cardinality_[n.inputs.front().producer];
       n.input_rows = rows.rows.value_or(0);
@@ -999,8 +1015,7 @@ void HighProgram::BindInstructions() {
         if (!high_detail::ResolveColumnExprOffset(input, group.expression))
           bindings->use = HighMultiplicity::Use::kEvaluatedRuns;
       }
-      n.finalizers.clear();
-      n.final_filter.reset();
+      auto reduce = std::make_shared<LambReduction>();
       const bool compound = std::ranges::any_of(n.columns, [](const auto& col) {
         return !col.expression ||
                col.expression->Type() != TypeTag::kAggregateExp;
@@ -1014,8 +1029,8 @@ void HighProgram::BindInstructions() {
           bindings->Define(
               &agg, input,
               high_detail::ResolveColumnExprOffset(input, agg.Child()));
-          const auto result = n.transitions.size();
-          n.transitions.push_back(
+          const auto result = reduce->transitions.size();
+          reduce->transitions.push_back(
               {LambValue::State(index, bindings->states.back()), e});
           if (!compound) return e;
           return ColumnValueExp(
@@ -1032,11 +1047,13 @@ void HighProgram::BindInstructions() {
           return;
         }
         auto result = bind(bind, col.expression);
-        if (compound) n.finalizers.emplace_back(col.name, std::move(result));
+        if (compound)
+          reduce->finalizers.emplace_back(col.name, std::move(result));
       }
-      if (compound) n.final_filter = bind(bind, n.predicate);
+      if (compound) reduce->final_filter = bind(bind, n.predicate);
       bindings->Seal();
-      n.bindings = std::move(bindings);
+      reduce->bindings = std::move(bindings);
+      n.stage = LambStage{n.inputs.front().Rows(), std::move(reduce)};
     }
     ++index;
   }
@@ -1539,7 +1556,7 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
     if (n.op == HighOp::kTopN) {
       if (target.op != HighOp::kReduce || n.with_ties || n.order.empty() ||
           target.ordered || target.predicate || target.has_limit ||
-          target.groups.empty() || !target.finalizers.empty() ||
+          target.groups.empty() || !target.Reduction()->finalizers.empty() ||
           target.groups.size() + target.columns.size() !=
               target.schema.ColumnCount())
         continue;
@@ -1813,7 +1830,11 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
       n.repeat->rows.producer += region.begin;
       n.repeat->matches.producer += region.begin;
     }
-    for (auto& t : n.transitions) t.state.producer += region.begin;
+    if (auto prior = n.Reduction(); prior && !prior->transitions.empty()) {
+      auto local = std::make_shared<LambReduction>(*prior);
+      for (auto& t : local->transitions) t.state.producer += region.begin;
+      n.stage->attrs = std::move(local);
+    }
     if (n.feedback) *n.feedback += region.begin;
     for (auto& call : n.regions) {
       call.caller += region.begin;
@@ -1853,11 +1874,11 @@ std::string HighProgram::Explain() const {
     if (n.repeat)
       out << " repeat(rows=%" << n.repeat->rows.producer << ",matches=%"
           << n.repeat->matches.producer << ")";
-    if (n.bindings) {
+    if (auto reduce = n.Reduction(); reduce && reduce->bindings) {
       const auto& input = n.inputs.front();
       out << " rows=%" << input.Rows().producer << " multiplicity=%"
           << input.Multiplicity().producer;
-      switch (n.bindings->use) {
+      switch (reduce->bindings->use) {
         case HighMultiplicity::Use::kRuns:
           out << " accepts=representatives";
           break;
@@ -1868,7 +1889,7 @@ std::string HighProgram::Explain() const {
           out << " accepts=ordered";
           break;
       }
-      for (const auto& t : n.transitions)
+      for (const auto& t : reduce->transitions)
         out << " state=%" << t.state.producer << "." << t.state.result;
     }
     if (n.HasHashBuild()) {

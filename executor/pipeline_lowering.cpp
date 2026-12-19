@@ -447,7 +447,8 @@ Status LowerCtx::Input(LoweredStream* stream, vector<size_t>* layout,
   if (!narrow) return Status::kSuccess;
   // A consumer with its own column/state bindings reads an arbitrary
   // input layout directly. Do not compact the batch solely for that edge.
-  const bool binds_columns = consumer->op == HighOp::kMap || consumer->bindings;
+  const bool binds_columns =
+      consumer->op == HighOp::kMap || consumer->op == HighOp::kReduce;
   return BindInputColumns(input, *stream, *layout, binds_columns);
 }
 
@@ -694,15 +695,15 @@ shared_ptr<OocGroupAggSink> MakeAggSink(PipelineGraph* graph,
                                         vector<Expression> agg_owners,
                                         const Schema& agg_schema,
                                         bool compound = false) {
+  const auto bindings = agg.Reduction()->bindings;
   return BuildState(
       graph,
       [input_schema, agg_schema, label = agg.label, domain = agg.group_domain,
        rows = agg.input_rows, explain = agg.explain,
        row_map = agg.inputs.front().Rows(),
-       weight = agg.inputs.front().Multiplicity(agg.bindings->use),
-       bindings = agg.bindings, hint = agg.topk_hint](vector<Expression> groups,
-                                                      vector<Expression> owners,
-                                                      Expression having) {
+       weight = agg.inputs.front().Multiplicity(bindings->use), bindings,
+       hint = agg.topk_hint](vector<Expression> groups,
+                             vector<Expression> owners, Expression having) {
         auto sink =
             make_shared<OocGroupAggSink>(input_schema, std::move(groups),
                                          std::move(owners), agg_schema, label);
@@ -1918,17 +1919,19 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                                        ins.schema, false, ins.Completion(id));
   }
   if (kind == HighOp::kReduce) {
-    if (!ins.bindings || ins.bindings->states.size() != ins.transitions.size())
+    const auto reduce = ins.Reduction();
+    if (!reduce || !reduce->bindings ||
+        reduce->bindings->states.size() != reduce->transitions.size())
       return Err(SC::kInvalidArgument, "unbound reduction");
     vector<Expression> agg_owners;
-    agg_owners.reserve(ins.transitions.size());
-    for (const auto& transition : ins.transitions) {
+    agg_owners.reserve(reduce->transitions.size());
+    for (const auto& transition : reduce->transitions) {
       if (transition.state !=
-          LambValue::State(id, ins.bindings->states[agg_owners.size()]))
+          LambValue::State(id, reduce->bindings->states[agg_owners.size()]))
         return Err(SC::kInvalidArgument, "invalid transition operand");
       agg_owners.push_back(transition.aggregate);
     }
-    if (!ins.finalizers.empty()) {
+    if (!reduce->finalizers.empty()) {
       vector<NamedExpression> post_proj;
       const size_t gk_count = ins.groups.size();
       const Schema& final_schema = ins.schema;
@@ -1946,9 +1949,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                      "Unsupported aggregate expression shape");
         raw_cols.emplace_back("__agg_" + std::to_string(i), ValueType::kNull);
       }
-      post_proj.insert(post_proj.end(), ins.finalizers.begin(),
-                       ins.finalizers.end());
-      const auto& rewritten_having = ins.final_filter;
+      post_proj.insert(post_proj.end(), reduce->finalizers.begin(),
+                       reduce->finalizers.end());
+      const auto& rewritten_having = reduce->final_filter;
       const Schema raw_schema(final_schema.Name(), std::move(raw_cols));
       vector<size_t> input_slots;
       RETURN_IF_FAIL(lower.Input(out, &input_slots));
@@ -3015,14 +3018,20 @@ std::unique_ptr<HighProgram::Node> LambExecutionFrame::Instantiate(
     for (auto& item : list) item.expression = bind(item.expression);
   };
   node.predicate = bind(node.predicate);
-  node.final_filter = bind(node.final_filter);
+
   bind_list(node.columns);
   bind_list(node.groups);
-  bind_list(node.finalizers);
+
   bind_list(node.order);
   bind_list(node.suffix);
   for (auto& reader : node.readers) reader = bind(reader);
-  for (auto& t : node.transitions) t.aggregate = bind(t.aggregate);
+  if (auto prior = node.Reduction()) {
+    auto local = make_shared<LambReduction>(*prior);
+    local->final_filter = bind(local->final_filter);
+    bind_list(local->finalizers);
+    for (auto& t : local->transitions) t.aggregate = bind(t.aggregate);
+    node.stage->attrs = std::move(local);
+  }
   if (node.scan && (node.scan->where || !node.scan->select.empty())) {
     auto scan = make_shared<HighScan>(*node.scan);
     scan->where = bind(scan->where);

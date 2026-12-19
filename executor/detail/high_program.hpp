@@ -143,12 +143,27 @@ struct LambProjectionStage {
                                    Coefficients* bound = nullptr);
 };
 
+struct StateBindings;
+struct LambReduction {
+  // State definitions in expression order. Finalizers reference their
+  // transition by typed ID, including multiple reads of one transition.
+  struct Transition {
+    LambValue state;
+    Expression aggregate;
+  };
+  std::vector<Transition> transitions{};
+  std::shared_ptr<const StateBindings> bindings{};
+  std::vector<NamedExpression> finalizers{};
+  Expression final_filter{};
+};
+
 // Unary stages consume exactly one ordered row domain. Equal schemas and
 // cardinalities do not make the results of two selections interchangeable.
 struct LambStage {
   using Project = std::shared_ptr<const LambProjectionStage>;
+  using Reduce = std::shared_ptr<const LambReduction>;
   HighRows domain;
-  std::variant<LambFilterStage, Project> attrs;
+  std::variant<LambFilterStage, Project, Reduce> attrs;
 };
 
 // Transition identity is independent of finalization (e.g. SUM and AVG
@@ -298,18 +313,15 @@ class HighProgram {
     Mask live;
     // Total ordinal mapping when the node only renames/reorders input values.
     std::vector<size_t> projection;
-    // State definitions in expression order. Finalizers reference their
-    // transition by typed ID, including multiple reads of one transition.
-    struct Transition {
-      LambValue state;
-      Expression aggregate;
-    };
     std::optional<HighRepeat> repeat{};
-    std::vector<Transition> transitions{};
-    std::shared_ptr<const StateBindings> bindings{};
-    std::vector<NamedExpression> finalizers{};
-    Expression final_filter{};
 
+    [[nodiscard]] LambStage::Reduce Reduction() const {
+      if (stage) {
+        if (auto* attr = std::get_if<LambStage::Reduce>(&stage->attrs))
+          return *attr;
+      }
+      return {};
+    }
     [[nodiscard]] bool ContainsParameterSlots() const;
     // A sealed relation is distinct from a mutable hash or aggregate state.
     [[nodiscard]] bool HasReadyInput() const;
@@ -333,8 +345,10 @@ class HighProgram {
     // One completion covers all updates, including a key-only reduction.
     [[nodiscard]] std::optional<size_t> CompletionIndex() const {
       if (HasHashBuild()) return LambHashBuild{0}.Done().result;
-      if (op == HighOp::kReduce && bindings)
-        return bindings->updates.size() + 1;
+      if (op == HighOp::kReduce) {
+        if (auto r = Reduction(); r && r->bindings)
+          return r->bindings->updates.size() + 1;
+      }
       if (op == HighOp::kOrder || op == HighOp::kTopN ||
           op == HighOp::kDistinct || op == HighOp::kWindow)
         return 1;
