@@ -187,8 +187,7 @@ struct TransferAnalysis {
         const auto ro_vec = TraceOrigins(node.inputs[1].producer, comp, &rs);
         const auto& ns = node.Join()->null_safe;
         const bool bl = node.Join()->build_left;
-        const bool df = node.Join()->dynamic_filter;
-        const bool df_bl = node.Join()->filter_build_left;
+        const bool df = node.HasProbeFilter();
         const size_t base = comp->edges.size();
         for (size_t ki = 0; ki < lk.size(); ++ki) {
           if (ki < ns.size() && ns[ki]) continue;
@@ -212,8 +211,8 @@ struct TransferAnalysis {
                                    {},
                                    ls.has_value() && bl,
                                    rs.has_value() && !bl,
-                                   df && ls.has_value() && df_bl,
-                                   df && rs.has_value() && !df_bl});
+                                   df && ls.has_value() && bl,
+                                   df && rs.has_value() && !bl});
             comp->edge_joins.push_back(&node);
           }
           comp->edges[ei].u_slots.push_back(lo.leaf_slot);

@@ -836,7 +836,6 @@ size_t Importer::Add(const Plan& binding) {
       join->null_safe = ins.KeyNullSafe();
       join->nested_loop = ins.PrefersBatchNestedLoop();
       join->dynamic_filter = ins.PrefersDynamicFilter();
-      join->filter_build_left = ins.DynamicFilterBuildsLeft();
       join->semi_reduction = ins.PrefersSemiReduction();
       join->build_left = ins.BuildLeft();
       join->left_rows = ins.Left() ? ins.Left()->EmitRowCount() : 1;

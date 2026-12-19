@@ -486,7 +486,7 @@ P2 で取り込み後の最適化と実行から Plan への参照を外す。P2
 |---|---|
 | 作る側 1: ハッシュ結合 | `OocHashJoinSink` がビルド側から `RuntimeFilterGroup` を作る。種類は完全な集合、最小・最大、ブルーム、ブロック化ブルーム、全拒否、文字列用（[runtime_filter.hpp](../../common/runtime_filter.hpp)）。小さいビルド側用（`small_build_runtime_filter`）と準結合のプローブ用（`semi_probe_runtime_filter`）の変種もある |
 | 作る側 2: RPT | [ExtractRptForwardPlan](../../plan/rpt_transfer_pass.cpp) が束縛済みの結合キーと行数から転送の向きを決める。既存の結合ビルドに同乗するか、転送元の命令番号から独立した `OocTransferFilterBuildSink` を作る |
-| 受け取り先の探索 1 | ハッシュ結合: lowering の中でプローブ側の葉をたどる（`runtime_filter_probe_target`、[pipeline_lowering.cpp](../../executor/pipeline_lowering.cpp)） |
+| 受け取り先の探索 1 | ハッシュ結合では `LambOp::HasProbeFilter()` と構築側の判断を RPT と共有する。lowering はプローブ側の `scan_origin` に物理列を対応付ける（`AttachJoinDynamicFilter`、[pipeline_lowering.cpp](../../executor/pipeline_lowering.cpp)） |
 | 受け取り先の探索 2 | RPT はリソース ID で宛先を指定する。`LowerHigh` の呼び出しごとに作る `RptLoweringTracker` が実行用のソースと結ぶ |
 | 受け取り先の探索 3 | 実行時: `PipelineExecutor::AttachRuntimeFilter` が `RuntimeFilterTarget` でステージをたどり、通せない演算子があればやめる（`OperatorsAllowRuntimeFilterPushdown`、[pipeline_ir.cpp](../../executor/detail/pipeline/pipeline_ir.cpp)） |
 | 使う側 | スキャンとストレージ: `scan_filter`、FullScan / IndexScan、TLCS、LSTable の `AttachRuntimeFilter` |

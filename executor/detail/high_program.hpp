@@ -384,6 +384,8 @@ struct LambOp {
   // A sealed relation is distinct from a mutable hash or aggregate state.
   [[nodiscard]] bool HasReadyInput() const;
   [[nodiscard]] bool HasHashBuild() const;
+  // Direct hash-build filter. RPT transfers and semi reduction are separate.
+  [[nodiscard]] bool HasProbeFilter() const;
   [[nodiscard]] LambEvaluation Evaluation(const Schema& input) const;
 
   [[nodiscard]] std::optional<LambFilterStage> FilterStage() const {

@@ -180,6 +180,14 @@ bool LambOp::HasHashBuild() const {
          !inputs[0].keys.empty();
 }
 
+bool LambOp::HasProbeFilter() const {
+  return HasHashBuild() && Join()->dynamic_filter &&
+         join_kind == JoinKind::kInner &&
+         inputs[0].keys.size() == inputs[1].keys.size() &&
+         std::ranges::none_of(Join()->null_safe,
+                              [](bool safe) { return safe; });
+}
+
 bool LambOp::HasReadyInput() const {
   const auto& published = Published();
   return op == HighOp::kPublishedInput && published &&

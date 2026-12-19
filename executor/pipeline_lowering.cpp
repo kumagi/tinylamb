@@ -369,22 +369,11 @@ void SetPrimaryRfBinding(OocHashJoinSpec* spec, size_t key_count) {
   }
 }
 
-void AttachJoinDynamicFilter(const HighJoin& prod,
-                             const vector<slot_t>& probe_cols,
-                             const LoweredStream& probe_stream,
+void AttachJoinDynamicFilter(const LoweredStream& probe_stream,
                              OocHashJoinSpec* spec) {
-  if (!prod.dynamic_filter || probe_cols.empty() ||
-      !probe_stream.scan_origin.has_value() ||
-      rg::any_of(spec->key_null_safe, [](bool s) { return s; })) {
-    return;
-  }
-  const bool drops_unmatched_probe =
-      spec->kind == JK::kInner || spec->kind == JK::kSemi ||
-      (spec->kind == JK::kRightOuter && !spec->build_left) ||
-      (spec->kind == JK::kLeftOuter && spec->build_left);
-  if (!drops_unmatched_probe) {
-    return;
-  }
+  if (!spec->dynamic_filter || !probe_stream.scan_origin) return;
+  const auto& probe_cols =
+      spec->build_left ? spec->right_cols : spec->left_cols;
   const LoweredStream::ScanOrigin& origin = *probe_stream.scan_origin;
   spec->runtime_filter_bindings.clear();
   for (size_t ki = 0; ki < probe_cols.size(); ++ki) {
@@ -620,11 +609,7 @@ OocHashJoinSpec BuildEquiHashJoinSpec(const LambOp& ins, const Schema& left,
     spec.semi_reduction_max_domain_keys =
         HighLowering::SemiReductionMaxDomainKeysForTest();
   }
-  const bool any_null_safe =
-      rg::any_of(spec.key_null_safe, [](bool s) { return s; });
-  spec.dynamic_filter = prod.dynamic_filter && spec.kind == JK::kInner &&
-                        !any_null_safe && !spec.left_cols.empty() &&
-                        spec.left_cols.size() == spec.right_cols.size();
+  spec.dynamic_filter = ins.HasProbeFilter();
   const bool lift_inner_residual =
       ins.predicate && spec.kind == JK::kInner && !ContainsQuery(ins.predicate);
   if (ins.predicate && !lift_inner_residual &&
@@ -2119,10 +2104,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       }
       LoweredStream probe_stream;
       RETURN_IF_FAIL(lower_side(!build_left, &probe_stream, join_ctx->spec));
-      AttachJoinDynamicFilter(
-          *prod,
-          build_left ? join_ctx->spec.right_cols : join_ctx->spec.left_cols,
-          probe_stream, &join_ctx->spec);
+      AttachJoinDynamicFilter(probe_stream, &join_ctx->spec);
       if (!use_semi)
         for (const auto& binding : join_ctx->spec.runtime_filter_bindings)
           graph->RequirePublication(build_stage, binding.probe_target.get());

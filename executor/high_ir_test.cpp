@@ -2027,6 +2027,35 @@ TEST(HighProgramTest, MergeJoinVerifiesBothKeysAgainstItsPayload) {
   EXPECT_FALSE(VerifyLamb(code, high.Output()).ok());
 }
 
+TEST(HighProgramTest, DirectProbeFilterUsesResolvedHashBuild) {
+  auto plan = std::make_shared<ProductPlan>(
+      Input("a"), std::vector<ColumnName>{ColumnName("a.k")}, Input("b"),
+      std::vector<ColumnName>{ColumnName("b.k")}, JoinKind::kInner);
+  const auto plain = ImportHigh(plan);
+  ASSERT_SUCCESS(plain.GetStatus());
+  EXPECT_FALSE(plain.Instructions().back().HasProbeFilter());
+
+  for (bool left : {false, true}) {
+    plan->PreferDynamicFilter(left);
+    const auto high = ImportHigh(plan);
+    ASSERT_SUCCESS(high.GetStatus());
+    auto join = high.Instructions().back();
+
+    ASSERT_TRUE(join.HasProbeFilter());
+    EXPECT_EQ(join.Join()->build_left, left);
+    join.join_kind = JoinKind::kLeftOuter;
+    EXPECT_FALSE(join.HasProbeFilter());
+    join.join_kind = JoinKind::kInner;
+    join.inputs[1].keys.clear();
+    EXPECT_FALSE(join.HasProbeFilter());
+  }
+
+  plan->SetJoinNotes({true}, nullptr);
+  const auto null_safe = ImportHigh(plan);
+  ASSERT_SUCCESS(null_safe.GetStatus());
+  EXPECT_FALSE(null_safe.Instructions().back().HasProbeFilter());
+}
+
 TEST(HighProgramTest, HashProbeRequiresItsOwnPublishedBuild) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("hash_ready_" + RandomString()));
