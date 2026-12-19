@@ -56,6 +56,34 @@ class StrictAdbcTest(unittest.TestCase):
 
         self.assertEqual(result["rows"], [[2.5, "2.50"], [None, None]])
 
+    def test_two_engine_run_only_requires_the_selected_fixtures(self):
+        engines = ("duckdb", "tinylamb")
+        records = [dict(engine=name, query="q1", median_ms=2, transport=f"adbc-{name}")
+                   for name in engines]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = runner.core_fixture(None, "tpch", 1.0, None, root)
+            fixture.tiny.parent.mkdir(parents=True)
+            fixture.tiny.with_suffix(".db").touch()
+            fixture.duck.touch()
+
+            fixture.check(engines)
+            summary = runner.write_group(root, "tpch", 1.0, records, engines=engines)
+
+            runner.write_json(root / "summary.json", {
+                "transport": "adbc", "engines": engines, "suites": ["tpch"],
+                "scales": [1], "threads": 8, "timing": "execute through Arrow EOF",
+                "groups": [summary],
+            })
+            report = plot_12suites_adbc.read_results(root)
+            point, = report["scalable"]["tpch"]
+            self.assertEqual(point["verified_by_engine"], dict.fromkeys(engines, 1))
+            self.assertEqual(plot_12suites_adbc.ratios(point, "s"), "TL / DuckDB  1.00×")
+            self.assertEqual(fixture.tiny, root / "tpch/1/native/tinylamb")
+            self.assertEqual(summary["complete_totals_seconds"], dict.fromkeys(engines, 0.002))
+            with self.assertRaises(ValueError):
+                runner.write_group(root, "tpch", 1.0, records[:1], engines=engines)
+
     def test_common_totals_exclude_wrong_answers_but_keep_raw_samples(self):
         records = [dict(engine=engine, query=query, transport=f"adbc-{engine}",
                         median_ms=10, samples_ms=[10])

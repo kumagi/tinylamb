@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rerun the EVO-X2 12-suite benchmark with ADBC on all four databases."""
+"""Run the 12-suite ADBC benchmark against DuckDB."""
 
 import argparse
 from contextlib import ExitStack, closing, contextmanager
@@ -58,8 +58,13 @@ class CoreFixture:
     click: Path
     queries: dict
 
-    def check(self):
-        for path in (Path(str(self.tiny) + ".db"), self.duck, self.click):
+    def check(self, engines=ENGINES):
+        paths = {"tinylamb": Path(str(self.tiny) + ".db"), "duckdb": self.duck,
+                 "clickhouse": self.click}
+        for name in engines:
+            if name not in paths:
+                continue
+            path = paths[name]
             if not path.exists():
                 raise FileNotFoundError(path)
 
@@ -87,7 +92,15 @@ class CoreFixture:
         return sql
 
 
-def core_fixture(base, suite, scale, clickbench_sf100):
+def core_fixture(base, suite, scale, clickbench_sf100, dataset_root=None):
+    if dataset_root is not None:
+        root = dataset_root / suite / f"{scale:g}"
+        return CoreFixture(root / "native/tinylamb", root / "reference.duckdb",
+                           root / "ch-server", {
+                               "tinylamb": root / "tinylamb",
+                               "duckdb": root / ("clickhouse" if suite == "clickbench" else "duckdb"),
+                               "clickhouse": root / "clickhouse",
+                           })
     tag = lakeserve.sf_tag(scale)
     sources = base / "fixtures" / suite
     if suite == "clickbench":
@@ -317,6 +330,8 @@ def timed_reads(suite, scale, name, transport, queries, sample, answers, compare
         except Exception as exc:
             record["error"] = f"{type(exc).__name__}: {exc}"
         records.append(record)
+        outcome = record.get("error") or record.get("validation_error") or f"{record['median_ms']:.3f} ms"
+        print(f"  {suite} {scale} {name} {query} {outcome}", flush=True)
     return records
 
 
@@ -352,7 +367,7 @@ def run_core_engine(name, suite, scale, args, fixture, scratch):
 def run_core(suite, scale, args, fixture, scratch, sizes):
     # Release driver allocations before starting the next engine.
     context = multiprocessing.get_context("spawn")
-    for name in ENGINES:
+    for name in args.engines:
         print(f"{suite} SF {scale:g} — {name}", flush=True)
         worker = context.Process(target=run_core_engine,
                                  args=(name, suite, scale, args, fixture, scratch))
@@ -375,7 +390,7 @@ def run_family(family, scale, args, work, sizes):
     analytics.load_families(work, [family], scale, args.seed)
     answers = {}
     queries = [(q.name, q.sql) for q in family.queries]
-    for name in ENGINES:
+    for name in args.engines:
         print(f"{family.key} SF {scale:g} — {name}", flush=True)
         engine_work = work / name
         engine_work.mkdir()
@@ -402,7 +417,7 @@ def run_bi(suite, args, work, sizes):
         tables = ()
     for table, rows in tables:
         analytics.write_csv(work / (table.name + ".csv"), table, rows)
-    for name in ENGINES:
+    for name in args.engines:
         print(f"{suite} — {name}", flush=True)
         engine_work = work / name
         engine_work.mkdir()
@@ -435,13 +450,13 @@ def group_path(output, suite, scale):
     return output / (suite + suffix + ".json")
 
 
-def write_group(output, suite, scale, records, sizes=None):
+def write_group(output, suite, scale, records, sizes=None, engines=ENGINES):
     measures = {(r["query"], r.get("mode")) for r in records}
     observed = {(r["engine"], r["query"], r.get("mode")) for r in records}
-    expected = {(name, query, mode) for name in ENGINES for query, mode in measures}
+    expected = {(name, query, mode) for name in engines for query, mode in measures}
     if not measures or len(observed) != len(records) or observed != expected:
         raise ValueError(f"{suite} has missing or duplicate engine measurements")
-    medians = {name: {} for name in ENGINES}
+    medians = {name: {} for name in engines}
     for record in records:
         if not record["transport"].startswith("adbc-"):
             raise RuntimeError(f"{record['engine']} used {record['transport']} in {suite}")
@@ -457,7 +472,7 @@ def write_group(output, suite, scale, records, sizes=None):
             (f"{q}:{mode}" if mode else str(q)): medians[name].get((q, mode))
             for q, mode in all_keys
         }
-        for name in ENGINES
+        for name in engines
     }
     comparisons = {
         name: suite_metrics.compare_suite_timings(
@@ -466,7 +481,7 @@ def write_group(output, suite, scale, records, sizes=None):
             candidate_name=name,
             baseline_name="duckdb",
         )
-        for name in ENGINES
+        for name in engines
         if name != "duckdb"
     }
     complete = bool(measures) and len(common) == len(measures)
@@ -482,13 +497,16 @@ def write_group(output, suite, scale, records, sizes=None):
                    storage_bytes=sizes or {})
     path = group_path(output, suite, scale)
     write_json(path, dict(summary=summary, records=records))
-    print(f"{path.stem}: {len(common)}/{len(measures)} results verified on all four engines", flush=True)
+    print(f"{path.stem}: {len(common)}/{len(measures)} results verified on all {len(engines)} engines", flush=True)
     return summary
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path, default=Path.home() / "evo-bench-12suites")
+    parser.add_argument("--engines", nargs="+", choices=ENGINES, default=ENGINES)
+    parser.add_argument("--dataset-root", type=Path,
+                        help="Use SUITE/SCALE directories with native/tinylamb and reference.duckdb")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--resume", action="store_true",
                         help="continue an existing run with the same configuration")
@@ -503,8 +521,8 @@ def main():
     parser.add_argument("--seed", type=int, default=analytics.build_parser().parse_args([]).seed)
     parser.add_argument("--tinylamb-server", type=Path, required=True)
     parser.add_argument("--tinylamb-adbc-library", type=Path, required=True)
-    parser.add_argument("--clickhouse", type=Path, required=True)
-    parser.add_argument("--lakeserve", type=Path, required=True)
+    parser.add_argument("--clickhouse", type=Path)
+    parser.add_argument("--lakeserve", type=Path)
     parser.add_argument("--clickbench-sf100", type=Path,
                         default=Path.home() / "tinylamb-bench/ch-server-100m")
     parser.add_argument("--bi-cache", type=Path, default=Path.home() / ".cache/tinylamb-cloud-bi")
@@ -515,7 +533,16 @@ def main():
         parser.error("memory budget must be positive")
     if len(set(args.suites)) != len(args.suites) or len(set(args.scales)) != len(args.scales):
         parser.error("suites and scales must be distinct")
+    if (len(set(args.engines)) != len(args.engines) or args.engines[0] != "duckdb"
+            or "tinylamb" not in args.engines):
+        parser.error("select DuckDB first, include TinyLamb and select each engine once")
+    if args.dataset_root is not None:
+        args.dataset_root = args.dataset_root.resolve(strict=True)
     for option in ("tinylamb_server", "tinylamb_adbc_library", "clickhouse", "lakeserve"):
+        if option in ENGINES and option not in args.engines:
+            continue
+        if getattr(args, option) is None:
+            parser.error(f"--{option} is required for the selected engines")
         path = getattr(args, option).resolve(strict=True)
         setattr(args, option, path)
     args.output = args.output.resolve()
@@ -528,18 +555,18 @@ def main():
     cpus = sorted(os.sched_getaffinity(0))[:args.threads]
     os.sched_setaffinity(0, cpus)
     adbc.manager()
-    if "--pg-address" not in subprocess.check_output([args.lakeserve, "start", "--help"], text=True):
+    if "lakeserve" in args.engines and "--pg-address" not in subprocess.check_output([args.lakeserve, "start", "--help"], text=True):
         parser.error("Lakeserve 0.2.1 or later is required for ADBC")
-    fixtures = {(suite, scale): core_fixture(args.base, suite, scale, args.clickbench_sf100)
+    fixtures = {(suite, scale): core_fixture(args.base, suite, scale, args.clickbench_sf100, args.dataset_root)
                 for suite in args.suites if suite in CORE_SUITES for scale in args.scales}
     for fixture in fixtures.values():
-        fixture.check()
+        fixture.check(args.engines)
 
-    manifest = dict(engines=ENGINES, suites=args.suites, scales=args.scales, threads=args.threads,
+    manifest = dict(engines=args.engines, suites=args.suites, scales=args.scales, threads=args.threads,
                     cpus=cpus, seed=args.seed, transport="adbc", warmup=1, repeats=args.repeats,
                     timing="execute through Arrow EOF", timeout_seconds=args.timeout,
                     host=platform.node(), memory_mib=args.memory_mib,
-                    base=str(args.base.resolve()), groups=[])
+                    base=str(args.dataset_root or args.base.resolve()), groups=[])
     path = args.output / "summary.json"
     if args.resume:
         previous = json.loads(path.read_text())
@@ -565,7 +592,7 @@ def main():
                     records = run_bi(suite, args, work, sizes)
                 else:
                     records = run_family(analytics.FAMILY_BY_KEY[suite], scale, args, work, sizes)
-                manifest["groups"].append(write_group(args.output, suite, scale, list(records), sizes))
+                manifest["groups"].append(write_group(args.output, suite, scale, list(records), sizes, args.engines))
                 write_json(path, manifest)
     return 0 if all(g["common"] == g["measured"] for g in manifest["groups"]) else 1
 

@@ -1,0 +1,3829 @@
+{
+  "host": "Thunder (Ryzen 9 9950X3D, /mnt/sandbox)",
+  "threads": 32,
+  "memory_gib": 24,
+  "sfs": [
+    0.1,
+    0.3,
+    1.0,
+    3.0,
+    10.0,
+    30.0,
+    100.0,
+    300.0
+  ],
+  "scalable": {
+    "tpch": [
+      {
+        "sf": 0.1,
+        "scale": "sf0_1",
+        "engines": {
+          "tinylamb": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.053123197000000004,
+            "storage_bytes": 45963984,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.048228718999999996,
+            "storage_bytes": 45963984,
+            "rustfs": {
+              "range_gets": 322,
+              "transferred_bytes": 20756976,
+              "failures": 0,
+              "cache_hits": 2347,
+              "window_misses": 322,
+              "bypass_reads": 0,
+              "pread_calls": 1294,
+              "pread_bytes": 89549956,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.096154741,
+            "storage_bytes": 57946112,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.21395684499999998,
+            "storage_bytes": 95462587,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.22619427199999997,
+            "storage_bytes": 26266591,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 0.3,
+        "scale": "sf0_3",
+        "engines": {
+          "tinylamb": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.094802928,
+            "storage_bytes": 104381487,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.095713488,
+            "storage_bytes": 104381487,
+            "rustfs": {
+              "range_gets": 961,
+              "transferred_bytes": 62723053,
+              "failures": 0,
+              "cache_hits": 19870,
+              "window_misses": 961,
+              "bypass_reads": 0,
+              "pread_calls": 11433,
+              "pread_bytes": 629166896,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.139024166,
+            "storage_bytes": 165425152,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.33561420499999994,
+            "storage_bytes": 287450835,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.332667536,
+            "storage_bytes": 78184367,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 1.0,
+        "scale": "sf1",
+        "engines": {
+          "tinylamb": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.22249127100000002,
+            "storage_bytes": 361746601,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.215191493,
+            "storage_bytes": 361746601,
+            "rustfs": {
+              "range_gets": 3239,
+              "transferred_bytes": 211998803,
+              "failures": 0,
+              "cache_hits": 63518,
+              "window_misses": 3239,
+              "bypass_reads": 0,
+              "pread_calls": 34757,
+              "pread_bytes": 2091539006,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.289009087,
+            "storage_bytes": 550252544,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.714034407,
+            "storage_bytes": 988595025,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.592897108,
+            "storage_bytes": 256395744,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 3.0,
+        "scale": "sf3",
+        "engines": {
+          "tinylamb": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.538027468,
+            "storage_bytes": 1056890491,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.537886637,
+            "storage_bytes": 1056890491,
+            "rustfs": {
+              "range_gets": 9778,
+              "transferred_bytes": 640460174,
+              "failures": 0,
+              "cache_hits": 199546,
+              "window_misses": 9778,
+              "bypass_reads": 0,
+              "pread_calls": 108525,
+              "pread_bytes": 6538517344,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 0.74348145,
+            "storage_bytes": 1654927360,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 1.816631496,
+            "storage_bytes": 2682477854,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 1.245759247,
+            "storage_bytes": 775389762,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 10.0,
+        "scale": "sf10",
+        "engines": {
+          "tinylamb": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 2.78025916,
+            "storage_bytes": 3560929209,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 2.703602727,
+            "storage_bytes": 3560929209,
+            "rustfs": {
+              "range_gets": 33122,
+              "transferred_bytes": 2170356201,
+              "failures": 0,
+              "cache_hits": 697912,
+              "window_misses": 33122,
+              "bypass_reads": 0,
+              "pread_calls": 365159,
+              "pread_bytes": 23951755730,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 2.347504969,
+            "storage_bytes": 5556678656,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 5.616500976,
+            "storage_bytes": 2656612432,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 4.141970650999999,
+            "storage_bytes": 2580768927,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 30.0,
+        "scale": "sf30",
+        "engines": {
+          "tinylamb": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 15.601556613000001,
+            "storage_bytes": 10763854657,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 14.735631809000001,
+            "storage_bytes": 10763854657,
+            "rustfs": {
+              "range_gets": 97385,
+              "transferred_bytes": 6381892100,
+              "failures": 0,
+              "cache_hits": 3269557,
+              "window_misses": 97385,
+              "bypass_reads": 0,
+              "pread_calls": 1526668,
+              "pread_bytes": 120480019038,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 7.916509783,
+            "storage_bytes": 8385998848,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 17.525543075,
+            "storage_bytes": 8047233856,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 9.893977974,
+            "storage_bytes": 7895217702,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 100.0,
+        "scale": "sf100",
+        "engines": {
+          "tinylamb": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 552.01364077,
+            "storage_bytes": 36113865845,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 639.1553539299999,
+            "storage_bytes": 36113865845,
+            "rustfs": {
+              "range_gets": 327025,
+              "transferred_bytes": 21431732122,
+              "failures": 0,
+              "cache_hits": 14153235,
+              "window_misses": 327025,
+              "bypass_reads": 0,
+              "pread_calls": 6260451,
+              "pread_bytes": 538080556070,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 33.529428249999995,
+            "storage_bytes": 56950796288,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 100.38988676199999,
+            "storage_bytes": 27122183730,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 32.965562997,
+            "storage_bytes": 27047169366,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 300.0,
+        "scale": "sf300",
+        "engines": {
+          "tinylamb": {
+            "total_q": 22,
+            "ok_q": 12,
+            "complete": false,
+            "sum_s": 156.07340332,
+            "storage_bytes": 75046415481,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 22,
+            "ok_q": 3,
+            "complete": false,
+            "sum_s": 9.834854382,
+            "storage_bytes": 75046415481,
+            "rustfs": {
+              "range_gets": 278025,
+              "transferred_bytes": 18188297595,
+              "failures": 489,
+              "cache_hits": 238968,
+              "window_misses": 277699,
+              "bypass_reads": 0,
+              "pread_calls": 278805,
+              "pread_bytes": 15616757483,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 2078.972952667,
+            "storage_bytes": 93312004096,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 22,
+            "ok_q": 21,
+            "complete": false,
+            "sum_s": 398.86638566899995,
+            "storage_bytes": 129891486871,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 22,
+            "ok_q": 22,
+            "complete": true,
+            "sum_s": 462.319189231,
+            "storage_bytes": 82261897478,
+            "rustfs": null
+          }
+        }
+      }
+    ],
+    "tpcds": [
+      {
+        "sf": 0.1,
+        "scale": "sf0_1",
+        "engines": {
+          "tinylamb": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 0.343950608,
+            "storage_bytes": 32441917,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 0.34639819899999996,
+            "storage_bytes": 32441917,
+            "rustfs": {
+              "range_gets": 420,
+              "transferred_bytes": 26510690,
+              "failures": 0,
+              "cache_hits": 5516,
+              "window_misses": 420,
+              "bypass_reads": 0,
+              "pread_calls": 4237,
+              "pread_bytes": 117130781,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 0.48831658,
+            "storage_bytes": 62664704,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 99,
+            "ok_q": 97,
+            "complete": false,
+            "sum_s": 1.384559873,
+            "storage_bytes": 103894413,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 1.694851715,
+            "storage_bytes": 44018044,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 0.3,
+        "scale": "sf0_3",
+        "engines": {
+          "tinylamb": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 0.935849274,
+            "storage_bytes": 93724355,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 0.9285453579999999,
+            "storage_bytes": 93724355,
+            "rustfs": {
+              "range_gets": 1106,
+              "transferred_bytes": 71373868,
+              "failures": 0,
+              "cache_hits": 19321,
+              "window_misses": 1106,
+              "bypass_reads": 0,
+              "pread_calls": 13982,
+              "pread_bytes": 413127189,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 0.6459471539999999,
+            "storage_bytes": 144453632,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 99,
+            "ok_q": 97,
+            "complete": false,
+            "sum_s": 1.934772905,
+            "storage_bytes": 299682168,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 99,
+            "ok_q": 63,
+            "complete": false,
+            "sum_s": 1.348913135,
+            "storage_bytes": 113202080,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 1.0,
+        "scale": "sf1",
+        "engines": {
+          "tinylamb": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 1.5667113099999999,
+            "storage_bytes": 323550526,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 1.542359754,
+            "storage_bytes": 323550526,
+            "rustfs": {
+              "range_gets": 4160,
+              "transferred_bytes": 271817763,
+              "failures": 0,
+              "cache_hits": 231740,
+              "window_misses": 4160,
+              "bypass_reads": 0,
+              "pread_calls": 166188,
+              "pread_bytes": 4463567008,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 1.078604779,
+            "storage_bytes": 498348032,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 99,
+            "ok_q": 97,
+            "complete": false,
+            "sum_s": 4.799384876,
+            "storage_bytes": 1091105390,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 3.5117903769999996,
+            "storage_bytes": 359717356,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 3.0,
+        "scale": "sf3",
+        "engines": {
+          "tinylamb": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 2.960319939,
+            "storage_bytes": 878077659,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 2.897687474,
+            "storage_bytes": 878077659,
+            "rustfs": {
+              "range_gets": 11231,
+              "transferred_bytes": 735184305,
+              "failures": 0,
+              "cache_hits": 719803,
+              "window_misses": 11231,
+              "bypass_reads": 0,
+              "pread_calls": 518373,
+              "pread_bytes": 14079865078,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 2.1059494279999997,
+            "storage_bytes": 1410084864,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 99,
+            "ok_q": 97,
+            "complete": false,
+            "sum_s": 11.727829665,
+            "storage_bytes": 1104966045,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 6.80030119,
+            "storage_bytes": 977261778,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 10.0,
+        "scale": "sf10",
+        "engines": {
+          "tinylamb": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 6.363418145,
+            "storage_bytes": 2880137589,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 6.750614496,
+            "storage_bytes": 2880137589,
+            "rustfs": {
+              "range_gets": 37247,
+              "transferred_bytes": 2440179086,
+              "failures": 0,
+              "cache_hits": 2717478,
+              "window_misses": 37247,
+              "bypass_reads": 0,
+              "pread_calls": 1924057,
+              "pread_bytes": 54639300074,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 5.197056205,
+            "storage_bytes": 4934610944,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 99,
+            "ok_q": 97,
+            "complete": false,
+            "sum_s": 47.577009394,
+            "storage_bytes": 3658833350,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 15.75339713,
+            "storage_bytes": 3182769837,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 30.0,
+        "scale": "sf30",
+        "engines": {
+          "tinylamb": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 28.520908432,
+            "storage_bytes": 7980535478,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 33.282621773,
+            "storage_bytes": 7980535478,
+            "rustfs": {
+              "range_gets": 102105,
+              "transferred_bytes": 6690704270,
+              "failures": 0,
+              "cache_hits": 9981420,
+              "window_misses": 102105,
+              "bypass_reads": 0,
+              "pread_calls": 6990153,
+              "pread_bytes": 202568321799,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 12.598330865,
+            "storage_bytes": 8812507136,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 99,
+            "ok_q": 97,
+            "complete": false,
+            "sum_s": 148.427036007,
+            "storage_bytes": 10116255667,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 92.220401564,
+            "storage_bytes": 9109281186,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 100.0,
+        "scale": "sf100",
+        "engines": {
+          "tinylamb": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 221.75261670799998,
+            "storage_bytes": 26072422435,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 189.284199742,
+            "storage_bytes": 26072422435,
+            "rustfs": {
+              "range_gets": 332770,
+              "transferred_bytes": 21807623961,
+              "failures": 0,
+              "cache_hits": 37133506,
+              "window_misses": 332770,
+              "bypass_reads": 0,
+              "pread_calls": 25682984,
+              "pread_bytes": 773406645322,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 99,
+            "ok_q": 99,
+            "complete": true,
+            "sum_s": 39.550484617,
+            "storage_bytes": 46730588160,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 99,
+            "ok_q": 97,
+            "complete": false,
+            "sum_s": 426.700708618,
+            "storage_bytes": 33118751537,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 99,
+            "ok_q": 96,
+            "complete": false,
+            "sum_s": 131.58243038499998,
+            "storage_bytes": 30153060352,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 300.0,
+        "scale": "sf300",
+        "engines": {
+          "tinylamb": {
+            "total_q": 99,
+            "ok_q": 98,
+            "complete": false,
+            "sum_s": 525.93126133,
+            "storage_bytes": 76038181353,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 99,
+            "ok_q": 2,
+            "complete": false,
+            "sum_s": 1.0409157969999998,
+            "storage_bytes": 76038181353,
+            "rustfs": {
+              "range_gets": 204226,
+              "transferred_bytes": 13238339949,
+              "failures": 2214,
+              "cache_hits": 477856,
+              "window_misses": 202750,
+              "bypass_reads": 0,
+              "pread_calls": 488933,
+              "pread_bytes": 12690186036,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 99,
+            "ok_q": 98,
+            "complete": false,
+            "sum_s": 1005.134357292,
+            "storage_bytes": 92392665088,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 99,
+            "ok_q": 55,
+            "complete": false,
+            "sum_s": 117.343516287,
+            "storage_bytes": 146851365804,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 99,
+            "ok_q": 95,
+            "complete": false,
+            "sum_s": 323.457931081,
+            "storage_bytes": 90271376913,
+            "rustfs": null
+          }
+        }
+      }
+    ],
+    "clickbench": [
+      {
+        "sf": 0.1,
+        "scale": "sf0_1",
+        "engines": {
+          "tinylamb": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.074240748,
+            "storage_bytes": 14138367,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.07524246700000001,
+            "storage_bytes": 14138367,
+            "rustfs": {
+              "range_gets": 82,
+              "transferred_bytes": 5317241,
+              "failures": 0,
+              "cache_hits": 1922,
+              "window_misses": 82,
+              "bypass_reads": 0,
+              "pread_calls": 1048,
+              "pread_bytes": 61967049,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.087852524,
+            "storage_bytes": 13381632,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.099888601,
+            "storage_bytes": 11353888,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.22931327199999998,
+            "storage_bytes": 7669292,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 0.3,
+        "scale": "sf0_3",
+        "engines": {
+          "tinylamb": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.126019656,
+            "storage_bytes": 40634897,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.127205801,
+            "storage_bytes": 40634897,
+            "rustfs": {
+              "range_gets": 263,
+              "transferred_bytes": 17210851,
+              "failures": 0,
+              "cache_hits": 5814,
+              "window_misses": 263,
+              "bypass_reads": 0,
+              "pread_calls": 2991,
+              "pread_bytes": 204751851,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.109076936,
+            "storage_bytes": 39333888,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.11223172499999999,
+            "storage_bytes": 33516172,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.280137736,
+            "storage_bytes": 21455196,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 1.0,
+        "scale": "sf1",
+        "engines": {
+          "tinylamb": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.262016215,
+            "storage_bytes": 134238399,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.25532360400000004,
+            "storage_bytes": 134238399,
+            "rustfs": {
+              "range_gets": 1134,
+              "transferred_bytes": 74260482,
+              "failures": 0,
+              "cache_hits": 26570,
+              "window_misses": 1134,
+              "bypass_reads": 0,
+              "pread_calls": 11556,
+              "pread_bytes": 1070545475,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.225566261,
+            "storage_bytes": 149434368,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.245964678,
+            "storage_bytes": 124071893,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.512648266,
+            "storage_bytes": 86573236,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 3.0,
+        "scale": "sf3",
+        "engines": {
+          "tinylamb": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.638380982,
+            "storage_bytes": 432928982,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.64819168,
+            "storage_bytes": 432928982,
+            "rustfs": {
+              "range_gets": 3940,
+              "transferred_bytes": 258208471,
+              "failures": 0,
+              "cache_hits": 94277,
+              "window_misses": 3940,
+              "bypass_reads": 0,
+              "pread_calls": 30205,
+              "pread_bytes": 4469141333,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.5436161389999999,
+            "storage_bytes": 848834560,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 0.596800382,
+            "storage_bytes": 531335670,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 1.407738096,
+            "storage_bytes": 378960222,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 10.0,
+        "scale": "sf10",
+        "engines": {
+          "tinylamb": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 1.2756085430000002,
+            "storage_bytes": 1206380342,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 1.258540459,
+            "storage_bytes": 1206380342,
+            "rustfs": {
+              "range_gets": 10806,
+              "transferred_bytes": 708178688,
+              "failures": 0,
+              "cache_hits": 242383,
+              "window_misses": 10806,
+              "bypass_reads": 0,
+              "pread_calls": 89928,
+              "pread_bytes": 10712697914,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 1.247276149,
+            "storage_bytes": 2396270592,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 1.124877473,
+            "storage_bytes": 2132763559,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 3.1658021659999998,
+            "storage_bytes": 1306460349,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 30.0,
+        "scale": "sf30",
+        "engines": {
+          "tinylamb": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 2.459842272,
+            "storage_bytes": 3383919065,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 2.5043375489999997,
+            "storage_bytes": 3383919065,
+            "rustfs": {
+              "range_gets": 26710,
+              "transferred_bytes": 1750458178,
+              "failures": 0,
+              "cache_hits": 565906,
+              "window_misses": 26710,
+              "bypass_reads": 0,
+              "pread_calls": 236378,
+              "pread_bytes": 23354016220,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 3.418852217,
+            "storage_bytes": 6229864448,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 2.68226504,
+            "storage_bytes": 6371025219,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 6.1724018880000004,
+            "storage_bytes": 3096257539,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 100.0,
+        "scale": "sf100",
+        "engines": {
+          "tinylamb": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 8.373672988000001,
+            "storage_bytes": 11961261541,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 9.051140265,
+            "storage_bytes": 11961261541,
+            "rustfs": {
+              "range_gets": 93549,
+              "transferred_bytes": 6130772919,
+              "failures": 0,
+              "cache_hits": 2098524,
+              "window_misses": 93549,
+              "bypass_reads": 0,
+              "pread_calls": 804206,
+              "pread_bytes": 91067379913,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 12.198593037,
+            "storage_bytes": 19384250368,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 9.619344287,
+            "storage_bytes": 9409390850,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 25.937571707,
+            "storage_bytes": 10589665607,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 300.0,
+        "scale": "sf300",
+        "engines": {
+          "tinylamb": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 250.334591639,
+            "storage_bytes": 36570135579,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 206.37183838,
+            "storage_bytes": 36570135579,
+            "rustfs": {
+              "range_gets": 627869,
+              "transferred_bytes": 41148022654,
+              "failures": 0,
+              "cache_hits": 190424013,
+              "window_misses": 627869,
+              "bypass_reads": 0,
+              "pread_calls": 28838470,
+              "pread_bytes": 10620304905924,
+              "evictions": 234653
+            }
+          },
+          "duckdb": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 13.94167756,
+            "storage_bytes": 42876809216,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 14.598390834,
+            "storage_bytes": 11374847594,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 43,
+            "ok_q": 43,
+            "complete": true,
+            "sum_s": 42.445015442000006,
+            "storage_bytes": 14848170526,
+            "rustfs": null
+          }
+        }
+      }
+    ],
+    "job": [
+      {
+        "sf": 0.1,
+        "scale": "sf0_1",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.003407843,
+            "storage_bytes": 5894098,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.003068194,
+            "storage_bytes": 5894098,
+            "rustfs": {
+              "range_gets": 14,
+              "transferred_bytes": 302157,
+              "failures": 0,
+              "cache_hits": 66,
+              "window_misses": 14,
+              "bypass_reads": 0,
+              "pread_calls": 79,
+              "pread_bytes": 279106,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.010305893,
+            "storage_bytes": 3682304,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.016279909,
+            "storage_bytes": 961455,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.019557913,
+            "storage_bytes": 1054088,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 0.3,
+        "scale": "sf0_3",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.004914219,
+            "storage_bytes": 17527038,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.005100917,
+            "storage_bytes": 17527038,
+            "rustfs": {
+              "range_gets": 23,
+              "transferred_bytes": 892405,
+              "failures": 0,
+              "cache_hits": 74,
+              "window_misses": 23,
+              "bypass_reads": 0,
+              "pread_calls": 88,
+              "pread_bytes": 825794,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.011305855000000002,
+            "storage_bytes": 4206592,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.022406517,
+            "storage_bytes": 2788187,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.022577103999999997,
+            "storage_bytes": 2113170,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 1.0,
+        "scale": "sf1",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.007892913,
+            "storage_bytes": 8035177,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.007517597,
+            "storage_bytes": 8035177,
+            "rustfs": {
+              "range_gets": 55,
+              "transferred_bytes": 3047218,
+              "failures": 0,
+              "cache_hits": 113,
+              "window_misses": 55,
+              "bypass_reads": 0,
+              "pread_calls": 127,
+              "pread_bytes": 2837090,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.020900901,
+            "storage_bytes": 5517312,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.038269379,
+            "storage_bytes": 9273468,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.032637496,
+            "storage_bytes": 5446024,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 3.0,
+        "scale": "sf3",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.013420776,
+            "storage_bytes": 24711233,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.01429705,
+            "storage_bytes": 24711233,
+            "rustfs": {
+              "range_gets": 157,
+              "transferred_bytes": 9747490,
+              "failures": 0,
+              "cache_hits": 222,
+              "window_misses": 157,
+              "bypass_reads": 0,
+              "pread_calls": 246,
+              "pread_bytes": 9134471,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.02867596,
+            "storage_bytes": 12333056,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.058758764,
+            "storage_bytes": 28345453,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.053116883000000004,
+            "storage_bytes": 15803222,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 10.0,
+        "scale": "sf10",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.034993722,
+            "storage_bytes": 51525983,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.033233225,
+            "storage_bytes": 51525983,
+            "rustfs": {
+              "range_gets": 542,
+              "transferred_bytes": 34866083,
+              "failures": 0,
+              "cache_hits": 2570,
+              "window_misses": 542,
+              "bypass_reads": 0,
+              "pread_calls": 1681,
+              "pread_bytes": 94408408,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.05395404399999999,
+            "storage_bytes": 41168896,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.10523073100000001,
+            "storage_bytes": 96881374,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.11759796300000001,
+            "storage_bytes": 55198158,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 30.0,
+        "scale": "sf30",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.070639096,
+            "storage_bytes": 110667036,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.06414066,
+            "storage_bytes": 110667036,
+            "rustfs": {
+              "range_gets": 1680,
+              "transferred_bytes": 109575857,
+              "failures": 0,
+              "cache_hits": 13235,
+              "window_misses": 1680,
+              "bypass_reads": 0,
+              "pread_calls": 8444,
+              "pread_bytes": 420943011,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.126202146,
+            "storage_bytes": 122695680,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.225350761,
+            "storage_bytes": 391285930,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.308188951,
+            "storage_bytes": 162290817,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 100.0,
+        "scale": "sf100",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.230208484,
+            "storage_bytes": 397398560,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.22502898500000001,
+            "storage_bytes": 397398560,
+            "rustfs": {
+              "range_gets": 5941,
+              "transferred_bytes": 388736407,
+              "failures": 0,
+              "cache_hits": 30644,
+              "window_misses": 5941,
+              "bypass_reads": 0,
+              "pread_calls": 20713,
+              "pread_bytes": 1039536908,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.333220687,
+            "storage_bytes": 428093440,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.802638805,
+            "storage_bytes": 1698229678,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 1.357109064,
+            "storage_bytes": 537275534,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 300.0,
+        "scale": "sf300",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 8.999431563,
+            "storage_bytes": 1159910142,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 8.852037741,
+            "storage_bytes": 1159910142,
+            "rustfs": {
+              "range_gets": 17697,
+              "transferred_bytes": 1159201536,
+              "failures": 0,
+              "cache_hits": 100631,
+              "window_misses": 17697,
+              "bypass_reads": 0,
+              "pread_calls": 66422,
+              "pread_bytes": 3384896424,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 1.049313034,
+            "storage_bytes": 1291071488,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 2.992433674,
+            "storage_bytes": 5935147199,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 4.980864538,
+            "storage_bytes": 1648579099,
+            "rustfs": null
+          }
+        }
+      }
+    ],
+    "stats_ceb": [
+      {
+        "sf": 0.1,
+        "scale": "sf0_1",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.002333198,
+            "storage_bytes": 2252141,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.002327597,
+            "storage_bytes": 2252141,
+            "rustfs": {
+              "range_gets": 8,
+              "transferred_bytes": 150135,
+              "failures": 0,
+              "cache_hits": 43,
+              "window_misses": 8,
+              "bypass_reads": 0,
+              "pread_calls": 51,
+              "pread_bytes": 121733,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.007296043,
+            "storage_bytes": 2371584,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.014580362000000001,
+            "storage_bytes": 420362,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.019805308,
+            "storage_bytes": 575751,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 0.3,
+        "scale": "sf0_3",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.005559635,
+            "storage_bytes": 6579696,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.005362416,
+            "storage_bytes": 6579696,
+            "rustfs": {
+              "range_gets": 12,
+              "transferred_bytes": 406612,
+              "failures": 0,
+              "cache_hits": 42,
+              "window_misses": 12,
+              "bypass_reads": 0,
+              "pread_calls": 51,
+              "pread_bytes": 322193,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.009138131999999998,
+            "storage_bytes": 2371584,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.017763315,
+            "storage_bytes": 1164304,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.020081834,
+            "storage_bytes": 1061812,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 1.0,
+        "scale": "sf1",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.010169693,
+            "storage_bytes": 5016702,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.009886123,
+            "storage_bytes": 5016702,
+            "rustfs": {
+              "range_gets": 25,
+              "transferred_bytes": 1370844,
+              "failures": 0,
+              "cache_hits": 59,
+              "window_misses": 25,
+              "bypass_reads": 0,
+              "pread_calls": 69,
+              "pread_bytes": 1076601,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.018853941,
+            "storage_bytes": 2895872,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.028152148000000002,
+            "storage_bytes": 3807842,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.036579962,
+            "storage_bytes": 2569573,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 3.0,
+        "scale": "sf3",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.023018076000000002,
+            "storage_bytes": 15005832,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.023672457,
+            "storage_bytes": 15005832,
+            "rustfs": {
+              "range_gets": 65,
+              "transferred_bytes": 4090670,
+              "failures": 0,
+              "cache_hits": 92,
+              "window_misses": 65,
+              "bypass_reads": 0,
+              "pread_calls": 113,
+              "pread_bytes": 3289462,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.051727097,
+            "storage_bytes": 5255168,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.055197169000000004,
+            "storage_bytes": 11533190,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.101290049,
+            "storage_bytes": 6513253,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 10.0,
+        "scale": "sf10",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.048556298,
+            "storage_bytes": 17265438,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.053411003,
+            "storage_bytes": 17265438,
+            "rustfs": {
+              "range_gets": 219,
+              "transferred_bytes": 14124195,
+              "failures": 0,
+              "cache_hits": 242,
+              "window_misses": 219,
+              "bypass_reads": 0,
+              "pread_calls": 288,
+              "pread_bytes": 11694586,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.120106786,
+            "storage_bytes": 17575936,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.12376638,
+            "storage_bytes": 39009737,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.361610266,
+            "storage_bytes": 21321504,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 30.0,
+        "scale": "sf30",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.17022958900000001,
+            "storage_bytes": 54720008,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.165084968,
+            "storage_bytes": 54720008,
+            "rustfs": {
+              "range_gets": 688,
+              "transferred_bytes": 44780205,
+              "failures": 0,
+              "cache_hits": 2404,
+              "window_misses": 688,
+              "bypass_reads": 0,
+              "pread_calls": 1829,
+              "pread_bytes": 81922998,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.40217821000000004,
+            "storage_bytes": 51916800,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.38308718799999997,
+            "storage_bytes": 119739644,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 1.772877655,
+            "storage_bytes": 66877891,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 100.0,
+        "scale": "sf100",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.672923918,
+            "storage_bytes": 170593837,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.6932652,
+            "storage_bytes": 170593837,
+            "rustfs": {
+              "range_gets": 2337,
+              "transferred_bytes": 152989482,
+              "failures": 0,
+              "cache_hits": 8500,
+              "window_misses": 2337,
+              "bypass_reads": 0,
+              "pread_calls": 6362,
+              "pread_bytes": 292651538,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 1.844988885,
+            "storage_bytes": 155201536,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 2.754610187,
+            "storage_bytes": 462889195,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 15.100090863,
+            "storage_bytes": 213701213,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 300.0,
+        "scale": "sf300",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 4.860225324999999,
+            "storage_bytes": 501498679,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 4.842073878,
+            "storage_bytes": 501498679,
+            "rustfs": {
+              "range_gets": 7022,
+              "transferred_bytes": 460009697,
+              "failures": 0,
+              "cache_hits": 26383,
+              "window_misses": 7022,
+              "bypass_reads": 0,
+              "pread_calls": 19590,
+              "pread_bytes": 905156659,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 13.945758283,
+            "storage_bytes": 491794432,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 21.278405347,
+            "storage_bytes": 1784901586,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 4,
+            "complete": false,
+            "sum_s": 5.638701163,
+            "storage_bytes": 675610436,
+            "rustfs": null
+          }
+        }
+      }
+    ],
+    "h2o": [
+      {
+        "sf": 0.1,
+        "scale": "sf0_1",
+        "engines": {
+          "tinylamb": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.006800808,
+            "storage_bytes": 4173816,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.007062718999999999,
+            "storage_bytes": 4173816,
+            "rustfs": {
+              "range_gets": 7,
+              "transferred_bytes": 349934,
+              "failures": 0,
+              "cache_hits": 59,
+              "window_misses": 7,
+              "bypass_reads": 0,
+              "pread_calls": 47,
+              "pread_bytes": 1368922,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.007587030999999999,
+            "storage_bytes": 798720,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.01417029,
+            "storage_bytes": 819556,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.027459239,
+            "storage_bytes": 480612,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 0.3,
+        "scale": "sf0_3",
+        "engines": {
+          "tinylamb": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.01760608,
+            "storage_bytes": 12406368,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.016959722,
+            "storage_bytes": 12406368,
+            "rustfs": {
+              "range_gets": 16,
+              "transferred_bytes": 1007380,
+              "failures": 0,
+              "cache_hits": 122,
+              "window_misses": 16,
+              "bypass_reads": 0,
+              "pread_calls": 86,
+              "pread_bytes": 4062946,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.013118872,
+            "storage_bytes": 1585152,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.034204982,
+            "storage_bytes": 2381663,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.051614934,
+            "storage_bytes": 1106499,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 1.0,
+        "scale": "sf1",
+        "engines": {
+          "tinylamb": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.020919931,
+            "storage_bytes": 7666478,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.030800855,
+            "storage_bytes": 7666478,
+            "rustfs": {
+              "range_gets": 47,
+              "transferred_bytes": 3046264,
+              "failures": 0,
+              "cache_hits": 416,
+              "window_misses": 47,
+              "bypass_reads": 0,
+              "pread_calls": 275,
+              "pread_bytes": 13492892,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.020849797,
+            "storage_bytes": 3944448,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.073352668,
+            "storage_bytes": 7847337,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.043242763,
+            "storage_bytes": 3340406,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 3.0,
+        "scale": "sf3",
+        "engines": {
+          "tinylamb": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.032148209999999997,
+            "storage_bytes": 22882764,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.030264399999999997,
+            "storage_bytes": 22882764,
+            "rustfs": {
+              "range_gets": 135,
+              "transferred_bytes": 8766998,
+              "failures": 0,
+              "cache_hits": 1204,
+              "window_misses": 135,
+              "bypass_reads": 0,
+              "pread_calls": 733,
+              "pread_bytes": 40432394,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.02572809,
+            "storage_bytes": 18624512,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.19426696499999999,
+            "storage_bytes": 23460098,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.127927218,
+            "storage_bytes": 9678620,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 10.0,
+        "scale": "sf10",
+        "engines": {
+          "tinylamb": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.043982706999999996,
+            "storage_bytes": 42589238,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.044154377,
+            "storage_bytes": 42589238,
+            "rustfs": {
+              "range_gets": 437,
+              "transferred_bytes": 28563868,
+              "failures": 0,
+              "cache_hits": 3971,
+              "window_misses": 437,
+              "bypass_reads": 0,
+              "pread_calls": 2376,
+              "pread_bytes": 134726628,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.039084137,
+            "storage_bytes": 45887488,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 4.068016693,
+            "storage_bytes": 78129843,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.97640545,
+            "storage_bytes": 31612366,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 30.0,
+        "scale": "sf30",
+        "engines": {
+          "tinylamb": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.05962691700000001,
+            "storage_bytes": 110874425,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.059065784,
+            "storage_bytes": 110874425,
+            "rustfs": {
+              "range_gets": 1302,
+              "transferred_bytes": 85254731,
+              "failures": 0,
+              "cache_hits": 11902,
+              "window_misses": 1302,
+              "bypass_reads": 0,
+              "pread_calls": 7037,
+              "pread_bytes": 404133635,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.06960643899999999,
+            "storage_bytes": 129773568,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 46.54149730300001,
+            "storage_bytes": 234350147,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 10.317900123,
+            "storage_bytes": 94490001,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 100.0,
+        "scale": "sf100",
+        "engines": {
+          "tinylamb": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.410806514,
+            "storage_bytes": 341485604,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.44102764,
+            "storage_bytes": 341485604,
+            "rustfs": {
+              "range_gets": 4341,
+              "transferred_bytes": 284461146,
+              "failures": 0,
+              "cache_hits": 39603,
+              "window_misses": 4341,
+              "bypass_reads": 0,
+              "pread_calls": 23355,
+              "pread_bytes": 1347061102,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.21322509399999998,
+            "storage_bytes": 450637824,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 6,
+            "ok_q": 5,
+            "complete": false,
+            "sum_s": 0.12108580399999999,
+            "storage_bytes": 994596877,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 206.48057495,
+            "storage_bytes": 314607603,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 300.0,
+        "scale": "sf300",
+        "engines": {
+          "tinylamb": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 2.5566165780000003,
+            "storage_bytes": 898531858,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 2.552323082,
+            "storage_bytes": 898531858,
+            "rustfs": {
+              "range_gets": 12190,
+              "transferred_bytes": 798840882,
+              "failures": 0,
+              "cache_hits": 116669,
+              "window_misses": 12190,
+              "bypass_reads": 0,
+              "pread_calls": 70027,
+              "pread_bytes": 3854242958,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 6,
+            "ok_q": 6,
+            "complete": true,
+            "sum_s": 0.6480052460000001,
+            "storage_bytes": 1378889728,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 6,
+            "ok_q": 5,
+            "complete": false,
+            "sum_s": 0.250733691,
+            "storage_bytes": 3021144880,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 6,
+            "ok_q": 5,
+            "complete": false,
+            "sum_s": 0.226957751,
+            "storage_bytes": 943487439,
+            "rustfs": null
+          }
+        }
+      }
+    ],
+    "ldbc_snb": [
+      {
+        "sf": 0.1,
+        "scale": "sf0_1",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.0036623299999999997,
+            "storage_bytes": 1661894,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.004351786,
+            "storage_bytes": 1661894,
+            "rustfs": {
+              "range_gets": 7,
+              "transferred_bytes": 106098,
+              "failures": 0,
+              "cache_hits": 41,
+              "window_misses": 7,
+              "bypass_reads": 0,
+              "pread_calls": 48,
+              "pread_bytes": 96282,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.015449524000000001,
+            "storage_bytes": 2109440,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.016111861,
+            "storage_bytes": 312908,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.024456461000000002,
+            "storage_bytes": 444497,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 0.3,
+        "scale": "sf0_3",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.009200723,
+            "storage_bytes": 4846795,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.007840765,
+            "storage_bytes": 4846795,
+            "rustfs": {
+              "range_gets": 8,
+              "transferred_bytes": 285169,
+              "failures": 0,
+              "cache_hits": 41,
+              "window_misses": 8,
+              "bypass_reads": 0,
+              "pread_calls": 48,
+              "pread_bytes": 250009,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.018641716,
+            "storage_bytes": 2109440,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.023156683999999997,
+            "storage_bytes": 868456,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.030113109000000002,
+            "storage_bytes": 863407,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 1.0,
+        "scale": "sf1",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.021283226,
+            "storage_bytes": 16024940,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.021471283,
+            "storage_bytes": 16024940,
+            "rustfs": {
+              "range_gets": 19,
+              "transferred_bytes": 947123,
+              "failures": 0,
+              "cache_hits": 50,
+              "window_misses": 19,
+              "bypass_reads": 0,
+              "pread_calls": 58,
+              "pread_bytes": 821253,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.056764112000000005,
+            "storage_bytes": 2371584,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.053246758,
+            "storage_bytes": 2860445,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.052077947,
+            "storage_bytes": 2013041,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 3.0,
+        "scale": "sf3",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.050249975,
+            "storage_bytes": 14645624,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.050635991000000005,
+            "storage_bytes": 14645624,
+            "rustfs": {
+              "range_gets": 51,
+              "transferred_bytes": 3077518,
+              "failures": 0,
+              "cache_hits": 228,
+              "window_misses": 51,
+              "bypass_reads": 0,
+              "pread_calls": 194,
+              "pread_bytes": 5378647,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.160595024,
+            "storage_bytes": 4993024,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.121625358,
+            "storage_bytes": 8727017,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.11581213,
+            "storage_bytes": 5319198,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 10.0,
+        "scale": "sf10",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.174779471,
+            "storage_bytes": 27163042,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.17236992799999998,
+            "storage_bytes": 27163042,
+            "rustfs": {
+              "range_gets": 172,
+              "transferred_bytes": 11034836,
+              "failures": 0,
+              "cache_hits": 690,
+              "window_misses": 172,
+              "bypass_reads": 0,
+              "pread_calls": 549,
+              "pread_bytes": 19012470,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.32023282999999997,
+            "storage_bytes": 16265216,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.261278279,
+            "storage_bytes": 29802651,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.287134665,
+            "storage_bytes": 18038969,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 30.0,
+        "scale": "sf30",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.6049539679999999,
+            "storage_bytes": 49677611,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.607435745,
+            "storage_bytes": 49677611,
+            "rustfs": {
+              "range_gets": 534,
+              "transferred_bytes": 34759339,
+              "failures": 0,
+              "cache_hits": 5128,
+              "window_misses": 534,
+              "bypass_reads": 0,
+              "pread_calls": 3560,
+              "pread_bytes": 136528560,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.655713377,
+            "storage_bytes": 43528192,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.8234015480000001,
+            "storage_bytes": 92017278,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.9407085040000001,
+            "storage_bytes": 55484494,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 100.0,
+        "scale": "sf100",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 2.809593321,
+            "storage_bytes": 136544629,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 2.8402984920000005,
+            "storage_bytes": 136544629,
+            "rustfs": {
+              "range_gets": 1892,
+              "transferred_bytes": 123783809,
+              "failures": 0,
+              "cache_hits": 14778,
+              "window_misses": 1892,
+              "bypass_reads": 0,
+              "pread_calls": 10077,
+              "pread_bytes": 431611437,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 9.610753193999999,
+            "storage_bytes": 137900032,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 3.215388207,
+            "storage_bytes": 385274713,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 4.112308977,
+            "storage_bytes": 189154034,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 300.0,
+        "scale": "sf300",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 10.698589594,
+            "storage_bytes": 406953336,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 10.620510979,
+            "storage_bytes": 406953336,
+            "rustfs": {
+              "range_gets": 6015,
+              "transferred_bytes": 394054565,
+              "failures": 0,
+              "cache_hits": 45692,
+              "window_misses": 6015,
+              "bypass_reads": 0,
+              "pread_calls": 31325,
+              "pread_bytes": 1351319731,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 7.980566123,
+            "storage_bytes": 422326272,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 11.887619268,
+            "storage_bytes": 1503614784,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 16.03107172,
+            "storage_bytes": 597591351,
+            "rustfs": null
+          }
+        }
+      }
+    ],
+    "bigbench": [
+      {
+        "sf": 0.1,
+        "scale": "sf0_1",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.0041442300000000005,
+            "storage_bytes": 3972797,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.004199944999999999,
+            "storage_bytes": 3972797,
+            "rustfs": {
+              "range_gets": 9,
+              "transferred_bytes": 275092,
+              "failures": 0,
+              "cache_hits": 63,
+              "window_misses": 9,
+              "bypass_reads": 0,
+              "pread_calls": 61,
+              "pread_bytes": 546690,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.00701182,
+            "storage_bytes": 1847296,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.012075037,
+            "storage_bytes": 792684,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.017825946,
+            "storage_bytes": 554738,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 0.3,
+        "scale": "sf0_3",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.014607865999999999,
+            "storage_bytes": 11800438,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.012193774000000001,
+            "storage_bytes": 11800438,
+            "rustfs": {
+              "range_gets": 17,
+              "transferred_bytes": 787817,
+              "failures": 0,
+              "cache_hits": 102,
+              "window_misses": 17,
+              "bypass_reads": 0,
+              "pread_calls": 89,
+              "pread_bytes": 1658464,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.011276502,
+            "storage_bytes": 2371584,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.020950239,
+            "storage_bytes": 2333272,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.023177984999999998,
+            "storage_bytes": 1138583,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 1.0,
+        "scale": "sf1",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.020159267,
+            "storage_bytes": 5787059,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.020879252,
+            "storage_bytes": 5787059,
+            "rustfs": {
+              "range_gets": 45,
+              "transferred_bytes": 2665462,
+              "failures": 0,
+              "cache_hits": 468,
+              "window_misses": 45,
+              "bypass_reads": 0,
+              "pread_calls": 340,
+              "pread_bytes": 12252945,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.027108557000000002,
+            "storage_bytes": 4730880,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.04042602,
+            "storage_bytes": 7941500,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.037992107,
+            "storage_bytes": 3469174,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 3.0,
+        "scale": "sf3",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.11563628299999999,
+            "storage_bytes": 17955169,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.112905594,
+            "storage_bytes": 17955169,
+            "rustfs": {
+              "range_gets": 133,
+              "transferred_bytes": 8472968,
+              "failures": 0,
+              "cache_hits": 1335,
+              "window_misses": 133,
+              "bypass_reads": 0,
+              "pread_calls": 901,
+              "pread_bytes": 39539341,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.052402214999999995,
+            "storage_bytes": 18100224,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.049425266,
+            "storage_bytes": 24197394,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.064609385,
+            "storage_bytes": 10221285,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 10.0,
+        "scale": "sf10",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.315356992,
+            "storage_bytes": 45358629,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.507217806,
+            "storage_bytes": 45358629,
+            "rustfs": {
+              "range_gets": 457,
+              "transferred_bytes": 29724030,
+              "failures": 0,
+              "cache_hits": 6082,
+              "window_misses": 457,
+              "bypass_reads": 0,
+              "pread_calls": 3721,
+              "pread_bytes": 193411459,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.128892457,
+            "storage_bytes": 46149632,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.117048462,
+            "storage_bytes": 82699070,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.134593212,
+            "storage_bytes": 34618573,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 30.0,
+        "scale": "sf30",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.795410031,
+            "storage_bytes": 109767919,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.8071629339999999,
+            "storage_bytes": 109767919,
+            "rustfs": {
+              "range_gets": 1442,
+              "transferred_bytes": 94247694,
+              "failures": 0,
+              "cache_hits": 15381,
+              "window_misses": 1442,
+              "bypass_reads": 0,
+              "pread_calls": 9278,
+              "pread_bytes": 494602691,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.335688265,
+            "storage_bytes": 116404224,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.32004895699999997,
+            "storage_bytes": 253247494,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 0.495155653,
+            "storage_bytes": 105519964,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 100.0,
+        "scale": "sf100",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 1.553856403,
+            "storage_bytes": 339433062,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 1.528172429,
+            "storage_bytes": 339433062,
+            "rustfs": {
+              "range_gets": 5105,
+              "transferred_bytes": 334396455,
+              "failures": 0,
+              "cache_hits": 48383,
+              "window_misses": 5105,
+              "bypass_reads": 0,
+              "pread_calls": 28880,
+              "pread_bytes": 1612913030,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 1.1359934539999998,
+            "storage_bytes": 382742528,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 1.1054215280000002,
+            "storage_bytes": 1030429275,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 2.10931867,
+            "storage_bytes": 370673259,
+            "rustfs": null
+          }
+        }
+      },
+      {
+        "sf": 300.0,
+        "scale": "sf300",
+        "engines": {
+          "tinylamb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 5.642793644999999,
+            "storage_bytes": 953754730,
+            "rustfs": null
+          },
+          "tinylamb_s3": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 5.650266124000001,
+            "storage_bytes": 953754730,
+            "rustfs": {
+              "range_gets": 14555,
+              "transferred_bytes": 953582390,
+              "failures": 0,
+              "cache_hits": 120439,
+              "window_misses": 14555,
+              "bypass_reads": 0,
+              "pread_calls": 72622,
+              "pread_bytes": 4095220482,
+              "evictions": 0
+            }
+          },
+          "duckdb": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 3.854879993,
+            "storage_bytes": 1196961792,
+            "rustfs": null
+          },
+          "clickhouse": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 3.4596148710000003,
+            "storage_bytes": 3887146262,
+            "rustfs": null
+          },
+          "lakeserve": {
+            "total_q": 5,
+            "ok_q": 5,
+            "complete": true,
+            "sum_s": 8.565846377,
+            "storage_bytes": 1179723894,
+            "rustfs": null
+          }
+        }
+      }
+    ]
+  },
+  "fixed": {
+    "costbench": {
+      "scale": "fixed",
+      "engines": {
+        "tinylamb": {
+          "total_q": 1,
+          "ok_q": 1,
+          "complete": true,
+          "sum_s": 0.05919412701041438,
+          "storage_bytes": 22860,
+          "rustfs": null
+        },
+        "tinylamb_s3": {
+          "total_q": 1,
+          "ok_q": 1,
+          "complete": true,
+          "sum_s": 0.03349327349860687,
+          "storage_bytes": 22860,
+          "rustfs": null
+        },
+        "duckdb": {
+          "total_q": 1,
+          "ok_q": 1,
+          "complete": true,
+          "sum_s": 0.04755077150184661,
+          "storage_bytes": 798720,
+          "rustfs": null
+        },
+        "clickhouse": {
+          "total_q": 1,
+          "ok_q": 1,
+          "complete": true,
+          "sum_s": 0.12030334801238496,
+          "storage_bytes": 9617,
+          "rustfs": null
+        },
+        "lakeserve": {
+          "total_q": 1,
+          "ok_q": 1,
+          "complete": true,
+          "sum_s": 0.3285384374903515,
+          "storage_bytes": 28739,
+          "rustfs": null
+        }
+      }
+    },
+    "pbench": {
+      "scale": "fixed",
+      "engines": {
+        "tinylamb": {
+          "total_q": 4,
+          "ok_q": 4,
+          "complete": true,
+          "sum_s": 0.014323923,
+          "storage_bytes": 30185,
+          "rustfs": null
+        },
+        "tinylamb_s3": {
+          "total_q": 4,
+          "ok_q": 4,
+          "complete": true,
+          "sum_s": 0.012298822,
+          "storage_bytes": 30185,
+          "rustfs": {
+            "range_gets": 2,
+            "transferred_bytes": 4940,
+            "failures": 0,
+            "cache_hits": 66,
+            "window_misses": 2,
+            "bypass_reads": 0,
+            "pread_calls": 68,
+            "pread_bytes": 19410,
+            "evictions": 0
+          }
+        },
+        "duckdb": {
+          "total_q": 4,
+          "ok_q": 4,
+          "complete": true,
+          "sum_s": 0.028098523,
+          "storage_bytes": 798720,
+          "rustfs": null
+        },
+        "clickhouse": {
+          "total_q": 4,
+          "ok_q": 4,
+          "complete": true,
+          "sum_s": 0.106891926,
+          "storage_bytes": 6427,
+          "rustfs": null
+        },
+        "lakeserve": {
+          "total_q": 4,
+          "ok_q": 4,
+          "complete": true,
+          "sum_s": 0.148075694,
+          "storage_bytes": 20111,
+          "rustfs": null
+        }
+      }
+    },
+    "iceberg_sql": {
+      "scale": "fixed",
+      "engines": {
+        "tinylamb": {
+          "total_q": 4,
+          "ok_q": 4,
+          "complete": true,
+          "sum_s": 0.0014670220000000001,
+          "storage_bytes": 451107,
+          "rustfs": null
+        },
+        "tinylamb_s3": {
+          "total_q": 4,
+          "ok_q": 4,
+          "complete": true,
+          "sum_s": 0.0014272879999999999,
+          "storage_bytes": 451107,
+          "rustfs": {
+            "range_gets": 4,
+            "transferred_bytes": 30435,
+            "failures": 0,
+            "cache_hits": 35,
+            "window_misses": 4,
+            "bypass_reads": 0,
+            "pread_calls": 39,
+            "pread_bytes": 52155,
+            "evictions": 0
+          }
+        },
+        "duckdb": {
+          "total_q": 4,
+          "ok_q": 4,
+          "complete": true,
+          "sum_s": 0.006434927,
+          "storage_bytes": 1323008,
+          "rustfs": null
+        },
+        "clickhouse": {
+          "total_q": 4,
+          "ok_q": 4,
+          "complete": true,
+          "sum_s": 0.013181648,
+          "storage_bytes": 38664,
+          "rustfs": null
+        },
+        "lakeserve": {
+          "total_q": 4,
+          "ok_q": 4,
+          "complete": true,
+          "sum_s": 0.017945513,
+          "storage_bytes": 97549,
+          "rustfs": null
+        }
+      }
+    },
+    "public_bi": {
+      "scale": "fixed",
+      "engines": {
+        "tinylamb": {
+          "total_q": 6,
+          "ok_q": 6,
+          "complete": true,
+          "sum_s": 0.001454069,
+          "storage_bytes": 4008335,
+          "rustfs": null
+        },
+        "tinylamb_s3": {
+          "total_q": 6,
+          "ok_q": 6,
+          "complete": true,
+          "sum_s": 0.002414823,
+          "storage_bytes": 4008335,
+          "rustfs": {
+            "range_gets": 16,
+            "transferred_bytes": 1006760,
+            "failures": 0,
+            "cache_hits": 200,
+            "window_misses": 16,
+            "bypass_reads": 0,
+            "pread_calls": 132,
+            "pread_bytes": 6106848,
+            "evictions": 0
+          }
+        },
+        "duckdb": {
+          "total_q": 6,
+          "ok_q": 6,
+          "complete": true,
+          "sum_s": 0.008955353000000001,
+          "storage_bytes": 1847296,
+          "rustfs": null
+        },
+        "clickhouse": {
+          "total_q": 6,
+          "ok_q": 6,
+          "complete": true,
+          "sum_s": 0.020939414,
+          "storage_bytes": 1576795,
+          "rustfs": null
+        },
+        "lakeserve": {
+          "total_q": 6,
+          "ok_q": 6,
+          "complete": true,
+          "sum_s": 0.01977525,
+          "storage_bytes": 897723,
+          "rustfs": null
+        }
+      }
+    }
+  }
+}
