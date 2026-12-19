@@ -18,7 +18,16 @@ struct LambScalar {
     const void* values;  // int64_t[] or double[] according to the input type.
     const uint64_t* nulls;
   };
-  enum class Kind : uint8_t { kInput, kLiteral, kBinary };
+  // kSelect consumes condition (lhs), THEN (rhs), ELSE (previous ID).
+  // kCoalesce returns lhs unless it is NULL, then rhs.
+  enum class Kind : uint8_t {
+    kInput,
+    kLiteral,
+    kBinary,
+    kNull,
+    kSelect,
+    kCoalesce
+  };
   struct Inst {
     Kind kind;
     uint32_t lhs;
@@ -35,8 +44,11 @@ struct LambScalar {
            (IsComparison(inst.op) || IsLogical(inst.op));
   }
   [[nodiscard]] bool HasShortCircuit() const noexcept {
-    return !code.empty() && code.back().kind == Kind::kBinary &&
-           IsLogical(code.back().op);
+    for (const auto& inst : code)
+      if (inst.kind == Kind::kSelect || inst.kind == Kind::kCoalesce ||
+          (inst.kind == Kind::kBinary && IsLogical(inst.op)))
+        return true;
+    return false;
   }
   std::vector<Inst> code;
   bool operator==(const LambScalar&) const = default;
@@ -66,7 +78,10 @@ struct LambScalar {
     // postorder for these trees only. Numeric DAGs may still share operands.
     const bool tree = HasShortCircuit();
     auto first = [&](uint32_t node) {
-      while (code[node].kind == Kind::kBinary) node = code[node].lhs;
+      while (code[node].kind == Kind::kBinary ||
+             code[node].kind == Kind::kSelect ||
+             code[node].kind == Kind::kCoalesce)
+        node = code[node].lhs;
       return node;
     };
     for (const auto& inst : code) {
@@ -79,6 +94,28 @@ struct LambScalar {
               inst.rhs != 0 || inst.op != BinaryOperation{})
             return false;
           break;
+        case Kind::kNull:
+          if (inst.lhs || inst.rhs || inst.op != BinaryOperation{} ||
+              (inst.type != ValueType::kInt64 &&
+               inst.type != ValueType::kDouble))
+            return false;
+          break;
+        case Kind::kSelect:
+        case Kind::kCoalesce: {
+          // Check all edges before following them. The trailing operand
+          // ends immediately before this instruction.
+          const bool select = inst.kind == Kind::kSelect;
+          if (inst.op != BinaryOperation{} || inst.lhs >= id ||
+              inst.rhs >= id || Predicate(code[inst.lhs]) != select ||
+              first(inst.rhs) != inst.lhs + 1 ||
+              (select ? first(id - 1) != inst.rhs + 1 : inst.rhs != id - 1))
+            return false;
+          const auto& arm = code[select ? inst.rhs : inst.lhs];
+          if (arm.type != inst.type || code[id - 1].type != inst.type ||
+              Predicate(arm) || Predicate(code[id - 1]))
+            return false;
+          break;
+        }
         case Kind::kBinary:
           if (inst.lhs >= id || inst.rhs >= id ||
               (!tree && id + 1 != code.size() && Predicate(inst)) ||
@@ -95,7 +132,10 @@ struct LambScalar {
       }
       ++id;
     }
-    return inputs != 0 && code.back().kind == Kind::kBinary &&
+    return inputs != 0 &&
+           (code.back().kind == Kind::kBinary ||
+            code.back().kind == Kind::kSelect ||
+            code.back().kind == Kind::kCoalesce) &&
            (!tree || first(id - 1) == 0);
   }
 };

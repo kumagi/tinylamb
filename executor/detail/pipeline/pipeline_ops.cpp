@@ -3795,16 +3795,20 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
   const auto& code = stage.program.code;
   ColumnVector col(code.back().type, input.Size());
   std::vector<Value> values(code.size());
-  // Verified postorder puts the entire right subtree between the left
-  // result and its logical parent. Zero cannot be a parent instruction.
-  std::vector<uint32_t> logical_parent;
+  // In a verified postorder tree each child ends at one instruction.
+  // Record only edges that can skip the following subtree. Zero cannot
+  // be a parent instruction.
+  using enum LambScalar::Kind;
+  std::vector<uint32_t> control_parent;
   if (stage.program.HasShortCircuit()) {
-    logical_parent.resize(code.size());
+    control_parent.resize(code.size());
     for (size_t id = 0; id < code.size(); ++id) {
       const auto& inst = code[id];
-      if (inst.kind == LambScalar::Kind::kBinary &&
-          LambScalar::IsLogical(inst.op))
-        logical_parent[inst.lhs] = static_cast<uint32_t>(id);
+      if (inst.kind == kSelect || inst.kind == kCoalesce ||
+          (inst.kind == kBinary && LambScalar::IsLogical(inst.op)))
+        control_parent[inst.lhs] = static_cast<uint32_t>(id);
+      if (inst.kind == kSelect)
+        control_parent[inst.rhs] = static_cast<uint32_t>(id);
     }
   }
   for (size_t lane = 0; lane < input.Size(); ++lane) {
@@ -3812,8 +3816,15 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
       RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
     for (size_t id = 0; id < code.size(); ++id) {
       const auto& inst = code[id];
-      using enum LambScalar::Kind;
       switch (inst.kind) {
+        case kNull:
+          values[id] = Value();
+          break;
+        case kSelect:
+        case kCoalesce:
+          // Only the final arm falls through to the parent instruction.
+          values[id] = values[id - 1];
+          break;
         case kInput:
           values[id] = input.ColumnAt(stage.inputs[inst.lhs])
                            .ValueAt(rows ? rows[lane] : lane);
@@ -3831,14 +3842,24 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
           break;
         }
       }
-      // A skipped parent can itself be a left operand. NULL always needs
-      // the right subtree and the ordinary three-valued binary operation.
-      while (!logical_parent.empty() && logical_parent[id]) {
-        const auto parent = logical_parent[id];
-        const auto op = code[parent].op;
-        ASSIGN_OR_RETURN(bool, active, NeedsBooleanRight(op, values[id]));
-        if (active) break;
-        values[parent] = Value(op == BinaryOperation::kOr);
+      // A completed branch may itself decide an enclosing branch.
+      while (!control_parent.empty() && control_parent[id]) {
+        const auto parent = control_parent[id];
+        const auto& branch = code[parent];
+        if (branch.kind == kSelect && id == branch.lhs) {
+          // The loop increment enters THEN, or ELSE after skipping THEN.
+          if (values[id].IsNull() || !values[id].Truthy()) id = branch.rhs;
+          break;
+        }
+        if (branch.kind == kBinary) {
+          ASSIGN_OR_RETURN(bool, active,
+                           NeedsBooleanRight(branch.op, values[id]));
+          if (active) break;
+          values[parent] = Value(branch.op == BinaryOperation::kOr);
+        } else {
+          if (branch.kind == kCoalesce && values[id].IsNull()) break;
+          values[parent] = values[id];
+        }
         id = parent;
       }
     }

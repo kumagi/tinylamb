@@ -19,9 +19,11 @@
 #include "executor/detail/window_eval.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
+#include "expression/case_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
@@ -47,7 +49,10 @@ std::optional<LambFilterStage> LambFilterStage::Match(
 std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     size_t output, const Expression& expression, const Schema& schema,
     std::vector<int64_t>* bound) {
-  if (!expression || expression->Type() != TypeTag::kBinaryExp) return {};
+  if (!expression || (expression->Type() != TypeTag::kBinaryExp &&
+                      expression->Type() != TypeTag::kCaseExp &&
+                      expression->Type() != TypeTag::kFunctionCallExp))
+    return {};
   Item item{output};
   auto& code = item.program.code;
   std::vector<int64_t> literals;
@@ -81,6 +86,75 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
           literal.type == ValueType::kDouble
               ? std::bit_cast<int64_t>(literal.value.double_value)
               : literal.value.int_value);
+    } else if (expr->Type() == TypeTag::kCaseExp ||
+               expr->Type() == TypeTag::kFunctionCallExp) {
+      using enum LambScalar::Kind;
+      using F = ScalarFunctionId;
+      const auto* call = expr->Type() == TypeTag::kFunctionCallExp
+                             ? &expr->AsFunctionCallExpression()
+                             : nullptr;
+      const bool coalesce = call && (call->FuncId() == F::kCoalesce ||
+                                     call->FuncId() == F::kIfnull);
+      if (call && !coalesce && call->FuncId() != F::kIf) return false;
+      // Fold multi-arm expressions from the right, keeping source evaluation
+      // order without recursively constructing an auxiliary expression tree.
+      const auto start = code.size();
+      ValueType type = ValueType::kNull;
+      auto arm = [&](const Expression& e) {
+        if (code.size() >= UINT32_MAX) return false;
+        if (!e || (e->Type() == TypeTag::kConstantValue &&
+                   !dynamic_cast<const ParameterSlot*>(e.get()) &&
+                   e->AsConstantValue().GetValue().IsNull())) {
+          code.push_back({kNull, 0, 0, {}, ValueType::kNull});
+          return true;
+        }
+        if (!self(self, e)) return false;
+        if (type == ValueType::kNull) type = code.back().type;
+        return code.back().type == type;
+      };
+      auto last = [&] { return static_cast<uint32_t>(code.size() - 1); };
+      std::vector<LambScalar::Inst> merges;
+      auto when = [&](const Expression& test, const Expression& value) {
+        if (!self(self, test) || !LambScalar::Predicate(code.back()))
+          return false;
+        const auto condition = last();
+        if (!arm(value)) return false;
+        merges.push_back({kSelect, condition, last()});
+        return true;
+      };
+      if (!call) {
+        const auto& branch = expr->AsCaseExpression();
+        if (branch.when_clauses_.empty()) return false;
+        for (const auto& [test, value] : branch.when_clauses_)
+          if (!when(test, value)) return false;
+        if (!arm(branch.else_clause_)) return false;
+      } else {
+        const auto& args = call->Args();
+        if (std::ranges::any_of(args, [](const auto& a) { return !a; }))
+          return false;
+        if (coalesce) {
+          if (args.size() < 2 ||
+              (call->FuncId() == F::kIfnull && args.size() != 2))
+            return false;
+          for (size_t i = 0; i + 1 < args.size(); ++i) {
+            if (!arm(args[i])) return false;
+            merges.push_back({kCoalesce, last()});
+          }
+        } else if (args.size() != 3 || !when(args[0], args[1]))
+          return false;
+        if (!arm(args.back()) ||
+            (coalesce && !call->CoalesceType(schema).HasValue()))
+          return false;
+      }
+      if (type == ValueType::kNull || merges.size() > UINT32_MAX - code.size())
+        return false;
+      for (size_t i = start; i < code.size(); ++i)
+        if (code[i].type == ValueType::kNull) code[i].type = type;
+      for (auto it = merges.rbegin(); it != merges.rend(); ++it) {
+        it->type = type;
+        if (coalesce) it->rhs = last();
+        code.push_back(*it);
+      }
     } else {
       if (expr->Type() != TypeTag::kBinaryExp) return false;
       const auto& b = expr->AsBinaryExpression();

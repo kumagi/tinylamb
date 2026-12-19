@@ -1902,6 +1902,24 @@ void CodegenBuilder::EmitStage(const LambScalar* projection,
               value = {u.LoadAt(u.i64, literals, u.I64(inst.lhs)), BFalse(u),
                        inst.type == ValueType::kDouble};
               break;
+            case kNull:
+              value = {u.I64(0), BTrue(u), inst.type == ValueType::kDouble};
+              break;
+            case kSelect:
+            case kCoalesce: {
+              const auto& lhs = values[inst.lhs];
+              const bool select = inst.kind == kSelect;
+              const auto& yes = select ? values[inst.rhs] : lhs;
+              const auto& no = select ? values.back() : values[inst.rhs];
+              auto* take = u.Not(lhs.value.is_null);
+              if (select) take = u.And(take, u.Ne(lhs.value.bits, u.I64(0)));
+              value = {u.Sel(take, yes.value.bits, no.value.bits),
+                       u.Sel(take, yes.value.is_null, no.value.is_null),
+                       inst.type == ValueType::kDouble};
+              // The condition or first COALESCE argument always runs.
+              failed = u.Or(lhs.failed, u.Sel(take, yes.failed, no.failed));
+              break;
+            }
             case kBinary: {
               const auto& lhs = values[inst.lhs].value;
               const auto& rhs = values[inst.rhs].value;

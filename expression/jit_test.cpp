@@ -56,6 +56,137 @@ static LambScalar PredicateStage(BinaryOperation op) {
   return {{{kInput, 0}, {kLiteral, 0}, {kBinary, 0, 1, op}}};
 }
 
+TEST(JitTest, ConditionalAndCoalesceStagesMatchLazyAstBranches) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  const Schema schema(
+      "t", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("x", ValueType::kInt64)});
+  const auto condition = BinaryExpressionExp(
+      ColumnValueExp("p"), Op::kGreaterThan, ConstantValueExp(Value(0)));
+  const auto missing = ConstantValueExp(Value()), v = ColumnValueExp("v");
+  const auto inc = BinaryExpressionExp(ColumnValueExp("x"), Op::kAdd,
+                                       ConstantValueExp(Value(1)));
+  const auto first = FunctionCallExp(
+      "coalesce", {CaseExpressionExp({{condition, missing}}, v), inc});
+  const auto second = FunctionCallExp(
+      "ifnull", {FunctionCallExp("if", {condition, missing, v}), inc});
+  LambScalar program{{{kInput, 0},
+                      {kLiteral, 0},
+                      {kBinary, 0, 1, Op::kGreaterThan},
+                      {kNull, 0},
+                      {kInput, 1},
+                      {kSelect, 2, 3},
+                      {kInput, 2},
+                      {kLiteral, 1},
+                      {kBinary, 6, 7, Op::kAdd},
+                      {kCoalesce, 5, 8}}};
+  auto kernel = JitInt64Kernels::CompileStage(program);
+  ASSERT_TRUE(kernel);
+  const int64_t p[] = {1, 0, 1, 0, 1, 0}, value[] = {1, 2, 3, 4, 5, 6},
+                x[] = {5, INT64_MAX, INT64_MAX, 8, INT64_MAX, INT64_MAX};
+  const uint64_t null_p = 4, null_v = 40;
+  const LambScalar::Input inputs[] = {
+      {p, &null_p}, {value, &null_v}, {x, nullptr}};
+  const int64_t literals[] = {0, 1};
+  const uint32_t order[] = {2, 0, 3, 1, 0, 4, 5};
+  int64_t output[std::size(order)]{};
+  uint8_t nulls[std::size(order)]{};
+
+  ASSERT_EQ(kernel->RunStage(inputs, literals, order, 5, output, nulls), 5U);
+  for (uint32_t lane = 0; lane < std::size(order); ++lane) {
+    SCOPED_TRACE(lane);
+    const auto i = order[lane];
+    const Row row({i == 2 ? Value() : Value(p[i]),
+                   i == 3 || i == 5 ? Value() : Value(value[i]), Value(x[i])});
+    for (const auto& ast : {first, second}) {
+      auto expected = ast->TryEvaluate(row, schema);
+      if (lane < 5) {
+        ASSERT_TRUE(expected.HasValue());
+        EXPECT_EQ(nulls[lane], 0U);
+        EXPECT_EQ(Value(output[lane]), expected.Value());
+      } else {
+        ASSERT_FALSE(expected.HasValue());
+        EXPECT_EQ(kernel->RunStage(inputs, literals, &i, 1, output, nulls),
+                  UINT64_MAX);
+      }
+    }
+  }
+}
+
+TEST(JitTest, DoubleSelectMasksOnlyUnchosenErrorsAndPreservesBits) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  constexpr auto dbl = ValueType::kDouble;
+  // IF(p > 0, IFNULL(1 / x, y), NULL) with a typed NULL else arm.
+  LambScalar program{{{kInput, 0},
+                      {kLiteral, 0},
+                      {kBinary, 0, 1, Op::kGreaterThan},
+                      {kLiteral, 1},
+                      {kInput, 1},
+                      {kBinary, 3, 4, Op::kDivide, dbl},
+                      {kInput, 2, 0, {}, dbl},
+                      {kCoalesce, 5, 6, {}, dbl},
+                      {kNull, 0, 0, {}, dbl},
+                      {kSelect, 2, 7, {}, dbl}}};
+  auto kernel = JitInt64Kernels::CompileStage(program);
+  ASSERT_TRUE(kernel);
+  const int64_t p[] = {0, 1, 1, 1, 1}, x[] = {0, 0, 0, 2, 0};
+  const double y[] = {1., 1., -0., 3., 5.};
+  const uint64_t null_p = 2, null_x = 4;
+  const LambScalar::Input inputs[] = {{p, &null_p}, {x, &null_x}, {y, nullptr}};
+  const int64_t literals[] = {0, 1};
+  int64_t output[5]{};
+  uint8_t nulls[5]{};
+
+  ASSERT_EQ(kernel->RunStage(inputs, literals, nullptr, 4, output, nulls), 4U);
+  EXPECT_EQ(nulls[0], 1U);
+  EXPECT_EQ(nulls[1], 1U);
+  EXPECT_EQ(nulls[2], 0U);
+  EXPECT_EQ(nulls[3], 0U);
+  EXPECT_EQ(output[2], std::bit_cast<int64_t>(-0.));
+  EXPECT_EQ(output[3], std::bit_cast<int64_t>(0.5));
+  EXPECT_EQ(kernel->RunStage(inputs, literals, nullptr, 5, output, nulls),
+            UINT64_MAX);
+}
+
+TEST(JitTest, SelectStageChecksPredicateAndKeysNullSeparatelyFromLiteral) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  // The two programs differ only in the opcode of instruction 5.
+  LambScalar program{{{kInput, 0},
+                      {kInput, 1},
+                      {kBinary, 0, 1, Op::kAdd},
+                      {kInput, 2},
+                      {kBinary, 2, 3, Op::kGreaterThan},
+                      {kNull, 0},
+                      {kInput, 3},
+                      {kSelect, 4, 5}}};
+  const int64_t x[] = {1, INT64_MAX}, y[] = {1, 1};
+  const LambScalar::Input inputs[] = {
+      {x, nullptr}, {y, nullptr}, {y, nullptr}, {x, nullptr}};
+  const int64_t literal = 7;
+  int64_t out[2]{};
+  uint8_t nulls[2]{};
+  for (auto kind : {kNull, kLiteral}) {
+    program.code[5].kind = kind;
+    auto kernel = JitInt64Kernels::CompileStage(program);
+    ASSERT_TRUE(kernel);
+    const auto* literals = kind == kNull ? nullptr : &literal;
+
+    ASSERT_EQ(kernel->RunStage(inputs, literals, nullptr, 1, out, nulls), 1U);
+    EXPECT_EQ(nulls[0], kind == kNull);
+    if (kind == kLiteral) {
+      EXPECT_EQ(out[0], literal);
+    }
+    EXPECT_EQ(kernel->RunStage(inputs, literals, nullptr, 2, out, nulls),
+              UINT64_MAX);
+  }
+}
+
 TEST(JitTest, LogicalStagesMatchThreeValuedTruthTablesAndSelectionOrder) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;
@@ -233,7 +364,7 @@ TEST(JitTest, LogicalStageRequiresIndependentContiguousOperands) {
 
 TEST(JitTest, NumericStageTypesAndMixedComparisonsMatchAst) {
   using enum LambScalar::Kind;
-  using enum ValueType;
+  using ValueType::kDate, ValueType::kDouble, ValueType::kInt64;
   using Op = BinaryOperation;
   EXPECT_FALSE(LambScalar::BinaryResult(Op::kModulo, kDouble, kInt64));
   EXPECT_FALSE(LambScalar::BinaryResult(Op::kEquals, kDate, kDouble));
@@ -318,7 +449,7 @@ TEST(JitTest, NumericStageTypesAndMixedComparisonsMatchAst) {
 
 TEST(JitTest, StageDivisionPromotesAllNumericPairsAndMatchesAst) {
   using enum LambScalar::Kind;
-  using enum ValueType;
+  using ValueType::kDouble, ValueType::kInt64;
   constexpr auto op = BinaryOperation::kDivide;
   constexpr auto inf = std::numeric_limits<double>::infinity();
   constexpr auto nan = std::numeric_limits<double>::quiet_NaN();

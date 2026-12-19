@@ -26,6 +26,7 @@
 #include "executor/pipeline_lowering.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/case_expression.hpp"
 #include "expression/evaluation_context.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
@@ -588,6 +589,75 @@ TEST(HighProgramTest, SkippedLogicalParentCanShortCircuitItsParent) {
     EXPECT_TRUE(flags.ValueAt(0).Truthy());
     EXPECT_EQ(flags.ValueAt(1), zero);
   }
+}
+
+TEST(HighProgramTest, NumericBranchesEvaluateOnlySelectedArms) {
+  using enum BinaryOperation;
+  const Schema schema(
+      "t", {Column("x", ValueType::kInt64), Column("n", ValueType::kInt64),
+            Column("d", ValueType::kInt64)});
+  const auto x = ColumnValueExp("t.x"), n = ColumnValueExp("t.n");
+  auto zero = ConstantValueExp(Value(0));
+  auto positive = BinaryExpressionExp(x, kGreaterThan, zero);
+  auto negative = BinaryExpressionExp(x, kLessThan, zero);
+  auto increment = BinaryExpressionExp(n, kAdd, ConstantValueExp(Value(1)));
+  auto quotient = BinaryExpressionExp(ConstantValueExp(Value(8)), kDivide,
+                                      ColumnValueExp("t.d"));
+  auto pick =
+      CaseExpressionExp({{positive, increment}, {negative, n}}, nullptr);
+  DataChunk input(schema);
+  input.Append(Row({Value(-1), Value(INT64_MAX), Value(0)}));
+  input.Append(Row({Value(1), Value(1), Value(2)}));
+  input.Append(Row({Value(), Value(1), Value(0)}));
+  input.Append(Row({Value(0), Value(), Value(0)}));
+  input.Append(Row({Value(1), Value(INT64_MAX), Value(0)}));
+  input.Append(Row({Value(), Value(INT64_MAX), Value(0)}));
+
+  auto check = [&](const Expression& expr, uint32_t error_row) {
+    LambProjectionStage::Bound bound{};
+    auto item = LambProjectionStage::Match(0, expr, schema, &bound.literals);
+    ASSERT_TRUE(item);
+    ASSERT_TRUE(item->program.Valid());
+    ASSERT_TRUE(item->program.HasShortCircuit());
+    bound.stage = *item;
+    for (bool jit : {false, true}) {
+      if (jit) {
+        if (!JitInt64Kernels::Available()) break;
+        bound.kernel = JitInt64Kernels::CompileStage(item->program);
+        ASSERT_TRUE(bound.kernel);
+      }
+      SCOPED_TRACE(jit ? "LLVM" : "C++");
+      // Reuse a lane's scratch after both true and NULL conditions. Row
+      // zero suppresses an overflowing increment and a division by zero.
+      input.SetSelection(std::array<uint32_t, 6>{1, 2, 0, 3, 1, 0});
+      bool attempted = false;
+      ASSIGN_OR_ASSERT_FAIL(ColumnVector, values,
+                            bound.Evaluate(input, schema, &attempted));
+
+      EXPECT_EQ(attempted, jit);
+      for (size_t i = 0; i < input.Size(); ++i) {
+        ASSIGN_OR_ASSERT_FAIL(Value, expected,
+                              expr->TryEvaluate(input.RowAt(i), schema));
+        if (expected.IsNull())
+          EXPECT_TRUE(values.ValueAt(i).IsNull()) << i;
+        else
+          EXPECT_EQ(values.ValueAt(i), expected) << i;
+      }
+
+      input.SetSelection(std::array<uint32_t, 3>{0, error_row, 1});
+      const auto ast = expr->TryEvaluate(input.RowAt(1), schema);
+      ASSERT_FALSE(ast.GetStatus().ok());
+      EXPECT_EQ(bound.Evaluate(input, schema, &attempted).GetStatus().GetCode(),
+                ast.GetStatus().GetCode());
+      EXPECT_EQ(attempted, jit);
+    }
+  };
+  check(
+      FunctionCallExp("if", {positive, quotient, ConstantValueExp(Value(2.0))}),
+      4);
+  check(pick, 4);
+  check(FunctionCallExp("ifnull", {pick, increment}), 5);
+  check(FunctionCallExp("coalesce", {pick, x, increment}), 5);
 }
 
 TEST(HighProgramTest, SelectionEvaluatesBothScalarOperandsInLogicalOrder) {
