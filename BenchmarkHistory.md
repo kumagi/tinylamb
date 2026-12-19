@@ -6,6 +6,98 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — Shared predicate bindings and parallel merge reservations
+
+Measurement revision 29b9b5ed. All times are sums of query medians in
+ms. Pure execution subtracts preparation per sample. Engine ratios divide
+TinyLamb time including preparation by DuckDB time. The last column gives
+the geometric mean after removing the best TinyLamb ratio.
+
+### TPC-H SF1
+
+Both native engines, CPUs 0–7, two warmups and seven measured repeats,
+without concurrent load generation or fuzzing. All 22 results matched
+DuckDB 1.5.5 at both thread counts. No spill. Across warmups and measured
+samples, 1T and 8T recorded 12,699 and 12,726 selection JIT batches,
+36 projection JIT batches each, and 118,098 and 118,275 grouped aggregate
+JIT attempts. Attempts can include fallback. Neither scale exercised the
+fused selection and projection kernel.
+
+| Threads | Pure execution | Native | DuckDB | Geomean | Median | p90 | Wins | Geomean excluding best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2155.89 | 2161.00 | 1565.38 | 1.858 | 2.220 | 2.612 | 3/22 | 2.034 |
+| 8 | 358.31 | 363.19 | 360.10 | 1.235 | 1.401 | 2.128 | 5/22 | 1.335 |
+
+Interleaved SF1 A/B against 2621e998 on the same CPU set, alternating
+order over two pairs, one warmup and three measured passes per process.
+All four 10% regression checks passed with no result differences or
+spill. The 8T change is too small to claim a speedup. A separate run
+during SF10 loading and fuzzing produced ratios of 0.972 and 1.045
+for the 1T and 8T geomeans.
+
+| Threads | Before ms | After ms | Geomean | Median | p90 | Wins | Excluding best | Peak RSS before → after KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2202.40 | 2185.07 | 0.990 | 0.993 | 1.002 | 17/22 | 0.993 | 1481060 → 1481688 |
+| 8 | 365.81 | 365.24 | 0.999 | 0.993 | 1.015 | 17/22 | 1.002 | 1456456 → 1474972 |
+
+On the six-query `roadmap_bench.py` SQL session lane, the same CLI
+prepared the 250,000-row fixture for both versions. Each version of the benchmark binary
+compacted the fixture before two warmups and fifteen measured repeats.
+Geomean ratios were 1.00 and 1.02. The largest 8T ratio was 1.15 on
+`join_star_4way`. The separate 4T, 2 GiB SF0.1 ADBC run verified all
+22 TPC-H and all 99 TPC-DS results against DuckDB 2.0.0.
+
+### TPC-H SF10
+
+At 29b9b5ed, CPU affinity 0–7, profile mode, two warmups, three measured
+samples at 1T and seven at 8T. All 22 results matched at each thread
+count. The native TinyLamb database was freshly loaded and compacted from
+the existing SF10 TSV files, including 59,986,052 line items. We checked
+the manifest counts against the DuckDB reference and hashed the input
+and SQL files. SF10 used DuckDB 2.0.0 via ADBC because the existing
+reference file required the newer reader. The SF1 comparison uses
+DuckDB 1.5.5 native. Compare engines within each scale. The 8T run
+partially overlapped fuzzing on separate CPUs. The 1T run overlapped
+only the final part of the OOC campaign.
+
+| Threads | Pure execution | Native | DuckDB | Geomean | Median | p90 | Wins | Geomean excluding best |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 84926.84 | 84933.38 | 14222.30 | 5.079 | 4.519 | 8.827 | 0/22 | 5.366 |
+| 8 | 44609.88 | 44616.30 | 2313.58 | 8.199 | 7.343 | 53.639 | 0/22 | 8.911 |
+
+Warm execution scaled 1.90×. At 8T, Q21, Q18 and Q20 accounted for
+70.1% of execution. The sum of query median spills rose from 840.9 to
+3421.8 MiB. Q18 regressed at 8T with a similar grant of about 8 GiB.
+Its 1T run recorded zero spill and 1,501,348 row conversions. Q21
+materialized about 2.07 GB per invocation at both thread counts.
+These counters cover whole queries. Attribution to a specific stage
+requires per-stage evidence.
+
+| Query | 1T exec ms | 8T exec ms | 8T native ms | 8T DuckDB ms | 8T spill MiB | 8T row conversions |
+|---|---:|---:|---:|---:|---:|---:|
+| Q1 | 2516.42 | 496.17 | 496.34 | 76.82 | 7.0 | 4 |
+| Q2 | 128.33 | 20.46 | 20.79 | 14.56 | 0.0 | 4,692 |
+| Q3 | 1478.98 | 428.62 | 428.81 | 57.31 | 9.5 | 692 |
+| Q4 | 1326.87 | 505.05 | 505.21 | 49.27 | 15.2 | 2,201,631 |
+| Q5 | 2172.17 | 448.07 | 448.32 | 57.61 | 0.1 | 11 |
+| Q6 | 603.87 | 93.67 | 93.86 | 25.34 | 0.0 | 0 |
+| Q7 | 2020.30 | 452.73 | 453.05 | 62.90 | 0.0 | 58,075 |
+| Q8 | 2635.02 | 1387.60 | 1387.85 | 57.46 | 48.7 | 5,329,870 |
+| Q9 | 8757.40 | 2999.13 | 2999.37 | 191.46 | 345.5 | 36,572,130 |
+| Q10 | 3484.55 | 1264.95 | 1265.30 | 91.99 | 108.3 | 1,387 |
+| Q11 | 159.22 | 29.38 | 29.63 | 9.75 | 0.0 | 9,385 |
+| Q12 | 6079.91 | 3449.80 | 3449.99 | 46.69 | 207.5 | 30,621,830 |
+| Q13 | 2689.71 | 823.40 | 823.55 | 159.17 | 0.0 | 46 |
+| Q14 | 750.28 | 128.89 | 129.04 | 45.39 | 0.0 | 0 |
+| Q15 | 516.79 | 161.48 | 162.80 | 33.35 | 0.0 | 100,000 |
+| Q16 | 505.47 | 395.62 | 395.97 | 38.64 | 0.0 | 27,896 |
+| Q17 | 447.02 | 64.49 | 64.68 | 40.51 | 0.0 | 0 |
+| Q18 | 6321.03 | 8506.40 | 8506.55 | 158.59 | 1141.2 | 119,973,452 |
+| Q19 | 386.10 | 57.27 | 57.76 | 36.31 | 0.0 | 0 |
+| Q20 | 13216.86 | 5830.16 | 5830.40 | 47.87 | 678.7 | 58,636 |
+| Q21 | 28035.67 | 16956.33 | 16956.59 | 981.02 | 860.1 | 9,773,835 |
+| Q22 | 694.87 | 110.20 | 110.42 | 31.60 | 0.0 | 126,787 |
+
 ## 2026-12-20 — Multiple outputs and grouped aggregate kernels
 
 Native TPC-H SF1 at 2621e998 on CPUs 0–7, two warmups and seven samples.
