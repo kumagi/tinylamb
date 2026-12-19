@@ -61,6 +61,14 @@ class ExactSetRuntimeFilter final : public RuntimeFilter {
   [[nodiscard]] size_t DistinctKeys() const override { return keys_.size(); }
   [[nodiscard]] size_t MemoryBytes() const override;
   [[nodiscard]] const std::vector<int64_t>& Keys() const { return keys_; }
+  [[nodiscard]] bool HasHashTable() const noexcept { return !table_.empty(); }
+  [[nodiscard]] const int64_t* KeysData() const noexcept {
+    return keys_.data();
+  }
+  [[nodiscard]] const uint32_t* TableData() const noexcept {
+    return table_.data();
+  }
+  [[nodiscard]] uint64_t TableMask() const noexcept { return table_mask_; }
   [[nodiscard]] int64_t Min() const {
     return keys_.empty() ? 0 : keys_.front();
   }
@@ -340,6 +348,25 @@ class
       });
       return;
     }
+    if (exact_set_only_ != nullptr) {
+      const int64_t* __restrict ek = exact_set_only_->KeysData();
+      const uint32_t* __restrict et = exact_set_only_->TableData();
+      const uint64_t emask = exact_set_only_->TableMask();
+      run_loop([bounds, lo, hi, ek, et, emask](int64_t k) noexcept {
+        if (bounds && (k < lo || k > hi)) {
+          return false;
+        }
+        size_t slot = SplitMix64Finalizer(static_cast<uint64_t>(k)) & emask;
+        while (const uint32_t idx = et[slot]) {
+          if (ek[idx - 1] == k) {
+            return true;
+          }
+          slot = (slot + 1) & emask;
+        }
+        return false;
+      });
+      return;
+    }
     if (blocked_bloom_only_) {
       const uint64_t* __restrict words = blocked_bloom_words_;
       const uint64_t mask = blocked_bloom_mask_;
@@ -498,6 +525,7 @@ class
   std::vector<std::unique_ptr<RuntimeFilter>> parts_;
   std::vector<uint64_t> dense_bits_;
   const std::vector<int64_t>* exact_keys_{nullptr};
+  const ExactSetRuntimeFilter* exact_set_only_{nullptr};
   const uint64_t* blocked_bloom_words_{nullptr};
   uint64_t blocked_bloom_mask_{0};
   int64_t lo_{0};

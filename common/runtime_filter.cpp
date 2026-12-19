@@ -346,6 +346,7 @@ void RuntimeFilterGroup::AnalyzeParts(bool collect_bloom, bool update_bounds) {
   std::erase(parts_, nullptr);
   size_t non_minmax = 0;
   const BlockedBloomRuntimeFilter* single_blocked = nullptr;
+  const ExactSetRuntimeFilter* single_exact = nullptr;
   for (const auto& part : parts_) {
     const auto kind = part->Kind();
     if (kind != RuntimeFilterKind::kMinMax) {
@@ -357,10 +358,13 @@ void RuntimeFilterGroup::AnalyzeParts(bool collect_bloom, bool update_bounds) {
       const auto& mm = dynamic_cast<const MinMaxRuntimeFilter&>(*part);
       IntersectBounds(mm.Lo(), mm.Hi());
     } else if (kind == RuntimeFilterKind::kExactSet) {
-      const auto& keys =
-          dynamic_cast<const ExactSetRuntimeFilter&>(*part).Keys();
+      const auto& es = dynamic_cast<const ExactSetRuntimeFilter&>(*part);
+      const auto& keys = es.Keys();
       if (exact_keys_ == nullptr || keys.size() < exact_keys_->size()) {
         exact_keys_ = &keys;
+      }
+      if (es.HasHashTable()) {
+        single_exact = &es;
       }
       if (update_bounds) {
         keys.empty() ? (void)(reject_all_ = true)
@@ -381,6 +385,8 @@ void RuntimeFilterGroup::AnalyzeParts(bool collect_bloom, bool update_bounds) {
     blocked_bloom_words_ = single_blocked->Blocks().data();
     blocked_bloom_mask_ = single_blocked->BlockMask();
     blocked_bloom_only_ = true;
+  } else if (single_exact != nullptr) {
+    exact_set_only_ = single_exact;
   }
 }
 
