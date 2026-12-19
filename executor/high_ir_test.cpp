@@ -1703,8 +1703,7 @@ TEST(HighProgramTest, DerivedInputReleasesPlanAndRebasesNestedOperands) {
   project.schema = Schema("", {Column("v", ValueType::kInt64)});
   LambOp take;
   take.op = HighOp::kSlice;
-  take.has_limit = true;
-  take.limit = 1;
+  take.attrs = LambSlice{1, 0};
   take.schema = project.schema;
   auto input = BindHighInput(producer, {project, take});
   const auto shared_id = input->ResourceId();
@@ -2287,7 +2286,7 @@ TEST(HighProgramTest, CardinalityInvalidatesAfterEditAndRebindsAggregate) {
   nodes[1].attrs = std::make_shared<const std::vector<Row>>();
   nodes[2].op = HighOp::kSlice;
   nodes[2].schema = nodes[0].schema;
-  nodes[2].offset = 1;
+  nodes[2].attrs = LambSlice{std::nullopt, 1};
   nodes[2].inputs = {{0, {}, {}}};
   nodes[3].op = HighOp::kReduce;
   nodes[3].schema = Schema("", {Column("total", ValueType::kInt64)});
@@ -2402,19 +2401,19 @@ TEST(HighProgramTest, EstimatedZeroAndTiesDoNotProveCardinality) {
   nodes[1].op = HighOp::kTopN;
   nodes[1].inputs = {{0, {}, {}}};
   nodes[1].schema = nodes[0].schema;
-  nodes[1].limit = 3;
-  nodes[1].with_ties = true;
+  auto& top = nodes[1].attrs.emplace<LambTopN>();
+  top.limit = 3;
+  top.with_ties = true;
+  top.keys.push_back({{}, true, false, Collation::kBinary, 0});
   nodes[2].op = HighOp::kSlice;
   nodes[2].schema = nodes[0].schema;
   nodes[2].inputs = {{1, {}, {}}};
-  nodes[2].offset = 20;
-  nodes[2].has_limit = true;
-  nodes[2].limit = 5;
+  nodes[2].attrs = LambSlice{5, 20};
 
   const HighProgram unknown(nodes);
   nodes[0].planned_rows = 10;
   const HighProgram estimated(nodes);
-  nodes[1].with_ties = false;
+  top.with_ties = false;
   const HighProgram bounded(nodes);
 
   ASSERT_SUCCESS(unknown.GetStatus());
@@ -2872,11 +2871,37 @@ TEST(HighProgramTest, VerifyLambReadsBoundStatesWithoutRepair) {
   EXPECT_EQ(high.Explain(), original);
 }
 
+TEST(HighProgramTest, SortBoundsRequireMatchingPayloadAndKeepExplicitZero) {
+  const Plan source = Input("t");
+  LambOp op;
+  op.schema = source->GetSchema();
+  op.op = HighOp::kSlice;
+  op.attrs = LambSlice{0, 0};
+
+  const auto empty = ImportHigh(source, {op});
+  op.attrs = LambSlice{std::nullopt, 1};
+  const auto offset = ImportHigh(source, {op});
+
+  ASSERT_SUCCESS(empty.GetStatus());
+  EXPECT_TRUE(empty.Cardinality(1).KnownEmpty());
+  ASSERT_SUCCESS(offset.GetStatus());
+  EXPECT_EQ(offset.Cardinality(1).rows, 2U);
+  op.op = HighOp::kTopN;
+  EXPECT_FALSE(ImportHigh(source, {op}).Valid());
+  op.attrs = LambTopN{{}, 2, 0, true};
+  EXPECT_FALSE(ImportHigh(source, {op}).Valid());
+  op.op = HighOp::kOrder;
+  EXPECT_FALSE(ImportHigh(source, {op}).Valid());
+  op.op = HighOp::kMinMaxIndex;
+  op.attrs = LambMinMax{op.schema.ColumnCount()};
+  EXPECT_FALSE(ImportHigh(source, {op}).Valid());
+}
+
 TEST(HighProgramTest, OnlyIncrementalSortAcceptsSuffixKeys) {
   LambOp order;
   order.op = HighOp::kIncrementalSort;
   order.schema = Input("t")->GetSchema();
-  auto& terms = order.attrs.emplace<LambOrdering>();
+  auto& terms = order.attrs.emplace<LambIncrementalSort>();
   terms.keys.push_back({ColumnValueExp("t.k"), true, true, Collation::kNone});
   terms.suffix.push_back(
       {ColumnValueExp("t.x"), false, false, Collation::kNone});
@@ -2939,7 +2964,7 @@ TEST(HighProgramTest, VerifierReportsInstructionAndChecksStateOperands) {
   LambOp order;
   order.op = HighOp::kTopN;
   order.schema = input->GetSchema();
-  order.attrs.emplace<LambOrdering>().keys.push_back(
+  order.attrs.emplace<LambTopN>().keys.push_back(
       {{}, true, std::nullopt, Collation::kNone, 3});
   LambOp window;
   window.op = HighOp::kWindow;
@@ -3607,7 +3632,7 @@ TEST(HighProgramTest, TopKUsesAggregateSlotsAndKeepsTheOuterLimit) {
   EXPECT_TRUE(hint->keys[0].nulls_first);
   EXPECT_EQ(hint->keys[1].agg_output_slot, 0U);
   EXPECT_EQ(high.Instructions().back().op, HighOp::kTopN);
-  EXPECT_EQ(high.Instructions().back().offset, 1U);
+  EXPECT_EQ(high.Instructions().back().TopN()->offset, 1U);
   ASSERT_SUCCESS(ties.GetStatus());
   ASSERT_SUCCESS(shared.GetStatus());
   EXPECT_FALSE(ties.Instructions()[1].Reduction()->topk_hint);

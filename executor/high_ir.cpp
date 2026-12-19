@@ -142,11 +142,10 @@ DerivedInputPlan::Properties InputProperties(const Plan& child,
       stats =
           plan_detail::ProjectedStats(stats, *source, op.columns, op.schema);
       project(op.columns);
-    } else if (op.op == HighOp::kSlice || op.op == HighOp::kTopN) {
+    } else if (op.op == HighOp::kSlice || op.op == HighOp::kTopN ||
+               op.op == HighOp::kOrder) {
       transparent = false;
-      size_t emitted = stats.Rows() - std::min(stats.Rows(), op.offset);
-      if (op.has_limit && !op.with_ties) emitted = std::min(emitted, op.limit);
-      stats = stats.ScaleCardinality(emitted);
+      stats = stats.ScaleCardinality(op.Bounds().Apply(stats.Rows()));
     } else {
       transparent &= op.op == HighOp::kAlias || op.op == HighOp::kFilter ||
                      (op.op == HighOp::kDistinct && op.Distinct() &&
@@ -342,15 +341,19 @@ HighProgram::Tail PipelineLowering::BindOutput(
     auto& n = append(options.post_sort_keys.empty() ? HighOp::kSlice
                      : options.post_limit           ? HighOp::kTopN
                                                     : HighOp::kOrder);
-    n.has_limit = options.post_limit.has_value();
-    n.limit = options.post_limit.value_or(0);
-    n.offset = options.post_offset;
     n.label = "Sort";
-    if (!options.post_sort_keys.empty()) {
-      auto& order = n.attrs.emplace<LambOrdering>();
+    if (n.op == HighOp::kSlice) {
+      n.attrs = LambSlice{options.post_limit, options.post_offset};
+    } else {
+      vector<HighOrderKey> keys;
       for (const auto& k : options.post_sort_keys)
-        order.keys.push_back({k.expression, k.ascending, k.nulls_first,
-                              k.collation, k.column_slot});
+        keys.push_back({k.expression, k.ascending, k.nulls_first, k.collation,
+                        k.column_slot});
+      if (options.post_limit)
+        n.attrs =
+            LambTopN{std::move(keys), *options.post_limit, options.post_offset};
+      else
+        n.attrs = LambOrdering{std::move(keys), options.post_offset};
     }
   }
   if (!options.post_projection.empty()) {
@@ -719,9 +722,10 @@ size_t Importer::Add(const Plan& binding) {
     }
     case Kind::kLimit: {
       const auto& ins = *static_cast<const LimitPlan*>(p);
-      node.limit = ins.LimitCount();
-      node.has_limit = node.limit > 0;
-      node.offset = ins.LimitOffset();
+      // A zero count in LimitPlan denotes an offset-only plan.
+      node.attrs = LambSlice{
+          ins.LimitCount() ? std::optional(ins.LimitCount()) : std::nullopt,
+          ins.LimitOffset()};
       input(ins.Src());
       break;
     }
@@ -761,7 +765,7 @@ size_t Importer::Add(const Plan& binding) {
     }
     case Kind::kIncrementalSort: {
       const auto& ins = *static_cast<const IncrementalSortPlan*>(p);
-      auto& keys = node.attrs.emplace<LambOrdering>();
+      auto& keys = node.attrs.emplace<LambIncrementalSort>();
       order(ins.PrefixKeys(), keys.keys);
       order(ins.SuffixKeys(), keys.suffix);
       input(ins.Child());
@@ -769,10 +773,11 @@ size_t Importer::Add(const Plan& binding) {
     }
     case Kind::kTopN: {
       const auto& ins = *static_cast<const TopNPlan*>(p);
-      order(ins.Keys(), node.attrs.emplace<LambOrdering>().keys);
-      node.limit = ins.Limit();
-      node.offset = ins.Offset();
-      node.with_ties = ins.WithTies();
+      auto& top = node.attrs.emplace<LambTopN>();
+      order(ins.Keys(), top.keys);
+      top.limit = ins.Limit();
+      top.offset = ins.Offset();
+      top.with_ties = ins.WithTies();
       input(ins.Child());
       break;
     }
@@ -909,7 +914,8 @@ size_t Importer::Add(const Plan& binding) {
       input(static_cast<const IndexSkipScanPlan*>(p)->GetSource());
       break;
     case Kind::kMinMaxIndex:
-      node.offset = static_cast<const MinMaxIndexPlan*>(p)->ValueSlot();
+      node.attrs =
+          LambMinMax{static_cast<const MinMaxIndexPlan*>(p)->ValueSlot()};
       input(static_cast<const MinMaxIndexPlan*>(p)->Child());
       break;
     default:

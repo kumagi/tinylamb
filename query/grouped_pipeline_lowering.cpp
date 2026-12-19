@@ -820,8 +820,6 @@ struct PreparedGroupedPlan {
   vector<slot_t> distinct_on_slots;
   optional<size_t> opt_limit;
   size_t offset{0};
-  bool has_limit{false};
-  size_t limit{0};
 };
 
 optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
@@ -1289,8 +1287,6 @@ optional<PreparedGroupedPlan> TryPrepareGroupedPlan(
       .distinct_on_slots = std::move(distinct_on_slots),
       .opt_limit = opt_limit,
       .offset = select.Offset(),
-      .has_limit = select.HasLimit(),
-      .limit = select.Limit(),
   };
 }
 
@@ -1461,16 +1457,15 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
         slice_in_sort && prep->opt_limit ? HighOp::kTopN : HighOp::kOrder,
         projected);
     n.label = "Sort";
-    if (slice_in_sort) {
-      n.has_limit = prep->has_limit;
-      n.limit = prep->limit;
-      n.offset = prep->offset;
-      n.with_ties = prep->with_ties;
-    }
-    auto& order = n.attrs.emplace<LambOrdering>();
+    vector<HighOrderKey> keys;
     for (const auto& k : prep->order_keys)
-      order.keys.push_back({k.expression, k.ascending, k.nulls_first,
-                            k.collation, k.column_slot});
+      keys.push_back({k.expression, k.ascending, k.nulls_first, k.collation,
+                      k.column_slot});
+    if (n.op == HighOp::kTopN)
+      n.attrs = LambTopN{std::move(keys), *prep->opt_limit, prep->offset,
+                         prep->with_ties};
+    else
+      n.attrs = LambOrdering{std::move(keys), slice_in_sort ? prep->offset : 0};
   }
   if (on)
     append(HighOp::kDistinct, projected).Distinct()->keys =
@@ -1479,12 +1474,9 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
     append(HighOp::kMap, prep->final_schema).columns =
         std::move(prep->strip_items);
   if (hidden) append(HighOp::kDistinct, prep->final_schema);
-  if (!slice_in_sort && (prep->has_limit || prep->offset)) {
-    auto& n = append(HighOp::kSlice, prep->final_schema);
-    n.has_limit = prep->has_limit;
-    n.limit = prep->limit;
-    n.offset = prep->offset;
-  }
+  if (!slice_in_sort && (prep->opt_limit || prep->offset))
+    append(HighOp::kSlice, prep->final_schema).attrs =
+        LambSlice{prep->opt_limit, prep->offset};
   return tail;
 }
 

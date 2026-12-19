@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXECUTOR_DETAIL_HIGH_PROGRAM_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_HIGH_PROGRAM_HPP
 
+#include <algorithm>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -333,20 +334,40 @@ struct LambDistinct {
 };
 
 struct LambOrdering {
+  std::vector<HighOrderKey> keys;
+  size_t offset{};
+};
+struct LambTopN {
+  std::vector<HighOrderKey> keys;
+  size_t limit{}, offset{};
+  bool with_ties{};
+};
+struct LambIncrementalSort {
   std::vector<HighOrderKey> keys, suffix;
+};
+// A missing bound preserves all remaining rows. LIMIT 0 emits none.
+struct LambSlice {
+  std::optional<size_t> limit;
+  size_t offset{};
+  [[nodiscard]] size_t Apply(size_t rows) const {
+    rows -= std::min(rows, offset);
+    return limit ? std::min(rows, *limit) : rows;
+  }
+};
+struct LambMinMax {
+  size_t value_slot{};
 };
 
 // Exactly one operation payload. A scan, a command and a bound stage
 // cannot coexist on an instruction, including in a copied execution frame.
-using LambAttrs =
-    std::variant<std::monostate, HighCommand, std::shared_ptr<const HighScan>,
-                 std::shared_ptr<const HighJoin>,
-                 std::shared_ptr<const HighSource>,
-                 std::shared_ptr<const OocSharedCteState>,
-                 std::shared_ptr<const std::vector<Row>>,
-                 std::shared_ptr<const LambReduceSpec>, LambStage,
-                 std::shared_ptr<const LambLoop>, LambFeedback, LambOrdering,
-                 LambWindow, LambDistinct>;
+using LambAttrs = std::variant<
+    std::monostate, HighCommand, std::shared_ptr<const HighScan>,
+    std::shared_ptr<const HighJoin>, std::shared_ptr<const HighSource>,
+    std::shared_ptr<const OocSharedCteState>,
+    std::shared_ptr<const std::vector<Row>>,
+    std::shared_ptr<const LambReduceSpec>, LambStage,
+    std::shared_ptr<const LambLoop>, LambFeedback, LambOrdering, LambWindow,
+    LambDistinct, LambTopN, LambIncrementalSort, LambSlice, LambMinMax>;
 
 // Scope of the proof that an upstream filter may suppress evaluation.
 // A group proof never permits dropping individual members of a retained group.
@@ -385,9 +406,7 @@ struct LambOp {
   std::vector<LambOrderKey> provided_order;
   Expression predicate;
   JoinKind join_kind{JoinKind::kInner};
-  size_t limit{}, offset{};
-  bool has_limit{};
-  bool with_ties{}, predicate_enforced{};
+  bool predicate_enforced{};
   SetOperationKind set_operation{SetOperationKind::kUnionAll};
   std::string label;
   std::vector<HighInput> inputs;
@@ -405,19 +424,55 @@ struct LambOp {
     return std::get_if<LambWindow>(&attrs);
   }
   [[nodiscard]] LambWindow* Window() { return std::get_if<LambWindow>(&attrs); }
+
+ private:
+  static auto MainKeys(auto& node) {
+    if (auto* top = std::get_if<LambTopN>(&node.attrs)) return &top->keys;
+    if (auto* inc = std::get_if<LambIncrementalSort>(&node.attrs))
+      return &inc->keys;
+    auto* order = node.Ordering();
+    return order ? &order->keys : nullptr;
+  }
+
+ public:
   [[nodiscard]] const LambOrdering* Ordering() const {
     return std::get_if<LambOrdering>(&attrs);
   }
   [[nodiscard]] LambOrdering* Ordering() {
     return std::get_if<LambOrdering>(&attrs);
   }
+  [[nodiscard]] const LambTopN* TopN() const {
+    return std::get_if<LambTopN>(&attrs);
+  }
+  // Conservative bound: a peer group can extend past a WITH TIES limit.
+  [[nodiscard]] LambSlice Bounds() const {
+    if (const auto* slice = std::get_if<LambSlice>(&attrs)) return *slice;
+    if (const auto* top = TopN())
+      return {top->with_ties ? std::nullopt : std::optional(top->limit),
+              top->offset};
+    if (const auto* order = Ordering()) return {std::nullopt, order->offset};
+    return {};
+  }
+  [[nodiscard]] size_t OrderKeyCapacity() const {
+    const auto* keys = MainKeys(*this);
+    const auto* inc = std::get_if<LambIncrementalSort>(&attrs);
+    return (keys ? keys->capacity() : 0) + (inc ? inc->suffix.capacity() : 0);
+  }
   [[nodiscard]] std::span<const HighOrderKey> OrderKeys() const {
-    if (const auto* order = Ordering()) return order->keys;
+    if (const auto* keys = MainKeys(*this)) return *keys;
     return {};
   }
   [[nodiscard]] std::span<const HighOrderKey> SuffixKeys() const {
-    if (const auto* order = Ordering()) return order->suffix;
+    if (const auto* order = std::get_if<LambIncrementalSort>(&attrs))
+      return order->suffix;
     return {};
+  }
+  template <class F>
+  void VisitOrderKeys(F visit) {
+    if (auto* keys = MainKeys(*this))
+      for (auto& key : *keys) visit(key);
+    if (auto* order = std::get_if<LambIncrementalSort>(&attrs))
+      for (auto& key : order->suffix) visit(key);
   }
 
   [[nodiscard]] const HighCommand* Command() const {

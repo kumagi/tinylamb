@@ -350,9 +350,7 @@ size_t HighQuery::EstimatedBytes() const noexcept {
       add(distinct->Readers().capacity(), sizeof(Expression) + 96);
     }
     add(size_t(bool(n.predicate)), sizeof(Expression) + 96);
-    if (const auto* order = n.Ordering())
-      add(order->keys.capacity() + order->suffix.capacity(),
-          sizeof(HighOrderKey) + 96);
+    add(n.OrderKeyCapacity(), sizeof(HighOrderKey) + 96);
     auto account_scalar = [&](const LambProjectionStage::Item& item) {
       add(item.inputs.capacity(), sizeof(size_t));
       add(item.program.code.capacity(), sizeof(LambScalar::Inst));
@@ -479,8 +477,9 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
     case HighOp::kIncrementalSort:
       return floor(src, bytes(src));
     case HighOp::kTopN: {
-      if (n.with_ties) return floor(src, bytes(src));
-      const size_t cap = SaturatingAdd(n.limit, n.offset);
+      const auto& top = *n.TopN();
+      if (top.with_ties) return floor(src, bytes(src));
+      const size_t cap = SaturatingAdd(top.limit, top.offset);
       size_t count = std::min(cap, in.rows.value_or(cap));
       if (in.upper_bound) count = std::min(count, *in.upper_bound);
       size_t est = EstimateRowSetMemoryBytes(count, cols);
@@ -754,12 +753,18 @@ bool ValidOperands(const LambOp& n) {
     case HighOp::kRecursiveCte:
       return n.Loop() && arity <= 2;
     case HighOp::kSet:
+      return plain || (n.Ordering() && !n.Ordering()->offset);
     case HighOp::kOrder:
+      return arity == 1 && n.Ordering();
     case HighOp::kTopN:
+      return arity == 1 && n.TopN() &&
+             (!n.TopN()->with_ties || !n.OrderKeys().empty());
     case HighOp::kIncrementalSort:
-      return (n.op == HighOp::kSet || arity == 1) &&
-             (plain || (n.Ordering() && (n.op == HighOp::kIncrementalSort ||
-                                         n.SuffixKeys().empty())));
+      return arity == 1 && std::holds_alternative<LambIncrementalSort>(n.attrs);
+    case HighOp::kSlice:
+      return arity == 1 && std::holds_alternative<LambSlice>(n.attrs);
+    case HighOp::kMinMaxIndex:
+      return arity == 1 && std::holds_alternative<LambMinMax>(n.attrs);
     case HighOp::kDistinct:
       return arity == 1 && n.Distinct() && !n.Distinct()->derived_unique;
     case HighOp::kUniqueAdjacent:
@@ -800,6 +805,9 @@ Status VerifyShape(std::span<const LambOp> code, size_t index) {
   const auto& input = n.inputs.empty() || n.op == HighOp::kSet
                           ? n.schema
                           : code[n.inputs[0].producer].schema;
+  if (const auto* minmax = std::get_if<LambMinMax>(&n.attrs);
+      minmax && minmax->value_slot >= input.ColumnCount())
+    return invalid("min/max value slot outside input");
   if (n.op == HighOp::kSet || n.op == HighOp::kAlias) {
     for (const auto& edge : n.inputs)
       if (code[edge.producer].schema.ColumnCount() != n.schema.ColumnCount())
@@ -1633,21 +1641,16 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
         case HighOp::kSlice:
         case HighOp::kOrder:
         case HighOp::kTopN: {
-          const bool bounded = (n.op == HighOp::kSlice && n.has_limit) ||
-                               (n.op == HighOp::kTopN && !n.with_ties);
-          auto slice = [&](size_t rows) {
-            rows -= std::min(rows, n.offset);
-            return bounded ? std::min(rows, n.limit) : rows;
-          };
+          const auto bounds = n.Bounds();
           if (in.upper_bound)
-            out.upper_bound = slice(*in.upper_bound);
-          else if (bounded)
-            out.upper_bound = n.limit;
-          if (in.rows) {
-            if (in.basis == Basis::kExact && !n.with_ties)
-              exact(slice(*in.rows));
-            else if (!n.with_ties) {
-              out.rows = slice(*in.rows);
+            out.upper_bound = bounds.Apply(*in.upper_bound);
+          else if (bounds.limit)
+            out.upper_bound = bounds.limit;
+          if (in.rows && !(n.TopN() && n.TopN()->with_ties)) {
+            if (in.basis == Basis::kExact)
+              exact(bounds.Apply(*in.rows));
+            else {
+              out.rows = bounds.Apply(*in.rows);
               out.basis = Basis::kDerived;
             }
           }
@@ -1851,14 +1854,14 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
 
     if (n.op == HighOp::kTopN) {
       const auto reduce = target.Reduction();
-      if (!reduce || n.with_ties || n.OrderKeys().empty() ||
-          reduce->spec->ordered || reduce->spec->having || target.has_limit ||
+      if (!reduce || n.TopN()->with_ties || n.OrderKeys().empty() ||
+          reduce->spec->ordered || reduce->spec->having ||
           reduce->spec->groups.empty() || !reduce->finalizers.empty() ||
           reduce->spec->groups.size() + reduce->spec->outputs.size() !=
               target.schema.ColumnCount())
         continue;
       auto hint = std::make_shared<HighTopKHint>();
-      hint->keep_count = SaturatingAdd(n.limit, n.offset);
+      hint->keep_count = SaturatingAdd(n.TopN()->limit, n.TopN()->offset);
       for (const auto& key : n.OrderKeys()) {
         const auto slot = trace(key.column_slot);
         if (!slot) break;
@@ -1950,12 +1953,11 @@ Status HighProgram::BindOperands(LambOp& n) {
   const auto& input = n.inputs.empty() || n.op == HighOp::kSet
                           ? n.schema
                           : nodes_[n.inputs[0].producer].schema;
-  if (auto* order = n.Ordering())
-    for (auto* terms : {&order->keys, &order->suffix})
-      for (auto& term : *terms)
-        if (!term.column_slot)
-          term.column_slot =
-              high_detail::ResolveColumnExprOffset(input, term.expression);
+  n.VisitOrderKeys([&](HighOrderKey& term) {
+    if (!term.column_slot)
+      term.column_slot =
+          high_detail::ResolveColumnExprOffset(input, term.expression);
+  });
   if (HasJoinKeys(n)) {
     for (size_t i = 0; i < 2; ++i) {
       auto& edge = n.inputs[i];

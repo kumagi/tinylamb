@@ -1193,9 +1193,7 @@ void VisitOperands(LambOp& n, F visit) {
     for (const auto* list : {&spec->outputs, &spec->groups})
       for (const auto& column : *list) visit(column.expression);
   }
-  if (auto* order = n.Ordering())
-    for (auto* list : {&order->keys, &order->suffix})
-      for (auto& key : *list) visit(key.expression);
+  n.VisitOrderKeys([&](HighOrderKey& key) { visit(key.expression); });
   if (const auto* window = n.Window())
     for (const auto& output : window->spec->outputs) visit(output.expression);
   if (const auto* distinct = n.Distinct())
@@ -1912,9 +1910,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   }
   if (kind == HighOp::kSlice) {
     RETURN_IF_FAIL(lower.Input(out, output_slots));
-    const bool has_limit = ins.has_limit;
-    out->operators.push_back(
-        MakeState<LimitOp>(graph, ins.limit, ins.offset, has_limit));
+    const auto slice = ins.Bounds();
+    out->operators.push_back(MakeState<LimitOp>(
+        graph, slice.limit.value_or(0), slice.offset, slice.limit.has_value()));
     out->scan_origin.reset();
     return Status::kSuccess;
   }
@@ -1929,8 +1927,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     RETURN_IF_FAIL(lower.Input(out, output_slots));
     ASSIGN_OR_RETURN(vector<KeySpec>, keys,
                      ToSortKeySpecs(ins.OrderKeys(), output_slots));
-    auto sink = MakeState<OocSortSink>(graph, std::move(keys), out->schema,
-                                       nullopt, ins.offset, ins.label);
+    auto sink =
+        MakeState<OocSortSink>(graph, std::move(keys), out->schema, nullopt,
+                               ins.Ordering()->offset, ins.label);
     return HighLowering::BreakWithSink(graph, out, std::move(sink), ins.label,
                                        out->schema, false, ins.Completion(id));
   }
@@ -1938,10 +1937,11 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     RETURN_IF_FAIL(lower.Input(out, output_slots));
     ASSIGN_OR_RETURN(vector<KeySpec>, keys,
                      ToSortKeySpecs(ins.OrderKeys(), output_slots));
-    const char* label = ins.with_ties ? "TopNWithTies" : "TopN";
+    const auto& top = *ins.TopN();
+    const char* label = top.with_ties ? "TopNWithTies" : "TopN";
     auto sink =
-        MakeState<OocSortSink>(graph, std::move(keys), out->schema, ins.limit,
-                               ins.offset, label, ins.with_ties);
+        MakeState<OocSortSink>(graph, std::move(keys), out->schema, top.limit,
+                               top.offset, label, top.with_ties);
     return HighLowering::BreakWithSink(graph, out, std::move(sink), label,
                                        out->schema, false, ins.Completion(id));
   }
@@ -2569,11 +2569,12 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   }
   if (kind == HighOp::kMinMaxIndex) {
     RETURN_IF_FAIL(lower.Input(out));
-    return ReturnSource(out,
-                        MakeState<MinMaxIndexSource>(
-                            graph, std::move(out->source),
-                            std::move(out->operators), ins.schema, ins.offset),
-                        ins.schema);
+    return ReturnSource(
+        out,
+        MakeState<MinMaxIndexSource>(
+            graph, std::move(out->source), std::move(out->operators),
+            ins.schema, std::get<LambMinMax>(ins.attrs).value_slot),
+        ins.schema);
   }
   if (kind == HighOp::kBitmapScan) {
     if (ContainsParameterSlot(ins.Scan()->where)) {
@@ -3065,10 +3066,8 @@ std::unique_ptr<LambOp> LambExecutionFrame::Instantiate(
     bind_list(local->outputs);
     window->spec = std::move(local);
   }
-  if (auto* order = node.Ordering()) {
-    bind_list(order->keys);
-    bind_list(order->suffix);
-  }
+  node.VisitOrderKeys(
+      [&](HighOrderKey& key) { key.expression = bind(key.expression); });
   if (auto* distinct = node.Distinct())
     if (auto* list = std::get_if<LambDistinct::Expressions>(&distinct->keys))
       for (auto& reader : *list) reader = bind(reader);
