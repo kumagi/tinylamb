@@ -126,6 +126,34 @@ TEST_F(LateMaterializationQueryTest,
   ASSERT_SUCCESS(context.txn_.PreCommit());
 }
 
+TEST_F(LateMaterializationQueryTest,
+       DerivedAliasKeepsItsOwnFilterWithSharedIndex) {
+  auto setup = database_->BeginContext();
+  RunSql(setup, *database_, "CREATE TABLE facts (k INT64);");
+  RunSql(setup, *database_, "CREATE TABLE dim (k INT64, g INT64);");
+  RunSql(setup, *database_,
+         "INSERT INTO facts SELECT MOD(x, 4) FROM UNNEST(GENERATE_ARRAY(0,63)) "
+         "AS x;");
+  RunSql(setup, *database_, "INSERT INTO dim VALUES (0,1),(1,1),(2,1),(3,1);");
+  ASSERT_SUCCESS(database_->CreateIndex(
+      setup, "dim", IndexSchema("dim_g", {1}, {}, IndexMode::kNonUnique)));
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+  auto stats = database_->BeginContext();
+  ASSERT_SUCCESS(database_->RefreshStatistics(stats, "facts"));
+  ASSERT_SUCCESS(database_->RefreshStatistics(stats, "dim"));
+  ASSERT_SUCCESS(stats.txn_.PreCommit());
+  auto ctx = database_->BeginContext();
+
+  const auto rows =
+      RunSql(ctx, *database_,
+             "SELECT a.k, c.k FROM facts a LEFT JOIN dim b ON a.k=b.k "
+             "JOIN (SELECT * FROM dim WHERE k=2) c ON b.g=c.g");
+
+  ASSERT_EQ(rows.size(), 64U);
+  for (const auto& row : rows) EXPECT_EQ(row[1], Value(2));
+  ASSERT_SUCCESS(ctx.txn_.PreCommit());
+}
+
 TEST_F(LateMaterializationQueryTest, OuterJoinFallsBackAndNullKeysNeverMatch) {
   TransactionContext setup = database_->BeginContext();
   RunSql(setup, *database_, "CREATE TABLE lm_left (k INT64, v INT64);");

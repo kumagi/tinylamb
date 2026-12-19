@@ -23,12 +23,15 @@
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/rewrite.hpp"
 #include "index/index_schema.hpp"
 #include "plan/cascades.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/implementation_rules.hpp"
 #include "plan/optimizer.hpp"
 #include "plan/query_data.hpp"
+#include "plan/relation_rename_plan.hpp"
+#include "plan/selection_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "table/table.hpp"
 #include "type/column.hpp"
@@ -188,6 +191,54 @@ TEST_F(LateMaterializationPlanTest,
   EXPECT_EQ(late->RightProjection().size(), 7U);
   EXPECT_NE(plan->ToString().find("payload=late"), std::string::npos);
   EXPECT_FALSE(plan->ContainsParameterSlots());
+}
+
+TEST_F(LateMaterializationPlanTest, DerivedScanCannotBorrowAnotherAliasIndex) {
+  cascades::Memo memo;
+  const auto root = memo.Build({"LMPLeft", "derived"});
+  auto logical = memo.NewJoin(memo.EnsureGroup({"LMPLeft"}),
+                              memo.EnsureGroup({"derived"}));
+  logical.predicate = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("LMPLeft", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("derived", "k")));
+  auto filtered = std::make_shared<SelectionPlan>(
+      std::make_shared<FullScanPlan>(*right_table_, *right_stats_),
+      BinaryExpressionExp(ColumnValueExp(ColumnName("LMPRight", "a")),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value(10))),
+      *right_stats_);
+  const std::vector<cascades::BestPlan> children{
+      {.plan = std::make_shared<FullScanPlan>(*left_table_, *left_stats_),
+       .estimated_rows = 40.0},
+      {.plan = std::make_shared<RelationRenamePlan>(filtered, "derived",
+                                                    "LMPRight"),
+       .estimated_rows = 1.0}};
+  cascades::RuleContext context;
+  context.transaction = context_.get();
+  context.tables = {{"LMPLeft", left_table_}, {"other_alias", right_table_}};
+  context.statistics = {{"LMPLeft", left_stats_},
+                        {"other_alias", right_stats_}};
+
+  const auto input =
+      children[0].plan->GetSchema() + children[1].plan->GetSchema();
+  const ScopedActiveRewriteSchema active(&input);
+  ASSERT_EQ(children[1].plan->ScanSource(), right_table_.get());
+  auto direct = children;
+  direct[1].plan = std::make_shared<RelationRenamePlan>(
+      std::make_shared<FullScanPlan>(*right_table_, *right_stats_), "derived",
+      "LMPRight");
+  for (const auto& rule : DefaultImplementationRules().Rules()) {
+    if (rule.Name() != "late_materialization_join" &&
+        rule.Name() != "index_join")
+      continue;
+    auto positive = context;
+    positive.tables["derived"] = right_table_;
+    positive.statistics["derived"] = right_stats_;
+    EXPECT_FALSE(rule.Apply(memo, root, logical, direct, {}, positive).empty())
+        << rule.Name();
+    EXPECT_TRUE(rule.Apply(memo, root, logical, children, {}, context).empty())
+        << rule.Name();
+  }
 }
 
 TEST_F(LateMaterializationPlanTest, RuleRejectsRowPositionOuterAndArrayShapes) {

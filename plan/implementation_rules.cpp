@@ -1798,32 +1798,20 @@ EquiSplit SplitEquiJoin(const Expr& pred, const Schema& lsc, const Schema& rsc,
   return out;
 }
 
-std::pair<std::string, const TS*> ResolveRightScanStats(
-    const RC& ctx, const Table* rtbl, const Plan& right_plan,
-    std::string_view hint = {}) {
-  if (rtbl == nullptr) {
+std::pair<std::string, const TS*> ResolveRightScanStats(const RC& ctx,
+                                                        const Table* rtbl,
+                                                        const c::Group& group) {
+  // Both index join alternatives bypass the right plan. An opaque derived
+  // relation can expose the same ScanSource as another alias while still
+  // owning filters or projections that are absent from the outer memo.
+  if (!rtbl || group.relations.size() != 1) return {{}, nullptr};
+  const auto& rel = group.relations.front();
+  auto table = ctx.tables.find(rel);
+  auto stats = ctx.statistics.find(rel);
+  if (table == ctx.tables.end() || table->second.get() != rtbl ||
+      stats == ctx.statistics.end())
     return {{}, nullptr};
-  }
-  const Schema& rsc = right_plan->GetSchema();
-  std::string q{hint};
-  if (q.empty()) {
-    if (const auto* ren =
-            dynamic_cast<const RelationRenamePlan*>(right_plan.get())) {
-      q = ren->RelationName();
-    } else if (rsc.ColumnCount() > 0) {
-      q = rsc.GetColumn(0).Name().schema;
-    }
-  }
-  const auto qit = q.empty() ? ctx.tables.end() : ctx.tables.find(q);
-  std::string rel = (qit != ctx.tables.end() && qit->second.get() == rtbl)
-                        ? std::move(q)
-                        : FindTableRelation(ctx, rtbl);
-  const auto sit =
-      rel.empty() ? ctx.statistics.end() : ctx.statistics.find(rel);
-  if (sit == ctx.statistics.end() || !sit->second) {
-    return {{}, nullptr};
-  }
-  return {std::move(rel), sit->second.get()};
+  return {rel, stats->second.get()};
 }
 
 void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
@@ -1833,7 +1821,7 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
                       std::optional<size_t> equi_rows, const RC& ctx,
                       Alts* out) {
   const Table* rtbl = right.plan->ScanSource();
-  auto [rrel, rst] = ResolveRightScanStats(ctx, rtbl, right.plan);
+  auto [rrel, rst] = ResolveRightScanStats(ctx, rtbl, memo.Get(rgrp));
   if (rst == nullptr) {
     return;
   }
@@ -2222,8 +2210,7 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
       })) {
     return {};
   }
-  auto [rrel, rst] =
-      ResolveRightScanStats(ctx, rtbl, right.plan, eqs.front().second.schema);
+  auto [rrel, rst] = ResolveRightScanStats(ctx, rtbl, memo.Get(rgrp));
   if (rst == nullptr) {
     return {};
   }
