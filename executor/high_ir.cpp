@@ -78,7 +78,7 @@ class BoundFragment final : public PlanBase {
   size_t EmitRowCount() const override { return stats_.Rows(); }
   bool ContainsParameterSlots() const override {
     return (child && child->ContainsParameterSlots()) ||
-           rg::any_of(code, &HighProgram::Node::ContainsParameterSlots);
+           rg::any_of(code, &LambOp::ContainsParameterSlots);
   }
   void Dump(std::ostream& o, int indent) const override {
     o << Indent(indent) << ToString() << '\n';
@@ -193,7 +193,7 @@ class BoundFragment final : public PlanBase {
       if (code.front().op == HighOp::kPublishedInput)
         return plan_detail::MakeSchemaStats(GetSchema(),
                                             code.front().input_rows);
-      const auto& scan = code.front().scan;
+      const auto& scan = code.front().Scan();
       return plan_detail::MakeSchemaStats(
           GetSchema(),
           scan && scan->vector_search ? scan->vector_search->top_k : 1);
@@ -275,7 +275,7 @@ const Index* ZigZagIndexOf(const Plan& plan) {
   }
 }
 
-void BindHighProperties(const PlanBase& plan, HighProgram::Node& ins) {
+void BindHighProperties(const PlanBase& plan, LambOp& ins) {
   if (ins.op == HighOp::kWindow) {
     const auto& win = static_cast<const WindowPlan&>(plan);
     ins.spill_capable = win.SpillCapable();
@@ -323,7 +323,7 @@ void BindHighProperties(const PlanBase& plan, HighProgram::Node& ins) {
     info->comparison = join.Operation();
     info->left_index = ZigZagIndexOf(join.Left());
     info->index = ZigZagIndexOf(join.Right());
-    ins.join = std::move(info);
+    ins.attrs = std::move(info);
   }
 }
 
@@ -465,7 +465,7 @@ Plan BindHighTail(Plan input, HighProgram::Tail tail) {
   if (tail.empty()) return input;
   return std::make_shared<BoundFragment>(std::move(input), std::move(tail));
 }
-Plan BindHighLeaf(HighProgram::Node leaf) {
+Plan BindHighLeaf(LambOp leaf) {
   HighProgram::Tail code;
   code.push_back(std::move(leaf));
   return BindHighTail({}, std::move(code));
@@ -621,8 +621,7 @@ HighScan ImportScan(const PlanBase& p) {
 
 namespace {
 struct Importer {
-  using Node = HighProgram::Node;
-  std::vector<Node> nodes_;
+  std::vector<LambOp> nodes_;
   std::unordered_map<const PlanBase*, size_t> ids_;
   LambEditor::FilterInputs filters_;
   const HighBinder& binder;
@@ -639,13 +638,13 @@ struct Importer {
   HighProgram Build(const Plan& root, HighProgram::Tail tail,
                     LambBinding binding) {
     if (root) Append(Add(root), std::move(tail));
-    if (rg::any_of(nodes_, [](const Node& n) {
+    if (rg::any_of(nodes_, [](const LambOp& n) {
           return n.op == HighOp::kDistinct || n.op == HighOp::kWindow;
         })) {
       for (const auto& [source, id] : ids_) {
         auto& n = nodes_[id];
-        if (n.inputs.empty() && n.scan &&
-            (n.scan->reports_order || n.scan->index))
+        if (n.inputs.empty() && n.Scan() &&
+            (n.Scan()->reports_order || n.Scan()->index))
           n.provided_order = ImportOrder(*source);
       }
     }
@@ -685,7 +684,7 @@ size_t Importer::Add(const Plan& binding) {
       return append(child, std::move(expansion));
     }
   }
-  Node node;
+  LambOp node;
   node.resource_id = p->ResourceId();
   node.op = ImportOp(p->NodeKind());
   node.schema = p->GetSchema();
@@ -713,11 +712,11 @@ size_t Importer::Add(const Plan& binding) {
     case Kind::kSkipScanDistinct:
     case Kind::kBitmapScan:
     case Kind::kMultiIndexCoveringScan:
-      node.scan = std::make_shared<HighScan>(ImportScan(*p));
+      node.attrs = std::make_shared<HighScan>(ImportScan(*p));
       node.label = p->ToString();
       break;
     case Kind::kValues:
-      node.rows = static_cast<const ValuesPlan*>(p)->SharedRows();
+      node.attrs = static_cast<const ValuesPlan*>(p)->SharedRows();
       [[fallthrough]];
     case Kind::kDummyScan:
     case Kind::kEmpty:
@@ -751,7 +750,7 @@ size_t Importer::Add(const Plan& binding) {
       auto source = std::make_shared<HighSource>();
       source->name = ins.PhysicalName();
       source->alias = ins.RelationName();
-      node.source = std::move(source);
+      node.attrs = std::move(source);
       if (ins.IsSharedCte() && ins.GetSource())
         node.shared_cte = ins.GetSource()->ResourceId();
       node.label = ins.ToString();
@@ -806,7 +805,7 @@ size_t Importer::Add(const Plan& binding) {
       const auto& ins = *static_cast<const SamplePlan*>(p);
       auto source = std::make_shared<HighSource>();
       source->sample = ins.Spec();
-      node.source = std::move(source);
+      node.attrs = std::move(source);
       input(ins.Child());
       break;
     }
@@ -818,7 +817,7 @@ size_t Importer::Add(const Plan& binding) {
       source->section = ins.UnnestSection();
       source->left_outer = ins.LeftOuter();
       node.predicate = ins.UnnestExpr();
-      node.source = std::move(source);
+      node.attrs = std::move(source);
       input(ins.Child());
       break;
     }
@@ -840,7 +839,7 @@ size_t Importer::Add(const Plan& binding) {
       join->build_left = ins.BuildLeft();
       join->left_rows = ins.Left() ? ins.Left()->EmitRowCount() : 1;
       join->right_rows = ins.Right() ? ins.Right()->EmitRowCount() : 1;
-      node.join = std::move(join);
+      node.attrs = std::move(join);
       binary(ins);
       break;
     }
@@ -861,7 +860,7 @@ size_t Importer::Add(const Plan& binding) {
       node.predicate = ins.Predicate();
       auto join = std::make_shared<HighJoin>();
       join->comparison = ins.Comparison();
-      node.join = std::move(join);
+      node.attrs = std::move(join);
       binary(ins);
       break;
     }
@@ -885,7 +884,7 @@ size_t Importer::Add(const Plan& binding) {
       join->unique = ins.UniqueWinner();
       join->row_id = ins.RowId();
       join->projection = ins.RightProjection();
-      node.join = std::move(join);
+      node.attrs = std::move(join);
       node.label = ins.ToString();
       input(ins.Left());
       break;
@@ -899,7 +898,7 @@ size_t Importer::Add(const Plan& binding) {
       source->has_inner = apply.InnerChild() != nullptr;
       node.join_kind = apply.Kind();
       node.predicate = apply.Predicate();
-      node.source = std::move(source);
+      node.attrs = std::move(source);
       input(apply.Child());
       input(apply.InnerChild());
       break;
@@ -910,7 +909,7 @@ size_t Importer::Add(const Plan& binding) {
       source->query = cte.Body();
       source->name = cte.CteName();
       source->depth = cte.DepthSpec();
-      node.source = std::move(source);
+      node.attrs = std::move(source);
       input(cte.Child());
       input(cte.RecursiveChild());
       break;

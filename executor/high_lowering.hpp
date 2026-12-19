@@ -13,8 +13,7 @@ namespace tinylamb {
 struct LambExecutionFrame {
   std::function<Expression(const Expression&)> bind;
   // A null result borrows the immutable source instruction.
-  [[nodiscard]] std::unique_ptr<HighProgram::Node> Instantiate(
-      const HighProgram::Node&) const;
+  [[nodiscard]] std::unique_ptr<LambOp> Instantiate(const LambOp&) const;
 };
 
 class HighLowering {

@@ -674,14 +674,14 @@ Status ApplyOperatorChain(PipelineContext* ctx, std::span<const OpPtr> ops,
 StatusOr<Executor> PipelineGraph::ExecuteCommand(
     const HighCommand& request, TransactionContext& ctx,
     const CommandHandler& handler, PipelineContext::SubqueryExecuteFn* inputs) {
-  HighProgram::Node effect;
+  LambOp effect;
   effect.op = HighOp::kCommand;
-  effect.command = request;
+  effect.attrs = request;
   auto owner =
       std::make_shared<HighProgram>(HighProgram::Tail{std::move(effect)});
   const auto& program = *owner;
   RETURN_IF_FAIL(program.GetStatus());
-  const auto command = *program.Instructions().front().command;
+  const auto command = *program.Instructions().front().Command();
   if (inputs && inputs->bind) inputs->BindCommand(owner);
   // DDL and DML can take effect during preparation or the first pull.
   // Never retry a handler and never eagerly pull its write cursor.

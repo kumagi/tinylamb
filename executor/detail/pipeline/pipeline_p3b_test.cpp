@@ -1224,10 +1224,10 @@ TEST(PipelineP3bTest,
                    const Schema&,
                    HighRegionScope&) -> StatusOr<std::shared_ptr<HighProgram>> {
     ++binds;
-    HighProgram::Node values;
+    LambOp values;
     values.op = HighOp::kValues;
     values.schema = inner_schema;
-    values.rows = std::make_shared<const std::vector<Row>>(
+    values.attrs = std::make_shared<const std::vector<Row>>(
         std::vector<Row>{Row({Value(42)})});
     return std::make_shared<HighProgram>(HighProgram::Tail{std::move(values)});
   };

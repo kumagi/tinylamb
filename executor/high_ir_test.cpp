@@ -56,20 +56,50 @@ Plan Input(std::string_view name) {
                        Row({Value(), Value(2), Value(9)})});
 }
 
-const HighProgram::Node* FindInstruction(const HighProgram& high,
-                                         const PlanBase* plan) {
+const LambOp* FindInstruction(const HighProgram& high, const PlanBase* plan) {
   for (const auto& n : high.Instructions())
     if (n.resource_id == plan->ResourceId()) return &n;
   return nullptr;
 }
 
+TEST(HighProgramTest, RejectsMismatchedOperationAttributesBeforeBinding) {
+  const auto high = ImportHigh(Input("t"));
+  ASSERT_SUCCESS(high.GetStatus());
+  auto leaf = high.Instructions().front();
+  ASSERT_TRUE(leaf.Values());
+  const auto values = leaf.attrs;
+
+  leaf.op = HighOp::kDummyScan;
+  EXPECT_FALSE(HighProgram({leaf}).Valid());
+  leaf.attrs = std::monostate{};
+  EXPECT_TRUE(HighProgram({leaf}).Valid());
+  leaf.op = HighOp::kValues;
+  leaf.attrs = std::make_shared<HighSource>();
+  EXPECT_FALSE(HighProgram({leaf}).Valid());
+  leaf.attrs = values;
+  ASSERT_SUCCESS(HighProgram({leaf}).GetStatus());
+
+  LambOp map;
+  map.op = HighOp::kMap;
+  map.inputs.push_back({.producer = 0, .required = {}, .last_use = {}});
+  map.schema = leaf.schema;
+  map.attrs =
+      LambStage{HighRows{0}, LambFilterStage{0, BinaryOperation::kEquals}};
+  EXPECT_FALSE(HighProgram({leaf, map}).Valid());
+  map.attrs = HighCommand{StatementType::kDelete};
+  EXPECT_FALSE(HighProgram({leaf, map}).Valid());
+  EXPECT_FALSE(map.Stage());
+  EXPECT_FALSE(map.Values());
+  EXPECT_TRUE(map.Command());
+}
+
 TEST(HighProgramTest, ExecutionFrameBorrowsSlotFreeInstructions) {
-  HighProgram::Node node;
+  LambOp node;
   node.op = HighOp::kMap;
   node.columns.emplace_back("k", ColumnValueExp("t.k"));
   auto scan = std::make_shared<HighScan>();
   scan->where = ConstantValueExp(Value(true));
-  node.scan = scan;
+  node.attrs = scan;
   size_t calls = 0;
   const auto slot = std::make_shared<ParameterSlot>(0, Value(5));
   LambExecutionFrame frame{[&](const Expression& e) -> Expression {
@@ -82,14 +112,14 @@ TEST(HighProgramTest, ExecutionFrameBorrowsSlotFreeInstructions) {
   scan->where = slot;
   auto bound = frame.Instantiate(node);
   ASSERT_TRUE(bound);
-  EXPECT_EQ(bound->scan->where->AsConstantValue().GetValue(), Value(7));
+  EXPECT_EQ(bound->Scan()->where->AsConstantValue().GetValue(), Value(7));
   EXPECT_EQ(scan->where, slot);
   EXPECT_FALSE(bound->ContainsParameterSlots());
-  node.scan.reset();
+  node.attrs = std::monostate{};
   node.op = HighOp::kReduce;
   auto reduction = std::make_shared<LambReduction>();
   reduction->final_filter = slot;
-  node.stage = LambStage{HighRows{0}, reduction};
+  node.attrs = LambStage{HighRows{0}, reduction};
   bound = frame.Instantiate(node);
   ASSERT_TRUE(bound);
   EXPECT_EQ(bound->Reduction()->final_filter->AsConstantValue().GetValue(),
@@ -299,12 +329,12 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   ASSERT_SUCCESS(VerifyLamb(broken, retained->program.Output()));
   auto invalid = std::make_shared<LambProjectionStage>(*stage);
   invalid->items.back().output = 0;
-  ASSERT_TRUE(broken.back().stage);
-  broken.back().stage->attrs = LambStage::Project{};
+  ASSERT_TRUE(broken.back().Stage());
+  broken.back().Stage()->attrs = LambStage::Project{};
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
-  broken.back().stage->attrs = LambFilterStage{0, BinaryOperation::kEquals};
+  broken.back().Stage()->attrs = LambFilterStage{0, BinaryOperation::kEquals};
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
-  broken.back().stage->attrs = invalid;
+  broken.back().Stage()->attrs = invalid;
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
   plan.reset();
   retained.reset();
@@ -454,7 +484,7 @@ TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
   edge.required[0] = edge.last_use[0] = broken[edge.producer].live[0] = 1;
   ASSERT_SUCCESS(VerifyLamb(broken, retained->program.Output()));
-  std::get<LambFilterStage>(broken.back().stage->attrs).column = 1;
+  std::get<LambFilterStage>(broken.back().Stage()->attrs).column = 1;
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
   ASSERT_FALSE(graph.stages.empty());
   ASSERT_FALSE(graph.stages.back().operators.empty());
@@ -507,10 +537,10 @@ TEST(HighProgramTest, PublishedInputRequiresSealAndReplaysIndependentCursors) {
   batch.Append(Row({Value(42)}));
   state->chunks.push_back(std::move(batch));
   state->total_rows = 1;
-  HighProgram::Node leaf;
+  LambOp leaf;
   leaf.op = HighOp::kPublishedInput;
   leaf.schema = state->schema;
-  leaf.published = state;
+  leaf.attrs = state;
   leaf.input_rows = state->total_rows;
   auto plan = BindHighLeaf(std::move(leaf));
 
@@ -538,7 +568,7 @@ TEST(HighProgramTest, PublishedInputRequiresSealAndReplaysIndependentCursors) {
   auto empty = std::make_shared<OocSharedCteState>(state->schema);
   empty->published.store(true, std::memory_order_release);
   auto zero = code[0];
-  zero.published = empty;
+  zero.attrs = empty;
   zero.input_rows = 0;
   const auto known_empty = ImportHigh(BindHighLeaf(std::move(zero)));
   ASSERT_SUCCESS(known_empty.GetStatus());
@@ -1127,7 +1157,7 @@ TEST(HighProgramTest, SetInputsShareOneNumberingAndColumnLifetime) {
   const auto high = [] {
     auto input = Input("t");
     auto branch = [&](const char* column) {
-      HighProgram::Node project;
+      LambOp project;
       project.op = HighOp::kMap;
       project.columns.emplace_back("v", ColumnValueExp(column));
       project.schema = Schema("", {Column("v", ValueType::kInt64)});
@@ -1152,7 +1182,7 @@ TEST(HighProgramTest, SetInputsShareOneNumberingAndColumnLifetime) {
 }
 
 TEST(HighProgramTest, RejectsInconsistentSetInputWidthBeforeLowering) {
-  HighProgram::Node node;
+  LambOp node;
   node.op = HighOp::kSet;
   node.schema = Schema("", {Column("v", ValueType::kInt64)});
 
@@ -1175,7 +1205,7 @@ TEST(HighProgramTest, IndependentCallsReuseOneCteProducerPerExecution) {
   scope.bind = [&](TransactionContext&, const SelectStatement&, HighRegion&,
                    const Schema&,
                    HighRegionScope&) -> StatusOr<std::shared_ptr<HighProgram>> {
-    HighProgram::Node select;
+    LambOp select;
     select.op = HighOp::kFilter;
     select.schema = alias->GetSchema();
     select.predicate =
@@ -1183,7 +1213,7 @@ TEST(HighProgramTest, IndependentCallsReuseOneCteProducerPerExecution) {
                             ConstantValueExp(Value(0)));
     return std::make_shared<HighProgram>(ImportHigh(alias, {select}));
   };
-  HighProgram::Node first, second;
+  LambOp first, second;
   first.op = second.op = HighOp::kMap;
   first.schema = second.schema = Schema("", {Column("v", ValueType::kInt64)});
   first.columns.emplace_back(
@@ -1201,14 +1231,14 @@ TEST(HighProgramTest, IndependentCallsReuseOneCteProducerPerExecution) {
   std::vector<size_t> selections;
   for (size_t i = 0; i < code.size(); ++i) {
     if (!code[i].FilterStage()) continue;
-    EXPECT_EQ(code[i].stage->domain, code[i].inputs.front().Rows());
+    EXPECT_EQ(code[i].Stage()->domain, code[i].inputs.front().Rows());
     selections.push_back(i);
   }
   ASSERT_EQ(selections.size(), 2U);
   // Both CTE consumers produce a single row of the same schema. Each
   // selection must still refer to the input of its own region.
-  broken[selections.back()].stage->domain =
-      code[selections.front()].stage->domain;
+  broken[selections.back()].Stage()->domain =
+      code[selections.front()].Stage()->domain;
   EXPECT_FALSE(VerifyLamb(broken, query.program.Output()).ok());
 
   PipelineGraph graph;
@@ -1242,7 +1272,7 @@ TEST(HighProgramTest, IndependentRegionKeepsItsOwnWorkerRequest) {
                         Database::Create("independent_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });
   auto ctx = db->BeginReadOnlyContext();
-  HighProgram::Node caller;
+  LambOp caller;
   caller.op = HighOp::kMap;
   caller.schema = Schema("", {Column("v", ValueType::kInt64)});
   caller.columns.emplace_back(
@@ -1295,7 +1325,7 @@ TEST(HighProgramTest, CorrelatedRegionRetainsOnlyCapturedColumnsAfterBinding) {
   auto ctx = db->BeginReadOnlyContext();
   size_t binds = 0;
   auto query = [&] {
-    HighProgram::Node caller;
+    LambOp caller;
     caller.op = HighOp::kMap;
     caller.schema = Schema("", {Column("v", ValueType::kInt64)});
     caller.columns.emplace_back(
@@ -1390,17 +1420,17 @@ TEST(HighProgramTest,
                    HighRegion& call, const Schema&,
                    HighRegionScope&) -> StatusOr<std::shared_ptr<HighProgram>> {
     ++binds;
-    HighProgram::Node input;
+    LambOp input;
     input.schema = schema;
     if (call.kind == HighRegion::Kind::kAnchor) {
       input.op = HighOp::kValues;
-      input.rows = std::make_shared<const std::vector<Row>>(
+      input.attrs = std::make_shared<const std::vector<Row>>(
           std::vector<Row>{Row({Value(1)})});
       return std::make_shared<HighProgram>(HighProgram::Tail{input});
     }
     input.op = HighOp::kDelta;
     input.label = call.work_table;
-    HighProgram::Node sort;
+    LambOp sort;
     sort.op = HighOp::kOrder;
     sort.schema = schema;
     sort.order.push_back({ColumnValueExp("r.n"), true, true, Collation::kNone});
@@ -1517,7 +1547,7 @@ TEST(HighProgramTest, CardinalityInvalidatesAfterEditAndRebindsAggregate) {
   HighProgram::Tail nodes(4);
   nodes[0] = original.Instructions()[0];
   nodes[1] = nodes[0];
-  nodes[1].rows = std::make_shared<const std::vector<Row>>();
+  nodes[1].attrs = std::make_shared<const std::vector<Row>>();
   nodes[2].op = HighOp::kSlice;
   nodes[2].schema = nodes[0].schema;
   nodes[2].offset = 1;
@@ -1709,13 +1739,13 @@ TEST(HighProgramTest, RelationAndAggregateStateResultsAreNotInterchangeable) {
   auto& reduce = code.back();
   ASSERT_TRUE(reduce.Reduction());
   ASSERT_EQ(reduce.Reduction()->transitions.size(), 1U);
-  auto saved = reduce.stage;
-  reduce.stage.reset();
+  auto saved = reduce.attrs;
+  reduce.attrs = std::monostate{};
   EXPECT_FALSE(VerifyLamb(code, output).ok());
-  reduce.stage = saved;
-  reduce.stage->domain = HighRows{output.producer};
+  reduce.attrs = saved;
+  reduce.Stage()->domain = HighRows{output.producer};
   EXPECT_FALSE(VerifyLamb(code, output).ok());
-  reduce.stage = saved;
+  reduce.attrs = saved;
   ASSERT_SUCCESS(VerifyLamb(code, output));
 
   EXPECT_EQ(reduce.ResultType(0), LambType::kRelation);
@@ -1732,7 +1762,7 @@ TEST(HighProgramTest, RelationAndAggregateStateResultsAreNotInterchangeable) {
   EXPECT_FALSE(VerifyLamb(code, output).ok());
   output.result = 0;
   auto altered = std::make_shared<LambReduction>(*reduce.Reduction());
-  reduce.stage->attrs = altered;
+  reduce.Stage()->attrs = altered;
   altered->transitions.front().state.result = 0;
   EXPECT_FALSE(VerifyLamb(code, output).ok());
   altered->transitions.front().state.result = 1;
@@ -1963,7 +1993,7 @@ TEST(HighProgramTest, VerifyLambReadsBoundStatesWithoutRepair) {
   ASSERT_SUCCESS(VerifyLamb(view, high.Output()));
 
   auto altered = std::make_shared<LambReduction>(*code.back().Reduction());
-  code.back().stage->attrs = altered;
+  code.back().Stage()->attrs = altered;
   altered->transitions.front().state.producer = 0;
   auto status = VerifyLamb(code, high.Output());
 
@@ -1974,7 +2004,7 @@ TEST(HighProgramTest, VerifyLambReadsBoundStatesWithoutRepair) {
 }
 
 TEST(HighProgramTest, VerifyLambRejectsScopeEscapesAndStaleBindings) {
-  HighProgram::Node order;
+  LambOp order;
   order.op = HighOp::kOrder;
   order.schema = Input("t")->GetSchema();
   order.order.push_back({ColumnValueExp("t.k"), true, true, Collation::kNone});
@@ -2017,11 +2047,11 @@ TEST(HighProgramTest, VerifyLambRejectsScopeEscapesAndStaleBindings) {
 
 TEST(HighProgramTest, VerifierReportsInstructionAndChecksStateOperands) {
   const auto input = Input("t");
-  HighProgram::Node order;
+  LambOp order;
   order.op = HighOp::kTopN;
   order.schema = input->GetSchema();
   order.order.push_back({{}, true, std::nullopt, Collation::kNone, 3});
-  HighProgram::Node window;
+  LambOp window;
   window.op = HighOp::kWindow;
   window.schema =
       input->GetSchema() + Schema("out", {Column("r", ValueType::kInt64)});
@@ -2074,7 +2104,7 @@ TEST(HighProgramTest, RejectsUnpublishedDeferredInputBeforeOpeningStages) {
 }
 
 TEST(HighProgramTest, RejectsCyclicDataFlowBeforeSlotAnalysis) {
-  HighProgram::Node node;
+  LambOp node;
   node.op = HighOp::kMap;
   node.inputs.push_back({0, {}, {}});
 
@@ -2123,10 +2153,10 @@ TEST(HighProgramTest, InvalidCommandNeverReachesTheRuntime) {
   size_t calls = 0;
   const HighCommand replay{StatementType::kCreateTable,
                            HighCommand::Mode::kReplay};
-  HighProgram::Node effect;
+  LambOp effect;
   effect.op = HighOp::kCommand;
-  effect.command = HighCommand{StatementType::kDelete};
-  HighProgram::Node rows;
+  effect.attrs = HighCommand{StatementType::kDelete};
+  LambOp rows;
   rows.op = HighOp::kDummyScan;
 
   auto result = PipelineGraph::ExecuteCommand(
@@ -2507,7 +2537,7 @@ TEST(HighProgramTest, OrderSurvivesProjectionOnlyThroughTheFirstMissingKey) {
 }
 
 TEST(HighProgramTest, InvalidAccessOrderIsRejectedBeforePropagation) {
-  HighProgram::Node leaf;
+  LambOp leaf;
   leaf.op = HighOp::kEmpty;
   leaf.schema = Input("t")->GetSchema();
   leaf.provided_order.push_back(
@@ -2520,12 +2550,12 @@ TEST(HighProgramTest, InvalidAccessOrderIsRejectedBeforePropagation) {
 
 TEST(HighProgramTest, RebindingInvalidatesAdjacentDistinctProof) {
   auto source = Input("t");
-  HighProgram::Node order;
+  LambOp order;
   order.op = HighOp::kOrder;
   order.schema = source->GetSchema();
   for (size_t i = 0; i < 3; ++i)
     order.order.push_back({{}, true, false, Collation::kBinary, i});
-  HighProgram::Node distinct;
+  LambOp distinct;
   distinct.op = HighOp::kDistinct;
   distinct.schema = order.schema;
   auto ordered = ImportHigh(source, {order, distinct});
@@ -3013,7 +3043,7 @@ TEST(HighProgramTest, UnusedCheckedExpressionStillRaisesError) {
 }
 
 TEST(HighProgramTest, RejectsUnboundScan) {
-  HighProgram::Node scan;
+  LambOp scan;
   scan.op = HighOp::kScan;
 
   HighProgram program({scan});

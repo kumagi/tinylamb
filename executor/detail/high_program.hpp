@@ -255,6 +255,151 @@ struct LambCardinality {
 // Region bodies and standalone imports may be replayed with different slots.
 enum class LambBinding { kReusable, kStatement };
 class LambEditor;
+// Exactly one operation payload. A scan, a command and a bound stage
+// cannot coexist on an instruction, including in a copied execution frame.
+using LambAttrs =
+    std::variant<std::monostate, HighCommand, std::shared_ptr<const HighScan>,
+                 std::shared_ptr<const HighJoin>,
+                 std::shared_ptr<const HighSource>,
+                 std::shared_ptr<const OocSharedCteState>,
+                 std::shared_ptr<const std::vector<Row>>, LambStage>;
+
+struct LambOp {
+  std::vector<HighRegion> regions;
+  std::shared_ptr<const RecursiveTerms> recursion;
+  // A delta reads the previous iteration, never the current output.
+  std::optional<size_t> feedback;
+
+  HighOp op{HighOp::kInvalid};
+  LambAttrs attrs;
+  Schema schema;
+  uint64_t resource_id{}, shared_cte{};
+  bool case_insensitive{}, partition_ordered{}, spill_capable{};
+  size_t budget{};
+  // Group domain before selective filters and rows entering the reduction.
+  // Used only for sizing, never to exclude keys or rows.
+  size_t group_domain{}, input_rows{};
+  // Zero in these legacy planner counters means unknown. Only the
+  // cardinality analysis may turn it into a proof of emptiness.
+  size_t planned_rows{}, access_rows{};
+  LambOrigin origin{};
+  bool reduced_filter{};
+  std::optional<HighRankingLimit> ranking_limit;
+  std::shared_ptr<const HighTopKHint> topk_hint;
+  std::shared_ptr<const CosineRangeFilter> vector_range;
+  size_t working_set_bytes{};
+  std::string explain;
+  std::vector<NamedExpression> columns, groups;
+  std::vector<HighOrderKey> order, suffix;
+  std::vector<LambOrderKey> provided_order;
+  bool derived_unique{};
+  Expression predicate;
+  std::vector<Expression> readers;
+  std::vector<ColumnName> left_keys, right_keys;
+  JoinKind join_kind{JoinKind::kInner};
+  std::vector<slot_t> key_slots;
+  size_t limit{}, offset{};
+  bool has_limit{}, ordered{}, stream_aggregate{};
+  bool with_ties{}, predicate_enforced{};
+  SetOperationKind set_operation{SetOperationKind::kUnionAll};
+  std::string label;
+  std::vector<HighInput> inputs;
+  std::vector<uint8_t> live;
+  // Total ordinal mapping when the node only renames/reorders input values.
+  std::vector<size_t> projection;
+  std::optional<HighRepeat> repeat{};
+
+  [[nodiscard]] const HighCommand* Command() const {
+    return std::get_if<HighCommand>(&attrs);
+  }
+  [[nodiscard]] const LambStage* Stage() const {
+    return std::get_if<LambStage>(&attrs);
+  }
+  [[nodiscard]] LambStage* Stage() { return std::get_if<LambStage>(&attrs); }
+  [[nodiscard]] const auto& Scan() const { return Get<HighScan>(); }
+  [[nodiscard]] const auto& Join() const { return Get<HighJoin>(); }
+  [[nodiscard]] const auto& Source() const { return Get<HighSource>(); }
+  [[nodiscard]] const auto& Published() const {
+    return Get<OocSharedCteState>();
+  }
+  [[nodiscard]] const auto& Values() const { return Get<std::vector<Row>>(); }
+
+  [[nodiscard]] LambStage::Reduce Reduction() const {
+    if (auto* stage = Stage()) {
+      if (auto* attr = std::get_if<LambStage::Reduce>(&stage->attrs))
+        return *attr;
+    }
+    return {};
+  }
+  [[nodiscard]] bool ContainsParameterSlots() const;
+  // A sealed relation is distinct from a mutable hash or aggregate state.
+  [[nodiscard]] bool HasReadyInput() const;
+  [[nodiscard]] bool HasHashBuild() const;
+
+  [[nodiscard]] std::optional<LambFilterStage> FilterStage() const {
+    if (auto* stage = Stage()) {
+      if (auto* attr = std::get_if<LambFilterStage>(&stage->attrs))
+        return *attr;
+    }
+    return std::nullopt;
+  }
+  [[nodiscard]] LambStage::Project ProjectionStage() const {
+    if (auto* stage = Stage()) {
+      if (auto* attr = std::get_if<LambStage::Project>(&stage->attrs))
+        return *attr;
+    }
+    return {};
+  }
+
+  // One completion covers all updates, including a key-only reduction.
+  [[nodiscard]] std::optional<size_t> CompletionIndex() const {
+    if (HasHashBuild()) return LambHashBuild{0}.Done().result;
+    if (op == HighOp::kReduce) {
+      if (auto r = Reduction(); r && r->bindings)
+        return r->bindings->updates.size() + 1;
+    }
+    if (op == HighOp::kOrder || op == HighOp::kTopN ||
+        op == HighOp::kDistinct || op == HighOp::kWindow)
+      return 1;
+    return {};
+  }
+
+  [[nodiscard]] std::optional<LambValue> Completion(size_t producer) const {
+    if (auto index = CompletionIndex()) return LambValue{producer, *index};
+    return {};
+  }
+
+  [[nodiscard]] std::optional<LambType> ResultType(size_t index) const {
+    if (index == 0) return LambType::kRelation;
+    if (index == LambHashBuild{0}.Ready().result && HasHashBuild())
+      return LambType::kReady;
+    if (index == 1 && op == HighOp::kPublishedInput && HasReadyInput())
+      return LambType::kReady;
+    if (op == HighOp::kMap && index <= columns.size()) {
+      auto map = ProjectionStage();
+      if (!map) return std::nullopt;
+      for (const auto& item : map->items)
+        if (item.output == index - 1) return LambType::kVec;
+    }
+    if (index == 1 && op == HighOp::kFilter && FilterStage())
+      return LambType::kSel;
+    if (auto done = CompletionIndex()) {
+      if (index == *done) return LambType::kDone;
+      if (index < *done) return LambType::kState;
+    }
+    return std::nullopt;
+  }
+
+ private:
+  template <class T>
+  [[nodiscard]] const std::shared_ptr<const T>& Get() const {
+    using Ptr = std::shared_ptr<const T>;
+    if (const auto* ptr = std::get_if<Ptr>(&attrs)) return *ptr;
+    static const Ptr absent;
+    return absent;
+  }
+};
+
 class HighProgram {
  public:
   using Mask = std::vector<uint8_t>;
@@ -263,130 +408,11 @@ class HighProgram {
   using RegionBinder = std::function<StatusOr<std::shared_ptr<HighProgram>>(
       TransactionContext&, const SelectStatement&, HighRegion&, const Schema&,
       HighRegionScope&)>;
-  struct Node {
-    std::vector<Region> regions;
-    std::shared_ptr<const RecursiveTerms> recursion;
-    // A delta reads the previous iteration, never the current output.
-    std::optional<size_t> feedback;
-
-    HighOp op{HighOp::kInvalid};
-    std::optional<HighCommand> command;
-    Schema schema;
-    uint64_t resource_id{}, shared_cte{};
-    // Sealed, replayable input. Each activation constructs its own cursor.
-    std::shared_ptr<const OocSharedCteState> published;
-    std::shared_ptr<const HighScan> scan;
-    std::shared_ptr<const HighJoin> join;
-    std::shared_ptr<const HighSource> source;
-    bool case_insensitive{}, partition_ordered{}, spill_capable{};
-    size_t budget{};
-    // Group domain before selective filters and rows entering the reduction.
-    // Used only for sizing, never to exclude keys or rows.
-    size_t group_domain{}, input_rows{};
-    // Zero in these legacy planner counters means unknown. Only the
-    // cardinality analysis may turn it into a proof of emptiness.
-    size_t planned_rows{}, access_rows{};
-    LambOrigin origin{};
-    bool reduced_filter{};
-    std::optional<LambStage> stage;
-    std::optional<HighRankingLimit> ranking_limit;
-    std::shared_ptr<const HighTopKHint> topk_hint;
-    std::shared_ptr<const CosineRangeFilter> vector_range;
-    size_t working_set_bytes{};
-    std::string explain;
-    std::vector<NamedExpression> columns, groups;
-    std::vector<HighOrderKey> order, suffix;
-    std::vector<LambOrderKey> provided_order;
-    bool derived_unique{};
-    Expression predicate;
-    std::vector<Expression> readers;
-    std::vector<ColumnName> left_keys, right_keys;
-    JoinKind join_kind{JoinKind::kInner};
-    std::vector<slot_t> key_slots;
-    size_t limit{}, offset{};
-    bool has_limit{}, ordered{}, stream_aggregate{};
-    bool with_ties{}, predicate_enforced{};
-    SetOperationKind set_operation{SetOperationKind::kUnionAll};
-    std::shared_ptr<const std::vector<Row>> rows;
-    std::string label;
-    std::vector<Input> inputs;
-    Mask live;
-    // Total ordinal mapping when the node only renames/reorders input values.
-    std::vector<size_t> projection;
-    std::optional<HighRepeat> repeat{};
-
-    [[nodiscard]] LambStage::Reduce Reduction() const {
-      if (stage) {
-        if (auto* attr = std::get_if<LambStage::Reduce>(&stage->attrs))
-          return *attr;
-      }
-      return {};
-    }
-    [[nodiscard]] bool ContainsParameterSlots() const;
-    // A sealed relation is distinct from a mutable hash or aggregate state.
-    [[nodiscard]] bool HasReadyInput() const;
-    [[nodiscard]] bool HasHashBuild() const;
-
-    [[nodiscard]] std::optional<LambFilterStage> FilterStage() const {
-      if (stage) {
-        if (auto* attr = std::get_if<LambFilterStage>(&stage->attrs))
-          return *attr;
-      }
-      return std::nullopt;
-    }
-    [[nodiscard]] LambStage::Project ProjectionStage() const {
-      if (stage) {
-        if (auto* attr = std::get_if<LambStage::Project>(&stage->attrs))
-          return *attr;
-      }
-      return {};
-    }
-
-    // One completion covers all updates, including a key-only reduction.
-    [[nodiscard]] std::optional<size_t> CompletionIndex() const {
-      if (HasHashBuild()) return LambHashBuild{0}.Done().result;
-      if (op == HighOp::kReduce) {
-        if (auto r = Reduction(); r && r->bindings)
-          return r->bindings->updates.size() + 1;
-      }
-      if (op == HighOp::kOrder || op == HighOp::kTopN ||
-          op == HighOp::kDistinct || op == HighOp::kWindow)
-        return 1;
-      return {};
-    }
-
-    [[nodiscard]] std::optional<LambValue> Completion(size_t producer) const {
-      if (auto index = CompletionIndex()) return LambValue{producer, *index};
-      return {};
-    }
-
-    [[nodiscard]] std::optional<LambType> ResultType(size_t index) const {
-      if (index == 0) return LambType::kRelation;
-      if (index == LambHashBuild{0}.Ready().result && HasHashBuild())
-        return LambType::kReady;
-      if (index == 1 && op == HighOp::kPublishedInput && HasReadyInput())
-        return LambType::kReady;
-      if (op == HighOp::kMap && index <= columns.size()) {
-        auto map = ProjectionStage();
-        if (!map) return std::nullopt;
-        for (const auto& item : map->items)
-          if (item.output == index - 1) return LambType::kVec;
-      }
-      if (index == 1 && op == HighOp::kFilter && FilterStage())
-        return LambType::kSel;
-      if (auto done = CompletionIndex()) {
-        if (index == *done) return LambType::kDone;
-        if (index < *done) return LambType::kState;
-      }
-      return std::nullopt;
-    }
-  };
-
   // Append bound unary instructions before running backward data flow.
   // These instructions have no corresponding optimizer node.
-  using Tail = std::vector<Node>;
-  explicit HighProgram(std::vector<Node> instructions);
-  [[nodiscard]] std::span<const Node> Instructions() const { return nodes_; }
+  using Tail = std::vector<LambOp>;
+  explicit HighProgram(std::vector<LambOp> instructions);
+  [[nodiscard]] std::span<const LambOp> Instructions() const { return nodes_; }
   [[nodiscard]] const LambCardinality& Cardinality(size_t id) const {
     return cardinality_.at(id);
   }
@@ -418,11 +444,11 @@ class HighProgram {
   void AnalyzeLiveness();
   void AnalyzeOrder();
   void PlanConsumerHints(const LambEditor& edit);
-  void Propagate(Node& node);
-  Status BindOperands(Node& node);
+  void Propagate(LambOp& node);
+  Status BindOperands(LambOp& node);
   Status status_{Status::kSuccess};
   Input output_{};
-  std::vector<Node> nodes_;
+  std::vector<LambOp> nodes_;
   std::vector<LambCardinality> cardinality_;
   size_t region_count_{1};
 };
@@ -478,7 +504,7 @@ class LambEditor {
 
 // Before binding only the original instructions are in scope. After binding,
 // output identifies the main root, followed by zero or more lexical regions.
-[[nodiscard]] Status VerifyLamb(std::span<const HighProgram::Node> code,
+[[nodiscard]] Status VerifyLamb(std::span<const LambOp> code,
                                 const HighInput& output);
 
 // Only the binder owns lexical CTE plans. Child scopes expire before lowering.

@@ -35,7 +35,7 @@ struct JoinComponent {
   std::vector<TransferLeaf> leaves;
   std::vector<RptGraphNode> nodes;
   std::vector<RptGraphEdge> edges;
-  std::vector<const HighProgram::Node*> edge_joins;
+  std::vector<const LambOp*> edge_joins;
 };
 
 bool IsTransferableKeyType(const Column& col) noexcept {
@@ -93,10 +93,10 @@ struct TransferAnalysis {
       case HighOp::kIndexScan:
       case HighOp::kIndexOnlyScan: {
         if (!node.resource_id || references[node.resource_id] != 1 ||
-            !node.scan || node.scan->lock_rows ||
-            node.scan->max_rows != SIZE_MAX || node.scan->vector_search ||
-            (node.scan->where &&
-             !SafeToReduceEvaluationCountWithSchema(node.scan->where, schema)))
+            !node.Scan() || node.Scan()->lock_rows ||
+            node.Scan()->max_rows != SIZE_MAX || node.Scan()->vector_search ||
+            (node.Scan()->where && !SafeToReduceEvaluationCountWithSchema(
+                                       node.Scan()->where, schema)))
           return origins;
         const bool filtered =
             node.op != HighOp::kScan ||
@@ -174,8 +174,8 @@ struct TransferAnalysis {
         return origins;
       }
       case HighOp::kJoin: {
-        if (!node.join || node.inputs.size() != 2 || !node.resource_id ||
-            node.join->lookup || node.join->nested_loop ||
+        if (!node.Join() || node.inputs.size() != 2 || !node.resource_id ||
+            node.Join()->lookup || node.Join()->nested_loop ||
             (node.join_kind != JoinKind::kInner &&
              node.join_kind != JoinKind::kSemi))
           return boundary();
@@ -185,10 +185,10 @@ struct TransferAnalysis {
         std::optional<size_t> ls, rs;
         const auto lo_vec = TraceOrigins(child(), comp, &ls);
         const auto ro_vec = TraceOrigins(node.inputs[1].producer, comp, &rs);
-        const auto& ns = node.join->null_safe;
-        const bool bl = node.join->build_left;
-        const bool df = node.join->dynamic_filter;
-        const bool df_bl = node.join->filter_build_left;
+        const auto& ns = node.Join()->null_safe;
+        const bool bl = node.Join()->build_left;
+        const bool df = node.Join()->dynamic_filter;
+        const bool df_bl = node.Join()->filter_build_left;
         const size_t base = comp->edges.size();
         for (size_t ki = 0; ki < lk.size(); ++ki) {
           if (ki < ns.size() && ns[ki]) continue;
@@ -244,7 +244,7 @@ void EmitTransferEdges(const JoinComponent& comp, const RptTransferOptions& opt,
   if (comp.leaves.size() == 2 && comp.edges.size() == 1) {
     const auto* join = comp.edge_joins.front();
     constexpr size_t kSmallJoinRows = 64;
-    if (join->join->semi_reduction ||
+    if (join->Join()->semi_reduction ||
         (join->join_kind == JoinKind::kInner &&
          std::ranges::all_of(comp.nodes, [](const RptGraphNode& nd) {
            return nd.est_rows > 0 && nd.est_rows <= kSmallJoinRows;
@@ -293,7 +293,7 @@ RptTransferPlan ExtractRptForwardPlan(const HighProgram& high,
                             {},
                             std::vector<size_t>(root + 1)};
   for (const auto& node : high.Instructions()) {
-    if (node.scan) ++analysis.references[node.resource_id];
+    if (node.Scan()) ++analysis.references[node.resource_id];
     for (const auto& edge : node.inputs)
       if (edge.producer <= root) ++analysis.users[edge.producer];
   }

@@ -86,7 +86,7 @@ struct LowerCtx {
   PipelineGraph* graph;
   const HighProgram& high;
   RptLoweringTracker* rpt{};
-  const HighProgram::Node* consumer{};
+  const LambOp* consumer{};
   const LambExecutionFrame* frame{};
   Status Output(LoweredStream* out) const;
   Status Emit(size_t id, LoweredStream* out,
@@ -266,7 +266,7 @@ Status ReturnSource(LoweredStream* out, SrcPtr src, Schema schema) {
   return Status::kSuccess;
 }
 
-void RecordSingleLeafOrigin(const HighProgram::Node& ins, SrcPtr src,
+void RecordSingleLeafOrigin(const LambOp& ins, SrcPtr src,
                             const PipelineGraph* graph, LoweredStream* out,
                             RptLoweringTracker* rpt) {
   if (ins.op != HighOp::kScan && ins.op != HighOp::kIndexScan &&
@@ -601,14 +601,14 @@ class LazyAdaptedPipelineSource final : public PipelineSource {
   Executor exec_;
 };
 
-OocHashJoinSpec BuildEquiHashJoinSpec(const HighProgram::Node& ins,
-                                      const Schema& left, const Schema& right,
+OocHashJoinSpec BuildEquiHashJoinSpec(const LambOp& ins, const Schema& left,
+                                      const Schema& right,
                                       vector<slot_t> left_slots,
                                       vector<slot_t> right_slots) {
   OocHashJoinSpec spec;
   spec.left_cols = std::move(left_slots);
   spec.right_cols = std::move(right_slots);
-  const auto& prod = *ins.join;
+  const auto& prod = *ins.Join();
   spec.left_schema = left;
   spec.right_schema = right;
   spec.kind = ins.join_kind;
@@ -661,7 +661,7 @@ shared_ptr<OocHashJoinContext> MakeHashState(PipelineGraph* graph,
   });
 }
 
-void ScheduleHashBuild(PipelineGraph* graph, const HighProgram::Node& producer,
+void ScheduleHashBuild(PipelineGraph* graph, const LambOp& producer,
                        const shared_ptr<OocHashJoinContext>& join_ctx,
                        SrcPtr src, OpVec ops, RptLoweringTracker* rpt) {
   const char* label = join_ctx->spec.build_left ? "HashBuildLeft" : "HashBuild";
@@ -688,8 +688,7 @@ void ScheduleHashBuild(PipelineGraph* graph, const HighProgram::Node& producer,
   }
 }
 
-shared_ptr<OocGroupAggSink> MakeAggSink(PipelineGraph* graph,
-                                        const HighProgram::Node& agg,
+shared_ptr<OocGroupAggSink> MakeAggSink(PipelineGraph* graph, const LambOp& agg,
                                         const Schema& input_schema,
                                         vector<Expression> group_key_exprs,
                                         vector<Expression> agg_owners,
@@ -719,8 +718,7 @@ shared_ptr<OocGroupAggSink> MakeAggSink(PipelineGraph* graph,
 }
 
 Status AppendAggOrderSortIfNeeded(PipelineGraph* graph, LoweredStream* out,
-                                  const HighProgram::Node& agg,
-                                  const Schema& agg_schema) {
+                                  const LambOp& agg, const Schema& agg_schema) {
   if (agg.groups.empty() || !agg.ordered) {
     return Status::kSuccess;
   }
@@ -743,7 +741,7 @@ Status AppendAggOrderSortIfNeeded(PipelineGraph* graph, LoweredStream* out,
 }
 
 optional<LoweredStream::ScanOrigin> ProjectGroupKeyScanOrigin(
-    const HighProgram::Node& agg, const vector<Expression>& group_key_exprs,
+    const LambOp& agg, const vector<Expression>& group_key_exprs,
     const Schema& agg_schema, const Schema& child_schema,
     const optional<LoweredStream::ScanOrigin>& child_origin) {
   if (group_key_exprs.empty() || !child_origin.has_value() ||
@@ -1166,18 +1164,18 @@ class DeltaSource final : public PipelineSource {
 };
 
 template <class F>
-void VisitOperands(HighProgram::Node& n, F visit) {
+void VisitOperands(LambOp& n, F visit) {
   visit(n.predicate);
   for (auto* list : {&n.columns, &n.groups})
     for (auto& column : *list) visit(column.expression);
   for (auto* list : {&n.order, &n.suffix})
     for (auto& key : *list) visit(key.expression);
   for (auto& expr : n.readers) visit(expr);
-  if (n.scan && (n.scan->where || !n.scan->select.empty())) {
-    auto scan = make_shared<HighScan>(*n.scan);
+  if (n.Scan() && (n.Scan()->where || !n.Scan()->select.empty())) {
+    auto scan = make_shared<HighScan>(*n.Scan());
     visit(scan->where);
     for (auto& col : scan->select) visit(col.expression);
-    n.scan = std::move(scan);
+    n.attrs = std::move(scan);
   }
 }
 
@@ -1383,9 +1381,10 @@ void HighProgram::BindRegions(TransactionContext& ctx,
     return;
   }
   status_ = BuildRegions(ctx, binder, outer_alias, base);
-  if (Valid() &&
-      (output_.producer + 1 != nodes_.size() ||
-       rg::any_of(nodes_, [](const Node& n) { return !n.regions.empty(); }))) {
+  if (Valid() && (output_.producer + 1 != nodes_.size() ||
+                  rg::any_of(nodes_, [](const LambOp& n) {
+                    return !n.regions.empty();
+                  }))) {
     AnalyzeLiveness();
     status_ = VerifyLamb(nodes_, output_);
   }
@@ -1409,7 +1408,7 @@ Status HighProgram::BuildRegions(TransactionContext& ctx,
     if (scope.depth > 128)
       return Err(SC::kInvalidArgument, "subquery nesting limit");
     for (size_t i = scope.begin; i < scope.end; ++i) {
-      const auto source = nodes_[i].source;
+      const auto source = nodes_[i].Source();
       const auto op = nodes_[i].op;
       if (op == HighOp::kDelta) {
         size_t owner = s;
@@ -1525,13 +1524,13 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     if (ins.ResultType(1) != LambType::kReady)
       return Err(SC::kInvalidArgument,
                  "incompatible or unpublished pipeline input");
-    return ReturnSource(out,
-                        BuildState(graph,
-                                   [state = ins.published, label = ins.label] {
-                                     return make_shared<OocSharedCteSource>(
-                                         state, label);
-                                   }),
-                        ins.schema);
+    return ReturnSource(
+        out,
+        BuildState(graph,
+                   [state = ins.Published(), label = ins.label] {
+                     return make_shared<OocSharedCteSource>(state, label);
+                   }),
+        ins.schema);
   }
   if (kind == HighOp::kDelta) {
     if (!graph->state_plan || !ins.feedback)
@@ -1552,7 +1551,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     if (graph->state_plan) {
       auto source = RegisterState(
           graph, make_shared<StreamingExecutorSource>(nullptr, ins.label),
-          [scan = ins.scan, label = ins.label,
+          [scan = ins.Scan(), label = ins.label,
            schema = ins.schema](PipelineSlots& slots) {
             auto access = *scan;
             access.where = slots.Bind(access.where);
@@ -1567,7 +1566,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       return ReturnSource(out, std::move(source), ins.schema);
     }
     ASSIGN_OR_RETURN(Executor, cursor,
-                     OpenVectorScan(*ins.scan, ins.label, ins.schema, ctx));
+                     OpenVectorScan(*ins.Scan(), ins.label, ins.schema, ctx));
     return ReturnSource(
         out, make_shared<StreamingExecutorSource>(std::move(cursor), ins.label),
         ins.schema);
@@ -1576,14 +1575,14 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   // two consumers request independent cursors over a shared producer.
   if (kind == HighOp::kValues || kind == HighOp::kEmpty ||
       kind == HighOp::kDummyScan) {
-    auto open = [kind, rows = ins.rows](PipelineContext*) -> Executor {
+    auto open = [kind, rows = ins.Values()](PipelineContext*) -> Executor {
       if (kind == HighOp::kEmpty) return make_shared<EmptyResultExecutor>();
       if (kind == HighOp::kDummyScan)
         return make_shared<ValuesExecutor>(vector<Row>{Row({})});
       return make_shared<ValuesExecutor>(rows ? *rows : vector<Row>{});
     };
-    const auto count =
-        ins.rows ? ins.rows->size() : size_t(kind == HighOp::kDummyScan);
+    const auto count = ins.Values() ? ins.Values()->size()
+                                    : size_t(kind == HighOp::kDummyScan);
     return ReturnSource(
         out,
         BuildState(graph,
@@ -1595,7 +1594,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   }
   // 1. Streaming leaf sources.
   if (kind == HighOp::kScan) {
-    const auto& fsp = ins.scan;
+    const auto& fsp = ins.Scan();
     if (!ins.vector_range && fsp->table != nullptr && !fsp->lock_rows &&
         fsp->max_rows == kMaxSizeT && !fsp->reports_order &&
         !EnvOff("TINYLAMB_DISABLE_PARALLEL_SCAN")) {
@@ -1615,7 +1614,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   }
   if (IsStreamingLeaf(kind)) {
     ASSIGN_OR_RETURN(shared_ptr<const PipelineGraph>, recovery,
-                     LowerIndexFallback(kind, *ins.scan));
+                     LowerIndexFallback(kind, *ins.Scan()));
     auto open = [kind, label = ins.label, recovery, range = ins.vector_range](
                     TransactionContext* txn, shared_ptr<const HighScan> scan,
                     shared_ptr<const PipelineFrame> parent) {
@@ -1634,8 +1633,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           });
     };
     auto src = RegisterState(
-        graph, open(graph->state_plan ? nullptr : &ctx, ins.scan, nullptr),
-        [scan = ins.scan, open](PipelineSlots& slots) {
+        graph, open(graph->state_plan ? nullptr : &ctx, ins.Scan(), nullptr),
+        [scan = ins.Scan(), open](PipelineSlots& slots) {
           if (!scan->where && scan->select.empty())
             return open(&slots.txn, scan, slots.frame);
           auto access = make_shared<HighScan>(*scan);
@@ -1655,7 +1654,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                        .frame = frame};
 
   if (kind == HighOp::kAlias) {
-    const auto& rename = ins.source;
+    const auto& rename = ins.Source();
     if (ins.shared_cte &&
         code[ins.inputs.front().producer].op != HighOp::kPublishedInput) {
       const auto& cte_key = ins.shared_cte;
@@ -2047,7 +2046,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                                   (right_layout.empty() ? i : right_layout[i]));
       }
     };
-    const auto& prod = ins.join;
+    const auto& prod = ins.Join();
     if (ins.HasHashBuild()) {
       OocHashJoinSpec spec =
           BuildEquiHashJoinSpec(ins, input_schema(), input_schema(1),
@@ -2540,32 +2539,33 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                         ins.schema);
   }
   if (kind == HighOp::kBitmapScan) {
-    if (ContainsParameterSlot(ins.scan->where)) {
+    if (ContainsParameterSlot(ins.Scan()->where)) {
       SetStreamSource(
           out,
           ScanState(graph, ctx, "FullScan",
-                    [table = ins.scan->table](TransactionContext& tx) {
+                    [table = ins.Scan()->table](TransactionContext& tx) {
                       return make_shared<FullScan>(tx.txn_, *table);
                     }),
           ins.schema);
-      if (ins.scan->where) {
+      if (ins.Scan()->where) {
         out->operators.push_back(MakeState<FilterOp>(
-            graph, ins.scan->where, (*ins.scan->table).GetSchema()));
+            graph, ins.Scan()->where, (*ins.Scan()->table).GetSchema()));
       }
       return Status::kSuccess;
     }
     vector<OocIndexRange> ranges;
-    ranges.reserve(ins.scan->ranges.size());
-    for (const HighScan::Range& r : ins.scan->ranges) {
+    ranges.reserve(ins.Scan()->ranges.size());
+    for (const HighScan::Range& r : ins.Scan()->ranges) {
       ranges.push_back(OocIndexRange{
           .index = r.index, .begin_key = r.begin_key, .end_key = r.end_key});
     }
     return ReturnSource(
         out,
         MakeState<OocBitmapScanSource>(
-            graph, &(*ins.scan->table), std::move(ranges), ins.scan->intersect,
-            ins.scan->where, ins.schema,
-            MakeFullScanFallbackFactory(&(*ins.scan->table), ins.scan->where)),
+            graph, &(*ins.Scan()->table), std::move(ranges),
+            ins.Scan()->intersect, ins.Scan()->where, ins.schema,
+            MakeFullScanFallbackFactory(&(*ins.Scan()->table),
+                                        ins.Scan()->where)),
         ins.schema);
   }
   if (kind == HighOp::kMultiIndexCoveringScan) {
@@ -2573,7 +2573,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         out,
         BuildState(
             graph,
-            [scan = ins.scan, schema = ins.schema](Expression where) {
+            [scan = ins.Scan(), schema = ins.schema](Expression where) {
               vector<OocIndexRange> participants;
               bool force_fallback = false;
               const bool has_param = ContainsParameterSlot(where);
@@ -2603,7 +2603,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                   scan->covered, schema, force_fallback,
                   MakeFullScanFallbackFactory(&(*scan->table), where, schema));
             },
-            ins.scan->where),
+            ins.Scan()->where),
         ins.schema);
   }
   if (kind == HighOp::kMergeJoin) {
@@ -2635,9 +2635,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                         MakeState<OocBandJoinSource>(
                             graph, ToInputStream(std::move(lstream)),
                             ToInputStream(std::move(rstream)), lcols.front(),
-                            rcols.front(), ins.join->comparison, ins.predicate,
-                            input_schema() + input_schema(1), ins.join_kind,
-                            input_schema().ColumnCount(),
+                            rcols.front(), ins.Join()->comparison,
+                            ins.predicate, input_schema() + input_schema(1),
+                            ins.join_kind, input_schema().ColumnCount(),
                             input_schema(1).ColumnCount(), ins.schema),
                         ins.schema);
   }
@@ -2673,57 +2673,57 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     graph->loops.push_back(loop);
     return ReturnSource(
         out,
-        MakeState<OocRecursiveCteSource>(graph, ins.source->name,
+        MakeState<OocRecursiveCteSource>(graph, ins.Source()->name,
                                          shared_ptr<const PipelineLoop>(loop),
-                                         ins.source->depth, ins.schema),
+                                         ins.Source()->depth, ins.schema),
         ins.schema);
   }
   if (kind == HighOp::kApply) {
     const Schema outer_schema =
-        ins.source->has_outer ? input_schema() : Schema();
+        ins.Source()->has_outer ? input_schema() : Schema();
     LoweredStream outer_stream;
-    if (ins.source->has_outer) {
+    if (ins.Source()->has_outer) {
       RETURN_IF_FAIL(lower.Input(&outer_stream));
     } else {
       outer_stream.source = MakeSingleRowSource(graph);
     }
     optional<InStream> inner_in;
-    if (ins.source->has_inner && ins.source->query == nullptr) {
+    if (ins.Source()->has_inner && ins.Source()->query == nullptr) {
       LoweredStream inner_stream;
       RETURN_IF_FAIL(
-          lower.Input(&inner_stream, nullptr, ins.source->has_outer ? 1 : 0));
+          lower.Input(&inner_stream, nullptr, ins.Source()->has_outer ? 1 : 0));
       inner_in = ToInputStream(std::move(inner_stream),
-                               input_schema(ins.source->has_outer ? 1 : 0));
+                               input_schema(ins.Source()->has_outer ? 1 : 0));
     }
     return ReturnSource(
         out,
         MakeState<OocApplySource>(
             graph, ToInputStream(std::move(outer_stream), outer_schema),
-            std::move(inner_in), outer_schema, ins.source->query,
-            ins.source->alias, ins.predicate, ins.join_kind, ins.schema),
+            std::move(inner_in), outer_schema, ins.Source()->query,
+            ins.Source()->alias, ins.predicate, ins.join_kind, ins.schema),
         ins.schema);
   }
   if (kind == HighOp::kLateMaterializationJoin) {
-    if (ins.join->table == nullptr) {
+    if (ins.Join()->table == nullptr) {
       return Err(SC::kInvalidArgument,
                  "late materialization join missing right table");
     }
-    const Table* rtbl = ins.join->table;
-    const Index* ridx = ins.join->index;
+    const Table* rtbl = ins.Join()->table;
+    const Index* ridx = ins.Join()->index;
     vector<slot_t> lcols;
     vector<slot_t> rcols;
     const bool has_equi_keys =
-        ins.join->identity != LateMaterializationIdentity::kRowId &&
+        ins.Join()->identity != LateMaterializationIdentity::kRowId &&
         ResolveKeyOffsets(input_schema(), ins.left_keys, &lcols) &&
         ResolveKeyOffsets(rtbl->GetSchema(), ins.right_keys, &rcols) &&
         !lcols.empty() && lcols.size() == rcols.size();
     const LateMatRightProjection right_proj =
         has_equi_keys
-            ? BuildLateMatRightProjection(*rtbl, ins.join->projection,
+            ? BuildLateMatRightProjection(*rtbl, ins.Join()->projection,
                                           input_schema(), ins.schema, rcols)
             : LateMatRightProjection{};
     const bool use_lookup =
-        ins.join->identity == LateMaterializationIdentity::kRowId ||
+        ins.Join()->identity == LateMaterializationIdentity::kRowId ||
         (ridx != nullptr && !ctx.txn_.IndexKeysMayBeStale(ridx->Root()));
     if (!use_lookup) {
       if (has_equi_keys && right_proj.keys_mapped) {
@@ -2752,7 +2752,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       }
       LoweredStream left;
       RETURN_IF_FAIL(lower.Input(&left));
-      auto make = [rtbl, proj = ins.join->projection, schema = input_schema(),
+      auto make = [rtbl, proj = ins.Join()->projection, schema = input_schema(),
                    out_schema = ins.schema](Transaction* txn,
                                             Expression predicate, SrcPtr source,
                                             OpVec ops) {
@@ -2771,7 +2771,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           });
       return ReturnSource(out, std::move(source), ins.schema);
     }
-    if (ins.join->identity != LateMaterializationIdentity::kRowId &&
+    if (ins.Join()->identity != LateMaterializationIdentity::kRowId &&
         !has_equi_keys) {
       return Err(SC::kInvalidArgument,
                  "Unresolved late materialization join keys");
@@ -2791,9 +2791,10 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         BuildState(
             graph,
             [rtbl, ridx, lcols = std::move(lcols), rcols = std::move(rcols),
-             right_proj, ident = ins.join->identity, rowid = ins.join->row_id,
-             rproj = ins.join->projection, unique = ins.join->unique,
-             left_schema = input_schema(), out_schema = ins.schema,
+             right_proj, ident = ins.Join()->identity,
+             rowid = ins.Join()->row_id, rproj = ins.Join()->projection,
+             unique = ins.Join()->unique, left_schema = input_schema(),
+             out_schema = ins.schema,
              explain = MakeWrappedExplain(
                  ins.label, std::move(explain_lsrc), std::move(explain_lops),
                  std::move(tail))](SrcPtr lsrc, OpVec lops, Expression pred) {
@@ -2858,8 +2859,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   if (kind == HighOp::kZigZagJoin) {
     const auto& lcols = ins.inputs[0].keys;
     const auto& rcols = ins.inputs[1].keys;
-    const Index* li = ins.join->left_index;
-    const Index* ri = ins.join->index;
+    const Index* li = ins.Join()->left_index;
+    const Index* ri = ins.Join()->index;
     const bool stale =
         (li != nullptr && ctx.txn_.IndexKeysMayBeStale(li->Root())) ||
         (ri != nullptr && ctx.txn_.IndexKeysMayBeStale(ri->Root()));
@@ -2873,7 +2874,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           BuildState(
               graph,
               [lcol = lcols.front(), rcol = rcols.front(),
-               op = ins.join->comparison,
+               op = ins.Join()->comparison,
                residual_schema = input_schema() + input_schema(1),
                out_schema = ins.schema](SrcPtr lsrc, OpVec lops, SrcPtr rsrc,
                                         OpVec rops, Expression pred) {
@@ -2910,7 +2911,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     RETURN_IF_FAIL(lower.Input(&cs));
     std::ostringstream oss;
     oss << "Sample: ";
-    (*ins.source->sample).Dump(oss);
+    (*ins.Source()->sample).Dump(oss);
     auto csrc = std::move(cs.source);
     auto cops = std::move(cs.operators);
     auto explain_csrc = csrc;
@@ -2919,7 +2920,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         out,
         BuildState(
             graph,
-            [child_schema = input_schema(), spec = (*ins.source->sample),
+            [child_schema = input_schema(), spec = (*ins.Source()->sample),
              explain = MakeWrappedExplain(oss.str(), std::move(explain_csrc),
                                           std::move(explain_cops))](
                 SrcPtr csrc, OpVec cops) {
@@ -2951,11 +2952,11 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     }
     string header =
         "Unnest: " + (ins.predicate ? ins.predicate->ToString() : string());
-    if (!ins.source->name.empty()) {
-      header += " AS " + ins.source->name;
+    if (!ins.Source()->name.empty()) {
+      header += " AS " + ins.Source()->name;
     }
-    if (!ins.source->alias.empty()) {
-      header += " WITH OFFSET " + ins.source->alias;
+    if (!ins.Source()->alias.empty()) {
+      header += " WITH OFFSET " + ins.Source()->alias;
     }
     auto csrc = std::move(cs.source);
     auto cops = std::move(cs.operators);
@@ -2965,9 +2966,10 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         out,
         BuildState(
             graph,
-            [child_schema, alias = ins.source->name,
-             offset_alias = ins.source->alias,
-             left_outer = ins.source->left_outer, section = ins.source->section,
+            [child_schema, alias = ins.Source()->name,
+             offset_alias = ins.Source()->alias,
+             left_outer = ins.Source()->left_outer,
+             section = ins.Source()->section,
              explain =
                  MakeWrappedExplain(std::move(header), std::move(explain_csrc),
                                     std::move(explain_cops))](
@@ -3009,10 +3011,10 @@ Status LowerCtx::Output(LoweredStream* out) const {
   return BindInputColumns(input, *out, layout, false);
 }
 
-std::unique_ptr<HighProgram::Node> LambExecutionFrame::Instantiate(
-    const HighProgram::Node& source) const {
+std::unique_ptr<LambOp> LambExecutionFrame::Instantiate(
+    const LambOp& source) const {
   if (!source.ContainsParameterSlots()) return nullptr;
-  auto instance = std::make_unique<HighProgram::Node>(source);
+  auto instance = std::make_unique<LambOp>(source);
   auto& node = *instance;
   auto bind_list = [&](auto& list) {
     for (auto& item : list) item.expression = bind(item.expression);
@@ -3030,22 +3032,22 @@ std::unique_ptr<HighProgram::Node> LambExecutionFrame::Instantiate(
     local->final_filter = bind(local->final_filter);
     bind_list(local->finalizers);
     for (auto& t : local->transitions) t.aggregate = bind(t.aggregate);
-    node.stage->attrs = std::move(local);
+    node.Stage()->attrs = std::move(local);
   }
-  if (node.scan && (node.scan->where || !node.scan->select.empty())) {
-    auto scan = make_shared<HighScan>(*node.scan);
+  if (node.Scan() && (node.Scan()->where || !node.Scan()->select.empty())) {
+    auto scan = make_shared<HighScan>(*node.Scan());
     scan->where = bind(scan->where);
     bind_list(scan->select);
-    node.scan = std::move(scan);
+    node.attrs = std::move(scan);
   }
-  if (node.source && node.source->sample) {
-    auto src = make_shared<HighSource>(*node.source);
+  if (node.Source() && node.Source()->sample) {
+    auto src = make_shared<HighSource>(*node.Source());
     auto& sample = *src->sample;
     sample.size = bind(sample.size);
     if (sample.repeatable_seed)
       *sample.repeatable_seed = bind(*sample.repeatable_seed);
     for (auto& key : sample.partition_by) key = bind(key);
-    node.source = std::move(src);
+    node.attrs = std::move(src);
   }
   return instance;
 }

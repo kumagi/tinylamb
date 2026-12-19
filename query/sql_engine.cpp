@@ -1094,7 +1094,7 @@ SubqFn SqlEngine::MakeSubqueryExecutor(
     }
     const auto& work_name = region.work_table;
     if (!work_name.empty() && !stmt.WithQueries().contains(work_name)) {
-      HighProgram::Node delta;
+      LambOp delta;
       delta.op = HighOp::kDelta;
       delta.label = work_name;
       delta.schema = work_schema;
@@ -1126,7 +1126,7 @@ SubqFn SqlEngine::MakeSubqueryExecutor(
       }
       auto& alias = tail.emplace_back();
       alias.op = HighOp::kAlias;
-      alias.source = make_shared<HighSource>();
+      alias.attrs = make_shared<HighSource>();
       alias.schema = Schema("", std::move(columns));
     }
     auto high = make_shared<HighProgram>(
@@ -3983,9 +3983,9 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       col.SetType(branch_types[i][c]);
       cols.push_back(std::move(col));
     }
-    HighProgram::Node alias;
+    LambOp alias;
     alias.op = HighOp::kAlias;
-    alias.source = make_shared<HighSource>();
+    alias.attrs = make_shared<HighSource>();
     alias.schema = Schema("", std::move(cols));
     bp = BindHighTail(std::move(bp), {std::move(alias)});
     if (i < branch_alignments.size() && !branch_alignments[i].empty()) {
@@ -5200,9 +5200,9 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
                                  substitute_aliases);
     if (!group) return Status::kNotImplemented;
     result_columns_ = infer_grouped_cols(core_plan->GetSchema());
-    HighProgram::Node alias;
+    LambOp alias;
     alias.op = HighOp::kAlias;
-    alias.source = make_shared<HighSource>();
+    alias.attrs = make_shared<HighSource>();
     alias.schema = Schema("", result_columns_);
     result_column_types_ = SchemaColumnTypes(alias.schema);
     group->push_back(std::move(alias));
@@ -5999,12 +5999,12 @@ Status SqlEngine::RegisterPrebuiltCte(
     string name, shared_ptr<const OocSharedCteState> state) {
   if (!state || !state->published.load(std::memory_order_acquire))
     return Status::kInvalidArgument;
-  HighProgram::Node leaf;
+  LambOp leaf;
   leaf.op = HighOp::kPublishedInput;
   leaf.label = "PublishedInput(" + name + ")";
   leaf.schema = state->schema;
   leaf.input_rows = state->total_rows;
-  leaf.published = std::move(state);
+  leaf.attrs = std::move(state);
   inherited_shared_ctes_[std::move(name)] = BindHighLeaf(std::move(leaf));
   return Status::kSuccess;
 }
@@ -6205,9 +6205,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     access->where = pushed_where;
     access->vector_search =
         HighScan::VectorSearch{index_name, std::move(q_val), top_k, ef_search};
-    HighProgram::Node leaf;
+    LambOp leaf;
     leaf.op = HighOp::kVectorScan;
-    leaf.scan = std::move(access);
+    leaf.attrs = std::move(access);
     leaf.schema = source_schema;
     leaf.label = "VectorIndexScan(table=" + spec.table +
                  ", index=" + index_name + ", column=" + spec.column +

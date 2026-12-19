@@ -6,6 +6,19 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-20 — LambOp attribute migration
+
+The x86-64 instruction object shrank from 872 bytes (46134aea) to 792
+bytes with mutually exclusive payloads. The SF1 A/B protocol below found
+zero differences in 352 pairs and zero spill. Both thread counts passed
+the 10% gate. Execution time moved in opposite directions, so there is
+no consistent speedup.
+
+| Threads | Before ms | After ms | Geo | Median | p90 | Wins | Drop | Peak RSS KiB before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2131.93 | 2188.93 | 1.024 | 1.020 | 1.038 | 1 | 1.026 | 1451120 / 1453072 |
+| 8 | 463.02 | 436.19 | 0.945 | 0.957 | 0.978 | 20 | 0.951 | 1440328 / 1427684 |
+
 ## 2026-12-20 — Typed reduction attributes
 
 Against 971fdd77, the fixed size of HighProgram::Node on x86-64 fell from

@@ -81,19 +81,21 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   return Item{output, *slot, Form::kMultiplyAdd};
 }
 
-bool HighProgram::Node::HasHashBuild() const {
+bool LambOp::HasHashBuild() const {
+  const auto& join = Join();
   return op == HighOp::kJoin && inputs.size() == 2 && join && !join->lookup &&
          join_kind != JoinKind::kSingle && join_kind != JoinKind::kMark &&
          !inputs[0].keys.empty();
 }
 
-bool HighProgram::Node::HasReadyInput() const {
+bool LambOp::HasReadyInput() const {
+  const auto& published = Published();
   return op == HighOp::kPublishedInput && published &&
          published->published.load(std::memory_order_acquire) &&
          published->total_rows == input_rows && published->schema == schema;
 }
 
-bool HighProgram::Node::ContainsParameterSlots() const {
+bool LambOp::ContainsParameterSlots() const {
   auto has_slot = [](const auto& item) {
     return ContainsParameterSlot(item.expression);
   };
@@ -111,6 +113,8 @@ bool HighProgram::Node::ContainsParameterSlots() const {
     if (std::ranges::any_of(*list, has_slot)) return true;
   for (const auto* list : {&order, &suffix})
     if (std::ranges::any_of(*list, has_slot)) return true;
+  const auto& scan = Scan();
+  const auto& source = Source();
   if (scan && (ContainsParameterSlot(scan->where) ||
                std::ranges::any_of(scan->select, has_slot)))
     return true;
@@ -127,7 +131,7 @@ bool HighQuery::CanRetain() const {
   // A region may carry a plan proven against the current snapshot.
   return program.Valid() &&
          std::ranges::none_of(program.Instructions(), [](const auto& n) {
-           return n.published || n.recursion || n.feedback ||
+           return n.Published() || n.recursion || n.feedback ||
                   !n.regions.empty();
          });
 }
@@ -138,8 +142,7 @@ size_t HighQuery::EstimatedBytes() const noexcept {
   const auto add = [&](size_t count, size_t width = 1) {
     total = SaturatingAdd(total, SaturatingMul(count, width));
   };
-  add(program.Instructions().size(),
-      sizeof(HighProgram::Node) + sizeof(LambCardinality));
+  add(program.Instructions().size(), sizeof(LambOp) + sizeof(LambCardinality));
   for (const auto& n : program.Instructions()) {
     add(n.schema.ColumnCount(), sizeof(Column) + sizeof(size_t));
     add(n.inputs.capacity(), sizeof(HighInput));
@@ -173,29 +176,29 @@ size_t HighQuery::EstimatedBytes() const noexcept {
         add(b.exact_input.capacity() / 8);
       }
     }
-    if (n.scan) {
+    if (n.Scan()) {
       add(1, sizeof(HighScan));
-      add(n.scan->schema.ColumnCount(), sizeof(Column));
-      if (n.scan->projection)
-        add(n.scan->projection->capacity(), sizeof(slot_t));
+      add(n.Scan()->schema.ColumnCount(), sizeof(Column));
+      if (n.Scan()->projection)
+        add(n.Scan()->projection->capacity(), sizeof(slot_t));
       auto values = [&](const auto& keys) {
         for (const auto& value : keys) add(EstimateValueMemoryBytes(value));
       };
-      values(n.scan->begin);
-      values(n.scan->end);
-      for (const auto& pair : n.scan->points) {
+      values(n.Scan()->begin);
+      values(n.Scan()->end);
+      for (const auto& pair : n.Scan()->points) {
         values(pair.first);
         values(pair.second);
       }
-      for (const auto& range : n.scan->ranges) {
+      for (const auto& range : n.Scan()->ranges) {
         values(range.begin_key);
         values(range.end_key);
       }
     }
-    if (n.join) add(1, sizeof(HighJoin));
-    if (n.source) add(1, sizeof(HighSource));
-    if (n.rows)
-      for (const auto& row : *n.rows) add(EstimateRowMemoryBytes(row));
+    if (n.Join()) add(1, sizeof(HighJoin));
+    if (n.Source()) add(1, sizeof(HighSource));
+    if (n.Values())
+      for (const auto& row : *n.Values()) add(EstimateRowMemoryBytes(row));
   }
   add(transfers.capacity(), sizeof(HighTransfer));
   for (const auto& t : transfers)
@@ -256,7 +259,7 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
     case HighOp::kDistinct:
       return floor(src, std::max(bytes(id, 32), bytes(src, 32)));
     case HighOp::kSample:
-      return n.source->sample->method == TableSampleMethod::kReservoir
+      return n.Source()->sample->method == TableSampleMethod::kReservoir
                  ? floor(src, bytes(id, 32))
                  : 0;
     case HighOp::kJoin: {
@@ -264,7 +267,7 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
       const bool equi =
           !n.left_keys.empty() && n.left_keys.size() == n.right_keys.size();
       const size_t side =
-          equi && n.join->build_left ? src : n.inputs[1].producer;
+          equi && n.Join()->build_left ? src : n.inputs[1].producer;
       const auto& build = high.Cardinality(side);
       size_t est = floor(side, bytes(side, equi ? 32 : 0));
       if (code[side].op != HighOp::kScan && build.rows.value_or(0) <= 16 &&
@@ -417,7 +420,7 @@ void Require(Mask& mask, const Schema& schema, const ColumnName& name) {
 }
 
 void Read(Mask& mask, const Schema& schema, const Expression& e,
-          const HighProgram::Node& node) {
+          const LambOp& node) {
   if (!e) return;
   if (Opaque(e, !node.regions.empty())) {
     All(mask);
@@ -447,14 +450,13 @@ void Read(Mask& mask, const Schema& schema, const Expression& e,
   }
 }
 
-bool ValidOperands(const HighProgram::Node& n) {
+bool ValidOperands(const LambOp& n) {
   const auto arity = n.inputs.size();
-  if (n.op != HighOp::kCommand && n.command) return false;
-  if (n.op != HighOp::kPublishedInput && n.published) return false;
+  const bool plain = std::holds_alternative<std::monostate>(n.attrs);
   switch (n.op) {
     case HighOp::kCommand: {
-      if (arity || !n.command || n.schema.ColumnCount()) return false;
-      const auto [op, mode] = *n.command;
+      if (arity || !n.Command() || n.schema.ColumnCount()) return false;
+      const auto [op, mode] = *n.Command();
       if (StatementTypeName(op) == "Unknown") return false;
       const bool write = op == StatementType::kInsert ||
                          op == StatementType::kUpdate ||
@@ -471,57 +473,63 @@ bool ValidOperands(const HighProgram::Node& n) {
       return false;
     }
     case HighOp::kVectorScan:
-      return !arity && n.scan && n.scan->table && n.scan->vector_search &&
-             n.scan->vector_search->query.IsVector() &&
-             !n.scan->vector_search->index_name.empty() &&
-             n.scan->vector_search->top_k;
+      return !arity && n.Scan() && n.Scan()->table && n.Scan()->vector_search &&
+             n.Scan()->vector_search->query.IsVector() &&
+             !n.Scan()->vector_search->index_name.empty() &&
+             n.Scan()->vector_search->top_k;
     case HighOp::kIndexScan:
     case HighOp::kIndexOnlyScan:
     case HighOp::kSkipScanDistinct:
-      if (!n.scan || !n.scan->index) return false;
+      if (!n.Scan() || !n.Scan()->index) return false;
       [[fallthrough]];
     case HighOp::kScan:
     case HighOp::kBitmapScan:
     case HighOp::kMultiIndexCoveringScan:
-      return !arity && n.scan && n.scan->table &&
-             std::ranges::all_of(n.scan->ranges, [](const auto& r) {
+      return !arity && n.Scan() && n.Scan()->table &&
+             std::ranges::all_of(n.Scan()->ranges, [](const auto& r) {
                return r.index != nullptr;
              });
     case HighOp::kPublishedInput:
       return !arity && n.ResultType(1) == LambType::kReady;
     case HighOp::kValues:
-      return !arity && n.rows;
+      return !arity && n.Values();
     case HighOp::kInvalid:
       return false;
     case HighOp::kDelta:
-      return !arity && !n.label.empty();
+      return plain && !arity && !n.label.empty();
     case HighOp::kDummyScan:
     case HighOp::kEmpty:
-      return !arity;
+      return plain && !arity;
     case HighOp::kJoin:
-      return n.join && (arity == 2 || (arity == 1 && n.join->table));
+      return n.Join() && (arity == 2 || (arity == 1 && n.Join()->table));
     case HighOp::kMergeJoin:
-      return arity == 2;
+      return plain && arity == 2;
     case HighOp::kBandJoin:
     case HighOp::kZigZagJoin:
-      return arity == 2 && n.join;
+      return arity == 2 && n.Join();
     case HighOp::kLateMaterializationJoin:
-      return arity == 1 && n.join;
+      return arity == 1 && n.Join();
     case HighOp::kAlias:
-      return arity == 1 && n.source;
+      return arity == 1 && n.Source();
     case HighOp::kSample:
-      return arity == 1 && n.source && n.source->sample;
+      return arity == 1 && n.Source() && n.Source()->sample;
     case HighOp::kUnnest:
-      return arity <= 1 && n.source;
+      return arity <= 1 && n.Source();
     case HighOp::kApply:
-      return n.source &&
-             arity == size_t(n.source->has_outer) + n.source->has_inner;
+      return n.Source() &&
+             arity == size_t(n.Source()->has_outer) + n.Source()->has_inner;
     case HighOp::kRecursiveCte:
-      return n.source && arity <= 2;
+      return n.Source() && arity <= 2;
     case HighOp::kSet:
-      return true;
+      return plain;
+    case HighOp::kReduce:
+      return arity == 1 && (plain || n.Reduction());
+    case HighOp::kFilter:
+      return arity == 1 && (plain || n.FilterStage());
+    case HighOp::kMap:
+      return arity == 1 && (plain || n.ProjectionStage());
     default:
-      return arity == 1;
+      return plain && arity == 1;
   }
 }
 Status InvalidInstruction(size_t index, HighOp op, const std::string& reason) {
@@ -530,13 +538,13 @@ Status InvalidInstruction(size_t index, HighOp op, const std::string& reason) {
       "HighIR %" + std::to_string(index) + " " + OpName(op) + ": " + reason);
 }
 
-bool HasJoinKeys(const HighProgram::Node& n) {
+bool HasJoinKeys(const LambOp& n) {
   return n.inputs.size() == 2 &&
          (n.op == HighOp::kJoin || n.op == HighOp::kMergeJoin ||
           n.op == HighOp::kBandJoin || n.op == HighOp::kZigZagJoin);
 }
 
-Status VerifyShape(std::span<const HighProgram::Node> code, size_t index) {
+Status VerifyShape(std::span<const LambOp> code, size_t index) {
   const auto& n = code[index];
   auto invalid = [&](const std::string& why) {
     return InvalidInstruction(index, n.op, why);
@@ -586,7 +594,7 @@ Status VerifyShape(std::span<const HighProgram::Node> code, size_t index) {
   return Status::kSuccess;
 }
 
-Status VerifyInput(std::span<const HighProgram::Node> code) {
+Status VerifyInput(std::span<const LambOp> code) {
   for (size_t i = 0; i < code.size(); ++i) {
     const auto& n = code[i];
     if (!n.regions.empty() || n.feedback || n.recursion)
@@ -628,8 +636,7 @@ size_t LambCardinality::RequestedDop(size_t minimum) const {
   return std::max<size_t>(1, requested);
 }
 
-Status VerifyLamb(std::span<const HighProgram::Node> code,
-                  const HighInput& output) {
+Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
   if (code.empty()) return Status::kSuccess;
   if (output.producer >= code.size() ||
       code[output.producer].ResultType(output.result) != LambType::kRelation ||
@@ -650,11 +657,11 @@ Status VerifyLamb(std::span<const HighProgram::Node> code,
       return invalid("invalid bound operands");
     if (i > output.producer && !owner[i]) return invalid("unowned region");
     const auto* scope = owner.empty() ? nullptr : owner[i];
-    if (n.stage) {
+    if (n.Stage()) {
       if (n.inputs.size() != 1 || n.inputs.front().producer >= i ||
-          n.stage->domain != n.inputs.front().Rows())
+          n.Stage()->domain != n.inputs.front().Rows())
         return invalid("stage row domain does not match input");
-      const auto& input = code[n.stage->domain.producer].schema;
+      const auto& input = code[n.Stage()->domain.producer].schema;
       const auto& required = n.inputs.front().required;
       auto reads = [&](size_t column) {
         return column < required.size() && required[column] == 1;
@@ -664,7 +671,7 @@ Status VerifyLamb(std::span<const HighProgram::Node> code,
             !reads(filter->column) ||
             filter != LambFilterStage::Match(n.predicate, input))
           return invalid("filter stage does not match input");
-      } else if (std::holds_alternative<LambStage::Reduce>(n.stage->attrs)) {
+      } else if (std::holds_alternative<LambStage::Reduce>(n.Stage()->attrs)) {
         if (n.op != HighOp::kReduce || !n.Reduction())
           return invalid("invalid reduction stage");
       } else {
@@ -739,10 +746,10 @@ Status VerifyLamb(std::span<const HighProgram::Node> code,
           return invalid("top-k key outside aggregate");
     }
     if (n.vector_range &&
-        (n.op != HighOp::kScan || !n.scan ||
+        (n.op != HighOp::kScan || !n.Scan() ||
          n.vector_range->schema_col >= n.schema.ColumnCount() ||
-         (n.scan->projection &&
-          n.vector_range->schema_col >= n.scan->projection->size())))
+         (n.Scan()->projection &&
+          n.vector_range->schema_col >= n.Scan()->projection->size())))
       return invalid("vector range outside scan");
     if (n.op == HighOp::kReduce) {
       const auto reduce = n.Reduction();
@@ -937,7 +944,7 @@ HighProgram LambEditor::Finish() && {
   return result;
 }
 
-HighProgram::HighProgram(std::vector<Node> instructions) {
+HighProgram::HighProgram(std::vector<LambOp> instructions) {
   RunLambPipeline(LambEditor(std::move(instructions)));
 }
 
@@ -974,13 +981,13 @@ void HighProgram::RunLambPipeline(LambEditor&& edit) {
         }
       }
       if (stage)
-        node.stage = LambStage{node.inputs.front().Rows(), std::move(stage)};
+        node.attrs = LambStage{node.inputs.front().Rows(), std::move(stage)};
     }
     if (node.op == HighOp::kFilter && !node.predicate_enforced &&
         node.inputs.size() == 1) {
       if (auto filter = LambFilterStage::Match(
               node.predicate, nodes_[node.inputs.front().producer].schema))
-        node.stage = LambStage{node.inputs.front().Rows(), *filter};
+        node.attrs = LambStage{node.inputs.front().Rows(), *filter};
     }
   }
   for (size_t i = 0; i < nodes_.size(); ++i)
@@ -1005,7 +1012,7 @@ void HighProgram::BindInstructions() {
       fail(st.GetMessage());
       return;
     }
-    n.stage.reset();
+    if (n.Stage()) n.attrs = std::monostate{};
     if (n.op == HighOp::kReduce) {
       const auto& rows = cardinality_[n.inputs.front().producer];
       n.input_rows = rows.rows.value_or(0);
@@ -1053,7 +1060,7 @@ void HighProgram::BindInstructions() {
       if (compound) reduce->final_filter = bind(bind, n.predicate);
       bindings->Seal();
       reduce->bindings = std::move(bindings);
-      n.stage = LambStage{n.inputs.front().Rows(), std::move(reduce)};
+      n.attrs = LambStage{n.inputs.front().Rows(), std::move(reduce)};
     }
     ++index;
   }
@@ -1310,8 +1317,8 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
       exact(n.input_rows);
       out.access_rows = n.input_rows;
     } else if (n.op == HighOp::kValues) {
-      exact(n.rows->size());
-      out.access_rows = n.rows->size();
+      exact(n.Values()->size());
+      out.access_rows = n.Values()->size();
     } else if (n.op == HighOp::kEmpty) {
       exact(0);
       out.access_rows = 0;
@@ -1424,8 +1431,7 @@ bool CoversDistinct(const Schema& schema, std::span<const LambOrderKey> keys) {
   return true;
 }
 
-bool CoversPartition(const HighProgram::Node& window,
-                     const HighProgram::Node& input) {
+bool CoversPartition(const LambOp& window, const LambOp& input) {
   if (window.columns.empty() || input.provided_order.empty()) return false;
   std::vector<const WindowFunctionCallExpression*> calls;
   for (const auto& column : window.columns)
@@ -1531,7 +1537,7 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
                                      ContainsParameterSlot(n.predicate))))
       continue;
     size_t id = n.inputs.front().producer;
-    std::vector<const Node*> maps;
+    std::vector<const LambOp*> maps;
     while (edit.Users(id).size() == 1 && !nodes_[id].shared_cte) {
       const auto& step = nodes_[id];
       if (step.op == HighOp::kMap && !step.projection.empty())
@@ -1600,15 +1606,15 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
       target.ranking_limit = HighRankingLimit{*slot - width, cap};
       continue;
     }
-    if (target.op != HighOp::kScan || !maps.empty() || !target.scan ||
-        !target.scan->table || target.scan->lock_rows ||
-        target.scan->max_rows != kMaxSizeT ||
+    if (target.op != HighOp::kScan || !maps.empty() || !target.Scan() ||
+        !target.Scan()->table || target.Scan()->lock_rows ||
+        target.Scan()->max_rows != kMaxSizeT ||
         platform::EnvTruthy("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN") ||
         ContainsVolatileCall(n.predicate))
       continue;
     CosineRangeFilter range;
     if (!TryExtractCosineRangeFilter(n.predicate, input, &range)) continue;
-    if (const auto& projection = target.scan->projection;
+    if (const auto& projection = target.Scan()->projection;
         projection && range.schema_col >= projection->size())
       continue;
     target.vector_range = std::make_shared<CosineRangeFilter>(std::move(range));
@@ -1646,7 +1652,7 @@ void HighProgram::AnalyzeLiveness() {
   }
 }
 
-Status HighProgram::BindOperands(Node& n) {
+Status HighProgram::BindOperands(LambOp& n) {
   const auto& input = n.inputs.empty() || n.op == HighOp::kSet
                           ? n.schema
                           : nodes_[n.inputs[0].producer].schema;
@@ -1668,7 +1674,7 @@ Status HighProgram::BindOperands(Node& n) {
   return Status::kSuccess;
 }
 
-void HighProgram::Propagate(Node& node) {
+void HighProgram::Propagate(LambOp& node) {
   if (node.inputs.empty()) return;
 
   auto& in = node.inputs.front().required;
@@ -1753,7 +1759,7 @@ void HighProgram::Propagate(Node& node) {
       if (node.predicate) {
         // Keyed joins may evaluate the residual on a separately bound
         // schema. The nested loop binds its predicate on the two streams.
-        if (!node.join || node.join->lookup || !node.left_keys.empty() ||
+        if (!node.Join() || node.Join()->lookup || !node.left_keys.empty() ||
             !node.right_keys.empty() || !node.regions.empty())
           break;
         auto needed = node.live;
@@ -1824,7 +1830,7 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
                       body.cardinality_.end());
   for (auto& n : body.nodes_) {
     n.origin.region += region_base;
-    if (n.stage) n.stage->domain.producer += region.begin;
+    if (n.Stage()) n.Stage()->domain.producer += region.begin;
     for (auto& edge : n.inputs) edge.producer += region.begin;
     if (n.repeat) {
       n.repeat->rows.producer += region.begin;
@@ -1833,7 +1839,7 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
     if (auto prior = n.Reduction(); prior && !prior->transitions.empty()) {
       auto local = std::make_shared<LambReduction>(*prior);
       for (auto& t : local->transitions) t.state.producer += region.begin;
-      n.stage->attrs = std::move(local);
+      n.Stage()->attrs = std::move(local);
     }
     if (n.feedback) *n.feedback += region.begin;
     for (auto& call : n.regions) {
@@ -1905,12 +1911,12 @@ std::string HighProgram::Explain() const {
             << " column=" << item.input;
     if (auto filter = n.FilterStage())
       out << " select_i64=%" << i << ".1 column=" << filter->column;
-    if (n.stage) out << " domain=%" << n.stage->domain.producer;
+    if (n.Stage()) out << " domain=%" << n.Stage()->domain.producer;
     if (n.op == HighOp::kPublishedInput) out << " ready=%" << i << ".1";
-    if (n.command) {
-      out << " " << StatementTypeName(n.command->opcode);
-      if (n.command->mode == HighCommand::Mode::kReplay) out << " replay";
-      if (n.command->mode == HighCommand::Mode::kExplain) out << " explain";
+    if (n.Command()) {
+      out << " " << StatementTypeName(n.Command()->opcode);
+      if (n.Command()->mode == HighCommand::Mode::kReplay) out << " replay";
+      if (n.Command()->mode == HighCommand::Mode::kExplain) out << " explain";
     }
     if (n.feedback) out << " feedback=%" << *n.feedback;
     for (const auto& region : n.regions) {

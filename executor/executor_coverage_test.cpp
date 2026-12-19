@@ -1295,7 +1295,7 @@ TEST(ExecutorCoverageTest, DirectExecutorsAndPipelineLoweringCoverage) {
       auto& node = replacement.front();
       node.op = HighOp::kValues;
       node.schema = plan->GetSchema();
-      node.rows = std::make_shared<const std::vector<Row>>(std::vector<Row>{
+      node.attrs = std::make_shared<const std::vector<Row>>(std::vector<Row>{
           Row({Value(int64_t{1}), Value(int64_t{2}), Value("x")})});
       return replacement;
     };

@@ -14,7 +14,7 @@ namespace tinylamb {
 // liveness analysis. No binder or optimizer object is needed by the backend.
 using HighBinder = std::function<HighProgram::Tail(const Plan&)>;
 // Bind a frontend source as an instruction, before attaching plan parents.
-[[nodiscard]] Plan BindHighLeaf(HighProgram::Node leaf);
+[[nodiscard]] Plan BindHighLeaf(LambOp leaf);
 // Compose frontend instructions with a producer before assigning SSA IDs.
 [[nodiscard]] Plan BindHighTail(Plan input, HighProgram::Tail tail);
 [[nodiscard]] HighScan ImportScan(const PlanBase& plan);
