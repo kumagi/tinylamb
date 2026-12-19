@@ -2450,7 +2450,7 @@ struct OocGroupAggSink::CompactLayout {
 
 struct OocGroupAggSink::CompactState {
   static constexpr uint32_t kEmptyBucket = std::numeric_limits<uint32_t>::max();
-  static constexpr uint64_t kMaxDenseSpan = 4096;
+  static constexpr uint64_t kMaxDenseSpan = 16384;
   static constexpr size_t kDenseTableBytes = kMaxDenseSpan * sizeof(uint32_t);
   static constexpr uint8_t kKindMask = 0x07U;
   static constexpr uint8_t kKindEmpty = 0U;
