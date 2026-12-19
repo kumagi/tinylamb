@@ -1109,7 +1109,8 @@ void Logger::SetRecycleBoundaryValidator(std::function<bool(lsn_t)> validator) {
   recycle_boundary_validator_ = std::move(validator);
 }
 
-lsn_t Logger::RecycleUpTo(lsn_t floor) {
+lsn_t Logger::RecycleUpTo(lsn_t floor,
+                          const std::function<void(lsn_t)>& retire) {
   uint64_t start = 0, hi = 0;
   std::function<bool(lsn_t)> validator;
   {
@@ -1119,8 +1120,11 @@ lsn_t Logger::RecycleUpTo(lsn_t floor) {
     validator = recycle_boundary_validator_;
   }
   auto advance = [&](uint64_t next) {
-    std::scoped_lock g(segment_mu_);
-    lowest_segment_ = std::max(lowest_segment_, next);
+    {
+      std::scoped_lock g(segment_mu_);
+      lowest_segment_ = std::max(lowest_segment_, next);
+    }
+    if (retire) retire(SegBase(next, segment_size_));
   };
   lsn_t recycled = 0;
   for (uint64_t i = start; i < hi; ++i) {

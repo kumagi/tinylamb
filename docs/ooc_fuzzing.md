@@ -65,6 +65,12 @@ are slightly looser: the budget-invariance relaxed reference run tolerates
 `kMemoryLimitExceeded`, temp-capped errors, and any error in lenient replay).
 Anything else is a finding.
 
+At PreCommit, an explicit temporary space cap can exhaust the spill store.
+Only the corresponding spill limit error with an active cap enters the
+ambiguous-commit check outside injection. After abort or fail-stop recovery,
+the ordered rows of every model table must match one whole pre-commit or
+post-commit image under relaxed statement budgets. A mismatch remains a finding.
+
 ## Running it
 
 ```bash

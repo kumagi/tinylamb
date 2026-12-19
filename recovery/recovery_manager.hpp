@@ -59,6 +59,8 @@ class RecoveryManager {
                   size_t segment_size = size_t{16} << 20);
   ~RecoveryManager();
 
+  // Only after the logger has actually recycled a whole WAL prefix.
+  void RetireReadSegments(lsn_t retained);
   void SetLogger(Logger* logger) { logger_ = logger; }
   [[nodiscard]] size_t CachedReadFdCountForTest() const;
   [[nodiscard]] uint64_t ReadFdOpenCountForTest() const noexcept {
@@ -135,6 +137,7 @@ class RecoveryManager {
   bool fixed_size_segments_{false};
   // Deferred to RecoverFrom so format lookup failures never fail-open.
   Status format_status_{Status::kSuccess};
+  size_t first_retained_segment_{0};  // guarded by read_fd_mutex_
   mutable std::list<size_t> read_fd_lru_;
   mutable std::unordered_map<size_t, CachedReadFd> segment_fds_;
   mutable std::atomic<uint64_t> read_fd_open_count_{0};

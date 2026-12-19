@@ -11,6 +11,7 @@
 #include "common/scope_exit.hpp"
 #include "page/page_manager.hpp"
 #include "recovery/logger.hpp"
+#include "recovery/recovery_manager.hpp"
 #include "transaction/transaction.hpp"
 #include "transaction/transaction_manager.hpp"
 
@@ -220,7 +221,9 @@ StatusOr<lsn_t> CheckpointManager::WriteCheckpoint(
   RETURN_IF_FAIL(log.WaitForDurable(snap_lsn));
   RETURN_IF_FAIL(pm_->WriteFuzzyCheckpoint(replay_lsn));
   try {
-    log.RecycleUpTo(replay_lsn);
+    log.RecycleUpTo(replay_lsn, [rm = tm_->recovery_](lsn_t retained) {
+      if (rm) rm->RetireReadSegments(retained);
+    });
     log.AdviseOldBytesDurable(replay_lsn);
   } catch (...) {
     return StatusFromCurrentException("WAL recycle failed after checkpoint");

@@ -139,7 +139,9 @@ class Logger final {
   void AdviseOldBytesDurable(lsn_t before) const;
   // Deletes whole segments strictly below `floor` (never current_segment_),
   // checking the boundary validator; returns the new lowest retained LSN or 0.
-  lsn_t RecycleUpTo(lsn_t floor);
+  // Notify outside segment_mu_ after each removed segment. A long sweep
+  // must not pin all unlinked segment descriptors until its final fsync.
+  lsn_t RecycleUpTo(lsn_t floor, const std::function<void(lsn_t)>& retire = {});
   void SetRecycleBoundaryValidator(std::function<bool(lsn_t)> validator);
   [[nodiscard]] lsn_t LowestRetainedLSN() const;
 

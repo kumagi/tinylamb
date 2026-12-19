@@ -374,6 +374,9 @@ struct RecoveryDetail {
     rm.read_fd_open_count_.fetch_add(1, std::memory_order_relaxed);
     std::shared_ptr<ReadFd> evicted;
     std::scoped_lock lock(rm.read_fd_mutex_);
+    // An open begun before unlink may finish after cache retirement.
+    // The current reader can finish with its own pin, without republishing.
+    if (idx < rm.first_retained_segment_) return fd;
     if (auto hit = lookup()) {
       evicted = std::move(fd);
       return hit;
@@ -1290,6 +1293,24 @@ RecoveryManager::ReadFd::~ReadFd() {
 
 RecoveryManager::~RecoveryManager() {
   RecoveryDetail::ClearSegmentFdCache(*this);
+}
+
+void RecoveryManager::RetireReadSegments(lsn_t retained) {
+  std::array<std::shared_ptr<ReadFd>, kMaxCachedReadFds> retired;
+  size_t count = 0;
+  std::scoped_lock lock(read_fd_mutex_);
+  first_retained_segment_ = std::max(
+      first_retained_segment_, Logger::SegmentIndex(retained, segment_size_));
+  for (auto it = segment_fds_.begin(); it != segment_fds_.end();) {
+    if (it->first >= first_retained_segment_) {
+      ++it;
+      continue;
+    }
+    read_fd_lru_.erase(it->second.lru_it);
+    retired[count++] = std::move(it->second.fd);
+    it = segment_fds_.erase(it);
+  }
+  // Destruction after unlocking leaves active readers' shared pins intact.
 }
 
 size_t RecoveryManager::CachedReadFdCountForTest() const {

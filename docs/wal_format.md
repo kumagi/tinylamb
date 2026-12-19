@@ -37,7 +37,10 @@ waits for WAL durability, and persists committed row/LSM state with that replay
 anchor in `<db>.db`.
 The snapshot magic is `TLSMCKP1`, version 5 (includes the out-of-line blob store directory). Incremental LSM checkpointing tracks per-tree dirty state since the last checkpoint so unmodified LSM trees reuse their existing disk runs without rewriting unchanged SSTables while preserving the same `TLSMCKP1` v5 format and replay-anchor invariant. It has no DPT/ATT and no checkpoint
 WAL records or `.last_checkpoint` sidecar are emitted. Successful publication
-allows whole WAL segments below the anchor to be recycled. There is no
+allows whole WAL segments below the anchor to be recycled. After recycling,
+the recovery reader drops its cached descriptors below the actual retained
+boundary. In-flight readers keep their own pins until they finish. An open
+that races with recycling cannot repopulate the retired prefix. There is no
 full-page-image geometry requirement or full-page-image retention term.
 See [recovery invariants](recovery_invariants.md) and
 [page format](page_format.md).

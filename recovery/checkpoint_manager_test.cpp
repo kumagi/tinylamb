@@ -644,6 +644,18 @@ TEST(CheckpointManagerRecycleValidatorTest,
   ASSERT_TRUE(result.HasValue());
   EXPECT_GT(result.Value(), 4096U);
   EXPECT_EQ(logger->LowestRetainedLSN(), 0U);
+
+  LogRecord record;
+  ASSERT_TRUE(rm->ReadLog(0, &record));
+  ASSERT_GT(rm->CachedReadFdCountForTest(), 0U);
+  logger->SetRecycleBoundaryValidator(
+      [&](lsn_t lsn) { return rm->ReadLog(lsn, &record); });
+
+  ASSERT_TRUE(cm->WriteCheckpoint().HasValue());
+
+  ASSERT_GT(logger->LowestRetainedLSN(), 0U);
+  EXPECT_FALSE(rm->ReadLog(0, &record));
+  EXPECT_TRUE(rm->ReadLog(logger->LowestRetainedLSN(), &record));
 }
 
 TEST(CheckpointManagerNullTest, WriteCheckpointWithoutPageManagerReturnsError) {

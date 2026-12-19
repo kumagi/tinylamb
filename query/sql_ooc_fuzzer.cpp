@@ -1416,7 +1416,10 @@ class OocSession {
   std::string OpCommit() {
     const Status st = ActiveContext().PreCommit();
     if (st != Status::kSuccess) {
-      if (injecting_ && TolerableUnderInjection(st.GetCode())) {
+      const bool capped =
+          TempCapped() && st.GetCode() == StatusCode::kNoSpace &&
+          st.GetMessage() == "spill store temporary space limit exceeded";
+      if (capped || (injecting_ && TolerableUnderInjection(st.GetCode()))) {
         return ResolveAmbiguousCommit(st);
       }
       return "PreCommit failed: " + ToString(st) + "\n";
@@ -1427,11 +1430,11 @@ class OocSession {
     return "";
   }
 
-  // True when every table of `tables` answers its count/sum probe exactly.
+  // Check every cell: a torn change can preserve counts, sums and lengths.
   bool ImageMatches(const std::vector<MTable>& tables) {
     // NOLINTNEXTLINE(readability-use-anyofallof) explicit loop is clearer here
     for (const MTable& t : tables) {
-      CheckSpec spec = CountSpec(t);
+      CheckSpec spec = TableSpec(t, true);
       SqlOutcome o = RunSql(ActiveContext(), spec.sql);
       if (!o.ok || o.rows != spec.expected) {
         return false;
@@ -1440,7 +1443,7 @@ class OocSession {
     return true;
   }
 
-  // A commit that failed under an injected fault must still be atomic: the
+  // A commit that failed under resource pressure must still be atomic: the
   // database holds either the whole transaction or none of it.
   std::string ResolveAmbiguousCommit(const Status& st) {
     DisarmAndDetect();
@@ -1469,7 +1472,7 @@ class OocSession {
       ctx_.emplace(db_->BeginContext());
     }
     // The ambiguous-commit probes must run with relaxed knobs: under the
-    // session's tight budgets a count/sum probe legitimately fails with
+    // session's tight budgets a table scan legitimately fails with
     // kMemoryLimitExceeded, which ImageMatches would misread as "image does
     // not match" and report a bogus torn transaction.
     const Knobs session = CurrentKnobs();
@@ -1495,7 +1498,7 @@ class OocSession {
       return "";
     }
     return "commit failed with " + ToString(st) +
-           " under an injected fault and left a torn image: the tables match "
+           " under pressure and left a torn image: the tables match "
            "neither the pre-transaction nor the post-transaction state\n";
   }
 
@@ -1689,6 +1692,18 @@ class OocSession {
     return count == 0 ? Nul() : CellI(sum);
   }
 
+  static CheckSpec TableSpec(const MTable& t, bool ordered) {
+    CheckSpec s;
+    s.sql = "SELECT k, g, v, t, pad FROM " + t.name +
+            (ordered ? " ORDER BY k" : "");
+    s.ordered = ordered;
+    for (const auto& [k, r] : t.rows) {
+      s.expected.push_back(
+          Join({CellI(k), CellI(r.g), OptI(r.v), TagS(r.tag), CellS(r.pad)}));
+    }
+    return s;
+  }
+
   static CheckSpec CountSpec(const MTable& t) {
     int64_t n = 0;
     int64_t sk = 0;
@@ -1787,15 +1802,7 @@ class OocSession {
     if (kind == "count") {
       spec = CountSpec(*t);
     } else if (kind == "full" || kind == "scan") {
-      CheckSpec s;
-      s.sql = "SELECT k, g, v, t, pad FROM " + t->name +
-              (kind == "full" ? " ORDER BY k" : "");
-      s.ordered = kind == "full";
-      for (const auto& [k, r] : t->rows) {
-        s.expected.push_back(
-            Join({CellI(k), CellI(r.g), OptI(r.v), TagS(r.tag), CellS(r.pad)}));
-      }
-      spec = std::move(s);
+      spec = TableSpec(*t, kind == "full");
     } else if (kind == "range" && args.size() == 4) {
       spec = RangeSpec(*t, args[0], args[1], args[2], args[3]);
     } else if (kind == "agg") {
