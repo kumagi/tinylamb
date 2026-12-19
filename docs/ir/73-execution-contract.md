@@ -312,8 +312,9 @@ EXPLAIN ANALYZE の各カウンタはバッチ制御の `llvm_stages` と独立�
 | カウンタ | 計数単位 |
 |---|---|
 | `lamb_select_jit_batches` | 単独の数値比較カーネルの完了回数 |
-| `lamb_project_jit_batches` | 単独の整数射影カーネルの列ごとの呼び出し回数。桁あふれで破棄した分も含む |
+| `lamb_project_jit_batches` | 単独の数値射影カーネルの列ごとの呼び出し回数。桁あふれで破棄した分も含む |
 | `lamb_fused_jit_batches` | 融合結果を採用したバッチ数。全行を除外した場合も含む。個別の 2 カウンタには重複計上しない |
+| `lamb_agg_batches` / `lamb_agg_jit_attempts` | 集約引数を SSA で評価した延べバッチ数と、うち LLVM を試した回数。Combine で各ワーカーの数を一度だけ実行サマリに加える |
 | `jit_probe_batches` | 整数キーのハッシュ結合で `JitProbe::FindBatch` が実行した探索窓の数。1 回の上限は 64 行。重複チェーンの続きを返すだけの呼び出しや個別のバケット探索は含めない |
 | `jit_group_agg` | コンパクト集約の更新カーネルの呼び出し回数。通常処理に戻すために完了件数 0 を返した場合も含む。メモリ確保失敗は計上せずエラーを伝える |
 

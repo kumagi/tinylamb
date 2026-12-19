@@ -1292,7 +1292,7 @@ TEST(HighProgramTest, ReductionBindsSparseTypedOperandsThroughLowering) {
   EXPECT_FALSE(VerifyLamb(broken, high.Output()).ok());
 
   PipelineLoweringOptions opts;
-  opts.capture_explain = true;
+  opts.capture_explain = false;
   opts.requested_dop = 1;
   ASSIGN_OR_ASSERT_FAIL(Executor, exec,
                         PipelineLowering::LowerToExecutor(plan, ctx, opts));
@@ -1303,9 +1303,12 @@ TEST(HighProgramTest, ReductionBindsSparseTypedOperandsThroughLowering) {
   ASSERT_SUCCESS(exec->GetStatus());
   std::ostringstream dump;
   exec->Dump(dump, 0);
-  if (BytecodeEnabled())
-    EXPECT_NE(dump.str().find("lamb_agg_batches=1 "), std::string::npos)
-        << dump.str();
+  const bool jit = BytecodeEnabled() && JitInt64Kernels::Available() &&
+                   !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+  const auto expected = std::string(" lamb_agg_batches=") +
+                        (BytecodeEnabled() ? "1" : "0") +
+                        " lamb_agg_jit_attempts=" + (jit ? "1 " : "0 ");
+  EXPECT_NE(dump.str().find(expected), std::string::npos) << dump.str();
 }
 
 TEST(HighProgramTest, SelectedReductionMixesPhysicalAndComputedOperands) {
@@ -1351,6 +1354,26 @@ TEST(HighProgramTest, SelectedReductionMixesPhysicalAndComputedOperands) {
     sink.BindReduction(edge.Rows(), edge.Multiplicity(reduce->bindings->use),
                        reduce->bindings, reduce->child_stages);
   };
+  if (BytecodeEnabled()) {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 3);
+    OocGroupAggSink sink(schema, keys, aggs, output);
+    bind(sink);
+    ASSERT_SUCCESS(sink.Init(&ctx, 3));
+
+    ASSERT_SUCCESS(sink.Consume(&ctx, 0, input));
+    ASSERT_SUCCESS(sink.Consume(&ctx, 2, input));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSERT_SUCCESS(sink.Finalize(&ctx).GetStatus());
+
+    const auto metrics = ctx.Snapshot();
+    EXPECT_EQ(metrics.lamb_agg_batches, 4U);
+    EXPECT_EQ(metrics.lamb_agg_jit_attempts,
+              JitInt64Kernels::Available() &&
+                      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")
+                  ? 4U
+                  : 0U);
+  }
   for (bool stage : {false, true}) {
     for (bool spill : {false, true}) {
       PipelineContext ctx(nullptr, QueryMemoryGrant{});

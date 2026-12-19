@@ -4310,10 +4310,7 @@ Status OocGroupAggSink::OnSpillRequested(PipelineContext* ctx,
 }
 
 Status OocGroupAggSink::Combine(PipelineContext* ctx) {
-  if (combined_ || workers_.empty()) {
-    combined_ = true;
-    return Status::kSuccess;
-  }
+  if (combined_) return Status::kSuccess;
   combined_ = true;
   bool any_spilled = false;
   std::vector<size_t> spilled_workers;
@@ -4321,10 +4318,20 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
     if (workers_[wi] == nullptr) {
       continue;
     }
+    lamb_agg_batches_ += workers_[wi]->lamb_agg_batches_;
+    lamb_agg_jit_attempts_ += workers_[wi]->lamb_agg_jit_attempts_;
     if (workers_[wi]->partition_.Partitioned()) {
       any_spilled = true;
       spilled_workers.push_back(wi);
     }
+  }
+  // Publish once after all local counters are stable. A compact execution
+  // profile does not retain the sink for per-operator EXPLAIN.
+  if (lamb_agg_batches_) {
+    ctx->lamb_agg_batches.fetch_add(lamb_agg_batches_,
+                                    std::memory_order_relaxed);
+    ctx->lamb_agg_jit_attempts.fetch_add(lamb_agg_jit_attempts_,
+                                         std::memory_order_relaxed);
   }
   if (!any_spilled) {
     return Status::kSuccess;
@@ -6158,10 +6165,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         std::move(chunks), label_ + "Output", std::move(out_guard),
         std::move(out_cache));
   };
+  if (!combined_) RETURN_IF_FAIL(Combine(ctx));
   if (!workers_.empty()) {
-    if (!combined_) {
-      RETURN_IF_FAIL(Combine(ctx));
-    }
     bool any_spilled = false;
     std::vector<size_t> active_indices;
     active_indices.reserve(workers_.size());
@@ -6177,8 +6182,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       FlushOocPeakMemory(w->mem_bytes_, &w->last_reported_peak_bytes_);
       total_input_rows_ += w->total_input_rows_;
       group_agg_jit_batches_ += w->group_agg_jit_batches_;
-      lamb_agg_batches_ += w->lamb_agg_batches_;
-      lamb_agg_jit_attempts_ += w->lamb_agg_jit_attempts_;
       folded_rows_ += w->folded_rows_;
       represented_rows_ += w->represented_rows_;
       representative_rows_ += w->representative_rows_;
