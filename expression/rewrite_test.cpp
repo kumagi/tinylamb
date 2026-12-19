@@ -326,6 +326,24 @@ TEST(ExpressionRewriteTest, BooleanIdentity) {
             TypeTag::kColumnValue);
 }
 
+TEST(ExpressionRewriteTest, LogicalRewritePreservesInvalidNestedOperand) {
+  const ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  const auto nil = ConstantValueExp(Value());
+  const auto bad = ConstantValueExp(Value(0.0));
+  const auto invalid = BinaryExpressionExp(nil, BinaryOperation::kOr, bad);
+  const auto lhs = BinaryExpressionExp(nil, BinaryOperation::kAnd, invalid);
+  const auto condition = BinaryExpressionExp(lhs, BinaryOperation::kOr,
+                                             ConstantValueExp(Value(true)));
+
+  for (const auto& expr : {invalid, lhs, condition}) {
+    const auto rewritten = rewriter.Rewrite(expr);
+
+    ASSERT_FALSE(expr->TryEvaluate(Row{}, Schema{}).HasValue());
+    EXPECT_FALSE(rewritten->TryEvaluate(Row{}, Schema{}).HasValue())
+        << expr->ToString() << " became " << rewritten->ToString();
+  }
+}
+
 TEST(ExpressionRewriteTest, BooleanIdentityRefusesNonBoolean) {
   const ExpressionRewriter rewriter(ExpressionRuleSet::Default());
   auto rewrite = [&](const Expression& e) { return rewriter.Rewrite(e); };

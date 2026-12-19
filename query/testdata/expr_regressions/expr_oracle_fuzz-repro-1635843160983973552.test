@@ -1,0 +1,9 @@
+-- tinylamb-expr-oracle-test v1
+-- seed: 1635843160983973552
+-- sql-escaped: SELECT NULLIF((NOT (NOT ('%a_' LIKE '\n \\''))), ((CAST(NULL AS BOOL) AND (CAST(NULL AS BOOL) OR 0.0)) OR (CASE WHEN ENDS_WITH('	%', 'a') THEN (NOT (NOT FALSE)) ELSE (CAST(0 AS UINT64) <= 1140721839785496) END)));
+-- sexpr-escaped: (nullif (not (not (like (s '%a_') (s '\n ''')))) (or (and (n bool) (or (n bool) (f 0))) (case ((ends_with (s '	%') (s 'a')) (not (not (b false)))) (le (i 0) (i 1140721839785496)))))
+-- reference: THROW(OR requires BOOL operands)
+-- actual: REWRITE-MISMATCH shrunk=nullif(NULL, ((NULL AND 0) OR NULL)) | engine skipped
+-- engine_ran: false
+-- extended_ops: true
+-- failure: rewrite equivalence failed

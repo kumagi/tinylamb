@@ -2063,7 +2063,9 @@ E R_Idemp(const EB& b) {
 }
 E R_Absorb(const EB& b) {
   const E& x = b.at("x");
-  return (!NoThrow(b.at("y")) || NonBool(x) || !SafeDup(x)) ? E{} : x;
+  const E& y = b.at("y");
+  // Evaluating y may succeed while consuming it as a boolean still fails.
+  return (!NoThrow(y) || NonBool(y) || NonBool(x) || !SafeDup(x)) ? E{} : x;
 }
 E R_CanonCmp(const E& e, const EB& b) {
   const BO op = AsBin(e).Op();

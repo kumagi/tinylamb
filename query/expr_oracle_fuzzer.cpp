@@ -344,19 +344,39 @@ static std::string ShellSingleQuote(std::string_view value) {
 std::string SerializeExprOracleTest(const ExprOracleTrace& trace) {
   std::string out = std::string(kTestHeader) + "\n";
   out += "-- seed: " + std::to_string(trace.seed) + "\n";
-  out += "-- sql: " + trace.sql + "\n";
-  out += "-- sexpr: " + trace.sexpr + "\n";
-  out += "-- reference: " + trace.reference + "\n";
-  out += "-- actual: " + trace.actual + "\n";
+  auto field = [&](std::string_view name, const std::string& value) {
+    out += "-- ";
+    if (value.find_first_of("\r\n") == std::string::npos) {
+      out += std::string(name) + ": " + value + "\n";
+      return;
+    }
+    out += std::string(name) + "-escaped: ";
+    for (char c : value) {
+      if (c == '\n')
+        out += "\\n";
+      else if (c == '\r')
+        out += "\\r";
+      else {
+        if (c == '\\') out += '\\';
+        out += c;
+      }
+    }
+    out += '\n';
+  };
+  field("sql", trace.sql);
+  field("sexpr", trace.sexpr);
+  field("reference", trace.reference);
+  field("actual", trace.actual);
   out += std::string("-- engine_ran: ") +
          (trace.engine_ran ? "true" : "false") + "\n";
   out += std::string("-- extended_ops: ") +
          (trace.extended_ops ? "true" : "false") + "\n";
   if (!trace.failure.empty()) {
-    out += "-- failure: " + trace.failure + "\n";
+    field("failure", trace.failure);
   }
-  out += "-- cross-check: printf '%s' " + ShellSingleQuote(trace.sexpr) +
-         " | python3 scripts/expr_oracle.py\n";
+  if (trace.sexpr.find_first_of("\r\n") == std::string::npos)
+    out += "-- cross-check: printf '%s' " + ShellSingleQuote(trace.sexpr) +
+           " | python3 scripts/expr_oracle.py\n";
   return out;
 }
 
@@ -379,6 +399,33 @@ bool ParseExprOracleTest(std::string_view text, ExprOracleTrace* trace) {
     if (line.starts_with("-- tinylamb-expr-oracle-test")) {
       saw_header = true;
       continue;
+    }
+    // Decode only explicitly tagged fields so existing backslashes stay
+    // literal.
+    const auto marker = line.find("-escaped: ");
+    if (marker != std::string::npos && line.find(':') == marker + 8) {
+      std::string decoded = line.substr(0, marker) + ": ";
+      for (size_t i = marker + 10; i < line.size(); ++i) {
+        if (line[i] != '\\') {
+          decoded += line[i];
+          continue;
+        }
+        if (++i == line.size()) return false;
+        switch (line[i]) {
+          case 'n':
+            decoded += '\n';
+            break;
+          case 'r':
+            decoded += '\r';
+            break;
+          case '\\':
+            decoded += '\\';
+            break;
+          default:
+            return false;
+        }
+      }
+      line = std::move(decoded);
     }
     auto consume = [&](const std::string& tag, std::string* value) {
       if (!line.starts_with(tag)) {

@@ -464,6 +464,21 @@ TEST_P(ExprOracleExtendedTest, SeededExtendedOpsHoldOracles) {
 INSTANTIATE_TEST_SUITE_P(SeedShards, ExprOracleExtendedTest,
                          ::testing::Range(uint32_t{0}, kExtendedOpsShards));
 
+TEST(ExprOracleFuzzer, ReplayLogicalAbsorptionWithMultilineLiteral) {
+  ExprOracleTrace trace;
+  trace.seed = 1635843160983973552ULL;
+  trace.extended_ops = true;
+  ExprGenConfig config;
+  config.extended_ops = true;
+  std::mt19937 rng(static_cast<uint32_t>(trace.seed));
+  ASSERT_EQ(RunExprOracleIteration(rng, false, &trace, config), "");
+
+  ExprOracleTrace parsed;
+  ASSERT_TRUE(ParseExprOracleTest(SerializeExprOracleTest(trace), &parsed));
+  EXPECT_EQ(parsed, trace);
+  EXPECT_EQ(ReplayExprOracleTrace(parsed, false), "");
+}
+
 // Failure->file->replay pipeline: serialize/parse round-trips, replay of a
 // healthy trace holds, and a tampered trace is reported, not replayed clean.
 TEST(ExprOracleFuzzer, TestFileRoundTripAndReplay) {

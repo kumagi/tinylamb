@@ -11,7 +11,9 @@ for the rows and types it claims to support.
 Vectorized executors (`Selection`, `Projection`) compile supported expression
 subtrees into a **`BytecodeProgram`** via `BytecodeCompiler`:
 
-1. `ExpressionRewriter` constant-folds where possible.
+1. `ExpressionRewriter` constant-folds where possible. Boolean absorption
+   must preserve errors from validating a discarded operand as BOOL, even
+   when evaluating the operand itself succeeds.
 2. Supported nodes become a stack program (`BytecodeOp` + typed operands).
 3. `BytecodeProgram::TryEvaluateBatch` evaluates every row using
    **`TryEvaluateBinary` and `TryEvaluateUnary`** (plus typed fast kernels) —
