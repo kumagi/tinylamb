@@ -35,6 +35,29 @@ Worker spill was zero. Peak RSS across the main five-query runs changed from
 84,616 to 81,472 KiB on the client and 229,504 to 229,700 KiB on the worker.
 The measurement sources and logs are in `/mnt/sandbox/bigbench-b1/report`.
 
+## 2026-12-20 — Replay SELECT from LambIR, TPC-H SF1
+
+Compared `d53765d8` with `475178bf` using the native LLVM Release runner.
+The Q1–Q22 protocol and ratios match the entry below. The first measurement
+overlapped a build and fuzzing. Warm totals were 3249.13 → 2572.93 ms at 1T
+and 585.50 → 611.85 ms at 8T. A repeat without builds pinned both binaries
+to CPUs 0–7 on eight separate cores. Fuzzing continued during the repeat
+and the one-minute host load went from 14.26 to 13.62.
+
+| Threads | Before ms | After ms | Geomean | Median | p90 | Wins | Drop best | Peak RSS KiB before / after |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2390.14 | 2258.30 | 0.955 | 0.959 | 0.996 | 20/22 | 0.959 | 1450780 / 1452504 |
+| 8 | 495.96 | 511.87 | 1.042 | 1.052 | 1.112 | 6/22 | 1.048 | 1421712 / 1432448 |
+
+Each measurement matched all 352 result pairs with zero spills. On the
+repeat, warm preparation totals fell from 9.39 to 6.05 ms at 1T and from
+8.97 to 6.56 ms at 8T. Mean first rounds including preparation were
+3263.92 → 3204.15 ms and 1444.90 → 1398.99 ms respectively. The four
+total and geomean metrics passed the 10% gate in both measurements.
+Scaling fell from 4.82× to 4.41×. Warm 8T execution regressed 3.2% on the
+repeat, with the largest ratios on Q2 (1.18) and Q11 (1.16). These runs
+precede isolated slot binding and direct LLVM stage generation.
+
 ## 2026-12-20 — LambIR consumer hints, order, DOP and RPT, TPC-H SF1
 
 This checkpoint compares the previous cardinality build with the first
