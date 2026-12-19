@@ -686,7 +686,6 @@ struct PipelineGraph {
   std::vector<std::shared_ptr<const PipelineLoop>> loops;
   void CompileRegionControl();
   std::vector<LowControl> batches;
-  std::optional<LowControl> barrier;
   Status Activate(TransactionContext&,
                   const std::shared_ptr<const PipelineFrame>&,
                   std::vector<PipelineStageState>&, SharedCteStates&) const;

@@ -1343,8 +1343,9 @@ TEST(HighProgramTest,
   ASSERT_NE(step.target, nullptr);
   ASSERT_EQ(step.target->stages.size(), 2u);
   ASSERT_EQ(step.target->batches.size(), 2u);
-  ASSERT_TRUE(step.target->barrier.has_value());
-  const auto* barrier = &*step.target->barrier;
+  const auto* batches = step.target->batches.data();
+  const auto completion = step.target->stages.front().completion;
+  ASSERT_TRUE(completion);
   const auto* writer = step.target->stages.front().output_binding.get();
   ASSERT_NE(writer, nullptr);
 
@@ -1360,7 +1361,8 @@ TEST(HighProgramTest,
     EXPECT_EQ(result.InMemoryRows()[1], Row({Value(n)}));
     EXPECT_EQ(step.target->stages.front().output_binding.get(), writer);
     EXPECT_EQ(writer->Bound(), nullptr);
-    EXPECT_EQ(&*step.target->barrier, barrier);
+    EXPECT_EQ(step.target->batches.data(), batches);
+    EXPECT_EQ(writer->RequiredCompletion(), completion);
     ASSERT_SUCCESS(step.target->Verify());
   }
   EXPECT_EQ(binds, 2u);
@@ -1728,6 +1730,49 @@ TEST(HighProgramTest, HashFinalizationAloneCannotAuthorizeAProbe) {
   EXPECT_FALSE(probe.NextBatch(&ctx, &batch, 1).HasValue());
   EXPECT_FALSE(probe.NextBatchParallel(&ctx, 0, &batch, 1).HasValue());
   EXPECT_FALSE(state->probe_opened);
+}
+
+TEST(HighProgramTest, DriverNeverPublishesAfterAStageFailure) {
+  struct FailingSink final : PipelineSink {
+    explicit FailingSink(int failure) : stop(failure) {}
+    int stop;
+    int calls{};
+    Status Step() {
+      return ++calls == stop ? Status::kNoSpace : Status::kSuccess;
+    }
+    Status Init(PipelineContext*, size_t) override { return Step(); }
+    Status Consume(PipelineContext*, size_t, const DataChunk&) override {
+      return Step();
+    }
+    Status Combine(PipelineContext*) override { return Step(); }
+    StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+        PipelineContext*) override {
+      ++calls;
+      return Status::kNoSpace;
+    }
+    std::string Describe() const override { return "FailingSink"; }
+  };
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("stage_error_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto tx = db->BeginReadOnlyContext();
+  Plan plan = std::make_shared<DistinctPlan>(Input("t"));
+
+  for (int stop = 1; stop <= 4; ++stop) {
+    ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                          PipelineLowering::Lower(plan, tx, {}));
+    auto sink = std::make_shared<FailingSink>(stop);
+    auto binding = graph.stages.front().output_binding;
+    ASSERT_TRUE(binding);
+    graph.stages.front().sink = sink;
+    PipelineExecutor exec(&tx, std::move(graph));
+    DataChunk batch;
+
+    EXPECT_FALSE(exec.NextBatch(&batch));
+    EXPECT_EQ(exec.GetStatus().GetCode(), StatusCode::kNoSpace);
+    EXPECT_EQ(sink->calls, stop);
+    EXPECT_FALSE(binding->Bound());
+  }
 }
 
 TEST(HighProgramTest, BlockingStagesRejectAnotherWritersCompletion) {

@@ -1460,69 +1460,39 @@ Status RunStageTasks(PipelineContext* ctx, PipelineStageState* stage,
   return Status::kSuccess;
 }
 
-// The driver owns the publication barrier. A failed operation branches
-// directly out of the compiled program, never through Combine or Finalize.
+// Only the per-batch loop is compiled. The executor owns the worker join,
+// finalization and publication, including inside repeatable regions.
 struct StageFrame {
   PipelineContext* ctx;
   PipelineStageState* stage;
   const LowControl& batch;
   size_t dop{1};
-  bool parallel{};
-  Status status{Status::kSuccess};
-  std::shared_ptr<PipelineSource> output;
   bool drained{};
-  // This activation owns the completion. Nothing is shared between
-  // concurrent invocations of the same immutable region.
-  std::optional<LambValue> done{};
-  enum class Phase { kWriting, kDone, kCombined, kFinalized };
-  Phase phase{Phase::kWriting};
 
-  StatusOr<bool> Count() {
-    if (!stage->operators.empty()) return true;
-    auto rows = stage->source->TryExactUnfilteredRowCount(ctx);
-    if (!rows) return true;
-    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
-                     stage->sink->TryConsumeExactRowCount(ctx, *rows));
-    output = std::move(src);
-    if (output) {
-      done = stage->layout->completion;
-      phase = Phase::kFinalized;
+  Status Run() {
+    if (stage->operators.empty()) {
+      if (auto rows = stage->source->TryExactUnfilteredRowCount(ctx)) {
+        ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, exact,
+                         stage->sink->TryConsumeExactRowCount(ctx, *rows));
+        if (exact) return Publish(std::move(exact), stage->layout->completion);
+      }
     }
-    return !output;
-  }
-  StatusOr<bool> Init() {
     dop = ComputeStageDop(ctx, *stage);
     RETURN_IF_FAIL(stage->sink->Init(ctx, dop));
-    return true;
-  }
-  StatusOr<bool> Open() {
-    parallel = dop > 1 && stage->source->SupportsParallelPull();
+    const bool parallel = dop > 1 && stage->source->SupportsParallelPull();
     RETURN_IF_FAIL(parallel ? stage->source->OpenParallel(ctx, dop)
                             : stage->source->Open(ctx));
-    return true;
-  }
-  StatusOr<bool> Consume() {
     RETURN_IF_FAIL(RunStageTasks(ctx, stage, dop, parallel, batch, &drained));
-    done = stage->layout->completion;
-    phase = Phase::kDone;
-    return true;
-  }
-  StatusOr<bool> Combine() {
-    if (phase != Phase::kDone) return Status::kInvalidArgument;
+    const auto done = stage->layout->completion;
     RETURN_IF_FAIL(stage->sink->Combine(ctx));
-    phase = Phase::kCombined;
-    return true;
-  }
-  StatusOr<bool> Finalize() {
-    if (phase != Phase::kCombined) return Status::kInvalidArgument;
-    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src,
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, output,
                      stage->sink->Finalize(ctx));
-    output = std::move(src);
-    phase = Phase::kFinalized;
-    return true;
+    return Publish(std::move(output), done);
   }
-  StatusOr<bool> Publish() {
-    if (phase != Phase::kFinalized) return Status::kInvalidArgument;
+
+ private:
+  Status Publish(std::shared_ptr<PipelineSource> output,
+                 std::optional<LambValue> done) {
     if (stage->output_binding)
       return stage->output_binding->Bind(std::move(output), done);
     if (done) {
@@ -1530,38 +1500,14 @@ struct StageFrame {
       if (!build) return Status::kInvalidArgument;
       return build->Publish(*done);
     }
-    return true;
-  }
-  template <auto Method>
-  static int32_t Invoke(void* opaque, uint32_t) noexcept {
-    auto& frame = *static_cast<StageFrame*>(opaque);
-    auto rc = RunExceptionSafe([&] { return (frame.*Method)(); },
-                               "pipeline stage failed");
-    if (rc.HasValue()) return rc.Value();
-    frame.status = rc.GetStatus();
-    return -1;
+    return Status::kSuccess;
   }
 };
-
-LowControl LowerBarrier() {
-  using F = StageFrame;
-  constexpr auto exit = LowControl::kExit;
-  const std::array<LowControl::Block, 7> code{
-      {{F::Invoke<&F::Count>, 0, 6},
-       {F::Invoke<&F::Init>, 0, exit},
-       {F::Invoke<&F::Open>, 0, exit},
-       {F::Invoke<&F::Consume>, 0, exit},
-       {F::Invoke<&F::Combine>, 0, exit},
-       {F::Invoke<&F::Finalize>, 0, exit},
-       {F::Invoke<&F::Publish>, 0, exit}}};
-  return LowControl(code);
-}
 }  // namespace
 
 void PipelineGraph::CompileRegionControl() {
   batches.reserve(stages.size());
   for (const auto& stage : stages) {
-    if (stage.sink && !barrier) barrier.emplace(LowerBarrier());
     batches.push_back(
         LowerBatch(stage.operators, true,
                    !stage.sink || !stage.sink->SupportsSelectionInput(), true));
@@ -1608,21 +1554,18 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStageState* stage) {
       stage_source_dumps_[stage->layout->id] = oss.str();
     }
   };
-  std::optional<LowControl> local_batch, local_barrier;
+  std::optional<LowControl> local_batch;
   const auto& batch = frame_ ? graph_.batches[stage->layout->id]
                              : local_batch.emplace(LowerBatch(
                                    stage->operators, true,
                                    !stage->sink->SupportsSelectionInput()));
-  const auto& barrier =
-      frame_ ? *graph_.barrier : local_barrier.emplace(LowerBarrier());
-  StageFrame frame{ctx_.get(), stage, batch, 1, false, Status::kSuccess, {}};
-  barrier.Run(&frame);
-  RETURN_IF_FAIL(frame.status);
+  StageFrame frame{ctx_.get(), stage, batch};
+  RETURN_IF_FAIL(
+      RunExceptionSafe([&] { return frame.Run(); }, "pipeline stage failed"));
   {
     std::scoped_lock lock(stage_meta_mu_);
     ctx_->effective_dop = std::max(ctx_->effective_dop, frame.dop);
-    ++(batch.Native() && barrier.Native() ? ctx_->native_stages
-                                          : ctx_->interpreted_stages);
+    ++(batch.Native() ? ctx_->native_stages : ctx_->interpreted_stages);
   }
   if (frame.drained) {
     for (const auto& op : stage->operators) op->OnInputDrained();
