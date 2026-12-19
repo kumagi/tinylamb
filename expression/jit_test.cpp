@@ -60,7 +60,7 @@ TEST(JitTest, NumericStageTypesAndMixedComparisonsMatchAst) {
   using enum LambScalar::Kind;
   using enum ValueType;
   using Op = BinaryOperation;
-  EXPECT_FALSE(LambScalar::BinaryResult(Op::kDivide, kDouble, kInt64));
+  EXPECT_FALSE(LambScalar::BinaryResult(Op::kModulo, kDouble, kInt64));
   EXPECT_FALSE(LambScalar::BinaryResult(Op::kEquals, kDate, kDouble));
   auto invalid = PredicateStage(Op::kEquals);
   invalid.code[0].type = kDate;
@@ -139,6 +139,102 @@ TEST(JitTest, NumericStageTypesAndMixedComparisonsMatchAst) {
       }
     }
   }
+}
+
+TEST(JitTest, StageDivisionPromotesAllNumericPairsAndMatchesAst) {
+  using enum LambScalar::Kind;
+  using enum ValueType;
+  constexpr auto op = BinaryOperation::kDivide;
+  constexpr auto inf = std::numeric_limits<double>::infinity();
+  constexpr auto nan = std::numeric_limits<double>::quiet_NaN();
+  constexpr auto max = std::numeric_limits<double>::max();
+  const int64_t left[] = {7, INT64_MIN, 1, 0, 2, -3, 5, 1, 2, 0, 1};
+  const int64_t right[] = {3, -1, 0, 0, 0, 2, 3, 1, -3, 0, 3};
+  const double x[] = {7., -0., 1., 0., nan, inf, -inf, max, nan, 0., inf};
+  const double y[] = {3., -1., 0., -0., -0., inf, -3., 0.5, 1., nan, 2.};
+  const uint64_t null_l = 1U << 2, null_r = 1U << 3;
+  for (auto lhs : {kInt64, kDouble})
+    for (auto rhs : {kInt64, kDouble}) {
+      SCOPED_TRACE(static_cast<int>(lhs));
+      SCOPED_TRACE(static_cast<int>(rhs));
+      EXPECT_EQ(LambScalar::BinaryResult(op, lhs, rhs), kDouble);
+      LambScalar program{{{kInput, 0, 0, {}, lhs},
+                          {kInput, 1, 0, {}, rhs},
+                          {kBinary, 0, 1, op}}};
+      EXPECT_FALSE(program.Valid());
+      program.code.back().type = kDouble;
+      ASSERT_TRUE(program.Valid());
+      if (!JitInt64Kernels::Available()) continue;
+      auto kernel = JitInt64Kernels::CompileStage(program);
+      ASSERT_TRUE(kernel);
+      const LambScalar::Input inputs[] = {
+          {lhs == kDouble ? static_cast<const void*>(x) : left, &null_l},
+          {rhs == kDouble ? static_cast<const void*>(y) : right, &null_r}};
+
+      for (uint32_t i = 0; i < std::size(left); ++i) {
+        SCOPED_TRACE(i);
+        const auto a =
+            i == 2 ? Value() : (lhs == kDouble ? Value(x[i]) : Value(left[i]));
+        const auto b =
+            i == 3 ? Value() : (rhs == kDouble ? Value(y[i]) : Value(right[i]));
+        auto result = TryEvaluateBinary(op, a, b);
+        int64_t output = 0;
+        uint8_t missing = 99;
+        const auto n =
+            kernel->RunStage(inputs, nullptr, &i, 1, &output, &missing);
+
+        if (!result.HasValue()) {
+          EXPECT_EQ(result.GetStatus(), Status::kIsInfinity);
+          EXPECT_EQ(n, UINT64_MAX);
+          continue;
+        }
+        ASSERT_EQ(n, 1U);
+        ASSERT_EQ(missing, result.Value().IsNull());
+        if (missing) continue;
+        ASSERT_EQ(result.Value().type, kDouble);
+        const auto expected = result.Value().value.double_value;
+        if (std::isnan(expected)) {
+          EXPECT_TRUE(std::isnan(std::bit_cast<double>(output)));
+        } else {
+          EXPECT_EQ(output, std::bit_cast<int64_t>(expected));
+        }
+      }
+    }
+}
+
+TEST(JitTest, StageDivisionHonorsSelectionAndFusedFilter) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  LambScalar divide{{{kInput, 0},
+                     {kInput, 1},
+                     {kBinary, 0, 1, Op::kDivide, ValueType::kDouble}}};
+  const auto nonzero = PredicateStage(Op::kNotEquals);
+  auto fused = JitInt64Kernels::CompileStage(divide, &nonzero);
+  divide.code.push_back({kLiteral, 0});
+  divide.code.push_back({kBinary, 2, 3, Op::kGreaterThan});
+  auto select = JitInt64Kernels::CompileSelection(divide);
+  ASSERT_TRUE(fused);
+  ASSERT_TRUE(select);
+  const int64_t left[] = {7, INT64_MIN, 8, 1}, right[] = {3, -1, 0, 2};
+  const LambScalar::Input inputs[] = {{left, nullptr}, {right, nullptr}};
+  const uint32_t order[] = {3, 0, 1, 3, 2};
+  const int64_t zero = 0, one = 1;
+  uint32_t rows[5]{};
+  int64_t output[5]{};
+  uint8_t missing[5]{};
+
+  ASSERT_EQ(fused->RunStage(inputs, nullptr, order, 5, output, missing,
+                            inputs + 1, &zero, rows),
+            4U);
+  EXPECT_EQ(std::bit_cast<double>(output[0]), 0.5);
+  EXPECT_EQ(std::bit_cast<double>(output[1]), 7. / 3.);
+  EXPECT_EQ(std::bit_cast<double>(output[2]), 0x1p63);
+  EXPECT_EQ(rows[3], 3U);
+  ASSERT_EQ(select->RunSelection(inputs, &one, order, 4, rows), 2U);
+  EXPECT_EQ(rows[0], 1U);
+  EXPECT_EQ(rows[1], 2U);
+  EXPECT_EQ(select->RunSelection(inputs, &one, order, 5, rows), UINT64_MAX);
 }
 
 TEST(JitTest, NumericStagePreservesRoundingAndMaskedOverflow) {

@@ -35,6 +35,7 @@ struct LambScalar {
     if ((lhs != kInt64 && lhs != kDouble) || (rhs != kInt64 && rhs != kDouble))
       return {};
     if (IsComparison(op)) return kInt64;
+    if (op == BinaryOperation::kDivide) return kDouble;
     if (op != BinaryOperation::kAdd && op != BinaryOperation::kSubtract &&
         op != BinaryOperation::kMultiply)
       return {};

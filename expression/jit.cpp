@@ -1898,7 +1898,8 @@ void CodegenBuilder::EmitStage(const LambScalar* projection,
               const auto& lhs = values[inst.lhs];
               const auto& rhs = values[inst.rhs];
               values.push_back(
-                  lhs.is_double || rhs.is_double
+                  inst.type == ValueType::kDouble || lhs.is_double ||
+                          rhs.is_double
                       ? EmitBinaryDoubleSsa(u, inst.op, lhs, rhs, &failed)
                       : EmitBinarySsa(u, inst.op, lhs, rhs, true, &failed));
               // A NULL parent must not erase an overflow in a live child.
