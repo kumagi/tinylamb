@@ -254,6 +254,31 @@ Status ExpandGroupingSetBranches(SelectStatement& stmt,
   return Status::kSuccess;
 }
 
+void LiftGroupingInput(const SelectPtr& stmt, size_t count) {
+  if (count > 1 && stmt->Sources().size() == 1 &&
+      stmt->Sources()[0].query != nullptr && !stmt->Sources()[0].is_lateral &&
+      !stmt->Sources()[0].sample && stmt->Sources()[0].using_columns.empty() &&
+      !stmt->Sources()[0].from_nested_join) {
+    string cte_name = "__tinylamb_gset_src";
+    size_t suffix = 1;
+    while (stmt->WithQueries().contains(cte_name) ||
+           std::ranges::any_of(stmt->Sources()[0].query->Sources(),
+                               [&](const auto& source) {
+                                 return Lower(source.table) == cte_name;
+                               })) {
+      cte_name = "__tinylamb_gset_src_" + std::to_string(suffix++);
+    }
+    SelectSource lifted_src = stmt->Sources()[0];
+    SelectPtr derived = std::move(lifted_src.query);
+    if (lifted_src.alias.empty()) {
+      lifted_src.alias = cte_name;
+    }
+    lifted_src.table = cte_name;
+    stmt->AddWithQuery(cte_name, std::move(derived));
+    stmt->SetSources({std::move(lifted_src)});
+  }
+}
+
 StatusOr<SelectPtr> ExpandGroupingSetsWithWindowsImpl(
     const SelectPtr& stmt, const std::vector<ExprVec>& sets) {
   const string alias = "$grouping_sets_window";
@@ -377,24 +402,7 @@ StatusOr<SelectPtr> ExpandGroupingSetsWithWindowsImpl(
 
   const GroupingSetKeyTexts key_texts(sets);
   // Snapshot before mutating *stmt.
-  if (sets.size() > 1 && stmt->Sources().size() == 1 &&
-      stmt->Sources()[0].query != nullptr && !stmt->Sources()[0].is_lateral &&
-      !stmt->Sources()[0].sample && stmt->Sources()[0].using_columns.empty() &&
-      !stmt->Sources()[0].from_nested_join) {
-    string cte_name = "__tinylamb_gset_src";
-    size_t suffix = 1;
-    while (stmt->WithQueries().contains(cte_name)) {
-      cte_name = "__tinylamb_gset_src_" + std::to_string(suffix++);
-    }
-    SelectSource lifted_src = stmt->Sources()[0];
-    SelectPtr derived = std::move(lifted_src.query);
-    if (lifted_src.alias.empty()) {
-      lifted_src.alias = cte_name;
-    }
-    lifted_src.table = cte_name;
-    stmt->AddWithQuery(cte_name, std::move(derived));
-    stmt->SetSources({std::move(lifted_src)});
-  }
+  LiftGroupingInput(stmt, sets.size());
   const SelectStatement
       base =  // NOLINT(performance-unnecessary-copy-initialization)
       *stmt;
@@ -1215,6 +1223,70 @@ StatusOr<Expression> RewriteGroupingSetBranch(
       e, [&](const Expression& c) { return RewriteGroupingSetBranch(c, ctx); });
 }
 
+// Factor the common FROM and WHERE of grouping-set branches. Only project
+// input columns, leaving expression evaluation (including aggregate arguments
+// and HAVING) in its original branch. Before binding we cannot safely flatten
+// qualified references, nested scopes or ambiguous select-list aliases.
+static SelectPtr GroupingJoinInput(const SelectStatement& stmt,
+                                   const std::vector<ExprVec>& sets) {
+  if (stmt.Sources().size() < 2) return nullptr;
+  NamedVec projection;
+  StrSet columns, aliases;
+  const auto visit = [&](auto&& self, const Expression& e,
+                         bool project) -> bool {
+    if (!e) return true;
+    if (e->Type() == TypeTag::kQueryExp ||
+        e->Type() == TypeTag::kWindowFunctionExp)
+      return false;
+    if (e->Type() == TypeTag::kAggregateExp) {
+      const auto& agg = e->AsAggregateExpression();
+      if (agg.NeedsGroupContext() || !agg.InnerGroupBy().empty() ||
+          !self(self, agg.WhereFilter(), project))
+        return false;
+    }
+    if (project && e->Type() == TypeTag::kColumnValue) {
+      const auto& col = e->AsColumnValue().GetColumnName();
+      if (!col.schema.empty() || col.name == "*") return false;
+      const string key = Lower(col.name);
+      if (aliases.contains(key) && !columns.contains(key)) return false;
+      if (columns.insert(key).second)
+        projection.emplace_back(col.name, ColumnValueExp(col));
+    }
+    return std::ranges::all_of(ExpressionChildren(e), [&](const auto& c) {
+      return self(self, c, project);
+    });
+  };
+  auto shareable = [&](const Expression& e) {
+    return !ContainsVolatileCall(e) && visit(visit, e, false);
+  };
+  if (!shareable(stmt.WhereClause())) return nullptr;
+  for (const auto& src : stmt.Sources()) {
+    if (src.query || src.unnest || src.is_lateral || src.sample ||
+        src.vector_search || src.from_nested_join ||
+        !src.using_columns.empty() || !shareable(src.join_condition))
+      return nullptr;
+  }
+  for (const auto& item : stmt.SelectList()) {
+    if (!visit(visit, item.expression, true)) return nullptr;
+  }
+  for (const auto& item : stmt.SelectList()) {
+    if (!item.name.empty()) aliases.insert(Lower(item.name));
+  }
+  for (const auto& set : sets) {
+    for (const auto& key : set) {
+      if (!visit(visit, key, true)) return nullptr;
+    }
+  }
+  if (!visit(visit, stmt.Having(), true) || projection.empty()) return nullptr;
+  auto input = std::make_shared<SelectStatement>(
+      std::move(projection), stmt.FromClause(), stmt.WhereClause());
+  input->SetSources(stmt.Sources());
+  for (const auto& [alias, table] : stmt.Aliases())
+    input->AddAlias(alias, table);
+  input->MarkComplex();
+  return input;
+}
+
 StatusOr<SelectPtr> ExpandGroupingSets(SelectPtr stmt,
                                        const std::vector<ExprVec>& sets) {
   if (stmt->Distinct() || stmt->HasDistinctOn()) {
@@ -1237,24 +1309,11 @@ StatusOr<SelectPtr> ExpandGroupingSets(SelectPtr stmt,
         *stmt, stmt->SelectList(), sets, key_texts, sets.front(), nullptr));
     return stmt;
   }
-  if (sets.size() > 1 && stmt->Sources().size() == 1 &&
-      stmt->Sources()[0].query != nullptr && !stmt->Sources()[0].is_lateral &&
-      !stmt->Sources()[0].sample && stmt->Sources()[0].using_columns.empty() &&
-      !stmt->Sources()[0].from_nested_join) {
-    string cte_name = "__tinylamb_gset_src";
-    size_t suffix = 1;
-    while (stmt->WithQueries().contains(cte_name)) {
-      cte_name = "__tinylamb_gset_src_" + std::to_string(suffix++);
-    }
-    SelectSource lifted_src = stmt->Sources()[0];
-    SelectPtr derived = std::move(lifted_src.query);
-    if (lifted_src.alias.empty()) {
-      lifted_src.alias = cte_name;
-    }
-    lifted_src.table = cte_name;
-    stmt->AddWithQuery(cte_name, std::move(derived));
-    stmt->SetSources({std::move(lifted_src)});
+  if (auto input = GroupingJoinInput(*stmt, sets)) {
+    stmt->SetSources({SelectSource("", "", std::move(input))});
+    stmt->SetWhereClause(nullptr);
   }
+  LiftGroupingInput(stmt, sets.size());
   const SelectStatement
       base =  // NOLINT(performance-unnecessary-copy-initialization)
       *stmt;

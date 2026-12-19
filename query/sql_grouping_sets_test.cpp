@@ -527,6 +527,34 @@ TEST_F(SqlGroupingSetsTest, UnsupportedShapesRejectWithDiagnostics) {
                std::runtime_error);
 }
 
+TEST_F(SqlGroupingSetsTest, RollupSharesFilteredJoinAcrossBranches) {
+  Run("CREATE TABLE weights (k INT64, w INT64)");
+  Run("INSERT INTO weights VALUES (1, 2), (1, 3), (2, 4)");
+  const std::string sql =
+      "SELECT a, GROUPING(a) AS bit, SUM(x * w) AS total "
+      "FROM g JOIN weights ON a = k WHERE x > 10 "
+      "GROUP BY ROLLUP(a) HAVING SUM(w) >= 4 ORDER BY a NULLS LAST";
+
+  const auto rows = Run(sql);
+
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0],
+            Row({Value(int64_t{1}), Value(int64_t{0}), Value(int64_t{100})}));
+  EXPECT_EQ(rows[1],
+            Row({Value(int64_t{2}), Value(int64_t{0}), Value(int64_t{120})}));
+  EXPECT_TRUE(rows[2][0].IsNull());
+  EXPECT_EQ(rows[2][1], Value(int64_t{1}));
+  EXPECT_EQ(rows[2][2], Value(int64_t{220}));
+  std::string plan;
+  for (const auto& row : Run("EXPLAIN ANALYZE " + sql)) {
+    plan += row[0].AsString();
+  }
+  const auto pos = plan.find("(SharedCteMaterialize)");
+  ASSERT_NE(pos, std::string::npos) << plan;
+  EXPECT_EQ(plan.find("(SharedCteMaterialize)", pos + 1), std::string::npos)
+      << plan;
+}
+
 // The UNION ALL branches of a grouping-set expansion must not carry their own
 // WITH copies: each branch used to re-execute every CTE body once per
 // grouping set (TPC-DS q5-class queries paid N× the CTE scan).
