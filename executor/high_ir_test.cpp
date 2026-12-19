@@ -243,7 +243,7 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
                         PipelineLowering::Lower(plan, tx, {}, &retained));
   ASSERT_TRUE(retained);
   const auto view = retained->program.Instructions();
-  const auto stage = view.back().projection_stage;
+  const auto stage = view.back().ProjectionStage();
   ASSERT_TRUE(stage);
   ASSERT_EQ(stage->items.size(), 2U);
   EXPECT_EQ(view.back().ResultType(1), LambType::kVec);
@@ -252,7 +252,12 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   HighProgram::Tail broken(view.begin(), view.end());
   auto invalid = std::make_shared<LambProjectionStage>(*stage);
   invalid->items.back().output = 0;
-  broken.back().projection_stage = invalid;
+  ASSERT_TRUE(broken.back().stage);
+  broken.back().stage->attrs = LambStage::Project{};
+  EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
+  broken.back().stage->attrs = LambFilterStage{0, BinaryOperation::kEquals};
+  EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
+  broken.back().stage->attrs = invalid;
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
   plan.reset();
   retained.reset();
@@ -324,7 +329,7 @@ TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
   const auto estimate = retained->program.Cardinality(view.size() - 1).rows;
   ASSERT_EQ(view.back().ResultType(1), LambType::kSel);
   HighProgram::Tail broken(view.begin(), view.end());
-  broken.back().filter_stage->column = 1;
+  std::get<LambFilterStage>(broken.back().stage->attrs).column = 1;
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
   ASSERT_FALSE(graph.stages.empty());
   ASSERT_FALSE(graph.stages.back().operators.empty());
@@ -946,7 +951,13 @@ TEST(HighProgramTest, IndependentCallsReuseOneCteProducerPerExecution) {
   scope.bind = [&](TransactionContext&, const SelectStatement&, HighRegion&,
                    const Schema&,
                    HighRegionScope&) -> StatusOr<std::shared_ptr<HighProgram>> {
-    return std::make_shared<HighProgram>(ImportHigh(alias));
+    HighProgram::Node select;
+    select.op = HighOp::kFilter;
+    select.schema = alias->GetSchema();
+    select.predicate =
+        BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(0)));
+    return std::make_shared<HighProgram>(ImportHigh(alias, {select}));
   };
   HighProgram::Node first, second;
   first.op = second.op = HighOp::kMap;
@@ -959,6 +970,22 @@ TEST(HighProgramTest, IndependentCallsReuseOneCteProducerPerExecution) {
                QueryExpressionExp(std::make_shared<SelectStatement>())));
   auto query =
       PipelineLowering::Bind(Input("t"), ctx, {}, {first, second}, scope);
+
+  ASSERT_SUCCESS(query.program.GetStatus());
+  const auto code = query.program.Instructions();
+  HighProgram::Tail broken(code.begin(), code.end());
+  std::vector<size_t> selections;
+  for (size_t i = 0; i < code.size(); ++i) {
+    if (!code[i].FilterStage()) continue;
+    EXPECT_EQ(code[i].stage->domain, code[i].inputs.front().Rows());
+    selections.push_back(i);
+  }
+  ASSERT_EQ(selections.size(), 2U);
+  // Both CTE consumers produce a single row of the same schema. Each
+  // selection must still refer to the input of its own region.
+  broken[selections.back()].stage->domain =
+      code[selections.front()].stage->domain;
+  EXPECT_FALSE(VerifyLamb(broken, query.program.Output()).ok());
 
   PipelineGraph graph;
   ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &graph));

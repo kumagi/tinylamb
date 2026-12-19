@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -133,6 +134,14 @@ struct LambProjectionStage {
   std::vector<Item> items;
   static std::optional<Item> Match(size_t output, const Expression& expression,
                                    const Schema& schema);
+};
+
+// Unary stages consume exactly one ordered row domain. Equal schemas and
+// cardinalities do not make the results of two selections interchangeable.
+struct LambStage {
+  using Project = std::shared_ptr<const LambProjectionStage>;
+  HighRows domain;
+  std::variant<LambFilterStage, Project> attrs;
 };
 
 struct LambValue {
@@ -265,8 +274,7 @@ class HighProgram {
     size_t planned_rows{}, access_rows{};
     LambOrigin origin{};
     bool reduced_filter{};
-    std::optional<LambFilterStage> filter_stage;
-    std::shared_ptr<const LambProjectionStage> projection_stage;
+    std::optional<LambStage> stage;
     std::optional<HighRankingLimit> ranking_limit;
     std::shared_ptr<const HighTopKHint> topk_hint;
     std::shared_ptr<const CosineRangeFilter> vector_range;
@@ -305,13 +313,30 @@ class HighProgram {
 
     [[nodiscard]] bool ContainsParameterSlots() const;
 
+    [[nodiscard]] std::optional<LambFilterStage> FilterStage() const {
+      if (stage) {
+        if (auto* attr = std::get_if<LambFilterStage>(&stage->attrs))
+          return *attr;
+      }
+      return std::nullopt;
+    }
+    [[nodiscard]] LambStage::Project ProjectionStage() const {
+      if (stage) {
+        if (auto* attr = std::get_if<LambStage::Project>(&stage->attrs))
+          return *attr;
+      }
+      return {};
+    }
+
     [[nodiscard]] std::optional<LambType> ResultType(size_t index) const {
       if (index == 0) return LambType::kRelation;
-      if (op == HighOp::kMap && projection_stage && index <= columns.size()) {
-        for (const auto& item : projection_stage->items)
+      if (op == HighOp::kMap && index <= columns.size()) {
+        auto map = ProjectionStage();
+        if (!map) return std::nullopt;
+        for (const auto& item : map->items)
           if (item.output == index - 1) return LambType::kVec;
       }
-      if (index == 1 && op == HighOp::kFilter && filter_stage)
+      if (index == 1 && op == HighOp::kFilter && FilterStage())
         return LambType::kSel;
       if (op == HighOp::kReduce && bindings &&
           index <= bindings->updates.size())

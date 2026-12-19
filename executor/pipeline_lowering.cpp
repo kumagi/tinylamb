@@ -1788,7 +1788,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     }
     if (!enforced) {
       out->operators.push_back(MakeState<FilterOp>(
-          graph, ins.predicate, out->schema, ins.filter_stage,
+          graph, ins.predicate, out->schema, ins.FilterStage(),
           FilterOp::Estimate{ins.origin,
                              high.Cardinality(ins.inputs.front().producer).rows,
                              high.Cardinality(id).rows}));
@@ -1871,7 +1871,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
             last_use.push_back(edge.last_use[slot]);
       }
       out->operators.push_back(MakeState<ProjectOp>(
-          graph, columns, src_schema, last_use, ins.projection_stage));
+          graph, columns, src_schema, last_use, ins.ProjectionStage()));
     }
     out->schema = schema;
     return Status::kSuccess;

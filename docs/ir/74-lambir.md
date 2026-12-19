@@ -143,6 +143,8 @@ struct LambOp {
 
 #### 行対応と値の同一性
 
+**単一入力の実装範囲。** [LambStage](../../executor/detail/high_program.hpp) は整数比較と射影の属性を `std::variant` で区別し、その入力の `HighRows` を保存する。領域の追加時は入力辺と行対応を同じだけ再採番する。`VerifyLamb` は生成元の異なる入力への接続を拒否する。同じ CTE を別々の領域から読む場合、列の型と実行行数だけでは互換性を証明できない。EXPLAIN の `domain=%N` はそのステージが読み取る行の生成元を指す。これは単一入力での検査に限る。複数入力、辞書、選択の合成は次の `DomainId` の対象になる。
+
 `DomainId` は、どの入力のどの行をどの順で何回参照するかを識別する。`HighRows`、`HighMultiplicity`、`HighRepeat` の情報を保持し、自己結合の左右は同じ CTE を指しても入力の位置で区別する。`kVec`、`kCodes`、`kHash`、`kGroupIds` には行対応を必須とする。`kRelation` の列型は引き続きスキーマで表す。
 
 ```text
