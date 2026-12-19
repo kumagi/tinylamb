@@ -455,7 +455,7 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
   };
   if (n.op == HighOp::kSet) {
     size_t total = 0;
-    if (n.set_operation != SetOperationKind::kUnionAll)
+    if (n.Set()->operation != SetOperationKind::kUnionAll)
       for (const auto& e : n.inputs)
         total = SaturatingAdd(total, floor(e.producer, bytes(e.producer, 32)));
     return total;
@@ -753,7 +753,7 @@ bool ValidOperands(const LambOp& n) {
     case HighOp::kRecursiveCte:
       return n.Loop() && arity <= 2;
     case HighOp::kSet:
-      return plain || (n.Ordering() && !n.Ordering()->offset);
+      return n.Set() && n.Set()->operation <= SetOperationKind::kExceptAll;
     case HighOp::kOrder:
       return arity == 1 && n.Ordering();
     case HighOp::kTopN:
@@ -2008,7 +2008,7 @@ void HighProgram::Propagate(LambOp& node) {
       return;
     }
     case HighOp::kSet: {
-      if (node.set_operation != SetOperationKind::kUnionAll ||
+      if (node.Set()->operation != SetOperationKind::kUnionAll ||
           !node.OrderKeys().empty())
         break;
       for (const auto& edge : node.inputs) {

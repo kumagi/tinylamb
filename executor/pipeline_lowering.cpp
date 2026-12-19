@@ -2452,7 +2452,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           MakeState<RowVectorSource>(graph, vector<Row>{}, "SetOperationEmpty"),
           ins.schema);
     }
-    if (ins.set_operation == SetOperationKind::kUnionAll) {
+    if (ins.Set()->operation == SetOperationKind::kUnionAll) {
       optional<LoweredStream::ScanOrigin> origin;
       vector<InStream> streams;
       streams.reserve(children.size());
@@ -2535,7 +2535,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       child_schemas.push_back(code[child.producer].schema);
     }
     auto coord = MakeState<OocSetOpCoordinator>(
-        graph, ins.set_operation, ins.schema, std::move(child_schemas));
+        graph, ins.Set()->operation, ins.schema, std::move(child_schemas));
     for (size_t c = 0; c < children.size(); ++c) {
       const bool is_final = c + 1 == children.size();
       LoweredStream cs;

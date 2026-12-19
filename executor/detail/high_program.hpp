@@ -337,6 +337,10 @@ struct LambOrdering {
   std::vector<HighOrderKey> keys;
   size_t offset{};
 };
+struct LambSet {
+  std::vector<HighOrderKey> keys;
+  SetOperationKind operation{SetOperationKind::kUnionAll};
+};
 struct LambTopN {
   std::vector<HighOrderKey> keys;
   size_t limit{}, offset{};
@@ -360,14 +364,16 @@ struct LambMinMax {
 
 // Exactly one operation payload. A scan, a command and a bound stage
 // cannot coexist on an instruction, including in a copied execution frame.
-using LambAttrs = std::variant<
-    std::monostate, HighCommand, std::shared_ptr<const HighScan>,
-    std::shared_ptr<const HighJoin>, std::shared_ptr<const HighSource>,
-    std::shared_ptr<const OocSharedCteState>,
-    std::shared_ptr<const std::vector<Row>>,
-    std::shared_ptr<const LambReduceSpec>, LambStage,
-    std::shared_ptr<const LambLoop>, LambFeedback, LambOrdering, LambWindow,
-    LambDistinct, LambTopN, LambIncrementalSort, LambSlice, LambMinMax>;
+using LambAttrs =
+    std::variant<std::monostate, HighCommand, std::shared_ptr<const HighScan>,
+                 std::shared_ptr<const HighJoin>,
+                 std::shared_ptr<const HighSource>,
+                 std::shared_ptr<const OocSharedCteState>,
+                 std::shared_ptr<const std::vector<Row>>,
+                 std::shared_ptr<const LambReduceSpec>, LambStage,
+                 std::shared_ptr<const LambLoop>, LambFeedback, LambOrdering,
+                 LambWindow, LambDistinct, LambSet, LambTopN,
+                 LambIncrementalSort, LambSlice, LambMinMax>;
 
 // Scope of the proof that an upstream filter may suppress evaluation.
 // A group proof never permits dropping individual members of a retained group.
@@ -407,7 +413,6 @@ struct LambOp {
   Expression predicate;
   JoinKind join_kind{JoinKind::kInner};
   bool predicate_enforced{};
-  SetOperationKind set_operation{SetOperationKind::kUnionAll};
   std::string label;
   std::vector<HighInput> inputs;
   std::vector<uint8_t> live;
@@ -427,6 +432,7 @@ struct LambOp {
 
  private:
   static auto MainKeys(auto& node) {
+    if (auto* set = std::get_if<LambSet>(&node.attrs)) return &set->keys;
     if (auto* top = std::get_if<LambTopN>(&node.attrs)) return &top->keys;
     if (auto* inc = std::get_if<LambIncrementalSort>(&node.attrs))
       return &inc->keys;
@@ -440,6 +446,9 @@ struct LambOp {
   }
   [[nodiscard]] LambOrdering* Ordering() {
     return std::get_if<LambOrdering>(&attrs);
+  }
+  [[nodiscard]] const LambSet* Set() const {
+    return std::get_if<LambSet>(&attrs);
   }
   [[nodiscard]] const LambTopN* TopN() const {
     return std::get_if<LambTopN>(&attrs);

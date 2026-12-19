@@ -905,8 +905,9 @@ size_t Importer::Add(const Plan& binding) {
     }
     case Kind::kSetOperation: {
       const auto& ins = *static_cast<const SetOperationPlan*>(p);
-      node.set_operation = ins.Operation();
-      order(ins.OrderKeys(), node.attrs.emplace<LambOrdering>().keys);
+      auto& set = node.attrs.emplace<LambSet>();
+      set.operation = ins.Operation();
+      order(ins.OrderKeys(), set.keys);
       for (const auto& c : ins.Children()) input(c);
       break;
     }

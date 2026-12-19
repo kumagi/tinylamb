@@ -1764,9 +1764,32 @@ TEST(HighProgramTest, SetInputsShareOneNumberingAndColumnLifetime) {
   EXPECT_EQ(code[3].inputs.at(1).producer, 2U);
 }
 
+TEST(HighProgramTest, SetOperationOwnsItsOrderAndRejectsSortPayload) {
+  const auto source = Input("t");
+  LambOp node;
+  node.op = HighOp::kSet;
+  node.schema = source->GetSchema();
+  auto& set = node.attrs.emplace<LambSet>();
+  set.operation = SetOperationKind::kExceptAll;
+  set.keys.push_back({ColumnValueExp("t.k"), true, false, Collation::kNone});
+
+  const auto high = ImportHigh(source, {node});
+
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto& result = high.Instructions().back();
+  ASSERT_NE(result.Set(), nullptr);
+  EXPECT_EQ(result.Set()->operation, SetOperationKind::kExceptAll);
+  EXPECT_EQ(result.OrderKeys().front().column_slot, 0U);
+  set.operation = static_cast<SetOperationKind>(255);
+  EXPECT_FALSE(ImportHigh(source, {node}).Valid());
+  node.attrs.emplace<LambOrdering>();
+  EXPECT_FALSE(ImportHigh(source, {node}).Valid());
+}
+
 TEST(HighProgramTest, RejectsInconsistentSetInputWidthBeforeLowering) {
   LambOp node;
   node.op = HighOp::kSet;
+  node.attrs.emplace<LambSet>();
   node.schema = Schema("", {Column("v", ValueType::kInt64)});
 
   auto high = ImportHigh(Input("t"), {node});
@@ -2434,6 +2457,7 @@ TEST(HighProgramTest, EditorTracksEachUseAndRejectsCyclesAtomically) {
   code[0] = first.Instructions().front();
   code[1] = code[0];
   code[2].op = HighOp::kSet;
+  code[2].attrs.emplace<LambSet>();
   code[2].schema = code[0].schema;
   code[2].inputs = {{0, {}, {}}, {0, {}, {}}};
   const HighProgram original(code);
