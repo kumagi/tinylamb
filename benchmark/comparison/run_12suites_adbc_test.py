@@ -149,6 +149,58 @@ class StrictAdbcTest(unittest.TestCase):
 
 
 class TrialLogTest(unittest.TestCase):
+    def test_embedded_io_includes_failure_and_excludes_comparison(self):
+        answer = dict(rows=[[1]], ms=2.0)
+        timeout = TimeoutError("timeout")
+        timeout.__cause__ = RuntimeError("cancelled")
+        timeout.__cause__.sqlstate = "57014"
+        samples = iter([answer, timeout])
+        counters = iter([dict(read_bytes=11, write_bytes=20),
+                         dict(read_bytes=11, write_bytes=40),
+                         dict(read_bytes=99, write_bytes=40), dict(read_bytes=106, write_bytes=1)])
+
+        def sample(sql):
+            value = next(samples)
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root)
+            with patch.object(runner, "process_storage_io", side_effect=counters) as read, \
+                    patch.object(runner, "available_bytes", side_effect=[40, 30, 30, 0]) as space:
+                def compare(*_):
+                    self.assertEqual(read.call_count, 2)
+                    return None
+
+                record, = runner.timed_reads(
+                    "tpcds", 300.0, "tinylamb", "adbc-tinylamb-embedded", [("q1", "a")],
+                    sample, {"q1": answer}, compare, 1, output)
+            log = runner.group_path(output, "tpcds", 300.0).with_suffix(".jsonl")
+            entries = [json.loads(line) for line in log.read_text().splitlines()]
+
+            warmup, failed = record["trial_io"]
+            self.assertEqual([c.args for c in space.call_args_list], [(output,)] * 4)
+            self.assertEqual(entries[0]["io"]["spill_available_before"], 40)
+            self.assertEqual(entries[1]["io"], warmup)
+            self.assertEqual((warmup["process_read_bytes"], warmup["process_write_bytes"]), (0, 20))
+            self.assertEqual(entries[-1]["record"]["trial_io"][1], failed)
+            self.assertEqual((failed["trial"], failed["process_read_bytes"]), (1, 7))
+            self.assertIsNone(failed["process_write_bytes"])
+            self.assertEqual(failed["spill_available_after"], 0)
+            self.assertIn("TimeoutError", record["error"])
+            self.assertTrue(record["timed_out"])
+            self.assertEqual(record["sqlstate"], "57014")
+
+    def test_storage_counters_ignore_logical_bytes_and_missing_data(self):
+        with patch.object(Path, "read_text", return_value="rchar: 70\nread_bytes: 12\nwrite_bytes: x\n"):
+            self.assertEqual(runner.process_storage_io(), {"read_bytes": 12})
+        with patch.object(Path, "read_text", side_effect=PermissionError):
+            self.assertEqual(runner.process_storage_io(), {})
+        with patch.object(runner.os, "statvfs", side_effect=OSError, create=True):
+            self.assertIsNone(runner.available_bytes("."))
+
+
     def test_timeout_keeps_completed_queries_and_measured_samples(self):
         with tempfile.TemporaryDirectory() as root:
             output = Path(root)
@@ -169,6 +221,7 @@ class TrialLogTest(unittest.TestCase):
 
             self.assertFalse(group.exists())
             self.assertEqual([x["record"] for x in log if x["event"] == "result"], records)
+            self.assertNotIn("trial_io", records[0])
             self.assertEqual(records[0]["median_ms"], 2.0)
             samples = [x["trial"] for x in log if x["event"] == "sample" and x["query"] == "q2"]
             self.assertEqual(samples, [0, 1])

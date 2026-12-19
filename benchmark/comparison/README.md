@@ -87,6 +87,16 @@ TPC-H、TPC-DS、ClickBench は DB ごとにプロセスを分けて順番に測
 TPC-H、TPC-DS、ClickBench と分析系スイートの `timed_reads` は、各グループと同名の
 `.jsonl` に試行の開始と各問の結果を追記する。`trial=0` はウォームアップで、中央値から除く。
 失敗時には完了したサンプル、失敗した試行番号、経過時間、理由を残す。
+埋め込み TinyLamb の `trial_io` は各試行の `sample(sql)` 前後で計測する。
+`process_read_bytes` と `process_write_bytes` は Linux の `/proc/self/io` の差分で、
+ワーカー全体と終了を待った子プロセスに帰属する。データ・退避・その他のファイルを含み、
+Arrow 結果の Python 変換までが対象になる。結果照合は除く。
+試行は `pid`、`start_ns`（開始記録時の UNIX 時刻）、`trial` で対応づける。
+期限とメモリ予算は `summary.json` の `timeout_seconds` と `memory_mib` を参照する。
+失敗時の `timed_out` はクライアントのタイムアウト例外を示す。`sqlstate` はドライバーが
+公開したエラー分類で、メモリ割当の拒否回数や最後の処理区画は取得できない。
+`spill_available_before` と `spill_available_after` は退避先に指定した出力ディレクトリの
+利用可能バイト数で、実行中の最小値は分からない。欠測やカウンタの逆行は `null` で記録する。
 先頭 3 スイートはワーカーの開始と終了コードも記録する。結果のない最後の開始行は
 中断位置を示す。再開時には `.json` を確定済みの単位とし、途中のグループは再実行する。
 4 DB 版の集計と速度・サイズ図は、実行先を入力にして生成する。

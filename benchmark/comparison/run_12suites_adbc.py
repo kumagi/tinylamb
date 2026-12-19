@@ -313,6 +313,28 @@ def log_trial(output, suite, scale, name, event, **fields):
         stream.write(json.dumps(entry, allow_nan=False) + "\n")
 
 
+def process_storage_io():
+    # Linux accounts all threads and waited-for children, across all files.
+    try:
+        lines = Path("/proc/self/io").read_text(encoding="ascii").splitlines()
+        counters = {}
+        for line in lines:
+            key, _, value = line.partition(":")
+            if key in ("read_bytes", "write_bytes") and value.strip().isdigit():
+                counters[key] = int(value)
+        return counters
+    except (OSError, ValueError):
+        return {}
+
+
+def available_bytes(path):
+    try:
+        stat = os.statvfs(path)
+        return stat.f_bavail * stat.f_frsize
+    except (AttributeError, OSError):
+        return None
+
+
 def timed_reads(suite, scale, name, transport, queries, sample, answers, compare, repeats, output):
     """Use one untimed warmup, then validate every measured Arrow result."""
     records = []
@@ -321,10 +343,27 @@ def timed_reads(suite, scale, name, transport, queries, sample, answers, compare
                       transport=transport, samples_ms=[])
         first = None
         for i in range(repeats + 1):
-            log_trial(output, suite, scale, name, "start", query=query, trial=i)
+            diagnostics = {}
+            if transport == "adbc-tinylamb-embedded":
+                # main sets both TinyLamb temp directory variables to output.
+                io = dict(trial=i, pid=os.getpid(), start_ns=time.time_ns(), spill_dir=str(output),
+                          spill_available_before=available_bytes(output))
+                record.setdefault("trial_io", []).append(io)
+                diagnostics["io"] = io
+            log_trial(output, suite, scale, name, "start", query=query, trial=i, **diagnostics)
+            if diagnostics:
+                before = process_storage_io()
             start = time.monotonic()
             try:
-                answer = sample(sql)
+                try:
+                    answer = sample(sql)
+                finally:
+                    if diagnostics:
+                        after = process_storage_io()
+                        for key in ("read_bytes", "write_bytes"):
+                            valid = key in before and key in after and after[key] >= before[key]
+                            io["process_" + key] = after[key] - before[key] if valid else None
+                        io["spill_available_after"] = available_bytes(output)
                 if "error" in answer:
                     raise RuntimeError(answer["error"])
                 reference = answers.get(query, first)
@@ -345,11 +384,16 @@ def timed_reads(suite, scale, name, transport, queries, sample, answers, compare
             except Exception as exc:
                 record["error"] = f"{type(exc).__name__}: {exc}"
                 record["failed_trial"] = i
+                if diagnostics:
+                    record["timed_out"] = isinstance(exc, TimeoutError)
+                    # ADBC cancellation can wrap the driver error in TimeoutError.
+                    state = getattr(exc, "sqlstate", None) or getattr(exc.__cause__, "sqlstate", None)
+                    record["sqlstate"] = state if isinstance(state, str) else None
                 record["failed_elapsed_ms"] = (time.monotonic() - start) * 1000
                 break
             log_trial(output, suite, scale, name, "sample", query=query, trial=i,
                       ms=answer["ms"], rows=len(answer["rows"]),
-                      validation_error=record.get("validation_error"))
+                      validation_error=record.get("validation_error"), **diagnostics)
         else:
             record["median_ms"] = statistics.median(record["samples_ms"])
         log_trial(output, suite, scale, name, "result", query=query, record=record)
