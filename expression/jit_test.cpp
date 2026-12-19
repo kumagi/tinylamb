@@ -51,6 +51,87 @@ static LambScalar AffineStage() {
            {kBinary, 2, 3, BinaryOperation::kAdd}}};
 }
 
+static LambScalar PredicateStage(BinaryOperation op) {
+  using enum LambScalar::Kind;
+  return {{{kInput, 0}, {kLiteral, 0}, {kBinary, 0, 1, op}}};
+}
+
+TEST(JitTest, ScalarStageComparesArithmeticForProjectionSelectionAndFusion) {
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  LambScalar test{{{kInput, 0},
+                   {kLiteral, 0},
+                   {kBinary, 0, 1, Op::kAdd},
+                   {kInput, 1},
+                   {kBinary, 2, 3, Op::kLessThan}}};
+  ASSERT_TRUE(test.Valid());
+  EXPECT_TRUE(test.IsPredicate());
+  auto invalid = test;
+  invalid.code[2].op = Op::kEquals;
+  EXPECT_FALSE(invalid.Valid());
+  invalid = test;
+  invalid.code.back().op = Op::kIsNotDistinctFrom;
+  EXPECT_FALSE(invalid.Valid());
+  const auto arithmetic = AffineStage();
+  EXPECT_FALSE(arithmetic.IsPredicate());
+  EXPECT_FALSE(JitInt64Kernels::CompileSelection(arithmetic));
+  EXPECT_FALSE(JitInt64Kernels::CompileStage(test, &arithmetic));
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+
+  const int64_t x[] = {-4, 2, 0, 3, INT64_MAX}, y[] = {1, 1, 4, 6, 0};
+  const uint64_t nulls = (1U << 2) | (1U << 4);
+  const LambScalar::Input inputs[] = {{x, nullptr}, {y, &nulls}};
+  const uint32_t selection[] = {3, 1, 2, 0, 3, 4};
+  const int64_t delta = 1;
+  int64_t output[6]{};
+  uint8_t missing[6]{};
+  uint32_t rows[6]{};
+  for (auto op :
+       {Op::kEquals, Op::kNotEquals, Op::kLessThan, Op::kLessThanEquals,
+        Op::kGreaterThan, Op::kGreaterThanEquals}) {
+    test.code.back().op = op;
+    auto select = JitInt64Kernels::CompileSelection(test);
+    auto project = JitInt64Kernels::CompileStage(test);
+    auto fused = JitInt64Kernels::CompileStage(arithmetic, &test);
+    ASSERT_TRUE(select);
+    ASSERT_TRUE(project);
+    ASSERT_TRUE(fused);
+    const int64_t parameters[] = {3, 1};
+
+    ASSERT_EQ(project->RunStage(inputs, &delta, selection, 5, output, missing),
+              5U);
+    size_t n = 0;
+    std::array<uint32_t, 5> expected{};
+    for (uint32_t lane = 0; lane < 5; ++lane) {
+      const auto i = selection[lane];
+      ASSERT_EQ(missing[lane], i == 2);
+      if (missing[lane]) continue;
+      auto result = TryEvaluateBinary(op, Value(x[i] + delta), Value(y[i]));
+      ASSERT_TRUE(result.HasValue());
+      EXPECT_EQ(output[lane], result.Value().Truthy());
+      if (output[lane]) expected[n++] = lane;
+    }
+    ASSERT_EQ(select->RunSelection(inputs, &delta, selection, 5, rows), n);
+    EXPECT_TRUE(std::equal(expected.begin(), expected.begin() + n, rows));
+    ASSERT_EQ(fused->RunStage(inputs, parameters, selection, 5, output, missing,
+                              inputs, &delta, rows),
+              n);
+    for (size_t i = 0; i < n; ++i) {
+      EXPECT_EQ(rows[i], expected[i]);
+      EXPECT_EQ(output[i], x[selection[expected[i]]] * 3 + 1);
+      EXPECT_EQ(missing[i], 0);
+    }
+    // The last row overflows before its NULL right operand is compared.
+    EXPECT_EQ(select->RunSelection(inputs, &delta, selection, 6, rows),
+              UINT64_MAX);
+    EXPECT_EQ(project->RunStage(inputs, &delta, selection, 6, output, missing),
+              UINT64_MAX);
+    EXPECT_EQ(fused->RunStage(inputs, parameters, selection, 6, output, missing,
+                              inputs, &delta, rows),
+              UINT64_MAX);
+  }
+}
+
 TEST(JitTest, ScalarStagePreservesChildErrorsAndValidatesOperands) {
   using enum LambScalar::Kind;
   using Op = BinaryOperation;
@@ -115,8 +196,8 @@ TEST(JitTest, ScalarStageCacheSeparatesOperandsAndOpcodes) {
 
 TEST(JitTest, ScalarStageKeepsLogicalOrderAndMasksOverflow) {
   using Op = BinaryOperation;
-  EXPECT_FALSE(JitInt64Kernels::CompileStage(AffineStage(), Op::kAdd));
-  auto kernel = JitInt64Kernels::CompileStage(AffineStage(), Op::kGreaterThan);
+  const auto condition = PredicateStage(Op::kGreaterThan);
+  auto kernel = JitInt64Kernels::CompileStage(AffineStage(), &condition);
   if (!kernel) {
     ASSERT_FALSE(JitInt64Kernels::Available());
     return;
@@ -139,9 +220,10 @@ TEST(JitTest, ScalarStageKeepsLogicalOrderAndMasksOverflow) {
   auto run = [&](uint64_t n, int64_t factor, int64_t offset) {
     const LambScalar::Input input{values.data(), value_nulls};
     const int64_t literals[] = {factor, offset};
+    const LambScalar::Input guard{predicate.data(), filter_nulls};
+    const int64_t zero = 0;
     return kernel->RunStage(&input, literals, selected, n, output.data(),
-                            missing.data(), predicate.data(), filter_nulls, 0,
-                            logical.data());
+                            missing.data(), &guard, &zero, logical.data());
   };
 
   EXPECT_EQ(run(0, 2, 1), 0U);
@@ -158,8 +240,8 @@ TEST(JitTest, ScalarStageKeepsLogicalOrderAndMasksOverflow) {
 
 TEST(JitTest, ScalarStageAcceptsAliasedInputsAndReboundConstants) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  auto kernel = JitInt64Kernels::CompileStage(AffineStage(),
-                                              BinaryOperation::kLessThanEquals);
+  const auto condition = PredicateStage(BinaryOperation::kLessThanEquals);
+  auto kernel = JitInt64Kernels::CompileStage(AffineStage(), &condition);
   ASSERT_TRUE(kernel);
   std::array<int64_t, 1024> input{}, output{};
   std::iota(input.begin(), input.end(), -512);
@@ -174,10 +256,11 @@ TEST(JitTest, ScalarStageAcceptsAliasedInputsAndReboundConstants) {
       const LambScalar::Input column{input.data(),
                                      mask & 2 ? bitmap.data() : nullptr};
       const int64_t literals[] = {-2, mask};
-      const auto count = kernel->RunStage(
-          &column, literals, nullptr, n, output.data(), missing.data(),
-          input.data(), mask & 1 ? bitmap.data() : nullptr, literal,
-          logical.data());
+      const LambScalar::Input guard{input.data(),
+                                    mask & 1 ? bitmap.data() : nullptr};
+      const auto count =
+          kernel->RunStage(&column, literals, nullptr, n, output.data(),
+                           missing.data(), &guard, &literal, logical.data());
 
       size_t expected = 0;
       for (size_t i = 0; i < n; ++i) {
@@ -228,32 +311,35 @@ TEST(JitTest, ProjectionMasksPhysicalNullsAndUnselectedOverflow) {
   EXPECT_EQ(run(6), UINT64_MAX);
 }
 
-TEST(JitTest, IndirectSelectionPreservesPhysicalOrderAndRejectsInvalidSpans) {
+TEST(JitTest,
+     IndirectSelectionReturnsLogicalPositionsAndRejectsOversizedCounts) {
   std::vector<int64_t> values(66, 7);
   values[1] = -1;
   const std::vector<uint64_t> nulls{1ULL << 63, 1};
   std::vector<uint32_t> rows{65, 63, 0, 64, 1, 65};
   std::vector<uint32_t> output(rows.size() + 1, UINT32_MAX);
-  auto kernel =
-      JitInt64Kernels::CompileSelection(BinaryOperation::kGreaterThan, true);
+  auto kernel = JitInt64Kernels::CompileSelection(
+      PredicateStage(BinaryOperation::kGreaterThan));
   if (!kernel) {
     ASSERT_FALSE(JitInt64Kernels::Available());
     return;
   }
 
-  auto count = kernel->Select(values, nulls, 0, output, rows);
+  const LambScalar::Input column{values.data(), nulls.data()};
+  const int64_t zero = 0;
+  auto count = kernel->RunSelection(&column, &zero, rows.data(), rows.size(),
+                                    output.data());
 
   ASSERT_EQ(count, 3U);
-  EXPECT_EQ(output[0], 65U);
-  EXPECT_EQ(output[1], 0U);
-  EXPECT_EQ(output[2], 65U);
+  EXPECT_EQ(output[0], 0U);
+  EXPECT_EQ(output[1], 2U);
+  EXPECT_EQ(output[2], 5U);
   EXPECT_EQ(output.back(), UINT32_MAX);
-  EXPECT_EQ(kernel->Select(values, nulls, 0, {}, std::span(rows).first(0)), 0U);
-  EXPECT_FALSE(kernel->Select(values, nulls, 0, rows, rows));
-  EXPECT_FALSE(
-      kernel->Select(values, nulls, 0, std::span(output).first(5), rows));
-  rows.back() = 66;
-  EXPECT_FALSE(kernel->Select(values, nulls, 0, output, rows));
+  EXPECT_EQ(kernel->RunSelection(&column, &zero, rows.data(), 0, output.data()),
+            0U);
+  EXPECT_EQ(kernel->RunSelection(&column, &zero, rows.data(),
+                                 uint64_t{UINT32_MAX} + 1, output.data()),
+            UINT64_MAX);
 }
 
 TEST(JitTest, DirectSelectionCompactsNullableTailsAndRebindsLiterals) {
@@ -266,11 +352,11 @@ TEST(JitTest, DirectSelectionCompactsNullableTailsAndRebindsLiterals) {
   for (Op op : {Op::kEquals, Op::kNotEquals, Op::kLessThan, Op::kLessThanEquals,
                 Op::kGreaterThan, Op::kGreaterThanEquals}) {
     for (bool nullable : {false, true}) {
-      auto kernel = JitInt64Kernels::CompileSelection(op, nullable);
+      auto kernel = JitInt64Kernels::CompileSelection(PredicateStage(op));
       ASSERT_EQ(bool(kernel), JitInt64Kernels::Available());
       if (!kernel) continue;
-      const auto mask = nullable ? std::span<const uint64_t>(bitmap)
-                                 : std::span<const uint64_t>();
+      const LambScalar::Input column{input.data(),
+                                     nullable ? bitmap.data() : nullptr};
       for (int64_t literal : {-2, 0, 1, 17}) {
         std::vector<uint32_t> expected;
         for (uint32_t i = 0; i < input.size(); ++i) {
@@ -279,20 +365,15 @@ TEST(JitTest, DirectSelectionCompactsNullableTailsAndRebindsLiterals) {
           ASSERT_TRUE(result.HasValue());
           if (result.Value().Truthy()) expected.push_back(i);
         }
-        auto count = kernel->Select(input, mask, literal, indices);
+        auto count = kernel->RunSelection(&column, &literal, nullptr,
+                                          input.size(), indices.data());
         ASSERT_EQ(count, expected.size());
         EXPECT_TRUE(
             std::equal(expected.begin(), expected.end(), indices.begin()));
         EXPECT_EQ(indices.back(), UINT32_MAX);
       }
-      EXPECT_FALSE(
-          kernel->Select(input, mask, 0, std::span(indices).first(130)));
-      if (nullable)
-        EXPECT_FALSE(kernel->Select(input, mask.first(2), 0, indices));
-      EXPECT_EQ(kernel->Select({}, mask, 0, {}), 0U);
     }
   }
-  EXPECT_FALSE(JitInt64Kernels::CompileSelection(Op::kAdd, false));
 }
 
 TEST(JitTest, BatchSelectionBranchesAndRebindsFrames) {
@@ -1784,13 +1865,16 @@ TEST(JitTest, StageFilterProjectSelectedRowErrorSemantics) {
   std::array<uint32_t, 4> rows{};
 
   for (auto op : {Op::kNotEquals, Op::kGreaterThanEquals}) {
-    auto filter = JitInt64Kernels::CompileSelection(op, false);
+    auto filter = JitInt64Kernels::CompileSelection(PredicateStage(op));
     ASSERT_TRUE(filter);
-    auto count = filter->Select(xs, {}, 0, rows);
-    ASSERT_TRUE(count);
+    const LambScalar::Input column{xs.data(), nullptr};
+    const int64_t zero = 0;
+    auto count =
+        filter->RunSelection(&column, &zero, nullptr, xs.size(), rows.data());
+    ASSERT_LE(count, xs.size());
     DataChunk input(schema);
     for (auto x : xs) input.Append(Row({Value(x)}));
-    input.SetSelection(std::span(rows).first(*count));
+    input.SetSelection(std::span(rows).first(count));
     input.MaterializeSelection();
     ColumnVector result;
     const bool ok = TryEvaluateChunkWithJit(*mod, input, &result);
@@ -1801,12 +1885,13 @@ TEST(JitTest, StageFilterProjectSelectedRowErrorSemantics) {
       EXPECT_EQ(result.ValueAt(0), Value(1));
       EXPECT_EQ(result.ValueAt(1), Value(2));
     } else {
-      ASSERT_EQ(*count, xs.size());
+      ASSERT_EQ(count, xs.size());
       EXPECT_FALSE(ok);
     }
   }
 
-  auto add = JitInt64Kernels::CompileStage(AffineStage(), Op::kLessThan);
+  const auto condition = PredicateStage(Op::kLessThan);
+  auto add = JitInt64Kernels::CompileStage(AffineStage(), &condition);
   ASSERT_TRUE(add);
   std::array<int64_t, 4> out{};
   std::array<uint8_t, 4> nulls{};
@@ -1814,8 +1899,7 @@ TEST(JitTest, StageFilterProjectSelectedRowErrorSemantics) {
     const LambScalar::Input column{xs.data(), nullptr};
     const int64_t literals[] = {1, INT64_MAX};
     return add->RunStage(&column, literals, nullptr, xs.size(), out.data(),
-                         nulls.data(), xs.data(), nullptr, literal,
-                         rows.data());
+                         nulls.data(), &column, &literal, rows.data());
   };
 
   ASSERT_EQ(run(1), 2U);
@@ -1894,7 +1978,8 @@ TEST(JitTest, SelectedGroupAggregatesAcrossChunksAndRejectsOverflow) {
   using Op = BinaryOperation;
   const Schema schema(
       "t", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
-  auto select = JitInt64Kernels::CompileSelection(Op::kGreaterThan, true);
+  auto select =
+      JitInt64Kernels::CompileSelection(PredicateStage(Op::kGreaterThan));
   ASSERT_TRUE(select);
   const auto x = ColumnValueExp("x"), y = ColumnValueExp("y");
   const auto triple =
@@ -1939,8 +2024,10 @@ TEST(JitTest, SelectedGroupAggregatesAcrossChunksAndRejectsOverflow) {
     const auto& key = batch.ColumnAt(0);
     const auto& payload = batch.ColumnAt(1);
     uint32_t rows[4]{}, groups[4]{};
+    const LambScalar::Input column{key.IntegerData().data(), bits(key)};
+    const int64_t literal = 5;
     const auto count =
-        select->Select(key.IntegerData(), std::span(bits(key), 1), 5, rows);
+        select->RunSelection(&column, &literal, nullptr, batch.Size(), rows);
     ASSERT_EQ(count, selected);
     batch.SetSelection(std::span(rows, selected));
     ASSIGN_OR_ASSERT_FAIL(ColumnVector, sums, sum->TryEvaluateBatch(batch));
@@ -2220,8 +2307,8 @@ TEST(JitTest, BranchlessEvaluateRejectsAliasedOutputBuffers) {
 
 TEST(JitTest, StageFilterProjectReturnsSelectedInputIndices) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
-  auto kernel = JitInt64Kernels::CompileStage(AffineStage(),
-                                              BinaryOperation::kGreaterThan);
+  const auto condition = PredicateStage(BinaryOperation::kGreaterThan);
+  auto kernel = JitInt64Kernels::CompileStage(AffineStage(), &condition);
   ASSERT_TRUE(kernel);
   const std::array<int64_t, 4> values{0, 5, 1, 9};
   std::array<int64_t, 4> output{};
@@ -2230,9 +2317,10 @@ TEST(JitTest, StageFilterProjectReturnsSelectedInputIndices) {
 
   const LambScalar::Input input{values.data(), nullptr};
   const int64_t literals[] = {1, 0};
+  const int64_t literal = 1;
   const auto count =
       kernel->RunStage(&input, literals, nullptr, values.size(), output.data(),
-                       nulls.data(), values.data(), nullptr, 1, indices.data());
+                       nulls.data(), &input, &literal, indices.data());
 
   ASSERT_EQ(count, 2U);
   EXPECT_EQ(output[0], 5);

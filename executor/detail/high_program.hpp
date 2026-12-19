@@ -128,17 +128,6 @@ struct LambInputGuard {
   bool operator==(const LambInputGuard&) const = default;
 };
 
-// One input block, one ordered selection in that block's row domain.
-// This stage has no observable effects until its entire batch is committed.
-struct LambFilterStage {
-  size_t column;
-  BinaryOperation comparison;
-  LambInputGuard guard{};
-  bool operator==(const LambFilterStage&) const = default;
-  [[nodiscard]] static std::optional<LambFilterStage> Match(
-      const Expression& predicate, const Schema& input);
-};
-
 // An operation is identified within its lexical region, even when the
 // surrounding flat instruction array is relocated during composition.
 struct LambOrigin {
@@ -175,6 +164,19 @@ struct LambProjectionStage {
   static std::optional<Item> Match(size_t output, const Expression& expression,
                                    const Schema& schema,
                                    std::vector<int64_t>* bound = nullptr);
+};
+
+// A comparison defines an ordered selection in the input's row domain.
+// Its scalar operands have the same representation as a projection.
+struct LambFilterStage {
+  std::shared_ptr<const LambProjectionStage::Item> predicate;
+  [[nodiscard]] static std::optional<LambFilterStage> Match(
+      const Expression& predicate, const Schema& input,
+      std::vector<int64_t>* literals = nullptr);
+  bool operator==(const LambFilterStage& other) const {
+    return predicate == other.predicate ||
+           (predicate && other.predicate && *predicate == *other.predicate);
+  }
 };
 
 struct StateBindings;

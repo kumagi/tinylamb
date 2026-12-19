@@ -26,6 +26,10 @@ struct LambScalar {
   };
   std::vector<Inst> code;
   bool operator==(const LambScalar&) const = default;
+  [[nodiscard]] bool IsPredicate() const noexcept {
+    return !code.empty() && code.back().kind == Kind::kBinary &&
+           IsComparison(code.back().op);
+  }
   [[nodiscard]] bool Valid() const noexcept {
     uint32_t inputs = 0, literals = 0, id = 0;
     if (code.empty() || code.size() > UINT32_MAX) return false;
@@ -41,7 +45,8 @@ struct LambScalar {
           if (inst.lhs >= id || inst.rhs >= id ||
               (inst.op != BinaryOperation::kAdd &&
                inst.op != BinaryOperation::kMultiply &&
-               inst.op != BinaryOperation::kSubtract))
+               inst.op != BinaryOperation::kSubtract &&
+               !(id + 1 == code.size() && IsComparison(inst.op))))
             return false;
           break;
         default:

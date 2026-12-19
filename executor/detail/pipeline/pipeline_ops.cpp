@@ -3670,18 +3670,16 @@ FilterOp::FilterOp(Expression predicate, Schema input_schema,
   } else if (predicate_ && BytecodeEnabled()) {
     // Projection pruning can change slot ordinals. Require an exact match
     // against the actual physical input before attaching generated code.
-    if (stage && JitInt64Kernels::Available() &&
-        LambFilterStage::Match(predicate_, input_schema_) == stage) {
-      compiled->stage = stage;
+    std::vector<int64_t> literals;
+    if (stage && stage->predicate &&
+        LambFilterStage::Match(predicate_, input_schema_, &literals) == stage) {
+      compiled->stage.emplace(*stage->predicate, std::move(literals),
+                              std::nullopt);
       compiled->threshold = JitDefaultThresholdRows();
-      compiled->literal = predicate_->AsBinaryExpression()
-                              .Right()
-                              ->AsConstantValue()
-                              .GetValue()
-                              .value.int_value;
+    } else {
+      compiled->bytecode = BytecodeCompiler::Compile(
+          predicate_, input_schema_, BytecodeCompiler::Context::kFilter);
     }
-    compiled->bytecode = BytecodeCompiler::Compile(
-        predicate_, input_schema_, BytecodeCompiler::Context::kFilter);
     if (compiled->bytecode.has_value()) {
       std::vector<uint8_t> seen(input_schema_.ColumnCount(), 0);
       for (const BytecodeInstruction& inst :
@@ -3697,7 +3695,9 @@ FilterOp::FilterOp(Expression predicate, Schema input_schema,
   // Pass-through operators may carry compressed multiplicities.
   if (!compiled->always_true) compiled->estimate = estimate;
   compiled_ = std::move(compiled);
-  selection_ = std::make_unique<Selection>(predicate_, input_schema_, nullptr);
+  if (!compiled_->stage)
+    selection_ =
+        std::make_unique<Selection>(predicate_, input_schema_, nullptr);
 }
 
 FilterOp::FilterOp(Expression predicate, Schema input_schema,
@@ -3815,7 +3815,7 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
 bool FilterOp::CanFuse(const ProjectOp& project) const {
   // Both descriptors have been matched against the bound expression and its
   // physical input layout in the operator constructors.
-  return compiled_->stage && compiled_->bytecode && compiled_->estimate &&
+  return compiled_->stage && compiled_->estimate &&
          project.compiled_->filter_origin == compiled_->estimate->origin &&
          project.expressions_.size() == 1 &&
          project.compiled_->outputs.size() == 1 &&
@@ -3851,9 +3851,10 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
   const auto& stage = *compiled_->stage;
   const auto& item =
       std::get<LambProjectionStage::Bound>(project.compiled_->outputs.front());
-  const auto predicate = BindInt64Input(input, stage.column, stage.guard);
-  std::vector<LambScalar::Input> views;
-  if (!predicate || !BindStageInputs(input, item.stage, views)) return false;
+  std::vector<LambScalar::Input> predicates, views;
+  if (!BindStageInputs(input, stage.stage, predicates) ||
+      !BindStageInputs(input, item.stage, views))
+    return false;
   // Repeated physical indices are distinct logical rows, in selection order.
   if (input.HasSelection() &&
       std::ranges::any_of(input.Selection(), [&](uint32_t i) {
@@ -3865,7 +3866,7 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
     fused_program_ = item.stage.program;
     fused_.attempted = true;
     fused_.code =
-        JitInt64Kernels::CompileStage(fused_program_, stage.comparison);
+        JitInt64Kernels::CompileStage(fused_program_, &stage.stage.program);
     RETURN_IF_FAIL(check());
   }
   if (!fused_.code) return false;
@@ -3873,9 +3874,10 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
   std::array<uint8_t, kDefaultVectorSize> nulls;
   std::array<uint32_t, kDefaultVectorSize> logical;
   const auto count = fused_.code->RunStage(
-      views.data(), item.literals.data(), predicate->rows.indices, n,
-      result.data(), nulls.data(), predicate->ints, predicate->null_bitmap,
-      compiled_->literal, logical.data());
+      views.data(), item.literals.data(),
+      input.HasSelection() ? input.Selection().data() : nullptr, n,
+      result.data(), nulls.data(), predicates.data(), stage.literals.data(),
+      logical.data());
   RETURN_IF_FAIL(check());
   if (count > n) return false;  // Includes the checked overflow sentinel.
 
@@ -3904,52 +3906,63 @@ StatusOr<bool> FilterOp::TrySelectProject(PipelineContext* ctx,
   return true;
 }
 
-bool FilterOp::TryDirectSelection(const DataChunk& input) {
-  if (!compiled_->stage || input.Size() > UINT32_MAX) return false;
-  if (!input.HasNamedLayout(input_schema_)) return false;
-  const auto& stage = *compiled_->stage;
-  const auto col = BindInt64Input(input, stage.column, stage.guard);
-  if (!col) return false;
-  if (!promoted_) {
-    const auto threshold = compiled_->threshold;
-    const auto before = compiled_->eligible_rows.fetch_add(
-        input.Size(), std::memory_order_relaxed);
-    if (before < threshold && input.Size() < threshold - before) return false;
-    promoted_ = true;
+Status FilterOp::EvaluateSelection(PipelineContext* ctx,
+                                   const DataChunk& input) {
+  const auto& filter = *compiled_->stage;
+  const auto n = input.Size();
+  if (n > UINT32_MAX ||
+      (input.HasSelection() &&
+       std::ranges::any_of(input.Selection(), [&](uint32_t row) {
+         return row >= input.PhysicalSize();
+       })))
+    return Status::kInvalidArgument;
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  std::vector<LambScalar::Input> views;
+  if (input.HasNamedLayout(input_schema_) &&
+      BindStageInputs(input, filter.stage, views)) {
+    if (!promoted_) {
+      const auto threshold = compiled_->threshold;
+      const auto before =
+          compiled_->eligible_rows.fetch_add(n, std::memory_order_relaxed);
+      promoted_ = before >= threshold || n >= threshold - before;
+    }
+    if (promoted_ && !predicate_code_.attempted) {
+      predicate_code_.attempted = true;
+      predicate_code_.code =
+          JitInt64Kernels::CompileSelection(filter.stage.program);
+    }
+    if (predicate_code_.code) {
+      selection_vector_.resize(n);
+      auto count = predicate_code_.code->RunSelection(
+          views.data(), filter.literals.data(),
+          input.HasSelection() ? input.Selection().data() : nullptr, n,
+          selection_vector_.data());
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      if (count <= n) {
+        selection_vector_.resize(count);
+        compiled_->direct_batches.fetch_add(1, std::memory_order_relaxed);
+        if (ctx)
+          ctx->lamb_select_jit_batches.fetch_add(1, std::memory_order_relaxed);
+        return Status::kSuccess;
+      }
+    }
   }
-  const std::span nulls(col->null_bitmap, col->null_words);
-  auto& kernel = nulls.empty() ? dense_ : nullable_;
-  if (!kernel.attempted) {
-    kernel.attempted = true;
-    kernel.code =
-        JitInt64Kernels::CompileSelection(stage.comparison, !nulls.empty());
-  }
-  if (!kernel.code) return false;
-  selection_vector_.resize(input.Size());
-  auto count = kernel.code->Select(
-      {col->ints, input.PhysicalSize()}, nulls, compiled_->literal,
-      selection_vector_,
-      input.HasSelection() ? std::optional(input.Selection()) : std::nullopt);
-  if (!count) {
-    selection_vector_.clear();
-    return false;
-  }
-  selection_vector_.resize(*count);
-  compiled_->direct_batches.fetch_add(1, std::memory_order_relaxed);
-  return true;
+  // A failed JIT call has no visible output. Replay in logical order, so the
+  // first live error is identical to ordinary execution.
+  bool attempted = false;
+  ASSIGN_OR_RETURN(ColumnVector, flags,
+                   filter.Evaluate(input, input_schema_, &attempted));
+  AppendTruthyIndices(flags, n, &selection_vector_);
+  return Status::kSuccess;
 }
 
-bool FilterOp::EvalUnselected(PipelineContext* ctx, const DataChunk& input,
+bool FilterOp::EvalUnselected(PipelineContext*, const DataChunk& input,
                               bool* empty, bool* all_pass) {
   const size_t n = input.Size();
-  if (input.HasSelection() || !TryDirectSelection(input)) {
-    if (!compiled_->bytecode) return false;
-    auto batch = compiled_->bytecode->TryEvaluateBatch(input);
-    if (!batch.HasValue()) return false;
-    AppendTruthyIndices(batch.Value(), n, &selection_vector_);
-  } else if (ctx) {
-    ctx->lamb_select_jit_batches.fetch_add(1, std::memory_order_relaxed);
-  }
+  if (!compiled_->bytecode) return false;
+  auto batch = compiled_->bytecode->TryEvaluateBatch(input);
+  if (!batch.HasValue()) return false;
+  AppendTruthyIndices(batch.Value(), n, &selection_vector_);
   if (selection_ != nullptr) {
     selection_->RecordEvaluated(n, selection_vector_.size());
   }
@@ -3997,6 +4010,7 @@ FilterOp::QuickEval FilterOp::ClassifyBatch(size_t n, size_t col_count) {
     }
     return QuickEval::kAllPass;
   }
+  if (compiled_->stage && matching_width) return QuickEval::kStage;
   return (compiled_->bytecode && matching_width) ? QuickEval::kBytecode
                                                  : QuickEval::kFallback;
 }
@@ -4120,7 +4134,7 @@ void FilterOp::CollectSinkSelection(const BytecodeColumnSink& sink,
 }
 
 void FilterOp::RecordBatch(size_t input, size_t output) const {
-  if (!compiled_->estimate || !input) return;
+  if ((!compiled_->estimate && !compiled_->stage) || !input) return;
   compiled_->input_rows.fetch_add(input, std::memory_order_relaxed);
   compiled_->output_rows.fetch_add(output, std::memory_order_relaxed);
 }
@@ -4163,6 +4177,14 @@ Status FilterOp::TrySelect(PipelineContext* ctx, DataChunk* chunk,
       return Status::kSuccess;
     case QuickEval::kFallback:
       return Status::kSuccess;
+    case QuickEval::kStage:
+      RETURN_IF_FAIL(EvaluateSelection(ctx, *chunk));
+      // SetSelection replaces the physical index list. Gather below, in
+      // contrast, consumes logical positions within the current selection.
+      if (chunk->HasSelection())
+        for (auto& row : selection_vector_) row = chunk->Selection()[row];
+      CommitSelectionResult(chunk, handled);
+      return Status::kSuccess;
     case QuickEval::kBytecode:
       break;
   }
@@ -4178,12 +4200,6 @@ Status FilterOp::TrySelect(PipelineContext* ctx, DataChunk* chunk,
     } else if (!all_pass) {
       chunk->SetSelection(selection_vector_);
     }
-    return Status::kSuccess;
-  }
-  if (TryDirectSelection(*chunk)) {
-    if (ctx)
-      ctx->lamb_select_jit_batches.fetch_add(1, std::memory_order_relaxed);
-    CommitSelectionResult(chunk, handled);
     return Status::kSuccess;
   }
   const std::optional<BytecodeProgram>& bytecode = compiled_->bytecode;
@@ -4257,10 +4273,22 @@ Status FilterOp::FilterBatch(PipelineContext* ctx, const DataChunk& input,
     *passed_through = true;
     return Status::kSuccess;
   }
-  if (mode == QuickEval::kBytecode) {
+  if (mode == QuickEval::kBytecode || mode == QuickEval::kStage) {
     bool empty = false;
     bool all_pass = false;
-    if (EvalUnselected(ctx, input, &empty, &all_pass)) {
+    bool evaluated = true;
+    if (mode == QuickEval::kStage) {
+      RETURN_IF_FAIL(EvaluateSelection(ctx, input));
+      if (selection_) selection_->RecordEvaluated(n, selection_vector_.size());
+      empty = selection_vector_.empty();
+      all_pass = selection_vector_.size() == n;
+      if (empty)
+        ++empty_batches_;
+      else if (all_pass)
+        ++all_pass_batches_;
+    } else
+      evaluated = EvalUnselected(ctx, input, &empty, &all_pass);
+    if (evaluated) {
       if (empty) {
         return Status::kSuccess;
       }
@@ -4295,7 +4323,14 @@ Status FilterOp::FilterBatch(PipelineContext* ctx, const DataChunk& input,
 }
 
 void FilterOp::DumpExplain(std::ostream& out, int indent) const {
-  if (selection_ != nullptr) {
+  if (compiled_->stage) {
+    Selection::DumpHeader(
+        out, indent, true, predicate_,
+        compiled_->input_rows.load(std::memory_order_relaxed),
+        compiled_->output_rows.load(std::memory_order_relaxed), 0,
+        DirectJitBatches() + FusedJitBatches());
+    out << "\n";
+  } else if (selection_ != nullptr) {
     selection_->DumpHeader(out, indent, /*leading_indent=*/true);
     out << "\n";
   } else {

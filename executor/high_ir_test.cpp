@@ -87,8 +87,7 @@ TEST(HighProgramTest, RejectsMismatchedOperationAttributesBeforeBinding) {
   map.op = HighOp::kMap;
   map.inputs.push_back({.producer = 0, .required = {}, .last_use = {}});
   map.schema = leaf.schema;
-  map.attrs =
-      LambStage{HighRows{0}, LambFilterStage{0, BinaryOperation::kEquals}};
+  map.attrs = LambStage{HighRows{0}, LambFilterStage{}};
   EXPECT_FALSE(HighProgram({leaf, map}).Valid());
   map.attrs = HighCommand{StatementType::kDelete};
   EXPECT_FALSE(HighProgram({leaf, map}).Valid());
@@ -357,6 +356,58 @@ TEST(HighProgramTest, FilterProjectResumesAtPullBoundariesAndStopsOnce) {
   }
 }
 
+TEST(HighProgramTest, SelectionEvaluatesBothScalarOperandsInLogicalOrder) {
+  if (!BytecodeEnabled() || JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
+  const Schema schema(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  auto make = [](int c) {
+    return BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp("t.a"), BinaryOperation::kAdd,
+                            ConstantValueExp(Value(c))),
+        BinaryOperation::kLessThan,
+        BinaryExpressionExp(ColumnValueExp("t.b"), BinaryOperation::kMultiply,
+                            ConstantValueExp(Value(2))));
+  };
+  auto stage = LambFilterStage::Match(make(100), schema);
+  ASSERT_TRUE(stage);
+  ASSERT_EQ(stage->predicate->inputs, (std::vector<size_t>{0, 1}));
+  FilterOp op(make(1), schema, stage, FilterOp::Estimate{{7, 3}, 10, 5});
+  DataChunk input(schema), output;
+  input.Append(Row({Value(INT64_MAX), Value()}));
+  input.Append(Row({Value(4), Value(2)}));
+  input.Append(Row({Value(1), Value(3)}));
+  input.Append(Row({Value(), Value(7)}));
+  input.Append(Row({Value(-3), Value(0)}));
+  std::vector<uint32_t> rows;
+  for (size_t i = 0; i <= JitDefaultThresholdRows() / 5; ++i)
+    rows.insert(rows.end(), {2, 3, 1, 4, 2});
+  input.SetSelection(rows);
+  bool exhausted = false, handled = false;
+
+  ASSERT_SUCCESS(op.Process(nullptr, input, &output, &exhausted));
+  ASSERT_SUCCESS(
+      op.ProcessInPlaceSelection(nullptr, &input, &exhausted, &handled));
+
+  ASSERT_TRUE(handled);
+  ASSERT_EQ(input.Size(), rows.size() / 5 * 3);
+  ASSERT_EQ(output.Size(), input.Size());
+  for (size_t i = 0; i < input.Size(); ++i) {
+    EXPECT_EQ(input.MapRowIndex(i), i % 3 == 1 ? 4U : 2U);
+    EXPECT_EQ(output.RowAt(i)[0], input.RowAt(i)[0]);
+  }
+  EXPECT_EQ(op.DirectJitBatches(), JitInt64Kernels::Available() ? 2U : 0U);
+  const auto prior = op.ObservedRows();
+  ASSERT_TRUE(prior);
+  input.SetSelection(std::array<uint32_t, 2>{2, 0});
+  const auto status =
+      op.ProcessInPlaceSelection(nullptr, &input, &exhausted, &handled);
+  EXPECT_FALSE(status.ok());
+  EXPECT_FALSE(handled);
+  EXPECT_EQ(input.Size(), 2U);
+  EXPECT_EQ(input.MapRowIndex(1), 0U);
+  EXPECT_EQ(op.ObservedRows()->input, prior->input);
+}
+
 TEST(HighProgramTest, SelectedFilterTracksLogicalRowsAndKeepsPhysicalIds) {
   if (!BytecodeEnabled()) GTEST_SKIP();
   const Schema schema("t", {Column("k", ValueType::kInt64)});
@@ -561,7 +612,7 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   ASSERT_TRUE(broken.back().Stage());
   broken.back().Stage()->attrs = LambStage::Project{};
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
-  broken.back().Stage()->attrs = LambFilterStage{0, BinaryOperation::kEquals};
+  broken.back().Stage()->attrs = LambFilterStage{};
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
   broken.back().Stage()->attrs = invalid;
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
@@ -765,10 +816,13 @@ TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
   edge.required[0] = edge.last_use[0] = broken[edge.producer].live[0] = 1;
   ASSERT_SUCCESS(VerifyLamb(broken, retained->program.Output()));
   auto& filter_stage = std::get<LambFilterStage>(broken.back().Stage()->attrs);
-  filter_stage.guard.is_unsigned = true;
+  auto invalid =
+      std::make_shared<LambProjectionStage::Item>(*filter_stage.predicate);
+  filter_stage.predicate = invalid;
+  invalid->guard.is_unsigned = true;
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
-  filter_stage.guard = {};
-  filter_stage.column = 1;
+  invalid->guard = {};
+  invalid->inputs.front() = 1;
   EXPECT_FALSE(VerifyLamb(broken, retained->program.Output()).ok());
   ASSERT_FALSE(graph.stages.empty());
   ASSERT_FALSE(graph.stages.back().operators.empty());

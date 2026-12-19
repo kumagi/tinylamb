@@ -527,7 +527,7 @@ class FilterOp final : public PipelineOperator {
 
  private:
   struct SharedCompiledFilter {
-    std::optional<LambFilterStage> stage;
+    std::optional<LambProjectionStage::Bound> stage;
     // The prototype and all its workers belong to one graph activation.
     mutable std::atomic<size_t> eligible_rows{};
     std::optional<Estimate> estimate;
@@ -535,7 +535,6 @@ class FilterOp final : public PipelineOperator {
     mutable std::atomic<size_t> direct_batches{}, fused_batches{};
     mutable std::atomic<bool> input_drained{};
     size_t threshold{};
-    int64_t literal{};
     bool always_true{false};
     bool always_false{false};
     bool has_query{false};
@@ -543,7 +542,7 @@ class FilterOp final : public PipelineOperator {
     std::vector<uint16_t> referenced_cols;
   };
 
-  enum class QuickEval { kFallback, kBytecode, kEmpty, kAllPass };
+  enum class QuickEval { kFallback, kStage, kBytecode, kEmpty, kAllPass };
 
   FilterOp(Expression predicate, Schema input_schema,
            std::shared_ptr<const SharedCompiledFilter> compiled);
@@ -553,14 +552,14 @@ class FilterOp final : public PipelineOperator {
                      DataChunk* output, bool* passed_through);
   Selection* EnsureSelection();
   QuickEval ClassifyBatch(size_t n, size_t col_count);
-  bool TryDirectSelection(const DataChunk& input);
+  Status EvaluateSelection(PipelineContext* ctx, const DataChunk& input);
   bool promoted_{};
   bool worker_{};
   struct Kernel {
     bool attempted{};
     std::optional<JitInt64Kernels> code;
   };
-  Kernel dense_, nullable_, fused_;
+  Kernel predicate_code_, fused_;
   LambScalar fused_program_;
   bool EvalUnselected(PipelineContext* ctx, const DataChunk& input, bool* empty,
                       bool* all_pass);

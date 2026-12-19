@@ -50,13 +50,15 @@ static std::optional<size_t> SignedColumn(const Expression& expr,
 }
 
 std::optional<LambFilterStage> LambFilterStage::Match(
-    const Expression& predicate, const Schema& input) {
-  if (!predicate || predicate->Type() != TypeTag::kBinaryExp) return {};
-  const auto& b = predicate->AsBinaryExpression();
-  if (!IsComparison(b.Op()) || !SignedLiteral(b.Right())) return {};
-  auto slot = SignedColumn(b.Left(), input);
-  if (!slot) return {};
-  return LambFilterStage{*slot, b.Op()};
+    const Expression& predicate, const Schema& input,
+    std::vector<int64_t>* literals) {
+  if (!predicate || predicate->Type() != TypeTag::kBinaryExp ||
+      !IsComparison(predicate->AsBinaryExpression().Op()))
+    return {};
+  auto item = LambProjectionStage::Match(0, predicate, input, literals);
+  if (!item) return {};
+  return LambFilterStage{
+      std::make_shared<const LambProjectionStage::Item>(std::move(*item))};
 }
 
 std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
@@ -351,13 +353,18 @@ size_t HighQuery::EstimatedBytes() const noexcept {
     if (const auto* order = n.Ordering())
       add(order->keys.capacity() + order->suffix.capacity(),
           sizeof(HighOrderKey) + 96);
+    auto account_scalar = [&](const LambProjectionStage::Item& item) {
+      add(item.inputs.capacity(), sizeof(size_t));
+      add(item.program.code.capacity(), sizeof(LambScalar::Inst));
+    };
+    if (auto f = n.FilterStage(); f && f->predicate) {
+      add(1, sizeof(LambProjectionStage::Item));
+      account_scalar(*f->predicate);
+    }
     if (auto map = n.ProjectionStage()) {
       add(1, sizeof(LambProjectionStage));
       add(map->items.capacity(), sizeof(LambProjectionStage::Item));
-      for (const auto& item : map->items) {
-        add(item.inputs.capacity(), sizeof(size_t));
-        add(item.program.code.capacity(), sizeof(LambScalar::Inst));
-      }
+      for (const auto& item : map->items) account_scalar(item);
     }
     if (const auto* w = n.Window(); w && w->spec) {
       add(1, sizeof(LambWindow::Spec));
@@ -925,7 +932,8 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
       };
       if (auto filter = n.FilterStage()) {
         if (n.op != HighOp::kFilter || n.predicate_enforced ||
-            !reads(filter->column) ||
+            !filter->predicate ||
+            !std::ranges::all_of(filter->predicate->inputs, reads) ||
             filter != LambFilterStage::Match(n.predicate, input))
           return invalid("filter stage does not match input");
       } else if (std::holds_alternative<LambStage::Reduce>(n.Stage()->attrs)) {
@@ -2197,7 +2205,9 @@ std::string HighProgram::Explain() const {
             << " column=" << item.inputs.front()
             << " instructions=" << item.program.code.size();
     if (auto filter = n.FilterStage())
-      out << " select_i64=%" << i << ".1 column=" << filter->column;
+      out << " select_i64=%" << i
+          << ".1 column=" << filter->predicate->inputs.front()
+          << " instructions=" << filter->predicate->program.code.size();
     if (n.Stage()) out << " domain=%" << n.Stage()->domain.producer;
     if (n.FilterStage() ||
         (n.ProjectionStage() && !n.ProjectionStage()->items.empty()))

@@ -81,32 +81,27 @@ class JitInt64Kernels {
   JitInt64Kernels(const JitInt64Kernels&) = delete;
   JitInt64Kernels& operator=(const JitInt64Kernels&) = delete;
   struct Impl;
-  using SelectFn = uint64_t (*)(const int64_t*, const uint64_t*, uint32_t*,
-                                uint64_t, int64_t, const uint32_t*);
   using FilterFn = void (*)(const int64_t*, uint8_t*, uint64_t, int64_t);
   [[nodiscard]] static bool Available() noexcept;
-  // Compact physical row IDs into a disjoint caller-owned buffer.
-  // An optional incoming selection defines logical order and multiplicity. The
-  // literal and column addresses are runtime inputs, never embedded in the ORC
-  // module.
-  static std::optional<JitInt64Kernels> CompileSelection(BinaryOperation op,
-                                                         bool nullable);
+  static std::optional<JitInt64Kernels> CompileSelection(
+      const LambScalar& filter);
   static std::optional<JitInt64Kernels> CompileStage(
-      const LambScalar& program, std::optional<BinaryOperation> filter = {});
-  // The caller binds input and literal ordinals from the validated stage.
-  // Inputs may alias. Output buffers are disjoint. Only a filtered stage
-  // reads predicate and writes logical_rows (input ordinals before selection,
-  // count <= UINT32_MAX). Discard all output on UINT64_MAX and replay.
+      const LambScalar& program, const LambScalar* filter = nullptr);
+  // Both entry points require valid input/literal bindings and selection
+  // indices. Inputs may alias. Output buffers are disjoint and hold count
+  // elements. A filter writes the input logical ordinals of true lanes
+  // (count <= UINT32_MAX), preserving order and multiplicity. Return the
+  // output count or UINT64_MAX on error, discarding all output for replay.
+  [[nodiscard]] uint64_t RunSelection(const LambScalar::Input* inputs,
+                                      const int64_t* literals,
+                                      const uint32_t* selection, uint64_t count,
+                                      uint32_t* logical_rows) const noexcept;
   [[nodiscard]] uint64_t RunStage(
       const LambScalar::Input* inputs, const int64_t* literals,
       const uint32_t* selection, uint64_t count, int64_t* output,
-      uint8_t* output_nulls, const int64_t* predicate = nullptr,
-      const uint64_t* predicate_nulls = nullptr, int64_t predicate_literal = 0,
+      uint8_t* output_nulls, const LambScalar::Input* filter_inputs = nullptr,
+      const int64_t* filter_literals = nullptr,
       uint32_t* logical_rows = nullptr) const noexcept;
-  [[nodiscard]] std::optional<size_t> Select(
-      std::span<const int64_t> input, std::span<const uint64_t> nulls,
-      int64_t literal, std::span<uint32_t> indices,
-      std::optional<std::span<const uint32_t>> rows = std::nullopt) const;
   static std::optional<JitInt64Kernels> CompileFilter(BinaryOperation op);
 
   JitInt64Kernels(JitInt64Kernels&&) noexcept;

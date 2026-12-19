@@ -638,9 +638,18 @@ void Selection::SelectRows(const DataChunk& input, Emit&& gather_matching) {
 
 void Selection::DumpHeader(std::ostream& o, int indent,
                            bool leading_indent) const {
-  std::string predicate = exp_ ? exp_->ToString() : "<no predicate>";
-  if (exp_ && exp_->Type() == TypeTag::kBinaryExp) {
-    const BinaryOperation op = exp_->AsBinaryExpression().Op();
+  DumpHeader(o, indent, leading_indent, exp_, rows_seen_, rows_selected_,
+             skipped_batches_, jit_batches_);
+}
+
+void Selection::DumpHeader(std::ostream& o, int indent, bool leading_indent,
+                           const Expression& expression, size_t seen,
+                           size_t selected, size_t skipped,
+                           size_t jit_batches) {
+  std::string predicate =
+      expression ? expression->ToString() : "<no predicate>";
+  if (expression && expression->Type() == TypeTag::kBinaryExp) {
+    const BinaryOperation op = expression->AsBinaryExpression().Op();
     if (op == BinaryOperation::kIsDistinctFrom) {
       predicate = "NullSafeNotEqual";
     } else if (op == BinaryOperation::kIsNotDistinctFrom) {
@@ -651,13 +660,13 @@ void Selection::DumpHeader(std::ostream& o, int indent,
   if (leading_indent) {
     o << pad;
   }
-  o << "Selection: " << predicate << " (zone-map skipped=" << skipped_batches_
-    << ", jit batches=" << jit_batches_ << ")";
-  if (rows_seen_ > 0) {
+  o << "Selection: " << predicate << " (zone-map skipped=" << skipped
+    << ", jit batches=" << jit_batches << ")";
+  if (seen > 0) {
     o << "\n"
-      << pad << "SelectionStats rows_evaluated=" << rows_seen_
-      << " rows_selected=" << rows_selected_ << "\n"
-      << pad << "ZoneMap blocks_skipped=" << skipped_batches_;
+      << pad << "SelectionStats rows_evaluated=" << seen
+      << " rows_selected=" << selected << "\n"
+      << pad << "ZoneMap blocks_skipped=" << skipped;
   }
 }
 
