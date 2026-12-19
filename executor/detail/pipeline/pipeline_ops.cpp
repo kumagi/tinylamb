@@ -732,6 +732,88 @@ bool DispatchSimpleCmp(size_t n, bool has_nulls, IsNullFn&& is_null,
   return true;
 }
 
+struct FastSimpleLike {
+  bool exact{false};
+  bool has_prefix{false};
+  bool has_suffix{false};
+  std::string_view prefix;
+  std::string_view suffix;
+  std::array<std::string_view, 8> middle{};
+  size_t middle_count{0};
+
+  static std::optional<FastSimpleLike> Compile(std::string_view pat) noexcept {
+    if (pat.find('_') != std::string_view::npos ||
+        pat.find('\\') != std::string_view::npos) {
+      return std::nullopt;
+    }
+    FastSimpleLike out;
+    const size_t first_pct = pat.find('%');
+    if (first_pct == std::string_view::npos) {
+      out.exact = true;
+      out.prefix = pat;
+      return out;
+    }
+    size_t pos = 0;
+    if (first_pct > 0) {
+      out.has_prefix = true;
+      out.prefix = pat.substr(0, first_pct);
+      pos = first_pct;
+    }
+    size_t end = pat.size();
+    const size_t last_pct = pat.rfind('%');
+    if (last_pct + 1 < end) {
+      out.has_suffix = true;
+      out.suffix = pat.substr(last_pct + 1);
+      end = last_pct;
+    }
+    while (pos < end) {
+      while (pos < end && pat[pos] == '%') {
+        ++pos;
+      }
+      if (pos >= end) {
+        break;
+      }
+      const size_t next_pct = pat.find('%', pos);
+      const size_t seg_end =
+          (next_pct == std::string_view::npos || next_pct > end) ? end
+                                                                 : next_pct;
+      if (out.middle_count >= out.middle.size()) {
+        return std::nullopt;
+      }
+      out.middle[out.middle_count++] = pat.substr(pos, seg_end - pos);
+      pos = seg_end;
+    }
+    return out;
+  }
+
+  [[nodiscard]] bool Matches(std::string_view s) const noexcept {
+    if (exact) {
+      return s == prefix;
+    }
+    if (has_prefix) {
+      if (!s.starts_with(prefix)) {
+        return false;
+      }
+      s.remove_prefix(prefix.size());
+    }
+    if (has_suffix) {
+      if (!s.ends_with(suffix)) {
+        return false;
+      }
+      s.remove_suffix(suffix.size());
+    }
+    for (size_t i = 0; i < middle_count; ++i) {
+      const std::string_view seg = middle[i];
+      const size_t found = s.find(seg);
+      if (found == std::string_view::npos) {
+        return false;
+      }
+      s.remove_prefix(found + seg.size());
+    }
+    return true;
+  }
+};
+
 bool HasOnlySimplePredicates(
     const relational_detail::CompiledScanFilter& f) noexcept {
   return f.residual.empty() && f.disjunctive_branches.empty() &&
@@ -1064,14 +1146,18 @@ bool TryFilterTypedChunkSimple(
       const bool lnulls = HasAnyNullWord(col.NullBitmap());
       const std::string_view rhs = p.constant.value.varchar_value;
       const bool want_match = (p.op == BO::kLike);
+      const auto fast_like = FastSimpleLike::Compile(rhs);
+      auto like_ok = [&](std::string_view sv) noexcept -> bool {
+        const bool m = fast_like.has_value()
+                           ? fast_like->Matches(sv)
+                           : relational_detail::FastLikeMatch(sv, rhs);
+        return m == want_match;
+      };
       if (col.HasDictCodes()) {
         const auto& entries = col.DictEntries();
         std::array<uint8_t, 256> code_ok{};
         for (size_t c = 0; c < entries.size() && c < 256; ++c) {
-          code_ok[c] =
-              (relational_detail::FastLikeMatch(entries[c], rhs) == want_match)
-                  ? 1U
-                  : 0U;
+          code_ok[c] = like_ok(entries[c]) ? 1U : 0U;
         }
         const uint8_t* codes = col.DictCodes();
         FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
@@ -1080,9 +1166,7 @@ bool TryFilterTypedChunkSimple(
       } else {
         const StringSlice* sd = col.StringSlices().data();
         FilterIndices(n, first, out_sel, [&](size_t r) noexcept {
-          return (!lnulls || !col.IsNull(r)) &&
-                 (relational_detail::FastLikeMatch(sd[r].View(), rhs) ==
-                  want_match);
+          return (!lnulls || !col.IsNull(r)) && like_ok(sd[r].View());
         });
       }
       first = false;
@@ -2725,6 +2809,9 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
         first = false;
       } else {
         const std::string_view rhs = p.constant.value.varchar_value;
+        const bool is_like_op = (p.op == BO::kLike || p.op == BO::kNotLike);
+        const auto fast_like =
+            is_like_op ? FastSimpleLike::Compile(rhs) : std::nullopt;
         auto match_str = [&](std::string_view lhs) noexcept -> bool {
           switch (p.op) {
             case BO::kEquals:
@@ -2740,9 +2827,13 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
             case BO::kGreaterThanEquals:
               return lhs >= rhs;
             case BO::kLike:
-              return relational_detail::FastLikeMatch(lhs, rhs);
+              return fast_like.has_value()
+                         ? fast_like->Matches(lhs)
+                         : relational_detail::FastLikeMatch(lhs, rhs);
             case BO::kNotLike:
-              return !relational_detail::FastLikeMatch(lhs, rhs);
+              return fast_like.has_value()
+                         ? !fast_like->Matches(lhs)
+                         : !relational_detail::FastLikeMatch(lhs, rhs);
             default:
               return false;
           }
