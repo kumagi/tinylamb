@@ -32,6 +32,10 @@ struct JitGroupAggSpec {
   bool nullable{false};
   // Computed columns have already been compacted into logical row order.
   bool logical{};
+  // When true, SUM/AVG(double) starts inline as kKindDouble (tag 3) using
+  // Knuth TwoSum and only bails out for lazy promotion to ExactF64Sum (tag 5)
+  // when rounding error is non-zero or input/sum is non-finite.
+  bool lazy_exact_f64{false};
   bool operator==(const JitGroupAggSpec&) const = default;
 };
 
@@ -49,6 +53,8 @@ struct LowState {
     kIncrement,
     kSumI64,
     kAddExactF64,
+    kTwoSumF64,
+    kAddLazyExactF64,
     kMinI64,
     kMaxI64,
     kMinF64,

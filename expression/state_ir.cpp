@@ -81,6 +81,13 @@ LowState LowState::Lower(std::span<const JitGroupAggSpec> specs) {
     auto old = p.Emit({O::kLoadValue, a, gid});
     // Mutable exact sums are touched only after every fallible update of
     // this input row has passed. A rejected row can then be replayed once.
+    if (op == O::kAddExactF64 && s.lazy_exact_f64) {
+      auto cand = p.Emit({O::kTwoSumF64, a, gid, old, val, nn,
+                          static_cast<uint8_t>(s.input_is_int64)});
+      writes.push_back({O::kAddLazyExactF64, a, gid, val, nn, cand,
+                        static_cast<uint8_t>(s.input_is_int64)});
+      continue;
+    }
     if (op == O::kAddExactF64) {
       writes.push_back(
           {op, a, old, val, nn, 0, static_cast<uint8_t>(s.input_is_int64)});

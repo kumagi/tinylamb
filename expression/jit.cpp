@@ -3942,6 +3942,48 @@ bool EmitGroupAggKernel(IrUnit& u, const LowState& p, string_view fn_name) {
         res = updated;
         break;
       }
+      case O::kTwoSumF64: {
+        // Speculative Knuth TwoSum check BEFORE kCommit:
+        // tag == 5 (kKindExact): already promoted, skip TwoSum completely.
+        // tag == 0 (kKindEmpty): inline if x is finite.
+        // tag == 3 (kKindDouble): inline if sum is finite and TwoSum err == 0.
+        auto* tag = u.And(u.LoadAt(u.i8, tags, idx()), I8(u, 7));
+        auto* is_exact = u.Eq(tag, I8(u, 5));
+        auto* check_bb = u.BB(fn, "twosum.check");
+        auto* merge_bb = u.BB(fn, "twosum.merge");
+        auto* cur_bb = u.b.GetInsertBlock();
+        CBr(u, is_exact, merge_bb, check_bb);
+        SetIP(u, check_bb);
+        auto* is_empty = u.Eq(tag, I8(u, 0));
+        auto* x_f = ins.immediate ? u.b.CreateSIToFP(v[ins.z], f64)
+                                  : u.b.CreateBitCast(v[ins.z], f64);
+        auto* x_bits = u.b.CreateBitCast(x_f, u.i64);
+        auto* cur_f = u.b.CreateBitCast(v[ins.y], f64);
+        auto* sum_f = u.b.CreateFAdd(cur_f, x_f);
+        auto* bb_f = u.b.CreateFSub(sum_f, cur_f);
+        auto* err_f =
+            u.b.CreateFAdd(u.b.CreateFSub(cur_f, u.b.CreateFSub(sum_f, bb_f)),
+                           u.b.CreateFSub(x_f, bb_f));
+        auto* sum_bits = u.b.CreateBitCast(sum_f, u.i64);
+        auto* cand_bits = u.Sel(is_empty, x_bits, sum_bits);
+        auto* cand_finite = EmitIsFiniteBits(u, cand_bits);
+        auto* zero_err =
+            u.b.CreateFCmpOEQ(err_f, llvm::ConstantFP::get(f64, 0.0));
+        auto* inline_ok = u.And(cand_finite, u.Or(is_empty, zero_err));
+        auto* need_promote = u.And(v[ins.w], u.Not(inline_ok));
+        auto* next_failed = u.Or(failed, need_promote);
+        Br(u, merge_bb);
+        SetIP(u, merge_bb);
+        auto* phi_cand = u.b.CreatePHI(u.i64, 2, "twosum.cand");
+        phi_cand->addIncoming(v[ins.y], cur_bb);
+        phi_cand->addIncoming(cand_bits, check_bb);
+        auto* phi_failed = u.b.CreatePHI(u.i1, 2, "twosum.fail");
+        phi_failed->addIncoming(failed, cur_bb);
+        phi_failed->addIncoming(next_failed, check_bb);
+        failed = phi_failed;
+        res = phi_cand;
+        break;
+      }
       case O::kCommit:
         CBr(u, failed, error, store);
         SetIP(u, store);
@@ -3952,6 +3994,32 @@ bool EmitGroupAggKernel(IrUnit& u, const LowState& p, string_view fn_name) {
                                    : v[ins.y];
         store = EmitExactAdd(u, fn, u.b.CreateIntToPtr(v[ins.x], u.ptr), bits,
                              v[ins.z]);
+        break;
+      }
+      case O::kAddLazyExactF64: {
+        auto* valid_bb = u.BB(fn, "lazy.valid");
+        auto* inline_bb = u.BB(fn, "lazy.inline");
+        auto* exact_bb = u.BB(fn, "lazy.exact");
+        auto* done_bb = u.BB(fn, "lazy.done");
+        CBr(u, v[ins.z], valid_bb, done_bb);
+        SetIP(u, valid_bb);
+        auto* slot_i = idx();
+        auto* tag = u.And(u.LoadAt(u.i8, tags, slot_i), I8(u, 7));
+        CBr(u, u.Eq(tag, I8(u, 5)), exact_bb, inline_bb);
+        SetIP(u, inline_bb);
+        u.Store(v[ins.w], addr(1));
+        u.StoreAt(u.i8, I8(u, 3), tags, slot_i);
+        Br(u, done_bb);
+        SetIP(u, exact_bb);
+        auto* bits = ins.immediate ? u.b.CreateBitCast(
+                                         u.b.CreateSIToFP(v[ins.y], f64), u.i64)
+                                   : v[ins.y];
+        auto* state_ptr = u.b.CreateIntToPtr(u.Load(u.i64, addr(1)), u.ptr);
+        auto* after_exact = EmitExactAdd(u, fn, state_ptr, bits, BTrue(u));
+        SetIP(u, after_exact);
+        Br(u, done_bb);
+        SetIP(u, done_bb);
+        store = done_bb;
         break;
       }
       case O::kStoreCount:
@@ -4028,7 +4096,8 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
   for (const auto& sp : specs) {
     key.append(Str(sp.kind) + ":" + Str(sp.meta_kind_byte) + ":" +
                (sp.input_is_int64 ? '1' : '0') + (sp.nullable ? '1' : '0') +
-               (sp.logical ? '1' : '0') + ';');
+               (sp.logical ? '1' : '0') + (sp.lazy_exact_f64 ? '1' : '0') +
+               ';');
   }
   auto impl = group_agg_cache.GetOrCompile(
       key,

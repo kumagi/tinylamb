@@ -2486,4 +2486,58 @@ TEST(JitTest, GroupAggKernelFusesCountSumAvgMinMaxAndHandlesOverflow) {
   EXPECT_EQ(ovf_slots[1].value, std::numeric_limits<int64_t>::max());
 }
 
+TEST(JitTest, GroupAggKernelLazyExactF64StaysInlineAndPromotesAtomically) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+
+  const std::array<JitGroupAggSpec, 2> specs{{
+      {.kind = JitStageAggKind::kCountStar},
+      {.kind = JitStageAggKind::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = false,
+       .lazy_exact_f64 = true},
+  }};
+  const auto kernel = JitGroupAggKernel::Compile(specs);
+  ASSERT_TRUE(kernel.has_value());
+
+  const std::array<double, 4> vals = {10.0, 20.0, 0.1, 0.2};
+  const std::array<uint32_t, 4> gids = {0, 0, 1, 1};
+  const std::array<const int64_t*, 2> col_vals = {
+      nullptr, reinterpret_cast<const int64_t*>(vals.data())};
+  const std::array<const uint64_t*, 2> col_nulls = {nullptr, nullptr};
+  std::array<JitGroupAggSlot, 4> slots{};
+  std::array<uint8_t, 4> metas{};
+
+  // Rows 0,1 (10.0 + 20.0) and row 2 (0.1 into empty) succeed inline; row 3
+  // (0.1 + 0.2 has non-zero TwoSum rounding error) bails out atomically before
+  // mutating group 1's count or sum.
+  const size_t done =
+      kernel->Execute(gids.data(), 4, col_vals.data(), col_nulls.data(),
+                      slots.data(), metas.data());
+  EXPECT_EQ(done, 3U);
+  EXPECT_EQ(slots[0].count, 2);
+  EXPECT_EQ(metas[1], 3U);
+  EXPECT_DOUBLE_EQ(std::bit_cast<double>(slots[1].value), 30.0);
+  EXPECT_EQ(slots[2].count, 1);
+  EXPECT_EQ(metas[3], 3U);
+  EXPECT_DOUBLE_EQ(std::bit_cast<double>(slots[3].value), 0.1);
+
+  // Promote group 1 to ExactF64Sum (tag 5) and replay row 3 through the kernel.
+  ExactF64Sum exact;
+  exact.Add(std::bit_cast<double>(slots[3].value));
+  slots[3].value = reinterpret_cast<intptr_t>(&exact);
+  metas[3] = 5U;
+  const size_t done2 =
+      kernel->Execute(gids.data() + 3, 1, col_vals.data(), col_nulls.data(),
+                      slots.data(), metas.data(), nullptr, 3);
+  EXPECT_EQ(done2, 1U);
+  EXPECT_EQ(slots[2].count, 2);
+  EXPECT_EQ(metas[3], 5U);
+  ExactF64Sum expected;
+  expected.Add(0.1);
+  expected.Add(0.2);
+  EXPECT_DOUBLE_EQ(exact.Round(), expected.Round());
+}
+
 }  // namespace tinylamb
