@@ -52,11 +52,12 @@ class JitCacheRegistry {
  public:
   static constexpr size_t kDefaultGlobalBudgetBytes = size_t{64} << 20;
   static constexpr size_t kMinGlobalBudgetBytes = size_t{4} << 20;
-  using ReclaimFn = std::function<size_t(size_t target_bytes)>;
+  enum class Mode { kEvict, kReleaseCode };
+  using ReclaimFn = std::function<size_t(size_t target_bytes, Mode)>;
 
   static JitCacheRegistry& Global();
   void RegisterCache(ReclaimFn reclaim_fn);
-  size_t Reclaim(size_t target_bytes) noexcept;
+  size_t Reclaim(size_t target_bytes, Mode mode = Mode::kEvict) noexcept;
 
   void AddCachedBytes(size_t bytes) noexcept {
     if (bytes > 0) {
@@ -100,12 +101,11 @@ class JitCacheRegistry {
   }
 
  private:
-  JitCacheRegistry();
+  JitCacheRegistry() = default;
   alignas(64) std::mutex mu_;
-  std::vector<ReclaimFn> reclaim_fns_;
+  std::shared_ptr<const std::vector<ReclaimFn>> reclaim_fns_;
   alignas(64) std::atomic<size_t> total_cached_bytes_{0};
   alignas(64) std::atomic<size_t> test_budget_override_bytes_{0};
-  uint64_t reclaim_hook_id_{0};
 };
 
 // Keyed singleflight + bounded LRU cache; compile_fn and eviction dtors run
@@ -114,11 +114,14 @@ template <typename Key, typename ValuePtr, typename Hash = std::hash<Key>,
           typename KeyEqual = std::equal_to<Key>>
 class SingleflightJitCache {
  public:
-  SingleflightJitCache(size_t max_entries, size_t max_bytes)
+  using Mode = JitCacheRegistry::Mode;
+  SingleflightJitCache(size_t max_entries, size_t max_bytes,
+                       size_t metadata_bytes = 0)
       : max_entries_(std::max<size_t>(1, max_entries)),
-        max_bytes_(std::max<size_t>(4096, max_bytes)) {
+        max_bytes_(std::max<size_t>(4096, max_bytes)),
+        metadata_bytes_(metadata_bytes) {
     JitCacheRegistry::Global().RegisterCache(
-        [this](size_t n) -> size_t { return this->ReclaimTryLock(n); });
+        [this](size_t n, Mode mode) { return ReclaimTryLock(n, mode); });
   }
   SingleflightJitCache(const SingleflightJitCache&) = delete;
   SingleflightJitCache& operator=(const SingleflightJitCache&) = delete;
@@ -172,7 +175,8 @@ class SingleflightJitCache {
 
     ValuePtr compiled = compile_fn();
     const size_t entry_bytes = compiled ? bytes_fn(compiled) : 0;
-    std::vector<ValuePtr> evicted;
+    ValuePtr redundant;
+    ListType evicted;
     size_t added_bytes = 0;
     {
       std::scoped_lock lk(mu_);
@@ -180,7 +184,7 @@ class SingleflightJitCache {
       if (compiled) {
         if (const auto ex = map_.find(key); ex != map_.end()) {
           lru_.splice(lru_.begin(), lru_, ex->second);
-          evicted.push_back(std::move(compiled));
+          redundant = std::move(compiled);
           compiled = ex->second->value;
         } else {
           lru_.push_front(LruNode{key, compiled, entry_bytes});
@@ -210,7 +214,7 @@ class SingleflightJitCache {
       return false;
     }
     bool updated = false;
-    std::vector<ValuePtr> evicted;
+    ListType evicted;
     {
       std::scoped_lock lk(mu_);
       const auto it = map_.find(key);
@@ -231,8 +235,8 @@ class SingleflightJitCache {
     return updated;
   }
 
-  size_t ReclaimTryLock(size_t target_bytes) noexcept {
-    std::vector<ValuePtr> evicted;
+  size_t ReclaimTryLock(size_t target_bytes, Mode mode) noexcept {
+    ListType evicted;
     size_t freed = 0;
     {
       std::unique_lock lk(mu_, std::try_to_lock);
@@ -241,7 +245,7 @@ class SingleflightJitCache {
       }
       freed = EvictWhileLocked(
           [&](size_t f) { return target_bytes == 0 || f < target_bytes; },
-          &evicted);
+          &evicted, mode);
     }
     FinishEviction(&evicted, false);
     return freed;
@@ -288,21 +292,29 @@ class SingleflightJitCache {
     slot->cv.notify_all();
   }
   template <typename Pred>
-  size_t EvictWhileLocked(Pred&& pred, std::vector<ValuePtr>* evicted) {
-    size_t freed = 0;
-    while (!lru_.empty() && pred(freed)) {
-      LruNode& v = lru_.back();
-      map_.erase(v.key);
-      cached_bytes_ = cached_bytes_ >= v.bytes ? cached_bytes_ - v.bytes : 0;
-      freed += v.bytes;
-      evicted->push_back(std::move(v.value));
-      lru_.pop_back();
+  size_t EvictWhileLocked(Pred&& pred, ListType* evicted,
+                          Mode mode = Mode::kEvict) {
+    size_t freed = 0, removed = 0;
+    // Cache limits count all entries. A reservation retry needs actual
+    // columnar bytes, so walk past active kernels and uncompiled metadata.
+    for (auto it = lru_.end(); it != lru_.begin() && pred(freed);) {
+      --it;
+      if (mode == Mode::kReleaseCode &&
+          (it->value.use_count() != 1 || it->bytes <= metadata_bytes_))
+        continue;
+      map_.erase(it->key);
+      cached_bytes_ -= it->bytes;
+      removed += it->bytes;
+      freed +=
+          mode == Mode::kReleaseCode ? it->bytes - metadata_bytes_ : it->bytes;
+      // No allocation under pressure. Destroy ORC trackers outside mu_.
+      auto victim = it++;
+      evicted->splice(evicted->end(), lru_, victim);
     }
-    JitCacheRegistry::Global().SubCachedBytes(freed);
+    JitCacheRegistry::Global().SubCachedBytes(removed);
     return freed;
   }
-  static void FinishEviction(std::vector<ValuePtr>* evicted,
-                             bool enforce_budget) noexcept {
+  static void FinishEviction(ListType* evicted, bool enforce_budget) noexcept {
     if (!evicted->empty()) {
       evicted->clear();
     }
@@ -315,7 +327,7 @@ class SingleflightJitCache {
   ListType lru_;
   std::unordered_map<Key, ListIter, Hash, KeyEqual> map_;
   std::unordered_map<Key, std::shared_ptr<InFlight>, Hash, KeyEqual> in_flight_;
-  size_t cached_bytes_{0}, max_entries_, max_bytes_;
+  size_t cached_bytes_{0}, max_entries_, max_bytes_, metadata_bytes_;
 };
 
 #ifdef TINYLAMB_HAS_LLVM

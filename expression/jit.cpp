@@ -125,42 +125,40 @@ CachedEnvBool g_disable_fast_compose_env{"TINYLAMB_DISABLE_FAST_COMPOSE"};
 JitCacheRegistry& JitCacheRegistry::Global() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
   static auto* const instance = new JitCacheRegistry();
+  static const ScopedReclaimHook hook(ReclaimStage::kColumnar, [](size_t n) {
+    return instance->Reclaim(n, Mode::kReleaseCode);
+  });
   return *instance;
-}
-JitCacheRegistry::JitCacheRegistry() {
-  reclaim_hook_id_ = ProcessMemoryBudget::Global().RegisterReclaimHook(
-      ReclaimStage::kColumnar, [this](size_t n) { return Reclaim(n); });
 }
 void JitCacheRegistry::RegisterCache(ReclaimFn reclaim_fn) {
   std::scoped_lock lk(mu_);
-  reclaim_fns_.push_back(std::move(reclaim_fn));
+  auto next = std::make_shared<std::vector<ReclaimFn>>();
+  if (reclaim_fns_) *next = *reclaim_fns_;
+  next->push_back(std::move(reclaim_fn));
+  reclaim_fns_ = std::move(next);
 }
-size_t JitCacheRegistry::Reclaim(size_t target_bytes) noexcept {
-  std::vector<ReclaimFn> snapshot;
+size_t JitCacheRegistry::Reclaim(size_t target_bytes, Mode mode) noexcept {
+  decltype(reclaim_fns_) snapshot;
   {
     std::unique_lock lk(mu_, std::try_to_lock);
-    if (!lk.owns_lock()) {
-      return 0;
-    }
+    if (!lk.owns_lock() || !reclaim_fns_) return 0;
     snapshot = reclaim_fns_;
   }
   size_t freed = 0;
-  for (const auto& fn : snapshot) {
-    if (target_bytes > 0 && freed >= target_bytes) {
-      break;
-    }
-    freed += fn(target_bytes > 0 ? (target_bytes - freed) : 0);
+  for (const auto& fn : *snapshot) {
+    if (target_bytes && freed >= target_bytes) break;
+    freed += fn(target_bytes ? target_bytes - freed : 0, mode);
   }
   return freed;
 }
 #ifdef TINYLAMB_HAS_LLVM
 CompiledModuleHandle::~CompiledModuleHandle() {
+  if (tracker_ != nullptr && !IsJitProcessExiting()) {
+    SharedOrcJitEngine::Global().RemoveTracker(tracker_);
+  }
   if (charged_to_budget_ && charged_bytes_ > 0) {
     ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
                                           charged_bytes_);
-  }
-  if (tracker_ != nullptr && !IsJitProcessExiting()) {
-    SharedOrcJitEngine::Global().RemoveTracker(tracker_);
   }
 }
 SharedOrcJitEngine& SharedOrcJitEngine::Global() {
@@ -1689,7 +1687,8 @@ struct JitBranchlessProgram::Impl {
   std::atomic<uint8_t> unavailable_{0};
 #endif
   std::atomic<uint64_t> compile_ns_{0};
-  std::atomic<size_t> compiled_variants_{0}, charged_bytes_{4096};
+  static constexpr size_t kMetadataBytes = 4096;
+  std::atomic<size_t> compiled_variants_{0}, charged_bytes_{kMetadataBytes};
   array<std::atomic<void*>, 8> variant_fns_{};
 #ifdef TINYLAMB_HAS_LLVM
   array<shared_ptr<const jit_detail::CompiledModuleHandle>, 8> variant_handles_;
@@ -1706,7 +1705,8 @@ using BranchlessCache =
 // Live programs retain shared ownership after cache eviction.
 BranchlessCache& BranchlessProgramCache() {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const cache = new BranchlessCache(256, size_t{16} << 20);
+  static auto* const cache = new BranchlessCache(
+      256, size_t{16} << 20, JitBranchlessProgram::Impl::kMetadataBytes);
   return *cache;
 }
 struct SsaLane {

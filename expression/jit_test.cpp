@@ -2070,6 +2070,83 @@ TEST(JitTest, StageFilterProjectReturnsSelectedInputIndices) {
   EXPECT_EQ(sel_idx[1], 3U);
 }
 
+TEST(JitTest, CodeReclaimExcludesLazyMetadataFromReleasedBytes) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Registry = jit_detail::JitCacheRegistry;
+  auto& cache = Registry::Global();
+  auto& budget = ProcessMemoryBudget::Global();
+  cache.Reclaim(SIZE_MAX);
+  const auto baseline = budget.ColumnarUsed();
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  const auto expr = BinaryExpressionExp(
+      ColumnValueExp("a"), BinaryOperation::kAdd, ConstantValueExp(Value(1)));
+  {
+    auto program = JitBranchlessProgram::TryCompile(expr, schema);
+    ASSERT_TRUE(program);
+  }
+  const auto metadata = cache.TotalCachedBytes();
+  ASSERT_GT(metadata, 0U);
+  EXPECT_EQ(cache.Reclaim(1, Registry::Mode::kReleaseCode), 0U);
+  EXPECT_EQ(cache.TotalCachedBytes(), metadata);
+
+  {
+    auto program = JitBranchlessProgram::TryCompile(expr, schema);
+    ASSERT_TRUE(program);
+    const int64_t input = 3;
+    std::array<JitColumnInput, 1> columns{{{.values = &input}}};
+    int64_t value{};
+    uint8_t is_null{};
+    bool any_null{};
+    ASSERT_TRUE(program->Evaluate(columns, 1, &value, &is_null, &any_null));
+    ASSERT_EQ(value, 4);
+  }
+  const auto code = budget.ColumnarUsed() - baseline;
+
+  ASSERT_GT(code, 0U);
+  EXPECT_EQ(cache.TotalCachedBytes(), metadata + code);
+  EXPECT_EQ(cache.Reclaim(1, Registry::Mode::kReleaseCode), code);
+  EXPECT_EQ(cache.TotalCachedBytes(), 0U);
+  EXPECT_EQ(budget.ColumnarUsed(), baseline);
+}
+
+TEST(JitTest, PoolPressureSkipsPinnedCodeAndReclaimsNextKernel) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using K = JitBatchKernel;
+  auto& cache = jit_detail::JitCacheRegistry::Global();
+  auto& budget = ProcessMemoryBudget::Global();
+  const auto saved = budget.ColumnarPoolLimit();
+  const ScopeExit restore([&] { budget.SetColumnarPoolLimitForTest(saved); });
+  cache.Reclaim(SIZE_MAX);
+  const auto baseline = budget.ColumnarUsed();
+  {
+    K active({}, false, true);
+    ASSERT_TRUE(active.Native());
+    const auto pinned = budget.ColumnarUsed();
+    ASSERT_GT(pinned, baseline);
+    ASSERT_TRUE(K({}, false, false).Native());
+    const auto both = budget.ColumnarUsed();
+    ASSERT_GT(both, pinned);
+    budget.SetColumnarPoolLimitForTest(both);
+
+    ASSERT_TRUE(budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar, 1));
+    budget.Release(MemoryPoolKind::kColumnar, 1);
+
+    EXPECT_EQ(budget.ColumnarUsed(), pinned);
+    EXPECT_EQ(cache.TotalCachedBytes(), pinned - baseline);
+    cache.Reclaim(SIZE_MAX);
+    EXPECT_EQ(budget.ColumnarUsed(), pinned);
+    K::Calls calls{};
+    calls[K::kPublish] = [](void* out, uint32_t dense) noexcept {
+      *static_cast<uint32_t*>(out) = dense;
+      return 1;
+    };
+    uint32_t result = 0;
+    active.Run(&result, calls);
+    EXPECT_EQ(result, 1U);
+  }
+  EXPECT_EQ(budget.ColumnarUsed(), baseline);
+}
+
 TEST(JitTest, TightPoolReusesResidentCodeAndDefersColdCompilation) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   auto& budget = ProcessMemoryBudget::Global();

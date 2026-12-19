@@ -402,7 +402,7 @@ P2 で取り込み後の最適化と実行から Plan への参照を外す。P2
 `ExecutionFrame` は既存の実行コンテキストと起動ごとの状態をまとめる所有境界である。相関副問い合わせや再帰呼び出しの捕捉値とカーソルは起動ごとに分ける。公開済み CTE の実体は公開元が保持し、実行側は読み取り参照を持つ（[73](73-execution-contract.md)）。実行固有の参照をキャッシュ済み命令や生成コードに埋め込まない。
 
 - スロットの型・符号・照合などを検査してから実行ごとの値を束縛する。共有する式のスロットを直接変更しない。値に依存する変形はパラメータを含む場合に適用しない。
-- 現行のデータベース、epoch、最適化設定、メモリ設定、物理順序に関する再利用条件を維持する。`retained_tables` / `retained_stats` と分析結果をプランの予算に含める。`CodeCache`（ORC の `ResourceTracker`）は [`ProcessMemoryBudget`](../../common/memory_budget.hpp) の `ScopedReclaimHook` に接続し、低予算 OOC 実行のメモリ圧迫時に実行中・再開待ちでないカーネルを自動回収して `RSS - tracked` の乖離を防ぐ。追い出し後も参照中の実体は解放までコード予算に残す。
+- 現行のデータベース、epoch、最適化設定、メモリ設定、物理順序に関する再利用条件を維持する。`retained_tables` / `retained_stats` と分析結果をプランの予算に含める。`CodeCache`（ORC の `ResourceTracker`）は [`ProcessMemoryBudget`](../../common/memory_budget.hpp) の `ScopedReclaimHook` に接続し、低予算 OOC 実行のメモリ圧迫時に実行中・再開待ちでないカーネルを自動回収して `RSS - tracked` の乖離を防ぐ。追い出し後も参照中の実体は解放までコード予算に残す。現行の [JIT キャッシュ](../../expression/jit_runtime.hpp) は、列ストア用プールの回収要求に対し、各キャッシュ内で最も長く使われていない項目から調べる。実行中・再開待ちの参照がある場合は次へ進み、コードを生成していない項目の管理領域を回収量に含めない。
 - PGWire Extended Query（`Prepare` / `Bind` / `Execute`）などの反復実行では、完了後に状態と予約を解放したうえで `ExecutionFrame` のスロット配列を再利用できるようにし、点検索など短命クエリの起動負荷を抑える。
 - 大判のハッシュ表・`TupleRowLayout` バッファ・区画作業領域の確保と破棄による 2 回目以降の OS ページフォールト税（`mmap` / `munmap`、マイナーフォールト、カーネルゼロ埋め、[60 §3.1](60-operator-inventory.md)）をなくすため、[`ProcessMemoryBudget`](../../common/memory_budget.hpp)（`kQuery`）配下に**フォールト済み大判スラブ再利用プール**を置く（6.7）。クエリ終了時は OS へ即座に返却せずフリーリストに保持し、使用中は `QueryMemoryGrant` で厳密に課金し、他プールや OOC の圧迫時にのみ `ScopedReclaimHook` で OS へ解放する。
 - 実行側は開始時に Program の強参照を取る。無効化や追い出しは新規利用を止め、進行中の実行の寿命を縮めない。
