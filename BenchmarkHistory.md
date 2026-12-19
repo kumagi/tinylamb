@@ -51,6 +51,33 @@ Warm preparation changed from 6.13 to 5.97 ms at 1T and from 5.99
 to 6.00 ms at 8T. First-call totals including preparation were
 3079.95 → 3075.36 ms and 1165.03 → 1149.43 ms respectively.
 
+After the full test suite finished, the same two executables passed
+another paired run with zero spill and all 352 result pairs matching.
+The 8T Q12 medians changed from 15.95 → 20.40 ms initially to
+15.12 → 14.68 ms on retest. Neither the Q12 slowdown nor the direction
+of the aggregate execution delta was consistent across runs.
+
+| Retest threads | Warm exec ms | Geo | Median | p90 | Wins | Drop-best geo | Peak RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2158.37 → 2161.87 | 0.998 | 0.999 | 1.028 | 11 | 1.001 | 1417.7 → 1416.9 |
+| 8 | 366.50 → 364.77 | 0.991 | 0.984 | 1.043 | 15 | 0.994 | 1398.8 → 1399.3 |
+
+Retest warm preparation was 6.22 → 6.25 ms and 5.96 → 5.83 ms.
+First-call totals were 3078.96 → 3144.51 ms and 1164.54 → 1153.34 ms.
+
+The native comparison at `be93a9a3` (code `94932d12`) used the DuckDB
+protocol below. All 22 results matched at both thread counts. The direct
+JIT batch counts were unchanged, and tinylamb reported zero spill.
+
+| Threads | tinylamb exec ms | tinylamb ms | DuckDB ms | Geo | Median | p90 | Wins | Drop-best geo |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2125.56 | 2131.23 | 1678.90 | 1.703 | 2.102 | 2.576 | 4 | 1.862 |
+| 8 | 346.21 | 351.22 | 380.82 | 1.099 | 1.206 | 2.060 | 7 | 1.183 |
+
+At 8T the warm elapsed total favored tinylamb only with Q21 included
+(28.27 vs 121.72 ms). The remaining 21 queries took 322.95 vs 259.09 ms.
+Q18 was the largest 8T deficit at 42.8 vs 26.3 ms.
+
 ## 2026-12-20 — Native TPC-H SF1 after aggregate completion checks
 
 Tested the binary from `6ca3b87f` at docs revision `d541b023` against
