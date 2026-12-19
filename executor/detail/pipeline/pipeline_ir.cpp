@@ -637,36 +637,29 @@ struct BatchFrame {
   }
 };
 
-// Lower the sequence by each instruction's input contract. A successful
-// selection bypasses only that instruction's dense implementation. Empty
-// batches branch directly to publication, even across arbitrary chain lengths.
-LowControl LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense,
-                      bool reusable = false) {
-  using F = BatchFrame;
-  std::vector<LowControl::Block> blocks;
-  std::vector<size_t> tests;
-  if (pull) {
-    blocks.push_back({F::Invoke<&F::Begin>, 0, LowControl::kExit});
-    blocks.push_back({F::Invoke<&F::Pull>, 0, LowControl::kExit});
+constexpr JitBatchKernel::Calls kBatchCalls{
+    BatchFrame::Invoke<&BatchFrame::Begin>,
+    BatchFrame::Invoke<&BatchFrame::Pull>,
+    BatchFrame::NonEmpty,
+    BatchFrame::Invoke<&BatchFrame::Select>,
+    BatchFrame::Invoke<&BatchFrame::Transform>,
+    BatchFrame::Invoke<&BatchFrame::Publish>,
+    BatchFrame::Invoke<&BatchFrame::Yield>};
+
+JitBatchKernel LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense,
+                          bool reusable = false) {
+  using Input = JitBatchKernel::Input;
+  std::vector<Input> inputs;
+  inputs.reserve(ops.size());
+  for (const auto& op : ops) {
+    // Parameter substitution can change whether this transform is a no-op.
+    if (!reusable && op->IsPassThrough())
+      inputs.push_back(Input::kPassThrough);
+    else
+      inputs.push_back(op->SupportsSelectionInput() ? Input::kSelection
+                                                    : Input::kDense);
   }
-  for (uint32_t i = 0; i < ops.size(); ++i) {
-    // Parameter substitution may change the truth of a filter. A reusable
-    // block cannot omit a transform based on the prototype's constants.
-    if (!reusable && ops[i]->IsPassThrough()) continue;
-    tests.push_back(blocks.size());
-    blocks.push_back({F::NonEmpty, 0, 0});
-    if (ops[i]->SupportsSelectionInput())
-      blocks.push_back(
-          {F::Invoke<&F::Select>, i, static_cast<uint32_t>(blocks.size() + 2)});
-    blocks.push_back({F::Invoke<&F::Transform>, i, LowControl::kExit});
-  }
-  for (auto pc : tests)
-    blocks[pc].alternate = static_cast<uint32_t>(blocks.size());
-  // Empty and nonempty batches both reach the scheduling boundary.
-  auto next = static_cast<uint32_t>(blocks.size() + 1);
-  blocks.push_back({F::Invoke<&F::Publish>, dense, next});
-  if (pull) blocks.push_back({F::Invoke<&F::Yield>, 0, 0});
-  return LowControl(blocks);
+  return JitBatchKernel(inputs, pull, dense);
 }
 }  // namespace
 
@@ -674,7 +667,7 @@ Status ApplyOperatorChain(PipelineContext* ctx, std::span<const OpPtr> ops,
                           DataChunk* chunk, DataChunk* scratch, bool* exhausted,
                           bool materialize_selection) {
   BatchFrame frame{ctx, ops, chunk, scratch, exhausted};
-  LowerBatch(ops, false, materialize_selection).Run(&frame);
+  LowerBatch(ops, false, materialize_selection).Run(&frame, kBatchCalls);
   return frame.status;
 }
 
@@ -690,70 +683,21 @@ StatusOr<Executor> PipelineGraph::ExecuteCommand(
   RETURN_IF_FAIL(program.GetStatus());
   const auto command = *program.Instructions().front().command;
   if (inputs && inputs->bind) inputs->BindCommand(owner);
-  struct CommandFrame {
-    TransactionContext& ctx;
-    const CommandHandler& handler;
-    const HighProgram& program;
-    StatusOr<Executor> result{Status::kUnknown};
-    std::exception_ptr exception;
-    static int32_t Check(void* f, uint32_t) noexcept {
-      auto& frame = *static_cast<CommandFrame*>(f);
-      auto status = frame.ctx.txn_.CheckStatementTimeout();
-      if (status.ok()) return 1;
-      frame.result = std::move(status);
-      return -1;
-    }
-    static int32_t Execute(void* f, uint32_t opcode) noexcept {
-      auto& frame = *static_cast<CommandFrame*>(f);
-      try {
-        frame.result = frame.handler(static_cast<StatementType>(opcode));
-        return frame.result.HasValue() ? 1 : -1;
-      } catch (...) {
-        frame.exception = std::current_exception();
-        return -1;
-      }
-    }
-    // A write cursor may perform the mutation on its first pull. Keep that
-    // pull lazy, including on cache hits. Effects are single-consumer sources
-    // with no reset factory, so the scheduler can never reopen a write.
-    static int32_t BindResult(void* f, uint32_t opcode) noexcept {
-      auto& frame = *static_cast<CommandFrame*>(f);
-      try {
-        if (!frame.result.Value()) return 1;
-        PipelineGraph graph;
-        auto label = StatementTypeName(static_cast<StatementType>(opcode));
-        graph.column_flow = frame.program.Explain();
-        auto& output = graph.stages.emplace_back();
-        output.id = 0;
-        output.name = "Output";
-        output.source = std::make_shared<StreamingExecutorSource>(
-            frame.result.MoveValue(), std::move(label));
-        frame.result = Executor(
-            std::make_shared<PipelineExecutor>(&frame.ctx, std::move(graph)));
-        return 1;
-      } catch (...) {
-        frame.exception = std::current_exception();
-        return -1;
-      }
-    }
-  };
-  // DDL and DML can change the transaction during preparation. Check the
-  // deadline before entering the runtime and never retry a completed effect.
-  CommandFrame frame{ctx, handler, program, Status::kUnknown, {}};
-  const std::array<LowControl::Block, 3> blocks{
-      {{CommandFrame::Check, static_cast<uint32_t>(command.mode),
-        LowControl::kExit},
-       {CommandFrame::Execute, static_cast<uint32_t>(command.opcode),
-        LowControl::kExit},
-       {CommandFrame::BindResult, static_cast<uint32_t>(command.opcode),
-        LowControl::kExit}}};
-  const bool relational = command.opcode == StatementType::kSelect &&
-                          command.mode != HighCommand::Mode::kExplain;
-  LowControl(
-      std::span<const LowControl::Block>(blocks).first(relational ? 2 : 3))
-      .Run(&frame);
-  if (frame.exception) std::rethrow_exception(frame.exception);
-  return std::move(frame.result);
+  // DDL and DML can take effect during preparation or the first pull.
+  // Never retry a handler and never eagerly pull its write cursor.
+  RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+  ASSIGN_OR_RETURN(Executor, result, handler(command.opcode));
+  if (!result || (command.opcode == StatementType::kSelect &&
+                  command.mode != HighCommand::Mode::kExplain))
+    return result;
+  PipelineGraph graph;
+  graph.column_flow = program.Explain();
+  auto& output = graph.stages.emplace_back();
+  output.id = 0;
+  output.name = "Output";
+  output.source = std::make_shared<StreamingExecutorSource>(
+      std::move(result), StatementTypeName(command.opcode));
+  return Executor(std::make_shared<PipelineExecutor>(&ctx, std::move(graph)));
 }
 
 void PipelineContext::BeginWave(
@@ -1321,7 +1265,7 @@ struct StageTask {
 };
 
 Status RunStageTasks(PipelineContext* ctx, PipelineStageState* stage,
-                     size_t dop, bool parallel_pull, const LowControl& code,
+                     size_t dop, bool parallel_pull, const JitBatchKernel& code,
                      bool* drained) {
   std::vector<OpVec> chains;
   if (dop == 1) {
@@ -1374,7 +1318,7 @@ Status RunStageTasks(PipelineContext* ctx, PipelineStageState* stage,
     if (weighted) frame.weights = &weights;
     frame.remaining = 32;
     frame.retry_pull = &task.retry_pull;
-    code.Run(&frame);
+    code.Run(&frame, kBatchCalls);
     if (!frame.status.ok()) {
       // Retry only an uncommitted serial pull. Never replay a consumer.
       if (!frame.failed_pull || dop != 1 || task.retry_pull ||
@@ -1465,7 +1409,7 @@ Status RunStageTasks(PipelineContext* ctx, PipelineStageState* stage,
 struct StageFrame {
   PipelineContext* ctx;
   PipelineStageState* stage;
-  const LowControl& batch;
+  const JitBatchKernel& batch;
   size_t dop{1};
   bool drained{};
 
@@ -1554,7 +1498,7 @@ Status PipelineExecutor::ExecuteBlockingStage(PipelineStageState* stage) {
       stage_source_dumps_[stage->layout->id] = oss.str();
     }
   };
-  std::optional<LowControl> local_batch;
+  std::optional<JitBatchKernel> local_batch;
   const auto& batch = frame_ ? graph_.batches[stage->layout->id]
                              : local_batch.emplace(LowerBatch(
                                    stage->operators, true,
@@ -1907,7 +1851,7 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
                   frame.output = &root_outputs_[worker_id];
                   frame.budget = budget;
                   frame.remaining = kBatchesPerWorkerWave;
-                  root_code_->Run(&frame);
+                  root_code_->Run(&frame, kBatchCalls);
                   if (!frame.pulled || exhausted)
                     root_workers_[worker_id] = frame.source_eof && !exhausted
                                                    ? PullState::kEof
@@ -1953,7 +1897,7 @@ size_t PipelineExecutor::NextBatch(DataChunk* destination, size_t max_rows) {
                              &scratch_chunk_, &exhausted, root_source_.get(),
                              nullptr,         0,          false,
                              max_rows};
-            root_code_->Run(&frame);
+            root_code_->Run(&frame, kBatchCalls);
             RETURN_IF_FAIL(frame.status);
             if (!frame.pulled || exhausted) {
               if (frame.source_eof && !exhausted) {

@@ -189,7 +189,7 @@ bytecode programs:
 | INT64 projection | linear `LoadColumn` + `BinaryInt64` multiply/add | Projection fast path |
 | Aggregation | group keys and aggregate arguments | `OocGroupAggSink` compiles eligible expressions through `JitBranchlessProgram::CompileForChunk` and uses `JitGroupAggKernel` for supported updates. The preceding filter remains an independent operation. |
 
-[Pipeline control](ir/73-execution-contract.md) uses a separate LowControl program for the batch loop and stage barriers. Its compilation is independent of expression promotion thresholds. The scalar LowProgram compiler verifies the SQL type domain before emitting numeric instructions. In particular, integer opcodes cannot implicitly reinterpret dates and a FLOAT32 cast must preserve narrowing and overflow checks.
+[Pipeline control](ir/73-execution-contract.md) emits the batch loop directly from operator input requirements, independently of expression promotion thresholds. The executor runs stage barriers in C++. The scalar LowProgram compiler verifies the SQL type domain before emitting numeric instructions. In particular, integer opcodes cannot implicitly reinterpret dates and a FLOAT32 cast must preserve narrowing and overflow checks.
 
 Dictionary comparisons use a lookup table for the comparison result. Its source
 bitmap records NULL strings in the column. The generated comparison also checks

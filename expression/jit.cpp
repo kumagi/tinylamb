@@ -35,9 +35,9 @@
 #include "common/value_type.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
-#include "expression/control_ir.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/exact_sum.hpp"
+#include "expression/jit_batch.hpp"
 #include "expression/jit_runtime.hpp"
 #include "type/date.hpp"
 #include "type/schema.hpp"
@@ -541,6 +541,71 @@ OptK CompileInt64Kernel(uint32_t key, const char* sym,
 class CodegenBuilder {
  public:
   explicit CodegenBuilder(IrUnit& unit) : u(unit) {}
+  void EmitBatch(std::span<const JitBatchKernel::Input> inputs, bool pull,
+                 bool dense) {
+    using K = JitBatchKernel;
+    auto* fn = u.CreateFn(u.void_ty, {u.ptr, u.ptr}, "tinylamb_batch");
+    auto* sig = llvm::FunctionType::get(u.i32, {u.ptr, u.i32}, false);
+    auto* entry = u.BB(fn, "entry");
+    auto* begin = u.BB(fn, "batch");
+    auto* publish = u.BB(fn, "publish");
+    auto* done = u.BB(fn, "return");
+    SetIP(u, entry);
+    u.b.CreateBr(begin);
+    SetIP(u, begin);
+    auto call = [&](K::Callback which, uint32_t slot) {
+      auto* ptr = u.b.CreateGEP(u.ptr, fn->getArg(1), u.I64(which));
+      return u.b.CreateCall(sig, u.b.CreateLoad(u.ptr, ptr),
+                            {fn->getArg(0), u.b.getInt32(slot)});
+    };
+    auto require = [&](K::Callback which, uint32_t slot) {
+      auto* next = u.BB(fn, "next");
+      CBr(u, u.b.CreateICmpSGT(call(which, slot), u.b.getInt32(0)), next, done);
+      SetIP(u, next);
+    };
+    auto branch_zero = [&](K::Callback which, uint32_t slot,
+                           llvm::BasicBlock* zero) {
+      auto* result = call(which, slot);
+      auto* check = u.BB(fn, "check");
+      auto* next = u.BB(fn, "next");
+      CBr(u, u.b.CreateICmpSLT(result, u.b.getInt32(0)), done, check);
+      SetIP(u, check);
+      CBr(u, u.b.CreateICmpEQ(result, u.b.getInt32(0)), zero, next);
+      SetIP(u, next);
+    };
+    if (pull) {
+      require(K::kBegin, 0);
+      require(K::kPull, 0);
+    }
+    for (uint32_t i = 0; i < inputs.size(); ++i) {
+      if (inputs[i] == K::Input::kPassThrough) continue;
+      branch_zero(K::kNonEmpty, 0, publish);
+      llvm::BasicBlock* handled = nullptr;
+      if (inputs[i] == K::Input::kSelection) {
+        handled = u.BB(fn, "handled");
+        branch_zero(K::kSelect, i, handled);
+      }
+      require(K::kTransform, i);
+      if (handled) {
+        u.b.CreateBr(handled);
+        SetIP(u, handled);
+      }
+    }
+    u.b.CreateBr(publish);
+    SetIP(u, publish);
+    auto* result = call(K::kPublish, dense);
+    if (pull) {
+      auto* yield = u.BB(fn, "yield");
+      CBr(u, u.b.CreateICmpSLT(result, u.b.getInt32(0)), done, yield);
+      SetIP(u, yield);
+      CBr(u, u.b.CreateICmpEQ(call(K::kYield, 0), u.b.getInt32(0)), begin,
+          done);
+    } else {
+      u.b.CreateBr(done);
+    }
+    SetIP(u, done);
+    RetV(u);
+  }
   void EmitSelection(llvm::CmpInst::Predicate pred, bool nullable) {
     auto* fn =
         u.CreateFn(u.i64, {u.ptr, u.ptr, u.ptr, u.i64, u.i64, u.ptr},
@@ -4429,85 +4494,60 @@ size_t JitDefaultThresholdRows() noexcept {
 size_t JitEarlyPromotionRows() noexcept {
   return ParseJitRowThresholdEnv("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", 16'384);
 }
-struct LowControl::Module {
+struct JitBatchKernel::Module {
 #ifdef TINYLAMB_HAS_LLVM
   std::shared_ptr<const jit_detail::CompiledModuleHandle> code;
 #endif
   Entry fn{};
 };
 
-LowControl::LowControl(std::span<const Block> blocks) {
-  calls_.reserve(blocks.size());
-  for (const auto& step : blocks) calls_.push_back(step.call);
+JitBatchKernel::JitBatchKernel(std::span<const Input> inputs, bool pull,
+                               bool dense)
+    : pull_(pull), dense_(dense) {
 #ifdef TINYLAMB_HAS_LLVM
   using Handle = std::shared_ptr<const Module>;
-  // Cache the control flow, not the query. This also permits execution of a
-  // prepared program against different schemas, parameter values and workers.
   static auto* const cache =
       new jit_detail::SingleflightJitCache<std::string, Handle>(256, 8U << 20);
   std::string key;
-  for (const auto& step : blocks) {
-    key.append(reinterpret_cast<const char*>(&step.operand),
-               sizeof(step.operand));
-    key.append(reinterpret_cast<const char*>(&step.alternate),
-               sizeof(step.alternate));
-  }
+  key.reserve(2 + inputs.size());
+  key.push_back(static_cast<char>(pull));
+  key.push_back(static_cast<char>(dense));
+  for (auto input : inputs) key.push_back(static_cast<char>(input));
   module_ = cache->GetOrCompile(
       key,
       [&]() -> Handle {
-        jit_detail::IrUnit u("tinylamb_control");
-        auto* fn = u.CreateFn(u.void_ty, {u.ptr, u.ptr}, "tinylamb_control");
-        auto* sig = llvm::FunctionType::get(u.i32, {u.ptr, u.i32}, false);
-        auto* entry_block = u.BB(fn, "entry");
-        std::vector<llvm::BasicBlock*> labels;
-        for (size_t i = 0; i < blocks.size(); ++i)
-          labels.push_back(u.BB(fn, "step"));
-        auto* done = u.BB(fn, "return");
-        labels.push_back(done);
-        // Block zero can be a loop header. LLVM forbids predecessors on entry.
-        u.b.SetInsertPoint(entry_block);
-        u.b.CreateBr(labels.front());
-        for (size_t i = 0; i < blocks.size(); ++i) {
-          const auto& step = blocks[i];
-          u.b.SetInsertPoint(labels[i]);
-          auto* ptr = u.b.CreateGEP(u.ptr, fn->getArg(1), u.b.getInt64(i));
-          auto* call = u.b.CreateLoad(u.ptr, ptr);
-          auto* result = u.b.CreateCall(
-              sig, call, {fn->getArg(0), u.b.getInt32(step.operand)});
-          auto* next = labels[i + 1];
-          if (step.alternate >= blocks.size()) {
-            u.b.CreateCondBr(u.b.CreateICmpSGT(result, u.b.getInt32(0)), next,
-                             done);
-          } else {
-            auto* branch = u.BB(fn, "branch");
-            u.b.CreateCondBr(u.b.CreateICmpSLT(result, u.b.getInt32(0)), done,
-                             branch);
-            u.b.SetInsertPoint(branch);
-            u.b.CreateCondBr(u.b.CreateICmpEQ(result, u.b.getInt32(0)),
-                             labels[step.alternate], next);
-          }
-        }
-        u.b.SetInsertPoint(done);
-        u.b.CreateRetVoid();
-        auto code = u.Compile("tinylamb_control");
-        auto entry = code ? code->Lookup<Entry>("tinylamb_control") : nullptr;
+        jit_detail::IrUnit u("tinylamb_batch");
+        CodegenBuilder(u).EmitBatch(inputs, pull, dense);
+        auto code = u.Compile("tinylamb_batch");
+        auto entry = code ? code->Lookup<Entry>("tinylamb_batch") : nullptr;
         if (!entry) return nullptr;
         return std::make_shared<Module>(Module{std::move(code), entry});
       },
       [](const Handle& m) { return m->code->ChargedBytes(); });
   if (module_) entry_ = module_->fn;
 #endif
-  if (!entry_) interpreted_.assign(blocks.begin(), blocks.end());
+  if (!entry_) inputs_.assign(inputs.begin(), inputs.end());
 }
 
-void LowControl::Run(void* frame) const noexcept {
-  if (entry_) return entry_(frame, calls_.data());
-  for (size_t pc = 0; pc < interpreted_.size();) {
-    const Block& step = interpreted_[pc];
-    const int32_t rc = step.call(frame, step.operand);
-    if (rc < 0) return;
-    pc = rc ? pc + 1 : step.alternate;
-  }
+void JitBatchKernel::Run(void* frame, const Calls& calls) const noexcept {
+  if (entry_) return entry_(frame, calls.data());
+  do {
+    if (pull_ && (calls[kBegin](frame, 0) <= 0 || calls[kPull](frame, 0) <= 0))
+      return;
+    for (uint32_t i = 0; i < inputs_.size(); ++i) {
+      if (inputs_[i] == Input::kPassThrough) continue;
+      const auto nonempty = calls[kNonEmpty](frame, 0);
+      if (nonempty < 0) return;
+      if (nonempty == 0) break;
+      if (inputs_[i] == Input::kSelection) {
+        const auto result = calls[kSelect](frame, i);
+        if (result < 0) return;
+        if (result == 0) continue;
+      }
+      if (calls[kTransform](frame, i) <= 0) return;
+    }
+    if (calls[kPublish](frame, dense_) < 0) return;
+  } while (pull_ && calls[kYield](frame, 0) == 0);
 }
 }  // namespace tinylamb
 

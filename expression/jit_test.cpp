@@ -34,9 +34,9 @@
 #include "common/test_util.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
-#include "expression/control_ir.hpp"
 #include "expression/exact_sum.hpp"
 #include "expression/expression.hpp"
+#include "expression/jit_batch.hpp"
 #include "expression/jit_runtime.hpp"
 #include "gtest/gtest.h"
 
@@ -146,56 +146,76 @@ TEST(JitTest, DirectSelectionCompactsNullableTailsAndRebindsLiterals) {
   EXPECT_FALSE(JitInt64Kernels::CompileSelection(Op::kAdd, false));
 }
 
-TEST(JitTest, ControlProgramBranchesAndRebindsFrames) {
+TEST(JitTest, BatchSelectionBranchesAndRebindsFrames) {
+  using K = JitBatchKernel;
   struct Frame {
     int32_t decision{};
     uint32_t seen{};
-    static int32_t Step(void* state, uint32_t bit) noexcept {
-      auto& frame = *static_cast<Frame*>(state);
-      frame.seen |= bit;
-      return bit == 1 ? frame.decision : 1;
-    }
+    int32_t nonempty{1};
   };
-  const std::array<LowControl::Block, 3> blocks{
-      {{Frame::Step, 1, 2},
-       {Frame::Step, 2, LowControl::kExit},
-       {Frame::Step, 4, LowControl::kExit}}};
-  LowControl compiled(blocks);
+  K::Calls calls{};
+  calls[K::kNonEmpty] = [](void* p, uint32_t) noexcept -> int32_t {
+    return static_cast<Frame*>(p)->nonempty;
+  };
+  calls[K::kSelect] = [](void* p, uint32_t i) noexcept {
+    auto& f = *static_cast<Frame*>(p);
+    f.seen |= 1U << i;
+    return f.decision;
+  };
+  calls[K::kTransform] = [](void* p, uint32_t i) noexcept {
+    static_cast<Frame*>(p)->seen |= 8U << i;
+    return 1;
+  };
+  calls[K::kPublish] = [](void* p, uint32_t dense) noexcept {
+    static_cast<Frame*>(p)->seen |= 64U << dense;
+    return 1;
+  };
+  const std::array inputs{K::Input::kPassThrough, K::Input::kSelection,
+                          K::Input::kDense};
+  K compiled(inputs, false, true);
 
   EXPECT_EQ(compiled.Native(), JitInt64Kernels::Available());
   for (int32_t decision : {-2, -1, 0, 1}) {
     Frame frame{decision};
-    compiled.Run(&frame);
-    EXPECT_EQ(frame.seen, decision < 0 ? 1U : decision == 0 ? 5U : 7U);
+    compiled.Run(&frame, calls);
+    EXPECT_EQ(frame.seen, decision < 0 ? 2U : decision == 0 ? 162U : 178U);
   }
+  Frame failed{1, 0, -1};
+  compiled.Run(&failed, calls);
+  EXPECT_EQ(failed.seen, 0U);
+  Frame empty{1, 0, 0};
+  compiled.Run(&empty, calls);
+  EXPECT_EQ(empty.seen, 128U);
 }
 
-TEST(JitTest, ControlLoopCanReturnToBlockZeroAndAbort) {
+TEST(JitTest, BatchLoopYieldsAfterEmptyPublicationAndAbortsOnError) {
+  using K = JitBatchKernel;
   struct Frame {
     int32_t remaining;
-    bool published{};
-    static int32_t Pull(void* ptr, uint32_t) noexcept {
-      auto& frame = *static_cast<Frame*>(ptr);
-      if (frame.remaining < 0) return -1;
-      return --frame.remaining == 0;
-    }
-    static int32_t Publish(void* ptr, uint32_t) noexcept {
-      static_cast<Frame*>(ptr)->published = true;
-      return 1;
-    }
+    int published{};
   };
-  const std::array<LowControl::Block, 2> blocks{
-      {{Frame::Pull, 0, 0}, {Frame::Publish, 0, LowControl::kExit}}};
-  LowControl code(blocks);
+  K::Calls calls{};
+  calls[K::kBegin] = [](void*, uint32_t) noexcept { return 1; };
+  calls[K::kPull] = [](void* p, uint32_t) noexcept {
+    return static_cast<Frame*>(p)->remaining < 0 ? -1 : 1;
+  };
+  calls[K::kPublish] = [](void* p, uint32_t) noexcept {
+    ++static_cast<Frame*>(p)->published;
+    return 0;
+  };
+  calls[K::kYield] = [](void* p, uint32_t) noexcept -> int32_t {
+    return --static_cast<Frame*>(p)->remaining == 0;
+  };
+  K code({}, true, false);
   Frame many{1024}, error{-1};
 
-  code.Run(&many);
-  code.Run(&error);
+  code.Run(&many, calls);
+  code.Run(&error, calls);
 
   EXPECT_EQ(code.Native(), JitInt64Kernels::Available());
   EXPECT_EQ(many.remaining, 0);
-  EXPECT_TRUE(many.published);
-  EXPECT_FALSE(error.published);
+  EXPECT_EQ(many.published, 1024);
+  EXPECT_EQ(error.published, 0);
 }
 
 TEST(JitTest, ValidationPreservesSqlDateAndNumericDomains) {
@@ -2055,25 +2075,27 @@ TEST(JitTest, TightPoolReusesResidentCodeAndDefersColdCompilation) {
   auto& budget = ProcessMemoryBudget::Global();
   const auto saved = budget.ColumnarPoolLimit();
   const ScopeExit restore([&] { budget.SetColumnarPoolLimitForTest(saved); });
-  auto step = +[](void* frame, uint32_t value) noexcept -> int32_t {
-    *static_cast<uint32_t*>(frame) = value;
+  using K = JitBatchKernel;
+  K::Calls calls{};
+  calls[K::kPublish] = [](void* p, uint32_t dense) noexcept {
+    *static_cast<uint32_t*>(p) = dense;
     return 1;
   };
-  const LowControl::Block cached[] = {{step, 134, LowControl::kExit}};
-  const LowControl::Block fresh[] = {{step, 135, LowControl::kExit}};
-  ASSERT_TRUE(LowControl(cached).Native());
+  const std::vector<K::Input> cached(134, K::Input::kPassThrough);
+  const std::vector<K::Input> fresh(135, K::Input::kPassThrough);
+  ASSERT_TRUE(K(cached, false, true).Native());
 
   budget.SetColumnarPoolLimitForTest(
       jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes - 1);
-  LowControl hit(cached), miss(fresh);
+  K hit(cached, false, true), miss(fresh, false, true);
   uint32_t value = 0;
-  miss.Run(&value);
+  miss.Run(&value, calls);
   budget.SetColumnarPoolLimitForTest(saved);
 
   EXPECT_TRUE(hit.Native());
   EXPECT_FALSE(miss.Native());
-  EXPECT_EQ(value, 135U);
-  EXPECT_TRUE(LowControl(fresh).Native());
+  EXPECT_EQ(value, 1U);
+  EXPECT_TRUE(K(fresh, false, true).Native());
 }
 
 TEST(JitTest, RejectedVariantFallsBackUntilRebound) {

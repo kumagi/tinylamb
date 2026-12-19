@@ -30,8 +30,8 @@
 #include "common/status_or.hpp"
 #include "executor/detail/lamb_value.hpp"
 #include "executor/executor_base.hpp"
-#include "expression/control_ir.hpp"
 #include "expression/data_chunk.hpp"
+#include "expression/jit_batch.hpp"
 #include "type/schema.hpp"
 
 namespace tinylamb {
@@ -685,7 +685,7 @@ struct PipelineGraph {
   std::shared_ptr<PipelineStatePlan> state_plan;
   std::vector<std::shared_ptr<const PipelineLoop>> loops;
   void CompileRegionControl();
-  std::vector<LowControl> batches;
+  std::vector<JitBatchKernel> batches;
   Status Activate(TransactionContext&,
                   const std::shared_ptr<const PipelineFrame>&,
                   std::vector<PipelineStageState>&, SharedCteStates&) const;
@@ -781,8 +781,8 @@ class PipelineExecutor final : public ExecutorBase {
   friend class DeferredPipelineSource;
   [[nodiscard]] Status Initialize();
   [[nodiscard]] Status ExecuteBlockingStage(PipelineStageState* stage);
-  std::optional<LowControl> local_root_code_;
-  const LowControl* root_code_{};
+  std::optional<JitBatchKernel> local_root_code_;
+  const JitBatchKernel* root_code_{};
   void ReleaseExecutionState() noexcept;
   void EnsureStageDescriptions() const;
   void RenderStageTree(size_t stage_idx, std::ostream& out, int indent,
