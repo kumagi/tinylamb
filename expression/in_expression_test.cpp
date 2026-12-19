@@ -23,6 +23,24 @@
 namespace tinylamb {
 namespace {
 
+TEST(FastInExpressionTest, MaterializedIntegersKeepNullAndDomainRules) {
+  std::vector<Value> values{Value(-5), Value(1), Value(1), Value()};
+  auto dense = CompiledInConstantSet::CompileIntegers(values);
+  values.emplace_back(std::numeric_limits<int64_t>::max());
+  auto sparse = CompiledInConstantSet::CompileIntegers(values);
+
+  for (const auto& set : {dense, sparse}) {
+    ASSERT_NE(set, nullptr);
+    EXPECT_EQ(set->Probe(Value(-5)), Value(true));
+    EXPECT_EQ(set->Probe(Value(2)), Value());
+    EXPECT_EQ(set->Probe(Value()), Value());
+    EXPECT_FALSE(set->Probe(Value(1).WithUnsigned()).has_value());
+  }
+  EXPECT_EQ(sparse->Probe(values.back()), Value(true));
+  values.emplace_back(1.0);
+  EXPECT_FALSE(CompiledInConstantSet::CompileIntegers(values));
+}
+
 TEST(FastInExpressionTest, ExactThreeValuedSemanticsParity) {
   const Schema schema("t", {Column(ColumnName("t", "k"), ValueType::kInt64),
                             Column(ColumnName("t", "s"), ValueType::kVarChar)});

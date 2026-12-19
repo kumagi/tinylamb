@@ -58,6 +58,45 @@ bool IsFastInCandidate(const Value& val) noexcept {
   return val.type == ValueType::kVarChar && !val.IsInterval() && !val.IsJson();
 }
 
+std::shared_ptr<const CompiledInConstantSet> CompileIntegerKeys(
+    std::shared_ptr<CompiledInConstantSet> out,
+    std::span<const int64_t> int_vals) {
+  const auto [mn_it, mx_it] = std::ranges::minmax_element(int_vals);
+  const int64_t mn = *mn_it;
+  const int64_t mx = *mx_it;
+  out->min_val = mn;
+  out->max_val = mx;
+  const uint64_t span = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
+  if (span <= kMaxDenseBitsetSpan &&
+      span <= int_vals.size() * kMaxBitsetSparsityFactor) {
+    out->kind = CompiledInConstantSet::Kind::kIntBitset;
+    out->bitset.assign((span >> 6U) + 1U, 0ULL);
+    for (const int64_t v : int_vals) {
+      const uint64_t off = static_cast<uint64_t>(v) - static_cast<uint64_t>(mn);
+      out->bitset[off >> 6U] |= uint64_t{1} << (off & 63U);
+    }
+    return out;
+  }
+  out->kind = CompiledInConstantSet::Kind::kIntHash;
+  size_t cap = 8;
+  while (cap < int_vals.size() * 2U && cap < (size_t{1} << 29U)) {
+    cap <<= 1U;
+  }
+  out->hash_keys.assign(cap, 0);
+  out->hash_occupied.assign(cap, 0);
+  out->hash_mask = cap - 1U;
+  for (const int64_t v : int_vals) {
+    size_t idx =
+        static_cast<size_t>(Fmix64(static_cast<uint64_t>(v))) & out->hash_mask;
+    while (out->hash_occupied[idx] != 0 && out->hash_keys[idx] != v) {
+      idx = (idx + 1U) & out->hash_mask;
+    }
+    out->hash_keys[idx] = v;
+    out->hash_occupied[idx] = 1;
+  }
+  return out;
+}
+
 std::shared_ptr<const CompiledInConstantSet> CompileConstantSet(
     const std::vector<Expression>& list) {
   auto out = std::make_shared<CompiledInConstantSet>();
@@ -114,40 +153,7 @@ std::shared_ptr<const CompiledInConstantSet> CompileConstantSet(
     }
     return out;
   }
-  const auto [mn_it, mx_it] = std::ranges::minmax_element(int_vals);
-  const int64_t mn = *mn_it;
-  const int64_t mx = *mx_it;
-  out->min_val = mn;
-  out->max_val = mx;
-  const uint64_t span = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
-  if (span <= kMaxDenseBitsetSpan &&
-      span <= int_vals.size() * kMaxBitsetSparsityFactor) {
-    out->kind = CompiledInConstantSet::Kind::kIntBitset;
-    out->bitset.assign((span >> 6U) + 1U, 0ULL);
-    for (const int64_t v : int_vals) {
-      const uint64_t off = static_cast<uint64_t>(v) - static_cast<uint64_t>(mn);
-      out->bitset[off >> 6U] |= uint64_t{1} << (off & 63U);
-    }
-    return out;
-  }
-  out->kind = CompiledInConstantSet::Kind::kIntHash;
-  size_t cap = 8;
-  while (cap < int_vals.size() * 2U && cap < (size_t{1} << 29U)) {
-    cap <<= 1U;
-  }
-  out->hash_keys.assign(cap, 0);
-  out->hash_occupied.assign(cap, 0);
-  out->hash_mask = cap - 1U;
-  for (const int64_t v : int_vals) {
-    size_t idx =
-        static_cast<size_t>(Fmix64(static_cast<uint64_t>(v))) & out->hash_mask;
-    while (out->hash_occupied[idx] != 0 && out->hash_keys[idx] != v) {
-      idx = (idx + 1U) & out->hash_mask;
-    }
-    out->hash_keys[idx] = v;
-    out->hash_occupied[idx] = 1;
-  }
-  return out;
+  return CompileIntegerKeys(std::move(out), int_vals);
 }
 
 template <typename... Extra>
@@ -222,6 +228,25 @@ StatusOr<Value> TryMembership(const InExpression& self, Args&&... args) {
   return saw_null ? Value() : Value(false);
 }
 }  // namespace
+
+std::shared_ptr<const CompiledInConstantSet>
+CompiledInConstantSet::CompileIntegers(std::span<const Value> values) {
+  if (values.size() < kFastInMinListSize || values.size() > (size_t{1} << 28U))
+    return {};
+  std::vector<int64_t> keys;
+  keys.reserve(values.size());
+  for (const Value& v : values) {
+    if (v.IsNull()) continue;
+    if (v.type != ValueType::kInt64 || !IsFastInCandidate(v)) return {};
+    keys.push_back(v.value.int_value);
+  }
+  if (keys.empty()) return {};
+  auto out = std::make_shared<CompiledInConstantSet>();
+  out->domain_type = ValueType::kInt64;
+  out->compiled_list_size = values.size();
+  out->has_null = keys.size() != values.size();
+  return CompileIntegerKeys(std::move(out), keys);
+}
 
 int8_t CompiledInConstantSet::ProbeInt64(int64_t v) const noexcept {
   if (v < min_val || v > max_val) {

@@ -2250,7 +2250,7 @@ size_t EstimateBytecodeProgramBytes(
   return result;
 }
 
-bool UniformCoalesceTree(  // NOLINT(misc-no-recursion)
+bool BatchCoalesceTypesSafe(  // NOLINT(misc-no-recursion)
     const Expression& node, const Schema& schema) {
   if (!node) {
     return true;
@@ -2271,7 +2271,11 @@ bool UniformCoalesceTree(  // NOLINT(misc-no-recursion)
           }
           continue;
         }
-        if (common != VT::kNull && common != type) {
+        // CompileFunctionCallExp validates every arm and emits a shared
+        // FLOAT64 cast after the jumps. NUMERIC casts can change scale, so
+        // retain the uniform-type requirement for those results.
+        if (common != VT::kNull && common != type &&
+            NodeValueType(node, schema) != VT::kDouble) {
           return false;
         }
         common = type;
@@ -2279,7 +2283,7 @@ bool UniformCoalesceTree(  // NOLINT(misc-no-recursion)
     }
   }
   return std::ranges::all_of(ExpressionChildren(node), [&](const auto& child) {
-    return UniformCoalesceTree(child, schema);
+    return BatchCoalesceTypesSafe(child, schema);
   });
 }
 
@@ -2431,7 +2435,7 @@ std::optional<BytecodeProgram> BytecodeCompiler::Compile(
     const Expression folded = folded_or.MoveValue();
     BytecodeProgram program;
     if (!folded || !CompileNode(folded, schema, &program) ||
-        !UniformCoalesceTree(folded, schema)) {
+        !BatchCoalesceTypesSafe(folded, schema)) {
       return std::nullopt;
     }
     const VT result_type = NodeValueType(folded, schema);
@@ -2862,7 +2866,7 @@ bool EvalSelectedDoubleArith(BO bop, const uint32_t* sel, size_t n, GetL get_l,
 }
 
 bool PrevalidateVectorized(const DataChunk& in_chunk,
-                           const std::vector<BytecodeInstruction>& insns,
+                           std::span<const BytecodeInstruction> insns,
                            const std::vector<Value>& consts,
                            const std::vector<Int64RangeSpec>& ranges) {
   const size_t n = in_chunk.PhysicalSize();
@@ -2944,6 +2948,18 @@ bool PrevalidateVectorized(const DataChunk& in_chunk,
           return false;
         }
         break;
+      case Op::kDup:
+        if (depth <= in.operand) return false;
+        ++depth;
+        break;
+      case Op::kPop:
+        if (depth <= in.operand) return false;
+        --depth;
+        break;
+      case Op::kInStringSet:
+      case Op::kInInt64Set:
+        if (depth < 1) return false;
+        break;
       case Op::kInt64InRange:
         if (depth < 1 || in.operand >= ranges.size()) {
           return false;
@@ -3005,8 +3021,13 @@ bool PrevalidateVectorized(const DataChunk& in_chunk,
                               ji.binary != exp)) {
           return false;
         }
+      } else if (ji.opcode == Op::kPop) {
+        // Skipping a branch must leave all earlier stack slots untouched.
+        if (db[j] - 1 - ji.operand < d) return false;
       } else if (ji.opcode == Op::kUnaryInt64 ||
                  ji.opcode == Op::kUnaryDouble ||
+                 ji.opcode == Op::kInStringSet ||
+                 ji.opcode == Op::kInInt64Set ||
                  ji.opcode == Op::kInt64InRange) {
         if (db[j] - 1 < d) {
           return false;
@@ -3277,15 +3298,99 @@ bool EmitVecSlotToColumn(const VecSlot& top, size_t n, ColumnVector* out) {
   return false;
 }
 
+// A terminal CASE with two load-only arms can use a vector select. Never
+// speculate a computation from an inactive arm (it may raise an error).
+bool EndsInSelect(std::span<const BytecodeInstruction> code) {
+  if (code.size() < 8) return false;
+  auto tail = code.last(7);
+  auto load = [](Op op) {
+    return op == Op::kLoadConstant || op == Op::kLoadColumn;
+  };
+  return tail[0].opcode == Op::kJumpIfTrue && tail[0].operand == 0 &&
+         tail[0].jump_target == 4 && tail[1].opcode == Op::kPop &&
+         tail[1].operand == 0 && load(tail[2].opcode) &&
+         tail[3].opcode == Op::kJump && tail[3].jump_target == 4 &&
+         tail[4].opcode == Op::kPop && tail[4].operand == 0 &&
+         load(tail[5].opcode) && tail[6].opcode == Op::kJump &&
+         tail[6].jump_target == 1;
+}
+
+// With no CASE predicate the first value is itself the non-NULL arm.
+bool EmitSelect(const VecSlot* condition, const VecSlot& no, const VecSlot& yes,
+                bool promote, size_t n, ColumnVector* out) {
+  const VT type = promote                 ? VT::kDouble
+                  : yes.type == VT::kNull ? no.type
+                                          : yes.type;
+  auto compatible = [&](VT t) {
+    return t == VT::kNull || t == type || (promote && t == VT::kInt64);
+  };
+  if ((type != VT::kDouble && type != VT::kInt64 && type != VT::kDate) ||
+      !compatible(no.type) || !compatible(yes.type) ||
+      (condition && !condition->is_scalar && condition->type != VT::kInt64))
+    return false;
+  VecSlot result;
+  result.type = type;
+  result.nulls.resize(n);
+  if (type == VT::kDouble)
+    result.owned_doubles.resize(n);
+  else
+    result.owned_ints.resize(n);
+  for (size_t i = 0; i < n; ++i) {
+    const bool take =
+        condition
+            ? (condition->is_scalar
+                   ? condition->ScalarTruthy()
+                   : ((!condition->has_null || !condition->nulls[i]) &&
+                      condition->Ints()[i] != 0))
+            : !(yes.is_scalar ? yes.scalar_null : yes.has_null && yes.nulls[i]);
+    const auto& arm = take ? yes : no;
+    if (arm.is_scalar ? arm.scalar_null : arm.has_null && arm.nulls[i]) {
+      result.has_null = true;
+      result.nulls[i] = 1;
+    } else if (type == VT::kDouble) {
+      result.owned_doubles[i] = arm.is_scalar ? arm.AsScalarDouble()
+                                : arm.type == VT::kDouble
+                                    ? arm.Doubles()[i]
+                                    : static_cast<double>(arm.Ints()[i]);
+    } else {
+      result.owned_ints[i] = arm.is_scalar ? arm.scalar_int : arm.Ints()[i];
+    }
+  }
+  return EmitVecSlotToColumn(result, n, out);
+}
+
 }  // namespace
 
 bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
                                                  ColumnVector* out) const {
   const size_t n = input.Size();
-  if (n == 0 || instructions_.empty() ||
-      !PrevalidateVectorized(input, instructions_, constants_, int64_ranges_)) {
+  if (n == 0 || instructions_.empty()) return false;
+  std::span<const BytecodeInstruction> code(instructions_);
+  const auto& last = code.back();
+  const bool promote = last.opcode == Op::kCast &&
+                       last.operand < casts_.size() &&
+                       casts_[last.operand].target_value_type == VT::kDouble &&
+                       casts_[last.operand].target_type_name == "FLOAT64";
+  if (promote) code = code.first(code.size() - 1);
+  const bool select = EndsInSelect(code);
+  // A COALESCE fallback may be loaded eagerly only if it is a leaf.
+  // Computed fallbacks still run through the short-circuit interpreter.
+  const bool coalesce = code.size() >= 4 &&
+                        code[code.size() - 3].opcode == Op::kJumpIfNotNull &&
+                        code[code.size() - 3].jump_target == 3 &&
+                        code[code.size() - 2].opcode == Op::kPop &&
+                        (code.back().opcode == Op::kLoadColumn ||
+                         code.back().opcode == Op::kLoadConstant);
+  if (promote && !select && !coalesce) return false;
+  const size_t prefix = code.size() - (select ? 7 : coalesce ? 3 : 0);
+  const size_t arms = select ? 2 : coalesce ? 1 : 0;
+  if (!PrevalidateVectorized(input, code.first(prefix), constants_,
+                             int64_ranges_))
     return false;
-  }
+  for (size_t i = 0; i < arms; ++i)
+    if (!PrevalidateVectorized(input, code.subspan(prefix + 2 + 3 * i, 1),
+                               constants_, int64_ranges_))
+      return false;
   std::vector<VecSlot> stack;
   stack.reserve(instructions_.size());
   auto pop_slot = [&]() {
@@ -3299,7 +3404,9 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
   std::vector<double> l_dbl, r_dbl;
   std::vector<uint8_t> lt_buf, ln_buf, rt_buf, rn_buf;
 
-  for (const BytecodeInstruction& inst : instructions_) {
+  // Evaluate the prefix, then any load-only arms on the same stack.
+  for (size_t pc = 0; pc < prefix + arms; ++pc) {
+    const auto& inst = code[pc < prefix ? pc : prefix + 2 + 3 * (pc - prefix)];
     switch (inst.opcode) {
       case Op::kLoadColumn: {
         const ColumnVector& col = input.ColumnAt(inst.operand);
@@ -3380,6 +3487,12 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         }
         break;
       }
+      case Op::kDup:
+        stack.push_back(stack[stack.size() - 1 - inst.operand]);
+        break;
+      case Op::kPop:
+        stack.erase(stack.end() - 1 - inst.operand);
+        break;
       case Op::kBinaryVarchar: {
         VecSlot right = pop_slot(), left = pop_slot();
         const BO bop = inst.binary;
@@ -3422,9 +3535,11 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         if (!IsOrderedComparisonOp(bop)) {
           return false;
         }
+        // Prevalidation excludes intervals and collations. Only a pair of
+        // timestamp-shaped strings still requires semantic comparison.
         if (left.is_scalar && right.is_scalar) {
-          if (!PlainStringComparable(left.scalar_varchar) &&
-              !PlainStringComparable(right.scalar_varchar)) {
+          if (LooksLikeTimestampText(left.scalar_varchar) &&
+              LooksLikeTimestampText(right.scalar_varchar)) {
             return false;
           }
           bool ok = false;
@@ -3442,27 +3557,27 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
           for (size_t i = 0; i < n; ++i) {
             const std::string_view lv = ls[i].View();
             const std::string_view rv = rs[i].View();
-            if (!PlainStringComparable(lv) && !PlainStringComparable(rv)) {
+            if (LooksLikeTimestampText(lv) && LooksLikeTimestampText(rv)) {
               return false;
             }
             dst[i] = static_cast<int64_t>(EvalScalarCompare(bop, lv, rv, &ok));
           }
         } else if (ls != nullptr) {
           const std::string_view rv = right.scalar_varchar;
-          const bool r_plain = PlainStringComparable(rv);
+          const bool r_timestamp = LooksLikeTimestampText(rv);
           for (size_t i = 0; i < n; ++i) {
             const std::string_view lv = ls[i].View();
-            if (!r_plain && !PlainStringComparable(lv)) {
+            if (r_timestamp && LooksLikeTimestampText(lv)) {
               return false;
             }
             dst[i] = static_cast<int64_t>(EvalScalarCompare(bop, lv, rv, &ok));
           }
         } else if (rs != nullptr) {
           const std::string_view lv = left.scalar_varchar;
-          const bool l_plain = PlainStringComparable(lv);
+          const bool l_timestamp = LooksLikeTimestampText(lv);
           for (size_t i = 0; i < n; ++i) {
             const std::string_view rv = rs[i].View();
-            if (!l_plain && !PlainStringComparable(rv)) {
+            if (l_timestamp && LooksLikeTimestampText(rv)) {
               return false;
             }
             dst[i] = static_cast<int64_t>(EvalScalarCompare(bop, lv, rv, &ok));
@@ -3702,6 +3817,61 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         stack.push_back(std::move(res));
         break;
       }
+      case Op::kInStringSet:
+      case Op::kInInt64Set: {
+        VecSlot child = pop_slot();
+        const bool text = inst.opcode == Op::kInStringSet;
+        const auto idx = inst.operand;
+        if (text) {
+          if (idx >= string_sets_.size()) return false;
+          if (!string_sets_[idx].non_empty) {
+            stack.push_back(VecSlot::ScalarInt(0));
+            break;
+          }
+        } else if (idx >= int_sets_.size() || !int_sets_[idx] ||
+                   int_sets_[idx]->domain_type != VT::kInt64) {
+          return false;
+        }
+        if (child.is_scalar && child.scalar_null) {
+          stack.push_back(VecSlot::ScalarNull());
+          break;
+        }
+        if (child.type != (text ? VT::kVarChar : VT::kInt64)) return false;
+        // Use the same tri-state result as the row VM. A miss may be
+        // unknown even for a non-null input if the set contains NULL.
+        const auto probe = [&](size_t i) -> int8_t {
+          if (!text)
+            return int_sets_[idx]->ProbeInt64(
+                child.is_scalar ? child.scalar_int : child.Ints()[i]);
+          const auto& set = string_sets_[idx];
+          return set.Contains(child.is_scalar ? child.scalar_varchar
+                                              : child.StringViewAt(i))
+                     ? 1
+                     : (set.has_null ? -1 : 0);
+        };
+        if (child.is_scalar) {
+          const auto hit = probe(0);
+          stack.push_back(hit < 0 ? VecSlot::ScalarNull()
+                                  : VecSlot::ScalarInt(hit));
+          break;
+        }
+        VecSlot result = VecSlot::OwnedInts(n);
+        result.nulls = std::move(child.nulls);
+        result.has_null = child.has_null;
+        for (size_t i = 0; i < n; ++i) {
+          if (child.has_null && result.nulls[i]) continue;
+          const auto hit = probe(i);
+          if (hit < 0) {
+            if (!result.has_null) result.nulls.assign(n, 0);
+            result.has_null = true;
+            result.nulls[i] = 1;
+          } else {
+            result.owned_ints[i] = hit;
+          }
+        }
+        stack.push_back(std::move(result));
+        break;
+      }
       case Op::kInt64InRange: {
         VecSlot child = pop_slot();
         if (child.is_scalar && child.scalar_null) {
@@ -3861,6 +4031,12 @@ bool BytecodeProgram::TryEvaluateBatchVectorized(const DataChunk& input,
         return false;
     }
   }
+  if (select)
+    return stack.size() == 3 &&
+           EmitSelect(&stack[0], stack[1], stack[2], promote, n, out);
+  if (coalesce)
+    return stack.size() == 2 &&
+           EmitSelect(nullptr, stack[1], stack[0], promote, n, out);
   return stack.size() == 1 && EmitVecSlotToColumn(stack.back(), n, out);
 }
 
@@ -4485,7 +4661,9 @@ FE EvalFastTypedBinary(const BytecodeInstruction& ins, const FastSlot& left,
           static_cast<int64_t>(op == BO::kLike ? matched : !matched));
       return FE::kDone;
     }
-    if (IsOrderedComparisonOp(op)) {
+    // Timestamp pairs need the same instant comparison as TryEvaluateBatch.
+    if (IsOrderedComparisonOp(op) && !(LooksLikeTimestampText(right.text) &&
+                                       LooksLikeTimestampText(left.text))) {
       bool ok = false;
       *out = MakeFastInt(static_cast<int64_t>(
           EvalScalarCompare(op, left.text, right.text, &ok)));

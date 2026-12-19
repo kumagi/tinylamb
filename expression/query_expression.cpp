@@ -136,6 +136,12 @@ StatusOr<Value> QueryExpression::TryEvaluate(const Row& row,
     return StatusError(StatusCode::kInvalidArgument,
                        "subquery expression has null query");
   }
+  if (test_value && mode_ == QuantifierMode::kIn && !array_result_ &&
+      !exists_) {
+    if (auto hit = context.ProbeCachedIn(*query_, row, schema, *test_value)) {
+      return negated_ && !hit->IsNull() ? Value(!hit->Truthy()) : *hit;
+    }
+  }
   StatusOr<EvaluationContext::SubqueryResult> rows =
       context.RunSubqueryWithSchema(*query_, &row, &schema);
   if (!rows.HasValue()) {

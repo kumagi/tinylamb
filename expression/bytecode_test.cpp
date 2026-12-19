@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -356,7 +357,7 @@ TEST(BytecodeTest, CoalescePreservesShortCircuitAndDynamicValueTypes) {
       }
     }
   }
-  EXPECT_FALSE(BytecodeCompiler::Compile(expressions.front(), schema));
+  EXPECT_TRUE(BytecodeCompiler::Compile(expressions.front(), schema));
   const auto uniform = BytecodeCompiler::Compile(expressions.back(), schema);
   ASSERT_TRUE(uniform);
   if (!uniform) {
@@ -369,6 +370,71 @@ TEST(BytecodeTest, CoalescePreservesShortCircuitAndDynamicValueTypes) {
   ASSERT_TRUE(result.HasValue());
   EXPECT_EQ(result.Value().ValueAt(0), Value(7));
   EXPECT_EQ(result.Value().ValueAt(1), Value(8));
+}
+
+TEST(BytecodeTest, CoalescePromotesOnlyTheSelectedValueInBatches) {
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble)});
+  const auto i = ColumnValueExp("i");
+  const auto d = ColumnValueExp("d");
+  const auto product = BinaryExpressionExp(d, BinaryOperation::kMultiply, i);
+  const auto division = BinaryExpressionExp(ConstantValueExp(Value(1)),
+                                            BinaryOperation::kDivide, i);
+  DataChunk batch(schema);
+  batch.Append(Row({Value(0), Value(3.5)}));
+  batch.Append(Row({Value(2), Value()}));
+  batch.Append(Row({Value(), Value(-2.0)}));
+  batch.Append(Row({Value(), Value()}));
+  batch.Append(Row({Value(3), Value(2.5)}));
+  batch.SetSelection(std::array<uint32_t, 6>{4, 0, 1, 3, 2, 4});
+
+  for (const auto& expr :
+       {FunctionCallExp("coalesce", {product, ConstantValueExp(Value(0))}),
+        FunctionCallExp("ifnull", {i, d}),
+        FunctionCallExp("coalesce", {d, division}),
+        FunctionCallExp("coalesce", {d, i, ConstantValueExp(Value(1))})}) {
+    const auto program = BytecodeCompiler::Compile(expr, schema);
+    ASSERT_TRUE(program);
+
+    const auto result = program->TryEvaluateBatch(batch);
+
+    ASSERT_TRUE(result.HasValue());
+    ASSERT_EQ(result.Value().Size(), batch.Size());
+    for (size_t r = 0; r < batch.Size(); ++r) {
+      const auto expected = expr->TryEvaluate(batch.RowAt(r), schema);
+      ASSERT_TRUE(expected.HasValue());
+      const auto actual = result.Value().ValueAt(r);
+      EXPECT_EQ(actual.type, expected.Value().type);
+      EXPECT_EQ(actual, expected.Value());
+    }
+  }
+}
+
+TEST(BytecodeTest, CoalesceFloatPromotionPreservesUnsignedDomainAndSignedZero) {
+  const Schema schema(
+      "t", {Column("d", ValueType::kDouble), Column("u", ValueType::kInt64)});
+  const auto expr =
+      FunctionCallExp("coalesce", {ColumnValueExp("d"), ColumnValueExp("u")});
+  const auto program = BytecodeCompiler::Compile(expr, schema);
+  ASSERT_TRUE(program);
+  DataChunk batch(schema);
+  const Value large = Value(int64_t{-1}).WithUnsigned();
+  batch.Append(Row({Value(), large}));
+  batch.Append(Row({Value(-0.0), large}));
+  batch.Append(Row({Value(std::numeric_limits<double>::infinity()), large}));
+  batch.Append(Row({Value(std::numeric_limits<double>::quiet_NaN()), large}));
+
+  const auto result = program->TryEvaluateBatch(batch);
+
+  ASSERT_TRUE(result.HasValue());
+  for (size_t i = 0; i < batch.Size(); ++i) {
+    const auto expected = expr->TryEvaluate(batch.RowAt(i), schema);
+    ASSERT_TRUE(expected.HasValue());
+    const auto actual = result.Value().ValueAt(i);
+    ASSERT_EQ(actual.type, ValueType::kDouble);
+    EXPECT_EQ(std::bit_cast<uint64_t>(actual.value.double_value),
+              std::bit_cast<uint64_t>(expected.Value().value.double_value));
+  }
 }
 
 TEST(BytecodeTest, FastNullSafeComparisonKeepsTextAndDateDomains) {
@@ -871,6 +937,85 @@ TEST(BytecodeTest, Int64PlusBool_UsesAstDoublePromotionNotIntKernel) {
                            schema);
 }
 
+TEST(BytecodeTest, BatchInSetsPreserveNullsAndLogicalRowOrder) {
+  const Schema schema(
+      "t", {Column("s", ValueType::kVarChar), Column("k", ValueType::kInt64)});
+  auto dict = std::make_shared<const std::vector<std::string>>(
+      std::vector<std::string>{"missing", "match", "long dictionary value"});
+  const uint8_t codes[] = {1, 0, 2, 1};
+  const uint8_t nulls[] = {0, 0, 0, 1};
+  std::vector<ColumnVector> columns(2);
+  columns[0].AppendDictCodeBatch(dict, codes, nulls, 4);
+  for (const auto& k : {Value(), Value(42), Value(17), Value(-1)})
+    columns[1].Append(k);
+  DataChunk input;
+  input.AdoptColumns(std::move(columns), 4);
+  input.SetSelection(std::array<uint32_t, 6>{3, 1, 0, 2, 1, 3});
+  const auto strings = InExpressionExp(
+      ColumnValueExp("s"), {ConstantValueExp(Value("match")),
+                            ConstantValueExp(Value("long dictionary value")),
+                            ConstantValueExp(Value())});
+  const auto ints = InExpressionExp(
+      ColumnValueExp("k"),
+      {ConstantValueExp(Value(-1)), ConstantValueExp(Value(42)),
+       ConstantValueExp(Value(300)), ConstantValueExp(Value(40000)),
+       ConstantValueExp(Value())});
+
+  for (const auto& expr :
+       {strings, ints, BinaryExpressionExp(strings, BinaryOperation::kOr, ints),
+        UnaryExpressionExp(strings, UnaryOperation::kNot)}) {
+    const auto program = BytecodeCompiler::Compile(
+        expr, schema, BytecodeCompiler::Context::kValue);
+    ASSERT_TRUE(program);
+    auto actual = program->TryEvaluateBatch(input);
+
+    ASSERT_TRUE(actual.HasValue());
+    ASSERT_EQ(actual.Value().Size(), input.Size());
+    for (size_t r = 0; r < input.Size(); ++r) {
+      auto expected = expr->TryEvaluate(input.RowAt(r), schema);
+      ASSERT_TRUE(expected.HasValue());
+      EXPECT_EQ(actual.Value().ValueAt(r), expected.Value());
+    }
+    EXPECT_TRUE(input.ColumnAt(0).HasDictCodes());
+  }
+}
+
+TEST(BytecodeTest, BatchInListAndStringComparisonMatchAst) {
+  const Schema schema(
+      "t",
+      {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+       Column("s", ValueType::kVarChar), Column("u", ValueType::kVarChar)});
+  DataChunk input(schema);
+  input.Append(Row({Value(1), Value(1), Value("5 miles"), Value("5 miles")}));
+  input.Append(Row({Value(), Value(1), Value("5 miles"), Value("2 miles")}));
+  input.Append(Row({Value(9), Value(), Value(), Value("5 miles")}));
+  input.Append(Row({Value(4), Value(7), Value("2020-01-01 00:00:00+00"),
+                    Value("2020-01-01T00:00:00Z")}));
+  const auto member = InExpressionExp(
+      ColumnValueExp("a"), {ColumnValueExp("b"), ConstantValueExp(Value(4))});
+  const auto eq = BinaryExpressionExp(
+      ColumnValueExp("s"), BinaryOperation::kEquals, ColumnValueExp("u"));
+  const auto pred = BinaryExpressionExp(member, BinaryOperation::kAnd, eq);
+
+  for (const auto& expr : {member, eq, pred}) {
+    const auto program = BytecodeCompiler::Compile(
+        expr, schema, BytecodeCompiler::Context::kValue);
+    ASSERT_TRUE(program);
+    for (const auto& selected : {std::array<uint32_t, 4>{0, 1, 2, 0},
+                                 std::array<uint32_t, 4>{3, 1, 2, 0}}) {
+      input.SetSelection(selected);
+      const auto result = program->TryEvaluateBatch(input);
+
+      ASSERT_TRUE(result.HasValue());
+      for (size_t i = 0; i < input.Size(); ++i) {
+        auto expected = expr->TryEvaluate(input.RowAt(i), schema);
+        ASSERT_TRUE(expected.HasValue());
+        EXPECT_EQ(result.Value().ValueAt(i), expected.Value());
+      }
+    }
+  }
+}
+
 TEST(BytecodeTest, StringSetRespectsRuntimeCollation) {
   const Schema schema("input", {Column("s", ValueType::kVarChar)});
   const auto expression = InExpressionExp(
@@ -1067,6 +1212,44 @@ TEST(BytecodeTest, ExtractDatePart_LowersToDedicatedOpcodeAndMatchesAst) {
   EXPECT_FALSE(int_result.HasValue());
   auto ast_result = int_year->TryEvaluate(input.RowAt(0), schema);
   EXPECT_FALSE(ast_result.HasValue());
+}
+
+TEST(BytecodeTest, BatchCaseSelectPreservesNullsPromotionAndSelection) {
+  const Schema schema(
+      "t", {Column("key", ValueType::kVarChar), Column("d", ValueType::kDouble),
+            Column("i", ValueType::kInt64)});
+  DataChunk input(schema);
+  input.Append(Row({Value("a"), Value(-0.0), Value(5)}));
+  input.Append(Row({Value("b"), Value(1.5), Value()}));
+  input.Append(Row({Value(), Value(3.5), Value(9)}));
+  input.Append(Row({Value("a"), Value(), Value(3)}));
+  input.SetSelection(std::array<uint32_t, 5>{2, 0, 3, 1, 0});
+  const auto cond =
+      BinaryExpressionExp(ColumnValueExp("key"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value("a")));
+  for (const auto& expr :
+       {CaseExpressionExp({{cond, ColumnValueExp("d")}}, nullptr),
+        CaseExpressionExp({{cond, ColumnValueExp("d")}}, ColumnValueExp("i")),
+        CaseExpressionExp({{cond, ConstantValueExp(Value(1))}},
+                          ColumnValueExp("i"))}) {
+    auto program = BytecodeCompiler::Compile(expr, schema);
+    ASSERT_TRUE(program.has_value());
+
+    auto result = program->TryEvaluateBatch(input);
+
+    ASSERT_TRUE(result.HasValue());
+    for (size_t i = 0; i < input.Size(); ++i) {
+      auto expected = expr->TryEvaluate(input.RowAt(i), schema);
+      ASSERT_TRUE(expected.HasValue());
+      auto value = result.Value().ValueAt(i);
+      EXPECT_EQ(value.type, expected.Value().type);
+      EXPECT_EQ(value, expected.Value());
+      if (value.type == ValueType::kDouble) {
+        EXPECT_EQ(std::signbit(value.value.double_value),
+                  std::signbit(expected.Value().value.double_value));
+      }
+    }
+  }
 }
 
 TEST(BytecodeTest, SearchedCase_LowersToConditionalJumpsAndMatchesAst) {

@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EVALUATION_CONTEXT_HPP
 #define TINYLAMB_EVALUATION_CONTEXT_HPP
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -60,6 +61,13 @@ class EvaluationContext {
       const SelectStatement& statement, const Row* outer_row,
       const Schema* /*outer_schema*/) {
     return RunSubqueryDetailed(statement, outer_row);
+  }
+
+  // An engaged SQL NULL is distinct from a cache miss. The caller still
+  // owns negation and evaluates the probe before consulting this cache.
+  [[nodiscard]] virtual std::optional<Value> ProbeCachedIn(
+      const SelectStatement&, const Row&, const Schema&, const Value&) {
+    return std::nullopt;
   }
 
   [[nodiscard]] virtual const AggregateResultMap* CurrentAggregates() const = 0;

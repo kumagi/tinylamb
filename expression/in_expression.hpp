@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -61,6 +62,8 @@ struct CompiledInConstantSet {
   std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual>
       string_set;
 
+  [[nodiscard]] static std::shared_ptr<const CompiledInConstantSet>
+  CompileIntegers(std::span<const Value> values);
   [[nodiscard]] bool ValidForSize(size_t list_size) const noexcept {
     return kind != Kind::kNone && compiled_list_size == list_size;
   }
