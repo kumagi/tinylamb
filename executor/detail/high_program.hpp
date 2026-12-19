@@ -260,6 +260,10 @@ struct LambCardinality {
 // Region bodies and standalone imports may be replayed with different slots.
 enum class LambBinding { kReusable, kStatement };
 class LambEditor;
+struct LambOrdering {
+  std::vector<HighOrderKey> keys, suffix;
+};
+
 // Exactly one operation payload. A scan, a command and a bound stage
 // cannot coexist on an instruction, including in a copied execution frame.
 using LambAttrs =
@@ -268,7 +272,7 @@ using LambAttrs =
                  std::shared_ptr<const HighSource>,
                  std::shared_ptr<const OocSharedCteState>,
                  std::shared_ptr<const std::vector<Row>>, LambStage,
-                 std::shared_ptr<const LambLoop>, LambFeedback>;
+                 std::shared_ptr<const LambLoop>, LambFeedback, LambOrdering>;
 
 // Scope of the proof that an upstream filter may suppress evaluation.
 // A group proof never permits dropping individual members of a retained group.
@@ -310,7 +314,6 @@ struct LambOp {
   size_t working_set_bytes{};
   std::string explain;
   std::vector<NamedExpression> columns, groups;
-  std::vector<HighOrderKey> order, suffix;
   std::vector<LambOrderKey> provided_order;
   bool derived_unique{};
   Expression predicate;
@@ -327,6 +330,21 @@ struct LambOp {
   // Total ordinal mapping when the node only renames/reorders input values.
   std::vector<size_t> projection;
   std::optional<HighRepeat> repeat{};
+
+  [[nodiscard]] const LambOrdering* Ordering() const {
+    return std::get_if<LambOrdering>(&attrs);
+  }
+  [[nodiscard]] LambOrdering* Ordering() {
+    return std::get_if<LambOrdering>(&attrs);
+  }
+  [[nodiscard]] std::span<const HighOrderKey> OrderKeys() const {
+    if (const auto* order = Ordering()) return order->keys;
+    return {};
+  }
+  [[nodiscard]] std::span<const HighOrderKey> SuffixKeys() const {
+    if (const auto* order = Ordering()) return order->suffix;
+    return {};
+  }
 
   [[nodiscard]] const HighCommand* Command() const {
     return std::get_if<HighCommand>(&attrs);

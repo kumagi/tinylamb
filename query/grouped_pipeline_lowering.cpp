@@ -1464,9 +1464,10 @@ HighProgram::Tail BindGroupedInstructions(PreparedGroupedPlan* prep,
       n.offset = prep->offset;
       n.with_ties = prep->with_ties;
     }
+    auto& order = n.attrs.emplace<LambOrdering>();
     for (const auto& k : prep->order_keys)
-      n.order.push_back({k.expression, k.ascending, k.nulls_first, k.collation,
-                         k.column_slot});
+      order.keys.push_back({k.expression, k.ascending, k.nulls_first,
+                            k.collation, k.column_slot});
   }
   if (on)
     append(HighOp::kDistinct, projected).key_slots =

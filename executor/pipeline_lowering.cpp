@@ -322,7 +322,8 @@ StatusOr<slot_t> PhysicalSlot(size_t logical, const vector<size_t>* layout) {
   return static_cast<slot_t>(it - layout->begin());
 }
 StatusOr<vector<KeySpec>> ToSortKeySpecs(
-    const vector<HighOrderKey>& keys, const vector<size_t>* layout = nullptr) {
+    std::span<const HighOrderKey> keys,
+    const vector<size_t>* layout = nullptr) {
   vector<KeySpec> specs;
   specs.reserve(keys.size());
   for (const auto& k : keys) {
@@ -1202,8 +1203,9 @@ void VisitOperands(LambOp& n, F visit) {
   visit(n.predicate);
   for (auto* list : {&n.columns, &n.groups})
     for (auto& column : *list) visit(column.expression);
-  for (auto* list : {&n.order, &n.suffix})
-    for (auto& key : *list) visit(key.expression);
+  if (auto* order = n.Ordering())
+    for (auto* list : {&order->keys, &order->suffix})
+      for (auto& key : *list) visit(key.expression);
   for (auto& expr : n.readers) visit(expr);
   if (n.Scan() && (n.Scan()->where || !n.Scan()->select.empty())) {
     auto scan = make_shared<HighScan>(*n.Scan());
@@ -1922,7 +1924,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   if (kind == HighOp::kOrder) {
     RETURN_IF_FAIL(lower.Input(out, output_slots));
     ASSIGN_OR_RETURN(vector<KeySpec>, keys,
-                     ToSortKeySpecs(ins.order, output_slots));
+                     ToSortKeySpecs(ins.OrderKeys(), output_slots));
     auto sink = MakeState<OocSortSink>(graph, std::move(keys), out->schema,
                                        nullopt, ins.offset, ins.label);
     return HighLowering::BreakWithSink(graph, out, std::move(sink), ins.label,
@@ -1931,7 +1933,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   if (kind == HighOp::kTopN) {
     RETURN_IF_FAIL(lower.Input(out, output_slots));
     ASSIGN_OR_RETURN(vector<KeySpec>, keys,
-                     ToSortKeySpecs(ins.order, output_slots));
+                     ToSortKeySpecs(ins.OrderKeys(), output_slots));
     const char* label = ins.with_ties ? "TopNWithTies" : "TopN";
     auto sink =
         MakeState<OocSortSink>(graph, std::move(keys), out->schema, ins.limit,
@@ -2424,9 +2426,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
   if (kind == HighOp::kIncrementalSort) {
     RETURN_IF_FAIL(lower.Input(out, output_slots));
     ASSIGN_OR_RETURN(vector<KeySpec>, keys,
-                     ToSortKeySpecs(ins.order, output_slots));
+                     ToSortKeySpecs(ins.OrderKeys(), output_slots));
     ASSIGN_OR_RETURN(vector<KeySpec>, suffix,
-                     ToSortKeySpecs(ins.suffix, output_slots));
+                     ToSortKeySpecs(ins.SuffixKeys(), output_slots));
     return ReturnSource(
         out,
         MakeState<IncrementalSortSource>(graph, std::move(out->source),
@@ -2435,7 +2437,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         out->schema);
   }
   if (kind == HighOp::kSet) {
-    ASSIGN_OR_RETURN(vector<KeySpec>, keys, ToSortKeySpecs(ins.order));
+    ASSIGN_OR_RETURN(vector<KeySpec>, keys, ToSortKeySpecs(ins.OrderKeys()));
     const auto& children = ins.inputs;
     if (children.empty()) {
       return ReturnSource(
@@ -2461,7 +2463,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         }
         // Concatenation opens inputs in order. Keep single-consumer
         // barriers dormant until the reader actually opens this input.
-        if (ins.order.empty()) {
+        if (ins.OrderKeys().empty()) {
           auto* producer = Dyn<DeferredPipelineSource>(cs.source.get());
           while (producer && producer->UpstreamStageId()) {
             auto& writer = graph->stages[*producer->UpstreamStageId()];
@@ -2470,7 +2472,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
             producer = Dyn<DeferredPipelineSource>(writer.source.get());
           }
         }
-        if (ins.order.empty() && CanFilterUnionInput(cs)) {
+        if (ins.OrderKeys().empty() && CanFilterUnionInput(cs)) {
           if (!origin) origin.emplace(cs.schema.ColumnCount());
           if (origin->size() == cs.scan_origin->size()) {
             for (size_t k = 0; k < origin->size(); ++k) {
@@ -2510,7 +2512,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         }
       }
       SrcPtr src =
-          ins.order.empty()
+          ins.OrderKeys().empty()
               ? std::static_pointer_cast<PipelineSource>(
                     MakeState<OocConcatSource>(graph, std::move(streams),
                                                schema))
@@ -2542,7 +2544,7 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         *out = std::move(cs);
       }
     }
-    if (!ins.order.empty()) {
+    if (!ins.OrderKeys().empty()) {
       auto sort_sink = MakeState<OocSortSink>(graph, std::move(keys),
                                               ins.schema, nullopt, 0, "Sort");
       RETURN_IF_FAIL(HighLowering::BreakWithSink(
@@ -3052,8 +3054,10 @@ std::unique_ptr<LambOp> LambExecutionFrame::Instantiate(
   bind_list(node.columns);
   bind_list(node.groups);
 
-  bind_list(node.order);
-  bind_list(node.suffix);
+  if (auto* order = node.Ordering()) {
+    bind_list(order->keys);
+    bind_list(order->suffix);
+  }
   for (auto& reader : node.readers) reader = bind(reader);
   if (auto prior = node.Reduction()) {
     auto local = make_shared<LambReduction>(*prior);

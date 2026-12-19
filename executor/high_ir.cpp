@@ -409,9 +409,12 @@ HighProgram::Tail PipelineLowering::BindOutput(
     n.limit = options.post_limit.value_or(0);
     n.offset = options.post_offset;
     n.label = "Sort";
-    for (const auto& k : options.post_sort_keys)
-      n.order.push_back({k.expression, k.ascending, k.nulls_first, k.collation,
-                         k.column_slot});
+    if (!options.post_sort_keys.empty()) {
+      auto& order = n.attrs.emplace<LambOrdering>();
+      for (const auto& k : options.post_sort_keys)
+        order.keys.push_back({k.expression, k.ascending, k.nulls_first,
+                              k.collation, k.column_slot});
+    }
   }
   if (!options.post_projection.empty()) {
     auto& n = append(HighOp::kMap);
@@ -764,21 +767,22 @@ size_t Importer::Add(const Plan& binding) {
     }
     case Kind::kSort: {
       const auto& ins = *static_cast<const SortPlan*>(p);
-      order(ins.Keys(), node.order);
+      order(ins.Keys(), node.attrs.emplace<LambOrdering>().keys);
       node.label = ins.StrategyName();
       input(ins.Child());
       break;
     }
     case Kind::kIncrementalSort: {
       const auto& ins = *static_cast<const IncrementalSortPlan*>(p);
-      order(ins.PrefixKeys(), node.order);
-      order(ins.SuffixKeys(), node.suffix);
+      auto& keys = node.attrs.emplace<LambOrdering>();
+      order(ins.PrefixKeys(), keys.keys);
+      order(ins.SuffixKeys(), keys.suffix);
       input(ins.Child());
       break;
     }
     case Kind::kTopN: {
       const auto& ins = *static_cast<const TopNPlan*>(p);
-      order(ins.Keys(), node.order);
+      order(ins.Keys(), node.attrs.emplace<LambOrdering>().keys);
       node.limit = ins.Limit();
       node.offset = ins.Offset();
       node.with_ties = ins.WithTies();
@@ -912,7 +916,7 @@ size_t Importer::Add(const Plan& binding) {
     case Kind::kSetOperation: {
       const auto& ins = *static_cast<const SetOperationPlan*>(p);
       node.set_operation = ins.Operation();
-      order(ins.OrderKeys(), node.order);
+      order(ins.OrderKeys(), node.attrs.emplace<LambOrdering>().keys);
       for (const auto& c : ins.Children()) input(c);
       break;
     }

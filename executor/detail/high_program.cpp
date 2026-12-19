@@ -203,8 +203,9 @@ bool LambOp::ContainsParameterSlots() const {
   }
   for (const auto* list : {&columns, &groups})
     if (std::ranges::any_of(*list, has_slot)) return true;
-  for (const auto* list : {&order, &suffix})
-    if (std::ranges::any_of(*list, has_slot)) return true;
+  if (std::ranges::any_of(OrderKeys(), has_slot) ||
+      std::ranges::any_of(SuffixKeys(), has_slot))
+    return true;
   const auto& scan = Scan();
   const auto& source = Source();
   if (scan && (ContainsParameterSlot(scan->where) ||
@@ -251,7 +252,9 @@ size_t HighQuery::EstimatedBytes() const noexcept {
         sizeof(NamedExpression) + 96);
     add(n.readers.capacity() + size_t(bool(n.predicate)),
         sizeof(Expression) + 96);
-    add(n.order.capacity() + n.suffix.capacity(), sizeof(HighOrderKey) + 96);
+    if (const auto* order = n.Ordering())
+      add(order->keys.capacity() + order->suffix.capacity(),
+          sizeof(HighOrderKey) + 96);
     if (auto map = n.ProjectionStage()) {
       add(1, sizeof(LambProjectionStage));
       add(map->items.capacity(), sizeof(LambProjectionStage::Item));
@@ -624,7 +627,12 @@ bool ValidOperands(const LambOp& n) {
     case HighOp::kRecursiveCte:
       return n.Loop() && arity <= 2;
     case HighOp::kSet:
-      return plain;
+    case HighOp::kOrder:
+    case HighOp::kTopN:
+    case HighOp::kIncrementalSort:
+      return (n.op == HighOp::kSet || arity == 1) &&
+             (plain || (n.Ordering() && (n.op == HighOp::kIncrementalSort ||
+                                         n.SuffixKeys().empty())));
     case HighOp::kReduce:
       return arity == 1 && (plain || n.Reduction());
     case HighOp::kFilter:
@@ -663,8 +671,8 @@ Status VerifyShape(std::span<const LambOp> code, size_t index) {
       if (code[edge.producer].schema.ColumnCount() != n.schema.ColumnCount())
         return invalid("input width differs from output");
   }
-  for (auto* terms : {&n.order, &n.suffix}) {
-    for (const auto& term : *terms) {
+  for (auto terms : {n.OrderKeys(), n.SuffixKeys()}) {
+    for (const auto& term : terms) {
       if (term.column_slot && *term.column_slot >= input.ColumnCount())
         return invalid("order slot outside input");
       if (!term.column_slot && !term.expression)
@@ -1583,7 +1591,7 @@ void HighProgram::AnalyzeOrder() {
     const auto& keys = input.provided_order;
     auto& order = n.provided_order;
     order.clear();
-    auto append = [&](const std::vector<HighOrderKey>& terms) {
+    auto append = [&](std::span<const HighOrderKey> terms) {
       for (const auto& term : terms) {
         if (!term.column_slot) return false;
         order.push_back({*term.column_slot, term.ascending, term.nulls_first,
@@ -1595,7 +1603,7 @@ void HighProgram::AnalyzeOrder() {
       case HighOp::kOrder:
       case HighOp::kTopN:
       case HighOp::kIncrementalSort:
-        if (append(n.order)) append(n.suffix);
+        if (append(n.OrderKeys())) append(n.SuffixKeys());
         break;
       case HighOp::kAlias:
       case HighOp::kFilter:
@@ -1675,22 +1683,23 @@ void HighProgram::PlanConsumerHints(const LambEditor& edit) {
     };
 
     if (n.op == HighOp::kTopN) {
-      if (target.op != HighOp::kReduce || n.with_ties || n.order.empty() ||
-          target.ordered || target.predicate || target.has_limit ||
-          target.groups.empty() || !target.Reduction()->finalizers.empty() ||
+      if (target.op != HighOp::kReduce || n.with_ties ||
+          n.OrderKeys().empty() || target.ordered || target.predicate ||
+          target.has_limit || target.groups.empty() ||
+          !target.Reduction()->finalizers.empty() ||
           target.groups.size() + target.columns.size() !=
               target.schema.ColumnCount())
         continue;
       auto hint = std::make_shared<HighTopKHint>();
       hint->keep_count = SaturatingAdd(n.limit, n.offset);
-      for (const auto& key : n.order) {
+      for (const auto& key : n.OrderKeys()) {
         const auto slot = trace(key.column_slot);
         if (!slot) break;
         hint->keys.push_back({*slot, key.ascending,
                               key.nulls_first.value_or(key.ascending),
                               key.collation});
       }
-      if (hint->keys.size() == n.order.size())
+      if (hint->keys.size() == n.OrderKeys().size())
         target.topk_hint = std::move(hint);
       continue;
     }
@@ -1771,11 +1780,12 @@ Status HighProgram::BindOperands(LambOp& n) {
   const auto& input = n.inputs.empty() || n.op == HighOp::kSet
                           ? n.schema
                           : nodes_[n.inputs[0].producer].schema;
-  for (auto* terms : {&n.order, &n.suffix})
-    for (auto& term : *terms)
-      if (!term.column_slot)
-        term.column_slot =
-            high_detail::ResolveColumnExprOffset(input, term.expression);
+  if (auto* order = n.Ordering())
+    for (auto* terms : {&order->keys, &order->suffix})
+      for (auto& term : *terms)
+        if (!term.column_slot)
+          term.column_slot =
+              high_detail::ResolveColumnExprOffset(input, term.expression);
   if (HasJoinKeys(n)) {
     for (size_t i = 0; i < 2; ++i) {
       auto& edge = n.inputs[i];
@@ -1827,7 +1837,7 @@ void HighProgram::Propagate(LambOp& node) {
     }
     case HighOp::kSet: {
       if (node.set_operation != SetOperationKind::kUnionAll ||
-          !node.order.empty())
+          !node.OrderKeys().empty())
         break;
       for (const auto& edge : node.inputs) {
         const auto& src = nodes_[edge.producer].schema;
@@ -1914,8 +1924,8 @@ void HighProgram::Propagate(LambOp& node) {
       if (node.live.size() != in.size()) break;
       in = node.live;
       Read(in, schema, node.predicate, node);
-      for (const auto* terms : {&node.order, &node.suffix})
-        for (const auto& term : *terms) {
+      for (auto terms : {node.OrderKeys(), node.SuffixKeys()})
+        for (const auto& term : terms) {
           if (term.column_slot)
             in[*term.column_slot] = 1;
           else

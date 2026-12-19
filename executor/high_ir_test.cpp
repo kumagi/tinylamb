@@ -1178,7 +1178,7 @@ TEST(HighProgramTest, BoundInstructionsParticipateInBackwardDataFlow) {
       AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("t.x")));
   tail[1].op = HighOp::kOrder;
   tail[1].schema = group.schema;
-  tail[1].order.push_back(
+  tail[1].attrs.emplace<LambOrdering>().keys.push_back(
       {ColumnValueExp("g.total"), false, std::nullopt, Collation::kNone});
   tail[2].op = HighOp::kMap;
   tail[2].schema = Schema("out", {Column("k", ValueType::kInt64)});
@@ -1478,7 +1478,8 @@ TEST(HighProgramTest,
     LambOp sort;
     sort.op = HighOp::kOrder;
     sort.schema = schema;
-    sort.order.push_back({ColumnValueExp("r.n"), true, true, Collation::kNone});
+    sort.attrs.emplace<LambOrdering>().keys.push_back(
+        {ColumnValueExp("r.n"), true, true, Collation::kNone});
     sort.inputs = {{0, {}, {}}};
     return std::make_shared<HighProgram>(HighProgram::Tail{input, sort});
   };
@@ -1580,7 +1581,8 @@ TEST(HighProgramTest, PositionalOrderKeysSurvivePhysicalCompaction) {
   tail[0].op = HighOp::kOrder;
   tail[0].label = "Sort";
   tail[0].schema = input->GetSchema();
-  tail[0].order.push_back({{}, false, std::nullopt, Collation::kNone, 2});
+  tail[0].attrs.emplace<LambOrdering>().keys.push_back(
+      {{}, false, std::nullopt, Collation::kNone, 2});
   tail[1].op = HighOp::kMap;
   tail[1].schema = Schema("out", {Column("k", ValueType::kInt64)});
   tail[1].columns.emplace_back("k", ColumnValueExp("t.k"));
@@ -2160,11 +2162,31 @@ TEST(HighProgramTest, VerifyLambReadsBoundStatesWithoutRepair) {
   EXPECT_EQ(high.Explain(), original);
 }
 
+TEST(HighProgramTest, OnlyIncrementalSortAcceptsSuffixKeys) {
+  LambOp order;
+  order.op = HighOp::kIncrementalSort;
+  order.schema = Input("t")->GetSchema();
+  auto& terms = order.attrs.emplace<LambOrdering>();
+  terms.keys.push_back({ColumnValueExp("t.k"), true, true, Collation::kNone});
+  terms.suffix.push_back(
+      {ColumnValueExp("t.x"), false, false, Collation::kNone});
+
+  const auto high = ImportHigh(Input("t"), {order});
+  ASSERT_SUCCESS(high.GetStatus());
+  EXPECT_EQ(high.Instructions().back().SuffixKeys().front().column_slot, 2U);
+
+  order.op = HighOp::kOrder;
+  EXPECT_FALSE(ImportHigh(Input("t"), {order}).Valid());
+  order.op = HighOp::kSlice;
+  EXPECT_FALSE(ImportHigh(Input("t"), {order}).Valid());
+}
+
 TEST(HighProgramTest, VerifyLambRejectsScopeEscapesAndStaleBindings) {
   LambOp order;
   order.op = HighOp::kOrder;
   order.schema = Input("t")->GetSchema();
-  order.order.push_back({ColumnValueExp("t.k"), true, true, Collation::kNone});
+  order.attrs.emplace<LambOrdering>().keys.push_back(
+      {ColumnValueExp("t.k"), true, true, Collation::kNone});
   auto high = ImportHigh(Input("t"), {order});
   ASSERT_SUCCESS(high.GetStatus());
   auto view = high.Instructions();
@@ -2195,9 +2217,9 @@ TEST(HighProgramTest, VerifyLambRejectsScopeEscapesAndStaleBindings) {
   code[2].attrs = LambFeedback{1};
   EXPECT_TRUE(rejects());
   code[2].attrs = view[0].attrs;
-  code[3].order.front().column_slot = 3;
+  code[3].Ordering()->keys.front().column_slot = 3;
   EXPECT_TRUE(rejects());
-  code[3].order.front().column_slot = 0;
+  code[3].Ordering()->keys.front().column_slot = 0;
   code[3].inputs.front().last_use.clear();
   EXPECT_TRUE(rejects());
 }
@@ -2207,7 +2229,8 @@ TEST(HighProgramTest, VerifierReportsInstructionAndChecksStateOperands) {
   LambOp order;
   order.op = HighOp::kTopN;
   order.schema = input->GetSchema();
-  order.order.push_back({{}, true, std::nullopt, Collation::kNone, 3});
+  order.attrs.emplace<LambOrdering>().keys.push_back(
+      {{}, true, std::nullopt, Collation::kNone, 3});
   LambOp window;
   window.op = HighOp::kWindow;
   window.schema =
@@ -2710,8 +2733,9 @@ TEST(HighProgramTest, RebindingInvalidatesAdjacentDistinctProof) {
   LambOp order;
   order.op = HighOp::kOrder;
   order.schema = source->GetSchema();
+  auto& keys = order.attrs.emplace<LambOrdering>().keys;
   for (size_t i = 0; i < 3; ++i)
-    order.order.push_back({{}, true, false, Collation::kBinary, i});
+    keys.push_back({{}, true, false, Collation::kBinary, i});
   LambOp distinct;
   distinct.op = HighOp::kDistinct;
   distinct.schema = order.schema;
@@ -2723,7 +2747,7 @@ TEST(HighProgramTest, RebindingInvalidatesAdjacentDistinctProof) {
                                     ordered.Instructions().end()));
   ASSERT_SUCCESS(edit.ReplaceOperand({2, 0}, 0));
   auto rebound = std::move(edit).Finish();
-  order.order[1].collation = Collation::kCaseInsensitive;
+  order.Ordering()->keys[1].collation = Collation::kCaseInsensitive;
   auto mixed = ImportHigh(source, {order, distinct});
 
   ASSERT_SUCCESS(rebound.GetStatus());
