@@ -1,11 +1,11 @@
-# 80. TinylambIR-Low 仕様 v0.1（案）
+# 80. TinylambIR-Low 仕様 v0.1（旧案・実装記録）
 
-状態: **案（未実装）**。2026-12-10 版。§10 の選択肢は決定待ち。
+状態: **汎用 Low IR の移植は見送り（2026-12-19）**。LambIR のコード生成は [74 §6.1、6.2](74-lambir.md)、移行順序は [74 §10.4](74-lambir.md) を参照。
 関連: [10 §2](10-background-survey.md)（Umbra IR の調査）、[50](50-pipeline-layer.md)、[70](70-pipeline-ir-v0.1.md)（High のパイプライン IR）。
 
 ## 0. 位置づけと目標
 
-> **2026-12-19 改訂**: Low は最適化の層ではなく、LambIR の出口 2（コード生成）の内部の形である（[74 §1.1](74-lambir.md)）。入力は LambIR の `stage` 命令の領域で、下の図の「TinylambIR-High（RelProgram）」はそれに読み替える。Low には最適化のルールを足さない。LLVM IR を直接出して Low をなくすかは [74 §11](74-lambir.md) の未決事項である。
+> 以下は 2026-12-10 の設計と `ir/relprogram-core` ブランチの実装記録である。LambIR の JIT は `CodegenBuilder` を通じて直接 LLVM IR を生成する。本書の汎用 SSA、検証器、インタプリタは移植しない。[73](73-execution-contract.md) にある既存の個別の実行契約は引き続き有効である。
 
 ```
 TinylambIR-High（RelProgram: パイプライン・状態・圧縮列）

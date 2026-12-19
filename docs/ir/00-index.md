@@ -6,7 +6,7 @@
 
 ## 目的
 
-圧縮実行・JIT・SIMD・push 型の実行を一つの仕組みで扱うために、LLVM-IR の手前に独自の中間表現を置く。上位の IR は **LambIR の 1 層**にまとめ、最適化はすべて LambIR のパスとして積み上げる（[74](74-lambir.md)）。やりたいことを一言で言えば、**圧縮済みの Structure of Arrays（SoA）を入力に取り、SoA を出力する処理**を、圧縮方式ごと・クエリの形ごとに手書きせず、合成と書き換えで作ることである。
+圧縮実行・JIT・SIMD・push 型の実行を一つの仕組みで扱うために、LLVM-IR の手前に独自の中間表現を置く。上位の IR は **LambIR の 1 層**にまとめ、物理プラン選択後の最適化は LambIR のパスに集める（[74](74-lambir.md)）。やりたいことを一言で言えば、**圧縮済みの Structure of Arrays（SoA）を入力に取り、SoA を出力する処理**を、圧縮方式ごと・クエリの形ごとに手書きせず、合成と書き換えで作ることである。
 
 調査時点の問題（`table/pax_chunk/` と 旧版の `pax_jit.cpp`（`1b170998`））:
 
@@ -25,13 +25,15 @@ LambIR（1 つの仕組み: 値と命令の表し方・検証・編集・分析�
   ├ 関係の命令     scan / filter / map / join / reduce / window / …
   ├ ステージの命令  sel / vec / gather / join.probe / agg.upsert / …（ブランチの RelProgram の命令）
   └ 圧縮列の命令   部品の木への述語と集約の押し込み（40）
-  ↓ 出口 1: PipelineGraph（実行時のオブジェクト）
-  ↓ 出口 2: コード生成 Low（平らな SSA）→ LLVM ORC JIT
+  ├─ 出口 1 → PipelineGraph（全ステージ、通常実行を含む）
+  └─ 出口 2 → CodegenBuilder → LLVM IR → ORC JIT（対象ステージのみ）
+                                      ↓ 生成関数を対応するステージに接続
+             PipelineExecutor が同じ PipelineGraph を実行
 ```
 
-最適化は LambIR に集める。出口は 1 命令を実行時の部品やコードへ機械的に対応させるだけで、Low も「生成しながら畳み込む＋DCE」だけにする。理由と先行例は [10-background-survey.md](10-background-survey.md)。
+Cascades が物理プランを選び、LambIR がその実現方法を決める。実行時は実測値とメモリの割り当てに合わせて調整する。JIT 対象のステージは `CodegenBuilder` で直接 LLVM IR に変換する。LLVM 無効時も同じ PipelineGraph を通常実行する。理由と先行例は [10-background-survey.md](10-background-survey.md)。
 
-以前の文書の名前との対応: **TinylambIR-High** は LambIR、その「圧縮列の層」と「パイプラインの層」は LambIR の命令の種類、**TinylambIR-Low** は出口 2 の内部の形、**`RelProgram`** は LambIR のステージの命令に当たる。
+以前の文書の名前との対応: **TinylambIR-High** は LambIR、その「圧縮列の層」と「パイプラインの層」は LambIR の命令の種類、**TinylambIR-Low** は採用を見送った汎用 SSA の旧案、**`RelProgram`** は LambIR のステージの命令に当たる。
 
 ## 文書の構成
 
@@ -45,8 +47,9 @@ LambIR（1 つの仕組み: 値と命令の表し方・検証・編集・分析�
 | [60-operator-inventory.md](60-operator-inventory.md) | 12 ベンチの演算子・状態・式の棚卸し（実行経路、時間の配分、状態の型の優先順位、IR の入口の選択肢） |
 | [70-pipeline-ir-v0.1.md](70-pipeline-ir-v0.1.md) | **パイプライン IR v0.1**（案 1: RelationalExecutor の経路を入口にした `RelProgram`。型・命令・TPC-H Q1/Q3/Q6 の IR の例・Low への下ろし方） |
 | [72-nested-types.md](72-nested-types.md) | ARRAY と STRUCT を IR の値にする（型、値の置き方、`unnest` と `seg.agg`、進める順）。段階 1・2 は実装済み |
-| [74-lambir.md](74-lambir.md) | **LambIR（設計案）**。上位の IR を HighProgram を土台にした 1 層にまとめ、関係・ステージ・圧縮列を同じ IR の命令の種類として持つ。検証・編集・分析・パスの並びと、Plan・lowering・ブランチの RelProgram から移すものの順番 |
-| [80-low-spec-v0.1.md](80-low-spec-v0.1.md) | **TinylambIR-Low v0.1**（平らな SSA。型・命令・C ABI・LLVM への下ろし方・Low のインタプリタ） |
+| [74-lambir.md](74-lambir.md) | **LambIR（設計案）**。上位の IR を HighProgram を土台にした 1 層にまとめ、関係・ステージ・圧縮列を同じ IR の命令の種類として持つ。行対応と状態の公開、編集と分析の無効化、見積もり、キャッシュと実行の寿命、実行中の再最適化と JIT フック（4.12、4.13）、物理特性と CPU キャッシュを考慮した計画（4.14〜4.17）、書き込みと並列ハッシュ構築（4.18〜4.20）、LLVM IR の直接生成と既存 JIT の統合、LLVM に渡す情報（6.1〜6.4）、移行順序と完了条件（10〜10.4）、決定事項と今後の評価（11） |
+| [75-distributed.md](75-distributed.md) | **分散実行（設計案）**。S3 上の不変データを対象に、スピルと交換で共通の論理区画、ステージごとの台数選択、1 台での完遂、プールのスケジューラ、断片の再実行、移行順序 |
+| [80-low-spec-v0.1.md](80-low-spec-v0.1.md) | **旧案・実装記録**。汎用 Low IR は移植しない。現行の設計は [74 §6](74-lambir.md) を参照 |
 
 ## 決定事項
 
@@ -77,7 +80,6 @@ LambIR（1 つの仕組み: 値と命令の表し方・検証・編集・分析�
 | 2026-12-10 | 参照インタプリタで IR の意味を定義（NULL、f64 の NaN と -0.0、i64 のエラー出口、集約、出力の順序）。SQL エンジンとの差分試験は Q1・Q3・Q6 で一致 | [70 §8.6](70-pipeline-ir-v0.1.md) |
 | 2026-12-10 | SQL → `RelProgram` の組み立て（R1・R2、導出表と CTE は実体化）、エンジンの 2 か所の入口へのつなぎ込み、Low・Low のインタプリタ・LLVM（O2）への下ろし、型付きの実行時と Proxy。TPC-H SF1 の 22 問で結果が一致。速さは今の経路に届かない | [70 §8.7・§8.9](70-pipeline-ir-v0.1.md)、[80 §11](80-low-spec-v0.1.md) |
 | 2026-12-10 | IR の意味をエンジンの行の順序の約束に合わせる: SUM(INT64) は途中の和の溢れでエラー、SUM(DOUBLE)・AVG は行の順に 1 つずつ足す（1 ワーカー）、グループは最初に現れた順、述語の f64 は IEEE、溢れは `kIsInfinity`、CASE は選んだ腕だけ、WHERE は寛容。ワーカーは連続した範囲を受け持ち、範囲の順に併合する | [70 §8.8](70-pipeline-ir-v0.1.md) |
-
 | 2026-12-11 | SUM(DOUBLE) は正確さにこだわらない（範囲ごとの部分和を並列に）。連続した塊の動的な割り当て、集約表の区画ごとの並列併合、整数キーの `agg.upsert` と文字列の比較のインライン化、CASE の腕のマスクつき算術、結合をまたぐ例外を出しうる WHERE、LIKE、辞書符号化された文字列の上での絞り込み。evo-x2 の TPC-H SF1・SF30 で 22 問の結果が一致 | [70 §8.10](70-pipeline-ir-v0.1.md)、[80 §11](80-low-spec-v0.1.md) |
 | 2026-12-17 | ARRAY / STRUCT: 列の要素の型をカタログに記録して INSERT で検査する（段階 4 で実装）。ORDER BY の ARRAY / STRUCT は IR で並べず実行器に任せる。値はスロット形式から始める。段階 1・2（リテラル、生成、読み出し、UNNEST）を実装 | [72 §9・§10](72-nested-types.md)、[70 §8.26](70-pipeline-ir-v0.1.md) |
 | 2026-12-17 | 配列の上の副問い合わせ（72 の段階 3）を、結合も状態も使わず `unnest` と `seg.id` / `seg.agg` / `seg.collect` で畳む形で実装。相関のあるものは行ごとに、ないものは 1 度だけ計算する | [72 §10](72-nested-types.md)、[70 §8.27](70-pipeline-ir-v0.1.md) |
@@ -91,13 +93,21 @@ LambIR（1 つの仕組み: 値と命令の表し方・検証・編集・分析�
 | 2026-12-18 | 段階 5 の続き：集約の中の ORDER BY（並べた導出表）と LIMIT（状態の上限 `agg_limits`） | [70 §8.35](70-pipeline-ir-v0.1.md) |
 | 2026-12-18 | DISTINCT の書き換えの AVG：整数は double の部分和に、NUMERIC はエンジンへ | [70 §8.36](70-pipeline-ir-v0.1.md) |
 | 2026-12-18 | 段階 5 の続き：集約ごとに入力を並べる（`agg_orders`）。ORDER BY の違う集約が並ぶ文が IR で動く | [70 §8.37](70-pipeline-ir-v0.1.md) |
-| 2026-12-19 | 上位の IR は LambIR の 1 層にし、土台は master の `HighProgram` とする。圧縮列とステージは LambIR の命令の種類にし、Low はコード生成の内部の形とする。ブランチの `RelProgram` の命令はステージの命令として移し、ブランチの実行経路は閉じる | [74](74-lambir.md) |
+| 2026-12-19 | 上位の IR は LambIR の 1 層にし、土台は master の `HighProgram` とする。圧縮列とステージは LambIR の命令の種類にし、Low をコード生成の内部に置く当初案は、下記の直接生成の決定で更新した。ブランチの `RelProgram` の命令はステージの命令として移し、ブランチの実行経路は閉じる | [74](74-lambir.md) |
+| 2026-12-19 | 並列の計画（並列度の上限、モーセルの大きさ、区画の数）は LambIR のパスが見積りから決め、実際のワーカー数は実行時に決める。Finalize や区画ごとの処理も LambIR のタスクとして表す。生成コードは 1 タスクを 1 スレッドで処理し、SIMD はできる限り明示的なベクタ型で出す。実行は今の `PipelineExecutor` が PipelineGraph を通して行う | [74 §4.10](74-lambir.md) |
+| 2026-12-19 | ハッシュ結合のランタイムフィルタと RPT の受け渡しを、LambIR の `rf.build` / `rf.merge` / `rf.apply` と 1 本のパス `RuntimeFilterPlan` で扱う。構築と適応（標本取り・迂回）は実行時に残す | [74 §4.11](74-lambir.md) |
+| 2026-12-19 | 通常実行と JIT に共通の計測・中断・再開契約を設ける。実行時の調整（L0）で足りず再計画の費用を回収できる場合、公開済み状態を保ち、LambIR で未着手部分だけを再最適化する（L1）。結合順などの再探索は将来の Cascades 拡張（L2）とする | [74 §4.12、4.13、10.1](74-lambir.md) |
+| 2026-12-19 | 物理特性、表現、集約の能力、ガード、費用、最適化の記録をパスで共有する。CPU の L2 と LLC の共有範囲ごとに生存データと状態を見積もり、タイル長、モーセル、区画を別々に決める | [74 §4.14〜4.17、10.2、付録 A.6](74-lambir.md) |
+| 2026-12-19 | `WritePlanning` が実体化位置、宛先、順序、所有権、書き込み方式を決める。並列ハッシュ構築では予約範囲と区画所有を分け、行ごとの mutex を避ける。Software Write Combining は区画への連続出力から評価する | [74 §4.18〜4.20、10.3](74-lambir.md) |
+| 2026-12-19 | 汎用 Low IR を挟む案を取り下げる。`CodegenBuilder` が LambIR のステージから LLVM IR を直接生成する。ORC が生成した関数を通常実行と共通の PipelineGraph に接続する | [74 §6.1、6.2、10.4](74-lambir.md) |
+| 2026-12-20 | 分散実行では、スピルの区画とワーカーに配る区画を同じものにし、区画数を台数と無関係に決める。1 台でもスピルして完遂する。台数はステージごとに、最速の見積りから 10% 以内に入る最少の数を選ぶ。結合順と交換方式は Cascades、断片と区画は LambIR が決める | [75](75-distributed.md) |
+| 2026-12-20 | 同時実行はプールに 1 つのスケジューラがスロットを貸して調整する。最初はマスターに同居させ、マスターを複数にするとき別プロセスに切り出す。1 スロットでも空いていれば始めて途中で広げ、実行中のタスクは横取りしない。ワーカーが受け入れの最終判断を持つ | [75 §4.6](75-distributed.md) |
 
 ## 未決・実測待ち
 
 - 行番号リストに切り替える閾値（初期値 N/32）。
 - 正確な累積器（superaccumulator）の実装方式と、SUM(DOUBLE) の速度への影響。
 - 符号化器のヒント（直前の方式の使い回し）を止めたとき、選ばれる方式がどう変わるか（[30](30-scheme-census.md) の注意点）。
-- `agg.dense` の L2 予算、行番号リストへの切り替えの閾値などの実測による調整。
+- `agg.dense` の状態とタイルの同時生存量、SMT・共有 LLC の競合、行番号リストへの切り替えの閾値を実測し、[74 §4.16](74-lambir.md) の予算を校正する。
 - 時間の 46% を分解するための計測（perf の利用、または RelationalExecutor の経路ごとのタイマー。[60 §8](60-operator-inventory.md)）。
 - ベクタの大きさの式、プリフェッチの距離、コンパイル開始のコスト閾値 `C_hi` の実測。
