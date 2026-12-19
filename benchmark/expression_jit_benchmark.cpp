@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
@@ -159,8 +160,14 @@ int main(int argc, char** argv) try {
 
   std::optional<BytecodeProgram> bc = BytecodeCompiler::Compile(
       pred, schema, BytecodeCompiler::Context::kFilter);
+  auto elapsed_ms = [](Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start)
+        .count();
+  };
+  const auto bind_start = Clock::now();
   std::optional<JitBranchlessProgram> jit =
       JitBranchlessProgram::TryCompile(pred, schema);
+  const double bind_ms = elapsed_ms(bind_start);
   if (!bc || !jit) {
     std::cerr << "Failed to compile filter benchmark expression.\n";
     return 1;
@@ -186,10 +193,11 @@ int main(int argc, char** argv) try {
     return hits;
   };
 
-  std::vector<JitColumnInput> cols(3);
-  cols[0].values = a.data();
-  cols[1].values = b.data();
-  cols[2].values = c.data();
+  // Bytecode rewrites can reorder column references.
+  std::vector<JitColumnInput> cols;
+  for (auto index : jit->ReferencedColumns()) {
+    cols.push_back({.values = chunk.ColumnAt(index).IntegerData().data()});
+  }
   std::vector<uint8_t> keep(rows);
   auto run_jit = [&]() -> uint64_t {
     if (!jit->Filter(cols, rows, keep.data())) {
@@ -206,6 +214,20 @@ int main(int argc, char** argv) try {
   uint64_t sink = 0;
   const double ast_ms = MeasureMedianMs(run_ast, 3, expected, sink);
   const double bc_ms = MeasureMedianMs(run_bc, 5, expected, sink);
+  // The first Filter materializes a kernel lazily. TryCompile includes
+  // bytecode generation and binding, even when it hits the code cache.
+  const auto first_start = Clock::now();
+  const auto first_hits = run_jit();
+  const double first_ms = elapsed_ms(first_start);
+  const double compile_ms = jit->CompileMilliseconds();
+  const auto rebind_start = Clock::now();
+  auto rebound = JitBranchlessProgram::TryCompile(pred, schema);
+  const double rebind_ms = elapsed_ms(rebind_start);
+  if (!rebound || rebound->ReferencedColumns() != jit->ReferencedColumns() ||
+      first_hits != expected)
+    throw std::runtime_error("Cold filter or rebind failed");
+  jit = std::move(rebound);
+  const double cached_compile_ms = jit->CompileMilliseconds();
   const double jit_ms = MeasureMedianMs(run_jit, 10, expected, sink);
 
   std::cout << "Benchmark                    |     Rows |  AST ms |   BC ms |  "
@@ -213,7 +235,13 @@ int main(int argc, char** argv) try {
                "-----------------------------+----------+---------+---------+--"
                "-------+--------+-------+---------+-------\n";
   PrintRow("Filter ((a>=250&b<200)|c=42)", rows, ast_ms, bc_ms, jit_ms,
-           jit->CompileMilliseconds());
+           compile_ms);
+  std::cout << std::fixed << std::setprecision(6) << "bind_ms=" << bind_ms
+            << " first_filter_ms=" << first_ms << " compile_ms=" << compile_ms
+            << " rebind_ms=" << rebind_ms << " warm_filter_ms=" << jit_ms
+            << " cached_compile_ms=" << cached_compile_ms
+            << " extra_compile_ms="
+            << (jit->CompileMilliseconds() - cached_compile_ms) << "\n";
 
   std::cerr << "checksum=" << sink << "\n";
   return 0;

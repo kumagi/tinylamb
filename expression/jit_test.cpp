@@ -2308,6 +2308,25 @@ TEST(JitTest, BranchlessProgramCompilesVariantsOnDemand) {
   EXPECT_LE(initial_variants, 1U);
   EXPECT_EQ(after_eval_variants, 1U);
   EXPECT_EQ(after_filter_variants, 2U);
+  const auto compile_ms = prog->CompileMilliseconds();
+
+  // Rebinding the same program reuses both materialized variants.
+  auto rebound = JitBranchlessProgram::TryCompile(expr, schema);
+  ASSERT_TRUE(rebound);
+  EXPECT_EQ(rebound->CompiledVariantCountForTest(), after_filter_variants);
+  decltype(out_v) replay_v{};
+  decltype(out_n) replay_n{}, replay_keep{};
+  bool replay_any = true;
+  ASSERT_TRUE(rebound->Evaluate(nonnull_cols, 4, replay_v.data(),
+                                replay_n.data(), &replay_any));
+  ASSERT_TRUE(rebound->Filter(nullable_cols, 4, replay_keep.data()));
+
+  EXPECT_EQ(rebound->CompiledVariantCountForTest(), after_filter_variants);
+  EXPECT_DOUBLE_EQ(rebound->CompileMilliseconds(), compile_ms);
+  EXPECT_EQ(replay_v, out_v);
+  EXPECT_EQ(replay_n, out_n);
+  EXPECT_EQ(replay_keep, keep);
+  EXPECT_EQ(replay_any, any_null);
   EXPECT_FALSE(any_null);
   EXPECT_EQ(out_v[0], 17);
   EXPECT_EQ(out_v[3], 68);
