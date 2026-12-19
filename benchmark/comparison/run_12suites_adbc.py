@@ -303,15 +303,27 @@ def core_reader(name, suite, fixture, args, work, sizes):
         yield client.transport, lambda sql: tpcds.arrow_response(client, sql, metadata)
 
 
-def timed_reads(suite, scale, name, transport, queries, sample, answers, compare, repeats):
+def log_trial(output, suite, scale, name, event, **fields):
+    # Keep the log outside the worker's temporary directory. A .jsonl file
+    # never satisfies --resume's check for an atomically completed .json group.
+    path = group_path(output, suite, scale).with_suffix(".jsonl")
+    entry = dict(time_ns=time.time_ns(), suite=suite, scale=scale, engine=name,
+                 event=event, **fields)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(entry, allow_nan=False) + "\n")
+
+
+def timed_reads(suite, scale, name, transport, queries, sample, answers, compare, repeats, output):
     """Use one untimed warmup, then validate every measured Arrow result."""
     records = []
     for query, sql in queries:
         record = dict(suite=suite, scale=scale, engine=name, query=query, sql=sql,
                       transport=transport, samples_ms=[])
-        try:
-            first = None
-            for i in range(repeats + 1):
+        first = None
+        for i in range(repeats + 1):
+            log_trial(output, suite, scale, name, "start", query=query, trial=i)
+            start = time.monotonic()
+            try:
                 answer = sample(sql)
                 if "error" in answer:
                     raise RuntimeError(answer["error"])
@@ -321,15 +333,26 @@ def timed_reads(suite, scale, name, transport, queries, sample, answers, compare
                     if mismatch:
                         record.setdefault("validation_error", mismatch)
                 if first is None:
+                    if name != "duckdb" and query not in answers:
+                        record["validation_error"] = "DuckDB reference unavailable"
                     first = answer
                     if name == "duckdb":
                         answers[query] = answer
                     record["rows"] = len(answer["rows"])
+                    record["warmup_ms"] = answer["ms"]
                 else:
                     record["samples_ms"].append(answer["ms"])
+            except Exception as exc:
+                record["error"] = f"{type(exc).__name__}: {exc}"
+                record["failed_trial"] = i
+                record["failed_elapsed_ms"] = (time.monotonic() - start) * 1000
+                break
+            log_trial(output, suite, scale, name, "sample", query=query, trial=i,
+                      ms=answer["ms"], rows=len(answer["rows"]),
+                      validation_error=record.get("validation_error"))
+        else:
             record["median_ms"] = statistics.median(record["samples_ms"])
-        except Exception as exc:
-            record["error"] = f"{type(exc).__name__}: {exc}"
+        log_trial(output, suite, scale, name, "result", query=query, record=record)
         records.append(record)
         outcome = record.get("error") or record.get("validation_error") or f"{record['median_ms']:.3f} ms"
         print(f"  {suite} {scale} {name} {query} {outcome}", flush=True)
@@ -358,7 +381,7 @@ def run_core_engine(name, suite, scale, args, fixture, scratch):
             queries = [(q, fixture.sql(name, suite, q)) for q in ids]
             oracle_sql = {q: fixture.sql("duckdb", suite, q) for q in ids}
             records = timed_reads(suite, scale, name, transport, queries, sample,
-                                  answers, compare, args.repeats)
+                                  answers, compare, args.repeats, args.output)
     if name == "duckdb":
         with reference.open("wb") as handle:
             pickle.dump(answers, handle)
@@ -372,9 +395,11 @@ def run_core(suite, scale, args, fixture, scratch, sizes):
         print(f"{suite} SF {scale:g} — {name}", flush=True)
         worker = context.Process(target=run_core_engine,
                                  args=(name, suite, scale, args, fixture, scratch))
+        log_trial(args.output, suite, scale, name, "worker_start")
         worker.start()
         try:
             worker.join()
+            log_trial(args.output, suite, scale, name, "worker_exit", exitcode=worker.exitcode)
             if worker.exitcode != 0:
                 raise RuntimeError(f"{suite} SF {scale:g} {name} worker exited with {worker.exitcode}")
         finally:
@@ -403,7 +428,7 @@ def run_family(family, scale, args, work, sizes):
                 family.key, scale, name, engine.transport, queries,
                 lambda sql: tpcds.arrow_response(engine.arrow, sql), answers,
                 lambda actual, expected, _: analytics.compare_rows(actual["rows"], expected["rows"]),
-                args.repeats)
+                args.repeats, args.output)
             sizes[name] = storage_bytes(engine, engine_work)
 
 

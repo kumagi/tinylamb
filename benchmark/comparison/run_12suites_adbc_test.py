@@ -148,5 +148,56 @@ class StrictAdbcTest(unittest.TestCase):
         self.assertEqual(point["lakeserve_s"], 0.01)
 
 
+class TrialLogTest(unittest.TestCase):
+    def test_timeout_keeps_completed_queries_and_measured_samples(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root)
+            group = runner.group_path(output, "tpch", 300.0)
+            answer = dict(rows=[[1]], ms=2.0)
+            results = iter([answer] * 5)
+
+            def sample(sql):
+                try:
+                    return next(results)
+                except StopIteration:
+                    raise TimeoutError("statement deadline exceeded")
+
+            records = runner.timed_reads(
+                "tpch", 300.0, "duckdb", "adbc-duckdb", [("q1", "a"), ("q2", "b")],
+                sample, {}, lambda *_: None, 2, output)
+            log = [json.loads(line) for line in group.with_suffix(".jsonl").read_text().splitlines()]
+
+            self.assertFalse(group.exists())
+            self.assertEqual([x["record"] for x in log if x["event"] == "result"], records)
+            self.assertEqual(records[0]["median_ms"], 2.0)
+            samples = [x["trial"] for x in log if x["event"] == "sample" and x["query"] == "q2"]
+            self.assertEqual(samples, [0, 1])
+            self.assertEqual(records[1]["failed_trial"], 2)
+            self.assertEqual(records[1]["samples_ms"], [2.0])
+            self.assertNotIn("median_ms", records[1])
+            self.assertIn("TimeoutError", records[1]["error"])
+
+    def test_interruption_leaves_active_trial_outside_completed_group(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root)
+            group = runner.group_path(output, "tpcds", 300.0)
+
+            def sample(sql):
+                if sql == "b":
+                    raise KeyboardInterrupt
+                return dict(rows=[[1]], ms=1.0)
+
+            with self.assertRaises(KeyboardInterrupt):
+                runner.timed_reads(
+                    "tpcds", 300.0, "tinylamb", "adbc-tiny", [("q1", "a"), ("q2", "b")],
+                    sample, {}, lambda *_: None, 1, output)
+            log = [json.loads(line) for line in group.with_suffix(".jsonl").read_text().splitlines()]
+
+            self.assertFalse(group.exists())
+            self.assertEqual(log[-2]["query"], "q1")
+            self.assertEqual(log[-2]["record"]["validation_error"], "DuckDB reference unavailable")
+            self.assertEqual((log[-1]["event"], log[-1]["query"], log[-1]["trial"]), ("start", "q2", 0))
+
+
 if __name__ == "__main__":
     unittest.main()
