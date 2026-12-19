@@ -287,7 +287,16 @@ size_t HighQuery::EstimatedBytes() const noexcept {
         values(range.end_key);
       }
     }
-    if (n.Join()) add(1, sizeof(HighJoin));
+    if (const auto& join = n.Join()) {
+      add(1, sizeof(HighJoin));
+      for (const auto* keys : {&join->left_keys, &join->right_keys}) {
+        add(keys->capacity(), sizeof(ColumnName));
+        for (const auto& key : *keys) {
+          add(key.schema.capacity());
+          add(key.name.capacity());
+        }
+      }
+    }
     if (n.Source()) add(1, sizeof(HighSource));
     if (n.Values())
       for (const auto& row : *n.Values()) add(EstimateRowMemoryBytes(row));
@@ -356,8 +365,7 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
                  : 0;
     case HighOp::kJoin: {
       if (n.inputs.size() != 2) return 0;
-      const bool equi =
-          !n.left_keys.empty() && n.left_keys.size() == n.right_keys.size();
+      const bool equi = !n.inputs[0].keys.empty();
       const size_t side =
           equi && n.Join()->build_left ? src : n.inputs[1].producer;
       const auto& build = high.Cardinality(side);
@@ -595,7 +603,6 @@ bool ValidOperands(const LambOp& n) {
     case HighOp::kJoin:
       return n.Join() && (arity == 2 || (arity == 1 && n.Join()->table));
     case HighOp::kMergeJoin:
-      return plain && arity == 2;
     case HighOp::kBandJoin:
     case HighOp::kZigZagJoin:
       return arity == 2 && n.Join();
@@ -664,11 +671,11 @@ Status VerifyShape(std::span<const LambOp> code, size_t index) {
     if (slot >= input.ColumnCount())
       return invalid("distinct slot outside input");
   if (HasJoinKeys(n)) {
-    if (n.left_keys.size() != n.right_keys.size())
+    if (n.Join()->left_keys.size() != n.Join()->right_keys.size())
       return invalid("different join key counts");
-    if (n.op == HighOp::kBandJoin && n.left_keys.size() != 1)
+    if (n.op == HighOp::kBandJoin && n.Join()->left_keys.size() != 1)
       return invalid("band join needs one key");
-    if (n.op == HighOp::kZigZagJoin && n.left_keys.empty())
+    if (n.op == HighOp::kZigZagJoin && n.Join()->left_keys.empty())
       return invalid("missing zigzag join key");
   }
   if (n.op == HighOp::kWindow) {
@@ -802,7 +809,8 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
     if (HasJoinKeys(n)) {
       for (size_t side = 0; side < 2; ++side) {
         const auto& edge = n.inputs[side];
-        const auto& cols = side == 0 ? n.left_keys : n.right_keys;
+        const auto& cols =
+            side == 0 ? n.Join()->left_keys : n.Join()->right_keys;
         if (edge.keys.size() != cols.size())
           return invalid("missing bound join key");
         for (size_t k = 0; k < cols.size(); ++k)
@@ -1755,9 +1763,9 @@ Status HighProgram::BindOperands(LambOp& n) {
   if (HasJoinKeys(n)) {
     for (size_t i = 0; i < 2; ++i) {
       auto& edge = n.inputs[i];
-      if (!high_detail::ResolveKeyOffsets(nodes_[edge.producer].schema,
-                                          i == 0 ? n.left_keys : n.right_keys,
-                                          &edge.keys))
+      if (!high_detail::ResolveKeyOffsets(
+              nodes_[edge.producer].schema,
+              i == 0 ? n.Join()->left_keys : n.Join()->right_keys, &edge.keys))
         return StatusError(StatusCode::kInvalidArgument,
                            "unbound join key on input " + std::to_string(i));
     }
@@ -1850,8 +1858,9 @@ void HighProgram::Propagate(LambOp& node) {
       if (node.predicate) {
         // Keyed joins may evaluate the residual on a separately bound
         // schema. The nested loop binds its predicate on the two streams.
-        if (!node.Join() || node.Join()->lookup || !node.left_keys.empty() ||
-            !node.right_keys.empty() || !node.regions.empty())
+        if (!node.Join() || node.Join()->lookup ||
+            !node.Join()->left_keys.empty() ||
+            !node.Join()->right_keys.empty() || !node.regions.empty())
           break;
         auto needed = node.live;
         Read(needed, schema + nodes_[node.inputs[1].producer].schema,

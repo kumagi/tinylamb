@@ -2213,19 +2213,15 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     }
     const bool empty_key_cross =
         ins.inputs.size() == 2 && !prod->lookup.has_value() &&
-        ins.left_keys.empty() && ins.right_keys.empty();
+        prod->left_keys.empty() && prod->right_keys.empty();
     const bool keyed_single_or_mark =
         ins.inputs.size() == 2 && !prod->lookup.has_value() &&
         (ins.join_kind == JK::kSingle || ins.join_kind == JK::kMark) &&
-        !ins.left_keys.empty() && !ins.right_keys.empty();
+        !prod->left_keys.empty() && !prod->right_keys.empty();
     if (empty_key_cross || keyed_single_or_mark) {
       if (ins.join_kind == JK::kNullAwareAnti && empty_key_cross) {
         return Err(SC::kInvalidArgument,
                    "Cross/BNL join does not support NullAwareAnti");
-      }
-      if (keyed_single_or_mark &&
-          ins.left_keys.size() != ins.right_keys.size()) {
-        return Err(SC::kInvalidArgument, "Mismatched join join key count");
       }
       vector<size_t> left_layout, right_layout;
       const bool compact =
@@ -2244,12 +2240,12 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
           compact ? SelectSchema(ins.schema, *output_slots) : ins.schema;
       Expression residual = ins.predicate;
       if (keyed_single_or_mark) {
-        for (size_t i = 0; i < ins.left_keys.size(); ++i) {
+        for (size_t i = 0; i < prod->left_keys.size(); ++i) {
           const bool ns = i < prod->null_safe.size() && prod->null_safe[i];
           const Expression eq =
-              BinaryExpressionExp(ColumnValueExp(ins.left_keys[i]),
+              BinaryExpressionExp(ColumnValueExp(prod->left_keys[i]),
                                   ns ? BO::kIsNotDistinctFrom : BO::kEquals,
-                                  ColumnValueExp(ins.right_keys[i]));
+                                  ColumnValueExp(prod->right_keys[i]));
           residual =
               residual ? BinaryExpressionExp(eq, BO::kAnd, residual) : eq;
         }
@@ -2283,8 +2279,9 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       vector<slot_t> lkeys;
       vector<slot_t> rkeys;
       const bool ok_keys =
-          ResolveKeyOffsets(input_schema(), ins.left_keys, &lkeys) &&
-          ResolveKeyOffsets(prod->table->GetSchema(), ins.right_keys, &rkeys);
+          ResolveKeyOffsets(input_schema(), ins.Join()->left_keys, &lkeys) &&
+          ResolveKeyOffsets(prod->table->GetSchema(), ins.Join()->right_keys,
+                            &rkeys);
       const bool any_ns = rg::any_of(prod->null_safe, [](bool s) { return s; });
       if (prod->index != nullptr && ok_keys && !any_ns &&
           !ctx.txn_.IndexKeysMayBeStale(prod->index->Root()) &&
@@ -2746,8 +2743,8 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     vector<slot_t> rcols;
     const bool has_equi_keys =
         ins.Join()->identity != LateMaterializationIdentity::kRowId &&
-        ResolveKeyOffsets(input_schema(), ins.left_keys, &lcols) &&
-        ResolveKeyOffsets(rtbl->GetSchema(), ins.right_keys, &rcols) &&
+        ResolveKeyOffsets(input_schema(), ins.Join()->left_keys, &lcols) &&
+        ResolveKeyOffsets(rtbl->GetSchema(), ins.Join()->right_keys, &rcols) &&
         !lcols.empty() && lcols.size() == rcols.size();
     const LateMatRightProjection right_proj =
         has_equi_keys

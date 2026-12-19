@@ -32,6 +32,7 @@
 #include "plan/aggregation_plan.hpp"
 #include "plan/distinct_plan.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/merge_join_plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/recursive_cte_plan.hpp"
@@ -1817,6 +1818,29 @@ TEST(HighProgramTest, RelationAndAggregateStateResultsAreNotInterchangeable) {
   reduce.inputs.front().result = 1;
   EXPECT_FALSE(VerifyLamb(code, output).ok());
   EXPECT_FALSE(HighProgram(std::move(code)).Valid());
+}
+
+TEST(HighProgramTest, MergeJoinVerifiesBothKeysAgainstItsPayload) {
+  const auto plan = std::make_shared<MergeJoinPlan>(
+      Input("a"), std::vector<ColumnName>{ColumnName("a.x")}, Input("b"),
+      std::vector<ColumnName>{ColumnName("b.k")}, JoinKind::kInner);
+  const auto high = ImportHigh(plan);
+  ASSERT_SUCCESS(high.GetStatus());
+  const auto view = high.Instructions();
+  HighProgram::Tail code(view.begin(), view.end());
+  auto& merge = code.back();
+  ASSERT_TRUE(merge.Join());
+  ASSERT_EQ(merge.inputs.size(), 2U);
+  EXPECT_EQ(merge.inputs[0].keys, std::vector<slot_t>{2});
+  EXPECT_EQ(merge.inputs[1].keys, std::vector<slot_t>{0});
+
+  auto changed = std::make_shared<HighJoin>(*merge.Join());
+  changed->right_keys[0] = ColumnName("b.s");
+  merge.attrs = changed;
+
+  EXPECT_FALSE(VerifyLamb(code, high.Output()).ok());
+  merge.attrs = std::monostate{};
+  EXPECT_FALSE(VerifyLamb(code, high.Output()).ok());
 }
 
 TEST(HighProgramTest, HashProbeRequiresItsOwnPublishedBuild) {

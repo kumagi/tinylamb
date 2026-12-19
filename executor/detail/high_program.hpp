@@ -312,7 +312,6 @@ struct LambOp {
   bool derived_unique{};
   Expression predicate;
   std::vector<Expression> readers;
-  std::vector<ColumnName> left_keys, right_keys;
   JoinKind join_kind{JoinKind::kInner};
   std::vector<slot_t> key_slots;
   size_t limit{}, offset{};

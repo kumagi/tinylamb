@@ -317,13 +317,6 @@ void BindHighProperties(const PlanBase& plan, LambOp& ins) {
           agg.Child()->IsOrderedBy(keys, vector<bool>(keys.size(), true),
                                    vector<optional<bool>>(keys.size(), true));
     }
-  } else if (ins.op == HighOp::kZigZagJoin) {
-    const auto& join = static_cast<const ZigZagJoinPlan&>(plan);
-    auto info = make_shared<HighJoin>();
-    info->comparison = join.Operation();
-    info->left_index = ZigZagIndexOf(join.Left());
-    info->index = ZigZagIndexOf(join.Right());
-    ins.attrs = std::move(info);
   }
 }
 
@@ -695,6 +688,12 @@ size_t Importer::Add(const Plan& binding) {
   auto input = [&](const Plan& child) {
     if (child) node.inputs.push_back({Add(child), {}, {}});
   };
+  auto join_keys = [](const auto& plan) {
+    auto join = make_shared<HighJoin>();
+    join->left_keys = plan.LeftKeys();
+    join->right_keys = plan.RightKeys();
+    return join;
+  };
   auto binary = [&](const auto& join) {
     input(join.Left());
     input(join.Right());
@@ -824,10 +823,8 @@ size_t Importer::Add(const Plan& binding) {
     case Kind::kProduct: {
       const auto& ins = *static_cast<const ProductPlan*>(p);
       node.join_kind = ins.Kind();
-      node.left_keys = ins.LeftKeys();
-      node.right_keys = ins.RightKeys();
       node.predicate = ins.ResidualNote();
-      auto join = std::make_shared<HighJoin>();
+      auto join = join_keys(ins);
       join->table = ins.RightTable();
       join->index = ins.RightIndex();
       join->lookup = ins.Lookup();
@@ -845,20 +842,17 @@ size_t Importer::Add(const Plan& binding) {
     }
     case Kind::kMergeJoin: {
       const auto& ins = *static_cast<const MergeJoinPlan*>(p);
-      node.left_keys = ins.LeftKeys();
-      node.right_keys = ins.RightKeys();
       node.join_kind = ins.Kind();
+      node.attrs = join_keys(ins);
       node.predicate = ins.Residual();
       binary(ins);
       break;
     }
     case Kind::kBandJoin: {
       const auto& ins = *static_cast<const BandJoinPlan*>(p);
-      node.left_keys = ins.LeftKeys();
-      node.right_keys = ins.RightKeys();
       node.join_kind = ins.Kind();
       node.predicate = ins.Predicate();
-      auto join = std::make_shared<HighJoin>();
+      auto join = join_keys(ins);
       join->comparison = ins.Comparison();
       node.attrs = std::move(join);
       binary(ins);
@@ -866,18 +860,19 @@ size_t Importer::Add(const Plan& binding) {
     }
     case Kind::kZigZagJoin: {
       const auto& ins = *static_cast<const ZigZagJoinPlan*>(p);
-      node.left_keys = ins.LeftKeys();
-      node.right_keys = ins.RightKeys();
+      auto join = join_keys(ins);
+      join->comparison = ins.Operation();
+      join->left_index = ZigZagIndexOf(ins.Left());
+      join->index = ZigZagIndexOf(ins.Right());
+      node.attrs = std::move(join);
       node.predicate = ins.Predicate();
       binary(ins);
       break;
     }
     case Kind::kLateMaterializationJoin: {
       const auto& ins = *static_cast<const LateMaterializationJoinPlan*>(p);
-      node.left_keys = ins.LeftKeys();
-      node.right_keys = ins.RightKeys();
       node.predicate = ins.Predicate();
-      auto join = std::make_shared<HighJoin>();
+      auto join = join_keys(ins);
       join->table = ins.RightTable();
       join->index = ins.RightIndex();
       join->identity = ins.Identity();

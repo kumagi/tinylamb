@@ -57,6 +57,7 @@ struct HighScan {
                                              const Fallback& fallback) const;
 };
 struct HighJoin {
+  std::vector<ColumnName> left_keys, right_keys;
   const Table* table{};
   const Index *index{}, *left_index{};
   std::optional<LookupSeek> lookup;
